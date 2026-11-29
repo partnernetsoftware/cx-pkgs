@@ -1,22 +1,24 @@
 # cx-pkgs
 
-`partnernetsoftware/cx-pkgs` 是面向 `.cx` 生态的**扩展应用库包注册表与源码托管仓**（与编译器主仓 `unisacc` 解耦，独立版本演进）。
+English | [中文](README_zh.md)
 
-## 分层定位
+`partnernetsoftware/cx-pkgs` is the registry and source home for **extension library packages** of the `.cx` ecosystem. It is decoupled from the compiler repository `unisacc` and versions on its own.
 
-- **L0 核心库包**（不在本仓）：内置于 `unisacc.com`（`sys.*`、`text.*`、`mem.*`）。
-- **L1 官方标准扩展包**（本仓 `pkgs/`，领域无关通用件）：
-  - `http.*`：`httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https`
-  - `net.*`：`ws`（RFC 6455 WebSocket）
-  - `sec.*`：`redact`（日志/URL/凭据脱敏）
-  - `workspace.*`：`cxrootwalk`（向上探测 `cxroot.tsv`）
-  - `fmt.*`：`numfmt`（数值/紧凑单位格式化）
-- **L2 社区 / 行业扩展包**（后续开放）：垂直领域扩展，统一登记于 `index.tsv`。
+## Layers
 
-## 事实表与校验
+- **L0 core packages** (not in this repo): built into `unisacc.com` (`sys.*`, `text.*`, `mem.*`).
+- **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
+  - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https`
+  - `net.*`: `ws` (RFC 6455 WebSocket)
+  - `sec.*`: `redact` (redaction of logs, URLs and credentials)
+  - `workspace.*`: `cxrootwalk` (finds the nearest `cxroot.tsv` upwards)
+  - `fmt.*`: `numfmt` (number and compact-unit formatting)
+- **L2 community / industry extensions** (opening later): vertical-domain packages, all registered in `index.tsv`.
 
-- 唯一包索引：`index.tsv`（`pkg / ver / tier / min_core / sha256 / path / deps / desc`）。
-- 校验入口（需先在仓根建符号链接 `ln -s ../unisacc r`）：
+## Fact table and verification
+
+- Single package index: `index.tsv` (`pkg / ver / tier / min_core / sha256 / path / deps / desc`).
+- Verification entries (first create the symlink `ln -s ../unisacc r` in the repo root):
   ```bash
   cx tools/verify-index.cx --
   cx pkgs/http/check-httpurl.cx --
@@ -26,9 +28,9 @@
   cx pkgs/sec/check-redact.cx --
   ```
 
-## 项目接入方式（零侵入编译器）
+## Using the packages in a project (no compiler changes)
 
-在业务仓的 `cxroot.tsv` 中添加对应命名空间映射即可直接 `#pragma unisa use http.httpc`：
+Add the namespace mappings to your project's `cxroot.tsv`, then import directly, e.g. `#pragma unisa use http.httpc`:
 
 ```tsv
 R	http	../cx-pkgs/pkgs/http
@@ -38,8 +40,10 @@ R	workspace	../cx-pkgs/pkgs/workspace
 R	fmt	../cx-pkgs/pkgs/fmt
 ```
 
-## 准入三硬门
+The spelling `#pragma unisa` is being replaced by `#pragma cx`: compilers from v0.1.12 accept both, and this repo switches to `#pragma cx` once v0.1.12 is released.
 
-1. 每个公开包必须自带离线可跑的 `check-<pkg>.cx`（`testx.check` 零失败）。
-2. 不直调裸 libc/POSIX（通过 `sys.*`/`text.*`/`mem.*` 与声明依赖保证跨目标）。
-3. 顶部保留标准用途与接口说明注释，并在 `index.tsv` 登记精确 SHA256。
+## Three admission gates
+
+1. Every public package ships an offline `check-<pkg>.cx` that passes with zero failures (`testx.check`).
+2. No direct calls to raw libc/POSIX: go through `sys.*` / `text.*` / `mem.*` and declared dependencies so the package builds on every target.
+3. Keep a header comment stating the purpose and the interface, and register the exact SHA256 in `index.tsv`.
