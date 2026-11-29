@@ -1,0 +1,442 @@
+#pragma unisa module tlsconn
+#pragma unisa use sys.fs
+#pragma unisa use sys.time
+#pragma unisa use sysx.net
+#pragma unisa use mem.heap
+#pragma unisa use text.text
+#pragma unisa use crypto.ct
+#pragma unisa use crypto.tls13
+#pragma unisa use crypto.record
+#pragma unisa use http.httperr
+#pragma unisa use http.x509chain
+/* tlsconn -- streaming TLS 1.3 client connection (B3 of the httpc contract).
+ *
+ * Wraps an already-connected TCP fd with:
+ *   - TLS 1.3 handshake (x25519 + AES-128-GCM / ChaCha20-Poly1305)
+ *   - Multi-record handshake message reassembly (handles large Certificate chains)
+ *   - Mandatory peer certificate verification via lib.x509chain (fail-closed)
+ *   - Streaming hc_tls_write_all / hc_tls_read with deadline/idle timeouts
+ */
+
+enum {
+    HC_TLS_REC_CAP  = 16640,
+    HC_TLS_APP_MAX  = 16000,
+    HC_TLS_HS_CAP   = 32768
+};
+
+typedef struct {
+    int fd;
+    int connected;
+    int eof;
+    cs_tls13_client cl;
+    unsigned char app_buf[HC_TLS_REC_CAP];
+    long app_off;
+    long app_len;
+} HcTlsConn;
+
+static void hct_set_err(char *err, long cap, const char *msg) {
+    long n;
+    if (!err || cap <= 0) return;
+    if (!msg) { err[0] = 0; return; }
+    n = (long)strlen(msg);
+    if (n >= cap) n = cap - 1;
+    memcpy(err, msg, (size_t)n);
+    err[n] = 0;
+}
+
+static int hct_random(unsigned char *out, long n) {
+    int fd = sy_open("/dev/urandom", O_RDONLY, 0);
+    int rc;
+    if (fd < 0) return -1;
+    rc = sy_read_full(fd, out, n);
+    sy_close(fd);
+    return rc == 0 ? 0 : -1;
+}
+
+static int hct_read_full_deadline(int fd, unsigned char *buf, long n, long deadline_ms, int timeout_rc) {
+    long off = 0;
+    while (off < n) {
+        long rem = deadline_ms - sy_now_ms();
+        int r;
+        long k;
+        if (rem <= 0) return timeout_rc;
+        r = sy_readable(fd, rem);
+        if (r < 0) return HC_EIO;
+        if (r == 0) return timeout_rc;
+        k = sy_recv(fd, buf + off, n - off);
+        if (k < 0) return HC_EIO;
+        if (k == 0) return HC_ETLS; /* unexpected EOF mid-record */
+        off += k;
+    }
+    return HC_OK;
+}
+
+static long hct_read_record(int fd, unsigned char *rec, long cap, long deadline_ms, int timeout_rc) {
+    unsigned char hdr[5];
+    long len;
+    int r = hct_read_full_deadline(fd, hdr, 5, deadline_ms, timeout_rc);
+    if (r != HC_OK) return r;
+    len = ((long)hdr[3] << 8) | (long)hdr[4];
+    if (5 + len > cap) return HC_ETLS;
+    memcpy(rec, hdr, 5);
+    if (len > 0) {
+        r = hct_read_full_deadline(fd, rec + 5, len, deadline_ms, timeout_rc);
+        if (r != HC_OK) return r;
+    }
+    return 5 + len;
+}
+
+static int hct_verify_cert_msg(const unsigned char *msg, long n, const char *host, long now_s,
+                               const char *const *pins, int npins, const HcTrustStore *ts) {
+    cs_tls13_cert_iter it;
+    unsigned char *copies[HC_MAX_CHAIN_CERTS];
+    const unsigned char *ders[HC_MAX_CHAIN_CERTS];
+    long derlens[HC_MAX_CHAIN_CERTS];
+    int count = 0, i, r, rc = HC_ETLS_CHAIN;
+
+    memset(copies, 0, sizeof copies);
+    if (n < 4) return HC_ETLS_CHAIN;
+    r = cs_tls13_cert_begin(&it, msg + 4, n - 4);
+    if (r != 0) return HC_ETLS_CHAIN;
+
+    while (count < HC_MAX_CHAIN_CERTS) {
+        const unsigned char *der = NULL;
+        long derlen = 0;
+        r = cs_tls13_cert_next(&it, &der, &derlen);
+        if (r == 1) break; /* end of certificate_list */
+        if (r < 0) { rc = HC_ETLS_CHAIN; goto out; }
+        if (!der || derlen <= 0 || derlen > HC_MAX_CERT_DER) { rc = HC_ETLS_CHAIN; goto out; }
+        copies[count] = (unsigned char *)mm_alloc(derlen);
+        if (!copies[count]) { rc = HC_ENOMEM; goto out; }
+        memcpy(copies[count], der, (size_t)derlen);
+        ders[count] = copies[count];
+        derlens[count] = derlen;
+        count++;
+    }
+    if (count == 0) { rc = HC_ETLS_CHAIN; goto out; }
+
+    rc = hc_verify_chain(ders, derlens, count, host, now_s, pins, npins, ts);
+
+out:
+    for (i = 0; i < count; i++) {
+        if (copies[i]) mm_free(copies[i]);
+    }
+    return rc;
+}
+
+int hc_tls_handshake(HcTlsConn *tc, int fd, const char *host, long timeout_ms,
+                     const char *const *pins, int npins, const HcTrustStore *ts,
+                     char *err, long errcap) {
+    unsigned char priv[32], rnd[32], done[CS_TLS13_HASH];
+    unsigned char *rec = NULL, *plain = NULL, *hs_acc = NULL;
+    long hs_len = 0, n = 0, deadline_ms, now_s;
+    int rc = HC_ETLS, r, inner;
+
+    if (!tc || fd < 0 || !host || !host[0]) {
+        hct_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+    memset(tc, 0, sizeof *tc);
+    tc->fd = fd;
+
+    /* Fail-closed before any handshake bytes are sent. */
+    if ((!pins || npins <= 0) && (!ts || ts->count <= 0)) {
+        hct_set_err(err, errcap, hc_strerror(HC_ETLS_NOTRUST));
+        return HC_ETLS_NOTRUST;
+    }
+
+    if (hct_random(priv, 32) != 0 || hct_random(rnd, 32) != 0) {
+        hct_set_err(err, errcap, "TLS entropy unavailable");
+        return HC_ETLS;
+    }
+
+    rec    = (unsigned char *)mm_alloc(HC_TLS_REC_CAP + 5);
+    plain  = (unsigned char *)mm_alloc(HC_TLS_REC_CAP);
+    hs_acc = (unsigned char *)mm_alloc(HC_TLS_HS_CAP);
+    if (!rec || !plain || !hs_acc) {
+        rc = HC_ENOMEM;
+        hct_set_err(err, errcap, hc_strerror(rc));
+        goto cleanup;
+    }
+
+    now_s = sy_wall_s();
+    deadline_ms = sy_now_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
+
+    r = cs_tls13_client_start(&tc->cl, priv, rnd, host, (long)strlen(host), now_s, plain, HC_TLS_REC_CAP, &n);
+    if (r != 0 || n <= 0 || n + 5 > HC_TLS_REC_CAP + 5) {
+        hct_set_err(err, errcap, "TLS ClientHello build failed");
+        rc = HC_ETLS;
+        goto cleanup;
+    }
+    rec[0] = 22; rec[1] = 3; rec[2] = 1;
+    rec[3] = (unsigned char)(n >> 8);
+    rec[4] = (unsigned char)(n & 0xff);
+    memcpy(rec + 5, plain, (size_t)n);
+    if (sy_send_all(fd, rec, n + 5) != 0) {
+        hct_set_err(err, errcap, "TLS ClientHello send failed");
+        rc = HC_EIO;
+        goto cleanup;
+    }
+
+    while (tc->cl.state != CS_TLS13_CONNECTED) {
+        long rlen = hct_read_record(fd, rec, HC_TLS_REC_CAP + 5, deadline_ms, HC_ETIMEOUT_CONN);
+        if (rlen < 0) {
+            rc = (int)rlen;
+            hct_set_err(err, errcap, hc_strerror(rc));
+            goto cleanup;
+        }
+        if (rec[0] == 20) continue; /* change_cipher_spec */
+        if (rec[0] == 21) {
+            hct_set_err(err, errcap, "TLS plaintext alert from peer");
+            rc = HC_ETLS;
+            goto cleanup;
+        }
+        if (rec[0] == 22) {
+            long off = 0, plen = rlen - 5;
+            while (off < plen) {
+                long framed = cs_tls13_message(rec + 5 + off, plen - off);
+                if (framed <= 0) {
+                    hct_set_err(err, errcap, "TLS truncated ServerHello");
+                    rc = HC_ETLS;
+                    goto cleanup;
+                }
+                r = cs_tls13_client_recv(&tc->cl, rec + 5 + off, framed);
+                off += framed;
+                if (r == 1) { /* HelloRetryRequest */
+                    r = cs_tls13_client_retry(&tc->cl, priv, plain, HC_TLS_REC_CAP, &n);
+                    if (r != 0 || n <= 0 || n + 5 > HC_TLS_REC_CAP + 5) {
+                        hct_set_err(err, errcap, "TLS retry build failed");
+                        rc = HC_ETLS;
+                        goto cleanup;
+                    }
+                    rec[0] = 22; rec[1] = 3; rec[2] = 1;
+                    rec[3] = (unsigned char)(n >> 8);
+                    rec[4] = (unsigned char)(n & 0xff);
+                    memcpy(rec + 5, plain, (size_t)n);
+                    if (sy_send_all(fd, rec, n + 5) != 0) {
+                        hct_set_err(err, errcap, "TLS retry send failed");
+                        rc = HC_EIO;
+                        goto cleanup;
+                    }
+                    continue;
+                }
+                if (r != 0) {
+                    hct_set_err(err, errcap, "TLS ServerHello rejected");
+                    rc = HC_ETLS;
+                    goto cleanup;
+                }
+            }
+            continue;
+        }
+        if (rec[0] != 23) {
+            hct_set_err(err, errcap, "TLS unexpected record type");
+            rc = HC_ETLS;
+            goto cleanup;
+        }
+
+        {
+            long outn = 0, off = 0;
+            r = cs_tls13_record_open(&tc->cl.hs_read, rec, rlen, plain, HC_TLS_REC_CAP, &outn, &inner);
+            if (r != 0) {
+                hct_set_err(err, errcap, "TLS handshake record decrypt failed");
+                rc = HC_ETLS;
+                goto cleanup;
+            }
+            if (inner == 21) {
+                hct_set_err(err, errcap, "TLS encrypted alert during handshake");
+                rc = HC_ETLS;
+                goto cleanup;
+            }
+            if (inner != 22) {
+                hct_set_err(err, errcap, "TLS expected handshake content");
+                rc = HC_ETLS;
+                goto cleanup;
+            }
+            if (hs_len + outn > HC_TLS_HS_CAP) {
+                hct_set_err(err, errcap, "TLS handshake message too large");
+                rc = HC_ETOO_LARGE;
+                goto cleanup;
+            }
+            memcpy(hs_acc + hs_len, plain, (size_t)outn);
+            hs_len += outn;
+
+            while (off < hs_len && tc->cl.state != CS_TLS13_CONNECTED) {
+                long framed = cs_tls13_message(hs_acc + off, hs_len - off);
+                if (framed == -EAGAIN) break;
+                if (framed <= 0) {
+                    hct_set_err(err, errcap, "TLS malformed handshake message");
+                    rc = HC_ETLS;
+                    goto cleanup;
+                }
+                if (hs_acc[off] == CS_TLS13_HS_CERTIFICATE) {
+                    int vrc = hct_verify_cert_msg(hs_acc + off, framed, host, now_s, pins, npins, ts);
+                    if (vrc != HC_OK) {
+                        rc = vrc;
+                        hct_set_err(err, errcap, hc_strerror(rc));
+                        goto cleanup;
+                    }
+                }
+                r = cs_tls13_client_recv(&tc->cl, hs_acc + off, framed);
+                off += framed;
+                if (r != 0) {
+                    hct_set_err(err, errcap, "TLS handshake verification failed");
+                    rc = HC_ETLS;
+                    goto cleanup;
+                }
+            }
+            if (off > 0) {
+                long rem = hs_len - off;
+                if (rem > 0) memmove(hs_acc, hs_acc + off, (size_t)rem);
+                hs_len = rem;
+            }
+        }
+    }
+
+    /* Send client Finished. */
+    r = cs_tls13_client_finished(&tc->cl, done);
+    if (r != 0) {
+        hct_set_err(err, errcap, "TLS client Finished failed");
+        rc = HC_ETLS;
+        goto cleanup;
+    }
+    plain[0] = CS_TLS13_HS_FINISHED;
+    plain[1] = 0; plain[2] = 0; plain[3] = (unsigned char)CS_TLS13_HASH;
+    memcpy(plain + 4, done, CS_TLS13_HASH);
+    n = cs_tls13_record_seal(&tc->cl.hs_write, 22, plain, 4 + CS_TLS13_HASH, rec, HC_TLS_REC_CAP + 5);
+    if (n < 0) {
+        hct_set_err(err, errcap, "TLS Finished seal failed");
+        rc = HC_ETLS;
+        goto cleanup;
+    }
+    if (sy_send_all(fd, rec, n) != 0) {
+        hct_set_err(err, errcap, "TLS Finished send failed");
+        rc = HC_EIO;
+        goto cleanup;
+    }
+
+    tc->connected = 1;
+    rc = HC_OK;
+
+cleanup:
+    cs_ct_wipe(priv, sizeof priv);
+    cs_ct_wipe(rnd, sizeof rnd);
+    cs_ct_wipe(done, sizeof done);
+    if (rec) mm_free(rec);
+    if (plain) mm_free(plain);
+    if (hs_acc) mm_free(hs_acc);
+    return rc;
+}
+
+int hc_tls_write_all(HcTlsConn *tc, const void *buf, long n) {
+    const unsigned char *p = (const unsigned char *)buf;
+    unsigned char *rec;
+    if (!tc || !tc->connected || n < 0 || (n > 0 && !buf)) return HC_EINVAL;
+    if (n == 0) return HC_OK;
+    rec = (unsigned char *)mm_alloc(HC_TLS_REC_CAP + 5);
+    if (!rec) return HC_ENOMEM;
+    while (n > 0) {
+        long chunk = n > HC_TLS_APP_MAX ? HC_TLS_APP_MAX : n;
+        long rlen = cs_tls13_record_seal(&tc->cl.ap_write, 23, p, chunk, rec, HC_TLS_REC_CAP + 5);
+        if (rlen < 0) { mm_free(rec); return HC_ETLS; }
+        if (sy_send_all(tc->fd, rec, rlen) != 0) { mm_free(rec); return HC_EIO; }
+        p += chunk;
+        n -= chunk;
+    }
+    mm_free(rec);
+    return HC_OK;
+}
+
+/* Read decrypted application data into BUF[0..CAP).
+ * Returns >0 bytes read, 0 on clean close_notify/EOF, or negative HC_* error. */
+long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeout_rc) {
+    unsigned char *rec;
+    long deadline_ms;
+    if (!tc || !tc->connected || !buf || cap <= 0) return HC_EINVAL;
+
+    if (tc->app_len > tc->app_off) {
+        long avail = tc->app_len - tc->app_off;
+        long take = avail < cap ? avail : cap;
+        memcpy(buf, tc->app_buf + tc->app_off, (size_t)take);
+        tc->app_off += take;
+        if (tc->app_off == tc->app_len) { tc->app_off = 0; tc->app_len = 0; }
+        return take;
+    }
+    if (tc->eof) return 0;
+
+    rec = (unsigned char *)mm_alloc(HC_TLS_REC_CAP + 5);
+    if (!rec) return HC_ENOMEM;
+    deadline_ms = sy_now_ms() + (timeout_ms > 0 ? timeout_ms : 30000);
+
+    for (;;) {
+        unsigned char hdr[5];
+        long len, outn = 0;
+        int inner = 0, r;
+
+        /* Wait for first byte of record header; clean EOF between records returns 0. */
+        {
+            long rem = deadline_ms - sy_now_ms();
+            int rd;
+            long k;
+            if (rem <= 0) { mm_free(rec); return timeout_rc; }
+            rd = sy_readable(tc->fd, rem);
+            if (rd < 0) { mm_free(rec); return HC_EIO; }
+            if (rd == 0) { mm_free(rec); return timeout_rc; }
+            k = sy_recv(tc->fd, hdr, 1);
+            if (k < 0) { mm_free(rec); return HC_EIO; }
+            if (k == 0) { tc->eof = 1; mm_free(rec); return 0; }
+            r = hct_read_full_deadline(tc->fd, hdr + 1, 4, deadline_ms, timeout_rc);
+            if (r != HC_OK) { mm_free(rec); return r; }
+        }
+        len = ((long)hdr[3] << 8) | (long)hdr[4];
+        if (5 + len > HC_TLS_REC_CAP + 5) { mm_free(rec); return HC_ETLS; }
+        memcpy(rec, hdr, 5);
+        if (len > 0) {
+            r = hct_read_full_deadline(tc->fd, rec + 5, len, deadline_ms, timeout_rc);
+            if (r != HC_OK) { mm_free(rec); return r; }
+        }
+        if (rec[0] == 20) continue; /* change_cipher_spec */
+        if (rec[0] != 23) { mm_free(rec); return HC_ETLS; }
+
+        r = cs_tls13_record_open(&tc->cl.ap_read, rec, 5 + len, tc->app_buf, HC_TLS_REC_CAP, &outn, &inner);
+        if (r != 0) { mm_free(rec); return HC_ETLS; }
+
+        if (inner == 23) {
+            if (outn == 0) continue;
+            long take = outn < cap ? outn : cap;
+            memcpy(buf, tc->app_buf, (size_t)take);
+            if (take < outn) {
+                tc->app_off = take;
+                tc->app_len = outn;
+            } else {
+                tc->app_off = 0;
+                tc->app_len = 0;
+            }
+            mm_free(rec);
+            return take;
+        }
+        if (inner == 21) {
+            /* Alert: close_notify (desc == 0) is clean EOF. */
+            tc->eof = 1;
+            mm_free(rec);
+            if (outn >= 2 && tc->app_buf[1] == 0) return 0;
+            return HC_ETLS;
+        }
+        /* Post-handshake messages (NewSessionTicket, etc.): ignore and read next record. */
+    }
+}
+
+void hc_tls_close(HcTlsConn *tc) {
+    if (!tc) return;
+    if (tc->connected && !tc->eof) {
+        unsigned char alert[2];
+        unsigned char rec[64];
+        long rlen;
+        alert[0] = 1; /* warning */
+        alert[1] = 0; /* close_notify */
+        rlen = cs_tls13_record_seal(&tc->cl.ap_write, 21, alert, 2, rec, (long)sizeof rec);
+        if (rlen > 0) sy_send_all(tc->fd, rec, rlen);
+    }
+    cs_ct_wipe(&tc->cl, (long)sizeof tc->cl);
+    tc->connected = 0;
+    tc->eof = 1;
+}

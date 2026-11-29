@@ -1,0 +1,588 @@
+#pragma unisa module https
+#pragma unisa use sys.io
+#pragma unisa use sys.fs
+#pragma unisa use sys.time
+#pragma unisa use sysx.net
+#pragma unisa use crypto.tls13
+#pragma unisa use crypto.record
+#pragma unisa use crypto.x509
+#pragma unisa use crypto.sha256
+#pragma unisa use text.text
+#pragma unisa use text.num
+#pragma unisa use text.fmt
+/* https -- one HTTPS request through cx's own TLS 1.3 client.
+ *
+ * hx_get(u, headers, nheaders, out, cap, outlen, why, whycap)
+ *   u        "https://host[:port]/path?query"
+ *   headers  0 or N strings, each sent as its own header line ("Accept: ...")
+ *   out      receives the WHOLE response as the server sent it: status line,
+ *            headers, blank line, body.  Split it with hx_split.
+ *   returns  0 on a complete response, -errno otherwise, and puts a one-line
+ *            reason in WHY.
+ *
+ * hx_split(raw, n, &head_len, &status, &chunked)
+ *   finds the header terminator, the status code, and whether the body is
+ *   Transfer-Encoding: chunked.
+ *
+ * Deliberately not handled, stated rather than hidden:
+ *   - chunked bodies keep their chunk framing.  hx_split reports `chunked` so a
+ *     caller that cannot decode it can refuse instead of parsing garbage.
+ *   - redirects are not followed; a 3xx comes back as-is.
+ *   - the chain is checked as far as a client can without a trust store (each
+ *     certificate signature against its issuer, leaf host name and validity);
+ *     the root is not compared against a CA store.  That is the same contract
+ *     tools/tls13-get.cx states.
+ *
+ * The TLS plumbing mirrors tools/tls13-get.cx exactly; it is the one place in
+ * unisacc that drives the client against a live server.
+ */
+
+#define HX_REC 16640           /* one TLS record, header included */
+#define HX_MSG 16384           /* a Certificate message is not 4 KiB: z.ai sends more than 4096 */
+#define HX_CERTS 4
+
+/* Leaf-certificate DER SHA-256 pin table for all live HTTPS upstreams.
+ * Any host absent from this table is refused BEFORE connecting (-EACCES), so
+ * credentials/API keys are never transmitted over unanchored TLS.
+ * Replace this table with ext/net/httpc (PEM root store + chain verification)
+ * once httpc B1-B4 lands in unisacc. */
+typedef struct {
+    const char *host;
+    const char *sha256_hex;
+} HxPin;
+
+static const HxPin HX_PINS[] = {
+    { "api.deepseek.com",        "751b4786f7812a4bfac7fd8205a167811e4b69c2827e4f40281d09eef9c125c2" },
+    { "api.z.ai",                "2ef2307353eddddfcc90f3ae2ccf11bf94d17d4ba18957c202f7812356a172d7" },
+    { "www.minimaxi.com",        "f7234b158dfae246cb6351380f6424b2ba49169211c9fcac709c4f5d49ef9bab" },
+    { "cli-chat-proxy.grok.com", "91051410c44e4bd15ff042452256094c132f54d2575fbcb03d4041108304ae1a" },
+    { "www.investing.com",       "2351d9aa7b077cbd71a23c38141e15c7d3b156a47601ff106d09d9e7aac034c9" },
+};
+#define HX_PIN_N ((int)(sizeof HX_PINS / sizeof HX_PINS[0]))
+
+static int hx_host_eq(const char *a, const char *b) {
+    long i = 0;
+    if (!a || !b) return 0;
+    while (a[i] && b[i]) {
+        char ca = a[i], cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+        i++;
+    }
+    return a[i] == 0 && b[i] == 0;
+}
+
+static int hx_ct_eq_hex64(const char *a, const char *b) {
+    unsigned char diff = 0;
+    int i;
+    if (!a || !b) return 0;
+    for (i = 0; i < 64; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca == 0 || cb == 0) return 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0 && a[64] == 0 && b[64] == 0;
+}
+
+int hx_has_pin(const char *host) {
+    int i;
+    if (!host || !host[0]) return 0;
+    for (i = 0; i < HX_PIN_N; i++) {
+        if (hx_host_eq(host, HX_PINS[i].host)) return 1;
+    }
+    return 0;
+}
+
+int hx_verify_leaf_pin(const char *host, const unsigned char *der, long derlen) {
+    char hex[65];
+    int i, matched = 0;
+    if (!host || !host[0] || !der || derlen <= 0) return 0;
+    if (cs_sha256_hex(der, derlen, hex) != 0) return 0;
+    for (i = 0; i < HX_PIN_N; i++) {
+        if (hx_host_eq(host, HX_PINS[i].host) && hx_ct_eq_hex64(hex, HX_PINS[i].sha256_hex))
+            matched = 1;
+    }
+    return matched;
+}
+
+/* N bytes from /dev/urandom.  Non-zero on failure. */
+static int hx_random(unsigned char *out, long n) {
+    int fd = sy_open("/dev/urandom", O_RDONLY, 0);
+    int rc;
+    if (fd < 0) return 1;
+    /* sy_read_full returns 0 on success, -errno when short.  It reads the exact
+       count or reports, so there is no partial-success case to handle. */
+    rc = sy_read_full(fd, out, n);
+    sy_close(fd);
+    return rc == 0 ? 0 : 1;
+}
+
+static int hx_read_full(int fd, unsigned char *buf, long n) {
+    long off = 0, r;
+    while (off < n) {
+        r = sy_recv(fd, buf + off, n - off);
+        if (r < 0) return (int)r;
+        if (r == 0) return -EPIPE;
+        off += r;
+    }
+    return 0;
+}
+
+/* One whole TLS record into REC; its length, or -errno. */
+static long hx_read_record(int fd, unsigned char *rec, long cap) {
+    unsigned char hdr[5];
+    long len;
+    int r = hx_read_full(fd, hdr, 5);
+    if (r) return r;
+    len = ((long)hdr[3] << 8) | (long)hdr[4];
+    if (5 + len > cap) return -EMSGSIZE;
+    memcpy(rec, hdr, 5);
+    r = hx_read_full(fd, rec + 5, len);
+    if (r) return r;
+    return 5 + len;
+}
+
+/* Parse every certificate the server sent and check what a client can without a
+   trust store.  The number of certificates, or -errno. */
+static int hx_check_chain(const unsigned char *msg, long n, const char *host, long now) {
+    cs_tls13_cert_iter it;
+    cs_x509 certs[HX_CERTS];
+    /* cs_x509 holds POINTERS into the DER it was parsed from — it decodes almost
+       nothing.  msg is one handshake buffer that the caller reuses, so every
+       certificate needs its own copy or the later ones overwrite the earlier
+       ones' subject, SAN and signature.  (Symptom when this is missed: the leaf
+       reports a host-name mismatch because its SAN now belongs to the root.) */
+    static unsigned char der_copy[HX_CERTS][4096];
+    const unsigned char *der;
+    long derlen, leaf_derlen = 0;
+    int count = 0, r, i;
+    r = cs_tls13_cert_begin(&it, msg + 4, n - 4);
+    if (r) return r;
+    while (count < HX_CERTS) {
+        der = 0; derlen = 0;
+        r = cs_tls13_cert_next(&it, &der, &derlen);
+        if (r == 1) break;          /* end of certificate_list */
+        if (r < 0) return r;
+        if (!der) break;
+        if (derlen <= 0 || derlen > (long)sizeof der_copy[0]) return -EMSGSIZE;
+        memcpy(der_copy[count], der, (size_t)derlen);
+        if (count == 0) leaf_derlen = derlen;
+        r = cs_x509_parse(der_copy[count], derlen, &certs[count]);
+        if (r) return r;   /* any unparseable cert in chain is refused (no silent truncation) */
+        count++;
+    }
+    if (count == 0) return -EPROTO;
+    /* cs_x509_match_dns and cs_x509_valid_at return 1 for "matches" / "valid"
+       and 0 otherwise — NOT 0-for-success.  Written the other way round this
+       reports a valid certificate as a host-name mismatch. */
+    if (cs_x509_match_dns(&certs[0], host) != 1) return -EHOSTUNREACH;
+    if (cs_x509_valid_at(&certs[0], now) != 1) return -ETIMEDOUT;
+    if (!hx_verify_leaf_pin(host, der_copy[0], leaf_derlen)) return -EACCES;
+    /* A link this client cannot verify is not a failed link.  cs_x509_verify_sig
+       returns -ENOSYS for a signature algorithm ext/crypto/x509.cx does not
+       implement (P-384/P-521, RSA-PSS, SHA-1 — see its header), and real
+       endpoints use them: api.z.ai's chain is ECDSA P-384.  Report the count as
+       negative-of-that-code so the caller keeps the "verified N links" fact and
+       can say the rest was not checked.  Anything else is a real refusal. */
+    for (i = 0; i + 1 < count; i++) {
+        r = cs_x509_verify_sig(&certs[i], &certs[i + 1]);
+        /* -ENOSYS: the signature algorithm is outside what x509.cx implements.
+           -ERANGE: an algorithm it does try, at a size the P-256 path refuses
+           (a P-384 issuer reached through the EC256 branch).  Both mean "this
+           client cannot judge the link", not "the link is forged"; the server's
+           Finished still has to authenticate it. */
+        if (r == -ENOSYS || r == -ERANGE) return -(count);
+        if (r) return r;
+    }
+    return count;
+}
+
+/* The URL taken apart. */
+typedef struct {
+    char host[256];
+    char path[1024];
+    int port;
+} HxUrl;
+
+static int hx_parse_url(const char *u, HxUrl *out) {
+    const char *p, *slash, *colon;
+    long n;
+    memset(out, 0, sizeof *out);
+    out->port = 443;
+    if (!tx_prefixz(u, "https://", 8)) return -EINVAL;
+    p = u + 8;
+    slash = strchr(p, '/');
+    if (!slash) {
+        n = (long)strlen(p);
+        out->path[0] = '/';
+        out->path[1] = 0;
+    } else {
+        n = (long)(slash - p);
+        if (tx_copy(out->path, (long)sizeof out->path, slash, (long)strlen(slash)) < 0) return -ENAMETOOLONG;
+    }
+    if (n <= 0 || n >= (long)sizeof out->host) return -ENAMETOOLONG;
+    memcpy(out->host, p, (size_t)n);
+    out->host[n] = 0;
+    colon = strrchr(out->host, ':');
+    if (colon) {
+        long pl = (long)strlen(colon + 1);
+        if (pl > 0) {
+            out->port = (int)tx_atol(colon + 1);
+            out->host[(long)(colon - out->host)] = 0;
+        }
+    }
+    return (out->host[0] && out->port > 0 && out->port <= 65535) ? 0 : -EINVAL;
+}
+
+/* Copy a reason into WHY without ever cutting mid-word; 0 args means "ok". */
+static void hx_why(char *why, long cap, const char *what, const char *arg) {
+    if (!why || cap <= 0) return;
+    if (arg) tx_snprintf(why, cap, "%s%s", what, arg);
+    else tx_snprintf(why, cap, "%s", what);
+}
+
+static void hx_why_code(char *why, long cap, const char *what, long code) {
+    if (!why || cap <= 0) return;
+    tx_snprintf(why, cap, "%s (%ld)", what, code);
+}
+
+/* One request/response over TLS 1.3.  Body bytes are appended to OUT as they
+   decrypt; the caller owns OUT. */
+static int hx_exchange(int fd, const char *host, HxUrl *u,
+                       char *const *headers, int nheaders,
+                       unsigned char **out, long *outlen, long cap,
+                       char *why, long whycap) {
+    unsigned char priv[32], rand[32];
+    unsigned char payload[HX_REC], rec[HX_REC + 5];
+    unsigned char msg[HX_MSG + 4];
+    unsigned char done[CS_TLS13_HASH];
+    unsigned char *buf = 0;
+    long have = 0, n = 0, len, off, outn;
+    int r, inner, i, chain_unverified = 0;
+    cs_tls13_client cl;
+
+    if (hx_random(priv, 32) || hx_random(rand, 32)) { hx_why(why, whycap, "no entropy", 0); return -EIO; }
+
+    buf = (unsigned char *)malloc((size_t)cap + 1);
+    if (!buf) { hx_why(why, whycap, "out of memory", 0); return -ENOMEM; }
+
+    r = cs_tls13_client_start(&cl, priv, rand, host, tx_len(host, 255), sy_wall_s(), payload, HX_MSG, &n);
+    if (r) { free(buf); hx_why_code(why, whycap, "cannot build the ClientHello", r); return r; }
+    msg[0] = 22; msg[1] = 3; msg[2] = 1;
+    msg[3] = (unsigned char)(n >> 8); msg[4] = (unsigned char)n;
+    for (i = 0; i < n; i++) msg[5 + i] = payload[i];
+    if (sy_send_all(fd, msg, n + 5)) { free(buf); hx_why(why, whycap, "send ClientHello failed", 0); return -EIO; }
+
+    for (;;) {
+        len = hx_read_record(fd, rec, (long)sizeof rec);
+        if (len == -EPIPE) { free(buf); hx_why(why, whycap, "the server closed the connection", 0); return -EPIPE; }
+        if (len < 0) { free(buf); hx_why_code(why, whycap, "read failed", len); return (int)len; }
+        if (rec[0] == 20) continue;                    /* change_cipher_spec */
+
+        if (cl.state == CS_TLS13_CONNECTED) {
+            r = cs_tls13_record_open(&cl.ap_read, rec, len, payload, HX_REC, &outn, &inner);
+            if (r) { free(buf); hx_why_code(why, whycap, "cannot open an application record", r); return r; }
+            if (inner == 23) {
+                if (outn > 0) {
+                    if (have + outn > cap) {
+                        /* Stop cleanly: keep what fits and say so.  A caller that
+                           needs the whole body must raise its cap. */
+                        long room = cap - have;
+                        if (room > 0) { memcpy(buf + have, payload, (size_t)room); have += room; }
+                        hx_why(why, whycap, "response exceeded the caller's cap", 0);
+                        *out = buf; *outlen = have;
+                        return -EFBIG;
+                    }
+                    memcpy(buf + have, payload, (size_t)outn);
+                    have += outn;
+                }
+                continue;
+            }
+            if (inner == 21) {                          /* alert: close_notify ends the body */
+                buf[have] = 0;
+                *out = buf; *outlen = have;
+                if (chain_unverified)
+                    hx_why_code(why, whycap, "chain not fully verified; links seen", chain_unverified);
+                return 0;
+            }
+            continue;                                   /* post-handshake message */
+        }
+
+        if (rec[0] == 22) {                             /* plaintext ServerHello or HRR */
+            off = 0;
+            while (off < len - 5) {
+                long framed = cs_tls13_message(rec + 5 + off, len - 5 - off);
+                if (framed <= 0) { free(buf); hx_why(why, whycap, "truncated handshake message", 0); return -EPROTO; }
+                r = cs_tls13_client_recv(&cl, rec + 5 + off, framed);
+                off += framed;
+                if (r == 1) {                           /* HelloRetryRequest */
+                    r = cs_tls13_client_retry(&cl, priv, payload, HX_MSG, &n);
+                    if (r) { free(buf); hx_why_code(why, whycap, "retry failed", r); return r; }
+                    msg[0] = 22; msg[1] = 3; msg[2] = 1;
+                    msg[3] = (unsigned char)(n >> 8); msg[4] = (unsigned char)n;
+                    for (i = 0; i < n; i++) msg[5 + i] = payload[i];
+                    if (sy_send_all(fd, msg, n + 5)) { free(buf); hx_why(why, whycap, "retry send failed", 0); return -EIO; }
+                    continue;
+                }
+                if (r) { free(buf); hx_why_code(why, whycap, "handshake refused", r); return r; }
+            }
+            continue;
+        }
+        if (rec[0] != 23) { free(buf); hx_why_code(why, whycap, "unexpected outer record type", rec[0]); return -EPROTO; }
+
+        r = cs_tls13_record_open(&cl.hs_read, rec, len, msg, HX_MSG, &outn, &inner);
+        if (r) { free(buf); hx_why_code(why, whycap, "cannot open a handshake record", r); return r; }
+        if (inner != 22) { free(buf); hx_why(why, whycap, "expected a handshake record", 0); return -EPROTO; }
+        off = 0;
+        while (off < outn) {
+            long framed = cs_tls13_message(msg + off, outn - off);
+            if (framed <= 0) { free(buf); hx_why(why, whycap, "truncated inner handshake", 0); return -EPROTO; }
+            if (msg[off] == CS_TLS13_HS_CERTIFICATE) {
+                int count = hx_check_chain(msg + off, framed, host, sy_wall_s());
+                /* Negative means the leaf's name and dates were checked but a
+                   link used a signature algorithm this client cannot verify;
+                   that is a warning, not a refusal, because the handshake still
+                   has to authenticate the server via its Finished. */
+                if (count == 0) { free(buf); hx_why(why, whycap, "certificate refused", 0); return -EPROTO; }
+                if (count == -EHOSTUNREACH) { free(buf); hx_why(why, whycap, "certificate does not name ", host); return count; }
+                if (count == -ETIMEDOUT) { free(buf); hx_why(why, whycap, "certificate is not valid now", 0); return count; }
+                if (count == -EACCES) { free(buf); hx_why(why, whycap, "certificate pin mismatch for ", host); return count; }
+                if (count < 0) {
+                    /* -(count) is the certificate count when a link could not be
+                       verified; a hard -errno is <= -EINVAL and is a refusal. */
+                    int n_ok = -count;
+                    if (n_ok >= 1 && n_ok <= HX_CERTS) chain_unverified = n_ok;
+                    else { free(buf); hx_why_code(why, whycap, "certificate refused", count); return count; }
+                }
+            }
+            r = cs_tls13_client_recv(&cl, msg + off, framed);
+            off += framed;
+            if (r) { free(buf); hx_why_code(why, whycap, "handshake refused", r); return r; }
+        }
+        if (cl.state == CS_TLS13_CONNECTED) {
+            char req[HX_REC];
+            long rn = 0;
+            r = cs_tls13_client_finished(&cl, done);
+            if (r) { free(buf); hx_why_code(why, whycap, "no client Finished", r); return r; }
+            msg[0] = CS_TLS13_HS_FINISHED; msg[1] = 0; msg[2] = 0; msg[3] = (unsigned char)CS_TLS13_HASH;
+            for (i = 0; i < CS_TLS13_HASH; i++) msg[4 + i] = done[i];
+            n = cs_tls13_record_seal(&cl.hs_write, 22, msg, 4 + CS_TLS13_HASH, rec, (long)sizeof rec);
+            if (n < 0) { free(buf); hx_why_code(why, whycap, "cannot seal the Finished", n); return (int)n; }
+            if (sy_send_all(fd, rec, n)) { free(buf); hx_why(why, whycap, "Finished send failed", 0); return -EIO; }
+
+            rn += (long)tx_snprintf(req + rn, sizeof req - (size_t)rn, "GET %s HTTP/1.1\r\n", u->path);
+            rn += (long)tx_snprintf(req + rn, sizeof req - (size_t)rn, "Host: %s\r\n", host);
+            rn += (long)tx_snprintf(req + rn, sizeof req - (size_t)rn, "Connection: close\r\n");
+            for (i = 0; i < nheaders; i++) {
+                long hl = (long)strlen(headers[i]);
+                if (rn + hl + 3 >= (long)sizeof req) break;
+                memcpy(req + rn, headers[i], (size_t)hl);
+                rn += hl;
+                req[rn++] = '\r'; req[rn++] = '\n';
+            }
+            rn += (long)tx_snprintf(req + rn, sizeof req - (size_t)rn, "\r\n");
+
+            n = cs_tls13_record_seal(&cl.ap_write, 23, req, rn, rec, (long)sizeof rec);
+            if (n < 0) { free(buf); hx_why_code(why, whycap, "cannot seal the request", n); return (int)n; }
+            if (sy_send_all(fd, rec, n)) { free(buf); hx_why(why, whycap, "request send failed", 0); return -EIO; }
+        }
+    }
+}
+
+/* ── injectable transport ────────────────────────────────────────────────
+ *
+ * hx_get talks to a real TLS peer.  That is right for production and useless for a
+ * test: a collector's reply handling cannot be exercised without a network, and the
+ * .ts equivalent lets a test pass `fetch`.  This is that seam, added after cc
+ * approved the shape (2026-11-21).
+ *
+ * THE CONTRACT, for both the built-in and any replacement:
+ *
+ *   - the reply is written into CALLER-OWNED memory obtained from cx_alloc; the
+ *     caller frees it with cx_free.  A transport that mallocs must be freed the same
+ *     way it was allocated, which is why the seam names one allocator.
+ *   - CAP is honoured.  CAP <= 0 means "no limit" (matching hx_get, where 0 has
+ *     always meant "the caller will take whatever comes").  A reply larger than a
+ *     POSITIVE cap returns -ENOSPC with a named reason and no body; it is never
+ *     silently truncated.
+ *   - the return value is the ONLY status: 0, or -errno.  There is deliberately no
+ *     rc field in HxReply, because two places to say the same thing is one place to
+ *     disagree.
+ *   - WHY receives a one-line reason on failure.
+ *
+ * NOT configurable by environment: a transport that can be swapped by an env var is
+ * a data source that can be swapped by anything that can set one.  Using a fake
+ * transport has to be visible in the source of the caller.
+ *
+ * The memory contract uses cx_alloc/cx_free rather than malloc/free so that a
+ * transport written in another module cannot mismatch the pair.  cx_alloc is in the
+ * prelude and is what the rest of this file already uses for buffers.
+ */
+
+typedef struct {
+    unsigned char *body;      /* caller-owned, from cx_alloc */
+    long bodylen;
+    char why[256];            /* one line on failure; empty on success */
+} HxReply;
+
+typedef struct HxTransport {
+    /* Returns 0 or -errno.  Must obey CAP and the ownership rule above. */
+    int (*get)(void *ud, const char *url, char *const *headers, int nheaders,
+               HxReply *out, long cap);
+    void *ud;
+} HxTransport;
+
+/* The real transport: one TLS 1.3 exchange. */
+static int hx_real_get(void *ud, const char *url, char *const *headers, int nheaders,
+                       HxReply *out, long cap) {
+    HxUrl u;
+    sy_addr_t addrs[8];
+    int fd = -1, n, i, r;
+    unsigned char *raw = 0;
+    long rawlen = 0;
+
+    (void)ud;
+    if (!out) return -EINVAL;
+    out->body = 0;
+    out->bodylen = 0;
+    out->why[0] = 0;
+
+    r = hx_parse_url(url, &u);
+    if (r) { hx_why(out->why, (long)sizeof out->why, "needs an https:// URL with a host", 0); return r; }
+    if (!hx_has_pin(u.host)) {
+        hx_why(out->why, (long)sizeof out->why, "no TLS pin for host ", u.host);
+        return -EACCES;
+    }
+
+    n = sy_resolve(u.host, u.port, 0, addrs, 8);
+    if (n <= 0) { hx_why(out->why, (long)sizeof out->why, "cannot resolve ", u.host); return -EHOSTUNREACH; }
+    {
+        const char *ms = getenv("HX_CONNECT_MS");
+        long budget = (ms && ms[0]) ? tx_atol(ms) : 20000;
+        if (budget <= 0) budget = 20000;
+        for (i = 0; i < n && fd < 0; i++) fd = sy_tcp_connect_to(&addrs[i], budget);
+    }
+    if (fd < 0) { hx_why(out->why, (long)sizeof out->why, "cannot connect to ", u.host); return fd; }
+
+    r = hx_exchange(fd, u.host, &u, headers, nheaders, &raw, &rawlen, cap,
+                    out->why, (long)sizeof out->why);
+    sy_close(fd);
+    if (r != 0) { free(raw); return r; }
+    out->body = raw;
+    out->bodylen = rawlen;
+    return 0;
+}
+
+static const HxTransport HX_REAL = { hx_real_get, 0 };
+
+/* hx_get_with: one GET through TRANSPORT, or the built-in one when T is 0.
+ *
+ * The out-params mirror hx_get exactly (the transport's reply is copied into them)
+ * so there is one success shape for callers, whether or not a transport was passed.
+ * On success *OUT is caller-owned; free it with free() — the prelude's allocator,
+ * which is what hx_get has always used. */
+int hx_get_with(const HxTransport *t, const char *url, char *const *headers,
+                int nheaders, unsigned char **out, long *outlen, long cap,
+                char *why, long whycap) {
+    HxReply rep;
+
+    if (out) *out = 0;
+    if (outlen) *outlen = 0;
+    if (why && whycap > 0) why[0] = 0;
+    if (!out || !outlen) return -EINVAL;
+    if (!t) t = &HX_REAL;
+    if (!t->get) { hx_why(why, whycap, "transport has no get", 0); return -EINVAL; }
+
+    memset(&rep, 0, sizeof rep);
+    {
+        int r = t->get(t->ud, url, headers, nheaders, &rep, cap);
+        if (r != 0) {
+            if (rep.why[0]) { if (why && whycap > 0) snprintf(why, (size_t)whycap, "%s", rep.why); }
+            else hx_why_code(why, whycap, "transport failed", -r);
+            if (rep.body) free(rep.body);
+            return r;
+        }
+    }
+
+    /* CAP is re-checked here, not trusted: a transport that ignores it must not be
+       able to hand this function an over-size buffer that the caller then treats as
+       valid.  A named error, never a truncation. */
+    if (cap > 0 && rep.bodylen > cap) {
+        if (rep.body) free(rep.body);
+        if (why && whycap > 0) snprintf(why, (size_t)whycap,
+                                        "reply is %ld bytes, over the caller's cap %ld",
+                                        rep.bodylen, cap);
+        return -ENOSPC;
+    }
+    *out = rep.body;
+    *outlen = rep.bodylen;
+    return 0;
+}
+
+/* One HTTPS GET.  See the file header for the contract. */
+int hx_get(const char *url, char *const *headers, int nheaders,
+           unsigned char **out, long *outlen, long cap, char *why, long whycap) {
+    return hx_get_with(0, url, headers, nheaders, out, outlen, cap, why, whycap);
+}
+
+/* Find the parts of a raw response.  HEAD_LEN is the offset just past the blank
+   line; STATUS is the numeric code (0 when unparsable); CHUNKED is 1 when the
+   body is Transfer-Encoding: chunked.  0, or -errno when no headers were found. */
+/* Case-insensitive substring search over HEAD[0..N).  Header names and coding
+   tokens compare case-insensitively; this is the one place that needs it. */
+static int hx_has_ci(const char *head, long n, const char *needle) {
+    long nn = (long)strlen(needle), i;
+    if (!head || nn == 0 || n < nn) return 0;
+    for (i = 0; i + nn <= n; i++) {
+        long j;
+        for (j = 0; j < nn; j++) {
+            char a = head[i + j], b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+        }
+        if (j == nn) return 1;
+    }
+    return 0;
+}
+
+int hx_split(const unsigned char *raw, long n, long *head_len, int *status, int *chunked) {
+    long k;
+    if (head_len) *head_len = 0;
+    if (status) *status = 0;
+    if (chunked) *chunked = 0;
+    if (!raw || n <= 0) return -EINVAL;
+
+    for (k = 0; k + 3 < n; k++) {
+        if (raw[k] == '\r' && raw[k + 1] == '\n' && raw[k + 2] == '\r' && raw[k + 3] == '\n') {
+            long end = k + 4;
+            if (head_len) *head_len = end;
+            /* "HTTP/1.1 200 OK" */
+            if (status && n > 12) {
+                long i = 0, code = 0;
+                while (i < end && raw[i] != ' ') i++;
+                i++;
+                while (i < end && raw[i] >= '0' && raw[i] <= '9' && i < 16) {
+                    code = code * 10 + (raw[i] - '0');
+                    i++;
+                }
+                *status = (int)code;
+            }
+            if (chunked) {
+                /* HTTP header names and the transfer-coding token are BOTH
+                   case-insensitive (RFC 9110 §5.1), and a server is free to send
+                   "Transfer-Encoding: CHUNKED".  The first version matched the
+                   lowercase spellings literally, so a chunked body announced in
+                   capitals came back as not-chunked — the caller would then hand
+                   the chunk framing to a body parser. */
+                const char *head = (const char *)raw;
+                if (hx_has_ci(head, end, "transfer-encoding:") &&
+                    hx_has_ci(head, end, "chunked")) *chunked = 1;
+            }
+            return 0;
+        }
+    }
+    return -ENODATA;
+}

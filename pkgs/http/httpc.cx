@@ -1,0 +1,751 @@
+#pragma unisa module httpc
+#pragma unisa use sys.fs
+#pragma unisa use sys.time
+#pragma unisa use sysx.net
+#pragma unisa use mem.heap
+#pragma unisa use text.text
+#pragma unisa use textx.chunked
+#pragma unisa use http.httperr
+#pragma unisa use http.httpurl
+#pragma unisa use http.x509chain
+#pragma unisa use http.tlsconn
+/* httpc -- HTTP/1.1 + HTTPS (TLS 1.3) streaming & buffered client (B2+B3+B4).
+ *
+ * Features:
+ *   - Strict RFC 9112 framing: rejects TE+CL, conflicting multiple CL,
+ *     malformed status line, CR/LF injection in request headers/method.
+ *   - Streaming Transfer-Encoding: chunked via textx.chunked (dk_feed).
+ *   - Enforces conn_ms, hdr_ms, idle_ms timeouts and max_hdr, max_body caps.
+ *   - 1xx interim responses skipped; 3xx returned as-is (no auto-redirect).
+ *   - Non-zero return from on_hdr or on_data aborts immediately with HC_ECANCEL.
+ *   - Optional req->resolved_ip bypasses DNS (uses sy_addr_parse directly).
+ *   - HTTPS (https://) via lib.tlsconn + lib.x509chain: fail-closed HC_ETLS_NOTRUST
+ *     unless req->tls_pins (npins > 0) and/or req->ca_pem_path is supplied.
+ */
+
+enum {
+    HC_DEF_CONN_MS  = 5000,
+    HC_DEF_HDR_MS   = 15000,
+    HC_DEF_IDLE_MS  = 30000,
+    HC_DEF_MAX_HDR  = 65536,
+    HC_DEF_MAX_BODY = 16 * 1024 * 1024
+};
+
+typedef struct {
+    const char *method;          /* NULL => "GET" */
+    const char *url;             /* required */
+    const char *const *hdrs;     /* "Name: Value" lines, no CR/LF */
+    int nhdrs;
+    const char *body;            /* optional request body */
+    long body_len;               /* >= 0 */
+    long conn_ms;                /* <= 0 => HC_DEF_CONN_MS */
+    long hdr_ms;                 /* <= 0 => HC_DEF_HDR_MS */
+    long idle_ms;                /* <= 0 => HC_DEF_IDLE_MS */
+    long max_hdr;                /* <= 0 => HC_DEF_MAX_HDR */
+    long max_body;               /* 0 => HC_DEF_MAX_BODY; <0 => unlimited (stream) */
+    const char *resolved_ip;     /* optional IPv4/IPv6 literal; skips DNS */
+    const char *const *tls_pins; /* B3: hex SHA-256 leaf DER or SPKI pins */
+    int npins;
+    const char *ca_pem_path;     /* B4: PEM root CA bundle path */
+} HcReq;
+
+typedef struct {
+    int status;
+    char *raw_hdrs;
+    long raw_hdrs_len;
+    char *body;
+    long body_len;
+} HcResp;
+
+typedef int (*HcHdrCb)(int status, const char *raw_hdrs, long raw_hdrs_len, void *ud);
+typedef int (*HcDataCb)(const char *chunk, long len, void *ud);
+
+static void hc_set_err(char *err, long cap, const char *msg) {
+    long n;
+    if (!err || cap <= 0) return;
+    if (!msg) { err[0] = 0; return; }
+    n = (long)strlen(msg);
+    if (n >= cap) n = cap - 1;
+    memcpy(err, msg, (size_t)n);
+    err[n] = 0;
+}
+
+static char hc_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static int hc_ieq_n(const char *s, long n, const char *lit) {
+    long ln = (long)strlen(lit), i;
+    if (n != ln) return 0;
+    for (i = 0; i < n; i++) {
+        if (hc_lower(s[i]) != hc_lower(lit[i])) return 0;
+    }
+    return 1;
+}
+
+static int hc_icontains(const char *s, long n, const char *needle) {
+    long nn = (long)strlen(needle), i, j;
+    if (nn == 0) return 1;
+    if (n < nn) return 0;
+    for (i = 0; i <= n - nn; i++) {
+        int ok = 1;
+        for (j = 0; j < nn; j++) {
+            if (hc_lower(s[i + j]) != hc_lower(needle[j])) { ok = 0; break; }
+        }
+        if (ok) return 1;
+    }
+    return 0;
+}
+
+static int hc_parse_u64_strict(const char *s, long n, long *out) {
+    long i = 0, v = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\t')) i++;
+    while (n > i && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    if (i >= n) return -1;
+    for (; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        if (v > (9000000000000000000L - (s[i] - '0')) / 10) return -1;
+        v = v * 10 + (s[i] - '0');
+    }
+    *out = v;
+    return 0;
+}
+
+static int hc_valid_method(const char *m) {
+    long i, n;
+    if (!m || !m[0]) return 0;
+    n = (long)strlen(m);
+    if (n > 32) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)m[i];
+        if (c <= 0x20 || c >= 0x7f) return 0;
+    }
+    return 1;
+}
+
+static int hc_valid_hdr_line(const char *h, long *colon_out) {
+    long i, n, col = -1;
+    if (!h) return 0;
+    n = (long)strlen(h);
+    if (n == 0) return 0;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)h[i];
+        if (c == '\r' || c == '\n' || c == 0) return 0;
+        if (c == ':' && col < 0) col = i;
+    }
+    if (col <= 0) return 0;
+    if (colon_out) *colon_out = col;
+    return 1;
+}
+
+void hc_resp_free(HcResp *r) {
+    if (!r) return;
+    if (r->raw_hdrs) mm_free(r->raw_hdrs);
+    if (r->body) mm_free(r->body);
+    memset(r, 0, sizeof *r);
+}
+
+/* Case-insensitive lookup of the first matching header value in raw_hdrs.
+ * Returns value length (>= 0) on hit, or -1 if not found / buffer too small. */
+int hc_hdr_get(const char *raw_hdrs, long raw_hdrs_len, const char *name, char *out, long cap) {
+    long pos = 0;
+    if (!raw_hdrs || raw_hdrs_len < 0 || !name || !name[0] || !out || cap <= 0) return -1;
+    out[0] = 0;
+    while (pos < raw_hdrs_len) {
+        long lend = pos, col = -1, i;
+        while (lend < raw_hdrs_len && raw_hdrs[lend] != '\n') lend++;
+        long llen = lend - pos;
+        if (llen > 0 && raw_hdrs[pos + llen - 1] == '\r') llen--;
+        for (i = 0; i < llen; i++) {
+            if (raw_hdrs[pos + i] == ':') { col = i; break; }
+        }
+        if (col > 0 && hc_ieq_n(raw_hdrs + pos, col, name)) {
+            long vs = pos + col + 1, ve = pos + llen;
+            while (vs < ve && (raw_hdrs[vs] == ' ' || raw_hdrs[vs] == '\t')) vs++;
+            while (ve > vs && (raw_hdrs[ve - 1] == ' ' || raw_hdrs[ve - 1] == '\t')) ve--;
+            long vlen = ve - vs;
+            if (vlen >= cap) return -1;
+            if (vlen > 0) memcpy(out, raw_hdrs + vs, (size_t)vlen);
+            out[vlen] = 0;
+            return (int)vlen;
+        }
+        pos = (lend < raw_hdrs_len) ? (lend + 1) : raw_hdrs_len;
+    }
+    return -1;
+}
+
+typedef struct {
+    char *buf;
+    long len;
+    long cap;
+} HcBuf;
+
+static void hcb_free(HcBuf *b) {
+    if (b->buf) mm_free(b->buf);
+    b->buf = NULL; b->len = 0; b->cap = 0;
+}
+
+static int hcb_append(HcBuf *b, const char *s, long n) {
+    if (n <= 0) return 0;
+    if (b->len + n + 1 > b->cap) {
+        long ncap = b->cap ? b->cap * 2 : 1024;
+        while (ncap < b->len + n + 1) ncap *= 2;
+        char *nb = (char *)mm_grow(b->buf, ncap);
+        if (!nb) return HC_ENOMEM;
+        b->buf = nb;
+        b->cap = ncap;
+    }
+    memcpy(b->buf + b->len, s, (size_t)n);
+    b->len += n;
+    b->buf[b->len] = 0;
+    return 0;
+}
+
+static int hcb_appstr(HcBuf *b, const char *s) {
+    return hcb_append(b, s, (long)strlen(s));
+}
+
+static int hc_is_ipv6_host(const char *h) {
+    long i, n = (long)strlen(h);
+    for (i = 0; i < n; i++) {
+        if (h[i] == ':') return 1;
+    }
+    return 0;
+}
+
+static int hc_build_request(const HcReq *req, const HcUrl *u, HcBuf *out) {
+    const char *method = (req->method && req->method[0]) ? req->method : "GET";
+    int has_host = 0, has_conn = 0, has_cl = 0, i;
+    char numbuf[32];
+
+    if (!hc_valid_method(method)) return HC_EINVAL;
+    for (i = 0; i < req->nhdrs; i++) {
+        long col = -1;
+        if (!hc_valid_hdr_line(req->hdrs[i], &col)) return HC_EINVAL;
+        if (hc_ieq_n(req->hdrs[i], col, "host")) has_host = 1;
+        else if (hc_ieq_n(req->hdrs[i], col, "connection")) has_conn = 1;
+        else if (hc_ieq_n(req->hdrs[i], col, "content-length")) has_cl = 1;
+    }
+
+    if (hcb_appstr(out, method)) return HC_ENOMEM;
+    if (hcb_appstr(out, " ")) return HC_ENOMEM;
+    if (hcb_appstr(out, u->path_query)) return HC_ENOMEM;
+    if (hcb_appstr(out, " HTTP/1.1\r\n")) return HC_ENOMEM;
+
+    if (!has_host) {
+        int def_port = u->is_https ? 443 : 80;
+        if (hcb_appstr(out, "Host: ")) return HC_ENOMEM;
+        if (hc_is_ipv6_host(u->host)) {
+            if (hcb_appstr(out, "[") || hcb_appstr(out, u->host) || hcb_appstr(out, "]")) return HC_ENOMEM;
+        } else {
+            if (hcb_appstr(out, u->host)) return HC_ENOMEM;
+        }
+        if (u->port != def_port) {
+            if (cx_fmt(numbuf, sizeof numbuf, ":%d", u->port)) return HC_EINVAL;
+            if (hcb_appstr(out, numbuf)) return HC_ENOMEM;
+        }
+        if (hcb_appstr(out, "\r\n")) return HC_ENOMEM;
+    }
+
+    if (!has_conn) {
+        if (hcb_appstr(out, "Connection: close\r\n")) return HC_ENOMEM;
+    }
+
+    if (!has_cl && (req->body_len > 0 || hc_ieq_n(method, (long)strlen(method), "post") ||
+                    hc_ieq_n(method, (long)strlen(method), "put") ||
+                    hc_ieq_n(method, (long)strlen(method), "patch"))) {
+        if (cx_fmt(numbuf, sizeof numbuf, "Content-Length: %ld\r\n", req->body_len)) return HC_EINVAL;
+        if (hcb_appstr(out, numbuf)) return HC_ENOMEM;
+    }
+
+    for (i = 0; i < req->nhdrs; i++) {
+        if (hcb_appstr(out, req->hdrs[i])) return HC_ENOMEM;
+        if (hcb_appstr(out, "\r\n")) return HC_ENOMEM;
+    }
+    if (hcb_appstr(out, "\r\n")) return HC_ENOMEM;
+    return HC_OK;
+}
+
+static int hc_connect_plain(const HcReq *req, const HcUrl *u, long conn_ms, int *fd_out, char *err, long errcap) {
+    sy_addr_t addrs[8];
+    int naddr = 0, i, last_rc = -ECONNREFUSED;
+    long deadline = sy_now_ms() + conn_ms;
+
+    if (req->resolved_ip && req->resolved_ip[0]) {
+        if (sy_addr_parse(&addrs[0], req->resolved_ip, u->port) != 0) {
+            hc_set_err(err, errcap, "invalid resolved_ip");
+            return HC_EINVAL;
+        }
+        naddr = 1;
+    } else {
+        naddr = sy_resolve(u->host, u->port, 0, addrs, 8);
+        if (naddr <= 0) {
+            hc_set_err(err, errcap, sy_net_error(naddr));
+            return HC_EDNS;
+        }
+    }
+
+    for (i = 0; i < naddr; i++) {
+        long rem = deadline - sy_now_ms();
+        int fd;
+        if (rem <= 0) {
+            hc_set_err(err, errcap, "connect timeout");
+            return HC_ETIMEOUT_CONN;
+        }
+        fd = sy_tcp_connect_to(&addrs[i], rem);
+        if (fd >= 0) {
+            *fd_out = fd;
+            return HC_OK;
+        }
+        last_rc = fd;
+    }
+
+    if (last_rc == -ETIMEDOUT) {
+        hc_set_err(err, errcap, "connect timeout");
+        return HC_ETIMEOUT_CONN;
+    }
+    hc_set_err(err, errcap, sy_net_error(last_rc));
+    return HC_ECONN;
+}
+
+/* Find "\r\n\r\n" in buf[0..len). Returns index of first '\r', or -1. */
+static long hc_find_hdr_end(const char *buf, long len) {
+    long i;
+    for (i = 0; i + 3 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+            return i;
+    }
+    return -1;
+}
+
+typedef struct {
+    int status;
+    int has_te;
+    int is_chunked;
+    int has_cl;
+    long content_length;
+    long raw_off;
+    long raw_len;
+} HcParsedHdr;
+
+static int hc_parse_resp_hdrs(const char *buf, long hdr_end, HcParsedHdr *out) {
+    long pos = 0, sl_end = 0;
+    int s = 0;
+    memset(out, 0, sizeof *out);
+
+    while (sl_end < hdr_end && buf[sl_end] != '\n') sl_end++;
+    long sl_len = sl_end;
+    if (sl_len > 0 && buf[sl_len - 1] == '\r') sl_len--;
+    /* Expect "HTTP/1.0 DDD" or "HTTP/1.1 DDD" */
+    if (sl_len < 12) return HC_EPROTO;
+    if (!(hc_ieq_n(buf, 8, "http/1.1") || hc_ieq_n(buf, 8, "http/1.0"))) return HC_EPROTO;
+    if (buf[8] != ' ') return HC_EPROTO;
+    if (buf[9] < '1' || buf[9] > '5' || buf[10] < '0' || buf[10] > '9' || buf[11] < '0' || buf[11] > '9')
+        return HC_EPROTO;
+    if (sl_len > 12 && buf[12] != ' ') return HC_EPROTO;
+    s = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
+    out->status = s;
+
+    pos = (sl_end < hdr_end) ? (sl_end + 1) : hdr_end;
+    out->raw_off = pos;
+    out->raw_len = hdr_end - pos;
+
+    while (pos < hdr_end) {
+        long lend = pos, col = -1, i;
+        while (lend < hdr_end && buf[lend] != '\n') lend++;
+        long llen = lend - pos;
+        if (llen > 0 && buf[pos + llen - 1] == '\r') llen--;
+        if (llen > 0) {
+            for (i = 0; i < llen; i++) {
+                if (buf[pos + i] == ':') { col = i; break; }
+            }
+            if (col <= 0) return HC_EPROTO;
+            const char *name = buf + pos;
+            const char *val = buf + pos + col + 1;
+            long vlen = llen - col - 1;
+            if (hc_ieq_n(name, col, "transfer-encoding")) {
+                out->has_te = 1;
+                if (hc_icontains(val, vlen, "chunked")) out->is_chunked = 1;
+            } else if (hc_ieq_n(name, col, "content-length")) {
+                long cl = 0;
+                if (hc_parse_u64_strict(val, vlen, &cl) != 0) return HC_EPROTO;
+                if (out->has_cl && cl != out->content_length) return HC_EPROTO;
+                out->has_cl = 1;
+                out->content_length = cl;
+            }
+        }
+        pos = (lend < hdr_end) ? (lend + 1) : hdr_end;
+    }
+
+    if (out->has_te && out->has_cl) return HC_EPROTO;
+    if (out->has_te && !out->is_chunked) return HC_EPROTO;
+    return HC_OK;
+}
+
+static long hc_recv_timed(int fd, char *buf, long cap, long timeout_ms, int timeout_rc) {
+    int r = sy_readable(fd, timeout_ms);
+    if (r < 0) return HC_EIO;
+    if (r == 0) return timeout_rc;
+    long n = sy_recv(fd, buf, cap);
+    if (n < 0) return HC_EIO;
+    return n;
+}
+
+static int hc_io_send(int fd, HcTlsConn *tc, const void *buf, long n) {
+    if (tc) return hc_tls_write_all(tc, buf, n);
+    return sy_send_all(fd, buf, n) == 0 ? HC_OK : HC_EIO;
+}
+
+static long hc_io_recv(int fd, HcTlsConn *tc, char *buf, long cap, long timeout_ms, int timeout_rc) {
+    if (tc) return hc_tls_read(tc, buf, cap, timeout_ms, timeout_rc);
+    return hc_recv_timed(fd, buf, cap, timeout_ms, timeout_rc);
+}
+
+static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_body, long *total_body,
+                           HcDataCb on_data, void *ud, int *done_out) {
+    unsigned char outbuf[8192];
+    long off = 0;
+    while (off < inlen) {
+        long consumed = 0, outlen = 0;
+        long r = dk_feed(dk, (const unsigned char *)(in + off), inlen - off, &consumed,
+                         outbuf, (long)sizeof outbuf, &outlen);
+        if (r < 0) return HC_ECHUNK;
+        if (outlen > 0) {
+            *total_body += outlen;
+            if (max_body > 0 && *total_body > max_body) return HC_ETOO_LARGE;
+            if (on_data && on_data((const char *)outbuf, outlen, ud) != 0) return HC_ECANCEL;
+        }
+        off += consumed;
+        if (r == DK_END) {
+            *done_out = 1;
+            return HC_OK;
+        }
+        if (r == DK_NEED_IN && consumed == 0) break;
+    }
+    return HC_OK;
+}
+
+int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap) {
+    HcUrl u;
+    HcBuf reqbuf;
+    HcParsedHdr ph;
+    HcTrustStore ts;
+    HcTlsConn *tc = NULL;
+    const char *method;
+    long conn_ms, hdr_ms, idle_ms, max_hdr, max_body;
+    int fd = -1, rc = HC_OK;
+    char *hbuf = NULL;
+    long hlen = 0, hcap = 0, hdr_end = -1;
+    long hdr_deadline;
+
+    hc_set_err(err, errcap, "");
+    memset(&reqbuf, 0, sizeof reqbuf);
+    hc_trust_init(&ts);
+
+    if (!req || !req->url || req->body_len < 0 || (req->body_len > 0 && !req->body) ||
+        req->nhdrs < 0 || (req->nhdrs > 0 && !req->hdrs)) {
+        hc_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+
+    rc = hc_parse_url(req->url, &u);
+    if (rc != HC_OK) {
+        hc_set_err(err, errcap, hc_strerror(rc));
+        return rc;
+    }
+
+    conn_ms  = req->conn_ms > 0 ? req->conn_ms : HC_DEF_CONN_MS;
+    hdr_ms   = req->hdr_ms  > 0 ? req->hdr_ms  : HC_DEF_HDR_MS;
+    idle_ms  = req->idle_ms > 0 ? req->idle_ms : HC_DEF_IDLE_MS;
+    max_hdr  = req->max_hdr > 0 ? req->max_hdr : HC_DEF_MAX_HDR;
+    max_body = req->max_body == 0 ? HC_DEF_MAX_BODY : req->max_body; /* <0 => unlimited */
+    method   = (req->method && req->method[0]) ? req->method : "GET";
+
+    if (u.is_https) {
+        int has_pins = (req->tls_pins && req->npins > 0);
+        int has_ca   = (req->ca_pem_path && req->ca_pem_path[0]);
+        if (!has_pins && !has_ca) {
+            hc_set_err(err, errcap, hc_strerror(HC_ETLS_NOTRUST));
+            return HC_ETLS_NOTRUST;
+        }
+        if (has_ca) {
+            int loaded = hc_trust_load_file(&ts, req->ca_pem_path);
+            if (loaded < 0) {
+                rc = loaded;
+                hc_set_err(err, errcap, hc_strerror(rc));
+                goto cleanup;
+            }
+            if (ts.count == 0 && !has_pins) {
+                rc = HC_ETLS_NOTRUST;
+                hc_set_err(err, errcap, hc_strerror(rc));
+                goto cleanup;
+            }
+        }
+    }
+
+    rc = hc_build_request(req, &u, &reqbuf);
+    if (rc != HC_OK) {
+        hc_set_err(err, errcap, hc_strerror(rc));
+        goto cleanup;
+    }
+
+    rc = hc_connect_plain(req, &u, conn_ms, &fd, err, errcap);
+    if (rc != HC_OK) {
+        goto cleanup;
+    }
+
+    sy_sockopt_set(fd, SY_SO_SNDTIMEO_MS, idle_ms);
+
+    if (u.is_https) {
+        tc = (HcTlsConn *)mm_alloc((long)sizeof(HcTlsConn));
+        if (!tc) { rc = HC_ENOMEM; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
+        rc = hc_tls_handshake(tc, fd, u.host, conn_ms, req->tls_pins, req->npins,
+                              ts.count > 0 ? &ts : NULL, err, errcap);
+        if (rc != HC_OK) goto cleanup;
+    }
+
+    rc = hc_io_send(fd, tc, reqbuf.buf, reqbuf.len);
+    if (rc != HC_OK) {
+        hc_set_err(err, errcap, "failed to send request headers");
+        goto cleanup;
+    }
+    if (req->body_len > 0) {
+        rc = hc_io_send(fd, tc, req->body, req->body_len);
+        if (rc != HC_OK) {
+            hc_set_err(err, errcap, "failed to send request body");
+            goto cleanup;
+        }
+    }
+    hcb_free(&reqbuf);
+
+    /* Read response headers (looping past 1xx interim responses). */
+    hcap = 4096;
+    if (hcap > max_hdr + 16) hcap = max_hdr + 16;
+    hbuf = (char *)mm_alloc(hcap);
+    if (!hbuf) { rc = HC_ENOMEM; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
+
+    hdr_deadline = sy_now_ms() + hdr_ms;
+    for (;;) {
+        hdr_end = hc_find_hdr_end(hbuf, hlen);
+        if (hdr_end >= 0) {
+            if (hdr_end > max_hdr) {
+                rc = HC_ETOO_LARGE;
+                hc_set_err(err, errcap, "response headers exceeded max_hdr");
+                goto cleanup;
+            }
+            rc = hc_parse_resp_hdrs(hbuf, hdr_end, &ph);
+            if (rc != HC_OK) {
+                hc_set_err(err, errcap, hc_strerror(rc));
+                goto cleanup;
+            }
+            if (ph.status >= 100 && ph.status <= 199 && ph.status != 101) {
+                long next = hdr_end + 4;
+                long rem = hlen - next;
+                if (rem > 0) memmove(hbuf, hbuf + next, (size_t)rem);
+                hlen = rem;
+                continue;
+            }
+            break;
+        }
+        if (hlen > max_hdr) {
+            rc = HC_ETOO_LARGE;
+            hc_set_err(err, errcap, "response headers exceeded max_hdr");
+            goto cleanup;
+        }
+        if (hlen == hcap) {
+            long ncap = hcap * 2;
+            if (ncap > max_hdr + 4096) ncap = max_hdr + 4096;
+            char *nb = (char *)mm_grow(hbuf, ncap);
+            if (!nb) { rc = HC_ENOMEM; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
+            hbuf = nb;
+            hcap = ncap;
+        }
+        long rem_ms = hdr_deadline - sy_now_ms();
+        if (rem_ms <= 0) {
+            rc = HC_ETIMEOUT_HDR;
+            hc_set_err(err, errcap, hc_strerror(rc));
+            goto cleanup;
+        }
+        long n = hc_io_recv(fd, tc, hbuf + hlen, hcap - hlen, rem_ms, HC_ETIMEOUT_HDR);
+        if (n < 0) {
+            rc = (int)n;
+            hc_set_err(err, errcap, hc_strerror(rc));
+            goto cleanup;
+        }
+        if (n == 0) {
+            rc = HC_EPROTO;
+            hc_set_err(err, errcap, "unexpected EOF while reading response headers");
+            goto cleanup;
+        }
+        hlen += n;
+    }
+
+    if (on_hdr) {
+        if (on_hdr(ph.status, hbuf + ph.raw_off, ph.raw_len, ud) != 0) {
+            rc = HC_ECANCEL;
+            hc_set_err(err, errcap, hc_strerror(rc));
+            goto cleanup;
+        }
+    }
+
+    /* Bodyless responses (HEAD, 204, 304, 1xx). */
+    if (hc_ieq_n(method, (long)strlen(method), "head") ||
+        ph.status == 204 || ph.status == 304 || (ph.status >= 100 && ph.status < 200)) {
+        rc = HC_OK;
+        goto cleanup;
+    }
+
+    {
+        const char *extra = hbuf + hdr_end + 4;
+        long extra_len = hlen - (hdr_end + 4);
+        long total_body = 0;
+        char rbuf[8192];
+
+        if (ph.is_chunked) {
+            dk_state dk;
+            int done = 0;
+            dk_init(&dk);
+            if (extra_len > 0) {
+                rc = hc_feed_chunked(&dk, extra, extra_len, max_body, &total_body, on_data, ud, &done);
+                if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
+            }
+            while (!done) {
+                long n = hc_io_recv(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, HC_ETIMEOUT_IDLE);
+                if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
+                if (n == 0) {
+                    if (dk_end(&dk) == 0) { done = 1; break; }
+                    rc = HC_ECHUNK;
+                    hc_set_err(err, errcap, "truncated chunked response");
+                    goto cleanup;
+                }
+                rc = hc_feed_chunked(&dk, rbuf, n, max_body, &total_body, on_data, ud, &done);
+                if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
+            }
+            rc = HC_OK;
+        } else if (ph.has_cl) {
+            long rem = ph.content_length;
+            if (max_body > 0 && rem > max_body) {
+                rc = HC_ETOO_LARGE;
+                hc_set_err(err, errcap, "Content-Length exceeds max_body");
+                goto cleanup;
+            }
+            if (extra_len > 0 && rem > 0) {
+                long take = extra_len < rem ? extra_len : rem;
+                total_body += take;
+                rem -= take;
+                if (on_data && on_data(extra, take, ud) != 0) {
+                    rc = HC_ECANCEL; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
+                }
+            }
+            while (rem > 0) {
+                long want = rem < (long)sizeof rbuf ? rem : (long)sizeof rbuf;
+                long n = hc_io_recv(fd, tc, rbuf, want, idle_ms, HC_ETIMEOUT_IDLE);
+                if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
+                if (n == 0) {
+                    rc = HC_EPROTO;
+                    hc_set_err(err, errcap, "truncated Content-Length response");
+                    goto cleanup;
+                }
+                total_body += n;
+                rem -= n;
+                if (on_data && on_data(rbuf, n, ud) != 0) {
+                    rc = HC_ECANCEL; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
+                }
+            }
+            rc = HC_OK;
+        } else {
+            /* Close-delimited body */
+            if (extra_len > 0) {
+                total_body += extra_len;
+                if (max_body > 0 && total_body > max_body) {
+                    rc = HC_ETOO_LARGE; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
+                }
+                if (on_data && on_data(extra, extra_len, ud) != 0) {
+                    rc = HC_ECANCEL; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
+                }
+            }
+            for (;;) {
+                long n = hc_io_recv(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, HC_ETIMEOUT_IDLE);
+                if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
+                if (n == 0) break;
+                total_body += n;
+                if (max_body > 0 && total_body > max_body) {
+                    rc = HC_ETOO_LARGE; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
+                }
+                if (on_data && on_data(rbuf, n, ud) != 0) {
+                    rc = HC_ECANCEL; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
+                }
+            }
+            rc = HC_OK;
+        }
+    }
+
+cleanup:
+    if (tc) { hc_tls_close(tc); mm_free(tc); }
+    hc_trust_free(&ts);
+    if (hbuf) mm_free(hbuf);
+    hcb_free(&reqbuf);
+    if (fd >= 0) sy_close(fd);
+    return rc;
+}
+
+typedef struct {
+    HcResp *resp;
+    HcBuf body;
+    int oom;
+} HcDoCtx;
+
+static int hc_do_on_hdr(int status, const char *raw_hdrs, long raw_hdrs_len, void *ud) {
+    HcDoCtx *ctx = (HcDoCtx *)ud;
+    ctx->resp->status = status;
+    ctx->resp->raw_hdrs = (char *)mm_alloc(raw_hdrs_len + 1);
+    if (!ctx->resp->raw_hdrs) { ctx->oom = 1; return 1; }
+    if (raw_hdrs_len > 0) memcpy(ctx->resp->raw_hdrs, raw_hdrs, (size_t)raw_hdrs_len);
+    ctx->resp->raw_hdrs[raw_hdrs_len] = 0;
+    ctx->resp->raw_hdrs_len = raw_hdrs_len;
+    return 0;
+}
+
+static int hc_do_on_data(const char *chunk, long len, void *ud) {
+    HcDoCtx *ctx = (HcDoCtx *)ud;
+    if (hcb_append(&ctx->body, chunk, len) != 0) { ctx->oom = 1; return 1; }
+    return 0;
+}
+
+int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap) {
+    HcDoCtx ctx;
+    int rc;
+    if (!req || !resp) {
+        hc_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+    memset(resp, 0, sizeof *resp);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.resp = resp;
+
+    rc = hc_stream(req, hc_do_on_hdr, hc_do_on_data, &ctx, err, errcap);
+    if (ctx.oom) {
+        hcb_free(&ctx.body);
+        hc_resp_free(resp);
+        hc_set_err(err, errcap, hc_strerror(HC_ENOMEM));
+        return HC_ENOMEM;
+    }
+    if (rc != HC_OK) {
+        hcb_free(&ctx.body);
+        hc_resp_free(resp);
+        return rc;
+    }
+    if (!ctx.body.buf) {
+        ctx.body.buf = (char *)mm_alloc(1);
+        if (!ctx.body.buf) {
+            hc_resp_free(resp);
+            hc_set_err(err, errcap, hc_strerror(HC_ENOMEM));
+            return HC_ENOMEM;
+        }
+        ctx.body.buf[0] = 0;
+        ctx.body.len = 0;
+    }
+    resp->body = ctx.body.buf;
+    resp->body_len = ctx.body.len;
+    return HC_OK;
+}

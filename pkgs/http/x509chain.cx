@@ -1,0 +1,282 @@
+#pragma unisa module x509chain
+#pragma unisa use sys.fs
+#pragma unisa use mem.heap
+#pragma unisa use text.text
+#pragma unisa use crypto.b64
+#pragma unisa use crypto.ct
+#pragma unisa use crypto.sha256
+#pragma unisa use crypto.x509
+#pragma unisa use http.httperr
+/* x509chain -- PEM root CA bundle loader + X.509 certificate chain & pin verifier
+ * (B4 + B3 verification core of the httpc contract).
+ *
+ * Security invariants:
+ *   - Fail-closed: if neither pins (npins > 0) nor a non-empty root trust store
+ *     is supplied, returns HC_ETLS_NOTRUST.
+ *   - Never silently truncates or skips an unparseable certificate in the peer chain.
+ *   - Constant-time leaf DER SHA-256 comparison via crypto.ct (cs_ct_eq).
+ *   - Named refusals:
+ *       HC_ETLS_NOTRUST  no pin and no loaded root CAs
+ *       HC_ETLS_HOST     leaf SAN/CN does not match target hostname
+ *       HC_ETLS_EXPIRED  leaf, intermediate, or matched root outside [notBefore, notAfter]
+ *       HC_ETLS_PIN      leaf DER SHA-256 does not match any configured pin
+ *       HC_ETLS_CHAIN    broken signature, non-CA issuer, issuer/subject mismatch,
+ *                        unparseable peer cert, or no trust anchor found
+ */
+
+enum {
+    HC_MAX_CHAIN_CERTS = 8,
+    HC_MAX_CERT_DER    = 8192
+};
+
+typedef struct {
+    unsigned char *der;
+    long derlen;
+    cs_x509 cert;
+} HcRootCert;
+
+typedef struct {
+    HcRootCert *items;
+    int count;
+    int cap;
+} HcTrustStore;
+
+void hc_trust_init(HcTrustStore *ts) {
+    if (!ts) return;
+    memset(ts, 0, sizeof *ts);
+}
+
+void hc_trust_free(HcTrustStore *ts) {
+    int i;
+    if (!ts) return;
+    for (i = 0; i < ts->count; i++) {
+        if (ts->items[i].der) mm_free(ts->items[i].der);
+    }
+    if (ts->items) mm_free(ts->items);
+    memset(ts, 0, sizeof *ts);
+}
+
+static int hcx_append_root(HcTrustStore *ts, const unsigned char *der, long derlen) {
+    unsigned char *copy;
+    cs_x509 parsed;
+    if (derlen <= 0 || derlen > HC_MAX_CERT_DER) return 0;
+    copy = (unsigned char *)mm_alloc(derlen);
+    if (!copy) return HC_ENOMEM;
+    memcpy(copy, der, (size_t)derlen);
+    if (cs_x509_parse(copy, derlen, &parsed) != 0) {
+        mm_free(copy);
+        return 0; /* skip unparseable/unsupported root in system bundle */
+    }
+    if (ts->count >= ts->cap) {
+        int ncap = ts->cap ? ts->cap * 2 : 64;
+        HcRootCert *ni = (HcRootCert *)mm_grow(ts->items, (long)ncap * (long)sizeof(HcRootCert));
+        if (!ni) { mm_free(copy); return HC_ENOMEM; }
+        ts->items = ni;
+        ts->cap = ncap;
+    }
+    ts->items[ts->count].der = copy;
+    ts->items[ts->count].derlen = derlen;
+    ts->items[ts->count].cert = parsed;
+    ts->count++;
+    return 0;
+}
+
+static long hcx_find_lit(const char *buf, long len, long start, const char *lit) {
+    long ll = (long)strlen(lit), i;
+    if (ll <= 0 || start < 0 || start + ll > len) return -1;
+    for (i = start; i + ll <= len; i++) {
+        if (memcmp(buf + i, lit, (size_t)ll) == 0) return i;
+    }
+    return -1;
+}
+
+/* Parse all "-----BEGIN CERTIFICATE-----" blocks from PEM_BYTES into TS.
+ * Returns number of parsed root certs added (>= 0), or negative HC_* on error. */
+int hc_trust_load_pem(HcTrustStore *ts, const char *pem_bytes, long pem_len) {
+    const char *beg_mark = "-----BEGIN CERTIFICATE-----";
+    const char *end_mark = "-----END CERTIFICATE-----";
+    long beg_len = (long)strlen(beg_mark);
+    long end_len = (long)strlen(end_mark);
+    long pos = 0;
+    int added = 0;
+    char *b64buf = NULL;
+    unsigned char *derbuf = NULL;
+
+    if (!ts || !pem_bytes || pem_len < 0) return HC_EINVAL;
+    b64buf = (char *)mm_alloc(16384);
+    derbuf = (unsigned char *)mm_alloc(HC_MAX_CERT_DER);
+    if (!b64buf || !derbuf) {
+        if (b64buf) mm_free(b64buf);
+        if (derbuf) mm_free(derbuf);
+        return HC_ENOMEM;
+    }
+
+    while (pos < pem_len) {
+        long b = hcx_find_lit(pem_bytes, pem_len, pos, beg_mark);
+        long e, p, blen = 0;
+        if (b < 0) break;
+        b += beg_len;
+        e = hcx_find_lit(pem_bytes, pem_len, b, end_mark);
+        if (e < 0) break;
+        pos = e + end_len;
+
+        for (p = b; p < e; p++) {
+            char c = pem_bytes[p];
+            if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+            if (blen < 16383) b64buf[blen++] = c;
+            else { blen = -1; break; }
+        }
+        if (blen > 0) {
+            int dlen = cs_b64_decode(b64buf, blen, derbuf, HC_MAX_CERT_DER);
+            if (dlen > 0) {
+                int r = hcx_append_root(ts, derbuf, (long)dlen);
+                if (r < 0) {
+                    mm_free(b64buf);
+                    mm_free(derbuf);
+                    return r;
+                }
+                if (ts->count > 0) added++;
+            }
+        }
+    }
+
+    mm_free(b64buf);
+    mm_free(derbuf);
+    return added;
+}
+
+/* Load a PEM CA bundle file from disk into TS.
+ * Returns >= 0 (count of loaded certs) or negative HC_* on I/O/memory error. */
+int hc_trust_load_file(HcTrustStore *ts, const char *path) {
+    int fd;
+    char *buf = NULL;
+    long len = 0, cap = 65536;
+    if (!ts || !path || !path[0]) return HC_EINVAL;
+    fd = sy_open(path, O_RDONLY, 0);
+    if (fd < 0) return HC_ETLS_NOTRUST;
+
+    buf = (char *)mm_alloc(cap);
+    if (!buf) { sy_close(fd); return HC_ENOMEM; }
+    for (;;) {
+        if (len + 8192 > cap) {
+            long ncap = cap * 2;
+            char *nb;
+            if (ncap > 8 * 1024 * 1024) { mm_free(buf); sy_close(fd); return HC_ETOO_LARGE; }
+            nb = (char *)mm_grow(buf, ncap);
+            if (!nb) { mm_free(buf); sy_close(fd); return HC_ENOMEM; }
+            buf = nb;
+            cap = ncap;
+        }
+        long n = sy_read(fd, buf + len, cap - len);
+        if (n < 0) { mm_free(buf); sy_close(fd); return HC_EIO; }
+        if (n == 0) break;
+        len += n;
+    }
+    sy_close(fd);
+    {
+        int r = hc_trust_load_pem(ts, buf, len);
+        mm_free(buf);
+        return r;
+    }
+}
+
+static int hcx_bytes_eq(const unsigned char *a, long al, const unsigned char *b, long bl) {
+    if (al != bl || al < 0) return 0;
+    if (al == 0) return 1;
+    return memcmp(a, b, (size_t)al) == 0;
+}
+
+/* Constant-time comparison of 32-byte leaf SHA-256 against a 64-hex-char pin string.
+ * Returns 1 on exact match, 0 otherwise. */
+static int hcx_match_pin_hex(const unsigned char leaf_hash[32], const char *pin) {
+    unsigned char pin_bytes[32];
+    long plen;
+    if (!pin) return 0;
+    plen = (long)strlen(pin);
+    if (plen != 64) return 0;
+    if (cs_hex_decode(pin, 64, pin_bytes, 32) != 32) return 0;
+    return cs_ct_eq(leaf_hash, pin_bytes, 32);
+}
+
+/* Verify a peer certificate chain (ders[0] = leaf, ders[1..ncerts-1] = intermediates/root).
+ * Returns HC_OK or a named HC_ETLS_* refusal. */
+int hc_verify_chain(const unsigned char *const *ders, const long *derlens, int ncerts,
+                    const char *host, long now_s,
+                    const char *const *pins, int npins,
+                    const HcTrustStore *ts) {
+    cs_x509 certs[HC_MAX_CHAIN_CERTS];
+    int i, r;
+    int has_pins = (pins && npins > 0);
+    int has_ts   = (ts && ts->count > 0);
+
+    if (!has_pins && !has_ts) return HC_ETLS_NOTRUST;
+    if (!ders || !derlens || ncerts <= 0 || ncerts > HC_MAX_CHAIN_CERTS || !host || !host[0])
+        return HC_ETLS_CHAIN;
+
+    for (i = 0; i < ncerts; i++) {
+        if (!ders[i] || derlens[i] <= 0 || derlens[i] > HC_MAX_CERT_DER) return HC_ETLS_CHAIN;
+        if (cs_x509_parse(ders[i], derlens[i], &certs[i]) != 0) return HC_ETLS_CHAIN;
+    }
+
+    /* 1. Leaf hostname & validity checks. */
+    if (cs_x509_match_dns(&certs[0], host) != 1) return HC_ETLS_HOST;
+    if (cs_x509_valid_at(&certs[0], now_s) != 1) return HC_ETLS_EXPIRED;
+
+    /* 2. Leaf pin check (constant-time SHA-256 of leaf DER). */
+    if (has_pins) {
+        unsigned char leaf_hash[32];
+        int matched = 0;
+        if (cs_sha256(ders[0], derlens[0], leaf_hash) != 0) return HC_ETLS_PIN;
+        for (i = 0; i < npins; i++) {
+            if (hcx_match_pin_hex(leaf_hash, pins[i])) matched = 1;
+        }
+        if (!matched) return HC_ETLS_PIN;
+        /* If no trust store was also requested, verify what links x509.cx supports
+         * (refusing forged signatures, tolerating -ENOSYS/-ERANGE for P-384 links
+         * since the leaf itself is cryptographically pinned). */
+        if (!has_ts) {
+            for (i = 0; i + 1 < ncerts; i++) {
+                r = cs_x509_verify_sig(&certs[i], &certs[i + 1]);
+                if (r == -ENOSYS || r == -ERANGE) break;
+                if (r != 0) return HC_ETLS_CHAIN;
+            }
+            return HC_OK;
+        }
+    }
+
+    /* 3. Full trust-store chain verification with RFC 5280 early trust-anchor stop:
+     *    at each level i, if certs[i] is itself in ts or directly signed by a valid
+     *    CA in ts, anchor immediately (so extra cross-signed legacy roots appended by
+     *    servers, e.g. SHA-1 AAA Certificate Services above USERTrust, are ignored). */
+    for (i = 0; i < ncerts; i++) {
+        int j;
+        for (j = 0; j < ts->count; j++) {
+            const HcRootCert *rc = &ts->items[j];
+            if (rc->derlen == derlens[i] && memcmp(rc->der, ders[i], (size_t)rc->derlen) == 0) {
+                if (cs_x509_valid_at(&rc->cert, now_s) != 1) return HC_ETLS_EXPIRED;
+                return HC_OK;
+            }
+        }
+        for (j = 0; j < ts->count; j++) {
+            const HcRootCert *rc = &ts->items[j];
+            if (!hcx_bytes_eq(certs[i].issuer, certs[i].issuerlen,
+                              rc->cert.subject, rc->cert.subjectlen))
+                continue;
+            if (cs_x509_ca(&rc->cert) != 1) continue;
+            if (cs_x509_verify_sig(&certs[i], &rc->cert) == 0) {
+                if (cs_x509_valid_at(&rc->cert, now_s) != 1) return HC_ETLS_EXPIRED;
+                return HC_OK;
+            }
+        }
+        if (i + 1 < ncerts) {
+            if (cs_x509_ca(&certs[i + 1]) != 1) return HC_ETLS_CHAIN;
+            if (cs_x509_valid_at(&certs[i + 1], now_s) != 1) return HC_ETLS_EXPIRED;
+            if (!hcx_bytes_eq(certs[i].issuer, certs[i].issuerlen,
+                              certs[i + 1].subject, certs[i + 1].subjectlen))
+                return HC_ETLS_CHAIN;
+            if (cs_x509_verify_sig(&certs[i], &certs[i + 1]) != 0) return HC_ETLS_CHAIN;
+        }
+    }
+
+    return HC_ETLS_CHAIN;
+}
