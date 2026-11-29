@@ -30,7 +30,7 @@
 
 ## 项目接入方式（零侵入编译器）
 
-在业务仓的 `cxroot.tsv` 中添加对应命名空间映射即可直接 `#pragma unisa use http.httpc`：
+在业务仓的 `cxroot.tsv` 中添加对应命名空间映射即可直接 `#pragma cx use http.httpc`：
 
 ```tsv
 R	http	../cx-pkgs/pkgs/http

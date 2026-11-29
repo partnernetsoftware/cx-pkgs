@@ -30,7 +30,7 @@ English | [中文](README_zh.md)
 
 ## Using the packages in a project (no compiler changes)
 
-Add the namespace mappings to your project's `cxroot.tsv`, then import directly, e.g. `#pragma unisa use http.httpc`:
+Add the namespace mappings to your project's `cxroot.tsv`, then import directly, e.g. `#pragma cx use http.httpc`:
 
 ```tsv
 R	http	../cx-pkgs/pkgs/http
