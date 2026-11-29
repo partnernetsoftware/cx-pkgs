@@ -47,3 +47,5 @@ The spelling `#pragma unisa` is being replaced by `#pragma cx`: compilers from v
 1. Every public package ships an offline `check-<pkg>.cx` that passes with zero failures (`testx.check`).
 2. No direct calls to raw libc/POSIX: go through `sys.*` / `text.*` / `mem.*` and declared dependencies so the package builds on every target.
 3. Keep a header comment stating the purpose and the interface, and register the exact SHA256 in `index.tsv`.
+
+See [docs/LAYERS.md](docs/LAYERS.md) for tiers and admission rules.
