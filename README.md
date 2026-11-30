@@ -8,11 +8,13 @@ English | [中文](README_zh.md)
 
 - **L0 core packages** (not in this repo): built into `unisacc.com` (`sys.*`, `text.*`, `mem.*`).
 - **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
-  - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https`
+  - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https` / `pageclass`
   - `net.*`: `ws` (RFC 6455 WebSocket)
   - `sec.*`: `redact` (redaction of logs, URLs and credentials)
   - `workspace.*`: `cxrootwalk` (finds the nearest `cxroot.tsv` upwards)
   - `fmt.*`: `numfmt` (number and compact-unit formatting)
+  - `proc.*`: `psparse` / `sysprofile` (process and system-metrics parsers)
+  - `log.*`: `errormon` (severity classifier, alert mapper, and JSONL error logger)
 - **L2 community / industry extensions** (opening later): vertical-domain packages, all registered in `index.tsv`.
 
 ## Fact table and verification
@@ -24,8 +26,12 @@ English | [中文](README_zh.md)
   cx pkgs/http/check-httpurl.cx --
   cx pkgs/http/check-httpsse.cx --
   cx pkgs/http/check-httpc.cx --
+  cx pkgs/http/check-pageclass.cx --
   cx pkgs/net/check-ws.cx --
   cx pkgs/sec/check-redact.cx --
+  cx pkgs/proc/check-psparse.cx --
+  cx pkgs/proc/check-sysprofile.cx --
+  cx pkgs/log/check-errormon.cx --
   ```
 
 ## Using the packages in a project (no compiler changes)
@@ -38,9 +44,11 @@ R	net	../cx-pkgs/pkgs/net
 R	sec	../cx-pkgs/pkgs/sec
 R	workspace	../cx-pkgs/pkgs/workspace
 R	fmt	../cx-pkgs/pkgs/fmt
+R	proc	../cx-pkgs/pkgs/proc
+R	log	../cx-pkgs/pkgs/log
 ```
 
-The spelling `#pragma unisa` is being replaced by `#pragma cx`: compilers from v0.1.12 accept both, and this repo switches to `#pragma cx` once v0.1.12 is released.
+All packages in this repo use `#pragma cx` (`min_core = 0.1.12`).
 
 ## Three admission gates
 

@@ -8,11 +8,13 @@
 
 - **L0 核心库包**（不在本仓）：内置于 `unisacc.com`（`sys.*`、`text.*`、`mem.*`）。
 - **L1 官方标准扩展包**（本仓 `pkgs/`，领域无关通用件）：
-  - `http.*`：`httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https`
+  - `http.*`：`httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https` / `pageclass`
   - `net.*`：`ws`（RFC 6455 WebSocket）
   - `sec.*`：`redact`（日志/URL/凭据脱敏）
   - `workspace.*`：`cxrootwalk`（向上探测 `cxroot.tsv`）
   - `fmt.*`：`numfmt`（数值/紧凑单位格式化）
+  - `proc.*`：`psparse` / `sysprofile`（进程与系统负载/内存输出解析）
+  - `log.*`：`errormon`（严重度分类、告警映射与 JSONL 错误日志）
 - **L2 社区 / 行业扩展包**（后续开放）：垂直领域扩展，统一登记于 `index.tsv`。
 
 ## 事实表与校验
@@ -24,8 +26,12 @@
   cx pkgs/http/check-httpurl.cx --
   cx pkgs/http/check-httpsse.cx --
   cx pkgs/http/check-httpc.cx --
+  cx pkgs/http/check-pageclass.cx --
   cx pkgs/net/check-ws.cx --
   cx pkgs/sec/check-redact.cx --
+  cx pkgs/proc/check-psparse.cx --
+  cx pkgs/proc/check-sysprofile.cx --
+  cx pkgs/log/check-errormon.cx --
   ```
 
 ## 项目接入方式（零侵入编译器）
@@ -38,6 +44,8 @@ R	net	../cx-pkgs/pkgs/net
 R	sec	../cx-pkgs/pkgs/sec
 R	workspace	../cx-pkgs/pkgs/workspace
 R	fmt	../cx-pkgs/pkgs/fmt
+R	proc	../cx-pkgs/pkgs/proc
+R	log	../cx-pkgs/pkgs/log
 ```
 
 ## 准入三硬门
@@ -45,3 +53,5 @@ R	fmt	../cx-pkgs/pkgs/fmt
 1. 每个公开包必须自带离线可跑的 `check-<pkg>.cx`（`testx.check` 零失败）。
 2. 不直调裸 libc/POSIX（通过 `sys.*`/`text.*`/`mem.*` 与声明依赖保证跨目标）。
 3. 顶部保留标准用途与接口说明注释，并在 `index.tsv` 登记精确 SHA256。
+
+分层与准入细则见 [docs/LAYERS.md](docs/LAYERS.md)。
