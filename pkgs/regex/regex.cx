@@ -1,0 +1,808 @@
+/* pkgs/regex/regex.cx -- linear-time Pike VM regular expression engine (prefix rx_).
+ *
+ * No unbounded recursion, no libc, no global mutable state, explicit caller-owned buffers.
+ * Runs in O(M * N) time even on pathological patterns such as (a*)*b.
+ *
+ * Syntax v1:
+ *   literals and escapes (\n \r \t \\ \. \* \+ \? \( \) \[ \] \{ \} \| \^ \$)
+ *   '.' (any byte except '\n')
+ *   character classes [abc], ranges [a-z], negation [^...], shorthands \d \D \w \W \s \S
+ *   anchors ^ and $ (respecting RX_MULTILINE)
+ *   capturing groups (...) and alternation |
+ *   quantifiers *, +, ?, {m}, {m,}, {m,n} and lazy variants *?, +?, ??, {m,n}?
+ *   flags: RX_ICASE (ASCII case folding), RX_MULTILINE (^/$ match around '\n')
+ *   Not supported in v1: backreferences (\1..\9) -> refused at compile time with RX_E_UNSUP.
+ */
+#pragma cx module regex
+#pragma cx use mem.bytes
+
+enum {
+    RX_ICASE     = 1,
+    RX_MULTILINE = 2
+};
+
+enum {
+    RX_OK        = 0,
+    RX_E_SYNTAX  = -1,
+    RX_E_UNSUP   = -2,
+    RX_E_NOMEM   = -3,
+    RX_E_DEPTH   = -4,
+    RX_E_BADARG  = -5
+};
+
+enum {
+    RX_MAX_GROUPS = 16,
+    RX_MAX_SLOTS  = 32,
+    RX_MAX_DEPTH  = 32,
+    RX_MAX_REP    = 256
+};
+
+enum {
+    RX_OP_CHAR  = 1,
+    RX_OP_ANY   = 2,
+    RX_OP_CLASS = 3,
+    RX_OP_SPLIT = 4,
+    RX_OP_JMP   = 5,
+    RX_OP_SAVE  = 6,
+    RX_OP_BOL   = 7,
+    RX_OP_EOL   = 8,
+    RX_OP_MATCH = 9
+};
+
+typedef struct {
+    int op;
+    int arg;
+    int x;
+    int y;
+} RxInst;
+
+typedef struct {
+    unsigned char bits[32];
+} RxClass;
+
+typedef struct {
+    int magic;
+    int flags;
+    int ngroups;
+    int ninsts;
+    int max_insts;
+    int nclasses;
+    int max_classes;
+    int inst_off;
+    int cls_off;
+} RxProgHdr;
+
+typedef struct {
+    long start;
+    long end;
+} RxSpan;
+
+static int rx_is_digit(int c) { return c >= '0' && c <= '9'; }
+static int rx_is_word(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+static int rx_is_space(int c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+static int rx_lower(int c) { return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c; }
+static int rx_upper(int c) { return (c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c; }
+
+static void rx_cls_set(RxClass *cl, int c) {
+    if (c >= 0 && c < 256) cl->bits[c >> 3] = (unsigned char)(cl->bits[c >> 3] | (1u << (c & 7)));
+}
+static int rx_cls_has(const RxClass *cl, int c) {
+    if (c < 0 || c >= 256) return 0;
+    return (cl->bits[c >> 3] >> (c & 7)) & 1;
+}
+static void rx_cls_set_ci(RxClass *cl, int c, int icase) {
+    rx_cls_set(cl, c);
+    if (icase) {
+        rx_cls_set(cl, rx_lower(c));
+        rx_cls_set(cl, rx_upper(c));
+    }
+}
+static void rx_cls_add_shorthand(RxClass *cl, int code) {
+    int c;
+    for (c = 0; c < 256; c++) {
+        int hit = 0;
+        if (code == 'd') hit = rx_is_digit(c);
+        else if (code == 'D') hit = !rx_is_digit(c);
+        else if (code == 'w') hit = rx_is_word(c);
+        else if (code == 'W') hit = !rx_is_word(c);
+        else if (code == 's') hit = rx_is_space(c);
+        else if (code == 'S') hit = !rx_is_space(c);
+        if (hit) rx_cls_set(cl, c);
+    }
+}
+
+static void rx_set_err(char *err, long errcap, long off, const char *msg) {
+    if (!err || errcap <= 0) return;
+    long pos = 0;
+    const char *p = "offset ";
+    while (*p && pos + 1 < errcap) err[pos++] = *p++;
+    char num[32];
+    int ni = 0;
+    long v = off < 0 ? 0 : off;
+    if (v == 0) num[ni++] = '0';
+    else {
+        char rev[32];
+        int ri = 0;
+        while (v > 0 && ri < 31) { rev[ri++] = (char)('0' + (v % 10)); v /= 10; }
+        while (ri > 0) num[ni++] = rev[--ri];
+    }
+    int k;
+    for (k = 0; k < ni && pos + 1 < errcap; k++) err[pos++] = num[k];
+    p = ": ";
+    while (*p && pos + 1 < errcap) err[pos++] = *p++;
+    while (*msg && pos + 1 < errcap) err[pos++] = *msg++;
+    err[pos] = 0;
+}
+
+typedef struct {
+    const char *pat;
+    long len;
+    long pos;
+    int flags;
+    int depth;
+    int errcode;
+    char *err;
+    long errcap;
+    RxProgHdr *hdr;
+    RxInst *insts;
+    RxClass *classes;
+} RxComp;
+
+static int rx_emit(RxComp *c, int op, int arg, int x, int y) {
+    if (c->hdr->ninsts >= c->hdr->max_insts) {
+        c->errcode = RX_E_NOMEM;
+        rx_set_err(c->err, c->errcap, c->pos, "program buffer too small");
+        return -1;
+    }
+    int id = c->hdr->ninsts++;
+    c->insts[id].op = op;
+    c->insts[id].arg = arg;
+    c->insts[id].x = x;
+    c->insts[id].y = y;
+    return id;
+}
+
+static int rx_add_class(RxComp *c, const RxClass *cl) {
+    if (c->hdr->nclasses >= c->hdr->max_classes) {
+        c->errcode = RX_E_NOMEM;
+        rx_set_err(c->err, c->errcap, c->pos, "class buffer too small");
+        return -1;
+    }
+    int id = c->hdr->nclasses++;
+    mm_copy(&c->classes[id], (long)sizeof(RxClass), cl, (long)sizeof(RxClass));
+    return id;
+}
+
+static int rx_parse_alt(RxComp *c);
+
+static int rx_parse_escape_char(RxComp *c, int *is_short, int *out_ch) {
+    *is_short = 0;
+    if (c->pos >= c->len) {
+        c->errcode = RX_E_SYNTAX;
+        rx_set_err(c->err, c->errcap, c->pos, "trailing backslash");
+        return -1;
+    }
+    int ch = (unsigned char)c->pat[c->pos++];
+    if (ch >= '1' && ch <= '9') {
+        c->errcode = RX_E_UNSUP;
+        rx_set_err(c->err, c->errcap, c->pos - 2, "backreferences are not supported in v1");
+        return -1;
+    }
+    if (ch == 'd' || ch == 'D' || ch == 'w' || ch == 'W' || ch == 's' || ch == 'S') {
+        *is_short = 1;
+        *out_ch = ch;
+        return 0;
+    }
+    if (ch == 'n') *out_ch = '\n';
+    else if (ch == 'r') *out_ch = '\r';
+    else if (ch == 't') *out_ch = '\t';
+    else if (ch == 'f') *out_ch = '\f';
+    else if (ch == 'v') *out_ch = '\v';
+    else if (ch == '0') *out_ch = 0;
+    else *out_ch = ch;
+    return 0;
+}
+
+static int rx_parse_class(RxComp *c) {
+    long start_off = c->pos - 1;
+    RxClass cl;
+    mm_fill(&cl, (long)sizeof cl, 0, (long)sizeof cl);
+    int neg = 0;
+    if (c->pos < c->len && c->pat[c->pos] == '^') { neg = 1; c->pos++; }
+    int first = 1;
+    while (c->pos < c->len) {
+        if (!first && c->pat[c->pos] == ']') {
+            c->pos++;
+            if (neg) {
+                int k;
+                for (k = 0; k < 32; k++) cl.bits[k] = (unsigned char)(~cl.bits[k]);
+            }
+            int cid = rx_add_class(c, &cl);
+            if (cid < 0) return -1;
+            return rx_emit(c, RX_OP_CLASS, cid, 0, 0);
+        }
+        first = 0;
+        int is_sh = 0, ch1 = 0;
+        if (c->pat[c->pos] == '\\') {
+            c->pos++;
+            if (rx_parse_escape_char(c, &is_sh, &ch1) < 0) return -1;
+            if (is_sh) { rx_cls_add_shorthand(&cl, ch1); continue; }
+        } else {
+            ch1 = (unsigned char)c->pat[c->pos++];
+        }
+        if (c->pos + 1 < c->len && c->pat[c->pos] == '-' && c->pat[c->pos + 1] != ']') {
+            c->pos++;
+            int is_sh2 = 0, ch2 = 0;
+            if (c->pat[c->pos] == '\\') {
+                c->pos++;
+                if (rx_parse_escape_char(c, &is_sh2, &ch2) < 0) return -1;
+                if (is_sh2) {
+                    c->errcode = RX_E_SYNTAX;
+                    rx_set_err(c->err, c->errcap, c->pos - 2, "invalid class range");
+                    return -1;
+                }
+            } else {
+                ch2 = (unsigned char)c->pat[c->pos++];
+            }
+            if (ch2 < ch1) {
+                c->errcode = RX_E_SYNTAX;
+                rx_set_err(c->err, c->errcap, c->pos - 1, "reversed character class range");
+                return -1;
+            }
+            int k;
+            for (k = ch1; k <= ch2; k++) rx_cls_set_ci(&cl, k, c->flags & RX_ICASE);
+        } else {
+            rx_cls_set_ci(&cl, ch1, c->flags & RX_ICASE);
+        }
+    }
+    c->errcode = RX_E_SYNTAX;
+    rx_set_err(c->err, c->errcap, start_off, "unterminated character class");
+    return -1;
+}
+
+static int rx_parse_atom(RxComp *c) {
+    if (c->pos >= c->len) return -2;
+    int ch = (unsigned char)c->pat[c->pos];
+    if (ch == ')' || ch == '|') return -2;
+    if (ch == '*' || ch == '+' || ch == '?') {
+        c->errcode = RX_E_SYNTAX;
+        rx_set_err(c->err, c->errcap, c->pos, "nothing to repeat");
+        return -1;
+    }
+    c->pos++;
+    if (ch == '.') return rx_emit(c, RX_OP_ANY, 0, 0, 0);
+    if (ch == '^') return rx_emit(c, RX_OP_BOL, 0, 0, 0);
+    if (ch == '$') return rx_emit(c, RX_OP_EOL, 0, 0, 0);
+    if (ch == '[') return rx_parse_class(c);
+    if (ch == '\\') {
+        int is_sh = 0, out = 0;
+        if (rx_parse_escape_char(c, &is_sh, &out) < 0) return -1;
+        if (is_sh) {
+            RxClass cl;
+            mm_fill(&cl, (long)sizeof cl, 0, (long)sizeof cl);
+            rx_cls_add_shorthand(&cl, out);
+            int cid = rx_add_class(c, &cl);
+            if (cid < 0) return -1;
+            return rx_emit(c, RX_OP_CLASS, cid, 0, 0);
+        }
+        return rx_emit(c, RX_OP_CHAR, (c->flags & RX_ICASE) ? rx_lower(out) : out, 0, 0);
+    }
+    if (ch == '(') {
+        if (c->depth >= RX_MAX_DEPTH) {
+            c->errcode = RX_E_DEPTH;
+            rx_set_err(c->err, c->errcap, c->pos - 1, "group nesting too deep");
+            return -1;
+        }
+        long open_off = c->pos - 1;
+        int gid = -1;
+        if (c->hdr->ngroups + 1 < RX_MAX_GROUPS) {
+            gid = ++c->hdr->ngroups;
+        }
+        int start = c->hdr->ninsts;
+        if (gid >= 0) {
+            if (rx_emit(c, RX_OP_SAVE, gid * 2, 0, 0) < 0) return -1;
+        }
+        c->depth++;
+        if (rx_parse_alt(c) < 0) { c->depth--; return -1; }
+        c->depth--;
+        if (c->pos >= c->len || c->pat[c->pos] != ')') {
+            c->errcode = RX_E_SYNTAX;
+            rx_set_err(c->err, c->errcap, open_off, "unterminated group");
+            return -1;
+        }
+        c->pos++;
+        if (gid >= 0) {
+            if (rx_emit(c, RX_OP_SAVE, gid * 2 + 1, 0, 0) < 0) return -1;
+        }
+        return start;
+    }
+    return rx_emit(c, RX_OP_CHAR, (c->flags & RX_ICASE) ? rx_lower(ch) : ch, 0, 0);
+}
+
+static int rx_clone_slice(RxComp *c, int from, int count) {
+    if (c->hdr->ninsts + count > c->hdr->max_insts) {
+        c->errcode = RX_E_NOMEM;
+        rx_set_err(c->err, c->errcap, c->pos, "program buffer too small");
+        return -1;
+    }
+    int base = c->hdr->ninsts;
+    int delta = base - from;
+    int i;
+    for (i = 0; i < count; i++) {
+        RxInst ins = c->insts[from + i];
+        if (ins.op == RX_OP_JMP) ins.x += delta;
+        else if (ins.op == RX_OP_SPLIT) { ins.x += delta; ins.y += delta; }
+        c->insts[base + i] = ins;
+    }
+    c->hdr->ninsts += count;
+    return base;
+}
+
+static int rx_parse_quant(RxComp *c, int atom_start) {
+    int atom_end = c->hdr->ninsts;
+    int atom_len = atom_end - atom_start;
+    if (c->pos >= c->len) return 0;
+    int ch = (unsigned char)c->pat[c->pos];
+    if (ch != '*' && ch != '+' && ch != '?' && ch != '{') return 0;
+
+    int min_r = 0, max_r = -1;
+    long qoff = c->pos;
+    if (ch == '*') { min_r = 0; max_r = -1; c->pos++; }
+    else if (ch == '+') { min_r = 1; max_r = -1; c->pos++; }
+    else if (ch == '?') { min_r = 0; max_r = 1; c->pos++; }
+    else {
+        long save = c->pos++;
+        long v1 = 0, v2 = -1;
+        int d1 = 0, has_comma = 0, d2 = 0;
+        while (c->pos < c->len && rx_is_digit((unsigned char)c->pat[c->pos])) {
+            v1 = v1 * 10 + (c->pat[c->pos++] - '0');
+            d1 = 1;
+            if (v1 > RX_MAX_REP) {
+                c->errcode = RX_E_UNSUP;
+                rx_set_err(c->err, c->errcap, qoff, "repeat count exceeds limit");
+                return -1;
+            }
+        }
+        if (c->pos < c->len && c->pat[c->pos] == ',') {
+            has_comma = 1;
+            c->pos++;
+            v2 = 0;
+            while (c->pos < c->len && rx_is_digit((unsigned char)c->pat[c->pos])) {
+                v2 = v2 * 10 + (c->pat[c->pos++] - '0');
+                d2 = 1;
+                if (v2 > RX_MAX_REP) {
+                    c->errcode = RX_E_UNSUP;
+                    rx_set_err(c->err, c->errcap, qoff, "repeat count exceeds limit");
+                    return -1;
+                }
+            }
+        }
+        if (!d1 || c->pos >= c->len || c->pat[c->pos] != '}') {
+            c->pos = save;
+            return 0;
+        }
+        c->pos++;
+        min_r = (int)v1;
+        max_r = has_comma ? (d2 ? (int)v2 : -1) : (int)v1;
+        if (max_r >= 0 && max_r < min_r) {
+            c->errcode = RX_E_SYNTAX;
+            rx_set_err(c->err, c->errcap, qoff, "invalid quantifier range");
+            return -1;
+        }
+    }
+
+    int lazy = 0;
+    if (c->pos < c->len && c->pat[c->pos] == '?') { lazy = 1; c->pos++; }
+
+    if (min_r == 0 && max_r == 0) {
+        c->hdr->ninsts = atom_start;
+        return 0;
+    }
+
+    /* Emit min_r mandatory copies (first copy is already at atom_start). */
+    int i;
+    if (min_r == 0) {
+        /* Shift atom forward by 1 to insert leading SPLIT if needed */
+        if (max_r == 1) {
+            if (c->hdr->ninsts + 1 > c->hdr->max_insts) {
+                c->errcode = RX_E_NOMEM;
+                rx_set_err(c->err, c->errcap, qoff, "program buffer too small");
+                return -1;
+            }
+            for (i = atom_end - 1; i >= atom_start; i--) {
+                RxInst ins = c->insts[i];
+                if (ins.op == RX_OP_JMP) ins.x += 1;
+                else if (ins.op == RX_OP_SPLIT) { ins.x += 1; ins.y += 1; }
+                c->insts[i + 1] = ins;
+            }
+            c->hdr->ninsts++;
+            c->insts[atom_start].op = RX_OP_SPLIT;
+            c->insts[atom_start].arg = 0;
+            c->insts[atom_start].x = lazy ? (atom_end + 1) : (atom_start + 1);
+            c->insts[atom_start].y = lazy ? (atom_start + 1) : (atom_end + 1);
+            return 0;
+        }
+        if (max_r < 0) {
+            /* atom* : SPLIT(body, after); body; JMP(SPLIT) */
+            if (c->hdr->ninsts + 2 > c->hdr->max_insts) {
+                c->errcode = RX_E_NOMEM;
+                rx_set_err(c->err, c->errcap, qoff, "program buffer too small");
+                return -1;
+            }
+            for (i = atom_end - 1; i >= atom_start; i--) {
+                RxInst ins = c->insts[i];
+                if (ins.op == RX_OP_JMP) ins.x += 1;
+                else if (ins.op == RX_OP_SPLIT) { ins.x += 1; ins.y += 1; }
+                c->insts[i + 1] = ins;
+            }
+            c->hdr->ninsts++;
+            int after = c->hdr->ninsts + 1;
+            c->insts[atom_start].op = RX_OP_SPLIT;
+            c->insts[atom_start].arg = 0;
+            c->insts[atom_start].x = lazy ? after : (atom_start + 1);
+            c->insts[atom_start].y = lazy ? (atom_start + 1) : after;
+            if (rx_emit(c, RX_OP_JMP, 0, atom_start, 0) < 0) return -1;
+            return 0;
+        }
+        /* {0, max_r}: max_r optional copies */
+        int opt_n = max_r;
+        /* Convert first copy to optional */
+        if (c->hdr->ninsts + 1 > c->hdr->max_insts) {
+            c->errcode = RX_E_NOMEM;
+            rx_set_err(c->err, c->errcap, qoff, "program buffer too small");
+            return -1;
+        }
+        for (i = atom_end - 1; i >= atom_start; i--) {
+            RxInst ins = c->insts[i];
+            if (ins.op == RX_OP_JMP) ins.x += 1;
+            else if (ins.op == RX_OP_SPLIT) { ins.x += 1; ins.y += 1; }
+            c->insts[i + 1] = ins;
+        }
+        c->hdr->ninsts++;
+        int first_body = atom_start + 1;
+        c->insts[atom_start].op = RX_OP_SPLIT;
+        c->insts[atom_start].arg = 0;
+        c->insts[atom_start].x = lazy ? (first_body + atom_len) : first_body;
+        c->insts[atom_start].y = lazy ? first_body : (first_body + atom_len);
+        for (i = 1; i < opt_n; i++) {
+            int sp = rx_emit(c, RX_OP_SPLIT, 0, 0, 0);
+            if (sp < 0) return -1;
+            int b = rx_clone_slice(c, first_body, atom_len);
+            if (b < 0) return -1;
+            int end_i = c->hdr->ninsts;
+            c->insts[sp].x = lazy ? end_i : b;
+            c->insts[sp].y = lazy ? b : end_i;
+        }
+        return 0;
+    }
+
+    /* min_r >= 1: emit remaining (min_r - 1) mandatory copies */
+    int last_body = atom_start;
+    for (i = 1; i < min_r; i++) {
+        last_body = rx_clone_slice(c, atom_start, atom_len);
+        if (last_body < 0) return -1;
+    }
+    if (max_r < 0) {
+        /* + or {m,}: after last mandatory copy, SPLIT(last_body, after) */
+        int sp = rx_emit(c, RX_OP_SPLIT, 0, 0, 0);
+        if (sp < 0) return -1;
+        int after = c->hdr->ninsts;
+        c->insts[sp].x = lazy ? after : last_body;
+        c->insts[sp].y = lazy ? last_body : after;
+        return 0;
+    }
+    /* {min_r, max_r}: emit (max_r - min_r) optional copies */
+    for (i = min_r; i < max_r; i++) {
+        int sp = rx_emit(c, RX_OP_SPLIT, 0, 0, 0);
+        if (sp < 0) return -1;
+        int b = rx_clone_slice(c, atom_start, atom_len);
+        if (b < 0) return -1;
+        int end_i = c->hdr->ninsts;
+        c->insts[sp].x = lazy ? end_i : b;
+        c->insts[sp].y = lazy ? b : end_i;
+    }
+    return 0;
+}
+
+static int rx_parse_concat(RxComp *c) {
+    while (c->pos < c->len) {
+        int a = rx_parse_atom(c);
+        if (a == -2) break;
+        if (a < 0) return -1;
+        if (rx_parse_quant(c, a) < 0) return -1;
+    }
+    return 0;
+}
+
+static int rx_parse_alt(RxComp *c) {
+    int alt_start = c->hdr->ninsts;
+    if (rx_parse_concat(c) < 0) return -1;
+    while (c->pos < c->len && c->pat[c->pos] == '|') {
+        c->pos++;
+        /* Shift left branch forward by 1 for SPLIT, append JMP at end of left */
+        int left_end = c->hdr->ninsts;
+        if (c->hdr->ninsts + 2 > c->hdr->max_insts) {
+            c->errcode = RX_E_NOMEM;
+            rx_set_err(c->err, c->errcap, c->pos, "program buffer too small");
+            return -1;
+        }
+        int i;
+        for (i = left_end - 1; i >= alt_start; i--) {
+            RxInst ins = c->insts[i];
+            if (ins.op == RX_OP_JMP) ins.x += 1;
+            else if (ins.op == RX_OP_SPLIT) { ins.x += 1; ins.y += 1; }
+            c->insts[i + 1] = ins;
+        }
+        c->hdr->ninsts++;
+        int jmp_id = rx_emit(c, RX_OP_JMP, 0, 0, 0);
+        if (jmp_id < 0) return -1;
+        int right_start = c->hdr->ninsts;
+        c->insts[alt_start].op = RX_OP_SPLIT;
+        c->insts[alt_start].arg = 0;
+        c->insts[alt_start].x = alt_start + 1;
+        c->insts[alt_start].y = right_start;
+        if (rx_parse_concat(c) < 0) return -1;
+        c->insts[jmp_id].x = c->hdr->ninsts;
+    }
+    return 0;
+}
+
+long rx_compile(const char *pat, long patlen, int flags, void *prog, long progcap, char *err, long errcap) {
+    if (!pat || patlen < 0 || !prog || progcap < (long)sizeof(RxProgHdr) + 64) {
+        rx_set_err(err, errcap, 0, "invalid compile arguments");
+        return RX_E_BADARG;
+    }
+    if (err && errcap > 0) err[0] = 0;
+    long hdr_sz = ((long)sizeof(RxProgHdr) + 7) & ~7L;
+    long avail = progcap - hdr_sz;
+    int max_cls = (int)(avail / (long)(sizeof(RxClass) + 8 * sizeof(RxInst)));
+    if (max_cls < 4) max_cls = 4;
+    if (max_cls > 256) max_cls = 256;
+    long cls_bytes = (long)max_cls * (long)sizeof(RxClass);
+    if (cls_bytes >= avail) {
+        rx_set_err(err, errcap, 0, "program buffer too small");
+        return RX_E_NOMEM;
+    }
+    int max_insts = (int)((avail - cls_bytes) / (long)sizeof(RxInst));
+    if (max_insts < 8) {
+        rx_set_err(err, errcap, 0, "program buffer too small");
+        return RX_E_NOMEM;
+    }
+
+    RxProgHdr *hdr = (RxProgHdr *)prog;
+    mm_fill(hdr, (long)sizeof(RxProgHdr), 0, (long)sizeof(RxProgHdr));
+    hdr->magic = 0x52585631;
+    hdr->flags = flags;
+    hdr->ngroups = 0;
+    hdr->ninsts = 0;
+    hdr->max_insts = max_insts;
+    hdr->nclasses = 0;
+    hdr->max_classes = max_cls;
+    hdr->inst_off = (int)hdr_sz;
+    hdr->cls_off = (int)(hdr_sz + (long)max_insts * (long)sizeof(RxInst));
+
+    RxComp c;
+    mm_fill(&c, (long)sizeof c, 0, (long)sizeof c);
+    c.pat = pat;
+    c.len = patlen;
+    c.flags = flags;
+    c.err = err;
+    c.errcap = errcap;
+    c.hdr = hdr;
+    c.insts = (RxInst *)((unsigned char *)prog + hdr->inst_off);
+    c.classes = (RxClass *)((unsigned char *)prog + hdr->cls_off);
+
+    if (rx_emit(&c, RX_OP_SAVE, 0, 0, 0) < 0) return c.errcode;
+    if (rx_parse_alt(&c) < 0) return c.errcode;
+    if (c.pos < c.len) {
+        rx_set_err(err, errcap, c.pos, "unexpected ')'");
+        return RX_E_SYNTAX;
+    }
+    if (rx_emit(&c, RX_OP_SAVE, 1, 0, 0) < 0) return c.errcode;
+    if (rx_emit(&c, RX_OP_MATCH, 0, 0, 0) < 0) return c.errcode;
+    return hdr_sz + (long)hdr->max_insts * (long)sizeof(RxInst) + (long)hdr->nclasses * (long)sizeof(RxClass);
+}
+
+int rx_ngroups(const void *prog) {
+    if (!prog) return RX_E_BADARG;
+    const RxProgHdr *hdr = (const RxProgHdr *)prog;
+    if (hdr->magic != 0x52585631) return RX_E_BADARG;
+    return hdr->ngroups;
+}
+
+typedef struct {
+    int pc;
+    long caps[RX_MAX_SLOTS];
+} RxThread;
+
+typedef struct {
+    int pc;
+    int step;
+    long caps[RX_MAX_SLOTS];
+} RxAddFrame;
+
+static void rx_add_thread(const RxProgHdr *hdr, const RxInst *insts, const char *buf, long len,
+                          long sp, int pc, const long *caps, int nslots,
+                          RxThread *list, int *nlist, int *gen, int cur_gen,
+                          RxAddFrame *stk, int stk_cap) {
+    int top = 0;
+    if (stk_cap <= 0) return;
+    long cap_bytes = (long)nslots * (long)sizeof(long);
+    stk[top].pc = pc;
+    mm_copy(stk[top].caps, cap_bytes, caps, cap_bytes);
+    top++;
+    while (top > 0) {
+        top--;
+        int p = stk[top].pc;
+        long tc[RX_MAX_SLOTS];
+        mm_copy(tc, cap_bytes, stk[top].caps, cap_bytes);
+        if (p < 0 || p >= hdr->ninsts) continue;
+        if (gen[p] == cur_gen) continue;
+        gen[p] = cur_gen;
+        const RxInst *ins = &insts[p];
+        if (ins->op == RX_OP_JMP) {
+            if (top < stk_cap) {
+                stk[top].pc = ins->x;
+                mm_copy(stk[top].caps, cap_bytes, tc, cap_bytes);
+                top++;
+            }
+        } else if (ins->op == RX_OP_SPLIT) {
+            /* Push y first so x is popped first (leftmost priority). */
+            if (top < stk_cap) {
+                stk[top].pc = ins->y;
+                mm_copy(stk[top].caps, cap_bytes, tc, cap_bytes);
+                top++;
+            }
+            if (top < stk_cap) {
+                stk[top].pc = ins->x;
+                mm_copy(stk[top].caps, cap_bytes, tc, cap_bytes);
+                top++;
+            }
+        } else if (ins->op == RX_OP_SAVE) {
+            if (ins->arg >= 0 && ins->arg < nslots) tc[ins->arg] = sp;
+            if (top < stk_cap) {
+                stk[top].pc = p + 1;
+                mm_copy(stk[top].caps, cap_bytes, tc, cap_bytes);
+                top++;
+            }
+        } else if (ins->op == RX_OP_BOL) {
+            int ok = (sp == 0) || ((hdr->flags & RX_MULTILINE) && sp > 0 && buf[sp - 1] == '\n');
+            if (ok && top < stk_cap) {
+                stk[top].pc = p + 1;
+                mm_copy(stk[top].caps, cap_bytes, tc, cap_bytes);
+                top++;
+            }
+        } else if (ins->op == RX_OP_EOL) {
+            int ok = (sp == len) || ((hdr->flags & RX_MULTILINE) && sp < len && buf[sp] == '\n');
+            if (ok && top < stk_cap) {
+                stk[top].pc = p + 1;
+                mm_copy(stk[top].caps, cap_bytes, tc, cap_bytes);
+                top++;
+            }
+        } else {
+            list[*nlist].pc = p;
+            mm_copy(list[*nlist].caps, cap_bytes, tc, cap_bytes);
+            (*nlist)++;
+        }
+    }
+}
+
+long rx_work_size(const void *prog) {
+    if (!prog) return 0;
+    const RxProgHdr *hdr = (const RxProgHdr *)prog;
+    if (hdr->magic != 0x52585631) return 0;
+    long n = hdr->ninsts;
+    long need = 2 * n * (long)sizeof(RxThread)
+              + (2 * n + 8) * (long)sizeof(RxAddFrame)
+              + n * (long)sizeof(int) + 64;
+    return need;
+}
+
+static int rx_exec_core(const void *prog, const char *buf, long len, long start, int anchored_full,
+                        long *caps, int ncaps, void *work, long workcap) {
+    if (!prog || (!buf && len > 0) || len < 0 || start < 0 || start > len || !work) return RX_E_BADARG;
+    const RxProgHdr *hdr = (const RxProgHdr *)prog;
+    if (hdr->magic != 0x52585631) return RX_E_BADARG;
+    long need = rx_work_size(prog);
+    if (workcap < need) return RX_E_NOMEM;
+
+    const RxInst *insts = (const RxInst *)((const unsigned char *)prog + hdr->inst_off);
+    const RxClass *classes = (const RxClass *)((const unsigned char *)prog + hdr->cls_off);
+    int n = hdr->ninsts;
+    int nslots = (hdr->ngroups + 1) * 2;
+    if (nslots > RX_MAX_SLOTS) nslots = RX_MAX_SLOTS;
+
+    unsigned char *wp = (unsigned char *)work;
+    RxThread *cur = (RxThread *)wp; wp += (long)n * (long)sizeof(RxThread);
+    RxThread *nxt = (RxThread *)wp; wp += (long)n * (long)sizeof(RxThread);
+    int stk_cap = 2 * n + 8;
+    RxAddFrame *stk = (RxAddFrame *)wp; wp += (long)stk_cap * (long)sizeof(RxAddFrame);
+    int *gen = (int *)wp;
+    mm_fill(gen, (long)n * (long)sizeof(int), 0, (long)n * (long)sizeof(int));
+
+    int cur_gen = 1, ncur = 0, nnxt = 0;
+    int matched = 0;
+    long best[RX_MAX_SLOTS];
+    long init_caps[RX_MAX_SLOTS];
+    int k;
+    for (k = 0; k < nslots; k++) { init_caps[k] = -1; best[k] = -1; }
+
+    long sp;
+    for (sp = start; sp <= len; sp++) {
+        if (sp == start || (!anchored_full && !matched)) {
+            rx_add_thread(hdr, insts, buf, len, sp, 0, init_caps, nslots, cur, &ncur, gen, cur_gen, stk, stk_cap);
+        }
+        cur_gen++;
+        nnxt = 0;
+        int i;
+        for (i = 0; i < ncur; i++) {
+            int pc = cur[i].pc;
+            const RxInst *ins = &insts[pc];
+            if (ins->op == RX_OP_MATCH) {
+                if (!anchored_full || sp == len) {
+                    matched = 1;
+                    mm_copy(best, (long)nslots * (long)sizeof(long), cur[i].caps, (long)nslots * (long)sizeof(long));
+                    break; /* leftmost-first: drop lower-priority threads */
+                }
+                continue;
+            }
+            if (sp == len) continue;
+            int ch = (unsigned char)buf[sp];
+            int hit = 0;
+            if (ins->op == RX_OP_CHAR) {
+                int cmp = (hdr->flags & RX_ICASE) ? rx_lower(ch) : ch;
+                hit = (cmp == ins->arg);
+            } else if (ins->op == RX_OP_ANY) {
+                hit = (ch != '\n');
+            } else if (ins->op == RX_OP_CLASS) {
+                hit = rx_cls_has(&classes[ins->arg], ch);
+            }
+            if (hit) {
+                rx_add_thread(hdr, insts, buf, len, sp + 1, pc + 1, cur[i].caps, nslots,
+                              nxt, &nnxt, gen, cur_gen, stk, stk_cap);
+            }
+        }
+        RxThread *tmp = cur; cur = nxt; nxt = tmp;
+        ncur = nnxt;
+        if (ncur == 0 && (matched || anchored_full)) break;
+    }
+
+    if (!matched) return 0;
+    if (caps && ncaps > 0) {
+        int out_n = ncaps * 2;
+        for (k = 0; k < out_n; k++) {
+            caps[k] = (k < nslots) ? best[k] : -1;
+        }
+    }
+    return 1;
+}
+
+int rx_match(const void *prog, const char *buf, long len, long *caps, int ncaps, void *work, long workcap) {
+    return rx_exec_core(prog, buf, len, 0, 1, caps, ncaps, work, workcap);
+}
+
+int rx_search(const void *prog, const char *buf, long len, long start, long *caps, int ncaps, void *work, long workcap) {
+    return rx_exec_core(prog, buf, len, start, 0, caps, ncaps, work, workcap);
+}
+
+int rx_find_all(const void *prog, const char *buf, long len, RxSpan *out, int max_out, void *work, long workcap) {
+    if (!out || max_out <= 0) return RX_E_BADARG;
+    int count = 0;
+    long pos = 0;
+    while (pos <= len && count < max_out) {
+        long caps[2];
+        int r = rx_search(prog, buf, len, pos, caps, 1, work, workcap);
+        if (r < 0) return r;
+        if (r == 0) break;
+        out[count].start = caps[0];
+        out[count].end = caps[1];
+        count++;
+        if (caps[1] > pos) pos = caps[1];
+        else pos = caps[1] + 1;
+    }
+    return count;
+}
