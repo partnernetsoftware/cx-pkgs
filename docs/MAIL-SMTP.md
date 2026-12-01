@@ -17,37 +17,52 @@ and credentials, so it is verified by the consumer, not by the gate.
 The package compiles and links from a consumer (`moltbaby`, row `R mail p/pkgs/mail`), opens
 TCP, reads the greeting, sends EHLO, and parses the multiline reply of smtp.qq.com:587.
 
-## Gap 1: TLS handshake against smtp.qq.com fails inside crypto.tls13
+## Gap 1: HelloRetryRequest selects P-256, the client only retries x25519
 
-    # consumer, STARTTLS on 587
-    cx tools/smtp-send-cx.cx -- <key> <to> <msg.eml>
-    smtp open failed rc=-16: TLS ServerHello rejected          # HC_ETLS
+`HC_TLS_DEBUG=1` now dumps the first handshake record and the core return code:
 
-    # same host, same port, forced to the suite this client advertises
-    openssl s_client -connect smtp.qq.com:465 -ciphersuites TLS_AES_128_GCM_SHA256
-    New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256             # server is fine
+    [hc_tls] handshake record rlen=61 msg_type=2 bytes=020000340303cf21ad74e59a6111be1d8c02...339c00130300000c002b00020304003300020017
+    [hc_tls] cs_tls13_client_recv returned -38 (framed=56)
+    smtp open failed rc=-16: TLS ServerHello rejected
 
-Implicit TLS (465) fails the same way, and the failure is before any certificate evaluation:
-`hc_tls_handshake` reads a record of type 22 and `cs_tls13_client_recv` returns non-zero. The
-client offers only 0x1301 and 0x1303 (`crypto/tls13.cx:259`), and `cs_tls13_keylen` returns
--ENOSYS for 0x1302 (SHA-384 schedule not implemented, `crypto/tls13.cx:175`). The ServerHello of
-this server is therefore rejected rather than negotiated. Needs: a real ServerHello trace to
-confirm which parameter is refused (suite, HRR path, or session_id echo).
+Decoding those bytes: the 32-byte random starts with `cf21ad74e59a6111be1d8c02...`, the RFC 8446
+HelloRetryRequest magic value, so this is **not** a ServerHello at all -- it is an HRR. It selects
+cipher 0x1303 (ChaCha20-Poly1305, offered) and `supported_versions` 0x0304, and its `key_share`
+extension carries `selected_group = 0x0017`, i.e. **secp256r1**.
 
-## Gap 2: x509chain rejects every real chain tried
+`ext/crypto/tls13.cx:633` answers an HRR with `if (sh.ks_group != 0x001d) return -ENOSYS`
+(0x001d = x25519), so the retry only knows x25519 and the handshake dies with -ENOSYS. Same on
+465, because the server applies the same group preference. openssl succeeds because it will
+retry with whatever group the server names.
 
-    # consumer, http.httpc (same tlsconn + x509chain stack)
-    https://example.com/        rc=-21  TLS certificate chain verification failed
-    https://api.github.com/     rc=-21  TLS certificate chain verification failed
-    https://www.cloudflare.com/ rc=-21  TLS certificate chain verification failed
+Two ways out, both core: (a) send key shares for x25519 **and** secp256r1 in the first
+ClientHello (no HRR needed), or (b) implement the P-256 ECDH retry path.
 
-The bundle itself loads: `hc_trust_load_file("/etc/ssl/certs/ca-certificates.crt")` returns 146
-roots. So the failure is in chain building or signature verification, not in PEM parsing. Until
-this is fixed no cx TLS client can talk to a public host, which also means the `http.httpc`
-consumers in application repos (github, bybit, brave-search) cannot be relying on verification
-today.
+## Gap 2: x509 verifies only two signature algorithms
+
+`crypto/x509.cx` implements `sha256WithRSAEncryption` and `ecdsa-with-SHA256` on P-256 only; every
+other algorithm returns -ENOSYS (`x509.cx:274` key_unsupported, `:291` blanket refusal). Real
+chains hit that immediately. Measured on the example.com chain (leaf -> Cloudflare TLS Issuing
+ECC CA 3 -> SSL.com TLS Transit ECC CA R2 -> SSL.com TLS ECC Root CA 2022):
+
+    c1 parse rc=0  c2 parse rc=0  c3 parse rc=0  c4 parse rc=0
+    dns(leaf) = 1            issuer/subject leaf->c2 = 1
+    sig leaf<-c2  rc=0        (ecdsa-with-SHA256, P-256)
+    sig c2<-c3    rc=-38      (ecdsa-with-SHA384, P-384)
+    sig c3<-c4    rc=-38      (ecdsa-with-SHA384, P-384)
+
+So `https://example.com`, `https://api.github.com` and `https://www.cloudflare.com` all fail
+chain verification while the bundle loads 146 roots. `crypto/rsa.cx` already ships
+`cs_rsa_verify_pss_sha256`, but `x509.cx` never dispatches RSA-PSS to it, so PSS chains fail the
+same way. This is a capability gap, not a bad chain -- which is why `hc_verify_chain` now returns
+`HC_ETLS_UNSUPPORTED` (-22) instead of `HC_ETLS_CHAIN` when a link is unverifiable.
 
 ## Consequence
+
+Both gaps live in core (`unisacc` `ext/crypto`), not in this repo. What this repo changed: a
+named `HC_ETLS_UNSUPPORTED` refusal so operators can tell a capability gap from a forgery, an
+offline `check-x509chain.cx` that pins the mapping against a real captured chain, and an
+`HC_TLS_DEBUG` dump in `tlsconn` that prints the first handshake record plus the core return code.
 
 Consumers keep a working transport while these gaps are open (`moltbaby/tools/smtp-send-curl.cx`)
 and switch to `mail.smtp` when a handshake completes. The package stays in the index because its
