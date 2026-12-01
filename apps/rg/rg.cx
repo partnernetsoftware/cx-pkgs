@@ -1,0 +1,434 @@
+/* apps/rg/rg.cx -- fast recursive searcher built on cx-pkgs (regex, argx, fsx) and std/.
+ *
+ * Usage:
+ *   cx apps/rg/rg.cx -- [-F] [-n] [-i] [-l] [-c] [-g GLOB] [--hidden] [--no-ignore] [-u] [-uu] PATTERN [PATH ...]
+ *
+ * Single-threaded directory walk (no bounded worker-pool API in cx-pkgs yet).
+ * Respects root and nested .gitignore (including '!' negation), skips hidden and binary files by default.
+ * Exit codes: 0 matched, 1 no match, 2 error.
+ */
+#pragma cx use argx.args
+#pragma cx use fsx.fs
+#pragma cx use regex.regex
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+
+static const ax_opt g_opts[] = {
+    { "--fixed-strings", "-F", AX_FLAG, 0, 0, "interpret PATTERN as a fixed string", 0, -1, 0 },
+    { "--line-number", "-n", AX_FLAG, 0, 0, "prefix each line with 1-based line number", 0, -1, 0 },
+    { "--ignore-case", "-i", AX_FLAG, 0, 0, "ignore ASCII case distinctions", 0, -1, 0 },
+    { "--files-with-matches", "-l", AX_FLAG, 0, 0, "print only names of files with matches", 0, -1, 0 },
+    { "--count", "-c", AX_FLAG, 0, 0, "print only a count of matching lines per file", 0, -1, 0 },
+    { "--glob", "-g", AX_STR, AX_MULTI, "GLOB", "include or exclude (!GLOB) files matching glob", 0, -1, 0 },
+    { "--hidden", 0, AX_FLAG, 0, 0, "search hidden files and directories", 0, -1, 0 },
+    { "--no-ignore", "-u", AX_FLAG, 0, 0, "do not respect .gitignore files", 0, -1, 0 },
+    { "--unrestricted", "-uu", AX_FLAG, 0, 0, "ignore .gitignore and search hidden files", 0, -1, 0 },
+    { "PATTERN", 0, AX_STR, AX_REQ, "PATTERN", "search pattern (linear Pike VM regex, or fixed with -F)", 0, -1, 0 },
+    { "PATH", 0, AX_STR, AX_MULTI, "PATH", "file or directory paths (default: '.')", 0, -1, 0 },
+    { 0, 0, 0, 0, 0, 0, 0, -1, 0 }
+};
+
+enum { RG_MAX_RULES = 512, RG_MAX_GLOBS = 64 };
+
+typedef struct {
+    char base[512];   /* directory prefix relative to walk root, "" for root */
+    char pat[256];
+    int neg;
+    int dir_only;
+    int has_slash;
+} IgRule;
+
+typedef struct {
+    int fixed;
+    int line_num;
+    int icase;
+    int files_only;
+    int count_only;
+    int hidden;
+    int no_ignore;
+    int show_fname;
+    const char *pat;
+    long patlen;
+    unsigned char *rx_prog;
+    long rx_prog_cap;
+    unsigned char *rx_work;
+    long rx_work_cap;
+    const char *globs[RG_MAX_GLOBS];
+    int nglobs;
+    IgRule *rules;
+    int nrules;
+} RgCfg;
+
+static int ascii_lower(int c) {
+    return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static int fixed_match(const char *line, long llen, const char *pat, long plen, int icase) {
+    long i, j;
+    if (plen == 0) return 1;
+    if (plen > llen) return 0;
+    for (i = 0; i <= llen - plen; i++) {
+        for (j = 0; j < plen; j++) {
+            int a = (unsigned char)line[i + j];
+            int b = (unsigned char)pat[j];
+            if (icase) { a = ascii_lower(a); b = ascii_lower(b); }
+            if (a != b) break;
+        }
+        if (j == plen) return 1;
+    }
+    return 0;
+}
+
+static int has_nul(const char *buf, long n) {
+    long lim = n < 8192 ? n : 8192;
+    long i;
+    for (i = 0; i < lim; i++) if (buf[i] == 0) return 1;
+    return 0;
+}
+
+static const char *basename_of(const char *p) {
+    const char *last = p;
+    while (*p) {
+        if (*p == '/') last = p + 1;
+        p++;
+    }
+    return last;
+}
+
+static int is_hidden_rel(const char *rel) {
+    const char *p = rel;
+    while (*p) {
+        if (*p == '.' && (p == rel || p[-1] == '/')) return 1;
+        p++;
+    }
+    return 0;
+}
+
+static void load_gitignore_file(RgCfg *cfg, const char *gi_path, const char *base_rel) {
+    char *buf = 0;
+    long n = 0;
+    if (fsx_read(gi_path, &buf, &n, 1 << 20) < 0 || !buf) return;
+    long pos = 0;
+    while (pos < n && cfg->nrules < RG_MAX_RULES) {
+        long start = pos;
+        while (pos < n && buf[pos] != '\n') pos++;
+        long len = pos - start;
+        if (pos < n && buf[pos] == '\n') pos++;
+        while (len > 0 && (buf[start + len - 1] == '\r' || buf[start + len - 1] == ' ' || buf[start + len - 1] == '\t')) len--;
+        if (len <= 0 || buf[start] == '#') continue;
+
+        IgRule *r = &cfg->rules[cfg->nrules];
+        mm_fill(r, (long)sizeof(IgRule), 0, (long)sizeof(IgRule));
+        long blen = tx_len(base_rel, 511);
+        if (blen > 0) mm_copy(r->base, 511, base_rel, blen);
+        r->base[blen] = 0;
+
+        const char *s = buf + start;
+        if (*s == '!') { r->neg = 1; s++; len--; }
+        if (len > 0 && s[len - 1] == '/') { r->dir_only = 1; len--; }
+        if (len > 0 && s[0] == '/') { r->has_slash = 1; s++; len--; }
+        if (len <= 0 || len >= 255) continue;
+        long k;
+        for (k = 0; k < len; k++) {
+            r->pat[k] = s[k];
+            if (s[k] == '/') r->has_slash = 1;
+        }
+        r->pat[len] = 0;
+        cfg->nrules++;
+    }
+    mm_free(buf);
+}
+
+static int path_in_base(const char *rel, const char *base, const char **sub_out) {
+    if (!base[0]) { *sub_out = rel; return 1; }
+    long bl = tx_len(base, 511);
+    long rl = tx_len(rel, 2047);
+    if (rl <= bl) return 0;
+    if (!mm_same(rel, base, bl)) return 0;
+    if (rel[bl] != '/') return 0;
+    *sub_out = rel + bl + 1;
+    return 1;
+}
+
+static int rule_matches_path(const IgRule *r, const char *sub) {
+    if (r->dir_only) {
+        /* Matches if any ancestor directory component matches r->pat */
+        const char *p = sub;
+        char seg[512];
+        while (*p) {
+            const char *sl = p;
+            while (*sl && *sl != '/') sl++;
+            if (*sl != '/') break; /* last component is a file, not a dir */
+            long dlen = sl - sub;
+            if (r->has_slash) {
+                if (dlen < 511) {
+                    mm_copy(seg, 511, sub, dlen);
+                    seg[dlen] = 0;
+                    if (fsx_glob_match(r->pat, seg)) return 1;
+                }
+            } else {
+                long clen = sl - p;
+                if (clen < 511) {
+                    mm_copy(seg, 511, p, clen);
+                    seg[clen] = 0;
+                    if (fsx_glob_match(r->pat, seg)) return 1;
+                }
+            }
+            p = sl + 1;
+        }
+        return 0;
+    }
+    if (r->has_slash) return fsx_glob_match(r->pat, sub);
+    if (fsx_glob_match(r->pat, basename_of(sub))) return 1;
+    /* Also match against any parent directory component for patterns like 'build' */
+    const char *p = sub;
+    char seg[512];
+    while (*p) {
+        const char *sl = p;
+        while (*sl && *sl != '/') sl++;
+        if (*sl != '/') break;
+        long clen = sl - p;
+        if (clen < 511) {
+            mm_copy(seg, 511, p, clen);
+            seg[clen] = 0;
+            if (fsx_glob_match(r->pat, seg)) return 1;
+        }
+        p = sl + 1;
+    }
+    return 0;
+}
+
+static int is_ignored(const RgCfg *cfg, const char *rel) {
+    if (cfg->no_ignore) return 0;
+    int ign = 0;
+    int i;
+    for (i = 0; i < cfg->nrules; i++) {
+        const char *sub = 0;
+        if (!path_in_base(rel, cfg->rules[i].base, &sub)) continue;
+        if (rule_matches_path(&cfg->rules[i], sub)) {
+            ign = cfg->rules[i].neg ? 0 : 1;
+        }
+    }
+    return ign;
+}
+
+static int passes_globs(const RgCfg *cfg, const char *rel) {
+    if (cfg->nglobs == 0) return 1;
+    int has_inc = 0, inc_ok = 0, i;
+    const char *base = basename_of(rel);
+    for (i = 0; i < cfg->nglobs; i++) {
+        const char *g = cfg->globs[i];
+        int neg = (g[0] == '!');
+        const char *pat = neg ? g + 1 : g;
+        int hit = fsx_glob_match(pat, rel) || fsx_glob_match(pat, base);
+        if (neg) {
+            if (hit) return 0;
+        } else {
+            has_inc = 1;
+            if (hit) inc_ok = 1;
+        }
+    }
+    return has_inc ? inc_ok : 1;
+}
+
+static int line_matches(RgCfg *cfg, const char *line, long llen, int *err_out) {
+    if (cfg->fixed) return fixed_match(line, llen, cfg->pat, cfg->patlen, cfg->icase);
+    long caps[2];
+    int r = rx_search(cfg->rx_prog, line, llen, 0, caps, 1, cfg->rx_work, cfg->rx_work_cap);
+    if (r < 0) { *err_out = 1; return 0; }
+    return r == 1;
+}
+
+static int search_file(RgCfg *cfg, const char *path, int *any_match) {
+    char *buf = 0;
+    long n = 0;
+    int rc = fsx_read(path, &buf, &n, 64L << 20);
+    if (rc < 0) {
+        fprintf(stderr, "rg: %s: read error (%d)\n", path, rc);
+        return 2;
+    }
+    const char *data = buf ? buf : "";
+    if (has_nul(data, n)) {
+        if (buf) mm_free(buf);
+        return 0;
+    }
+    long pos = 0, lno = 0, mcount = 0;
+    int err = 0;
+    while (pos < n) {
+        long start = pos;
+        while (pos < n && data[pos] != '\n') pos++;
+        long llen = pos - start;
+        if (pos < n && data[pos] == '\n') pos++;
+        if (llen > 0 && data[start + llen - 1] == '\r') llen--;
+        lno++;
+        if (line_matches(cfg, data + start, llen, &err)) {
+            mcount++;
+            *any_match = 1;
+            if (cfg->files_only) {
+                printf("%s\n", path);
+                if (buf) mm_free(buf);
+                return err ? 2 : 0;
+            }
+            if (!cfg->count_only) {
+                if (cfg->show_fname && cfg->line_num) printf("%s:%ld:%.*s\n", path, lno, (int)llen, data + start);
+                else if (cfg->show_fname) printf("%s:%.*s\n", path, (int)llen, data + start);
+                else if (cfg->line_num) printf("%ld:%.*s\n", lno, (int)llen, data + start);
+                else printf("%.*s\n", (int)llen, data + start);
+            }
+        }
+        if (err) {
+            fprintf(stderr, "rg: regex execution error in %s\n", path);
+            if (buf) mm_free(buf);
+            return 2;
+        }
+    }
+    if (cfg->count_only && !cfg->files_only && mcount > 0) {
+        if (cfg->show_fname) printf("%s:%ld\n", path, mcount);
+        else printf("%ld\n", mcount);
+    }
+    if (buf) mm_free(buf);
+    return 0;
+}
+
+static int search_dir(RgCfg *cfg, const char *root, int *any_match) {
+    cfg->nrules = 0;
+    if (!cfg->no_ignore) {
+        /* Pass 1: collect root and nested .gitignore files in sorted (parent-before-child) order */
+        int w1 = 0;
+        if (fsx_walk_open(&w1, root, FSX_WALK_RECURSE | FSX_WALK_SKIP_GIT, 0) == 0) {
+            const char *rel = 0;
+            int kind = 0;
+            char full[2048];
+            if (fsx_join(full, sizeof full, root, ".gitignore") >= 0 && fsx_is_file(full) == 1) {
+                load_gitignore_file(cfg, full, "");
+            }
+            while (fsx_walk_next(w1, &rel, &kind) == 1) {
+                if (kind != 'f') continue;
+                const char *bn = basename_of(rel);
+                if (!tx_eqz(bn, ".gitignore")) continue;
+                if (tx_eqz(rel, ".gitignore")) continue;
+                long dirlen = (bn - rel) - 1;
+                char base[512];
+                if (dirlen > 0 && dirlen < 511) {
+                    mm_copy(base, 511, rel, dirlen);
+                    base[dirlen] = 0;
+                    if (fsx_join(full, sizeof full, root, rel) >= 0) {
+                        load_gitignore_file(cfg, full, base);
+                    }
+                }
+            }
+            fsx_walk_close(w1);
+        }
+    }
+
+    int w = 0, rc = fsx_walk_open(&w, root, FSX_WALK_RECURSE | FSX_WALK_SKIP_GIT, 0);
+    if (rc < 0) {
+        fprintf(stderr, "rg: %s: walk error (%d)\n", root, rc);
+        return 2;
+    }
+    const char *rel = 0;
+    int kind = 0, err = 0;
+    char full[2048];
+    while (fsx_walk_next(w, &rel, &kind) == 1) {
+        if (kind != 'f') continue;
+        if (!cfg->hidden && is_hidden_rel(rel)) continue;
+        if (is_ignored(cfg, rel)) continue;
+        if (!passes_globs(cfg, rel)) continue;
+        if (fsx_join(full, sizeof full, root, rel) < 0) { err = 2; continue; }
+        if (search_file(cfg, full, any_match) == 2) err = 2;
+    }
+    fsx_walk_close(w);
+    return err;
+}
+
+int main(int argc, char **argv) {
+    int h = 0;
+    int prc = ax_parse(&h, g_opts, argc, argv);
+    if (prc == AX_HELP) {
+        char ubuf[4096];
+        ax_usage(g_opts, "rg", ubuf, (long)sizeof ubuf);
+        printf("%s", ubuf);
+        return 0;
+    }
+    if (prc < 0) {
+        fprintf(stderr, "rg: %s\n", ax_why(h));
+        return 2;
+    }
+
+    RgCfg cfg;
+    mm_fill(&cfg, (long)sizeof cfg, 0, (long)sizeof cfg);
+    cfg.fixed = ax_flag(h, "--fixed-strings") > 0;
+    cfg.line_num = ax_flag(h, "--line-number") > 0;
+    cfg.icase = ax_flag(h, "--ignore-case") > 0;
+    cfg.files_only = ax_flag(h, "--files-with-matches") > 0;
+    cfg.count_only = ax_flag(h, "--count") > 0;
+    cfg.hidden = ax_flag(h, "--hidden") > 0;
+    cfg.no_ignore = ax_flag(h, "--no-ignore") > 0;
+    if (ax_flag(h, "--unrestricted") > 0) { cfg.no_ignore = 1; cfg.hidden = 1; }
+    cfg.pat = ax_str(h, "PATTERN");
+    cfg.patlen = tx_len(cfg.pat, 1 << 20);
+
+    const char *gv = 0;
+    while (cfg.nglobs < RG_MAX_GLOBS && ax_multi(h, "--glob", cfg.nglobs, &gv) == 0) {
+        cfg.globs[cfg.nglobs++] = gv;
+    }
+
+    cfg.rules = (IgRule *)mm_alloc((size_t)RG_MAX_RULES * sizeof(IgRule));
+    if (!cfg.rules) { ax_close(h); return 2; }
+
+    if (!cfg.fixed) {
+        cfg.rx_prog_cap = 65536;
+        cfg.rx_prog = (unsigned char *)mm_alloc((size_t)cfg.rx_prog_cap);
+        if (!cfg.rx_prog) { mm_free(cfg.rules); ax_close(h); return 2; }
+        char errbuf[256];
+        errbuf[0] = 0;
+        long rlen = rx_compile(cfg.pat, cfg.patlen, cfg.icase ? RX_ICASE : 0,
+                               cfg.rx_prog, cfg.rx_prog_cap, errbuf, sizeof errbuf);
+        if (rlen < 0) {
+            fprintf(stderr, "rg: invalid regex '%s': %s\n", cfg.pat, errbuf[0] ? errbuf : "syntax error");
+            mm_free(cfg.rx_prog); mm_free(cfg.rules); ax_close(h);
+            return 2;
+        }
+        cfg.rx_work_cap = rx_work_size(cfg.rx_prog);
+        if (cfg.rx_work_cap < 4096) cfg.rx_work_cap = 4096;
+        cfg.rx_work = (unsigned char *)mm_alloc((size_t)cfg.rx_work_cap);
+        if (!cfg.rx_work) { mm_free(cfg.rx_prog); mm_free(cfg.rules); ax_close(h); return 2; }
+    }
+
+    int npaths = 0;
+    const char *tp = 0;
+    while (ax_multi(h, "PATH", npaths, &tp) == 0) npaths++;
+    int any_match = 0, had_err = 0;
+
+    if (npaths == 0) {
+        cfg.show_fname = 1;
+        if (search_dir(&cfg, ".", &any_match) == 2) had_err = 1;
+    } else {
+        int i;
+        cfg.show_fname = (npaths > 1) ? 1 : 0;
+        for (i = 0; i < npaths; i++) {
+            const char *p = 0;
+            if (ax_multi(h, "PATH", i, &p) != 0 || !p) continue;
+            int isd = fsx_is_dir(p);
+            if (isd == 1) {
+                cfg.show_fname = 1;
+                if (search_dir(&cfg, p, &any_match) == 2) had_err = 1;
+            } else if (fsx_is_file(p) == 1) {
+                if (search_file(&cfg, p, &any_match) == 2) had_err = 1;
+            } else {
+                fprintf(stderr, "rg: %s: No such file or directory\n", p);
+                had_err = 1;
+            }
+        }
+    }
+
+    if (cfg.rx_prog) mm_free(cfg.rx_prog);
+    if (cfg.rx_work) mm_free(cfg.rx_work);
+    mm_free(cfg.rules);
+    ax_close(h);
+    if (had_err) return 2;
+    return any_match ? 0 : 1;
+}
