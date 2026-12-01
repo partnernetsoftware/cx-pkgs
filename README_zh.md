@@ -64,3 +64,14 @@ R	log	../cx-pkgs/pkgs/log
 - **改动流程**：所有改动必须先在 `std/` 完成，再同步至 `unisacc/cx/` 镜像；不得直接修改镜像。
 - **符号链接约定**：`std/text/mem` 与 `std/core/mem` 保留 git 模式 `120000` 符号链接，指向 `../mem`（与 `unisacc/cx/` 一致）。
 - **检查位置**：当前不随 `std/` 发布 `check-*.cx`，现有测试批仍保留在 `unisacc` 仓的 `tools/check-*.cx` 与 `tests/`。
+
+## 迁移自 `unisacc` 的扩展包与 pin 方式
+
+以下扩展包镜像至 `unisacc/ext/`，由 `unisacc` 通过 `build/ext-package-pins.tsv`、`build/ext-package-files/<pkg>.tsv` 及 `tools/ext-package-pin.cx` 对 `cx-pkgs` `origin/main` 可达提交做离线校验：
+
+- **`pkgs/os`**（`osx.cx`、`utc.cx`）：OS 辅助与 UTC 时间工具。`unisacc` 以 `scope=chain` pin 至 `ext/os`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/os.tsv`）。
+- **`pkgs/path`**（`path.cx`）：跨平台路径处理工具。`unisacc` 以 `scope=chain` pin 至 `ext/path`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/path.tsv`）。
+- **`pkgs/net`**（`addr.cx`、`sock.cx`、`tcp.cx`、`udp.cx`、`unix.cx`、`resolve.cx`、`httpd.cx`，以及 `ws.cx`、`check-ws.cx`）：基础网络原语、HTTP 服务端与 WebSocket 支持。`unisacc` 以 `scope=chain` pin 至 `ext/net`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/net.tsv`）。
+- **`pkgs/fsx`**（`fs.cx`，含 `120000` 符号链接 `path -> ../path`）：扩展文件系统工具。`unisacc` 以 `scope=chain` pin 至 `ext/fsx`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/fsx.tsv`）。
+- **`pkgs/textx`**（`build.cx`、`chunked.cx`、`inflate.cx`、`isotime.cx`、`json.cx`、`num.cx`、`regex.cx`）：文本、JSON、HTTP 分块、inflate、ISO-8601 时间、数值与正则工具；`deflate` 留在 `unisacc` core，不在 `pkgs/textx` 中。`unisacc` 以 `scope=chain` pin 至 `ext/textx`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/textx.tsv`）。
+- **`pkgs/sysx`**（`childdepth.cx`、`exec.cx`、`linuxns.cx`、`processcore.cx`、`process.cx`、`process_group.cx`、`process_group_osx.cx`、`reaper.cx`、`run.cx`、`trace.cx`、`README.md`）：进程、命名空间与执行辅助（11 个常规文件）。`unisacc` 以 `scope=kernel` pin 至 `ext/sysx`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/sysx.tsv`）；6 个本地 alias 符号链接保留在 `unisacc/ext/sysx` 本地，不入本仓也不入 pin 清单。
