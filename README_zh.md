@@ -20,7 +20,7 @@
 ## 事实表与校验
 
 - 唯一包索引：`index.tsv`（`pkg / ver / tier / min_core / sha256 / path / deps / desc`）。
-- 校验入口（需先在仓根建符号链接 `ln -s ../unisacc r`）：
+- 校验入口：
   ```bash
   cx tools/verify-index.cx --
   cx pkgs/http/check-httpurl.cx --

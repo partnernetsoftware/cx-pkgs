@@ -21,7 +21,7 @@ English | [中文](README_zh.md)
 ## Fact table and verification
 
 - Single package index: `index.tsv` (`pkg / ver / tier / min_core / sha256 / path / deps / desc`).
-- Verification entries (first create the symlink `ln -s ../unisacc r` in the repo root):
+- Verification entries:
   ```bash
   cx tools/verify-index.cx --
   cx pkgs/http/check-httpurl.cx --
