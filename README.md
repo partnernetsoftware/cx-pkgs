@@ -21,20 +21,30 @@ English | [中文](README_zh.md)
 ## Fact table and verification
 
 - Single package index: `index.tsv` (`pkg / ver / tier / min_core / sha256 / path / deps / desc`).
-- Verification entries:
+- Verification entries (one command for all checks):
   ```bash
-  cx tools/verify-index.cx --
-  cx pkgs/http/check-httpurl.cx --
-  cx pkgs/http/check-httpsse.cx --
-  cx pkgs/http/check-httpc.cx --
-  cx pkgs/http/check-pageclass.cx --
-  cx pkgs/net/check-ws.cx --
-  cx pkgs/sec/check-redact.cx --
-  cx pkgs/proc/check-psparse.cx --
-  cx pkgs/proc/check-sysprofile.cx --
-  cx pkgs/log/check-errormon.cx --
-  cx pkgs/crypto/check-crypto-sha256.cx --   # and the other twelve check-crypto-*.cx
+  cx tools/check-all.cx --
   ```
+
+## Applications (`apps/`) and New Libraries (`pkgs/`)
+
+| Entry | Description | Verification command (no pipes) |
+|---|---|---|
+| `apps/grep` | `grep`-like line matcher on `pkgs/regex` (`-F -r -n -i -l -c`, binary skip) | `cx apps/grep/tests/check-grep.cx --` |
+| `apps/rg` | Recursive searcher on `pkgs/regex` + `pkgs/ignore` (`.gitignore`, `-g`, `--hidden`, `-u/-uu`) | `cx apps/rg/tests/check-rg.cx --` |
+| `apps/fd` | File finder on `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` (`-g -i -t -e -d`) | `cx apps/fd/tests/check-fd.cx --` |
+| `apps/jq-lite` | Small JSON query CLI on `pkgs/json` (`.`, `.a.b[0]`, `.[]`, `keys`, `length`, `-r -c`) | `cx apps/jq-lite/tests/check-jq-lite.cx --` |
+| `pkgs/regex` | Linear-time Pike VM regex engine (`O(M*N)`, captures, `RX_ICASE`, `RX_MULTILINE`) | `cx pkgs/regex/check-regex.cx --` |
+| `pkgs/ignore` | Reusable `.gitignore` loader and matcher (root/nested, `!` negation, `dir/`) | `cx pkgs/ignore/check-ignore.cx --` |
+| `pkgs/fsxplus` | Bounded `stat` wrapper (`size`/`mtime`/`mode`/`kind`) and `max_depth`-pruning walker | `cx pkgs/fsxplus/check-fsxplus.cx --` |
+| `pkgs/json` | Bounded JSON parser and emitter (depth/node caps, byte-offset errors, big numbers, `\uXXXX`) | `cx pkgs/json/check-json.cx --` |
+| `pkgs/testx` | Minimal assertion and test check helper (`testx.check`) | `cx tools/verify-index.cx --` |
+
+## Mirror & Scope Rules
+
+- **`std/`** is a byte-identical upstream mirror of `unisacc/cx/` (`sys`, `mem`, `text`, `core`, `stream`).
+- **`pkgs/fsx`** (and migrated `pkgs/{os,path,net,textx,sysx}`) are byte-identical mirrors of `unisacc/ext/*` for MIG-CD pin verification; do not edit mirrored files in place for new features — add new capabilities in separate packages (e.g. `pkgs/fsxplus`).
+- All `cxroot.tsv` entries resolve strictly inside this repository (`std/` and `pkgs/`, no `..`).
 
 ## Using the packages in a project (no compiler changes)
 

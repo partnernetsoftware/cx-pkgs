@@ -20,19 +20,30 @@
 ## 事实表与校验
 
 - 唯一包索引：`index.tsv`（`pkg / ver / tier / min_core / sha256 / path / deps / desc`）。
-- 校验入口：
+- 一键全量校验入口：
   ```bash
-  cx tools/verify-index.cx --
-  cx pkgs/http/check-httpurl.cx --
-  cx pkgs/http/check-httpsse.cx --
-  cx pkgs/http/check-httpc.cx --
-  cx pkgs/http/check-pageclass.cx --
-  cx pkgs/net/check-ws.cx --
-  cx pkgs/sec/check-redact.cx --
-  cx pkgs/proc/check-psparse.cx --
-  cx pkgs/proc/check-sysprofile.cx --
-  cx pkgs/log/check-errormon.cx --
+  cx tools/check-all.cx --
   ```
+
+## 应用工具（`apps/`）与新增库包（`pkgs/`）
+
+| 条目 | 说明 | 无管道验证命令 |
+|---|---|---|
+| `apps/grep` | 基于 `pkgs/regex` 的行匹配工具（`-F -r -n -i -l -c`，跳过二进制） | `cx apps/grep/tests/check-grep.cx --` |
+| `apps/rg` | 基于 `pkgs/regex` + `pkgs/ignore` 的递归搜索工具（`.gitignore`、`-g`、`--hidden`、`-u/-uu`） | `cx apps/rg/tests/check-rg.cx --` |
+| `apps/fd` | 基于 `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` 的文件查找工具（`-g -i -t -e -d`） | `cx apps/fd/tests/check-fd.cx --` |
+| `apps/jq-lite` | 基于 `pkgs/json` 的轻量 JSON 查询工具（`.`、`.a.b[0]`、`.[]`、`keys`、`length`、`-r -c`） | `cx apps/jq-lite/tests/check-jq-lite.cx --` |
+| `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`） | `cx pkgs/regex/check-regex.cx --` |
+| `pkgs/ignore` | 可复用 `.gitignore` 规则加载与匹配库（根/嵌套、`!` 取反、`dir/`） | `cx pkgs/ignore/check-ignore.cx --` |
+| `pkgs/fsxplus` | 有界 `stat` 包装（`size`/`mtime`/`mode`/`kind`）与 `max_depth` 剪枝遍历 | `cx pkgs/fsxplus/check-fsxplus.cx --` |
+| `pkgs/json` | 有界 JSON 解析与序列化库（深度/节点上限、偏移报错、大数、`\uXXXX`） | `cx pkgs/json/check-json.cx --` |
+| `pkgs/testx` | 轻量断言与测试检查助手（`testx.check`） | `cx tools/verify-index.cx --` |
+
+## 镜像与范围规则
+
+- **`std/`** 是 `unisacc/cx/` 的逐字节上游镜像（`sys`、`mem`、`text`、`core`、`stream`）。
+- **`pkgs/fsx`**（及迁移包 `pkgs/{os,path,net,textx,sysx}`）为 `unisacc/ext/*` 的逐字节镜像，供 MIG-CD pin 校验；新增能力一律放进独立新包（如 `pkgs/fsxplus`），不原地改动镜像文件。
+- `cxroot.tsv` 全部路径严格落在仓内（`std/` 与 `pkgs/`，不含 `..`）。
 
 ## 项目接入方式（零侵入编译器）
 
