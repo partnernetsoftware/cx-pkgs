@@ -9,7 +9,7 @@ Node built-ins/npm, Python stdlib/PyPI, QuickJS core/modules, Bun built-ins).
 | Tier | Where | Examples | Promise |
 |------|-------|----------|---------|
 | L0 core | unisacc repo (`cx/sys`, `cx/mem`, `cx/text`, `ext/*`) | `sys.*`, `mem.*`, `text.*` | Ships with the compiler; stability policy in unisacc `docs/cx/stability.md` |
-| L1 official | this repo, `pkgs/<domain>/` | `http.*`, `net.ws`, `sec.redact`, `fmt.numfmt` | Maintained here, tracks `min_core`, every package has a check |
+| L1 official | this repo, `pkgs/<domain>/` | `http.*`, `crypto.*`, `net.ws`, `sec.redact`, `fmt.numfmt` | Maintained here, tracks `min_core`, every package has a check |
 | L2 experimental | `pkgs/<domain>/` marked `L2` in `index.tsv` | (none yet) | May change or be removed between minor versions |
 
 Reserved namespace prefixes (L0, never published here): `sys`, `mem`, `text`, `ext`, `testx`.

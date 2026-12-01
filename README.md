@@ -9,6 +9,7 @@ English | [中文](README_zh.md)
 - **L0 core packages** (not in this repo): built into `unisacc.com` (`sys.*`, `text.*`, `mem.*`).
 - **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
   - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https` / `pageclass`
+  - `crypto.*`: `bn` / `ct` / `sha256` / `b64` / `der` / `aes` / `gcm` / `chacha20poly1305` / `hkdf` / `x25519` / `p256` / `rsa` / `x509` / `record` / `tls13` (migrated from `unisacc` `ext/crypto`; `tls13` and `x509` are the ones `http.tlsconn` and `http.x509chain` stand on)
   - `net.*`: `ws` (RFC 6455 WebSocket)
   - `sec.*`: `redact` (redaction of logs, URLs and credentials)
   - `workspace.*`: `cxrootwalk` (finds the nearest `cxroot.tsv` upwards)
@@ -32,6 +33,7 @@ English | [中文](README_zh.md)
   cx pkgs/proc/check-psparse.cx --
   cx pkgs/proc/check-sysprofile.cx --
   cx pkgs/log/check-errormon.cx --
+  cx pkgs/crypto/check-crypto-sha256.cx --   # and the other twelve check-crypto-*.cx
   ```
 
 ## Using the packages in a project (no compiler changes)
@@ -40,6 +42,7 @@ Add the namespace mappings to your project's `cxroot.tsv`, then import directly,
 
 ```tsv
 R	http	../cx-pkgs/pkgs/http
+R	crypto	../cx-pkgs/pkgs/crypto
 R	net	../cx-pkgs/pkgs/net
 R	sec	../cx-pkgs/pkgs/sec
 R	workspace	../cx-pkgs/pkgs/workspace
