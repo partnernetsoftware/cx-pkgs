@@ -55,3 +55,12 @@ R	log	../cx-pkgs/pkgs/log
 3. 顶部保留标准用途与接口说明注释，并在 `index.tsv` 登记精确 SHA256。
 
 分层与准入细则见 [docs/LAYERS.md](docs/LAYERS.md)。
+
+## `std/` 核心库包上游
+
+`std/` 存放编译进 `unisacc.com` 产品闭包的核心库包（`sys`、`mem`、`text`、`core`、`stream`）上游源码，`unisacc` 仓的 `cx/` 目录为其逐字节镜像。详细英文说明见 [std/README.md](std/README.md)。
+
+- **与 `pkgs/` 的区别**：`pkgs/` 为按需 pin 的外围扩展包；`std/` 随 `unisacc.com` 产品闭包发布并逐字节镜像至 `unisacc/cx/`。
+- **改动流程**：所有改动必须先在 `std/` 完成，再同步至 `unisacc/cx/` 镜像；不得直接修改镜像。
+- **符号链接约定**：`std/text/mem` 与 `std/core/mem` 保留 git 模式 `120000` 符号链接，指向 `../mem`（与 `unisacc/cx/` 一致）。
+- **检查位置**：当前不随 `std/` 发布 `check-*.cx`，现有测试批仍保留在 `unisacc` 仓的 `tools/check-*.cx` 与 `tests/`。
