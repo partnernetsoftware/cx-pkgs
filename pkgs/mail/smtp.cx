@@ -1,0 +1,374 @@
+#pragma cx module smtp
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use crypto.b64
+#pragma cx use http.httperr
+#pragma cx use http.tlsconn
+#pragma cx use http.x509chain
+/* smtp -- SMTP submission client (RFC 5321 + AUTH LOGIN, plaintext/STARTTLS/implicit TLS).
+ *
+ * Why a package and not a script: mail submission is reusable, application-neutral, and
+ * belongs next to http.tlsconn (which supplies the TLS 1.3 side).  Application glue
+ * (message building, credential lookup, rate limits) stays in the consuming repo.
+ *
+ * Interface
+ *   int  smtp_open(SmtpConn *c, const char *host, int port, int mode, const char *ca_pem_path,
+ *                  long timeout_ms, char *err, long errcap);
+ *        mode = SMTP_PLAIN | SMTP_STARTTLS | SMTP_TLS.  Dial, read greeting, EHLO,
+ *        and for STARTTLS/TLS complete the handshake before EHLO again.
+ *   int  smtp_auth_login(SmtpConn *c, const char *user, const char *pass, char *err, long errcap);
+ *   int  smtp_send_multi(SmtpConn *c, const char *from, const char *const *rcpts, int nrcpt,
+ *                        const char *msg, long msglen, char *err, long errcap);
+ *   void smtp_close(SmtpConn *c);
+ *
+ * Offline-testable pieces (no socket, no DNS): smtp_parse_reply, smtp_stuff, smtp_auth_token.
+ * Certificates are verified fail-closed by http.tlsconn through http.x509chain, so a TLS mode
+ * without pins requires a readable CA bundle; there is no "skip verification" switch.
+ *
+ * Conventions: ASCII comments, explicit-length buffers, no raw POSIX calls (only the sys.* and ext.* layers).
+ */
+
+enum {
+    SMTP_LINE_CAP  = 1024,
+    SMTP_REPLY_CAP = 4096,
+    SMTP_PLAIN     = 0,
+    SMTP_STARTTLS  = 1,
+    SMTP_TLS       = 2
+};
+
+typedef struct {
+    int fd;
+    int tls;
+    long io_ms;
+    char host[256];
+    HcTlsConn *tc;
+} SmtpConn;
+
+typedef struct {
+    int code;      /* three-digit reply code */
+    int more;      /* 1 when the line ends with '-' (multiline reply continues) */
+    long consumed; /* bytes consumed from the buffer, including CRLF */
+} SmtpReply;
+
+/* ---- pure helpers (covered by check-smtp.cx) ---------------------------------------------- */
+
+/* Parse the first reply line in buf[0..n).  Returns 0, or HC_EPROTO when the line is not
+ * "<ddd><SP|->...CRLF".  Returns HC_ETIMEOUT_IDLE when no complete line is available yet. */
+int smtp_parse_reply(const char *buf, long n, SmtpReply *r) {
+    long i, eol = -1;
+    if (!buf || n <= 0 || !r) return HC_EINVAL;
+    for (i = 0; i + 1 < n; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n') { eol = i; break; }
+        if (buf[i] == '\n') { eol = i; break; }
+    }
+    if (eol < 0) return HC_ETIMEOUT_IDLE;
+    if (eol < 3) return HC_EPROTO;
+    if (buf[0] < '0' || buf[0] > '9' || buf[1] < '0' || buf[1] > '9' || buf[2] < '0' || buf[2] > '9')
+        return HC_EPROTO;
+    r->code = (buf[0] - '0') * 100 + (buf[1] - '0') * 10 + (buf[2] - '0');
+    r->more = (eol > 3 && buf[3] == '-') ? 1 : 0;
+    r->consumed = (buf[eol] == '\r') ? eol + 2 : eol + 1;
+    return 0;
+}
+
+/* Dot-stuff and normalise a message body for DATA: bare LF becomes CRLF, a leading '.' on a
+ * line is doubled, and the terminating ".\r\n" is appended.  Returns the written length, or
+ * HC_ETOO_LARGE when cap is insufficient.  out may not alias msg. */
+long smtp_stuff(const char *msg, long n, char *out, long cap) {
+    long i, o = 0;
+    int at_line_start = 1;
+    if (!msg || n < 0 || !out || cap <= 0) return HC_EINVAL;
+    for (i = 0; i < n; i++) {
+        char ch = msg[i];
+        if (ch == '\r') {
+            if (i + 1 < n && msg[i + 1] == '\n') continue; /* CRLF is emitted with the LF */
+            ch = '\n';
+        }
+        if (at_line_start && ch == '.') {
+            if (o + 1 >= cap) return HC_ETOO_LARGE;
+            out[o++] = '.';
+        }
+        if (ch == '\n') {
+            if (o + 2 >= cap) return HC_ETOO_LARGE;
+            out[o++] = '\r';
+            out[o++] = '\n';
+            at_line_start = 1;
+            continue;
+        }
+        if (o + 1 >= cap) return HC_ETOO_LARGE;
+        out[o++] = ch;
+        at_line_start = 0;
+    }
+    if (o > 0 && !(o >= 2 && out[o - 2] == '\r' && out[o - 1] == '\n')) {
+        if (o + 2 >= cap) return HC_ETOO_LARGE;
+        out[o++] = '\r';
+        out[o++] = '\n';
+    }
+    if (o + 3 >= cap) return HC_ETOO_LARGE;
+    out[o++] = '.';
+    out[o++] = '\r';
+    out[o++] = '\n';
+    return o;
+}
+
+/* base64(s) + CRLF, as AUTH LOGIN challenges expect.  Returns length or HC_ETOO_LARGE. */
+long smtp_auth_token(const char *s, char *out, long cap) {
+    long n, need;
+    if (!s || !out || cap <= 0) return HC_EINVAL;
+    n = (long)strlen(s);
+    need = cs_b64_len(n);
+    if (need <= 0 || need + 2 > cap) return HC_ETOO_LARGE;
+    if (cs_b64_encode(s, n, out, cap - 2) <= 0) return HC_ETOO_LARGE;
+    out[need - 1] = '\r';
+    out[need] = '\n';
+    return need + 1;
+}
+
+/* ---- transport ---------------------------------------------------------------------------- */
+
+static void smtp_set_err(char *err, long cap, const char *msg) {
+    if (!err || cap <= 0) return;
+    snprintf(err, (size_t)cap, "%s", msg ? msg : "");
+}
+
+static int smtp_write(SmtpConn *c, const void *buf, long n) {
+    if (!c || n < 0) return HC_EINVAL;
+    if (c->tc) return hc_tls_write_all(c->tc, buf, n) == 0 ? HC_OK : HC_EIO;
+    return sy_send_all(c->fd, buf, n) == 0 ? HC_OK : HC_EIO;
+}
+
+static long smtp_read(SmtpConn *c, char *buf, long cap) {
+    if (c->tc) return hc_tls_read(c->tc, buf, cap, c->io_ms, HC_ETIMEOUT_IDLE);
+    {
+        int r = sy_readable(c->fd, c->io_ms);
+        long n;
+        if (r < 0) return HC_EIO;
+        if (r == 0) return HC_ETIMEOUT_IDLE;
+        n = sy_recv(c->fd, buf, cap);
+        return n < 0 ? HC_EIO : n;
+    }
+}
+
+/* Send one command and read the whole (possibly multiline) reply.  On success returns 0 and
+ * stores the final code in *code_out; the caller compares it against the code it expects.
+ *
+ * The loop parses whatever is already buffered before it asks for more bytes: a server is free
+ * to deliver the whole multiline reply in one segment (smtp.qq.com does), and reading first
+ * would block for the full timeout with the answer already in hand. */
+static int smtp_exchange(SmtpConn *c, const char *cmd, long cmdlen, int *code_out,
+                         char *err, long errcap) {
+    char buf[SMTP_REPLY_CAP];
+    long used = 0, n;
+    int rc;
+
+    if (cmd && cmdlen > 0) {
+        rc = smtp_write(c, cmd, cmdlen);
+        if (rc != HC_OK) { smtp_set_err(err, errcap, "write failed"); return rc; }
+    }
+    for (;;) {
+        SmtpReply rep;
+        if (used > 0) {
+            rc = smtp_parse_reply(buf, used, &rep);
+            if (rc == 0) {
+                if (rep.consumed > used) { smtp_set_err(err, errcap, "malformed reply length"); return HC_EPROTO; }
+                memmove(buf, buf + rep.consumed, (size_t)(used - rep.consumed));
+                used -= rep.consumed;
+                if (!rep.more) {
+                    if (getenv("SMTP_DEBUG") && used > 0) fprintf(stderr, "[dbg] leftover after reply: %ld bytes\n", used);
+                    *code_out = rep.code; return HC_OK;
+                }
+                continue;
+            }
+            if (rc != HC_ETIMEOUT_IDLE) { smtp_set_err(err, errcap, "malformed reply"); return rc; }
+        }
+        if (used >= (long)sizeof buf) { smtp_set_err(err, errcap, "reply too large"); return HC_ETOO_LARGE; }
+        n = smtp_read(c, buf + used, (long)sizeof buf - used);
+        if (n <= 0) {
+            smtp_set_err(err, errcap, n == HC_ETIMEOUT_IDLE ? "reply timeout" : "read failed");
+            return (int)(n < 0 ? n : HC_EIO);
+        }
+        used += n;
+    }
+}
+
+static int smtp_expect(SmtpConn *c, const char *cmd, long cmdlen, int want, const char *what,
+                       char *err, long errcap) {
+    int code = 0, rc = smtp_exchange(c, cmd, cmdlen, &code, err, errcap);
+    char tmp[192];
+    if (rc != 0) return rc;
+    if (code != want) {
+        snprintf(tmp, sizeof tmp, "%s: unexpected reply %d", what, code);
+        smtp_set_err(err, errcap, tmp);
+        return HC_EPROTO;
+    }
+    return HC_OK;
+}
+
+static int smtp_dial(const char *host, int port, long timeout_ms, int *fd_out,
+                     char *err, long errcap) {
+    sy_addr_t addrs[8];
+    int naddr, i;
+    long deadline = sy_now_ms() + timeout_ms;
+    if (!host || !host[0] || port <= 0 || port > 65535) { smtp_set_err(err, errcap, "bad host/port"); return HC_EINVAL; }
+    naddr = sy_resolve(host, port, 0, addrs, 8);
+    if (naddr <= 0) { smtp_set_err(err, errcap, "DNS resolution failed"); return HC_EDNS; }
+    for (i = 0; i < naddr; i++) {
+        long rem = deadline - sy_now_ms();
+        int fd;
+        if (rem <= 0) break;
+        fd = sy_tcp_connect_to(&addrs[i], rem);
+        if (fd >= 0) { *fd_out = fd; return HC_OK; }
+    }
+    smtp_set_err(err, errcap, "connect failed");
+    return HC_ECONN;
+}
+
+static int smtp_hello(SmtpConn *c, char *err, long errcap) {
+    char ehlo[300];
+    int n = snprintf(ehlo, sizeof ehlo, "EHLO %s\r\n", c->host[0] ? c->host : "localhost");
+    return smtp_expect(c, ehlo, n, 250, "EHLO", err, errcap);
+}
+
+/* ---- public API --------------------------------------------------------------------------- */
+
+static int smtp_tls_upgrade(SmtpConn *c, const char *ca_pem_path, char *err, long errcap) {
+    HcTrustStore ts;
+    HcTlsConn *tc;
+    int rc;
+    if (!ca_pem_path || !ca_pem_path[0]) { smtp_set_err(err, errcap, "TLS without a CA bundle"); return HC_ETLS_NOTRUST; }
+    hc_trust_init(&ts);
+    if (hc_trust_load_file(&ts, ca_pem_path) < 0 || ts.count <= 0) {
+        hc_trust_free(&ts);
+        smtp_set_err(err, errcap, "CA bundle unreadable or empty");
+        return HC_ETLS_NOTRUST;
+    }
+    tc = (HcTlsConn *)mm_alloc((long)sizeof(HcTlsConn));
+    if (!tc) { hc_trust_free(&ts); smtp_set_err(err, errcap, "out of memory"); return HC_ENOMEM; }
+    rc = hc_tls_handshake(tc, c->fd, c->host, c->io_ms, NULL, 0, &ts, err, errcap);
+    hc_trust_free(&ts);
+    if (rc != HC_OK) { mm_free(tc); return rc; }
+    c->tc = tc;
+    c->tls = 1;
+    return HC_OK;
+}
+
+int smtp_open(SmtpConn *c, const char *host, int port, int mode, const char *ca_pem_path,
+              long timeout_ms, char *err, long errcap) {
+    int rc, code = 0;
+    if (!c || !host) return HC_EINVAL;
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+    c->io_ms = timeout_ms > 0 ? timeout_ms : 30000;
+    snprintf(c->host, sizeof c->host, "%s", host);
+
+    rc = smtp_dial(host, port, c->io_ms, &c->fd, err, errcap);
+    if (rc != HC_OK) return rc;
+
+    /* Implicit TLS (port 465) has no plaintext greeting: the server speaks TLS first, and only
+     * then sends 220.  STARTTLS and plaintext both start with the greeting. */
+    if (mode == SMTP_TLS) {
+        rc = smtp_tls_upgrade(c, ca_pem_path, err, errcap);
+        if (rc != HC_OK) goto fail;
+    }
+
+    rc = smtp_exchange(c, NULL, 0, &code, err, errcap);
+    if (rc != HC_OK) goto fail;
+    if (code != 220) { smtp_set_err(err, errcap, "server did not send 220 greeting"); rc = HC_EPROTO; goto fail; }
+
+    rc = smtp_hello(c, err, errcap);
+    if (rc != HC_OK) goto fail;
+
+    if (mode == SMTP_STARTTLS) {
+        rc = smtp_expect(c, "STARTTLS\r\n", 10, 220, "STARTTLS", err, errcap);
+        if (rc != HC_OK) goto fail;
+        rc = smtp_tls_upgrade(c, ca_pem_path, err, errcap);
+        if (rc != HC_OK) goto fail;
+        rc = smtp_hello(c, err, errcap);
+        if (rc != HC_OK) goto fail;
+    }
+    return HC_OK;
+
+fail:
+    smtp_close(c);
+    return rc;
+}
+
+int smtp_auth_login(SmtpConn *c, const char *user, const char *pass, char *err, long errcap) {
+    char tok[1024];
+    long n;
+    int rc;
+    if (!c || !user || !pass) return HC_EINVAL;
+    rc = smtp_expect(c, "AUTH LOGIN\r\n", 12, 334, "AUTH LOGIN", err, errcap);
+    if (rc != HC_OK) return rc;
+    n = smtp_auth_token(user, tok, (long)sizeof tok);
+    if (n <= 0) { smtp_set_err(err, errcap, "username too long"); return HC_ETOO_LARGE; }
+    rc = smtp_expect(c, tok, n, 334, "AUTH username", err, errcap);
+    if (rc != HC_OK) return rc;
+    n = smtp_auth_token(pass, tok, (long)sizeof tok);
+    if (n <= 0) { smtp_set_err(err, errcap, "password too long"); return HC_ETOO_LARGE; }
+    return smtp_expect(c, tok, n, 235, "AUTH password", err, errcap);
+}
+
+int smtp_send_multi(SmtpConn *c, const char *from, const char *const *rcpts, int nrcpt,
+                    const char *msg, long msglen, char *err, long errcap) {
+    char line[SMTP_LINE_CAP];
+    char *stuffed;
+    long cap, len;
+    int rc, i, code;
+
+    if (!c || !from || !rcpts || nrcpt <= 0 || !msg || msglen < 0) return HC_EINVAL;
+
+    snprintf(line, sizeof line, "MAIL FROM:<%s>\r\n", from);
+    rc = smtp_expect(c, line, (long)strlen(line), 250, "MAIL FROM", err, errcap);
+    if (rc != HC_OK) return rc;
+
+    for (i = 0; i < nrcpt; i++) {
+        if (!rcpts[i] || !rcpts[i][0]) continue;
+        snprintf(line, sizeof line, "RCPT TO:<%s>\r\n", rcpts[i]);
+        code = 0;
+        rc = smtp_exchange(c, line, (long)strlen(line), &code, err, errcap);
+        if (rc != HC_OK) return rc;
+        if (code != 250 && code != 251) {
+            snprintf(line, sizeof line, "RCPT TO: unexpected reply %d", code);
+            smtp_set_err(err, errcap, line);
+            return HC_EPROTO;
+        }
+    }
+
+    rc = smtp_expect(c, "DATA\r\n", 6, 354, "DATA", err, errcap);
+    if (rc != HC_OK) return rc;
+
+    /* Worst case: every byte becomes CRLF and one leading dot per line; 2*n + 16 is enough
+     * for any body because CRLF is at most two bytes per input byte. */
+    cap = msglen * 2 + 16;
+    stuffed = (char *)mm_alloc(cap);
+    if (!stuffed) { smtp_set_err(err, errcap, "out of memory"); return HC_ENOMEM; }
+    len = smtp_stuff(msg, msglen, stuffed, cap);
+    if (len < 0) { mm_free(stuffed); smtp_set_err(err, errcap, "message too large"); return HC_ETOO_LARGE; }
+    rc = smtp_write(c, stuffed, len);
+    mm_free(stuffed);
+    if (rc != HC_OK) { smtp_set_err(err, errcap, "write failed during DATA"); return rc; }
+    return smtp_expect(c, NULL, 0, 250, "end of DATA", err, errcap);
+}
+
+void smtp_close(SmtpConn *c) {
+    if (!c) return;
+    if (c->fd >= 0) {
+        if (c->tc) {
+            HcTlsConn *tc = c->tc;
+            hc_tls_write_all(tc, "QUIT\r\n", 6);
+            hc_tls_close(tc);
+            mm_free(tc);
+            c->tc = NULL;
+        } else {
+            sy_send_all(c->fd, "QUIT\r\n", 6);
+            (void)sy_readable(c->fd, 100);
+        }
+        sy_close(c->fd);
+        c->fd = -1;
+    }
+}
