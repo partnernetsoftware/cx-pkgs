@@ -1,44 +1,51 @@
-# Design Rationale: `std/` vs `pkgs/` Compared with Rust, Node.js, QuickJS, and Python
+# Design Trade-offs: `std/` vs `pkgs/` Compared with Rust, Node.js, QuickJS, and Python
 
 Chinese version: [STD_VS_PKGS_DESIGN_zh.md](STD_VS_PKGS_DESIGN_zh.md).
 
 ## 1. Architecture Overview
 
-`cx-pkgs` splits all library code into two tiers with a hard boundary:
+`cx-pkgs` separates library code into two tiers:
 
-- **`std/`** (`sys`, `mem`, `text`, `core`, `stream`): Core library packages compiled into the `unisacc.com` single-file APE product closure. `unisacc/cx/` holds a byte-for-byte mirror of `std/` verified by SHA-256 and git mode (`100644` and `120000` symlinks `text/mem -> ../mem`, `core/mem -> ../mem`).
-- **`pkgs/`** (`sqlite`, `argx`, `tsvx`, `net`, `http`, `crypto`, `textx`, etc.): Peripheral application packages that are NOT embedded in `unisacc.com`. Consumers pull them on demand via explicit content-addressed pins (`build/ext-package-pins.tsv` + `cxroot.tsv`).
+- **`std/`** (`sys`, `mem`, `text`, `core`, `stream`): Upstream for the library layer of the `unisacc.com` product closure. The closure also includes `runtime`, `compiler`, and `driver` (outside `std/`), and `std/sys` includes C source (`lnx-x86_64.c`). The goal is a byte-for-byte mirror with `unisacc/cx/` (mirrored at frozen commit `2509d4acf`; the two trees may differ between syncs). Automated mirror verification for `std/` (including git mode `120000` symlinks `text/mem -> ../mem` and `core/mem -> ../mem`) is not yet shipped in this repository; the current pin verifier accepts `100644` regular files only.
+- **`pkgs/`** (`argx`, `crypto`, `fmt`, `http`, `log`, `mail`, `net`, `proc`, `sec`, `sqlite`, `tsvx`, `workspace`): Peripheral application packages not embedded in `unisacc.com`. Two separate mechanisms are used in `unisacc`: `build/ext-package-pins.tsv` pins consumed packages by commit OID and per-file SHA-256 manifest (currently 3 rows: `argx`, `sqlite`, `tsvx`), while `cxroot.tsv` maps namespace prefixes to local directories.
 
 ## 2. Comparison Matrix
 
 | Dimension | `cx-pkgs` (`std/` + `pkgs/`) | Rust (`std` + Cargo/crates.io) | Node.js (`node:*` + npm) | QuickJS (`std`/`os` + external) | Python (stdlib + PyPI) |
 |---|---|---|---|---|---|
-| Core closure | Minimal 5-package `std/` compiled into `unisacc.com` | `core`/`alloc`/`std` shipped with `rustc` sysroot | Large `node:*` runtime (V8 + libuv + OpenSSL) | Tiny ES2023 engine + `std`/`os` C modules | Large "batteries-included" stdlib |
-| External packages | Explicit commit + SHA-256 pin (`pkgs/`), offline-first | `Cargo.toml` + `Cargo.lock` + crates.io registry | `package.json` + lockfile + `node_modules` tree | Manual C/JS bundling or third-party host | `pip`/`uv` + `venv` + PyPI |
-| Cross-target model | `std/sys` isolates 6 targets; upper layers forbid raw libc | LLVM + target triples + `libc`/platform crates | Single JS runtime per host OS/arch | Portable C99 engine; host bindings vary | CPython C-API + binary wheels |
-| Offline reproducibility | Content-addressed file/commit SHA-256, zero network needed | High with `Cargo.lock` + vendoring | Medium (deep transitive tree, postinstall scripts) | High when vendored; no standard pin format | Medium (wheels/C extensions vary by glibc/OS) |
-| Dependency solver | None (flat explicit `cxroot.tsv` + pin table) | Full SAT/semver solver + feature unification | Semver solver (allows duplicate versions) | None | Full solver (`pip`/`uv`) |
+| Core library layer | 5-package `std/` upstream for `unisacc.com` library layer | `core`/`alloc`/`std` shipped with `rustc` sysroot | `node:*` builtins (V8 + libuv + OpenSSL) | Small ES2023 engine + `std`/`os` C modules | Broad standard library bundled with CPython |
+| External packages | Explicit `build/ext-package-pins.tsv` (3 rows currently) + `cxroot.tsv` | `Cargo.toml` + `Cargo.lock` + crates.io | `package.json` + lockfile (`integrity` hashes) + `node_modules` | Manual C/JS integration | `pip` (`--require-hashes`) / `uv` lockfile + PyPI |
+| Cross-target model | Design intent: `std/sys` isolates 6 targets; upper layers forbid raw libc/`#if` | LLVM + target triples + `libc`/platform crates | Per-OS/arch JS runtime + native addons (`node-gyp`) | Portable C99 engine; host bindings vary | CPython C-API + platform wheels |
+| Offline verification & build | Commit OID + per-file SHA-256 manifest; zero network at verify/build time; no install scripts | `Cargo.lock` hashes + `cargo vendor`; `build.rs` may run at build time | Lockfile `integrity` hashes + offline cache; lifecycle/install scripts exist | Vendored sources; no single standard pin format | `--require-hashes` / `uv` lockfile + local wheelhouse; native wheels vary by OS/libc |
+| Dependency resolution | None (flat `cxroot.tsv` prefix map + explicit pins) | Backtracking semver resolver + feature unification; allows multiple major versions | Semver resolver; allows multiple versions via nested `node_modules` | None | Full resolver (`pip`/`uv`); single active version per environment |
 
-## 3. Advantages of `std/` + `pkgs/`
+## 3. Trade-offs: Strengths
 
-1. **Zero-dependency core & tiny product closure (beats Node.js / Python)**:
-   `unisacc.com` embeds only the 5 minimal `std/` packages, avoiding Node.js's multi-tens-of-MB runtime and Python's sprawling stdlib ("where modules go to die"). Peripheral protocols (`http`, `sqlite`, `tls`) evolve independently in `pkgs/` without bloating the compiler binary.
-2. **Strict offline reproducibility without registry sprawl (beats Node.js / Python, rivals vendored Rust)**:
-   Every `pkgs/` dependency is pinned by exact commit OID and per-file SHA-256 manifest, with zero install-time scripts and zero `node_modules`-style transitive explosion.
-3. **Byte-identical `std/` <-> `cx/` mirror eliminates compiler/stdlib skew**:
-   Unlike QuickJS (where host embeddings often fork `std`/`os` silently) or Python (where stdlib is tightly coupled to CPython internals), `std/` is developed in `cx-pkgs` and mirrored byte-for-byte into `unisacc/cx/`, keeping one auditable source of truth while preserving self-contained compiler builds.
-4. **Six-target portability enforced at the `std/sys` boundary**:
-   Because `pkgs/` and upper `std/` layers forbid raw libc/POSIX calls and `#ifdef` platform branches, any package that passes `std/` boundary rules ports across Linux/macOS/Windows x86_64/arm64 without per-OS native wheels (Python) or `node-gyp` native addons (Node.js).
+(1) **Bounded core library surface**:
+Keeping peripheral packages (`http`, `mail`, `sqlite`, `net`, `crypto`, etc.) in `pkgs/` keeps the `unisacc.com` library layer focused on `std/` (`sys`, `mem`, `text`, `core`, `stream`) and lets peripheral packages evolve without changing the compiler closure.
 
-## 4. Disadvantages and Trade-offs
+(2) **Explicit offline pins without install scripts**:
+Packages pinned in `build/ext-package-pins.tsv` are verified by exact commit OID and per-file SHA-256 manifest with zero network access during verification and build, and without package install-time scripts.
 
-1. **Mirror synchronization & verifier overhead (extra cost vs Rust / Python / Node.js)**:
-   Maintaining a byte-for-byte mirror between `cx-pkgs/std/` and `unisacc/cx/` requires strict discipline (never edit `cx/` directly), pin-verifier support for git symlinks (`120000`), and coordinated SID/rebuild cycles whenever `std/` changes.
-2. **No automatic transitive dependency solver or multi-version coexistence (weaker than Cargo / npm / pip)**:
-   `cxroot.tsv` maps each namespace prefix to one flat directory. Diamond dependencies requiring two incompatible versions of the same package cannot coexist automatically, and transitive dependencies must be declared and pinned explicitly.
-3. **Smaller out-of-the-box ergonomics (weaker than Python / Node.js)**:
-   Like QuickJS and Rust's lean `std`, common application tasks (HTTP, JSON, regex, SQLite) require pinning `pkgs/` rather than working out of the box as in Python or Node.js.
-4. **Source-level inclusion without compile-time borrow checking or feature flags (weaker than Rust)**:
-   `#pragma cx use` resolves source modules directly; unlike Rust's Cargo, there is no compile-time ownership/borrow checker (runtime handle checks only) and no built-in conditional feature-flag algebra.
-5. **Coupled upgrade cadence for core ABI/compiler changes**:
-   Changes to `std/core` or `std/sys` that touch compiler/runtime internals require a two-step sync (`cx-pkgs/std/` -> `unisacc/cx/` mirror -> compiler rebuild + qualification), which is slower than editing a monorepo stdlib in place.
+(3) **Single upstream for `std/` with self-contained compiler builds**:
+Maintaining `std/` in `cx-pkgs` and mirroring it into `unisacc/cx/` keeps one upstream repository while allowing `unisacc` to build self-contained from its own tree.
+
+(4) **Portability boundary at `std/sys` (design intent)**:
+Restricting platform `#if` branches and raw libc/POSIX calls to `std/sys` is designed to let upper `std/` and `pkgs/` code target Linux, macOS, and Windows across x86_64 and arm64 without per-platform native build chains.
+
+## 4. Trade-offs: Costs and Limitations
+
+(1) **Mirror synchronization and verifier complexity**:
+Keeping `cx-pkgs/std/` and `unisacc/cx/` in sync requires strict discipline (edit `std/` first, never edit the `cx/` mirror directly), verifier support for `120000` symlinks, and coordinated product identity (SID, source identity digest) and rebuild cycles when `std/` changes.
+
+(2) **No automatic transitive dependency resolver or multi-version coexistence**:
+Unlike Cargo or npm, `cxroot.tsv` maps each namespace prefix to a single flat directory. Two incompatible versions of the same package cannot coexist automatically, and transitive dependencies must be declared and pinned explicitly.
+
+(3) **Smaller built-in library surface**:
+Common application capabilities (`http`, `mail`, `sqlite`, `crypto`, `fmt`) live in `pkgs/` and require explicit pinning and `cxroot.tsv` mapping rather than being bundled by default as in Python or Node.js.
+
+(4) **No Cargo-style feature-flag algebra**:
+`#pragma cx use` resolves source files directly without conditional feature-flag unification.
+
+(5) **Two-step cadence for core changes**:
+Changes to `std/core` or `std/sys` that interact with compiler or runtime internals require a two-step sync (`cx-pkgs/std/` -> `unisacc/cx/` mirror -> rebuild and qualification), which is slower than editing a single-repo standard library in place.
