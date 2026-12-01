@@ -28,17 +28,34 @@ Thirteen gates came with the code and run network-free from the repo root:
 (4.5 KB and 96 KB, formerly `unisacc` `tests/fixtures/`). A negative control was run: flipping one
 SHA-256 IV constant makes `check-crypto-sha256` fail, restoring it makes the gate green again.
 
-## Known gaps after the move
+## What the move immediately fixed
 
-Two gaps are now *ours*, not core's, because the code they live in moved:
+Both gaps that had been blocking work were in these packages, so closing them stopped being a core
+change:
 
-- `x509.cx` verifies only `sha256WithRSAEncryption` and P-256 `ecdsa-with-SHA256`; P-384, P-521,
-  SHA-1 and RSA-PSS all return `-ENOSYS` even though `rsa.cx` already ships
-  `cs_rsa_verify_pss_sha256` with no caller. Real chains (Cloudflare/SSL.com, GitHub) hit the
-  P-384 case immediately, which is why `http.x509chain` returns `HC_ETLS_UNSUPPORTED` today.
-- `tls13.cx` answers a HelloRetryRequest with x25519 only (`:633`), so a server that asks for
-  secp256r1 in the HRR ends the handshake at `-ENOSYS`. That is what blocks `mail.smtp` against
-  smtp.qq.com.
+- **HelloRetryRequest**: `tls13.cx` used to answer an HRR with x25519 only. It now carries the
+  group the server names, and `secp256r1` (0x0017) is implemented end to end: ephemeral key
+  generation, SEC1 encoding of the key share, and ECDH for the handshake secret. `p256.cx` gained
+  `cs_p256_point_xy` because a key share needs Y as well as X.
+- **Certificate signatures**: `x509.cx` verifies `sha384WithRSAEncryption` and
+  `sha512WithRSAEncryption` in addition to SHA-256, on top of a new `sha512.cx` (SHA-512 and
+  SHA-384, FIPS 180-4 vectors in `check-crypto-sha512.cx`). `rsa.cx` grew the SHA-384/SHA-512
+  DigestInfo prefixes. `bn.cx` moved from 72 to 132 limbs: real chains carry RSA-4096
+  intermediates (DigiCert's G5 CAs), a 4096-bit modulus is 128 limbs and CIOS needs n + 2.
 
-Both are scheduled here; `http.x509chain`'s `check-x509chain.cx` pins the current mapping and will
-fail on purpose when P-384 lands, forcing a deliberate update.
+Measured result: an SMTP submission to smtp.qq.com:587 completes the TLS 1.3 handshake, verifies
+the 3-certificate chain against the system bundle (146 roots) and delivers the message. The same
+message through the old path failed at `-16` (HRR) and then `-22` (signature algorithm).
+
+## Still open
+
+- **ECDSA P-384 / P-521**: there is no P-384 field implementation, so chains whose intermediates
+  are P-384 (Cloudflare, SSL.com) still return `HC_ETLS_UNSUPPORTED`. `http.x509chain`'s
+  `check-x509chain.cx` pins exactly that mapping and will fail on purpose when P-384 lands.
+- **RSA-PSS dispatch**: `rsa.cx` has `cs_rsa_verify_pss_sha256`, but `x509.cx` still does not
+  dispatch `id-RSASSA-PSS` (its parameters need parsing). Chains signed with PSS report
+  `HC_ETLS_UNSUPPORTED`.
+- **ECDH is not constant time**: `crypto.p256`'s ladder exists for signature verification, where
+  the scalar is public. The new secp256r1 key exchange reuses it, so the ephemeral scalar leaks
+  through timing in a shared-host threat model. A constant-time ladder (or an X25519-only policy
+  with P-256 accepted only as a fallback) is the follow-up. X25519 remains the constant-time path.
