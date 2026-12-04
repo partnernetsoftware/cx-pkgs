@@ -48,3 +48,8 @@
 ## 检查
 
 `tools/check-cx-sys.cx`（CHECK_CX_SYS PASS ok=108）、`tools/check-cx-sys-spawn.cx`、`tools/check-cx-sys-net.cx`、`tools/check-cx-sys-guard.cx`、`tools/check-cx-sys-ffi.cx`、`tools/check-cx-sys-fd.cx`。
+
+## 已知缺口:宿主构建与原生字节一致
+
+- 原生 unisacc 构建要求 std/sys 编出与 unisacc `cx/sys` 镜像相同的字节。当前编译器有三条限制:导出函数体内不能有 `#if`、导出函数体不能用本模块宏、隐式 prelude 扫描会读入被跳过的 `#if` 块里的 libc 名字。因此宿主专用代码只放在 static 助手层,跳过块里避免直接写 prelude 认识的 libc 名字(fs.cx 的 rename 用 token 拼接,env.cx 的 Windows 快照手写 NUL 跳过)。
+- time.cx:导出的 `sy_now_ms`、`sy_wall_s`、`sy_ts_ms`、`sy_sleep_ms` 保持镜像原样,用 `long` 运算。Windows 宿主(gcc_cx/clang_cx,32 位 long)上有两处溢出:`sy_ts_ms` 在两次读数相差约 2.1 秒以上时溢出;`sy_now_ms` 的宿主单调时钟从本进程首次读取起算,约 24.8 天进程运行后溢出。等 unisacc 编译器放宽上述限制后,恢复 int64 导出实现。
