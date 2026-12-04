@@ -18,10 +18,9 @@ repository owns their inputs and baselines and runs them against its own tree.
 `tools/symindex.cx` inputs (`include/cx-flat.h`, `tools/symindex.cx`,
 `tools/bound`) in the cwd repository, and this repository has none of them.
 
-Use `--check` only. Counts only go down. A new unit with no row must be 0.
-`--write` refuses to widen a row only after the unisacc tool side gains its
-`--write` refusal gate; until that gate lands, do not run `--write` here.
-When the gate lands this note becomes: `--write` does not change the baseline.
+Use `--check` only at the entry point. Counts only go down. A new unit with
+no row must be 0. `--write` does not change the baseline: it refuses while any
+unit is above its row and leaves the file untouched.
 
 ## Layering inputs
 
@@ -33,11 +32,9 @@ When the gate lands this note becomes: `--write` does not change the baseline.
 - `tools/` and `tests/` are host-only tool and test scripts, not product
   modules.
 - Each `pkgs/*/check-*.cx` is a host test script, listed by exact path. Its
-  raw calls are not package debt. The 12 files that currently reach libc
-  directly account for 133 calls. Current note on the `.cx` layer entries:
-  the unisacc tool matches non-directory layer rows as prefixes, so these
-  paths are not yet exact-match; unisacc is changing the tool to exact
-  equality, after which this wording becomes exact-match.
+  raw calls are not package debt. The 12 check scripts that currently reach
+  libc directly account for 133 calls. Layer rows naming a `.cx` file are
+  exact-match; only a row ending in `/` is a directory prefix.
 
 `tests/cxinclude-boundary.tsv` allows `#include` only in `std/sys/`.
 
