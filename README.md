@@ -25,6 +25,9 @@ English | [中文](README_zh.md)
   ```bash
   cx tools/check-all.cx --
   ```
+  Set `CX_DRIVER=/path/to/gcc_cx.com` (or `clang_cx.com`) to run every sub-check
+  through that driver instead of the installed `cx`; the first output line is
+  `CHECK_ALL driver=<value>`.
 
 ## Applications (`apps/`) and New Libraries (`pkgs/`)
 
