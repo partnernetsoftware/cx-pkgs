@@ -27,7 +27,7 @@
 | 多操作数 | `--from-file`、`--to-file`；固定端为文件或目录，多个操作数的输出顺序、一个比较出错时的继续与聚合行为、无操作数及组合 | 未实现 | 补两方向与混合结果差分，不用普通双文件用例替代 |
 | 符号链接 | 默认随链接、`--no-dereference` 比较链值和类型；悬挂链接、环、目标相同/不同的组合；递归交互 | 仅打开最终可读常规文件的链接，未做 GNU 对拍 | `no-dereference`、`excess-slash`；补默认随链接和环 |
 | 算法与资源 | `-d/--minimal`，`--horizon-lines`，`-H/--speed-large-files`；`-h` 与 `--inhibit-hunk-merge` 的兼容空操作；组选行、长行、大文件、多重复行、稀疏/密集变更及错误路径 | LCS 决策不同；1 MiB、8192 行、4096 字节路径、4194304 单元及 32 MiB 匹配计费上限比 GNU 更严格的部分全部计缺口 | `large-subopt`、`basic`；补每道旧预算的临界前/等于/越过（含普通文件名和多级路径）、稀疏/重复输入，参考成功而候选拒绝必判失败 |
-| 环境与终端 | `--color[=WHEN]`、`--palette`、上游测试入口 `---presume-output-tty`；TTY 与重定向、`TERM`/terminfo、locale 环境（`LANG`、`LANGUAGE`、`LC_ALL`、分类环境）、`TZ`、`POSIXLY_CORRECT`、构建时 `pr`；不同 locale 下排序、大小写、显示宽度、诊断与时间表示 | B21A 支持精确 `--color` 和默认配色，其他环境语义另验 | PTY、管道和写出失败见 B21A；原样 `colors` 的调色板和隐藏终端入口仍不支持；`strcoll-0-names`、`help-version` 和 `envvar-check` 的环境边界另列 |
+| 环境与终端 | `--color[=WHEN]`、`--palette`、`---presume-output-tty`；TTY 与重定向、`TERM`/terminfo、locale 环境、`TZ`、`POSIXLY_CORRECT`、构建时 `pr` | B21A 支持默认配色；B21B 支持五键数字调色板和显式终端判定 | PTY、管道和写出失败见 B21A/B21B，原样 `colors` 独立跑整条；`strcoll-0-names`、`help-version` 和 `envvar-check` 的环境边界另列 |
 | 状态与错误 | `0` 同、`1` 异、`2` 故障；格式特例、目录和多目标聚合、发生输出后故障、用法/读取/权限/关闭/写出失败、SIGPIPE、诊断输出通道及顺序 | 仅首批 0/1/2，诊断与 GNU 不同，未核输出终态 | `help-version`、`invalid-re`、`binary`、`no-newline-at-eof`；补多对混合状态、短写/满盘/管道断开与权限测试 |
 
 ## 最终资格门
@@ -190,7 +190,7 @@ ed 和 forward-ed 用逻辑 LF 比较不完整的末行，仍逐侧报告缺 LF 
 
 省略 `--color` 时无色；裸 `--color` 等于 `auto`，仅 stdout 是终端且 `TERM` 不为 `dumb` 时启用。`always` 强制，`never` 关闭；末次合法选项生效，遇非法值立即退出 2。
 
-normal、unified、context 的标题、范围和正文采用默认配色及逐行复位；目录引导和缺末尾换行的诊断不着色。并排、脚本和摘要继续无色；并排单侧着色、`--palette`、隐藏终端开关和终端中断复位未覆盖。保持原写失败与 SIGPIPE 行为。完整原样 `colors` 仍记红，不以选项识别或分项通过替代。验收入口 `gnu-diff.cx -- B21A REF`。
+normal、unified、context 的标题、范围和正文采用默认配色及逐行复位；目录引导和缺末尾换行的诊断不着色。并排、脚本和摘要继续无色。保持原写失败与 SIGPIPE 行为。验收入口 `gnu-diff.cx -- B21A REF`。
 
 ## 增量 B10：普通双文件的忽略匹配行
 
@@ -199,3 +199,9 @@ normal、unified、context 的标题、范围和正文采用默认配色及逐�
 匹配不改变对行的比较。一个连续差异块只有在每条改动行都匹配联合 BRE 或满足 `-B` 的空行判定时才可忽略。正则读取 CR 转换后的原始行，不含末 LF，不按 `-i` 或空白比较选项改写。默认二进制报告不做文本匹配；`-a` 保留 NUL。预分类一次，保留近邻并块所需的忽略标记。
 
 预分类在写出前执行，整次命令共享 8388608 个工作单位，单记录和反向引用状态仍受库限制。匹配超限退出 2 且不输出补丁或摘要。拒绝活动函数标题联用、目录与非普通文件、其它输出格式及非 C/POSIX locale；不提供目录暂存。验收入口 `gnu-diff.cx -- B10 REF`，另跑 GNU 3.8 原样 `invalid-re` 和 `ignore-matching-lines`。
+
+## 增量 B21B：数字调色板与显式终端判定
+
+`--palette=VALUE` 或 `--palette VALUE` 不启色。表由冒号分隔，支持 `rs`、`hd`、`ad`、`de`、`ln`，值只接受 ASCII 数字和分号，允许空值与空字段。整表最多 192 字节，每值最多 32 字节，最多 16 个非空赋值，重复赋值也计数。这些是本地上限，不是 GNU 上限。末次表取代之前整表，同表末键胜，未赋值角色仍用默认色。值原样置入 SGR，`rs` 也用于换行、缺末 LF 诊断和统一格式标题之前的复位。
+
+仅启色且需要输出 normal、unified 或 context 正文时解析；无效表每个需要正文的文件告警一次，整表回退无色，不改变比较状态。显式 `---presume-output-tty` 仅覆盖 stdout 终端判定，不强制启色、不覆盖 `TERM=dumb`、不改变信号处理。非数字值、转义、自定义 SGR 包装、后缀表、并排单侧着色、其他格式的调色板告警、终端中断复位仍不支持。验收入口 `gnu-diff.cx -- B21B REF`，另跑不修改的 GNU 3.8 `tests/colors`，包括真实 FIFO 关闭后退出 141。
