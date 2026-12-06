@@ -16,8 +16,9 @@
  *     malformed status line, CR/LF injection in request headers/method.
  *   - Streaming Transfer-Encoding: chunked via textx.chunked (dk_feed).
  *   - Enforces conn_ms, hdr_ms, idle_ms timeouts and max_hdr, max_body caps.
- *   - 1xx interim responses skipped; 3xx returned as-is (no auto-redirect).
- *   - Non-zero return from on_hdr or on_data aborts immediately with HC_ECANCEL.
+ *   - Legacy header callback skips 1xx interim responses; 3xx returned as-is.
+ *   - Optional full response head observer includes interim responses.
+ *   - Non-zero return from a callback aborts immediately with HC_ECANCEL.
  *   - Optional req->resolved_ip bypasses DNS (uses sy_addr_parse directly).
  *   - HTTPS (https://) via lib.tlsconn + lib.x509chain: fail-closed HC_ETLS_NOTRUST
  *     unless req->tls_pins (npins > 0) and/or req->ca_pem_path is supplied.
@@ -59,6 +60,17 @@ typedef struct {
 
 typedef int (*HcHdrCb)(int status, const char *raw_hdrs, long raw_hdrs_len, void *ud);
 typedef int (*HcDataCb)(const char *chunk, long len, void *ud);
+
+/* Validated plaintext response head, byte-for-byte from the peer: status line,
+ * fields and terminating empty line. Called for each head, including interim
+ * 1xx, before the legacy final-header or body callbacks. DATA is borrowed only
+ * until this callback returns. Nonzero cancels before any later callback. */
+typedef int (*HcHeadBlockCb)(int status, const char *data, long len, void *ud);
+
+typedef struct {
+    HcHeadBlockCb on_head;
+    int allow_lf_headers;  /* opt in to uniform LF-only heads; never mixed lines */
+} HcStreamOptions;
 
 static void hc_set_err(char *err, long cap, const char *msg) {
     long n;
@@ -308,14 +320,32 @@ static int hc_connect_plain(const HcReq *req, const HcUrl *u, long conn_ms, int 
     return HC_ECONN;
 }
 
-/* Find "\r\n\r\n" in buf[0..len). Returns index of first '\r', or -1. */
-static long hc_find_hdr_end(const char *buf, long len) {
-    long i;
-    for (i = 0; i + 3 < len; i++) {
-        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+/* Find the separator, keeping its length so callers can expose exact bytes. */
+static long hc_find_hdr_end(const char *buf, long len, long start, int *sep) {
+    for (long i = start; i + 1 < len; i++) {
+        if (buf[i] == '\r' && i + 3 < len &&
+            buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+            *sep = 4;
             return i;
+        }
+        if (buf[i] == '\n' && buf[i + 1] == '\n') {
+            *sep = 2;
+            return i;
+        }
     }
     return -1;
+}
+
+/* END excludes the final separator. Internal lines must use its style. */
+static long hc_head_line(const char *buf, long start, long end, int crlf, long *next) {
+    long stop = start;
+    while (stop < end && buf[stop] != '\r' && buf[stop] != '\n') stop++;
+    if (stop == end) *next = end;
+    else if (crlf && buf[stop] == '\r' && stop + 1 < end && buf[stop + 1] == '\n')
+        *next = stop + 2;
+    else if (!crlf && buf[stop] == '\n') *next = stop + 1;
+    else return -1;
+    return stop;
 }
 
 typedef struct {
@@ -328,14 +358,12 @@ typedef struct {
     long raw_len;
 } HcParsedHdr;
 
-static int hc_parse_resp_hdrs(const char *buf, long hdr_end, HcParsedHdr *out) {
-    long pos = 0, sl_end = 0;
-    int s = 0;
+static int hc_parse_resp_hdrs(const char *buf, long hdr_end, int crlf, HcParsedHdr *out) {
+    long pos;
+    int s;
     memset(out, 0, sizeof *out);
 
-    while (sl_end < hdr_end && buf[sl_end] != '\n') sl_end++;
-    long sl_len = sl_end;
-    if (sl_len > 0 && buf[sl_len - 1] == '\r') sl_len--;
+    long sl_len = hc_head_line(buf, 0, hdr_end, crlf, &pos);
     /* Expect "HTTP/1.0 DDD" or "HTTP/1.1 DDD" */
     if (sl_len < 12) return HC_EPROTO;
     if (!(hc_ieq_n(buf, 8, "http/1.1") || hc_ieq_n(buf, 8, "http/1.0"))) return HC_EPROTO;
@@ -346,15 +374,15 @@ static int hc_parse_resp_hdrs(const char *buf, long hdr_end, HcParsedHdr *out) {
     s = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
     out->status = s;
 
-    pos = (sl_end < hdr_end) ? (sl_end + 1) : hdr_end;
+    /* The legacy span starts after the status line and excludes the separator. */
     out->raw_off = pos;
     out->raw_len = hdr_end - pos;
 
     while (pos < hdr_end) {
-        long lend = pos, col = -1, i;
-        while (lend < hdr_end && buf[lend] != '\n') lend++;
+        long next, col = -1, i;
+        long lend = hc_head_line(buf, pos, hdr_end, crlf, &next);
+        if (lend < 0) return HC_EPROTO;
         long llen = lend - pos;
-        if (llen > 0 && buf[pos + llen - 1] == '\r') llen--;
         if (llen > 0) {
             for (i = 0; i < llen; i++) {
                 if (buf[pos + i] == ':') { col = i; break; }
@@ -374,7 +402,7 @@ static int hc_parse_resp_hdrs(const char *buf, long hdr_end, HcParsedHdr *out) {
                 out->content_length = cl;
             }
         }
-        pos = (lend < hdr_end) ? (lend + 1) : hdr_end;
+        pos = next;
     }
 
     if (out->has_te && out->has_cl) return HC_EPROTO;
@@ -425,7 +453,9 @@ static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_bo
     return HC_OK;
 }
 
-int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap) {
+/* With null OPTIONS, this has exactly the legacy callback contract. */
+int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr,
+                 HcDataCb on_data, void *ud, char *err, long errcap) {
     HcUrl u;
     HcBuf reqbuf;
     HcParsedHdr ph;
@@ -435,7 +465,8 @@ int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char
     long conn_ms, hdr_ms, idle_ms, max_hdr, max_body;
     int fd = -1, rc = HC_OK;
     char *hbuf = NULL;
-    long hlen = 0, hcap = 0, hdr_end = -1;
+    long hlen = 0, hcap = 0, hdr_end = -1, scan = 0;
+    int sep = 0;
     long hdr_deadline;
 
     hc_set_err(err, errcap, "");
@@ -526,23 +557,30 @@ int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char
 
     hdr_deadline = sy_now_ms() + hdr_ms;
     for (;;) {
-        hdr_end = hc_find_hdr_end(hbuf, hlen);
+        hdr_end = hc_find_hdr_end(hbuf, hlen, scan, &sep);
         if (hdr_end >= 0) {
             if (hdr_end > max_hdr) {
                 rc = HC_ETOO_LARGE;
                 hc_set_err(err, errcap, "response headers exceeded max_hdr");
                 goto cleanup;
             }
-            rc = hc_parse_resp_hdrs(hbuf, hdr_end, &ph);
+            rc = sep == 2 && (!options || !options->allow_lf_headers) ?
+                HC_EPROTO : hc_parse_resp_hdrs(hbuf, hdr_end, sep == 4, &ph);
             if (rc != HC_OK) {
                 hc_set_err(err, errcap, hc_strerror(rc));
                 goto cleanup;
             }
+            if (options && options->on_head && options->on_head(ph.status, hbuf, hdr_end + sep, ud)) {
+                rc = HC_ECANCEL;
+                hc_set_err(err, errcap, hc_strerror(rc));
+                goto cleanup;
+            }
             if (ph.status >= 100 && ph.status <= 199 && ph.status != 101) {
-                long next = hdr_end + 4;
+                long next = hdr_end + sep;
                 long rem = hlen - next;
                 if (rem > 0) memmove(hbuf, hbuf + next, (size_t)rem);
                 hlen = rem;
+                scan = 0;
                 continue;
             }
             break;
@@ -577,6 +615,7 @@ int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char
             hc_set_err(err, errcap, "unexpected EOF while reading response headers");
             goto cleanup;
         }
+        scan = hlen > 3 ? hlen - 3 : 0;
         hlen += n;
     }
 
@@ -596,8 +635,8 @@ int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char
     }
 
     {
-        const char *extra = hbuf + hdr_end + 4;
-        long extra_len = hlen - (hdr_end + 4);
+        const char *extra = hbuf + hdr_end + sep;
+        long extra_len = hlen - (hdr_end + sep);
         long total_body = 0;
         char rbuf[8192];
 
@@ -687,6 +726,10 @@ cleanup:
     hcb_free(&reqbuf);
     if (fd >= 0) sy_close(fd);
     return rc;
+}
+
+int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap) {
+    return hc_stream_ex(req, NULL, on_hdr, on_data, ud, err, errcap);
 }
 
 typedef struct {
