@@ -37,6 +37,7 @@
 | R03 | `zero`、`one`、`five`、`default-fifty`、`unlimited`、`invalid-limit`：请求次数、最终 URL、上限退出 47、非法值退出 2 | 25、274：参考与 CX 原样均通过 |
 | R04 | `foreign`：`file:` Location 被拒，错误 1，只请求初始 HTTP 地址 | 未宣称支持所有跨协议和 `--proto-redir` 行为 |
 | R05 | `final-404`、`redirect-fail-preserves-file`：两次请求、退出 22、无 stdout、旧文件逐字节不变 | 本地回环对拍 |
+| R06 | 普通最终响应忽略空 `Location`，裁剪首尾空格和制表符后比较其余字节，相同接受，不按逗号分割。冲突返回 8，不写正文、不请求第二跳；常规 `-o` 保留旧文件，`-i` 只保留冲突行之前的头前缀 | 本地回环对拍及原样 54、772、773；检查不依赖 `-L` 或响应状态 |
 | C01 | `default-config`、`q-first`、`disable-first`、`q-later`、`cli-overrides-config`：有默认配置时的命令顺序、请求次数、响应体、诊断和退出码 | 回环对拍固定版 |
 | O01 | `long-output-after-url`、`long-output-equals-stdout`、`long-output-missing-value`：字节、文件、stdout/stderr 和退出码 | 回环对拍固定版 |
 | H02 | `relative`：两次请求按顺序发 `User-Agent: curl/8.23.0`、`Accept: */*`，实际请求均不带自动 `Connection` | 回环对拍及上游 11、25、274 的原样协议断言 |
@@ -61,7 +62,7 @@
 
 `http.httpc` 的完整头块用于按实际 LF 划分接收头事件；发送事件按实际成功提交的片段、正文事件按解码前观察到的片段记录，不把 TCP 读片当 HTTP 行。数据事件的分片和固定版不保证一致；取消后不虚报后续正文。未观察到数据的连接错误不会生成伪造的信息事件；连接失败可留下空 trace 文件。跟踪目标打不开时转 stderr；跟踪写入失败不替换传输退出码。
 
-待验证：完整 URI/重复 Location 差异，其他协议、POST 方法变化、凭据转发、`--follow`、`--location-trusted`、`--proto-redir`、连接复用，以及全量测试和其他平台。不报告总体覆盖率。
+待验证：完整 URI 差异，其他协议、POST 方法变化、凭据转发、`--follow`、`--location-trusted`、`--proto-redir`、连接复用，以及全量测试和其他平台。不报告总体覆盖率。R06 不跨 1xx 头块记忆 `Location`；参考会比较 103 与最终响应的值。冲突时明文 trace 仍记录库已收到的完整头块，不宣称与参考在坏头处停止的字节完全一致；`-i` 的输出前缀单独验收。
 
 ## S01：显式 CA 的 HTTPS GET
 
