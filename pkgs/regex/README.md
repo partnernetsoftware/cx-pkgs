@@ -77,6 +77,8 @@ Pike 在参数和工作区检查通过后，从指令数、捕获槽数、剩余
 
 反向引用程序沿用 `rx_bre_backref_work_size(state_cap)` 和单条工作上限，提交 `remaining` 与单条上限的较小值；只扣本条已执行的收费，命中、未匹配、工作或状态耗尽均不退已用额度。参数、硬上限或工作区预检失败不扣额度。返回 `1` 为命中，`0` 为穷尽仍未匹配；`RX_E_WORK`、`RX_E_STATES`、`RX_E_NOMEM` 分别表示工作、状态、空间不足。调用方应把负值当作错误，不得当作未匹配或继续用复位的额度再试。此入口不处理目录输出暂存，也未接入端口。
 
+`rx_bre_test_metered` 是独立的选择性入口；参数与预算入口相同，另在 `&budget` 前传单记录 `unsigned long long record_work`。在参数和空间验证通过后，按单次额度、共享余额和后端硬上限三者的最小值执行，只扣已执行的工作。Pike 硬上限 `RX_BRE_PIKE_MAX_WORK` 为 4194304 单位，反向引用仍用 `RX_BACKREF_MAX_WORK`。Pike 在初始化、推进位置、检查线程、处理闭包和保存匹配结果前扣费；这些单位不是机器指令或时间。一次扣费不足不会欠扣，也不把中断当成未匹配。沿用原 Pike 的匹配终止策略；旧 `rx_search`、`rx_match` 和预扣入口仍用不含计费的执行版本。两种限额耗尽均报 `RX_E_WORK`；其它错误和空间约定同上。
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.
