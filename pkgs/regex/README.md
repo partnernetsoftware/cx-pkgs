@@ -39,13 +39,21 @@ Linear-time Pike VM regular expression engine for `.cx` (`#pragma cx use regex.r
 
 非法模式用 `RX_E_SYNTAX`。反向引用、反引号及单引号的缓冲区边界转义、排序元素和等价类、叠加量词仍用 `RX_E_UNSUP`。直接在词断言后写量词也拒绝：固定 GNU diff 3.8 与 GNU grep 3.7 对 `^x\>*$` 匹配 `x*` 的结果不同；给断言加组再量化则仍受现有分组规则约束。预算超限用 `RX_E_LIMIT`：模式最多 65536 字节、显式重复计数最多 256、最多 15 个捕获组；编译或执行缓冲不足用 `RX_E_NOMEM`。执行仍使用有界 Pike VM，不做回溯。
 
-不实现反向引用执行、非 C locale 或 GNU grep 的多模式策略；不作为切换 `diff -I` 或 `grep` 默认方言的依据。`cx pkgs/regex/check-regex.cx --` 跑离线检查；附绝对证据目录、固定 GNU diff 与 GNU grep 路径，可核两臂的匹配与拒绝，并保留原始输出。非零搜索起点用库的实际 `start` 参数验证；两个参考命令以固定前缀把断言约束到同一绝对位置。
+`rx_compile_bre` 仍拒绝反向引用；下文提供独立布尔入口。非 C locale 或 GNU grep 的多模式策略不在本包的 GNU 合同内；不作为切换 `diff -I` 或 `grep` 默认方言的依据。`cx pkgs/regex/check-regex.cx --` 跑离线检查；附绝对证据目录、固定 GNU diff 与 GNU grep 路径，可核两臂的匹配与拒绝，并保留原始输出。非零搜索起点用库的实际 `start` 参数验证；两个参考命令以固定前缀把断言约束到同一绝对位置。
 
 ## GNU diff 多模式语法诊断
 
 `rx_validate_bre(RxBreSpan, diag)` 检查一个显式长度的 C locale BRE 字节跨度。`rx_validate_bre_diff_join(spans, count, scratch, cap, diag)` 按次序逐条验证；首条错误停止。多条均有效时，将原字节用两个字节 `\|` 隔开再验证，不分割实际 LF、不改分组或编号。没有模式和一条空模式分别到达 `RX_BRE_NONE` 和 `RX_BRE_INDIVIDUAL`；单条不需要 `scratch`。多个模式时由调用方提供不与输入重叠的缓冲，最多 1024 条、联合长度最多 65536 字节；若空间足够，缓冲保留原样联合字节，不附 NUL 终止符。
 
 验证不分配、不输出程序，沿用前述语法支持范围与组、重复限量。仅在完成语法检查且发现有效反向引用时返回 `RX_NEEDS_BACKREF`，与 `RX_OK`、`RX_E_SYNTAX`、`RX_E_UNSUP`、`RX_E_LIMIT` 和 `RX_E_NOMEM` 区分。`RxBreDiag` 可省略；它含阶段、从零开始的模式索引、阶段字节偏移、模式内偏移及静态诊断原因；无对应位置记 `-1`，例如联合的合成分隔符没有模式索引或局部偏移。调用方需要先于后续选项诊断时可单独调用验证接口，库本身不读取 argv。GNU grep 多个 `-e` 或实际 LF 可分隔反向引用作用域，不能用本接口模拟。
+
+## 单记录 GNU BRE 反向引用布尔搜索
+
+`rx_compile_bre_backref(pat, len, prog, cap, err, errcap)` 生成显式后端程序，不改变普通 Pike 或 `rx_compile_bre`。沿用 C locale BRE 字节语法，支持 `\1` 到 `\9`。被引用组可选、可在备择内、内部可以量化，但被引用组本身或其祖先出现在最大次数大于一的量词下时，编译返回 `RX_E_UNSUP`。已参与的空组可以匹配零字节；未参与的组不能。编译诊断仍通过 `err` 返回；接受的程序缓冲容量最高 65536 字节。
+
+`rx_bre_backref_work_size(state_cap)` 返回工作区所需字节数或负错误码。`rx_bre_backref_test(prog, bytes, len, start, work, workcap, state_cap, work_limit)` 搜索单条长度显式的记录，不含记录分隔 LF。`start` 是绝对字节偏移，`^` 仍指记录开头。程序和工作区由调用方提供，按 `int` 对齐，且调用期间不得与其他输入重叠。最大记录长度 65536 字节；每个起点最多 4096 个状态，整次搜索最多 4194304 个工作单位，两项配额可下调。工作单位包括初始化、起点扫描、状态扩展、哈希和键比较；引用比较在开始前按完整字节数扣费。
+
+返回 1 表示找到见证，0 表示穷尽全部路径无匹配。`RX_E_STATES`、`RX_E_WORK` 分别表示状态容量或整次搜索的工作预算耗尽；`RX_E_NOMEM` 表示调用方缓冲不足，`RX_E_LIMIT` 表示参数超硬上限。没有宿主工具回退，不返回整体或捕获区间，不执行联合模式，不承诺重复捕获语义。
 
 ## Library / Tooling Gaps Observed
 
