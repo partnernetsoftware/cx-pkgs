@@ -1,11 +1,11 @@
-# `apps/fd`
+# `ports/fd`
 
 A `find`/`fd`-like file finder written in `.cx`, built on `pkgs/ignore`, `pkgs/regex`, `pkgs/argx`, `pkgs/fsx`, and `std/`.
 
 ## Usage
 
 ```sh
-cx apps/fd/fd.cx -- [-g] [-i] [-t f|d|l] [-e EXT] [-d N] [--hidden] [-u] [-uu] [PATTERN] [PATH ...]
+cx ports/fd/fd.cx -- [-g] [-i] [-t f|d|l] [-e EXT] [-d N] [--hidden] [-u] [-uu] [PATTERN] [PATH ...]
 ```
 
 - Matches entry basenames with linear Pike VM regex (`pkgs/regex`) by default, or glob with `-g`.

@@ -29,14 +29,18 @@ English | [中文](README_zh.md)
   through that driver instead of the installed `cx`; the first output line is
   `CHECK_ALL driver=<value>`.
 
-## Applications (`apps/`) and New Libraries (`pkgs/`)
+## Ports (`ports/`) and New Libraries (`pkgs/`)
+
+`ports/` contains `.cx` rewrites of established tools, with documented compatibility
+scope and offline checks. `apps/` is reserved for original applications. The
+ports below moved from `apps/`; their supported behavior is unchanged.
 
 | Entry | Description | Verification command (no pipes) |
 |---|---|---|
-| `apps/grep` | `grep`-like line matcher on `pkgs/regex` (`-F -r -n -i -l -c`, binary skip) | `cx apps/grep/tests/check-grep.cx --` |
-| `apps/rg` | Recursive searcher on `pkgs/regex` + `pkgs/ignore` (`.gitignore`, `-g`, `--hidden`, `-u/-uu`) | `cx apps/rg/tests/check-rg.cx --` |
-| `apps/fd` | File finder on `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` (`-g -i -t -e -d`) | `cx apps/fd/tests/check-fd.cx --` |
-| `apps/jq-lite` | Small JSON query CLI on `pkgs/json` (`.`, `.a.b[0]`, `.[]`, `keys`, `length`, `-r -c`) | `cx apps/jq-lite/tests/check-jq-lite.cx --` |
+| `ports/grep` | `grep`-like line matcher on `pkgs/regex` (`-F -r -n -i -l -c`, binary skip) | `cx ports/grep/tests/check-grep.cx --` |
+| `ports/rg` | Recursive searcher on `pkgs/regex` + `pkgs/ignore` (`.gitignore`, `-g`, `--hidden`, `-u/-uu`) | `cx ports/rg/tests/check-rg.cx --` |
+| `ports/fd` | File finder on `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` (`-g -i -t -e -d`) | `cx ports/fd/tests/check-fd.cx --` |
+| `ports/jq-lite` | Small JSON query CLI on `pkgs/json` (`.`, `.a.b[0]`, `.[]`, `keys`, `length`, `-r -c`) | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
 | `pkgs/regex` | Linear-time Pike VM regex engine (`O(M*N)`, captures, `RX_ICASE`, `RX_MULTILINE`) | `cx pkgs/regex/check-regex.cx --` |
 | `pkgs/ignore` | Reusable `.gitignore` loader and matcher (root/nested, `!` negation, `dir/`) | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | Bounded `stat` wrapper (`size`/`mtime`/`mode`/`kind`) and `max_depth`-pruning walker | `cx pkgs/fsxplus/check-fsxplus.cx --` |

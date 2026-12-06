@@ -1,11 +1,11 @@
-# `apps/rg`
+# `ports/rg`
 
 A fast recursive searcher written in `.cx`, built on `pkgs/regex` (linear-time Pike VM), `pkgs/argx`, `pkgs/fsx`, and `std/`.
 
 ## Usage
 
 ```sh
-cx apps/rg/rg.cx -- [-F] [-n] [-i] [-l] [-c] [-g GLOB] [--hidden] [--no-ignore|-u] [-uu] PATTERN [PATH ...]
+cx ports/rg/rg.cx -- [-F] [-n] [-i] [-l] [-c] [-g GLOB] [--hidden] [--no-ignore|-u] [-uu] PATTERN [PATH ...]
 ```
 
 - Respects root and nested `.gitignore` files (including `!` negation and directory-only `dir/` rules).
@@ -17,6 +17,6 @@ cx apps/rg/rg.cx -- [-F] [-n] [-i] [-l] [-c] [-g GLOB] [--hidden] [--no-ignore|-
 
 ## Library / Tooling Gaps Observed
 
-1. **No bounded worker-pool / parallel walk API**: `cx-pkgs` has no bounded thread/worker pool yet, so `apps/rg` runs single-threaded.
+1. **No bounded worker-pool / parallel walk API**: `cx-pkgs` has no bounded thread/worker pool yet, so `ports/rg` runs single-threaded.
 2. **No `.gitignore` parser package**: `.gitignore` rule loading (root + nested + `!` negation) was implemented locally in `rg.cx`; extracting a reusable `pkgs/ignore` package is a natural follow-up.
 3. **No streaming line reader**: `fsx_read` loads whole files up to 64 MiB.

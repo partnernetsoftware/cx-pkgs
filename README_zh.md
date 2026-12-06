@@ -25,14 +25,17 @@
   cx tools/check-all.cx --
   ```
 
-## 应用工具（`apps/`）与新增库包（`pkgs/`）
+## 工具移植（`ports/`）与新增库包（`pkgs/`）
+
+`ports/` 收录成熟工具的 `.cx` 重写，逐项说明兼容范围并提供离线检查。
+`apps/` 留给原创应用。下列工具从 `apps/` 迁入，支持范围不变。
 
 | 条目 | 说明 | 无管道验证命令 |
 |---|---|---|
-| `apps/grep` | 基于 `pkgs/regex` 的行匹配工具（`-F -r -n -i -l -c`，跳过二进制） | `cx apps/grep/tests/check-grep.cx --` |
-| `apps/rg` | 基于 `pkgs/regex` + `pkgs/ignore` 的递归搜索工具（`.gitignore`、`-g`、`--hidden`、`-u/-uu`） | `cx apps/rg/tests/check-rg.cx --` |
-| `apps/fd` | 基于 `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` 的文件查找工具（`-g -i -t -e -d`） | `cx apps/fd/tests/check-fd.cx --` |
-| `apps/jq-lite` | 基于 `pkgs/json` 的轻量 JSON 查询工具（`.`、`.a.b[0]`、`.[]`、`keys`、`length`、`-r -c`） | `cx apps/jq-lite/tests/check-jq-lite.cx --` |
+| `ports/grep` | 基于 `pkgs/regex` 的行匹配工具（`-F -r -n -i -l -c`，跳过二进制） | `cx ports/grep/tests/check-grep.cx --` |
+| `ports/rg` | 基于 `pkgs/regex` + `pkgs/ignore` 的递归搜索工具（`.gitignore`、`-g`、`--hidden`、`-u/-uu`） | `cx ports/rg/tests/check-rg.cx --` |
+| `ports/fd` | 基于 `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` 的文件查找工具（`-g -i -t -e -d`） | `cx ports/fd/tests/check-fd.cx --` |
+| `ports/jq-lite` | 基于 `pkgs/json` 的轻量 JSON 查询工具（`.`、`.a.b[0]`、`.[]`、`keys`、`length`、`-r -c`） | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
 | `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`） | `cx pkgs/regex/check-regex.cx --` |
 | `pkgs/ignore` | 可复用 `.gitignore` 规则加载与匹配库（根/嵌套、`!` 取反、`dir/`） | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | 有界 `stat` 包装（`size`/`mtime`/`mode`/`kind`）与 `max_depth` 剪枝遍历 | `cx pkgs/fsxplus/check-fsxplus.cx --` |

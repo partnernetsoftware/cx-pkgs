@@ -1,11 +1,11 @@
-# `apps/jq-lite`
+# `ports/jq-lite`
 
-A small JSON query CLI written in `.cx`, built on `pkgs/json`, `pkgs/argx`, `pkgs/fsx`, and `std/`.
+A `.cx` rewrite of a small subset of `jq`, built on `pkgs/json`, `pkgs/argx`, `pkgs/fsx`, and `std/`. It is not a drop-in replacement for `jq`.
 
 ## Usage
 
 ```sh
-cx apps/jq-lite/jq-lite.cx -- [-r] [-c] FILTER [FILE]
+cx ports/jq-lite/jq-lite.cx -- [-r] [-c] FILTER [FILE]
 ```
 
 - Filters: `.`, `.a.b[0]`, `.[]` (and `.a.b[]`), `keys`, `length`.

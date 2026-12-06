@@ -1,19 +1,19 @@
-# `apps/grep`
+# `ports/grep`
 
 A `grep`-like line matcher written in `.cx`, built on `pkgs/regex` (linear-time Pike VM), `pkgs/argx`, `pkgs/fsx`, and `std/`.
 
-## `apps/` Convention in `cx-pkgs`
+## Port Layout
 
-Application-level CLI tools live under `apps/<name>/`:
-- `apps/<name>/<name>.cx` — main CLI entry point
-- `apps/<name>/README.md` — usage, scope, and observed library gaps
-- `apps/<name>/tests/check-<name>.cx` — offline test runner
-- `apps/<name>/tests/fixtures/` — input fixtures and `expected/*.out` golden outputs
+Ported CLI tools live under `ports/<name>/`:
+- `ports/<name>/<name>.cx` — main CLI entry point
+- `ports/<name>/README.md` — usage, scope, and observed library gaps
+- `ports/<name>/tests/check-<name>.cx` — offline test runner
+- `ports/<name>/tests/fixtures/` — input fixtures and `expected/*.out` golden outputs
 
 ## Usage
 
 ```sh
-cx apps/grep/grep.cx -- [-F] [-r] [-n] [-i] [-l] [-c] PATTERN [PATH ...]
+cx ports/grep/grep.cx -- [-F] [-r] [-n] [-i] [-l] [-c] PATTERN [PATH ...]
 ```
 
 - `-F` / `--fixed-strings`: literal substring match (no regex)

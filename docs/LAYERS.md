@@ -38,6 +38,11 @@ tools/verify-index.cx            admission gate
 Application glue (proxies, bots, dashboards, launch planners) stays in the
 consuming repo. Small CLI programs with a `main` and no reusable API are not packages.
 
+Keep original applications under `apps/` and `.cx` rewrites of established
+tools under `ports/`. A port documents its upstream or reference specification,
+provenance and supported behavior, and ships offline `tests/check-*.cx`.
+Neither application entry points nor ports belong in the library index.
+
 ## Consumers
 
 Consumer repos resolve packages through their own `cxroot.tsv` row pointing at a
