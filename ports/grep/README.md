@@ -27,13 +27,15 @@ cx ports/grep/grep.cx -- -G [-o] [-e PATTERN | -f FILE]... [PATH ...]
 - Binary files containing a NUL byte in the first 8192 bytes are skipped.
 - Exit codes: `0` (matched), `1` (no match), `2` (usage, invalid regex, or I/O error).
 
+已登记的短选项可组合，例如 `-in`、`-GlL`。按从左到右解释；首个取值选项消费剩余字节（如 `-Ge-l` 把 `-l` 作为模式），没有剩余字节才取下一参数，包括空字符串和 `--`。未被消费为值的 `--` 仍结束选项解析。组合写法不改变 `-G` 专属选项的限制、默认匹配器或重复选项政策；`-h` 仍是帮助，不是 GNU 的文件名开关。
+
 ## 显式 GNU BRE
 
 `-G/--basic-regexp` 在 C/POSIX locale 使用公共 GNU BRE 子集。无 `-e` 或 `-f` 时只接受一个不含 LF 的位置模式。普通文本文件与 stdin 支持全行、`-n` 和 `-c`；`-l` 仅支持普通文件，与任一 stdin 操作数联用会在数据 I/O 前拒绝。无路径或操作数 `-` 时，从继承 FD 0 的当前偏移读取，不关闭、不回绕、不重放；多输入时 stdin 标签为 `(standard input)`。保留 CR，未以 LF 终止的末行也参与匹配并输出 LF。空模式匹配每条现有记录，不给空输入合成记录。未指定 `-G` 时，默认 Pike 方言、`-F`、`-i` 和原二进制处理不变。
 
 显式 `-G` 才接受重复的 `-e PATTERN` / `--regexp PATTERN` 和 `-f FILE` / `--file FILE`。两种来源按 argv 顺序交错，所有位置参数都是数据。`-e` 按 LF 拆分并保留首、中、末空项；`-f` 按物理行拆分，空文件贡献零条，末尾 LF 不追加空项。两者保留 CR，文件还保留模式内的 NUL；模式按字节去重并保留首次来源，语法诊断带文件路径和物理行号。捕获和反向引用在各模式内隔离。没有任何逻辑模式时不读数据、不输出，退出 1。
 
-模式文件读取错误和参数结构错误按 argv 顺序优先；帮助不掩盖前述错误，但跳过已读取的模式语法和数据 I/O。模式逐项诊断，全部成功编译后才读数据。多项中的末项若以奇数个反斜杠结尾，拒绝 GNU 3.7 列表特例。`--regexp=PATTERN` 和 `--file=FILE` 要求整个参数不超过 4095 字节；较长的值用分离写法。不支持短连写、选项簇或 `POSIXLY_CORRECT` 的不置换顺序。
+模式文件读取错误和参数结构错误按 argv 顺序优先；帮助不掩盖前述错误，但跳过已读取的模式语法和数据 I/O。模式逐项诊断，全部成功编译后才读数据。多项中的末项若以奇数个反斜杠结尾，拒绝 GNU 3.7 列表特例。`--regexp=PATTERN` 和 `--file=FILE` 要求整个参数不超过 4095 字节；较长的值可用短附值或分离写法。不支持 `POSIXLY_CORRECT` 的不置换顺序。
 
 locale 以非空 `LC_ALL` 优先；否则分别检查 `LC_CTYPE` 与 `LC_COLLATE`，每一项未设置或为空时各自回退 `LANG`，再默认 C。两项均须为 C/POSIX。
 
@@ -59,7 +61,7 @@ locale 以非空 `LC_ALL` 优先；否则分别检查 `LC_CTYPE` 与 `LC_COLLATE
 
 显式 `-G -m NUM/--max-count=NUM` 对每个命名普通文件独立限制选中的记录数，不按 `-o` 片段计；达限记录的所有片段仍按原规则输出，后续文件仍会访问。数值按十进制解释；多个合法值以最后一个为准，任一读到的坏值仍报错。负值不限，正溢出饱和。零值在参数和模式文件处理后、模式编译及数据读取前退出 1，不打印计数；`-f -` 仍按参数顺序消费模式输入。
 
-正值遇到隐式或显式的数据 stdin 时，在打开任何数据前拒绝整条命令。不会将 stdin 读至 EOF 来模拟提前终止，也不承诺 GNU 的普通 stdin 定位或管道读超前语义。命名文件仍全量有界读取并检查 NUL，只有记录搜索提前停止；GNU 即使能跳过后段读取而成功，本端口仍可能报文件超限、读取错误或 NUL。短连写 `-m1` 沿用 argx 限制，使用 `-m 1` 或长选项。
+正值遇到隐式或显式的数据 stdin 时，在打开任何数据前拒绝整条命令。不会将 stdin 读至 EOF 来模拟提前终止，也不承诺 GNU 的普通 stdin 定位或管道读超前语义。命名文件仍全量有界读取并检查 NUL，只有记录搜索提前停止；GNU 即使能跳过后段读取而成功，本端口仍可能报文件超限、读取错误或 NUL。可用 `-m1`、`-m 1` 或 `--max-count=1`。
 
 显式 `-G -q/--quiet/--silent` 只取布尔结果，压制 `-l/-c/-o/-n` 的输出并保留 `-v`。首条选中记录使整条命令退出 0，不再访问后续操作数；此前可继续的文件 I/O 错误仍写 stderr，无选中记录时有这类错误退出 2，否则退出 1。非法参数、模式来源或语法错误、超预算和不支持的输入不会被后续命中掩盖。
 
@@ -67,7 +69,7 @@ locale 以非空 `LC_ALL` 优先；否则分别检查 `LC_CTYPE` 与 `LC_COLLATE
 
 显式 `-G -L/--files-without-match` 按操作数顺序列出未选中任何记录的命名文件，压制 `-c/-n/-o`。退出码按选中的记录而非输出的路径计算：无选中且无错退出 1，有选中且无错退出 0，有错退出 2。发生错误的文件不列出；此前成功的结果保留，普通文件访问错误不阻止处理后续文件。
 
-`-l/--files-with-matches` 与 `-L/--files-without-match` 混用时，最后一个有效旗标决定列表方向；现在允许重复 `-l` 和 `-L`，可混用长短别名。`-q` 仍压制两种列表。生效的 `-l` 保留原数据 stdin 限制及原 `-m 0` 早退行为。短选项簇（例如 `-lL`）仍不支持。
+`-l/--files-with-matches` 与 `-L/--files-without-match` 混用时，最后一个有效旗标决定列表方向，含同簇内的顺序。两者可重复，可混用长短别名。`-q` 仍压制两种列表。生效的 `-l` 保留原数据 stdin 限制及原 `-m 0` 早退行为。
 
 活动 `-L -m 0` 仍编译模式、验证输入，但不选中记录，只列验证通过的文件。零模式与反选唯一空模式也须验证输入后才能列名。读取数据时只接受命名普通文件，在打开任何数据前拒绝隐式或显式的数据 stdin；`-f -` 仍按原方式消费模式输入。每个文件仍全量有界读取并检查 NUL，搜索沿用既有记录和命令预算，不承诺 GNU 流式读法或二进制行为。
 
@@ -76,5 +78,4 @@ locale 以非空 `LC_ALL` 优先；否则分别检查 `LC_CTYPE` 与 `LC_COLLATE
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` on entries pointing to `../unisacc/...` because worktrees sit two levels deeper than the repo root.
-2. **Short-flag bundling in `argx.args`**: Combined short flags such as `-rn` are not split by `argx.args`; callers must pass separate flags (`-r -n`).
-3. **No streaming line reader in `fsx.fs`**: `fsx_read` loads the whole file into memory (bounded at 64 MiB here); a streaming line reader in `std/stream` or `pkgs/fsx` would reduce peak memory on large files.
+2. **No streaming line reader in `fsx.fs`**: `fsx_read` loads the whole file into memory (bounded at 64 MiB here); a streaming line reader in `std/stream` or `pkgs/fsx` would reduce peak memory on large files.
