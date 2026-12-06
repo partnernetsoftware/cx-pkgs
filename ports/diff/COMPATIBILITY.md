@@ -22,7 +22,7 @@
 | 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 部分实现 | `-I` 的普通双文件和 C/POSIX 约束见 B10；其它输入、格式和多字节语义仍有缺口 |
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
 | 双操作数与流 | 文件对、单/双 `-`、`/dev/null`、管道/FIFO、特殊文件及伪常规文件，stdin 消耗行为、同一文件身份、空与未终止行；`--` 不取消 `-` 代表 stdin | 只读 stat 有界且内容长度一致的普通文件；`-- -` 按路径处理 | `stdin`、`brief-vs-stat-zero-kernel-lies`、`basic`、`bignum`；补非定位输入与报错、重复 stdin |
-| 目录比较与递归 | 目录对和目录/文件两方向、`-r/--recursive`、`-S/--starting-file`、`-N/--new-file`、`-P/--unidirectional-new-file`；子目录及仅一侧条目、类型不匹配、末尾斜杠和目录错误 | 部分实现 | 普通文件与目录比较见 B04/B17/B18/B19/START；非递归缺根未覆盖 |
+| 目录比较与递归 | 目录对和目录/文件两方向、`-r/--recursive`、`-S/--starting-file`、`-N/--new-file`、`-P/--unidirectional-new-file`、`--{no-,}ignore-file-name-case`；子目录及仅一侧条目、类型不匹配、末尾斜杠和目录错误 | 部分实现 | 普通文件与目录比较见 B04/B17/B18/B19/START；目录名折叠见 FOLD-NAMES；非递归缺根未覆盖 |
 | 目录选择与排序 | `-x/--exclude`，`-X/--exclude-from`（含读取错误），`--ignore-file-name-case`，`--no-ignore-file-name-case`；重复模式、名称冲突、locale 排序及并列顺序 | 部分实现 | C/POSIX basename 排除与普通命名模式文件见 EXCLUDE、EXCLUDE-FROM；`colliding-file-names`、`strcoll-0-names` 不由这两批解决 |
 | 多操作数 | `--from-file`、`--to-file`；固定端为文件或目录，多个操作数的输出顺序、一个比较出错时的继续与聚合行为、无操作数及组合 | 未实现 | 补两方向与混合结果差分，不用普通双文件用例替代 |
 | 符号链接 | 默认随链接、`--no-dereference` 比较链值和类型；悬挂链接、环、目标相同/不同的组合；递归交互 | 仅打开最终可读常规文件的链接，未做 GNU 对拍 | `no-dereference`、`excess-slash`；补默认随链接和环 |
@@ -259,3 +259,9 @@ normal、unified、context 的标题、范围和正文采用默认配色及逐�
 组 `%c` 与裸行 `%c` 共用字节文法：一原字节（单引号和反斜杠除外），或反斜杠加一至三位八进制，取低八位；例如 `\47` 表示单引号，`\134` 表示反斜杠。合法组宽度、精度和标志只作语法识别，不影响单字节输出，也不受数值转换的 4096 上限。行仍拒绝带修饰或畸形的 `%c`。
 
 合法组 `%c` 内的分隔符不终止条件分支；畸形组 `%c` 仅回退首个 `%`，后续照常解释。选中指令写前扣一次工作和一个输出字节（包括 NUL），不扣制表额度；未选分支不执行。验收入口 `gnu-diff.cx -- B24E REF`。
+
+## 增量 FOLD-NAMES：目录名大小写折叠
+
+`--ignore-file-name-case` 和 `--no-ignore-file-name-case` 末次生效，与正文的 `-i` 独立。启用仅限 C/POSIX 下两个现存目录，递归比较继续折叠 ASCII 名；同键原字节排序，遇同键异拼写优先当前可用的原名精确伙伴，否则配对两侧当前条目。不把拼写替换成折叠后的名字，显示、相对查询、相对打开和身份核验分别使用各侧原名。
+
+启用时不支持 `-S`、`-x/-X`、目录与文件混合或其他 locale；末次关闭恢复原合同。快照、遍历预算、拒链和局部权限错误继续规则不变。验收入口 `gnu-diff.cx -- FOLD-NAMES REF`，另跑固定 GNU 原样 `colliding-file-names`。
