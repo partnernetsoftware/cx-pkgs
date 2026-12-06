@@ -17,7 +17,7 @@
 | 摘要与相同报告 | `-q/--brief`，`-s/--report-identical-files`；同时指定、不同文件类型、路径和二进制措辞 | 未实现 | `brief-vs-stat-zero-kernel-lies`、`binary`、`new-file`；补两选项组合 |
 | 编辑脚本 | `-e/--ed`，`-f/--forward-ed`，`-n/--rcs`；正反序、插入位置、点行和无末尾 LF 的格式与退出码 | 未实现 | `no-newline-at-eof`；补三种脚本逐字节对拍，支持回放的格式再核结果 |
 | 并排与合并协议 | `-y/--side-by-side`，`-W/--width`，`--left-column`，`--suppress-common-lines`，`--sdiff-merge-assist`；折算显示列、宽度截断、公共行、类型标记 | 未实现 | 补宽字符、合并协议和 `sdiff` 对候选的调用对拍 |
-| 函数标题与输出变换 | `-p/--show-c-function`，`-F/--show-function-line`，`-t/--expand-tabs`，`-T/--initial-tab`，`--tabsize`，`--suppress-blank-empty`，`-l/--paginate`；正则、空行前缀、`pr` 设置及子进程失败 | 未实现 | `function-line-vs-leading-space`、`label-vs-func`、`invalid-re`、`bignum`；补显示列、分页正常和失败路径 |
+| 函数标题与输出变换 | `-p/--show-c-function`，`-F/--show-function-line`，`-t/--expand-tabs`，`-T/--initial-tab`，`--tabsize`，`--suppress-blank-empty`，`-l/--paginate` | 部分实现 | 制表符与空行前缀见 B15A/B15B；函数标题、正则及 `pr` 正常与失败路径不在本批 |
 | 合并模板 | `-D/--ifdef`；`--line-format`、`--{old,new,unchanged}-line-format`、`--{old,new,unchanged,changed}-group-format`；`%<`、`%>`、`%=`、`%L`、`%l`、数值字段及进制/宽度/精度、条件和引号/八进制字节转义；格式选项冲突 | B09 支持普通文件对 `-D`；通用模板、宏名内 `%` 展开、双 `-` 的条件输出仍未实现 | `strip-trailing-cr` 含 `-D`；补模板语法、空组、无末尾 LF 与错误组合对拍 |
 | 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 未实现 | `ignore-matching-lines`、`invalid-re`、`strip-trailing-cr`；补多规则组合和多字节字符 |
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
@@ -149,3 +149,9 @@ ed 和 forward-ed 用逻辑 LF 比较不完整的末行，仍逐侧报告缺 LF 
 `-T/--initial-tab` 仅改行前缀。普通和上下文格式用 TAB 替换标记后的空格；统一格式的共同行用 TAB 作前缀，增删行在标记后追加 TAB。`--suppress-blank-empty` 仍抑制空行前缀中的空白，正文、比较和缺末尾 LF 标记不变。并排、脚本、条件合并和摘要不受影响。`-t/--expand-tabs` 与 `--tabsize` 不在本批。
 
 验收入口 `gnu-diff.cx -- B15A REF`，对拍固定 GNU 3.8，并回放 `-cT` 补丁。现有普通补丁回放保持不变；GNU patch 2.7.6 不能回放取证中的 GNU `-uT` 补丁，需要可回放的统一补丁时不加 `-T`。
+
+## 增量 B15B：展开制表符与制表宽度
+
+`-t/--expand-tabs` 展开 normal、context、unified、并排、脚本与条件合并的正文 TAB，不改变比较。`--tabsize=NUM` 默认 8，同时决定展开、并排布局和 `-E` 比较，不隐含 `-t`。`-T` 的前缀 TAB 不展开；并排下 `-T` 仍无作用。本批保证 C/POSIX 字节列，不新增非 C 字符宽度支持。
+
+本地限额不同于 GNU：制表宽度接受 1 到 4096；使用 `-t` 或显式 `--tabsize` 时，单次命令最多生成 8 MiB 空格，包括并排填充，不计输入原字节或 `-E` 比较。恰满允许；超限退出 2 并报告 `expanded-tab output budget exceeded`，保留此前输出，不部分写入超额的那一次空格请求。未使用这两个选项的并排行为不变。验收入口 `gnu-diff.cx -- B15B REF`。
