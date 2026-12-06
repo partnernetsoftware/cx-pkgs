@@ -4,7 +4,7 @@
 
 目标是 GNU Diffutils 3.8 的 `diff` 命令，非同发行包的 `cmp`、`diff3`、`sdiff` 独立命令；`sdiff` 所依赖的 `diff --sdiff-merge-assist` 协议在范围内。真源是 [GNU 发布归档](https://ftp.gnu.org/gnu/diffutils/diffutils-3.8.tar.xz)，已下载并实算 SHA-256 为 `a6bdd7d1b31266d11c4f4de6c1b748d4607ab0231af5188fc2533d0ae2438fec`。选项清单以归档 `src/diff.c` 的 `shortopts`、`longopts` 和分派为准；手册为 `doc/diffutils.texi`，测试分母为 `tests/Makefile.am` 的 `TESTS`。后续资格对拍必须从此归档构建参考，记录 configure 参数、平台、测试依赖和参考可执行文件摘要。系统上同版本的发行包只能用于摸底。
 
-首批产品基线 `34ef6806addc4960747b8f25a8cc5c6c263657ff`，包仓父基线 `bde07eb3eecb444274f5f1fed4851ac00178a130`。已用 Ubuntu `diffutils 1:3.8-0ubuntu2` 的 `/usr/bin/diff` 摸底，其 SHA-256 为 `d9f444a2b3a28dd8d1361e3131e65ae4c008747d756d3fe740a911750ef7c0b0`：`LC_ALL=C TZ=UTC0` 下单行替换的 `-u` 两边都退出 1，但端口缺时间戳；省略 `-u` 时参考退出 1 并输出 normal 差异，端口退出 2；同一 1048577 字节非 NUL 文本输入，参考退出 0，端口退出 2。首批自测的 22 项通过和 GNU patch 回放只证明增量合同，不是 GNU 兼容通过数。未执行固定归档源码构建、上游套件或最终资格对拍。
+首批产品基线 `34ef6806addc4960747b8f25a8cc5c6c263657ff`，包仓父基线 `bde07eb3eecb444274f5f1fed4851ac00178a130`。首批摸底用 Ubuntu `diffutils 1:3.8-0ubuntu2` 的 `/usr/bin/diff`，摘要 `d9f444a2b3a28dd8d1361e3131e65ae4c008747d756d3fe740a911750ef7c0b0`。首批缺统一格式时间戳和 normal 输出；同一 1048577 字节非 NUL 文本输入，参考退出 0，端口因预算退出 2。下表保留首批基线状态，后续新增证据见 [B01 验收记录](B01.md)，不改变最终分母。
 
 ## 缺口矩阵
 
@@ -38,8 +38,8 @@
 
 (3) 上游没覆盖的矩阵单元以独立差分用例补齐。两臂用相同文件树、输入流、终端类型、权限、时区和 locale；比较 stdout、stderr、退出码及实际副作用。只校准启动名等非输入差别，不能剥掉时间戳、忽略二进制输出或略过退出码。补丁类另用宿主工具逐字节校验回放目标，不用回放替代已确定输出的对拍。最终同一候选须覆盖全矩阵；差异、SKIP、XFAIL 和未跑项均不得用首批自测冲抵。
 
-## 下一增量 B01：常规双文件的 normal 与 unified
+## 增量 B01：常规双文件的 normal 与 unified
 
 实现无格式选项时默认 normal 及 `--normal`，和 `-u`、`-U NUM`、`--unified`、`--unified=NUM`、`-L/--label`（一或两个标签）；保留 `--` 选项终止。匹配 `LC_ALL=C` 下该合同的 GNU 输出、时间戳与引号、可选/必选参数绑定、错误退出和 stderr。输入仅限两侧常规文件；该分批范围不减少总矩阵，已知预算及其余语义仍是明确缺口。
 
-验收从包仓根执行 `timeout 55s cx ports/diff/tests/check-diff.cx --`，原 22 项验收的行为断言全部保留，因选项语义扩充而变化的金样改由固定参考核定；另新增 `timeout 85s cx ports/diff/tests/gnu-diff.cx -- B01 REF`（拟新增，`REF` 为固定归档构建的绝对路径）。后者分别捕获两臂 stdout、stderr、状态：覆盖默认与显式 normal、0/1/3/超过文件行数的 unified 上下文、两个分块的偏移、单行与空范围、插删替换、重复行、两侧分别及共同缺 LF、单/双标签、固定纳秒和两个时区、带空格/引号/反斜杠和连字符开头的文件名、`--`、数字/参数拒绝和错误路径；多块补丁用 GNU patch 无模糊回放。每个子进程给独立截止，任何一侧超时即失败。上游 `basic`、`no-newline-at-eof`、`filename-quoting` 三个脚本在候选臂原样跑并报告整脚本状态；若包含未实现的 context、ed 或其它行，保留其失败，并用逐条 B01 对拍证明本批覆盖，不能把整个脚本计作已通过。
+验收从包仓根执行 `timeout 55s cx ports/diff/tests/check-diff.cx --` 及 `timeout 85s cx ports/diff/tests/gnu-diff.cx -- B01 REF`，`REF` 为固定归档构建的绝对路径。保留首批 22 项行为断言；逐例比较 stdout、stderr、状态，并用 GNU patch 无模糊回放多块补丁。另用 `B01-TZ` 入口单列尚红的 POSIX `TZ` 字符串对拍。上游 `basic`、`no-newline-at-eof`、`filename-quoting` 原脚本状态与 B01 定向对拍分开报告；范围外失败不得计作通过。
