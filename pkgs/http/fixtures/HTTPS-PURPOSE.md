@@ -12,10 +12,10 @@
 |---|---|
 | basicConstraints | 执行 `cA` 和实际采用的签发者的 `pathLenConstraint`；缺省不限，关键和非关键编码均执行 |
 | KeyUsage、ExtendedKeyUsage | 按 TLS 签名叶和签发者角色执行 |
-| subjectAltName | 支持 DNS 名；实际采用的证书若在关键 SAN 中含其他名称形式则拒绝 |
+| subjectAltName | 支持 DNS 名及 IPv4/IPv6 地址；实际采用的证书若在关键 SAN 中含未支持类型则拒绝 |
 | 其他扩展 | 未知关键扩展拒绝，未知非关键扩展可跳过 |
 
-[RFC 5280 第 4.2 节](https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2) 要求失败关闭无法处理的关键扩展。此实现对所用显式锚也采取该保守规则，不把仅 pin 时附带证书当作信任路径，不对到锚后的链尾执行扩展语义。固定参考支持本夹具中的混合 DNS/IP SAN，CX 仍拒绝这种关键 SAN。
+[RFC 5280 第 4.2 节](https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2) 要求失败关闭无法处理的关键扩展。此实现对所用显式锚也采取该保守规则，不把仅 pin 时附带证书当作信任路径，不对到锚后的链尾执行扩展语义。
 
 仅 pin 时，整叶 DER 的 SHA-256 确立叶身份；附带证书仍按现有合同解析并逐链验签，但其扩展不参与成立的信任路径。对同一对签名正确的叶和带未知关键扩展的签发者，`pin-only-leaf` 通过，`pin-and-critical-ca` 拒绝；`pin-only-bad-attached-signature` 证明附带验签未移除。
 
@@ -33,7 +33,9 @@
 
 URL 决定验证身份，拨号覆盖和 HTTP Host 不参与。IP 仅匹配证书同族的二进制 `iPAddress` SAN，不接受 CN 或数字 `dNSName`，初始和重试的 ClientHello 都省略整个 SNI 扩展。固定 curl 8.23.0/OpenSSL 3.0.22 仍接受仅数字 CN 的证书，CX 故意拒绝。DNS 的 SNI、大小写、尾点及既有 CN 规则不变。
 
-关键 SAN 能力门仍只支持 DNS 名。非关键 IP-only SAN 可以用于身份匹配；含 IP 的关键 SAN 不支持，不论是 IP-only 还是 DNS+IP。回环正反例对同一个 IPv4 或 IPv6 地址验证：非关键 IP-only 通过，关键 IP-only 返回 `HC_ETLS_UNSUPPORTED`，无 HTTP 请求或回调；固定参考两种都接受。未知关键扩展与关键名称约束保持失败关闭。
+关键和非关键 SAN 均可包含合法的 DNS、IPv4、IPv6 及其混合，顺序不影响结果。完整解析 SAN 后才按 URL 身份选择匹配类型。空序列、重复扩展、坏标签、坏长度或匹配项之后的畸形 DNS/IP 均走解析错误，HTTP TLS 返回 `HC_ETLS_CHAIN`。固定参考实测会放过六种匹配项后的畸形编码，CX 仍拒绝。
+
+`otherName` 只检查 OID 和 `[0] EXPLICIT` 中单个 DER 对象的包络，不解释 OID 或内部值类型。坏包络不论关键位都返回 `HC_ETLS_CHAIN`；结构合法但未支持的关键名字返回 `HC_ETLS_UNSUPPORTED`。未因此扩展其他 GeneralName 类型的语义支持；未知关键扩展和关键名称约束仍失败关闭。
 
 ## HTTPS 端口启用前独立风险
 
