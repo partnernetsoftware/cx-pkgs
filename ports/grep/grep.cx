@@ -19,6 +19,7 @@
 #pragma cx use sys.netnb
 #pragma cx use sys.poll
 #pragma cx use sys.time
+#pragma cx use sys.posix
 #pragma cx use mem.heap
 #pragma cx use mem.bytes
 #pragma cx use text.text
@@ -282,22 +283,24 @@ static int bre_file_error(const char *path, int io_error, const char *refusal, i
     return data_io_error(path, io_error, no_messages);
 }
 
-static int read_bre_file(const char *path, long limit, int patterns, int no_messages, char **out, long *len) {
+/* Takes ownership of FD even on a refusal. */
+static int read_bre_fd(int fd, const char *path, long limit, int patterns, int no_messages,
+                       const sy_stat_t *expected, long *remaining, char **out, long *len) {
     const char *kind_error = patterns ? "-G requires ordinary pattern files" : "-G requires ordinary files";
     sy_stat_t st;
-    int rc = sy_stat(path, &st);
-    if (rc < 0) return bre_file_error(path, rc, 0, no_messages);
-    if (st.kind != 'f') return bre_file_error(path, 0, kind_error, no_messages);
-    int fd = sy_open_read_nonblocking(path);
-    if (fd < 0) return bre_file_error(path, fd, 0, no_messages);
     int io_error = sy_fstat(fd, &st);
+    if (!io_error && expected &&
+        (st.kind != expected->kind || st.dev != expected->dev || st.ino != expected->ino))
+        io_error = -ESTALE;
     const char *refusal = io_error < 0 ? 0 : st.kind != 'f' ? kind_error :
                         st.size < 0 ? "invalid negative input file size" :
                         st.size > limit ? (patterns ? "BRE pattern list byte limit exceeded" :
-                                           "input file byte limit exceeded") : 0;
+                                           "input file byte limit exceeded") :
+                        remaining && st.size >= *remaining ? "recursive data byte limit exceeded" : 0;
     char *data = 0;
     if (!io_error && !refusal) {
         long size = (long)st.size;
+        if (remaining) *remaining -= size + 1;
         data = (char *)mm_alloc(size + 1);
         if (!data) refusal = "out of memory";
         else {
@@ -312,7 +315,7 @@ static int read_bre_file(const char *path, long limit, int patterns, int no_mess
             }
         }
     }
-    rc = sy_close(fd);
+    int rc = sy_close(fd);
     if (!io_error && !refusal) {
         io_error = rc;
         no_messages = 0;
@@ -326,6 +329,17 @@ static int read_bre_file(const char *path, long limit, int patterns, int no_mess
     return 0;
 }
 
+static int read_bre_file(const char *path, long limit, int patterns, int no_messages, char **out, long *len) {
+    const char *kind_error = patterns ? "-G requires ordinary pattern files" : "-G requires ordinary files";
+    sy_stat_t st;
+    int rc = sy_stat(path, &st);
+    if (rc < 0) return bre_file_error(path, rc, 0, no_messages);
+    if (st.kind != 'f') return bre_file_error(path, 0, kind_error, no_messages);
+    int fd = sy_open_read_nonblocking(path);
+    if (fd < 0) return bre_file_error(path, fd, 0, no_messages);
+    return read_bre_fd(fd, path, limit, patterns, no_messages, 0, 0, out, len);
+}
+
 static int search_bre_file(GrepCfg *cfg, const char *path, int *any_match) {
     char *data = 0;
     long len = 0;
@@ -334,6 +348,239 @@ static int search_bre_file(GrepCfg *cfg, const char *path, int *any_match) {
     rc = search_buffer(cfg, path, data, len, any_match);
     mm_free(data);
     return cfg->quiet && rc ? BRE_INPUT_REFUSED : rc;
+}
+
+enum {
+    WALK_PATH_CAP = 4096, WALK_ROOT_COMPONENTS = 32, WALK_DEPTH = 16,
+    WALK_NAMES = 4096, WALK_NAME_BYTES = 64 << 10,
+    WALK_ENTRIES = 65536, WALK_PATH_BYTES = 8 << 20, WALK_DATA_BYTES = 256 << 20
+};
+
+typedef struct {
+    int start, end, length;
+    int absolute, directory;
+} WalkRoot;
+
+typedef struct {
+    GrepCfg *cfg;
+    int *any_match;
+    int entries;
+    long paths, data;
+    int prefix; /* Explicit override, or -1 for the recursive default. */
+    char path[WALK_PATH_CAP];
+} BreWalk;
+
+static int walk_root_path(const char *name, WalkRoot *root) {
+    long len = tx_len(name, WALK_PATH_CAP);
+    if (len < 0) return path_error(name, "recursive path byte limit exceeded");
+    if (!len || tx_eqz(name, "-")) return path_error(name, "-G -r requires a named root");
+    int absolute = name[0] == '/';
+    int start = absolute ? 1 : (len >= 2 && name[0] == '.' && name[1] == '/') ? 2 : 0;
+    int end = len;
+    int dir = name[len - 1] == '/';
+    if (dir && end > start) end--;
+    if (len == 1 && name[0] == '.') start = end;
+    if (start == end && !((absolute && len == 1) || (!absolute && name[0] == '.' &&
+                          (len == 1 || (len == 2 && name[1] == '/')))))
+        return path_error(name, "invalid recursive root path");
+    if (end > start && name[end - 1] == '/') return path_error(name, "invalid recursive root path");
+    int components = 0;
+    for (int at = start; at < end;) {
+        int next = at;
+        while (next < end && name[next] != '/') next++;
+        int size = next - at;
+        if (!size || (name[at] == '.' &&
+                     (size == 1 || (size == 2 && name[at + 1] == '.'))))
+            return path_error(name, "invalid recursive root path");
+        if (++components > WALK_ROOT_COMPONENTS)
+            return path_error(name, "recursive root component limit exceeded");
+        at = next + 1;
+    }
+    *root = (WalkRoot){start, end, (int)len, absolute, dir};
+    return 0;
+}
+
+static int walk_refuse(const char *path, const char *why) {
+    path_error(path, why);
+    return BRE_INPUT_REFUSED;
+}
+
+static int walk_error(const char *path, int error) {
+    int rc = bre_file_error(path, error, 0, 0);
+    return error == -ENOSYS || error == -EMFILE || error == -ENFILE ? BRE_INPUT_REFUSED : rc;
+}
+
+static int walk_close(const char *path, int fd, int rc) {
+    int error = sy_close(fd);
+    if (!error) return rc;
+    int close_rc = walk_error(path, error);
+    return rc < 0 ? rc : close_rc;
+}
+
+static int walk_name_order(const void *left, const void *right) {
+    const char *a = *(char *const *)left;
+    const char *b = *(char *const *)right;
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static int walk_entry(BreWalk *walk, int parent, const char *name, int length, int depth);
+
+/* Each frame owns only its names. Its caller owns and closes the directory FD. */
+static int walk_directory(BreWalk *walk, int fd, int length, int depth) {
+    const char *label = length ? walk->path : ".";
+    char *bytes = (char *)mm_alloc(WALK_NAME_BYTES);
+    if (!bytes) return walk_refuse(label, "out of memory");
+    int count = sy_dir_names(fd, bytes, WALK_NAME_BYTES);
+    int rc = 0;
+    char **names = 0;
+    if (count == -ENOSPC || count > WALK_NAMES)
+        rc = walk_refuse(label, "recursive directory entry or byte limit exceeded");
+    else if (count < 0) rc = walk_error(label, count);
+    else if (count > walk->entries) rc = walk_refuse(label, "recursive entry limit exceeded");
+    if (rc || !count) goto done;
+
+    int prefix = length + (length && walk->path[length - 1] != '/');
+    long remaining = walk->paths;
+    char *name = bytes;
+    for (int i = 0; i < count; i++) {
+        long n = tx_len(name, WALK_NAME_BYTES - (name - bytes)) + 1;
+        if (n + prefix > WALK_PATH_CAP) {
+            rc = walk_refuse(label, "recursive path byte limit exceeded");
+            goto done;
+        }
+        if (n + prefix > remaining) {
+            rc = walk_refuse(label, "recursive total path byte limit exceeded");
+            goto done;
+        }
+        remaining -= n + prefix;
+        name += n;
+    }
+    walk->entries -= count;
+    walk->paths = remaining;
+    names = (char **)mm_alloc((long)count * sizeof *names);
+    if (!names) {
+        rc = walk_refuse(label, "out of memory");
+        goto done;
+    }
+    name = bytes;
+    for (int i = 0; i < count; i++) {
+        names[i] = name;
+        name += tx_len(name, WALK_NAME_BYTES - (name - bytes)) + 1;
+    }
+    qsort(names, (size_t)count, sizeof *names, walk_name_order);
+    if (prefix > length) walk->path[length] = '/';
+    for (int i = 0; i < count; i++) {
+        long n = tx_len(names[i], WALK_NAME_BYTES - (names[i] - bytes));
+        mm_copy(walk->path + prefix, WALK_PATH_CAP - prefix, names[i], n + 1);
+        int next = walk_entry(walk, fd, names[i], prefix + (int)n, depth + 1);
+        if (next) rc = next;
+        if (rc < 0) break;
+    }
+    walk->path[length] = 0;
+done:
+    mm_free(names);
+    mm_free(bytes);
+    return rc;
+}
+
+static int walk_open_dir(int parent, const char *name, const sy_stat_t *expected) {
+    int fd = sy_openat_dir_nofollow(parent, name);
+    if (fd < 0 || !expected) return fd;
+    sy_stat_t opened;
+    int rc = sy_fstat(fd, &opened);
+    if (!rc && (opened.dev != expected->dev || opened.ino != expected->ino)) rc = -ESTALE;
+    if (!rc) return fd;
+    sy_close(fd);
+    return rc;
+}
+
+static int walk_leaf(BreWalk *walk, int parent, const char *name,
+                     const sy_stat_t *expected, int named, int directory) {
+    if (expected->kind != 'f' || directory)
+        return named ? path_error(walk->path, "-G -r requires an ordinary file or physical directory") : 0;
+    int fd = sy_openat_read_nofollow(parent, name);
+    if (fd < 0) return walk_error(walk->path, fd);
+    char *buf = 0;
+    long size = 0;
+    int rc = read_bre_fd(fd, walk->path, FILE_MAX_BYTES, 0, 0, expected, &walk->data, &buf, &size);
+    if (rc) return rc;
+    walk->cfg->show_fname = walk->prefix < 0 ? !named : walk->prefix;
+    rc = search_buffer(walk->cfg, walk->path, buf, size, walk->any_match);
+    mm_free(buf);
+    return rc ? BRE_INPUT_REFUSED : 0;
+}
+
+static int walk_entry(BreWalk *walk, int parent, const char *name, int length, int depth) {
+    sy_stat_t expected;
+    int rc = sy_lstatat(parent, name, &expected);
+    if (rc < 0) return walk_error(walk->path, rc);
+    if (expected.kind != 'd') return walk_leaf(walk, parent, name, &expected, 0, 0);
+    if (depth > WALK_DEPTH) return walk_refuse(walk->path, "recursive depth limit exceeded");
+    int fd = walk_open_dir(parent, name, &expected);
+    if (fd < 0) return walk_error(walk->path, fd);
+    return walk_close(walk->path, fd, walk_directory(walk, fd, length, depth));
+}
+
+static int walk_root(BreWalk *walk, const char *name, WalkRoot root, int implicit) {
+    if (!walk->entries) return walk_refuse(name, "recursive entry limit exceeded");
+    if (root.length + 1 > walk->paths) return walk_refuse(name, "recursive total path byte limit exceeded");
+    walk->entries--;
+    walk->paths -= root.length + 1;
+    if (implicit) walk->path[0] = 0;
+    else mm_copy(walk->path, sizeof walk->path, name, root.length + 1);
+    int fd = sy_open_dir_nofollow(root.absolute ? "/" : ".");
+    if (fd < 0) return walk_error(name, fd);
+    for (int at = root.start; at < root.end;) {
+        char component[WALK_PATH_CAP];
+        int next = at;
+        while (next < root.end && name[next] != '/') next++;
+        mm_copy(component, sizeof component, name + at, next - at);
+        component[next - at] = 0;
+        sy_stat_t st;
+        const sy_stat_t *expected = 0;
+        if (next == root.end) {
+            /* A directory root does not keep its parent during the walk. */
+            expected = &st;
+            int rc = sy_lstatat(fd, component, &st);
+            if (rc < 0) return walk_close(name, fd, walk_error(name, rc));
+            if (st.kind != 'd')
+                return walk_close(name, fd, walk_leaf(walk, fd, component, &st, 1, root.directory));
+        }
+        int child = walk_open_dir(fd, component, expected);
+        int rc = walk_close(name, fd, child < 0 ? walk_error(name, child) : 0);
+        if (rc) return child < 0 ? rc : walk_close(name, child, rc);
+        fd = child;
+        at = next + 1;
+    }
+    int rc = walk_directory(walk, fd, implicit ? 0 : root.length, 0);
+    return walk_close(name, fd, rc);
+}
+
+static int search_bre_walk(GrepCfg *cfg, int h, int first, int count, int prefix,
+                           int no_match, int *any_match) {
+    WalkRoot roots[256];
+    const char *paths[256];
+    for (int i = 0; i < count; i++) {
+        ax_multi(h, "OPERAND", first + i, &paths[i]);
+        if (walk_root_path(paths[i], &roots[i])) return 2;
+    }
+    if (no_match) return 1;
+    BreWalk walk;
+    walk.cfg = cfg;
+    walk.any_match = any_match;
+    walk.entries = WALK_ENTRIES;
+    walk.paths = WALK_PATH_BYTES;
+    walk.data = WALK_DATA_BYTES;
+    walk.prefix = prefix < 0 && count > 1 ? 1 : prefix;
+    if (!count) return walk_root(&walk, ".", (WalkRoot){1, 1, 1, 0, 1}, 1) ? 2 : 0;
+    int error = 0;
+    for (int i = 0; i < count; i++) {
+        int rc = walk_root(&walk, paths[i], roots[i], 0);
+        if (rc) error = 2;
+        if (rc < 0) break;
+    }
+    return error;
 }
 
 static long read_stdin_pipe(char *out, long cap, long deadline, int was_nonblocking, int *read_error) {
@@ -540,7 +787,8 @@ static int bre_compile_error(int rc, const char *reason) {
 
 static int check_bre_mode(const GrepCfg *cfg) {
     if (cfg->fixed) return grep_error("conflicting matchers specified");
-    if (cfg->recursive) return grep_error("-G does not support -r");
+    if (cfg->recursive && (cfg->quiet || cfg->files_only || cfg->files_without || cfg->no_messages))
+        return grep_error("-G -r does not support -q/-l/-L/-s");
     if (!c_byte_locale()) return grep_error("-G requires C or POSIX locale");
     return 0;
 }
@@ -851,6 +1099,8 @@ int main(int argc, char **argv) {
         ax_close(h);
         return 0;
     }
+    if (!compiled && basic && cfg.recursive && has_max_count)
+        compiled = grep_error("-G -r does not support -m");
     if (!compiled) {
         if (!options && !cfg.pat) compiled = grep_error("missing required argument PATTERN");
         else if (!cfg.files_without && !cfg.max_count) {
@@ -863,7 +1113,7 @@ int main(int argc, char **argv) {
     }
     free_pattern_sources(&set);
     int npaths = 0, has_stdin = 0;
-    if (!compiled || (compiled == 1 && !quiet && cfg.max_count > 0)) {
+    if (!compiled || (compiled == 1 && ((!quiet && cfg.max_count > 0) || (basic && cfg.recursive)))) {
         const char *path;
         while (ax_multi(h, "OPERAND", first_path + npaths, &path) == 0) {
             if (cfg.basic && tx_eqz(path, "-")) has_stdin = 1;
@@ -876,7 +1126,7 @@ int main(int argc, char **argv) {
         else if (cfg.max_count > 0 && (!npaths || has_stdin))
             compiled = grep_error("-m with a positive limit requires named data files");
     }
-    if (compiled) {
+    if (compiled && !(compiled == 1 && basic && cfg.recursive)) {
         free_patterns(&cfg);
         ax_close(h);
         return compiled;
@@ -893,7 +1143,10 @@ int main(int argc, char **argv) {
     long stdin_remaining = STDIN_MAX_BYTES;
     int any_match = 0, had_err = 0;
 
-    if (cfg.basic && cfg.files_only && (!npaths || has_stdin)) {
+    if (basic && cfg.recursive) {
+        int prefix = show_event || hide_event ? show_event > hide_event : -1;
+        had_err = search_bre_walk(&cfg, h, first_path, npaths, prefix, compiled == 1, &any_match) == 2;
+    } else if (cfg.basic && cfg.files_only && (!npaths || has_stdin)) {
         had_err = grep_error("-G does not support -l with standard input");
     } else if (npaths == 0) {
         if (cfg.basic) had_err = search_bre_stdin(&cfg, label, &stdin_remaining, &any_match) != 0;
