@@ -69,6 +69,14 @@ Linear-time Pike VM regular expression engine for `.cx` (`#pragma cx use regex.r
 
 返回 1 表示找到见证，0 表示穷尽全部路径无匹配。`RX_E_STATES`、`RX_E_WORK` 分别表示状态容量或整次搜索的工作预算耗尽；`RX_E_NOMEM` 表示调用方缓冲不足，`RX_E_LIMIT` 表示参数超硬上限。没有宿主工具回退，不返回整体或捕获区间，不执行联合模式。
 
+## 跨记录工作额度
+
+`rx_bre_test_budgeted(prog, bytes, len, start, work, workcap, state_cap, &budget)` 按已编译程序的类型执行布尔搜索。调用者以 `RxWorkBudget { unsigned long long remaining; }` 初始化命令额度，可跨模式、记录或文件复用，不传给并发调用，不与程序、记录或工作区重叠。搜索位置仍按完整记录的字节偏移解释；单记录最多 `RX_BRE_BUDGET_MAX_RECORD` 字节。
+
+Pike 在参数和工作区检查通过后，从指令数、捕获槽数、剩余记录长度推导上界，一次预扣，再调用原 `rx_search`；不按工作区容量收费，不退提前命中的多扣额度。Pike 的工作区大小由 `rx_work_size` 给出，不使用 `state_cap`。严格预扣可能远大于实际搜索，不能作 GNU 兼容承诺。
+
+反向引用程序沿用 `rx_bre_backref_work_size(state_cap)` 和单条工作上限，提交 `remaining` 与单条上限的较小值；只扣本条已执行的收费，命中、未匹配、工作或状态耗尽均不退已用额度。参数、硬上限或工作区预检失败不扣额度。返回 `1` 为命中，`0` 为穷尽仍未匹配；`RX_E_WORK`、`RX_E_STATES`、`RX_E_NOMEM` 分别表示工作、状态、空间不足。调用方应把负值当作错误，不得当作未匹配或继续用复位的额度再试。此入口不处理目录输出暂存，也未接入端口。
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.
