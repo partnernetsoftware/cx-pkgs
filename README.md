@@ -32,8 +32,7 @@ English | [中文](README_zh.md)
 ## Ports (`ports/`) and New Libraries (`pkgs/`)
 
 `ports/` contains `.cx` rewrites of established tools, with documented compatibility
-scope and offline checks. `apps/` is reserved for original applications. The
-ports below moved from `apps/`; their supported behavior is unchanged.
+scope and offline checks. `apps/` is reserved for original applications.
 
 | Entry | Description | Verification command (no pipes) |
 |---|---|---|
@@ -41,11 +40,34 @@ ports below moved from `apps/`; their supported behavior is unchanged.
 | `ports/rg` | Recursive searcher on `pkgs/regex` + `pkgs/ignore` (`.gitignore`, `-g`, `--hidden`, `-u/-uu`) | `cx ports/rg/tests/check-rg.cx --` |
 | `ports/fd` | File finder on `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` (`-g -i -t -e -d`) | `cx ports/fd/tests/check-fd.cx --` |
 | `ports/jq-lite` | Small JSON query CLI on `pkgs/json` (`.`, `.a.b[0]`, `.[]`, `keys`, `length`, `-r -c`) | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
+| `ports/curl` | Direct single-URL HTTP/1.1 GET using `http.httpc` (`-o FILE`, `-f`, `--help`) | `cx ports/curl/tests/check-curl.cx --` |
 | `pkgs/regex` | Linear-time Pike VM regex engine (`O(M*N)`, captures, `RX_ICASE`, `RX_MULTILINE`) | `cx pkgs/regex/check-regex.cx --` |
 | `pkgs/ignore` | Reusable `.gitignore` loader and matcher (root/nested, `!` negation, `dir/`) | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | Bounded `stat` wrapper (`size`/`mtime`/`mode`/`kind`) and `max_depth`-pruning walker | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | Bounded JSON parser and emitter (depth/node caps, byte-offset errors, big numbers, `\uXXXX`) | `cx pkgs/json/check-json.cx --` |
 | `pkgs/testx` | Minimal assertion and test check helper (`testx.check`) | `cx tools/verify-index.cx --` |
+
+### curl port
+
+Run `cx ports/curl/curl.cx -- [-f] [-o FILE] http://HOST[:PORT]/PATH`.
+The response body is streamed byte-for-byte to stdout, or to `FILE` with `-o`
+(`-o -` selects stdout). Diagnostics go to stderr. Without `-f`, a 404 body is
+written normally. With `-f`, status 400 or higher stops before opening the
+output file. Other failures after output starts may leave a partial file.
+
+This is a subset, not a drop-in replacement: the URL must explicitly use HTTP.
+HTTPS, URL credentials, authentication and proxy options, and redirect-following
+options are rejected. Proxy environment variables are not used. A redirect
+response is written as-is; its Location is not requested.
+
+Exit codes: `0` success; `1` unsupported protocol or other unmapped HTTP client
+failure; `2` argument error; `3` malformed URL; `7` connection failure; `22`
+HTTP error with `-f`; `23` output failure; `28` timeout. Connection refusal and
+response-header timeout are covered offline. Connect and header limits are 5 s
+each; the body idle limit is 30 s, not a total transfer limit.
+
+The offline check uses a loopback fixture. To compare the shared behaviors with
+an installed curl, append `--oracle /path/to/curl` to the check command.
 
 ## Mirror & Scope Rules
 
