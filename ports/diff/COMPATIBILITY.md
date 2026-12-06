@@ -17,7 +17,7 @@
 | 摘要与相同报告 | `-q/--brief`，`-s/--report-identical-files`；同时指定、不同文件类型、路径和二进制措辞 | 未实现 | `brief-vs-stat-zero-kernel-lies`、`binary`、`new-file`；补两选项组合 |
 | 编辑脚本 | `-e/--ed`，`-f/--forward-ed`，`-n/--rcs`；正反序、插入位置、点行和无末尾 LF 的格式与退出码 | 未实现 | `no-newline-at-eof`；补三种脚本逐字节对拍，支持回放的格式再核结果 |
 | 并排与合并协议 | `-y/--side-by-side`，`-W/--width`，`--left-column`，`--suppress-common-lines`，`--sdiff-merge-assist`；折算显示列、宽度截断、公共行、类型标记 | 未实现 | 补宽字符、合并协议和 `sdiff` 对候选的调用对拍 |
-| 函数标题与输出变换 | `-p/--show-c-function`，`-F/--show-function-line`，`-t/--expand-tabs`，`-T/--initial-tab`，`--tabsize`，`--suppress-blank-empty`，`-l/--paginate` | 部分实现 | 制表符与空行前缀见 B15A/B15B；函数标题、正则及 `pr` 正常与失败路径不在本批 |
+| 函数标题与输出变换 | `-p/--show-c-function`，`-F/--show-function-line`，`-t/--expand-tabs`，`-T/--initial-tab`，`--tabsize`，`--suppress-blank-empty`，`-l/--paginate` | 部分实现 | 制表符与空行前缀见 B15A/B15B；C/POSIX 下的函数标题见 B16；`pr` 不在本批 |
 | 合并模板 | `-D/--ifdef`；`--line-format`、`--{old,new,unchanged}-line-format`、`--{old,new,unchanged,changed}-group-format`；`%<`、`%>`、`%=`、`%L`、`%l`、数值字段及进制/宽度/精度、条件和引号/八进制字节转义；格式选项冲突 | B09 支持普通文件对 `-D`；通用模板、宏名内 `%` 展开、双 `-` 的条件输出仍未实现 | `strip-trailing-cr` 含 `-D`；补模板语法、空组、无末尾 LF 与错误组合对拍 |
 | 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 未实现 | `ignore-matching-lines`、`invalid-re`、`strip-trailing-cr`；补多规则组合和多字节字符 |
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
@@ -155,3 +155,9 @@ ed 和 forward-ed 用逻辑 LF 比较不完整的末行，仍逐侧报告缺 LF 
 `-t/--expand-tabs` 展开 normal、context、unified、并排、脚本与条件合并的正文 TAB，不改变比较。`--tabsize=NUM` 默认 8，同时决定展开、并排布局和 `-E` 比较，不隐含 `-t`。`-T` 的前缀 TAB 不展开；并排下 `-T` 仍无作用。本批保证 C/POSIX 字节列，不新增非 C 字符宽度支持。
 
 本地限额不同于 GNU：制表宽度接受 1 到 4096；使用 `-t` 或显式 `--tabsize` 时，单次命令最多生成 8 MiB 空格，包括并排填充，不计输入原字节或 `-E` 比较。恰满允许；超限退出 2 并报告 `expanded-tab output budget exceeded`，保留此前输出，不部分写入超额的那一次空格请求。未使用这两个选项的并排行为不变。验收入口 `gnu-diff.cx -- B15B REF`。
+
+## 增量 B16：补丁块的函数标题
+
+`-p/--show-c-function` 增加默认 C 函数模式，且仅在未指定格式时改用上下文格式。`-F/--show-function-line=RE` 不改变默认格式。模式按选项顺序逐条校验，再用 BRE 的 `\|` 联合；`--help` 不处理它后面的选项，也不执行联合编译。每个补丁块使用旧文件中严格早于块首行的最近匹配，去前导空白后取最多 40 字节，再去尾空白。`-L` 只改文件标签，不改标题；标题不改变行匹配、正文或正常差异状态。
+
+匹配范围为 C/POSIX 字节 BRE 的现有库子集，不承诺非 C 的字符类、GNU 支持但库拒绝的合法模式或全部诊断措辞。Pike 的单命令预算按工作区字节数乘以记录长度加一，累计上限为 4294967296；反向引用每行最多预留 65536 个工作单位、512 个状态，整次命令累计预留不超过 8388608 工作单位。超过本地限制退出 2，不按未匹配处理。验收入口 `gnu-diff.cx -- B16 REF`，另跑原样 `function-line-vs-leading-space` 和 `label-vs-func`。
