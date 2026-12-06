@@ -49,6 +49,14 @@ Linear-time Pike VM regular expression engine for `.cx` (`#pragma cx use regex.r
 
 `rx_compile_bre` 仍拒绝反向引用；下文提供独立布尔入口。非 C locale 或 GNU grep 的多模式策略不在本包的 GNU 合同内；不作为切换 `diff -I` 或 `grep` 默认方言的依据。`cx pkgs/regex/check-regex.cx --` 跑离线检查；附绝对证据目录、固定 GNU diff 与 GNU grep 路径，可核两臂的匹配与拒绝，并保留原始输出。非零搜索起点用库的实际 `start` 参数验证；两个参考命令以固定前缀把断言约束到同一绝对位置。
 
+### C/POSIX 无引用大小写折叠
+
+`int rx_validate_bre_flags(RxBreSpan span, int flags, RxBreDiag *diag)` 和
+`long rx_compile_bre_flags(const char *pat, long patlen, int flags, void *prog, long progcap, char *err, long errcap)`
+接受 `0` 或 `RX_ICASE`，其它位返回 `RX_E_BADARG`。`0` 等价于原单模式入口，保留诊断和程序格式；`RX_ICASE` 仅按 C/POSIX 的 ASCII 字母等价关系工作。字面、字符类、命名类及单字节排序和等价元素的正成员先取大小写闭包，再整体取反。高位字节、NUL、词边缘、绝对位置以及输出区间都按原始字节解释，不预折叠输入。
+
+区间仅接受同一 ASCII 大写段、同一小写段或完全不含 ASCII 字母的连续字节段。跨段区间和合法反向引用返回 `RX_E_UNSUP`，不会发布程序；支持域内的非法语法仍报 `RX_E_SYNTAX`。GNU grep 3.7 的普通输出与 `-o` 对 `[A-z]`、`[B-d]` 等可能不同，`[Z-a]` 与 `[a-Z]` 的合法性也受折叠影响，首批不模拟这些歧义。程序头布局不变，复用 Pike 已有标志位、工作区和计费；不改引用后端、DIFF_JOIN 或端口。
+
 ## GNU diff 多模式语法诊断
 
 `rx_validate_bre(RxBreSpan, diag)` 检查一个显式长度的 C locale BRE 字节跨度。`rx_validate_bre_diff_join(spans, count, scratch, cap, diag)` 按次序逐条验证；首条错误停止。多条均有效时，将原字节用两个字节 `\|` 隔开再验证，不分割实际 LF、不改分组或编号。没有模式和一条空模式分别到达 `RX_BRE_NONE` 和 `RX_BRE_INDIVIDUAL`；单条不需要 `scratch`。多个模式时由调用方提供不与输入重叠的缓冲，最多 1024 条、联合长度最多 65536 字节；若空间足够，缓冲保留原样联合字节，不附 NUL 终止符。
