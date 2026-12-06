@@ -1,0 +1,365 @@
+#pragma cx use http.httpc
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use sysx.run
+#pragma cx use testx.check
+
+enum { RESTRICTED = 1, RETRY = 2, PIN_ONLY = 4, PIN_AND_CA = 8 };
+static const char reply_body[] = "identity body\n";
+
+static int tool(const char *cwd, char **argv, const char *tag) {
+    int rc = tk_run(argv, cwd, 2300);
+    if (!rc && !tk_truncated()) return 1;
+    fprintf(stderr, "%s: rc=%d %s\n", tag, rc, tk_err());
+    return tk_ok(0, tag);
+}
+
+static int prepare(const char *dir) {
+    char *root[] = {"openssl", "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-sha256", "-days", "7", "-subj", "/CN=Local CX Identity Root", "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign", "-keyout", "ca.key", "-out", "ca.pem", 0};
+    char *mint_key[] = {"openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "leaf.key", 0};
+    if (!tool(dir, root, "root") || !tool(dir, mint_key, "leaf-key")) return 0;
+    char *restricted[] = {"openssl", "req", "-new", "-x509", "-key", "ca.key", "-sha256", "-days", "7",
+        "-subj", "/CN=Local CX Identity Root", "-addext", "basicConstraints=critical,CA:TRUE", "-addext",
+        "keyUsage=critical,keyCertSign", "-addext", "nameConstraints=critical,permitted;DNS:.loop.test",
+        "-out", "restricted.pem", 0};
+    char *rootid[] = {"openssl", "x509", "-in", "restricted.pem", "-noout", "-subject", "-dates", "-sha256", "-fingerprint", 0};
+    if (!tool(dir, restricted, "restricted-anchor") || !tool(dir, rootid, "restricted-fingerprint")) return 0;
+    printf("FIXTURE restricted.pem permitted DNS:.loop.test\n%s", tk_out());
+    static const struct { char *pem, *cn, *san; } fixtures[] = {
+        {"dns.pem", "/CN=wrong.invalid", "DNS:LoCaLhOsT"},
+        {"wrong-dns.pem", "/CN=localhost", "DNS:wrong.invalid"},
+        {"cn.pem", "/CN=localhost", 0},
+        {"cn-uri.pem", "/CN=localhost", "URI:spiffe://identity.invalid/local"},
+        {"cn-ip.pem", "/CN=localhost", "IP:127.0.0.1"},
+        {"numeric-cn.pem", "/CN=127.0.0.1", 0},
+        {"numeric-cn-uri.pem", "/CN=127.0.0.1", "URI:spiffe://identity.invalid/local"},
+        {"numeric-dns.pem", "/CN=wrong.invalid", "DNS:127.0.0.1"},
+        {"wrong-ip.pem", "/CN=127.0.0.1", "IP:127.0.0.2"},
+        {"ip6.pem", "/CN=wrong.invalid", "IP:::1"},
+        {"critical-mixed.pem", "/CN=wrong.invalid", "critical,DNS:localhost,IP:127.0.0.1"},
+        {"unknown-critical.pem", "/CN=wrong.invalid", "DNS:localhost\n1.3.6.1.4.1.55555.1=critical,DER:05:00"},
+        {"wild.pem", "/CN=wrong.invalid", "DNS:*.loop.test"},
+        {"partial.pem", "/CN=wrong.invalid", "DNS:w*.loop.test"},
+        {"dot.pem", "/CN=wrong.invalid", "DNS:localhost."},
+        {"critical-ip4.pem", "/CN=localhost", "critical,IP:127.0.0.1"},
+        {"critical-ip6.pem", "/CN=wrong.invalid", "critical,IP:::1"},
+    };
+    for (int i = 0; i < sizeof fixtures / sizeof fixtures[0]; i++) {
+        char config[1024], serial[32];
+        if (cx_fmt(config, sizeof config, "[leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
+                   "extendedKeyUsage=serverAuth\n%s%s\n", fixtures[i].san ? "subjectAltName=" : "",
+                    fixtures[i].san ? fixtures[i].san : "") || cx_fmt(serial, sizeof serial, "%d", 1000 + i) ||
+                    tk_write(dir, "extensions.cnf", config)) return tk_ok(0, "configure-leaf");
+        char *req[] = {"openssl", "req", "-new", "-key", "leaf.key", "-subj", fixtures[i].cn, "-out", "leaf.csr", 0};
+        char *sign[] = {"openssl", "x509", "-req", "-sha256", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+            "-days", "3", "-set_serial", serial, "-extfile", "extensions.cnf", "-extensions", "leaf", "-out", fixtures[i].pem, 0};
+        char *id[] = {"openssl", "x509", "-in", fixtures[i].pem, "-noout", "-subject", "-dates", "-sha256", "-fingerprint", 0};
+        if (!tool(dir, req, "csr") || !tool(dir, sign, "sign") || !tool(dir, id, "fixture-identity")) return 0;
+        printf("FIXTURE %s SAN=%s\n%s", fixtures[i].pem, fixtures[i].san ? fixtures[i].san : "(absent)", tk_out());
+    }
+    return 1;
+}
+
+typedef struct {
+    char *ref;
+    char url[256], resolve[256], ca[4096];
+    const char *ip, *override;
+    int literal;
+    const char *pin;
+    int pin_only;
+} Client;
+
+typedef struct { int heads, blocks, status; long bytes; } Capture;
+
+static int on_head(int status, const char *data, long len, void *arg) {
+    Capture *c = arg;
+    c->heads++;
+    c->status = status;
+    return 0;
+}
+
+static int on_block(int status, const char *data, long len, void *arg) {
+    Capture *c = arg;
+    c->blocks++;
+    return 0;
+}
+
+static int on_body(const char *data, long len, void *arg) {
+    Capture *c = arg;
+    if (len > sizeof reply_body - 1 - c->bytes || memcmp(data, reply_body + c->bytes, len)) return 1;
+    c->bytes += len;
+    return 0;
+}
+
+static int client(void *arg) {
+    Client *f = arg;
+    char line[1600];
+    int rc, body_ok = 0, empty = 0;
+    const char *err;
+    Capture cap = {0};
+    char error[400] = {0};
+    px_result r = {0};
+    if (f->ref) {
+        char *args[23] = {f->ref, "-q", "--noproxy", "*", "--max-time", "3", "--tlsv1.3", "--tls-max", "1.3",
+            "--cacert", f->ca, "-svS"};
+        int n = 12;
+        if (!f->literal) { args[n++] = "--resolve"; args[n++] = f->resolve; }
+        if (f->override) { args[n++] = "-H"; args[n++] = (char *)f->override; }
+        args[n++] = f->url; args[n] = 0;
+        px_opts o;
+        px_opts_init(&o); o.argv = args; o.deadline_ms = 3300;
+        int prc = px_run(&o, &r);
+        rc = prc < 0 ? prc : r.code;
+        body_ok = !r.truncated && r.outn == sizeof reply_body - 1 && !memcmp(r.out, reply_body, sizeof reply_body - 1);
+        empty = r.outn == 0;
+        err = r.err ? r.err : "";
+    } else {
+        HcReq req = {0};
+        HcStreamOptions stream = {0};
+        const char *hdrs[] = {f->override}, *pins[] = {f->pin};
+        req.url = f->url; req.ca_pem_path = f->pin_only ? 0 : f->ca; req.resolved_ip = f->ip;
+        if (f->pin) { req.tls_pins = pins; req.npins = 1; }
+        stream.on_head = on_block;
+        req.conn_ms = req.hdr_ms = req.idle_ms = 1500;
+        if (f->override) { req.hdrs = hdrs; req.nhdrs = 1; }
+        rc = hc_stream_ex(&req, &stream, on_head, on_body, &cap, error, sizeof error);
+        body_ok = cap.status == 200 && cap.heads == 1 && cap.blocks == 1 && cap.bytes == sizeof reply_body - 1;
+        empty = !cap.heads && !cap.blocks && !cap.bytes;
+        err = error;
+    }
+    const char *identity = strstr(err, "subjectAltName:");
+    if (!identity) identity = strstr(err, "common name:");
+    if (!identity) identity = strstr(err, "SSL:");
+    if (!identity) identity = *error ? error : strstr(err, "curl: (");
+    if (!identity) identity = "-";
+    const char *end = strchr(identity, '\n');
+    int n = end ? (int)(end - identity) : (int)strlen(identity);
+    const char *final = strstr(err, "curl: (");
+    const char *nl = final ? strchr(final, '\n') : 0;
+    if (!cx_fmt(line, sizeof line, "rc=%d body_ok=%d empty=%d heads=%d blocks=%d body=%ld detail=%.*s final=%.*s",
+        rc, body_ok, empty, cap.heads, cap.blocks, cap.bytes,
+        n, identity, final ? (nl ? (int)(nl - final) : (int)strlen(final)) : 1, final ? final : "-"))
+        sy_write_all(1, line, strlen(line));
+    px_result_free(&r);
+    return 0;
+}
+
+static int nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static int wire_sni(const char *hello, char name[256]) {
+    const char *next = strstr(hello + 11, "Received Record");
+    const char *ext = strstr(hello, "extension_type=server_name(0)");
+    if (!ext || (next && ext > next)) { memcpy(name, "(absent)", 9); return 1; }
+    unsigned char bytes[260];
+    int n = 0;
+    const char *p = strchr(ext, '\n');
+    for (int row = 0; p && row < 18; row++) {
+        const char *end = strchr(++p, '\n');
+        const char *hex = strstr(p, " - ");
+        if (!end || !hex || hex >= end) break;
+        for (p = hex + 3; p + 1 < end && n < sizeof bytes; p += 3) {
+            int a = nibble(p[0]), b = nibble(p[1]);
+            if (a < 0 || b < 0) break;
+            bytes[n++] = (unsigned char)(a * 16 + b);
+        }
+        p = end;
+    }
+    if (n < 5 || bytes[2] || n - 5 != 256 * bytes[3] + bytes[4] || n - 5 > 255) return 0;
+    memcpy(name, bytes + 5, n - 5); name[n - 5] = 0;
+    return 1;
+}
+
+static int reap(int pid) {
+    int exited = 0, code = -1;
+    for (int r = 0; r < 2; r++) {
+        if (r) sy_signal(pid, 9);
+        for (int i = 0; i < 100; i++) {
+            if (sy_wait_status(pid, 1, &exited, &code, 0) == pid) return exited && code == 0 && !r;
+            sy_sleep_ms(10);
+        }
+    }
+    return 0;
+}
+
+static void probe(const char *dir, char *ref, const char *id, char *pem, const char *host,
+                  const char *ip, int literal, const char *host_override, int expected, int flags) {
+    Client f = {0};
+    f.ref = ref; f.ip = !literal || host_override ? ip : 0;
+    f.literal = literal; f.override = host_override;
+    char pin[65];
+    if (flags & (PIN_ONLY | PIN_AND_CA)) {
+        char *digest[] = {"openssl", "x509", "-in", pem, "-noout", "-sha256", "-fingerprint", 0};
+        if (!tool(dir, digest, "pin-fixture")) return;
+        const char *p = strchr(tk_out(), '=');
+        int n = 0;
+        if (p) while (*++p && *p != '\n' && n < 64) if (*p != ':') pin[n++] = *p;
+        if (!tk_ok(n == 64, "pin-size")) return;
+        pin[n] = 0;
+        f.pin = pin;
+        f.pin_only = !!(flags & PIN_ONLY);
+    }
+    char bind[128], trace[4096];
+    int fd = sy_tcp_listen(0, 1), port = fd < 0 ? -1 : sy_tcp_port(fd);
+    if (fd >= 0) sy_close(fd);
+    if (!tk_ok(port > 0 && !cx_fmt(bind, sizeof bind, strchr(ip, ':') ? "[%s]:%d" : "%s:%d", ip, port) &&
+        !cx_fmt(f.url, sizeof f.url, "https://%s:%d/reply", host, port) &&
+        !cx_fmt(f.resolve, sizeof f.resolve, "%s:%d:%s", host, port, ip) &&
+        !cx_path_join(trace, sizeof trace, dir, "sni.trace") && !cx_path_join(f.ca, sizeof f.ca, dir,
+             flags & RESTRICTED ? "restricted.pem" : "ca.pem"), "paths")) return;
+    char *srv[] = {"openssl", "s_server", "-quiet", "-ign_eof", "-trace", "-msgfile", trace,
+        "-naccept", "2", "-accept", bind, "-tls1_3", "-groups", flags & RETRY ? "P-256" : "X25519",
+        "-cert", pem, "-key", "leaf.key", 0};
+    sy_spawn_t sp;
+    sy_child_t server;
+    sy_spawn_init(&sp);
+    sp.argv = srv; sp.cwd = dir; sp.in_fd = sp.out_fd = SY_STDIO_PIPE; sp.err_fd = SY_STDIO_NULL;
+    if (!tk_ok(!sy_proc_spawn(&sp, &server), "server-start")) return;
+    sy_addr_t addr;
+    int ready = 0;
+    if (!sy_addr_parse(&addr, ip, port)) for (int i = 0; i < 75 && !ready; i++) {
+        fd = sy_tcp_connect_to(&addr, 20);
+        if (fd >= 0) { sy_close(fd); ready = 1; }
+        else sy_sleep_ms(12);
+    }
+    int pipes[2], pid = ready ? sy_fork_session(client, &f, pipes) : -1;
+    char request[4096] = {0}, result[1600] = {0}, name[256] = "(not-observed)";
+    long n = 0;
+    if (pid > 0) {
+        long until = sy_now_ms() + 3700;
+        while (n < sizeof request - 1 && sy_now_ms() < until && !strstr(request, "\r\n\r\n")) {
+            if (sy_readable(server.out_fd, 80) <= 0) continue;
+            long got = sy_read(server.out_fd, request + n, sizeof request - 1 - n);
+            if (got <= 0) break;
+            n += got; request[n] = 0;
+        }
+        if (strstr(request, "\r\n\r\n")) {
+            const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nidentity body\n";
+            sy_write_all(server.in_fd, reply, sizeof reply - 1);
+        }
+        if (sy_readable(pipes[0], 1100) > 0) {
+            long got = sy_read(pipes[0], result, sizeof result - 1);
+            if (got > 0) result[got] = 0;
+        }
+        sy_close(pipes[0]); sy_close(pipes[1]);
+        tk_ok(reap(pid), "client-exited");
+    }
+    sy_close(server.in_fd); sy_close(server.out_fd);
+    tk_ok(reap(server.pid), "server-exited");
+    size_t len;
+    char *raw = cx_read(trace, &len);
+    char expected_sni[256], retry_sni[256] = "(no retry)";
+    if (literal) memcpy(expected_sni, "(absent)", 9);
+    else {
+        int n = (int)strlen(host);
+        if (ref && host[n - 1] == '.') n--;
+        for (int i = 0; i < n; i++) expected_sni[i] = host[i] >= 'A' && host[i] <= 'Z' ? host[i] + 32 : host[i];
+        expected_sni[n] = 0;
+    }
+    const char *first = raw ? strstr(raw, "    ClientHello,") : 0;
+    const char *second = first ? strstr(first + 1, "    ClientHello,") : 0;
+    int got_sni = first && wire_sni(first, name) && !strcmp(name, expected_sni);
+    if (second && tk_ok((flags & RETRY) && !strstr(second + 1, "    ClientHello,"), "exactly-two-hellos"))
+        got_sni = got_sni && wire_sni(second, retry_sni) && !strcmp(retry_sni, expected_sni);
+    else if (flags & RETRY) got_sni = 0;
+    else if (second) got_sni = 0;
+    free(raw);
+    char *seen_host = strstr(request, "\r\nHost: ");
+    if (seen_host) {
+        seen_host += 8;
+        char *e = strchr(seen_host, '\r');
+        if (e) *e = 0;
+    }
+    printf("IDENTITY client=%s case=%s url=%s connect=%s HTTP_Host=%s SNI=%s SNI_RETRY=%s %s\n",
+        ref ? "curl" : "cx", id, f.url, ip, seen_host ? seen_host : "(absent)", name, retry_sni, result);
+    char prefix[48];
+    int formatted = !cx_fmt(prefix, sizeof prefix, "rc=%d body_ok=%d empty=%d ", expected, !expected, !!expected);
+    char expected_host[300];
+    const char *authority = ref && literal == 6 ? "[::1]" : !ref && !strcmp(host, "LOCALHOST") ? "localhost" : host;
+    int host_ok = host_override ? seen_host && !strcmp(seen_host, host_override + 6) :
+        seen_host && !cx_fmt(expected_host, sizeof expected_host, "%s:%d", authority, port) &&
+        !strcmp(seen_host, expected_host);
+    tk_ok(ready && pid > 0 && got_sni && formatted && !strncmp(result, prefix, strlen(prefix)) &&
+          (expected ? request[0] == 0 : host_ok), id);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 2) return 2;
+    char dir[4096];
+    tk_begin("https-identity.");
+    printf("FIXTURE_CLOCK epoch=%ld\n", sy_wall_s());
+    if (!tk_ok(!tk_scratch("cx-identity", dir, sizeof dir), "scratch") || !prepare(dir))
+        return tk_end("CHECK_HTTPS_IDENTITY", 0);
+    static const struct { const char *name; char *pem; const char *host, *override; int literal; } cases[] = {
+        {"dns-san", "dns.pem", "localhost", 0, 0},
+        {"dns-san-overrides-cn", "wrong-dns.pem", "localhost", 0, 0},
+        {"cn-no-san", "cn.pem", "localhost", 0, 0},
+        {"cn-with-uri-san", "cn-uri.pem", "localhost", 0, 0},
+        {"dns-cn-with-ip-san", "cn-ip.pem", "localhost", 0, 0},
+        {"ip4-san", "cn-ip.pem", "127.0.0.1", 0, 4},
+        {"ip4-san-mismatch", "wrong-ip.pem", "127.0.0.1", 0, 4},
+        {"ip4-only-cn", "numeric-cn.pem", "127.0.0.1", 0, 4},
+        {"ip4-cn-with-uri-san", "numeric-cn-uri.pem", "127.0.0.1", 0, 4},
+        {"ip4-numeric-dns-san", "numeric-dns.pem", "127.0.0.1", 0, 4},
+        {"ip6-san", "ip6.pem", "[::1]", 0, 6},
+        {"ip6-equivalent-spelling", "ip6.pem", "[0:0:0:0:0:0:0:1]", 0, 6},
+        {"critical-mixed-dns", "critical-mixed.pem", "localhost", 0, 0},
+        {"critical-mixed-ip", "critical-mixed.pem", "127.0.0.1", 0, 4},
+        {"unknown-critical", "unknown-critical.pem", "localhost", 0, 0},
+        {"wildcard-one-label", "wild.pem", "one.loop.test", 0, 0},
+        {"wildcard-depth", "wild.pem", "a.one.loop.test", 0, 0},
+        {"wildcard-apex", "wild.pem", "loop.test", 0, 0},
+        {"wildcard-partial", "partial.pem", "www.loop.test", 0, 0},
+        {"case-insensitive", "dns.pem", "LOCALHOST", 0, 0},
+        {"url-trailing-dot", "dns.pem", "localhost.", 0, 0},
+        {"certificate-trailing-dot", "dot.pem", "localhost", 0, 0},
+        {"http-host-override", "dns.pem", "localhost", "Host: alternate.invalid", 0},
+        {"http-host-does-not-authorize", "dns.pem", "bad.loop.test", "Host: localhost", 0},
+        {"name-constraints-permitted", "wild.pem", "one.loop.test", 0, 0},
+        {"name-constraints-violated", "dns.pem", "localhost", 0, 0},
+    };
+    const int expected[][2] = {
+        {0,0},{60,HC_ETLS_HOST},{0,0},{0,HC_ETLS_HOST},{60,HC_ETLS_HOST},{0,0},
+        {60,HC_ETLS_HOST},{0,HC_ETLS_HOST},{0,HC_ETLS_HOST},{60,HC_ETLS_HOST},
+        {0,0},{0,0},{0,HC_ETLS_UNSUPPORTED},{0,HC_ETLS_UNSUPPORTED},{60,HC_ETLS_UNSUPPORTED},
+        {0,0},{60,HC_ETLS_HOST},{60,HC_ETLS_HOST},{60,HC_ETLS_HOST},{0,0},
+        {0,HC_ETLS_HOST},{0,HC_ETLS_HOST},{0,0},{60,HC_ETLS_HOST},{0,HC_ETLS_UNSUPPORTED},{60,HC_ETLS_UNSUPPORTED},
+    };
+    for (int i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char *ip = cases[i].literal == 6 ? "::1" : "127.0.0.1";
+        if (argc == 2) probe(dir, argv[1], cases[i].name, cases[i].pem, cases[i].host, ip,
+                             cases[i].literal, cases[i].override, expected[i][0], i >= 24 ? RESTRICTED : 0);
+        probe(dir, 0, cases[i].name, cases[i].pem, cases[i].host, ip, cases[i].literal, cases[i].override,
+              expected[i][1], i >= 24 ? RESTRICTED : 0);
+    }
+    if (argc == 2) {
+        probe(dir, argv[1], "critical-ip4-only-san", "critical-ip4.pem", "127.0.0.1", "127.0.0.1", 4, 0, 0, 0);
+        probe(dir, argv[1], "critical-ip6-only-san", "critical-ip6.pem", "[::1]", "::1", 6, 0, 0, 0);
+    }
+    probe(dir, 0, "critical-ip4-only-san", "critical-ip4.pem", "127.0.0.1", "127.0.0.1", 4,
+          0, HC_ETLS_UNSUPPORTED, 0);
+    probe(dir, 0, "critical-ip6-only-san", "critical-ip6.pem", "[::1]", "::1", 6,
+          0, HC_ETLS_UNSUPPORTED, 0);
+    probe(dir, 0, "ip4-retry", "cn-ip.pem", "127.0.0.1", "127.0.0.1", 4, 0, HC_OK, RETRY);
+    probe(dir, 0, "ip6-retry", "ip6.pem", "[::1]", "::1", 6, 0, HC_OK, RETRY);
+    probe(dir, 0, "dns-retry", "dns.pem", "localhost", "127.0.0.1", 0, 0, HC_OK, RETRY);
+    probe(dir, 0, "wrong-family", "ip6.pem", "127.0.0.1", "127.0.0.1", 4, 0, HC_ETLS_HOST, 0);
+    probe(dir, 0, "ip-override-success", "wrong-ip.pem", "127.0.0.2", "127.0.0.1", 4,
+          "Host: alternate.invalid", HC_OK, 0);
+    probe(dir, 0, "ip-override-cannot-authorize", "cn-ip.pem", "127.0.0.2", "127.0.0.1", 4,
+          "Host: 127.0.0.1", HC_ETLS_HOST, 0);
+    probe(dir, 0, "ip-pin-only", "cn-ip.pem", "127.0.0.1", "127.0.0.1", 4, 0, HC_OK, PIN_ONLY);
+    probe(dir, 0, "ip-pin-and-ca", "cn-ip.pem", "127.0.0.1", "127.0.0.1", 4, 0, HC_OK, PIN_AND_CA);
+    probe(dir, 0, "pin-only-no-dns-fallback", "numeric-dns.pem", "127.0.0.1", "127.0.0.1", 4,
+          0, HC_ETLS_HOST, PIN_ONLY);
+    probe(dir, 0, "pin-and-ca-no-cn-fallback", "numeric-cn.pem", "127.0.0.1", "127.0.0.1", 4,
+          0, HC_ETLS_HOST, PIN_AND_CA);
+    return tk_end("CHECK_HTTPS_IDENTITY", 0);
+}

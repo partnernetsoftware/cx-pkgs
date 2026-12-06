@@ -27,8 +27,16 @@
 
 固定参考对照的 17 条路径中，两项有明确预期差异：显式信任的同 DER 叶附带超限的未采用链，CX 仍按叶早停，固定参考退出 60；同名同公钥的两个锚按 `0,1` 排列时，CX 继续选合格锚，固定参考退出 60，反序双方均接受。固定参考的超限拒绝还核对 OpenSSL 错误 25。CX 的每条拒绝检查对端无 HTTP 应用数据、本地无两类头回调及正文。
 
+## DNS 与 IP 身份合同
+
+从包仓根运行 `timeout -k 2s 75s cx pkgs/http/fixtures/replay-https-identity.cx --`，可追加固定 TLS 参考绝对路径。夹具在 IPv4 和 IPv6 回环用临时签发证书核对解密后的 HTTP Host、ClientHello 的 SNI 和验证结果；强制 P-256 触发 HRR 并核对两次 ClientHello。成功核对响应正文，拒绝核对对端无 HTTP 字节且头及正文回调均未触发。
+
+URL 决定验证身份，拨号覆盖和 HTTP Host 不参与。IP 仅匹配证书同族的二进制 `iPAddress` SAN，不接受 CN 或数字 `dNSName`，初始和重试的 ClientHello 都省略整个 SNI 扩展。固定 curl 8.23.0/OpenSSL 3.0.22 仍接受仅数字 CN 的证书，CX 故意拒绝。DNS 的 SNI、大小写、尾点及既有 CN 规则不变。
+
+关键 SAN 能力门仍只支持 DNS 名。非关键 IP-only SAN 可以用于身份匹配；含 IP 的关键 SAN 不支持，不论是 IP-only 还是 DNS+IP。回环正反例对同一个 IPv4 或 IPv6 地址验证：非关键 IP-only 通过，关键 IP-only 返回 `HC_ETLS_UNSUPPORTED`，无 HTTP 请求或回调；固定参考两种都接受。未知关键扩展与关键名称约束保持失败关闭。
+
 ## HTTPS 端口启用前独立风险
 
 (1) 尚未实现名称约束、证书策略、DN 归一化或通用路径构建；按对端提供的顺序和本地锚检查，不宣称完成 RFC 路径验证。
 
-(2) 未实现吊销检查（CRL/OCSP），支持的证书签名算法有限；DNS 名验证不等于 IP SAN 验证，系统信任及平台配置也未验证。端口 `--cacert` 仍暂停。
+(2) 未实现吊销检查（CRL/OCSP），支持的证书签名算法有限；系统信任及平台配置未验证。端口 `--cacert` 仍暂停。
