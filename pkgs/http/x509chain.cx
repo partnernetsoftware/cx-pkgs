@@ -48,6 +48,17 @@ typedef struct {
     int cap;
 } HcTrustStore;
 
+/* Every recognized certificate block, including repeats, can add one anchor. */
+enum {
+    HC_CA_MAX_BYTES = 1024 * 1024,
+    HC_CA_MAX_BLOCKS = 256,
+    HC_CA_MAX_BASE64 = ((HC_MAX_CERT_DER + 2) / 3) * 4
+};
+
+/* The opaque handle owns an HcTrustStore. Only the HTTP/TLS bridge may
+   cast it back for a read-only borrow; no mutator or store view is exported. */
+typedef struct HcTrustSnapshot HcTrustSnapshot;
+
 void hc_trust_init(HcTrustStore *ts) {
     if (!ts) return;
     memset(ts, 0, sizeof *ts);
@@ -185,6 +196,132 @@ int hc_trust_load_file(HcTrustStore *ts, const char *path) {
         mm_free(buf);
         return r;
     }
+}
+
+static int hcx_read_ca(int fd, long size, char **out, long *len) {
+    long cap = size > 4096 ? size : 4096;
+    long used = 0;
+    char *buf = (char *)mm_alloc(cap);
+    int rc = HC_OK;
+    if (!buf) return HC_ENOMEM;
+    for (;;) {
+        if (used == cap) {
+            char c;
+            long n = sy_read(fd, &c, 1);
+            if (n <= 0) { if (n < 0) rc = HC_EIO; break; }
+            if (cap == HC_CA_MAX_BYTES) { rc = HC_ECA_LIMIT; break; }
+            long next = cap > HC_CA_MAX_BYTES / 2 ? HC_CA_MAX_BYTES : cap * 2;
+            char *more = (char *)mm_grow(buf, next);
+            if (!more) { rc = HC_ENOMEM; break; }
+            buf = more;
+            cap = next;
+            buf[used++] = c;
+        }
+        long n = sy_read(fd, buf + used, cap - used);
+        if (n <= 0) { if (n < 0) rc = HC_EIO; break; }
+        used += n;
+    }
+    if (rc) { mm_free(buf); return rc; }
+    *out = buf;
+    *len = used;
+    return HC_OK;
+}
+
+/* A certificate boundary must occupy its own line. Detect damaged tails
+   without mistaking a different PEM label for CERTIFICATE. */
+static int hcx_cert_marker(const char *p, long n, const char *prefix, long k) {
+    long dashes = 0;
+    while (dashes < n && p[dashes] == '-') dashes++;
+    if (!dashes || n - dashes < k || memcmp(p + dashes, prefix, (size_t)k)) return 0;
+    long label_end = dashes + k;
+    if (n == label_end || p[label_end] == '-')
+        return dashes == 5 && n - label_end == 5 && !memcmp(p + label_end, "-----", 5) ? 1 : -1;
+    return 0;
+}
+
+static int hcx_parse_ca(HcTrustStore *roots, const char *pem, long len) {
+    const char begin[] = "BEGIN CERTIFICATE";
+    const char end[] = "END CERTIFICATE";
+    unsigned char der[HC_MAX_CERT_DER];
+    char b64[HC_CA_MAX_BASE64];
+    int active = 0, blocks = 0, used = 0;
+    long p = 0;
+    while (p < len) {
+        long start = p;
+        while (p < len && pem[p] != '\n') p++;
+        long n = p - start;
+        if (p < len) p++;
+        const char *line = pem + start;
+        if (n && line[n - 1] == '\r') n--;
+        while (n && (*line == ' ' || *line == '\t')) { line++; n--; }
+        while (n && (line[n - 1] == ' ' || line[n - 1] == '\t')) n--;
+        int b = hcx_cert_marker(line, n, begin, sizeof begin - 1);
+        int e = hcx_cert_marker(line, n, end, sizeof end - 1);
+        if (b < 0 || e < 0 || (b && active) || (e && !active)) return HC_ECA_PEM;
+        if (b) {
+            if (blocks == HC_CA_MAX_BLOCKS) return HC_ECA_LIMIT;
+            blocks++;
+            active = 1;
+            used = 0;
+        } else if (e) {
+            if (!used || used % 4) return HC_ECA_PEM;
+            int pad = (b64[used - 1] == '=') + (b64[used - 2] == '=');
+            if (used / 4 * 3 - pad > HC_MAX_CERT_DER) return HC_ECA_LIMIT;
+            int nder = cs_b64_decode(b64, used, der, sizeof der);
+            if (nder <= 0) return HC_ECA_PEM;
+            int prev = roots->count;
+            int rc = hcx_append_root(roots, der, nder);
+            if (rc) return rc;
+            if (roots->count != prev + 1) return HC_ECA_PEM;
+            active = 0;
+        } else if (active) {
+            for (long i = 0; i < n; i++) {
+                if (line[i] == ' ' || line[i] == '\t') continue;
+                if (used == HC_CA_MAX_BASE64) return HC_ECA_LIMIT;
+                b64[used++] = line[i];
+            }
+        }
+    }
+    return !active && blocks ? HC_OK : HC_ECA_PEM;
+}
+
+/* The caller owns the published snapshot. The output must be empty, and
+   remains empty on failure. Symlinks are resolved only by the single open;
+   concurrent writes to a regular file are not an atomic file snapshot. */
+int hc_trust_snapshot_load(const char *path, HcTrustSnapshot **out) {
+    if (!path || !path[0] || !out || *out) return HC_EINVAL;
+    int fd = sy_open_read_nonblocking(path);
+    if (fd < 0) return HC_EIO;
+    sy_stat_t st;
+    char *pem = NULL;
+    long len = 0;
+    int rc;
+    if (sy_fstat(fd, &st) || st.kind != 'f' || st.size < 0) rc = HC_EIO;
+    else if (st.size > HC_CA_MAX_BYTES) rc = HC_ECA_LIMIT;
+    else rc = hcx_read_ca(fd, st.size, &pem, &len);
+    sy_close(fd);
+    if (rc) return rc;
+
+    HcTrustStore roots = {0};
+    rc = hcx_parse_ca(&roots, pem, len);
+    mm_free(pem);
+    if (!rc) {
+        HcTrustStore *snapshot = (HcTrustStore *)mm_alloc(sizeof(HcTrustStore));
+        if (snapshot) {
+            *snapshot = roots;
+            *out = (HcTrustSnapshot *)snapshot;
+            return HC_OK;
+        }
+        rc = HC_ENOMEM;
+    }
+    hc_trust_free(&roots);
+    return rc;
+}
+
+void hc_trust_snapshot_free(HcTrustSnapshot *snapshot) {
+    if (!snapshot) return;
+    hc_trust_free((HcTrustStore *)snapshot);
+    mm_free(snapshot);
 }
 
 static int hcx_bytes_eq(const unsigned char *a, long al, const unsigned char *b, long bl) {

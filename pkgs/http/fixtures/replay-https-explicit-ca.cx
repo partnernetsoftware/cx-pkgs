@@ -1,0 +1,228 @@
+#pragma cx use http.httpc
+#pragma cx use http.httperr
+#pragma cx use http.x509chain
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use testx.check
+
+/* Run from the package root with a local OpenSSL supporting TLS 1.3. */
+static const char body[] = "CA snapshot\n";
+static const char b64_bad[] = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
+static const char der_bad[] = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+static const char short_end[] = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE----\n";
+static const char unclosed[] = "-----BEGIN CERTIFICATE-----\nAQID\n";
+static const char orphan[] = "-----END CERTIFICATE-----\n";
+
+typedef struct { int heads, blocks, status; long n; char body[64]; } Capture;
+
+static int head(int status, const char *raw, long n, void *arg) {
+    Capture *c = arg;
+    c->status = status;
+    c->heads++;
+    return 0;
+}
+static int block(int status, const char *raw, long n, void *arg) {
+    ((Capture *)arg)->blocks++;
+    return 0;
+}
+static int data(const char *buf, long n, void *arg) {
+    Capture *c = arg;
+    if (n <= sizeof c->body - c->n) memcpy(c->body + c->n, buf, n);
+    c->n += n;
+    return 0;
+}
+
+static int command(const char *dir, char **argv) {
+    int rc = tk_run(argv, dir, 3000);
+    if (rc || tk_truncated()) fprintf(stderr, "%s %s (%d): %s\n", argv[0], argv[1], rc, tk_err());
+    return !rc && !tk_truncated();
+}
+
+static int materials(const char *dir) {
+    char *key[] = {"openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "ca.key", 0};
+    char *ca[] = {"openssl", "req", "-new", "-x509", "-key", "ca.key", "-subj", "/CN=Explicit CA Test",
+        "-days", "3", "-out", "ca.pem", "-addext", "basicConstraints=critical,CA:TRUE", 0};
+    char *leafkey[] = {"openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "leaf.key", 0};
+    char *req[] = {"openssl", "req", "-new", "-key", "leaf.key", "-subj", "/CN=first.test", "-out", "leaf.req", 0};
+    char *leaf[] = {"openssl", "x509", "-req", "-in", "leaf.req", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "17",
+        "-days", "2", "-out", "leaf.pem", "-extfile", "leaf.cnf", "-extensions", "leaf", 0};
+    char *id[] = {"openssl", "x509", "-in", "ca.pem", "-noout", "-dates", "-sha256", "-fingerprint", 0};
+    return !tk_write(dir, "leaf.cnf", "[leaf]\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:first.test,DNS:next.test\n") &&
+           !tk_write(dir, "reply", "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nCA snapshot\n") &&
+           command(dir, key) && command(dir, ca) && command(dir, leafkey) && command(dir, req) && command(dir, leaf) && command(dir, id);
+}
+
+static int signed_size(const char *dir, int padding) {
+    char ext[17000];
+    int prefix = snprintf(ext, sizeof ext, "1.2.3.4=DER:");
+    memset(ext + prefix, '0', padding * 2);
+    ext[prefix + padding * 2] = 0;
+    char *sign[] = {"openssl", "req", "-new", "-x509", "-key", "ra.key", "-subj", "/CN=Size Boundary", "-set_serial", "77",
+        "-days", "1", "-out", "large.pem", "-addext", ext, 0};
+    char *der[] = {"openssl", "x509", "-in", "large.pem", "-outform", "DER", "-out", "large.der", 0};
+    char path[4096]; sy_stat_t st;
+    if (!command(dir, sign) || !command(dir, der) || cx_path_join(path, sizeof path, dir, "large.der") || sy_stat(path, &st)) return -1;
+    return st.size;
+}
+
+static void der_limits(const char *dir) {
+    char *rsa[] = {"openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "ra.key", 0};
+    char path[4096];
+    if (!tk_ok(command(dir, rsa) && !cx_path_join(path, sizeof path, dir, "large.pem"), "der-key")) return;
+    int n = signed_size(dir, 7100), pad = 7100 + (HC_MAX_CERT_DER - n);
+    if (!tk_ok(n > 0 && pad > 0 && pad < 8200, "der-calibrate")) return;
+    for (int i = 0; i < 2; i++) {
+        int bytes = signed_size(dir, pad + i);
+        HcTrustSnapshot *snapshot = NULL;
+        int rc = bytes > 0 ? hc_trust_snapshot_load(path, &snapshot) : HC_EIO;
+        printf("CA_DER bytes=%d rc=%d\n", bytes, rc);
+        tk_ok(bytes == HC_MAX_CERT_DER + i && rc == (i ? HC_ECA_LIMIT : HC_OK) && (!!snapshot == !i),
+              i ? "der-plus-one" : "der-exact");
+        hc_trust_snapshot_free(snapshot);
+    }
+}
+
+static int app_records(const char *p) {
+    int received = 0, n = 0;
+    for (; p && *p; ) {
+        if (!strncmp(p, "Received Record", 15)) received = 1;
+        if (!strncmp(p, "Sent Record", 11)) received = 0;
+        if (received && !strncmp(p, "  Inner Content Type = ApplicationData", 38)) n++;
+        const char *end = strchr(p, '\n');
+        p = end ? end + 1 : 0;
+    }
+    return n;
+}
+
+static void fetch(const char *dir, const char *name, const char *host, const HcTrustSnapshot *snapshot,
+                  const char *path, int want) {
+    char trace[4096], bind[96], url[200], err[160] = {0};
+    int fd = sy_tcp_listen(0, 1), port = fd < 0 ? -1 : sy_tcp_port(fd);
+    if (fd >= 0) sy_close(fd);
+    if (!tk_ok(port > 0 && !cx_fmt(bind, sizeof bind, "127.0.0.1:%d", port) &&
+        !cx_fmt(url, sizeof url, "https://%s:%d/reply", host, port) &&
+        !cx_path_join(trace, sizeof trace, dir, "peer.trace"), "tls-paths")) return;
+    char *argv[] = {"openssl", "s_server", "-HTTP", "-quiet", "-trace", "-naccept", "2", "-accept", bind,
+        "-tls1_3", "-groups", "X25519", "-cert", "leaf.pem", "-key", "leaf.key", 0};
+    sy_child_t child;
+    sy_spawn_t sp;
+    sy_spawn_init(&sp);
+    sp.argv = argv; sp.cwd = dir; sp.in_fd = SY_STDIO_NULL;
+    sp.out_fd = sy_open(trace, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    sp.flags |= SY_SPAWN_ERR_TO_OUT;
+    int started = sp.out_fd >= 0 && !sy_proc_spawn(&sp, &child);
+    if (sp.out_fd >= 0) sy_close(sp.out_fd);
+    if (!tk_ok(started, "tls-server-start")) return;
+    HcReq req = {0}; HcStreamOptions opts = {0}; Capture c = {0};
+    req.url = url; req.resolved_ip = "127.0.0.1"; req.ca_pem_path = path;
+    req.conn_ms = req.hdr_ms = req.idle_ms = 1500; opts.on_head = block;
+    int rc = HC_ECONN, ended = 0, exited = 0, code = -1;
+    if (!sy_wait_port(port, 1200)) rc = snapshot ?
+        hc_stream_trusted(&req, &opts, snapshot, head, data, &c, err, sizeof err) :
+        hc_stream_ex(&req, &opts, head, data, &c, err, sizeof err);
+    for (int i = 0; i < 200; i++) {
+        if (i == 100) sy_proc_kill(&child, 9);
+        if (sy_wait_status(child.pid, 1, &exited, &code, 0) == child.pid) { ended = 1; break; }
+        sy_sleep_ms(10);
+    }
+    size_t len;
+    char *wire = cx_read(trace, &len);
+    int app = wire && strstr(wire, "ClientHello") ? app_records(wire) : -1;
+    printf("CA_TLS %s rc=%d status=%d heads=%d blocks=%d body=%ld peer_app=%d %s\n",
+        name, rc, c.status, c.heads, c.blocks, c.n, app, err);
+    free(wire);
+    tk_ok(ended && exited && code == 0, "tls-server-reaped");
+    tk_ok(rc == want && (want ? app == 0 && !c.heads && !c.blocks && !c.n :
+        app > 0 && c.status == 200 && c.heads == 1 && c.blocks == 1 && c.n == sizeof body - 1 &&
+        !memcmp(c.body, body, sizeof body - 1)), name);
+}
+
+static void failures(const char *dir, const char *valid, const HcTrustSnapshot *anchor) {
+    struct { const char *name, *pre, *post; } inputs[] = {
+        {"bad-base64-before", b64_bad, valid}, {"bad-base64-after", valid, b64_bad},
+        {"bad-der-before", der_bad, valid}, {"bad-der-after", valid, der_bad},
+        {"wrong-end", valid, short_end}, {"missing-end-before", unclosed, valid},
+        {"missing-end-after", valid, unclosed}, {"orphan-end", valid, orphan},
+        {"empty", "", ""}, {"text-only", "no certificates\n", ""}
+    };
+    char path[4096], bytes[4096], url[200];
+    int fd = sy_tcp_listen(0, 4), port = fd < 0 ? -1 : sy_tcp_port(fd);
+    if (!tk_ok(port > 0 && !cx_fmt(url, sizeof url, "https://first.test:%d/reply", port) &&
+        !cx_path_join(path, sizeof path, dir, "invalid.pem"), "refusal-paths")) { if (fd >= 0) sy_close(fd); return; }
+    for (int i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+        HcTrustSnapshot *bad = NULL;
+        int rc = !cx_fmt(bytes, sizeof bytes, "%s%s", inputs[i].pre, inputs[i].post) &&
+                 !tk_write(dir, "invalid.pem", bytes) ? hc_trust_snapshot_load(path, &bad) : HC_EIO;
+        tk_ok(rc == HC_ECA_PEM && !bad, inputs[i].name);
+        hc_trust_snapshot_free(bad);
+    }
+    HcTrustSnapshot *bad = NULL;
+    tk_ok(hc_trust_snapshot_load(dir, &bad) == HC_EIO && !bad, "directory-no-publish");
+    if (tk_ok(!cx_path_join(path, sizeof path, dir, "fifo"), "fifo-path")) {
+        int rc = sy_mkfifo(path, 0600);
+        if (rc == -ENOSYS) puts("CA FIFO fixture unavailable");
+        else if (tk_ok(!rc, "fifo-create")) {
+            tk_ok(hc_trust_snapshot_load(path, &bad) == HC_EIO && !bad, "fifo-no-publish");
+            tk_ok(!sy_unlink(path), "fifo-cleanup");
+        }
+    }
+    sy_stat_t st;
+    if (!sy_stat("/proc/self/mem", &st) && st.kind == 'f') {
+        int fd_read = sy_open_read_nonblocking("/proc/self/mem");
+        unsigned char one;
+        if (tk_ok(fd_read >= 0, "read-error-fixture-open")) {
+            tk_ok(sy_read(fd_read, &one, 1) == -EIO, "read-error-fixture-actual-eio");
+            sy_close(fd_read);
+        }
+        tk_ok(hc_trust_snapshot_load("/proc/self/mem", &bad) == HC_EIO && !bad, "read-error-no-publish");
+    } else puts("CA read error fixture unavailable");
+    HcReq req = {0}; HcStreamOptions opt = {0}; Capture c = {0}; char err[128];
+    req.url = url; req.resolved_ip = "127.0.0.1"; req.ca_pem_path = "ignored-if-broken";
+    req.conn_ms = req.hdr_ms = req.idle_ms = 200; opt.on_head = block;
+    tk_ok(hc_stream_trusted(&req, &opt, anchor, head, data, &c, err, sizeof err) == HC_EINVAL,
+          "path-conflict");
+    req.ca_pem_path = NULL;
+    tk_ok(hc_stream_trusted(&req, &opt, NULL, head, data, &c, err, sizeof err) == HC_EINVAL,
+          "no-trusted-fallback");
+    cx_fmt(url, sizeof url, "http://127.0.0.1:%d/reply", port);
+    tk_ok(hc_stream_trusted(&req, &opt, anchor, head, data, &c, err, sizeof err) == HC_EINVAL,
+          "no-cleartext-fallback");
+    int connected = sy_readable(fd, 30);
+    printf("CA_PREDIAL listener_readable=%d heads=%d blocks=%d body=%ld\n", connected, c.heads, c.blocks, c.n);
+    tk_ok(connected == 0 && !c.heads && !c.blocks && !c.n, "rejections-no-connect-or-callbacks");
+    sy_close(fd);
+}
+
+int main(void) {
+    char dir[4096], path[4096], text[4096];
+    size_t n;
+    HcTrustSnapshot *snapshot = NULL;
+    tk_begin("https-explicit-ca.");
+    if (!tk_ok(!tk_scratch("cx-explicit-ca", dir, sizeof dir) && materials(dir), "signed-materials"))
+        return tk_end("CHECK_HTTPS_EXPLICIT_CA", 0);
+    printf("CA_MATERIAL %s", tk_out());
+    if (!tk_ok(!cx_path_join(path, sizeof path, dir, "ca.pem"), "ca-path")) return tk_end("CHECK_HTTPS_EXPLICIT_CA", 0);
+    char *pem = cx_read(path, &n);
+    if (tk_ok(pem && !cx_fmt(text, sizeof text, "comment before\r\n%scomment after\n", pem) &&
+        !tk_write(dir, "ca.pem", text) && hc_trust_snapshot_load(path, &snapshot) == HC_OK && snapshot,
+        "snapshot-load-commented-ca")) {
+        fetch(dir, "first-url", "first.test", snapshot, NULL, HC_OK);
+        if (tk_ok(!cx_fmt(text, sizeof text, "%s%s", pem, der_bad) && !tk_write(dir, "ca.pem", text), "replace-source")) {
+            HcTrustSnapshot *replacement = NULL;
+            tk_ok(hc_trust_snapshot_load(path, &replacement) == HC_ECA_PEM && !replacement, "replacement-file-rejected");
+            hc_trust_snapshot_free(replacement);
+            fetch(dir, "legacy-path-ignores-invalid-block", "first.test", NULL, path, HC_OK);
+            if (tk_ok(!tk_write(dir, "ca.pem", "no trust anchors\n"), "erase-original-anchors")) {
+                fetch(dir, "second-url-after-replace", "next.test", snapshot, NULL, HC_OK);
+                fetch(dir, "second-url-name-reverified", "wrong.test", snapshot, NULL, HC_ETLS_HOST);
+            }
+        }
+        failures(dir, pem, snapshot);
+    }
+    hc_trust_snapshot_free(snapshot);
+    free(pem);
+    der_limits(dir);
+    return tk_end("CHECK_HTTPS_EXPLICIT_CA", 0);
+}
