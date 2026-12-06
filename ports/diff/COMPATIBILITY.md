@@ -18,7 +18,7 @@
 | 编辑脚本 | `-e/--ed`，`-f/--forward-ed`，`-n/--rcs`；正反序、插入位置、点行和无末尾 LF 的格式与退出码 | 未实现 | `no-newline-at-eof`；补三种脚本逐字节对拍，支持回放的格式再核结果 |
 | 并排与合并协议 | `-y/--side-by-side`，`-W/--width`，`--left-column`，`--suppress-common-lines`，`--sdiff-merge-assist`；折算显示列、宽度截断、公共行、类型标记 | 未实现 | 补宽字符、合并协议和 `sdiff` 对候选的调用对拍 |
 | 函数标题与输出变换 | `-p/--show-c-function`，`-F/--show-function-line`，`-t/--expand-tabs`，`-T/--initial-tab`，`--tabsize`，`--suppress-blank-empty`，`-l/--paginate`；正则、空行前缀、`pr` 设置及子进程失败 | 未实现 | `function-line-vs-leading-space`、`label-vs-func`、`invalid-re`、`bignum`；补显示列、分页正常和失败路径 |
-| 合并模板 | `-D/--ifdef`；`--line-format`、`--{old,new,unchanged}-line-format`、`--{old,new,unchanged,changed}-group-format`；`%<`、`%>`、`%=`、`%L`、`%l`、数值字段及进制/宽度/精度、条件和引号/八进制字节转义；格式选项冲突 | 未实现 | `strip-trailing-cr` 含 `-D`；补模板语法、空组、无末尾 LF 与错误组合对拍 |
+| 合并模板 | `-D/--ifdef`；`--line-format`、`--{old,new,unchanged}-line-format`、`--{old,new,unchanged,changed}-group-format`；`%<`、`%>`、`%=`、`%L`、`%l`、数值字段及进制/宽度/精度、条件和引号/八进制字节转义；格式选项冲突 | B09 支持普通文件对 `-D`；通用模板、宏名内 `%` 展开、双 `-` 的条件输出仍未实现 | `strip-trailing-cr` 含 `-D`；补模板语法、空组、无末尾 LF 与错误组合对拍 |
 | 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 未实现 | `ignore-matching-lines`、`invalid-re`、`strip-trailing-cr`；补多规则组合和多字节字符 |
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
 | 双操作数与流 | 文件对、单/双 `-`、`/dev/null`、管道/FIFO、特殊文件及伪常规文件，stdin 消耗行为、同一文件身份、空与未终止行；`--` 不取消 `-` 代表 stdin | 只读 stat 有界且内容长度一致的普通文件；`-- -` 按路径处理 | `stdin`、`brief-vs-stat-zero-kernel-lies`、`basic`、`bignum`；补非定位输入与报错、重复 stdin |
@@ -107,3 +107,11 @@ Linux 上用 unisacc 0.2.14 与固定 GNU 3.8 逐字节对拍 50 项通过。另
 `gnu-diff.cx -- B08 REF` 对拍比较、诊断和渲染，补丁以 LF 旧文件回放，结果保留被忽略的旧侧大小写并使用转换后的新行。没有新增预算豁免，也没有实现其它 locale、`-I` 或 `-D`。上游 `strip-trailing-cr` 含 `-D` 项并要求 Valgrind；定向对拍不能替代该脚本的原样结果。
 
 Linux 用 unisacc 0.2.14、固定 GNU Diffutils 3.8 对拍 42 项全部通过；另跑 `LC_ALL=POSIX` 的 `-qsi --strip-trailing-cr`，两臂退出 0 且标准输出一致。GNU patch 2.7.6 零模糊回放字节相等。六个既有原样脚本两臂通过；`strip-trailing-cr` 原样两臂因缺少 Valgrind 跳过，退出 77；`ignore-matching-lines` 参考通过、候选失败。另实跑 `-aDfoo --strip-trailing-cr`，参考退出 1、候选拒绝并退出 2；`en_US.utf8` 下 copied context 标题时间格式仍不一致。跳过和范围外失败均不计兼容通过。
+
+## 增量 B09：条件合并
+
+`-D NAME/--ifdef=NAME` 沿用 GNU 3.8 `src/ifdef.c` 的连续编辑块：插入用 `#ifdef`，删除用 `#ifndef`，替换从 `#ifndef` 开始并用 `#else` 分隔。未改和被忽略的块写旧侧；未终结的文本行追加 LF，不写普通差异格式的无换行标记。`-q` 保留摘要路径，`-s` 对相同文本在内容后追加摘要；默认二进制路径不输出合并内容。`-a` 和 `--strip-trailing-cr` 沿用已有文本转换，不额外解释输入。
+
+`gnu-diff.cx -- B09 REF` 核对 stdout、stderr 与状态，再用宿主 `cpp` 在宏禁用及启用时分别重建旧、新两侧并逐字节比对。独立对拍原样 `strip-trailing-cr` 的四种格式与夹具，但不替代原样脚本对 Valgrind 的要求。现有预算不变；未实现通用行/组格式、宏名内 `%` 展开、双 `-` 条件输出、目录/文件混合对、`-I` 或其它 locale。
+
+Linux 上用 unisacc 0.2.14 与固定 GNU 3.8 定向对拍 48 项通过；GNU cpp 11.4.0 两次退出 0，分别重建与旧、新输入逐字节相等的结果。另实跑文本匹配预算拒绝，候选退出 2 且标准输出为空。原样 `strip-trailing-cr` 两臂因缺少 Valgrind 退出 77，四种格式的独立对拍通过不计入原样通过数。六个既有原样脚本仍通过，`ignore-matching-lines` 仍仅参考通过。`diff -DFEATURE - -` 输入 `input` 加 LF 时，参考复制输入并退出 0，候选拒绝并退出 2；不计兼容通过。
