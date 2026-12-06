@@ -47,6 +47,10 @@ Linear-time Pike VM regular expression engine for `.cx` (`#pragma cx use regex.r
 
 验证不分配、不输出程序，沿用前述语法支持范围与组、重复限量。仅在完成语法检查且发现有效反向引用时返回 `RX_NEEDS_BACKREF`，与 `RX_OK`、`RX_E_SYNTAX`、`RX_E_UNSUP`、`RX_E_LIMIT` 和 `RX_E_NOMEM` 区分。`RxBreDiag` 可省略；它含阶段、从零开始的模式索引、阶段字节偏移、模式内偏移及静态诊断原因；无对应位置记 `-1`，例如联合的合成分隔符没有模式索引或局部偏移。调用方需要先于后续选项诊断时可单独调用验证接口，库本身不读取 argv。GNU grep 多个 `-e` 或实际 LF 可分隔反向引用作用域，不能用本接口模拟。
 
+`rx_compile_bre_diff_join(spans, count, scratch, scratchcap, prog, progcap, &kind, diag)` 先做逐条语法校验，再从最终字节选择后端。单条借用原跨度，多条只在 `scratch` 拼接一次；程序编译后不引用源或 `scratch`。结果为正时是程序字节数，`kind` 为 `RX_BRE_EXEC_PIKE` 或 `RX_BRE_EXEC_BACKREF`。零模式返回 0、不写程序；单条空模式会编译成能匹配空串的 Pike 程序。错误返回负值、不发布后端，并使非零模式调用中可写的旧程序标记失效。`kind` 必需；各输出、`scratch`、输入和程序缓冲不得重叠。
+
+可选的 `RxBreJoinDiag` 用 `step` 区分准备、语法校验和后端编译，并用 `source` 保留逐条或联合的位置。成功时没有错误阶段。Pike 程序用 `rx_work_size` 和 `rx_search`（不请求捕获），其执行不套用反向引用的预算；慢路径使用下节接口及预算。联合重编号可能改变反向引用的目标，只有最终模式才检查后端能否执行。此入口不实现 grep 多模式列表、区间选择或端口行为。
+
 ## 单记录 GNU BRE 反向引用布尔搜索
 
 `rx_compile_bre_backref(pat, len, prog, cap, err, errcap)` 生成显式后端程序，不改变普通 Pike 或 `rx_compile_bre`。沿用 C locale BRE 字节语法，支持 `\1` 到 `\9`。未参与的组不能匹配反向引用；非重入的空组参与后可匹配零字节。编译诊断通过 `err` 返回；程序缓冲容量最高 65536 字节。
