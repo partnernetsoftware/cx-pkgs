@@ -10,20 +10,20 @@
 
 | 合同组 | 上游事实源和范围 | cx 状态及证据 |
 |---|---|---|
-| P：协议 | `lib/protocol.c` 的 25 个 scheme：DICT、FILE、FTP、FTPS、GOPHER、GOPHERS、HTTP、HTTPS、IMAP、IMAPS、LDAP、LDAPS、MQTT、MQTTS、POP3、POP3S、RTSP、SCP、SFTP、SMTP、SMTPS、TELNET、TFTP、WS、WSS。`src/tool_libinfo.c` 另列 CLI 网关协议 IPFS、IPNS | HTTP/1.1 直连 GET 局部实现，见 H01、R01 至 R05。其余 26 个 CLI scheme、HTTP 0.9/1.0/2/3、上传和其他方法未实现 |
-| O：选项及调度 | `src/tool_getparam.c` 的 `aliases[]` 有 287 条源码记录，含内部和条件项，不是用户选项数；与 `docs/cmdline-opts/` 核对别名、短选项组合、`--no-*`、`--expand-*`、重复与默认、`--next`、帮助和版本、协议推断、glob、顺序与并行多 URL | H01、R01 至 R05、C01、O01、X01、X02 的选项局部实现；其余选项与调度未实现 |
-| T：传输及状态 | `src/tool_operate.c`、`docs/cmdline-opts/`：方法改写和跨协议重定向、重试限速、范围续传、DNS/DoH、连接复用、cookie/HSTS/Alt-Svc、压缩、TLS 客户端证书、HTTP/HTTPS/SOCKS 代理及隧道、源站与代理认证、邮件和 SSH 凭据 | 直连 HTTP GET 跳转局部实现。HTTPS、代理、认证及其余状态未实现；已有 TLS/WS 库不等于 CLI 已接通 |
+| P：协议 | `lib/protocol.c` 的 25 个 scheme：DICT、FILE、FTP、FTPS、GOPHER、GOPHERS、HTTP、HTTPS、IMAP、IMAPS、LDAP、LDAPS、MQTT、MQTTS、POP3、POP3S、RTSP、SCP、SFTP、SMB、SMBS、SMTP、SMTPS、TELNET、TFTP、WS、WSS。`src/tool_libinfo.c` 另列 CLI 网关协议 IPFS、IPNS | HTTP/1.1 直连 GET 局部实现，见 H01、R01 至 R05；HTTPS 仅支持显式 CA 的 TLS 1.3 直连 GET，见 S01。其他协议、HTTP 0.9/1.0/2/3、上传和其他方法未实现 |
+| O：选项及调度 | `src/tool_getparam.c` 的 `aliases[]` 有 287 条源码记录，含内部和条件项，不是用户选项数；与 `docs/cmdline-opts/` 核对别名、短选项组合、`--no-*`、`--expand-*`、重复与默认、`--next`、帮助和版本、协议推断、glob、顺序与并行多 URL | H01、R01 至 R05、C01、O01、X01、X02、S01 的选项局部实现；其余选项与调度未实现 |
+| T：传输及状态 | `src/tool_operate.c`、`docs/cmdline-opts/`：方法改写和跨协议重定向、重试限速、范围续传、DNS/DoH、连接复用、cookie/HSTS/Alt-Svc、压缩、TLS 客户端证书、HTTP/HTTPS/SOCKS 代理及隧道、源站与代理认证、邮件和 SSH 凭据 | 直连 HTTP 和显式 CA 的 HTTPS GET 跳转局部实现；代理、认证、TLS 客户端证书及其余状态未实现 |
 | C：配置与副作用 | `config.md`、`disable.md`、`_FILES.md`、`tool_parsecfg.c`、`tool_findfile.c`：默认 `.curlrc` 顺序、首参数 `-q`、`-K`/stdin、引号转义与行长、netrc、缓存读写、目标文件名和权限 | C01 实现首参数 `-q`/`--disable` 和默认配置的一部分；支持 `location`、`no-location`、`max-redirs`、`fail`、`no-fail`、`output`、`url`。当前使用 `CURL_HOME`、`XDG_CONFIG_HOME`、`HOME`，不含账号数据库和 Windows 专有路径回退。显式 `-K`、`-q` 短选项组合、全套配置语法未实现 |
 | E：环境 | `_ENVIRONMENT.md`：小写 `http_proxy`、各 scheme 的代理、`ALL_PROXY`、`NO_PROXY` 及大小写/CIDR；`CURL_HOME`、`XDG_CONFIG_HOME`、`HOME`、`USERPROFILE`、`APPDATA`、`NETRC`；`CURL_CA_BUNDLE`、`SSL_CERT_DIR`、`SSL_CERT_FILE`、`CURL_SSL_BACKEND`、`SSLKEYLOGFILE`、`QLOGDIR`、`COLUMNS`、VMS 的 `SHELL`；调试变量另按编译条件核对 | C01 只接通三个默认配置目录变量；其余未实现，文档与源码逐项比对未完 |
 | X：输出与退出 | `_OUTPUT.md`、`_PROGRESS.md`、`_EXITCODES.md`、`src/tool_writeout.c`：字节、头、进度、TTY、诊断、trace、写出变量/JSON、文件副作用、各阶段及多 URL 的退出码 | H01、R01 至 R05、X01、X02 覆盖部分正文、响应头、明文 trace、stderr 与退出码；进度、trace 信息事件、诊断精确字节和其他退出场景未验证或未实现 |
 
 | 构建与目标 | 必须保留的上游差异 | 证据和状态 |
 |---|---|---|
-| Linux x86_64 / arm64 | Autotools 与 CMake；TLS 后端、CA bundle/path/embed、系统/线程/c-ares、Unix/abstract socket、IPv4/6、大文件 | 仅 x86_64 的纯 HTTP 对照已建；arm64 未测。本机 OpenSSL 配置因探测不到依赖退出，不能据此删 TLS 行 |
+| Linux x86_64 / arm64 | Autotools 与 CMake；TLS 后端、CA bundle/path/embed、系统/线程/c-ares、Unix/abstract socket、IPv4/6、大文件 | x86_64 已建固定纯 HTTP 与 OpenSSL TLS 参考，arm64 未测 |
 | macOS x86_64 / arm64 | 可选 SecTrust、原生证书及文件回退、Darwin socket/TTY/fs；无 Linux abstract socket 等价行 | 两架构未测 |
 | Windows x86_64 / arm64 | Schannel 或其他后端、SSPI 或 GSSAPI；环境变量大小写、`.curlrc`/`_curlrc` 及程序目录回退、UNC file URL、CRT/路径/终端；MSVC、MinGW/Cygwin 的有效组合单列 | 两架构未测；有效编译器和依赖组合待实证 |
 | 其他平台 | 如 VMS DCL/Unix 分支、AmiSSL | 上游供给保留，目标支持与运行均未验证 |
-| 跨平台构建依赖 | `configure --help`、`CMakeLists.txt`、`docs/INSTALL.md`、`docs/DEPENDENCIES.md`：无 TLS/单 TLS/MultiSSL（和 HTTP/3 互斥）、nghttp2、QUIC/TLS、LDAP/SSH、认证库、zlib/Brotli/zstd、PSL/IDN、DoH、编译禁用和实验开关 | 仅验证纯 HTTP 参考构建。其余上游依赖与 cx 库阻塞分开；未建、未跑、跳过均不算通过 |
+| 跨平台构建依赖 | `configure --help`、`CMakeLists.txt`、`docs/INSTALL.md`、`docs/DEPENDENCIES.md`：无 TLS/单 TLS/MultiSSL（和 HTTP/3 互斥）、nghttp2、QUIC/TLS、LDAP/SSH、认证库、zlib/Brotli/zstd、PSL/IDN、DoH、编译禁用和实验开关 | 验证了固定纯 HTTP 和单 OpenSSL TLS 参考构建；其他上游依赖与 cx 库限制分开，未建、未跑、跳过均不算通过 |
 
 ## 直连 HTTP/1.1 阶段证据
 
@@ -61,4 +61,12 @@
 
 `http.httpc` 的完整头块用于按实际 LF 划分接收头事件；发送事件按实际成功提交的片段、正文事件按解码前观察到的片段记录，不把 TCP 读片当 HTTP 行。数据事件的分片和固定版不保证一致；取消后不虚报后续正文。未观察到数据的连接错误不会生成伪造的信息事件；连接失败可留下空 trace 文件。跟踪目标打不开时转 stderr；跟踪写入失败不替换传输退出码。
 
-待验证：完整 URI/重复 Location 差异，HTTPS 和其他协议、POST 方法变化、凭据转发、`--follow`、`--location-trusted`、`--proto-redir`、连接复用，以及全量测试和其他平台。不报告总体覆盖率。
+待验证：完整 URI/重复 Location 差异，其他协议、POST 方法变化、凭据转发、`--follow`、`--location-trusted`、`--proto-redir`、连接复用，以及全量测试和其他平台。不报告总体覆盖率。
+
+## S01：显式 CA 的 HTTPS GET
+
+直连 HTTP/1.1，TLS 1.3。只从命令行 `--cacert FILE` 或 `--cacert=FILE` 取信任配置。缺参数、空参数或不存在路径立即返回 2；多个存在路径最终以末值为准，不解析前值。路径检查不授权信任，拨号前由严格库按最终值单次打开并移交快照。文件或 PEM 错误返回 77，达到 CA 摄取限额时返回 1 并明确报告限额；信任链、有效期或名称失败返回 60。
+
+同一命令的跳转使用同一快照，并针对各跳 URL 重新验证身份。`-L` 允许 HTTPS 转 HTTPS，或有显式快照时 HTTP 转 HTTPS；拒绝 HTTPS 转 HTTP，目标不拨号。无显式 CA 或启用 `--trace-ascii` 时拒绝 HTTPS，不生成 TLS trace。未接默认根、环境信任、`-k`、pin 或代理。
+
+从包仓根运行 `cx ports/curl/tests/check-curl-https.cx --`，可追加固定 TLS 参考的绝对路径。参考为 curl 8.23.0/OpenSSL 3.0.22 的 Linux x86_64 构建，SHA-256 为 `7772135ac842f9364212281ba71293c47dd314a7d1c49d902e9dcd305d6ead07`。本地回环实证：重复参数次序、零连接拒绝、CA 文件被替换后跳转、禁止降级及坏第二跳零 HTTP。坏 CA 文件在 CX 拨号前拒绝，固定参考可先连 TCP；固定参考默认允许 HTTPS 降到 HTTP，CX 不允许。文件系统总时限、其他平台、默认信任和 TLS trace 未验收。
