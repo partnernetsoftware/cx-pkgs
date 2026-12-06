@@ -19,7 +19,7 @@
 | 并排与合并协议 | `-y/--side-by-side`，`-W/--width`，`--left-column`，`--suppress-common-lines`，`--sdiff-merge-assist`；折算显示列、宽度截断、公共行、类型标记 | 未实现 | 补宽字符、合并协议和 `sdiff` 对候选的调用对拍 |
 | 函数标题与输出变换 | `-p/--show-c-function`，`-F/--show-function-line`，`-t/--expand-tabs`，`-T/--initial-tab`，`--tabsize`，`--suppress-blank-empty`，`-l/--paginate` | 部分实现 | 制表符与空行前缀见 B15A/B15B；C/POSIX 下的函数标题见 B16；`pr` 不在本批 |
 | 合并模板 | `-D/--ifdef`；`--line-format`、`--{old,new,unchanged}-line-format`、`--{old,new,unchanged,changed}-group-format`；`%<`、`%>`、`%=`、`%L`、`%l`、数值字段及进制/宽度/精度、条件和引号/八进制字节转义；格式选项冲突 | B09 支持普通文件对 `-D`；通用模板、宏名内 `%` 展开、双 `-` 的条件输出仍未实现 | `strip-trailing-cr` 含 `-D`；补模板语法、空组、无末尾 LF 与错误组合对拍 |
-| 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 未实现 | `ignore-matching-lines`、`invalid-re`、`strip-trailing-cr`；补多规则组合和多字节字符 |
+| 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 部分实现 | `-I` 的普通双文件和 C/POSIX 约束见 B10；其它输入、格式和多字节语义仍有缺口 |
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
 | 双操作数与流 | 文件对、单/双 `-`、`/dev/null`、管道/FIFO、特殊文件及伪常规文件，stdin 消耗行为、同一文件身份、空与未终止行；`--` 不取消 `-` 代表 stdin | 只读 stat 有界且内容长度一致的普通文件；`-- -` 按路径处理 | `stdin`、`brief-vs-stat-zero-kernel-lies`、`basic`、`bignum`；补非定位输入与报错、重复 stdin |
 | 目录比较与递归 | 目录对和目录/文件两方向、`-r/--recursive`、`-S/--starting-file`、`-N/--new-file`、`-P/--unidirectional-new-file`；子目录及仅一侧条目、类型不匹配、末尾斜杠和目录错误 | 部分实现 | 普通文件与目录比较见 B04/B17/B18/B19；非递归缺根与 `-S` 未覆盖 |
@@ -191,3 +191,11 @@ ed 和 forward-ed 用逻辑 LF 比较不完整的末行，仍逐侧报告缺 LF 
 省略 `--color` 时无色；裸 `--color` 等于 `auto`，仅 stdout 是终端且 `TERM` 不为 `dumb` 时启用。`always` 强制，`never` 关闭；末次合法选项生效，遇非法值立即退出 2。
 
 normal、unified、context 的标题、范围和正文采用默认配色及逐行复位；目录引导和缺末尾换行的诊断不着色。并排、脚本和摘要继续无色；并排单侧着色、`--palette`、隐藏终端开关和终端中断复位未覆盖。保持原写失败与 SIGPIPE 行为。完整原样 `colors` 仍记红，不以选项识别或分项通过替代。验收入口 `gnu-diff.cx -- B21A REF`。
+
+## 增量 B10：普通双文件的忽略匹配行
+
+在 C/POSIX locale，`-I RE/--ignore-matching-lines=RE` 支持两个普通文件的 normal、unified、context、brief 和判同输出。每条模式按选项顺序校验；正常解析结束后先联合函数标题，再联合 `-I`，最后检查操作数。两个列表独立。全未提供与提供空模式不同。受有界 BRE 库限制，不承诺全部 GNU 语法和诊断。
+
+匹配不改变对行的比较。一个连续差异块只有在每条改动行都匹配联合 BRE 或满足 `-B` 的空行判定时才可忽略。正则读取 CR 转换后的原始行，不含末 LF，不按 `-i` 或空白比较选项改写。默认二进制报告不做文本匹配；`-a` 保留 NUL。预分类一次，保留近邻并块所需的忽略标记。
+
+预分类在写出前执行，整次命令共享 8388608 个工作单位，单记录和反向引用状态仍受库限制。匹配超限退出 2 且不输出补丁或摘要。拒绝活动函数标题联用、目录与非普通文件、其它输出格式及非 C/POSIX locale；不提供目录暂存。验收入口 `gnu-diff.cx -- B10 REF`，另跑 GNU 3.8 原样 `invalid-re` 和 `ignore-matching-lines`。
