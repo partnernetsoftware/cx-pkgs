@@ -1,5 +1,7 @@
 #!/usr/bin/env -S cx -run
 #pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
 #pragma cx use sys.time
 #pragma cx use sysx.net
 #pragma cx use text.text
@@ -172,6 +174,11 @@ static void handle_client(int cfd) {
         send_str(cfd, "HTTP/1.1 200 OK\nContent-Length: 3\nContent-Length: 4\n\naaaa");
     } else if (str_has(req, "GET /head-mixed ")) {
         send_str(cfd, "HTTP/1.1 200 OK\r\nContent-Length: 3\n\nabc");
+    } else if (str_has(req, "GET /prefetch-cancel ")) {
+        /* Send the head and a body prefix together. No next body bytes will
+         * arrive: a client that ignores cancellation hits its idle deadline. */
+        send_str(cfd, "HTTP/1.1 200 Prefetch Cancel\r\nContent-Length: 12\r\n\r\nprefetch");
+        if (sy_readable(cfd, 750) > 0) sy_recv(cfd, req, 1);
     }
     sy_close(cfd);
 }
@@ -325,6 +332,226 @@ static void check_head_options(int port) {
         tk_ok(rc == HC_EPROTO && !c.heads && !c.legacy && !c.body_len, labels[i]);
     }
     check_head_boundaries(port);
+}
+
+typedef struct {
+    char tx_head[256], tx_body[32], rx[128], decoded[128];
+    long tx_head_n, tx_body_n, rx_n, decoded_n;
+    int heads, cancel, cancelled, bad;
+} WireCheck;
+
+static int wire_collect(char *out, long *used, long cap, const char *p, long n) {
+    if (n <= 0 || n > cap - *used) return 1;
+    memcpy(out + *used, p, (size_t)n);
+    *used += n;
+    return 0;
+}
+
+static int on_wire_check(int kind, const char *p, long n, void *ud) {
+    WireCheck *c = (WireCheck *)ud;
+    if (c->cancelled) c->bad = 1;
+    if (kind == HC_WIRE_SEND_HEAD && !c->tx_body_n && !c->heads)
+        c->bad |= wire_collect(c->tx_head, &c->tx_head_n, sizeof c->tx_head, p, n);
+    else if (kind == HC_WIRE_SEND_BODY && c->tx_head_n && !c->heads)
+        c->bad |= wire_collect(c->tx_body, &c->tx_body_n, sizeof c->tx_body, p, n);
+    else if (kind == HC_WIRE_RECV_BODY && c->heads == 1)
+        c->bad |= wire_collect(c->rx, &c->rx_n, sizeof c->rx, p, n);
+    else c->bad = 1;
+    if (kind == c->cancel) c->cancelled++;
+    return c->cancelled || c->bad;
+}
+
+static int on_wire_head(int status, const char *p, long n, void *ud) {
+    WireCheck *c = (WireCheck *)ud;
+    if (!c->tx_head_n || c->cancelled || c->heads++) c->bad = 1;
+    return c->bad;
+}
+
+static int on_wire_decoded(const char *p, long n, void *ud) {
+    WireCheck *c = (WireCheck *)ud;
+    if (!c->rx_n || c->cancelled) c->bad = 1;
+    c->bad |= wire_collect(c->decoded, &c->decoded_n, sizeof c->decoded, p, n);
+    return c->bad;
+}
+
+static void check_wire_events(int port) {
+    static const char enc[] = "5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n";
+    char url[128], err[128], want[128];
+    HcReq req = {0};
+    HcStreamOptions options = {0};
+    WireCheck c = {0};
+    req.url = url;
+    options.on_head = on_wire_head;
+    options.on_wire = on_wire_check;
+    cx_fmt(url, sizeof url, "http://127.0.0.1:%d/chunked", port);
+    cx_fmt(want, sizeof want, "GET /chunked HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n", port);
+    int rc = hc_stream_ex(&req, &options, NULL, on_wire_decoded, &c, err, sizeof err);
+    tk_ok(rc == HC_OK && !c.bad && c.heads == 1 && !c.tx_body_n &&
+          head_matches(c.tx_head, c.tx_head_n, want) && head_matches(c.rx, c.rx_n, enc) &&
+          head_matches(c.decoded, c.decoded_n, "hello world"), "wire-chunked-before-decode");
+
+    for (int kind = HC_WIRE_SEND_HEAD; kind <= HC_WIRE_RECV_BODY; kind += 2) {
+        memset(&c, 0, sizeof c);
+        c.cancel = kind;
+        rc = hc_stream_ex(&req, &options, NULL, on_wire_decoded, &c, err, sizeof err);
+        tk_ok(rc == HC_ECANCEL && !c.bad && c.cancelled == 1 && !c.tx_body_n && !c.decoded_n &&
+              c.heads == (kind == HC_WIRE_RECV_BODY) && !!c.rx_n == (kind == HC_WIRE_RECV_BODY),
+              kind == HC_WIRE_SEND_HEAD ? "wire-cancel-send-no-later-events" : "wire-cancel-recv-before-decode");
+    }
+
+    memset(&c, 0, sizeof c);
+    cx_fmt(url, sizeof url, "http://127.0.0.1:%d/echo", port);
+    req.method = "POST";
+    req.body = "0123456789";
+    req.body_len = 10;
+    rc = hc_stream_ex(&req, &options, NULL, on_wire_decoded, &c, err, sizeof err);
+    tk_ok(rc == HC_OK && !c.bad && c.heads == 1 && head_matches(c.tx_body, c.tx_body_n, req.body) &&
+          head_matches(c.rx, c.rx_n, req.body) && head_matches(c.decoded, c.decoded_n, req.body),
+          "wire-fixed-request-and-response-body");
+
+    memset(&c, 0, sizeof c);
+    req.url = "https://127.0.0.1/";
+    rc = hc_stream_ex(&req, &options, NULL, on_wire_decoded, &c, err, sizeof err);
+    tk_ok(rc == HC_EINVAL && strstr(err, "plain HTTP") && !c.tx_head_n && !c.heads && !c.rx_n,
+          "wire-https-not-observed");
+}
+
+typedef struct {
+    int data_calls, wire_body_calls, late, exact;
+} PrefetchCancel;
+
+static int on_prefetch_wire(int kind, const char *p, long n, void *ud) {
+    PrefetchCancel *c = (PrefetchCancel *)ud;
+    if (c->data_calls) c->late++;
+    if (kind == HC_WIRE_RECV_BODY) {
+        c->wire_body_calls++;
+        if (!head_matches(p, n, "prefetch")) c->exact = 0;
+    }
+    return 0;
+}
+
+static int on_prefetch_cancel(const char *p, long n, void *ud) {
+    PrefetchCancel *c = (PrefetchCancel *)ud;
+    c->data_calls++;
+    if (!head_matches(p, n, "prefetch")) c->exact = 0;
+    return 1;
+}
+
+static void check_prefetch_cancel(int port) {
+    char url[128], err[128];
+    HcReq req = {0};
+    HcStreamOptions options = {0};
+    req.url = url;
+    req.idle_ms = 250;
+    cx_fmt(url, sizeof url, "http://127.0.0.1:%d/prefetch-cancel", port);
+    for (int observed = 0; observed <= 1; observed++) {
+        PrefetchCancel c = {0};
+        c.exact = 1;
+        options.on_wire = observed ? on_prefetch_wire : NULL;
+        int rc = hc_stream_ex(&req, &options, NULL, on_prefetch_cancel, &c, err, sizeof err);
+        int ok = rc == HC_ECANCEL && !strcmp(err, hc_strerror(HC_ECANCEL)) && c.exact &&
+                 c.data_calls == 1 && c.wire_body_calls == observed && !c.late;
+        if (!ok) fprintf(stderr, "HTTP_PREFETCH wire=%d rc=%d data_calls=%d body_events=%d late=%d exact=%d err=%s\n",
+                         observed, rc, c.data_calls, c.wire_body_calls, c.late, c.exact, err);
+        tk_ok(ok, observed ? "prefetch-cl-cancel-wire-on" : "prefetch-cl-cancel-wire-off");
+    }
+}
+
+typedef struct {
+    long written;
+    long head_len;
+    int wrong;
+} PartialSendCheck;
+
+static int on_partial_send(int kind, const char *p, long n, void *ud) {
+    PartialSendCheck *c = (PartialSendCheck *)ud;
+    if (kind == HC_WIRE_SEND_HEAD) c->head_len += n;
+    else if (kind == HC_WIRE_SEND_BODY) {
+        for (long i = 0; i < n; i++) if (p[i] != (char)((c->written + i) % 251)) c->wrong = 1;
+        c->written += n;
+    } else c->wrong = 1;
+    return 0;
+}
+
+/* Don't drain the server until the client returns from its bounded write.
+ * Then count and verify what the kernel actually sends before EOF. */
+static void partial_peer(int lfd, int sync, int report) {
+    int fd = sy_tcp_accept(lfd, 2000);
+    char buf[8192], start;
+    long result[2] = {0, 0};
+    long deadline = sy_now_ms() + 5000;
+    int matched = 0, body = 0;
+    static const char head_end[] = "\r\n\r\n";
+    if (fd >= 0 && sy_readable(sync, 3000) > 0 && sy_read_full(sync, &start, 1) == 0) {
+        for (;;) {
+            long left = deadline - sy_now_ms();
+            if (left <= 0 || sy_readable(fd, left) <= 0) break;
+            long n = sy_recv(fd, buf, sizeof buf);
+            if (n <= 0) {
+                result[1] = n == 0 && body;
+                break;
+            }
+            long i = 0;
+            while (!body && i < n) {
+                char b = buf[i++];
+                if (b == head_end[matched]) matched++;
+                else matched = b == '\r';
+                if (matched == 4) body = 1;
+            }
+            for (; i < n; i++, result[0]++) {
+                if (buf[i] != (char)(result[0] % 251)) goto finished;
+            }
+        }
+    }
+finished:
+    if (fd >= 0) sy_close(fd);
+    sy_write_all(report, result, sizeof result);
+}
+
+static void check_partial_wire_send(void) {
+    static char body[16 * 1024 * 1024];
+    int lfd = -1, sync[2] = {-1, -1}, report[2] = {-1, -1}, pid = -1;
+    long observed[2] = {0, 0};
+    PartialSendCheck c = {0};
+    int ok = 0, rc = HC_OK;
+    char url[128], err[128];
+    HcReq req = {0};
+    HcStreamOptions options = {0};
+    for (long i = 0; i < sizeof body; i++) body[i] = (char)(i % 251);
+    lfd = sy_tcp_listen(0, 4);
+    if (lfd < 0 || sy_pipe(sync) || sy_pipe(report)) goto finished;
+    cx_fmt(url, sizeof url, "http://127.0.0.1:%d/partial", sy_tcp_port(lfd));
+    pid = (int)fork();
+    if (pid < 0) goto finished;
+    if (!pid) {
+        sy_close(sync[1]);
+        sy_close(report[0]);
+        partial_peer(lfd, sync[0], report[1]);
+        _exit(0);
+    }
+    sy_close(sync[0]); sync[0] = -1;
+    sy_close(report[1]); report[1] = -1;
+    req.url = url;
+    req.method = "POST";
+    req.body = body;
+    req.body_len = sizeof body;
+    req.idle_ms = 200;
+    options.on_wire = on_partial_send;
+    rc = hc_stream_ex(&req, &options, NULL, NULL, &c, err, sizeof err);
+    if (!sy_write_all(sync[1], "x", 1) && sy_readable(report[0], 5500) > 0 &&
+        sy_read_full(report[0], observed, sizeof observed) == 0)
+        ok = rc == HC_EIO && strstr(err, "send request body") && !c.wrong && c.head_len > 0 &&
+             c.written > 0 && c.written < req.body_len && observed[0] == c.written && observed[1];
+finished:
+    tk_ok(ok, "wire-partial-send-prefix-on-error");
+    fprintf(stderr, "HTTPC_WIRE_PARTIAL offered=%ld observed=%ld peer=%ld rc=%d\n",
+            (long)sizeof body, c.written, observed[0], rc);
+    if (lfd >= 0) sy_close(lfd);
+    for (int i = 0; i < 2; i++) {
+        if (sync[i] >= 0) sy_close(sync[i]);
+        if (report[i] >= 0) sy_close(report[i]);
+    }
+    if (pid > 0) { kill(pid, 9); waitpid(pid, NULL, 0); }
 }
 
 int main(void) {
@@ -508,6 +735,9 @@ int main(void) {
     tk_ok(rc == HC_ETLS_NOTRUST, "https-fail-closed-notrust");
 
     check_head_options(port);
+    check_wire_events(port);
+    check_prefetch_cancel(port);
+    check_partial_wire_send();
 
     kill(pid, 9);
     waitpid(pid, NULL, 0);

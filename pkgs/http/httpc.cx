@@ -67,9 +67,24 @@ typedef int (*HcDataCb)(const char *chunk, long len, void *ud);
  * until this callback returns. Nonzero cancels before any later callback. */
 typedef int (*HcHeadBlockCb)(int status, const char *data, long len, void *ud);
 
+enum {
+    HC_WIRE_SEND_HEAD = 1,
+    HC_WIRE_SEND_BODY,
+    HC_WIRE_RECV_BODY
+};
+
+/* Plain HTTP only. Send events report positive socket writes, not delivery.
+ * Receive events report body read fragments before transfer decoding; chunk
+ * delimiters are included. Response heads are delivered separately by on_head.
+ * Fragments are not message boundaries. DATA is borrowed only until return.
+ * Nonzero stops application I/O and callbacks with HC_ECANCEL; bytes already
+ * written or read cannot be undone. */
+typedef int (*HcWireCb)(int kind, const char *data, long len, void *ud);
+
 typedef struct {
     HcHeadBlockCb on_head;
     int allow_lf_headers;  /* opt in to uniform LF-only heads; never mixed lines */
+    HcWireCb on_wire;      /* NULL => no observations; HTTPS rejects this option */
 } HcStreamOptions;
 
 static void hc_set_err(char *err, long cap, const char *msg) {
@@ -419,14 +434,30 @@ static long hc_recv_timed(int fd, char *buf, long cap, long timeout_ms, int time
     return n;
 }
 
-static int hc_io_send(int fd, HcTlsConn *tc, const void *buf, long n) {
+static int hc_io_send(int fd, HcTlsConn *tc, const char *buf, long n,
+                      HcWireCb wire, int kind, void *ud) {
     if (tc) return hc_tls_write_all(tc, buf, n);
-    return sy_send_all(fd, buf, n) == 0 ? HC_OK : HC_EIO;
+    if (!wire) return sy_send_all(fd, buf, n) == 0 ? HC_OK : HC_EIO;
+    while (n > 0) {
+        long sent = sy_send(fd, buf, n);
+        if (sent <= 0) return HC_EIO;
+        if (wire(kind, buf, sent, ud)) return HC_ECANCEL;
+        buf += sent;
+        n -= sent;
+    }
+    return HC_OK;
 }
 
 static long hc_io_recv(int fd, HcTlsConn *tc, char *buf, long cap, long timeout_ms, int timeout_rc) {
     if (tc) return hc_tls_read(tc, buf, cap, timeout_ms, timeout_rc);
     return hc_recv_timed(fd, buf, cap, timeout_ms, timeout_rc);
+}
+
+static long hc_recv_body(int fd, HcTlsConn *tc, char *buf, long cap, long timeout_ms,
+                         HcWireCb wire, void *ud) {
+    long n = hc_io_recv(fd, tc, buf, cap, timeout_ms, HC_ETIMEOUT_IDLE);
+    if (wire && n > 0 && wire(HC_WIRE_RECV_BODY, buf, n, ud)) return HC_ECANCEL;
+    return n;
 }
 
 static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_body, long *total_body,
@@ -468,6 +499,7 @@ int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hd
     long hlen = 0, hcap = 0, hdr_end = -1, scan = 0;
     int sep = 0;
     long hdr_deadline;
+    HcWireCb wire = options ? options->on_wire : NULL;
 
     hc_set_err(err, errcap, "");
     memset(&reqbuf, 0, sizeof reqbuf);
@@ -493,6 +525,10 @@ int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hd
     method   = (req->method && req->method[0]) ? req->method : "GET";
 
     if (u.is_https) {
+        if (wire) {
+            hc_set_err(err, errcap, "wire observation requires plain HTTP");
+            return HC_EINVAL;
+        }
         int has_pins = (req->tls_pins && req->npins > 0);
         int has_ca   = (req->ca_pem_path && req->ca_pem_path[0]);
         if (!has_pins && !has_ca) {
@@ -535,15 +571,15 @@ int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hd
         if (rc != HC_OK) goto cleanup;
     }
 
-    rc = hc_io_send(fd, tc, reqbuf.buf, reqbuf.len);
+    rc = hc_io_send(fd, tc, reqbuf.buf, reqbuf.len, wire, HC_WIRE_SEND_HEAD, ud);
     if (rc != HC_OK) {
-        hc_set_err(err, errcap, "failed to send request headers");
+        hc_set_err(err, errcap, rc == HC_ECANCEL ? hc_strerror(rc) : "failed to send request headers");
         goto cleanup;
     }
     if (req->body_len > 0) {
-        rc = hc_io_send(fd, tc, req->body, req->body_len);
+        rc = hc_io_send(fd, tc, req->body, req->body_len, wire, HC_WIRE_SEND_BODY, ud);
         if (rc != HC_OK) {
-            hc_set_err(err, errcap, "failed to send request body");
+            hc_set_err(err, errcap, rc == HC_ECANCEL ? hc_strerror(rc) : "failed to send request body");
             goto cleanup;
         }
     }
@@ -639,6 +675,12 @@ int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hd
         long extra_len = hlen - (hdr_end + sep);
         long total_body = 0;
         char rbuf[8192];
+        if (ph.has_cl && extra_len > ph.content_length) extra_len = ph.content_length;
+        if (wire && extra_len > 0 && wire(HC_WIRE_RECV_BODY, extra, extra_len, ud)) {
+            rc = HC_ECANCEL;
+            hc_set_err(err, errcap, hc_strerror(rc));
+            goto cleanup;
+        }
 
         if (ph.is_chunked) {
             dk_state dk;
@@ -649,7 +691,7 @@ int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hd
                 if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
             }
             while (!done) {
-                long n = hc_io_recv(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, HC_ETIMEOUT_IDLE);
+                long n = hc_recv_body(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, wire, ud);
                 if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
                 if (n == 0) {
                     if (dk_end(&dk) == 0) { done = 1; break; }
@@ -668,17 +710,18 @@ int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hd
                 hc_set_err(err, errcap, "Content-Length exceeds max_body");
                 goto cleanup;
             }
-            if (extra_len > 0 && rem > 0) {
-                long take = extra_len < rem ? extra_len : rem;
-                total_body += take;
-                rem -= take;
-                if (on_data && on_data(extra, take, ud) != 0) {
-                    rc = HC_ECANCEL; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
+            if (extra_len > 0) {
+                total_body += extra_len;
+                rem -= extra_len;
+                if (on_data && on_data(extra, extra_len, ud) != 0) {
+                    rc = HC_ECANCEL;
+                    hc_set_err(err, errcap, hc_strerror(rc));
+                    goto cleanup;
                 }
             }
             while (rem > 0) {
                 long want = rem < (long)sizeof rbuf ? rem : (long)sizeof rbuf;
-                long n = hc_io_recv(fd, tc, rbuf, want, idle_ms, HC_ETIMEOUT_IDLE);
+                long n = hc_recv_body(fd, tc, rbuf, want, idle_ms, wire, ud);
                 if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
                 if (n == 0) {
                     rc = HC_EPROTO;
@@ -704,7 +747,7 @@ int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hd
                 }
             }
             for (;;) {
-                long n = hc_io_recv(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, HC_ETIMEOUT_IDLE);
+                long n = hc_recv_body(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, wire, ud);
                 if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
                 if (n == 0) break;
                 total_body += n;
