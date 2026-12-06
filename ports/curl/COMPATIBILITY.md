@@ -32,34 +32,33 @@
 | 合同 | 本地证据 `tests/check-curl.cx` | 上游原样验证 |
 |---|---|---|
 | H01 | `binary-stdout`、`binary-file`、`404-body`、`404-fail`、`fail-preserves-file`、`bad-output`、`header-timeout`、`connection-refused` 等 | 此阶段未选对应上游用例 |
-| R01 | `relative`、`query-only`、`absolute`：完整二进制最终体、请求次数和最终请求目标；相对路径的 dot 段与 query/fragment 边界 | 11：参考通过，cx 原样未通过 |
+| R01 | `relative`、`query-only`、`absolute`：完整二进制最终体、请求次数和最终请求目标；相对路径的 dot 段与 query/fragment 边界 | 11：参考与 CX 原样均通过 |
 | R02 | `no-follow`、`disabled`、`no-location`：单请求和不跟随时的响应体 | 本地回环对拍 |
-| R03 | `zero`、`one`、`five`、`default-fifty`、`unlimited`、`invalid-limit`：请求次数、最终 URL、上限退出 47、非法值退出 2 | 25、274：参考通过，cx 原样未通过 |
+| R03 | `zero`、`one`、`five`、`default-fifty`、`unlimited`、`invalid-limit`：请求次数、最终 URL、上限退出 47、非法值退出 2 | 25、274：参考与 CX 原样均通过 |
 | R04 | `foreign`：`file:` Location 被拒，错误 1，只请求初始 HTTP 地址 | 未宣称支持所有跨协议和 `--proto-redir` 行为 |
 | R05 | `final-404`、`redirect-fail-preserves-file`：两次请求、退出 22、无 stdout、旧文件逐字节不变 | 本地回环对拍 |
 | C01 | `default-config`、`q-first`、`disable-first`、`q-later`、`cli-overrides-config`：有默认配置时的命令顺序、请求次数、响应体、诊断和退出码 | 回环对拍固定版 |
 | O01 | `long-output-after-url`、`long-output-equals-stdout`、`long-output-missing-value`：字节、文件、stdout/stderr 和退出码 | 回环对拍固定版 |
-| H02 | `relative`：两个请求均按顺序发 `User-Agent: curl/8.23.0`、`Accept: */*` | 回环对拍；`Connection` 字节仍不同 |
+| H02 | `relative`：两次请求按顺序发 `User-Agent: curl/8.23.0`、`Accept: */*`，实际请求均不带自动 `Connection` | 回环对拍及上游 11、25、274 的原样协议断言 |
 | X01 | `--include` / `-i`：`include-*`、`lf-body-without-include` 核对临时头、真实状态短语、空行、LF/CRLF、跳转顺序和中间正文、stdout 和文件；`-f` 保留已写头而省略错误正文，旧文件可被头替换；无 `-i` 仍按 R05 保留旧文件 | 回环对拍固定版 |
-| X02 | `trace-*`：`--trace-ascii` 文件覆盖、`-`、`%`、打不开文件时转 stderr、`--trace-time` 本地时间、CRLF/LF、控制字节、64 字节换行及 `-f` 仍退出 22 | 回环对拍固定版；原样 11、25、274 已到协议断言，仍红 |
+| X02 | `trace-*`：`--trace-ascii` 文件覆盖、`-`、`%`、打不开文件时转 stderr、`--trace-time` 本地时间、CRLF/LF、控制字节、64 字节换行及 `-f` 仍退出 22 | 回环对拍固定版；原样 11、25、274 通过，但原样用例不比较 trace 文件 |
 
 运行回环：从包仓根运行 `cx ports/curl/tests/check-curl.cx --`，原行 `CHECK_CURL failed=0 passed=93`；追加 `--oracle "$REFERENCE"` 对照上面构建的固定版，原行 `CHECK_CURL failed=0 passed=170`。`relative` 打印以 `WIRE` 为标记的请求原始字节。测试不依赖系统 curl，无外网，检查夹具与临时目录清理。
 
-原样复现：在固定版源码的 `tests/` 下运行 `/usr/bin/perl runtests.pl -a -c "$REFERENCE" 11 25 274`，原行 `TESTDONE: 3 tests out of 3 reported OK: 100%`。用 `/usr/bin/perl runtests.pl -a -vc "$REFERENCE" -c "$ADAPTER" "$CASE"` 分别原样运行 `CASE=11/25/274` 以保留逐案日志。适配器只将单独的 `--version` 交给固定版提供夹具元数据；其他参数用 `exec "$CX_BINARY" "$@"` 原样转交 cx。上一阶段在 CLI 拒绝 `--trace-ascii`；本阶段三项均进入 `protocol FAILED:`，各原行 `TESTDONE: 0 tests out of 1 reported OK: 0%`。
+原样复现：在固定版源码的 `tests/` 下运行 `/usr/bin/perl runtests.pl -j3 -a -c "$REFERENCE" 11 25 274`，再运行 `/usr/bin/perl runtests.pl -j3 -a -vc "$REFERENCE" -c "$ADAPTER" 11 25 274`。适配器只将单独的 `--version` 交给固定版提供夹具元数据；其他参数用 `exec "$CX_BINARY" "$@"` 原样转交 CX。双方原行均为 `TESTDONE: 3 tests out of 3 reported OK: 100%`，没有剩余红断言。
 
-三项首个协议差异相同：首请求的 `Host` 后多出 `Connection: close\r\n`（19 字节）。11 的实际 trace 首、次请求头为 105、131 字节，参考为 86、112；响应保留真实 301、200 状态短语并记录 52 字节正文。11 的输出文件为 345 字节，与此前保存的固定版输出 `cmp` 相同。原样 runner 在协议断言停止，不据此称其他断言已通过。
+| 原样用例 | HTTP 状态 | curl 退出码 | 响应文件 |
+|---|---|---|---|
+| 11 | 301、200 | 0 | `curl11.out` 345 字节 |
+| 25 | 6 次 301 | 47 | `curl25.out` 780 字节 |
+| 274 | 301 | 47 | `curl274.out` 138 字节 |
 
-## 线上请求差异和库接口缺口
+三案 stdout 均为空，三个响应文件各自与固定版 `cmp` 相同。原样断言之外，三案 trace 最先不同的是固定版在首个请求头事件之前写 `*   Trying ...` 信息行；CX 不生成该行。去掉时间前缀后，25、274 的 HTTP 事件行一致；11 的 52 字节正文在一次 CX 运行中为单事件，重排后同输入实跑分成 18、34 字节两个事件，参考为单个 52 字节事件。分片差异与 stderr 进度表、诊断措辞均不属于原样断言。
 
-本地回环 `relative` 是最小字节复现：一个带相对 Location 的响应、两个 GET、同一个监听端。以下为一次实际抓取，`\r\n` 表示原始分隔字节：
+## 请求头策略及剩余差异
 
-| 客户端 | 首个请求字节 |
-|---|---|
-| cx，116 字节 | `GET /stage/old?drop=yes HTTP/1.1\r\nHost: 127.0.0.1:43497\r\nConnection: close\r\nUser-Agent: curl/8.23.0\r\nAccept: */*\r\n\r\n` |
-| 固定版，97 字节 | `GET /stage/old?drop=yes HTTP/1.1\r\nHost: 127.0.0.1:43497\r\nUser-Agent: curl/8.23.0\r\nAccept: */*\r\n\r\n` |
+上阶段三个原样用例的首个协议差异是 `Host` 后多出的 `Connection: close\r\n`（19 字节）。本阶段端口选择只省略自动字段；`relative` 对拍首请求双方均为 97 字节。库零值仍发送 `Connection: close`，调用者显式字段原样保留，连接仍按原有策略关闭。
 
 `http.httpc` 的完整头块用于按实际 LF 划分接收头事件；发送事件按实际成功提交的片段、正文事件按解码前观察到的片段记录，不把 TCP 读片当 HTTP 行。数据事件的分片和固定版不保证一致；取消后不虚报后续正文。未观察到数据的连接错误不会生成伪造的信息事件；连接失败可留下空 trace 文件。跟踪目标打不开时转 stderr；跟踪写入失败不替换传输退出码。
 
-`hc_build_request` 自动插入的 `Connection: close` 已由原样测试确认为首个网络差异。省略该字段的可选策略及连接复用另议，本次不改。
-
-待验证：完整 URI/重复 Location 差异，HTTPS 和其他协议、POST 方法变化、凭据转发、`--follow`、`--location-trusted`、`--proto-redir`，以及全量测试和其他平台。原样用例仍红，不销账，不报告总体百分比。
+待验证：完整 URI/重复 Location 差异，HTTPS 和其他协议、POST 方法变化、凭据转发、`--follow`、`--location-trusted`、`--proto-redir`、连接复用，以及全量测试和其他平台。不报告总体覆盖率。
