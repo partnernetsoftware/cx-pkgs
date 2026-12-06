@@ -53,3 +53,13 @@
 验收用固定 GNU 3.8，参考二进制摘要见 [B01](B01.md)，本批预编译候选摘要 `4664be6c22a0e9f93491b83473154b6d810844c0942e516470137e9111667f6a`。`gnu-diff.cx -- B02 REF` 的 22 项对拍全部通过，退出 0；两块 context 补丁用 GNU patch 回放，退出 0，产物与目标逐字节相同。首批回归 22 项、B01 定向 37 项及其 patch 回放均通过，`B01-TZ` 仍退出 1。候选运行同一组上游原样脚本，`basic` 整体通过，`no-newline-at-eof` 和 `filename-quoting` 仍失败；`make check` 总退出 2，不冲抵范围外缺口。
 
 原始证据在独立工作树 `.work/tmp/b02-context-final/`：`context.log`、`b01.log`、`regression.log`、`posix-tz.log`、`upstream.log`、`upstream/`、`locale-*.stdout` 和差分逐例输出。证据清单 `evidence.sha256` 的 SHA-256 为 `eec7e33767801b301a4aba996efd3aef8ec6af9015d650e4c0c41d24ee8a4f9c`。
+
+## 增量 B03：空行渲染与忽略
+
+基点为包仓 `main` 的 `3e790662e8e14c30523a3a905d40bcf67bd032ea`。`--suppress-blank-empty` 只改渲染，`-B/--ignore-blank-lines` 只在匹配完成后标记差异。按固定 GNU 3.8 的 `src/util.c` 的 `print_1_line_nl`、`analyze_hunk` 及 `src/context.c` 的 `find_hunk`：仅 LF 算空行；normal 忽略全空的连续变更，unified 和 copied context 先分块再忽略全空块。下一个全空变更距当前变更严格少于上下文行数才并入，非空变更则允许至多两倍的间距，因此不同块可能共享上下文。只过滤输出，不抹掉两侧行号偏移，也没有为原样用例改选行算法。
+
+固定 GNU 3.8 下 `gnu-diff.cx -- B03 REF` 逐字节对拍 27 项全过，退出 0；无末尾 LF 的补丁经 GNU patch 回放，退出 0，结果与目标字节相等。原样 `no-newline-at-eof` 和 `basic` 通过，`filename-quoting` 仍失败，`make check` 总退出 2。首批回归 22 项、B01 定向 37 项和 B02 定向 22 项全过；B01 和 B02 的补丁回放仍字节相等。没有改原样脚本或范围外失败口径。
+
+原始证据在独立工作树 `.work/tmp/b03-blank-final/`：`regression.log`、`b01.log`、`b02.log`、`b03.log`、`posix-tz.log`、`upstream.log`、`upstream/` 和逐例 stdout/stderr。候选二进制 SHA-256 为 `0961468748376ce2168a2dce755d0613c0b1e23da72e4dcbc79f6bade92fb4a3`；证据清单 `evidence.sha256` 自身摘要为 `4e9e640ea0dfae8c742bf7ead2820da67baa1e76653ad49f841cd41540b22091`。
+
+优先 CX 缺口仍是运行库的 POSIX `TZ` 解析：`B01-TZ` 原样 1 失败，退出 1。修复层为 unisacc `include/time.h`，复现与参考输出见 [B01](B01.md)。本批没有改运行库、预算或非 C/POSIX locale 的标题差异。
