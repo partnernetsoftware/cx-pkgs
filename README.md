@@ -49,19 +49,22 @@ scope and offline checks. `apps/` is reserved for original applications.
 
 ### curl port
 
-Run `cx ports/curl/curl.cx -- [-q] [-f] [-o FILE] [-L] [--max-redirs NUM] http://HOST[:PORT]/PATH`.
+Run `cx ports/curl/curl.cx -- [-q] [-f] [-i] [-o FILE] [-L] [--max-redirs NUM] http://HOST[:PORT]/PATH`.
 The response body is streamed byte-for-byte to stdout or to a file with
-`-o FILE` or `--output FILE` (use `-` for stdout). Diagnostics go to stderr. Without `-f`, a 404 body is
-written normally. With `-f`, status 400 or higher stops before opening the
-output file. Other failures after output starts may leave a partial file.
+`-o FILE` or `--output FILE` (use `-` for stdout). `-i` or `--include` writes
+the original response heads before the body, including interim responses.
+Diagnostics go to stderr. `-f` makes HTTP status 400 or higher return 22
+without the error body. Without `-i` that leaves an existing output file
+untouched; with `-i` the heads have already replaced its contents.
 
 This is a subset, not a drop-in replacement: the URL must explicitly use HTTP.
 HTTPS, URL credentials, authentication, and proxies are not supported.
 Pass `-q` or `--disable` first to skip the default config file. Only the
 options listed in the compatibility matrix are supported in that file.
-By default, a redirect response is written as-is. `-L` or `--location` follows
-HTTP targets and writes only the final body; `--no-location` turns following
-off again. The default maximum is 50, and `--max-redirs -1` removes that limit.
+By default, a redirect response's body is written as-is. `-L` or `--location`
+follows HTTP targets, writes only the final body, and with `-i` includes every
+hop's response heads. `--no-location` turns following off again. The default
+maximum is 50, and `--max-redirs -1` removes that limit.
 See the [compatibility matrix](ports/curl/COMPATIBILITY.md) for tested contracts
 and known differences from upstream.
 
