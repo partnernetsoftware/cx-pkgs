@@ -115,3 +115,11 @@ Linux 用 unisacc 0.2.14、固定 GNU Diffutils 3.8 对拍 42 项全部通过；
 `gnu-diff.cx -- B09 REF` 核对 stdout、stderr 与状态，再用宿主 `cpp` 在宏禁用及启用时分别重建旧、新两侧并逐字节比对。独立对拍原样 `strip-trailing-cr` 的四种格式与夹具，但不替代原样脚本对 Valgrind 的要求。现有预算不变；未实现通用行/组格式、宏名内 `%` 展开、双 `-` 条件输出、目录/文件混合对、`-I` 或其它 locale。
 
 Linux 上用 unisacc 0.2.14 与固定 GNU 3.8 定向对拍 48 项通过；GNU cpp 11.4.0 两次退出 0，分别重建与旧、新输入逐字节相等的结果。另实跑文本匹配预算拒绝，候选退出 2 且标准输出为空。原样 `strip-trailing-cr` 两臂因缺少 Valgrind 退出 77，四种格式的独立对拍通过不计入原样通过数。六个既有原样脚本仍通过，`ignore-matching-lines` 仍仅参考通过。`diff -DFEATURE - -` 输入 `input` 加 LF 时，参考复制输入并退出 0，候选拒绝并退出 2；不计兼容通过。
+
+## 增量 B11：C/POSIX 并排输出
+
+`-y/--side-by-side` 输出共同、替换与单侧行。`-W NUM`、`-WNUM`、`--width=NUM` 和 `--width NUM` 接受 1 至 4096 列，默认 130；重复同宽允许，不同宽报错。上限是端口预算，不是 GNU 的上限。宽度 1 仍输出差异标记。按 C/POSIX 规则以八列为 TAB 停靠点，保留 CR 并重置所在半栏；可打印 ASCII 占一列，高位字节不计列。只有一侧有末尾 LF 时以 `/` 或 `\` 标记；两侧均没有时不补 LF。
+
+`-q` 优先使用摘要，`-s` 在相同文本的双栏之后追加报告；默认二进制仍由首块判定并只报摘要，`-a` 才强制文本。与 normal、unified、copied context 和条件合并选项冲突。复用现有文本比较预算。其它 locale 的高位文本不走错误的等宽截断，显式退出 2；未实现 UTF-8 显示宽度、`--suppress-common-lines`、`--left-column` 或输出 TAB 格式选项。
+
+验收入口 `gnu-diff.cx -- B11 REF`，以固定 GNU 3.8 比较 C/POSIX 下的原始 stdout、stderr 和退出码；端口宽度上限与非 C/POSIX 高位拒绝另验，不计入 GNU 字节兼容。既有 `B01-TZ`、ENOTDIR 文案和原样脚本结果单列。
