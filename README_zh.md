@@ -45,8 +45,8 @@
 
 ### curl 移植版
 
-用法：`cx ports/curl/curl.cx -- [-f] [-o FILE] [-L] [--max-redirs NUM] http://HOST[:PORT]/PATH`。
-响应体逐字节流式写入 stdout 或 `-o` 指定的文件（`-o -` 选择 stdout），
+用法：`cx ports/curl/curl.cx -- [-q] [-f] [-o FILE] [-L] [--max-redirs NUM] http://HOST[:PORT]/PATH`。
+响应体逐字节流式写入 stdout 或 `-o FILE`、`--output FILE` 指定的文件（`-` 选择 stdout），
 诊断写 stderr。不加 `-f` 时，404 的响应体照常写出。加 `-f` 后，状态码
 达到 400 就中止，不打开输出文件。开始输出后发生其他错误，可能留下不完整的文件。
 
@@ -54,6 +54,7 @@
 URL 中的凭据、认证和代理。不加 `-L` 时照常输出重定向响应体；`-L` 或
 `--location` 跟随 HTTP 目标并且只输出最终响应体，`--no-location` 可再次关闭。
 默认最多跟随 50 次，`--max-redirs -1` 不限制跳数。
+首参数用 `-q` 或 `--disable` 可跳过默认配置文件。配置文件只支持兼容矩阵列出的选项。
 已验证的行为和已知上游差异见[兼容矩阵](ports/curl/COMPATIBILITY.md)。
 
 退出码：`0` 成功；`1` 不支持的协议或未单独映射的 HTTP 客户端错误；
