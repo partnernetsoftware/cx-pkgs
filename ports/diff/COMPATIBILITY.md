@@ -23,7 +23,7 @@
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
 | 双操作数与流 | 文件对、单/双 `-`、`/dev/null`、管道/FIFO、特殊文件及伪常规文件，stdin 消耗行为、同一文件身份、空与未终止行；`--` 不取消 `-` 代表 stdin | 只读 stat 有界且内容长度一致的普通文件；`-- -` 按路径处理 | `stdin`、`brief-vs-stat-zero-kernel-lies`、`basic`、`bignum`；补非定位输入与报错、重复 stdin |
 | 目录比较与递归 | 目录对和目录/文件两方向、`-r/--recursive`、`-S/--starting-file`、`-N/--new-file`、`-P/--unidirectional-new-file`；子目录及仅一侧条目、类型不匹配、末尾斜杠和目录错误 | 部分实现 | 普通文件与目录比较见 B04/B17/B18/B19/START；非递归缺根未覆盖 |
-| 目录选择与排序 | `-x/--exclude`，`-X/--exclude-from`（含读取错误），`--ignore-file-name-case`，`--no-ignore-file-name-case`；重复模式、名称冲突、locale 排序及并列顺序 | 部分实现 | C/POSIX basename 排除见 EXCLUDE；`colliding-file-names`、`strcoll-0-names` 不由本批解决 |
+| 目录选择与排序 | `-x/--exclude`，`-X/--exclude-from`（含读取错误），`--ignore-file-name-case`，`--no-ignore-file-name-case`；重复模式、名称冲突、locale 排序及并列顺序 | 部分实现 | C/POSIX basename 排除与普通命名模式文件见 EXCLUDE、EXCLUDE-FROM；`colliding-file-names`、`strcoll-0-names` 不由这两批解决 |
 | 多操作数 | `--from-file`、`--to-file`；固定端为文件或目录，多个操作数的输出顺序、一个比较出错时的继续与聚合行为、无操作数及组合 | 未实现 | 补两方向与混合结果差分，不用普通双文件用例替代 |
 | 符号链接 | 默认随链接、`--no-dereference` 比较链值和类型；悬挂链接、环、目标相同/不同的组合；递归交互 | 仅打开最终可读常规文件的链接，未做 GNU 对拍 | `no-dereference`、`excess-slash`；补默认随链接和环 |
 | 算法与资源 | `-d/--minimal`，`--horizon-lines`，`-H/--speed-large-files`；`-h` 与 `--inhibit-hunk-merge` 的兼容空操作；组选行、长行、大文件、多重复行、稀疏/密集变更及错误路径 | LCS 决策不同；1 MiB、8192 行、4096 字节路径、4194304 单元及 32 MiB 匹配计费上限比 GNU 更严格的部分全部计缺口 | `large-subopt`、`basic`；补每道旧预算的临界前/等于/越过（含普通文件名和多级路径）、稀疏/重复输入，参考成功而候选拒绝必判失败 |
@@ -222,4 +222,10 @@ normal、unified、context 的标题、范围和正文采用默认配色及逐�
 
 `-x PAT` 和 `--exclude=PAT` 可重复，按每层单个名称匹配；任一模式匹配即略过该合并项，匹配目录则不进入整支。顶层文件和目录对文件不应用有效模式。完整快照与根 FD 核验不变；每个合并名先扣目录预算，再应用根层 `-S` 和 `-x`，最后才查询保留项。`-N/-P` 缺失语义不变。
 
-只支持有效的 `LC_CTYPE`、`LC_COLLATE` 为 C/POSIX；未知命名类和超限模式退出 2，既有帮助/版本早停不受影响。最多 16 条、每条 256 字节、累计 2048 字节；预扫、编译和整条命令的匹配共享 16777216 工作单位。耗尽时退出 2，不查询当前或后续名称的元数据，保留已经写出的输出，不保证原子性。未实现 `-X`、其他 locale 及 GNU 未知命名类顺序行为。验收入口 `gnu-diff.cx -- EXCLUDE REF`，需使用非特权用户。
+只支持有效的 `LC_CTYPE`、`LC_COLLATE` 为 C/POSIX；未知命名类和超限模式退出 2，既有帮助/版本早停不受影响。最多 16 条、每条 256 字节、累计 2048 字节；预扫、编译和整条命令的匹配共享 16777216 工作单位。耗尽时退出 2，不查询当前或后续名称的元数据，保留已经写出的输出，不保证原子性。不支持其他 locale 及 GNU 未知命名类顺序行为。验收入口 `gnu-diff.cx -- EXCLUDE REF`，需使用非特权用户。
+
+## 增量 EXCLUDE-FROM：普通命名模式文件
+
+`-X FILE` 与 `--exclude-from=FILE` 按选项顺序立即读取文件；打开、读取、关闭及来源限额错误退出 2，不被后续帮助或版本掩盖。先遇信息选项则不访问后续来源。LF 分行，允许末行未终止，只去尾部 C/POSIX 空白并跳过空行；读到 NUL 的文本错误在信息选项早停之后检查。
+
+只接受普通命名文件（包括 `./-`），拒绝标准输入 `-`、最终分量链接及特殊文件。POSIX 使用非阻塞、不跟随最终链接的打开方式，核所读描述符的类型及身份；不限制中间路径分量，不保证普通文件系统读取时限或原子性。Windows 在打开前拒绝该选项。来源最多 8 次，重复和空文件也计；全命令最多读取 4096 原始字节，另探一个字节判超限。文件模式与 `-x` 共用原有模式及工作限额，文件读取和分行也扣同一工作额。验收入口 `gnu-diff.cx -- EXCLUDE-FROM REF`，需使用非特权用户。
