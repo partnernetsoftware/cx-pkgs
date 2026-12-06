@@ -29,6 +29,14 @@ Linear-time Pike VM regular expression engine for `.cx` (`#pragma cx use regex.r
 - Flags: `RX_ICASE` (ASCII case folding), `RX_MULTILINE`
 - **Not supported in v1**: Backreferences (`\1`..`\9`) are rejected at compile time with `RX_E_UNSUP`.
 
+## 可选 GNU BRE 字节搜索
+
+`rx_compile_bre(pat, patlen, prog, progcap, err, errcap)` 编译单个模式，后续用 `rx_work_size` 和 `rx_search(prog, bytes, len, 0, 0, 0, work, workcap)` 判定是否匹配。原 `rx_compile` 仍使用旧 Pike 方言。模式和待搜索记录以长度定界，允许 NUL 和高位字节；按 C locale 处理，不传记录分隔 LF。模式内未转义的 LF 是分支。接口不承诺 GNU 捕获区间或最长匹配顺序。
+
+支持 `\(...\)`、`\|`、`*`、`\+`、`\?`、`\{m,n\}`（包括单侧省略）、C locale 命名类、范围、反类及有上下文的 `^`、`$`。未转义的 `()+?|{}` 是普通字节。非法模式用 `RX_E_SYNTAX`；尚不支持的反向引用、边界转义、排序元素和等价类、叠加量词用 `RX_E_UNSUP`，不回退成字面或不匹配。预算超限用 `RX_E_LIMIT`：模式最多 65536 字节、显式重复计数最多 256、最多 15 个捕获组；编译或执行缓冲不足用 `RX_E_NOMEM`。仍使用有界 Pike VM，不做回溯。
+
+不支持多模式联合编译及诊断、完整反向引用验证、非 C locale；不作为切换 `diff -I` 或 `grep` 默认方言的依据。`cx pkgs/regex/check-regex.cx --` 跑离线检查；附绝对证据目录、固定 GNU diff 与 GNU grep 路径，可核两臂同一模式的匹配与拒绝，并保留原始输出。
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.
