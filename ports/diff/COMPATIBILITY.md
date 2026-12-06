@@ -43,3 +43,13 @@
 实现无格式选项时默认 normal 及 `--normal`，和 `-u`、`-U NUM`、`--unified`、`--unified=NUM`、`-L/--label`（一或两个标签）；保留 `--` 选项终止。匹配 `LC_ALL=C` 下该合同的 GNU 输出、时间戳与引号、可选/必选参数绑定、错误退出和 stderr。输入仅限两侧常规文件；该分批范围不减少总矩阵，已知预算及其余语义仍是明确缺口。
 
 验收从包仓根执行 `timeout 55s cx ports/diff/tests/check-diff.cx --` 及 `timeout 85s cx ports/diff/tests/gnu-diff.cx -- B01 REF`，`REF` 为固定归档构建的绝对路径。保留首批 22 项行为断言；逐例比较 stdout、stderr、状态，并用 GNU patch 无模糊回放多块补丁。另用 `B01-TZ` 入口单列尚红的 POSIX `TZ` 字符串对拍。上游 `basic`、`no-newline-at-eof`、`filename-quoting` 原脚本状态与 B01 定向对拍分开报告；范围外失败不得计作通过。
+
+重排交付：以包仓 `main` 的 `008bc27ac34aaa488fc7182f7bc9e4e5def1f780` 为基点，B01 可快进到 `9cb7cacdf8285edb84b23fb32543dd7d4d3ef455`。旧候选 `2804e287835f0e5e3931d44deef2bf8be21d17a5` 保留为证据锚。新基点首批 22 通过、B01 定向 37 通过且补丁回放字节相等；`B01-TZ` 原样 1 失败。原始日志在独立工作树 `.work/tmp/b01-rebased-9cb7cac/`；其中证据清单 SHA-256 为 `5a44e3cf2022620e00c0638a94d2038ac6e34abcf03e8b6a59caf2103ff7303f`。
+
+## 增量 B02：常规双文件的 copied context
+
+新增 `-c`、`-C NUM`、`--context[=NUM]`。两侧使用各自的闭区间和行前缀；只有插入或只有删除时，省掉未改的一侧正文但保留该侧范围。复用 unified 的变更分块和路径转义，保留无末尾 LF 标记及既有预算。C/POSIX locale 下使用 GNU 的 `Sat Jan  1 00:00:00 2000` 式时间戳；非 C/POSIX locale 仍是缺口。在 `LC_ALL=en_US.utf8 TZ=UTC` 下对同一纳秒夹具实跑 `-c a b`，固定 GNU 输出 `2000-01-01 00:00:00.123456789 +0000`，候选仍输出上述 C 样式，两臂均退出 1。未改 CX 运行库或 B01-TZ 预期。
+
+验收用固定 GNU 3.8，参考二进制摘要见 [B01](B01.md)，本批预编译候选摘要 `4664be6c22a0e9f93491b83473154b6d810844c0942e516470137e9111667f6a`。`gnu-diff.cx -- B02 REF` 的 22 项对拍全部通过，退出 0；两块 context 补丁用 GNU patch 回放，退出 0，产物与目标逐字节相同。首批回归 22 项、B01 定向 37 项及其 patch 回放均通过，`B01-TZ` 仍退出 1。候选运行同一组上游原样脚本，`basic` 整体通过，`no-newline-at-eof` 和 `filename-quoting` 仍失败；`make check` 总退出 2，不冲抵范围外缺口。
+
+原始证据在独立工作树 `.work/tmp/b02-context-final/`：`context.log`、`b01.log`、`regression.log`、`posix-tz.log`、`upstream.log`、`upstream/`、`locale-*.stdout` 和差分逐例输出。证据清单 `evidence.sha256` 的 SHA-256 为 `eec7e33767801b301a4aba996efd3aef8ec6af9015d650e4c0c41d24ee8a4f9c`。
