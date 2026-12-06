@@ -22,7 +22,7 @@
 | 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 部分实现 | `-I` 的普通双文件和 C/POSIX 约束见 B10；其它输入、格式和多字节语义仍有缺口 |
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
 | 双操作数与流 | 文件对、单/双 `-`、`/dev/null`、管道/FIFO、特殊文件及伪常规文件，stdin 消耗行为、同一文件身份、空与未终止行；`--` 不取消 `-` 代表 stdin | 只读 stat 有界且内容长度一致的普通文件；`-- -` 按路径处理 | `stdin`、`brief-vs-stat-zero-kernel-lies`、`basic`、`bignum`；补非定位输入与报错、重复 stdin |
-| 目录比较与递归 | 目录对和目录/文件两方向、`-r/--recursive`、`-S/--starting-file`、`-N/--new-file`、`-P/--unidirectional-new-file`；子目录及仅一侧条目、类型不匹配、末尾斜杠和目录错误 | 部分实现 | 普通文件与目录比较见 B04/B17/B18/B19；非递归缺根与 `-S` 未覆盖 |
+| 目录比较与递归 | 目录对和目录/文件两方向、`-r/--recursive`、`-S/--starting-file`、`-N/--new-file`、`-P/--unidirectional-new-file`；子目录及仅一侧条目、类型不匹配、末尾斜杠和目录错误 | 部分实现 | 普通文件与目录比较见 B04/B17/B18/B19/START；非递归缺根未覆盖 |
 | 目录选择与排序 | `-x/--exclude`，`-X/--exclude-from`（含读取错误），`--ignore-file-name-case`，`--no-ignore-file-name-case`；重复模式、名称冲突、locale 排序及并列顺序 | 未实现 | `colliding-file-names`、`strcoll-0-names`；补排除模式、多字节名称和排序 |
 | 多操作数 | `--from-file`、`--to-file`；固定端为文件或目录，多个操作数的输出顺序、一个比较出错时的继续与聚合行为、无操作数及组合 | 未实现 | 补两方向与混合结果差分，不用普通双文件用例替代 |
 | 符号链接 | 默认随链接、`--no-dereference` 比较链值和类型；悬挂链接、环、目标相同/不同的组合；递归交互 | 仅打开最终可读常规文件的链接，未做 GNU 对拍 | `no-dereference`、`excess-slash`；补默认随链接和环 |
@@ -211,3 +211,9 @@ normal、unified、context 的标题、范围和正文采用默认配色及逐�
 已打开的父目录中，相对查询或打开遇到 `EACCES` 时，按左、右顺序诊断，跳过该项而继续后续兄弟。递归子目录若因权限不能打开或枚举，跳过整个子目录，父帧继续；任何局部错误均使最终退出 2。顶层失败、写失败、预算和其他未分类错误仍停止；之前出现的局部错误不会吞掉后来的硬停止。已经写出的内容保留。
 
 仍以相对 no-follow 查询和打开后身份复核为准；不把 EACCES 转成 `-N/-P` 缺失侧。只在一侧的名字仍先查元数据，不复制 GNU 直接报 `Only in` 的绕过。没有改变链接、读错、ENOTDIR 或现有预算。验收入口 `gnu-diff.cx -- B23 REF`，使用非特权用户。
+
+## 增量 START：目录比较的根层起点
+
+`-S NAME` 或 `--starting-file=NAME` 只在目录比较的根层跳过按 C/POSIX 无符号字节序小于 `NAME` 的条目；等于起点的条目照常比较。`NAME` 可不存在，空串不筛选；重复同值允许，异值退出 2。递归子层、直接文件及顶层目录对文件不应用起点。
+
+先验证并枚举根目录，完整快照和整树条目预算不变；已枚举的合并条目先计费再筛选。跳过项不作相对查询或打开，保留项沿用拒链、身份复核和局部权限处理；`-rP` 的右根缺失仍报错。未实现 `-x/-X` 或其他 locale 的排序。验收入口 `gnu-diff.cx -- START REF`，使用非特权用户。
