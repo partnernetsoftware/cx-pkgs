@@ -57,6 +57,11 @@ Diagnostics go to stderr. `-f` makes HTTP status 400 or higher return 22
 without the error body. Without `-i` that leaves an existing output file
 untouched; with `-i` the heads have already replaced its contents.
 
+`--trace-ascii FILE` records the observed cleartext HTTP bytes. Use `-` to
+send the trace to stdout alongside any response output there. `--trace-time`
+adds a local `HH:MM:SS.ffffff` timestamp. DNS, TLS, connection reuse and
+other informational trace messages are not emitted.
+
 This is a subset, not a drop-in replacement: the URL must explicitly use HTTP.
 HTTPS, URL credentials, authentication, and proxies are not supported.
 Pass `-q` or `--disable` first to skip the default config file. Only the
