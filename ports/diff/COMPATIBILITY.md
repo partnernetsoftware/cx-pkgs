@@ -63,3 +63,11 @@
 原始证据在独立工作树 `.work/tmp/b03-blank-final/`：`regression.log`、`b01.log`、`b02.log`、`b03.log`、`posix-tz.log`、`upstream.log`、`upstream/` 和逐例 stdout/stderr。候选二进制 SHA-256 为 `0961468748376ce2168a2dce755d0613c0b1e23da72e4dcbc79f6bade92fb4a3`；证据清单 `evidence.sha256` 自身摘要为 `4e9e640ea0dfae8c742bf7ead2820da67baa1e76653ad49f841cd41540b22091`。
 
 优先 CX 缺口仍是运行库的 POSIX `TZ` 解析：`B01-TZ` 原样 1 失败，退出 1。修复层为 unisacc `include/time.h`，复现与参考输出见 [B01](B01.md)。本批没有改运行库、预算或非 C/POSIX locale 的标题差异。
+
+## 增量 B04：双目录配对、递归与缺失文件
+
+以 `82456b75cb2b8475705cca94d59c105027637164` 为基点。按 GNU `src/dir.c`、`src/diff.c` 的 C locale 合同对比正常目录对；两个快照按无符号名称字节排序后合并，递归只进入同名目录，常规文件沿用既有输出。`-N` 只将 `ENOENT` 的缺失常规文件一侧合成为内存空输入和 epoch。目录摘要保留原样路径字节，文件差异的命令回显和补丁头使用引用。验收入口 `timeout 55s cx ports/diff/tests/gnu-diff.cx -- B04 REF`，须以非特权用户运行以覆盖读取权限错误。
+
+仍缺 GNU 的单侧整棵子目录递归、混合目录与文件、默认链接跟随与 `--no-dereference`、非 C locale 排序和其它未实现选项。GNU 可在一项失败后继续比较；端口遇首错停止。新增目录预算也算兼容缺口。端口复用 `sys.posix`：`sy_openat_read_nofollow` 保护最终分量并避免 FIFO 阻塞，打开后核文件类型、设备和 inode；`sy_dir_names` 枚举已打开目录。接口仍缺描述符相对的不随链接 stat，不能保证并发修改期间路径查询与快照原子一致。Windows 无不随链接打开接口，macOS 的目录快照未实跑。POSIX `TZ` 缺口仍归 CX 运行库，本批不改。
+
+实测 CX 诊断缺口：创建普通文件 `a` 与 `b` 后运行 `diff -uN a/child b`，两臂均退出 2 且标准输出为空，GNU 3.8 诊断为 `diff: a/child: Not a directory`，CX 为 `diff: a/child: Unknown error`。`std/sys/io.cx` 的 `sy_strerror` 直接转调 unisacc `include/stdio.h` 的 `strerror`，后者未表列 `ENOTDIR`，责任在运行库。定向验收单列状态与文案，不把该项标准错误记为字节相等。
