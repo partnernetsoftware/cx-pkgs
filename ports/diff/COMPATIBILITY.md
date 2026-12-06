@@ -99,3 +99,11 @@ Linux 用 unisacc 0.2.14 对固定 GNU 3.8，B06 逐字节对拍 24 项通过，
 比较只用原始行上的游标，不分配规范化副本，原始内容供 normal、unified 和 copied context 输出。`-q` 不能用裸字节推出文本不同；二进制仍按字节。矩阵空白比较按两侧原始字节长度计费，预算拒绝仍是兼容缺口。定向入口 `gnu-diff.cx -- B07 REF` 对拍原始输出；补丁回放逐字节核对保留旧侧被忽略空白、应用有效变更后的结果，而不是要求补丁复制未报告的差异。
 
 Linux 上用 unisacc 0.2.14 与固定 GNU 3.8 逐字节对拍 50 项通过。另验空白模式在矩阵预算耗尽时无标准输出、退出 2；GNU patch 2.7.6 以零模糊回放 `-wu`，结果和预期逐字节相等。原样 `basic`、`no-newline-at-eof`、`filename-quoting`、`binary`、`brief-vs-stat-zero-kernel-lies`、`stdin` 两臂均通过；仍不改变上游全矩阵分母。
+
+## 增量 B08：C/POSIX 大小写与行尾 CR
+
+`-i/--ignore-case` 依 GNU 3.8 `src/io.c` 与 `src/util.c` 的 C/POSIX 规则比较 ASCII 大小写，组合时先遵循既有空白规则，不折叠输出。`--strip-trailing-cr` 依 `prepare_text` 在文本缓冲中删除每个紧邻原始 LF 的一个 CR，发生在二进制探测之后。转换后的内容既用于匹配，也用于 normal、unified 和 copied context，未紧靠 LF 的 CR 保留。`-q/-s` 继承文本判定；默认二进制仍按原始字节比较，`-a` 才令首块含 NUL 的输入走文本处理。
+
+`gnu-diff.cx -- B08 REF` 对拍比较、诊断和渲染，补丁以 LF 旧文件回放，结果保留被忽略的旧侧大小写并使用转换后的新行。没有新增预算豁免，也没有实现其它 locale、`-I` 或 `-D`。上游 `strip-trailing-cr` 含 `-D` 项并要求 Valgrind；定向对拍不能替代该脚本的原样结果。
+
+Linux 用 unisacc 0.2.14、固定 GNU Diffutils 3.8 对拍 42 项全部通过；另跑 `LC_ALL=POSIX` 的 `-qsi --strip-trailing-cr`，两臂退出 0 且标准输出一致。GNU patch 2.7.6 零模糊回放字节相等。六个既有原样脚本两臂通过；`strip-trailing-cr` 原样两臂因缺少 Valgrind 跳过，退出 77；`ignore-matching-lines` 参考通过、候选失败。另实跑 `-aDfoo --strip-trailing-cr`，参考退出 1、候选拒绝并退出 2；`en_US.utf8` 下 copied context 标题时间格式仍不一致。跳过和范围外失败均不计兼容通过。
