@@ -58,6 +58,12 @@ URL 决定验证身份，拨号覆盖和 HTTP Host 不参与。IP 仅匹配证�
 
 高指数用例由 OpenSSL 实际签发，直接用 CX 不带预算的签名原语核验证书签发签名，再要求 `hc_verify_chain_identity` 预扣拒绝。证据仅针对签发链验签，不代表 TLS `CertificateVerify` 路径。固定主机 OpenSSL 验签路径对这种指数返回 `bad e value`，不作为该样本的通过依据。
 
+## TLS CertificateVerify 工作上限
+
+握手用叶公钥验证 `CertificateVerify` 时单独限制 RSA 为 2 个单位，复用签发链的权重公式，但不动用其余额。普通 RSA 和 P-256 行为不变。两个既有 RSA 方案均在检查签名的基础编码和数值范围后、模幂前限额；RSA-4096 的 162 位指数恰好可用，163 位指数超限。超限令 TLS 客户端进入失败态，HTTP 层返回 `HC_ETLS_LIMIT`，不会发送客户端 `Finished` 或 HTTP。格式错误、可预算内的坏签名和未知算法保持原有错误行为。此上限不限制公钥解析、PEM 摄入或总耗时，不改变信任策略。
+
+从包仓根运行 `timeout -k 2s 48s cx pkgs/http/fixtures/replay-https-certificate-verify-budget.cx --`。回放采用既有固定 ServerHello 与 EncryptedExtensions，使用临时合法签发的 RSA 叶及真实转录签名；正负回环按同 DER 叶、仅 pin 与显式 CA 验证。预期 `CHECK_CV_BOUNDARY failed=0`。夹具仅监听 IPv4 回环，日志包含证书有效窗、指纹和运行时间，耗时不作为通过阈值。
+
 ## HTTPS 端口启用前独立风险
 
 (1) 名称约束只实现 DNS/IP 子集；证书策略、DN 归一化和通用路径构建未实现。按对端提供的顺序和本地锚检查，不宣称完成 RFC 路径验证。
