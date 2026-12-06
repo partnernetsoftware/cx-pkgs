@@ -29,6 +29,13 @@ enum {
     HC_MAX_CERT_DER    = 8192
 };
 
+enum { HC_VERIFY_SCAN_LIMIT = 4096, HC_VERIFY_SIG_LIMIT = 12, HC_VERIFY_NAME_LIMIT = 1048576 };
+
+typedef struct {
+    unsigned scans, signatures;
+    unsigned long names;
+} HcVerifyBudget;
+
 typedef struct {
     unsigned char *der;
     long derlen;
@@ -218,11 +225,29 @@ static int hcx_self_issued(const cs_x509 *cert) {
     return hcx_bytes_eq(cert->subject, cert->subjectlen, cert->issuer, cert->issuerlen);
 }
 
+/* Return the library signature result; resource exhaustion is terminal at each caller. */
+static int hcx_verify_sig(HcVerifyBudget *budget, const cs_x509 *child, const cs_x509 *issuer) {
+    unsigned units = cs_x509_sig_units(child, issuer);
+    if (units > budget->signatures) return HC_ETLS_LIMIT;
+    budget->signatures -= units;
+    return cs_x509_verify_sig(child, issuer);
+}
+
 /* The issuer's subtree policy applies only to its already verified descendants. */
-static int hcx_name_policy(const cs_x509 *issuer, const cs_x509 *prefix, int count, int dns_identity) {
+static int hcx_name_policy(const cs_x509 *issuer, const cs_x509 *prefix, int count, int dns_identity,
+                           HcVerifyBudget *budget) {
     if (!issuer->nc_permitted.n && !issuer->nc_excluded.n) return HC_OK;
+    if (issuer->nc_unsupported) return HC_ETLS_UNSUPPORTED;
+    unsigned long work = issuer->nc_subtree_count + issuer->nc_permitted.n + issuer->nc_excluded.n;
     for (int i = 0; i < count; i++) {
         if (i && hcx_self_issued(&prefix[i])) continue;
+        /* Each applicable SAN can traverse both lists, including subtrees of other forms. */
+        unsigned long names = (issuer->nc_forms & CS_X509_NC_DNS ? prefix[i].san_dns_count : 0) +
+                              (issuer->nc_forms & CS_X509_NC_IP ? prefix[i].san_ip_count : 0);
+        unsigned long bytes = prefix[i].sanlen;
+        if (bytes > budget->names || (work && names > (budget->names - bytes) / work))
+            return HC_ETLS_LIMIT;
+        budget->names -= bytes + names * work;
         int rc = cs_x509_check_names(issuer, &prefix[i], !i && dns_identity);
         if (rc) return rc == -ENOSYS ? HC_ETLS_UNSUPPORTED : HC_ETLS_CHAIN;
     }
@@ -239,6 +264,7 @@ int hc_verify_chain_identity(const unsigned char *const *ders, const long *derle
     int i, r, unsupported = 0, expired_anchor = 0;
     int has_pins = (pins && npins > 0);
     int has_ts   = (ts && ts->count > 0);
+    HcVerifyBudget budget = {HC_VERIFY_SCAN_LIMIT, HC_VERIFY_SIG_LIMIT, HC_VERIFY_NAME_LIMIT};
 
     if (!has_pins && !has_ts) return HC_ETLS_NOTRUST;
     if (!ders || !derlens || ncerts <= 0 || ncerts > HC_MAX_CHAIN_CERTS)
@@ -271,7 +297,8 @@ int hc_verify_chain_identity(const unsigned char *const *ders, const long *derle
          * certificates as a CA path or applying their extension semantics. */
         if (!has_ts) {
             for (i = 0; i + 1 < ncerts; i++) {
-                r = cs_x509_verify_sig(&certs[i], &certs[i + 1]);
+                r = hcx_verify_sig(&budget, &certs[i], &certs[i + 1]);
+                if (r == HC_ETLS_LIMIT) return r;
                 if (r == -ENOSYS || r == -ERANGE) return HC_ETLS_UNSUPPORTED;
                 if (r != 0) return HC_ETLS_CHAIN;
             }
@@ -288,6 +315,8 @@ int hc_verify_chain_identity(const unsigned char *const *ders, const long *derle
     for (i = 0; i < ncerts; i++) {
         int j;
         for (j = 0; j < ts->count; j++) {
+            if (!budget.scans) return HC_ETLS_LIMIT;
+            budget.scans--;
             const HcRootCert *rc = &ts->items[j];
             if (rc->derlen == derlens[i] && memcmp(rc->der, ders[i], (size_t)rc->derlen) == 0) {
                 if (cs_x509_valid_at(&rc->cert, now_s) != 1) return HC_ETLS_EXPIRED;
@@ -298,13 +327,16 @@ int hc_verify_chain_identity(const unsigned char *const *ders, const long *derle
         /* Add the current cert only for its issuer, never to its own limit. */
         if (i > 0 && !hcx_self_issued(&certs[i])) below++;
         for (j = 0; j < ts->count; j++) {
+            if (!budget.scans) return HC_ETLS_LIMIT;
+            budget.scans--;
             const HcRootCert *rc = &ts->items[j];
             if (!hcx_bytes_eq(certs[i].issuer, certs[i].issuerlen,
                               rc->cert.subject, rc->cert.subjectlen))
                 continue;
             if (cs_x509_ca(&rc->cert) != 1) continue;
             if (!hcx_server_usage(&rc->cert, CS_X509_KU_KEY_CERT_SIGN)) continue;
-            r = cs_x509_verify_sig(&certs[i], &rc->cert);
+            r = hcx_verify_sig(&budget, &certs[i], &rc->cert);
+            if (r == HC_ETLS_LIMIT) return r;
             if (getenv("HC_TLS_DEBUG"))
                 fprintf(stderr, "[hc_x509] level=%d root=%d sigalg-len=%ld verify=%d\n",
                         i, j, (long)certs[i].sigalglen, r);
@@ -312,7 +344,8 @@ int hc_verify_chain_identity(const unsigned char *const *ders, const long *derle
                 if (cs_x509_valid_at(&rc->cert, now_s) != 1) { expired_anchor = 1; continue; }
                 if (!hcx_path_len_allows(&rc->cert, below)) { anchor_constraint_failed = 1; continue; }
                 if (rc->cert.unsupported_extensions) { unsupported = 1; continue; }
-                int names = hcx_name_policy(&rc->cert, certs, i + 1, peer->dns != 0);
+                int names = hcx_name_policy(&rc->cert, certs, i + 1, peer->dns != 0, &budget);
+                if (names == HC_ETLS_LIMIT) return names;
                 if (names == HC_ETLS_UNSUPPORTED) { unsupported = 1; continue; }
                 if (names != HC_OK) { anchor_constraint_failed = 1; continue; }
                 if (prefix_name_policy != HC_OK) return prefix_name_policy;
@@ -327,15 +360,18 @@ int hc_verify_chain_identity(const unsigned char *const *ders, const long *derle
             if (!hcx_bytes_eq(certs[i].issuer, certs[i].issuerlen,
                               certs[i + 1].subject, certs[i + 1].subjectlen))
                 return HC_ETLS_CHAIN;
-            r = cs_x509_verify_sig(&certs[i], &certs[i + 1]);
+            r = hcx_verify_sig(&budget, &certs[i], &certs[i + 1]);
+            if (r == HC_ETLS_LIMIT) return r;
             if (getenv("HC_TLS_DEBUG"))
                 fprintf(stderr, "[hc_x509] link=%d sigalg-len=%ld verify=%d\n",
                         i, (long)certs[i].sigalglen, r);
             if (r == -ENOSYS || r == -ERANGE) return HC_ETLS_UNSUPPORTED;
             if (r != 0) return HC_ETLS_CHAIN;
             if (!hcx_path_len_allows(&certs[i + 1], below)) return HC_ETLS_CHAIN;
-            if (prefix_name_policy == HC_OK)
-                prefix_name_policy = hcx_name_policy(&certs[i + 1], certs, i + 1, peer->dns != 0);
+            if (prefix_name_policy == HC_OK) {
+                prefix_name_policy = hcx_name_policy(&certs[i + 1], certs, i + 1, peer->dns != 0, &budget);
+                if (prefix_name_policy == HC_ETLS_LIMIT) return prefix_name_policy;
+            }
             path_unsupported |= certs[i + 1].unsupported_extensions;
         }
     }
