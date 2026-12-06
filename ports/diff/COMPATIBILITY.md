@@ -91,3 +91,11 @@ GNU 3.8 `src/diff.c` 将单个 `-` 绑定到 FD 0，按当前墙钟生成无标�
 `gnu-diff.cx -- B06 REF` 用共用打开描述符核剩余字节，核对成功和失败后的管道标志，并分别比较真实读错、EOF、预算和截止。`stdin` 与 `binary` 的原样脚本单列；通过不抵销命名 FIFO、其它设备、跨平台和预算缺口。
 
 Linux 用 unisacc 0.2.14 对固定 GNU 3.8，B06 逐字节对拍 24 项通过，另有 4 项端口拒绝金样通过。双 `-` 在常规文件和管道的共用描述符夹具均保留下一字节；单 `-` 在非零偏移只读剩余内容。原样 `stdin`、`binary`、`basic`、`no-newline-at-eof`、`filename-quoting`、`brief-vs-stat-zero-kernel-lies` 两臂均通过。
+
+## 增量 B07：C/POSIX 空白等价
+
+按固定 GNU 3.8 `src/diff.c` 的优先级解析 `-w/-b/-Z/-E` 和长别名，依据 `src/io.c` 的首轮列与 `src/util.c` 的行比较、空行判断。`-E` 默认停靠间隔为 8，CR 与退格在首轮显示列和比较列上的差异按固定参考保留。`-EZ` 的行内 TAB 与等宽空格仍不等价；`-Z/-b/-w` 可令只缺最后 LF 的行相等。`-B` 仅在叠加 `-Z/-b/-w` 时把纯空白内容算作空行。不包含 `-I`、`-i`、`--strip-trailing-cr`、`--tabsize`、其它 locale 或组选行算法迁移。
+
+比较只用原始行上的游标，不分配规范化副本，原始内容供 normal、unified 和 copied context 输出。`-q` 不能用裸字节推出文本不同；二进制仍按字节。矩阵空白比较按两侧原始字节长度计费，预算拒绝仍是兼容缺口。定向入口 `gnu-diff.cx -- B07 REF` 对拍原始输出；补丁回放逐字节核对保留旧侧被忽略空白、应用有效变更后的结果，而不是要求补丁复制未报告的差异。
+
+Linux 上用 unisacc 0.2.14 与固定 GNU 3.8 逐字节对拍 50 项通过。另验空白模式在矩阵预算耗尽时无标准输出、退出 2；GNU patch 2.7.6 以零模糊回放 `-wu`，结果和预期逐字节相等。原样 `basic`、`no-newline-at-eof`、`filename-quoting`、`binary`、`brief-vs-stat-zero-kernel-lies`、`stdin` 两臂均通过；仍不改变上游全矩阵分母。
