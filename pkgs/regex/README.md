@@ -79,6 +79,14 @@ Pike 在参数和工作区检查通过后，从指令数、捕获槽数、剩余
 
 `rx_bre_test_metered` 是独立的选择性入口；参数与预算入口相同，另在 `&budget` 前传单记录 `unsigned long long record_work`。在参数和空间验证通过后，按单次额度、共享余额和后端硬上限三者的最小值执行，只扣已执行的工作。Pike 硬上限 `RX_BRE_PIKE_MAX_WORK` 为 4194304 单位，反向引用仍用 `RX_BACKREF_MAX_WORK`。Pike 在初始化、推进位置、检查线程、处理闭包和保存匹配结果前扣费；这些单位不是机器指令或时间。一次扣费不足不会欠扣，也不把中断当成未匹配。沿用原 Pike 的匹配终止策略；旧 `rx_search`、`rx_match` 和预扣入口仍用不含计费的执行版本。两种限额耗尽均报 `RX_E_WORK`；其它错误和空间约定同上。
 
+## 最左最长整体区间
+
+`rx_bre_find_longest_metered(prog, bytes, len, start, work, workcap, record_work, &budget, &out)` 只接受无反向引用的 GNU BRE Pike 程序。返回 `1` 时写绝对半开区间 `out.start..out.end`，起点最小且同起点终点最大，允许空区间。返回 `0` 表示穷尽且未命中。失败或未命中均将非空 `out` 置为 `{-1,-1}`；不提供子捕获范围。
+
+`start` 不重置记录边缘。记录由显式长度定界，可含 NUL；工作区由 `rx_work_size` 定尺。输入、程序、工作区、额度和输出不重叠。沿用单记录硬限制及精确事件账本：每次提交单记录剩余额度，实际工作由命令共享余额扣除；晚耗尽也不会发布未证实的候选。`RX_E_WORK`、`RX_E_NOMEM`、`RX_E_LIMIT` 与未匹配分开，反向引用及旧 Pike 方言程序返回 `RX_E_UNSUP`。
+
+每个位置的线程按起点递增，闭包继承起点，新的搜索种子最后加入。无引用时同位置同指令的后续可行性不依赖捕获历史，因此最早起点可以支配其它起点；同起点的其它指令仍可延长已知命中。独立的计费执行策略复用闭包与字符推进，现有 `rx_search`、`rx_match`、`rx_find_all` 和布尔入口保持原判定和热循环。本批不接端口。
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.
