@@ -22,7 +22,7 @@
 | 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 未实现 | `ignore-matching-lines`、`invalid-re`、`strip-trailing-cr`；补多规则组合和多字节字符 |
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
 | 双操作数与流 | 文件对、单/双 `-`、`/dev/null`、管道/FIFO、特殊文件及伪常规文件，stdin 消耗行为、同一文件身份、空与未终止行；`--` 不取消 `-` 代表 stdin | 只读 stat 有界且内容长度一致的普通文件；`-- -` 按路径处理 | `stdin`、`brief-vs-stat-zero-kernel-lies`、`basic`、`bignum`；补非定位输入与报错、重复 stdin |
-| 目录比较与递归 | 目录对和目录/文件两方向、`-r/--recursive`、`-S/--starting-file`、`-N/--new-file`、`-P/--unidirectional-new-file`；子目录及仅一侧条目、类型不匹配、末尾斜杠和目录错误 | 部分实现 | 现存目录对、普通文件缺失及顶层目录对普通文件见 B04/B17/B18；单侧整树与 `-S` 未覆盖 |
+| 目录比较与递归 | 目录对和目录/文件两方向、`-r/--recursive`、`-S/--starting-file`、`-N/--new-file`、`-P/--unidirectional-new-file`；子目录及仅一侧条目、类型不匹配、末尾斜杠和目录错误 | 部分实现 | 普通文件与目录比较见 B04/B17/B18/B19；非递归缺根与 `-S` 未覆盖 |
 | 目录选择与排序 | `-x/--exclude`，`-X/--exclude-from`（含读取错误），`--ignore-file-name-case`，`--no-ignore-file-name-case`；重复模式、名称冲突、locale 排序及并列顺序 | 未实现 | `colliding-file-names`、`strcoll-0-names`；补排除模式、多字节名称和排序 |
 | 多操作数 | `--from-file`、`--to-file`；固定端为文件或目录，多个操作数的输出顺序、一个比较出错时的继续与聚合行为、无操作数及组合 | 未实现 | 补两方向与混合结果差分，不用普通双文件用例替代 |
 | 符号链接 | 默认随链接、`--no-dereference` 比较链值和类型；悬挂链接、环、目标相同/不同的组合；递归交互 | 仅打开最终可读常规文件的链接，未做 GNU 对拍 | `no-dereference`、`excess-slash`；补默认随链接和环 |
@@ -173,3 +173,9 @@ ed 和 forward-ed 用逻辑 LF 比较不完整的末行，仍逐侧报告缺 LF 
 目录端以对侧文件的 basename 查找成员，保留旧侧和新侧顺序。映射后的名称用于诊断和输出，`-L` 只替换对应侧显示名。两个普通文件的比较不打印嵌套引导；成员为目录时报类型差异，不递归。找不到成员时退出 2，`-N/-P` 不把它当空文件。目录不能与 stdin 比较；关闭 stdin 保留原 EBADF 诊断。
 
 只接受可打开且可搜索的目录。GNU 可读取仅有搜索权限的目录中的成员，本端口在这种目录上退出 2，不回退到拼接路径。链接、单侧整树和旧 ENOTDIR 文案缺口不在本批处理。验收入口 `gnu-diff.cx -- B18 REF`。
+
+## 增量 B19：缺失一侧的目录递归
+
+`-rN` 可将任一侧确实缺失的根或子目录视为空树；`-rP` 仅允许左侧缺失。右根缺失仍报错，两个现存根内右侧缺支仍报 `Only in`。一起指定 `-N` 和 `-P` 时顺序不影响 `-N` 的双向行为。允许的空目录链不输出；生成的补丁在缺失文件侧使用 Unix 纪元。
+
+非递归缺根、链接和搜索权限行为不变。ENOTDIR 或 EACCES 不视为缺失。遇到首个目录项错误仍退出 2 并保留已经写出的内容，不像 GNU 那样继续比较后续兄弟项。现有路径、目录深度、快照及整树条目预算不变。验收入口 `gnu-diff.cx -- B19 REF`。
