@@ -18,7 +18,7 @@
 | 编辑脚本 | `-e/--ed`，`-f/--forward-ed`，`-n/--rcs`；正反序、插入位置、点行和无末尾 LF 的格式与退出码 | 未实现 | `no-newline-at-eof`；补三种脚本逐字节对拍，支持回放的格式再核结果 |
 | 并排与合并协议 | `-y/--side-by-side`，`-W/--width`，`--left-column`，`--suppress-common-lines`，`--sdiff-merge-assist`；折算显示列、宽度截断、公共行、类型标记 | 未实现 | 补宽字符、合并协议和 `sdiff` 对候选的调用对拍 |
 | 函数标题与输出变换 | `-p/--show-c-function`，`-F/--show-function-line`，`-t/--expand-tabs`，`-T/--initial-tab`，`--tabsize`，`--suppress-blank-empty`，`-l/--paginate` | 部分实现 | 制表符与空行前缀见 B15A/B15B；C/POSIX 下的函数标题见 B16；`pr` 不在本批 |
-| 合并模板 | `-D/--ifdef`；`--line-format`、`--{old,new,unchanged}-line-format`、`--{old,new,unchanged,changed}-group-format`；`%<`、`%>`、`%=`、`%L`、`%l`、数值字段及进制/宽度/精度、条件和引号/八进制字节转义；格式选项冲突 | B09 支持普通文件对 `-D`；通用模板、宏名内 `%` 展开、双 `-` 的条件输出仍未实现 | `strip-trailing-cr` 含 `-D`；补模板语法、空组、无末尾 LF 与错误组合对拍 |
+| 合并模板 | `-D/--ifdef`；`--line-format`、`--{old,new,unchanged}-line-format`、`--{old,new,unchanged,changed}-group-format`；`%<`、`%>`、`%=`、`%L`、`%l`、数值字段及进制/宽度/精度、条件和引号/八进制字节转义；格式选项冲突 | B09 支持普通文件对 `-D`；B24A 支持 C/POSIX 下的有界行模板 | 组模板、数字修饰与条件、宏名内 `%` 展开和双 `-` 条件输出未实现 |
 | 内容忽略 | `-i/--ignore-case`，`-E/--ignore-tab-expansion`，`-Z/--ignore-trailing-space`，`-b/--ignore-space-change`，`-w/--ignore-all-space`，`-B/--ignore-blank-lines`，`-I/--ignore-matching-lines`，`--strip-trailing-cr`；忽略后状态码、作用于整块的规则、选项交互与 locale | 部分实现 | `-I` 的普通双文件和 C/POSIX 约束见 B10；其它输入、格式和多字节语义仍有缺口 |
 | 二进制与原始字节 | 默认二进制侦测、相同/不同/brief 报告，`-a/--text` 强制以行处理 NUL 和控制字节，`--binary` 在有文本模式的平台控制文件 I/O，不等同于选择二进制输出；CRLF/末尾 CR | 拒绝 NUL 与一批 GNU 会比较的控制字节 | `binary`、`brief-vs-stat-zero-kernel-lies`、`strip-trailing-cr`；补 NUL 在探测范围内外、强制文本、Windows 文本/二进制模式 |
 | 双操作数与流 | 文件对、单/双 `-`、`/dev/null`、管道/FIFO、特殊文件及伪常规文件，stdin 消耗行为、同一文件身份、空与未终止行；`--` 不取消 `-` 代表 stdin | 只读 stat 有界且内容长度一致的普通文件；`-- -` 按路径处理 | `stdin`、`brief-vs-stat-zero-kernel-lies`、`basic`、`bignum`；补非定位输入与报错、重复 stdin |
@@ -229,3 +229,9 @@ normal、unified、context 的标题、范围和正文采用默认配色及逐�
 `-X FILE` 与 `--exclude-from=FILE` 按选项顺序立即读取文件；打开、读取、关闭及来源限额错误退出 2，不被后续帮助或版本掩盖。先遇信息选项则不访问后续来源。LF 分行，允许末行未终止，只去尾部 C/POSIX 空白并跳过空行；读到 NUL 的文本错误在信息选项早停之后检查。
 
 只接受普通命名文件（包括 `./-`），拒绝标准输入 `-`、最终分量链接及特殊文件。POSIX 使用非阻塞、不跟随最终链接的打开方式，核所读描述符的类型及身份；不限制中间路径分量，不保证普通文件系统读取时限或原子性。Windows 在打开前拒绝该选项。来源最多 8 次，重复和空文件也计；全命令最多读取 4096 原始字节，另探一个字节判超限。文件模式与 `-x` 共用原有模式及工作限额，文件读取和分行也扣同一工作额。验收入口 `gnu-diff.cx -- EXCLUDE-FROM REF`，需使用非特权用户。
+
+## 增量 B24A：自定义行模板
+
+`--line-format` 设置三类行的模板，`--old-line-format`、`--new-line-format`、`--unchanged-line-format` 分别设置一类；同槽允许重复同值，异值退出 2。未设槽为 `%l` 加 LF。`%l` 不含末尾 LF，`%L` 保留原行，`%dn` 为原侧一基行号，`%%` 为字面百分号，`%c` 接单引号内的单字节或一至三位八进制转义。空模板只抑制输出，不改变比较状态。支持与 `-D` 联用；仅用 `-D` 的行为和额度不变。当前不支持其他模板语法或自定义时 `-D` 宏中的百分号，不把其当作字面解释。
+
+每模板最多 1024 原字节，每命令累计 4096（相同参数重复亦计），最多执行 1048576 次输出指令并写出 8388608 字节，包含原文重放、制表展开和联用 `-D` 的指令。超限退出 2，不写超限指令，已经写出的前序不回滚；不承诺输出原子。验收入口 `gnu-diff.cx -- B24A REF`。这些额度是本地限制，不是 GNU 的输出行为。
