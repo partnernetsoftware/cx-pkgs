@@ -2,6 +2,8 @@
 #pragma cx use mem.heap
 #pragma cx use sys.fs
 #pragma cx use sys.io
+#pragma cx use sys.netnb
+#pragma cx use sys.poll
 #pragma cx use sys.posix
 #pragma cx use sys.time
 #pragma cx use text.fmt
@@ -18,6 +20,9 @@
 #define MAX_TREE_ENTRIES 65536
 #define CONTEXT 3
 #define PROBE_BYTES 4096
+#define MAX_STDIN_BYTES (16 * 1024 * 1024)
+#define PIPE_DEADLINE_MS 3000
+enum input_error { STREAM_LIMIT = -10001, STREAM_TIMEOUT = -10002 };
 
 struct input {
     char *data;
@@ -31,6 +36,7 @@ struct input {
 static const char usage[] = "usage: diff [--normal | -u | -U NUM | --unified[=NUM] | -c | -C NUM | --context[=NUM]]\n"
                             "            [-r | --recursive] [-N | --new-file] [-B | --ignore-blank-lines]\n"
                             "            [-q | --brief] [-s | --report-identical-files]\n"
+                            "            [-a | --text] [--binary]\n"
                             "            [--suppress-blank-empty] [-L LABEL] [--] OLD NEW\n"
                             "       diff --help\n";
 
@@ -50,6 +56,7 @@ struct options {
     int new_file;
     int brief;
     int report_identical;
+    int force_text;
 };
 
 static int option_error(const char *prog, const char *msg, const char *arg) {
@@ -113,6 +120,12 @@ static int parse_options(int argc, char **argv, struct options *opt) {
                 } else if (tx_same(name, len, "report-identical-files", 22)) {
                     if (value) return option_error(argv[0], "option '%s' doesn't allow an argument", "--report-identical-files");
                     ch = 's';
+                } else if (tx_same(name, len, "text", 4)) {
+                    if (value) return option_error(argv[0], "option '%s' doesn't allow an argument", "--text");
+                    ch = 'a';
+                } else if (tx_same(name, len, "binary", 6)) {
+                    if (value) return option_error(argv[0], "option '%s' doesn't allow an argument", "--binary");
+                    ch = 'b';
                 } else if (tx_same(name, len, "new-file", 8)) {
                     if (value) return option_error(argv[0], "option '%s' doesn't allow an argument", "--new-file");
                     ch = 'N';
@@ -146,7 +159,7 @@ static int parse_options(int argc, char **argv, struct options *opt) {
                     return option_error(argv[0], "option requires an argument -- '%s'", letter);
                 }
                 while (*p) p++;
-            } else if (ch != 'u' && ch != 'c' && ch != 'B' && ch != 'N' && ch != 'r' && ch != 'q' && ch != 's') {
+            } else if (ch != 'u' && ch != 'c' && ch != 'B' && ch != 'N' && ch != 'r' && ch != 'q' && ch != 's' && ch != 'a') {
                 char letter[2] = {(char)ch, 0};
                 return option_error(argv[0], "invalid option -- '%s'", letter);
             }
@@ -156,6 +169,8 @@ static int parse_options(int argc, char **argv, struct options *opt) {
             if (ch == 'N') { opt->new_file = 1; continue; }
             if (ch == 'q') { opt->brief = 1; continue; }
             if (ch == 's') { opt->report_identical = 1; continue; }
+            if (ch == 'a') { opt->force_text = 1; continue; }
+            if (ch == 'b') continue;  /* On POSIX --binary changes no descriptor mode. */
             if (ch == 'L') {
                 if (labels == 2) { sy_eprintf("%s: too many file label options\n", argv[0]); return 2; }
                 opt->label[labels++] = value;
@@ -181,14 +196,57 @@ struct source {
     sy_stat_t stat;
     int count;
     char block[PROBE_BYTES];
+    int borrowed;
+    int sequential;
+    int consumed;
+    int restore_blocking;
+    long deadline;
 };
+
+static const char *read_error(long err) {
+    if (err == STREAM_LIMIT) return "standard input byte budget exceeded";
+    if (err == STREAM_TIMEOUT) return "standard input deadline exceeded";
+    return sy_strerror((int)err);
+}
+
+/* The borrowed pipe's status flags remain unchanged while waiting. */
+static long read_pipe(struct source *s, char *out, int cap) {
+    for (;;) {
+        long now = sy_now_ms();
+        if (now < 0) return -EIO;
+        long left = s->deadline - now;
+        if (left <= 0) return STREAM_TIMEOUT;
+        sy_pollfd_t wait = {s->fd, SY_POLLIN, 0};
+        int ready = sy_poll(&wait, 1, left);
+        if (ready <= 0) return ready ? ready : STREAM_TIMEOUT;
+        if (wait.revents & SY_POLLNVAL) return -EBADF;
+        int change = s->restore_blocking ? sy_snb_set_nonblock(s->fd, 1) : 0;
+        if (change) return change;
+        long got = sy_read_once(s->fd, out, cap);
+        if (s->restore_blocking) {
+            change = sy_snb_set_nonblock(s->fd, 0);
+            if (change) return change;
+        }
+        if (got != -EINTR && got != -EAGAIN && got != -EWOULDBLOCK) return got;
+    }
+}
+
+static long source_read(struct source *s, char *out, int cap) {
+    if (!s->borrowed) return sy_read(s->fd, out, cap);
+    int left = MAX_STDIN_BYTES - s->consumed;
+    if (cap > left) cap = left + 1;
+    long got = s->deadline ? read_pipe(s, out, cap) : sy_read(s->fd, out, cap);
+    if (got > left) return STREAM_LIMIT;
+    if (got > 0) s->consumed += (int)got;
+    return got;
+}
 
 /* Fill a block, distinguishing a short EOF block from a read error. */
 static int read_block(struct source *s) {
     int n = 0;
     if (s->fd >= 0) {
         while (n < PROBE_BYTES) {
-            long got = sy_read(s->fd, s->block + n, PROBE_BYTES - n);
+            long got = source_read(s, s->block + n, PROBE_BYTES - n);
             if (got < 0) return (int)got;
             if (!got) break;
             n += (int)got;
@@ -203,8 +261,7 @@ static int contains_nul(const struct source *s) {
     return 0;
 }
 
-static const char *read_file(const struct source *s, struct input *in) {
-    if (s->fd < 0) return 0;  /* Missing file: empty content and epoch. */
+static const char *read_regular_text(const struct source *s, struct input *in) {
     long size = s->stat.size;
     if (size < 0) return "cannot read input as a regular file";
     if (size > MAX_BYTES) return "input byte budget exceeded";
@@ -224,6 +281,37 @@ static const char *read_file(const struct source *s, struct input *in) {
         if (got) return size == MAX_BYTES ? "input byte budget exceeded" : "input grew while reading";
     }
     in->size = (int)size;
+    return 0;
+}
+
+static const char *read_sequential_text(struct source *s, struct input *in) {
+    int cap = 0, got = s->count;
+    while (got) {
+        int size = in->size + got;
+        if (size > MAX_BYTES) return "input byte budget exceeded";
+        if (size > cap) {
+            if (!cap) cap = size;
+            while (cap < size) cap *= 2;
+            if (cap > MAX_BYTES) cap = MAX_BYTES;
+            char *data = (char *)mm_grow(in->data, cap);
+            if (!data) return "out of memory";
+            in->data = data;
+        }
+        if (mm_copy(in->data + in->size, cap - in->size, s->block, got)) return "cannot read input";
+        in->size = size;
+        if (size < PROBE_BYTES) break;  /* The initial block already reached EOF. */
+        int want = MAX_BYTES - size + 1;
+        if (want > PROBE_BYTES) want = PROBE_BYTES;
+        got = (int)source_read(s, s->block, want);
+        if (got < 0) return read_error(got);
+    }
+    return 0;
+}
+
+static const char *read_text(struct source *s, struct input *in) {
+    if (s->fd < 0) return 0;
+    const char *err = s->sequential ? read_sequential_text(s, in) : read_regular_text(s, in);
+    if (err) return err;
     in->mtime = s->stat.mtime;
     in->mtime_ns = s->stat.mtime_ns;
     for (int i = 0; i < in->size; i++) {
@@ -591,6 +679,7 @@ struct pair {
     const char *path[2];
     sy_stat_t stat[2];
     int missing[2];
+    int stdin_side[2];
 };
 
 struct dir_frame {
@@ -621,7 +710,8 @@ static int open_checked(const struct options *opt, const struct pair *p, int sid
     else {
         int rc = sy_fstat(fd, st);
         const sy_stat_t *wanted = &p->stat[side];
-        if (!rc && st->kind == wanted->kind && st->dev == wanted->dev && st->ino == wanted->ino)
+        if (!rc && st->kind == wanted->kind && st->dev == wanted->dev && st->ino == wanted->ino &&
+            st->rdev == wanted->rdev)
             return fd;
         sy_close(fd);
         trouble(opt, path, rc ? sy_strerror(rc) : "file changed while opening");
@@ -638,7 +728,7 @@ static void free_input(struct input *in) {
 static int close_sources(const struct options *opt, const struct pair *p, struct source s[2], int rc) {
     for (int i = 0; i < 2; i++) {
         if (s[i].fd < 0) continue;
-        int status = sy_close(s[i].fd);
+        int status = s[i].borrowed ? 0 : sy_close(s[i].fd);
         s[i].fd = -1;
         if (status && rc != 2) rc = trouble(opt, p->path[i], "cannot close input");
     }
@@ -654,7 +744,7 @@ static int compare_stream(const struct options *opt, const struct pair *p, struc
         *advanced = 1;
         for (int i = 0; i < 2; i++) {
             int err = read_block(&s[i]);
-            if (err) return trouble(opt, p->path[i], sy_strerror(err));
+            if (err) return trouble(opt, p->path[i], read_error(err));
         }
     }
 }
@@ -671,24 +761,51 @@ static int report_result(const struct options *opt, const struct pair *p, int rc
     return rc;
 }
 
+static int open_source(const struct options *opt, const struct pair *p, int side,
+                       const struct dir_frame *parent, const char *name, struct source *s) {
+    s->borrowed = p->stdin_side[side];
+    if (s->borrowed) {
+        s->fd = 0;
+        s->stat = p->stat[side];
+        if (s->stat.kind == 'p') {
+            long now = sy_now_ms();
+            int state = sy_snb_get(s->fd);
+            if (now < 0 || state < 0)
+                return trouble(opt, p->path[side], "cannot initialize bounded standard input read");
+            s->deadline = now + PIPE_DEADLINE_MS;
+            s->restore_blocking = !state;
+        }
+        if (!opt->brief && !opt->label[side] && (opt->style == UNIFIED || opt->style == COPIED_CONTEXT)) {
+            sy_ts_t stamp;
+            if (sy_wall(&stamp)) return trouble(opt, p->path[side], "cannot read standard input timestamp");
+            s->stat.mtime = stamp.sec;
+            s->stat.mtime_ns = (int64_t)stamp.sec * 1000000000LL + stamp.nsec;
+        }
+    } else {
+        s->fd = open_checked(opt, p, side, parent, name, &s->stat);
+        if (s->fd < 0) return 2;
+    }
+    s->sequential = s->borrowed || s->stat.kind == 'c';
+    return 0;
+}
+
 static int compare_regular(const struct options *opt, const struct pair *p,
                            const struct dir_frame *parent, const char *name) {
-    struct source s[2];
+    struct source s[2] = {{0}, {0}};
     s[0].fd = s[1].fd = -1;
     int byte_only = opt->brief && !opt->ignore_blank;
     int binary = 0, oversized = -1;
     for (int i = 0; i < 2; i++) {
         if (p->missing[i]) continue;
-        s[i].fd = open_checked(opt, p, i, parent, name, &s[i].stat);
-        if (s[i].fd < 0) return close_sources(opt, p, s, 2);
-        if (oversized < 0 && s[i].stat.size > MAX_BYTES) oversized = i;
+        if (open_source(opt, p, i, parent, name, &s[i])) return close_sources(opt, p, s, 2);
+        if (!s[i].sequential && oversized < 0 && s[i].stat.size > MAX_BYTES) oversized = i;
     }
     for (int i = 0; i < 2; i++) {
         int err = read_block(&s[i]);
-        if (err) return close_sources(opt, p, s, trouble(opt, p->path[i], sy_strerror(err)));
-        if (!byte_only && !binary) binary = contains_nul(&s[i]);
+        if (err) return close_sources(opt, p, s, trouble(opt, p->path[i], read_error(err)));
+        if (!byte_only && !opt->force_text && !binary) binary = contains_nul(&s[i]);
     }
-    if (byte_only || binary || opt->report_identical) {
+    if (byte_only || binary || (opt->report_identical && !s[0].sequential && !s[1].sequential)) {
         int advanced = 0;
         int result = compare_stream(opt, p, s, &advanced);
         if (result != 1 || byte_only || binary)
@@ -706,7 +823,7 @@ static int compare_regular(const struct options *opt, const struct pair *p,
     struct input a = {0}, b = {0};
     int rc = 0;
     for (int i = 0; i < 2 && !rc; i++) {
-        const char *error = read_file(&s[i], i ? &b : &a);
+        const char *error = read_text(&s[i], i ? &b : &a);
         if (error) rc = trouble(opt, p->path[i], error);
     }
     rc = close_sources(opt, p, s, rc);
@@ -911,6 +1028,12 @@ static int root_stat(const char *path, sy_stat_t *st) {
     return rc;
 }
 
+static int is_null_device(const sy_stat_t *st) {
+    sy_stat_t null_stat;
+    return st->kind == 'c' && !sy_stat("/dev/null", &null_stat) && null_stat.kind == 'c' &&
+           st->rdev == null_stat.rdev;
+}
+
 int main(int argc, char **argv) {
     struct options opt = {0};
     int parse = parse_options(argc, argv, &opt);
@@ -919,15 +1042,26 @@ int main(int argc, char **argv) {
     struct pair p = {0};
     for (int i = 0; i < 2; i++) {
         p.path[i] = opt.file[i];
+        p.stdin_side[i] = tx_eqz(p.path[i], "-");
         if (tx_len(p.path[i], MAX_NAME + 1) > MAX_NAME) return trouble(&opt, 0, "path budget exceeded");
     }
-    int status[2] = {root_stat(p.path[0], &p.stat[0]), root_stat(p.path[1], &p.stat[1])};
+    if (p.stdin_side[0] && p.stdin_side[1]) return report_result(&opt, &p, 0, 0);
+    int status[2];
+    for (int i = 0; i < 2; i++) {
+        status[i] = p.stdin_side[i] ? sy_fstat(0, &p.stat[i]) : root_stat(p.path[i], &p.stat[i]);
+    }
     int bad = 0;
     for (int i = 0; i < 2; i++) {
-        if (status[i] == -ENOENT && opt.new_file && !status[1 - i] && p.stat[1 - i].kind == 'f')
+        if (!p.stdin_side[i] && status[i] == -ENOENT && opt.new_file &&
+            !status[1 - i] && (p.stat[1 - i].kind == 'f' || p.stdin_side[1 - i]))
             p.missing[i] = 1;
         else if (status[i]) bad = trouble(&opt, p.path[i], sy_strerror(status[i]));
         else {
+            if ((p.stdin_side[i] && p.stat[i].kind == 'p') || is_null_device(&p.stat[i])) continue;
+            if (p.stdin_side[i] && p.stat[i].kind != 'f') {
+                bad = trouble(&opt, p.path[i], "unsupported standard input type");
+                continue;
+            }
             const char *error = unsupported(p.stat[i].kind);
             if (error) bad = trouble(&opt, p.path[i], error);
         }
