@@ -14,7 +14,7 @@ Ported CLI tools live under `ports/<name>/`:
 
 ```sh
 cx ports/grep/grep.cx -- [-G | -F] [-r] [-n] [-i] [-l] [-c] PATTERN [PATH ...]
-cx ports/grep/grep.cx -- -G [-e PATTERN | -f FILE]... [PATH ...]
+cx ports/grep/grep.cx -- -G [-o] [-e PATTERN | -f FILE]... [PATH ...]
 ```
 
 - `-F` / `--fixed-strings`: literal substring match (no regex)
@@ -23,6 +23,7 @@ cx ports/grep/grep.cx -- -G [-e PATTERN | -f FILE]... [PATH ...]
 - `-i` / `--ignore-case`: ASCII case-insensitive matching
 - `-l` / `--files-with-matches`: print only matching file paths
 - `-c` / `--count`: print only matching line counts per file
+- `-o` / `--only-matching`: print nonempty matching spans (explicit `-G` only)
 - Binary files containing a NUL byte in the first 8192 bytes are skipped.
 - Exit codes: `0` (matched), `1` (no match), `2` (usage, invalid regex, or I/O error).
 
@@ -36,11 +37,15 @@ cx ports/grep/grep.cx -- -G [-e PATTERN | -f FILE]... [PATH ...]
 
 locale 以非空 `LC_ALL` 优先；否则分别检查 `LC_CTYPE` 与 `LC_COLLATE`，每一项未设置或为空时各自回退 `LANG`，再默认 C。两项均须为 C/POSIX。
 
-`-G` 不支持 `-F/-i/-r` 联用、`-o` 或非 C/POSIX locale。`-f -` 明确拒绝，不消费 FD 0；命名模式文件只接受一次非阻塞打开后同一 FD 核实为普通文件的目标，不支持 FIFO、目录或设备。普通文件读取拒绝短读或增长，不承诺并发改写下的快照。数据 stdin 首批只接受继承的普通文件、受支持平台的管道/FIFO 和经设备身份核实的空设备。stdin 整段收齐到 EOF 后才匹配；任一字节含 NUL 则不输出该输入的结果，数据普通文件也沿用全文件 NUL 拒绝。这不是 GNU 二进制行为。
+`-G` 不支持 `-F/-i/-r` 联用或非 C/POSIX locale。`-f -` 明确拒绝，不消费 FD 0；命名模式文件只接受一次非阻塞打开后同一 FD 核实为普通文件的目标，不支持 FIFO、目录或设备。普通文件读取拒绝短读或增长，不承诺并发改写下的快照。数据 stdin 首批只接受继承的普通文件、受支持平台的管道/FIFO 和经设备身份核实的空设备。stdin 整段收齐到 EOF 后才匹配；任一字节含 NUL 则不输出该输入的结果，数据普通文件也沿用全文件 NUL 拒绝。这不是 GNU 二进制行为。
 
 模式、程序和每条被检索的记录各限 65536 字节，普通文件每个限 64 MiB，stdin 累计限 16 MiB。每次管道 stdin 使用不随进度延长的 3 秒绝对读取期限，等待不修改 FD 标志；只在单次读取临时设置并恢复非阻塞标志，共享同一打开描述符的进程可能看到这段短暂变化。每条最多 4194304 工作单位、反向引用至多 512 个状态；一次命令（含 stdin 和文件）共享 8388608 工作单位，只扣实际执行的工作。限量、期限、终端及平台差异不是 GNU 兼容范围。
 
-`-e/-f` 共用至多 16 个来源、16 个去重前逻辑模式和 65536 原字节（每次读取和每个值都计入，含 LF/CR/NUL）。编译程序累计最多 1 MiB，共用一个至多 5 MiB 的工作区。同一记录的 4194304 工作额度由所有模式共用，命中即停；若先耗尽，则退出 2，不会继续找便宜的命中。
+`-e/-f` 共用至多 16 个来源、16 个去重前逻辑模式和 65536 原字节（每次读取和每个值都计入，含 LF/CR/NUL）。编译程序累计最多 1 MiB，共用一个至多 5 MiB 的工作区。布尔搜索命中即停；若先耗尽，则退出 2，不会继续找便宜的命中。
+
+活动的 `-G -o` 在单模式和 `-e/-f` 列表中只支持无反向引用模式；在数据 I/O 前拒绝反向引用。每轮比较全部模式，先选最早起点，同起点取最长，全部证明后才输出。片段不重叠，非空从终点继续；空匹配选中行但不打印，按字节前进，末尾停止。`-n` 对每个片段复用原记录号和输入标签。`-l` 优先于 `-c`，两者都压制 `-o/-n` 并保留布尔搜索及原 stdin 限制。
+
+同一条记录的 4194304 工作额度由所有模式和所有后续起点共用，命令额度跨文件和 stdin。耗尽时不输出本轮尚未证明的片段，也不退已用额度或撤回此前确认的输出。
 
 模式在读取输入前编译。命中退出 0，正常未命中退出 1；非法或不支持的模式、用法、超预算和 I/O 错误退出 2，不能当作未匹配。结果逐行输出，不撤回前面已输出的行或文件。固定 GNU grep 3.7 对拍入口：`cx ports/grep/tests/check-grep.cx -- /usr/bin/grep`。
 
