@@ -13,6 +13,7 @@
 | basicConstraints | 执行 `cA` 和实际采用的签发者的 `pathLenConstraint`；缺省不限，关键和非关键编码均执行 |
 | KeyUsage、ExtendedKeyUsage | 按 TLS 签名叶和签发者角色执行 |
 | subjectAltName | 支持 DNS 名及 IPv4/IPv6 地址；实际采用的证书若在关键 SAN 中含未支持类型则拒绝 |
+| nameConstraints | 按实际采用的签发路径执行 DNS/IP 子集，关键和非关键编码均执行 |
 | 其他扩展 | 未知关键扩展拒绝，未知非关键扩展可跳过 |
 
 [RFC 5280 第 4.2 节](https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2) 要求失败关闭无法处理的关键扩展。此实现对所用显式锚也采取该保守规则，不把仅 pin 时附带证书当作信任路径，不对到锚后的链尾执行扩展语义。
@@ -35,10 +36,20 @@ URL 决定验证身份，拨号覆盖和 HTTP Host 不参与。IP 仅匹配证�
 
 关键和非关键 SAN 均可包含合法的 DNS、IPv4、IPv6 及其混合，顺序不影响结果。完整解析 SAN 后才按 URL 身份选择匹配类型。空序列、重复扩展、坏标签、坏长度或匹配项之后的畸形 DNS/IP 均走解析错误，HTTP TLS 返回 `HC_ETLS_CHAIN`。固定参考实测会放过六种匹配项后的畸形编码，CX 仍拒绝。
 
-`otherName` 只检查 OID 和 `[0] EXPLICIT` 中单个 DER 对象的包络，不解释 OID 或内部值类型。坏包络不论关键位都返回 `HC_ETLS_CHAIN`；结构合法但未支持的关键名字返回 `HC_ETLS_UNSUPPORTED`。未因此扩展其他 GeneralName 类型的语义支持；未知关键扩展和关键名称约束仍失败关闭。
+`otherName` 只检查 OID 和 `[0] EXPLICIT` 中单个 DER 对象的包络，不解释 OID 或内部值类型。坏包络不论关键位都返回 `HC_ETLS_CHAIN`；结构合法但未支持的关键名字返回 `HC_ETLS_UNSUPPORTED`。未知关键扩展继续失败关闭。
+
+## 名称约束合同
+
+从包仓根运行 `timeout -k 2s 75s cx pkgs/http/fixtures/replay-https-name-constraints.cx --`，可追加固定 TLS 参考绝对路径。只在实际采用的签发路径执行 DNS/IP permitted/excluded，不以关键位决定。对每个适用 SAN 求值，同签发者允许项取并、不同签发者取交，排除优先。DNS 采用 ASCII 和标签边界，前导点只含真子域；IP 使用同族连续 CIDR 掩码。在存在 IP 允许子树时，另一族地址也必须命中对应允许项。任何受 DNS 约束的通配 SAN、非普通标签形式和会作为最终身份的仅 CN 回退均拒绝；无约束路径的身份规则不变。
+
+夹具仅绑定 IPv4/IPv6 回环。临时签发的根和下级证书分别从生成时起有效七天和三天；日志打印运行时 Unix 秒、证书有效窗和 SHA-256 指纹。回环负控同时检查对端未读到 HTTP 字节和本地未触发头或正文回调；无法载入任何明确信任锚时无需建立连接。
+
+显式 PEM 签发锚按本地政策逐候选求值，失败不影响其他锚；直接受信叶和未用尾部不带入语义。仅按既有 DER DN 字节相等识别自签发中间并豁免其自身名称检查，仍须验签并约束下级；最终叶不豁免。仅 pin 仍不采用附带 CA 路径，pin 加 CA 必须满足约束。
+
+非连续掩码、其他 GeneralName 约束或非默认距离返回 `HC_ETLS_UNSUPPORTED`，实际违反返回 `HC_ETLS_CHAIN`。坏 DER 在解析时拒绝：对端链返回 `HC_ETLS_CHAIN`，无法解析的 PEM 锚沿用加载规则不入信任库。固定参考接受部分非连续掩码、合法其他类型、约束内的仅 CN，并允许通配证书授权被排除的主机；CX 不复刻这些行为。固定参考在用例中还可能因 PEM 顺序或附带链尾而拒，CX 保留独立锚选择和匹配 DER 叶早停。
 
 ## HTTPS 端口启用前独立风险
 
-(1) 尚未实现名称约束、证书策略、DN 归一化或通用路径构建；按对端提供的顺序和本地锚检查，不宣称完成 RFC 路径验证。
+(1) 名称约束只实现 DNS/IP 子集；证书策略、DN 归一化和通用路径构建未实现。按对端提供的顺序和本地锚检查，不宣称完成 RFC 路径验证。
 
 (2) 未实现吊销检查（CRL/OCSP），支持的证书签名算法有限；系统信任及平台配置未验证。端口 `--cacert` 仍暂停。
