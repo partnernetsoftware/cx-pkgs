@@ -40,7 +40,7 @@ scope and offline checks. `apps/` is reserved for original applications.
 | `ports/rg` | Recursive searcher on `pkgs/regex` + `pkgs/ignore` (`.gitignore`, `-g`, `--hidden`, `-u/-uu`) | `cx ports/rg/tests/check-rg.cx --` |
 | `ports/fd` | File finder on `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` (`-g -i -t -e -d`) | `cx ports/fd/tests/check-fd.cx --` |
 | `ports/jq-lite` | Small JSON query CLI on `pkgs/json` (`.`, `.a.b[0]`, `.[]`, `keys`, `length`, `-r -c`) | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
-| `ports/curl` | Direct single-URL HTTP/1.1 GET using `http.httpc` (`-o FILE`, `-f`, `--help`) | `cx ports/curl/tests/check-curl.cx --` |
+| `ports/curl` | Direct HTTP/1.1 GET with optional redirects using `http.httpc` | `cx ports/curl/tests/check-curl.cx --` |
 | `pkgs/regex` | Linear-time Pike VM regex engine (`O(M*N)`, captures, `RX_ICASE`, `RX_MULTILINE`) | `cx pkgs/regex/check-regex.cx --` |
 | `pkgs/ignore` | Reusable `.gitignore` loader and matcher (root/nested, `!` negation, `dir/`) | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | Bounded `stat` wrapper (`size`/`mtime`/`mode`/`kind`) and `max_depth`-pruning walker | `cx pkgs/fsxplus/check-fsxplus.cx --` |
@@ -49,20 +49,23 @@ scope and offline checks. `apps/` is reserved for original applications.
 
 ### curl port
 
-Run `cx ports/curl/curl.cx -- [-f] [-o FILE] http://HOST[:PORT]/PATH`.
+Run `cx ports/curl/curl.cx -- [-f] [-o FILE] [-L] [--max-redirs NUM] http://HOST[:PORT]/PATH`.
 The response body is streamed byte-for-byte to stdout, or to `FILE` with `-o`
 (`-o -` selects stdout). Diagnostics go to stderr. Without `-f`, a 404 body is
 written normally. With `-f`, status 400 or higher stops before opening the
 output file. Other failures after output starts may leave a partial file.
 
 This is a subset, not a drop-in replacement: the URL must explicitly use HTTP.
-HTTPS, URL credentials, authentication and proxy options, and redirect-following
-options are rejected. Proxy environment variables are not used. A redirect
-response is written as-is; its Location is not requested.
+HTTPS, URL credentials, authentication, and proxies are not supported.
+By default, a redirect response is written as-is. `-L` or `--location` follows
+HTTP targets and writes only the final body; `--no-location` turns following
+off again. The default maximum is 50, and `--max-redirs -1` removes that limit.
+See the [compatibility matrix](ports/curl/COMPATIBILITY.md) for tested contracts
+and known differences from upstream.
 
 Exit codes: `0` success; `1` unsupported protocol or other unmapped HTTP client
 failure; `2` argument error; `3` malformed URL; `7` connection failure; `22`
-HTTP error with `-f`; `23` output failure; `28` timeout. Connection refusal and
+HTTP error with `-f`; `23` output failure; `28` timeout; `47` redirect limit. Connection refusal and
 response-header timeout are covered offline. Connect and header limits are 5 s
 each; the body idle limit is 30 s, not a total transfer limit.
 

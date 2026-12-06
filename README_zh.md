@@ -36,7 +36,7 @@
 | `ports/rg` | 基于 `pkgs/regex` + `pkgs/ignore` 的递归搜索工具（`.gitignore`、`-g`、`--hidden`、`-u/-uu`） | `cx ports/rg/tests/check-rg.cx --` |
 | `ports/fd` | 基于 `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` 的文件查找工具（`-g -i -t -e -d`） | `cx ports/fd/tests/check-fd.cx --` |
 | `ports/jq-lite` | 基于 `pkgs/json` 的轻量 JSON 查询工具（`.`、`.a.b[0]`、`.[]`、`keys`、`length`、`-r -c`） | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
-| `ports/curl` | 基于 `http.httpc` 的单 URL 直连 HTTP/1.1 GET（`-o FILE`、`-f`、`--help`） | `cx ports/curl/tests/check-curl.cx --` |
+| `ports/curl` | 基于 `http.httpc` 的直连 HTTP/1.1 GET，可选择跟随重定向 | `cx ports/curl/tests/check-curl.cx --` |
 | `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`） | `cx pkgs/regex/check-regex.cx --` |
 | `pkgs/ignore` | 可复用 `.gitignore` 规则加载与匹配库（根/嵌套、`!` 取反、`dir/`） | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | 有界 `stat` 包装（`size`/`mtime`/`mode`/`kind`）与 `max_depth` 剪枝遍历 | `cx pkgs/fsxplus/check-fsxplus.cx --` |
@@ -45,18 +45,20 @@
 
 ### curl 移植版
 
-用法：`cx ports/curl/curl.cx -- [-f] [-o FILE] http://HOST[:PORT]/PATH`。
+用法：`cx ports/curl/curl.cx -- [-f] [-o FILE] [-L] [--max-redirs NUM] http://HOST[:PORT]/PATH`。
 响应体逐字节流式写入 stdout 或 `-o` 指定的文件（`-o -` 选择 stdout），
 诊断写 stderr。不加 `-f` 时，404 的响应体照常写出。加 `-f` 后，状态码
 达到 400 就中止，不打开输出文件。开始输出后发生其他错误，可能留下不完整的文件。
 
 本工具仅实现子集，不能替代完整 curl。URL 必须显式使用 HTTP。不支持 HTTPS、
-URL 中的凭据、认证和代理选项、跟随重定向选项。不读取代理环境变量。收到重定向
-时照常输出响应体，不请求 Location。
+URL 中的凭据、认证和代理。不加 `-L` 时照常输出重定向响应体；`-L` 或
+`--location` 跟随 HTTP 目标并且只输出最终响应体，`--no-location` 可再次关闭。
+默认最多跟随 50 次，`--max-redirs -1` 不限制跳数。
+已验证的行为和已知上游差异见[兼容矩阵](ports/curl/COMPATIBILITY.md)。
 
 退出码：`0` 成功；`1` 不支持的协议或未单独映射的 HTTP 客户端错误；
 `2` 参数错误；`3` 畸形 URL；`7` 连接失败；`22` 使用 `-f` 时收到 HTTP
-错误；`23` 输出失败；`28` 超时。离线检查覆盖连接拒绝和响应头超时。
+错误；`23` 输出失败；`28` 超时；`47` 达到跳数上限。离线检查覆盖连接拒绝和响应头超时。
 连接和响应头时限各为 5 秒；响应体空闲时限为 30 秒，不是传输总时限。
 
 离线检查使用回环夹具。要与已安装的 curl 对拍，可在检查命令末尾加
