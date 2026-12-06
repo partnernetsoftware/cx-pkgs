@@ -1,36 +1,41 @@
 /* ports/grep/grep.cx -- grep-like line matcher built on cx-pkgs (regex, argx, fsx) and std/.
  *
  * Usage:
- *   cx ports/grep/grep.cx -- [-F] [-r] [-n] [-i] [-l] [-c] PATTERN [PATH ...]
+ *   cx ports/grep/grep.cx -- [-G | -F] [-r] [-n] [-i] [-l] [-c] PATTERN [PATH ...]
  *
  * Exit codes:
  *   0  one or more lines matched (no I/O or pattern errors)
  *   1  no lines matched (no errors)
- *   2  usage error, invalid regex, or I/O error
+ *   2  usage, regex, resource, or I/O error
  */
 #pragma cx use argx.args
 #pragma cx use fsx.fs
 #pragma cx use regex.regex
 #pragma cx use sys.fs
 #pragma cx use sys.io
+#pragma cx use sys.env
 #pragma cx use mem.heap
 #pragma cx use mem.bytes
 #pragma cx use text.text
 
 static const ax_opt g_opts[] = {
+    { "--basic-regexp", "-G", AX_FLAG, 0, 0, "use GNU BRE for one pattern and ordinary text files", 0, -1, 0 },
     { "--fixed-strings", "-F", AX_FLAG, 0, 0, "interpret PATTERN as a fixed string", 0, -1, 0 },
     { "--recursive", "-r", AX_FLAG, 0, 0, "recursively search directories", 0, -1, 0 },
     { "--line-number", "-n", AX_FLAG, 0, 0, "prefix each line with 1-based line number", 0, -1, 0 },
     { "--ignore-case", "-i", AX_FLAG, 0, 0, "ignore ASCII case distinctions", 0, -1, 0 },
     { "--files-with-matches", "-l", AX_FLAG, 0, 0, "print only names of files with matches", 0, -1, 0 },
     { "--count", "-c", AX_FLAG, 0, 0, "print only a count of matching lines per file", 0, -1, 0 },
-    { "PATTERN", 0, AX_STR, AX_REQ, "PATTERN", "search pattern (linear Pike VM regex, or fixed with -F)", 0, -1, 0 },
+    { "PATTERN", 0, AX_STR, AX_REQ, "PATTERN", "search pattern (Pike by default, BRE with -G, literal with -F)", 0, -1, 0 },
     { "PATH", 0, AX_STR, AX_MULTI, "PATH", "file or directory paths (default: stdin, or '.' with -r)", 0, -1, 0 },
     { 0, 0, 0, 0, 0, 0, 0, -1, 0 }
 };
 
+enum { FILE_MAX_BYTES = 64 << 20, BRE_STATES = 512, BRE_TOTAL_WORK = 8 << 20 };
+
 typedef struct {
     int fixed;
+    int basic;
     int recursive;
     int line_num;
     int icase;
@@ -40,9 +45,9 @@ typedef struct {
     const char *pat;
     long patlen;
     unsigned char *rx_prog;
-    long rx_prog_cap;
     unsigned char *rx_work;
     long rx_work_cap;
+    RxWorkBudget budget;
 } GrepCfg;
 
 static int ascii_lower(int c) {
@@ -65,16 +70,33 @@ static int fixed_match(const char *line, long llen, const char *pat, long plen, 
     return 0;
 }
 
-static int line_matches(GrepCfg *cfg, const char *line, long llen, int *err_out) {
+static int line_matches(GrepCfg *cfg, const char *line, long llen) {
     if (cfg->fixed) return fixed_match(line, llen, cfg->pat, cfg->patlen, cfg->icase);
-    long caps[2];
-    int r = rx_search(cfg->rx_prog, line, llen, 0, caps, 1, cfg->rx_work, cfg->rx_work_cap);
-    if (r < 0) { *err_out = 1; return 0; }
-    return r == 1;
+    if (cfg->basic)
+        return rx_bre_test_metered(cfg->rx_prog, line, llen, 0, cfg->rx_work, cfg->rx_work_cap,
+                                    BRE_STATES, RX_BRE_PIKE_MAX_WORK, &cfg->budget);
+    return rx_search(cfg->rx_prog, line, llen, 0, 0, 0, cfg->rx_work, cfg->rx_work_cap);
 }
 
-static int has_nul(const char *buf, long n) {
-    long lim = n < 8192 ? n : 8192;
+static int grep_error(const char *message) {
+    sy_eprintf("grep: %s\n", message);
+    return 2;
+}
+
+static int path_error(const char *path, const char *message) {
+    sy_eprintf("grep: %s: %s\n", path, message);
+    return 2;
+}
+
+static const char *match_error(int rc) {
+    if (rc == RX_E_WORK) return "BRE search work budget exceeded";
+    if (rc == RX_E_STATES) return "BRE search state budget exceeded";
+    if (rc == RX_E_LIMIT) return "BRE record byte limit exceeded";
+    if (rc == RX_E_NOMEM) return "BRE search workspace exhausted";
+    return "BRE search failed";
+}
+
+static int has_nul(const char *buf, long lim) {
     long i;
     for (i = 0; i < lim; i++) {
         if (buf[i] == 0) return 1;
@@ -84,37 +106,43 @@ static int has_nul(const char *buf, long n) {
 
 static int search_buffer(GrepCfg *cfg, const char *label, const char *buf, long n, int *any_match) {
     long pos = 0, lno = 0, mcount = 0;
-    int err = 0;
-    if (has_nul(buf, n)) return 0;
+    if (has_nul(buf, cfg->basic || n < 8192 ? n : 8192))
+        return cfg->basic ? path_error(label, "-G does not support NUL in input") : 0;
     while (pos < n) {
         long start = pos;
         while (pos < n && buf[pos] != '\n') pos++;
         long llen = pos - start;
         if (pos < n && buf[pos] == '\n') pos++;
-        if (llen > 0 && buf[start + llen - 1] == '\r') llen--;
+        if (!cfg->basic && llen > 0 && buf[start + llen - 1] == '\r') llen--;
         lno++;
-        if (line_matches(cfg, buf + start, llen, &err)) {
-            mcount++;
-            *any_match = 1;
-            if (cfg->files_only) {
-                printf("%s\n", label);
-                return err ? 2 : 0;
+        int r = line_matches(cfg, buf + start, llen);
+        if (r < 0) {
+            if (cfg->basic) {
+                path_error(label, match_error(r));
+                return r;
             }
-            if (!cfg->count_only) {
-                if (cfg->show_fname && cfg->line_num) printf("%s:%ld:%.*s\n", label, lno, (int)llen, buf + start);
-                else if (cfg->show_fname) printf("%s:%.*s\n", label, (int)llen, buf + start);
-                else if (cfg->line_num) printf("%ld:%.*s\n", lno, (int)llen, buf + start);
-                else printf("%.*s\n", (int)llen, buf + start);
-            }
-        }
-        if (err) {
             fprintf(stderr, "grep: regex execution error in %s\n", label);
             return 2;
         }
+        if (!r) continue;
+        mcount++;
+        *any_match = 1;
+        if (cfg->files_only) {
+            int wrote = printf("%s\n", label);
+            return wrote < 0 && cfg->basic ? grep_error("cannot write output") : 0;
+        }
+        if (!cfg->count_only) {
+            int wrote;
+            if (cfg->show_fname && cfg->line_num) wrote = printf("%s:%ld:%.*s\n", label, lno, (int)llen, buf + start);
+            else if (cfg->show_fname) wrote = printf("%s:%.*s\n", label, (int)llen, buf + start);
+            else if (cfg->line_num) wrote = printf("%ld:%.*s\n", lno, (int)llen, buf + start);
+            else wrote = printf("%.*s\n", (int)llen, buf + start);
+            if (wrote < 0 && cfg->basic) return grep_error("cannot write output");
+        }
     }
     if (cfg->count_only && !cfg->files_only) {
-        if (cfg->show_fname) printf("%s:%ld\n", label, mcount);
-        else printf("%ld\n", mcount);
+        int wrote = cfg->show_fname ? printf("%s:%ld\n", label, mcount) : printf("%ld\n", mcount);
+        if (wrote < 0 && cfg->basic) return grep_error("cannot write output");
     }
     return 0;
 }
@@ -122,7 +150,7 @@ static int search_buffer(GrepCfg *cfg, const char *label, const char *buf, long 
 static int search_file(GrepCfg *cfg, const char *path, int *any_match) {
     char *buf = 0;
     long n = 0;
-    int rc = fsx_read(path, &buf, &n, 64L << 20);
+    int rc = fsx_read(path, &buf, &n, FILE_MAX_BYTES);
     if (rc < 0) {
         fprintf(stderr, "grep: %s: read error (%d)\n", path, rc);
         return 2;
@@ -130,6 +158,40 @@ static int search_file(GrepCfg *cfg, const char *path, int *any_match) {
     int r = search_buffer(cfg, path, buf ? buf : "", n, any_match);
     if (buf) mm_free(buf);
     return r;
+}
+
+static int search_bre_file(GrepCfg *cfg, const char *path, int *any_match) {
+    if (tx_eqz(path, "-")) return path_error(path, "-G requires ordinary files");
+    sy_stat_t st;
+    int rc = sy_stat(path, &st);
+    if (rc < 0) return path_error(path, sy_strerror(rc));
+    if (st.kind != 'f') return path_error(path, "-G requires ordinary files");
+    int fd = sy_open_read_nonblocking(path);
+    if (fd < 0) return path_error(path, sy_strerror(fd));
+    rc = sy_fstat(fd, &st);
+    const char *error = rc < 0 ? sy_strerror(rc) : st.kind != 'f' ? "-G requires ordinary files" :
+                        st.size > FILE_MAX_BYTES ? "input file byte limit exceeded" : 0;
+    char *data = 0;
+    if (!error) {
+        long size = (long)st.size;
+        data = (char *)mm_alloc(size + 1);
+        if (!data) error = "out of memory";
+        else {
+            rc = sy_read_full(fd, data, size);
+            if (rc < 0) error = sy_strerror(rc);
+            else {
+                long extra = sy_read(fd, data + size, 1);
+                if (extra < 0) error = sy_strerror((int)extra);
+                else if (extra) error = "input grew while reading";
+                else data[size] = 0;
+            }
+        }
+    }
+    rc = sy_close(fd);
+    if (!error && rc < 0) error = sy_strerror(rc);
+    rc = error ? path_error(path, error) : search_buffer(cfg, path, data, (long)st.size, any_match);
+    mm_free(data);
+    return rc;
 }
 
 static int search_stdin(GrepCfg *cfg, int *any_match) {
@@ -191,6 +253,59 @@ static int search_path(GrepCfg *cfg, const char *root, int *any_match) {
     return search_file(cfg, root, any_match);
 }
 
+static int c_byte_locale(void) {
+    const char *locale = sy_env("LC_ALL");
+    if (!locale || !*locale) locale = sy_env("LC_CTYPE");
+    if (!locale || !*locale) locale = sy_env("LANG");
+    return !locale || !*locale || tx_eqz(locale, "C") || tx_eqz(locale, "POSIX");
+}
+
+static int bre_compile_error(int rc, const char *reason) {
+    if (rc == RX_E_SYNTAX) {
+        if (tx_eqz(reason, "trailing backslash")) reason = "Trailing backslash";
+        else if (tx_eqz(reason, "invalid backreference")) reason = "Invalid back reference";
+        else if (tx_eqz(reason, "unterminated group")) reason = "Unmatched ( or \\(";
+        else if (tx_eqz(reason, "unterminated character class")) reason = "Invalid regular expression";
+    }
+    return grep_error(reason && *reason ? reason : "BRE compile failed");
+}
+
+static int compile_pattern(GrepCfg *cfg) {
+    int backref = 0;
+    if (cfg->basic) {
+        if (cfg->fixed) return grep_error("conflicting matchers specified");
+        if (cfg->icase || cfg->recursive) return grep_error("-G does not support -i or -r");
+        if (!c_byte_locale()) return grep_error("-G requires C or POSIX locale");
+        if (cfg->patlen > RX_BRE_MAX_PATTERN) return grep_error("BRE pattern byte limit exceeded");
+        for (long i = 0; i < cfg->patlen; i++)
+            if (cfg->pat[i] == '\n') return grep_error("-G requires one pattern without LF");
+        RxBreSpan span = {cfg->pat, cfg->patlen};
+        RxBreDiag diag;
+        int rc = rx_validate_bre(span, &diag);
+        if (rc < 0) return bre_compile_error(rc, diag.message);
+        backref = rc == RX_NEEDS_BACKREF;
+    } else if (cfg->fixed) return 0;
+
+    long cap = RX_BACKREF_MAX_PROGRAM;
+    cfg->rx_prog = (unsigned char *)mm_alloc(cap);
+    if (!cfg->rx_prog) return grep_error("out of memory");
+    char errbuf[256] = {0};
+    long len = backref ? rx_compile_bre_backref(cfg->pat, cfg->patlen, cfg->rx_prog, cap, errbuf, sizeof errbuf)
+               : cfg->basic ? rx_compile_bre(cfg->pat, cfg->patlen, cfg->rx_prog, cap, errbuf, sizeof errbuf)
+               : rx_compile(cfg->pat, cfg->patlen, cfg->icase ? RX_ICASE : 0,
+                            cfg->rx_prog, cap, errbuf, sizeof errbuf);
+    if (len < 0) {
+        if (cfg->basic) return bre_compile_error((int)len, errbuf);
+        fprintf(stderr, "grep: invalid regex '%s': %s\n", cfg->pat, errbuf[0] ? errbuf : "syntax error");
+        return 2;
+    }
+    cfg->rx_work_cap = backref ? rx_bre_backref_work_size(BRE_STATES) : rx_work_size(cfg->rx_prog);
+    cfg->rx_work = (unsigned char *)mm_alloc(cfg->rx_work_cap);
+    if (!cfg->rx_work) return grep_error("out of memory");
+    cfg->budget.remaining = BRE_TOTAL_WORK;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int h = 0;
     int prc = ax_parse(&h, g_opts, argc, argv);
@@ -208,36 +323,19 @@ int main(int argc, char **argv) {
     GrepCfg cfg;
     mm_fill(&cfg, (long)sizeof cfg, 0, (long)sizeof cfg);
     cfg.fixed = ax_flag(h, "--fixed-strings") > 0;
+    cfg.basic = ax_flag(h, "--basic-regexp") > 0;
     cfg.recursive = ax_flag(h, "--recursive") > 0;
     cfg.line_num = ax_flag(h, "--line-number") > 0;
     cfg.icase = ax_flag(h, "--ignore-case") > 0;
     cfg.files_only = ax_flag(h, "--files-with-matches") > 0;
     cfg.count_only = ax_flag(h, "--count") > 0;
     cfg.pat = ax_str(h, "PATTERN");
-    cfg.patlen = tx_len(cfg.pat, 1 << 20);
-
-    if (!cfg.fixed) {
-        cfg.rx_prog_cap = 65536;
-        cfg.rx_prog = (unsigned char *)mm_alloc((size_t)cfg.rx_prog_cap);
-        if (!cfg.rx_prog) { ax_close(h); return 2; }
-        char errbuf[256];
-        errbuf[0] = 0;
-        long rlen = rx_compile(cfg.pat, cfg.patlen, cfg.icase ? RX_ICASE : 0,
-                               cfg.rx_prog, cfg.rx_prog_cap, errbuf, sizeof errbuf);
-        if (rlen < 0) {
-            fprintf(stderr, "grep: invalid regex '%s': %s\n", cfg.pat, errbuf[0] ? errbuf : "syntax error");
-            mm_free(cfg.rx_prog);
-            ax_close(h);
-            return 2;
-        }
-        cfg.rx_work_cap = rx_work_size(cfg.rx_prog);
-        if (cfg.rx_work_cap < 4096) cfg.rx_work_cap = 4096;
-        cfg.rx_work = (unsigned char *)mm_alloc((size_t)cfg.rx_work_cap);
-        if (!cfg.rx_work) {
-            mm_free(cfg.rx_prog);
-            ax_close(h);
-            return 2;
-        }
+    cfg.patlen = tx_len(cfg.pat, cfg.basic ? RX_BRE_MAX_PATTERN + 1 : 1 << 20);
+    int compiled = compile_pattern(&cfg);
+    if (compiled) {
+        mm_free(cfg.rx_prog);
+        ax_close(h);
+        return compiled;
     }
 
     int npaths = 0;
@@ -246,7 +344,8 @@ int main(int argc, char **argv) {
     int any_match = 0, had_err = 0;
 
     if (npaths == 0) {
-        if (cfg.recursive) {
+        if (cfg.basic) had_err = grep_error("-G requires ordinary files");
+        else if (cfg.recursive) {
             cfg.show_fname = 1;
             if (search_path(&cfg, ".", &any_match) == 2) had_err = 1;
         } else {
@@ -258,9 +357,10 @@ int main(int argc, char **argv) {
         cfg.show_fname = (npaths > 1 || cfg.recursive) ? 1 : 0;
         for (i = 0; i < npaths; i++) {
             const char *p = 0;
-            if (ax_multi(h, "PATH", i, &p) == 0 && p) {
-                if (search_path(&cfg, p, &any_match) == 2) had_err = 1;
-            }
+            if (ax_multi(h, "PATH", i, &p) != 0 || !p) continue;
+            int rc = cfg.basic ? search_bre_file(&cfg, p, &any_match) : search_path(&cfg, p, &any_match);
+            if (rc) had_err = 1;
+            if (rc < 0) break;
         }
     }
 
