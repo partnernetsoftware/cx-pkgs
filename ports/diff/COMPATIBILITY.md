@@ -27,7 +27,7 @@
 | 多操作数 | `--from-file`、`--to-file`；固定端为文件或目录，多个操作数的输出顺序、一个比较出错时的继续与聚合行为、无操作数及组合 | 未实现 | 补两方向与混合结果差分，不用普通双文件用例替代 |
 | 符号链接 | 默认随链接、`--no-dereference` 比较链值和类型；悬挂链接、环、目标相同/不同的组合；递归交互 | 仅打开最终可读常规文件的链接，未做 GNU 对拍 | `no-dereference`、`excess-slash`；补默认随链接和环 |
 | 算法与资源 | `-d/--minimal`，`--horizon-lines`，`-H/--speed-large-files`；`-h` 与 `--inhibit-hunk-merge` 的兼容空操作；组选行、长行、大文件、多重复行、稀疏/密集变更及错误路径 | LCS 决策不同；1 MiB、8192 行、4096 字节路径、4194304 单元及 32 MiB 匹配计费上限比 GNU 更严格的部分全部计缺口 | `large-subopt`、`basic`；补每道旧预算的临界前/等于/越过（含普通文件名和多级路径）、稀疏/重复输入，参考成功而候选拒绝必判失败 |
-| 环境与终端 | `--color[=WHEN]`、`--palette`、上游测试入口 `---presume-output-tty`；TTY 与重定向、`TERM`/terminfo、locale 环境（`LANG`、`LANGUAGE`、`LC_ALL`、分类环境）、`TZ`、`POSIXLY_CORRECT`、构建时 `pr`；不同 locale 下排序、大小写、显示宽度、诊断与时间表示 | 未实现这些语义 | `colors`、`strcoll-0-names`、`help-version`；补 PTY/管道、时间与选项顺序的环境对拍；`envvar-check` 的共享清理列表不等于 diff 的环境 API |
+| 环境与终端 | `--color[=WHEN]`、`--palette`、上游测试入口 `---presume-output-tty`；TTY 与重定向、`TERM`/terminfo、locale 环境（`LANG`、`LANGUAGE`、`LC_ALL`、分类环境）、`TZ`、`POSIXLY_CORRECT`、构建时 `pr`；不同 locale 下排序、大小写、显示宽度、诊断与时间表示 | B21A 支持精确 `--color` 和默认配色，其他环境语义另验 | PTY、管道和写出失败见 B21A；原样 `colors` 的调色板和隐藏终端入口仍不支持；`strcoll-0-names`、`help-version` 和 `envvar-check` 的环境边界另列 |
 | 状态与错误 | `0` 同、`1` 异、`2` 故障；格式特例、目录和多目标聚合、发生输出后故障、用法/读取/权限/关闭/写出失败、SIGPIPE、诊断输出通道及顺序 | 仅首批 0/1/2，诊断与 GNU 不同，未核输出终态 | `help-version`、`invalid-re`、`binary`、`no-newline-at-eof`；补多对混合状态、短写/满盘/管道断开与权限测试 |
 
 ## 最终资格门
@@ -185,3 +185,9 @@ ed 和 forward-ed 用逻辑 LF 比较不完整的末行，仍逐侧报告缺 LF 
 `-v/--version` 输出 `diff (cx-pkgs) development`。GNU Diffutils 3.8 仅为兼容对照，不是端口发行号。`--help` 和版本选项在解析到它们时结束；已经遇到的选项错误优先，后续选项和操作数不再校验。位于 `--` 后或被前一个选项用作参数的词不触发信息输出。帮助和版本的写失败均退出 2。
 
 原样 GNU `help-version` 继续记红：它要求 GNU 的发行版本和报错地址，端口不冒用两者。通用长选项缩写、`-h` 和 `POSIXLY_CORRECT` 下的参数重排不变。验收入口 `gnu-diff.cx -- B20 REF`。
+
+## 增量 B21A：终端判定与默认颜色
+
+省略 `--color` 时无色；裸 `--color` 等于 `auto`，仅 stdout 是终端且 `TERM` 不为 `dumb` 时启用。`always` 强制，`never` 关闭；末次合法选项生效，遇非法值立即退出 2。
+
+normal、unified、context 的标题、范围和正文采用默认配色及逐行复位；目录引导和缺末尾换行的诊断不着色。并排、脚本和摘要继续无色；并排单侧着色、`--palette`、隐藏终端开关和终端中断复位未覆盖。保持原写失败与 SIGPIPE 行为。完整原样 `colors` 仍记红，不以选项识别或分项通过替代。验收入口 `gnu-diff.cx -- B21A REF`。
