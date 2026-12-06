@@ -71,3 +71,13 @@
 仍缺 GNU 的单侧整棵子目录递归、混合目录与文件、默认链接跟随与 `--no-dereference`、非 C locale 排序和其它未实现选项。GNU 可在一项失败后继续比较；端口遇首错停止。新增目录预算也算兼容缺口。端口复用 `sys.posix`：`sy_openat_read_nofollow` 保护最终分量并避免 FIFO 阻塞，打开后核文件类型、设备和 inode；`sy_dir_names` 枚举已打开目录。接口仍缺描述符相对的不随链接 stat，不能保证并发修改期间路径查询与快照原子一致。Windows 无不随链接打开接口，macOS 的目录快照未实跑。POSIX `TZ` 缺口仍归 CX 运行库，本批不改。
 
 实测 CX 诊断缺口：创建普通文件 `a` 与 `b` 后运行 `diff -uN a/child b`，两臂均退出 2 且标准输出为空，GNU 3.8 诊断为 `diff: a/child: Not a directory`，CX 为 `diff: a/child: Unknown error`。`std/sys/io.cx` 的 `sy_strerror` 直接转调 unisacc `include/stdio.h` 的 `strerror`，后者未表列 `ENOTDIR`，责任在运行库。定向验收单列状态与文案，不把该项标准错误记为字节相等。
+
+## 增量 B05：摘要与二进制流式比较
+
+普通双文件支持 `-q/--brief`、`-s/--report-identical-files` 及组合，摘要路径或标签按原样写出。GNU 3.8 `src/io.c` 的 `sip` 在按 `st_blksize` 与机器字长度对齐的首块找 NUL；本批 CX `sy_stat_t` 未暴露 `st_blksize`，固定为 4096，绑定本机 `stat -c %o` 的 4096 字节证据。偏移 4095 的 NUL 判为二进制，偏移 4096 的 NUL 和非 NUL 控制字节仍参与文本比较。其它块大小的文件系统仍有探测缺口。
+
+普通 `-q` 和已探测为二进制的输入用固定缓冲分块比较，不从 stat 大小推定相同或不同。`-s` 能分块确认相同；不同且仍需文本比较时才用文本预算与空行语义。`-q -B` 对未探测为二进制的输入不能因字节不同直接报告不同。读到的错误不能当 EOF 或不同；已确认的字节差异不会继续读取剩余数据。
+
+本批不承诺 stdin、特殊文件、`-a`、`--binary`、跨平台文本与二进制 I/O、其它文件系统探测窗口及目录摘要全组合；这不改变最终分母。`ENOTDIR` 和 `B01-TZ` 的 CX 责任层不变。`gnu-diff.cx -- B05 REF` 为普通文件定向逐字节对拍，须和原样 `binary`、`brief-vs-stat-zero-kernel-lies` 的实际状态分开报告。
+
+Linux 上以 unisacc 0.2.14 对固定 GNU 3.8 定向对拍 27 项，包含 1056768 字节的相同与尾异、首块 NUL 边界及 `/proc/self/mem` 的实际 `EIO`。原样 `brief-vs-stat-zero-kernel-lies` 两臂通过，涵盖尺寸为零但可读的 `/proc/cmdline` 和 NUL 分隔的 `/proc/self/cmdline`。原样 `binary` 参考通过，端口失败：脚本使用 stdin `-` 与 `/dev/null`，端口分别报告路径不存在、文件类型不支持；普通二进制文件通过定向对拍不冲抵该失败。
