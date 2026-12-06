@@ -185,14 +185,38 @@ static void rx_set_err(char *err, long errcap, long off, const char *msg) {
 }
 
 typedef struct {
+    long width;          /* Exact bytes, or -1 if not proved within the record limit. */
+    int advances;
+    unsigned groups;     /* Captures introduced in this subtree. */
+    unsigned refs;
+    unsigned reentered;
+    unsigned unsafe;
+} RxShape;
+
+static void rx_shape_merge(RxShape *a, RxShape b, int alternative) {
+    if (alternative) {
+        if (a->width != b.width) a->width = -1;
+        a->advances = a->advances && b.advances;
+    } else {
+        if (a->width < 0 || b.width < 0 || a->width + b.width > RX_BACKREF_MAX_RECORD) a->width = -1;
+        else a->width += b.width;
+        a->advances = a->advances || b.advances;
+    }
+    a->groups |= b.groups;
+    a->refs |= b.refs;
+    a->reentered |= b.reentered;
+    a->unsafe |= b.unsafe;
+}
+
+typedef struct {
     const char *pat;
     long len;
     long pos;
     int flags;
     int bre;
     unsigned closed_groups;
-    unsigned referenced_groups;
-    unsigned repeated_groups;
+    unsigned fixed_width_groups;
+    RxShape shape;
     int backref;
     RxBreDiag *diag;
     long reference_at;
@@ -324,7 +348,6 @@ static int rx_parse_escape_char(RxComp *c, int *is_short, int *out_ch) {
                 return rx_fail(c, RX_E_SYNTAX, c->pos - 2, "invalid backreference");
             if (!c->diag && !c->backref)
                 return rx_fail(c, RX_E_UNSUP, c->pos - 2, "BRE backreferences are not supported");
-            c->referenced_groups |= 1u << (ch - '0');
             *out_ch = ch - '0';
             if (c->reference_at < 0) c->reference_at = c->pos - 2;
             return 1;
@@ -426,15 +449,19 @@ static int rx_parse_atom(RxComp *c, int first, int *repeatable) {
         return rx_fail(c, RX_E_SYNTAX, at, "nothing to repeat");
     c->pos += width;
     *repeatable = 1;
+    if (c->backref) c->shape = (RxShape){1, 1};
     if (ch == '.') return rx_emit(c, RX_OP_ANY, 0, 0, 0);
     if (op == '^' && (!c->bre || first)) {
         *repeatable = !c->bre;
+        if (c->backref) c->shape = (RxShape){0};
         return rx_emit(c, RX_OP_BOL, 0, 0, 0);
     }
     if (op == '$') {
         int n, next = rx_operator(c, c->pos, &n);
-        if (!c->bre || c->pos == c->len || next == '|' || next == ')')
+        if (!c->bre || c->pos == c->len || next == '|' || next == ')') {
+            if (c->backref) c->shape = (RxShape){0};
             return rx_emit(c, RX_OP_EOL, 0, 0, 0);
+        }
     }
     if (ch == '[') return rx_parse_class(c);
     if (ch == '\\' && width == 1) {
@@ -446,13 +473,17 @@ static int rx_parse_atom(RxComp *c, int first, int *repeatable) {
                 if (rx_quantifier(rx_operator(c, c->pos, &next_width)))
                     return rx_fail(c, RX_E_UNSUP, c->pos, "postfix on a BRE word assertion is not supported");
                 *repeatable = 0;
+                if (c->backref) c->shape = (RxShape){0};
                 return rx_emit(c, RX_OP_WORD, mask, 0, 0);
             }
         }
         int is_sh = 0, out = 0;
         int escape = rx_parse_escape_char(c, &is_sh, &out);
         if (escape < 0) return -1;
-        if (escape > 0) return rx_emit(c, RX_OP_BACKREF, out, 0, 0);
+        if (escape > 0) {
+            if (c->backref) c->shape = (RxShape){-1, 0, 0, 1u << out};
+            return rx_emit(c, RX_OP_BACKREF, out, 0, 0);
+        }
         if (is_sh) {
             RxClass cl;
             mm_fill(&cl, (long)sizeof cl, 0, (long)sizeof cl);
@@ -482,6 +513,10 @@ static int rx_parse_atom(RxComp *c, int first, int *repeatable) {
         c->pos += close_width;
         if (gid >= 0) {
             if (c->bre) c->closed_groups |= 1u << gid;
+            if (c->backref) {
+                c->shape.groups |= 1u << gid;
+                if (c->shape.width > 0) c->fixed_width_groups |= 1u << gid;
+            }
             if (rx_emit(c, RX_OP_SAVE, gid * 2 + 1, 0, 0) < 0) return -1;
         }
         return start;
@@ -539,7 +574,7 @@ static int rx_bre_interval(RxComp *c, long at, int *minimum, int *maximum) {
     return 0;
 }
 
-static int rx_parse_quant(RxComp *c, int atom_start, int groups_before) {
+static int rx_parse_quant(RxComp *c, int atom_start) {
     int atom_end = c->hdr->ninsts;
     int atom_len = atom_end - atom_start;
     if (c->pos >= c->len) return 0;
@@ -609,10 +644,24 @@ static int rx_parse_quant(RxComp *c, int atom_start, int groups_before) {
         }
     } else if (c->pos < c->len && c->pat[c->pos] == '?') { lazy = 1; c->pos++; }
     if (c->diag) return 0;
-    if (c->backref && (max_r < 0 || max_r > 1)) {
-        unsigned through_last = (1u << (c->hdr->ngroups + 1)) - 1;
-        unsigned through_before = (1u << (groups_before + 1)) - 1;
-        c->repeated_groups |= through_last & ~through_before;
+    if (c->backref) {
+        RxShape *s = &c->shape;
+        if (max_r == 0) *s = (RxShape){0};
+        else {
+            if (max_r < 0 || max_r > 1) {
+                /* A second reentry level has no contract, even with exact counts.
+                   All references must stay out of an atom that reenters a tracked group. */
+                s->unsafe |= s->reentered;
+                if (min_r != max_r || !s->advances || s->refs) s->unsafe |= s->groups;
+                s->reentered |= s->groups;
+            }
+            if (s->width != 0) {
+                if (min_r != max_r || s->width < 0 || s->width * min_r > RX_BACKREF_MAX_RECORD)
+                    s->width = -1;
+                else s->width *= min_r;
+            }
+            s->advances = s->advances && min_r > 0;
+        }
     }
 
     if (min_r == 0 && max_r == 0) {
@@ -727,15 +776,17 @@ static int rx_parse_quant(RxComp *c, int atom_start, int groups_before) {
 
 static int rx_parse_concat(RxComp *c) {
     int first = 1;
+    RxShape sequence = {0};
     while (c->pos < c->len) {
         int repeatable;
-        int groups_before = c->hdr->ngroups;
         int a = rx_parse_atom(c, first, &repeatable);
         if (a == -2) break;
         if (a < 0) return -1;
         first = 0;
-        if (repeatable && rx_parse_quant(c, a, groups_before) < 0) return -1;
+        if (repeatable && rx_parse_quant(c, a) < 0) return -1;
+        if (c->backref) rx_shape_merge(&sequence, c->shape, 0);
     }
+    if (c->backref) c->shape = sequence;
     return 0;
 }
 
@@ -763,6 +814,8 @@ static int rx_parse_alt(RxComp *c) {
     int alt_start = c->hdr->ninsts;
     unsigned entry = c->closed_groups, closed = 0;
     if (rx_parse_concat(c) < 0) return -1;
+    RxShape branches;
+    if (c->backref) branches = c->shape;
     int width;
     while (rx_operator(c, c->pos, &width) == '|') {
         c->pos += width;
@@ -774,9 +827,11 @@ static int rx_parse_alt(RxComp *c) {
             if (jmp < 0) return -1;
         }
         if (rx_parse_concat(c) < 0) return -1;
+        if (c->backref) rx_shape_merge(&branches, c->shape, 1);
         if (jmp >= 0) c->insts[jmp].x = c->hdr->ninsts;
     }
     c->closed_groups |= closed;
+    if (c->backref) c->shape = branches;
     return 0;
 }
 
@@ -843,8 +898,9 @@ static long rx_compile_mode(const char *pat, long patlen, int flags, int bre, in
     if (rx_emit(&c, RX_OP_SAVE, 1, 0, 0) < 0) return c.errcode;
     if (rx_emit(&c, RX_OP_MATCH, 0, 0, 0) < 0) return c.errcode;
     if (backref) {
-        if (c.referenced_groups & c.repeated_groups) {
-            rx_set_err(err, errcap, c.reference_at, "reentry of a referenced BRE group is not supported");
+        unsigned refused = c.shape.unsafe | (c.shape.reentered & ~c.fixed_width_groups);
+        if (c.shape.refs & refused) {
+            rx_set_err(err, errcap, c.reference_at, "unsupported BRE capture reentry (requires fixed positive width and one progressing exact repeat without backreferences)");
             return RX_E_UNSUP;
         }
         /* Pack only the registers future backreferences can observe. */
@@ -852,7 +908,7 @@ static long rx_compile_mode(const char *pat, long patlen, int flags, int bre, in
         int nslots = 0;
         for (int g = 1; g <= 9; g++) {
             slot[g] = -1;
-            if (c.referenced_groups & (1u << g)) {
+            if (c.shape.refs & (1u << g)) {
                 slot[g] = nslots;
                 nslots += 2;
             }
@@ -1003,6 +1059,7 @@ int rx_bre_backref_test(const void *prog, const char *buf, long len, long start,
                     if (rx_ref_charge(&run, run.nslots) < 0) return RX_E_WORK;
                     for (int i = 0; i < run.nslots; i++) updated[i] = captures[i];
                     updated[ins->arg] = pos;
+                    if (!(ins->arg & 1)) updated[ins->arg + 1] = -1;
                     captures = updated;
                 }
                 break;

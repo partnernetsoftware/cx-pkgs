@@ -49,11 +49,13 @@ Linear-time Pike VM regular expression engine for `.cx` (`#pragma cx use regex.r
 
 ## 单记录 GNU BRE 反向引用布尔搜索
 
-`rx_compile_bre_backref(pat, len, prog, cap, err, errcap)` 生成显式后端程序，不改变普通 Pike 或 `rx_compile_bre`。沿用 C locale BRE 字节语法，支持 `\1` 到 `\9`。被引用组可选、可在备择内、内部可以量化，但被引用组本身或其祖先出现在最大次数大于一的量词下时，编译返回 `RX_E_UNSUP`。已参与的空组可以匹配零字节；未参与的组不能。编译诊断仍通过 `err` 返回；接受的程序缓冲容量最高 65536 字节。
+`rx_compile_bre_backref(pat, len, prog, cap, err, errcap)` 生成显式后端程序，不改变普通 Pike 或 `rx_compile_bre`。沿用 C locale BRE 字节语法，支持 `\1` 到 `\9`。未参与的组不能匹配反向引用；非重入的空组参与后可匹配零字节。编译诊断通过 `err` 返回；程序缓冲容量最高 65536 字节。
+
+被引用组重入仅支持一层精确次数 `\{n\}` 或 `\{n,n\}`：每次重复必定消费至少一字节，被引用组一旦参与便有可证明的固定正宽，且重复体内没有反向引用。真正进入组时打开新捕获，闭合后才覆盖旧区间；跳过该组或走其兄弟分支时，保留之前的闭合值。无界、可变次数、可空、宽度未证、多层重入和体内引用不属于此合同，编译时返回 `RX_E_UNSUP`。
 
 `rx_bre_backref_work_size(state_cap)` 返回工作区所需字节数或负错误码。`rx_bre_backref_test(prog, bytes, len, start, work, workcap, state_cap, work_limit)` 搜索单条长度显式的记录，不含记录分隔 LF。`start` 是绝对字节偏移，`^` 仍指记录开头。程序和工作区由调用方提供，按 `int` 对齐，且调用期间不得与其他输入重叠。最大记录长度 65536 字节；每个起点最多 4096 个状态，整次搜索最多 4194304 个工作单位，两项配额可下调。工作单位包括初始化、起点扫描、状态扩展、哈希和键比较；引用比较在开始前按完整字节数扣费。
 
-返回 1 表示找到见证，0 表示穷尽全部路径无匹配。`RX_E_STATES`、`RX_E_WORK` 分别表示状态容量或整次搜索的工作预算耗尽；`RX_E_NOMEM` 表示调用方缓冲不足，`RX_E_LIMIT` 表示参数超硬上限。没有宿主工具回退，不返回整体或捕获区间，不执行联合模式，不承诺重复捕获语义。
+返回 1 表示找到见证，0 表示穷尽全部路径无匹配。`RX_E_STATES`、`RX_E_WORK` 分别表示状态容量或整次搜索的工作预算耗尽；`RX_E_NOMEM` 表示调用方缓冲不足，`RX_E_LIMIT` 表示参数超硬上限。没有宿主工具回退，不返回整体或捕获区间，不执行联合模式。
 
 ## Library / Tooling Gaps Observed
 
