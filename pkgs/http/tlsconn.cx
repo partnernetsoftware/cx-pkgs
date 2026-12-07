@@ -72,16 +72,59 @@ static int hct_read_full_deadline(int fd, unsigned char *buf, long n, long deadl
     return HC_OK;
 }
 
-static long hct_read_record(int fd, unsigned char *rec, long cap, long deadline_ms, int timeout_rc) {
+typedef struct {
+    sy_deadline_t until;
+    int timeout;
+} HctGate;
+
+static int hct_gate_status(const HctGate *gate) {
+    if (!gate) return HC_OK;
+    int64_t now = sy_mono_ns();
+    if (now < 0) return HC_EIO;
+    return now >= gate->until.at_ns ? gate->timeout : HC_OK;
+}
+
+/* Advance only after the syscall has committed bytes. A late positive return
+ * cannot be undone, but must not start another transfer or publish success. */
+static int hct_xfer_until(int fd, unsigned char *out, const unsigned char *in, long n,
+                          const HctGate *gate) {
+    long off = 0;
+    while (off < n) {
+        long k = in ? sy_tcp_send_until(fd, in + off, n - off, gate->until)
+                    : sy_tcp_recv_until(fd, out + off, n - off, gate->until);
+        if (k < 0) return k == -ETIMEDOUT ? gate->timeout : HC_EIO;
+        int rc = hct_gate_status(gate);
+        if (rc != HC_OK) return rc;
+        if (!k) return in ? HC_EIO : HC_ETLS;
+        off += k;
+    }
+    return HC_OK;
+}
+
+static int hct_recv_handshake(int fd, unsigned char *out, long n, long legacy_ms,
+                              const HctGate *gate) {
+    return gate ? hct_xfer_until(fd, out, NULL, n, gate)
+                : hct_read_full_deadline(fd, out, n, legacy_ms, HC_ETIMEOUT_CONN);
+}
+
+static int hct_send_handshake(int fd, const unsigned char *rec, long n, const HctGate *gate,
+                              const char *message, char *err, long errcap) {
+    int rc = gate ? hct_xfer_until(fd, NULL, rec, n, gate) :
+                    sy_send_all(fd, rec, n) == 0 ? HC_OK : HC_EIO;
+    if (rc != HC_OK) hct_set_err(err, errcap, rc == HC_EIO ? message : hc_strerror(rc));
+    return rc;
+}
+
+static long hct_read_record(int fd, unsigned char *rec, long cap, long legacy_ms, const HctGate *gate) {
     unsigned char hdr[5];
     long len;
-    int r = hct_read_full_deadline(fd, hdr, 5, deadline_ms, timeout_rc);
+    int r = hct_recv_handshake(fd, hdr, 5, legacy_ms, gate);
     if (r != HC_OK) return r;
     len = ((long)hdr[3] << 8) | (long)hdr[4];
     if (5 + len > cap) return HC_ETLS;
     memcpy(rec, hdr, 5);
     if (len > 0) {
-        r = hct_read_full_deadline(fd, rec + 5, len, deadline_ms, timeout_rc);
+        r = hct_recv_handshake(fd, rec + 5, len, legacy_ms, gate);
         if (r != HC_OK) return r;
     }
     return 5 + len;
@@ -125,13 +168,13 @@ out:
     return rc;
 }
 
-int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *peer, long timeout_ms,
-                     const char *const *pins, int npins, const HcTrustStore *ts,
-                     char *err, long errcap) {
+static int hct_handshake(HcTlsConn *tc, int fd, const cs_x509_identity *peer, long timeout_ms,
+                         const char *const *pins, int npins, const HcTrustStore *ts,
+                         char *err, long errcap, const HctGate *gate) {
     unsigned char priv[32], rnd[32], done[CS_TLS13_HASH];
     unsigned char *rec = NULL, *plain = NULL, *hs_acc = NULL;
-    long hs_len = 0, n = 0, deadline_ms, now_s;
-    int rc = HC_ETLS, r, inner;
+    long hs_len = 0, n = 0, deadline_ms = 0, now_s;
+    int rc = HC_ETLS, r, inner, gate_rc;
 
     if (!tc || fd < 0 || !cs_x509_identity_valid(peer)) {
         hct_set_err(err, errcap, hc_strerror(HC_EINVAL));
@@ -139,6 +182,7 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
     }
     memset(tc, 0, sizeof *tc);
     tc->fd = fd;
+    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
 
     /* Fail-closed before any handshake bytes are sent. */
     if ((!pins || npins <= 0) && (!ts || ts->count <= 0)) {
@@ -146,9 +190,11 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
         return HC_ETLS_NOTRUST;
     }
 
-    if (hct_random(priv, 32) != 0 || hct_random(rnd, 32) != 0) {
+    r = hct_random(priv, 32) || hct_random(rnd, 32);
+    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
+    if (r) {
         hct_set_err(err, errcap, "TLS entropy unavailable");
-        return HC_ETLS;
+        goto cleanup;
     }
 
     rec    = (unsigned char *)mm_alloc(HC_TLS_REC_CAP + 5);
@@ -161,9 +207,12 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
     }
 
     now_s = sy_wall_s();
-    deadline_ms = sy_now_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
+    if (gate) {
+        if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
+    } else deadline_ms = sy_now_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
 
     r = cs_tls13_client_start_identity(&tc->cl, priv, rnd, peer, now_s, plain, HC_TLS_REC_CAP, &n);
+    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
     if (r != 0 || n <= 0 || n + 5 > HC_TLS_REC_CAP + 5) {
         hct_set_err(err, errcap, "TLS ClientHello build failed");
         rc = HC_ETLS;
@@ -173,14 +222,11 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
     rec[3] = (unsigned char)(n >> 8);
     rec[4] = (unsigned char)(n & 0xff);
     memcpy(rec + 5, plain, (size_t)n);
-    if (sy_send_all(fd, rec, n + 5) != 0) {
-        hct_set_err(err, errcap, "TLS ClientHello send failed");
-        rc = HC_EIO;
-        goto cleanup;
-    }
+    r = hct_send_handshake(fd, rec, n + 5, gate, "TLS ClientHello send failed", err, errcap);
+    if (r != HC_OK) { rc = r; goto cleanup; }
 
     while (tc->cl.state != CS_TLS13_CONNECTED) {
-        long rlen = hct_read_record(fd, rec, HC_TLS_REC_CAP + 5, deadline_ms, HC_ETIMEOUT_CONN);
+        long rlen = hct_read_record(fd, rec, HC_TLS_REC_CAP + 5, deadline_ms, gate);
         if (rlen < 0) {
             rc = (int)rlen;
             hct_set_err(err, errcap, hc_strerror(rc));
@@ -204,6 +250,7 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
                 fprintf(stderr, "\n");
             }
             while (off < plen) {
+                if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
                 long framed = cs_tls13_message(rec + 5 + off, plen - off);
                 if (framed <= 0) {
                     hct_set_err(err, errcap, "TLS truncated ServerHello");
@@ -215,7 +262,9 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
                     fprintf(stderr, "[hc_tls] cs_tls13_client_recv returned %d (framed=%ld)\n", r, framed);
                 off += framed;
                 if (r == 1) { /* HelloRetryRequest */
+                    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
                     r = cs_tls13_client_retry(&tc->cl, priv, plain, HC_TLS_REC_CAP, &n);
+                    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
                     if (r != 0 || n <= 0 || n + 5 > HC_TLS_REC_CAP + 5) {
                         hct_set_err(err, errcap, "TLS retry build failed");
                         rc = HC_ETLS;
@@ -225,11 +274,8 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
                     rec[3] = (unsigned char)(n >> 8);
                     rec[4] = (unsigned char)(n & 0xff);
                     memcpy(rec + 5, plain, (size_t)n);
-                    if (sy_send_all(fd, rec, n + 5) != 0) {
-                        hct_set_err(err, errcap, "TLS retry send failed");
-                        rc = HC_EIO;
-                        goto cleanup;
-                    }
+                    r = hct_send_handshake(fd, rec, n + 5, gate, "TLS retry send failed", err, errcap);
+                    if (r != HC_OK) { rc = r; goto cleanup; }
                     continue;
                 }
                 if (r != 0) {
@@ -249,6 +295,7 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
         {
             long outn = 0, off = 0;
             r = cs_tls13_record_open(&tc->cl.hs_read, rec, rlen, plain, HC_TLS_REC_CAP, &outn, &inner);
+            if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
             if (r != 0) {
                 hct_set_err(err, errcap, "TLS handshake record decrypt failed");
                 rc = HC_ETLS;
@@ -273,6 +320,7 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
             hs_len += outn;
 
             while (off < hs_len && tc->cl.state != CS_TLS13_CONNECTED) {
+                if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
                 long framed = cs_tls13_message(hs_acc + off, hs_len - off);
                 if (framed == -EAGAIN) break;
                 if (framed <= 0) {
@@ -282,6 +330,7 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
                 }
                 if (hs_acc[off] == CS_TLS13_HS_CERTIFICATE) {
                     int vrc = hct_verify_cert_msg(hs_acc + off, framed, peer, now_s, pins, npins, ts);
+                    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
                     if (vrc != HC_OK) {
                         rc = vrc;
                         hct_set_err(err, errcap, hc_strerror(rc));
@@ -289,6 +338,7 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
                     }
                 }
                 r = cs_tls13_client_recv(&tc->cl, hs_acc + off, framed);
+                if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
                 if (r != 0) {
                     int cv_limit = hs_acc[off] == CS_TLS13_HS_CERTIFICATE_VERIFY && r == CS_TLS13_ERR_CV_WORK_LIMIT;
                     rc = cv_limit ? HC_ETLS_LIMIT : HC_ETLS;
@@ -306,6 +356,7 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
     }
 
     /* Send client Finished. */
+    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
     r = cs_tls13_client_finished(&tc->cl, done);
     if (r != 0) {
         hct_set_err(err, errcap, "TLS client Finished failed");
@@ -315,22 +366,27 @@ int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *pee
     plain[0] = CS_TLS13_HS_FINISHED;
     plain[1] = 0; plain[2] = 0; plain[3] = (unsigned char)CS_TLS13_HASH;
     memcpy(plain + 4, done, CS_TLS13_HASH);
+    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
     n = cs_tls13_record_seal(&tc->cl.hs_write, 22, plain, 4 + CS_TLS13_HASH, rec, HC_TLS_REC_CAP + 5);
     if (n < 0) {
         hct_set_err(err, errcap, "TLS Finished seal failed");
         rc = HC_ETLS;
         goto cleanup;
     }
-    if (sy_send_all(fd, rec, n) != 0) {
-        hct_set_err(err, errcap, "TLS Finished send failed");
-        rc = HC_EIO;
-        goto cleanup;
-    }
+    r = hct_send_handshake(fd, rec, n, gate, "TLS Finished send failed", err, errcap);
+    if (r != HC_OK) { rc = r; goto cleanup; }
+    if ((gate_rc = hct_gate_status(gate)) != HC_OK) goto missed;
 
     tc->connected = 1;
     rc = HC_OK;
+    goto cleanup;
+
+missed:
+    rc = gate_rc;
+    hct_set_err(err, errcap, hc_strerror(rc));
 
 cleanup:
+    if (gate && rc != HC_OK) cs_ct_wipe(&tc->cl, (long)sizeof tc->cl);
     cs_ct_wipe(priv, sizeof priv);
     cs_ct_wipe(rnd, sizeof rnd);
     cs_ct_wipe(done, sizeof done);
@@ -338,6 +394,27 @@ cleanup:
     if (plain) mm_free(plain);
     if (hs_acc) mm_free(hs_acc);
     return rc;
+}
+
+int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *peer, long timeout_ms,
+                     const char *const *pins, int npins, const HcTrustStore *ts,
+                     char *err, long errcap) {
+    return hct_handshake(tc, fd, peer, timeout_ms, pins, npins, ts, err, errcap, NULL);
+}
+
+/* Borrow an already connected, nonblocking FD for one handshake. UNTIL is a
+ * positive absolute monotonic deadline. The caller selects the limit's error.
+ * A failed handshake is not reusable; the caller still owns and closes FD. */
+int hc_tls_handshake_until(HcTlsConn *tc, int fd, const cs_x509_identity *peer,
+                          sy_deadline_t until, int timeout_rc,
+                          const char *const *pins, int npins, const HcTrustStore *ts,
+                          char *err, long errcap) {
+    if (until.at_ns <= 0 || (timeout_rc != HC_ETIMEOUT_CONN && timeout_rc != HC_ETIMEOUT_TOTAL)) {
+        hct_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+    HctGate gate = {until, timeout_rc};
+    return hct_handshake(tc, fd, peer, 0, pins, npins, ts, err, errcap, &gate);
 }
 
 int hc_tls_handshake(HcTlsConn *tc, int fd, const char *host, long timeout_ms,

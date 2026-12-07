@@ -1,0 +1,283 @@
+#pragma cx use sys.fs
+#pragma cx use sys.netnb
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use crypto.ct
+#pragma cx use crypto.x509
+#pragma cx use http.httperr
+#pragma cx use http.tlsconn
+#pragma cx use http.x509chain
+#pragma cx use testx.check
+
+/* Linux/OpenSSL loopback fixture. The trace arm needs an executable built
+ * from this file and strace; the normal arm does not depend on strace. */
+enum { LIVE, HRR, BAD_ID, BAD_ROOT, HALF_CONN, HALF_TOTAL, EXPIRED,
+       TRACE_OK, TRACE_LATE_RECV, TRACE_LATE_SEND };
+
+static int fixtures(const char *dir) {
+    char *a[] = {"openssl", "req", "-new", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt",
+        "ec_paramgen_curve:P-256", "-days", "2", "-subj", "/CN=Handshake localhost",
+        "-addext", "subjectAltName=IP:127.0.0.1,IP:::1", "-addext", "extendedKeyUsage=serverAuth",
+        "-keyout", "leaf.key", "-out", "leaf.pem", NULL};
+    char *b[] = {"openssl", "req", "-new", "-x509", "-nodes", "-newkey", "ec", "-pkeyopt",
+        "ec_paramgen_curve:P-256", "-days", "2", "-subj", "/CN=Unrelated local root",
+        "-keyout", "other.key", "-out", "other.pem", NULL};
+    return !tk_run(a, dir, 2500) && !tk_truncated() && !tk_run(b, dir, 2500) && !tk_truncated();
+}
+
+static int listener(int family, sy_addr_t *a) {
+    if (sy_addr_loopback(a, family, 0)) return -1;
+    int fd = sy_tcp_listen_at(a, 2, 0);
+    if (fd >= 0 && sy_sock_local(fd, a)) { sy_close(fd); return -1; }
+    return fd;
+}
+
+static int expected(int mode) {
+    if (mode == BAD_ID) return HC_ETLS_HOST;
+    if (mode == BAD_ROOT) return HC_ETLS_CHAIN;
+    if (mode == HALF_CONN) return HC_ETIMEOUT_CONN;
+    if (mode == HALF_TOTAL || mode == EXPIRED || mode == TRACE_LATE_RECV || mode == TRACE_LATE_SEND)
+        return HC_ETIMEOUT_TOTAL;
+    return HC_OK;
+}
+
+static int client(const sy_addr_t *a, int mode, const HcTrustStore *roots) {
+    int want = expected(mode), timer = mode == HALF_CONN ? HC_ETIMEOUT_CONN : HC_ETIMEOUT_TOTAL;
+    long ms = mode == HALF_CONN || mode == HALF_TOTAL ? 160 : 950;
+    const sy_deadline_t d = sy_deadline_in(ms);
+    int fd = sy_tcp_connect_until(a, d);
+    if (fd < 0) {
+        printf("TLS_DEADLINE_DIAL mode=%d family=%d rc=%d\n", mode, a->family, fd);
+        return 0;
+    }
+    const sy_deadline_t until = mode == EXPIRED ? (sy_deadline_t){sy_mono_ns()} : d;
+    cs_x509_identity peer = {0, a->ip, a->family == SY_AF_INET4 ? 4 : 16};
+    if (mode == BAD_ID) peer = (cs_x509_identity){"wrong.invalid", NULL, 0};
+    HcTlsConn tc;
+    char err[160] = {0};
+    long at = sy_now_ms();
+    int rc = hc_tls_handshake_until(&tc, fd, &peer, until, timer, NULL, 0, roots, err, sizeof err);
+    long elapsed = sy_now_ms() - at;
+    int live = sy_snb_get(fd), conn = tc.connected, zero = 1;
+    for (long i = 0; i < (long)sizeof tc.cl; i++) {
+        if (((const unsigned char *)&tc.cl)[i]) { zero = 0; break; }
+    }
+    cs_ct_wipe(&tc.cl, sizeof tc.cl);
+    int close_rc = sy_close(fd), gone = sy_snb_get(fd);
+    printf("TLS_DEADLINE mode=%d family=%d fd=%d rc=%d connected=%d live_nonblock=%d key_zero=%d caller_close=%d gone=%d ms=%ld err=%s\n",
+           mode, a->family, fd, rc, conn, live, zero, close_rc, gone, elapsed, err);
+    return rc == want && conn == !want && zero == !!want && live == 1 && !close_rc && gone == -EBADF &&
+           (!want || !strcmp(err, hc_strerror(want)));
+}
+
+static int half_peer(void *arg) {
+    int *fixture = arg;
+    int fd = sy_tcp_accept(fixture[0], 800), rc = 1;
+    sy_close(fixture[0]);
+    if (fd < 0) return 1;
+    unsigned char in[300];
+    if (sy_readable(fd, 600) != 1) goto done;
+    if (fixture[1] == EXPIRED) {
+        rc = sy_recv(fd, in, sizeof in) != 0;
+        goto done;
+    }
+    if (sy_read_full(fd, in, 5) || in[0] != 22) goto done;
+    long n = (long)in[3] * 256 + in[4];
+    if (n <= 0 || n > (long)sizeof in || sy_read_full(fd, in, n) || in[0] != 1) goto done;
+    unsigned char fragment[] = {22, 3, 3, 0, 4, 2};
+    if (!sy_send_all(fd, fragment, sizeof fragment) && sy_readable(fd, 700) == 1)
+        rc = sy_recv(fd, in, sizeof in) != 0;
+    long summary[] = {n + 5, rc};
+    if (sy_write_all(1, summary, sizeof summary)) rc = 1;
+done:
+    sy_close(fd);
+    return rc;
+}
+
+static int half(int mode, int family, const HcTrustStore *roots) {
+    sy_addr_t a;
+    int f[2] = {listener(family, &a), mode}, stream[2];
+    if (f[0] < 0) return 0;
+    int pid = sy_fork_session(half_peer, f, stream);
+    sy_close(f[0]);
+    if (pid <= 0) return 0;
+    sy_close(stream[1]);
+    int ok = client(&a, mode, roots);
+    if (mode != EXPIRED) {
+        long summary[2];
+        int reported = sy_readable(stream[0], 900) == 1 && !sy_read_full(stream[0], summary, sizeof summary);
+        if (reported)
+            printf("TLS_DEADLINE_HALF mode=%d family=%d hello=%ld header=5 payload=1 later_client_bytes=%ld\n",
+                   mode, family, summary[0], summary[1]);
+        ok = ok && reported && summary[0] > 5 && !summary[1];
+    }
+    sy_close(stream[0]);
+    int exited = 0, code = -1;
+    int got = sy_wait_status(pid, 0, &exited, &code, NULL);
+    return ok && got == pid && exited && !code;
+}
+
+static int occurrences(const char *p, const char *needle) {
+    int n = 0;
+    long step = (long)strlen(needle);
+    while (p && (p = strstr(p, needle))) { n++; p += step; }
+    return n;
+}
+
+static int syscall_proof(const char *path, int mode) {
+    size_t size;
+    char *raw = cx_read(path, &size);
+    int sends = 0, late_recv = 0, late_send = 0;
+    for (char *p = raw; p && *p;) {
+        char *next = strchr(p, '\n');
+        if (next) *next++ = 0;
+        if (strstr(p, "sendmsg(")) {
+            sends++;
+            if (strstr(p, "iov_len=58}") && strstr(p, " = 58 (DELAYED)")) late_send++;
+        }
+        if (strstr(p, "recvmsg(") && strstr(p, "iov_len=53}") && strstr(p, " = 53 (DELAYED)")) late_recv++;
+        p = next;
+    }
+    printf("TLS_DEADLINE_SYSCALL mode=%d sends=%d late_read_53=%d late_write_58=%d proof=%s\n",
+           mode, sends, late_recv, late_send, path);
+    free(raw);
+    return sends == (mode == TRACE_LATE_RECV ? 1 : 2) &&
+           late_recv == (mode == TRACE_LATE_RECV) && late_send == (mode == TRACE_LATE_SEND);
+}
+
+static int peer_proof(char *raw, int mode, int family, int server, const char *path) {
+    int hello = occurrences(raw, "ClientHello,"), server_finished = 0, client_finished = 0;
+    int client_record = 0, app = 0, alert = 0;
+    for (char *p = raw; p && *p;) {
+        char *next = strchr(p, '\n');
+        if (next) *next++ = 0;
+        if (!strcmp(p, "Received Record")) client_record = 1;
+        if (!strcmp(p, "Sent Record")) client_record = 0;
+        if (strstr(p, "Finished,")) {
+            if (client_record) client_finished++;
+            else server_finished++;
+        }
+        if (client_record && strstr(p, "Inner Content Type = ApplicationData")) app++;
+        if (client_record && strstr(p, "Content Type = Alert")) alert++;
+        p = next;
+    }
+    printf("TLS_DEADLINE_PEER mode=%d family=%d hellos=%d server_finished=%d client_finished=%d app=%d client_alert=%d server=%d proof=%s\n",
+           mode, family, hello, server_finished, client_finished, app, alert, server, path);
+    int seen_client = mode == LIVE || mode == HRR || mode == TRACE_OK || mode == TRACE_LATE_SEND;
+    return hello == (mode == HRR ? 2 : 1) && server_finished == 1 && client_finished == seen_client &&
+           !app && !alert;
+}
+
+static int external_client(const char *dir, const char *bind, const char *bin,
+                           int mode, const char *inject, const char *syscalls) {
+    char mode_arg[12];
+    if (cx_fmt(mode_arg, sizeof mode_arg, "%d", mode)) return 0;
+    char *args[22] = {"strace", "-ttt", "-s", "20", "-e", "trace=%network,clock_gettime,poll,close,fcntl",
+                      "-o", (char *)syscalls};
+    int n = 8;
+    if (inject) { args[n++] = "-e"; args[n++] = (char *)inject; }
+    args[n++] = "/bin/sh"; args[n++] = "-c"; args[n++] = "exec \"$@\""; args[n++] = "sh";
+    args[n++] = (char *)bin; args[n++] = "--client"; args[n++] = (char *)bind;
+    args[n++] = mode_arg; args[n++] = "leaf.pem"; args[n] = NULL;
+    int rc = tk_run(args, dir, 4500);
+    printf("TLS_DEADLINE_TRACE_CLIENT rc=%d\n%s%s", rc, tk_out(), tk_err());
+    return !rc && !tk_truncated();
+}
+
+static int live(int mode, int family, const HcTrustStore *roots, const char *dir,
+                 const char *proof_dir, const char *bin, const char *inject) {
+    sy_addr_t a;
+    int l = listener(family, &a);
+    if (l < 0) return 0;
+    sy_close(l);
+    char bind[64], trace[4096], trace_name[48], syscalls[4096], syscall_name[48];
+    if (sy_addr_fmt(&a, bind, sizeof bind) < 0 ||
+        cx_fmt(trace_name, sizeof trace_name, "peer-%d-%d.trace", family, mode) ||
+        cx_path_join(trace, sizeof trace, proof_dir, trace_name) ||
+        cx_fmt(syscall_name, sizeof syscall_name, "syscalls-%d-%d.trace", family, mode) ||
+        cx_path_join(syscalls, sizeof syscalls, proof_dir, syscall_name)) return 0;
+    char *server[] = {"openssl", "s_server", "-www", "-naccept", "2", "-accept", bind, "-tls1_3", "-groups",
+        mode == HRR ? "P-256" : "X25519", "-trace", "-msgfile", trace, "-cert", "leaf.pem", "-key", "leaf.key",
+        "-num_tickets", "0", "-no_middlebox", "-ignore_unexpected_eof", NULL};
+    sy_spawn_t sp;
+    sy_spawn_init(&sp);
+    sp.cwd = dir; sp.argv = server; sp.in_fd = sp.out_fd = sp.err_fd = SY_STDIO_NULL;
+    sp.deadline_ms = 5500;
+    sy_child_t child;
+    if (sy_proc_spawn(&sp, &child)) return 0;
+    int ready = 0;
+    for (int i = 0; i < 60 && !ready; i++) {
+        int fd = sy_tcp_connect_until(&a, sy_deadline_in(20));
+        if (fd >= 0) { sy_close(fd); ready = 1; } else sy_sleep_ms(12);
+    }
+    int ok = ready && (bin ? external_client(dir, bind, bin, mode, inject, syscalls) : client(&a, mode, roots));
+    sy_exit_t ex;
+    int waited = sy_proc_wait(&child, &ex);
+    size_t size;
+    char *raw = cx_read(trace, &size);
+    int peer_ok = peer_proof(raw, mode, family, waited ? waited : ex.code, trace);
+    free(raw);
+    int syscall_ok = !bin || syscall_proof(syscalls, mode);
+    return ok && !waited && ex.exited && !ex.code && !ex.timed_out && peer_ok && syscall_ok;
+}
+
+static int load(const char *dir, const char *name, HcTrustSnapshot **snap) {
+    char path[4096];
+    if (cx_path_join(path, sizeof path, dir, name)) return 0;
+    return !hc_trust_snapshot_load(path, snap);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "--client")) {
+        const char *p = strrchr(argv[2], ':');
+        char addr[64];
+        if (!p || p - argv[2] >= (long)sizeof addr) return 2;
+        long n = p - argv[2];
+        memcpy(addr, argv[2], n); addr[n] = 0;
+        const char *ip = addr;
+        if (addr[0] == '[' && n > 2 && addr[n-1] == ']') { addr[n-1] = 0; ip = addr + 1; }
+        sy_addr_t a;
+        if (sy_addr_parse(&a, ip, atoi(p + 1))) return 2;
+        HcTrustSnapshot *snap = NULL;
+        if (!load(".", argv[4], &snap)) return 1;
+        int ok = client(&a, atoi(argv[3]), (const HcTrustStore *)snap);
+        hc_trust_snapshot_free(snap);
+        return !ok;
+    }
+    int trace = (argc == 6 || argc == 7) && !strcmp(argv[1], "--trace");
+    int keep = argc == 3 && !strcmp(argv[1], "--keep-traces");
+    if (argc != 1 && !trace && !keep) return 2;
+    const char *proof_dir = trace ? argv[5] : keep ? argv[2] : NULL;
+    if (proof_dir && proof_dir[0] != '/') return 2;
+    tk_begin("tls-handshake-deadline.");
+    char dir[4096];
+    if (!tk_ok(!tk_scratch("cx-tls-handshake-deadline", dir, sizeof dir) && fixtures(dir), "fixtures"))
+        return tk_end("TLS_HANDSHAKE_DEADLINE", 0);
+    if (!proof_dir) proof_dir = dir;
+    if (trace) {
+        int mode = atoi(argv[4]), family = atoi(argv[3]);
+        if ((family != SY_AF_INET4 && family != SY_AF_INET6) || mode < TRACE_OK || mode > TRACE_LATE_SEND ||
+            (mode == TRACE_OK ? argc != 6 : argc != 7)) return 2;
+        tk_ok(live(mode, family, NULL, dir, proof_dir, argv[2], argc == 7 ? argv[6] : NULL), "syscall-trace");
+        return tk_end("TLS_HANDSHAKE_DEADLINE", 0);
+    }
+    HcTrustSnapshot *good = NULL, *wrong = NULL;
+    if (!tk_ok(load(dir, "leaf.pem", &good) && load(dir, "other.pem", &wrong), "strict-snapshots")) {
+        hc_trust_snapshot_free(good);
+        return tk_end("TLS_HANDSHAKE_DEADLINE", 0);
+    }
+    const HcTrustStore *roots = (const HcTrustStore *)good;
+    const char *names[] = {"live", "retry", "bad-identity", "wrong-snapshot", "half-connect", "half-total", "expired"};
+    for (int f = SY_AF_INET4; f <= SY_AF_INET6; f += SY_AF_INET6 - SY_AF_INET4) {
+        for (int mode = LIVE; mode <= EXPIRED; mode++) {
+            char name[60];
+            if (cx_fmt(name, sizeof name, "%s-ipv%d", names[mode], f)) return 1;
+            tk_ok(mode < HALF_CONN ? live(mode, f, mode == BAD_ROOT ? (const HcTrustStore *)wrong : roots,
+                                          dir, proof_dir, NULL, NULL) : half(mode, f, roots), name);
+        }
+    }
+    hc_trust_snapshot_free(good);
+    hc_trust_snapshot_free(wrong);
+    return tk_end("TLS_HANDSHAKE_DEADLINE", 0);
+}
