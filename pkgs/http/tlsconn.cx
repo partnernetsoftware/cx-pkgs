@@ -537,3 +537,172 @@ void hc_tls_close(HcTlsConn *tc) {
     tc->connected = 0;
     tc->eof = 1;
 }
+
+/* Initialize with {total, total, HC_ETIMEOUT_TOTAL, 0}. Only phase changes
+ * and timely progress can move the selected gate; total never moves. */
+typedef struct {
+    sy_deadline_t total;
+    sy_deadline_t at;
+    int timeout_rc;
+    long idle_ms;
+} HcIoBudget;
+
+static int hct_phase_reason(int rc) {
+    return rc == HC_ETIMEOUT_CONN || rc == HC_ETIMEOUT_HDR || rc == HC_ETIMEOUT_IDLE;
+}
+
+static int hct_budget_valid(const HcIoBudget *b) {
+    if (!b || b->at.at_ns <= 0 || b->at.at_ns > b->total.at_ns || b->idle_ms < 0) return 0;
+    if (b->at.at_ns == b->total.at_ns) return b->timeout_rc == HC_ETIMEOUT_TOTAL;
+    return hct_phase_reason(b->timeout_rc) && (b->idle_ms > 0) == (b->timeout_rc == HC_ETIMEOUT_IDLE);
+}
+
+static void hct_budget_select(HcIoBudget *b, int64_t now, long ms, int timeout_rc) {
+    /* Clip before multiplying. Equality belongs to the total, not the phase. */
+    if (ms > (b->total.at_ns - now - 1) / 1000000LL) {
+        b->at = b->total;
+        b->timeout_rc = HC_ETIMEOUT_TOTAL;
+    } else {
+        b->at.at_ns = now + (int64_t)ms * 1000000LL;
+        b->timeout_rc = timeout_rc;
+    }
+}
+
+int hc_io_budget_phase(HcIoBudget *b, long phase_ms, int phase_timeout) {
+    if (!hct_budget_valid(b) || phase_ms <= 0 || !hct_phase_reason(phase_timeout)) return HC_EINVAL;
+    int64_t now = sy_mono_ns();
+    if (now < 0) return HC_EIO;
+    if (now >= b->at.at_ns) return b->timeout_rc;
+    b->idle_ms = phase_timeout == HC_ETIMEOUT_IDLE ? phase_ms : 0;
+    hct_budget_select(b, now, phase_ms, phase_timeout);
+    return HC_OK;
+}
+
+static int hct_budget_tick(HcIoBudget *b, int progressed) {
+    int64_t now = sy_mono_ns();
+    if (now < 0) return HC_EIO;
+    if (now >= b->at.at_ns) return b->timeout_rc;
+    if (progressed && b->idle_ms > 0) hct_budget_select(b, now, b->idle_ms, HC_ETIMEOUT_IDLE);
+    return HC_OK;
+}
+
+int hc_io_budget_tick(HcIoBudget *b, int progressed) {
+    return hct_budget_valid(b) ? hct_budget_tick(b, progressed) : HC_EINVAL;
+}
+
+/* Destroy local state without touching the borrowed descriptor or the wire. */
+void hc_tls_discard(HcTlsConn *tc) {
+    if (!tc) return;
+    cs_ct_wipe(&tc->cl, sizeof tc->cl);
+    cs_ct_wipe(tc->app_buf, sizeof tc->app_buf);
+    tc->fd = -1;
+    tc->connected = 0;
+    tc->eof = 1;
+    tc->app_off = 0;
+    tc->app_len = 0;
+}
+
+static int hct_app_send(int fd, const unsigned char *rec, long n, HcIoBudget *b) {
+    for (long off = 0; off < n;) {
+        long sent = sy_tcp_send_until(fd, rec + off, n - off, b->at);
+        if (sent <= 0) return sent == -ETIMEDOUT ? b->timeout_rc : HC_EIO;
+        int rc = hct_budget_tick(b, 1);
+        if (rc != HC_OK) return rc;
+        off += sent;
+    }
+    return HC_OK;
+}
+
+/* Send application data on a borrowed nonblocking, authenticated connection.
+ * A transport/record failure discards the context, not the caller's FD. */
+int hc_tls_write_until(HcTlsConn *tc, const void *buf, long n, HcIoBudget *b) {
+    if (!tc || !tc->connected || n < 0 || (n > 0 && !buf) || !hct_budget_valid(b)) return HC_EINVAL;
+    int rc = hct_budget_tick(b, 0);
+    if (rc != HC_OK) { hc_tls_discard(tc); return rc; }
+    if (!n) return HC_OK;
+    unsigned char *rec = (unsigned char *)mm_alloc(HC_TLS_REC_CAP + 5);
+    if (!rec) { hc_tls_discard(tc); return HC_ENOMEM; }
+    const unsigned char *p = buf;
+    while (n > 0) {
+        rc = hct_budget_tick(b, 0);
+        if (rc != HC_OK) break;
+        long chunk = n > HC_TLS_APP_MAX ? HC_TLS_APP_MAX : n;
+        long rlen = cs_tls13_record_seal(&tc->cl.ap_write, 23, p, chunk, rec, HC_TLS_REC_CAP + 5);
+        if (rlen < 0) { rc = HC_ETLS; break; }
+        rc = hct_app_send(tc->fd, rec, rlen, b);
+        if (rc != HC_OK) break;
+        p += chunk;
+        n -= chunk;
+    }
+    mm_free(rec);
+    if (rc != HC_OK) hc_tls_discard(tc);
+    return rc;
+}
+
+/* Zero only at a record boundary. Partial header/payload EOF is a TLS error. */
+static long hct_app_record(int fd, unsigned char *rec, const HctGate *gate) {
+    long head = sy_tcp_recv_until(fd, rec, 5, gate->until);
+    if (head < 0) return head == -ETIMEDOUT ? gate->timeout : HC_EIO;
+    int rc = hct_gate_status(gate);
+    if (rc != HC_OK) return rc;
+    if (!head) return 0;
+    rc = hct_xfer_until(fd, rec + head, NULL, 5 - head, gate);
+    if (rc != HC_OK) return rc;
+    long len = ((long)rec[3] << 8) | rec[4];
+    if (len > HC_TLS_REC_CAP) return HC_ETLS;
+    rc = hct_xfer_until(fd, rec + 5, NULL, len, gate);
+    return rc == HC_OK ? 5 + len : rc;
+}
+
+static long hct_app_take(HcTlsConn *tc, void *out, long cap) {
+    long n = tc->app_len - tc->app_off;
+    if (n > cap) n = cap;
+    memcpy(out, tc->app_buf + tc->app_off, (size_t)n);
+    tc->app_off += n;
+    if (tc->app_off == tc->app_len) tc->app_off = tc->app_len = 0;
+    return n;
+}
+
+/* Cached plaintext and control records do not renew the receive gate. */
+long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b) {
+    if (!tc || !tc->connected || !buf || cap <= 0 || !hct_budget_valid(b)) return HC_EINVAL;
+    int rc = hct_budget_tick(b, 0);
+    if (rc != HC_OK) { hc_tls_discard(tc); return rc; }
+    if (tc->app_off < tc->app_len) return hct_app_take(tc, buf, cap);
+    if (tc->eof) return 0;
+    unsigned char *rec = (unsigned char *)mm_alloc(HC_TLS_REC_CAP + 5);
+    if (!rec) { hc_tls_discard(tc); return HC_ENOMEM; }
+    const HctGate gate = {b->at, b->timeout_rc};
+    long result;
+    for (;;) {
+        long rlen = hct_app_record(tc->fd, rec, &gate);
+        if (rlen <= 0) {
+            if (!rlen) tc->eof = 1;
+            result = rlen;
+            break;
+        }
+        if (rec[0] == 20) continue; /* compatibility ChangeCipherSpec, as in the old entry */
+        long plain = 0;
+        int inner = 0;
+        if (cs_tls13_record_open(&tc->cl.ap_read, rec, rlen, tc->app_buf, HC_TLS_REC_CAP, &plain, &inner)) {
+            result = HC_ETLS;
+            break;
+        }
+        int fresh = inner == 23 && plain > 0;
+        rc = hct_budget_tick(b, fresh);
+        if (rc != HC_OK) { result = rc; break; }
+        if (fresh) {
+            tc->app_len = plain;
+            result = hct_app_take(tc, buf, cap);
+            break;
+        }
+        if (inner == 21) {
+            result = plain >= 2 && tc->app_buf[1] == 0 ? 0 : HC_ETLS;
+            if (!result) tc->eof = 1;
+            break;
+        }
+    }
+    mm_free(rec);
+    if (result < 0) hc_tls_discard(tc);
+    return result;
+}
