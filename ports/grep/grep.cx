@@ -283,9 +283,13 @@ static int bre_file_error(const char *path, int io_error, const char *refusal, i
     return data_io_error(path, io_error, no_messages);
 }
 
+static int bre_descriptor_unavailable(int error) {
+    return error == -ENOSYS || error == -EMFILE || error == -ENFILE;
+}
+
 /* Takes ownership of FD even on a refusal. */
 static int read_bre_fd(int fd, const char *path, long limit, int patterns, int no_messages,
-                       const sy_stat_t *expected, long *remaining, char **out, long *len) {
+                       const sy_stat_t *expected, long *remaining, int walk_quiet, char **out, long *len) {
     const char *kind_error = patterns ? "-G requires ordinary pattern files" : "-G requires ordinary files";
     sy_stat_t st;
     int io_error = sy_fstat(fd, &st);
@@ -322,8 +326,12 @@ static int read_bre_fd(int fd, const char *path, long limit, int patterns, int n
     }
     if (io_error || refusal) {
         mm_free(data);
-        if (changed) return path_error(path, "file changed while opening");
-        return bre_file_error(path, io_error, refusal, no_messages);
+        if (changed) path_error(path, "file changed while opening");
+        int unavailable = walk_quiet && bre_descriptor_unavailable(io_error);
+        int result = changed ? 2 : bre_file_error(path, io_error, refusal, no_messages && !unavailable);
+        if (!walk_quiet) return result;
+        if (rc && rc != io_error) path_error(path, sy_strerror(rc));
+        return changed || rc || unavailable ? BRE_INPUT_REFUSED : result;
     }
     *out = data;
     *len = (long)st.size;
@@ -338,7 +346,7 @@ static int read_bre_file(const char *path, long limit, int patterns, int no_mess
     if (st.kind != 'f') return bre_file_error(path, 0, kind_error, no_messages);
     int fd = sy_open_read_nonblocking(path);
     if (fd < 0) return bre_file_error(path, fd, 0, no_messages);
-    return read_bre_fd(fd, path, limit, patterns, no_messages, 0, 0, out, len);
+    return read_bre_fd(fd, path, limit, patterns, no_messages, 0, 0, 0, out, len);
 }
 
 static int search_bre_file(GrepCfg *cfg, const char *path, int *any_match) {
@@ -409,16 +417,19 @@ static int walk_refuse(const char *path, const char *why) {
 typedef enum { WALK_LOUD, WALK_DATA_IO, WALK_MIXED_IO, WALK_IDENTITY } WalkDiagnostic;
 
 static int walk_error(const BreWalk *walk, const char *path, int error, WalkDiagnostic origin) {
-    if (origin == WALK_IDENTITY) return path_error(path, "directory changed while opening");
+    if (origin == WALK_IDENTITY) {
+        const char *reason = "directory changed while opening";
+        return walk->cfg->quiet ? walk_refuse(path, reason) : path_error(path, reason);
+    }
     /* Safe opens and directory snapshots also report local failures. Only
        absence and permissions are unambiguous at those call sites. */
-    int quiet = walk->cfg->no_messages && origin == WALK_DATA_IO;
-    if (walk->cfg->no_messages && origin == WALK_MIXED_IO) {
-        int kind = sy_err_kind(error);
-        quiet = kind == SY_K_NOTFOUND || kind == SY_K_PERM;
-    }
-    int rc = bre_file_error(path, error, 0, quiet);
-    return error == -ENOSYS || error == -EMFILE || error == -ENFILE ? BRE_INPUT_REFUSED : rc;
+    int kind = sy_err_kind(error);
+    int ordinary = origin == WALK_DATA_IO ||
+                   (origin == WALK_MIXED_IO && (kind == SY_K_NOTFOUND || kind == SY_K_PERM));
+    int unavailable = bre_descriptor_unavailable(error);
+    int rc = bre_file_error(path, error, 0, walk->cfg->no_messages && ordinary &&
+                           !(walk->cfg->quiet && unavailable));
+    return unavailable || (walk->cfg->quiet && !ordinary) ? BRE_INPUT_REFUSED : rc;
 }
 
 static int walk_close(const BreWalk *walk, const char *path, int fd, int rc) {
@@ -486,7 +497,7 @@ static int walk_directory(BreWalk *walk, int fd, int length, int depth) {
         mm_copy(walk->path + prefix, WALK_PATH_CAP - prefix, names[i], n + 1);
         int next = walk_entry(walk, fd, names[i], prefix + (int)n, depth + 1);
         if (next) rc = next;
-        if (rc < 0) break;
+        if (rc < 0 || (walk->cfg->quiet && *walk->any_match)) break;
     }
     walk->path[length] = 0;
 done:
@@ -514,14 +525,17 @@ static int walk_open_dir(int parent, const char *name, const sy_stat_t *expected
 
 static int walk_leaf(BreWalk *walk, int parent, const char *name,
                      const sy_stat_t *expected, int named, int directory) {
-    if (expected->kind != 'f' || directory)
-        return named ? path_error(walk->path, "-G -r requires an ordinary file or physical directory") : 0;
+    if (expected->kind != 'f' || directory) {
+        if (!named) return 0;
+        const char *reason = "-G -r requires an ordinary file or physical directory";
+        return walk->cfg->quiet ? walk_refuse(walk->path, reason) : path_error(walk->path, reason);
+    }
     int fd = sy_openat_read_nofollow(parent, name);
     if (fd < 0) return walk_error(walk, walk->path, fd, WALK_MIXED_IO);
     char *buf = 0;
     long size = 0;
     int rc = read_bre_fd(fd, walk->path, FILE_MAX_BYTES, 0, walk->cfg->no_messages,
-                         expected, &walk->data, &buf, &size);
+                         expected, &walk->data, walk->cfg->quiet, &buf, &size);
     if (rc) return rc;
     walk->cfg->show_fname = walk->prefix < 0 ? !named : walk->prefix;
     rc = search_buffer(walk->cfg, walk->path, buf, size, walk->any_match);
@@ -593,14 +607,20 @@ static int search_bre_walk(GrepCfg *cfg, int h, int first, int count, int prefix
     walk.paths = WALK_PATH_BYTES;
     walk.data = WALK_DATA_BYTES;
     walk.prefix = prefix < 0 && count > 1 ? 1 : prefix;
-    if (!count) return walk_root(&walk, ".", (WalkRoot){1, 1, 1, 0, 1}, 1) ? 2 : 0;
+    int implicit = !count;
+    if (implicit) {
+        count = 1;
+        paths[0] = ".";
+        roots[0] = (WalkRoot){1, 1, 1, 0, 1};
+    }
     int error = 0;
     for (int i = 0; i < count; i++) {
-        int rc = walk_root(&walk, paths[i], roots[i], 0);
+        int rc = walk_root(&walk, paths[i], roots[i], implicit);
+        if (rc < 0) return 2;
+        if (cfg->quiet && *any_match) return 0;
         if (rc) error = 2;
-        if (rc < 0) break;
     }
-    return error;
+    return error ? error : *any_match ? 0 : 1;
 }
 
 static long read_stdin_pipe(char *out, long cap, long deadline, int was_nonblocking, int *read_error) {
@@ -807,7 +827,6 @@ static int bre_compile_error(int rc, const char *reason) {
 
 static int check_bre_mode(const GrepCfg *cfg) {
     if (cfg->fixed) return grep_error("conflicting matchers specified");
-    if (cfg->recursive && cfg->quiet) return grep_error("-G -r does not support -q");
     if (!c_byte_locale()) return grep_error("-G requires C or POSIX locale");
     return 0;
 }
@@ -1136,7 +1155,7 @@ int main(int argc, char **argv) {
             if (cfg.basic && tx_eqz(path, "-")) has_stdin = 1;
             npaths++;
         }
-        if (quiet && (!npaths || has_stdin))
+        if (!cfg.recursive && quiet && (!npaths || has_stdin))
             compiled = grep_error("-q requires named data files");
         else if (!cfg.recursive && cfg.files_without && (!npaths || has_stdin))
             compiled = grep_error("-L requires named data files");
@@ -1162,8 +1181,12 @@ int main(int argc, char **argv) {
 
     if (basic && cfg.recursive) {
         int prefix = show_event || hide_event ? show_event > hide_event : -1;
-        had_err = search_bre_walk(&cfg, h, first_path, npaths, prefix, compiled == 1, &any_match) == 2;
-    } else if (cfg.basic && cfg.files_only && (!npaths || has_stdin)) {
+        int rc = search_bre_walk(&cfg, h, first_path, npaths, prefix, compiled == 1, &any_match);
+        free_patterns(&cfg);
+        ax_close(h);
+        return rc;
+    }
+    if (cfg.basic && cfg.files_only && (!npaths || has_stdin)) {
         had_err = grep_error("-G does not support -l with standard input");
     } else if (npaths == 0) {
         if (cfg.basic) had_err = search_bre_stdin(&cfg, label, &stdin_remaining, &any_match) != 0;
