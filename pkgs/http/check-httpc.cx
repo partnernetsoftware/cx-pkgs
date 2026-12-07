@@ -525,6 +525,7 @@ static void check_prefetch_cancel(int port) {
 typedef struct {
     long written;
     long head_len;
+    int body_writes;
     int wrong;
 } PartialSendCheck;
 
@@ -534,20 +535,22 @@ static int on_partial_send(int kind, const char *p, long n, void *ud) {
     else if (kind == HC_WIRE_SEND_BODY) {
         for (long i = 0; i < n; i++) if (p[i] != (char)((c->written + i) % 251)) c->wrong = 1;
         c->written += n;
+        c->body_writes++;
     } else c->wrong = 1;
     return 0;
 }
 
-/* Don't drain the server until the client returns from its bounded write.
- * Then count and verify what the kernel actually sends before EOF. */
-static void partial_peer(int lfd, int sync, int report) {
+/* Pause the peer until the bounded write returns. Optionally drain an initial
+ * prefix first to force a second write, then verify the full prefix at EOF. */
+static void partial_peer(int lfd, int sync, int report, long before_pause) {
     int fd = sy_tcp_accept(lfd, 2000);
     char buf[8192], start;
     long result[2] = {0, 0};
     long deadline = sy_now_ms() + 5000;
     int matched = 0, body = 0;
     static const char head_end[] = "\r\n\r\n";
-    if (fd >= 0 && sy_readable(sync, 3000) > 0 && sy_read_full(sync, &start, 1) == 0) {
+    if (fd >= 0) {
+        if (!before_pause && (sy_readable(sync, 3000) <= 0 || sy_read_full(sync, &start, 1))) goto finished;
         for (;;) {
             long left = deadline - sy_now_ms();
             if (left <= 0 || sy_readable(fd, left) <= 0) break;
@@ -566,6 +569,10 @@ static void partial_peer(int lfd, int sync, int report) {
             for (; i < n; i++, result[0]++) {
                 if (buf[i] != (char)(result[0] % 251)) goto finished;
             }
+            if (before_pause > 0 && result[0] >= before_pause) {
+                before_pause = 0;
+                if (sy_readable(sync, 3000) <= 0 || sy_read_full(sync, &start, 1)) break;
+            }
         }
     }
 finished:
@@ -573,25 +580,31 @@ finished:
     sy_write_all(report, result, sizeof result);
 }
 
-static void check_partial_wire_send(void) {
-    static char body[16 * 1024 * 1024];
+static int deadline_listen(int family, sy_addr_t *a) {
+    if (sy_addr_loopback(a, family, 0)) return -EINVAL;
+    int lfd = sy_tcp_listen_at(a, 4, 0);
+    if (lfd >= 0 && sy_sock_local(lfd, a)) { sy_close(lfd); return -EIO; }
+    return lfd;
+}
+
+static void check_partial_wire_send(int mode, int family, const char *body, long body_len) {
     int lfd = -1, sync[2] = {-1, -1}, report[2] = {-1, -1}, pid = -1;
     long observed[2] = {0, 0};
     PartialSendCheck c = {0};
     int ok = 0, rc = HC_OK;
-    char url[128], err[128];
+    char url[128], err[128], address[96];
     HcReq req = {0};
     HcStreamOptions options = {0};
-    for (long i = 0; i < sizeof body; i++) body[i] = (char)(i % 251);
-    lfd = sy_tcp_listen(0, 4);
-    if (lfd < 0 || sy_pipe(sync) || sy_pipe(report)) goto finished;
-    cx_fmt(url, sizeof url, "http://127.0.0.1:%d/partial", sy_tcp_port(lfd));
+    sy_addr_t a;
+    lfd = deadline_listen(family, &a);
+    if (lfd < 0 || sy_addr_fmt(&a, address, sizeof address) < 0 ||
+        cx_fmt(url, sizeof url, "http://%s/partial", address) || sy_pipe(sync) || sy_pipe(report)) goto finished;
     pid = (int)fork();
     if (pid < 0) goto finished;
     if (!pid) {
         sy_close(sync[1]);
         sy_close(report[0]);
-        partial_peer(lfd, sync[0], report[1]);
+        partial_peer(lfd, sync[0], report[1], mode == 2 ? 4 * 1024 * 1024 : 0);
         _exit(0);
     }
     sy_close(sync[0]); sync[0] = -1;
@@ -599,24 +612,255 @@ static void check_partial_wire_send(void) {
     req.url = url;
     req.method = "POST";
     req.body = body;
-    req.body_len = sizeof body;
-    req.idle_ms = 200;
+    req.body_len = body_len;
+    req.idle_ms = mode == 1 ? 1200 : mode == 2 ? 450 : 200;
     options.on_wire = on_partial_send;
-    rc = hc_stream_ex(&req, &options, NULL, NULL, &c, err, sizeof err);
+    rc = mode ? hc_stream_until(&req, &options, sy_deadline_in(mode == 1 ? 260 : 2500),
+                                NULL, NULL, &c, err, sizeof err)
+              : hc_stream_ex(&req, &options, NULL, NULL, &c, err, sizeof err);
     if (!sy_write_all(sync[1], "x", 1) && sy_readable(report[0], 5500) > 0 &&
         sy_read_full(report[0], observed, sizeof observed) == 0)
-        ok = rc == HC_EIO && strstr(err, "send request body") && !c.wrong && c.head_len > 0 &&
-             c.written > 0 && c.written < req.body_len && observed[0] == c.written && observed[1];
+        ok = (mode ? rc == (mode == 1 ? HC_ETIMEOUT_TOTAL : HC_ETIMEOUT_IDLE) &&
+                     !strcmp(err, hc_strerror(rc)) : rc == HC_EIO && strstr(err, "send request body")) &&
+             !c.wrong && c.head_len > 0 && c.written > 0 && c.written < req.body_len &&
+             observed[0] == c.written && observed[1] && (mode != 2 || c.body_writes > 1);
 finished:
-    tk_ok(ok, "wire-partial-send-prefix-on-error");
-    fprintf(stderr, "HTTPC_WIRE_PARTIAL offered=%ld observed=%ld peer=%ld rc=%d\n",
-            (long)sizeof body, c.written, observed[0], rc);
+    tk_ok(ok, mode == 1 ? (family == SY_AF_INET4 ? "deadline-ipv4-write-total-keeps-prefix" :
+                                                  "deadline-ipv6-write-total-keeps-prefix") :
+              mode == 2 ? (family == SY_AF_INET4 ? "deadline-ipv4-write-resumes-suffix-then-idles" :
+                                                  "deadline-ipv6-write-resumes-suffix-then-idles") :
+                          "wire-partial-send-prefix-on-error");
+    fprintf(stderr, "HTTPC_WIRE_PARTIAL family=%d mode=%d offered=%ld observed=%ld peer=%ld writes=%d rc=%d\n",
+            family, mode, body_len, c.written, observed[0], c.body_writes, rc);
     if (lfd >= 0) sy_close(lfd);
     for (int i = 0; i < 2; i++) {
         if (sync[i] >= 0) sy_close(sync[i]);
         if (report[i] >= 0) sy_close(report[i]);
     }
     if (pid > 0) { kill(pid, 9); waitpid(pid, NULL, 0); }
+}
+
+enum { D_COMPLETE, D_TOTAL, D_IDLE, D_LATE_HEAD, D_LATE_INTERIM,
+       D_LATE_CALLBACK, D_CANCEL, D_TRUNCATED, D_LATE_WIRE };
+enum { D_LENGTH, D_CHUNK, D_CLOSE };
+
+typedef struct {
+    int lfd, mode, framing;
+    char host[96];
+} DeadlinePeer;
+
+static int deadline_peer(void *arg) {
+    DeadlinePeer *p = arg;
+    int fd = sy_tcp_accept(p->lfd, 1000);
+    sy_close(p->lfd);
+    if (fd < 0) return 1;
+    char req[384] = {0};
+    long used = 0;
+    int rc = 1;
+    while (used < (long)sizeof req - 1 && sy_readable(fd, 600) == 1) {
+        long n = sy_recv(fd, req + used, sizeof req - used - 1);
+        if (n <= 0) break;
+        used += n;
+        req[used] = 0;
+        if (strstr(req, "\r\n\r\n")) {
+            rc = !strstr(req, "GET /deadline HTTP/1.1\r\n") || !strstr(req, p->host);
+            break;
+        }
+    }
+    if (rc) goto done;
+    if (p->mode == D_LATE_HEAD || p->mode == D_LATE_INTERIM) {
+        sy_sleep_ms(85);
+        if (p->mode == D_LATE_INTERIM) {
+            send_str(fd, interim_head);
+            sy_sleep_ms(35);
+        }
+        send_str(fd, "HTTP/1.1 200");
+        sy_sleep_ms(p->mode == D_LATE_INTERIM ? 85 : 120);
+        send_str(fd, " OK\r\nContent-Length: 1\r\n\r\nA");
+        goto done;
+    }
+    if (p->mode == D_LATE_CALLBACK) {
+        send_str(fd, "HTTP/1.1 103 Hint\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA");
+        goto done;
+    }
+    static const char *heads[] = {
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\n\r\n"
+    };
+    if (p->mode == D_CANCEL || p->mode == D_LATE_WIRE) {
+        if (p->framing == D_CHUNK)
+            send_str(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\n1\r\nB\r\n0\r\n\r\n");
+        else
+            send_str(fd, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD");
+        goto done;
+    }
+    if (sy_send_all(fd, heads[p->framing], (long)strlen(heads[p->framing]))) goto done;
+    const char *chunks[] = {"1\r\nA\r\n", "1\r\nB\r\n", "1\r\nC\r\n", "1\r\nD\r\n"};
+    for (int i = 0; i < 4; i++) {
+        if (i) sy_sleep_ms(p->mode == D_IDLE ? 315 : 100);
+        if (p->mode == D_TRUNCATED && i == 1) goto done;
+        if (sy_send_all(fd, p->framing == D_CHUNK ? chunks[i] : "ABCD" + i,
+                        p->framing == D_CHUNK ? 6 : 1)) goto done;
+    }
+    if (p->framing == D_CHUNK) send_str(fd, "0\r\n\r\n");
+done:
+    sy_close(fd);
+    return rc;
+}
+
+typedef struct {
+    int mode, heads, interim, final, wire_body, data;
+    char seen[8];
+    long n;
+} DeadlineCapture;
+
+static int on_deadline_block(int status, const char *p, long n, void *ud) {
+    DeadlineCapture *c = ud;
+    c->heads++;
+    if (status == 103 && n >= 12 && !memcmp(p, "HTTP/1.1 103", 12)) c->interim++;
+    if (c->mode == D_LATE_CALLBACK) sy_sleep_ms(220);
+    return 0;
+}
+
+static int on_deadline_final(int status, const char *p, long n, void *ud) {
+    DeadlineCapture *c = ud;
+    (void)p; (void)n;
+    c->final += status == 200;
+    return 0;
+}
+
+static int on_deadline_data(const char *p, long n, void *ud) {
+    DeadlineCapture *c = ud;
+    c->data++;
+    if (n > (long)sizeof c->seen - 1 - c->n) return 1;
+    memcpy(c->seen + c->n, p, n);
+    c->n += n;
+    return c->mode == D_CANCEL;
+}
+
+static int on_deadline_wire(int kind, const char *p, long n, void *ud) {
+    DeadlineCapture *c = ud;
+    (void)p; (void)n;
+    if (kind == HC_WIRE_RECV_BODY) {
+        c->wire_body++;
+        if (c->mode == D_LATE_WIRE) sy_sleep_ms(240);
+    }
+    return 0;
+}
+
+static int deadline_case(int family, int framing, int mode) {
+    sy_addr_t a;
+    DeadlinePeer peer = {deadline_listen(family, &a), mode, framing, {0}};
+    if (peer.lfd < 0) return 0;
+    char url[120], err[128];
+    int v4 = family == SY_AF_INET4, named = mode == D_COMPLETE && framing == D_CHUNK;
+    const char *host = named ? "deadline.invalid" : v4 ? "127.0.0.1" : "[::1]";
+    if (cx_fmt(url, sizeof url, "http://%s:%d/deadline", host, a.port) ||
+        cx_fmt(peer.host, sizeof peer.host, "\r\nHost: %s:%d\r\n", host, a.port)) {
+        sy_close(peer.lfd);
+        return 0;
+    }
+    int pipes[2];
+    int pid = sy_fork_session(deadline_peer, &peer, pipes);
+    sy_close(peer.lfd);
+    if (pid <= 0) return 0;
+    sy_close(pipes[0]); sy_close(pipes[1]);
+    HcReq req = {0};
+    req.url = url;
+    req.resolved_ip = named ? (v4 ? "127.0.0.1" : "::1") : NULL;
+    req.conn_ms = 550;
+    req.hdr_ms = mode == D_LATE_HEAD || mode == D_LATE_INTERIM ? 155 : 650;
+    req.idle_ms = mode == D_LATE_WIRE ? 135 : 185;
+    long total_ms = mode == D_TOTAL ? 260 : mode == D_LATE_CALLBACK ? 120 : 1000;
+    HcStreamOptions opt = {0};
+    opt.on_head = on_deadline_block;
+    opt.on_wire = on_deadline_wire;
+    DeadlineCapture c = {0};
+    c.mode = mode;
+    sy_deadline_t d = sy_deadline_in(total_ms);
+    long start = sy_now_ms();
+    int rc = hc_stream_until(&req, &opt, d, on_deadline_final, on_deadline_data, &c, err, sizeof err);
+    long elapsed = sy_now_ms() - start;
+    int exited = 0, code = -1;
+    int waited = sy_wait_status(pid, 0, &exited, &code, NULL);
+    printf("HTTPC_DEADLINE family=%d frame=%d mode=%d rc=%d ms=%ld heads=%d interim=%d final=%d wire=%d data=%d bytes=%s peer=%d\n",
+           family, framing, mode, rc, elapsed, c.heads, c.interim, c.final, c.wire_body, c.data, c.seen, code);
+    if (waited != pid || !exited || code || (rc != HC_OK && rc != HC_EPROTO &&
+        strcmp(err, rc == HC_ECHUNK ? "truncated chunked response" : hc_strerror(rc)))) return 0;
+    if (mode == D_LATE_HEAD || mode == D_LATE_INTERIM || mode == D_LATE_CALLBACK) {
+        int count = mode != D_LATE_HEAD;
+        return rc == (mode == D_LATE_CALLBACK ? HC_ETIMEOUT_TOTAL : HC_ETIMEOUT_HDR) &&
+               c.heads == count && c.interim == count && !c.final && !c.wire_body && !c.data;
+    }
+    if (c.heads != 1 || c.final != 1 || c.interim) return 0;
+    if (mode == D_COMPLETE) return rc == HC_OK && !strcmp(c.seen, "ABCD") && elapsed > req.idle_ms;
+    if (mode == D_TOTAL) return rc == HC_ETIMEOUT_TOTAL && !strcmp(c.seen, "ABC");
+    if (mode == D_IDLE) return rc == HC_ETIMEOUT_IDLE && !strcmp(c.seen, "A");
+    if (mode == D_LATE_WIRE) return rc == HC_ETIMEOUT_IDLE && c.wire_body == 1 && !c.data;
+    if (mode == D_CANCEL) return rc == HC_ECANCEL && c.data == 1 && c.n > 0 && c.seen[0] == 'A';
+    return rc == (framing == D_CHUNK ? HC_ECHUNK : HC_EPROTO) && !strcmp(c.seen, "A");
+}
+
+static int deadline_reject(void) {
+    sy_addr_t a;
+    int lfd = deadline_listen(SY_AF_INET4, &a);
+    if (lfd < 0) return 0;
+    char numeric[96], named[96], secure[96], bracket[96], err[128];
+    int fmt = cx_fmt(numeric, sizeof numeric, "http://127.0.0.1:%d/deadline", a.port) ||
+              cx_fmt(named, sizeof named, "http://deadline.invalid:%d/deadline", a.port) ||
+              cx_fmt(secure, sizeof secure, "https://127.0.0.1:%d/deadline", a.port) ||
+              cx_fmt(bracket, sizeof bracket, "http://[127.0.0.1]:%d/deadline", a.port);
+    if (fmt) { sy_close(lfd); return 0; }
+    HcReq req = {0};
+    DeadlineCapture c = {0};
+    HcStreamOptions opt = {0};
+    opt.on_head = on_deadline_block; opt.on_wire = on_deadline_wire;
+    req.url = numeric;
+    int expired = hc_stream_until(&req, &opt, (sy_deadline_t){sy_mono_ns()}, on_deadline_final,
+                                  on_deadline_data, &c, err, sizeof err);
+    int invalid = hc_stream_until(&req, &opt, (sy_deadline_t){0}, on_deadline_final,
+                                  on_deadline_data, &c, err, sizeof err);
+    sy_deadline_t d = sy_deadline_in(500);
+    req.url = named;
+    int host = hc_stream_until(&req, &opt, d, on_deadline_final, on_deadline_data, &c, err, sizeof err);
+    req.url = numeric;
+    req.resolved_ip = "not-an-ip";
+    int ip = hc_stream_until(&req, &opt, d, on_deadline_final, on_deadline_data, &c, err, sizeof err);
+    req.url = secure;
+    req.resolved_ip = NULL;
+    int tls = hc_stream_until(&req, &opt, d, on_deadline_final, on_deadline_data, &c, err, sizeof err);
+    req.url = bracket;
+    int bad_bracket = hc_stream_until(&req, &opt, d, on_deadline_final, on_deadline_data, &c, err, sizeof err);
+    int accepted = sy_tcp_accept(lfd, 25);
+    if (accepted >= 0) sy_close(accepted);
+    sy_close(lfd);
+    printf("HTTPC_DEADLINE_REJECT expired=%d invalid=%d host=%d ip=%d tls=%d bracket=%d accept=%d callbacks=%d\n",
+           expired, invalid, host, ip, tls, bad_bracket, accepted, c.heads + c.final + c.wire_body + c.data);
+    return expired == HC_ETIMEOUT_TOTAL && invalid == HC_EINVAL && host == HC_EINVAL &&
+           ip == HC_EINVAL && tls == HC_EINVAL && bad_bracket == HC_EURL && accepted == -ETIMEDOUT &&
+           !c.heads && !c.final && !c.wire_body && !c.data;
+}
+
+static void check_deadline_stream(void) {
+    static const char *frames[] = {"length", "chunked", "eof"};
+    static const char *modes[] = {"complete", "total", "idle", "late-head", "late-interim",
+                                 "late-callback", "cancel", "truncated", "late-wire"};
+    tk_ok(deadline_reject(), "deadline-rejections-predial");
+    for (int family = SY_AF_INET4; family <= SY_AF_INET6; family += SY_AF_INET6 - SY_AF_INET4) {
+        char label[96];
+        for (int f = D_LENGTH; f <= D_CLOSE; f++) for (int m = D_COMPLETE; m <= D_IDLE; m++) {
+            cx_fmt(label, sizeof label, "deadline-ipv%d-%s-%s", family, frames[f], modes[m]);
+            tk_ok(deadline_case(family, f, m), label);
+        }
+        for (int m = D_LATE_HEAD; m <= D_LATE_WIRE; m++) {
+            int f = m == D_CANCEL || m == D_LATE_WIRE ? D_CHUNK : D_LENGTH;
+            cx_fmt(label, sizeof label, "deadline-ipv%d-%s", family, modes[m]);
+            tk_ok(deadline_case(family, f, m), label);
+        }
+        cx_fmt(label, sizeof label, "deadline-ipv%d-chunked-truncated", family);
+        tk_ok(deadline_case(family, D_CHUNK, D_TRUNCATED), label);
+    }
 }
 
 int main(void) {
@@ -810,7 +1054,14 @@ int main(void) {
     check_wire_events(port);
     check_prefetch_cancel(port);
     check_connection_policy(port);
-    check_partial_wire_send();
+    static char payload[16 * 1024 * 1024];
+    for (long i = 0; i < sizeof payload; i++) payload[i] = (char)(i % 251);
+    check_partial_wire_send(0, SY_AF_INET4, payload, sizeof payload);
+    for (int mode = 1; mode <= 2; mode++) {
+        check_partial_wire_send(mode, SY_AF_INET4, payload, sizeof payload);
+        check_partial_wire_send(mode, SY_AF_INET6, payload, sizeof payload);
+    }
+    check_deadline_stream();
 
     kill(pid, 9);
     waitpid(pid, NULL, 0);

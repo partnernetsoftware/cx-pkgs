@@ -427,6 +427,100 @@ static int hc_parse_resp_hdrs(const char *buf, long hdr_end, int crlf, HcParsedH
     return HC_OK;
 }
 
+typedef struct {
+    sy_deadline_t total;
+    sy_deadline_t until;
+    int timeout;
+} HcBudget;
+
+/* Keep the selected deadline and its reason together. Clip before the
+ * multiplication, and let the total win even when both deadlines coincide. */
+static int hc_budget_tick(HcBudget *b, long phase_ms, int phase_timeout) {
+    if (!b) return HC_OK;
+    int64_t now = sy_mono_ns();
+    if (now < 0) return HC_EIO;
+    if (now >= b->until.at_ns) return b->timeout;
+    if (phase_ms > 0) {
+        int64_t left = b->total.at_ns - now;
+        if (phase_ms > (left - 1) / 1000000LL) {
+            b->until = b->total;
+            b->timeout = HC_ETIMEOUT_TOTAL;
+        } else {
+            b->until.at_ns = now + (int64_t)phase_ms * 1000000LL;
+            b->timeout = phase_timeout;
+        }
+    }
+    return HC_OK;
+}
+
+static int hc_budget_check(HcBudget *b) {
+    return hc_budget_tick(b, 0, 0);
+}
+
+static int hc_callback_result(HcBudget *b, int canceled) {
+    int rc = hc_budget_check(b);
+    return rc != HC_OK ? rc : canceled ? HC_ECANCEL : HC_OK;
+}
+
+static int hc_emit_data(HcBudget *b, HcDataCb cb, const char *p, long n, void *ud) {
+    int rc = hc_budget_check(b);
+    if (rc != HC_OK || !cb) return rc;
+    return hc_callback_result(b, cb(p, n, ud));
+}
+
+static int hc_dial_until(const HcReq *req, const HcUrl *u, HcBudget *b, long conn_ms,
+                         int *fd_out, char *err, long errcap) {
+    sy_addr_t a;
+    if (u->bracketed && (sy_addr_parse(&a, u->host, u->port) || a.family != SY_AF_INET6)) {
+        hc_set_err(err, errcap, hc_strerror(HC_EURL));
+        return HC_EURL;
+    }
+    if ((!u->bracketed || req->resolved_ip) &&
+        sy_addr_parse(&a, req->resolved_ip ? req->resolved_ip : u->host, u->port)) {
+        hc_set_err(err, errcap, "deadline stream requires a numeric address");
+        return HC_EINVAL;
+    }
+    int rc = hc_budget_tick(b, conn_ms, HC_ETIMEOUT_CONN);
+    if (rc == HC_OK) {
+        int fd = sy_tcp_connect_until(&a, b->until);
+        if (fd >= 0) {
+            *fd_out = fd;
+            return HC_OK;
+        }
+        if (fd != -ETIMEDOUT) {
+            hc_set_err(err, errcap, sy_net_error(fd));
+            return HC_ECONN;
+        }
+        rc = hc_budget_check(b);
+        if (rc == HC_OK) rc = HC_ETIMEOUT_CONN;
+    }
+    hc_set_err(err, errcap, hc_strerror(rc));
+    return rc;
+}
+
+static long hc_budget_io_result(HcBudget *b, long n, long renew_ms) {
+    if (n < 0) {
+        if (n == -ETIMEDOUT) {
+            int rc = hc_budget_check(b);
+            if (rc != HC_OK) return rc;
+        }
+        return HC_EIO;
+    }
+    int rc = hc_budget_tick(b, n > 0 ? renew_ms : 0, HC_ETIMEOUT_IDLE);
+    return rc == HC_OK ? n : rc;
+}
+
+static int hc_emit_wire(HcBudget *b, HcWireCb cb, int kind, const char *p, long n, void *ud) {
+    int rc = hc_budget_check(b);
+    if (rc != HC_OK || !cb) return rc;
+    return hc_callback_result(b, cb(kind, p, n, ud));
+}
+
+static int hc_is_timeout(int rc) {
+    return rc == HC_ETIMEOUT_CONN || rc == HC_ETIMEOUT_HDR ||
+           rc == HC_ETIMEOUT_IDLE || rc == HC_ETIMEOUT_TOTAL;
+}
+
 static long hc_recv_timed(int fd, char *buf, long cap, long timeout_ms, int timeout_rc) {
     int r = sy_readable(fd, timeout_ms);
     if (r < 0) return HC_EIO;
@@ -437,33 +531,44 @@ static long hc_recv_timed(int fd, char *buf, long cap, long timeout_ms, int time
 }
 
 static int hc_io_send(int fd, HcTlsConn *tc, const char *buf, long n,
-                      HcWireCb wire, int kind, void *ud) {
+                      HcWireCb wire, int kind, void *ud, HcBudget *b, long idle_ms) {
     if (tc) return hc_tls_write_all(tc, buf, n);
-    if (!wire) return sy_send_all(fd, buf, n) == 0 ? HC_OK : HC_EIO;
+    if (!b && !wire) return sy_send_all(fd, buf, n) == 0 ? HC_OK : HC_EIO;
     while (n > 0) {
-        long sent = sy_send(fd, buf, n);
-        if (sent <= 0) return HC_EIO;
-        if (wire(kind, buf, sent, ud)) return HC_ECANCEL;
+        long sent = b ? hc_budget_io_result(b, sy_tcp_send_until(fd, buf, n, b->until), idle_ms)
+                      : sy_send(fd, buf, n);
+        if (sent <= 0) return b && sent < 0 ? (int)sent : HC_EIO;
+        if (wire) {
+            int rc = hc_emit_wire(b, wire, kind, buf, sent, ud);
+            if (rc != HC_OK) return rc;
+        }
         buf += sent;
         n -= sent;
     }
     return HC_OK;
 }
 
-static long hc_io_recv(int fd, HcTlsConn *tc, char *buf, long cap, long timeout_ms, int timeout_rc) {
+static long hc_io_recv(int fd, HcTlsConn *tc, char *buf, long cap, long timeout_ms,
+                       int timeout_rc, HcBudget *b) {
+    if (b) return hc_budget_io_result(b, sy_tcp_recv_until(fd, buf, cap, b->until),
+                                      timeout_rc == HC_ETIMEOUT_IDLE ? timeout_ms : 0);
     if (tc) return hc_tls_read(tc, buf, cap, timeout_ms, timeout_rc);
     return hc_recv_timed(fd, buf, cap, timeout_ms, timeout_rc);
 }
 
 static long hc_recv_body(int fd, HcTlsConn *tc, char *buf, long cap, long timeout_ms,
-                         HcWireCb wire, void *ud) {
-    long n = hc_io_recv(fd, tc, buf, cap, timeout_ms, HC_ETIMEOUT_IDLE);
-    if (wire && n > 0 && wire(HC_WIRE_RECV_BODY, buf, n, ud)) return HC_ECANCEL;
+                         HcWireCb wire, void *ud, HcBudget *b) {
+    long n = hc_io_recv(fd, tc, buf, cap, timeout_ms, HC_ETIMEOUT_IDLE, b);
+    if (wire && n > 0) {
+        int rc = hc_emit_wire(b, wire, HC_WIRE_RECV_BODY, buf, n, ud);
+        if (rc != HC_OK) return rc;
+    }
     return n;
 }
 
 static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_body, long *total_body,
-                           HcDataCb on_data, void *ud, int *done_out) {
+                           HcDataCb on_data, void *ud, int *done_out, HcBudget *b) {
+    /* The same idle deadline applies throughout a prefetched fragment. */
     unsigned char outbuf[8192];
     long off = 0;
     while (off < inlen) {
@@ -474,7 +579,8 @@ static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_bo
         if (outlen > 0) {
             *total_body += outlen;
             if (max_body > 0 && *total_body > max_body) return HC_ETOO_LARGE;
-            if (on_data && on_data((const char *)outbuf, outlen, ud) != 0) return HC_ECANCEL;
+            int rc = hc_emit_data(b, on_data, (const char *)outbuf, outlen, ud);
+            if (rc != HC_OK) return rc;
         }
         off += consumed;
         if (r == DK_END) {
@@ -489,7 +595,7 @@ static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_bo
 /* With null OPTIONS, this has exactly the legacy callback contract. */
 static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
                           const HcTrustStore *roots, HcHdrCb on_hdr, HcDataCb on_data,
-                          void *ud, char *err, long errcap) {
+                          void *ud, char *err, long errcap, HcBudget *b) {
     HcUrl u;
     HcBuf reqbuf;
     HcParsedHdr ph;
@@ -503,7 +609,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
     char *hbuf = NULL;
     long hlen = 0, hcap = 0, hdr_end = -1, scan = 0;
     int sep = 0;
-    long hdr_deadline;
+    long hdr_deadline = 0;
     HcWireCb wire = options ? options->on_wire : NULL;
 
     hc_set_err(err, errcap, "");
@@ -516,10 +622,18 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
         return HC_EINVAL;
     }
 
+    rc = hc_budget_check(b);
+    if (rc != HC_OK) goto budget_fail;
+
     rc = hc_parse_url(req->url, &u);
     if (rc != HC_OK) {
         hc_set_err(err, errcap, hc_strerror(rc));
         return rc;
+    }
+
+    if (b && u.is_https) {
+        hc_set_err(err, errcap, "deadline stream requires plain HTTP");
+        return HC_EINVAL;
     }
 
     conn_ms  = req->conn_ms > 0 ? req->conn_ms : HC_DEF_CONN_MS;
@@ -575,12 +689,13 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
         goto cleanup;
     }
 
-    rc = hc_connect_plain(req, &u, conn_ms, &fd, err, errcap);
+    rc = b ? hc_dial_until(req, &u, b, conn_ms, &fd, err, errcap)
+           : hc_connect_plain(req, &u, conn_ms, &fd, err, errcap);
     if (rc != HC_OK) {
         goto cleanup;
     }
 
-    sy_sockopt_set(fd, SY_SO_SNDTIMEO_MS, idle_ms);
+    if (!b) sy_sockopt_set(fd, SY_SO_SNDTIMEO_MS, idle_ms);
 
     if (u.is_https) {
         tc = (HcTlsConn *)mm_alloc((long)sizeof(HcTlsConn));
@@ -590,19 +705,26 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
         if (rc != HC_OK) goto cleanup;
     }
 
-    rc = hc_io_send(fd, tc, reqbuf.buf, reqbuf.len, wire, HC_WIRE_SEND_HEAD, ud);
+    rc = hc_budget_tick(b, idle_ms, HC_ETIMEOUT_IDLE);
+    if (rc != HC_OK) goto budget_fail;
+    rc = hc_io_send(fd, tc, reqbuf.buf, reqbuf.len, wire, HC_WIRE_SEND_HEAD, ud, b, idle_ms);
     if (rc != HC_OK) {
-        hc_set_err(err, errcap, rc == HC_ECANCEL ? hc_strerror(rc) : "failed to send request headers");
+        hc_set_err(err, errcap, rc == HC_ECANCEL || hc_is_timeout(rc) ?
+                                 hc_strerror(rc) : "failed to send request headers");
         goto cleanup;
     }
     if (req->body_len > 0) {
-        rc = hc_io_send(fd, tc, req->body, req->body_len, wire, HC_WIRE_SEND_BODY, ud);
+        rc = hc_io_send(fd, tc, req->body, req->body_len, wire, HC_WIRE_SEND_BODY, ud, b, idle_ms);
         if (rc != HC_OK) {
-            hc_set_err(err, errcap, rc == HC_ECANCEL ? hc_strerror(rc) : "failed to send request body");
+            hc_set_err(err, errcap, rc == HC_ECANCEL || hc_is_timeout(rc) ?
+                                     hc_strerror(rc) : "failed to send request body");
             goto cleanup;
         }
     }
     hcb_free(&reqbuf);
+
+    rc = hc_budget_tick(b, hdr_ms, HC_ETIMEOUT_HDR);
+    if (rc != HC_OK) goto budget_fail;
 
     /* Read response headers (looping past 1xx interim responses). */
     hcap = 4096;
@@ -610,8 +732,10 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
     hbuf = (char *)mm_alloc(hcap);
     if (!hbuf) { rc = HC_ENOMEM; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
 
-    hdr_deadline = sy_now_ms() + hdr_ms;
+    if (!b) hdr_deadline = sy_now_ms() + hdr_ms;
     for (;;) {
+        rc = hc_budget_check(b);
+        if (rc != HC_OK) goto budget_fail;
         hdr_end = hc_find_hdr_end(hbuf, hlen, scan, &sep);
         if (hdr_end >= 0) {
             if (hdr_end > max_hdr) {
@@ -625,10 +749,11 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
                 hc_set_err(err, errcap, hc_strerror(rc));
                 goto cleanup;
             }
-            if (options && options->on_head && options->on_head(ph.status, hbuf, hdr_end + sep, ud)) {
-                rc = HC_ECANCEL;
-                hc_set_err(err, errcap, hc_strerror(rc));
-                goto cleanup;
+            if (options && options->on_head) {
+                rc = hc_budget_check(b);
+                if (rc != HC_OK) goto budget_fail;
+                rc = hc_callback_result(b, options->on_head(ph.status, hbuf, hdr_end + sep, ud));
+                if (rc != HC_OK) goto budget_fail;
             }
             if (ph.status >= 100 && ph.status <= 199 && ph.status != 101) {
                 long next = hdr_end + sep;
@@ -653,13 +778,12 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
             hbuf = nb;
             hcap = ncap;
         }
-        long rem_ms = hdr_deadline - sy_now_ms();
-        if (rem_ms <= 0) {
+        long rem_ms = b ? 0 : hdr_deadline - sy_now_ms();
+        if (!b && rem_ms <= 0) {
             rc = HC_ETIMEOUT_HDR;
-            hc_set_err(err, errcap, hc_strerror(rc));
-            goto cleanup;
+            goto budget_fail;
         }
-        long n = hc_io_recv(fd, tc, hbuf + hlen, hcap - hlen, rem_ms, HC_ETIMEOUT_HDR);
+        long n = hc_io_recv(fd, tc, hbuf + hlen, hcap - hlen, rem_ms, HC_ETIMEOUT_HDR, b);
         if (n < 0) {
             rc = (int)n;
             hc_set_err(err, errcap, hc_strerror(rc));
@@ -675,11 +799,10 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
     }
 
     if (on_hdr) {
-        if (on_hdr(ph.status, hbuf + ph.raw_off, ph.raw_len, ud) != 0) {
-            rc = HC_ECANCEL;
-            hc_set_err(err, errcap, hc_strerror(rc));
-            goto cleanup;
-        }
+        rc = hc_budget_check(b);
+        if (rc != HC_OK) goto budget_fail;
+        rc = hc_callback_result(b, on_hdr(ph.status, hbuf + ph.raw_off, ph.raw_len, ud));
+        if (rc != HC_OK) goto budget_fail;
     }
 
     /* Bodyless responses (HEAD, 204, 304, 1xx). */
@@ -689,16 +812,18 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
         goto cleanup;
     }
 
+    rc = hc_budget_tick(b, idle_ms, HC_ETIMEOUT_IDLE);
+    if (rc != HC_OK) goto budget_fail;
+
     {
         const char *extra = hbuf + hdr_end + sep;
         long extra_len = hlen - (hdr_end + sep);
         long total_body = 0;
         char rbuf[8192];
         if (ph.has_cl && extra_len > ph.content_length) extra_len = ph.content_length;
-        if (wire && extra_len > 0 && wire(HC_WIRE_RECV_BODY, extra, extra_len, ud)) {
-            rc = HC_ECANCEL;
-            hc_set_err(err, errcap, hc_strerror(rc));
-            goto cleanup;
+        if (wire && extra_len > 0) {
+            rc = hc_emit_wire(b, wire, HC_WIRE_RECV_BODY, extra, extra_len, ud);
+            if (rc != HC_OK) goto budget_fail;
         }
 
         if (ph.is_chunked) {
@@ -706,11 +831,11 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
             int done = 0;
             dk_init(&dk);
             if (extra_len > 0) {
-                rc = hc_feed_chunked(&dk, extra, extra_len, max_body, &total_body, on_data, ud, &done);
+                rc = hc_feed_chunked(&dk, extra, extra_len, max_body, &total_body, on_data, ud, &done, b);
                 if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
             }
             while (!done) {
-                long n = hc_recv_body(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, wire, ud);
+                long n = hc_recv_body(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, wire, ud, b);
                 if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
                 if (n == 0) {
                     if (dk_end(&dk) == 0) { done = 1; break; }
@@ -718,7 +843,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
                     hc_set_err(err, errcap, "truncated chunked response");
                     goto cleanup;
                 }
-                rc = hc_feed_chunked(&dk, rbuf, n, max_body, &total_body, on_data, ud, &done);
+                rc = hc_feed_chunked(&dk, rbuf, n, max_body, &total_body, on_data, ud, &done, b);
                 if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
             }
             rc = HC_OK;
@@ -732,15 +857,12 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
             if (extra_len > 0) {
                 total_body += extra_len;
                 rem -= extra_len;
-                if (on_data && on_data(extra, extra_len, ud) != 0) {
-                    rc = HC_ECANCEL;
-                    hc_set_err(err, errcap, hc_strerror(rc));
-                    goto cleanup;
-                }
+                rc = hc_emit_data(b, on_data, extra, extra_len, ud);
+                if (rc != HC_OK) goto budget_fail;
             }
             while (rem > 0) {
                 long want = rem < (long)sizeof rbuf ? rem : (long)sizeof rbuf;
-                long n = hc_recv_body(fd, tc, rbuf, want, idle_ms, wire, ud);
+                long n = hc_recv_body(fd, tc, rbuf, want, idle_ms, wire, ud, b);
                 if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
                 if (n == 0) {
                     rc = HC_EPROTO;
@@ -749,9 +871,8 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
                 }
                 total_body += n;
                 rem -= n;
-                if (on_data && on_data(rbuf, n, ud) != 0) {
-                    rc = HC_ECANCEL; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
-                }
+                rc = hc_emit_data(b, on_data, rbuf, n, ud);
+                if (rc != HC_OK) goto budget_fail;
             }
             rc = HC_OK;
         } else {
@@ -761,27 +882,33 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
                 if (max_body > 0 && total_body > max_body) {
                     rc = HC_ETOO_LARGE; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
                 }
-                if (on_data && on_data(extra, extra_len, ud) != 0) {
-                    rc = HC_ECANCEL; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
-                }
+                rc = hc_emit_data(b, on_data, extra, extra_len, ud);
+                if (rc != HC_OK) goto budget_fail;
             }
             for (;;) {
-                long n = hc_recv_body(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, wire, ud);
+                long n = hc_recv_body(fd, tc, rbuf, (long)sizeof rbuf, idle_ms, wire, ud, b);
                 if (n < 0) { rc = (int)n; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
                 if (n == 0) break;
                 total_body += n;
                 if (max_body > 0 && total_body > max_body) {
                     rc = HC_ETOO_LARGE; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
                 }
-                if (on_data && on_data(rbuf, n, ud) != 0) {
-                    rc = HC_ECANCEL; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup;
-                }
+                rc = hc_emit_data(b, on_data, rbuf, n, ud);
+                if (rc != HC_OK) goto budget_fail;
             }
             rc = HC_OK;
         }
     }
 
+    goto cleanup;
+
+budget_fail:
+    hc_set_err(err, errcap, hc_strerror(rc));
 cleanup:
+    if (rc == HC_OK) {
+        rc = hc_budget_check(b);
+        if (rc != HC_OK) hc_set_err(err, errcap, hc_strerror(rc));
+    }
     if (tc) { hc_tls_close(tc); mm_free(tc); }
     hc_trust_free(&ts);
     if (hbuf) mm_free(hbuf);
@@ -792,7 +919,21 @@ cleanup:
 
 int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr,
                  HcDataCb on_data, void *ud, char *err, long errcap) {
-    return hc_stream_impl(req, options, NULL, on_hdr, on_data, ud, err, errcap);
+    return hc_stream_impl(req, options, NULL, on_hdr, on_data, ud, err, errcap, NULL);
+}
+
+/* Plain HTTP only: one numeric target and no resolver. The URL still supplies
+ * Host. TOTAL is a positive, absolute monotonic deadline, not a duration.
+ * Callbacks are synchronous; check both before and after calling them.
+ * Bytes already committed by the kernel cannot be undone. */
+int hc_stream_until(const HcReq *req, const HcStreamOptions *options, sy_deadline_t total,
+                    HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap) {
+    if (total.at_ns <= 0) {
+        hc_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+    HcBudget b = {total, total, HC_ETIMEOUT_TOTAL};
+    return hc_stream_impl(req, options, NULL, on_hdr, on_data, ud, err, errcap, &b);
 }
 
 /* Borrow a published CA snapshot only for this HTTPS call. The URL still
@@ -805,7 +946,7 @@ int hc_stream_trusted(const HcReq *req, const HcStreamOptions *options,
         return HC_EINVAL;
     }
     const HcTrustStore *roots = (const HcTrustStore *)snapshot;
-    return hc_stream_impl(req, options, roots, on_hdr, on_data, ud, err, errcap);
+    return hc_stream_impl(req, options, roots, on_hdr, on_data, ud, err, errcap, NULL);
 }
 
 int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap) {
