@@ -97,6 +97,10 @@ Pike 在参数和工作区检查通过后，从指令数、捕获槽数、剩余
 
 每个位置的线程按起点递增，闭包继承起点，新的搜索种子最后加入。无引用时同位置同指令的后续可行性不依赖捕获历史，因此最早起点可以支配其它起点；同起点的其它指令仍可延长已知命中。独立的计费执行策略复用闭包与字符推进，现有 `rx_search`、`rx_match`、`rx_find_all` 和布尔入口保持原判定和热循环。本批不接端口。
 
+`rx_bre_find_word_longest_metered` 的参数、工作区、返回值和清槽规则与最长整体区间入口相同，但只比较两侧外邻均非词字节的候选。词字节为 ASCII `[A-Za-z0-9_]`，记录边缘视为非词，允许候选内容是标点或空串。`start` 不截断记录或改写绝对锚；原始 LF、CR 和 NUL 仍是字节。
+
+只让左侧合格的起点进入闭包去重，无引用时同位置同指令仍可保留最早起点。右侧不合格的接受点不更新候选，也不剪掉其它路径；边缘检查在执行前计费，耗尽不发布未证区间。旧最长和布尔入口不增加整词策略分支。本入口不提供反向引用区间、非 ASCII locale 或 GNU grep 的输出呈现兼容，不接端口。
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.
