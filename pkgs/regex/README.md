@@ -101,6 +101,8 @@ Pike 在参数和工作区检查通过后，从指令数、捕获槽数、剩余
 
 只让左侧合格的起点进入闭包去重，无引用时同位置同指令仍可保留最早起点。右侧不合格的接受点不更新候选，也不剪掉其它路径；边缘检查在执行前计费，耗尽不发布未证区间。旧最长和布尔入口不增加整词策略分支。本入口不提供反向引用区间、非 ASCII locale 或 GNU grep 的输出呈现兼容，不接端口。
 
+`rx_bre_test_word_metered` 沿 `rx_bre_test_metered` 的签名与额度合同，仅接受 GNU BRE 程序。它验证同样的原记录外邻和绝对 `start`，但首个边缘合格的匹配即可返回 `1`，无需证明最长，也不返回区间。普通 Pike 不保存捕获；现有可执行的反向引用程序复用其有界捕获，保留编号和锚，只新增整词判定。穷尽才返回 `0`；空间、状态、工作及其它错误仍为负值，已执行工作不退。旧布尔、整记录与区间不使用这个提前停机策略，不扩大折叠反向引用、反向引用区间或 locale。
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.
