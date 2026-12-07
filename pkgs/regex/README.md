@@ -87,6 +87,8 @@ Pike 在参数和工作区检查通过后，从指令数、捕获槽数、剩余
 
 `rx_bre_test_metered` 是独立的选择性入口；参数与预算入口相同，另在 `&budget` 前传单记录 `unsigned long long record_work`。在参数和空间验证通过后，按单次额度、共享余额和后端硬上限三者的最小值执行，只扣已执行的工作。Pike 硬上限 `RX_BRE_PIKE_MAX_WORK` 为 4194304 单位，反向引用仍用 `RX_BACKREF_MAX_WORK`。Pike 在初始化、推进位置、检查线程、处理闭包和保存匹配结果前扣费；这些单位不是机器指令或时间。一次扣费不足不会欠扣，也不把中断当成未匹配。沿用原 Pike 的匹配终止策略；旧 `rx_search`、`rx_match` 和预扣入口仍用不含计费的执行版本。两种限额耗尽均报 `RX_E_WORK`；其它错误和空间约定同上。
 
+`rx_bre_test_full_metered(prog, bytes, len, work, workcap, state_cap, record_work, &budget)` 是仅用于 GNU BRE 的整记录布尔入口。它只从绝对偏移 0 开始，只在 `len` 接受；短备择到达接受点不会淘汰仍可能覆盖整记录的备择。普通 Pike 程序若非 BRE 返回 `RX_E_UNSUP`，合法的 BRE 反向引用程序可用。此入口不改模式、捕获编号或程序，也不返回区间。`len` 是原字节长度，CR、LF 和 NUL 不会被库剥离或用作隐式分隔；例如点仍不匹配 LF。记录、空间、状态及工作限制和实际计费与计费入口一致，未匹配为 0，任何错误均为负值。固定 GNU grep 对拍只用 argv 可传且可作为单条输入记录的用例；含原始 LF 的跨度与含 NUL 的模式另由库检查覆盖。
+
 ## 最左最长整体区间
 
 `rx_bre_find_longest_metered(prog, bytes, len, start, work, workcap, record_work, &budget, &out)` 只接受无反向引用的 GNU BRE Pike 程序。返回 `1` 时写绝对半开区间 `out.start..out.end`，起点最小且同起点终点最大，允许空区间。返回 `0` 表示穷尽且未命中。失败或未命中均将非空 `out` 置为 `{-1,-1}`；不提供子捕获范围。
