@@ -1,3 +1,4 @@
+#pragma cx use sys.syscall
 #pragma cx use sys.fs
 #pragma cx use sys.netnb
 #pragma cx use sys.poll
@@ -101,7 +102,7 @@ static int client(int mode, int family, int port, const char *snapshot, const ch
     q.idle_ms = mode == PUSH ? 4600 : mode == IDLE || mode == PUSH_STALL || mode == PUSH_LATE ? 185 : 900;
     char *post = NULL;
     if (upload(mode)) {
-        long n = UPLOAD;
+        long n = mode == PUSH_LATE ? 48000 : UPLOAD;
         post = malloc(n);
         if (!post) { hc_trust_snapshot_free(roots); return 1; }
         for (long i = 0; i < n; i++) post[i] = pattern(i);
@@ -297,7 +298,7 @@ static int trace_ok(const char *file, int mode, int family) {
     long alerts = count(p, "description=close notify(0)");
     int ok = p && count(p, "    ClientHello,") == 1 && !client_alert &&
       (numeric(mode) ? !ext : ext && sni_matches(ext, mode == BAD_NAME ? "wrong.invalid" : "fixture.invalid")) &&
-      (auth_only(mode) ? !client_app : client_app > 0) &&
+      (auth_only(mode) ? !client_app : mode == PUSH_LATE ? client_app == 2 : client_app > 0) &&
       (mode != NOTIFY || alerts > 0);
     printf("HTTPS_STREAM_PEER mode=%d family=%d client_app=%ld client_alert=%ld close_notify=%ld sni=%d\n",
            mode, family, client_app, client_alert, alerts, !!ext);
@@ -384,9 +385,115 @@ static int wire_proof(const char *path, int mode, int family) {
     return connects == 1 && closes == 1 && exact_suffix &&
            (mode != PUSH || (short_writes > 0 && resumed > 0 && !tail)) &&
            (mode != PUSH_STALL || (short_writes > 0 && blocked > 0)) &&
-           (mode != PUSH_LATE || (late == 1 && delayed > 0 && delayed < asked && !later)) &&
            (mode != CONN || connect_late == 1) &&
            (mode != RAW && mode != RECORD_HALF ? mode != NOTIFY || !eof : eof == 1);
+}
+
+/* Test-only Linux x86_64 tracer. Select the second full-size TLS body record
+ * by its iovec and header, not by syscall ordinal or socket pressure. Shorten
+ * only that syscall's request; preserve and delay its real kernel return. */
+enum { PT_ME = 0, PT_PEEK = 2, PT_POKE = 5, PT_STEP = 24, PT_OPTIONS = 0x4200, PT_INFO = 0x420e };
+enum { TRACE_STOP = 19, TRACE_SYSCALL = 0x85, TRACE_ENTER = 1, TRACE_EXIT = 2 };
+enum { LINUX_CLOSE = 3, LINUX_CONNECT = 42, LINUX_SENDMSG = 46, LINUX_WAIT4 = 61, LINUX_PTRACE = 101 };
+typedef struct {
+    unsigned char op, pad[3];
+    unsigned int arch;
+    unsigned long ip, sp;
+    long data[8];
+} LinuxTrace;
+
+static long trace_call(int request, int pid, long address, long value) {
+    return sy_syscall6(LINUX_PTRACE, request, pid, address, value, 0);
+}
+
+static int trace_read(int pid, long address, long *out) {
+    return address > 0 && trace_call(PT_PEEK, pid, address, (long)out) == 0;
+}
+
+static int stopped(int pid, int *status, sy_deadline_t d) {
+    for (int i = 0; i < 7500 && sy_mono_ns() < d.at_ns; i++) {
+        long r = sy_syscall6(LINUX_WAIT4, pid, (long)status, 1, 0, 0); /* WNOHANG */
+        if (r == pid) return 1;
+        if (r < 0 && r != -EINTR) return 0;
+        if (!r) sy_sleep_ms(1);
+    }
+    return 0;
+}
+
+static int trace_client(void *arg) {
+    Args *a = arg;
+    if (trace_call(PT_ME, 0, 0, 0) || sy_signal(sy_pid(), TRACE_STOP)) return 1;
+    return client(a->mode, a->family, a->port, a->snapshot, a->pin);
+}
+
+static int trace_late(const char *path, int family, int port, const char *snapshot, const char *pin) {
+    enum { RECORD_WIRE = 16022, PREFIX_WIRE = 4096 };
+    Args a = {PUSH_LATE, family, port, -1, -1, -1, snapshot, pin};
+    int pipes[2], pid = sy_fork_session(trace_client, &a, pipes);
+    if (pid <= 0) return 1;
+    sy_close(pipes[1]);
+    sy_deadline_t d = sy_deadline_in(7500);
+    int st, released = 0, ok = 0, dial = 0, fd = -1, closed = 0, close_attempts = 0;
+    int full_records = 0, later = 0;
+    long syscall = -1, restore = 0, actual = 0, slept = 0;
+    if (!stopped(pid, &st, d)) goto done;
+    if ((st & 255) != 0x7f) { released = 1; goto done; }
+    if (st != ((TRACE_STOP << 8) | 0x7f) ||
+        trace_call(PT_OPTIONS, pid, 0, 0x100001)) goto done; /* EXITKILL | TRACESYSGOOD */
+    for (int steps = 0; steps < 2048; steps++) {
+        if (trace_call(PT_STEP, pid, 0, 0) || !stopped(pid, &st, d)) break;
+        if ((st & 255) != 0x7f) { released = 1; ok = st == 0; break; }
+        if ((st >> 8) != TRACE_SYSCALL) break;
+        LinuxTrace info = {0};
+        if (trace_call(PT_INFO, pid, sizeof info, (long)&info) < 0 || info.arch != 0xc000003eU) break;
+        if (info.op == TRACE_ENTER) {
+            syscall = info.data[0];
+            if (syscall == LINUX_CONNECT) { fd = (int)info.data[1]; dial++; }
+            if (fd < 0 || info.data[1] != fd) { syscall = -1; continue; }
+            if (syscall == LINUX_CLOSE) close_attempts++;
+            if (syscall != LINUX_SENDMSG) continue;
+            if (actual) { later++; continue; }
+            long msg = info.data[2], iov, count_iov, len, base, header_word;
+            if (!trace_read(pid, msg + 16, &iov) || !trace_read(pid, msg + 24, &count_iov) || count_iov != 1 ||
+                !trace_read(pid, iov + 8, &len)) break;
+            if (len != RECORD_WIRE) continue;
+            if (!trace_read(pid, iov, &base) || !trace_read(pid, base, &header_word) ||
+                (header_word & 0xffffffffffL) != 0x913e030317L) break; /* 17 03 03 3e 91 */
+            if (++full_records == 2) {
+                if (trace_call(PT_POKE, pid, iov + 8, PREFIX_WIRE)) break;
+                restore = iov + 8;
+            }
+        } else if (info.op == TRACE_EXIT) {
+            if (syscall == LINUX_CLOSE && !info.data[0]) closed++;
+            if (!restore) continue;
+            if (syscall != LINUX_SENDMSG || trace_call(PT_POKE, pid, restore, RECORD_WIRE)) break;
+            restore = 0;
+            actual = info.data[0];
+            if (actual != PREFIX_WIRE) break;
+            long at = sy_now_ms();
+            sy_sleep_ms(275);
+            slept = sy_now_ms() - at;
+        } else break;
+    }
+ done:
+    if (!released) {
+        sy_kill(pid);
+        (void)sy_wait_status(pid, 0, NULL, NULL, NULL);
+    }
+    char report[400];
+    int logged = !cx_fmt(report, sizeof report, "HTTPS_STREAM_PREFIX_INJECT family=%d dial=%d close=%d close_attempts=%d full_record_slot=%d requested=%d capped=%d kernel=%ld later=%d held_ms=%ld child_ok=%d\n",
+                         family, dial, closed, close_attempts, full_records, RECORD_WIRE, PREFIX_WIRE, actual, later, slept, ok);
+    int f = sy_open_new(path, 0600);
+    if (f < 0) logged = 0;
+    else {
+        logged = logged && put(f, report);
+        sy_close(f);
+    }
+    char result[512];
+    int result_ok = line(pipes[0], result, sizeof result, sy_deadline_in(100)) && put(1, result);
+    sy_close(pipes[0]);
+    return !(ok && logged && result_ok && dial == 1 && closed == 1 && close_attempts == 1 &&
+             full_records == 2 && actual == PREFIX_WIRE && !later && slept >= 275);
 }
 
 static int live(const char *dir, const char *proof, int mode, int family, const char *pin, char *bin, char *inject) {
@@ -432,8 +539,11 @@ static int live(const char *dir, const char *proof, int mode, int family, const 
                 "-e", inject, "/bin/sh", "-c", "exec \"$@\"", "sh", bin,
                 "--client", m, f, p, snapshot, (char *)pin, NULL};
             if (!inject) for (int i = 8; i <= 19; i++) argv[i] = argv[i + 2];
+            char *prefix[] = {"/bin/sh", "-c", "exec \"$@\"", "sh", bin,
+                "--trace-prefix", syscalls, f, p, snapshot, (char *)pin, NULL};
             sy_spawn_init(&sp);
-            sp.argv = argv; sp.in_fd = sp.err_fd = SY_STDIO_NULL; sp.out_fd = SY_STDIO_PIPE; sp.deadline_ms = 8800;
+            sp.argv = mode == PUSH_LATE ? prefix : argv;
+            sp.in_fd = sp.err_fd = SY_STDIO_NULL; sp.out_fd = SY_STDIO_PIPE; sp.deadline_ms = 8800;
             if (!sy_proc_spawn(&sp, &traced)) { out = traced.out_fd; observed = 1; }
         }
     } else if (ready) {
@@ -458,7 +568,8 @@ static int live(const char *dir, const char *proof, int mode, int family, const 
                 else reported = line(out, result, sizeof result, d);
                 long bytes = mode == PUSH || reported ? request_body(server.out_fd, end + 4, n - (end + 4 - req), d) : -1;
                 printf("HTTPS_STREAM_UPLOAD mode=%d family=%d peer_plain=%ld\n", mode, family, bytes);
-                ok = mode == PUSH ? bytes == UPLOAD : bytes > 0 && bytes < UPLOAD && bytes % 16000 == 0;
+                ok = mode == PUSH ? bytes == UPLOAD : mode == PUSH_LATE ? bytes == 16000 :
+                     bytes > 0 && bytes < UPLOAD && bytes % 16000 == 0;
             }
             if (ok && mode != PUSH_LATE && mode != PUSH_STALL) ok = respond(&server, mode, out, gate[1], d);
             if (mode == NOTIFY || mode == RECORD_HALF || mode == CL_SHORT || mode == CHUNK_SHORT) {
@@ -487,7 +598,7 @@ static int live(const char *dir, const char *proof, int mode, int family, const 
     sy_close(server.out_fd);
     sy_exit_t ex;
     if (sy_proc_wait(&server, &ex) || !ex.exited || ex.code || ex.timed_out) ok = 0;
-    return trace_ok(trace, mode, family) && (!bin || wire_proof(syscalls, mode, family)) && ok;
+    return trace_ok(trace, mode, family) && (!bin || mode == PUSH_LATE || wire_proof(syscalls, mode, family)) && ok;
 }
 
 static int fixtures(const char *dir, char pin[65]) {
@@ -540,11 +651,17 @@ static int guarded(const char *dir, int family) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 7 && !strcmp(argv[1], "--trace-prefix")) {
+        char *platform[] = {"uname", "-sm", NULL};
+        if (tk_run(platform, NULL, 1000) || strcmp(tk_out(), "Linux x86_64\n")) return 2;
+        return trace_late(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5], argv[6]);
+    }
     if (argc == 7 && !strcmp(argv[1], "--client")) return client(atoi(argv[2]), atoi(argv[3]), atoi(argv[4]), argv[5], argv[6]);
     int inspect = (argc == 6 || argc == 7) && !strcmp(argv[1], "--audit");
     int keep = argc == 3 && !strcmp(argv[1], "--keep-traces");
     if (!(argc == 1 || inspect || keep)) return 2;
     if (inspect && ((strcmp(argv[3], "4") && strcmp(argv[3], "6")) ||
+        (argc == 7 && atoi(argv[4]) == PUSH_LATE) ||
         atoi(argv[4]) < CL || atoi(argv[4]) > CONN_TOTAL)) return 2;
     const char *proof = inspect ? argv[5] : keep ? argv[2] : NULL;
     if (proof && proof[0] != '/') return 2;
@@ -561,7 +678,6 @@ int main(int argc, char **argv) {
             char name[80];
             if (cx_fmt(name, sizeof name, "%s-ipv%d", names[m], f)) return 1;
             char *inject = !inspect ? NULL : argc == 7 ? argv[6] :
-                m == PUSH_LATE ? "inject=sendmsg:delay_exit=275ms:when=171" :
                 m == CONN ? "inject=connect:delay_exit=105ms:when=1" : NULL;
             tk_ok(live(dir, proof, m, f, pin, inspect ? argv[2] : NULL, inject), name);
         }
