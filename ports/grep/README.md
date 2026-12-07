@@ -14,12 +14,13 @@ Ported CLI tools live under `ports/<name>/`:
 
 ```sh
 cx ports/grep/grep.cx -- [-G | -F] [-r] [-n] [-i] [-l] [-c] PATTERN [PATH ...]
-cx ports/grep/grep.cx -- -G [-x] [-o] [-e PATTERN | -f FILE]... [PATH ...]
+cx ports/grep/grep.cx -- -G [-b] [-x] [-o] [-e PATTERN | -f FILE]... [PATH ...]
 ```
 
 - `-F` / `--fixed-strings`: literal substring match (no regex)
 - `-r` / `--recursive`: recursively walk directories (the default matcher and `-F` skip `.git`)
 - `-n` / `--line-number`: prefix matching lines with 1-based line number
+- `-b` / `--byte-offset`：输出零基字节偏移，仅显式 `-G`
 - `-i` / `--ignore-case`: ASCII case-insensitive matching
 - `-l` / `--files-with-matches`: print only matching file paths
 - `-c` / `--count`: print only matching line counts per file
@@ -31,6 +32,8 @@ cx ports/grep/grep.cx -- -G [-x] [-o] [-e PATTERN | -f FILE]... [PATH ...]
 已登记的短选项可组合，例如 `-in`、`-GlL`。按从左到右解释；首个取值选项消费剩余字节（如 `-Ge-l` 把 `-l` 作为模式），没有剩余字节才取下一参数，包括空字符串和 `--`。未被消费为值的 `--` 仍结束选项解析。组合写法不改变 `-G` 专属选项的限制、默认匹配器或其他选项的重复政策。
 
 `-H/--with-filename` 强制在匹配行、`-o` 片段和 `-c` 计数前加输入名称，`-h/--no-filename` 去掉该前缀。两者可以重复，最后一个生效，包括短簇内的顺序（如 `-Hh` 不加前缀，`-hH` 加前缀）。不影响 `-l/-L` 的路径、`-q` 的静默、错误诊断或退出状态。未指定时沿用原单输入、多输入和递归默认值。
+
+`-G -b/--byte-offset` 可重复。匹配输出的前缀依次是文件名、行号、零基字节偏移，未启用的项省略。普通输出、`-v` 与 `-x` 使用记录起点；活动 `-o` 使用各非空片段起点。偏移基于原始字节，计入 UTF-8 多字节、CR 和输入 LF，不计为输出补写的 LF。每个文件、递归叶及每次数据 stdin 操作数都独立从可读数据开头计；继承 FD 即使已有偏移也不查询或重定位，重复 `-` 不重放。`-c/-l/-L/-q` 的输出、诊断及退出规则不变，现有 stdin 拒绝和工作额度仍适用。默认匹配器、`-F` 和 GNU 二进制行为不在本批范围。
 
 兼容性变更：`-h` 不再显示帮助。裸 `-h` 因缺少模式退出 2；带模式时会实际搜索，可能读取 stdin。脚本如需显示帮助，请用新旧版本均支持的 `--help`。仓外调用者未审计，请检查是否依赖旧的 `-h` 帮助行为。
 
