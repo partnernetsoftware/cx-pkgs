@@ -25,3 +25,5 @@ cx ports/strings-ascii/tests/check-strings-ascii.cx -- "$work/strings-ascii"
 ```
 
 检查执行实际构建的命令，并逐字节比较标准输出。许可归属待核；未引入上游源码。
+
+原生矩阵：[运行 48010971351](https://github.com/partnernetsoftware/cx-pkgs/actions/runs/48010971351) 使用 `unisacc 0.2.16`，六目标各通过 27 项，无未验格。独立 `cx.com` 未验。

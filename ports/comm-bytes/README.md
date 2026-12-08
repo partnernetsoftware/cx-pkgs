@@ -11,3 +11,5 @@
 从 cx-pkgs 仓根分别构建 `ports/comm-bytes/comm-bytes.cx` 和 `ports/comm-bytes/tests/check-comm-bytes.cx`，运行检查时传入端口可执行文件的绝对路径。
 
 本端口仅实现上述子集，不是完整 POSIX `comm` 的替代品，不提供多列输出或区域排序。仅参考 POSIX `comm` 的行为，未使用上游源码。cx-pkgs 的许可及声明仍待核定。
+
+原生矩阵：[运行 48010971351](https://github.com/partnernetsoftware/cx-pkgs/actions/runs/48010971351) 使用 `unisacc 0.2.16`，六目标各通过 26 项，无未验格。独立 `cx.com` 未验。

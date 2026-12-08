@@ -13,3 +13,5 @@
 从 cx-pkgs 仓根，用同一编译器分别构建 `ports/bytecmp/bytecmp.cx` 和 `ports/bytecmp/tests/check-bytecmp.cx`，运行检查并传入端口可执行文件的绝对路径。检查构造独占夹具，包括 NUL、0xff、CRLF、块边首差、严格前缀和短管道读。管道写端保持打开时也必须能报告已读范围内的首差。
 
 行为参考 POSIX `cmp`，代码及夹具独立编写，无上游源码。cx-pkgs 的许可及声明仍待核定。
+
+原生矩阵：[运行 48010971351](https://github.com/partnernetsoftware/cx-pkgs/actions/runs/48010971351) 使用 `unisacc 0.2.16`，六目标各通过 11 项，无未验格。独立 `cx.com` 不在上述证据内（`sys.fs` 的 `fstatat` 未解析）。

@@ -7,3 +7,5 @@
 从仓根分别构建 `ports/wc-bytes/wc-bytes.cx` 和 `ports/wc-bytes/tests/check-wc-bytes.cx`，然后运行检查并传入端口二进制的绝对路径。检查运行真实命令，核对 NUL/CRLF、短管道、块边界、空输入、无尾 LF 和输入/输出拒绝。
 
 代码与夹具独立编写，未引入上游源码。cx-pkgs 许可及声明待核。
+
+原生矩阵：[运行 48010971351](https://github.com/partnernetsoftware/cx-pkgs/actions/runs/48010971351) 使用 `unisacc 0.2.16`，六目标各通过 13 项，无未验格。独立 `cx.com` 未验。

@@ -23,3 +23,5 @@ cx ports/hex-bytes/tests/check-hex-bytes.cx -- /tmp/hex-bytes
 ```
 
 检查程序执行实际构建的命令，逐字节比较重定向结果。许可归属待核；实现未引入上游工具源码。
+
+原生矩阵：[运行 48010971351](https://github.com/partnernetsoftware/cx-pkgs/actions/runs/48010971351) 使用 `unisacc 0.2.16`，五目标各通过 20 项。Windows arm64 为 `UNVERIFIED`：检查进程退出 `0xC000001D`，已转 unisacc B 车道 B5；没有缩减夹具。独立 `cx.com` 未验。

@@ -28,3 +28,5 @@ cx ports/sha256-manifest/tests/check-sha256-manifest.cx -- /tmp/sha256-manifest
 本机 `cx.com` 构建若在现有 `sys.fs` 依赖处报告 `unresolved symbol: fstatat`，可用 `sh /path/to/unisacc.com` 替代上述 `cx` 构建和运行。该替代结果不算作 `cx.com` 通过。
 
 本机验收覆盖 FIFO、符号链接和关闭的输出管道。GitHub Actions 的 Windows 格用原生进程重定向运行同一组可用夹具；宿主不支持的 FIFO、最终链接或长路径打开检查逐项标为 `UNVERIFIED`，不会当作通过。许可待核，不阻断本地验证；未引入上游源码。
+
+原生矩阵：[运行 48010971351](https://github.com/partnernetsoftware/cx-pkgs/actions/runs/48010971351) 使用 `unisacc 0.2.16`，Linux 和 macOS 四目标各通过 51 项。Windows 两目标各通过 49 项，但 FIFO、最终符号链接和 255 字节文件名实际打开为 `UNVERIFIED`，整格不记通过。
