@@ -22,3 +22,5 @@ cx -b lnx/x86_64 ports/uniq/tests/check-uniq.cx -o /tmp/check-uniq
 ```
 
 检查实际运行命令，覆盖默认输出、计数、`-d`、`-u`、`-i`、空输入、无尾 LF、空行、文件操作数、超长行与参数拒绝。代码与夹具独立编写，未引入上游源码；许可及声明待核。本机验证范围仅为 Linux x86_64，其他目标以原生矩阵实跑为准。
+
+原生矩阵：运行 [48058286290](https://github.com/partnernetsoftware/cx-pkgs/actions/runs/48058286290) 的 batch5 作业在 lnx/x86_64、lnx/arm64、osx/x86_64、osx/arm64、win/x86_64、win/arm64 六个目标全部通过（提交 185cc3b）。同一运行整体为红，原因是既有的 win/arm64 prior 批 hex-bytes 以 -1073741795 退出。
