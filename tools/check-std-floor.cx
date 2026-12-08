@@ -1,0 +1,578 @@
+/* 在仓根从 Linux 运行；只发射产物，不执行目标程序：
+ *   cx tools/check-std-floor.cx -- ABS_FLOOR_APE TARGET [SHARD_INDEX SHARD_COUNT]
+ * TARGET 为 lnx/x86_64 或 win/x86_64。分片从 0 起，默认 0/1；
+ * 所有分片打印同一覆盖计划，按 cxroot.tsv 行序轮流领取被消费的根。
+ * 每个根用 ports/pkgs 的真实 use 名单独发射，不引入包的运行时夹具。
+ * compat.tsv 锁定发射器；限期例外只按 compat-known-breaks.tsv 的目标、
+ * R 前缀和唯一编译错误匹配。KNOWN_BREAK 不计入已发射。
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.time
+
+#define PATH_CAP 4096
+#define NAME_CAP 128
+#define MAX_ROOTS 128
+#define SHARD_MS 80000L
+#define CHILD_SECS 18
+#define MAX_BREAKS 128
+
+typedef struct {
+    char prefix[NAME_CAP];
+    char dir[PATH_CAP];
+    char module[NAME_CAP];
+    char source[PATH_CAP];
+    int line;
+} FloorRoot;
+
+static FloorRoot roots[MAX_ROOTS];
+static int root_count;
+static long deadline;
+static long floor_version;
+static char *break_table;
+
+typedef struct {
+    const char *target;
+    const char *consumer;
+    const char *reason;
+    const char *introduced;
+    const char *expiry;
+    const char *owner;
+    long expiry_value;
+} FloorBreak;
+
+static FloorBreak breaks[MAX_BREAKS];
+static int break_count;
+
+static int refuse(const char *reason, const char *path, int line, int rc) {
+    fprintf(stderr, "STD_FLOOR refuse reason=%s source=%s line=%d rc=%d\n", reason, path, line, rc);
+    return 1;
+}
+
+static int ident(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int name_byte(int c) { return ident(c) || (c >= '0' && c <= '9') || c == '.'; }
+
+static int good_name(const char *p, const char *e) {
+    int first = 1;
+    while (p < e) {
+        if (first && !ident(*p)) return 0;
+        if (!name_byte(*p)) return 0;
+        first = *p++ == '.';
+    }
+    return !first;
+}
+
+static int good_dir(const char *p, const char *e) {
+    if (p == e || e[-1] == '/') return 0;
+    while (p < e) {
+        const char *b = p;
+        while (p < e && *p != '/') {
+            if ((unsigned char)*p < 32) return 0;
+            p++;
+        }
+        if (p == b || (p - b == 1 && b[0] == '.') || (p - b == 2 && b[0] == '.' && b[1] == '.')) return 0;
+        if (p < e) p++;
+    }
+    return 1;
+}
+
+static void copy_span(char *dst, const char *b, const char *e) {
+    while (b < e) *dst++ = *b++;
+    *dst = 0;
+}
+
+static int read_source(const char *path, char **body, size_t *size) {
+    sy_stat_t st;
+    int rc = sy_stat(path, &st);
+    if (rc || st.kind != 'f') return refuse("not-readable-file", path, 0, rc);
+    if (st.size < 0 || st.size > 8L * 1024 * 1024) return refuse("source-size", path, 0, 0);
+    *body = cx_read(path, size);
+    if (!*body) return refuse("read", path, 0, 0);
+    if (*size != (size_t)st.size) {
+        free(*body);
+        return refuse("source-changed", path, 0, 0);
+    }
+    return 0;
+}
+
+static int load_roots(void) {
+    const char *path = "cxroot.tsv";
+    char *body;
+    size_t n;
+    if (read_source(path, &body, &n)) return 1;
+    if (n < 8 || memcmp(body, "CXROOT1\n", 8)) {
+        free(body);
+        return refuse("root-header", path, 1, 0);
+    }
+    const char *p = body + 8, *end = body + n;
+    int line = 1, bad = 0;
+    while (p < end) {
+        line++;
+        const char *b = p;
+        while (p < end && *p != '\n') p++;
+        if (p == end) { bad = 1; break; }
+        const char *e = p++;
+        if (b == e || *b == '#') continue;
+        if (e - b < 5 || b[0] != 'R' || b[1] != '\t' || root_count == MAX_ROOTS) { bad = 1; break; }
+        b += 2;
+        const char *d = b;
+        while (d < e && *d != '\t') d++;
+        if (d == e || d - b >= NAME_CAP || e - d > PATH_CAP || !good_name(b, d) || !good_dir(d + 1, e)) { bad = 1; break; }
+        FloorRoot *r = &roots[root_count];
+        copy_span(r->prefix, b, d);
+        copy_span(r->dir, d + 1, e);
+        for (int i = 0; i < root_count; i++) {
+            if (!strcmp(roots[i].prefix, r->prefix)) { bad = 1; break; }
+        }
+        if (bad) break;
+        root_count++;
+    }
+    free(body);
+    return bad || !root_count ? refuse("root-row", path, line, 0) : 0;
+}
+
+static int fields(char *p, char **out, int n) {
+    for (int i = 0; i < n; i++) {
+        char *tab = strchr(p, '\t');
+        if (!*p || tab == p || ((i + 1 < n) != (tab != 0))) return 0;
+        out[i] = p;
+        if (tab) { *tab = 0; p = tab + 1; }
+    }
+    return 1;
+}
+
+static int hex_text(const char *s, size_t min, size_t max) {
+    size_t n = strlen(s);
+    if (n < min || n > max) return 0;
+    for (; *s; s++) if (!(*s >= '0' && *s <= '9') && !(*s >= 'a' && *s <= 'f')) return 0;
+    return 1;
+}
+
+static long version_value(const char *s) {
+    long value = 0;
+    for (int field = 0; field < 3; field++) {
+        if (*s < '0' || *s > '9' || (*s == '0' && s[1] >= '0' && s[1] <= '9')) return -1;
+        int n = 0;
+        while (*s >= '0' && *s <= '9') {
+            n = n * 10 + *s++ - '0';
+            if (n > 9999) return -1;
+        }
+        value = value * 10000 + n;
+        if (field < 2 && *s++ != '.') return -1;
+    }
+    return *s ? -1 : value;
+}
+
+static int load_floor(char *floor) {
+    const char *path = "compat.tsv";
+    const char *header = "version\tsha256\n";
+    char *body, *v[2];
+    size_t n;
+    if (read_source(path, &body, &n)) return 1;
+    size_t h = strlen(header);
+    int bad = n <= h || strlen(body) != n || memcmp(body, header, h) || body[n - 1] != '\n';
+    if (!bad) {
+        body[n - 1] = 0;
+        bad = strchr(body + h, '\n') != 0 || !fields(body + h, v, 2);
+    }
+    const char *env_version = sy_env("CXPKGS_FLOOR_VERSION");
+    if (!bad) {
+        floor_version = version_value(v[0]);
+        bad = floor_version < 0 || !hex_text(v[1], 64, 64) || (env_version && strcmp(env_version, v[0]));
+    }
+    if (bad) { free(body); return refuse("floor-policy", path, 0, 0); }
+    char *args[] = {"sh", "-c", "exec sha256sum < \"$1\"", "check-std-floor", floor, 0};
+    char *sum = 0;
+    size_t len = 0;
+    int rc = cx_runv_timeout(args, 5, &sum, &len);
+    bad = rc || !sum || len != 68 || memcmp(sum, v[1], 64) || memcmp(sum + 64, "  -\n", 4);
+    if (!bad) printf("STD_FLOOR floor version=%s sha256=%s\n", v[0], v[1]);
+    if (sum) free(sum);
+    free(body);
+    return bad ? refuse("floor-digest", floor, 0, rc) : 0;
+}
+
+static int load_breaks(void) {
+    const char *path = "compat-known-breaks.tsv";
+    const char *header = "target\tconsumer\treason\tintroduced\texpiry\towner\n";
+    size_t n, h = strlen(header);
+    if (read_source(path, &break_table, &n)) return 1;
+    if (n < h || strlen(break_table) != n || memcmp(break_table, header, h)) return refuse("break-header", path, 1, 0);
+    char *p = break_table + h;
+    int line = 1;
+    while (*p) {
+        line++;
+        char *end = strchr(p, '\n'), *v[6];
+        if (!end || break_count == MAX_BREAKS) return refuse("break-row", path, line, 0);
+        *end = 0;
+        if (!fields(p, v, 6) || (strcmp(v[0], "lnx/x86_64") && strcmp(v[0], "win/x86_64")) ||
+            !good_name(v[1], v[1] + strlen(v[1])) || !hex_text(v[3], 7, 40) || version_value(v[4]) < 0)
+            return refuse("break-row", path, line, 0);
+        for (int i = 0; i < break_count; i++) {
+            FloorBreak *b = &breaks[i];
+            if (!strcmp(b->target, v[0]) && !strcmp(b->consumer, v[1]) && !strcmp(b->reason, v[2]))
+                return refuse("break-duplicate", path, line, 0);
+        }
+        FloorBreak *b = &breaks[break_count++];
+        b->target = v[0]; b->consumer = v[1]; b->reason = v[2]; b->introduced = v[3]; b->expiry = v[4];
+        b->owner = v[5];
+        b->expiry_value = version_value(v[4]);
+        p = end + 1;
+    }
+    return 0;
+}
+
+static int match_reason(const char *reason, const char *line, const char *diag, const char *end) {
+    size_t n = strlen(reason);
+    if (strstr(reason, ": error: ")) {
+        size_t len = end - line;
+        return len >= n && (len == n || line[len - n - 1] == '/') && !memcmp(end - n, reason, n);
+    }
+    return (size_t)(end - diag) == n && !memcmp(diag, reason, n);
+}
+
+static FloorBreak *known_break(const char *target, const char *consumer, const char *log, size_t n) {
+    if (!log || !n || n >= (1UL << 20) || log[n - 1] != '\n' || strlen(log) != n) return 0;
+    const char *p = log, *end = log + n;
+    FloorBreak *seen = 0;
+    int errors = 0;
+    while (p < end) {
+        const char *e = strchr(p, '\n');
+        const char *m = strstr(p, "error: ");
+        if (m && m < e) {
+            if (m != p && (m - p < 2 || m[-1] != ' ' || m[-2] != ':')) return 0;
+            m += 7;
+            FloorBreak *match = 0;
+            for (int i = 0; i < break_count; i++) {
+                FloorBreak *b = &breaks[i];
+                if (floor_version < b->expiry_value && !strcmp(target, b->target) &&
+                    !strcmp(consumer, b->consumer) && match_reason(b->reason, p, m, e)) {
+                    match = b;
+                    break;
+                }
+            }
+            if (!match || (seen && seen != match)) return 0;
+            seen = match;
+            errors++;
+        } else if (p != e && *p != ' ' && *p != '\t') {
+            const char *warning = strstr(p, "warning: ");
+            if (!warning || warning >= e) {
+                /* 原样核对前端的汇总，不能用该尾行接纳未枚举的错误。 */
+                char summary[48];
+                if (!errors || e + 1 != end ||
+                    cx_fmt(summary, sizeof summary, "%d error%s generated.", errors, errors == 1 ? "" : "s") ||
+                    (size_t)(e - p) != strlen(summary) || memcmp(p, summary, e - p)) return 0;
+            }
+        }
+        p = e + 1;
+    }
+    return seen;
+}
+
+/* 跳过词法空白；块注释可以跨行，字面量内的注释标记不起作用。 */
+static const char *gap(const char *p, const char *e, int *block) {
+    while (p < e) {
+        if (*block) {
+            if (e - p >= 2 && p[0] == '*' && p[1] == '/') { *block = 0; p += 2; }
+            else p++;
+        } else if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\f' || *p == '\v') p++;
+        else if (e - p >= 2 && p[0] == '/' && p[1] == '*') { *block = 1; p += 2; }
+        else if (e - p >= 2 && p[0] == '/' && p[1] == '/') return e;
+        else break;
+    }
+    return p;
+}
+
+static const char *word(const char *p, const char *e, const char *want) {
+    size_t n = strlen(want);
+    if (e - p < (long)n || memcmp(p, want, n) || (e - p > (long)n && name_byte(p[n]))) return 0;
+    return p + n;
+}
+
+static int pragma_use(const char *p, const char *e, int block, char *name) {
+    p = gap(p, e, &block);
+    if (p == e || *p != '#') return 0;
+    p = word(gap(p + 1, e, &block), e, "pragma");
+    if (!p) return 0;
+    p = gap(p, e, &block);
+    const char *q = word(p, e, "cx");
+    if (!q) q = word(p, e, "unisa");
+    if (!q) return 0;
+    p = word(gap(q, e, &block), e, "use");
+    if (!p) return 0;
+    p = gap(p, e, &block);
+    q = p;
+    while (q < e && name_byte(*q)) q++;
+    if (q - p >= NAME_CAP || !good_name(p, q)) return -1;
+    copy_span(name, p, q);
+    return 1;
+}
+
+static int block_at_end(const char *p, const char *e, int block) {
+    while ((p = gap(p, e, &block)) < e) {
+        int quote = *p++;
+        if (quote != '"' && quote != '\'') continue;
+        while (p < e) {
+            int c = *p++;
+            if (c == quote) break;
+            if (c == '\\' && p < e) p++;
+        }
+    }
+    return block;
+}
+
+static int module_tail(char *dst, const char *base, size_t n, const char *tail) {
+    if (n + strlen(tail) + 4 > PATH_CAP) return -1;
+    memcpy(dst, base, n);
+    while (*tail) { dst[n++] = *tail == '.' ? '/' : *tail; tail++; }
+    memcpy(dst + n, ".cx", 4);
+    return 0;
+}
+
+static int record_use(const char *source, int line, const char *name) {
+    if (!strcmp(name, "std") || !strcmp(name, "std.cx")) return 0;
+    char candidate[PATH_CAP];
+    size_t parent = (size_t)(strrchr(source, '/') - source + 1);
+    if (module_tail(candidate, source, parent, name)) return refuse("local-path", source, line, 0);
+    sy_stat_t st;
+    int rc = sy_stat(candidate, &st);
+    if (rc != -ENOENT) {
+        if (!rc && st.kind == 'f') return 0;
+        return refuse("local-module", candidate, line, rc);
+    }
+    FloorRoot *root = 0;
+    size_t len = strlen(name), best = 0;
+    for (int i = 0; i < root_count; i++) {
+        size_t n = strlen(roots[i].prefix);
+        if (n > best && n <= len && (n == len || name[n] == '.') && !memcmp(name, roots[i].prefix, n)) {
+            root = &roots[i];
+            best = n;
+        }
+    }
+    if (!root) {
+        fprintf(stderr, "STD_FLOOR missing-root module=%s\n", name);
+        return refuse("unmapped-use", source, line, 0);
+    }
+    if (module_tail(candidate, root->dir, strlen(root->dir), name + best)) return refuse("mapped-path", source, line, 0);
+    rc = sy_stat(candidate, &st);
+    if (rc || st.kind != 'f') {
+        fprintf(stderr, "STD_FLOOR missing-module root=%s module=%s mapped=%s\n", root->prefix, name, candidate);
+        return refuse("mapped-module", source, line, rc);
+    }
+    /* sys.fs 是固定回归合同；其它见证按模块名、源路径、行号稳定择一。 */
+    int old_fs = !strcmp(root->module, "sys.fs"), new_fs = !strcmp(name, "sys.fs");
+    int order = strcmp(name, root->module);
+    if (!root->module[0] || new_fs > old_fs || (new_fs == old_fs && (order < 0 ||
+        (!order && strcmp(source, root->source) < 0)))) {
+        copy_span(root->module, name, name + len);
+        copy_span(root->source, source, source + strlen(source));
+        root->line = line;
+    }
+    return 0;
+}
+
+static int scan_file(const char *path) {
+    char *body;
+    size_t n;
+    if (read_source(path, &body, &n)) return 1;
+    const char *p = body, *end = body + n;
+    int line = 0, block = 0, rc = 0;
+    while (p < end) {
+        const char *b = p;
+        while (p < end && *p != '\n') p++;
+        char name[NAME_CAP];
+        line++;
+        int use = pragma_use(b, p, block, name);
+        if (use < 0) { rc = refuse("use-name", path, line, 0); break; }
+        if (use && record_use(path, line, name)) { rc = 1; break; }
+        block = block_at_end(b, p, block);
+        if (p < end) p++;
+    }
+    free(body);
+    return rc;
+}
+
+static int scan_tree(const char *path, int depth) {
+    long now = sy_now_ms();
+    if (now < 0 || now >= deadline) return refuse("discovery-deadline", path, 0, 124);
+    if (depth >= 64) return refuse("directory-depth", path, 0, 0);
+    if (!depth) {
+        sy_stat_t st;
+        int rc = sy_lstat(path, &st);
+        if (rc || st.kind != 'd') return refuse("source-tree-kind", path, 0, rc);
+    }
+    sy_dir_t d;
+    int next = sy_dir_open(&d, path);
+    if (next) return refuse("directory-open", path, 0, next);
+    int rc = 0;
+    while (!rc && (next = sy_dir_next(&d)) == 1) {
+        if (!strcmp(d.name, ".") || !strcmp(d.name, "..") || !strcmp(d.name, ".git")) continue;
+        char p[PATH_CAP];
+        if (cx_fmt(p, sizeof p, "%s/%s", path, d.name)) { rc = refuse("source-path", path, 0, 0); break; }
+        sy_stat_t st;
+        int si = sy_lstat(p, &st);
+        size_t n = strlen(d.name);
+        if (si) rc = refuse("source-stat", p, 0, si);
+        else if (!strcmp(d.name, "cxroot.tsv")) rc = refuse("nested-cxroot", p, 0, 0);
+        else if (st.kind == 'd') rc = scan_tree(p, depth + 1);
+        else if (n > 3 && !strcmp(d.name + n - 3, ".cx")) {
+            rc = st.kind == 'f' ? scan_file(p) : refuse("source-kind", p, 0, 0);
+        }
+    }
+    int close_rc = sy_dir_close(&d);
+    if (!rc && next < 0) rc = refuse("directory-read", path, 0, next);
+    if (!rc && close_rc) rc = refuse("directory-close", path, 0, close_rc);
+    return rc;
+}
+
+static int write_roots(const char *path) {
+    int fd = sy_open_new(path, 0600);
+    if (fd < 0) return fd;
+    int rc = sy_write_all(fd, "CXROOT1\n", 8);
+    for (int i = 0; !rc && i < root_count; i++) {
+        char row[PATH_CAP + NAME_CAP + 32];
+        if (cx_fmt(row, sizeof row, "R\t%s\tcheckout-tree/%s\n", roots[i].prefix, roots[i].dir)) rc = -1;
+        else rc = sy_write_all(fd, row, strlen(row));
+    }
+    int close_rc = sy_close(fd);
+    return rc ? rc : close_rc;
+}
+
+static unsigned long le32(const unsigned char *b) {
+    return (unsigned long)b[0] | ((unsigned long)b[1] << 8) | ((unsigned long)b[2] << 16) | ((unsigned long)b[3] << 24);
+}
+
+static int is_image(const char *path, int win) {
+    sy_stat_t st;
+    if (sy_lstat(path, &st) || st.kind != 'f' || st.size < 64) return 0;
+    int fd = sy_open_read(path);
+    if (fd < 0) return 0;
+    unsigned char h[64];
+    int ok = 0;
+    if (!sy_read_full(fd, h, sizeof h)) {
+        if (!win) {
+            ok = le32(h) == 0x464c457fUL && h[4] == 2 && h[5] == 1 && h[18] == 62 && h[19] == 0;
+        } else if (h[0] == 'M' && h[1] == 'Z') {
+            unsigned long off = le32(h + 60);
+            if (off >= 64 && off <= (unsigned long)(st.size - 26) && sy_lseek(fd, (long)off, 0) == (long)off &&
+                !sy_read_full(fd, h, 26)) {
+                ok = le32(h) == 0x4550UL && h[4] == 0x64 && h[5] == 0x86 && h[24] == 0x0b && h[25] == 2;
+            }
+        }
+    }
+    if (sy_close(fd)) return 0;
+    return ok;
+}
+
+static int compile_root(FloorRoot *r, char *floor, char *target, char *src, char *out, int win, int *known) {
+    char body[NAME_CAP + 96];
+    if (cx_fmt(body, sizeof body, "#pragma cx use %s\nint main(void) { return 0; }\n", r->module) ||
+        cx_write(src, body, strlen(body))) return refuse("probe-write", r->source, r->line, 0);
+    long now = sy_now_ms();
+    int secs = now < 0 ? 0 : (int)((deadline - now) / 1000);
+    if (secs <= 0) return refuse("shard-deadline", r->source, r->line, 124);
+    if (secs > CHILD_SECS) secs = CHILD_SECS;
+    printf("STD_FLOOR build target=%s root=%s module=%s\n", target, r->prefix, r->module);
+    fflush(stdout);
+    char *args[] = {"sh", "-c", "exec sh \"$@\" 2>&1", "check-std-floor", floor, "-b", target, src, "-o", out, 0};
+    char *log = 0;
+    size_t len = 0;
+    int rc = cx_runv_timeout(args, secs, &log, &len);
+    now = sy_now_ms();
+    const char *reason = rc ? "compiler" : "ok";
+    if (now < 0 || now >= deadline) { rc = 124; reason = "shard-deadline"; }
+    if (!rc && !is_image(out, win)) { rc = 1; reason = "invalid-image"; }
+    int remove_rc = sy_unlink(out);
+    if (remove_rc && remove_rc != -ENOENT && !rc) { rc = remove_rc; reason = "image-cleanup"; }
+    FloorBreak *hit = rc == 1 && remove_rc == -ENOENT && !strcmp(reason, "compiler") ?
+        known_break(target, r->prefix, log, len) : 0;
+    if (log) { if (len) fwrite(log, 1, len, stderr); free(log); }
+    if (hit) {
+        (*known)++;
+        printf("STD_FLOOR KNOWN_BREAK target=%s consumer=%s module=%s introduced=%s expiry=%s owner=%s reason=%s\n",
+               target, r->prefix, r->module, hit->introduced, hit->expiry, hit->owner, hit->reason);
+        return 0;
+    }
+    printf("STD_FLOOR result target=%s root=%s module=%s rc=%d reason=%s\n", target, r->prefix, r->module, rc, reason);
+    return rc != 0;
+}
+
+static int shard_number(const char *s) {
+    int n = 0;
+    if (!*s) return -1;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9' || n > MAX_ROOTS / 10) return -1;
+        n = n * 10 + *s - '0';
+    }
+    return n <= MAX_ROOTS ? n : -1;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 && argc != 5) {
+        fprintf(stderr, "usage: check-std-floor ABS_FLOOR_APE TARGET [SHARD_INDEX SHARD_COUNT]\n");
+        return 2;
+    }
+    int win = !strcmp(argv[2], "win/x86_64");
+    if (!win && strcmp(argv[2], "lnx/x86_64")) return refuse("target", argv[2], 0, 0);
+    int shard = argc == 5 ? shard_number(argv[3]) : 0;
+    int count = argc == 5 ? shard_number(argv[4]) : 1;
+    if (shard < 0 || count < 1 || shard >= count) return refuse("shard", argv[2], 0, 0);
+    sy_stat_t st;
+    if (argv[1][0] != '/') return refuse("absolute-floor", argv[1], 0, 0);
+    int rc = sy_stat(argv[1], &st);
+    if (rc || st.kind != 'f' || st.size <= 0) return refuse("floor-file", argv[1], 0, rc);
+    long now = sy_now_ms();
+    if (now < 0) return refuse("clock", argv[2], 0, 0);
+    deadline = now + SHARD_MS;
+    if (load_roots() || scan_tree("ports", 0) || scan_tree("pkgs", 0)) return 1;
+    int consumed = 0, have_fs = 0;
+    for (int i = 0; i < root_count; i++) {
+        if (roots[i].module[0]) consumed++;
+        if (!strcmp(roots[i].module, "sys.fs")) have_fs = 1;
+    }
+    if (!have_fs) return refuse("missing-sys.fs-evidence", "ports/pkgs", 0, 0);
+    if (count > consumed) return refuse("empty-shard", argv[2], 0, 0);
+    if (load_floor(argv[1]) || load_breaks()) { if (break_table) free(break_table); return 1; }
+    printf("STD_FLOOR plan target=%s shard=%d/%d consumed=%d declared=%d\n", argv[2], shard, count, consumed, root_count);
+    for (int i = 0, rank = 0; i < root_count; i++) {
+        FloorRoot *r = &roots[i];
+        if (!r->module[0]) printf("STD_FLOOR unused root=%s\n", r->prefix);
+        else printf("STD_FLOOR cover root=%s module=%s source=%s:%d owner=%d\n", r->prefix, r->module, r->source, r->line, rank++ % count);
+    }
+    fflush(stdout);
+    char cwd[PATH_CAP], tmp[PATH_CAP], link[PATH_CAP], map[PATH_CAP], src[PATH_CAP], out[PATH_CAP];
+    rc = sy_cwd(cwd, sizeof cwd);
+    if (rc) return refuse("cwd", ".", 0, rc);
+    rc = sy_mkdtemp(sy_tmpdir(), "cx-std-floor-", tmp, sizeof tmp);
+    if (rc) return refuse("tmpdir", sy_tmpdir(), 0, rc);
+    if (cx_fmt(link, sizeof link, "%s/checkout-tree", tmp) || cx_fmt(map, sizeof map, "%s/cxroot.tsv", tmp) ||
+        cx_fmt(src, sizeof src, "%s/probe.cx", tmp) || cx_fmt(out, sizeof out, "%s/image", tmp)) {
+        sy_rmdir(tmp);
+        return refuse("temp-path", tmp, 0, 0);
+    }
+    int total = 0, failed = 0, known = 0;
+    rc = sy_symlink(cwd, link);
+    if (!rc) rc = write_roots(map);
+    if (rc) failed = refuse("probe-layout", tmp, 0, rc);
+    else {
+        for (int i = 0, rank = 0; i < root_count; i++) {
+            FloorRoot *r = &roots[i];
+            if (!r->module[0] || rank++ % count != shard) continue;
+            total++;
+            failed += compile_root(r, argv[1], argv[2], src, out, win, &known);
+        }
+    }
+    sy_unlink(out);
+    sy_unlink(src);
+    sy_unlink(map);
+    sy_unlink(link);
+    if (sy_rmdir(tmp)) failed += refuse("temp-cleanup", tmp, 0, 0);
+    free(break_table);
+    printf("STD_FLOOR summary target=%s shard=%d/%d total=%d failed=%d known=%d\n",
+           argv[2], shard, count, total, failed, known);
+    return failed || !total ? 1 : 0;
+}
