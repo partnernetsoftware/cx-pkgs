@@ -76,7 +76,13 @@ unresolvable base or index keeps the raw expression.  When a `struct s_aN` is
 recovered, a `/* struct s_aN *p_aN; */` local comment is printed too.  `call`
 to a known symbol prints the callee's inferred parameter count (its `sigs`
 arity), filling an argument the caller did not set with `?`; unknown/indirect
-targets keep the caller-side heuristic.
+targets keep the caller-side heuristic.  A `jmp [index*scale + table]` indirect
+jump preceded by `cmp index,N; ja default` with a readable absolute jump table
+(8- or 4-byte entries) is recovered as `switch (index) { case ...: }` with a
+`default` arm; a shared case body groups its labels, and a case body that falls
+into the next case (once block boundaries are known) prints `/* fallthrough */`.
+An unreadable table or a shape that is not a clean switch keeps the
+`control flow not recovered` fallback.
 
 `sigs` infers each function's minimal SysV signature: the argument count is the
 highest argument register read before it is written, and the return type is
@@ -113,7 +119,7 @@ cases cover an `fs:[0x28]` segment/SIB-absolute instruction, a plain SIB-absolut
 load, a leading `endbr64`, a backward `jcc` loop, a call/ret block, and an
 indirect jump.  The alternate drivers `gcc_cx.com` and `clang_cx.com` (with
 `CX_ROOT` pointing at a cx checkout) build the same files and reach
-`CHECK_ZWORD passed=69 failed=0`.  Array cases cover a byte load, a scaled
+`CHECK_ZWORD passed=75 failed=0`.  Array cases cover a byte load, a scaled
 4-byte store, and a non-resolvable-index fallback; typed calls cover a
 two-argument callee and an indirect target; struct recovery also checks the
 typed local comment and the no-shared-layout path.  Signature cases cover a leaf, a three-argument
@@ -123,7 +129,9 @@ function, a stack local, a two-argument call with return, an unknown-byte
 comment, a leading `endbr64` skip, `if` without else, `if/else` with a join,
 both branches returning, a nested `if`, a `do`/`while` loop, a multi-block
 `while`, the diamond path-merge, a precedence fixture, a width-truncation
-fixture, a multi-latch bailout, and the irreducible fallback comment.  The call
+fixture, a multi-latch bailout, and the irreducible fallback comment.  Switch cases cover a 4-case table with default, a
+shared-target table, 4-byte entries, a remapped table, an unreadable-table
+fallback, and a merged-fallthrough table.  The call
 graph is checked on a three-node fixture (dedup, self-recursion, skipped
 indirect call) and a simple fixture; struct hints cover an `lea`+field load, a
 field store, a direct field load, and an untracked-base fallback.
