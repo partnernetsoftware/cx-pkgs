@@ -1,4 +1,5 @@
 #pragma cx use mem.bytes
+#pragma cx use sys.env
 #pragma cx use mem.heap
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -27,6 +28,7 @@ static unsigned char payload[PAYLOAD_MAX];
 
 typedef struct { int kind; int64_t i; double r; const unsigned char *p; int64_t n; } Val;
 typedef struct { char name[SQL_NAME_MAX]; int64_t root; char sql[4096]; int has_sql; } Table;
+typedef struct { char name[SQL_NAME_MAX]; char tbl[SQL_NAME_MAX]; int64_t root; char sql[4096]; int has_sql; } Index;
 
 static unsigned char *db;
 static int64_t dbn;
@@ -35,6 +37,8 @@ static int reserved;
 static int64_t npages;
 static Table tables[TABLES_MAX];
 static int ntables;
+static Index indexes[TABLES_MAX];
+static int nindexes;
 static int64_t rows_seen;
 
 static int fail(const char *msg) {
@@ -130,7 +134,49 @@ static int parse_record(const unsigned char *pay, int64_t plen, Val *vals, int *
     return 0;
 }
 
-typedef int (*row_fn)(void *ctx, const Val *vals, int ncols);
+typedef int (*row_fn)(void *ctx, const Val *vals, int ncols, int64_t rowid);
+
+static int64_t ov_seen[OVERFLOW_VISIT_MAX];
+
+/* Reassemble a PLEN-byte payload whose local bytes start at page offset AT.
+ * Returns the page pointer or the shared PAYLOAD buffer; *RC is 0, -1 (bad) or
+ * -4 (overflow cycle or chain too long). */
+static const unsigned char *assemble(const unsigned char *b, int64_t at,
+                                     int64_t plen, int is_index, int *rc) {
+    int usable = page_usable();
+    int64_t x = is_index ? (((int64_t)(usable - 12) * 64) / 255 - 23) : (usable - 35);
+    int64_t local = plen;
+    if (local > x) {
+        int64_t m = ((int64_t)(usable - 12) * 32) / 255 - 23;
+        int64_t k = m + ((plen - m) % (usable - 4));
+        local = (k <= x) ? k : m;
+    }
+    if (plen > PAYLOAD_MAX) { *rc = -1; return 0; }
+    if (local >= plen) {
+        if (at + plen > pgsz) { *rc = -1; return 0; }
+        *rc = 0;
+        return b + at;
+    }
+    if (at + local + 4 > pgsz) { *rc = -1; return 0; }
+    for (int64_t k = 0; k < local; k++) payload[k] = b[at + k];
+    int64_t next = (int64_t)be32(b + at + local);
+    int64_t left = plen - local, dst = local, visits = 0;
+    while (left > 0) {
+        if (next <= 0 || next > npages) { *rc = -1; return 0; }
+        if (visits >= OVERFLOW_VISIT_MAX) { *rc = -4; return 0; }
+        for (int64_t k = 0; k < visits; k++) if (ov_seen[k] == next) { *rc = -4; return 0; }
+        ov_seen[visits++] = next;
+        const unsigned char *ob = page_base(next);
+        if (!ob) { *rc = -1; return 0; }
+        int64_t take = left < (int64_t)usable - 4 ? left : (int64_t)usable - 4;
+        for (int64_t k = 0; k < take; k++) payload[dst + k] = ob[4 + k];
+        dst += take;
+        left -= take;
+        next = (int64_t)be32(ob);
+    }
+    *rc = 0;
+    return payload;
+}
 
 static int walk_page(int64_t pno, int depth, row_fn fn, void *ctx) {
     if (depth > 64) return -1;
@@ -142,15 +188,18 @@ static int walk_page(int64_t pno, int depth, row_fn fn, void *ctx) {
     int ncell = be16(b + hdr + 3);
     if (hdr + 8 + 2 * (int64_t)ncell > pgsz) return -1;
     if (type == 0x05) {
+        /* Table interior: 12-byte header, right-most child at hdr+8,
+         * cell pointer array from hdr+12; each cell is child(4)+varint key. */
+        if (hdr + 12 + 2 * (int64_t)ncell > pgsz) return -1;
         for (int i = 0; i < ncell; i++) {
-            int64_t off = be16(b + hdr + 8 + 2 * i);
+            int64_t off = be16(b + hdr + 12 + 2 * i);
             if (off + 4 > pgsz) return -1;
             if (walk_page((int64_t)be32(b + off), depth + 1, fn, ctx)) return -1;
         }
+        if (walk_page((int64_t)be32(b + hdr + 8), depth + 1, fn, ctx)) return -1;
         return 0;
     }
     if (type != 0x0d) return -2;
-    int usable = page_usable();
     for (int i = 0; i < ncell; i++) {
         int64_t off = be16(b + hdr + 8 + 2 * i);
         if (off >= pgsz) return -1;
@@ -162,41 +211,61 @@ static int walk_page(int64_t pno, int depth, row_fn fn, void *ctx) {
         int l2 = varint(b + at, pgsz - at, &rowid);
         if (l2 < 0) return -1;
         at += l2;
-        int64_t local = (int64_t)plen;
-        if (local > usable - 35) {
-            int64_t m = ((int64_t)(usable - 12) * 32) / 255 - 23;
-            int64_t k = m + (((int64_t)plen - m) % (usable - 4));
-            local = (k <= usable - 35) ? k : m;
-        }
-        if ((int64_t)plen > PAYLOAD_MAX) return -1;
-        const unsigned char *pay = b + at;
-        if (local < (int64_t)plen) {
-            if (at + local + 4 > pgsz) return -1;
-            for (int64_t k = 0; k < local; k++) payload[k] = b[at + k];
-            int64_t next = (int64_t)be32(b + at + local);
-            int64_t left = (int64_t)plen - local, dst = local, visits = 0;
-            static int64_t ov_seen[OVERFLOW_VISIT_MAX];
-            while (left > 0) {
-                if (next <= 0 || next > npages) return -1;
-                if (visits >= OVERFLOW_VISIT_MAX) return -4;
-                for (int64_t k = 0; k < visits; k++) if (ov_seen[k] == next) return -4;
-                ov_seen[visits++] = next;
-                const unsigned char *ob = page_base(next);
-                if (!ob) return -1;
-                int64_t take = left < (int64_t)usable - 4 ? left : (int64_t)usable - 4;
-                for (int64_t k = 0; k < take; k++) payload[dst + k] = ob[4 + k];
-                dst += take;
-                left -= take;
-                next = (int64_t)be32(ob);
-            }
-            pay = payload;
-        } else {
-            if ((int64_t)plen > (int64_t)pgsz || at + (int64_t)plen > pgsz) return -1;
-        }
+        int rc = 0;
+        const unsigned char *pay = assemble(b, at, (int64_t)plen, 0, &rc);
+        if (!pay) return rc;
         Val vals[COLS_MAX];
         int nc = 0;
         if (parse_record(pay, (int64_t)plen, vals, &nc)) return -1;
-        if (fn && fn(ctx, vals, nc)) return -1;
+        if (fn && fn(ctx, vals, nc, (int64_t)rowid)) return -1;
+    }
+    return 0;
+}
+
+/* Index B-tree: interior 0x02 (child, then key) and leaf 0x0A (key).  The last
+ * record field is the rowid; callbacks read it from VALS. */
+static int walk_index(int64_t pno, int depth, row_fn fn, void *ctx) {
+    if (depth > 64) return -1;
+    const unsigned char *b = page_base(pno);
+    if (!b) return -1;
+    int64_t hdr = 0;
+    if (hdr + 8 > pgsz) return -1;
+    int type = b[hdr];
+    int ncell = be16(b + hdr + 3);
+    if (hdr + 8 + 2 * (int64_t)ncell > pgsz) return -1;
+    if (type == 0x02) {
+        for (int i = 0; i < ncell; i++) {
+            int64_t off = be16(b + hdr + 8 + 2 * i);
+            if (off + 4 > pgsz) return -1;
+            int64_t child = (int64_t)be32(b + off);
+            unsigned long long plen = 0;
+            int l1 = varint(b + off + 4, pgsz - off - 4, &plen);
+            if (l1 < 0) return -1;
+            if (walk_index(child, depth + 1, fn, ctx)) return -1;
+            int rc = 0;
+            const unsigned char *pay = assemble(b, off + 4 + l1, (int64_t)plen, 1, &rc);
+            if (!pay) return rc;
+            Val vals[COLS_MAX];
+            int nc = 0;
+            if (parse_record(pay, (int64_t)plen, vals, &nc)) return -1;
+            if (fn && fn(ctx, vals, nc, 0)) return -1;
+        }
+        return 0;
+    }
+    if (type != 0x0a) return -2;
+    for (int i = 0; i < ncell; i++) {
+        int64_t off = be16(b + hdr + 8 + 2 * i);
+        if (off >= pgsz) return -1;
+        unsigned long long plen = 0;
+        int l1 = varint(b + off, pgsz - off, &plen);
+        if (l1 < 0) return -1;
+        int rc = 0;
+        const unsigned char *pay = assemble(b, off + l1, (int64_t)plen, 1, &rc);
+        if (!pay) return rc;
+        Val vals[COLS_MAX];
+        int nc = 0;
+        if (parse_record(pay, (int64_t)plen, vals, &nc)) return -1;
+        if (fn && fn(ctx, vals, nc, 0)) return -1;
     }
     return 0;
 }
@@ -207,19 +276,33 @@ static void copy_name(char *dst, const char *src, long len) {
     dst[i] = 0;
 }
 
-static int collect_schema(void *ctx, const Val *v, int nc) {
-    (void)ctx;
+static int collect_schema(void *ctx, const Val *v, int nc, int64_t rowid) {
+    (void)ctx; (void)rowid;
     if (nc < 5) return 0;
     if (v[0].kind != 3 || v[1].kind != 3) return 0;
-    if (!tx_same((const char *)v[0].p, (long)v[0].n, "table", 5) &&
-        !tx_same((const char *)v[0].p, (long)v[0].n, "view", 4)) return 0;
-    if (ntables >= TABLES_MAX) return -1;
-    Table *t = &tables[ntables];
-    copy_name(t->name, (const char *)v[1].p, (long)v[1].n);
-    t->root = (v[3].kind == 1) ? v[3].i : 0;
-    t->has_sql = v[4].kind == 3;
-    if (t->has_sql) copy_name(t->sql, (const char *)v[4].p, (long)v[4].n);
-    ntables++;
+    int is_table = tx_same((const char *)v[0].p, (long)v[0].n, "table", 5);
+    int is_view = tx_same((const char *)v[0].p, (long)v[0].n, "view", 4);
+    int is_index = tx_same((const char *)v[0].p, (long)v[0].n, "index", 5);
+    if (is_table || is_view) {
+        if (ntables >= TABLES_MAX) return -1;
+        Table *t = &tables[ntables];
+        copy_name(t->name, (const char *)v[1].p, (long)v[1].n);
+        t->root = (v[3].kind == 1) ? v[3].i : 0;
+        t->has_sql = v[4].kind == 3;
+        if (t->has_sql) copy_name(t->sql, (const char *)v[4].p, (long)v[4].n);
+        ntables++;
+        return 0;
+    }
+    if (is_index) {
+        if (nindexes >= TABLES_MAX) return -1;
+        Index *x = &indexes[nindexes];
+        copy_name(x->name, (const char *)v[1].p, (long)v[1].n);
+        copy_name(x->tbl, (const char *)v[2].p, (long)v[2].n);
+        x->root = (v[3].kind == 1) ? v[3].i : 0;
+        x->has_sql = v[4].kind == 3;
+        if (x->has_sql) copy_name(x->sql, (const char *)v[4].p, (long)v[4].n);
+        nindexes++;
+    }
     return 0;
 }
 
@@ -248,6 +331,12 @@ static int load_schema(void) {
     if (rc == -3) return fail("sqlite_master exceeds 65536 rows");
     if (rc) return fail("malformed sqlite_master");
     sort_tables();
+    for (int i = 1; i < nindexes; i++) {
+        Index x = indexes[i];
+        int j = i - 1;
+        while (j >= 0 && name_lt(x.name, indexes[j].name)) { indexes[j + 1] = indexes[j]; j--; }
+        indexes[j + 1] = x;
+    }
     return 0;
 }
 
@@ -436,7 +525,115 @@ enum { OP_EQ = 1, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_ISNULL, OP_ISNOTNULL };
 
 typedef struct { const int *cols; int ncols; } Project;
 
-static int collect_row(void *ctx, const Val *v, int nc) {
+/* ---- read-side WAL replay ---- */
+#define WAL_HDR 32
+#define WAL_FRAME 24
+
+static unsigned wal_word(const unsigned char *p, int be) {
+    if (be) return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3];
+    return ((unsigned)p[3] << 24) | ((unsigned)p[2] << 16) | ((unsigned)p[1] << 8) | p[0];
+}
+
+static void wal_csum(const unsigned char *p, int n, int be, unsigned *s0, unsigned *s1) {
+    for (int i = 0; i + 8 <= n; i += 8) {
+        unsigned x0 = wal_word(p + i, be), x1 = wal_word(p + i + 4, be);
+        *s0 += x0 + *s1;
+        *s1 += x1 + *s0;
+    }
+}
+
+static unsigned be32u(const unsigned char *p) { return wal_word(p, 1); }
+
+/* Apply FILE-wal into the in-memory page view.  Returns 0, or 2 on refusals. */
+static int wal_apply(const char *path) {
+    char wp[1200];
+    if (cx_fmt(wp, sizeof wp, "%s-wal", path)) return 0;
+    unsigned char *w = 0;
+    int64_t wn = 0;
+    int rc = sy_read_file(wp, &w, &wn, FILE_MAX);
+    if (rc == -ENOENT) return 0;
+    if (rc == -EFBIG) return fail("WAL file exceeds 16 MiB");
+    if (rc) return fail("cannot read WAL file");
+    if (wn == 0) return 0;
+    if (wn < WAL_HDR) return fail("truncated WAL header");
+    unsigned magic = be32u(w);
+    int be;
+    if (magic == 0x377f0682u) be = 0;
+    else if (magic == 0x377f0683u) be = 1;
+    else return fail("bad WAL magic");
+    if (be32u(w + 4) != 3007000u) return fail("unsupported WAL version");
+    int wps = (int)be32u(w + 8);
+    if (wps < 512 || wps > 65536 || (wps & (wps - 1))) return fail("bad WAL page size");
+    if (wps != pgsz) return fail("WAL page size differs from database page size");
+    unsigned h1 = be32u(w + 16), h2 = be32u(w + 20);
+    unsigned c1 = be32u(w + 24), c2 = be32u(w + 28);
+    unsigned s0 = 0, s1 = 0;
+    wal_csum(w, 24, be, &s0, &s1);
+    if (s0 != c1 || s1 != c2) return fail("WAL header checksum mismatch");
+    int64_t off = WAL_HDR, last_commit_end = 0;
+    int64_t pages_after = npages;
+    unsigned r0 = c1, r1 = c2;
+    while (off + WAL_FRAME + wps <= wn) {
+        const unsigned char *f = w + off;
+        if (be32u(f + 8) != h1 || be32u(f + 12) != h2) break; /* salt mismatch: stop */
+        unsigned t0 = r0, t1 = r1;
+        unsigned char fh[8];
+        for (int k = 0; k < 8; k++) fh[k] = f[k];
+        wal_csum(fh, 8, be, &t0, &t1);
+        wal_csum(f + WAL_FRAME, wps, be, &t0, &t1);
+        if (t0 != be32u(f + 16) || t1 != be32u(f + 20)) {
+            mm_free(w);
+            return fail("WAL frame checksum mismatch");
+        }
+        r0 = t0; r1 = t1;
+        unsigned pno = be32u(f);
+        unsigned dbsize = be32u(f + 4);
+        if (pno < 1 || (int64_t)pno > 0x7fffffffu) { mm_free(w); return fail("bad WAL frame page number"); }
+        if (dbsize > 0 && (int64_t)dbsize > FILE_MAX / wps) { mm_free(w); return fail("WAL commit size exceeds limit"); }
+        (void)pages_after;
+        if (dbsize > 0) { last_commit_end = off + WAL_FRAME + wps; pages_after = (int64_t)dbsize; }
+        off += WAL_FRAME + wps;
+    }
+    if (last_commit_end == 0) { mm_free(w); return 0; }
+    if (pages_after < 1) { mm_free(w); return fail("WAL commit has no pages"); }
+    int64_t need = pages_after * (int64_t)wps;
+    if (need > FILE_MAX) { mm_free(w); return fail("WAL database exceeds 16 MiB"); }
+    unsigned char *nb = db;
+    if (need > dbn) {
+        nb = (unsigned char *)mm_alloc((size_t)need + 1);
+        if (!nb) { mm_free(w); return fail("out of memory for WAL replay"); }
+        for (int64_t k = 0; k < dbn; k++) nb[k] = db[k];
+        for (int64_t k = dbn; k < need; k++) nb[k] = 0;
+    }
+    off = WAL_HDR;
+    while (off < last_commit_end) {
+        const unsigned char *f = w + off;
+        unsigned pno = be32u(f);
+        if ((int64_t)pno <= pages_after) {
+            int64_t dst = ((int64_t)pno - 1) * wps;
+            for (int k = 0; k < wps; k++) nb[dst + k] = f[WAL_FRAME + k];
+        }
+        off += WAL_FRAME + wps;
+    }
+    db = nb;
+    dbn = need;
+    npages = pages_after;
+    mm_free(w);
+    return 0;
+}
+
+static int build_line(Buf *line, Project *pr, const Val *v, int nc) {
+    for (int i = 0; i < pr->ncols; i++) {
+        if (i && buf_put(line, "|", 1)) return -1;
+        int idx = pr->cols[i];
+        if (idx < 0 || idx >= nc) return -2;
+        if (buf_val(line, &v[idx])) return -1;
+    }
+    return 0;
+}
+
+static int collect_row(void *ctx, const Val *v, int nc, int64_t rowid) {
+    (void)rowid;
     Project *pr = (Project *)ctx;
     if (++rows_seen > ROWS_MAX) return -3;
     if (wcol >= 0) {
@@ -454,12 +651,7 @@ static int collect_row(void *ctx, const Val *v, int nc) {
     }
     Buf line;
     line.p = 0; line.n = 0; line.cap = 0; line.err = 0;
-    for (int i = 0; i < pr->ncols; i++) {
-        if (i && buf_put(&line, "|", 1)) return -1;
-        int idx = pr->cols[i];
-        if (idx < 0 || idx >= nc) return -2;
-        if (buf_val(&line, &v[idx])) return -1;
-    }
+    if (build_line(&line, pr, v, nc)) return -1;
     if (buf_put(&line, "\n", 1)) return -1;
     const Val *key = (ocol >= 0 && ocol < nc) ? &v[ocol] : 0;
     if (ocol >= 0 && ocol >= nc) return -2;
@@ -482,6 +674,131 @@ static int find_table(const char *name, long len) {
     for (int i = 0; i < ntables; i++)
         if (name_eq(name, len, tables[i].name)) return i;
     return -1;
+}
+
+/* First key column of an explicit single-column index.  Returns 0 or -1. */
+static int index_first_col(const Index *x, char *out) {
+    if (!x->has_sql) return -1;
+    const char *s = x->sql;
+    long n = tx_len(s, 4096);
+    long at = -1;
+    for (long i = 0; i < n; i++) if (s[i] == '(') { at = i; break; }
+    if (at < 0) return -1;
+    long b = at + 1;
+    while (b < n && (s[b] == ' ' || s[b] == '\t' || s[b] == '\n')) b++;
+    long e = b;
+    char q = (b < n) ? s[b] : 0;
+    if (q == '"' || q == '`' || q == '[') {
+        char close = (q == '[') ? ']' : q;
+        b++;
+        e = b;
+        while (e < n && s[e] != close) e++;
+        if (e >= n) return -1;
+    } else {
+        while (e < n && s[e] != ' ' && s[e] != '\t' && s[e] != ',' && s[e] != ')') e++;
+    }
+    if (e == b) return -1;
+    copy_name(out, s + b, e - b);
+    /* Reject multi-column indexes: a comma before the closing parenthesis. */
+    int depth = 1;
+    for (long i = at + 1; i < n; i++) {
+        if (s[i] == '(') depth++;
+        else if (s[i] == ')') { depth--; if (depth == 0) break; }
+        else if (s[i] == ',' && depth == 1) return -1;
+    }
+    return 0;
+}
+
+static int find_index_for(const Table *tab, const char *col) {
+    for (int i = 0; i < nindexes; i++) {
+        if (indexes[i].root <= 0) continue;
+        if (!name_eq(indexes[i].tbl, tx_len(indexes[i].tbl, SQL_NAME_MAX), tab->name)) continue;
+        char first[SQL_NAME_MAX];
+        if (index_first_col(&indexes[i], first)) continue;
+        if (name_eq(first, tx_len(first, SQL_NAME_MAX), col)) return i;
+    }
+    return -1;
+}
+
+static int64_t want_ids[ROWS_MAX];
+static int nwant;
+static int idx_eq_mode;
+
+static int idx_collect(void *ctx, const Val *v, int nc, int64_t rowid) {
+    (void)ctx; (void)rowid;
+    if (nc < 1) return -2;
+    if (nwant >= ROWS_MAX) return -3;
+    if (idx_eq_mode) {
+        if (v[0].kind == 0 || wlit.kind == 0) return 0;
+        if (val_lit_cmp(&v[0], &wlit) != 0) return 0;
+    }
+    int64_t rid = (nc >= 2 && v[nc - 1].kind == 1) ? v[nc - 1].i : 0;
+    want_ids[nwant++] = rid;
+    return 0;
+}
+
+static unsigned char *ord_line[ROWS_MAX];
+static long ord_len[ROWS_MAX];
+static char ord_got[ROWS_MAX];
+static Project ord_pr;
+
+static int table_by_rowid(void *ctx, const Val *v, int nc, int64_t rowid) {
+    (void)ctx;
+    for (int i = 0; i < nwant; i++) {
+        if (want_ids[i] != rowid) continue;
+        Buf line;
+        line.p = 0; line.n = 0; line.cap = 0; line.err = 0;
+        if (build_line(&line, &ord_pr, v, nc)) return -1;
+        if (buf_put(&line, "\n", 1)) return -1;
+        ord_line[i] = line.p;
+        ord_len[i] = line.n;
+        ord_got[i] = 1;
+        break;
+    }
+    return 0;
+}
+
+static int run_index_scan(const Table *tab, const Index *ix, const int *cols, int ncols, int eq) {
+    nwant = 0;
+    idx_eq_mode = eq;
+    int rc = walk_index(ix->root, 0, idx_collect, 0);
+    if (rc == -4) return fail("index overflow chain cycle or too long");
+    if (rc == -3) return fail("index exceeds 65536 entries");
+    if (rc == -2) return fail("malformed index record");
+    if (rc) return fail("corrupt index B-tree");
+    if (odesc) {
+        for (int i = 0; i < nwant / 2; i++) {
+            int64_t t = want_ids[i];
+            want_ids[i] = want_ids[nwant - 1 - i];
+            want_ids[nwant - 1 - i] = t;
+        }
+    }
+    for (int i = 0; i < nwant; i++) { ord_got[i] = 0; ord_line[i] = 0; ord_len[i] = 0; }
+    ord_pr.cols = cols; ord_pr.ncols = ncols;
+    rc = walk_page(tab->root, 0, table_by_rowid, 0);
+    if (rc == -4) return fail("overflow chain cycle or too long");
+    if (rc == -2) return fail("malformed record in table");
+    if (rc) return fail("corrupt table B-tree");
+    long start = offset_n > nwant ? nwant : offset_n;
+    long end = nwant;
+    if (limit_n >= 0 && start + limit_n < end) end = start + limit_n;
+    for (long i = start; i < end; i++) {
+        if (!ord_got[i]) return fail("index rowid missing from table");
+        if (ord_len[i] > 0 && sy_write_all(1, ord_line[i], ord_len[i]) < 0) return fail("cannot write output");
+    }
+    return 0;
+}
+
+static int run_indexes(const char *name, long len) {
+    int found = 0;
+    for (int i = 0; i < nindexes; i++) {
+        if (!name_eq(indexes[i].tbl, tx_len(indexes[i].tbl, SQL_NAME_MAX), name)) continue;
+        if (found && sy_write_all(1, "  ", 2) < 0) return 2;
+        if (sy_write_all(1, indexes[i].name, tx_len(indexes[i].name, SQL_NAME_MAX)) < 0) return 2;
+        found = 1;
+    }
+    if (found && sy_write_all(1, "\n", 1) < 0) return 2;
+    return 0;
 }
 
 /* Parse the column names out of CREATE TABLE SQL into OUT.  Returns the count or -1. */
@@ -640,7 +957,11 @@ static int parse_lit(const char *s, long n, long *at, Lit *out) {
         out->kind = 3; out->p = littext; out->n = o;
         return 0;
     }
-    if ((c == 'n' || c == 'N') && keyword(s, n, *at, "NULL")) { out->kind = 0; *at += 4; return 0; }
+    if ((c == 'n' || c == 'N') && *at + 4 <= n && ci_same(s + *at, 4, "NULL", 4) &&
+        (*at + 4 == n || s[*at + 4] == ',' || s[*at + 4] == ')' ||
+         s[*at + 4] == ' ' || s[*at + 4] == '\t' || s[*at + 4] == ';')) {
+        out->kind = 0; *at += 4; return 0;
+    }
     int neg = 0;
     if (c == '-') { neg = 1; (*at)++; }
     if (*at >= n || s[*at] < '0' || s[*at] > '9') return -1;
@@ -666,6 +987,7 @@ static int parse_clauses(const char *sql, long n, long at, char names[][SQL_NAME
     skip_ws(sql, n, &at);
     while (at < n) {
         char id[SQL_NAME_MAX];
+        if (sql[at] == ';') { at++; skip_ws(sql, n, &at); if (at >= n) break; }
         if (keyword(sql, n, at, "WHERE")) {
             at += 5;
             if (have < 0) return -1;
@@ -825,6 +1147,14 @@ static int run_select(const char *sql, long n) {
     wcol = -1; wop = 0; ocol = -1; odesc = 0;
     limit_n = -1; offset_n = 0; nrows = 0;
     if (parse_clauses(sql, n, te, names, have_names)) return fail("unsupported or malformed clause");
+    if (have_names >= 0 &&
+        ((wop == OP_EQ && wcol >= 0 && ocol < 0) ||
+         (ocol >= 0 && wcol < 0) ||
+         (ocol >= 0 && wcol == ocol && wop == OP_EQ))) {
+        int ic = (ocol >= 0) ? ocol : wcol;
+        int ii = find_index_for(tab, names[ic]);
+        if (ii >= 0) return run_index_scan(tab, &indexes[ii], cols, ncols, wop == OP_EQ);
+    }
     Project pr;
     pr.cols = cols; pr.ncols = ncols;
     rows_seen = 0;
@@ -842,16 +1172,894 @@ static int run_select(const char *sql, long n) {
     return 0;
 }
 
+/* ---- write engine: INSERT on an existing table with a rollback journal ---- */
+#define JOURNAL_MAGIC0 0xd9d505f9u
+#define JOURNAL_MAGIC1 0x20a163d7u
+#define ARENA_MAX 65536
+#define REC_MAX (4 * 1024 * 1024)
+
+typedef struct { int kind; int64_t i; double r; unsigned char *p; int64_t n; } IV;
+static unsigned char arena[ARENA_MAX];
+static unsigned char rec[REC_MAX];
+static long alen;
+
+static int varint_put(unsigned char *d, unsigned long long v) {
+    unsigned char tmp[10];
+    int n = 0;
+    do { tmp[n++] = (unsigned char)(v & 0x7f); v >>= 7; } while (v && n < 9);
+    for (int i = 0; i < n; i++) d[i] = (unsigned char)(tmp[n - 1 - i] | (i < n - 1 ? 0x80 : 0));
+    return n;
+}
+
+static int varint_len(unsigned long long v) {
+    unsigned char t[10];
+    return varint_put(t, v);
+}
+
+static unsigned long long dbl_bits(double d) {
+    unsigned char q[8];
+    unsigned char *p = (unsigned char *)&d;
+    for (int i = 0; i < 8; i++) q[i] = p[i];
+    unsigned long long v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | q[7 - i];
+    return v;
+}
+
+/* Serial type and body length for one INSERT value. */
+static void serial_of(const IV *v, unsigned long long *st, int *blen, unsigned char *body) {
+    if (v->kind == 0) { *st = 0; *blen = 0; return; }
+    if (v->kind == 2) {
+        *st = 7; *blen = 8;
+        unsigned long long b = dbl_bits(v->r);
+        for (int i = 0; i < 8; i++) body[i] = (unsigned char)(b >> (56 - 8 * i));
+        return;
+    }
+    if (v->kind == 3 || v->kind == 4) {
+        *st = (unsigned long long)(v->kind == 3 ? 13 : 12) + 2 * (unsigned long long)v->n;
+        *blen = (int)v->n;
+        return; /* text/blob bytes are copied from v->p by the encoder */
+    }
+    int64_t x = v->i;
+    int len;
+    unsigned long long s;
+    if (x == 0) { *st = 8; *blen = 0; return; }
+    if (x == 1) { *st = 9; *blen = 0; return; }
+    if (x >= -128 && x <= 127) { s = 1; len = 1; }
+    else if (x >= -32768 && x <= 32767) { s = 2; len = 2; }
+    else if (x >= -8388608 && x <= 8388607) { s = 3; len = 3; }
+    else if (x >= -2147483648LL && x <= 2147483647LL) { s = 4; len = 4; }
+    else if (x >= -140737488355328LL && x <= 140737488355327LL) { s = 5; len = 6; }
+    else { s = 6; len = 8; }
+    *st = s; *blen = len;
+    unsigned long long u = (unsigned long long)x;
+    for (int i = 0; i < len; i++) body[i] = (unsigned char)(u >> (8 * (len - 1 - i)));
+}
+
+static int journal_path(char *dst, int cap, const char *dbp) {
+    return cx_fmt(dst, cap, "%s-journal", dbp);
+}
+
+static int hot_journal(const char *dbp) {
+    char jp[1200];
+    sy_stat_t st;
+    if (journal_path(jp, sizeof jp, dbp)) return 0;
+    if (sy_stat(jp, &st) == 0 && st.kind == 'f' && st.size > 0) return 1;
+    return 0;
+}
+
+static int write_journal(const char *dbp, const int64_t *pages, int npg) {
+    char jp[1200];
+    if (journal_path(jp, sizeof jp, dbp)) return -1;
+    sy_unlink(jp);
+    int total = 28 + npg * (4 + pgsz + 4);
+    unsigned char *jb = (unsigned char *)mm_alloc((size_t)total);
+    if (!jb) return -1;
+    unsigned magic0 = JOURNAL_MAGIC0, magic1 = JOURNAL_MAGIC1;
+    jb[0] = (unsigned char)(magic0 >> 24); jb[1] = (unsigned char)(magic0 >> 16);
+    jb[2] = (unsigned char)(magic0 >> 8); jb[3] = (unsigned char)magic0;
+    jb[4] = (unsigned char)(magic1 >> 24); jb[5] = (unsigned char)(magic1 >> 16);
+    jb[6] = (unsigned char)(magic1 >> 8); jb[7] = (unsigned char)magic1;
+    unsigned nrec = (unsigned)npg;
+    jb[8] = (unsigned char)(nrec >> 24); jb[9] = (unsigned char)(nrec >> 16);
+    jb[10] = (unsigned char)(nrec >> 8); jb[11] = (unsigned char)nrec;
+    unsigned nonce = 0x5a17c3e1u;
+    jb[12] = (unsigned char)(nonce >> 24); jb[13] = (unsigned char)(nonce >> 16);
+    jb[14] = (unsigned char)(nonce >> 8); jb[15] = (unsigned char)nonce;
+    unsigned orig = (unsigned)npages;
+    jb[16] = (unsigned char)(orig >> 24); jb[17] = (unsigned char)(orig >> 16);
+    jb[18] = (unsigned char)(orig >> 8); jb[19] = (unsigned char)orig;
+    jb[20] = 0; jb[21] = 0; jb[22] = 0x02; jb[23] = 0; /* sector size 512 */
+    unsigned ps = (unsigned)pgsz;
+    jb[24] = (unsigned char)(ps >> 24); jb[25] = (unsigned char)(ps >> 16);
+    jb[26] = (unsigned char)(ps >> 8); jb[27] = (unsigned char)ps;
+    long at = 28;
+    for (int i = 0; i < npg; i++) {
+        unsigned pno = (unsigned)pages[i];
+        jb[at] = (unsigned char)(pno >> 24); jb[at + 1] = (unsigned char)(pno >> 16);
+        jb[at + 2] = (unsigned char)(pno >> 8); jb[at + 3] = (unsigned char)pno;
+        const unsigned char *src = db + (pages[i] - 1) * (int64_t)pgsz;
+        for (int k = 0; k < pgsz; k++) jb[at + 4 + k] = src[k];
+        int64_t cb = 0;
+        for (int k = 0; k < pgsz; k++) cb += src[k];
+        unsigned ck = (unsigned)cb;
+        jb[at + 4 + pgsz] = (unsigned char)(ck >> 24); jb[at + 5 + pgsz] = (unsigned char)(ck >> 16);
+        jb[at + 6 + pgsz] = (unsigned char)(ck >> 8); jb[at + 7 + pgsz] = (unsigned char)ck;
+        at += 4 + pgsz + 4;
+    }
+    int fd = sy_open_new(jp, 0644);
+    if (fd < 0) { mm_free(jb); return -1; }
+    int rc = sy_write_all(fd, jb, total);
+    if (sy_close(fd) < 0) rc = -1;
+    mm_free(jb);
+    return rc < 0 ? -1 : 0;
+}
+
+static int64_t max_rowid;
+
+static int scan_max_rowid(void *ctx, const Val *v, int nc, int64_t rowid) {
+    (void)ctx; (void)v; (void)nc;
+    if (rowid > max_rowid) max_rowid = rowid;
+    return 0;
+}
+
+typedef struct { int64_t rowid; const unsigned char *p; long len; } Ent;
+
+static void put4(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v;
+}
+
+/* Grow the in-memory database view by EXTRA zero pages. */
+static int grow_pages(int64_t extra) {
+    int64_t need = (npages + extra) * (int64_t)pgsz;
+    if (need > FILE_MAX) return -1;
+    if (need > dbn) {
+        unsigned char *nb = (unsigned char *)mm_alloc((size_t)need + 1);
+        if (!nb) return -1;
+        for (int64_t k = 0; k < dbn; k++) nb[k] = db[k];
+        for (int64_t k = dbn; k < need; k++) nb[k] = 0;
+        db = nb;
+        dbn = need;
+    }
+    npages += extra;
+    return 0;
+}
+
+/* Read a table leaf's cells into ENT (bytes copied into TMP), sorted by rowid. */
+static int leaf_ents(unsigned char *pg, int hdr, Ent *e, int max, unsigned char *tmp,
+                     long tmpcap, long *tmpn, int *nout) {
+    int ncell = be16(pg + hdr + 3);
+    long at = 0;
+    if (ncell > max) return -1;
+    for (int i = 0; i < ncell; i++) {
+        int64_t off = be16(pg + hdr + 8 + 2 * i);
+        if (off >= pgsz) return -1;
+        unsigned long long plen = 0, rowid = 0;
+        int l1 = varint(pg + off, pgsz - off, &plen);
+        if (l1 < 0) return -1;
+        int l2 = varint(pg + off + l1, pgsz - off - l1, &rowid);
+        if (l2 < 0) return -1;
+        long len = l1 + l2 + (long)plen;
+        if (off + len > pgsz || at + len > tmpcap) return -1;
+        for (long k = 0; k < len; k++) tmp[at + k] = pg[off + k];
+        e[i].rowid = (int64_t)rowid;
+        e[i].p = tmp + at;
+        e[i].len = len;
+        at += len;
+    }
+    *tmpn = at;
+    *nout = ncell;
+    return 0;
+}
+
+static void sort_ents(Ent *e, int n) {
+    for (int i = 1; i < n; i++) {
+        Ent t = e[i];
+        int j = i - 1;
+        while (j >= 0 && e[j].rowid > t.rowid) { e[j + 1] = e[j]; j--; }
+        e[j + 1] = t;
+    }
+}
+
+/* Lay out ENT[from,to) on a table leaf page.  Returns 0 or -1 if it will not fit. */
+static int build_leaf(unsigned char *pg, int hdr, Ent *e, int from, int to) {
+    int n = to - from;
+    int cs = pgsz;
+    for (int i = n - 1; i >= 0; i--) {
+        cs -= (int)e[from + i].len;
+        if (cs < hdr + 8 + 2 * n) return -1;
+        for (long k = 0; k < e[from + i].len; k++) pg[cs + k] = e[from + i].p[k];
+    }
+    for (int i = 0; i < n; i++) {
+        int off = cs;
+        for (int j = 0; j < i; j++) off += (int)e[from + j].len;
+        pg[hdr + 8 + 2 * i] = (unsigned char)(off >> 8);
+        pg[hdr + 9 + 2 * i] = (unsigned char)off;
+    }
+    pg[hdr] = 0x0d;
+    pg[hdr + 1] = 0; pg[hdr + 2] = 0;
+    pg[hdr + 3] = (unsigned char)(n >> 8); pg[hdr + 4] = (unsigned char)n;
+    pg[hdr + 5] = (unsigned char)(cs >> 8); pg[hdr + 6] = (unsigned char)cs;
+    pg[hdr + 7] = 0;
+    return 0;
+}
+
+/* Turn PG into a table interior page with one divider cell. */
+static void build_interior(unsigned char *pg, int hdr, int64_t left, int64_t key, int64_t right) {
+    for (int k = hdr; k < pgsz; k++) pg[k] = 0;
+    unsigned char c[16];
+    put4(c, (unsigned)left);
+    int l = 4 + varint_put(c + 4, (unsigned long long)key);
+    int cs = pgsz - l;
+    for (int k = 0; k < l; k++) pg[cs + k] = c[k];
+    pg[hdr] = 0x05;
+    pg[hdr + 1] = 0; pg[hdr + 2] = 0;
+    pg[hdr + 3] = 0; pg[hdr + 4] = 1;
+    pg[hdr + 5] = (unsigned char)(cs >> 8); pg[hdr + 6] = (unsigned char)cs;
+    pg[hdr + 7] = 0;
+    put4(pg + hdr + 8, (unsigned)right);
+    pg[hdr + 12] = (unsigned char)(cs >> 8); pg[hdr + 13] = (unsigned char)cs;
+}
+
+/* Append one divider cell before the right-most child of an interior page. */
+static int append_divider(unsigned char *pg, int hdr, int64_t left, int64_t key, int64_t right) {
+    int ncell = be16(pg + hdr + 3);
+    int cs = be16(pg + hdr + 5);
+    unsigned char c[16];
+    put4(c, (unsigned)left);
+    int l = 4 + varint_put(c + 4, (unsigned long long)key);
+    int ncs = cs - l;
+    if (ncs < hdr + 12 + 2 * (ncell + 1)) return -1;
+    for (int k = 0; k < l; k++) pg[ncs + k] = c[k];
+    int poff = hdr + 12 + 2 * ncell;
+    pg[poff] = (unsigned char)(ncs >> 8); pg[poff + 1] = (unsigned char)ncs;
+    int nc2 = ncell + 1;
+    pg[hdr + 3] = (unsigned char)(nc2 >> 8); pg[hdr + 4] = (unsigned char)nc2;
+    pg[hdr + 5] = (unsigned char)(ncs >> 8); pg[hdr + 6] = (unsigned char)ncs;
+    put4(pg + hdr + 8, (unsigned)right);
+    return 0;
+}
+
+/* ---- freelist: header offset 32 = first trunk, 36 = total pages ---- */
+static int64_t fl_total(void) { return (int64_t)be32u(db + 36); }
+
+static int64_t fl_alloc_page(void) {
+    int64_t t = (int64_t)be32u(db + 32);
+    if (t == 0) return 0;
+    if (t < 1 || t > npages) return -1;
+    unsigned char *tr = (unsigned char *)page_base(t);
+    int n = be16(tr + 4);
+    int64_t next = (int64_t)be32u(tr);
+    int64_t total = fl_total();
+    if (n > 0) {
+        int64_t p = (int64_t)be32u(tr + 4 + 4 * (n - 1));
+        tr[4] = (unsigned char)((n - 1) >> 8); tr[5] = (unsigned char)(n - 1);
+        if (total > 0) put4(db + 36, (unsigned)(total - 1));
+        return p;
+    }
+    put4(db + 32, (unsigned)next);
+    if (total > 0) put4(db + 36, (unsigned)(total - 1));
+    return t;
+}
+
+static int fl_free_page(int64_t p) {
+    if (p < 1 || p > npages) return -1;
+    int64_t t = (int64_t)be32u(db + 32);
+    int cap = pgsz / 4 - 2;
+    unsigned char *pg = (unsigned char *)page_base(p);
+    if (!pg) return -1;
+    if (t == 0) {
+        for (int k = 0; k < pgsz; k++) pg[k] = 0;
+        put4(pg, 0);
+        put4(pg + 4, 0);
+        put4(db + 32, (unsigned)p);
+        put4(db + 36, (unsigned)(fl_total() + 1));
+        return 0;
+    }
+    unsigned char *tr = (unsigned char *)page_base(t);
+    int n = be16(tr + 4);
+    if (n < cap) {
+        put4(tr + 4 + 4 * n, (unsigned)p);
+        tr[4] = (unsigned char)((n + 1) >> 8); tr[5] = (unsigned char)(n + 1);
+        put4(db + 36, (unsigned)(fl_total() + 1));
+        return 0;
+    }
+    for (int k = 0; k < pgsz; k++) pg[k] = 0;
+    put4(pg, (unsigned)t);
+    put4(pg + 4, 0);
+    put4(db + 32, (unsigned)p);
+    put4(db + 36, (unsigned)(fl_total() + 1));
+    return 0;
+}
+
+static int write_journal_all(const char *dbp) {
+    int np = (int)npages;
+    int64_t *l = (int64_t *)mm_alloc((size_t)np * sizeof(int64_t));
+    if (!l) return -1;
+    for (int i = 0; i < np; i++) l[i] = i + 1;
+    int rc = write_journal(dbp, l, np);
+    mm_free(l);
+    return rc;
+}
+
+static int64_t alloc_one_page(void) {
+    int64_t p = fl_alloc_page();
+    if (p > 0) {
+        unsigned char *pg = (unsigned char *)page_base(p);
+        if (!pg) return 0;
+        for (int k = 0; k < pgsz; k++) pg[k] = 0;
+        return p;
+    }
+    if (grow_pages(1)) return 0;
+    return npages;
+}
+
+/* Rebuild an interior page from its remaining cells and right-most child. */
+static int rebuild_interior(unsigned char *pg, int hdr, unsigned char cells[][16],
+                            const int *clen, int n, int64_t right) {
+    for (int k = hdr; k < pgsz; k++) pg[k] = 0;
+    int cs = pgsz;
+    for (int i = n - 1; i >= 0; i--) {
+        cs -= clen[i];
+        if (cs < hdr + 12 + 2 * n) return -1;
+        for (int k = 0; k < clen[i]; k++) pg[cs + k] = cells[i][k];
+    }
+    for (int i = 0; i < n; i++) {
+        int off = cs;
+        for (int j = 0; j < i; j++) off += clen[j];
+        pg[hdr + 12 + 2 * i] = (unsigned char)(off >> 8);
+        pg[hdr + 13 + 2 * i] = (unsigned char)off;
+    }
+    pg[hdr] = 0x05;
+    pg[hdr + 1] = 0; pg[hdr + 2] = 0;
+    pg[hdr + 3] = (unsigned char)(n >> 8); pg[hdr + 4] = (unsigned char)n;
+    pg[hdr + 5] = (unsigned char)(cs >> 8); pg[hdr + 6] = (unsigned char)cs;
+    pg[hdr + 7] = 0;
+    put4(pg + hdr + 8, (unsigned)right);
+    return 0;
+}
+
+static int ent_record(const Ent *e, Val *vals, int *nc);
+static int row_matches(const Val *v, int nc);
+
+/* Encode a record with column TCOL replaced by NV.  Returns 0 or -1. */
+static int build_record(const Val *vals, int nc, int tcol, const IV *nv,
+                        unsigned char *out, long cap, long *outlen) {
+    IV ivs[COLS_MAX];
+    for (int i = 0; i < nc; i++) {
+        if (i == tcol) { ivs[i] = *nv; continue; }
+        ivs[i].kind = vals[i].kind;
+        ivs[i].i = vals[i].i;
+        ivs[i].r = vals[i].r;
+        ivs[i].p = (unsigned char *)vals[i].p;
+        ivs[i].n = vals[i].n;
+    }
+    unsigned long long st[COLS_MAX];
+    int blen[COLS_MAX];
+    unsigned char bodies[COLS_MAX][8];
+    long serial_sum = 0, body_sum = 0;
+    for (int i = 0; i < nc; i++) {
+        serial_of(&ivs[i], &st[i], &blen[i], bodies[i]);
+        serial_sum += varint_len(st[i]);
+        body_sum += blen[i];
+    }
+    long hdr_size = serial_sum + 1;
+    for (;;) {
+        long hs = serial_sum + varint_len((unsigned long long)hdr_size);
+        if (hs == hdr_size) break;
+        hdr_size = hs;
+    }
+    long total = hdr_size + body_sum;
+    if (total > cap) return -1;
+    long o = 0;
+    o += varint_put(out + o, (unsigned long long)hdr_size);
+    for (int i = 0; i < nc; i++) o += varint_put(out + o, st[i]);
+    for (int i = 0; i < nc; i++) {
+        if (ivs[i].kind == 3 || ivs[i].kind == 4) {
+            for (int k = 0; k < blen[i]; k++) out[o++] = ivs[i].p[k];
+        } else {
+            for (int k = 0; k < blen[i]; k++) out[o++] = bodies[i][k];
+        }
+    }
+    *outlen = o;
+    return 0;
+}
+
+static Lit ulit;
+static int ucol;
+
+static int upd_page(int64_t pno) {
+    unsigned char *pg = (unsigned char *)page_base(pno);
+    if (!pg) return -1;
+    int hdr = (pno == 1) ? 100 : 0;
+    int type = pg[hdr];
+    if (type == 0x05) {
+        int ncell = be16(pg + hdr + 3);
+        for (int i = 0; i < ncell; i++) {
+            int64_t off = be16(pg + hdr + 12 + 2 * i);
+            if (upd_page((int64_t)be32(pg + off))) return -1;
+        }
+        return upd_page((int64_t)be32(pg + hdr + 8));
+    }
+    if (type != 0x0d) return -1;
+    int ncell = be16(pg + hdr + 3);
+    int maxn = ncell + 1;
+    Ent *ents = (Ent *)mm_alloc((size_t)maxn * sizeof(Ent));
+    static unsigned char tmpbuf[131072];
+    if (!ents) return -1;
+    long tn = 0;
+    int got = 0;
+    if (leaf_ents(pg, hdr, ents, maxn, tmpbuf, (long)sizeof tmpbuf, &tn, &got)) { mm_free(ents); return -1; }
+    int changed = 0;
+    for (int i = 0; i < got; i++) {
+        Val vals[COLS_MAX];
+        int nc = 0;
+        if (ent_record(&ents[i], vals, &nc)) { mm_free(ents); return -1; }
+        if (!row_matches(vals, nc)) continue;
+        if (ucol >= nc) { mm_free(ents); return -1; }
+        static unsigned char nrec[REC_MAX];
+        long rl = 0;
+        IV nv;
+        nv.kind = ulit.kind; nv.i = ulit.i; nv.r = ulit.r; nv.p = ulit.p; nv.n = ulit.n;
+        if (build_record(vals, nc, ucol, &nv, nrec, REC_MAX, &rl)) { mm_free(ents); return -2; }
+        unsigned long long plen0 = 0, rowid2 = 0;
+        int l1 = varint(ents[i].p, ents[i].len, &plen0);
+        if (l1 < 0) { mm_free(ents); return -1; }
+        int l2 = varint(ents[i].p + l1, ents[i].len - l1, &rowid2);
+        if (l2 < 0) { mm_free(ents); return -1; }
+        unsigned char hd[20];
+        int hl = varint_put(hd, (unsigned long long)rl);
+        hl += varint_put(hd + hl, rowid2);
+        long need = hl + rl;
+        if (tn + need > (long)sizeof tmpbuf) { mm_free(ents); return -2; }
+        for (int k = 0; k < hl; k++) tmpbuf[tn + k] = hd[k];
+        for (long k = 0; k < rl; k++) tmpbuf[tn + hl + k] = nrec[k];
+        ents[i].p = tmpbuf + tn;
+        ents[i].len = need;
+        tn += need;
+        changed++;
+    }
+    if (changed) {
+        if (build_leaf(pg, hdr, ents, 0, got)) { mm_free(ents); return -2; }
+    }
+    mm_free(ents);
+    return 0;
+}
+
+static int run_update(const char *dbp, const char *sql, long n) {
+    long at = 0;
+    if (!keyword(sql, n, at, "UPDATE")) return fail("only UPDATE is supported");
+    at += 6;
+    skip_ws(sql, n, &at);
+    char tname[SQL_NAME_MAX];
+    if (read_ident(sql, n, &at, tname, sizeof tname)) return fail("bad table name");
+    int ti = find_table(tname, tx_len(tname, SQL_NAME_MAX));
+    if (ti < 0) return fail("no such table");
+    Table *tab = &tables[ti];
+    if (tab->root <= 0) return fail("cannot update this object");
+    skip_ws(sql, n, &at);
+    if (!keyword(sql, n, at, "SET")) return fail("missing SET");
+    at += 3;
+    char cname[SQL_NAME_MAX];
+    if (read_ident(sql, n, &at, cname, sizeof cname)) return fail("bad column name");
+    skip_ws(sql, n, &at);
+    if (at >= n || sql[at] != '=') return fail("missing = in SET");
+    at++;
+    if (parse_lit(sql, n, &at, &ulit)) return fail("bad SET value");
+    static unsigned char ulitbuf[65536];
+    if (ulit.kind == 3) {
+        if (ulit.n > (int64_t)sizeof ulitbuf) return fail("SET text too long");
+        for (int64_t k = 0; k < ulit.n; k++) ulitbuf[k] = ulit.p[k];
+        ulit.p = ulitbuf;
+    }
+    char names[COLS_MAX][SQL_NAME_MAX];
+    int have_names = tab->has_sql ? column_names(tab->sql, tx_len(tab->sql, 4096), names, COLS_MAX) : -1;
+    if (have_names < 0) return fail("cannot resolve SET column");
+    ucol = col_index(names, have_names, cname);
+    if (ucol < 0) return fail("no such column");
+    wcol = -1; wop = 0; ocol = -1; limit_n = -1; offset_n = 0;
+    skip_ws(sql, n, &at);
+    while (at < n && sql[at] == ';') at++;
+    skip_ws(sql, n, &at);
+    if (at < n) {
+        if (parse_clauses(sql, n, at, names, have_names)) return fail("unsupported or malformed WHERE");
+        if (ocol >= 0 || limit_n >= 0 || offset_n != 0) return fail("only UPDATE ... WHERE is supported");
+    }
+    char jp[1200];
+    if (journal_path(jp, sizeof jp, dbp)) return fail("cannot build journal path");
+    if (write_journal_all(dbp)) return fail("cannot write rollback journal");
+    int rc = upd_page(tab->root);
+    if (rc == -2) { sy_unlink(jp); return fail("update does not fit page"); }
+    if (rc) { sy_unlink(jp); return fail("cannot update rows"); }
+    put4(db + 28, (unsigned)npages);
+    unsigned cc = be32u(db + 24) + 1;
+    put4(db + 24, cc);
+    if (sy_write_atomic(dbp, db, dbn, 0644)) { sy_unlink(jp); return fail("cannot write database file"); }
+    if (!sy_env("SQLITE3_KEEP_JOURNAL")) sy_unlink(jp);
+    return 0;
+}
+
+static int run_insert(const char *dbp, const char *sql, long n) {
+    long at = 0;
+    if (!keyword(sql, n, at, "INSERT")) return fail("only INSERT is supported");
+    at += 6;
+    skip_ws(sql, n, &at);
+    if (!keyword(sql, n, at, "INTO")) return fail("missing INTO");
+    at += 4;
+    char tname[SQL_NAME_MAX];
+    if (read_ident(sql, n, &at, tname, sizeof tname)) return fail("bad table name");
+    int ti = find_table(tname, tx_len(tname, SQL_NAME_MAX));
+    if (ti < 0) return fail("no such table");
+    skip_ws(sql, n, &at);
+    if (!keyword(sql, n, at, "VALUES")) return fail("only INSERT ... VALUES is supported");
+    at += 6;
+    skip_ws(sql, n, &at);
+    if (at >= n || sql[at] != '(') return fail("missing ( after VALUES");
+    at++;
+    IV vals[COLS_MAX];
+    int nv = 0;
+    alen = 0;
+    for (;;) {
+        Lit l;
+        if (parse_lit(sql, n, &at, &l)) return fail("bad INSERT value");
+        if (nv >= COLS_MAX) return fail("too many INSERT values");
+        IV *v = &vals[nv++];
+        v->kind = l.kind; v->i = l.i; v->r = l.r; v->p = 0; v->n = 0;
+        if (l.kind == 3) {
+            if (alen + l.n > (int64_t)sizeof arena) return fail("INSERT text too long");
+            v->p = arena + alen;
+            v->n = l.n;
+            for (int64_t k = 0; k < l.n; k++) arena[alen + k] = l.p[k];
+            alen += l.n;
+        }
+        skip_ws(sql, n, &at);
+        if (at >= n) return fail("unterminated VALUES");
+        if (sql[at] == ',') { at++; continue; }
+        if (sql[at] == ')') { at++; break; }
+        return fail("bad VALUES list");
+    }
+    skip_ws(sql, n, &at);
+    while (at < n && sql[at] == ';') at++;
+    skip_ws(sql, n, &at);
+    if (at < n) return fail("trailing text after INSERT");
+
+    Table *tab = &tables[ti];
+    if (tab->root <= 0) return fail("cannot insert into this object");
+    /* Encode the record. */
+    unsigned long long st[COLS_MAX];
+    int blen[COLS_MAX];
+    unsigned char bodies[COLS_MAX][8];
+    long serial_sum = 0, body_sum = 0;
+    for (int i = 0; i < nv; i++) {
+        serial_of(&vals[i], &st[i], &blen[i], bodies[i]);
+        serial_sum += varint_len(st[i]);
+        body_sum += blen[i];
+    }
+    long hdr_size = serial_sum + 1;
+    for (;;) {
+        long l = varint_len((unsigned long long)hdr_size);
+        long hs = serial_sum + l;
+        if (hs == hdr_size) break;
+        hdr_size = hs;
+    }
+    long rec_len = hdr_size + body_sum;
+    if (rec_len > REC_MAX) return fail("record too large");
+    long o = 0;
+    o += varint_put(rec + o, (unsigned long long)hdr_size);
+    for (int i = 0; i < nv; i++) o += varint_put(rec + o, st[i]);
+    for (int i = 0; i < nv; i++) {
+        if (vals[i].kind == 3 || vals[i].kind == 4) {
+            for (int k = 0; k < blen[i]; k++) rec[o++] = vals[i].p[k];
+        } else {
+            for (int k = 0; k < blen[i]; k++) rec[o++] = bodies[i][k];
+        }
+    }
+
+    max_rowid = 0;
+    int wrc = walk_page(tab->root, 0, scan_max_rowid, 0);
+    if (wrc) return fail("corrupt table B-tree");
+    unsigned long long newid = (unsigned long long)max_rowid + 1;
+
+    unsigned char *cell = (unsigned char *)mm_alloc((size_t)(32 + rec_len));
+    if (!cell) return fail("out of memory for INSERT cell");
+    int cl = varint_put(cell, (unsigned long long)rec_len);
+    cl += varint_put(cell + cl, newid);
+    long cell_size = cl + rec_len;
+    for (long k = 0; k < rec_len; k++) cell[cl + k] = rec[k];
+
+    /* Descend to the target (right-most) leaf. */
+    int64_t parent = 0, leafp = tab->root;
+    for (;;) {
+        unsigned char *pp = (unsigned char *)page_base(leafp);
+        if (!pp) return fail("bad table page");
+        int64_t ph = (leafp == 1) ? 100 : 0;
+        if (pp[ph] == 0x05) {
+            parent = leafp;
+            leafp = (int64_t)be32(pp + ph + 8);
+            if (leafp < 1 || leafp > npages) return fail("corrupt table B-tree");
+            continue;
+        }
+        if (pp[ph] != 0x0d) return fail("page split not supported");
+        break;
+    }
+    unsigned char *pg = (unsigned char *)page_base(leafp);
+    if (!pg) return fail("bad table leaf page");
+    int64_t hdr = (leafp == 1) ? 100 : 0;
+    int ncell = be16(pg + hdr + 3);
+    int cs = be16(pg + hdr + 5);
+    if (be16(pg + hdr + 1) != 0) return fail("freeblock reuse not supported");
+
+    char jp[1200];
+    if (journal_path(jp, sizeof jp, dbp)) return fail("cannot build journal path");
+
+    if (cs - cell_size >= hdr + 8 + 2 * (ncell + 1)) {
+        if (write_journal_all(dbp)) return fail("cannot write rollback journal");
+        int newcs = cs - (int)cell_size;
+        for (long k = 0; k < cell_size; k++) pg[newcs + k] = 0;
+        for (int k = 0; k < cl; k++) pg[newcs + k] = cell[k];
+        for (long k = 0; k < rec_len; k++) pg[newcs + cl + k] = rec[k];
+        int poff = hdr + 8 + 2 * ncell;
+        pg[poff] = (unsigned char)(newcs >> 8); pg[poff + 1] = (unsigned char)newcs;
+        int nc2 = ncell + 1;
+        pg[hdr + 3] = (unsigned char)(nc2 >> 8); pg[hdr + 4] = (unsigned char)nc2;
+        pg[hdr + 5] = (unsigned char)(newcs >> 8); pg[hdr + 6] = (unsigned char)newcs;
+        put4(db + 28, (unsigned)npages);
+        unsigned cc = be32u(db + 24) + 1;
+        put4(db + 24, cc);
+        if (sy_write_atomic(dbp, db, dbn, 0644)) { sy_unlink(jp); return fail("cannot write database file"); }
+        if (!sy_env("SQLITE3_KEEP_JOURNAL")) sy_unlink(jp);
+        return 0;
+    }
+
+    /* Split.  Gather all cells plus the new one, ordered by rowid. */
+    int maxn = ncell + 1;
+    Ent *ents = (Ent *)mm_alloc((size_t)maxn * sizeof(Ent));
+    static unsigned char tmpbuf[131072];
+    if (!ents) return fail("out of memory for page split");
+    long tn = 0;
+    int got = 0;
+    if (leaf_ents(pg, hdr, ents, maxn, tmpbuf, (long)sizeof tmpbuf, &tn, &got))
+        return fail("corrupt table leaf page");
+    ents[got].rowid = (int64_t)newid;
+    ents[got].p = cell;
+    ents[got].len = cell_size;
+    got++;
+    sort_ents(ents, got);
+    int half = got / 2;
+    if (half < 1) half = 1;
+    if (half >= got) half = got - 1;
+    int64_t leftkey = ents[half - 1].rowid;
+
+    if (parent == 0) {
+        /* Root leaf: two new leaves, root becomes interior. */
+        if (write_journal_all(dbp)) return fail("cannot write rollback journal");
+        int64_t L = alloc_one_page(), R = alloc_one_page();
+        if (L == 0 || R == 0) { sy_unlink(jp); return fail("cannot allocate split pages"); }
+        unsigned char *lp = (unsigned char *)page_base(L);
+        unsigned char *rp = (unsigned char *)page_base(R);
+        if (build_leaf(lp, 0, ents, 0, half)) { sy_unlink(jp); return fail("page split not supported"); }
+        if (build_leaf(rp, 0, ents, half, got)) { sy_unlink(jp); return fail("page split not supported"); }
+        build_interior((unsigned char *)page_base(tab->root), (tab->root == 1) ? 100 : 0,
+                       L, leftkey, R);
+    } else {
+        /* Child leaf split: old leaf keeps the lower half, a new page the upper
+         * half, and the parent gets one divider cell. */
+        unsigned char *pp = (unsigned char *)page_base(parent);
+        int64_t ph = (parent == 1) ? 100 : 0;
+        int pnc = be16(pp + ph + 3);
+        int pcs = be16(pp + ph + 5);
+        unsigned char dbc[16];
+        put4(dbc, (unsigned)leafp);
+        int dl = 4 + varint_put(dbc + 4, (unsigned long long)leftkey);
+        if (pcs - dl < ph + 12 + 2 * (pnc + 1)) return fail("parent split not supported");
+        if (write_journal_all(dbp)) return fail("cannot write rollback journal");
+        int64_t np2 = alloc_one_page();
+        if (np2 == 0) { sy_unlink(jp); return fail("cannot allocate split page"); }
+        pp = (unsigned char *)page_base(parent);
+        pg = (unsigned char *)page_base(leafp);
+        unsigned char *np = (unsigned char *)page_base(np2);
+        if (build_leaf(np, 0, ents, half, got)) { sy_unlink(jp); return fail("page split not supported"); }
+        if (build_leaf(pg, hdr, ents, 0, half)) { sy_unlink(jp); return fail("page split not supported"); }
+        if (append_divider((unsigned char *)page_base(parent), (parent == 1) ? 100 : 0,
+                           leafp, leftkey, np2)) { sy_unlink(jp); return fail("parent split not supported"); }
+    }
+    put4(db + 28, (unsigned)npages);
+    unsigned cc = be32u(db + 24) + 1;
+    put4(db + 24, cc);
+    if (sy_write_atomic(dbp, db, dbn, 0644)) { sy_unlink(jp); return fail("cannot write database file"); }
+    if (!sy_env("SQLITE3_KEEP_JOURNAL")) sy_unlink(jp);
+    return 0;
+}
+
+/* ---- DELETE ---- */
+static int ent_record(const Ent *e, Val *vals, int *nc) {
+    unsigned long long plen = 0;
+    int l1 = varint(e->p, e->len, &plen);
+    if (l1 < 0) return -1;
+    unsigned long long rowid = 0;
+    int l2 = varint(e->p + l1, e->len - l1, &rowid);
+    if (l2 < 0) return -1;
+    if (l1 + l2 + (long)plen > e->len) return -1;
+    return parse_record(e->p + l1 + l2, (int64_t)plen, vals, nc);
+}
+
+static int row_matches(const Val *v, int nc) {
+    if (wcol < 0) return 1;
+    if (wcol >= nc) return 0;
+    if (wop == OP_ISNULL) return v[wcol].kind == 0;
+    if (wop == OP_ISNOTNULL) return v[wcol].kind != 0;
+    if (v[wcol].kind == 0 || wlit.kind == 0) return 0;
+    int c = val_lit_cmp(&v[wcol], &wlit);
+    return (wop == OP_EQ) ? c == 0 : (wop == OP_NE) ? c != 0 :
+           (wop == OP_LT) ? c < 0 : (wop == OP_LE) ? c <= 0 :
+           (wop == OP_GT) ? c > 0 : c >= 0;
+}
+
+static int del_page(int64_t pno, int is_root, int *emptied) {
+    unsigned char *pg = (unsigned char *)page_base(pno);
+    if (!pg) return -1;
+    int hdr = (pno == 1) ? 100 : 0;
+    int type = pg[hdr];
+    if (type == 0x0d) {
+        int ncell = be16(pg + hdr + 3);
+        int maxn = ncell + 1;
+        Ent *ents = (Ent *)mm_alloc((size_t)maxn * sizeof(Ent));
+        static unsigned char tmpbuf[131072];
+        if (!ents) return -1;
+        long tn = 0;
+        int got = 0;
+        if (leaf_ents(pg, hdr, ents, maxn, tmpbuf, (long)sizeof tmpbuf, &tn, &got)) { mm_free(ents); return -1; }
+        int keep = 0, removed = 0;
+        for (int i = 0; i < got; i++) {
+            Val vals[COLS_MAX];
+            int nc = 0;
+            if (ent_record(&ents[i], vals, &nc)) { mm_free(ents); return -1; }
+            if (row_matches(vals, nc)) { removed++; continue; }
+            ents[keep++] = ents[i];
+        }
+        if (removed == 0) { *emptied = 0; mm_free(ents); return 0; }
+        if (keep == 0 && !is_root) {
+            if (build_leaf(pg, hdr, ents, 0, 0)) { mm_free(ents); return -1; }
+            *emptied = 1;
+            mm_free(ents);
+            return 0;
+        }
+        if (build_leaf(pg, hdr, ents, 0, keep)) { mm_free(ents); return -1; }
+        *emptied = 0;
+        mm_free(ents);
+        return 0;
+    }
+    if (type != 0x05) return -1;
+    int ncell = be16(pg + hdr + 3);
+    if (ncell > 500) return -1;
+    static unsigned char cbuf[512][16];
+    static int clen[512];
+    for (int i = 0; i < ncell; i++) {
+        int64_t off = be16(pg + hdr + 12 + 2 * i);
+        unsigned long long key = 0;
+        int kl = varint(pg + off + 4, pgsz - off - 4, &key);
+        if (kl < 0) return -1;
+        int len = 4 + kl;
+        if (len > 16) return -1;
+        for (int k = 0; k < len; k++) cbuf[i][k] = pg[off + k];
+        clen[i] = len;
+    }
+    int64_t right = (int64_t)be32(pg + hdr + 8);
+    int64_t right0 = right;
+    int64_t dropped[512];
+    int ndrop = 0, keep = 0;
+    for (int i = 0; i < ncell; i++) {
+        int64_t child = (int64_t)be32(cbuf[i]);
+        int emp = 0;
+        if (del_page(child, 0, &emp)) return -1;
+        if (emp) { dropped[ndrop++] = child; continue; }
+        if (keep != i) { for (int k = 0; k < clen[i]; k++) cbuf[keep][k] = cbuf[i][k]; clen[keep] = clen[i]; }
+        keep++;
+    }
+    int remp = 0;
+    if (del_page(right, 0, &remp)) return -1;
+    if (keep == 0) { *emptied = 0; return 0; } /* empty leaves retained */
+    for (int i = 0; i < ndrop; i++) if (fl_free_page(dropped[i])) return -1;
+    int changed = ndrop > 0;
+    if (remp) {
+        if (keep >= 2) {
+            right = (int64_t)be32(cbuf[keep - 1]);
+            keep--;
+            if (fl_free_page(right0)) return -1;
+            changed = 1;
+        }
+    }
+    if (changed) {
+        if (rebuild_interior(pg, hdr, cbuf, clen, keep, right)) return -1;
+    }
+    *emptied = 0;
+    return 0;
+}
+
+static int run_delete(const char *dbp, const char *sql, long n) {
+    long at = 0;
+    if (!keyword(sql, n, at, "DELETE")) return fail("only DELETE is supported");
+    at += 6;
+    skip_ws(sql, n, &at);
+    if (!keyword(sql, n, at, "FROM")) return fail("missing FROM");
+    at += 4;
+    char tname[SQL_NAME_MAX];
+    if (read_ident(sql, n, &at, tname, sizeof tname)) return fail("bad table name");
+    int ti = find_table(tname, tx_len(tname, SQL_NAME_MAX));
+    if (ti < 0) return fail("no such table");
+    Table *tab = &tables[ti];
+    if (tab->root <= 0) return fail("cannot delete from this object");
+    char names[COLS_MAX][SQL_NAME_MAX];
+    int have_names = tab->has_sql ? column_names(tab->sql, tx_len(tab->sql, 4096), names, COLS_MAX) : -1;
+    wcol = -1; wop = 0; ocol = -1; odesc = 0; limit_n = -1; offset_n = 0;
+    skip_ws(sql, n, &at);
+    while (at < n && sql[at] == ';') at++;
+    skip_ws(sql, n, &at);
+    if (at < n) {
+        if (parse_clauses(sql, n, at, names, have_names)) return fail("unsupported or malformed WHERE");
+        if (ocol >= 0 || limit_n >= 0 || offset_n != 0) return fail("only DELETE ... WHERE is supported");
+    }
+    if (wcol >= 0 && have_names < 0) return fail("cannot resolve WHERE column");
+    char jp[1200];
+    if (journal_path(jp, sizeof jp, dbp)) return fail("cannot build journal path");
+    if (write_journal_all(dbp)) return fail("cannot write rollback journal");
+    int emp = 0;
+    if (del_page(tab->root, 1, &emp)) { sy_unlink(jp); return fail("cannot delete rows"); }
+    put4(db + 28, (unsigned)npages);
+    unsigned cc = be32u(db + 24) + 1;
+    put4(db + 24, cc);
+    if (sy_write_atomic(dbp, db, dbn, 0644)) { sy_unlink(jp); return fail("cannot write database file"); }
+    if (!sy_env("SQLITE3_KEEP_JOURNAL")) sy_unlink(jp);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     (void)sy_sig_ignore(SIGPIPE);
-    if (argc != 3) { sy_eprintf("usage: sqlite3 FILE \".tables\" | FILE \"SELECT ... FROM T\"\n"); return 2; }
+    if (argc != 3) { sy_eprintf("usage: sqlite3 FILE \".tables\" | FILE \"SELECT ... FROM T\" | FILE \"INSERT ...\"\n"); return 2; }
+    if (hot_journal(argv[1])) return fail("hot journal recovery not supported");
+    static char cmd[65536];
+    long cmdlen = tx_len(argv[2], 65536);
+    for (long k = 0; k < cmdlen; k++) cmd[k] = argv[2][k];
+    cmd[cmdlen] = 0;
+    while (cmdlen > 0 && (cmd[cmdlen - 1] == ';' || cmd[cmdlen - 1] == ' ' ||
+                          cmd[cmdlen - 1] == '\t' || cmd[cmdlen - 1] == '\n' ||
+                          cmd[cmdlen - 1] == '\r')) cmd[--cmdlen] = 0;
+    int is_insert = keyword(cmd, cmdlen, 0, "INSERT");
+    int is_delete = keyword(cmd, cmdlen, 0, "DELETE");
+    int is_update = keyword(cmd, cmdlen, 0, "UPDATE");
+    int is_write = is_insert || is_delete || is_update;
+    if (is_write) {
+        char wp[1200];
+        sy_stat_t wst;
+        if (cx_fmt(wp, sizeof wp, "%s-wal", argv[1]) == 0 &&
+            sy_stat(wp, &wst) == 0 && wst.kind == 'f' && wst.size > 0)
+            return fail("database has a WAL; WAL writes are not supported");
+    }
     int rc = sy_read_file(argv[1], &db, &dbn, FILE_MAX);
     if (rc == -ENOENT) return fail("no such file");
     if (rc == -EFBIG) return fail("database file exceeds 16 MiB");
     if (rc) return fail("cannot read database file");
     if (header_check(db, dbn)) return 2;
+    if (is_write) {
+        if (db[18] != 1 || db[19] != 1)
+            return fail("database header is not rollback-journal read-write");
+        if (load_schema()) return 2;
+        if (is_insert) return run_insert(argv[1], cmd, cmdlen);
+        if (is_update) return run_update(argv[1], cmd, cmdlen);
+        return run_delete(argv[1], cmd, cmdlen);
+    }
+    if (wal_apply(argv[1])) return 2;
     if (load_schema()) return 2;
-    const char *cmd = argv[2];
     if (tx_same(cmd, tx_len(cmd, 64), ".tables", 7)) return run_tables();
-    return run_select(cmd, tx_len(cmd, 65536));
+    if (cmd[0] == '.' && keyword(cmd, cmdlen, 0, ".indexes")) {
+        long at = 8, nn = cmdlen;
+        skip_ws(cmd, nn, &at);
+        if (at >= nn) return fail(".indexes needs a table name");
+        char name[SQL_NAME_MAX];
+        if (read_ident(cmd, nn, &at, name, sizeof name)) return fail("bad table name");
+        skip_ws(cmd, nn, &at);
+        if (at < nn) return fail("trailing text after .indexes table");
+        return run_indexes(name, tx_len(name, SQL_NAME_MAX));
+    }
+    return run_select(cmd, cmdlen);
 }

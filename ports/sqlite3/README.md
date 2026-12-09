@@ -5,43 +5,104 @@ native engine port (B-tree and record decoding), not an FFI wrapper.
 
 ```
 sqlite3 FILE ".tables"
+sqlite3 FILE ".indexes TABLE"
 sqlite3 FILE "SELECT <col,...|*> FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT n [OFFSET m]]"
+sqlite3 FILE "INSERT INTO <table> VALUES (<lit>, ...)"
+sqlite3 FILE "DELETE FROM <table> [WHERE col OP literal | col IS [NOT] NULL]"
+sqlite3 FILE "UPDATE <table> SET col = <lit> [WHERE col OP literal | col IS [NOT] NULL]"
 ```
 
-Slice 2 supports:
+A single trailing semicolon (plus surrounding whitespace) is accepted after every
+statement and dot command; statements without one are unchanged.
+
+Slice 8 supports:
 
 - the 100-byte header: magic, page size (512..65536), read/write format
   version, reserved space, page count;
 - table B-trees: leaf (0x0D) and interior (0x05) pages, varint decoding, the
   record serial types NULL, INTEGER (1..6, 8, 9), REAL (7), TEXT and BLOB;
-- overflow page chains: payloads that do not fit on the leaf are reassembled
-  from the overflow pages, capped at a 4 MiB payload, 4096 chain pages and one
-  visit per page (a repeated page is rejected as a cycle);
-- `sqlite_master` on page 1 to list tables (`.tables`, sorted) and to find a
-  table root page and its column names;
+- index B-trees: leaf (0x0A) and interior (0x02) pages, including the rowid
+  field appended to each index record; index entries created by an explicit
+  `CREATE INDEX` and implicit indexes from UNIQUE / PRIMARY KEY constraints are
+  both listed by `.indexes`;
+- `INSERT INTO table VALUES (...)` on a rollback-journal database: values are
+  encoded with the same serial types, the cell is appended to the table root
+  leaf page when it fits, the cell count and content-area pointer are updated,
+  and the file change counter is bumped.  Before any page changes a
+  `FILE-journal` (magic 0xd9d505f920a163d7, page count, nonce, sector size, page
+  size, original page images) is written and removed after the database write
+  succeeds.  When the target right-most leaf has no free space the page is
+  split: a full root leaf becomes a table interior page with two new leaves
+  (+2 pages), while a full child leaf keeps its lower half, a new page takes the
+  upper half, and the parent interior page gains one divider cell (+1 page).
+  A non-rollback header, a WAL database, a hot journal, a leaf with a freeblock,
+  and a parent interior page without room for the divider are refused instead
+  of risking a torn write;
+- `DELETE FROM table [WHERE ...]`: matching cells are removed, each changed
+  leaf is rebuilt with the surviving cells compacted to the content area, and
+  the freeblock chain and fragmented-byte count are reset to zero.  An emptied
+  non-root leaf is added to the freelist and its separator cell is dropped from
+  the parent interior page (or the right-most child is replaced by the last
+  cell's child).  An emptied leaf that would leave the parent interior with no
+  cells is retained as an empty leaf instead ("empty leaf retained").  All
+  pages are journalled before the change, the change counter is bumped, and the
+  journal is removed on success;
+- `UPDATE table SET col = literal [WHERE ...]`: matching records are re-encoded
+  with the same rowid and all other columns unchanged, then the leaf is rebuilt
+  with the surviving cells.  A new cell that is the same size, smaller, or
+  larger-but-still-fitting is written in place; if the rebuilt leaf would not
+  fit, the statement is refused with "update does not fit page" before touching
+  the file;
+- freelist: page 1 header offsets 32/36 hold the first trunk page and the total
+  freelist page count; trunk pages hold a next pointer, a leaf count and page
+  numbers (capacity page size / 4 - 2).  INSERT allocates a freelist page before
+  appending at EOF, so a freed page is reused without growing the file;
+- read-side WAL replay: when `FILE-wal` exists, its header and frames are
+  parsed (magic 0x377f0682/0x377f0683, version, page size, salts, rolling
+  checksums), only frames with matching salts up to the last commit frame are
+  applied, and the newest frame per page wins; replay builds an in-memory page
+  view and never writes the database or WAL file.  A header or frame checksum
+  mismatch is rejected with exit 2; a salt mismatch ends replay at that frame;
+- overflow page chains for table and index payloads, capped at a 4 MiB payload,
+  4096 chain pages and one visit per page (a repeated page is rejected as a
+  cycle);
+- `sqlite_master` on page 1 to list tables (`.tables`, sorted), list indexes
+  (`.indexes TABLE`, sorted), and find table/index root pages and column names;
 - `SELECT cols|* FROM table` with an optional
   - `WHERE col OP literal` for `=`, `<>`, `<`, `<=`, `>`, `>=` over integer,
     real and single-quoted text literals, plus `col IS [NOT] NULL`;
   - `ORDER BY col [ASC|DESC]` on one column;
   - `LIMIT n [OFFSET m]`.
 
-Ordering and comparison follow SQLite's type order NULL < INTEGER/REAL < TEXT
-< BLOB. Comparisons use the literal's own type; column affinity is not applied,
-so `id = '1'` does not match an integer column. Output is the SQLite CLI default
-`|`-separated row text.
+Query planning: a single-column explicit index on the WHERE equality column, or
+on the ORDER BY column, is walked instead of the table scan; matched index
+rowids are then resolved against the table so the output is identical to the
+scan path. Implicit (UNIQUE / PRIMARY KEY) indexes have no CREATE INDEX text, so
+they are listed but not chosen by the planner; multi-column indexes and
+non-equality predicates fall back to the scan. Ordering and comparison follow
+SQLite's type order NULL < INTEGER/REAL < TEXT < BLOB. Comparisons use the
+literal's own type; column affinity is not applied, so `id = '1'` does not match
+an integer column. Output is the SQLite CLI default `|`-separated row text.
 
 Limits (exit 2 when crossed): database file 16 MiB, page size 512..65536,
-65536 rows per table, one field 1 MiB, payload 4 MiB.
+65536 rows per table (or entries per index), one field 1 MiB, payload 4 MiB.
 
-Not supported in slice 2 (rejected by name or out of grammar):
+Not supported in slice 3 (rejected by name or out of grammar):
 
-- index B-trees (0x02/0x0A) and index-assisted scan; WITHOUT ROWID tables;
+- WITHOUT ROWID tables, covering/partial/expression indexes, index order or
+  collation other than the default;
 - joins, aliases, subqueries, GROUP BY, aggregates, expressions in the select
   list or WHERE (only `col OP literal` and `col IS [NOT] NULL`);
 - multiple WHERE terms (`AND`/`OR`), ORDER BY on more than one column;
-- writes: INSERT/UPDATE/DELETE, page allocation, journals, freelist;
-- WAL replay (read version 2 headers are accepted, but a database whose latest
-  page changes live only in a `-wal` file reads stale data);
+- writes beyond a two-level tree: multi-level parent splits ("parent split not
+  supported"), interior-page rebalancing, UPDATE that would need a page split
+  or a different leaf, secure_delete/zeroing of deleted or updated payload
+  bytes, and checkpointing or creating WAL frames (WAL replay is read-only);
+- freelist trunk overflow beyond one trunk chain is handled (new trunk pages),
+  but freelist trunk pages are not compacted or validated;
+- WAL frames beyond the last commit, and a `-shm` wal-index are not used; a
+  WAL that mixes committed frames after a corrupt or salt-mismatched tail is
+  read only up to the last clean commit;
 - text encodings other than UTF-8 pass through as raw bytes;
 - REAL affinity on INTEGER-stored integral reals is not re-applied, so a stored
   integer in a REAL column prints as an integer.
@@ -57,12 +118,22 @@ cx -b lnx/x86_64 ports/sqlite3/tests/check-sqlite3.cx -o /tmp/check-sqlite3
 /tmp/check-sqlite3 /tmp/sqlite3
 ```
 
-The check embeds three fixtures: a 1536-byte page-size-512 table database, a
-3072-byte database whose single record spans overflow pages, and a 3072-byte
-copy whose overflow chain points back at itself. It runs on every native target
-without a host `sqlite3` binary; the last line is
-`CHECK_SQLITE3 passed=N failed=0`. The native matrix registration is
-`tools/ports.tsv` and `.github/workflows/ports-native.yml`.
+The check embeds the earlier four fixtures (a small table database, an overflow
+database, a self-cyclic overflow database, and an indexed database), six WAL
+scenarios (no WAL, a single committed frame, two frames for the same page, an
+uncommitted tail frame, a frame salt mismatch, and a bad frame checksum), and a
+page-filling fixture used to force a root-leaf split and a child-leaf split.
+Insert cases inspect the rollback journal's presence and removal, its size
+during a split, and the hot-journal refusal.  Delete cases cover one row,
+several rows, a text predicate, deleting every row and reinserting, journal
+presence during a delete, and freeing a middle leaf then reusing its page for a
+later INSERT without growing the file.  Update cases cover a same-width integer,
+a text shrink, a text grow that still fits, a text predicate, a no-match, and
+trailing-semicolon acceptance for SELECT, INSERT, UPDATE, DELETE and `.tables`.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
+so a check can observe it; with the variable unset the journal is removed. It runs on every native target without
+a host `sqlite3` binary; the last line is `CHECK_SQLITE3 passed=N failed=0`.
+The native matrix registration is `tools/ports.tsv` and
+`.github/workflows/ports-native.yml`.
 
 Code and fixtures are written independently; no upstream source was copied.
 License declaration pending review.
