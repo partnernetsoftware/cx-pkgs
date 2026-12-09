@@ -13,9 +13,11 @@ sqlite3 FILE "UPDATE <table> SET col = <lit> [WHERE col OP literal | col IS [NOT
 ```
 
 A single trailing semicolon (plus surrounding whitespace) is accepted after every
-statement and dot command; statements without one are unchanged.
+statement and dot command; statements without one are unchanged.  `rowid` is a
+pseudo-column usable in the SELECT list, WHERE, UPDATE ... WHERE and
+DELETE ... WHERE; it maps to the record rowid and compares as an integer.
 
-Slice 11 supports:
+Slice 12 supports:
 
 - the 100-byte header: magic, page size (512..65536), read/write format
   version, reserved space, page count;
@@ -68,9 +70,12 @@ Slice 11 supports:
   whose keys would need overflow pages are left unchanged ("overflow-key index
   not maintained");
 - freelist: page 1 header offsets 32/36 hold the first trunk page and the total
-  freelist page count; trunk pages hold a next pointer, a leaf count and page
-  numbers (capacity page size / 4 - 2).  INSERT allocates a freelist page before
-  appending at EOF, so a freed page is reused without growing the file;
+  freelist page count; trunk pages hold a next pointer, a 4-byte big-endian leaf
+  count and 4-byte page numbers (capacity page size / 4 - 2).  A DELETE collects
+  the pages it frees and writes one deterministic trunk at commit, so the count
+  always equals the slot count.  INSERT allocates a freelist page before
+  appending at EOF, so a freed page is reused without growing the file.  Page 1
+  is never recorded or returned by the allocator;
 - read-side WAL replay: when `FILE-wal` exists, its header and frames are
   parsed (magic 0x377f0682/0x377f0683, version, page size, salts, rolling
   checksums), only frames with matching salts up to the last commit frame are
@@ -109,13 +114,16 @@ Not supported in slice 3 (rejected by name or out of grammar):
   list or WHERE (only `col OP literal` and `col IS [NOT] NULL`);
 - multiple WHERE terms (`AND`/`OR`), ORDER BY on more than one column;
 - maintaining an index once its root has split: rebuilding an interior-root
-  index was attempted but corrupts the file header, so later writes on that
-  table still skip the now-interior index; that index can become stale while
-  INSERT/SELECT on the table stay correct;
-- deleting an entire multi-level table: freeing a wholly emptied interior
-  subtree still leaves the freelist one entry short (host integrity reports an
-  invalid freelist page); deleting a leaf whose parent keeps other children,
-  and reusing that page, does preserve host integrity;
+  index is still skipped.  The earlier page-1 corruption was traced to the
+  allocator returning a freelist slot that held page 1 right after the old
+  index children were freed; guards now make that case fail safely ("cannot
+  rebuild indexes") instead of corrupting the file, but the maintenance path
+  stays disabled and such an index can become stale while the table stays
+  correct;
+- deleting an entire multi-level table: the root collapse after a wholly
+  emptied tree is still not correct (host integrity reports a malformed tree);
+  deleting a leaf whose parent keeps other children, reusing that page, and the
+  deterministic freelist trunk do preserve host integrity;
 - interior-page rebalancing (merging under-full pages), UPDATE that would need
   a page split or a different leaf, secure_delete/zeroing of deleted or updated
   payload bytes, and checkpointing or creating WAL frames (WAL replay is
@@ -164,7 +172,10 @@ whose early key is still found through the new 0x02 root.  Slice-11 cases add an
 UPDATE that grows a row past its leaf (split, readback, file grows two pages), a
 middle-leaf delete whose freelist count is non-zero and whose freed page a later
 INSERT reuses without growing the file, and a mixed INSERT/UPDATE/DELETE on an
-indexed table with index and scan lookups agreeing.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
+indexed table with index and scan lookups agreeing.  Slice-12 cases add rowid in
+SELECT, WHERE, UPDATE and DELETE, a page-1 magic check after those writes, and a
+freelist walk after a middle-leaf delete that asserts no zero or duplicate page
+number.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
 so a check can observe it; with the variable unset the journal is removed. It runs on every native target without
 a host `sqlite3` binary; the last line is `CHECK_SQLITE3 passed=N failed=0`.
 The native matrix registration is `tools/ports.tsv` and
