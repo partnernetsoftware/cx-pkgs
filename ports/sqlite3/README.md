@@ -4,13 +4,18 @@ Read-only SQLite 3 database file reader and single-table query tool. This is a
 native engine port (B-tree and record decoding), not an FFI wrapper.
 
 ```
-sqlite3 FILE ".tables"
+sqlite3 [--wal] [--keep-journal] FILE ".tables"
 sqlite3 FILE ".indexes TABLE"
 sqlite3 FILE "SELECT <col,...|*> FROM <table> [WHERE ...] [ORDER BY ...] [LIMIT n [OFFSET m]]"
 sqlite3 FILE "INSERT INTO <table> VALUES (<lit>, ...)"
 sqlite3 FILE "DELETE FROM <table> [WHERE col OP literal | col IS [NOT] NULL]"
 sqlite3 FILE "UPDATE <table> SET col = <lit> [WHERE col OP literal | col IS [NOT] NULL]"
 ```
+
+Options precede the file and SQL: `--wal` forces the WAL write path and
+`--keep-journal` leaves the rollback journal in place after a successful commit
+(for inspection); the environment variables `SQLITE3_WAL=1` and
+`SQLITE3_KEEP_JOURNAL=1` remain as fallbacks.
 
 A single trailing semicolon (plus surrounding whitespace) is accepted after every
 statement and dot command; statements without one are unchanged.  `rowid` is a
@@ -82,8 +87,8 @@ Slice 15 supports:
   whose page number is below 2 or past the file is skipped and the trunk's count
   is compacted, so a stale slot never yields page 1 or an out-of-range page.
   Page 1 is never recorded or returned by the allocator;
-- WAL write side for single commits: when `SQLITE3_WAL=1` or a non-empty
-  `FILE-wal` is present, a write creates the WAL header (magic 0x377f0682,
+- WAL write side for single commits: under `--wal` (or `SQLITE3_WAL=1`) or when
+  a non-empty `FILE-wal` is present, a write creates the WAL header (magic 0x377f0682,
   version 3007000, page size, checkpoint sequence, salts, header checksum) if
   absent, or continues the existing salts and rolling checksum, then appends one
   commit frame per page with the database size after commit on the last frame
@@ -198,8 +203,8 @@ then a DELETE and an UPDATE whose lookups also go through the rebuilt tree.
 Slice-15 cases create a WAL header, make one commit frame visible through the
 reader, append a second commit that grows the WAL, check the main file is
 unchanged and the page-1 magic stays intact, and confirm a non-WAL write still
-uses and removes the rollback journal.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
-so a check can observe it; with the variable unset the journal is removed. It runs on every native target without
+uses and removes the rollback journal.  `--keep-journal` (or `SQLITE3_KEEP_JOURNAL=1`) leaves the journal after a commit
+so a check can observe it; without it the journal is removed. It runs on every native target without
 a host `sqlite3` binary; the last line is `CHECK_SQLITE3 passed=N failed=0`.
 The native matrix registration is `tools/ports.tsv` and
 `.github/workflows/ports-native.yml`.
