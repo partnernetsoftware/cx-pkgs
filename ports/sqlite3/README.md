@@ -211,3 +211,10 @@ The native matrix registration is `tools/ports.tsv` and
 
 Code and fixtures are written independently; no upstream source was copied.
 License declaration pending review.
+
+## Native matrix
+
+Run 48275453566 at commit a8cbd08 passed on all six targets
+(lnx/x86_64, lnx/arm64, osx/x86_64, osx/arm64, win/x86_64, win/arm64):
+
+    PORT_NATIVE target=<target> port=sqlite3 commit=a8cbd08 result=PASS

@@ -50,3 +50,10 @@ cx -b lnx/x86_64 ports/zstd/tests/check-zstd.cx -o /tmp/check-zstd
 
 原生矩阵登记与批次见 `tools/ports.tsv` 和 `.github/workflows/ports-native.yml`。
 代码与夹具独立编写，未引入上游源码；许可及声明待核。
+
+## Native matrix
+
+Run 48275453566 at commit a8cbd08 passed on all six targets
+(lnx/x86_64, lnx/arm64, osx/x86_64, osx/arm64, win/x86_64, win/arm64):
+
+    PORT_NATIVE target=<target> port=zstd commit=a8cbd08 result=PASS

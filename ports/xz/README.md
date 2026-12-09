@@ -108,3 +108,10 @@ CX_ROOT=<unisacc> sh <unisacc>/gcc_cx.com ports/xz/tests/check-xz.cx -o /tmp/che
 Code and fixtures are written independently from the xz file format and
 LZMA2 specifications; no upstream source is copied. License statement
 pending review.
+
+## Native matrix
+
+Run 48275453566 at commit a8cbd08 passed on all six targets
+(lnx/x86_64, lnx/arm64, osx/x86_64, osx/arm64, win/x86_64, win/arm64):
+
+    PORT_NATIVE target=<target> port=xz commit=a8cbd08 result=PASS

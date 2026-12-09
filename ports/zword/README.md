@@ -167,3 +167,10 @@ field store, a direct field load, and an untracked-base fallback.
 
 Native matrix registration lives in `tools/ports.tsv` and
 `.github/workflows/ports-native.yml`.
+
+## Native matrix
+
+Run 48275453566 at commit a8cbd08 passed on all six targets
+(lnx/x86_64, lnx/arm64, osx/x86_64, osx/arm64, win/x86_64, win/arm64):
+
+    PORT_NATIVE target=<target> port=zword commit=a8cbd08 result=PASS
