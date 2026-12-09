@@ -19,6 +19,7 @@ zword decompile FILE NAME|ADDR [LEN]
                             # straight-line pseudo-C skeleton
 zword callgraph FILE        # CALLER -> CALLEE edges, sorted and deduplicated
 zword sigs FILE             # uint64_t/void NAME(uint64_t a0, ...) per function
+zword survey FILE           # decode coverage: funcs/insns/bytes/dotbyte/rate
 ```
 
 `functions` lists `STT_FUNC` symbols, plus `STT_NOTYPE` symbols that live in an
@@ -86,6 +87,11 @@ into the next case (once block boundaries are known) prints `/* fallthrough */`.
 An unreadable table or a shape that is not a clean switch keeps the
 `control flow not recovered` fallback.
 
+`survey` scans every function body with the decoder and prints
+`funcs=N insns=N bytes=M dotbyte=K rate=P%` plus the ten most common first bytes
+it could not decode.  `decompile` folds `xor r,r` to `r = 0` and `test r,r` into
+an `== 0`/`!= 0` condition.
+
 `sigs` infers each function's minimal SysV signature: the argument count is the
 highest argument register read before it is written, and the return type is
 `uint64_t` when `rax` is written, else `void`.  `decompile` also aggregates
@@ -121,7 +127,10 @@ cases cover an `fs:[0x28]` segment/SIB-absolute instruction, a plain SIB-absolut
 load, a leading `endbr64`, a backward `jcc` loop, a call/ret block, and an
 indirect jump.  The alternate drivers `gcc_cx.com` and `clang_cx.com` (with
 `CX_ROOT` pointing at a cx checkout) build the same files and reach
-`CHECK_ZWORD passed=80 failed=0`.  Array cases cover a byte load, a scaled
+`CHECK_ZWORD passed=86 failed=0`.  Decode coverage: on the local
+`libc.so.6` (x86-64) `survey` reports `funcs=2550 insns=199493 bytes=622188
+dotbyte=50013 rate=25%`; the largest undecoded first bytes are `0x00` (padding
+inside symbol ranges) and `0x0f` (SSE/AVX and other 0F-map forms).  Array cases cover a byte load, a scaled
 4-byte store, and a non-resolvable-index fallback; typed calls cover a
 two-argument callee and an indirect target; struct recovery also checks the
 typed local comment and the no-shared-layout path.  Signature cases cover a leaf, a three-argument
