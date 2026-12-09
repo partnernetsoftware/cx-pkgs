@@ -8,8 +8,8 @@ static void ck(int ok, const char *name) {
 }
 
 int main(void) {
-    const char *p1 = "/tmp/conform-fh-1.tmp";
-    const char *p2 = "/tmp/conform-fh-2.tmp";
+    const char *p1 = "conform-fh-1.tmp";
+    const char *p2 = "conform-fh-2.tmp";
     char buf[64];
     FILE *f, *g;
 
