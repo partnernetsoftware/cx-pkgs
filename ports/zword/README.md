@@ -13,6 +13,12 @@ zword bytes FILE ADDR LEN   # raw bytes of a virtual address range as hex
 zword calls FILE            # CALLER -> CALLEE for E8 rel32 direct calls
 zword disasm FILE NAME|ADDR [LEN]
                             # ADDR  BYTES  MNEMONIC OPERANDS, one line each
+zword cfg FILE NAME|ADDR [LEN]
+                            # BLOCK start-end then "  -> target" edges
+zword decompile FILE NAME|ADDR [LEN]
+                            # straight-line pseudo-C skeleton
+zword callgraph FILE        # CALLER -> CALLEE edges, sorted and deduplicated
+zword sigs FILE             # uint64_t/void NAME(uint64_t a0, ...) per function
 ```
 
 `functions` lists `STT_FUNC` symbols, plus `STT_NOTYPE` symbols that live in an
@@ -31,6 +37,48 @@ rel32 targets print as a symbol name when a function symbol starts there and as
 `.byte 0xNN` and advances one byte.  `NAME` selects a symbol and defaults `LEN`
 to its size; a numeric `ADDR` requires `LEN` unless a symbol starts exactly
 there.
+
+`cfg` splits a function into basic blocks at direct branch targets, after
+conditional branches, and after `ret`/direct/indirect jumps, then prints each
+block as `BLOCK start-end` (inclusive addresses) followed by its outgoing
+`  -> target` edges (a symbol name when a function starts there, else `0x...`).
+A conditional branch yields two edges (taken and fallthrough); an indirect jump
+terminates the block with no edge.
+
+`decompile` recovers a C-like `void f(void) { ... }` skeleton.  It structures
+diamond conditionals (`if`, `if/else`, both branches returning, nested), a
+multi-block `while` (head test), and `do`/`while` loops (self-latch or head test
+at the latch); multi-latch, irreducible, or indirect-flow shapes keep the
+`/* control flow not recovered */` fallback.  Diamond paths are merged: a
+register keeps a value only when both paths agree, otherwise it falls back to
+the runtime register instead of borrowing one branch's write.  The condition
+text comes from the preceding `cmp`/`test` and the conditional branch opcode.
+Assignment RHS values are parenthesized by precedence, and 8/16/32-bit writes
+are shown with `(uint8_t)`/`(uint16_t)`/`(uint32_t)` casts.  It tracks
+symbolic expressions over registers, maps
+`rdi`/`rsi`/`rdx`/`rcx`/`r8`/`r9` to `a0..a5` at entry, maps `[rbp-disp]` and
+`[rsp+disp]` to locals `v_<abs disp>`, prints `call name(args)` with the written
+argument registers, and `ret` as `return rax;`.  `mov`/`movzx`/`movsx`/`movsxd`,
+`lea`, arithmetic, shifts, and `inc`/`dec` become assignments; `cmp`/`test`/
+`push`/`pop` become comments; unknown bytes print `/* 0xADDR: bytes */` and
+`endbr64`/`nop` are skipped.  If the function branches, only the entry block is
+printed followed by `/* control flow not recovered */`.
+
+`callgraph` scans every function body for direct `E8` calls and prints
+`CALLER -> CALLEE` for targets that start at a function symbol, sorted by caller
+then callee and deduplicated; indirect calls are skipped.  `decompile` also
+tracks argument pointers: `lea reg, [arg+disp]` records `p_<arg>+disp`, and
+`mov` loads/stores through an argument or tracked-pointer base print
+`p_<arg>->f_<disp>`; other memory bases keep the raw fallback expression.
+
+`sigs` infers each function's minimal SysV signature: the argument count is the
+highest argument register read before it is written, and the return type is
+`uint64_t` when `rax` is written, else `void`.  `decompile` also aggregates
+`p_aN->f_off` accesses from the function and its direct callees; when one
+argument pointer has at least two consistent field offsets it prints a
+recovered layout as a comment before the body, e.g.
+`/* struct s_a0 { uint64_t f_8; uint32_t f_16; }; */` (fields sorted by offset;
+conflicting widths or a single offset suppress it).
 
 Accepted input: ELF64, two's-complement little-endian.  Anything else (bad
 magic, ELF32, big-endian, truncated header, non-regular file) exits 2 with a
@@ -53,10 +101,22 @@ ordering and format, byte ranges, direct calls, missing symbol table, bad magic,
 truncation, ELF32 refusal, big-endian refusal, the 16 MiB limit, and a directory
 operand.  Disassembly cases cover a prologue sequence, an unknown byte, a
 truncated tail, an explicit address range, default `LEN` from the symbol size,
-call-target resolution, a bad symbol name, and an oversize request.  The
-alternate drivers `gcc_cx.com` and `clang_cx.com` (with `CX_ROOT` pointing at a
-cx checkout) build the same files and reach
-`CHECK_ZWORD passed=20 failed=0`.
+call-target resolution, a bad symbol name, and an oversize request.  Control-flow
+cases cover an `fs:[0x28]` segment/SIB-absolute instruction, a plain SIB-absolute
+load, a leading `endbr64`, a backward `jcc` loop, a call/ret block, and an
+indirect jump.  The alternate drivers `gcc_cx.com` and `clang_cx.com` (with
+`CX_ROOT` pointing at a cx checkout) build the same files and reach
+`CHECK_ZWORD passed=64 failed=0`.  Signature cases cover a leaf, a three-argument
+function, and `void` vs `uint64_t`; struct recovery covers a layout aggregated
+from two callees and a no-shared-layout function.  Decompile cases cover a leaf arithmetic
+function, a stack local, a two-argument call with return, an unknown-byte
+comment, a leading `endbr64` skip, `if` without else, `if/else` with a join,
+both branches returning, a nested `if`, a `do`/`while` loop, a multi-block
+`while`, the diamond path-merge, a precedence fixture, a width-truncation
+fixture, a multi-latch bailout, and the irreducible fallback comment.  The call
+graph is checked on a three-node fixture (dedup, self-recursion, skipped
+indirect call) and a simple fixture; struct hints cover an `lea`+field load, a
+field store, a direct field load, and an untracked-base fallback.
 
 Native matrix registration lives in `tools/ports.tsv` and
 `.github/workflows/ports-native.yml`.
