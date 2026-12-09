@@ -17,6 +17,8 @@ workaround that lives in the port today.
 | DOUBLE-BE-FMT | No double big-endian bit conversion and no integral-REAL formatting helper | sqlite3 reverses bytes by hand and appends `.0` to `%g` | cx |
 | DEVSVC-FRM-ROOT | `devsvc f rm` roots at the unisacc checkout, so it cannot remove files in a sibling cx-pkgs checkout | zword used a temporary in-repo cx script to remove its scratch file | devsvc |
 | STACK-GATE-AGGREGATE | `check-port-stack` rejects a single local array over 32768 bytes but not an aggregate frame | the hex-bytes check held 8K+16K+16K+12K locals; its win/arm64 run faulted with -1073741795 until the buffers became static | tooling |
+| HARNESS-STDIN-LARGE | `ph_run` fills the stdin pipe before the child runs, so a fixture larger than the pipe capacity deadlocks | zstd moved its 1.5 MiB stdin cases to file inputs | tooling |
+| HOST-TOOL-IN-CHECK | checks cannot depend on host tools such as `xz -t` or `zstd`; native runners do not have them | xz removed the host `xz -t` assertion and keeps system interop as local evidence only | tooling |
 
 The inline-assembly gap is the load-bearing one for the owner's "asm
 optimization" direction.  Until cx gains inline asm or the assembler covers
