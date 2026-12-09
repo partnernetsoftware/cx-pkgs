@@ -946,6 +946,778 @@ static void zput_block(int last, int type, long size) {
     zput((unsigned char)((h >> 16) & 0xFF));
 }
 
+/* ---- LZ77 sequence encoder (predefined FSE tables) ---- */
+
+typedef struct { int u, base, nb; } ERow;
+typedef struct { unsigned long long val; int nb; } TBits;
+
+static ERow erLL[36 * 64], erOF[29 * 64], erML[53 * 64];
+static int erLLn[36], erOFn[29], erMLn[53];
+static int er_built;
+
+static void enc_rows(ERow *rows, int *rn, const FseEnt *dec, int size, int maxsym) {
+    int s, u;
+    for (s = 0; s <= maxsym; s++) rn[s] = 0;
+    for (u = 0; u < size; u++) {
+        s = dec[u].sym;
+        if (s >= 0 && s <= maxsym) {
+            ERow *r = &rows[s * 64 + rn[s]++];
+            r->u = u; r->base = dec[u].base; r->nb = dec[u].nbits;
+        }
+    }
+}
+
+static int er_build_all(void) {
+    FseEnt a[64], b[64], c[64];
+    if (er_built) return 0;
+    if (fse_build(a, zLLdef, 36, 6) || fse_build(b, zOFdef, 29, 5) ||
+        fse_build(c, zMLdef, 53, 6)) return -1;
+    enc_rows(erLL, erLLn, a, 64, 35);
+    enc_rows(erOF, erOFn, b, 32, 28);
+    enc_rows(erML, erMLn, c, 64, 52);
+    er_built = 1;
+    return 0;
+}
+
+static int enc_type(const ERow *rows, const int *rn, const int *syms, int n,
+                    int *init_state, TBits *tr) {
+    int ns = -1, i;
+    for (i = n - 1; i >= 0; i--) {
+        int s = syms[i];
+        if (i == n - 1) {
+            if (rn[s] < 1) return -1;
+            ns = rows[s * 64].u;
+        } else {
+            int j, nr = rn[s], found = 0;
+            for (j = 0; j < nr; j++) {
+                const ERow *r = &rows[s * 64 + j];
+                int width = 1 << r->nb;
+                if (ns >= r->base && ns < r->base + width) {
+                    tr[i].val = (unsigned long long)(ns - r->base);
+                    tr[i].nb = r->nb;
+                    ns = r->u;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) return -1;
+        }
+    }
+    if (ns < 0) return -1;
+    *init_state = ns;
+    return 0;
+}
+
+static unsigned char ebits[4194304];
+static long ebn;
+
+static int eput(unsigned long long v, int n) {
+    int k;
+    if (ebn + n > (long)sizeof ebits) return -1;
+    for (k = n - 1; k >= 0; k--) ebits[ebn++] = (unsigned char)((v >> k) & 1u);
+    return 0;
+}
+
+/* pack the decoder-read bit order into bytes (final-1 flag at the top) */
+static int pack_bits(unsigned char *dst, long cap) {
+    long L = ebn, bytes = (L + 1 + 7) / 8, j;
+    if (bytes > cap) return -1;
+    for (j = 0; j < bytes; j++) dst[j] = 0;
+    for (j = 0; j < L; j++) if (ebits[L - 1 - j]) dst[j >> 3] |= (unsigned char)(1u << (j & 7));
+    dst[L >> 3] |= (unsigned char)(1u << (L & 7));
+    return (int)bytes;
+}
+
+static int ll_code_of(long ll, int *base, int *bits) {
+    int c;
+    for (c = 0; c < 36; c++) {
+        long b = (long)zLLbase[c];
+        int nb = zLLbits[c];
+        if (ll >= b && ll < b + (1L << nb)) { *base = (int)b; *bits = nb; return c; }
+    }
+    return -1;
+}
+
+static int ml_code_of(long ml, int *base, int *bits) {
+    int c;
+    for (c = 0; c < 53; c++) {
+        long b = (long)zMLbase[c];
+        int nb = zMLbits[c];
+        if (ml >= b && ml < b + (1L << nb)) { *base = (int)b; *bits = nb; return c; }
+    }
+    return -1;
+}
+
+#define LZ_MAXSEQ 65536
+static long sLL[LZ_MAXSEQ], sML[LZ_MAXSEQ], sOV[LZ_MAXSEQ];
+static int sLLsym[LZ_MAXSEQ], sMLsym[LZ_MAXSEQ], sOFsym[LZ_MAXSEQ];
+static int sLLx[LZ_MAXSEQ], sMLx[LZ_MAXSEQ], sOFx[LZ_MAXSEQ];
+static int sLLb[LZ_MAXSEQ], sMLb[LZ_MAXSEQ], sOFb[LZ_MAXSEQ];
+static TBits tll[LZ_MAXSEQ], tml[LZ_MAXSEQ], tof[LZ_MAXSEQ];
+static unsigned char zlit_enc[LIT_MAX];
+static unsigned char zblock[600000];
+static long zchain[65536];
+static int zprev[262144];
+#define ZCHAIN_MASK 0x3FFFFL
+#define ZCHAIN_DEPTH 32
+static long zframe_n;
+
+static unsigned hash3(const unsigned char *p) {
+    unsigned h = (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16);
+    h = (h * 2654435761u) >> 16;
+    return h & 0xFFFFu;
+}
+
+/* Build a compressed block (literals + predefined-mode sequences).
+   Returns content length in zblock, or -1 when not representable. */
+/* ---- Huffman literal encoder ---- */
+
+static int hf_freq[256], hf_len[256], hf_code[256], hf_maxbits, hf_last;
+static int hf_w[256];
+static int pv_len[256], pv_code[256], pv_maxbits, pv_last, pv_valid;
+static int nc_len[256], nc_code[256], nc_valid; /* candidate tree, committed only if used */
+static unsigned char zhbuf[220000];
+static unsigned char lsec[400000], lbest[400000];
+static unsigned char dwbuf[256];
+static unsigned char zbuf_seq[400000];
+static unsigned char sseq[600000];
+
+/* Length-limited (<=11) Huffman lengths via a tree plus zlib-style overflow fix.
+   Fills hf_len/hf_code/hf_w/hf_maxbits/hf_last; returns max bits or -1. */
+static int huf_lengths(void) {
+    long w[512];
+    int left[512], right[512], parent[512];
+    int syms[256], m = 0, s, i, nodes, maxd = 0, overflow = 0;
+    int bl[16], k, idx;
+    for (s = 0; s < 256; s++) if (hf_freq[s] > 0) syms[m++] = s;
+    if (m < 2) return -1;
+    for (i = 0; i < m; i++) { w[i] = hf_freq[syms[i]]; left[i] = right[i] = parent[i] = -1; }
+    nodes = m;
+    for (;;) {
+        int a = -1, b = -1;
+        for (i = 0; i < nodes; i++) {
+            if (parent[i] != -1) continue;
+            if (a < 0 || w[i] < w[a]) { b = a; a = i; }
+            else if (b < 0 || w[i] < w[b]) b = i;
+        }
+        if (b < 0) break;
+        w[nodes] = w[a] + w[b]; left[nodes] = a; right[nodes] = b; parent[nodes] = -1;
+        parent[a] = nodes; parent[b] = nodes;
+        nodes++;
+    }
+    for (i = 0; i < 16; i++) bl[i] = 0;
+    for (i = 0; i < m; i++) {
+        int d = 0, x = i;
+        while (parent[x] != -1) { x = parent[x]; d++; }
+        if (d > 11) { d = 11; overflow++; }
+        bl[d]++;
+        if (d > maxd) maxd = d;
+    }
+    while (overflow > 0) {
+        int bits = 10;
+        while (bits > 0 && bl[bits] == 0) bits--;
+        if (bits == 0) return -1;
+        bl[bits]--; bl[bits + 1] += 2; bl[11]--; overflow -= 2;
+    }
+    for (i = 1; i < m; i++) {
+        int v = syms[i], j = i - 1;
+        while (j >= 0 && hf_freq[syms[j]] > hf_freq[v]) { syms[j + 1] = syms[j]; j--; }
+        syms[j + 1] = v;
+    }
+    for (s = 0; s < 256; s++) hf_len[s] = 0;
+    idx = 0;
+    for (k = 11; k >= 1; k--) {
+        int c;
+        for (c = 0; c < bl[k]; c++) hf_len[syms[idx++]] = k;
+    }
+    if (idx != m) return -1;
+    maxd = 0;
+    for (s = 0; s < 256; s++) if (hf_len[s] > maxd) maxd = hf_len[s];
+    hf_maxbits = maxd;
+    {
+        unsigned code = 0;
+        int L;
+        for (L = hf_maxbits; L >= 1; L--) {
+            for (s = 0; s < 256; s++) if (hf_len[s] == L) hf_code[s] = (int)code++;
+            code >>= 1;
+        }
+    }
+    hf_last = 0;
+    for (s = 0; s < 256; s++) if (hf_len[s]) hf_last = s;
+    {
+        unsigned long long kraft = 0, want = 1ULL << hf_maxbits;
+        for (s = 0; s < 256; s++) if (hf_len[s]) kraft += 1ULL << (hf_maxbits - hf_len[s]);
+        if (kraft != want) return -1;
+    }
+    for (s = 0; s < 256; s++) hf_w[s] = hf_len[s] ? hf_maxbits + 1 - hf_len[s] : 0;
+    return hf_maxbits;
+}
+
+static int huff_streams(const unsigned char *lit, long n, const int *len, const int *code,
+                        int nstreams, long *sizes, unsigned char *dst, long cap) {
+    long off = 0;
+    int st;
+    for (st = 0; st < nstreams; st++) {
+        long start, cnt, i;
+        int nb;
+        if (nstreams == 1) { start = 0; cnt = n; }
+        else {
+            long seg = (n + 3) / 4;
+            start = (long)st * seg;
+            cnt = st == 3 ? n - 3 * seg : seg;
+        }
+        ebn = 0;
+        for (i = 0; i < cnt; i++) {
+            int s = lit[start + i];
+            if (!len[s]) return -1;
+            if (eput((unsigned long long)(unsigned)code[s], len[s])) return -1;
+        }
+        nb = pack_bits(dst + off, cap - off);
+        if (nb < 0) return -1;
+        sizes[st] = nb;
+        off += nb;
+    }
+    return (int)off;
+}
+
+static int lit_hdr(unsigned char *d, long regen, int type) {
+    if (regen <= 31) { d[0] = (unsigned char)(type | (regen << 3)); return 1; }
+    if (regen <= 4095) {
+        d[0] = (unsigned char)(type | 0x04 | ((regen & 0xF) << 4));
+        d[1] = (unsigned char)(regen >> 4); return 2;
+    }
+    d[0] = (unsigned char)(type | 0x0C | ((regen & 0xF) << 4));
+    d[1] = (unsigned char)(regen >> 4);
+    d[2] = (unsigned char)(regen >> 12); return 3;
+}
+
+static int comp_lit_hdr(unsigned char *d, int type, int nstreams, long regen, long comp) {
+    unsigned long long v;
+    if (nstreams == 1) {
+        int i;
+        if (regen > 1023 || comp > 1023) return -1;
+        v = (unsigned)type | ((unsigned)regen << 4) | ((unsigned long long)comp << 14);
+        for (i = 0; i < 3; i++) d[i] = (unsigned char)((v >> (8 * i)) & 0xFF);
+        return 3;
+    }
+    {
+        int nb;
+        if (regen <= 1023 && comp <= 1023) {
+            v = (unsigned)type | (1u << 2) | ((unsigned)regen << 4) |
+                ((unsigned long long)comp << 14);
+            nb = 3;
+        } else if (regen <= 16383 && comp <= 16383) {
+            v = (unsigned)type | (2u << 2) | ((unsigned)regen << 4) |
+                ((unsigned long long)comp << 18);
+            nb = 4;
+        } else if (regen <= 262143 && comp <= 262143) {
+            v = (unsigned)type | (3u << 2) | ((unsigned)regen << 4) |
+                ((unsigned long long)comp << 22);
+            nb = 5;
+        } else return -1;
+        { int i; for (i = 0; i < nb; i++) d[i] = (unsigned char)((v >> (8 * i)) & 0xFF); }
+        return nb;
+    }
+}
+
+/* Choose raw / RLE / Huffman (new tree) / treeless literals; returns section bytes. */
+/* FSE-compressed Huffman weights (defined after the FSE table writer). */
+static int huf_weights_fse(const int *wl, int nw, unsigned char *dst);
+
+static int build_literals(const unsigned char *lit, long n, unsigned char *dst, long cap) {
+    long sizes[4], best_len = -1;
+    int nstreams, i, s, j;
+    if (n == 0) {
+        dst[0] = 0;
+        return 1;
+    }
+    /* raw */
+    {
+        int h = lit_hdr(lbest, n, 0);
+        for (i = 0; i < n; i++) lbest[h + i] = lit[i];
+        best_len = h + n;
+    }
+    /* RLE */
+    {
+        int same = 1;
+        for (i = 1; i < n; i++) if (lit[i] != lit[0]) { same = 0; break; }
+        if (same) {
+            int h = lit_hdr(lsec, n, 1);
+            lsec[h] = lit[0];
+            if (h + 1 < best_len) {
+                best_len = h + 1;
+                for (i = 0; i < best_len; i++) lbest[i] = lsec[i];
+            }
+        }
+    }
+    for (s = 0; s < 256; s++) hf_freq[s] = 0;
+    for (i = 0; i < n; i++) hf_freq[lit[i]]++;
+    {
+        int newok = huf_lengths() > 0 && hf_last >= 1;
+        int fsew = 0, wlen = 0, hdrsz = 0;
+        int reuseok = pv_valid;
+        if (newok) {
+            if (hf_last <= 128) {
+                hdrsz = 1 + (hf_last + 1) / 2;
+            } else {
+                int wl[256];
+                for (j = 0; j < hf_last; j++) wl[j] = hf_w[j];
+                wlen = huf_weights_fse(wl, hf_last, dwbuf);
+                if (wlen <= 0) newok = 0;
+                else { fsew = 1; hdrsz = 1 + wlen; }
+            }
+        }
+        if (reuseok) for (i = 0; i < n; i++) if (!pv_len[lit[i]]) { reuseok = 0; break; }
+        nstreams = n <= 512 ? 1 : 4;
+        if (newok) {
+            long stotal = huff_streams(lit, n, hf_len, hf_code, nstreams, sizes, zhbuf, (long)sizeof zhbuf);
+            if (stotal > 0) {
+                long comp = stotal + hdrsz + (nstreams == 4 ? 6 : 0);
+                int off = comp_lit_hdr(lsec, 2, nstreams, n, comp);
+                if (off > 0) {
+                    if (fsew) {
+                        lsec[off++] = (unsigned char)wlen;
+                        for (j = 0; j < wlen; j++) lsec[off++] = dwbuf[j];
+                    } else {
+                        lsec[off++] = (unsigned char)(127 + hf_last);
+                        for (j = 0; j < hf_last; j += 2) {
+                            int w0 = hf_w[j] & 0xF;
+                            int w1 = (j + 1 < hf_last) ? (hf_w[j + 1] & 0xF) : 0;
+                            lsec[off++] = (unsigned char)((w0 << 4) | w1);
+                        }
+                    }
+                    if (nstreams == 4) {
+                        long s1 = sizes[0], s2 = sizes[1], s3 = sizes[2];
+                        lsec[off++] = (unsigned char)(s1 & 0xFF); lsec[off++] = (unsigned char)((s1 >> 8) & 0xFF);
+                        lsec[off++] = (unsigned char)(s2 & 0xFF); lsec[off++] = (unsigned char)((s2 >> 8) & 0xFF);
+                        lsec[off++] = (unsigned char)(s3 & 0xFF); lsec[off++] = (unsigned char)((s3 >> 8) & 0xFF);
+                    }
+                    for (j = 0; j < stotal; j++) lsec[off + j] = zhbuf[j];
+                    off += stotal;
+                    if (off < best_len) {
+                        best_len = off;
+                        for (j = 0; j < off; j++) lbest[j] = lsec[j];
+                        for (j = 0; j < 256; j++) { nc_len[j] = hf_len[j]; nc_code[j] = hf_code[j]; }
+                        nc_valid = 1;
+                    }
+                }
+            }
+        }
+        if (reuseok) {
+            long stotal = huff_streams(lit, n, pv_len, pv_code, nstreams, sizes, zhbuf, (long)sizeof zhbuf);
+            if (stotal > 0) {
+                long comp = stotal + (nstreams == 4 ? 6 : 0);
+                int off = comp_lit_hdr(lsec, 3, nstreams, n, comp);
+                if (off > 0) {
+                    if (nstreams == 4) {
+                        long s1 = sizes[0], s2 = sizes[1], s3 = sizes[2];
+                        lsec[off++] = (unsigned char)(s1 & 0xFF); lsec[off++] = (unsigned char)((s1 >> 8) & 0xFF);
+                        lsec[off++] = (unsigned char)(s2 & 0xFF); lsec[off++] = (unsigned char)((s2 >> 8) & 0xFF);
+                        lsec[off++] = (unsigned char)(s3 & 0xFF); lsec[off++] = (unsigned char)((s3 >> 8) & 0xFF);
+                    }
+                    for (j = 0; j < stotal; j++) lsec[off + j] = zhbuf[j];
+                    off += stotal;
+                    if (off < best_len) {
+                        best_len = off;
+                        for (j = 0; j < off; j++) lbest[j] = lsec[j];
+                    }
+                }
+            }
+        }
+    }
+    if (best_len < 0 || best_len > cap) return -1;
+    for (i = 0; i < best_len; i++) dst[i] = lbest[i];
+    return (int)best_len;
+}
+
+/* ---- FSE sequence-table encoder ---- */
+
+static unsigned char fwbuf[8192];
+static long fwbits;
+static ERow e2LL[36 * 64], e2OF[29 * 64], e2ML[53 * 64];
+static int e2LLn[36], e2OFn[29], e2MLn[53];
+static unsigned char dLL[1024], dOF[1024], dML[1024];
+
+static void fw_init(void) {
+    long i;
+    fwbits = 0;
+    for (i = 0; i < (long)sizeof fwbuf; i++) fwbuf[i] = 0;
+}
+static void fw_put(unsigned v, int n) {
+    int i;
+    for (i = 0; i < n; i++) {
+        if ((v >> i) & 1u) fwbuf[fwbits >> 3] |= (unsigned char)(1u << (fwbits & 7));
+        fwbits++;
+    }
+}
+
+/* Emit an FSE distribution table (inverse of fse_read_table). */
+static int fse_write_table(const short *norm, int nsym, int al, unsigned char *dst) {
+    int remaining, threshold, nbits, s;
+    long bytes;
+    fw_init();
+    fw_put((unsigned)(al - 5), 4);
+    remaining = (1 << al) + 1;
+    threshold = 1 << al;
+    nbits = al + 1;
+    for (s = 0; s < nsym && remaining > 1; s++) {
+        int count = norm[s];
+        int v = count < 0 ? 0 : count + 1;
+        int m = (2 * threshold - 1) - remaining;
+        if (v < m) fw_put((unsigned)v, nbits - 1);
+        else if (v < threshold) fw_put((unsigned)v, nbits);
+        else fw_put((unsigned)(v + m), nbits);
+        remaining -= count < 0 ? -count : count;
+        while (remaining < threshold) { nbits--; threshold >>= 1; }
+        if (count == 0) {
+            int k = 0, rem;
+            while (s + 1 + k < nsym && norm[s + 1 + k] == 0) k++;
+            rem = k;
+            while (rem >= 3) { fw_put(3, 2); rem -= 3; }
+            fw_put((unsigned)rem, 2);
+            s += k;
+        }
+    }
+    bytes = (fwbits + 7) / 8;
+    { long i; for (i = 0; i < bytes; i++) dst[i] = fwbuf[i]; }
+    return (int)bytes;
+}
+
+static int fse_normalize(const int *hist, int maxsym, int al, short *norm, int *out_nsym) {
+    int size = 1 << al, s, m = 0, maxs = -1, sum = 0;
+    long total = 0;
+    for (s = 0; s <= maxsym; s++) { if (hist[s] > 0) { m++; maxs = s; total += hist[s]; } }
+    if (m < 1 || m > size || total <= 0) return -1;
+    for (s = 0; s <= maxsym; s++) norm[s] = 0;
+    for (s = 0; s <= maxsym; s++) if (hist[s] > 0) {
+        long v = (long)hist[s] * size / total;
+        if (v < 1) v = 1;
+        norm[s] = (short)v; sum += (int)v;
+    }
+    while (sum < size) {
+        int best = -1;
+        for (s = 0; s <= maxsym; s++) if (hist[s] > 0 && (best < 0 || hist[s] > hist[best])) best = s;
+        norm[best]++; sum++;
+    }
+    while (sum > size) {
+        int best = -1;
+        for (s = 0; s <= maxsym; s++) if (norm[s] > 1 && (best < 0 || hist[s] > hist[best])) best = s;
+        if (best < 0) return -1;
+        norm[best]--; sum--;
+    }
+    *out_nsym = maxs + 1;
+    return 0;
+}
+
+static long trial_bits(const ERow *rows, const int *rn, int al, const int *syms, int n,
+                       int *init, TBits *tr) {
+    long b;
+    int i;
+    if (enc_type(rows, rn, syms, n, init, tr)) return -1;
+    b = al;
+    for (i = 0; i < n - 1; i++) b += tr[i].nb;
+    return b;
+}
+
+/* Choose predefined / RLE / FSE for one symbol type; fills the chosen encoding. */
+static int choose_table(const int *syms, int n, int maxsym, int maxal, int defal,
+                        const ERow *defrows, const int *defrn, ERow *frows, int *frn,
+                        unsigned char *desc, int *out_mode, int *out_al, int *out_init,
+                        TBits *tr, int *out_rlesym) {
+    int hist[512], s, i, distinct = 0, bestmode = 0, bestal = defal, bestinit = 0;
+    long bestcost = -1;
+    int dlen = 0;
+    for (s = 0; s <= maxsym; s++) hist[s] = 0;
+    for (i = 0; i < n; i++) hist[syms[i]]++;
+    for (s = 0; s <= maxsym; s++) if (hist[s] > 0) distinct++;
+    /* predefined */
+    {
+        int init;
+        long bits = trial_bits(defrows, defrn, defal, syms, n, &init, tr);
+        if (bits >= 0) { bestcost = bits; bestmode = 0; bestal = defal; bestinit = init; }
+    }
+    /* RLE */
+    if (distinct == 1) {
+        long cost = 8;
+        if (bestcost < 0 || cost < bestcost) { bestcost = cost; bestmode = 1; bestal = 0; out_rlesym[0] = syms[0]; }
+    }
+    /* FSE */
+    if (distinct >= 2) {
+        int al0 = 5;
+        while ((1 << al0) < distinct) al0++;
+        if (al0 <= maxal) {
+            short norm[512];
+            int nsym;
+            if (fse_normalize(hist, maxsym, al0, norm, &nsym) == 0) {
+                FseEnt dec[512];
+                if (fse_build(dec, norm, nsym, al0) == 0) {
+                    int init;
+                    long bits;
+                    enc_rows(frows, frn, dec, 1 << al0, maxsym);
+                    bits = trial_bits(frows, frn, al0, syms, n, &init, tr);
+                    if (bits >= 0) {
+                        dlen = fse_write_table(norm, nsym, al0, desc);
+                        if (dlen > 0) {
+                            short chk[512];
+                            int cns = 0, cal = 0, q;
+                            long ru = fse_read_table(desc, dlen, chk, &cns, &cal, maxal);
+                            int same = ru >= 0 && cal == al0 && cns == nsym;
+                            for (q = 0; same && q < nsym; q++) if (chk[q] != norm[q]) same = 0;
+                            if (!same) dlen = 0; /* writer self-check: keep predefined */
+                        }
+                        if (dlen > 0 && (bestcost < 0 || (long)dlen * 8 + bits < bestcost)) {
+                            bestcost = (long)dlen * 8 + bits;
+                            bestmode = 2; bestal = al0; bestinit = init;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /* re-run enc_type for the chosen mode so tr/init match it */
+    if (bestmode == 0) {
+        if (trial_bits(defrows, defrn, defal, syms, n, &bestinit, tr) < 0) return -1;
+        bestal = defal;
+    } else if (bestmode == 2) {
+        /* frows currently holds the al0 table (the only FSE table tried) */
+        if (trial_bits(frows, frn, bestal, syms, n, &bestinit, tr) < 0) return -1;
+    } else {
+        int j;
+        bestinit = 0;
+        for (j = 0; j < n - 1; j++) { tr[j].val = 0; tr[j].nb = 0; }
+    }
+    *out_mode = bestmode; *out_al = bestal; *out_init = bestinit;
+    return dlen;
+}
+
+/* Two-state FSE encoding of a Huffman weight list (decoder huf_weights). */
+static int huf_weights_fse(const int *wl, int nw, unsigned char *dst) {
+    int hist[16], rn[16], s, i, distinct = 0, al = 5, nsym = 0;
+    short norm[16];
+    FseEnt dec[64];
+    ERow rows[16 * 64];
+    static int S1[256], S2[256];
+    TBits t1[256], t2[256];
+    int T1, T2, init1, init2, dl, nb, j;
+    if (nw < 2) return -1;
+    for (s = 0; s < 16; s++) hist[s] = 0;
+    for (i = 0; i < nw; i++) { if (wl[i] < 0 || wl[i] > 15) return -1; hist[wl[i]]++; }
+    for (s = 0; s < 16; s++) if (hist[s] > 0) distinct++;
+    if (distinct < 2) return -1;
+    if (fse_normalize(hist, 15, al, norm, &nsym)) return -1;
+    if (fse_build(dec, norm, nsym, al)) return -1;
+    enc_rows(rows, rn, dec, 1 << al, 15);
+    dl = fse_write_table(norm, nsym, al, dst);
+    if (dl <= 0) return -1;
+    T1 = (nw + 1) / 2;
+    T2 = nw / 2;
+    for (i = 0; i < T1; i++) S1[i] = wl[2 * i];
+    for (i = 0; i < T2; i++) S2[i] = wl[2 * i + 1];
+    if (enc_type(rows, rn, S1, T1, &init1, t1)) return -1;
+    if (T2 > 0 && enc_type(rows, rn, S2, T2, &init2, t2)) return -1;
+    ebn = 0;
+    if (eput((unsigned)init1, al) || eput((unsigned)init2, al)) return -1;
+    for (j = 0; j < T1 || j < T2; j++) {
+        if (j < T1 - 1 && eput(t1[j].val, t1[j].nb)) return -1;
+        if (j < T2 - 1 && eput(t2[j].val, t2[j].nb)) return -1;
+    }
+    nb = pack_bits(dst + dl, 128 - dl);
+    if (nb < 0 || dl + nb > 127) return -1;
+    {   /* self-check: the decoder's own weight path must reproduce the list */
+        short n2[16]; int ns2 = 0, al2 = 0, nwc = 0, q, same;
+        unsigned char wc[256];
+        long tu = fse_read_table(dst, dl, n2, &ns2, &al2, 6);
+        if (tu < 0) return -1;
+        if (fse_build(ztW, n2, ns2, al2)) return -1;
+        if (huf_weights(dst + dl, nb, al2, wc, &nwc)) return -1;
+        same = nwc == nw;
+        for (q = 0; same && q < nw; q++) if (wc[q] != (unsigned char)wl[q]) same = 0;
+        if (!same) return -1;
+    }
+    return dl + nb;
+}
+
+/* Best match at absolute frame position pos, limited to maxl bytes. */
+static long match_at(long pos, long maxl, long r1, long r2, long r3, long *outd) {
+    const unsigned char *p = zin;
+    unsigned h = hash3(p + pos);
+    long cand = zchain[h], best = 0, d = 0;
+    int probes = 0;
+    while (cand >= 0 && probes < ZCHAIN_DEPTH) {
+        long off = pos - cand;
+        if (off <= 0) break;
+        if (p[cand] == p[pos] && p[cand + 1] == p[pos + 1] && p[cand + 2] == p[pos + 2]) {
+            long l = 3;
+            while (l < maxl && p[cand + l] == p[pos + l]) l++;
+            if (l > best) { best = l; d = off; }
+            if (best >= maxl) break;
+        }
+        {
+            long nx = zprev[cand & ZCHAIN_MASK];
+            if (nx >= cand || nx < 0) break;
+            cand = nx;
+        }
+        probes++;
+    }
+    {
+        long reps[3]; int k;
+        reps[0] = r1; reps[1] = r2; reps[2] = r3;
+        for (k = 0; k < 3; k++) {
+            long dd = reps[k], l = 0;
+            if (dd <= 0 || dd > pos) continue;
+            while (l < maxl && p[pos - dd + l] == p[pos + l]) l++;
+            if (l >= 3 && l >= best) { best = l; d = dd; }
+        }
+    }
+    *outd = d;
+    return best;
+}
+
+static int lz77_block(long base, long n, long r1, long r2, long r3,
+                      long *o1, long *o2, long *o3) {
+    const unsigned char *p = zin;
+    long i = 0, lit_start = 0, litn = 0, nseq = 0, k;
+    int llbase, llbits, mlbase, mlbits, ofbase, ofbits;
+    int initLL, initOF, initML, packed, off;
+    if (n < 4) return -1;
+    if (er_build_all()) return -1;
+    nc_valid = 0;
+    while (i + 3 <= n) {
+        long pos = base + i;
+        long maxl = n - i;
+        long best_d = 0, best_len;
+        int lazy = 0;
+        best_len = match_at(pos, maxl, r1, r2, r3, &best_d);
+        if (best_len >= 3 && i + 4 <= n) {
+            long d2;
+            long b2 = match_at(pos + 1, n - (i + 1), r1, r2, r3, &d2);
+            if (b2 >= best_len + 1) lazy = 1;
+        }
+        {
+            unsigned h = hash3(p + pos);
+            zprev[pos & ZCHAIN_MASK] = (int)zchain[h];
+            zchain[h] = pos;
+        }
+        if (lazy) { i++; continue; }
+        if (best_len >= 3) {
+            long ll = i - lit_start, ov;
+            int lc, mc;
+            if (nseq >= LZ_MAXSEQ) return -1;
+            for (k = 0; k < ll; k++) zlit_enc[litn++] = p[base + lit_start + k];
+            mc = ml_code_of(best_len, &mlbase, &mlbits);
+            if (mc < 0) return -1;
+            /* choose the offset value: repeat 1..3 when it matches */
+            ov = best_d + 3;
+            if (ll == 0) {
+                if (best_d == r2) ov = 1;
+                else if (best_d == r3) ov = 2;
+                else if (best_d == r1 - 1) ov = 3;
+            } else {
+                if (best_d == r1) ov = 1;
+                else if (best_d == r2) ov = 2;
+                else if (best_d == r3) ov = 3;
+            }
+            /* update repeat offsets exactly as the decoder does */
+            if (ov > 3) {
+                long d = ov - 3;
+                r3 = r2; r2 = r1; r1 = d;
+            } else {
+                int rv = (int)ov + (ll == 0 ? 1 : 0);
+                if (rv == 1) { /* no change */ }
+                else if (rv == 2) { long t = r2; r2 = r1; r1 = t; }
+                else if (rv == 3) { long t = r3; r3 = r2; r2 = r1; r1 = t; }
+                else { long d = r1 - 1; r3 = r2; r2 = r1; r1 = d; }
+            }
+            lc = ll_code_of(ll, &llbase, &llbits);
+            if (lc < 0) return -1;
+            ofbits = zhb((unsigned long long)ov);
+            ofbase = 1 << ofbits;
+            sLL[nseq] = ll; sML[nseq] = best_len; sOV[nseq] = ov;
+            sLLsym[nseq] = lc; sMLsym[nseq] = mc; sOFsym[nseq] = ofbits;
+            sLLb[nseq] = llbase; sLLx[nseq] = (int)(ll - llbase);
+            sMLb[nseq] = mlbase; sMLx[nseq] = (int)(best_len - mlbase);
+            sOFb[nseq] = ofbase; sOFx[nseq] = (int)(ov - ofbase);
+            nseq++;
+            for (k = 1; k < best_len; k++) {
+                long q = pos + k;
+                if (q + 3 <= zframe_n) {
+                    unsigned hq = hash3(p + q);
+                    zprev[q & ZCHAIN_MASK] = (int)zchain[hq];
+                    zchain[hq] = q;
+                }
+            }
+            i += best_len;
+            lit_start = i;
+        } else {
+            i++;
+        }
+    }
+    for (k = lit_start; k < n; k++) zlit_enc[litn++] = p[base + k];
+    {
+        int seqbytes = 0;
+        if (nseq > 0) {
+            int mLL, mOF, mML, aL, aO, aM, iL, iO, iM, rleLL = 0, rleOF = 0, rleML = 0;
+            int dL, dO, dM, hdr = 0, nb;
+            dL = choose_table(sLLsym, (int)nseq, 35, 9, 6, erLL, erLLn, e2LL, e2LLn,
+                              dLL, &mLL, &aL, &iL, tll, &rleLL);
+            if (dL < 0) return -1;
+            dO = choose_table(sOFsym, (int)nseq, 28, 8, 5, erOF, erOFn, e2OF, e2OFn,
+                              dOF, &mOF, &aO, &iO, tof, &rleOF);
+            if (dO < 0) return -1;
+            dM = choose_table(sMLsym, (int)nseq, 52, 9, 6, erML, erMLn, e2ML, e2MLn,
+                              dML, &mML, &aM, &iM, tml, &rleML);
+            if (dM < 0) return -1;
+            sseq[hdr++] = (unsigned char)((mLL << 6) | (mOF << 4) | (mML << 2));
+            if (mLL == 1) sseq[hdr++] = (unsigned char)rleLL;
+            else if (mLL == 2) { for (k = 0; k < dL; k++) sseq[hdr++] = dLL[k]; }
+            if (mOF == 1) sseq[hdr++] = (unsigned char)rleOF;
+            else if (mOF == 2) { for (k = 0; k < dO; k++) sseq[hdr++] = dOF[k]; }
+            if (mML == 1) sseq[hdr++] = (unsigned char)rleML;
+            else if (mML == 2) { for (k = 0; k < dM; k++) sseq[hdr++] = dML[k]; }
+            ebn = 0;
+            if (eput((unsigned)iL, aL) || eput((unsigned)iO, aO) || eput((unsigned)iM, aM))
+                return -1;
+            for (i = 0; i < nseq; i++) {
+                if (eput((unsigned long long)sOFx[i], sOFsym[i]) ||
+                    eput((unsigned long long)sMLx[i], zMLbits[sMLsym[i]]) ||
+                    eput((unsigned long long)sLLx[i], zLLbits[sLLsym[i]])) return -1;
+                if (i + 1 < nseq) {
+                    if (eput(tll[i].val, tll[i].nb) || eput(tml[i].val, tml[i].nb) ||
+                        eput(tof[i].val, tof[i].nb)) return -1;
+                }
+            }
+            nb = pack_bits(sseq + hdr, (long)sizeof sseq - hdr);
+            if (nb < 0) return -1;
+            hdr += nb;
+            seqbytes = hdr;
+            for (k = 0; k < seqbytes; k++) zbuf_seq[k] = sseq[k];
+        }
+        off = build_literals(zlit_enc, litn, zblock, (long)sizeof zblock);
+        if (off < 0) return -1;
+        if (nseq == 0) {
+            if (off + 1 > (long)sizeof zblock) return -1;
+            zblock[off++] = 0;            /* Number_of_Sequences == 0 */
+        } else {
+            if (nseq < 128) {
+                zblock[off++] = (unsigned char)nseq;
+            } else if (nseq < 0x7F00) {
+                zblock[off++] = (unsigned char)(0x80 | (nseq >> 8));
+                zblock[off++] = (unsigned char)(nseq & 0xFF);
+            } else {
+                long v = nseq - 0x7F00;
+                zblock[off++] = 255;
+                zblock[off++] = (unsigned char)(v & 0xFF);
+                zblock[off++] = (unsigned char)((v >> 8) & 0xFF);
+            }
+            if (off + seqbytes > (long)sizeof zblock) return -1;
+            for (k = 0; k < seqbytes; k++) zblock[off + k] = zbuf_seq[k];
+            off += seqbytes;
+        }
+    }
+    *o1 = r1; *o2 = r2; *o3 = r3;
+    return off;
+}
+
 static long compress_all(long n, int checksum) {
     long at = 0;
     int fcs_field, flag, i;
@@ -963,6 +1735,11 @@ static long compress_all(long n, int checksum) {
     if (n == 0) {
         zput_block(1, 0, 0);
     } else {
+        long r1 = 1, r2 = 4, r3 = 8;
+        long zk;
+        zframe_n = n;
+        pv_valid = 0;
+        for (zk = 0; zk < 65536; zk++) zchain[zk] = -1;
         while (at < n) {
             long remain = n - at;
             long chunk = remain > 131072 ? 131072 : remain;
@@ -976,8 +1753,21 @@ static long compress_all(long n, int checksum) {
                 zput_block(last, 1, chunk);
                 zput(zin[at]);
             } else {
-                zput_block(last, 0, chunk);
-                for (k = 0; k < chunk; k++) zput(zin[at + k]);
+                long best_cost = 3 + chunk, c1 = r1, c2 = r2, c3 = r3;
+                int clen = lz77_block(at, chunk, r1, r2, r3, &c1, &c2, &c3);
+                if (clen > 0 && 3 + clen < best_cost) {
+                    zput_block(last, 2, clen);
+                    for (k = 0; k < clen; k++) zput(zblock[k]);
+                    r1 = c1; r2 = c2; r3 = c3;
+                    if (nc_valid) {
+                        int q;
+                        for (q = 0; q < 256; q++) { pv_len[q] = nc_len[q]; pv_code[q] = nc_code[q]; }
+                        pv_valid = 1;
+                    }
+                } else {
+                    zput_block(last, 0, chunk);
+                    for (k = 0; k < chunk; k++) zput(zin[at + k]);
+                }
             }
             at += chunk;
         }

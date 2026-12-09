@@ -3,11 +3,23 @@
 `zstd [-d] [-c|--stdout] [-1..-9] [--no-check] [--] [FILE|-]`
 
 Without `-d` the port compresses FILE (or standard input when FILE is `-` or
-omitted) into a single Zstandard frame on standard output. Compression uses raw
-blocks and RLE blocks only, with the frame content size and, unless
-`--no-check` is given, the XXH64 (low 32 bits) content checksum. `-1`..`-9`,
-`-c` and `--stdout` are accepted as no-ops. This output decodes with the
-system zstd and with this port.
+omitted) into a single Zstandard frame on standard output. Each 128 KiB chunk
+is encoded as an LZ77 compressed block (bounded-depth hash-chain match finder
+with one-step lazy matching, minimum match 3, repeat-offset preference, and
+predefined/RLE/FSE LL/OF/ML sequence tables) and
+falls back to a raw or RLE block when that is not smaller. The match finder
+spans the whole frame within the window/size cap, so matches may reference
+earlier 128 KiB blocks; offsets are relative to the current output position and
+the repeat-offset history continues across blocks. Literals are stored as a
+raw, RLE, Huffman (1 or 4 streams, max 11 bits, weights in direct 4-bit or
+FSE-compressed form) or
+treeless section, whichever is smallest; a treeless section reuses the previous
+block's tree when it is not worse. Each sequence table (LL/OF/ML) is encoded in
+predefined, RLE or FSE mode, whichever is cheapest for the block. The
+frame carries
+the content size and, unless `--no-check` is given, the XXH64 (low 32 bits)
+content checksum. `-1`..`-9`, `-c` and `--stdout` are accepted as no-ops.
+Output decodes byte-identically with the system zstd and with this port.
 
 With `-d` the port decompresses a Zstandard stream (RFC 8878 subset) to
 standard output. Input is read from FILE or, when FILE is `-` or omitted, from
