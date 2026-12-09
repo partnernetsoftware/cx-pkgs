@@ -17,7 +17,7 @@ statement and dot command; statements without one are unchanged.  `rowid` is a
 pseudo-column usable in the SELECT list, WHERE, UPDATE ... WHERE and
 DELETE ... WHERE; it maps to the record rowid and compares as an integer.
 
-Slice 12 supports:
+Slice 13 supports:
 
 - the 100-byte header: magic, page size (512..65536), read/write format
   version, reserved space, page count;
@@ -74,8 +74,10 @@ Slice 12 supports:
   count and 4-byte page numbers (capacity page size / 4 - 2).  A DELETE collects
   the pages it frees and writes one deterministic trunk at commit, so the count
   always equals the slot count.  INSERT allocates a freelist page before
-  appending at EOF, so a freed page is reused without growing the file.  Page 1
-  is never recorded or returned by the allocator;
+  appending at EOF, so a freed page is reused without growing the file.  A slot
+  whose page number is below 2 or past the file is skipped and the trunk's count
+  is compacted, so a stale slot never yields page 1 or an out-of-range page.
+  Page 1 is never recorded or returned by the allocator;
 - read-side WAL replay: when `FILE-wal` exists, its header and frames are
   parsed (magic 0x377f0682/0x377f0683, version, page size, salts, rolling
   checksums), only frames with matching salts up to the last commit frame are
@@ -119,11 +121,15 @@ Not supported in slice 3 (rejected by name or out of grammar):
   index children were freed; guards now make that case fail safely ("cannot
   rebuild indexes") instead of corrupting the file, but the maintenance path
   stays disabled and such an index can become stale while the table stays
-  correct;
-- deleting an entire multi-level table: the root collapse after a wholly
-  emptied tree is still not correct (host integrity reports a malformed tree);
-  deleting a leaf whose parent keeps other children, reusing that page, and the
-  deterministic freelist trunk do preserve host integrity;
+  correct.  The failing invariant when re-enabled: after freeing the old index
+  children and rebuilding, an indexed lookup of a newly written key returns the
+  wrong row and host integrity reports a leaked page ("size is 0 but should be
+  1", "Page 9 is never used"), so the freed children and the new leaves still
+  cannot be reconciled in one transaction;
+- an emptied leaf is reported upward, so deleting every row of a multi-level
+  table now collapses the root interior page to an empty leaf and returns every
+  freed page to the freelist; host integrity_check passes and the file can grow
+  a new row from the freelist afterwards;
 - interior-page rebalancing (merging under-full pages), UPDATE that would need
   a page split or a different leaf, secure_delete/zeroing of deleted or updated
   payload bytes, and checkpointing or creating WAL frames (WAL replay is
@@ -175,7 +181,10 @@ INSERT reuses without growing the file, and a mixed INSERT/UPDATE/DELETE on an
 indexed table with index and scan lookups agreeing.  Slice-12 cases add rowid in
 SELECT, WHERE, UPDATE and DELETE, a page-1 magic check after those writes, and a
 freelist walk after a middle-leaf delete that asserts no zero or duplicate page
-number.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
+number.  Slice-13 cases corrupt a freelist slot with page 1 and require the next
+INSERT to skip and compact it while keeping the file size and page-1 magic, and
+delete every row of a multi-level table, requiring the root to collapse to an
+empty leaf and a consistent, duplicate-free freelist.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
 so a check can observe it; with the variable unset the journal is removed. It runs on every native target without
 a host `sqlite3` binary; the last line is `CHECK_SQLITE3 passed=N failed=0`.
 The native matrix registration is `tools/ports.tsv` and
