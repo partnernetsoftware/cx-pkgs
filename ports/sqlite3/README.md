@@ -15,7 +15,7 @@ sqlite3 FILE "UPDATE <table> SET col = <lit> [WHERE col OP literal | col IS [NOT
 A single trailing semicolon (plus surrounding whitespace) is accepted after every
 statement and dot command; statements without one are unchanged.
 
-Slice 8 supports:
+Slice 9 supports:
 
 - the 100-byte header: magic, page size (512..65536), read/write format
   version, reserved space, page count;
@@ -34,7 +34,12 @@ Slice 8 supports:
   succeeds.  When the target right-most leaf has no free space the page is
   split: a full root leaf becomes a table interior page with two new leaves
   (+2 pages), while a full child leaf keeps its lower half, a new page takes the
-  upper half, and the parent interior page gains one divider cell (+1 page).
+  upper half, and the parent interior page gains one divider cell (+1 page).  If
+  the parent interior page is also full it splits: the upper half of its cells
+  moves to a new page and the middle separator is promoted to the grandparent;
+  a full root interior page is replaced by two new children and one promoted
+  separator, so the tree grows another level.  The tree may therefore have any
+  depth, and SELECT still returns rows in rowid order.
   A non-rollback header, a WAL database, a hot journal, a leaf with a freeblock,
   and a parent interior page without room for the divider are refused instead
   of risking a torn write;
@@ -94,12 +99,14 @@ Not supported in slice 3 (rejected by name or out of grammar):
 - joins, aliases, subqueries, GROUP BY, aggregates, expressions in the select
   list or WHERE (only `col OP literal` and `col IS [NOT] NULL`);
 - multiple WHERE terms (`AND`/`OR`), ORDER BY on more than one column;
-- writes beyond a two-level tree: multi-level parent splits ("parent split not
-  supported"), interior-page rebalancing, UPDATE that would need a page split
-  or a different leaf, secure_delete/zeroing of deleted or updated payload
-  bytes, and checkpointing or creating WAL frames (WAL replay is read-only);
-- freelist trunk overflow beyond one trunk chain is handled (new trunk pages),
-  but freelist trunk pages are not compacted or validated;
+- interior-page rebalancing (merging under-full pages), UPDATE that would need
+  a page split or a different leaf, secure_delete/zeroing of deleted or updated
+  payload bytes, and checkpointing or creating WAL frames (WAL replay is
+  read-only);
+- DELETE across a multi-level tree can leave leaf pages unreachable and not on
+  the freelist when an emptied interior subtree is retained; INSERT and SELECT
+  stay correct, but a host integrity check reports unused pages in that case;
+- freelist trunk pages are not compacted or validated;
 - WAL frames beyond the last commit, and a `-shm` wal-index are not used; a
   WAL that mixes committed frames after a corrupt or salt-mismatched tail is
   read only up to the last clean commit;
@@ -129,7 +136,11 @@ several rows, a text predicate, deleting every row and reinserting, journal
 presence during a delete, and freeing a middle leaf then reusing its page for a
 later INSERT without growing the file.  Update cases cover a same-width integer,
 a text shrink, a text grow that still fits, a text predicate, a no-match, and
-trailing-semicolon acceptance for SELECT, INSERT, UPDATE, DELETE and `.tables`.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
+trailing-semicolon acceptance for SELECT, INSERT, UPDATE, DELETE and `.tables`.
+Three-level cases build a tree with 80 leaf splits, check the full readback
+order, verify the root's rightmost child is another interior page, inspect the
+journal during a deepening insert, and mix a delete and an insert across
+levels.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
 so a check can observe it; with the variable unset the journal is removed. It runs on every native target without
 a host `sqlite3` binary; the last line is `CHECK_SQLITE3 passed=N failed=0`.
 The native matrix registration is `tools/ports.tsv` and

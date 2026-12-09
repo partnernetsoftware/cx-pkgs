@@ -1428,12 +1428,12 @@ static int64_t fl_alloc_page(void) {
     if (t == 0) return 0;
     if (t < 1 || t > npages) return -1;
     unsigned char *tr = (unsigned char *)page_base(t);
-    int n = be16(tr + 4);
+    int n = (int)be32u(tr + 4);
     int64_t next = (int64_t)be32u(tr);
     int64_t total = fl_total();
     if (n > 0) {
         int64_t p = (int64_t)be32u(tr + 4 + 4 * (n - 1));
-        tr[4] = (unsigned char)((n - 1) >> 8); tr[5] = (unsigned char)(n - 1);
+        put4(tr + 4, (unsigned)(n - 1));
         if (total > 0) put4(db + 36, (unsigned)(total - 1));
         return p;
     }
@@ -1457,10 +1457,10 @@ static int fl_free_page(int64_t p) {
         return 0;
     }
     unsigned char *tr = (unsigned char *)page_base(t);
-    int n = be16(tr + 4);
+    int n = (int)be32u(tr + 4);
     if (n < cap) {
         put4(tr + 4 + 4 * n, (unsigned)p);
-        tr[4] = (unsigned char)((n + 1) >> 8); tr[5] = (unsigned char)(n + 1);
+        put4(tr + 4, (unsigned)(n + 1));
         put4(db + 36, (unsigned)(fl_total() + 1));
         return 0;
     }
@@ -1679,6 +1679,119 @@ static int run_update(const char *dbp, const char *sql, long n) {
     return 0;
 }
 
+typedef struct { int64_t left, key, right; int promoted; } Promoted;
+
+/* Insert the new rowid (the current maximum+1) down the right-most path.
+ * A leaf or interior split returns a promoted separator; the root consumes it,
+ * growing the tree by one level.  Returns 0, -1 (I/O/alloc), -2 (declined). */
+static int insert_rec(int64_t pno, int depth, unsigned long long newid,
+                      unsigned char *cell, long celllen, int is_root, Promoted *out) {
+    out->promoted = 0;
+    if (depth > 64) return -1;
+    unsigned char *pg = (unsigned char *)page_base(pno);
+    if (!pg) return -1;
+    int hdr = (pno == 1) ? 100 : 0;
+    int type = pg[hdr];
+    if (type == 0x0d) {
+        int ncell = be16(pg + hdr + 3), cs = be16(pg + hdr + 5);
+        if (be16(pg + hdr + 1) != 0) return -2;
+        if (cs - celllen >= hdr + 8 + 2 * (ncell + 1)) {
+            int ncs = cs - (int)celllen;
+            for (long k = 0; k < celllen; k++) pg[ncs + k] = cell[k];
+            int po = hdr + 8 + 2 * ncell;
+            pg[po] = (unsigned char)(ncs >> 8); pg[po + 1] = (unsigned char)ncs;
+            int nc = ncell + 1;
+            pg[hdr + 3] = (unsigned char)(nc >> 8); pg[hdr + 4] = (unsigned char)nc;
+            pg[hdr + 5] = (unsigned char)(ncs >> 8); pg[hdr + 6] = (unsigned char)ncs;
+            return 0;
+        }
+        int maxn = ncell + 1;
+        Ent *ents = (Ent *)mm_alloc((size_t)maxn * sizeof(Ent));
+        static unsigned char tmpbuf[131072];
+        if (!ents) return -1;
+        long tn = 0;
+        int got = 0;
+        if (leaf_ents(pg, hdr, ents, maxn, tmpbuf, (long)sizeof tmpbuf, &tn, &got)) { mm_free(ents); return -2; }
+        ents[got].rowid = (int64_t)newid;
+        ents[got].p = cell;
+        ents[got].len = celllen;
+        got++;
+        sort_ents(ents, got);
+        int half = got / 2;
+        if (half < 1) half = 1;
+        if (half >= got) half = got - 1;
+        int64_t leftkey = ents[half - 1].rowid;
+        if (is_root) {
+            int64_t L = alloc_one_page(), R = alloc_one_page();
+            if (L == 0 || R == 0) { mm_free(ents); return -1; }
+            pg = (unsigned char *)page_base(pno);
+            unsigned char *lp = (unsigned char *)page_base(L);
+            unsigned char *rp = (unsigned char *)page_base(R);
+            if (build_leaf(lp, 0, ents, 0, half) || build_leaf(rp, 0, ents, half, got)) { mm_free(ents); return -2; }
+            build_interior(pg, hdr, L, leftkey, R);
+            mm_free(ents);
+            return 0;
+        }
+        int64_t np = alloc_one_page();
+        if (np == 0) { mm_free(ents); return -1; }
+        pg = (unsigned char *)page_base(pno);
+        unsigned char *npg = (unsigned char *)page_base(np);
+        if (build_leaf(npg, 0, ents, half, got) || build_leaf(pg, hdr, ents, 0, half)) { mm_free(ents); return -2; }
+        out->promoted = 1; out->left = pno; out->key = leftkey; out->right = np;
+        mm_free(ents);
+        return 0;
+    }
+    if (type != 0x05) return -2;
+    int ncell = be16(pg + hdr + 3);
+    int64_t right = (int64_t)be32(pg + hdr + 8);
+    Promoted sub;
+    if (insert_rec(right, depth + 1, newid, cell, celllen, 0, &sub)) return -2;
+    if (!sub.promoted) return 0;
+    pg = (unsigned char *)page_base(pno); /* recursion may have grown the buffer */
+    if (!pg) return -1;
+    if (append_divider(pg, hdr, sub.left, sub.key, sub.right) == 0) return 0;
+
+    /* Parent is full: split this interior page. */
+    if (ncell + 1 > 512) return -2;
+    static unsigned char cbuf[512][16];
+    static int clen[512];
+    for (int i = 0; i < ncell; i++) {
+        int64_t off = be16(pg + hdr + 12 + 2 * i);
+        unsigned long long key = 0;
+        int kl = varint(pg + off + 4, pgsz - off - 4, &key);
+        if (kl < 0 || 4 + kl > 16) return -2;
+        for (int k = 0; k < 4 + kl; k++) cbuf[i][k] = pg[off + k];
+        clen[i] = 4 + kl;
+    }
+    put4(cbuf[ncell], (unsigned)sub.left);
+    clen[ncell] = 4 + varint_put(cbuf[ncell] + 4, (unsigned long long)sub.key);
+    int n = ncell + 1;
+    int64_t rightptr = sub.right;
+    int m = n / 2;
+    unsigned long long promkey = 0;
+    int pk = varint(cbuf[m] + 4, 16, &promkey);
+    if (pk < 0) return -2;
+    int64_t leftright = (int64_t)be32(cbuf[m]);
+    if (is_root) {
+        int64_t L = alloc_one_page(), R = alloc_one_page();
+        if (L == 0 || R == 0) return -1;
+        pg = (unsigned char *)page_base(pno);
+        if (rebuild_interior((unsigned char *)page_base(L), 0, cbuf, clen, m, leftright) ||
+            rebuild_interior((unsigned char *)page_base(R), 0, cbuf + m + 1, clen + m + 1,
+                             n - m - 1, rightptr)) return -2;
+        build_interior(pg, hdr, L, (int64_t)promkey, R);
+        return 0;
+    }
+    int64_t np = alloc_one_page();
+    if (np == 0) return -1;
+    pg = (unsigned char *)page_base(pno);
+    if (rebuild_interior((unsigned char *)page_base(np), 0, cbuf + m + 1, clen + m + 1,
+                         n - m - 1, rightptr)) return -2;
+    if (rebuild_interior(pg, hdr, cbuf, clen, m, leftright)) return -2;
+    out->promoted = 1; out->left = pno; out->key = (int64_t)promkey; out->right = np;
+    return 0;
+}
+
 static int run_insert(const char *dbp, const char *sql, long n) {
     long at = 0;
     if (!keyword(sql, n, at, "INSERT")) return fail("only INSERT is supported");
@@ -1767,101 +1880,13 @@ static int run_insert(const char *dbp, const char *sql, long n) {
     long cell_size = cl + rec_len;
     for (long k = 0; k < rec_len; k++) cell[cl + k] = rec[k];
 
-    /* Descend to the target (right-most) leaf. */
-    int64_t parent = 0, leafp = tab->root;
-    for (;;) {
-        unsigned char *pp = (unsigned char *)page_base(leafp);
-        if (!pp) return fail("bad table page");
-        int64_t ph = (leafp == 1) ? 100 : 0;
-        if (pp[ph] == 0x05) {
-            parent = leafp;
-            leafp = (int64_t)be32(pp + ph + 8);
-            if (leafp < 1 || leafp > npages) return fail("corrupt table B-tree");
-            continue;
-        }
-        if (pp[ph] != 0x0d) return fail("page split not supported");
-        break;
-    }
-    unsigned char *pg = (unsigned char *)page_base(leafp);
-    if (!pg) return fail("bad table leaf page");
-    int64_t hdr = (leafp == 1) ? 100 : 0;
-    int ncell = be16(pg + hdr + 3);
-    int cs = be16(pg + hdr + 5);
-    if (be16(pg + hdr + 1) != 0) return fail("freeblock reuse not supported");
-
     char jp[1200];
     if (journal_path(jp, sizeof jp, dbp)) return fail("cannot build journal path");
-
-    if (cs - cell_size >= hdr + 8 + 2 * (ncell + 1)) {
-        if (write_journal_all(dbp)) return fail("cannot write rollback journal");
-        int newcs = cs - (int)cell_size;
-        for (long k = 0; k < cell_size; k++) pg[newcs + k] = 0;
-        for (int k = 0; k < cl; k++) pg[newcs + k] = cell[k];
-        for (long k = 0; k < rec_len; k++) pg[newcs + cl + k] = rec[k];
-        int poff = hdr + 8 + 2 * ncell;
-        pg[poff] = (unsigned char)(newcs >> 8); pg[poff + 1] = (unsigned char)newcs;
-        int nc2 = ncell + 1;
-        pg[hdr + 3] = (unsigned char)(nc2 >> 8); pg[hdr + 4] = (unsigned char)nc2;
-        pg[hdr + 5] = (unsigned char)(newcs >> 8); pg[hdr + 6] = (unsigned char)newcs;
-        put4(db + 28, (unsigned)npages);
-        unsigned cc = be32u(db + 24) + 1;
-        put4(db + 24, cc);
-        if (sy_write_atomic(dbp, db, dbn, 0644)) { sy_unlink(jp); return fail("cannot write database file"); }
-        if (!sy_env("SQLITE3_KEEP_JOURNAL")) sy_unlink(jp);
-        return 0;
-    }
-
-    /* Split.  Gather all cells plus the new one, ordered by rowid. */
-    int maxn = ncell + 1;
-    Ent *ents = (Ent *)mm_alloc((size_t)maxn * sizeof(Ent));
-    static unsigned char tmpbuf[131072];
-    if (!ents) return fail("out of memory for page split");
-    long tn = 0;
-    int got = 0;
-    if (leaf_ents(pg, hdr, ents, maxn, tmpbuf, (long)sizeof tmpbuf, &tn, &got))
-        return fail("corrupt table leaf page");
-    ents[got].rowid = (int64_t)newid;
-    ents[got].p = cell;
-    ents[got].len = cell_size;
-    got++;
-    sort_ents(ents, got);
-    int half = got / 2;
-    if (half < 1) half = 1;
-    if (half >= got) half = got - 1;
-    int64_t leftkey = ents[half - 1].rowid;
-
-    if (parent == 0) {
-        /* Root leaf: two new leaves, root becomes interior. */
-        if (write_journal_all(dbp)) return fail("cannot write rollback journal");
-        int64_t L = alloc_one_page(), R = alloc_one_page();
-        if (L == 0 || R == 0) { sy_unlink(jp); return fail("cannot allocate split pages"); }
-        unsigned char *lp = (unsigned char *)page_base(L);
-        unsigned char *rp = (unsigned char *)page_base(R);
-        if (build_leaf(lp, 0, ents, 0, half)) { sy_unlink(jp); return fail("page split not supported"); }
-        if (build_leaf(rp, 0, ents, half, got)) { sy_unlink(jp); return fail("page split not supported"); }
-        build_interior((unsigned char *)page_base(tab->root), (tab->root == 1) ? 100 : 0,
-                       L, leftkey, R);
-    } else {
-        /* Child leaf split: old leaf keeps the lower half, a new page the upper
-         * half, and the parent gets one divider cell. */
-        unsigned char *pp = (unsigned char *)page_base(parent);
-        int64_t ph = (parent == 1) ? 100 : 0;
-        int pnc = be16(pp + ph + 3);
-        int pcs = be16(pp + ph + 5);
-        unsigned char dbc[16];
-        put4(dbc, (unsigned)leafp);
-        int dl = 4 + varint_put(dbc + 4, (unsigned long long)leftkey);
-        if (pcs - dl < ph + 12 + 2 * (pnc + 1)) return fail("parent split not supported");
-        if (write_journal_all(dbp)) return fail("cannot write rollback journal");
-        int64_t np2 = alloc_one_page();
-        if (np2 == 0) { sy_unlink(jp); return fail("cannot allocate split page"); }
-        pp = (unsigned char *)page_base(parent);
-        pg = (unsigned char *)page_base(leafp);
-        unsigned char *np = (unsigned char *)page_base(np2);
-        if (build_leaf(np, 0, ents, half, got)) { sy_unlink(jp); return fail("page split not supported"); }
-        if (build_leaf(pg, hdr, ents, 0, half)) { sy_unlink(jp); return fail("page split not supported"); }
-        if (append_divider((unsigned char *)page_base(parent), (parent == 1) ? 100 : 0,
-                           leafp, leftkey, np2)) { sy_unlink(jp); return fail("parent split not supported"); }
+    if (write_journal_all(dbp)) return fail("cannot write rollback journal");
+    Promoted prom;
+    if (insert_rec(tab->root, 0, newid, cell, cell_size, 1, &prom)) {
+        sy_unlink(jp);
+        return fail("cannot insert row");
     }
     put4(db + 28, (unsigned)npages);
     unsigned cc = be32u(db + 24) + 1;
