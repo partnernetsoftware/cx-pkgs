@@ -10,6 +10,7 @@
 - `--x86`: encode with the x86 BCJ pre-filter.
 - `--delta[=DIST]`: encode with the delta pre-filter (distance 1..256,
   default 1).
+- `--parse=lazy|dp`: select the parser (default lazy; `dp` is experimental).
 - `--check=crc32|crc64|sha256|none`: block check type (default CRC32).
 - `--`: end of options; the next argument is always a path.
 
@@ -40,11 +41,13 @@ Input and output are each bounded at 16 MiB.
   extend while the best length keeps growing, cap 64), matches 3..273 for normal
   and 2..273 for rep, rep preferred on ties. Matches may reach into earlier
   chunks up to the window.
-- Parsing: matches longer than 16 bytes are taken greedily; shorter decisions
-  use bounded optimal parsing - dynamic programming over a 16-position horizon
-  with a static price model (literal, length and distance prices), emitting the
-  first symbol of the cheapest parse. Rep distances are used when the chosen
-  distance matches one of the current reps.
+- Parsing: the default is the lazy parser (greedy match with a one-step
+  lookahead, rep preferred on ties), which is fast and does not regress
+  line-structured text. `--parse=dp` selects the experimental bounded optimal
+  parser: long matches (> 16 bytes) are greedy and shorter decisions use a
+  16-position dynamic program with a static price model. Both parsers carry a
+  hard per-chunk work budget (4,000,000 byte comparisons); the DP is opt-in
+  because the static prices can lose on some text shapes.
 - Cross-chunk state: the first chunk resets dictionary, state and properties
   (control 0xE0). Later compressed chunks keep the dictionary and emit with
   control 0x80 (no reset) so state, probabilities and history continue; after
@@ -85,7 +88,10 @@ boundaries, forced uncompressed fallback, rep-heavy and lazy-matched text,
 chunk boundaries, a random-then-repeat history case, a mixed random/text file,
 an optimal-parse size case (encoded size must stay within the DP bound), and a
 2 MiB frame whose repeated half is only reachable through the 8 MiB window (the
-first chunk's control byte and the encoded size are asserted).
+first chunk's control byte and the encoded size are asserted). A line-structured
+64 KiB regression case encodes the same fixture with `--parse=lazy`,
+`--parse=dp` and the default, then asserts the default output is no larger than
+either single parser and still round trips.
 Encoder output was also validated locally with system `xz -t` and `xz -dc`
 over 20 input/check combinations and the filter modes; that interop is not part
 of the check because native runners do not ship xz. `gcc_cx.com` and

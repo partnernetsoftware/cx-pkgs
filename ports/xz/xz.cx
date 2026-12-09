@@ -690,6 +690,9 @@ static int mf_prev[EN_WINDOW];
 static unsigned char packbuf[70000];
 static const unsigned char *enc_src;
 static long enc_limit;
+static int parse_mode;   /* 0 = DP, 1 = lazy */
+static int enc_parse_choice; /* 0 default(lazy), 1 lazy, 2 dp */
+static long work_used, work_limit;
 static long enc_n;
 
 static unsigned long long ren_low;
@@ -843,8 +846,10 @@ static void search_normal(long pos, unsigned *out_len, unsigned *out_dist) {
         int depth = 0, since = 0;
         while (cur >= 0 && cur < pos && cur > pos - EN_WINDOW && depth < 64) {
             unsigned maxlen = (unsigned)(enc_limit - pos), l = 0;
+            if (work_used >= work_limit) break;
             if (maxlen > 273) maxlen = 273;
             while (l < maxlen && enc_src[cur + (long)l] == enc_src[pos + (long)l]) l++;
+            work_used += (long)l + 2;
             if (l > bl) { bl = l; bd = (unsigned)(pos - cur - 1); since = 0; }
             else since++;
             { long nxt = (long)mf_prev[cur % EN_WINDOW]; if (nxt >= cur) break; cur = nxt; }
@@ -861,8 +866,10 @@ static unsigned rep_len_at(long pos, int r) {
     if (d < (unsigned)pos) {
         long mp = pos - (long)d - 1;
         unsigned maxlen = (unsigned)(enc_limit - pos), l = 0;
+        if (work_used >= work_limit) return 0;
         if (maxlen > 273) maxlen = 273;
         while (l < maxlen && enc_src[mp + (long)l] == enc_src[pos + (long)l]) l++;
+        work_used += (long)l + 2;
         return l;
     }
     return 0;
@@ -895,6 +902,8 @@ static int compress_chunk_lzma(long start, long end, int reset_mode, long *outn)
     long pos = start, i;
     unsigned pb_mask = 3u;
     enc_limit = end;
+    work_used = 0;
+    work_limit = 4000000; /* byte-comparison budget per 64 KiB chunk */
     if (reset_mode == 3) {
         for (i = 0; i < MF_SIZE; i++) mf_head[i] = -1;
         lzma_reset_probs(1 << (lc + lp));
@@ -945,6 +954,61 @@ static int compress_chunk_lzma(long start, long end, int reset_mode, long *outn)
             state_v = state_v < 7 ? 8 : 11;
             for (k = 0; k < L; k++) mf_insert(pos + (long)k);
             pos += (long)L;
+        } else if (parse_mode == 1) {
+            /* round-6 lazy parser: one-step lookahead, rep preferred on ties */
+            int take_rep = (rbest_len >= 2 && rbest_len >= best_len);
+            unsigned L = take_rep ? rbest_len : best_len;
+            if (L >= 2) {
+                unsigned nlen, ndist;
+                int rr;
+                search_normal(pos + 1, &nlen, &ndist);
+                for (rr = 0; rr < 4; rr++) {
+                    unsigned l = rep_len_at(pos + 1, rr);
+                    if (l > nlen) nlen = l;
+                }
+                if (nlen >= L + 2) L = 0;
+            }
+            if (take_rep && L >= 2) {
+                unsigned k;
+                ren_bit(&is_match[state_v * 16 + pos_state], 1);
+                ren_bit(&is_rep[state_v], 1);
+                if (rbest_idx == 0) {
+                    ren_bit(&is_rep_g0[state_v], 0);
+                    ren_bit(&is_rep0_long[state_v * 16 + pos_state], 1);
+                } else {
+                    ren_bit(&is_rep_g0[state_v], 1);
+                    if (rbest_idx == 1) {
+                        ren_bit(&is_rep_g1[state_v], 0);
+                    } else {
+                        ren_bit(&is_rep_g1[state_v], 1);
+                        ren_bit(&is_rep_g2[state_v], rbest_idx == 2 ? 0u : 1u);
+                    }
+                }
+                ren_len(&rep_len_coder, (int)pos_state, L - 2);
+                if (rbest_idx == 1) { unsigned dd = rep1; rep1 = rep0; rep0 = dd; }
+                else if (rbest_idx == 2) { unsigned dd = rep2; rep2 = rep1; rep1 = rep0; rep0 = dd; }
+                else if (rbest_idx == 3) { unsigned dd = rep3; rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = dd; }
+                state_v = state_v < 7 ? 8 : 11;
+                for (k = 0; k < L; k++) mf_insert(pos + (long)k);
+                pos += (long)L;
+            } else if (!take_rep && L >= 3) {
+                unsigned lstate, k;
+                ren_bit(&is_match[state_v * 16 + pos_state], 1);
+                ren_bit(&is_rep[state_v], 0);
+                ren_len(&len_coder, (int)pos_state, L - 2);
+                lstate = (L - 2) > 3 ? 3 : (L - 2);
+                ren_dist(best_dist, (int)lstate);
+                rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = best_dist;
+                state_v = state_v < 7 ? 7 : 10;
+                for (k = 0; k < L; k++) mf_insert(pos + (long)k);
+                pos += (long)L;
+            } else {
+                ren_bit(&is_match[state_v * 16 + pos_state], 0);
+                ren_literal(pos, enc_src[pos]);
+                state_v = state_v < 4 ? 0 : (state_v < 10 ? state_v - 3 : state_v - 6);
+                mf_insert(pos);
+                pos++;
+            }
         } else if (best_len > 16) {
             /* long matches: take greedily (DP horizon is shorter than this) */
             unsigned L, k;
@@ -1094,6 +1158,37 @@ static int emit_varint(unsigned long long v) {
     }
 }
 
+/* Size of the LZMA2 chunk stream for one block under a given parser, without
+ * emitting bytes.  Both trials start from a clean block state. */
+static long measure_block(const unsigned char *csrc, long n, int parser) {
+    long off = 0, total = 0;
+    int first = 1, prev_unc = 0;
+    lc = 3; lp = 0; pb = 2;
+    enc_src = csrc;
+    enc_n = n;
+    parse_mode = parser;
+    while (off < n) {
+        long cstart = off, cend = off + 65536, clen, packed = 0;
+        int reset_mode, ok;
+        if (cend > n) cend = n;
+        clen = cend - cstart;
+        if (first) reset_mode = 3;
+        else if (prev_unc) reset_mode = 2;
+        else reset_mode = 0;
+        ok = compress_chunk_lzma(cstart, cend, reset_mode, &packed);
+        if (ok && packed < clen && packed <= 65536) {
+            total += 5 + ((reset_mode == 3 || reset_mode == 2) ? 1 : 0) + packed;
+            prev_unc = 0;
+        } else {
+            total += 3 + clen;
+            prev_unc = 1;
+        }
+        off = cend;
+        first = 0;
+    }
+    return total;
+}
+
 static int encode_stream(int checkid) {
     unsigned char hdr[12];
     unsigned crc;
@@ -1130,6 +1225,9 @@ static int encode_stream(int checkid) {
         if (emit8(crc & 0xFF) || emit8((crc >> 8) & 0xFF) ||
             emit8((crc >> 16) & 0xFF) || emit8((crc >> 24) & 0xFF)) goto enc_fail;
         cdata_start = obuf_pos;
+        /* Default parser is lazy (bounded, no regression).  DP is opt-in via
+         * --parse=dp; it uses static prices and can lose on some text shapes. */
+        parse_mode = (enc_parse_choice == 2) ? 0 : 1;
         lc = 3; lp = 0; pb = 2;
         enc_src = csrc;
         enc_n = inlen;
@@ -1273,6 +1371,8 @@ int main(int argc, char **argv) {
                 at++;
                 continue;
             }
+            if (tx_eqz(a, "--parse=lazy")) { enc_parse_choice = 1; at++; continue; }
+            if (tx_eqz(a, "--parse=dp")) { enc_parse_choice = 2; at++; continue; }
             goto usage;
         }
         break;
