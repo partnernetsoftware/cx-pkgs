@@ -10,7 +10,8 @@
 - `--x86`: encode with the x86 BCJ pre-filter.
 - `--delta[=DIST]`: encode with the delta pre-filter (distance 1..256,
   default 1).
-- `-o FILE`: write output to FILE (unlink then create) instead of stdout; works
+- `-o FILE`: write output to FILE (open with `O_WRONLY|O_CREAT|O_TRUNC`)
+  instead of stdout; works
   for both encode and decode. Used by the check so it does not depend on spawn
   file redirection on Windows.
 - `--parse=lazy|dp`: select the parser (default lazy; `dp` is experimental).
