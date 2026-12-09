@@ -17,7 +17,7 @@ statement and dot command; statements without one are unchanged.  `rowid` is a
 pseudo-column usable in the SELECT list, WHERE, UPDATE ... WHERE and
 DELETE ... WHERE; it maps to the record rowid and compares as an integer.
 
-Slice 13 supports:
+Slice 14 supports:
 
 - the 100-byte header: magic, page size (512..65536), read/write format
   version, reserved space, page count;
@@ -64,7 +64,11 @@ Slice 13 supports:
   single-column indexes are rebuilt from the current table rows.  Entries are
   sorted by SQLite key order (NULL < numeric < text < blob, rowid tie-break)
   and written as key+rowid index records; an index leaf that overflows is split
-  into two leaves with a promoted separator under a new 0x02 root.  An implicit
+  into two leaves with a promoted separator under a new 0x02 root.  An index
+  whose root is already interior is rebuilt into freshly appended pages, its
+  root page rewritten in place, and only then are the old child pages released
+  to the freelist; the index reader also follows the interior page's right-most
+  child, so indexed lookups after such a write find the new keys.  An implicit
   UNIQUE / PRIMARY KEY index is rebuilt from its inferred column and a duplicate
   non-NULL key refuses the whole statement with "unique constraint".  Indexes
   whose keys would need overflow pages are left unchanged ("overflow-key index
@@ -115,17 +119,10 @@ Not supported in slice 3 (rejected by name or out of grammar):
 - joins, aliases, subqueries, GROUP BY, aggregates, expressions in the select
   list or WHERE (only `col OP literal` and `col IS [NOT] NULL`);
 - multiple WHERE terms (`AND`/`OR`), ORDER BY on more than one column;
-- maintaining an index once its root has split: rebuilding an interior-root
-  index is still skipped.  The earlier page-1 corruption was traced to the
-  allocator returning a freelist slot that held page 1 right after the old
-  index children were freed; guards now make that case fail safely ("cannot
-  rebuild indexes") instead of corrupting the file, but the maintenance path
-  stays disabled and such an index can become stale while the table stays
-  correct.  The failing invariant when re-enabled: after freeing the old index
-  children and rebuilding, an indexed lookup of a newly written key returns the
-  wrong row and host integrity reports a leaked page ("size is 0 but should be
-  1", "Page 9 is never used"), so the freed children and the new leaves still
-  cannot be reconciled in one transaction;
+- an append-only index rebuild grows the file by the new leaves even when the
+  freelist holds released pages; those released pages are reused by later table
+  allocations, not by the next index rebuild;
+- WAL write side is not implemented (replay only);
 - an emptied leaf is reported upward, so deleting every row of a multi-level
   table now collapses the root interior page to an empty leaf and returns every
   freed page to the freelist; host integrity_check passes and the file can grow
@@ -184,7 +181,10 @@ freelist walk after a middle-leaf delete that asserts no zero or duplicate page
 number.  Slice-13 cases corrupt a freelist slot with page 1 and require the next
 INSERT to skip and compact it while keeping the file size and page-1 magic, and
 delete every row of a multi-level table, requiring the root to collapse to an
-empty leaf and a consistent, duplicate-free freelist.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
+empty leaf and a consistent, duplicate-free freelist.  Slice-14 cases continue
+after an index split with an INSERT whose new key must be found through the
+index, an old key still found, a non-empty freelist with an intact page-1 magic,
+then a DELETE and an UPDATE whose lookups also go through the rebuilt tree.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
 so a check can observe it; with the variable unset the journal is removed. It runs on every native target without
 a host `sqlite3` binary; the last line is `CHECK_SQLITE3 passed=N failed=0`.
 The native matrix registration is `tools/ports.tsv` and
