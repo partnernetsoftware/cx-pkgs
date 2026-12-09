@@ -14,6 +14,9 @@ enum { POS_STATES_MAX = 16, LIT_CTX_MAX = 1 << 12 };
 
 static unsigned char inbuf[IN_MAX];
 static unsigned char outbuf[OUT_MAX];
+static unsigned char fbuf[IN_MAX];
+static int enc_filter;      /* 0 none, 1 x86, 2 delta */
+static int enc_delta_dist;  /* 1..256 */
 
 static long inlen, inpos, outlen, dict_start;
 static int check_type;
@@ -358,7 +361,7 @@ static void delta_filter(unsigned char *buf, long size, unsigned dist) {
 /* ---- x86 BCJ filter (decode), reference algorithm reimplemented ---- */
 static int x86_msb(unsigned char b) { return b == 0 || b == 0xFF; }
 
-static void x86_filter(unsigned char *buf, long size, unsigned start_ip) {
+static void x86_filter(unsigned char *buf, long size, unsigned start_ip, int encode) {
     static const int allowed[8] = {1, 1, 1, 0, 1, 0, 0, 0};
     static const int bitnum[8] = {0, 1, 2, 2, 3, 3, 3, 3};
     unsigned prev_mask = 0, prev_pos = start_ip, now_pos = start_ip;
@@ -383,7 +386,8 @@ static void x86_filter(unsigned char *buf, long size, unsigned start_ip) {
                            ((unsigned)buf[pos + 2] << 8) | (unsigned)buf[pos + 1];
             unsigned dest;
             for (;;) {
-                dest = src - (now_pos + (unsigned)pos + 5);
+                dest = encode ? src + (now_pos + (unsigned)pos + 5)
+                              : src - (now_pos + (unsigned)pos + 5);
                 if (prev_mask == 0) break;
                 {
                     unsigned i = (unsigned)bitnum[prev_mask >> 1];
@@ -406,6 +410,12 @@ static void x86_filter(unsigned char *buf, long size, unsigned start_ip) {
     }
 }
 
+static void delta_encode(unsigned char *buf, long size, unsigned dist) {
+    long i;
+    for (i = size - 1; i >= (long)dist; i--)
+        buf[i] = (unsigned char)(buf[i] - buf[i - (long)dist]);
+}
+
 static void apply_filters(long start, long end) {
     long i;
     /* filters_id[last] is LZMA2; earlier filters decode in reverse order */
@@ -422,7 +432,7 @@ static void apply_filters(long start, long end) {
             if (filters_nprops[i] == 4)
                 ip = (unsigned)filters_props[i][0] | ((unsigned)filters_props[i][1] << 8) |
                      ((unsigned)filters_props[i][2] << 16) | ((unsigned)filters_props[i][3] << 24);
-            x86_filter(outbuf + start, end - start, ip);
+            x86_filter(outbuf + start, end - start, ip, 0);
         }
     }
 }
@@ -672,6 +682,560 @@ static int parse_stream(void) {
     return 0;
 }
 
+/* ---- encoder: LZMA2 range coder + greedy match finder ---- */
+#define MF_SIZE 65536
+#define EN_WINDOW 8388608
+static long mf_head[MF_SIZE];
+static int mf_prev[EN_WINDOW];
+static unsigned char packbuf[70000];
+static const unsigned char *enc_src;
+static long enc_limit;
+static long enc_n;
+
+static unsigned long long ren_low;
+static unsigned ren_range, ren_cache;
+static long ren_cache_size, ren_outlen, ren_cap, ren_over;
+
+static void ren_shift(void) {
+    unsigned carry = (unsigned)(ren_low >> 32);
+    if ((unsigned)ren_low < 0xFF000000u || carry != 0) {
+        unsigned temp = ren_cache;
+        do {
+            if (ren_outlen < ren_cap) packbuf[ren_outlen++] = (unsigned char)(temp + carry);
+            else ren_over = 1;
+            temp = 0xFF;
+        } while (--ren_cache_size != 0);
+        ren_cache = ((unsigned)ren_low >> 24) & 0xFFu;
+    }
+    ren_cache_size++;
+    ren_low = (unsigned long long)(unsigned)((unsigned)ren_low << 8);
+}
+
+static void ren_bit(unsigned short *p, unsigned bit) {
+    unsigned bound = (ren_range >> 11) * (unsigned)(*p);
+    if (bit == 0) {
+        ren_range = bound;
+        *p = (unsigned short)(*p + ((2048 - *p) >> 5));
+    } else {
+        ren_low += bound;
+        ren_range -= bound;
+        *p = (unsigned short)(*p - (*p >> 5));
+    }
+    while (ren_range < 0x01000000u) { ren_range <<= 8; ren_shift(); }
+}
+
+static void ren_direct(unsigned bit) {
+    ren_range >>= 1;
+    if (bit) ren_low += ren_range;
+    while (ren_range < 0x01000000u) { ren_range <<= 8; ren_shift(); }
+}
+
+static void ren_tree(unsigned short *p, int nbits, unsigned sym) {
+    unsigned m = 1;
+    int i;
+    for (i = nbits - 1; i >= 0; i--) {
+        unsigned b = (sym >> i) & 1u;
+        ren_bit(&p[m], b);
+        m = (m << 1) | b;
+    }
+}
+
+static void ren_rtree(unsigned short *p, int nbits, unsigned sym) {
+    unsigned m = 1;
+    int i;
+    for (i = 0; i < nbits; i++) {
+        unsigned b = (sym >> i) & 1u;
+        ren_bit(&p[m], b);
+        m = (m << 1) | b;
+    }
+}
+
+static void ren_len(LenCoder *L, int pos_state, unsigned v) {
+    if (v < 8) {
+        ren_bit(&L->choice[0], 0);
+        ren_tree(&L->low[pos_state * 8], 3, v);
+    } else if (v < 16) {
+        ren_bit(&L->choice[0], 1);
+        ren_bit(&L->choice[1], 0);
+        ren_tree(&L->mid[pos_state * 8], 3, v - 8);
+    } else {
+        ren_bit(&L->choice[0], 1);
+        ren_bit(&L->choice[1], 1);
+        ren_tree(&L->high[0], 8, v - 16);
+    }
+}
+
+static void ren_dist(unsigned dist, int lstate) {
+    unsigned slot, ndb, base, rem;
+    if (dist < 4) {
+        slot = dist;
+    } else {
+        unsigned k = 0, x = dist;
+        while (x >= 2) { x >>= 1; k++; }
+        slot = (k << 1) + ((dist >> (k - 1)) & 1u);
+    }
+    ren_tree(&pos_slot[lstate * 64], 6, slot);
+    if (slot < 4) return;
+    ndb = (slot >> 1) - 1;
+    base = (2u | (slot & 1u)) << ndb;
+    rem = dist - base;
+    if (slot < 14) {
+        ren_rtree(&spec_pos[base - slot], (int)ndb, rem);
+    } else {
+        unsigned nd = ndb - 4, i, high = rem >> 4;
+        for (i = nd; i-- > 0;) ren_direct((high >> i) & 1u);
+        ren_rtree(align_probs, 4, rem & 15u);
+    }
+}
+
+static void ren_literal(long pos, unsigned byte) {
+    unsigned prev = pos > 0 ? enc_src[pos - 1] : 0;
+    unsigned lp_mask = (1u << lp) - 1u;
+    int nlit = 1 << (lc + lp);
+    unsigned ctx = ((((unsigned)pos & lp_mask) << lc) + (prev >> (8 - lc))) % (unsigned)nlit;
+    unsigned short *p = lit_probs + (unsigned long)ctx * 0x300;
+    unsigned m = 1;
+    int i;
+    int matched = (state_v >= 7 && rep0 < (unsigned)pos);
+    if (matched) {
+        unsigned mb = enc_src[pos - (long)rep0 - 1];
+        for (i = 7; i >= 0; i--) {
+            unsigned matchBit = (mb >> 7) & 1u;
+            unsigned bit;
+            mb <<= 1;
+            bit = (byte >> i) & 1u;
+            ren_bit(&p[((1u + matchBit) << 8) + m], bit);
+            m = (m << 1) | bit;
+            if (bit != matchBit) {
+                i--;
+                for (; i >= 0; i--) { unsigned b = (byte >> i) & 1u; ren_bit(&p[m], b); m = (m << 1) | b; }
+                return;
+            }
+        }
+        return;
+    }
+    for (i = 7; i >= 0; i--) {
+        unsigned b = (byte >> i) & 1u;
+        ren_bit(&p[m], b);
+        m = (m << 1) | b;
+    }
+}
+
+static unsigned mf_hash(unsigned a, unsigned b, unsigned c) {
+    unsigned h = (a * 0x1e35a7bdu) ^ (b * 0x9e3779b1u) ^ (c * 0x85ebca6bu);
+    return (h >> 8) & (MF_SIZE - 1);
+}
+
+static void mf_insert(long p) {
+    if (p + 2 < enc_n) {
+        unsigned h = mf_hash(enc_src[p], enc_src[p + 1], enc_src[p + 2]);
+        mf_prev[p % EN_WINDOW] = mf_head[h];
+        mf_head[h] = p;
+    }
+}
+
+/* Adaptive hash-chain search over the rolling block window. */
+static void search_normal(long pos, unsigned *out_len, unsigned *out_dist) {
+    unsigned bl = 0, bd = 0;
+    if (pos + 2 < enc_n) {
+        unsigned h = mf_hash(enc_src[pos], enc_src[pos + 1], enc_src[pos + 2]);
+        long cur = mf_head[h];
+        int depth = 0, since = 0;
+        while (cur >= 0 && cur < pos && cur > pos - EN_WINDOW && depth < 64) {
+            unsigned maxlen = (unsigned)(enc_limit - pos), l = 0;
+            if (maxlen > 273) maxlen = 273;
+            while (l < maxlen && enc_src[cur + (long)l] == enc_src[pos + (long)l]) l++;
+            if (l > bl) { bl = l; bd = (unsigned)(pos - cur - 1); since = 0; }
+            else since++;
+            { long nxt = (long)mf_prev[cur % EN_WINDOW]; if (nxt >= cur) break; cur = nxt; }
+            depth++;
+            if (depth >= 8 && since >= 8) break;
+        }
+    }
+    *out_len = bl;
+    *out_dist = bd;
+}
+
+static unsigned rep_len_at(long pos, int r) {
+    unsigned d = r == 0 ? rep0 : (r == 1 ? rep1 : (r == 2 ? rep2 : rep3));
+    if (d < (unsigned)pos) {
+        long mp = pos - (long)d - 1;
+        unsigned maxlen = (unsigned)(enc_limit - pos), l = 0;
+        if (maxlen > 273) maxlen = 273;
+        while (l < maxlen && enc_src[mp + (long)l] == enc_src[pos + (long)l]) l++;
+        return l;
+    }
+    return 0;
+}
+
+/* Static price model, scaled by 16 units per bit. */
+#define PR_BITS 16
+#define PR_LIT (8 * PR_BITS)
+#define PR_MATCH (2 * PR_BITS)
+
+static int price_len(unsigned L) {
+    unsigned x = L - 2;
+    int b = 0;
+    while (x) { b++; x >>= 1; }
+    return (2 + b) * PR_BITS;
+}
+
+static int price_dist(unsigned d) {
+    unsigned x = d;
+    int b = 0;
+    while (x) { b++; x >>= 1; }
+    return (1 + b) * PR_BITS;
+}
+
+/* Compress one 64 KiB chunk [start,end) into packbuf using the block window and
+ * persistent LZMA state.  reset_mode: 3 = reset dict+state+props (0xE0),
+ * 2 = reset state+props only (0xC0), 0 = no reset (0x80).  Returns 1 with *outn
+ * on success, 0 if the output buffer overflowed. */
+static int compress_chunk_lzma(long start, long end, int reset_mode, long *outn) {
+    long pos = start, i;
+    unsigned pb_mask = 3u;
+    enc_limit = end;
+    if (reset_mode == 3) {
+        for (i = 0; i < MF_SIZE; i++) mf_head[i] = -1;
+        lzma_reset_probs(1 << (lc + lp));
+        state_v = 0;
+        rep0 = rep1 = rep2 = rep3 = 0;
+    } else if (reset_mode == 2 || reset_mode == 1) {
+        lzma_reset_probs(1 << (lc + lp));
+        state_v = 0;
+        rep0 = rep1 = rep2 = rep3 = 0;
+    }
+    ren_low = 0; ren_range = 0xFFFFFFFFu; ren_cache = 0;
+    ren_cache_size = 1; ren_outlen = 0; ren_cap = (long)sizeof packbuf; ren_over = 0;
+    while (pos < end) {
+        unsigned best_len = 0, best_dist = 0, rbest_len = 0;
+        int rbest_idx = -1, r;
+        unsigned pos_state = (unsigned)pos & pb_mask;
+        search_normal(pos, &best_len, &best_dist);
+        for (r = 0; r < 4; r++) {
+            unsigned l = rep_len_at(pos, r);
+            if (l > rbest_len) { rbest_len = l; rbest_idx = r; }
+        }
+        if (best_len < 3 && rbest_len < 2) {
+            ren_bit(&is_match[state_v * 16 + pos_state], 0);
+            ren_literal(pos, enc_src[pos]);
+            state_v = state_v < 4 ? 0 : (state_v < 10 ? state_v - 3 : state_v - 6);
+            mf_insert(pos);
+            pos++;
+        } else if (best_len < 3) {
+            unsigned L = rbest_len, k;
+            ren_bit(&is_match[state_v * 16 + pos_state], 1);
+            ren_bit(&is_rep[state_v], 1);
+            if (rbest_idx == 0) {
+                ren_bit(&is_rep_g0[state_v], 0);
+                ren_bit(&is_rep0_long[state_v * 16 + pos_state], 1);
+            } else {
+                ren_bit(&is_rep_g0[state_v], 1);
+                if (rbest_idx == 1) {
+                    ren_bit(&is_rep_g1[state_v], 0);
+                } else {
+                    ren_bit(&is_rep_g1[state_v], 1);
+                    ren_bit(&is_rep_g2[state_v], rbest_idx == 2 ? 0u : 1u);
+                }
+            }
+            ren_len(&rep_len_coder, (int)pos_state, L - 2);
+            if (rbest_idx == 1) { unsigned dd = rep1; rep1 = rep0; rep0 = dd; }
+            else if (rbest_idx == 2) { unsigned dd = rep2; rep2 = rep1; rep1 = rep0; rep0 = dd; }
+            else if (rbest_idx == 3) { unsigned dd = rep3; rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = dd; }
+            state_v = state_v < 7 ? 8 : 11;
+            for (k = 0; k < L; k++) mf_insert(pos + (long)k);
+            pos += (long)L;
+        } else if (best_len > 16) {
+            /* long matches: take greedily (DP horizon is shorter than this) */
+            unsigned L, k;
+            if (rbest_len >= 2 && rbest_len >= best_len) {
+                L = rbest_len;
+                ren_bit(&is_match[state_v * 16 + pos_state], 1);
+                ren_bit(&is_rep[state_v], 1);
+                if (rbest_idx == 0) {
+                    ren_bit(&is_rep_g0[state_v], 0);
+                    ren_bit(&is_rep0_long[state_v * 16 + pos_state], 1);
+                } else {
+                    ren_bit(&is_rep_g0[state_v], 1);
+                    if (rbest_idx == 1) {
+                        ren_bit(&is_rep_g1[state_v], 0);
+                    } else {
+                        ren_bit(&is_rep_g1[state_v], 1);
+                        ren_bit(&is_rep_g2[state_v], rbest_idx == 2 ? 0u : 1u);
+                    }
+                }
+                ren_len(&rep_len_coder, (int)pos_state, L - 2);
+                if (rbest_idx == 1) { unsigned dd = rep1; rep1 = rep0; rep0 = dd; }
+                else if (rbest_idx == 2) { unsigned dd = rep2; rep2 = rep1; rep1 = rep0; rep0 = dd; }
+                else if (rbest_idx == 3) { unsigned dd = rep3; rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = dd; }
+                state_v = state_v < 7 ? 8 : 11;
+            } else {
+                unsigned lstate;
+                L = best_len;
+                ren_bit(&is_match[state_v * 16 + pos_state], 1);
+                ren_bit(&is_rep[state_v], 0);
+                ren_len(&len_coder, (int)pos_state, L - 2);
+                lstate = (L - 2) > 3 ? 3 : (L - 2);
+                ren_dist(best_dist, (int)lstate);
+                rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = best_dist;
+                state_v = state_v < 7 ? 7 : 10;
+            }
+            for (k = 0; k < L; k++) mf_insert(pos + (long)k);
+            pos += (long)L;
+        } else {
+            /* bounded optimal parsing: dynamic programming over a 16-position
+             * horizon with the static price model, then emit the first symbol */
+            unsigned ml[16], md[16];
+            int cst[17], ch[17];
+            int i2, ridx;
+            unsigned L, d;
+            for (i2 = 0; i2 < 16; i2++) {
+                long q = pos + (long)i2;
+                if (q >= enc_limit) { ml[i2] = 0; md[i2] = 0; }
+                else search_normal(q, &ml[i2], &md[i2]);
+            }
+            cst[16] = 0;
+            ch[16] = 1;
+            for (i2 = 15; i2 >= 0; i2--) {
+                int bc = PR_LIT + cst[i2 + 1];
+                unsigned bl = 1;
+                unsigned avail = 16u - (unsigned)i2;
+                unsigned maxL = ml[i2];
+                unsigned rem = (pos + (long)i2 < enc_limit) ?
+                               (unsigned)(enc_limit - (pos + (long)i2)) : 0;
+                if (maxL > avail) maxL = avail;
+                if (maxL > rem) maxL = rem;
+                if (maxL >= 3) {
+                    unsigned L2;
+                    for (L2 = 3; L2 <= maxL; L2++) {
+                        int c = PR_MATCH + price_len(L2) + price_dist(md[i2]) + cst[i2 + (int)L2];
+                        if (c < bc) { bc = c; bl = L2; }
+                    }
+                }
+                cst[i2] = bc;
+                ch[i2] = (int)bl;
+            }
+            L = (unsigned)ch[0];
+            d = md[0];
+            ridx = (d == rep0) ? 0 : (d == rep1) ? 1 : (d == rep2) ? 2 : (d == rep3) ? 3 : -1;
+            if (ch[0] == 1) {
+                ren_bit(&is_match[state_v * 16 + pos_state], 0);
+                ren_literal(pos, enc_src[pos]);
+                state_v = state_v < 4 ? 0 : (state_v < 10 ? state_v - 3 : state_v - 6);
+                mf_insert(pos);
+                pos++;
+            } else if (ridx >= 0) {
+                unsigned k;
+                ren_bit(&is_match[state_v * 16 + pos_state], 1);
+                ren_bit(&is_rep[state_v], 1);
+                if (ridx == 0) {
+                    ren_bit(&is_rep_g0[state_v], 0);
+                    ren_bit(&is_rep0_long[state_v * 16 + pos_state], 1);
+                } else {
+                    ren_bit(&is_rep_g0[state_v], 1);
+                    if (ridx == 1) {
+                        ren_bit(&is_rep_g1[state_v], 0);
+                    } else {
+                        ren_bit(&is_rep_g1[state_v], 1);
+                        ren_bit(&is_rep_g2[state_v], ridx == 2 ? 0u : 1u);
+                    }
+                }
+                ren_len(&rep_len_coder, (int)pos_state, L - 2);
+                if (ridx == 1) { unsigned dd = rep1; rep1 = rep0; rep0 = dd; }
+                else if (ridx == 2) { unsigned dd = rep2; rep2 = rep1; rep1 = rep0; rep0 = dd; }
+                else if (ridx == 3) { unsigned dd = rep3; rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = dd; }
+                state_v = state_v < 7 ? 8 : 11;
+                for (k = 0; k < L; k++) mf_insert(pos + (long)k);
+                pos += (long)L;
+            } else {
+                unsigned lstate, k;
+                ren_bit(&is_match[state_v * 16 + pos_state], 1);
+                ren_bit(&is_rep[state_v], 0);
+                ren_len(&len_coder, (int)pos_state, L - 2);
+                lstate = (L - 2) > 3 ? 3 : (L - 2);
+                ren_dist(d, (int)lstate);
+                rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = d;
+                state_v = state_v < 7 ? 7 : 10;
+                for (k = 0; k < L; k++) mf_insert(pos + (long)k);
+                pos += (long)L;
+            }
+        }
+    }
+    for (i = 0; i < 5; i++) ren_shift();
+    if (ren_over) return 0;
+    *outn = ren_outlen;
+    return 1;
+}
+
+/* ---- encoder: single stream, LZMA2 uncompressed chunks ---- */
+static long obuf_pos;
+
+static int emit8(unsigned v) {
+    if (obuf_pos >= OUT_MAX) return -1;
+    outbuf[obuf_pos++] = (unsigned char)v;
+    return 0;
+}
+
+static int emit_bytes(const void *p, long n) {
+    const unsigned char *s = (const unsigned char *)p;
+    long i;
+    if (obuf_pos + n > OUT_MAX) return -1;
+    for (i = 0; i < n; i++) outbuf[obuf_pos + i] = s[i];
+    obuf_pos += n;
+    return 0;
+}
+
+static int emit_varint(unsigned long long v) {
+    for (;;) {
+        unsigned b = (unsigned)(v & 0x7Fu);
+        v >>= 7;
+        if (v) { if (emit8(b | 0x80u)) return -1; }
+        else return emit8(b);
+    }
+}
+
+static int encode_stream(int checkid) {
+    unsigned char hdr[12];
+    unsigned crc;
+    long hstart = 0, cdata_start = 0, cdata_end, unpadded = 0, istart, off;
+    int first = 1, i;
+    const unsigned char *csrc = inbuf;
+    obuf_pos = 0;
+    if (enc_filter && inlen > 0) {
+        for (i = 0; i < (int)inlen; i++) fbuf[i] = inbuf[i];
+        if (enc_filter == 1) x86_filter(fbuf, inlen, 0, 1);
+        else delta_encode(fbuf, inlen, (unsigned)enc_delta_dist);
+        csrc = fbuf;
+    }
+    hdr[0] = 0xFD; hdr[1] = 0x37; hdr[2] = 0x7A; hdr[3] = 0x58;
+    hdr[4] = 0x5A; hdr[5] = 0x00; hdr[6] = 0x00; hdr[7] = (unsigned)checkid;
+    crc = crc32_buf((const unsigned char *)hdr + 6, 2);
+    hdr[8] = crc & 0xFF; hdr[9] = (crc >> 8) & 0xFF;
+    hdr[10] = (crc >> 16) & 0xFF; hdr[11] = (crc >> 24) & 0xFF;
+    if (emit_bytes(hdr, 12)) goto enc_fail;
+
+    if (inlen > 0) {
+        hstart = obuf_pos;
+        /* 12-byte block header; flags 0x01 means two filters */
+        if (emit8(0x02)) goto enc_fail;
+        if (emit8(enc_filter ? 0x01u : 0x00u)) goto enc_fail;
+        if (enc_filter) {
+            if (emit8(enc_filter == 1 ? 0x04u : 0x03u)) goto enc_fail;
+            if (emit8(enc_filter == 1 ? 0x00u : 0x01u)) goto enc_fail;
+            if (enc_filter == 2 && emit8((unsigned)(enc_delta_dist - 1))) goto enc_fail;
+        }
+        if (emit8(0x21) || emit8(0x01) || emit8(0x16)) goto enc_fail;
+        while (((obuf_pos - hstart) & 3) != 0) { if (emit8(0x00)) goto enc_fail; }
+        crc = crc32_buf(outbuf + hstart, obuf_pos - hstart);
+        if (emit8(crc & 0xFF) || emit8((crc >> 8) & 0xFF) ||
+            emit8((crc >> 16) & 0xFF) || emit8((crc >> 24) & 0xFF)) goto enc_fail;
+        cdata_start = obuf_pos;
+        lc = 3; lp = 0; pb = 2;
+        enc_src = csrc;
+        enc_n = inlen;
+        off = 0;
+        {
+            int prev_uncompressed = 0;
+            while (off < inlen) {
+                long cstart = off;
+                long cend = off + 65536;
+                long clen, packed = 0;
+                int reset_mode, enc_ok;
+                if (cend > inlen) cend = inlen;
+                clen = cend - cstart;
+                if (first) reset_mode = 3;
+                else if (prev_uncompressed) reset_mode = 2;
+                else reset_mode = 0;
+                enc_ok = compress_chunk_lzma(cstart, cend, reset_mode, &packed);
+                if (enc_ok && packed < clen && packed <= 65536) {
+                    unsigned ctrl = 0x80u | ((unsigned)reset_mode << 5) |
+                                    (unsigned)(((clen - 1) >> 16) & 0x1F);
+                    if (emit8(ctrl)) goto enc_fail;
+                    if (emit8((unsigned)((clen - 1) >> 8) & 0xFF) ||
+                        emit8((unsigned)((clen - 1) & 0xFF))) goto enc_fail;
+                    if (emit8((unsigned)((packed - 1) >> 8) & 0xFF) ||
+                        emit8((unsigned)((packed - 1) & 0xFF))) goto enc_fail;
+                    if (reset_mode == 3 || reset_mode == 2) {
+                        if (emit8(0x5D)) goto enc_fail;
+                    }
+                    if (emit_bytes(packbuf, packed)) goto enc_fail;
+                    prev_uncompressed = 0;
+                } else {
+                    if (emit8(first ? 0x01u : 0x02u)) goto enc_fail;
+                    if (emit8((unsigned)((clen - 1) >> 8) & 0xFF) ||
+                        emit8((unsigned)((clen - 1) & 0xFF))) goto enc_fail;
+                    if (emit_bytes(csrc + cstart, clen)) goto enc_fail;
+                    prev_uncompressed = 1;
+                }
+                off = cend;
+                first = 0;
+            }
+        }
+        if (emit8(0x00)) goto enc_fail; /* LZMA2 end marker */
+        cdata_end = obuf_pos;
+        unpadded = (cdata_start - hstart) + (cdata_end - cdata_start) + check_size(checkid);
+        while (((obuf_pos - hstart) & 3) != 0) { if (emit8(0x00)) goto enc_fail; }
+        if (checkid == 0x01) {
+            crc = crc32_buf(inbuf, inlen);
+            if (emit8(crc & 0xFF) || emit8((crc >> 8) & 0xFF) ||
+                emit8((crc >> 16) & 0xFF) || emit8((crc >> 24) & 0xFF)) goto enc_fail;
+        } else if (checkid == 0x04) {
+            unsigned long long c = crc64_buf(inbuf, inlen);
+            int k;
+            for (k = 0; k < 8; k++) if (emit8((unsigned)((c >> (8 * k)) & 0xFF))) goto enc_fail;
+        } else if (checkid == 0x0A) {
+            cs_sha256_t sh;
+            unsigned char dig[32];
+            int k;
+            cs_sha256_init(&sh);
+            cs_sha256_update(&sh, inbuf, inlen);
+            cs_sha256_final(&sh, dig);
+            for (k = 0; k < 32; k++) if (emit8(dig[k])) goto enc_fail;
+        }
+    }
+
+    /* Index */
+    istart = obuf_pos;
+    if (emit8(0x00)) goto enc_fail;
+    if (inlen > 0) {
+        if (emit_varint(1) || emit_varint((unsigned long long)unpadded) ||
+            emit_varint((unsigned long long)inlen)) goto enc_fail;
+    } else {
+        if (emit_varint(0)) goto enc_fail;
+    }
+    while (((obuf_pos - istart) & 3) != 0) { if (emit8(0x00)) goto enc_fail; }
+    crc = crc32_buf(outbuf + istart, obuf_pos - istart);
+    if (emit8(crc & 0xFF) || emit8((crc >> 8) & 0xFF) ||
+        emit8((crc >> 16) & 0xFF) || emit8((crc >> 24) & 0xFF)) goto enc_fail;
+
+    /* Stream footer */
+    {
+        long index_size = obuf_pos - istart;
+        unsigned backward = (unsigned)(index_size / 4 - 1);
+        unsigned char f[12];
+        unsigned fc;
+        int k;
+        f[4] = (unsigned char)(backward & 0xFF);
+        f[5] = (unsigned char)((backward >> 8) & 0xFF);
+        f[6] = (unsigned char)((backward >> 16) & 0xFF);
+        f[7] = (unsigned char)((backward >> 24) & 0xFF);
+        f[8] = 0x00;
+        f[9] = (unsigned char)checkid;
+        f[10] = 'Y';
+        f[11] = 'Z';
+        fc = crc32_buf(f + 4, 6);
+        f[0] = (unsigned char)(fc & 0xFF);
+        f[1] = (unsigned char)((fc >> 8) & 0xFF);
+        f[2] = (unsigned char)((fc >> 16) & 0xFF);
+        f[3] = (unsigned char)((fc >> 24) & 0xFF);
+        for (k = 0; k < 12; k++) if (emit8(f[k])) goto enc_fail;
+    }
+    return 0;
+enc_fail:
+    err_msg = "output exceeds 16 MiB";
+    return -1;
+}
+
 static int is_stream_start(long at) {
     static const unsigned char magic[6] = {0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00};
     int i;
@@ -681,12 +1245,38 @@ static int is_stream_start(long at) {
 }
 
 int main(int argc, char **argv) {
-    int at = 1, separated = 0, fd = 0;
+    int at = 1, separated = 0, decode = 0, check_id = 0x01, fd = 0;
     long got = 0;
     int streams = 0;
     (void)sy_sig_ignore(SIGPIPE);
-    if (at < argc && (tx_eqz(argv[at], "-d") || tx_eqz(argv[at], "--decompress"))) at++;
-    if (at < argc && tx_eqz(argv[at], "--")) { separated = 1; at++; }
+    while (at < argc) {
+        const char *a = argv[at];
+        if (!separated && tx_eqz(a, "--")) { separated = 1; at++; continue; }
+        if (!separated && a[0] == '-' && a[1] != 0) {
+            if (tx_eqz(a, "-d") || tx_eqz(a, "--decompress")) { decode = 1; at++; continue; }
+            if (tx_eqz(a, "-c") || tx_eqz(a, "--stdout")) { at++; continue; }
+            if (a[1] >= '0' && a[1] <= '9' && a[2] == 0) { at++; continue; }
+            if (tx_eqz(a, "--check=crc32")) { check_id = 0x01; at++; continue; }
+            if (tx_eqz(a, "--check=crc64")) { check_id = 0x04; at++; continue; }
+            if (tx_eqz(a, "--check=sha256")) { check_id = 0x0A; at++; continue; }
+            if (tx_eqz(a, "--check=none")) { check_id = 0x00; at++; continue; }
+            if (tx_eqz(a, "--x86")) { enc_filter = 1; at++; continue; }
+            if (tx_eqz(a, "--delta")) { enc_filter = 2; enc_delta_dist = 1; at++; continue; }
+            if (a[0] == '-' && a[1] == '-' && a[2] == 'd' && a[3] == 'e' && a[4] == 'l' &&
+                a[5] == 't' && a[6] == 'a' && a[7] == '=') {
+                long v = 0;
+                int p = 8;
+                while (a[p] >= '0' && a[p] <= '9') { v = v * 10 + (a[p] - '0'); p++; }
+                if (a[p] != 0 || v < 1 || v > 256) goto usage;
+                enc_filter = 2;
+                enc_delta_dist = (int)v;
+                at++;
+                continue;
+            }
+            goto usage;
+        }
+        break;
+    }
     if (argc - at > 1 || (separated && at == argc)) goto usage;
     {
         const char *path = at == argc ? "-" : argv[at];
@@ -717,8 +1307,12 @@ int main(int argc, char **argv) {
         }
         if (!from_stdin && sy_close(fd) != 0) { err_msg = "cannot close input"; goto fail; }
         inlen = got;
-
         crc_init();
+        if (!decode) {
+            if (encode_stream(check_id)) goto fail;
+            if (sy_write_all(1, outbuf, obuf_pos) < 0) { err_msg = "cannot write output"; goto fail; }
+            return 0;
+        }
         inpos = 0;
         while (inpos < inlen) {
             if (is_stream_start(inpos)) {
@@ -742,6 +1336,6 @@ fail:
     sy_eprintf("xz: %s\n", err_msg);
     return 2;
 usage:
-    sy_eprintf("usage: xz -d [--] [FILE|-]\n");
+    sy_eprintf("usage: xz [-d] [-0..-9] [-c] [--x86] [--delta[=DIST]] [--check=crc32|crc64|sha256|none] [--] [FILE|-]\n");
     return 2;
 }
