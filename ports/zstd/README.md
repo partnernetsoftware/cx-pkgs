@@ -4,8 +4,8 @@
 
 Without `-d` the port compresses FILE (or standard input when FILE is `-` or
 omitted) into a single Zstandard frame on standard output. Each 128 KiB chunk
-is encoded as an LZ77 compressed block (adaptive-depth hash-chain match finder
-over a 4 MiB chain window with one-step lazy matching, minimum match 3,
+is encoded as an LZ77 compressed block (depth-32 hash-chain match finder over a
+256 KiB chain window with one-step lazy matching, minimum match 3,
 repeat-offset preference, and
 predefined/RLE/FSE LL/OF/ML sequence tables) and
 falls back to a raw or RLE block when that is not smaller. The match finder
