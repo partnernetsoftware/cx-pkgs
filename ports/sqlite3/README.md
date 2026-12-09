@@ -17,7 +17,7 @@ statement and dot command; statements without one are unchanged.  `rowid` is a
 pseudo-column usable in the SELECT list, WHERE, UPDATE ... WHERE and
 DELETE ... WHERE; it maps to the record rowid and compares as an integer.
 
-Slice 14 supports:
+Slice 15 supports:
 
 - the 100-byte header: magic, page size (512..65536), read/write format
   version, reserved space, page count;
@@ -82,6 +82,14 @@ Slice 14 supports:
   whose page number is below 2 or past the file is skipped and the trunk's count
   is compacted, so a stale slot never yields page 1 or an out-of-range page.
   Page 1 is never recorded or returned by the allocator;
+- WAL write side for single commits: when `SQLITE3_WAL=1` or a non-empty
+  `FILE-wal` is present, a write creates the WAL header (magic 0x377f0682,
+  version 3007000, page size, checkpoint sequence, salts, header checksum) if
+  absent, or continues the existing salts and rolling checksum, then appends one
+  commit frame per page with the database size after commit on the last frame
+  only.  The main database file is not written while the WAL commit is in force,
+  and the reader sees the new rows through replay.  Checkpointing is out of
+  scope: the WAL keeps growing until an external checkpoint;
 - read-side WAL replay: when `FILE-wal` exists, its header and frames are
   parsed (magic 0x377f0682/0x377f0683, version, page size, salts, rolling
   checksums), only frames with matching salts up to the last commit frame are
@@ -122,7 +130,9 @@ Not supported in slice 3 (rejected by name or out of grammar):
 - an append-only index rebuild grows the file by the new leaves even when the
   freelist holds released pages; those released pages are reused by later table
   allocations, not by the next index rebuild;
-- WAL write side is not implemented (replay only);
+- checkpointing, WAL truncation and the `-shm` wal-index are not implemented; a
+  WAL write appends every page of the database, so the WAL grows by the whole
+  database per commit;
 - an emptied leaf is reported upward, so deleting every row of a multi-level
   table now collapses the root interior page to an empty leaf and returns every
   freed page to the freelist; host integrity_check passes and the file can grow
@@ -184,7 +194,11 @@ delete every row of a multi-level table, requiring the root to collapse to an
 empty leaf and a consistent, duplicate-free freelist.  Slice-14 cases continue
 after an index split with an INSERT whose new key must be found through the
 index, an old key still found, a non-empty freelist with an intact page-1 magic,
-then a DELETE and an UPDATE whose lookups also go through the rebuilt tree.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
+then a DELETE and an UPDATE whose lookups also go through the rebuilt tree.
+Slice-15 cases create a WAL header, make one commit frame visible through the
+reader, append a second commit that grows the WAL, check the main file is
+unchanged and the page-1 magic stays intact, and confirm a non-WAL write still
+uses and removes the rollback journal.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
 so a check can observe it; with the variable unset the journal is removed. It runs on every native target without
 a host `sqlite3` binary; the last line is `CHECK_SQLITE3 passed=N failed=0`.
 The native matrix registration is `tools/ports.tsv` and
