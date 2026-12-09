@@ -37,7 +37,10 @@ rel32, `ret`, `leave`, `nop`, `int3`, `ud2`, `endbr64`, accumulator-immediate
 `movsxd`, `cdqe`/`cwde`/`cqo`/`cdq`, `mov r/m,imm32|imm8` (C7/C6), and SSE
 `movups`/`movupd`/`movss`/`movsd`/`movaps`/`movapd` (0F 10/11/28/29),
 `movdqa`/`movdqu` (0F 6F/7F), `pxor`/`pand`/`pandn`/`por` (0F 57/54/55/56,
-`xorps`/`andps`/`andnps`/`orps` without 66), and `movd`/`movq` (0F 6E/7E).  Direct `call`/`jmp`
+`xorps`/`andps`/`andnps`/`orps` without 66), and `movd`/`movq` (0F 6E/7E).  VEX prefixes C5 (2-byte) and C4 (3-byte, maps
+0F/0F38/0F3A) decode `vmovups`/`vmovaps`/`vpxor`/`vpand`/`vpandn`/`vpor` and
+`vmovdqa`/`vmovdqu` with xmm/ymm operands; other 0F38/0F3A forms are length-
+decoded as `v0f38.NN`/`v0f3a.NN`.  Direct `call`/`jmp`
 rel32 targets print as a symbol name when a function symbol starts there and as
 `0x...` otherwise.  Any other opcode, or a truncated final instruction, prints
 `.byte 0xNN` and advances one byte.  `NAME` selects a symbol and defaults `LEN`
@@ -92,8 +95,9 @@ An unreadable table or a shape that is not a clean switch keeps the
 
 `survey` scans every function body with the decoder and prints
 `funcs=N insns=N bytes=M dotbyte=K rate=P%` plus the ten most common first bytes
-it could not decode.  An undecoded unit swallows a leading REX/operand prefix
-together with the opcode and is attributed to the opcode byte.  `decompile` folds `xor r,r` to `r = 0` and `test r,r` into
+it could not decode, attributed per prefix map: `0F`, `0F38`, `0F3A`, `VEX`,
+`prefix-only`, `padding`, `other`.  An undecoded unit swallows a leading
+REX/operand prefix together with the opcode.  `decompile` folds `xor r,r` to `r = 0` and `test r,r` into
 an `== 0`/`!= 0` condition.
 
 `sigs` infers each function's minimal SysV signature plus a small type lattice:
@@ -103,7 +107,9 @@ makes it `uint8/16/32_t`, otherwise `uint64_t`, and conflicting evidence falls
 back to `uint64_t`.  Struct-pointer argument types propagate across direct call
 edges for a few iterations, and call-site argument classes refine callee
 parameters: an immediate argument forces `uint64_t`, a `lea`/pointer argument
-forces `struct s_aN *`, and a sub-register argument contributes its width.  The return type is `void` when `rax` is never
+forces `struct s_aN *`, and a sub-register argument contributes its width.
+Register classes reset to `uint64_t` across a branch and after a call (caller-
+saved registers are cleared), so typing does not leak across control flow.  The return type is `void` when `rax` is never
 written, else the width of the `rax` write (`uint32_t` for an `eax` write).  `decompile` also aggregates
 `p_aN->f_off` accesses from the function and its direct callees; when one
 argument pointer has at least two consistent field offsets it prints a
@@ -137,13 +143,12 @@ cases cover an `fs:[0x28]` segment/SIB-absolute instruction, a plain SIB-absolut
 load, a leading `endbr64`, a backward `jcc` loop, a call/ret block, and an
 indirect jump.  The alternate drivers `gcc_cx.com` and `clang_cx.com` (with
 `CX_ROOT` pointing at a cx checkout) build the same files and reach
-`CHECK_ZWORD passed=101 failed=0`.  Decode coverage: on the local
-`libc.so.6` (x86-64) `survey` reports `funcs=2550 insns=164936 bytes=622188
-dotbyte=13224 rate=8%`; the largest undecoded opcode bytes are `0x0f`
-(remaining SSE/AVX and 0F-map forms), `0x29` (a `sub r/m,r` opcode reached with
-an operand form not yet covered), and `0x00` (intra-symbol padding).  The
-0F 6F/7F/57/54/55/56/6E/7E additions and the REX-aware survey cut the rate from
-13% to 8%.  Array cases cover a byte load, a scaled
+`CHECK_ZWORD passed=106 failed=0`.  Decode coverage: on the local
+`libc.so.6` (x86-64) `survey` reports `funcs=2550 insns=164908 bytes=622188
+dotbyte=13212 rate=8%`, attributed per map as `0F=1695 (12%)`, `VEX=172 (1%)`,
+`padding=1280 (9%)`, `other=10065 (76%)`.  The dominant remaining bucket is
+`other` (plain opcodes/formats not yet decoded or misaligned data inside
+function ranges); VEX is only ~1%.  Array cases cover a byte load, a scaled
 4-byte store, and a non-resolvable-index fallback; typed calls cover a
 two-argument callee and an indirect target; struct recovery also checks the
 typed local comment and the no-shared-layout path.  Signature cases cover a leaf, a three-argument
