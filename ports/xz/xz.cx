@@ -1,0 +1,666 @@
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sig
+#pragma cx use text.text
+#pragma cx use crypto.sha256
+
+/* xz decompressor: single-stream .xz with an LZMA2 filter.
+ * Format knowledge: xz file format spec 1.1.0 and the LZMA2 format.
+ * BCJ/delta filters and multi-stream input are rejected with exit 2. */
+
+enum { IN_MAX = 16777216, OUT_MAX = 16777216 };
+enum { POS_STATES_MAX = 16, LIT_CTX_MAX = 1 << 12 };
+
+static unsigned char inbuf[IN_MAX];
+static unsigned char outbuf[OUT_MAX];
+
+static long inlen, inpos, outlen, dict_start;
+static int check_type;
+static const char *err_msg;
+
+/* ---- CRC tables ---- */
+static unsigned c32tab[256];
+static unsigned long long c64tab[256];
+
+static void crc_init(void) {
+    unsigned i;
+    int j, b;
+    unsigned long long k;
+    for (i = 0; i < 256; i++) {
+        unsigned c = i;
+        for (j = 0; j < 8; j++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        c32tab[i] = c;
+    }
+    for (i = 0; i < 256; i++) {
+        k = i;
+        for (b = 0; b < 8; b++)
+            k = (k & 1) ? (((unsigned long long)0xC96C5795u << 32 | 0xD7870F42u) ^ (k >> 1)) : (k >> 1);
+        c64tab[i] = k;
+    }
+}
+
+static unsigned crc32_buf(const unsigned char *p, long n) {
+    unsigned c = 0xFFFFFFFFu;
+    long i;
+    for (i = 0; i < n; i++) c = c32tab[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+static unsigned long long crc64_buf(const unsigned char *p, long n) {
+    unsigned long long c = ~(unsigned long long)0;
+    long i;
+    for (i = 0; i < n; i++) c = c64tab[(unsigned)((c ^ p[i]) & 0xFF)] ^ (c >> 8);
+    return ~c;
+}
+
+static unsigned le32(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+static int check_size(int id) {
+    if (id == 0x00) return 0;
+    if (id == 0x01) return 4;
+    if (id == 0x04) return 8;
+    if (id == 0x0A) return 32;
+    return -1;
+}
+
+/* ---- range decoder ---- */
+static unsigned rc_range, rc_code;
+static long rc_pos, rc_end;
+
+static int rc_init(long start, long end) {
+    if (start + 5 > end) return -1;
+    if (inbuf[start] != 0) return -1;
+    rc_range = 0xFFFFFFFFu;
+    rc_code = ((unsigned)inbuf[start + 1] << 24) | ((unsigned)inbuf[start + 2] << 16) |
+              ((unsigned)inbuf[start + 3] << 8) | (unsigned)inbuf[start + 4];
+    rc_pos = start + 5;
+    rc_end = end;
+    return 0;
+}
+
+static int rc_norm(void) {
+    if (rc_range < 0x01000000u) {
+        if (rc_pos >= rc_end) return -1;
+        rc_range <<= 8;
+        rc_code = (rc_code << 8) | (unsigned)inbuf[rc_pos++];
+    }
+    return 0;
+}
+
+static int rc_bit(unsigned short *p, int *bit) {
+    unsigned bound = (rc_range >> 11) * (unsigned)(*p);
+    if (rc_code < bound) {
+        rc_range = bound;
+        *p = (unsigned short)(*p + ((2048 - *p) >> 5));
+        *bit = 0;
+    } else {
+        rc_range -= bound;
+        rc_code -= bound;
+        *p = (unsigned short)(*p - (*p >> 5));
+        *bit = 1;
+    }
+    return rc_norm();
+}
+
+static int rc_direct(int *bit) {
+    int b;
+    rc_range >>= 1;
+    if (rc_code >= rc_range) { rc_code -= rc_range; b = 1; } else b = 0;
+    *bit = b;
+    return rc_norm();
+}
+
+static int rc_tree(unsigned short *probs, int nbits, unsigned *res) {
+    unsigned m = 1;
+    int i, b;
+    for (i = 0; i < nbits; i++) {
+        if (rc_bit(&probs[m], &b)) return -1;
+        m = (m << 1) | (unsigned)b;
+    }
+    *res = m - (1u << nbits);
+    return 0;
+}
+
+static int rc_rtree(unsigned short *probs, int nbits, unsigned *res) {
+    unsigned m = 1, sym = 0;
+    int i, b;
+    for (i = 0; i < nbits; i++) {
+        if (rc_bit(&probs[m], &b)) return -1;
+        m = (m << 1) | (unsigned)b;
+        sym |= (unsigned)b << i;
+    }
+    *res = sym;
+    return 0;
+}
+
+/* ---- LZMA state ---- */
+static unsigned short lit_probs[0x300 * LIT_CTX_MAX];
+static unsigned short is_match[12 * POS_STATES_MAX];
+static unsigned short is_rep[12], is_rep_g0[12], is_rep_g1[12], is_rep_g2[12];
+static unsigned short is_rep0_long[12 * POS_STATES_MAX];
+static unsigned short pos_slot[4 * 64];
+static unsigned short spec_pos[115];
+static unsigned short align_probs[16];
+
+typedef struct {
+    unsigned short choice[2];
+    unsigned short low[POS_STATES_MAX * 8];
+    unsigned short mid[POS_STATES_MAX * 8];
+    unsigned short high[256];
+} LenCoder;
+
+static LenCoder len_coder, rep_len_coder;
+
+static int lc, lp, pb, state_v;
+static unsigned rep0, rep1, rep2, rep3;
+
+static void fill_probs(unsigned short *p, long n) {
+    long i;
+    for (i = 0; i < n; i++) p[i] = 1024;
+}
+
+static void lzma_reset_probs(int nlit) {
+    fill_probs(lit_probs, (long)nlit * 0x300);
+    fill_probs(is_match, 12 * POS_STATES_MAX);
+    fill_probs(is_rep, 12);
+    fill_probs(is_rep_g0, 12);
+    fill_probs(is_rep_g1, 12);
+    fill_probs(is_rep_g2, 12);
+    fill_probs(is_rep0_long, 12 * POS_STATES_MAX);
+    fill_probs(pos_slot, 4 * 64);
+    fill_probs(spec_pos, 115);
+    fill_probs(align_probs, 16);
+    fill_probs(len_coder.choice, 2);
+    fill_probs(len_coder.low, POS_STATES_MAX * 8);
+    fill_probs(len_coder.mid, POS_STATES_MAX * 8);
+    fill_probs(len_coder.high, 256);
+    fill_probs(rep_len_coder.choice, 2);
+    fill_probs(rep_len_coder.low, POS_STATES_MAX * 8);
+    fill_probs(rep_len_coder.mid, POS_STATES_MAX * 8);
+    fill_probs(rep_len_coder.high, 256);
+}
+
+static int len_decode(LenCoder *L, int pos_state, unsigned *out) {
+    int b;
+    unsigned v;
+    if (rc_bit(&L->choice[0], &b)) return -1;
+    if (b == 0) {
+        if (rc_tree(&L->low[pos_state * 8], 3, &v)) return -1;
+        *out = v;
+        return 0;
+    }
+    if (rc_bit(&L->choice[1], &b)) return -1;
+    if (b == 0) {
+        if (rc_tree(&L->mid[pos_state * 8], 3, &v)) return -1;
+        *out = 8 + v;
+        return 0;
+    }
+    if (rc_tree(&L->high[0], 8, &v)) return -1;
+    *out = 16 + v;
+    return 0;
+}
+
+/* decode one LZMA chunk of UNPACK bytes; data[ds..de) is the range-coded data */
+static int lzma_chunk(long ds, long de, long unpack) {
+    long produced = 0;
+    unsigned pb_mask = (1u << pb) - 1u;
+    unsigned lp_mask = (1u << lp) - 1u;
+    int nlit = 1 << (lc + lp);
+    if (rc_init(ds, de)) return -1;
+    while (produced < unpack) {
+        long dict_len = outlen - dict_start;
+        unsigned pos_state = (unsigned)dict_len & pb_mask;
+        int b;
+        if (rc_bit(&is_match[state_v * POS_STATES_MAX + pos_state], &b)) return -1;
+        if (b == 0) {
+            unsigned prev = dict_len > 0 ? outbuf[outlen - 1] : 0;
+            unsigned lit_state = (((unsigned)dict_len & lp_mask) << lc) + (prev >> (8 - lc));
+            unsigned short *probs = &lit_probs[(lit_state % (unsigned)nlit) * 0x300];
+            unsigned sym = 1;
+            int bit;
+            if (state_v >= 7) {
+                if (rep0 >= (unsigned)dict_len) return -1;
+                unsigned mb = outbuf[outlen - (long)rep0 - 1];
+                do {
+                    unsigned match_bit = (mb >> 7) & 1u;
+                    mb <<= 1;
+                    if (rc_bit(&probs[((1u + match_bit) << 8) + sym], &bit)) return -1;
+                    sym = (sym << 1) | (unsigned)bit;
+                    if ((unsigned)bit != match_bit) break;
+                } while (sym < 0x100);
+            }
+            while (sym < 0x100) {
+                if (rc_bit(&probs[sym], &bit)) return -1;
+                sym = (sym << 1) | (unsigned)bit;
+            }
+            if (outlen >= OUT_MAX) return -1;
+            outbuf[outlen++] = (unsigned char)(sym & 0xFF);
+            produced++;
+            state_v = state_v < 4 ? 0 : (state_v < 10 ? state_v - 3 : state_v - 6);
+            continue;
+        }
+        if (rc_bit(&is_rep[state_v], &b)) return -1;
+        if (b) {
+            unsigned len;
+            if (rc_bit(&is_rep_g0[state_v], &b)) return -1;
+            if (b == 0) {
+                if (rc_bit(&is_rep0_long[state_v * POS_STATES_MAX + pos_state], &b)) return -1;
+                if (b == 0) {
+                    if (rep0 >= (unsigned)dict_len) return -1;
+                    if (outlen >= OUT_MAX) return -1;
+                    outbuf[outlen] = outbuf[outlen - (long)rep0 - 1];
+                    outlen++;
+                    produced++;
+                    state_v = state_v < 7 ? 9 : 11;
+                    continue;
+                }
+                if (len_decode(&rep_len_coder, (int)pos_state, &len)) return -1;
+                state_v = state_v < 7 ? 8 : 11;
+            } else {
+                unsigned d;
+                if (rc_bit(&is_rep_g1[state_v], &b)) return -1;
+                if (b == 0) {
+                    d = rep1;
+                    rep1 = rep0; rep0 = d;
+                } else {
+                    if (rc_bit(&is_rep_g2[state_v], &b)) return -1;
+                    if (b == 0) {
+                        d = rep2;
+                        rep2 = rep1; rep1 = rep0; rep0 = d;
+                    } else {
+                        d = rep3;
+                        rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = d;
+                    }
+                }
+                if (len_decode(&rep_len_coder, (int)pos_state, &len)) return -1;
+                state_v = state_v < 7 ? 8 : 11;
+            }
+            {
+                unsigned l = len + 2, i;
+                if (rep0 >= (unsigned)dict_len) return -1;
+                for (i = 0; i < l; i++) {
+                    if (outlen >= OUT_MAX) return -1;
+                    outbuf[outlen] = outbuf[outlen - (long)rep0 - 1];
+                    outlen++;
+                    produced++;
+                }
+            }
+            continue;
+        }
+        /* new match */
+        {
+            unsigned len, slot, dist;
+            int dbit;
+            if (len_decode(&len_coder, (int)pos_state, &len)) return -1;
+            state_v = state_v < 7 ? 7 : 10;
+            {
+                unsigned lstate = len > 3 ? 3 : len; /* len is length-2; len_state = min(len,3) where len here is real-2 */
+                if (rc_tree(&pos_slot[lstate * 64], 6, &slot)) return -1;
+            }
+            if (slot < 4) {
+                dist = slot;
+            } else {
+                int ndb = (int)(slot >> 1) - 1;
+                unsigned v;
+                dist = (2u | (slot & 1u)) << ndb;
+                if (slot < 14) {
+                    if (rc_rtree(&spec_pos[dist - slot], ndb, &v)) return -1;
+                    dist += v;
+                } else {
+                    unsigned d = 0, i;
+                    for (i = 0; i < (unsigned)(ndb - 4); i++) {
+                        if (rc_direct(&dbit)) return -1;
+                        d = (d << 1) | (unsigned)dbit;
+                    }
+                    if (rc_rtree(align_probs, 4, &v)) return -1;
+                    dist += (d << 4) + v;
+                }
+            }
+            rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = dist;
+            {
+                unsigned l = len + 2, i;
+                if (rep0 >= (unsigned)dict_len) return -1;
+                for (i = 0; i < l; i++) {
+                    if (outlen >= OUT_MAX) return -1;
+                    outbuf[outlen] = outbuf[outlen - (long)rep0 - 1];
+                    outlen++;
+                    produced++;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int dict_size_from_props(unsigned bits) {
+    unsigned long long ds;
+    if (bits > 40) return -1;
+    if (bits == 40) return 0; /* UINT32_MAX, accept */
+    ds = 2u | (bits & 1u);
+    ds <<= (bits / 2 + 11);
+    (void)ds; /* dictionary size is advisory for a bounded decoder */
+    return 0;
+}
+
+/* decompress LZMA2 data from inbuf[inpos] until the 0x00 end marker.
+ * On return inpos points just past the marker. */
+static int lzma2_decode(void) {
+    for (;;) {
+        unsigned control;
+        if (inpos >= inlen) return -1;
+        control = inbuf[inpos++];
+        if (control == 0x00) return 0;
+        if (control == 0x01 || control == 0x02) {
+            unsigned sz;
+            if (inpos + 2 > inlen) return -1;
+            sz = ((unsigned)inbuf[inpos] << 8) | inbuf[inpos + 1];
+            inpos += 2;
+            sz += 1;
+            if (inpos + (long)sz > inlen) return -1;
+            if (control == 0x01) {
+                dict_start = outlen;
+                state_v = 0;
+                rep0 = rep1 = rep2 = rep3 = 0;
+            }
+            if (outlen + (long)sz > OUT_MAX) return -1;
+            {
+                long i;
+                for (i = 0; i < (long)sz; i++) outbuf[outlen++] = inbuf[inpos + i];
+            }
+            inpos += (long)sz;
+            continue;
+        }
+        if (control >= 0x80) {
+            unsigned unpack, packed, props, reset;
+            long ds, de;
+            reset = (control >> 5) & 3u;
+            unpack = ((control & 0x1Fu) << 16);
+            if (inpos + 4 > inlen) return -1;
+            unpack |= ((unsigned)inbuf[inpos] << 8) | inbuf[inpos + 1];
+            unpack += 1;
+            packed = (((unsigned)inbuf[inpos + 2] << 8) | inbuf[inpos + 3]) + 1;
+            inpos += 4;
+            if (reset == 3) {
+                /* dict + state + props */
+                int nlc, nlp, npb;
+                if (inpos >= inlen) return -1;
+                props = inbuf[inpos++];
+                if (props >= 225) return -1;
+                nlc = (int)(props % 9); props /= 9;
+                nlp = (int)(props % 5); props /= 5;
+                npb = (int)props;
+                if (nlc > 8 || nlp > 4 || npb > 4) return -1;
+                lc = nlc; lp = nlp; pb = npb;
+                dict_start = outlen;
+                lzma_reset_probs(1 << (lc + lp));
+                state_v = 0;
+                rep0 = rep1 = rep2 = rep3 = 0;
+            } else if (reset == 2) {
+                /* state + props */
+                int nlc, nlp, npb;
+                if (inpos >= inlen) return -1;
+                props = inbuf[inpos++];
+                if (props >= 225) return -1;
+                nlc = (int)(props % 9); props /= 9;
+                nlp = (int)(props % 5); props /= 5;
+                npb = (int)props;
+                if (nlc > 8 || nlp > 4 || npb > 4) return -1;
+                lc = nlc; lp = nlp; pb = npb;
+                lzma_reset_probs(1 << (lc + lp));
+                state_v = 0;
+                rep0 = rep1 = rep2 = rep3 = 0;
+            } else if (reset == 1) {
+                /* state only */
+                lzma_reset_probs(1 << (lc + lp));
+                state_v = 0;
+                rep0 = rep1 = rep2 = rep3 = 0;
+            }
+            /* reset == 0: keep everything */
+            ds = inpos;
+            de = inpos + (long)packed;
+            if (de > inlen) return -1;
+            if (lzma_chunk(ds, de, (long)unpack)) return -1;
+            inpos = de;
+            continue;
+        }
+        /* 0x03..0x7F are reserved in LZMA2 */
+        return -1;
+    }
+}
+
+static int rd_varint(unsigned long long *v) {
+    unsigned long long r = 0;
+    int i = 0;
+    unsigned b;
+    for (;;) {
+        if (inpos >= inlen) return -1;
+        b = inbuf[inpos++];
+        r |= (unsigned long long)(b & 0x7Fu) << (7 * i);
+        i++;
+        if (!(b & 0x80u)) {
+            if (i > 1 && b == 0) return -1;
+            break;
+        }
+        if (i >= 9) return -1;
+    }
+    *v = r;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int at = 1, separated = 0, fd = 0;
+    long got = 0;
+    (void)sy_sig_ignore(SIGPIPE);
+    if (at < argc && (tx_eqz(argv[at], "-d") || tx_eqz(argv[at], "--decompress"))) at++;
+    if (at < argc && tx_eqz(argv[at], "--")) { separated = 1; at++; }
+    if (argc - at > 1 || (separated && at == argc)) goto usage;
+    {
+        const char *path = at == argc ? "-" : argv[at];
+        int from_stdin = tx_eqz(path, "-");
+        if (!from_stdin && !separated && path[0] == '-') goto usage;
+
+        if (!from_stdin) {
+            sy_stat_t st;
+            fd = sy_open_read(path);
+            if (fd < 0) { err_msg = "cannot open input"; goto fail; }
+            if (sy_fstat(fd, &st) != 0 || st.kind != 'f') {
+                sy_close(fd);
+                err_msg = "expected a regular file";
+                goto fail;
+            }
+        }
+        for (;;) {
+            long n = sy_read(fd, inbuf + got, (long)IN_MAX - got);
+            if (n < 0) { if (!from_stdin) sy_close(fd); err_msg = "cannot read input"; goto fail; }
+            if (n == 0) break;
+            got += n;
+            if (got == IN_MAX) {
+                unsigned char extra;
+                long r = sy_read(fd, &extra, 1);
+                if (r != 0) { if (!from_stdin) sy_close(fd); err_msg = "input exceeds 16 MiB"; goto fail; }
+                break;
+            }
+        }
+        if (!from_stdin && sy_close(fd) != 0) { err_msg = "cannot close input"; goto fail; }
+        inlen = got;
+
+        crc_init();
+        if (inlen < 12) { err_msg = "truncated stream header"; goto fail; }
+        {
+            static const unsigned char magic[6] = {0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00};
+            int i;
+            for (i = 0; i < 6; i++) if (inbuf[i] != magic[i]) { err_msg = "not an xz stream"; goto fail; }
+        }
+        {
+            unsigned flags_crc = le32(inbuf + 8);
+            if (crc32_buf(inbuf + 6, 2) != flags_crc) { err_msg = "stream header CRC32 mismatch"; goto fail; }
+        }
+        if (inbuf[6] != 0) { err_msg = "reserved stream flags set"; goto fail; }
+        check_type = inbuf[7];
+        if (check_size(check_type) < 0) { err_msg = "unsupported check type"; goto fail; }
+        inpos = 12;
+
+        for (;;) {
+            unsigned hsz_byte;
+            if (inpos >= inlen) { err_msg = "truncated input (no index)"; goto fail; }
+            hsz_byte = inbuf[inpos];
+            if (hsz_byte == 0) break; /* Index indicator */
+            {
+                long hsz = ((long)hsz_byte + 1) * 4;
+                long hstart = inpos;
+                unsigned flags, nfilters, csz_present, usz_present;
+                unsigned long long unused;
+                int fi;
+                long block_out_start = outlen;
+                unsigned long long filters_id[4], filters_props[4];
+                if (hstart + hsz > inlen) { err_msg = "truncated block header"; goto fail; }
+                if (crc32_buf(inbuf + hstart, hsz - 4) != le32(inbuf + hstart + hsz - 4)) {
+                    err_msg = "block header CRC32 mismatch"; goto fail;
+                }
+                flags = inbuf[hstart + 1];
+                if (flags & 0x3C) { err_msg = "reserved block flags set"; goto fail; }
+                nfilters = (flags & 0x03) + 1;
+                csz_present = (flags & 0x40) != 0;
+                usz_present = (flags & 0x80) != 0;
+                inpos = hstart + 2;
+                if (csz_present) { if (rd_varint(&unused)) { err_msg = "bad block header"; goto fail; } }
+                if (usz_present) { if (rd_varint(&unused)) { err_msg = "bad block header"; goto fail; } }
+                if (nfilters > 4) { err_msg = "too many filters"; goto fail; }
+                for (fi = 0; fi < (int)nfilters; fi++) {
+                    unsigned long long id, psz;
+                    if (rd_varint(&id) || rd_varint(&psz)) { err_msg = "bad filter list"; goto fail; }
+                    if (inpos + (long)psz > hstart + hsz - 4) { err_msg = "bad filter list"; goto fail; }
+                    filters_id[fi] = id;
+                    filters_props[fi] = psz;
+                    if (id == 0x21) {
+                        /* LZMA2: props is one byte dictionary size code */
+                        if (psz != 1) { err_msg = "bad LZMA2 properties"; goto fail; }
+                        if (dict_size_from_props(inbuf[inpos])) { err_msg = "bad dictionary size"; goto fail; }
+                    } else if (id >= 0x04 && id <= 0x0B) {
+                        err_msg = "BCJ filter not supported";
+                        goto fail;
+                    } else if (id == 0x03) {
+                        err_msg = "delta filter not supported";
+                        goto fail;
+                    } else {
+                        err_msg = "unsupported filter";
+                        goto fail;
+                    }
+                    inpos += (long)psz;
+                }
+                if (nfilters != 1 || filters_id[0] != 0x21) {
+                    err_msg = "only a single LZMA2 filter is supported";
+                    goto fail;
+                }
+                /* padding up to header CRC must be zero */
+                while (inpos < hstart + hsz - 4) {
+                    if (inbuf[inpos] != 0) { err_msg = "nonzero block header padding"; goto fail; }
+                    inpos++;
+                }
+                inpos = hstart + hsz;
+
+                /* dictionary/state always reset at the start of a block */
+                dict_start = outlen;
+                state_v = 0;
+                rep0 = rep1 = rep2 = rep3 = 0;
+
+                if (lzma2_decode()) { err_msg = "corrupt LZMA2 data"; goto fail; }
+
+                /* block padding to a multiple of four */
+                while (((inpos - hstart) & 3) != 0) {
+                    if (inpos >= inlen) { err_msg = "truncated block padding"; goto fail; }
+                    if (inbuf[inpos] != 0) { err_msg = "nonzero block padding"; goto fail; }
+                    inpos++;
+                }
+                /* verify check */
+                {
+                    int cs = check_size(check_type);
+                    long blen = outlen - block_out_start;
+                    if (inpos + cs > inlen) { err_msg = "truncated check"; goto fail; }
+                    if (check_type == 0x01) {
+                        if (crc32_buf(outbuf + block_out_start, blen) != le32(inbuf + inpos)) {
+                            err_msg = "CRC32 check mismatch"; goto fail;
+                        }
+                    } else if (check_type == 0x04) {
+                        unsigned long long want = 0;
+                        int i;
+                        for (i = 7; i >= 0; i--) want = (want << 8) | inbuf[inpos + i];
+                        if (crc64_buf(outbuf + block_out_start, blen) != want) {
+                            err_msg = "CRC64 check mismatch"; goto fail;
+                        }
+                    } else if (check_type == 0x0A) {
+                        cs_sha256_t sh;
+                        unsigned char dig[32];
+                        int i, bad = 0;
+                        cs_sha256_init(&sh);
+                        cs_sha256_update(&sh, outbuf + block_out_start, blen);
+                        cs_sha256_final(&sh, dig);
+                        for (i = 0; i < 32; i++) if (dig[i] != inbuf[inpos + i]) bad = 1;
+                        if (bad) { err_msg = "SHA-256 check mismatch"; goto fail; }
+                    }
+                    inpos += cs;
+                }
+            }
+        }
+        /* Index */
+        {
+            long istart = inpos;
+            unsigned long long nrec, unused;
+            unsigned long long i;
+            if (inpos >= inlen || inbuf[inpos] != 0) { err_msg = "missing index"; goto fail; }
+            inpos++;
+            if (rd_varint(&nrec)) { err_msg = "bad index"; goto fail; }
+            for (i = 0; i < nrec; i++) {
+                if (rd_varint(&unused) || rd_varint(&unused)) { err_msg = "bad index record"; goto fail; }
+            }
+            while (((inpos - istart) & 3) != 0) {
+                if (inpos >= inlen) { err_msg = "truncated index"; goto fail; }
+                if (inbuf[inpos] != 0) { err_msg = "nonzero index padding"; goto fail; }
+                inpos++;
+            }
+            if (inpos + 4 > inlen) { err_msg = "truncated index"; goto fail; }
+            if (crc32_buf(inbuf + istart, inpos - istart) != le32(inbuf + inpos)) {
+                err_msg = "index CRC32 mismatch"; goto fail;
+            }
+            inpos += 4;
+            /* Stream footer */
+            if (inpos + 12 > inlen) { err_msg = "truncated stream footer"; goto fail; }
+            {
+                unsigned ftr_crc = le32(inbuf + inpos);
+                unsigned bsize = le32(inbuf + inpos + 4);
+                if (crc32_buf(inbuf + inpos + 4, 6) != ftr_crc) {
+                    err_msg = "stream footer CRC32 mismatch"; goto fail;
+                }
+                if (((bsize + 1) * 4) != (unsigned)(inpos - istart)) {
+                    err_msg = "index size mismatch"; goto fail;
+                }
+                if (inbuf[inpos + 8] != inbuf[6] || inbuf[inpos + 9] != inbuf[7]) {
+                    err_msg = "stream flags mismatch"; goto fail;
+                }
+                if (inbuf[inpos + 10] != 'Y' || inbuf[inpos + 11] != 'Z') {
+                    err_msg = "bad stream footer magic"; goto fail;
+                }
+                inpos += 12;
+            }
+        }
+        /* only zero padding may follow a single stream */
+        if (inpos < inlen) {
+            long rem = inlen - inpos;
+            if ((rem & 3) != 0) { err_msg = "trailing data"; goto fail; }
+            while (inpos < inlen) {
+                if (inbuf[inpos] != 0) { err_msg = "trailing data"; goto fail; }
+                inpos++;
+            }
+        }
+        if (sy_write_all(1, outbuf, outlen) < 0) { err_msg = "cannot write output"; goto fail; }
+    }
+    return 0;
+fail:
+    sy_eprintf("xz: %s\n", err_msg);
+    return 2;
+usage:
+    sy_eprintf("usage: xz -d [--] [FILE|-]\n");
+    return 2;
+}

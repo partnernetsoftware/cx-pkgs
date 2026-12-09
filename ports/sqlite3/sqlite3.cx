@@ -1,0 +1,479 @@
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sig
+#pragma cx use text.text
+
+/* sqlite3 port, slice 1: read-only database files and single-table SELECT.
+ *
+ *   sqlite3 FILE ".tables"
+ *   sqlite3 FILE "SELECT <col,...|*> FROM <table>"
+ *
+ * Limits (exit 2 when crossed): file <= 16 MiB, page size 512..65536,
+ * 65536 rows per table, one field <= 1 MiB.  Overflow pages are rejected by
+ * name; this slice stores every record on its B-tree leaf page. */
+
+#define FILE_MAX (16 * 1024 * 1024)
+#define FIELD_MAX (1024 * 1024)
+#define ROWS_MAX 65536
+#define TABLES_MAX 512
+#define COLS_MAX 64
+#define SQL_NAME_MAX 256
+
+typedef struct { int kind; int64_t i; double r; const unsigned char *p; int64_t n; } Val;
+typedef struct { char name[SQL_NAME_MAX]; int64_t root; char sql[4096]; int has_sql; } Table;
+
+static unsigned char *db;
+static int64_t dbn;
+static int pgsz;
+static int reserved;
+static int64_t npages;
+static Table tables[TABLES_MAX];
+static int ntables;
+static int64_t rows_seen;
+
+static int fail(const char *msg) {
+    sy_eprintf("sqlite3: %s\n", msg);
+    return 2;
+}
+
+static int be16(const unsigned char *p) { return (p[0] << 8) | p[1]; }
+
+static unsigned long be32(const unsigned char *p) {
+    return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) |
+           ((unsigned long)p[2] << 8) | (unsigned long)p[3];
+}
+
+static unsigned long long be64(const unsigned char *p) {
+    unsigned long long v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+static int64_t int_be(const unsigned char *p, int n) {
+    unsigned long long u = 0;
+    for (int i = 0; i < n; i++) u = (u << 8) | p[i];
+    if (n < 8 && (p[0] & 0x80)) u |= ((unsigned long long)-1) << (n * 8);
+    return (int64_t)u;
+}
+
+/* Decode one SQLite varint.  Writes the value and returns the byte length, or -1. */
+static int varint(const unsigned char *p, int64_t avail, unsigned long long *out) {
+    unsigned long long v = 0;
+    for (int i = 0; i < 8; i++) {
+        if (i >= avail) return -1;
+        v = (v << 7) | (p[i] & 0x7f);
+        if (!(p[i] & 0x80)) { *out = v; return i + 1; }
+    }
+    if (avail < 9) return -1;
+    v = (v << 8) | p[8];
+    *out = v;
+    return 9;
+}
+
+static int page_usable(void) { return pgsz - reserved; }
+
+static const unsigned char *page_base(int64_t pno) {
+    if (pno < 1 || pno > npages) return 0;
+    return db + (pno - 1) * (int64_t)pgsz;
+}
+
+/* Parse a record body into VALS.  Returns 0, or -1 on a malformed record. */
+static int parse_record(const unsigned char *pay, int64_t plen, Val *vals, int *ncols) {
+    unsigned long long hdr = 0;
+    int hl = varint(pay, plen, &hdr);
+    if (hl < 0 || (int64_t)hdr < hl || (int64_t)hdr > plen) return -1;
+    int64_t hp = hl, bp = (int64_t)hdr, n = 0;
+    while (hp < (int64_t)hdr) {
+        unsigned long long st = 0;
+        int sl = varint(pay + hp, (int64_t)hdr - hp, &st);
+        if (sl < 0 || n >= COLS_MAX) return -1;
+        hp += sl;
+        int64_t sz;
+        Val *v = &vals[n];
+        v->p = 0; v->n = 0; v->i = 0; v->r = 0;
+        if (st == 0) { v->kind = 0; sz = 0; }
+        else if (st <= 6) {
+            static const int szs[7] = {0, 1, 2, 3, 4, 6, 8};
+            v->kind = 1; sz = szs[st];
+            if (bp + sz > plen) return -1;
+            v->i = int_be(pay + bp, (int)sz);
+        } else if (st == 7) {
+            v->kind = 2; sz = 8;
+            if (bp + sz > plen) return -1;
+            unsigned long long bits = be64(pay + bp);
+            unsigned char out8[8];
+            for (int i = 0; i < 8; i++) out8[i] = (unsigned char)(bits >> (56 - 8 * i));
+            unsigned char *q = (unsigned char *)&v->r;
+            for (int i = 0; i < 8; i++) q[i] = out8[7 - i];
+        } else if (st == 8) { v->kind = 1; sz = 0; v->i = 0; }
+        else if (st == 9) { v->kind = 1; sz = 0; v->i = 1; }
+        else if (st == 10 || st == 11) return -1;
+        else {
+            v->kind = (st & 1) ? 3 : 4;
+            sz = (int64_t)((st - 12) / 2);
+            if (sz > FIELD_MAX) return -1;
+            if (bp + sz > plen) return -1;
+            v->p = pay + bp;
+            v->n = sz;
+        }
+        bp += sz;
+        n++;
+    }
+    if (bp > plen) return -1;
+    *ncols = n;
+    return 0;
+}
+
+typedef int (*row_fn)(void *ctx, const Val *vals, int ncols);
+
+static int walk_page(int64_t pno, int depth, row_fn fn, void *ctx) {
+    if (depth > 64) return -1;
+    const unsigned char *b = page_base(pno);
+    if (!b) return -1;
+    int64_t hdr = (pno == 1) ? 100 : 0;
+    if (hdr + 8 > pgsz) return -1;
+    int type = b[hdr];
+    int ncell = be16(b + hdr + 3);
+    if (hdr + 8 + 2 * (int64_t)ncell > pgsz) return -1;
+    if (type == 0x05) {
+        for (int i = 0; i < ncell; i++) {
+            int64_t off = be16(b + hdr + 8 + 2 * i);
+            if (off + 4 > pgsz) return -1;
+            if (walk_page((int64_t)be32(b + off), depth + 1, fn, ctx)) return -1;
+        }
+        return 0;
+    }
+    if (type != 0x0d) return -2;
+    int usable = page_usable();
+    for (int i = 0; i < ncell; i++) {
+        int64_t off = be16(b + hdr + 8 + 2 * i);
+        if (off >= pgsz) return -1;
+        unsigned long long plen = 0;
+        int l1 = varint(b + off, pgsz - off, &plen);
+        if (l1 < 0) return -1;
+        int64_t at = off + l1;
+        unsigned long long rowid = 0;
+        int l2 = varint(b + at, pgsz - at, &rowid);
+        if (l2 < 0) return -1;
+        at += l2;
+        int64_t local = (int64_t)plen;
+        if (local > usable - 35) {
+            int64_t m = ((int64_t)(usable - 12) * 32) / 255 - 23;
+            int64_t k = m + (((int64_t)plen - m) % (usable - 4));
+            local = (k <= usable - 35) ? k : m;
+        }
+        if (local < (int64_t)plen) return -3; /* overflow pages unsupported */
+        if ((int64_t)plen > (int64_t)pgsz || at + (int64_t)plen > pgsz) return -1;
+        Val vals[COLS_MAX];
+        int nc = 0;
+        if (parse_record(b + at, (int64_t)plen, vals, &nc)) return -1;
+        if (fn && fn(ctx, vals, nc)) return -1;
+    }
+    return 0;
+}
+
+static void copy_name(char *dst, const char *src, long len) {
+    long i = 0;
+    while (i < len && i < SQL_NAME_MAX - 1) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+static int collect_schema(void *ctx, const Val *v, int nc) {
+    (void)ctx;
+    if (nc < 5) return 0;
+    if (v[0].kind != 3 || v[1].kind != 3) return 0;
+    if (!tx_same((const char *)v[0].p, (long)v[0].n, "table", 5) &&
+        !tx_same((const char *)v[0].p, (long)v[0].n, "view", 4)) return 0;
+    if (ntables >= TABLES_MAX) return -1;
+    Table *t = &tables[ntables];
+    copy_name(t->name, (const char *)v[1].p, (long)v[1].n);
+    t->root = (v[3].kind == 1) ? v[3].i : 0;
+    t->has_sql = v[4].kind == 3;
+    if (t->has_sql) copy_name(t->sql, (const char *)v[4].p, (long)v[4].n);
+    ntables++;
+    return 0;
+}
+
+static int name_lt(const char *a, const char *b) {
+    for (long i = 0;; i++) {
+        if (a[i] != b[i]) return a[i] < b[i];
+        if (!a[i]) return 0;
+    }
+}
+
+static void sort_tables(void) {
+    for (int i = 1; i < ntables; i++) {
+        Table t = tables[i];
+        int j = i - 1;
+        while (j >= 0 && name_lt(t.name, tables[j].name)) {
+            tables[j + 1] = tables[j];
+            j--;
+        }
+        tables[j + 1] = t;
+    }
+}
+
+static int load_schema(void) {
+    int rc = walk_page(1, 0, collect_schema, 0);
+    if (rc == -3) return fail("schema overflow page is unsupported");
+    if (rc) return fail("malformed sqlite_master");
+    sort_tables();
+    return 0;
+}
+
+static int header_check(unsigned char *p, int64_t n) {
+    if (n < 100) return fail("file is shorter than the 100-byte header");
+    if (!tx_same((const char *)p, 15, "SQLite format 3", 15) || p[15] != 0)
+        return fail("bad header magic");
+    int ps = be16(p + 16);
+    if (ps == 1) ps = 65536;
+    if (ps < 512 || ps > 65536 || (ps & (ps - 1))) return fail("bad page size");
+    int wv = p[18], rv = p[19];
+    if (wv > 2 || rv > 2) return fail("unsupported file format version");
+    reserved = p[20];
+    if (reserved >= ps) return fail("bad reserved space");
+    pgsz = ps;
+    int64_t declared = (int64_t)be32(p + 28);
+    if (declared > 0) {
+        npages = declared;
+        if (npages * ps > n) return fail("truncated database file");
+    } else {
+        npages = n / ps;
+    }
+    if (npages < 1 || npages * ps > n) return fail("truncated database file");
+    return 0;
+}
+
+static int out_value(const Val *v) {
+    if (v->kind == 0) return 0;
+    if (v->kind == 1) {
+        char tmp[32];
+        cx_fmt(tmp, sizeof tmp, "%lld", (long long)v->i);
+        return sy_write_all(1, tmp, tx_len(tmp, sizeof tmp));
+    }
+    if (v->kind == 2) {
+        char tmp[64];
+        cx_fmt(tmp, sizeof tmp, "%.15g", v->r);
+        long len = tx_len(tmp, sizeof tmp);
+        int plain = 1;
+        for (long i = 0; i < len; i++) {
+            char c = tmp[i];
+            if (c == '.' || c == 'e' || c == 'E' || c == 'n' || c == 'N' || c == 'i' || c == 'I') {
+                plain = 0;
+                break;
+            }
+        }
+        if (sy_write_all(1, tmp, len) < 0) return -1;
+        if (plain && sy_write_all(1, ".0", 2) < 0) return -1;
+        return 0;
+    }
+    if (v->n > 0 && sy_write_all(1, v->p, (long)v->n) < 0) return -1;
+    return 0;
+}
+
+typedef struct { const int *cols; int ncols; int printed; } Project;
+
+static int emit_row(void *ctx, const Val *v, int nc) {
+    Project *pr = (Project *)ctx;
+    if (++rows_seen > ROWS_MAX) return -3;
+    for (int i = 0; i < pr->ncols; i++) {
+        if (i && sy_write_all(1, "|", 1) < 0) return -1;
+        int idx = pr->cols[i];
+        if (idx < 0 || idx >= nc) return -2;
+        if (out_value(&v[idx]) < 0) return -1;
+    }
+    if (sy_write_all(1, "\n", 1) < 0) return -1;
+    pr->printed++;
+    return 0;
+}
+
+static int lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+
+static int ci_same(const char *a, long an, const char *b, long bn) {
+    if (an != bn) return 0;
+    for (long i = 0; i < an; i++) if (lower(a[i]) != lower(b[i])) return 0;
+    return 1;
+}
+
+static int name_eq(const char *a, long an, const char *b) {
+    return tx_same(a, an, b, tx_len(b, SQL_NAME_MAX));
+}
+
+static int find_table(const char *name, long len) {
+    for (int i = 0; i < ntables; i++)
+        if (name_eq(name, len, tables[i].name)) return i;
+    return -1;
+}
+
+/* Parse the column names out of CREATE TABLE SQL into OUT.  Returns the count or -1. */
+static int column_names(const char *sql, long slen, char names[][SQL_NAME_MAX], int max) {
+    long at = -1;
+    for (long i = 0; i < slen; i++) if (sql[i] == '(') { at = i + 1; break; }
+    if (at < 0) return -1;
+    int depth = 1, n = 0;
+    long seg = at;
+    for (long i = at; i <= slen; i++) {
+        char c = (i < slen) ? sql[i] : ')';
+        int boundary = 0;
+        if (c == '(') depth++;
+        else if (c == ')') {
+            depth--;
+            if (depth == 0) boundary = 1;
+            else continue;
+        } else if (c == ',' && depth == 1) boundary = 1;
+        if (!boundary) continue;
+        long s = seg, e = i;
+        while (s < e && (sql[s] == ' ' || sql[s] == '\t' || sql[s] == '\n' || sql[s] == '\r')) s++;
+        while (e > s && (sql[e - 1] == ' ' || sql[e - 1] == '\t' || sql[e - 1] == '\n' || sql[e - 1] == '\r')) e--;
+        seg = i + 1;
+        if (s >= e) { if (depth == 0) break; else continue; }
+        /* Skip table-constraint keywords. */
+        const char *w = sql + s;
+        long wl = e - s;
+        int skip = 0;
+        const char *kw[] = {"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"};
+        for (int k = 0; k < 5; k++) {
+            long kl = tx_len(kw[k], 16);
+            if (wl >= kl && ci_same(w, kl, kw[k], kl) &&
+                (wl == kl || w[kl] == ' ' || w[kl] == '\t')) skip = 1;
+        }
+        if (!skip) {
+            if (n >= max) return -1;
+            long ns = s, ne;
+            char q = sql[s];
+            if (q == '"' || q == '`' || q == '[') {
+                char close = (q == '[') ? ']' : q;
+                ns = s + 1;
+                ne = ns;
+                while (ne < e && sql[ne] != close) ne++;
+            } else {
+                ne = s;
+                while (ne < e && sql[ne] != ' ' && sql[ne] != '\t' &&
+                       sql[ne] != '\n' && sql[ne] != '\r') ne++;
+            }
+            copy_name(names[n], sql + ns, ne - ns);
+            n++;
+        }
+        if (depth == 0) break;
+    }
+    return n;
+}
+
+static int run_tables(void) {
+    for (int i = 0; i < ntables; i++) {
+        if (i && sy_write_all(1, "  ", 2) < 0) return 2;
+        if (sy_write_all(1, tables[i].name, tx_len(tables[i].name, SQL_NAME_MAX)) < 0) return 2;
+    }
+    if (ntables && sy_write_all(1, "\n", 1) < 0) return 2;
+    return 0;
+}
+
+static int starts_word(const char *s, long n, const char *w) {
+    long wl = tx_len(w, 32);
+    if (n < wl) return 0;
+    return ci_same(s, wl, w, wl);
+}
+
+static int run_select(const char *sql, long n) {
+    while (n > 0 && (sql[0] == ' ' || sql[0] == '\t')) { sql++; n--; }
+    while (n > 0 && (sql[n - 1] == ' ' || sql[n - 1] == '\t' || sql[n - 1] == ';')) n--;
+    if (!starts_word(sql, n, "SELECT")) return fail("only SELECT is supported");
+    long i = 6;
+    while (i < n && (sql[i] == ' ' || sql[i] == '\t')) i++;
+    long from = -1;
+    for (long k = i; k + 4 <= n; k++) {
+        if (sql[k] == ' ' && starts_word(sql + k + 1, n - k - 1, "FROM") &&
+            (k + 5 == n || sql[k + 5] == ' ' || sql[k + 5] == '\t')) { from = k; break; }
+    }
+    if (from < 0) return fail("missing FROM");
+    long cols_end = from;
+    while (cols_end > i && (sql[cols_end - 1] == ' ' || sql[cols_end - 1] == '\t')) cols_end--;
+    long t = from + 5;
+    while (t < n && (sql[t] == ' ' || sql[t] == '\t')) t++;
+    long te = t;
+    char q = (te < n) ? sql[te] : 0;
+    if (q == '"' || q == '`' || q == '[') {
+        char close = (q == '[') ? ']' : q;
+        te++;
+        while (te < n && sql[te] != close) te++;
+        long ns = t + 1, ne = te;
+        int ti = find_table(sql + ns, ne - ns);
+        if (ti < 0) return fail("no such table");
+        te++;
+    } else {
+        while (te < n && sql[te] != ' ' && sql[te] != '\t') te++;
+        int ti = find_table(sql + t, te - t);
+        if (ti < 0) return fail("no such table");
+    }
+    long rest = te;
+    while (rest < n && (sql[rest] == ' ' || sql[rest] == '\t')) rest++;
+    if (rest < n) return fail("WHERE, ORDER BY, JOIN and aliases are unsupported");
+    Table *tab = 0;
+    if (q == '"' || q == '`' || q == '[') {
+        long ns = t + 1, ne = te - 1;
+        tab = &tables[find_table(sql + ns, ne - ns)];
+    } else {
+        tab = &tables[find_table(sql + t, te - t)];
+    }
+    if (tab->root <= 0) return fail("cannot scan this object as a table");
+
+    char names[COLS_MAX][SQL_NAME_MAX];
+    int have_names = tab->has_sql ? column_names(tab->sql, tx_len(tab->sql, 4096), names, COLS_MAX) : -1;
+
+    int cols[COLS_MAX], ncols = 0;
+    long cl = cols_end - i;
+    const char *cs = sql + i;
+    if (cl == 1 && cs[0] == '*') {
+        if (have_names < 0) return fail("cannot resolve * without a CREATE TABLE");
+        ncols = have_names;
+        for (int k = 0; k < ncols; k++) cols[k] = k;
+    } else {
+        long s = 0;
+        for (;;) {
+            long e = s;
+            while (e < cl && cs[e] != ',') e++;
+            long a = s, b = e;
+            while (a < b && (cs[a] == ' ' || cs[a] == '\t')) a++;
+            while (b > a && (cs[b - 1] == ' ' || cs[b - 1] == '\t')) b--;
+            if (a >= b) return fail("empty column name");
+            char qq = cs[a];
+            long ns = a, ne = b;
+            if (qq == '"' || qq == '`' || qq == '[') {
+                char close = (qq == '[') ? ']' : qq;
+                ns = a + 1; ne = ns;
+                while (ne < b && cs[ne] != close) ne++;
+            }
+            int idx = -1;
+            for (int k = 0; k < have_names; k++)
+                if (name_eq(cs + ns, ne - ns, names[k])) idx = k;
+            if (idx < 0) return fail("no such column");
+            if (ncols >= COLS_MAX) return fail("too many columns");
+            cols[ncols++] = idx;
+            if (e >= cl) break;
+            s = e + 1;
+        }
+    }
+    Project pr;
+    pr.cols = cols; pr.ncols = ncols; pr.printed = 0;
+    rows_seen = 0;
+    int rc = walk_page(tab->root, 0, emit_row, &pr);
+    if (rc == -3) return fail("overflow page is unsupported");
+    if (rc == -2) return fail("malformed record in table");
+    if (rc) return fail("corrupt table B-tree");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    (void)sy_sig_ignore(SIGPIPE);
+    if (argc != 3) { sy_eprintf("usage: sqlite3 FILE \".tables\" | FILE \"SELECT ... FROM T\"\n"); return 2; }
+    int rc = sy_read_file(argv[1], &db, &dbn, FILE_MAX);
+    if (rc == -ENOENT) return fail("no such file");
+    if (rc == -EFBIG) return fail("database file exceeds 16 MiB");
+    if (rc) return fail("cannot read database file");
+    if (header_check(db, dbn)) return 2;
+    if (load_schema()) return 2;
+    const char *cmd = argv[2];
+    if (tx_same(cmd, tx_len(cmd, 64), ".tables", 7)) return run_tables();
+    return run_select(cmd, tx_len(cmd, 65536));
+}

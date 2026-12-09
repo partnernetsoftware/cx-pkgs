@@ -1,0 +1,991 @@
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sig
+#pragma cx use text.text
+
+/* zstd -d : RFC 8878 single-frame / concatenated-frame decoder (subset).
+   Portable cx; 64-bit reverse bit container, table driven entropy decoding.
+   No external programs, no libc, no platform conditionals.
+   Limits: compressed input <= 16 MiB, decompressed output <= 16 MiB. */
+
+#define ZIN_MAX 16777216
+#define ZOUT_MAX 16777216
+#define LIT_MAX 131080
+#define HUF_MAXBITS 11
+#define HUF_TSIZE 2048
+#define FSE_MAX 512
+
+static unsigned char zin[ZIN_MAX];
+static unsigned char zout[ZOUT_MAX];
+static unsigned char zlit[LIT_MAX];
+
+/* ------------------------------------------------------------------ */
+/* little-endian readers                                              */
+
+static unsigned zle32(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) |
+           ((unsigned)p[3] << 24);
+}
+
+static unsigned long long zle64(const unsigned char *p) {
+    unsigned long long v = 0;
+    int i;
+    for (i = 0; i < 8; i++) v |= (unsigned long long)p[i] << (8 * i);
+    return v;
+}
+
+static int zhb(unsigned long long v) {
+    int r = 0;
+    while (v > 1) { v >>= 1; r++; }
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* backward bit reader (FSE, Huffman): bits consumed from the top down */
+
+static const unsigned char *zbr_p;
+static long zbr_pos;     /* total useful bits in the stream */
+static long zbr_used;    /* bits consumed so far */
+static long zbr_low;     /* lowest buffered bit index */
+static unsigned long long zbr_acc;
+static int zbr_cnt;
+static int zbr_over;
+
+static int zbr_init(const unsigned char *p, long n) {
+    long last = n;
+    zbr_p = p; zbr_used = 0; zbr_acc = 0; zbr_cnt = 0; zbr_over = 0;
+    if (last == 0 || p[last - 1] == 0) { zbr_pos = 0; zbr_low = 0; zbr_over = 1; return -1; }
+    {
+        int hb = 7;
+        while (!((p[last - 1] >> hb) & 1)) hb--;
+        zbr_pos = (last - 1) * 8 + hb;
+    }
+    zbr_low = zbr_pos;
+    return 0;
+}
+
+static int zbr_load(void) {
+    long kb;
+    int add, i;
+    unsigned val;
+    unsigned long long rval = 0;
+    if (zbr_low <= 0) return 0;
+    kb = (zbr_low - 1) >> 3;
+    add = (int)(zbr_low - kb * 8);
+    val = zbr_p[kb];
+    if (add < 8) val &= ((1u << add) - 1);
+    /* reverse so the highest index becomes the next bit to consume */
+    for (i = 0; i < add; i++) { rval = (rval << 1) | (val & 1u); val >>= 1; }
+    zbr_acc |= rval << zbr_cnt;
+    zbr_cnt += add;
+    zbr_low = kb * 8;
+    return 1;
+}
+
+static unsigned long long zbr_mask(int n) {
+    return n <= 0 ? 0 : (n >= 64 ? ~0ULL : ((1ULL << n) - 1));
+}
+
+/* first-consumed bit is the MSB of the returned value */
+static unsigned long long zrev(unsigned long long v, int n) {
+    unsigned long long r = 0;
+    int i;
+    for (i = 0; i < n; i++) { r = (r << 1) | (v & 1ULL); v >>= 1; }
+    return r;
+}
+
+static unsigned long long zbr_peek(int n) {
+    while (zbr_cnt < n) { if (!zbr_load()) break; }
+    return zrev(zbr_acc & zbr_mask(n), n);
+}
+
+static unsigned long long zbr_read(int n, int *err) {
+    unsigned long long v;
+    while (zbr_cnt < n) { if (!zbr_load()) { *err = 1; zbr_over = 1; return 0; } }
+    v = zrev(zbr_acc & zbr_mask(n), n);
+    zbr_acc >>= n; zbr_cnt -= n; zbr_used += n;
+    return v;
+}
+
+static unsigned long long zbr_read_pad(int n) {
+    unsigned long long v;
+    while (zbr_cnt < n) { if (!zbr_load()) break; }
+    if (zbr_cnt >= n) {
+        v = zrev(zbr_acc & zbr_mask(n), n);
+        zbr_acc >>= n; zbr_cnt -= n; zbr_used += n;
+        return v;
+    }
+    v = zrev(zbr_acc & zbr_mask(n), n);
+    zbr_used += zbr_cnt;
+    if (zbr_used > zbr_pos) zbr_used = zbr_pos;
+    zbr_acc = 0; zbr_cnt = 0; zbr_over = 1;
+    return v;
+}
+
+/* ------------------------------------------------------------------ */
+/* forward bit reader (FSE distribution tables)                       */
+
+static const unsigned char *zfr_p;
+static long zfr_n, zfr_at, zfr_used;
+static unsigned long long zfr_acc;
+static int zfr_cnt, zfr_err;
+
+static void zfr_init(const unsigned char *p, long n) {
+    zfr_p = p; zfr_n = n; zfr_at = 0; zfr_used = 0;
+    zfr_acc = 0; zfr_cnt = 0; zfr_err = 0;
+}
+
+static unsigned long long zfr_peek(int n) {
+    while (zfr_cnt < n) {
+        if (zfr_at >= zfr_n) { zfr_err = 1; break; }
+        zfr_acc |= (unsigned long long)zfr_p[zfr_at++] << zfr_cnt;
+        zfr_cnt += 8;
+    }
+    return zfr_acc & zbr_mask(n);
+}
+
+static unsigned long long zfr_read(int n) {
+    unsigned long long v = zfr_peek(n);
+    if (zfr_err) return 0;
+    zfr_acc >>= n; zfr_cnt -= n; zfr_used += n;
+    return v;
+}
+
+/* ------------------------------------------------------------------ */
+/* FSE decoding tables                                                */
+
+typedef struct { int sym; int nbits; int base; } FseEnt;
+
+static FseEnt ztLL[FSE_MAX], ztOF[FSE_MAX], ztML[FSE_MAX], ztW[64];
+
+static int fse_build(FseEnt *t, const short *norm, int nsym, int al) {
+    int size, mask, high, pos, step, total, s, k, u;
+    int next[FSE_MAX];
+    if (al < 0 || al > 9) return -1;
+    size = 1 << al; mask = size - 1;
+    for (u = 0; u < size; u++) { t[u].sym = 0; t[u].nbits = 0; t[u].base = 0; }
+    total = 0; high = size - 1;
+    for (s = 0; s < nsym; s++) {
+        int n = norm[s];
+        if (n == -1) {
+            t[high].sym = s; t[high].nbits = al; t[high].base = 0;
+            high--; total++;
+        } else if (n > 0) {
+            total += n;
+        } else if (n < -1) {
+            return -1;
+        }
+    }
+    if (total != size) return -1;
+    for (s = 0; s < nsym; s++) next[s] = norm[s] > 0 ? norm[s] : 1;
+    step = (size >> 1) + (size >> 3) + 3;
+    pos = 0;
+    for (s = 0; s < nsym; s++) {
+        int n = norm[s];
+        if (n <= 0) continue;
+        for (k = 0; k < n; k++) {
+            t[pos].sym = s;
+            pos = (pos + step) & mask;
+            while (pos > high) pos = (pos + step) & mask;
+        }
+    }
+    for (u = 0; u < size; u++) {
+        int sym = t[u].sym;
+        int ns = next[sym]++;
+        int hb = zhb((unsigned long long)ns);
+        int nb = al - hb;
+        t[u].nbits = nb;
+        t[u].base = (ns << nb) - size;
+    }
+    return 0;
+}
+
+static int fse_rle(FseEnt *t, int sym) {
+    t[0].sym = sym; t[0].nbits = 0; t[0].base = 0;
+    return 0;
+}
+
+/* Read an FSE distribution table; returns bytes used or -1. */
+static long fse_read_table(const unsigned char *p, long n, short *norm,
+                           int *out_nsym, int *out_al, int maxal) {
+    int al, remaining, threshold, nbits, sym, previous0;
+    if (n < 1) return -1;
+    al = (p[0] & 0xF) + 5;
+    if (al > maxal) return -1;
+    zfr_init(p, n);
+    zfr_used = 0;
+    {
+        /* consume the 4 low bits holding the accuracy log */
+        zfr_read(4);
+    }
+    if (zfr_err) return -1;
+    remaining = (1 << al) + 1;
+    threshold = 1 << al;
+    nbits = al + 1;
+    sym = 0; previous0 = 0;
+    while (remaining > 1) {
+        if (sym >= FSE_MAX) return -1;
+        if (previous0) {
+            for (;;) {
+                int rep = (int)zfr_read(2);
+                int j;
+                if (zfr_err) return -1;
+                for (j = 0; j < rep; j++) {
+                    if (sym >= FSE_MAX) return -1;
+                    norm[sym++] = 0;
+                }
+                if (rep != 3) break;
+            }
+            previous0 = 0;
+        }
+        {
+            int max = (2 * threshold - 1) - remaining;
+            int count;
+            unsigned long long low = zfr_peek(nbits - 1);
+            if (zfr_err) return -1;
+            if ((int)low < max) {
+                count = (int)low;
+                zfr_read(nbits - 1);
+            } else {
+                count = (int)zfr_peek(nbits);
+                if (zfr_err) return -1;
+                if (count >= threshold) count -= max;
+                zfr_read(nbits);
+            }
+            if (zfr_err) return -1;
+            count--;
+            if (count < 0) remaining -= -count; else remaining -= count;
+            norm[sym++] = (short)count;
+            if (count == 0) previous0 = 1;
+            while (remaining < threshold) { nbits--; threshold >>= 1; }
+        }
+    }
+    *out_nsym = sym;
+    *out_al = al;
+    return (zfr_used + 7) / 8;
+}
+
+/* ------------------------------------------------------------------ */
+/* Huffman decoding tables                                            */
+
+static unsigned short zhuf_sym[HUF_TSIZE];
+static unsigned char zhuf_len[HUF_TSIZE];
+static int zhuf_maxbits, zhuf_valid;
+static unsigned char zhuf_w[256];
+static unsigned char zhuf_nbits[256];
+static unsigned short zhuf_code[256];
+
+static int huf_build(const unsigned char *w, int nsym, int maxbits) {
+    int i, L, size;
+    unsigned int code = 0;
+    if (maxbits < 1 || maxbits > HUF_MAXBITS) return -1;
+    size = 1 << maxbits;
+    for (i = 0; i < nsym; i++)
+        zhuf_nbits[i] = w[i] ? (unsigned char)(maxbits + 1 - w[i]) : 0;
+    for (i = 0; i < nsym; i++) zhuf_code[i] = 0;
+    for (L = maxbits; L >= 1; L--) {
+        for (i = 0; i < nsym; i++) {
+            if (zhuf_nbits[i] == L) {
+                if (code >= (1u << L)) return -1;
+                zhuf_code[i] = (unsigned short)code;
+                code++;
+            }
+        }
+        code >>= 1;
+    }
+    for (i = 0; i < size; i++) { zhuf_sym[i] = 0; zhuf_len[i] = 0; }
+    for (i = 0; i < nsym; i++) {
+        int nb = zhuf_nbits[i];
+        unsigned int c;
+        int idx, fill;
+        if (!nb) continue;
+        /* peeked value has the first-consumed bit as MSB: match high bits */
+        c = (unsigned int)zhuf_code[i] << (maxbits - nb);
+        fill = 1 << (maxbits - nb);
+        for (idx = 0; idx < fill; idx++) {
+            zhuf_sym[(int)c + idx] = (unsigned short)i;
+            zhuf_len[(int)c + idx] = (unsigned char)nb;
+        }
+    }
+    zhuf_maxbits = maxbits;
+    return 0;
+}
+
+/* Decode one Huffman stream into out[0..cnt). */
+static int huf_decode(const unsigned char *p, long n, unsigned char *out, long cnt) {
+    long i;
+    int mb = zhuf_maxbits;
+    if (zbr_init(p, n) != 0) return -1;
+    for (i = 0; i < cnt; i++) {
+        unsigned long long v;
+        int L;
+        v = zbr_peek(mb);
+        L = zhuf_len[(int)v];
+        if (!L) return -1;
+        out[i] = (unsigned char)zhuf_sym[(int)v];
+        if (L > zbr_cnt) return -1;
+        zbr_acc >>= L; zbr_cnt -= L; zbr_used += L;
+    }
+    if (zbr_used != zbr_pos) return -1;
+    return 0;
+}
+
+/* FSE-coded Huffman weights (2 interleaved states). */
+static int huf_weights(const unsigned char *p, long n, int al,
+                       unsigned char *w, int *out_nw) {
+    int s1, s2, cnt = 0;
+    if (zbr_init(p, n) != 0) return -1;
+    {
+        int err = 0;
+        s1 = (int)zbr_read(al, &err);
+        if (err) return -1;
+        s2 = (int)zbr_read(al, &err);
+        if (err) return -1;
+    }
+    for (;;) {
+        int nb;
+        if (cnt >= 255) return -1;
+        w[cnt++] = (unsigned char)ztW[s1].sym;
+        nb = ztW[s1].nbits;
+        s1 = ztW[s1].base + (int)zbr_read_pad(nb);
+        if (zbr_over) {
+            if (cnt >= 255) return -1;
+            w[cnt++] = (unsigned char)ztW[s2].sym;
+            break;
+        }
+        if (cnt >= 255) return -1;
+        w[cnt++] = (unsigned char)ztW[s2].sym;
+        nb = ztW[s2].nbits;
+        s2 = ztW[s2].base + (int)zbr_read_pad(nb);
+        if (zbr_over) {
+            if (cnt >= 255) return -1;
+            w[cnt++] = (unsigned char)ztW[s1].sym;
+            break;
+        }
+    }
+    *out_nw = cnt;
+    return 0;
+}
+
+static int huf_read_tree(const unsigned char *p, long n, long *used) {
+    unsigned char w[256];
+    int nw = 0, hb;
+    if (n < 1) return -1;
+    hb = p[0];
+    if (hb >= 128) {
+        long bytes;
+        int i;
+        nw = hb - 127;
+        if (nw < 1 || nw > 128) return -1;
+        bytes = (nw + 1) / 2;
+        if (n < 1 + bytes) return -1;
+        for (i = 0; i < nw; i++) {
+            unsigned char b = p[1 + i / 2];
+            w[i] = (i & 1) ? (b & 0xF) : (b >> 4);
+        }
+        *used = 1 + bytes;
+    } else {
+        long csz = hb, tu;
+        short norm[64];
+        int nsym, al;
+        if (n < 1 + csz) return -1;
+        tu = fse_read_table(p + 1, csz, norm, &nsym, &al, 6);
+        if (tu < 0) return -1;
+        if (nsym < 1) return -1;
+        {
+            int s;
+            for (s = 0; s < nsym; s++)
+                if (norm[s] != 0 && norm[s] != -1) { if (s > 15) return -1; }
+        }
+        if (fse_build(ztW, norm, nsym, al)) return -1;
+        if (huf_weights(p + 1 + tu, csz - tu, al, w, &nw)) return -1;
+        *used = 1 + csz;
+    }
+    {
+        unsigned long long sum = 0, target, diff;
+        int i, lastw, maxbits;
+        for (i = 0; i < nw; i++) {
+            if (w[i] > 11) return -1;
+            if (w[i]) sum += 1ULL << (w[i] - 1);
+        }
+        if (sum == 0) return -1;
+        target = 1;
+        while (target <= sum) target <<= 1;
+        diff = target - sum;
+        if (diff == 0 || (diff & (diff - 1))) return -1;
+        lastw = zhb(diff) + 1;
+        maxbits = zhb(target);
+        if (maxbits > HUF_MAXBITS) return -1;
+        if (nw + 1 > 256) return -1;
+        w[nw++] = (unsigned char)lastw;
+        if (huf_build(w, nw, maxbits)) return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* XXH64                                                              */
+
+#define XP1 0x9E3779B185EBCA87ULL
+#define XP2 0xC2B2AE3D27D4EB4FULL
+#define XP3 0x165667B19E3779F9ULL
+#define XP4 0x85EBCA77C2B2AE63ULL
+#define XP5 0x27D4EB2F165667C5ULL
+
+static unsigned long long xrotl(unsigned long long x, int r) {
+    return (x << r) | (x >> (64 - r));
+}
+
+static unsigned long long xround(unsigned long long acc, unsigned long long in) {
+    acc += in * XP2;
+    acc = xrotl(acc, 31);
+    acc *= XP1;
+    return acc;
+}
+
+static unsigned long long xmerge(unsigned long long h, unsigned long long v) {
+    h ^= xround(0, v);
+    h = h * XP1 + XP4;
+    return h;
+}
+
+static unsigned long long xxh64(const unsigned char *p, long n, unsigned long long seed) {
+    long i = 0;
+    unsigned long long h;
+    if (n >= 32) {
+        unsigned long long v1 = seed + XP1 + XP2, v2 = seed + XP2, v3 = seed, v4 = seed - XP1;
+        while (i <= n - 32) {
+            v1 = xround(v1, zle64(p + i));
+            v2 = xround(v2, zle64(p + i + 8));
+            v3 = xround(v3, zle64(p + i + 16));
+            v4 = xround(v4, zle64(p + i + 24));
+            i += 32;
+        }
+        h = xrotl(v1, 1) + xrotl(v2, 7) + xrotl(v3, 12) + xrotl(v4, 18);
+        h = xmerge(h, v1); h = xmerge(h, v2); h = xmerge(h, v3); h = xmerge(h, v4);
+    } else {
+        h = seed + XP5;
+    }
+    h += (unsigned long long)n;
+    while (i + 8 <= n) {
+        h ^= xround(0, zle64(p + i));
+        h = xrotl(h, 27) * XP1 + XP4;
+        i += 8;
+    }
+    if (i + 4 <= n) {
+        unsigned long long k = zle32(p + i);
+        h ^= k * XP1;
+        h = xrotl(h, 23) * XP2 + XP3;
+        i += 4;
+    }
+    while (i < n) {
+        h ^= (unsigned long long)p[i] * XP5;
+        h = xrotl(h, 11) * XP1;
+        i++;
+    }
+    h ^= h >> 33; h *= XP2;
+    h ^= h >> 29; h *= XP3;
+    h ^= h >> 32;
+    return h;
+}
+
+/* ------------------------------------------------------------------ */
+/* code tables                                                        */
+
+static const unsigned int zLLbase[36] = {
+    0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+    16,18,20,22,24,28,32,40,48,64,128,256,512,1024,2048,4096,
+    8192,16384,32768,65536 };
+static const unsigned char zLLbits[36] = {
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    1,1,1,1,2,2,3,3,4,6,7,8,9,10,11,12,13,14,15,16 };
+static const unsigned int zMLbase[53] = {
+    3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,
+    35,37,39,41,43,47,51,59,67,83,99,131,259,515,1027,2051,
+    4099,8195,16387,32771,65539 };
+static const unsigned char zMLbits[53] = {
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    1,1,1,1,2,2,3,3,4,4,5,7,8,9,10,11,12,13,14,15,16 };
+static const short zLLdef[36] = {
+    4,3,2,2,2,2,2,2,2,2,2,2,2,1,1,1,
+    2,2,2,2,2,2,2,2,2,3,2,1,1,1,1,1,
+    -1,-1,-1,-1 };
+static const short zMLdef[53] = {
+    1,4,3,2,2,2,2,2,2,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,-1,-1,
+    -1,-1,-1,-1,-1 };
+static const short zOFdef[29] = {
+    1,1,1,1,1,1,2,2,2,1,1,1,1,1,1,1,
+    1,1,1,1,1,1,1,1,-1,-1,-1,-1,-1 };
+
+/* ------------------------------------------------------------------ */
+/* decoder state                                                      */
+
+static long zout_pos;
+static long zframe_start;
+static const char *zerr;
+static long zrep1, zrep2, zrep3;
+static int zLL_al, zOF_al, zML_al, zLL_ok, zOF_ok, zML_ok;
+
+static int zfail(const char *m) { if (!zerr) zerr = m; return -1; }
+
+static int seq_modes(unsigned mode, const unsigned char *p, long n, long *used,
+                     FseEnt *t, int *al, int *ok, const short *def, int defsym,
+                     int aldef, int maxal, int maxsym) {
+    *used = 0;
+    if (mode == 0) {
+        if (aldef > maxal) return -1;
+        if (fse_build(t, def, defsym, aldef)) return -1;
+        *al = aldef; *ok = 1; return 0;
+    }
+    if (mode == 1) {
+        if (n < 1) return -1;
+        if ((int)p[0] > maxsym) return -1;
+        fse_rle(t, p[0]);
+        *al = 0; *ok = 1; *used = 1; return 0;
+    }
+    if (mode == 2) {
+        short norm[FSE_MAX];
+        int nsym, a;
+        long u = fse_read_table(p, n, norm, &nsym, &a, maxal);
+        if (u < 0) return -1;
+        {
+            int s;
+            for (s = 0; s < nsym; s++)
+                if (norm[s] != 0 && norm[s] != -1 && s > maxsym) return -1;
+        }
+        if (fse_build(t, norm, nsym, a)) return -1;
+        *al = a; *ok = 1; *used = u; return 0;
+    }
+    /* repeat */
+    if (!*ok) return -1;
+    *used = 0; return 0;
+}
+
+static int decode_literals(const unsigned char *p, long n, long *used) {
+    int lb0;
+    long lit_n = 0, lit_used = 0;
+    if (n < 1) return zfail("truncated literals header");
+    lb0 = p[0];
+    if ((lb0 & 3) == 0 || (lb0 & 3) == 1) {
+        int sf = (lb0 >> 2) & 3;
+        long regen, hdr;
+        if (sf == 0 || sf == 2) { regen = lb0 >> 3; hdr = 1; }
+        else if (sf == 1) {
+            if (n < 2) return zfail("truncated literals header");
+            regen = (lb0 >> 4) + ((long)p[1] << 4); hdr = 2;
+        } else {
+            if (n < 3) return zfail("truncated literals header");
+            regen = (lb0 >> 4) + ((long)p[1] << 4) + ((long)p[2] << 12); hdr = 3;
+        }
+        if (regen > LIT_MAX) return zfail("literals exceed limit");
+        if ((lb0 & 3) == 0) {
+            if (n < hdr + regen) return zfail("truncated raw literals");
+            {
+                long i;
+                for (i = 0; i < regen; i++) zlit[i] = p[hdr + i];
+            }
+            lit_used = hdr + regen;
+        } else {
+            if (n < hdr + 1) return zfail("truncated RLE literals");
+            {
+                long i;
+                for (i = 0; i < regen; i++) zlit[i] = p[hdr];
+            }
+            lit_used = hdr + 1;
+        }
+        lit_n = regen;
+    } else {
+        int sf = (lb0 >> 2) & 3;
+        unsigned long long v = 0;
+        long regen, comp, hdr, tree_used = 0;
+        int streams, i;
+        for (i = 0; i < 5 && i < n; i++) v |= (unsigned long long)p[i] << (8 * i);
+        if (sf <= 1) {
+            if (n < 3) return zfail("truncated literals header");
+            hdr = 3;
+            regen = (long)((v >> 4) & 0x3FF);
+            comp = (long)((v >> 14) & 0x3FF);
+            streams = sf ? 4 : 1;
+        } else if (sf == 2) {
+            if (n < 4) return zfail("truncated literals header");
+            hdr = 4;
+            regen = (long)((v >> 4) & 0x3FFF);
+            comp = (long)((v >> 18) & 0x3FFF);
+            streams = 4;
+        } else {
+            if (n < 5) return zfail("truncated literals header");
+            hdr = 5;
+            regen = (long)((v >> 4) & 0x3FFFF);
+            comp = (long)((v >> 22) & 0x3FFFF);
+            streams = 4;
+        }
+        if (regen > LIT_MAX) return zfail("literals exceed limit");
+        if (comp < 1 || n < hdr + comp) return zfail("truncated compressed literals");
+        if ((lb0 & 3) == 2) {
+            if (huf_read_tree(p + hdr, comp, &tree_used)) return zfail("invalid Huffman tree");
+            zhuf_valid = 1;
+        } else {
+            if (!zhuf_valid) return zfail("treeless literals without a tree");
+        }
+        if (tree_used > comp) return zfail("Huffman tree exceeds literals");
+        if (streams == 1) {
+            long sb = comp - tree_used;
+            if (huf_decode(p + hdr + tree_used, sb, zlit, regen))
+                return zfail("invalid Huffman literals");
+        } else {
+            long tss = comp - tree_used, s1, s2, s3, s4, seg;
+            const unsigned char *jt;
+            if (tss < 6) return zfail("truncated jump table");
+            jt = p + hdr + tree_used;
+            s1 = (long)jt[0] | ((long)jt[1] << 8);
+            s2 = (long)jt[2] | ((long)jt[3] << 8);
+            s3 = (long)jt[4] | ((long)jt[5] << 8);
+            s4 = tss - 6 - s1 - s2 - s3;
+            if (s1 < 1 || s2 < 1 || s3 < 1 || s4 < 1) return zfail("invalid jump table");
+            seg = (regen + 3) / 4;
+            if (3 * seg > regen) return zfail("invalid literals size");
+            {
+                const unsigned char *base = jt + 6;
+                if (huf_decode(base, s1, zlit, seg)) return zfail("invalid Huffman literals");
+                if (huf_decode(base + s1, s2, zlit + seg, seg)) return zfail("invalid Huffman literals");
+                if (huf_decode(base + s1 + s2, s3, zlit + 2 * seg, seg)) return zfail("invalid Huffman literals");
+                if (huf_decode(base + s1 + s2 + s3, s4, zlit + 3 * seg, regen - 3 * seg))
+                    return zfail("invalid Huffman literals");
+            }
+        }
+        lit_n = regen;
+        lit_used = hdr + comp;
+    }
+    if (lit_n > LIT_MAX) return zfail("literals exceed limit");
+    *used = lit_used;
+    return (int)lit_n;
+}
+
+static int decode_compressed_block(const unsigned char *p, long n) {
+    long lit_used = 0;
+    int lit_n = decode_literals(p, n, &lit_used);
+    long lit_at = 0, seq_at, rem;
+    const unsigned char *sp;
+    long nseq;
+    unsigned char mode_byte;
+    if (lit_n < 0) return -1;
+    if (lit_used > n) return zfail("literals exceed block");
+    sp = p + lit_used;
+    rem = n - lit_used;
+    if (rem < 1) return zfail("missing sequences header");
+    if (sp[0] < 128) { nseq = sp[0]; seq_at = 1; }
+    else if (sp[0] < 255) {
+        if (rem < 2) return zfail("truncated sequences header");
+        nseq = ((long)(sp[0] - 0x80) << 8) + sp[1]; seq_at = 2;
+    } else {
+        if (rem < 3) return zfail("truncated sequences header");
+        nseq = (long)sp[1] + ((long)sp[2] << 8) + 0x7F00; seq_at = 3;
+    }
+    if (nseq == 0) {
+        if (lit_at != lit_n) {
+            long i;
+            for (i = lit_at; i < lit_n; i++) {
+                if (zout_pos >= ZOUT_MAX) return zfail("output exceeds 16777216 bytes");
+                zout[zout_pos++] = zlit[i];
+            }
+        }
+        return 0;
+    }
+    if (seq_at >= rem) return zfail("missing sequence modes");
+    mode_byte = sp[seq_at++];
+    if ((mode_byte & 3) != 0) return zfail("reserved sequence bits set");
+    {
+        unsigned llmode = (mode_byte >> 6) & 3;
+        unsigned ofmode = (mode_byte >> 4) & 3;
+        unsigned mlmode = (mode_byte >> 2) & 3;
+        long u;
+        if (seq_modes(llmode, sp + seq_at, rem - seq_at, &u, ztLL, &zLL_al, &zLL_ok,
+                       zLLdef, 36, 6, 9, 35)) return zfail("invalid literals-length table");
+        seq_at += u;
+        if (seq_modes(ofmode, sp + seq_at, rem - seq_at, &u, ztOF, &zOF_al, &zOF_ok,
+                       zOFdef, 29, 5, 8, 31)) return zfail("invalid offset table");
+        seq_at += u;
+        if (seq_modes(mlmode, sp + seq_at, rem - seq_at, &u, ztML, &zML_al, &zML_ok,
+                       zMLdef, 53, 6, 9, 52)) return zfail("invalid match-length table");
+        seq_at += u;
+        if (seq_at > rem) return zfail("sequence tables exceed block");
+        if (zbr_init(sp + seq_at, rem - seq_at) != 0) return zfail("empty sequence bitstream");
+        {
+            int err = 0, i;
+            int ll_s = (int)zbr_read(zLL_al, &err);
+            int of_s = (int)zbr_read(zOF_al, &err);
+            int ml_s = (int)zbr_read(zML_al, &err);
+            if (err) return zfail("truncated sequence states");
+            for (i = 0; i < nseq; i++) {
+                int of_code = ztOF[of_s].sym;
+                int ml_code = ztML[ml_s].sym;
+                int ll_code = ztLL[ll_s].sym;
+                unsigned long long ov;
+                long ll, ml, offset;
+                if (of_code > 31 || ml_code < 0 || ml_code > 52 || ll_code < 0 || ll_code > 35)
+                    return zfail("sequence symbol out of range");
+                ov = (1ULL << of_code) + zbr_read(of_code, &err);
+                ml = (long)zMLbase[ml_code] + (long)zbr_read(zMLbits[ml_code], &err);
+                ll = (long)zLLbase[ll_code] + (long)zbr_read(zLLbits[ll_code], &err);
+                if (err) return zfail("truncated sequence bits");
+                if (i + 1 < nseq) {
+                    ll_s = ztLL[ll_s].base + (int)zbr_read(ztLL[ll_s].nbits, &err);
+                    ml_s = ztML[ml_s].base + (int)zbr_read(ztML[ml_s].nbits, &err);
+                    of_s = ztOF[of_s].base + (int)zbr_read(ztOF[of_s].nbits, &err);
+                    if (err) return zfail("truncated sequence states");
+                }
+                /* resolve literals + offset */
+                if (ll < 0 || lit_at + ll > lit_n) return zfail("literals length exceeds literals");
+                {
+                    long k;
+                    for (k = 0; k < ll; k++) {
+                        if (zout_pos >= ZOUT_MAX) return zfail("output exceeds 16777216 bytes");
+                        zout[zout_pos++] = zlit[lit_at++];
+                    }
+                }
+                if (ov > 3) {
+                    offset = (long)(ov - 3);
+                    zrep3 = zrep2; zrep2 = zrep1; zrep1 = offset;
+                } else {
+                    int rv = (int)ov + (ll == 0 ? 1 : 0);
+                    if (rv == 1) {
+                        offset = zrep1;
+                    } else if (rv == 2) {
+                        offset = zrep2; zrep2 = zrep1; zrep1 = offset;
+                    } else if (rv == 3) {
+                        offset = zrep3; zrep3 = zrep2; zrep2 = zrep1; zrep1 = offset;
+                    } else {
+                        offset = zrep1 - 1;
+                        if (offset <= 0) return zfail("invalid repeat offset");
+                        zrep3 = zrep2; zrep2 = zrep1; zrep1 = offset;
+                    }
+                }
+                if (offset <= 0 || offset > zout_pos - zframe_start)
+                    return zfail("invalid match offset");
+                {
+                    long k;
+                    if (ml < 0) return zfail("invalid match length");
+                    for (k = 0; k < ml; k++) {
+                        if (zout_pos >= ZOUT_MAX) return zfail("output exceeds 16777216 bytes");
+                        zout[zout_pos] = zout[zout_pos - offset];
+                        zout_pos++;
+                    }
+                }
+            }
+        }
+        if (zbr_used != zbr_pos) return zfail("sequence bitstream not fully consumed");
+    }
+    /* trailing literals */
+    {
+        long i;
+        for (i = lit_at; i < lit_n; i++) {
+            if (zout_pos >= ZOUT_MAX) return zfail("output exceeds 16777216 bytes");
+            zout[zout_pos++] = zlit[i];
+        }
+    }
+    return 0;
+}
+
+static int decode_frame(const unsigned char *in, long inlen, long *ipos) {
+    long pos = *ipos, out_start = zout_pos;
+    unsigned char fhd;
+    zframe_start = zout_pos;    int fcs_flag, single, checksum, didf, fcs_size = 0;
+    long long fcs = -1, window;
+    long block_max;
+    int have_fcs = 0;
+    if (inlen - pos < 4) return zfail("truncated frame magic");
+    pos += 4;
+    if (pos >= inlen) return zfail("truncated frame header");
+    fhd = in[pos++];
+    fcs_flag = (fhd >> 6) & 3;
+    single = (fhd >> 5) & 1;
+    checksum = (fhd >> 2) & 1;
+    didf = fhd & 3;
+    if ((fhd >> 3) & 1) return zfail("reserved frame header bit set");
+    if (fcs_flag == 0) fcs_size = single ? 1 : 0;
+    else if (fcs_flag == 1) fcs_size = 2;
+    else if (fcs_flag == 2) fcs_size = 4;
+    else fcs_size = 8;
+    {
+        int dsize = didf == 0 ? 0 : didf == 1 ? 1 : didf == 2 ? 2 : 4;
+        unsigned long long did = 0;
+        int i;
+        if (inlen - pos < dsize + fcs_size) return zfail("truncated frame header");
+        for (i = 0; i < dsize; i++) did |= (unsigned long long)in[pos + i] << (8 * i);
+        pos += dsize;
+        if (did != 0) return zfail("dictionary frames are not supported");
+        if (!single) {
+            int wd;
+            if (inlen - pos < 1) return zfail("truncated window descriptor");
+            wd = in[pos++];
+            {
+                int exp = wd >> 3, mant = wd & 7;
+                long long base;
+                if (exp > 31) return zfail("window exponent too large");
+                base = 1LL << (10 + exp);
+                window = base + (base / 8) * mant;
+            }
+        } else {
+            window = 0; /* filled from fcs below */
+        }
+        if (fcs_size > 0) {
+            unsigned long long f = 0;
+            int i2;
+            for (i2 = 0; i2 < fcs_size; i2++) f |= (unsigned long long)in[pos + i2] << (8 * i2);
+            pos += fcs_size;
+            if (fcs_size == 2) f += 256;
+            fcs = (long long)f;
+            have_fcs = 1;
+        }
+        if (single) window = fcs;
+        if (window < 0 || window > (long long)ZOUT_MAX) return zfail("window exceeds limit");
+        if (have_fcs && fcs > ZOUT_MAX) return zfail("frame content exceeds output limit");
+    }
+    block_max = (long)(window < 131072 ? window : 131072);
+    if (single) block_max = (long)(fcs < 131072 ? fcs : 131072);
+    zLL_ok = zOF_ok = zML_ok = 0;
+    zhuf_valid = 0;
+    zrep1 = 1; zrep2 = 4; zrep3 = 8;
+    for (;;) {
+        unsigned h;
+        int last, type;
+        long bsize;
+        if (inlen - pos < 3) return zfail("truncated block header");
+        h = (unsigned)in[pos] | ((unsigned)in[pos + 1] << 8) | ((unsigned)in[pos + 2] << 16);
+        pos += 3;
+        last = h & 1;
+        type = (h >> 1) & 3;
+        bsize = (long)(h >> 3);
+        if (type == 0) {
+            if (inlen - pos < bsize) return zfail("truncated raw block");
+            if (zout_pos + bsize > ZOUT_MAX) return zfail("output exceeds 16777216 bytes");
+            {
+                long i;
+                for (i = 0; i < bsize; i++) zout[zout_pos++] = in[pos + i];
+            }
+            pos += bsize;
+        } else if (type == 1) {
+            if (inlen - pos < 1) return zfail("truncated RLE block");
+            if (zout_pos + bsize > ZOUT_MAX) return zfail("output exceeds 16777216 bytes");
+            {
+                long i;
+                unsigned char b = in[pos];
+                for (i = 0; i < bsize; i++) zout[zout_pos++] = b;
+            }
+            pos += 1;
+        } else if (type == 2) {
+            if (inlen - pos < bsize) return zfail("truncated compressed block");
+            if (bsize > block_max && block_max > 0) return zfail("compressed block exceeds block maximum");
+            {
+                long before = zout_pos;
+                if (decode_compressed_block(in + pos, bsize)) return -1;
+                if (zout_pos - before > block_max && block_max >= 0)
+                    return zfail("block decompresses beyond block maximum");
+            }
+            pos += bsize;
+        } else {
+            return zfail("reserved block type");
+        }
+        if (last) break;
+    }
+    if (checksum) {
+        unsigned int want;
+        unsigned long long got;
+        if (inlen - pos < 4) return zfail("truncated checksum");
+        want = zle32(in + pos);
+        pos += 4;
+        got = xxh64(zout + out_start, zout_pos - out_start, 0);
+        if ((unsigned int)got != want) return zfail("content checksum mismatch");
+    }
+    if (have_fcs && (long long)(zout_pos - out_start) != fcs)
+        return zfail("frame content size mismatch");
+    *ipos = pos;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* input / output                                                     */
+
+static long read_all(int fd, int *too_big) {
+    long n = 0;
+    *too_big = 0;
+    for (;;) {
+        long r;
+        if (n == ZIN_MAX) {
+            unsigned char b;
+            r = sy_read(fd, &b, 1);
+            if (r < 0) return -1;
+            if (r != 0) { *too_big = 1; return -1; }
+            return n;
+        }
+        r = sy_read(fd, zin + n, ZIN_MAX - n);
+        if (r < 0) return -1;
+        if (r == 0) return n;
+        n += r;
+    }
+}
+
+int main(int argc, char **argv) {
+    int at = 1, separated = 0, fd = 0, from_stdin;
+    const char *path;
+    long n;
+    int too_big = 0;
+    (void)sy_sig_ignore(SIGPIPE);
+    if (at < argc && tx_eqz(argv[at], "-d")) at++;
+    if (at < argc && tx_eqz(argv[at], "--")) { separated = 1; at++; }
+    if (argc - at > 1 || (separated && at == argc)) goto usage;
+    path = at == argc ? "-" : argv[at];
+    from_stdin = tx_eqz(path, "-");
+    if (!from_stdin && !separated && path[0] == '-' && path[1]) goto usage;
+    if (!from_stdin) {
+        sy_stat_t st;
+        fd = sy_open_read(path);
+        if (fd < 0) { zerr = "cannot open input"; goto fail; }
+        if (sy_stat(path, &st) != 0 || st.kind != 'f') {
+            sy_close(fd);
+            zerr = "expected a regular file";
+            goto fail;
+        }
+        {
+            long sz = sy_reg_size(fd);
+            if (sz > ZIN_MAX) { sy_close(fd); zerr = "input exceeds 16777216 bytes"; goto fail; }
+        }
+    }
+    n = read_all(fd, &too_big);
+    if (!from_stdin && sy_close(fd) < 0 && n >= 0) zerr = "cannot close input";
+    if (n < 0) {
+        if (too_big) zerr = "input exceeds 16777216 bytes";
+        else if (!zerr) zerr = "cannot read input";
+        goto fail;
+    }
+    if (n == 0) { zerr = "empty input"; goto fail; }
+    {
+        long pos = 0;
+        while (pos < n) {
+            unsigned magic = zle32(zin + pos);
+            if ((magic & 0xFFFFFFF0u) == 0x184D2A50u) {
+                unsigned long sz;
+                if (n - pos < 8) { zerr = "truncated skippable frame"; goto fail; }
+                sz = zle32(zin + pos + 4);
+                if (sz > (unsigned long)(n - pos - 8)) { zerr = "truncated skippable frame"; goto fail; }
+                pos += 8 + (long)sz;
+            } else if (magic == 0xFD2FB528u) {
+                if (decode_frame(zin, n, &pos)) goto fail;
+            } else {
+                zerr = "invalid frame magic"; goto fail;
+            }
+        }
+    }
+    if (zout_pos > 0 && sy_write_all(1, zout, zout_pos) < 0) {
+        zerr = "cannot write stdout"; goto fail;
+    }
+    return 0;
+usage:
+    sy_eprintf("usage: zstd -d [--] [FILE|-]\n");
+    return 2;
+fail:
+    sy_eprintf("zstd: %s: %s\n", path, zerr ? zerr : "corrupt input");
+    return 2;
+}

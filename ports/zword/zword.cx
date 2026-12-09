@@ -1,0 +1,452 @@
+/* zword -- read-only ELF64 (little-endian) structure viewer.
+ *
+ * This is a from-scratch cx port of the inspection slice of zword
+ * (https://github.com/sai2fast/zword, Apache-2.0).  It only reads the
+ * analyzed file: it never executes it and never writes it.
+ *
+ *   zword functions FILE      print "ADDR SIZE NAME" for function symbols
+ *   zword bytes FILE ADDR LEN print raw bytes of a virtual address range
+ *   zword calls FILE          print "CALLER -> CALLEE" for E8 rel32 calls
+ *
+ * Addresses and sizes are lowercase hexadecimal.  ADDR/LEN accept a 0x
+ * prefix, a bare value containing a-f, or decimal digits.  Limits: file
+ * 16 MiB, 65536 symbols, 16 MiB output.  Bad input exits 2 with stderr. */
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sig
+#pragma cx use text.text
+
+#define FILE_MAX (16L * 1024 * 1024)
+#define OUT_MAX (16L * 1024 * 1024)
+#define SYM_MAX 65536
+#define SEG_MAX 256
+#define PT_LOAD 1u
+#define SHT_SYMTAB 2u
+#define SHT_NOBITS 8u
+#define SHT_DYNSYM 11u
+#define SHF_EXECINSTR 0x4u
+#define STT_NOTYPE 0u
+#define STT_FUNC 2u
+
+typedef struct {
+    uint64_t addr;
+    uint64_t size;
+    const char *name;
+    uint32_t shndx;
+} zsym_t;
+
+static zsym_t syms[SYM_MAX];
+static zsym_t syms_tmp[SYM_MAX];
+static int nsyms;
+
+typedef struct {
+    uint64_t vaddr;
+    uint64_t off;
+    uint64_t filesz;
+} zseg_t;
+
+static zseg_t segs[SEG_MAX];
+static int nsegs;
+
+static const unsigned char *fbuf;
+static long fsize;
+static uint64_t hdr_phoff, hdr_shoff;
+static uint32_t hdr_phnum, hdr_shnum, hdr_phentsize, hdr_shentsize;
+static long out_count;
+
+static int fail(const char *msg) {
+    sy_eprintf("zword: %s\n", msg);
+    return 2;
+}
+
+static int fail_path(const char *msg, const char *path) {
+    sy_eprintf("zword: %s: %s\n", msg, path);
+    return 2;
+}
+
+static int usage(void) {
+    sy_eprintf("usage: zword functions FILE | bytes FILE ADDR LEN | calls FILE\n");
+    return 2;
+}
+
+static long slen(const char *s) {
+    long n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int in_bounds(uint64_t off, uint64_t len) {
+    uint64_t total = (uint64_t)fsize;
+    if (off > total) return 0;
+    return len <= total - off;
+}
+
+static uint64_t rd16(uint64_t o) {
+    return (uint64_t)fbuf[o] | ((uint64_t)fbuf[o + 1] << 8);
+}
+
+static uint64_t rd32(uint64_t o) {
+    return (uint64_t)fbuf[o] | ((uint64_t)fbuf[o + 1] << 8) |
+           ((uint64_t)fbuf[o + 2] << 16) | ((uint64_t)fbuf[o + 3] << 24);
+}
+
+static uint64_t rd64(uint64_t o) {
+    uint64_t v = 0;
+    int i;
+    for (i = 7; i >= 0; i--) v = (v << 8) | (uint64_t)fbuf[o + i];
+    return v;
+}
+
+/* Read the ELF header, validate the identity, and capture the loadable
+   segments so that virtual addresses can be mapped to file offsets. */
+static int load(const char *path) {
+    sy_stat_t st;
+    unsigned char *b = 0;
+    int64_t n = 0;
+    int rc;
+    uint64_t i;
+    if (sy_stat(path, &st) != 0) return fail_path("cannot stat", path);
+    if (st.kind != 'f') return fail_path("not a regular file", path);
+    if ((int64_t)st.size > FILE_MAX) return fail_path("file too large", path);
+    rc = sy_read_file(path, &b, &n, FILE_MAX);
+    if (rc != 0) return fail_path("cannot read", path);
+    fbuf = b;
+    fsize = (long)n;
+    if (fsize < 64) return fail("truncated ELF header");
+    if (!(fbuf[0] == 0x7f && fbuf[1] == 'E' && fbuf[2] == 'L' && fbuf[3] == 'F'))
+        return fail("not an ELF file");
+    if (fbuf[4] != 2) return fail("not ELF64");
+    if (fbuf[5] != 1) return fail("not little-endian");
+    hdr_phoff = rd64(32);
+    hdr_shoff = rd64(40);
+    hdr_phentsize = (uint32_t)rd16(54);
+    hdr_phnum = (uint32_t)rd16(56);
+    hdr_shentsize = (uint32_t)rd16(58);
+    hdr_shnum = (uint32_t)rd16(60);
+    if (hdr_phnum > 0) {
+        if (hdr_phentsize < 56) return fail("bad program header size");
+        if (!in_bounds(hdr_phoff, (uint64_t)hdr_phnum * hdr_phentsize))
+            return fail("program header table out of bounds");
+        for (i = 0; i < hdr_phnum; i++) {
+            uint64_t ph = hdr_phoff + i * hdr_phentsize;
+            if ((uint32_t)rd32(ph) != PT_LOAD) continue;
+            if (nsegs >= SEG_MAX) break;
+            segs[nsegs].off = rd64(ph + 8);
+            segs[nsegs].vaddr = rd64(ph + 16);
+            segs[nsegs].filesz = rd64(ph + 32);
+            nsegs++;
+        }
+    }
+    /* A host binary may carry no section header table at all: e_shentsize
+       and e_shnum are then both 0.  Only consult section 0's sh_size as the
+       extended count when a section header table is actually present. */
+    if (hdr_shnum == 0 && hdr_shentsize >= 64 && in_bounds(hdr_shoff, 64)) {
+        uint64_t real = rd64(hdr_shoff + 32);
+        hdr_shnum = real < 0x10000 ? (uint32_t)real : 0;
+    }
+    if (hdr_shnum > 0) {
+        if (hdr_shentsize < 64) return fail("bad section header size");
+        if (!in_bounds(hdr_shoff, (uint64_t)hdr_shnum * hdr_shentsize))
+            return fail("section header table out of bounds");
+    }
+    return 0;
+}
+
+static int section_is_exec(uint32_t shndx) {
+    uint64_t sh;
+    if (shndx >= hdr_shnum) return 0;
+    sh = hdr_shoff + (uint64_t)shndx * hdr_shentsize;
+    return (rd64(sh + 8) & SHF_EXECINSTR) != 0;
+}
+
+/* Resolve a name offset inside a string table.  Returns a NUL-terminated
+   pointer into the file buffer, or 0 when the name is out of bounds. */
+static const char *str_at(uint64_t off, uint64_t size, uint64_t nameoff) {
+    uint64_t p, end;
+    if (nameoff >= size) return 0;
+    p = off + nameoff;
+    end = off + size;
+    if (end > (uint64_t)fsize) end = (uint64_t)fsize;
+    if (p >= end) return 0;
+    while (p < end && fbuf[p]) p++;
+    return p < end ? (const char *)(fbuf + off + nameoff) : 0;
+}
+
+static void add_sym(uint64_t addr, uint64_t size, const char *name, uint32_t shndx) {
+    if (nsyms >= SYM_MAX) return;
+    syms[nsyms].addr = addr;
+    syms[nsyms].size = size;
+    syms[nsyms].name = name;
+    syms[nsyms].shndx = shndx;
+    nsyms++;
+}
+
+static void parse_syms(void) {
+    uint64_t i;
+    if (hdr_shnum == 0) return;
+    for (i = 0; i < hdr_shnum; i++) {
+        uint64_t sh = hdr_shoff + i * hdr_shentsize;
+        uint32_t type = (uint32_t)rd32(sh + 4);
+        uint64_t soff, ssize, entsize, stoff, stsize, count, k;
+        uint32_t link;
+        if (type != SHT_SYMTAB && type != SHT_DYNSYM) continue;
+        soff = rd64(sh + 24);
+        ssize = rd64(sh + 32);
+        link = (uint32_t)rd32(sh + 40);
+        entsize = rd64(sh + 56);
+        if (entsize == 0) entsize = 24;
+        if (entsize < 24) continue;
+        if (!in_bounds(soff, ssize)) continue;
+        if (link >= hdr_shnum) continue;
+        {
+            uint64_t lsh = hdr_shoff + (uint64_t)link * hdr_shentsize;
+            stoff = rd64(lsh + 24);
+            stsize = rd64(lsh + 32);
+            if (!in_bounds(stoff, stsize)) continue;
+        }
+        count = ssize / entsize;
+        for (k = 0; k < count; k++) {
+            uint64_t so = soff + k * entsize;
+            uint32_t nameoff = (uint32_t)rd32(so);
+            unsigned int info = fbuf[so + 4];
+            uint32_t typ = info & 0x0f;
+            uint32_t shndx = (uint32_t)rd16(so + 6);
+            uint64_t value = rd64(so + 8);
+            uint64_t ssize2 = rd64(so + 16);
+            const char *name;
+            int ok;
+            if (shndx == 0) continue;
+            ok = typ == STT_FUNC || (typ == STT_NOTYPE && section_is_exec(shndx));
+            if (!ok) continue;
+            name = str_at(stoff, stsize, nameoff);
+            if (!name || !name[0]) continue;
+            add_sym(value, ssize2, name, shndx);
+            if (nsyms >= SYM_MAX) return;
+        }
+    }
+}
+
+static int name_cmp(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static int sym_cmp(const zsym_t *a, const zsym_t *b) {
+    if (a->addr != b->addr) return a->addr < b->addr ? -1 : 1;
+    return name_cmp(a->name, b->name);
+}
+
+static void sort_syms(void) {
+    zsym_t *src = syms, *dst = syms_tmp;
+    long width, i;
+    for (width = 1; width < nsyms; width *= 2) {
+        for (i = 0; i < nsyms; i += 2 * width) {
+            long l = i;
+            long m = i + width < nsyms ? i + width : nsyms;
+            long r = i + 2 * width < nsyms ? i + 2 * width : nsyms;
+            long a = l, b = m, o = i;
+            while (a < m && b < r) {
+                if (sym_cmp(&src[a], &src[b]) <= 0) dst[o++] = src[a++];
+                else dst[o++] = src[b++];
+            }
+            while (a < m) dst[o++] = src[a++];
+            while (b < r) dst[o++] = src[b++];
+        }
+        {
+            zsym_t *t = src;
+            src = dst;
+            dst = t;
+        }
+    }
+    if (src != syms) {
+        for (i = 0; i < nsyms; i++) syms[i] = src[i];
+    }
+}
+
+/* Drop exact (address, name) duplicates across .symtab and .dynsym. */
+static void dedup_syms(void) {
+    int i, w = 0;
+    for (i = 0; i < nsyms; i++) {
+        if (w > 0 && syms[i].addr == syms[w - 1].addr &&
+            name_cmp(syms[i].name, syms[w - 1].name) == 0) continue;
+        if (w != i) syms[w] = syms[i];
+        w++;
+    }
+    nsyms = w;
+}
+
+static int emit(const void *p, long n) {
+    if (n < 0 || out_count + n > OUT_MAX) return -1;
+    if (sy_write_all(1, p, n) < 0) return -2;
+    out_count += n;
+    return 0;
+}
+
+static int put_hex(uint64_t v) {
+    char tmp[16];
+    char out[16];
+    int n = 0, i;
+    if (v == 0) tmp[n++] = '0';
+    while (v) {
+        int d = (int)(v & 15);
+        tmp[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+        v >>= 4;
+    }
+    for (i = 0; i < n; i++) out[i] = tmp[n - 1 - i];
+    return emit(out, n);
+}
+
+static int parse_u64(const char *s, uint64_t *out) {
+    uint64_t v = 0;
+    int any = 0, hex = 0;
+    const char *p = s;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { hex = 1; p += 2; }
+    else {
+        const char *q = p;
+        while (*q) {
+            if ((*q >= 'a' && *q <= 'f') || (*q >= 'A' && *q <= 'F')) { hex = 1; break; }
+            q++;
+        }
+    }
+    while (*p) {
+        int d;
+        char c = *p++;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (hex && c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (hex && c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return -1;
+        if (v > (~(uint64_t)0 - (uint64_t)d) / (hex ? 16u : 10u)) return -1;
+        v = v * (hex ? 16u : 10u) + (uint64_t)d;
+        any = 1;
+    }
+    if (!any) return -1;
+    *out = v;
+    return 0;
+}
+
+static int cmd_functions(void) {
+    int i;
+    for (i = 0; i < nsyms; i++) {
+        if (put_hex(syms[i].addr)) return fail("output too large");
+        if (emit(" ", 1)) return fail("output too large");
+        if (put_hex(syms[i].size)) return fail("output too large");
+        if (emit(" ", 1)) return fail("output too large");
+        if (emit(syms[i].name, slen(syms[i].name))) return fail("output too large");
+        if (emit("\n", 1)) return fail("output too large");
+    }
+    return 0;
+}
+
+static int cmd_bytes(uint64_t addr, uint64_t len) {
+    int i;
+    uint64_t off = 0;
+    int found = 0;
+    if (len > (uint64_t)OUT_MAX / 2) return fail("request too large");
+    for (i = 0; i < nsegs; i++) {
+        if (addr < segs[i].vaddr) continue;
+        {
+            uint64_t delta = addr - segs[i].vaddr;
+            if (delta <= segs[i].filesz && len <= segs[i].filesz - delta) {
+                off = segs[i].off + delta;
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (!found) return fail("address range not mapped in a loadable segment");
+    if (!in_bounds(off, len)) return fail("address range outside the file");
+    {
+        uint64_t j;
+        for (j = 0; j < len; j++) {
+            static const char hx[] = "0123456789abcdef";
+            char two[2];
+            two[0] = hx[(fbuf[off + j] >> 4) & 15];
+            two[1] = hx[fbuf[off + j] & 15];
+            if (emit(two, 2)) return fail("output too large");
+        }
+    }
+    if (emit("\n", 1)) return fail("output too large");
+    return 0;
+}
+
+static const char *name_at(uint64_t addr) {
+    int i;
+    for (i = 0; i < nsyms; i++) {
+        if (syms[i].addr == addr) return syms[i].name;
+        if (syms[i].addr > addr) break;
+    }
+    return 0;
+}
+
+static int cmd_calls(void) {
+    int i;
+    for (i = 0; i < nsyms; i++) {
+        zsym_t *s = &syms[i];
+        uint64_t sh, sh_addr, sh_off, sh_size, sh_type, delta, foff, avail, len, j;
+        if (s->size == 0) continue;
+        if (s->shndx >= hdr_shnum) continue;
+        sh = hdr_shoff + (uint64_t)s->shndx * hdr_shentsize;
+        sh_type = rd32(sh + 4);
+        if (sh_type == SHT_NOBITS) continue;
+        sh_addr = rd64(sh + 16);
+        sh_off = rd64(sh + 24);
+        sh_size = rd64(sh + 32);
+        if (s->addr < sh_addr) continue;
+        delta = s->addr - sh_addr;
+        if (delta >= sh_size) continue;
+        foff = sh_off + delta;
+        avail = sh_size - delta;
+        len = s->size < avail ? s->size : avail;
+        if (!in_bounds(foff, len)) continue;
+        for (j = 0; j + 5 <= len; j++) {
+            uint64_t target;
+            const char *callee;
+            int64_t rel;
+            if (fbuf[foff + j] != 0xE8) continue;
+            rel = (int64_t)(int32_t)(uint32_t)rd32(foff + j + 1);
+            target = s->addr + j + 5 + (uint64_t)rel;
+            callee = name_at(target);
+            if (emit(s->name, slen(s->name))) return fail("output too large");
+            if (emit(" -> ", 4)) return fail("output too large");
+            if (callee) {
+                if (emit(callee, slen(callee))) return fail("output too large");
+            } else {
+                if (put_hex(target)) return fail("output too large");
+            }
+            if (emit("\n", 1)) return fail("output too large");
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int rc;
+    (void)sy_sig_ignore(SIGPIPE);
+    if (argc < 3) return usage();
+    if (tx_eqz(argv[1], "functions")) {
+        if (argc != 3) return usage();
+    } else if (tx_eqz(argv[1], "bytes")) {
+        if (argc != 5) return usage();
+    } else if (tx_eqz(argv[1], "calls")) {
+        if (argc != 3) return usage();
+    } else {
+        return usage();
+    }
+    rc = load(argv[2]);
+    if (rc) return rc;
+    if (tx_eqz(argv[1], "bytes")) {
+        uint64_t addr, len;
+        if (parse_u64(argv[3], &addr) || parse_u64(argv[4], &len))
+            return fail("bad address or length");
+        rc = cmd_bytes(addr, len);
+    } else {
+        parse_syms();
+        sort_syms();
+        dedup_syms();
+        rc = tx_eqz(argv[1], "functions") ? cmd_functions() : cmd_calls();
+    }
+    mm_free((void *)fbuf);
+    return rc;
+}
