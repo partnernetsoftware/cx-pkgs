@@ -31,7 +31,9 @@ value containing `a`-`f`, or decimal digits.
 `disasm` decodes a bounded x86-64 subset: REX/operand/address/segment prefixes,
 `mov`/`movzx`/`movsx`/`movsxd`, `lea`, `push`/`pop`, `add`/`sub`/`and`/`or`/`xor`/
 `cmp`/`test`, `inc`/`dec`, `shl`/`shr`/`sar`, `jmp`/`jcc` (rel8/rel32), `call`
-rel32, `ret`, `leave`, `nop`, `int3`, `ud2`, and `endbr64`.  Direct `call`/`jmp`
+rel32, `ret`, `leave`, `nop`, `int3`, `ud2`, `endbr64`, accumulator-immediate
+`and/or/xor eax,imm32`, `setcc`, `cmovcc`, `bswap`, `xchg eax,reg`, `neg`/`not`,
+`movsxd`, and `cdqe`/`cwde`/`cqo`/`cdq`.  Direct `call`/`jmp`
 rel32 targets print as a symbol name when a function symbol starts there and as
 `0x...` otherwise.  Any other opcode, or a truncated final instruction, prints
 `.byte 0xNN` and advances one byte.  `NAME` selects a symbol and defaults `LEN`
@@ -119,7 +121,7 @@ cases cover an `fs:[0x28]` segment/SIB-absolute instruction, a plain SIB-absolut
 load, a leading `endbr64`, a backward `jcc` loop, a call/ret block, and an
 indirect jump.  The alternate drivers `gcc_cx.com` and `clang_cx.com` (with
 `CX_ROOT` pointing at a cx checkout) build the same files and reach
-`CHECK_ZWORD passed=75 failed=0`.  Array cases cover a byte load, a scaled
+`CHECK_ZWORD passed=80 failed=0`.  Array cases cover a byte load, a scaled
 4-byte store, and a non-resolvable-index fallback; typed calls cover a
 two-argument callee and an indirect target; struct recovery also checks the
 typed local comment and the no-shared-layout path.  Signature cases cover a leaf, a three-argument
