@@ -1,0 +1,25 @@
+# Ports gap report, 2026-12
+
+The batch7 ports (zstd, xz, sqlite3, zword) were written against the current
+cx 0.2.16 floor and cxroot packages.  This report records the library and
+tooling gaps they exposed.  Each row names the owner layer and the temporary
+workaround that lives in the port today.
+
+| id | need | workaround in the ports | owner |
+| --- | --- | --- | --- |
+| INLINE-ASM-SIMD | Hot loops cannot use `__asm__` or SIMD builtins; basic `__asm__` is a named refusal and `as -b osx/win` is not implemented, so six-target ports stay portable | 64-bit bit containers, table-driven CRC, unrolled loops | cx |
+| BITREADER | No forward/backward bit-container reader in std | private readers in `ports/zstd` and `ports/xz` | ext |
+| XXH64-FSE-HUFFMAN | No xxh64 in `pkgs/crypto`; no FSE/Huffman table builder in `pkgs/textx` | zstd implements XXH64, FSE and Huffman; xz reuses `crypto.sha256` | ext |
+| ENDIAN-HEX-PARSE | No bounded u16/u32/u64 little/big-endian readers, u64 lowercase hex output or parse_u64 | sqlite3 and zword hand-write be/rd helpers, `put_hex`, `parse_u64` | cx |
+| TEXT-CASE-ORDER | `text.text` has no case-insensitive compare and no lexical ordering compare | sqlite3 hand-writes `ci_same` and `name_lt` | cx |
+| SORT-GENERIC | No generic stable sort over a comparison function | zword hand-writes a merge sort | ext |
+| CXROOT-CLI-ROOT | No `--root` or `CXROOT` for scripts run outside the checkout root; module resolution follows the script directory | sqlite3 fixture builder used a temporary symlink tree with relative DIR rows | cx |
+| DOUBLE-BE-FMT | No double big-endian bit conversion and no integral-REAL formatting helper | sqlite3 reverses bytes by hand and appends `.0` to `%g` | cx |
+| DEVSVC-FRM-ROOT | `devsvc f rm` roots at the unisacc checkout, so it cannot remove files in a sibling cx-pkgs checkout | zword used a temporary in-repo cx script to remove its scratch file | devsvc |
+| STACK-GATE-AGGREGATE | `check-port-stack` rejects a single local array over 32768 bytes but not an aggregate frame | the hex-bytes check held 8K+16K+16K+12K locals; its win/arm64 run faulted with -1073741795 until the buffers became static | tooling |
+
+The inline-assembly gap is the load-bearing one for the owner's "asm
+optimization" direction.  Until cx gains inline asm or the assembler covers
+Mach-O and COFF, a six-target port can only approximate assembly-level work in
+portable cx.  The zstd and xz ports already use the strongest portable
+techniques available today.

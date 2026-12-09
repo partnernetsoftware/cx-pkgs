@@ -1,3 +1,4 @@
+#pragma cx use mem.bytes
 #pragma cx use mem.heap
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -19,6 +20,10 @@
 #define TABLES_MAX 512
 #define COLS_MAX 64
 #define SQL_NAME_MAX 256
+#define PAYLOAD_MAX (4 * 1024 * 1024)
+#define OVERFLOW_VISIT_MAX 4096
+
+static unsigned char payload[PAYLOAD_MAX];
 
 typedef struct { int kind; int64_t i; double r; const unsigned char *p; int64_t n; } Val;
 typedef struct { char name[SQL_NAME_MAX]; int64_t root; char sql[4096]; int has_sql; } Table;
@@ -163,11 +168,34 @@ static int walk_page(int64_t pno, int depth, row_fn fn, void *ctx) {
             int64_t k = m + (((int64_t)plen - m) % (usable - 4));
             local = (k <= usable - 35) ? k : m;
         }
-        if (local < (int64_t)plen) return -3; /* overflow pages unsupported */
-        if ((int64_t)plen > (int64_t)pgsz || at + (int64_t)plen > pgsz) return -1;
+        if ((int64_t)plen > PAYLOAD_MAX) return -1;
+        const unsigned char *pay = b + at;
+        if (local < (int64_t)plen) {
+            if (at + local + 4 > pgsz) return -1;
+            for (int64_t k = 0; k < local; k++) payload[k] = b[at + k];
+            int64_t next = (int64_t)be32(b + at + local);
+            int64_t left = (int64_t)plen - local, dst = local, visits = 0;
+            static int64_t ov_seen[OVERFLOW_VISIT_MAX];
+            while (left > 0) {
+                if (next <= 0 || next > npages) return -1;
+                if (visits >= OVERFLOW_VISIT_MAX) return -4;
+                for (int64_t k = 0; k < visits; k++) if (ov_seen[k] == next) return -4;
+                ov_seen[visits++] = next;
+                const unsigned char *ob = page_base(next);
+                if (!ob) return -1;
+                int64_t take = left < (int64_t)usable - 4 ? left : (int64_t)usable - 4;
+                for (int64_t k = 0; k < take; k++) payload[dst + k] = ob[4 + k];
+                dst += take;
+                left -= take;
+                next = (int64_t)be32(ob);
+            }
+            pay = payload;
+        } else {
+            if ((int64_t)plen > (int64_t)pgsz || at + (int64_t)plen > pgsz) return -1;
+        }
         Val vals[COLS_MAX];
         int nc = 0;
-        if (parse_record(b + at, (int64_t)plen, vals, &nc)) return -1;
+        if (parse_record(pay, (int64_t)plen, vals, &nc)) return -1;
         if (fn && fn(ctx, vals, nc)) return -1;
     }
     return 0;
@@ -216,7 +244,8 @@ static void sort_tables(void) {
 
 static int load_schema(void) {
     int rc = walk_page(1, 0, collect_schema, 0);
-    if (rc == -3) return fail("schema overflow page is unsupported");
+    if (rc == -4) return fail("schema overflow chain cycle");
+    if (rc == -3) return fail("sqlite_master exceeds 65536 rows");
     if (rc) return fail("malformed sqlite_master");
     sort_tables();
     return 0;
@@ -245,12 +274,30 @@ static int header_check(unsigned char *p, int64_t n) {
     return 0;
 }
 
-static int out_value(const Val *v) {
+typedef struct { unsigned char *p; long n, cap; int err; } Buf;
+
+static int buf_put(Buf *b, const void *p, long n) {
+    if (b->err) return -1;
+    if (b->n + n > b->cap) {
+        long cap = b->cap ? b->cap : 64;
+        while (cap < b->n + n) cap *= 2;
+        unsigned char *np = (unsigned char *)mm_alloc((size_t)cap);
+        if (!np) { b->err = 1; return -1; }
+        if (b->n) mm_copy(np, b->cap, b->p, b->n);
+        b->p = np;
+        b->cap = cap;
+    }
+    mm_copy(b->p + b->n, b->cap - b->n, p, n);
+    b->n += n;
+    return 0;
+}
+
+static int buf_val(Buf *b, const Val *v) {
     if (v->kind == 0) return 0;
     if (v->kind == 1) {
         char tmp[32];
         cx_fmt(tmp, sizeof tmp, "%lld", (long long)v->i);
-        return sy_write_all(1, tmp, tx_len(tmp, sizeof tmp));
+        return buf_put(b, tmp, tx_len(tmp, sizeof tmp));
     }
     if (v->kind == 2) {
         char tmp[64];
@@ -264,28 +311,159 @@ static int out_value(const Val *v) {
                 break;
             }
         }
-        if (sy_write_all(1, tmp, len) < 0) return -1;
-        if (plain && sy_write_all(1, ".0", 2) < 0) return -1;
+        if (buf_put(b, tmp, len)) return -1;
+        if (plain && buf_put(b, ".0", 2)) return -1;
         return 0;
     }
-    if (v->n > 0 && sy_write_all(1, v->p, (long)v->n) < 0) return -1;
+    return v->n > 0 ? buf_put(b, v->p, (long)v->n) : 0;
+}
+
+/* Total order: NULL < numeric < text < blob. */
+static int vclass(const Val *v) {
+    if (v->kind == 0) return 0;
+    if (v->kind == 1 || v->kind == 2) return 1;
+    if (v->kind == 3) return 2;
+    return 3;
+}
+
+static int bytes_cmp(const unsigned char *a, int64_t an, const unsigned char *b, int64_t bn) {
+    int64_t m = an < bn ? an : bn;
+    for (int64_t i = 0; i < m; i++) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return an == bn ? 0 : (an < bn ? -1 : 1);
+}
+
+static int vnum_cmp(const Val *v, int lit_kind, int64_t li, double lr) {
+    if (v->kind == 1 && lit_kind == 1) return v->i < li ? -1 : (v->i > li ? 1 : 0);
+    double a = (v->kind == 1) ? (double)v->i : v->r;
+    double b = (lit_kind == 1) ? (double)li : lr;
+    return a < b ? -1 : (a > b ? 1 : 0);
+}
+
+typedef struct { int kind; int64_t i; double r; unsigned char *p; int64_t n; } Lit;
+
+/* Compare a record value against a literal (kind 0 null, 1 int, 2 real, 3 text). */
+static int val_lit_cmp(const Val *v, const Lit *l) {
+    int vc = vclass(v);
+    int lc = l->kind == 0 ? 0 : (l->kind == 3 ? 2 : 1);
+    if (vc != lc) return vc < lc ? -1 : 1;
+    if (vc == 0) return 0;
+    if (vc == 1) return vnum_cmp(v, l->kind, l->i, l->r);
+    const unsigned char *vp = v->p, *lp = l->p;
+    int64_t vn = v->n, ln = l->n;
+    if (vc == 3) { vp = v->p; lp = l->p; }
+    if (vc == 2) { vp = v->p; lp = l->p; }
+    return bytes_cmp(vp, vn, lp, ln);
+}
+
+typedef struct {
+    unsigned char *line;
+    long len;
+    int kcls;
+    int64_t ki;
+    double kr;
+    unsigned char *kp;
+    int64_t kn;
+} Row;
+
+static Row *rows;
+static int nrows, arows;
+
+static int row_push(unsigned char *line, long len, const Val *key) {
+    if (nrows == arows) {
+        int na = arows ? arows * 2 : 64;
+        Row *nr = (Row *)mm_alloc((size_t)na * sizeof(Row));
+        if (!nr) return -1;
+        if (nrows) mm_copy(nr, (long)(na * sizeof(Row)), rows, (long)(nrows * sizeof(Row)));
+        rows = nr;
+        arows = na;
+    }
+    Row *r = &rows[nrows];
+    r->line = line;
+    r->len = len;
+    r->kcls = 0; r->ki = 0; r->kr = 0; r->kp = 0; r->kn = 0;
+    if (key) {
+        r->kcls = vclass(key);
+        if (key->kind == 1) r->ki = key->i;
+        else if (key->kind == 2) r->kr = key->r;
+        else if (key->kind == 3 || key->kind == 4) {
+            if (key->n > 0) {
+                r->kp = (unsigned char *)mm_alloc((size_t)key->n);
+                if (!r->kp) return -1;
+                mm_copy(r->kp, (long)key->n, key->p, (long)key->n);
+                r->kn = key->n;
+            }
+        }
+    }
+    nrows++;
     return 0;
 }
 
-typedef struct { const int *cols; int ncols; int printed; } Project;
+static int row_cmp(const Row *a, const Row *b, int desc) {
+    int c;
+    if (a->kcls != b->kcls) c = a->kcls < b->kcls ? -1 : 1;
+    else if (a->kcls == 0) c = 0;
+    else if (a->kcls == 1) {
+        if (a->kr != 0 || b->kr != 0) c = a->kr < b->kr ? -1 : (a->kr > b->kr ? 1 : 0);
+        else c = a->ki < b->ki ? -1 : (a->ki > b->ki ? 1 : 0);
+    } else c = bytes_cmp(a->kp, a->kn, b->kp, b->kn);
+    if (desc) c = -c;
+    return c == 0 ? 0 : (c < 0 ? -1 : 1);
+}
 
-static int emit_row(void *ctx, const Val *v, int nc) {
+static void row_swap(Row *a, Row *b) { Row t = *a; *a = *b; *b = t; }
+
+static void sort_rows(int lo, int hi, int desc) {
+    while (lo < hi) {
+        int i = lo, j = hi;
+        Row p = rows[lo + (hi - lo) / 2];
+        while (i <= j) {
+            while (row_cmp(&rows[i], &p, desc) < 0) i++;
+            while (row_cmp(&rows[j], &p, desc) > 0) j--;
+            if (i <= j) { row_swap(&rows[i], &rows[j]); i++; j--; }
+        }
+        if (j - lo < hi - i) { sort_rows(lo, j, desc); lo = i; }
+        else { sort_rows(i, hi, desc); hi = j; }
+    }
+}
+
+static int wcol = -1, wop, ocol = -1, odesc;
+static Lit wlit;
+static long limit_n = -1, offset_n = 0;
+
+enum { OP_EQ = 1, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE, OP_ISNULL, OP_ISNOTNULL };
+
+typedef struct { const int *cols; int ncols; } Project;
+
+static int collect_row(void *ctx, const Val *v, int nc) {
     Project *pr = (Project *)ctx;
     if (++rows_seen > ROWS_MAX) return -3;
+    if (wcol >= 0) {
+        if (wcol >= nc) return -2;
+        if (wop == OP_ISNULL) { if (v[wcol].kind != 0) return 0; }
+        else if (wop == OP_ISNOTNULL) { if (v[wcol].kind == 0) return 0; }
+        else {
+            if (v[wcol].kind == 0 || wlit.kind == 0) return 0;
+            int c = val_lit_cmp(&v[wcol], &wlit);
+            int ok = (wop == OP_EQ) ? c == 0 : (wop == OP_NE) ? c != 0 :
+                     (wop == OP_LT) ? c < 0 : (wop == OP_LE) ? c <= 0 :
+                     (wop == OP_GT) ? c > 0 : c >= 0;
+            if (!ok) return 0;
+        }
+    }
+    Buf line;
+    line.p = 0; line.n = 0; line.cap = 0; line.err = 0;
     for (int i = 0; i < pr->ncols; i++) {
-        if (i && sy_write_all(1, "|", 1) < 0) return -1;
+        if (i && buf_put(&line, "|", 1)) return -1;
         int idx = pr->cols[i];
         if (idx < 0 || idx >= nc) return -2;
-        if (out_value(&v[idx]) < 0) return -1;
+        if (buf_val(&line, &v[idx])) return -1;
     }
-    if (sy_write_all(1, "\n", 1) < 0) return -1;
-    pr->printed++;
-    return 0;
+    if (buf_put(&line, "\n", 1)) return -1;
+    const Val *key = (ocol >= 0 && ocol < nc) ? &v[ocol] : 0;
+    if (ocol >= 0 && ocol >= nc) return -2;
+    return row_push(line.p, line.n, key);
 }
 
 static int lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
@@ -375,6 +553,199 @@ static int starts_word(const char *s, long n, const char *w) {
     return ci_same(s, wl, w, wl);
 }
 
+static void skip_ws(const char *s, long n, long *at) {
+    while (*at < n && (s[*at] == ' ' || s[*at] == '\t')) (*at)++;
+}
+
+static int keyword(const char *s, long n, long at, const char *w) {
+    long wl = tx_len(w, 32);
+    if (at + wl > n) return 0;
+    if (!ci_same(s + at, wl, w, wl)) return 0;
+    return at + wl == n || s[at + wl] == ' ' || s[at + wl] == '\t';
+}
+
+static int read_ident(const char *s, long n, long *at, char *out, long cap) {
+    skip_ws(s, n, at);
+    if (*at >= n) return -1;
+    long b = *at;
+    char q = s[b];
+    if (q == '"' || q == '`' || q == '[') {
+        char close = (q == '[') ? ']' : q;
+        long e = b + 1;
+        while (e < n && s[e] != close) e++;
+        if (e >= n) return -1;
+        copy_name(out, s + b + 1, e - b - 1);
+        *at = e + 1;
+        return 0;
+    }
+    long e = b;
+    while (e < n && s[e] != ' ' && s[e] != '\t' && s[e] != ',' && s[e] != '=' &&
+           s[e] != '<' && s[e] != '>' && s[e] != ')' && s[e] != ';') e++;
+    if (e == b) return -1;
+    copy_name(out, s + b, e - b);
+    *at = e;
+    return 0;
+}
+
+static int col_index(char names[][SQL_NAME_MAX], int have, const char *name) {
+    for (int k = 0; k < have; k++) if (name_eq(name, tx_len(name, SQL_NAME_MAX), names[k])) return k;
+    return -1;
+}
+
+static unsigned char littext[65536];
+
+static double frac_double(const char *s, long n, long *at) {
+    double v = 0.0, scale = 1.0;
+    if (*at < n && s[*at] == '.') {
+        (*at)++;
+        while (*at < n && s[*at] >= '0' && s[*at] <= '9') {
+            scale /= 10.0;
+            v += (s[*at] - '0') * scale;
+            (*at)++;
+        }
+    }
+    if (*at < n && (s[*at] == 'e' || s[*at] == 'E')) {
+        long save = *at;
+        (*at)++;
+        int neg = 0;
+        if (*at < n && (s[*at] == '+' || s[*at] == '-')) { neg = s[*at] == '-'; (*at)++; }
+        if (*at < n && s[*at] >= '0' && s[*at] <= '9') {
+            int e = 0;
+            while (*at < n && s[*at] >= '0' && s[*at] <= '9') e = e * 10 + (s[*at++] - '0');
+            for (int i = 0; i < e; i++) v = neg ? v / 10.0 : v * 10.0;
+        } else *at = save;
+    }
+    return v;
+}
+
+/* Parse an integer/real/text/NULL literal.  Returns 0 or -1. */
+static int parse_lit(const char *s, long n, long *at, Lit *out) {
+    skip_ws(s, n, at);
+    if (*at >= n) return -1;
+    out->p = 0; out->n = 0; out->i = 0; out->r = 0;
+    char c = s[*at];
+    if (c == '\'') {
+        long o = 0;
+        (*at)++;
+        for (;;) {
+            if (*at >= n) return -1;
+            if (s[*at] == '\'') {
+                if (*at + 1 < n && s[*at + 1] == '\'') { littext[o++] = '\''; *at += 2; continue; }
+                (*at)++;
+                break;
+            }
+            if (o >= (long)sizeof littext) return -1;
+            littext[o++] = s[(*at)++];
+        }
+        out->kind = 3; out->p = littext; out->n = o;
+        return 0;
+    }
+    if ((c == 'n' || c == 'N') && keyword(s, n, *at, "NULL")) { out->kind = 0; *at += 4; return 0; }
+    int neg = 0;
+    if (c == '-') { neg = 1; (*at)++; }
+    if (*at >= n || s[*at] < '0' || s[*at] > '9') return -1;
+    int64_t iv = 0;
+    int seen_frac = 0;
+    while (*at < n && s[*at] >= '0' && s[*at] <= '9') {
+        iv = iv * 10 + (s[*at] - '0');
+        (*at)++;
+    }
+    if (*at < n && (s[*at] == '.' || s[*at] == 'e' || s[*at] == 'E')) {
+        long save = *at;
+        double f = frac_double(s, n, at);
+        if (*at != save) seen_frac = 1;
+        if (seen_frac) { out->kind = 2; out->r = (double)iv + f; if (neg) out->r = -out->r; return 0; }
+        *at = save;
+    }
+    out->kind = 1;
+    out->i = neg ? -iv : iv;
+    return 0;
+}
+
+static int parse_clauses(const char *sql, long n, long at, char names[][SQL_NAME_MAX], int have) {
+    skip_ws(sql, n, &at);
+    while (at < n) {
+        char id[SQL_NAME_MAX];
+        if (keyword(sql, n, at, "WHERE")) {
+            at += 5;
+            if (have < 0) return -1;
+            if (read_ident(sql, n, &at, id, sizeof id)) return -1;
+            wcol = col_index(names, have, id);
+            if (wcol < 0) return -1;
+            skip_ws(sql, n, &at);
+            if (keyword(sql, n, at, "IS")) {
+                at += 2;
+                skip_ws(sql, n, &at);
+                int not = 0;
+                if (keyword(sql, n, at, "NOT")) { not = 1; at += 3; skip_ws(sql, n, &at); }
+                if (!keyword(sql, n, at, "NULL")) return -1;
+                at += 4;
+                wop = not ? OP_ISNOTNULL : OP_ISNULL;
+            } else if (keyword(sql, n, at, "NOT")) {
+                at += 3;
+                skip_ws(sql, n, &at);
+                if (parse_lit(sql, n, &at, &wlit)) return -1;
+                wop = OP_NE;
+            } else {
+                skip_ws(sql, n, &at);
+                if (at >= n) return -1;
+                char c = sql[at], c2 = (at + 1 < n) ? sql[at + 1] : 0;
+                if (c == '<' && c2 == '>') { wop = OP_NE; at += 2; }
+                else if (c == '<' && c2 == '=') { wop = OP_LE; at += 2; }
+                else if (c == '>' && c2 == '=') { wop = OP_GE; at += 2; }
+                else if (c == '<') { wop = OP_LT; at += 1; }
+                else if (c == '>') { wop = OP_GT; at += 1; }
+                else if (c == '=') { wop = OP_EQ; at += 1; if (at < n && sql[at] == '=') at++; }
+                else return -1;
+                if (parse_lit(sql, n, &at, &wlit)) return -1;
+            }
+        } else if (keyword(sql, n, at, "ORDER")) {
+            at += 5;
+            skip_ws(sql, n, &at);
+            if (!keyword(sql, n, at, "BY")) return -1;
+            at += 2;
+            if (have < 0) return -1;
+            if (read_ident(sql, n, &at, id, sizeof id)) return -1;
+            ocol = col_index(names, have, id);
+            if (ocol < 0) return -1;
+            skip_ws(sql, n, &at);
+            if (keyword(sql, n, at, "DESC")) { odesc = 1; at += 4; }
+            else if (keyword(sql, n, at, "ASC")) { odesc = 0; at += 3; }
+        } else if (keyword(sql, n, at, "LIMIT")) {
+            at += 5;
+            skip_ws(sql, n, &at);
+            if (at >= n || sql[at] < '0' || sql[at] > '9') return -1;
+            long v = 0;
+            while (at < n && sql[at] >= '0' && sql[at] <= '9') {
+                v = v * 10 + (sql[at] - '0');
+                if (v > 1000000) v = 1000000;
+                at++;
+            }
+            limit_n = v;
+            skip_ws(sql, n, &at);
+            if (keyword(sql, n, at, "OFFSET")) {
+                at += 6;
+                skip_ws(sql, n, &at);
+                if (at >= n || sql[at] < '0' || sql[at] > '9') return -1;
+                long o = 0;
+                while (at < n && sql[at] >= '0' && sql[at] <= '9') { o = o * 10 + (sql[at] - '0'); at++; }
+                offset_n = o;
+            }
+        } else if (keyword(sql, n, at, "OFFSET")) {
+            at += 6;
+            skip_ws(sql, n, &at);
+            if (at >= n || sql[at] < '0' || sql[at] > '9') return -1;
+            long o = 0;
+            while (at < n && sql[at] >= '0' && sql[at] <= '9') { o = o * 10 + (sql[at] - '0'); at++; }
+            offset_n = o;
+        } else {
+            return -1;
+        }
+        skip_ws(sql, n, &at);
+    }
+    return 0;
+}
+
 static int run_select(const char *sql, long n) {
     while (n > 0 && (sql[0] == ' ' || sql[0] == '\t')) { sql++; n--; }
     while (n > 0 && (sql[n - 1] == ' ' || sql[n - 1] == '\t' || sql[n - 1] == ';')) n--;
@@ -406,9 +777,6 @@ static int run_select(const char *sql, long n) {
         int ti = find_table(sql + t, te - t);
         if (ti < 0) return fail("no such table");
     }
-    long rest = te;
-    while (rest < n && (sql[rest] == ' ' || sql[rest] == '\t')) rest++;
-    if (rest < n) return fail("WHERE, ORDER BY, JOIN and aliases are unsupported");
     Table *tab = 0;
     if (q == '"' || q == '`' || q == '[') {
         long ns = t + 1, ne = te - 1;
@@ -454,13 +822,23 @@ static int run_select(const char *sql, long n) {
             s = e + 1;
         }
     }
+    wcol = -1; wop = 0; ocol = -1; odesc = 0;
+    limit_n = -1; offset_n = 0; nrows = 0;
+    if (parse_clauses(sql, n, te, names, have_names)) return fail("unsupported or malformed clause");
     Project pr;
-    pr.cols = cols; pr.ncols = ncols; pr.printed = 0;
+    pr.cols = cols; pr.ncols = ncols;
     rows_seen = 0;
-    int rc = walk_page(tab->root, 0, emit_row, &pr);
-    if (rc == -3) return fail("overflow page is unsupported");
+    int rc = walk_page(tab->root, 0, collect_row, &pr);
+    if (rc == -4) return fail("overflow chain cycle or too long");
+    if (rc == -3) return fail("table exceeds 65536 rows");
     if (rc == -2) return fail("malformed record in table");
     if (rc) return fail("corrupt table B-tree");
+    if (ocol >= 0 && nrows > 1) sort_rows(0, nrows - 1, odesc);
+    long start = offset_n > nrows ? nrows : offset_n;
+    long end = nrows;
+    if (limit_n >= 0 && start + limit_n < end) end = start + limit_n;
+    for (long i = start; i < end; i++)
+        if (rows[i].len > 0 && sy_write_all(1, rows[i].line, rows[i].len) < 0) return fail("cannot write output");
     return 0;
 }
 
