@@ -70,6 +70,13 @@ then callee and deduplicated; indirect calls are skipped.  `decompile` also
 tracks argument pointers: `lea reg, [arg+disp]` records `p_<arg>+disp`, and
 `mov` loads/stores through an argument or tracked-pointer base print
 `p_<arg>->f_<disp>`; other memory bases keep the raw fallback expression.
+Indexed accesses `[base + index*scale]` (scale 1/2/4/8) print `a<arg>[i]` or
+`p_a<arg>->arr[i]` with a trailing `/* uintN_t */` element-type comment; an
+unresolvable base or index keeps the raw expression.  When a `struct s_aN` is
+recovered, a `/* struct s_aN *p_aN; */` local comment is printed too.  `call`
+to a known symbol prints the callee's inferred parameter count (its `sigs`
+arity), filling an argument the caller did not set with `?`; unknown/indirect
+targets keep the caller-side heuristic.
 
 `sigs` infers each function's minimal SysV signature: the argument count is the
 highest argument register read before it is written, and the return type is
@@ -106,7 +113,10 @@ cases cover an `fs:[0x28]` segment/SIB-absolute instruction, a plain SIB-absolut
 load, a leading `endbr64`, a backward `jcc` loop, a call/ret block, and an
 indirect jump.  The alternate drivers `gcc_cx.com` and `clang_cx.com` (with
 `CX_ROOT` pointing at a cx checkout) build the same files and reach
-`CHECK_ZWORD passed=64 failed=0`.  Signature cases cover a leaf, a three-argument
+`CHECK_ZWORD passed=69 failed=0`.  Array cases cover a byte load, a scaled
+4-byte store, and a non-resolvable-index fallback; typed calls cover a
+two-argument callee and an indirect target; struct recovery also checks the
+typed local comment and the no-shared-layout path.  Signature cases cover a leaf, a three-argument
 function, and `void` vs `uint64_t`; struct recovery covers a layout aggregated
 from two callees and a no-shared-layout function.  Decompile cases cover a leaf arithmetic
 function, a stack local, a two-argument call with return, an unknown-byte
