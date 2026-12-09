@@ -234,8 +234,9 @@ static int walk_index(int64_t pno, int depth, row_fn fn, void *ctx) {
     int ncell = be16(b + hdr + 3);
     if (hdr + 8 + 2 * (int64_t)ncell > pgsz) return -1;
     if (type == 0x02) {
+        if (hdr + 12 + 2 * (int64_t)ncell > pgsz) return -1;
         for (int i = 0; i < ncell; i++) {
-            int64_t off = be16(b + hdr + 8 + 2 * i);
+            int64_t off = be16(b + hdr + 12 + 2 * i);
             if (off + 4 > pgsz) return -1;
             int64_t child = (int64_t)be32(b + off);
             unsigned long long plen = 0;
@@ -1626,6 +1627,261 @@ static int upd_page(int64_t pno) {
     return 0;
 }
 
+/* ---- index maintenance: rebuild affected indexes from the table ---- */
+typedef struct { int cls; int64_t i; double r; unsigned char *p; int64_t n; int64_t rowid; } XEnt;
+static XEnt xents[4096];
+static int nx;
+static unsigned char xbuf[262144];
+static long xlen;
+
+static int collect_key(void *ctx, const Val *v, int nc, int64_t rowid) {
+    int col = *(int *)ctx;
+    if (col >= nc || nx >= 4096) return -1;
+    XEnt *e = &xents[nx];
+    e->rowid = rowid;
+    e->cls = vclass(&v[col]);
+    e->i = 0; e->r = 0; e->p = 0; e->n = 0;
+    if (v[col].kind == 1) e->i = v[col].i;
+    else if (v[col].kind == 2) e->r = v[col].r;
+    else if (v[col].kind == 3 || v[col].kind == 4) {
+        e->p = (unsigned char *)mm_alloc((size_t)(v[col].n > 0 ? v[col].n : 1));
+        if (!e->p) return -1;
+        for (int64_t k = 0; k < v[col].n; k++) e->p[k] = v[col].p[k];
+        e->n = v[col].n;
+    }
+    nx++;
+    return 0;
+}
+
+static int xcmp(const XEnt *a, const XEnt *b) {
+    int c;
+    if (a->cls != b->cls) c = a->cls < b->cls ? -1 : 1;
+    else if (a->cls == 0) c = 0;
+    else if (a->cls == 1) {
+        if (a->r != 0 || b->r != 0) c = a->r < b->r ? -1 : (a->r > b->r ? 1 : 0);
+        else c = a->i < b->i ? -1 : (a->i > b->i ? 1 : 0);
+    } else c = bytes_cmp(a->p, a->n, b->p, b->n);
+    if (c == 0) c = a->rowid < b->rowid ? -1 : (a->rowid > b->rowid ? 1 : 0);
+    return c == 0 ? 0 : (c < 0 ? -1 : 1);
+}
+
+static void xsort(void) {
+    for (int i = 1; i < nx; i++) {
+        XEnt t = xents[i];
+        int j = i - 1;
+        while (j >= 0 && xcmp(&xents[j], &t) > 0) { xents[j + 1] = xents[j]; j--; }
+        xents[j + 1] = t;
+    }
+}
+
+/* Encode an index record: key value followed by the rowid. */
+static int encode_index_entry(const XEnt *e, unsigned char *out, long cap, long *outlen) {
+    IV kv;
+    kv.kind = e->cls == 0 ? 0 : (e->cls == 1 ? (e->r != 0 ? 2 : 1) : (e->cls == 2 ? 3 : 4));
+    kv.i = e->i; kv.r = e->r; kv.p = e->p; kv.n = e->n;
+    unsigned long long st[2];
+    int blen[2];
+    unsigned char bodies[2][8];
+    serial_of(&kv, &st[0], &blen[0], bodies[0]);
+    IV rv; rv.kind = 1; rv.i = e->rowid; rv.r = 0; rv.p = 0; rv.n = 0;
+    serial_of(&rv, &st[1], &blen[1], bodies[1]);
+    long ss = varint_len(st[0]) + varint_len(st[1]);
+    long hs = ss + 1;
+    for (;;) { long h2 = ss + varint_len((unsigned long long)hs); if (h2 == hs) break; hs = h2; }
+    long total = hs + blen[0] + blen[1];
+    if (total > cap) return -1;
+    long o = 0;
+    o += varint_put(out + o, (unsigned long long)hs);
+    o += varint_put(out + o, st[0]);
+    o += varint_put(out + o, st[1]);
+    if (kv.kind == 3 || kv.kind == 4) { for (int k = 0; k < blen[0]; k++) out[o++] = kv.p[k]; }
+    else { for (int k = 0; k < blen[0]; k++) out[o++] = bodies[0][k]; }
+    for (int k = 0; k < blen[1]; k++) out[o++] = bodies[1][k];
+    *outlen = o;
+    return 0;
+}
+
+/* Lay out index entries (already sorted) on a leaf page. */
+static int build_index_leaf(unsigned char *pg, int hdr, const long *off, const long *len, int n) {
+    int cs = pgsz;
+    for (int i = n - 1; i >= 0; i--) {
+        unsigned char hd[16];
+        int hl = varint_put(hd, (unsigned long long)len[i]);
+        int cell = hl + (int)len[i];
+        cs -= cell;
+        if (cs < hdr + 8 + 2 * n) return -1;
+        for (int k = 0; k < hl; k++) pg[cs + k] = hd[k];
+        for (long k = 0; k < len[i]; k++) pg[cs + hl + k] = xbuf[off[i] + k];
+    }
+    int at = cs;
+    for (int i = 0; i < n; i++) {
+        pg[hdr + 8 + 2 * i] = (unsigned char)(at >> 8);
+        pg[hdr + 9 + 2 * i] = (unsigned char)(at & 0xff);
+        unsigned char hd[16];
+        int hl = varint_put(hd, (unsigned long long)len[i]);
+        at += hl + (int)len[i];
+    }
+    for (int k = hdr; k < cs; k++) {
+        if (k < hdr + 8 + 2 * n) continue;
+        /* leave untouched content between header and content area */
+    }
+    pg[hdr] = 0x0a;
+    pg[hdr + 1] = 0; pg[hdr + 2] = 0;
+    pg[hdr + 3] = (unsigned char)(n >> 8); pg[hdr + 4] = (unsigned char)n;
+    pg[hdr + 5] = (unsigned char)(cs >> 8); pg[hdr + 6] = (unsigned char)(cs & 0xff);
+    pg[hdr + 7] = 0;
+    return 0;
+}
+
+/* Rebuild one single-column index from the current table rows.  Returns 0,
+ * -1 error, -2 unique violation, -3 skipped (overflow keys). */
+static int rebuild_index(Table *tab, Index *ix, int col, int unique) {
+    nx = 0;
+    if (walk_page(tab->root, 0, collect_key, &col)) return -1;
+    xsort();
+    if (unique) {
+        for (int i = 1; i < nx; i++) {
+            if (xents[i - 1].cls != xents[i].cls || xents[i].cls == 0) continue;
+            int eq;
+            if (xents[i].cls == 1) {
+                if (xents[i - 1].r != 0 || xents[i].r != 0)
+                    eq = xents[i - 1].r == xents[i].r;
+                else eq = xents[i - 1].i == xents[i].i;
+            } else eq = bytes_cmp(xents[i - 1].p, xents[i - 1].n, xents[i].p, xents[i].n) == 0;
+            if (eq) return -2;
+        }
+    }
+    long off[4096];
+    long len[4096];
+    xlen = 0;
+    long cap_local = pgsz - 35;
+    for (int i = 0; i < nx; i++) {
+        unsigned char tmp[2048];
+        long l = 0;
+        if (encode_index_entry(&xents[i], tmp, (long)sizeof tmp, &l)) return -1;
+        if (l > cap_local) return -3;
+        if (xlen + l > (long)sizeof xbuf) return -1;
+        for (long k = 0; k < l; k++) xbuf[xlen + k] = tmp[k];
+        off[i] = xlen;
+        len[i] = l;
+        xlen += l;
+    }
+    unsigned char *root = (unsigned char *)page_base(ix->root);
+    if (!root) return -1;
+    if (root[0] != 0x0a) return -3;
+    long need = 8 + 2L * nx;
+    for (int i = 0; i < nx; i++) need += varint_len((unsigned long long)len[i]) + len[i];
+    if (need <= pgsz) {
+        for (int k = 0; k < pgsz; k++) root[k] = 0;
+        return build_index_leaf(root, 0, off, len, nx);
+    }
+    int half = nx / 2;
+    if (half < 1) half = 1;
+    if (half >= nx) half = nx - 1;
+    int64_t L = alloc_one_page(), R = alloc_one_page();
+    if (L == 0 || R == 0) return -1;
+    root = (unsigned char *)page_base(ix->root);
+    unsigned char *lp = (unsigned char *)page_base(L);
+    unsigned char *rp = (unsigned char *)page_base(R);
+    for (int k = 0; k < pgsz; k++) { lp[k] = 0; rp[k] = 0; }
+    if (build_index_leaf(lp, 0, off, len, half)) return -1;
+    if (build_index_leaf(rp, 0, off + half + 1, len + half + 1, nx - half - 1)) return -1;
+    unsigned char *mid = xbuf + off[half];
+    long midlen = len[half];
+    for (int k = 0; k < pgsz; k++) root[k] = 0;
+    unsigned char c[16];
+    put4(c, (unsigned)L);
+    int hl = varint_put(c + 4, (unsigned long long)midlen);
+    int cell = 4 + hl + (int)midlen;
+    int cs = pgsz - cell;
+    for (int k = 0; k < 4 + hl; k++) root[cs + k] = c[k];
+    for (long k = 0; k < midlen; k++) root[cs + 4 + hl + k] = mid[k];
+    root[0] = 0x02;
+    root[1] = 0; root[2] = 0;
+    root[3] = 0; root[4] = 1;
+    root[5] = (unsigned char)(cs >> 8); root[6] = (unsigned char)(cs & 0xff);
+    root[7] = 0;
+    put4(root + 8, (unsigned)R);
+    root[12] = (unsigned char)(cs >> 8); root[13] = (unsigned char)(cs & 0xff);
+    return 0;
+}
+
+static int has_ci_word(const char *s, long n, const char *w) {
+    long wl = tx_len(w, 32);
+    for (long i = 0; i + wl <= n; i++) {
+        if (i > 0) { char c = s[i - 1]; if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') continue; }
+        if (!ci_same(s + i, wl, w, wl)) continue;
+        if (i + wl < n) { char c = s[i + wl]; if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') continue; }
+        return 1;
+    }
+    return 0;
+}
+
+/* Column indices declared UNIQUE or PRIMARY KEY in the CREATE TABLE text. */
+static int unique_cols(Table *tab, char names[][SQL_NAME_MAX], int have, int *out) {
+    if (!tab->has_sql) return 0;
+    const char *s = tab->sql;
+    long n = tx_len(s, 4096);
+    long at = -1;
+    for (long i = 0; i < n; i++) if (s[i] == '(') { at = i + 1; break; }
+    if (at < 0) return 0;
+    int depth = 1, cnt = 0;
+    long seg = at;
+    for (long i = at; i <= n; i++) {
+        char c = (i < n) ? s[i] : ')';
+        int b = 0;
+        if (c == '(') depth++;
+        else if (c == ')') { depth--; if (depth == 0) b = 1; else continue; }
+        else if (c == ',' && depth == 1) b = 1;
+        if (!b) continue;
+        long a = seg, z = i;
+        while (a < z && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n')) a++;
+        long e = a;
+        while (e < z && s[e] != ' ' && s[e] != '\t' && s[e] != '\n') e++;
+        int uniq = has_ci_word(s + a, z - a, "UNIQUE") ||
+                   (has_ci_word(s + a, z - a, "PRIMARY") && has_ci_word(s + a, z - a, "KEY"));
+        if (uniq && e > a) {
+            char cn[SQL_NAME_MAX];
+            copy_name(cn, s + a, e - a);
+            int ci = col_index(names, have, cn);
+            if (ci >= 0) { int dup = 0; for (int k = 0; k < cnt; k++) if (out[k] == ci) dup = 1;
+                           if (!dup) out[cnt++] = ci; }
+        }
+        seg = i + 1;
+        if (depth == 0) break;
+    }
+    return cnt;
+}
+
+static int rebuild_indexes(Table *tab) {
+    char names[COLS_MAX][SQL_NAME_MAX];
+    int have = tab->has_sql ? column_names(tab->sql, tx_len(tab->sql, 4096), names, COLS_MAX) : -1;
+    if (have < 0) return 0;
+    int ucols[COLS_MAX];
+    int nuc = unique_cols(tab, names, have, ucols);
+    int implicit_seen = 0;
+    for (int i = 0; i < nindexes; i++) {
+        if (!name_eq(indexes[i].tbl, tx_len(indexes[i].tbl, SQL_NAME_MAX), tab->name)) continue;
+        int col = -1, uniq = 0;
+        if (indexes[i].has_sql) {
+            char first[SQL_NAME_MAX];
+            if (index_first_col(&indexes[i], first)) continue;
+            col = col_index(names, have, first);
+            uniq = has_ci_word(indexes[i].sql, tx_len(indexes[i].sql, 4096), "UNIQUE");
+        } else {
+            if (implicit_seen >= nuc) continue;
+            col = ucols[implicit_seen++];
+            uniq = 1;
+        }
+        if (col < 0) continue;
+        int rc = rebuild_index(tab, &indexes[i], col, uniq);
+        if (rc == -2) return -2;
+        if (rc == -3) continue; /* overflow-key index left unchanged */
+        if (rc) return -1;
+    }
+    return 0;
+}
+
 static int run_update(const char *dbp, const char *sql, long n) {
     long at = 0;
     if (!keyword(sql, n, at, "UPDATE")) return fail("only UPDATE is supported");
@@ -1671,6 +1927,10 @@ static int run_update(const char *dbp, const char *sql, long n) {
     int rc = upd_page(tab->root);
     if (rc == -2) { sy_unlink(jp); return fail("update does not fit page"); }
     if (rc) { sy_unlink(jp); return fail("cannot update rows"); }
+    {
+        int irc = rebuild_indexes(tab);
+        if (irc) { sy_unlink(jp); return fail(irc == -2 ? "unique constraint" : "cannot rebuild indexes"); }
+    }
     put4(db + 28, (unsigned)npages);
     unsigned cc = be32u(db + 24) + 1;
     put4(db + 24, cc);
@@ -1888,6 +2148,10 @@ static int run_insert(const char *dbp, const char *sql, long n) {
         sy_unlink(jp);
         return fail("cannot insert row");
     }
+    {
+        int irc = rebuild_indexes(tab);
+        if (irc) { sy_unlink(jp); return fail(irc == -2 ? "unique constraint" : "cannot rebuild indexes"); }
+    }
     put4(db + 28, (unsigned)npages);
     unsigned cc = be32u(db + 24) + 1;
     put4(db + 24, cc);
@@ -2030,6 +2294,10 @@ static int run_delete(const char *dbp, const char *sql, long n) {
     if (write_journal_all(dbp)) return fail("cannot write rollback journal");
     int emp = 0;
     if (del_page(tab->root, 1, &emp)) { sy_unlink(jp); return fail("cannot delete rows"); }
+    {
+        int irc = rebuild_indexes(tab);
+        if (irc) { sy_unlink(jp); return fail(irc == -2 ? "unique constraint" : "cannot rebuild indexes"); }
+    }
     put4(db + 28, (unsigned)npages);
     unsigned cc = be32u(db + 24) + 1;
     put4(db + 24, cc);

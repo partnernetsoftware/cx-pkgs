@@ -15,7 +15,7 @@ sqlite3 FILE "UPDATE <table> SET col = <lit> [WHERE col OP literal | col IS [NOT
 A single trailing semicolon (plus surrounding whitespace) is accepted after every
 statement and dot command; statements without one are unchanged.
 
-Slice 9 supports:
+Slice 10 supports:
 
 - the 100-byte header: magic, page size (512..65536), read/write format
   version, reserved space, page count;
@@ -58,6 +58,15 @@ Slice 9 supports:
   larger-but-still-fitting is written in place; if the rebuilt leaf would not
   fit, the statement is refused with "update does not fit page" before touching
   the file;
+- index maintenance on writes: after INSERT, DELETE or UPDATE the affected
+  single-column indexes are rebuilt from the current table rows.  Entries are
+  sorted by SQLite key order (NULL < numeric < text < blob, rowid tie-break)
+  and written as key+rowid index records; an index leaf that overflows is split
+  into two leaves with a promoted separator under a new 0x02 root.  An implicit
+  UNIQUE / PRIMARY KEY index is rebuilt from its inferred column and a duplicate
+  non-NULL key refuses the whole statement with "unique constraint".  Indexes
+  whose keys would need overflow pages are left unchanged ("overflow-key index
+  not maintained");
 - freelist: page 1 header offsets 32/36 hold the first trunk page and the total
   freelist page count; trunk pages hold a next pointer, a leaf count and page
   numbers (capacity page size / 4 - 2).  INSERT allocates a freelist page before
@@ -99,6 +108,9 @@ Not supported in slice 3 (rejected by name or out of grammar):
 - joins, aliases, subqueries, GROUP BY, aggregates, expressions in the select
   list or WHERE (only `col OP literal` and `col IS [NOT] NULL`);
 - multiple WHERE terms (`AND`/`OR`), ORDER BY on more than one column;
+- maintaining an index once its root has split: later writes on that table skip
+  the now-interior index ("index rebuild requires leaf root"), so that index can
+  become stale while INSERT/SELECT on the table stay correct;
 - interior-page rebalancing (merging under-full pages), UPDATE that would need
   a page split or a different leaf, secure_delete/zeroing of deleted or updated
   payload bytes, and checkpointing or creating WAL frames (WAL replay is
@@ -140,7 +152,10 @@ trailing-semicolon acceptance for SELECT, INSERT, UPDATE, DELETE and `.tables`.
 Three-level cases build a tree with 80 leaf splits, check the full readback
 order, verify the root's rightmost child is another interior page, inspect the
 journal during a deepening insert, and mix a delete and an insert across
-levels.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
+levels.  Index cases cover an indexed INSERT, DELETE and UPDATE with lookup
+through the index, a refused UNIQUE duplicate, a table-scan readback, the
+journal during an indexed insert, and an explicit index driven to a leaf split
+whose early key is still found through the new 0x02 root.  `SQLITE3_KEEP_JOURNAL=1` leaves the journal after a commit
 so a check can observe it; with the variable unset the journal is removed. It runs on every native target without
 a host `sqlite3` binary; the last line is `CHECK_SQLITE3 passed=N failed=0`.
 The native matrix registration is `tools/ports.tsv` and
