@@ -47,8 +47,6 @@
 
 #define SY_KT_MAX 1024
 #define SY_KT_FREEZE_ROUNDS 64
-#define SY_KT_SWEEP_ROUNDS 16
-#define SY_KT_ROOT_WAIT 250       /* 2 ms steps: 500 ms for the root to go */
 
 typedef struct { int pid; long long start; } sy_kt_ent;
 
@@ -79,8 +77,7 @@ static int kt_path(char *b, int cap, int pid) {
     return 0;
 }
 
-/* /proc/PID/stat: parent, group, starttime and state; 0 when the pid is gone
-   or the record is not the expected shape. */
+/* 0: observed identity, 1: confirmed gone, -1: identity unavailable. */
 static int kt_stat(int pid, int *ppid, int *pgrp, long long *start, char *state) {
     char path[32], buf[1024];
     int fd, n, i, last = -1, f = 0;
@@ -88,27 +85,27 @@ static int kt_stat(int pid, int *ppid, int *pgrp, long long *start, char *state)
     if (pid <= 0) return -1;
     if (kt_path(path, sizeof path, pid) != 0) return -1;
     fd = sy_open_read(path);
-    if (fd < 0) return -1;
+    if (fd < 0) return fd == -ENOENT || fd == -ESRCH ? 1 : -1;
     n = (int)sy_read(fd, buf, sizeof buf - 1);
-    sy_close(fd);
-    if (n <= 0) return -1;
+    if (sy_close(fd)) return -1;
+    if (n <= 0) return n == -ENOENT || n == -ESRCH ? 1 : -1;
     buf[n] = 0;
     for (i = 0; i < n; i++) if (buf[i] == ')') last = i;   /* comm may hold ')' */
-    if (last < 0 || last + 2 >= n) return -1;
+    if (last < 0 || last + 3 >= n || buf[last + 1] != ' ' || buf[last + 3] != ' ') return -1;
     if (state) *state = buf[last + 2];
     i = last + 3;
     while (i < n && f < 19) {
-        long long v = 0;
-        int any = 0, neg = 0;
-        while (i < n && (buf[i] == ' ' || buf[i] == '\t')) i++;
-        if (i < n && buf[i] == '-') { neg = 1; i++; }   /* tpgid and friends are -1 */
-        while (i < n && buf[i] >= '0' && buf[i] <= '9') { v = v * 10 + (buf[i] - '0'); i++; any = 1; }
-        if (!any) break;
-        nums[f++] = neg ? -v : v;
+        while (i < n && buf[i] == ' ') i++;
+        int first = i;
+        while (i < n && buf[i] != ' ' && buf[i] != '\n') i++;
+        int64_t v;
+        if (i == n || tx_to_i64(buf + first, i - first, 10, &v)) return -1;
+        nums[f++] = v;
+        /* Preserve ownership evidence even if fields after pgrp are unreadable. */
+        if (f == 1 && ppid) *ppid = (int)v;
+        if (f == 2 && pgrp) *pgrp = (int)v;
     }
-    if (f < 19) return -1;
-    if (ppid) *ppid = (int)nums[0];                       /* field 4 */
-    if (pgrp) *pgrp = (int)nums[1];                       /* field 5 */
+    if (f < 19 || nums[18] <= 0) return -1;
     if (start) *start = nums[18];                         /* field 22 */
     return 0;
 }
@@ -125,125 +122,125 @@ static int kt_kept(const int *keep, int nkeep, int pid) {
     return 0;
 }
 
-/* Add every live pid whose parent is already held, or whose group is ROOT's own
-   group, to E and stop it. One pass; *ADDED is how many were new. */
-static void kt_pass(int *n, sy_kt_ent *e, int rg, int root, const int *keep, int nkeep, int *added) {
+/* Freeze newly seen descendants, or find adopted orphans after the kill. */
+static int kt_pass(int *n, sy_kt_ent *e, int rg, int root, long long adopted_since,
+                   const int *keep, int nkeep, long end) {
     sy_dir_t d;
-    *added = 0;
-    if (sy_dir_open(&d, "/proc") != 0) return;
-    while (sy_dir_next(&d) == 1) {
-        int pid, pp = 0, pg = 0;
+    int step, bad = 0, self = sy_pid();
+    if (sy_dir_open(&d, "/proc") != 0) return -1;
+    while ((step = sy_dir_next(&d)) == 1) {
+        long now = sy_now_ms();
+        if (now < 0 || now >= end) { bad = 1; break; }
         int64_t entry_pid = 0;
-        long long st = 0;
-        char stt = 0;
-        if (tx_to_i64(d.name, d.name_n, 10, &entry_pid) != 0 || entry_pid <= 1 || entry_pid > INT_MAX) continue;
-        pid = (int)entry_pid;
-        if (pid == sy_pid()) continue;
-        if (kt_held(e, *n, pid) || kt_kept(keep, nkeep, pid)) continue;
-        if (kt_stat(pid, &pp, &pg, &st, &stt) != 0) continue;
-        if (stt == 'Z' || stt == 'X') continue;
-        if (!kt_held(e, *n, pp) && !(rg == root && pg == rg)) continue;
-        if (*n >= SY_KT_MAX) break;
-        sy_signal(pid, sn_lnx_SIGSTOP);                      /* before the record: a stopped pid cannot fork */
-        e[*n].pid = pid; e[*n].start = st;
-        (*n)++;
-        (*added)++;
+        if (tx_to_i64(d.name, d.name_n, 10, &entry_pid) || entry_pid <= 1 || entry_pid > INT_MAX) continue;
+        int pid = (int)entry_pid, pp = 0, pg = 0;
+        long long start;
+        char state = 0;
+        if (pid == self || kt_held(e, *n, pid) || kt_kept(keep, nkeep, pid)) continue;
+        int observed = kt_stat(pid, &pp, &pg, &start, &state);
+        int known = kt_held(e, *n, pp) || (rg == root && pg == rg);
+        if (observed) {
+            if (observed < 0 && known && state != 'Z' && state != 'X') bad = 1;
+            continue;
+        }
+        if (state == 'Z' || state == 'X') continue;
+        if (!(adopted_since ? (pp == self && start >= adopted_since) : known)) continue;
+        if (*n == SY_KT_MAX) { bad = 1; break; }
+        sy_signal(pid, sn_lnx_SIGSTOP);
+        e[*n].pid = pid;
+        e[(*n)++].start = start;
     }
-    sy_dir_close(&d);
+    if (sy_dir_close(&d) || step < 0) bad = 1;
+    return bad ? -1 : 0;
 }
 
-/* Freeze ROOT and everything under it, then kill all of it. Returns the number
-   of pids still alive with the same starttime (0: clean), -EINVAL for a pid
-// ENOSYS: refusal contract documented in this comment
-   that is not a job root, or -ENOSYS where there is no /proc. REP gets
-   "pid(start) ..." for the survivors, at most CAP bytes. KEEP entries (the
-   caller's other live children) are never stopped, killed or swept. */
+static int kt_unconfirmed(char *rep, int cap) {
+    static const char reason[] = "unconfirmed /proc identity";
+    if (rep && cap > 0) tx_copy(rep, cap, reason, sizeof reason - 1);
+    return 1;
+}
+
+static int kt_confirm(const sy_kt_ent *e, int n, char *rep, int cap, int *uncertain) {
+    int residue = 0, used = 0;
+    if (rep && cap > 0) rep[0] = 0;
+    for (int i = 0; i < n; i++) {
+        long long start;
+        char state;
+        (void)sy_wait_status(e[i].pid, SY_WAIT_NOHANG, 0, 0, 0);
+        int observed = kt_stat(e[i].pid, 0, 0, &start, &state);
+        if (observed < 0) *uncertain = 1;
+        if (observed || start != e[i].start || state == 'Z' || state == 'X') continue;
+        residue++;
+        if (rep && cap - used > 40) {
+            if (used) rep[used++] = ' ';
+            used += kt_dec(rep + used, cap - used, e[i].pid);
+            rep[used++] = '(';
+            used += kt_dec(rep + used, cap - used, start);
+            rep[used++] = ')';
+            rep[used] = 0;
+        }
+    }
+    return residue;
+}
+
+/* 0 proves all observed identities gone; a positive result reports survivors
+   or unconfirmed cleanup. KEEP entries are never stopped, killed or swept.
+   Linux observation failures must not take the non-Linux group-kill fallback. */
 
 int rp_kill_tree(int root, int deadline_ms, const int *keep, int nkeep, char *rep, int cap) {
     sy_kt_ent e[SY_KT_MAX];
-    int n = 0, rg = 0, rp = 0, i, round, residue = 0, added, freeze_rounds, sweep_rounds;
-    long long rst = 0;
-    char rs = 0;
+    int n = 1, rg, uncertain = 0, residue, settled = 0;
+    long long rst;
     if (!tx_eqz(sy_os_name(), "linux")) return -ENOSYS; /* ENOSYS: refuse, cap=proc-tree unavailable */
     if (root <= 1) return -EINVAL;
     if (rep && cap > 0) rep[0] = 0;
     if (deadline_ms <= 0) deadline_ms = 2000;
-    if (kt_stat(root, &rp, &rg, &rst, &rs) != 0) return 0; /* already gone: nothing to prove */
-    freeze_rounds = deadline_ms / 4;
+    long now = sy_now_ms();
+    if (now < 0) return kt_unconfirmed(rep, cap);
+    long end = now + deadline_ms;
+    int observed = kt_stat(root, 0, &rg, &rst, 0);
+    if (observed < 0) return kt_unconfirmed(rep, cap);
+    if (observed) {
+        sy_dir_t d;
+        if (sy_dir_open(&d, "/proc") || sy_dir_close(&d)) return kt_unconfirmed(rep, cap);
+        return 0;
+    }
+    int freeze_rounds = deadline_ms / 4;
     if (freeze_rounds < 8) freeze_rounds = 8;
     if (freeze_rounds > SY_KT_FREEZE_ROUNDS) freeze_rounds = SY_KT_FREEZE_ROUNDS;
-    sweep_rounds = deadline_ms / 8;
-    if (sweep_rounds < 4) sweep_rounds = 4;
-    if (sweep_rounds > SY_KT_SWEEP_ROUNDS) sweep_rounds = SY_KT_SWEEP_ROUNDS;
     sy_signal(root, sn_lnx_SIGSTOP);
-    e[n].pid = root; e[n].start = rst; n++;
-    for (round = 0; round < freeze_rounds; round++) {
-        kt_pass(&n, e, rg, root, keep, nkeep, &added);
-        if (!added) break;
-        sy_sleep_ms(2);
+    e[0].pid = root;
+    e[0].start = rst;
+    for (int round = 0; round < freeze_rounds; round++) {
+        int before = n;
+        if (kt_pass(&n, e, rg, root, 0, keep, nkeep, end)) uncertain = 1;
+        if (n == before) break;
+        if (round + 1 == freeze_rounds) uncertain = 1;
+        now = sy_now_ms();
+        if (now < 0 || now >= end) { uncertain = 1; break; }
+        sy_sleep_ms(end - now > 2 ? 2 : (int)(end - now));
     }
-    for (i = 0; i < n; i++) sy_signal(e[i].pid, SIGKILL);
-    if (rg == root && rg > 1) sy_killpg(rg, SIGKILL);     /* the group, only when it is root's own */
-    round = 0;
-    while (round++ < SY_KT_ROOT_WAIT) {
-        if (sy_wait_status(root, SY_WAIT_NOHANG, 0, 0, 0) == root) break;
-        sy_sleep_ms(2);
-    }
-    /* Orphans stop being descendants when their parent dies: with the subreaper
-       set they are children of this process and carry a starttime not before
-       the root's. Freeze and kill them too, then look again. */
-    for (round = 0; round < sweep_rounds; round++) {
-        int pid = 0;
-        int hits = 0;
-        {
-            sy_dir_t d;
-            if (sy_dir_open(&d, "/proc") != 0) break;
-            while (sy_dir_next(&d) == 1) {
-                int pp = 0, pg = 0;
-                int64_t entry_pid = 0;
-                long long st = 0;
-                char stt = 0;
-                if (tx_to_i64(d.name, d.name_n, 10, &entry_pid) != 0 || entry_pid <= 1 || entry_pid > INT_MAX) continue;
-                pid = (int)entry_pid;
-                if (pid == sy_pid()) continue;
-                if (kt_held(e, n, pid) || kt_kept(keep, nkeep, pid)) continue;
-                if (kt_stat(pid, &pp, &pg, &st, &stt) != 0) continue;
-                if (stt == 'Z' || stt == 'X') continue;
-                if (pp != sy_pid() || st < rst) continue;
-                if (n >= SY_KT_MAX) break;
-                sy_signal(pid, sn_lnx_SIGSTOP);
-                e[n].pid = pid; e[n].start = st; n++;
-                hits++;
-            }
-            sy_dir_close(&d);
+    for (int i = 0; i < n; i++) sy_signal(e[i].pid, SIGKILL);
+    if (rg == root) sy_killpg(rg, SIGKILL);
+
+    /* An empty orphan scan does not mean already signalled descendants are
+       gone. Confirm those same identities without re-signalling reused PIDs. */
+    for (;;) {
+        int before = n;
+        if (kt_pass(&n, e, rg, root, rst, keep, nkeep, end)) uncertain = 1;
+        for (int i = before; i < n; i++) sy_signal(e[i].pid, SIGKILL);
+        residue = kt_confirm(e, n, rep, cap, &uncertain);
+        now = sy_now_ms();
+        if (now < 0 || now >= end) {
+            if (!residue) uncertain = 1;
+            break;
         }
-        if (hits) for (i = 0; i < n; i++) sy_signal(e[i].pid, SIGKILL);
-        if (!hits) break;
-        sy_sleep_ms(2);
+        int empty = !residue && before == n;
+        if (empty && (settled || uncertain)) break;
+        settled = empty;
+        sy_sleep_ms(end - now > 2 ? 2 : (int)(end - now));
     }
-    for (i = 0; i < n; i++) {
-        int pp = 0, pg = 0;
-        long long st = 0;
-        char stt = 0;
-        while (sy_wait_status(e[i].pid, SY_WAIT_NOHANG, 0, 0, 0) == e[i].pid) ;
-        if (kt_stat(e[i].pid, &pp, &pg, &st, &stt) != 0) continue;
-        if (st != e[i].start || stt == 'Z' || stt == 'X') continue;
-        residue++;
-        if (rep && cap > 0) {
-            int u = (int)tx_len(rep, cap), k;
-            if (cap - u > 40) {                           /* room for " -2147483648(-9223372036854775808)" */
-                if (u) rep[u++] = ' ';
-                k = kt_dec(rep + u, cap - u, e[i].pid);
-                u += k;
-                rep[u++] = '(';
-                k = kt_dec(rep + u, cap - u, e[i].start);
-                u += k;
-                rep[u++] = ')';
-                rep[u] = 0;
-            }
-        }
-    }
-    return residue;
+    return !residue && uncertain ? kt_unconfirmed(rep, cap) : residue;
 }
 
 int rp_subreaper(void) {
