@@ -1,0 +1,389 @@
+# UXE 对标工作队列
+
+基线 `cf0b021`。按本页顺序取首个依赖就绪的未完成单元。每行依次记录名称、验收门、依赖。每个能力先跑独立 .cx 金值、r160 对照和篡改反例，再重算清单与燃尽表。完成行用删除线标记，同行记验证结果和对应提交说明。两次同类失败且换角度仍无法推进时，标 BLOCKED 并贴具体失败、日志入口和解阻条件。未完成的依赖不妨碍推进其他行。
+
+## 合入候选阻塞
+
+- 合入候选复验 | 既有 393 项保留。Geometry JSON、渐进彩色、Color444 与渐进灰度 JPEG 已分别使用 C6 缓存基座及小消费者，GPU 四片并集查验原 43 场景及 1682 项。独立准备与功能分开执行，缺缓存走具名拒绝。另两项 PNG 和 BufferGeometryLoader 已单路通过，生产时限保持。尖端全量并行复验另记可复现的浏览器或编译问题。
+
+## A 栏燃尽
+
+- ~~ImageUtils 解码图像源接线 | G-struct 与 G-io 对照 HTMLImageElement、ImageBitmap 的 URI 与不透明像素转换 | 浏览器资源描述与 Canvas 路径。~~ 线性十项、URI 七项通过，两种篡改转红，旧结构 14 项及编码 10 项通过。
+- ~~ImageUtils 半透明预乘与读回 | G-io HTMLImageElement 与 ImageBitmap 半透明像素 | 解码图像源接线。~~ 十项通过，直接转换导致绿色通道由 56 变为 55。
+- ~~ImageUtils 缺 Canvas 时的 URL 分支 | G-io 现有 URI、编码及无来源 | 解码图像源接线。~~ 八项通过，禁用 Canvas 仍走编码的反例转红。
+- ~~ImageUtils 显示尺寸采样 | G-io 固有尺寸和显示尺寸不同时的缩放、预乘与边界 | 解码图像源接线。~~ Chrome r160 与独立金值 12 项通过，错取像素转红。
+- ~~ImageUtils 显示尺寸产品接线 | G-io 重采样输出进入 URI 编码及序列化 | 显示尺寸采样。~~ PNG URI 解码读回尺寸与像素，四项对照及篡改门。
+- ~~ShapeUtils 多孔输入边界校验 | G-struct 双孔、越界、相交和失败输出不变 | 已有多孔剖分。~~ 10 项通过，漏孔与外孔反例均转红。
+- ~~ShapeUtils 闭合重复点 | G-struct 尾点归一化与 r160 的面积、数量和紧凑索引对照 | 已有多孔剖分与边界校验。~~ 5 项通过，跳过归一化反例转红。
+- ~~ShapeUtils 双孔凹形对照 | G-struct U 形轮廓与双孔的面积、绕向及空洞 | 已有多孔剖分。~~ 4 项通过，漏掉右孔反例 12 对 18。
+- ShapeUtils 通用桥接和共线边界 BLOCKED | G-struct 多种凹形、共线边与多个内孔，对照 r160 面积、索引和空洞。原输入得到 16 个三角，先删共线输入点仍得 14，r160 为 12。日志为 /tmp/devsvc-flow-21619425583-98794/out/x.out 与 /tmp/devsvc-flow-21619474165-107825/out/x.out，复现为 /tmp/cdx2-shape-collinear-rings-struct.cx 与 /tmp/cdx2-shape-collinear-rings-r160.html | 解阻需要剖分阶段处理共线桥与退化边，保留紧凑索引合同。
+- ~~StereoCamera 持久单眼记录刷新 | G-struct 移动后更新矩阵，保留镜头值，拒绝未初始化记录和错眼刷新 | 已有双眼矩阵与眼记录。~~ 新建替代刷新使镜头读回 50，预期为 65。
+- ~~StereoCamera 持久双眼子对象 | G-struct 左右眼对象身份、层和释放 | 眼记录刷新。~~ r160 对照 25 项通过，复位镜头反例读回 50 对 65。
+- ~~StereoCamera 双眼渲染探针 | G-pixel 两眼真实像素 | 持久双眼子对象、M4 渲染器。~~ WebGL2 的 4096 像素与 r160 逐字节一致，错层反例差 24 像素，通用渲染器接线保留。
+- ~~UniformsGroup 统一缓冲布局 | G-struct r160 WebGL2 结构对照，包括 f32 值、矩阵列填充和混合宽度 | 组记录与 GPU 统一缓冲格式。~~ 9 项通过，矩阵列取错偏移反例转红。
+- ~~UniformsGroup 类型化组值复制 | G-struct 向量、矩阵、嵌套值和 std140 | 统一缓冲布局。~~ 17 项通过，强制复用源值转红。
+- UniformsGroup 自定义克隆与 GPU 绑定 | G-struct 复制自定义值，G-pixel 绑定、更新与读回 | 组值复制和 M4 GPU。
+- ~~PropertyMixer 布尔与字符串离散选择 | G-anim r160 权重平局、加法选择、按帧清零 | 数值混合器记录。~~ 7 项通过，阈值篡改转红。
+- ~~PropertyMixer 四元数混合 | G-anim r160 球面插值、加法组合、错误输入和帧复位 | Quaternion 和混合器记录。~~ 7 项通过，反转加法组合顺序后转红。
+- ~~PropertyMixer 构造与绑定接线 | G-anim 统一构造分派、写回及恢复原值 | 数值、选择与四元数混合器，PropertyBinding。~~ 26 例通过，省略恢复使值从 2 变 4 转红。AnimationMixer 多属性调度单列。
+- ~~ShapePath 与 Path 的样条追加 | G-struct 采样分辨率、端点衔接、克隆和容量 | 已有路径分段。~~ 7 项通过，采样坐标错位反例转红。
+- ~~ShapePath 全反向轮廓回退 | G-struct 全部反向时保留轮廓顺序并转为独立实体 | Path 采样。~~ 5 项通过，错取轮廓反例转红。
+- ~~ShapePath 多轮廓孔洞归属 | G-struct r160 多外环、错序、重叠歧义与绕向对照 | Path 采样与 Shape 孔数组。~~ 5 项通过，孔归属篡改转红。
+- ~~ShapePath 单路径退化边界与清单收口 | G-struct r160 空组、单条开放轮廓与窄容量行为，重跑本类所有门 | 已有样条与孔洞归属。~~ 空组替代单路径的反例转红，ShapePath 升为已有。
+- ~~AnimationUtils 子片段帧范围 | G-anim r160 对照重复帧、半开边界、空片段和数组避让 | 已有有序 Float32 时间视图。~~ 7 项通过，纳入结束帧反例转红。
+- ~~AnimationUtils f32 子片段装配 | G-anim 多轨道截取、统一时间原点、持续时间和输入不变 | 帧范围、AnimationClip 与 KeyframeTrack。~~ 9 项通过，按各轨道平移的反例转红。
+- ~~AnimationUtils 非数值子片段 | G-anim 布尔和字符串轨道保留离散插值与样本，克隆描述独立 | 非数值轨道和子片段装配。~~ 6 项通过，替换字符串反例转红。字符串字节沿用原轨道的借用合同。
+- ~~AnimationUtils 数值轨道加法差量 | G-anim 数值参考值、分量、溢出与原数据不变 | 样本布局。~~ 8 项通过，分量替换反例转红。
+- ~~AnimationUtils 四元数轨道加法差量 | G-anim r160 对照参考四元数归一化、乘法次序和非法跨度 | f32 四元数样本与 Quaternion。~~ 7 项通过，反转乘法顺序反例转红。
+- ~~AnimationUtils 数值数组转换和类型判定 | G-anim r160 普通数组、类型视图、DataView 排除、强复制与舍入 | 类型视图。~~ 11 项通过，错取分量反例转红。
+- ~~AnimationUtils 数值 JSON 展平 | G-anim 标量、数组、缺字段跳过和容量不足时原值不变 | JSON 字节解析。~~ 8 项通过，错取分量反例转红。
+- ~~AnimationUtils 加法参考轨道采样 | G-anim r160 对照插值、重复首帧、边界及工作区 | 已有差量与插值器。~~ 6 项通过，替换为离散插值的反例转红。
+- ~~AnimationUtils 普通轨道整片段加法 | G-anim 按类型与名称匹配、默认帧率、跳过非数值、提交原子性 | 参考轨道采样和差量。~~ 8 项通过，参考帧替换反例转红。
+- ~~JSON 字符串 UTF-8 解码 | G-io 转义、代理对、无效 UTF-8 与写入上限 | JSON 分词与 UTF-8 验证。~~ 9 项通过，代理对替换反例转红。
+- ~~AnimationUtils 布尔与字符串标量 JSON 展平 | G-anim r160 对照缺字段、布尔值、UTF-8 文本与容量拒绝 | JSON 字符串解码。~~ 8 项通过，取错字符串反例转红。
+- ~~AnimationUtils 非数值数组展平 | G-anim 布尔和字符串数组、扁平索引与容量保护 | 非数值标量解码。~~ 7 项通过，错取末尾字符串反例转红。
+- ~~GLTF 平移三次样本及插值内核 | G-anim 中间值、切线、四元数归一化，G-io GLTF 平移通道读回 | 轨道类型、密集访问器。~~ 内核 7 项、平移 5 项通过，两种切线篡改均转红。
+- ~~AnimationUtils GLTF 三次标量与向量差量 | G-anim 三次参考采样、仅修改中间值、切线原样保留 | GLTF 三次插值。~~ 7 项通过，切换到末端参考反例转红。
+- ~~AnimationUtils GLTF 三次四元数差量 | G-anim 四元数乘法次序、归一化与切线保留 | 已有 GLTF 三次插值。~~ 7 项通过，错轴反例转红。
+- ~~AnimationUtils 数学类型展平 | G-anim Vector2、Vector3、Quaternion、前缀保留及末项容量原子拒绝 | JSON 数值行。~~ 八项通过，错末项使 33 变 0 转红。
+- ~~AnimationUtils 64 位 BigInt 类型视图 | G-anim 有符号和无符号转换、克隆、类型判定与非法混用 | 数值数组。~~ 24 项通过，经 f64 舍入反例转红。
+- AnimationUtils 任意精度与混合数组 | G-anim 超 64 位 BigInt 和混合元素保留 | 64 位 BigInt 视图。
+- ~~AnimationUtils GLTF 整片段接线 | G-anim 同名同类型匹配、混合三次与普通轨道 | 三次轨道数值和四元数差量。~~ 混合片段 7 项、普通片段 8 项通过，各自的参考帧反例转红。每套仅编一次，浏览器逐项新建实例。
+- ~~Raycaster 构造与设置 | G-ray 默认方向、近远、层和阈值，set 保留设置 | 射线布局。~~ 10 项通过，交换近远字段反例转红。
+- ~~Raycaster 索引三角网格缓冲拾取 | G-ray 远端裁剪、层过滤、稳定距离排序、越界拒绝 | 静态三角面拾取。~~ 9 项通过，读回最远命中的反例转红。
+- Raycaster 场景遍历与排序 | G-ray 递归、层、近远、面索引、UV 和排序 | 对象树与静态三角面拾取。
+- ~~AnimationObjectGroup 路径订阅生命周期 | G-struct 订阅、停用、恢复、逐出和解除订阅 | 已有成员生命周期。~~ 48 项通过，停用误作逐出转红。重订阅时 r160 的旧路径索引与本地清除行为分别断言。
+- ~~AnimationObjectGroup 多对象绑定写回 | G-anim 活跃 TRS 写入、缓存跳过与无效句柄原子拒绝 | 路径订阅生命周期。~~ 23 项通过，误写缓存使数值由 2 变 7 转红。
+- ~~AnimationObjectGroup Mixer 单数值绑定 | G-anim 每帧属性及订阅生命周期 | 多对象属性写回。~~ 21 项通过，停播后写回篡改转红。
+- AnimationObjectGroup Mixer 多路径调度 | G-anim 多路径采样与生命周期 | Mixer 单数值绑定。
+- CubicInterpolant | G-anim cubicinterpolant-anim.cx：两端自然、零斜率、环绕三种设置与越界夹取；区间缓存和通用缓冲类型待补。补齐 constructor,intervalChanged_,interpolate_,getSettings_,copySampleValue_，运行独立金值及 r160 篡改门 | -
+- DiscreteInterpolant | G-anim discreteinterpolant-anim.cx：连续 f32 视图、重复时刻、倒向查询与区间夹取；非数值样本和缓存待补。补齐 constructor,interpolate_,getSettings_,copySampleValue_,intervalChanged_，运行独立金值及 r160 篡改门 | -
+- LinearInterpolant | G-anim linearinterpolant-anim.cx：连续 f32 多通道线性插值、重复时刻、倒向查询与端点；可复用区间缓存待补。补齐 constructor,interpolate_,getSettings_,copySampleValue_,intervalChanged_，运行独立金值及 r160 篡改门 | -
+- QuaternionLinearInterpolant | G-anim quaternionlinearinterpolant-anim.cx：单四元数 f32 轨道、最短弧、反号等价和端点；多组分与区间缓存待补。补齐 constructor,interpolate_,getSettings_,copySampleValue_,intervalChanged_，运行独立金值及 r160 篡改门 | -
+- LoadingManager | G-io loadingmanager-io.cx：批次开始、进度、错误与完成顺序；URL 变换和处理器注册待补。补齐 constructor,resolveURL,setURLModifier,addHandler,removeHandler,getHandler，运行独立金值及 r160 篡改门 | -
+- PropertyBinding | G-anim propertybinding-anim.cx：根对象平移、缩放、旋转和分量视图及脏标记；命名节点和材料路径待补。补齐 constructor,create,sanitizeNodeName,parseTrackName,findNode,unbind，运行独立金值及 r160 篡改门 | -
+- ~~InterleavedBuffer 行复制、更新范围与共享 JSON 元数据 | G-struct r160 异型复制、更新范围、原始缓冲字与共享身份 | 交错缓冲基础。~~ 编辑 20 项、元数据 15 项通过，错行与拆分共享分别转红。
+- ~~InterleavedBuffer Wasm 上传登记及确认 | G-struct 真实 WebGL2 初传、更新、失败重试和回调顺序 | 更新范围。~~ 22 项通过，丢第二次确认使回调次数由 2 变 1 转红。
+- ~~InterleavedBuffer 共享克隆 | G-struct 克隆身份、别名、类型和视图顺序 | 共享缓冲记录。~~ 19 项通过，拆开注册表转红。
+- ~~InterleavedBuffer GPU 副本上传生命周期 | G-struct 双 WebGL2 上下文成功后回调、失败重试和释放重建 | 共享克隆、上传确认。~~ r160 38 项通过，错用第二上下文的回调记数为 2 对 4。
+- InterleavedBuffer 产品共享渲染器回调和分数行数 | G-struct 实际产品上传与 r160 分数行数边界 | GPU 副本生命周期。
+- ~~LineCurve 与 Bezier 系弧长缓存 | G-struct 六类共用弧长表、缓存复用与刷新 | CurveControl 和 CurveArcCache。~~ 九项通过，漏刷新使长度从 8 变 4 转红。
+- ~~LineCurve | G-struct 类级构造、弧长缓存、采样、开闭标架与生命周期 | 生成的 CurveFamily 构造器。~~ 通过 r160 与独立金值对照，反向控制点和坏 JSON 转红。
+- ~~CubicBezierCurve | G-struct 类级构造、弧长缓存、采样、开闭标架和生命周期 | 生成的 CurveFamily 构造器。~~ 基础 6 项、生命周期 4 项和非轴向开闭标架 54 通道通过，标架变异转红。
+- ~~CubicBezierCurve3 | G-struct 类级构造、弧长缓存、采样、开闭标架和生命周期 | 生成的 CurveFamily 构造器。~~ 基础 6 项、生命周期 4 项和非轴向开闭标架 54 通道通过，标架变异转红。
+- ~~QuadraticBezierCurve | G-struct 类级构造、弧长缓存、采样、开闭标架和生命周期 | 生成的 CurveFamily 构造器。~~ 基础 6 项、生命周期 4 项和非轴向开闭标架 54 通道通过，标架变异转红。
+- ~~QuadraticBezierCurve3 | G-struct 类级构造、弧长缓存、采样、开闭标架和生命周期 | 生成的 CurveFamily 构造器。~~ 基础 6 项、生命周期 4 项和非轴向开闭标架 54 通道通过，标架变异转红。
+- AnimationMixer | G-anim animationmixer-anim.cx：多个动作调度同一根数值属性、失败帧回退与停止恢复原值；多属性、解绑和淡入淡出待补。补齐 constructor,clipAction,existingAction,setTime,getRoot,uncacheClip,uncacheRoot,uncacheAction,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,updateRange,addUpdateRange,clearUpdateRanges,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,toJSON，运行独立金值及 r160 篡改门 | -
+- Path | G-struct path-struct.cx、path-lifecycle-struct.cx 与 shapepath-spline-struct.cx；补齐 setFromPoints,arc,absarc,ellipse,absellipse,toJSON,fromJSON,add,getPoint,getLength,updateArcLengths,getCurveLengths,getSpacedPoints,getPointAt,getLengths,getUtoTmapping,getTangent,getTangentAt,computeFrenetFrames，运行独立金值及 r160 篡改门 | Curve 与路径分段。
+- AnimationAction | G-anim animationaction-anim.cx：单次、重复、往返与反向跨界；淡入淡出和调度待补。补齐 constructor,play,stop,reset,isRunning,isScheduled,startAt,setEffectiveWeight,getEffectiveWeight,fadeIn,fadeOut,crossFadeFrom,crossFadeTo,stopFading,setEffectiveTimeScale,getEffectiveTimeScale,setDuration,syncWith,halt,warp,stopWarping,getMixer,getClip,getRoot，运行独立金值及 r160 篡改门 | -
+- Shape | G-struct shape-struct.cx 与 path-lifecycle-struct.cx 独立金值和 r160 对照。外轮廓和孔轮廓独立克隆并分别采样。序列化待接。补齐 toJSON,fromJSON,setFromPoints,moveTo,lineTo,quadraticCurveTo,bezierCurveTo,splineThru,arc,absarc,ellipse,absellipse,add,closePath,getPoint,getLength,updateArcLengths,getCurveLengths,getSpacedPoints,getPoints,getPointAt,getLengths,getUtoTmapping,getTangent,getTangentAt,computeFrenetFrames，运行独立金值及 r160 篡改门 | -
+- Source | G-struct Source；对照版本、空源、URI、类型化图像、立方体数组和 UUID 元数据缓存。原始画布像素编码待 M9。补齐 constructor,needsUpdate,toJSON，运行独立金值及 r160 篡改门 | -
+- Loader | G-io loader-io.cx：普通路径和资源路径独立、凭据标记与超界拒绝；请求头和跨域策略待补。补齐 constructor,load,loadAsync,parse,setCrossOrigin,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- AnimationLoader | G-io 批量读取数值、向量、颜色和四元数轨道片段。布尔、字符串和通用加载配置待补。补齐 constructor,loadAsync,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- AudioLoader | G-io PCM8/16/24/32 与 IEEE float32 WAV，真时钟对照双声道，64 位浮点拒绝。其他容器和音频加载调度待补。补齐 constructor,parse,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- BufferGeometryLoader | G-io buffergeometryloader-io.cx：读回 BufferGeometry JSON 的位置和失败状态；其他属性类型与几何元数据待补。补齐 constructor,loadAsync,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- CompressedTextureLoader | G-io compressedtextureloader-io.cx：DXT1、DXT3 与 DXT5 单级块长度和发布；完整容器、mip 链及 GPU 上传待补。补齐 constructor,parse,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- CubeTextureLoader | G-io cubetextureloader-io.cx：按约定装六面、任一坏面导致全批不发布；其余图像格式待补。补齐 constructor,parse,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- DataTextureLoader | G-io datatextureloader-io.cx：解析方交付 RGBA8 后检查长度与线性采样；其他数据格式待补。补齐 constructor,parse,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- ImageLoader | G-io 文件响应到 Wasm PNG、基线及渐进 JPEG 的 RGBA 输出。JPEG 非 YCbCr 彩色模式、缓存及通用加载配置待补。补齐 constructor,parse,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- TextureLoader | G-io textureloader-io.cx：连续图像到 GPU 纹理描述、默认采样；上传调度与异步资源接线待补。补齐 constructor,parse,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- WebGL3DRenderTarget | G-pixel gpu-packet-struct.cx --targets 对照三维纹理第二层清屏回读。高级格式待补。补齐 constructor,setSize,clone,copy,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- WebGLArrayRenderTarget | G-pixel gpu-packet-struct.cx --targets 对照二维纹理数组第二层清屏回读。高级格式待补。补齐 constructor,setSize,clone,copy,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- WebGLMultipleRenderTargets | G-pixel gpu-packet-struct.cx --targets 对照第二颜色附件清屏回读。独立着色输出待补。补齐 constructor,setSize,copy,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- WebGLRenderTarget | G-pixel gpu-packet-struct.cx --targets 对照二维附件绘制和回读。高级格式待补。补齐 constructor,setSize,clone,copy,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- FileLoader | G-io fileloader-io.cx：字节读回、失败事件、失效代数和释放；uxe.ujs op4、8 用于 D1/D2/D3，网络缓存和额外响应类型待补。补齐 constructor,setResponseType,setMimeType,parse,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- ImageBitmapLoader | G-io imagebitmaploader-io.cx：RGBA 行翻转与预乘，Chrome 真时钟执行 r160 loadAsync 并对照 Canvas 像素；基座异步调度与缓存待补。补齐 constructor,load,loadAsync,parse,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- MaterialLoader | G-io materialloader-io.cx：读取基础与标准材质的颜色和标量参数；纹理绑定与其余材质待补。补齐 constructor,setTextures,createMaterialFromType,loadAsync,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- WebGLCubeRenderTarget | G-pixel gpu-packet-struct.cx --targets 对照立方体第六面清屏回读。转换与过滤待补。补齐 constructor,fromEquirectangularTexture,clear,setSize,clone,copy,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- BufferGeometry | G-struct buffergeometry-struct.cx、geometry-attributes-struct.cx、geometry-transform-struct.cx、geometry-lifecycle-struct.cx、geometry-json-struct.cx 与 geometry-json-load-struct.cx 独立金值及 r160 JSON。变换同步法线、切线和已有包围体。copy 与 clone 复制网格数据及稀疏步幅视图。JSON 连续属性、索引、组和包围球已在同一 Wasm 往返。geometry-buffer-adapter-struct.cx 核对生成器缓冲进入通用网格表示。参数化类、共享视图身份、任意元数据与变形属性待补。。补齐 applyQuaternion,lookAt,center,setFromPoints,computeTangents,normalizeNormals,toNonIndexed,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ObjectLoader | G-io objectloader-io.cx：读取 Scene 与单层 Group，核对世界位置及失败回收；递归、材质与资源引用待补。补齐 constructor,parseShapes,parseSkeletons,parseGeometries,parseMaterials,parseAnimations,parseImages,parseTextures,parseObject,bindSkeletons,loadAsync,setCrossOrigin,setWithCredentials,setPath,setResourcePath,setRequestHeader，运行独立金值及 r160 篡改门 | -
+- DataTexture | uxe.ujs op27、28，D3；G-pixel gpu-packet-struct.cx 对照 r160 线性 RGBA8 的 GPU 采样，其他数据格式待补。补齐 constructor,image,clone,copy,toJSON,needsUpdate,encoding,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- Skeleton | G-struct Skeleton；两骨逆绑定和 Float32 调色板对照 r160，拒绝失效骨句柄和重叠工作区。姿态恢复、纹理及释放待接。补齐 constructor,init,calculateInverses,pose,update,clone,computeBoneTexture,getBoneByName,dispose,fromJSON,toJSON，运行独立金值及 r160 篡改门 | -
+- Texture | uxe.ujs op27、28 与 D3；gpu-packet-struct.cx 对照 RGBA8 像素、过滤、环绕与 UV，并核 Wasm 固定表千次复用、更新及代数拒绝；WebGL 对象复用和完整参数待补。补齐 constructor,image,clone,copy,toJSON,needsUpdate,encoding,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- MeshToonMaterial | uxe.ujs op22、26；G-pixel gpu-packet-struct.cx 对照 WebGL2 r160 的显式 RGBA8 梯度，默认导数曲线与通用材质对象待补。补齐 constructor,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ArcCurve | G-struct arccurve-struct.cx 独立金值和 r160 对照。顺时针圆弧参数采样。补齐 constructor,copy,toJSON,fromJSON,getPointAt,getPoints,getSpacedPoints,getLength,getLengths,updateArcLengths,getUtoTmapping,getTangent,getTangentAt,computeFrenetFrames,clone，运行独立金值及 r160 篡改门 | -
+- CatmullRomCurve3 | G-struct catmullromcurve3-struct.cx 独立金值和 r160 对照。三种参数化、闭环端点。补齐 constructor,copy,toJSON,fromJSON,getPointAt,getPoints,getSpacedPoints,getLength,getLengths,updateArcLengths,getUtoTmapping,getTangent,getTangentAt,computeFrenetFrames,clone，运行独立金值及 r160 篡改门 | -
+- EllipseCurve | G-struct ellipsecurve-struct.cx 独立金值和 r160 对照。旋转椭圆参数采样。补齐 constructor,copy,toJSON,fromJSON,getPointAt,getPoints,getSpacedPoints,getLength,getLengths,updateArcLengths,getUtoTmapping,getTangent,getTangentAt,computeFrenetFrames,clone，运行独立金值及 r160 篡改门 | -
+- SplineCurve | G-struct splinecurve-struct.cx 独立金值和 r160 对照。二维控制点和端点。补齐 constructor,copy,toJSON,fromJSON,getPointAt,getPoints,getSpacedPoints,getLength,getLengths,updateArcLengths,getUtoTmapping,getTangent,getTangentAt,computeFrenetFrames,clone，运行独立金值及 r160 篡改门 | -
+- CurvePath | G-struct curvepath-struct.cx 独立金值和 r160 对照。按距离定位子曲线，支持 Path 的线段和贝塞尔段。补齐 constructor,add,closePath,updateArcLengths,getSpacedPoints,getPoints,copy,toJSON,fromJSON,getPointAt,getLengths,getUtoTmapping,getTangent,getTangentAt,computeFrenetFrames,clone，运行独立金值及 r160 篡改门 | -
+- LineBasicMaterial | G-pixel gpu-packet-struct.cx；纯色线段、折线和闭合折线，与 r160 对照，其他材质参数待验。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ~~LineCurve3 | G-struct 类级构造、弧长表、标架和对象生命周期 | 生成的 CurveControl 布局。~~ 独立金值及 r160 对照 40 项加生命周期 33 项，C6 消费者验证，端点身份和序列化等反例转红。
+- MeshBasicMaterial | G-pixel gpu-packet-struct.cx；纯色三角形、线性颜色到 sRGB，与 r160 对照，纹理和材质生命周期待补。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- MeshDepthMaterial | G-pixel gpu-packet-struct.cx；倾斜立方体的正交深度与 r160 对照，RGBA 打包、透明遮罩与透视待验。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- MeshDistanceMaterial | G-pixel gpu-packet-struct.cx；点光源距离打包 RGBA 并独立解码，透明遮罩及完整点光阴影管线待验。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- MeshLambertMaterial | G-pixel gpu-packet-struct.cx；平面单方向灯、线性漫反射，与 r160 对照，间接光和纹理待补。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- MeshMatcapMaterial | G-pixel gpu-packet-struct.cx；倾斜立方体的视空间默认灰阶与 r160 对照，自定义 Matcap 纹理和法线图待验。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- MeshNormalMaterial | G-pixel gpu-packet-struct.cx；立方体的法线编码与 r160 对照，法线贴图与双面尚未验证。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- MeshPhongMaterial | G-pixel gpu-packet-struct.cx；平面单方向灯、双方向灯球体与点灯立方体，参数化 GPU 材质、纹理和阴影待补。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- MeshStandardMaterial | G-pixel gpu-packet-struct.cx；非金属正视平面、双方向灯球体、点灯立方体和法线导数粗糙度，金属、贴图、环境光和参数化 GPU 材质待补。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- PointsMaterial | G-pixel gpu-packet-struct.cx；固定屏幕尺寸的纯色点与 r160 对照，大小衰减与贴图待验。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- RawShaderMaterial | G-pixel gpu-packet-struct.cx 的 RawShaderMaterial 三角形与立方体及篡改通道，提交源码错误拒绝，通用 uniform 与更多顶点属性待补。补齐 constructor,copy,toJSON,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ShaderMaterial | G-pixel gpu-packet-struct.cx；自定义顶点属性和片元通道组合，自动注入通用 uniform 与附加属性待补。补齐 constructor,copy,toJSON,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ShadowMaterial | G-pixel gpu-packet-struct.cx；方向光正投影矩形遮挡的透明阴影与 r160 BasicShadowMap 对照，通用阴影图与多光源待补。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- SpriteMaterial | G-pixel gpu-packet-struct.cx；正交纯色旋转面片与 r160 对照，贴图与透视缩放待验。补齐 constructor,copy,alphaTest,onBuild,onBeforeRender,onBeforeCompile,customProgramCacheKey,setValues,toJSON,clone,dispose,needsUpdate,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- InterleavedBufferAttribute | G-struct InterleavedBufferAttribute；interleavedbufferattribute-struct.cx 独立金值与 r160 JSON。复用 BufferAttribute 数值读写，持有共享缓冲引用和版本，克隆缓存与序列化待补。补齐 count,array,applyMatrix4,applyNormalMatrix,transformDirection,setX,setY,setZ,setW,getX,getY,getZ,getW,setXY,setXYZ,setXYZW,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Float16BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Float32BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Float64BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Int16BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Int32BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Int8BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Uint16BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Uint32BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Uint8BufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- Uint8ClampedBufferAttribute | G-struct bufferattribute-struct.cx 与 bufferattribute-transforms-struct.cx 独立金值和 r160 JSON。上传回调、更新区间与序列化待补。补齐 onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copy,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload,clone,toJSON，运行独立金值及 r160 篡改门 | -
+- InstancedBufferAttribute | G-struct InstancedBufferAttribute；instancedbufferattribute-struct.cx 独立金值与 r160 JSON。实例除数与缓冲克隆有门，继承的上传与序列化待补。补齐 copy,toJSON,onUploadCallback,needsUpdate,updateRange,setUsage,addUpdateRange,clearUpdateRanges,copyAt,copyArray,applyMatrix3,applyMatrix4,applyNormalMatrix,transformDirection,set,getComponent,setComponent,getX,setX,getY,setY,getZ,setZ,getW,setW,setXY,setXYZ,setXYZW,onUpload，运行独立金值及 r160 篡改门 | -
+- WebGLRenderer | G-pixel gpu-packet-struct.cx 对照三角形、立方体、状态、裁剪、清屏与五类目标读回。render-list-struct.cx 与 render-cull-struct.cx 独立对照排序和剔除。公共场景渲染入口及浏览器恢复重建待补。补齐 constructor,getContext,getContextAttributes,forceContextLoss,forceContextRestore,getPixelRatio,setPixelRatio,getSize,setSize,getDrawingBufferSize,setDrawingBufferSize,getCurrentViewport,getViewport,getScissor,getScissorTest,setScissorTest,setOpaqueSort,setTransparentSort,getClearColor,setClearColor,getClearAlpha,setClearAlpha,clearColor,clearDepth,clearStencil,dispose,renderBufferDirect,compile,compileAsync,setAnimationLoop,render,getActiveCubeFace,getActiveMipmapLevel,getRenderTarget,setRenderTargetTextures,setRenderTargetFramebuffer,copyFramebufferToTexture,copyTextureToTexture,copyTextureToTexture3D,initTexture,resetState,coordinateSystem,outputColorSpace,outputEncoding,useLegacyLights，运行独立金值及 r160 篡改门 | -
+- Camera | G-struct Camera；camera-struct.cx 对照方向、视图矩阵、克隆和布局。相机接收调用者提供的世界矩阵，Object3D 继承接口待接线。补齐 onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,toJSON,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- OrthographicCamera | G-struct orthographiccamera-struct.cx 对照缩放裁剪和两种投影深度。camera-lifecycle-struct.cx 对照独立镜头、视窗与矩阵复制。Object3D 序列化接线待补。补齐 toJSON,getWorldDirection,updateMatrixWorld,updateWorldMatrix,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- PerspectiveCamera | G-struct perspectivecamera-struct.cx 对照投影、反矩阵、胶片偏移、视窗裁剪和焦距。camera-lifecycle-struct.cx 对照独立镜头、视窗与投影矩阵克隆。Object3D 序列化接线待补。补齐 toJSON,getWorldDirection,updateMatrixWorld,updateWorldMatrix,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- KeyframeTrack | G-anim keyframetrack-anim.cx：名称字节与样本描述、默认与切换模式、无效模式保持状态；轨道编辑与序列化待补。补齐 constructor,toJSON,InterpolantFactoryMethodDiscrete,InterpolantFactoryMethodLinear,InterpolantFactoryMethodSmooth,shift,scale,trim,validate,optimize,clone，运行独立金值及 r160 篡改门 | -
+- BooleanKeyframeTrack | G-anim booleankeyframetrack-anim.cx：离散默认模式、模式拒绝、布尔值端点和坏值拒绝；轨道编辑待补。补齐 constructor,toJSON,InterpolantFactoryMethodDiscrete,InterpolantFactoryMethodLinear,InterpolantFactoryMethodSmooth,getInterpolation,getValueSize,shift,scale,trim,validate,optimize,clone，运行独立金值及 r160 篡改门 | -
+- QuaternionKeyframeTrack | G-anim quaternionkeyframetrack-anim.cx：单四元数最短弧和离散求值，平滑模式保持原值；轨道编辑与多组分待补。补齐 InterpolantFactoryMethodLinear,constructor,toJSON,InterpolantFactoryMethodDiscrete,InterpolantFactoryMethodSmooth,getInterpolation,getValueSize,shift,scale,trim,validate,optimize,clone，运行独立金值及 r160 篡改门 | -
+- StringKeyframeTrack | G-anim stringkeyframetrack-anim.cx：离散 UTF-8 字节视图、空文本与越界拒绝，轨道编辑待补。补齐 constructor,toJSON,InterpolantFactoryMethodDiscrete,InterpolantFactoryMethodLinear,InterpolantFactoryMethodSmooth,getInterpolation,getValueSize,shift,scale,trim,validate,optimize,clone，运行独立金值及 r160 篡改门 | -
+- CanvasTexture | G-pixel gpu-packet-struct.cx 对照一行 Canvas 像素和同值 RGBA8 纹理，宿主画布取字节与刷新合同待补。补齐 constructor,image,updateMatrix,clone,copy,toJSON,dispose,transformUv,needsUpdate,encoding,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ColorKeyframeTrack | G-anim colorkeyframetrack-anim.cx：线性 RGB 通道与离散读取，轨道编辑与序列化待补。补齐 constructor,toJSON,InterpolantFactoryMethodDiscrete,InterpolantFactoryMethodLinear,InterpolantFactoryMethodSmooth,setInterpolation,getInterpolation,getValueSize,shift,scale,trim,validate,optimize,clone，运行独立金值及 r160 篡改门 | -
+- NumberKeyframeTrack | G-anim numberkeyframetrack-anim.cx：标量的离散、线性、三次求值；继承的编辑与序列化方法待补。补齐 constructor,toJSON,InterpolantFactoryMethodDiscrete,InterpolantFactoryMethodLinear,InterpolantFactoryMethodSmooth,setInterpolation,getInterpolation,getValueSize,shift,scale,trim,validate,optimize,clone，运行独立金值及 r160 篡改门 | -
+- VectorKeyframeTrack | G-anim vectorkeyframetrack-anim.cx：多分量的离散、线性、三次求值；继承的编辑与序列化方法待补。补齐 constructor,toJSON,InterpolantFactoryMethodDiscrete,InterpolantFactoryMethodLinear,InterpolantFactoryMethodSmooth,setInterpolation,getInterpolation,getValueSize,shift,scale,trim,validate,optimize,clone，运行独立金值及 r160 篡改门 | -
+- CubeTexture | G-pixel gpu-packet-struct.cx 对照六面 RGBA8 采样，面内方向、跨面过滤与持久句柄待验。补齐 constructor,images,image,updateMatrix,clone,copy,toJSON,dispose,transformUv,needsUpdate,encoding,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- EdgesGeometry | G-struct edgesgeometry-struct.cx 独立金值和 r160 对照平面边界及阈值移除内部边。复制与序列化待补。补齐 copy,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- InstancedBufferGeometry | G-struct InstancedBufferGeometry；instancedbuffergeometry-struct.cx 独立金值与 r160 JSON。继承 BufferGeometry，实例数 Infinity 映射为 u32 最大值，克隆与序列化待补。补齐 copy,toJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- WireframeGeometry | G-struct wireframegeometry-struct.cx 独立金值和 r160 对照，覆盖位置去重、三角形遍历顺序与共享边。复制与序列化待补。补齐 copy,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- BoxGeometry | G-struct boxgeometry-struct.cx 独立金值和 r160 对照。覆盖六面顶点、法线、UV 与逐项索引，材质组、复制与序列化待补。补齐 copy,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ~~CapsuleGeometry | 公开参数 JSON、copy、clone、dispose 和 r160 对照 | 原几何生成器。~~ 3d95489，65 项，长度变异转红，零长度全网格对照。
+- CircleGeometry | G-struct circlegeometry-struct.cx 逐项核对顶点、法线、UV 与索引的独立金值和 r160 数据。构造器输出带容量的调用者缓冲，复制与序列化待补。补齐 copy,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ConeGeometry | G-struct conegeometry-struct.cx 独立金值和 r160 对照，覆盖锥顶、斜面法线及底盖。复制与序列化待补。补齐 fromJSON,copy,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- CylinderGeometry | G-struct cylindergeometry-struct.cx 独立金值和 r160 对照，覆盖筒面及端盖顶点、法线、UV 与索引。复制与序列化待补。补齐 copy,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ~~DodecahedronGeometry | 公开参数 JSON、copy、clone、dispose 和 r160 对照 | 原几何生成器。~~ 13975d6，四类共用原生对象和 JSON，组合 164 项，半径变异转红。
+- ExtrudeGeometry | G-struct extrudegeometry-struct.cx 独立金值和 r160 对照。无倒角的盖板、阶梯侧壁与 UV，倒角、孔洞和曲线挤出待补。补齐 copy,toJSON,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ~~IcosahedronGeometry | 公开参数 JSON、copy、clone、dispose 和 r160 对照 | 原几何生成器。~~ 13975d6，四类共用原生对象和 JSON，组合 164 项，半径变异转红。
+- LatheGeometry | G-struct lathegeometry-struct.cx 独立金值和 r160 对照，覆盖旋转截面与两端法线。复制与序列化待补。补齐 copy,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ~~OctahedronGeometry | 公开参数 JSON、copy、clone、dispose 和 r160 对照 | 原几何生成器。~~ 13975d6，四类共用原生对象和 JSON，组合 164 项，半径变异转红。
+- PlaneGeometry | G-struct planegeometry-struct.cx 逐项核对顶点、法线、UV 与索引的独立金值和 r160 数据。构造器输出带容量的调用者缓冲，复制与序列化待补。补齐 copy,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- PolyhedronGeometry | G-struct polyhedrongeometry-struct.cx 独立金值和 r160 对照非索引顶点、平面法线与球面 UV。细分的更广输入、复制与序列化待补。补齐 copy,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,toJSON,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ~~RingGeometry | 公共参数 JSON、copy、clone、dispose 及 r160 对照 | 原几何生成器。~~ 888b2ad，68 项通过，内半径篡改转红；高于下限的小数段数具名拒绝。
+- ShapeGeometry | G-struct shapegeometry-struct.cx 独立金值和 r160 对照。单轮廓的绕向、平面 UV 和索引，带孔、多轮廓与序列化待补。补齐 copy,toJSON,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- ~~SphereGeometry | 公共参数 JSON、copy、clone、dispose 及 r160 对照 | 原几何生成器。~~ 1ecf71f，69 项通过，半径篡改转红。
+- ~~TetrahedronGeometry | 公开参数 JSON、copy、clone、dispose 和 r160 对照 | 原几何生成器。~~ 13975d6，四类共用原生对象和 JSON，组合 164 项，半径变异转红。
+- ~~TorusGeometry | 公共参数 JSON、copy、clone、dispose 及 r160 对照 | 原几何生成器。~~ 2686515，59 项通过，管径篡改转红。
+- ~~TorusKnotGeometry | 公开参数 JSON、copy、clone、dispose 和 r160 对照 | 原几何生成器。~~ bbb5577，65 项，管半径变异转红，支持非整数 p/q。
+- TubeGeometry | G-struct tubegeometry-struct.cx 独立金值和 r160 对照。使用预采样标架生成，Curve 标架计算与序列化待接。补齐 copy,toJSON,fromJSON,getIndex,setIndex,getAttribute,setAttribute,deleteAttribute,hasAttribute,addGroup,clearGroups,setDrawRange,applyMatrix4,applyQuaternion,rotateX,rotateY,rotateZ,translate,scale,lookAt,center,setFromPoints,computeBoundingBox,computeBoundingSphere,computeTangents,computeVertexNormals,normalizeNormals,toNonIndexed,clone,dispose,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | -
+- AnimationClip | G-anim animationclip-anim.cx：显式时长、轨道最大末帧和混合标签；轨道编辑与序列化待补。补齐 constructor,parse,toJSON,CreateFromMorphTargetSequence,findByName,CreateClipsFromMorphTargetSequences,parseAnimation,trim,validate,optimize,clone，运行独立金值及 r160 篡改门 | M9
+- Object3D | G-struct object3d-struct.cx 对照固定树各节点的世界矩阵、可见性、遍历顺序与世界空间分量。object3d-lifecycle-struct.cx 核对跨 arena 深克隆、浅克隆、子树顺序与容量拒绝。事件接线、更多属性与序列化待补。补齐 constructor,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,raycast,toJSON,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M10
+- Scene | G-struct scene-struct.cx 与 object3d-lifecycle-struct.cx 独立金值及 r160 JSON。克隆复用对象树合同，场景资源保留句柄。资源深克隆与序列化待补。补齐 constructor,toJSON,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverseVisible,traverseAncestors,updateMatrix,updateWorldMatrix,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M10
+- Sprite | G-struct Sprite 从对象树导出视空间面片，核验中心锚点、旋转和透视衰减；G-pixel gpu-packet-struct.cx 有既有正交面片。复制和拾取待接。补齐 raycast,copy,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- ArrayCamera | G-struct arraycamera-struct.cx 与 camera-lifecycle-struct.cx 独立金值及 r160 JSON。克隆复制透视镜头和矩阵，保持新数组为空。分视口渲染待接。补齐 copy,setFocalLength,getFocalLength,getEffectiveFOV,getFilmWidth,getFilmHeight,setViewOffset,clearViewOffset,updateProjectionMatrix,toJSON,getWorldDirection,updateMatrixWorld,updateWorldMatrix,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- Bone | G-struct Bone；标记与两关节父子变换和旋转对照 r160，继承的对象生命周期沿用 Object3D。补齐 constructor,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,copy,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- DirectionalLight | uxe.ujs op26、29、30，D3 桥影；gpu-packet-struct.cx 双方向灯球体及换灯反例，GPU 光对象与通用阴影图待接。补齐 constructor,dispose,toJSON,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- AmbientLight | G-pixel gpu-packet-struct.cx --ambient；单环境光 RGB 与强度对 Lambert 的贡献，光对象和多灯累加待接。补齐 constructor,dispose,copy,toJSON,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- CubeCamera | G-struct cubecamera-struct.cx 独立金值和 r160 对照。六面方向与坐标系统切换，立方体渲染目标更新待 M4。补齐 constructor,update,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,copy,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- HemisphereLight | G-pixel gpu-packet-struct.cx --hemisphere；倾斜方向的天空与地面色插值通过，光对象和多灯累加待接。补齐 constructor,copy,dispose,toJSON,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- Points | G-struct Points；对象树上的索引与非索引范围、世界点位和越界对照 r160。尺寸衰减、复制与拾取待接。补齐 constructor,copy,raycast,updateMorphTargets,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- LightProbe | G-pixel gpu-packet-struct.cx --light-probe；复用球谐基，两阶系数与 r160 对照，探针烘焙与场景句柄待接。补齐 constructor,copy,fromJSON,toJSON,dispose,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- Line | G-pixel 已验折线拓扑，G-struct Line 对照 Float32 累计长度及索引拒绝，着色入口和拾取待接。补齐 constructor,copy,computeLineDistances,raycast,updateMorphTargets,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- LineLoop | G-struct LineLoop 从 r160 实际 LINE_LOOP 提交范围计算首尾端点，既有 G-pixel 验闭合边。对象渲染和拾取待接。补齐 constructor,copy,computeLineDistances,raycast,updateMorphTargets,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- LineSegments | G-pixel 已验独立段，G-struct LineSegments 对照分段累计长度不跨越断点，场景绘制和拾取待接。补齐 constructor,computeLineDistances,copy,raycast,updateMorphTargets,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- Mesh | G-struct Mesh；共享几何与材质、父子变换、相对及绝对形变、复制权重独立。多材质分组、渲染列表与 raycast 待接。补齐 constructor,copy,updateMorphTargets,getVertexPosition,raycast,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- PointLight | G-pixel gpu-packet-struct.cx；立方体同机位单点光和平方反比衰减，换灯反例，光对象和点光阴影图待接。补齐 constructor,power,dispose,copy,toJSON,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- RectAreaLight | G-pixel gpu-packet-struct.cx --area；矩形逐片元漫反射与 r160 LTC 漫反射对照，完整镜面查表及参数化光源待补。补齐 constructor,power,copy,toJSON,dispose,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- SpotLight | G-pixel gpu-packet-struct.cx --spot；半影余弦插值与 r160 对照，距离衰减、光对象与阴影待接。补齐 constructor,power,dispose,copy,toJSON,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- LOD | G-struct LOD；阈值排序、往返迟滞、视图缩放和子节点可见性与 r160 对照。复制、序列化、拾取及渲染自动更新待接。补齐 constructor,copy,addLevel,getCurrentLevel,getObjectForDistance,raycast,update,toJSON,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- Audio | uxe.ujs op5、6，ux-link.cx projection-audio，D1。补齐 constructor,getOutput,setNodeSource,setMediaElementSource,setMediaStreamSource,connect,disconnect,getFilters,setFilters,setDetune,getDetune,getFilter,setFilter,setPlaybackRate,getPlaybackRate,onEnded,getLoop,setLoop,setLoopStart,setLoopEnd,getVolume,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,raycast,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,copy,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- InstancedMesh | G-struct InstancedMesh；三个实例的 Float32 矩阵、颜色、缩减可见数和包围盒与 r160 对照，球包围、渲染与拾取待接。补齐 constructor,computeBoundingBox,computeBoundingSphere,copy,getColorAt,getMatrixAt,raycast,setColorAt,setMatrixAt,updateMorphTargets,dispose,getVertexPosition,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- SkinnedMesh | G-struct SkinnedMesh；两骨加权和非单位绑定缩放对照 r160，拒绝越界骨索引。绑定位姿更新、渲染和拾取待接。补齐 constructor,computeBoundingBox,computeBoundingSphere,copy,raycast,getVertexPosition,bind,pose,normalizeSkinWeights,updateMatrixWorld,applyBoneTransform,boneTransform,updateMorphTargets,onBeforeShadow,onAfterShadow,onBeforeRender,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- BatchedMesh | G-struct BatchedMesh；r160 几何 ID 递增、顶点与索引预留、容量拒绝、删除和可见性。属性复制、压缩及绘制待接。补齐 maxGeometryCount,constructor,setCustomSort,computeBoundingBox,computeBoundingSphere,addGeometry,setGeometryAt,deleteGeometry,getBoundingBoxAt,getBoundingSphereAt,setMatrixAt,getMatrixAt,setVisibleAt,getVisibleAt,raycast,copy,dispose,onBeforeRender,onBeforeShadow,updateMorphTargets,getVertexPosition,onAfterShadow,onAfterRender,applyMatrix4,applyQuaternion,setRotationFromAxisAngle,setRotationFromEuler,setRotationFromMatrix,setRotationFromQuaternion,rotateOnAxis,rotateOnWorldAxis,rotateX,rotateY,rotateZ,translateOnAxis,translateX,translateY,translateZ,localToWorld,worldToLocal,lookAt,add,remove,removeFromParent,clear,attach,getObjectById,getObjectByName,getObjectByProperty,getObjectsByProperty,getWorldPosition,getWorldQuaternion,getWorldScale,getWorldDirection,traverse,traverseVisible,traverseAncestors,updateMatrix,updateMatrixWorld,updateWorldMatrix,toJSON,clone,addEventListener,hasEventListener,removeEventListener,dispatchEvent，运行独立金值及 r160 篡改门 | M2,M10
+- ~~DefaultLoadingManager 基座默认实例 | G-io Loader、FileLoader 共用计数，显式管理器及第二基座隔离 | 默认槽。~~ 21 例通过，读取另一基座使数值由 2 变 1 转红。
+
+## B 栏现有部分项
+
+- ~~CustomToneMapping GLSL 逐片元与 HDR~~ | G-pixel 任意非线性 RGB、曝光、Alpha 和真实浮点源；RGBA8 28 项和 HDR 38 项通过，替换曝光和夹紧 HDR 分别转红 | GPU 原生目标采样。
+- CustomToneMapping 标准渲染器与半浮点目标接线 | G-pixel 材质枚举驱动、HDR 目标分配及曝光 | 已验 GLSL 与 HDR 探针。
+- DisplayP3ColorSpace | G-math colormanagement-math.cx 通过色域和传递函数，gpu-packet-struct.cx --p3-readback 可复现参考画布读回差异。补齐 -，运行独立金值及 r160 篡改门 | -
+- BasicShadowMap | G-pixel gpu-packet-struct.cx --shadow-map；固定正交投影的 GPU 深度目标、读回与最近点采样，通用投影和深度格式待补。补齐 -，运行独立金值及 r160 篡改门 | M4
+- PCFShadowMap | G-pixel gpu-packet-struct.cx --shadow-pcf；半径两像素的 17 点边缘与 r160 对照，可配置半径、投影和点光图待补。补齐 -，运行独立金值及 r160 篡改门 | M4
+- PCFSoftShadowMap | G-pixel gpu-packet-struct.cx --shadow-pcf-soft；九点加权核的对齐边缘与 r160 对照，分数相位与通用投影待验。补齐 -，运行独立金值及 r160 篡改门 | M4
+- VSMShadowMap | G-pixel gpu-packet-struct.cx --shadow-vsm；正交深度两阶矩及边缘与 r160 三样点参考对照，通用可分离缓冲和投影待补。补齐 -，运行独立金值及 r160 篡改门 | M4
+
+## M9 加载器
+
+已有主题与 A 栏同名行共享验收，收口范围按下列子任务各自提交。
+
+- ~~Loader 家族异步接线第一步 | G-io 两个并行请求经共享入口收件，解码 WAV 和材质 JSON，对照 r160 | FileLoader 请求代数。~~ 浏览器 25 项及共享配置 52 项，篡改透明度读回转红。
+- ~~Loader 异步 PNG | G-io 真异步 PNG 像素与失败保持 | 共享异步接线与 C6。~~ 独立基座构造 4210 毫秒，小探针编译 51 毫秒，27 项通过，改写像素退出 1 并验证缺缓存具名拒绝。
+- Loader 其余异步样本 | G-io JPEG、纹理、场景、动画和几何读回 | 共享异步接线。由独立 C6 基座分别准备编解码器，保留小消费者的六秒界。
+
+- ~~JPEG 4:4:4 彩色基线解码 | G-io 三分量、末端截断、错采样、失败保持输出 | JPEG 灰度与 IDCT。~~ 9 项通过，红蓝读回替换反例转红。
+- ~~JPEG 4:2:0 与 4:2:2 彩色基线解码 | G-io 跨块色度采样与坏表拒绝 | JPEG 4:4:4 与 IDCT。~~ 10 项通过，跳过色度插值读回的反例由 171 变为 185，4:4:4 的 9 项仍通过。
+- ~~JPEG 基线重启间隔 | G-io 灰度和彩色的预测器重置、错序号转红 | 彩色基线解码。~~ 灰度 10 项、色度采样 13 项、4:4:4 九项通过，错序号替换反例转红。
+- ~~ImageLoader 基线 JPEG 读取 | G-io 文件响应、宽度与步长、坏图保持描述与像素、过期响应拒绝 | 基线 JPEG 与 FileLoader。~~ 13 项通过，步长替换反例转红。
+- ~~JPEG 渐进频带首传与 DC 细化 | G-io 预测器、频带范围、EOBRUN 及浏览器像素 | JPEG 熵解码。~~ 9 项通过，忽略细化位的反例由 193 变为 192。
+- ~~JPEG 渐进 AC 细化 | G-io 新系数、符号、ZRL、EOBRUN 与浏览器像素 | 渐进频带首传。~~ 16 项通过，AC 细化反例由 161 变为 150，DC 反例仍红。
+- ~~JPEG 灰度渐进解码 | G-io 多次扫描、逐次逼近、重启与坏序号 | 渐进扫描频带与重启间隔。~~ 11 项通过，翻转 AC 细化位反例转红。
+- ~~JPEG 彩色渐进解码 | G-io 交错 DC、分量 AC 扫描、色度采样与坏序号 | 灰度渐进、彩色基线与重启间隔。~~ 11 项通过，跨块坐标替换反例由 129 变为 128。
+- ~~ImageLoader 渐进 JPEG 分派 | G-io 灰度和彩色渐进文件响应，失败保持输出 | 渐进 JPEG 解码。~~ 灰度 13 项、彩色 14 项通过，两个步长篡改反例转红。
+- ~~JPEG 彩色基线编码 | G-io 尺寸、边缘块、色差、质量参数和失败保持输出 | JPEG 彩色与 DCT。~~ 12 项通过，替换源像素反例转红。
+- ~~ImageUtils JPEG 与 PNG 数据 URI 分派 | G-io Canvas 大图分支、两类 URI 浏览器解码及容量拒绝 | JPEG 编码与 ImageUtils PNG。~~ 10 项通过，2049 改为 2048 的反例转红，Chrome 直接解码 Wasm 生成的 URI。
+- ~~PNG 调色板与索引透明度 | G-io 四种位深、过滤行、半透明、越界与坏块顺序 | PNG 解码和扫描行。~~ 12 项通过，半透明替换反例由 127 变为 0。
+- ~~PNG Adam7 隔行 | G-io 七遍位置、过滤复位、空遍、RGB/RGBA 与调色板 | PNG 解码和调色板。~~ 16 项通过，行位置替换反例由 15 变为 30。
+- ~~PNG 灰度、透明色键与 16 位 | G-io 灰度及灰度 alpha、精度、非索引 tRNS 与坏文件 | PNG 解码和扫描行。~~ 15 项通过，比较但截掉低字节的反例由不透明变为透明，ImageLoader 七项通过。
+- ~~AudioLoader WAV 多格式解码 | G-io PCM8/16/24/32、IEEE float32、双声道、非有限值与越界 | FileLoader、LoadingManager。~~ 14 项通过，换声道反例转红，旧 PCM16 七项通过。浏览器拒绝 IEEE float64，保持同样拒绝。
+- ~~AudioLoader 异步加载调度 | G-io 并发、过期响应、出错与回收 | FileLoader、LoadingManager 与 WAV 解码。~~ 15 项通过，漏报解码错误反例转红，FileLoader 七项与 LoadingManager 八项通过。
+- ~~AnimationLoader 多片段与数值轨道 | G-io r160 JSON 的数值、向量、颜色、四元数、帧率、插值与失败保留 | M8 轨道和片段。~~ 14 项通过，替换关键帧时间反例转红，旧七项通过。
+- ~~AnimationLoader 布尔与字符串轨道 | G-io 离散模式、未转义与转义文本、所有权及失败保留 | 数值片段装配和 M8 离散轨道。~~ 14 项通过，读取错位的字符串字节由 10 变为 65，反例转红；数值片段 14 项及 UTF-8 九项通过。
+- ~~BufferGeometryLoader 通用 JSON 和交错共享缓冲 | G-io 索引、组、类型化、交错视图、同底层字节及错误 | BufferGeometry、BufferAttribute。~~ 交错与 JSON 各十项通过，独立加载十一项通过，偏移篡改转红。
+- ~~BufferGeometryLoader 变形属性与相对目标 | G-io morphAttributes 多目标、相对标记、越界和失败保留 | 通用几何 JSON、变形属性记录。~~ 九项通过，错分量由 9 变为 8，交错旧门十项通过。名称和实例元数据留在清单部分项。
+- BLOCKED BufferGeometry JSON 综合门复验 | G-struct 保留现有十项读回、拒绝与往返 | 通用几何 JSON。最后一次绿见 `/tmp/devsvc-flow-21639295782-3081993/out/x.out`，后续原版与提取公共调用的版本均遇六秒编译超时，证据 `/tmp/devsvc-flow-21641404134-3393208/out/x.out` 与 `/tmp/devsvc-flow-21641490635-3402938/out/x.out`。原门与时限保持。
+- ~~MaterialLoader 基础与标准材质纹理表 | G-io 四类贴图 UUID、共享纹理和坏类型 | M5 材质和纹理。~~ 11 项通过，透明贴图错绑反例转红，原八项通过。
+- ~~MaterialLoader 材质类型分派 | G-io 17 个构造类型、未知类型拒绝 | 基础材质解析。~~ 18 项通过，Toon 类型误读为数值参数反例转红，旧材质与纹理门通过。
+- ~~MaterialLoader 通用管线状态 | G-io 深度、侧面、颜色写入、alpha 阈值与失败保留 | 材质类型分派。~~ 十项通过，深度函数误读为侧面转红。
+- MaterialLoader 专属参数和贴图 | G-io 类型专属渲染状态、均匀量与其余贴图 | 材质类型分派与纹理表。
+- ~~ObjectLoader 嵌套 Scene 与 Group | G-io 多层树、同级顺序、世界变换及失败清空草稿 | Scene、Object3D。~~ 10 项通过，子节点世界 X 从 7 篡改为 8 转红，旧六项通过。
+- ~~ObjectLoader 序列化矩阵 | G-io r160 toJSON、矩阵分解、固定局部矩阵与世界值 | 嵌套树与 Matrix4。~~ 八项通过，拿局部矩阵替换世界矩阵反例从 13 变为 4。
+- ~~ObjectLoader 场景与几何材质 UUID 链接 | G-io 嵌套 Mesh、共享资源、错误和草稿回退 | 嵌套树与已备资源表。~~ 10 项通过，材质误绑由 19 变为 11 转红，矩阵、树与原加载门通过。
+- ObjectLoader 两阶段整景 | G-io 读取内层资源定义、图像、纹理及多材质并统一发布 | 场景 UUID 链接、BufferGeometryLoader、MaterialLoader、图像加载。
+- ~~GLTFLoader 稀疏访问器 | G-io 零底阵列、交错底阵列、顺序、边界和失败保留 | GLB 密集访问器。~~ 14 项通过，补丁索引篡改转红，旧访问器和三角形各八项通过。现阶段对照本地 r160 Attribute。
+- ~~GLTFLoader 网格属性访问 | G-io 稀疏 UV、密集位置、归一化自定义属性及真实 r160 插件 | GLB 密集访问器、稀疏访问器。~~ 11 项和实际插件 18 项通过，替换 UV 分量反例转红。
+- ~~GLTFLoader 三角图元拓扑 | G-io 三角形列表、带和扇的绕序、隐式索引与原子失败 | GLB 图元。~~ 十项通过，奇数三角形首末下标交换反例转红。
+- ~~GLTFLoader 访问器接入三角拓扑 | G-io 读取类型化索引、隐式索引、拒绝重叠及原子失败 | 三角图元拓扑。~~ 八项通过，忽略索引表的反例转红。
+- ~~GLTFLoader 图元稀疏索引 | G-io 稀疏索引值、隐式模式和坏输入保留 | GLB 稀疏访问器。~~ 真实 r160 加载器与独立金值七项通过，末索引篡改转红。
+- ~~GLTFLoader 三角图元共享视图 | G-io 统一顶点数、类型化属性、拓扑和失败保留 | 访问器拓扑。~~ 七项通过，交换带状索引转红。
+- GLTFLoader 图元整体装配 | G-io 从实际 JSON 枚举语义、组合索引和各属性并发布渲染资源 | 三角图元共享视图、稀疏索引。
+- ~~GLTFLoader 采样器及 r160 插件对照入口 | G-io 过滤、环绕、默认值及异常枚举 | 纹理资源与 GLB 容器。~~ 采样器十一项通过，错绑环绕反例转红。Chromium 真实 r160 插件采样器和稀疏访问器对照十二项通过。
+- ~~GLTFLoader 纹理 URI | G-io 相对路径、绝对路径、数据 URI、UTF-8 与资源 ABI | 图像加载与 LoaderUtils。~~ 11 项通过，错读 URL 字节 112 对 97 转红，LoaderUtils 五项与 UTF-8 九项通过。
+- ~~GLTFLoader GPU 纹理源 | G-io 图像行距、采样器与失败保留 | 图像资源和 GPU 纹理。~~ 九项通过，交换像素通道转红。
+- GLTFLoader 材质与纹理 | G-io UV、颜色空间、内嵌与外部资源到 GPU 纹理 | GLTF 网格、图像加载、采样器、URI 与材质。
+- BLOCKED GLTFLoader 内嵌 JPEG | G-io JPEG 字节、颜色、损坏视图及失败保留 | 图像解码与采样器。共享解码重构及复用现有解码器两种写法均在编译段从六秒界限退出，日志 `/tmp/devsvc-flow-21640281622-3224886/out/x.out` 与 `/tmp/devsvc-flow-21640649511-3296065/out/x.out`。草稿在 `/tmp/cdx2-gltf-jpeg-blocked`，保留断言和时限。
+- ~~GLTFLoader 动画通道 | G-io 平移、缩放、旋转、变形权重、插值标记与坏时序 | 密集访问器与 M8。~~ 路径 13 项、平移七项、三次平移五项通过，错读变形权重转红。
+- ~~GLTFLoader 骨骼句柄与反绑矩阵 | G-io 场景关节重排、反绑默认值和骨骼调色板 | GLTF 蒙皮记录与 M7 骨骼。~~ 九项通过，错取调色板从 3 变为 2 转红，原骨骼六项、GLTF 蒙皮八项通过。
+- GLTFLoader 蒙皮与动画绑定 | G-io 真实图元及关节树、属性绑定与动画终值 | GLTF 网格、动画通道与骨骼句柄。
+- ~~GLTFLoader 场景根节点 | G-io 默认场景、根次序、空场景与越界保留 | GLB JSON。~~ 真实 r160 加载器与独立金值八项通过，换成场景零转红。
+- ~~GLTFLoader 局部变换 | G-io 节点 TRS、列主序矩阵、默认值与坏输入保留 | GLB JSON。~~ 真实 r160 加载器与独立金值十项通过，误取矩阵轴转红。
+- ~~GLTFLoader 节点父关系 | G-io 多层父关系、循环、多父、坏索引和原子发布 | 场景根节点。~~ 九项通过，错误父节点转红。
+- ~~GLTFLoader 局部 Matrix4 接线 | G-io TRS 合成与原矩阵复制 | 局部变换与 M1 Matrix4。~~ 八项通过，交换矩阵行列取值转红。
+- ~~GLTFLoader 有序 Object3D 节点关系 | G-io 多层节点、作者顺序及原子失败 | 场景根节点与父关系。~~ 真实加载器七项通过，乱序转红。
+- ~~GLTFLoader 对象树世界变换 | G-io 局部 TRS 和显式矩阵接到 Object3D，读回三级世界变换 | 有序节点关系与局部 Matrix4。~~ 七项通过，漏掉父变换转红。
+- GLTFLoader 整景提交与失败回收 | G-io 完整模型、失败注入与资源代数 | 场景节点、GLTF 网格、纹理、蒙皮与动画。
+
+## M10 拾取与控制
+
+- ~~Mesh 面索引与 UV | G-ray 索引和非索引三角面、双面、世界矩阵及 UV | 静态三角面拾取。~~ 九项通过，错取坐标 0.25 对 0.375 转红，旧索引缓冲门九项通过。
+- ~~Mesh 场景拾取 | G-ray 递归、层、近远与合并排序 | 场景快照、静态三角面与 UV 拾取。~~ 11 项通过，跳过隐藏父节点的子对象转红。
+- ~~InstancedMesh 拾取 | G-ray 实例 ID、合成矩阵、排序及失败保持 | Mesh 拾取、M7。~~ 十项通过，读错实例 ID 反例转红，既有网格缓冲九项通过。
+- ~~BatchedMesh 拾取 | G-ray 批次 ID、可见性、几何范围及合成矩阵 | Mesh 拾取、M7。~~ 十项通过，批次面编号从 1 篡改为 0 转红，批次结构及实例拾取各十项通过。
+- ~~Points 拾取 | G-ray 局部阈值、等距稳定排序、索引、活动范围与层 | 相机射线和 M7 Points。~~ 13 项通过，阈值篡改后命中从 3 降到 1，网格缓冲旧门九项通过。
+- ~~Line、LineSegments、LineLoop 拾取 | G-ray 距离、绘制范围、断点与阈值 | 相机射线与 M7 线族。~~ 11 项通过，阈值篡改从两个命中变为零。LineLoop 的闭合边只用于绘制，r160 拾取沿用 Line 开边。Points 回归 13 项通过。
+- ~~Sprite 拾取 | G-ray 面向相机、旋转和 UV | 相机射线和 M7 Sprite。~~ 11 项通过，停用旋转后 V 由 0.375 变为 0.625，旧结构八项通过。
+- ~~LOD 拾取目标 | G-ray 射线原点、世界位置与阈值切换 | M7 LOD。~~ 扩展结构门 13 项通过，迟滞及拾取目标两个反例各自转红。
+- ~~LOD 直接场景分派记录 | G-ray 目标选择、调用层、隐藏节点与别名拒绝 | Mesh 场景拾取及 LOD 拾取目标。~~ 八项通过，拿子层替代 LOD 层转红。
+- ~~LOD 与递归 Mesh 拾取合并 | G-ray 两种命中稳定合并、层、远级别与容量 | LOD 直接分派记录及通用场景拾取。~~ 21 项通过，移除直接分派转红。
+- ~~Mesh 与 Points 混合拾取 | G-ray 合并实际命中、稳定同距、面点索引和原生记录 | Mesh 与 Points。~~ r160 与独立金值 18 项通过，交换块顺序转红。
+- ~~Sprite 接入混合拾取 | G-ray 统一记录保留 UV、层和稳定同距顺序 | Mesh 与 Points。~~ r160 13 项通过，Sprite 次序交换转红。
+- BLOCKED LineSegments 异构命中 | G-ray 十四项、排序及段索引 | Mesh 和 Points。现有六秒编译时限内，正向与篡改重试均未到 Wasm 比较，见 `/tmp/devsvc-flow-21659385652-1950702`。暂留三份未提交草稿。
+- LOD 嵌套及异类分派 | G-ray 直接选择嵌套 LOD、实例、点线和蒙皮 | 递归 Mesh 合并及各类拾取。
+- ~~SkinnedMesh 拾取 | G-ray 骨骼变形后命中和面索引 | Mesh 拾取与 M7 蒙皮。~~ 八项通过，跳过骨骼位移从命中变为未命中，旧蒙皮与两种绑定各五项通过。
+- ~~OrbitControls 透视旋转与滚轮 | G-ray r160 插件事件、阻尼、缩放及指针归属 | 输入 ABI、相机。~~ 11 项通过，反向拖动从 -10 变为 10 转红。
+- ~~OrbitControls 透视与正交平移 | G-ray 屏幕和地平模式、视口比例及阻尼 | 透视旋转与滚轮。~~ 九项通过，误把屏幕模式当作地平模式时 Y 由 4 变为 0。
+- ~~OrbitControls 正交缩放 | G-ray 居中滚轮、投影矩阵及缩放边界 | 旋转与滚轮。~~ 七项通过，透视半径误作正交缩放转红。
+- ~~OrbitControls 双指捏合 | G-ray 比例、连续样本及范围限制 | 透视缩放。~~ 八项通过，反转捏合从半径 5 变为 20 转红。
+- ~~OrbitControls 与 MapControls 透视触控路由 | G-ray 单双指、取消与指针归属 | 平移、旋转及捏合。~~ 十项通过，忽略触控移动转红。
+- ~~OrbitControls 与 MapControls 受信输入桥 | G-ray 真时钟 CDP 拖动、平移、捏合和滚轮 | 透视触控路由与输入 ABI。~~ 四场景通过，翻转滚轮转红。
+- OrbitControls 与 MapControls 正式页面接线 | G-ray 部署入口、光标缩放及更多设备组合 | 已通过的受信输入桥。
+- ~~PointerLockControls 事件与相对运动 | G-ray r160 事件、俯仰限制、相对位移及锁定退出 | 输入 ABI。~~ 12 项通过，反向鼠标事件使朝向 X 变号，反例转红。
+- ~~PointerLockControls 真实浏览器锁定探针 | CDP 受信点击、锁定释放以及释放后忽略移动 | 事件与相对运动。~~ Chrome 实测通过，翻转原生锁确认转红。
+- PointerLockControls 正式宿主桥 | CDP 无权限拒绝、锁失效及部署入口 | 真实浏览器锁定探针。
+- ~~TransformControls 世界轴平移与旋转 | G-ray 分量、吸附与四元数 | r160 插件。~~ 各十项及两个篡改通过。
+- ~~TransformControls 局部轴及父姿态 | G-ray 父旋转、单位主轴、局部吸附与四元数 | 世界轴切片。~~ 局部平移和旋转各十项通过，错走世界轴和取消吸附分别转红。
+- TransformControls 完整接线 | G-ray 选轴、缩放、非均匀父缩放和结束事件 | 局部轴切片、Mesh 拾取与输入 ABI。
+- ~~MOUSE 与 TOUCH 常量 | G-struct r160 全部十个枚举值及两项篡改，G-ray 实际输入路由 | 本地 r160 导出和生成器。~~ CDP 拖动、滚轮、双指通过，两组交换转红。
+
+## M11 后处理、辅助与音频
+
+- ~~EffectComposer 开启的 Pass 顺序与双目标计划 | G-struct 实际 r160 调度、交换及最后一步输出 | M4 RenderTarget。~~ 12 项通过，交换读写反例转红。
+- ~~EffectComposer 插入和移除 Pass | G-struct 顺序、负下标、计划失效与容量 | Pass 调度。~~ 九项通过，错取最后一个 Pass 转红。
+- ~~EffectComposer GPU 双目标生命周期 | G-pixel 创建、读写交换、回到外部目标、分配回滚与释放 | 调度计划、M4 RenderTarget。~~ 34 项通过，互换角色转红。
+- EffectComposer 调整目标与遮罩 | G-pixel 尺寸调整、旁路、遮罩及上下文恢复 | 双目标生命周期。
+- ~~RenderPass 读目标清屏 | G-pixel EffectComposer 计划、WebGL2 实际清屏、双目标读回 | EffectComposer、M4。~~ 16 项通过，篡改目标交换绿蓝像素使四项红。
+- ~~RenderPass 平面场景绘制 | G-pixel 读目标清屏、场景和错误绑定回滚 | 读目标清屏、共享 GPU 批次。~~ 24 项通过，背景色篡改转红。
+- ~~RenderPass 清深度顺序 | G-pixel 双目标深度、绑定次序和容量回滚 | RenderPass。~~ 24 项通过，交换绑定与清除顺序转红。
+- RenderPass 覆盖与复杂材质 | G-pixel 覆盖材质、深度和清屏状态恢复 | 平面场景绘制、共享渲染。
+- ~~UnrealBloomPass 亮部提取 | G-pixel 半尺寸采样、阈值和羽化 | 线性 RGBA8 内核。~~ 真实 r160 中间目标 17 项通过，降低阈值转红。
+- ~~UnrealBloomPass 原生横纵模糊 | G-pixel 半径 3 与 5、交换轴、原生目标 | Composer 路由与亮部提取。~~ 25 项通过，RGBA8 全帧与 r160 一致，换轴转红。
+- ~~UnrealBloomPass 五级 CPU 合成 | G-pixel 五级双线性、半径、色调与强度 | 横纵模糊。~~ 36 项通过，四组 256 字节与 r160 一致，错半径转红。
+- ~~UnrealBloomPass 硬件加回读目标 | G-pixel 实际双目标、加性因子、透明和容量回滚 | 五级 Bloom 合成及 GPU 目标。~~ 32 项通过，误用 ONE 令读目标 8 像素转红。
+- ~~UnrealBloomPass 原生屏幕合成探针 | G-pixel 先复制读目标再叠低分辨率 Bloom，恢复 GPU 状态 | 原生目标采样与 Bloom 加法。~~ 49 项通过，交换次序令 6 像素转红。连用四个实验宿主桥共 664 行，发布桥整合待做。
+- UnrealBloomPass 模糊与合成 | G-pixel 多级模糊、混合及目标重用 | 亮部提取、RenderPass 与 EffectComposer。
+- ~~OutlinePass 边缘与遮挡颜色 | G-pixel 真 r160 中间纹理、深度掩模与颜色对照 | RGBA8 内核。~~ 17 项通过，遮挡边错用可见色转红。
+- OutlinePass 场景掩模与合成 | G-pixel 选择、遮挡、模糊、叠加及抹除 | 边缘内核、RenderPass、对象拾取。
+- ~~调色与 FXAA 的 RGBA8 内核 | G-pixel 通道曲线、锯齿阶跃与采样方向 | 线性 RGBA8。~~ 真实 r160 ShaderPass 18 项通过，移除调色与 FXAA 分别转红。
+- ~~FXAA 与调色目标接线 | G-pixel WebGL2 目标到目标再到屏幕 | RGBA8 内核和 EffectComposer。~~ 18 项通过，复制代替 FXAA 时两个边缘样点转红。
+- ~~原生 GPU 目标复制 | G-pixel RGBA8 目标间直采样、状态恢复、拒绝及基座提供 GLSL | GPU 命令与调色目标。~~ 与 r160 33 项一致，错误源转红。
+- ~~FXAA 原生着色器 | G-pixel GPU 目标直采样、r160 与 CPU 全帧同值 | 原生 GPU 目标采样。~~ 61 项通过，五组 700 字节一致，Copy 篡改使 19 字节不同。
+- ~~调色原生着色器 | G-pixel RGBA8 目标和屏幕、默认与自定义配置 | 原生 GPU 目标采样。~~ 33 项通过，与 r160 逐字节一致，误用默认配置转红。
+- ~~原生 Composer 调色与呈现路由 | G-pixel ID 查找、中间目标与最终呈现、失败保留角色 | 原生调色和目标采样。~~ 21 项通过，交换路由令四处中间像素转红。前序 GPU 写入保留。
+- 调色 Pass 完整接线 | G-pixel 色域、曝光与目标格式 | M5 色彩输出、RGBA8 内核及 EffectComposer。
+- ArrowHelper 子对象与绘制 | G-struct 颜色、复制和释放，G-pixel 箭头同机位 | 方向与长度已通过 arrowhelper-struct.cx，依赖场景图及线与网格。
+- ~~Axes、Grid、Box3 正交 GPU 线 | G-pixel 交错、平面与索引三种输入 | 共享场景投影。~~ 1024 像素与 r160 完全一致，轴色篡改三处转红。
+- AxesHelper 对象树及资源回收 | 场景更新与释放后拒绝 | 已通过的正交 GPU 线。
+- ~~BoxHelper 世界包围盒与正交 GPU 线 | G-pixel 物体移动、12 边和释放后拒绝 | 世界盒线和共享 GPU 线。~~ 1024 像素与 r160 一致，漏更新使 98 像素转红。
+- Box3Helper 场景接线 | G-struct 世界变换与父对象，G-pixel 外接框线 | 中心、半尺寸和单位线框已通过 box3helper-struct.cx。
+- ~~CameraHelper 正交 GPU 视锥 | G-pixel 五类颜色、相机物体变换与释放 | 逆投影视锥及共享 GPU 线。~~ r160 1024 像素一致，错世界平移使 117 像素转红。
+- DirectionalLightHelper 渲染接线 | G-pixel 光框随目标更新 | G-struct 方向及颜色 14 项与篡改已通过。
+- GridHelper 渲染与资源回收 | G-pixel 分格随对象树变换，G-struct 验证释放后不能提交 | 分格及主轴颜色由 gridhelper-struct.cx 验证通过，依赖场景渲染列表。
+- HemisphereLightHelper 渲染接线 | G-pixel 两色和方向变化 | G-struct 天地分区 19 项与篡改已通过。
+- PlaneHelper 父节点与渲染 | G-pixel 线、面和世界矩阵 | G-struct 默认上方向与平面 15 项及篡改已通过。
+- PointLightHelper 渲染接线 | G-pixel 球线随灯位置与颜色变化 | G-struct 球框和颜色 12 项及篡改已通过。
+- PolarGridHelper 渲染接线 | G-pixel 圆环和辐条随对象变换 | G-struct 圆环与辐条 16 项及篡改已通过。
+- SkeletonHelper 骨树与 GPU | G-pixel 骨树采集、位置与着色 | G-struct 骨边 17 项与篡改已通过。
+- SpotLightHelper 渲染接线 | G-pixel 射程、目标和锥角 | G-struct 锥角与目标 16 项及篡改已通过。
+- ~~Helper 固定几何生成 | G-struct 31 行事实表生成、--check 与篡改拒绝 | Plane、DirectionalLight、SpotLight。~~ 生成文件匹配，错件拒绝。
+- ~~AudioContext 版本化主机桥 | G-io 采样率、实例、关闭和旧句柄 | host PCM ABI。~~ Chrome 与 r160 27 项通过，陈旧句柄篡改转红。
+- ~~AudioListener 世界位姿 | G-io Chrome AudioParam 的世界位置、朝向及上向 | AudioContext、场景图。~~ 十项通过，误读朝向轴转红。
+- ~~AudioListener 主音量自动化 | G-io 10 毫秒时间常数、重定向连续性与虚拟时序 | 世界位姿和播放主机。~~ Chrome 离线六项通过，错取时间转红。
+- AudioListener 滤镜与产品混音 | G-io 解绑、重接与页面切换 | 主音量自动化与 AudioBuffer。
+- ~~Audio 缓冲播放 | G-io 双声道 PCM、同采样率循环、稳态增益与停止 | AudioLoader。~~ Chrome 离线音频与独立金值 11 项通过，取消循环转红。
+- ~~Audio 双声道 PCM 主机接线 | G-io 两块连续采样、过期句柄与双声道 | AudioContext、缓冲播放。~~ Chrome 和 r160 30 项通过，交换声道转红。
+- Audio 播放完整接线 | G-io 产品宿主、增益自动化、暂停与重采样 | 双声道 PCM 主机接线。
+- ~~PositionalAudio 单声道声像 | G-io 等功率左右输出、三种距离律、离线读回 | Audio、AudioListener。~~ Chrome r160 九项通过，声道反转转红。
+- PositionalAudio 完整接线 | G-io 锥形衰减、方向变更、HRTF 和产品宿主 | 单声道声像。
+- ~~AudioAnalyser 时间窗 | G-io 离线脉冲窗、饱和、滚动与读回 | Audio。~~ 九项通过，错读时间窗相位转红。
+- ~~AudioAnalyser FFT 与平滑 | G-io Blackman 窗、频带、平滑及失败保留 | 时间窗与 Audio。~~ Chrome 离线 r160 和独立金值八项通过，交换邻近频带转红。
+- ~~AudioAnalyser 字节频带 | G-io 分贝量化、饱和和错误保留 | FFT 与平滑。~~ 九项通过，错取频带转红。
+- ~~AudioAnalyser 分析帧缓存与平均频率 | G-io 同帧不重复平滑、跨帧更新和均值 | FFT 与字节频带。~~ 八项通过，同帧误当下一帧转红。
+- ~~AudioAnalyser 交错播放下混 | G-io Wasm 立体声播放、r160 离线上下文及环缓冲 | 时间窗和 PCM。~~ 六项通过，误当单声道使首样点由 128 变 255 转红。
+- AudioAnalyser 宿主生命周期 | G-io 混音接线与停播后的窗口读回 | 音频主机输出。
+- 音频跨场景生命周期 | G-io 混音、解绑、切换和释放 | Audio、PositionalAudio、AudioAnalyser。
+
+## M12 整合
+
+- ~~共享场景快照 | G-struct 世界变换、可见性、层掩码与遍历顺序 | 场景图。~~ 九项通过，取消可见性裁剪转红。
+- ~~共享场景绘制清单 | G-struct 层过滤、包围中心深度、绘制顺序和共享矩阵引用 | 场景快照、M4 排序。~~ r160 WebGLRenderer 与独立金值十项通过，忽略局部包围中心转红。
+- ~~共享场景顶点投影 | G-struct 世界矩阵、透视除法、常量色与失败保留 | 共享绘制清单。~~ 九项通过，交换投影坐标转红。非正 W 的裁剪留给后端。
+- ~~共享场景 GPU 平面绘制 | G-pixel 同机位 WebGL2 读回、世界矩阵与容量失败保留 | 共享顶点投影、M4 GPU 包。~~ 16 项通过，左右颠倒两项转红。
+- ~~共享场景 GPU 不透明批次 | G-pixel 双绘制、资源匹配和失败后的包头回滚 | 共享场景 GPU 平面绘制。~~ 16 项通过，次材质错色转红，单绘制正反例保留。
+- ~~同一 Wasm 的双路径平面绘制 | G-pixel 共用对象矩阵、资源、顶点及材质 | GPU 批次与软件平面绘制。~~ 24 项通过，关闭软件绘制转红。
+- ~~共享场景 GPU 平面透明批次 | G-pixel 不透明帧缓冲、正常混合与包头回滚 | GPU 平面批次和已排序队列。~~ r160 与独立像素金值 16 项通过，禁混合转红。覆盖直通色彩，带透明背景的目标与通用材质状态待接。
+- ~~共享场景 GPU 仿射贴图 | G-pixel 交错 UV、两 texel、拒绝透视与重叠回滚 | 共享顶点投影与 GPU 纹理。~~ 十六项通过，翻转 U 使左右取样转红。透视需保留齐次坐标。
+- ~~共享场景 GPU 透视贴图 | G-pixel 恢复齐次 W 及正确 UV 插值 | GPU 仿射贴图。~~ 十六项通过，改用仿射着色器导致左侧错色转红。跨近面裁剪仍待补。
+- 共享场景完整消费接口 | G-struct 透明排序、纹理和资源计数一致 | 双路径平面绘制与 GPU 资源。GPU 不透明与透明消费已通过 36 项 r160 像素与资源计数，错序反例转红。软件端已使用同一排序清单，透射待补。
+- ~~共享场景软件平面绘制 | G-pixel 同源顶点、深度和像素读回 | 共享顶点投影。~~ 六项通过，GPU 16 项回归通过，镜像世界位置反例转红。
+- ~~软件 RGBA8 源覆盖内核 | G-struct 直通 RGB、半透明底色与边界 | 软件渲染。~~ 独立实数金值和浏览器 7 项通过，交换源与目标转红。
+- ~~软件平面透明混合 | G-pixel 相邻三角共边、保留深度与错误输入不改目标 | 共享软件平面绘制、RGBA8 源覆盖。~~ 五项通过，剪掉半面使覆盖从 4 变 3 转红。
+- 软件渲染接线 | G-pixel 纹理采样、混合与排序 | 共享软件平面绘制、共享场景消费接口。已接入同一排序清单，GPU、软件与 r160 对照共 59 项，透明错序转红。软件近邻透视纹理已验，其他采样模式与透射待补。
+- ~~GPU 上下文恢复控制器 | G-pixel 真实丢失恢复、旧包拒绝、同 ID 目标重建和像素 | M4 GPU。~~ 24 项通过，重用旧代数转红。
+- GPU 上下文恢复自动重建 | G-pixel 产品资源重建、两种后端和部署入口 | 上下文恢复控制器与共享场景。
+- D1 私有迁移 | CDP 实键、战斗及 PCM 终值、开场和三航向对照 | 双路径、音频。
+- D2 私有迁移 | CDP 操舵、三航点、桥宽、岸线和标题倒影 | 双路径。
+- D3 私有迁移 | CDP 拖动滚轮触屏、三位置、停绘反例 | 双路径。
+- ~~D4 步态及跟拍私有 Wasm 探针 | G-io 19 相位、684 关节分量、车身、相机与无效输入保留 | D4 历史参考与基座数学。~~ 正门通过，滑脚与固定机位篡改转红。
+- ~~D4 三柱烟实例数据 | G-io 烟龄、回收、行进拖尾和拒绝不改缓冲 | 私有步态。~~ 15 帧、347 实例，九个拒绝通过，错位和错回收分别由反例覆盖。
+- ~~D4 私有烟雾 GPU 实例接线 | G-pixel 行进、回收、空帧和不改缓冲拒绝 | 三柱烟实例与共享渲染器。~~ 7 帧、134 实例、107520 像素逐字节一致，丢行进计数转红。
+- ~~D4 主齿轮实例位姿 | G-io 面向相机、十六齿与三辐条及走动偏移 | 旧甲板数据和私有步态。~~ 八帧 1760 分量与旧布局和 r160 一致，错相机反例转红。
+- ~~D4 腹部跟随步态 | G-io 底盘梁管与三对轮毂位姿和材质 | 私有步态。~~ 九帧 81 条记录一致，反转行进 Z 使九个分量转红。
+- ~~D4 腹部与主齿轮完整实例数据 | G-pixel 实际步态 Wasm 驱动两组件并组装 | 独立腹部和齿轮。~~ 五帧、145 条记录及 76800 像素一致，错齿轮 X 转红。
+- ~~D4 W2 烟团出生拖尾 | G-io 121 槽历史环、回卷及缺失回退 | 私有步态和三柱烟。~~ 14 帧 570 条记录通过，错用当前位移使 45 条 X 转红。
+- ~~D4 W2 烟雾 GPU 实例传输 | G-pixel 出生历史、九组材质烟柱和真实 WebGL | W2 拖尾。~~ 8 帧、285 条记录与 122880 像素一致，误用当前位移使 946 像素转红。
+- ~~D4 私有步态与烟雾同机位验收 | G-pixel 六帧同一时间轴、源及 Wasm 身份、ANGLE 实例绘制 | 私有腹部、齿轮及 W2。~~ 444 条实例、92160 像素一致，错用反向帧当前位移使 350 像素转红。
+- D4 私有迁移 | CDP 行走、跟拍、步态、烟、机械腹部与三位置 | 私有步态探针、双路径、M7/M8。W/S 接入基座输入并计算步态与跟拍，34 项通过，互换键位转红。三种屋顶外壳 9 项通过，漏行进偏移转红。完整画面和三位置对照待做。
+- 四页导出与回归 | 页面哈希、白名单、桥行数、UXE 回归及真时钟浏览器 | D1 至 D4 私有迁移及发布授权。
+- 严格口径终验 | 独立 .cx 重算、逐项证据与可复现缺口 | 全部里程碑。

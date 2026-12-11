@@ -1,0 +1,1 @@
+../seed/stage0/build-compiler-wasm.sh
