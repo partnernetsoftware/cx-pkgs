@@ -1,0 +1,237 @@
+/* proxy.limiter -- non-blocking integer token-bucket rate and bandwidth limiter.
+ *
+ * Pure cx, zero libc, zero floats, zero blocking sleep, zero #include, zero platform #if.
+ * Supports:
+ *   - Per-service aggregate bandwidth cap (in_bps, out_bps)
+ *   - Per-client-IP bandwidth cap (client_in_bps, client_out_bps; bounded 64-slot LRU table)
+ *   - Per-service new connection rate limit (conn_rate, conn_burst)
+ */
+#pragma cx module limiter
+#pragma cx use mem.bytes
+#pragma cx use sysx.net
+
+enum {
+    PX_LIM_CLIENTS_MAX = 64,
+    PX_LIM_MIN_BURST   = 16384,
+    PX_LIM_SCALE       = 1000 /* millitokens for exact sub-byte/sub-conn accrual */
+};
+
+typedef struct {
+    long rate;       /* units per second (0 = unlimited) */
+    long burst;      /* max units */
+    int64_t mtok;    /* current tokens * PX_LIM_SCALE */
+    long last_ms;
+} px_bucket_t;
+
+typedef struct {
+    int used;
+    int family;
+    unsigned char ip[16];
+    long last_seen_ms;
+    px_bucket_t in_b;
+    px_bucket_t out_b;
+} px_lim_client_t;
+
+typedef struct {
+    int enabled;
+    long in_bps;
+    long out_bps;
+    long client_in_bps;
+    long client_out_bps;
+    long conn_rate;
+    long conn_burst;
+    px_bucket_t svc_in;
+    px_bucket_t svc_out;
+    px_bucket_t svc_conn;
+    px_lim_client_t clients[PX_LIM_CLIENTS_MAX];
+} px_limiter_t;
+
+static void pxlim_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static long pxlim_default_burst(long bps) {
+    long half;
+    if (bps <= 0) return 0;
+    half = bps / 2;
+    if (half < PX_LIM_MIN_BURST) half = PX_LIM_MIN_BURST;
+    if (half > bps) half = bps;
+    return half;
+}
+
+static void pxlim_bucket_init(px_bucket_t *b, long rate, long burst, long now_ms) {
+    b->rate = rate > 0 ? rate : 0;
+    if (b->rate <= 0) {
+        b->burst = 0;
+        b->mtok = 0;
+        b->last_ms = now_ms;
+        return;
+    }
+    b->burst = burst > 0 ? burst : pxlim_default_burst(rate);
+    b->mtok = (int64_t)b->burst * (int64_t)PX_LIM_SCALE;
+    b->last_ms = now_ms;
+}
+
+static void pxlim_bucket_refill(px_bucket_t *b, long now_ms) {
+    int64_t max_mtok;
+    long dt;
+    if (b->rate <= 0) return;
+    if (b->last_ms == 0) {
+        b->last_ms = now_ms;
+        return;
+    }
+    dt = now_ms - b->last_ms;
+    if (dt <= 0) return;
+    if (dt > 60000) dt = 60000;
+    b->last_ms = now_ms;
+    max_mtok = (int64_t)b->burst * (int64_t)PX_LIM_SCALE;
+    /* dt is in ms, rate is units/sec -> dt * rate == exact millitokens! */
+    b->mtok += (int64_t)dt * (int64_t)b->rate;
+    if (b->mtok > max_mtok) b->mtok = max_mtok;
+}
+
+static long pxlim_bucket_avail(px_bucket_t *b, long now_ms) {
+    if (b->rate <= 0) return -1; /* unlimited */
+    pxlim_bucket_refill(b, now_ms);
+    return (long)(b->mtok / (int64_t)PX_LIM_SCALE);
+}
+
+static void pxlim_bucket_consume(px_bucket_t *b, long units, long now_ms) {
+    if (b->rate <= 0 || units <= 0) return;
+    pxlim_bucket_refill(b, now_ms);
+    b->mtok -= (int64_t)units * (int64_t)PX_LIM_SCALE;
+    if (b->mtok < 0) b->mtok = 0;
+}
+
+static long pxlim_bucket_wait_ms(px_bucket_t *b, long want_units, long now_ms) {
+    int64_t need, ms;
+    if (b->rate <= 0) return 0;
+    pxlim_bucket_refill(b, now_ms);
+    if (want_units <= 0) want_units = 1;
+    need = (int64_t)want_units * (int64_t)PX_LIM_SCALE - b->mtok;
+    if (need <= 0) return 0;
+    ms = (need + (int64_t)b->rate - 1) / (int64_t)b->rate;
+    if (ms < 5) ms = 5;
+    if (ms > 1000) ms = 1000;
+    return (long)ms;
+}
+
+static px_lim_client_t *pxlim_find_client(px_limiter_t *l, const sy_addr_t *peer, long now_ms) {
+    int i, free_slot = -1, lru_slot = 0;
+    long lru_ms = 0;
+    int fam;
+    unsigned char ip[16];
+    if (!l || !peer) return 0;
+    fam = peer->family;
+    if (fam != SY_AF_INET4 && fam != SY_AF_INET6) return 0;
+    pxlim_zero(ip, 16);
+    mm_copy(ip, 16, peer->ip, fam == SY_AF_INET4 ? 4 : 16);
+
+    for (i = 0; i < PX_LIM_CLIENTS_MAX; i++) {
+        px_lim_client_t *c = &l->clients[i];
+        if (!c->used) {
+            if (free_slot < 0) free_slot = i;
+            continue;
+        }
+        if (c->family == fam && mm_same(c->ip, ip, fam == SY_AF_INET4 ? 4 : 16)) {
+            c->last_seen_ms = now_ms;
+            return c;
+        }
+        if (lru_ms == 0 || c->last_seen_ms < lru_ms) {
+            lru_ms = c->last_seen_ms;
+            lru_slot = i;
+        }
+    }
+    {
+        int slot = free_slot >= 0 ? free_slot : lru_slot;
+        px_lim_client_t *c = &l->clients[slot];
+        pxlim_zero(c, (long)sizeof(*c));
+        c->used = 1;
+        c->family = fam;
+        mm_copy(c->ip, 16, ip, fam == SY_AF_INET4 ? 4 : 16);
+        c->last_seen_ms = now_ms;
+        pxlim_bucket_init(&c->in_b, l->client_in_bps, 0, now_ms);
+        pxlim_bucket_init(&c->out_b, l->client_out_bps, 0, now_ms);
+        return c;
+    }
+}
+
+void px_lim_init(px_limiter_t *l) {
+    if (l) pxlim_zero(l, (long)sizeof(*l));
+}
+
+void px_lim_start(px_limiter_t *l, long now_ms) {
+    if (!l) return;
+    if (l->in_bps <= 0 && l->out_bps <= 0 &&
+        l->client_in_bps <= 0 && l->client_out_bps <= 0 &&
+        l->conn_rate <= 0) {
+        l->enabled = 0;
+        return;
+    }
+    l->enabled = 1;
+    pxlim_bucket_init(&l->svc_in, l->in_bps, 0, now_ms);
+    pxlim_bucket_init(&l->svc_out, l->out_bps, 0, now_ms);
+    {
+        long cb = l->conn_burst > 0 ? l->conn_burst : (l->conn_rate > 0 ? l->conn_rate : 0);
+        pxlim_bucket_init(&l->svc_conn, l->conn_rate, cb, now_ms);
+    }
+}
+
+/* Returns 1 if a new connection is allowed (consuming 1 conn token), 0 if rate-limited. */
+int px_lim_allow_conn(px_limiter_t *l, long now_ms) {
+    long av;
+    if (!l || !l->enabled || l->conn_rate <= 0) return 1;
+    av = pxlim_bucket_avail(&l->svc_conn, now_ms);
+    if (av < 1) return 0;
+    pxlim_bucket_consume(&l->svc_conn, 1, now_ms);
+    return 1;
+}
+
+/* Compute max readable bytes for direction (is_out: 0=in client->up, 1=out up->client).
+ * Returns -1 if unlimited, 0 if throttled (sets *wait_ms_out > 0), or >0 byte budget. */
+long px_lim_budget(px_limiter_t *l, const sy_addr_t *peer, int is_out, long now_ms, long *wait_ms_out) {
+    px_bucket_t *sb, *cb = 0;
+    long sa = -1, ca = -1, best = -1, w1 = 0, w2 = 0;
+    if (wait_ms_out) *wait_ms_out = 0;
+    if (!l || !l->enabled) return -1;
+
+    sb = is_out ? &l->svc_out : &l->svc_in;
+    if (sb->rate > 0) sa = pxlim_bucket_avail(sb, now_ms);
+
+    if ((is_out ? l->client_out_bps : l->client_in_bps) > 0 && peer) {
+        px_lim_client_t *c = pxlim_find_client(l, peer, now_ms);
+        if (c) {
+            cb = is_out ? &c->out_b : &c->in_b;
+            ca = pxlim_bucket_avail(cb, now_ms);
+        }
+    }
+
+    if (sa < 0 && ca < 0) return -1;
+    if (sa >= 0) best = sa;
+    if (ca >= 0 && (best < 0 || ca < best)) best = ca;
+    if (best > 0) return best;
+
+    if (sa == 0) w1 = pxlim_bucket_wait_ms(sb, 1024, now_ms);
+    if (ca == 0 && cb) w2 = pxlim_bucket_wait_ms(cb, 1024, now_ms);
+    if (wait_ms_out) *wait_ms_out = w1 > w2 ? w1 : w2;
+    return 0;
+}
+
+void px_lim_charge(px_limiter_t *l, const sy_addr_t *peer, int is_out, long bytes, long now_ms) {
+    if (!l || !l->enabled || bytes <= 0) return;
+    if (is_out) {
+        if (l->svc_out.rate > 0) pxlim_bucket_consume(&l->svc_out, bytes, now_ms);
+        if (l->client_out_bps > 0 && peer) {
+            px_lim_client_t *c = pxlim_find_client(l, peer, now_ms);
+            if (c) pxlim_bucket_consume(&c->out_b, bytes, now_ms);
+        }
+    } else {
+        if (l->svc_in.rate > 0) pxlim_bucket_consume(&l->svc_in, bytes, now_ms);
+        if (l->client_in_bps > 0 && peer) {
+            px_lim_client_t *c = pxlim_find_client(l, peer, now_ms);
+            if (c) pxlim_bucket_consume(&c->in_b, bytes, now_ms);
+        }
+    }
+}

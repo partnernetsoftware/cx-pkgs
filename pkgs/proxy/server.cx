@@ -37,6 +37,12 @@
 #pragma cx use proxy.pemkey
 #pragma cx use proxy.tlsserver
 #pragma cx use proxy.chain
+#pragma cx use proxy.rules
+#pragma cx use proxy.hosts
+#pragma cx use proxy.dns
+#pragma cx use proxy.selector
+#pragma cx use proxy.limiter
+#pragma cx use proxy.proxyproto
 #pragma cx use proxy.config
 
 enum {
@@ -52,11 +58,14 @@ enum {
     PX_TAG_CONN_UP    = 4,
     PX_TAG_UDP_UP     = 5,
     PX_TAG_S5_UDP     = 6,
-    PX_TAG_S5_BIND    = 7
+    PX_TAG_S5_BIND    = 7,
+    PX_TAG_DNS_UDP    = 8,
+    PX_TAG_DNS_TCP    = 9
 };
 
 enum {
     PX_ST_FREE = 0,
+    PX_ST_PP_HDR,
     PX_ST_TLS_HS,
     PX_ST_WS_HDR,
     PX_ST_SNIFF,
@@ -67,10 +76,21 @@ enum {
     PX_ST_S4_REQ,
     PX_ST_SNI_HELLO,
     PX_ST_HTTP_HDR,
+    PX_ST_DNS_WAIT,
     PX_ST_RTCP_BIND_WAIT,
     PX_ST_RELAY,
     PX_ST_S5_UDP_CTRL,
     PX_ST_DRAIN_CLOSE
+};
+
+enum {
+    PX_DP_NONE = 0,
+    PX_DP_S5 = 1,
+    PX_DP_S4 = 2,
+    PX_DP_HTTP_CONN = 3,
+    PX_DP_HTTP_PLAIN = 4,
+    PX_DP_SNI = 5,
+    PX_DP_TCP_FWD = 6
 };
 
 typedef struct {
@@ -91,6 +111,17 @@ typedef struct {
     int s5_bind_fd;     /* SOCKS5 BIND temporary listener socket, or -1 */
     sy_addr_t s5_udp_cli;
     int s5_udp_has_cli;
+    sy_addr_t peer_addr;        /* effective client addr (socket peer or verified PROXY src) */
+    sy_addr_t orig_peer_addr;   /* physical TCP peer (checked against pp_trusted) */
+    int sel_target_idx;         /* active target index for multi-target forwarder (-1 if N/A) */
+    int dns_proto;              /* PX_DP_* continuation after async DNS */
+    char dns_host[256];
+    int dns_port;
+    int dns_bypass_direct;
+    long dns_http_hdr_end;
+    unsigned char dns_s4_ip[4];
+    int lim_paused_cli;         /* 1 if cli_fd PX_EV_READ paused by limiter */
+    int lim_paused_up;          /* 1 if up_fd PX_EV_READ paused by limiter */
     int cli_eof;
     int up_eof;
     int cli_shut_wr;
@@ -133,6 +164,8 @@ typedef struct {
     long next_reap_ms;
     long total_accepted;
     long total_rejected;
+    px_dns_mux_t dns_mux;
+    px_dns_cache_t *dns_cache;
     unsigned char *udp_pkt;
     unsigned char *udp_out;
     unsigned char *scratch_a;
@@ -219,13 +252,15 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
     s->udp_out = (unsigned char *)mm_alloc(65536);
     s->scratch_a = (unsigned char *)mm_alloc(PX_SRV_BUF_CAP);
     s->scratch_b = (unsigned char *)mm_alloc(PX_SRV_BUF_CAP);
-    if (!s->svcs || !s->conns || !s->udp_pkt || !s->udp_out || !s->scratch_a || !s->scratch_b) {
+    s->dns_cache = (px_dns_cache_t *)mm_zalloc((long)sizeof(px_dns_cache_t));
+    if (!s->svcs || !s->conns || !s->udp_pkt || !s->udp_out || !s->scratch_a || !s->scratch_b || !s->dns_cache) {
         if (s->svcs) mm_free(s->svcs);
         if (s->conns) mm_free(s->conns);
         if (s->udp_pkt) mm_free(s->udp_pkt);
         if (s->udp_out) mm_free(s->udp_out);
         if (s->scratch_a) mm_free(s->scratch_a);
         if (s->scratch_b) mm_free(s->scratch_b);
+        if (s->dns_cache) mm_free(s->dns_cache);
         mm_free(s);
         return 0;
     }
@@ -233,16 +268,45 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
     pxs_zero(s->conns, (long)sizeof(px_conn_t) * PX_SRV_MAX_CONNS);
     px_ev_init(&s->ev);
     px_udp_table_init(&s->udp_tbl, cfg->default_udp_ttl_ms);
+    px_dns_mux_init(&s->dns_mux);
+    px_dns_cache_init(s->dns_cache);
     s->logger = logger;
     s->nsvcs = cfg->nservices;
     for (i = 0; i < cfg->nservices && i < PX_CFG_MAX_SERVICES; i++) {
+        px_svc_cfg_t *dst_c = &s->svcs[i].cfg;
+        const px_svc_cfg_t *src_c = &cfg->services[i];
         s->svcs[i].listen_fd = -1;
         s->svcs[i].bound_port = 0;
         s->svcs[i].rr_idx = 0;
         s->svcs[i].rtcp_wait_cid = -1;
         s->svcs[i].rtcp_next_retry_ms = 0;
         s->svcs[i].rtcp_backoff_ms = 200;
-        s->svcs[i].cfg = cfg->services[i];
+        *dst_c = *src_c;
+        dst_c->admission = 0;
+        dst_c->bypass = 0;
+        dst_c->hosts = 0;
+        dst_c->limiter = 0;
+        dst_c->pp_trusted = 0;
+        if (src_c->admission) {
+            dst_c->admission = (px_admission_t *)mm_alloc((long)sizeof(px_admission_t));
+            if (dst_c->admission) mm_copy(dst_c->admission, (long)sizeof(px_admission_t), src_c->admission, (long)sizeof(px_admission_t));
+        }
+        if (src_c->bypass) {
+            dst_c->bypass = (px_bypass_t *)mm_alloc((long)sizeof(px_bypass_t));
+            if (dst_c->bypass) mm_copy(dst_c->bypass, (long)sizeof(px_bypass_t), src_c->bypass, (long)sizeof(px_bypass_t));
+        }
+        if (src_c->hosts) {
+            dst_c->hosts = (px_hosts_t *)mm_alloc((long)sizeof(px_hosts_t));
+            if (dst_c->hosts) mm_copy(dst_c->hosts, (long)sizeof(px_hosts_t), src_c->hosts, (long)sizeof(px_hosts_t));
+        }
+        if (src_c->limiter) {
+            dst_c->limiter = (px_limiter_t *)mm_alloc((long)sizeof(px_limiter_t));
+            if (dst_c->limiter) mm_copy(dst_c->limiter, (long)sizeof(px_limiter_t), src_c->limiter, (long)sizeof(px_limiter_t));
+        }
+        if (src_c->pp_trusted) {
+            dst_c->pp_trusted = (px_ruleset_t *)mm_alloc((long)sizeof(px_ruleset_t));
+            if (dst_c->pp_trusted) mm_copy(dst_c->pp_trusted, (long)sizeof(px_ruleset_t), src_c->pp_trusted, (long)sizeof(px_ruleset_t));
+        }
     }
     for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
         s->conns[i].state = PX_ST_FREE;
@@ -264,6 +328,9 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
     if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
     c = &s->conns[cid];
     if (c->state == PX_ST_FREE) return;
+    if (c->state == PX_ST_DNS_WAIT) {
+        px_dns_mux_cancel_conn(&s->dns_mux, cid);
+    }
     if (c->state == PX_ST_RTCP_BIND_WAIT && c->svc_idx >= 0 && c->svc_idx < s->nsvcs) {
         if (s->svcs[c->svc_idx].rtcp_wait_cid == cid) {
             s->svcs[c->svc_idx].rtcp_wait_cid = -1;
@@ -340,6 +407,10 @@ void px_srv_close(px_srv_t *s) {
         }
     }
     s->running = 0;
+    if (s->dns_mux.udp_fd >= 0) {
+        px_ev_del(&s->ev, s->dns_mux.udp_fd);
+        px_dns_mux_close(&s->dns_mux);
+    }
     for (i = 0; i < s->nsvcs; i++) {
         if (s->svcs[i].listen_fd >= 0) {
             px_ev_del(&s->ev, s->svcs[i].listen_fd);
@@ -366,14 +437,26 @@ void px_srv_close(px_srv_t *s) {
 }
 
 void px_srv_free(px_srv_t *s) {
+    int i;
     if (!s) return;
     px_srv_close(s);
-    if (s->svcs) mm_free(s->svcs);
+    if (s->svcs) {
+        for (i = 0; i < s->nsvcs && i < PX_CFG_MAX_SERVICES; i++) {
+            px_svc_cfg_t *c = &s->svcs[i].cfg;
+            if (c->admission) { mm_free(c->admission); c->admission = 0; }
+            if (c->bypass) { mm_free(c->bypass); c->bypass = 0; }
+            if (c->hosts) { mm_free(c->hosts); c->hosts = 0; }
+            if (c->limiter) { mm_free(c->limiter); c->limiter = 0; }
+            if (c->pp_trusted) { mm_free(c->pp_trusted); c->pp_trusted = 0; }
+        }
+        mm_free(s->svcs);
+    }
     if (s->conns) mm_free(s->conns);
     if (s->udp_pkt) mm_free(s->udp_pkt);
     if (s->udp_out) mm_free(s->udp_out);
     if (s->scratch_a) mm_free(s->scratch_a);
     if (s->scratch_b) mm_free(s->scratch_b);
+    if (s->dns_cache) mm_free(s->dns_cache);
     mm_free(s);
 }
 
@@ -455,6 +538,32 @@ int px_srv_start(px_srv_t *s) {
         sy_addr_t ba, la;
         int fd, rc;
         char red[256];
+
+        /* Anti-spoofing hard rule: inbound PROXY protocol requires non-empty pp_trusted. */
+        if (rt->cfg.pp_mode != PX_PP_OFF &&
+            (!rt->cfg.pp_trusted || rt->cfg.pp_trusted->count <= 0)) {
+            pxs_log_svc(s, LOG_ERROR, "pp_missing_trusted", rt->cfg.name, 0, -EINVAL);
+            px_srv_close(s);
+            return -EINVAL;
+        }
+        if (rt->cfg.limiter) {
+            px_lim_start(rt->cfg.limiter, sy_now_ms());
+        }
+        /* Open shared single-fd non-blocking UDP DNS socket and bind evloop for async TCP DNS. */
+        if (rt->cfg.resolver.enabled && s->dns_mux.udp_fd < 0) {
+            px_dns_mux_bind_ev(&s->dns_mux, &s->ev, PX_TAG_DNS_TCP);
+            rc = px_dns_mux_open(&s->dns_mux);
+            if (rc < 0) {
+                pxs_log_svc(s, LOG_ERROR, "dns_mux_open_failed", rt->cfg.name, 0, rc);
+                px_srv_close(s);
+                return rc;
+            }
+            rc = px_ev_add(&s->ev, s->dns_mux.udp_fd, PX_EV_READ, PX_TAG_DNS_UDP, 0);
+            if (rc != 0) {
+                px_srv_close(s);
+                return rc;
+            }
+        }
 
         if (u->handler == PX_H_RTCP && rt->cfg.chain.nhops > 0) {
             rc = pxs_start_rtcp_bind(s, i);
@@ -567,6 +676,12 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
         return;
     }
 
+    if (c->state == PX_ST_DNS_WAIT) {
+        /* Monitor client TCP EOF while async DNS query is in flight. */
+        if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, PX_EV_READ);
+        return;
+    }
+
     if (c->state == PX_ST_S5_UDP_CTRL || c->state == PX_ST_S5_BIND_WAIT) {
         if (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) cev |= PX_EV_WRITE;
         cev |= PX_EV_READ; /* monitor TCP control EOF */
@@ -587,24 +702,42 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
         return;
     }
 
-    /* Relay state with explicit backpressure and half-close awareness. */
-    if (c->cli_stream) {
-        if (!c->cli_eof && (PX_SRV_BUF_CAP - c->c2u.len) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0)
-            cev |= PX_EV_READ;
-        if ((c->u2c.len > 0 || px_stream_wire_tx_len(c->cli_stream) > 0) && !c->cli_shut_wr)
-            cev |= PX_EV_WRITE;
-    } else {
-        if (!c->cli_eof && (PX_SRV_BUF_CAP - c->c2u.len) > 0) cev |= PX_EV_READ;
-        if (c->u2c.len > 0 && !c->cli_shut_wr) cev |= PX_EV_WRITE;
-    }
-    if (c->up_stream) {
-        if (!c->up_eof && (PX_SRV_BUF_CAP - c->u2c.len) > 0 && px_stream_wire_rx_space(c->up_stream) > 0)
-            uev |= PX_EV_READ;
-        if ((c->c2u.len > 0 || px_stream_wire_tx_len(c->up_stream) > 0) && !c->up_shut_wr)
-            uev |= PX_EV_WRITE;
-    } else {
-        if (!c->up_eof && (PX_SRV_BUF_CAP - c->u2c.len) > 0) uev |= PX_EV_READ;
-        if (c->c2u.len > 0 && !c->up_shut_wr) uev |= PX_EV_WRITE;
+    /* Relay state with explicit backpressure, non-blocking limiter pacing, and half-close awareness. */
+    {
+        px_limiter_t *lim = s->svcs[c->svc_idx].cfg.limiter;
+        long now = lim ? sy_now_ms() : 0;
+        long w = 0;
+        int allow_cli_rd = 1, allow_up_rd = 1;
+        c->lim_paused_cli = 0;
+        c->lim_paused_up = 0;
+        if (lim) {
+            if (px_lim_budget(lim, &c->peer_addr, 0, now, &w) == 0) {
+                allow_cli_rd = 0;
+                c->lim_paused_cli = 1;
+            }
+            if (px_lim_budget(lim, &c->peer_addr, 1, now, &w) == 0) {
+                allow_up_rd = 0;
+                c->lim_paused_up = 1;
+            }
+        }
+        if (c->cli_stream) {
+            if (allow_cli_rd && !c->cli_eof && (PX_SRV_BUF_CAP - c->c2u.len) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0)
+                cev |= PX_EV_READ;
+            if ((c->u2c.len > 0 || px_stream_wire_tx_len(c->cli_stream) > 0) && !c->cli_shut_wr)
+                cev |= PX_EV_WRITE;
+        } else {
+            if (allow_cli_rd && !c->cli_eof && (PX_SRV_BUF_CAP - c->c2u.len) > 0) cev |= PX_EV_READ;
+            if (c->u2c.len > 0 && !c->cli_shut_wr) cev |= PX_EV_WRITE;
+        }
+        if (c->up_stream) {
+            if (allow_up_rd && !c->up_eof && (PX_SRV_BUF_CAP - c->u2c.len) > 0 && px_stream_wire_rx_space(c->up_stream) > 0)
+                uev |= PX_EV_READ;
+            if ((c->c2u.len > 0 || px_stream_wire_tx_len(c->up_stream) > 0) && !c->up_shut_wr)
+                uev |= PX_EV_WRITE;
+        } else {
+            if (allow_up_rd && !c->up_eof && (PX_SRV_BUF_CAP - c->u2c.len) > 0) uev |= PX_EV_READ;
+            if (c->c2u.len > 0 && !c->up_shut_wr) uev |= PX_EV_WRITE;
+        }
     }
 
     if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
@@ -765,7 +898,7 @@ static void pxs_queue_s4_err(px_srv_t *s, int cid, int rep) {
     pxs_enter_drain_close(s, cid);
 }
 
-static int pxs_connect_upstream(px_srv_t *s, int cid, const char *host, int port) {
+static int pxs_connect_upstream_chain(px_srv_t *s, int cid, const char *host, int port) {
     px_conn_t *c = &s->conns[cid];
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
     const px_url_t *u = &svc->cfg.listener;
@@ -784,6 +917,376 @@ static int pxs_connect_upstream(px_srv_t *s, int cid, const char *host, int port
     return 0;
 }
 
+static int pxs_connect_upstream_addr(px_srv_t *s, int cid, const sy_addr_t *addr) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    const px_url_t *u = &svc->cfg.listener;
+    int fd = px_tcp_dial_addr_nb(addr, u->timeout_ms, u->nodelay, u->keepalive);
+    if (fd < 0) return fd;
+    if (px_ev_add(&s->ev, fd, PX_EV_READ, PX_TAG_CONN_UP, cid) != 0) {
+        sy_close(fd);
+        return -ENOSPC;
+    }
+    c->up_fd = fd;
+    c->up_stream = 0;
+    return 0;
+}
+
+static void pxs_prepend_c2u(px_conn_t *c, const void *hdr, long hlen) {
+    if (!c || !hdr || hlen <= 0) return;
+    if (hlen + c->c2u.len > PX_SRV_BUF_CAP) return;
+    if (c->c2u.len > 0) {
+        mm_move(c->c2u.data + hlen, PX_SRV_BUF_CAP - hlen, c->c2u.data + c->c2u.off, c->c2u.len);
+    }
+    mm_copy(c->c2u.data, PX_SRV_BUF_CAP, hdr, hlen);
+    c->c2u.off = 0;
+    c->c2u.len += hlen;
+}
+
+static void pxs_fail_proto(px_srv_t *s, int cid, int proto, int rc, int is_bypass_block) {
+    px_conn_t *c = &s->conns[cid];
+    if (proto == PX_DP_S5) {
+        pxs_queue_s5_err(s, cid, is_bypass_block ? PX_S5_REP_NOT_ALLOWED : px_s5_errno_to_rep(rc));
+    } else if (proto == PX_DP_S4) {
+        pxs_queue_s4_err(s, cid, PX_S4_REP_REJECTED);
+    } else if (proto == PX_DP_HTTP_CONN || proto == PX_DP_HTTP_PLAIN) {
+        pxs_queue_http_err(s, cid, is_bypass_block ? 403 : 502, 0);
+    } else {
+        pxs_close_conn(s, cid);
+    }
+}
+
+static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_addr) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    int proto = c->dns_proto;
+    unsigned char pp_hdr[128];
+    long pp_len = 0;
+
+    if (svc->cfg.send_pp != PX_PP_OFF) {
+        sy_addr_t da;
+        if (dst_addr && (dst_addr->family == SY_AF_INET4 || dst_addr->family == SY_AF_INET6)) {
+            da = *dst_addr;
+        } else if (sy_sock_peer(c->up_fd, &da) != 0) {
+            sy_addr_loopback(&da, SY_AF_INET4, c->dns_port > 0 ? c->dns_port : 1);
+        }
+        if (svc->cfg.send_pp == PX_PP_V1)
+            pp_len = px_pp_encode_v1(pp_hdr, (long)sizeof pp_hdr, &c->peer_addr, &da);
+        else if (svc->cfg.send_pp == PX_PP_V2)
+            pp_len = px_pp_encode_v2(pp_hdr, (long)sizeof pp_hdr, &c->peer_addr, &da);
+        if (pp_len < 0) pp_len = 0;
+    }
+
+    if (proto == PX_DP_S5) {
+        sy_addr_t bnd;
+        unsigned char rep[32];
+        long rn;
+        int has_bnd = (sy_sock_local(c->up_fd, &bnd) == 0);
+        rn = px_s5_build_reply(rep, (long)sizeof rep, PX_S5_REP_OK, has_bnd ? &bnd : 0);
+        if (rn > 0) buf_append(&c->u2c, rep, rn);
+        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        c->state = PX_ST_RELAY;
+        c->last_ms = sy_now_ms();
+        pxs_log_conn(s, LOG_DEBUG, "socks5_connect_ok", cid, c->dns_host, c->dns_port, 0);
+        pxs_flush_cli_tx(c);
+        if (c->c2u.len > 0) pxs_flush_stream_tx(c);
+        pxs_sync_events(s, cid);
+        return;
+    }
+    if (proto == PX_DP_S4) {
+        unsigned char rep[8];
+        long rn = px_s4_build_reply(rep, (long)sizeof rep, PX_S4_REP_GRANTED, c->dns_s4_ip, c->dns_port);
+        if (rn > 0) buf_append(&c->u2c, rep, rn);
+        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        c->state = PX_ST_RELAY;
+        c->last_ms = sy_now_ms();
+        pxs_log_conn(s, LOG_DEBUG, "socks4_connect_ok", cid, c->dns_host, c->dns_port, 0);
+        pxs_flush_cli_tx(c);
+        if (c->c2u.len > 0) pxs_flush_stream_tx(c);
+        pxs_sync_events(s, cid);
+        return;
+    }
+    if (proto == PX_DP_HTTP_CONN) {
+        char ok[64];
+        long okn = px_http_build_connect_ok(ok, (long)sizeof ok);
+        buf_consume(&c->c2u, c->dns_http_hdr_end);
+        if (okn > 0) buf_append(&c->u2c, ok, okn);
+        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        c->state = PX_ST_RELAY;
+        c->last_ms = sy_now_ms();
+        pxs_log_conn(s, LOG_DEBUG, "http_connect_ok", cid, c->dns_host, c->dns_port, 0);
+        pxs_flush_cli_tx(c);
+        if (c->c2u.len > 0) pxs_flush_stream_tx(c);
+        pxs_sync_events(s, cid);
+        return;
+    }
+    if (proto == PX_DP_HTTP_PLAIN) {
+        px_http_req_t req;
+        unsigned char *in = c->c2u.data + c->c2u.off;
+        long inlen = c->c2u.len, rwn, body_len;
+        if (px_http_parse_req(in, inlen, &req) != 1) { pxs_queue_http_err(s, cid, 400, 0); return; }
+        rwn = px_http_rewrite_plain(in, &req, s->scratch_a, PX_SRV_HDR_CAP);
+        if (rwn < 0) { pxs_queue_http_err(s, cid, 400, 0); return; }
+        body_len = inlen - req.hdr_end;
+        if (pp_len + rwn + body_len > PX_SRV_BUF_CAP) { pxs_queue_http_err(s, cid, 431, 0); return; }
+        if (body_len > 0) mm_copy(s->scratch_b, PX_SRV_BUF_CAP, in + req.hdr_end, body_len);
+        buf_reset(&c->c2u);
+        if (pp_len > 0) buf_append(&c->c2u, pp_hdr, pp_len);
+        buf_append(&c->c2u, s->scratch_a, rwn);
+        if (body_len > 0) buf_append(&c->c2u, s->scratch_b, body_len);
+        c->state = PX_ST_RELAY;
+        c->last_ms = sy_now_ms();
+        pxs_log_conn(s, LOG_DEBUG, "http_plain_ok", cid, c->dns_host, c->dns_port, 0);
+        pxs_flush_stream_tx(c);
+        pxs_sync_events(s, cid);
+        return;
+    }
+    if (proto == PX_DP_SNI) {
+        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        c->state = PX_ST_RELAY;
+        c->last_ms = sy_now_ms();
+        pxs_log_conn(s, LOG_DEBUG, "sni_connect_ok", cid, c->dns_host, c->dns_port, 0);
+        if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+        pxs_sync_events(s, cid);
+        return;
+    }
+    /* PX_DP_TCP_FWD */
+    if (c->sel_target_idx >= 0) px_sel_mark_ok(&svc->cfg.selector, c->sel_target_idx);
+    if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+    c->state = PX_ST_RELAY;
+    c->last_ms = sy_now_ms();
+    if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+    pxs_sync_events(s, cid);
+}
+
+/* Dial an already-resolved IP after mandatory post-DNS Bypass re-check (anti-DNS-rebinding).
+ * Returns 0 on success (connection moved to PX_ST_RELAY), or <0 on failure (already handled/closed
+ * unless handle_err == 0 for multi-target selector retry). */
+static int pxs_dial_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int handle_err) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    int rc;
+
+    /* Security invariant (DNS Rebinding / SSRF guard):
+     * After resolving any domain to an IP, re-check against Bypass block rules before connecting. */
+    if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
+        svc->cfg.bypass->action == PX_BYPASS_BLOCK &&
+        px_bypass_match_resolved_addr(svc->cfg.bypass, addr, addr->port)) {
+        pxs_log_conn(s, LOG_WARN, "bypass_dns_rebind_blocked", cid, c->dns_host, c->dns_port, -EACCES);
+        if (handle_err) pxs_fail_proto(s, cid, c->dns_proto, -EACCES, 1);
+        return -EACCES;
+    }
+
+    rc = pxs_connect_upstream_addr(s, cid, addr);
+    if (rc < 0) {
+        pxs_log_conn(s, LOG_WARN, "upstream_dial_failed", cid, c->dns_host, c->dns_port, rc);
+        if (handle_err) pxs_fail_proto(s, cid, c->dns_proto, rc, 0);
+        return rc;
+    }
+    pxs_finish_connect_ok(s, cid, addr);
+    return 0;
+}
+
+/* Unified P3a target connection entry point:
+ *   1) Bypass pre-check (domain / literal IP; block or direct)
+ *   2) Upstream chain (when configured and not bypass-direct; domain sent verbatim, zero DNS leak)
+ *   3) Direct path: literal IP -> Hosts table -> single-fd non-blocking Resolver (async) -> sy_resolve
+ *   4) Post-DNS IP Bypass re-check (anti-DNS-rebinding) -> connect to verified IP -> send_pp -> RELAY
+ * Returns 0 on immediate connect or async DNS pending, or <0 on failure (handled if handle_err != 0). */
+static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, int port,
+                            long http_hdr_end, const unsigned char s4_ip[4], int handle_err) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    long hlen = tx_len(host, 255);
+    int bypass_direct = 0;
+
+    c->dns_proto = proto;
+    if (hlen > 0) mm_copy(c->dns_host, (long)sizeof(c->dns_host), host, hlen);
+    c->dns_host[hlen] = 0;
+    c->dns_port = port;
+    c->dns_http_hdr_end = http_hdr_end;
+    c->dns_bypass_direct = 0;
+    if (s4_ip) mm_copy(c->dns_s4_ip, 4, s4_ip, 4);
+    else pxs_zero(c->dns_s4_ip, 4);
+
+    /* 1. Bypass pre-check (host/domain/IP + port) */
+    if (svc->cfg.bypass && svc->cfg.bypass->enabled) {
+        int hit = px_bypass_match_host(svc->cfg.bypass, host, port);
+        if (hit) {
+            if (svc->cfg.bypass->action == PX_BYPASS_BLOCK) {
+                pxs_log_conn(s, LOG_WARN, "bypass_blocked", cid, host, port, -EACCES);
+                if (handle_err) pxs_fail_proto(s, cid, proto, -EACCES, 1);
+                return -EACCES;
+            }
+            if (svc->cfg.bypass->action == PX_BYPASS_DIRECT) {
+                bypass_direct = 1;
+                c->dns_bypass_direct = 1;
+                pxs_log_conn(s, LOG_DEBUG, "bypass_direct", cid, host, port, 0);
+            }
+        }
+    }
+
+    /* 2. Upstream chain path (when configured and not bypassed to direct) */
+    if (svc->cfg.chain.nhops > 0 && !bypass_direct) {
+        int rc = pxs_connect_upstream_chain(s, cid, host, port);
+        if (rc < 0) {
+            pxs_log_conn(s, LOG_WARN, "chain_connect_failed", cid, host, port, rc);
+            if (handle_err) pxs_fail_proto(s, cid, proto, rc, 0);
+            return rc;
+        }
+        pxs_finish_connect_ok(s, cid, 0);
+        return 0;
+    }
+
+    /* 3a. Literal IP fast path */
+    {
+        sy_addr_t lit;
+        if (sy_addr_parse(&lit, host, port) == 0) {
+            return pxs_dial_resolved(s, cid, &lit, handle_err);
+        }
+    }
+
+    /* 3b. Static Hosts mapping table */
+    if (svc->cfg.hosts && svc->cfg.hosts->count > 0) {
+        sy_addr_t ha;
+        if (px_hosts_lookup(svc->cfg.hosts, host, port, &ha, 1) > 0) {
+            pxs_log_conn(s, LOG_DEBUG, "hosts_hit", cid, host, port, 0);
+            return pxs_dial_resolved(s, cid, &ha, handle_err);
+        }
+    }
+
+    /* 3c. Non-blocking single-fd DNS Resolver (cache + async UDP mux + on-demand TC=1 TCP) */
+    if (svc->cfg.resolver.enabled && s->dns_mux.udp_fd >= 0) {
+        px_dns_res_t imm;
+        int sr = px_dns_mux_submit(&s->dns_mux, &svc->cfg.resolver, s->dns_cache,
+                                   host, PX_DNS_QTYPE_A, cid, c->svc_idx, sy_now_ms(), &imm);
+        if (sr == 1) {
+            if (imm.err == 0 && imm.naddrs > 0) {
+                sy_addr_t da;
+                mm_copy(&da, (long)sizeof da, &imm.addrs[0], (long)sizeof da);
+                da.port = port;
+                return pxs_dial_resolved(s, cid, &da, handle_err);
+            }
+            pxs_log_conn(s, LOG_WARN, "dns_resolve_failed", cid, host, port, imm.err ? imm.err : -EHOSTUNREACH);
+            if (handle_err) pxs_fail_proto(s, cid, proto, imm.err ? imm.err : -EHOSTUNREACH, 0);
+            return imm.err ? imm.err : -EHOSTUNREACH;
+        }
+        if (sr == 0) {
+            /* Query is now in flight on shared UDP socket; yield back to evloop immediately. */
+            c->state = PX_ST_DNS_WAIT;
+            pxs_sync_events(s, cid);
+            return 0;
+        }
+        pxs_log_conn(s, LOG_WARN, "dns_submit_failed", cid, host, port, sr);
+        if (handle_err) pxs_fail_proto(s, cid, proto, sr, 0);
+        return sr;
+    }
+
+    /* 3d. Fallback to system resolver (still enforces post-DNS IP Bypass re-check!) */
+    {
+        sy_addr_t addrs[4];
+        int n = sy_resolve(host, port, 0, addrs, 4);
+        if (n <= 0) {
+            int rc = n < 0 ? n : -EHOSTUNREACH;
+            pxs_log_conn(s, LOG_WARN, "sys_resolve_failed", cid, host, port, rc);
+            if (handle_err) pxs_fail_proto(s, cid, proto, rc, 0);
+            return rc;
+        }
+        return pxs_dial_resolved(s, cid, &addrs[0], handle_err);
+    }
+}
+
+/* Dial a TCP/RTCP/Unix forwarder connection using Selector with immediate failover across targets. */
+static void pxs_begin_tcp_fwd(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    const px_url_t *u = &svc->cfg.listener;
+    int nt = u->ntargets;
+    int tries, ti, rc;
+    long now = sy_now_ms();
+    if (nt <= 0) { pxs_close_conn(s, cid); return; }
+
+    for (tries = 0; tries < nt; tries++) {
+        ti = px_sel_pick(&svc->cfg.selector, &c->peer_addr, now);
+        if (ti < 0 || ti >= nt) ti = tries % nt;
+        c->sel_target_idx = ti;
+        rc = pxs_begin_target(s, cid, PX_DP_TCP_FWD, u->targets[ti].host, u->targets[ti].port,
+                              0, 0, 0);
+        if (rc == 0) return; /* connected or async DNS pending */
+        if (rc == -EACCES) {
+            /* Blocked by Bypass policy: do not fail over. */
+            pxs_close_conn(s, cid);
+            return;
+        }
+        px_sel_mark_fail(&svc->cfg.selector, ti, now);
+        if (nt == 1) break;
+    }
+    pxs_close_conn(s, cid);
+}
+
+static void pxs_on_dns_done(px_srv_t *s, int cid, const px_dns_res_t *res) {
+    px_conn_t *c;
+    if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS || !res) return;
+    c = &s->conns[cid];
+    if (c->state != PX_ST_DNS_WAIT) return;
+
+    if (res->err == 0 && res->naddrs > 0) {
+        sy_addr_t da;
+        mm_copy(&da, (long)sizeof da, &res->addrs[0], (long)sizeof da);
+        da.port = c->dns_port;
+        pxs_dial_resolved(s, cid, &da, 1);
+    } else {
+        int rc = res->err < 0 ? res->err : -EHOSTUNREACH;
+        if (c->dns_proto == PX_DP_TCP_FWD && c->sel_target_idx >= 0) {
+            px_sel_mark_fail(&s->svcs[c->svc_idx].cfg.selector, c->sel_target_idx, sy_now_ms());
+        }
+        pxs_log_conn(s, LOG_WARN, "dns_async_failed", cid, c->dns_host, c->dns_port, rc);
+        pxs_fail_proto(s, cid, c->dns_proto, rc, 0);
+    }
+}
+
+/* Enter the post-PROXY-protocol pipeline: enforce Admission, then dispatch into TLS/WS/handler. */
+static void pxs_enter_post_pp(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    const px_url_t *u = &svc->cfg.listener;
+
+    if (svc->cfg.admission && svc->cfg.admission->enabled) {
+        if (!px_admission_allow(svc->cfg.admission, &c->peer_addr)) {
+            s->total_rejected++;
+            pxs_log_conn(s, LOG_WARN, "admission_denied", cid, 0, c->peer_addr.port, -EACCES);
+            pxs_close_conn(s, cid);
+            return;
+        }
+    }
+
+    if (u->listener == PX_L_TLS || u->listener == PX_L_WSS) {
+        c->tls_srv = (px_tls_srv *)mm_zalloc((long)sizeof(px_tls_srv));
+        if (!c->tls_srv) {
+            pxs_close_conn(s, cid);
+            return;
+        }
+        px_tlss_init(c->tls_srv, &svc->tls_cred);
+        c->state = PX_ST_TLS_HS;
+    } else if (u->listener == PX_L_WS) {
+        c->state = PX_ST_WS_HDR;
+    } else if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP ||
+               u->handler == PX_H_UNIX || u->handler == PX_H_RUNIX) {
+        pxs_begin_tcp_fwd(s, cid);
+        return;
+    } else if (u->handler == PX_H_SOCKS5) {
+        c->state = PX_ST_S5_GREET;
+    } else if (u->handler == PX_H_SOCKS4) {
+        c->state = PX_ST_S4_REQ;
+    } else if (u->handler == PX_H_HTTP) {
+        c->state = PX_ST_HTTP_HDR;
+    } else if (u->handler == PX_H_SNI) {
+        c->state = PX_ST_SNI_HELLO;
+    } else {
+        c->state = PX_ST_SNIFF;
+    }
+}
+
 static void pxs_step_handshake(px_srv_t *s, int cid) {
     px_conn_t *c = &s->conns[cid];
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
@@ -792,6 +1295,35 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
     for (;;) {
         unsigned char *in = c->c2u.data + c->c2u.off;
         long inlen = c->c2u.len;
+
+        if (c->state == PX_ST_PP_HDR) {
+            px_pp_hdr_t hdr;
+            long cons = 0;
+            int pr;
+            if (!svc->cfg.pp_trusted ||
+                !px_ruleset_match_addr(svc->cfg.pp_trusted, &c->orig_peer_addr, 0)) {
+                s->total_rejected++;
+                pxs_log_conn(s, LOG_WARN, "pp_untrusted_peer", cid, 0, c->orig_peer_addr.port, -EACCES);
+                pxs_close_conn(s, cid);
+                return;
+            }
+            pr = px_pp_parse(in, inlen, svc->cfg.pp_mode, &hdr, &cons);
+            if (pr == 0) break;
+            if (pr < 0) {
+                s->total_rejected++;
+                pxs_log_conn(s, LOG_WARN, "pp_malformed_header", cid, 0, c->orig_peer_addr.port, pr);
+                pxs_close_conn(s, cid);
+                return;
+            }
+            buf_consume(&c->c2u, cons);
+            if (hdr.cmd == PX_PP_CMD_PROXY && hdr.has_addrs &&
+                (hdr.src.family == SY_AF_INET4 || hdr.src.family == SY_AF_INET6)) {
+                c->peer_addr = hdr.src;
+            }
+            pxs_enter_post_pp(s, cid);
+            if (c->state == PX_ST_FREE || c->state == PX_ST_RELAY || c->state == PX_ST_DNS_WAIT) return;
+            continue;
+        }
 
         if (c->state == PX_ST_TLS_HS) {
             unsigned char *tx_tmp;
@@ -919,19 +1451,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 continue;
             }
             if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP) {
-                int ti = svc->rr_idx % u->ntargets;
-                int rc;
-                svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
-                c->state = PX_ST_RELAY;
-                rc = pxs_connect_upstream(s, cid, u->targets[ti].host, u->targets[ti].port);
-                if (rc < 0) {
-                    pxs_log_conn(s, LOG_WARN, "tls_tcp_fwd_dial_failed", cid,
-                                 u->targets[ti].host, u->targets[ti].port, rc);
-                    pxs_close_conn(s, cid);
-                    return;
-                }
-                if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
-                pxs_sync_events(s, cid);
+                pxs_begin_tcp_fwd(s, cid);
                 return;
             } else if (u->handler == PX_H_SOCKS5) {
                 c->state = PX_ST_S5_GREET;
@@ -1027,18 +1547,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 }
             }
             if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP) {
-                int ti = svc->rr_idx % u->ntargets;
-                int rc;
-                svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
-                c->state = PX_ST_RELAY;
-                rc = pxs_connect_upstream(s, cid, u->targets[ti].host, u->targets[ti].port);
-                if (rc < 0) {
-                    pxs_log_conn(s, LOG_WARN, "ws_tcp_fwd_dial_failed", cid, u->targets[ti].host, u->targets[ti].port, rc);
-                    pxs_close_conn(s, cid);
-                    return;
-                }
-                if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
-                pxs_sync_events(s, cid);
+                pxs_begin_tcp_fwd(s, cid);
                 return;
             } else if (u->handler == PX_H_SOCKS5) {
                 c->state = PX_ST_S5_GREET;
@@ -1073,25 +1582,8 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 pxs_queue_s4_err(s, cid, PX_S4_REP_REJECTED);
                 return;
             }
-            {
-                int rc = pxs_connect_upstream(s, cid, req.host, req.port);
-                unsigned char rep[8];
-                long rn;
-                if (rc < 0) {
-                    pxs_log_conn(s, LOG_WARN, "socks4_connect_failed", cid, req.host, req.port, rc);
-                    pxs_queue_s4_err(s, cid, PX_S4_REP_REJECTED);
-                    return;
-                }
-                rn = px_s4_build_reply(rep, (long)sizeof rep, PX_S4_REP_GRANTED, req.ip, req.port);
-                if (rn > 0) buf_append(&c->u2c, rep, rn);
-                c->state = PX_ST_RELAY;
-                c->last_ms = sy_now_ms();
-                pxs_log_conn(s, LOG_DEBUG, "socks4_connect_ok", cid, req.host, req.port, 0);
-                pxs_flush_cli_tx(c);
-                if (c->c2u.len > 0) pxs_flush_stream_tx(c);
-                pxs_sync_events(s, cid);
-                return;
-            }
+            pxs_begin_target(s, cid, PX_DP_S4, req.host, req.port, 0, req.ip, 1);
+            return;
         }
 
         if (c->state == PX_ST_SNI_HELLO) {
@@ -1105,18 +1597,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
             }
             {
                 int tport = u->sni_port > 0 ? u->sni_port : 443;
-                int rc = pxs_connect_upstream(s, cid, host, tport);
-                if (rc < 0) {
-                    pxs_log_conn(s, LOG_WARN, "sni_connect_failed", cid, host, tport, rc);
-                    pxs_close_conn(s, cid);
-                    return;
-                }
-                /* Keep unmodified ClientHello bytes in c->c2u and forward verbatim. */
-                c->state = PX_ST_RELAY;
-                c->last_ms = sy_now_ms();
-                pxs_log_conn(s, LOG_DEBUG, "sni_connect_ok", cid, host, tport, 0);
-                if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
-                pxs_sync_events(s, cid);
+                pxs_begin_target(s, cid, PX_DP_SNI, host, tport, 0, 0, 1);
                 return;
             }
         }
@@ -1190,26 +1671,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
             buf_consume(&c->c2u, cons);
 
             if (cmd == PX_S5_CMD_CONNECT) {
-                int rc = pxs_connect_upstream(s, cid, dst.host, dst.port);
-                if (rc < 0) {
-                    pxs_log_conn(s, LOG_WARN, "socks5_connect_failed", cid, dst.host, dst.port, rc);
-                    pxs_queue_s5_err(s, cid, px_s5_errno_to_rep(rc));
-                    return;
-                }
-                {
-                    sy_addr_t bnd;
-                    unsigned char rep[32];
-                    long rn;
-                    int has_bnd = (sy_sock_local(c->up_fd, &bnd) == 0);
-                    rn = px_s5_build_reply(rep, (long)sizeof rep, PX_S5_REP_OK, has_bnd ? &bnd : 0);
-                    if (rn > 0) buf_append(&c->u2c, rep, rn);
-                }
-                c->state = PX_ST_RELAY;
-                c->last_ms = sy_now_ms();
-                pxs_log_conn(s, LOG_DEBUG, "socks5_connect_ok", cid, dst.host, dst.port, 0);
-                pxs_flush_cli_tx(c);
-                if (c->c2u.len > 0) pxs_flush_stream_tx(c);
-                pxs_sync_events(s, cid);
+                pxs_begin_target(s, cid, PX_DP_S5, dst.host, dst.port, 0, 0, 1);
                 return;
             }
 
@@ -1307,45 +1769,9 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 return;
             }
 
-            {
-                int rc = pxs_connect_upstream(s, cid, req.host, req.port);
-                if (rc < 0) {
-                    pxs_log_conn(s, LOG_WARN, "http_connect_failed", cid, req.host, req.port, rc);
-                    pxs_queue_http_err(s, cid, 502, 0);
-                    return;
-                }
-            }
-
-            if (req.is_connect) {
-                char ok[64];
-                long okn = px_http_build_connect_ok(ok, (long)sizeof ok);
-                buf_consume(&c->c2u, req.hdr_end);
-                if (okn > 0) buf_append(&c->u2c, ok, okn);
-                c->state = PX_ST_RELAY;
-                c->last_ms = sy_now_ms();
-                pxs_log_conn(s, LOG_DEBUG, "http_connect_ok", cid, req.host, req.port, 0);
-                pxs_flush_cli_tx(c);
-                if (c->c2u.len > 0) pxs_flush_stream_tx(c);
-                pxs_sync_events(s, cid);
-                return;
-            } else {
-                long rwn = px_http_rewrite_plain(in, &req, s->scratch_a, PX_SRV_HDR_CAP);
-                long body_len;
-                if (rwn < 0) { pxs_queue_http_err(s, cid, 400, 0); return; }
-                body_len = inlen - req.hdr_end;
-                if (rwn + body_len > PX_SRV_BUF_CAP) { pxs_queue_http_err(s, cid, 431, 0); return; }
-                /* Replace header prefix in c->c2u with rewritten origin-form header + trailing body. */
-                if (body_len > 0) mm_copy(s->scratch_b, PX_SRV_BUF_CAP, in + req.hdr_end, body_len);
-                buf_reset(&c->c2u);
-                buf_append(&c->c2u, s->scratch_a, rwn);
-                if (body_len > 0) buf_append(&c->c2u, s->scratch_b, body_len);
-                c->state = PX_ST_RELAY;
-                c->last_ms = sy_now_ms();
-                pxs_log_conn(s, LOG_DEBUG, "http_plain_ok", cid, req.host, req.port, 0);
-                pxs_flush_stream_tx(c);
-                pxs_sync_events(s, cid);
-                return;
-            }
+            pxs_begin_target(s, cid, req.is_connect ? PX_DP_HTTP_CONN : PX_DP_HTTP_PLAIN,
+                             req.host, req.port, req.hdr_end, 0, 1);
+            return;
         }
 
         break;
@@ -1417,6 +1843,14 @@ static void pxs_on_accept(px_srv_t *s, int svc_idx) {
             if (u->keepalive) sy_sockopt_set(cfd, SY_SO_KEEPALIVE, 1);
         }
 
+        /* Connection rate limiter check before allocating connection resources. */
+        if (svc->cfg.limiter && !px_lim_allow_conn(svc->cfg.limiter, sy_now_ms())) {
+            s->total_rejected++;
+            sy_close(cfd);
+            pxs_log_svc(s, LOG_WARN, "limiter_conn_rate_exceeded", svc->cfg.name, 0, svc->bound_port);
+            continue;
+        }
+
         /* Ensure we have both a conn slot and room for client+upstream in evloop. */
         if (s->nconns >= lim || px_ev_count(&s->ev) + 2 > PX_EV_MAX) {
             s->total_rejected++;
@@ -1448,44 +1882,17 @@ static void pxs_on_accept(px_srv_t *s, int svc_idx) {
             c->up_fd = -1;
             c->s5_udp_fd = -1;
             c->s5_bind_fd = -1;
+            c->peer_addr = peer;
+            c->orig_peer_addr = peer;
+            c->sel_target_idx = -1;
             c->last_ms = now;
             c->deadline_ms = now + (u->timeout_ms > 0 ? u->timeout_ms : 10000);
             s->nconns++;
             s->total_accepted++;
 
-            if (u->listener == PX_L_TLS || u->listener == PX_L_WSS) {
-                c->tls_srv = (px_tls_srv *)mm_zalloc((long)sizeof(px_tls_srv));
-                if (!c->tls_srv) {
-                    pxs_close_conn(s, cid);
-                    continue;
-                }
-                px_tlss_init(c->tls_srv, &svc->tls_cred);
-                c->state = PX_ST_TLS_HS;
-            } else if (u->listener == PX_L_WS) {
-                c->state = PX_ST_WS_HDR;
-            } else if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP ||
-                       u->handler == PX_H_UNIX || u->handler == PX_H_RUNIX) {
-                int ti = svc->rr_idx % u->ntargets;
-                int rc;
-                svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
-                c->state = PX_ST_RELAY;
-                rc = pxs_connect_upstream(s, cid, u->targets[ti].host, u->targets[ti].port);
-                if (rc < 0) {
-                    pxs_log_conn(s, LOG_WARN, "tcp_fwd_dial_failed", cid, u->targets[ti].host, u->targets[ti].port, rc);
-                    pxs_close_conn(s, cid);
-                    continue;
-                }
-                pxs_sync_events(s, cid);
-            } else if (u->handler == PX_H_SOCKS5) {
-                c->state = PX_ST_S5_GREET;
-            } else if (u->handler == PX_H_SOCKS4) {
-                c->state = PX_ST_S4_REQ;
-            } else if (u->handler == PX_H_HTTP) {
-                c->state = PX_ST_HTTP_HDR;
-            } else if (u->handler == PX_H_SNI) {
-                c->state = PX_ST_SNI_HELLO;
-            } else {
-                c->state = PX_ST_SNIFF;
+            c->state = PX_ST_PP_HDR; /* mark slot occupied before any pxs_close_conn path */
+            if (svc->cfg.pp_mode == PX_PP_OFF) {
+                pxs_enter_post_pp(s, cid);
             }
         }
     }
@@ -1558,7 +1965,22 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
                     return;
                 }
             }
+        } else if (c->state == PX_ST_DNS_WAIT) {
+            /* If client disconnects while async DNS is in flight, cancel query and close. */
+            unsigned char peek[16];
+            long r = sy_recv(c->cli_fd, peek, (long)sizeof peek);
+            if (r == 0 || (r < 0 && r != -EAGAIN && r != -EWOULDBLOCK)) {
+                pxs_close_conn(s, cid);
+                return;
+            }
+            if (r > 0) buf_append(&c->c2u, peek, r);
+            pxs_sync_events(s, cid);
+            return;
         } else if (c->state != PX_ST_DRAIN_CLOSE) {
+            px_limiter_t *lim = (c->state == PX_ST_RELAY) ? s->svcs[c->svc_idx].cfg.limiter : 0;
+            long now = lim ? sy_now_ms() : 0;
+            long lim_b = 0, lim_w = 0;
+            if (lim) lim_b = px_lim_budget(lim, &c->peer_addr, 0, now, &lim_w);
             if (c->cli_stream) {
                 px_up_stream_t *cst = c->cli_stream;
                 if (cst->wire_rx_off > 0 && cst->wire_rx_len > 0) {
@@ -1568,11 +1990,13 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
                     cst->wire_rx_off = 0;
                 }
                 long sp = PX_STREAM_BUF_CAP - cst->wire_rx_len;
+                if (lim && lim_b >= 0 && lim_b < sp) sp = lim_b;
                 if (sp > 0) {
                     long r = sy_recv(c->cli_fd, cst->wire_rx + cst->wire_rx_len, sp);
                     if (r > 0) {
                         cst->wire_rx_len += r;
-                        c->last_ms = sy_now_ms();
+                        c->last_ms = lim ? now : sy_now_ms();
+                        if (lim) px_lim_charge(lim, &c->peer_addr, 0, r, c->last_ms);
                     } else if (r == 0) {
                         cst->peer_eof = 1;
                     } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
@@ -1591,11 +2015,13 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
             } else {
                 buf_compact(&c->c2u);
                 long sp = buf_space(&c->c2u);
+                if (lim && lim_b >= 0 && lim_b < sp) sp = lim_b;
                 if (sp > 0) {
                     long r = sy_recv(c->cli_fd, c->c2u.data + c->c2u.off + c->c2u.len, sp);
                     if (r > 0) {
                         c->c2u.len += r;
-                        c->last_ms = sy_now_ms();
+                        c->last_ms = lim ? now : sy_now_ms();
+                        if (lim) px_lim_charge(lim, &c->peer_addr, 0, r, c->last_ms);
                     } else if (r == 0) {
                         c->cli_eof = 1;
                     } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
@@ -1804,6 +2230,10 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
     }
 
     if (revents & (PX_EV_READ | PX_EV_HUP)) {
+        px_limiter_t *lim = s->svcs[c->svc_idx].cfg.limiter;
+        long now = lim ? sy_now_ms() : 0;
+        long lim_b = 0, lim_w = 0;
+        if (lim) lim_b = px_lim_budget(lim, &c->peer_addr, 1, now, &lim_w);
         if (c->up_stream) {
             px_up_stream_t *st = c->up_stream;
             if (st->wire_rx_off > 0 && st->wire_rx_len > 0) {
@@ -1813,11 +2243,13 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
                 st->wire_rx_off = 0;
             }
             long sp = PX_STREAM_BUF_CAP - st->wire_rx_len;
+            if (lim && lim_b >= 0 && lim_b < sp) sp = lim_b;
             if (sp > 0) {
                 long r = sy_recv(c->up_fd, st->wire_rx + st->wire_rx_len, sp);
                 if (r > 0) {
                     st->wire_rx_len += r;
-                    c->last_ms = sy_now_ms();
+                    c->last_ms = lim ? now : sy_now_ms();
+                    if (lim) px_lim_charge(lim, &c->peer_addr, 1, r, c->last_ms);
                 } else if (r == 0) {
                     st->peer_eof = 1;
                 } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
@@ -1836,11 +2268,13 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
         } else {
             buf_compact(&c->u2c);
             long sp = buf_space(&c->u2c);
+            if (lim && lim_b >= 0 && lim_b < sp) sp = lim_b;
             if (sp > 0) {
                 long r = sy_recv(c->up_fd, c->u2c.data + c->u2c.off + c->u2c.len, sp);
                 if (r > 0) {
                     c->u2c.len += r;
-                    c->last_ms = sy_now_ms();
+                    c->last_ms = lim ? now : sy_now_ms();
+                    if (lim) px_lim_charge(lim, &c->peer_addr, 1, r, c->last_ms);
                 } else if (r == 0) {
                     c->up_eof = 1;
                 } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
@@ -2014,14 +2448,59 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
     }
 }
 
+static void pxs_on_dns_udp(px_srv_t *s) {
+    int cids[8];
+    px_dns_res_t res[8];
+    long now = sy_now_ms();
+    int nd, i;
+    if (s->dns_mux.udp_fd < 0) return;
+    nd = px_dns_mux_on_readable(&s->dns_mux, s->dns_cache, now, cids, res, 8);
+    for (i = 0; i < nd && i < 8; i++) {
+        pxs_on_dns_done(s, cids[i], &res[i]);
+    }
+}
+
+static void pxs_on_dns_tcp(px_srv_t *s, int slot_idx, int revents) {
+    int cid = -1;
+    px_dns_res_t res;
+    if (px_dns_mux_on_tcp(&s->dns_mux, s->dns_cache, slot_idx, revents, sy_now_ms(), &cid, &res) == 1) {
+        pxs_on_dns_done(s, cid, &res);
+    }
+}
+
 /* Advance the reactor by one poll cycle (up to TIMEOUT_MS). Returns >=0 or <0 on fatal error. */
 int px_srv_step(px_srv_t *s, long timeout_ms) {
     px_ev_ready_t rd[PX_EV_MAX];
     int n, i;
-    long now;
+    long now, wait_ms = timeout_ms;
     if (!s || !s->running) return 0;
 
-    n = px_ev_wait(&s->ev, timeout_ms, rd, PX_EV_MAX);
+    now = sy_now_ms();
+    /* Bound poll timeout by async DNS deadlines and limiter token refill waits. */
+    if (s->dns_mux.udp_fd >= 0) {
+        long dwait = px_dns_mux_next_deadline_ms(&s->dns_mux, now);
+        if (dwait >= 0 && dwait < wait_ms) wait_ms = dwait;
+    }
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        px_conn_t *c = &s->conns[i];
+        if (c->state == PX_ST_RELAY && (c->lim_paused_cli || c->lim_paused_up)) {
+            px_limiter_t *lim = s->svcs[c->svc_idx].cfg.limiter;
+            if (lim) {
+                long w = 0;
+                if (c->lim_paused_cli) {
+                    px_lim_budget(lim, &c->peer_addr, 0, now, &w);
+                    if (w < wait_ms) wait_ms = w;
+                }
+                if (c->lim_paused_up) {
+                    px_lim_budget(lim, &c->peer_addr, 1, now, &w);
+                    if (w < wait_ms) wait_ms = w;
+                }
+            }
+        }
+    }
+    if (wait_ms < 0) wait_ms = 0;
+
+    n = px_ev_wait(&s->ev, wait_ms, rd, PX_EV_MAX);
     if (n < 0) return n == -EINTR ? 0 : n;
 
     for (i = 0; i < n; i++) {
@@ -2032,19 +2511,56 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
         else if (rd[i].tag == PX_TAG_UDP_UP) pxs_on_udp_up(s, rd[i].aux);
         else if (rd[i].tag == PX_TAG_S5_UDP) pxs_on_s5_udp(s, rd[i].aux);
         else if (rd[i].tag == PX_TAG_S5_BIND) pxs_on_s5_bind(s, rd[i].aux);
+        else if (rd[i].tag == PX_TAG_DNS_UDP) pxs_on_dns_udp(s);
+        else if (rd[i].tag == PX_TAG_DNS_TCP) pxs_on_dns_tcp(s, rd[i].aux, rd[i].revents);
     }
 
     now = sy_now_ms();
-    /* Replenish remote RTCP BIND control listeners with monotonic backoff on errors. */
+    /* Advance async DNS timers / server failover. */
+    if (s->dns_mux.udp_fd >= 0) {
+        int cids[8];
+        px_dns_res_t res[8];
+        int nd, j;
+        nd = px_dns_mux_tick(&s->dns_mux, s->dns_cache, now, cids, res, 8);
+        for (j = 0; j < nd && j < 8; j++) {
+            pxs_on_dns_done(s, cids[j], &res[j]);
+        }
+    }
+
+    /* Re-arm PX_EV_READ on any rate-limited relay connections whose tokens refilled. */
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        px_conn_t *c = &s->conns[i];
+        if (c->state == PX_ST_RELAY && (c->lim_paused_cli || c->lim_paused_up)) {
+            pxs_sync_events(s, i);
+        }
+    }
+
+    /* Replenish remote RTCP BIND control listeners & run scheduled active Selector health probes. */
     for (i = 0; i < s->nsvcs; i++) {
         px_svc_rt_t *rt = &s->svcs[i];
-        if (rt->cfg.listener.handler == PX_H_RTCP && rt->cfg.chain.nhops > 0 &&
+        const px_url_t *u = &rt->cfg.listener;
+        if (u->handler == PX_H_RTCP && rt->cfg.chain.nhops > 0 &&
             rt->rtcp_wait_cid < 0 && rt->rtcp_next_retry_ms > 0 && now >= rt->rtcp_next_retry_ms) {
             if (pxs_start_rtcp_bind(s, i) < 0) {
                 long bo = rt->rtcp_backoff_ms;
                 if (bo < 200) bo = 200;
                 rt->rtcp_next_retry_ms = now + bo;
                 rt->rtcp_backoff_ms = (bo * 2 > 5000) ? 5000 : bo * 2;
+            }
+        }
+        if (u->ntargets > 1 && rt->cfg.selector.probe_interval_ms > 0) {
+            int pi = px_sel_next_probe_due(&rt->cfg.selector, now);
+            if (pi >= 0 && pi < u->ntargets) {
+                long pto = rt->cfg.selector.probe_timeout_ms;
+                int pfd;
+                if (pto <= 0 || pto > 250) pto = 250;
+                pfd = px_tcp_dial_nb(u->targets[pi].host, u->targets[pi].port, pto, 1, 0);
+                if (pfd >= 0) {
+                    sy_close(pfd);
+                    px_sel_mark_ok(&rt->cfg.selector, pi);
+                } else {
+                    px_sel_mark_fail(&rt->cfg.selector, pi, now);
+                }
             }
         }
     }

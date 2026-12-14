@@ -1,0 +1,387 @@
+/* proxy.rules -- unified IPv4/IPv6 CIDR & domain rule matcher for Admission and Bypass.
+ *
+ * Pure cx, zero libc, zero #include, zero platform #if, bounded fixed-cap tables.
+ * Supports:
+ *   - IPv4 CIDR ("127.0.0.1", "10.0.0.0/8", "0.0.0.0/0")
+ *   - IPv6 CIDR ("::1", "fe80::/10", "::/0") with IPv4-mapped ::ffff:a.b.c.d normalization
+ *   - Exact domain ("example.com", case-insensitive, trailing '.' stripped)
+ *   - Wildcard / suffix domain ("*.example.com" or ".example.com", matches sub.example.com,
+ *     a.b.example.com, and NOT notexample.com)
+ *   - Catch-all "*"
+ *   - Optional port or port range suffix (":443", ":8000-8080"; bracketed "[::1]:443" for IPv6)
+ */
+#pragma cx module rules
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use sysx.net
+
+enum {
+    PX_RULES_MAX      = 128,
+    PX_RULE_MAX_HOST  = 256,
+
+    PX_RULE_NONE          = 0,
+    PX_RULE_ANY           = 1,
+    PX_RULE_IPV4_CIDR     = 2,
+    PX_RULE_IPV6_CIDR     = 3,
+    PX_RULE_DOMAIN_EXACT  = 4,
+    PX_RULE_DOMAIN_SUFFIX = 5,
+
+    PX_BYPASS_BLOCK  = 0,
+    PX_BYPASS_DIRECT = 1
+};
+
+typedef struct {
+    int kind;
+    unsigned char ip[16];
+    int prefix;
+    char domain[PX_RULE_MAX_HOST];
+    int dlen;
+    int port_lo; /* 0 = any port */
+    int port_hi;
+} px_rule_t;
+
+typedef struct {
+    px_rule_t items[PX_RULES_MAX];
+    int count;
+} px_ruleset_t;
+
+typedef struct {
+    int enabled;
+    int whitelist; /* 0 = denylist/blacklist, 1 = allowlist/whitelist */
+    px_ruleset_t set;
+} px_admission_t;
+
+typedef struct {
+    int enabled;
+    int action;  /* PX_BYPASS_BLOCK or PX_BYPASS_DIRECT */
+    int reverse; /* 0 = normal, 1 = invert match */
+    px_ruleset_t set;
+} px_bypass_t;
+
+static void pxr_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static char pxr_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static int pxr_parse_uint(const char *s, long n, int *out) {
+    long v = 0, i;
+    if (!s || n <= 0) return -EINVAL;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -EINVAL;
+        v = v * 10 + (long)(s[i] - '0');
+        if (v > 65535) return -ERANGE;
+    }
+    *out = (int)v;
+    return 0;
+}
+
+static int pxr_parse_port_spec(const char *s, long n, int *lo, int *hi) {
+    long dash = -1, i;
+    int a = 0, b = 0;
+    if (!s || n <= 0) return -EINVAL;
+    for (i = 0; i < n; i++) {
+        if (s[i] == '-') { dash = i; break; }
+    }
+    if (dash < 0) {
+        if (pxr_parse_uint(s, n, &a) != 0 || a < 1 || a > 65535) return -EINVAL;
+        *lo = a;
+        *hi = a;
+        return 0;
+    }
+    if (pxr_parse_uint(s, dash, &a) != 0 ||
+        pxr_parse_uint(s + dash + 1, n - dash - 1, &b) != 0) return -EINVAL;
+    if (a < 1 || b < 1 || a > 65535 || b > 65535 || a > b) return -EINVAL;
+    *lo = a;
+    *hi = b;
+    return 0;
+}
+
+/* Normalize IPv4-mapped IPv6 address (::ffff:a.b.c.d) to IPv4 for consistent CIDR matching. */
+static void pxr_norm_addr(const sy_addr_t *in, int *fam_out, unsigned char ip_out[16]) {
+    int i;
+    pxr_zero(ip_out, 16);
+    if (!in) { *fam_out = 0; return; }
+    if (in->family == SY_AF_INET4) {
+        *fam_out = SY_AF_INET4;
+        for (i = 0; i < 4; i++) ip_out[i] = in->ip[i];
+        return;
+    }
+    if (in->family == SY_AF_INET6) {
+        int mapped = 1;
+        for (i = 0; i < 10; i++) if (in->ip[i] != 0) mapped = 0;
+        if (mapped && in->ip[10] == 0xff && in->ip[11] == 0xff) {
+            *fam_out = SY_AF_INET4;
+            for (i = 0; i < 4; i++) ip_out[i] = in->ip[12 + i];
+            return;
+        }
+        *fam_out = SY_AF_INET6;
+        for (i = 0; i < 16; i++) ip_out[i] = in->ip[i];
+        return;
+    }
+    *fam_out = 0;
+}
+
+static int pxr_cidr_match(const unsigned char *a, const unsigned char *net, int prefix) {
+    int full = prefix >> 3;
+    int rem = prefix & 7;
+    int i;
+    for (i = 0; i < full; i++) {
+        if (a[i] != net[i]) return 0;
+    }
+    if (rem > 0) {
+        unsigned char mask = (unsigned char)(0xffU << (8 - rem));
+        if ((a[full] & mask) != (net[full] & mask)) return 0;
+    }
+    return 1;
+}
+
+void px_ruleset_init(px_ruleset_t *rs) {
+    if (rs) pxr_zero(rs, (long)sizeof(*rs));
+}
+
+void px_admission_init(px_admission_t *ad) {
+    if (ad) pxr_zero(ad, (long)sizeof(*ad));
+}
+
+void px_bypass_init(px_bypass_t *bp) {
+    if (bp) pxr_zero(bp, (long)sizeof(*bp));
+}
+
+int px_ruleset_add(px_ruleset_t *rs, const char *spec, long slen) {
+    px_rule_t r;
+    const char *p = spec;
+    long n = slen;
+    char host[PX_RULE_MAX_HOST];
+    long hlen = 0, slash = -1, i;
+    int has_prefix = 0, prefix = -1;
+    sy_addr_t addr;
+
+    if (!rs || !spec) return -EINVAL;
+    if (rs->count >= PX_RULES_MAX) return -ENOSPC;
+    if (n < 0) n = tx_len(spec, PX_RULE_MAX_HOST + 32);
+
+    /* Trim ASCII whitespace */
+    while (n > 0 && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) { p++; n--; }
+    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t' || p[n - 1] == '\r' || p[n - 1] == '\n')) n--;
+    if (n <= 0) return -EINVAL;
+
+    pxr_zero(&r, (long)sizeof r);
+
+    /* Separate optional :port / :p1-p2 suffix, respecting IPv6 brackets and bare IPv6 literals. */
+    if (p[0] == '[') {
+        long rb = -1;
+        for (i = 1; i < n; i++) if (p[i] == ']') { rb = i; break; }
+        if (rb < 2) return -EINVAL;
+        if (rb - 1 >= PX_RULE_MAX_HOST) return -ERANGE;
+        mm_copy(host, PX_RULE_MAX_HOST, p + 1, rb - 1);
+        hlen = rb - 1;
+        host[hlen] = 0;
+        /* Optional /prefix after ] or :port after ] */
+        if (rb + 1 < n) {
+            if (p[rb + 1] == ':') {
+                if (pxr_parse_port_spec(p + rb + 2, n - (rb + 2), &r.port_lo, &r.port_hi) != 0)
+                    return -EINVAL;
+            } else {
+                return -EINVAL;
+            }
+        }
+    } else {
+        int colons = 0;
+        long last_colon = -1;
+        for (i = 0; i < n; i++) {
+            if (p[i] == ':') { colons++; last_colon = i; }
+        }
+        /* Exactly one colon -> host/cidr:port (IPv6 always has >= 2 colons). */
+        if (colons == 1 && last_colon > 0 && last_colon + 1 < n) {
+            if (pxr_parse_port_spec(p + last_colon + 1, n - (last_colon + 1), &r.port_lo, &r.port_hi) != 0)
+                return -EINVAL;
+            n = last_colon;
+        }
+        if (n <= 0 || n >= PX_RULE_MAX_HOST) return -ERANGE;
+        mm_copy(host, PX_RULE_MAX_HOST, p, n);
+        hlen = n;
+        host[hlen] = 0;
+    }
+
+    /* Check for /prefix CIDR suffix */
+    for (i = 0; i < hlen; i++) {
+        if (host[i] == '/') { slash = i; break; }
+    }
+    if (slash >= 0) {
+        if (slash == 0 || slash + 1 >= hlen) return -EINVAL;
+        if (pxr_parse_uint(host + slash + 1, hlen - slash - 1, &prefix) != 0) return -EINVAL;
+        has_prefix = 1;
+        host[slash] = 0;
+        hlen = slash;
+    }
+
+    /* Catch-all "*" */
+    if (!has_prefix && hlen == 1 && host[0] == '*') {
+        r.kind = PX_RULE_ANY;
+        rs->items[rs->count++] = r;
+        return 0;
+    }
+
+    /* Try IP literal (IPv4 or IPv6) via sysx.net sy_addr_parse */
+    if (sy_addr_parse(&addr, host, 0) == 0 &&
+        (addr.family == SY_AF_INET4 || addr.family == SY_AF_INET6)) {
+        int fam = 0;
+        pxr_norm_addr(&addr, &fam, r.ip);
+        if (fam == SY_AF_INET4) {
+            int maxp = 32;
+            /* If input was IPv4-mapped IPv6 with prefix >= 96, translate prefix */
+            if (addr.family == SY_AF_INET6 && has_prefix) {
+                if (prefix < 96 || prefix > 128) return -EINVAL;
+                prefix -= 96;
+            }
+            if (!has_prefix) prefix = 32;
+            if (prefix < 0 || prefix > maxp) return -EINVAL;
+            r.kind = PX_RULE_IPV4_CIDR;
+            r.prefix = prefix;
+        } else {
+            if (!has_prefix) prefix = 128;
+            if (prefix < 0 || prefix > 128) return -EINVAL;
+            r.kind = PX_RULE_IPV6_CIDR;
+            r.prefix = prefix;
+        }
+        rs->items[rs->count++] = r;
+        return 0;
+    }
+
+    /* CIDR prefix on non-IP string is invalid */
+    if (has_prefix) return -EINVAL;
+
+    /* Domain rule: exact or wildcard ("*.example.com" / ".example.com") */
+    {
+        long off = 0;
+        int is_suffix = 0;
+        if (hlen >= 2 && host[0] == '*' && host[1] == '.') {
+            is_suffix = 1;
+            off = 2;
+        } else if (hlen >= 2 && host[0] == '.') {
+            is_suffix = 1;
+            off = 1;
+        }
+        while (hlen > off && host[hlen - 1] == '.') hlen--;
+        if (hlen <= off) return -EINVAL;
+        r.dlen = (int)(hlen - off);
+        for (i = 0; i < r.dlen; i++) {
+            char c = pxr_lower(host[off + i]);
+            if (c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '*') return -EINVAL;
+            r.domain[i] = c;
+        }
+        r.domain[r.dlen] = 0;
+        r.kind = is_suffix ? PX_RULE_DOMAIN_SUFFIX : PX_RULE_DOMAIN_EXACT;
+    }
+
+    rs->items[rs->count++] = r;
+    return 0;
+}
+
+static int pxr_port_ok(const px_rule_t *r, int port) {
+    if (r->port_lo == 0) return 1;
+    if (port <= 0) return 0;
+    return port >= r->port_lo && port <= r->port_hi;
+}
+
+int px_ruleset_match_addr(const px_ruleset_t *rs, const sy_addr_t *addr, int port) {
+    int fam = 0, i;
+    unsigned char ip[16];
+    if (!rs || !addr || rs->count <= 0) return 0;
+    pxr_norm_addr(addr, &fam, ip);
+    if (fam == 0) return 0;
+    for (i = 0; i < rs->count; i++) {
+        const px_rule_t *r = &rs->items[i];
+        if (!pxr_port_ok(r, port)) continue;
+        if (r->kind == PX_RULE_ANY) return 1;
+        if (r->kind == PX_RULE_IPV4_CIDR && fam == SY_AF_INET4) {
+            if (pxr_cidr_match(ip, r->ip, r->prefix)) return 1;
+        } else if (r->kind == PX_RULE_IPV6_CIDR && fam == SY_AF_INET6) {
+            if (pxr_cidr_match(ip, r->ip, r->prefix)) return 1;
+        }
+    }
+    return 0;
+}
+
+int px_ruleset_match_host(const px_ruleset_t *rs, const char *host, int port) {
+    sy_addr_t addr;
+    char norm[PX_RULE_MAX_HOST];
+    long n, i;
+    if (!rs || !host || !host[0] || rs->count <= 0) return 0;
+
+    /* If host is a literal IP, match via IP/CIDR rules directly */
+    if (sy_addr_parse(&addr, host, 0) == 0 &&
+        (addr.family == SY_AF_INET4 || addr.family == SY_AF_INET6)) {
+        return px_ruleset_match_addr(rs, &addr, port);
+    }
+
+    n = tx_len(host, PX_RULE_MAX_HOST - 1);
+    while (n > 0 && host[n - 1] == '.') n--;
+    if (n <= 0) return 0;
+    for (i = 0; i < n; i++) norm[i] = pxr_lower(host[i]);
+    norm[n] = 0;
+
+    for (i = 0; i < rs->count; i++) {
+        const px_rule_t *r = &rs->items[i];
+        if (!pxr_port_ok(r, port)) continue;
+        if (r->kind == PX_RULE_ANY) return 1;
+        if (r->kind == PX_RULE_DOMAIN_EXACT) {
+            if (n == r->dlen && tx_same(norm, n, r->domain, r->dlen)) return 1;
+        } else if (r->kind == PX_RULE_DOMAIN_SUFFIX) {
+            /* "*.example.com" matches "a.example.com" and "a.b.example.com" (and "example.com"?)
+             * Strict suffix convention: requires subdomain label boundary '.' before suffix. */
+            if (n > r->dlen && norm[n - r->dlen - 1] == '.' &&
+                tx_same(norm + (n - r->dlen), r->dlen, r->domain, r->dlen)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Returns 1 if client address is allowed by Admission, 0 if denied. */
+int px_admission_allow(const px_admission_t *ad, const sy_addr_t *peer) {
+    int hit;
+    if (!ad || !ad->enabled) return 1;
+    hit = px_ruleset_match_addr(&ad->set, peer, 0);
+    return ad->whitelist ? hit : !hit;
+}
+
+/* Evaluates Bypass rules on a target hostname or literal IP.
+ * Returns 1 if bypass triggers (for BLOCK: refuse; for DIRECT: skip chain), 0 otherwise. */
+int px_bypass_match_host(const px_bypass_t *bp, const char *host, int port) {
+    int hit;
+    if (!bp || !bp->enabled) return 0;
+    hit = px_ruleset_match_host(&bp->set, host, port);
+    return bp->reverse ? !hit : hit;
+}
+
+/* Evaluates Bypass IP/CIDR rules on a post-DNS resolved address (DNS Rebinding defense).
+ * Returns 1 if the resolved IP hits the bypass block rule.
+ * Note: for reverse=1 (allowlist mode), only applies if ruleset contains IP rules or ANY. */
+int px_bypass_match_resolved_addr(const px_bypass_t *bp, const sy_addr_t *addr, int port) {
+    int hit;
+    if (!bp || !bp->enabled) return 0;
+    hit = px_ruleset_match_addr(&bp->set, addr, port);
+    if (!bp->reverse) return hit;
+    /* In reverse=1 (destination allowlist), if a domain rule already allowed the hostname,
+     * post-DNS check only rejects if there are IP rules and none matched, OR if the caller
+     * uses non-reverse blocklist. Keep reverse semantics strict: only block on resolved IP
+     * when ruleset has IP rules and resolved IP does NOT match them. */
+    {
+        int i, has_ip_rule = 0;
+        for (i = 0; i < bp->set.count; i++) {
+            if (bp->set.items[i].kind == PX_RULE_IPV4_CIDR ||
+                bp->set.items[i].kind == PX_RULE_IPV6_CIDR) {
+                has_ip_rule = 1;
+                break;
+            }
+        }
+        return has_ip_rule ? !hit : 0;
+    }
+}

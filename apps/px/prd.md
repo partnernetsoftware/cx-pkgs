@@ -38,7 +38,7 @@ The mainline goal of `px` is complete parity with the GOST v3 (`gost.run`) proto
 
 Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in weighted progress), `Planned` (scheduled by phase).
 
-### 2.0 Parity Summary (updated at the close of each phase; P2c)
+### 2.0 Parity Summary (updated at the close of each phase; P3a)
 
 | Category | Total | Strict Done (1.0) | Partial (0.5) | Planned (0.0) | Strict % | Weighted % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -46,8 +46,8 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | Listeners | 27 | 5 | 0 | 22 | 18.5% | 18.5% |
 | Dialers | 21 | 4 | 0 | 17 | 19.0% | 19.0% |
 | Connectors | 11 | 4 | 1 | 6 | 36.4% | 40.9% |
-| Core Mechanisms | 19 | 2 | 6 | 11 | 10.5% | 26.3% |
-| **Total** | **99** | **22** | **8** | **69** | **22.2%** | **26.3%** |
+| Core Mechanisms | 19 | 8 | 5 | 6 | 42.1% | 55.3% |
+| **Total** | **99** | **28** | **7** | **64** | **28.3%** | **31.8%** |
 
 ### 2.1 Handlers (21 / 21 GOST v3 Handlers)
 
@@ -157,18 +157,18 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | Forwarding Chain & Hop | Multi-hop `-F` chains, per-hop transport + protocol layering | Done (P1+P2a) | P1 / P2a |
 | Forwarder & Port Range | Multi-target forwarding + `-L tcp://:8000-8003/...` ranges | Partial (multi-target Done; ranges P3) | P1 / P3 |
 | Auth (`auther`) | Constant-time Basic / SOCKS5 / Relay / protocol auth + file reload | Partial (inline Done; reload P3) | P1 / P3 |
-| Selector & Health Probe | `round` / `rand` / `fifo` / `hash` + `maxFails` / `failTimeout` / active probe | Partial (`round` Done; full P3) | P1 / P3 |
-| Matcher | Rule matching by host, CIDR, port, network for hop/route selection | Planned | P3 |
-| Bypass | Allow/deny destination rules (CIDR, exact/wildcard domain, reverse match) | Planned | P3 |
-| Admission | Client source IP allowlist / denylist | Planned | P3 |
-| Limiter | Connection cap (`--max-conns` Done) + per-service/per-client bandwidth & conn rate limits | Partial (`--max-conns` Done; bandwidth P3) | P1 / P3 |
-| Resolver | Custom DNS client (UDP / TCP / DoT / DoH) with TTL cache & split lookup | Planned | P3 |
-| Hosts | Static host-to-IP mapping table | Planned | P3 |
+| Selector & Health Probe | `round` / `rand` / `fifo` / `hash` + `maxFails` / `failTimeout` / active probe | Done | P1 / P3a |
+| Matcher | Rule matching by host, CIDR, port, network for hop/route selection | Planned | P3b |
+| Bypass | Allow/deny/direct destination rules (CIDR, exact/wildcard domain, reverse match, post-DNS rebinding guard) | Done | P3a |
+| Admission | Client source IP allowlist / denylist (socket peer & verified PROXY src) | Done | P3a |
+| Limiter | Connection cap (`--max-conns`) + non-blocking per-service/per-client bandwidth & conn rate token buckets | Done | P1 / P3a |
+| Resolver | Custom DNS client: single-fd non-blocking UDP mux + TC=1 TCP fallback + TTL/negative cache Done; DoT/DoH in P3b/P4 | Partial (UDP/TCP + cache Done; DoT/DoH P3b) | P3a / P3b |
+| Hosts | Static host-to-IP mapping table (inline + hosts file, multi-IP round-robin) | Done | P3a |
 | Router | Destination CIDR/domain routing table (multi-chain / direct / reject) | Planned | P3 |
 | Ingress | Reverse proxy / tunnel hostname-to-endpoint mapping | Planned | P3 |
 | Reverse Proxy Tunnel + HA | TunnelID/ConnectorID registration over Relay/TLS + multi-tunnel HA | Planned | P3 |
 | Probe Resistance | Active-probe fallback (`fallback=host:port` on non-TLS / TLS 1.2 Done; auth-failure static response P3) | Partial (`fallback` Done; auth-failure P3) | P2c / P3 |
-| PROXY Protocol | HAProxy PROXY protocol v1 & v2 (receive and emit) | Planned | P3 |
+| PROXY Protocol | HAProxy PROXY protocol v1 & v2 (receive with mandatory `pp_trusted` + emit `send_pp`) | Done | P3a |
 | WebAPI | Localhost-default HTTP JSON control API (dynamic config, status, reload) | Planned | P3 |
 | Metrics / Recorder / Observer | Prometheus `/metrics`, structured JSON access logs, connection/traffic counters | Partial (JSON log Done; metrics P3) | P1 / P3 |
 | Service Discovery / External Plugin | HTTP/file-based node discovery and external HTTP/JSON hook plugins | Planned | P4 |

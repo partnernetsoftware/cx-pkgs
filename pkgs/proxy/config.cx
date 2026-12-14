@@ -40,6 +40,12 @@
 #pragma cx use log.log
 #pragma cx use proxy.pxurl
 #pragma cx use proxy.chain
+#pragma cx use proxy.rules
+#pragma cx use proxy.hosts
+#pragma cx use proxy.dns
+#pragma cx use proxy.selector
+#pragma cx use proxy.limiter
+#pragma cx use proxy.proxyproto
 
 enum {
     PX_CFG_MAX_SERVICES = 8
@@ -49,6 +55,15 @@ typedef struct {
     char name[64];
     px_url_t listener;
     px_chain_t chain;
+    px_admission_t *admission;  /* optional owned heap alloc */
+    px_bypass_t *bypass;        /* optional owned heap alloc */
+    px_hosts_t *hosts;          /* optional owned heap alloc */
+    px_dns_cfg_t resolver;      /* inline (~280B) */
+    px_limiter_t *limiter;      /* optional owned heap alloc */
+    px_selector_t selector;     /* inline (~560B) */
+    int pp_mode;                /* PX_PP_OFF|V1|V2|AUTO (default OFF) */
+    int send_pp;                /* PX_PP_OFF|V1|V2 (default OFF) */
+    px_ruleset_t *pp_trusted;   /* mandatory when pp_mode != OFF */
 } px_svc_cfg_t;
 
 typedef struct {
@@ -98,6 +113,20 @@ void px_cfg_init(px_cfg_t *cfg) {
     cfg->default_udp_ttl_ms = 60000;
 }
 
+void px_cfg_free(px_cfg_t *cfg) {
+    int i;
+    if (!cfg) return;
+    for (i = 0; i < cfg->nservices && i < PX_CFG_MAX_SERVICES; i++) {
+        px_svc_cfg_t *s = &cfg->services[i];
+        if (s->admission) { mm_free(s->admission); s->admission = 0; }
+        if (s->bypass) { mm_free(s->bypass); s->bypass = 0; }
+        if (s->hosts) { mm_free(s->hosts); s->hosts = 0; }
+        if (s->limiter) { mm_free(s->limiter); s->limiter = 0; }
+        if (s->pp_trusted) { mm_free(s->pp_trusted); s->pp_trusted = 0; }
+    }
+    cfg->nservices = 0;
+}
+
 int px_cfg_add_service(px_cfg_t *cfg, const char *name, const px_url_t *listener, const px_chain_t *chain) {
     px_svc_cfg_t *s;
     long nlen;
@@ -126,6 +155,227 @@ int px_cfg_add_service(px_cfg_t *cfg, const char *name, const px_url_t *listener
     mm_copy(&s->listener, (long)sizeof(s->listener), listener, (long)sizeof(s->listener));
     if (chain) mm_copy(&s->chain, (long)sizeof(s->chain), chain, (long)sizeof(s->chain));
     else px_chain_init(&s->chain);
+    px_dns_cfg_init(&s->resolver);
+    px_sel_init(&s->selector, listener->ntargets > 0 ? listener->ntargets : 1);
+    s->selector.strategy = listener->sel_strategy;
+    s->selector.max_fails = listener->max_fails;
+    s->selector.fail_timeout_ms = listener->fail_timeout_ms > 0 ? listener->fail_timeout_ms : 30000;
+    s->pp_mode = listener->pp_mode;
+    s->send_pp = listener->send_pp;
+    if (listener->in_bps > 0 || listener->out_bps > 0 || listener->conn_rate > 0) {
+        s->limiter = (px_limiter_t *)mm_zalloc((long)sizeof(px_limiter_t));
+        if (!s->limiter) { cfg->nservices--; return -ENOMEM; }
+        px_lim_init(s->limiter);
+        s->limiter->in_bps = listener->in_bps;
+        s->limiter->out_bps = listener->out_bps;
+        s->limiter->conn_rate = listener->conn_rate;
+        s->limiter->conn_burst = listener->conn_rate > 0 ? listener->conn_rate : 0;
+    }
+    return 0;
+}
+
+static int pxcfg_parse_pp_mode(const char *s, long len, int allow_auto, int *out) {
+    if (!s || len <= 0 || !out) return -EINVAL;
+    if (pxcfg_eq_ci(s, len, "off") || pxcfg_eq_ci(s, len, "0")) { *out = PX_PP_OFF; return 0; }
+    if (pxcfg_eq_ci(s, len, "v1") || pxcfg_eq_ci(s, len, "1")) { *out = PX_PP_V1; return 0; }
+    if (pxcfg_eq_ci(s, len, "v2") || pxcfg_eq_ci(s, len, "2")) { *out = PX_PP_V2; return 0; }
+    if (allow_auto && pxcfg_eq_ci(s, len, "auto")) { *out = PX_PP_AUTO; return 0; }
+    return -EINVAL;
+}
+
+static int pxcfg_load_ruleset_array(const toml_doc_t *doc, const char *sec, const char *key,
+                                    px_ruleset_t *rs, int ip_only) {
+    int n = toml_get_array_len(doc, sec, key), i;
+    if (n < 0) return -ENOENT;
+    for (i = 0; i < n; i++) {
+        const char *rv = 0;
+        long rlen = 0;
+        int rc;
+        if (toml_get_array_str(doc, sec, key, i, &rv, &rlen) != 0) return -EINVAL;
+        rc = px_ruleset_add(rs, rv, rlen);
+        if (rc != 0) return rc;
+        if (ip_only) {
+            int k = rs->items[rs->count - 1].kind;
+            if (k != PX_RULE_IPV4_CIDR && k != PX_RULE_IPV6_CIDR) return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static int pxcfg_load_admission(const toml_doc_t *doc, const char *name, long nlen, px_admission_t **out) {
+    char nb[112], sec[128];
+    int wl = 0, bv = 0, rc;
+    px_admission_t *ad;
+    if (nlen <= 0 || nlen > 100) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, name, nlen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "admission.%s", nb);
+    if (toml_get_bool(doc, sec, "whitelist", &bv) == 0) wl = bv ? 1 : 0;
+    ad = (px_admission_t *)mm_zalloc((long)sizeof(px_admission_t));
+    if (!ad) return -ENOMEM;
+    px_ruleset_init(&ad->set);
+    ad->enabled = 1;
+    ad->whitelist = wl;
+    rc = pxcfg_load_ruleset_array(doc, sec, "rules", &ad->set, 1);
+    if (rc != 0) { mm_free(ad); return rc; }
+    *out = ad;
+    return 0;
+}
+
+static int pxcfg_load_bypass(const toml_doc_t *doc, const char *name, long nlen, px_bypass_t **out) {
+    char nb[112], sec[128];
+    const char *av = 0;
+    long alen = 0;
+    int action = PX_BYPASS_BLOCK, rev = 0, bv = 0, rc;
+    px_bypass_t *bp;
+    if (nlen <= 0 || nlen > 100) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, name, nlen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "bypass.%s", nb);
+    if (toml_get_str(doc, sec, "action", &av, &alen) == 0) {
+        if (pxcfg_eq_ci(av, alen, "block")) action = PX_BYPASS_BLOCK;
+        else if (pxcfg_eq_ci(av, alen, "direct")) action = PX_BYPASS_DIRECT;
+        else return -EINVAL;
+    }
+    if (toml_get_bool(doc, sec, "reverse", &bv) == 0) rev = bv ? 1 : 0;
+    bp = (px_bypass_t *)mm_zalloc((long)sizeof(px_bypass_t));
+    if (!bp) return -ENOMEM;
+    px_ruleset_init(&bp->set);
+    bp->enabled = 1;
+    bp->action = action;
+    bp->reverse = rev;
+    rc = pxcfg_load_ruleset_array(doc, sec, "rules", &bp->set, 0);
+    if (rc != 0) { mm_free(bp); return rc; }
+    *out = bp;
+    return 0;
+}
+
+static int pxcfg_load_hosts(const toml_doc_t *doc, const char *name, long nlen, px_hosts_t **out) {
+    char nb[112], sec[128], fpath[PX_URL_MAX_HOST];
+    const char *fv = 0;
+    long flen = 0;
+    int nm, i, any = 0, rc;
+    px_hosts_t *h;
+    if (nlen <= 0 || nlen > 100) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, name, nlen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "hosts.%s", nb);
+    h = (px_hosts_t *)mm_zalloc((long)sizeof(px_hosts_t));
+    if (!h) return -ENOMEM;
+    px_hosts_init(h);
+    if (toml_get_str(doc, sec, "file", &fv, &flen) == 0) {
+        if (pxcfg_copy(fpath, (long)sizeof fpath, fv, flen) != 0) { mm_free(h); return -ERANGE; }
+        rc = px_hosts_load_file(h, fpath);
+        if (rc != 0) { mm_free(h); return rc; }
+        any = 1;
+    }
+    nm = toml_get_array_len(doc, sec, "mappings");
+    if (nm > 0) {
+        for (i = 0; i < nm; i++) {
+            const char *mv = 0;
+            long mlen = 0;
+            if (toml_get_array_str(doc, sec, "mappings", i, &mv, &mlen) != 0) { mm_free(h); return -EINVAL; }
+            rc = px_hosts_load_text(h, mv, mlen);
+            if (rc != 0) { mm_free(h); return rc; }
+        }
+        any = 1;
+    }
+    if (!any) { mm_free(h); return -ENOENT; }
+    *out = h;
+    return 0;
+}
+
+static int pxcfg_load_resolver(const toml_doc_t *doc, const char *name, long nlen, px_dns_cfg_t *out) {
+    char nb[112], sec[128];
+    int ns, i, rc;
+    long iv = 0;
+    if (nlen <= 0 || nlen > 100) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, name, nlen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "resolver.%s", nb);
+    px_dns_cfg_init(out);
+    if (toml_get_int(doc, sec, "timeout_ms", &iv) == 0) {
+        if (iv <= 0 || iv > 60000) return -EINVAL;
+        out->timeout_ms = iv;
+    }
+    ns = toml_get_array_len(doc, sec, "nameservers");
+    if (ns <= 0) return -ENOENT;
+    for (i = 0; i < ns; i++) {
+        const char *sv = 0;
+        long slen = 0;
+        if (toml_get_array_str(doc, sec, "nameservers", i, &sv, &slen) != 0) return -EINVAL;
+        rc = px_dns_cfg_add_server(out, sv, slen);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+static int pxcfg_load_limiter(const toml_doc_t *doc, const char *name, long nlen, px_limiter_t **out) {
+    char nb[112], sec[128];
+    long in_bps = 0, out_bps = 0, cin = 0, cout = 0, crate = 0, cburst = 0, iv = 0;
+    int any = 0;
+    px_limiter_t *lm;
+    if (nlen <= 0 || nlen > 100) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, name, nlen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "limiter.%s", nb);
+    if (toml_get_int(doc, sec, "in_bps", &iv) == 0) { if (iv < 0) return -EINVAL; in_bps = iv; any = 1; }
+    if (toml_get_int(doc, sec, "out_bps", &iv) == 0) { if (iv < 0) return -EINVAL; out_bps = iv; any = 1; }
+    if (toml_get_int(doc, sec, "client_in_bps", &iv) == 0) { if (iv < 0) return -EINVAL; cin = iv; any = 1; }
+    if (toml_get_int(doc, sec, "client_out_bps", &iv) == 0) { if (iv < 0) return -EINVAL; cout = iv; any = 1; }
+    if (toml_get_int(doc, sec, "conn_rate", &iv) == 0) { if (iv < 0) return -EINVAL; crate = iv; any = 1; }
+    if (toml_get_int(doc, sec, "conn_burst", &iv) == 0) { if (iv < 0) return -EINVAL; cburst = iv; any = 1; }
+    if (!any) return -ENOENT;
+    lm = (px_limiter_t *)mm_zalloc((long)sizeof(px_limiter_t));
+    if (!lm) return -ENOMEM;
+    px_lim_init(lm);
+    lm->in_bps = in_bps;
+    lm->out_bps = out_bps;
+    lm->client_in_bps = cin;
+    lm->client_out_bps = cout;
+    lm->conn_rate = crate;
+    lm->conn_burst = cburst > 0 ? cburst : crate;
+    *out = lm;
+    return 0;
+}
+
+static int pxcfg_load_selector(const toml_doc_t *doc, const char *name, long nlen,
+                               int nnodes, px_selector_t *out) {
+    char nb[112], sec[128];
+    const char *sv = 0;
+    long slen = 0, iv = 0;
+    int strat = PX_SEL_ROUND, mf = 3;
+    long ft = 30000, pi = 0, pt = 1000;
+    int any = 0;
+    if (nlen <= 0 || nlen > 100) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, name, nlen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "selector.%s", nb);
+    if (toml_get_str(doc, sec, "strategy", &sv, &slen) == 0) {
+        if (pxcfg_eq_ci(sv, slen, "round")) strat = PX_SEL_ROUND;
+        else if (pxcfg_eq_ci(sv, slen, "fifo")) strat = PX_SEL_FIFO;
+        else if (pxcfg_eq_ci(sv, slen, "rand")) strat = PX_SEL_RAND;
+        else if (pxcfg_eq_ci(sv, slen, "hash")) strat = PX_SEL_HASH;
+        else return -EINVAL;
+        any = 1;
+    }
+    if (toml_get_int(doc, sec, "max_fails", &iv) == 0) {
+        if (iv < 0 || iv > 1000) return -EINVAL;
+        mf = (int)iv; any = 1;
+    }
+    if (toml_get_int(doc, sec, "fail_timeout_ms", &iv) == 0) {
+        if (iv <= 0) return -EINVAL;
+        ft = iv; any = 1;
+    }
+    if (toml_get_int(doc, sec, "probe_interval_ms", &iv) == 0) {
+        if (iv < 0) return -EINVAL;
+        pi = iv; any = 1;
+    }
+    if (toml_get_int(doc, sec, "probe_timeout_ms", &iv) == 0) {
+        if (iv <= 0) return -EINVAL;
+        pt = iv; any = 1;
+    }
+    if (!any) return -ENOENT;
+    px_sel_init(out, nnodes);
+    out->strategy = strat;
+    out->max_fails = mf;
+    out->fail_timeout_ms = ft;
+    out->probe_interval_ms = pi;
+    out->probe_timeout_ms = pt;
     return 0;
 }
 
@@ -370,12 +620,62 @@ int px_cfg_load_toml(const char *src, long len, px_cfg_t *cfg) {
             }
 
             rc = px_cfg_add_service(cfg, namebuf, u, ch);
-            if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); return rc; }
+            if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+            {
+                px_svc_cfg_t *sc = &cfg->services[cfg->nservices - 1];
+                const char *rv = 0;
+                long rlen = 0;
+                if (toml_get_str(&doc, ssec, "admission", &rv, &rlen) == 0) {
+                    rc = pxcfg_load_admission(&doc, rv, rlen, &sc->admission);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_str(&doc, ssec, "bypass", &rv, &rlen) == 0) {
+                    rc = pxcfg_load_bypass(&doc, rv, rlen, &sc->bypass);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_str(&doc, ssec, "hosts", &rv, &rlen) == 0) {
+                    rc = pxcfg_load_hosts(&doc, rv, rlen, &sc->hosts);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_str(&doc, ssec, "resolver", &rv, &rlen) == 0) {
+                    rc = pxcfg_load_resolver(&doc, rv, rlen, &sc->resolver);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_str(&doc, ssec, "limiter", &rv, &rlen) == 0) {
+                    if (sc->limiter) { mm_free(sc->limiter); sc->limiter = 0; }
+                    rc = pxcfg_load_limiter(&doc, rv, rlen, &sc->limiter);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_str(&doc, ssec, "selector", &rv, &rlen) == 0) {
+                    int nn = sc->listener.ntargets > 0 ? sc->listener.ntargets : 1;
+                    rc = pxcfg_load_selector(&doc, rv, rlen, nn, &sc->selector);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_str(&doc, ssec, "proxy_protocol", &rv, &rlen) == 0) {
+                    rc = pxcfg_parse_pp_mode(rv, rlen, 1, &sc->pp_mode);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_str(&doc, ssec, "send_pp", &rv, &rlen) == 0) {
+                    rc = pxcfg_parse_pp_mode(rv, rlen, 0, &sc->send_pp);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_array_len(&doc, ssec, "pp_trusted") >= 0) {
+                    sc->pp_trusted = (px_ruleset_t *)mm_zalloc((long)sizeof(px_ruleset_t));
+                    if (!sc->pp_trusted) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return -ENOMEM; }
+                    px_ruleset_init(sc->pp_trusted);
+                    rc = pxcfg_load_ruleset_array(&doc, ssec, "pp_trusted", sc->pp_trusted, 1);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                /* Security invariant: inbound PROXY protocol MUST declare non-empty pp_trusted. */
+                if (sc->pp_mode != PX_PP_OFF && (!sc->pp_trusted || sc->pp_trusted->count <= 0)) {
+                    mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg);
+                    return -EINVAL;
+                }
+            }
         }
         mm_free(u);
         mm_free(ch);
     }
-
     toml_free(&doc);
     return 0;
 }

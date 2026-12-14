@@ -1,0 +1,1004 @@
+/* proxy.dns -- RFC 1035 DNS wire codec, bounded TTL/negative cache, and single-socket
+ * non-blocking UDP multiplexer for px's single-threaded evloop (+ on-demand TCP fallback on TC=1).
+ *
+ * Security & architecture invariants:
+ *   - Pure cx, zero libc, zero #include, zero platform #if.
+ *   - Single shared non-blocking UDP socket registered in evloop (1 fd slot out of SY_POLL_MAX=64),
+ *     multiplexed across up to PX_DNS_MAX_INFLIGHT=32 concurrent queries by random 16-bit TXID
+ *     and expected nameserver source address verification.
+ *   - Strict RFC 1035 compression pointer validation: jump target must be strictly backward
+ *     (target < cur) and hop count <= 16 -> impossible to loop or read out of bounds.
+ *   - 128-entry bounded LRU cache supporting positive A/AAAA answers (TTL clamped [5s, 3600s])
+ *     and NXDOMAIN negative entries (30s TTL).
+ *   - TC=1 (truncated UDP reply) or explicit tcp:// nameserver falls back to an on-demand
+ *     2-byte length-prefixed TCP query (RFC 1035 sec.4.2.2) that closes immediately.
+ */
+#pragma cx module dns
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.syscall
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use proxy.evloop
+
+enum {
+    PX_DNS_MAX_SERVERS  = 4,
+    PX_DNS_MAX_ANS      = 4,
+    PX_DNS_CACHE_MAX    = 128,
+    PX_DNS_MAX_INFLIGHT = 32,
+    PX_DNS_MAX_NAME     = 256,
+    PX_DNS_MAX_PKT      = 4096,
+
+    PX_DNS_QTYPE_A      = 1,
+    PX_DNS_QTYPE_AAAA   = 28,
+    PX_DNS_QCLASS_IN    = 1,
+
+    PX_DNS_RCODE_OK       = 0,
+    PX_DNS_RCODE_SERVFAIL = 2,
+    PX_DNS_RCODE_NXDOMAIN = 3,
+
+    PX_DNS_MIN_TTL_S    = 5,
+    PX_DNS_MAX_TTL_S    = 3600,
+    PX_DNS_NEG_TTL_S    = 30,
+
+    PX_DNS_TCP_NONE     = 0,
+    PX_DNS_TCP_CONN     = 1,
+    PX_DNS_TCP_WR       = 2,
+    PX_DNS_TCP_RD       = 3
+};
+
+typedef struct {
+    sy_addr_t addr;
+    int is_tcp; /* 0 = UDP (with TC=1 TCP fallback), 1 = TCP only */
+} px_dns_srv_t;
+
+typedef struct {
+    int enabled;
+    px_dns_srv_t servers[PX_DNS_MAX_SERVERS];
+    int nservers;
+    long timeout_ms; /* default 2000 */
+} px_dns_cfg_t;
+
+typedef struct {
+    int rcode;
+    int tc;
+    int naddrs;
+    sy_addr_t addrs[PX_DNS_MAX_ANS];
+    long ttl_s;
+    int err; /* 0 on valid DNS reply, negative errno on transport/timeout failure */
+} px_dns_res_t;
+
+typedef struct {
+    int used;
+    char name[PX_DNS_MAX_NAME];
+    int nlen;
+    int qtype;
+    int is_neg;
+    int naddrs;
+    sy_addr_t addrs[PX_DNS_MAX_ANS];
+    long expire_ms;
+    long last_used_ms;
+} px_dns_cache_ent_t;
+
+typedef struct {
+    px_dns_cache_ent_t entries[PX_DNS_CACHE_MAX];
+    long hits;
+    long misses;
+} px_dns_cache_t;
+
+typedef struct {
+    unsigned char tx[516];
+    long tx_len;
+    long tx_off;
+    unsigned char rx[PX_DNS_MAX_PKT + 2];
+    long rx_len;
+    long rx_want;
+} px_dns_tcp_buf_t;
+
+typedef struct {
+    int active;
+    unsigned txid;
+    int conn_id;
+    int svc_idx;
+    int qtype;
+    int srv_idx;
+    int force_tcp;
+    int tcp_fd;
+    int tcp_state;
+    long deadline_ms;
+    char qname[PX_DNS_MAX_NAME];
+    px_dns_cfg_t cfg;
+    px_dns_tcp_buf_t *tbuf;
+} px_dns_inflight_t;
+
+typedef struct {
+    int udp_fd;
+    px_ev_t *ev;
+    int tcp_ev_tag;
+    px_dns_inflight_t slots[PX_DNS_MAX_INFLIGHT];
+} px_dns_mux_t;
+
+typedef int (*px_dns_rand_fn)(void *buf, long n);
+static px_dns_rand_fn g_pxd_rand_hook = 0;
+
+void px_dns_set_rand_hook(px_dns_rand_fn fn) {
+    g_pxd_rand_hook = fn;
+}
+
+static int pxd_rand_u16(unsigned *out) {
+    unsigned char b[2];
+    int r;
+    if (!out) return -EINVAL;
+    r = g_pxd_rand_hook ? g_pxd_rand_hook(b, 2) : sy_random(b, 2);
+    if (r != 0) return r < 0 ? r : -EIO;
+    *out = (((unsigned)b[0]) << 8) | (unsigned)b[1];
+    return 0;
+}
+
+static void pxd_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static char pxd_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static unsigned pxd_u16(const unsigned char *p) {
+    return (((unsigned)p[0]) << 8) | (unsigned)p[1];
+}
+
+static unsigned pxd_u32(const unsigned char *p) {
+    return (((unsigned)p[0]) << 24) | (((unsigned)p[1]) << 16) |
+           (((unsigned)p[2]) << 8)  | (unsigned)p[3];
+}
+
+static void pxd_put16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)((v >> 8) & 0xffU);
+    p[1] = (unsigned char)(v & 0xffU);
+}
+
+static int pxd_norm_name(const char *src, char out[PX_DNS_MAX_NAME], int *len_out) {
+    long n, i;
+    if (!src || !src[0]) return -EINVAL;
+    n = tx_len(src, PX_DNS_MAX_NAME);
+    while (n > 0 && src[n - 1] == '.') n--;
+    if (n <= 0 || n > 253) return -EINVAL;
+    for (i = 0; i < n; i++) {
+        char c = pxd_lower(src[i]);
+        if (c <= 0x20 || c >= 0x7f) return -EINVAL;
+        out[i] = c;
+    }
+    out[n] = 0;
+    *len_out = (int)n;
+    return 0;
+}
+
+/* ---- RFC 1035 Wire Codec ---- */
+
+/* Build an RFC 1035 standard query packet (RD=1, QDCOUNT=1). Returns packet length or <0. */
+long px_dns_build_query(unsigned txid, const char *qname, int qtype,
+                        unsigned char *out, long cap) {
+    char norm[PX_DNS_MAX_NAME];
+    int nlen = 0, i = 0;
+    long pos = 12;
+    if (!out || cap < 32 || (qtype != PX_DNS_QTYPE_A && qtype != PX_DNS_QTYPE_AAAA)) return -EINVAL;
+    if (pxd_norm_name(qname, norm, &nlen) != 0) return -EINVAL;
+
+    pxd_zero(out, 12);
+    pxd_put16(out + 0, txid & 0xffffU);
+    out[2] = 0x01; /* QR=0, OPCODE=0, RD=1 */
+    out[3] = 0x00;
+    pxd_put16(out + 4, 1U); /* QDCOUNT = 1 */
+
+    while (i < nlen) {
+        int s = i, llen;
+        while (i < nlen && norm[i] != '.') i++;
+        llen = i - s;
+        if (llen <= 0 || llen > 63) return -EINVAL;
+        if (pos + 1 + llen >= cap) return -ERANGE;
+        out[pos++] = (unsigned char)llen;
+        mm_copy(out + pos, cap - pos, norm + s, llen);
+        pos += llen;
+        if (i < nlen && norm[i] == '.') i++;
+    }
+    if (pos + 5 > cap) return -ERANGE;
+    out[pos++] = 0x00; /* root label */
+    pxd_put16(out + pos, (unsigned)qtype); pos += 2;
+    pxd_put16(out + pos, (unsigned)PX_DNS_QCLASS_IN); pos += 2;
+    return pos;
+}
+
+/* Safely decode a DNS wire name (with strict backward-only compression pointers).
+ * Sets *next_off to the offset immediately following the name in the packet. */
+static int pxd_decode_name(const unsigned char *pkt, long plen, long off,
+                           char *out, long out_cap, long *next_off) {
+    long cur = off, end_off = -1, o = 0;
+    int jumps = 0;
+    if (!pkt || off < 0 || off >= plen) return -EBADMSG;
+
+    for (;;) {
+        unsigned b;
+        if (cur < 0 || cur >= plen) return -EBADMSG;
+        b = (unsigned)pkt[cur];
+        if (b == 0U) {
+            if (end_off < 0) end_off = cur + 1;
+            break;
+        }
+        if ((b & 0xc0U) == 0xc0U) {
+            long target;
+            if (cur + 1 >= plen) return -EBADMSG;
+            target = (long)(((b & 0x3fU) << 8) | (unsigned)pkt[cur + 1]);
+            /* Strict backward-only pointer rule eliminates all cycles deterministically */
+            if (target >= cur || target < 12 || target >= plen) return -EBADMSG;
+            if (++jumps > 16) return -EBADMSG;
+            if (end_off < 0) end_off = cur + 2;
+            cur = target;
+            continue;
+        }
+        if ((b & 0xc0U) != 0U) return -EBADMSG; /* reserved label bits */
+        if (b > 63U || cur + 1 + (long)b > plen) return -EBADMSG;
+        if (out && out_cap > 0) {
+            long k;
+            if (o > 0) {
+                if (o + 1 >= out_cap) return -EBADMSG;
+                out[o++] = '.';
+            }
+            if (o + (long)b >= out_cap) return -EBADMSG;
+            for (k = 0; k < (long)b; k++) {
+                out[o++] = pxd_lower((char)pkt[cur + 1 + k]);
+            }
+        }
+        cur += 1 + (long)b;
+    }
+    if (out && out_cap > 0) out[o] = 0;
+    if (next_off) *next_off = end_off;
+    return 0;
+}
+
+/* Parse an RFC 1035 DNS response and verify TXID, QR=1, and Question match. */
+int px_dns_parse_resp(const unsigned char *pkt, long plen, unsigned expect_txid,
+                      const char *expect_qname, int expect_qtype, px_dns_res_t *out) {
+    unsigned id, flags, qd, an, i;
+    long off = 12;
+    char norm_q[PX_DNS_MAX_NAME], got_q[PX_DNS_MAX_NAME];
+    int norm_len = 0;
+    long min_ttl = PX_DNS_MAX_TTL_S;
+    int got_ttl = 0;
+
+    if (!pkt || plen < 12 || plen > PX_DNS_MAX_PKT || !out) return -EBADMSG;
+    if (pxd_norm_name(expect_qname, norm_q, &norm_len) != 0) return -EINVAL;
+
+    id = pxd_u16(pkt + 0);
+    flags = pxd_u16(pkt + 2);
+    qd = pxd_u16(pkt + 4);
+    an = pxd_u16(pkt + 6);
+
+    if (id != (expect_txid & 0xffffU)) return -EBADMSG;
+    if ((flags & 0x8000U) == 0U) return -EBADMSG; /* must be QR=1 response */
+
+    pxd_zero(out, (long)sizeof(*out));
+    out->rcode = (int)(flags & 0x000fU);
+    out->tc = (flags & 0x0200U) ? 1 : 0;
+
+    /* Validate question section matches our query */
+    if (qd != 1U) return -EBADMSG;
+    if (pxd_decode_name(pkt, plen, off, got_q, (long)sizeof got_q, &off) != 0) return -EBADMSG;
+    if (off + 4 > plen) return -EBADMSG;
+    {
+        long gl = tx_len(got_q, PX_DNS_MAX_NAME);
+        unsigned qt = pxd_u16(pkt + off);
+        unsigned qc = pxd_u16(pkt + off + 2);
+        if (gl != norm_len || !tx_same(got_q, gl, norm_q, norm_len)) return -EBADMSG;
+        if ((int)qt != expect_qtype || (int)qc != PX_DNS_QCLASS_IN) return -EBADMSG;
+    }
+    off += 4;
+
+    if (out->tc) return 0; /* caller handles TCP fallback */
+    if (out->rcode != PX_DNS_RCODE_OK) {
+        out->ttl_s = PX_DNS_NEG_TTL_S;
+        return 0;
+    }
+
+    for (i = 0; i < an && i < 64U; i++) {
+        unsigned rtype, rclass, rdlen;
+        unsigned ttl;
+        if (pxd_decode_name(pkt, plen, off, 0, 0, &off) != 0) return -EBADMSG;
+        if (off + 10 > plen) return -EBADMSG;
+        rtype = pxd_u16(pkt + off);
+        rclass = pxd_u16(pkt + off + 2);
+        ttl = pxd_u32(pkt + off + 4);
+        rdlen = pxd_u16(pkt + off + 8);
+        off += 10;
+        if (off + (long)rdlen > plen) return -EBADMSG;
+
+        if ((int)rclass == PX_DNS_QCLASS_IN && out->naddrs < PX_DNS_MAX_ANS) {
+            if ((int)rtype == PX_DNS_QTYPE_A && rdlen == 4U) {
+                sy_addr_t *a = &out->addrs[out->naddrs++];
+                pxd_zero(a, (long)sizeof(*a));
+                a->family = SY_AF_INET4;
+                mm_copy(a->ip, 16, pkt + off, 4);
+                if (!got_ttl || (long)ttl < min_ttl) { min_ttl = (long)ttl; got_ttl = 1; }
+            } else if ((int)rtype == PX_DNS_QTYPE_AAAA && rdlen == 16U) {
+                sy_addr_t *a = &out->addrs[out->naddrs++];
+                pxd_zero(a, (long)sizeof(*a));
+                a->family = SY_AF_INET6;
+                mm_copy(a->ip, 16, pkt + off, 16);
+                if (!got_ttl || (long)ttl < min_ttl) { min_ttl = (long)ttl; got_ttl = 1; }
+            }
+        }
+        off += (long)rdlen;
+    }
+
+    if (!got_ttl) min_ttl = PX_DNS_MIN_TTL_S;
+    if (min_ttl < PX_DNS_MIN_TTL_S) min_ttl = PX_DNS_MIN_TTL_S;
+    if (min_ttl > PX_DNS_MAX_TTL_S) min_ttl = PX_DNS_MAX_TTL_S;
+    out->ttl_s = min_ttl;
+    return 0;
+}
+
+/* ---- Bounded 128-entry LRU TTL + Negative Cache ---- */
+
+void px_dns_cfg_init(px_dns_cfg_t *c) {
+    if (!c) return;
+    pxd_zero(c, (long)sizeof(*c));
+    c->timeout_ms = 2000;
+}
+
+int px_dns_cfg_add_server(px_dns_cfg_t *c, const char *spec, long slen) {
+    const char *p = spec;
+    long n = slen;
+    int is_tcp = 0;
+    char host[128];
+    int port = 53;
+    long i, col = -1;
+    int colons = 0;
+    sy_addr_t addr;
+
+    if (!c || !spec || c->nservers >= PX_DNS_MAX_SERVERS) return -EINVAL;
+    if (n < 0) n = tx_len(spec, 256);
+    if (n >= 6 && tx_same(p, 6, "tcp://", 6)) { is_tcp = 1; p += 6; n -= 6; }
+    else if (n >= 6 && tx_same(p, 6, "udp://", 6)) { is_tcp = 0; p += 6; n -= 6; }
+    if (n <= 0) return -EINVAL;
+
+    if (p[0] == '[') {
+        long rb = -1;
+        for (i = 1; i < n; i++) if (p[i] == ']') { rb = i; break; }
+        if (rb < 2 || rb - 1 >= (long)sizeof host) return -EINVAL;
+        mm_copy(host, (long)sizeof host, p + 1, rb - 1);
+        host[rb - 1] = 0;
+        if (rb + 1 < n) {
+            long pv = 0;
+            if (p[rb + 1] != ':') return -EINVAL;
+            for (i = rb + 2; i < n; i++) {
+                if (p[i] < '0' || p[i] > '9') return -EINVAL;
+                pv = pv * 10 + (long)(p[i] - '0');
+                if (pv > 65535) return -ERANGE;
+            }
+            if (pv < 1) return -EINVAL;
+            port = (int)pv;
+        }
+    } else {
+        for (i = 0; i < n; i++) if (p[i] == ':') { colons++; col = i; }
+        if (colons == 1 && col > 0 && col + 1 < n) {
+            long pv = 0;
+            for (i = col + 1; i < n; i++) {
+                if (p[i] < '0' || p[i] > '9') return -EINVAL;
+                pv = pv * 10 + (long)(p[i] - '0');
+                if (pv > 65535) return -ERANGE;
+            }
+            if (pv < 1) return -EINVAL;
+            port = (int)pv;
+            n = col;
+        }
+        if (n <= 0 || n >= (long)sizeof host) return -EINVAL;
+        mm_copy(host, (long)sizeof host, p, n);
+        host[n] = 0;
+    }
+
+    if (sy_addr_parse(&addr, host, port) != 0 ||
+        (addr.family != SY_AF_INET4 && addr.family != SY_AF_INET6)) return -EINVAL;
+
+    c->servers[c->nservers].addr = addr;
+    c->servers[c->nservers].is_tcp = is_tcp;
+    c->nservers++;
+    c->enabled = 1;
+    return 0;
+}
+
+void px_dns_cache_init(px_dns_cache_t *c) {
+    if (c) pxd_zero(c, (long)sizeof(*c));
+}
+
+/* Lookup in TTL cache. Returns 1 on hit (out populated), 0 on miss/expired. */
+int px_dns_cache_get(px_dns_cache_t *c, const char *qname, int qtype, long now_ms, px_dns_res_t *out) {
+    char norm[PX_DNS_MAX_NAME];
+    int nlen = 0, i;
+    if (!c || !out || pxd_norm_name(qname, norm, &nlen) != 0) return 0;
+
+    for (i = 0; i < PX_DNS_CACHE_MAX; i++) {
+        px_dns_cache_ent_t *e = &c->entries[i];
+        if (!e->used) continue;
+        if (e->qtype == qtype && e->nlen == nlen && tx_same(e->name, nlen, norm, nlen)) {
+            if (now_ms >= e->expire_ms) {
+                e->used = 0;
+                break;
+            }
+            e->last_used_ms = now_ms;
+            c->hits++;
+            pxd_zero(out, (long)sizeof(*out));
+            if (e->is_neg) {
+                out->rcode = PX_DNS_RCODE_NXDOMAIN;
+                out->naddrs = 0;
+            } else {
+                int k;
+                out->rcode = PX_DNS_RCODE_OK;
+                out->naddrs = e->naddrs;
+                for (k = 0; k < e->naddrs; k++) out->addrs[k] = e->addrs[k];
+            }
+            out->ttl_s = (e->expire_ms - now_ms + 999) / 1000;
+            return 1;
+        }
+    }
+    c->misses++;
+    return 0;
+}
+
+void px_dns_cache_put(px_dns_cache_t *c, const char *qname, int qtype,
+                      const px_dns_res_t *res, long now_ms) {
+    char norm[PX_DNS_MAX_NAME];
+    int nlen = 0, i, slot = -1, lru = 0;
+    long lru_ms = 0, ttl_s;
+    if (!c || !res || res->err != 0) return;
+    if (res->rcode != PX_DNS_RCODE_OK && res->rcode != PX_DNS_RCODE_NXDOMAIN) return;
+    if (pxd_norm_name(qname, norm, &nlen) != 0) return;
+
+    for (i = 0; i < PX_DNS_CACHE_MAX; i++) {
+        px_dns_cache_ent_t *e = &c->entries[i];
+        if (e->used && e->qtype == qtype && e->nlen == nlen && tx_same(e->name, nlen, norm, nlen)) {
+            slot = i;
+            break;
+        }
+        if (!e->used || now_ms >= e->expire_ms) {
+            if (slot < 0) slot = i;
+        } else if (lru_ms == 0 || e->last_used_ms < lru_ms) {
+            lru_ms = e->last_used_ms;
+            lru = i;
+        }
+    }
+    if (slot < 0) slot = lru;
+
+    {
+        px_dns_cache_ent_t *e = &c->entries[slot];
+        int k;
+        pxd_zero(e, (long)sizeof(*e));
+        e->used = 1;
+        mm_copy(e->name, PX_DNS_MAX_NAME, norm, nlen + 1);
+        e->nlen = nlen;
+        e->qtype = qtype;
+        e->is_neg = (res->rcode == PX_DNS_RCODE_NXDOMAIN || res->naddrs == 0) ? 1 : 0;
+        e->naddrs = e->is_neg ? 0 : res->naddrs;
+        for (k = 0; k < e->naddrs && k < PX_DNS_MAX_ANS; k++) e->addrs[k] = res->addrs[k];
+        ttl_s = e->is_neg ? PX_DNS_NEG_TTL_S : res->ttl_s;
+        if (ttl_s < PX_DNS_MIN_TTL_S) ttl_s = PX_DNS_MIN_TTL_S;
+        if (ttl_s > PX_DNS_MAX_TTL_S) ttl_s = PX_DNS_MAX_TTL_S;
+        e->expire_ms = now_ms + ttl_s * 1000L;
+        e->last_used_ms = now_ms;
+    }
+}
+
+/* ---- On-demand TCP DNS Query (RFC 1035 sec.4.2.2; used only on TC=1 or explicit tcp://) ---- */
+
+static int pxd_tcp_recv_exact(int fd, unsigned char *buf, long n, sy_deadline_t dl) {
+    long got = 0;
+    while (got < n) {
+        long r = sy_tcp_recv_until(fd, buf + got, n - got, dl);
+        if (r <= 0) return r < 0 ? (int)r : -ECONNRESET;
+        got += r;
+    }
+    return 0;
+}
+
+int px_dns_query_tcp_once(const sy_addr_t *srv, const char *qname, int qtype,
+                          long timeout_ms, px_dns_res_t *out) {
+    unsigned char qbuf[516], rbuf[PX_DNS_MAX_PKT];
+    unsigned char hdr2[2];
+    unsigned txid = 0;
+    long qlen, rlen;
+    int fd, rrc;
+    sy_deadline_t dl;
+
+    if (!srv || !out) return -EINVAL;
+    pxd_zero(out, (long)sizeof(*out));
+    rrc = pxd_rand_u16(&txid);
+    if (rrc != 0) {
+        out->err = rrc;
+        return rrc; /* fail-closed: never fall back to predictable TXID */
+    }
+    qlen = px_dns_build_query(txid, qname, qtype, qbuf + 2, (long)sizeof(qbuf) - 2);
+    if (qlen < 0) return (int)qlen;
+    pxd_put16(qbuf, (unsigned)qlen);
+
+    if (timeout_ms <= 0) timeout_ms = 2000;
+    dl = sy_deadline_in(timeout_ms);
+    fd = sy_tcp_connect_until(srv, dl);
+    if (fd < 0) { out->err = fd; return fd; }
+    if (sy_tcp_send_until(fd, qbuf, qlen + 2, dl) != qlen + 2 ||
+        pxd_tcp_recv_exact(fd, hdr2, 2, dl) != 0) {
+        sy_close(fd);
+        out->err = -EIO;
+        return -EIO;
+    }
+    rlen = (long)pxd_u16(hdr2);
+    if (rlen < 12 || rlen > PX_DNS_MAX_PKT ||
+        pxd_tcp_recv_exact(fd, rbuf, rlen, dl) != 0) {
+        sy_close(fd);
+        out->err = -EBADMSG;
+        return -EBADMSG;
+    }
+    sy_close(fd);
+    {
+        int rc = px_dns_parse_resp(rbuf, rlen, txid, qname, qtype, out);
+        if (rc != 0) { out->err = rc; return rc; }
+    }
+    return 0;
+}
+
+/* ---- Non-Blocking Single-UDP + Async-TCP DNS Multiplexer (for evloop) ---- */
+
+static int pxd_addr_eq(const sy_addr_t *a, const sy_addr_t *b) {
+    if (!a || !b || a->family != b->family || a->port != b->port) return 0;
+    if (a->family == SY_AF_INET4) return mm_same(a->ip, b->ip, 4);
+    if (a->family == SY_AF_INET6) return mm_same(a->ip, b->ip, 16);
+    return 0;
+}
+
+/* Allocate a cryptographically random 16-bit TXID that does not collide with active slots.
+ * Fail-closed: if sy_random fails or no unique ID is drawn, returns negative errno and never
+ * falls back to any constant or counter. */
+static int pxd_alloc_txid(const px_dns_mux_t *m, unsigned *out) {
+    int tries, i;
+    if (!m || !out) return -EINVAL;
+    for (tries = 0; tries < 32; tries++) {
+        unsigned id = 0;
+        int clash = 0;
+        int rc = pxd_rand_u16(&id);
+        if (rc != 0) return rc;
+        if (id == 0U) continue;
+        for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+            if (m->slots[i].active && m->slots[i].txid == id) { clash = 1; break; }
+        }
+        if (!clash) {
+            *out = id;
+            return 0;
+        }
+    }
+    return -EAGAIN;
+}
+
+static void pxd_slot_close_tcp(px_dns_mux_t *m, px_dns_inflight_t *sl) {
+    if (!sl) return;
+    if (sl->tcp_fd >= 0) {
+        if (m && m->ev) px_ev_del(m->ev, sl->tcp_fd);
+        sy_close(sl->tcp_fd);
+        sl->tcp_fd = -1;
+    }
+    sl->tcp_state = PX_DNS_TCP_NONE;
+    if (sl->tbuf) {
+        mm_free(sl->tbuf);
+        sl->tbuf = 0;
+    }
+}
+
+static void pxd_slot_free(px_dns_mux_t *m, px_dns_inflight_t *sl) {
+    if (!sl) return;
+    pxd_slot_close_tcp(m, sl);
+    sl->active = 0;
+}
+
+void px_dns_mux_init(px_dns_mux_t *m) {
+    int i;
+    if (!m) return;
+    pxd_zero(m, (long)sizeof(*m));
+    m->udp_fd = -1;
+    for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+        m->slots[i].tcp_fd = -1;
+    }
+}
+
+void px_dns_mux_bind_ev(px_dns_mux_t *m, px_ev_t *ev, int tcp_ev_tag) {
+    if (!m) return;
+    m->ev = ev;
+    m->tcp_ev_tag = tcp_ev_tag;
+}
+
+int px_dns_mux_open(px_dns_mux_t *m) {
+    sy_addr_t any;
+    int fd;
+    if (!m) return -EINVAL;
+    if (m->udp_fd >= 0) return m->udp_fd;
+    pxd_zero(&any, (long)sizeof any);
+    any.family = SY_AF_INET4;
+    any.port = 0;
+    fd = sy_udp_bind(&any);
+    if (fd < 0) return fd;
+    if (px_set_nonblock(fd) < 0) { sy_close(fd); return -EIO; }
+    m->udp_fd = fd;
+    return fd;
+}
+
+void px_dns_mux_close(px_dns_mux_t *m) {
+    int i;
+    if (!m) return;
+    for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+        pxd_slot_free(m, &m->slots[i]);
+    }
+    if (m->udp_fd >= 0) { sy_close(m->udp_fd); m->udp_fd = -1; }
+    pxd_zero(m->slots, (long)sizeof(m->slots));
+    for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+        m->slots[i].tcp_fd = -1;
+    }
+}
+
+void px_dns_mux_cancel_conn(px_dns_mux_t *m, int conn_id) {
+    int i;
+    if (!m || conn_id < 0) return;
+    for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+        if (m->slots[i].active && m->slots[i].conn_id == conn_id) {
+            pxd_slot_free(m, &m->slots[i]);
+        }
+    }
+}
+
+static int pxd_start_slot_tcp(px_dns_mux_t *m, int slot_idx, long now_ms) {
+    px_dns_inflight_t *sl = &m->slots[slot_idx];
+    const px_dns_srv_t *sv = &sl->cfg.servers[sl->srv_idx];
+    px_dns_tcp_buf_t *tb;
+    long qlen;
+    int fd, in_prog = 0, ev_mask;
+
+    if (!m->ev) return -EINVAL;
+    tb = (px_dns_tcp_buf_t *)mm_zalloc((long)sizeof(px_dns_tcp_buf_t));
+    if (!tb) return -ENOMEM;
+
+    qlen = px_dns_build_query(sl->txid, sl->qname, sl->qtype, tb->tx + 2, 514);
+    if (qlen < 0) { mm_free(tb); return (int)qlen; }
+    pxd_put16(tb->tx, (unsigned)qlen);
+    tb->tx_len = qlen + 2;
+    tb->tx_off = 0;
+
+    fd = px_tcp_connect_start_nb(&sv->addr, &in_prog);
+    if (fd < 0) { mm_free(tb); return fd; }
+
+    sl->tbuf = tb;
+    sl->tcp_fd = fd;
+    sl->tcp_state = in_prog ? PX_DNS_TCP_CONN : PX_DNS_TCP_WR;
+    sl->deadline_ms = now_ms + (sl->cfg.timeout_ms > 0 ? sl->cfg.timeout_ms : 2000);
+
+    if (!in_prog) {
+        while (tb->tx_off < tb->tx_len) {
+            long w = sy_send(fd, tb->tx + tb->tx_off, tb->tx_len - tb->tx_off);
+            if (w > 0) {
+                tb->tx_off += w;
+            } else if (w == -EAGAIN || w == -EWOULDBLOCK) {
+                break;
+            } else {
+                pxd_slot_close_tcp(m, sl);
+                return w < 0 ? (int)w : -EIO;
+            }
+        }
+        if (tb->tx_off >= tb->tx_len) {
+            sl->tcp_state = PX_DNS_TCP_RD;
+        }
+    }
+
+    ev_mask = (sl->tcp_state == PX_DNS_TCP_RD) ? PX_EV_READ : PX_EV_WRITE;
+    if (px_ev_add(m->ev, fd, ev_mask, m->tcp_ev_tag, slot_idx) != 0) {
+        pxd_slot_close_tcp(m, sl);
+        return -ENOSPC;
+    }
+    return 0;
+}
+
+static int pxd_start_slot(px_dns_mux_t *m, int slot_idx, long now_ms) {
+    px_dns_inflight_t *sl;
+    const px_dns_srv_t *sv;
+    int rc;
+
+    if (!m || slot_idx < 0 || slot_idx >= PX_DNS_MAX_INFLIGHT) return -EINVAL;
+    sl = &m->slots[slot_idx];
+    if (sl->srv_idx < 0 || sl->srv_idx >= sl->cfg.nservers) return -EINVAL;
+    pxd_slot_close_tcp(m, sl);
+
+    rc = pxd_alloc_txid(m, &sl->txid);
+    if (rc != 0) return rc; /* fail-closed: never send a packet without cryptographic random TXID */
+
+    sv = &sl->cfg.servers[sl->srv_idx];
+    if (sv->is_tcp || sl->force_tcp) {
+        return pxd_start_slot_tcp(m, slot_idx, now_ms);
+    }
+
+    {
+        unsigned char qbuf[512];
+        long qlen;
+        if (m->udp_fd < 0 && px_dns_mux_open(m) < 0) return -EIO;
+        qlen = px_dns_build_query(sl->txid, sl->qname, sl->qtype, qbuf, (long)sizeof qbuf);
+        if (qlen < 0) return (int)qlen;
+        if (sy_udp_send_to(m->udp_fd, qbuf, qlen, &sv->addr) < 0) return -EIO;
+        sl->deadline_ms = now_ms + (sl->cfg.timeout_ms > 0 ? sl->cfg.timeout_ms : 2000);
+    }
+    return 0;
+}
+
+/* Advance slot to next nameserver asynchronously, or finish with error if exhausted.
+ * Returns 0 if next nameserver is now in flight, 1 if slot finished with *out_res populated. */
+static int pxd_failover_or_finish(px_dns_mux_t *m, int slot_idx, long now_ms,
+                                  int last_err, px_dns_res_t *out_res) {
+    px_dns_inflight_t *sl = &m->slots[slot_idx];
+    pxd_slot_close_tcp(m, sl);
+    while (sl->srv_idx + 1 < sl->cfg.nservers) {
+        int rc;
+        sl->srv_idx++;
+        sl->force_tcp = 0;
+        rc = pxd_start_slot(m, slot_idx, now_ms);
+        if (rc == 0) return 0;
+        last_err = rc;
+    }
+    if (out_res) {
+        pxd_zero(out_res, (long)sizeof(*out_res));
+        out_res->err = last_err ? last_err : -EHOSTUNREACH;
+    }
+    pxd_slot_free(m, sl);
+    return 1;
+}
+
+/* Submit an async DNS lookup (both UDP and TCP servers are strictly non-blocking).
+ * Returns:
+ *   1 = completed immediately (cache hit; *imm_res populated)
+ *   0 = queued asynchronously on m->udp_fd or evloop TCP fd (caller waits in PX_ST_DNS_WAIT)
+ *  <0 = error (random failure, no free inflight slot, or transport start failure) */
+int px_dns_mux_submit(px_dns_mux_t *m, const px_dns_cfg_t *cfg, px_dns_cache_t *cache,
+                      const char *qname, int qtype, int conn_id, int svc_idx,
+                      long now_ms, px_dns_res_t *imm_res) {
+    char norm[PX_DNS_MAX_NAME];
+    int nlen = 0, i, slot = -1, rc;
+    if (!m || !cfg || !cfg->enabled || cfg->nservers <= 0 || !imm_res) return -EINVAL;
+    if (pxd_norm_name(qname, norm, &nlen) != 0) return -EINVAL;
+
+    if (cache && px_dns_cache_get(cache, norm, qtype, now_ms, imm_res) == 1) {
+        return 1;
+    }
+
+    for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+        if (!m->slots[i].active) { slot = i; break; }
+    }
+    if (slot < 0) return -ENOSPC;
+
+    {
+        px_dns_inflight_t *sl = &m->slots[slot];
+        pxd_zero(sl, (long)sizeof(*sl));
+        sl->active = 1;
+        sl->tcp_fd = -1;
+        sl->conn_id = conn_id;
+        sl->svc_idx = svc_idx;
+        sl->qtype = qtype;
+        sl->srv_idx = 0;
+        mm_copy(sl->qname, PX_DNS_MAX_NAME, norm, nlen + 1);
+        sl->cfg = *cfg;
+        rc = pxd_start_slot(m, slot, now_ms);
+        if (rc == 0) return 0;
+        if (pxd_failover_or_finish(m, slot, now_ms, rc, imm_res) == 0) return 0;
+        return rc < 0 ? rc : -EIO;
+    }
+}
+
+/* Drain all pending UDP responses on m->udp_fd without blocking.
+ * Writes completed (conn_id, res) pairs into done_cids/done_res up to cap; returns count. */
+int px_dns_mux_on_readable(px_dns_mux_t *m, px_dns_cache_t *cache, long now_ms,
+                           int *done_cids, px_dns_res_t *done_res, int cap) {
+    unsigned char pkt[PX_DNS_MAX_PKT];
+    sy_addr_t from;
+    int ndone = 0;
+    if (!m || m->udp_fd < 0) return 0;
+
+    for (;;) {
+        long r = sy_udp_recv_from(m->udp_fd, pkt, (long)sizeof pkt, &from, 0);
+        unsigned id;
+        int i, match = -1;
+        px_dns_res_t res;
+
+        if (r < 0) {
+            if (r == -EAGAIN || r == -EWOULDBLOCK || r == -ETIMEDOUT) break;
+            break;
+        }
+        if (r < 12) continue;
+        id = pxd_u16(pkt);
+
+        for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+            px_dns_inflight_t *sl = &m->slots[i];
+            if (!sl->active || sl->tcp_fd >= 0 || sl->txid != id) continue;
+            if (!pxd_addr_eq(&from, &sl->cfg.servers[sl->srv_idx].addr)) continue;
+            match = i;
+            break;
+        }
+        if (match < 0) continue;
+
+        {
+            px_dns_inflight_t *sl = &m->slots[match];
+            int cid = sl->conn_id;
+            if (px_dns_parse_resp(pkt, r, sl->txid, sl->qname, sl->qtype, &res) != 0) {
+                continue; /* ignore spoofed/corrupt packet; keep waiting until deadline */
+            }
+            if (res.tc) {
+                /* RFC 1035 TC=1 truncated reply: escalate asynchronously to non-blocking TCP on evloop */
+                int rc;
+                sl->force_tcp = 1;
+                rc = pxd_start_slot(m, match, now_ms);
+                if (rc == 0) continue;
+                if (pxd_failover_or_finish(m, match, now_ms, rc, &res) == 0) continue;
+                if (ndone < cap) {
+                    done_cids[ndone] = cid;
+                    done_res[ndone] = res;
+                    ndone++;
+                }
+                continue;
+            }
+            if (res.rcode == PX_DNS_RCODE_SERVFAIL && sl->srv_idx + 1 < sl->cfg.nservers) {
+                if (pxd_failover_or_finish(m, match, now_ms, -EIO, &res) == 0) continue;
+            } else {
+                if (cache && res.err == 0) {
+                    px_dns_cache_put(cache, sl->qname, sl->qtype, &res, now_ms);
+                }
+                pxd_slot_free(m, sl);
+            }
+            if (ndone < cap) {
+                done_cids[ndone] = cid;
+                done_res[ndone] = res;
+                ndone++;
+            }
+        }
+    }
+    return ndone;
+}
+
+/* Drive non-blocking TCP DNS state machine (connect -> 2-byte len write -> 2-byte len read).
+ * Returns 1 if the slot completed (*done_cid and *done_res populated), 0 if still pending. */
+int px_dns_mux_on_tcp(px_dns_mux_t *m, px_dns_cache_t *cache, int slot_idx, int revents,
+                      long now_ms, int *done_cid, px_dns_res_t *done_res) {
+    px_dns_inflight_t *sl;
+    px_dns_tcp_buf_t *tb;
+    px_dns_res_t res;
+    int cid;
+
+    if (!m || slot_idx < 0 || slot_idx >= PX_DNS_MAX_INFLIGHT) return 0;
+    sl = &m->slots[slot_idx];
+    if (!sl->active || sl->tcp_fd < 0 || !sl->tbuf) return 0;
+    tb = sl->tbuf;
+    cid = sl->conn_id;
+
+    if (revents & (PX_EV_ERR | PX_EV_NVAL)) {
+        if (pxd_failover_or_finish(m, slot_idx, now_ms, -EIO, &res) == 0) return 0;
+        if (done_cid) *done_cid = cid;
+        if (done_res) *done_res = res;
+        return 1;
+    }
+
+    if (sl->tcp_state == PX_DNS_TCP_CONN) {
+        int rc = px_tcp_connect_check(sl->tcp_fd);
+        if (rc < 0) {
+            if (pxd_failover_or_finish(m, slot_idx, now_ms, rc, &res) == 0) return 0;
+            if (done_cid) *done_cid = cid;
+            if (done_res) *done_res = res;
+            return 1;
+        }
+        sl->tcp_state = PX_DNS_TCP_WR;
+    }
+
+    if (sl->tcp_state == PX_DNS_TCP_WR) {
+        while (tb->tx_off < tb->tx_len) {
+            long w = sy_send(sl->tcp_fd, tb->tx + tb->tx_off, tb->tx_len - tb->tx_off);
+            if (w > 0) {
+                tb->tx_off += w;
+            } else if (w == -EAGAIN || w == -EWOULDBLOCK) {
+                return 0;
+            } else {
+                int err = w < 0 ? (int)w : -EIO;
+                if (pxd_failover_or_finish(m, slot_idx, now_ms, err, &res) == 0) return 0;
+                if (done_cid) *done_cid = cid;
+                if (done_res) *done_res = res;
+                return 1;
+            }
+        }
+        sl->tcp_state = PX_DNS_TCP_RD;
+        if (m->ev) px_ev_mod(m->ev, sl->tcp_fd, PX_EV_READ);
+    }
+
+    if (sl->tcp_state == PX_DNS_TCP_RD) {
+        for (;;) {
+            long target = tb->rx_want > 0 ? tb->rx_want : 2;
+            long r;
+            if (tb->rx_len < target) {
+                r = sy_recv(sl->tcp_fd, tb->rx + tb->rx_len, target - tb->rx_len);
+                if (r > 0) {
+                    tb->rx_len += r;
+                } else if (r == -EAGAIN || r == -EWOULDBLOCK) {
+                    return 0;
+                } else {
+                    int err = r < 0 ? (int)r : -ECONNRESET;
+                    if (pxd_failover_or_finish(m, slot_idx, now_ms, err, &res) == 0) return 0;
+                    if (done_cid) *done_cid = cid;
+                    if (done_res) *done_res = res;
+                    return 1;
+                }
+            }
+            if (tb->rx_want == 0 && tb->rx_len >= 2) {
+                long rlen = (long)pxd_u16(tb->rx);
+                if (rlen < 12 || rlen > PX_DNS_MAX_PKT) {
+                    if (pxd_failover_or_finish(m, slot_idx, now_ms, -EBADMSG, &res) == 0) return 0;
+                    if (done_cid) *done_cid = cid;
+                    if (done_res) *done_res = res;
+                    return 1;
+                }
+                tb->rx_want = 2 + rlen;
+                continue;
+            }
+            if (tb->rx_want > 0 && tb->rx_len >= tb->rx_want) {
+                int prc = px_dns_parse_resp(tb->rx + 2, tb->rx_want - 2,
+                                            sl->txid, sl->qname, sl->qtype, &res);
+                if (prc != 0 || (res.rcode == PX_DNS_RCODE_SERVFAIL && sl->srv_idx + 1 < sl->cfg.nservers)) {
+                    int err = prc != 0 ? prc : -EIO;
+                    if (pxd_failover_or_finish(m, slot_idx, now_ms, err, &res) == 0) return 0;
+                } else {
+                    if (cache && res.err == 0) {
+                        px_dns_cache_put(cache, sl->qname, sl->qtype, &res, now_ms);
+                    }
+                    pxd_slot_free(m, sl);
+                }
+                if (done_cid) *done_cid = cid;
+                if (done_res) *done_res = res;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Drive query timeouts and nameserver failover (UDP and TCP) from evloop timer tick. */
+int px_dns_mux_tick(px_dns_mux_t *m, px_dns_cache_t *cache, long now_ms,
+                    int *done_cids, px_dns_res_t *done_res, int cap) {
+    int i, ndone = 0;
+    (void)cache;
+    if (!m) return 0;
+    for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+        px_dns_inflight_t *sl = &m->slots[i];
+        int cid;
+        px_dns_res_t res;
+        if (!sl->active || now_ms < sl->deadline_ms) continue;
+        cid = sl->conn_id;
+        if (pxd_failover_or_finish(m, i, now_ms, -ETIMEDOUT, &res) == 1) {
+            if (ndone < cap) {
+                done_cids[ndone] = cid;
+                done_res[ndone] = res;
+                ndone++;
+            }
+        }
+    }
+    return ndone;
+}
+
+long px_dns_mux_next_deadline_ms(const px_dns_mux_t *m, long now_ms) {
+    int i;
+    long best = -1;
+    if (!m) return -1;
+    for (i = 0; i < PX_DNS_MAX_INFLIGHT; i++) {
+        if (!m->slots[i].active) continue;
+        long d = m->slots[i].deadline_ms - now_ms;
+        if (d < 5) d = 5;
+        if (best < 0 || d < best) best = d;
+    }
+    return best;
+}

@@ -17,7 +17,7 @@
 - **Remote DNS preservation**: when forwarding through `-F` chains, target hostnames are passed verbatim to the last hop (`ATYP=DOMAIN` for SOCKS5, `host:port` for HTTP `CONNECT`), avoiding local DNS leaks.
 - **Credential redaction**: listener/forwarder URLs logged at startup or error time redact embedded `user:pass@` via `px_url_redact`.
 
-## Implemented Features (P1 + P2a + P2b-1 + P2c)
+## Implemented Features (P1 + P2a + P2b-1 + P2c + P3a)
 
 | Feature | CLI Example | Status |
 | --- | --- | --- |
@@ -36,7 +36,12 @@
 | TLS 1.3 server listeners (`tls`, `https`, `socks5+tls`, `http+tls`) | `px -L socks5+tls://:8443?cert=fullchain.pem&key=priv.pem&fallback=127.0.0.1:80` | P2c |
 | WSS client & server transports (`wss`, `socks5+wss`, `http+wss`) | `px -L socks5+wss://:8443/ws?cert=c.pem&key=k.pem` / `-F socks5+wss://node:8443/ws?ca=ca.pem` | P2a / P2c |
 | Constant-time signing (`crypto.ed25519sign`, `crypto.p256ct`) | Ed25519 (RFC 8032) & P-256 ECDSA (RFC 6979) with zero `crypto.bn`/`crypto.p256` imports | P2c |
-| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c |
+| Admission & Bypass (CIDR/domain/port + post-DNS rebinding guard) | TOML `[admission.*]` / `[bypass.*]` (`action = "block"|"direct"`, `reverse`) | P3a |
+| Hosts & Async Resolver (single-fd UDP + TC=1 TCP + TTL/neg cache) | TOML `[hosts.*]` / `[resolver.*]` | P3a |
+| Selector (`round`/`fifo`/`rand`/`hash` + circuit breaker + active probe) | TOML `[selector.*]` or `?strategy=fifo&max_fails=2&fail_timeout=5s` | P3a |
+| Non-blocking Limiter (service/client bps + conn rate) | TOML `[limiter.*]` or `?in_bps=65536&out_bps=65536&conn_rate=20` | P3a |
+| HAProxy PROXY protocol v1/v2 (inbound + outbound) | TOML `proxy_protocol = "auto"`, mandatory `pp_trusted = ["127.0.0.1/32"]`, `send_pp = "v2"` | P3a |
+| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a |
 
 ## Query & TOML Parameters
 
@@ -84,7 +89,14 @@ cx pkgs/proxy/check-tlsserver.cx
 cx apps/px/tests/check-px-p1.cx
 cx apps/px/tests/check-px-p2a.cx
 cx apps/px/tests/check-px-p2b.cx
+cx pkgs/proxy/check-rules.cx
+cx pkgs/proxy/check-hosts.cx
+cx pkgs/proxy/check-proxyproto.cx
+cx pkgs/proxy/check-selector.cx
+cx pkgs/proxy/check-limiter.cx
+cx pkgs/proxy/check-dns.cx
 cx apps/px/tests/check-px-p2c.cx
+cx apps/px/tests/check-px-p3a.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)

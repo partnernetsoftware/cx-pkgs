@@ -1,0 +1,291 @@
+/* proxy.proxyproto -- HAProxy PROXY protocol v1 (text) and v2 (binary) streaming codec.
+ *
+ * Implements the official HAProxy PROXY protocol specification (v1 & v2):
+ *   - v1: "PROXY <TCP4|TCP6|UNKNOWN>[ <src> <dst> <sport> <dport>]\r\n" (max 107 bytes)
+ *   - v2: 12-byte magic signature + ver/cmd + fam/proto + 16-bit payload len + addr + TLVs
+ *
+ * Security invariants:
+ *   - Pure cx, zero libc, zero heap allocation, zero #include, zero platform #if.
+ *   - Strict v1 length (<= 107B) and port validation (no leading zeros, 1..65535).
+ *   - Strict v2 payload length cap (<= 512B) to prevent memory amplification.
+ *   - Preserves exact consumed byte count so trailing TLS/WS/proxy bytes remain intact.
+ */
+#pragma cx module proxyproto
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sysx.net
+
+enum {
+    PX_PP_OFF  = 0,
+    PX_PP_V1   = 1,
+    PX_PP_V2   = 2,
+    PX_PP_AUTO = 3,
+
+    PX_PP_V1_MAX  = 107,
+    PX_PP_V2_SIG  = 12,
+    PX_PP_V2_HDR  = 16,
+    PX_PP_V2_MAX_PAYLOAD = 512,
+
+    PX_PP_CMD_LOCAL = 0,
+    PX_PP_CMD_PROXY = 1
+};
+
+typedef struct {
+    int version;     /* 1 or 2 */
+    int cmd;         /* PX_PP_CMD_LOCAL (or v1 UNKNOWN) vs PX_PP_CMD_PROXY */
+    int has_addrs;   /* 1 if src/dst populated */
+    sy_addr_t src;
+    sy_addr_t dst;
+} px_pp_hdr_t;
+
+static const unsigned char PX_PP_V2_MAGIC[12] = {
+    0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a
+};
+
+static void pxpp_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static int pxpp_parse_port_strict(const char *s, long n, int *out) {
+    long v = 0, i;
+    if (!s || n <= 0 || n > 5) return -EBADMSG;
+    if (n > 1 && s[0] == '0') return -EBADMSG; /* HAProxy v1 forbids leading zeros */
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -EBADMSG;
+        v = v * 10 + (long)(s[i] - '0');
+    }
+    if (v < 1 || v > 65535) return -EBADMSG;
+    *out = (int)v;
+    return 0;
+}
+
+static int pxpp_parse_v1(const unsigned char *buf, long len, px_pp_hdr_t *out, long *consumed) {
+    long crlf = -1, i, p;
+    static const unsigned char pfx[6] = { 'P', 'R', 'O', 'X', 'Y', ' ' };
+    char tok[5][64];
+    long tlen[5];
+    int ntok = 0;
+    int fam_expect = 0;
+    int sp = 0, dp = 0;
+
+    if (len < 6) {
+        for (i = 0; i < len; i++) if (buf[i] != pfx[i]) return -EPROTO;
+        return 0;
+    }
+    if (!mm_same(buf, pfx, 6)) return -EPROTO;
+
+    {
+        long lim = len < PX_PP_V1_MAX ? len : PX_PP_V1_MAX;
+        for (i = 6; i + 1 < lim; i++) {
+            if (buf[i] == '\r' && buf[i + 1] == '\n') { crlf = i; break; }
+            if (buf[i] == '\r' || buf[i] == '\n' || buf[i] == 0) return -EBADMSG;
+        }
+    }
+    if (crlf < 0) {
+        if (len >= PX_PP_V1_MAX) return -EBADMSG;
+        return 0; /* need more bytes */
+    }
+
+    /* Split single-space-delimited tokens between offset 6 and crlf */
+    p = 6;
+    while (p < crlf) {
+        long s = p;
+        if (ntok >= 5) return -EBADMSG;
+        while (p < crlf && buf[p] != ' ') p++;
+        if (p == s || p - s >= 64) return -EBADMSG;
+        mm_copy(tok[ntok], 64, buf + s, p - s);
+        tok[ntok][p - s] = 0;
+        tlen[ntok] = p - s;
+        ntok++;
+        if (p < crlf) {
+            if (buf[p] != ' ') return -EBADMSG;
+            p++;
+            if (p == crlf) return -EBADMSG; /* trailing space */
+        }
+    }
+
+    pxpp_zero(out, (long)sizeof(*out));
+    out->version = 1;
+    *consumed = crlf + 2;
+
+    if (ntok >= 1 && tlen[0] == 7 && tx_same(tok[0], 7, "UNKNOWN", 7)) {
+        out->cmd = PX_PP_CMD_LOCAL;
+        out->has_addrs = 0;
+        return 1;
+    }
+
+    if (ntok != 5) return -EBADMSG;
+    if (tlen[0] == 4 && tx_same(tok[0], 4, "TCP4", 4)) fam_expect = SY_AF_INET4;
+    else if (tlen[0] == 4 && tx_same(tok[0], 4, "TCP6", 4)) fam_expect = SY_AF_INET6;
+    else return -EBADMSG;
+
+    if (pxpp_parse_port_strict(tok[3], tlen[3], &sp) != 0 ||
+        pxpp_parse_port_strict(tok[4], tlen[4], &dp) != 0) return -EBADMSG;
+    if (sy_addr_parse(&out->src, tok[1], sp) != 0 || out->src.family != fam_expect) return -EBADMSG;
+    if (sy_addr_parse(&out->dst, tok[2], dp) != 0 || out->dst.family != fam_expect) return -EBADMSG;
+
+    out->cmd = PX_PP_CMD_PROXY;
+    out->has_addrs = 1;
+    return 1;
+}
+
+static int pxpp_parse_v2(const unsigned char *buf, long len, px_pp_hdr_t *out, long *consumed) {
+    long i, plen, total;
+    unsigned ver_cmd, ver, cmd, fam_proto, fam, proto;
+
+    if (len < PX_PP_V2_SIG) {
+        for (i = 0; i < len; i++) if (buf[i] != PX_PP_V2_MAGIC[i]) return -EPROTO;
+        return 0;
+    }
+    if (!mm_same(buf, PX_PP_V2_MAGIC, PX_PP_V2_SIG)) return -EPROTO;
+    if (len < PX_PP_V2_HDR) return 0;
+
+    ver_cmd = (unsigned)buf[12];
+    ver = (ver_cmd >> 4) & 0x0fU;
+    cmd = ver_cmd & 0x0fU;
+    if (ver != 2U) return -EPROTO;
+    if (cmd != PX_PP_CMD_LOCAL && cmd != PX_PP_CMD_PROXY) return -EBADMSG;
+
+    fam_proto = (unsigned)buf[13];
+    fam = (fam_proto >> 4) & 0x0fU;
+    proto = fam_proto & 0x0fU;
+    if (fam > 3U || proto > 2U) return -EBADMSG;
+
+    plen = (((long)buf[14]) << 8) | (long)buf[15];
+    if (plen > PX_PP_V2_MAX_PAYLOAD) return -EBADMSG;
+    total = PX_PP_V2_HDR + plen;
+    if (len < total) return 0; /* wait for complete header + TLVs */
+
+    pxpp_zero(out, (long)sizeof(*out));
+    out->version = 2;
+    out->cmd = (int)cmd;
+    *consumed = total;
+
+    if (cmd == PX_PP_CMD_LOCAL || fam == 0U || fam == 3U) {
+        out->has_addrs = 0;
+        return 1;
+    }
+
+    if (fam == 1U) { /* AF_INET: 4 src + 4 dst + 2 sport + 2 dport = 12 bytes */
+        if (plen < 12) return -EBADMSG;
+        out->src.family = SY_AF_INET4;
+        out->dst.family = SY_AF_INET4;
+        mm_copy(out->src.ip, 16, buf + 16, 4);
+        mm_copy(out->dst.ip, 16, buf + 20, 4);
+        out->src.port = (int)((((unsigned)buf[24]) << 8) | (unsigned)buf[25]);
+        out->dst.port = (int)((((unsigned)buf[26]) << 8) | (unsigned)buf[27]);
+        out->has_addrs = 1;
+        return 1;
+    }
+    if (fam == 2U) { /* AF_INET6: 16 src + 16 dst + 2 sport + 2 dport = 36 bytes */
+        if (plen < 36) return -EBADMSG;
+        out->src.family = SY_AF_INET6;
+        out->dst.family = SY_AF_INET6;
+        mm_copy(out->src.ip, 16, buf + 16, 16);
+        mm_copy(out->dst.ip, 16, buf + 32, 16);
+        out->src.port = (int)((((unsigned)buf[48]) << 8) | (unsigned)buf[49]);
+        out->dst.port = (int)((((unsigned)buf[50]) << 8) | (unsigned)buf[51]);
+        out->has_addrs = 1;
+        return 1;
+    }
+    return -EBADMSG;
+}
+
+/* Streaming parse of PROXY protocol header in MODE (PX_PP_V1 / PX_PP_V2 / PX_PP_AUTO).
+ * Returns: 1 = complete header parsed (*consumed set), 0 = need more data, <0 = error. */
+int px_pp_parse(const unsigned char *buf, long len, int mode, px_pp_hdr_t *out, long *consumed) {
+    if (!buf || len < 0 || !out || !consumed) return -EINVAL;
+    *consumed = 0;
+    if (len == 0) return 0;
+    if (mode == PX_PP_V1) return pxpp_parse_v1(buf, len, out, consumed);
+    if (mode == PX_PP_V2) return pxpp_parse_v2(buf, len, out, consumed);
+    if (mode == PX_PP_AUTO) {
+        if (buf[0] == 'P') return pxpp_parse_v1(buf, len, out, consumed);
+        if (buf[0] == 0x0d) return pxpp_parse_v2(buf, len, out, consumed);
+        return -EPROTO;
+    }
+    return -EINVAL;
+}
+
+static int pxpp_fmt_ip(const sy_addr_t *a, char *out, unsigned long cap) {
+    if (a->family == SY_AF_INET4) {
+        return tx_fmt(out, cap, "%u.%u.%u.%u",
+                      (unsigned)a->ip[0], (unsigned)a->ip[1],
+                      (unsigned)a->ip[2], (unsigned)a->ip[3]);
+    }
+    if (a->family == SY_AF_INET6) {
+        unsigned w[8];
+        int i;
+        for (i = 0; i < 8; i++) {
+            w[i] = (((unsigned)a->ip[i * 2]) << 8) | (unsigned)a->ip[i * 2 + 1];
+        }
+        return tx_fmt(out, cap, "%x:%x:%x:%x:%x:%x:%x:%x",
+                      w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+    return -EAFNOSUPPORT;
+}
+
+/* Encode HAProxy PROXY protocol v1 header. Returns byte length or negative errno. */
+long px_pp_encode_v1(unsigned char *out, long cap, const sy_addr_t *src, const sy_addr_t *dst) {
+    char sstr[64], dstr[64];
+    int n;
+    if (!out || cap < 16) return -ERANGE;
+    if (!src || !dst || src->family != dst->family ||
+        (src->family != SY_AF_INET4 && src->family != SY_AF_INET6)) {
+        static const char unk[] = "PROXY UNKNOWN\r\n";
+        if (cap < 15) return -ERANGE;
+        mm_copy(out, cap, unk, 15);
+        return 15;
+    }
+    if (pxpp_fmt_ip(src, sstr, (unsigned long)sizeof sstr) <= 0 ||
+        pxpp_fmt_ip(dst, dstr, (unsigned long)sizeof dstr) <= 0) return -EINVAL;
+    n = tx_fmt((char *)out, (unsigned long)cap, "PROXY %s %s %s %d %d\r\n",
+               src->family == SY_AF_INET4 ? "TCP4" : "TCP6",
+               sstr, dstr,
+               src->port > 0 ? src->port : 1,
+               dst->port > 0 ? dst->port : 1);
+    if (n <= 0 || n >= cap || n > PX_PP_V1_MAX) return -ERANGE;
+    return (long)n;
+}
+
+/* Encode HAProxy PROXY protocol v2 header. Returns byte length or negative errno. */
+long px_pp_encode_v2(unsigned char *out, long cap, const sy_addr_t *src, const sy_addr_t *dst) {
+    if (!out || cap < PX_PP_V2_HDR) return -ERANGE;
+    mm_copy(out, cap, PX_PP_V2_MAGIC, PX_PP_V2_SIG);
+    if (!src || !dst || src->family != dst->family ||
+        (src->family != SY_AF_INET4 && src->family != SY_AF_INET6)) {
+        out[12] = 0x20; /* ver=2, cmd=LOCAL */
+        out[13] = 0x00;
+        out[14] = 0x00;
+        out[15] = 0x00;
+        return PX_PP_V2_HDR;
+    }
+    out[12] = 0x21; /* ver=2, cmd=PROXY */
+    if (src->family == SY_AF_INET4) {
+        if (cap < 28) return -ERANGE;
+        out[13] = 0x11; /* AF_INET + STREAM */
+        out[14] = 0x00;
+        out[15] = 12;
+        mm_copy(out + 16, cap - 16, src->ip, 4);
+        mm_copy(out + 20, cap - 20, dst->ip, 4);
+        out[24] = (unsigned char)((src->port >> 8) & 0xff);
+        out[25] = (unsigned char)(src->port & 0xff);
+        out[26] = (unsigned char)((dst->port >> 8) & 0xff);
+        out[27] = (unsigned char)(dst->port & 0xff);
+        return 28;
+    }
+    if (cap < 52) return -ERANGE;
+    out[13] = 0x21; /* AF_INET6 + STREAM */
+    out[14] = 0x00;
+    out[15] = 36;
+    mm_copy(out + 16, cap - 16, src->ip, 16);
+    mm_copy(out + 32, cap - 32, dst->ip, 16);
+    out[48] = (unsigned char)((src->port >> 8) & 0xff);
+    out[49] = (unsigned char)(src->port & 0xff);
+    out[50] = (unsigned char)((dst->port >> 8) & 0xff);
+    out[51] = (unsigned char)(dst->port & 0xff);
+    return 52;
+}

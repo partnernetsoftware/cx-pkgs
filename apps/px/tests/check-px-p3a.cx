@@ -1,0 +1,936 @@
+/* Offline loopback E2E and negative test suite for px P3a (Control Plane & Rules):
+ *   - Admission whitelist/denylist (direct socket peer & post-PROXY-protocol peer)
+ *   - PROXY protocol v1/v2/auto inbound parsing + mandatory pp_trusted anti-spoofing
+ *   - PROXY protocol v1/v2 outbound emission (send_pp)
+ *   - Bypass block/direct + mandatory post-DNS IP re-check (DNS Rebinding negative test)
+ *   - Static Hosts mapping (inline)
+ *   - Single-fd non-blocking UDP DNS mux + timeout failover + TC=1 TCP fallback + non-blocking concurrency
+ *   - Selector round-robin + circuit breaker failover across dead/live targets
+ *   - Non-blocking Limiter (byte-rate SHA-256 lossless pacing + conn_rate burst rejection)
+ *   - Startup negative controls: inbound proxy_protocol without pp_trusted refused (-EINVAL / rc=2)
+ *
+ * Pure cx, zero external tools, loopback 127.0.0.1 only.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.httpproxy
+#pragma cx use proxy.rules
+#pragma cx use proxy.hosts
+#pragma cx use proxy.dns
+#pragma cx use proxy.selector
+#pragma cx use proxy.limiter
+#pragma cx use proxy.proxyproto
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static px_srv_t *g_child_srv;
+
+static void child_stop_sig(int sig) {
+    (void)sig;
+    if (g_child_srv) px_srv_stop(g_child_srv);
+}
+
+static void noop_sink(const char *data, long len, void *ctx) {
+    (void)data; (void)len; (void)ctx;
+}
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact(int fd, void *buf, long n, long timeout_ms) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0;
+    sy_deadline_t dl = sy_deadline_in(timeout_ms);
+    while (got < n) {
+        long r = sy_tcp_recv_until(fd, p + got, n - got, dl);
+        if (r <= 0) return -1;
+        got += r;
+    }
+    return 0;
+}
+
+static long recv_until_eof_or(int fd, unsigned char *buf, long cap, long timeout_ms) {
+    long got = 0;
+    long end = sy_now_ms() + timeout_ms;
+    while (got < cap && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd;
+        p.events = SY_POLLIN;
+        p.revents = 0;
+        long rem = end - sy_now_ms();
+        if (rem <= 0) break;
+        int pr = sy_poll(&p, 1, rem > 50 ? 50 : rem);
+        if (pr <= 0) continue;
+        long r = sy_recv(fd, buf + got, cap - got);
+        if (r <= 0) break;
+        got += r;
+    }
+    return got;
+}
+
+static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long pos = 0, end = sy_now_ms() + timeout_ms;
+    while (pos + 1 < cap && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 20) <= 0) continue;
+        long r = sy_read(fd, buf + pos, 1);
+        if (r <= 0) break;
+        if (buf[pos] == '\n') { buf[pos] = 0; return pos; }
+        pos++;
+    }
+    buf[pos] = 0;
+    return -1;
+}
+
+static int parse_ports_line(const char *s, int *out, int max) {
+    int cnt = 0;
+    long i = 0;
+    while (s[i] && cnt < max) {
+        while (s[i] == ' ' || s[i] == '\t') i++;
+        if (!s[i]) break;
+        int v = 0;
+        if (s[i] < '0' || s[i] > '9') return -1;
+        while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+        out[cnt++] = v;
+    }
+    return cnt;
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) {
+        sy_signal(pid, SIGTERM);
+        sy_wait(pid, 0);
+    }
+}
+
+/* ---------- Mock backend 1: tagged echo servers A, B + PROXY-protocol-inspecting echo P ---------- */
+static int backends_child(void *arg) {
+    (void)arg;
+    int lfA = sy_tcp_listen(0, 16);
+    int lfB = sy_tcp_listen(0, 16);
+    int lfP = sy_tcp_listen(0, 16);
+    int lfDead = sy_tcp_listen(0, 4);
+    int dead_port;
+    char line[128];
+    long n;
+    if (lfA < 0 || lfB < 0 || lfP < 0 || lfDead < 0) return 1;
+    dead_port = sy_tcp_port(lfDead);
+    sy_close(lfDead); /* guaranteed ECONNREFUSED port */
+
+    px_set_nonblock(lfA);
+    px_set_nonblock(lfB);
+    px_set_nonblock(lfP);
+
+    n = tx_fmt(line, (unsigned long)sizeof line, "%d %d %d %d\n",
+               sy_tcp_port(lfA), sy_tcp_port(lfB), sy_tcp_port(lfP), dead_port);
+    sy_write_all(1, line, n);
+
+    for (;;) {
+        sy_pollfd_t pf[3];
+        pf[0].fd = lfA; pf[0].events = SY_POLLIN; pf[0].revents = 0;
+        pf[1].fd = lfB; pf[1].events = SY_POLLIN; pf[1].revents = 0;
+        pf[2].fd = lfP; pf[2].events = SY_POLLIN; pf[2].revents = 0;
+        if (sy_poll(pf, 3, 100) <= 0) continue;
+
+        /* Echo A: prefixes "A:" on first chunk, then pure echo */
+        if (pf[0].revents & SY_POLLIN) {
+            int c = sy_tcp_accept(lfA, 100);
+            if (c >= 0) {
+                unsigned char *buf = (unsigned char *)mm_alloc(32768);
+                int first = 1;
+                if (buf) {
+                    for (;;) {
+                        long r = sy_tcp_recv_until(c, buf, 32768, sy_deadline_in(3000));
+                        if (r <= 0) break;
+                        if (first && r >= 4 && mm_same(buf, "TAG?", 4)) {
+                            sy_tcp_send_until(c, "A:", 2, sy_deadline_in(2000));
+                            sy_tcp_send_until(c, buf, r, sy_deadline_in(2000));
+                        } else {
+                            sy_tcp_send_until(c, buf, r, sy_deadline_in(2000));
+                        }
+                        first = 0;
+                    }
+                    mm_free(buf);
+                }
+                sy_close(c);
+            }
+        }
+        /* Echo B: prefixes "B:" on TAG? */
+        if (pf[1].revents & SY_POLLIN) {
+            int c = sy_tcp_accept(lfB, 100);
+            if (c >= 0) {
+                unsigned char buf[1024];
+                long r = sy_tcp_recv_until(c, buf, (long)sizeof buf, sy_deadline_in(2000));
+                if (r > 0) {
+                    if (r >= 4 && mm_same(buf, "TAG?", 4)) sy_tcp_send_until(c, "B:", 2, sy_deadline_in(2000));
+                    sy_tcp_send_until(c, buf, r, sy_deadline_in(2000));
+                }
+                sy_close(c);
+            }
+        }
+        /* Echo P: parses inbound PROXY v1/v2 header and echoes "PPv<ver>:<ip>:<port>:<payload>" */
+        if (pf[2].revents & SY_POLLIN) {
+            int c = sy_tcp_accept(lfP, 100);
+            if (c >= 0) {
+                unsigned char buf[1024];
+                long got = 0;
+                while (got < (long)sizeof buf) {
+                    long r = sy_tcp_recv_until(c, buf + got, (long)sizeof buf - got, sy_deadline_in(1000));
+                    if (r <= 0) break;
+                    got += r;
+                    px_pp_hdr_t hdr;
+                    long cons = 0;
+                    int pr = px_pp_parse(buf, got, PX_PP_AUTO, &hdr, &cons);
+                    if (pr == 1 && got > cons) {
+                        char out[512];
+                        long on = tx_fmt(out, (unsigned long)sizeof out, "PPv%d:%u.%u.%u.%u:%d:",
+                                         hdr.version,
+                                         (unsigned)hdr.src.ip[0], (unsigned)hdr.src.ip[1],
+                                         (unsigned)hdr.src.ip[2], (unsigned)hdr.src.ip[3],
+                                         hdr.src.port);
+                        sy_tcp_send_until(c, out, on, sy_deadline_in(2000));
+                        sy_tcp_send_until(c, buf + cons, got - cons, sy_deadline_in(2000));
+                        break;
+                    }
+                    if (pr < 0) break;
+                }
+                sy_close(c);
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---------- Mock backend 2: UDP + TCP RFC 1035 DNS server + blackhole UDP port ---------- */
+static long build_dns_reply(const unsigned char *q, long qlen, int force_tcp_only,
+                            unsigned char *out, long cap, int *delay_ms_out) {
+    /* Parse QNAME from query */
+    char name[256];
+    long pos = 12, npos = 0;
+    int is_nx = 0, is_tc = 0;
+    unsigned char ip[4];
+    *delay_ms_out = 0;
+    if (qlen < 17 || cap < 256) return -1;
+    while (pos < qlen && q[pos] != 0) {
+        int ll = q[pos++];
+        if (ll <= 0 || pos + ll >= qlen || npos + ll + 2 >= (long)sizeof name) return -1;
+        if (npos > 0) name[npos++] = '.';
+        mm_copy(name + npos, (long)sizeof name - npos, q + pos, ll);
+        npos += ll;
+        pos += ll;
+    }
+    name[npos] = 0;
+    if (pos + 5 > qlen) return -1;
+    long qend = pos + 5;
+
+    ip[0] = 127; ip[1] = 0; ip[2] = 0; ip[3] = 1;
+    if (tx_same(name, npos, "ok.test", 7) ||
+        tx_same(name, npos, "rebind.test", 11)) {
+        /* 127.0.0.1 */
+    } else if (tx_same(name, npos, "slow.test", 9)) {
+        *delay_ms_out = 110;
+    } else if (tx_same(name, npos, "slowtcp.test", 12)) {
+        *delay_ms_out = 250;
+    } else if (tx_same(name, npos, "big.test", 8)) {
+        if (!force_tcp_only) is_tc = 1;
+    } else {
+        is_nx = 1;
+    }
+
+    mm_copy(out, cap, q, qend);
+    out[2] = (unsigned char)(0x81 | (is_tc ? 0x02 : 0x00)); /* QR=1, RD=1, optional TC=1 */
+    out[3] = (unsigned char)(0x80 | (is_nx ? 0x03 : 0x00)); /* RA=1, RCODE */
+    out[6] = 0; out[7] = (unsigned char)((is_nx || is_tc) ? 0 : 1); /* ANCOUNT */
+    out[8] = 0; out[9] = 0; out[10] = 0; out[11] = 0;
+    if (is_nx || is_tc) return qend;
+
+    /* Answer RR: compression pointer 0xC00C, TYPE=A, CLASS=IN, TTL=60, RDLEN=4, 127.0.0.1 */
+    long p = qend;
+    out[p++] = 0xc0; out[p++] = 0x0c;
+    out[p++] = 0x00; out[p++] = 0x01;
+    out[p++] = 0x00; out[p++] = 0x01;
+    out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x3c;
+    out[p++] = 0x00; out[p++] = 0x04;
+    out[p++] = ip[0]; out[p++] = ip[1]; out[p++] = ip[2]; out[p++] = ip[3];
+    return p;
+}
+
+typedef struct {
+    int active;
+    long send_at_ms;
+    sy_addr_t to;
+    unsigned char pkt[512];
+    long len;
+} delayed_dns_t;
+
+typedef struct {
+    int active;
+    int fd;
+    long send_at_ms;
+    unsigned char pkt[514];
+    long len;
+} delayed_tcp_dns_t;
+
+static int dns_child(void *arg) {
+    (void)arg;
+    sy_addr_t ba, la_u, la_d;
+    int ufd, tfd, dead_ufd;
+    char line[128];
+    long n;
+    delayed_dns_t delayed[4];
+    delayed_tcp_dns_t delayed_tcp[4];
+    int i;
+    mm_fill(delayed, (long)sizeof delayed, 0, (long)sizeof delayed);
+    mm_fill(delayed_tcp, (long)sizeof delayed_tcp, 0, (long)sizeof delayed_tcp);
+
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    ufd = sy_udp_bind(&ba);
+    dead_ufd = sy_udp_bind(&ba); /* bound but never replies -> blackhole */
+    tfd = sy_tcp_listen(0, 16);
+    if (ufd < 0 || dead_ufd < 0 || tfd < 0) return 1;
+    sy_sock_local(ufd, &la_u);
+    sy_sock_local(dead_ufd, &la_d);
+    px_set_nonblock(tfd);
+
+    /* Ensure TCP port == UDP port? Not required if resolver lists UDP + separate or we reuse?
+     * Wait: TC=1 TCP fallback dials the SAME server's ip:port over TCP!
+     * So bind TCP first on port P, then bind UDP on exact same port P! */
+    sy_close(ufd);
+    {
+        sy_addr_t same;
+        sy_addr_loopback(&same, SY_AF_INET4, sy_tcp_port(tfd));
+        ufd = sy_udp_bind(&same);
+        if (ufd < 0) return 2;
+        la_u = same;
+    }
+
+    n = tx_fmt(line, (unsigned long)sizeof line, "%d %d\n", la_u.port, la_d.port);
+    sy_write_all(1, line, n);
+
+    for (;;) {
+        sy_pollfd_t pf[2];
+        long now;
+        pf[0].fd = ufd; pf[0].events = SY_POLLIN; pf[0].revents = 0;
+        pf[1].fd = tfd; pf[1].events = SY_POLLIN; pf[1].revents = 0;
+        sy_poll(pf, 2, 10);
+        now = sy_now_ms();
+
+        /* Flush delayed UDP and TCP replies */
+        for (i = 0; i < 4; i++) {
+            if (delayed[i].active && now >= delayed[i].send_at_ms) {
+                sy_udp_send_to(ufd, delayed[i].pkt, delayed[i].len, &delayed[i].to);
+                delayed[i].active = 0;
+            }
+            if (delayed_tcp[i].active && now >= delayed_tcp[i].send_at_ms) {
+                sy_tcp_send_until(delayed_tcp[i].fd, delayed_tcp[i].pkt, delayed_tcp[i].len,
+                                  sy_deadline_in(1000));
+                sy_close(delayed_tcp[i].fd);
+                delayed_tcp[i].active = 0;
+            }
+        }
+
+        if (pf[0].revents & SY_POLLIN) {
+            unsigned char q[512], r[512];
+            sy_addr_t from;
+            long ql = px_udp_recv_nb(ufd, q, (long)sizeof q, &from);
+            if (ql > 12) {
+                int dms = 0;
+                long rl = build_dns_reply(q, ql, 0, r, (long)sizeof r, &dms);
+                if (rl > 0) {
+                    if (dms > 0) {
+                        for (i = 0; i < 4; i++) {
+                            if (!delayed[i].active) {
+                                delayed[i].active = 1;
+                                delayed[i].send_at_ms = now + dms;
+                                delayed[i].to = from;
+                                mm_copy(delayed[i].pkt, 512, r, rl);
+                                delayed[i].len = rl;
+                                break;
+                            }
+                        }
+                    } else {
+                        sy_udp_send_to(ufd, r, rl, &from);
+                    }
+                }
+            }
+        }
+        if (pf[1].revents & SY_POLLIN) {
+            int c = sy_tcp_accept(tfd, 50);
+            if (c >= 0) {
+                unsigned char hdr[2], q[512], r[514];
+                int deferred = 0;
+                if (recv_exact(c, hdr, 2, 1000) == 0) {
+                    long ql = (((long)hdr[0]) << 8) | (long)hdr[1];
+                    if (ql > 12 && ql <= 512 && recv_exact(c, q, ql, 1000) == 0) {
+                        int dms = 0;
+                        long rl = build_dns_reply(q, ql, 1, r + 2, 512, &dms);
+                        if (rl > 0) {
+                            r[0] = (unsigned char)((rl >> 8) & 0xff);
+                            r[1] = (unsigned char)(rl & 0xff);
+                            if (dms > 0) {
+                                for (i = 0; i < 4; i++) {
+                                    if (!delayed_tcp[i].active) {
+                                        delayed_tcp[i].active = 1;
+                                        delayed_tcp[i].fd = c;
+                                        delayed_tcp[i].send_at_ms = sy_now_ms() + dms;
+                                        mm_copy(delayed_tcp[i].pkt, 514, r, rl + 2);
+                                        delayed_tcp[i].len = rl + 2;
+                                        deferred = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!deferred) {
+                                sy_tcp_send_until(c, r, rl + 2, sy_deadline_in(1000));
+                            }
+                        }
+                    }
+                }
+                if (!deferred) sy_close(c);
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---------- px child runner ---------- */
+typedef struct {
+    const char *toml;
+    long toml_len;
+} px_child_args_t;
+
+static int px_srv_child(void *arg) {
+    px_child_args_t *a = (px_child_args_t *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int i, rc;
+    char line[256];
+    long n = 0;
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    rc = px_cfg_load_toml(a->toml, a->toml_len, cfg);
+    if (rc != 0) {
+        n = tx_fmt(line, (unsigned long)sizeof line, "ERR TOML %d\n", rc);
+        sy_write_all(1, line, n);
+        px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+        return 2;
+    }
+    log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) { px_cfg_free(cfg); mm_free(cfg); mm_free(lg); return 1; }
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop_sig);
+    rc = px_srv_start(srv);
+    if (rc != 0) {
+        n = tx_fmt(line, (unsigned long)sizeof line, "ERR START %d\n", rc);
+        sy_write_all(1, line, n);
+        px_srv_free(srv); px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+        return 2;
+    }
+    for (i = 0; i < cfg->nservices; i++) {
+        n += tx_fmt(line + n, (unsigned long)(sizeof(line) - (unsigned long)n),
+                    i == 0 ? "%d" : " %d", px_srv_bound_port(srv, i));
+    }
+    line[n++] = '\n';
+    sy_write_all(1, line, n);
+    px_srv_run(srv);
+    px_srv_free(srv);
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return 0;
+}
+
+/* ---------- Helper: SOCKS5 connect with optional leading PROXY header ---------- */
+static int s5_connect_raw(int fd, const char *host, int port, unsigned char *rep_out) {
+    unsigned char g[3] = { 0x05, 0x01, 0x00 };
+    unsigned char gr[2], req[300], rh[4], tail[300];
+    long rlen;
+    if (send_all(fd, g, 3, 2000) != 0) return -1;
+    if (recv_exact(fd, gr, 2, 2000) != 0) return -1;
+    if (gr[0] != 0x05 || gr[1] != 0x00) return -2;
+    rlen = px_s5_build_connect_req(req, (long)sizeof req, host, port);
+    if (rlen <= 0) return -3;
+    if (send_all(fd, req, rlen, 2000) != 0) return -4;
+    if (recv_exact(fd, rh, 4, 3000) != 0) return -5;
+    if (rep_out) *rep_out = rh[1];
+    if (rh[3] == 0x01) { if (recv_exact(fd, tail, 6, 2000) != 0) return -6; }
+    else if (rh[3] == 0x04) { if (recv_exact(fd, tail, 18, 2000) != 0) return -6; }
+    else if (rh[3] == 0x03) {
+        unsigned char dl = 0;
+        if (recv_exact(fd, &dl, 1, 2000) != 0) return -6;
+        if (recv_exact(fd, tail, (long)dl + 2, 2000) != 0) return -6;
+    }
+    return rh[1] == 0x00 ? 0 : 1;
+}
+
+static int http_connect_echo(int px_port, const char *host, int dst_port, const char *msg, char *out, long cap) {
+    int fd = sy_tcp_connect(px_port);
+    char req[512], resp[512];
+    long rn, got = 0;
+    if (fd < 0) return -1;
+    rn = tx_fmt(req, (unsigned long)sizeof req, "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n",
+                host, dst_port, host, dst_port);
+    if (send_all(fd, req, rn, 2000) != 0) { sy_close(fd); return -2; }
+    /* Read until \r\n\r\n */
+    while (got + 1 < (long)sizeof resp) {
+        long r = sy_tcp_recv_until(fd, resp + got, 1, sy_deadline_in(3000));
+        if (r <= 0) break;
+        got += r;
+        if (got >= 4 && resp[got - 4] == '\r' && resp[got - 3] == '\n' &&
+            resp[got - 2] == '\r' && resp[got - 1] == '\n') break;
+    }
+    resp[got] = 0;
+    if (got < 12 || !mm_same(resp, "HTTP/1.1 200", 12)) { sy_close(fd); return -3; }
+    {
+        long mlen = tx_len(msg, 256);
+        if (send_all(fd, msg, mlen, 2000) != 0) { sy_close(fd); return -4; }
+        sy_shutdown(fd, SY_SHUT_WR);
+        long r = recv_until_eof_or(fd, (unsigned char *)out, cap - 1, 2000);
+        sy_close(fd);
+        if (r <= 0) return -5;
+        out[r] = 0;
+        return (int)r;
+    }
+}
+
+int main(void) {
+    int bp[2] = {-1, -1}, dp[2] = {-1, -1}, pp[2] = {-1, -1};
+    int bpid = -1, dpid = -1, ppid = -1;
+    int bports[4] = {0, 0, 0, 0};
+    int dports[2] = {0, 0};
+    int pxports[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    char line[256];
+    char *toml = (char *)mm_zalloc(16384);
+    px_child_args_t pargs;
+
+    tk_begin("px-p3a.");
+    sy_sig_ignore(SIGPIPE);
+
+    /* 1. Start mock echo/PP backends + mock UDP/TCP DNS server */
+    bpid = sy_fork_session(backends_child, 0, bp);
+    tk_ok(bpid > 0 && read_line_fd(bp[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, bports, 4) == 4 && bports[0] > 0 && bports[1] > 0 && bports[2] > 0,
+          "start-mock-backends");
+
+    dpid = sy_fork_session(dns_child, 0, dp);
+    tk_ok(dpid > 0 && read_line_fd(dp[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, dports, 2) == 2 && dports[0] > 0 && dports[1] > 0,
+          "start-mock-dns");
+
+    /* 2. Build TOML covering all 8 P3a control-plane services (including async tcp:// DNS) */
+    {
+        long n = 0;
+        n += tx_fmt(toml + n, (unsigned long)(16384 - n),
+            "[px]\nmax_conns = 24\n"
+            "services = [\"ad_deny\", \"ad_pp\", \"pp_untrusted\", \"bypass_rebind\", \"hosts_dns\", \"sel_fwd\", \"lim_svc\", \"tcp_dns\"]\n"
+            "[admission.ad_only_198]\nwhitelist = true\nrules = [\"198.51.100.0/24\"]\n"
+            "[bypass.bp_rebind]\naction = \"block\"\nreverse = false\nrules = [\"*.blocked.test\", \"127.0.0.1/32\"]\n"
+            "[hosts.h_local]\nmappings = [\"127.0.0.1 local.hosts\"]\n"
+            "[resolver.r_failover]\nnameservers = [\"127.0.0.1:%d\", \"127.0.0.1:%d\"]\ntimeout_ms = 160\n"
+            "[resolver.r_direct]\nnameservers = [\"127.0.0.1:%d\"]\ntimeout_ms = 1000\n"
+            "[resolver.r_tcp]\nnameservers = [\"tcp://127.0.0.1:%d\"]\ntimeout_ms = 2000\n"
+            "[selector.sel_rr]\nstrategy = \"round\"\nmax_fails = 1\nfail_timeout_ms = 5000\n"
+            "[limiter.lim_16k]\nin_bps = 16384\nout_bps = 16384\nconn_rate = 2\nconn_burst = 2\n",
+            dports[1], dports[0], dports[0], dports[0]);
+        n += tx_fmt(toml + n, (unsigned long)(16384 - n),
+            "[service.ad_deny]\nurl = \"socks5://127.0.0.1:0\"\nadmission = \"ad_only_198\"\n"
+            "[service.ad_pp]\nurl = \"socks5://127.0.0.1:0\"\nadmission = \"ad_only_198\"\n"
+            "proxy_protocol = \"auto\"\npp_trusted = [\"127.0.0.1/32\"]\nsend_pp = \"v2\"\n"
+            "[service.pp_untrusted]\nurl = \"socks5://127.0.0.1:0\"\n"
+            "proxy_protocol = \"v1\"\npp_trusted = [\"10.99.0.0/16\"]\n"
+            "[service.bypass_rebind]\nurl = \"socks5://127.0.0.1:0\"\nbypass = \"bp_rebind\"\nresolver = \"r_direct\"\n"
+            "[service.hosts_dns]\nurl = \"http://127.0.0.1:0\"\nhosts = \"h_local\"\nresolver = \"r_failover\"\n"
+            "[service.sel_fwd]\nurl = \"tcp://127.0.0.1:0/127.0.0.1:%d,127.0.0.1:%d,127.0.0.1:%d\"\nselector = \"sel_rr\"\n"
+            "[service.lim_svc]\nurl = \"tcp://127.0.0.1:0/127.0.0.1:%d\"\nlimiter = \"lim_16k\"\n"
+            "[service.tcp_dns]\nurl = \"http://127.0.0.1:0\"\nhosts = \"h_local\"\nresolver = \"r_tcp\"\n",
+            bports[3], bports[0], bports[1], bports[0]);
+        pargs.toml = toml;
+        pargs.toml_len = n;
+    }
+
+    ppid = sy_fork_session(px_srv_child, &pargs, pp);
+    tk_ok(ppid > 0 && read_line_fd(pp[0], line, (long)sizeof line, 4000) > 0 &&
+          parse_ports_line(line, pxports, 8) == 8 && pxports[7] > 0,
+          "start-px-p3a-services");
+
+    /* 3. Admission denies untrusted 127.0.0.1 socket peer */
+    {
+        int fd = sy_tcp_connect(pxports[0]);
+        unsigned char rep = 0xff;
+        int ok = 0;
+        if (fd >= 0) {
+            ok = (s5_connect_raw(fd, "127.0.0.1", bports[0], &rep) < 0);
+            sy_close(fd);
+        }
+        tk_ok(ok, "admission-denies-127-on-whitelist");
+    }
+
+    /* 4. PROXY protocol v1 + v2 auto inbound -> Admission allows 198.51.100.7 -> send_pp=v2 reaches backend */
+    {
+        int fd = sy_tcp_connect(pxports[1]);
+        sy_addr_t src, dst;
+        unsigned char ppbuf[128], rep = 0xff;
+        long ppl;
+        char resp[256];
+        int ok = 0;
+        sy_addr_parse(&src, "198.51.100.7", 43210);
+        sy_addr_parse(&dst, "127.0.0.1", pxports[1]);
+        ppl = px_pp_encode_v1(ppbuf, (long)sizeof ppbuf, &src, &dst);
+        if (fd >= 0 && ppl > 0 && send_all(fd, ppbuf, ppl, 2000) == 0 &&
+            s5_connect_raw(fd, "127.0.0.1", bports[2], &rep) == 0 && rep == 0x00) {
+            if (send_all(fd, "HELLO", 5, 2000) == 0) {
+                sy_shutdown(fd, SY_SHUT_WR);
+                long r = recv_until_eof_or(fd, (unsigned char *)resp, (long)sizeof resp - 1, 2000);
+                if (r > 0) {
+                    resp[r] = 0;
+                    ok = tx_same(resp, r, "PPv2:198.51.100.7:43210:HELLO", 29);
+                }
+            }
+        }
+        if (fd >= 0) sy_close(fd);
+        tk_ok(ok, "pp-v1-in-admission-allow-and-pp-v2-out");
+    }
+
+    /* 5. PROXY protocol v2 inbound -> Admission allows 198.51.100.8 */
+    {
+        int fd = sy_tcp_connect(pxports[1]);
+        sy_addr_t src, dst;
+        unsigned char ppbuf[128], rep = 0xff;
+        long ppl;
+        char resp[256];
+        int ok = 0;
+        sy_addr_parse(&src, "198.51.100.8", 54321);
+        sy_addr_parse(&dst, "127.0.0.1", pxports[1]);
+        ppl = px_pp_encode_v2(ppbuf, (long)sizeof ppbuf, &src, &dst);
+        if (fd >= 0 && ppl > 0 && send_all(fd, ppbuf, ppl, 2000) == 0 &&
+            s5_connect_raw(fd, "127.0.0.1", bports[2], &rep) == 0 && rep == 0x00) {
+            if (send_all(fd, "V2OK", 4, 2000) == 0) {
+                sy_shutdown(fd, SY_SHUT_WR);
+                long r = recv_until_eof_or(fd, (unsigned char *)resp, (long)sizeof resp - 1, 2000);
+                if (r > 0) {
+                    resp[r] = 0;
+                    ok = tx_same(resp, r, "PPv2:198.51.100.8:54321:V2OK", 28);
+                }
+            }
+        }
+        if (fd >= 0) sy_close(fd);
+        tk_ok(ok, "pp-v2-in-admission-allow-and-pp-v2-out");
+    }
+
+    /* 6. PROXY protocol v1 with spoofed/disallowed client IP 203.0.113.9 -> Admission denies */
+    {
+        int fd = sy_tcp_connect(pxports[1]);
+        sy_addr_t src, dst;
+        unsigned char ppbuf[128], rep = 0xff;
+        long ppl;
+        int denied = 0;
+        sy_addr_parse(&src, "203.0.113.9", 1111);
+        sy_addr_parse(&dst, "127.0.0.1", pxports[1]);
+        ppl = px_pp_encode_v1(ppbuf, (long)sizeof ppbuf, &src, &dst);
+        if (fd >= 0 && ppl > 0 && send_all(fd, ppbuf, ppl, 2000) == 0) {
+            denied = (s5_connect_raw(fd, "127.0.0.1", bports[0], &rep) < 0);
+        }
+        if (fd >= 0) sy_close(fd);
+        tk_ok(denied, "pp-parsed-src-denied-by-admission");
+    }
+
+    /* 7. Negative: raw SOCKS5 without PROXY header on pp_mode=auto refused */
+    {
+        int fd = sy_tcp_connect(pxports[1]);
+        unsigned char rep = 0xff;
+        int refused = 0;
+        if (fd >= 0) {
+            refused = (s5_connect_raw(fd, "127.0.0.1", bports[0], &rep) < 0);
+            sy_close(fd);
+        }
+        tk_ok(refused, "pp-reject-missing-header");
+    }
+
+    /* 8. Negative: PROXY header from untrusted physical peer (127.0.0.1 not in 10.99.0.0/16) refused */
+    {
+        int fd = sy_tcp_connect(pxports[2]);
+        sy_addr_t src, dst;
+        unsigned char ppbuf[128], rep = 0xff;
+        long ppl;
+        int refused = 0;
+        sy_addr_parse(&src, "198.51.100.7", 43210);
+        sy_addr_parse(&dst, "127.0.0.1", pxports[2]);
+        ppl = px_pp_encode_v1(ppbuf, (long)sizeof ppbuf, &src, &dst);
+        if (fd >= 0 && ppl > 0 && send_all(fd, ppbuf, ppl, 2000) == 0) {
+            refused = (s5_connect_raw(fd, "127.0.0.1", bports[0], &rep) < 0);
+        }
+        if (fd >= 0) sy_close(fd);
+        tk_ok(refused, "pp-reject-untrusted-physical-peer");
+    }
+
+    /* 9. Bypass blocks wildcard domain pre-DNS with SOCKS5 0x02 NOT_ALLOWED */
+    {
+        int fd = sy_tcp_connect(pxports[3]);
+        unsigned char rep = 0xff;
+        int rc = -1;
+        if (fd >= 0) {
+            rc = s5_connect_raw(fd, "evil.blocked.test", bports[0], &rep);
+            sy_close(fd);
+        }
+        tk_ok(rc == 1 && rep == PX_S5_REP_NOT_ALLOWED, "bypass-blocks-wildcard-domain-0x02");
+    }
+
+    /* 10. MANDATORY NEGATIVE CONTROL (DNS Rebinding):
+     * Domain 'rebind.test' is NOT matched by domain rules, resolves asynchronously via mock DNS
+     * to 127.0.0.1, which hits 127.0.0.1/32 blocklist -> MUST be rejected with 0x02 NOT_ALLOWED! */
+    {
+        int fd = sy_tcp_connect(pxports[3]);
+        unsigned char rep = 0xff;
+        int rc = -1;
+        if (fd >= 0) {
+            rc = s5_connect_raw(fd, "rebind.test", bports[0], &rep);
+            sy_close(fd);
+        }
+        tk_ok(rc == 1 && rep == PX_S5_REP_NOT_ALLOWED, "bypass-post-dns-rebinding-blocked-0x02");
+    }
+
+    /* 11. Static Hosts mapping resolves local.hosts -> 127.0.0.1 via HTTP CONNECT */
+    {
+        char out[128];
+        int r = http_connect_echo(pxports[4], "local.hosts", bports[0], "TAG?hosts", out, (long)sizeof out);
+        tk_ok(r > 0 && tx_same(out, r, "A:TAG?hosts", 11), "hosts-static-mapping-connect");
+    }
+
+    /* 12. Async single-fd UDP DNS failover: server #0 blackholes (160ms timeout) -> server #1 answers ok.test */
+    {
+        char out[128];
+        int r = http_connect_echo(pxports[4], "ok.test", bports[0], "TAG?dns", out, (long)sizeof out);
+        tk_ok(r > 0 && tx_same(out, r, "A:TAG?dns", 9), "dns-async-udp-failover-ok");
+    }
+
+    /* 13. DNS TC=1 truncated UDP reply triggers on-demand TCP fallback for big.test */
+    {
+        char out[128];
+        int r = http_connect_echo(pxports[4], "big.test", bports[0], "TAG?tc", out, (long)sizeof out);
+        tk_ok(r > 0 && tx_same(out, r, "A:TAG?tc", 8), "dns-tc1-tcp-fallback-ok");
+    }
+
+    /* 14. Non-blocking proof: slow.test (160ms failover + 180ms DNS delay = ~340ms) MUST NOT stall
+     * concurrent HTTP CONNECT to local.hosts (which must finish in <120ms while slow.test is still pending!) */
+    {
+        int sfd = sy_tcp_connect(pxports[4]);
+        char sreq[256], fast_out[128], sresp[256];
+        long t0, fast_dt = 9999;
+        int fast_ok = 0, slow_ok = 0;
+        if (sfd >= 0) {
+            long rn = tx_fmt(sreq, (unsigned long)sizeof sreq,
+                             "CONNECT slow.test:%d HTTP/1.1\r\nHost: slow.test:%d\r\n\r\n",
+                             bports[0], bports[0]);
+            send_all(sfd, sreq, rn, 1000);
+            /* Immediately issue concurrent fast request while slow.test is awaiting async UDP DNS */
+            t0 = sy_now_ms();
+            fast_ok = (http_connect_echo(pxports[4], "local.hosts", bports[0], "TAG?fast",
+                                         fast_out, (long)sizeof fast_out) > 0 &&
+                       tx_same(fast_out, 10, "A:TAG?fast", 10));
+            fast_dt = sy_now_ms() - t0;
+
+            /* Now wait for slow.test CONNECT 200 + echo */
+            long got = 0;
+            while (got + 1 < (long)sizeof sresp) {
+                long r = sy_tcp_recv_until(sfd, sresp + got, 1, sy_deadline_in(3000));
+                if (r <= 0) break;
+                got += r;
+                if (got >= 4 && sresp[got - 4] == '\r' && sresp[got - 3] == '\n' &&
+                    sresp[got - 2] == '\r' && sresp[got - 1] == '\n') break;
+            }
+            if (got >= 12 && mm_same(sresp, "HTTP/1.1 200", 12)) {
+                send_all(sfd, "SLOW", 4, 1000);
+                sy_shutdown(sfd, SY_SHUT_WR);
+                long sr = recv_until_eof_or(sfd, (unsigned char *)sresp, (long)sizeof sresp - 1, 2000);
+                slow_ok = (sr == 4 && mm_same(sresp, "SLOW", 4));
+            }
+            sy_close(sfd);
+        }
+        tk_ok(fast_ok && fast_dt < 120 && slow_ok, "dns-nonblocking-concurrent-fast-not-stalled");
+    }
+
+    /* 14b. Non-blocking TCP DNS proof: slowtcp.test (250ms tcp:// DNS delay) MUST NOT stall
+     * concurrent connections on the same evloop (fast request must finish in <100ms). */
+    {
+        int sfd = sy_tcp_connect(pxports[7]);
+        char sreq[256], fast_out[128], sresp[256];
+        long t0, fast_dt = 9999;
+        int fast_ok = 0, slow_ok = 0;
+        if (sfd >= 0) {
+            long rn = tx_fmt(sreq, (unsigned long)sizeof sreq,
+                             "CONNECT slowtcp.test:%d HTTP/1.1\r\nHost: slowtcp.test:%d\r\n\r\n",
+                             bports[0], bports[0]);
+            send_all(sfd, sreq, rn, 1000);
+            /* Brief settle so px has entered async TCP DNS state for slowtcp.test */
+            sy_sleep_ms(15);
+            t0 = sy_now_ms();
+            fast_ok = (http_connect_echo(pxports[4], "local.hosts", bports[0], "TAG?ftcp",
+                                         fast_out, (long)sizeof fast_out) > 0 &&
+                       tx_same(fast_out, 10, "A:TAG?ftcp", 10));
+            fast_dt = sy_now_ms() - t0;
+
+            long got = 0;
+            while (got + 1 < (long)sizeof sresp) {
+                long r = sy_tcp_recv_until(sfd, sresp + got, 1, sy_deadline_in(3000));
+                if (r <= 0) break;
+                got += r;
+                if (got >= 4 && sresp[got - 4] == '\r' && sresp[got - 3] == '\n' &&
+                    sresp[got - 2] == '\r' && sresp[got - 1] == '\n') break;
+            }
+            if (got >= 12 && mm_same(sresp, "HTTP/1.1 200", 12)) {
+                send_all(sfd, "SLOWTCP", 7, 1000);
+                sy_shutdown(sfd, SY_SHUT_WR);
+                long sr = recv_until_eof_or(sfd, (unsigned char *)sresp, (long)sizeof sresp - 1, 2000);
+                slow_ok = (sr == 7 && mm_same(sresp, "SLOWTCP", 7));
+            }
+            sy_close(sfd);
+        }
+        tk_ok(fast_ok && fast_dt < 100 && slow_ok, "dns-tcp-nonblocking-concurrent-fast-not-stalled");
+    }
+
+    /* 15. Selector round-robin + circuit breaker failover across [dead, echoA, echoB] */
+    {
+        char o1[64], o2[64], o3[64];
+        int ok = 0;
+        int f1 = sy_tcp_connect(pxports[5]);
+        if (f1 >= 0) {
+            send_all(f1, "TAG?1", 5, 1000); sy_shutdown(f1, SY_SHUT_WR);
+            long r1 = recv_until_eof_or(f1, (unsigned char *)o1, 63, 2000);
+            sy_close(f1);
+            int f2 = sy_tcp_connect(pxports[5]);
+            if (f2 >= 0) {
+                send_all(f2, "TAG?2", 5, 1000); sy_shutdown(f2, SY_SHUT_WR);
+                long r2 = recv_until_eof_or(f2, (unsigned char *)o2, 63, 2000);
+                sy_close(f2);
+                int f3 = sy_tcp_connect(pxports[5]);
+                if (f3 >= 0) {
+                    send_all(f3, "TAG?3", 5, 1000); sy_shutdown(f3, SY_SHUT_WR);
+                    long r3 = recv_until_eof_or(f3, (unsigned char *)o3, 63, 2000);
+                    sy_close(f3);
+                    /* conn1 trips dead (max_fails=1) and fails over; remaining conns alternate A and B */
+                    ok = (r1 == 7 && r2 == 7 && r3 == 7 &&
+                          (o1[0] == 'A' || o1[0] == 'B') &&
+                          (o2[0] == 'A' || o2[0] == 'B') &&
+                          o1[0] != o2[0] && o3[0] == o1[0] &&
+                          mm_same(o1 + 1, ":TAG?1", 6) &&
+                          mm_same(o2 + 1, ":TAG?2", 6) &&
+                          mm_same(o3 + 1, ":TAG?3", 6));
+                }
+            }
+        }
+        tk_ok(ok, "selector-circuit-breaker-failover-and-rr");
+    }
+
+    /* 16. Non-blocking Limiter: 32 KiB payload at 16 KiB/s (16 KiB burst -> ~1000ms pacing) */
+    {
+        const long N = 32768;
+        unsigned char *src = (unsigned char *)mm_alloc(N);
+        unsigned char *dst = (unsigned char *)mm_alloc(N);
+        unsigned char h1[32], h2[32];
+        long i, sent = 0, got = 0, t0 = sy_now_ms(), dt = 0;
+        int fd = sy_tcp_connect(pxports[6]);
+        if (src && dst && fd >= 0) {
+            for (i = 0; i < N; i++) src[i] = (unsigned char)((i * 73 + 19) & 0xff);
+            cs_sha256(src, N, h1);
+            px_set_nonblock(fd);
+            long end = t0 + 8000;
+            while (got < N && sy_now_ms() < end) {
+                sy_pollfd_t p;
+                p.fd = fd;
+                p.events = (sent < N ? SY_POLLOUT : 0) | SY_POLLIN;
+                p.revents = 0;
+                if (sy_poll(&p, 1, 50) <= 0) continue;
+                if ((p.revents & SY_POLLOUT) && sent < N) {
+                    long w = sy_send(fd, src + sent, N - sent);
+                    if (w > 0) sent += w;
+                    if (sent == N) sy_shutdown(fd, SY_SHUT_WR);
+                }
+                if (p.revents & (SY_POLLIN | SY_POLLHUP)) {
+                    long r = sy_recv(fd, dst + got, N - got);
+                    if (r > 0) got += r;
+                    else if (r == 0) break;
+                }
+            }
+            dt = sy_now_ms() - t0;
+            cs_sha256(dst, got, h2);
+        }
+        if (fd >= 0) sy_close(fd);
+        /* Burst is 16 KiB; remaining 16 KiB at 16 KiB/s takes ~1000ms (>=650ms conservative bound) */
+        tk_ok(got == N && mm_same(h1, h2, 32) && dt >= 650, "limiter-32k-sha256-lossless-and-paced");
+        if (src) mm_free(src);
+        if (dst) mm_free(dst);
+    }
+
+    /* 17. Limiter conn_rate=2 burst=2: rapid 4 connections -> at least 1 rejected */
+    {
+        int fds[4], ok_cnt = 0, rej_cnt = 0, i;
+        sy_sleep_ms(1100); /* refill 2 full conn tokens */
+        for (i = 0; i < 4; i++) {
+            fds[i] = sy_tcp_connect(pxports[6]);
+        }
+        for (i = 0; i < 4; i++) {
+            if (fds[i] >= 0) {
+                char ch[8];
+                if (send_all(fds[i], "PING", 4, 500) == 0 &&
+                    recv_exact(fds[i], ch, 4, 1500) == 0 && mm_same(ch, "PING", 4)) {
+                    ok_cnt++;
+                } else {
+                    rej_cnt++;
+                }
+                sy_close(fds[i]);
+            } else {
+                rej_cnt++;
+            }
+        }
+        tk_ok(ok_cnt >= 1 && ok_cnt <= 2 && rej_cnt >= 2, "limiter-conn-rate-burst-rejects-excess");
+    }
+
+    /* 18. Startup negative control: px_srv_start refuses pp_mode != OFF without pp_trusted (-EINVAL) */
+    {
+        px_cfg_t *bad_cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+        log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+        px_url_t u;
+        px_srv_t *srv;
+        int rc = 0;
+        px_cfg_init(bad_cfg);
+        log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+        px_url_parse("socks5://127.0.0.1:0?pp=v1", 0, &u);
+        px_cfg_add_service(bad_cfg, "badpp", &u, 0);
+        srv = px_srv_new(bad_cfg, lg);
+        if (srv) {
+            rc = px_srv_start(srv);
+            px_srv_free(srv);
+        }
+        px_cfg_free(bad_cfg);
+        mm_free(bad_cfg);
+        mm_free(lg);
+        tk_ok(rc == -EINVAL, "startup-refuse-cli-pp-without-trusted");
+    }
+
+    stop_child(ppid, pp[0]);
+    stop_child(dpid, dp[0]);
+    stop_child(bpid, bp[0]);
+    mm_free(toml);
+    return tk_end("PX_P3A", 0);
+}

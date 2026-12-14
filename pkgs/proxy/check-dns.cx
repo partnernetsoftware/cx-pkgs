@@ -1,0 +1,311 @@
+/* Unit tests for proxy.dns (RFC 1035 wire codec, compression loop guard, TTL/neg cache,
+ * single-socket non-blocking UDP mux, failover, and TC=1 TCP fallback on loopback). */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use proxy.evloop
+#pragma cx use proxy.dns
+
+static int fail_rand_hook(void *buf, long n) {
+    (void)buf; (void)n;
+    return -EIO;
+}
+
+/* Helper: build a minimal RFC 1035 A response matching query Q[0..qlen) with IP4 and optional TC=1 */
+static long build_mock_a_resp(const unsigned char *q, long qlen, const unsigned char ip4[4],
+                              int rcode, int tc, unsigned ttl, unsigned char *out, long cap) {
+    long pos = qlen;
+    if (qlen < 17 || qlen + 16 > cap) return -1;
+    mm_copy(out, cap, q, qlen);
+    out[2] = (unsigned char)(0x81U | (tc ? 0x02U : 0U)); /* QR=1, RD=1, TC */
+    out[3] = (unsigned char)(0x80U | ((unsigned)rcode & 0x0fU)); /* RA=1, RCODE */
+    out[6] = 0;
+    out[7] = (rcode == 0 && !tc) ? 1 : 0; /* ANCOUNT */
+    out[8] = 0; out[9] = 0; out[10] = 0; out[11] = 0;
+    if (rcode == 0 && !tc) {
+        /* Compressed pointer to QNAME at offset 12 (0xC00C) */
+        out[pos++] = 0xc0; out[pos++] = 0x0c;
+        out[pos++] = 0x00; out[pos++] = 0x01; /* TYPE A */
+        out[pos++] = 0x00; out[pos++] = 0x01; /* CLASS IN */
+        out[pos++] = (unsigned char)((ttl >> 24) & 0xffU);
+        out[pos++] = (unsigned char)((ttl >> 16) & 0xffU);
+        out[pos++] = (unsigned char)((ttl >> 8) & 0xffU);
+        out[pos++] = (unsigned char)(ttl & 0xffU);
+        out[pos++] = 0x00; out[pos++] = 0x04; /* RDLENGTH 4 */
+        mm_copy(out + pos, cap - pos, ip4, 4);
+        pos += 4;
+    }
+    return pos;
+}
+
+int main(void) {
+    unsigned char q[256], r[256];
+    long qlen, rlen;
+    px_dns_res_t res;
+    px_dns_cache_t cache;
+    static const unsigned char ip_ok[4] = { 93, 184, 216, 34 };
+
+    tk_begin("dns.");
+
+    /* 1. Build query + parse compressed A response */
+    qlen = px_dns_build_query(0x4242U, "Example.COM.", PX_DNS_QTYPE_A, q, (long)sizeof q);
+    tk_ok(qlen == 29 && q[0] == 0x42 && q[1] == 0x42 && q[12] == 7, "build-query-a");
+
+    rlen = build_mock_a_resp(q, qlen, ip_ok, 0, 0, 120U, r, (long)sizeof r);
+    tk_ok(px_dns_parse_resp(r, rlen, 0x4242U, "example.com", PX_DNS_QTYPE_A, &res) == 0 &&
+          res.rcode == 0 && res.naddrs == 1 && res.ttl_s == 120 &&
+          res.addrs[0].family == SY_AF_INET4 &&
+          res.addrs[0].ip[0] == 93 && res.addrs[0].ip[3] == 34,
+          "parse-resp-a-compressed");
+
+    /* 2. Negative guards: wrong TXID, QR=0, compression pointer loop, forward pointer */
+    tk_ok(px_dns_parse_resp(r, rlen, 0x9999U, "example.com", PX_DNS_QTYPE_A, &res) < 0,
+          "reject-txid-mismatch");
+    tk_ok(px_dns_parse_resp(q, qlen, 0x4242U, "example.com", PX_DNS_QTYPE_A, &res) < 0,
+          "reject-qr-zero");
+    {
+        unsigned char bad[64];
+        mm_copy(bad, (long)sizeof bad, r, rlen);
+        /* Point answer name directly to itself (infinite loop) */
+        bad[qlen] = 0xc0;
+        bad[qlen + 1] = (unsigned char)qlen;
+        tk_ok(px_dns_parse_resp(bad, rlen, 0x4242U, "example.com", PX_DNS_QTYPE_A, &res) < 0,
+              "reject-compression-self-loop");
+        /* Point answer name forward beyond current offset */
+        bad[qlen + 1] = (unsigned char)(qlen + 2);
+        tk_ok(px_dns_parse_resp(bad, rlen, 0x4242U, "example.com", PX_DNS_QTYPE_A, &res) < 0,
+              "reject-forward-compression-pointer");
+    }
+
+    /* 3. TTL cache positive + expiry + NXDOMAIN negative cache */
+    tk_ok(px_dns_parse_resp(r, rlen, 0x4242U, "example.com", PX_DNS_QTYPE_A, &res) == 0,
+          "reparse-valid-for-cache");
+    px_dns_cache_init(&cache);
+    px_dns_cache_put(&cache, "example.com", PX_DNS_QTYPE_A, &res, 10000);
+    tk_ok(px_dns_cache_get(&cache, "EXAMPLE.COM.", PX_DNS_QTYPE_A, 50000, &res) == 1 &&
+          res.naddrs == 1 && res.addrs[0].ip[0] == 93 && cache.hits == 1,
+          "cache-positive-hit");
+    tk_ok(px_dns_cache_get(&cache, "example.com", PX_DNS_QTYPE_A, 200000, &res) == 0,
+          "cache-expired-miss");
+    {
+        px_dns_res_t neg;
+        rlen = build_mock_a_resp(q, qlen, ip_ok, PX_DNS_RCODE_NXDOMAIN, 0, 10U, r, (long)sizeof r);
+        tk_ok(px_dns_parse_resp(r, rlen, 0x4242U, "example.com", PX_DNS_QTYPE_A, &neg) == 0 &&
+              neg.rcode == PX_DNS_RCODE_NXDOMAIN,
+              "parse-nxdomain");
+        px_dns_cache_put(&cache, "missing.test", PX_DNS_QTYPE_A, &neg, 10000);
+        tk_ok(px_dns_cache_get(&cache, "missing.test", PX_DNS_QTYPE_A, 20000, &res) == 1 &&
+              res.rcode == PX_DNS_RCODE_NXDOMAIN && res.naddrs == 0,
+              "cache-negative-nxdomain-hit");
+    }
+
+    /* 4. Single-socket non-blocking UDP mux roundtrip + spoofed-source drop + timeout failover */
+    {
+        sy_addr_t ba, bound, cli_from;
+        int srv_fd, srv_port, dead_fd, dead_port;
+        px_dns_cfg_t cfg;
+        px_dns_mux_t mux;
+        px_dns_res_t imm, done_r[4];
+        int done_c[4];
+        char s1[64], s2[64];
+        long now = sy_now_ms();
+
+        sy_addr_loopback(&ba, SY_AF_INET4, 0);
+        dead_fd = sy_udp_bind(&ba); /* silent blackhole UDP port */
+        sy_sock_local(dead_fd, &bound);
+        dead_port = bound.port;
+
+        srv_fd = sy_udp_bind(&ba);
+        px_set_nonblock(srv_fd);
+        sy_sock_local(srv_fd, &bound);
+        srv_port = bound.port;
+
+        px_dns_cfg_init(&cfg);
+        cfg.timeout_ms = 120;
+        tx_fmt(s1, (unsigned long)sizeof s1, "127.0.0.1:%d", dead_port);
+        tx_fmt(s2, (unsigned long)sizeof s2, "127.0.0.1:%d", srv_port);
+        tk_ok(px_dns_cfg_add_server(&cfg, s1, -1) == 0 &&
+              px_dns_cfg_add_server(&cfg, s2, -1) == 0, "cfg-add-two-servers");
+
+        px_dns_cache_init(&cache);
+        px_dns_mux_init(&mux);
+        tk_ok(px_dns_mux_open(&mux) >= 0, "mux-open-single-udp-fd");
+        tk_ok(px_dns_mux_submit(&mux, &cfg, &cache, "mux.test", PX_DNS_QTYPE_A, 7, 0, now, &imm) == 0,
+              "mux-submit-async");
+
+        /* Trigger failover from blackhole server 0 to live server 1 via evloop timer tick */
+        tk_ok(px_dns_mux_tick(&mux, &cache, now + 200, done_c, done_r, 4) == 0, "mux-tick-failover");
+
+        /* Mock server 1 receives failover query and sends response */
+        {
+            long n = -1;
+            int tries;
+            for (tries = 0; tries < 20; tries++) {
+                n = sy_udp_recv_from(srv_fd, q, (long)sizeof q, &cli_from, 0);
+                if (n > 0) break;
+                sy_sleep_ms(5);
+            }
+            tk_ok(n > 12, "mock-dns-received-failover-query");
+            rlen = build_mock_a_resp(q, n, ip_ok, 0, 0, 60U, r, (long)sizeof r);
+            /* Send a spoofed reply from dead_fd first -> must be ignored */
+            sy_udp_send_to(dead_fd, r, rlen, &cli_from);
+            sy_sleep_ms(5);
+            tk_ok(px_dns_mux_on_readable(&mux, &cache, now + 210, done_c, done_r, 4) == 0,
+                  "mux-ignores-wrong-server-source");
+            /* Now send real reply from srv_fd */
+            sy_udp_send_to(srv_fd, r, rlen, &cli_from);
+            sy_sleep_ms(5);
+            tk_ok(px_dns_mux_on_readable(&mux, &cache, now + 220, done_c, done_r, 4) == 1 &&
+                  done_c[0] == 7 && done_r[0].err == 0 && done_r[0].naddrs == 1 &&
+                  done_r[0].addrs[0].ip[0] == 93 && done_r[0].addrs[0].ip[3] == 34,
+                  "mux-delivers-async-answer");
+        }
+
+        /* Second submit for same domain must return 1 immediately from cache (zero I/O) */
+        tk_ok(px_dns_mux_submit(&mux, &cfg, &cache, "mux.test", PX_DNS_QTYPE_A, 8, 0, now + 230, &imm) == 1 &&
+              imm.naddrs == 1 && imm.addrs[0].ip[3] == 34,
+              "mux-second-lookup-cache-hit");
+
+        px_dns_mux_close(&mux);
+        sy_close(srv_fd);
+        sy_close(dead_fd);
+    }
+
+    /* 5. Fail-closed on sy_random failure: must return error and send zero packets (no predictable TXID) */
+    {
+        sy_addr_t ba, bound, cli_from;
+        int srv_fd, srv_port;
+        px_dns_cfg_t cfg;
+        px_dns_mux_t mux;
+        px_dns_res_t imm, tres;
+        char s1[64];
+        long now = sy_now_ms();
+        int sub_rc, tcp_rc;
+        long got_pkt;
+
+        sy_addr_loopback(&ba, SY_AF_INET4, 0);
+        srv_fd = sy_udp_bind(&ba);
+        px_set_nonblock(srv_fd);
+        sy_sock_local(srv_fd, &bound);
+        srv_port = bound.port;
+
+        px_dns_cfg_init(&cfg);
+        tx_fmt(s1, (unsigned long)sizeof s1, "127.0.0.1:%d", srv_port);
+        px_dns_cfg_add_server(&cfg, s1, -1);
+
+        px_dns_cache_init(&cache);
+        px_dns_mux_init(&mux);
+        px_dns_mux_open(&mux);
+
+        px_dns_set_rand_hook(fail_rand_hook);
+        sub_rc = px_dns_mux_submit(&mux, &cfg, &cache, "randfail.test", PX_DNS_QTYPE_A, 9, 0, now, &imm);
+        tcp_rc = px_dns_query_tcp_once(&bound, "randfail.test", PX_DNS_QTYPE_A, 200, &tres);
+        px_dns_set_rand_hook(0);
+
+        sy_sleep_ms(10);
+        got_pkt = sy_udp_recv_from(srv_fd, q, (long)sizeof q, &cli_from, 0);
+        tk_ok(sub_rc < 0 && tcp_rc < 0 && got_pkt < 0,
+              "rand-fail-refuses-txid-and-sends-nothing");
+
+        px_dns_mux_close(&mux);
+        sy_close(srv_fd);
+    }
+
+    /* 6. Non-blocking TCP DNS state machine on evloop (connect -> 2-byte len write -> 2-byte len read + timeout failover) */
+    {
+        int lfd_dead, lfd_ok, p_dead, p_ok;
+        px_ev_t ev;
+        px_dns_cfg_t cfg;
+        px_dns_mux_t mux;
+        px_dns_res_t imm, done_r;
+        int done_c = -1, completed = 0;
+        char s1[64], s2[64];
+        int acc_dead = -1, acc_ok = -1;
+        long t0 = sy_now_ms();
+        int step;
+
+        lfd_dead = sy_tcp_listen(0, 8);
+        lfd_ok = sy_tcp_listen(0, 8);
+        p_dead = sy_tcp_port(lfd_dead);
+        p_ok = sy_tcp_port(lfd_ok);
+        px_set_nonblock(lfd_dead);
+        px_set_nonblock(lfd_ok);
+
+        px_ev_init(&ev);
+        px_dns_cfg_init(&cfg);
+        cfg.timeout_ms = 120;
+        tx_fmt(s1, (unsigned long)sizeof s1, "tcp://127.0.0.1:%d", p_dead);
+        tx_fmt(s2, (unsigned long)sizeof s2, "tcp://127.0.0.1:%d", p_ok);
+        px_dns_cfg_add_server(&cfg, s1, -1);
+        px_dns_cfg_add_server(&cfg, s2, -1);
+
+        px_dns_cache_init(&cache);
+        px_dns_mux_init(&mux);
+        px_dns_mux_bind_ev(&mux, &ev, 77);
+
+        tk_ok(px_dns_mux_submit(&mux, &cfg, &cache, "tcpasync.test", PX_DNS_QTYPE_A, 15, 0, t0, &imm) == 0 &&
+              px_ev_count(&ev) == 1,
+              "mux-submit-tcp-async-registers-ev");
+
+        for (step = 0; step < 80 && !completed; step++) {
+            px_ev_ready_t rd[4];
+            long now = sy_now_ms();
+            int n, j;
+            /* Accept on dead TCP server and intentionally never reply -> forces timeout failover */
+            if (acc_dead < 0) {
+                int c = sy_tcp_accept(lfd_dead, 0);
+                if (c >= 0) { acc_dead = c; px_set_nonblock(c); }
+            }
+            /* Accept on healthy TCP server, read 2-byte len + query, send 2-byte len + reply */
+            if (acc_ok < 0) {
+                int c = sy_tcp_accept(lfd_ok, 0);
+                if (c >= 0) { acc_ok = c; px_set_nonblock(c); }
+            }
+            if (acc_ok >= 0) {
+                unsigned char tb[516], tr[516];
+                long got = sy_recv(acc_ok, tb, (long)sizeof tb);
+                if (got >= 14) {
+                    long ql = (((long)tb[0]) << 8) | (long)tb[1];
+                    if (ql > 12 && got >= 2 + ql) {
+                        long rl = build_mock_a_resp(tb + 2, ql, ip_ok, 0, 0, 60U, tr + 2, 514);
+                        tr[0] = (unsigned char)((rl >> 8) & 0xff);
+                        tr[1] = (unsigned char)(rl & 0xff);
+                        sy_send(acc_ok, tr, rl + 2);
+                        sy_close(acc_ok);
+                        acc_ok = -1;
+                    }
+                }
+            }
+
+            n = px_ev_wait(&ev, 15, rd, 4);
+            now = sy_now_ms();
+            for (j = 0; j < n; j++) {
+                if (rd[j].tag == 77) {
+                    if (px_dns_mux_on_tcp(&mux, &cache, rd[j].aux, rd[j].revents, now, &done_c, &done_r) == 1) {
+                        completed = 1;
+                    }
+                }
+            }
+            if (!completed) {
+                int dc[4];
+                px_dns_res_t dr[4];
+                int nd = px_dns_mux_tick(&mux, &cache, now, dc, dr, 4);
+                if (nd > 0) { done_c = dc[0]; done_r = dr[0]; completed = 1; }
+            }
+        }
+        tk_ok(completed && done_c == 15 && done_r.err == 0 && done_r.naddrs == 1 &&
+              done_r.addrs[0].ip[0] == 93 && done_r.addrs[0].ip[3] == 34 && px_ev_count(&ev) == 0,
+              "mux-async-tcp-timeout-failover-and-ev-clean");
+
+        if (acc_dead >= 0) sy_close(acc_dead);
+        if (acc_ok >= 0) sy_close(acc_ok);
+        px_dns_mux_close(&mux);
+        sy_close(lfd_dead);
+        sy_close(lfd_ok);
+    }
+
+    return tk_end("DNS", 0);
+}
