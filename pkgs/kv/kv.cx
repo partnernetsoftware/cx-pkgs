@@ -1,0 +1,1611 @@
+/* pkgs/kv/kv.cx -- single-file copy-on-write B+ tree key-value store (module kv.kv, prefix kv_).
+ *
+ * One writer and any number of readers in one process; the file is locked against other
+ * processes.  Pages are read and written with pread/pwrite (no mmap) and decoded nodes are kept
+ * in a small cache with a fixed page budget.  A commit writes every changed page to a page that
+ * no committed state uses, syncs, then writes the alternate meta page and syncs again, so a
+ * crash at any point leaves the previous or the new committed state.  The file format is in
+ * pkgs/kv/FORMAT.md.  Only L0 std is used (no libc, no platform #if).
+ *
+ *   kv_open(path, flags, &db)        KV_CREATE, KV_RDONLY; KV_E_LOCKED when another process has it;
+ *                                    a new file is synced, then its directory
+ *   kv_open_io(path, flags, io, &db) the same with IO (below) from the start
+ *   kv_close(db)
+ *   kv_begin(db, write, &txn)        one write txn at a time (KV_E_BUSY), read txns see a snapshot
+ *   kv_get(txn, k, kn, &v, &vn)      1 found (V valid until the next call on TXN), 0 not found
+ *   kv_put(txn, k, kn, v, vn)        keys 1..1024 bytes, values 0..KV_VALUE_MAX bytes
+ *   kv_del(txn, k, kn)               1 deleted, 0 not found
+ *   kv_commit(txn) / kv_abort(txn)   both end the txn (a read txn ends with either)
+ *   kv_cursor_open(txn, &c), kv_first/kv_last/kv_seek/kv_next/kv_prev(c): 1 positioned, 0 at an
+ *     end; kv_cursor_key/kv_cursor_val give the entry (valid until the next move); read txns only
+ *   kv_stat(db, &st), kv_check(db, err, cap): walks the committed tree and every page
+ *   kv_set_io(db, &io)               replace pread/pwrite/sync (fault injection in tests)
+ * Errors are negative KV_E_* codes (kv_strerror).  After a failed meta write or sync the handle
+ * refuses further write txns (KV_E_FAILED): reopening finds whichever state is on disk. */
+#pragma cx module kv
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+
+enum {
+    KV_PAGE = 4096,
+    KV_HDR = 24,                       /* page header: type, n, crc, txid, next */
+    KV_DATA = KV_PAGE - KV_HDR,
+    KV_META_SIZE = 64,
+    KV_KEY_MAX = 1024,
+    KV_CELL_MAX = 1040,                /* the largest leaf cell; larger values go to overflow pages */
+    KV_FREE_PER_PAGE = KV_DATA / 16,   /* (txid, page) entries in one freelist page */
+    KV_CACHE_PAGES = 256,              /* decoded pages kept (1 MiB of pages) */
+    KV_DEPTH_MAX = 32,
+    KV_HASH = 1024
+};
+
+enum { KV_VALUE_MAX = 64 * 1024 * 1024 };
+
+enum { KV_CREATE = 1, KV_RDONLY = 2 };
+
+enum {
+    KV_E_INVAL = -1, KV_E_IO = -2, KV_E_CORRUPT = -3, KV_E_LOCKED = -4, KV_E_NOMEM = -5,
+    KV_E_TOOBIG = -6, KV_E_BUSY = -7, KV_E_RDONLY = -8, KV_E_FAILED = -9, KV_E_FORMAT = -10,
+    KV_E_NOFILE = -11
+};
+
+enum { KV_T_BRANCH = 1, KV_T_LEAF = 2, KV_T_OVERFLOW = 3, KV_T_FREE = 4 };
+
+typedef struct kv_io {
+    long (*pread)(void *ctx, int fd, void *buf, long n, int64_t off);
+    long (*pwrite)(void *ctx, int fd, const void *buf, long n, int64_t off);
+    int (*sync)(void *ctx, int fd);
+    void *ctx;
+} kv_io;
+
+typedef struct kv_stat_t {
+    int64_t txid, npages, nfree, nkeys, file_size;
+    int depth, page_size;
+} kv_stat_t;
+
+typedef struct kv_cell {
+    unsigned char *key;
+    long klen;
+    unsigned char *val;      /* leaf: inline value (0 when vlen is 0 or the value overflows) */
+    long vlen;
+    int64_t ovf;             /* leaf: first overflow page, 0 when inline */
+    int64_t child;           /* branch: child page (0 while the child is dirty) */
+    struct kv_node *dchild;  /* branch: dirty child in a write txn */
+} kv_cell;
+
+typedef struct kv_node {
+    int leaf, n, cap;
+    kv_cell *c;
+    int64_t pgno;
+    struct kv_node *lru_prev, *lru_next, *hnext;
+} kv_node;
+
+typedef struct kv_meta {
+    int64_t txid, root, freelist, npages, nkeys;
+} kv_meta;
+
+typedef struct kv_free {
+    int64_t txid, pgno;      /* txid 0: freed inside the running write txn, reusable at once */
+} kv_free;
+
+typedef struct kv_db kv_db;
+
+typedef struct kv_txn {
+    kv_db *db;
+    int write, failed, changed;
+    int64_t txid, root, npages, nkeys;
+    kv_node *droot;
+    kv_free *free;
+    long nfree, capfree;
+    int64_t *pend, *mine;
+    long npend, cappend, nmine, capmine;
+    unsigned char *vbuf;
+    long vcap;
+} kv_txn;
+
+struct kv_db {
+    int fd, rdonly, failed;
+    kv_io io;
+    kv_meta meta;
+    kv_free *free;
+    long nfree;
+    int64_t *flpages;
+    long nflpages;
+    kv_node *hash[KV_HASH];
+    kv_node *lru_head, *lru_tail;
+    long ncached;
+    int64_t *readers;
+    long nreaders, capreaders;
+    kv_txn *writer;
+    unsigned char page[KV_PAGE];
+};
+
+typedef struct kv_cursor {
+    kv_txn *t;
+    int depth, valid;
+    int64_t pg[KV_DEPTH_MAX];
+    int idx[KV_DEPTH_MAX], n[KV_DEPTH_MAX];
+    unsigned char *kbuf, *vbuf;
+    long klen, vlen, kcap, vcap;
+} kv_cursor;
+
+/* ---------------------------------------------------------------- bytes */
+
+static unsigned kv_crc_table[8][256];
+static int kv_crc_ready;
+
+/* CRC-32C (Castagnoli, reflected polynomial 0x82F63B78), eight bytes per step. */
+static unsigned kv_crc32c(const unsigned char *p, long n) {
+    unsigned c = 0xFFFFFFFFu;
+    long i = 0;
+    if (!kv_crc_ready) {
+        unsigned k, b;
+        for (k = 0; k < 256; k++) {
+            unsigned v = k;
+            for (b = 0; b < 8; b++) v = (v & 1) ? (v >> 1) ^ 0x82F63B78u : v >> 1;
+            kv_crc_table[0][k] = v;
+        }
+        for (k = 0; k < 256; k++)
+            for (b = 1; b < 8; b++) kv_crc_table[b][k] = (kv_crc_table[b - 1][k] >> 8) ^ kv_crc_table[0][kv_crc_table[b - 1][k] & 255];
+        kv_crc_ready = 1;
+    }
+    for (; i + 8 <= n; i += 8) {
+        unsigned lo = c ^ ((unsigned)p[i] | ((unsigned)p[i + 1] << 8) | ((unsigned)p[i + 2] << 16) | ((unsigned)p[i + 3] << 24));
+        unsigned hi = (unsigned)p[i + 4] | ((unsigned)p[i + 5] << 8) | ((unsigned)p[i + 6] << 16) | ((unsigned)p[i + 7] << 24);
+        c = kv_crc_table[7][lo & 255] ^ kv_crc_table[6][(lo >> 8) & 255] ^ kv_crc_table[5][(lo >> 16) & 255] ^
+            kv_crc_table[4][lo >> 24] ^ kv_crc_table[3][hi & 255] ^ kv_crc_table[2][(hi >> 8) & 255] ^
+            kv_crc_table[1][(hi >> 16) & 255] ^ kv_crc_table[0][hi >> 24];
+    }
+    for (; i < n; i++) c = kv_crc_table[0][(c ^ p[i]) & 255] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+unsigned kv_crc32c_bytes(const void *p, long n) { return kv_crc32c((const unsigned char *)p, n); }
+
+static void put16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
+static void put32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+static void put64(unsigned char *p, int64_t v) {
+    uint64_t u = (uint64_t)v;
+    int i;
+    for (i = 0; i < 8; i++) p[i] = (unsigned char)(u >> (8 * i));
+}
+static unsigned get16(const unsigned char *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
+static unsigned get32(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+static int64_t get64(const unsigned char *p) {
+    uint64_t u = 0;
+    int i;
+    for (i = 7; i >= 0; i--) u = (u << 8) | p[i];
+    return (int64_t)u;
+}
+
+static int kv_keycmp(const unsigned char *a, long an, const unsigned char *b, long bn) {
+    long n = an < bn ? an : bn;
+    int r = mm_cmp(a, b, n);
+    if (r) return r;
+    return an < bn ? -1 : an > bn ? 1 : 0;
+}
+
+static unsigned char *kv_dup(const void *p, long n) {
+    unsigned char *d = (unsigned char *)mm_alloc(n > 0 ? n : 1);
+    if (d && n > 0) mm_copy(d, n, p, n);
+    return d;
+}
+
+const char *kv_strerror(int e) {
+    switch (e) {
+    case 0: return "ok";
+    case KV_E_INVAL: return "invalid argument";
+    case KV_E_IO: return "I/O error";
+    case KV_E_CORRUPT: return "file is corrupt";
+    case KV_E_LOCKED: return "file is locked by another process";
+    case KV_E_NOMEM: return "out of memory";
+    case KV_E_TOOBIG: return "key or value too large";
+    case KV_E_BUSY: return "a write transaction is already running";
+    case KV_E_RDONLY: return "database is read-only";
+    case KV_E_FAILED: return "an earlier commit failed; reopen the database";
+    case KV_E_FORMAT: return "not a kv file or unsupported format version";
+    case KV_E_NOFILE: return "no such file";
+    default: return "unknown error";
+    }
+}
+
+/* ---------------------------------------------------------------- default I/O */
+
+static long kv_os_pread(void *ctx, int fd, void *buf, long n, int64_t off) { (void)ctx; return sy_pread(fd, buf, n, off); }
+static long kv_os_pwrite(void *ctx, int fd, const void *buf, long n, int64_t off) { (void)ctx; return sy_pwrite(fd, buf, n, off); }
+static int kv_os_sync(void *ctx, int fd) { (void)ctx; return sy_fsync(fd); }
+
+void kv_io_default(kv_io *io) {
+    io->pread = kv_os_pread;
+    io->pwrite = kv_os_pwrite;
+    io->sync = kv_os_sync;
+    io->ctx = 0;
+}
+
+void kv_set_io(kv_db *db, const kv_io *io) {
+    if (!db) return;
+    if (io) db->io = *io;
+    else kv_io_default(&db->io);
+}
+
+static int kv_read_page(kv_db *db, int64_t pg, unsigned char *buf) {
+    long done = 0;
+    while (done < KV_PAGE) {
+        long r = db->io.pread(db->io.ctx, db->fd, buf + done, KV_PAGE - done, pg * KV_PAGE + done);
+        if (r < 0) return KV_E_IO;
+        if (r == 0) return KV_E_CORRUPT;   /* past the end of the file */
+        done += r;
+    }
+    return 0;
+}
+
+static int kv_write_page(kv_db *db, int64_t pg, const unsigned char *buf) {
+    long done = 0;
+    while (done < KV_PAGE) {
+        long r = db->io.pwrite(db->io.ctx, db->fd, buf + done, KV_PAGE - done, pg * KV_PAGE + done);
+        if (r <= 0) return KV_E_IO;
+        done += r;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- nodes */
+
+static void kv_node_free(kv_node *nd) {
+    int i;
+    if (!nd) return;
+    for (i = 0; i < nd->n; i++) {
+        mm_free(nd->c[i].key);
+        mm_free(nd->c[i].val);
+        if (nd->c[i].dchild) kv_node_free(nd->c[i].dchild);
+    }
+    mm_free(nd->c);
+    mm_free(nd);
+}
+
+static kv_node *kv_node_new(int leaf, int cap) {
+    kv_node *nd = (kv_node *)mm_zalloc((long)sizeof(kv_node));
+    if (!nd) return 0;
+    nd->leaf = leaf;
+    nd->cap = cap > 4 ? cap : 4;
+    nd->c = (kv_cell *)mm_zalloc((long)nd->cap * (long)sizeof(kv_cell));
+    if (!nd->c) { mm_free(nd); return 0; }
+    return nd;
+}
+
+/* Room for one more cell at index AT (cells from AT move up). */
+static int kv_node_open_at(kv_node *nd, int at) {
+    int i;
+    if (nd->n == nd->cap) {
+        int nc = nd->cap * 2;
+        kv_cell *c = (kv_cell *)mm_zalloc((long)nc * (long)sizeof(kv_cell));
+        if (!c) return KV_E_NOMEM;
+        for (i = 0; i < nd->n; i++) c[i] = nd->c[i];
+        mm_free(nd->c);
+        nd->c = c;
+        nd->cap = nc;
+    }
+    for (i = nd->n; i > at; i--) nd->c[i] = nd->c[i - 1];
+    mm_fill(&nd->c[at], (long)sizeof(kv_cell), 0, (long)sizeof(kv_cell));
+    nd->n++;
+    return 0;
+}
+
+static void kv_node_remove_at(kv_node *nd, int at) {
+    int i;
+    for (i = at; i + 1 < nd->n; i++) nd->c[i] = nd->c[i + 1];
+    nd->n--;
+}
+
+static long kv_cell_size(int leaf, const kv_cell *c) {
+    if (!leaf) return 16 + c->klen;
+    return 8 + c->klen + (c->ovf ? 8 : c->vlen);
+}
+
+static long kv_node_size(const kv_node *nd) {
+    long s = KV_HDR;
+    int i;
+    for (i = 0; i < nd->n; i++) s += kv_cell_size(nd->leaf, &nd->c[i]);
+    return s;
+}
+
+/* Decode page BUF (read from page PG) into a new node. */
+static int kv_decode(const unsigned char *buf, int64_t pg, kv_node **out) {
+    int type = buf[0], n = (int)get16(buf + 2), i;
+    long at = KV_HDR;
+    unsigned crc = get32(buf + 4);
+    unsigned char tmp[8];
+    kv_node *nd;
+    mm_copy(tmp, 8, buf, 8);
+    {
+        /* the CRC covers the page with its own field read as zero */
+        unsigned c;
+        unsigned char *w = (unsigned char *)buf;
+        put32(w + 4, 0);
+        c = kv_crc32c(buf, KV_PAGE);
+        put32(w + 4, crc);
+        if (c != crc) return KV_E_CORRUPT;
+    }
+    if (type != KV_T_BRANCH && type != KV_T_LEAF) return KV_E_CORRUPT;
+    nd = kv_node_new(type == KV_T_LEAF, n);
+    if (!nd) return KV_E_NOMEM;
+    nd->pgno = pg;
+    for (i = 0; i < n; i++) {
+        kv_cell *c = &nd->c[i];
+        long klen;
+        if (at + 8 > KV_PAGE) { kv_node_free(nd); return KV_E_CORRUPT; }
+        klen = (long)get16(buf + at);
+        if (klen > KV_KEY_MAX) { kv_node_free(nd); return KV_E_CORRUPT; }
+        if (nd->leaf) {
+            int fl = buf[at + 2];
+            long vlen = (long)get32(buf + at + 4);
+            long need = 8 + klen + (fl & 1 ? 8 : vlen);
+            if (vlen > KV_VALUE_MAX || at + need > KV_PAGE) { kv_node_free(nd); return KV_E_CORRUPT; }
+            c->key = kv_dup(buf + at + 8, klen);
+            c->klen = klen;
+            c->vlen = vlen;
+            if (fl & 1) {
+                c->ovf = get64(buf + at + 8 + klen);
+                if (c->ovf < 2) { mm_free(c->key); kv_node_free(nd); return KV_E_CORRUPT; }
+            } else if (vlen > 0) {
+                c->val = kv_dup(buf + at + 8 + klen, vlen);
+                if (!c->val) { mm_free(c->key); kv_node_free(nd); return KV_E_NOMEM; }
+            }
+            if (!c->key) { mm_free(c->val); kv_node_free(nd); return KV_E_NOMEM; }
+            at += need;
+        } else {
+            if (at + 16 + klen > KV_PAGE) { kv_node_free(nd); return KV_E_CORRUPT; }
+            c->key = kv_dup(buf + at + 16, klen);
+            if (!c->key) { kv_node_free(nd); return KV_E_NOMEM; }
+            c->klen = klen;
+            c->child = get64(buf + at + 8);
+            if (c->child < 2) { mm_free(c->key); kv_node_free(nd); return KV_E_CORRUPT; }
+            at += 16 + klen;
+        }
+        nd->n = i + 1;
+    }
+    *out = nd;
+    return 0;
+}
+
+static void kv_page_seal(unsigned char *buf) {
+    put32(buf + 4, 0);
+    put32(buf + 4, kv_crc32c(buf, KV_PAGE));
+}
+
+/* Encode node ND (written by txn TXID) into BUF; every dirty child already has its page. */
+static void kv_encode(const kv_node *nd, int64_t txid, unsigned char *buf) {
+    long at = KV_HDR;
+    int i;
+    mm_fill(buf, KV_PAGE, 0, KV_PAGE);
+    buf[0] = (unsigned char)(nd->leaf ? KV_T_LEAF : KV_T_BRANCH);
+    put16(buf + 2, (unsigned)nd->n);
+    put64(buf + 8, txid);
+    for (i = 0; i < nd->n; i++) {
+        const kv_cell *c = &nd->c[i];
+        put16(buf + at, (unsigned)c->klen);
+        if (nd->leaf) {
+            buf[at + 2] = (unsigned char)(c->ovf ? 1 : 0);
+            put32(buf + at + 4, (unsigned)c->vlen);
+            if (c->klen) mm_copy(buf + at + 8, KV_PAGE - at - 8, c->key, c->klen);
+            if (c->ovf) put64(buf + at + 8 + c->klen, c->ovf);
+            else if (c->vlen) mm_copy(buf + at + 8 + c->klen, KV_PAGE - at - 8 - c->klen, c->val, c->vlen);
+        } else {
+            put64(buf + at + 8, c->child);
+            if (c->klen) mm_copy(buf + at + 16, KV_PAGE - at - 16, c->key, c->klen);
+        }
+        at += kv_cell_size(nd->leaf, c);
+    }
+    kv_page_seal(buf);
+}
+
+/* ---------------------------------------------------------------- page cache */
+
+static long kv_hslot(int64_t pg) { return (long)((uint64_t)pg * 2654435761u % KV_HASH); }
+
+static void kv_lru_unlink(kv_db *db, kv_node *nd) {
+    if (nd->lru_prev) nd->lru_prev->lru_next = nd->lru_next;
+    else db->lru_head = nd->lru_next;
+    if (nd->lru_next) nd->lru_next->lru_prev = nd->lru_prev;
+    else db->lru_tail = nd->lru_prev;
+    nd->lru_prev = nd->lru_next = 0;
+}
+
+static void kv_lru_front(kv_db *db, kv_node *nd) {
+    nd->lru_next = db->lru_head;
+    nd->lru_prev = 0;
+    if (db->lru_head) db->lru_head->lru_prev = nd;
+    db->lru_head = nd;
+    if (!db->lru_tail) db->lru_tail = nd;
+}
+
+static void kv_cache_drop(kv_db *db, int64_t pg) {
+    kv_node **pp = &db->hash[kv_hslot(pg)];
+    while (*pp) {
+        kv_node *nd = *pp;
+        if (nd->pgno == pg) {
+            *pp = nd->hnext;
+            kv_lru_unlink(db, nd);
+            kv_node_free(nd);
+            db->ncached--;
+            return;
+        }
+        pp = &nd->hnext;
+    }
+}
+
+static void kv_cache_clear(kv_db *db) {
+    while (db->lru_tail) kv_cache_drop(db, db->lru_tail->pgno);
+}
+
+/* The decoded page PG from the cache, read on a miss.  The node stays valid until the next
+ * kv_load on DB (the cache may then drop it): callers copy what they keep. */
+static int kv_load(kv_db *db, int64_t pg, kv_node **out) {
+    kv_node *nd;
+    int rc;
+    for (nd = db->hash[kv_hslot(pg)]; nd; nd = nd->hnext) {
+        if (nd->pgno == pg) {
+            kv_lru_unlink(db, nd);
+            kv_lru_front(db, nd);
+            *out = nd;
+            return 0;
+        }
+    }
+    if (pg < 2) return KV_E_CORRUPT;
+    rc = kv_read_page(db, pg, db->page);
+    if (rc == 0) rc = kv_decode(db->page, pg, &nd);
+    if (rc < 0) return rc;
+    while (db->ncached >= KV_CACHE_PAGES && db->lru_tail) kv_cache_drop(db, db->lru_tail->pgno);
+    nd->hnext = db->hash[kv_hslot(pg)];
+    db->hash[kv_hslot(pg)] = nd;
+    kv_lru_front(db, nd);
+    db->ncached++;
+    *out = nd;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- meta and freelist */
+
+static void kv_meta_encode(const kv_meta *m, unsigned char *buf) {
+    mm_fill(buf, KV_PAGE, 0, KV_PAGE);
+    buf[0] = 'C'; buf[1] = 'X'; buf[2] = 'K'; buf[3] = 'V';
+    put32(buf + 4, 1);
+    put32(buf + 8, KV_PAGE);
+    put32(buf + 12, 0);
+    put64(buf + 16, m->txid);
+    put64(buf + 24, m->root);
+    put64(buf + 32, m->freelist);
+    put64(buf + 40, m->npages);
+    put64(buf + 48, m->nkeys);
+    put32(buf + 60, kv_crc32c(buf, 60));
+}
+
+/* 0 valid, KV_E_FORMAT for another file kind or version, KV_E_CORRUPT for a bad checksum. */
+static int kv_meta_decode(const unsigned char *buf, kv_meta *m) {
+    if (buf[0] != 'C' || buf[1] != 'X' || buf[2] != 'K' || buf[3] != 'V') return KV_E_FORMAT;
+    if (get32(buf + 60) != kv_crc32c(buf, 60)) return KV_E_CORRUPT;
+    if (get32(buf + 4) != 1 || get32(buf + 8) != KV_PAGE) return KV_E_FORMAT;
+    m->txid = get64(buf + 16);
+    m->root = get64(buf + 24);
+    m->freelist = get64(buf + 32);
+    m->npages = get64(buf + 40);
+    m->nkeys = get64(buf + 48);
+    if (m->npages < 2 || m->txid < 0 || m->root < 0 || m->freelist < 0 || m->nkeys < 0 ||
+        m->root >= m->npages || m->freelist >= m->npages || (m->root > 0 && m->root < 2) ||
+        (m->freelist > 0 && m->freelist < 2))
+        return KV_E_CORRUPT;
+    return 0;
+}
+
+static int kv_grow_free(kv_free **v, long *cap, long need) {
+    if (need > *cap) {
+        long nc = *cap ? *cap : 64;
+        kv_free *nv;
+        while (nc < need) nc *= 2;
+        nv = (kv_free *)mm_alloc(nc * (long)sizeof(kv_free));
+        if (!nv) return KV_E_NOMEM;
+        if (*v) {
+            mm_copy(nv, nc * (long)sizeof(kv_free), *v, *cap * (long)sizeof(kv_free));
+            mm_free(*v);
+        }
+        *v = nv;
+        *cap = nc;
+    }
+    return 0;
+}
+
+static int kv_grow_pages(int64_t **v, long *cap, long need) {
+    if (need > *cap) {
+        long nc = *cap ? *cap : 64;
+        int64_t *nv;
+        while (nc < need) nc *= 2;
+        nv = (int64_t *)mm_alloc(nc * (long)sizeof(int64_t));
+        if (!nv) return KV_E_NOMEM;
+        if (*v) {
+            mm_copy(nv, nc * (long)sizeof(int64_t), *v, *cap * (long)sizeof(int64_t));
+            mm_free(*v);
+        }
+        *v = nv;
+        *cap = nc;
+    }
+    return 0;
+}
+
+/* Read the freelist chain from HEAD: its entries and its own pages. */
+static int kv_read_freelist(kv_db *db, int64_t head, int64_t npages, kv_free **ents, long *nents,
+                            int64_t **pages, long *npg) {
+    long cap = 0, pcap = 0, guard = 0, ne = 0, np = 0;
+    kv_free *e = 0;
+    int64_t *pv = 0;
+    int rc = 0;
+    while (head && rc == 0) {
+        int n, i;
+        unsigned crc;
+        if (head < 2 || head >= npages || ++guard > npages) { rc = KV_E_CORRUPT; break; }
+        rc = kv_read_page(db, head, db->page);
+        if (rc < 0) break;
+        crc = get32(db->page + 4);
+        put32(db->page + 4, 0);
+        n = (int)get16(db->page + 2);
+        if (kv_crc32c(db->page, KV_PAGE) != crc || db->page[0] != KV_T_FREE || n > KV_FREE_PER_PAGE) { rc = KV_E_CORRUPT; break; }
+        if (kv_grow_pages(&pv, &pcap, np + 1) < 0 || kv_grow_free(&e, &cap, ne + n) < 0) { rc = KV_E_NOMEM; break; }
+        pv[np++] = head;
+        for (i = 0; i < n; i++) {
+            e[ne].txid = get64(db->page + KV_HDR + 16 * i);
+            e[ne].pgno = get64(db->page + KV_HDR + 16 * i + 8);
+            if (e[ne].pgno < 2 || e[ne].pgno >= npages || e[ne].txid < 0) { rc = KV_E_CORRUPT; break; }
+            ne++;
+        }
+        head = get64(db->page + 16);
+    }
+    *ents = e;
+    *nents = ne;
+    *pages = pv;
+    *npg = np;
+    return rc;
+}
+
+/* ---------------------------------------------------------------- open and close */
+
+static int kv_load_state(kv_db *db) {
+    kv_meta m[2];
+    int rc[2], i, best = -1;
+    kv_free *ents;
+    long nents, npg;
+    int64_t *pages;
+    for (i = 0; i < 2; i++) {
+        int r = kv_read_page(db, i, db->page);
+        rc[i] = r < 0 ? r : kv_meta_decode(db->page, &m[i]);
+        if (rc[i] == 0 && (best < 0 || m[i].txid > m[best].txid)) best = i;
+    }
+    if (best < 0) return rc[0] == KV_E_FORMAT && rc[1] == KV_E_FORMAT ? KV_E_FORMAT : KV_E_CORRUPT;
+    i = kv_read_freelist(db, m[best].freelist, m[best].npages, &ents, &nents, &pages, &npg);
+    if (i < 0) { mm_free(ents); mm_free(pages); return i; }
+    mm_free(db->free);
+    mm_free(db->flpages);
+    db->free = ents;
+    db->nfree = nents;
+    db->flpages = pages;
+    db->nflpages = npg;
+    db->meta = m[best];
+    return 0;
+}
+
+int kv_open_io(const char *path, int flags, const kv_io *io, kv_db **out);
+
+/* Sync the directory that holds PATH, so that a new file's directory entry survives a power
+ * loss.  A file system that cannot sync directories (-EINVAL) is taken as done. */
+static int kv_sync_dir(kv_db *db, const char *path) {
+    long n = 0, slash = -1, i;
+    char *dir;
+    int fd, rc;
+    while (path[n]) {
+        if (path[n] == '/') slash = n;
+        n++;
+    }
+    dir = (char *)mm_alloc(n + 2);
+    if (!dir) return KV_E_NOMEM;
+    if (slash < 0) { dir[0] = '.'; dir[1] = 0; }
+    else if (slash == 0) { dir[0] = '/'; dir[1] = 0; }
+    else { for (i = 0; i < slash; i++) dir[i] = path[i]; dir[slash] = 0; }
+    fd = sy_open(dir, O_RDONLY, 0);
+    mm_free(dir);
+    if (fd < 0) return KV_E_IO;
+    rc = db->io.sync(db->io.ctx, fd);
+    sy_close(fd);
+    return rc < 0 && rc != -EINVAL ? KV_E_IO : 0;
+}
+
+int kv_open(const char *path, int flags, kv_db **out) { return kv_open_io(path, flags, 0, out); }
+
+/* kv_open with IO in place of the default pread/pwrite/sync from the start (creation included). */
+int kv_open_io(const char *path, int flags, const kv_io *io, kv_db **out) {
+    kv_db *db;
+    sy_stat_t st;
+    int rc;
+    if (!path || !out) return KV_E_INVAL;
+    *out = 0;
+    db = (kv_db *)mm_zalloc((long)sizeof(kv_db));
+    if (!db) return KV_E_NOMEM;
+    if (io) db->io = *io;
+    else kv_io_default(&db->io);
+    db->rdonly = (flags & KV_RDONLY) != 0;
+    db->fd = sy_open(path, db->rdonly ? O_RDONLY : O_RDWR | ((flags & KV_CREATE) ? O_CREAT : 0), 0644);
+    if (db->fd < 0) { int e = db->fd; mm_free(db); return e == -ENOENT ? KV_E_NOFILE : KV_E_IO; }
+    sy_fd_cloexec(db->fd, 1);   /* a spawned child must not keep the lock (-ENOSYS on Windows) */
+    rc = sy_flock(db->fd, (db->rdonly ? 1 : 2) | 4);
+    if (rc < 0) { sy_close(db->fd); mm_free(db); return rc == -EWOULDBLOCK || rc == -EAGAIN ? KV_E_LOCKED : KV_E_IO; }
+    if (sy_fstat(db->fd, &st) < 0) { sy_close(db->fd); mm_free(db); return KV_E_IO; }
+    if (st.size < 2 * KV_PAGE) {
+        /* a new file, or one whose creation was cut short (it starts with the magic): write the
+         * two meta pages of an empty store; any other short file is not ours */
+        kv_meta m;
+        int ours = st.size == 0;
+        if (!ours && st.size >= 4) {
+            unsigned char mg[4];
+            ours = db->io.pread(db->io.ctx, db->fd, mg, 4, 0) == 4 && mg[0] == 'C' && mg[1] == 'X' && mg[2] == 'K' && mg[3] == 'V';
+        }
+        if (db->rdonly || !ours) { sy_close(db->fd); mm_free(db); return KV_E_FORMAT; }
+        mm_fill(&m, (long)sizeof m, 0, (long)sizeof m);
+        m.npages = 2;
+        kv_meta_encode(&m, db->page);
+        rc = kv_write_page(db, 0, db->page);
+        if (rc == 0) rc = kv_write_page(db, 1, db->page);
+        if (rc == 0 && db->io.sync(db->io.ctx, db->fd) < 0) rc = KV_E_IO;
+        if (rc == 0) rc = kv_sync_dir(db, path);
+        if (rc < 0) { sy_close(db->fd); mm_free(db); return rc; }
+    }
+    rc = kv_load_state(db);
+    if (rc < 0) { sy_close(db->fd); mm_free(db->free); mm_free(db->flpages); mm_free(db); return rc; }
+    *out = db;
+    return 0;
+}
+
+void kv_abort(kv_txn *t);
+
+int kv_close(kv_db *db) {
+    if (!db) return KV_E_INVAL;
+    if (db->writer) kv_abort(db->writer);
+    kv_cache_clear(db);
+    mm_free(db->free);
+    mm_free(db->flpages);
+    mm_free(db->readers);
+    sy_close(db->fd);   /* releases the lock */
+    mm_free(db);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- transactions */
+
+int kv_begin(kv_db *db, int write, kv_txn **out) {
+    kv_txn *t;
+    if (!db || !out) return KV_E_INVAL;
+    *out = 0;
+    if (write) {
+        if (db->rdonly) return KV_E_RDONLY;
+        if (db->failed) return KV_E_FAILED;
+        if (db->writer) return KV_E_BUSY;
+    }
+    t = (kv_txn *)mm_zalloc((long)sizeof(kv_txn));
+    if (!t) return KV_E_NOMEM;
+    t->db = db;
+    t->write = write != 0;
+    t->root = db->meta.root;
+    t->npages = db->meta.npages;
+    t->nkeys = db->meta.nkeys;
+    if (write) {
+        t->txid = db->meta.txid + 1;
+        if (kv_grow_free(&t->free, &t->capfree, db->nfree + 1) < 0) { mm_free(t); return KV_E_NOMEM; }
+        if (db->nfree) mm_copy(t->free, t->capfree * (long)sizeof(kv_free), db->free, db->nfree * (long)sizeof(kv_free));
+        t->nfree = db->nfree;
+        db->writer = t;
+    } else {
+        t->txid = db->meta.txid;
+        if (kv_grow_pages(&db->readers, &db->capreaders, db->nreaders + 1) < 0) { mm_free(t); return KV_E_NOMEM; }
+        db->readers[db->nreaders++] = t->txid;
+    }
+    *out = t;
+    return 0;
+}
+
+static void kv_txn_free(kv_txn *t) {
+    kv_db *db = t->db;
+    if (t->write) {
+        if (db->writer == t) db->writer = 0;
+        kv_node_free(t->droot);
+        mm_free(t->free);
+        mm_free(t->pend);
+        mm_free(t->mine);
+    } else {
+        long i;
+        for (i = 0; i < db->nreaders; i++) {
+            if (db->readers[i] == t->txid) {
+                db->readers[i] = db->readers[--db->nreaders];
+                break;
+            }
+        }
+    }
+    mm_free(t->vbuf);
+    mm_free(t);
+}
+
+void kv_abort(kv_txn *t) {
+    if (t) kv_txn_free(t);
+}
+
+/* The oldest state a page freed by txn F may still be part of: pages with F <= this are free. */
+static int64_t kv_reuse_limit(kv_txn *t) {
+    kv_db *db = t->db;
+    int64_t lim = db->meta.txid;
+    long i;
+    for (i = 0; i < db->nreaders; i++) if (db->readers[i] < lim) lim = db->readers[i];
+    return lim;
+}
+
+static int kv_alloc_page(kv_txn *t, int64_t *out) {
+    int64_t lim = kv_reuse_limit(t), pg = 0;
+    long i, best = -1;
+    for (i = 0; i < t->nfree; i++) {
+        if (t->free[i].txid <= lim && (best < 0 || t->free[i].pgno < t->free[best].pgno)) best = i;
+    }
+    if (best >= 0) {
+        pg = t->free[best].pgno;
+        t->free[best] = t->free[--t->nfree];
+    } else {
+        pg = t->npages++;
+    }
+    if (kv_grow_pages(&t->mine, &t->capmine, t->nmine + 1) < 0) return KV_E_NOMEM;
+    t->mine[t->nmine++] = pg;
+    kv_cache_drop(t->db, pg);
+    *out = pg;
+    return 0;
+}
+
+/* Page PG leaves the tree: free at once when this txn made it, else when this txn commits. */
+static int kv_free_page(kv_txn *t, int64_t pg) {
+    long i;
+    for (i = 0; i < t->nmine; i++) {
+        if (t->mine[i] == pg) {
+            t->mine[i] = t->mine[--t->nmine];
+            if (kv_grow_free(&t->free, &t->capfree, t->nfree + 1) < 0) return KV_E_NOMEM;
+            t->free[t->nfree].txid = 0;
+            t->free[t->nfree].pgno = pg;
+            t->nfree++;
+            return 0;
+        }
+    }
+    if (kv_grow_pages(&t->pend, &t->cappend, t->npend + 1) < 0) return KV_E_NOMEM;
+    t->pend[t->npend++] = pg;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- overflow values */
+
+static int kv_write_overflow(kv_txn *t, const unsigned char *v, long vn, int64_t *first) {
+    kv_db *db = t->db;
+    int64_t pg, next;
+    long at = 0;
+    int rc = kv_alloc_page(t, &pg);
+    if (rc < 0) return rc;
+    *first = pg;
+    while (at < vn) {
+        long chunk = vn - at < KV_DATA ? vn - at : KV_DATA;
+        next = 0;
+        if (at + chunk < vn) {
+            rc = kv_alloc_page(t, &next);
+            if (rc < 0) return rc;
+        }
+        mm_fill(db->page, KV_PAGE, 0, KV_PAGE);
+        db->page[0] = KV_T_OVERFLOW;
+        put16(db->page + 2, (unsigned)chunk);
+        put64(db->page + 8, t->txid);
+        put64(db->page + 16, next);
+        mm_copy(db->page + KV_HDR, KV_DATA, v + at, chunk);
+        kv_page_seal(db->page);
+        rc = kv_write_page(db, pg, db->page);
+        if (rc < 0) return rc;
+        at += chunk;
+        pg = next;
+    }
+    return 0;
+}
+
+/* Read overflow chain FIRST (VN bytes in all) into BUF; with FREE_TXN, free its pages instead. */
+/* NPAGES bounds the page numbers (the reading txn's view of the file). */
+static int kv_walk_overflow(kv_db *db, int64_t first, long vn, unsigned char *buf, kv_txn *free_txn, int64_t npages) {
+    int64_t pg = first;
+    long at = 0, guard = 0;
+    while (at < vn) {
+        unsigned crc;
+        long chunk;
+        int rc;
+        if (pg < 2 || pg >= npages || ++guard > npages) return KV_E_CORRUPT;
+        rc = kv_read_page(db, pg, db->page);
+        if (rc < 0) return rc;
+        crc = get32(db->page + 4);
+        put32(db->page + 4, 0);
+        if (kv_crc32c(db->page, KV_PAGE) != crc || db->page[0] != KV_T_OVERFLOW) return KV_E_CORRUPT;
+        chunk = (long)get16(db->page + 2);
+        if (chunk <= 0 || chunk > KV_DATA || at + chunk > vn) return KV_E_CORRUPT;
+        if (buf) mm_copy(buf + at, vn - at, db->page + KV_HDR, chunk);
+        if (free_txn && kv_free_page(free_txn, pg) < 0) return KV_E_NOMEM;
+        at += chunk;
+        pg = get64(db->page + 16);
+    }
+    return pg == 0 ? 0 : KV_E_CORRUPT;
+}
+
+/* ---------------------------------------------------------------- reading */
+
+static int kv_vroom(unsigned char **buf, long *cap, long n) {
+    if (n + 1 > *cap) {
+        long nc = *cap ? *cap : 256;
+        unsigned char *nb;
+        while (nc < n + 1) nc *= 2;
+        nb = (unsigned char *)mm_alloc(nc);
+        if (!nb) return KV_E_NOMEM;
+        mm_free(*buf);
+        *buf = nb;
+        *cap = nc;
+    }
+    return 0;
+}
+
+/* The child index for KEY in branch ND: the last cell whose key is <= KEY (cell 0 has no key). */
+static int kv_child_index(const kv_node *nd, const unsigned char *k, long kn) {
+    int lo = 1, hi = nd->n - 1, r = 0;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (kv_keycmp(nd->c[mid].key, nd->c[mid].klen, k, kn) <= 0) { r = mid; lo = mid + 1; }
+        else hi = mid - 1;
+    }
+    return r;
+}
+
+/* The first cell of leaf ND whose key is >= KEY; *EQ when it is KEY. */
+static int kv_leaf_index(const kv_node *nd, const unsigned char *k, long kn, int *eq) {
+    int lo = 0, hi = nd->n;
+    *eq = 0;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (kv_keycmp(nd->c[mid].key, nd->c[mid].klen, k, kn) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < nd->n && kv_keycmp(nd->c[lo].key, nd->c[lo].klen, k, kn) == 0) *eq = 1;
+    return lo;
+}
+
+/* Copy the value of leaf cell C into *BUF. */
+static int kv_take_value(kv_txn *t, const kv_cell *c, unsigned char **buf, long *cap) {
+    int64_t ovf = c->ovf;
+    long vn = c->vlen;
+    int rc = kv_vroom(buf, cap, vn);
+    if (rc < 0) return rc;
+    if (!ovf) {
+        if (vn) mm_copy(*buf, *cap, c->val, vn);
+        return 0;
+    }
+    return kv_walk_overflow(t->db, ovf, vn, *buf, 0, t->npages);
+}
+
+int kv_get(kv_txn *t, const void *key, long kn, const unsigned char **v, long *vn) {
+    const unsigned char *k = (const unsigned char *)key;
+    kv_node *nd = t ? t->droot : 0;
+    int64_t pg;
+    int rc, depth = 0;
+    if (!t || (!key && kn > 0) || kn < 1 || kn > KV_KEY_MAX || !v || !vn) return KV_E_INVAL;
+    pg = t->root;
+    if (!nd && !pg) return 0;
+    for (;;) {
+        int i, eq;
+        if (!nd) {
+            rc = kv_load(t->db, pg, &nd);
+            if (rc < 0) return rc;
+        }
+        if (++depth > KV_DEPTH_MAX) return KV_E_CORRUPT;
+        if (nd->leaf) {
+            i = kv_leaf_index(nd, k, kn, &eq);
+            if (!eq) return 0;
+            rc = kv_take_value(t, &nd->c[i], &t->vbuf, &t->vcap);
+            if (rc < 0) return rc;
+            *v = t->vbuf;
+            *vn = nd->c[i].vlen;
+            return 1;
+        }
+        i = kv_child_index(nd, k, kn);
+        pg = nd->c[i].child;
+        nd = nd->c[i].dchild;
+    }
+}
+
+/* ---------------------------------------------------------------- writing */
+
+/* A dirty copy of clean node page PG; its page is freed when the txn commits. */
+static int kv_clone(kv_txn *t, int64_t pg, kv_node **out) {
+    kv_node *src, *nd;
+    int rc = kv_load(t->db, pg, &src), i;
+    if (rc < 0) return rc;
+    nd = kv_node_new(src->leaf, src->n + 1);
+    if (!nd) return KV_E_NOMEM;
+    for (i = 0; i < src->n; i++) {
+        kv_cell *d = &nd->c[i];
+        const kv_cell *s = &src->c[i];
+        *d = *s;
+        d->dchild = 0;
+        d->key = kv_dup(s->key, s->klen);
+        d->val = s->val ? kv_dup(s->val, s->vlen) : 0;
+        if (!d->key || (s->val && !d->val)) { nd->n = i + 1; kv_node_free(nd); return KV_E_NOMEM; }
+        nd->n = i + 1;
+    }
+    nd->n = src->n;
+    rc = kv_free_page(t, pg);
+    if (rc < 0) { kv_node_free(nd); return rc; }
+    *out = nd;
+    return 0;
+}
+
+/* The dirty child I of dirty branch ND. */
+static int kv_child_mut(kv_txn *t, kv_node *nd, int i, kv_node **out) {
+    kv_cell *c = &nd->c[i];
+    if (!c->dchild) {
+        int rc = kv_clone(t, c->child, &c->dchild);
+        if (rc < 0) return rc;
+        c->child = 0;
+    }
+    *out = c->dchild;
+    return 0;
+}
+
+static int kv_root_mut(kv_txn *t, kv_node **out) {
+    if (!t->droot) {
+        if (t->root) {
+            int rc = kv_clone(t, t->root, &t->droot);
+            if (rc < 0) return rc;
+        } else {
+            t->droot = kv_node_new(1, 4);
+            if (!t->droot) return KV_E_NOMEM;
+        }
+        t->root = 0;
+    }
+    *out = t->droot;
+    return 0;
+}
+
+/* Split ND (over a page) at about half its size: *RIGHT gets the upper cells; for a branch the
+ * right node's cell 0 key becomes the separator (and is then only a copy). */
+static int kv_split(kv_node *nd, kv_node **right) {
+    long total = kv_node_size(nd) - KV_HDR, acc = 0;
+    int m = 0, i;
+    kv_node *r;
+    while (m < nd->n - 1 && acc + kv_cell_size(nd->leaf, &nd->c[m]) <= total / 2) acc += kv_cell_size(nd->leaf, &nd->c[m++]);
+    if (m == 0) m = 1;
+    r = kv_node_new(nd->leaf, nd->n - m + 4);
+    if (!r) return KV_E_NOMEM;
+    for (i = m; i < nd->n; i++) r->c[i - m] = nd->c[i];
+    r->n = nd->n - m;
+    nd->n = m;
+    *right = r;
+    return 0;
+}
+
+/* Insert (KEY, RIGHT) after cell I of branch ND, the key copied from RIGHT's cell 0. */
+static int kv_branch_insert(kv_node *nd, int i, kv_node *right) {
+    int rc = kv_node_open_at(nd, i + 1);
+    if (rc < 0) return rc;
+    nd->c[i + 1].key = kv_dup(right->c[0].key, right->c[0].klen);
+    if (!nd->c[i + 1].key) return KV_E_NOMEM;
+    nd->c[i + 1].klen = right->c[0].klen;
+    nd->c[i + 1].dchild = right;
+    return 0;
+}
+
+static int kv_put_rec(kv_txn *t, kv_node *nd, const unsigned char *k, long kn, const unsigned char *v, long vn,
+                      kv_node **right) {
+    int rc, i;
+    *right = 0;
+    if (nd->leaf) {
+        int eq;
+        kv_cell *c;
+        i = kv_leaf_index(nd, k, kn, &eq);
+        if (eq) {
+            c = &nd->c[i];
+            if (c->ovf) {
+                rc = kv_walk_overflow(t->db, c->ovf, c->vlen, 0, t, t->npages);
+                if (rc < 0) return rc;
+                c->ovf = 0;
+            }
+            mm_free(c->val);
+            c->val = 0;
+        } else {
+            rc = kv_node_open_at(nd, i);
+            if (rc < 0) return rc;
+            c = &nd->c[i];
+            c->key = kv_dup(k, kn);
+            if (!c->key) { kv_node_remove_at(nd, i); return KV_E_NOMEM; }
+            c->klen = kn;
+            t->nkeys++;
+        }
+        c->vlen = vn;
+        if (8 + kn + vn <= KV_CELL_MAX) {
+            if (vn > 0) {
+                c->val = kv_dup(v, vn);
+                if (!c->val) return KV_E_NOMEM;
+            }
+        } else {
+            rc = kv_write_overflow(t, v, vn, &c->ovf);
+            if (rc < 0) return rc;
+        }
+    } else {
+        kv_node *child, *r;
+        i = kv_child_index(nd, k, kn);
+        rc = kv_child_mut(t, nd, i, &child);
+        if (rc < 0) return rc;
+        rc = kv_put_rec(t, child, k, kn, v, vn, &r);
+        if (rc < 0) return rc;
+        if (r) {
+            rc = kv_branch_insert(nd, i, r);
+            if (rc < 0) { kv_node_free(r); return rc; }
+        }
+    }
+    if (kv_node_size(nd) > KV_PAGE) return kv_split(nd, right);
+    return 0;
+}
+
+int kv_put(kv_txn *t, const void *key, long kn, const void *val, long vn) {
+    kv_node *root, *right;
+    int rc;
+    if (!t || !t->write || (!key && kn > 0) || (!val && vn > 0) || vn < 0 || kn < 1) return KV_E_INVAL;
+    if (kn > KV_KEY_MAX || vn > KV_VALUE_MAX) return KV_E_TOOBIG;
+    if (t->failed) return KV_E_FAILED;
+    rc = kv_root_mut(t, &root);
+    if (rc == 0) rc = kv_put_rec(t, root, (const unsigned char *)key, kn, (const unsigned char *)val, vn, &right);
+    if (rc == 0 && right) {
+        kv_node *nr = kv_node_new(0, 4);
+        if (!nr) { kv_node_free(right); rc = KV_E_NOMEM; }
+        else {
+            nr->n = 1;
+            nr->c[0].key = kv_dup("", 0);
+            nr->c[0].dchild = root;
+            t->droot = nr;
+            rc = kv_branch_insert(nr, 0, right);
+        }
+    }
+    t->changed = 1;
+    if (rc < 0) t->failed = 1;
+    return rc;
+}
+
+static int kv_underfull(const kv_node *nd) { return nd->n == 0 || kv_node_size(nd) < KV_PAGE / 4; }
+
+/* After a delete below cell I of dirty branch P: drop an empty child, merge an underfull one with
+ * a neighbour when the two fit in one page. */
+static int kv_rebalance(kv_txn *t, kv_node *p, int i) {
+    kv_node *a, *b;
+    int l, r, j, rc;
+    long sep_extra;
+    kv_node *child = p->c[i].dchild;
+    if (child->n == 0) {
+        kv_node_free(child);
+        mm_free(p->c[i].key);
+        kv_node_remove_at(p, i);
+        return 0;
+    }
+    if (!kv_underfull(child) || p->n < 2) return 0;
+    l = i + 1 < p->n ? i : i - 1;
+    r = l + 1;
+    rc = kv_child_mut(t, p, l, &a);
+    if (rc == 0) rc = kv_child_mut(t, p, r, &b);
+    if (rc < 0) return rc;
+    /* a branch's cell 0 takes the separator key from the parent when it moves inside */
+    sep_extra = a->leaf ? 0 : p->c[r].klen - b->c[0].klen;
+    if (kv_node_size(a) + kv_node_size(b) - KV_HDR + sep_extra > KV_PAGE) return 0;
+    if (!a->leaf) {
+        mm_free(b->c[0].key);
+        b->c[0].key = kv_dup(p->c[r].key, p->c[r].klen);
+        if (!b->c[0].key) return KV_E_NOMEM;
+        b->c[0].klen = p->c[r].klen;
+    }
+    for (j = 0; j < b->n; j++) {
+        rc = kv_node_open_at(a, a->n);
+        if (rc < 0) return rc;
+        a->c[a->n - 1] = b->c[j];
+    }
+    b->n = 0;
+    kv_node_free(b);
+    mm_free(p->c[r].key);
+    kv_node_remove_at(p, r);
+    return 0;
+}
+
+static int kv_del_rec(kv_txn *t, kv_node *nd, const unsigned char *k, long kn) {
+    int i, rc;
+    if (nd->leaf) {
+        int eq;
+        kv_cell *c;
+        i = kv_leaf_index(nd, k, kn, &eq);
+        if (!eq) return 0;
+        c = &nd->c[i];
+        if (c->ovf) {
+            rc = kv_walk_overflow(t->db, c->ovf, c->vlen, 0, t, t->npages);
+            if (rc < 0) return rc;
+        }
+        mm_free(c->key);
+        mm_free(c->val);
+        kv_node_remove_at(nd, i);
+        t->nkeys--;
+        return 1;
+    } else {
+        kv_node *child;
+        i = kv_child_index(nd, k, kn);
+        rc = kv_child_mut(t, nd, i, &child);
+        if (rc < 0) return rc;
+        rc = kv_del_rec(t, child, k, kn);
+        if (rc <= 0) return rc;
+        rc = kv_rebalance(t, nd, i);
+        return rc < 0 ? rc : 1;
+    }
+}
+
+int kv_del(kv_txn *t, const void *key, long kn) {
+    kv_node *root;
+    const unsigned char *v;
+    long vn;
+    int rc;
+    if (!t || !t->write || !key || kn < 1) return KV_E_INVAL;
+    if (kn > KV_KEY_MAX) return 0;
+    if (t->failed) return KV_E_FAILED;
+    rc = kv_get(t, key, kn, &v, &vn);   /* no copy of the path for a key that is not there */
+    if (rc <= 0) return rc;
+    rc = kv_root_mut(t, &root);
+    if (rc == 0) rc = kv_del_rec(t, root, (const unsigned char *)key, kn);
+    if (rc >= 0) {
+        t->changed = 1;
+        /* collapse: an empty root leaves an empty tree, a branch with one child gives way to it */
+        while (t->droot && !t->droot->leaf && t->droot->n == 1) {
+            kv_node *only = t->droot->c[0].dchild;
+            t->droot->c[0].dchild = 0;
+            if (!only) {
+                t->root = t->droot->c[0].child;
+                kv_node_free(t->droot);
+                t->droot = 0;
+                break;
+            }
+            kv_node_free(t->droot);
+            t->droot = only;
+        }
+        if (t->droot && t->droot->n == 0) {
+            kv_node_free(t->droot);
+            t->droot = 0;
+            t->root = 0;
+        }
+    } else {
+        t->failed = 1;
+    }
+    return rc;
+}
+
+/* ---------------------------------------------------------------- commit */
+
+static int kv_write_tree(kv_txn *t, kv_node *nd, int64_t *out) {
+    int i, rc;
+    int64_t pg;
+    if (!nd->leaf) {
+        for (i = 0; i < nd->n; i++) {
+            if (nd->c[i].dchild) {
+                rc = kv_write_tree(t, nd->c[i].dchild, &nd->c[i].child);
+                if (rc < 0) return rc;
+                kv_node_free(nd->c[i].dchild);
+                nd->c[i].dchild = 0;
+            }
+        }
+    }
+    rc = kv_alloc_page(t, &pg);
+    if (rc < 0) return rc;
+    kv_encode(nd, t->txid, t->db->page);
+    rc = kv_write_page(t->db, pg, t->db->page);
+    if (rc < 0) return rc;
+    *out = pg;
+    return 0;
+}
+
+int kv_commit(kv_txn *t) {
+    kv_db *db;
+    kv_meta m;
+    int64_t *chain = 0, root;
+    long nchain = 0, capchain = 0, i, total, k;
+    kv_free *all = 0;
+    long capall = 0;
+    int rc = 0;
+    if (!t) return KV_E_INVAL;
+    db = t->db;
+    if (!t->write) { kv_txn_free(t); return 0; }
+    if (t->failed) { kv_txn_free(t); return KV_E_FAILED; }
+    if (!t->changed) { kv_txn_free(t); return 0; }
+    root = t->root;
+    if (t->droot) {
+        rc = kv_write_tree(t, t->droot, &root);
+        if (rc == 0) { kv_node_free(t->droot); t->droot = 0; }
+    }
+    /* the old freelist pages are freed by this txn too */
+    for (i = 0; rc == 0 && i < db->nflpages; i++) rc = kv_free_page(t, db->flpages[i]);
+    /* pages for the new freelist come from the free pages themselves or the end of the file */
+    while (rc == 0) {
+        long need = (t->nfree + t->npend + KV_FREE_PER_PAGE - 1) / KV_FREE_PER_PAGE;
+        int64_t pg;
+        if (nchain >= need) break;
+        rc = kv_alloc_page(t, &pg);
+        if (rc == 0) rc = kv_grow_pages(&chain, &capchain, nchain + 1);
+        if (rc == 0) chain[nchain++] = pg;
+    }
+    total = t->nfree + t->npend;
+    if (rc == 0) rc = kv_grow_free(&all, &capall, total + 1);
+    if (rc == 0) {
+        for (i = 0; i < t->nfree; i++) all[i] = t->free[i];
+        for (i = 0; i < t->npend; i++) {
+            all[t->nfree + i].txid = t->txid;
+            all[t->nfree + i].pgno = t->pend[i];
+        }
+    }
+    for (k = 0; rc == 0 && k < nchain; k++) {
+        long from = k * KV_FREE_PER_PAGE, n = total - from;
+        if (n > KV_FREE_PER_PAGE) n = KV_FREE_PER_PAGE;
+        if (n < 0) n = 0;
+        mm_fill(db->page, KV_PAGE, 0, KV_PAGE);
+        db->page[0] = KV_T_FREE;
+        put16(db->page + 2, (unsigned)n);
+        put64(db->page + 8, t->txid);
+        put64(db->page + 16, k + 1 < nchain ? chain[k + 1] : 0);
+        for (i = 0; i < n; i++) {
+            put64(db->page + KV_HDR + 16 * i, all[from + i].txid);
+            put64(db->page + KV_HDR + 16 * i + 8, all[from + i].pgno);
+        }
+        kv_page_seal(db->page);
+        rc = kv_write_page(db, chain[k], db->page);
+    }
+    if (rc == 0 && db->io.sync(db->io.ctx, db->fd) < 0) rc = KV_E_IO;
+    if (rc < 0) {
+        /* nothing points at the pages written so far: the committed state is untouched */
+        mm_free(chain);
+        mm_free(all);
+        kv_txn_free(t);
+        return rc;
+    }
+    m.txid = t->txid;
+    m.root = root;
+    m.freelist = nchain ? chain[0] : 0;
+    m.npages = t->npages;
+    m.nkeys = t->nkeys;
+    kv_meta_encode(&m, db->page);
+    rc = kv_write_page(db, t->txid % 2, db->page);
+    if (rc == 0 && db->io.sync(db->io.ctx, db->fd) < 0) rc = KV_E_IO;
+    if (rc < 0) {
+        /* the meta page may or may not be on disk: no more writes through this handle */
+        db->failed = 1;
+        mm_free(chain);
+        mm_free(all);
+        kv_txn_free(t);
+        return rc;
+    }
+    db->meta = m;
+    mm_free(db->free);
+    db->free = all;
+    db->nfree = total;
+    mm_free(db->flpages);
+    db->flpages = chain;
+    db->nflpages = nchain;
+    kv_txn_free(t);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- cursors */
+
+int kv_cursor_open(kv_txn *t, kv_cursor **out) {
+    kv_cursor *c;
+    if (!t || !out) return KV_E_INVAL;
+    if (t->write) return KV_E_INVAL;   /* cursors walk committed snapshots only */
+    c = (kv_cursor *)mm_zalloc((long)sizeof(kv_cursor));
+    if (!c) return KV_E_NOMEM;
+    c->t = t;
+    *out = c;
+    return 0;
+}
+
+void kv_cursor_close(kv_cursor *c) {
+    if (!c) return;
+    mm_free(c->kbuf);
+    mm_free(c->vbuf);
+    mm_free(c);
+}
+
+/* Copy the entry at the cursor's leaf position. */
+static int kv_cur_capture(kv_cursor *c) {
+    kv_node *nd;
+    int L = c->depth - 1, rc = kv_load(c->t->db, c->pg[L], &nd);
+    const kv_cell *cell;
+    if (rc < 0) return rc;
+    if (!nd->leaf || c->idx[L] >= nd->n) return KV_E_CORRUPT;
+    cell = &nd->c[c->idx[L]];
+    rc = kv_vroom(&c->kbuf, &c->kcap, cell->klen);
+    if (rc < 0) return rc;
+    mm_copy(c->kbuf, c->kcap, cell->key, cell->klen);
+    c->klen = cell->klen;
+    c->vlen = cell->vlen;
+    {
+        /* the value may need the page buffer: copy the cell first */
+        kv_cell tmp = *cell;
+        unsigned char *vcopy = 0;
+        if (!tmp.ovf && tmp.vlen) {
+            rc = kv_vroom(&c->vbuf, &c->vcap, tmp.vlen);
+            if (rc < 0) return rc;
+            mm_copy(c->vbuf, c->vcap, tmp.val, tmp.vlen);
+        } else {
+            (void)vcopy;
+            rc = kv_take_value(c->t, &tmp, &c->vbuf, &c->vcap);
+            if (rc < 0) return rc;
+        }
+    }
+    c->valid = 1;
+    return 1;
+}
+
+/* From level L (page pg[L] set), go down the leftmost or rightmost edge to a leaf. */
+static int kv_cur_edge(kv_cursor *c, int L, int leftmost) {
+    for (;;) {
+        kv_node *nd;
+        int rc = kv_load(c->t->db, c->pg[L], &nd);
+        if (rc < 0) return rc;
+        if (nd->n == 0) return KV_E_CORRUPT;
+        c->n[L] = nd->n;
+        c->idx[L] = leftmost ? 0 : nd->n - 1;
+        if (nd->leaf) {
+            c->depth = L + 1;
+            return kv_cur_capture(c);
+        }
+        if (L + 1 >= KV_DEPTH_MAX) return KV_E_CORRUPT;
+        c->pg[L + 1] = nd->c[c->idx[L]].child;
+        L++;
+    }
+}
+
+int kv_first(kv_cursor *c) {
+    if (!c) return KV_E_INVAL;
+    c->valid = 0;
+    if (!c->t->root) return 0;
+    c->pg[0] = c->t->root;
+    return kv_cur_edge(c, 0, 1);
+}
+
+int kv_last(kv_cursor *c) {
+    if (!c) return KV_E_INVAL;
+    c->valid = 0;
+    if (!c->t->root) return 0;
+    c->pg[0] = c->t->root;
+    return kv_cur_edge(c, 0, 0);
+}
+
+static int kv_cur_step(kv_cursor *c, int forward) {
+    int L = c->depth - 1;
+    if (!c->valid) return 0;
+    c->valid = 0;
+    while (L >= 0) {
+        if (forward ? c->idx[L] + 1 < c->n[L] : c->idx[L] > 0) break;
+        L--;
+    }
+    if (L < 0) return 0;
+    c->idx[L] += forward ? 1 : -1;
+    if (L == c->depth - 1) return kv_cur_capture(c);
+    {
+        kv_node *nd;
+        int rc = kv_load(c->t->db, c->pg[L], &nd);
+        if (rc < 0) return rc;
+        if (c->idx[L] >= nd->n || nd->leaf) return KV_E_CORRUPT;
+        c->pg[L + 1] = nd->c[c->idx[L]].child;
+    }
+    return kv_cur_edge(c, L + 1, forward);
+}
+
+int kv_next(kv_cursor *c) { return c ? kv_cur_step(c, 1) : KV_E_INVAL; }
+int kv_prev(kv_cursor *c) { return c ? kv_cur_step(c, 0) : KV_E_INVAL; }
+
+/* Position at the first key >= KEY. */
+int kv_seek(kv_cursor *c, const void *key, long kn) {
+    const unsigned char *k = (const unsigned char *)key;
+    int L = 0;
+    if (!c || (!key && kn > 0) || kn < 0) return KV_E_INVAL;
+    c->valid = 0;
+    if (!c->t->root) return 0;
+    c->pg[0] = c->t->root;
+    for (;;) {
+        kv_node *nd;
+        int rc = kv_load(c->t->db, c->pg[L], &nd);
+        if (rc < 0) return rc;
+        if (nd->n == 0) return KV_E_CORRUPT;
+        c->n[L] = nd->n;
+        if (nd->leaf) {
+            int eq, i = kv_leaf_index(nd, k, kn, &eq);
+            c->depth = L + 1;
+            if (i < nd->n) {
+                c->idx[L] = i;
+                return kv_cur_capture(c);
+            }
+            c->idx[L] = nd->n - 1;
+            c->valid = 1;
+            return kv_cur_step(c, 1);
+        }
+        c->idx[L] = kv_child_index(nd, k, kn);
+        if (L + 1 >= KV_DEPTH_MAX) return KV_E_CORRUPT;
+        c->pg[L + 1] = nd->c[c->idx[L]].child;
+        L++;
+    }
+}
+
+void kv_cursor_key(const kv_cursor *c, const unsigned char **k, long *kn) { *k = c->kbuf; *kn = c->klen; }
+void kv_cursor_val(const kv_cursor *c, const unsigned char **v, long *vn) { *v = c->vbuf; *vn = c->vlen; }
+
+/* ---------------------------------------------------------------- stat and check */
+
+int kv_stat(kv_db *db, kv_stat_t *st) {
+    sy_stat_t s;
+    int64_t pg;
+    if (!db || !st) return KV_E_INVAL;
+    mm_fill(st, (long)sizeof *st, 0, (long)sizeof *st);
+    st->txid = db->meta.txid;
+    st->npages = db->meta.npages;
+    st->nfree = db->nfree;
+    st->nkeys = db->meta.nkeys;
+    st->page_size = KV_PAGE;
+    if (sy_fstat(db->fd, &s) == 0) st->file_size = s.size;
+    pg = db->meta.root;
+    while (pg) {
+        kv_node *nd;
+        int rc = kv_load(db, pg, &nd);
+        if (rc < 0) return rc;
+        st->depth++;
+        if (nd->leaf || st->depth > KV_DEPTH_MAX) break;
+        pg = nd->c[0].child;
+    }
+    return 0;
+}
+
+typedef struct kv_chk {
+    kv_db *db;
+    unsigned char *seen;
+    int64_t npages, nkeys;
+    int leaf_depth;
+    char *err;
+    long cap;
+} kv_chk;
+
+static int kv_chk_fail(kv_chk *ck, const char *what, int64_t pg) {
+    if (ck->err && ck->cap > 0) {
+        long n = 0;
+        const char *s = what;
+        char num[24];
+        int k = 0;
+        uint64_t u = (uint64_t)pg;
+        while (*s && n + 1 < ck->cap) ck->err[n++] = *s++;
+        if (n + 7 < ck->cap) { ck->err[n++] = ' '; ck->err[n++] = '('; ck->err[n++] = 'p'; ck->err[n++] = 'a'; ck->err[n++] = 'g'; ck->err[n++] = 'e'; ck->err[n++] = ' '; }
+        do { num[k++] = (char)('0' + u % 10); u /= 10; } while (u && k < 23);
+        while (k > 0 && n + 2 < ck->cap) ck->err[n++] = num[--k];
+        if (n + 1 < ck->cap) ck->err[n++] = ')';
+        ck->err[n] = 0;
+    }
+    return KV_E_CORRUPT;
+}
+
+static int kv_chk_mark(kv_chk *ck, int64_t pg) {
+    if (pg < 2 || pg >= ck->npages) return kv_chk_fail(ck, "page number out of range", pg);
+    if (ck->seen[pg]) return kv_chk_fail(ck, "page used twice", pg);
+    ck->seen[pg] = 1;
+    return 0;
+}
+
+/* Subtree at PG: keys within [LO, HI) (a null bound is open), leaves at one depth. */
+static int kv_chk_node(kv_chk *ck, int64_t pg, int depth, const unsigned char *lo, long lon,
+                       const unsigned char *hi, long hin, int is_root) {
+    kv_node *nd;
+    int rc, i;
+    if (depth > KV_DEPTH_MAX) return kv_chk_fail(ck, "tree too deep", pg);
+    rc = kv_chk_mark(ck, pg);
+    if (rc < 0) return rc;
+    rc = kv_read_page(ck->db, pg, ck->db->page);
+    if (rc < 0) return rc == KV_E_CORRUPT ? kv_chk_fail(ck, "page past the end of the file", pg) : rc;
+    rc = kv_decode(ck->db->page, pg, &nd);
+    if (rc < 0) return rc == KV_E_CORRUPT ? kv_chk_fail(ck, "bad page checksum, type or cell", pg) : rc;
+    if (nd->n == 0 || (!nd->leaf && nd->n < 2 && is_root)) { kv_node_free(nd); return kv_chk_fail(ck, "empty node", pg); }
+    if (kv_node_size(nd) > KV_PAGE) { kv_node_free(nd); return kv_chk_fail(ck, "node larger than a page", pg); }
+    for (i = 0; i < nd->n; i++) {
+        const kv_cell *c = &nd->c[i];
+        if (nd->leaf || i > 0) {
+            if (c->klen < 1) { kv_node_free(nd); return kv_chk_fail(ck, "empty key", pg); }
+            if (lo && kv_keycmp(c->key, c->klen, lo, lon) < 0) { kv_node_free(nd); return kv_chk_fail(ck, "key below its subtree bound", pg); }
+            if (hi && kv_keycmp(c->key, c->klen, hi, hin) >= 0) { kv_node_free(nd); return kv_chk_fail(ck, "key above its subtree bound", pg); }
+            if (i > (nd->leaf ? 0 : 1) && kv_keycmp(nd->c[i - 1].key, nd->c[i - 1].klen, c->key, c->klen) >= 0) {
+                kv_node_free(nd);
+                return kv_chk_fail(ck, "keys out of order", pg);
+            }
+        }
+    }
+    if (nd->leaf) {
+        if (ck->leaf_depth < 0) ck->leaf_depth = depth;
+        if (ck->leaf_depth != depth) { kv_node_free(nd); return kv_chk_fail(ck, "leaves at different depths", pg); }
+        for (i = 0; i < nd->n; i++) {
+            const kv_cell *c = &nd->c[i];
+            ck->nkeys++;
+            if (c->ovf) {
+                int64_t o = c->ovf;
+                long at = 0;
+                if (8 + c->klen + c->vlen <= KV_CELL_MAX) { kv_node_free(nd); return kv_chk_fail(ck, "small value in overflow pages", pg); }
+                while (at < c->vlen) {
+                    unsigned crc;
+                    long chunk;
+                    rc = kv_chk_mark(ck, o);
+                    if (rc < 0) { kv_node_free(nd); return rc; }
+                    rc = kv_read_page(ck->db, o, ck->db->page);
+                    if (rc < 0) { kv_node_free(nd); return kv_chk_fail(ck, "unreadable overflow page", o); }
+                    crc = get32(ck->db->page + 4);
+                    put32(ck->db->page + 4, 0);
+                    chunk = (long)get16(ck->db->page + 2);
+                    if (kv_crc32c(ck->db->page, KV_PAGE) != crc || ck->db->page[0] != KV_T_OVERFLOW || chunk <= 0 ||
+                        chunk > KV_DATA || at + chunk > c->vlen) {
+                        kv_node_free(nd);
+                        return kv_chk_fail(ck, "bad overflow page", o);
+                    }
+                    at += chunk;
+                    o = get64(ck->db->page + 16);
+                }
+                if (o != 0) { kv_node_free(nd); return kv_chk_fail(ck, "overflow chain longer than its value", pg); }
+            } else if (8 + c->klen + c->vlen > KV_CELL_MAX) {
+                kv_node_free(nd);
+                return kv_chk_fail(ck, "large value stored inline", pg);
+            }
+        }
+    } else {
+        for (i = 0; i < nd->n && rc == 0; i++) {
+            const unsigned char *clo = i == 0 ? lo : nd->c[i].key;
+            long clon = i == 0 ? lon : nd->c[i].klen;
+            const unsigned char *chi = i + 1 < nd->n ? nd->c[i + 1].key : hi;
+            long chin = i + 1 < nd->n ? nd->c[i + 1].klen : hin;
+            rc = kv_chk_node(ck, nd->c[i].child, depth + 1, clo, clon, chi, chin, 0);
+        }
+    }
+    kv_node_free(nd);
+    return rc;
+}
+
+/* Walk the committed state: tree invariants, page checksums, the key count, and every page in
+ * the file is exactly one of meta, tree, overflow, freelist, or free. */
+int kv_check(kv_db *db, char *err, long cap) {
+    kv_chk ck;
+    int rc = 0;
+    long i;
+    int64_t pg;
+    if (!db) return KV_E_INVAL;
+    if (err && cap > 0) err[0] = 0;
+    mm_fill(&ck, (long)sizeof ck, 0, (long)sizeof ck);
+    ck.db = db;
+    ck.npages = db->meta.npages;
+    ck.leaf_depth = -1;
+    ck.err = err;
+    ck.cap = cap;
+    ck.seen = (unsigned char *)mm_zalloc(ck.npages + 1);
+    if (!ck.seen) return KV_E_NOMEM;
+    ck.seen[0] = ck.seen[1] = 1;
+    if (db->meta.root) rc = kv_chk_node(&ck, db->meta.root, 1, 0, 0, 0, 0, 1);
+    if (rc == 0 && ck.nkeys != db->meta.nkeys) rc = kv_chk_fail(&ck, "key count differs from the meta page", 0);
+    for (i = 0; rc == 0 && i < db->nflpages; i++) rc = kv_chk_mark(&ck, db->flpages[i]);
+    for (i = 0; rc == 0 && i < db->nfree; i++) {
+        if (db->free[i].txid > db->meta.txid) rc = kv_chk_fail(&ck, "free page from a later txn", db->free[i].pgno);
+        else rc = kv_chk_mark(&ck, db->free[i].pgno);
+    }
+    for (pg = 2; rc == 0 && pg < ck.npages; pg++) if (!ck.seen[pg]) rc = kv_chk_fail(&ck, "page neither used nor free", pg);
+    mm_free(ck.seen);
+    return rc;
+}

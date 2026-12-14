@@ -45,6 +45,7 @@ scope and offline checks. `apps/` is reserved for original applications.
 | `pkgs/ignore` | Reusable `.gitignore` loader and matcher (root/nested, `!` negation, `dir/`) | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | Bounded `stat` wrapper (`size`/`mtime`/`mode`/`kind`) and `max_depth`-pruning walker | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | Bounded JSON parser and emitter (depth/node caps, byte-offset errors, big numbers, `\uXXXX`) | `cx pkgs/json/check-json.cx --` |
+| `pkgs/kv` | Single-file copy-on-write B+ tree key-value store (`kv.kv`): read snapshots, cursors, overflow values, freelist reuse, crash-consistent commits, `kv_check`; format in `pkgs/kv/FORMAT.md` | `cx pkgs/kv/check-kv.cx --`, `cx pkgs/kv/check-kv-crash.cx --` |
 | `pkgs/testx` | Minimal assertion and test check helper (`testx.check`) | `cx tools/verify-index.cx --` |
 
 ### curl port
@@ -164,6 +165,16 @@ output past the cap and silent non-zero exits are findings, and `/usr/bin/awk`, 
 can confirm that a loop is the script's own (`--diff` records output differences only).
 See [apps/toolfuzz/README.md](apps/toolfuzz/README.md).
 Verification: `cx apps/toolfuzz/tests/check-toolfuzz.cx --` (offline, fixed seed, about 30 s).
+
+### cxkv app
+
+`apps/cxkv` is the command line of `pkgs/kv`: `cxkv FILE get KEY`, `put KEY [VALUE]` (VALUE
+from standard input when left out), `del KEY`, `scan [PREFIX]` (escaped `key<TAB>value`
+lines), `stat`, and `check` (walks the tree and every page). The store is one file of 4096-byte
+pages with two checksummed meta pages; a commit copies changed pages, syncs, then switches
+the meta page, so a crash leaves the old or the new state. See
+[apps/cxkv/README.md](apps/cxkv/README.md) and [pkgs/kv/FORMAT.md](pkgs/kv/FORMAT.md).
+Verification: `cx apps/cxkv/tests/check-cxkv.cx --` (offline).
 
 ## Mirror & Scope Rules
 

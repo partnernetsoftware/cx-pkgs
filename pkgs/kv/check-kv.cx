@@ -1,0 +1,833 @@
+/* Offline checks for pkgs/kv (kv.kv):
+ *   cx pkgs/kv/check-kv.cx -- [--long]
+ *
+ * Unit cases (empty store, splits, merges, overflow values and the size limits, cursor order
+ * and seek, freelist reuse and bounded file growth, snapshot isolation, abort, reopen, file
+ * lock, busy writer, corrupt pages and meta, foreign files), a model test (random operations
+ * against a sorted in-memory map with seeds 1, 2 and 3, 6000 operations each or 50000 with
+ * --long; every get and every full scan in both
+ * directions must match; reopen now and then) and fault injection (the Nth write or sync of a
+ * commit fails: the commit returns an error, the file reopens to the state before or after,
+ * and the handle keeps working unless the meta page itself failed).  kv_check runs after every
+ * case and every commit.
+ * Prints "CHECK_KV failed=N passed=M"; exit 0 iff N == 0.
+ */
+#pragma cx use testx.check
+#pragma cx use kv.kv
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+
+static char g_dir[2048];
+static int g_nfile;
+
+static void new_path(char *p, long cap) { tx_snprintf(p, cap, "%s/db%d.kv", g_dir, g_nfile++); }
+
+static uint64_t g_rng;
+static uint64_t rnd(void) {
+    uint64_t z = (g_rng += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+static long rn(long n) { return (long)(rnd() % (uint64_t)n); }
+
+static int check_ok(kv_db *db, const char *name) {
+    char err[256];
+    int rc = kv_check(db, err, sizeof err);
+    if (rc != 0) sy_eprintf("  %s: kv_check %d: %s\n", name, rc, err);
+    return rc == 0;
+}
+
+static int keyf(char *k, long i) { return (int)tx_snprintf(k, 32, "key%08ld", i); }
+
+/* Value bytes for key I, version VER, VN bytes long. */
+static void valf(unsigned char *v, long vn, long i, long ver) {
+    long j;
+    for (j = 0; j < vn; j++) v[j] = (unsigned char)(i * 31 + ver * 7 + j * 13);
+}
+
+/* ---------------------------------------------------------------- unit cases */
+
+static void case_empty(void) {
+    char p[2200];
+    kv_db *db;
+    kv_txn *t;
+    kv_cursor *c;
+    kv_stat_t st;
+    const unsigned char *v;
+    long vn;
+    int ok;
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0;
+    ok = ok && kv_begin(db, 0, &t) == 0 && kv_get(t, "a", 1, &v, &vn) == 0 && kv_cursor_open(t, &c) == 0;
+    ok = ok && kv_first(c) == 0 && kv_last(c) == 0 && kv_seek(c, "a", 1) == 0;
+    kv_cursor_close(c);
+    kv_abort(t);
+    ok = ok && kv_stat(db, &st) == 0 && st.depth == 0 && st.nkeys == 0 && st.npages == 2 && check_ok(db, "empty");
+    kv_close(db);
+    tk_ok(ok, "empty-store");
+    ok = kv_open(p, 0, &db) == 0 && kv_begin(db, 1, &t) == 0 && kv_commit(t) == 0 && kv_stat(db, &st) == 0 && st.txid == 0;
+    kv_close(db);
+    tk_ok(ok, "commit-without-changes-writes-nothing");
+}
+
+/* Put keys 0..N-1 in ORDER (0 ascending, 1 descending, 2 shuffled) with VN-byte values. */
+static int fill(kv_db *db, long n, int order, long vn, long ver) {
+    kv_txn *t;
+    char k[32];
+    unsigned char *v = (unsigned char *)mm_alloc(vn + 1);
+    long i, *perm = (long *)mm_alloc((n + 1) * (long)sizeof(long));
+    int rc = kv_begin(db, 1, &t);
+    for (i = 0; i < n; i++) perm[i] = order == 1 ? n - 1 - i : i;
+    if (order == 2) for (i = n - 1; i > 0; i--) { long j = rn(i + 1), x = perm[i]; perm[i] = perm[j]; perm[j] = x; }
+    for (i = 0; rc == 0 && i < n; i++) {
+        valf(v, vn, perm[i], ver);
+        rc = kv_put(t, k, keyf(k, perm[i]), v, vn);
+    }
+    if (rc == 0) rc = kv_commit(t);
+    else kv_abort(t);
+    mm_free(v);
+    mm_free(perm);
+    return rc;
+}
+
+/* Every key 0..N-1 (step STEP) holds its version VER value of VN bytes; others are absent. */
+static int verify(kv_db *db, long n, long step, long vn, long ver) {
+    kv_txn *t;
+    char k[32];
+    unsigned char *v = (unsigned char *)mm_alloc(vn + 1);
+    const unsigned char *got;
+    long i, gn;
+    int ok = kv_begin(db, 0, &t) == 0;
+    for (i = 0; ok && i < n; i++) {
+        int rc = kv_get(t, k, keyf(k, i), &got, &gn);
+        if (i % step == 0) {
+            valf(v, vn, i, ver);
+            ok = rc == 1 && gn == vn && mm_same(got, v, vn);
+        } else {
+            ok = rc == 0;
+        }
+        if (!ok) sy_eprintf("  verify key %ld: rc=%d len=%ld\n", i, rc, gn);
+    }
+    kv_abort(t);
+    mm_free(v);
+    return ok;
+}
+
+static void case_split_merge(void) {
+    char p[2200], k[32];
+    kv_db *db;
+    kv_txn *t;
+    kv_stat_t st, st2;
+    long i;
+    int ok, order;
+    for (order = 0; order < 3; order++) {
+        new_path(p, sizeof p);
+        ok = kv_open(p, KV_CREATE, &db) == 0 && fill(db, 20000, order, 40, 1) == 0;
+        ok = ok && kv_stat(db, &st) == 0 && st.depth >= 3 && st.nkeys == 20000 && verify(db, 20000, 1, 40, 1) && check_ok(db, "split");
+        tk_ok(ok, order == 0 ? "split-ascending" : order == 1 ? "split-descending" : "split-shuffled");
+        /* delete all but every 50th key: leaves merge and the tree gets shallower */
+        ok = ok && kv_begin(db, 1, &t) == 0;
+        for (i = 0; ok && i < 20000; i++) if (i % 50) ok = kv_del(t, k, keyf(k, i)) == 1;
+        ok = ok && kv_del(t, "nosuch", 6) == 0 && kv_commit(t) == 0;
+        ok = ok && kv_stat(db, &st2) == 0 && st2.nkeys == 400 && st2.depth < st.depth && verify(db, 20000, 50, 40, 1) && check_ok(db, "merge");
+        /* used pages shrink to about the live data: the rest is free */
+        ok = ok && st2.npages - st2.nfree < st.npages / 5;
+        tk_ok(ok, order == 0 ? "merge-ascending" : order == 1 ? "merge-descending" : "merge-shuffled");
+        ok = kv_begin(db, 1, &t) == 0;
+        for (i = 0; ok && i < 20000; i += 50) ok = kv_del(t, k, keyf(k, i)) == 1;
+        ok = ok && kv_commit(t) == 0 && kv_stat(db, &st2) == 0 && st2.depth == 0 && st2.nkeys == 0 && check_ok(db, "delete-all");
+        kv_close(db);
+        tk_ok(ok, order == 0 ? "delete-all-ascending" : order == 1 ? "delete-all-descending" : "delete-all-shuffled");
+    }
+    /* long keys: few cells per page, deep trees */
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0 && kv_begin(db, 1, &t) == 0;
+    {
+        char big[1100];
+        mm_fill(big, sizeof big, 'x', sizeof big);
+        for (i = 0; ok && i < 600; i++) {
+            tx_snprintf(big, sizeof big, "%08ld", (i * 7919) % 600);
+            big[8] = 'x';
+            ok = kv_put(t, big, 1024, big, 8) == 0;
+        }
+        ok = ok && kv_commit(t) == 0 && kv_stat(db, &st) == 0 && st.depth >= 4 && st.nkeys == 600 && check_ok(db, "long-keys");
+        ok = ok && kv_begin(db, 1, &t) == 0;
+        for (i = 0; ok && i < 600; i += 2) {
+            tx_snprintf(big, sizeof big, "%08ld", i);
+            big[8] = 'x';
+            ok = kv_del(t, big, 1024) == 1;
+        }
+        ok = ok && kv_commit(t) == 0 && kv_stat(db, &st) == 0 && st.nkeys == 300 && check_ok(db, "long-keys-delete");
+    }
+    kv_close(db);
+    tk_ok(ok, "long-keys-split-merge");
+}
+
+static void case_overflow(void) {
+    static const long sizes[] = {0, 1, 1000, 1023, 1024, 1025, 4072, 4073, 8144, 8145, 100000, 1000000, -1};
+    char p[2200], k[32];
+    kv_db *db;
+    kv_txn *t;
+    unsigned char *v = (unsigned char *)mm_alloc(KV_VALUE_MAX + 2);
+    const unsigned char *got;
+    long gn, i;
+    int ok, s;
+    char key[1100];
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0 && v != 0;
+    for (s = 0; ok && sizes[s] >= 0; s++) {
+        int kl = keyf(k, s);
+        valf(v, sizes[s], s, 1);
+        ok = kv_begin(db, 1, &t) == 0 && kv_put(t, k, kl, v, sizes[s]) == 0 && kv_commit(t) == 0;
+        ok = ok && kv_begin(db, 0, &t) == 0 && kv_get(t, k, kl, &got, &gn) == 1 && gn == sizes[s] && mm_same(got, v, gn);
+        kv_abort(t);
+        if (!ok) sy_eprintf("  overflow size %ld failed\n", sizes[s]);
+    }
+    ok = ok && check_ok(db, "overflow");
+    tk_ok(ok, "overflow-value-sizes");
+    /* overwrite large -> small -> large, delete: the chains go back to the freelist */
+    ok = ok && kv_begin(db, 1, &t) == 0;
+    for (s = 0; ok && sizes[s] >= 0; s++) {
+        int kl = keyf(k, s);
+        valf(v, 7, s, 2);
+        ok = kv_put(t, k, kl, v, 7) == 0;
+    }
+    ok = ok && kv_commit(t) == 0 && check_ok(db, "overflow-shrink");
+    ok = ok && kv_begin(db, 1, &t) == 0;
+    for (s = 0; ok && sizes[s] >= 0; s++) {
+        int kl = keyf(k, s);
+        valf(v, 60000, s, 3);
+        ok = kv_put(t, k, kl, v, 50000) == 0 && kv_put(t, k, kl, v, 60000) == 0;   /* twice in one txn */
+    }
+    ok = ok && kv_commit(t) == 0 && check_ok(db, "overflow-grow");
+    ok = ok && kv_begin(db, 0, &t) == 0;
+    for (s = 0; ok && sizes[s] >= 0; s++) {
+        int kl = keyf(k, s);
+        valf(v, 60000, s, 3);
+        ok = kv_get(t, k, kl, &got, &gn) == 1 && gn == 60000 && mm_same(got, v, gn);
+    }
+    kv_abort(t);
+    ok = ok && kv_begin(db, 1, &t) == 0;
+    for (s = 0; ok && sizes[s] >= 0; s++) ok = kv_del(t, k, keyf(k, s)) == 1;
+    ok = ok && kv_commit(t) == 0 && check_ok(db, "overflow-delete");
+    tk_ok(ok, "overflow-overwrite-and-delete");
+    /* limits */
+    mm_fill(key, sizeof key, 'k', sizeof key);
+    ok = kv_begin(db, 1, &t) == 0;
+    ok = ok && kv_put(t, key, 1024, "v", 1) == 0 && kv_put(t, key, 1025, "v", 1) == KV_E_TOOBIG;
+    ok = ok && kv_put(t, key, 0, "v", 1) == KV_E_INVAL && kv_put(t, "k", 1, v, KV_VALUE_MAX + 1) == KV_E_TOOBIG;
+    ok = ok && kv_put(t, "max", 3, v, KV_VALUE_MAX) == 0 && kv_commit(t) == 0;
+    ok = ok && kv_begin(db, 0, &t) == 0 && kv_get(t, key, 1024, &got, &gn) == 1 && gn == 1 && kv_get(t, "max", 3, &got, &gn) == 1 && gn == KV_VALUE_MAX;
+    kv_abort(t);
+    ok = ok && check_ok(db, "limits");
+    kv_close(db);
+    mm_free(v);
+    tk_ok(ok, "key-and-value-limits");
+    (void)i;
+}
+
+static void case_cursor(void) {
+    char p[2200], k[32];
+    kv_db *db;
+    kv_txn *t;
+    kv_cursor *c;
+    const unsigned char *ck, *cv;
+    long ckn, cvn, i, n;
+    int ok, rc;
+    unsigned char v[3000];
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0 && kv_begin(db, 1, &t) == 0;
+    /* even keys only, every 7th value overflows */
+    for (i = 0; ok && i < 6000; i += 2) {
+        long vn = i % 7 == 0 ? 2500 : 5;
+        valf(v, vn, i, 1);
+        ok = kv_put(t, k, keyf(k, i), v, vn) == 0;
+    }
+    ok = ok && kv_commit(t) == 0 && kv_begin(db, 0, &t) == 0 && kv_cursor_open(t, &c) == 0;
+    for (i = 0, rc = kv_first(c); ok && rc == 1; rc = kv_next(c), i += 2) {
+        long vn = i % 7 == 0 ? 2500 : 5;
+        int kl = keyf(k, i);
+        kv_cursor_key(c, &ck, &ckn);
+        kv_cursor_val(c, &cv, &cvn);
+        valf(v, vn, i, 1);
+        ok = ckn == kl && mm_same(ck, k, kl) && cvn == vn && mm_same(cv, v, vn);
+    }
+    ok = ok && rc == 0 && i == 6000 && kv_next(c) == 0;
+    tk_ok(ok, "cursor-forward-order");
+    for (i = 5998, rc = kv_last(c); ok && rc == 1; rc = kv_prev(c), i -= 2) {
+        int kl = keyf(k, i);
+        kv_cursor_key(c, &ck, &ckn);
+        ok = ckn == kl && mm_same(ck, k, kl);
+    }
+    ok = ok && rc == 0 && i == -2;
+    tk_ok(ok, "cursor-backward-order");
+    /* seek: an odd key lands on the next even one; next and prev from there */
+    for (n = 0; ok && n < 200; n++) {
+        long q = rn(6200);
+        int kl = keyf(k, q);
+        long want = q % 2 ? q + 1 : q;
+        rc = kv_seek(c, k, kl);
+        if (want >= 6000) { ok = rc == 0; continue; }
+        kv_cursor_key(c, &ck, &ckn);
+        kl = keyf(k, want);
+        ok = rc == 1 && ckn == kl && mm_same(ck, k, kl);
+        if (ok && want + 2 < 6000) {
+            ok = kv_next(c) == 1 && kv_prev(c) == 1;
+            kv_cursor_key(c, &ck, &ckn);
+            ok = ok && mm_same(ck, k, kl);
+        }
+    }
+    ok = ok && kv_seek(c, "a", 1) == 1;
+    kv_cursor_key(c, &ck, &ckn);
+    ok = ok && ckn == 11 && mm_same(ck, "key00000000", 11) && kv_prev(c) == 0 && kv_seek(c, "z", 1) == 0;
+    /* prefix scan: the even keys 1000..1998 start with key00001 */
+    ok = ok && kv_seek(c, "key00001", 8) == 1;
+    for (n = 0, rc = 1; ok && rc == 1; rc = kv_next(c)) {
+        kv_cursor_key(c, &ck, &ckn);
+        if (!mm_same(ck, "key00001", 8)) break;
+        n++;
+    }
+    ok = ok && n == 500;
+    kv_cursor_close(c);
+    kv_abort(t);
+    ok = ok && check_ok(db, "cursor");
+    kv_close(db);
+    tk_ok(ok, "cursor-seek-and-prefix");
+}
+
+static void case_freelist(void) {
+    char p[2200];
+    kv_db *db;
+    kv_stat_t st, st2;
+    int ok, round;
+    sy_stat_t fs;
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0 && fill(db, 3000, 2, 100, 0) == 0 && fill(db, 3000, 2, 100, 1) == 0;
+    ok = ok && kv_stat(db, &st) == 0;
+    for (round = 2; ok && round < 60; round++) ok = fill(db, 3000, 2, 100, round) == 0 && check_ok(db, "freelist-round");
+    ok = ok && kv_stat(db, &st2) == 0 && verify(db, 3000, 1, 100, 59);
+    /* 58 more full rewrites: the file does not grow past twice its size after the second */
+    if (!(st2.npages <= 2 * st.npages)) sy_eprintf("  pages %ld -> %ld\n", (long)st.npages, (long)st2.npages);
+    ok = ok && st2.npages <= 2 * st.npages && st2.nfree > 0;
+    ok = ok && sy_stat(p, &fs) == 0 && fs.size <= st2.npages * 4096;
+    tk_ok(ok, "freelist-reuse-bounds-file-growth");
+    /* an aborted txn neither leaks nor keeps pages */
+    {
+        kv_txn *t;
+        int i;
+        char k[32];
+        ok = ok && kv_begin(db, 1, &t) == 0;
+        for (i = 0; ok && i < 3000; i++) ok = kv_put(t, k, keyf(k, i), "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", 30) == 0;
+        kv_abort(t);
+        ok = ok && kv_stat(db, &st) == 0 && st.npages == st2.npages && st.txid == st2.txid && verify(db, 3000, 1, 100, 59) && check_ok(db, "abort");
+    }
+    kv_close(db);
+    tk_ok(ok, "abort-discards-changes");
+}
+
+static void case_snapshot(void) {
+    char p[2200], k[32];
+    kv_db *db;
+    kv_txn *r, *t;
+    kv_cursor *c;
+    const unsigned char *got;
+    long gn, i, n;
+    int ok, round, rc;
+    unsigned char v[200];
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0 && fill(db, 2000, 0, 100, 1) == 0;
+    ok = ok && kv_begin(db, 0, &r) == 0;
+    /* many writers rewrite and delete while the reader keeps its snapshot */
+    for (round = 2; ok && round < 30; round++) {
+        ok = fill(db, 2000, 2, 100, round) == 0;
+        ok = ok && kv_begin(db, 1, &t) == 0;
+        for (i = 0; ok && i < 2000; i += 3) ok = kv_del(t, k, keyf(k, i)) == 1;
+        ok = ok && kv_commit(t) == 0;
+    }
+    for (i = 0; ok && i < 2000; i++) {
+        valf(v, 100, i, 1);
+        ok = kv_get(r, k, keyf(k, i), &got, &gn) == 1 && gn == 100 && mm_same(got, v, 100);
+    }
+    ok = ok && kv_cursor_open(r, &c) == 0;
+    for (n = 0, rc = kv_first(c); ok && rc == 1; rc = kv_next(c)) n++;
+    kv_cursor_close(c);
+    ok = ok && n == 2000;
+    kv_abort(r);
+    ok = ok && check_ok(db, "snapshot");
+    tk_ok(ok, "reader-snapshot-survives-writers");
+    /* a new reader sees the latest state */
+    ok = ok && kv_begin(db, 0, &r) == 0 && kv_get(r, k, keyf(k, 0), &got, &gn) == 0 && kv_get(r, k, keyf(k, 1), &got, &gn) == 1;
+    kv_abort(r);
+    /* one writer at a time */
+    ok = ok && kv_begin(db, 1, &t) == 0;
+    {
+        kv_txn *t2;
+        ok = ok && kv_begin(db, 1, &t2) == KV_E_BUSY;
+    }
+    kv_abort(t);
+    kv_close(db);
+    tk_ok(ok, "single-writer");
+}
+
+static void case_reopen_lock(void) {
+    char p[2200];
+    kv_db *db, *db2;
+    kv_txn *t;
+    int ok;
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0 && fill(db, 500, 2, 30, 4) == 0;
+    ok = ok && kv_open(p, 0, &db2) == KV_E_LOCKED && kv_open(p, KV_RDONLY, &db2) == KV_E_LOCKED;
+    kv_close(db);
+    tk_ok(ok, "second-open-is-locked");
+    ok = kv_open(p, KV_RDONLY, &db) == 0 && verify(db, 500, 1, 30, 4) && kv_begin(db, 1, &t) == KV_E_RDONLY && check_ok(db, "rdonly");
+    ok = ok && kv_open(p, KV_RDONLY, &db2) == 0;
+    if (ok) kv_close(db2);
+    kv_close(db);
+    tk_ok(ok, "reopen-read-only-shared");
+    tk_ok(kv_open("/nonexistent/dir/x.kv", KV_CREATE, &db) == KV_E_NOFILE && kv_open(p, 0, &db) == 0 && kv_close(db) == 0, "open-missing-dir");
+}
+
+static void case_corrupt(void) {
+    char p[2200], q[2200];
+    kv_db *db;
+    kv_txn *t;
+    kv_stat_t st;
+    const unsigned char *got;
+    long gn;
+    int ok, fd;
+    unsigned char b = 0x5A;
+    char err[256];
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0 && fill(db, 50, 0, 10, 1) == 0 && fill(db, 50, 0, 10, 2) == 0;
+    ok = ok && kv_stat(db, &st) == 0 && st.depth == 1;
+    kv_close(db);
+    /* the newest meta is damaged: the previous state comes back */
+    fd = sy_open(p, O_RDWR, 0);
+    ok = ok && fd >= 0 && sy_pwrite(fd, &b, 1, (st.txid % 2) * 4096 + 20) == 1;
+    sy_close(fd);
+    ok = ok && kv_open(p, 0, &db) == 0 && kv_stat(db, &st) == 0 && st.txid == 1 && verify(db, 50, 1, 10, 1) && check_ok(db, "old-meta");
+    kv_close(db);
+    tk_ok(ok, "bad-meta-falls-back-to-previous");
+    /* a damaged leaf: get and check report it */
+    ok = kv_open(p, 0, &db) == 0 && kv_stat(db, &st) == 0;
+    {
+        int64_t root = 0;
+        unsigned char m[64];
+        fd = sy_open(p, O_RDWR, 0);
+        ok = ok && fd >= 0 && sy_pread(fd, m, 64, (st.txid % 2) * 4096) == 64;
+        if (ok) { int i; for (i = 7; i >= 0; i--) root = (root << 8) | m[24 + i]; }
+        ok = ok && sy_pwrite(fd, &b, 1, root * 4096 + 100) == 1;
+        sy_close(fd);
+    }
+    kv_close(db);
+    ok = ok && kv_open(p, 0, &db) == 0 && kv_begin(db, 0, &t) == 0 && kv_get(t, "key00000001", 11, &got, &gn) == KV_E_CORRUPT;
+    kv_abort(t);
+    ok = ok && kv_check(db, err, sizeof err) == KV_E_CORRUPT && tk_has(err, "checksum");
+    kv_close(db);
+    tk_ok(ok, "bad-page-is-reported");
+    /* not a kv file: refused and left alone */
+    tx_snprintf(q, sizeof q, "%s/notkv.txt", g_dir);
+    sy_write_file(q, "hello\n", 6, 0644);
+    ok = kv_open(q, KV_CREATE, &db) == KV_E_FORMAT;
+    {
+        sy_stat_t s;
+        ok = ok && sy_stat(q, &s) == 0 && s.size == 6;
+    }
+    tk_ok(ok, "foreign-file-refused");
+}
+
+/* ---------------------------------------------------------------- model test */
+
+typedef struct { unsigned char *k, *v; long kn, vn; } ment;
+typedef struct { ment *e; long n, cap; } model;
+
+static long m_find(const model *m, const unsigned char *k, long kn, int *eq) {
+    long lo = 0, hi = m->n;
+    *eq = 0;
+    while (lo < hi) {
+        long mid = (lo + hi) / 2, n = m->e[mid].kn < kn ? m->e[mid].kn : kn;
+        int r = mm_cmp(m->e[mid].k, k, n);
+        if (r == 0) r = m->e[mid].kn < kn ? -1 : m->e[mid].kn > kn ? 1 : 0;
+        if (r < 0) lo = mid + 1;
+        else { if (r == 0) *eq = 1; hi = mid; }
+    }
+    return lo;
+}
+
+static void m_put(model *m, const unsigned char *k, long kn, const unsigned char *v, long vn) {
+    int eq;
+    long i = m_find(m, k, kn, &eq), j;
+    if (eq) {
+        mm_free(m->e[i].v);
+        m->e[i].v = (unsigned char *)mm_alloc(vn + 1);
+        mm_copy(m->e[i].v, vn + 1, v, vn);
+        m->e[i].vn = vn;
+        return;
+    }
+    if (m->n == m->cap) {
+        long nc = m->cap ? m->cap * 2 : 256;
+        ment *ne = (ment *)mm_alloc(nc * (long)sizeof(ment));
+        if (m->n) mm_copy(ne, nc * (long)sizeof(ment), m->e, m->n * (long)sizeof(ment));
+        mm_free(m->e);
+        m->e = ne;
+        m->cap = nc;
+    }
+    for (j = m->n; j > i; j--) m->e[j] = m->e[j - 1];
+    m->e[i].k = (unsigned char *)mm_alloc(kn + 1);
+    mm_copy(m->e[i].k, kn + 1, k, kn);
+    m->e[i].kn = kn;
+    m->e[i].v = (unsigned char *)mm_alloc(vn + 1);
+    mm_copy(m->e[i].v, vn + 1, v, vn);
+    m->e[i].vn = vn;
+    m->n++;
+}
+
+static int m_del(model *m, const unsigned char *k, long kn) {
+    int eq;
+    long i = m_find(m, k, kn, &eq), j;
+    if (!eq) return 0;
+    mm_free(m->e[i].k);
+    mm_free(m->e[i].v);
+    for (j = i; j + 1 < m->n; j++) m->e[j] = m->e[j + 1];
+    m->n--;
+    return 1;
+}
+
+static void m_copy(model *dst, const model *src) {
+    long i;
+    for (i = 0; i < dst->n; i++) { mm_free(dst->e[i].k); mm_free(dst->e[i].v); }
+    dst->n = 0;
+    for (i = 0; i < src->n; i++) m_put(dst, src->e[i].k, src->e[i].kn, src->e[i].v, src->e[i].vn);
+}
+
+static void m_free(model *m) {
+    long i;
+    for (i = 0; i < m->n; i++) { mm_free(m->e[i].k); mm_free(m->e[i].v); }
+    mm_free(m->e);
+    m->e = 0;
+    m->n = m->cap = 0;
+}
+
+/* A random key from a space of about 600 (lengths 1..60, some up to 1024). */
+static long gen_key(unsigned char *k) {
+    long id = rn(600), n, i;
+    n = tx_snprintf((char *)k, 40, "%ld", id * 7);
+    if (id % 97 == 0) {
+        for (i = n; i < 1024; i++) k[i] = (unsigned char)('a' + (id + i) % 26);
+        n = 1024;
+    } else if (id % 5 == 0) {
+        for (i = n; i < n + id % 40; i++) k[i] = (unsigned char)(i * 3);
+        n += id % 40;
+    }
+    return n;
+}
+
+static long gen_val(unsigned char *v) {
+    long r = rn(100), n, i;
+    if (r < 5) n = 0;
+    else if (r < 80) n = 1 + rn(60);
+    else if (r < 92) n = 900 + rn(300);
+    else n = 1100 + rn(30000);
+    for (i = 0; i < n; i++) v[i] = (unsigned char)rnd();
+    return n;
+}
+
+/* The store's whole content (both scan directions) and spot gets equal the model. */
+static int same_as_model(kv_db *db, const model *m) {
+    kv_txn *t;
+    kv_cursor *c;
+    const unsigned char *k, *v;
+    long kn, vn, i;
+    int rc, ok = kv_begin(db, 0, &t) == 0 && kv_cursor_open(t, &c) == 0;
+    for (i = 0, rc = kv_first(c); ok && rc == 1; rc = kv_next(c), i++) {
+        kv_cursor_key(c, &k, &kn);
+        kv_cursor_val(c, &v, &vn);
+        ok = i < m->n && kn == m->e[i].kn && mm_same(k, m->e[i].k, kn) && vn == m->e[i].vn && mm_same(v, m->e[i].v, vn);
+    }
+    ok = ok && rc == 0 && i == m->n;
+    for (i = m->n - 1, rc = kv_last(c); ok && rc == 1; rc = kv_prev(c), i--) {
+        kv_cursor_key(c, &k, &kn);
+        ok = i >= 0 && kn == m->e[i].kn && mm_same(k, m->e[i].k, kn);
+    }
+    ok = ok && rc == 0 && i == -1;
+    kv_cursor_close(c);
+    kv_abort(t);
+    return ok;
+}
+
+static void case_model(uint64_t seed, long nops) {
+    char p[2200], name[64];
+    unsigned char *k = (unsigned char *)mm_alloc(1100), *v = (unsigned char *)mm_alloc(32000);
+    model committed, cur;
+    kv_db *db;
+    kv_txn *t = 0;
+    long op, gets = 0, scans = 0;
+    int ok;
+    mm_fill(&committed, (long)sizeof committed, 0, (long)sizeof committed);
+    mm_fill(&cur, (long)sizeof cur, 0, (long)sizeof cur);
+    g_rng = seed;
+    new_path(p, sizeof p);
+    ok = kv_open(p, KV_CREATE, &db) == 0;
+    for (op = 0; ok && op < nops; op++) {
+        long r = rn(1000), kn, vn;
+        if (!t) ok = kv_begin(db, 1, &t) == 0;
+        if (!ok) break;
+        if (r < 550) {
+            kn = gen_key(k);
+            vn = gen_val(v);
+            ok = kv_put(t, k, kn, v, vn) == 0;
+            m_put(&cur, k, kn, v, vn);
+        } else if (r < 800) {
+            int want, got;
+            kn = gen_key(k);
+            {
+                int eq;
+                m_find(&cur, k, kn, &eq);
+                want = eq;
+            }
+            got = kv_del(t, k, kn);
+            m_del(&cur, k, kn);
+            ok = got == want;
+        } else if (r < 960) {
+            const unsigned char *gv;
+            long gn;
+            int eq, rc;
+            long i;
+            kn = gen_key(k);
+            i = m_find(&cur, k, kn, &eq);
+            rc = kv_get(t, k, kn, &gv, &gn);
+            ok = eq ? rc == 1 && gn == cur.e[i].vn && mm_same(gv, cur.e[i].v, gn) : rc == 0;
+            gets++;
+        } else if (r < 990) {
+            ok = kv_commit(t) == 0;
+            t = 0;
+            m_copy(&committed, &cur);
+            ok = ok && check_ok(db, "model") && same_as_model(db, &committed);
+            scans++;
+        } else if (r < 996) {
+            kv_abort(t);
+            t = 0;
+            m_copy(&cur, &committed);
+            ok = same_as_model(db, &committed);
+            scans++;
+        } else {
+            kv_abort(t);
+            t = 0;
+            m_copy(&cur, &committed);
+            kv_close(db);
+            ok = kv_open(p, 0, &db) == 0 && check_ok(db, "model-reopen") && same_as_model(db, &committed);
+            scans++;
+        }
+        if (!ok) sy_eprintf("  model seed %ld failed at op %ld (r=%ld)\n", (long)seed, op, r);
+    }
+    if (t) kv_abort(t);
+    if (ok) ok = check_ok(db, "model-end");
+    kv_close(db);
+    tx_snprintf(name, sizeof name, "model-seed-%ld", (long)seed);
+    if (ok) sy_printf("RECORD\t%s ops=%ld gets=%ld full-scans=%ld keys=%ld\n", name, nops, gets, scans, committed.n);
+    tk_ok(ok, name);
+    m_free(&committed);
+    m_free(&cur);
+    mm_free(k);
+    mm_free(v);
+}
+
+/* ---------------------------------------------------------------- fault injection */
+
+typedef struct { long events, fail_at, dir_syncs; int partial; } shim_t;
+
+static long shim_pread(void *ctx, int fd, void *buf, long n, int64_t off) { (void)ctx; return sy_pread(fd, buf, n, off); }
+static long shim_pwrite(void *ctx, int fd, const void *buf, long n, int64_t off) {
+    shim_t *s = (shim_t *)ctx;
+    if (++s->events == s->fail_at) {
+        if (s->partial && n > 1) sy_pwrite(fd, buf, n / 2, off);
+        return -5;
+    }
+    return sy_pwrite(fd, buf, n, off);
+}
+static int shim_sync(void *ctx, int fd) {
+    shim_t *s = (shim_t *)ctx;
+    sy_stat_t st;
+    if (sy_fstat(fd, &st) == 0 && st.kind == 'd') s->dir_syncs++;
+    if (++s->events == s->fail_at) return -5;
+    return sy_fsync(fd);
+}
+
+/* Creating a store syncs the file, then its directory (so the new name survives a power loss);
+ * a failure of either sync fails kv_open. */
+static void case_create_sync(void) {
+    char p[2200];
+    kv_db *db;
+    kv_io io;
+    shim_t s;
+    int ok, rc;
+    io.pread = shim_pread; io.pwrite = shim_pwrite; io.sync = shim_sync; io.ctx = &s;
+    mm_fill(&s, (long)sizeof s, 0, (long)sizeof s);
+    new_path(p, sizeof p);
+    ok = kv_open_io(p, KV_CREATE, &io, &db) == 0 && s.events == 4 && s.dir_syncs == 1;
+    if (ok) kv_close(db);
+    /* an existing store: no directory sync */
+    mm_fill(&s, (long)sizeof s, 0, (long)sizeof s);
+    ok = ok && kv_open_io(p, 0, &io, &db) == 0 && s.events == 0;
+    if (ok) kv_close(db);
+    tk_ok(ok, "create-syncs-file-then-directory");
+    mm_fill(&s, (long)sizeof s, 0, (long)sizeof s);
+    s.fail_at = 4;
+    new_path(p, sizeof p);
+    rc = kv_open_io(p, KV_CREATE, &io, &db);
+    ok = rc == KV_E_IO && s.dir_syncs == 1;
+    mm_fill(&s, (long)sizeof s, 0, (long)sizeof s);
+    s.fail_at = 3;
+    new_path(p, sizeof p);
+    ok = ok && kv_open_io(p, KV_CREATE, &io, &db) == KV_E_IO && s.dir_syncs == 0;
+    /* the next open finishes the creation */
+    mm_fill(&s, (long)sizeof s, 0, (long)sizeof s);
+    ok = ok && kv_open_io(p, 0, &io, &db) == 0 && check_ok(db, "create-retry");
+    if (ok) kv_close(db);
+    tk_ok(ok, "create-sync-failure-fails-open");
+}
+
+/* The changes of the faulted txn: keys 0..299 rewritten (version 2) and keys 300..399 added. */
+static int faulted_txn(kv_db *db) {
+    kv_txn *t;
+    char k[32];
+    unsigned char v[3000];
+    long i;
+    int rc = kv_begin(db, 1, &t);
+    for (i = 0; rc == 0 && i < 400; i++) {
+        long vn = i % 10 == 0 ? 2500 : 50;
+        valf(v, vn, i, 2);
+        rc = kv_put(t, k, keyf(k, i), v, vn);
+    }
+    for (i = 0; rc == 0 && i < 300; i += 4) rc = kv_del(t, k, keyf(k, i)) == 1 ? 0 : -1;
+    if (rc < 0) { kv_abort(t); return rc; }
+    return kv_commit(t);
+}
+
+/* State before (version 1 of keys 0..299) or after the faulted txn. */
+static int state_is(kv_db *db, int after) {
+    kv_txn *t;
+    char k[32];
+    unsigned char v[3000];
+    const unsigned char *got;
+    long i, gn;
+    int ok = kv_begin(db, 0, &t) == 0;
+    for (i = 0; ok && i < 400; i++) {
+        int rc = kv_get(t, k, keyf(k, i), &got, &gn);
+        long vn = after ? (i % 10 == 0 ? 2500 : 50) : (i % 10 == 0 ? 2500 : 50);
+        if (after && i < 300 && i % 4 == 0) { ok = rc == 0; continue; }
+        if (!after && i >= 300) { ok = rc == 0; continue; }
+        valf(v, vn, i, after ? 2 : 1);
+        ok = rc == 1 && gn == vn && mm_same(got, v, vn);
+    }
+    kv_abort(t);
+    return ok;
+}
+
+static int baseline(kv_db *db) {
+    kv_txn *t;
+    char k[32];
+    unsigned char v[3000];
+    long i;
+    int rc = kv_begin(db, 1, &t);
+    for (i = 0; rc == 0 && i < 300; i++) {
+        long vn = i % 10 == 0 ? 2500 : 50;
+        valf(v, vn, i, 1);
+        rc = kv_put(t, k, keyf(k, i), v, vn);
+    }
+    return rc == 0 ? kv_commit(t) : rc;
+}
+
+static void case_faults(void) {
+    char p[2200];
+    kv_db *db;
+    kv_io io;
+    shim_t s;
+    long n, total = 0, errors = 0, failed_handles = 0;
+    int ok = 1, partial;
+    /* count the events of the faulted commit */
+    new_path(p, sizeof p);
+    if (kv_open(p, KV_CREATE, &db) != 0 || baseline(db) != 0) { tk_ok(0, "fault-setup"); return; }
+    mm_fill(&s, (long)sizeof s, 0, (long)sizeof s);
+    io.pread = shim_pread; io.pwrite = shim_pwrite; io.sync = shim_sync; io.ctx = &s;
+    kv_set_io(db, &io);
+    ok = faulted_txn(db) == 0;
+    total = s.events;
+    kv_close(db);
+    tk_ok(ok && total > 5, "fault-counting-run");
+    for (partial = 0; partial < 2; partial++) {
+        for (n = 1; ok && n <= total; n++) {
+            int rc, after;
+            new_path(p, sizeof p);
+            ok = kv_open(p, KV_CREATE, &db) == 0 && baseline(db) == 0;
+            if (!ok) break;
+            mm_fill(&s, (long)sizeof s, 0, (long)sizeof s);
+            s.fail_at = n;
+            s.partial = partial;
+            kv_set_io(db, &io);
+            rc = faulted_txn(db);
+            ok = rc == KV_E_IO;
+            if (rc) errors++;
+            /* the handle: either still usable with the old state, or refusing writes */
+            kv_set_io(db, 0);
+            {
+                kv_txn *t;
+                int b = kv_begin(db, 1, &t);
+                if (b == KV_E_FAILED) failed_handles++;
+                else if (b == 0) {
+                    kv_abort(t);
+                    ok = ok && state_is(db, 0) && check_ok(db, "fault-handle");
+                } else ok = 0;
+            }
+            kv_close(db);
+            /* the file: the state before or after, and sound */
+            ok = ok && kv_open(p, 0, &db) == 0;
+            if (ok) {
+                after = state_is(db, 1);
+                ok = (after || state_is(db, 0)) && check_ok(db, "fault-reopen");
+                /* and it takes the same txn again */
+                ok = ok && faulted_txn(db) == 0 && state_is(db, 1) && check_ok(db, "fault-retry");
+                kv_close(db);
+            }
+            if (!ok) sy_eprintf("  fault at event %ld (partial %d) failed\n", n, partial);
+        }
+    }
+    sy_printf("RECORD\tfault injection: %ld events per commit, %ld faulted commits, %ld handles refused writes after a meta fault\n",
+              total, errors, failed_handles);
+    tk_ok(ok && errors == 2 * total && failed_handles >= 2, "fault-injection-every-write-and-sync");
+}
+
+static void case_crc(void) {
+    /* CRC-32C check value (RFC 3720 B.4 lists the same polynomial) */
+    tk_ok(kv_crc32c_bytes("123456789", 9) == 0xE3069283u && kv_crc32c_bytes("", 0) == 0, "crc32c-check-value");
+}
+
+int main(int argc, char **argv) {
+    char extra[64];
+    long ops = argc > 1 && tx_eqz(argv[1], "--long") ? 50000 : 6000;
+    tk_begin("kv.");
+    if (!tk_ok(tk_scratch("kv", g_dir, sizeof g_dir) == 0, "scratch")) return tk_end("CHECK_KV", 0) | 1;
+    g_rng = 1;
+    case_empty();
+    case_split_merge();
+    case_overflow();
+    case_cursor();
+    case_freelist();
+    case_snapshot();
+    case_reopen_lock();
+    case_corrupt();
+    case_crc();
+    case_create_sync();
+    case_model(1, ops);
+    case_model(2, ops);
+    case_model(3, ops);
+    case_faults();
+    tx_snprintf(extra, sizeof extra, "passed=%d", tk_passed());
+    return tk_end("CHECK_KV", extra);
+}

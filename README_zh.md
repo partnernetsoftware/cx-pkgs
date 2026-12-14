@@ -41,6 +41,7 @@
 | `pkgs/ignore` | 可复用 `.gitignore` 规则加载与匹配库（根/嵌套、`!` 取反、`dir/`） | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | 有界 `stat` 包装（`size`/`mtime`/`mode`/`kind`）与 `max_depth` 剪枝遍历 | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | 有界 JSON 解析与序列化库（深度/节点上限、偏移报错、大数、`\uXXXX`） | `cx pkgs/json/check-json.cx --` |
+| `pkgs/kv` | 单文件写时复制 B+ 树键值库（`kv.kv`）：读快照、游标、溢出页大值、空闲页复用、崩溃一致提交、`kv_check`；格式见 `pkgs/kv/FORMAT.md` | `cx pkgs/kv/check-kv.cx --`、`cx pkgs/kv/check-kv-crash.cx --` |
 | `pkgs/testx` | 轻量断言与测试检查助手（`testx.check`） | `cx tools/verify-index.cx --` |
 
 ### curl 移植版
@@ -127,6 +128,14 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 崩溃、挂起、输出超限与无提示的非零退出记为发现，可用 `/usr/bin/awk`、`sed`、`make` 确认循环属于脚本本身（`--diff` 只记录输出差异）。
 详见 [apps/toolfuzz/README.md](apps/toolfuzz/README.md)。
 验证：`cx apps/toolfuzz/tests/check-toolfuzz.cx --`（离线，固定种子，约 30 秒）。
+
+### cxkv 应用
+
+`apps/cxkv` 是 `pkgs/kv` 的命令行：`cxkv FILE get KEY`、`put KEY [VALUE]`（省略 VALUE 时读标准输入）、`del KEY`、
+`scan [PREFIX]`（转义后的 `key<TAB>value` 行）、`stat`，以及 `check`（遍历整棵树与每一页）。
+存储为单个文件，页大小 4096 字节，含两个带校验和的元数据页；提交时先写复制出的新页并同步，再切换元数据页，崩溃后只会得到旧状态或新状态。
+详见 [apps/cxkv/README.md](apps/cxkv/README.md) 与 [pkgs/kv/FORMAT.md](pkgs/kv/FORMAT.md)。
+验证：`cx apps/cxkv/tests/check-cxkv.cx --`（离线）。
 
 ## 镜像与范围规则
 
