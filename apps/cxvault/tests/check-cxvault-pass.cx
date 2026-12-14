@@ -1,0 +1,495 @@
+/* Offline suite for cxvault passphrase (scrypt) recipients (milestone 2).
+ *
+ *   cx apps/cxvault/tests/check-cxvault-pass.cx --
+ *
+ * Builds apps/cxvault/cxvault.cx with $CX_DRIVER (default cx) and drives the binary with
+ * --passphrase-fd (the only passphrase source until std can switch terminal echo off on
+ * every target; terminal input returns as milestone 2.1).  A spec-level
+ * scrypt stanza encoder/decoder written here on pkgs/crypto builds and reads the files; it
+ * shares pkgs/crypto with cxvault, so it shows consistency with the C2SP age v1 text, not
+ * interoperability with other implementations (the official age test suite is pending).
+ * Covered: round trips (binary, armor, 0 / 1 / 64 KiB / 200000 bytes), header shape, the
+ * scrypt stanza as the only stanza (scrypt with X25519, unknown or a second scrypt stanza is
+ * refused), malformed scrypt stanzas (leading zero, zero, non-decimal or 3-digit work factor,
+ * extra argument, short salt, short body), the work factor limit refused before any memory is
+ * used, wrong / empty / over-long passphrases, CR LF on the descriptor, CLI refusals, and -p
+ * without --passphrase-fd refused.
+ * Prints "CHECK_CXVAULT_PASS failed=N passed=M"; exit 0 iff N == 0.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+#pragma cx use crypto.sha256
+#pragma cx use crypto.hkdf
+#pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.scrypt
+
+#define CHUNK 65536L
+#define CHUNK_CT (CHUNK + 16L)
+#define DATA_MAX 200000L
+
+static char g_dir[2048], g_exe[2200];
+static unsigned char g_data[DATA_MAX];
+static unsigned char g_back[DATA_MAX + 1];
+static unsigned char g_file[DATA_MAX + 100000];
+static char g_p1[2400], g_out[2400];
+
+/* ---- files ---- */
+
+static int path(char *dst, const char *leaf) { return cx_fmt(dst, 2400, "%s/%s", g_dir, leaf); }
+
+static int put(const char *p, const void *b, long n) {
+    sy_unlink(p);
+    return sy_write_file(p, b, n, 0600);
+}
+
+static int put_leaf(const char *leaf, const void *b, long n) {
+    char p[2400];
+    path(p, leaf);
+    return put(p, b, n);
+}
+
+static long get(const char *p, unsigned char *dst, long cap) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(p, &b, &n, cap) != 0) return -1;
+    mm_copy(dst, cap, b, n);
+    mm_free(b);
+    return (long)n;
+}
+
+static int same_file(const char *p, const void *want, long n) {
+    long got = get(p, g_back, sizeof g_back);
+    return got == n && (n == 0 || mm_same(g_back, want, n));
+}
+
+static int no_temp_left(void) {
+    sy_dir_t d;
+    int clean = 1;
+    if (sy_dir_open(&d, g_dir) != 0) return 0;
+    while (sy_dir_next(&d) == 1) if (d.name_n >= 9 && tx_same(d.name, 9, ".cxvault-", 9)) clean = 0;
+    sy_dir_close(&d);
+    return clean;
+}
+
+/* ---- running cxvault with the passphrase file pw.txt on descriptor 3 ---- */
+
+static int run(char **argv) { return tk_run(argv, g_dir, 30000); }
+
+/* argv tail A (NULL-terminated, at most 12) after: sh -c 'exec "$@" 3<pw.txt' sh EXE */
+static int run_pw(char **a) {
+    char *argv[20];
+    int i = 0, k;
+    argv[i++] = "/bin/sh";
+    argv[i++] = "-c";
+    argv[i++] = "exec \"$@\" 3<pw.txt";
+    argv[i++] = "sh";
+    argv[i++] = g_exe;
+    for (k = 0; a[k] && i < 19; k++) argv[i++] = a[k];
+    argv[i] = 0;
+    return run(argv);
+}
+
+static void set_pw(const char *text) { put_leaf("pw.txt", text, tx_len(text, 1 << 20)); }
+
+static int enc_pw(const char *wf, int armor, const char *in, const char *out) {
+    char *a1[] = {"-p", "--passphrase-fd", "3", "--work-factor", (char *)wf, "-o", (char *)out, (char *)in, 0};
+    char *a2[] = {"-p", "--passphrase-fd", "3", "--work-factor", (char *)wf, "-a", "-o", (char *)out, (char *)in, 0};
+    return run_pw(armor ? a2 : a1);
+}
+
+static int dec_pw(const char *in, const char *out) {
+    char *a[] = {"-d", "-p", "--passphrase-fd", "3", "-o", (char *)out, (char *)in, 0};
+    return run_pw(a);
+}
+
+/* ---- spec-level scrypt stanza encoder and decoder ---- */
+
+static int b64np(const void *in, long n, char *out, long cap) {
+    int r = cs_b64_encode(in, n, out, cap);
+    while (r > 0 && out[r - 1] == '=') out[--r] = 0;
+    return r;
+}
+
+static int b64np_dec(const char *in, long n, unsigned char *out, long cap) {
+    char pad[96];
+    long m = n;
+    if (n > 90) return -1;
+    mm_copy(pad, sizeof pad, in, n);
+    while (m % 4) pad[m++] = '=';
+    return cs_b64_decode(pad, m, out, cap);
+}
+
+static void hkdf32(const void *salt, long sl, const void *ikm, long il, const char *info, unsigned char out[32]) {
+    cs_hkdf_sha256(salt, sl, ikm, il, info, tx_len(info, 100), out, 32);
+}
+
+static void stream_nonce(unsigned char n[12], long counter, int last) {
+    int i;
+    for (i = 0; i < 12; i++) n[i] = 0;
+    for (i = 0; i < 8; i++) n[3 + i] = (unsigned char)((unsigned long)counter >> (8 * (7 - i)));
+    n[11] = (unsigned char)last;
+}
+
+static int spec_wrap_key(const char *pw, const unsigned char salt16[16], int wf, unsigned char wk[32]) {
+    unsigned char salt[44];
+    mm_copy(salt, sizeof salt, "age-encryption.org/v1/scrypt", 28);
+    mm_copy(salt + 28, 16, salt16, 16);
+    return cs_scrypt(pw, tx_len(pw, 1 << 20), salt, 44, wf, 8, 1, 1L << 30, wk, 32);
+}
+
+/* An age file whose header is: version, BEFORE, "-> scrypt ARGS" with a body (32 bytes, the
+   file key wrapped under PW at WF, or 32 filler bytes when WF is 0; BODY_LEN cuts it), AFTER,
+   MAC.  ARGS 0: the canonical salt and WF.  Payload: DATA[0..N). */
+static void spec_encrypt(mg_buf *out, const char *pw, int wf, const char *args, long body_len,
+                         const char *before, const char *after, const unsigned char *data, long n) {
+    unsigned char fk[16], salt[16], wk[32], body[32], zero[12], hk[32], mac[32], nonce[16], pkey[32];
+    static unsigned char ct[CHUNK_CT];
+    char t[160];
+    long off = 0, counter = 0;
+    int i, w;
+    for (i = 0; i < 16; i++) { fk[i] = (unsigned char)(0x30 + i); salt[i] = (unsigned char)(0x90 + 3 * i); nonce[i] = (unsigned char)(7 * i); }
+    for (i = 0; i < 12; i++) zero[i] = 0;
+    if (wf > 0) {
+        spec_wrap_key(pw, salt, wf, wk);
+        cs_chacha20poly1305_seal(wk, zero, 0, 0, fk, 16, body, body + 16);
+    } else {
+        for (i = 0; i < 32; i++) body[i] = (unsigned char)(i + 1);
+    }
+    mg_clear(out);
+    mg_append(out, "age-encryption.org/v1\n", 22);
+    if (before) mg_append(out, before, tx_len(before, 1 << 20));
+    mg_append(out, "-> scrypt ", 10);
+    if (args) mg_append(out, args, tx_len(args, 1000));
+    else {
+        w = b64np(salt, 16, t, sizeof t);
+        mg_append(out, t, w);
+        w = tx_fmt(t, sizeof t, " %d", wf);
+        mg_append(out, t, w);
+    }
+    mg_push(out, '\n');
+    w = b64np(body, body_len, t, sizeof t);
+    mg_append(out, t, w);
+    mg_push(out, '\n');
+    if (after) mg_append(out, after, tx_len(after, 1 << 20));
+    mg_append(out, "---", 3);
+    hkdf32(0, 0, fk, 16, "header", hk);
+    cs_hmac_sha256(hk, 32, out->data, out->len, mac);
+    mg_push(out, ' ');
+    w = b64np(mac, 32, t, sizeof t);
+    mg_append(out, t, w);
+    mg_push(out, '\n');
+    mg_append(out, nonce, 16);
+    hkdf32(nonce, 16, fk, 16, "payload", pkey);
+    for (;;) {
+        long take = n - off > CHUNK ? CHUNK : n - off;
+        int last = off + take >= n;
+        unsigned char sn[12];
+        stream_nonce(sn, counter, last);
+        cs_chacha20poly1305_seal(pkey, sn, 0, 0, data + off, take, ct, ct + take);
+        mg_append(out, ct, take + 16);
+        off += take;
+        counter++;
+        if (last) break;
+    }
+}
+
+/* Decrypt a cxvault passphrase file F[0..N) with PW; checks the header has exactly the
+   version, one scrypt stanza with canonical arguments and the MAC.  Plaintext length or < 0. */
+static long spec_decrypt(const char *pw, const unsigned char *f, long n, unsigned char *out, long cap, int *wf_out) {
+    unsigned char salt[24], body[40], wk[32], fk[16], zero[12], hk[32], mac[40], want[32], pkey[32];
+    long i, e, b, w = 0, counter = 0, wf = 0;
+    if (n < 22 || !mm_same(f, "age-encryption.org/v1\n-> scrypt ", 32)) return -1;
+    i = 32;
+    for (e = i; e < n && f[e] != ' '; e++) {}
+    if (e - i != 22 || b64np_dec((const char *)f + i, 22, salt, sizeof salt) != 16) return -2;
+    for (b = e + 1; b < n && f[b] >= '0' && f[b] <= '9'; b++) wf = wf * 10 + (f[b] - '0');
+    if (b >= n || f[b] != '\n' || b == e + 1 || f[e + 1] == '0') return -3;
+    *wf_out = (int)wf;
+    i = b + 1;
+    for (e = i; e < n && f[e] != '\n'; e++) {}
+    if (e - i != 43 || b64np_dec((const char *)f + i, 43, body, sizeof body) != 32) return -4;
+    i = e + 1;
+    if (n - i < 4 + 43 + 1 || !mm_same(f + i, "--- ", 4) || f[i + 47] != '\n') return -5;
+    if (b64np_dec((const char *)f + i + 4, 43, mac, sizeof mac) != 32) return -5;
+    if (spec_wrap_key(pw, salt, (int)wf, wk) != 0) return -6;
+    for (e = 0; e < 12; e++) zero[e] = 0;
+    if (cs_chacha20poly1305_open(wk, zero, 0, 0, body, 16, fk, body + 16) != 0) return -7;
+    hkdf32(0, 0, fk, 16, "header", hk);
+    cs_hmac_sha256(hk, 32, f, i + 3, want);
+    if (!cs_ct_eq(want, mac, 32)) return -8;
+    i += 48;
+    if (n - i < 16) return -9;
+    hkdf32(f + i, 16, fk, 16, "payload", pkey);
+    i += 16;
+    for (;;) {
+        long rest = n - i, clen = rest > CHUNK_CT ? CHUNK_CT : rest;
+        int last = rest <= CHUNK_CT;
+        unsigned char sn[12];
+        if (clen < 16 || w + clen - 16 > cap) return -10;
+        stream_nonce(sn, counter, last);
+        if (cs_chacha20poly1305_open(pkey, sn, 0, 0, f + i, clen - 16, out + w, f + i + clen - 16) != 0) return -11;
+        w += clen - 16;
+        i += clen;
+        counter++;
+        if (last) return w;
+    }
+}
+
+/* Decrypt crafted bytes with pw.txt into an existing output; expect RC, output unchanged,
+   no temporary left, NEEDLE (if any) on stderr. */
+static int dec_expect(const unsigned char *b, long n, int rc_want, const char *needle) {
+    static const char keep[] = "previous content\n";
+    int rc;
+    put_leaf("bad.age", b, n);
+    path(g_out, "bad.out");
+    put(g_out, keep, sizeof keep - 1);
+    rc = dec_pw("bad.age", "bad.out");
+    if (rc != rc_want || (needle && !tk_has(tk_err(), needle))) sy_eprintf("  rc=%d err=%s\n", rc, tk_err());
+    return rc == rc_want && same_file(g_out, keep, sizeof keep - 1) && no_temp_left() &&
+           (!needle || tk_has(tk_err(), needle));
+}
+
+/* ---- cases ---- */
+
+static void case_roundtrips(void) {
+    static const long sizes[] = {0, 1, CHUNK, DATA_MAX, -1};
+    char name[80];
+    int i, wf = 0;
+    set_pw("correct horse battery staple\n");
+    for (i = 0; sizes[i] >= 0; i++) {
+        long n = sizes[i], fl, pt;
+        put_leaf("rt.in", g_data, n);
+        path(g_out, "rt.out");
+        sy_unlink(g_out);
+        cx_fmt(name, sizeof name, "passphrase-roundtrip-%ld", n);
+        tk_ok(enc_pw("4", 0, "rt.in", "rt.age") == 0 && dec_pw("rt.age", "rt.out") == 0 && same_file(g_out, g_data, n), name);
+        path(g_p1, "rt.age");
+        fl = get(g_p1, g_file, sizeof g_file);
+        pt = spec_decrypt("correct horse battery staple", g_file, fl, g_back, sizeof g_back, &wf);
+        cx_fmt(name, sizeof name, "passphrase-format-spec-decrypt-%ld", n);
+        tk_ok(pt == n && wf == 4 && mm_same(g_back, g_data, n), name);
+    }
+    put_leaf("rt.in", g_data, 5000);
+    path(g_out, "rt.out");
+    sy_unlink(g_out);
+    tk_ok(enc_pw("5", 1, "rt.in", "rt.asc") == 0 && dec_pw("rt.asc", "rt.out") == 0 && same_file(g_out, g_data, 5000),
+          "passphrase-armor-roundtrip");
+    /* two encryptions use different salts and file keys */
+    {
+        long a, b;
+        put_leaf("rt.in", g_data, 10);
+        enc_pw("4", 0, "rt.in", "s1.age");
+        enc_pw("4", 0, "rt.in", "s2.age");
+        path(g_p1, "s1.age");
+        a = get(g_p1, g_file, sizeof g_file);
+        path(g_p1, "s2.age");
+        b = get(g_p1, g_back, sizeof g_back);
+        tk_ok(a == b && a > 60 && !mm_same(g_file + 32, g_back + 32, 22), "passphrase-fresh-salt");
+    }
+}
+
+static void case_spec_in(void) {
+    mg_buf f;
+    mg_init(&f);
+    spec_encrypt(&f, "pw-from-spec", 3, 0, 32, 0, 0, g_data, 70000);
+    put_leaf("in.age", f.data, f.len);
+    set_pw("pw-from-spec\n");
+    path(g_out, "in.out");
+    sy_unlink(g_out);
+    tk_ok(dec_pw("in.age", "in.out") == 0 && same_file(g_out, g_data, 70000), "spec-encoder-cxvault-decrypt");
+    set_pw("pw-from-spec\r\n");
+    sy_unlink(g_out);
+    tk_ok(dec_pw("in.age", "in.out") == 0 && same_file(g_out, g_data, 70000), "passphrase-fd-crlf-line");
+    set_pw("pw-from-spec");
+    sy_unlink(g_out);
+    tk_ok(dec_pw("in.age", "in.out") == 0 && same_file(g_out, g_data, 70000), "passphrase-fd-no-newline");
+    set_pw("pw-from-spec\nsecond line ignored\n");
+    sy_unlink(g_out);
+    tk_ok(dec_pw("in.age", "in.out") == 0 && same_file(g_out, g_data, 70000), "passphrase-fd-first-line-only");
+    set_pw("pw-from-spec \n");
+    tk_ok(dec_expect(f.data, f.len, 1, "incorrect passphrase"), "wrong-passphrase-trailing-space-refused");
+    set_pw("PW-FROM-SPEC\n");
+    tk_ok(dec_expect(f.data, f.len, 1, "incorrect passphrase"), "wrong-passphrase-refused");
+    set_pw("\n");
+    tk_ok(dec_expect(f.data, f.len, 2, "empty passphrase"), "empty-passphrase-decrypt-refused");
+    mg_free(&f);
+}
+
+static void case_only_stanza(void) {
+    static const char x25519[] =
+        "-> X25519 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\n"
+        "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8\n";
+    mg_buf f;
+    char second[200];
+    mg_init(&f);
+    set_pw("pw\n");
+    spec_encrypt(&f, "pw", 2, 0, 32, 0, 0, g_data, 100);
+    put_leaf("ok.age", f.data, f.len);
+    path(g_out, "ok.out");
+    sy_unlink(g_out);
+    tk_ok(dec_pw("ok.age", "ok.out") == 0 && same_file(g_out, g_data, 100), "only-stanza-control-decrypts");
+    spec_encrypt(&f, "pw", 2, 0, 32, 0, x25519, g_data, 100);
+    tk_ok(dec_expect(f.data, f.len, 1, "only stanza"), "scrypt-then-x25519-refused");
+    spec_encrypt(&f, "pw", 2, 0, 32, x25519, 0, g_data, 100);
+    tk_ok(dec_expect(f.data, f.len, 1, "only stanza"), "x25519-then-scrypt-refused");
+    spec_encrypt(&f, "pw", 2, 0, 32, 0, "-> grease-x y\nQUJD\n", g_data, 100);
+    tk_ok(dec_expect(f.data, f.len, 1, "only stanza"), "scrypt-with-unknown-stanza-refused");
+    tx_fmt(second, sizeof second, "-> scrypt kJOWmZyfoqWoq66xtLe6vQ 2\n%s", x25519 + 54);
+    spec_encrypt(&f, "pw", 2, 0, 32, 0, second, g_data, 100);
+    tk_ok(dec_expect(f.data, f.len, 1, "only stanza"), "two-scrypt-stanzas-refused");
+    mg_free(&f);
+}
+
+static void case_malformed(void) {
+    static const struct { const char *args; long body; const char *name; } bad[] = {
+        {"kJOWmZyfoqWoq66xtLe6vQ 02", 32, "scrypt-wf-leading-zero-refused"},
+        {"kJOWmZyfoqWoq66xtLe6vQ 0", 32, "scrypt-wf-zero-refused"},
+        {"kJOWmZyfoqWoq66xtLe6vQ x", 32, "scrypt-wf-not-decimal-refused"},
+        {"kJOWmZyfoqWoq66xtLe6vQ 100", 32, "scrypt-wf-three-digits-refused"},
+        {"kJOWmZyfoqWoq66xtLe6vQ 2 extra", 32, "scrypt-extra-argument-refused"},
+        {"kJOWmZyfoqWoq66xtLe6vQ", 32, "scrypt-missing-wf-refused"},
+        {"kJOWmZyfoqWoq66xtLe6", 32, "scrypt-salt-15-bytes-refused"},
+        {"kJOWmZyfoqWoq66xtLe6vR 2", 32, "scrypt-salt-non-canonical-refused"},
+        {"kJOWmZyfoqWoq66xtLe6vQ 2", 31, "scrypt-body-31-bytes-refused"},
+        {0, 0, 0}
+    };
+    mg_buf f;
+    int i;
+    mg_init(&f);
+    set_pw("pw\n");
+    for (i = 0; bad[i].args; i++) {
+        spec_encrypt(&f, "pw", 0, bad[i].args, bad[i].body, 0, 0, g_data, 10);
+        tk_ok(dec_expect(f.data, f.len, 1, "malformed"), bad[i].name);
+    }
+    mg_free(&f);
+}
+
+static void case_work_factor(void) {
+    mg_buf f;
+    long t0;
+    mg_init(&f);
+    set_pw("pw\n");
+    /* over the default limit 18: refused at once, before scrypt runs (a real wf 22 would take minutes) */
+    spec_encrypt(&f, "pw", 0, "kJOWmZyfoqWoq66xtLe6vQ 22", 32, 0, 0, g_data, 10);
+    t0 = sy_now_ms();
+    tk_ok(dec_expect(f.data, f.len, 1, "exceeds the limit 18") && sy_now_ms() - t0 < 5000, "wf-22-over-default-limit-refused-fast");
+    spec_encrypt(&f, "pw", 0, "kJOWmZyfoqWoq66xtLe6vQ 99", 32, 0, 0, g_data, 10);
+    tk_ok(dec_expect(f.data, f.len, 1, "exceeds the limit"), "wf-99-refused");
+    spec_encrypt(&f, "pw", 0, "kJOWmZyfoqWoq66xtLe6vQ 19", 32, 0, 0, g_data, 10);
+    tk_ok(dec_expect(f.data, f.len, 1, "exceeds the limit 18"), "wf-19-over-default-limit-refused");
+    spec_encrypt(&f, "pw", 4, 0, 32, 0, 0, g_data, 10);
+    put_leaf("wf.age", f.data, f.len);
+    path(g_out, "wf.out");
+    {
+        char *lo[] = {"-d", "-p", "--passphrase-fd", "3", "--max-work-factor", "3", "-o", "wf.out", "wf.age", 0};
+        char *eq[] = {"-d", "-p", "--passphrase-fd", "3", "--max-work-factor", "4", "-o", "wf.out", "wf.age", 0};
+        sy_unlink(g_out);
+        tk_ok(run_pw(lo) == 1 && tk_has(tk_err(), "exceeds the limit 3") && sy_exists(g_out) != 1, "max-work-factor-3-refuses-wf-4");
+        tk_ok(run_pw(eq) == 0 && same_file(g_out, g_data, 10), "max-work-factor-4-accepts-wf-4");
+    }
+    mg_free(&f);
+}
+
+static void case_cli(void) {
+    char *a1[] = {"-p", "--passphrase-fd", "3", "-r", "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p", "-o", "c.age", "c.in", 0};
+    char *a2[] = {"-d", "-p", "-i", "id.txt", "--passphrase-fd", "3", "-o", "c.out", "c.age", 0};
+    char *a3[] = {"--passphrase-fd", "3", "-r", "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p", "c.in", 0};
+    char *a4[] = {"-p", "--passphrase-fd", "0", "-o", "c.age", 0};
+    char *a5[] = {"-p", "--passphrase-fd", "3", "--work-factor", "0", "-o", "c.age", "c.in", 0};
+    char *a6[] = {"-p", "--passphrase-fd", "3", "--work-factor", "23", "-o", "c.age", "c.in", 0};
+    char *a7[] = {"-p", "--passphrase-fd", "3", "--work-factor", "07", "-o", "c.age", "c.in", 0};
+    char *a8[] = {"-d", "--max-work-factor", "20", "-i", "id.txt", "c.age", 0};
+    char *a9[] = {"-p", "--passphrase-fd", "9", "--work-factor", "4", "-o", "c.age", "c.in", 0};
+    char *a10[] = {"-p", "--passphrase-fd", "3", "--work-factor", "4", "-o", "c.age", "c.in", 0};
+    char *a11[] = {"-d", "-p", "--passphrase-fd", "3", "-o", "c.out", "x.age", 0};
+    char *a12[] = {"-d", "-i", "id.txt", "-o", "c.out", "c.age", 0};
+    char *a13[] = {"-r", "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p", "--work-factor", "4", "c.in", 0};
+    char *a14[] = {g_exe, "-r", "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p", "-o", "x.age", "c.in", 0};
+    char longpw[4200];
+    int i;
+    put_leaf("c.in", "data", 4);
+    {
+        char *kg[] = {g_exe, "keygen", "-o", "id.txt", 0};
+        char p[2400];
+        path(p, "id.txt");
+        sy_unlink(p);
+        tk_ok(run(kg) == 0, "cli-keygen-identity");
+    }
+    set_pw("pw\n");
+    tk_ok(run_pw(a1) == 2 && tk_has(tk_err(), "only one"), "cli-p-with-r-refused");
+    tk_ok(run_pw(a2) == 2 && tk_has(tk_err(), "either -i or -p"), "cli-d-p-with-i-refused");
+    tk_ok(run_pw(a3) == 2 && tk_has(tk_err(), "needs -p"), "cli-passphrase-fd-without-p-refused");
+    tk_ok(run_pw(a4) == 2 && tk_has(tk_err(), "conflicts"), "cli-passphrase-fd-0-with-stdin-input-refused");
+    tk_ok(run_pw(a5) == 2 && run_pw(a6) == 2 && run_pw(a7) == 2, "cli-work-factor-range-refused");
+    tk_ok(run_pw(a8) == 2 && tk_has(tk_err(), "needs -p"), "cli-max-work-factor-without-p-refused");
+    tk_ok(run_pw(a9) == 2 && tk_has(tk_err(), "descriptor 9"), "cli-passphrase-fd-closed-refused");
+    set_pw("\n");
+    tk_ok(run_pw(a10) == 2 && tk_has(tk_err(), "empty passphrase"), "cli-empty-passphrase-encrypt-refused");
+    for (i = 0; i < 4097; i++) longpw[i] = 'a';
+    longpw[4097] = '\n';
+    longpw[4098] = 0;
+    set_pw(longpw);
+    tk_ok(run_pw(a10) == 2 && tk_has(tk_err(), "longer than 4096"), "cli-passphrase-over-4096-refused");
+    longpw[4096] = '\n';
+    longpw[4097] = 0;
+    set_pw(longpw);
+    tk_ok(run_pw(a10) == 0, "cli-passphrase-4096-accepted");
+    set_pw("pw\n");
+    tk_ok(run_pw(a10) == 0 && run_pw(a12) == 2 && tk_has(tk_err(), "passphrase-encrypted"), "cli-d-i-on-scrypt-file-refused");
+    tk_ok(run(a14) == 0 &&
+          run_pw(a11) == 2 && tk_has(tk_err(), "not passphrase-encrypted"), "cli-d-p-on-x25519-file-refused");
+    tk_ok(run_pw(a13) == 2 && tk_has(tk_err(), "needs -p"), "cli-work-factor-without-p-refused");
+}
+
+static void case_no_descriptor(void) {
+    /* terminal input is not supported yet: -p without --passphrase-fd is refused before any
+       file is touched, with or without a terminal */
+    char *enc[] = {g_exe, "-p", "--work-factor", "4", "-o", "nt.age", "c.in", 0};
+    char *dec[] = {g_exe, "-d", "-p", "-o", "nt.out", "c.age", 0};
+    char p[2400];
+    path(p, "nt.age");
+    tk_ok(run(enc) == 2 && tk_has(tk_err(), "not supported yet; use --passphrase-fd") && sy_exists(p) != 1 && no_temp_left(),
+          "no-passphrase-fd-encrypt-refused");
+    path(p, "nt.out");
+    tk_ok(run(dec) == 2 && tk_has(tk_err(), "not supported yet; use --passphrase-fd") && sy_exists(p) != 1,
+          "no-passphrase-fd-decrypt-refused");
+}
+
+int main(void) {
+    const char *driver = sy_env("CX_DRIVER");
+    char extra[64];
+    long i;
+    unsigned long x = 0x9e3779b97f4a7c15UL;
+    tk_begin("cxvault.");
+    if (!tk_ok(tk_scratch("cxvault-pass", g_dir, sizeof g_dir) == 0, "scratch") ||
+        cx_fmt(g_exe, sizeof g_exe, "%s/cxvault", g_dir)) return tk_end("CHECK_CXVAULT_PASS", 0) | 1;
+    {
+        char *build[] = {"/bin/sh", "-c", "\"$@\"", "check-cxvault-pass",
+                         (char *)(driver && *driver ? driver : "cx"), "apps/cxvault/cxvault.cx", "-o", g_exe, 0};
+        if (!tk_ok(tk_run(build, 0, 30000) == 0, "compile")) {
+            sy_eprintf("compile stderr: %s\n", tk_err());
+            return tk_end("CHECK_CXVAULT_PASS", 0) | 1;
+        }
+    }
+    for (i = 0; i < DATA_MAX; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; g_data[i] = (unsigned char)(x >> 24); }
+    case_roundtrips();
+    case_spec_in();
+    case_only_stanza();
+    case_malformed();
+    case_work_factor();
+    case_cli();
+    case_no_descriptor();
+    cx_fmt(extra, sizeof extra, "passed=%d", tk_passed());
+    return tk_end("CHECK_CXVAULT_PASS", extra);
+}

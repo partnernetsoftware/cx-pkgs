@@ -82,13 +82,16 @@ URL 中的凭据、认证和代理。不加 `-L` 时照常输出重定向响应�
 
 ### cxvault 应用
 
-`apps/cxvault` 以 [age v1](https://age-encryption.org/v1) 格式加密文件，仅支持 X25519 接收方：
+`apps/cxvault` 按 C2SP [age v1 规范](https://age-encryption.org/v1)实现 age v1 文件加密（官方测试集待接入），
+支持 X25519 接收方与口令（scrypt）：
 `cxvault keygen [-o FILE]`、`cxvault -r age1... [-R FILE] [-a] [-o OUT] [IN]`、
-`cxvault -d -i FILE [-o OUT] [IN]`。按 64 KiB 分块流式处理，内存有界；支持读写 PEM 风格 armor；
-`-o` 输出先写入同目录临时文件，仅在成功后改名。头部 MAC 不符、低阶点公钥与共享值、畸形 stanza、
-非规范 base64，以及被篡改、重排、截断或追加的载荷均被拒绝。
+`cxvault -p --passphrase-fd N [-a] [-o OUT] [IN]`、`cxvault -d -i FILE|-p --passphrase-fd N [-o OUT] [IN]`。
+按 64 KiB 分块流式处理，内存有界；支持读写 PEM 风格 armor；`-o` 输出先写入同目录临时文件，仅在成功后改名。
+口令只从 `--passphrase-fd` 读取（终端输入待支持），scrypt 工作因子有上限。
+头部 MAC 不符、低阶点公钥与共享值、畸形 stanza、scrypt stanza 与其它 stanza 并存、非规范 base64，
+以及被篡改、重排、截断或追加的载荷均被拒绝。
 详见 [apps/cxvault/README.md](apps/cxvault/README.md)。
-验证：`cx apps/cxvault/tests/check-cxvault.cx --`（离线）。
+验证：`cx apps/cxvault/tests/check-cxvault.cx --` 与 `cx apps/cxvault/tests/check-cxvault-pass.cx --`（离线）。
 
 ## 镜像与范围规则
 

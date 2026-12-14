@@ -1,9 +1,12 @@
-/* cxvault -- file encryption in the age v1 format (C2SP age specification), X25519 recipients only.
+/* cxvault -- file encryption in the age v1 format, implemented from the C2SP age v1
+ * specification: X25519 recipients and passphrases (scrypt).
  *
  * Usage:
  *   cxvault keygen [-o FILE]
  *   cxvault [-e] -r RECIPIENT [-r ...] [-R FILE ...] [-a] [-o OUT] [IN]
+ *   cxvault [-e] -p --passphrase-fd N [--work-factor W] [-a] [-o OUT] [IN]
  *   cxvault -d -i IDENTITY [-i ...] [-o OUT] [IN]
+ *   cxvault -d -p --passphrase-fd N [--max-work-factor W] [-o OUT] [IN]
  *
  * Format (age v1):
  *   header   "age-encryption.org/v1" LF, one "-> X25519 <share>" stanza per recipient with a
@@ -11,6 +14,8 @@
  *            under HKDF-SHA-256(file key, salt "", info "header") over the header up to "---".
  *   stanza   wrap key = HKDF-SHA-256(X25519(e, R), salt share||R, info "age-encryption.org/v1/X25519"),
  *            body = ChaCha20-Poly1305(wrap key, nonce 0, 16-byte file key).
+ *   scrypt   "-> scrypt <16-byte salt> <log2 N>", wrap key = scrypt(passphrase,
+ *            "age-encryption.org/v1/scrypt" || salt, N, r 8, p 1); it must be the only stanza.
  *   payload  16-byte nonce, payload key = HKDF-SHA-256(file key, salt nonce, info "payload"), then
  *            STREAM: 64 KiB plaintext chunks sealed with ChaCha20-Poly1305 under the nonce
  *            11-byte big-endian counter || final flag.
@@ -28,8 +33,12 @@
  *     extended payload, an empty final chunk after other chunks, non-canonical base64.
  *   - Unknown stanza types are skipped when well-formed.  MACs and tags compare in constant time.
  *   - Binary output is not written to a terminal (use -a or -o).
+ *   - The passphrase is read as one line from the descriptor given by --passphrase-fd, never
+ *     from the environment; -p without --passphrase-fd is refused (terminal input is not
+ *     supported yet).  The scrypt work factor of a file is checked against --max-work-factor
+ *     (default 18, at most 22) before any memory is allocated.
  * Exit: 0 success, 1 failure, 2 usage or refusal (bad arguments, keygen target exists,
- *       no secure random source on this platform). */
+ *       no secure random source on this platform, -p without --passphrase-fd). */
 #pragma cx use mem.heap
 #pragma cx use mem.bytes
 #pragma cx use mem.grow
@@ -47,10 +56,12 @@
 #pragma cx use crypto.hkdf
 #pragma cx use crypto.x25519
 #pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.scrypt
 
-#define CXV_VERSION "cxvault 0.1.0"
+#define CXV_VERSION "cxvault 0.2.0"
 #define AGE_VERSION_LINE "age-encryption.org/v1"
 #define AGE_X25519_INFO "age-encryption.org/v1/X25519"
+#define AGE_SCRYPT_LABEL "age-encryption.org/v1/scrypt"
 #define ARMOR_BEGIN "-----BEGIN AGE ENCRYPTED FILE-----"
 #define ARMOR_END "-----END AGE ENCRYPTED FILE-----"
 
@@ -64,6 +75,10 @@ enum {
     KEYS_MAX = 4096,               /* recipients or identities in one run */
     RAW_BUF = 65536,
     OUT_BUF = 65536,
+    PASS_MAX = 4096,               /* passphrase bytes; longer is refused */
+    WF_DEFAULT = 18,               /* scrypt log2 N for encryption and the default decryption limit */
+    WF_MAX = 22,                   /* highest work factor either option accepts (4 GiB at r = 8) */
+    SCRYPT_R = 8,
     EXIT_FAIL = 1,
     EXIT_USAGE = 2
 };
@@ -145,6 +160,63 @@ static int identity_text(const unsigned char sk[32], char *out, long cap) {
     int n = cs_bech32_encode("age-secret-key-", sk, 32, out, cap), i;
     for (i = 0; i < n; i++) if (out[i] >= 'a' && out[i] <= 'z') out[i] = (char)(out[i] - 32);
     return n;
+}
+
+/* ---- passphrases ---- */
+
+/* The passphrase comes only from --passphrase-fd.  Reading it from the terminal with echo off
+   waits for a std call that turns echo off and links on every target (sys.tty does not link
+   on lnx/x86_64 with cx 0.5.127); until then -p without --passphrase-fd is refused. */
+static int g_pass_fd = -1;      /* --passphrase-fd, -1: not given */
+static char g_pass[PASS_MAX + 1];
+static long g_pass_len;
+
+/* One line from --passphrase-fd: bytes up to the first LF (a CR before it is dropped) or EOF. */
+static long fd_read_pass(int fd, char *buf, long cap) {
+    long n = 0;
+    for (;;) {
+        unsigned char c;
+        long r = sy_read(fd, &c, 1);
+        if (r < 0) {
+            if (r == -EINTR) continue;
+            sy_eprintf("cxvault: cannot read the passphrase from descriptor %d (err=%ld)\n", fd, r);
+            return -EXIT_USAGE;
+        }
+        if (r == 0 || c == '\n') break;
+        if (n >= cap) { sy_eprintf("cxvault: passphrase longer than %d bytes\n", PASS_MAX); return -EXIT_USAGE; }
+        buf[n++] = (char)c;
+    }
+    if (n > 0 && buf[n - 1] == '\r') n--;
+    return n;
+}
+
+/* Fill g_pass from --passphrase-fd. 0, or the exit code with a message printed. */
+static int get_passphrase(void) {
+    long n = fd_read_pass(g_pass_fd, g_pass, PASS_MAX);
+    if (n < 0) return (int)-n;
+    if (n == 0) { sy_eprintf("cxvault: empty passphrase refused\n"); return EXIT_USAGE; }
+    g_pass_len = n;
+    return 0;
+}
+
+/* scrypt wrap key for SALT16 at work factor WF. 0, or -errno. */
+static int scrypt_wrap_key(const unsigned char salt16[16], int wf, unsigned char wk[32]) {
+    unsigned char salt[64];
+    long l = slen(AGE_SCRYPT_LABEL);
+    mm_copy(salt, sizeof salt, AGE_SCRYPT_LABEL, l);
+    mm_copy(salt + l, sizeof salt - l, salt16, 16);
+    return cs_scrypt(g_pass, g_pass_len, salt, l + 16, wf, SCRYPT_R, 1, cs_scrypt_mem(wf, SCRYPT_R, 1), wk, 32);
+}
+
+/* Work factor argument: decimal without leading zeros. Value, or -1. */
+static int parse_wf(const char *s, long n) {
+    long i, v = 0;
+    if (n < 1 || n > 2 || s[0] == '0') return -1;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        v = v * 10 + (s[i] - '0');
+    }
+    return (int)v;
 }
 
 typedef struct { unsigned char k[32]; } key32;
@@ -561,7 +633,7 @@ static key32 g_keys[KEYS_MAX];
 static sink_t g_sink;
 static src_t g_src;
 
-static int do_encrypt(key32 *rcpts, int nr, int armor, const char *in, const char *out) {
+static int do_encrypt(key32 *rcpts, int nr, int passphrase, int wf, int armor, const char *in, const char *out) {
     unsigned char fk[FILE_KEY], hk[32], mac[32], nonce[16], pk_key[32];
     mg_buf h;
     char line[200];
@@ -601,6 +673,23 @@ static int do_encrypt(key32 *rcpts, int nr, int armor, const char *in, const cha
         cs_ct_wipe(e, 32);
         cs_ct_wipe(shared, 32);
         cs_ct_wipe(wk, 32);
+    }
+    if (passphrase) {
+        unsigned char salt[16], wk[32], body[32], zero[12];
+        int n;
+        if (rnd(salt, 16) != 0) { mg_free(&h); return fail("no secure random source"); }
+        if (scrypt_wrap_key(salt, wf, wk) != 0) { mg_free(&h); return fail("scrypt failed (out of memory?)"); }
+        mm_fill(zero, 12, 0, 12);
+        cs_chacha20poly1305_seal(wk, zero, 0, 0, fk, FILE_KEY, body, body + FILE_KEY);
+        cs_ct_wipe(wk, 32);
+        mg_append(&h, "-> scrypt ", 10);
+        n = b64np_encode(salt, 16, line, sizeof line);
+        mg_append(&h, line, n);
+        n = tx_fmt(line, sizeof line, " %d\n", wf);
+        mg_append(&h, line, n);
+        n = b64np_encode(body, 32, line, sizeof line);
+        mg_append(&h, line, n);
+        mg_push(&h, '\n');
     }
     mg_append(&h, "---", 3);
     hkdf32(0, 0, fk, FILE_KEY, "header", hk);
@@ -669,9 +758,10 @@ typedef struct {
     long body_len;     /* -1: longer than 64 bytes (not an X25519 body) */
 } stanza_t;
 
-static int do_decrypt(key32 *ids, int ni, const char *in, const char *out) {
+static int do_decrypt(key32 *ids, int ni, int max_wf, const char *in, const char *out) {
     unsigned char fk[FILE_KEY], hk[32], mac[32], want[32], nonce[16], pk_key[32];
-    int in_fd, out_fd, found = 0, rc = EXIT_FAIL, nstanza = 0;
+    unsigned char sc_salt[16], sc_body[32];
+    int in_fd, out_fd, found = 0, rc = EXIT_FAIL, nstanza = 0, sc_wf = 0, have_scrypt = 0;
     long start, n, mac_input = 0;
 
     in_fd = in_open(in);
@@ -758,11 +848,49 @@ static int do_decrypt(key32 *ids, int ni, const char *in, const char *out) {
                     }
                 }
             }
+            else if (a == 6 && tx_same((const char *)g_hdr + st.arg_off[0], 6, "scrypt", 6)) {
+                if (st.nargs != 3 || st.arg_len[1] != 22 ||
+                    b64np_decode((const char *)g_hdr + st.arg_off[1], 22, sc_salt, 16) != 16 ||
+                    (sc_wf = parse_wf((const char *)g_hdr + st.arg_off[2], st.arg_len[2])) < 1 || st.body_len != 32) {
+                    rc = fail("malformed scrypt stanza");
+                    goto done;
+                }
+                mm_copy(sc_body, 32, st.body, 32);
+                have_scrypt++;
+            }
             /* any other well-formed stanza type is skipped */
         }
         n = hdr_line(&g_src, &start);
     }
     if (nstanza == 0) { rc = fail("malformed header (no recipient stanza)"); goto done; }
+    if (have_scrypt && nstanza != 1) { rc = fail("an scrypt stanza must be the only stanza in the header"); goto done; }
+    if (have_scrypt) {
+        unsigned char wk[32], zero[12];
+        int pr;
+        if (ni > 0) {
+            sy_eprintf("cxvault: the file is passphrase-encrypted; decrypt it with -p instead of -i\n");
+            rc = EXIT_USAGE;
+            goto done;
+        }
+        if (sc_wf > max_wf) {
+            sy_eprintf("cxvault: scrypt work factor %d exceeds the limit %d (raise it with --max-work-factor, at most %d)\n",
+                       sc_wf, max_wf, WF_MAX);
+            rc = EXIT_FAIL;
+            goto done;
+        }
+        pr = get_passphrase();
+        if (pr != 0) { rc = pr; goto done; }
+        if (scrypt_wrap_key(sc_salt, sc_wf, wk) != 0) { rc = fail("scrypt failed (out of memory?)"); goto done; }
+        mm_fill(zero, 12, 0, 12);
+        found = cs_chacha20poly1305_open(wk, zero, 0, 0, sc_body, FILE_KEY, fk, sc_body + FILE_KEY) == 0;
+        cs_ct_wipe(wk, 32);
+        cs_ct_wipe(g_pass, sizeof g_pass);
+        if (!found) { rc = fail("incorrect passphrase"); goto done; }
+    } else if (ni == 0) {
+        sy_eprintf("cxvault: the file is not passphrase-encrypted; decrypt it with -i IDENTITY\n");
+        rc = EXIT_USAGE;
+        goto done;
+    }
     if (!found) { rc = fail("no identity matched any of the recipients"); goto done; }
     hkdf32(0, 0, fk, FILE_KEY, "header", hk);
     cs_hmac_sha256(hk, 32, g_hdr, mac_input, want);
@@ -827,15 +955,22 @@ static int do_keygen(const char *out) {
 
 static void usage(int fd) {
     static const char text[] =
-        CXV_VERSION " - age v1 file encryption (X25519 recipients)\n"
+        CXV_VERSION " - age v1 file encryption (X25519 recipients, passphrases)\n"
         "\n"
         "Usage:\n"
         "  cxvault keygen [-o FILE]\n"
         "  cxvault [-e] -r RECIPIENT [-r ...] [-R FILE ...] [-a] [-o OUT] [IN]\n"
+        "  cxvault [-e] -p --passphrase-fd N [--work-factor W] [-a] [-o OUT] [IN]\n"
         "  cxvault -d -i IDENTITY [-i ...] [-o OUT] [IN]\n"
+        "  cxvault -d -p --passphrase-fd N [--max-work-factor W] [-o OUT] [IN]\n"
         "\n"
         "  -r age1...      encrypt to this recipient (repeatable)\n"
         "  -R FILE         encrypt to the recipients listed in FILE (one per line, # comments)\n"
+        "  -p, --passphrase  encrypt or decrypt with a passphrase (scrypt); needs --passphrase-fd\n"
+        "                  (reading it from the terminal is not supported yet)\n"
+        "  --passphrase-fd N  read the passphrase from descriptor N (one line)\n"
+        "  --work-factor W    scrypt log2 N for encryption (1..22, default 18)\n"
+        "  --max-work-factor W  highest scrypt log2 N accepted when decrypting (1..22, default 18)\n"
         "  -a, --armor     write PEM-style armored output\n"
         "  -i FILE         identity file (AGE-SECRET-KEY-1..., # comments) (repeatable)\n"
         "  -o OUT          output file (written to a temporary sibling, renamed on success)\n"
@@ -849,7 +984,7 @@ int main(int argc, char **argv) {
     const char *out = 0, *in = 0;
     int i, decrypt = 0, encrypt = 0, armor = 0, nk = 0, rc;
     const char *idfiles[64];
-    int nid = 0;
+    int nid = 0, pass = 0, wf = WF_DEFAULT, max_wf = WF_DEFAULT, wf_set = 0, max_wf_set = 0;
 
     if (argc >= 2 && eqs(argv[1], "keygen")) {
         for (i = 2; i < argc; i++) {
@@ -865,6 +1000,25 @@ int main(int argc, char **argv) {
         if (eqs(a, "-d") || eqs(a, "--decrypt")) { decrypt = 1; continue; }
         if (eqs(a, "-e") || eqs(a, "--encrypt")) { encrypt = 1; continue; }
         if (eqs(a, "-a") || eqs(a, "--armor")) { armor = 1; continue; }
+        if (eqs(a, "-p") || eqs(a, "--passphrase")) { pass = 1; continue; }
+        if (eqs(a, "--passphrase-fd") || eqs(a, "--work-factor") || eqs(a, "--max-work-factor")) {
+            const char *v;
+            long k, val = 0, vn;
+            if (i + 1 >= argc) { sy_eprintf("cxvault: %s requires a value\n", a); return EXIT_USAGE; }
+            v = argv[++i];
+            vn = slen(v);
+            for (k = 0; k < vn && k < 6 && v[k] >= '0' && v[k] <= '9'; k++) val = val * 10 + (v[k] - '0');
+            if (vn == 0 || k != vn || (vn > 1 && v[0] == '0')) { sy_eprintf("cxvault: %s takes a decimal number\n", a); return EXIT_USAGE; }
+            if (eqs(a, "--passphrase-fd")) {
+                if (val > 65535) { sy_eprintf("cxvault: --passphrase-fd out of range\n"); return EXIT_USAGE; }
+                g_pass_fd = (int)val;
+            } else {
+                if (val < 1 || val > WF_MAX) { sy_eprintf("cxvault: %s must be 1..%d\n", a, WF_MAX); return EXIT_USAGE; }
+                if (eqs(a, "--work-factor")) { wf = (int)val; wf_set = 1; }
+                else { max_wf = (int)val; max_wf_set = 1; }
+            }
+            continue;
+        }
         if (eqs(a, "-r") || eqs(a, "-R") || eqs(a, "-i") || eqs(a, "-o")) {
             const char *v;
             if (i + 1 >= argc) { sy_eprintf("cxvault: %s requires a value\n", a); return EXIT_USAGE; }
@@ -894,17 +1048,52 @@ int main(int argc, char **argv) {
     sy_sig_handle(SIGINT, on_signal);
     sy_sig_handle(SIGTERM, on_signal);
     sy_sig_ignore(SIGPIPE);
+    if (g_pass_fd >= 0 && !pass) { sy_eprintf("cxvault: --passphrase-fd needs -p\n"); return EXIT_USAGE; }
+    if (pass && g_pass_fd < 0) {
+        sy_eprintf("cxvault: reading the passphrase from the terminal is not supported yet; use --passphrase-fd N\n");
+        return EXIT_USAGE;
+    }
+    if (g_pass_fd == 0 && (!in || eqs(in, "-"))) {
+        sy_eprintf("cxvault: --passphrase-fd 0 conflicts with reading the input from stdin\n");
+        return EXIT_USAGE;
+    }
     if (decrypt) {
-        if (encrypt || armor || nk > 0) { sy_eprintf("cxvault: -d does not take -e, -a, -r or -R\n"); return EXIT_USAGE; }
-        if (nid == 0) { sy_eprintf("cxvault: -d requires at least one -i IDENTITY\n"); return EXIT_USAGE; }
+        if (encrypt || armor || nk > 0 || wf_set) {
+            sy_eprintf("cxvault: -d does not take -e, -a, -r, -R or --work-factor\n");
+            return EXIT_USAGE;
+        }
+        if (pass && nid > 0) { sy_eprintf("cxvault: -d takes either -i or -p, not both\n"); return EXIT_USAGE; }
+        if (max_wf_set && !pass) { sy_eprintf("cxvault: --max-work-factor needs -p\n"); return EXIT_USAGE; }
+        if (!pass && nid == 0) {
+            sy_eprintf("cxvault: -d requires at least one -i IDENTITY, or -p for a passphrase-encrypted file\n");
+            return EXIT_USAGE;
+        }
         for (i = 0; i < nid; i++) if (load_keyfile(idfiles[i], 'i', g_keys, &nk) != 0) return EXIT_USAGE;
-        if (nk == 0) { sy_eprintf("cxvault: the identity files hold no identity\n"); return EXIT_USAGE; }
-        rc = do_decrypt(g_keys, nk, in, out);
+        if (!pass && nk == 0) { sy_eprintf("cxvault: the identity files hold no identity\n"); return EXIT_USAGE; }
+        rc = do_decrypt(g_keys, nk, max_wf, in, out);
     } else {
         if (nid > 0) { sy_eprintf("cxvault: -i is only for -d\n"); return EXIT_USAGE; }
-        if (nk == 0) { sy_eprintf("cxvault: encryption requires at least one -r or -R\n"); return EXIT_USAGE; }
-        rc = do_encrypt(g_keys, nk, armor, in, out);
+        if (max_wf_set) { sy_eprintf("cxvault: --max-work-factor is only for -d\n"); return EXIT_USAGE; }
+        if (pass && nk > 0) {
+            sy_eprintf("cxvault: -p cannot be combined with -r or -R (an scrypt stanza must be the only one)\n");
+            return EXIT_USAGE;
+        }
+        if (wf_set && !pass) { sy_eprintf("cxvault: --work-factor needs -p\n"); return EXIT_USAGE; }
+        if (!pass && nk == 0) {
+            sy_eprintf("cxvault: encryption requires at least one -r or -R, or -p\n");
+            return EXIT_USAGE;
+        }
+        if (pass) {
+            if (!armor && (!out || eqs(out, "-")) && sy_isatty(1) > 0) {
+                sy_eprintf("cxvault: refusing to write binary output to a terminal; use -a or -o\n");
+                return EXIT_USAGE;
+            }
+            rc = get_passphrase();
+            if (rc != 0) return rc;
+        }
+        rc = do_encrypt(g_keys, nk, pass, wf, armor, in, out);
     }
     cs_ct_wipe(g_keys, sizeof g_keys);
+    cs_ct_wipe(g_pass, sizeof g_pass);
     return rc;
 }
