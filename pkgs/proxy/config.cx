@@ -1,0 +1,313 @@
+/* proxy.config -- named-section TOML and CLI configuration loader for px.
+ *
+ * Schema (compatible with pkgs/toml without requiring [[array_of_tables]]):
+ *   [px]
+ *   log_level = "info"       # debug|info|warn|error
+ *   log_format = "text"      # text|json
+ *   max_conns = 24
+ *   timeout_ms = 10000
+ *   idle_ms = 300000
+ *   services = ["local"]
+ *
+ *   [auth.<name>]
+ *   user = "..."
+ *   pass = "..."
+ *
+ *   [hop.<name>]
+ *   addr = "socks5://127.0.0.1:1080"   # or http://...
+ *   auth = "<auth-name>"               # optional override
+ *
+ *   [chain.<name>]
+ *   hops = ["h1", "h2"]
+ *
+ *   [service.<name>]
+ *   url = "auto://127.0.0.1:8080"      # or handler + addr (+ targets)
+ *   handler = "socks5"                 # auto|http|socks5|tcp|udp
+ *   addr = "127.0.0.1:1080"            # omitted host defaults to 127.0.0.1
+ *   targets = ["127.0.0.1:9000"]       # for tcp/udp forwarders
+ *   auth = "<auth-name>"               # optional
+ *   chain = "<chain-name>"             # optional
+ *   timeout_ms = 10000
+ *   idle_ms = 300000
+ *   udp_ttl_ms = 60000
+ */
+#pragma cx module config
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use toml.toml
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.chain
+
+enum {
+    PX_CFG_MAX_SERVICES = 8
+};
+
+typedef struct {
+    char name[64];
+    px_url_t listener;
+    px_chain_t chain;
+} px_svc_cfg_t;
+
+typedef struct {
+    int log_level;
+    int log_fmt;
+    int max_conns;
+    long default_timeout_ms;
+    long default_idle_ms;
+    long default_udp_ttl_ms;
+    px_svc_cfg_t services[PX_CFG_MAX_SERVICES];
+    int nservices;
+} px_cfg_t;
+
+static void pxcfg_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static int pxcfg_copy(char *dst, long cap, const char *src, long len) {
+    if (!dst || cap <= 0 || len < 0 || len >= cap) return -ERANGE;
+    if (len > 0) mm_copy(dst, cap, src, len);
+    dst[len] = 0;
+    return 0;
+}
+
+static int pxcfg_eq_ci(const char *a, long al, const char *b) {
+    long bl = tx_len(b, 64), i;
+    if (al != bl) return 0;
+    for (i = 0; i < al; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+void px_cfg_init(px_cfg_t *cfg) {
+    if (!cfg) return;
+    pxcfg_zero(cfg, (long)sizeof(*cfg));
+    cfg->log_level = LOG_INFO;
+    cfg->log_fmt = LOG_FMT_TEXT;
+    cfg->max_conns = 24;
+    cfg->default_timeout_ms = 10000;
+    cfg->default_idle_ms = 300000;
+    cfg->default_udp_ttl_ms = 60000;
+}
+
+int px_cfg_add_service(px_cfg_t *cfg, const char *name, const px_url_t *listener, const px_chain_t *chain) {
+    px_svc_cfg_t *s;
+    long nlen;
+    if (!cfg || !listener) return -EINVAL;
+    if (cfg->nservices >= PX_CFG_MAX_SERVICES) return -ENOSPC;
+    if (listener->handler != PX_H_AUTO && listener->handler != PX_H_HTTP &&
+        listener->handler != PX_H_SOCKS5 && listener->handler != PX_H_TCP &&
+        listener->handler != PX_H_UDP) {
+        return -EAFNOSUPPORT;
+    }
+    if (listener->listener != PX_L_TCP && listener->listener != PX_L_UDP) {
+        return -EAFNOSUPPORT;
+    }
+    s = &cfg->services[cfg->nservices++];
+    pxcfg_zero(s, (long)sizeof(*s));
+    if (name && name[0]) {
+        nlen = tx_len(name, 63);
+        pxcfg_copy(s->name, (long)sizeof(s->name), name, nlen);
+    } else {
+        tx_fmt(s->name, (unsigned long)sizeof(s->name), "svc-%d", cfg->nservices);
+    }
+    mm_copy(&s->listener, (long)sizeof(s->listener), listener, (long)sizeof(s->listener));
+    if (chain) mm_copy(&s->chain, (long)sizeof(s->chain), chain, (long)sizeof(s->chain));
+    else px_chain_init(&s->chain);
+    return 0;
+}
+
+static int pxcfg_apply_auth(const toml_doc_t *doc, const char *auth_name, long alen, px_url_t *u) {
+    char name[112], sec[128];
+    const char *us = 0, *ps = 0;
+    long ul = 0, pl = 0;
+    if (alen <= 0 || alen > 100) return -EINVAL;
+    if (pxcfg_copy(name, (long)sizeof name, auth_name, alen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "auth.%s", name);
+    if (toml_get_str(doc, sec, "user", &us, &ul) != 0) return -ENOENT;
+    if (toml_get_str(doc, sec, "pass", &ps, &pl) != 0) { ps = ""; pl = 0; }
+    if (pxcfg_copy(u->user, PX_URL_MAX_USER, us, ul) != 0) return -ERANGE;
+    if (pxcfg_copy(u->pass, PX_URL_MAX_PASS, ps, pl) != 0) return -ERANGE;
+    u->has_auth = 1;
+    return 0;
+}
+
+static int pxcfg_load_chain(const toml_doc_t *doc, const char *cname, long clen, px_chain_t *out) {
+    char nb[112], csec[128];
+    int n, i;
+    px_chain_init(out);
+    if (clen <= 0 || clen > 100) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, cname, clen) != 0) return -EINVAL;
+    tx_fmt(csec, (unsigned long)sizeof csec, "chain.%s", nb);
+    n = toml_get_array_len(doc, csec, "hops");
+    if (n <= 0) return -ENOENT;
+    {
+        px_url_t *hop = (px_url_t *)mm_zalloc((long)sizeof(px_url_t));
+        if (!hop) return -ENOMEM;
+        for (i = 0; i < n; i++) {
+            const char *hname = 0, *addr = 0, *aname = 0;
+            long hlen = 0, adlen = 0, anlen = 0;
+            char hnb[112], hsec[128], raw[PX_URL_MAX_RAW];
+            int rc;
+            if (toml_get_array_str(doc, csec, "hops", i, &hname, &hlen) != 0) { mm_free(hop); return -EINVAL; }
+            if (pxcfg_copy(hnb, (long)sizeof hnb, hname, hlen) != 0) { mm_free(hop); return -EINVAL; }
+            tx_fmt(hsec, (unsigned long)sizeof hsec, "hop.%s", hnb);
+            if (toml_get_str(doc, hsec, "addr", &addr, &adlen) != 0) { mm_free(hop); return -ENOENT; }
+            if (pxcfg_copy(raw, (long)sizeof raw, addr, adlen) != 0) { mm_free(hop); return -ERANGE; }
+            rc = px_url_parse(raw, 1, hop);
+            if (rc != 0) { mm_free(hop); return rc; }
+            if (toml_get_str(doc, hsec, "auth", &aname, &anlen) == 0) {
+                rc = pxcfg_apply_auth(doc, aname, anlen, hop);
+                if (rc != 0) { mm_free(hop); return rc; }
+            }
+            rc = px_chain_add(out, hop);
+            if (rc != 0) { mm_free(hop); return rc; }
+        }
+        mm_free(hop);
+    }
+    return 0;
+}
+
+int px_cfg_load_toml(const char *src, long len, px_cfg_t *cfg) {
+    toml_doc_t doc;
+    const char *sval = 0;
+    long slen = 0, iv = 0;
+    int rc, nsvc, i;
+
+    if (!src || len < 0 || !cfg) return -EINVAL;
+    rc = toml_parse(&doc, src, len);
+    if (rc != 0) return rc;
+
+    if (toml_get_str(&doc, "px", "log_level", &sval, &slen) == 0) {
+        if (pxcfg_eq_ci(sval, slen, "debug")) cfg->log_level = LOG_DEBUG;
+        else if (pxcfg_eq_ci(sval, slen, "info")) cfg->log_level = LOG_INFO;
+        else if (pxcfg_eq_ci(sval, slen, "warn")) cfg->log_level = LOG_WARN;
+        else if (pxcfg_eq_ci(sval, slen, "error")) cfg->log_level = LOG_ERROR;
+        else { toml_free(&doc); return -EINVAL; }
+    }
+    if (toml_get_str(&doc, "px", "log_format", &sval, &slen) == 0) {
+        if (pxcfg_eq_ci(sval, slen, "text")) cfg->log_fmt = LOG_FMT_TEXT;
+        else if (pxcfg_eq_ci(sval, slen, "json")) cfg->log_fmt = LOG_FMT_JSON;
+        else { toml_free(&doc); return -EINVAL; }
+    }
+    if (toml_get_int(&doc, "px", "max_conns", &iv) == 0) {
+        if (iv < 1 || iv > 4096) { toml_free(&doc); return -EINVAL; }
+        cfg->max_conns = (int)iv;
+    }
+    if (toml_get_int(&doc, "px", "timeout_ms", &iv) == 0) {
+        if (iv <= 0) { toml_free(&doc); return -EINVAL; }
+        cfg->default_timeout_ms = iv;
+    }
+    if (toml_get_int(&doc, "px", "idle_ms", &iv) == 0) {
+        if (iv <= 0) { toml_free(&doc); return -EINVAL; }
+        cfg->default_idle_ms = iv;
+    }
+    if (toml_get_int(&doc, "px", "udp_ttl_ms", &iv) == 0) {
+        if (iv <= 0) { toml_free(&doc); return -EINVAL; }
+        cfg->default_udp_ttl_ms = iv;
+    }
+
+    nsvc = toml_get_array_len(&doc, "px", "services");
+    if (nsvc > 0) {
+        px_url_t *u = (px_url_t *)mm_zalloc((long)sizeof(px_url_t));
+        px_chain_t *ch = (px_chain_t *)mm_zalloc((long)sizeof(px_chain_t));
+        if (!u || !ch) {
+            if (u) mm_free(u);
+            if (ch) mm_free(ch);
+            toml_free(&doc);
+            return -ENOMEM;
+        }
+        for (i = 0; i < nsvc; i++) {
+            const char *sname = 0, *uval = 0, *hval = 0, *aval = 0, *aname = 0, *cname = 0;
+            long snlen = 0, ulen = 0, hlen = 0, alen = 0, anlen = 0, clen = 0;
+            char ssec[128], raw[PX_URL_MAX_RAW], namebuf[64];
+            int nt;
+
+            px_chain_init(ch);
+            if (toml_get_array_str(&doc, "px", "services", i, &sname, &snlen) != 0) {
+                mm_free(u); mm_free(ch); toml_free(&doc); return -EINVAL;
+            }
+            if (snlen <= 0 || snlen >= (long)sizeof(namebuf)) {
+                mm_free(u); mm_free(ch); toml_free(&doc); return -EINVAL;
+            }
+            pxcfg_copy(namebuf, (long)sizeof namebuf, sname, snlen);
+            tx_fmt(ssec, (unsigned long)sizeof ssec, "service.%s", namebuf);
+
+            if (toml_get_str(&doc, ssec, "url", &uval, &ulen) == 0) {
+                if (pxcfg_copy(raw, (long)sizeof raw, uval, ulen) != 0) {
+                    mm_free(u); mm_free(ch); toml_free(&doc); return -ERANGE;
+                }
+                rc = px_url_parse(raw, 0, u);
+                if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); return rc; }
+            } else {
+                if (toml_get_str(&doc, ssec, "addr", &aval, &alen) != 0) {
+                    mm_free(u); mm_free(ch); toml_free(&doc); return -ENOENT;
+                }
+                if (toml_get_str(&doc, ssec, "handler", &hval, &hlen) != 0) { hval = "auto"; hlen = 4; }
+                {
+                    char hb[64], ab[300];
+                    if (pxcfg_copy(hb, (long)sizeof hb, hval, hlen) != 0 ||
+                        pxcfg_copy(ab, (long)sizeof ab, aval, alen) != 0) {
+                        mm_free(u); mm_free(ch); toml_free(&doc); return -ERANGE;
+                    }
+                    nt = toml_get_array_len(&doc, ssec, "targets");
+                    if (nt > 0) {
+                        long pos = 0;
+                        int ti;
+                        pos += tx_fmt(raw, (unsigned long)sizeof raw, "%s://%s/", hb, ab);
+                        for (ti = 0; ti < nt; ti++) {
+                            const char *tstr = 0;
+                            long tlen = 0;
+                            if (toml_get_array_str(&doc, ssec, "targets", ti, &tstr, &tlen) != 0) {
+                                mm_free(u); mm_free(ch); toml_free(&doc); return -EINVAL;
+                            }
+                            if (ti > 0 && pos < (long)sizeof(raw) - 2) raw[pos++] = ',';
+                            if (pos + tlen >= (long)sizeof(raw) - 1) {
+                                mm_free(u); mm_free(ch); toml_free(&doc); return -ERANGE;
+                            }
+                            mm_copy(raw + pos, (long)sizeof(raw) - pos, tstr, tlen);
+                            pos += tlen;
+                        }
+                        raw[pos] = 0;
+                    } else {
+                        tx_fmt(raw, (unsigned long)sizeof raw, "%s://%s", hb, ab);
+                    }
+                }
+                rc = px_url_parse(raw, 0, u);
+                if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); return rc; }
+            }
+
+            u->timeout_ms = cfg->default_timeout_ms;
+            u->idle_ms = cfg->default_idle_ms;
+            u->udp_ttl_ms = cfg->default_udp_ttl_ms;
+            if (toml_get_int(&doc, ssec, "timeout_ms", &iv) == 0 && iv > 0) u->timeout_ms = iv;
+            if (toml_get_int(&doc, ssec, "idle_ms", &iv) == 0 && iv > 0) u->idle_ms = iv;
+            if (toml_get_int(&doc, ssec, "udp_ttl_ms", &iv) == 0 && iv > 0) u->udp_ttl_ms = iv;
+            if (toml_get_int(&doc, ssec, "max_conns", &iv) == 0 && iv > 0) u->max_conns = (int)iv;
+
+            if (toml_get_str(&doc, ssec, "auth", &aname, &anlen) == 0) {
+                rc = pxcfg_apply_auth(&doc, aname, anlen, u);
+                if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); return rc; }
+            }
+            if (toml_get_str(&doc, ssec, "chain", &cname, &clen) == 0) {
+                rc = pxcfg_load_chain(&doc, cname, clen, ch);
+                if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); return rc; }
+            }
+
+            rc = px_cfg_add_service(cfg, namebuf, u, ch);
+            if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); return rc; }
+        }
+        mm_free(u);
+        mm_free(ch);
+    }
+
+    toml_free(&doc);
+    return 0;
+}

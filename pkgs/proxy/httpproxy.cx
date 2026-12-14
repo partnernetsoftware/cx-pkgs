@@ -1,0 +1,537 @@
+/* proxy.httpproxy -- RFC 9110 / RFC 9112 HTTP/1.1 proxy codecs (server & client).
+ *
+ * Pure memory streaming parser/builder for:
+ *   - HTTP CONNECT tunnel requests (server parse + client build/parse)
+ *   - Plain HTTP forward proxy requests (absolute-form -> origin-form rewrite,
+ *     hop-by-hop header stripping, Proxy-Authorization Basic decoding)
+ *   - Smuggling & DoS guards:
+ *       * 16 KiB header cap (returns PX_HTTP_ERR_TOO_LARGE -> 431)
+ *       * Rejects bare CR/LF, duplicate Content-Length, CL+TE conflict, malformed lines
+ *       * Constant-time Basic credential verification via crypto.ct
+ */
+#pragma cx module httpproxy
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+#pragma cx use url.url
+
+enum {
+    PX_HTTP_MAX_HDR     = 16384,
+    PX_HTTP_MAX_HEADERS = 128,
+    PX_HTTP_MAX_HOST    = 256,
+    PX_HTTP_MAX_USER    = 128,
+    PX_HTTP_MAX_PASS    = 128
+};
+
+enum {
+    PX_HTTP_ERR_BAD_REQ   = -1001,
+    PX_HTTP_ERR_TOO_LARGE = -1002,
+    PX_HTTP_ERR_SMUGGLE   = -1003
+};
+
+typedef struct {
+    long name_off, name_len;
+    long val_off, val_len;
+} px_http_hdr_t;
+
+typedef struct {
+    int is_connect;
+    long method_off, method_len;
+    long target_off, target_len;
+    long version_off, version_len;
+    char host[PX_HTTP_MAX_HOST];
+    int port;
+    long origin_off, origin_len; /* path[?query] inside input buffer, or 0 for "/" */
+    int has_auth;
+    char user[PX_HTTP_MAX_USER];
+    char pass[PX_HTTP_MAX_PASS];
+    long hdr_end; /* byte offset immediately after "\r\n\r\n" */
+    int nheaders;
+    px_http_hdr_t headers[PX_HTTP_MAX_HEADERS];
+} px_http_req_t;
+
+static void pxh_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static long pxh_len(const char *s, long max) {
+    long n = 0;
+    if (!s) return 0;
+    while (n < max && s[n]) n++;
+    return n;
+}
+
+static int pxh_eq_ci(const char *a, long al, const char *b) {
+    long bl = pxh_len(b, 64), i;
+    if (al != bl) return 0;
+    for (i = 0; i < al; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static int pxh_eq_ci_spans(const char *a, long al, const char *b, long bl) {
+    long i;
+    if (al != bl) return 0;
+    for (i = 0; i < al; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static int pxh_is_tchar(unsigned char c) {
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return 1;
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int pxh_parse_authority(const char *s, long n, char *host, long hcap, int default_port, int *port_out) {
+    long i, colon = -1, pv = 0;
+    if (!s || n <= 0 || !host || hcap <= 0 || !port_out) return -EINVAL;
+    if (s[0] == '[') {
+        long rb = -1;
+        for (i = 1; i < n; i++) if (s[i] == ']') { rb = i; break; }
+        if (rb <= 1 || rb - 1 >= hcap) return -EINVAL;
+        mm_copy(host, hcap, s + 1, rb - 1);
+        host[rb - 1] = 0;
+        if (rb + 1 == n) {
+            if (default_port < 1) return -EINVAL;
+            *port_out = default_port;
+            return 0;
+        }
+        if (s[rb + 1] != ':' || rb + 2 >= n) return -EINVAL;
+        for (i = rb + 2; i < n; i++) {
+            if (s[i] < '0' || s[i] > '9') return -EINVAL;
+            pv = pv * 10 + (long)(s[i] - '0');
+            if (pv > 65535) return -EINVAL;
+        }
+        if (pv < 1) return -EINVAL;
+        *port_out = (int)pv;
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        if (s[i] == ':') {
+            if (colon >= 0) return -EINVAL;
+            colon = i;
+        }
+    }
+    if (colon < 0) {
+        if (default_port < 1 || n >= hcap) return -EINVAL;
+        mm_copy(host, hcap, s, n);
+        host[n] = 0;
+        *port_out = default_port;
+        return 0;
+    }
+    if (colon == 0 || colon >= hcap || colon + 1 >= n) return -EINVAL;
+    mm_copy(host, hcap, s, colon);
+    host[colon] = 0;
+    for (i = colon + 1; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -EINVAL;
+        pv = pv * 10 + (long)(s[i] - '0');
+        if (pv > 65535) return -EINVAL;
+    }
+    if (pv < 1) return -EINVAL;
+    *port_out = (int)pv;
+    return 0;
+}
+
+static long pxh_find_hdr_end(const unsigned char *buf, long n) {
+    long i, lim = n < PX_HTTP_MAX_HDR ? n : PX_HTTP_MAX_HDR;
+    for (i = 0; i + 3 < lim; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n')
+            return i + 4;
+    }
+    return -1;
+}
+
+static int pxh_decode_basic(const char *val, long vlen, char *user, long ucap, char *pass, long pcap) {
+    unsigned char raw[300];
+    long dlen, col = -1, i;
+    if (vlen <= 6 || !pxh_eq_ci(val, 6, "basic ")) return -EINVAL;
+    val += 6;
+    vlen -= 6;
+    while (vlen > 0 && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+    while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) vlen--;
+    if (vlen <= 0 || vlen > 380) return -EINVAL;
+    dlen = cs_b64_decode(val, vlen, raw, (long)sizeof(raw));
+    if (dlen < 0) return -EINVAL;
+    for (i = 0; i < dlen; i++) {
+        if (raw[i] == ':') { col = i; break; }
+    }
+    if (col < 0) {
+        cs_ct_wipe(raw, (long)sizeof(raw));
+        return -EINVAL;
+    }
+    if (col >= ucap || (dlen - col - 1) >= pcap) {
+        cs_ct_wipe(raw, (long)sizeof(raw));
+        return -ERANGE;
+    }
+    if (col > 0) mm_copy(user, ucap, raw, col);
+    user[col] = 0;
+    if (dlen - col - 1 > 0) mm_copy(pass, pcap, raw + col + 1, dlen - col - 1);
+    pass[dlen - col - 1] = 0;
+    cs_ct_wipe(raw, (long)sizeof(raw));
+    return 0;
+}
+
+/* Constant-time credential check for Proxy-Authorization Basic. */
+int px_http_auth_check(const px_http_req_t *req, const char *exp_u, const char *exp_p) {
+    unsigned char bu1[PX_HTTP_MAX_USER], bu2[PX_HTTP_MAX_USER];
+    unsigned char bp1[PX_HTTP_MAX_PASS], bp2[PX_HTTP_MAX_PASS];
+    long lu1, lu2, lp1, lp2;
+    int ok;
+    if (!req || !req->has_auth || !exp_u || !exp_p) return 0;
+    pxh_zero(bu1, PX_HTTP_MAX_USER); pxh_zero(bu2, PX_HTTP_MAX_USER);
+    pxh_zero(bp1, PX_HTTP_MAX_PASS); pxh_zero(bp2, PX_HTTP_MAX_PASS);
+    lu1 = pxh_len(req->user, PX_HTTP_MAX_USER - 1);
+    lu2 = pxh_len(exp_u, PX_HTTP_MAX_USER - 1);
+    lp1 = pxh_len(req->pass, PX_HTTP_MAX_PASS - 1);
+    lp2 = pxh_len(exp_p, PX_HTTP_MAX_PASS - 1);
+    if (lu1 > 0) mm_copy(bu1, PX_HTTP_MAX_USER, req->user, lu1);
+    if (lu2 > 0) mm_copy(bu2, PX_HTTP_MAX_USER, exp_u, lu2);
+    if (lp1 > 0) mm_copy(bp1, PX_HTTP_MAX_PASS, req->pass, lp1);
+    if (lp2 > 0) mm_copy(bp2, PX_HTTP_MAX_PASS, exp_p, lp2);
+    ok = cs_ct_eq(bu1, bu2, PX_HTTP_MAX_USER) &
+         cs_ct_eq(bp1, bp2, PX_HTTP_MAX_PASS) &
+         (lu1 == lu2) & (lp1 == lp2);
+    cs_ct_wipe(bp1, PX_HTTP_MAX_PASS);
+    cs_ct_wipe(bp2, PX_HTTP_MAX_PASS);
+    return ok;
+}
+
+/* Parse an incoming HTTP proxy request header block.
+ * Returns 0=need more, 1=parsed, <0=PX_HTTP_ERR_*. */
+int px_http_parse_req(const unsigned char *buf, long n, px_http_req_t *out) {
+    const char *s = (const char *)buf;
+    long hend, pos, eol, sp1, sp2, i;
+    int seen_cl = 0, seen_te = 0, seen_host = 0;
+    long host_hdr_off = 0, host_hdr_len = 0;
+
+    if (!buf || n < 0 || !out) return PX_HTTP_ERR_BAD_REQ;
+    hend = pxh_find_hdr_end(buf, n);
+    if (hend < 0) {
+        if (n >= PX_HTTP_MAX_HDR) return PX_HTTP_ERR_TOO_LARGE;
+        return 0;
+    }
+
+    pxh_zero(out, (long)sizeof(*out));
+    out->hdr_end = hend;
+
+    /* Reject bare CR or LF inside header block. */
+    for (i = 0; i < hend; i++) {
+        if (s[i] == '\r') {
+            if (i + 1 >= hend || s[i + 1] != '\n') return PX_HTTP_ERR_SMUGGLE;
+            i++;
+        } else if (s[i] == '\n') {
+            return PX_HTTP_ERR_SMUGGLE;
+        } else if (s[i] == 0) {
+            return PX_HTTP_ERR_BAD_REQ;
+        }
+    }
+
+    /* Request line: METHOD SP TARGET SP VERSION CRLF */
+    eol = 0;
+    while (eol + 1 < hend && !(s[eol] == '\r' && s[eol + 1] == '\n')) eol++;
+    sp1 = -1; sp2 = -1;
+    for (i = 0; i < eol; i++) {
+        if (s[i] == ' ') {
+            if (sp1 < 0) sp1 = i;
+            else if (sp2 < 0) sp2 = i;
+            else return PX_HTTP_ERR_BAD_REQ;
+        }
+    }
+    if (sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= eol) return PX_HTTP_ERR_BAD_REQ;
+    for (i = 0; i < sp1; i++) {
+        if (!pxh_is_tchar((unsigned char)s[i])) return PX_HTTP_ERR_BAD_REQ;
+    }
+    out->method_off = 0;
+    out->method_len = sp1;
+    out->target_off = sp1 + 1;
+    out->target_len = sp2 - (sp1 + 1);
+    out->version_off = sp2 + 1;
+    out->version_len = eol - (sp2 + 1);
+
+    if (!(out->version_len == 8 && mm_same(s + out->version_off, "HTTP/1.", 7) &&
+          (s[out->version_off + 7] == '0' || s[out->version_off + 7] == '1'))) {
+        return PX_HTTP_ERR_BAD_REQ;
+    }
+
+    /* Parse headers */
+    pos = eol + 2;
+    while (pos < hend - 2) {
+        long le = pos, col = -1, vs, ve;
+        while (le + 1 < hend && !(s[le] == '\r' && s[le + 1] == '\n')) le++;
+        if (le == pos) break;
+        for (i = pos; i < le; i++) {
+            if (s[i] == ':') { col = i; break; }
+            if (!pxh_is_tchar((unsigned char)s[i])) return PX_HTTP_ERR_BAD_REQ;
+        }
+        if (col <= pos) return PX_HTTP_ERR_BAD_REQ;
+        vs = col + 1;
+        while (vs < le && (s[vs] == ' ' || s[vs] == '\t')) vs++;
+        ve = le;
+        while (ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t')) ve--;
+        if (out->nheaders >= PX_HTTP_MAX_HEADERS) return PX_HTTP_ERR_TOO_LARGE;
+        out->headers[out->nheaders].name_off = pos;
+        out->headers[out->nheaders].name_len = col - pos;
+        out->headers[out->nheaders].val_off = vs;
+        out->headers[out->nheaders].val_len = ve - vs;
+        out->nheaders++;
+
+        if (pxh_eq_ci(s + pos, col - pos, "content-length")) {
+            if (seen_cl) return PX_HTTP_ERR_SMUGGLE;
+            seen_cl = 1;
+        } else if (pxh_eq_ci(s + pos, col - pos, "transfer-encoding")) {
+            seen_te = 1;
+        } else if (pxh_eq_ci(s + pos, col - pos, "host")) {
+            if (seen_host) return PX_HTTP_ERR_SMUGGLE;
+            seen_host = 1;
+            host_hdr_off = vs;
+            host_hdr_len = ve - vs;
+        } else if (pxh_eq_ci(s + pos, col - pos, "proxy-authorization")) {
+            if (pxh_decode_basic(s + vs, ve - vs, out->user, PX_HTTP_MAX_USER, out->pass, PX_HTTP_MAX_PASS) == 0) {
+                out->has_auth = 1;
+            }
+        }
+        pos = le + 2;
+    }
+
+    if (seen_cl && seen_te) return PX_HTTP_ERR_SMUGGLE;
+
+    /* Determine CONNECT vs plain forward target */
+    if (out->method_len == 7 && mm_same(s + out->method_off, "CONNECT", 7)) {
+        out->is_connect = 1;
+        if (pxh_parse_authority(s + out->target_off, out->target_len, out->host, PX_HTTP_MAX_HOST, 0, &out->port) != 0)
+            return PX_HTTP_ERR_BAD_REQ;
+        return 1;
+    }
+
+    out->is_connect = 0;
+    if (out->target_len > 7 && pxh_eq_ci(s + out->target_off, 7, "http://")) {
+        url_t u;
+        const char *ts = s + out->target_off;
+        if (url_parse(ts, out->target_len, &u) != 0 || !u.has_authority || u.host_len <= 0)
+            return PX_HTTP_ERR_BAD_REQ;
+        {
+            const char *hs = ts + u.host_off;
+            long hl = u.host_len;
+            if (hl >= 2 && hs[0] == '[' && hs[hl - 1] == ']') { hs++; hl -= 2; }
+            if (hl <= 0 || hl >= PX_HTTP_MAX_HOST) return PX_HTTP_ERR_BAD_REQ;
+            mm_copy(out->host, PX_HTTP_MAX_HOST, hs, hl);
+            out->host[hl] = 0;
+        }
+        out->port = u.port > 0 ? u.port : 80;
+        if (u.path_len > 0) {
+            out->origin_off = out->target_off + u.path_off;
+            out->origin_len = u.has_query ? (u.query_off + u.query_len - u.path_off) : u.path_len;
+        } else if (u.has_query) {
+            out->origin_off = out->target_off + u.query_off - 1;
+            out->origin_len = u.query_len + 1;
+        } else {
+            out->origin_off = 0;
+            out->origin_len = 0;
+        }
+        return 1;
+    }
+
+    /* Fallback: origin-form with Host header (rare proxy client behavior). */
+    if (seen_host && host_hdr_len > 0 && s[out->target_off] == '/') {
+        if (pxh_parse_authority(s + host_hdr_off, host_hdr_len, out->host, PX_HTTP_MAX_HOST, 80, &out->port) != 0)
+            return PX_HTTP_ERR_BAD_REQ;
+        out->origin_off = out->target_off;
+        out->origin_len = out->target_len;
+        return 1;
+    }
+    return PX_HTTP_ERR_BAD_REQ;
+}
+
+static int pxh_is_hop_by_hop(const char *name, long nlen, const char *raw, const px_http_req_t *req) {
+    int i;
+    if (pxh_eq_ci(name, nlen, "proxy-authorization") ||
+        pxh_eq_ci(name, nlen, "proxy-connection") ||
+        pxh_eq_ci(name, nlen, "connection") ||
+        pxh_eq_ci(name, nlen, "keep-alive") ||
+        pxh_eq_ci(name, nlen, "proxy-authenticate") ||
+        pxh_eq_ci(name, nlen, "te") ||
+        pxh_eq_ci(name, nlen, "trailers") ||
+        pxh_eq_ci(name, nlen, "upgrade")) {
+        return 1;
+    }
+    /* Strip any header name listed in Connection: ... */
+    for (i = 0; i < req->nheaders; i++) {
+        const px_http_hdr_t *h = &req->headers[i];
+        if (pxh_eq_ci(raw + h->name_off, h->name_len, "connection")) {
+            const char *v = raw + h->val_off;
+            long p = 0, vl = h->val_len;
+            while (p < vl) {
+                long e = p;
+                while (e < vl && v[e] != ',') e++;
+                {
+                    long ts = p, te = e;
+                    while (ts < te && (v[ts] == ' ' || v[ts] == '\t')) ts++;
+                    while (te > ts && (v[te - 1] == ' ' || v[te - 1] == '\t')) te--;
+                    if (te > ts && pxh_eq_ci_spans(name, nlen, v + ts, te - ts)) return 1;
+                }
+                p = (e < vl) ? e + 1 : e;
+            }
+        }
+    }
+    return 0;
+}
+
+static int pxh_append(unsigned char *out, long cap, long *pos, const void *src, long n) {
+    if (*pos + n > cap) return -ERANGE;
+    if (n > 0) mm_copy(out + *pos, cap - *pos, src, n);
+    *pos += n;
+    return 0;
+}
+
+/* Rewrite a plain HTTP proxy header block into an origin-form request for the upstream. */
+long px_http_rewrite_plain(const unsigned char *raw, const px_http_req_t *req, unsigned char *out, long cap) {
+    const char *s = (const char *)raw;
+    long pos = 0;
+    int i, has_host = 0;
+    if (!raw || !req || !out || cap <= 0 || req->is_connect) return -EINVAL;
+
+    if (pxh_append(out, cap, &pos, s + req->method_off, req->method_len) != 0) return -ERANGE;
+    if (pxh_append(out, cap, &pos, " ", 1) != 0) return -ERANGE;
+    if (req->origin_len > 0 && s[req->origin_off] == '/') {
+        if (pxh_append(out, cap, &pos, s + req->origin_off, req->origin_len) != 0) return -ERANGE;
+    } else if (req->origin_len > 0 && s[req->origin_off] == '?') {
+        if (pxh_append(out, cap, &pos, "/", 1) != 0) return -ERANGE;
+        if (pxh_append(out, cap, &pos, s + req->origin_off, req->origin_len) != 0) return -ERANGE;
+    } else {
+        if (pxh_append(out, cap, &pos, "/", 1) != 0) return -ERANGE;
+    }
+    if (pxh_append(out, cap, &pos, " ", 1) != 0) return -ERANGE;
+    if (pxh_append(out, cap, &pos, s + req->version_off, req->version_len) != 0) return -ERANGE;
+    if (pxh_append(out, cap, &pos, "\r\n", 2) != 0) return -ERANGE;
+
+    for (i = 0; i < req->nheaders; i++) {
+        const px_http_hdr_t *h = &req->headers[i];
+        if (pxh_is_hop_by_hop(s + h->name_off, h->name_len, s, req)) continue;
+        if (pxh_eq_ci(s + h->name_off, h->name_len, "host")) has_host = 1;
+        if (pxh_append(out, cap, &pos, s + h->name_off, h->name_len) != 0) return -ERANGE;
+        if (pxh_append(out, cap, &pos, ": ", 2) != 0) return -ERANGE;
+        if (pxh_append(out, cap, &pos, s + h->val_off, h->val_len) != 0) return -ERANGE;
+        if (pxh_append(out, cap, &pos, "\r\n", 2) != 0) return -ERANGE;
+    }
+    if (!has_host) {
+        char hline[320];
+        int hl = (req->port == 80)
+            ? tx_fmt(hline, (unsigned long)sizeof hline, "Host: %s\r\n", req->host)
+            : tx_fmt(hline, (unsigned long)sizeof hline, "Host: %s:%d\r\n", req->host, req->port);
+        if (hl <= 0 || hl >= (int)sizeof hline) return -ERANGE;
+        if (pxh_append(out, cap, &pos, hline, (long)hl) != 0) return -ERANGE;
+    }
+    if (pxh_append(out, cap, &pos, "Connection: close\r\n\r\n", 21) != 0) return -ERANGE;
+    return pos;
+}
+
+long px_http_build_connect_ok(char *out, long cap) {
+    static const char ok[] = "HTTP/1.1 200 Connection Established\r\n\r\n";
+    long n = (long)(sizeof(ok) - 1);
+    if (!out || cap < n) return -ERANGE;
+    mm_copy(out, cap, ok, n);
+    return n;
+}
+
+long px_http_build_err(char *out, long cap, int status, int proxy_auth_challenge) {
+    const char *reason = "Bad Request";
+    int n;
+    if (!out || cap <= 0) return -ERANGE;
+    if (status == 407) reason = "Proxy Authentication Required";
+    else if (status == 431) reason = "Request Header Fields Too Large";
+    else if (status == 502) reason = "Bad Gateway";
+    else if (status == 503) reason = "Service Unavailable";
+    if (proxy_auth_challenge) {
+        n = tx_fmt(out, (unsigned long)cap,
+                   "HTTP/1.1 %d %s\r\n"
+                   "Proxy-Authenticate: Basic realm=\"px\"\r\n"
+                   "Content-Length: 0\r\n"
+                   "Connection: close\r\n\r\n", status, reason);
+    } else {
+        n = tx_fmt(out, (unsigned long)cap,
+                   "HTTP/1.1 %d %s\r\n"
+                   "Content-Length: 0\r\n"
+                   "Connection: close\r\n\r\n", status, reason);
+    }
+    return (n > 0 && (long)n < cap) ? (long)n : -ERANGE;
+}
+
+/* ---- Client side (HTTP CONNECT connector) ---- */
+
+static int pxh_has_colon(const char *s) {
+    long i;
+    for (i = 0; s[i]; i++) if (s[i] == ':') return 1;
+    return 0;
+}
+
+long px_http_build_connect_req(char *out, long cap, const char *host, int port,
+                               const char *user, const char *pass) {
+    char target[300];
+    int tlen, n;
+    if (!out || cap <= 0 || !host || !host[0] || port < 1 || port > 65535) return -EINVAL;
+    if (pxh_has_colon(host)) {
+        tlen = tx_fmt(target, (unsigned long)sizeof target, "[%s]:%d", host, port);
+    } else {
+        tlen = tx_fmt(target, (unsigned long)sizeof target, "%s:%d", host, port);
+    }
+    if (tlen <= 0 || tlen >= (int)sizeof target) return -ERANGE;
+
+    if (user && user[0]) {
+        char cred[300], b64[420];
+        int clen = tx_fmt(cred, (unsigned long)sizeof cred, "%s:%s", user, pass ? pass : "");
+        int blen;
+        if (clen <= 0 || clen >= (int)sizeof cred) return -ERANGE;
+        blen = cs_b64_encode(cred, (long)clen, b64, (long)sizeof b64);
+        cs_ct_wipe(cred, (long)sizeof cred);
+        if (blen < 0) return -ERANGE;
+        n = tx_fmt(out, (unsigned long)cap,
+                   "CONNECT %s HTTP/1.1\r\n"
+                   "Host: %s\r\n"
+                   "Proxy-Authorization: Basic %s\r\n\r\n",
+                   target, target, b64);
+        cs_ct_wipe(b64, (long)sizeof b64);
+    } else {
+        n = tx_fmt(out, (unsigned long)cap,
+                   "CONNECT %s HTTP/1.1\r\n"
+                   "Host: %s\r\n\r\n",
+                   target, target);
+    }
+    return (n > 0 && (long)n < cap) ? (long)n : -ERANGE;
+}
+
+/* Parse upstream HTTP CONNECT response. Returns 0=need more, 1=parsed, <0=bad. */
+int px_http_parse_connect_resp(const unsigned char *buf, long n, int *status_out, long *hdr_end_out) {
+    const char *s = (const char *)buf;
+    long hend;
+    int st;
+    if (!buf || n < 0 || !status_out || !hdr_end_out) return -EINVAL;
+    hend = pxh_find_hdr_end(buf, n);
+    if (hend < 0) {
+        if (n >= PX_HTTP_MAX_HDR) return PX_HTTP_ERR_TOO_LARGE;
+        return 0;
+    }
+    if (hend < 12 || !mm_same(s, "HTTP/1.", 7) || s[8] != ' ') return PX_HTTP_ERR_BAD_REQ;
+    if (s[9] < '0' || s[9] > '9' || s[10] < '0' || s[10] > '9' || s[11] < '0' || s[11] > '9')
+        return PX_HTTP_ERR_BAD_REQ;
+    st = (s[9] - '0') * 100 + (s[10] - '0') * 10 + (s[11] - '0');
+    *status_out = st;
+    *hdr_end_out = hend;
+    return 1;
+}

@@ -1,0 +1,245 @@
+/* px -- lightweight proxy and port-forwarding tool written in pure cx.
+ *
+ * Usage:
+ *   px -L <listen-url> [-L ...] [-F <forward-url> ...] [-C <config.toml>]
+ *      [-D] [--log-format text|json] [--max-conns N] [--port-file PATH] [-V] [-h]
+ *
+ * Safety & compatibility guarantees:
+ *   - Omitted bind host in -L defaults strictly to 127.0.0.1 (never 0.0.0.0).
+ *   - Credentials are redacted from all logs.
+ *   - Pure RFC 1928/1929 (SOCKS5) and RFC 9110/9112 (HTTP proxy) over TCP/UDP.
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.sig
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static px_srv_t *g_srv;
+
+static void on_term_sig(int sig) {
+    (void)sig;
+    if (g_srv) px_srv_stop(g_srv);
+}
+
+static void stderr_sink(const char *data, long len, void *ctx) {
+    (void)ctx;
+    if (data && len > 0) sy_write_all(2, data, len);
+}
+
+static int eqs(const char *a, const char *b) {
+    long la = tx_len(a, 256), lb = tx_len(b, 256);
+    return la == lb && tx_same(a, la, b, lb);
+}
+
+static void print_usage(int fd) {
+    static const char usage[] =
+        "px 0.1.0 (P1) - proxy and port-forwarding utility\n"
+        "\n"
+        "Usage:\n"
+        "  px [-L <url>]... [-F <url>]... [-C <config.toml>] [options]\n"
+        "\n"
+        "Options:\n"
+        "  -L <url>                Listener service URL (repeatable). Default host: 127.0.0.1\n"
+        "                          Examples: :8080, socks5://user:pass@127.0.0.1:1080,\n"
+        "                                    http://127.0.0.1:8118, tcp://:9000/127.0.0.1:80,\n"
+        "                                    udp://:5353/127.0.0.1:53\n"
+        "  -F <url>                Upstream proxy hop URL (repeatable, chained in order).\n"
+        "                          Examples: socks5://127.0.0.1:1080, http://u:p@127.0.0.1:8080\n"
+        "  -C <file>               Load TOML configuration file\n"
+        "  -D                      Enable debug logging\n"
+        "  --log-format text|json  Log output format (default: text)\n"
+        "  --max-conns <N>         Maximum concurrent connections (default: 24)\n"
+        "  --port-file <path>      Write bound service ports (one per line) once listening\n"
+        "  -V, --version           Print version and exit\n"
+        "  -h, --help              Print this help and exit\n";
+    sy_write_all(fd, usage, (long)(sizeof(usage) - 1));
+}
+
+static int parse_int_arg(const char *s, long *out) {
+    long v = 0, i = 0;
+    if (!s || !s[0]) return -EINVAL;
+    while (s[i]) {
+        if (s[i] < '0' || s[i] > '9') return -EINVAL;
+        if (v > 1000000L) return -ERANGE;
+        v = v * 10 + (long)(s[i] - '0');
+        i++;
+    }
+    *out = v;
+    return 0;
+}
+
+static int write_port_file(const char *path, const px_srv_t *srv) {
+    char buf[512];
+    long pos = 0;
+    int i;
+    for (i = 0; i < srv->nsvcs; i++) {
+        int n = tx_fmt(buf + pos, (unsigned long)(sizeof(buf) - (unsigned long)pos),
+                       "%d\n", px_srv_bound_port(srv, i));
+        if (n <= 0 || pos + n >= (long)sizeof(buf)) return -ERANGE;
+        pos += n;
+    }
+    return sy_write_file(path, buf, (int64_t)pos, 0600);
+}
+
+static px_cfg_t g_cfg;
+static px_chain_t g_cli_chain;
+static px_url_t g_tmp_url;
+
+int main(int argc, char **argv) {
+    px_cfg_t *cfg = &g_cfg;
+    const char *cli_l[PX_CFG_MAX_SERVICES];
+    int n_cli_l = 0;
+    const char *cli_f[PX_CHAIN_MAX_HOPS];
+    int n_cli_f = 0;
+    const char *cfg_path = 0;
+    const char *port_file = 0;
+    int opt_debug = 0, opt_fmt = -1, opt_maxc = -1;
+    int i, rc;
+    log_logger_t logger;
+    px_srv_t *srv;
+
+    px_cfg_init(cfg);
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (eqs(a, "-h") || eqs(a, "--help")) {
+            print_usage(1);
+            return 0;
+        } else if (eqs(a, "-V") || eqs(a, "--version")) {
+            static const char ver[] = "px 0.1.0 (P1)\n";
+            sy_write_all(1, ver, (long)(sizeof(ver) - 1));
+            return 0;
+        } else if (eqs(a, "-D")) {
+            opt_debug = 1;
+        } else if (eqs(a, "-L")) {
+            if (i + 1 >= argc) { sy_eprintf("px: -L requires a URL argument\n"); return 2; }
+            if (n_cli_l >= PX_CFG_MAX_SERVICES) { sy_eprintf("px: too many -L listeners (max %d)\n", PX_CFG_MAX_SERVICES); return 2; }
+            cli_l[n_cli_l++] = argv[++i];
+        } else if (eqs(a, "-F")) {
+            if (i + 1 >= argc) { sy_eprintf("px: -F requires a URL argument\n"); return 2; }
+            if (n_cli_f >= PX_CHAIN_MAX_HOPS) { sy_eprintf("px: too many -F hops (max %d)\n", PX_CHAIN_MAX_HOPS); return 2; }
+            cli_f[n_cli_f++] = argv[++i];
+        } else if (eqs(a, "-C")) {
+            if (i + 1 >= argc) { sy_eprintf("px: -C requires a config file path\n"); return 2; }
+            cfg_path = argv[++i];
+        } else if (eqs(a, "--log-format")) {
+            const char *v;
+            if (i + 1 >= argc) { sy_eprintf("px: --log-format requires text|json\n"); return 2; }
+            v = argv[++i];
+            if (eqs(v, "text")) opt_fmt = LOG_FMT_TEXT;
+            else if (eqs(v, "json")) opt_fmt = LOG_FMT_JSON;
+            else { sy_eprintf("px: invalid --log-format: %s\n", v); return 2; }
+        } else if (eqs(a, "--max-conns")) {
+            long v = 0;
+            if (i + 1 >= argc || parse_int_arg(argv[++i], &v) != 0 || v < 1 || v > 4096) {
+                sy_eprintf("px: invalid --max-conns value\n");
+                return 2;
+            }
+            opt_maxc = (int)v;
+        } else if (eqs(a, "--port-file")) {
+            if (i + 1 >= argc) { sy_eprintf("px: --port-file requires a path\n"); return 2; }
+            port_file = argv[++i];
+        } else {
+            sy_eprintf("px: unknown argument: %s\n", a);
+            print_usage(2);
+            return 2;
+        }
+    }
+
+    if (cfg_path) {
+        unsigned char *fbuf = 0;
+        int64_t flen = 0;
+        rc = sy_read_file(cfg_path, &fbuf, &flen, 1024 * 1024);
+        if (rc != 0) {
+            sy_eprintf("px: failed to read config '%s' (err=%d)\n", cfg_path, rc);
+            return 1;
+        }
+        rc = px_cfg_load_toml((const char *)fbuf, (long)flen, cfg);
+        mm_free(fbuf);
+        if (rc != 0) {
+            sy_eprintf("px: invalid TOML config '%s' (err=%d)\n", cfg_path, rc);
+            return 2;
+        }
+    }
+
+    if (n_cli_l > 0) {
+        px_chain_init(&g_cli_chain);
+        for (i = 0; i < n_cli_f; i++) {
+            rc = px_url_parse(cli_f[i], 1, &g_tmp_url);
+            if (rc != 0) {
+                sy_eprintf("px: invalid -F URL #%d (err=%d)\n", i + 1, rc);
+                return 2;
+            }
+            rc = px_chain_add(&g_cli_chain, &g_tmp_url);
+            if (rc != 0) {
+                sy_eprintf("px: unsupported -F hop #%d (err=%d)\n", i + 1, rc);
+                return 2;
+            }
+        }
+        for (i = 0; i < n_cli_l; i++) {
+            char nm[32];
+            rc = px_url_parse(cli_l[i], 0, &g_tmp_url);
+            if (rc != 0) {
+                sy_eprintf("px: invalid -L URL #%d (err=%d)\n", i + 1, rc);
+                return 2;
+            }
+            tx_fmt(nm, (unsigned long)sizeof nm, "cli-%d", i + 1);
+            rc = px_cfg_add_service(cfg, nm, &g_tmp_url, &g_cli_chain);
+            if (rc != 0) {
+                sy_eprintf("px: unsupported -L service #%d (err=%d)\n", i + 1, rc);
+                return 2;
+            }
+        }
+    }
+
+    if (opt_debug) cfg->log_level = LOG_DEBUG;
+    if (opt_fmt >= 0) cfg->log_fmt = opt_fmt;
+    if (opt_maxc > 0) cfg->max_conns = opt_maxc;
+
+    if (cfg->nservices == 0) {
+        sy_eprintf("px: at least one -L listener or -C config with services is required\n");
+        print_usage(2);
+        return 2;
+    }
+
+    log_init_sink(&logger, cfg->log_level, cfg->log_fmt, stderr_sink, 0);
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGINT, on_term_sig);
+    sy_sig_handle(SIGTERM, on_term_sig);
+
+    srv = px_srv_new(cfg, &logger);
+    if (!srv) {
+        sy_eprintf("px: out of memory\n");
+        return 1;
+    }
+    g_srv = srv;
+
+    rc = px_srv_start(srv);
+    if (rc != 0) {
+        sy_eprintf("px: failed to start listeners (err=%d)\n", rc);
+        px_srv_free(srv);
+        g_srv = 0;
+        return 1;
+    }
+
+    if (port_file) {
+        rc = write_port_file(port_file, srv);
+        if (rc != 0) {
+            sy_eprintf("px: failed to write port file '%s' (err=%d)\n", port_file, rc);
+            px_srv_free(srv);
+            g_srv = 0;
+            return 1;
+        }
+    }
+
+    rc = px_srv_run(srv);
+    g_srv = 0;
+    px_srv_free(srv);
+    return rc < 0 ? 1 : 0;
+}

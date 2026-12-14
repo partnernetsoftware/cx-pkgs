@@ -1,0 +1,802 @@
+/* Offline loopback E2E and negative test suite for px P1.
+ *
+ * Covers:
+ *   1. SOCKS5 CONNECT (no-auth + RFC 1929 auth + wrong-pass refusal)
+ *   2. SOCKS5 UDP ASSOCIATE (datagram round-trip, FRAG!=0 drop, TCP ctrl close cleanup)
+ *   3. HTTP CONNECT tunnel (no-auth + Basic auth + 407 challenge + 431 oversized + 400 smuggle)
+ *   4. Plain HTTP proxy (absolute-form -> origin-form rewrite + hop-by-hop header strip)
+ *   5. Auto multiplexer (SOCKS5 and HTTP served on the same listener port)
+ *   6. Local TCP port forwarding (multi-target round-robin)
+ *   7. Local UDP port forwarding (NAT round-trip + idle TTL eviction)
+ *   8. Multi-hop chain (auto -> -F socks5(auth) -> -F http(auth) -> TCP echo)
+ *   9. Remote DNS preservation (hostname sent as SOCKS5 ATYP=DOMAIN to upstream, no local leak)
+ *  10. Backpressure & half-close (128 KiB stream across 32 KiB buffers + SHA-256 integrity)
+ *  11. Slowloris handshake timeout and --max-conns enforcement without dropping active conns
+ *  12. Credential redaction in server logs
+ *
+ * Note: all peers are local loopback mocks; no external network access is performed.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use crypto.sha256
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.httpproxy
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static px_srv_t *g_child_srv;
+
+static void child_stop(int sig) {
+    (void)sig;
+    if (g_child_srv) px_srv_stop(g_child_srv);
+}
+
+static int send_all(int fd, const void *buf, long n, long ms) {
+    long off = 0;
+    long end = sy_now_ms() + ms;
+    while (off < n) {
+        long rem = end - sy_now_ms();
+        long w;
+        if (rem <= 0) return -ETIMEDOUT;
+        w = sy_tcp_send_until(fd, (const unsigned char *)buf + off, n - off, sy_deadline_in(rem));
+        if (w <= 0) return w < 0 ? (int)w : -EPIPE;
+        off += w;
+    }
+    return 0;
+}
+
+static long recv_exact(int fd, unsigned char *buf, long n, long ms) {
+    long got = 0;
+    long end = sy_now_ms() + ms;
+    while (got < n) {
+        long rem = end - sy_now_ms();
+        long r;
+        if (rem <= 0) return -ETIMEDOUT;
+        r = sy_tcp_recv_until(fd, buf + got, n - got, sy_deadline_in(rem));
+        if (r < 0) return r;
+        if (r == 0) return got;
+        got += r;
+    }
+    return got;
+}
+
+static long recv_until_eof(int fd, unsigned char *buf, long cap, long ms) {
+    long got = 0;
+    long end = sy_now_ms() + ms;
+    while (got < cap) {
+        long rem = end - sy_now_ms();
+        long r;
+        if (rem <= 0) return got > 0 ? got : -ETIMEDOUT;
+        r = sy_tcp_recv_until(fd, buf + got, cap - got, sy_deadline_in(rem));
+        if (r < 0) return r;
+        if (r == 0) break;
+        got += r;
+    }
+    return got;
+}
+
+static int read_line_fd(int fd, char *dst, long cap, long ms) {
+    long pos = 0;
+    long end = sy_now_ms() + ms;
+    while (pos + 1 < cap) {
+        char c = 0;
+        long rem = end - sy_now_ms();
+        if (rem <= 0) return -ETIMEDOUT;
+        if (sy_readable(fd, rem) <= 0) return -ETIMEDOUT;
+        if (sy_read(fd, &c, 1) != 1) return -EIO;
+        if (c == '\n') break;
+        dst[pos++] = c;
+    }
+    dst[pos] = 0;
+    return (int)pos;
+}
+
+static int parse_ports_line(const char *s, int *ports, int maxp) {
+    int n = 0;
+    long i = 0;
+    while (s[i] && n < maxp) {
+        long v = 0;
+        while (s[i] == ' ') i++;
+        if (!s[i]) break;
+        while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+        ports[n++] = (int)v;
+    }
+    return n;
+}
+
+/* ---- Child 1: TCP echo (2 tagged ports + 1 raw echo + 1 HTTP origin mirror) + UDP echo ---- */
+
+typedef struct {
+    int mode; /* 1=tag E1, 2=tag E2, 3=raw echo, 4=http mirror */
+    int fd;
+} mock_conn_t;
+
+static int run_mock_backends(void *ud) {
+    int l_e1, l_e2, l_raw, l_http, u_fd;
+    int p_e1, p_e2, p_raw, p_http, p_udp;
+    sy_addr_t uba, ula;
+    px_ev_t ev;
+    px_ev_ready_t rd[32];
+    unsigned char buf[16384];
+    char line[128];
+    int ln;
+    (void)ud;
+
+    sy_sig_ignore(SIGPIPE);
+    l_e1 = sy_tcp_listen(0, 16);
+    l_e2 = sy_tcp_listen(0, 16);
+    l_raw = sy_tcp_listen(0, 16);
+    l_http = sy_tcp_listen(0, 16);
+    sy_addr_loopback(&uba, SY_AF_INET4, 0);
+    u_fd = sy_udp_bind(&uba);
+    if (l_e1 < 0 || l_e2 < 0 || l_raw < 0 || l_http < 0 || u_fd < 0) return 1;
+
+    px_set_nonblock(l_e1);
+    px_set_nonblock(l_e2);
+    px_set_nonblock(l_raw);
+    px_set_nonblock(l_http);
+    p_e1 = sy_tcp_port(l_e1);
+    p_e2 = sy_tcp_port(l_e2);
+    p_raw = sy_tcp_port(l_raw);
+    p_http = sy_tcp_port(l_http);
+    sy_sock_local(u_fd, &ula);
+    p_udp = ula.port;
+
+    ln = tx_fmt(line, (unsigned long)sizeof line, "%d %d %d %d %d\n", p_e1, p_e2, p_raw, p_http, p_udp);
+    sy_write_all(1, line, ln);
+
+    px_ev_init(&ev);
+    px_ev_add(&ev, l_e1, PX_EV_READ, 1, 0);
+    px_ev_add(&ev, l_e2, PX_EV_READ, 2, 0);
+    px_ev_add(&ev, l_raw, PX_EV_READ, 3, 0);
+    px_ev_add(&ev, l_http, PX_EV_READ, 4, 0);
+    px_ev_add(&ev, u_fd, PX_EV_READ, 5, 0);
+
+    for (;;) {
+        int n = px_ev_wait(&ev, 200, rd, 32);
+        int i;
+        if (n <= 0) continue;
+        for (i = 0; i < n; i++) {
+            int tag = rd[i].tag;
+            if (tag >= 1 && tag <= 4) {
+                sy_addr_t peer;
+                int cfd = px_tcp_accept_nb(rd[i].fd, &peer);
+                if (cfd < 0) continue;
+                /* Handle each test connection synchronously to completion for simplicity */
+                if (tag == 1 || tag == 2) {
+                    long r = sy_tcp_recv_until(cfd, buf, 4096, sy_deadline_in(2000));
+                    if (r > 0) {
+                        const char *pfx = (tag == 1) ? "E1:" : "E2:";
+                        send_all(cfd, pfx, 3, 2000);
+                        send_all(cfd, buf, r, 2000);
+                    }
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                    sy_close(cfd);
+                } else if (tag == 3) {
+                    /* Full stream echo until client half-closes (EOF), then flush & SHUT_WR */
+                    for (;;) {
+                        long r = sy_tcp_recv_until(cfd, buf, (long)sizeof buf, sy_deadline_in(5000));
+                        if (r <= 0) break;
+                        if (send_all(cfd, buf, r, 5000) < 0) break;
+                    }
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                    sy_close(cfd);
+                } else if (tag == 4) {
+                    /* HTTP origin mirror: read until \r\n\r\n, echo raw request as 200 body */
+                    long got = 0;
+                    long end = sy_now_ms() + 3000;
+                    while (got < (long)sizeof(buf) - 1) {
+                        long rem = end - sy_now_ms();
+                        long r;
+                        if (rem <= 0) break;
+                        r = sy_tcp_recv_until(cfd, buf + got, (long)sizeof(buf) - 1 - got, sy_deadline_in(rem));
+                        if (r <= 0) break;
+                        got += r;
+                        if (got >= 4 && tx_find((const char *)buf, got, "\r\n\r\n", 4) >= 0) break;
+                    }
+                    {
+                        char hdr[128];
+                        int hn = tx_fmt(hdr, (unsigned long)sizeof hdr,
+                                        "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\nConnection: close\r\n\r\n", got);
+                        send_all(cfd, hdr, hn, 2000);
+                        if (got > 0) send_all(cfd, buf, got, 2000);
+                    }
+                    sy_shutdown(cfd, SY_SHUT_WR);
+                    sy_close(cfd);
+                }
+            } else if (tag == 5) {
+                sy_addr_t from;
+                long r = px_udp_recv_nb(u_fd, buf + 2, 4096, &from);
+                if (r > 0) {
+                    buf[0] = 'U'; buf[1] = ':';
+                    sy_udp_send_to(u_fd, buf, r + 2, &from);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+/* ---- Child 2: Independent SOCKS5 domain-probe mock (verifies remote DNS ATYP=DOMAIN) ---- */
+
+static int run_domain_probe_s5(void *ud) {
+    int lfd, port;
+    char line[32];
+    int ln;
+    (void)ud;
+
+    sy_sig_ignore(SIGPIPE);
+    lfd = sy_tcp_listen(0, 8);
+    if (lfd < 0) return 1;
+    port = sy_tcp_port(lfd);
+    ln = tx_fmt(line, (unsigned long)sizeof line, "%d\n", port);
+    sy_write_all(1, line, ln);
+
+    for (;;) {
+        int cfd = sy_tcp_accept(lfd, 5000);
+        unsigned char rx[512], rep[32];
+        int hn = 0, hu = 0, cmd = 0;
+        long cons = 0, r;
+        px_s5_addr_t dst;
+        if (cfd < 0) continue;
+        px_set_nonblock(cfd);
+        r = recv_exact(cfd, rx, 3, 2000);
+        if (r < 3 || px_s5_parse_greeting(rx, r, &hn, &hu, &cons) != 1) { sy_close(cfd); continue; }
+        px_s5_build_method_reply(rep, PX_S5_AUTH_NONE);
+        send_all(cfd, rep, 2, 2000);
+
+        r = sy_tcp_recv_until(cfd, rx, (long)sizeof rx, sy_deadline_in(2000));
+        if (r > 0 && px_s5_parse_req(rx, r, &cmd, &dst, &cons) == 1) {
+            long rn = px_s5_build_reply(rep, (long)sizeof rep, PX_S5_REP_OK, 0);
+            char msg[320];
+            int mn;
+            send_all(cfd, rep, rn, 2000);
+            mn = tx_fmt(msg, (unsigned long)sizeof msg, "ATYP=%d HOST=%s PORT=%d", dst.atyp, dst.host, dst.port);
+            send_all(cfd, msg, mn, 2000);
+        }
+        sy_shutdown(cfd, SY_SHUT_WR);
+        sy_close(cfd);
+    }
+    return 0;
+}
+
+/* ---- Child helper: run a px_srv_t from a px_cfg_t and print bound ports on stdout ---- */
+
+static void log_to_stderr(const char *data, long len, void *ctx) {
+    (void)ctx;
+    if (data && len > 0) sy_write_all(2, data, len);
+}
+
+static int run_px_child(void *ud) {
+    const px_cfg_t *cfg = (const px_cfg_t *)ud;
+    log_logger_t lg;
+    px_srv_t *srv;
+    char line[256];
+    long pos = 0;
+    int i, rc;
+
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    sy_sig_handle(SIGINT, child_stop);
+    log_init_sink(&lg, cfg->log_level, cfg->log_fmt, log_to_stderr, 0);
+    srv = px_srv_new(cfg, &lg);
+    if (!srv) return 1;
+    g_child_srv = srv;
+    rc = px_srv_start(srv);
+    if (rc != 0) { px_srv_free(srv); return 2; }
+    for (i = 0; i < srv->nsvcs; i++) {
+        pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - (unsigned long)pos),
+                      i == 0 ? "%d" : " %d", px_srv_bound_port(srv, i));
+    }
+    line[pos++] = '\n';
+    sy_write_all(1, line, pos);
+    px_srv_run(srv);
+    px_srv_free(srv);
+    return 0;
+}
+
+static px_cfg_t g_cfg_up;
+static px_cfg_t g_cfg_main;
+static px_cfg_t g_cfg_neg;
+static px_cfg_t g_cfg_dns;
+
+static int dial_and_check_s5(int proxy_port, const char *user, const char *pass,
+                             const char *dst_host, int dst_port, unsigned char *rep_out) {
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 2000, 1, 1);
+    unsigned char tx[300], rx[300];
+    long n, cons = 0;
+    unsigned char method = 0, st = 0, rep = 0;
+    px_s5_addr_t bnd;
+    if (fd < 0) return fd;
+
+    n = px_s5_build_greeting(tx, (long)sizeof tx, user != 0);
+    if (send_all(fd, tx, n, 2000) < 0) { sy_close(fd); return -EIO; }
+    if (recv_exact(fd, rx, 2, 2000) != 2 || px_s5_parse_method_reply(rx, 2, &method, &cons) != 1) {
+        sy_close(fd); return -EBADMSG;
+    }
+    if (method == PX_S5_AUTH_USERPASS) {
+        n = px_s5_build_auth_req(tx, (long)sizeof tx, user ? user : "", pass ? pass : "");
+        if (send_all(fd, tx, n, 2000) < 0) { sy_close(fd); return -EIO; }
+        if (recv_exact(fd, rx, 2, 2000) != 2 || px_s5_parse_auth_reply(rx, 2, &st, &cons) != 1) {
+            sy_close(fd); return -EBADMSG;
+        }
+        if (st != 0) {
+            if (rep_out) *rep_out = 0xEE;
+            sy_close(fd);
+            return -EACCES;
+        }
+    } else if (method != PX_S5_AUTH_NONE) {
+        sy_close(fd); return -EACCES;
+    }
+
+    n = px_s5_build_connect_req(tx, (long)sizeof tx, dst_host, dst_port);
+    if (send_all(fd, tx, n, 2000) < 0) { sy_close(fd); return -EIO; }
+    {
+        long rlen = 4;
+        if (recv_exact(fd, rx, 4, 2000) != 4) { sy_close(fd); return -EIO; }
+        if (rx[3] == PX_S5_ATYP_V4) {
+            if (recv_exact(fd, rx + 4, 6, 2000) != 6) { sy_close(fd); return -EIO; }
+            rlen += 6;
+        } else if (rx[3] == PX_S5_ATYP_V6) {
+            if (recv_exact(fd, rx + 4, 18, 2000) != 18) { sy_close(fd); return -EIO; }
+            rlen += 18;
+        } else if (rx[3] == PX_S5_ATYP_DOMAIN) {
+            int dlen;
+            if (recv_exact(fd, rx + 4, 1, 2000) != 1) { sy_close(fd); return -EIO; }
+            dlen = rx[4];
+            if (recv_exact(fd, rx + 5, (long)dlen + 2, 2000) != (long)dlen + 2) { sy_close(fd); return -EIO; }
+            rlen += 1 + (long)dlen + 2;
+        } else {
+            sy_close(fd); return -EAFNOSUPPORT;
+        }
+        if (px_s5_parse_reply(rx, rlen, &rep, &bnd, &cons) != 1) { sy_close(fd); return -EBADMSG; }
+    }
+    if (rep_out) *rep_out = rep;
+    if (rep != PX_S5_REP_OK) { sy_close(fd); return -EIO; }
+    return fd;
+}
+
+static void stop_child(int pid, int fds[2]) {
+    if (pid > 0) {
+        sy_kill(pid);
+        sy_wait(pid, 0);
+    }
+    if (fds[0] >= 0) sy_close(fds[0]);
+    if (fds[1] >= 0) sy_close(fds[1]);
+}
+
+int main(void) {
+    int p_mock = -1, p_probe = -1, p_up = -1, p_main = -1, p_neg = -1, p_dns = -1;
+    int f_mock[2] = {-1,-1}, f_probe[2] = {-1,-1}, f_up[2] = {-1,-1};
+    int f_main[2] = {-1,-1}, f_neg[2] = {-1,-1}, f_dns[2] = {-1,-1};
+    int mock_ports[5], up_ports[2], main_ports[6], neg_ports[1], dns_ports[1], probe_ports[1];
+    int p_e1, p_e2, p_raw, p_http, p_udp;
+    char line[256];
+    px_url_t u;
+    px_chain_t ch;
+    tk_begin("px-p1.");
+
+    sy_sig_ignore(SIGPIPE);
+
+    /* 1. Start mock backends + domain probe */
+    p_mock = sy_fork_session(run_mock_backends, 0, f_mock);
+    tk_ok(p_mock > 0 && read_line_fd(f_mock[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, mock_ports, 5) == 5, "start-mock-backends");
+    p_e1 = mock_ports[0]; p_e2 = mock_ports[1]; p_raw = mock_ports[2];
+    p_http = mock_ports[3]; p_udp = mock_ports[4];
+
+    p_probe = sy_fork_session(run_domain_probe_s5, 0, f_probe);
+    tk_ok(p_probe > 0 && read_line_fd(f_probe[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, probe_ports, 1) == 1, "start-domain-probe");
+
+    /* 2. Start upstream px (for 2-hop chain: hop0=socks5(auth), hop1=http(auth)) */
+    px_cfg_init(&g_cfg_up);
+    px_url_parse("socks5://u2:p2@127.0.0.1:0", 0, &u);
+    px_cfg_add_service(&g_cfg_up, "up-s5", &u, 0);
+    px_url_parse("http://u3:p3@127.0.0.1:0", 0, &u);
+    px_cfg_add_service(&g_cfg_up, "up-http", &u, 0);
+    p_up = sy_fork_session(run_px_child, &g_cfg_up, f_up);
+    tk_ok(p_up > 0 && read_line_fd(f_up[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, up_ports, 2) == 2, "start-upstream-px");
+
+    /* 3. Start main px with 6 services */
+    px_cfg_init(&g_cfg_main);
+    g_cfg_main.log_level = LOG_INFO;
+    px_url_parse("auto://127.0.0.1:0", 0, &u);
+    px_cfg_add_service(&g_cfg_main, "auto", &u, 0);
+    px_url_parse("socks5://alice:s3cr3t@127.0.0.1:0", 0, &u);
+    px_cfg_add_service(&g_cfg_main, "s5-auth", &u, 0);
+    px_url_parse("http://bob:pw42@127.0.0.1:0", 0, &u);
+    px_cfg_add_service(&g_cfg_main, "http-auth", &u, 0);
+    {
+        char fspec[128];
+        tx_fmt(fspec, (unsigned long)sizeof fspec, "tcp://127.0.0.1:0/127.0.0.1:%d,127.0.0.1:%d", p_e1, p_e2);
+        px_url_parse(fspec, 0, &u);
+        px_cfg_add_service(&g_cfg_main, "tcp-fwd", &u, 0);
+        tx_fmt(fspec, (unsigned long)sizeof fspec, "udp://127.0.0.1:0/127.0.0.1:%d?ttl=400ms", p_udp);
+        px_url_parse(fspec, 0, &u);
+        px_cfg_add_service(&g_cfg_main, "udp-fwd", &u, 0);
+    }
+    /* 2-hop chain service: auto -> socks5(u2:p2) -> http(u3:p3) -> target */
+    px_chain_init(&ch);
+    {
+        char hspec[128];
+        tx_fmt(hspec, (unsigned long)sizeof hspec, "socks5://u2:p2@127.0.0.1:%d", up_ports[0]);
+        px_url_parse(hspec, 1, &u);
+        px_chain_add(&ch, &u);
+        tx_fmt(hspec, (unsigned long)sizeof hspec, "http://u3:p3@127.0.0.1:%d", up_ports[1]);
+        px_url_parse(hspec, 1, &u);
+        px_chain_add(&ch, &u);
+    }
+    px_url_parse("auto://127.0.0.1:0", 0, &u);
+    px_cfg_add_service(&g_cfg_main, "chained", &u, &ch);
+
+    p_main = sy_fork_session(run_px_child, &g_cfg_main, f_main);
+    tk_ok(p_main > 0 && read_line_fd(f_main[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, main_ports, 6) == 6, "start-main-px");
+
+    /* Verify stderr logs redact credentials */
+    {
+        char lbuf[2048];
+        long ln = 0;
+        if (sy_readable(f_main[1], 300) > 0) ln = sy_read(f_main[1], lbuf, (long)sizeof(lbuf) - 1);
+        if (ln < 0) ln = 0;
+        lbuf[ln] = 0;
+        tk_ok(tk_has(lbuf, "listening") && !tk_has(lbuf, "s3cr3t") && !tk_has(lbuf, "pw42"), "logs-redact-creds");
+    }
+
+    /* 4. Start negative-testing px (max_conns=2, timeout=350ms) */
+    px_cfg_init(&g_cfg_neg);
+    g_cfg_neg.max_conns = 2;
+    px_url_parse("auto://127.0.0.1:0?timeout=350ms", 0, &u);
+    px_cfg_add_service(&g_cfg_neg, "neg", &u, 0);
+    p_neg = sy_fork_session(run_px_child, &g_cfg_neg, f_neg);
+    tk_ok(p_neg > 0 && read_line_fd(f_neg[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, neg_ports, 1) == 1, "start-neg-px");
+
+    /* 5. Start remote-DNS preservation px (-F socks5://probe) */
+    px_cfg_init(&g_cfg_dns);
+    px_chain_init(&ch);
+    {
+        char hspec[128];
+        tx_fmt(hspec, (unsigned long)sizeof hspec, "socks5://127.0.0.1:%d", probe_ports[0]);
+        px_url_parse(hspec, 1, &u);
+        px_chain_add(&ch, &u);
+    }
+    px_url_parse("auto://127.0.0.1:0", 0, &u);
+    px_cfg_add_service(&g_cfg_dns, "dns-chain", &u, &ch);
+    p_dns = sy_fork_session(run_px_child, &g_cfg_dns, f_dns);
+    tk_ok(p_dns > 0 && read_line_fd(f_dns[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, dns_ports, 1) == 1, "start-dns-px");
+
+    /* ==== TEST 1: auto listener serving SOCKS5 CONNECT ==== */
+    {
+        unsigned char rep = 0, buf[32];
+        int fd = dial_and_check_s5(main_ports[0], 0, 0, "127.0.0.1", p_e1, &rep);
+        tk_ok(fd >= 0 && rep == PX_S5_REP_OK, "auto-s5-connect");
+        if (fd >= 0) {
+            send_all(fd, "hello", 5, 2000);
+            sy_shutdown(fd, SY_SHUT_WR);
+            long r = recv_until_eof(fd, buf, (long)sizeof buf, 2000);
+            tk_ok(r == 8 && mm_same(buf, "E1:hello", 8), "auto-s5-echo");
+            sy_close(fd);
+        }
+    }
+
+    /* ==== TEST 2: SOCKS5 auth success & wrong-password refusal ==== */
+    {
+        unsigned char rep = 0, buf[32];
+        int bad = dial_and_check_s5(main_ports[1], "alice", "wrong", "127.0.0.1", p_e1, &rep);
+        tk_ok(bad == -EACCES && rep == 0xEE, "s5-auth-reject-wrong");
+
+        int ok = dial_and_check_s5(main_ports[1], "alice", "s3cr3t", "127.0.0.1", p_e1, &rep);
+        tk_ok(ok >= 0 && rep == PX_S5_REP_OK, "s5-auth-accept-valid");
+        if (ok >= 0) {
+            send_all(ok, "auth", 4, 2000);
+            sy_shutdown(ok, SY_SHUT_WR);
+            long r = recv_until_eof(ok, buf, (long)sizeof buf, 2000);
+            tk_ok(r == 7 && mm_same(buf, "E1:auth", 7), "s5-auth-echo");
+            sy_close(ok);
+        }
+    }
+
+    /* ==== TEST 3: SOCKS5 UDP ASSOCIATE + FRAG!=0 drop + TCP ctrl cleanup ==== */
+    {
+        int ctrl = px_tcp_dial_nb("127.0.0.1", main_ports[0], 2000, 1, 1);
+        unsigned char tx[64], rx[128];
+        px_s5_addr_t bnd, src_a;
+        unsigned char rep = 0;
+        long cons = 0, rn;
+        sy_addr_t uba, relay_a, target_a, from_a;
+        int ucli;
+        tx[0] = 5; tx[1] = 1; tx[2] = 0;
+        send_all(ctrl, tx, 3, 2000);
+        recv_exact(ctrl, rx, 2, 2000);
+        /* UDP ASSOCIATE request: 05 03 00 01 00 00 00 00 00 00 */
+        tx[0] = 5; tx[1] = 3; tx[2] = 0; tx[3] = 1;
+        tx[4] = 0; tx[5] = 0; tx[6] = 0; tx[7] = 0; tx[8] = 0; tx[9] = 0;
+        send_all(ctrl, tx, 10, 2000);
+        rn = recv_exact(ctrl, rx, 10, 2000);
+        tk_ok(rn == 10 && px_s5_parse_reply(rx, rn, &rep, &bnd, &cons) == 1 &&
+              rep == PX_S5_REP_OK && bnd.port > 0, "s5-udp-assoc-reply");
+
+        sy_addr_loopback(&uba, SY_AF_INET4, 0);
+        ucli = sy_udp_bind(&uba);
+        sy_addr_parse(&relay_a, "127.0.0.1", bnd.port);
+        sy_addr_parse(&target_a, "127.0.0.1", p_udp);
+        {
+            const unsigned char *pl = 0;
+            long plen = 0, encn, recn;
+            /* Send valid UDP frame */
+            encn = px_s5_udp_encode(tx, (long)sizeof tx, &target_a, (const unsigned char *)"ping", 4);
+            sy_udp_send_to(ucli, tx, encn, &relay_a);
+            recn = sy_udp_recv_from(ucli, rx, (long)sizeof rx, &from_a, 2000);
+            tk_ok(recn > 0 && px_s5_udp_decode(rx, recn, &src_a, &pl, &plen) == 0 &&
+                  plen == 6 && mm_same(pl, "U:ping", 6), "s5-udp-roundtrip");
+
+            /* Send FRAG!=0 packet -> must be dropped (timeout on recv) */
+            tx[2] = 0x01;
+            sy_udp_send_to(ucli, tx, encn, &relay_a);
+            tk_ok(sy_udp_recv_from(ucli, rx, (long)sizeof rx, &from_a, 200) == -ETIMEDOUT, "s5-udp-frag-dropped");
+
+            /* Close TCP ctrl -> UDP relay closes too */
+            sy_close(ctrl);
+            sy_sleep_ms(120);
+            tx[2] = 0x00;
+            sy_udp_send_to(ucli, tx, encn, &relay_a);
+            tk_ok(sy_udp_recv_from(ucli, rx, (long)sizeof rx, &from_a, 200) == -ETIMEDOUT, "s5-udp-closed-with-ctrl");
+        }
+        sy_close(ucli);
+    }
+
+    /* ==== TEST 4: auto listener serving HTTP CONNECT & plain HTTP rewrite ==== */
+    {
+        /* HTTP CONNECT on same auto port */
+        int fd = px_tcp_dial_nb("127.0.0.1", main_ports[0], 2000, 1, 1);
+        char req[256];
+        unsigned char rx[256];
+        long rn, hend = 0;
+        int st = 0;
+        rn = px_http_build_connect_req(req, (long)sizeof req, "127.0.0.1", p_e2, 0, 0);
+        send_all(fd, req, rn, 2000);
+        rn = sy_tcp_recv_until(fd, rx, (long)sizeof rx, sy_deadline_in(2000));
+        tk_ok(rn > 0 && px_http_parse_connect_resp(rx, rn, &st, &hend) == 1 && st == 200, "auto-http-connect-200");
+        send_all(fd, "hi", 2, 2000);
+        sy_shutdown(fd, SY_SHUT_WR);
+        rn = recv_until_eof(fd, rx, (long)sizeof rx, 2000);
+        tk_ok(rn == 5 && mm_same(rx, "E2:hi", 5), "auto-http-connect-echo");
+        sy_close(fd);
+    }
+
+    {
+        /* Plain HTTP forward: origin-form rewrite + strip Proxy-* and Connection-listed header */
+        int fd = px_tcp_dial_nb("127.0.0.1", main_ports[2], 2000, 1, 1);
+        char req[512];
+        unsigned char rx[2048];
+        long rn;
+        /* bob:pw42 -> Ym9iOnB3NDI= */
+        rn = tx_fmt(req, (unsigned long)sizeof req,
+                    "GET http://127.0.0.1:%d/alpha?k=v HTTP/1.1\r\n"
+                    "Host: 127.0.0.1:%d\r\n"
+                    "Proxy-Authorization: Basic Ym9iOnB3NDI=\r\n"
+                    "Proxy-Connection: keep-alive\r\n"
+                    "Connection: X-Secret-Hop\r\n"
+                    "X-Secret-Hop: leak\r\n"
+                    "X-End-To-End: yes\r\n\r\n", p_http, p_http);
+        send_all(fd, req, rn, 2000);
+        rn = recv_until_eof(fd, rx, (long)sizeof(rx) - 1, 2000);
+        if (rn < 0) rn = 0;
+        rx[rn] = 0;
+        tk_ok(tk_has((const char *)rx, "HTTP/1.1 200 OK") &&
+              tk_has((const char *)rx, "GET /alpha?k=v HTTP/1.1\r\n") &&
+              tk_has((const char *)rx, "X-End-To-End: yes\r\n") &&
+              !tk_has((const char *)rx, "Proxy-Authorization") &&
+              !tk_has((const char *)rx, "Proxy-Connection") &&
+              !tk_has((const char *)rx, "X-Secret-Hop"), "http-plain-rewrite-and-strip");
+        sy_close(fd);
+    }
+
+    /* ==== TEST 5: HTTP negative cases (407, 431, 400 smuggle) ==== */
+    {
+        /* 407 on missing/wrong auth */
+        int fd = px_tcp_dial_nb("127.0.0.1", main_ports[2], 2000, 1, 1);
+        char req[256];
+        unsigned char rx[512];
+        long rn = px_http_build_connect_req(req, (long)sizeof req, "127.0.0.1", p_e1, "bob", "bad");
+        send_all(fd, req, rn, 2000);
+        rn = recv_until_eof(fd, rx, (long)sizeof(rx) - 1, 2000);
+        if (rn < 0) rn = 0;
+        rx[rn] = 0;
+        tk_ok(tk_has((const char *)rx, "HTTP/1.1 407 ") && tk_has((const char *)rx, "Proxy-Authenticate: Basic"), "http-407-bad-auth");
+        sy_close(fd);
+
+        /* 431 on oversized >16 KiB header */
+        fd = px_tcp_dial_nb("127.0.0.1", main_ports[0], 2000, 1, 1);
+        {
+            unsigned char *big = (unsigned char *)mm_alloc(17000);
+            long i;
+            mm_copy(big, 17000, "GET http://127.0.0.1/ HTTP/1.1\r\nX-Pad: ", 39);
+            for (i = 39; i < 16900; i++) big[i] = 'A';
+            send_all(fd, big, 16900, 2000);
+            mm_free(big);
+        }
+        rn = recv_until_eof(fd, rx, (long)sizeof(rx) - 1, 2000);
+        if (rn < 0) rn = 0;
+        rx[rn] = 0;
+        tk_ok(tk_has((const char *)rx, "HTTP/1.1 431 "), "http-431-oversized-hdr");
+        sy_close(fd);
+
+        /* 400 on CL+TE smuggling */
+        fd = px_tcp_dial_nb("127.0.0.1", main_ports[0], 2000, 1, 1);
+        {
+            const char *sm = "POST http://127.0.0.1/ HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n";
+            send_all(fd, sm, tx_len(sm, 512), 2000);
+        }
+        rn = recv_until_eof(fd, rx, (long)sizeof(rx) - 1, 2000);
+        if (rn < 0) rn = 0;
+        rx[rn] = 0;
+        tk_ok(tk_has((const char *)rx, "HTTP/1.1 400 "), "http-400-smuggle-cl-te");
+        sy_close(fd);
+    }
+
+    /* ==== TEST 6: Local TCP port forward (round-robin across E1 & E2) ==== */
+    {
+        unsigned char r1[32], r2[32];
+        long n1, n2;
+        int f1 = px_tcp_dial_nb("127.0.0.1", main_ports[3], 2000, 1, 1);
+        send_all(f1, "aa", 2, 2000); sy_shutdown(f1, SY_SHUT_WR);
+        n1 = recv_until_eof(f1, r1, (long)sizeof r1, 2000); sy_close(f1);
+
+        int f2 = px_tcp_dial_nb("127.0.0.1", main_ports[3], 2000, 1, 1);
+        send_all(f2, "bb", 2, 2000); sy_shutdown(f2, SY_SHUT_WR);
+        n2 = recv_until_eof(f2, r2, (long)sizeof r2, 2000); sy_close(f2);
+
+        tk_ok(n1 == 5 && mm_same(r1, "E1:aa", 5) && n2 == 5 && mm_same(r2, "E2:bb", 5), "tcp-fwd-round-robin");
+    }
+
+    /* ==== TEST 7: Local UDP port forward + idle TTL eviction ==== */
+    {
+        sy_addr_t uba, dst_a, from_a;
+        int ucli;
+        unsigned char rx[64];
+        long rn;
+        sy_addr_loopback(&uba, SY_AF_INET4, 0);
+        ucli = sy_udp_bind(&uba);
+        sy_addr_parse(&dst_a, "127.0.0.1", main_ports[4]);
+        sy_udp_send_to(ucli, "datagram", 8, &dst_a);
+        rn = sy_udp_recv_from(ucli, rx, (long)sizeof rx, &from_a, 2000);
+        tk_ok(rn == 10 && mm_same(rx, "U:datagram", 10), "udp-fwd-roundtrip");
+        /* Sleep past 400ms TTL, then send again to confirm session re-creation works cleanly */
+        sy_sleep_ms(650);
+        sy_udp_send_to(ucli, "again", 5, &dst_a);
+        rn = sy_udp_recv_from(ucli, rx, (long)sizeof rx, &from_a, 2000);
+        tk_ok(rn == 7 && mm_same(rx, "U:again", 7), "udp-fwd-after-ttl-reap");
+        sy_close(ucli);
+    }
+
+    /* ==== TEST 8: 2-hop multi-protocol chain (auto -> socks5 auth -> http auth -> echo) ==== */
+    {
+        unsigned char rep = 0, rx[32];
+        int fd = dial_and_check_s5(main_ports[5], 0, 0, "127.0.0.1", p_e1, &rep);
+        tk_ok(fd >= 0 && rep == PX_S5_REP_OK, "chain-2hop-dial");
+        if (fd >= 0) {
+            send_all(fd, "hop2", 4, 2000);
+            sy_shutdown(fd, SY_SHUT_WR);
+            long rn = recv_until_eof(fd, rx, (long)sizeof rx, 2000);
+            tk_ok(rn == 7 && mm_same(rx, "E1:hop2", 7), "chain-2hop-echo");
+            sy_close(fd);
+        }
+    }
+
+    /* ==== TEST 9: Remote DNS preservation (no local DNS leak) ==== */
+    {
+        unsigned char rep = 0, rx[128];
+        int fd = dial_and_check_s5(dns_ports[0], 0, 0, "no-such-local-dns.invalid", 8080, &rep);
+        tk_ok(fd >= 0 && rep == PX_S5_REP_OK, "remote-dns-connect-ok");
+        if (fd >= 0) {
+            long rn = recv_until_eof(fd, rx, (long)sizeof(rx) - 1, 2000);
+            if (rn < 0) rn = 0;
+            rx[rn] = 0;
+            tk_ok(tk_has((const char *)rx, "ATYP=3 HOST=no-such-local-dns.invalid PORT=8080"), "remote-dns-atyp-domain");
+            sy_close(fd);
+        }
+    }
+
+    /* ==== TEST 10: 128 KiB backpressure + half-close SHA-256 integrity ==== */
+    {
+        long total = 131072;
+        unsigned char *src = (unsigned char *)mm_alloc(total);
+        unsigned char *dst = (unsigned char *)mm_alloc(total);
+        unsigned char h_src[32], h_dst[32], rep = 0;
+        long i, sent = 0, recvd = 0;
+        int fd = dial_and_check_s5(main_ports[0], 0, 0, "127.0.0.1", p_raw, &rep);
+        for (i = 0; i < total; i++) src[i] = (unsigned char)((i * 37 + 13) & 0xff);
+        cs_sha256(src, total, h_src);
+
+        tk_ok(fd >= 0 && rep == PX_S5_REP_OK, "backpressure-dial");
+        if (fd >= 0) {
+            /* Interleave non-blocking sends and receives to pump 128 KiB across 32 KiB buffers */
+            long end = sy_now_ms() + 8000;
+            int sent_eof = 0;
+            while (recvd < total && sy_now_ms() < end) {
+                sy_pollfd_t pf;
+                pf.fd = fd;
+                pf.events = (short)(SY_POLLIN | (sent < total ? SY_POLLOUT : 0));
+                pf.revents = 0;
+                if (sy_poll(&pf, 1, 200) <= 0) continue;
+                if ((pf.revents & SY_POLLOUT) && sent < total) {
+                    long w = sy_send(fd, src + sent, total - sent);
+                    if (w > 0) sent += w;
+                    if (sent == total && !sent_eof) {
+                        sy_shutdown(fd, SY_SHUT_WR);
+                        sent_eof = 1;
+                    }
+                }
+                if (pf.revents & (SY_POLLIN | SY_POLLHUP)) {
+                    long r = sy_recv(fd, dst + recvd, total - recvd);
+                    if (r > 0) recvd += r;
+                    else if (r == 0) break;
+                }
+            }
+            cs_sha256(dst, recvd, h_dst);
+            tk_ok(sent == total && recvd == total && mm_same(h_src, h_dst, 32), "backpressure-128k-sha256");
+            sy_close(fd);
+        }
+        mm_free(src);
+        mm_free(dst);
+    }
+
+    /* ==== TEST 11: Slowloris handshake timeout + max_conns enforcement ==== */
+    {
+        /* Slowloris: send 1 byte 'G' and stall past 350ms timeout -> server closes */
+        int sf = px_tcp_dial_nb("127.0.0.1", neg_ports[0], 2000, 1, 1);
+        unsigned char tmp[16];
+        long r;
+        send_all(sf, "G", 1, 1000);
+        r = sy_tcp_recv_until(sf, tmp, (long)sizeof tmp, sy_deadline_in(1500));
+        tk_ok(r == 0 || r == -ECONNRESET, "slowloris-closed-on-timeout");
+        sy_close(sf);
+
+        /* Max-conns=2: open 2 valid tunnels, verify 3rd is rejected while first 2 stay alive */
+        {
+            unsigned char rep1 = 0, rep2 = 0, rx[16];
+            int c1 = dial_and_check_s5(neg_ports[0], 0, 0, "127.0.0.1", p_raw, &rep1);
+            int c2 = dial_and_check_s5(neg_ports[0], 0, 0, "127.0.0.1", p_raw, &rep2);
+            int c3 = px_tcp_dial_nb("127.0.0.1", neg_ports[0], 1000, 1, 1);
+            long r3 = -999;
+            if (c3 >= 0) {
+                r3 = sy_tcp_recv_until(c3, rx, (long)sizeof rx, sy_deadline_in(1000));
+                sy_close(c3);
+            }
+            tk_ok(c1 >= 0 && c2 >= 0 && (c3 < 0 || r3 == 0 || r3 == -ECONNRESET), "max-conns-rejects-3rd");
+            /* Existing c1 must still echo cleanly */
+            send_all(c1, "alive", 5, 1000);
+            sy_shutdown(c1, SY_SHUT_WR);
+            tk_ok(recv_until_eof(c1, rx, (long)sizeof rx, 1000) == 5 && mm_same(rx, "alive", 5), "max-conns-keeps-existing");
+            sy_close(c1);
+            sy_close(c2);
+        }
+    }
+
+    stop_child(p_dns, f_dns);
+    stop_child(p_neg, f_neg);
+    stop_child(p_main, f_main);
+    stop_child(p_up, f_up);
+    stop_child(p_probe, f_probe);
+    stop_child(p_mock, f_mock);
+
+    return tk_end("PX_P1", 0);
+}
