@@ -20,6 +20,7 @@
 #pragma cx use mem.bytes
 #pragma cx use mem.heap
 #pragma cx use text.text
+#pragma cx use text.fmt
 #pragma cx use sysx.net
 #pragma cx use sys.fs
 #pragma cx use sys.posix
@@ -35,7 +36,11 @@
 #pragma cx use proxy.udprelay
 #pragma cx use proxy.tlsclient
 #pragma cx use proxy.pemkey
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
 #pragma cx use proxy.tlsserver
+#pragma cx use proxy.mux
+#pragma cx use proxy.h2
 #pragma cx use proxy.chain
 #pragma cx use proxy.rules
 #pragma cx use proxy.hosts
@@ -78,6 +83,8 @@ enum {
     PX_ST_HTTP_HDR,
     PX_ST_DNS_WAIT,
     PX_ST_RTCP_BIND_WAIT,
+    PX_ST_MUX_CARRIER,
+    PX_ST_H2_CARRIER,
     PX_ST_RELAY,
     PX_ST_S5_UDP_CTRL,
     PX_ST_DRAIN_CLOSE
@@ -90,7 +97,8 @@ enum {
     PX_DP_HTTP_CONN = 3,
     PX_DP_HTTP_PLAIN = 4,
     PX_DP_SNI = 5,
-    PX_DP_TCP_FWD = 6
+    PX_DP_TCP_FWD = 6,
+    PX_DP_H2_CONNECT = 7
 };
 
 typedef struct {
@@ -107,6 +115,14 @@ typedef struct {
     px_tls_srv *tls_srv;        /* non-NULL only while PX_ST_TLS_HS is in progress */
     px_up_stream_t *cli_stream; /* NULL for pure-TCP/Unix; non-NULL for WS/TLS/WSS server listener */
     px_up_stream_t *up_stream;  /* NULL for pure-TCP fast path; non-NULL for TLS/WS/WSS chains */
+    px_mux_t *srv_mux;          /* non-NULL on PX_ST_MUX_CARRIER */
+    px_h2_t *srv_h2;            /* non-NULL on PX_ST_H2_CARRIER */
+    void *srv_owner;            /* back-pointer to px_srv_t for virtual child streams */
+    int parent_cid;             /* >= 0 for virtual mux/h2/grpc child stream, -1 otherwise */
+    unsigned stream_sid;        /* logical stream ID inside parent carrier */
+    int is_grpc_stream;         /* 1 for gRPC virtual child stream (5B + protobuf field-1) */
+    unsigned char *grpc_rx;     /* inbound gRPC chunk reassembly buffer */
+    long grpc_rx_len;
     int s5_udp_fd;      /* SOCKS5 UDP ASSOCIATE relay socket, or -1 */
     int s5_bind_fd;     /* SOCKS5 BIND temporary listener socket, or -1 */
     sy_addr_t s5_udp_cli;
@@ -312,6 +328,7 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
         s->conns[i].state = PX_ST_FREE;
         s->conns[i].cli_fd = -1;
         s->conns[i].up_fd = -1;
+        s->conns[i].parent_cid = -1;
         s->conns[i].s5_udp_fd = -1;
         s->conns[i].s5_bind_fd = -1;
     }
@@ -341,6 +358,38 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
                 s->svcs[c->svc_idx].rtcp_backoff_ms = (bo * 2 > 5000) ? 5000 : bo * 2;
             }
         }
+    }
+    /* If closing a mux/h2 carrier, tear down all its virtual child streams first. */
+    if (c->srv_mux || c->srv_h2) {
+        int j;
+        for (j = 0; j < PX_SRV_MAX_CONNS; j++) {
+            if (j != cid && s->conns[j].state != PX_ST_FREE && s->conns[j].parent_cid == cid) {
+                s->conns[j].parent_cid = -1;
+                pxs_close_conn(s, j);
+            }
+        }
+        if (c->srv_mux) { px_mux_free(c->srv_mux); mm_free(c->srv_mux); c->srv_mux = 0; }
+        if (c->srv_h2)  { px_h2_free(c->srv_h2);   mm_free(c->srv_h2);  c->srv_h2 = 0; }
+    }
+    /* If closing a virtual child stream, notify parent mux/h2 session and free stream slot. */
+    if (c->parent_cid >= 0 && c->parent_cid < PX_SRV_MAX_CONNS) {
+        px_conn_t *p = &s->conns[c->parent_cid];
+        if (p->state == PX_ST_MUX_CARRIER && p->srv_mux && !p->srv_mux->closed) {
+            if (!c->cli_shut_wr) px_mux_stream_close_wr(p->srv_mux, c->stream_sid, sy_now_ms());
+            px_mux_stream_free(p->srv_mux, c->stream_sid);
+        } else if (p->state == PX_ST_H2_CARRIER && p->srv_h2 && !p->srv_h2->closed) {
+            if (!c->cli_shut_wr) {
+                if (c->is_grpc_stream) px_h2_send_grpc_trailers(p->srv_h2, c->stream_sid, "0");
+                else px_h2_stream_write(p->srv_h2, c->stream_sid, 0, 0, 1);
+            }
+            px_h2_stream_free(p->srv_h2, c->stream_sid);
+        }
+        c->parent_cid = -1;
+    }
+    if (c->grpc_rx) {
+        mm_free(c->grpc_rx);
+        c->grpc_rx = 0;
+        c->grpc_rx_len = 0;
     }
     if (c->tls_srv) {
         px_tlss_free(c->tls_srv);
@@ -516,6 +565,7 @@ static int pxs_start_rtcp_bind(px_srv_t *s, int svc_idx) {
         c->cli_fd = -1;
         c->up_fd = fd;
         c->up_stream = st;
+        c->parent_cid = -1;
         c->s5_udp_fd = -1;
         c->s5_bind_fd = -1;
         c->last_ms = now;
@@ -612,7 +662,9 @@ int px_srv_start(px_srv_t *s) {
             continue;
         }
 
-        if (u->listener == PX_L_TLS || u->listener == PX_L_WSS) {
+        if (u->listener == PX_L_TLS || u->listener == PX_L_WSS ||
+            u->listener == PX_L_MTLS || u->listener == PX_L_MWSS ||
+            u->listener == PX_L_H2 || u->listener == PX_L_GRPC) {
             if (!u->cert_path[0] || !u->key_path[0]) {
                 pxs_log_svc(s, LOG_ERROR, "tls_listener_missing_cert_or_key", rt->cfg.name, 0, -1);
                 px_srv_close(s);
@@ -685,6 +737,22 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
     if (c->state == PX_ST_S5_UDP_CTRL || c->state == PX_ST_S5_BIND_WAIT) {
         if (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) cev |= PX_EV_WRITE;
         cev |= PX_EV_READ; /* monitor TCP control EOF */
+        if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
+        return;
+    }
+
+    if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER) {
+        int can_rd = (c->state == PX_ST_MUX_CARRIER)
+            ? px_mux_can_read_wire(c->srv_mux)
+            : px_h2_can_read_wire(c->srv_h2);
+        if (c->cli_stream) {
+            if (can_rd && !c->cli_eof && buf_space(&c->c2u) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0)
+                cev |= PX_EV_READ;
+            if (c->u2c.len > 0 || px_stream_wire_tx_len(c->cli_stream) > 0) cev |= PX_EV_WRITE;
+        } else {
+            if (can_rd && !c->cli_eof && buf_space(&c->c2u) > 0) cev |= PX_EV_READ;
+            if (c->u2c.len > 0) cev |= PX_EV_WRITE;
+        }
         if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
         return;
     }
@@ -785,7 +853,61 @@ static int pxs_flush_stream_tx(px_conn_t *c) {
     return 0;
 }
 
+static void pxs_carrier_drain_tx(px_srv_t *s, int cid);
+
 static int pxs_flush_cli_tx(px_conn_t *c) {
+    if (c->parent_cid >= 0 && c->srv_owner) {
+        px_srv_t *s = (px_srv_t *)c->srv_owner;
+        px_conn_t *p = &s->conns[c->parent_cid];
+        if (p->state == PX_ST_MUX_CARRIER && p->srv_mux) {
+            while (c->u2c.len > 0) {
+                long sw = px_mux_stream_write(p->srv_mux, c->stream_sid,
+                                              c->u2c.data + c->u2c.off, c->u2c.len, sy_now_ms());
+                if (sw == -EAGAIN) break;
+                if (sw < 0) return (int)sw;
+                buf_consume(&c->u2c, sw);
+                c->tx_bytes += sw;
+            }
+            pxs_carrier_drain_tx(s, c->parent_cid);
+            return 0;
+        }
+        if (p->state == PX_ST_H2_CARRIER && p->srv_h2) {
+            while (c->u2c.len > 0) {
+                if (c->is_grpc_stream) {
+                    px_h2_stream_t *hs = px_h2_get_stream(p->srv_h2, c->stream_sid);
+                    long avail, tx_sp, chunk, gn, sw;
+                    unsigned char *gb;
+                    if (!hs || p->srv_h2->closed || hs->reset || hs->local_eof) return -EPIPE;
+                    avail = p->srv_h2->conn_send_win < hs->send_win ? p->srv_h2->conn_send_win : hs->send_win;
+                    tx_sp = PX_H2_TX_CAP - p->srv_h2->tx_len - 128;
+                    if (tx_sp < avail) avail = tx_sp;
+                    if (avail <= 16) break;
+                    chunk = c->u2c.len > 14000 ? 14000 : c->u2c.len;
+                    if (chunk > avail - 16) chunk = avail - 16;
+                    gb = (unsigned char *)mm_alloc((unsigned long)(chunk + 16));
+                    if (!gb) return -ENOMEM;
+                    gn = px_grpc_encode_chunk(c->u2c.data + c->u2c.off, chunk, gb, chunk + 16);
+                    if (gn < 0) { mm_free(gb); return (int)gn; }
+                    sw = px_h2_stream_write(p->srv_h2, c->stream_sid, gb, gn, 0);
+                    mm_free(gb);
+                    if (sw == -EAGAIN) break;
+                    if (sw < 0) return (int)sw;
+                    buf_consume(&c->u2c, chunk);
+                    c->tx_bytes += chunk;
+                } else {
+                    long sw = px_h2_stream_write(p->srv_h2, c->stream_sid,
+                                                 c->u2c.data + c->u2c.off, c->u2c.len, 0);
+                    if (sw == -EAGAIN) break;
+                    if (sw < 0) return (int)sw;
+                    buf_consume(&c->u2c, sw);
+                    c->tx_bytes += sw;
+                }
+            }
+            pxs_carrier_drain_tx(s, c->parent_cid);
+            return 0;
+        }
+        return -EPIPE;
+    }
     px_up_stream_t *st = c->cli_stream;
     if (!st) return pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes);
     for (;;) {
@@ -874,6 +996,11 @@ static void pxs_enter_drain_close(px_srv_t *s, int cid) {
         pxs_close_conn(s, cid);
         return;
     }
+    if (c->parent_cid >= 0) {
+        /* Virtual child stream has no own cli_fd; parent carrier pumps remaining frames. */
+        pxs_close_conn(s, cid);
+        return;
+    }
     pxs_sync_events(s, cid);
 }
 
@@ -951,6 +1078,14 @@ static void pxs_fail_proto(px_srv_t *s, int cid, int proto, int rc, int is_bypas
         pxs_queue_s4_err(s, cid, PX_S4_REP_REJECTED);
     } else if (proto == PX_DP_HTTP_CONN || proto == PX_DP_HTTP_PLAIN) {
         pxs_queue_http_err(s, cid, is_bypass_block ? 403 : 502, 0);
+    } else if (proto == PX_DP_H2_CONNECT && c->parent_cid >= 0) {
+        px_conn_t *p = &s->conns[c->parent_cid];
+        if (p->state == PX_ST_H2_CARRIER && p->srv_h2 && !p->srv_h2->closed) {
+            px_h2_send_status(p->srv_h2, c->stream_sid, is_bypass_block ? "403" : "502", 1);
+            c->cli_shut_wr = 1;
+            pxs_carrier_drain_tx(s, c->parent_cid);
+        }
+        pxs_close_conn(s, cid);
     } else {
         pxs_close_conn(s, cid);
     }
@@ -1038,6 +1173,22 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "http_plain_ok", cid, c->dns_host, c->dns_port, 0);
         pxs_flush_stream_tx(c);
+        pxs_sync_events(s, cid);
+        return;
+    }
+    if (proto == PX_DP_H2_CONNECT) {
+        if (c->parent_cid >= 0) {
+            px_conn_t *p = &s->conns[c->parent_cid];
+            if (p->state == PX_ST_H2_CARRIER && p->srv_h2 && !p->srv_h2->closed) {
+                px_h2_send_status(p->srv_h2, c->stream_sid, "200", 0);
+                pxs_carrier_drain_tx(s, c->parent_cid);
+            }
+        }
+        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        c->state = PX_ST_RELAY;
+        c->last_ms = sy_now_ms();
+        pxs_log_conn(s, LOG_DEBUG, "h2_connect_ok", cid, c->dns_host, c->dns_port, 0);
+        if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
         pxs_sync_events(s, cid);
         return;
     }
@@ -1245,6 +1396,318 @@ static void pxs_on_dns_done(px_srv_t *s, int cid, const px_dns_res_t *res) {
     }
 }
 
+static void pxs_step_handshake(px_srv_t *s, int cid);
+static void pxs_check_relay_done(px_srv_t *s, int cid);
+
+static void pxs_carrier_drain_tx(px_srv_t *s, int cid) {
+    px_conn_t *c;
+    if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
+    c = &s->conns[cid];
+    if (c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER) return;
+    for (;;) {
+        long sp = buf_space(&c->u2c);
+        long wn = 0;
+        if (sp <= 0) break;
+        buf_compact(&c->u2c);
+        sp = buf_space(&c->u2c);
+        if (sp <= 0) break;
+        if (c->srv_mux) wn = px_mux_take_tx(c->srv_mux, c->u2c.data + c->u2c.off + c->u2c.len, sp);
+        else if (c->srv_h2) wn = px_h2_take_tx(c->srv_h2, c->u2c.data + c->u2c.off + c->u2c.len, sp);
+        if (wn <= 0) break;
+        c->u2c.len += wn;
+    }
+    if (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) {
+        if (pxs_flush_cli_tx(c) < 0) {
+            pxs_close_conn(s, cid);
+            return;
+        }
+    }
+    pxs_sync_events(s, cid);
+}
+
+static int pxs_h2_check_auth(const px_url_t *u, const char *auth_hdr) {
+    char up[300], b64[420], want[512];
+    long ulen, blen, wlen, glen;
+    if (!u || !u->has_auth) return 1;
+    if (!auth_hdr || !auth_hdr[0]) return 0;
+    ulen = (long)tx_fmt(up, (unsigned long)sizeof up, "%s:%s", u->user, u->pass);
+    if (ulen <= 0 || ulen >= (long)sizeof up) return 0;
+    blen = cs_b64_encode((const unsigned char *)up, ulen, b64, (long)sizeof b64);
+    if (blen < 0) return 0;
+    b64[blen] = 0;
+    wlen = (long)tx_fmt(want, (unsigned long)sizeof want, "Basic %s", b64);
+    glen = tx_len(auth_hdr, 512);
+    if (wlen <= 0 || glen != wlen) return 0;
+    return cs_ct_eq(want, auth_hdr, wlen);
+}
+
+static int pxs_alloc_virtual_child(px_srv_t *s, int carrier_cid, unsigned sid, int is_grpc) {
+    px_conn_t *p = &s->conns[carrier_cid];
+    const px_url_t *u = &s->svcs[p->svc_idx].cfg.listener;
+    int i, child_cid = -1;
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        if (s->conns[i].state == PX_ST_FREE) { child_cid = i; break; }
+    }
+    if (child_cid < 0) return -ENOSPC;
+    {
+        px_conn_t *ch = &s->conns[child_cid];
+        long now = sy_now_ms();
+        pxs_zero(ch, (long)sizeof(*ch));
+        ch->svc_idx = p->svc_idx;
+        ch->cli_fd = -1;
+        ch->up_fd = -1;
+        ch->srv_owner = s;
+        ch->parent_cid = carrier_cid;
+        ch->stream_sid = sid;
+        ch->is_grpc_stream = is_grpc ? 1 : 0;
+        if (is_grpc) {
+            ch->grpc_rx = (unsigned char *)mm_alloc(PX_SRV_BUF_CAP);
+            if (!ch->grpc_rx) return -ENOMEM;
+        }
+        ch->s5_udp_fd = -1;
+        ch->s5_bind_fd = -1;
+        ch->peer_addr = p->peer_addr;
+        ch->orig_peer_addr = p->orig_peer_addr;
+        ch->sel_target_idx = -1;
+        ch->last_ms = now;
+        ch->deadline_ms = now + (u->timeout_ms > 0 ? u->timeout_ms : 10000);
+        ch->state = PX_ST_SNIFF;
+        s->nconns++;
+        s->total_accepted++;
+    }
+    return child_cid;
+}
+
+static void pxs_init_child_handler(px_srv_t *s, int child_cid) {
+    px_conn_t *ch = &s->conns[child_cid];
+    const px_url_t *u = &s->svcs[ch->svc_idx].cfg.listener;
+    if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP) {
+        pxs_begin_tcp_fwd(s, child_cid);
+        return;
+    } else if (u->handler == PX_H_SOCKS5) {
+        ch->state = PX_ST_S5_GREET;
+    } else if (u->handler == PX_H_SOCKS4) {
+        ch->state = PX_ST_S4_REQ;
+    } else if (u->handler == PX_H_HTTP) {
+        ch->state = PX_ST_HTTP_HDR;
+    } else if (u->handler == PX_H_SNI) {
+        ch->state = PX_ST_SNI_HELLO;
+    } else {
+        ch->state = PX_ST_SNIFF;
+    }
+}
+
+static void pxs_carrier_pump(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    const px_url_t *u = &svc->cfg.listener;
+    long now = sy_now_ms();
+    int j;
+
+    if (c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER) return;
+
+    /* 1. Feed incoming carrier wire bytes (or resume paused rx_wire frames) into mux/HTTP/2 engine */
+    if (c->srv_mux && (c->c2u.len > 0 || (c->srv_mux->rx_len > 0 && px_mux_can_read_wire(c->srv_mux)))) {
+        long sp = PX_MUX_RX_CAP - c->srv_mux->rx_len;
+        long take = c->c2u.len < sp ? c->c2u.len : sp;
+        int frc;
+        if (take < 0) take = 0;
+        frc = px_mux_feed(c->srv_mux, take > 0 ? c->c2u.data + c->c2u.off : 0, take, now);
+        if (take > 0) buf_consume(&c->c2u, take);
+        if (frc < 0 && c->srv_mux->closed) {
+            pxs_log_conn(s, LOG_WARN, "mux_carrier_closed", cid, 0, 0, frc);
+            pxs_carrier_drain_tx(s, cid);
+            if (c->state != PX_ST_FREE) pxs_enter_drain_close(s, cid);
+            return;
+        }
+    } else if (c->srv_h2 && (c->c2u.len > 0 || (c->srv_h2->rx_len > 0 && px_h2_can_read_wire(c->srv_h2)))) {
+        long sp = PX_H2_RX_CAP - c->srv_h2->rx_len;
+        long take = c->c2u.len < sp ? c->c2u.len : sp;
+        int frc;
+        if (take < 0) take = 0;
+        frc = px_h2_feed(c->srv_h2, take > 0 ? c->c2u.data + c->c2u.off : 0, take, now);
+        if (take > 0) buf_consume(&c->c2u, take);
+        if (frc < 0 && c->srv_h2->closed) {
+            pxs_log_conn(s, LOG_WARN, "h2_carrier_goaway", cid, 0, 0, frc);
+            pxs_carrier_drain_tx(s, cid);
+            if (c->state != PX_ST_FREE) pxs_enter_drain_close(s, cid);
+            return;
+        }
+    }
+
+    /* 2. Accept newly opened logical streams and attach virtual child connections */
+    if (c->srv_mux) {
+        for (;;) {
+            long sid = px_mux_accept_stream(c->srv_mux);
+            int ch_cid;
+            if (sid <= 0) break;
+            ch_cid = pxs_alloc_virtual_child(s, cid, (unsigned)sid, 0);
+            if (ch_cid < 0) {
+                px_mux_stream_reset(c->srv_mux, (unsigned)sid);
+                continue;
+            }
+            pxs_init_child_handler(s, ch_cid);
+        }
+    } else if (c->srv_h2) {
+        int is_grpc_listener = (u->listener == PX_L_GRPC || u->listener == PX_L_GRPCC);
+        for (;;) {
+            px_h2_stream_t *hst = px_h2_accept_stream(c->srv_h2);
+            int ch_cid;
+            if (!hst) break;
+            if (u->has_auth && !pxs_h2_check_auth(u, hst->proxy_auth)) {
+                px_h2_send_status(c->srv_h2, hst->sid, "407", 1);
+                px_h2_stream_free(c->srv_h2, hst->sid);
+                continue;
+            }
+            if (is_grpc_listener) {
+                const char *wpath = u->ws_path[0] ? u->ws_path : "/px.Tunnel/Stream";
+                long wplen = tx_len(wpath, 255);
+                if (!mm_same(hst->method, "POST", 4) || hst->method[4] != 0 ||
+                    !mm_same(hst->content_type, "application/grpc", 16) ||
+                    tx_len(hst->path, 255) != wplen || !mm_same(hst->path, wpath, wplen)) {
+                    px_h2_send_status(c->srv_h2, hst->sid, "404", 1);
+                    px_h2_stream_free(c->srv_h2, hst->sid);
+                    continue;
+                }
+                ch_cid = pxs_alloc_virtual_child(s, cid, hst->sid, 1);
+                if (ch_cid < 0) {
+                    px_h2_stream_reset(c->srv_h2, hst->sid, PX_H2_EC_REFUSED);
+                    continue;
+                }
+                px_h2_send_grpc_ok(c->srv_h2, hst->sid);
+                pxs_init_child_handler(s, ch_cid);
+            } else {
+                char host[PX_URL_MAX_HOST];
+                int port = 0;
+                long alen = tx_len(hst->authority, PX_URL_MAX_HOST - 1);
+                if (!mm_same(hst->method, "CONNECT", 7) || hst->method[7] != 0 ||
+                    px_split_hostport(hst->authority, alen, host, (long)sizeof host, &port) != 0 ||
+                    !host[0] || port < 1) {
+                    px_h2_send_status(c->srv_h2, hst->sid, "400", 1);
+                    px_h2_stream_free(c->srv_h2, hst->sid);
+                    continue;
+                }
+                ch_cid = pxs_alloc_virtual_child(s, cid, hst->sid, 0);
+                if (ch_cid < 0) {
+                    px_h2_stream_reset(c->srv_h2, hst->sid, PX_H2_EC_REFUSED);
+                    continue;
+                }
+                pxs_begin_target(s, ch_cid, PX_DP_H2_CONNECT, host, port, 0, 0, 1);
+            }
+        }
+    }
+
+    /* 3. Pump data between carrier streams and their virtual child connections */
+    for (j = 0; j < PX_SRV_MAX_CONNS; j++) {
+        px_conn_t *ch = &s->conns[j];
+        if (ch->state == PX_ST_FREE || ch->parent_cid != cid) continue;
+        /* Inbound: carrier -> child->c2u */
+        if (!ch->cli_eof) {
+            if (c->srv_mux) {
+                buf_compact(&ch->c2u);
+                long sp = buf_space(&ch->c2u);
+                if (sp > 0) {
+                    long r = px_mux_stream_read(c->srv_mux, ch->stream_sid,
+                                                ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
+                    if (r > 0) { ch->c2u.len += r; ch->last_ms = now; }
+                    else if (r == 0) ch->cli_eof = 1;
+                    else if (r != -EAGAIN) { pxs_close_conn(s, j); continue; }
+                }
+            } else if (c->srv_h2) {
+                if (ch->is_grpc_stream && ch->grpc_rx) {
+                    long gsp = PX_SRV_BUF_CAP - ch->grpc_rx_len;
+                    if (gsp > 0) {
+                        long r = px_h2_stream_read(c->srv_h2, ch->stream_sid,
+                                                   ch->grpc_rx + ch->grpc_rx_len, gsp);
+                        if (r > 0) { ch->grpc_rx_len += r; ch->last_ms = now; }
+                        else if (r == 0) ch->cli_eof = 1;
+                        else if (r != -EAGAIN) { pxs_close_conn(s, j); continue; }
+                    }
+                    buf_compact(&ch->c2u);
+                    while (ch->grpc_rx_len > 0 && buf_space(&ch->c2u) > 0) {
+                        long gout = 0, gcons = 0;
+                        int gr = px_grpc_decode_chunk(ch->grpc_rx, ch->grpc_rx_len,
+                                                      ch->c2u.data + ch->c2u.off + ch->c2u.len,
+                                                      buf_space(&ch->c2u), &gout, &gcons);
+                        if (gr == 0) break;
+                        if (gr < 0) { pxs_close_conn(s, j); ch = 0; break; }
+                        ch->c2u.len += gout;
+                        if (gcons < ch->grpc_rx_len) {
+                            mm_move(ch->grpc_rx, PX_SRV_BUF_CAP, ch->grpc_rx + gcons, ch->grpc_rx_len - gcons);
+                        }
+                        ch->grpc_rx_len -= gcons;
+                    }
+                    if (!ch) continue;
+                } else {
+                    buf_compact(&ch->c2u);
+                    long sp = buf_space(&ch->c2u);
+                    if (sp > 0) {
+                        long r = px_h2_stream_read(c->srv_h2, ch->stream_sid,
+                                                   ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
+                        if (r > 0) { ch->c2u.len += r; ch->last_ms = now; }
+                        else if (r == 0) ch->cli_eof = 1;
+                        else if (r != -EAGAIN) { pxs_close_conn(s, j); continue; }
+                    }
+                }
+            }
+        }
+        /* Advance child handshake or relay */
+        if (ch->state == PX_ST_RELAY) {
+            if ((ch->c2u.len > 0 || (ch->up_stream && px_stream_wire_tx_len(ch->up_stream) > 0)) &&
+                pxs_flush_stream_tx(ch) < 0) {
+                pxs_close_conn(s, j);
+                continue;
+            }
+            if (ch->u2c.len > 0 && pxs_flush_cli_tx(ch) < 0) {
+                pxs_close_conn(s, j);
+                continue;
+            }
+            pxs_check_relay_done(s, j);
+        } else if (ch->state != PX_ST_DNS_WAIT && (ch->c2u.len > 0 || ch->cli_eof)) {
+            pxs_step_handshake(s, j);
+        }
+    }
+
+    /* 4. Flush carrier frames, sync read-pause backpressure, and handle carrier EOF */
+    pxs_carrier_drain_tx(s, cid);
+    if (c->state != PX_ST_FREE) pxs_sync_events(s, cid);
+    if (c->state != PX_ST_FREE && c->cli_eof && c->u2c.len == 0 &&
+        (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0)) {
+        pxs_close_conn(s, cid);
+    }
+}
+
+static void pxs_enter_mux_carrier(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    const px_url_t *u = &s->svcs[c->svc_idx].cfg.listener;
+    int proto = u->mux_proto > 0 ? u->mux_proto : PX_MUX_YAMUX;
+    c->srv_mux = (px_mux_t *)mm_zalloc((long)sizeof(px_mux_t));
+    if (!c->srv_mux || px_mux_init(c->srv_mux, proto, 1, sy_now_ms()) != 0) {
+        if (c->srv_mux) { mm_free(c->srv_mux); c->srv_mux = 0; }
+        pxs_close_conn(s, cid);
+        return;
+    }
+    if (u->max_streams > 0) px_mux_set_limits(c->srv_mux, u->max_streams, 0, 0);
+    c->state = PX_ST_MUX_CARRIER;
+    c->last_ms = sy_now_ms();
+    pxs_carrier_pump(s, cid);
+}
+
+static void pxs_enter_h2_carrier(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    const px_url_t *u = &s->svcs[c->svc_idx].cfg.listener;
+    c->srv_h2 = (px_h2_t *)mm_zalloc((long)sizeof(px_h2_t));
+    if (!c->srv_h2 || px_h2_init(c->srv_h2, 1) != 0) {
+        if (c->srv_h2) { mm_free(c->srv_h2); c->srv_h2 = 0; }
+        pxs_close_conn(s, cid);
+        return;
+    }
+    if (u->max_streams > 0) px_h2_set_limits(c->srv_h2, u->max_streams, 0, 0, -1, 0);
+    c->state = PX_ST_H2_CARRIER;
+    c->last_ms = sy_now_ms();
+    pxs_carrier_pump(s, cid);
+}
+
 /* Enter the post-PROXY-protocol pipeline: enforce Admission, then dispatch into TLS/WS/handler. */
 static void pxs_enter_post_pp(px_srv_t *s, int cid) {
     px_conn_t *c = &s->conns[cid];
@@ -1260,16 +1723,27 @@ static void pxs_enter_post_pp(px_srv_t *s, int cid) {
         }
     }
 
-    if (u->listener == PX_L_TLS || u->listener == PX_L_WSS) {
+    if (u->listener == PX_L_TLS || u->listener == PX_L_WSS ||
+        u->listener == PX_L_MTLS || u->listener == PX_L_MWSS ||
+        u->listener == PX_L_H2 || u->listener == PX_L_GRPC) {
         c->tls_srv = (px_tls_srv *)mm_zalloc((long)sizeof(px_tls_srv));
         if (!c->tls_srv) {
             pxs_close_conn(s, cid);
             return;
         }
         px_tlss_init(c->tls_srv, &svc->tls_cred);
+        if (u->listener == PX_L_H2 || u->listener == PX_L_GRPC) {
+            px_tlss_set_alpn(c->tls_srv, "h2");
+        }
         c->state = PX_ST_TLS_HS;
-    } else if (u->listener == PX_L_WS) {
+    } else if (u->listener == PX_L_WS || u->listener == PX_L_MWS) {
         c->state = PX_ST_WS_HDR;
+    } else if (u->listener == PX_L_MTCP) {
+        pxs_enter_mux_carrier(s, cid);
+        return;
+    } else if (u->listener == PX_L_H2C || u->listener == PX_L_GRPCC) {
+        pxs_enter_h2_carrier(s, cid);
+        return;
     } else if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP ||
                u->handler == PX_H_UNIX || u->handler == PX_H_RUNIX) {
         pxs_begin_tcp_fwd(s, cid);
@@ -1446,9 +1920,17 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 }
             }
             pxs_log_conn(s, LOG_DEBUG, "tls_handshake_ok", cid, 0, 0, 0);
-            if (u->listener == PX_L_WSS) {
+            if (u->listener == PX_L_WSS || u->listener == PX_L_MWSS) {
                 c->state = PX_ST_WS_HDR;
                 continue;
+            }
+            if (u->listener == PX_L_MTLS) {
+                pxs_enter_mux_carrier(s, cid);
+                return;
+            }
+            if (u->listener == PX_L_H2 || u->listener == PX_L_GRPC) {
+                pxs_enter_h2_carrier(s, cid);
+                return;
             }
             if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP) {
                 pxs_begin_tcp_fwd(s, cid);
@@ -1545,6 +2027,10 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                     pxs_close_conn(s, cid);
                     return;
                 }
+            }
+            if (u->listener == PX_L_MWS || u->listener == PX_L_MWSS) {
+                pxs_enter_mux_carrier(s, cid);
+                return;
             }
             if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP) {
                 pxs_begin_tcp_fwd(s, cid);
@@ -1803,20 +2289,32 @@ static void pxs_check_relay_done(px_srv_t *s, int cid) {
             c->up_shut_wr = 1;
         }
     }
-    if (c->up_eof && c->u2c.len == 0 && !c->cli_shut_wr && c->cli_fd >= 0) {
-        if (c->cli_stream) {
-            if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
-            if (px_stream_wire_tx_len(c->cli_stream) == 0) {
-                px_stream_queue_close(c->cli_stream);
+    if (c->up_eof && c->u2c.len == 0 && !c->cli_shut_wr) {
+        if (c->parent_cid >= 0) {
+            px_conn_t *p = &s->conns[c->parent_cid];
+            if (p->state == PX_ST_MUX_CARRIER && p->srv_mux && !p->srv_mux->closed) {
+                px_mux_stream_close_wr(p->srv_mux, c->stream_sid, sy_now_ms());
+            } else if (p->state == PX_ST_H2_CARRIER && p->srv_h2 && !p->srv_h2->closed) {
+                if (c->is_grpc_stream) px_h2_send_grpc_trailers(p->srv_h2, c->stream_sid, "0");
+                else px_h2_stream_write(p->srv_h2, c->stream_sid, 0, 0, 1);
+            }
+            c->cli_shut_wr = 1;
+            pxs_carrier_drain_tx(s, c->parent_cid);
+        } else if (c->cli_fd >= 0) {
+            if (c->cli_stream) {
                 if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
                 if (px_stream_wire_tx_len(c->cli_stream) == 0) {
-                    sy_shutdown(c->cli_fd, SY_SHUT_WR);
-                    c->cli_shut_wr = 1;
+                    px_stream_queue_close(c->cli_stream);
+                    if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                    if (px_stream_wire_tx_len(c->cli_stream) == 0) {
+                        sy_shutdown(c->cli_fd, SY_SHUT_WR);
+                        c->cli_shut_wr = 1;
+                    }
                 }
+            } else {
+                sy_shutdown(c->cli_fd, SY_SHUT_WR);
+                c->cli_shut_wr = 1;
             }
-        } else {
-            sy_shutdown(c->cli_fd, SY_SHUT_WR);
-            c->cli_shut_wr = 1;
         }
     }
     if (c->cli_shut_wr && c->up_shut_wr) {
@@ -1880,6 +2378,7 @@ static void pxs_on_accept(px_srv_t *s, int svc_idx) {
             c->svc_idx = svc_idx;
             c->cli_fd = cfd;
             c->up_fd = -1;
+            c->parent_cid = -1;
             c->s5_udp_fd = -1;
             c->s5_bind_fd = -1;
             c->peer_addr = peer;
@@ -1918,6 +2417,10 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
             (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0)) {
             pxs_close_conn(s, cid);
             return;
+        }
+        if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER) {
+            pxs_carrier_pump(s, cid);
+            if (c->state == PX_ST_FREE) return;
         }
         if (c->state == PX_ST_RELAY && c->up_stream && px_stream_has_buffered_rx(c->up_stream)) {
             if (pxs_drain_stream_app(c) < 0) { pxs_close_conn(s, cid); return; }
@@ -2029,6 +2532,10 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
                         return;
                     }
                 }
+            }
+            if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER) {
+                pxs_carrier_pump(s, cid);
+                return;
             }
             if (c->state == PX_ST_RELAY) {
                 if ((c->c2u.len > 0 || (c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0)) &&
@@ -2227,6 +2734,10 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
                 return;
             }
         }
+        if (c->parent_cid >= 0 && c->state != PX_ST_FREE) {
+            pxs_carrier_pump(s, c->parent_cid);
+            if (c->state == PX_ST_FREE) return;
+        }
     }
 
     if (revents & (PX_EV_READ | PX_EV_HUP)) {
@@ -2261,7 +2772,7 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
                 pxs_close_conn(s, cid);
                 return;
             }
-            if (px_stream_wire_tx_len(st) > 0 && pxs_flush_stream_tx(c) < 0) {
+            if ((c->c2u.len > 0 || px_stream_wire_tx_len(st) > 0) && pxs_flush_stream_tx(c) < 0) {
                 pxs_close_conn(s, cid);
                 return;
             }
@@ -2428,8 +2939,13 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
         {
             const px_url_t *u = &s->svcs[c->svc_idx].cfg.listener;
             long idle = u->idle_ms > 0 ? u->idle_ms : 300000;
+            if (c->state == PX_ST_MUX_CARRIER && c->srv_mux) {
+                px_mux_tick(c->srv_mux, now);
+                pxs_carrier_drain_tx(s, i);
+            }
             if (c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL &&
-                c->state != PX_ST_S5_BIND_WAIT && c->state != PX_ST_RTCP_BIND_WAIT) {
+                c->state != PX_ST_S5_BIND_WAIT && c->state != PX_ST_RTCP_BIND_WAIT &&
+                c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER) {
                 if (now >= c->deadline_ms) {
                     pxs_log_conn(s, LOG_WARN, "handshake_timeout", i, 0, 0, -ETIMEDOUT);
                     pxs_close_conn(s, i);

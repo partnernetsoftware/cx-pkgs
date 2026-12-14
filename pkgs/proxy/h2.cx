@@ -1,0 +1,1530 @@
+/* proxy.h2 -- RFC 9113 HTTP/2 framing, RFC 7541 HPACK (full static+dynamic+Huffman decode,
+ * static/no-index encode), HTTP/2 CONNECT, gRPC bidirectional stream framing, and full
+ * HTTP/2 DoS defenses (pure cx, zero libc, zero #include, zero platform #if).
+ *
+ * Security & DoS defenses (all covered by negative controls in check-h2.cx):
+ *   - Rapid Reset (CVE-2023-44487): per-connection RST_STREAM rate cap (default 32/s) -> GOAWAY(ENHANCE_YOUR_CALM).
+ *   - CONTINUATION flood: caps both consecutive CONTINUATION frame count (<= 4) and assembled
+ *     header block size (<= 16384 bytes) -> GOAWAY(ENHANCE_YOUR_CALM).
+ *   - HPACK exhaustion: dynamic table strictly <= SETTINGS_HEADER_TABLE_SIZE (<= 4096),
+ *     header list <= 32 entries, single field <= 4096 bytes, strict RFC 7541 Huffman decoder
+ *     (rejects EOS symbol, >7 pad bits, non-1 pad bits, and output overflow).
+ *   - SETTINGS & PING flood: combined per-connection control frame rate cap (default 32/s) -> GOAWAY(ENHANCE_YOUR_CALM).
+ *   - Concurrency & Flow Control: strict MAX_CONCURRENT_STREAMS (default 16) and 31-bit
+ *     WINDOW_UPDATE zero/overflow detection -> FLOW_CONTROL_ERROR.
+ */
+#pragma cx module h2
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+enum {
+    /* HTTP/2 frame types (RFC 9113 sec.6) */
+    PX_H2_FT_DATA          = 0x00,
+    PX_H2_FT_HEADERS       = 0x01,
+    PX_H2_FT_PRIORITY      = 0x02,
+    PX_H2_FT_RST_STREAM    = 0x03,
+    PX_H2_FT_SETTINGS      = 0x04,
+    PX_H2_FT_PUSH_PROMISE  = 0x05,
+    PX_H2_FT_PING          = 0x06,
+    PX_H2_FT_GOAWAY        = 0x07,
+    PX_H2_FT_WINDOW_UPDATE = 0x08,
+    PX_H2_FT_CONTINUATION  = 0x09,
+
+    /* HTTP/2 frame flags */
+    PX_H2_FL_END_STREAM    = 0x01,
+    PX_H2_FL_ACK           = 0x01,
+    PX_H2_FL_END_HEADERS   = 0x04,
+    PX_H2_FL_PADDED        = 0x08,
+    PX_H2_FL_PRIORITY      = 0x20,
+
+    /* HTTP/2 SETTINGS identifiers */
+    PX_H2_SET_HDR_TABLE    = 0x01,
+    PX_H2_SET_ENABLE_PUSH  = 0x02,
+    PX_H2_SET_MAX_STREAMS  = 0x03,
+    PX_H2_SET_INIT_WIN     = 0x04,
+    PX_H2_SET_MAX_FRAME    = 0x05,
+    PX_H2_SET_MAX_HDR_LIST = 0x06,
+
+    /* HTTP/2 error codes (RFC 9113 sec.7) */
+    PX_H2_EC_NO_ERROR      = 0x00,
+    PX_H2_EC_PROTOCOL      = 0x01,
+    PX_H2_EC_INTERNAL      = 0x02,
+    PX_H2_EC_FLOW_CONTROL  = 0x03,
+    PX_H2_EC_SETTINGS_TO   = 0x04,
+    PX_H2_EC_STREAM_CLOSED = 0x05,
+    PX_H2_EC_FRAME_SIZE    = 0x06,
+    PX_H2_EC_REFUSED       = 0x07,
+    PX_H2_EC_CANCEL        = 0x08,
+    PX_H2_EC_COMPRESSION   = 0x09,
+    PX_H2_EC_CONNECT       = 0x0a,
+    PX_H2_EC_ENHANCE_CALM  = 0x0b,
+
+    /* Hard DoS & memory bounds */
+    PX_H2_DEF_STREAMS      = 100,      /* RFC 9113 recommended >=100 default */
+    PX_H2_HARD_MAX_STREAMS = 1024,     /* Hard upper bound */
+    PX_H2_MAX_STREAMS      = 100,      /* Default concurrent stream cap */
+    PX_H2_DEF_CONN_BUF     = 8388608,  /* 8 MiB per-connection total RX buffer cap */
+    PX_H2_MAX_FRAME        = 16384,
+    PX_H2_INIT_WIN         = 65535,
+    PX_H2_MAX_WIN          = 2147483647, /* 0x7fffffff */
+    PX_H2_MAX_DTAB_SIZE    = 4096,
+    PX_H2_MAX_DTAB_ENTS    = 64,
+    PX_H2_MAX_HDR_BLOCK    = 16384,
+    PX_H2_MAX_CONTINUATIONS = 4,
+    PX_H2_MAX_HEADERS      = 32,
+    PX_H2_MAX_HDR_FIELD    = 4096,
+    PX_H2_MAX_RST_PER_SEC  = 32,
+    PX_H2_MAX_CTRL_PER_SEC = 32,
+    PX_H2_STREAM_BUF       = 32768,
+    PX_H2_TX_CAP           = 131072,
+    PX_H2_RX_CAP           = 65536,
+    PX_GRPC_MAX_MSG        = 32768,
+
+    /* Logical stream states */
+    PX_H2S_FREE            = 0,
+    PX_H2S_OPEN            = 1,
+    PX_H2S_HALF_LOC        = 2,
+    PX_H2S_HALF_REM        = 3,
+    PX_H2S_CLOSED          = 4,
+
+    /* Internal negative return codes */
+    PX_H2_ERR_PROTO        = -3201,
+    PX_H2_ERR_COMP         = -3202,
+    PX_H2_ERR_FLOW         = -3203,
+    PX_H2_ERR_FRAME_SIZE   = -3204,
+    PX_H2_ERR_ENHANCE_CALM = -3205,
+    PX_H2_ERR_OVERCAP      = -3206,
+    PX_H2_ERR_GOAWAY       = -3207
+};
+
+/* ---- RFC 7541 Appendix B canonical Huffman decode binary trie (256 internal nodes) ----
+ * Generated directly from RFC 7541 Appendix B (Kraft sum == 1).
+ * child > 0: next internal node index; child < 0: leaf symbol = (-child - 1), where 256 == EOS. */
+static const short pxh2_huff_tree[512] = {
+    66, 1, 93, 2, 104, 3, 119, 4, 144, 5, 75, 6, 123, 7, 71, 8,
+    77, 9, 73, 10, 11, 13, 12, 102, -1, -37, 127, 14, 128, 15, 98, 16,
+    -124, 17, 124, 18, 150, 19, 20, 25, 199, 21, 216, 22, 23, 162, 24, 161,
+    -2, -136, 167, 26, 41, 27, 191, 28, 211, 29, 229, 30, 31, 45, 32, 38,
+    33, 35, -255, 34, -3, -4, 36, 37, -5, -6, -7, -8, 39, 52, 40, 51,
+    -9, -12, 208, 42, 43, 165, -240, 44, -10, -143, 55, 46, 63, 47, 147, 48,
+    -250, 49, 50, 59, -11, -14, -13, -15, 53, 54, -16, -17, -18, -19, 56, 60,
+    57, 58, -20, -21, -22, -24, -23, -257, 61, 62, -25, -26, -27, -28, 64, 65,
+    -29, -30, -31, -32, 85, 67, 68, 82, 143, 69, 70, 81, -33, -38, 72, 79,
+    -34, -35, -125, 74, -36, -63, 76, 80, -39, -43, -64, 78, -40, -44, -41, -42,
+    -45, -60, -46, -47, 83, 90, 84, 89, -48, -52, 86, 130, 87, 88, -49, -50,
+    -51, -98, -53, -54, 91, 92, -55, -56, -57, -58, 99, 94, 138, 95, 142, 96,
+    97, 103, -59, -67, -61, -97, 100, 132, 101, 129, -62, -66, -65, -92, -68, -69,
+    105, 112, 106, 109, 107, 108, -70, -71, -72, -73, 110, 111, -74, -75, -76, -77,
+    113, 116, 114, 115, -78, -79, -80, -81, 117, 118, -82, -83, -84, -85, 120, 136,
+    121, 122, -86, -87, -88, -90, -89, -91, 125, 155, 126, 148, -93, -196, -94, -127,
+    -95, -126, -96, -99, 131, 135, -100, -102, 133, 134, -101, -103, -104, -105, -106, -112,
+    137, 141, -107, -108, 139, 140, -109, -110, -111, -113, -114, -119, -115, -118, -116, -117,
+    145, 146, -120, -121, -122, -123, -128, -221, -209, 149, -129, -131, 196, 151, 152, 178,
+    153, 158, -231, 154, -130, -133, 156, 175, 157, 204, -132, -163, 159, 160, -134, -135,
+    -137, -147, -138, -139, 163, 164, -140, -141, -142, -144, 166, 171, -145, -146, 168, 185,
+    169, 173, 170, 172, -148, -150, -149, -160, -151, -152, 174, 181, -153, -156, 241, 176,
+    177, 188, -154, -162, 179, 183, 180, 182, -155, -157, -158, -159, -161, -164, 184, 190,
+    -165, -170, 186, 194, 187, 189, -166, -167, -168, -173, -169, -175, -171, -174, 192, 218,
+    193, 234, -172, -207, 195, 203, -176, -181, 197, 235, 198, 202, -177, -178, 200, 206,
+    201, 205, -179, -182, -180, -210, -183, -184, -185, -195, -186, -187, 207, 210, -188, -190,
+    209, 215, -189, -192, -191, -197, 212, 224, 213, 222, 214, 221, -193, -194, -198, -232,
+    217, 243, -199, -229, 245, 219, 220, 244, -200, -208, -201, -202, 223, 228, -203, -206,
+    237, 225, 248, 226, -256, 227, -204, -205, -211, -214, 230, 249, 231, 239, 232, 233,
+    -212, -213, -215, -222, -216, -226, 236, 242, -217, -218, 238, 246, -219, -220, 240, 247,
+    -223, -224, -225, -227, -228, -230, -233, -234, -235, -236, -237, -238, -239, -241, -242, -245,
+    -243, -244, 250, 253, 251, 252, -246, -247, -248, -249, 254, 255, -251, -252, -253, -254
+};
+
+/* ---- RFC 7541 Appendix A Static Table (indices 1..61) ---- */
+static const char *const pxh2_st_name[62] = {
+    "",
+    ":authority", ":method", ":method", ":path", ":path",
+    ":scheme", ":scheme", ":status", ":status", ":status",
+    ":status", ":status", ":status", ":status", "accept-charset",
+    "accept-encoding", "accept-language", "accept-ranges", "accept", "access-control-allow-origin",
+    "age", "allow", "authorization", "cache-control", "content-disposition",
+    "content-encoding", "content-language", "content-length", "content-location", "content-range",
+    "content-type", "cookie", "date", "etag", "expect",
+    "expires", "from", "host", "if-match", "if-modified-since",
+    "if-none-match", "if-range", "if-unmodified-since", "last-modified", "link",
+    "location", "max-forwards", "proxy-authenticate", "proxy-authorization", "range",
+    "referer", "refresh", "retry-after", "server", "set-cookie",
+    "strict-transport-security", "transfer-encoding", "user-agent", "vary", "via",
+    "www-authenticate"
+};
+
+static const char *const pxh2_st_val[62] = {
+    "",
+    "", "GET", "POST", "/", "/index.html",
+    "http", "https", "200", "204", "206",
+    "304", "400", "404", "500", "",
+    "gzip, deflate", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    "", "", "", "", "",
+    ""
+};
+
+typedef struct {
+    char *name;
+    long nlen;
+    char *val;
+    long vlen;
+} px_hpack_ent_t;
+
+typedef struct {
+    px_hpack_ent_t ents[PX_H2_MAX_DTAB_ENTS];
+    int count;          /* ents[0] is newest (index 62) */
+    long size;          /* sum of (nlen + vlen + 32) */
+    long max_size;      /* current dynamic table limit */
+    long agreed_max;    /* peer SETTINGS_HEADER_TABLE_SIZE ceiling (<= PX_H2_MAX_DTAB_SIZE) */
+} px_hpack_t;
+
+typedef struct {
+    char name[128];
+    long nlen;
+    char val[512];
+    long vlen;
+} px_h2_hdr_t;
+
+typedef struct {
+    px_h2_hdr_t items[PX_H2_MAX_HEADERS];
+    int count;
+} px_h2_hdrs_t;
+
+typedef struct {
+    int state;
+    unsigned sid;
+    int accepted;
+    int headers_ready;
+    int reset;
+    unsigned reset_code;
+    int peer_eof;
+    int local_eof;
+    long send_win;
+    long recv_win;
+    long rx_consumed;
+    /* Parsed request / response metadata */
+    char method[16];
+    char scheme[16];
+    char authority[256];
+    char path[256];
+    char status[16];
+    char content_type[64];
+    char proxy_auth[256];
+    char grpc_status[16];
+    unsigned char *rx;
+    long rx_off;
+    long rx_len;
+} px_h2_stream_t;
+
+typedef struct {
+    int is_server;
+    int preface_done;
+    int closed;
+    int close_err;
+    unsigned goaway_sent_code;
+    int goaway_sent;
+    int goaway_recvd;
+    unsigned peer_goaway_code;
+    unsigned next_sid;
+    unsigned last_peer_sid;
+    long conn_send_win;
+    long conn_recv_win;
+    long conn_rx_consumed;
+    long peer_init_win;
+    int max_streams;
+    int streams_cap;
+    long max_conn_buf;
+    long conn_buf_bytes;
+    int rx_paused;
+    int max_rst_per_sec;
+    int max_ctrl_per_sec;
+    int max_continuations;
+    long max_hdr_block;
+    /* Rate limiters (1000ms windows) */
+    long rst_win_ms;
+    int rst_win_cnt;
+    long ctrl_win_ms;
+    int ctrl_win_cnt;
+    /* CONTINUATION reassembly state */
+    unsigned expect_cont_sid;
+    int cont_count;
+    int hdr_end_stream;
+    unsigned char *hdr_acc;
+    long hdr_acc_len;
+    /* Ping tracking */
+    int pongs_recvd;
+    unsigned char last_pong[8];
+    /* HPACK decoder state */
+    px_hpack_t hpack_dec;
+    /* Wire buffers & streams */
+    unsigned char *rx_wire;
+    long rx_len;
+    unsigned char *tx_wire;
+    long tx_off;
+    long tx_len;
+    px_h2_stream_t *streams;
+} px_h2_t;
+
+static const char pxh2_preface[24] = {
+    'P','R','I',' ','*',' ','H','T','T','P','/','2','.','0','\r','\n',
+    '\r','\n','S','M','\r','\n','\r','\n'
+};
+
+static void pxh2_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static unsigned pxh2_be16(const unsigned char *p) {
+    return (((unsigned)p[0]) << 8) | (unsigned)p[1];
+}
+static unsigned pxh2_be24(const unsigned char *p) {
+    return (((unsigned)p[0]) << 16) | (((unsigned)p[1]) << 8) | (unsigned)p[2];
+}
+static unsigned pxh2_be32(const unsigned char *p) {
+    return (((unsigned)p[0]) << 24) | (((unsigned)p[1]) << 16) |
+           (((unsigned)p[2]) << 8)  | (unsigned)p[3];
+}
+static void pxh2_put_be16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)((v >> 8) & 0xffU);
+    p[1] = (unsigned char)(v & 0xffU);
+}
+static void pxh2_put_be24(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)((v >> 16) & 0xffU);
+    p[1] = (unsigned char)((v >> 8) & 0xffU);
+    p[2] = (unsigned char)(v & 0xffU);
+}
+static void pxh2_put_be32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)((v >> 24) & 0xffU);
+    p[1] = (unsigned char)((v >> 16) & 0xffU);
+    p[2] = (unsigned char)((v >> 8) & 0xffU);
+    p[3] = (unsigned char)(v & 0xffU);
+}
+
+static void pxh2_copy_str(char *dst, long cap, const char *src, long slen) {
+    long n;
+    if (!dst || cap <= 0) return;
+    if (!src || slen <= 0) { dst[0] = 0; return; }
+    n = slen < cap - 1 ? slen : cap - 1;
+    mm_copy(dst, cap, src, n);
+    dst[n] = 0;
+}
+
+/* ---- RFC 7541 Huffman Decoder ---- */
+int px_hpack_huff_decode(const unsigned char *in, long in_len, char *out, long cap, long *out_len) {
+    long pos = 0, i;
+    int node = 0;
+    int bits_in_cur = 0;
+    int pad_all_ones = 1;
+    if (!out || cap <= 0 || !out_len || in_len < 0 || (in_len > 0 && !in)) return PX_H2_ERR_COMP;
+    for (i = 0; i < in_len; i++) {
+        unsigned byte = (unsigned)in[i];
+        int shift;
+        for (shift = 7; shift >= 0; shift--) {
+            int bit = (int)((byte >> shift) & 1U);
+            int nxt;
+            if (node == 0) {
+                bits_in_cur = 0;
+                pad_all_ones = 1;
+            }
+            bits_in_cur++;
+            if (bit == 0) pad_all_ones = 0;
+            nxt = (int)pxh2_huff_tree[node * 2 + bit];
+            if (nxt < 0) {
+                int sym = -nxt - 1;
+                if (sym == 256) return PX_H2_ERR_COMP; /* EOS must never appear in stream */
+                if (pos >= cap - 1) return PX_H2_ERR_COMP; /* enforce output cap */
+                out[pos++] = (char)(unsigned char)sym;
+                node = 0;
+                bits_in_cur = 0;
+                pad_all_ones = 1;
+            } else {
+                node = nxt;
+            }
+        }
+    }
+    /* Remaining padding bits must be <= 7 bits and strictly all 1s (MSB of EOS) */
+    if (node != 0) {
+        if (bits_in_cur > 7 || !pad_all_ones) return PX_H2_ERR_COMP;
+    }
+    out[pos] = 0;
+    *out_len = pos;
+    return 0;
+}
+
+/* ---- RFC 7541 Dynamic Table & Integer/String Codecs ---- */
+void px_hpack_init(px_hpack_t *hp, long agreed_max) {
+    if (!hp) return;
+    pxh2_zero(hp, (long)sizeof(*hp));
+    if (agreed_max < 0 || agreed_max > PX_H2_MAX_DTAB_SIZE) agreed_max = PX_H2_MAX_DTAB_SIZE;
+    hp->agreed_max = agreed_max;
+    hp->max_size = agreed_max;
+}
+
+void px_hpack_free(px_hpack_t *hp) {
+    int i;
+    if (!hp) return;
+    for (i = 0; i < hp->count && i < PX_H2_MAX_DTAB_ENTS; i++) {
+        if (hp->ents[i].name) mm_free(hp->ents[i].name);
+        if (hp->ents[i].val) mm_free(hp->ents[i].val);
+    }
+    pxh2_zero(hp, (long)sizeof(*hp));
+}
+
+static void pxhp_evict_to(px_hpack_t *hp, long target) {
+    while (hp->count > 0 && hp->size > target) {
+        int last = hp->count - 1;
+        long esz = hp->ents[last].nlen + hp->ents[last].vlen + 32;
+        if (hp->ents[last].name) mm_free(hp->ents[last].name);
+        if (hp->ents[last].val) mm_free(hp->ents[last].val);
+        hp->ents[last].name = 0;
+        hp->ents[last].val = 0;
+        hp->size -= esz;
+        hp->count--;
+    }
+    if (hp->count == 0) hp->size = 0;
+}
+
+static int pxhp_add(px_hpack_t *hp, const char *name, long nlen, const char *val, long vlen) {
+    long esz = nlen + vlen + 32;
+    char *nb, *vb;
+    int i;
+    if (esz > hp->max_size) {
+        pxhp_evict_to(hp, 0);
+        return 0;
+    }
+    pxhp_evict_to(hp, hp->max_size - esz);
+    if (hp->count >= PX_H2_MAX_DTAB_ENTS) {
+        /* Evict oldest entry to stay within bounded slot cap */
+        int last = hp->count - 1;
+        long lsz = hp->ents[last].nlen + hp->ents[last].vlen + 32;
+        if (hp->ents[last].name) mm_free(hp->ents[last].name);
+        if (hp->ents[last].val) mm_free(hp->ents[last].val);
+        hp->size -= lsz;
+        hp->count--;
+    }
+    nb = (char *)mm_alloc((unsigned long)(nlen + 1));
+    vb = (char *)mm_alloc((unsigned long)(vlen + 1));
+    if (!nb || !vb) {
+        if (nb) mm_free(nb);
+        if (vb) mm_free(vb);
+        return -ENOMEM;
+    }
+    if (nlen > 0) mm_copy(nb, nlen + 1, name, nlen);
+    nb[nlen] = 0;
+    if (vlen > 0) mm_copy(vb, vlen + 1, val, vlen);
+    vb[vlen] = 0;
+    for (i = hp->count; i > 0; i--) hp->ents[i] = hp->ents[i - 1];
+    hp->ents[0].name = nb;
+    hp->ents[0].nlen = nlen;
+    hp->ents[0].val = vb;
+    hp->ents[0].vlen = vlen;
+    hp->count++;
+    hp->size += esz;
+    return 0;
+}
+
+static int pxhp_get(const px_hpack_t *hp, long idx,
+                    const char **name, long *nlen, const char **val, long *vlen) {
+    if (idx <= 0) return PX_H2_ERR_COMP;
+    if (idx <= 61) {
+        *name = pxh2_st_name[idx];
+        *nlen = tx_len(*name, 64);
+        *val = pxh2_st_val[idx];
+        *vlen = tx_len(*val, 64);
+        return 0;
+    }
+    {
+        long di = idx - 62;
+        if (!hp || di < 0 || di >= hp->count) return PX_H2_ERR_COMP;
+        *name = hp->ents[di].name;
+        *nlen = hp->ents[di].nlen;
+        *val = hp->ents[di].val;
+        *vlen = hp->ents[di].vlen;
+        return 0;
+    }
+}
+
+static int pxhp_dec_int(const unsigned char *buf, long len, long *pos, int prefix_bits, long *out) {
+    unsigned mask = (1U << prefix_bits) - 1U;
+    unsigned v;
+    long m = 0, val;
+    if (*pos >= len) return PX_H2_ERR_COMP;
+    v = (unsigned)buf[(*pos)++] & mask;
+    if (v < mask) {
+        *out = (long)v;
+        return 0;
+    }
+    val = (long)v;
+    for (;;) {
+        unsigned b;
+        if (*pos >= len || m > 28) return PX_H2_ERR_COMP;
+        b = (unsigned)buf[(*pos)++];
+        val += (long)(b & 0x7fU) << m;
+        m += 7;
+        if ((b & 0x80U) == 0) break;
+    }
+    *out = val;
+    return 0;
+}
+
+static int pxhp_dec_str(const unsigned char *buf, long len, long *pos, char *out, long cap, long *out_len) {
+    int huff;
+    long slen = 0;
+    if (*pos >= len) return PX_H2_ERR_COMP;
+    huff = (buf[*pos] & 0x80U) ? 1 : 0;
+    if (pxhp_dec_int(buf, len, pos, 7, &slen) != 0) return PX_H2_ERR_COMP;
+    if (slen < 0 || *pos + slen > len || slen > PX_H2_MAX_HDR_FIELD) return PX_H2_ERR_COMP;
+    if (huff) {
+        int rc = px_hpack_huff_decode(buf + *pos, slen, out, cap, out_len);
+        *pos += slen;
+        return rc;
+    }
+    if (slen >= cap) return PX_H2_ERR_COMP;
+    if (slen > 0) mm_copy(out, cap, buf + *pos, slen);
+    out[slen] = 0;
+    *out_len = slen;
+    *pos += slen;
+    return 0;
+}
+
+/* Decode an HPACK header block into OUT. Enforces header count, field size, and dynamic table limits. */
+int px_hpack_decode(px_hpack_t *hp, const unsigned char *block, long blen, px_h2_hdrs_t *out) {
+    long pos = 0;
+    int seen_header = 0;
+    char *tmp_n = 0, *tmp_v = 0;
+    int rc = 0;
+
+    if (!hp || !out || blen < 0 || (blen > 0 && !block)) return PX_H2_ERR_COMP;
+    out->count = 0;
+    tmp_n = (char *)mm_alloc(PX_H2_MAX_HDR_FIELD + 1);
+    tmp_v = (char *)mm_alloc(PX_H2_MAX_HDR_FIELD + 1);
+    if (!tmp_n || !tmp_v) {
+        if (tmp_n) mm_free(tmp_n);
+        if (tmp_v) mm_free(tmp_v);
+        return -ENOMEM;
+    }
+
+    while (pos < blen) {
+        unsigned b = (unsigned)block[pos];
+        const char *name = 0, *val = 0;
+        long nlen = 0, vlen = 0, idx = 0;
+
+        if ((b & 0xe0U) == 0x20U) {
+            /* Dynamic table size update (RFC 7541 sec.6.3): must precede headers and <= agreed_max */
+            long nsz = 0;
+            if (seen_header) { rc = PX_H2_ERR_COMP; goto done; }
+            if (pxhp_dec_int(block, blen, &pos, 5, &nsz) != 0) { rc = PX_H2_ERR_COMP; goto done; }
+            if (nsz < 0 || nsz > hp->agreed_max) { rc = PX_H2_ERR_COMP; goto done; }
+            hp->max_size = nsz;
+            pxhp_evict_to(hp, nsz);
+            continue;
+        }
+        seen_header = 1;
+        if (out->count >= PX_H2_MAX_HEADERS) { rc = PX_H2_ERR_COMP; goto done; }
+
+        if (b & 0x80U) {
+            /* Indexed Header Field (sec.6.1) */
+            if (pxhp_dec_int(block, blen, &pos, 7, &idx) != 0) { rc = PX_H2_ERR_COMP; goto done; }
+            if (pxhp_get(hp, idx, &name, &nlen, &val, &vlen) != 0) { rc = PX_H2_ERR_COMP; goto done; }
+        } else {
+            int do_index = (b & 0x40U) ? 1 : 0;
+            int pbits = do_index ? 6 : 4;
+            if (pxhp_dec_int(block, blen, &pos, pbits, &idx) != 0) { rc = PX_H2_ERR_COMP; goto done; }
+            if (idx > 0) {
+                const char *dv = 0;
+                long dvl = 0;
+                if (pxhp_get(hp, idx, &name, &nlen, &dv, &dvl) != 0) { rc = PX_H2_ERR_COMP; goto done; }
+                /* Copy name out before pxhp_add potentially mutates dynamic table */
+                if (nlen > PX_H2_MAX_HDR_FIELD) { rc = PX_H2_ERR_COMP; goto done; }
+                mm_copy(tmp_n, PX_H2_MAX_HDR_FIELD + 1, name, nlen);
+                tmp_n[nlen] = 0;
+                name = tmp_n;
+            } else {
+                if (pxhp_dec_str(block, blen, &pos, tmp_n, PX_H2_MAX_HDR_FIELD + 1, &nlen) != 0) {
+                    rc = PX_H2_ERR_COMP; goto done;
+                }
+                name = tmp_n;
+            }
+            if (pxhp_dec_str(block, blen, &pos, tmp_v, PX_H2_MAX_HDR_FIELD + 1, &vlen) != 0) {
+                rc = PX_H2_ERR_COMP; goto done;
+            }
+            val = tmp_v;
+            if (do_index) {
+                if (pxhp_add(hp, name, nlen, val, vlen) != 0) { rc = -ENOMEM; goto done; }
+            }
+        }
+
+        {
+            px_h2_hdr_t *dst = &out->items[out->count++];
+            pxh2_copy_str(dst->name, (long)sizeof dst->name, name, nlen);
+            dst->nlen = tx_len(dst->name, (long)sizeof dst->name - 1);
+            pxh2_copy_str(dst->val, (long)sizeof dst->val, val, vlen);
+            dst->vlen = tx_len(dst->val, (long)sizeof dst->val - 1);
+        }
+    }
+
+done:
+    mm_free(tmp_n);
+    mm_free(tmp_v);
+    return rc;
+}
+
+/* ---- HPACK Static-Table + Literal-Without-Indexing Encoder (per 2:cc ruling #1) ---- */
+static long pxhp_enc_int(unsigned char *out, long cap, long pos, unsigned prefix_byte, int pbits, long val) {
+    unsigned maxp = (1U << pbits) - 1U;
+    if (pos >= cap) return -ENOBUFS;
+    if ((unsigned long)val < (unsigned long)maxp) {
+        out[pos++] = (unsigned char)(prefix_byte | (unsigned)val);
+        return pos;
+    }
+    out[pos++] = (unsigned char)(prefix_byte | maxp);
+    val -= (long)maxp;
+    while (val >= 128) {
+        if (pos >= cap) return -ENOBUFS;
+        out[pos++] = (unsigned char)((val & 0x7f) | 0x80);
+        val >>= 7;
+    }
+    if (pos >= cap) return -ENOBUFS;
+    out[pos++] = (unsigned char)val;
+    return pos;
+}
+
+static long pxhp_enc_str(unsigned char *out, long cap, long pos, const char *s, long slen) {
+    pos = pxhp_enc_int(out, cap, pos, 0x00U, 7, slen);
+    if (pos < 0 || pos + slen > cap) return -ENOBUFS;
+    if (slen > 0) mm_copy(out + pos, cap - pos, s, slen);
+    return pos + slen;
+}
+
+long px_hpack_encode_hdr(unsigned char *out, long cap, long pos,
+                         const char *name, const char *val) {
+    long nlen = tx_len(name, 256), vlen = tx_len(val, 1024);
+    int i, name_idx = 0;
+    for (i = 1; i <= 61; i++) {
+        long sn = tx_len(pxh2_st_name[i], 64);
+        if (sn == nlen && mm_same(pxh2_st_name[i], name, nlen)) {
+            long sv = tx_len(pxh2_st_val[i], 64);
+            if (sv == vlen && mm_same(pxh2_st_val[i], val, vlen)) {
+                return pxhp_enc_int(out, cap, pos, 0x80U, 7, i);
+            }
+            if (!name_idx) name_idx = i;
+        }
+    }
+    if (name_idx > 0) {
+        pos = pxhp_enc_int(out, cap, pos, 0x00U, 4, name_idx);
+        if (pos < 0) return pos;
+        return pxhp_enc_str(out, cap, pos, val, vlen);
+    }
+    pos = pxhp_enc_int(out, cap, pos, 0x00U, 4, 0);
+    if (pos < 0) return pos;
+    pos = pxhp_enc_str(out, cap, pos, name, nlen);
+    if (pos < 0) return pos;
+    return pxhp_enc_str(out, cap, pos, val, vlen);
+}
+
+/* ---- HTTP/2 Framing & Connection Engine ---- */
+
+static void pxh2_compact_tx(px_h2_t *h) {
+    if (h->tx_off > 0) {
+        if (h->tx_len > 0) mm_move(h->tx_wire, PX_H2_TX_CAP, h->tx_wire + h->tx_off, h->tx_len);
+        h->tx_off = 0;
+    }
+}
+
+static int pxh2_tx_raw(px_h2_t *h, const unsigned char *data, long n) {
+    if (n <= 0) return 0;
+    pxh2_compact_tx(h);
+    if (h->tx_len + n > PX_H2_TX_CAP) return -ENOBUFS;
+    mm_copy(h->tx_wire + h->tx_len, PX_H2_TX_CAP - h->tx_len, data, n);
+    h->tx_len += n;
+    return 0;
+}
+
+int px_h2_emit_frame(px_h2_t *h, int type, unsigned flags, unsigned sid,
+                     const unsigned char *payload, long plen) {
+    unsigned char hdr[9];
+    if (!h || plen < 0 || plen > PX_H2_MAX_FRAME || (plen > 0 && !payload)) return -EINVAL;
+    pxh2_compact_tx(h);
+    if (h->tx_len + 9 + plen > PX_H2_TX_CAP) return -ENOBUFS;
+    pxh2_put_be24(hdr, (unsigned)plen);
+    hdr[3] = (unsigned char)type;
+    hdr[4] = (unsigned char)flags;
+    pxh2_put_be32(hdr + 5, sid & 0x7fffffffU);
+    mm_copy(h->tx_wire + h->tx_len, PX_H2_TX_CAP - h->tx_len, hdr, 9);
+    h->tx_len += 9;
+    if (plen > 0) {
+        mm_copy(h->tx_wire + h->tx_len, PX_H2_TX_CAP - h->tx_len, payload, plen);
+        h->tx_len += plen;
+    }
+    return 0;
+}
+
+static int pxh2_emit_settings(px_h2_t *h) {
+    unsigned char pl[24];
+    pxh2_put_be16(pl + 0, PX_H2_SET_HDR_TABLE);   pxh2_put_be32(pl + 2, PX_H2_MAX_DTAB_SIZE);
+    pxh2_put_be16(pl + 6, PX_H2_SET_ENABLE_PUSH); pxh2_put_be32(pl + 8, 0U);
+    pxh2_put_be16(pl + 12, PX_H2_SET_MAX_STREAMS); pxh2_put_be32(pl + 14, (unsigned)h->max_streams);
+    pxh2_put_be16(pl + 18, PX_H2_SET_INIT_WIN);   pxh2_put_be32(pl + 20, PX_H2_INIT_WIN);
+    return px_h2_emit_frame(h, PX_H2_FT_SETTINGS, 0, 0, pl, 24);
+}
+
+static void pxh2_fail_goaway(px_h2_t *h, unsigned ec, int err_code) {
+    unsigned char pl[8];
+    if (!h->goaway_sent) {
+        pxh2_put_be32(pl, h->last_peer_sid & 0x7fffffffU);
+        pxh2_put_be32(pl + 4, ec);
+        px_h2_emit_frame(h, PX_H2_FT_GOAWAY, 0, 0, pl, 8);
+        h->goaway_sent = 1;
+        h->goaway_sent_code = ec;
+    }
+    h->closed = 1;
+    h->close_err = err_code;
+}
+
+static void pxh2_emit_rst(px_h2_t *h, unsigned sid, unsigned ec) {
+    unsigned char pl[4];
+    pxh2_put_be32(pl, ec);
+    px_h2_emit_frame(h, PX_H2_FT_RST_STREAM, 0, sid, pl, 4);
+}
+
+static px_h2_stream_t *pxh2_find(px_h2_t *h, unsigned sid) {
+    int i;
+    if (!h || !h->streams || sid == 0) return 0;
+    for (i = 0; i < h->streams_cap; i++) {
+        if (h->streams[i].state != PX_H2S_FREE && h->streams[i].sid == sid) {
+            return &h->streams[i];
+        }
+    }
+    return 0;
+}
+
+static int pxh2_active_count(const px_h2_t *h) {
+    int i, cnt = 0;
+    if (!h || !h->streams) return 0;
+    for (i = 0; i < h->streams_cap; i++) {
+        if (h->streams[i].state != PX_H2S_FREE && h->streams[i].state != PX_H2S_CLOSED) cnt++;
+    }
+    return cnt;
+}
+
+static px_h2_stream_t *pxh2_alloc_stream(px_h2_t *h, unsigned sid, int accepted) {
+    int i;
+    if (!h || !h->streams) return 0;
+    if (pxh2_active_count(h) >= h->max_streams) return 0;
+    for (i = 0; i < h->streams_cap; i++) {
+        if (h->streams[i].state == PX_H2S_FREE) {
+            px_h2_stream_t *st = &h->streams[i];
+            pxh2_zero(st, (long)sizeof(*st));
+            /* Lazy RX allocation: buffer allocated on first DATA frame within conn_buf cap */
+            st->state = PX_H2S_OPEN;
+            st->sid = sid;
+            st->accepted = accepted;
+            st->send_win = h->peer_init_win;
+            st->recv_win = PX_H2_INIT_WIN;
+            return st;
+        }
+    }
+    return 0;
+}
+
+void px_h2_stream_free(px_h2_t *h, unsigned sid) {
+    px_h2_stream_t *st = pxh2_find(h, sid);
+    if (!st) return;
+    if (h && st->rx_len > 0) {
+        h->conn_buf_bytes -= st->rx_len;
+        if (h->conn_buf_bytes < 0) h->conn_buf_bytes = 0;
+        if (h->conn_buf_bytes < h->max_conn_buf) h->rx_paused = 0;
+    }
+    if (st->rx) { mm_free(st->rx); st->rx = 0; }
+    st->rx_off = 0;
+    st->rx_len = 0;
+    st->state = PX_H2S_FREE;
+    st->sid = 0;
+}
+
+int px_h2_init(px_h2_t *h, int is_server) {
+    if (!h) return -EINVAL;
+    pxh2_zero(h, (long)sizeof(*h));
+    h->is_server = is_server ? 1 : 0;
+    h->next_sid = is_server ? 2U : 1U;
+    h->conn_send_win = PX_H2_INIT_WIN;
+    h->conn_recv_win = PX_H2_INIT_WIN;
+    h->peer_init_win = PX_H2_INIT_WIN;
+    h->max_streams = PX_H2_DEF_STREAMS;
+    h->streams_cap = PX_H2_DEF_STREAMS;
+    h->max_conn_buf = PX_H2_DEF_CONN_BUF;
+    h->max_rst_per_sec = PX_H2_MAX_RST_PER_SEC;
+    h->max_ctrl_per_sec = PX_H2_MAX_CTRL_PER_SEC;
+    h->max_continuations = PX_H2_MAX_CONTINUATIONS;
+    h->max_hdr_block = PX_H2_MAX_HDR_BLOCK;
+    px_hpack_init(&h->hpack_dec, PX_H2_MAX_DTAB_SIZE);
+
+    h->rx_wire = (unsigned char *)mm_alloc(PX_H2_RX_CAP);
+    h->tx_wire = (unsigned char *)mm_alloc(PX_H2_TX_CAP);
+    h->hdr_acc = (unsigned char *)mm_alloc(PX_H2_MAX_HDR_BLOCK);
+    h->streams = (px_h2_stream_t *)mm_zalloc((long)sizeof(px_h2_stream_t) * h->streams_cap);
+    if (!h->rx_wire || !h->tx_wire || !h->hdr_acc || !h->streams) {
+        if (h->rx_wire) mm_free(h->rx_wire);
+        if (h->tx_wire) mm_free(h->tx_wire);
+        if (h->hdr_acc) mm_free(h->hdr_acc);
+        if (h->streams) mm_free(h->streams);
+        pxh2_zero(h, (long)sizeof(*h));
+        return -ENOMEM;
+    }
+
+    if (!h->is_server) {
+        pxh2_tx_raw(h, (const unsigned char *)pxh2_preface, 24);
+        h->preface_done = 1;
+    }
+    pxh2_emit_settings(h);
+    return 0;
+}
+
+void px_h2_free(px_h2_t *h) {
+    int i;
+    if (!h) return;
+    if (h->streams) {
+        for (i = 0; i < h->streams_cap; i++) {
+            if (h->streams[i].rx) mm_free(h->streams[i].rx);
+        }
+        mm_free(h->streams);
+    }
+    if (h->rx_wire) mm_free(h->rx_wire);
+    if (h->tx_wire) mm_free(h->tx_wire);
+    if (h->hdr_acc) mm_free(h->hdr_acc);
+    px_hpack_free(&h->hpack_dec);
+    pxh2_zero(h, (long)sizeof(*h));
+}
+
+void px_h2_set_limits(px_h2_t *h, int max_streams, int max_rst_per_sec,
+                      int max_ctrl_per_sec, int max_continuations, long max_hdr_block) {
+    int ms_changed = 0;
+    if (!h) return;
+    if (max_streams > 0 && max_streams <= PX_H2_HARD_MAX_STREAMS) {
+        if (max_streams > h->streams_cap) {
+            px_h2_stream_t *ns = (px_h2_stream_t *)mm_zalloc((long)sizeof(px_h2_stream_t) * max_streams);
+            if (ns) {
+                mm_copy(ns, (long)sizeof(px_h2_stream_t) * max_streams,
+                        h->streams, (long)sizeof(px_h2_stream_t) * h->streams_cap);
+                mm_free(h->streams);
+                h->streams = ns;
+                h->streams_cap = max_streams;
+                h->max_streams = max_streams;
+                ms_changed = 1;
+            }
+        } else {
+            if (h->max_streams != max_streams) ms_changed = 1;
+            h->max_streams = max_streams;
+        }
+    }
+    if (max_rst_per_sec > 0) h->max_rst_per_sec = max_rst_per_sec;
+    if (max_ctrl_per_sec > 0) h->max_ctrl_per_sec = max_ctrl_per_sec;
+    if (max_continuations >= 0) h->max_continuations = max_continuations;
+    if (max_hdr_block >= 256 && max_hdr_block <= PX_H2_MAX_HDR_BLOCK) h->max_hdr_block = max_hdr_block;
+    if (ms_changed && !h->closed) pxh2_emit_settings(h);
+}
+
+void px_h2_set_conn_buf(px_h2_t *h, long max_conn_buf) {
+    if (!h) return;
+    if (max_conn_buf >= 1024 && max_conn_buf <= 67108864L) {
+        h->max_conn_buf = max_conn_buf;
+        if (h->conn_buf_bytes < h->max_conn_buf) h->rx_paused = 0;
+    }
+}
+
+int px_h2_can_read_wire(const px_h2_t *h) {
+    if (!h || h->closed) return 0;
+    if (h->rx_paused || h->conn_buf_bytes >= h->max_conn_buf) return 0;
+    return h->rx_len < PX_H2_RX_CAP;
+}
+
+static void pxh2_apply_headers(px_h2_stream_t *st, const px_h2_hdrs_t *hdrs) {
+    int i;
+    for (i = 0; i < hdrs->count; i++) {
+        const px_h2_hdr_t *hd = &hdrs->items[i];
+        if (hd->nlen == 7 && mm_same(hd->name, ":method", 7)) {
+            pxh2_copy_str(st->method, (long)sizeof st->method, hd->val, hd->vlen);
+        } else if (hd->nlen == 7 && mm_same(hd->name, ":scheme", 7)) {
+            pxh2_copy_str(st->scheme, (long)sizeof st->scheme, hd->val, hd->vlen);
+        } else if (hd->nlen == 10 && mm_same(hd->name, ":authority", 10)) {
+            pxh2_copy_str(st->authority, (long)sizeof st->authority, hd->val, hd->vlen);
+        } else if (hd->nlen == 5 && mm_same(hd->name, ":path", 5)) {
+            pxh2_copy_str(st->path, (long)sizeof st->path, hd->val, hd->vlen);
+        } else if (hd->nlen == 7 && mm_same(hd->name, ":status", 7)) {
+            pxh2_copy_str(st->status, (long)sizeof st->status, hd->val, hd->vlen);
+        } else if (hd->nlen == 12 && mm_same(hd->name, "content-type", 12)) {
+            pxh2_copy_str(st->content_type, (long)sizeof st->content_type, hd->val, hd->vlen);
+        } else if (hd->nlen == 19 && mm_same(hd->name, "proxy-authorization", 19)) {
+            pxh2_copy_str(st->proxy_auth, (long)sizeof st->proxy_auth, hd->val, hd->vlen);
+        } else if (hd->nlen == 11 && mm_same(hd->name, "grpc-status", 11)) {
+            pxh2_copy_str(st->grpc_status, (long)sizeof st->grpc_status, hd->val, hd->vlen);
+        }
+    }
+    st->headers_ready = 1;
+}
+
+static int pxh2_finish_header_block(px_h2_t *h, unsigned sid) {
+    px_h2_hdrs_t *hdrs = (px_h2_hdrs_t *)mm_alloc((unsigned long)sizeof(px_h2_hdrs_t));
+    px_h2_stream_t *st;
+    int rc;
+    if (!hdrs) return -ENOMEM;
+    rc = px_hpack_decode(&h->hpack_dec, h->hdr_acc, h->hdr_acc_len, hdrs);
+    h->expect_cont_sid = 0;
+    h->hdr_acc_len = 0;
+    h->cont_count = 0;
+    if (rc != 0) {
+        mm_free(hdrs);
+        pxh2_fail_goaway(h, PX_H2_EC_COMPRESSION, PX_H2_ERR_COMP);
+        return PX_H2_ERR_COMP;
+    }
+
+    st = pxh2_find(h, sid);
+    if (!st) {
+        if (h->is_server) {
+            if ((sid & 1U) == 0 || sid <= h->last_peer_sid || h->goaway_sent) {
+                mm_free(hdrs);
+                pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO);
+                return PX_H2_ERR_PROTO;
+            }
+            st = pxh2_alloc_stream(h, sid, 0);
+            if (!st) {
+                mm_free(hdrs);
+                pxh2_emit_rst(h, sid, PX_H2_EC_REFUSED);
+                return PX_H2_ERR_OVERCAP;
+            }
+            h->last_peer_sid = sid;
+        } else {
+            mm_free(hdrs);
+            return 0; /* ignore late response headers on closed stream */
+        }
+    }
+    pxh2_apply_headers(st, hdrs);
+    if (h->hdr_end_stream) {
+        st->peer_eof = 1;
+        if (st->local_eof) st->state = PX_H2S_CLOSED;
+        else st->state = PX_H2S_HALF_REM;
+    }
+    mm_free(hdrs);
+    return 0;
+}
+
+static int pxh2_check_ctrl_rate(px_h2_t *h, long now_ms) {
+    if (h->ctrl_win_ms == 0 || now_ms - h->ctrl_win_ms >= 1000) {
+        h->ctrl_win_ms = now_ms;
+        h->ctrl_win_cnt = 1;
+        return 0;
+    }
+    h->ctrl_win_cnt++;
+    if (h->ctrl_win_cnt > h->max_ctrl_per_sec) {
+        pxh2_fail_goaway(h, PX_H2_EC_ENHANCE_CALM, PX_H2_ERR_ENHANCE_CALM);
+        return PX_H2_ERR_ENHANCE_CALM;
+    }
+    return 0;
+}
+
+static int pxh2_handle_frame(px_h2_t *h, int ftype, unsigned flags, unsigned sid,
+                             const unsigned char *pl, long flen, long now_ms) {
+    /* While assembling a header block, ONLY CONTINUATION for the exact same stream is legal. */
+    if (h->expect_cont_sid != 0) {
+        if (ftype != PX_H2_FT_CONTINUATION || sid != h->expect_cont_sid) {
+            pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO);
+            return PX_H2_ERR_PROTO;
+        }
+        h->cont_count++;
+        if (h->cont_count > h->max_continuations || h->hdr_acc_len + flen > h->max_hdr_block) {
+            pxh2_fail_goaway(h, PX_H2_EC_ENHANCE_CALM, PX_H2_ERR_ENHANCE_CALM);
+            return PX_H2_ERR_ENHANCE_CALM;
+        }
+        if (flen > 0) {
+            mm_copy(h->hdr_acc + h->hdr_acc_len, PX_H2_MAX_HDR_BLOCK - h->hdr_acc_len, pl, flen);
+            h->hdr_acc_len += flen;
+        }
+        if (flags & PX_H2_FL_END_HEADERS) {
+            return pxh2_finish_header_block(h, sid);
+        }
+        return 0;
+    }
+
+    if (ftype == PX_H2_FT_CONTINUATION) {
+        pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO);
+        return PX_H2_ERR_PROTO;
+    }
+
+    if (ftype == PX_H2_FT_SETTINGS) {
+        if (sid != 0) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+        if (pxh2_check_ctrl_rate(h, now_ms) != 0) return PX_H2_ERR_ENHANCE_CALM;
+        if (flags & PX_H2_FL_ACK) {
+            if (flen != 0) { pxh2_fail_goaway(h, PX_H2_EC_FRAME_SIZE, PX_H2_ERR_FRAME_SIZE); return PX_H2_ERR_FRAME_SIZE; }
+            return 0;
+        }
+        if ((flen % 6) != 0) { pxh2_fail_goaway(h, PX_H2_EC_FRAME_SIZE, PX_H2_ERR_FRAME_SIZE); return PX_H2_ERR_FRAME_SIZE; }
+        {
+            long off;
+            for (off = 0; off < flen; off += 6) {
+                unsigned id = pxh2_be16(pl + off);
+                unsigned val = pxh2_be32(pl + off + 2);
+                if (id == PX_H2_SET_INIT_WIN) {
+                    long delta;
+                    int i;
+                    if (val > (unsigned)PX_H2_MAX_WIN) {
+                        pxh2_fail_goaway(h, PX_H2_EC_FLOW_CONTROL, PX_H2_ERR_FLOW);
+                        return PX_H2_ERR_FLOW;
+                    }
+                    delta = (long)val - h->peer_init_win;
+                    h->peer_init_win = (long)val;
+                    for (i = 0; i < h->streams_cap; i++) {
+                        if (h->streams[i].state != PX_H2S_FREE) {
+                            if (h->streams[i].send_win + delta > (long)PX_H2_MAX_WIN) {
+                                pxh2_fail_goaway(h, PX_H2_EC_FLOW_CONTROL, PX_H2_ERR_FLOW);
+                                return PX_H2_ERR_FLOW;
+                            }
+                            h->streams[i].send_win += delta;
+                        }
+                    }
+                } else if (id == PX_H2_SET_MAX_FRAME) {
+                    if (val < 16384U || val > 16777215U) {
+                        pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO);
+                        return PX_H2_ERR_PROTO;
+                    }
+                } else if (id == PX_H2_SET_ENABLE_PUSH && val > 1U) {
+                    pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO);
+                    return PX_H2_ERR_PROTO;
+                }
+            }
+        }
+        px_h2_emit_frame(h, PX_H2_FT_SETTINGS, PX_H2_FL_ACK, 0, 0, 0);
+        return 0;
+    }
+
+    if (ftype == PX_H2_FT_PING) {
+        if (sid != 0) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+        if (flen != 8) { pxh2_fail_goaway(h, PX_H2_EC_FRAME_SIZE, PX_H2_ERR_FRAME_SIZE); return PX_H2_ERR_FRAME_SIZE; }
+        if (pxh2_check_ctrl_rate(h, now_ms) != 0) return PX_H2_ERR_ENHANCE_CALM;
+        if (flags & PX_H2_FL_ACK) {
+            mm_copy(h->last_pong, 8, pl, 8);
+            h->pongs_recvd++;
+        } else {
+            px_h2_emit_frame(h, PX_H2_FT_PING, PX_H2_FL_ACK, 0, pl, 8);
+        }
+        return 0;
+    }
+
+    if (ftype == PX_H2_FT_GOAWAY) {
+        if (sid != 0 || flen < 8) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+        h->goaway_recvd = 1;
+        h->peer_goaway_code = pxh2_be32(pl + 4);
+        if (h->peer_goaway_code != PX_H2_EC_NO_ERROR) {
+            h->closed = 1;
+            h->close_err = PX_H2_ERR_GOAWAY;
+        }
+        return 0;
+    }
+
+    if (ftype == PX_H2_FT_WINDOW_UPDATE) {
+        unsigned inc;
+        if (flen != 4) { pxh2_fail_goaway(h, PX_H2_EC_FRAME_SIZE, PX_H2_ERR_FRAME_SIZE); return PX_H2_ERR_FRAME_SIZE; }
+        inc = pxh2_be32(pl) & 0x7fffffffU;
+        if (inc == 0U) {
+            if (sid == 0) {
+                pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_FLOW);
+                return PX_H2_ERR_FLOW;
+            }
+            pxh2_emit_rst(h, sid, PX_H2_EC_PROTOCOL);
+            return PX_H2_ERR_FLOW;
+        }
+        if (sid == 0) {
+            if (h->conn_send_win + (long)inc > (long)PX_H2_MAX_WIN) {
+                pxh2_fail_goaway(h, PX_H2_EC_FLOW_CONTROL, PX_H2_ERR_FLOW);
+                return PX_H2_ERR_FLOW;
+            }
+            h->conn_send_win += (long)inc;
+        } else {
+            px_h2_stream_t *st = pxh2_find(h, sid);
+            if (st) {
+                if (st->send_win + (long)inc > (long)PX_H2_MAX_WIN) {
+                    st->reset = 1;
+                    st->state = PX_H2S_CLOSED;
+                    pxh2_emit_rst(h, sid, PX_H2_EC_FLOW_CONTROL);
+                    return PX_H2_ERR_FLOW;
+                }
+                st->send_win += (long)inc;
+            }
+        }
+        return 0;
+    }
+
+    if (ftype == PX_H2_FT_RST_STREAM) {
+        px_h2_stream_t *st;
+        if (sid == 0) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+        if (flen != 4) { pxh2_fail_goaway(h, PX_H2_EC_FRAME_SIZE, PX_H2_ERR_FRAME_SIZE); return PX_H2_ERR_FRAME_SIZE; }
+        /* Rapid Reset (CVE-2023-44487) per-connection rate guard */
+        if (h->rst_win_ms == 0 || now_ms - h->rst_win_ms >= 1000) {
+            h->rst_win_ms = now_ms;
+            h->rst_win_cnt = 1;
+        } else {
+            h->rst_win_cnt++;
+            if (h->rst_win_cnt > h->max_rst_per_sec) {
+                pxh2_fail_goaway(h, PX_H2_EC_ENHANCE_CALM, PX_H2_ERR_ENHANCE_CALM);
+                return PX_H2_ERR_ENHANCE_CALM;
+            }
+        }
+        st = pxh2_find(h, sid);
+        if (st) {
+            st->reset = 1;
+            st->reset_code = pxh2_be32(pl);
+            st->state = PX_H2S_CLOSED;
+        }
+        return 0;
+    }
+
+    if (ftype == PX_H2_FT_PRIORITY) {
+        if (sid == 0 || flen != 5) { pxh2_fail_goaway(h, PX_H2_EC_FRAME_SIZE, PX_H2_ERR_FRAME_SIZE); return PX_H2_ERR_FRAME_SIZE; }
+        return 0; /* RFC 9113 deprecated PRIORITY: validate and ignore */
+    }
+
+    if (ftype == PX_H2_FT_PUSH_PROMISE) {
+        pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); /* push disabled */
+        return PX_H2_ERR_PROTO;
+    }
+
+    if (ftype == PX_H2_FT_HEADERS) {
+        long off = 0, pad = 0, frag_len;
+        if (sid == 0) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+        if (flags & PX_H2_FL_PADDED) {
+            if (flen < 1) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+            pad = (long)pl[off++];
+        }
+        if (flags & PX_H2_FL_PRIORITY) {
+            if (off + 5 > flen) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+            off += 5;
+        }
+        if (off + pad > flen) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+        frag_len = flen - off - pad;
+        if (frag_len > h->max_hdr_block) {
+            pxh2_fail_goaway(h, PX_H2_EC_ENHANCE_CALM, PX_H2_ERR_ENHANCE_CALM);
+            return PX_H2_ERR_ENHANCE_CALM;
+        }
+        h->hdr_acc_len = 0;
+        h->cont_count = 0;
+        h->hdr_end_stream = (flags & PX_H2_FL_END_STREAM) ? 1 : 0;
+        if (frag_len > 0) {
+            mm_copy(h->hdr_acc, PX_H2_MAX_HDR_BLOCK, pl + off, frag_len);
+            h->hdr_acc_len = frag_len;
+        }
+        if (flags & PX_H2_FL_END_HEADERS) {
+            return pxh2_finish_header_block(h, sid);
+        }
+        h->expect_cont_sid = sid;
+        return 0;
+    }
+
+    if (ftype == PX_H2_FT_DATA) {
+        long off = 0, pad = 0, dlen;
+        px_h2_stream_t *st;
+        if (sid == 0) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+        if (flags & PX_H2_FL_PADDED) {
+            if (flen < 1) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+            pad = (long)pl[off++];
+        }
+        if (off + pad > flen) { pxh2_fail_goaway(h, PX_H2_EC_PROTOCOL, PX_H2_ERR_PROTO); return PX_H2_ERR_PROTO; }
+        dlen = flen - off - pad;
+        /* Connection-level flow control applies to entire frame length (including padding) */
+        if (flen > h->conn_recv_win) {
+            pxh2_fail_goaway(h, PX_H2_EC_FLOW_CONTROL, PX_H2_ERR_FLOW);
+            return PX_H2_ERR_FLOW;
+        }
+        h->conn_recv_win -= flen;
+        h->conn_rx_consumed += flen;
+        if (h->conn_rx_consumed >= PX_H2_INIT_WIN / 2) {
+            unsigned char wu[4];
+            pxh2_put_be32(wu, (unsigned)h->conn_rx_consumed);
+            if (px_h2_emit_frame(h, PX_H2_FT_WINDOW_UPDATE, 0, 0, wu, 4) == 0) {
+                h->conn_recv_win += h->conn_rx_consumed;
+                h->conn_rx_consumed = 0;
+            }
+        }
+
+        st = pxh2_find(h, sid);
+        if (!st) return 0;
+        if (flen > st->recv_win) {
+            st->reset = 1;
+            st->state = PX_H2S_CLOSED;
+            pxh2_emit_rst(h, sid, PX_H2_EC_FLOW_CONTROL);
+            return PX_H2_ERR_FLOW;
+        }
+        st->recv_win -= flen;
+        if (dlen > 0) {
+            if (!st->rx) {
+                st->rx = (unsigned char *)mm_alloc(PX_H2_STREAM_BUF);
+                if (!st->rx) return -ENOMEM;
+                st->rx_off = 0;
+                st->rx_len = 0;
+            }
+            if (st->rx_off > 0) {
+                if (st->rx_len > 0) mm_move(st->rx, PX_H2_STREAM_BUF, st->rx + st->rx_off, st->rx_len);
+                st->rx_off = 0;
+            }
+            if (st->rx_len + dlen > PX_H2_STREAM_BUF) {
+                st->reset = 1;
+                st->state = PX_H2S_CLOSED;
+                pxh2_emit_rst(h, sid, PX_H2_EC_FLOW_CONTROL);
+                return PX_H2_ERR_FLOW;
+            }
+            mm_copy(st->rx + st->rx_len, PX_H2_STREAM_BUF - st->rx_len, pl + off, dlen);
+            st->rx_len += dlen;
+            h->conn_buf_bytes += dlen;
+            if (h->conn_buf_bytes >= h->max_conn_buf) h->rx_paused = 1;
+        }
+        if (flags & PX_H2_FL_END_STREAM) {
+            st->peer_eof = 1;
+            if (st->local_eof) st->state = PX_H2S_CLOSED;
+            else st->state = PX_H2S_HALF_REM;
+        }
+        return 0;
+    }
+
+    return 0; /* Unknown extension frame types are ignored per RFC 9113 sec.4.1 */
+}
+
+int px_h2_feed(px_h2_t *h, const unsigned char *wire, long len, long now_ms) {
+    long pos = 0;
+    int last_soft_err = 0;
+    if (!h || h->closed) return h ? (h->close_err ? h->close_err : -EPIPE) : -EINVAL;
+    if (len < 0 || (len > 0 && !wire)) return -EINVAL;
+    if (h->rx_len + len > PX_H2_RX_CAP) return -ENOBUFS;
+    if (len > 0) {
+        mm_copy(h->rx_wire + h->rx_len, PX_H2_RX_CAP - h->rx_len, wire, len);
+        h->rx_len += len;
+    }
+
+    if (h->is_server && !h->preface_done) {
+        if (h->rx_len < 24) return 0;
+        if (!mm_same(h->rx_wire, pxh2_preface, 24)) {
+            h->closed = 1;
+            h->close_err = PX_H2_ERR_PROTO;
+            return PX_H2_ERR_PROTO;
+        }
+        h->preface_done = 1;
+        pos = 24;
+    }
+
+    while (h->rx_len - pos >= 9) {
+        const unsigned char *p = h->rx_wire + pos;
+        long flen = (long)pxh2_be24(p);
+        int ftype = (int)p[3];
+        unsigned flags = (unsigned)p[4];
+        unsigned sid = pxh2_be32(p + 5) & 0x7fffffffU;
+        int rc;
+
+        if (flen > PX_H2_MAX_FRAME) {
+            pxh2_fail_goaway(h, PX_H2_EC_FRAME_SIZE, PX_H2_ERR_FRAME_SIZE);
+            return PX_H2_ERR_FRAME_SIZE;
+        }
+        if (h->rx_len - pos < 9 + flen) break;
+        if (ftype == PX_H2_FT_DATA && flen > 0 && h->conn_buf_bytes + flen > h->max_conn_buf) {
+            h->rx_paused = 1;
+            break;
+        }
+        rc = pxh2_handle_frame(h, ftype, flags, sid, p + 9, flen, now_ms);
+        pos += 9 + flen;
+        if (h->closed) return h->close_err;
+        if (rc < 0) last_soft_err = rc;
+    }
+
+    if (pos > 0) {
+        if (h->rx_len > pos) mm_move(h->rx_wire, PX_H2_RX_CAP, h->rx_wire + pos, h->rx_len - pos);
+        h->rx_len -= pos;
+    }
+    return last_soft_err;
+}
+
+long px_h2_tx_avail(const px_h2_t *h) {
+    return h ? h->tx_len : 0;
+}
+
+long px_h2_take_tx(px_h2_t *h, unsigned char *out, long cap) {
+    long take;
+    if (!h || !out || cap <= 0) return 0;
+    take = h->tx_len < cap ? h->tx_len : cap;
+    if (take > 0) {
+        mm_copy(out, cap, h->tx_wire + h->tx_off, take);
+        h->tx_off += take;
+        h->tx_len -= take;
+        if (h->tx_len == 0) h->tx_off = 0;
+    }
+    return take;
+}
+
+/* ---- High-level Stream Operations (CONNECT, gRPC, Data, Accept) ---- */
+
+px_h2_stream_t *px_h2_accept_stream(px_h2_t *h) {
+    int i;
+    if (!h || !h->streams) return 0;
+    for (i = 0; i < h->streams_cap; i++) {
+        px_h2_stream_t *st = &h->streams[i];
+        if (st->state != PX_H2S_FREE && !st->accepted && st->headers_ready) {
+            st->accepted = 1;
+            return st;
+        }
+    }
+    return 0;
+}
+
+px_h2_stream_t *px_h2_get_stream(px_h2_t *h, unsigned sid) {
+    return pxh2_find(h, sid);
+}
+
+/* Client: open HTTP/2 CONNECT stream (RFC 9113 sec.8.5). Returns sid > 0 or < 0. */
+long px_h2_open_connect(px_h2_t *h, const char *authority, const char *proxy_auth_hdr) {
+    unsigned char hblk[1024];
+    long pos = 0;
+    px_h2_stream_t *st;
+    unsigned sid;
+    if (!h || h->is_server || h->closed || !authority || !authority[0]) return -EINVAL;
+    sid = h->next_sid;
+    st = pxh2_alloc_stream(h, sid, 1);
+    if (!st) return PX_H2_ERR_OVERCAP;
+    h->next_sid += 2U;
+
+    pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, ":method", "CONNECT");
+    if (pos >= 0) pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, ":authority", authority);
+    if (pos >= 0 && proxy_auth_hdr && proxy_auth_hdr[0]) {
+        pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, "proxy-authorization", proxy_auth_hdr);
+    }
+    if (pos < 0 || px_h2_emit_frame(h, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, sid, hblk, pos) != 0) {
+        px_h2_stream_free(h, sid);
+        return -ENOBUFS;
+    }
+    return (long)sid;
+}
+
+int px_h2_send_status(px_h2_t *h, unsigned sid, const char *status, int end_stream) {
+    unsigned char hblk[256];
+    long pos = 0;
+    unsigned fl = PX_H2_FL_END_HEADERS | (end_stream ? PX_H2_FL_END_STREAM : 0);
+    px_h2_stream_t *st = pxh2_find(h, sid);
+    if (!st || !status) return -EINVAL;
+    pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, ":status", status);
+    if (pos < 0) return -ENOBUFS;
+    if (px_h2_emit_frame(h, PX_H2_FT_HEADERS, fl, sid, hblk, pos) != 0) return -ENOBUFS;
+    if (end_stream) {
+        st->local_eof = 1;
+        if (st->peer_eof) st->state = PX_H2S_CLOSED;
+        else st->state = PX_H2S_HALF_LOC;
+    }
+    return 0;
+}
+
+/* Client: open gRPC bidirectional stream (HTTP/2 POST + application/grpc). */
+long px_h2_open_grpc(px_h2_t *h, const char *authority, const char *path, int is_https,
+                     const char *proxy_auth_hdr) {
+    unsigned char hblk[1024];
+    long pos = 0;
+    px_h2_stream_t *st;
+    unsigned sid;
+    const char *p = (path && path[0]) ? path : "/px.Tunnel/Stream";
+    if (!h || h->is_server || h->closed || !authority || !authority[0]) return -EINVAL;
+    sid = h->next_sid;
+    st = pxh2_alloc_stream(h, sid, 1);
+    if (!st) return PX_H2_ERR_OVERCAP;
+    h->next_sid += 2U;
+
+    pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, ":method", "POST");
+    if (pos >= 0) pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, ":scheme", is_https ? "https" : "http");
+    if (pos >= 0) pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, ":path", p);
+    if (pos >= 0) pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, ":authority", authority);
+    if (pos >= 0) pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, "content-type", "application/grpc");
+    if (pos >= 0) pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, "te", "trailers");
+    if (pos >= 0 && proxy_auth_hdr && proxy_auth_hdr[0]) {
+        pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, "proxy-authorization", proxy_auth_hdr);
+    }
+    if (pos < 0 || px_h2_emit_frame(h, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, sid, hblk, pos) != 0) {
+        px_h2_stream_free(h, sid);
+        return -ENOBUFS;
+    }
+    return (long)sid;
+}
+
+int px_h2_send_grpc_ok(px_h2_t *h, unsigned sid) {
+    unsigned char hblk[256];
+    long pos = 0;
+    px_h2_stream_t *st = pxh2_find(h, sid);
+    if (!st) return -ENOENT;
+    pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, ":status", "200");
+    if (pos >= 0) pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, "content-type", "application/grpc");
+    if (pos < 0) return -ENOBUFS;
+    return px_h2_emit_frame(h, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, sid, hblk, pos);
+}
+
+int px_h2_send_grpc_trailers(px_h2_t *h, unsigned sid, const char *grpc_status) {
+    unsigned char hblk[256];
+    long pos = 0;
+    px_h2_stream_t *st = pxh2_find(h, sid);
+    if (!st) return -ENOENT;
+    pos = px_hpack_encode_hdr(hblk, (long)sizeof hblk, pos, "grpc-status",
+                              grpc_status ? grpc_status : "0");
+    if (pos < 0) return -ENOBUFS;
+    if (px_h2_emit_frame(h, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS | PX_H2_FL_END_STREAM,
+                         sid, hblk, pos) != 0) return -ENOBUFS;
+    st->local_eof = 1;
+    if (st->peer_eof) st->state = PX_H2S_CLOSED;
+    else st->state = PX_H2S_HALF_LOC;
+    return 0;
+}
+
+long px_h2_stream_write(px_h2_t *h, unsigned sid, const unsigned char *data, long len, int end_stream) {
+    px_h2_stream_t *st;
+    long sent = 0;
+    if (!h || h->closed) return -EPIPE;
+    st = pxh2_find(h, sid);
+    if (!st || st->reset || st->local_eof || st->state == PX_H2S_CLOSED) return -EPIPE;
+    if (len == 0) {
+        if (end_stream) {
+            if (px_h2_emit_frame(h, PX_H2_FT_DATA, PX_H2_FL_END_STREAM, sid, 0, 0) != 0) return -EAGAIN;
+            st->local_eof = 1;
+            if (st->peer_eof) st->state = PX_H2S_CLOSED;
+            else st->state = PX_H2S_HALF_LOC;
+        }
+        return 0;
+    }
+
+    while (sent < len) {
+        long chunk = len - sent;
+        long tx_avail;
+        unsigned fl = 0;
+        if (chunk > PX_H2_MAX_FRAME) chunk = PX_H2_MAX_FRAME;
+        if (st->send_win <= 0 || h->conn_send_win <= 0) break;
+        if (chunk > st->send_win) chunk = st->send_win;
+        if (chunk > h->conn_send_win) chunk = h->conn_send_win;
+        pxh2_compact_tx(h);
+        tx_avail = PX_H2_TX_CAP - h->tx_len;
+        if (tx_avail <= 9) break;
+        if (chunk > tx_avail - 9) chunk = tx_avail - 9;
+        if (chunk <= 0) break;
+        if (end_stream && sent + chunk == len) fl = PX_H2_FL_END_STREAM;
+        if (px_h2_emit_frame(h, PX_H2_FT_DATA, fl, sid, data + sent, chunk) != 0) break;
+        st->send_win -= chunk;
+        h->conn_send_win -= chunk;
+        sent += chunk;
+        if (fl & PX_H2_FL_END_STREAM) {
+            st->local_eof = 1;
+            if (st->peer_eof) st->state = PX_H2S_CLOSED;
+            else st->state = PX_H2S_HALF_LOC;
+        }
+    }
+    return sent > 0 ? sent : -EAGAIN;
+}
+
+long px_h2_stream_read(px_h2_t *h, unsigned sid, unsigned char *out, long cap) {
+    px_h2_stream_t *st;
+    long take;
+    if (!h || !out || cap < 0) return -EINVAL;
+    st = pxh2_find(h, sid);
+    if (!st) return -ENOENT;
+    if (st->rx_len == 0) {
+        if (st->reset) return -ECONNRESET;
+        if (st->peer_eof || st->state == PX_H2S_CLOSED) return 0;
+        return -EAGAIN;
+    }
+    take = st->rx_len < cap ? st->rx_len : cap;
+    if (take > 0) {
+        mm_copy(out, cap, st->rx + st->rx_off, take);
+        st->rx_off += take;
+        st->rx_len -= take;
+        if (st->rx_len == 0) st->rx_off = 0;
+        h->conn_buf_bytes -= take;
+        if (h->conn_buf_bytes < 0) h->conn_buf_bytes = 0;
+        if (h->conn_buf_bytes < h->max_conn_buf) h->rx_paused = 0;
+        st->rx_consumed += take;
+        if (st->rx_len == 0 && (st->peer_eof || st->state == PX_H2S_CLOSED) && st->rx) {
+            mm_free(st->rx);
+            st->rx = 0;
+        }
+        if (!st->peer_eof && !st->reset && st->rx_consumed >= PX_H2_INIT_WIN / 2) {
+            unsigned char wu[4];
+            pxh2_put_be32(wu, (unsigned)st->rx_consumed);
+            if (px_h2_emit_frame(h, PX_H2_FT_WINDOW_UPDATE, 0, sid, wu, 4) == 0) {
+                st->recv_win += st->rx_consumed;
+                st->rx_consumed = 0;
+            }
+        }
+    }
+    return take;
+}
+
+int px_h2_stream_reset(px_h2_t *h, unsigned sid, unsigned ec) {
+    px_h2_stream_t *st = pxh2_find(h, sid);
+    if (!st) return 0;
+    if (!h->closed) pxh2_emit_rst(h, sid, ec);
+    px_h2_stream_free(h, sid);
+    return 0;
+}
+
+/* ---- gRPC 5-byte Frame + Protobuf Field-1 Bytes Codec (per 2:cc ruling #3) ----
+ * Wire layout: [compressed:1=0][msg_len:4_be][tag:1=0x0a][varint(plen)][payload:plen] */
+long px_grpc_encode_chunk(const unsigned char *payload, long plen, unsigned char *out, long cap) {
+    unsigned char vbuf[5];
+    long vlen = 0, msg_len;
+    unsigned long x;
+    if (plen < 0 || plen > PX_GRPC_MAX_MSG - 8 || (plen > 0 && !payload) || !out) return -EINVAL;
+    x = (unsigned long)plen;
+    do {
+        unsigned char b = (unsigned char)(x & 0x7fUL);
+        x >>= 7;
+        if (x) b |= 0x80U;
+        vbuf[vlen++] = b;
+    } while (x && vlen < 5);
+    msg_len = 1 + vlen + plen;
+    if (5 + msg_len > cap) return -ENOBUFS;
+    out[0] = 0; /* uncompressed */
+    pxh2_put_be32(out + 1, (unsigned)msg_len);
+    out[5] = 0x0a; /* protobuf field 1, wire type 2 (length-delimited bytes) */
+    mm_copy(out + 6, cap - 6, vbuf, vlen);
+    if (plen > 0) mm_copy(out + 6 + vlen, cap - 6 - vlen, payload, plen);
+    return 5 + msg_len;
+}
+
+/* Decode one gRPC length-prefixed protobuf field-1 bytes message from IN[0..in_len).
+ * Returns: 1 = decoded (*out_len & *consumed set), 0 = need more bytes, <0 = protocol error. */
+int px_grpc_decode_chunk(const unsigned char *in, long in_len, unsigned char *out, long cap,
+                         long *out_len, long *consumed) {
+    long msg_len, pos = 5, plen = 0;
+    int shift = 0;
+    if (!in || !out || !out_len || !consumed || in_len < 0) return -EINVAL;
+    *out_len = 0;
+    *consumed = 0;
+    if (in_len < 5) return 0;
+    if (in[0] != 0) return PX_H2_ERR_PROTO; /* compressed gRPC frames not negotiated */
+    msg_len = (long)pxh2_be32(in + 1);
+    if (msg_len < 0 || msg_len > PX_GRPC_MAX_MSG) return PX_H2_ERR_FRAME_SIZE;
+    if (in_len < 5 + msg_len) return 0;
+    if (msg_len == 0) {
+        *consumed = 5;
+        return 1; /* empty protobuf message == 0-byte chunk */
+    }
+    if (in[pos++] != 0x0a) return PX_H2_ERR_PROTO;
+    for (;;) {
+        unsigned b;
+        if (pos >= 5 + msg_len || shift > 28) return PX_H2_ERR_PROTO;
+        b = (unsigned)in[pos++];
+        plen |= (long)(b & 0x7fU) << shift;
+        shift += 7;
+        if ((b & 0x80U) == 0) break;
+    }
+    if (plen < 0 || pos + plen != 5 + msg_len || plen > cap) return PX_H2_ERR_PROTO;
+    if (plen > 0) mm_copy(out, cap, in + pos, plen);
+    *out_len = plen;
+    *consumed = 5 + msg_len;
+    return 1;
+}

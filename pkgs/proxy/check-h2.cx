@@ -1,0 +1,327 @@
+/* Unit tests for proxy.h2:
+ *   1. Official RFC 7541 Appendix C.2 / C.3 / C.4 HPACK & Huffman test vectors
+ *   2. HTTP/2 CONNECT & gRPC bidirectional stream roundtrip + 5-byte/protobuf chunk codec
+ *   3. All 5 mandatory HTTP/2 DoS negative controls:
+ *      - Rapid Reset (CVE-2023-44487)
+ *      - CONTINUATION flood (frame count AND header block byte limit)
+ *      - HPACK exhaustion (dynamic table > agreed max, >32 headers, bad Huffman padding/EOS)
+ *      - SETTINGS & PING flood rate cap
+ *      - MAX_CONCURRENT_STREAMS cap & 31-bit WINDOW_UPDATE zero/overflow
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use proxy.h2
+
+static int pump_h2(px_h2_t *a, px_h2_t *b, long now_ms) {
+    unsigned char buf[16384];
+    int rounds;
+    for (rounds = 0; rounds < 16; rounds++) {
+        int moved = 0;
+        long n = px_h2_take_tx(a, buf, (long)sizeof buf);
+        if (n > 0) {
+            int rc = px_h2_feed(b, buf, n, now_ms);
+            if (rc < 0 && b->closed) return rc;
+            moved = 1;
+        }
+        n = px_h2_take_tx(b, buf, (long)sizeof buf);
+        if (n > 0) {
+            int rc = px_h2_feed(a, buf, n, now_ms);
+            if (rc < 0 && a->closed) return rc;
+            moved = 1;
+        }
+        if (!moved) break;
+    }
+    return 0;
+}
+
+static void put_h2_hdr(unsigned char *dst, long len, int ftype, unsigned flags, unsigned sid) {
+    dst[0] = (unsigned char)((len >> 16) & 0xff);
+    dst[1] = (unsigned char)((len >> 8) & 0xff);
+    dst[2] = (unsigned char)(len & 0xff);
+    dst[3] = (unsigned char)ftype;
+    dst[4] = (unsigned char)flags;
+    dst[5] = (unsigned char)((sid >> 24) & 0x7f);
+    dst[6] = (unsigned char)((sid >> 16) & 0xff);
+    dst[7] = (unsigned char)((sid >> 8) & 0xff);
+    dst[8] = (unsigned char)(sid & 0xff);
+}
+
+int main(void) {
+    tk_begin("h2.");
+
+    /* 1. Official RFC 7541 Appendix C.4.1 & C.4.2 (Huffman + dynamic table) */
+    {
+        static const unsigned char c41[17] = {
+            0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2,
+            0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff
+        };
+        static const unsigned char c42[12] = {
+            0x82, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb,
+            0x10, 0x64, 0x9c, 0xbf
+        };
+        px_hpack_t hp;
+        px_h2_hdrs_t hdrs;
+        px_hpack_init(&hp, 4096);
+
+        tk_ok(px_hpack_decode(&hp, c41, 17, &hdrs) == 0 && hdrs.count == 4 &&
+              mm_same(hdrs.items[0].name, ":method", 7) && mm_same(hdrs.items[0].val, "GET", 3) &&
+              mm_same(hdrs.items[3].name, ":authority", 10) &&
+              mm_same(hdrs.items[3].val, "www.example.com", 15) && hp.size == 57,
+              "rfc7541-c41-huffman-and-dtab");
+
+        tk_ok(px_hpack_decode(&hp, c42, 12, &hdrs) == 0 && hdrs.count == 5 &&
+              mm_same(hdrs.items[3].val, "www.example.com", 15) &&
+              mm_same(hdrs.items[4].name, "cache-control", 13) &&
+              mm_same(hdrs.items[4].val, "no-cache", 8) && hp.size == 110,
+              "rfc7541-c42-dynamic-ref-and-huffman");
+
+        /* Negative: Huffman bad padding (non-1 bit) & EOS symbol rejected */
+        {
+            unsigned char bad_pad[2] = { 0xf1, 0x00 }; /* incomplete non-1 trailing bits */
+            unsigned char eos_bytes[4] = { 0xff, 0xff, 0xff, 0xff }; /* 30+ ones -> decodes EOS */
+            char out[64];
+            long olen = 0;
+            tk_ok(px_hpack_huff_decode(bad_pad, 2, out, 64, &olen) == PX_H2_ERR_COMP &&
+                  px_hpack_huff_decode(eos_bytes, 4, out, 64, &olen) == PX_H2_ERR_COMP,
+                  "dos-hpack-huffman-bad-pad-and-eos-rejected");
+        }
+        /* Negative: dynamic table size update > agreed_max (4096) rejected */
+        {
+            /* 0x3f 0xe1 0x1f -> 31 + 97 + 31*128 = 4096+... = 4097 */
+            unsigned char bad_dtab[3] = { 0x3f, 0xe2, 0x1f };
+            tk_ok(px_hpack_decode(&hp, bad_dtab, 3, &hdrs) == PX_H2_ERR_COMP,
+                  "dos-hpack-dtab-exceed-agreed-rejected");
+        }
+        /* Negative: >32 headers in single block rejected */
+        {
+            unsigned char many[40];
+            mm_fill(many, 40, 0x82, 40); /* 40x indexed ":method: GET" */
+            tk_ok(px_hpack_decode(&hp, many, 40, &hdrs) == PX_H2_ERR_COMP,
+                  "dos-hpack-header-list-cap-rejected");
+        }
+        px_hpack_free(&hp);
+    }
+
+    /* 2. HTTP/2 CONNECT multi-stream roundtrip + gRPC 5-byte/protobuf bidirectional stream */
+    {
+        px_h2_t cli, srv;
+        long s1, s2;
+        px_h2_stream_t *a1, *a2, *cs1, *cs2;
+        unsigned char buf[4096], genc[128], gdec[128];
+        long r, gl, gout = 0, gcons = 0;
+
+        tk_ok(px_h2_init(&cli, 0) == 0 && px_h2_init(&srv, 1) == 0, "h2-init");
+        s1 = px_h2_open_connect(&cli, "target.test:443", "Basic dXNlcjpwYXNz");
+        s2 = px_h2_open_grpc(&cli, "grpc.test:443", "/px.Tunnel/Stream", 1, 0);
+        tk_ok(s1 == 1 && s2 == 3, "h2-open-connect-and-grpc");
+        pump_h2(&cli, &srv, 1000);
+
+        a1 = px_h2_accept_stream(&srv);
+        a2 = px_h2_accept_stream(&srv);
+        tk_ok(a1 && a1->sid == 1 && mm_same(a1->method, "CONNECT", 7) &&
+              mm_same(a1->authority, "target.test:443", 15) &&
+              mm_same(a1->proxy_auth, "Basic dXNlcjpwYXNz", 18),
+              "h2-server-accept-connect");
+        tk_ok(a2 && a2->sid == 3 && mm_same(a2->method, "POST", 4) &&
+              mm_same(a2->path, "/px.Tunnel/Stream", 17) &&
+              mm_same(a2->content_type, "application/grpc", 16),
+              "h2-server-accept-grpc");
+
+        px_h2_send_status(&srv, 1, "200", 0);
+        px_h2_send_grpc_ok(&srv, 3);
+        pump_h2(&cli, &srv, 1010);
+
+        cs1 = px_h2_get_stream(&cli, 1);
+        cs2 = px_h2_get_stream(&cli, 3);
+        tk_ok(cs1 && mm_same(cs1->status, "200", 3) && cs2 && mm_same(cs2->status, "200", 3),
+              "h2-client-receives-200");
+
+        /* CONNECT raw DATA echo + gRPC protobuf chunk roundtrip */
+        px_h2_stream_write(&cli, 1, (const unsigned char *)"CONNECT-DATA", 12, 0);
+        gl = px_grpc_encode_chunk((const unsigned char *)"GRPC-PAYLOAD", 12, genc, (long)sizeof genc);
+        tk_ok(gl == 5 + 2 + 12, "grpc-encode-frame-len");
+        px_h2_stream_write(&cli, 3, genc, gl, 0);
+        pump_h2(&cli, &srv, 1020);
+
+        r = px_h2_stream_read(&srv, 1, buf, (long)sizeof buf);
+        tk_ok(r == 12 && mm_same(buf, "CONNECT-DATA", 12), "h2-connect-data-ok");
+        r = px_h2_stream_read(&srv, 3, buf, (long)sizeof buf);
+        tk_ok(r == gl && px_grpc_decode_chunk(buf, r, gdec, (long)sizeof gdec, &gout, &gcons) == 1 &&
+              gout == 12 && gcons == gl && mm_same(gdec, "GRPC-PAYLOAD", 12),
+              "grpc-decode-chunk-ok");
+
+        /* gRPC trailer close */
+        px_h2_send_grpc_trailers(&srv, 3, "0");
+        pump_h2(&cli, &srv, 1030);
+        tk_ok(mm_same(cs2->grpc_status, "0", 1) && cs2->peer_eof == 1, "grpc-trailers-status-0");
+
+        px_h2_free(&cli);
+        px_h2_free(&srv);
+    }
+
+    /* 3. DoS Negative Control 1: Rapid Reset (CVE-2023-44487) */
+    {
+        px_h2_t srv;
+        unsigned char frame[13];
+        int i, rc = 0;
+        px_h2_init(&srv, 1);
+        px_h2_set_limits(&srv, 16, 4, 32, 4, 16384);
+        px_h2_feed(&srv, (const unsigned char *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, 2000);
+        for (i = 0; i < 6; i++) {
+            put_h2_hdr(frame, 4, PX_H2_FT_RST_STREAM, 0, (unsigned)(1 + i * 2));
+            frame[9] = 0; frame[10] = 0; frame[11] = 0; frame[12] = PX_H2_EC_CANCEL;
+            rc = px_h2_feed(&srv, frame, 13, 2010);
+            if (srv.closed) break;
+        }
+        tk_ok(srv.closed && rc == PX_H2_ERR_ENHANCE_CALM &&
+              srv.goaway_sent && srv.goaway_sent_code == PX_H2_EC_ENHANCE_CALM,
+              "dos-rapid-reset-goaway-enhance-calm");
+        px_h2_free(&srv);
+    }
+
+    /* 4. DoS Negative Control 2: CONTINUATION flood (frame count AND byte limit) */
+    {
+        px_h2_t srv;
+        unsigned char frame[13];
+        int i, rc = 0;
+        px_h2_init(&srv, 1);
+        px_h2_set_limits(&srv, 16, 32, 32, 2, 16384);
+        px_h2_feed(&srv, (const unsigned char *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, 3000);
+        /* HEADERS without END_HEADERS */
+        put_h2_hdr(frame, 1, PX_H2_FT_HEADERS, 0, 1);
+        frame[9] = 0x82;
+        px_h2_feed(&srv, frame, 10, 3000);
+        /* 3 CONTINUATION frames without END_HEADERS (> max_continuations=2) */
+        for (i = 0; i < 3; i++) {
+            put_h2_hdr(frame, 1, PX_H2_FT_CONTINUATION, 0, 1);
+            frame[9] = 0x84;
+            rc = px_h2_feed(&srv, frame, 10, 3000);
+            if (srv.closed) break;
+        }
+        tk_ok(srv.closed && rc == PX_H2_ERR_ENHANCE_CALM &&
+              srv.goaway_sent_code == PX_H2_EC_ENHANCE_CALM,
+              "dos-continuation-frame-count-flood-rejected");
+        px_h2_free(&srv);
+    }
+    {
+        px_h2_t srv;
+        unsigned char f[9 + 300];
+        int rc;
+        px_h2_init(&srv, 1);
+        px_h2_set_limits(&srv, 16, 32, 32, 8, 512);
+        px_h2_feed(&srv, (const unsigned char *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, 3000);
+        put_h2_hdr(f, 300, PX_H2_FT_HEADERS, 0, 1);
+        mm_fill(f + 9, 300, 0x82, 300);
+        px_h2_feed(&srv, f, 309, 3000);
+        put_h2_hdr(f, 300, PX_H2_FT_CONTINUATION, PX_H2_FL_END_HEADERS, 1);
+        rc = px_h2_feed(&srv, f, 309, 3000);
+        tk_ok(srv.closed && rc == PX_H2_ERR_ENHANCE_CALM, "dos-continuation-byte-cap-rejected");
+        px_h2_free(&srv);
+    }
+
+    /* 5. DoS Negative Control 3: SETTINGS & PING flood */
+    {
+        px_h2_t srv;
+        unsigned char ping[17];
+        int i, rc = 0;
+        px_h2_init(&srv, 1);
+        px_h2_set_limits(&srv, 16, 32, 4, 4, 16384);
+        px_h2_feed(&srv, (const unsigned char *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, 4000);
+        put_h2_hdr(ping, 8, PX_H2_FT_PING, 0, 0);
+        mm_fill(ping + 9, 8, 0x55, 8);
+        for (i = 0; i < 6; i++) {
+            rc = px_h2_feed(&srv, ping, 17, 4010);
+            if (srv.closed) break;
+        }
+        tk_ok(srv.closed && rc == PX_H2_ERR_ENHANCE_CALM &&
+              srv.goaway_sent_code == PX_H2_EC_ENHANCE_CALM,
+              "dos-ping-settings-flood-goaway-enhance-calm");
+        px_h2_free(&srv);
+    }
+
+    /* 6. DoS Negative Control 4: MAX_CONCURRENT_STREAMS & WINDOW_UPDATE overflow/zero */
+    {
+        px_h2_t srv;
+        unsigned char h1[12], wu[13];
+        int rc1, rc2;
+        px_h2_init(&srv, 1);
+        px_h2_set_limits(&srv, 2, 32, 32, 4, 16384);
+        px_h2_feed(&srv, (const unsigned char *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, 5000);
+        put_h2_hdr(h1, 1, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, 1); h1[9] = 0x82;
+        px_h2_feed(&srv, h1, 10, 5000);
+        put_h2_hdr(h1, 1, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, 3); h1[9] = 0x82;
+        px_h2_feed(&srv, h1, 10, 5000);
+        put_h2_hdr(h1, 1, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, 5); h1[9] = 0x82;
+        rc1 = px_h2_feed(&srv, h1, 10, 5000);
+        /* Connection WINDOW_UPDATE overflow: 65535 + 0x7fffffff > 0x7fffffff */
+        put_h2_hdr(wu, 4, PX_H2_FT_WINDOW_UPDATE, 0, 0);
+        wu[9] = 0x7f; wu[10] = 0xff; wu[11] = 0xff; wu[12] = 0xff;
+        rc2 = px_h2_feed(&srv, wu, 13, 5000);
+        tk_ok(rc1 == PX_H2_ERR_OVERCAP && rc2 == PX_H2_ERR_FLOW &&
+              srv.closed && srv.goaway_sent_code == PX_H2_EC_FLOW_CONTROL,
+              "dos-max-streams-and-window-overflow-rejected");
+        px_h2_free(&srv);
+    }
+
+    /* 7. Default max_streams=100 (RFC 9113 >=100), configurable up to 1024, lazy RX alloc,
+     *    and per-connection total RX buffer cap pauses reading and resumes losslessly */
+    {
+        px_h2_t srv;
+        unsigned char hf[10];
+        int i, ok100 = 1, rc101 = 0;
+        px_h2_init(&srv, 1);
+        tk_ok(srv.max_streams == 100 && srv.max_conn_buf == 8388608, "h2-defaults-100-and-8mib");
+        px_h2_feed(&srv, (const unsigned char *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, 6000);
+        for (i = 0; i < 100; i++) {
+            unsigned sid = (unsigned)(1 + i * 2);
+            put_h2_hdr(hf, 1, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, sid);
+            hf[9] = 0x82;
+            if (px_h2_feed(&srv, hf, 10, 6000) != 0) { ok100 = 0; break; }
+            if (srv.streams[i].rx != 0) ok100 = 0;
+        }
+        /* 101st stream must be refused with RST_STREAM(REFUSED_STREAM) */
+        put_h2_hdr(hf, 1, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, 201);
+        hf[9] = 0x82;
+        rc101 = px_h2_feed(&srv, hf, 10, 6000);
+        tk_ok(ok100 && rc101 == PX_H2_ERR_OVERCAP && !srv.closed, "h2-default-100-accept-and-101-refused");
+        /* Raise limit to 200 -> sid=201 now accepted; >1024 ignored */
+        px_h2_set_limits(&srv, 200, 0, 0, -1, 0);
+        px_h2_set_limits(&srv, 2048, 0, 0, -1, 0);
+        tk_ok(srv.max_streams == 200 && px_h2_feed(&srv, hf, 10, 6000) == 0,
+              "h2-dynamic-raise-to-200-and-hardcap-1024");
+        px_h2_free(&srv);
+    }
+    {
+        px_h2_t srv;
+        unsigned char hf[10], df[9 + 4096], rbuf[4096];
+        long r1, r2;
+        px_h2_init(&srv, 1);
+        px_h2_set_conn_buf(&srv, 4096); /* tight 4 KiB per-conn cap */
+        px_h2_feed(&srv, (const unsigned char *)"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24, 7000);
+        put_h2_hdr(hf, 1, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, 1); hf[9] = 0x82;
+        px_h2_feed(&srv, hf, 10, 7000);
+        put_h2_hdr(hf, 1, PX_H2_FT_HEADERS, PX_H2_FL_END_HEADERS, 3); hf[9] = 0x82;
+        px_h2_feed(&srv, hf, 10, 7000);
+        /* DATA 1: 4096B on sid=1 -> fills 4 KiB cap -> rx_paused=1, can_read_wire=0 */
+        put_h2_hdr(df, 4096, PX_H2_FT_DATA, 0, 1);
+        mm_fill(df + 9, 4096, 'C', 4096);
+        px_h2_feed(&srv, df, 9 + 4096, 7000);
+        /* DATA 2: 4096B on sid=3 -> paused in rx_wire without growing conn_buf_bytes */
+        put_h2_hdr(df, 4096, PX_H2_FT_DATA, 0, 3);
+        mm_fill(df + 9, 4096, 'D', 4096);
+        px_h2_feed(&srv, df, 9 + 4096, 7000);
+        tk_ok(!px_h2_can_read_wire(&srv) && srv.conn_buf_bytes == 4096 && srv.rx_len == 9 + 4096,
+              "h2-conn-buf-cap-pauses-read");
+        /* Drain sid=1 -> zero-byte feed resumes sid=3 without data loss */
+        r1 = px_h2_stream_read(&srv, 1, rbuf, 4096);
+        px_h2_feed(&srv, 0, 0, 7000);
+        r2 = px_h2_stream_read(&srv, 3, rbuf, 4096);
+        tk_ok(r1 == 4096 && r2 == 4096 && rbuf[0] == 'D' && px_h2_can_read_wire(&srv) &&
+              srv.conn_buf_bytes == 0,
+              "h2-conn-buf-cap-resumes-lossless");
+        px_h2_free(&srv);
+    }
+
+    return tk_end("H2", 0);
+}

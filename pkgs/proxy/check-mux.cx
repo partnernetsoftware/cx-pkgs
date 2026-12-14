@@ -1,0 +1,290 @@
+/* Unit tests for proxy.mux (Yamux v0, Smux v1/v2, multi-stream interleaving, flow control,
+ * and mandatory DoS guards: max streams, window cap/overflow, oversized frame, half-open timeout). */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use proxy.mux
+
+static int pump_pair(px_mux_t *a, px_mux_t *b, long now_ms) {
+    unsigned char buf[16384];
+    int rounds;
+    for (rounds = 0; rounds < 16; rounds++) {
+        int moved = 0;
+        long n = px_mux_take_tx(a, buf, (long)sizeof buf);
+        if (n > 0) {
+            int rc = px_mux_feed(b, buf, n, now_ms);
+            if (rc < 0 && b->closed) return rc;
+            moved = 1;
+        }
+        n = px_mux_take_tx(b, buf, (long)sizeof buf);
+        if (n > 0) {
+            int rc = px_mux_feed(a, buf, n, now_ms);
+            if (rc < 0 && a->closed) return rc;
+            moved = 1;
+        }
+        if (!moved) break;
+    }
+    return 0;
+}
+
+int main(void) {
+    tk_begin("mux.");
+
+    /* 1. Yamux v0: multi-stream interleaving, ping/pong, flow control, FIN half-close */
+    {
+        px_mux_t cli, srv;
+        long s1, s2;
+        unsigned a1, a2;
+        unsigned char buf[4096];
+        long r;
+        tk_ok(px_mux_init(&cli, PX_MUX_YAMUX, 0, 1000) == 0 &&
+              px_mux_init(&srv, PX_MUX_YAMUX, 1, 1000) == 0, "yamux-init");
+
+        s1 = px_mux_open_stream(&cli, 1000);
+        s2 = px_mux_open_stream(&cli, 1000);
+        tk_ok(s1 == 1 && s2 == 3, "yamux-client-odd-sids");
+        tk_ok(px_mux_stream_write(&cli, (unsigned)s1, (const unsigned char *)"ALPHA", 5, 1000) == 5 &&
+              px_mux_stream_write(&cli, (unsigned)s2, (const unsigned char *)"BRAVO-2", 7, 1000) == 7,
+              "yamux-write-two-streams");
+        pump_pair(&cli, &srv, 1010);
+
+        a1 = px_mux_accept_stream(&srv);
+        a2 = px_mux_accept_stream(&srv);
+        tk_ok(a1 == 1 && a2 == 3 && px_mux_accept_stream(&srv) == 0, "yamux-server-accept-two");
+
+        r = px_mux_stream_read(&srv, a1, buf, (long)sizeof buf);
+        tk_ok(r == 5 && mm_same(buf, "ALPHA", 5), "yamux-read-stream-1");
+        r = px_mux_stream_read(&srv, a2, buf, (long)sizeof buf);
+        tk_ok(r == 7 && mm_same(buf, "BRAVO-2", 7), "yamux-read-stream-2");
+
+        /* Bidirectional reply + ping/pong */
+        px_mux_stream_write(&srv, a2, (const unsigned char *)"OK-2", 4, 1020);
+        px_mux_ping(&cli, 0x12345678U);
+        pump_pair(&cli, &srv, 1020);
+        r = px_mux_stream_read(&cli, (unsigned)s2, buf, (long)sizeof buf);
+        tk_ok(r == 4 && mm_same(buf, "OK-2", 4) && cli.pongs_recvd == 1 && cli.last_pong == 0x12345678U,
+              "yamux-reply-and-ping-pong");
+
+        /* Graceful FIN */
+        px_mux_stream_close_wr(&cli, (unsigned)s1, 1030);
+        pump_pair(&cli, &srv, 1030);
+        tk_ok(px_mux_stream_read(&srv, a1, buf, (long)sizeof buf) == 0, "yamux-fin-eof");
+
+        px_mux_free(&cli);
+        px_mux_free(&srv);
+    }
+
+    /* 2. Yamux flow control replenishment across small window (>2x window lossless) */
+    {
+        px_mux_t cli, srv;
+        long sid;
+        unsigned asid;
+        unsigned char chunk[2048], rbuf[2048];
+        long i, sent_total = 0, recv_total = 0;
+        for (i = 0; i < 2048; i++) chunk[i] = (unsigned char)((i * 37) & 0xff);
+        px_mux_init(&cli, PX_MUX_YAMUX, 0, 1000);
+        px_mux_init(&srv, PX_MUX_YAMUX, 1, 1000);
+        px_mux_set_limits(&cli, 16, 4096, 10000);
+        px_mux_set_limits(&srv, 16, 4096, 10000);
+
+        sid = px_mux_open_stream(&cli, 1000);
+        pump_pair(&cli, &srv, 1000);
+        asid = px_mux_accept_stream(&srv);
+
+        for (i = 0; i < 20 && recv_total < 16384; i++) {
+            if (sent_total < 16384) {
+                long w = px_mux_stream_write(&cli, (unsigned)sid, chunk, 2048, 1000 + i);
+                if (w > 0) sent_total += w;
+            }
+            pump_pair(&cli, &srv, 1000 + i);
+            for (;;) {
+                long rr = px_mux_stream_read(&srv, asid, rbuf, (long)sizeof rbuf);
+                if (rr <= 0) break;
+                recv_total += rr;
+            }
+            pump_pair(&cli, &srv, 1000 + i);
+        }
+        tk_ok(sent_total == 16384 && recv_total == 16384, "yamux-window-update-flow-control-16k");
+        px_mux_free(&cli);
+        px_mux_free(&srv);
+    }
+
+    /* 3. Smux v2 roundtrip + UPD window update */
+    {
+        px_mux_t cli, srv;
+        long sid;
+        unsigned asid;
+        unsigned char buf[4096];
+        long r;
+        px_mux_init(&cli, PX_MUX_SMUX2, 0, 2000);
+        px_mux_init(&srv, PX_MUX_SMUX2, 1, 2000);
+        sid = px_mux_open_stream(&cli, 2000);
+        px_mux_stream_write(&cli, (unsigned)sid, (const unsigned char *)"SMUX2-HELLO", 11, 2000);
+        pump_pair(&cli, &srv, 2010);
+        asid = px_mux_accept_stream(&srv);
+        r = px_mux_stream_read(&srv, asid, buf, (long)sizeof buf);
+        tk_ok(asid == 1 && r == 11 && mm_same(buf, "SMUX2-HELLO", 11), "smux2-roundtrip");
+        px_mux_free(&cli);
+        px_mux_free(&srv);
+    }
+
+    /* 4. DoS Negative Control A: Max concurrent streams enforced (yamux & smux) */
+    {
+        px_mux_t srv;
+        int i, last_rc = 0;
+        px_mux_init(&srv, PX_MUX_YAMUX, 1, 3000);
+        px_mux_set_limits(&srv, 2, 65536, 10000);
+        for (i = 0; i < 3; i++) {
+            unsigned char syn[12];
+            unsigned sid = (unsigned)(1 + i * 2);
+            syn[0] = 0; syn[1] = PX_YMX_WIN_UPD;
+            syn[2] = 0; syn[3] = PX_YMX_SYN;
+            syn[4] = 0; syn[5] = 0; syn[6] = 0; syn[7] = (unsigned char)sid;
+            syn[8] = 0; syn[9] = 0; syn[10] = 0; syn[11] = 0;
+            last_rc = px_mux_feed(&srv, syn, 12, 3000);
+        }
+        tk_ok(last_rc == PX_MUX_ERR_OVERCAP && srv.nstreams == 2, "dos-yamux-max-streams-refused");
+        px_mux_free(&srv);
+    }
+
+    /* 5. DoS Negative Control B: Oversized frame & window overflow / credit exceedance rejected */
+    {
+        px_mux_t srv;
+        unsigned char big_hdr[12];
+        int rc;
+        px_mux_init(&srv, PX_MUX_YAMUX, 1, 4000);
+        big_hdr[0] = 0; big_hdr[1] = PX_YMX_DATA;
+        big_hdr[2] = 0; big_hdr[3] = 0;
+        big_hdr[4] = 0; big_hdr[5] = 0; big_hdr[6] = 0; big_hdr[7] = 1;
+        /* length = 0x00010000 (65536 > PX_MUX_MAX_FRAME 32768) */
+        big_hdr[8] = 0; big_hdr[9] = 1; big_hdr[10] = 0; big_hdr[11] = 0;
+        rc = px_mux_feed(&srv, big_hdr, 12, 4000);
+        tk_ok(rc == PX_MUX_ERR_OVERSIZE && srv.closed == 1, "dos-yamux-oversized-frame-rejected");
+        px_mux_free(&srv);
+    }
+    {
+        px_mux_t srv;
+        unsigned char syn[12], win_ov[12];
+        int rc;
+        px_mux_init(&srv, PX_MUX_YAMUX, 1, 4000);
+        px_mux_set_limits(&srv, 16, 4096, 10000);
+        syn[0] = 0; syn[1] = PX_YMX_WIN_UPD; syn[2] = 0; syn[3] = PX_YMX_SYN;
+        syn[4] = 0; syn[5] = 0; syn[6] = 0; syn[7] = 1;
+        syn[8] = 0; syn[9] = 0; syn[10] = 0; syn[11] = 0;
+        px_mux_feed(&srv, syn, 12, 4000);
+        /* WindowUpdate delta = 0x7fffffff -> exceeds 2*max_win and overflows 31-bit window */
+        win_ov[0] = 0; win_ov[1] = PX_YMX_WIN_UPD; win_ov[2] = 0; win_ov[3] = 0;
+        win_ov[4] = 0; win_ov[5] = 0; win_ov[6] = 0; win_ov[7] = 1;
+        win_ov[8] = 0x7f; win_ov[9] = 0xff; win_ov[10] = 0xff; win_ov[11] = 0xff;
+        rc = px_mux_feed(&srv, win_ov, 12, 4000);
+        tk_ok(rc == PX_MUX_ERR_FLOW, "dos-yamux-window-overflow-rejected");
+        px_mux_free(&srv);
+    }
+
+    /* 6. DoS Negative Control C: Half-open & half-closed stream timeout reaping */
+    {
+        px_mux_t cli;
+        long sid;
+        int reaped;
+        unsigned char dummy[8];
+        px_mux_init(&cli, PX_MUX_YAMUX, 0, 5000);
+        px_mux_set_limits(&cli, 16, 65536, 500);
+        sid = px_mux_open_stream(&cli, 5000);
+        tk_ok(sid == 1 && px_mux_tick(&cli, 5200) == 0, "half-open-not-reaped-early");
+        reaped = px_mux_tick(&cli, 5600);
+        tk_ok(reaped == 1 && cli.timed_out_streams == 1 &&
+              px_mux_stream_read(&cli, (unsigned)sid, dummy, 8) == -ECONNRESET,
+              "dos-half-open-stream-reaped-on-timeout");
+        px_mux_free(&cli);
+    }
+
+    /* 7. DoS Negative Control D: Smux v2 max streams & data exceeding window rejected */
+    {
+        px_mux_t srv;
+        unsigned char syn1[8], syn2[8], psh[8 + 16];
+        int rc1, rc2;
+        px_mux_init(&srv, PX_MUX_SMUX2, 1, 6000);
+        px_mux_set_limits(&srv, 1, 4096, 10000);
+        /* SYN sid=1 */
+        syn1[0] = 2; syn1[1] = PX_SMX_SYN; syn1[2] = 0; syn1[3] = 0;
+        syn1[4] = 1; syn1[5] = 0; syn1[6] = 0; syn1[7] = 0;
+        /* SYN sid=3 (over cap=1) */
+        syn2[0] = 2; syn2[1] = PX_SMX_SYN; syn2[2] = 0; syn2[3] = 0;
+        syn2[4] = 3; syn2[5] = 0; syn2[6] = 0; syn2[7] = 0;
+        px_mux_feed(&srv, syn1, 8, 6000);
+        rc1 = px_mux_feed(&srv, syn2, 8, 6000);
+        /* Force sid=1 recv_win to 8 and send 16 bytes -> flow error */
+        srv.streams[0].recv_win = 8;
+        psh[0] = 2; psh[1] = PX_SMX_PSH; psh[2] = 16; psh[3] = 0;
+        psh[4] = 1; psh[5] = 0; psh[6] = 0; psh[7] = 0;
+        mm_fill(psh + 8, 16, 'X', 16);
+        rc2 = px_mux_feed(&srv, psh, 24, 6000);
+        tk_ok(rc1 == PX_MUX_ERR_OVERCAP && rc2 == PX_MUX_ERR_FLOW, "dos-smux2-overcap-and-flow-rejected");
+        px_mux_free(&srv);
+    }
+
+    /* 8. Default max_streams=128 (accepts 128, refuses 129th), configurable up to 1024,
+     *    and per-connection total RX buffer cap pauses reading without dropping or scaling memory */
+    {
+        px_mux_t srv;
+        unsigned char syn[12];
+        int i, ok128 = 1, rc129 = 0;
+        px_mux_init(&srv, PX_MUX_YAMUX, 1, 7000);
+        tk_ok(srv.max_streams == 128 && srv.max_conn_buf == 8388608, "mux-defaults-128-and-8mib");
+        for (i = 0; i < 128; i++) {
+            unsigned sid = (unsigned)(1 + i * 2);
+            syn[0] = 0; syn[1] = PX_YMX_WIN_UPD; syn[2] = 0; syn[3] = PX_YMX_SYN;
+            syn[4] = (unsigned char)(sid >> 24); syn[5] = (unsigned char)(sid >> 16);
+            syn[6] = (unsigned char)(sid >> 8);  syn[7] = (unsigned char)(sid & 0xff);
+            syn[8] = 0; syn[9] = 0; syn[10] = 0; syn[11] = 0;
+            if (px_mux_feed(&srv, syn, 12, 7000) != 0) { ok128 = 0; break; }
+            /* Lazy RX alloc: idle streams must NOT pre-allocate 32 KiB buffers */
+            if (srv.streams[i].rx != 0) ok128 = 0;
+        }
+        /* 129th stream must be refused */
+        syn[4] = 0; syn[5] = 0; syn[6] = 1; syn[7] = 1; /* sid=257 */
+        rc129 = px_mux_feed(&srv, syn, 12, 7000);
+        tk_ok(ok128 && rc129 == PX_MUX_ERR_OVERCAP, "mux-default-128-accept-and-129-refused");
+        /* Raise limit to 200 -> sid=257 now accepted; >1024 ignored */
+        px_mux_set_limits(&srv, 200, 0, 0);
+        px_mux_set_limits(&srv, 2048, 0, 0);
+        tk_ok(srv.max_streams == 200 && px_mux_feed(&srv, syn, 12, 7000) == 0,
+              "mux-dynamic-raise-to-200-and-hardcap-1024");
+        px_mux_free(&srv);
+    }
+    {
+        px_mux_t srv;
+        unsigned char syn[12], df[12 + 4096], rbuf[4096];
+        long r1, r2;
+        px_mux_init(&srv, PX_MUX_YAMUX, 1, 8000);
+        px_mux_set_conn_buf(&srv, 4096); /* tight 4 KiB per-conn cap */
+        syn[0] = 0; syn[1] = PX_YMX_WIN_UPD; syn[2] = 0; syn[3] = PX_YMX_SYN;
+        syn[4] = 0; syn[5] = 0; syn[6] = 0; syn[7] = 1;
+        syn[8] = 0; syn[9] = 0; syn[10] = 0; syn[11] = 0;
+        px_mux_feed(&srv, syn, 12, 8000);
+        syn[7] = 3;
+        px_mux_feed(&srv, syn, 12, 8000);
+        /* Frame 1: 4096B on sid=1 -> hits 4 KiB cap -> rx_paused=1, can_read_wire=0 */
+        df[0] = 0; df[1] = PX_YMX_DATA; df[2] = 0; df[3] = 0;
+        df[4] = 0; df[5] = 0; df[6] = 0; df[7] = 1;
+        df[8] = 0; df[9] = 0; df[10] = 0x10; df[11] = 0;
+        mm_fill(df + 12, 4096, 'A', 4096);
+        px_mux_feed(&srv, df, 12 + 4096, 8000);
+        /* Frame 2: 4096B on sid=3 -> paused in rx_wire, conn_buf_bytes stays 4096 */
+        df[7] = 3;
+        mm_fill(df + 12, 4096, 'B', 4096);
+        px_mux_feed(&srv, df, 12 + 4096, 8000);
+        tk_ok(!px_mux_can_read_wire(&srv) && srv.conn_buf_bytes == 4096 && srv.rx_len == 12 + 4096,
+              "mux-conn-buf-cap-pauses-read");
+        /* Drain sid=1 -> cap clears -> zero-byte feed resumes sid=3 without data loss */
+        r1 = px_mux_stream_read(&srv, 1, rbuf, 4096);
+        px_mux_feed(&srv, 0, 0, 8000);
+        r2 = px_mux_stream_read(&srv, 3, rbuf, 4096);
+        tk_ok(r1 == 4096 && r2 == 4096 && rbuf[0] == 'B' && px_mux_can_read_wire(&srv) &&
+              srv.conn_buf_bytes == 0,
+              "mux-conn-buf-cap-resumes-lossless");
+        px_mux_free(&srv);
+    }
+
+    return tk_end("MUX", 0);
+}

@@ -62,6 +62,7 @@ typedef struct {
     int secure;             /* 1 = fail-closed (default), 0 = explicit skip-verify */
     long timeout_ms;
     const px_tls_test_hooks_t *hooks;
+    const char *alpn;       /* optional ALPN protocol to offer (e.g. "h2") */
 } px_tls_opts_t;
 
 typedef int (*px_tls_read_fn)(void *ctx, unsigned char *buf, long n, long end_ms);
@@ -73,6 +74,7 @@ typedef struct {
     int eof;
     int skipped_verify;
     char leaf_fp[68];
+    char negotiated_alpn[32];
     char err[256];
     unsigned char rx_buf[PX_TLS_REC_MAX + 64];
     long rx_len;
@@ -370,6 +372,45 @@ int px_tls_handshake_io(px_tls_t *t, px_tls_read_fn rfn, px_tls_write_fn wfn, vo
         rc = PX_TLS_ERR_PROTO;
         goto cleanup;
     }
+    /* Optional RFC 7301 ALPN extension injection (e.g. "h2") before sending ClientHello */
+    if (opts->alpn && opts->alpn[0]) {
+        long alen = tx_len(opts->alpn, 31);
+        long add = 4 + 2 + 1 + alen; /* type(2)+elen(2)+listlen(2)+plen(1)+proto */
+        long pos = 4 + 2 + 32;
+        if (alen > 0 && n + add <= PX_TLS_REC_MAX && pos < n) {
+            long sid_l = (long)plain[pos]; pos += 1 + sid_l;
+            if (pos + 2 <= n) {
+                long cs_l = ((long)plain[pos] << 8) | (long)plain[pos + 1]; pos += 2 + cs_l;
+                if (pos + 1 <= n) {
+                    long cmp_l = (long)plain[pos]; pos += 1 + cmp_l;
+                    if (pos + 2 <= n) {
+                        long exts_l = ((long)plain[pos] << 8) | (long)plain[pos + 1];
+                        long body_l = ((long)plain[1] << 16) | ((long)plain[2] << 8) | (long)plain[3];
+                        if (pos + 2 + exts_l == n && body_l + 4 == n) {
+                            unsigned char *ep = plain + n;
+                            long nbody = body_l + add;
+                            long nexts = exts_l + add;
+                            ep[0] = 0x00; ep[1] = 0x10; /* application_layer_protocol_negotiation */
+                            ep[2] = (unsigned char)((add - 4) >> 8);
+                            ep[3] = (unsigned char)((add - 4) & 0xff);
+                            ep[4] = (unsigned char)((1 + alen) >> 8);
+                            ep[5] = (unsigned char)((1 + alen) & 0xff);
+                            ep[6] = (unsigned char)alen;
+                            mm_copy(ep + 7, (unsigned long)alen, opts->alpn, (unsigned long)alen);
+                            plain[1] = (unsigned char)((nbody >> 16) & 0xff);
+                            plain[2] = (unsigned char)((nbody >> 8) & 0xff);
+                            plain[3] = (unsigned char)(nbody & 0xff);
+                            plain[pos] = (unsigned char)((nexts >> 8) & 0xff);
+                            plain[pos + 1] = (unsigned char)(nexts & 0xff);
+                            n += add;
+                            cs_tls13_transcript_init(&t->cl.tr);
+                            cs_tls13_transcript_add(&t->cl.tr, plain, n);
+                        }
+                    }
+                }
+            }
+        }
+    }
     rec[0] = 22; rec[1] = 3; rec[2] = 1;
     rec[3] = (unsigned char)(n >> 8);
     rec[4] = (unsigned char)(n & 0xff);
@@ -469,6 +510,50 @@ int px_tls_handshake_io(px_tls_t *t, px_tls_read_fn rfn, px_tls_write_fn wfn, vo
                     pxt_set_err(t, "TLS malformed handshake message");
                     rc = PX_TLS_ERR_PROTO;
                     goto cleanup;
+                }
+                if (hs_acc[off] == CS_TLS13_HS_ENCRYPTED_EXTENSIONS &&
+                    t->cl.state == CS_TLS13_WAIT_ENCRYPTED_EXTENSIONS && framed >= 6) {
+                    /* Strictly parse RFC 8446 EncryptedExtensions + RFC 7301 ALPN (0x0010),
+                     * then advance transcript & client state directly. */
+                    long elen = ((long)hs_acc[off + 4] << 8) | (long)hs_acc[off + 5];
+                    long ep = off + 6, eend = ep + elen;
+                    if (eend != off + framed) {
+                        pxt_set_err(t, "TLS malformed EncryptedExtensions");
+                        rc = PX_TLS_ERR_PROTO;
+                        goto cleanup;
+                    }
+                    while (ep + 4 <= eend) {
+                        unsigned et = ((unsigned)hs_acc[ep] << 8) | (unsigned)hs_acc[ep + 1];
+                        long l = ((long)hs_acc[ep + 2] << 8) | (long)hs_acc[ep + 3];
+                        ep += 4;
+                        if (ep + l > eend) {
+                            pxt_set_err(t, "TLS malformed EncryptedExtensions extension");
+                            rc = PX_TLS_ERR_PROTO;
+                            goto cleanup;
+                        }
+                        if (et == 0x0010U) {
+                            if (l < 4) { pxt_set_err(t, "TLS malformed ALPN"); rc = PX_TLS_ERR_PROTO; goto cleanup; }
+                            long ll = ((long)hs_acc[ep] << 8) | (long)hs_acc[ep + 1];
+                            long pl = (long)hs_acc[ep + 2];
+                            if (2 + ll != l || 1 + pl != ll || pl <= 0 || pl >= (long)sizeof t->negotiated_alpn) {
+                                pxt_set_err(t, "TLS invalid ALPN protocol name");
+                                rc = PX_TLS_ERR_PROTO;
+                                goto cleanup;
+                            }
+                            mm_copy(t->negotiated_alpn, (unsigned long)sizeof t->negotiated_alpn,
+                                    hs_acc + ep + 3, (unsigned long)pl);
+                            t->negotiated_alpn[pl] = 0;
+                        }
+                        ep += l;
+                    }
+                    if (ep != eend || cs_tls13_transcript_add(&t->cl.tr, hs_acc + off, framed) != 0) {
+                        pxt_set_err(t, "TLS EncryptedExtensions transcript error");
+                        rc = PX_TLS_ERR_PROTO;
+                        goto cleanup;
+                    }
+                    t->cl.state = CS_TLS13_WAIT_CERTIFICATE;
+                    off += framed;
+                    continue;
                 }
                 if (hs_acc[off] == CS_TLS13_HS_CERTIFICATE) {
                     int vrc = pxt_handle_cert_msg(t, hs_acc + off, framed, &peer_id, now_s, opts);

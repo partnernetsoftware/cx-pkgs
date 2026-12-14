@@ -22,6 +22,9 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 | TLS 1.3 server (`-L tls/https/wss`) | `-L tls://`, `https://`, `socks5+tls://`, `http+tls://`, `*+wss://` | P2c | RFC 8446 TLS 1.3 only; constant-time Ed25519 (RFC 8032) & P-256 ECDSA (RFC 6979); unencrypted PKCS#8/SEC1 PEM (`cert=`/`key=` required; no auto self-signed); optional `fallback=host:port` probe fallback |
 | Relay / `rudp` | `-L/-F relay://`, `-L rudp://` | P2b-2 | Paused pending public wire-format specification confirmation (strict clean-room; no source reverse-engineering) |
 | Control plane (Admission / Bypass / Hosts / Resolver / Selector / Limiter / PROXY protocol) | TOML `[admission.*]`, `[bypass.*]`, `[hosts.*]`, `[resolver.*]`, `[selector.*]`, `[limiter.*]`, `proxy_protocol`/`pp_trusted`/`send_pp`; query `?strategy=&max_fails=&fail_timeout=&in_bps=&out_bps=&conn_rate=&send_pp=` | P3a | Non-blocking single-fd UDP DNS mux + TC=1 TCP fallback + 128-entry TTL/negative cache; Bypass enforces post-DNS IP re-check (anti-DNS-rebinding); inbound PROXY protocol requires explicit non-empty `pp_trusted` (`rc=2` if omitted) |
+| Stream multiplexing (`mtcp`, `mtls`, `mws`, `mwss`) | `-L/-F *+mtcp://`, `*+mtls://`, `*+mws://`, `*+mwss://[?mux=yamux|smux1|smux2&max_streams=128]` | P3b-1 | Clean-room Yamux v0 & Smux v1/v2 multi-stream carrier (default 128 streams, hard cap 1024, 8 MiB per-conn RX buffer cap with read-pause backpressure), flow-control windows, PING/PONG, window overflow guards, and half-open stream timeout (**Not live-tested with gost**) |
+| HTTP/2 CONNECT (`h2`, `h2c`, `http2`) | `-L/-F h2://[u:p@]host:port[?max_streams=100]`, `h2c://host:port`, `http2://...` | P3b-1 | RFC 9113 HTTP/2 (default 100 streams, hard cap 1024, 8 MiB per-conn RX buffer cap with read-pause backpressure) + RFC 7541 HPACK (full static+dynamic+Huffman decode; static/no-index encode) + RFC 7301 TLS 1.3 ALPN `"h2"` + constant-time Basic auth + DoS guards (CVE-2023-44487 Rapid Reset, CONTINUATION flood, PING/SETTINGS flood, window overflow, HPACK caps) |
+| gRPC bidirectional stream (`grpc`, `grpcc`) | `-L/-F *+grpc://host:port/Svc/Method`, `*+grpcc://...` | P3b-1 | 5-byte gRPC Length-Prefixed-Message + protobuf field-1 `bytes` (`0x0a + varint + payload`) over HTTP/2 `POST` (`content-type: application/grpc`) + TLS 1.3 ALPN `"h2"` (**Not live-tested with gost**) |
 
 ## Behavioral Differences from GOST v3
 
@@ -42,6 +45,6 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 
 ## Platform & L0 Constraints
 
-- **Linux x86_64**: verified on `cx v0.5.124` (all unit tests + offline P1, P2a, P2b-1, P2c, P3a loopback E2E) and floor `cx v0.5.123` (`ports-native` green).
+- **Linux x86_64**: verified on `cx v0.5.124` (all unit tests + offline P1, P2a, P2b-1, P2c, P3a, P3b-1 loopback E2E) and floor `cx v0.5.123` (`ports-native` green).
 - **Windows x86_64**: P2a client TLS/WS uses L0 `sy_random` and non-blocking `sysx.net`/`sy_poll`; Windows runtime support awaits L0 `std` additions (`BCryptGenRandom`, non-blocking Winsock, `WSAPoll` scaling) scheduled for `cx v0.5.126`–`v0.5.127`.
 - **`sy_poll` capacity**: current L0 `SY_POLL_MAX = 64` caps `px` default `--max-conns` to 24 concurrent TCP tunnels until `sy_poll` scales.

@@ -1,0 +1,910 @@
+/* proxy.mux -- non-blocking Yamux v0 and Smux v1/v2 stream multiplexers (pure cx).
+ *
+ * Wire specifications (clean-room from public specs):
+ *   - Yamux v0 (HashiCorp spec.md): 12-byte big-endian header
+ *       [ver:1=0][type:1][flags:2][stream_id:4][length:4]
+ *       type: 0=Data, 1=WindowUpdate, 2=Ping, 3=GoAway
+ *       flags: 1=SYN, 2=ACK, 4=FIN, 8=RST
+ *       Client initiates odd stream IDs (1, 3, ...); server initiates even (2, 4, ...).
+ *       Initial per-stream window = 262144 bytes (256 KiB).
+ *   - Smux v1 / v2 (xtaci/smux wire spec): 8-byte little-endian header
+ *       [ver:1=(1|2)][cmd:1][length:2_le][stream_id:4_le]
+ *       cmd: 0=SYN, 1=FIN, 2=PSH, 3=NOP, 4=UPD (v2: 8B payload = consumed32_le + win32_le)
+ *
+ * Security & DoS guards:
+ *   - Configurable active stream cap (default PX_MUX_DEF_STREAMS = 128, hard cap 1024) -> excess streams refused with RST.
+ *   - Per-connection total buffered RX cap (default PX_MUX_DEF_CONN_BUF = 8 MiB); lazy per-stream RX allocation so
+ *     memory never scales as max_streams * stream_window; reading pauses when cap is reached.
+ *   - Hard frame payload cap (PX_MUX_MAX_FRAME = 32768) -> oversized frame terminates session.
+ *   - Hard window cap (PX_MUX_MAX_WIN = 262144) & 31-bit overflow guard -> excess credit/data
+ *     exceeding peer window terminates stream/session with protocol error.
+ *   - Half-open & half-closed stream timeout (default PX_MUX_HALF_OPEN_MS = 10000) reaped
+ *     automatically in px_mux_tick().
+ *   - Pure cx, zero libc, zero #include, zero platform #if.
+ */
+#pragma cx module mux
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+enum {
+    PX_MUX_YAMUX        = 1,
+    PX_MUX_SMUX1        = 2,
+    PX_MUX_SMUX2        = 3,
+
+    PX_MUX_DEF_STREAMS      = 128,
+    PX_MUX_HARD_MAX_STREAMS = 1024,
+    PX_MUX_MAX_STREAMS      = 128,      /* Default concurrent stream cap */
+    PX_MUX_DEF_CONN_BUF     = 8388608,  /* 8 MiB per-connection total RX buffer cap */
+    PX_MUX_MAX_FRAME        = 32768,
+    PX_MUX_INIT_WIN         = 262144,   /* 256 KiB default per-stream window */
+    PX_MUX_MAX_WIN          = 262144,   /* Hard cap on per-stream receive window */
+    PX_MUX_WIN_THRESH       = 131072,   /* Emit WindowUpdate/UPD when >= 128 KiB consumed */
+    PX_MUX_STREAM_BUF       = 32768,    /* Per-stream local RX buffer (lazily allocated) */
+    PX_MUX_TX_CAP           = 131072,   /* Session wire TX buffer */
+    PX_MUX_RX_CAP           = 65536,    /* Session wire RX reassembly buffer */
+    PX_MUX_HALF_OPEN_MS = 10000,    /* Reap streams stuck half-open/half-closed */
+    PX_MUX_KEEPALIVE_MS = 30000,
+
+    /* Yamux v0 frame types & flags */
+    PX_YMX_DATA         = 0,
+    PX_YMX_WIN_UPD      = 1,
+    PX_YMX_PING         = 2,
+    PX_YMX_GOAWAY       = 3,
+
+    PX_YMX_SYN          = 0x0001,
+    PX_YMX_ACK          = 0x0002,
+    PX_YMX_FIN          = 0x0004,
+    PX_YMX_RST          = 0x0008,
+
+    PX_YMX_GO_NORMAL    = 0,
+    PX_YMX_GO_PROTO     = 1,
+    PX_YMX_GO_INTERNAL  = 2,
+
+    /* Smux v1/v2 commands */
+    PX_SMX_SYN          = 0,
+    PX_SMX_FIN          = 1,
+    PX_SMX_PSH          = 2,
+    PX_SMX_NOP          = 3,
+    PX_SMX_UPD          = 4,
+
+    /* Logical stream states */
+    PX_MS_FREE          = 0,
+    PX_MS_SYN_SENT      = 1, /* locally opened, awaiting peer ACK/data (half-open timer) */
+    PX_MS_OPEN          = 2,
+    PX_MS_HALF_LOC      = 3, /* local sent FIN, awaiting peer FIN (half-closed timer) */
+    PX_MS_HALF_REM      = 4, /* peer sent FIN, awaiting local FIN (half-closed timer) */
+    PX_MS_CLOSED        = 5, /* EOF/RST delivered; slot kept until caller reads remaining rx or closes */
+
+    /* Mux error codes */
+    PX_MUX_ERR_PROTO    = -3101,
+    PX_MUX_ERR_OVERCAP  = -3102,
+    PX_MUX_ERR_FLOW     = -3103,
+    PX_MUX_ERR_OVERSIZE = -3104,
+    PX_MUX_ERR_GOAWAY   = -3105
+};
+
+typedef struct {
+    int state;
+    unsigned sid;
+    int accepted;          /* 0 if peer-initiated and not yet returned by px_mux_accept_stream */
+    int reset;             /* 1 if peer sent RST or stream timed out */
+    int peer_eof;          /* 1 if peer sent FIN */
+    int local_eof;         /* 1 if local sent FIN */
+    long send_win;         /* remaining peer receive credit */
+    long recv_win;         /* credit granted to peer not yet received */
+    long rx_consumed;      /* bytes consumed locally since last WindowUpdate (or total for smux2) */
+    long rx_total_read;    /* cumulative bytes read by local consumer (for smux2 UPD) */
+    long state_since_ms;   /* monotonic timestamp when entering SYN_SENT / HALF_* */
+    unsigned char *rx;     /* PX_MUX_STREAM_BUF */
+    long rx_off;
+    long rx_len;
+} px_mux_stream_t;
+
+typedef struct {
+    int kind;              /* PX_MUX_YAMUX / PX_MUX_SMUX1 / PX_MUX_SMUX2 */
+    int is_server;
+    int closed;
+    int close_err;
+    int goaway_sent;
+    int goaway_recvd;
+    unsigned next_sid;
+    unsigned max_peer_sid;
+    int nstreams;
+    int max_streams;       /* default PX_MUX_DEF_STREAMS (128), hard cap 1024 */
+    int streams_cap;       /* allocated length of streams[] */
+    long max_conn_buf;     /* default PX_MUX_DEF_CONN_BUF (8 MiB) */
+    long conn_buf_bytes;   /* current total buffered RX bytes across all streams */
+    int rx_paused;         /* 1 when conn_buf_bytes reached max_conn_buf */
+    long max_win;          /* default PX_MUX_MAX_WIN */
+    long half_open_ms;     /* default PX_MUX_HALF_OPEN_MS */
+    long keepalive_ms;     /* default PX_MUX_KEEPALIVE_MS */
+    long last_activity_ms;
+    long last_ping_ms;
+    unsigned ping_seq;
+    unsigned last_pong;
+    int pongs_recvd;
+    long timed_out_streams;
+    unsigned char *rx_wire;
+    long rx_len;
+    unsigned char *tx_wire;
+    long tx_off;
+    long tx_len;
+    px_mux_stream_t *streams;
+} px_mux_t;
+
+static void pxm_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static unsigned pxm_be16(const unsigned char *p) {
+    return (((unsigned)p[0]) << 8) | (unsigned)p[1];
+}
+static unsigned pxm_be32(const unsigned char *p) {
+    return (((unsigned)p[0]) << 24) | (((unsigned)p[1]) << 16) |
+           (((unsigned)p[2]) << 8)  | (unsigned)p[3];
+}
+static void pxm_put_be16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)((v >> 8) & 0xffU);
+    p[1] = (unsigned char)(v & 0xffU);
+}
+static void pxm_put_be32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)((v >> 24) & 0xffU);
+    p[1] = (unsigned char)((v >> 16) & 0xffU);
+    p[2] = (unsigned char)((v >> 8) & 0xffU);
+    p[3] = (unsigned char)(v & 0xffU);
+}
+
+static unsigned pxm_le16(const unsigned char *p) {
+    return (unsigned)p[0] | (((unsigned)p[1]) << 8);
+}
+static unsigned pxm_le32(const unsigned char *p) {
+    return (unsigned)p[0] | (((unsigned)p[1]) << 8) |
+           (((unsigned)p[2]) << 16) | (((unsigned)p[3]) << 24);
+}
+static void pxm_put_le16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 0xffU);
+    p[1] = (unsigned char)((v >> 8) & 0xffU);
+}
+static void pxm_put_le32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 0xffU);
+    p[1] = (unsigned char)((v >> 8) & 0xffU);
+    p[2] = (unsigned char)((v >> 16) & 0xffU);
+    p[3] = (unsigned char)((v >> 24) & 0xffU);
+}
+
+static void pxm_compact_tx(px_mux_t *m) {
+    if (m->tx_off > 0) {
+        if (m->tx_len > 0) mm_move(m->tx_wire, PX_MUX_TX_CAP, m->tx_wire + m->tx_off, m->tx_len);
+        m->tx_off = 0;
+    }
+}
+
+static int pxm_tx_append(px_mux_t *m, const unsigned char *data, long n) {
+    if (n <= 0) return 0;
+    pxm_compact_tx(m);
+    if (m->tx_len + n > PX_MUX_TX_CAP) return -ENOBUFS;
+    mm_copy(m->tx_wire + m->tx_len, PX_MUX_TX_CAP - m->tx_len, data, n);
+    m->tx_len += n;
+    return 0;
+}
+
+static int pxm_emit_yamux(px_mux_t *m, int type, unsigned flags, unsigned sid,
+                          unsigned length, const unsigned char *payload, long plen) {
+    unsigned char hdr[12];
+    if (plen < 0 || (plen > 0 && !payload)) return -EINVAL;
+    pxm_compact_tx(m);
+    if (m->tx_len + 12 + plen > PX_MUX_TX_CAP) return -ENOBUFS;
+    hdr[0] = 0; /* version 0 */
+    hdr[1] = (unsigned char)type;
+    pxm_put_be16(hdr + 2, flags);
+    pxm_put_be32(hdr + 4, sid);
+    pxm_put_be32(hdr + 8, length);
+    mm_copy(m->tx_wire + m->tx_len, PX_MUX_TX_CAP - m->tx_len, hdr, 12);
+    m->tx_len += 12;
+    if (plen > 0) {
+        mm_copy(m->tx_wire + m->tx_len, PX_MUX_TX_CAP - m->tx_len, payload, plen);
+        m->tx_len += plen;
+    }
+    return 0;
+}
+
+static int pxm_emit_smux(px_mux_t *m, int cmd, unsigned sid,
+                         const unsigned char *payload, long plen) {
+    unsigned char hdr[8];
+    if (plen < 0 || plen > 65535 || (plen > 0 && !payload)) return -EINVAL;
+    pxm_compact_tx(m);
+    if (m->tx_len + 8 + plen > PX_MUX_TX_CAP) return -ENOBUFS;
+    hdr[0] = (unsigned char)(m->kind == PX_MUX_SMUX2 ? 2 : 1);
+    hdr[1] = (unsigned char)cmd;
+    pxm_put_le16(hdr + 2, (unsigned)plen);
+    pxm_put_le32(hdr + 4, sid);
+    mm_copy(m->tx_wire + m->tx_len, PX_MUX_TX_CAP - m->tx_len, hdr, 8);
+    m->tx_len += 8;
+    if (plen > 0) {
+        mm_copy(m->tx_wire + m->tx_len, PX_MUX_TX_CAP - m->tx_len, payload, plen);
+        m->tx_len += plen;
+    }
+    return 0;
+}
+
+static px_mux_stream_t *pxm_find(px_mux_t *m, unsigned sid) {
+    int i;
+    if (!m || !m->streams || sid == 0) return 0;
+    for (i = 0; i < m->streams_cap; i++) {
+        if (m->streams[i].state != PX_MS_FREE && m->streams[i].sid == sid) {
+            return &m->streams[i];
+        }
+    }
+    return 0;
+}
+
+static int pxm_active_count(const px_mux_t *m) {
+    int i, cnt = 0;
+    if (!m || !m->streams) return 0;
+    for (i = 0; i < m->streams_cap; i++) {
+        if (m->streams[i].state != PX_MS_FREE && m->streams[i].state != PX_MS_CLOSED) {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+static px_mux_stream_t *pxm_alloc_slot(px_mux_t *m) {
+    int i;
+    if (!m || !m->streams) return 0;
+    if (pxm_active_count(m) >= m->max_streams) return 0;
+    for (i = 0; i < m->streams_cap; i++) {
+        if (m->streams[i].state == PX_MS_FREE) {
+            px_mux_stream_t *st = &m->streams[i];
+            pxm_zero(st, (long)sizeof(*st));
+            /* Lazy RX allocation: buffer allocated on first DATA frame within conn_buf cap */
+            st->send_win = m->max_win;
+            st->recv_win = m->max_win;
+            return st;
+        }
+    }
+    return 0;
+}
+
+static void pxm_release_slot(px_mux_t *m, px_mux_stream_t *st) {
+    if (!st || st->state == PX_MS_FREE) return;
+    if (m && st->rx_len > 0) {
+        m->conn_buf_bytes -= st->rx_len;
+        if (m->conn_buf_bytes < 0) m->conn_buf_bytes = 0;
+        if (m->conn_buf_bytes < m->max_conn_buf) m->rx_paused = 0;
+    }
+    if (st->rx) { mm_free(st->rx); st->rx = 0; }
+    st->rx_off = 0;
+    st->rx_len = 0;
+    st->state = PX_MS_FREE;
+    st->sid = 0;
+    if (m && m->nstreams > 0) m->nstreams--;
+}
+
+int px_mux_init(px_mux_t *m, int kind, int is_server, long now_ms) {
+    if (!m) return -EINVAL;
+    if (kind != PX_MUX_YAMUX && kind != PX_MUX_SMUX1 && kind != PX_MUX_SMUX2) return -EINVAL;
+    pxm_zero(m, (long)sizeof(*m));
+    m->kind = kind;
+    m->is_server = is_server ? 1 : 0;
+    m->next_sid = is_server ? 2U : 1U;
+    m->max_streams = PX_MUX_DEF_STREAMS;
+    m->streams_cap = PX_MUX_DEF_STREAMS;
+    m->max_conn_buf = PX_MUX_DEF_CONN_BUF;
+    m->max_win = PX_MUX_MAX_WIN;
+    m->half_open_ms = PX_MUX_HALF_OPEN_MS;
+    m->keepalive_ms = PX_MUX_KEEPALIVE_MS;
+    m->last_activity_ms = now_ms;
+    m->last_ping_ms = now_ms;
+    m->rx_wire = (unsigned char *)mm_alloc(PX_MUX_RX_CAP);
+    m->tx_wire = (unsigned char *)mm_alloc(PX_MUX_TX_CAP);
+    m->streams = (px_mux_stream_t *)mm_zalloc((long)sizeof(px_mux_stream_t) * m->streams_cap);
+    if (!m->rx_wire || !m->tx_wire || !m->streams) {
+        if (m->rx_wire) mm_free(m->rx_wire);
+        if (m->tx_wire) mm_free(m->tx_wire);
+        if (m->streams) mm_free(m->streams);
+        pxm_zero(m, (long)sizeof(*m));
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+void px_mux_free(px_mux_t *m) {
+    int i;
+    if (!m) return;
+    if (m->streams) {
+        for (i = 0; i < m->streams_cap; i++) {
+            if (m->streams[i].rx) mm_free(m->streams[i].rx);
+        }
+        mm_free(m->streams);
+    }
+    if (m->rx_wire) mm_free(m->rx_wire);
+    if (m->tx_wire) mm_free(m->tx_wire);
+    pxm_zero(m, (long)sizeof(*m));
+}
+
+void px_mux_set_limits(px_mux_t *m, int max_streams, long max_win, long half_open_ms) {
+    if (!m) return;
+    if (max_streams > 0 && max_streams <= PX_MUX_HARD_MAX_STREAMS) {
+        if (max_streams > m->streams_cap) {
+            px_mux_stream_t *ns = (px_mux_stream_t *)mm_zalloc((long)sizeof(px_mux_stream_t) * max_streams);
+            if (ns) {
+                mm_copy(ns, (long)sizeof(px_mux_stream_t) * max_streams,
+                        m->streams, (long)sizeof(px_mux_stream_t) * m->streams_cap);
+                mm_free(m->streams);
+                m->streams = ns;
+                m->streams_cap = max_streams;
+                m->max_streams = max_streams;
+            }
+        } else {
+            m->max_streams = max_streams;
+        }
+    }
+    if (max_win >= 4096 && max_win <= PX_MUX_MAX_WIN) m->max_win = max_win;
+    if (half_open_ms > 0) m->half_open_ms = half_open_ms;
+}
+
+void px_mux_set_conn_buf(px_mux_t *m, long max_conn_buf) {
+    if (!m) return;
+    if (max_conn_buf >= 1024 && max_conn_buf <= 67108864L) {
+        m->max_conn_buf = max_conn_buf;
+        if (m->conn_buf_bytes < m->max_conn_buf) m->rx_paused = 0;
+    }
+}
+
+int px_mux_can_read_wire(const px_mux_t *m) {
+    if (!m || m->closed) return 0;
+    if (m->rx_paused || m->conn_buf_bytes >= m->max_conn_buf) return 0;
+    return m->rx_len < PX_MUX_RX_CAP;
+}
+
+int px_mux_goaway(px_mux_t *m, unsigned code) {
+    if (!m) return -EINVAL;
+    m->goaway_sent = 1;
+    if (m->kind == PX_MUX_YAMUX) {
+        return pxm_emit_yamux(m, PX_YMX_GOAWAY, 0, 0, code, 0, 0);
+    }
+    return 0;
+}
+
+int px_mux_ping(px_mux_t *m, unsigned opaque) {
+    if (!m || m->closed) return -EPIPE;
+    if (m->kind == PX_MUX_YAMUX) {
+        return pxm_emit_yamux(m, PX_YMX_PING, PX_YMX_SYN, 0, opaque, 0, 0);
+    }
+    return pxm_emit_smux(m, PX_SMX_NOP, 0, 0, 0);
+}
+
+/* Open a new outbound logical stream. Returns stream ID (>0) or negative errno. */
+long px_mux_open_stream(px_mux_t *m, long now_ms) {
+    px_mux_stream_t *st;
+    unsigned sid;
+    int rc;
+    if (!m || m->closed || m->goaway_recvd || m->goaway_sent) return -EPIPE;
+    st = pxm_alloc_slot(m);
+    if (!st) return PX_MUX_ERR_OVERCAP;
+    sid = m->next_sid;
+    m->next_sid += 2U;
+    st->sid = sid;
+    st->accepted = 1;
+    st->state = (m->kind == PX_MUX_YAMUX) ? PX_MS_SYN_SENT : PX_MS_OPEN;
+    st->state_since_ms = now_ms;
+    m->nstreams++;
+
+    if (m->kind == PX_MUX_YAMUX) {
+        rc = pxm_emit_yamux(m, PX_YMX_WIN_UPD, PX_YMX_SYN, sid, 0, 0, 0);
+    } else {
+        rc = pxm_emit_smux(m, PX_SMX_SYN, sid, 0, 0);
+    }
+    if (rc != 0) {
+        pxm_release_slot(m, st);
+        return rc;
+    }
+    m->last_activity_ms = now_ms;
+    return (long)sid;
+}
+
+/* Return next peer-initiated stream ID awaiting acceptance, or 0 if none. */
+unsigned px_mux_accept_stream(px_mux_t *m) {
+    int i;
+    if (!m || !m->streams) return 0;
+    for (i = 0; i < m->streams_cap; i++) {
+        px_mux_stream_t *st = &m->streams[i];
+        if (st->state != PX_MS_FREE && !st->accepted) {
+            st->accepted = 1;
+            return st->sid;
+        }
+    }
+    return 0;
+}
+
+long px_mux_stream_write(px_mux_t *m, unsigned sid, const unsigned char *data, long len, long now_ms) {
+    px_mux_stream_t *st;
+    long sent = 0;
+    if (!m || m->closed) return -EPIPE;
+    if (len < 0 || (len > 0 && !data)) return -EINVAL;
+    st = pxm_find(m, sid);
+    if (!st || st->reset || st->local_eof || st->state == PX_MS_CLOSED) return -EPIPE;
+    if (len == 0) return 0;
+
+    while (sent < len) {
+        long chunk = len - sent;
+        long hdr_sz = (m->kind == PX_MUX_YAMUX) ? 12 : 8;
+        long tx_avail;
+        int rc;
+        if (chunk > PX_MUX_MAX_FRAME) chunk = PX_MUX_MAX_FRAME;
+        if (m->kind == PX_MUX_YAMUX || m->kind == PX_MUX_SMUX2) {
+            if (st->send_win <= 0) break;
+            if (chunk > st->send_win) chunk = st->send_win;
+        }
+        pxm_compact_tx(m);
+        tx_avail = PX_MUX_TX_CAP - m->tx_len;
+        if (tx_avail <= hdr_sz) break;
+        if (chunk > tx_avail - hdr_sz) chunk = tx_avail - hdr_sz;
+        if (chunk <= 0) break;
+
+        if (m->kind == PX_MUX_YAMUX) {
+            rc = pxm_emit_yamux(m, PX_YMX_DATA, 0, sid, (unsigned)chunk, data + sent, chunk);
+        } else {
+            rc = pxm_emit_smux(m, PX_SMX_PSH, sid, data + sent, chunk);
+        }
+        if (rc != 0) break;
+        if (m->kind == PX_MUX_YAMUX || m->kind == PX_MUX_SMUX2) {
+            st->send_win -= chunk;
+        }
+        sent += chunk;
+    }
+    if (sent == 0) return -EAGAIN;
+    m->last_activity_ms = now_ms;
+    return sent;
+}
+
+long px_mux_stream_read(px_mux_t *m, unsigned sid, unsigned char *out, long cap) {
+    px_mux_stream_t *st;
+    long take;
+    if (!m || !out || cap < 0) return -EINVAL;
+    st = pxm_find(m, sid);
+    if (!st) return -ENOENT;
+    if (st->rx_len == 0) {
+        if (st->reset) return -ECONNRESET;
+        if (st->peer_eof || st->state == PX_MS_CLOSED) return 0;
+        return -EAGAIN;
+    }
+    take = st->rx_len < cap ? st->rx_len : cap;
+    if (take > 0) {
+        mm_copy(out, cap, st->rx + st->rx_off, take);
+        st->rx_off += take;
+        st->rx_len -= take;
+        if (st->rx_len == 0) st->rx_off = 0;
+        m->conn_buf_bytes -= take;
+        if (m->conn_buf_bytes < 0) m->conn_buf_bytes = 0;
+        if (m->conn_buf_bytes < m->max_conn_buf) m->rx_paused = 0;
+        st->rx_consumed += take;
+        st->rx_total_read += take;
+        if (st->rx_len == 0 && (st->peer_eof || st->state == PX_MS_CLOSED) && st->rx) {
+            mm_free(st->rx);
+            st->rx = 0;
+        }
+    }
+    /* Replenish peer send window once local consumer drains >= threshold (or half max_win). */
+    {
+        long thresh = m->max_win / 2;
+        if (thresh > PX_MUX_WIN_THRESH) thresh = PX_MUX_WIN_THRESH;
+        if (thresh < 2048) thresh = 2048;
+        if (!st->peer_eof && !st->reset && st->rx_consumed >= thresh) {
+            long delta = st->rx_consumed;
+            if (st->recv_win + delta > m->max_win) delta = m->max_win - st->recv_win;
+            if (delta > 0) {
+                if (m->kind == PX_MUX_YAMUX) {
+                    if (pxm_emit_yamux(m, PX_YMX_WIN_UPD, 0, sid, (unsigned)delta, 0, 0) == 0) {
+                        st->recv_win += delta;
+                        st->rx_consumed -= delta;
+                    }
+                } else if (m->kind == PX_MUX_SMUX2) {
+                    unsigned char upd[8];
+                    pxm_put_le32(upd, (unsigned)st->rx_total_read);
+                    pxm_put_le32(upd + 4, (unsigned)m->max_win);
+                    if (pxm_emit_smux(m, PX_SMX_UPD, sid, upd, 8) == 0) {
+                        st->recv_win = m->max_win;
+                        st->rx_consumed = 0;
+                    }
+                }
+            }
+        }
+    }
+    return take;
+}
+
+int px_mux_stream_has_rx(const px_mux_t *m, unsigned sid) {
+    int i;
+    if (!m || !m->streams || sid == 0) return 0;
+    for (i = 0; i < m->streams_cap; i++) {
+        if (m->streams[i].state != PX_MS_FREE && m->streams[i].sid == sid) {
+            return m->streams[i].rx_len > 0 || m->streams[i].peer_eof || m->streams[i].reset;
+        }
+    }
+    return 0;
+}
+
+int px_mux_stream_close_wr(px_mux_t *m, unsigned sid, long now_ms) {
+    px_mux_stream_t *st;
+    int rc;
+    if (!m) return -EINVAL;
+    st = pxm_find(m, sid);
+    if (!st) return -ENOENT;
+    if (st->local_eof || st->reset) return 0;
+    st->local_eof = 1;
+    if (m->kind == PX_MUX_YAMUX) {
+        rc = pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_FIN, sid, 0, 0, 0);
+    } else {
+        rc = pxm_emit_smux(m, PX_SMX_FIN, sid, 0, 0);
+    }
+    if (st->peer_eof) {
+        st->state = PX_MS_CLOSED;
+    } else {
+        st->state = PX_MS_HALF_LOC;
+        st->state_since_ms = now_ms;
+    }
+    return rc;
+}
+
+int px_mux_stream_reset(px_mux_t *m, unsigned sid) {
+    px_mux_stream_t *st;
+    if (!m) return -EINVAL;
+    st = pxm_find(m, sid);
+    if (!st) return 0;
+    if (!st->reset && !m->closed) {
+        if (m->kind == PX_MUX_YAMUX) {
+            pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_RST, sid, 0, 0, 0);
+        } else {
+            pxm_emit_smux(m, PX_SMX_FIN, sid, 0, 0);
+        }
+    }
+    pxm_release_slot(m, st);
+    return 0;
+}
+
+void px_mux_stream_free(px_mux_t *m, unsigned sid) {
+    px_mux_stream_t *st = pxm_find(m, sid);
+    if (st) pxm_release_slot(m, st);
+}
+
+static int pxm_push_rx(px_mux_t *m, px_mux_stream_t *st, const unsigned char *data, long len) {
+    if (len <= 0) return 0;
+    if (!st->rx) {
+        st->rx = (unsigned char *)mm_alloc(PX_MUX_STREAM_BUF);
+        if (!st->rx) return -ENOMEM;
+        st->rx_off = 0;
+        st->rx_len = 0;
+    }
+    if (st->rx_off > 0) {
+        if (st->rx_len > 0) mm_move(st->rx, PX_MUX_STREAM_BUF, st->rx + st->rx_off, st->rx_len);
+        st->rx_off = 0;
+    }
+    if (st->rx_len + len > PX_MUX_STREAM_BUF) return PX_MUX_ERR_FLOW;
+    mm_copy(st->rx + st->rx_len, PX_MUX_STREAM_BUF - st->rx_len, data, len);
+    st->rx_len += len;
+    m->conn_buf_bytes += len;
+    if (m->conn_buf_bytes >= m->max_conn_buf) m->rx_paused = 1;
+    return 0;
+}
+
+static int pxm_handle_yamux_frame(px_mux_t *m, int type, unsigned flags, unsigned sid,
+                                  unsigned length, const unsigned char *payload, long now_ms) {
+    if (type == PX_YMX_PING) {
+        if (flags & PX_YMX_SYN) {
+            return pxm_emit_yamux(m, PX_YMX_PING, PX_YMX_ACK, 0, length, 0, 0);
+        }
+        if (flags & PX_YMX_ACK) {
+            m->last_pong = length;
+            m->pongs_recvd++;
+        }
+        return 0;
+    }
+    if (type == PX_YMX_GOAWAY) {
+        m->goaway_recvd = 1;
+        if (length != PX_YMX_GO_NORMAL) {
+            m->closed = 1;
+            m->close_err = PX_MUX_ERR_GOAWAY;
+        }
+        return 0;
+    }
+    if (type != PX_YMX_DATA && type != PX_YMX_WIN_UPD) {
+        m->closed = 1;
+        m->close_err = PX_MUX_ERR_PROTO;
+        px_mux_goaway(m, PX_YMX_GO_PROTO);
+        return PX_MUX_ERR_PROTO;
+    }
+    if (sid == 0) {
+        m->closed = 1;
+        m->close_err = PX_MUX_ERR_PROTO;
+        px_mux_goaway(m, PX_YMX_GO_PROTO);
+        return PX_MUX_ERR_PROTO;
+    }
+
+    {
+        px_mux_stream_t *st = pxm_find(m, sid);
+        if (flags & PX_YMX_SYN) {
+            /* Validate peer stream ID parity: server expects odd from client, client expects even */
+            int expect_odd = m->is_server ? 1 : 0;
+            if (((sid & 1U) != (unsigned)expect_odd) || st != 0 || m->goaway_sent) {
+                pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_RST, sid, 0, 0, 0);
+                return 0;
+            }
+            st = pxm_alloc_slot(m);
+            if (!st) {
+                /* Over-cap: refuse stream with RST without killing healthy sibling streams */
+                pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_RST, sid, 0, 0, 0);
+                return PX_MUX_ERR_OVERCAP;
+            }
+            st->sid = sid;
+            st->accepted = 0;
+            st->state = PX_MS_OPEN;
+            st->state_since_ms = now_ms;
+            m->nstreams++;
+            if (sid > m->max_peer_sid) m->max_peer_sid = sid;
+            pxm_emit_yamux(m, PX_YMX_WIN_UPD, PX_YMX_ACK, sid, 0, 0, 0);
+        }
+        if (!st) return 0; /* ignore frames for already-closed stream */
+
+        if ((flags & PX_YMX_ACK) && st->state == PX_MS_SYN_SENT) {
+            st->state = PX_MS_OPEN;
+            st->state_since_ms = now_ms;
+        }
+        if (flags & PX_YMX_RST) {
+            st->reset = 1;
+            st->state = PX_MS_CLOSED;
+            return 0;
+        }
+        if (type == PX_YMX_WIN_UPD) {
+            long inc = (long)length;
+            if (inc < 0 || st->send_win + inc > 0x7fffffffL || st->send_win + inc > m->max_win * 2L) {
+                st->reset = 1;
+                st->state = PX_MS_CLOSED;
+                pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_RST, sid, 0, 0, 0);
+                return PX_MUX_ERR_FLOW;
+            }
+            st->send_win += inc;
+        } else if (type == PX_YMX_DATA && length > 0) {
+            if ((long)length > st->recv_win) {
+                st->reset = 1;
+                st->state = PX_MS_CLOSED;
+                pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_RST, sid, 0, 0, 0);
+                return PX_MUX_ERR_FLOW;
+            }
+            st->recv_win -= (long)length;
+            if (pxm_push_rx(m, st, payload, (long)length) != 0) {
+                st->reset = 1;
+                st->state = PX_MS_CLOSED;
+                pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_RST, sid, 0, 0, 0);
+                return PX_MUX_ERR_FLOW;
+            }
+        }
+        if (flags & PX_YMX_FIN) {
+            st->peer_eof = 1;
+            if (st->local_eof) {
+                st->state = PX_MS_CLOSED;
+            } else {
+                st->state = PX_MS_HALF_REM;
+                st->state_since_ms = now_ms;
+            }
+        }
+    }
+    return 0;
+}
+
+static int pxm_handle_smux_frame(px_mux_t *m, int cmd, unsigned sid,
+                                 const unsigned char *payload, long plen, long now_ms) {
+    if (cmd == PX_SMX_NOP) {
+        m->pongs_recvd++;
+        return 0;
+    }
+    if (sid == 0) {
+        m->closed = 1;
+        m->close_err = PX_MUX_ERR_PROTO;
+        return PX_MUX_ERR_PROTO;
+    }
+    if (cmd == PX_SMX_SYN) {
+        px_mux_stream_t *st = pxm_find(m, sid);
+        if (st) return 0;
+        st = pxm_alloc_slot(m);
+        if (!st) {
+            pxm_emit_smux(m, PX_SMX_FIN, sid, 0, 0);
+            return PX_MUX_ERR_OVERCAP;
+        }
+        st->sid = sid;
+        st->accepted = 0;
+        st->state = PX_MS_OPEN;
+        st->state_since_ms = now_ms;
+        m->nstreams++;
+        return 0;
+    }
+    {
+        px_mux_stream_t *st = pxm_find(m, sid);
+        if (!st) return 0;
+        if (cmd == PX_SMX_FIN) {
+            st->peer_eof = 1;
+            if (st->local_eof) {
+                st->state = PX_MS_CLOSED;
+            } else {
+                st->state = PX_MS_HALF_REM;
+                st->state_since_ms = now_ms;
+            }
+            return 0;
+        }
+        if (cmd == PX_SMX_UPD) {
+            long peer_win;
+            if (m->kind != PX_MUX_SMUX2 || plen != 8) {
+                m->closed = 1;
+                m->close_err = PX_MUX_ERR_PROTO;
+                return PX_MUX_ERR_PROTO;
+            }
+            peer_win = (long)pxm_le32(payload + 4);
+            if (peer_win < 0 || peer_win > m->max_win * 2L) {
+                st->reset = 1;
+                st->state = PX_MS_CLOSED;
+                pxm_emit_smux(m, PX_SMX_FIN, sid, 0, 0);
+                return PX_MUX_ERR_FLOW;
+            }
+            st->send_win = peer_win;
+            return 0;
+        }
+        if (cmd == PX_SMX_PSH) {
+            if (m->kind == PX_MUX_SMUX2) {
+                if (plen > st->recv_win) {
+                    st->reset = 1;
+                    st->state = PX_MS_CLOSED;
+                    pxm_emit_smux(m, PX_SMX_FIN, sid, 0, 0);
+                    return PX_MUX_ERR_FLOW;
+                }
+                st->recv_win -= plen;
+            }
+            if (pxm_push_rx(m, st, payload, plen) != 0) {
+                st->reset = 1;
+                st->state = PX_MS_CLOSED;
+                pxm_emit_smux(m, PX_SMX_FIN, sid, 0, 0);
+                return PX_MUX_ERR_FLOW;
+            }
+            return 0;
+        }
+    }
+    m->closed = 1;
+    m->close_err = PX_MUX_ERR_PROTO;
+    return PX_MUX_ERR_PROTO;
+}
+
+/* Feed raw wire bytes from the underlying carrier into the mux engine.
+ * Returns 0 on success (or non-fatal per-stream refusal recorded cleanly),
+ * or fatal negative error (PX_MUX_ERR_PROTO / PX_MUX_ERR_OVERSIZE / PX_MUX_ERR_FLOW / PX_MUX_ERR_OVERCAP). */
+int px_mux_feed(px_mux_t *m, const unsigned char *wire, long len, long now_ms) {
+    long pos = 0;
+    int last_soft_err = 0;
+    if (!m || m->closed) return m ? (m->close_err ? m->close_err : -EPIPE) : -EINVAL;
+    if (len < 0 || (len > 0 && !wire)) return -EINVAL;
+    if (m->rx_len + len > PX_MUX_RX_CAP) return -ENOBUFS;
+    if (len > 0) {
+        mm_copy(m->rx_wire + m->rx_len, PX_MUX_RX_CAP - m->rx_len, wire, len);
+        m->rx_len += len;
+        m->last_activity_ms = now_ms;
+    }
+
+    if (m->kind == PX_MUX_YAMUX) {
+        while (m->rx_len - pos >= 12) {
+            const unsigned char *p = m->rx_wire + pos;
+            unsigned ver = p[0];
+            int type = (int)p[1];
+            unsigned flags = pxm_be16(p + 2);
+            unsigned sid = pxm_be32(p + 4);
+            unsigned length = pxm_be32(p + 8);
+            long plen = (type == PX_YMX_DATA) ? (long)length : 0;
+            int rc;
+
+            if (ver != 0) {
+                m->closed = 1;
+                m->close_err = PX_MUX_ERR_PROTO;
+                px_mux_goaway(m, PX_YMX_GO_PROTO);
+                return PX_MUX_ERR_PROTO;
+            }
+            if (plen > PX_MUX_MAX_FRAME) {
+                m->closed = 1;
+                m->close_err = PX_MUX_ERR_OVERSIZE;
+                px_mux_goaway(m, PX_YMX_GO_PROTO);
+                return PX_MUX_ERR_OVERSIZE;
+            }
+            if (m->rx_len - pos < 12 + plen) break;
+            if (type == PX_YMX_DATA && plen > 0 && m->conn_buf_bytes + plen > m->max_conn_buf) {
+                m->rx_paused = 1;
+                break;
+            }
+            rc = pxm_handle_yamux_frame(m, type, flags, sid, length, p + 12, now_ms);
+            pos += 12 + plen;
+            if (m->closed) return m->close_err;
+            if (rc < 0) last_soft_err = rc;
+        }
+    } else {
+        while (m->rx_len - pos >= 8) {
+            const unsigned char *p = m->rx_wire + pos;
+            unsigned ver = p[0];
+            int cmd = (int)p[1];
+            long plen = (long)pxm_le16(p + 2);
+            unsigned sid = pxm_le32(p + 4);
+            unsigned expect_ver = (m->kind == PX_MUX_SMUX2) ? 2U : 1U;
+            int rc;
+
+            if (ver != expect_ver) {
+                m->closed = 1;
+                m->close_err = PX_MUX_ERR_PROTO;
+                return PX_MUX_ERR_PROTO;
+            }
+            if (plen > PX_MUX_MAX_FRAME) {
+                m->closed = 1;
+                m->close_err = PX_MUX_ERR_OVERSIZE;
+                return PX_MUX_ERR_OVERSIZE;
+            }
+            if (m->rx_len - pos < 8 + plen) break;
+            if (cmd == PX_SMX_PSH && plen > 0 && m->conn_buf_bytes + plen > m->max_conn_buf) {
+                m->rx_paused = 1;
+                break;
+            }
+            rc = pxm_handle_smux_frame(m, cmd, sid, p + 8, plen, now_ms);
+            pos += 8 + plen;
+            if (m->closed) return m->close_err;
+            if (rc < 0) last_soft_err = rc;
+        }
+    }
+
+    if (pos > 0) {
+        if (m->rx_len > pos) mm_move(m->rx_wire, PX_MUX_RX_CAP, m->rx_wire + pos, m->rx_len - pos);
+        m->rx_len -= pos;
+    }
+    return last_soft_err;
+}
+
+long px_mux_tx_avail(const px_mux_t *m) {
+    return m ? m->tx_len : 0;
+}
+
+long px_mux_take_tx(px_mux_t *m, unsigned char *out, long cap) {
+    long take;
+    if (!m || !out || cap <= 0) return 0;
+    take = m->tx_len < cap ? m->tx_len : cap;
+    if (take > 0) {
+        mm_copy(out, cap, m->tx_wire + m->tx_off, take);
+        m->tx_off += take;
+        m->tx_len -= take;
+        if (m->tx_len == 0) m->tx_off = 0;
+    }
+    return take;
+}
+
+/* Reap half-open (SYN_SENT) and half-closed (HALF_LOC / HALF_REM) streams past half_open_ms,
+ * and emit periodic keepalive Ping/NOP frames. Returns count of timed-out streams reaped. */
+int px_mux_tick(px_mux_t *m, long now_ms) {
+    int i, reaped = 0;
+    if (!m || m->closed || !m->streams) return 0;
+    for (i = 0; i < m->streams_cap; i++) {
+        px_mux_stream_t *st = &m->streams[i];
+        if (st->state == PX_MS_SYN_SENT || st->state == PX_MS_HALF_LOC || st->state == PX_MS_HALF_REM) {
+            if (now_ms - st->state_since_ms >= m->half_open_ms) {
+                unsigned sid = st->sid;
+                if (m->kind == PX_MUX_YAMUX) {
+                    pxm_emit_yamux(m, PX_YMX_DATA, PX_YMX_RST, sid, 0, 0, 0);
+                } else {
+                    pxm_emit_smux(m, PX_SMX_FIN, sid, 0, 0);
+                }
+                st->reset = 1;
+                st->state = PX_MS_CLOSED;
+                m->timed_out_streams++;
+                reaped++;
+            }
+        }
+    }
+    if (m->keepalive_ms > 0 && now_ms - m->last_ping_ms >= m->keepalive_ms) {
+        m->ping_seq++;
+        px_mux_ping(m, m->ping_seq);
+        m->last_ping_ms = now_ms;
+    }
+    return reaped;
+}

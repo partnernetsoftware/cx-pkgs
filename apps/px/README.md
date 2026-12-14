@@ -17,7 +17,7 @@
 - **Remote DNS preservation**: when forwarding through `-F` chains, target hostnames are passed verbatim to the last hop (`ATYP=DOMAIN` for SOCKS5, `host:port` for HTTP `CONNECT`), avoiding local DNS leaks.
 - **Credential redaction**: listener/forwarder URLs logged at startup or error time redact embedded `user:pass@` via `px_url_redact`.
 
-## Implemented Features (P1 + P2a + P2b-1 + P2c + P3a)
+## Implemented Features (P1 + P2a + P2b-1 + P2c + P3a + P3b-1)
 
 | Feature | CLI Example | Status |
 | --- | --- | --- |
@@ -41,7 +41,10 @@
 | Selector (`round`/`fifo`/`rand`/`hash` + circuit breaker + active probe) | TOML `[selector.*]` or `?strategy=fifo&max_fails=2&fail_timeout=5s` | P3a |
 | Non-blocking Limiter (service/client bps + conn rate) | TOML `[limiter.*]` or `?in_bps=65536&out_bps=65536&conn_rate=20` | P3a |
 | HAProxy PROXY protocol v1/v2 (inbound + outbound) | TOML `proxy_protocol = "auto"`, mandatory `pp_trusted = ["127.0.0.1/32"]`, `send_pp = "v2"` | P3a |
-| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a |
+| Stream multiplexing (`mtcp`, `mtls`, `mws`, `mwss` via Yamux / Smux v1/v2) | `px -L socks5+mtls://:8443?cert=c.pem&key=k.pem&mux=yamux` | P3b-1 |
+| HTTP/2 CONNECT proxy (`h2`, `h2c`, `http2`, TLS 1.3 ALPN `h2`, HPACK + DoS guards) | `px -L h2://user:pass@:8443?cert=c.pem&key=k.pem` | P3b-1 |
+| gRPC bidirectional stream tunnel (`grpc`, `grpcc`, TLS 1.3 ALPN `h2`) | `px -L socks5+grpc://:8443/px.Tunnel/Stream?cert=c.pem&key=k.pem` | P3b-1 |
+| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 |
 
 ## Query & TOML Parameters
 
@@ -95,8 +98,11 @@ cx pkgs/proxy/check-proxyproto.cx
 cx pkgs/proxy/check-selector.cx
 cx pkgs/proxy/check-limiter.cx
 cx pkgs/proxy/check-dns.cx
+cx pkgs/proxy/check-mux.cx
+cx pkgs/proxy/check-h2.cx
 cx apps/px/tests/check-px-p2c.cx
 cx apps/px/tests/check-px-p3a.cx
+cx apps/px/tests/check-px-p3b1.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)

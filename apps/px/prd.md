@@ -38,16 +38,16 @@ The mainline goal of `px` is complete parity with the GOST v3 (`gost.run`) proto
 
 Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in weighted progress), `Planned` (scheduled by phase).
 
-### 2.0 Parity Summary (updated at the close of each phase; P3a)
+### 2.0 Parity Summary (updated at the close of each phase; P3b-1)
 
 | Category | Total | Strict Done (1.0) | Partial (0.5) | Planned (0.0) | Strict % | Weighted % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Handlers | 21 | 7 | 1 | 13 | 33.3% | 35.7% |
-| Listeners | 27 | 5 | 0 | 22 | 18.5% | 18.5% |
-| Dialers | 21 | 4 | 0 | 17 | 19.0% | 19.0% |
-| Connectors | 11 | 4 | 1 | 6 | 36.4% | 40.9% |
+| Handlers | 21 | 8 | 1 | 12 | 38.1% | 40.5% |
+| Listeners | 27 | 10 | 0 | 17 | 37.0% | 37.0% |
+| Dialers | 21 | 9 | 0 | 12 | 42.9% | 42.9% |
+| Connectors | 11 | 5 | 1 | 5 | 45.5% | 50.0% |
 | Core Mechanisms | 19 | 8 | 5 | 6 | 42.1% | 55.3% |
-| **Total** | **99** | **28** | **7** | **64** | **28.3%** | **31.8%** |
+| **Total** | **99** | **40** | **7** | **52** | **40.4%** | **43.9%** |
 
 ### 2.1 Handlers (21 / 21 GOST v3 Handlers)
 
@@ -64,7 +64,7 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `runix` | Remote Unix domain socket forwarding (local `unix://` Done in P2b-1) | Planned | P2b-2 |
 | `socks4` | SOCKS4 / SOCKS4a TCP proxy (CONNECT) | Done | P2b-1 |
 | `sni` | TLS ClientHello SNI passthrough proxy (no MITM decryption) | Done | P2b-1 |
-| `http2` | HTTP/2 CONNECT & Extended CONNECT proxy (RFC 9113) | Planned | P3 |
+| `http2` | HTTP/2 CONNECT proxy (RFC 9113 + RFC 7541 HPACK + TLS 1.3 ALPN `h2` + DoS guards) | Done | P3b-1 |
 | `dns` | DNS proxy/forwarder (UDP/TCP/DoT/DoH upstream + cache) | Planned | P3 |
 | `ss` | Shadowsocks TCP server (AEAD + 2022 SIP022) | Planned | P4 |
 | `ssu` | Shadowsocks UDP relay server (AEAD + 2022 SIP022) | Planned | P4 |
@@ -86,11 +86,11 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `runix` | Remote Unix socket listener (local `unix://` Done in P2b-1) | Planned | P2b-2 |
 | `ws` | WebSocket (RFC 6455) server listener | Done | P2b-1 |
 | `tls` | TLS 1.3 server listener (constant-time Ed25519 / P-256 ECDSA; + `wss` layering) | Done | P2c |
-| `mtls` | Multiplexed TLS listener (smux/yamux over TLS) | Planned | P3 |
-| `mws` | Multiplexed WebSocket listener (smux/yamux over WS/WSS) | Planned | P3 |
-| `http2` | HTTP/2 over TLS listener | Planned | P3 |
-| `h2` / `h2c` | HTTP/2 cleartext / TLS stream listener | Planned | P3 |
-| `grpc` | gRPC-over-HTTP/2 bidirectional stream listener | Planned | P3 |
+| `mtls` | Multiplexed TLS listener (yamux/smux over TLS; + `mtcp`) | Done | P3b-1 |
+| `mws` | Multiplexed WebSocket listener (yamux/smux over WS/WSS; + `mwss`) | Done | P3b-1 |
+| `http2` | HTTP/2 over TLS listener (RFC 7301 ALPN `h2`) | Done | P3b-1 |
+| `h2` / `h2c` | HTTP/2 cleartext / TLS stream listener | Done | P3b-1 |
+| `grpc` | gRPC-over-HTTP/2 bidirectional stream listener (+ `grpcc`) | Done | P3b-1 |
 | `dns` | DNS listener (UDP/TCP) | Planned | P3 |
 | `ohttp` | Obfs-HTTP listener | Planned | P3 |
 | `otls` | Obfs-TLS listener | Planned | P3 |
@@ -115,11 +115,11 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `udp` | UDP socket dialer | Done | P1 |
 | `tls` | TLS 1.3 client dialer (SNI, CA, SHA-256 pin, fail-closed) | Done | P2a |
 | `ws` | WebSocket (RFC 6455) client dialer (+ `wss` via TLS+WS) | Done | P2a |
-| `mtls` | Multiplexed TLS client dialer (smux/yamux over TLS) | Planned | P3 |
-| `mws` | Multiplexed WebSocket client dialer | Planned | P3 |
-| `http2` | HTTP/2 over TLS client dialer | Planned | P3 |
-| `h2` / `h2c` | HTTP/2 stream client dialer | Planned | P3 |
-| `grpc` | gRPC-over-HTTP/2 client dialer | Planned | P3 |
+| `mtls` | Multiplexed TLS client dialer (yamux/smux over TLS; + `mtcp`) | Done | P3b-1 |
+| `mws` | Multiplexed WebSocket client dialer (+ `mwss`) | Done | P3b-1 |
+| `http2` | HTTP/2 over TLS client dialer (RFC 7301 ALPN `h2`) | Done | P3b-1 |
+| `h2` / `h2c` | HTTP/2 stream client dialer | Done | P3b-1 |
+| `grpc` | gRPC-over-HTTP/2 client dialer (+ `grpcc`) | Done | P3b-1 |
 | `utls` | Configurable TLS ClientHello profile dialer (ALPN, extensions, groups) | Planned | P3 |
 | `ohttp` | Obfs-HTTP client dialer | Planned | P3 |
 | `otls` | Obfs-TLS client dialer | Planned | P3 |
@@ -143,7 +143,7 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `relay` | GOST Relay v1 client connector (`CmdConnect`, `CmdBind`, `CmdAssociate`, `nodelay`; Spec TBD) | Planned | P2b-2 |
 | `socks4` | SOCKS4 / SOCKS4a client connector | Done | P2b-1 |
 | `sni` | SNI client connector | Done | P2b-1 |
-| `http2` | HTTP/2 CONNECT client connector | Planned | P3 |
+| `http2` | HTTP/2 CONNECT client connector | Done | P3b-1 |
 | `ss` | Shadowsocks TCP client connector (AEAD + 2022) | Planned | P4 |
 | `ssu` | Shadowsocks UDP client connector (AEAD + 2022) | Planned | P4 |
 | `sshd` | SSH `direct-tcpip` client connector | Planned | P4 |
@@ -187,7 +187,7 @@ Every protocol below is implemented clean-room from its public specification. Re
 | WebSocket | RFC 6455 | IETF RFC | SHA-1, Base64, `sy_random` | P2a (Client) / P2b-1 (Server Done) |
 | TLS 1.3 | RFC 8446, RFC 8448, RFC 8032, RFC 6979 | IETF RFC | X25519, AES-GCM, ChaCha20-Poly1305, SHA-256/384, HKDF, X.509; Server adds CT Ed25519 + P-256 ECDSA sign | P2a (Client) / P2c (Server Done) |
 | GOST Relay v1 | `go-gost/relay` public protocol README (**Spec TBD** for byte-level feature/status wire layout) | MIT (reference) | TCP/TLS/WS, `ct_eq`, UDP-over-Stream | P2b-2 |
-| HTTP/2 & gRPC | RFC 9113, RFC 7541 (HPACK), gRPC-over-HTTP2 spec | IETF RFC / Apache-2.0 spec | TLS 1.3 (ALPN `h2`), HPACK, stream flow control | P3 |
+| HTTP/2 & gRPC | RFC 9113, RFC 7541 (HPACK), gRPC-over-HTTP2 spec | IETF RFC / Apache-2.0 spec | TLS 1.3 (ALPN `h2`), HPACK, stream flow control | P3b-1 (Done) |
 | Obfs (`ohttp`/`otls`) | Public simple-obfs / GOST obfs wire framing docs | GPL-3.0 / MIT (reference; clean-room spec) | HTTP/1.1 or TLS record framing | P3 |
 | Configurable TLS Profile | RFC 8446 extension/group/ALPN negotiation | IETF RFC | Parameterized TLS 1.3 ClientHello builder | P3 |
 | Shadowsocks AEAD | SIP004 / SIP007 (`shadowsocks.org` specs) | CC0-1.0 spec / MIT-Apache ref | HKDF-SHA1, AES-128/256-GCM, ChaCha20-Poly1305, MD5 (legacy EVP_BytesToKey) | P4 |
@@ -200,7 +200,7 @@ Every protocol below is implemented clean-room from its public specification. Re
 | ShadowTLS v3 | `ihciah/shadow-tls` v3 public protocol doc (connects to user-configured site, no default host; **Spec TBD** for exact v3 record framing) | MIT ref (clean-room spec) | TLS 1.3 record parser + HMAC-SHA256 | P3 / P4 |
 | NaiveProxy Padding | `klzgrad/naiveproxy` public padding extension doc (**Spec TBD** for exact header negotiation) | BSD-3-Clause ref (clean-room spec) | HTTP/2 & HTTP/3 CONNECT + padding frames | P3 / P5 |
 | UoT v2 & `sing-mux` | `sing-box` public UoT / mux protocol docs (**Spec TBD** for exact wire frames) | GPL-3.0 ref (clean-room spec) | Stream mux + UDP-over-TCP framing | P3 |
-| KCP + smux/yamux | `skywind3000/kcp` spec; HashiCorp `yamux` / `xtaci/smux` wire specs | MIT / MPL-2.0 ref | UDP, ARQ state machine, optional AEAD | P3 (smux/yamux) / P4 (KCP) |
+| KCP + smux/yamux | `skywind3000/kcp` spec; HashiCorp `yamux` / `xtaci/smux` wire specs | MIT / MPL-2.0 ref | UDP, ARQ state machine, optional AEAD | P3b-1 (smux/yamux Done) / P4 (KCP) |
 | SSH Tunnel (`ssh`/`sshd`) | RFC 4251, RFC 4252, RFC 4253, RFC 4254, RFC 8332, RFC 8709 | IETF RFC | Curve25519, Ed25519, ChaCha20-Poly1305 / AES-GCM, SSH channel mux | P4 |
 | QUIC v1 | RFC 9000, RFC 9001, RFC 9002 | IETF RFC | TLS 1.3 CRYPTO frames, AES-ECB/ChaCha20 header protection, loss recovery & congestion control | P5 |
 | HTTP/3 & MASQUE | RFC 9114, RFC 9204 (QPACK), RFC 9297 (Datagrams), RFC 9298 (CONNECT-UDP), RFC 9484 (CONNECT-IP) | IETF RFC | QUIC v1, QPACK, QUIC DATAGRAM extension | P5 |
