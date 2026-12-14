@@ -17,7 +17,7 @@
 - **Remote DNS preservation**: when forwarding through `-F` chains, target hostnames are passed verbatim to the last hop (`ATYP=DOMAIN` for SOCKS5, `host:port` for HTTP `CONNECT`), avoiding local DNS leaks.
 - **Credential redaction**: listener/forwarder URLs logged at startup or error time redact embedded `user:pass@` via `px_url_redact`.
 
-## Implemented Features (P1 + P2a + P2b-1 + P2c + P3a + P3b-1)
+## Implemented Features (P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2)
 
 | Feature | CLI Example | Status |
 | --- | --- | --- |
@@ -44,7 +44,11 @@
 | Stream multiplexing (`mtcp`, `mtls`, `mws`, `mwss` via Yamux / Smux v1/v2) | `px -L socks5+mtls://:8443?cert=c.pem&key=k.pem&mux=yamux` | P3b-1 |
 | HTTP/2 CONNECT proxy (`h2`, `h2c`, `http2`, TLS 1.3 ALPN `h2`, HPACK + DoS guards) | `px -L h2://user:pass@:8443?cert=c.pem&key=k.pem` | P3b-1 |
 | gRPC bidirectional stream tunnel (`grpc`, `grpcc`, TLS 1.3 ALPN `h2`) | `px -L socks5+grpc://:8443/px.Tunnel/Stream?cert=c.pem&key=k.pem` | P3b-1 |
-| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 |
+| WebAPI control plane (localhost-default, mandatory auth, atomic reload) | `px -C px.toml --api '127.0.0.1:18080?token=...'` | P3b-2 |
+| Prometheus `/metrics` (Text 0.0.4, mandatory auth by default) | `px -C px.toml --metrics '127.0.0.1:9090/metrics?token=...'` | P3b-2 |
+| Ingress hostname/SNI router with multi-endpoint HA failover | TOML `[ingress.<name>]` + `ingress = "<name>"` | P3b-2 |
+| Reverse Tunnel HA (multi-tunnel pool across independent chains) | TOML `chains = ["ch1","ch2"]`, `rtcp_pool = 2` | P3b-2 |
+| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2 |
 
 ## Query & TOML Parameters
 
@@ -100,9 +104,13 @@ cx pkgs/proxy/check-limiter.cx
 cx pkgs/proxy/check-dns.cx
 cx pkgs/proxy/check-mux.cx
 cx pkgs/proxy/check-h2.cx
+cx pkgs/proxy/check-metrics.cx
+cx pkgs/proxy/check-webapi.cx
+cx pkgs/proxy/check-ingress.cx
 cx apps/px/tests/check-px-p2c.cx
 cx apps/px/tests/check-px-p3a.cx
 cx apps/px/tests/check-px-p3b1.cx
+cx apps/px/tests/check-px-p3b2.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)

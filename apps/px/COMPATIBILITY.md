@@ -25,6 +25,10 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 | Stream multiplexing (`mtcp`, `mtls`, `mws`, `mwss`) | `-L/-F *+mtcp://`, `*+mtls://`, `*+mws://`, `*+mwss://[?mux=yamux|smux1|smux2&max_streams=128]` | P3b-1 | Clean-room Yamux v0 & Smux v1/v2 multi-stream carrier (default 128 streams, hard cap 1024, 8 MiB per-conn RX buffer cap with read-pause backpressure), flow-control windows, PING/PONG, window overflow guards, and half-open stream timeout (**Not live-tested with gost**) |
 | HTTP/2 CONNECT (`h2`, `h2c`, `http2`) | `-L/-F h2://[u:p@]host:port[?max_streams=100]`, `h2c://host:port`, `http2://...` | P3b-1 | RFC 9113 HTTP/2 (default 100 streams, hard cap 1024, 8 MiB per-conn RX buffer cap with read-pause backpressure) + RFC 7541 HPACK (full static+dynamic+Huffman decode; static/no-index encode) + RFC 7301 TLS 1.3 ALPN `"h2"` + constant-time Basic auth + DoS guards (CVE-2023-44487 Rapid Reset, CONTINUATION flood, PING/SETTINGS flood, window overflow, HPACK caps) |
 | gRPC bidirectional stream (`grpc`, `grpcc`) | `-L/-F *+grpc://host:port/Svc/Method`, `*+grpcc://...` | P3b-1 | 5-byte gRPC Length-Prefixed-Message + protobuf field-1 `bytes` (`0x0a + varint + payload`) over HTTP/2 `POST` (`content-type: application/grpc`) + TLS 1.3 ALPN `"h2"` (**Not live-tested with gost**) |
+| WebAPI control plane | `--api [user:pass@]127.0.0.1:port[?token=...]` or TOML `[api]` | P3b-2 | Defaults to `127.0.0.1`; **mandatory constant-time Bearer or Basic auth** (`rc=2` if unconfigured); DNS-rebinding `Host:` allowlist (`421`), strict `Origin:` check (`403`), and `POST` CSRF guard (`X-PX-API: 1` or `Content-Type: application/json`, else `403`); endpoints `/api/health`, `/api/services`, `/api/stats`, `/api/config` (redacted), `POST /api/services/<name>/pause\|resume`, `POST /api/reload`, `POST /api/cache/dns/flush`, `POST /api/selector/<name>/reset` |
+| Prometheus Metrics | `--metrics [user:pass@]127.0.0.1:port/metrics[?token=...&public=true]` or TOML `[metrics]` | P3b-2 | Prometheus Text Exposition Format 0.0.4; **mandatory auth by default**; `public=true` / `metrics_public = true` allowed ONLY on loopback (`rc=2` on non-loopback without auth); enforces same `Host:` (`421`) and `Origin:` (`403`) browser guards |
+| Ingress routing | TOML `[ingress.<name>]` (`rules = ["app.local=h1:p1,h2:p2","*.wild.local=..."]`) + `ingress = "<name>"` | P3b-2 | Exact > longest-wildcard > `*` catch-all precedence over HTTP `Host:` / SNI / SOCKS hostnames with per-rule multi-endpoint Selector HA failover |
+| Reverse Tunnel HA | TOML `[service.<name>]` `chains = ["ch1","ch2"]`, `rtcp_pool = 2` | P3b-2 | Up to 4 concurrent SOCKS5 `BIND` reverse control tunnels across independent upstream chains with per-slot exponential backoff and zero-downtime survival when an upstream node dies (**Not live-tested with gost**) |
 
 ## Behavioral Differences from GOST v3
 
@@ -45,6 +49,6 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 
 ## Platform & L0 Constraints
 
-- **Linux x86_64**: verified on `cx v0.5.124` (all unit tests + offline P1, P2a, P2b-1, P2c, P3a, P3b-1 loopback E2E) and floor `cx v0.5.123` (`ports-native` green).
+- **Linux x86_64**: verified on `cx v0.5.124` (all unit tests + offline P1, P2a, P2b-1, P2c, P3a, P3b-1, P3b-2 loopback E2E) and floor `cx v0.5.123` (`ports-native` green).
 - **Windows x86_64**: P2a client TLS/WS uses L0 `sy_random` and non-blocking `sysx.net`/`sy_poll`; Windows runtime support awaits L0 `std` additions (`BCryptGenRandom`, non-blocking Winsock, `WSAPoll` scaling) scheduled for `cx v0.5.126`–`v0.5.127`.
 - **`sy_poll` capacity**: current L0 `SY_POLL_MAX = 64` caps `px` default `--max-conns` to 24 concurrent TCP tunnels until `sy_poll` scales.

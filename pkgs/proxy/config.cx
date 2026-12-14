@@ -46,21 +46,29 @@
 #pragma cx use proxy.selector
 #pragma cx use proxy.limiter
 #pragma cx use proxy.proxyproto
+#pragma cx use proxy.webapi
+#pragma cx use proxy.ingress
+#pragma cx use url.url
 
 enum {
-    PX_CFG_MAX_SERVICES = 8
+    PX_CFG_MAX_SERVICES = 8,
+    PX_RTCP_MAX_POOL = 4
 };
 
 typedef struct {
     char name[64];
     px_url_t listener;
     px_chain_t chain;
+    px_chain_t *ha_chains;      /* optional owned array[PX_RTCP_MAX_POOL] for multi-chain RTCP HA */
+    int n_ha_chains;            /* 0..PX_RTCP_MAX_POOL */
+    int rtcp_pool;              /* 1..PX_RTCP_MAX_POOL concurrent reverse tunnels */
     px_admission_t *admission;  /* optional owned heap alloc */
     px_bypass_t *bypass;        /* optional owned heap alloc */
     px_hosts_t *hosts;          /* optional owned heap alloc */
     px_dns_cfg_t resolver;      /* inline (~280B) */
     px_limiter_t *limiter;      /* optional owned heap alloc */
     px_selector_t selector;     /* inline (~560B) */
+    px_ingress_t *ingress;      /* optional owned heap alloc */
     int pp_mode;                /* PX_PP_OFF|V1|V2|AUTO (default OFF) */
     int send_pp;                /* PX_PP_OFF|V1|V2 (default OFF) */
     px_ruleset_t *pp_trusted;   /* mandatory when pp_mode != OFF */
@@ -73,6 +81,9 @@ typedef struct {
     long default_timeout_ms;
     long default_idle_ms;
     long default_udp_ttl_ms;
+    px_api_cfg_t api;
+    px_api_cfg_t metrics;
+    char config_path[256];
     px_svc_cfg_t services[PX_CFG_MAX_SERVICES];
     int nservices;
 } px_cfg_t;
@@ -123,8 +134,65 @@ void px_cfg_free(px_cfg_t *cfg) {
         if (s->hosts) { mm_free(s->hosts); s->hosts = 0; }
         if (s->limiter) { mm_free(s->limiter); s->limiter = 0; }
         if (s->pp_trusted) { mm_free(s->pp_trusted); s->pp_trusted = 0; }
+        if (s->ingress) { mm_free(s->ingress); s->ingress = 0; }
+        if (s->ha_chains) { mm_free(s->ha_chains); s->ha_chains = 0; }
     }
     cfg->nservices = 0;
+}
+
+/* Parse CLI management listener URL: http://[user:pass@][host]:port[/path][?token=...&public=true] */
+int px_cfg_parse_mgmt_url(const char *raw, int is_metrics, px_api_cfg_t *out) {
+    px_url_t u;
+    url_t pu;
+    url_qiter_t it;
+    const char *k = 0, *v = 0;
+    long kl = 0, vl = 0, rlen;
+    char buf[PX_URL_MAX_RAW];
+    if (!raw || !raw[0] || !out) return -EINVAL;
+    pxcfg_zero(out, (long)sizeof(*out));
+    rlen = tx_len(raw, PX_URL_MAX_RAW - 16);
+    if (rlen <= 0) return -EINVAL;
+    if (tx_find(raw, rlen, "://", 3) < 0) {
+        tx_fmt(buf, (unsigned long)sizeof buf, "http://%s", raw);
+    } else {
+        mm_copy(buf, (long)sizeof buf, raw, rlen);
+        buf[rlen] = 0;
+    }
+    if (px_url_parse(buf, 0, &u) != 0) return -EINVAL;
+    out->enabled = 1;
+    mm_copy(out->host, (long)sizeof(out->host), u.host, tx_len(u.host, (long)sizeof(out->host) - 1) + 1);
+    out->port = u.port;
+    if (u.has_auth && u.user[0] && u.pass[0]) {
+        out->has_basic = 1;
+        mm_copy(out->user, (long)sizeof(out->user), u.user, tx_len(u.user, PX_API_CRED_MAX - 1) + 1);
+        mm_copy(out->pass, (long)sizeof(out->pass), u.pass, tx_len(u.pass, PX_API_CRED_MAX - 1) + 1);
+    }
+    mm_copy(out->path, (long)sizeof(out->path), "/metrics", 9);
+    if (url_parse(buf, tx_len(buf, PX_URL_MAX_RAW), &pu) == 0) {
+        if (is_metrics && pu.path_len > 1 && pu.path_len < (long)sizeof(out->path)) {
+            mm_copy(out->path, (long)sizeof(out->path), buf + pu.path_off, pu.path_len);
+            out->path[pu.path_len] = 0;
+        }
+        if (pu.query_len > 0) {
+            url_qiter_init(&it, buf + pu.query_off, pu.query_len);
+            while (url_qiter_next(&it) == 1) {
+                k = buf + pu.query_off + it.key_off; kl = it.key_len;
+                v = buf + pu.query_off + it.val_off; vl = it.val_len;
+                if (pxcfg_eq_ci(k, kl, "token")) {
+                    if (!it.has_val || vl <= 0 || vl >= PX_API_CRED_MAX) return -EINVAL;
+                    mm_copy(out->token, PX_API_CRED_MAX, v, vl);
+                    out->token[vl] = 0;
+                    out->has_token = 1;
+                } else if (is_metrics && (pxcfg_eq_ci(k, kl, "public") || pxcfg_eq_ci(k, kl, "metrics_public"))) {
+                    if (!it.has_val) return -EINVAL;
+                    if (pxcfg_eq_ci(v, vl, "true") || pxcfg_eq_ci(v, vl, "1")) out->metrics_public = 1;
+                    else if (pxcfg_eq_ci(v, vl, "false") || pxcfg_eq_ci(v, vl, "0")) out->metrics_public = 0;
+                    else return -EINVAL;
+                }
+            }
+        }
+    }
+    return px_api_cfg_validate(out, is_metrics);
 }
 
 int px_cfg_add_service(px_cfg_t *cfg, const char *name, const px_url_t *listener, const px_chain_t *chain) {
@@ -380,6 +448,92 @@ static int pxcfg_load_selector(const toml_doc_t *doc, const char *name, long nle
     out->fail_timeout_ms = ft;
     out->probe_interval_ms = pi;
     out->probe_timeout_ms = pt;
+    return 0;
+}
+
+static int pxcfg_load_mgmt_sec(const toml_doc_t *doc, const char *sec, int is_metrics, px_api_cfg_t *out) {
+    const char *sv = 0;
+    long sl = 0;
+    int bv = 0;
+    px_url_t tmp;
+    char raw[PX_URL_MAX_RAW];
+
+    if (toml_get_str(doc, sec, "addr", &sv, &sl) != 0) return 0; /* section not enabled */
+    if (sl <= 0 || sl >= 280) return -EINVAL;
+    pxcfg_zero(out, (long)sizeof(*out));
+    tx_fmt(raw, (unsigned long)sizeof raw, "http://%.*s", (int)sl, sv);
+    if (px_url_parse(raw, 0, &tmp) != 0) return -EINVAL;
+    out->enabled = 1;
+    mm_copy(out->host, (long)sizeof(out->host), tmp.host, tx_len(tmp.host, (long)sizeof(out->host) - 1) + 1);
+    out->port = tmp.port;
+    mm_copy(out->path, (long)sizeof(out->path), "/metrics", 9);
+
+    if (toml_get_str(doc, sec, "token", &sv, &sl) == 0 && sl > 0) {
+        if (sl >= PX_API_CRED_MAX) return -ERANGE;
+        mm_copy(out->token, PX_API_CRED_MAX, sv, sl);
+        out->token[sl] = 0;
+        out->has_token = 1;
+    }
+    if (toml_get_str(doc, sec, "user", &sv, &sl) == 0 && sl > 0) {
+        if (sl >= PX_API_CRED_MAX) return -ERANGE;
+        mm_copy(out->user, PX_API_CRED_MAX, sv, sl);
+        out->user[sl] = 0;
+        if (toml_get_str(doc, sec, "pass", &sv, &sl) == 0 && sl > 0) {
+            if (sl >= PX_API_CRED_MAX) return -ERANGE;
+            mm_copy(out->pass, PX_API_CRED_MAX, sv, sl);
+            out->pass[sl] = 0;
+            out->has_basic = 1;
+        }
+    }
+    if (is_metrics) {
+        if (toml_get_bool(doc, sec, "metrics_public", &bv) == 0) out->metrics_public = bv ? 1 : 0;
+        if (toml_get_str(doc, sec, "path", &sv, &sl) == 0 && sl > 0) {
+            if (sl >= (long)sizeof(out->path) || sv[0] != '/') return -EINVAL;
+            mm_copy(out->path, (long)sizeof(out->path), sv, sl);
+            out->path[sl] = 0;
+        }
+    }
+    return px_api_cfg_validate(out, is_metrics);
+}
+
+static int pxcfg_load_ingress(const toml_doc_t *doc, const char *name, long nlen, px_ingress_t **out_ptr) {
+    char nb[96], sec[128];
+    const char *sv = 0;
+    long sl = 0, iv = 0;
+    int strat = PX_SEL_ROUND, mf = 3, i, n;
+    long ft = 30000;
+    px_ingress_t *ing;
+
+    if (nlen <= 0 || nlen > 90) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, name, nlen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "ingress.%s", nb);
+
+    if (toml_get_str(doc, sec, "strategy", &sv, &sl) == 0) {
+        if (pxcfg_eq_ci(sv, sl, "round")) strat = PX_SEL_ROUND;
+        else if (pxcfg_eq_ci(sv, sl, "fifo")) strat = PX_SEL_FIFO;
+        else if (pxcfg_eq_ci(sv, sl, "rand")) strat = PX_SEL_RAND;
+        else if (pxcfg_eq_ci(sv, sl, "hash")) strat = PX_SEL_HASH;
+        else return -EINVAL;
+    }
+    if (toml_get_int(doc, sec, "max_fails", &iv) == 0) {
+        if (iv < 0 || iv > 1000) return -EINVAL;
+        mf = (int)iv;
+    }
+    if (toml_get_int(doc, sec, "fail_timeout_ms", &iv) == 0) {
+        if (iv <= 0) return -EINVAL;
+        ft = iv;
+    }
+
+    n = toml_get_array_len(doc, sec, "rules");
+    if (n <= 0) return -ENOENT;
+    ing = (px_ingress_t *)mm_zalloc((long)sizeof(px_ingress_t));
+    if (!ing) return -ENOMEM;
+    px_ingress_init(ing);
+    for (i = 0; i < n; i++) {
+        if (toml_get_array_str(doc, sec, "rules", i, &sv, &sl) != 0) { mm_free(ing); return -EINVAL; }
+        if (px_ingress_add_spec(ing, sv, sl, strat, mf, ft) != 0) { mm_free(ing); return -EINVAL; }
+    }
+    *out_ptr = ing;
     return 0;
 }
 
@@ -674,6 +828,43 @@ int px_cfg_load_toml(const char *src, long len, px_cfg_t *cfg) {
                     rc = pxcfg_load_ruleset_array(&doc, ssec, "pp_trusted", sc->pp_trusted, 1);
                     if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
                 }
+                if (toml_get_str(&doc, ssec, "ingress", &rv, &rlen) == 0) {
+                    rc = pxcfg_load_ingress(&doc, rv, rlen, &sc->ingress);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                sc->rtcp_pool = 1;
+                if (toml_get_int(&doc, ssec, "rtcp_pool", &iv) == 0) {
+                    if (iv < 1 || iv > PX_RTCP_MAX_POOL) {
+                        mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return -EINVAL;
+                    }
+                    sc->rtcp_pool = (int)iv;
+                }
+                {
+                    int nch = toml_get_array_len(&doc, ssec, "chains");
+                    if (nch > 0) {
+                        int ci;
+                        if (nch > PX_RTCP_MAX_POOL) {
+                            mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return -EINVAL;
+                        }
+                        sc->ha_chains = (px_chain_t *)mm_zalloc((long)sizeof(px_chain_t) * PX_RTCP_MAX_POOL);
+                        if (!sc->ha_chains) {
+                            mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return -ENOMEM;
+                        }
+                        for (ci = 0; ci < nch; ci++) {
+                            const char *chn = 0;
+                            long chl = 0;
+                            if (toml_get_array_str(&doc, ssec, "chains", ci, &chn, &chl) != 0 ||
+                                pxcfg_load_chain(&doc, chn, chl, &sc->ha_chains[ci]) != 0) {
+                                mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return -EINVAL;
+                            }
+                        }
+                        sc->n_ha_chains = nch;
+                        if (sc->rtcp_pool < nch) sc->rtcp_pool = nch;
+                        if (sc->chain.nhops == 0) {
+                            mm_copy(&sc->chain, (long)sizeof(px_chain_t), &sc->ha_chains[0], (long)sizeof(px_chain_t));
+                        }
+                    }
+                }
                 /* Security invariant: inbound PROXY protocol MUST declare non-empty pp_trusted. */
                 if (sc->pp_mode != PX_PP_OFF && (!sc->pp_trusted || sc->pp_trusted->count <= 0)) {
                     mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg);
@@ -684,6 +875,13 @@ int px_cfg_load_toml(const char *src, long len, px_cfg_t *cfg) {
         mm_free(u);
         mm_free(ch);
     }
+
+    /* Optional [api] and [metrics] management listeners (fail-closed auth validation). */
+    rc = pxcfg_load_mgmt_sec(&doc, "api", 0, &cfg->api);
+    if (rc != 0) { toml_free(&doc); px_cfg_free(cfg); return rc; }
+    rc = pxcfg_load_mgmt_sec(&doc, "metrics", 1, &cfg->metrics);
+    if (rc != 0) { toml_free(&doc); px_cfg_free(cfg); return rc; }
+
     toml_free(&doc);
     return 0;
 }

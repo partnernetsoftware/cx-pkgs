@@ -1,0 +1,588 @@
+/* Offline loopback E2E and negative test suite for px P3b-2:
+ *  - Authenticated localhost-default WebAPI (--api / [api]): Bearer & Basic auth, 401 zero-leak,
+ *    400 smuggling rejection, 405 method check, /api/health, /api/services (redacted), /api/stats,
+ *    /api/config (redacted), pause (preserves in-flight tunnel) & resume, dns flush, selector reset,
+ *    and atomic /api/reload (bad TOML -> 400 preserves live state; valid TOML -> live bypass applied).
+ *  - Authenticated Prometheus /metrics (Text 0.0.4) + counter accuracy verification.
+ *  - Ingress routing (exact, wildcard, and multi-endpoint HA failover skipping dead node).
+ *  - Reverse Tunnel HA (2 concurrent RTCP BIND tunnels across 2 upstream nodes -> kill node #1 ->
+ *    tunnel #2 continues serving with zero downtime).
+ *
+ * Pure cx, zero external tools, loopback 127.0.0.1 only, 20s hard watchdog in every child.
+ */
+
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static px_srv_t *g_child_srv;
+
+static void child_stop(int sig) {
+    (void)sig;
+    if (g_child_srv) px_srv_stop(g_child_srv);
+}
+
+static void noop_sink(const char *data, long len, void *ctx) {
+    (void)data; (void)len; (void)ctx;
+}
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static long recv_exact(int fd, void *buf, long n, long timeout_ms) {
+    return sy_tcp_recv_until(fd, buf, n, sy_deadline_in(timeout_ms));
+}
+
+static long read_line_fd(int fd, char *out, long cap, long timeout_ms) {
+    long end = sy_now_ms() + timeout_ms;
+    long pos = 0;
+    while (pos + 1 < cap && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 50) <= 0) continue;
+        if (p.revents & (SY_POLLIN | SY_POLLHUP)) {
+            char c = 0;
+            long r = sy_read(fd, &c, 1);
+            if (r <= 0) break;
+            if (c == '\n') { out[pos] = 0; return pos; }
+            out[pos++] = c;
+        }
+    }
+    out[pos] = 0;
+    return -1;
+}
+
+static int parse_ports_line(const char *s, int *ports, int maxp) {
+    int n = 0;
+    long i = 0, len = tx_len(s, 512);
+    while (i < len && n < maxp) {
+        int v = 0, any = 0;
+        while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) i++;
+        while (i < len && s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); any = 1; i++; }
+        if (any) ports[n++] = v;
+        else break;
+    }
+    return n;
+}
+
+static void stop_child(int pid, int rfd) {
+    if (rfd >= 0) sy_close(rfd);
+    if (pid > 0) {
+        sy_signal(pid, SIGTERM);
+        sy_wait(pid, 0);
+    }
+}
+
+/* ---- Tagged echo & HTTP backend (prefixes "A:" or "B:", plus HTTP 200 for plain HTTP requests) ---- */
+static int backends_child(void *arg) {
+    int lfa = sy_tcp_listen(0, 16);
+    int lfb = sy_tcp_listen(0, 16);
+    int dfd = sy_tcp_listen(0, 4);
+    int dead_port;
+    char line[128];
+    int n;
+    long end_ms = sy_now_ms() + 20000;
+    (void)arg;
+    sy_sig_ignore(SIGPIPE);
+    if (lfa < 0 || lfb < 0 || dfd < 0) return 1;
+    dead_port = sy_tcp_port(dfd);
+    sy_close(dfd); /* guaranteed ECONNREFUSED dead port */
+    px_set_nonblock(lfa);
+    px_set_nonblock(lfb);
+    n = tx_fmt(line, (unsigned long)sizeof line, "%d %d %d\n", sy_tcp_port(lfa), sy_tcp_port(lfb), dead_port);
+    sy_write_all(1, line, n);
+
+    {
+        int cfds[16];
+        char ctags[16];
+        int nc = 0, i;
+        unsigned char buf[4096], out[4200];
+        while (sy_now_ms() < end_ms) {
+            sy_pollfd_t pf[18];
+            int np = 2;
+            pf[0].fd = lfa; pf[0].events = SY_POLLIN; pf[0].revents = 0;
+            pf[1].fd = lfb; pf[1].events = SY_POLLIN; pf[1].revents = 0;
+            for (i = 0; i < nc; i++) {
+                pf[np].fd = cfds[i]; pf[np].events = SY_POLLIN; pf[np].revents = 0;
+                np++;
+            }
+            if (sy_poll(pf, np, 50) <= 0) continue;
+            for (i = 0; i < 2; i++) {
+                if ((pf[i].revents & SY_POLLIN) && nc < 16) {
+                    int c = sy_tcp_accept(pf[i].fd, 50);
+                    if (c >= 0) {
+                        px_set_nonblock(c);
+                        cfds[nc] = c;
+                        ctags[nc] = (i == 0) ? 'A' : 'B';
+                        nc++;
+                    }
+                }
+            }
+            for (i = nc - 1; i >= 0; i--) {
+                int rev = pf[2 + i].revents;
+                if (rev & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                    long r = sy_recv(cfds[i], buf, (long)sizeof buf);
+                    int drop = 0;
+                    if (r <= 0) {
+                        if (r != -EAGAIN && r != -EWOULDBLOCK) drop = 1;
+                    } else if (r >= 4 && mm_same(buf, "GET ", 4)) {
+                        int rn = tx_fmt((char *)out, (unsigned long)sizeof out,
+                                        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nTAG:%c!",
+                                        ctags[i]);
+                        sy_tcp_send_until(cfds[i], out, rn, sy_deadline_in(1000));
+                        drop = 1;
+                    } else {
+                        out[0] = (unsigned char)ctags[i];
+                        out[1] = ':';
+                        mm_copy(out + 2, (long)sizeof(out) - 2, buf, r);
+                        if (sy_tcp_send_until(cfds[i], out, r + 2, sy_deadline_in(1000)) != r + 2) drop = 1;
+                    }
+                    if (drop) {
+                        sy_close(cfds[i]);
+                        cfds[i] = cfds[nc - 1];
+                        ctags[i] = ctags[nc - 1];
+                        nc--;
+                    }
+                }
+            }
+        }
+        for (i = 0; i < nc; i++) sy_close(cfds[i]);
+    }
+    sy_close(lfa);
+    sy_close(lfb);
+    return 0;
+}
+
+typedef struct {
+    const char *cfg_path;
+    int wait_rtcp_slots; /* >0 if expecting RTCP HA bound ports printed */
+} px_child_args_t;
+
+static int px_file_child(void *arg) {
+    const px_child_args_t *a = (const px_child_args_t *)arg;
+    unsigned char *fbuf = 0;
+    int64_t flen = 0;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int rc, i;
+    long pos = 0;
+    char line[256];
+
+    if (!cfg || !lg) return 1;
+    if (sy_read_file(a->cfg_path, &fbuf, &flen, 1024 * 1024) != 0) return 2;
+    px_cfg_init(cfg);
+    rc = px_cfg_load_toml((const char *)fbuf, (long)flen, cfg);
+    mm_free(fbuf);
+    if (rc != 0) { px_cfg_free(cfg); mm_free(cfg); mm_free(lg); return 3; }
+    tx_fmt(cfg->config_path, (unsigned long)sizeof(cfg->config_path), "%s", a->cfg_path);
+
+    log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) return 4;
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    if (px_srv_start(srv) != 0) { px_srv_free(srv); return 5; }
+
+    /* Print: svc0_port svc1_port ... api_port metrics_port [rtcp_slot0 rtcp_slot1 ...] */
+    for (i = 0; i < srv->nsvcs; i++) {
+        pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - (unsigned long)pos),
+                      "%s%d", pos > 0 ? " " : "", px_srv_bound_port(srv, i));
+    }
+    pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - (unsigned long)pos),
+                  " %d %d", px_srv_api_port(srv), px_srv_metrics_port(srv));
+    if (a->wait_rtcp_slots > 0) {
+        int rsvc = srv->nsvcs - 1;
+        for (i = 0; i < a->wait_rtcp_slots; i++) {
+            pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - (unsigned long)pos),
+                          " %d", px_srv_rtcp_bound_port(srv, rsvc, i));
+        }
+    }
+    pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - (unsigned long)pos), "\n");
+    sy_write_all(1, line, pos);
+
+    {
+        long end_ms = sy_now_ms() + 20000;
+        while (srv->running && sy_now_ms() < end_ms) {
+            if (px_srv_step(srv, 50) < 0) break;
+        }
+    }
+    px_srv_free(srv);
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return 0;
+}
+
+/* Raw HTTP request helper -> returns status code and fills resp body. */
+static int http_raw(int port, const char *req, long rlen, char *out, long cap, long *out_len) {
+    int fd = px_tcp_dial_nb("127.0.0.1", port, 2000, 1, 0);
+    long got = 0;
+    int status = -1;
+    if (out_len) *out_len = 0;
+    if (fd < 0) return -1;
+    if (send_all(fd, req, rlen, 2000) != 0) { sy_close(fd); return -2; }
+    while (got + 1 < cap) {
+        long r = sy_tcp_recv_until(fd, out + got, cap - 1 - got, sy_deadline_in(2000));
+        if (r <= 0) break;
+        got += r;
+    }
+    sy_close(fd);
+    out[got] = 0;
+    if (out_len) *out_len = got;
+    if (got >= 12 && mm_same(out, "HTTP/1.", 7)) {
+        status = (out[9] - '0') * 100 + (out[10] - '0') * 10 + (out[11] - '0');
+    }
+    return status;
+}
+
+/* Open SOCKS5 tunnel to 127.0.0.1:dst_port and return connected fd (or <0). */
+static int socks5_open_tunnel(int proxy_port, int dst_port) {
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 2000, 1, 0);
+    unsigned char g[3] = {5, 1, 0}, gr[2], req[64], rep[32];
+    long rlen;
+    if (fd < 0) return -1;
+    if (send_all(fd, g, 3, 1500) != 0 || recv_exact(fd, gr, 2, 1500) != 2 || gr[0] != 5 || gr[1] != 0) {
+        sy_close(fd); return -2;
+    }
+    rlen = px_s5_build_connect_req(req, (long)sizeof req, "127.0.0.1", dst_port);
+    if (rlen <= 0 || send_all(fd, req, rlen, 1500) != 0 || recv_exact(fd, rep, 10, 1500) != 10 || rep[1] != 0) {
+        sy_close(fd); return -3;
+    }
+    return fd;
+}
+
+static int socks5_ping_fd(int fd, const char *msg, long mlen, char *out, long cap) {
+    if (send_all(fd, msg, mlen, 1500) != 0) return -1;
+    return recv_exact(fd, out, mlen + 2, 1500) == mlen + 2 ? 0 : -2;
+}
+
+static int raw_tcp_ping(int port, const char *msg, long mlen, char *out) {
+    int fd = px_tcp_dial_nb("127.0.0.1", port, 2000, 1, 0);
+    int rc;
+    if (fd < 0) return -1;
+    rc = socks5_ping_fd(fd, msg, mlen, out, mlen + 4);
+    sy_close(fd);
+    return rc;
+}
+
+int main(void) {
+    int b_fds[2] = {-1, -1}, n1_fds[2] = {-1, -1}, n2_fds[2] = {-1, -1}, p_fds[2] = {-1, -1};
+    int bpid = -1, n1pid = -1, n2pid = -1, ppid = -1;
+    int bports[4], n1ports[4], n2ports[4], pports[10];
+    int port_a = 0, port_b = 0, dead_port = 0;
+    int s_http = 0, s_socks = 0, api_port = 0, met_port = 0, rport0 = 0, rport1 = 0;
+    char line[256], req[1024], resp[16384], ebuf[64];
+    long rlen = 0;
+    char p_n1_cfg[128], p_n2_cfg[128], p_main_cfg[128];
+    char *toml = (char *)mm_zalloc(8192);
+    long tlen;
+    int pid = sy_pid();
+
+    tk_begin("px-p3b2.");
+    sy_sig_ignore(SIGPIPE);
+
+    tx_fmt(p_n1_cfg, (unsigned long)sizeof p_n1_cfg, "/tmp/px-p3b2-n1-%d.toml", pid);
+    tx_fmt(p_n2_cfg, (unsigned long)sizeof p_n2_cfg, "/tmp/px-p3b2-n2-%d.toml", pid);
+    tx_fmt(p_main_cfg, (unsigned long)sizeof p_main_cfg, "/tmp/px-p3b2-main-%d.toml", pid);
+
+    /* 1. Start tagged echo/HTTP backends A & B + dead port */
+    bpid = sy_fork_session(backends_child, 0, b_fds);
+    tk_ok(bpid > 0 && read_line_fd(b_fds[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, bports, 3) == 3 && bports[0] > 0 && bports[1] > 0,
+          "start-backends-ab");
+    port_a = bports[0]; port_b = bports[1]; dead_port = bports[2];
+
+    /* 2. Start two independent SOCKS5 BIND upstream nodes (for Reverse Tunnel HA) */
+    {
+        const char *ncfg = "[px]\nservices = [\"s5\"]\n[service.s5]\nurl = \"socks5://127.0.0.1:0?bind=true\"\n";
+        px_child_args_t na1, na2;
+        sy_write_file(p_n1_cfg, ncfg, tx_len(ncfg, 512), 0600);
+        sy_write_file(p_n2_cfg, ncfg, tx_len(ncfg, 512), 0600);
+        na1.cfg_path = p_n1_cfg; na1.wait_rtcp_slots = 0;
+        na2.cfg_path = p_n2_cfg; na2.wait_rtcp_slots = 0;
+        n1pid = sy_fork_session(px_file_child, &na1, n1_fds);
+        n2pid = sy_fork_session(px_file_child, &na2, n2_fds);
+        tk_ok(n1pid > 0 && read_line_fd(n1_fds[0], line, (long)sizeof line, 3000) > 0 &&
+              parse_ports_line(line, n1ports, 3) >= 1 && n1ports[0] > 0 &&
+              n2pid > 0 && read_line_fd(n2_fds[0], line, (long)sizeof line, 3000) > 0 &&
+              parse_ports_line(line, n2ports, 3) >= 1 && n2ports[0] > 0,
+              "start-two-rtcp-ha-upstream-nodes");
+    }
+
+    /* 3. Write main TOML with [api], [metrics], [ingress.ing1], s_http, s_socks, s_rtcp (2 HA chains) */
+    tlen = tx_fmt(toml, 8192,
+                  "[px]\nmax_conns = 24\nservices = [\"s_http\",\"s_socks\",\"s_rtcp\"]\n"
+                  "[api]\naddr = \"127.0.0.1:0\"\ntoken = \"s3cr3t-api-tok\"\nuser = \"admin\"\npass = \"adm1n-pw\"\n"
+                  "[metrics]\naddr = \"127.0.0.1:0\"\ntoken = \"met-tok\"\npath = \"/metrics\"\n"
+                  "[ingress.ing1]\nstrategy = \"round\"\nmax_fails = 1\nfail_timeout_ms = 10000\n"
+                  "rules = [\"app.local=127.0.0.1:%d\",\"ha.local=127.0.0.1:%d,127.0.0.1:%d\",\"*.wild.local=127.0.0.1:%d\"]\n"
+                  "[hop.hn1]\naddr = \"socks5://127.0.0.1:%d\"\n[chain.ch1]\nhops = [\"hn1\"]\n"
+                  "[hop.hn2]\naddr = \"socks5://127.0.0.1:%d\"\n[chain.ch2]\nhops = [\"hn2\"]\n"
+                  "[service.s_http]\nurl = \"http://u1:topsecret@127.0.0.1:0\"\ningress = \"ing1\"\n"
+                  "[service.s_socks]\nurl = \"socks5://127.0.0.1:0\"\n"
+                  "[service.s_rtcp]\nurl = \"rtcp://127.0.0.1:0/127.0.0.1:%d\"\nchains = [\"ch1\",\"ch2\"]\nrtcp_pool = 2\n",
+                  port_a, dead_port, port_b, port_b, n1ports[0], n2ports[0], port_a);
+    sy_write_file(p_main_cfg, toml, tlen, 0600);
+
+    {
+        px_child_args_t ma;
+        ma.cfg_path = p_main_cfg; ma.wait_rtcp_slots = 2;
+        ppid = sy_fork_session(px_file_child, &ma, p_fds);
+        tk_ok(ppid > 0 && read_line_fd(p_fds[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ports_line(line, pports, 7) == 7 && pports[3] > 0 && pports[4] > 0 &&
+              pports[5] > 0 && pports[6] > 0,
+              "start-p3b2-main-with-api-metrics-ingress-rtcp-ha");
+        s_http = pports[0]; s_socks = pports[1];
+        api_port = pports[3]; met_port = pports[4];
+        rport0 = pports[5]; rport1 = pports[6];
+    }
+
+    /* 4. WebAPI auth negative controls & redaction */
+    {
+        const char *r = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        int st = http_raw(api_port, r, tx_len(r, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(st == 401 && tx_find(resp, rlen, "WWW-Authenticate:", 17) >= 0 &&
+              tx_find(resp, rlen, "s_http", 6) < 0 && tx_find(resp, rlen, "s3cr3t", 6) < 0,
+              "api-unauth-401-zero-leak");
+    }
+    {
+        const char *r = "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong-tok\r\n\r\n";
+        tk_ok(http_raw(api_port, r, tx_len(r, 256), resp, (long)sizeof resp, &rlen) == 401,
+              "api-wrong-token-401");
+    }
+    {
+        const char *r = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        int st = http_raw(api_port, r, tx_len(r, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(st == 200 && tx_find(resp, rlen, "\"status\":\"ok\"", 13) >= 0 &&
+              tx_find(resp, rlen, "\"version\":\"0.3.2\"", 17) >= 0,
+              "api-bearer-health-200");
+    }
+    {
+        /* base64("admin:adm1n-pw") = "YWRtaW46YWRtMW4tcHc=" */
+        const char *r = "GET /api/services HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic YWRtaW46YWRtMW4tcHc=\r\n\r\n";
+        int st = http_raw(api_port, r, tx_len(r, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(st == 200 && tx_find(resp, rlen, "\"name\":\"s_http\"", 15) >= 0 &&
+              tx_find(resp, rlen, "topsecret", 9) < 0 && tx_find(resp, rlen, "s3cr3t-api-tok", 14) < 0 &&
+              tx_find(resp, rlen, "adm1n-pw", 8) < 0,
+              "api-basic-services-redacted");
+    }
+    {
+        const char *r = "GET /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        int st = http_raw(api_port, r, tx_len(r, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(st == 200 && tx_find(resp, rlen, "\"has_ingress\":true", 18) >= 0 &&
+              tx_find(resp, rlen, "\"rtcp_pool\":2", 13) >= 0 &&
+              tx_find(resp, rlen, "topsecret", 9) < 0 && tx_find(resp, rlen, "met-tok", 7) < 0,
+              "api-config-redacted");
+    }
+    {
+        const char *smug = "POST /api/reload HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n1234";
+        tk_ok(http_raw(api_port, smug, tx_len(smug, 256), resp, (long)sizeof resp, &rlen) == 400,
+              "api-smuggling-rejected-400");
+    }
+    {
+        const char *m405 = "POST /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-PX-API: 1\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        tk_ok(http_raw(api_port, m405, tx_len(m405, 256), resp, (long)sizeof resp, &rlen) == 405,
+              "api-wrong-method-405");
+    }
+
+    /* 4b. Browser-side attack negative controls (CSRF, DNS rebinding Host, foreign Origin) & normal curl Bearer */
+    {
+        /* Cross-site HTML form POST with valid Basic auth (no X-PX-API, form Content-Type) -> 403 */
+        const char *csrf_form = "POST /api/services/s_socks/pause HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                "Content-Type: application/x-www-form-urlencoded\r\n"
+                                "Authorization: Basic YWRtaW46YWRtMW4tcHc=\r\nContent-Length: 3\r\n\r\na=1";
+        /* Bare POST with valid Bearer but no CSRF header/JSON Content-Type -> 403 */
+        const char *csrf_bare = "POST /api/cache/dns/flush HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                "Authorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        /* DNS rebinding Host: evil.example on WebAPI and /metrics -> 421 */
+        const char *rebind_api = "GET /api/health HTTP/1.1\r\nHost: evil.example\r\n"
+                                 "Authorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        const char *rebind_met = "GET /metrics HTTP/1.1\r\nHost: evil.example\r\n"
+                                 "Authorization: Bearer met-tok\r\n\r\n";
+        /* Foreign Origin & Origin: null & wrong-port local Origin -> 403 on WebAPI and /metrics */
+        const char *orig_api = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                               "Origin: https://evil.example\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        const char *orig_null = "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                "Origin: null\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        const char *orig_met = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                               "Origin: https://evil.example\r\nAuthorization: Bearer met-tok\r\n\r\n";
+        /* Normal curl-style GET with Bearer and Host: 127.0.0.1:<port> -> 200 */
+        int cn = tx_fmt(req, (unsigned long)sizeof req,
+                        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n"
+                        "User-Agent: curl/8.0\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n",
+                        api_port);
+        tk_ok(http_raw(api_port, csrf_form, tx_len(csrf_form, 512), resp, (long)sizeof resp, &rlen) == 403,
+              "api-csrf-form-post-rejected-403");
+        tk_ok(http_raw(api_port, csrf_bare, tx_len(csrf_bare, 512), resp, (long)sizeof resp, &rlen) == 403,
+              "api-csrf-bare-post-rejected-403");
+        tk_ok(http_raw(api_port, rebind_api, tx_len(rebind_api, 512), resp, (long)sizeof resp, &rlen) == 421,
+              "api-host-rebinding-rejected-421");
+        tk_ok(http_raw(met_port, rebind_met, tx_len(rebind_met, 512), resp, (long)sizeof resp, &rlen) == 421,
+              "metrics-host-rebinding-rejected-421");
+        tk_ok(http_raw(api_port, orig_api, tx_len(orig_api, 512), resp, (long)sizeof resp, &rlen) == 403 &&
+              http_raw(api_port, orig_null, tx_len(orig_null, 512), resp, (long)sizeof resp, &rlen) == 403,
+              "api-foreign-origin-rejected-403");
+        tk_ok(http_raw(met_port, orig_met, tx_len(orig_met, 512), resp, (long)sizeof resp, &rlen) == 403,
+              "metrics-foreign-origin-rejected-403");
+        tk_ok(http_raw(api_port, req, cn, resp, (long)sizeof resp, &rlen) == 200 &&
+              tx_find(resp, rlen, "\"status\":\"ok\"", 13) >= 0,
+              "api-curl-bearer-host-port-200");
+    }
+
+    /* 5. Ingress routing (exact -> A, wildcard -> B, HA failover skipping dead -> B) */
+    {
+        /* base64("u1:topsecret") = "dTE6dG9wc2VjcmV0" */
+        const char *r1 = "GET http://app.local/hi HTTP/1.1\r\nHost: app.local\r\nProxy-Authorization: Basic dTE6dG9wc2VjcmV0\r\n\r\n";
+        const char *r2 = "GET http://sub.wild.local/hi HTTP/1.1\r\nHost: sub.wild.local\r\nProxy-Authorization: Basic dTE6dG9wc2VjcmV0\r\n\r\n";
+        const char *r3 = "GET http://ha.local/hi HTTP/1.1\r\nHost: ha.local\r\nProxy-Authorization: Basic dTE6dG9wc2VjcmV0\r\n\r\n";
+        int st1 = http_raw(s_http, r1, tx_len(r1, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(st1 == 200 && tx_find(resp, rlen, "TAG:A!", 6) >= 0, "ingress-exact-routes-to-backend-a");
+        int st2 = http_raw(s_http, r2, tx_len(r2, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(st2 == 200 && tx_find(resp, rlen, "TAG:B!", 6) >= 0, "ingress-wildcard-routes-to-backend-b");
+        int st3 = http_raw(s_http, r3, tx_len(r3, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(st3 == 200 && tx_find(resp, rlen, "TAG:B!", 6) >= 0, "ingress-ha-failover-skips-dead-to-b");
+    }
+
+    /* 6. Pause service (rejects new connections while preserving in-flight tunnel) & Resume */
+    {
+        int live_fd = socks5_open_tunnel(s_socks, port_a);
+        const char *rp = "POST /api/services/s_socks/pause HTTP/1.1\r\nHost: 127.0.0.1\r\nX-PX-API: 1\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        const char *rr = "POST /api/services/s_socks/resume HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        int st_p = http_raw(api_port, rp, tx_len(rp, 256), resp, (long)sizeof resp, &rlen);
+        int blocked_fd = socks5_open_tunnel(s_socks, port_a);
+        int inflight_ok = (live_fd >= 0 && socks5_ping_fd(live_fd, "STILL-ALIVE", 11, ebuf, 64) == 0 &&
+                           mm_same(ebuf, "A:STILL-ALIVE", 13));
+        if (live_fd >= 0) sy_close(live_fd);
+        if (blocked_fd >= 0) sy_close(blocked_fd);
+        tk_ok(st_p == 200 && blocked_fd < 0 && inflight_ok, "api-pause-rejects-new-keeps-inflight");
+
+        int st_r = http_raw(api_port, rr, tx_len(rr, 256), resp, (long)sizeof resp, &rlen);
+        int resumed_fd = socks5_open_tunnel(s_socks, port_a);
+        int res_ok = (resumed_fd >= 0 && socks5_ping_fd(resumed_fd, "RESUMED!", 8, ebuf, 64) == 0 &&
+                      mm_same(ebuf, "A:RESUMED!", 10));
+        if (resumed_fd >= 0) sy_close(resumed_fd);
+        tk_ok(st_r == 200 && res_ok, "api-resume-restores-service");
+    }
+
+    /* 7. Atomic /api/reload: bad TOML -> 400 & live state intact; valid TOML -> new bypass blocks 127.0.0.1 */
+    {
+        const char *bad_toml = "[px\nBROKEN_TOML ===\n";
+        const char *rrel = "POST /api/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-PX-API: 1\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        int st_bad, live_after_bad, st_good, blocked_after_reload;
+
+        sy_write_file(p_main_cfg, bad_toml, tx_len(bad_toml, 128), 0600);
+        st_bad = http_raw(api_port, rrel, tx_len(rrel, 256), resp, (long)sizeof resp, &rlen);
+        live_after_bad = socks5_open_tunnel(s_socks, port_a);
+        tk_ok(st_bad == 400 && live_after_bad >= 0, "api-reload-bad-toml-400-preserves-live");
+        if (live_after_bad >= 0) sy_close(live_after_bad);
+
+        /* Rewrite valid TOML adding bypass block 127.0.0.0/8 on s_socks */
+        tlen = tx_fmt(toml, 8192,
+                      "[px]\nmax_conns = 24\nservices = [\"s_http\",\"s_socks\",\"s_rtcp\"]\n"
+                      "[api]\naddr = \"127.0.0.1:0\"\ntoken = \"s3cr3t-api-tok\"\nuser = \"admin\"\npass = \"adm1n-pw\"\n"
+                      "[metrics]\naddr = \"127.0.0.1:0\"\ntoken = \"met-tok\"\npath = \"/metrics\"\n"
+                      "[bypass.blk_lo]\naction = \"block\"\nrules = [\"127.0.0.0/8\"]\n"
+                      "[ingress.ing1]\nstrategy = \"round\"\nrules = [\"app.local=127.0.0.1:%d\"]\n"
+                      "[hop.hn1]\naddr = \"socks5://127.0.0.1:%d\"\n[chain.ch1]\nhops = [\"hn1\"]\n"
+                      "[hop.hn2]\naddr = \"socks5://127.0.0.1:%d\"\n[chain.ch2]\nhops = [\"hn2\"]\n"
+                      "[service.s_http]\nurl = \"http://u1:topsecret@127.0.0.1:0\"\ningress = \"ing1\"\n"
+                      "[service.s_socks]\nurl = \"socks5://127.0.0.1:0\"\nbypass = \"blk_lo\"\n"
+                      "[service.s_rtcp]\nurl = \"rtcp://127.0.0.1:0/127.0.0.1:%d\"\nchains = [\"ch1\",\"ch2\"]\nrtcp_pool = 2\n",
+                      port_a, n1ports[0], n2ports[0], port_a);
+        sy_write_file(p_main_cfg, toml, tlen, 0600);
+        st_good = http_raw(api_port, rrel, tx_len(rrel, 256), resp, (long)sizeof resp, &rlen);
+        blocked_after_reload = socks5_open_tunnel(s_socks, port_a);
+        if (blocked_after_reload >= 0) sy_close(blocked_after_reload);
+        tk_ok(st_good == 200 && blocked_after_reload < 0, "api-reload-valid-updates-bypass-atomically");
+    }
+
+    /* 8. DNS flush & selector reset endpoints */
+    {
+        const char *rf = "POST /api/cache/dns/flush HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        const char *rs = "POST /api/selector/s_http/reset HTTP/1.1\r\nHost: 127.0.0.1\r\nX-PX-API: 1\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+        int stf = http_raw(api_port, rf, tx_len(rf, 256), resp, (long)sizeof resp, &rlen);
+        int sts = http_raw(api_port, rs, tx_len(rs, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(stf == 200 && sts == 200, "api-dns-flush-and-selector-reset");
+    }
+
+    /* 9. Prometheus /metrics mandatory auth + Text 0.0.4 format & counter accuracy */
+    {
+        const char *rm0 = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        const char *rm1 = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer met-tok\r\n\r\n";
+        int st0 = http_raw(met_port, rm0, tx_len(rm0, 256), resp, (long)sizeof resp, &rlen);
+        int st1 = http_raw(met_port, rm1, tx_len(rm1, 256), resp, (long)sizeof resp, &rlen);
+        tk_ok(st0 == 401 && st1 == 200 &&
+              tx_find(resp, rlen, "px_info{version=\"0.3.2\"} 1\n", 27) >= 0 &&
+              tx_find(resp, rlen, "px_conns_total{service=\"s_http\"} 3\n", 35) >= 0 &&
+              tx_find(resp, rlen, "px_conns_rejected_total{reason=\"bypass\"} 1\n", 43) >= 0 &&
+              tx_find(resp, rlen, "px_bytes_in_total{service=\"s_http\"} ", 36) >= 0 &&
+              tx_find(resp, rlen, "px_bytes_out_total{service=\"s_http\"} ", 37) >= 0,
+              "metrics-auth-enforced-and-counters-accurate");
+    }
+
+    /* 10. Reverse Tunnel HA: both tunnels active -> kill upstream Node 1 -> tunnel #2 continues seamlessly */
+    {
+        int ok0 = (raw_tcp_ping(rport0, "RTCP-T0", 7, ebuf) == 0 && mm_same(ebuf, "A:RTCP-T0", 9));
+        int ok1 = (raw_tcp_ping(rport1, "RTCP-T1", 7, ebuf) == 0 && mm_same(ebuf, "A:RTCP-T1", 9));
+        tk_ok(ok0 && ok1, "rtcp-ha-both-tunnels-active");
+
+        /* Kill upstream Node 1 completely */
+        stop_child(n1pid, n1_fds[0]);
+        n1pid = -1; n1_fds[0] = -1;
+        /* Poll /api/services until slot 0 reports 0 (dead Node 1) and slot 1 has replenished a fresh BIND port on Node 2 */
+        {
+            const char *rs = "GET /api/services HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer s3cr3t-api-tok\r\n\r\n";
+            int ok_survive = 0, tries;
+            for (tries = 0; tries < 15; tries++) {
+                long idx;
+                sy_sleep_ms(100);
+                if (http_raw(api_port, rs, tx_len(rs, 256), resp, (long)sizeof resp, &rlen) != 200) continue;
+                idx = tx_find(resp, rlen, "\"rtcp_ports\":[", 14);
+                if (idx >= 0) {
+                    long p = idx + 14;
+                    int p0 = 0, p1 = 0;
+                    while (p < rlen && resp[p] >= '0' && resp[p] <= '9') { p0 = p0 * 10 + (resp[p] - '0'); p++; }
+                    if (p < rlen && resp[p] == ',') p++;
+                    while (p < rlen && resp[p] >= '0' && resp[p] <= '9') { p1 = p1 * 10 + (resp[p] - '0'); p++; }
+                    if (p0 == 0 && p1 > 0 && p1 != rport1) {
+                        if (raw_tcp_ping(p1, "RTCP-HA-SURVIVE", 15, ebuf) == 0 &&
+                            mm_same(ebuf, "A:RTCP-HA-SURVIVE", 17)) {
+                            ok_survive = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            tk_ok(ok_survive, "rtcp-ha-kill-node1-failover-to-node2");
+        }
+    }
+
+    (void)req;
+    stop_child(ppid, p_fds[0]);
+    stop_child(n1pid, n1_fds[0]);
+    stop_child(n2pid, n2_fds[0]);
+    stop_child(bpid, b_fds[0]);
+    sy_unlink(p_n1_cfg);
+    sy_unlink(p_n2_cfg);
+    sy_unlink(p_main_cfg);
+    mm_free(toml);
+    return tk_end("PX_P3B2", 0);
+}

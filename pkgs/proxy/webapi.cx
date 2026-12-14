@@ -1,0 +1,609 @@
+/* proxy.webapi -- Authenticated localhost-default HTTP/1.1 JSON control-plane codec & router (pure cx).
+ *
+ * Security invariants:
+ * - Fail-closed authentication: Bearer token or Basic user:pass verified in constant time (crypto.ct)
+ *   over fixed-size padded buffers; missing configured credentials always fail auth.
+ * - Strict HTTP/1.1 framing: rejects bare LF, TE+CL smuggling, duplicate CL/Host/Origin, header > 8 KiB, body > 64 KiB.
+ * - Browser-side attack guards (DNS rebinding & CSRF):
+ *   * Host allowlist (127.0.0.1, [::1], localhost, or explicit non-wildcard listen host + matching port) -> 421.
+ *   * Origin check (any present Origin must match allowed host + bound port; Origin: null or foreign -> 403).
+ *   * Non-GET CSRF guard: POST requires X-PX-API header or Content-Type: application/json -> 403.
+ * - JSON string escaping prevents control-char or quote injection; secrets are never serialized.
+ */
+
+#pragma cx module webapi
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+enum {
+    PX_API_MAX_HDR = 8192,
+    PX_API_MAX_BODY = 65536,
+    PX_API_CRED_MAX = 128,
+
+    PX_API_PARSE_NEED_MORE = 0,
+    PX_API_PARSE_OK = 1,
+    PX_API_PARSE_BAD = -1,
+    PX_API_PARSE_TOO_LARGE = -2,
+
+    PX_API_M_GET = 1,
+    PX_API_M_POST = 2,
+    PX_API_M_OTHER = 3,
+
+    PX_ROUTE_NONE = 0,
+    PX_ROUTE_METHOD_NOT_ALLOWED = -1,
+    PX_ROUTE_HEALTH = 1,
+    PX_ROUTE_SERVICES = 2,
+    PX_ROUTE_STATS = 3,
+    PX_ROUTE_CONFIG = 4,
+    PX_ROUTE_SVC_PAUSE = 5,
+    PX_ROUTE_SVC_RESUME = 6,
+    PX_ROUTE_DNS_FLUSH = 7,
+    PX_ROUTE_SEL_RESET = 8,
+    PX_ROUTE_RELOAD = 9,
+    PX_ROUTE_METRICS = 10
+};
+
+typedef struct {
+    int enabled;
+    char host[256];
+    int port;
+    char token[PX_API_CRED_MAX];
+    char user[PX_API_CRED_MAX];
+    char pass[PX_API_CRED_MAX];
+    int has_token;
+    int has_basic;
+    int metrics_public; /* only valid for [metrics] on loopback host */
+    char path[128];     /* metrics endpoint path, default "/metrics" */
+} px_api_cfg_t;
+
+typedef struct {
+    int method;
+    char path[256];
+    char auth_hdr[512];
+    long auth_len;
+    char host[256];
+    int has_host;
+    char origin[256];
+    int has_origin;
+    char content_type[128];
+    int has_x_px_api;
+    long hdr_end;
+    long content_len;
+    long body_off;
+    long body_len;
+} px_api_req_t;
+
+static void pxa_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static char pxa_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static int pxa_eq_ci(const char *a, long al, const char *lit) {
+    long ll = tx_len(lit, 256);
+    long i;
+    if (al != ll) return 0;
+    for (i = 0; i < ll; i++) {
+        if (pxa_lower(a[i]) != pxa_lower(lit[i])) return 0;
+    }
+    return 1;
+}
+
+/* Constant-time byte-string comparison over fixed 256-byte padded buffers. */
+static int pxa_ct_str_eq(const char *a, long al, const char *b, long bl) {
+    unsigned char ba[256], bb[256];
+    int eq_len, eq_buf;
+    if (al < 0 || bl < 0 || al > 255 || bl > 255) return 0;
+    pxa_zero(ba, 256);
+    pxa_zero(bb, 256);
+    if (al > 0) mm_copy(ba, 256, a, al);
+    if (bl > 0) mm_copy(bb, 256, b, bl);
+    eq_len = (al == bl) ? 1 : 0;
+    eq_buf = cs_ct_eq(ba, bb, 256);
+    cs_ct_wipe(ba, 256);
+    cs_ct_wipe(bb, 256);
+    return (eq_len & eq_buf) == 1;
+}
+
+/* Returns 1 iff host is strictly a loopback bind target (empty, 127.x.x.x, localhost, ::1). */
+int px_api_is_loopback(const char *host) {
+    long n;
+    if (!host || !host[0]) return 1;
+    n = tx_len(host, 256);
+    if (pxa_eq_ci(host, n, "localhost") || (n == 3 && mm_same(host, "::1", 3)) ||
+        (n == 5 && mm_same(host, "[::1]", 5))) {
+        return 1;
+    }
+    /* Strict IPv4 127.a.b.c where a,b,c in 0..255 */
+    if (n >= 7 && n <= 15 && host[0] == '1' && host[1] == '2' && host[2] == '7' && host[3] == '.') {
+        int part = 0, val = 0, digits = 0;
+        long i;
+        for (i = 4; i <= n; i++) {
+            char c = (i < n) ? host[i] : '.';
+            if (c == '.') {
+                if (digits == 0 || val > 255) return 0;
+                part++;
+                val = 0;
+                digits = 0;
+            } else if (c >= '0' && c <= '9') {
+                val = val * 10 + (c - '0');
+                digits++;
+                if (digits > 3) return 0;
+            } else {
+                return 0;
+            }
+        }
+        return part == 3 ? 1 : 0;
+    }
+    return 0;
+}
+
+/* Validate [api] or [metrics] configuration against security invariants. Returns 0 or -EINVAL. */
+int px_api_cfg_validate(const px_api_cfg_t *cfg, int is_metrics) {
+    int has_auth;
+    if (!cfg || !cfg->enabled) return 0;
+    if (cfg->port < 0 || cfg->port > 65535) return -EINVAL;
+    has_auth = (cfg->has_token && cfg->token[0] != 0) ||
+               (cfg->has_basic && cfg->user[0] != 0 && cfg->pass[0] != 0);
+    if (!is_metrics) {
+        /* WebAPI ALWAYS requires mandatory auth regardless of bind address. */
+        if (!has_auth) return -EINVAL;
+        return 0;
+    }
+    /* Metrics: requires auth by default; explicit metrics_public=true allowed ONLY on loopback. */
+    if (!has_auth) {
+        if (!cfg->metrics_public) return -EINVAL;
+        if (!px_api_is_loopback(cfg->host)) return -EINVAL;
+    } else if (cfg->metrics_public && !px_api_is_loopback(cfg->host)) {
+        /* Refuse contradictory non-loopback metrics_public=true */
+        return -EINVAL;
+    }
+    return 0;
+}
+
+/* Constant-time Authorization header verification (Bearer token and/or Basic user:pass). */
+int px_api_check_auth(const px_api_cfg_t *cfg, const char *hdr, long hlen) {
+    int ok = 0;
+    if (!cfg) return 0;
+    if (!hdr || hlen <= 0) return 0;
+
+    if (cfg->has_token && cfg->token[0] != 0) {
+        if (hlen > 7 && pxa_eq_ci(hdr, 7, "bearer ")) {
+            const char *tok = hdr + 7;
+            long tlen = hlen - 7;
+            while (tlen > 0 && (*tok == ' ' || *tok == '\t')) { tok++; tlen--; }
+            while (tlen > 0 && (tok[tlen - 1] == ' ' || tok[tlen - 1] == '\t')) tlen--;
+            if (pxa_ct_str_eq(tok, tlen, cfg->token, tx_len(cfg->token, PX_API_CRED_MAX))) {
+                ok = 1;
+            }
+        }
+    }
+    if (cfg->has_basic && cfg->user[0] != 0 && cfg->pass[0] != 0) {
+        if (hlen > 6 && pxa_eq_ci(hdr, 6, "basic ")) {
+            const char *b64 = hdr + 6;
+            long blen = hlen - 6;
+            unsigned char dec[256];
+            char expected[256];
+            long dlen, elen;
+            while (blen > 0 && (*b64 == ' ' || *b64 == '\t')) { b64++; blen--; }
+            while (blen > 0 && (b64[blen - 1] == ' ' || b64[blen - 1] == '\t')) blen--;
+            dlen = cs_b64_decode(b64, blen, dec, (long)sizeof dec);
+            elen = (long)tx_fmt(expected, (unsigned long)sizeof expected, "%s:%s", cfg->user, cfg->pass);
+            if (dlen > 0 && elen > 0 && pxa_ct_str_eq((const char *)dec, dlen, expected, elen)) {
+                ok = 1;
+            }
+            cs_ct_wipe(dec, (long)sizeof dec);
+            cs_ct_wipe(expected, (long)sizeof expected);
+        }
+    }
+    return ok;
+}
+
+/* Parse host[:port] or [ipv6][:port] authority into bare host + optional port (0 if omitted). */
+static int pxa_parse_authority(const char *s, long len, char *hout, long hcap, int *port_out) {
+    long i, hlen = 0, pstart = -1;
+    if (!s || len <= 0 || !hout || hcap < 2 || !port_out) return -1;
+    *port_out = 0;
+    /* Reject path/userinfo/whitespace injection inside Host or Origin authority */
+    for (i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= 0x20 || c >= 0x7f || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\') return -1;
+    }
+    if (s[0] == '[') {
+        long rb = -1;
+        for (i = 1; i < len; i++) {
+            if (s[i] == ']') { rb = i; break; }
+        }
+        if (rb <= 1) return -1;
+        hlen = rb - 1;
+        if (hlen >= hcap) return -1;
+        mm_copy(hout, hcap, s + 1, hlen);
+        hout[hlen] = 0;
+        if (rb + 1 < len) {
+            if (s[rb + 1] != ':') return -1;
+            pstart = rb + 2;
+        }
+    } else {
+        long colon = -1;
+        for (i = 0; i < len; i++) {
+            if (s[i] == ':') {
+                if (colon >= 0) return -1; /* unbracketed IPv6 not allowed in Host/Origin */
+                colon = i;
+            }
+        }
+        hlen = (colon >= 0) ? colon : len;
+        if (hlen <= 0 || hlen >= hcap) return -1;
+        mm_copy(hout, hcap, s, hlen);
+        hout[hlen] = 0;
+        if (colon >= 0) pstart = colon + 1;
+    }
+    if (pstart >= 0) {
+        long pv = 0;
+        if (pstart >= len || len - pstart > 5) return -1;
+        for (i = pstart; i < len; i++) {
+            if (s[i] < '0' || s[i] > '9') return -1;
+            pv = pv * 10 + (s[i] - '0');
+        }
+        if (pv <= 0 || pv > 65535) return -1;
+        *port_out = (int)pv;
+    }
+    return 0;
+}
+
+/* Strip optional surrounding [...] from configured IPv6 host literal. */
+static int pxa_host_allowed(const char *h, const px_api_cfg_t *cfg) {
+    long n = tx_len(h, 256);
+    if (n <= 0) return 0;
+    if ((n == 9 && mm_same(h, "127.0.0.1", 9)) ||
+        (n == 3 && mm_same(h, "::1", 3)) ||
+        pxa_eq_ci(h, n, "localhost")) {
+        return 1;
+    }
+    if (cfg && cfg->host[0]) {
+        const char *ch = cfg->host;
+        long cl = tx_len(ch, 256);
+        if (cl >= 2 && ch[0] == '[' && ch[cl - 1] == ']') { ch++; cl -= 2; }
+        /* Never allow wildcard bind addresses (0.0.0.0 / ::) as accepted Host literals */
+        if ((cl == 7 && mm_same(ch, "0.0.0.0", 7)) || (cl == 2 && mm_same(ch, "::", 2))) return 0;
+        if (cl == n && pxa_eq_ci(h, n, ch)) return 1;
+    }
+    return 0;
+}
+
+/* DNS Rebinding guard (Host header allowlist). Returns 0 if allowed, 400 if missing/malformed, 421 if disallowed. */
+int px_api_check_host(const px_api_req_t *req, const px_api_cfg_t *cfg, int bound_port) {
+    char h[256];
+    int port = 0;
+    if (!req || !req->has_host || !req->host[0]) return 400;
+    if (pxa_parse_authority(req->host, tx_len(req->host, 256), h, (long)sizeof h, &port) != 0) return 421;
+    if (!pxa_host_allowed(h, cfg)) return 421;
+    if (port > 0 && bound_port > 0 && port != bound_port) return 421;
+    return 0;
+}
+
+/* Browser cross-origin guard (Origin header). Absent Origin is allowed (CLI/curl).
+ * Present Origin must be http(s)://<allowed-host>[:<bound_port>] matching exact port. Returns 0 or 403. */
+int px_api_check_origin(const px_api_req_t *req, const px_api_cfg_t *cfg, int bound_port) {
+    const char *s;
+    long slen;
+    int def_port = 80, port = 0;
+    char h[256];
+    if (!req || !req->has_origin) return 0;
+    s = req->origin;
+    slen = tx_len(s, 256);
+    if (slen > 7 && pxa_eq_ci(s, 7, "http://")) {
+        s += 7; slen -= 7; def_port = 80;
+    } else if (slen > 8 && pxa_eq_ci(s, 8, "https://")) {
+        s += 8; slen -= 8; def_port = 443;
+    } else {
+        return 403; /* rejects "null", file://, data:, etc. */
+    }
+    if (pxa_parse_authority(s, slen, h, (long)sizeof h, &port) != 0) return 403;
+    if (!pxa_host_allowed(h, cfg)) return 403;
+    if (port == 0) port = def_port;
+    if (bound_port > 0 && port != bound_port) return 403;
+    return 0;
+}
+
+/* Browser CSRF guard for state-changing requests (non-GET).
+ * Requires either non-empty X-PX-API header or Content-Type: application/json (both force CORS preflight). */
+int px_api_check_csrf(const px_api_req_t *req) {
+    const char *ct;
+    long n, i;
+    if (!req) return 403;
+    if (req->method == PX_API_M_GET) return 0;
+    if (req->has_x_px_api) return 0;
+    ct = req->content_type;
+    n = tx_len(ct, 128);
+    /* Strip optional "; charset=..." parameters */
+    for (i = 0; i < n; i++) {
+        if (ct[i] == ';') { n = i; break; }
+    }
+    while (n > 0 && (*ct == ' ' || *ct == '\t')) { ct++; n--; }
+    while (n > 0 && (ct[n - 1] == ' ' || ct[n - 1] == '\t')) n--;
+    if (pxa_eq_ci(ct, n, "application/json")) return 0;
+    return 403;
+}
+
+/* Strict HTTP/1.1 request parser (header + body). Rejects smuggling and oversized frames. */
+int px_api_parse_req(const unsigned char *buf, long len, px_api_req_t *out) {
+    long i, hend = -1, pos = 0;
+    long sp1 = -1, sp2 = -1, rl_end = -1;
+    int seen_cl = 0, seen_te = 0, seen_host = 0, seen_origin = 0;
+    long cl_val = 0;
+
+    if (!buf || !out || len < 0) return PX_API_PARSE_BAD;
+    pxa_zero(out, (long)sizeof(*out));
+
+    /* Find CRLFCRLF within PX_API_MAX_HDR; reject bare LF */
+    {
+        long lim = len < PX_API_MAX_HDR ? len : PX_API_MAX_HDR;
+        for (i = 0; i < lim; i++) {
+            if (buf[i] == '\n' && (i == 0 || buf[i - 1] != '\r')) return PX_API_PARSE_BAD;
+            if (i + 3 < lim && buf[i] == '\r' && buf[i + 1] == '\n' &&
+                buf[i + 2] == '\r' && buf[i + 3] == '\n') {
+                hend = i + 4;
+                break;
+            }
+        }
+    }
+    if (hend < 0) {
+        if (len >= PX_API_MAX_HDR) return PX_API_PARSE_TOO_LARGE;
+        return PX_API_PARSE_NEED_MORE;
+    }
+
+    /* Request line: METHOD SP PATH SP HTTP/1.x CRLF */
+    for (i = 0; i + 1 < hend; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n') { rl_end = i; break; }
+    }
+    if (rl_end <= 0) return PX_API_PARSE_BAD;
+    for (i = 0; i < rl_end; i++) {
+        if (buf[i] == ' ') {
+            if (sp1 < 0) sp1 = i;
+            else if (sp2 < 0) sp2 = i;
+            else return PX_API_PARSE_BAD;
+        }
+    }
+    if (sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= rl_end) return PX_API_PARSE_BAD;
+    if (sp1 == 3 && mm_same(buf, "GET", 3)) out->method = PX_API_M_GET;
+    else if (sp1 == 4 && mm_same(buf, "POST", 4)) out->method = PX_API_M_POST;
+    else out->method = PX_API_M_OTHER;
+
+    /* Copy request path (strip query string if any) */
+    {
+        long plen = sp2 - (sp1 + 1);
+        long q;
+        if (plen <= 0 || buf[sp1 + 1] != '/' || plen >= (long)sizeof(out->path)) return PX_API_PARSE_BAD;
+        for (q = 0; q < plen; q++) {
+            if (buf[sp1 + 1 + q] == '?') { plen = q; break; }
+        }
+        mm_copy(out->path, (long)sizeof(out->path), buf + sp1 + 1, plen);
+        out->path[plen] = 0;
+    }
+    /* Require HTTP/1.0 or HTTP/1.1 */
+    if (rl_end - (sp2 + 1) != 8 || !mm_same(buf + sp2 + 1, "HTTP/1.", 7) ||
+        (buf[rl_end - 1] != '0' && buf[rl_end - 1] != '1')) {
+        return PX_API_PARSE_BAD;
+    }
+
+    /* Parse headers */
+    pos = rl_end + 2;
+    while (pos < hend - 2) {
+        long lend = -1, colon = -1;
+        for (i = pos; i + 1 < hend; i++) {
+            if (buf[i] == '\r' && buf[i + 1] == '\n') { lend = i; break; }
+        }
+        if (lend < pos) return PX_API_PARSE_BAD;
+        if (lend == pos) break;
+        for (i = pos; i < lend; i++) {
+            if (buf[i] == ':') { colon = i; break; }
+        }
+        if (colon <= pos) return PX_API_PARSE_BAD;
+        {
+            const char *kn = (const char *)(buf + pos);
+            long kl = colon - pos;
+            const char *vn = (const char *)(buf + colon + 1);
+            long vl = lend - (colon + 1);
+            while (vl > 0 && (*vn == ' ' || *vn == '\t')) { vn++; vl--; }
+            while (vl > 0 && (vn[vl - 1] == ' ' || vn[vl - 1] == '\t')) vl--;
+
+            if (pxa_eq_ci(kn, kl, "transfer-encoding")) {
+                seen_te = 1;
+            } else if (pxa_eq_ci(kn, kl, "content-length")) {
+                long v = 0, k;
+                if (seen_cl || vl <= 0 || vl > 10) return PX_API_PARSE_BAD;
+                for (k = 0; k < vl; k++) {
+                    if (vn[k] < '0' || vn[k] > '9') return PX_API_PARSE_BAD;
+                    v = v * 10 + (vn[k] - '0');
+                }
+                if (v > PX_API_MAX_BODY) return PX_API_PARSE_TOO_LARGE;
+                seen_cl = 1;
+                cl_val = v;
+            } else if (pxa_eq_ci(kn, kl, "authorization")) {
+                if (vl > 0 && vl < (long)sizeof(out->auth_hdr)) {
+                    mm_copy(out->auth_hdr, (long)sizeof(out->auth_hdr), vn, vl);
+                    out->auth_hdr[vl] = 0;
+                    out->auth_len = vl;
+                }
+            } else if (pxa_eq_ci(kn, kl, "host")) {
+                if (seen_host || vl <= 0 || vl >= (long)sizeof(out->host)) return PX_API_PARSE_BAD;
+                seen_host = 1;
+                mm_copy(out->host, (long)sizeof(out->host), vn, vl);
+                out->host[vl] = 0;
+                out->has_host = 1;
+            } else if (pxa_eq_ci(kn, kl, "origin")) {
+                if (seen_origin || vl >= (long)sizeof(out->origin)) return PX_API_PARSE_BAD;
+                seen_origin = 1;
+                if (vl > 0) mm_copy(out->origin, (long)sizeof(out->origin), vn, vl);
+                out->origin[vl] = 0;
+                out->has_origin = 1;
+            } else if (pxa_eq_ci(kn, kl, "content-type")) {
+                if (vl > 0 && vl < (long)sizeof(out->content_type)) {
+                    mm_copy(out->content_type, (long)sizeof(out->content_type), vn, vl);
+                    out->content_type[vl] = 0;
+                }
+            } else if (pxa_eq_ci(kn, kl, "x-px-api")) {
+                if (vl > 0) out->has_x_px_api = 1;
+            }
+        }
+        pos = lend + 2;
+    }
+
+    /* Reject Transfer-Encoding (smuggling guard; control-plane uses explicit Content-Length only) */
+    if (seen_te) return PX_API_PARSE_BAD;
+
+    out->hdr_end = hend;
+    out->content_len = cl_val;
+    out->body_off = hend;
+    if (len - hend < cl_val) return PX_API_PARSE_NEED_MORE;
+    out->body_len = cl_val;
+    return PX_API_PARSE_OK;
+}
+
+/* Match WebAPI or Metrics route. Writes extracted service name into arg_out (if applicable). */
+int px_api_match_route(int method, const char *path, int is_metrics, const char *metrics_path,
+                       char *arg_out, long arg_cap) {
+    long plen = path ? tx_len(path, 256) : 0;
+    if (arg_out && arg_cap > 0) arg_out[0] = 0;
+
+    if (is_metrics) {
+        const char *mp = (metrics_path && metrics_path[0]) ? metrics_path : "/metrics";
+        long mpl = tx_len(mp, 128);
+        if (plen == mpl && mm_same(path, mp, plen)) {
+            return (method == PX_API_M_GET) ? PX_ROUTE_METRICS : PX_ROUTE_METHOD_NOT_ALLOWED;
+        }
+        return PX_ROUTE_NONE;
+    }
+
+    if (plen == 11 && mm_same(path, "/api/health", 11))
+        return (method == PX_API_M_GET) ? PX_ROUTE_HEALTH : PX_ROUTE_METHOD_NOT_ALLOWED;
+    if (plen == 13 && mm_same(path, "/api/services", 13))
+        return (method == PX_API_M_GET) ? PX_ROUTE_SERVICES : PX_ROUTE_METHOD_NOT_ALLOWED;
+    if (plen == 10 && mm_same(path, "/api/stats", 10))
+        return (method == PX_API_M_GET) ? PX_ROUTE_STATS : PX_ROUTE_METHOD_NOT_ALLOWED;
+    if (plen == 11 && mm_same(path, "/api/config", 11))
+        return (method == PX_API_M_GET) ? PX_ROUTE_CONFIG : PX_ROUTE_METHOD_NOT_ALLOWED;
+    if (plen == 20 && mm_same(path, "/api/cache/dns/flush", 20))
+        return (method == PX_API_M_POST) ? PX_ROUTE_DNS_FLUSH : PX_ROUTE_METHOD_NOT_ALLOWED;
+    if (plen == 11 && mm_same(path, "/api/reload", 11))
+        return (method == PX_API_M_POST) ? PX_ROUTE_RELOAD : PX_ROUTE_METHOD_NOT_ALLOWED;
+
+    /* /api/services/<name>/pause or /api/services/<name>/resume */
+    if (plen > 20 && mm_same(path, "/api/services/", 14)) {
+        const char *rest = path + 14;
+        long rlen = plen - 14;
+        if (rlen > 6 && mm_same(rest + rlen - 6, "/pause", 6)) {
+            long nlen = rlen - 6;
+            if (nlen > 0 && nlen < arg_cap && tx_find(rest, nlen, "/", 1) < 0) {
+                mm_copy(arg_out, arg_cap, rest, nlen);
+                arg_out[nlen] = 0;
+                return (method == PX_API_M_POST) ? PX_ROUTE_SVC_PAUSE : PX_ROUTE_METHOD_NOT_ALLOWED;
+            }
+        }
+        if (rlen > 7 && mm_same(rest + rlen - 7, "/resume", 7)) {
+            long nlen = rlen - 7;
+            if (nlen > 0 && nlen < arg_cap && tx_find(rest, nlen, "/", 1) < 0) {
+                mm_copy(arg_out, arg_cap, rest, nlen);
+                arg_out[nlen] = 0;
+                return (method == PX_API_M_POST) ? PX_ROUTE_SVC_RESUME : PX_ROUTE_METHOD_NOT_ALLOWED;
+            }
+        }
+    }
+
+    /* /api/selector/<service>/reset */
+    if (plen > 20 && mm_same(path, "/api/selector/", 14)) {
+        const char *rest = path + 14;
+        long rlen = plen - 14;
+        if (rlen > 6 && mm_same(rest + rlen - 6, "/reset", 6)) {
+            long nlen = rlen - 6;
+            if (nlen > 0 && nlen < arg_cap && tx_find(rest, nlen, "/", 1) < 0) {
+                mm_copy(arg_out, arg_cap, rest, nlen);
+                arg_out[nlen] = 0;
+                return (method == PX_API_M_POST) ? PX_ROUTE_SEL_RESET : PX_ROUTE_METHOD_NOT_ALLOWED;
+            }
+        }
+    }
+
+    return PX_ROUTE_NONE;
+}
+
+/* Append JSON-escaped quoted string into out[pos..cap). Returns new pos or -ENOSPC. */
+long px_api_json_str(char *out, long cap, long pos, const char *s) {
+    long i, n = s ? tx_len(s, 2048) : 0;
+    if (pos < 0 || pos + 2 >= cap) return -ENOSPC;
+    out[pos++] = '"';
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') {
+            if (pos + 2 >= cap) return -ENOSPC;
+            out[pos++] = '\\';
+            out[pos++] = (char)c;
+        } else if (c == '\n') {
+            if (pos + 2 >= cap) return -ENOSPC;
+            out[pos++] = '\\'; out[pos++] = 'n';
+        } else if (c == '\r') {
+            if (pos + 2 >= cap) return -ENOSPC;
+            out[pos++] = '\\'; out[pos++] = 'r';
+        } else if (c == '\t') {
+            if (pos + 2 >= cap) return -ENOSPC;
+            out[pos++] = '\\'; out[pos++] = 't';
+        } else if (c < 0x20) {
+            static const char hx[] = "0123456789abcdef";
+            if (pos + 6 >= cap) return -ENOSPC;
+            out[pos++] = '\\'; out[pos++] = 'u'; out[pos++] = '0'; out[pos++] = '0';
+            out[pos++] = hx[(c >> 4) & 0xf];
+            out[pos++] = hx[c & 0xf];
+        } else {
+            if (pos + 1 >= cap) return -ENOSPC;
+            out[pos++] = (char)c;
+        }
+    }
+    if (pos + 1 >= cap) return -ENOSPC;
+    out[pos++] = '"';
+    out[pos] = 0;
+    return pos;
+}
+
+static const char *pxa_status_text(int status) {
+    switch (status) {
+    case 200: return "OK";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
+    case 421: return "Misdirected Request";
+    default:  return "Internal Server Error";
+    }
+}
+
+/* Build complete HTTP/1.1 response with Connection: close and security headers. */
+long px_api_build_resp(char *out, long cap, int status, const char *ctype,
+                       const char *extra_hdr, const char *body, long blen) {
+    int hlen;
+    if (!out || cap <= 0) return -EINVAL;
+    if (blen < 0) blen = body ? tx_len(body, 65536) : 0;
+    hlen = tx_fmt(out, (unsigned long)cap,
+                  "HTTP/1.1 %d %s\r\n"
+                  "Content-Type: %s\r\n"
+                  "Content-Length: %ld\r\n"
+                  "Connection: close\r\n"
+                  "Cache-Control: no-store\r\n"
+                  "X-Content-Type-Options: nosniff\r\n"
+                  "%s\r\n",
+                  status, pxa_status_text(status),
+                  ctype ? ctype : "application/json",
+                  blen,
+                  extra_hdr ? extra_hdr : "");
+    if (hlen <= 0 || (long)hlen + blen > cap) return -ENOSPC;
+    if (blen > 0 && body) mm_copy(out + hlen, cap - hlen, body, blen);
+    return (long)hlen + blen;
+}

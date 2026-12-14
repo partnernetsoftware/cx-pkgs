@@ -38,7 +38,7 @@ The mainline goal of `px` is complete parity with the GOST v3 (`gost.run`) proto
 
 Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in weighted progress), `Planned` (scheduled by phase).
 
-### 2.0 Parity Summary (updated at the close of each phase; P3b-1)
+### 2.0 Parity Summary (updated at the close of each phase; P3b-2)
 
 | Category | Total | Strict Done (1.0) | Partial (0.5) | Planned (0.0) | Strict % | Weighted % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -46,8 +46,8 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | Listeners | 27 | 10 | 0 | 17 | 37.0% | 37.0% |
 | Dialers | 21 | 9 | 0 | 12 | 42.9% | 42.9% |
 | Connectors | 11 | 5 | 1 | 5 | 45.5% | 50.0% |
-| Core Mechanisms | 19 | 8 | 5 | 6 | 42.1% | 55.3% |
-| **Total** | **99** | **40** | **7** | **52** | **40.4%** | **43.9%** |
+| Core Mechanisms | 19 | 11 | 5 | 3 | 57.9% | 71.1% |
+| **Total** | **99** | **43** | **7** | **49** | **43.4%** | **47.0%** |
 
 ### 2.1 Handlers (21 / 21 GOST v3 Handlers)
 
@@ -165,12 +165,12 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | Resolver | Custom DNS client: single-fd non-blocking UDP mux + TC=1 TCP fallback + TTL/negative cache Done; DoT/DoH in P3b/P4 | Partial (UDP/TCP + cache Done; DoT/DoH P3b) | P3a / P3b |
 | Hosts | Static host-to-IP mapping table (inline + hosts file, multi-IP round-robin) | Done | P3a |
 | Router | Destination CIDR/domain routing table (multi-chain / direct / reject) | Planned | P3 |
-| Ingress | Reverse proxy / tunnel hostname-to-endpoint mapping | Planned | P3 |
-| Reverse Proxy Tunnel + HA | TunnelID/ConnectorID registration over Relay/TLS + multi-tunnel HA | Planned | P3 |
+| Ingress | Reverse proxy / tunnel hostname-to-endpoint mapping (exact/wildcard/catch-all + HA selector failover) | Done | P3b-2 |
+| Reverse Proxy Tunnel + HA | Multi-tunnel SOCKS5 BIND HA pool + multi-chain failover Done; Relay TunnelID pending P2b-2 | Partial (multi-tunnel HA Done; Relay TunnelID P2b-2) | P3b-2 / P2b-2 |
 | Probe Resistance | Active-probe fallback (`fallback=host:port` on non-TLS / TLS 1.2 Done; auth-failure static response P3) | Partial (`fallback` Done; auth-failure P3) | P2c / P3 |
 | PROXY Protocol | HAProxy PROXY protocol v1 & v2 (receive with mandatory `pp_trusted` + emit `send_pp`) | Done | P3a |
-| WebAPI | Localhost-default HTTP JSON control API (dynamic config, status, reload) | Planned | P3 |
-| Metrics / Recorder / Observer | Prometheus `/metrics`, structured JSON access logs, connection/traffic counters | Partial (JSON log Done; metrics P3) | P1 / P3 |
+| WebAPI | Localhost-default mandatory-auth HTTP JSON control API (health/services/stats/config/pause/resume/reload/dns-flush/selector-reset) | Done | P3b-2 |
+| Metrics / Recorder / Observer | Prometheus `/metrics` (Text 0.0.4, mandatory auth by default), structured JSON access logs, connection/traffic/DNS/node-health counters | Done | P1 / P3b-2 |
 | Service Discovery / External Plugin | HTTP/file-based node discovery and external HTTP/JSON hook plugins | Planned | P4 |
 
 ---
