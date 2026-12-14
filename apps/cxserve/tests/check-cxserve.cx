@@ -12,6 +12,10 @@
  *   (414) and header (431) caps, header count cap, header and idle timeouts, 405 for
  *   other methods, keep-alive request cap, pipelining, HTTP/1.0 close, connection cap
  *   (503), the access log line, SIGTERM drain with exit 0, and CLI refusals.
+ * Milestone 2: symlinks resolved by an openat/O_NOFOLLOW walk (chains, loops, absolute
+ *   targets, a directory swapped for an escaping symlink while requests run), --tls
+ *   (TLS 1.3 against a CA generated at run time), a pipelined request behind an
+ *   asynchronously finished response, and accept backoff when out of descriptors.
  * Prints "CHECK_CXSERVE failed=N passed=M"; exit 0 iff N == 0.
  * Every peer is the local server under test; no external network.
  */
@@ -29,17 +33,23 @@
 #pragma cx use sys.time
 #pragma cx use sys.sig
 #pragma cx use sysx.net
+#pragma cx use crypto.sha256
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsclient
 
 #define BIG_N 1048576L
 #define RESP_CAP (BIG_N + 65536L)
 #define SECRET "TOPSECRET-OUTSIDE-ROOT"
 #define HELLO "hello, cxserve\n"
 #define IDLE_MS 700
+#define HUGE_REPS 8
 #define HEADER_MS 900
 
 static char g_scratch[2048], g_root[2200], g_exe[2200], g_log[2200], g_pf[2200], g_log2[2200], g_log3[2200];
+static char g_log4[2200], g_log5[2200], g_ca[2200], g_cert[2200], g_key[2200];
 static unsigned char g_big[BIG_N];
 static unsigned char g_resp[RESP_CAP];
+static unsigned char g_huge_resp[HUGE_REPS * BIG_N + 65536];
 static long g_hlen;  /* head length of the last response in g_resp */
 static char *g_env[2];
 static char g_home[2300];
@@ -48,7 +58,11 @@ static char g_home[2300];
 
 typedef struct { sy_child_t c; int live; int port; } server_t;
 
+/* When set, spawn_server runs the server under /bin/sh with "ulimit -n G_NOFILE" first. */
+static const char *g_nofile;
+
 static int spawn_server(server_t *s, char **extra, const char *logpath) {
+    static char shcmd[64];
     char *argv[24];
     int n = 0, i, fd, rc;
     sy_spawn_t o;
@@ -56,6 +70,12 @@ static int spawn_server(server_t *s, char **extra, const char *logpath) {
     s->live = 0;
     s->port = -1;
     sy_unlink(g_pf);
+    if (g_nofile) {
+        if (cx_fmt(shcmd, sizeof shcmd, "ulimit -n %s && exec \"$0\" \"$@\"", g_nofile)) return -ERANGE;
+        argv[n++] = "/bin/sh";
+        argv[n++] = "-c";
+        argv[n++] = shcmd;
+    }
     argv[n++] = g_exe;
     for (i = 0; extra[i] && n < 20; i++) argv[n++] = extra[i];
     argv[n++] = "--port-file";
@@ -88,6 +108,14 @@ static int spawn_server(server_t *s, char **extra, const char *logpath) {
         sy_sleep_ms(20);
     }
     return -ETIMEDOUT;
+}
+
+static int spawn_server_lim(server_t *s, char **extra, const char *logpath, const char *nofile) {
+    int rc;
+    g_nofile = nofile;
+    rc = spawn_server(s, extra, logpath);
+    g_nofile = 0;
+    return rc;
 }
 
 /* SIGTERM, then wait up to MS for exit. Exit code, or -ETIMEDOUT (then killed). */
@@ -276,6 +304,8 @@ static int make_fixtures(void) {
         tk_write(g_root, "list/inner/z.txt", "z") ||
         tk_write(g_scratch, "outside/secret.txt", SECRET "\n") ||
         tk_write(g_root, "sub2/plain.txt", "p")) return -1;
+    /* decoy: an escaping link whose ".." were clamped at the root would land here */
+    if (tk_write(g_root, "outside/secret.txt", "DECOY\n")) return -1;
     if (put_bin("big.bin", g_big, BIG_N) != 0) return -1;
     /* symlinks: two that escape the root, one inside, one index.html that escapes */
     if (cx_fmt(p1, sizeof p1, "%s/escape", g_root) || sy_symlink("../outside/secret.txt", p1) != 0) return -1;
@@ -285,6 +315,25 @@ static int make_fixtures(void) {
         cx_fmt(p2, sizeof p2, "%s/outside/secret.txt", g_scratch) || sy_symlink(p2, p1) != 0) return -1;
     if (cx_fmt(p1, sizeof p1, "%s/sub2/index.html", g_root) || sy_symlink("../../outside/secret.txt", p1) != 0) return -1;
     if (cx_fmt(p1, sizeof p1, "%s/pipe.txt", g_root) || sy_mkfifo(p1, 0600) != 0) return -1;
+    /* symlinks that stay inside: a directory link, an absolute link, a chain */
+    if (cx_fmt(p1, sizeof p1, "%s/lnkdir", g_root) || sy_symlink("sub", p1) != 0) return -1;
+    if (cx_fmt(p1, sizeof p1, "%s/absin", g_root) ||
+        cx_fmt(p2, sizeof p2, "%s/hello.txt", g_root) || sy_symlink(p2, p1) != 0) return -1;
+    if (cx_fmt(p1, sizeof p1, "%s/chain", g_root) || sy_symlink("lnkdir/../inlink", p1) != 0) return -1;
+    if (cx_fmt(p1, sizeof p1, "%s/loop1", g_root) || sy_symlink("loop2", p1) != 0) return -1;
+    if (cx_fmt(p1, sizeof p1, "%s/loop2", g_root) || sy_symlink("loop1", p1) != 0) return -1;
+    /* the race pair: a real directory and an escaping link, renamed in and out of "race" */
+    if (tk_write(g_root, "race.d/secret.txt", "BENIGN\n")) return -1;
+    if (cx_fmt(p1, sizeof p1, "%s/race.l", g_root) || sy_symlink("../outside", p1) != 0) return -1;
+    /* HUGE_REPS MiB: more than the socket buffers hold, so its response finishes later */
+    {
+        int fd, k;
+        if (cx_fmt(p1, sizeof p1, "%s/huge.bin", g_root)) return -1;
+        fd = sy_open_new(p1, 0644);
+        if (fd < 0) return -1;
+        for (k = 0; k < HUGE_REPS; k++) if (sy_write_all(fd, g_big, BIG_N) != 0) { sy_close(fd); return -1; }
+        if (sy_close(fd) != 0) return -1;
+    }
     return 0;
 }
 
@@ -649,12 +698,302 @@ static void case_cli(void) {
     char *a4[] = {g_exe, "--tls", "c", "k", 0};
     char *a5[] = {g_exe, "-V", 0};
     char *a6[] = {g_exe, g_root, "--max-conns", "64", 0};
+    char *a7[] = {g_exe, g_root, "--tls", "only-cert.pem", 0};
     tk_ok(tk_run(a1, 0, 5000) == 2, "cli-unknown-option-2");
     tk_ok(tk_run(a2, 0, 5000) == 2 && tk_has(tk_err(), "cannot resolve"), "cli-missing-dir-2");
     tk_ok(tk_run(a3, 0, 5000) == 2 && tk_has(tk_err(), "invalid listen"), "cli-bad-listen-2");
-    tk_ok(tk_run(a4, 0, 5000) == 2 && tk_has(tk_err(), "not supported"), "cli-tls-refused-2");
-    tk_ok(tk_run(a5, 0, 5000) == 0 && tk_has(tk_out(), "cxserve 0.1.0"), "cli-version");
+    tk_ok(tk_run(a4, 0, 5000) == 2 && tk_has(tk_err(), "cannot load TLS"), "cli-tls-missing-files-2");
+    tk_ok(tk_run(a5, 0, 5000) == 0 && tk_has(tk_out(), "cxserve 0.2.0"), "cli-version");
     tk_ok(tk_run(a6, 0, 5000) == 2, "cli-max-conns-over-cap-2");
+    tk_ok(tk_run(a7, 0, 5000) == 2 && tk_has(tk_err(), "requires CERT and KEY"), "cli-tls-needs-two-args-2");
+}
+
+/* ---- milestone 2 ---- */
+
+static void case_walk(int port) {
+    long n = xchg(port, "GET", "/lnkdir/index.html", 0);
+    tk_ok(resp_status(n) == 200 && body_is(n, "<h1>sub index</h1>\n", 19), "walk-dir-symlink-inside");
+    n = xchg(port, "GET", "/lnkdir/", 0);
+    tk_ok(resp_status(n) == 200 && body_is(n, "<h1>sub index</h1>\n", 19), "walk-dir-symlink-index");
+    n = xchg(port, "GET", "/absin", 0);
+    tk_ok(resp_status(n) == 200 && body_is(n, HELLO, sizeof HELLO - 1), "walk-absolute-symlink-inside");
+    n = xchg(port, "GET", "/chain", 0);
+    tk_ok(resp_status(n) == 200 && body_is(n, HELLO, sizeof HELLO - 1) &&
+          hdr_is("Content-Type", "text/plain; charset=utf-8"), "walk-symlink-chain-type-of-target");
+    tk_ok(expect_status(port, "GET", "/loop1", 0, 404), "walk-symlink-loop-404");
+    tk_ok(expect_status(port, "GET", "/hello.txt/x", 0, 404), "walk-file-as-dir-404");
+    tk_ok(expect_status(port, "GET", "/escdir/../hello.txt", 0, 400), "walk-dotdot-after-link-400");
+}
+
+/* Swap "race" between a real directory and a symlink out of the root while requests run.
+   No response may ever carry the outside file. */
+static long g_race_until;
+
+static int race_flipper(void *ud) {
+    char d[2400], l[2400], r[2400];
+    (void)ud;
+    if (cx_fmt(d, sizeof d, "%s/race.d", g_root) || cx_fmt(l, sizeof l, "%s/race.l", g_root) ||
+        cx_fmt(r, sizeof r, "%s/race", g_root)) return 1;
+    while (sy_now_ms() < g_race_until) {
+        sy_rename(d, r);
+        sy_rename(r, d);
+        sy_rename(l, r);
+        sy_rename(r, l);
+    }
+    return 0;
+}
+
+static void case_race(int port) {
+    int fds[2] = {-1, -1}, pid, leaks = 0, benign = 0, refused = 0, other = 0;
+    long end;
+    g_race_until = sy_now_ms() + 1700;
+    pid = sy_fork_session(race_flipper, 0, fds);
+    if (!tk_ok(pid > 0, "race-flipper-start")) return;
+    if (fds[0] >= 0) sy_close(fds[0]);
+    if (fds[1] >= 0) sy_close(fds[1]);
+    end = sy_now_ms() + 1200;
+    while (sy_now_ms() < end) {
+        long n = xchg(port, "GET", "/race/secret.txt", 0);
+        int st = resp_status(n);
+        if (resp_has_secret(n)) leaks++;
+        else if (st == 200 && body_is(n, "BENIGN\n", 7)) benign++;
+        else if (st == 404) refused++;
+        else other++;
+    }
+    while (sy_wait_status(pid, 0, 0, 0, 0) == -EINTR) {}
+    sy_printf("INFO\tcxserve.race\tleaks=%d benign=%d refused=%d other=%d\n", leaks, benign, refused, other);
+    tk_ok(leaks == 0, "race-swapped-symlink-never-escapes");
+    tk_ok(benign > 0 && refused > 0, "race-both-states-observed");
+}
+
+/* A pipelined request queued behind a response that finishes in a later loop turn: the
+   client waits before reading HUGE_REPS MiB, more than the socket buffers take at once. */
+static void case_pipeline_async(int port) {
+    static const char two[] = "GET /huge.bin HTTP/1.1\r\nHost: t\r\n\r\n"
+                              "GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    const long hb = HUGE_REPS * BIG_N;
+    int fd = dial(port), k, same = 1;
+    long n = -1, h1, h2;
+    if (fd >= 0 && send_all(fd, two, sizeof two - 1) == 0) {
+        sy_sleep_ms(300);
+        n = read_eof(fd, g_huge_resp, (long)sizeof g_huge_resp, 8000);
+    }
+    if (fd >= 0) sy_close(fd);
+    h1 = n > 0 ? find_head_end(g_huge_resp, n) : -1;
+    for (k = 0; h1 > 0 && n >= h1 + hb && k < HUGE_REPS; k++)
+        if (!mm_same(g_huge_resp + h1 + k * BIG_N, g_big, BIG_N)) same = 0;
+    tk_ok(h1 > 0 && status_of(g_huge_resp, n) == 200 && n > h1 + hb && same, "pipeline-after-async-first");
+    h2 = h1 > 0 && n > h1 + hb ? find_head_end(g_huge_resp + h1 + hb, n - h1 - hb) : -1;
+    tk_ok(h2 > 0 && status_of(g_huge_resp + h1 + hb, n - h1 - hb) == 200 &&
+          n - h1 - hb - h2 == (long)sizeof HELLO - 1 &&
+          mm_same(g_huge_resp + h1 + hb + h2, HELLO, sizeof HELLO - 1), "pipeline-after-async-second");
+}
+
+/* ---- TLS ---- */
+
+static int make_tls_files(void) {
+    static const unsigned char ca_priv[32] = {
+        0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01,
+        0x12,0x23,0x34,0x45,0x56,0x67,0x78,0x89,0x9a,0xab,0xbc,0xcd,0xde,0xef,0x01,0x02
+    };
+    static const unsigned char leaf_priv[32] = {
+        0x21,0x32,0x43,0x54,0x65,0x76,0x87,0x98,0xa9,0xba,0xcb,0xdc,0xed,0xfe,0x0f,0x10,
+        0x31,0x42,0x53,0x64,0x75,0x86,0x97,0xa8,0xb9,0xca,0xdb,0xec,0xfd,0x0e,0x1f,0x20
+    };
+    static const unsigned char ip127[4] = {127, 0, 0, 1};
+    unsigned char ca_der[2048], leaf_der[2048], kder[256];
+    long ca_len = 0, leaf_len = 0, klen = 0, ca_plen = 0, l_plen = 0, k_plen = 0;
+    char ca_pem[4096], chain_pem[8192], key_pem[1024];
+    if (px_x509_build_cert(PX_KEY_P256, ca_priv, "cxserve-test-ca", 0, 0, 1, 1,
+                           "250101000000Z", "450101000000Z", PX_KEY_P256, 0, 0,
+                           ca_der, (long)sizeof ca_der, &ca_len) != 0) return -1;
+    if (px_x509_build_cert(PX_KEY_P256, leaf_priv, "localhost", "localhost", ip127, 0, 2,
+                           "250101000000Z", "450101000000Z", PX_KEY_P256, ca_priv, "cxserve-test-ca",
+                           leaf_der, (long)sizeof leaf_der, &leaf_len) != 0) return -1;
+    if (px_pem_encode("CERTIFICATE", ca_der, ca_len, ca_pem, (long)sizeof ca_pem, &ca_plen) != 0) return -1;
+    if (px_pem_encode("CERTIFICATE", leaf_der, leaf_len, chain_pem, (long)sizeof chain_pem, &l_plen) != 0) return -1;
+    if (l_plen + ca_plen + 1 > (long)sizeof chain_pem) return -1;
+    mm_copy(chain_pem + l_plen, sizeof chain_pem - l_plen, ca_pem, ca_plen);
+    if (px_pkcs8_encode(PX_KEY_P256, leaf_priv, kder, (long)sizeof kder, &klen) != 0) return -1;
+    if (px_pem_encode("PRIVATE KEY", kder, klen, key_pem, (long)sizeof key_pem, &k_plen) != 0) return -1;
+    if (sy_write_file(g_ca, ca_pem, ca_plen, 0600) != 0 ||
+        sy_write_file(g_cert, chain_pem, l_plen + ca_plen, 0600) != 0 ||
+        sy_write_file(g_key, key_pem, k_plen, 0600) != 0) return -1;
+    return 0;
+}
+
+static px_tls_t g_tc;
+static int g_tls_eof;  /* close_notify seen on the last tls_xchg */
+static unsigned char g_tnet[65536];
+
+/* One TLS connection: verified handshake against the test CA, send REQ, read and decrypt
+   until close. Plaintext length in g_resp (head length in g_hlen), or <0. */
+static long tls_xchg(int port, const char *req, long n) {
+    static unsigned char cbuf[65536];
+    px_tls_opts_t o;
+    long used = 0, w, got = 0, nlen = 0, end;
+    int fd = dial(port), rc, eof = 0;
+    g_hlen = -1;
+    g_tls_eof = 0;
+    if (fd < 0) return fd;
+    px_tls_init(&g_tc);
+    mm_fill(&o, sizeof o, 0, sizeof o);
+    o.host = "localhost";
+    o.sni = "localhost";
+    o.ca_path = g_ca;
+    o.secure = 1;
+    o.timeout_ms = 4000;
+    rc = px_tls_handshake_fd(&g_tc, fd, &o);
+    if (rc != 0) { sy_eprintf("tls handshake rc=%d err=%s\n", rc, g_tc.err); px_tls_wipe(&g_tc); sy_close(fd); return -EPROTO; }
+    w = px_tls_seal_app(&g_tc, (const unsigned char *)req, n, cbuf, sizeof cbuf, &used);
+    if (w <= 0 || used != n || send_all(fd, cbuf, w) != 0) { px_tls_wipe(&g_tc); sy_close(fd); return -EPIPE; }
+    end = sy_now_ms() + 5000;
+    while (!eof) {
+        long left = end - sy_now_ms(), r, cons = 0, appn = 0;
+        if (left <= 0) { got = -ETIMEDOUT; break; }
+        r = sy_tcp_recv_until(fd, g_tnet + nlen, (long)sizeof g_tnet - nlen, sy_deadline_in(left));
+        if (r == -ETIMEDOUT) { got = -ETIMEDOUT; break; }
+        if (r <= 0) break;
+        nlen += r;
+        rc = px_tls_feed_net(&g_tc, g_tnet, nlen, g_resp + got, RESP_CAP - got, &cons, &appn, &eof);
+        if (rc != 0) { got = -EPROTO; break; }
+        if (cons > 0) { mm_move(g_tnet, sizeof g_tnet, g_tnet + cons, nlen - cons); nlen -= cons; }
+        got += appn;
+    }
+    g_tls_eof = eof;
+    px_tls_wipe(&g_tc);
+    sy_close(fd);
+    if (got > 0) g_hlen = find_head_end(g_resp, got);
+    return got;
+}
+
+static long tls_get(int port, const char *method, const char *path, const char *extra) {
+    static char req[4096];
+    int n = tx_fmt(req, sizeof req, "%s %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n",
+                   method, path, extra ? extra : "");
+    return n < 0 ? -ERANGE : tls_xchg(port, req, n);
+}
+
+static void case_tls(void) {
+    char *argv[] = {g_root, "-l", "127.0.0.1:0", "--tls", g_cert, g_key, "--header-timeout", "900", 0};
+    server_t s;
+    long n;
+    if (!tk_ok(make_tls_files() == 0, "tls-generate-ca-leaf-key")) return;
+    if (!tk_ok(spawn_server(&s, argv, g_log4) == 0 && s.port > 0, "tls-server-start")) { stop_server(&s, 2000, 0); return; }
+    tk_ok(log_has(g_log4, "tls=true"), "tls-listening-log");
+    n = tls_get(s.port, "GET", "/hello.txt", 0);
+    tk_ok(resp_status(n) == 200 && body_is(n, HELLO, sizeof HELLO - 1) && hdr_is("Connection", "close"), "tls-get-200");
+    tk_ok(n > 0 && g_tls_eof, "tls-close-notify-sent");
+    n = tls_get(s.port, "HEAD", "/hello.txt", 0);
+    tk_ok(resp_status(n) == 200 && n == g_hlen && hdr_is("Content-Length", "15"), "tls-head");
+    n = tls_get(s.port, "GET", "/big.bin", 0);
+    tk_ok(resp_status(n) == 200 && body_is(n, g_big, BIG_N), "tls-1mib-exact");
+    n = tls_get(s.port, "GET", "/big.bin", "Range: bytes=300000-699999\r\n");
+    tk_ok(resp_status(n) == 206 && body_is(n, g_big + 300000, 400000), "tls-range-exact");
+    n = tls_get(s.port, "GET", "/list/", 0);
+    tk_ok(resp_status(n) == 200 && resp_find(n, "a&amp;b &lt;c&gt;") > 0, "tls-listing");
+    n = tls_get(s.port, "GET", "/escape", 0);
+    tk_ok(resp_status(n) == 404 && !resp_has_secret(n), "tls-symlink-escape-404");
+    n = tls_get(s.port, "GET", "/../outside/secret.txt", 0);
+    tk_ok(resp_status(n) == 400 && !resp_has_secret(n), "tls-traversal-400");
+    {
+        static const char two[] = "GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                                  "GET /page.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        long h2;
+        n = tls_xchg(s.port, two, sizeof two - 1);
+        h2 = n > 0 && g_hlen > 0 ? g_hlen + (long)sizeof HELLO - 1 : -1;
+        tk_ok(resp_status(n) == 200 && hdr_is("Connection", "keep-alive") &&
+              mm_same(g_resp + g_hlen, HELLO, sizeof HELLO - 1) &&
+              h2 > 0 && status_of(g_resp + h2, n - h2) == 200 &&
+              tx_find((const char *)g_resp + h2, n - h2, "<p>page</p>\n", 12) > 0, "tls-keepalive-pipelined");
+    }
+    /* 12 pipelined requests of ~4 KB each span three TLS records: the server can hold only
+       two decrypted records at once, so the rest must be decrypted as responses complete */
+    {
+        static char many[56000];
+        long k = 0, cnt = 0, off;
+        int r, j;
+        for (r = 0; r < 12; r++) {
+            k += tx_fmt(many + k, sizeof many - k, "GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n%sX-Pad: ",
+                        r == 11 ? "Connection: close\r\n" : "");
+            for (j = 0; j < 3900; j++) many[k++] = 'p';
+            k += tx_fmt(many + k, sizeof many - k, "\r\n\r\n");
+        }
+        n = tls_xchg(s.port, many, k);
+        for (off = 0; n > 0 && off < n; ) {
+            long f = tx_find((const char *)g_resp + off, n - off, "HTTP/1.1 200 OK", 15);
+            if (f < 0) break;
+            cnt++;
+            off += f + 15;
+        }
+        tk_ok(cnt == 12, "tls-pipelined-across-records");
+    }
+    /* plain HTTP to the TLS port: no HTTP answer, the connection closes, a WARN line */
+    n = xchg(s.port, "GET", "/hello.txt", 0);
+    tk_ok(n == 0, "tls-plain-http-closed");
+    tk_ok(log_has(g_log4, "WARN tls_handshake_failed"), "tls-handshake-failure-logged");
+    /* a stalled handshake is closed by the header timeout */
+    {
+        int fd = dial(s.port);
+        long t0 = sy_now_ms(), took;
+        n = fd >= 0 && send_all(fd, "\x16\x03\x01", 3) == 0 ? read_eof(fd, g_resp, RESP_CAP, 3000) : -1;
+        took = sy_now_ms() - t0;
+        if (fd >= 0) sy_close(fd);
+        tk_ok(n == 0 && took <= 900 + 1500, "tls-stalled-handshake-closed");
+    }
+    tk_ok(stop_server(&s, 3000, 0) == 0, "tls-exit-0");
+    tk_ok(log_has(g_log4, "method=GET path=/big.bin status=200 bytes=1048576 ms="), "tls-access-log");
+}
+
+/* ---- accept backoff ---- */
+
+/* utime + stime of PID in clock ticks, or -1. */
+static long cpu_ticks(int pid) {
+    char path[64];
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    long i, close = -1, field = 0, ut = -1, st = -1, v = 0;
+    if (cx_fmt(path, sizeof path, "/proc/%d/stat", pid) || sy_read_file(path, &buf, &len, 4096) != 0) return -1;
+    for (i = 0; i < len; i++) if (buf[i] == ')') close = i;
+    for (i = close + 2; close >= 0 && i <= len; i++) {
+        if (i == len || buf[i] == ' ') {
+            field++;
+            if (field == 12) ut = v;
+            if (field == 13) { st = v; break; }
+            v = 0;
+        } else if (buf[i] >= '0' && buf[i] <= '9') {
+            v = v * 10 + (buf[i] - '0');
+        }
+    }
+    mm_free(buf);
+    return ut >= 0 && st >= 0 ? ut + st : -1;
+}
+
+static void case_emfile(void) {
+    char *argv[] = {g_root, "-l", "127.0.0.1:0", 0};
+    server_t s;
+    int fds[40], k, ok = 0;
+    long t0, t1, until;
+    if (!tk_ok(spawn_server_lim(&s, argv, g_log5, "16") == 0 && s.port > 0, "emfile-server-start")) {
+        stop_server(&s, 2000, 0);
+        return;
+    }
+    for (k = 0; k < 40; k++) fds[k] = dial(s.port);
+    sy_sleep_ms(300);
+    t0 = cpu_ticks(s.c.pid);
+    sy_sleep_ms(1000);
+    t1 = cpu_ticks(s.c.pid);
+    sy_printf("INFO\tcxserve.emfile\tcpu_ticks_per_s=%ld\n", t0 >= 0 && t1 >= 0 ? t1 - t0 : -1);
+    tk_ok(log_has(g_log5, "WARN accept_paused err=-24"), "emfile-accept-paused-logged");
+    tk_ok(t0 >= 0 && t1 >= 0 && t1 - t0 <= 30, "emfile-no-busy-loop");
+    for (k = 0; k < 40; k++) if (fds[k] >= 0) sy_close(fds[k]);
+    until = sy_now_ms() + 3000;
+    while (!ok && sy_now_ms() < until) {
+        ok = expect_status(s.port, "GET", "/hello.txt", 0, 200);
+        if (!ok) sy_sleep_ms(50);
+    }
+    tk_ok(ok, "emfile-recovers");
+    tk_ok(stop_server(&s, 3000, 0) == 0, "emfile-exit-0");
 }
 
 /* Without -l the server binds 127.0.0.1:8080. Skipped (not passed) when 8080 is taken. */
@@ -731,6 +1070,11 @@ int main(void) {
         cx_fmt(g_log, sizeof g_log, "%s/server.log", g_scratch) ||
         cx_fmt(g_log2, sizeof g_log2, "%s/server2.log", g_scratch) ||
         cx_fmt(g_log3, sizeof g_log3, "%s/server3.log", g_scratch) ||
+        cx_fmt(g_log4, sizeof g_log4, "%s/server4.log", g_scratch) ||
+        cx_fmt(g_log5, sizeof g_log5, "%s/server5.log", g_scratch) ||
+        cx_fmt(g_ca, sizeof g_ca, "%s/ca.pem", g_scratch) ||
+        cx_fmt(g_cert, sizeof g_cert, "%s/chain.pem", g_scratch) ||
+        cx_fmt(g_key, sizeof g_key, "%s/key.pem", g_scratch) ||
         cx_fmt(g_pf, sizeof g_pf, "%s/port", g_scratch) ||
         cx_fmt(g_home, sizeof g_home, "HOME=%s", g_scratch)) return tk_end("CHECK_CXSERVE", 0) | 1;
     g_env[0] = g_home;
@@ -762,10 +1106,15 @@ int main(void) {
     case_caps(srv.port);
     case_methods(srv.port);
     case_keepalive(srv.port);
+    case_walk(srv.port);
+    case_pipeline_async(srv.port);
+    case_race(srv.port);
     case_timeouts(srv.port);
     case_graceful(&srv);
     case_log();
     case_follow_and_conn_cap();
+    case_tls();
+    case_emfile();
     case_default_listen();
     cx_fmt(extra, sizeof extra, "passed=%d", tk_passed());
     return tk_end("CHECK_CXSERVE", extra);

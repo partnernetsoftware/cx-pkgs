@@ -3,7 +3,7 @@
  * Usage:
  *   cxserve [DIR] [-l HOST:PORT] [--follow-symlinks] [--port-file PATH]
  *           [--idle-timeout MS] [--header-timeout MS] [--max-requests N]
- *           [--max-conns N] [-V] [-h]
+ *           [--max-conns N] [--tls CERT KEY] [-V] [-h]
  *
  * Behavior:
  *   - Serves DIR (default ".") on HOST:PORT (default 127.0.0.1:8080; loopback unless asked).
@@ -13,10 +13,14 @@
  *     If-Range.
  *   - Directories: index.html when present, else an HTML listing (escaped names).
  *   - Paths: percent-decoded, "..", encoded '/', NUL and control bytes refused with 400.
- *     Symlinks that resolve outside DIR answer 404 unless --follow-symlinks.
+ *     Files are opened component by component from a directory fd of DIR with O_NOFOLLOW;
+ *     symlinks are resolved by hand and answer 404 when they leave DIR, unless
+ *     --follow-symlinks.
+ *   - --tls CERT KEY: TLS 1.3 only (proxy.tlsserver; P-256 or Ed25519 key, PEM).
  *   - Caps: request line 4096 bytes (414), header block 8192 bytes and 128 fields (431),
  *     header completion and idle keep-alive timeouts (408 / close), per-connection
- *     request cap, 63 concurrent connections (503 beyond).
+ *     request cap, 63 concurrent connections (503 beyond); accept pauses 100 ms when
+ *     the process is out of descriptors.
  *   - Single-threaded readiness loop on proxy.evloop; request parsing by net.httpd.
  *   - One access-log line per request on stderr via log.log.
  *   - SIGINT/SIGTERM: stop accepting, finish in-flight responses, exit 0.
@@ -39,14 +43,22 @@
 #pragma cx use log.log
 #pragma cx use net.httpd
 #pragma cx use proxy.evloop
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
 
-#define CXS_VERSION "cxserve 0.1.0"
+#define CXS_VERSION "cxserve 0.2.0"
 
 enum {
     CXS_MAX_CONNS = PX_EV_MAX - 1,  /* one poll slot is the listener */
     CXS_MAX_LINE = 4096,            /* request-line cap -> 414 */
     CXS_MAX_HDR = 8192,             /* header block cap -> 431 (net.httpd) */
-    CXS_RBUF = 16384,               /* header block plus pipelined bytes */
+    CXS_RBUF = 32768,               /* header block plus pipelined bytes; > 8192 + one TLS record */
+    CXS_NBUF = PX_TLSS_MAX_CIPHER + 64, /* TLS: received ciphertext, at least one whole record */
+    CXS_TBUF = 40960,               /* TLS: handshake flight or one sealed record to send */
+    CXS_DEPTH_MAX = 128,            /* directory fds held while opening one path */
+    CXS_LINKS_MAX = 40,             /* symlinks followed while opening one path */
+    CXS_LIST_BYTES_MAX = 16777216,  /* directory names read for one listing */
+    CXS_ACCEPT_BACKOFF_MS = 100,
     CXS_FBUF = 65536,               /* file streaming chunk */
     CXS_PATH = 4096,
     CXS_DIR_MAX = 65536,            /* listing entries; more are cut with a note */
@@ -66,6 +78,13 @@ typedef struct {
     long drain_until;
     char rbuf[CXS_RBUF];
     long rlen;
+    px_tls_srv *tls;    /* TLS state when --tls, else 0 */
+    unsigned char *nbuf;
+    long nlen;
+    unsigned char *tbuf;
+    long tlen;
+    long toff;
+    int shut_pending;   /* shutdown(SHUT_WR) waits for TBUF to drain */
     mg_buf out;         /* response head plus in-memory body */
     long ooff;
     long out_head;      /* bytes of OUT that are the head */
@@ -88,6 +107,7 @@ typedef struct {
     long header_ms;
     int max_requests;
     int max_conns;
+    int tls;
 } cxs_cfg_t;
 
 static cxs_cfg_t g_cfg;
@@ -97,6 +117,10 @@ static hs_request g_req;
 static px_ev_t g_ev;
 static log_logger_t g_log;
 static volatile int g_stop;
+static int g_root_fd = -1;
+static px_tls_cred g_cred;
+static long g_accept_paused_until;
+static int g_accept_paused_logged;
 static long g_dir_off[CXS_DIR_MAX];
 static long g_dir_tmp[CXS_DIR_MAX];
 
@@ -378,29 +402,143 @@ static int canon_path(const char *path, char *out, long cap) {
     return 0;
 }
 
-static int under_root(const char *real) {
-    long rl = g_cfg.root_len;
-    if (rl == 1 && g_cfg.root[0] == '/') return real[0] == '/';
-    return tx_same(real, rl, g_cfg.root, rl) && (real[rl] == 0 || real[rl] == '/');
+static int errno_status(int rc) {
+    if (rc == -EACCES || rc == -EPERM) return 403;
+    if (rc == -EMFILE || rc == -ENFILE) return 503;
+    if (rc == -ENAMETOOLONG) return 414;
+    return 404;
 }
 
-/* Resolve FS (root + clean path) for serving: the path to open in OUT and its stat.
-   0, or an HTTP status (404, 403). Without --follow-symlinks the resolved target must
-   stay inside the root. */
-static int resolve(const char *fs, char *out, int cap, sy_stat_t *st) {
-    int rc;
-    if (g_cfg.follow_symlinks) {
-        long n = slen(fs);
-        if (n + 1 > cap) return 404;
-        mm_copy(out, cap, fs, n + 1);
-    } else {
-        rc = canon_path(fs, out, cap);
-        if (rc < 0) return rc == -EACCES ? 403 : 404;
-        if (!under_root(out)) return 404;
+static void set_leaf(char *leaf, long cap, const char *s, long n) {
+    if (n > cap - 1) n = cap - 1;
+    mm_copy(leaf, cap, s, n);
+    leaf[n] = 0;
+}
+
+/* Open CLEAN ("/a/b", "" for the root) below the root directory fd without letting any
+   symlink lead out of it. Every component is opened with O_NOFOLLOW relative to the
+   directory fd before it, so a component swapped for a symlink after a check fails the
+   open instead of being followed. A symlink met on the way is read with readlinkat and
+   its target walked the same way: relative targets from the directory that holds the
+   link, absolute targets only when they lie under the root path; ".." never climbs above
+   the root. On success *FD is the file or directory, *OWNED says whether the caller
+   closes it (the root fd itself is shared), *ST is its fstat and LEAF its final name.
+   Returns 0 or an HTTP status. */
+static int open_walk(const char *clean, int *fd, int *owned, sy_stat_t *st, char *leaf, long leaf_cap) {
+    static char pend[2 * CXS_PATH], tmp[2 * CXS_PATH], lnk[CXS_PATH], comp[256];
+    int fds[CXS_DEPTH_MAX];
+    int depth = 0, status = 404, k;
+    long pl = slen(clean), pos = 0, links = 0;
+    fds[0] = g_root_fd;
+    if (pl + 1 > (long)sizeof pend) return 414;
+    mm_copy(pend, sizeof pend, clean, pl + 1);
+    set_leaf(leaf, leaf_cap, "", 0);
+    for (;;) {
+        long s, e, rest;
+        int cfd, last;
+        while (pos < pl && pend[pos] == '/') pos++;
+        if (pos >= pl) break;
+        s = pos;
+        while (pos < pl && pend[pos] != '/') pos++;
+        e = pos;
+        if (e - s >= (long)sizeof comp) { status = 414; goto fail; }
+        mm_copy(comp, sizeof comp, pend + s, e - s);
+        comp[e - s] = 0;
+        if (e - s == 1 && comp[0] == '.') continue;
+        if (e - s == 2 && comp[0] == '.' && comp[1] == '.') {
+            if (depth == 0) goto fail;
+            sy_close(fds[depth--]);
+            continue;
+        }
+        rest = pos;
+        while (rest < pl && pend[rest] == '/') rest++;
+        last = rest >= pl;
+        cfd = sy_openat_dir_nofollow(fds[depth], comp);
+        if (cfd >= 0) {
+            if (depth + 1 >= CXS_DEPTH_MAX) { sy_close(cfd); status = 414; goto fail; }
+            fds[++depth] = cfd;
+            set_leaf(leaf, leaf_cap, comp, e - s);
+            continue;
+        }
+        if (cfd != -ENOTDIR && cfd != -ELOOP) { status = errno_status(cfd); goto fail; }
+        {
+            sy_stat_t ls;
+            int rc = sy_lstatat(fds[depth], comp, &ls);
+            if (rc < 0) { status = errno_status(rc); goto fail; }
+            if (ls.kind == 'l') {
+                long tl, tail = pl - pos;
+                const char *t;
+                if (++links > CXS_LINKS_MAX) goto fail;
+                tl = sy_readlinkat(fds[depth], comp, lnk, sizeof lnk);
+                if (tl <= 0) goto fail;
+                t = lnk;
+                if (lnk[0] == '/') {
+                    long rl = g_cfg.root_len;
+                    if (!(rl == 1 && g_cfg.root[0] == '/')) {
+                        if (tl < rl || !tx_same(lnk, rl, g_cfg.root, rl) || (tl > rl && lnk[rl] != '/')) goto fail;
+                        t = lnk + rl;
+                        tl -= rl;
+                    }
+                    while (depth > 0) sy_close(fds[depth--]);
+                }
+                if (tl + tail + 2 > (long)sizeof tmp) { status = 414; goto fail; }
+                mm_copy(tmp, sizeof tmp, t, tl);
+                tmp[tl] = '/';
+                mm_copy(tmp + tl + 1, sizeof tmp - tl - 1, pend + pos, tail);
+                pl = tl + 1 + tail;
+                tmp[pl] = 0;
+                mm_copy(pend, sizeof pend, tmp, pl + 1);
+                pos = 0;
+                continue;
+            }
+            if (!last) goto fail;  /* a file used as a directory */
+            cfd = sy_openat_read_nofollow(fds[depth], comp);
+            if (cfd < 0) { status = errno_status(cfd); goto fail; }
+            while (depth > 0) sy_close(fds[depth--]);
+            if (sy_fstat(cfd, st) != 0) { sy_close(cfd); return 404; }
+            set_leaf(leaf, leaf_cap, comp, e - s);
+            *fd = cfd;
+            *owned = 1;
+            return 0;
+        }
     }
-    rc = sy_stat(out, st);
-    if (rc < 0) return rc == -EACCES ? 403 : 404;
+    for (k = 1; k < depth; k++) sy_close(fds[k]);
+    *fd = fds[depth];
+    *owned = depth > 0;
+    if (sy_fstat(*fd, st) != 0) {
+        if (*owned) sy_close(*fd);
+        return 404;
+    }
     return 0;
+fail:
+    while (depth > 0) sy_close(fds[depth--]);
+    return status;
+}
+
+/* --follow-symlinks: resolve root + CLEAN with every symlink followed, then open it. */
+static int open_follow(const char *clean, int *fd, int *owned, sy_stat_t *st, char *leaf, long leaf_cap) {
+    static char fs[CXS_PATH], real[CXS_PATH];
+    long n, i;
+    int rc, cfd;
+    if (tx_fmt(fs, sizeof fs, "%s%s", (g_cfg.root_len == 1 ? "" : g_cfg.root), clean) < 0) return 414;
+    if (fs[0] == 0) { fs[0] = '/'; fs[1] = 0; }
+    rc = canon_path(fs, real, sizeof real);
+    if (rc < 0) return errno_status(rc);
+    cfd = sy_open_dir_nofollow(real);
+    if (cfd == -ENOTDIR || cfd == -ELOOP) cfd = sy_open_read(real);
+    if (cfd < 0) return errno_status(cfd);
+    if (sy_fstat(cfd, st) != 0) { sy_close(cfd); return 404; }
+    n = slen(real);
+    for (i = n; i > 0 && real[i - 1] != '/'; i--) {}
+    set_leaf(leaf, leaf_cap, real + i, n - i);
+    *fd = cfd;
+    *owned = 1;
+    return 0;
+}
+
+static int open_target(const char *clean, int *fd, int *owned, sy_stat_t *st, char *leaf, long leaf_cap) {
+    return g_cfg.follow_symlinks ? open_follow(clean, fd, owned, st, leaf, leaf_cap)
+                                 : open_walk(clean, fd, owned, st, leaf, leaf_cap);
 }
 
 /* ---- HTML listing ---- */
@@ -462,29 +600,28 @@ static void sort_names(const char *base, long n) {
     }
 }
 
-/* Directory listing of FSDIR (clean URL path REL) into B. 0 or -errno. */
-static int build_listing(mg_buf *b, const char *fsdir, const char *rel) {
-    sy_dir_t d;
-    mg_buf names;
-    long n = 0, i, rl = slen(rel);
-    int rc, cut = 0;
-    mg_init(&names);
-    rc = sy_dir_open(&d, fsdir);
-    if (rc < 0) return rc;
-    while ((rc = sy_dir_next(&d)) == 1) {
-        if ((d.name_n == 1 && d.name[0] == '.') ||
-            (d.name_n == 2 && d.name[0] == '.' && d.name[1] == '.')) continue;
-        if (n >= CXS_DIR_MAX) { cut = 1; continue; }
-        g_dir_off[n++] = names.len;
-        if (mg_append(&names, d.name, d.name_n) != 0 || mg_push(&names, 0) != 0) {
-            sy_dir_close(&d);
-            mg_free(&names);
-            return -ENOMEM;
-        }
+/* Directory listing of the open directory DFD (clean URL path REL) into B. 0 or -errno. */
+static int build_listing(mg_buf *b, int dfd, const char *rel) {
+    char *names = 0;
+    long cap = 65536, n = 0, i, off = 0, rl = slen(rel);
+    int cnt, cut = 0, k;
+    for (;;) {
+        names = (char *)mm_alloc(cap);
+        if (!names) return -ENOMEM;
+        cnt = sy_dir_names(dfd, names, (int)cap);
+        if (cnt != -ENOSPC) break;
+        mm_free(names);
+        names = 0;
+        cap *= 2;
+        if (cap > CXS_LIST_BYTES_MAX) return -ENOSPC;
     }
-    sy_dir_close(&d);
-    if (rc < 0) { mg_free(&names); return rc; }
-    sort_names((const char *)names.data, n);
+    if (cnt < 0) { mm_free(names); return cnt; }
+    for (k = 0; k < cnt; k++) {
+        if (n < CXS_DIR_MAX) g_dir_off[n++] = off;
+        else cut = 1;
+        off += slen(names + off) + 1;
+    }
+    sort_names(names, n);
     ob_put(b, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of ");
     html_escape(b, rl ? rel : "/", rl ? rl : 1);
     if (rl) ob_put(b, "/");
@@ -494,12 +631,10 @@ static int build_listing(mg_buf *b, const char *fsdir, const char *rel) {
     ob_put(b, "</h1>\n<ul>\n");
     if (rl) ob_put(b, "<li><a href=\"../\">../</a></li>\n");
     for (i = 0; i < n; i++) {
-        const char *nm = (const char *)names.data + g_dir_off[i];
+        const char *nm = names + g_dir_off[i];
         long nl = slen(nm);
-        char full[CXS_PATH];
         sy_stat_t st;
-        int is_dir = 0;
-        if (tx_fmt(full, sizeof full, "%s/%s", fsdir, nm) > 0 && sy_stat(full, &st) == 0 && st.kind == 'd') is_dir = 1;
+        int is_dir = sy_lstatat(dfd, nm, &st) == 0 && st.kind == 'd';
         ob_put(b, "<li><a href=\"");
         url_encode(b, nm, nl);
         if (is_dir) ob_put(b, "/");
@@ -510,7 +645,7 @@ static int build_listing(mg_buf *b, const char *fsdir, const char *rel) {
     }
     if (cut) ob_put(b, "<li>(listing truncated)</li>\n");
     ob_put(b, "</ul>\n</body></html>\n");
-    mg_free(&names);
+    mm_free(names);
     return 0;
 }
 
@@ -570,8 +705,61 @@ static void conn_close(cxs_conn_t *c) {
     sy_close(c->fd);
     if (c->ffd >= 0) { sy_close(c->ffd); c->ffd = -1; }
     mg_free(&c->out);
+    if (c->tls) { px_tlss_free(c->tls); mm_free(c->tls); c->tls = 0; }
+    if (c->nbuf) { mm_free(c->nbuf); c->nbuf = 0; }
+    if (c->tbuf) { mm_free(c->tbuf); c->tbuf = 0; }
     c->state = CS_FREE;
     c->fd = -1;
+}
+
+/* Poll interest: the state's direction, plus WRITE while TLS bytes wait to be sent. */
+static void conn_sync_events(cxs_conn_t *c) {
+    int ev = c->state == CS_WRITE ? PX_EV_WRITE : PX_EV_READ;
+    if (c->tls && c->toff < c->tlen) ev |= PX_EV_WRITE;
+    px_ev_mod(&g_ev, c->fd, ev);
+}
+
+/* Send pending TLS bytes. 1 all sent, 0 would block, -1 broken connection. */
+static int tls_flush_tx(cxs_conn_t *c) {
+    while (c->toff < c->tlen) {
+        long w = sy_send(c->fd, c->tbuf + c->toff, c->tlen - c->toff);
+        if (w == -EAGAIN || w == -EWOULDBLOCK) return 0;
+        if (w <= 0) return -1;
+        c->toff += w;
+        c->last_ms = now_ms();
+    }
+    c->toff = 0;
+    c->tlen = 0;
+    return 1;
+}
+
+static void tls_log_fail(int err) {
+    log_rec_t r;
+    if (log_begin(&r, &g_log, LOG_WARN, "tls_handshake_failed") <= 0) return;
+    log_kv_int(&r, "err", err);
+    log_end(&r);
+}
+
+/* Decrypt buffered TLS input into RBUF and queue any handshake output.
+   0 progress or need more, 1 peer sent close_notify, <0 fatal. */
+static int tls_pump_in(cxs_conn_t *c) {
+    long cons = 0, txn = 0, appn = 0;
+    int r;
+    if (c->nlen == 0) return 0;
+    r = px_tlss_feed_net(c->tls, c->nbuf, c->nlen, &cons, c->tbuf + c->tlen, CXS_TBUF - c->tlen, &txn,
+                         (unsigned char *)c->rbuf + c->rlen, CXS_RBUF - c->rlen, &appn);
+    if (r < 0) return r;
+    if (cons > 0) {
+        mm_move(c->nbuf, CXS_NBUF, c->nbuf + cons, c->nlen - cons);
+        c->nlen -= cons;
+    }
+    c->tlen += txn;
+    c->rlen += appn;
+    if (c->toff < c->tlen) {
+        if (tls_flush_tx(c) < 0) return -EPIPE;
+        conn_sync_events(c);
+    }
+    return c->tls->peer_eof ? 1 : 0;
 }
 
 static void access_log(cxs_conn_t *c) {
@@ -601,7 +789,7 @@ static void begin_write(cxs_conn_t *c) {
     c->body_sent = 0;
     c->fpos = 0;
     c->flen = 0;
-    px_ev_mod(&g_ev, c->fd, PX_EV_WRITE);
+    conn_sync_events(c);
 }
 
 /* Error before or without a parsed request: answer STATUS and close. */
@@ -676,16 +864,13 @@ static int hdr(const char *name, char *out, long cap) {
     return n < 0 ? -1 : n;
 }
 
-/* Serve the regular file REAL. It is opened first (O_NONBLOCK, so a FIFO swapped in
-   after the stat cannot stall the loop) and every header comes from fstat of that fd. */
-static void serve_file(cxs_conn_t *c, const char *real, int is_head) {
+/* Serve the regular file open on FD (owned; opened O_NONBLOCK so a FIFO cannot stall the
+   loop) with fstat ST; NAME picks the Content-Type. */
+static void serve_file(cxs_conn_t *c, int fd, const sy_stat_t *st, const char *name, int is_head) {
     char etag[64], lm[64], v[512], cr[96];
-    sy_stat_t fst;
-    const sy_stat_t *st = &fst;
     long size, a = 0, b;
-    int n, ranged = 0, fd = sy_open_read_nonblocking(real);
-    if (fd < 0) { respond_text(c, fd == -EACCES ? 403 : 404, is_head, 0, 0); return; }
-    if (sy_fstat(fd, &fst) != 0 || fst.kind != 'f') {
+    int n, ranged = 0;
+    if (st->kind != 'f') {
         sy_close(fd);
         respond_text(c, 404, is_head, 0, 0);
         return;
@@ -730,7 +915,7 @@ static void serve_file(cxs_conn_t *c, const char *real, int is_head) {
     if (is_head) { sy_close(fd); fd = -1; }
 
     head_begin(c, ranged ? 206 : 200);
-    head_kv(c, "Content-Type", content_type(real));
+    head_kv(c, "Content-Type", content_type(name));
     if (lm[0]) head_kv(c, "Last-Modified", lm);
     head_kv(c, "ETag", etag);
     head_kv(c, "Accept-Ranges", "bytes");
@@ -756,14 +941,14 @@ not_modified:
 
 static void handle_request(cxs_conn_t *c) {
     static char clean[CXS_PATH];
-    static char fs[CXS_PATH];
-    static char real[CXS_PATH];
+    static char idx[CXS_PATH];
+    char leaf[256], ileaf[256];
     const char *method = hs_req_method(&g_req);
     const char *raw_path = hs_req_path(&g_req);
     int is_head = eqs(method, "HEAD");
     long cl;
     sy_stat_t st;
-    int rc;
+    int rc, fd = -1, owned = 0;
 
     set_log_target(c, method, raw_path);
     c->nreq++;
@@ -776,18 +961,13 @@ static void handle_request(cxs_conn_t *c) {
     rc = (int)clean_path(raw_path, clean, sizeof clean);
     if (rc == -ENAMETOOLONG) { respond_text(c, 414, is_head, 0, 0); return; }
     if (rc < 0) { respond_text(c, 400, is_head, 0, 0); return; }
-    if (tx_fmt(fs, sizeof fs, "%s%s", (g_cfg.root_len == 1 ? "" : g_cfg.root), clean) < 0) {
-        respond_text(c, 414, is_head, 0, 0);
-        return;
-    }
-    if (fs[0] == 0) { fs[0] = '/'; fs[1] = 0; }
-    rc = resolve(fs, real, sizeof real, &st);
+    rc = open_target(clean, &fd, &owned, &st, leaf, sizeof leaf);
     if (rc) { respond_text(c, rc, is_head, 0, 0); return; }
 
     if (st.kind == 'd') {
         long pl = slen(raw_path);
-        char idx[CXS_PATH];
         if (pl == 0 || raw_path[pl - 1] != '/') {
+            if (owned) sy_close(fd);
             mg_buf loc;
             mg_init(&loc);
             ob_put(&loc, raw_path);
@@ -798,17 +978,24 @@ static void handle_request(cxs_conn_t *c) {
             mg_free(&loc);
             return;
         }
-        if (tx_fmt(idx, sizeof idx, "%s/index.html", fs) > 0) {
+        if (tx_fmt(idx, sizeof idx, "%s/index.html", clean) > 0) {
             sy_stat_t ist;
-            if (resolve(idx, real, sizeof real, &ist) == 0 && ist.kind == 'f') {
-                serve_file(c, real, is_head);
-                return;
+            int ifd = -1, iowned = 0;
+            if (open_target(idx, &ifd, &iowned, &ist, ileaf, sizeof ileaf) == 0) {
+                if (ist.kind == 'f') {
+                    if (owned) sy_close(fd);
+                    serve_file(c, ifd, &ist, ileaf, is_head);
+                    return;
+                }
+                if (iowned) sy_close(ifd);
             }
         }
         {
             mg_buf body;
             mg_init(&body);
-            if (resolve(fs, real, sizeof real, &st) != 0 || build_listing(&body, real, clean) != 0) {
+            rc = build_listing(&body, fd, clean);
+            if (owned) sy_close(fd);
+            if (rc != 0) {
                 mg_free(&body);
                 respond_text(c, 403, is_head, 0, 0);
                 return;
@@ -822,12 +1009,49 @@ static void handle_request(cxs_conn_t *c) {
             return;
         }
     }
-    if (st.kind != 'f') { respond_text(c, 404, is_head, 0, 0); return; }
-    serve_file(c, real, is_head);
+    serve_file(c, fd, &st, leaf, is_head);
+}
+
+/* TLS: seal at most one record of response plaintext at a time into TBUF. */
+static int conn_flush_tls(cxs_conn_t *c) {
+    for (;;) {
+        long chunk, w;
+        int r = tls_flush_tx(c);
+        if (r <= 0) return r;
+        if (c->ooff < c->out.len) {
+            chunk = c->out.len - c->ooff;
+            if (chunk > PX_TLSS_MAX_PLAIN) chunk = PX_TLSS_MAX_PLAIN;
+            w = px_tlss_seal_app(c->tls, c->out.data + c->ooff, chunk, c->tbuf, CXS_TBUF);
+            if (w <= 0) return -1;
+            c->tlen = w;
+            c->toff = 0;
+            if (c->ooff + chunk > c->out_head) {
+                long from = c->ooff > c->out_head ? c->ooff : c->out_head;
+                c->body_sent += c->ooff + chunk - from;
+            }
+            c->ooff += chunk;
+            continue;
+        }
+        if (c->ffd >= 0 && c->frem > 0) {
+            long want = c->frem < PX_TLSS_MAX_PLAIN ? c->frem : PX_TLSS_MAX_PLAIN;
+            long got = sy_pread(c->ffd, g_fbuf, want, (int64_t)c->foff);
+            if (got <= 0) return -1;  /* file shrank under us: the length is promised */
+            w = px_tlss_seal_app(c->tls, g_fbuf, got, c->tbuf, CXS_TBUF);
+            if (w <= 0) return -1;
+            c->tlen = w;
+            c->toff = 0;
+            c->foff += got;
+            c->frem -= got;
+            c->body_sent += got;
+            continue;
+        }
+        return 1;
+    }
 }
 
 /* Move response bytes. 1 done, 0 would block, -1 broken connection. */
 static int conn_flush(cxs_conn_t *c) {
+    if (c->tls) return conn_flush_tls(c);
     for (;;) {
         long w;
         if (c->ooff < c->out.len) {
@@ -877,14 +1101,19 @@ static void finish_response(cxs_conn_t *c) {
     c->method[0] = 0;
     c->req_start_ms = c->rlen > 0 ? now_ms() : 0;
     if (c->close_after) {
-        sy_shutdown(c->fd, SY_SHUT_WR);
         c->state = CS_DRAIN;
         c->drain_until = now_ms() + CXS_DRAIN_MS;
-        px_ev_mod(&g_ev, c->fd, PX_EV_READ);
+        if (c->tls) {
+            long w = px_tlss_seal_close(c->tls, c->tbuf + c->tlen, CXS_TBUF - c->tlen);
+            if (w > 0) c->tlen += w;
+        }
+        if (!c->tls || tls_flush_tx(c) == 1) sy_shutdown(c->fd, SY_SHUT_WR);
+        else c->shut_pending = 1;
+        conn_sync_events(c);
         return;
     }
     c->state = CS_READ;
-    px_ev_mod(&g_ev, c->fd, PX_EV_READ);
+    conn_sync_events(c);
 }
 
 static void pump_write(cxs_conn_t *c) {
@@ -928,6 +1157,21 @@ static void on_readable(cxs_conn_t *c) {
         return;
     }
     if (c->state != CS_READ) return;
+    if (c->tls) {
+        int pr;
+        if (c->nlen >= CXS_NBUF) { conn_close(c); return; }
+        r = sy_recv(c->fd, c->nbuf + c->nlen, CXS_NBUF - c->nlen);
+        if (r == -EAGAIN || r == -EWOULDBLOCK) return;
+        if (r <= 0) { conn_close(c); return; }
+        if (c->rlen == 0 && c->nlen == 0 && c->req_start_ms == 0) c->req_start_ms = now_ms();
+        c->nlen += r;
+        c->last_ms = now_ms();
+        pr = tls_pump_in(c);
+        if (pr < 0) { tls_log_fail(pr); conn_close(c); return; }
+        if (pr > 0) { conn_close(c); return; }
+        process_input(c);
+        return;
+    }
     if (c->rlen >= CXS_RBUF) return;
     r = sy_recv(c->fd, c->rbuf + c->rlen, CXS_RBUF - c->rlen);
     if (r == -EAGAIN || r == -EWOULDBLOCK) return;
@@ -938,12 +1182,41 @@ static void on_readable(cxs_conn_t *c) {
     process_input(c);
 }
 
+/* WRITE readiness outside CS_WRITE: pending TLS handshake or close_notify bytes. */
+static void on_tls_writable(cxs_conn_t *c) {
+    int r = tls_flush_tx(c);
+    if (r < 0) { conn_close(c); return; }
+    if (r == 1 && c->shut_pending) {
+        sy_shutdown(c->fd, SY_SHUT_WR);
+        c->shut_pending = 0;
+    }
+    conn_sync_events(c);
+}
+
 static void accept_ready(int lfd) {
     for (;;) {
         sy_addr_t peer;
         int i, slot = -1, active = 0;
         int fd = px_tcp_accept_nb(lfd, &peer);
-        if (fd < 0) return;
+        if (fd < 0) {
+            if (fd == -EMFILE || fd == -ENFILE || fd == -ENOBUFS || fd == -ENOMEM) {
+                /* Out of descriptors: stop polling the listener for a moment instead of
+                   waking up on the same pending connection in a busy loop. */
+                px_ev_mod(&g_ev, lfd, 0);
+                g_accept_paused_until = now_ms() + CXS_ACCEPT_BACKOFF_MS;
+                if (!g_accept_paused_logged) {
+                    log_rec_t r;
+                    if (log_begin(&r, &g_log, LOG_WARN, "accept_paused") > 0) {
+                        log_kv_int(&r, "err", fd);
+                        log_kv_int(&r, "ms", CXS_ACCEPT_BACKOFF_MS);
+                        log_end(&r);
+                    }
+                    g_accept_paused_logged = 1;
+                }
+            }
+            return;
+        }
+        g_accept_paused_logged = 0;
         for (i = 0; i < CXS_MAX_CONNS; i++) {
             if (g_conns[i].state == CS_FREE) { if (slot < 0) slot = i; }
             else active++;
@@ -970,8 +1243,34 @@ static void accept_ready(int lfd) {
             c->frem = 0;
             c->method[0] = 0;
             c->path[0] = 0;
+            c->tls = 0;
+            c->nbuf = 0;
+            c->tbuf = 0;
+            c->nlen = 0;
+            c->tlen = 0;
+            c->toff = 0;
+            c->shut_pending = 0;
+            if (g_cfg.tls) {
+                c->tls = (px_tls_srv *)mm_zalloc((long)sizeof(px_tls_srv));
+                c->nbuf = (unsigned char *)mm_alloc(CXS_NBUF);
+                c->tbuf = (unsigned char *)mm_alloc(CXS_TBUF);
+                if (!c->tls || !c->nbuf || !c->tbuf) {
+                    if (c->tls) mm_free(c->tls);
+                    if (c->nbuf) mm_free(c->nbuf);
+                    if (c->tbuf) mm_free(c->tbuf);
+                    c->tls = 0; c->nbuf = 0; c->tbuf = 0;
+                    c->state = CS_FREE;
+                    sy_close(fd);
+                    continue;
+                }
+                px_tlss_init(c->tls, &g_cred);
+            }
             if (px_ev_add(&g_ev, fd, PX_EV_READ, 1, slot) != 0) {
                 c->state = CS_FREE;
+                c->fd = -1;
+                if (c->tls) { mm_free(c->tls); c->tls = 0; }
+                if (c->nbuf) { mm_free(c->nbuf); c->nbuf = 0; }
+                if (c->tbuf) { mm_free(c->tbuf); c->tbuf = 0; }
                 sy_close(fd);
             }
         }
@@ -984,8 +1283,11 @@ static void sweep_timeouts(void) {
     for (i = 0; i < CXS_MAX_CONNS; i++) {
         cxs_conn_t *c = &g_conns[i];
         if (c->state == CS_READ) {
-            if (c->rlen == 0 && (now - c->last_ms >= g_cfg.idle_ms || g_stop)) conn_close(c);
-            else if (c->rlen > 0 && now - c->req_start_ms >= g_cfg.header_ms) {
+            int handshaking = c->tls && c->tls->state != PX_TLSS_OPEN;
+            int pending = c->rlen > 0 || (c->tls && (c->nlen > 0 || (handshaking && c->req_start_ms > 0)));
+            if (!pending && (now - c->last_ms >= g_cfg.idle_ms || g_stop)) conn_close(c);
+            else if (pending && now - c->req_start_ms >= g_cfg.header_ms) {
+                if (handshaking) { conn_close(c); continue; }
                 fail_close(c, 408);
                 pump_write(c);
             }
@@ -1023,6 +1325,10 @@ static int serve_loop(int lfd) {
                 return 0;
             }
         }
+        if (listening && g_accept_paused_until && now_ms() >= g_accept_paused_until) {
+            px_ev_mod(&g_ev, lfd, PX_EV_READ);
+            g_accept_paused_until = 0;
+        }
         n = px_ev_wait(&g_ev, 100, rd, PX_EV_MAX);
         if (n < 0 && n != -EINTR) {
             sy_eprintf("cxserve: poll failed (err=%d)\n", n);
@@ -1037,8 +1343,14 @@ static int serve_loop(int lfd) {
             if (c->state == CS_WRITE) {
                 if (rd[i].revents & (PX_EV_ERR | PX_EV_NVAL)) { access_log(c); conn_close(c); continue; }
                 pump_write(c);
+                /* a response that finished here may leave pipelined requests in RBUF */
+                if (c->state == CS_READ && c->rlen > 0) process_input(c);
             } else {
-                on_readable(c);
+                if (c->tls && c->toff < c->tlen && (rd[i].revents & PX_EV_WRITE)) {
+                    on_tls_writable(c);
+                    if (c->state == CS_FREE) continue;
+                }
+                if (rd[i].revents & (PX_EV_READ | PX_EV_HUP | PX_EV_ERR)) on_readable(c);
             }
         }
         sweep_timeouts();
@@ -1061,6 +1373,8 @@ static void usage(int fd) {
         "  --header-timeout MS    answer 408 when a request head takes longer (default 10000)\n"
         "  --max-requests N       requests per connection before close (default 100)\n"
         "  --max-conns N          concurrent connections, 1..63 (default 63)\n"
+        "  --tls CERT KEY         serve HTTPS (TLS 1.3) with the PEM certificate chain and\n"
+        "                         P-256 or Ed25519 private key\n"
         "  -V, --version          print version and exit\n"
         "  -h, --help             print this help and exit\n";
     sy_write_all(fd, text, (long)sizeof text - 1);
@@ -1099,7 +1413,7 @@ static int parse_listen(const char *s, sy_addr_t *a) {
 }
 
 int main(int argc, char **argv) {
-    const char *dir = 0, *listen = "127.0.0.1:8080", *port_file = 0;
+    const char *dir = 0, *listen = "127.0.0.1:8080", *port_file = 0, *cert = 0, *key = 0;
     sy_addr_t addr;
     long v;
     int i, lfd, rc, port;
@@ -1120,7 +1434,12 @@ int main(int argc, char **argv) {
         if (eqs(a, "-h") || eqs(a, "--help")) { usage(1); return 0; }
         if (eqs(a, "-V") || eqs(a, "--version")) { sy_write_all(1, CXS_VERSION "\n", slen(CXS_VERSION) + 1); return 0; }
         if (eqs(a, "--follow-symlinks")) { g_cfg.follow_symlinks = 1; continue; }
-        if (eqs(a, "--tls")) { sy_eprintf("cxserve: --tls is not supported in this version\n"); return 2; }
+        if (eqs(a, "--tls")) {
+            if (i + 2 >= argc) { sy_eprintf("cxserve: --tls requires CERT and KEY\n"); return 2; }
+            cert = argv[++i];
+            key = argv[++i];
+            continue;
+        }
         if (eqs(a, "-l") || eqs(a, "--port-file") || eqs(a, "--idle-timeout") ||
             eqs(a, "--header-timeout") || eqs(a, "--max-requests") || eqs(a, "--max-conns")) {
             const char *val;
@@ -1160,6 +1479,17 @@ int main(int argc, char **argv) {
         }
     }
     if (parse_listen(listen, &addr) != 0) { sy_eprintf("cxserve: invalid listen address '%s'\n", listen); return 2; }
+    g_root_fd = sy_open_dir_nofollow(g_cfg.root);
+    if (g_root_fd < 0) { sy_eprintf("cxserve: cannot open directory '%s' (err=%d)\n", dir, g_root_fd); return 2; }
+    if (cert) {
+        px_tls_cred_init(&g_cred);
+        rc = px_tls_cred_load_files(&g_cred, cert, key);
+        if (rc != 0) {
+            sy_eprintf("cxserve: cannot load TLS certificate '%s' and key '%s' (err=%d)\n", cert, key, rc);
+            return 2;
+        }
+        g_cfg.tls = 1;
+    }
 
     sy_sig_ignore(SIGPIPE);
     sy_sig_handle(SIGINT, on_stop_sig);
@@ -1184,6 +1514,7 @@ int main(int argc, char **argv) {
             log_kv_str(&r, "addr", abuf);
             log_kv_str(&r, "root", g_cfg.root);
             log_kv_bool(&r, "follow_symlinks", g_cfg.follow_symlinks);
+            log_kv_bool(&r, "tls", g_cfg.tls);
             log_end(&r);
         }
     }
@@ -1198,6 +1529,8 @@ int main(int argc, char **argv) {
     }
     rc = serve_loop(lfd);
     hs_req_free(&g_req);
+    if (g_cfg.tls) px_tls_cred_free(&g_cred);
+    sy_close(g_root_fd);
     {
         log_rec_t r;
         if (log_begin(&r, &g_log, LOG_INFO, "stopped") > 0) log_end(&r);

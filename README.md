@@ -84,13 +84,14 @@ an installed curl, append `--oracle /path/to/curl` to the check command.
 
 ### cxserve app
 
-`apps/cxserve` is a static-file HTTP/1.1 server (Linux in milestone 1):
-`cxserve [DIR] [-l HOST:PORT] [--follow-symlinks]`, default `.` on `127.0.0.1:8080`.
-It serves `GET`/`HEAD` with `Content-Type`, `ETag`/`Last-Modified` and `304`, single
-`Range` (`206`/`416`), `index.html` or an escaped HTML listing, keep-alive with a request
-cap, and one access-log line per request. Traversal, encoded `/`, NUL, out-of-root
-symlinks, oversized request lines and headers, slow senders and other methods are
-refused. See [apps/cxserve/README.md](apps/cxserve/README.md).
+`apps/cxserve` is a static-file HTTP/1.1 server (Linux):
+`cxserve [DIR] [-l HOST:PORT] [--follow-symlinks] [--tls CERT KEY]`, default `.` on
+`127.0.0.1:8080`. It serves `GET`/`HEAD` with `Content-Type`, `ETag`/`Last-Modified` and
+`304`, single `Range` (`206`/`416`), `index.html` or an escaped HTML listing, keep-alive
+with a request cap, optional TLS 1.3 on `proxy.tlsserver`, and one access-log line per
+request. Files are opened component by component with `openat` and `O_NOFOLLOW`.
+Traversal, encoded `/`, NUL, out-of-root symlinks, oversized request lines and headers,
+slow senders and other methods are refused. See [apps/cxserve/README.md](apps/cxserve/README.md).
 Verification: `cx apps/cxserve/tests/check-cxserve.cx --` (offline, loopback).
 
 ## Mirror & Scope Rules

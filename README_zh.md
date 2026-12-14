@@ -71,10 +71,11 @@ URL 中的凭据、认证和代理。不加 `-L` 时照常输出重定向响应�
 
 ### cxserve 应用
 
-`apps/cxserve` 是静态文件 HTTP/1.1 服务器（里程碑 1 仅 Linux）：
-`cxserve [DIR] [-l HOST:PORT] [--follow-symlinks]`，默认目录 `.`，默认监听 `127.0.0.1:8080`。
+`apps/cxserve` 是静态文件 HTTP/1.1 服务器（仅 Linux）：
+`cxserve [DIR] [-l HOST:PORT] [--follow-symlinks] [--tls CERT KEY]`，默认目录 `.`，默认监听 `127.0.0.1:8080`。
 支持 `GET`/`HEAD`、`Content-Type`、`ETag`/`Last-Modified` 与 `304`、单段 `Range`（`206`/`416`）、
-`index.html` 或转义后的 HTML 目录列表、带单连接请求上限的 keep-alive，每个请求一行访问日志。
+`index.html` 或转义后的 HTML 目录列表、带单连接请求上限的 keep-alive、基于 `proxy.tlsserver` 的可选 TLS 1.3，
+每个请求一行访问日志。文件用 `openat` 加 `O_NOFOLLOW` 逐级打开。
 路径穿越、编码 `/`、NUL、指向根外的符号链接、超长请求行与头部、慢速发送方和其它方法均被拒绝。
 详见 [apps/cxserve/README.md](apps/cxserve/README.md)。
 验证：`cx apps/cxserve/tests/check-cxserve.cx --`（离线，回环）。
