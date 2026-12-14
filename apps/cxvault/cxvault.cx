@@ -1,0 +1,910 @@
+/* cxvault -- file encryption in the age v1 format (C2SP age specification), X25519 recipients only.
+ *
+ * Usage:
+ *   cxvault keygen [-o FILE]
+ *   cxvault [-e] -r RECIPIENT [-r ...] [-R FILE ...] [-a] [-o OUT] [IN]
+ *   cxvault -d -i IDENTITY [-i ...] [-o OUT] [IN]
+ *
+ * Format (age v1):
+ *   header   "age-encryption.org/v1" LF, one "-> X25519 <share>" stanza per recipient with a
+ *            base64 body (unpadded, 64-column lines), "--- <mac>" LF where mac is HMAC-SHA-256
+ *            under HKDF-SHA-256(file key, salt "", info "header") over the header up to "---".
+ *   stanza   wrap key = HKDF-SHA-256(X25519(e, R), salt share||R, info "age-encryption.org/v1/X25519"),
+ *            body = ChaCha20-Poly1305(wrap key, nonce 0, 16-byte file key).
+ *   payload  16-byte nonce, payload key = HKDF-SHA-256(file key, salt nonce, info "payload"), then
+ *            STREAM: 64 KiB plaintext chunks sealed with ChaCha20-Poly1305 under the nonce
+ *            11-byte big-endian counter || final flag.
+ *   armor    "-----BEGIN AGE ENCRYPTED FILE-----", padded base64 in 64-column lines,
+ *            "-----END AGE ENCRYPTED FILE-----" (-a to write; detected when reading).
+ *
+ * Behavior:
+ *   - Memory is bounded (two 64 KiB chunks and a header of at most 1 MiB) whatever the file size;
+ *     "-" or no IN/OUT means stdin/stdout.
+ *   - With -o, output goes to a temporary sibling that is renamed over OUT only on success, and
+ *     removed on any failure or SIGINT/SIGTERM.  Output to stdout cannot be taken back: a
+ *     decryption that fails late has already written the chunks before the failing one.
+ *   - Refused: wrong identity, header MAC mismatch, malformed header or X25519 stanza, low-order
+ *     X25519 shares and recipients (all-zero shared secret), a tampered, reordered, truncated or
+ *     extended payload, an empty final chunk after other chunks, non-canonical base64.
+ *   - Unknown stanza types are skipped when well-formed.  MACs and tags compare in constant time.
+ *   - Binary output is not written to a terminal (use -a or -o).
+ * Exit: 0 success, 1 failure, 2 usage or refusal (bad arguments, keygen target exists,
+ *       no secure random source on this platform). */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.sig
+#pragma cx use sys.time
+#pragma cx use sys.syscall
+#pragma cx use crypto.b64
+#pragma cx use crypto.bech32
+#pragma cx use crypto.ct
+#pragma cx use crypto.sha256
+#pragma cx use crypto.hkdf
+#pragma cx use crypto.x25519
+#pragma cx use crypto.chacha20poly1305
+
+#define CXV_VERSION "cxvault 0.1.0"
+#define AGE_VERSION_LINE "age-encryption.org/v1"
+#define AGE_X25519_INFO "age-encryption.org/v1/X25519"
+#define ARMOR_BEGIN "-----BEGIN AGE ENCRYPTED FILE-----"
+#define ARMOR_END "-----END AGE ENCRYPTED FILE-----"
+
+enum {
+    CHUNK = 65536,                 /* STREAM plaintext chunk */
+    TAG = 16,
+    CHUNK_CT = CHUNK + TAG,
+    FILE_KEY = 16,
+    HEADER_MAX = 1048576,          /* header bytes; more is refused */
+    KEYFILE_MAX = 1048576,         /* identity / recipients file bytes */
+    KEYS_MAX = 4096,               /* recipients or identities in one run */
+    RAW_BUF = 65536,
+    OUT_BUF = 65536,
+    EXIT_FAIL = 1,
+    EXIT_USAGE = 2
+};
+
+/* ---- small helpers ---- */
+
+static int eqs(const char *a, const char *b) { return tx_eqz(a, b); }
+static long slen(const char *s) { return tx_len(s, 1L << 30); }
+
+static char g_tmp[4200];        /* temporary output sibling, "" when none */
+static int g_tmp_fd = -1;
+
+static void tmp_discard(void) {
+    if (g_tmp_fd >= 0) { sy_close(g_tmp_fd); g_tmp_fd = -1; }
+    if (g_tmp[0]) { sy_unlink(g_tmp); g_tmp[0] = 0; }
+}
+
+static void on_signal(int sig) {
+    if (g_tmp[0]) sy_unlink(g_tmp);
+    sy_exit(128 + sig);
+}
+
+static int fail(const char *msg) {
+    sy_eprintf("cxvault: %s\n", msg);
+    return EXIT_FAIL;
+}
+
+/* Secure random bytes; -ENOSYS where the platform has none. */
+static int rnd(void *p, long n) { return sy_random(p, n); }
+
+/* Unpadded canonical base64 (age header). Length written, or <0. */
+static int b64np_encode(const void *in, long n, char *out, long cap) {
+    int r = cs_b64_encode(in, n, out, cap);
+    if (r < 0) return r;
+    while (r > 0 && out[r - 1] == '=') out[--r] = 0;
+    return r;
+}
+
+static int b64np_decode(const char *in, long n, void *out, long cap) {
+    char tmp[4];
+    long full = n / 4 * 4, i;
+    int r, w;
+    for (i = 0; i < n; i++) if (in[i] == '=') return -EINVAL;
+    if (n % 4 == 1) return -EINVAL;
+    r = full > 0 ? cs_b64_decode(in, full, out, cap) : 0;
+    if (r < 0) return r;
+    if (n == full) return r;
+    for (i = 0; i < 4; i++) tmp[i] = i < n - full ? in[full + i] : '=';
+    w = cs_b64_decode(tmp, 4, (unsigned char *)out + r, cap - r);
+    return w < 0 ? w : r + w;
+}
+
+static long hkdf32(const void *salt, long sl, const void *ikm, long il, const char *info, unsigned char out[32]) {
+    return cs_hkdf_sha256(salt, sl, ikm, il, info, slen(info), out, 32);
+}
+
+/* ---- keys ---- */
+
+static int parse_recipient(const char *s, unsigned char pk[32]) {
+    char hrp[64];
+    long n = slen(s);
+    if (n < 5 || !(tx_same(s, 4, "age1", 4) || tx_same(s, 4, "AGE1", 4))) return -EINVAL;
+    if (cs_bech32_decode(s, n, 0, hrp, sizeof hrp, pk, 32) != 32 || !eqs(hrp, "age")) return -EINVAL;
+    return 0;
+}
+
+static int parse_identity(const char *s, long n, unsigned char sk[32]) {
+    char hrp[64];
+    if (n < 17 || !tx_same(s, 16, "AGE-SECRET-KEY-1", 16)) return -EINVAL;
+    if (cs_bech32_decode(s, n, 0, hrp, sizeof hrp, sk, 32) != 32 || !eqs(hrp, "age-secret-key-")) return -EINVAL;
+    return 0;
+}
+
+static int recipient_text(const unsigned char pk[32], char *out, long cap) {
+    return cs_bech32_encode("age", pk, 32, out, cap);
+}
+
+static int identity_text(const unsigned char sk[32], char *out, long cap) {
+    int n = cs_bech32_encode("age-secret-key-", sk, 32, out, cap), i;
+    for (i = 0; i < n; i++) if (out[i] >= 'a' && out[i] <= 'z') out[i] = (char)(out[i] - 32);
+    return n;
+}
+
+typedef struct { unsigned char k[32]; } key32;
+
+/* Lines of a key file: empty lines and '#' comments skipped, every other line one key.
+   KIND 'r' recipients, 'i' identities.  Count added to *N, or -1 with a message. */
+static int load_keyfile(const char *path, int kind, key32 *keys, int *n) {
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    long i = 0, line = 0;
+    int rc = sy_read_file(path, &buf, &len, KEYFILE_MAX);
+    if (rc != 0) {
+        sy_eprintf("cxvault: cannot read %s file %s (err=%d)\n", kind == 'r' ? "recipients" : "identity", path, rc);
+        return -1;
+    }
+    while (i < len) {
+        long s = i, e;
+        while (i < len && buf[i] != '\n') i++;
+        e = i;
+        if (i < len) i++;
+        line++;
+        if (e > s && buf[e - 1] == '\r') e--;
+        if (e == s || buf[s] == '#') continue;
+        if (*n >= KEYS_MAX) { sy_eprintf("cxvault: more than %d keys\n", KEYS_MAX); mm_free(buf); return -1; }
+        {
+            char tmp[512];
+            int ok;
+            if (e - s >= (long)sizeof tmp) ok = -1;
+            else {
+                mm_copy(tmp, sizeof tmp, buf + s, e - s);
+                tmp[e - s] = 0;
+                ok = kind == 'r' ? parse_recipient(tmp, keys[*n].k) : parse_identity(tmp, e - s, keys[*n].k);
+                cs_ct_wipe(tmp, sizeof tmp);
+            }
+            if (ok != 0) {
+                sy_eprintf("cxvault: %s line %ld is not a valid %s\n", path, line,
+                           kind == 'r' ? "X25519 recipient (age1...)" : "X25519 identity (AGE-SECRET-KEY-1...)");
+                cs_ct_wipe(buf, len);
+                mm_free(buf);
+                return -1;
+            }
+        }
+        (*n)++;
+    }
+    cs_ct_wipe(buf, len);
+    mm_free(buf);
+    return 0;
+}
+
+/* ---- output sink (optional armor) ---- */
+
+typedef struct {
+    int fd;
+    int armor;
+    unsigned char buf[OUT_BUF];
+    long len;
+    unsigned char grp[48];
+    int glen;
+    long total;  /* bytes handed in */
+} sink_t;
+
+static int sink_flush(sink_t *s) {
+    if (s->len > 0 && sy_write_all(s->fd, s->buf, s->len) != 0) return -EIO;
+    s->len = 0;
+    return 0;
+}
+
+static int sink_raw(sink_t *s, const void *p, long n) {
+    const unsigned char *b = (const unsigned char *)p;
+    while (n > 0) {
+        long room = OUT_BUF - s->len, take = n < room ? n : room;
+        mm_copy(s->buf + s->len, OUT_BUF - s->len, b, take);
+        s->len += take;
+        b += take;
+        n -= take;
+        if (s->len == OUT_BUF && sink_flush(s) != 0) return -EIO;
+    }
+    return 0;
+}
+
+static int sink_armor_line(sink_t *s, const unsigned char *g, long n) {
+    char line[72];
+    int w = cs_b64_encode(g, n, line, sizeof line);
+    if (w < 0) return w;
+    line[w++] = '\n';
+    return sink_raw(s, line, w);
+}
+
+static int sink_write(sink_t *s, const void *p, long n) {
+    const unsigned char *b = (const unsigned char *)p;
+    s->total += n;
+    if (!s->armor) return sink_raw(s, p, n);
+    while (n > 0) {
+        long take = 48 - s->glen < n ? 48 - s->glen : n;
+        mm_copy(s->grp + s->glen, 48 - s->glen, b, take);
+        s->glen += (int)take;
+        b += take;
+        n -= take;
+        if (s->glen == 48) {
+            if (sink_armor_line(s, s->grp, 48) != 0) return -EIO;
+            s->glen = 0;
+        }
+    }
+    return 0;
+}
+
+static int sink_begin(sink_t *s) {
+    if (!s->armor) return 0;
+    return sink_raw(s, ARMOR_BEGIN "\n", slen(ARMOR_BEGIN) + 1);
+}
+
+static int sink_end(sink_t *s) {
+    if (s->armor) {
+        if (s->glen > 0 && sink_armor_line(s, s->grp, s->glen) != 0) return -EIO;
+        s->glen = 0;
+        if (sink_raw(s, ARMOR_END "\n", slen(ARMOR_END) + 1) != 0) return -EIO;
+    }
+    return sink_flush(s);
+}
+
+/* ---- input source (armor detected) ---- */
+
+typedef struct {
+    int fd;
+    unsigned char raw[RAW_BUF];
+    long rpos, rlen;
+    int reof;
+    int armor;
+    int armor_done;      /* END line seen */
+    int last_line;       /* a short or padded data line was seen: END must follow */
+    unsigned char dec[64];
+    long dpos, dlen;
+    int err;
+} src_t;
+
+static int raw_fill(src_t *s) {
+    long r;
+    if (s->reof) return 0;
+    if (s->rpos > 0 && s->rpos < s->rlen) {
+        mm_move(s->raw, RAW_BUF, s->raw + s->rpos, s->rlen - s->rpos);
+        s->rlen -= s->rpos;
+        s->rpos = 0;
+    } else if (s->rpos >= s->rlen) {
+        s->rpos = s->rlen = 0;
+    }
+    if (s->rlen >= RAW_BUF) return 1;
+    r = sy_read(s->fd, s->raw + s->rlen, RAW_BUF - s->rlen);
+    if (r < 0) return (int)r;
+    if (r == 0) { s->reof = 1; return 0; }
+    s->rlen += r;
+    return 1;
+}
+
+/* Next raw byte, -1 at EOF, < -1 on a read error. */
+static int raw_getc(src_t *s) {
+    if (s->rpos >= s->rlen) {
+        int r = raw_fill(s);
+        if (r < 0) return -2;
+        if (s->rpos >= s->rlen) return -1;
+    }
+    return s->raw[s->rpos++];
+}
+
+static int is_ws(int c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+/* Read one armor line (without LF, optional CR stripped) into LINE. Length, -1 at EOF, -2 on error. */
+static long armor_line(src_t *s, char *line, long cap) {
+    long n = 0;
+    int c;
+    for (;;) {
+        c = raw_getc(s);
+        if (c == -2) return -2;
+        if (c == -1) return n > 0 ? -2 : -1;  /* an armor line must end with LF */
+        if (c == '\n') break;
+        if (n >= cap) return -2;
+        line[n++] = (char)c;
+    }
+    if (n > 0 && line[n - 1] == '\r') n--;
+    return n;
+}
+
+static int armor_next(src_t *s) {
+    char line[80];
+    long n, i;
+    int r;
+    if (s->armor_done) return 0;
+    n = armor_line(s, line, sizeof line);
+    if (n < 0) return -EBADMSG;
+    if (n == (long)slen(ARMOR_END) && tx_same(line, n, ARMOR_END, n)) {
+        /* only whitespace may follow the armor */
+        for (;;) {
+            int c = raw_getc(s);
+            if (c == -1) break;
+            if (c == -2 || !is_ws(c)) return -EBADMSG;
+        }
+        s->armor_done = 1;
+        return 0;
+    }
+    if (s->last_line || n == 0 || n > 64 || n % 4 != 0) return -EBADMSG;
+    for (i = 0; i < n; i++) if (line[i] == '=') { s->last_line = 1; break; }
+    if (n < 64) s->last_line = 1;
+    r = cs_b64_decode(line, n, s->dec, sizeof s->dec);
+    if (r <= 0) return -EBADMSG;
+    s->dpos = 0;
+    s->dlen = r;
+    return r;
+}
+
+static int src_open(src_t *s, int fd) {
+    long i;
+    long bl = slen(ARMOR_BEGIN);
+    s->fd = fd;
+    s->rpos = s->rlen = 0;
+    s->reof = 0;
+    s->armor = s->armor_done = s->last_line = 0;
+    s->dpos = s->dlen = 0;
+    s->err = 0;
+    while (!s->reof && s->rlen < 4096) { if (raw_fill(s) < 0) return -EIO; }
+    for (i = 0; i < s->rlen && is_ws(s->raw[i]); i++) {}
+    if (s->rlen - i >= bl && tx_same((const char *)s->raw + i, bl, ARMOR_BEGIN, bl)) {
+        char line[80];
+        long n;
+        s->rpos = i;
+        n = armor_line(s, line, sizeof line);
+        if (n != bl) return -EBADMSG;  /* nothing may follow the BEGIN marker on its line */
+        s->armor = 1;
+    }
+    return 0;
+}
+
+/* Up to N payload bytes; 0 at the end; < 0 on an error. */
+static long src_read(src_t *s, void *dst, long n) {
+    unsigned char *d = (unsigned char *)dst;
+    long got = 0;
+    if (!s->armor) {
+        while (got < n) {
+            long avail = s->rlen - s->rpos;
+            if (avail <= 0) {
+                int r = raw_fill(s);
+                if (r < 0) return -EIO;
+                if (s->rlen - s->rpos <= 0) break;
+                continue;
+            }
+            if (avail > n - got) avail = n - got;
+            mm_copy(d + got, n - got, s->raw + s->rpos, avail);
+            s->rpos += avail;
+            got += avail;
+        }
+        return got;
+    }
+    while (got < n) {
+        long avail = s->dlen - s->dpos;
+        if (avail <= 0) {
+            int r = armor_next(s);
+            if (r < 0) { s->err = 1; return r; }
+            if (r == 0) break;
+            continue;
+        }
+        if (avail > n - got) avail = n - got;
+        mm_copy(d + got, n - got, s->dec + s->dpos, avail);
+        s->dpos += avail;
+        got += avail;
+    }
+    return got;
+}
+
+/* For armored input, a stream that stopped without the END line is truncated. */
+static int src_finish(src_t *s) {
+    unsigned char extra;
+    long r = src_read(s, &extra, 1);
+    if (r != 0) return -EBADMSG;
+    if (s->armor && !s->armor_done) return -EBADMSG;
+    return 0;
+}
+
+/* ---- STREAM ---- */
+
+static void stream_nonce(unsigned char nonce[12], unsigned long counter, int last) {
+    int i;
+    for (i = 0; i < 3; i++) nonce[i] = 0;
+    for (i = 0; i < 8; i++) nonce[3 + i] = (unsigned char)(counter >> (8 * (7 - i)));
+    nonce[11] = (unsigned char)(last ? 1 : 0);
+}
+
+static unsigned char g_pt[CHUNK + 1];
+static unsigned char g_ct[CHUNK_CT + 1];
+
+/* Read up to N bytes from fd (until N or EOF). Count, or < 0. */
+static long fd_read_full(int fd, unsigned char *b, long n) {
+    long got = 0;
+    while (got < n) {
+        long r = sy_read(fd, b + got, n - got);
+        if (r < 0) return r;
+        if (r == 0) break;
+        got += r;
+    }
+    return got;
+}
+
+static int stream_seal(int in_fd, sink_t *out, const unsigned char key[32]) {
+    unsigned long counter = 0;
+    long have = fd_read_full(in_fd, g_pt, CHUNK);
+    if (have < 0) return fail("read error");
+    for (;;) {
+        unsigned char nonce[12], peek = 0;
+        long more = 0;
+        int last;
+        if (have == CHUNK) {
+            more = fd_read_full(in_fd, &peek, 1);
+            if (more < 0) return fail("read error");
+        }
+        last = more == 0;
+        stream_nonce(nonce, counter, last);
+        if (cs_chacha20poly1305_seal(key, nonce, 0, 0, g_pt, have, g_ct, g_ct + have) != 0) return fail("seal failed");
+        if (sink_write(out, g_ct, have + TAG) != 0) return fail("write error");
+        if (last) return 0;
+        counter++;
+        g_pt[0] = peek;
+        have = fd_read_full(in_fd, g_pt + 1, CHUNK - 1);
+        if (have < 0) return fail("read error");
+        have += 1;
+    }
+}
+
+static int stream_open(src_t *in, sink_t *out, const unsigned char key[32]) {
+    unsigned long counter = 0;
+    long have = src_read(in, g_ct, CHUNK_CT);
+    if (have < 0) return fail("malformed armor");
+    if (have == 0) return fail("payload is missing");
+    for (;;) {
+        unsigned char nonce[12], peek = 0;
+        long more = 0, plen;
+        int last;
+        if (have == CHUNK_CT) {
+            more = src_read(in, &peek, 1);
+            if (more < 0) return fail("malformed armor");
+        }
+        last = more == 0;
+        if (have < TAG) return fail("payload chunk is truncated");
+        plen = have - TAG;
+        stream_nonce(nonce, counter, last);
+        if (cs_chacha20poly1305_open(key, nonce, 0, 0, g_ct, plen, g_pt, g_ct + plen) != 0)
+            return fail("payload authentication failed (tampered, truncated, reordered or extended)");
+        if (last && plen == 0 && counter > 0) return fail("final payload chunk is empty");
+        if (sink_write(out, g_pt, plen) != 0) return fail("write error");
+        if (last) {
+            if (src_finish(in) != 0) return fail("malformed armor after payload");
+            return 0;
+        }
+        counter++;
+        g_ct[0] = peek;
+        have = src_read(in, g_ct + 1, CHUNK_CT - 1);
+        if (have < 0) return fail("malformed armor");
+        have += 1;
+    }
+}
+
+/* ---- output target ---- */
+
+/* Open OUT ("-" or 0: stdout) through a temporary sibling. fd or -1 with a message. */
+static int out_open(const char *out) {
+    unsigned char r[8];
+    char hex[20], dir[4096];
+    long n, i;
+    if (!out || eqs(out, "-")) return 1;
+    n = slen(out);
+    for (i = n; i > 0 && out[i - 1] != '/'; i--) {}
+    if (i == 0) { dir[0] = '.'; dir[1] = 0; }
+    else {
+        if (i >= (long)sizeof dir) { fail("output path too long"); return -1; }
+        mm_copy(dir, sizeof dir, out, i - (i > 1 ? 1 : 0));
+        dir[i - (i > 1 ? 1 : 0)] = 0;
+    }
+    if (rnd(r, sizeof r) != 0) { fail("no secure random source for the temporary name"); return -1; }
+    cs_hex_encode(r, 8, hex, sizeof hex);
+    if (tx_fmt(g_tmp, sizeof g_tmp, "%s/.cxvault-%s.tmp", dir, hex) < 0) { g_tmp[0] = 0; fail("output path too long"); return -1; }
+    g_tmp_fd = sy_open_new(g_tmp, 0600);
+    if (g_tmp_fd < 0) {
+        sy_eprintf("cxvault: cannot create a temporary file next to %s (err=%d)\n", out, g_tmp_fd);
+        g_tmp[0] = 0;
+        g_tmp_fd = -1;
+        return -1;
+    }
+    return g_tmp_fd;
+}
+
+/* Close and rename the temporary over OUT. 0, or 1 with a message. */
+static int out_commit(const char *out) {
+    int rc;
+    if (!g_tmp[0]) return 0;
+    if (sy_close(g_tmp_fd) != 0) { g_tmp_fd = -1; tmp_discard(); return fail("cannot close output"); }
+    g_tmp_fd = -1;
+    rc = sy_rename(g_tmp, out);
+    if (rc != 0) {
+        sy_eprintf("cxvault: cannot rename output into place: %s (err=%d)\n", out, rc);
+        tmp_discard();
+        return EXIT_FAIL;
+    }
+    g_tmp[0] = 0;
+    return 0;
+}
+
+static int in_open(const char *in) {
+    int fd;
+    if (!in || eqs(in, "-")) return 0;
+    fd = sy_open_read(in);
+    if (fd < 0) sy_eprintf("cxvault: cannot open %s (err=%d)\n", in, fd);
+    return fd;
+}
+
+/* ---- encrypt ---- */
+
+static key32 g_keys[KEYS_MAX];
+static sink_t g_sink;
+static src_t g_src;
+
+static int do_encrypt(key32 *rcpts, int nr, int armor, const char *in, const char *out) {
+    unsigned char fk[FILE_KEY], hk[32], mac[32], nonce[16], pk_key[32];
+    mg_buf h;
+    char line[200];
+    int i, in_fd, out_fd, rc = EXIT_FAIL;
+
+    if (!armor && (!out || eqs(out, "-")) && sy_isatty(1) > 0) {
+        sy_eprintf("cxvault: refusing to write binary output to a terminal; use -a or -o\n");
+        return EXIT_USAGE;
+    }
+    if (rnd(fk, sizeof fk) != 0) { sy_eprintf("cxvault: no secure random source on this platform\n"); return EXIT_USAGE; }
+    mg_init(&h);
+    mg_append(&h, AGE_VERSION_LINE "\n", slen(AGE_VERSION_LINE) + 1);
+    for (i = 0; i < nr; i++) {
+        unsigned char e[32], E[32], shared[32], salt[64], wk[32], body[32];
+        int n;
+        if (rnd(e, 32) != 0 || cs_x25519_base(e, E) != 0) { mg_free(&h); return fail("ephemeral key generation failed"); }
+        if (cs_x25519(e, rcpts[i].k, shared) != 0) {
+            cs_ct_wipe(e, 32);
+            mg_free(&h);
+            return fail("recipient is a low-order point (all-zero shared secret); refused");
+        }
+        mm_copy(salt, 64, E, 32);
+        mm_copy(salt + 32, 32, rcpts[i].k, 32);
+        hkdf32(salt, 64, shared, 32, AGE_X25519_INFO, wk);
+        {
+            unsigned char zero[12];
+            mm_fill(zero, 12, 0, 12);
+            cs_chacha20poly1305_seal(wk, zero, 0, 0, fk, FILE_KEY, body, body + FILE_KEY);
+        }
+        mg_append(&h, "-> X25519 ", 10);
+        n = b64np_encode(E, 32, line, sizeof line);
+        mg_append(&h, line, n);
+        mg_push(&h, '\n');
+        n = b64np_encode(body, 32, line, sizeof line);
+        mg_append(&h, line, n);
+        mg_push(&h, '\n');
+        cs_ct_wipe(e, 32);
+        cs_ct_wipe(shared, 32);
+        cs_ct_wipe(wk, 32);
+    }
+    mg_append(&h, "---", 3);
+    hkdf32(0, 0, fk, FILE_KEY, "header", hk);
+    cs_hmac_sha256(hk, 32, h.data, h.len, mac);
+    mg_push(&h, ' ');
+    {
+        int n = b64np_encode(mac, 32, line, sizeof line);
+        mg_append(&h, line, n);
+        mg_push(&h, '\n');
+    }
+    if (rnd(nonce, sizeof nonce) != 0) { mg_free(&h); return fail("no secure random source"); }
+    hkdf32(nonce, 16, fk, FILE_KEY, "payload", pk_key);
+
+    in_fd = in_open(in);
+    if (in_fd < 0) { mg_free(&h); return EXIT_FAIL; }
+    out_fd = out_open(out);
+    if (out_fd < 0) { if (in_fd > 0) sy_close(in_fd); mg_free(&h); return EXIT_FAIL; }
+    g_sink.fd = out_fd;
+    g_sink.armor = armor;
+    g_sink.len = 0;
+    g_sink.glen = 0;
+    g_sink.total = 0;
+    if (sink_begin(&g_sink) != 0 || sink_write(&g_sink, h.data, h.len) != 0 || sink_write(&g_sink, nonce, 16) != 0) {
+        fail("write error");
+    } else if (stream_seal(in_fd, &g_sink, pk_key) == 0) {
+        if (sink_end(&g_sink) != 0) fail("write error");
+        else rc = 0;
+    }
+    if (in_fd > 0) sy_close(in_fd);
+    mg_free(&h);
+    cs_ct_wipe(fk, sizeof fk);
+    cs_ct_wipe(hk, sizeof hk);
+    cs_ct_wipe(pk_key, sizeof pk_key);
+    if (rc != 0) { tmp_discard(); return rc; }
+    return out_commit(out);
+}
+
+/* ---- decrypt ---- */
+
+static unsigned char g_hdr[HEADER_MAX];
+static long g_hlen;
+
+/* Header line into g_hdr (LF included); the line start in *START and length without LF.
+   -1 on EOF or overflow. */
+static long hdr_line(src_t *s, long *start) {
+    *start = g_hlen;
+    for (;;) {
+        unsigned char c;
+        long r = src_read(s, &c, 1);
+        if (r <= 0) return -1;
+        if (g_hlen >= HEADER_MAX) return -1;
+        g_hdr[g_hlen++] = c;
+        if (c == '\n') return g_hlen - 1 - *start;
+    }
+}
+
+static int is_b64(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
+}
+
+typedef struct {
+    int nargs;
+    long arg_off[3];   /* first three arguments (type, share, ...) */
+    long arg_len[3];
+    unsigned char body[64];
+    long body_len;     /* -1: longer than 64 bytes (not an X25519 body) */
+} stanza_t;
+
+static int do_decrypt(key32 *ids, int ni, const char *in, const char *out) {
+    unsigned char fk[FILE_KEY], hk[32], mac[32], want[32], nonce[16], pk_key[32];
+    int in_fd, out_fd, found = 0, rc = EXIT_FAIL, nstanza = 0;
+    long start, n, mac_input = 0;
+
+    in_fd = in_open(in);
+    if (in_fd < 0) return EXIT_FAIL;
+    if (src_open(&g_src, in_fd) != 0) { if (in_fd > 0) sy_close(in_fd); return fail("malformed armor"); }
+    g_hlen = 0;
+    n = hdr_line(&g_src, &start);
+    if (n < 0 || !tx_same((const char *)g_hdr + start, n, AGE_VERSION_LINE, slen(AGE_VERSION_LINE))) {
+        if (in_fd > 0) sy_close(in_fd);
+        return fail(g_src.err ? "malformed armor" : "not an age v1 file (bad version line)");
+    }
+    n = hdr_line(&g_src, &start);
+    for (;;) {
+        const char *l = (const char *)g_hdr + start;
+        if (n < 0) { rc = fail(g_src.err ? "malformed armor" : "malformed header (truncated or over 1 MiB)"); goto done; }
+        if (n >= 4 && tx_same(l, 4, "--- ", 4)) {
+            mac_input = start + 3;
+            if (b64np_decode(l + 4, n - 4, mac, 32) != 32 || n - 4 != 43) { rc = fail("malformed header MAC line"); goto done; }
+            break;
+        }
+        if (n < 3 || !tx_same(l, 3, "-> ", 3)) { rc = fail("malformed header line"); goto done; }
+        {
+            stanza_t st;
+            long i = 3, a;
+            unsigned char bodybuf[96];
+            long bl = 0;
+            int over = 0;
+            st.nargs = 0;
+            while (i <= n) {
+                long s0 = i;
+                while (i < n && l[i] != ' ') {
+                    unsigned char c = (unsigned char)l[i];
+                    if (c < 0x21 || c > 0x7e) { rc = fail("malformed stanza argument"); goto done; }
+                    i++;
+                }
+                if (i == s0) { rc = fail("malformed stanza (empty argument)"); goto done; }
+                if (st.nargs < 3) { st.arg_off[st.nargs] = start + s0; st.arg_len[st.nargs] = i - s0; }
+                st.nargs++;
+                i++;
+            }
+            /* body: 64-column lines, the last one shorter (possibly empty) */
+            st.body_len = 0;
+            for (;;) {
+                long bs, k;
+                long m = hdr_line(&g_src, &bs);
+                if (m < 0) { rc = fail(g_src.err ? "malformed armor" : "malformed header (truncated stanza body)"); goto done; }
+                if (m > 64) { rc = fail("malformed stanza body line"); goto done; }
+                for (k = 0; k < m; k++) if (!is_b64(g_hdr[bs + k])) { rc = fail("malformed stanza body"); goto done; }
+                if (!over && bl + m <= (long)sizeof bodybuf) { mm_copy(bodybuf + bl, sizeof bodybuf - bl, g_hdr + bs, m); bl += m; }
+                else over = 1;
+                if (m < 64) break;
+            }
+            if (over) st.body_len = -1;
+            else {
+                int d = b64np_decode((const char *)bodybuf, bl, st.body, sizeof st.body);
+                if (d < 0) { rc = fail("malformed stanza body (non-canonical base64)"); goto done; }
+                st.body_len = d;
+            }
+            nstanza++;
+            a = st.arg_len[0];
+            if (a == 6 && tx_same((const char *)g_hdr + st.arg_off[0], 6, "X25519", 6)) {
+                unsigned char share[32];
+                if (st.nargs != 2 || b64np_decode((const char *)g_hdr + st.arg_off[1], st.arg_len[1], share, 32) != 32 ||
+                    st.arg_len[1] != 43 || st.body_len != 32) {
+                    rc = fail("malformed X25519 stanza");
+                    goto done;
+                }
+                if (!found) {
+                    int k;
+                    for (k = 0; k < ni && !found; k++) {
+                        unsigned char shared[32], pub[32], salt[64], wk[32], zero[12];
+                        if (cs_x25519(ids[k].k, share, shared) != 0) {
+                            rc = fail("X25519 share is a low-order point (all-zero shared secret)");
+                            goto done;
+                        }
+                        cs_x25519_base(ids[k].k, pub);
+                        mm_copy(salt, 64, share, 32);
+                        mm_copy(salt + 32, 32, pub, 32);
+                        hkdf32(salt, 64, shared, 32, AGE_X25519_INFO, wk);
+                        mm_fill(zero, 12, 0, 12);
+                        if (cs_chacha20poly1305_open(wk, zero, 0, 0, st.body, FILE_KEY, fk, st.body + FILE_KEY) == 0) found = 1;
+                        cs_ct_wipe(shared, 32);
+                        cs_ct_wipe(wk, 32);
+                    }
+                }
+            }
+            /* any other well-formed stanza type is skipped */
+        }
+        n = hdr_line(&g_src, &start);
+    }
+    if (nstanza == 0) { rc = fail("malformed header (no recipient stanza)"); goto done; }
+    if (!found) { rc = fail("no identity matched any of the recipients"); goto done; }
+    hkdf32(0, 0, fk, FILE_KEY, "header", hk);
+    cs_hmac_sha256(hk, 32, g_hdr, mac_input, want);
+    if (!cs_ct_eq(want, mac, 32)) { rc = fail("header MAC mismatch (header tampered or wrong file key)"); goto done; }
+    if (src_read(&g_src, nonce, 16) != 16) { rc = fail("payload nonce is missing"); goto done; }
+    hkdf32(nonce, 16, fk, FILE_KEY, "payload", pk_key);
+    out_fd = out_open(out);
+    if (out_fd < 0) goto done;
+    g_sink.fd = out_fd;
+    g_sink.armor = 0;
+    g_sink.len = 0;
+    g_sink.glen = 0;
+    g_sink.total = 0;
+    if (stream_open(&g_src, &g_sink, pk_key) == 0) {
+        if (sink_end(&g_sink) != 0) fail("write error");
+        else rc = 0;
+    } else {
+        sink_flush(&g_sink);
+    }
+done:
+    if (in_fd > 0) sy_close(in_fd);
+    cs_ct_wipe(fk, sizeof fk);
+    cs_ct_wipe(hk, sizeof hk);
+    cs_ct_wipe(pk_key, sizeof pk_key);
+    if (rc != 0) { tmp_discard(); return rc; }
+    return out_commit(out);
+}
+
+/* ---- keygen ---- */
+
+static int do_keygen(const char *out) {
+    unsigned char sk[32], pk[32];
+    char idt[128], rct[128], when[40], text[512];
+    int n, fd, w;
+    if (rnd(sk, 32) != 0) { sy_eprintf("cxvault: no secure random source on this platform\n"); return EXIT_USAGE; }
+    if (cs_x25519_base(sk, pk) != 0) return fail("key generation failed");
+    identity_text(sk, idt, sizeof idt);
+    recipient_text(pk, rct, sizeof rct);
+    if (sy_utc_fmt(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", sy_wall_s()) <= 0) tx_fmt(when, sizeof when, "unknown");
+    n = tx_fmt(text, sizeof text, "# created: %s\n# public key: %s\n%s\n", when, rct, idt);
+    if (!out || eqs(out, "-")) {
+        w = sy_write_all(1, text, n);
+    } else {
+        fd = sy_open_new(out, 0600);
+        if (fd < 0) {
+            sy_eprintf("cxvault: refusing to overwrite or cannot create %s (err=%d)\n", out, fd);
+            cs_ct_wipe(sk, 32); cs_ct_wipe(idt, sizeof idt); cs_ct_wipe(text, sizeof text);
+            return EXIT_USAGE;
+        }
+        sy_chmod(out, 0600);
+        w = sy_write_all(fd, text, n);
+        if (sy_close(fd) != 0) w = -EIO;
+        if (w == 0) sy_eprintf("Public key: %s\n", rct);
+    }
+    cs_ct_wipe(sk, 32);
+    cs_ct_wipe(idt, sizeof idt);
+    cs_ct_wipe(text, sizeof text);
+    return w == 0 ? 0 : fail("write error");
+}
+
+/* ---- command line ---- */
+
+static void usage(int fd) {
+    static const char text[] =
+        CXV_VERSION " - age v1 file encryption (X25519 recipients)\n"
+        "\n"
+        "Usage:\n"
+        "  cxvault keygen [-o FILE]\n"
+        "  cxvault [-e] -r RECIPIENT [-r ...] [-R FILE ...] [-a] [-o OUT] [IN]\n"
+        "  cxvault -d -i IDENTITY [-i ...] [-o OUT] [IN]\n"
+        "\n"
+        "  -r age1...      encrypt to this recipient (repeatable)\n"
+        "  -R FILE         encrypt to the recipients listed in FILE (one per line, # comments)\n"
+        "  -a, --armor     write PEM-style armored output\n"
+        "  -i FILE         identity file (AGE-SECRET-KEY-1..., # comments) (repeatable)\n"
+        "  -o OUT          output file (written to a temporary sibling, renamed on success)\n"
+        "  IN              input file; '-' or none reads stdin\n"
+        "  -V, --version   print version\n"
+        "  -h, --help      print this help\n";
+    sy_write_all(fd, text, (long)sizeof text - 1);
+}
+
+int main(int argc, char **argv) {
+    const char *out = 0, *in = 0;
+    int i, decrypt = 0, encrypt = 0, armor = 0, nk = 0, rc;
+    const char *idfiles[64];
+    int nid = 0;
+
+    if (argc >= 2 && eqs(argv[1], "keygen")) {
+        for (i = 2; i < argc; i++) {
+            if (eqs(argv[i], "-o") && i + 1 < argc) out = argv[++i];
+            else { sy_eprintf("cxvault: keygen: unexpected argument %s\n", argv[i]); return EXIT_USAGE; }
+        }
+        return do_keygen(out);
+    }
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (eqs(a, "-h") || eqs(a, "--help")) { usage(1); return 0; }
+        if (eqs(a, "-V") || eqs(a, "--version")) { sy_write_all(1, CXV_VERSION "\n", slen(CXV_VERSION) + 1); return 0; }
+        if (eqs(a, "-d") || eqs(a, "--decrypt")) { decrypt = 1; continue; }
+        if (eqs(a, "-e") || eqs(a, "--encrypt")) { encrypt = 1; continue; }
+        if (eqs(a, "-a") || eqs(a, "--armor")) { armor = 1; continue; }
+        if (eqs(a, "-r") || eqs(a, "-R") || eqs(a, "-i") || eqs(a, "-o")) {
+            const char *v;
+            if (i + 1 >= argc) { sy_eprintf("cxvault: %s requires a value\n", a); return EXIT_USAGE; }
+            v = argv[++i];
+            if (eqs(a, "-o")) { out = v; continue; }
+            if (eqs(a, "-i")) {
+                if (nid >= 64) { sy_eprintf("cxvault: too many -i\n"); return EXIT_USAGE; }
+                idfiles[nid++] = v;
+                continue;
+            }
+            if (eqs(a, "-r")) {
+                if (nk >= KEYS_MAX) { sy_eprintf("cxvault: more than %d recipients\n", KEYS_MAX); return EXIT_USAGE; }
+                if (parse_recipient(v, g_keys[nk].k) != 0) {
+                    sy_eprintf("cxvault: invalid recipient %s (only X25519 age1... recipients are supported)\n", v);
+                    return EXIT_USAGE;
+                }
+                nk++;
+                continue;
+            }
+            if (load_keyfile(v, 'r', g_keys, &nk) != 0) return EXIT_USAGE;
+            continue;
+        }
+        if (a[0] == '-' && a[1]) { sy_eprintf("cxvault: unknown option %s\n", a); usage(2); return EXIT_USAGE; }
+        if (in) { sy_eprintf("cxvault: more than one input\n"); return EXIT_USAGE; }
+        in = a;
+    }
+    sy_sig_handle(SIGINT, on_signal);
+    sy_sig_handle(SIGTERM, on_signal);
+    sy_sig_ignore(SIGPIPE);
+    if (decrypt) {
+        if (encrypt || armor || nk > 0) { sy_eprintf("cxvault: -d does not take -e, -a, -r or -R\n"); return EXIT_USAGE; }
+        if (nid == 0) { sy_eprintf("cxvault: -d requires at least one -i IDENTITY\n"); return EXIT_USAGE; }
+        for (i = 0; i < nid; i++) if (load_keyfile(idfiles[i], 'i', g_keys, &nk) != 0) return EXIT_USAGE;
+        if (nk == 0) { sy_eprintf("cxvault: the identity files hold no identity\n"); return EXIT_USAGE; }
+        rc = do_decrypt(g_keys, nk, in, out);
+    } else {
+        if (nid > 0) { sy_eprintf("cxvault: -i is only for -d\n"); return EXIT_USAGE; }
+        if (nk == 0) { sy_eprintf("cxvault: encryption requires at least one -r or -R\n"); return EXIT_USAGE; }
+        rc = do_encrypt(g_keys, nk, armor, in, out);
+    }
+    cs_ct_wipe(g_keys, sizeof g_keys);
+    return rc;
+}

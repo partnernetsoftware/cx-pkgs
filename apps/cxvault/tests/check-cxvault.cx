@@ -1,0 +1,708 @@
+/* Offline suite for apps/cxvault (milestone 1).
+ *
+ *   cx apps/cxvault/tests/check-cxvault.cx --
+ *
+ * Builds apps/cxvault/cxvault.cx with $CX_DRIVER (default cx) and drives the binary.  A second,
+ * independent age v1 encoder and decoder written here on pkgs/crypto checks the format both
+ * ways (files cxvault writes decrypt here; files written here decrypt in cxvault) and builds
+ * the hostile inputs: header MAC and body tampering, low-order shares, unknown and malformed
+ * stanzas, CRLF headers, non-canonical base64, an empty final chunk, a second final chunk.
+ * Covered: keygen (format, 0600, no overwrite), round trips at 0, 1, 64 KiB +-1, 128 KiB and
+ * 1 MiB (+1) byte-exact, armor, several recipients, -R files, stdin/stdout, wrong identity,
+ * payload tampering in a middle and in the final chunk, truncation at a chunk boundary,
+ * reordered chunks, trailing bytes, low-order recipients, armor errors, CLI refusals, and that
+ * no output (or temporary sibling) is left behind on a failure.
+ * Prints "CHECK_CXVAULT failed=N passed=M"; exit 0 iff N == 0.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.io
+#pragma cx use crypto.b64
+#pragma cx use crypto.bech32
+#pragma cx use crypto.ct
+#pragma cx use crypto.sha256
+#pragma cx use crypto.hkdf
+#pragma cx use crypto.x25519
+#pragma cx use crypto.chacha20poly1305
+
+#define CHUNK 65536L
+#define CHUNK_CT (CHUNK + 16L)
+#define BIG (1048576L + 1L)
+
+static char g_dir[2048], g_exe[2200];
+static unsigned char g_data[BIG];
+static unsigned char g_back[BIG + 1];
+static char g_p1[2400], g_p2[2400], g_p3[2400], g_out[2400];
+
+/* ---- files ---- */
+
+static int path(char *dst, const char *leaf) { return cx_fmt(dst, 2400, "%s/%s", g_dir, leaf); }
+
+static int put(const char *p, const void *b, long n) {
+    sy_unlink(p);
+    return sy_write_file(p, b, n, 0600);
+}
+
+/* Whole file into DST (cap), length or -1. */
+static long get(const char *p, unsigned char *dst, long cap) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(p, &b, &n, cap) != 0) return -1;
+    mm_copy(dst, cap, b, n);
+    mm_free(b);
+    return (long)n;
+}
+
+static int same_file(const char *p, const void *want, long n) {
+    long got = get(p, g_back, sizeof g_back);
+    return got == n && (n == 0 || mm_same(g_back, want, n));
+}
+
+static int exists(const char *p) { return sy_exists(p) == 1; }
+
+/* No ".cxvault-*.tmp" sibling left in the scratch directory. */
+static int no_temp_left(void) {
+    sy_dir_t d;
+    int clean = 1;
+    if (sy_dir_open(&d, g_dir) != 0) return 0;
+    while (sy_dir_next(&d) == 1) if (d.name_n >= 9 && tx_same(d.name, 9, ".cxvault-", 9)) clean = 0;
+    sy_dir_close(&d);
+    return clean;
+}
+
+/* ---- running cxvault ---- */
+
+static int run(char **argv) { return tk_run(argv, g_dir, 20000); }
+
+static int enc(const char *rcpt, int armor, const char *in, const char *out) {
+    char *a1[] = {g_exe, "-r", (char *)rcpt, "-o", (char *)out, (char *)in, 0};
+    char *a2[] = {g_exe, "-r", (char *)rcpt, "-a", "-o", (char *)out, (char *)in, 0};
+    return run(armor ? a2 : a1);
+}
+
+static int dec(const char *idfile, const char *in, const char *out) {
+    char *a[] = {g_exe, "-d", "-i", (char *)idfile, "-o", (char *)out, (char *)in, 0};
+    return run(a);
+}
+
+/* ---- keys ---- */
+
+typedef struct { unsigned char sk[32], pk[32]; char id[128], rc[128]; } kp_t;
+
+static void kp_make(kp_t *k, int seed) {
+    int i;
+    for (i = 0; i < 32; i++) k->sk[i] = (unsigned char)(seed * 31 + i * 7 + 1);
+    cs_x25519_base(k->sk, k->pk);
+    cs_bech32_encode("age-secret-key-", k->sk, 32, k->id, sizeof k->id);
+    for (i = 0; k->id[i]; i++) if (k->id[i] >= 'a' && k->id[i] <= 'z') k->id[i] = (char)(k->id[i] - 32);
+    cs_bech32_encode("age", k->pk, 32, k->rc, sizeof k->rc);
+}
+
+static int write_identity(const char *p, const kp_t *k) {
+    char t[300];
+    int n = tx_fmt(t, sizeof t, "# test identity\n# public key: %s\n%s\n", k->rc, k->id);
+    return put(p, t, n);
+}
+
+/* ---- independent age v1 implementation (spec-level, for format checks and crafted inputs) ---- */
+
+static int b64np(const void *in, long n, char *out, long cap) {
+    int r = cs_b64_encode(in, n, out, cap);
+    while (r > 0 && out[r - 1] == '=') out[--r] = 0;
+    return r;
+}
+
+static void hkdf32(const void *salt, long sl, const void *ikm, long il, const char *info, unsigned char out[32]) {
+    cs_hkdf_sha256(salt, sl, ikm, il, info, tx_len(info, 100), out, 32);
+}
+
+static void stream_nonce(unsigned char n[12], long counter, int last) {
+    int i;
+    for (i = 0; i < 12; i++) n[i] = 0;
+    for (i = 0; i < 8; i++) n[3 + i] = (unsigned char)((unsigned long)counter >> (8 * (7 - i)));
+    n[11] = (unsigned char)last;
+}
+
+enum {
+    T_PLAIN = 0,
+    T_ZERO_SHARE = 1,      /* X25519 share of 32 zero bytes (low order) */
+    T_CRLF = 2,            /* CRLF after the version line */
+    T_EMPTY_LAST = 4,      /* a full non-final chunk followed by an empty final chunk */
+    T_TWO_FINALS = 8,      /* every chunk flagged final */
+    T_THREE_ARGS = 16      /* "-> X25519 share extra" */
+};
+
+/* Build an age v1 file for PK over DATA[0..N) into OUT. EXTRA (may be 0) is inserted verbatim
+   as stanzas before the X25519 one. */
+static void t_encrypt(mg_buf *out, const unsigned char pk[32], const unsigned char *data, long n,
+                      const char *extra, int flags) {
+    unsigned char fk[16], e[32], E[32], shared[32], salt[64], wk[32], body[32], zero[12], hk[32], mac[32];
+    unsigned char nonce[16], pkey[32], ct[CHUNK_CT];
+    char t[128];
+    long off = 0, counter = 0;
+    int i, w;
+    for (i = 0; i < 16; i++) { fk[i] = (unsigned char)(0xa0 + i); nonce[i] = (unsigned char)(0x50 + i); }
+    for (i = 0; i < 32; i++) e[i] = (unsigned char)(0x11 * (i % 15) + 3);
+    if (flags & T_ZERO_SHARE) {
+        for (i = 0; i < 32; i++) E[i] = 0;
+        for (i = 0; i < 32; i++) shared[i] = 0;
+    } else {
+        cs_x25519_base(e, E);
+        cs_x25519(e, pk, shared);
+    }
+    mm_copy(salt, 64, E, 32);
+    mm_copy(salt + 32, 32, pk, 32);
+    hkdf32(salt, 64, shared, 32, "age-encryption.org/v1/X25519", wk);
+    for (i = 0; i < 12; i++) zero[i] = 0;
+    cs_chacha20poly1305_seal(wk, zero, 0, 0, fk, 16, body, body + 16);
+    mg_clear(out);
+    mg_append(out, (flags & T_CRLF) ? "age-encryption.org/v1\r\n" : "age-encryption.org/v1\n",
+              (flags & T_CRLF) ? 23 : 22);
+    if (extra) mg_append(out, extra, tx_len(extra, 1 << 20));
+    mg_append(out, "-> X25519 ", 10);
+    w = b64np(E, 32, t, sizeof t);
+    mg_append(out, t, w);
+    if (flags & T_THREE_ARGS) mg_append(out, " extra", 6);
+    mg_push(out, '\n');
+    w = b64np(body, 32, t, sizeof t);
+    mg_append(out, t, w);
+    mg_push(out, '\n');
+    mg_append(out, "---", 3);
+    hkdf32(0, 0, fk, 16, "header", hk);
+    cs_hmac_sha256(hk, 32, out->data, out->len, mac);
+    mg_push(out, ' ');
+    w = b64np(mac, 32, t, sizeof t);
+    mg_append(out, t, w);
+    mg_push(out, '\n');
+    mg_append(out, nonce, 16);
+    hkdf32(nonce, 16, fk, 16, "payload", pkey);
+    for (;;) {
+        long take = n - off > CHUNK ? CHUNK : n - off;
+        int last = off + take >= n;
+        unsigned char sn[12];
+        if ((flags & T_EMPTY_LAST) && last && take == CHUNK) last = 0;
+        stream_nonce(sn, counter, (flags & T_TWO_FINALS) ? 1 : last);
+        cs_chacha20poly1305_seal(pkey, sn, 0, 0, data + off, take, ct, ct + take);
+        mg_append(out, ct, take + 16);
+        off += take;
+        counter++;
+        if (last) break;
+        if ((flags & T_EMPTY_LAST) && off >= n) {
+            stream_nonce(sn, counter, 1);
+            cs_chacha20poly1305_seal(pkey, sn, 0, 0, data, 0, ct, ct);
+            mg_append(out, ct, 16);
+            break;
+        }
+    }
+}
+
+/* Decrypt an age v1 file F[0..N) with SK, independently of cxvault. Plaintext length or <0. */
+static long t_decrypt(const unsigned char sk[32], const unsigned char *f, long n, unsigned char *out, long cap,
+                      int *nstanza, long *hdr_len) {
+    unsigned char fk[16], pub[32], hk[32], mac[32], want[32], pkey[32];
+    long i = 0, mac_in = -1, w = 0, counter = 0;
+    int found = 0;
+    *nstanza = 0;
+    cs_x25519_base(sk, pub);
+    if (n < 22 || !mm_same(f, "age-encryption.org/v1\n", 22)) return -1;
+    i = 22;
+    while (i < n) {
+        long e = i;
+        while (e < n && f[e] != '\n') e++;
+        if (e >= n) return -2;
+        if (e - i >= 4 && mm_same(f + i, "--- ", 4)) {
+            unsigned char tmp[48];
+            char pad[48];
+            mac_in = i + 3;
+            if (e - i - 4 != 43) return -3;
+            mm_copy(pad, sizeof pad, f + i + 4, 43);
+            pad[43] = '=';
+            if (cs_b64_decode(pad, 44, tmp, sizeof tmp) != 32) return -3;
+            mm_copy(mac, 32, tmp, 32);
+            i = e + 1;
+            break;
+        }
+        if (e - i == 53 && mm_same(f + i, "-> X25519 ", 10)) {
+            unsigned char share[48], body[48], shared[32], salt[64], wk[32], zero[12];
+            char pad[48];
+            long be = e + 1;
+            mm_copy(pad, sizeof pad, f + i + 10, 43); pad[43] = '=';
+            if (cs_b64_decode(pad, 44, share, sizeof share) != 32) return -4;
+            while (be < n && f[be] != '\n') be++;
+            if (be - e - 1 != 43) return -4;
+            mm_copy(pad, sizeof pad, f + e + 1, 43); pad[43] = '=';
+            if (cs_b64_decode(pad, 44, body, sizeof body) != 32) return -4;
+            (*nstanza)++;
+            if (!found && cs_x25519(sk, share, shared) == 0) {
+                mm_copy(salt, 64, share, 32);
+                mm_copy(salt + 32, 32, pub, 32);
+                hkdf32(salt, 64, shared, 32, "age-encryption.org/v1/X25519", wk);
+                for (w = 0; w < 12; w++) zero[w] = 0;
+                if (cs_chacha20poly1305_open(wk, zero, 0, 0, body, 16, fk, body + 16) == 0) found = 1;
+                w = 0;
+            }
+            i = be + 1;
+            continue;
+        }
+        return -5;
+    }
+    if (!found || mac_in < 0) return -6;
+    *hdr_len = i;
+    hkdf32(0, 0, fk, 16, "header", hk);
+    cs_hmac_sha256(hk, 32, f, mac_in, want);
+    if (!cs_ct_eq(want, mac, 32)) return -7;
+    if (n - i < 16) return -8;
+    hkdf32(f + i, 16, fk, 16, "payload", pkey);
+    i += 16;
+    for (;;) {
+        long rest = n - i, clen = rest > CHUNK_CT ? CHUNK_CT : rest;
+        int last = rest <= CHUNK_CT;
+        unsigned char sn[12];
+        if (clen < 16 || w + clen - 16 > cap) return -9;
+        stream_nonce(sn, counter, last);
+        if (cs_chacha20poly1305_open(pkey, sn, 0, 0, f + i, clen - 16, out + w, f + i + clen - 16) != 0) return -10;
+        w += clen - 16;
+        i += clen;
+        counter++;
+        if (last) return w;
+    }
+}
+
+/* Byte offset where the payload nonce starts in a binary age file (after the MAC line). */
+static long payload_start(const unsigned char *f, long n) {
+    long i;
+    for (i = 0; i + 4 < n; i++) {
+        if (f[i] == '\n' && mm_same(f + i + 1, "--- ", 4)) {
+            long e = i + 1;
+            while (e < n && f[e] != '\n') e++;
+            return e + 1;
+        }
+    }
+    return -1;
+}
+
+static unsigned char g_file[BIG + 400000];
+static unsigned char g_file2[BIG + 400000];
+
+/* ---- cases ---- */
+
+static kp_t A, B, C;
+static char g_idA[2400], g_idB[2400], g_idAB[2400];
+
+static void case_keygen(void) {
+    char *a[] = {g_exe, "keygen", "-o", "gen.key", 0};
+    char *b[] = {g_exe, "keygen", 0};
+    char p[2400];
+    long n;
+    sy_stat_t st;
+    unsigned char sk[32], pk[32], back[32];
+    char hrp[64];
+    path(p, "gen.key");
+    tk_ok(run(a) == 0 && tk_has(tk_err(), "Public key: age1"), "keygen-o");
+    tk_ok(sy_stat(p, &st) == 0 && (st.mode & 0777) == 0600, "keygen-mode-0600");
+    n = get(p, g_back, sizeof g_back);
+    g_back[n > 0 ? n : 0] = 0;
+    {
+        const char *t = (const char *)g_back;
+        long pkl = tx_find(t, n, "# public key: ", 14), idl = tx_find(t, n, "AGE-SECRET-KEY-1", 16);
+        int ok = n > 0 && tx_same(t, 12, "# created: 2", 12) && pkl > 0 && idl > pkl;
+        if (ok) {
+            long ie = idl;
+            while (ie < n && g_back[ie] != '\n') ie++;
+            ok = cs_bech32_decode(t + idl, ie - idl, 0, hrp, sizeof hrp, sk, 32) == 32 && tx_eqz(hrp, "age-secret-key-");
+            if (ok) {
+                long pe = pkl + 14;
+                while (pe < n && g_back[pe] != '\n') pe++;
+                ok = cs_bech32_decode(t + pkl + 14, pe - pkl - 14, 0, hrp, sizeof hrp, back, 32) == 32 && tx_eqz(hrp, "age");
+                cs_x25519_base(sk, pk);
+                ok = ok && mm_same(pk, back, 32);
+            }
+        }
+        tk_ok(ok, "keygen-format-and-public-key-derivation");
+    }
+    {
+        long before = get(p, g_file, sizeof g_file);
+        tk_ok(run(a) == 2 && get(p, g_file2, sizeof g_file2) == before && mm_same(g_file, g_file2, before),
+              "keygen-refuses-overwrite");
+    }
+    tk_ok(run(b) == 0 && tk_has(tk_out(), "AGE-SECRET-KEY-1") && tk_has(tk_out(), "# public key: age1"), "keygen-stdout");
+    {
+        /* the generated key works end to end */
+        char *e2[] = {g_exe, "-R", "gen.key.pub", "-o", "gen.age", "gen.in", 0};
+        char line[200], *pkline;
+        long pl;
+        n = get(p, g_back, sizeof g_back);
+        g_back[n] = 0;
+        pkline = (char *)g_back + tx_find((const char *)g_back, n, "age1", 4);
+        for (pl = 0; pkline[pl] && pkline[pl] != '\n'; pl++) line[pl] = pkline[pl];
+        line[pl++] = '\n';
+        path(g_p2, "gen.key.pub");
+        put(g_p2, line, pl);
+        path(g_p1, "gen.in");
+        put(g_p1, "keygen roundtrip\n", 17);
+        path(g_out, "gen.out");
+        tk_ok(run(e2) == 0 && dec("gen.key", "gen.age", "gen.out") == 0 && same_file(g_out, "keygen roundtrip\n", 17),
+              "keygen-key-roundtrip-and-R-file");
+    }
+}
+
+static void case_roundtrips(void) {
+    static const long sizes[] = {0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK, 1048576, BIG, -1};
+    char name[80];
+    int i, armor;
+    for (armor = 0; armor <= 1; armor++) {
+        for (i = 0; sizes[i] >= 0; i++) {
+            long n = sizes[i];
+            if (armor && !(n == 0 || n == CHUNK || n == 1048576 || n == CHUNK + 1)) continue;
+            path(g_p1, "rt.in");
+            path(g_p2, "rt.age");
+            path(g_out, "rt.out");
+            put(g_p1, g_data, n);
+            sy_unlink(g_out);
+            cx_fmt(name, sizeof name, "%s-roundtrip-%ld", armor ? "armor" : "binary", n);
+            tk_ok(enc(A.rc, armor, "rt.in", "rt.age") == 0 && dec(g_idA, "rt.age", "rt.out") == 0 &&
+                  same_file(g_out, g_data, n), name);
+            if (!armor) {
+                /* the independent decoder reads cxvault's output; the size follows the format */
+                long fl = get(g_p2, g_file, sizeof g_file), hl = 0, chunks = n == 0 ? 1 : (n + CHUNK - 1) / CHUNK;
+                int ns = 0;
+                long pt = fl > 0 ? t_decrypt(A.sk, g_file, fl, g_back, sizeof g_back, &ns, &hl) : -1;
+                cx_fmt(name, sizeof name, "format-independent-decrypt-%ld", n);
+                tk_ok(pt == n && ns == 1 && mm_same(g_back, g_data, n) && fl == hl + 16 + n + 16 * chunks, name);
+            } else {
+                long fl = get(g_p2, g_file, sizeof g_file);
+                cx_fmt(name, sizeof name, "armor-shape-%ld", n);
+                tk_ok(fl > 70 && mm_same(g_file, "-----BEGIN AGE ENCRYPTED FILE-----\n", 35) &&
+                      mm_same(g_file + fl - 33, "-----END AGE ENCRYPTED FILE-----\n", 33) &&
+                      g_file[35 + 64] == '\n', name);
+            }
+        }
+    }
+}
+
+static void case_interop_in(void) {
+    static const long sizes[] = {0, 5, CHUNK, 70000, -1};
+    mg_buf f;
+    char name[80];
+    int i;
+    mg_init(&f);
+    for (i = 0; sizes[i] >= 0; i++) {
+        t_encrypt(&f, A.pk, g_data, sizes[i], 0, T_PLAIN);
+        path(g_p1, "in.age");
+        put(g_p1, f.data, f.len);
+        path(g_out, "in.out");
+        sy_unlink(g_out);
+        cx_fmt(name, sizeof name, "independent-encrypt-cxvault-decrypt-%ld", sizes[i]);
+        tk_ok(dec(g_idA, "in.age", "in.out") == 0 && same_file(g_out, g_data, sizes[i]), name);
+    }
+    mg_free(&f);
+}
+
+static void case_recipients(void) {
+    char *a[] = {g_exe, "-r", A.rc, "-r", B.rc, "-R", "rc.txt", "-o", "m.age", "m.in", 0};
+    char t[600];
+    int n = tx_fmt(t, sizeof t, "# recipients\n\n%s\n", C.rc);
+    long fl, hl;
+    int ns = 0;
+    char idc[2400];
+    path(g_p1, "rc.txt");
+    put(g_p1, t, n);
+    path(g_p1, "m.in");
+    put(g_p1, g_data, 1000);
+    path(idc, "idC.txt");
+    write_identity(idc, &C);
+    tk_ok(run(a) == 0, "multi-recipient-encrypt");
+    path(g_p2, "m.age");
+    fl = get(g_p2, g_file, sizeof g_file);
+    tk_ok(t_decrypt(B.sk, g_file, fl, g_back, sizeof g_back, &ns, &hl) == 1000 && ns == 3, "multi-recipient-three-stanzas");
+    path(g_out, "m.out");
+    sy_unlink(g_out);
+    tk_ok(dec(g_idA, "m.age", "m.out") == 0 && same_file(g_out, g_data, 1000), "multi-recipient-A");
+    sy_unlink(g_out);
+    tk_ok(dec(g_idB, "m.age", "m.out") == 0 && same_file(g_out, g_data, 1000), "multi-recipient-B");
+    sy_unlink(g_out);
+    tk_ok(dec("idC.txt", "m.age", "m.out") == 0 && same_file(g_out, g_data, 1000), "multi-recipient-from-R-file");
+    /* an identity file whose first identity does not match */
+    sy_unlink(g_out);
+    {
+        char *only_b[] = {g_exe, "-r", B.rc, "-o", "b.age", "m.in", 0};
+        tk_ok(run(only_b) == 0 && dec(g_idAB, "b.age", "m.out") == 0 && same_file(g_out, g_data, 1000),
+              "identity-file-second-identity-matches");
+    }
+}
+
+static void case_stdio(void) {
+    /* stdin -> stdout through the shell, binary and armored */
+    char cmd[3000];
+    char *sh[] = {"/bin/sh", "-c", cmd, 0};
+    path(g_p1, "s.in");
+    put(g_p1, g_data, 200000);
+    cx_fmt(cmd, sizeof cmd, "'%s' -r %s < s.in > s.age && '%s' -d -i '%s' < s.age > s.out", g_exe, A.rc, g_exe, g_idA);
+    path(g_out, "s.out");
+    tk_ok(run(sh) == 0 && same_file(g_out, g_data, 200000), "stdin-stdout-binary");
+    cx_fmt(cmd, sizeof cmd, "'%s' -r %s -a - < s.in | '%s' -d -i '%s' - > s.out2", g_exe, A.rc, g_exe, g_idA);
+    path(g_out, "s.out2");
+    tk_ok(run(sh) == 0 && same_file(g_out, g_data, 200000), "stdin-stdout-armor-pipe");
+}
+
+/* Decrypt IN (bytes) to OUT that already exists; expect failure, OUT unchanged, no temp left. */
+static int dec_refused(const unsigned char *b, long n, const char *needle) {
+    static const char keep[] = "previous content\n";
+    int rc;
+    path(g_p1, "bad.age");
+    put(g_p1, b, n);
+    path(g_out, "bad.out");
+    put(g_out, keep, sizeof keep - 1);
+    rc = dec(g_idA, "bad.age", "bad.out");
+    if (rc != 1) sy_eprintf("  rc=%d err=%s\n", rc, tk_err());
+    return rc == 1 && same_file(g_out, keep, sizeof keep - 1) && no_temp_left() &&
+           (!needle || tk_has(tk_err(), needle));
+}
+
+static void case_tamper(void) {
+    long fl, ps, i;
+    /* a 3-chunk file from cxvault: 2 full chunks and a partial one */
+    path(g_p1, "t.in");
+    put(g_p1, g_data, 2 * CHUNK + 1000);
+    tk_ok(enc(A.rc, 0, "t.in", "t.age") == 0, "tamper-source");
+    path(g_p2, "t.age");
+    fl = get(g_p2, g_file, sizeof g_file);
+    ps = payload_start(g_file, fl);
+    tk_ok(ps > 0 && fl == ps + 16 + 2 * CHUNK_CT + 1016, "tamper-layout");
+
+    {   /* wrong identity */
+        path(g_p1, "bad.age");
+        put(g_p1, g_file, fl);
+        path(g_out, "bad.out");
+        sy_unlink(g_out);
+        tk_ok(dec(g_idB, "bad.age", "bad.out") == 1 && !exists(g_out) && no_temp_left() &&
+              tk_has(tk_err(), "no identity matched"), "wrong-identity-refused-no-output");
+    }
+    mm_copy(g_file2, sizeof g_file2, g_file, fl);
+    g_file2[ps - 5] = g_file2[ps - 5] == 'A' ? 'B' : 'A';   /* inside the MAC */
+    tk_ok(dec_refused(g_file2, fl, "header MAC"), "header-mac-tamper-refused");
+    mm_copy(g_file2, sizeof g_file2, g_file, fl);
+    g_file2[25] = g_file2[25] == 'X' ? 'Y' : 'X';           /* "-> X25519" -> "-> Y25519": header changed */
+    tk_ok(dec_refused(g_file2, fl, 0), "header-stanza-type-tamper-refused");
+    mm_copy(g_file2, sizeof g_file2, g_file, fl);
+    g_file2[ps + 16 + CHUNK_CT + 100] ^= 0x01;              /* middle chunk */
+    tk_ok(dec_refused(g_file2, fl, "payload authentication"), "middle-chunk-tamper-refused");
+    mm_copy(g_file2, sizeof g_file2, g_file, fl);
+    g_file2[fl - 3] ^= 0x80;                                /* final chunk tag */
+    tk_ok(dec_refused(g_file2, fl, "payload authentication"), "final-chunk-tamper-refused");
+    tk_ok(dec_refused(g_file, ps + 16 + 2 * CHUNK_CT, "payload authentication"), "truncated-at-chunk-boundary-refused");
+    tk_ok(dec_refused(g_file, ps + 16 + CHUNK_CT, "payload authentication"), "truncated-after-first-chunk-refused");
+    tk_ok(dec_refused(g_file, fl - 1, "payload authentication"), "truncated-mid-chunk-refused");
+    tk_ok(dec_refused(g_file, ps + 10, "nonce"), "truncated-in-nonce-refused");
+    tk_ok(dec_refused(g_file, ps + 16, "missing"), "payload-missing-refused");
+    mm_copy(g_file2, sizeof g_file2, g_file, ps + 16);       /* swap chunks 0 and 1 */
+    mm_copy(g_file2 + ps + 16, CHUNK_CT, g_file + ps + 16 + CHUNK_CT, CHUNK_CT);
+    mm_copy(g_file2 + ps + 16 + CHUNK_CT, CHUNK_CT, g_file + ps + 16, CHUNK_CT);
+    mm_copy(g_file2 + ps + 16 + 2 * CHUNK_CT, sizeof g_file2 - ps - 16 - 2 * CHUNK_CT, g_file + ps + 16 + 2 * CHUNK_CT, 1016);
+    tk_ok(dec_refused(g_file2, fl, "payload authentication"), "reordered-chunks-refused");
+    mm_copy(g_file2, sizeof g_file2, g_file, fl);
+    g_file2[fl] = 'x';
+    tk_ok(dec_refused(g_file2, fl + 1, 0), "one-trailing-byte-refused");
+    for (i = 0; i < 100; i++) g_file2[fl + i] = (unsigned char)i;
+    tk_ok(dec_refused(g_file2, fl + 100, 0), "trailing-bytes-refused");
+    /* control: the untouched file still decrypts after all the refusals */
+    path(g_p1, "t.age");
+    path(g_out, "t.out");
+    sy_unlink(g_out);
+    tk_ok(dec(g_idA, "t.age", "t.out") == 0 && same_file(g_out, g_data, 2 * CHUNK + 1000), "tamper-control-decrypts");
+}
+
+static void case_crafted(void) {
+    mg_buf f;
+    mg_init(&f);
+    t_encrypt(&f, A.pk, g_data, 100, 0, T_ZERO_SHARE);
+    tk_ok(dec_refused(f.data, f.len, "low-order"), "low-order-share-refused");
+    t_encrypt(&f, A.pk, g_data, 100, "-> unknown-grease a.b c\nQUJD\n", T_PLAIN);
+    path(g_p1, "u.age");
+    put(g_p1, f.data, f.len);
+    path(g_out, "u.out");
+    sy_unlink(g_out);
+    tk_ok(dec(g_idA, "u.age", "u.out") == 0 && same_file(g_out, g_data, 100), "unknown-stanza-skipped");
+    t_encrypt(&f, A.pk, g_data, 100,
+              "-> grease-long\nQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\nQUJD\n", T_PLAIN);
+    path(g_p1, "u.age");
+    put(g_p1, f.data, f.len);
+    sy_unlink(g_out);
+    tk_ok(dec(g_idA, "u.age", "u.out") == 0 && same_file(g_out, g_data, 100), "unknown-stanza-two-body-lines-skipped");
+    t_encrypt(&f, A.pk, g_data, 100,
+              "-> grease\nQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQ\n", T_PLAIN);
+    tk_ok(dec_refused(f.data, f.len, "body line"), "stanza-body-line-65-refused");
+    t_encrypt(&f, A.pk, g_data, 100,
+              "-> grease\nQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD\n", T_PLAIN);
+    tk_ok(dec_refused(f.data, f.len, 0), "stanza-body-full-line-without-final-refused");
+    t_encrypt(&f, A.pk, g_data, 100, "->  grease\n\n", T_PLAIN);
+    tk_ok(dec_refused(f.data, f.len, "empty argument"), "stanza-empty-argument-refused");
+    t_encrypt(&f, A.pk, g_data, 100, "-> grease\nQUJ=\n", T_PLAIN);
+    tk_ok(dec_refused(f.data, f.len, "body"), "stanza-body-padding-refused");
+    t_encrypt(&f, A.pk, g_data, 100, "-> grease\nQUF\n", T_PLAIN);
+    tk_ok(dec_refused(f.data, f.len, "non-canonical"), "stanza-body-non-canonical-refused");
+    t_encrypt(&f, A.pk, g_data, 100, 0, T_THREE_ARGS);
+    tk_ok(dec_refused(f.data, f.len, "malformed X25519"), "x25519-three-args-refused");
+    t_encrypt(&f, A.pk, g_data, 100, 0, T_CRLF);
+    tk_ok(dec_refused(f.data, f.len, "version line"), "crlf-header-refused");
+    t_encrypt(&f, A.pk, g_data, CHUNK, 0, T_EMPTY_LAST);
+    tk_ok(dec_refused(f.data, f.len, "empty"), "empty-final-chunk-after-full-refused");
+    t_encrypt(&f, A.pk, g_data, 2 * CHUNK + 5, 0, T_TWO_FINALS);
+    tk_ok(dec_refused(f.data, f.len, "payload authentication"), "final-flag-on-non-final-chunk-refused");
+    {
+        /* an empty payload is a single empty final chunk, which is allowed */
+        t_encrypt(&f, A.pk, g_data, 0, 0, T_PLAIN);
+        path(g_p1, "e.age");
+        put(g_p1, f.data, f.len);
+        path(g_out, "e.out");
+        sy_unlink(g_out);
+        tk_ok(dec(g_idA, "e.age", "e.out") == 0 && same_file(g_out, "", 0), "empty-payload-single-final-chunk-ok");
+    }
+    {
+        /* version line other than v1 */
+        t_encrypt(&f, A.pk, g_data, 10, 0, T_PLAIN);
+        f.data[20] = '2';
+        tk_ok(dec_refused(f.data, f.len, "version"), "version-v2-refused");
+    }
+    mg_free(&f);
+}
+
+static void case_lowrecipient(void) {
+    unsigned char zero[32];
+    char rc[128];
+    int i;
+    for (i = 0; i < 32; i++) zero[i] = 0;
+    cs_bech32_encode("age", zero, 32, rc, sizeof rc);
+    path(g_p1, "lo.in");
+    put(g_p1, "x", 1);
+    path(g_out, "lo.age");
+    sy_unlink(g_out);
+    tk_ok(enc(rc, 0, "lo.in", "lo.age") == 1 && tk_has(tk_err(), "low-order") && !exists(g_out) && no_temp_left(),
+          "low-order-recipient-refused");
+}
+
+static void case_armor(void) {
+    long fl, i, nl;
+    path(g_p1, "a.in");
+    put(g_p1, g_data, 5000);
+    tk_ok(enc(A.rc, 1, "a.in", "a.asc") == 0, "armor-source");
+    path(g_p2, "a.asc");
+    fl = get(g_p2, g_file, sizeof g_file);
+    /* leading and trailing whitespace and CRLF line ends are accepted */
+    g_file2[0] = '\n'; g_file2[1] = ' '; g_file2[2] = '\t';
+    for (i = 0, nl = 3; i < fl; i++) {
+        if (g_file[i] == '\n') g_file2[nl++] = '\r';
+        g_file2[nl++] = g_file[i];
+    }
+    g_file2[nl++] = '\n'; g_file2[nl++] = ' ';
+    path(g_p1, "a2.asc");
+    put(g_p1, g_file2, nl);
+    path(g_out, "a2.out");
+    sy_unlink(g_out);
+    tk_ok(dec(g_idA, "a2.asc", "a2.out") == 0 && same_file(g_out, g_data, 5000), "armor-whitespace-crlf-accepted");
+    /* garbage after END */
+    mm_copy(g_file2, sizeof g_file2, g_file, fl);
+    mm_copy(g_file2 + fl, 8, "garbage\n", 8);
+    tk_ok(dec_refused(g_file2, fl + 8, "armor"), "armor-trailing-garbage-refused");
+    /* missing END line */
+    tk_ok(dec_refused(g_file, fl - 33, "armor"), "armor-missing-end-refused");
+    /* a short line in the middle: drop one character of the second data line */
+    {
+        long l2 = 35 + 65;  /* start of the second data line */
+        mm_copy(g_file2, sizeof g_file2, g_file, l2 + 10);
+        mm_copy(g_file2 + l2 + 10, sizeof g_file2 - l2 - 10, g_file + l2 + 11, fl - l2 - 11);
+        tk_ok(dec_refused(g_file2, fl - 1, "armor"), "armor-short-line-in-middle-refused");
+    }
+    /* a middle line that is short but still whole base64 groups (60 columns) */
+    {
+        long l2 = 35 + 65;
+        mm_copy(g_file2, sizeof g_file2, g_file, l2 + 8);
+        mm_copy(g_file2 + l2 + 8, sizeof g_file2 - l2 - 8, g_file + l2 + 12, fl - l2 - 12);
+        tk_ok(dec_refused(g_file2, fl - 4, "armor"), "armor-60-column-line-in-middle-refused");
+    }
+    /* a non-base64 character */
+    mm_copy(g_file2, sizeof g_file2, g_file, fl);
+    g_file2[40] = '*';
+    tk_ok(dec_refused(g_file2, fl, "armor"), "armor-bad-character-refused");
+    /* text after the BEGIN marker on its line */
+    mm_copy(g_file2, sizeof g_file2, "-----BEGIN AGE ENCRYPTED FILE----- x\n", 37);
+    mm_copy(g_file2 + 37, sizeof g_file2 - 37, g_file + 35, fl - 35);
+    tk_ok(dec_refused(g_file2, fl + 2, "armor"), "armor-begin-line-trailer-refused");
+}
+
+static void case_cli(void) {
+    char *a1[] = {g_exe, "x.in", 0};
+    char *a2[] = {g_exe, "-d", "x.age", 0};
+    char *a3[] = {g_exe, "-r", "age1notavalidrecipient", "x.in", 0};
+    char *a5[] = {g_exe, "-d", "-i", "badid.txt", "x.age", 0};
+    char *a6[] = {g_exe, "-V", 0};
+    char *a7[] = {g_exe, "-d", "-i", "nosuch.txt", "x.age", 0};
+    char *a8[] = {g_exe, "-r", A.rc, "-o", "nodir/x.age", "x.in", 0};
+    char mixed[128];
+    char *a4[] = {g_exe, "-r", mixed, "x.in", 0};
+    int i;
+    path(g_p1, "x.in");
+    put(g_p1, "x", 1);
+    tk_ok(run(a1) == 2 && tk_has(tk_err(), "requires at least one -r"), "cli-no-recipient-2");
+    tk_ok(run(a2) == 2 && tk_has(tk_err(), "requires at least one -i"), "cli-decrypt-no-identity-2");
+    tk_ok(run(a3) == 2 && tk_has(tk_err(), "invalid recipient"), "cli-bad-recipient-2");
+    tx_fmt(mixed, sizeof mixed, "%s", A.rc);
+    for (i = 5; mixed[i]; i++) if (mixed[i] >= 'a' && mixed[i] <= 'z') { mixed[i] = (char)(mixed[i] - 32); break; }
+    tk_ok(run(a4) == 2, "cli-mixed-case-recipient-2");
+    path(g_p1, "badid.txt");
+    put(g_p1, "# comment\nAGE-SECRET-KEY-1QQQQ\n", 31);
+    tk_ok(run(a5) == 2 && tk_has(tk_err(), "line 2"), "cli-bad-identity-file-2");
+    tk_ok(run(a6) == 0 && tk_has(tk_out(), "cxvault 0.1.0"), "cli-version");
+    tk_ok(run(a7) == 2, "cli-missing-identity-file-2");
+    tk_ok(run(a8) == 1 && no_temp_left(), "cli-output-dir-missing-1");
+}
+
+int main(void) {
+    const char *driver = sy_env("CX_DRIVER");
+    char extra[64];
+    int built;
+    long i;
+    unsigned long x = 0x2545f4914f6cdd1dUL;
+    tk_begin("cxvault.");
+    if (!tk_ok(tk_scratch("cxvault-check", g_dir, sizeof g_dir) == 0, "scratch") ||
+        cx_fmt(g_exe, sizeof g_exe, "%s/cxvault", g_dir)) return tk_end("CHECK_CXVAULT", 0) | 1;
+    {
+        char *build[] = {"/bin/sh", "-c", "\"$@\"", "check-cxvault",
+                         (char *)(driver && *driver ? driver : "cx"), "apps/cxvault/cxvault.cx", "-o", g_exe, 0};
+        built = tk_ok(tk_run(build, 0, 30000) == 0, "compile");
+        if (!built) { sy_eprintf("compile stderr: %s\n", tk_err()); return tk_end("CHECK_CXVAULT", 0) | 1; }
+    }
+    for (i = 0; i < BIG; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; g_data[i] = (unsigned char)(x >> 32); }
+    kp_make(&A, 1);
+    kp_make(&B, 2);
+    kp_make(&C, 3);
+    path(g_idA, "idA.txt");
+    path(g_idB, "idB.txt");
+    path(g_idAB, "idAB.txt");
+    write_identity(g_idA, &A);
+    write_identity(g_idB, &B);
+    {
+        char t[600];
+        int n = tx_fmt(t, sizeof t, "%s\n\n# second\n%s\n", A.id, B.id);
+        put(g_idAB, t, n);
+    }
+    case_keygen();
+    case_roundtrips();
+    case_interop_in();
+    case_recipients();
+    case_stdio();
+    case_tamper();
+    case_crafted();
+    case_lowrecipient();
+    case_armor();
+    case_cli();
+    cx_fmt(extra, sizeof extra, "passed=%d", tk_passed());
+    return tk_end("CHECK_CXVAULT", extra);
+}

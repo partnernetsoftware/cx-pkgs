@@ -9,7 +9,7 @@ English | [中文](README_zh.md)
 - **L0 core packages** (not in this repo): built into `unisacc.com` (`sys.*`, `text.*`, `mem.*`).
 - **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
   - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https` / `pageclass`
-  - `crypto.*`: `bn` / `ct` / `sha256` / `b64` / `der` / `aes` / `gcm` / `chacha20poly1305` / `hkdf` / `x25519` / `p256` / `rsa` / `x509` / `record` / `tls13` (migrated from `unisacc` `ext/crypto`; `tls13` and `x509` are the ones `http.tlsconn` and `http.x509chain` stand on)
+  - `crypto.*`: `bn` / `ct` / `sha256` / `b64` / `der` / `aes` / `gcm` / `chacha20poly1305` / `hkdf` / `x25519` / `p256` / `rsa` / `x509` / `record` / `tls13` (migrated from `unisacc` `ext/crypto`; `tls13` and `x509` are the ones `http.tlsconn` and `http.x509chain` stand on), plus `bech32` (BIP-173, used by `apps/cxvault`)
   - `net.*`: `ws` (RFC 6455 WebSocket)
   - `sec.*`: `redact` (redaction of logs, URLs and credentials)
   - `workspace.*`: `cxrootwalk` (finds the nearest `cxroot.tsv` upwards)
@@ -93,6 +93,17 @@ request. Files are opened component by component with `openat` and `O_NOFOLLOW`.
 Traversal, encoded `/`, NUL, out-of-root symlinks, oversized request lines and headers,
 slow senders and other methods are refused. See [apps/cxserve/README.md](apps/cxserve/README.md).
 Verification: `cx apps/cxserve/tests/check-cxserve.cx --` (offline, loopback).
+
+### cxvault app
+
+`apps/cxvault` encrypts files in the [age v1](https://age-encryption.org/v1) format with
+X25519 recipients: `cxvault keygen [-o FILE]`, `cxvault -r age1... [-R FILE] [-a] [-o OUT] [IN]`,
+`cxvault -d -i FILE [-o OUT] [IN]`. It streams 64 KiB chunks in bounded memory, reads and
+writes the PEM-style armor, writes `-o` output through a temporary sibling that is renamed
+only on success, and refuses header MAC mismatches, low-order shares and recipients,
+malformed stanzas, non-canonical base64 and tampered, reordered, truncated or extended
+payloads. See [apps/cxvault/README.md](apps/cxvault/README.md).
+Verification: `cx apps/cxvault/tests/check-cxvault.cx --` (offline).
 
 ## Mirror & Scope Rules
 

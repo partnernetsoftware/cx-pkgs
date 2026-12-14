@@ -80,6 +80,16 @@ URL 中的凭据、认证和代理。不加 `-L` 时照常输出重定向响应�
 详见 [apps/cxserve/README.md](apps/cxserve/README.md)。
 验证：`cx apps/cxserve/tests/check-cxserve.cx --`（离线，回环）。
 
+### cxvault 应用
+
+`apps/cxvault` 以 [age v1](https://age-encryption.org/v1) 格式加密文件，仅支持 X25519 接收方：
+`cxvault keygen [-o FILE]`、`cxvault -r age1... [-R FILE] [-a] [-o OUT] [IN]`、
+`cxvault -d -i FILE [-o OUT] [IN]`。按 64 KiB 分块流式处理，内存有界；支持读写 PEM 风格 armor；
+`-o` 输出先写入同目录临时文件，仅在成功后改名。头部 MAC 不符、低阶点公钥与共享值、畸形 stanza、
+非规范 base64，以及被篡改、重排、截断或追加的载荷均被拒绝。
+详见 [apps/cxvault/README.md](apps/cxvault/README.md)。
+验证：`cx apps/cxvault/tests/check-cxvault.cx --`（离线）。
+
 ## 镜像与范围规则
 
 - **`std/`** 是 `unisacc/cx/` 的逐字节上游镜像（`sys`、`mem`、`text`、`core`、`stream`）。
