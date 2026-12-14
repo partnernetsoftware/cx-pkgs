@@ -123,9 +123,10 @@ nanosecond timestamps, one `sh -c` per command line with `-`, `@` and `+` prefix
 removes a partly built target on signals. Unless the makefile starts with `.POSIX` it also
 accepts `:=`, `override`, `export`/`unexport`, `ifeq`/`ifneq`/`ifdef`/`ifndef`, `%` pattern
 and static pattern rules, the GNU text, file-name, conditional and control functions, `-C`
-and recursive `$(MAKE)`. Where GNU make's defaults differ from POSIX it keeps the POSIX
-behaviour (table in the app README). Archive members, SCCS, parallel builds and
-`define`/`call`/`eval` are not implemented yet. See [apps/cxbuild/README.md](apps/cxbuild/README.md).
+and recursive `$(MAKE)`, `define`/`endef`, `call`/`value`/`eval`, and parallel builds with
+`-j N` (output grouped per target, `.WAIT` and `.NOTPARALLEL`). Where GNU make's defaults
+differ from POSIX it keeps the POSIX behaviour (table in the app README). Archive members and
+SCCS are not implemented. See [apps/cxbuild/README.md](apps/cxbuild/README.md).
 Verification: `cx apps/cxbuild/tests/check-cxbuild.cx --` and
 `cx apps/cxbuild/tests/check-cxbuild-gnu.cx --` (offline).
 

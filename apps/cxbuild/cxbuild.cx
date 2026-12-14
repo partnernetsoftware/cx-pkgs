@@ -22,14 +22,16 @@
  *     "$(SHELL) -c" ("-ec" unless errors are ignored), prefixes '-' '@' '+', -n -s -i -k -S
  *     -q -t -r -p -e, cycle detection, removal of the target being built on SIGHUP, SIGINT,
  *     SIGQUIT or SIGTERM unless it is phony or precious or a directory.
- *   - -j is accepted and targets are still updated one at a time (allowed by the standard).
  * GNU make layer (from the GNU make manual), on unless .POSIX is seen: :=, override,
  *   export/unexport, ifeq/ifneq/ifdef/ifndef/else/endif, % pattern and static pattern rules,
- *   the text, file-name, conditional and control functions, sinclude, -C, -w, MAKELEVEL.
+ *   the text, file-name, conditional and control functions, call/value/eval, define/endef
+ *   (canned recipes give one shell line per line), sinclude, -C, -w, MAKELEVEL, and -j N:
+ *   up to N targets at once, output grouped per target in start order, .WAIT and
+ *   .NOTPARALLEL honoured (-j 1, .POSIX, -n, -q, -t keep the serial order).
  *   Where GNU defaults differ from POSIX (sh -e, directory lines, MAKEFLAGS format) the POSIX
  *   behaviour is kept.
  * Not implemented: archive members lib(member.o) (treated as plain names), XSI SCCS lookup,
- *   define/call/value/eval, parallel builds.
+ *   the job server.
  * Exit: 0 success, 1 -q found a target out of date, 2 any error. Windows is refused. */
 #pragma cx use mem.heap
 #pragma cx use mem.bytes
@@ -41,6 +43,7 @@
 #pragma cx use sys.env
 #pragma cx use sys.sig
 #pragma cx use sys.proc
+#pragma cx use sys.poll
 #pragma cx use sys.posix
 #pragma cx use sys.time
 #pragma cx use sys.sysinfo
@@ -192,6 +195,8 @@ static int g_errors;          /* failed targets (with -k) */
 static int g_q_outdated;      /* -q found something to do */
 static int g_abort;           /* an error without -k: stop */
 static int g_gnu = 1;         /* GNU extensions; off once .POSIX is seen */
+static int g_maxjobs = 1;     /* -j */
+static int g_notparallel_all; /* .NOTPARALLEL without prerequisites */
 static int g_export_all;      /* GNU "export" without names */
 static int g_makelevel;
 
@@ -210,6 +215,15 @@ typedef struct target {
     int failed;
     long time;            /* after processing: mtime ns, T_MISSING, or T_INF */
     char *stem;           /* static pattern rule stem ($*), or 0 */
+    /* resolved once, used by the serial and the parallel engine */
+    int resolved;
+    cmdlist *rcl;         /* commands to run (target, pattern, suffix or .DEFAULT rule) */
+    strv pre;             /* prerequisites in order, ".WAIT" markers kept */
+    char *ip, *rstem;
+    strv impl;
+    int via_default, via_pattern;
+    long mt0;             /* modification time when processing started */
+    int onstack, running, notparallel;
 } target;
 
 /* GNU pattern rule: "%.o: %.c". A rule without commands cancels an earlier one. */
@@ -886,8 +900,43 @@ static const char *const g_functions[] = {
     "subst", "patsubst", "strip", "findstring", "filter", "filter-out", "sort", "word", "words", "wordlist",
     "firstword", "lastword", "dir", "notdir", "suffix", "basename", "addsuffix", "addprefix", "join",
     "wildcard", "realpath", "abspath", "if", "or", "and", "foreach", "origin", "flavor", "shell",
-    "error", "warning", "info", 0
+    "error", "warning", "info", "call", "value", "eval", 0
 };
+
+/* A macro temporarily set for foreach or call and put back afterwards. */
+typedef struct { macro *m; macro saved; int existed; } tempvar;
+
+static void temp_set(tempvar *tv, const char *name, const char *val) {
+    macro *m = (macro *)hm_get(&g_macros, name);
+    tv->existed = m != 0 && !m->undef;
+    if (!m) {
+        macro_set(name, "", 1, SRC_FILE);
+        m = (macro *)hm_get(&g_macros, name);
+        m->undef = 1;
+    }
+    tv->m = m;
+    tv->saved = *m;
+    m->val = xstrdup(val);
+    m->imm = 1;
+    m->undef = 0;
+}
+
+static void temp_hide(tempvar *tv, const char *name) {
+    temp_set(tv, name, "");
+    tv->m->undef = 1;
+}
+
+static void temp_restore(tempvar *tv) {
+    macro *m = tv->m;
+    mm_free(m->val);
+    m->val = tv->saved.val;
+    m->imm = tv->saved.imm;
+    m->src = tv->saved.src;
+    m->undef = tv->existed ? 0 : 1;
+}
+
+static int g_call_nparams;   /* numbered parameters the innermost $(call) defined */
+static void eval_text(const char *text);
 
 /* $(name args): 1 when BODY is a GNU function call (and OUT has its value). */
 static int call_function(const char *body, long n, char open, mg_buf *out, const ictx *c, int depth) {
@@ -937,6 +986,83 @@ static int call_function(const char *body, long n, char open, mg_buf *out, const
         }
         if (v && (isor ? v[0] != 0 : (i == na || v[0]))) sb_addz(out, v);
         if (v) mm_free(v);
+        return 1;
+    }
+    if (eq(fname, "value")) {
+        arg_t whole;
+        char *raw, *nm;
+        macro *m;
+        whole.p = args;
+        whole.n = alen;
+        raw = arg_expand(&whole, c, depth);
+        nm = strip_ws(raw);
+        m = macro_get(nm);
+        if (m) sb_addz(out, m->val);
+        mm_free(raw);
+        mm_free(nm);
+        return 1;
+    }
+    if (eq(fname, "eval")) {
+        arg_t whole;
+        char *text;
+        whole.p = args;
+        whole.n = alen;
+        text = arg_expand(&whole, c, depth);
+        eval_text(text);
+        mm_free(text);
+        return 1;
+    }
+    if (eq(fname, "call")) {
+        arg_t *av;
+        char *raw, *nm, num[16];
+        tempvar *tv;
+        int np, k, outer = g_call_nparams, nhide;
+        av = (arg_t *)xalloc(256 * (long)sizeof(arg_t));
+        np = split_args(args, alen, open, 256, av);
+        raw = arg_expand(&av[0], c, depth);
+        nm = strip_ws(raw);
+        mm_free(raw);
+        for (k = 0; g_functions[k]; k++) if (eq(g_functions[k], nm)) break;
+        if (g_functions[k] && nm[0]) {
+            /* a built-in function: call it with the remaining (raw) arguments */
+            mg_buf b;
+            mg_init(&b);
+            sb_addz(&b, nm);
+            sb_addc(&b, ' ');
+            for (k = 1; k < np; k++) { if (k > 1) sb_addc(&b, ','); sb_add(&b, av[k].p, av[k].n); }
+            call_function(sb_z(&b), b.len, open, out, c, depth + 1);
+            mg_free(&b);
+            mm_free(nm);
+            mm_free(av);
+            return 1;
+        }
+        nhide = outer > np - 1 ? outer : np - 1;
+        tv = (tempvar *)xalloc((long)(nhide + 1) * (long)sizeof(tempvar));
+        {
+            /* parameters are expanded before any of them is set */
+            char **vals = (char **)xalloc((long)np * (long)sizeof(char *));
+            for (k = 1; k < np; k++) vals[k] = arg_expand(&av[k], c, depth);
+            temp_set(&tv[0], "0", nm);
+            for (k = 1; k <= nhide; k++) {
+                cx_fmt(num, sizeof num, "%d", k);
+                if (k < np) temp_set(&tv[k], num, vals[k]);
+                else temp_hide(&tv[k], num);
+            }
+            for (k = 1; k < np; k++) mm_free(vals[k]);
+            mm_free(vals);
+        }
+        g_call_nparams = np - 1;
+        {
+            /* not macro_value: a function may $(call) itself (the busy mark is for plain loops) */
+            macro *m = macro_get(nm);
+            if (m && m->imm) sb_addz(out, m->val);
+            else if (m) expand_into(m->val, zlen(m->val), out, c, 0, depth + 1);
+        }
+        g_call_nparams = outer;
+        for (k = nhide; k >= 0; k--) temp_restore(&tv[k]);
+        mm_free(tv);
+        mm_free(nm);
+        mm_free(av);
         return 1;
     }
     if (eq(fname, "foreach")) {
@@ -1504,13 +1630,21 @@ static void mark_export_list(const char *raw, int v) {
     mm_free(ex);
 }
 
+static void apply_assign(const char *rawname, const char *opstr, const char *val, const char *file, int line, int src, int exportit);
+
 static void assign(const char *text, long opstart, long oplen, const char *opstr, const char *file, int line, int src, int exportit) {
-    char *rawname = xstrndup(text, opstart), *name;
+    char *rawname = xstrndup(text, opstart);
     const char *val = text + opstart + oplen;
-    long nb = 0, ne, k;
     while (*val && is_blank((unsigned char)*val)) val++;
-    name = expand(rawname, 0);
+    apply_assign(rawname, opstr, val, file, line, src, exportit);
     mm_free(rawname);
+}
+
+/* NAME_RAW is expanded to the macro name; OPSTR is the operator; VAL the raw value. */
+static void apply_assign(const char *rawname, const char *opstr, const char *val, const char *file, int line, int src, int exportit) {
+    char *name;
+    long nb = 0, ne, k;
+    name = expand(rawname, 0);
     ne = zlen(name);
     while (nb < ne && is_blank((unsigned char)name[nb])) nb++;
     while (ne > nb && is_blank((unsigned char)name[ne - 1])) ne--;
@@ -1739,7 +1873,11 @@ static void rule_line(const char *text, long colon, const char *cmd, long cmdlen
             g_posix = 1;
             g_gnu = 0;
         }
-        /* .NOTPARALLEL, .WAIT, .SCCS_GET: nothing to do when updating one target at a time */
+        else if (eq(s, ".NOTPARALLEL")) {
+            if (!pr.n) g_notparallel_all = 1;
+            for (j = 0; j < pr.n; j++) tgt_get(pr.v[j])->notparallel = 1;
+        }
+        /* .WAIT, .SCCS_GET: nothing to record here */
     } else if (g_gnu && tg.n == 1 && eq(tg.v[0], ".EXPORT_ALL_VARIABLES")) {
         g_export_all = 1;
         g_rc.discard = 1;
@@ -2014,6 +2152,78 @@ static void process_line(const char *L, long n, const char *file, int line) {
     }
 }
 
+/* First word of the physical line TEXT[ls..le) when it does not start with a tab. */
+static int line_word_is(const char *text, long ls, long le, const char *kw) {
+    long b = ls;
+    if (ls < le && text[ls] == '\t') return 0;
+    while (b < le && text[b] == ' ') b++;
+    return word_at(text, b, le, kw) || (le - b >= (long)zlen(kw) && tx_same(text + b, zlen(kw), kw, zlen(kw)) &&
+                                         b + (long)zlen(kw) < le && text[b + zlen(kw)] == '#');
+}
+
+/* GNU "define NAME [op]" ... "endef" starting at logical line L; the body is read from TEXT
+   at *POS. 1 when L was a define line (body consumed; assigned when ACTIVE). */
+static int define_block(const char *L, long n, const char *text, long len, long *pos, int *lineno,
+                        const char *file, int line, int active) {
+    long b = skip_blanks(L, 0, n), e = n, h;
+    int src = SRC_FILE, exportit = 0, depth = 1, nlines = 0;
+    const char *op = "=";
+    char *head;
+    mg_buf body;
+    if (word_at(L, b, e, "override")) { src = SRC_OVERRIDE; b = skip_blanks(L, b + 8, e); }
+    if (word_at(L, b, e, "export")) { exportit = 1; b = skip_blanks(L, b + 6, e); }
+    if (!word_at(L, b, e, "define")) return 0;
+    b = skip_blanks(L, b + 6, e);
+    for (h = b; h < e && L[h] != '#'; h++) {}
+    while (h > b && is_blank((unsigned char)L[h - 1])) h--;
+    {
+        static const char *const ops[] = {":::=", "::=", ":=", "+=", "?=", "!=", "=", 0};
+        int k;
+        for (k = 0; ops[k]; k++) {
+            long ol = zlen(ops[k]);
+            if (h - b >= ol && tx_same(L + h - ol, ol, ops[k], ol)) { op = ops[k]; h -= ol; break; }
+        }
+        while (h > b && is_blank((unsigned char)L[h - 1])) h--;
+    }
+    if (h == b) fatal_at(file, line, "define without a macro name", 0);
+    head = xstrndup(L + b, h - b);
+    mg_init(&body);
+    for (;;) {
+        long ls = *pos, le = *pos;
+        if (ls >= len) fatal_at(file, line, "missing endef for this define", 0);
+        while (le < len && text[le] != '\n') le++;
+        *pos = le < len ? le + 1 : le;
+        (*lineno)++;
+        if (line_word_is(text, ls, le, "endef")) {
+            if (--depth == 0) break;
+        } else if (line_word_is(text, ls, le, "define") ||
+                   ((line_word_is(text, ls, le, "override") || line_word_is(text, ls, le, "export")) &&
+                    tx_find(text + ls, le - ls, "define", 6) >= 0)) {
+            depth++;
+        }
+        if (nlines++) sb_addc(&body, '\n');
+        sb_add(&body, text + ls, le - ls);
+    }
+    if (active) apply_assign(head, op, sb_z(&body), file, line, src, exportit);
+    mm_free(head);
+    mg_free(&body);
+    return 1;
+}
+
+static void parse_buffer(const char *text, long len, const char *file);
+
+/* $(eval TEXT): parse TEXT as makefile lines; the rule being read around it is kept. */
+static void eval_text(const char *text) {
+    rulectx keep = g_rc;
+    const char *kf = g_cur_file;
+    int kl = g_cur_line;
+    g_rc.targets.v = 0; g_rc.targets.n = g_rc.targets.cap = 0;
+    parse_buffer(text, zlen(text), kf && kf[0] ? kf : "(eval)");
+    g_rc = keep;
+    g_cur_file = kf;
+    g_cur_line = kl;
+}
+
 static void parse_buffer(const char *text, long len, const char *file) {
     long pos = 0;
     int lineno = 0, cond_base = g_ncond;
@@ -2060,6 +2270,10 @@ static void parse_buffer(const char *text, long len, const char *file) {
         if (g_gnu) {
             g_cur_file = file;
             g_cur_line = (int)start_line;
+            if (define_block((char *)L.data, L.len, text, len, &pos, &lineno, file, (int)start_line, cond_on())) {
+                rule_end();
+                continue;
+            }
             if (cond_line((char *)L.data, L.len, file, (int)start_line)) {
                 if (g_ncond < cond_base) fatal_at(file, (int)start_line, "endif closes a conditional opened in another file", 0);
                 continue;
@@ -2150,41 +2364,98 @@ static void say(const char *s) {
     out_str(1, "\n", 1);
 }
 
-static int run_commands(target *t, cmdlist *cl, const ictx *c) {
+/* One shell line of a command, after its prefixes and the multi-line split. */
+typedef struct { char *text; int ignore, silent, force; } piece_t;
+typedef struct { piece_t *v; int n, cap; } piecev;
+
+static void pv_push(piecev *pv, piece_t p) {
+    if (pv->n == pv->cap) {
+        int nc = pv->cap ? pv->cap * 2 : 4;
+        piece_t *nv = (piece_t *)xalloc((long)nc * (long)sizeof(piece_t));
+        if (pv->n) mm_copy(nv, (long)nc * (long)sizeof(piece_t), pv->v, (long)pv->n * (long)sizeof(piece_t));
+        if (pv->v) mm_free(pv->v);
+        pv->v = nv;
+        pv->cap = nc;
+    }
+    pv->v[pv->n++] = p;
+}
+
+static void pv_clear(piecev *pv) {
     int i;
-    for (i = 0; i < cl->n; i++) {
-        char *line, *p;
-        int minus = 0, at = 0, plus = 0, ignore, silent, force, used_make, rc;
-        g_used_make = 0;
-        g_cur_file = cl->v[i].file;
-        g_cur_line = cl->v[i].line;
-        line = expand(cl->v[i].text, c);
-        used_make = g_used_make;
-        p = line;
-        while (*p == '-' || *p == '@' || *p == '+' || is_blank((unsigned char)*p)) {
+    for (i = 0; i < pv->n; i++) mm_free(pv->v[i].text);
+    pv->n = 0;
+}
+
+/* Expand command CMD of T into shell lines.  Prefixes written before the expansion apply to
+   every line it yields; a newline not preceded by a backslash (a GNU define value) starts a
+   new shell line with its own prefixes. */
+static void command_pieces(target *t, const cmd_t *cmd, const ictx *c, piecev *pv) {
+    const char *r = cmd->text;
+    int ominus = 0, oat = 0, oplus = 0, used_make;
+    char *line;
+    long i, b = 0, n;
+    while (*r == '-' || *r == '@' || *r == '+' || is_blank((unsigned char)*r)) {
+        if (*r == '-') ominus = 1;
+        else if (*r == '@') oat = 1;
+        else if (*r == '+') oplus = 1;
+        r++;
+    }
+    g_used_make = 0;
+    g_cur_file = cmd->file;
+    g_cur_line = cmd->line;
+    line = expand(r, c);
+    used_make = g_used_make;
+    n = zlen(line);
+    for (i = 0; i <= n; i++) {
+        const char *p;
+        int minus = ominus, at = oat, plus = oplus;
+        piece_t pc;
+        if (i < n && !(line[i] == '\n' && !(i > 0 && line[i - 1] == '\\'))) continue;
+        p = line + b;
+        while (p < line + i && (*p == '-' || *p == '@' || *p == '+' || is_blank((unsigned char)*p))) {
             if (*p == '-') minus = 1;
             else if (*p == '@') at = 1;
             else if (*p == '+') plus = 1;
             p++;
         }
-        ignore = minus || opt_i || g_ignore_all || t->ignore;
-        silent = (at && !opt_n) || opt_s || g_silent_all || t->silent;
-        force = plus || (opt_n && used_make);
-        if (!force && (opt_q || opt_t)) { mm_free(line); continue; }
-        if (!force && opt_n) { if (*p) say(p); mm_free(line); continue; }
-        if (!*p) { mm_free(line); continue; }
-        if (!silent) say(p);
-        rc = shell_run(p, ignore);
-        mm_free(line);
-        if (rc != 0) {
-            if (ignore) {
-                sy_eprintf("%s: [%s] error %d (ignored)\n", g_prog, t->name, rc);
-                continue;
+        pc.text = xstrndup(p, line + i - p);
+        pc.ignore = minus || opt_i || g_ignore_all || t->ignore;
+        pc.silent = (at && !opt_n) || opt_s || g_silent_all || t->silent;
+        pc.force = plus || (opt_n && used_make);
+        pv_push(pv, pc);
+        b = i + 1;
+    }
+    mm_free(line);
+}
+
+static int run_commands(target *t, cmdlist *cl, const ictx *c) {
+    int i, j;
+    piecev pv;
+    pv.v = 0; pv.n = pv.cap = 0;
+    for (i = 0; i < cl->n; i++) {
+        pv_clear(&pv);
+        command_pieces(t, &cl->v[i], c, &pv);
+        for (j = 0; j < pv.n; j++) {
+            piece_t *p = &pv.v[j];
+            int rc;
+            if (!p->force && (opt_q || opt_t)) continue;
+            if (!p->force && opt_n) { if (*p->text) say(p->text); continue; }
+            if (!*p->text) continue;
+            if (!p->silent) say(p->text);
+            rc = shell_run(p->text, p->ignore);
+            if (rc != 0) {
+                if (p->ignore) {
+                    sy_eprintf("%s: [%s] error %d (ignored)\n", g_prog, t->name, rc);
+                    continue;
+                }
+                sy_eprintf("%s: *** [%s] error %d (%s:%d)\n", g_prog, t->name, rc, cl->v[i].file, cl->v[i].line);
+                pv_clear(&pv);
+                return -1;
             }
-            sy_eprintf("%s: *** [%s] error %d (%s:%d)\n", g_prog, t->name, rc, cl->v[i].file, cl->v[i].line);
-            return -1;
         }
     }
+    pv_clear(&pv);
+    if (pv.v) mm_free(pv.v);
     return 0;
 }
 
@@ -2300,13 +2571,80 @@ static cmdlist *find_pattern(const char *name, int depth, strv *pre_out, char **
     }
 }
 
+/* Rule, prerequisites and start time of T, once.  0 resolved (T->rcl may still be 0 for a
+   rule without commands), 1 done (exists, no rule), -1 failed. */
+static int resolve_target(target *t, const char *parent) {
+    int k;
+    if (t->resolved) return 0;
+    t->mt0 = stat_time(t->name);
+    t->rcl = t->cl;
+    t->impl.v = 0; t->impl.n = t->impl.cap = 0;
+    t->ip = 0;
+    t->rstem = 0;
+    if (!t->rcl && g_gnu && (t->rcl = find_pattern(t->name, 0, &t->impl, &t->rstem)) != 0) t->via_pattern = 1;
+    if (!t->rcl) t->rcl = find_inference(t->name, &t->ip, &t->rstem);
+    if (!t->rcl && !t->explicit_rule && !t->phony && t->mt0 == T_MISSING && g_default_cmds) {
+        t->rcl = g_default_cmds;
+        t->via_default = 1;
+    }
+    if (!t->rcl && !t->explicit_rule && !t->phony) {
+        if (t->mt0 != T_MISSING) { t->time = t->mt0; t->state = 2; return 1; }
+        if (parent) sy_eprintf("%s: don't know how to make '%s' (needed by '%s')\n", g_prog, t->name, parent);
+        else sy_eprintf("%s: don't know how to make '%s'\n", g_prog, t->name);
+        fail_target(t);
+        return -1;
+    }
+    t->pre.v = 0; t->pre.n = t->pre.cap = 0;
+    for (k = 0; k < t->impl.n; k++) sv_push(&t->pre, t->impl.v[k]);   /* pattern prerequisites come first */
+    for (k = 0; k < t->deps.n; k++) sv_push(&t->pre, t->deps.v[k]);
+    if (t->ip) sv_push(&t->pre, t->ip);
+    t->resolved = 1;
+    return 0;
+}
+
+/* Is T out of date against its (done) prerequisites?  Fills the internal macros of C
+   from the three buffers. */
+static int check_outdated(target *t, ictx *c, mg_buf *q, mg_buf *hat, mg_buf *plus) {
+    int k, outdated = t->phony || t->mt0 == T_MISSING;
+    strv pre;
+    pre.v = 0; pre.n = pre.cap = 0;
+    for (k = 0; k < t->pre.n; k++) if (!eq(t->pre.v[k], ".WAIT")) sv_push(&pre, t->pre.v[k]);
+    for (k = 0; k < pre.n; k++) {
+        target *p = tgt_get(pre.v[k]);
+        int j, dup = 0;
+        for (j = 0; j < k; j++) if (eq(pre.v[j], pre.v[k])) dup = 1;
+        list_add(plus, pre.v[k]);
+        if (!dup) list_add(hat, pre.v[k]);
+        if (p->time > t->mt0) { outdated = 1; if (!dup) list_add(q, pre.v[k]); }
+        else if (t->mt0 == T_MISSING && !dup) list_add(q, pre.v[k]);
+    }
+    c->at = t->name;
+    c->pct = "";
+    c->lt = t->via_default ? t->name : t->via_pattern ? (t->impl.n ? t->impl.v[0] : "") : (t->ip ? t->ip : (pre.n ? pre.v[0] : ""));
+    c->star = t->stem ? t->stem : t->rstem ? t->rstem : strip_known_suffix(t->name);
+    c->q = sb_z(q);
+    c->hat = sb_z(hat);
+    c->plus = sb_z(plus);
+    if (pre.v) mm_free(pre.v);
+    return outdated;
+}
+
+/* T's commands ran: touch (-t), note -q, take the new time. */
+static void finish_target(target *t) {
+    if (opt_t && !t->phony) touch_target(t);
+    if (opt_q) g_q_outdated = 1;
+    if (opt_n || opt_q) t->time = T_INF;
+    else {
+        long nt = stat_time(t->name);
+        t->time = nt == T_MISSING || t->phony ? T_INF : nt;
+    }
+    t->state = 2;
+}
+
+/* Serial engine (no -j, or .NOTPARALLEL, -n, -q, -t). */
 static int build(const char *name, const char *parent, int depth) {
     target *t = tgt_get(name);
-    cmdlist *cl;
-    char *ip = 0, *stem = 0;
-    int via_default = 0, k, bad = 0, outdated, via_pattern = 0;
-    long mt;
-    strv pre, impl;
+    int k, bad = 0, r;
     if (t->state == 2) return t->failed ? -1 : 0;
     if (t->state == 1) {
         sy_eprintf("%s: circular dependency: '%s' depends on itself%s%s%s\n", g_prog, name,
@@ -2317,23 +2655,13 @@ static int build(const char *name, const char *parent, int depth) {
     }
     if (depth > BUILD_DEPTH_MAX) fatal_at(0, 0, "prerequisite chain deeper than 5000 at", name);
     t->state = 1;
-    mt = stat_time(name);
-    cl = t->cl;
-    impl.v = 0; impl.n = impl.cap = 0;
-    if (!cl && g_gnu && (cl = find_pattern(name, 0, &impl, &stem)) != 0) via_pattern = 1;
-    if (!cl) cl = find_inference(name, &ip, &stem);
-    if (!cl && !t->explicit_rule && !t->phony && mt == T_MISSING && g_default_cmds) { cl = g_default_cmds; via_default = 1; }
-    if (!cl && !t->explicit_rule && !t->phony) {
-        if (mt != T_MISSING) { t->time = mt; t->state = 2; return 0; }
-        if (parent) sy_eprintf("%s: don't know how to make '%s' (needed by '%s')\n", g_prog, name, parent);
-        else sy_eprintf("%s: don't know how to make '%s'\n", g_prog, name);
-        return fail_target(t);
+    r = resolve_target(t, parent);
+    if (r == 1) return 0;
+    if (r < 0) return -1;
+    for (k = 0; k < t->pre.n && !g_abort; k++) {
+        if (eq(t->pre.v[k], ".WAIT")) continue;
+        if (build(t->pre.v[k], name, depth + 1) != 0) bad = 1;
     }
-    pre.v = 0; pre.n = pre.cap = 0;
-    for (k = 0; k < impl.n; k++) sv_push(&pre, impl.v[k]);   /* pattern prerequisites come first */
-    for (k = 0; k < t->deps.n; k++) if (!eq(t->deps.v[k], ".WAIT")) sv_push(&pre, t->deps.v[k]);
-    if (ip) sv_push(&pre, ip);
-    for (k = 0; k < pre.n && !g_abort; k++) if (build(pre.v[k], name, depth + 1) != 0) bad = 1;
     if (g_abort) { t->state = 2; t->failed = 1; return -1; }
     if (bad) {
         sy_eprintf("%s: target '%s' not remade because of errors\n", g_prog, name);
@@ -2341,72 +2669,293 @@ static int build(const char *name, const char *parent, int depth) {
         t->state = 2;
         return -1;
     }
-    outdated = t->phony || mt == T_MISSING;
     {
         mg_buf q, hat, plus;
         ictx c;
+        int outdated;
         mg_init(&q); mg_init(&hat); mg_init(&plus);
-        for (k = 0; k < pre.n; k++) {
-            target *p = tgt_get(pre.v[k]);
-            int j, dup = 0;
-            for (j = 0; j < k; j++) if (eq(pre.v[j], pre.v[k])) dup = 1;
-            list_add(&plus, pre.v[k]);
-            if (!dup) list_add(&hat, pre.v[k]);
-            if (p->time > mt) { outdated = 1; if (!dup) list_add(&q, pre.v[k]); }
-            else if (mt == T_MISSING && !dup) list_add(&q, pre.v[k]);
-        }
-        if (!outdated) {
-            t->time = mt;
+        outdated = check_outdated(t, &c, &q, &hat, &plus);
+        if (!outdated || !t->rcl) {
+            t->time = !outdated ? t->mt0 : t->mt0 == T_MISSING ? T_INF : t->mt0;
             t->state = 2;
             mg_free(&q); mg_free(&hat); mg_free(&plus);
             return 0;
         }
-        if (!cl) {
-            t->time = mt == T_MISSING ? T_INF : mt;
-            t->state = 2;
-            mg_free(&q); mg_free(&hat); mg_free(&plus);
-            return 0;
-        }
-        c.at = name;
-        c.pct = "";
-        c.lt = via_default ? name : via_pattern ? (impl.n ? impl.v[0] : "") : (ip ? ip : (pre.n ? pre.v[0] : ""));
-        c.star = t->stem ? t->stem : stem ? stem : strip_known_suffix(name);
-        c.q = sb_z(&q);
-        c.hat = sb_z(&hat);
-        c.plus = sb_z(&plus);
         g_cur = t;
-        g_cur_mt = mt;
-        k = run_commands(t, cl, &c);
+        g_cur_mt = t->mt0;
+        k = run_commands(t, t->rcl, &c);
         g_cur = 0;
         mg_free(&q); mg_free(&hat); mg_free(&plus);
         if (k != 0) return fail_target(t);
-        if (opt_t && !t->phony) touch_target(t);
-        if (opt_q) g_q_outdated = 1;
-        if (opt_n || opt_q) t->time = T_INF;
-        else {
-            long nt = stat_time(name);
-            t->time = nt == T_MISSING || t->phony ? T_INF : nt;
-        }
-        t->state = 2;
+        finish_target(t);
         return 0;
     }
 }
 
-/* ---------------------------------------------------------------- signals */
+/* ---------------------------------------------------------------- parallel engine (-j N) */
 
-static void on_signal(int sig) {
-    target *t = g_cur;
-    int removed = 0;
-    if (g_child > 0) sy_signal(g_child, sig);
-    if (t && !t->phony && !t->precious && !g_precious_all) {
-        sy_stat_t st;
-        if (sy_stat(t->name, &st) == 0 && st.kind != 'd' && (long)st.mtime_ns != g_cur_mt) {
-            if (sy_unlink(t->name) == 0) {
-                sy_eprintf("%s: removed target '%s' after signal %d\n", g_prog, t->name, sig);
-                removed = 1;
+enum { ADV_DONE = 0, ADV_PENDING = 1, ADV_FAIL = -1, JOBS_MAX = 256 };
+
+typedef struct {
+    target *t;
+    ictx c;
+    mg_buf q, hat, plus;     /* storage of the list macros in c */
+    int ci;                  /* next command of t->rcl */
+    piecev pv;
+    int pj;                  /* next piece */
+    int cur_ignore;
+    const char *cur_file;
+    int cur_line;
+    sy_child_t ch;
+    int live, ofd, efd;
+    mg_buf out, err;         /* the target's output, printed as one group */
+    int finished;
+} job;
+
+static job **g_jobs;
+static int g_njobs, g_capjobs, g_flushed, g_active;
+
+/* Print finished groups in the order their targets started. */
+static void job_flush(void) {
+    while (g_flushed < g_njobs && g_jobs[g_flushed]->finished) {
+        job *j = g_jobs[g_flushed++];
+        out_str(1, (char *)j->out.data, j->out.len);
+        out_str(2, (char *)j->err.data, j->err.len);
+        mg_free(&j->out);
+        mg_free(&j->err);
+    }
+}
+
+static void job_done(job *j, int failed) {
+    pv_clear(&j->pv);
+    if (failed) fail_target(j->t);
+    else finish_target(j->t);
+    j->t->running = 0;
+    j->finished = 1;
+    g_active--;
+    mg_free(&j->q); mg_free(&j->hat); mg_free(&j->plus);
+    job_flush();
+}
+
+static void job_msg(job *j, const char *fmt, const char *name, int a, const char *f, int b) {
+    char m[512];
+    cx_fmt(m, sizeof m, fmt, g_prog, name, a, f, b);
+    sb_addz(&j->err, m);
+}
+
+/* Start J's next shell line, or finish J when none is left. */
+static void job_step(job *j) {
+    for (;;) {
+        piece_t *p;
+        char *sh, *argv[4];
+        sy_spawn_t o;
+        int rc, k, slash = 0;
+        if (j->pj >= j->pv.n) {
+            pv_clear(&j->pv);
+            j->pj = 0;
+            if (g_abort || j->ci >= j->t->rcl->n) { job_done(j, 0); return; }
+            j->cur_file = j->t->rcl->v[j->ci].file;
+            j->cur_line = j->t->rcl->v[j->ci].line;
+            command_pieces(j->t, &j->t->rcl->v[j->ci++], &j->c, &j->pv);
+            continue;
+        }
+        p = &j->pv.v[j->pj++];
+        if (!*p->text) continue;
+        if (!p->silent) { sb_addz(&j->out, p->text); sb_addc(&j->out, '\n'); }
+        sh = shell_path();
+        argv[0] = sh;
+        argv[1] = p->ignore ? "-c" : "-ec";
+        argv[2] = p->text;
+        argv[3] = 0;
+        for (k = 0; sh[k]; k++) if (sh[k] == '/') slash = 1;
+        sy_spawn_init(&o);
+        o.argv = argv;
+        o.in_fd = SY_STDIO_NULL;
+        o.out_fd = SY_STDIO_PIPE;
+        o.err_fd = SY_STDIO_PIPE;
+        if (slash) o.flags |= SY_SPAWN_NO_PATH;
+        apply_exports();
+        rc = sy_proc_spawn(&o, &j->ch);
+        mm_free(sh);
+        if (rc < 0) {
+            job_msg(j, "%s: *** [%s] cannot run the shell (err=%d) (%s:%d)\n", j->t->name, rc, j->cur_file, j->cur_line);
+            job_done(j, 1);
+            return;
+        }
+        j->live = 1;
+        j->ofd = j->ch.out_fd;
+        j->efd = j->ch.err_fd;
+        j->cur_ignore = p->ignore;
+        return;
+    }
+}
+
+static void job_start(target *t, ictx *c, mg_buf *q, mg_buf *hat, mg_buf *plus) {
+    job *j = (job *)xalloc(sizeof(job));
+    mm_fill(j, sizeof(job), 0, sizeof(job));
+    j->t = t;
+    j->q = *q; j->hat = *hat; j->plus = *plus;   /* the buffers move into the job */
+    j->c = *c;
+    j->c.q = (char *)j->q.data;
+    j->c.hat = (char *)j->hat.data;
+    j->c.plus = (char *)j->plus.data;
+    mg_init(&j->out);
+    mg_init(&j->err);
+    if (g_njobs == g_capjobs) {
+        int nc = g_capjobs ? g_capjobs * 2 : 64;
+        job **nv = (job **)xalloc((long)nc * (long)sizeof(job *));
+        if (g_njobs) mm_copy(nv, (long)nc * (long)sizeof(job *), g_jobs, (long)g_njobs * (long)sizeof(job *));
+        if (g_jobs) mm_free(g_jobs);
+        g_jobs = nv;
+        g_capjobs = nc;
+    }
+    g_jobs[g_njobs++] = j;
+    t->running = 1;
+    g_active++;
+    job_step(j);
+}
+
+/* Bring NAME closer to up to date without blocking. */
+static int advance(const char *name, const char *parent, int depth) {
+    target *t = tgt_get(name);
+    int k, pending = 0, bad = 0, r;
+    if (t->state == 2) return t->failed ? ADV_FAIL : ADV_DONE;
+    if (t->running) return ADV_PENDING;
+    if (g_abort) return ADV_FAIL;
+    if (t->onstack) {
+        sy_eprintf("%s: circular dependency: '%s' depends on itself%s%s%s\n", g_prog, name,
+                   parent ? " (through '" : "", parent ? parent : "", parent ? "')" : "");
+        g_abort = 1;
+        g_errors++;
+        return ADV_FAIL;
+    }
+    if (depth > BUILD_DEPTH_MAX) fatal_at(0, 0, "prerequisite chain deeper than 5000 at", name);
+    r = resolve_target(t, parent);
+    if (r == 1) return ADV_DONE;
+    if (r < 0) return ADV_FAIL;
+    t->onstack = 1;
+    for (k = 0; k < t->pre.n; k++) {
+        if (eq(t->pre.v[k], ".WAIT")) { if (pending) break; continue; }   /* nothing right of it starts yet */
+        r = advance(t->pre.v[k], name, depth + 1);
+        if (r == ADV_PENDING) { pending = 1; if (t->notparallel) break; }
+        else if (r == ADV_FAIL) bad = 1;
+        if (g_abort) break;
+    }
+    t->onstack = 0;
+    if (g_abort) return ADV_FAIL;
+    if (pending) return ADV_PENDING;
+    if (bad) {
+        sy_eprintf("%s: target '%s' not remade because of errors\n", g_prog, name);
+        t->failed = 1;
+        t->state = 2;
+        return ADV_FAIL;
+    }
+    {
+        mg_buf q, hat, plus;
+        ictx c;
+        int outdated;
+        mg_init(&q); mg_init(&hat); mg_init(&plus);
+        outdated = check_outdated(t, &c, &q, &hat, &plus);
+        if (!outdated || !t->rcl) {
+            t->time = !outdated ? t->mt0 : t->mt0 == T_MISSING ? T_INF : t->mt0;
+            t->state = 2;
+            mg_free(&q); mg_free(&hat); mg_free(&plus);
+            return ADV_DONE;
+        }
+        if (g_active >= g_maxjobs) { mg_free(&q); mg_free(&hat); mg_free(&plus); return ADV_PENDING; }
+        job_start(t, &c, &q, &hat, &plus);
+        if (t->state == 2) return t->failed ? ADV_FAIL : ADV_DONE;
+        return ADV_PENDING;
+    }
+}
+
+/* Wait for output or the end of a running shell line and move its job on. */
+static void wait_some(void) {
+    sy_pollfd_t p[2 * JOBS_MAX];
+    int who[2 * JOBS_MAX], n = 0, i, k;
+    char chunk[16384];
+    for (i = g_flushed; i < g_njobs && n < 2 * JOBS_MAX - 1; i++) {
+        job *j = g_jobs[i];
+        if (!j->live) continue;
+        if (j->ofd >= 0) { p[n].fd = j->ofd; p[n].events = SY_POLLIN; p[n].revents = 0; who[n++] = i; }
+        if (j->efd >= 0) { p[n].fd = j->efd; p[n].events = SY_POLLIN; p[n].revents = 0; who[n++] = i; }
+    }
+    if (n > 0 && sy_poll(p, n, 200) > 0) {
+        for (k = 0; k < n; k++) {
+            job *j = g_jobs[who[k]];
+            long r;
+            if (!p[k].revents) continue;
+            r = sy_read(p[k].fd, chunk, sizeof chunk);
+            if (r > 0) {
+                sb_add(p[k].fd == j->ofd ? &j->out : &j->err, chunk, r);
+            } else if (r == 0 || r != -EINTR) {
+                sy_close(p[k].fd);
+                if (p[k].fd == j->ofd) j->ofd = -1;
+                else j->efd = -1;
             }
         }
     }
+    for (i = g_flushed; i < g_njobs; i++) {
+        job *j = g_jobs[i];
+        sy_exit_t st;
+        int code;
+        if (!j->live || j->ofd >= 0 || j->efd >= 0) continue;
+        j->ch.out_fd = j->ch.err_fd = -1;   /* closed above */
+        sy_proc_wait(&j->ch, &st);
+        sy_proc_close(&j->ch);
+        j->live = 0;
+        code = st.exited ? st.code : 128 + st.sig;
+        if (code != 0) {
+            if (j->cur_ignore) {
+                job_msg(j, "%s: [%s] error %d (ignored)%s%d\n", j->t->name, code, "", 0);
+            } else {
+                job_msg(j, "%s: *** [%s] error %d (%s:%d)\n", j->t->name, code, j->cur_file, j->cur_line);
+                job_done(j, 1);
+                continue;
+            }
+        }
+        job_step(j);
+    }
+}
+
+/* Parallel engine: up to -j targets' commands at once, each target's output grouped and
+   printed in the order the targets started; .NOTPARALLEL targets and .WAIT keep their
+   prerequisites in order. */
+static void build_parallel(const strv *goals) {
+    if (g_maxjobs > JOBS_MAX) {
+        sy_eprintf("%s: -j %d is over the cap of %d jobs\n", g_prog, g_maxjobs, JOBS_MAX);
+        sy_exit(2);
+    }
+    for (;;) {
+        int pending = 0, i;
+        if (!g_abort) {
+            for (i = 0; i < goals->n; i++) if (advance(goals->v[i], 0, 0) == ADV_PENDING) pending = 1;
+        }
+        if (g_active == 0) break;
+        (void)pending;
+        wait_some();
+    }
+    job_flush();
+}
+
+/* ---------------------------------------------------------------- signals */
+
+static int remove_if_changed(target *t, long mt0, int sig) {
+    sy_stat_t st;
+    if (!t || t->phony || t->precious || g_precious_all) return 0;
+    if (sy_stat(t->name, &st) != 0 || st.kind == 'd' || (long)st.mtime_ns == mt0) return 0;
+    if (sy_unlink(t->name) != 0) return 0;
+    sy_eprintf("%s: removed target '%s' after signal %d\n", g_prog, t->name, sig);
+    return 1;
+}
+
+static void on_signal(int sig) {
+    int removed = 0, i;
+    if (g_child > 0) sy_signal(g_child, sig);
+    for (i = g_flushed; i < g_njobs; i++) if (g_jobs[i]->live) sy_signal(g_jobs[i]->ch.pid, sig);
+    removed |= remove_if_changed(g_cur, g_cur_mt, sig);
+    for (i = g_flushed; i < g_njobs; i++) if (!g_jobs[i]->finished) removed |= remove_if_changed(g_jobs[i]->t, g_jobs[i]->t->mt0, sig);
+    job_flush();
     if (removed) sy_exit(2);
     sy_sig_default(sig);
     sy_raise(sig);
@@ -2671,6 +3220,7 @@ int main(int argc, char **argv) {
                             val = val * 10 + (v[j] - '0');
                         }
                         if (val < 1) usage_exit("-j needs a positive number, got", v);
+                        g_maxjobs = (int)val;
                     }
                     break;
                 }
@@ -2794,7 +3344,8 @@ int main(int argc, char **argv) {
         }
         sv_push(&targets, g_first_target);
     }
-    for (i = 0; i < targets.n && !g_abort; i++) build(targets.v[i], 0, 0);
+    if (g_maxjobs > 1 && !g_notparallel_all && !opt_n && !opt_q && !opt_t) build_parallel(&targets);
+    else for (i = 0; i < targets.n && !g_abort; i++) build(targets.v[i], 0, 0);
     if (g_errors) return 2;
     if (opt_q && g_q_outdated) return 1;
     return 0;

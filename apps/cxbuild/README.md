@@ -27,7 +27,7 @@ the first target that is neither a special target nor an inference rule.
 | `-e` | Environment variables override makefile macros |
 | `-r` | No built-in inference rules and an empty suffix list |
 | `-p` | Print the macros, suffixes, inference rules and targets, then go on |
-| `-j N` | Accepted; targets are still updated one at a time |
+| `-j N` | Run up to N targets' commands at once (GNU layer; N at most 256); see Parallel builds |
 
 `MAKEFLAGS` is read before the command line, both as plain letters (`ks`) and as
 `-k -s NAME=value` words, and is exported to commands with the options and the command-line
@@ -96,7 +96,9 @@ syntax errors, `$(subst ...)` and the other function forms are ordinary macro re
 | Conditionals | `ifeq (a,b)`, `ifeq 'a' "b"`, `ifneq`, `ifdef NAME`, `ifndef` (empty values count as undefined), `else`, `else ifeq ...`, `endif`, nesting up to 256; they may sit inside recipes; a skipped branch is not expanded; missing or extra `else`/`endif` are errors with `file:line` |
 | Pattern rules | `%.o: %.c` with GNU matching: a pattern without `/` matches the file name part and the directory is put back on the prerequisites; rules whose prerequisites exist or are targets win over rules that need chaining (up to 4 levels); then the shortest stem, then the first defined; `%` match-anything rules come last; a rule with the same target and prerequisites replaces an earlier one, and without commands cancels it; pattern rules are tried before suffix rules; `$*` is the stem |
 | Static pattern rules | `targets: target-pattern: prereq-patterns` with `$*` as the stem; targets that do not match are skipped with a warning |
-| Functions | `subst patsubst strip findstring filter filter-out sort word words wordlist firstword lastword dir notdir suffix basename addsuffix addprefix join wildcard realpath abspath if or and foreach origin flavor shell error warning info` |
+| Functions | `subst patsubst strip findstring filter filter-out sort word words wordlist firstword lastword dir notdir suffix basename addsuffix addprefix join wildcard realpath abspath if or and foreach origin flavor shell error warning info call value eval` |
+| `define` | `define NAME` / `endef` with an optional operator (`=`, `:=`, `::=`, `:::=`, `+=`, `?=`, `!=`) and `override`/`export` prefixes; nested `define` lines are counted; the last newline before `endef` is not part of the value; a missing `endef` is an error with `file:line`. A value used in a recipe (canned recipe) gives one shell line per line: prefixes written before `$(NAME)` apply to every line, and each line may add its own |
+| `call`, `value`, `eval` | `$(call NAME,a,b)` sets `$(0)`..`$(n)` while `NAME` is expanded, hides higher numbers of an outer call, may recurse, and calls a built-in function when `NAME` is one; `$(value NAME)` is the unexpanded value; `$(eval TEXT)` reads the expansion of `TEXT` as makefile lines (also inside recipes) |
 | Options | `-C dir` (repeatable, relative to the previous), `-w` / `--print-directory`, `--no-print-directory` |
 | Recursion | `$(MAKE)` sub-makes get the options and command-line macros through `MAKEFLAGS`, exported variables through the environment, and `MAKELEVEL` one higher |
 
@@ -112,9 +114,25 @@ be added later if a real project needs the GNU default.
 | `MAKEFLAGS` | `-ks NAME=value` | `ks -- NAME=value` |
 | Backslash-newline in macro values | blanks before the backslash are kept (`a  b`) | collapsed to one space |
 | `t:: x` | refused | double-colon rule |
+| Output under `-j` | grouped per target, printed in the order the targets started | interleaved unless `--output-sync` |
+| `-j` in sub-makes | not passed on (`MAKEFLAGS` has no `-j`; a `$(MAKE)` runs serially unless given `-j`) | shared through a job server |
 
 `$(shell ...)` converts newlines to spaces and drops one trailing newline but keeps leading
 white space; `!=` also drops leading white space, as POSIX requires.
+
+## Parallel builds
+
+With `-j N` (N > 1) and the GNU layer on, up to N targets are updated at once; `-j 1`,
+`.POSIX`, `-n`, `-q`, `-t` and a `.NOTPARALLEL:` without prerequisites keep the one-at-a-time
+order. A target starts once all its prerequisites are done. `.WAIT` in a prerequisite list
+holds back the prerequisites to its right until those to its left are done, and the
+prerequisites of a target named in `.NOTPARALLEL: target...` are made one after another.
+Each command line runs with standard input from `/dev/null`; its standard output and error
+are collected and printed together when the target is done, in the order the targets started.
+After a failure no new commands start (without `-k`); running ones are waited for, then
+`cxbuild` exits 2. On a signal it is passed to every running command, every target being
+built whose modification time changed is removed (unless phony or precious), and `cxbuild`
+exits 2.
 
 ## Exit status
 
@@ -126,15 +144,15 @@ white space; `!=` also drops leading white space, as POSIX requires.
 
 ## Limits
 
-- Not implemented: archive members `lib(member.o)` (taken as plain names), XSI SCCS lookups,
-  parallel builds (`-j` is accepted and ignored). GNU make features not yet implemented:
-  `define`/`endef`, `call`, `value`, `eval`, target-specific variables, `vpath`,
-  double-colon rules, and the removal of intermediate files made by chained pattern rules.
+- Not implemented: archive members `lib(member.o)` (taken as plain names), XSI SCCS lookups.
+  GNU make features not yet implemented: target-specific variables, `vpath`, double-colon
+  rules, the job server, `-j` without a number, `-l`, `--output-sync`, and the removal of
+  intermediate files made by chained pattern rules.
 - `$(realpath)` resolves symlinks component by component with `lstat` and `readlink`, because
   `sy_realpath` does not canonicalize on lnx/x86_64 with cx 0.5.127.
 - Windows is refused (POSIX make needs a POSIX shell).
 - Caps: include nesting 64, macro expansion depth 1000, prerequisite chain depth 5000,
-  `!=` output 1 MiB, makefile size 64 MiB; going over them is an error.
+  `!=` output 1 MiB, makefile size 64 MiB, 256 parallel jobs; going over them is an error.
 
 ## Verification
 
