@@ -1,0 +1,743 @@
+/* Offline loopback E2E and negative test suite for px P4c:
+ * - Trojan and VLESS servers over TLS, WSS and gRPC (multi-user / multi-UUID), 65537 B SHA-256 relay
+ * - SOCKS5 UDP ASSOCIATE relayed through -F trojan:// and -F vless:// (UDP-over-stream)
+ * - Probe defense: HTTP probe, wrong credential and VLESS addons go to the fallback; no fallback ->
+ *   silent close
+ * - Private-target guard (TCP and UDP), per-connection UDP session cap with TTL eviction
+ * - Plaintext guard on non-loopback non-TLS binds
+ * - Router: chain/direct/reject per rule, post-DNS CIDR recheck (rebinding), /api/reload swap
+ * - Redaction: no password or UUID in logs or /api/config
+ * Runtime-generated certificates only, 127.0.0.1 loopback only, children self-exit, zero orphans. */
+
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.trojan
+#pragma cx use proxy.vless
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static const char *UUID1 = "b831381d-6324-4d53-ad4f-8cda48b30811";
+static const char *UUID2 = "0f8e2b4a-1c3d-4e5f-8a9b-0c1d2e3f4a5b";
+static const char *TJ1 = "TjPass-One";
+static const char *TJ2 = "TjPass-Two";
+static const char *TJR = "TjPass-Router";
+
+static px_srv_t *g_child_srv;
+static void child_stop(int sig) { (void)sig; if (g_child_srv) px_srv_stop(g_child_srv); }
+
+static char *g_log_cap;
+static long g_log_len;
+static void cap_log_sink(const char *data, long len, void *ctx) {
+    long sp;
+    (void)ctx;
+    if (!g_log_cap || !data || len <= 0) return;
+    sp = 32767 - g_log_len;
+    if (sp <= 0) return;
+    if (len > sp) len = sp;
+    mm_copy(g_log_cap + g_log_len, sp, data, len);
+    g_log_len += len;
+    g_log_cap[g_log_len] = 0;
+}
+
+static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long end = sy_now_ms() + timeout_ms;
+    long pos = 0;
+    while (pos < cap - 1 && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        int r;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        r = sy_poll(&p, 1, 50);
+        if (r > 0 && (p.revents & SY_POLLIN)) {
+            char ch;
+            long n = sy_read(fd, &ch, 1);
+            if (n <= 0) break;
+            if (ch == '\n') break;
+            buf[pos++] = ch;
+        } else if (r > 0 && (p.revents & (SY_POLLHUP | SY_POLLERR))) {
+            break;
+        }
+    }
+    buf[pos] = 0;
+    return pos;
+}
+
+static int parse_ports_line(const char *line, int *ports, int max_n) {
+    int cnt = 0;
+    long i = 0;
+    while (line[i] && cnt < max_n) {
+        int v = 0;
+        while (line[i] == ' ') i++;
+        if (line[i] < '0' || line[i] > '9') break;
+        while (line[i] >= '0' && line[i] <= '9') { v = v * 10 + (line[i] - '0'); i++; }
+        ports[cnt++] = v;
+    }
+    return cnt;
+}
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact(int fd, void *buf, long n, long timeout_ms) {
+    return sy_tcp_recv_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+/* 1 when the peer closes (EOF or error) within TIMEOUT_MS without sending a single byte. */
+static int closed_silently(int fd, long timeout_ms) {
+    unsigned char b[64];
+    long r = sy_tcp_recv_until(fd, b, (long)sizeof b, sy_deadline_in(timeout_ms));
+    return r == 0 || (r < 0 && r != -ETIMEDOUT && r != -EAGAIN);
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) {
+        sy_signal(pid, SIGTERM);
+        sy_wait(pid, 0);
+    }
+}
+
+/* Combined TCP + UDP echo backend (single-process poll loop, hard 22s exit). */
+static int echo_backend_child(void *arg) {
+    int tfd, ufd, tport, uport;
+    sy_addr_t uba;
+    char line[64];
+    long n, end_ms;
+    int cfds[24], nc = 0, i;
+    unsigned char *buf = (unsigned char *)mm_alloc(16384);
+    (void)arg;
+    if (!buf) return 1;
+    sy_sig_ignore(SIGPIPE);
+    tfd = sy_tcp_listen(0, 16);
+    if (tfd < 0) return 1;
+    px_set_nonblock(tfd);
+    tport = sy_tcp_port(tfd);
+    sy_addr_loopback(&uba, SY_AF_INET4, 0);
+    ufd = sy_udp_bind(&uba);
+    if (ufd < 0) { sy_close(tfd); return 1; }
+    {
+        sy_addr_t la;
+        uport = (sy_sock_local(ufd, &la) == 0) ? la.port : 0;
+    }
+    n = tx_fmt(line, (unsigned long)sizeof line, "%d %d\n", tport, uport);
+    sy_write_all(1, line, n);
+    end_ms = sy_now_ms() + 22000;
+    while (sy_now_ms() < end_ms) {
+        sy_pollfd_t pf[26];
+        int np = 0, r;
+        pf[np].fd = tfd; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++;
+        pf[np].fd = ufd; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++;
+        for (i = 0; i < nc; i++) {
+            pf[np].fd = cfds[i]; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++;
+        }
+        r = sy_poll(pf, np, 50);
+        if (r <= 0) continue;
+        if (pf[0].revents & SY_POLLIN) {
+            int cfd = sy_tcp_accept(tfd, 0);
+            if (cfd >= 0) {
+                if (nc < 24) cfds[nc++] = cfd;
+                else sy_close(cfd);
+            }
+        }
+        if (pf[1].revents & SY_POLLIN) {
+            sy_addr_t from;
+            long ur = px_udp_recv_nb(ufd, buf, 16384, &from);
+            if (ur > 0) sy_udp_send_to(ufd, buf, ur, &from);
+        }
+        for (i = 0; i < nc; ) {
+            if (pf[2 + i].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                long got = sy_recv(cfds[i], buf, 16384);
+                if (got > 0) {
+                    if (sy_tcp_send_until(cfds[i], buf, got, sy_deadline_in(3000)) != got) {
+                        sy_close(cfds[i]); cfds[i] = cfds[--nc]; continue;
+                    }
+                } else {
+                    sy_close(cfds[i]); cfds[i] = cfds[--nc]; continue;
+                }
+            }
+            i++;
+        }
+    }
+    for (i = 0; i < nc; i++) sy_close(cfds[i]);
+    sy_close(ufd);
+    sy_close(tfd);
+    mm_free(buf);
+    return 0;
+}
+
+typedef struct {
+    const char *toml;      /* inline TOML, or 0 to read cfg_path */
+    long toml_len;
+    const char *cfg_path;  /* set: config file (enables /api/reload) */
+    const char *log_file;
+} px_child_args_t;
+
+static int px_srv_child(void *arg) {
+    px_child_args_t *a = (px_child_args_t *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    unsigned char *fbuf = 0;
+    int64_t flen = 0;
+    px_srv_t *srv;
+    int i, rc;
+    char line[256];
+    long pos = 0, end_ms;
+
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    if (a->cfg_path) {
+        if (sy_read_file(a->cfg_path, &fbuf, &flen, 1024 * 1024) != 0) return 2;
+        rc = px_cfg_load_toml((const char *)fbuf, (long)flen, cfg);
+        mm_free(fbuf);
+        tx_fmt(cfg->config_path, (unsigned long)sizeof(cfg->config_path), "%s", a->cfg_path);
+    } else {
+        rc = px_cfg_load_toml(a->toml, a->toml_len, cfg);
+    }
+    if (rc != 0) {
+        pos = tx_fmt(line, (unsigned long)sizeof line, "ERR TOML %d\n", rc);
+        sy_write_all(1, line, pos);
+        px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+        return 2;
+    }
+    g_log_cap = (char *)mm_zalloc(32768);
+    g_log_len = 0;
+    log_init_sink(lg, LOG_INFO, LOG_FMT_TEXT, cap_log_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) { px_cfg_free(cfg); mm_free(cfg); mm_free(lg); return 3; }
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    rc = px_srv_start(srv);
+    if (rc != 0) {
+        pos = tx_fmt(line, (unsigned long)sizeof line, "ERR START %d\n", rc);
+        sy_write_all(1, line, pos);
+        px_srv_free(srv); px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+        return 4;
+    }
+    for (i = 0; i < srv->nsvcs; i++) {
+        pos += tx_fmt(line + pos, (unsigned long)((long)sizeof(line) - pos), i ? " %d" : "%d",
+                      px_srv_bound_port(srv, i));
+    }
+    if (cfg->api.enabled) {
+        pos += tx_fmt(line + pos, (unsigned long)((long)sizeof(line) - pos), " %d", px_srv_api_port(srv));
+    }
+    line[pos++] = '\n';
+    sy_write_all(1, line, pos);
+
+    end_ms = sy_now_ms() + 22000;
+    while (srv->running && sy_now_ms() < end_ms) {
+        if (px_srv_step(srv, 50) < 0) break;
+    }
+    px_srv_free(srv);
+    if (a->log_file && g_log_cap && g_log_len > 0) sy_write_file(a->log_file, g_log_cap, g_log_len, 0600);
+    if (g_log_cap) { mm_free(g_log_cap); g_log_cap = 0; }
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return 0;
+}
+
+static int start_child(px_child_args_t *a, int *fds, int *ports, int want, const char *name) {
+    char line[256];
+    int pid = sy_fork_session(px_srv_child, a, fds);
+    int ok = pid > 0 && read_line_fd(fds[0], line, (long)sizeof line, 5000) > 0 &&
+             parse_ports_line(line, ports, 12) == want;
+    tk_ok(ok, name);
+    return pid;
+}
+
+/* SOCKS5 CONNECT to HOST:PORT through a local px SOCKS5 port; returns fd or <0. */
+static int s5_open(int proxy_port, const char *host, int port) {
+    unsigned char buf[16], req[300];
+    long rl;
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    if (fd < 0) return -1;
+    if (send_all(fd, "\x05\x01\x00", 3, 2000) != 0 ||
+        recv_exact(fd, buf, 2, 2000) != 0 || buf[0] != 5 || buf[1] != 0) { sy_close(fd); return -2; }
+    rl = px_s5_build_connect_req(req, (long)sizeof req, host, port);
+    if (rl <= 0 || send_all(fd, req, rl, 2000) != 0 ||
+        recv_exact(fd, buf, 10, 4000) != 0 || buf[1] != 0) { sy_close(fd); return -3; }
+    return fd;
+}
+
+static int s5_roundtrip(int proxy_port, const char *host, int port, const char *msg) {
+    unsigned char buf[256];
+    long mlen = tx_len(msg, 128);
+    int fd = s5_open(proxy_port, host, port), ok;
+    if (fd < 0) return 0;
+    ok = send_all(fd, msg, mlen, 3000) == 0 && recv_exact(fd, buf, mlen, 4000) == 0 && mm_same(buf, msg, mlen);
+    sy_close(fd);
+    return ok;
+}
+
+/* 65537-byte streaming SHA-256 relay check through SOCKS5 -> chain -> echo. */
+static int s5_65537_sha256(int proxy_port, int echo_port) {
+    const long N = 65537;
+    unsigned char *src = (unsigned char *)mm_alloc(N);
+    unsigned char *dst = (unsigned char *)mm_alloc(N);
+    unsigned char h1[32], h2[32];
+    int fd, ok = 0;
+    long i, sent = 0, got = 0, end_ms;
+    if (!src || !dst) { if (src) mm_free(src); if (dst) mm_free(dst); return 0; }
+    for (i = 0; i < N; i++) src[i] = (unsigned char)((i * 73 + 19) & 0xff);
+    cs_sha256(src, N, h1);
+    fd = s5_open(proxy_port, "127.0.0.1", echo_port);
+    if (fd >= 0) {
+        px_set_nonblock(fd);
+        end_ms = sy_now_ms() + 8000;
+        while (got < N && sy_now_ms() < end_ms) {
+            sy_pollfd_t p;
+            p.fd = fd;
+            p.events = (short)(SY_POLLIN | (sent < N ? SY_POLLOUT : 0));
+            p.revents = 0;
+            if (sy_poll(&p, 1, 50) <= 0) continue;
+            if ((p.revents & SY_POLLOUT) && sent < N) {
+                long w = sy_send(fd, src + sent, N - sent > 8192 ? 8192 : N - sent);
+                if (w > 0) sent += w;
+                else if (w < 0 && w != -EAGAIN && w != -EWOULDBLOCK) break;
+            }
+            if (p.revents & (SY_POLLIN | SY_POLLHUP)) {
+                long r = sy_recv(fd, dst + got, N - got);
+                if (r > 0) got += r;
+                else if (r == 0 || (r != -EAGAIN && r != -EWOULDBLOCK)) break;
+            }
+        }
+        sy_close(fd);
+        if (got == N) {
+            cs_sha256(dst, N, h2);
+            ok = mm_same(h1, h2, 32);
+        }
+    }
+    mm_free(src);
+    mm_free(dst);
+    return ok;
+}
+
+/* SOCKS5 UDP ASSOCIATE through PROXY_PORT; one datagram to 127.0.0.1:UPORT must come back. */
+static int s5_udp_echo(int proxy_port, int uport, const char *msg) {
+    unsigned char buf[600], req[10] = { 5, 3, 0, 1, 0, 0, 0, 0, 0, 0 };
+    long mlen = tx_len(msg, 128), r;
+    sy_addr_t ba, relay, from;
+    int cfd, ufd, ok = 0;
+    cfd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    if (cfd < 0) return 0;
+    if (send_all(cfd, "\x05\x01\x00", 3, 2000) != 0 || recv_exact(cfd, buf, 2, 2000) != 0 ||
+        send_all(cfd, req, 10, 2000) != 0 || recv_exact(cfd, buf, 10, 3000) != 0 || buf[1] != 0) {
+        sy_close(cfd);
+        return 0;
+    }
+    sy_addr_loopback(&relay, SY_AF_INET4, (buf[8] << 8) | buf[9]);
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    ufd = sy_udp_bind(&ba);
+    if (ufd >= 0) {
+        unsigned char pkt[300];
+        pkt[0] = 0; pkt[1] = 0; pkt[2] = 0; pkt[3] = 1;
+        pkt[4] = 127; pkt[5] = 0; pkt[6] = 0; pkt[7] = 1;
+        pkt[8] = (unsigned char)(uport >> 8); pkt[9] = (unsigned char)(uport & 0xff);
+        mm_copy(pkt + 10, 290, msg, mlen);
+        sy_udp_send_to(ufd, pkt, 10 + mlen, &relay);
+        r = sy_udp_recv_from(ufd, buf, (long)sizeof buf, &from, 3000);
+        ok = r == 10 + mlen && buf[3] == 1 && mm_same(buf + 10, msg, mlen);
+        sy_close(ufd);
+    }
+    sy_close(cfd);
+    return ok;
+}
+
+/* Raw Trojan client over loopback TCP: connect + request header (+ optional payload). */
+static int trojan_open(int port, const char *pass, int cmd, const char *host, int dport) {
+    char hex[PX_TROJAN_HEX_LEN];
+    unsigned char hdr[600];
+    long hn;
+    int fd;
+    if (px_trojan_pass_hex(pass, tx_len(pass, 64), hex) != 0) return -1;
+    hn = px_trojan_build_req(hex, cmd, host, dport, hdr, (long)sizeof hdr);
+    if (hn <= 0) return -1;
+    fd = px_tcp_dial_nb("127.0.0.1", port, 3000, 1, 0);
+    if (fd < 0) return -1;
+    if (send_all(fd, hdr, hn, 2000) != 0) { sy_close(fd); return -1; }
+    return fd;
+}
+
+static int vless_open(int port, const char *uuid, int cmd, const char *host, int dport) {
+    unsigned char id[16], hdr[600];
+    long hn;
+    int fd;
+    if (px_vless_parse_uuid(uuid, tx_len(uuid, 64), id) != 0) return -1;
+    hn = px_vless_build_req(id, cmd, host, dport, hdr, (long)sizeof hdr);
+    if (hn <= 0) return -1;
+    fd = px_tcp_dial_nb("127.0.0.1", port, 3000, 1, 0);
+    if (fd < 0) return -1;
+    if (send_all(fd, hdr, hn, 2000) != 0) { sy_close(fd); return -1; }
+    return fd;
+}
+
+/* Send one Trojan UDP frame to 127.0.0.1:DPORT on FD; 1 when the echoed frame returns within WAIT_MS. */
+static int trojan_udp_echo(int fd, int dport, const char *msg, long wait_ms) {
+    unsigned char fr[400], rx[600];
+    const unsigned char *pl = 0;
+    long fn, plen = 0, cons = 0, got = 0, end = sy_now_ms() + wait_ms;
+    long mlen = tx_len(msg, 128);
+    char host[64];
+    int port = 0;
+    fn = px_trojan_udp_encode("127.0.0.1", dport, (const unsigned char *)msg, mlen, fr, (long)sizeof fr);
+    if (fn <= 0 || send_all(fd, fr, fn, 2000) != 0) return 0;
+    while (sy_now_ms() < end) {
+        long r = sy_tcp_recv_until(fd, rx + got, (long)sizeof rx - got, sy_deadline_in(end - sy_now_ms()));
+        if (r <= 0) return 0;
+        got += r;
+        if (px_trojan_udp_decode(rx, got, host, (long)sizeof host, &port, &pl, &plen, &cons) == 1)
+            return port == dport && plen == mlen && mm_same(pl, msg, mlen);
+    }
+    return 0;
+}
+
+static int http_raw(int port, const char *req, long rlen, char *out, long cap, long *out_len) {
+    int fd = px_tcp_dial_nb("127.0.0.1", port, 2000, 1, 0);
+    long got = 0;
+    int status = -1;
+    if (out_len) *out_len = 0;
+    if (fd < 0) return -1;
+    if (send_all(fd, req, rlen, 2000) != 0) { sy_close(fd); return -2; }
+    while (got + 1 < cap) {
+        long r = sy_tcp_recv_until(fd, out + got, cap - 1 - got, sy_deadline_in(2000));
+        if (r <= 0) break;
+        got += r;
+    }
+    sy_close(fd);
+    out[got] = 0;
+    if (out_len) *out_len = got;
+    if (got >= 12 && mm_same(out, "HTTP/1.", 7)) {
+        status = (out[9] - '0') * 100 + (out[10] - '0') * 10 + (out[11] - '0');
+    }
+    return status;
+}
+
+static long read_small_file(const char *path, char *buf, long cap) {
+    unsigned char *fb = 0;
+    int64_t fl = 0;
+    long n;
+    buf[0] = 0;
+    if (sy_read_file(path, &fb, &fl, 1024 * 1024) != 0) return 0;
+    n = (long)fl < cap - 1 ? (long)fl : cap - 1;
+    mm_copy(buf, cap, fb, n);
+    buf[n] = 0;
+    mm_free(fb);
+    return n;
+}
+
+static int has(const char *buf, long n, const char *needle) {
+    return tx_find(buf, n, needle, tx_len(needle, 128)) >= 0;
+}
+
+static long build_router_toml(char *t, long cap, int s0, int s3, const char *ca, const char *cert,
+                              const char *key, int a_rejected) {
+    return tx_fmt(t, (unsigned long)cap,
+        "[px]\nmax_conns = 24\nservices = [\"r0\",\"r1\",\"r2\"]\n"
+        "[api]\naddr = \"127.0.0.1:0\"\ntoken = \"p4c-api-tok\"\n"
+        "[hosts.hr]\nmappings = [\"127.0.0.1 direct.test\", \"127.0.0.1 rebind.test\"]\n"
+        "[hop.ha]\naddr = \"trojan://%s@127.0.0.1:%d?ca=%s&sni=localhost\"\n[chain.A]\nhops = [\"ha\"]\n"
+        "[hop.hb]\naddr = \"vless://%s@127.0.0.1:%d?ca=%s&sni=localhost\"\n[chain.B]\nhops = [\"hb\"]\n"
+        "[router.rt1]\nrules = [%s\"*.a.test -> chain:A\", \"*.b.test -> chain:B\", \"direct.test -> direct\", \"blocked.test -> reject\"]\n"
+        "default = \"reject\"\n"
+        "[router.rt2]\nrules = [\"127.0.0.0/8 -> reject\", \"rebind.test -> direct\"]\n"
+        "[service.r0]\nurl = \"socks5://127.0.0.1:0\"\nrouter = \"rt1\"\nhosts = \"hr\"\n"
+        "[service.r1]\nurl = \"socks5://127.0.0.1:0\"\nrouter = \"rt2\"\nhosts = \"hr\"\n"
+        "[service.r2]\nurl = \"trojan://%s@127.0.0.1:0?cert=%s&key=%s\"\n",
+        TJ2, s0, ca, UUID2, s3, ca, a_rejected ? "\"*.a.test -> reject\", " : "", TJR, cert, key);
+}
+
+int main(void) {
+    int e_fds[2] = {-1, -1}, s_fds[2] = {-1, -1}, c_fds[2] = {-1, -1}, p_fds[2] = {-1, -1}, r_fds[2] = {-1, -1};
+    int epid = -1, spid = -1, cpid = -1, ppid = -1, rpid = -1;
+    int eports[2] = {0, 0}, sports[12], cports[12], pports[12], rports[12];
+    char p_ca[128], p_chain[128], p_key[128], p_slog[128], p_clog[128], p_plog[128], p_rlog[128], p_rcfg[128];
+    char *t_s = (char *)mm_zalloc(8192);
+    char *t_c = (char *)mm_zalloc(8192);
+    char *t_p = (char *)mm_zalloc(8192);
+    char *t_r = (char *)mm_zalloc(8192);
+    char *lbuf = (char *)mm_zalloc(131072);
+    long ls = 0, lc = 0, lp = 0, lr = 0;
+    int pid = sy_pid();
+    px_child_args_t sa, ca, pa, ra;
+
+    tk_begin("px-p4c.");
+    if (!t_s || !t_c || !t_p || !t_r || !lbuf) return tk_end("PX P4C", 1);
+    sy_sig_ignore(SIGPIPE);
+    tx_fmt(p_ca, (unsigned long)sizeof p_ca, "/tmp/px-p4c-ca-%d.pem", pid);
+    tx_fmt(p_chain, (unsigned long)sizeof p_chain, "/tmp/px-p4c-chain-%d.pem", pid);
+    tx_fmt(p_key, (unsigned long)sizeof p_key, "/tmp/px-p4c-key-%d.pem", pid);
+    tx_fmt(p_slog, (unsigned long)sizeof p_slog, "/tmp/px-p4c-s-%d.log", pid);
+    tx_fmt(p_clog, (unsigned long)sizeof p_clog, "/tmp/px-p4c-c-%d.log", pid);
+    tx_fmt(p_plog, (unsigned long)sizeof p_plog, "/tmp/px-p4c-p-%d.log", pid);
+    tx_fmt(p_rlog, (unsigned long)sizeof p_rlog, "/tmp/px-p4c-r-%d.log", pid);
+    tx_fmt(p_rcfg, (unsigned long)sizeof p_rcfg, "/tmp/px-p4c-r-%d.toml", pid);
+
+    /* 1. Runtime-generated P-256 CA + leaf for localhost/127.0.0.1 (no committed .pem) */
+    {
+        unsigned char ca_priv[32], lf_priv[32], ip127[4] = {127, 0, 0, 1};
+        unsigned char *ca_der = (unsigned char *)mm_alloc(2048);
+        unsigned char *lf_der = (unsigned char *)mm_alloc(2048);
+        unsigned char *k_der = (unsigned char *)mm_alloc(256);
+        char *ca_pem = (char *)mm_alloc(4096);
+        char *ch_pem = (char *)mm_alloc(8192);
+        char *ky_pem = (char *)mm_alloc(2048);
+        long ca_dl = 0, lf_dl = 0, k_dl = 0, ca_pl = 0, lf_pl = 0, ky_pl = 0;
+        int i, ok = 0;
+        for (i = 0; i < 32; i++) { ca_priv[i] = (unsigned char)(0x41 + i); lf_priv[i] = (unsigned char)(0x71 + i); }
+        if (px_x509_build_cert(PX_KEY_P256, ca_priv, "px-p4c-ca", 0, 0, 1, 1,
+                               "250101000000Z", "450101000000Z",
+                               PX_KEY_P256, 0, 0, ca_der, 2048, &ca_dl) == 0 &&
+            px_x509_build_cert(PX_KEY_P256, lf_priv, "localhost", "localhost", ip127, 0, 2,
+                               "250101000000Z", "450101000000Z",
+                               PX_KEY_P256, ca_priv, "px-p4c-ca", lf_der, 2048, &lf_dl) == 0 &&
+            px_pkcs8_encode(PX_KEY_P256, lf_priv, k_der, 256, &k_dl) == 0 &&
+            px_pem_encode("CERTIFICATE", ca_der, ca_dl, ca_pem, 4096, &ca_pl) == 0 &&
+            px_pem_encode("CERTIFICATE", lf_der, lf_dl, ch_pem, 4096, &lf_pl) == 0 &&
+            px_pem_encode("PRIVATE KEY", k_der, k_dl, ky_pem, 2048, &ky_pl) == 0) {
+            mm_copy(ch_pem + lf_pl, 8192 - lf_pl, ca_pem, ca_pl);
+            if (sy_write_file(p_ca, ca_pem, ca_pl, 0600) == 0 &&
+                sy_write_file(p_chain, ch_pem, lf_pl + ca_pl, 0600) == 0 &&
+                sy_write_file(p_key, ky_pem, ky_pl, 0600) == 0) ok = 1;
+        }
+        mm_free(ca_der); mm_free(lf_der); mm_free(k_der);
+        mm_free(ca_pem); mm_free(ch_pem); mm_free(ky_pem);
+        tk_ok(ok, "runtime-p256-certs-generated");
+    }
+
+    /* 2. TCP + UDP echo backend (also the decoy fallback: a probe gets its own bytes back) */
+    {
+        char line[128];
+        epid = sy_fork_session(echo_backend_child, 0, e_fds);
+        tk_ok(epid > 0 && read_line_fd(e_fds[0], line, (long)sizeof line, 3000) > 0 &&
+              parse_ports_line(line, eports, 2) == 2 && eports[0] > 0 && eports[1] > 0,
+              "start-tcp-udp-echo-backend");
+    }
+
+    /* 3. Server S: Trojan and VLESS over TLS / WSS / gRPC (targets on loopback need allow_private) */
+    ls = tx_fmt(t_s, 8192,
+        "[px]\nmax_conns = 24\nservices = [\"s0\",\"s1\",\"s2\",\"s3\",\"s4\",\"s5\"]\n"
+        "[hosts.ha]\nmappings = [\"127.0.0.1 x.a.test\"]\n"
+        "[hosts.hb]\nmappings = [\"127.0.0.1 y.b.test\"]\n"
+        "[service.s0]\nurl = \"trojan://%s@127.0.0.1:0?cert=%s&key=%s&allow_private=true\"\nusers = [\"%s\"]\nhosts = \"ha\"\n"
+        "[service.s1]\nurl = \"trojan+wss://%s@127.0.0.1:0/tj?cert=%s&key=%s&allow_private=true\"\n"
+        "[service.s2]\nurl = \"trojan+grpc://%s@127.0.0.1:0/px.Tunnel/Stream?cert=%s&key=%s&allow_private=true\"\n"
+        "[service.s3]\nurl = \"vless://%s@127.0.0.1:0?cert=%s&key=%s&allow_private=true\"\nusers = [\"%s\"]\nhosts = \"hb\"\n"
+        "[service.s4]\nurl = \"vless+wss://%s@127.0.0.1:0/vl?cert=%s&key=%s&allow_private=true\"\n"
+        "[service.s5]\nurl = \"vless+grpc://%s@127.0.0.1:0/px.Tunnel/Stream?cert=%s&key=%s&allow_private=true\"\n",
+        TJ1, p_chain, p_key, TJ2, TJ1, p_chain, p_key, TJ1, p_chain, p_key,
+        UUID1, p_chain, p_key, UUID2, UUID1, p_chain, p_key, UUID1, p_chain, p_key);
+    sa.toml = t_s; sa.toml_len = ls; sa.cfg_path = 0; sa.log_file = p_slog;
+    spid = start_child(&sa, s_fds, sports, 6, "start-trojan-vless-servers");
+
+    /* 4. Client C: SOCKS5 listeners chained to each server combination */
+    lc = tx_fmt(t_c, 8192,
+        "[px]\nmax_conns = 24\nservices = [\"c0\",\"c1\",\"c2\",\"c3\",\"c4\",\"c5\"]\n"
+        "[hop.h0]\naddr = \"trojan://%s@127.0.0.1:%d?ca=%s&sni=localhost\"\n[chain.k0]\nhops = [\"h0\"]\n"
+        "[hop.h1]\naddr = \"trojan+wss://%s@127.0.0.1:%d/tj?ca=%s&sni=localhost\"\n[chain.k1]\nhops = [\"h1\"]\n"
+        "[hop.h2]\naddr = \"trojan+grpc://%s@127.0.0.1:%d/px.Tunnel/Stream?ca=%s&sni=localhost\"\n[chain.k2]\nhops = [\"h2\"]\n"
+        "[hop.h3]\naddr = \"vless://%s@127.0.0.1:%d?ca=%s&sni=localhost\"\n[chain.k3]\nhops = [\"h3\"]\n"
+        "[hop.h4]\naddr = \"vless+wss://%s@127.0.0.1:%d/vl?ca=%s&sni=localhost\"\n[chain.k4]\nhops = [\"h4\"]\n"
+        "[hop.h5]\naddr = \"vless+grpc://%s@127.0.0.1:%d/px.Tunnel/Stream?ca=%s&sni=localhost\"\n[chain.k5]\nhops = [\"h5\"]\n"
+        "[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"k0\"\n"
+        "[service.c1]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"k1\"\n"
+        "[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"k2\"\n"
+        "[service.c3]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"k3\"\n"
+        "[service.c4]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"k4\"\n"
+        "[service.c5]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"k5\"\n",
+        TJ2, sports[0], p_ca, TJ1, sports[1], p_ca, TJ1, sports[2], p_ca,
+        UUID2, sports[3], p_ca, UUID1, sports[4], p_ca, UUID1, sports[5], p_ca);
+    ca.toml = t_c; ca.toml_len = lc; ca.cfg_path = 0; ca.log_file = p_clog;
+    cpid = start_child(&ca, c_fds, cports, 6, "start-socks5-client-chains");
+
+    /* 5. TCP relay over every transport; 65537 B SHA-256 on TLS (second user / second UUID) */
+    tk_ok(s5_65537_sha256(cports[0], eports[0]), "trojan-tls-second-user-65537-sha256");
+    tk_ok(s5_roundtrip(cports[1], "127.0.0.1", eports[0], "TROJAN-WSS-OK"), "trojan-wss-roundtrip");
+    tk_ok(s5_roundtrip(cports[2], "127.0.0.1", eports[0], "TROJAN-GRPC-OK"), "trojan-grpc-roundtrip");
+    tk_ok(s5_65537_sha256(cports[3], eports[0]), "vless-tls-second-uuid-65537-sha256");
+    tk_ok(s5_roundtrip(cports[4], "127.0.0.1", eports[0], "VLESS-WSS-OK"), "vless-wss-roundtrip");
+    tk_ok(s5_roundtrip(cports[5], "127.0.0.1", eports[0], "VLESS-GRPC-OK"), "vless-grpc-roundtrip");
+
+    /* 6. SOCKS5 UDP ASSOCIATE relayed over trojan / vless (UDP-over-stream) */
+    tk_ok(s5_udp_echo(cports[0], eports[1], "TROJAN-UDP-OK"), "socks5-udp-over-trojan-tls-echo");
+    tk_ok(s5_udp_echo(cports[3], eports[1], "VLESS-UDP-OK"), "socks5-udp-over-vless-tls-echo");
+
+    /* 7. Server P (loopback plaintext transports): probe defense, private guard, UDP cap */
+    lp = tx_fmt(t_p, 8192,
+        "[px]\nmax_conns = 24\nudp_ttl_ms = 700\nservices = [\"p0\",\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"]\n"
+        "[service.p0]\nurl = \"trojan+tcp://%s@127.0.0.1:0?fallback=127.0.0.1:%d\"\n"
+        "[service.p1]\nurl = \"trojan+tcp://%s@127.0.0.1:0\"\n"
+        "[service.p2]\nurl = \"vless+tcp://%s@127.0.0.1:0?fallback=127.0.0.1:%d\"\n"
+        "[service.p3]\nurl = \"trojan+tcp://%s@127.0.0.1:0\"\n"
+        "[service.p4]\nurl = \"vless+tcp://%s@127.0.0.1:0\"\n"
+        "[service.p5]\nurl = \"trojan+tcp://%s@127.0.0.1:0?allow_private=true&udp_sessions=2\"\n",
+        TJ1, eports[0], TJ1, UUID1, eports[0], TJ1, UUID1, TJ1);
+    pa.toml = t_p; pa.toml_len = lp; pa.cfg_path = 0; pa.log_file = p_plog;
+    ppid = start_child(&pa, p_fds, pports, 6, "start-probe-guard-servers");
+
+    {
+        const char *probe = "GET / HTTP/1.1\r\nHost: decoy\r\n\r\n";
+        long pl = tx_len(probe, 64);
+        unsigned char rb[128];
+        int fd = px_tcp_dial_nb("127.0.0.1", pports[0], 3000, 1, 0);
+        tk_ok(fd >= 0 && send_all(fd, probe, pl, 2000) == 0 && recv_exact(fd, rb, pl, 3000) == 0 &&
+              mm_same(rb, probe, pl), "trojan-http-probe-gets-fallback-response");
+        if (fd >= 0) sy_close(fd);
+
+        fd = trojan_open(pports[0], "wrong-password", PX_TROJAN_CMD_CONNECT, "127.0.0.1", eports[0]);
+        tk_ok(fd >= 0 && recv_exact(fd, rb, 56, 3000) == 0, "trojan-wrong-password-gets-fallback-response");
+        if (fd >= 0) sy_close(fd);
+
+        fd = px_tcp_dial_nb("127.0.0.1", pports[1], 3000, 1, 0);
+        tk_ok(fd >= 0 && send_all(fd, probe, pl, 2000) == 0 && closed_silently(fd, 3000),
+              "trojan-no-fallback-silent-close");
+        if (fd >= 0) sy_close(fd);
+
+        {
+            unsigned char vb[24];
+            int i;
+            vb[0] = 0;
+            px_vless_parse_uuid(UUID1, 36, vb + 1);
+            vb[17] = 1; vb[18] = 0x55; vb[19] = 1; vb[20] = 0; vb[21] = 80; vb[22] = 1; vb[23] = 127;
+            fd = px_tcp_dial_nb("127.0.0.1", pports[2], 3000, 1, 0);
+            tk_ok(fd >= 0 && send_all(fd, vb, 24, 2000) == 0 && recv_exact(fd, rb, 24, 3000) == 0 &&
+                  mm_same(rb, vb, 24), "vless-nonzero-addons-gets-fallback-response");
+            if (fd >= 0) sy_close(fd);
+            for (i = 0; i < 24; i++) vb[i] = 0;
+        }
+    }
+
+    /* Must-fix A: private targets refused for authenticated clients (TCP and UDP) */
+    {
+        int fd = trojan_open(pports[3], TJ1, PX_TROJAN_CMD_CONNECT, "127.0.0.1", eports[0]);
+        tk_ok(fd >= 0 && send_all(fd, "x", 1, 2000) == 0 && closed_silently(fd, 3000),
+              "trojan-authenticated-loopback-target-refused");
+        if (fd >= 0) sy_close(fd);
+        fd = trojan_open(pports[3], TJ1, PX_TROJAN_CMD_CONNECT, "169.254.169.254", 80);
+        tk_ok(fd >= 0 && closed_silently(fd, 3000), "trojan-authenticated-link-local-target-refused");
+        if (fd >= 0) sy_close(fd);
+        fd = vless_open(pports[4], UUID1, PX_VLESS_CMD_TCP, "127.0.0.1", eports[0]);
+        tk_ok(fd >= 0 && send_all(fd, "x", 1, 2000) == 0 && closed_silently(fd, 3000),
+              "vless-authenticated-loopback-target-refused");
+        if (fd >= 0) sy_close(fd);
+        fd = vless_open(pports[4], UUID1, PX_VLESS_CMD_TCP, "169.254.169.254", 80);
+        tk_ok(fd >= 0 && closed_silently(fd, 3000), "vless-authenticated-link-local-target-refused");
+        if (fd >= 0) sy_close(fd);
+        fd = trojan_open(pports[3], TJ1, PX_TROJAN_CMD_UDP, "127.0.0.1", eports[1]);
+        tk_ok(fd >= 0 && !trojan_udp_echo(fd, eports[1], "GUARD-UDP", 800), "trojan-udp-loopback-target-dropped");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* Must-fix B: per-connection UDP session cap (2) drops the third target; TTL frees a slot */
+    {
+        int fd = trojan_open(pports[5], TJ1, PX_TROJAN_CMD_UDP, "127.0.0.1", eports[1]);
+        int ok_first = fd >= 0 && trojan_udp_echo(fd, eports[1], "CAP-ONE", 2000);
+        unsigned char fr[64];
+        long fn1, fn2;
+        int sent2, third_dropped, after_ttl;
+        sy_sleep_ms(1500); /* the echo session idles out (udp_ttl_ms = 700) */
+        fn1 = px_trojan_udp_encode("127.0.0.2", 9, (const unsigned char *)"z", 1, fr, 32);
+        fn2 = px_trojan_udp_encode("127.0.0.3", 9, (const unsigned char *)"z", 1, fr + 32, 32);
+        sent2 = fd >= 0 && fn1 == fn2 && fn1 > 0 && send_all(fd, fr, fn1, 2000) == 0 &&
+                send_all(fd, fr + 32, fn2, 2000) == 0;
+        third_dropped = fd >= 0 && !trojan_udp_echo(fd, eports[1], "CAP-X", 400);
+        sy_sleep_ms(1500);
+        after_ttl = fd >= 0 && trojan_udp_echo(fd, eports[1], "CAP-AGAIN", 2000);
+        tk_ok(ok_first && sent2, "trojan-udp-two-sessions-open");
+        tk_ok(third_dropped, "trojan-udp-session-cap-drops-third-target");
+        tk_ok(after_ttl, "trojan-udp-ttl-eviction-frees-slot");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* Plaintext guard: non-loopback non-TLS bind refused at config load (px exits 2) */
+    {
+        px_cfg_t *pc = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+        const char *tj = "[px]\nservices = [\"a\"]\n[service.a]\nurl = \"trojan+tcp://pw@0.0.0.0:0\"\n";
+        const char *vl = "[px]\nservices = [\"a\"]\n[service.a]\nurl = \"vless+tcp://b831381d-6324-4d53-ad4f-8cda48b30811@0.0.0.0:0\"\n";
+        int r1, r2;
+        px_cfg_init(pc);
+        r1 = px_cfg_load_toml(tj, tx_len(tj, 256), pc);
+        px_cfg_free(pc);
+        px_cfg_init(pc);
+        r2 = px_cfg_load_toml(vl, tx_len(vl, 256), pc);
+        px_cfg_free(pc);
+        mm_free(pc);
+        tk_ok(r1 == -EINVAL && r2 == -EINVAL, "plaintext-guard-public-bind-refused");
+    }
+
+    /* 8. Router server R (config file + API): chain A / chain B / direct / reject, rebinding, reload */
+    lr = build_router_toml(t_r, 8192, sports[0], sports[3], p_ca, p_chain, p_key, 0);
+    sy_write_file(p_rcfg, t_r, lr, 0600);
+    ra.toml = 0; ra.toml_len = 0; ra.cfg_path = p_rcfg; ra.log_file = p_rlog;
+    rpid = start_child(&ra, r_fds, rports, 4, "start-router-server");
+    tk_ok(s5_roundtrip(rports[0], "x.a.test", eports[0], "ROUTE-A-OK"), "router-a-test-via-chain-a-trojan");
+    tk_ok(s5_roundtrip(rports[0], "y.b.test", eports[0], "ROUTE-B-OK"), "router-b-test-via-chain-b-vless");
+    tk_ok(s5_roundtrip(rports[0], "direct.test", eports[0], "ROUTE-DIRECT-OK"), "router-direct-rule");
+    tk_ok(s5_open(rports[0], "blocked.test", eports[0]) < 0, "router-reject-rule");
+    tk_ok(s5_open(rports[0], "unmatched.test", eports[0]) < 0, "router-default-reject");
+    tk_ok(s5_open(rports[1], "rebind.test", eports[0]) < 0, "router-post-dns-cidr-recheck-blocks-rebinding");
+    {
+        const char *get = "GET /api/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer p4c-api-tok\r\n\r\n";
+        const char *rel = "POST /api/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-PX-API: 1\r\nAuthorization: Bearer p4c-api-tok\r\n\r\n";
+        char resp[8192];
+        long rl = 0;
+        int st = http_raw(rports[3], get, tx_len(get, 256), resp, (long)sizeof resp, &rl);
+        tk_ok(st == 200 && has(resp, rl, "trojan") && !has(resp, rl, TJR) && !has(resp, rl, TJ2) &&
+              !has(resp, rl, UUID2), "api-config-redacts-trojan-vless-secrets");
+        lr = build_router_toml(t_r, 8192, sports[0], sports[3], p_ca, p_chain, p_key, 1);
+        sy_write_file(p_rcfg, t_r, lr, 0600);
+        st = http_raw(rports[3], rel, tx_len(rel, 256), resp, (long)sizeof resp, &rl);
+        tk_ok(st == 200 && s5_open(rports[0], "x.a.test", eports[0]) < 0 &&
+              s5_roundtrip(rports[0], "y.b.test", eports[0], "ROUTE-B-AFTER-RELOAD"),
+              "api-reload-swaps-router-rules");
+    }
+
+    /* 9. Shutdown, logs, redaction */
+    stop_child(rpid, r_fds[0]);
+    stop_child(ppid, p_fds[0]);
+    stop_child(cpid, c_fds[0]);
+    stop_child(spid, s_fds[0]);
+    stop_child(epid, e_fds[0]);
+    {
+        long n = 0;
+        n += read_small_file(p_slog, lbuf + n, 131072 - n);
+        n += read_small_file(p_clog, lbuf + n, 131072 - n);
+        {
+            long pn = read_small_file(p_plog, lbuf + n, 131072 - n);
+            tk_ok(has(lbuf + n, pn, "private_target_refused") && has(lbuf + n, pn, "udp_session_cap") &&
+                  has(lbuf + n, pn, "stream_probe_fallback"),
+                  "server-logs-record-guard-cap-and-fallback");
+            n += pn;
+        }
+        {
+            long rn = read_small_file(p_rlog, lbuf + n, 131072 - n);
+            tk_ok(has(lbuf + n, rn, "router_reject") && has(lbuf + n, rn, "router_dns_rebind_blocked"),
+                  "router-logs-record-reject-and-rebind");
+            n += rn;
+        }
+        tk_ok(n > 0 && !has(lbuf, n, TJ1) && !has(lbuf, n, TJ2) && !has(lbuf, n, TJR) &&
+              !has(lbuf, n, UUID1) && !has(lbuf, n, UUID2),
+              "logs-never-contain-password-or-uuid");
+    }
+    sy_unlink(p_ca); sy_unlink(p_chain); sy_unlink(p_key);
+    sy_unlink(p_slog); sy_unlink(p_clog); sy_unlink(p_plog); sy_unlink(p_rlog); sy_unlink(p_rcfg);
+    mm_free(t_s); mm_free(t_c); mm_free(t_p); mm_free(t_r); mm_free(lbuf);
+    return tk_end("PX P4C", 0);
+}

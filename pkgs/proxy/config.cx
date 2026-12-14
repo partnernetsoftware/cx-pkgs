@@ -30,6 +30,15 @@
  *   timeout_ms = 10000
  *   idle_ms = 300000
  *   udp_ttl_ms = 60000
+ *   users = ["pw2", "pw3"]             # extra Trojan passwords / VLESS UUIDs (max 32 in total)
+ *   allow_private = false              # trojan/vless: permit loopback/link-local targets
+ *   allow_plaintext = false            # trojan/vless: non-TLS transport on a non-loopback bind
+ *   udp_sessions = 8                   # trojan/vless: per-connection UDP session cap (1..32)
+ *   router = "<router-name>"           # optional
+ *
+ *   [router.<name>]
+ *   rules = ["127.0.0.0/8 -> reject", "*.corp.example -> chain:corp", "udp:*:53 -> direct"]
+ *   default = "direct"                 # direct | reject | chain:<name>; every chain:<name> must be a [chain.<name>]
  */
 #pragma cx module config
 #pragma cx use mem.bytes
@@ -49,11 +58,14 @@
 #pragma cx use proxy.webapi
 #pragma cx use proxy.ingress
 #pragma cx use proxy.ss
+#pragma cx use proxy.router
 #pragma cx use url.url
 
 enum {
     PX_CFG_MAX_SERVICES = 8,
-    PX_RTCP_MAX_POOL = 4
+    PX_RTCP_MAX_POOL = 4,
+    PX_CFG_MAX_USERS = 32,
+    PX_CFG_USER_CAP = 256
 };
 
 typedef struct {
@@ -73,6 +85,10 @@ typedef struct {
     int pp_mode;                /* PX_PP_OFF|V1|V2|AUTO (default OFF) */
     int send_pp;                /* PX_PP_OFF|V1|V2 (default OFF) */
     px_ruleset_t *pp_trusted;   /* mandatory when pp_mode != OFF */
+    char *users;                /* optional owned [nusers][PX_CFG_USER_CAP] extra trojan/vless credentials */
+    int nusers;
+    px_router_t *router;        /* optional owned Router (first-match rules) */
+    px_chain_t *router_chains;  /* owned [PX_ROUTER_MAX_CHAINS], indexed by router chain_idx */
 } px_svc_cfg_t;
 
 typedef struct {
@@ -125,6 +141,52 @@ void px_cfg_init(px_cfg_t *cfg) {
     cfg->default_udp_ttl_ms = 60000;
 }
 
+/* Release the P4c per-service extras (credential list wiped first, router, router chains). */
+void px_cfg_free_svc_extras(px_svc_cfg_t *s) {
+    if (!s) return;
+    if (s->users) {
+        mm_fill(s->users, (unsigned long)(PX_CFG_MAX_USERS * PX_CFG_USER_CAP), 0,
+                (unsigned long)(PX_CFG_MAX_USERS * PX_CFG_USER_CAP));
+        mm_free(s->users);
+        s->users = 0;
+    }
+    s->nusers = 0;
+    if (s->router) { mm_free(s->router); s->router = 0; }
+    if (s->router_chains) { mm_free(s->router_chains); s->router_chains = 0; }
+}
+
+/* Deep-copy the P4c extras of SRC into DST (DST pointers are overwritten). 0 or -ENOMEM. */
+int px_cfg_copy_svc_extras(px_svc_cfg_t *dst, const px_svc_cfg_t *src) {
+    long ucap = (long)PX_CFG_MAX_USERS * PX_CFG_USER_CAP;
+    dst->users = 0;
+    dst->router = 0;
+    dst->router_chains = 0;
+    dst->nusers = 0;
+    if (src->users && src->nusers > 0) {
+        dst->users = (char *)mm_alloc(ucap);
+        if (!dst->users) return -ENOMEM;
+        mm_copy(dst->users, ucap, src->users, ucap);
+        dst->nusers = src->nusers;
+    }
+    if (src->router) {
+        dst->router = (px_router_t *)mm_alloc((long)sizeof(px_router_t));
+        if (!dst->router) { px_cfg_free_svc_extras(dst); return -ENOMEM; }
+        mm_copy(dst->router, (long)sizeof(px_router_t), src->router, (long)sizeof(px_router_t));
+    }
+    if (src->router_chains) {
+        long cl = (long)sizeof(px_chain_t) * PX_ROUTER_MAX_CHAINS;
+        dst->router_chains = (px_chain_t *)mm_alloc(cl);
+        if (!dst->router_chains) { px_cfg_free_svc_extras(dst); return -ENOMEM; }
+        mm_copy(dst->router_chains, cl, src->router_chains, cl);
+    }
+    return 0;
+}
+
+static int pxcfg_is_tls_transport(int l) {
+    return l == PX_L_TLS || l == PX_L_WSS || l == PX_L_MTLS || l == PX_L_MWSS ||
+           l == PX_L_H2 || l == PX_L_GRPC;
+}
+
 void px_cfg_free(px_cfg_t *cfg) {
     int i;
     if (!cfg) return;
@@ -137,6 +199,7 @@ void px_cfg_free(px_cfg_t *cfg) {
         if (s->pp_trusted) { mm_free(s->pp_trusted); s->pp_trusted = 0; }
         if (s->ingress) { mm_free(s->ingress); s->ingress = 0; }
         if (s->ha_chains) { mm_free(s->ha_chains); s->ha_chains = 0; }
+        px_cfg_free_svc_extras(s);
     }
     cfg->nservices = 0;
 }
@@ -207,8 +270,25 @@ int px_cfg_add_service(px_cfg_t *cfg, const char *name, const px_url_t *listener
         listener->handler != PX_H_SNI && listener->handler != PX_H_RTCP &&
         listener->handler != PX_H_UNIX && listener->handler != PX_H_RUNIX &&
         listener->handler != PX_H_SS && listener->handler != PX_H_SSU &&
-        listener->handler != PX_H_SSH) {
+        listener->handler != PX_H_SSH && listener->handler != PX_H_TROJAN &&
+        listener->handler != PX_H_VLESS) {
         return -EAFNOSUPPORT;
+    }
+    if (listener->handler == PX_H_TROJAN || listener->handler == PX_H_VLESS) {
+        int l = listener->listener;
+        /* Trojan/VLESS ride a stream transport that hands the handler a byte stream
+         * (H2/H2C listeners are HTTP/2 CONNECT proxies, not transports). */
+        if (l != PX_L_TCP && l != PX_L_TLS && l != PX_L_WS && l != PX_L_WSS &&
+            l != PX_L_MTCP && l != PX_L_MTLS && l != PX_L_MWS && l != PX_L_MWSS &&
+            l != PX_L_GRPC && l != PX_L_GRPCC) {
+            return -EAFNOSUPPORT;
+        }
+        /* Plaintext guard: credentials travel in clear without TLS, so a non-TLS listener binds
+         * loopback only (reverse-proxy TLS termination) unless allow_plaintext=true. */
+        if (!pxcfg_is_tls_transport(l) && !px_host_is_loopback(listener->host) &&
+            !listener->allow_plaintext) {
+            return -EINVAL;
+        }
     }
     if (listener->handler == PX_H_SS || listener->handler == PX_H_SSU) {
         px_ss_cfg_t tmp_ss;
@@ -551,6 +631,47 @@ static int pxcfg_load_ingress(const toml_doc_t *doc, const char *name, long nlen
     return 0;
 }
 
+/* Load [router.<name>]: ordered rules plus default; every chain:<name> must resolve to a
+ * [chain.<name>] section (a dangling reference fails the whole load). */
+static int pxcfg_load_router(const toml_doc_t *doc, const char *name, long nlen,
+                             px_router_t **rt_out, px_chain_t **chains_out) {
+    char nb[112], sec[128];
+    const char *sv = 0;
+    long sl = 0;
+    int n, i, rc;
+    px_router_t *rt;
+    px_chain_t *chains = 0;
+    if (nlen <= 0 || nlen > 100) return -EINVAL;
+    if (pxcfg_copy(nb, (long)sizeof nb, name, nlen) != 0) return -EINVAL;
+    tx_fmt(sec, (unsigned long)sizeof sec, "router.%s", nb);
+    n = toml_get_array_len(doc, sec, "rules");
+    if (n < 0 && toml_get_str(doc, sec, "default", &sv, &sl) != 0) return -ENOENT;
+    rt = (px_router_t *)mm_zalloc((long)sizeof(px_router_t));
+    if (!rt) return -ENOMEM;
+    px_router_init(rt);
+    for (i = 0; i < n; i++) {
+        if (toml_get_array_str(doc, sec, "rules", i, &sv, &sl) != 0) { mm_free(rt); return -EINVAL; }
+        rc = px_router_add_rule(rt, sv, sl);
+        if (rc != 0) { mm_free(rt); return rc; }
+    }
+    if (toml_get_str(doc, sec, "default", &sv, &sl) == 0) {
+        rc = px_router_set_default(rt, sv, sl);
+        if (rc != 0) { mm_free(rt); return rc; }
+    }
+    if (rt->nchains > 0) {
+        chains = (px_chain_t *)mm_zalloc((long)sizeof(px_chain_t) * PX_ROUTER_MAX_CHAINS);
+        if (!chains) { mm_free(rt); return -ENOMEM; }
+        for (i = 0; i < rt->nchains; i++) {
+            rc = pxcfg_load_chain(doc, rt->chain_names[i], tx_len(rt->chain_names[i], PX_ROUTER_NAME_MAX - 1),
+                                  &chains[i]);
+            if (rc != 0) { mm_free(chains); mm_free(rt); return rc; }
+        }
+    }
+    *rt_out = rt;
+    *chains_out = chains;
+    return 0;
+}
+
 static int pxcfg_apply_auth(const toml_doc_t *doc, const char *auth_name, long alen, px_url_t *u) {
     char name[112], sec[128];
     const char *us = 0, *ps = 0;
@@ -755,11 +876,17 @@ int px_cfg_load_toml(const char *src, long len, px_cfg_t *cfg) {
                 u->max_streams = (int)iv;
             }
             if (toml_get_int(&doc, ssec, "sni_port", &iv) == 0 && iv >= 1 && iv <= 65535) u->sni_port = (int)iv;
+            if (toml_get_int(&doc, ssec, "udp_sessions", &iv) == 0) {
+                if (iv < 1 || iv > 32) { mm_free(u); mm_free(ch); toml_free(&doc); return -EINVAL; }
+                u->udp_sessions = (int)iv;
+            }
             {
                 int bv = 0;
                 const char *tv = 0;
                 long tl = 0;
                 if (toml_get_bool(&doc, ssec, "bind", &bv) == 0) u->allow_bind = bv ? 1 : 0;
+                if (toml_get_bool(&doc, ssec, "allow_private", &bv) == 0) u->allow_private = bv ? 1 : 0;
+                if (toml_get_bool(&doc, ssec, "allow_plaintext", &bv) == 0) u->allow_plaintext = bv ? 1 : 0;
                 if (toml_get_str(&doc, ssec, "cert", &tv, &tl) == 0) {
                     if (pxcfg_copy(u->cert_path, PX_URL_MAX_HOST, tv, tl) != 0) {
                         mm_free(u); mm_free(ch); toml_free(&doc); return -ERANGE;
@@ -850,6 +977,31 @@ int px_cfg_load_toml(const char *src, long len, px_cfg_t *cfg) {
                 if (toml_get_str(&doc, ssec, "ingress", &rv, &rlen) == 0) {
                     rc = pxcfg_load_ingress(&doc, rv, rlen, &sc->ingress);
                     if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                if (toml_get_str(&doc, ssec, "router", &rv, &rlen) == 0) {
+                    rc = pxcfg_load_router(&doc, rv, rlen, &sc->router, &sc->router_chains);
+                    if (rc != 0) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return rc; }
+                }
+                {
+                    int nu = toml_get_array_len(&doc, ssec, "users");
+                    if (nu > 0) {
+                        int ui;
+                        if (nu > PX_CFG_MAX_USERS ||
+                            (sc->listener.handler != PX_H_TROJAN && sc->listener.handler != PX_H_VLESS)) {
+                            mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return -EINVAL;
+                        }
+                        sc->users = (char *)mm_zalloc((long)PX_CFG_MAX_USERS * PX_CFG_USER_CAP);
+                        if (!sc->users) { mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return -ENOMEM; }
+                        for (ui = 0; ui < nu; ui++) {
+                            const char *uv = 0;
+                            long ul = 0;
+                            if (toml_get_array_str(&doc, ssec, "users", ui, &uv, &ul) != 0 || ul <= 0 ||
+                                pxcfg_copy(sc->users + (long)ui * PX_CFG_USER_CAP, PX_CFG_USER_CAP, uv, ul) != 0) {
+                                mm_free(u); mm_free(ch); toml_free(&doc); px_cfg_free(cfg); return -EINVAL;
+                            }
+                        }
+                        sc->nusers = nu;
+                    }
                 }
                 sc->rtcp_pool = 1;
                 if (toml_get_int(&doc, ssec, "rtcp_pool", &iv) == 0) {

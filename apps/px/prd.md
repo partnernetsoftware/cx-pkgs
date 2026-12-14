@@ -38,7 +38,7 @@ The mainline goal of `px` is complete parity with the GOST v3 (`gost.run`) proto
 
 Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in weighted progress), `Planned` (scheduled by phase).
 
-### 2.0 Parity Summary (updated at the close of each phase; P4b)
+### 2.0 Parity Summary (updated at the close of each phase; P4c)
 
 | Category | Total | Strict Done (1.0) | Partial (0.5) | Planned (0.0) | Strict % | Weighted % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -46,8 +46,8 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | Listeners | 27 | 12 | 1 | 14 | 44.4% | 46.3% |
 | Dialers | 21 | 12 | 0 | 9 | 57.1% | 57.1% |
 | Connectors | 11 | 8 | 1 | 2 | 72.7% | 77.3% |
-| Core Mechanisms | 19 | 11 | 5 | 3 | 57.9% | 71.1% |
-| **Total** | **99** | **54** | **8** | **37** | **54.5%** | **58.6%** |
+| Core Mechanisms | 19 | 13 | 5 | 1 | 68.4% | 81.6% |
+| **Total** | **99** | **56** | **8** | **35** | **56.6%** | **60.6%** |
 
 ### 2.1 Handlers (21 / 21 GOST v3 Handlers)
 
@@ -158,13 +158,13 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | Forwarder & Port Range | Multi-target forwarding + `-L tcp://:8000-8003/...` ranges | Partial (multi-target Done; ranges P3) | P1 / P3 |
 | Auth (`auther`) | Constant-time Basic / SOCKS5 / Relay / protocol auth + file reload | Partial (inline Done; reload P3) | P1 / P3 |
 | Selector & Health Probe | `round` / `rand` / `fifo` / `hash` + `maxFails` / `failTimeout` / active probe | Done | P1 / P3a |
-| Matcher | Rule matching by host, CIDR, port, network for hop/route selection | Planned | P3b |
+| Matcher | Rule matching by host, CIDR, port, network for hop/route selection (`[!][tcp:\|udp:]<cidr\|domain\|*.suffix\|*>[:port]`) | Done | P4c |
 | Bypass | Allow/deny/direct destination rules (CIDR, exact/wildcard domain, reverse match, post-DNS rebinding guard) | Done | P3a |
 | Admission | Client source IP allowlist / denylist (socket peer & verified PROXY src) | Done | P3a |
 | Limiter | Connection cap (`--max-conns`) + non-blocking per-service/per-client bandwidth & conn rate token buckets | Done | P1 / P3a |
 | Resolver | Custom DNS client: single-fd non-blocking UDP mux + TC=1 TCP fallback + TTL/negative cache Done; DoT/DoH in P3b/P4 | Partial (UDP/TCP + cache Done; DoT/DoH P3b) | P3a / P3b |
 | Hosts | Static host-to-IP mapping table (inline + hosts file, multi-IP round-robin) | Done | P3a |
-| Router | Destination CIDR/domain routing table (multi-chain / direct / reject) | Planned | P3 |
+| Router | Destination CIDR/domain routing table (multi-chain / direct / reject, post-DNS CIDR recheck, atomic reload) | Done | P4c |
 | Ingress | Reverse proxy / tunnel hostname-to-endpoint mapping (exact/wildcard/catch-all + HA selector failover) | Done | P3b-2 |
 | Reverse Proxy Tunnel + HA | Multi-tunnel SOCKS5 BIND HA pool + multi-chain failover Done; Relay TunnelID pending P2b-2 | Partial (multi-tunnel HA Done; Relay TunnelID P2b-2) | P3b-2 / P2b-2 |
 | Probe Resistance | Active-probe fallback (`fallback=host:port` on non-TLS / TLS 1.2 Done; auth-failure static response P3) | Partial (`fallback` Done; auth-failure P3) | P2c / P3 |
@@ -192,8 +192,8 @@ Every protocol below is implemented clean-room from its public specification. Re
 | Configurable TLS Profile | RFC 8446 extension/group/ALPN negotiation | IETF RFC | Parameterized TLS 1.3 ClientHello builder | P3 |
 | Shadowsocks AEAD | SIP004 / SIP007 (`shadowsocks.org` specs) | CC0-1.0 spec / MIT-Apache ref | HKDF-SHA1, AES-128/256-GCM, ChaCha20-Poly1305, MD5 (legacy EVP_BytesToKey quarantined to `proxy.ss`) | P4a (Done) |
 | Shadowsocks 2022 | SIP022 (`shadowsocks.org/doc/sip022.html`, `Shadowsocks-NET/shadowsocks-specs`) | CC0-1.0 spec | BLAKE3 (KDF + keyed hash), AES-128/256-GCM, AES-ECB (UDP header), ChaCha20-Poly1305, XChaCha20-Poly1305 | P4a (Done) |
-| Trojan | Trojan Protocol public spec (`trojan-gfw` protocol doc) | GPL-3.0 ref (clean-room spec) | TLS 1.3, SHA-224 hex, HTTP/TCP fallback | P4 |
-| VLESS (+ Vision / REALITY) | Project X VLESS / XTLS Vision / REALITY public protocol docs (`xtls.github.io`; REALITY connects to user-configured site, no default host) | MPL-2.0 ref (clean-room spec) | TLS 1.3, UUID, X25519 + HKDF + AES-GCM (REALITY ServerHello/SessionID auth) | P4 |
+| Trojan | Trojan Protocol public spec (`trojan-gfw` protocol doc) | GPL-3.0 ref (clean-room spec) | TLS 1.3, SHA-224 hex, HTTP/TCP fallback | P4c (Done: client + server, TCP + UDP, TLS / WSS / gRPC) |
+| VLESS (+ Vision / REALITY) | Project X VLESS / XTLS Vision / REALITY public protocol docs (`xtls.github.io`; REALITY connects to user-configured site, no default host) | MPL-2.0 ref (clean-room spec) | TLS 1.3, UUID, X25519 + HKDF + AES-GCM (REALITY ServerHello/SessionID auth) | P4c (standard v0 Done) / P4d (Vision, REALITY) |
 | VMess AEAD | V2Fly / Project X VMess AEAD public protocol docs | MIT ref (clean-room spec) | SHA-256, SHAKE128, KDF, AES-128-GCM, ChaCha20-Poly1305, CRC32, FNV1a | P4 |
 | AnyTLS | AnyTLS public protocol specification (`anytls/anytls-go` protocol doc; **Spec TBD** for full wire details) | MIT ref (clean-room spec) | TLS 1.3, SHA-256, session multiplexing & padding framing | P4 |
 | XHTTP (SplitHTTP) & HTTPUpgrade | Project X XHTTP / HTTPUpgrade public transport docs (`xtls.github.io`; **Spec TBD** for SplitHTTP edge cases) | MPL-2.0 ref (clean-room spec) | HTTP/1.1, HTTP/2, HTTP/3 stream framing (zero new crypto) | P3 / P4 |

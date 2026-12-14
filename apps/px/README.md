@@ -52,7 +52,10 @@
 | Shadowsocks AEAD & 2022 UDP (`ssu://`, anti-amplification silent drop) | `px -L ssu://2022-blake3-chacha20-poly1305:<b64>@:8388` | P4a |
 | KCP reliable-UDP transport (`*+kcp://`, optional AEAD, anti-amplification) | `px -L socks5+kcp://:8388?crypt=aes-256-gcm&psk=secret` | P4b |
 | Hardened SSHv2 tunnel-only server/client (`sshd://`, `ssh://`, `direct-tcpip`, opt-in `tcpip-forward`) | `px -L sshd://u:p@:2222?key=host.pem` / `-F ssh://u:p@host:2222?hostkey=<64-hex>` | P4b |
-| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2 + P4a + P4b |
+| Trojan server/client over TLS, WSS, gRPC (TCP + UDP, multi-user, probe fallback, private-target guard) | `px -L 'trojan://pass@:443?cert=c.pem&key=k.pem&fallback=127.0.0.1:80'` / `-F 'trojan://pass@host:443?ca=ca.pem'` | P4c |
+| VLESS standard v0 server/client over TLS, WSS, gRPC (TCP + UDP, multi-UUID) | `px -L 'vless://<uuid>@:443?cert=c.pem&key=k.pem'` / `-F 'vless+wss://<uuid>@host:443/ws?ca=ca.pem'` | P4c |
+| Router: first-match rules to direct / reject / named chain, post-DNS CIDR recheck | TOML `[router.<name>]` + `router = "<name>"` | P4c |
+| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2 + P4a + P4b + P4c |
 
 ## Query & TOML Parameters
 
@@ -125,6 +128,11 @@ cx pkgs/proxy/check-ssh.cx
 cx apps/px/tests/check-px-p4a.cx
 cx apps/px/tests/check-px-drain.cx
 cx apps/px/tests/check-px-p4b.cx
+cx pkgs/crypto/check-sha224.cx
+cx pkgs/proxy/check-trojan.cx
+cx pkgs/proxy/check-vless.cx
+cx pkgs/proxy/check-router.cx
+cx apps/px/tests/check-px-p4c.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)

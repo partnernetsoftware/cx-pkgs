@@ -1,0 +1,264 @@
+/* proxy.trojan -- Trojan protocol request and UDP framing codecs (server & client).
+ *
+ * Pure memory streaming codecs (no direct socket I/O) so both event loops and
+ * byte-by-byte unit tests drive them identically.
+ *
+ * Wire format (public Trojan protocol description):
+ *   request  = HEX56(SHA224(password)) CRLF CMD(1) ATYP(1) ADDR PORT(2,BE) CRLF payload...
+ *   udp pkt  = ATYP(1) ADDR PORT(2,BE) LENGTH(2,BE) CRLF PAYLOAD[LENGTH]
+ *   CMD 0x01 CONNECT, 0x03 UDP ASSOCIATE; ATYP 0x01 IPv4(4), 0x03 domain(len+bytes), 0x04 IPv6(16).
+ *
+ * Invariants:
+ *   - Password hashes are stored as 56 lowercase hex bytes; incoming hashes are compared
+ *     verbatim (never case-folded) with crypto.ct against every configured slot, without
+ *     early exit, so timing does not reveal which user (if any) matched.
+ *   - Active-probe resistance: a short buffer (< 58 bytes) holding "\r\n\r\n" is rejected at
+ *     once (-EBADMSG) so an HTTP probe falls back immediately; a wrong hash is -EACCES; any
+ *     other malformed header is -EBADMSG; an incomplete but so-far-valid header is 0.
+ *   - Domains are 1..255 bytes with no control bytes (< 0x20, 0x7f); port 0 is invalid.
+ *   - Literal IPv4/IPv6 hosts encode as ATYP 1/4, everything else as ATYP 3 (domain).
+ *   - Decoded hosts: IPv4 dotted text, IPv6 text without brackets, domains verbatim.
+ */
+#pragma cx module trojan
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use crypto.ct
+#pragma cx use crypto.sha224
+#pragma cx use sysx.net
+
+enum { PX_TROJAN_MAX_USERS = 32, PX_TROJAN_HEX_LEN = 56 };
+
+static const int PX_TROJAN_CMD_CONNECT = 1;
+static const int PX_TROJAN_CMD_UDP = 3;
+static const int PX_TROJAN_UDP_MAX = 65507;
+
+static const int TJ_ATYP_V4 = 1;
+static const int TJ_ATYP_DOMAIN = 3;
+static const int TJ_ATYP_V6 = 4;
+static const int TJ_HDR_MIN = 58;              /* hex56 + CRLF */
+
+typedef struct { unsigned char hex[PX_TROJAN_MAX_USERS][PX_TROJAN_HEX_LEN]; int n; } px_trojan_auth_t;
+typedef struct { int cmd; char host[256]; int port; } px_trojan_req_t;
+
+void px_trojan_auth_init(px_trojan_auth_t *a) {
+    if (!a) return;
+    cs_ct_wipe(a, (long)sizeof(*a));
+}
+
+void px_trojan_auth_wipe(px_trojan_auth_t *a) {
+    if (!a) return;
+    cs_ct_wipe(a, (long)sizeof(*a));
+}
+
+int px_trojan_pass_hex(const char *pass, long plen, char out56[56]) {
+    char hex[57];
+    if (!pass || plen <= 0 || !out56) return -EINVAL;
+    if (cs_sha224_hex(pass, plen, hex) != 0) return -EINVAL;
+    mm_copy(out56, PX_TROJAN_HEX_LEN, hex, PX_TROJAN_HEX_LEN);
+    cs_ct_wipe(hex, (long)sizeof hex);
+    return 0;
+}
+
+int px_trojan_auth_add(px_trojan_auth_t *a, const char *pass, long plen) {
+    int r;
+    if (!a || !pass || plen <= 0) return -EINVAL;
+    if (a->n < 0 || a->n >= PX_TROJAN_MAX_USERS) return -ENOSPC;
+    r = px_trojan_pass_hex(pass, plen, (char *)a->hex[a->n]);
+    if (r != 0) return r;
+    a->n++;
+    return 0;
+}
+
+static int tj_domain_ok(const unsigned char *d, long n) {
+    long i;
+    if (n < 1 || n > 255) return 0;
+    for (i = 0; i < n; i++) {
+        if (d[i] < 0x20 || d[i] == 0x7f) return 0;
+    }
+    return 1;
+}
+
+/* Text of a raw v4/v6 address without port or brackets. 0 ok, -ENOSPC when HCAP is too small. */
+static int tj_fmt_ip(int family, const unsigned char *ip, char *host, long hcap) {
+    sy_addr_t a;
+    char fmt[96];
+    long fl, s, e;
+    cs_ct_wipe(&a, (long)sizeof a);
+    a.family = family;
+    mm_copy(a.ip, 16, ip, family == SY_AF_INET4 ? 4 : 16);
+    fl = sy_addr_fmt(&a, fmt, (int)sizeof fmt);
+    if (fl <= 0) return -EINVAL;
+    if (family == SY_AF_INET6) {
+        s = 1;
+        e = tx_chr(fmt, fl, ']');
+    } else {
+        s = 0;
+        e = tx_rchr(fmt, fl, ':');
+    }
+    if (e <= s) return -EINVAL;
+    if (tx_copy(host, hcap, fmt + s, e - s) != 0) return -ENOSPC;
+    return 0;
+}
+
+/* ATYP ADDR PORT at buf[0..len). 0 need more, 1 ok (*consumed), -EBADMSG, -ENOSPC (hcap). */
+static int tj_parse_addr(const unsigned char *buf, long len, char *host, long hcap, int *port, long *consumed) {
+    int atyp, p, r;
+    long alen, need;
+    if (len < 1) return 0;
+    atyp = buf[0];
+    if (atyp == TJ_ATYP_V4) alen = 4;
+    else if (atyp == TJ_ATYP_V6) alen = 16;
+    else if (atyp == TJ_ATYP_DOMAIN) {
+        if (len < 2) return 0;
+        alen = buf[1];
+        if (alen == 0) return -EBADMSG;
+        alen += 1;
+    } else return -EBADMSG;
+    need = 1 + alen + 2;
+    if (len < need) return 0;
+    p = ((int)buf[1 + alen] << 8) | (int)buf[2 + alen];
+    if (p == 0) return -EBADMSG;
+    if (atyp == TJ_ATYP_DOMAIN) {
+        if (!tj_domain_ok(buf + 2, alen - 1)) return -EBADMSG;
+        if (tx_copy(host, hcap, (const char *)(buf + 2), alen - 1) != 0) return -ENOSPC;
+    } else {
+        r = tj_fmt_ip(atyp == TJ_ATYP_V4 ? SY_AF_INET4 : SY_AF_INET6, buf + 1, host, hcap);
+        if (r < 0) return r;
+    }
+    *port = p;
+    *consumed = need;
+    return 1;
+}
+
+/* Encode ATYP ADDR PORT for HOST into out. Bytes written, -EINVAL, -ENOSPC. */
+static long tj_put_addr(const char *host, int port, unsigned char *out, long cap) {
+    sy_addr_t a;
+    long hlen, n;
+    if (!host || !host[0] || port < 1 || port > 65535) return -EINVAL;
+    if (sy_addr_parse(&a, host, port) == 0 && (a.family == SY_AF_INET4 || a.family == SY_AF_INET6)) {
+        long al = a.family == SY_AF_INET4 ? 4 : 16;
+        n = 1 + al + 2;
+        if (cap < n) return -ENOSPC;
+        out[0] = (unsigned char)(a.family == SY_AF_INET4 ? TJ_ATYP_V4 : TJ_ATYP_V6);
+        mm_copy(out + 1, cap - 1, a.ip, al);
+    } else {
+        hlen = tx_len(host, 256);
+        if (!tj_domain_ok((const unsigned char *)host, hlen)) return -EINVAL;
+        n = 2 + hlen + 2;
+        if (cap < n) return -ENOSPC;
+        out[0] = (unsigned char)TJ_ATYP_DOMAIN;
+        out[1] = (unsigned char)hlen;
+        mm_copy(out + 2, cap - 2, host, hlen);
+    }
+    out[n - 2] = (unsigned char)((port >> 8) & 0xff);
+    out[n - 1] = (unsigned char)(port & 0xff);
+    return n;
+}
+
+int px_trojan_parse_req(const px_trojan_auth_t *a, const unsigned char *buf, long len, px_trojan_req_t *out, long *consumed) {
+    int i, ok = 0, cmd, port = 0, r;
+    long acons = 0, off, need;
+    if (!a || !buf || len < 0 || !out || !consumed) return -EINVAL;
+    if (len < TJ_HDR_MIN) {
+        if (tx_find((const char *)buf, len, "\r\n\r\n", 4) >= 0) return -EBADMSG;
+        return 0;
+    }
+    for (i = 0; i < PX_TROJAN_MAX_USERS; i++) {
+        ok |= cs_ct_eq(buf, a->hex[i], PX_TROJAN_HEX_LEN) & (i < a->n);
+    }
+    if (!ok) return -EACCES;
+    if (buf[56] != '\r' || buf[57] != '\n') return -EBADMSG;
+    if (len < 59) return 0;
+    cmd = buf[58];
+    if (cmd != PX_TROJAN_CMD_CONNECT && cmd != PX_TROJAN_CMD_UDP) return -EBADMSG;
+    off = 59;
+    r = tj_parse_addr(buf + off, len - off, out->host, (long)sizeof out->host, &port, &acons);
+    if (r <= 0) return r;
+    off += acons;
+    need = off + 2;
+    if (len > off && buf[off] != '\r') return -EBADMSG;
+    if (len > off + 1 && buf[off + 1] != '\n') return -EBADMSG;
+    if (len < need) return 0;
+    out->cmd = cmd;
+    out->port = port;
+    *consumed = need;
+    return 1;
+}
+
+long px_trojan_build_req(const char hex56[56], int cmd, const char *host, int port, unsigned char *out, long cap) {
+    long n;
+    if (!hex56 || !out || cap < 0) return -EINVAL;
+    if (cmd != PX_TROJAN_CMD_CONNECT && cmd != PX_TROJAN_CMD_UDP) return -EINVAL;
+    if (cap < TJ_HDR_MIN + 1) {
+        n = tj_put_addr(host, port, out, 0);
+        return n == -EINVAL ? n : -ENOSPC;
+    }
+    mm_copy(out, cap, hex56, PX_TROJAN_HEX_LEN);
+    out[56] = '\r';
+    out[57] = '\n';
+    out[58] = (unsigned char)cmd;
+    n = tj_put_addr(host, port, out + 59, cap - 59);
+    if (n < 0) return n;
+    n += 59;
+    if (cap < n + 2) return -ENOSPC;
+    out[n] = '\r';
+    out[n + 1] = '\n';
+    return n + 2;
+}
+
+/* LENGTH(2) CRLF PAYLOAD after an already-written address of N bytes. */
+static long tj_udp_tail(long n, const unsigned char *pl, long plen, unsigned char *out, long cap) {
+    if (cap < n + 4 + plen) return -ENOSPC;
+    out[n] = (unsigned char)((plen >> 8) & 0xff);
+    out[n + 1] = (unsigned char)(plen & 0xff);
+    out[n + 2] = '\r';
+    out[n + 3] = '\n';
+    if (plen > 0) mm_copy(out + n + 4, cap - n - 4, pl, plen);
+    return n + 4 + plen;
+}
+
+long px_trojan_udp_encode(const char *host, int port, const unsigned char *pl, long plen, unsigned char *out, long cap) {
+    long n;
+    if (!out || cap < 0 || plen < 0 || plen > PX_TROJAN_UDP_MAX || (plen > 0 && !pl)) return -EINVAL;
+    n = tj_put_addr(host, port, out, cap);
+    if (n < 0) return n;
+    return tj_udp_tail(n, pl, plen, out, cap);
+}
+
+long px_trojan_udp_encode_addr(const sy_addr_t *from, const unsigned char *pl, long plen, unsigned char *out, long cap) {
+    long al, n;
+    if (!from || !out || cap < 0 || plen < 0 || plen > PX_TROJAN_UDP_MAX || (plen > 0 && !pl)) return -EINVAL;
+    if (from->port < 1 || from->port > 65535) return -EINVAL;
+    if (from->family == SY_AF_INET4) al = 4;
+    else if (from->family == SY_AF_INET6) al = 16;
+    else return -EAFNOSUPPORT;
+    n = 1 + al + 2;
+    if (cap < n) return -ENOSPC;
+    out[0] = (unsigned char)(al == 4 ? TJ_ATYP_V4 : TJ_ATYP_V6);
+    mm_copy(out + 1, cap - 1, from->ip, al);
+    out[n - 2] = (unsigned char)((from->port >> 8) & 0xff);
+    out[n - 1] = (unsigned char)(from->port & 0xff);
+    return tj_udp_tail(n, pl, plen, out, cap);
+}
+
+int px_trojan_udp_decode(const unsigned char *buf, long len, char *host, long hcap, int *port, const unsigned char **pl, long *plen, long *consumed) {
+    int r, p = 0;
+    long acons = 0, off, length;
+    if (!buf || len < 0 || !host || hcap <= 0 || !port || !pl || !plen || !consumed) return -EINVAL;
+    r = tj_parse_addr(buf, len, host, hcap, &p, &acons);
+    if (r <= 0) return r;
+    off = acons;
+    if (len < off + 2) return 0;
+    length = ((long)buf[off] << 8) | (long)buf[off + 1];
+    if (length > PX_TROJAN_UDP_MAX) return -EBADMSG;
+    off += 2;
+    if (len > off && buf[off] != '\r') return -EBADMSG;
+    if (len > off + 1 && buf[off + 1] != '\n') return -EBADMSG;
+    off += 2;
+    if (len < off + length) return 0;
+    *port = p;
+    *pl = buf + off;
+    *plen = length;
+    *consumed = off + length;
+    return 1;
+}

@@ -1,0 +1,288 @@
+/* proxy.vless -- VLESS v0 request/response header and UDP-over-stream codecs.
+ *
+ * Pure memory streaming codecs (no direct socket I/O) so both event loops and
+ * byte-by-byte unit tests drive them identically.
+ *
+ * Wire format (public Project X VLESS v0 description):
+ *   request  = Ver(0x00) UUID(16) AddonsLen(1) Addons Cmd(1) Port(2,BE) Atyp(1) Addr, then payload
+ *              Cmd: 0x01 TCP, 0x02 UDP (0x03 mux unsupported)
+ *              Atyp: 0x01 IPv4(4), 0x02 domain(len(1)+bytes), 0x03 IPv6(16) -- Port precedes Atyp
+ *   response = Ver(0x00) AddonsLen(1) Addons, then payload
+ *   UDP (Cmd 0x02) = sequence of Length(2,BE) Datagram, Length <= 65507, one fixed target per stream
+ *
+ * Invariants:
+ *   - Parsers return 0 need more, 1 complete (with *consumed = header bytes), <0 errno.
+ *   - Active-probe resistance: a non-zero first byte is -EBADMSG at len 1; the UUID is judged only
+ *     once all 16 bytes are present, by a constant-time scan over every user slot (no early exit);
+ *     no match (including zero users) is -EACCES.
+ *   - Addons (AddonsLen != 0, e.g. Vision), mux, unknown Atyp, port 0 and domains that are empty or
+ *     contain NUL / control bytes / DEL are refused with -EBADMSG.
+ *   - Host text: IPv4 dotted quad, IPv6 without brackets (sy_addr_parse round-trips), domain verbatim.
+ *   - Builders return bytes written, -EINVAL on bad arguments, -ENOSPC when cap is too small.
+ *   - UUID secrets are wiped from scratch buffers; px_vless_auth_wipe clears the whole user table.
+ */
+#pragma cx module vless
+#pragma cx use mem.bytes
+#pragma cx use crypto.ct
+#pragma cx use sysx.net
+
+enum { PX_VLESS_MAX_USERS = 32 };
+
+static const int PX_VLESS_CMD_TCP = 1;
+static const int PX_VLESS_CMD_UDP = 2;
+static const int PX_VLESS_UDP_MAX = 65507;
+
+static const int VL_VER = 0x00;
+static const int VL_ATYP_V4 = 0x01;
+static const int VL_ATYP_DOMAIN = 0x02;
+static const int VL_ATYP_V6 = 0x03;
+static const int VL_HDR_FIXED = 22; /* Ver + UUID + AddonsLen + Cmd + Port + Atyp */
+
+typedef struct {
+    unsigned char id[PX_VLESS_MAX_USERS][16];
+    int n;
+} px_vless_auth_t;
+
+typedef struct {
+    int cmd;
+    char host[256];
+    int port;
+} px_vless_req_t;
+
+static int vl_hex(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int vl_domain_byte_ok(int c) {
+    return c >= 0x20 && c != 0x7f;
+}
+
+/* Canonical 8-4-4-4-12 (36 chars) or bare 32 hex digits, case-insensitive. */
+int px_vless_parse_uuid(const char *s, long n, unsigned char out16[16]) {
+    unsigned char tmp[16];
+    long i;
+    int k = 0, hi = -1, dashed;
+    if (!s || !out16) return -EINVAL;
+    if (n == 36) dashed = 1;
+    else if (n == 32) dashed = 0;
+    else return -EINVAL;
+    for (i = 0; i < n; i++) {
+        int v;
+        if (dashed && (i == 8 || i == 13 || i == 18 || i == 23)) {
+            if (s[i] != '-') { cs_ct_wipe(tmp, 16); return -EINVAL; }
+            continue;
+        }
+        v = vl_hex((unsigned char)s[i]);
+        if (v < 0) { cs_ct_wipe(tmp, 16); return -EINVAL; }
+        if (hi < 0) hi = v;
+        else { tmp[k++] = (unsigned char)((hi << 4) | v); hi = -1; }
+    }
+    mm_copy(out16, 16, tmp, 16);
+    cs_ct_wipe(tmp, 16);
+    return 0;
+}
+
+void px_vless_auth_init(px_vless_auth_t *a) {
+    if (!a) return;
+    cs_ct_wipe(a, (long)sizeof(*a));
+}
+
+int px_vless_auth_add(px_vless_auth_t *a, const char *s, long n) {
+    unsigned char id[16];
+    if (!a || a->n < 0 || a->n > PX_VLESS_MAX_USERS) return -EINVAL;
+    if (px_vless_parse_uuid(s, n, id) != 0) return -EINVAL;
+    if (a->n == PX_VLESS_MAX_USERS) { cs_ct_wipe(id, 16); return -ENOSPC; }
+    mm_copy(a->id[a->n], 16, id, 16);
+    cs_ct_wipe(id, 16);
+    a->n++;
+    return 0;
+}
+
+void px_vless_auth_wipe(px_vless_auth_t *a) {
+    if (!a) return;
+    cs_ct_wipe(a, (long)sizeof(*a));
+}
+
+/* 1 when ID equals any configured user. Visits every slot; liveness is a mask, not a branch. */
+static int vl_auth_match(const px_vless_auth_t *a, const unsigned char *id) {
+    int i, hit = 0, n = a->n;
+    for (i = 0; i < PX_VLESS_MAX_USERS; i++) {
+        int live = (int)(((unsigned)(i - n)) >> 31); /* 1 iff i < n */
+        hit |= cs_ct_eq(a->id[i], id, 16) & live;
+    }
+    return hit;
+}
+
+static long vl_put_u8dec(char *o, unsigned v) {
+    long k = 0;
+    if (v >= 100) o[k++] = (char)('0' + v / 100);
+    if (v >= 10) o[k++] = (char)('0' + (v / 10) % 10);
+    o[k++] = (char)('0' + v % 10);
+    return k;
+}
+
+static void vl_fmt_v4(char *host, const unsigned char *ip) {
+    long k = 0;
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (i) host[k++] = '.';
+        k += vl_put_u8dec(host + k, ip[i]);
+    }
+    host[k] = 0;
+}
+
+static int vl_fmt_v6(char *host, long cap, const unsigned char *ip) {
+    sy_addr_t a;
+    char fmt[96];
+    int fl;
+    long rb = 1;
+    mm_fill(&a, (long)sizeof(a), 0, (long)sizeof(a));
+    a.family = SY_AF_INET6;
+    a.port = 1;
+    mm_copy(a.ip, 16, ip, 16);
+    fl = sy_addr_fmt(&a, fmt, (int)sizeof(fmt));
+    if (fl <= 2 || fmt[0] != '[') return -EBADMSG;
+    while (rb < fl && fmt[rb] != ']') rb++;
+    if (rb >= fl || rb <= 1 || rb - 1 >= cap) return -EBADMSG;
+    mm_copy(host, cap, fmt + 1, rb - 1);
+    host[rb - 1] = 0;
+    return 0;
+}
+
+int px_vless_parse_req(const px_vless_auth_t *a, const unsigned char *buf, long len,
+                       px_vless_req_t *out, long *consumed) {
+    int cmd, port, atyp;
+    long need;
+    if (!a || !buf || !out || !consumed || len < 0) return -EINVAL;
+    if (len < 1) return 0;
+    if (buf[0] != VL_VER) return -EBADMSG;
+    if (len < 17) return 0;
+    if (!vl_auth_match(a, buf + 1)) return -EACCES;
+    if (len < 18) return 0;
+    if (buf[17] != 0) return -EBADMSG;
+    if (len < 19) return 0;
+    cmd = buf[18];
+    if (cmd != PX_VLESS_CMD_TCP && cmd != PX_VLESS_CMD_UDP) return -EBADMSG;
+    if (len < 21) return 0;
+    port = ((int)buf[19] << 8) | (int)buf[20];
+    if (port == 0) return -EBADMSG;
+    if (len < 22) return 0;
+    atyp = buf[21];
+    if (atyp == VL_ATYP_V4) {
+        need = VL_HDR_FIXED + 4;
+        if (len < need) return 0;
+        mm_fill(out, (long)sizeof(*out), 0, (long)sizeof(*out));
+        vl_fmt_v4(out->host, buf + VL_HDR_FIXED);
+    } else if (atyp == VL_ATYP_V6) {
+        need = VL_HDR_FIXED + 16;
+        if (len < need) return 0;
+        mm_fill(out, (long)sizeof(*out), 0, (long)sizeof(*out));
+        if (vl_fmt_v6(out->host, (long)sizeof(out->host), buf + VL_HDR_FIXED) != 0) return -EBADMSG;
+    } else if (atyp == VL_ATYP_DOMAIN) {
+        long dlen, i, have;
+        if (len < VL_HDR_FIXED + 1) return 0;
+        dlen = buf[VL_HDR_FIXED];
+        if (dlen == 0) return -EBADMSG;
+        need = VL_HDR_FIXED + 1 + dlen;
+        have = len < need ? len : need;
+        for (i = VL_HDR_FIXED + 1; i < have; i++) {
+            if (!vl_domain_byte_ok(buf[i])) return -EBADMSG;
+        }
+        if (len < need) return 0;
+        mm_fill(out, (long)sizeof(*out), 0, (long)sizeof(*out));
+        mm_copy(out->host, (long)sizeof(out->host), buf + VL_HDR_FIXED + 1, dlen);
+        out->host[dlen] = 0;
+    } else {
+        return -EBADMSG;
+    }
+    out->cmd = cmd;
+    out->port = port;
+    *consumed = need;
+    return 1;
+}
+
+long px_vless_build_req(const unsigned char id16[16], int cmd, const char *host, int port,
+                        unsigned char *out, long cap) {
+    sy_addr_t sa;
+    long alen, total, hlen = 0, i;
+    int atyp, lit;
+    if (!id16 || !host || !out || cap < 0) return -EINVAL;
+    if (cmd != PX_VLESS_CMD_TCP && cmd != PX_VLESS_CMD_UDP) return -EINVAL;
+    if (port < 1 || port > 65535) return -EINVAL;
+    lit = sy_addr_parse(&sa, host, port) == 0;
+    if (lit && sa.family == SY_AF_INET4) {
+        atyp = VL_ATYP_V4;
+        alen = 4;
+    } else if (lit && sa.family == SY_AF_INET6) {
+        atyp = VL_ATYP_V6;
+        alen = 16;
+    } else {
+        while (hlen < 256 && host[hlen]) hlen++;
+        if (hlen < 1 || hlen > 255) return -EINVAL;
+        for (i = 0; i < hlen; i++) {
+            if (!vl_domain_byte_ok((unsigned char)host[i])) return -EINVAL;
+        }
+        atyp = VL_ATYP_DOMAIN;
+        alen = 1 + hlen;
+    }
+    total = VL_HDR_FIXED + alen;
+    if (cap < total) return -ENOSPC;
+    out[0] = (unsigned char)VL_VER;
+    mm_copy(out + 1, cap - 1, id16, 16);
+    out[17] = 0;
+    out[18] = (unsigned char)cmd;
+    out[19] = (unsigned char)((port >> 8) & 0xff);
+    out[20] = (unsigned char)(port & 0xff);
+    out[21] = (unsigned char)atyp;
+    if (atyp == VL_ATYP_DOMAIN) {
+        out[VL_HDR_FIXED] = (unsigned char)hlen;
+        mm_copy(out + VL_HDR_FIXED + 1, cap - VL_HDR_FIXED - 1, host, hlen);
+    } else {
+        mm_copy(out + VL_HDR_FIXED, cap - VL_HDR_FIXED, sa.ip, alen);
+    }
+    return total;
+}
+
+int px_vless_parse_resp(const unsigned char *buf, long len, long *consumed) {
+    if (!buf || !consumed || len < 0) return -EINVAL;
+    if (len < 1) return 0;
+    if (buf[0] != VL_VER) return -EBADMSG;
+    if (len < 2) return 0;
+    if (buf[1] != 0) return -EBADMSG;
+    *consumed = 2;
+    return 1;
+}
+
+long px_vless_build_resp(unsigned char *out, long cap) {
+    if (!out) return -EINVAL;
+    if (cap < 2) return -ENOSPC;
+    out[0] = (unsigned char)VL_VER;
+    out[1] = 0;
+    return 2;
+}
+
+long px_vless_udp_encode(const unsigned char *pl, long plen, unsigned char *out, long cap) {
+    if (!out || plen < 0 || plen > PX_VLESS_UDP_MAX || (plen > 0 && !pl)) return -EINVAL;
+    if (cap < 2 + plen) return -ENOSPC;
+    out[0] = (unsigned char)((plen >> 8) & 0xff);
+    out[1] = (unsigned char)(plen & 0xff);
+    if (plen > 0) mm_copy(out + 2, cap - 2, pl, plen);
+    return 2 + plen;
+}
+
+int px_vless_udp_decode(const unsigned char *buf, long len, const unsigned char **pl, long *plen,
+                        long *consumed) {
+    long n;
+    if (!buf || !pl || !plen || !consumed || len < 0) return -EINVAL;
+    if (len < 2) return 0;
+    n = ((long)buf[0] << 8) | (long)buf[1];
+    if (n > PX_VLESS_UDP_MAX) return -EBADMSG;
+    if (len < 2 + n) return 0;
+    *pl = buf + 2;
+    *plen = n;
+    *consumed = 2 + n;
+    return 1;
+}

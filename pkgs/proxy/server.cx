@@ -57,6 +57,9 @@
 #pragma cx use proxy.webapi
 #pragma cx use proxy.ingress
 #pragma cx use proxy.config
+#pragma cx use proxy.trojan
+#pragma cx use proxy.vless
+#pragma cx use proxy.router
 
 enum {
     PX_SRV_MAX_CONNS = 28,
@@ -93,6 +96,9 @@ enum {
     PX_ST_SNI_HELLO,
     PX_ST_HTTP_HDR,
     PX_ST_SS_HDR,
+    PX_ST_TROJAN_HDR,
+    PX_ST_VLESS_HDR,
+    PX_ST_UDPS,
     PX_ST_DNS_WAIT,
     PX_ST_RTCP_BIND_WAIT,
     PX_ST_MUX_CARRIER,
@@ -115,8 +121,38 @@ enum {
     PX_DP_TCP_FWD = 6,
     PX_DP_H2_CONNECT = 7,
     PX_DP_SS = 8,
-    PX_DP_SSH_DIRECT = 9
+    PX_DP_SSH_DIRECT = 9,
+    PX_DP_TROJAN = 10,
+    PX_DP_VLESS = 11
 };
+
+enum {
+    PX_UDPS_MAX_ENT = 32
+};
+
+/* One UDP-over-stream target session of a Trojan/VLESS connection (server side) or of a
+ * SOCKS5 UDP association relayed through a trojan/vless chain (client side). */
+typedef struct {
+    int used;
+    int slot;            /* udp_tbl slot (server side) */
+    int fd;              /* upstream fd of that slot, to detect reuse after a global reap */
+    long last_ms;
+    int port;
+    char host[256];
+} px_udps_ent_t;
+
+typedef struct {
+    int proto;           /* PX_H_TROJAN or PX_H_VLESS */
+    int client_mode;     /* 1: SOCKS5 UDP association relayed over a trojan/vless upstream stream */
+    int fixed_port;      /* VLESS: the single target of the stream */
+    char fixed_host[256];
+    sy_addr_t fixed_addr;
+    int cap_logged;
+    int chain_logged;
+    px_udps_ent_t ent[PX_UDPS_MAX_ENT];
+    long rx_len;         /* client mode: decoded upstream bytes in rx */
+    unsigned char rx[PX_SRV_BUF_CAP];
+} px_udps_t;
 
 typedef struct {
     unsigned char data[PX_SRV_BUF_CAP];
@@ -164,6 +200,7 @@ typedef struct {
     int dns_bypass_direct;
     long dns_http_hdr_end;
     unsigned char dns_s4_ip[4];
+    px_udps_t *udps;            /* non-NULL in PX_ST_UDPS or a SOCKS5 UDP association over trojan/vless */
     int lim_paused_cli;         /* 1 if cli_fd PX_EV_READ paused by limiter */
     int lim_paused_up;          /* 1 if up_fd PX_EV_READ paused by limiter */
     int cli_eof;
@@ -202,6 +239,8 @@ typedef struct {
     char ssh_host_fp[65];
     int has_ssh_auth_pub;
     unsigned char ssh_auth_pub[32];
+    px_trojan_auth_t *trojan_auth;  /* Trojan listener: hex SHA-224 of every configured password */
+    px_vless_auth_t *vless_auth;    /* VLESS listener: every configured UUID */
     px_svc_cfg_t cfg;
 } px_svc_rt_t;
 
@@ -373,6 +412,7 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
         dst_c->pp_trusted = 0;
         dst_c->ingress = 0;
         dst_c->ha_chains = 0;
+        px_cfg_copy_svc_extras(dst_c, src_c);
         if (dst_c->rtcp_pool <= 0) dst_c->rtcp_pool = 1;
         if (dst_c->rtcp_pool > PX_RTCP_MAX_POOL) dst_c->rtcp_pool = PX_RTCP_MAX_POOL;
         if (src_c->admission) {
@@ -509,6 +549,10 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
         mm_free(c->ss_hdr_st);
         c->ss_hdr_st = 0;
     }
+    if (c->udps) {
+        mm_free(c->udps);
+        c->udps = 0;
+    }
     if (c->cli_fd >= 0) {
         px_ev_del(&s->ev, c->cli_fd);
         if (c->cli_stream) {
@@ -627,6 +671,16 @@ void px_srv_close(px_srv_t *s) {
             mm_free(s->svcs[i].kcp_replay);
             s->svcs[i].kcp_replay = 0;
         }
+        if (s->svcs[i].trojan_auth) {
+            px_trojan_auth_wipe(s->svcs[i].trojan_auth);
+            mm_free(s->svcs[i].trojan_auth);
+            s->svcs[i].trojan_auth = 0;
+        }
+        if (s->svcs[i].vless_auth) {
+            px_vless_auth_wipe(s->svcs[i].vless_auth);
+            mm_free(s->svcs[i].vless_auth);
+            s->svcs[i].vless_auth = 0;
+        }
         for (k = 0; k < PX_RTCP_MAX_POOL; k++) s->svcs[i].rtcp_wait_cids[k] = -1;
     }
 }
@@ -645,6 +699,7 @@ void px_srv_free(px_srv_t *s) {
             if (c->pp_trusted) { mm_free(c->pp_trusted); c->pp_trusted = 0; }
             if (c->ingress) { mm_free(c->ingress); c->ingress = 0; }
             if (c->ha_chains) { mm_free(c->ha_chains); c->ha_chains = 0; }
+            px_cfg_free_svc_extras(c);
         }
         mm_free(s->svcs);
     }
@@ -755,6 +810,41 @@ static int pxs_start_rtcp_bind_slot(px_srv_t *s, int svc_idx, int slot) {
     rt->rtcp_backoff_ms[slot] = 200;
     rt->rtcp_next_retry_ms[slot] = 0;
     return 0;
+}
+
+/* Build the constant-time credential table of a Trojan/VLESS service from the listener userinfo
+ * plus the TOML `users` list. Fails closed (-EINVAL) on zero credentials or a malformed UUID. */
+static int pxs_load_stream_auth(px_srv_t *s, int svc_idx) {
+    px_svc_rt_t *rt = &s->svcs[svc_idx];
+    const px_url_t *u = &rt->cfg.listener;
+    char sec[PX_URL_MAX_USER + PX_URL_MAX_PASS + 2];
+    long sl;
+    int k, rc = 0, n = 0;
+    if (u->handler == PX_H_TROJAN) {
+        rt->trojan_auth = (px_trojan_auth_t *)mm_zalloc((long)sizeof(px_trojan_auth_t));
+        if (!rt->trojan_auth) return -ENOMEM;
+        px_trojan_auth_init(rt->trojan_auth);
+    } else {
+        rt->vless_auth = (px_vless_auth_t *)mm_zalloc((long)sizeof(px_vless_auth_t));
+        if (!rt->vless_auth) return -ENOMEM;
+        px_vless_auth_init(rt->vless_auth);
+    }
+    sl = u->has_auth ? px_url_secret(u, sec, (long)sizeof sec) : -1;
+    if (sl > 0) {
+        rc = (u->handler == PX_H_TROJAN) ? px_trojan_auth_add(rt->trojan_auth, sec, sl)
+                                         : px_vless_auth_add(rt->vless_auth, sec, sl);
+        n++;
+    }
+    cs_ct_wipe(sec, (long)sizeof sec);
+    for (k = 0; rc == 0 && rt->cfg.users && k < rt->cfg.nusers; k++) {
+        const char *us = rt->cfg.users + (long)k * PX_CFG_USER_CAP;
+        long ul = tx_len(us, PX_CFG_USER_CAP - 1);
+        rc = (u->handler == PX_H_TROJAN) ? px_trojan_auth_add(rt->trojan_auth, us, ul)
+                                         : px_vless_auth_add(rt->vless_auth, us, ul);
+        n++;
+    }
+    if (rc != 0) return rc;
+    return n > 0 ? 0 : -EINVAL;
 }
 
 int px_srv_start(px_srv_t *s) {
@@ -878,6 +968,23 @@ int px_srv_start(px_srv_t *s) {
                 return -EINVAL;
             }
             px_ss_replay_init(rt->ss_replay);
+        }
+        if (u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS) {
+            rc = pxs_load_stream_auth(s, i);
+            if (rc != 0) {
+                pxs_log_svc(s, LOG_ERROR, u->handler == PX_H_TROJAN ? "trojan_invalid_credentials"
+                                                                    : "vless_invalid_uuid",
+                            rt->cfg.name, 0, rc);
+                px_srv_close(s);
+                return -EINVAL;
+            }
+            if (u->listener != PX_L_TLS && u->listener != PX_L_WSS && u->listener != PX_L_MTLS &&
+                u->listener != PX_L_MWSS && u->listener != PX_L_GRPC && !px_host_is_loopback(u->host)) {
+                pxs_log_svc(s, LOG_WARN, "plaintext_credentials_on_public_bind", rt->cfg.name, u->host, u->port);
+            }
+            if (u->allow_private) {
+                pxs_log_svc(s, LOG_WARN, "allow_private_targets_enabled", rt->cfg.name, 0, -1);
+            }
         }
         if (u->handler == PX_H_UDP && rt->cfg.chain.nhops > 0 &&
             rt->cfg.chain.hops[0].handler == PX_H_SSU) {
@@ -1014,6 +1121,11 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
         if (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) cev |= PX_EV_WRITE;
         cev |= PX_EV_READ; /* monitor TCP control EOF */
         if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
+        if (c->up_fd >= 0 && c->udps) {
+            int uev = PX_EV_READ;
+            if (c->c2u.len > 0 || (c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0)) uev |= PX_EV_WRITE;
+            px_ev_mod(&s->ev, c->up_fd, uev);
+        }
         return;
     }
 
@@ -1428,13 +1540,13 @@ static void pxs_queue_s4_err(px_srv_t *s, int cid, int rep) {
     pxs_enter_drain_close(s, cid);
 }
 
-static int pxs_connect_upstream_chain(px_srv_t *s, int cid, const char *host, int port) {
+static int pxs_connect_upstream_chain(px_srv_t *s, int cid, const px_chain_t *ch, const char *host, int port) {
     px_conn_t *c = &s->conns[cid];
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
     const px_url_t *u = &svc->cfg.listener;
     int fd = -1, rc;
     px_up_stream_t *st = 0;
-    rc = px_chain_dial_stream_ex(&svc->cfg.chain, host, port, u->timeout_ms, u->nodelay, u->keepalive,
+    rc = px_chain_dial_stream_ex(ch, host, port, u->timeout_ms, u->nodelay, u->keepalive,
                                  s->logger, s->tls_hooks, s->clock_offset_sec, &fd, &st, 0, 0);
     if (rc < 0) return rc;
     if (px_ev_add(&s->ev, fd, PX_EV_READ, PX_TAG_CONN_UP, cid) != 0) {
@@ -1617,6 +1729,25 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         pxs_sync_events(s, cid);
         return;
     }
+    if (proto == PX_DP_TROJAN || proto == PX_DP_VLESS) {
+        if (proto == PX_DP_VLESS) {
+            unsigned char rh[2];
+            long rn = px_vless_build_resp(rh, 2);
+            if (rn > 0) buf_append(&c->u2c, rh, rn);
+        }
+        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        c->state = PX_ST_RELAY;
+        c->last_ms = sy_now_ms();
+        pxs_log_conn(s, LOG_DEBUG, proto == PX_DP_TROJAN ? "trojan_connect_ok" : "vless_connect_ok",
+                     cid, c->dns_host, c->dns_port, 0);
+        if (c->u2c.len > 0 && pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+        if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream)) {
+            if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
+        }
+        if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+        pxs_sync_events(s, cid);
+        return;
+    }
     if (proto == PX_DP_SS) {
         if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
         c->state = PX_ST_RELAY;
@@ -1638,20 +1769,66 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
     pxs_sync_events(s, cid);
 }
 
-/* Dial an already-resolved IP after mandatory post-DNS Bypass re-check (anti-DNS-rebinding).
- * Returns 0 on success (connection moved to PX_ST_RELAY), or <0 on failure (already handled/closed
- * unless handle_err == 0 for multi-target selector retry). */
-static int pxs_dial_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int handle_err) {
+/* 1 for targets a Trojan/VLESS server refuses unless allow_private: unspecified, loopback and
+ * link-local (IPv4 0/8, 127/8, 169.254/16; IPv6 ::, ::1, fe80::/10; IPv4-mapped forms included). */
+static int pxs_addr_is_private(const sy_addr_t *a) {
+    const unsigned char *v4 = 0;
+    int i, z = 1;
+    if (!a) return 1;
+    if (a->family == SY_AF_INET4) v4 = a->ip;
+    else if (a->family == SY_AF_INET6) {
+        for (i = 0; i < 10; i++) if (a->ip[i] != 0) z = 0;
+        if (z && a->ip[10] == 0xff && a->ip[11] == 0xff) v4 = a->ip + 12;
+        else {
+            int all0 = 1;
+            for (i = 0; i < 15; i++) if (a->ip[i] != 0) all0 = 0;
+            if (all0 && (a->ip[15] == 0 || a->ip[15] == 1)) return 1;
+            if (a->ip[0] == 0xfe && (a->ip[1] & 0xc0) == 0x80) return 1;
+            return 0;
+        }
+    } else return 1;
+    return v4[0] == 0 || v4[0] == 127 || (v4[0] == 169 && v4[1] == 254);
+}
+
+static int pxs_svc_guards_private(const px_svc_rt_t *svc) {
+    const px_url_t *u = &svc->cfg.listener;
+    return (u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS) && !u->allow_private;
+}
+
+/* Post-DNS checks shared by TCP dials and UDP sends: Bypass block, Router CIDR rules and the
+ * Trojan/VLESS private-target guard, all on the address actually dialed. 0 or -EACCES. */
+static int pxs_check_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int net) {
     px_conn_t *c = &s->conns[cid];
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
-    int rc;
-
-    /* Security invariant (DNS Rebinding / SSRF guard):
-     * After resolving any domain to an IP, re-check against Bypass block rules before connecting. */
     if (svc->cfg.bypass && svc->cfg.bypass->enabled &&
         svc->cfg.bypass->action == PX_BYPASS_BLOCK &&
         px_bypass_match_resolved_addr(svc->cfg.bypass, addr, addr->port)) {
         pxs_log_conn(s, LOG_WARN, "bypass_dns_rebind_blocked", cid, c->dns_host, c->dns_port, -EACCES);
+        return -EACCES;
+    }
+    if (svc->cfg.router && px_router_post_dns_check(svc->cfg.router, addr, addr->port, net)) {
+        px_metrics_on_reject(&s->metrics, PX_REJ_BYPASS);
+        pxs_log_conn(s, LOG_WARN, "router_dns_rebind_blocked", cid, c->dns_host, c->dns_port, -EACCES);
+        return -EACCES;
+    }
+    if (pxs_svc_guards_private(svc) && pxs_addr_is_private(addr)) {
+        px_metrics_on_reject(&s->metrics, PX_REJ_BYPASS);
+        pxs_log_conn(s, LOG_WARN, "private_target_refused", cid, c->dns_host, c->dns_port, -EACCES);
+        return -EACCES;
+    }
+    return 0;
+}
+
+/* Dial an already-resolved IP after the mandatory post-DNS checks (anti-DNS-rebinding).
+ * Returns 0 on success (connection moved to PX_ST_RELAY), or <0 on failure (already handled/closed
+ * unless handle_err == 0 for multi-target selector retry). */
+static int pxs_dial_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int handle_err) {
+    px_conn_t *c = &s->conns[cid];
+    int rc;
+
+    /* Security invariant (DNS Rebinding / SSRF guard): after resolving any domain to an IP,
+     * re-check Bypass block, Router CIDR rules and the private-target guard before connecting. */
+    if (pxs_check_resolved(s, cid, addr, PX_NET_TCP) != 0) {
         if (handle_err) pxs_fail_proto(s, cid, c->dns_proto, -EACCES, 1);
         return -EACCES;
     }
@@ -1706,6 +1883,35 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
         }
     }
 
+    /* 1a. Router: first-match rule (or default) picks direct, reject or a named chain. An unmatched
+     * target with a direct default keeps the service's own path (its chain when configured). */
+    if (svc->cfg.router && !bypass_direct) {
+        int ci = -1, ri = -1, rc;
+        int act = px_router_match_host(svc->cfg.router, host, port, PX_NET_TCP, &ci, &ri);
+        if (act == PX_ROUTE_REJECT) {
+            px_metrics_on_reject(&s->metrics, PX_REJ_BYPASS);
+            pxs_log_conn(s, LOG_WARN, "router_reject", cid, host, port, -EACCES);
+            if (handle_err) pxs_fail_proto(s, cid, proto, -EACCES, 1);
+            return -EACCES;
+        }
+        if (act == PX_ROUTE_CHAIN && ci >= 0 && svc->cfg.router_chains) {
+            rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.router_chains[ci], host, port);
+            if (rc < 0) {
+                pxs_log_conn(s, LOG_WARN, "router_chain_connect_failed", cid, host, port, rc);
+                if (handle_err) pxs_fail_proto(s, cid, proto, rc, 0);
+                return rc;
+            }
+            pxs_log_conn(s, LOG_DEBUG, "router_chain", cid, host, port, ci);
+            pxs_finish_connect_ok(s, cid, 0);
+            return 0;
+        }
+        if (act == PX_ROUTE_DIRECT && ri >= 0) {
+            bypass_direct = 1;
+            c->dns_bypass_direct = 1;
+            pxs_log_conn(s, LOG_DEBUG, "router_direct", cid, host, port, ri);
+        }
+    }
+
     /* 1b. Ingress Host/SNI routing with multi-endpoint HA failover */
     if (svc->cfg.ingress && svc->cfg.ingress->enabled) {
         int ri = px_ingress_match(svc->cfg.ingress, host);
@@ -1719,7 +1925,7 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
                 c->ing_rule_idx = ri;
                 c->ing_node_idx = ni;
                 if (svc->cfg.chain.nhops > 0 && !bypass_direct) {
-                    rc = pxs_connect_upstream_chain(s, cid, ihp.host, ihp.port);
+                    rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.chain, ihp.host, ihp.port);
                     if (rc == 0) {
                         px_ingress_mark_ok(svc->cfg.ingress, ri, ni);
                         pxs_finish_connect_ok(s, cid, 0);
@@ -1754,7 +1960,7 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
 
     /* 2. Upstream chain path (when configured and not bypassed to direct) */
     if (svc->cfg.chain.nhops > 0 && !bypass_direct) {
-        int rc = pxs_connect_upstream_chain(s, cid, host, port);
+        int rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.chain, host, port);
         if (rc < 0) {
             pxs_log_conn(s, LOG_WARN, "chain_connect_failed", cid, host, port, rc);
             if (handle_err) pxs_fail_proto(s, cid, proto, rc, 0);
@@ -1922,7 +2128,8 @@ static void pxs_carrier_drain_tx(px_srv_t *s, int cid) {
 static int pxs_h2_check_auth(const px_url_t *u, const char *auth_hdr) {
     char up[300], b64[420], want[512];
     long ulen, blen, wlen, glen;
-    if (!u || !u->has_auth) return 1;
+    /* Trojan/VLESS credentials authenticate the inner header, not the HTTP/2 request. */
+    if (!u || !u->has_auth || u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS) return 1;
     if (!auth_hdr || !auth_hdr[0]) return 0;
     ulen = (long)tx_fmt(up, (unsigned long)sizeof up, "%s:%s", u->user, u->pass);
     if (ulen <= 0 || ulen >= (long)sizeof up) return 0;
@@ -1990,6 +2197,10 @@ static void pxs_init_child_handler(px_srv_t *s, int child_cid) {
         ch->state = PX_ST_SNI_HELLO;
     } else if (u->handler == PX_H_SS) {
         ch->state = PX_ST_SS_HDR;
+    } else if (u->handler == PX_H_TROJAN) {
+        ch->state = PX_ST_TROJAN_HDR;
+    } else if (u->handler == PX_H_VLESS) {
+        ch->state = PX_ST_VLESS_HDR;
     } else {
         ch->state = PX_ST_SNIFF;
     }
@@ -2364,6 +2575,389 @@ static void pxs_enter_h2_carrier(px_srv_t *s, int cid) {
     pxs_carrier_pump(s, cid);
 }
 
+/* Trojan/VLESS probe resistance: on a bad or short header forward every byte already received to
+ * the configured fallback (TLS-decrypted when the listener terminates TLS) and relay from there;
+ * without a fallback the connection is closed silently. */
+static void pxs_probe_fallback(px_srv_t *s, int cid, const char *why) {
+    px_conn_t *c = &s->conns[cid];
+    const px_url_t *u = &s->svcs[c->svc_idx].cfg.listener;
+    int ffd;
+    s->total_rejected++;
+    px_metrics_on_reject(&s->metrics, PX_REJ_AUTH);
+    if (!u->fallback_host[0] || u->fallback_port <= 0) {
+        pxs_log_conn(s, LOG_WARN, why, cid, 0, 0, -EACCES);
+        pxs_close_conn(s, cid);
+        return;
+    }
+    ffd = px_tcp_dial_nb(u->fallback_host, u->fallback_port, u->timeout_ms, u->nodelay, u->keepalive);
+    if (ffd < 0) {
+        pxs_log_conn(s, LOG_WARN, "stream_fallback_dial_failed", cid, u->fallback_host, u->fallback_port, ffd);
+        pxs_close_conn(s, cid);
+        return;
+    }
+    px_set_nonblock(ffd);
+    if (px_ev_add(&s->ev, ffd, PX_EV_READ, PX_TAG_CONN_UP, cid) != 0) {
+        sy_close(ffd);
+        pxs_close_conn(s, cid);
+        return;
+    }
+    c->up_fd = ffd;
+    c->state = PX_ST_RELAY;
+    c->last_ms = sy_now_ms();
+    pxs_log_conn(s, LOG_INFO, "stream_probe_fallback", cid, u->fallback_host, u->fallback_port, 0);
+    pxs_log_conn(s, LOG_DEBUG, why, cid, 0, 0, -EACCES);
+    if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+    pxs_sync_events(s, cid);
+}
+
+static int pxs_addr_same(const sy_addr_t *a, const sy_addr_t *b) {
+    int i, n;
+    if (a->family != b->family || a->port != b->port) return 0;
+    n = a->family == SY_AF_INET4 ? 4 : 16;
+    for (i = 0; i < n; i++) if (a->ip[i] != b->ip[i]) return 0;
+    return 1;
+}
+
+/* Text form of an address without port or brackets ("1.2.3.4", "2001:db8::1"). */
+static int pxs_addr_host(const sy_addr_t *a, char *out, long cap) {
+    long fl, k;
+    if (sy_addr_fmt(a, out, cap) < 0) return -EINVAL;
+    fl = tx_len(out, cap - 1);
+    if (fl > 2 && out[0] == '[') {
+        long rb = tx_find(out, fl, "]", 1);
+        if (rb <= 1) return -EINVAL;
+        mm_move(out, cap, out + 1, rb - 1);
+        out[rb - 1] = 0;
+        return 0;
+    }
+    k = fl;
+    while (k > 0 && out[k - 1] != ':') k--;
+    if (k > 0) out[k - 1] = 0;
+    return 0;
+}
+
+/* Route and resolve one UDP-over-stream target: Bypass, Router (udp), private guard and the
+ * post-DNS checks. Chain routes are not available for UDP; such datagrams are dropped. */
+static int pxs_udps_resolve(px_srv_t *s, int cid, const char *host, int port, sy_addr_t *out) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    int direct = 0;
+    if (svc->cfg.bypass && svc->cfg.bypass->enabled && px_bypass_match_host(svc->cfg.bypass, host, port)) {
+        if (svc->cfg.bypass->action == PX_BYPASS_BLOCK) {
+            px_metrics_on_reject(&s->metrics, PX_REJ_BYPASS);
+            pxs_log_conn(s, LOG_WARN, "udp_bypass_blocked", cid, host, port, -EACCES);
+            return -EACCES;
+        }
+        if (svc->cfg.bypass->action == PX_BYPASS_DIRECT) direct = 1;
+    }
+    if (svc->cfg.router && !direct) {
+        int ci = -1, ri = -1;
+        int act = px_router_match_host(svc->cfg.router, host, port, PX_NET_UDP, &ci, &ri);
+        if (act == PX_ROUTE_REJECT) {
+            px_metrics_on_reject(&s->metrics, PX_REJ_BYPASS);
+            pxs_log_conn(s, LOG_WARN, "udp_router_reject", cid, host, port, -EACCES);
+            return -EACCES;
+        }
+        if (act == PX_ROUTE_CHAIN) {
+            if (!c->udps->chain_logged) {
+                c->udps->chain_logged = 1;
+                pxs_log_conn(s, LOG_WARN, "udp_chain_route_unsupported", cid, host, port, -EAFNOSUPPORT);
+            }
+            return -EAFNOSUPPORT;
+        }
+        if (act == PX_ROUTE_DIRECT && ri >= 0) direct = 1;
+    }
+    if (svc->cfg.chain.nhops > 0 && !direct) {
+        if (!c->udps->chain_logged) {
+            c->udps->chain_logged = 1;
+            pxs_log_conn(s, LOG_WARN, "udp_chain_route_unsupported", cid, host, port, -EAFNOSUPPORT);
+        }
+        return -EAFNOSUPPORT;
+    }
+    if (sy_addr_parse(out, host, port) != 0) {
+        if (!(svc->cfg.hosts && svc->cfg.hosts->count > 0 &&
+              px_hosts_lookup(svc->cfg.hosts, host, port, out, 1) > 0) &&
+            pxs_bind_addr(host, port, out) != 0) {
+            pxs_log_conn(s, LOG_DEBUG, "udp_resolve_failed", cid, host, port, -EHOSTUNREACH);
+            return -EHOSTUNREACH;
+        }
+    }
+    return pxs_check_resolved(s, cid, out, PX_NET_UDP);
+}
+
+/* Send one datagram of a server-side UDP-over-stream connection to HOST:PORT through the
+ * per-target session of that connection (at most udp_sessions live targets). */
+static void pxs_udps_send(px_srv_t *s, int cid, const char *host, int port,
+                          const unsigned char *pl, long plen) {
+    px_conn_t *c = &s->conns[cid];
+    px_udps_t *us = c->udps;
+    const px_url_t *u = &s->svcs[c->svc_idx].cfg.listener;
+    long now = sy_now_ms(), hl = tx_len(host, 255);
+    int i, e = -1, free_e = -1, live = 0, slot;
+    for (i = 0; i < PX_UDPS_MAX_ENT; i++) {
+        px_udps_ent_t *en = &us->ent[i];
+        if (en->used) {
+            px_udp_sess_t *ss = (en->slot >= 0 && en->slot < PX_UDP_MAX_SESS) ? &s->udp_tbl.slots[en->slot] : 0;
+            if (!ss || !ss->used || ss->owner_id != cid || ss->upstream_fd != en->fd) en->used = 0;
+        }
+        if (en->used) {
+            live++;
+            if (e < 0 && en->port == port && tx_len(en->host, 255) == hl && mm_same(en->host, host, hl)) e = i;
+        } else if (free_e < 0) {
+            free_e = i;
+        }
+    }
+    if (e < 0) {
+        sy_addr_t dst;
+        int is_new = 0, evfd = -1;
+        if (live >= u->udp_sessions || free_e < 0) {
+            if (!us->cap_logged) {
+                us->cap_logged = 1;
+                pxs_log_conn(s, LOG_WARN, "udp_session_cap", cid, host, port, -ENOSPC);
+            }
+            return;
+        }
+        if (pxs_udps_resolve(s, cid, host, port, &dst) != 0) return;
+        slot = px_udp_alloc(&s->udp_tbl, cid, &dst, &dst, now, &is_new, &evfd);
+        if (evfd >= 0) { px_ev_del(&s->ev, evfd); sy_close(evfd); }
+        if (slot < 0) return;
+        if (is_new) {
+            sy_addr_t ba;
+            int ufd;
+            sy_addr_any(&ba, dst.family, 0);
+            ufd = sy_udp_bind(&ba);
+            if (ufd < 0) { px_udp_remove(&s->udp_tbl, slot, 0); return; }
+            if (px_ev_add(&s->ev, ufd, PX_EV_READ, PX_TAG_UDP_UP, slot) != 0) {
+                sy_close(ufd);
+                px_udp_remove(&s->udp_tbl, slot, 0);
+                return;
+            }
+            s->udp_tbl.slots[slot].upstream_fd = ufd;
+            s->udp_svc_by_slot[slot] = -1;
+        }
+        e = free_e;
+        us->ent[e].used = 1;
+        us->ent[e].slot = slot;
+        us->ent[e].fd = s->udp_tbl.slots[slot].upstream_fd;
+        us->ent[e].port = port;
+        mm_copy(us->ent[e].host, 256, host, hl);
+        us->ent[e].host[hl] = 0;
+    }
+    slot = us->ent[e].slot;
+    us->ent[e].last_ms = now;
+    px_udp_touch(&s->udp_tbl, slot, now);
+    sy_udp_send_to(s->udp_tbl.slots[slot].upstream_fd, pl, plen, &s->udp_tbl.slots[slot].target);
+}
+
+/* Parse complete UDP frames from c2u of a server-side PX_ST_UDPS connection. */
+static void pxs_udps_pump(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    px_udps_t *us = c->udps;
+    for (;;) {
+        unsigned char *in = c->c2u.data + c->c2u.off;
+        long inlen = c->c2u.len, plen = 0, cons = 0;
+        const unsigned char *pl = 0;
+        char host[256];
+        int port = 0, r;
+        if (inlen <= 0) break;
+        if (us->proto == PX_H_TROJAN) {
+            r = px_trojan_udp_decode(in, inlen, host, (long)sizeof host, &port, &pl, &plen, &cons);
+        } else {
+            r = px_vless_udp_decode(in, inlen, &pl, &plen, &cons);
+            tx_copy(host, (long)sizeof host, us->fixed_host, tx_len(us->fixed_host, 255));
+            port = us->fixed_port;
+        }
+        if (r == 0) {
+            if (inlen >= PX_SRV_BUF_CAP) {
+                pxs_log_conn(s, LOG_WARN, "udp_frame_too_large", cid, 0, 0, -EMSGSIZE);
+                pxs_close_conn(s, cid);
+                return;
+            }
+            break;
+        }
+        if (r < 0) {
+            pxs_log_conn(s, LOG_WARN, "udp_bad_frame", cid, 0, 0, r);
+            pxs_close_conn(s, cid);
+            return;
+        }
+        pxs_udps_send(s, cid, host, port, pl, plen);
+        buf_consume(&c->c2u, cons);
+        c->last_ms = sy_now_ms();
+    }
+    if (c->cli_eof) { pxs_close_conn(s, cid); return; }
+    pxs_sync_events(s, cid);
+}
+
+static void pxs_enter_udps(px_srv_t *s, int cid, int proto, const char *host, int port) {
+    px_conn_t *c = &s->conns[cid];
+    const px_url_t *u = &s->svcs[c->svc_idx].cfg.listener;
+    long hl = tx_len(host, 255);
+    px_udps_t *us;
+    if (!u->allow_udp) {
+        pxs_log_conn(s, LOG_WARN, "udp_disabled", cid, host, port, -EACCES);
+        pxs_close_conn(s, cid);
+        return;
+    }
+    us = (px_udps_t *)mm_zalloc((long)sizeof(px_udps_t));
+    if (!us) { pxs_close_conn(s, cid); return; }
+    us->proto = proto;
+    c->udps = us;
+    mm_copy(c->dns_host, (long)sizeof c->dns_host, host, hl);
+    c->dns_host[hl] = 0;
+    c->dns_port = port;
+    if (proto == PX_H_VLESS) {
+        unsigned char rh[2];
+        long rn = px_vless_build_resp(rh, 2);
+        mm_copy(us->fixed_host, 256, host, hl);
+        us->fixed_host[hl] = 0;
+        us->fixed_port = port;
+        if (rn > 0) buf_append(&c->u2c, rh, rn);
+        if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+    }
+    c->state = PX_ST_UDPS;
+    c->last_ms = sy_now_ms();
+    pxs_log_conn(s, LOG_DEBUG, proto == PX_H_TROJAN ? "trojan_udp_open" : "vless_udp_open", cid, host, port, 0);
+    if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream)) {
+        if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
+    }
+    pxs_udps_pump(s, cid);
+}
+
+/* Upstream reply of a server-side UDP-over-stream session: frame it back to the client. */
+static void pxs_udps_reply(px_srv_t *s, int cid, const sy_addr_t *from, const sy_addr_t *target,
+                           const unsigned char *pkt, long r) {
+    px_conn_t *c = &s->conns[cid];
+    long n;
+    if (!pxs_addr_same(from, target)) return;
+    if (c->udps->proto == PX_H_TROJAN) n = px_trojan_udp_encode_addr(from, pkt, r, s->udp_out, 65536);
+    else n = px_vless_udp_encode(pkt, r, s->udp_out, 65536);
+    if (n <= 0 || buf_append(&c->u2c, s->udp_out, n) != 0) return;
+    c->last_ms = sy_now_ms();
+    if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+    pxs_sync_events(s, cid);
+}
+
+/* SOCKS5 UDP association whose service chain ends in trojan/vless: frame the datagram onto the
+ * (lazily dialed) upstream stream. VLESS carries one target per stream; others are dropped. */
+static void pxs_s5udp_chain_send(px_srv_t *s, int cid, const px_s5_addr_t *dst,
+                                 const unsigned char *pl, long plen) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    const px_url_t *u = &svc->cfg.listener;
+    px_udps_t *us = c->udps;
+    char host[256];
+    long n, hl;
+    if (dst->atyp == PX_S5_ATYP_V4 || dst->atyp == PX_S5_ATYP_V6) {
+        sy_addr_t a;
+        if (px_s5_addr_to_sy(dst, &a) != 0 || pxs_addr_host(&a, host, (long)sizeof host) != 0) return;
+    } else {
+        tx_copy(host, (long)sizeof host, dst->host, tx_len(dst->host, 255));
+    }
+    hl = tx_len(host, 255);
+    if (c->up_fd < 0) {
+        int fd = -1, rc;
+        px_up_stream_t *st = 0;
+        rc = px_chain_dial_udp_stream(&svc->cfg.chain, host, dst->port, u->timeout_ms, s->logger,
+                                      s->tls_hooks, s->clock_offset_sec, &fd, &st);
+        if (rc < 0) {
+            pxs_log_conn(s, LOG_WARN, "udp_chain_connect_failed", cid, host, dst->port, rc);
+            return;
+        }
+        if (px_ev_add(&s->ev, fd, PX_EV_READ, PX_TAG_CONN_UP, cid) != 0) {
+            if (st) px_stream_free(st, 1);
+            else sy_close(fd);
+            return;
+        }
+        c->up_fd = fd;
+        c->up_stream = st;
+        mm_copy(us->fixed_host, 256, host, hl);
+        us->fixed_host[hl] = 0;
+        us->fixed_port = dst->port;
+        if (sy_addr_parse(&us->fixed_addr, host, dst->port) != 0) sy_addr_any(&us->fixed_addr, SY_AF_INET4, dst->port);
+    }
+    if (us->proto == PX_H_TROJAN) {
+        n = px_trojan_udp_encode(host, dst->port, pl, plen, s->udp_out, 65536);
+    } else {
+        if (dst->port != us->fixed_port || tx_len(us->fixed_host, 255) != hl || !mm_same(us->fixed_host, host, hl)) {
+            if (!us->chain_logged) {
+                us->chain_logged = 1;
+                pxs_log_conn(s, LOG_WARN, "vless_udp_second_target_dropped", cid, host, dst->port, -EAFNOSUPPORT);
+            }
+            return;
+        }
+        n = px_vless_udp_encode(pl, plen, s->udp_out, 65536);
+    }
+    if (n <= 0 || buf_append(&c->c2u, s->udp_out, n) != 0) return;
+    if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+    pxs_sync_events(s, cid);
+}
+
+/* Upstream side of a SOCKS5 UDP association over trojan/vless: decode frames back into SOCKS5
+ * UDP datagrams for the client. */
+static void pxs_s5udp_chain_on_up(px_srv_t *s, int cid, int revents) {
+    px_conn_t *c = &s->conns[cid];
+    px_udps_t *us = c->udps;
+    if (revents & (PX_EV_ERR | PX_EV_NVAL)) { pxs_close_conn(s, cid); return; }
+    if ((revents & PX_EV_WRITE) && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+    if (revents & (PX_EV_READ | PX_EV_HUP)) {
+        px_up_stream_t *st = c->up_stream;
+        long r;
+        if (st) {
+            if (st->wire_rx_off > 0 && st->wire_rx_len > 0) {
+                mm_move(st->wire_rx, PX_STREAM_BUF_CAP, st->wire_rx + st->wire_rx_off, st->wire_rx_len);
+                st->wire_rx_off = 0;
+            } else if (st->wire_rx_len == 0) {
+                st->wire_rx_off = 0;
+            }
+            r = PX_STREAM_BUF_CAP - st->wire_rx_len;
+            if (r > 0) {
+                r = sy_recv(c->up_fd, st->wire_rx + st->wire_rx_len, r);
+                if (r > 0) st->wire_rx_len += r;
+                else if (r == 0) { pxs_close_conn(s, cid); return; }
+                else if (r != -EAGAIN && r != -EWOULDBLOCK) { pxs_close_conn(s, cid); return; }
+            }
+            if (px_stream_pump_decode(st) < 0) { pxs_close_conn(s, cid); return; }
+            r = px_stream_take_app(st, us->rx + us->rx_len, PX_SRV_BUF_CAP - us->rx_len);
+            if (r > 0) us->rx_len += r;
+            if (px_stream_wire_tx_len(st) > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+        } else if (us->rx_len < PX_SRV_BUF_CAP) {
+            r = sy_recv(c->up_fd, us->rx + us->rx_len, PX_SRV_BUF_CAP - us->rx_len);
+            if (r > 0) us->rx_len += r;
+            else if (r == 0) { pxs_close_conn(s, cid); return; }
+            else if (r != -EAGAIN && r != -EWOULDBLOCK) { pxs_close_conn(s, cid); return; }
+        }
+        for (;;) {
+            const unsigned char *pl = 0;
+            long plen = 0, cons = 0, n;
+            char host[256];
+            int port = 0, fr;
+            sy_addr_t src;
+            if (us->rx_len <= 0) break;
+            if (us->proto == PX_H_TROJAN) {
+                fr = px_trojan_udp_decode(us->rx, us->rx_len, host, (long)sizeof host, &port, &pl, &plen, &cons);
+            } else {
+                fr = px_vless_udp_decode(us->rx, us->rx_len, &pl, &plen, &cons);
+            }
+            if (fr == 0) {
+                if (us->rx_len >= PX_SRV_BUF_CAP) { pxs_close_conn(s, cid); return; }
+                break;
+            }
+            if (fr < 0) { pxs_close_conn(s, cid); return; }
+            if (us->proto == PX_H_TROJAN) {
+                if (sy_addr_parse(&src, host, port) != 0) sy_addr_any(&src, SY_AF_INET4, port);
+            } else {
+                src = us->fixed_addr;
+            }
+            n = px_s5_udp_encode(s->udp_out, 65536, &src, pl, plen);
+            if (n > 0 && c->s5_udp_fd >= 0 && c->s5_udp_has_cli) sy_udp_send_to(c->s5_udp_fd, s->udp_out, n, &c->s5_udp_cli);
+            mm_move(us->rx, PX_SRV_BUF_CAP, us->rx + cons, us->rx_len - cons);
+            us->rx_len -= cons;
+            c->last_ms = sy_now_ms();
+        }
+    }
+    pxs_sync_events(s, cid);
+}
+
 /* Enter the post-PROXY-protocol pipeline: enforce Admission, then dispatch into TLS/WS/handler. */
 static void pxs_enter_post_pp(px_srv_t *s, int cid) {
     px_conn_t *c = &s->conns[cid];
@@ -2415,6 +3009,10 @@ static void pxs_enter_post_pp(px_srv_t *s, int cid) {
         c->state = PX_ST_SNI_HELLO;
     } else if (u->handler == PX_H_SS) {
         c->state = PX_ST_SS_HDR;
+    } else if (u->handler == PX_H_TROJAN) {
+        c->state = PX_ST_TROJAN_HDR;
+    } else if (u->handler == PX_H_VLESS) {
+        c->state = PX_ST_VLESS_HDR;
     } else if (u->handler == PX_H_SSH) {
         pxs_enter_ssh_carrier(s, cid);
         return;
@@ -2428,6 +3026,10 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
     const px_url_t *u = &svc->cfg.listener;
 
+    if (c->state == PX_ST_UDPS) {
+        pxs_udps_pump(s, cid);
+        return;
+    }
     for (;;) {
         unsigned char *in = c->c2u.data + c->c2u.off;
         long inlen = c->c2u.len;
@@ -2609,6 +3211,10 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_SNI_HELLO;
             } else if (u->handler == PX_H_SS) {
                 c->state = PX_ST_SS_HDR;
+            } else if (u->handler == PX_H_TROJAN) {
+                c->state = PX_ST_TROJAN_HDR;
+            } else if (u->handler == PX_H_VLESS) {
+                c->state = PX_ST_VLESS_HDR;
             } else if (u->handler == PX_H_SSH) {
                 pxs_enter_ssh_carrier(s, cid);
                 return;
@@ -2714,6 +3320,10 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_SNI_HELLO;
             } else if (u->handler == PX_H_SS) {
                 c->state = PX_ST_SS_HDR;
+            } else if (u->handler == PX_H_TROJAN) {
+                c->state = PX_ST_TROJAN_HDR;
+            } else if (u->handler == PX_H_VLESS) {
+                c->state = PX_ST_VLESS_HDR;
             } else if (u->handler == PX_H_SSH) {
                 pxs_enter_ssh_carrier(s, cid);
                 return;
@@ -2721,6 +3331,45 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_SNIFF;
             }
             continue;
+        }
+
+        if (c->state == PX_ST_TROJAN_HDR || c->state == PX_ST_VLESS_HDR) {
+            int is_trojan = c->state == PX_ST_TROJAN_HDR, r, is_udp;
+            long cons = 0;
+            char rhost[256];
+            int rport;
+            is_udp = 0;
+            rport = 0;
+            rhost[0] = 0;
+            if (is_trojan) {
+                px_trojan_req_t tq;
+                r = svc->trojan_auth ? px_trojan_parse_req(svc->trojan_auth, in, inlen, &tq, &cons) : -EACCES;
+                if (r == 1) {
+                    is_udp = tq.cmd == PX_TROJAN_CMD_UDP;
+                    tx_copy(rhost, (long)sizeof rhost, tq.host, tx_len(tq.host, 255));
+                    rport = tq.port;
+                }
+            } else {
+                px_vless_req_t vq;
+                r = svc->vless_auth ? px_vless_parse_req(svc->vless_auth, in, inlen, &vq, &cons) : -EACCES;
+                if (r == 1) {
+                    is_udp = vq.cmd == PX_VLESS_CMD_UDP;
+                    tx_copy(rhost, (long)sizeof rhost, vq.host, tx_len(vq.host, 255));
+                    rport = vq.port;
+                }
+            }
+            if (r == 0) break;
+            if (r < 0) {
+                pxs_probe_fallback(s, cid, r == -EACCES ? "stream_auth_failed" : "stream_bad_request");
+                return;
+            }
+            buf_consume(&c->c2u, cons);
+            if (is_udp) {
+                pxs_enter_udps(s, cid, is_trojan ? PX_H_TROJAN : PX_H_VLESS, rhost, rport);
+                return;
+            }
+            pxs_begin_target(s, cid, is_trojan ? PX_DP_TROJAN : PX_DP_VLESS, rhost, rport, 0, 0, 1);
+            return;
         }
 
         if (c->state == PX_ST_SS_HDR) {
@@ -2962,9 +3611,18 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 int ufd;
                 unsigned char rep[32];
                 long rn;
-                if (!u->allow_udp || svc->cfg.chain.nhops > 0) {
+                int udp_over_stream = svc->cfg.chain.nhops > 0 &&
+                    (svc->cfg.chain.hops[svc->cfg.chain.nhops - 1].handler == PX_H_TROJAN ||
+                     svc->cfg.chain.hops[svc->cfg.chain.nhops - 1].handler == PX_H_VLESS);
+                if (!u->allow_udp || (svc->cfg.chain.nhops > 0 && !udp_over_stream)) {
                     pxs_queue_s5_err(s, cid, PX_S5_REP_CMD_UNSUP);
                     return;
+                }
+                if (udp_over_stream) {
+                    c->udps = (px_udps_t *)mm_zalloc((long)sizeof(px_udps_t));
+                    if (!c->udps) { pxs_queue_s5_err(s, cid, PX_S5_REP_GENERAL); return; }
+                    c->udps->client_mode = 1;
+                    c->udps->proto = svc->cfg.chain.hops[svc->cfg.chain.nhops - 1].handler;
                 }
                 if (sy_sock_local(c->cli_fd, &ba) == 0) {
                     ba.port = 0;
@@ -3019,7 +3677,12 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
         break;
     }
 
-    if (c->cli_eof && c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL) {
+    if (c->cli_eof && (c->state == PX_ST_TROJAN_HDR || c->state == PX_ST_VLESS_HDR)) {
+        pxs_probe_fallback(s, cid, "stream_short_header");
+        return;
+    }
+    if (c->cli_eof && c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL &&
+        c->state != PX_ST_UDPS) {
         pxs_close_conn(s, cid);
         return;
     }
@@ -3240,6 +3903,10 @@ static int pxs_hot_reload(px_srv_t *s, int *out_updated) {
                 if (dst->limiter) px_lim_start(dst->limiter, sy_now_ms());
                 if (dst->ingress) mm_free(dst->ingress);
                 dst->ingress = src->ingress; src->ingress = 0;
+                if (dst->router) mm_free(dst->router);
+                dst->router = src->router; src->router = 0;
+                if (dst->router_chains) mm_free(dst->router_chains);
+                dst->router_chains = src->router_chains; src->router_chains = 0;
                 dst->resolver = src->resolver;
                 dst->selector.strategy = src->selector.strategy;
                 dst->selector.max_fails = src->selector.max_fails;
@@ -3738,6 +4405,10 @@ static void pxs_on_s5_bind(px_srv_t *s, int cid) {
 
 static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
     px_conn_t *c = &s->conns[cid];
+    if (c->state == PX_ST_S5_UDP_CTRL && c->udps) {
+        pxs_s5udp_chain_on_up(s, cid, revents);
+        return;
+    }
     if (c->state == PX_ST_RTCP_BIND_WAIT) {
         px_svc_rt_t *svc = &s->svcs[c->svc_idx];
         const px_url_t *u = &svc->cfg.listener;
@@ -4214,7 +4885,10 @@ static void pxs_on_udp_up(px_srv_t *s, int slot) {
         if (sess->owner_id >= 0 && sess->owner_id < PX_SRV_MAX_CONNS) {
             /* SOCKS5 UDP ASSOCIATE upstream reply -> wrap in RFC 1928 UDP header */
             px_conn_t *c = &s->conns[sess->owner_id];
-            if (c->state == PX_ST_S5_UDP_CTRL && c->s5_udp_fd >= 0 && c->s5_udp_has_cli) {
+            if (c->state == PX_ST_UDPS && c->udps) {
+                pxs_udps_reply(s, sess->owner_id, &from, &sess->target, s->udp_pkt, r);
+                if (!sess->used) break;
+            } else if (c->state == PX_ST_S5_UDP_CTRL && c->s5_udp_fd >= 0 && c->s5_udp_has_cli) {
                 long n = px_s5_udp_encode(s->udp_out, 65536, &from, s->udp_pkt, r);
                 if (n > 0) sy_udp_send_to(c->s5_udp_fd, s->udp_out, n, &c->s5_udp_cli);
                 c->last_ms = now;
@@ -4284,6 +4958,15 @@ static void pxs_on_s5_udp(px_srv_t *s, int cid) {
         if (r <= 0) break;
 
         if (px_s5_udp_decode(s->udp_pkt, r, &s5dst, &pl, &plen) != 0) continue;
+        if (c->udps) {
+            /* Relayed over the trojan/vless chain: the remote end resolves (no local DNS). */
+            c->s5_udp_cli = from;
+            c->s5_udp_has_cli = 1;
+            c->last_ms = now;
+            pxs_s5udp_chain_send(s, cid, &s5dst, pl, plen);
+            if (c->state != PX_ST_S5_UDP_CTRL) return;
+            continue;
+        }
         if (px_s5_addr_to_sy(&s5dst, &dst) != 0) {
             if (pxs_bind_addr(s5dst.host, s5dst.port, &dst) != 0) continue;
         }
@@ -4340,8 +5023,12 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
             if (c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL &&
                 c->state != PX_ST_S5_BIND_WAIT && c->state != PX_ST_RTCP_BIND_WAIT &&
                 c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER &&
-                c->state != PX_ST_SSH_CARRIER) {
+                c->state != PX_ST_SSH_CARRIER && c->state != PX_ST_UDPS) {
                 if (now >= c->deadline_ms) {
+                    if (c->state == PX_ST_TROJAN_HDR || c->state == PX_ST_VLESS_HDR) {
+                        pxs_probe_fallback(s, i, "stream_handshake_timeout");
+                        continue;
+                    }
                     pxs_log_conn(s, LOG_WARN, "handshake_timeout", i, 0, 0, -ETIMEDOUT);
                     pxs_close_conn(s, i);
                 }

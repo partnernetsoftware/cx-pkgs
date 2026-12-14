@@ -1,0 +1,251 @@
+/* proxy.router -- ordered first-match-wins routing rules (GOST-style Matcher + Router).
+ *
+ * Pure cx, zero libc, zero #include, zero platform #if, bounded fixed-cap tables.
+ * Rule syntax (one string):  [!][tcp:|udp:]<matcher> -> <action>
+ *   - <matcher> is any proxy.rules spec: IPv4/IPv6 CIDR, exact domain, "*.suffix"/".suffix",
+ *     "*", optional ":port" / ":lo-hi" (bracketed "[v6]:port" for IPv6).
+ *   - <action> is "direct" | "reject" | "chain:<name>", name 1..63 chars of [A-Za-z0-9_.-].
+ *   - "tcp:" / "udp:" (case-insensitive) is recognised only right at the start (after "!").
+ * Invariants:
+ *   - "!" inverts only the matcher result; the tcp/udp net filter is never inverted.
+ *   - Chain names are registered deduplicated in first-seen order; indexes are stable.
+ *   - A failed add/set_default leaves the router unchanged (no half-registered chain).
+ *   - px_router_post_dns_check (DNS-rebinding defense) evaluates ONLY IP CIDR rules against
+ *     the resolved address; the first matching CIDR rule refuses iff its action is reject.
+ *   - NULL or disabled router: match_host -> PX_ROUTE_DIRECT, post_dns_check -> 0.
+ */
+#pragma cx module router
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use sysx.net
+#pragma cx use proxy.rules
+
+enum { PX_ROUTER_MAX_RULES = 64, PX_ROUTER_MAX_CHAINS = 8, PX_ROUTER_NAME_MAX = 64 };
+
+static const int PX_ROUTE_DIRECT = 0;
+static const int PX_ROUTE_CHAIN  = 1;
+static const int PX_ROUTE_REJECT = 2;
+
+static const int PX_NET_ANY = 0;
+static const int PX_NET_TCP = 1;
+static const int PX_NET_UDP = 2;
+
+static const int PXRT_SPEC_MAX = 512;
+
+typedef struct {
+    px_rule_t rule;
+    int net;
+    int invert;
+    int action;
+    int chain_idx;
+} px_route_rule_t;
+
+typedef struct {
+    int enabled;
+    px_route_rule_t rules[PX_ROUTER_MAX_RULES];
+    int nrules;
+    int default_action;      /* PX_ROUTE_DIRECT after init */
+    int default_chain_idx;   /* -1 unless default is chain */
+    char chain_names[PX_ROUTER_MAX_CHAINS][PX_ROUTER_NAME_MAX];
+    int nchains;
+} px_router_t;
+
+static int pxrt_space(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static char pxrt_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static void pxrt_trim(const char **p, long *n) {
+    while (*n > 0 && pxrt_space((*p)[0])) { (*p)++; (*n)--; }
+    while (*n > 0 && pxrt_space((*p)[*n - 1])) (*n)--;
+}
+
+/* 1 when s[0..n) starts with lowercase keyword kw (ASCII case-insensitive). */
+static int pxrt_kw(const char *s, long n, const char *kw, long kn) {
+    long i;
+    if (n < kn) return 0;
+    for (i = 0; i < kn; i++) if (pxrt_lower(s[i]) != kw[i]) return 0;
+    return 1;
+}
+
+static int pxrt_name_ok(const char *s, long n) {
+    long i;
+    if (n < 1 || n >= PX_ROUTER_NAME_MAX) return 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '.' || c == '-')) return 0;
+    }
+    return 1;
+}
+
+/* Parses a trimmed action; on chain, *name/*nlen point into s. 0 or -EINVAL. */
+static int pxrt_parse_action(const char *s, long n, int *action, const char **name, long *nlen) {
+    *name = 0;
+    *nlen = 0;
+    if (n == 6 && pxrt_kw(s, n, "direct", 6)) { *action = PX_ROUTE_DIRECT; return 0; }
+    if (n == 6 && pxrt_kw(s, n, "reject", 6)) { *action = PX_ROUTE_REJECT; return 0; }
+    if (pxrt_kw(s, n, "chain:", 6) && pxrt_name_ok(s + 6, n - 6)) {
+        *action = PX_ROUTE_CHAIN;
+        *name = s + 6;
+        *nlen = n - 6;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+static int pxrt_find_chain(const px_router_t *rt, const char *name, long n) {
+    int i;
+    for (i = 0; i < rt->nchains; i++) {
+        if (tx_same(rt->chain_names[i], tx_len(rt->chain_names[i], PX_ROUTER_NAME_MAX), name, n))
+            return i;
+    }
+    return -1;
+}
+
+/* Index of name, registering it if new. Index, or -ENOSPC when the chain table is full. */
+static int pxrt_intern_chain(px_router_t *rt, const char *name, long n) {
+    int idx = pxrt_find_chain(rt, name, n);
+    if (idx >= 0) return idx;
+    if (rt->nchains >= PX_ROUTER_MAX_CHAINS) return -ENOSPC;
+    mm_copy(rt->chain_names[rt->nchains], PX_ROUTER_NAME_MAX, name, n);
+    rt->chain_names[rt->nchains][n] = 0;
+    return rt->nchains++;
+}
+
+void px_router_init(px_router_t *rt) {
+    if (!rt) return;
+    rt->enabled = 1;
+    rt->nrules = 0;
+    rt->default_action = PX_ROUTE_DIRECT;
+    rt->default_chain_idx = -1;
+    rt->nchains = 0;
+}
+
+int px_router_chain_index(const px_router_t *rt, const char *name, long n) {
+    if (!rt || !name) return -1;
+    if (n < 0) n = tx_len(name, PX_ROUTER_NAME_MAX);
+    if (n <= 0) return -1;
+    return pxrt_find_chain(rt, name, n);
+}
+
+int px_router_add_rule(px_router_t *rt, const char *spec, long n) {
+    px_route_rule_t rr;
+    const char *p = spec, *lhs, *rhs, *name;
+    long ln, rn, nlen, arrow = -1, i;
+    int idx;
+
+    if (!rt || !spec) return -EINVAL;
+    if (n < 0) n = tx_len(spec, PXRT_SPEC_MAX);
+    if (n <= 0) return -EINVAL;
+    for (i = 0; i + 1 < n; i++) {
+        if (p[i] == '-' && p[i + 1] == '>') { arrow = i; break; }
+    }
+    if (arrow < 0) return -EINVAL;
+
+    lhs = p;
+    ln = arrow;
+    rhs = p + arrow + 2;
+    rn = n - arrow - 2;
+    pxrt_trim(&lhs, &ln);
+    pxrt_trim(&rhs, &rn);
+
+    rr.net = PX_NET_ANY;
+    rr.invert = 0;
+    rr.chain_idx = -1;
+    if (ln > 0 && lhs[0] == '!') {
+        rr.invert = 1;
+        lhs++;
+        ln--;
+        pxrt_trim(&lhs, &ln);
+    }
+    if (pxrt_kw(lhs, ln, "tcp:", 4)) {
+        rr.net = PX_NET_TCP;
+        lhs += 4;
+        ln -= 4;
+    } else if (pxrt_kw(lhs, ln, "udp:", 4)) {
+        rr.net = PX_NET_UDP;
+        lhs += 4;
+        ln -= 4;
+    }
+    if (ln <= 0 || px_rule_parse(&rr.rule, lhs, ln) != 0) return -EINVAL;
+    if (pxrt_parse_action(rhs, rn, &rr.action, &name, &nlen) != 0) return -EINVAL;
+
+    if (rt->nrules >= PX_ROUTER_MAX_RULES) return -ENOSPC;
+    if (rr.action == PX_ROUTE_CHAIN) {
+        idx = pxrt_intern_chain(rt, name, nlen);
+        if (idx < 0) return idx;
+        rr.chain_idx = idx;
+    }
+    rt->rules[rt->nrules++] = rr;
+    return 0;
+}
+
+int px_router_set_default(px_router_t *rt, const char *spec, long n) {
+    const char *p = spec, *name;
+    long nlen;
+    int action, idx = -1;
+
+    if (!rt || !spec) return -EINVAL;
+    if (n < 0) n = tx_len(spec, PXRT_SPEC_MAX);
+    if (n <= 0) return -EINVAL;
+    pxrt_trim(&p, &n);
+    if (pxrt_parse_action(p, n, &action, &name, &nlen) != 0) return -EINVAL;
+    if (action == PX_ROUTE_CHAIN) {
+        idx = pxrt_intern_chain(rt, name, nlen);
+        if (idx < 0) return idx;
+    }
+    rt->default_action = action;
+    rt->default_chain_idx = idx;
+    return 0;
+}
+
+static int pxrt_net_ok(const px_route_rule_t *rr, int net) {
+    return rr->net == PX_NET_ANY || rr->net == net;
+}
+
+int px_router_match_host(const px_router_t *rt, const char *host, int port, int net,
+                         int *chain_idx_out, int *rule_idx_out) {
+    sy_addr_t addr;
+    int literal, i;
+
+    if (chain_idx_out) *chain_idx_out = -1;
+    if (rule_idx_out) *rule_idx_out = -1;
+    if (!rt || !rt->enabled) return PX_ROUTE_DIRECT;
+
+    literal = host && sy_addr_parse(&addr, host, 0) == 0 &&
+              (addr.family == SY_AF_INET4 || addr.family == SY_AF_INET6);
+    for (i = 0; i < rt->nrules; i++) {
+        const px_route_rule_t *rr = &rt->rules[i];
+        int hit;
+        if (!pxrt_net_ok(rr, net)) continue;
+        hit = literal ? px_rule_match_addr(&rr->rule, &addr, port)
+                      : px_rule_match_host(&rr->rule, host, port);
+        if (rr->invert) hit = !hit;
+        if (hit) {
+            if (chain_idx_out) *chain_idx_out = rr->chain_idx;
+            if (rule_idx_out) *rule_idx_out = i;
+            return rr->action;
+        }
+    }
+    if (chain_idx_out) *chain_idx_out = rt->default_chain_idx;
+    return rt->default_action;
+}
+
+int px_router_post_dns_check(const px_router_t *rt, const sy_addr_t *addr, int port, int net) {
+    int i;
+    if (!rt || !rt->enabled || !addr) return 0;
+    for (i = 0; i < rt->nrules; i++) {
+        const px_route_rule_t *rr = &rt->rules[i];
+        int hit;
+        if (rr->rule.kind != PX_RULE_IPV4_CIDR && rr->rule.kind != PX_RULE_IPV6_CIDR) continue;
+        if (!pxrt_net_ok(rr, net)) continue;
+        hit = px_rule_match_addr(&rr->rule, addr, port);
+        if (rr->invert) hit = !hit;
+        if (hit) return rr->action == PX_ROUTE_REJECT;
+    }
+    return 0;
+}
