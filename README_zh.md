@@ -37,7 +37,7 @@
 | `ports/fd` | 基于 `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` 的文件查找工具（`-g -i -t -e -d`） | `cx ports/fd/tests/check-fd.cx --` |
 | `ports/jq-lite` | 基于 `pkgs/json` 的轻量 JSON 查询工具（`.`、`.a.b[0]`、`.[]`、`keys`、`length`、`-r -c`） | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
 | `ports/curl` | 基于 `http.httpc` 的直连 HTTP/1.1 GET，可选择跟随重定向 | `cx ports/curl/tests/check-curl.cx --` |
-| `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`；供 awk 使用的 POSIX ERE 与最左最长匹配） | `cx pkgs/regex/check-regex.cx --`、`cx pkgs/regex/check-regex-ere.cx --` |
+| `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`；供 awk 使用的 POSIX ERE 与最左最长匹配；供 sed 使用的 BRE 区间、子匹配与反向引用区间） | `cx pkgs/regex/check-regex.cx --`、`cx pkgs/regex/check-regex-ere.cx --`、`cx pkgs/regex/check-regex-spans.cx --` |
 | `pkgs/ignore` | 可复用 `.gitignore` 规则加载与匹配库（根/嵌套、`!` 取反、`dir/`） | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | 有界 `stat` 包装（`size`/`mtime`/`mode`/`kind`）与 `max_depth` 剪枝遍历 | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | 有界 JSON 解析与序列化库（深度/节点上限、偏移报错、大数、`\uXXXX`） | `cx pkgs/json/check-json.cx --` |
@@ -111,6 +111,14 @@ GNU 文本/文件名/条件/控制函数、`-C` 与递归 `$(MAKE)`、`define`/`
 全部内建函数、支持全部转换符/标志/`*` 的 `printf`、输出到文件与管道、从文件与命令 `getline`、用户函数，错误信息带源码行号。
 ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字节计字符（POSIX locale）。详见 [apps/cxawk/README.md](apps/cxawk/README.md)。
 验证：`cx apps/cxawk/tests/check-cxawk.cx --`（离线）。
+
+### cxsed 应用
+
+`apps/cxsed` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX sed：`cxsed [-En] script [file...]`，或用 `-e script` 与 `-f script_file`。
+实现全部地址形式与范围规则（含第二地址为不大于起始行的行号时只选一行）、全部命令（`{ } a b c d D g G h H i l n N p P q r s t w x y : = #`）、
+支持 `& \1..\9`、任意分隔符及 `g p N i w` 标志的 `s///`、含反向引用的 BRE、`-E` 的 ERE、空正则复用、规范规定的 `a`/`r` 输出时机与输入末尾的 `N`、
+`l` 折行，脚本错误带行列号。正则由 `pkgs/regex` 提供（最左最长区间与子匹配区间）。详见 [apps/cxsed/README.md](apps/cxsed/README.md)。
+验证：`cx apps/cxsed/tests/check-cxsed.cx --`（离线）。
 
 ## 镜像与范围规则
 

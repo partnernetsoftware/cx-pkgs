@@ -1,0 +1,1310 @@
+/* apps/cxsed/cxsed.cx -- POSIX sed (IEEE Std 1003.1-2024, "sed"), written from the text of
+ * the standard only.
+ *
+ *   cxsed [-En] script [file...]
+ *   cxsed [-En] [-e script]... [-f script_file]... [file...]
+ *
+ * Also runs as "sed" (argv[0] only appears in messages).
+ * - Script: addresses (line numbers, $, /RE/, \cREc, ranges, !), the commands
+ *   { } a b c d D g G h H i l n N p P q r s t w x y : = #, a/i/c text in the backslash-newline
+ *   form and on one line, labels ended by a newline or ';', "#n" on the first line.
+ * - REs: BREs through pkgs/regex rx_compile_bre_flags (RX_DOTALL: '.' matches the newlines
+ *   that N and G put in the pattern space), BREs with back-references through
+ *   rx_compile_bre_backref_spans, EREs (-E) through rx_compile_ere; leftmost-longest matches
+ *   with group spans for s///. "\n" matches a newline; an empty RE is the last RE used.
+ * - s///: & \1..\9 \newline, any delimiter, flags g p N i w (N with g: the Nth and later).
+ * - w files are created (truncated) before input is read; a and r output comes at the end
+ *   of the cycle or before n, N, c, d, D, q fetch or stop; N at the end of input quits without
+ *   writing the pattern space.
+ * Exit: 0; 1 for a usage or script error (with the script line and column) or a runtime
+ * error; 2 when an input file cannot be read (the others are still processed). */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.sig
+#pragma cx use regex.regex
+
+enum {
+    BACKREF_STATES = 4096,        /* states per start position for REs with back-references */
+    BACKREF_WORK = 4194304,       /* work units per search for REs with back-references */
+    WFILES_MAX = 256,             /* distinct w files */
+    FOLD_WIDTH = 70,              /* l: output lines are at most 69 characters and a backslash */
+    NGROUPS = 10                  /* & and \1..\9 */
+};
+
+/* ---------------------------------------------------------------- utilities */
+
+static const char *g_prog = "cxsed";
+
+static long zlen(const char *s) { return tx_len(s, 1L << 40); }
+static int eq(const char *a, const char *b) { return tx_eqz(a, b); }
+
+static void die_mem(void) {
+    sy_eprintf("%s: out of memory\n", g_prog);
+    sy_exit(1);
+}
+
+static void *xalloc(long n) {
+    void *p = mm_alloc(n > 0 ? n : 1);
+    if (!p) die_mem();
+    return p;
+}
+
+static void *xzalloc(long n) {
+    void *p = xalloc(n);
+    mm_fill(p, n, 0, n);
+    return p;
+}
+
+static char *xstrndup(const char *s, long n) {
+    char *p = (char *)xalloc(n + 1);
+    if (n > 0) mm_copy(p, n + 1, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static void sb_add(mg_buf *b, const void *p, long n) { if (n > 0 && mg_append(b, p, n) != 0) die_mem(); }
+static void sb_addz(mg_buf *b, const char *s) { sb_add(b, s, zlen(s)); }
+static void sb_addc(mg_buf *b, int c) { if (mg_push(b, c) != 0) die_mem(); }
+
+static char *sb_z(mg_buf *b) {
+    if (mg_push(b, 0) != 0) die_mem();
+    b->len--;
+    return (char *)b->data;
+}
+
+static int is_blank(int c) { return c == ' ' || c == '\t'; }
+static int is_digit(int c) { return c >= '0' && c <= '9'; }
+
+static void flush_all(void);
+
+static void fatal(const char *msg, const char *arg) {
+    flush_all();
+    sy_eprintf("%s: %s%s%s\n", g_prog, msg, arg ? " " : "", arg ? arg : "");
+    sy_exit(1);
+}
+
+/* ---------------------------------------------------------------- output */
+
+typedef struct ostream { char *name; int fd; mg_buf buf; } ostream;
+
+static ostream g_out;                     /* standard output */
+static ostream *g_wfiles[WFILES_MAX];
+static int g_nwfiles;
+
+static void os_flush(ostream *o) {
+    if (o->buf.len > 0 && sy_write_all(o->fd, o->buf.data, o->buf.len) < 0) {
+        sy_eprintf("%s: write error on %s\n", g_prog, o->name);
+        sy_exit(4);
+    }
+    o->buf.len = 0;
+}
+
+static void os_write(ostream *o, const char *p, long n) {
+    sb_add(&o->buf, p, n);
+    if (o->buf.len >= 65536 || o->fd == 2) os_flush(o);
+}
+
+static void flush_all(void) {
+    int i;
+    os_flush(&g_out);
+    for (i = 0; i < g_nwfiles; i++) os_flush(g_wfiles[i]);
+}
+
+/* The stream for a w file, created (truncated) the first time the name is seen. */
+static ostream *wfile_get(const char *name) {
+    int i;
+    ostream *o;
+    if (eq(name, "/dev/stdout")) return &g_out;
+    for (i = 0; i < g_nwfiles; i++) if (eq(g_wfiles[i]->name, name)) return g_wfiles[i];
+    if (g_nwfiles >= WFILES_MAX) fatal("too many w files (the cap is 256)", 0);
+    o = (ostream *)xzalloc(sizeof(ostream));
+    o->name = xstrndup(name, zlen(name));
+    mg_init(&o->buf);
+    if (eq(name, "/dev/stderr")) o->fd = 2;
+    else {
+        o->fd = sy_open(name, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        if (o->fd < 0) fatal("cannot create w file", name);
+    }
+    g_wfiles[g_nwfiles++] = o;
+    return o;
+}
+
+/* ---------------------------------------------------------------- regular expressions */
+
+enum { RE_PIKE, RE_BACKREF };
+
+typedef struct sre {
+    int kind;
+    unsigned char *prog;
+    unsigned char *work;
+    long worksz;
+} sre;
+
+static int g_ere;          /* -E */
+
+/* REs of the script are kept compiled; this reports where a script error is. */
+static int g_line, g_col;
+
+static void script_error(const char *msg) {
+    flush_all();
+    sy_eprintf("%s: script line %d, column %d: %s\n", g_prog, g_line, g_col, msg);
+    sy_exit(1);
+}
+
+static int bre_special(int c) { return c == '.' || c == '[' || c == '\\' || c == '*' || c == '^' || c == '$'; }
+static int ere_special(int c) {
+    return c == '.' || c == '[' || c == '\\' || c == '(' || c == ')' || c == '*' || c == '+' || c == '?' ||
+           c == '{' || c == '|' || c == '^' || c == '$';
+}
+
+/* The RE text between the delimiters (escaped delimiters still escaped) into the syntax
+   pkgs/regex reads: \DELIM is the delimiter (escaped again when it is special), \n is a
+   newline, and in an ERE a backslash inside a bracket expression is an ordinary character. */
+static void re_translate(const char *s, long n, int delim, mg_buf *out) {
+    long i = 0;
+    int inbr = 0;
+    while (i < n) {
+        int c = (unsigned char)s[i];
+        if (inbr) {
+            if (c == '[' && i + 1 < n && (s[i + 1] == ':' || s[i + 1] == '.' || s[i + 1] == '=')) {
+                int m = s[i + 1];
+                sb_addc(out, s[i++]);
+                sb_addc(out, s[i++]);
+                while (i + 1 < n && !(s[i] == m && s[i + 1] == ']')) sb_addc(out, s[i++]);
+                if (i + 1 < n) { sb_addc(out, s[i++]); sb_addc(out, s[i++]); }
+                continue;
+            }
+            if (c == '\\' && g_ere) { sb_addz(out, "\\\\"); i++; continue; }
+            if (c == ']') inbr = 0;
+            sb_addc(out, c);
+            i++;
+            continue;
+        }
+        if (c == '[') {
+            inbr = 1;
+            sb_addc(out, c);
+            i++;
+            if (i < n && s[i] == '^') sb_addc(out, s[i++]);
+            if (i < n && s[i] == ']') sb_addc(out, s[i++]);
+            continue;
+        }
+        if (c == '\\' && i + 1 < n) {
+            int d = (unsigned char)s[i + 1];
+            i += 2;
+            if (d == 'n') {
+                sb_addz(out, "[\n]");
+            } else if (d == delim && d != 'n') {
+                if (g_ere ? ere_special(d) : bre_special(d)) sb_addc(out, '\\');
+                sb_addc(out, d);
+            } else {
+                sb_addc(out, '\\');
+                sb_addc(out, d);
+            }
+            continue;
+        }
+        sb_addc(out, c);
+        i++;
+    }
+}
+
+static sre *re_compile(const char *s, long n, int delim, int icase) {
+    mg_buf p;
+    sre *r = (sre *)xzalloc(sizeof(sre));
+    long cap, rc = RX_E_NOMEM;
+    char err[200];
+    mg_init(&p);
+    re_translate(s, n, delim, &p);
+    for (cap = 1024 + 96 * p.len; cap <= (1L << 26); cap *= 2) {
+        r->prog = (unsigned char *)xalloc(cap);
+        if (g_ere) rc = rx_compile_ere(p.len ? (const char *)p.data : "", p.len, icase ? RX_ICASE : 0, r->prog, cap, err, sizeof err);
+        else rc = rx_compile_bre_flags(p.len ? (const char *)p.data : "", p.len, RX_DOTALL | (icase ? RX_ICASE : 0), r->prog, cap, err, sizeof err);
+        if (rc != RX_E_NOMEM) break;
+        mm_free(r->prog);
+        r->prog = 0;
+    }
+    if (rc == RX_E_UNSUP && !g_ere && !icase) {
+        /* back-references: the backtracking backend */
+        mm_free(r->prog);
+        cap = 65536;
+        r->prog = (unsigned char *)xalloc(cap);
+        rc = rx_compile_bre_backref_spans(p.len ? (const char *)p.data : "", p.len, RX_DOTALL, r->prog, cap, err, sizeof err);
+        if (rc > 0) {
+            r->kind = RE_BACKREF;
+            r->worksz = rx_bre_backref_work_size(BACKREF_STATES);
+            r->work = (unsigned char *)xalloc(r->worksz);
+            mg_free(&p);
+            return r;
+        }
+    }
+    mg_free(&p);
+    if (rc <= 0) {
+        char m[300];
+        if (!r->prog) script_error("regular expression too large");
+        tx_snprintf(m, sizeof m, "invalid regular expression: %s", err);
+        script_error(m);
+    }
+    r->kind = RE_PIKE;
+    r->worksz = rx_work_size(r->prog);
+    r->work = (unsigned char *)xalloc(r->worksz);
+    return r;
+}
+
+static void re_failed(int rc) {
+    if (rc == RX_E_LIMIT) fatal("pattern space too long for a regular expression with back-references (64 KiB)", 0);
+    if (rc == RX_E_STATES || rc == RX_E_WORK) fatal("regular expression with back-references too complex for this input", 0);
+    fatal("regular expression match failed", 0);
+}
+
+static int re_test(sre *r, const char *s, long n) {
+    int rc;
+    if (r->kind == RE_BACKREF) rc = rx_bre_backref_test(r->prog, s, n, 0, r->work, r->worksz, BACKREF_STATES, BACKREF_WORK);
+    else rc = rx_search(r->prog, s, n, 0, 0, 0, r->work, r->worksz);
+    if (rc < 0) re_failed(rc);
+    return rc;
+}
+
+/* Leftmost-longest match at or after START; CAPS gets & and \1..\9 (-1 for none). */
+static int re_find(sre *r, const char *s, long n, long start, long *caps) {
+    int rc, k;
+    if (r->kind == RE_BACKREF) {
+        rc = rx_bre_backref_find_longest(r->prog, s, n, start, caps, NGROUPS, r->work, r->worksz, BACKREF_STATES, BACKREF_WORK);
+        if (rc < 0) re_failed(rc);
+        return rc;
+    }
+    {
+        RxSpan sp;
+        rc = rx_ere_find_longest(r->prog, s, n, start, r->work, r->worksz, &sp);
+        if (rc < 0) re_failed(rc);
+        if (rc != 1) return 0;
+        rc = rx_match_span(r->prog, s, n, sp.start, sp.end, caps, NGROUPS, r->work, r->worksz);
+        if (rc < 0) re_failed(rc);
+        if (rc != 1) {
+            for (k = 0; k < 2 * NGROUPS; k++) caps[k] = -1;
+        }
+        caps[0] = sp.start;
+        caps[1] = sp.end;
+        return 1;
+    }
+}
+
+/* ---------------------------------------------------------------- script */
+
+enum { A_NONE, A_LINE, A_LAST, A_RE };
+
+typedef struct {
+    int type;
+    long line;
+    sre *re;              /* A_RE: 0 means the last RE used */
+} addr;
+
+typedef struct { int group; long off, len; } rpart;   /* group -1: literal text */
+
+typedef struct cmd {
+    addr a1, a2;
+    int naddr, negate, fn, line, col;
+    int active;           /* range state */
+    int jump;             /* '{': index after its '}'; b/t: target index, -1 the end */
+    char *label;
+    char *text;           /* a i c text, r file name */
+    long tlen;
+    sre *re;              /* s: 0 means the last RE used */
+    char *repl;
+    rpart *parts;
+    int nparts, sglobal, snth, sprint;
+    ostream *wout;        /* s///w and w */
+    unsigned char *ymap;
+} cmd;
+
+static cmd *g_cmds;
+static int g_ncmds, g_capcmds;
+static const char *g_s;   /* the whole script */
+static long g_n, g_p;
+static int g_nflag;
+
+static int peekc(void) { return g_p < g_n ? (unsigned char)g_s[g_p] : -1; }
+
+static void advc(void) {
+    if (g_p < g_n) {
+        if (g_s[g_p] == '\n') { g_line++; g_col = 1; }
+        else g_col++;
+        g_p++;
+    }
+}
+
+static void skip_blanks(void) { while (g_p < g_n && is_blank((unsigned char)g_s[g_p])) advc(); }
+
+static cmd *new_cmd(void) {
+    if (g_ncmds == g_capcmds) {
+        int nc = g_capcmds ? g_capcmds * 2 : 64;
+        cmd *nv = (cmd *)xzalloc((long)nc * (long)sizeof(cmd));
+        if (g_ncmds) mm_copy(nv, (long)nc * (long)sizeof(cmd), g_cmds, (long)g_ncmds * (long)sizeof(cmd));
+        if (g_cmds) mm_free(g_cmds);
+        g_cmds = nv;
+        g_capcmds = nc;
+    }
+    mm_fill(&g_cmds[g_ncmds], sizeof(cmd), 0, sizeof(cmd));
+    g_cmds[g_ncmds].line = g_line;
+    g_cmds[g_ncmds].col = g_col;
+    return &g_cmds[g_ncmds++];
+}
+
+/* The text of an RE up to the unescaped DELIM outside a bracket expression; the position
+   is left after the delimiter. */
+static void read_re(int delim, long *start, long *len) {
+    long b = g_p;
+    int inbr = 0;
+    for (;;) {
+        int c = peekc();
+        if (c < 0 || c == '\n') script_error("unterminated regular expression");
+        if (inbr) {
+            if (c == '[' && g_p + 1 < g_n && (g_s[g_p + 1] == ':' || g_s[g_p + 1] == '.' || g_s[g_p + 1] == '=')) {
+                int m = g_s[g_p + 1];
+                advc();
+                advc();
+                while (g_p + 1 < g_n && !(g_s[g_p] == m && g_s[g_p + 1] == ']') && g_s[g_p] != '\n') advc();
+                if (g_p + 1 < g_n && g_s[g_p] == m) { advc(); advc(); }
+                continue;
+            }
+            if (c == ']') inbr = 0;
+            advc();
+            continue;
+        }
+        if (c == '\\') {
+            advc();
+            if (peekc() < 0 || peekc() == '\n') script_error("unterminated regular expression");
+            advc();
+            continue;
+        }
+        if (c == delim) break;
+        if (c == '[') {
+            inbr = 1;
+            advc();
+            if (peekc() == '^') advc();
+            if (peekc() == ']') advc();
+            continue;
+        }
+        advc();
+    }
+    *start = b;
+    *len = g_p - b;
+    advc();
+}
+
+static int parse_addr(addr *a) {
+    int c = peekc();
+    if (is_digit(c)) {
+        long v = 0;
+        while (is_digit(peekc())) {
+            v = v * 10 + (peekc() - '0');
+            if (v > 1000000000000L) script_error("line number too large");
+            advc();
+        }
+        if (v == 0) script_error("invalid line number 0");
+        a->type = A_LINE;
+        a->line = v;
+        return 1;
+    }
+    if (c == '$') {
+        advc();
+        a->type = A_LAST;
+        return 1;
+    }
+    if (c == '/' || c == '\\') {
+        int delim = '/';
+        long b, n;
+        advc();
+        if (c == '\\') {
+            delim = peekc();
+            if (delim < 0 || delim == '\n' || delim == '\\') script_error("invalid delimiter for a context address");
+            advc();
+        }
+        read_re(delim, &b, &n);
+        a->type = A_RE;
+        a->re = n ? re_compile(g_s + b, n, delim, 0) : 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* End of a command that may be followed by ';', a newline or '}'. */
+static void end_cmd(void) {
+    int c;
+    skip_blanks();
+    c = peekc();
+    if (c == ';' || c == '\n') { advc(); return; }
+    if (c == '}' || c < 0) return;
+    script_error("extra characters after command");
+}
+
+/* a, i, c text: "\" newline text, "\" text, or text on the same line. Backslash-newline
+   continues it; a backslash before another character is removed. */
+static void read_text(cmd *c) {
+    mg_buf t;
+    mg_init(&t);
+    skip_blanks();
+    if (peekc() == '\\') {
+        advc();
+        if (peekc() == '\n') advc();
+    } else if (peekc() < 0 || peekc() == '\n') {
+        script_error("expected \\ after a, c or i");
+    }
+    for (;;) {
+        int ch = peekc();
+        if (ch < 0 || ch == '\n') {
+            if (ch == '\n') advc();
+            break;
+        }
+        if (ch == '\\') {
+            advc();
+            ch = peekc();
+            if (ch < 0) break;
+            sb_addc(&t, ch);
+            advc();
+            continue;
+        }
+        sb_addc(&t, ch);
+        advc();
+    }
+    c->tlen = t.len;
+    c->text = xstrndup(t.len ? (const char *)t.data : "", t.len);
+    mg_free(&t);
+}
+
+/* A label (b, t, :) up to a newline or ';', trailing blanks removed. */
+static char *read_label(void) {
+    long b, e;
+    skip_blanks();
+    b = g_p;
+    while (peekc() >= 0 && peekc() != '\n' && peekc() != ';') advc();
+    e = g_p;
+    while (e > b && is_blank((unsigned char)g_s[e - 1])) e--;
+    if (peekc() == ';' || peekc() == '\n') advc();
+    return e > b ? xstrndup(g_s + b, e - b) : 0;
+}
+
+/* A file name (r, w, s///w) up to the end of the line. */
+static char *read_filename(void) {
+    long b;
+    skip_blanks();
+    b = g_p;
+    while (peekc() >= 0 && peekc() != '\n') advc();
+    if (g_p == b) script_error("missing file name");
+    {
+        char *name = xstrndup(g_s + b, g_p - b);
+        if (peekc() == '\n') advc();
+        return name;
+    }
+}
+
+static void parse_subst(cmd *c) {
+    int delim = peekc(), maxref = 0;
+    long b, n;
+    mg_buf repl;
+    rpart *parts;
+    int np = 0, icase = 0, have_n = 0;
+    if (delim < 0 || delim == '\n' || delim == '\\') script_error("invalid delimiter for s");
+    advc();
+    read_re(delim, &b, &n);
+    {
+        long rb = b, rn = n;
+        /* replacement */
+        mg_init(&repl);
+        parts = (rpart *)xalloc((long)(g_n - g_p + 2) * (long)sizeof(rpart));
+        for (;;) {
+            int ch = peekc();
+            if (ch < 0) script_error("unterminated s command");
+            if (ch == '\n') script_error("unescaped newline inside the replacement of s");
+            if (ch == delim) { advc(); break; }
+            if (ch == '\\') {
+                int d;
+                advc();
+                d = peekc();
+                if (d < 0) script_error("unterminated s command");
+                advc();
+                if (is_digit(d)) {
+                    parts[np].group = d - '0';
+                    parts[np].off = parts[np].len = 0;
+                    np++;
+                    if (d - '0' > maxref) maxref = d - '0';
+                    continue;
+                }
+                if (d == 'n') d = '\n';
+                parts[np].group = -1;
+                parts[np].off = repl.len;
+                parts[np].len = 1;
+                np++;
+                sb_addc(&repl, d);
+                continue;
+            }
+            advc();
+            if (ch == '&') {
+                parts[np].group = 0;
+                parts[np].off = parts[np].len = 0;
+                np++;
+                continue;
+            }
+            if (np > 0 && parts[np - 1].group == -1 && parts[np - 1].off + parts[np - 1].len == repl.len) parts[np - 1].len++;
+            else {
+                parts[np].group = -1;
+                parts[np].off = repl.len;
+                parts[np].len = 1;
+                np++;
+            }
+            sb_addc(&repl, ch);
+        }
+        c->repl = xstrndup(repl.len ? (const char *)repl.data : "", repl.len);
+        c->parts = parts;
+        c->nparts = np;
+        mg_free(&repl);
+        /* flags */
+        for (;;) {
+            int ch = peekc();
+            if (ch == 'g') {
+                if (c->sglobal) script_error("multiple g flags to s");
+                c->sglobal = 1;
+                advc();
+            } else if (ch == 'p') {
+                if (c->sprint) script_error("multiple p flags to s");
+                c->sprint = 1;
+                advc();
+            } else if (ch == 'i' || ch == 'I') {
+                icase = 1;
+                advc();
+            } else if (is_digit(ch)) {
+                long v = 0;
+                if (have_n) script_error("multiple number flags to s");
+                while (is_digit(peekc())) {
+                    v = v * 10 + (peekc() - '0');
+                    if (v > 1000000000L) script_error("number flag to s too large");
+                    advc();
+                }
+                if (v == 0) script_error("number flag to s is 0");
+                c->snth = (int)v;
+                have_n = 1;
+            } else if (ch == 'w') {
+                char *f;
+                advc();
+                f = read_filename();
+                c->wout = wfile_get(f);
+                mm_free(f);
+                break;
+            } else {
+                end_cmd();
+                break;
+            }
+        }
+        c->re = rn ? re_compile(g_s + rb, rn, delim, icase) : 0;
+        if (c->re && c->re->kind == RE_PIKE && maxref > rx_ngroups(c->re->prog)) {
+            char m[80];
+            tx_snprintf(m, sizeof m, "invalid reference \\%d in the replacement of s", maxref);
+            script_error(m);
+        }
+    }
+}
+
+/* y/string1/string2/: \\ \n and \DELIM are the escapes. */
+static void parse_y(cmd *c) {
+    int delim = peekc(), half;
+    mg_buf s[2];
+    long i;
+    if (delim < 0 || delim == '\n' || delim == '\\') script_error("invalid delimiter for y");
+    advc();
+    for (half = 0; half < 2; half++) {
+        mg_init(&s[half]);
+        for (;;) {
+            int ch = peekc();
+            if (ch < 0 || ch == '\n') script_error("unterminated y command");
+            advc();
+            if (ch == delim) break;
+            if (ch == '\\') {
+                int d = peekc();
+                if (d == 'n') ch = '\n';
+                else if (d == '\\' || d == delim) ch = d;
+                else script_error("unknown escape in y");
+                advc();
+            }
+            sb_addc(&s[half], ch);
+        }
+    }
+    if (s[0].len != s[1].len) script_error("strings for y have different lengths");
+    c->ymap = (unsigned char *)xalloc(256);
+    for (i = 0; i < 256; i++) c->ymap[i] = (unsigned char)i;
+    for (i = 0; i < s[0].len; i++) {
+        long j;
+        for (j = 0; j < i; j++) if (s[0].data[j] == s[0].data[i]) script_error("a character repeats in the first string of y");
+        c->ymap[s[0].data[i]] = s[1].data[i];
+    }
+    mg_free(&s[0]);
+    mg_free(&s[1]);
+    end_cmd();
+}
+
+static void parse_script(void) {
+    int *open = (int *)xalloc((long)(g_n + 1) * (long)sizeof(int));
+    int nopen = 0, i, j;
+    g_p = 0;
+    g_line = g_col = 1;
+    if (g_n >= 2 && g_s[0] == '#' && g_s[1] == 'n') g_nflag = 1;
+    for (;;) {
+        cmd *c;
+        int fn, maxaddr = 2, fline, fcol;
+        while (peekc() >= 0 && (is_blank(peekc()) || peekc() == ';' || peekc() == '\n')) advc();
+        if (peekc() < 0) break;
+        if (peekc() == '#') {
+            while (peekc() >= 0 && peekc() != '\n') advc();
+            continue;
+        }
+        c = new_cmd();
+        if (parse_addr(&c->a1)) {
+            c->naddr = 1;
+            skip_blanks();
+            if (peekc() == ',') {
+                advc();
+                skip_blanks();
+                if (!parse_addr(&c->a2)) script_error("expected a second address after ','");
+                c->naddr = 2;
+            }
+        }
+        skip_blanks();
+        if (peekc() == '!') {
+            c->negate = 1;
+            advc();
+            skip_blanks();
+            if (peekc() == '!') script_error("multiple '!'");
+        }
+        fn = peekc();
+        if (fn < 0 || fn == '\n' || fn == ';') script_error("missing command");
+        c->fn = fn;
+        fline = g_line;
+        fcol = g_col;
+        advc();
+        switch (fn) {
+        case '{':
+            open[nopen++] = g_ncmds - 1;
+            break;
+        case '}':
+            maxaddr = 0;
+            if (!nopen) script_error("unexpected '}'");
+            g_cmds[open[--nopen]].jump = g_ncmds;
+            end_cmd();
+            break;
+        case 'a': case 'i': case 'c':
+            if (fn != 'c') maxaddr = 1;
+            read_text(&g_cmds[g_ncmds - 1]);
+            break;
+        case 'b': case 't':
+            g_cmds[g_ncmds - 1].label = read_label();
+            break;
+        case ':':
+            maxaddr = 0;
+            g_cmds[g_ncmds - 1].label = read_label();
+            if (!g_cmds[g_ncmds - 1].label) script_error("':' needs a label");
+            break;
+        case 'r':
+            maxaddr = 1;
+            g_cmds[g_ncmds - 1].text = read_filename();
+            break;
+        case 'w': {
+            char *f = read_filename();
+            g_cmds[g_ncmds - 1].wout = wfile_get(f);
+            mm_free(f);
+            break;
+        }
+        case 's':
+            parse_subst(&g_cmds[g_ncmds - 1]);
+            break;
+        case 'y':
+            parse_y(&g_cmds[g_ncmds - 1]);
+            break;
+        case '=': case 'q':
+            maxaddr = 1;
+            end_cmd();
+            break;
+        case 'd': case 'D': case 'g': case 'G': case 'h': case 'H': case 'l': case 'n': case 'N':
+        case 'p': case 'P': case 'x':
+            end_cmd();
+            break;
+        default: {
+            char m[64];
+            g_line = fline;
+            g_col = fcol;
+            tx_snprintf(m, sizeof m, "unknown command: '%c'", fn);
+            script_error(m);
+        }
+        }
+        c = &g_cmds[g_ncmds - 1];
+        if (c->naddr > maxaddr) {
+            char m[80];
+            g_line = c->line;
+            g_col = c->col;
+            tx_snprintf(m, sizeof m, "command '%c' takes at most %d address%s", fn, maxaddr, maxaddr == 1 ? "" : "es");
+            script_error(m);
+        }
+    }
+    if (nopen) {
+        g_line = g_cmds[open[nopen - 1]].line;
+        g_col = g_cmds[open[nopen - 1]].col;
+        script_error("unmatched '{'");
+    }
+    mm_free(open);
+    for (i = 0; i < g_ncmds; i++) {
+        cmd *c = &g_cmds[i];
+        if (c->fn == ':') {
+            for (j = 0; j < i; j++)
+                if (g_cmds[j].fn == ':' && eq(g_cmds[j].label, c->label)) {
+                    g_line = c->line;
+                    g_col = c->col;
+                    script_error("duplicate label");
+                }
+        }
+        if (c->fn == 'b' || c->fn == 't') {
+            c->jump = -1;
+            if (c->label) {
+                for (j = 0; j < g_ncmds; j++) if (g_cmds[j].fn == ':' && eq(g_cmds[j].label, c->label)) c->jump = j;
+                if (c->jump < 0) {
+                    char m[160];
+                    g_line = c->line;
+                    g_col = c->col;
+                    tx_snprintf(m, sizeof m, "can't find label for jump to '%.100s'", c->label);
+                    script_error(m);
+                }
+            }
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- input */
+
+typedef struct {
+    int fd;
+    unsigned char *buf;
+    long cap, start, end;
+    int eof;
+} reader;
+
+static char **g_files;
+static int g_nfiles, g_fileidx;
+static reader g_rd;
+static int g_rd_open;
+static mg_buf g_next;          /* the prefetched line */
+static int g_have_next;
+static int g_exit;
+
+static int reader_fill(reader *r) {
+    long k;
+    if (r->eof) return 0;
+    if (r->start == r->end) r->start = r->end = 0;
+    if (r->end == r->cap) {
+        if (r->start > 0) {
+            mm_move(r->buf, r->cap, r->buf + r->start, r->end - r->start);
+            r->end -= r->start;
+            r->start = 0;
+        } else {
+            unsigned char *nb = (unsigned char *)xalloc(r->cap * 2);
+            mm_copy(nb, r->cap * 2, r->buf, r->end);
+            mm_free(r->buf);
+            r->buf = nb;
+            r->cap *= 2;
+        }
+    }
+    k = sy_read(r->fd, r->buf + r->end, r->cap - r->end);
+    if (k <= 0) { r->eof = 1; return 0; }
+    r->end += k;
+    return 1;
+}
+
+/* One line (without its newline) of the current file into OUT: 1, or 0 at its end. */
+static int reader_line(reader *r, mg_buf *out) {
+    long scan = r->start;
+    for (;;) {
+        long i;
+        for (i = scan; i < r->end; i++) {
+            if (r->buf[i] == '\n') {
+                out->len = 0;
+                sb_add(out, r->buf + r->start, i - r->start);
+                r->start = i + 1;
+                return 1;
+            }
+        }
+        {
+            long off = r->end - r->start;
+            if (!reader_fill(r)) {
+                if (r->start >= r->end) return 0;
+                out->len = 0;
+                sb_add(out, r->buf + r->start, r->end - r->start);
+                r->start = r->end;
+                return 1;
+            }
+            scan = r->start + off;
+        }
+    }
+}
+
+static void close_input(void) {
+    if (g_rd_open) {
+        if (g_rd.fd > 0) sy_close(g_rd.fd);
+        mm_free(g_rd.buf);
+        g_rd_open = 0;
+    }
+}
+
+/* Fetch the next input line across the file operands into g_next. */
+static void prefetch(void) {
+    for (;;) {
+        if (!g_rd_open) {
+            const char *name;
+            int fd;
+            if (g_fileidx >= g_nfiles) { g_have_next = 0; return; }
+            name = g_files[g_fileidx++];
+            if (eq(name, "-")) fd = 0;
+            else {
+                fd = sy_open(name, O_RDONLY | O_CLOEXEC, 0);
+                if (fd < 0) {
+                    flush_all();
+                    sy_eprintf("%s: can't read %s\n", g_prog, name);
+                    g_exit = 2;
+                    continue;
+                }
+            }
+            g_rd.fd = fd;
+            g_rd.cap = 65536;
+            g_rd.buf = (unsigned char *)xalloc(g_rd.cap);
+            g_rd.start = g_rd.end = 0;
+            g_rd.eof = 0;
+            g_rd_open = 1;
+        }
+        if (reader_line(&g_rd, &g_next)) { g_have_next = 1; return; }
+        close_input();
+    }
+}
+
+/* Move the next line into DST: 1, or 0 when the input is exhausted. */
+static int next_line(mg_buf *dst) {
+    if (!g_have_next) return 0;
+    dst->len = 0;
+    sb_add(dst, g_next.data, g_next.len);
+    prefetch();
+    return 1;
+}
+
+/* ---------------------------------------------------------------- execution */
+
+static mg_buf g_ps, g_hs;
+static long g_lineno;
+static int g_tflag;
+static sre *g_last_re;
+
+typedef struct { int is_file; char *text; long len; } append_t;
+static append_t *g_app;
+static int g_napp, g_capapp;
+
+static void queue_append(int is_file, const char *text, long len) {
+    if (g_napp == g_capapp) {
+        int nc = g_capapp ? g_capapp * 2 : 16;
+        append_t *nv = (append_t *)xalloc((long)nc * (long)sizeof(append_t));
+        if (g_napp) mm_copy(nv, (long)nc * (long)sizeof(append_t), g_app, (long)g_napp * (long)sizeof(append_t));
+        if (g_app) mm_free(g_app);
+        g_app = nv;
+        g_capapp = nc;
+    }
+    g_app[g_napp].is_file = is_file;
+    g_app[g_napp].text = (char *)text;
+    g_app[g_napp].len = len;
+    g_napp++;
+}
+
+/* Text of a and r commands, in the order they were applied. */
+static void flush_appends(void) {
+    int i;
+    for (i = 0; i < g_napp; i++) {
+        if (!g_app[i].is_file) {
+            os_write(&g_out, g_app[i].text, g_app[i].len);
+            os_write(&g_out, "\n", 1);
+        } else {
+            int fd = sy_open(g_app[i].text, O_RDONLY | O_CLOEXEC, 0);
+            char chunk[65536];
+            if (fd < 0) continue;          /* a missing r file is an empty file */
+            for (;;) {
+                long k = sy_read(fd, chunk, sizeof chunk);
+                if (k <= 0) break;
+                os_write(&g_out, chunk, k);
+            }
+            sy_close(fd);
+        }
+    }
+    g_napp = 0;
+}
+
+static void write_ps(ostream *o, long n) {
+    os_write(o, n ? (const char *)g_ps.data : "", n);
+    os_write(o, "\n", 1);
+}
+
+static sre *use_re(sre *r) {
+    if (!r) r = g_last_re;
+    if (!r) fatal("no previous regular expression", 0);
+    g_last_re = r;
+    return r;
+}
+
+static int addr_hit(addr *a) {
+    if (a->type == A_LINE) return g_lineno == a->line;
+    if (a->type == A_LAST) return !g_have_next;
+    return re_test(use_re(a->re), g_ps.len ? (const char *)g_ps.data : "", g_ps.len);
+}
+
+/* Does C select the pattern space?  *RANGE_END: a two-address range ended here. */
+static int selected(cmd *c, int *range_end) {
+    int r;
+    *range_end = 0;
+    if (c->naddr == 0) r = 1;
+    else if (c->naddr == 1) r = addr_hit(&c->a1);
+    else if (!c->active) {
+        r = addr_hit(&c->a1);
+        if (r) {
+            /* a numeric second address not after this line selects only this line */
+            if (c->a2.type == A_LINE) c->active = c->a2.line > g_lineno;
+            else c->active = 1;
+            *range_end = !c->active;
+        }
+    } else {
+        r = 1;
+        if (c->a2.type == A_LINE) c->active = g_lineno < c->a2.line;
+        else c->active = !addr_hit(&c->a2);
+        *range_end = !c->active;
+    }
+    return c->negate ? !r : r;
+}
+
+static void do_l(void) {
+    mg_buf o;
+    long i, col = 0;
+    mg_init(&o);
+    for (i = 0; i < g_ps.len; i++) {
+        int b = g_ps.data[i];
+        char seq[8];
+        long n;
+        switch (b) {
+        case '\\': tx_snprintf(seq, sizeof seq, "\\\\"); break;
+        case 7: tx_snprintf(seq, sizeof seq, "\\a"); break;
+        case 8: tx_snprintf(seq, sizeof seq, "\\b"); break;
+        case 12: tx_snprintf(seq, sizeof seq, "\\f"); break;
+        case 13: tx_snprintf(seq, sizeof seq, "\\r"); break;
+        case 9: tx_snprintf(seq, sizeof seq, "\\t"); break;
+        case 11: tx_snprintf(seq, sizeof seq, "\\v"); break;
+        case '\n': tx_snprintf(seq, sizeof seq, "\\n"); break;
+        default:
+            if (b >= 32 && b < 127) { seq[0] = (char)b; seq[1] = 0; }
+            else tx_snprintf(seq, sizeof seq, "\\%03o", b);
+        }
+        n = zlen(seq);
+        if (col + n > FOLD_WIDTH - 1) {
+            sb_addz(&o, "\\\n");
+            col = 0;
+        }
+        sb_add(&o, seq, n);
+        col += n;
+    }
+    sb_addz(&o, "$\n");
+    os_write(&g_out, (const char *)o.data, o.len);
+    mg_free(&o);
+}
+
+/* s///: 1 when a substitution was made. */
+static int do_subst(cmd *c) {
+    sre *r = use_re(c->re);
+    const char *s = g_ps.len ? (const char *)g_ps.data : "";
+    long len = g_ps.len, pos = 0, last_end = -1, count = 0, caps[2 * NGROUPS];
+    int replaced = 0;
+    mg_buf out;
+    mg_init(&out);
+    while (pos <= len && re_find(r, s, len, pos, caps)) {
+        long ms = caps[0], me = caps[1];
+        int now;
+        if (ms == me && ms == last_end) {
+            /* an empty match right after the previous match is not another match */
+            if (ms < len) sb_addc(&out, s[ms]);
+            pos = ms + 1;
+            continue;
+        }
+        count++;
+        now = !c->snth || (c->sglobal ? count >= c->snth : count == c->snth);
+        sb_add(&out, s + pos, ms - pos);
+        if (now) {
+            int k;
+            for (k = 0; k < c->nparts; k++) {
+                rpart *p = &c->parts[k];
+                if (p->group < 0) sb_add(&out, c->repl + p->off, p->len);
+                else if (caps[2 * p->group] >= 0 && caps[2 * p->group + 1] >= 0)
+                    sb_add(&out, s + caps[2 * p->group], caps[2 * p->group + 1] - caps[2 * p->group]);
+            }
+            replaced = 1;
+        } else {
+            sb_add(&out, s + ms, me - ms);
+        }
+        if (ms == me) {
+            if (ms < len) sb_addc(&out, s[ms]);
+            pos = ms + 1;
+        } else {
+            pos = me;
+        }
+        last_end = me;
+        if (now && !c->sglobal) break;
+    }
+    if (replaced) {
+        if (pos < len) sb_add(&out, s + pos, len - pos);
+        g_ps.len = 0;
+        sb_add(&g_ps, out.data, out.len);
+        g_tflag = 1;
+        if (c->sprint) write_ps(&g_out, g_ps.len);
+        if (c->wout) write_ps(c->wout, g_ps.len);
+    }
+    mg_free(&out);
+    return replaced;
+}
+
+enum { R_END, R_NEXT, R_QUIT, R_QUIT_SILENT };
+
+/* Run the script on the pattern space: R_END at the end of the script, R_NEXT when a
+   command started the next cycle (no automatic output), R_QUIT and R_QUIT_SILENT to stop. */
+static int run_script(int *skip_read) {
+    int pc = 0;
+    while (pc < g_ncmds) {
+        cmd *c = &g_cmds[pc];
+        int range_end;
+        if (c->fn == ':' || c->fn == '}') { pc++; continue; }
+        if (!selected(c, &range_end)) {
+            pc = c->fn == '{' ? c->jump : pc + 1;
+            continue;
+        }
+        pc++;
+        switch (c->fn) {
+        case '{':
+            break;
+        case 'a':
+            queue_append(0, c->text, c->tlen);
+            break;
+        case 'i':
+            os_write(&g_out, c->text, c->tlen);
+            os_write(&g_out, "\n", 1);
+            break;
+        case 'c':
+            if (c->naddr < 2 || c->negate || range_end) {
+                os_write(&g_out, c->text, c->tlen);
+                os_write(&g_out, "\n", 1);
+            }
+            return R_NEXT;
+        case 'b':
+            pc = c->jump < 0 ? g_ncmds : c->jump;
+            break;
+        case 't':
+            if (g_tflag) {
+                g_tflag = 0;
+                pc = c->jump < 0 ? g_ncmds : c->jump;
+            }
+            break;
+        case 'd':
+            return R_NEXT;
+        case 'D': {
+            long k;
+            for (k = 0; k < g_ps.len && g_ps.data[k] != '\n'; k++) {}
+            if (k == g_ps.len) return R_NEXT;
+            mm_move(g_ps.data, g_ps.cap, g_ps.data + k + 1, g_ps.len - k - 1);
+            g_ps.len -= k + 1;
+            *skip_read = 1;
+            return R_NEXT;
+        }
+        case 'g':
+            g_ps.len = 0;
+            sb_add(&g_ps, g_hs.data, g_hs.len);
+            break;
+        case 'G':
+            sb_addc(&g_ps, '\n');
+            sb_add(&g_ps, g_hs.data, g_hs.len);
+            break;
+        case 'h':
+            g_hs.len = 0;
+            sb_add(&g_hs, g_ps.data, g_ps.len);
+            break;
+        case 'H':
+            sb_addc(&g_hs, '\n');
+            sb_add(&g_hs, g_ps.data, g_ps.len);
+            break;
+        case 'l':
+            do_l();
+            break;
+        case 'n':
+            if (!g_have_next) return R_QUIT;
+            if (!g_nflag) write_ps(&g_out, g_ps.len);
+            flush_appends();
+            next_line(&g_ps);
+            g_lineno++;
+            g_tflag = 0;
+            break;
+        case 'N':
+            flush_appends();
+            if (!g_have_next) return R_QUIT_SILENT;
+            {
+                mg_buf line;
+                mg_init(&line);
+                next_line(&line);
+                sb_addc(&g_ps, '\n');
+                sb_add(&g_ps, line.data, line.len);
+                mg_free(&line);
+            }
+            g_lineno++;
+            g_tflag = 0;
+            break;
+        case 'p':
+            write_ps(&g_out, g_ps.len);
+            break;
+        case 'P': {
+            long k;
+            for (k = 0; k < g_ps.len && g_ps.data[k] != '\n'; k++) {}
+            write_ps(&g_out, k);
+            break;
+        }
+        case 'q':
+            flush_appends();     /* a and r text is written just before q runs */
+            return R_QUIT;
+        case 'r':
+            queue_append(1, c->text, 0);
+            break;
+        case 's':
+            do_subst(c);
+            break;
+        case 'w':
+            write_ps(c->wout, g_ps.len);
+            break;
+        case 'x': {
+            mg_buf t = g_ps;
+            g_ps = g_hs;
+            g_hs = t;
+            break;
+        }
+        case 'y': {
+            long k;
+            for (k = 0; k < g_ps.len; k++) g_ps.data[k] = c->ymap[g_ps.data[k]];
+            break;
+        }
+        case '=': {
+            char num[32];
+            tx_snprintf(num, sizeof num, "%ld\n", g_lineno);
+            os_write(&g_out, num, zlen(num));
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return R_END;
+}
+
+/* ---------------------------------------------------------------- main */
+
+static void usage(void) {
+    sy_eprintf("usage: %s [-En] script [file...]\n"
+               "       %s [-En] [-e script]... [-f script_file]... [file...]\n", g_prog, g_prog);
+    sy_exit(1);
+}
+
+static void add_script_file(const char *path, mg_buf *src) {
+    int fd = eq(path, "-") ? 0 : sy_open(path, O_RDONLY | O_CLOEXEC, 0);
+    char chunk[65536];
+    if (fd < 0) {
+        sy_eprintf("%s: can't read script file %s\n", g_prog, path);
+        sy_exit(1);
+    }
+    for (;;) {
+        long k = sy_read(fd, chunk, sizeof chunk);
+        if (k < 0) {
+            sy_eprintf("%s: can't read script file %s\n", g_prog, path);
+            sy_exit(1);
+        }
+        if (k == 0) break;
+        sb_add(src, chunk, k);
+    }
+    if (fd > 0) sy_close(fd);
+}
+
+int main(int argc, char **argv) {
+    mg_buf src;
+    int i = 1, have_script = 0, prev_e = 0;
+    mg_init(&src);
+    mg_init(&g_out.buf);
+    g_out.fd = 1;
+    g_out.name = "standard output";
+    mg_init(&g_ps);
+    mg_init(&g_hs);
+    mg_init(&g_next);
+    while (i < argc) {
+        const char *a = argv[i];
+        int k;
+        if (a[0] != '-' || a[1] == 0) break;
+        if (eq(a, "--")) { i++; break; }
+        for (k = 1; a[k]; k++) {
+            int o = a[k];
+            if (o == 'n') g_nflag = 1;
+            else if (o == 'E' || o == 'r') g_ere = 1;
+            else if (o == 'e' || o == 'f') {
+                const char *arg = a[k + 1] ? a + k + 1 : (i + 1 < argc ? argv[++i] : 0);
+                if (!arg) usage();
+                if (prev_e) sb_addc(&src, '\n');
+                if (o == 'e') sb_addz(&src, arg);
+                else add_script_file(arg, &src);
+                prev_e = o == 'e';
+                have_script = 1;
+                break;
+            } else {
+                sy_eprintf("%s: unknown option -%c\n", g_prog, o);
+                usage();
+            }
+        }
+        i++;
+    }
+    if (!have_script) {
+        if (i >= argc) usage();
+        sb_addz(&src, argv[i++]);
+    }
+    g_s = src.len ? (const char *)src.data : "";
+    g_n = src.len;
+    parse_script();
+
+    if (i < argc) {
+        g_files = argv + i;
+        g_nfiles = argc - i;
+    } else {
+        static char *stdin_only[] = {"-"};
+        g_files = stdin_only;
+        g_nfiles = 1;
+    }
+    prefetch();
+    {
+        int skip_read = 0;
+        for (;;) {
+            int r;
+            if (!skip_read) {
+                if (!next_line(&g_ps)) break;
+                g_lineno++;
+                g_tflag = 0;
+            }
+            skip_read = 0;
+            r = run_script(&skip_read);
+            if ((r == R_END || r == R_QUIT) && !g_nflag) write_ps(&g_out, g_ps.len);
+            flush_appends();
+            if (r == R_QUIT || r == R_QUIT_SILENT) break;
+        }
+    }
+    flush_all();
+    {
+        int k;
+        for (k = 0; k < g_nwfiles; k++) if (g_wfiles[k]->fd > 2) sy_close(g_wfiles[k]->fd);
+    }
+    sy_exit(g_exit);
+    return g_exit;
+}

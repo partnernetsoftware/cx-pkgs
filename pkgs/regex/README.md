@@ -125,6 +125,27 @@ Pike 在参数和工作区检查通过后，从指令数、捕获槽数、剩余
 `cx pkgs/regex/check-regex-ere.cx --` runs the offline ERE checks (leftmost-longest spans,
 classes, `.` and LF, argument errors, the unchanged Pike dialect).
 
+## Spans and groups (sed)
+
+- `RX_DOTALL` (flag 4) is accepted by `rx_compile_bre_flags` and
+  `rx_compile_bre_backref_spans`: `.` also matches LF. ERE programs always match LF with
+  `.`; the plain `rx_compile` dialect is unchanged.
+- `rx_ere_find_longest` also accepts `rx_compile_bre`/`rx_compile_bre_flags` programs and
+  returns their leftmost-longest whole span.
+- `int rx_match_span(const void *prog, const char *buf, long len, long start, long end, long *caps, int ncaps, void *work, long workcap)`
+  fills group spans (as `rx_search` does) for a match known to cover `[start, end)`, with
+  the record edges still at 0 and `len`. Paths are taken in priority order. It returns 0
+  when no path covers exactly that span.
+- `long rx_compile_bre_backref_spans(const char *pat, long patlen, int flags, void *prog, long progcap, char *err, long errcap)`
+  compiles a BRE with back-references like `rx_compile_bre_backref`, but keeps the
+  registers of every group 1..9. `flags` is 0 or `RX_DOTALL`.
+- `int rx_bre_backref_find_longest(const void *prog, const char *buf, long len, long start, long *caps, int ncaps, void *work, long workcap, int state_cap, long work_limit)`
+  returns the leftmost start and the longest end at or after `start`, with the group spans
+  of that path (`caps[2g]`, `caps[2g+1]`; -1 when a group took no part). The limits, work
+  size and error codes are those of `rx_bre_backref_test`.
+
+`cx pkgs/regex/check-regex-spans.cx --` runs the offline checks.
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.
