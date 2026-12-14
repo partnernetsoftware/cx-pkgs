@@ -43,8 +43,12 @@ Errors are negative `KV_E_*` codes: `INVAL`, `IO`, `CORRUPT`, `LOCKED`, `NOMEM`,
   (1 MiB) at most.
 - Single process: the lock is `flock` (exclusive for writing, shared for `KV_RDONLY`); it does
   not coordinate threads.
-- Windows: kv builds for win/x86_64 but does not run there: std's `sy_pread`, `sy_pwrite` and
-  `sy_flock` (sys.posix) return `-ENOSYS` on Windows, so `kv_open` fails with `KV_E_IO`.
+- Windows: kv runs natively on win/x86_64 (`check-kv` and the crash test pass on windows-2025
+  in CI). win/arm64 is not supported yet: cx 0.5.127 refuses `sys.io` for that target
+  (unresolved `strerror`), so kv does not build there (see Verification). On Windows the lock
+  is `LockFileEx` over the whole file. An exclusive lock blocks reads and writes through other
+  handles, even in the same process. A shared lock (`KV_RDONLY`) permits other readers but
+  blocks writes.
 - A new file gets its two meta pages, a sync, then a sync of its directory, so the file name
   survives a power loss; `kv_open` fails when either sync fails (a file system that cannot sync
   directories, `EINVAL`, counts as done). A directory that does not open as a file (`EACCES`: no
