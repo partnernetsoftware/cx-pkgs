@@ -154,6 +154,17 @@ of input, `l` folding, and script errors with line and column. REs come from `pk
 (leftmost-longest spans and group spans). See [apps/cxsed/README.md](apps/cxsed/README.md).
 Verification: `cx apps/cxsed/tests/check-cxsed.cx --` (offline).
 
+### toolfuzz app
+
+`apps/toolfuzz` is a reproducible fuzzer for cxawk, cxsed and cxbuild: case K of seed S is
+always the same program, script or makefile, half generated from a small grammar of the tool's
+language and half byte-level mutations of the seeds in the tool's test table. Each case runs
+under CPU, address-space and output-size limits with a wall-clock deadline; crashes, hangs,
+output past the cap and silent non-zero exits are findings, and `/usr/bin/awk`, `sed` or `make`
+can confirm that a loop is the script's own (`--diff` records output differences only).
+See [apps/toolfuzz/README.md](apps/toolfuzz/README.md).
+Verification: `cx apps/toolfuzz/tests/check-toolfuzz.cx --` (offline, fixed seed, about 30 s).
+
 ## Mirror & Scope Rules
 
 - **`std/`** is a byte-identical upstream mirror of `unisacc/cx/` (`sys`, `mem`, `text`, `core`, `stream`).

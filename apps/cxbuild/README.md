@@ -153,6 +153,9 @@ exits 2.
 - Windows is refused (POSIX make needs a POSIX shell).
 - Caps: include nesting 64, macro expansion depth 1000, prerequisite chain depth 5000,
   `!=` output 1 MiB, makefile size 64 MiB, 256 parallel jobs; going over them is an error.
+  The expansion depth counts nested function calls and references too (`$(strip $(strip
+  ...))`), and expansions within it run with a 4 MiB stack. Functions take any number of
+  arguments and `filter`/`filter-out` any number of patterns.
 
 ## Verification
 

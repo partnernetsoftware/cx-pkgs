@@ -115,6 +115,10 @@ literal), as the standard says. Compiled dynamic EREs are cached (512 at a time)
 
 - Caps (going over them is an error): user function calls nested 3000 deep, 256 open files
   and pipes, field number 1000000. Dynamic EREs: 512 kept compiled (the cache is then cleared).
+- Program nesting (a syntax error over the cap, instead of a stack overflow): 2500 levels of
+  parentheses, statements, prefix operators, `$` operands, subscripts and getline operands,
+  and expression trees 5000 deep (an operator chain such as `1 + 1 + ...` counts one level per
+  operator). Programs within both caps run with a 4 MiB stack.
 - Not implemented: multibyte locales (bytes are characters), a multi-character `RS` (only the
   first character is used), hexadecimal constants (the standard allows but does not require
   them), and Windows (commands need a POSIX shell).

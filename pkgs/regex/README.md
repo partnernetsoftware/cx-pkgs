@@ -6,6 +6,7 @@ Linear-time Pike VM regular expression engine for `.cx` (`#pragma cx use regex.r
 
 - **Algorithm**: Thompson NFA / Pike VM (`O(M * N)` worst-case time, no exponential backtracking; pathological patterns such as `(a*)*b` on long inputs finish in linear time).
 - **Bounded memory**: No unbounded recursion (`RX_MAX_DEPTH = 32`, `RX_MAX_REP = 256`, `RX_MAX_GROUPS = 16`). Caller provides `prog` and `work` buffers; `rx_work_size(prog)` reports the exact scratch size required.
+- **Linear compile**: compiling takes time linear in the pattern for alternation too (`a|b|...` with any number of alternatives); the alternatives keep their order of preference.
 - **Zero libc / zero global state**: Depends only on `mem.bytes`.
 
 ## API

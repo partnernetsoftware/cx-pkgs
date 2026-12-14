@@ -120,6 +120,14 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 `l` 折行，脚本错误带行列号。正则由 `pkgs/regex` 提供（最左最长区间与子匹配区间）。详见 [apps/cxsed/README.md](apps/cxsed/README.md)。
 验证：`cx apps/cxsed/tests/check-cxsed.cx --`（离线）。
 
+### toolfuzz 应用
+
+`apps/toolfuzz` 是 cxawk、cxsed、cxbuild 的可复现模糊测试器：同一种子 S 的第 K 个用例总是同一份程序、脚本或 makefile，
+一半按该工具语言的小文法生成，一半对其测试表中的种子做字节级变异。每个用例在 CPU、地址空间、输出大小限制及墙钟时限下运行；
+崩溃、挂起、输出超限与无提示的非零退出记为发现，可用 `/usr/bin/awk`、`sed`、`make` 确认循环属于脚本本身（`--diff` 只记录输出差异）。
+详见 [apps/toolfuzz/README.md](apps/toolfuzz/README.md)。
+验证：`cx apps/toolfuzz/tests/check-toolfuzz.cx --`（离线，固定种子，约 30 秒）。
+
 ## 镜像与范围规则
 
 - **`std/`** 是 `unisacc/cx/` 的逐字节上游镜像（`sys`、`mem`、`text`、`core`、`stream`）。
