@@ -70,6 +70,8 @@ Mux transports (`+mtcp`, `+mtls`, `+mws`, `+mwss`) are accepted for Trojan/VLESS
   - Whenever listener setup reaches an L0 call this platform lacks (`-ENOSYS`), `px` refuses as a whole: every listener already opened is closed again, it prints `px: <handler>+<listener> listener (service '<name>') is not supported on this platform` and exits 2. It never runs half-started.
   - `sshd` with `key=`: L0 `sy_lstat` is `-ENOSYS` on Windows, so the host key cannot be checked for 0600 or found; `sshd` refuses with the message above instead of regenerating the key (any stat error other than "no such file" now refuses on every platform). `pkgs/proxy/check-ssh.cx` is skipped on Windows for this reason.
   - Signals: L0 `sy_sig_handle` is `-ENOSYS` on Windows, so Ctrl-C terminates `px.exe` at once without the graceful drain.
+  - DNS over TCP (fallback on truncated answers and `tcp://` resolvers): Windows L0 has no non-blocking TCP connect yet, so it fails with `-ENOSYS`; UDP DNS works. Expected fix: `cx v0.5.129`.
+  - Those two DNS cases are listed with that version in `apps/px/tests/win-known-breaks.tsv`; the suite runner fails if a listed case passes, any other case fails, or the version is reached.
   - The drain and P2b-P4c loopback E2E suites still use a fork-based harness (`sy_fork_session` is `-ENOSYS` on Windows) and are skipped there; only P1 and P2a run natively.
 - **Windows arm64**: the floor `cx v0.5.127` rejects px on every arm64 target (`ETIME` is missing from the arm64 prelude; used by `pkgs/proxy/ss.cx`). The `px Windows` workflow still attempts the build and logs a SKIP with this reason.
 - **`sy_poll` capacity**: current L0 `SY_POLL_MAX = 64` caps `px` default `--max-conns` to 24 concurrent TCP tunnels until `sy_poll` scales.
