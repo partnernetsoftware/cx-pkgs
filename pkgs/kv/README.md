@@ -47,7 +47,9 @@ Errors are negative `KV_E_*` codes: `INVAL`, `IO`, `CORRUPT`, `LOCKED`, `NOMEM`,
   `sy_flock` (sys.posix) return `-ENOSYS` on Windows, so `kv_open` fails with `KV_E_IO`.
 - A new file gets its two meta pages, a sync, then a sync of its directory, so the file name
   survives a power loss; `kv_open` fails when either sync fails (a file system that cannot sync
-  directories, `EINVAL`, counts as done). A creation cut short is finished by the next open.
+  directories, `EINVAL`, counts as done). A directory that does not open as a file (`EACCES`: no
+  read permission; every directory on Windows) cannot be synced and also counts as done. A
+  creation cut short is finished by the next open.
 - Cursors run on read txns only.
 
 ## Verification
@@ -56,13 +58,20 @@ Errors are negative `KV_E_*` codes: `INVAL`, `IO`, `CORRUPT`, `LOCKED`, `NOMEM`,
   keys), overflow values around every size boundary and the limits, cursor order and seek,
   freelist reuse and bounded file growth over 58 rewrites, reader snapshots kept while 28 later
   commits rewrite and delete, abort, reopen, the lock, a damaged meta page and leaf, a foreign
-  file, a model test (3 seeds x 6000 random operations against a sorted map; `--long`: 50000)
+  file, a store created in a directory that does not open, a model test (3 seeds x 6000
+  random operations against a sorted map; `--long`: 50000)
   where every get and every full scan in both directions must match, and fault injection
   (each of the 57 writes and syncs of a commit fails in turn, whole or after half a page).
   `kv_check` runs after every case and commit.
 - `cx pkgs/kv/check-kv-crash.cx --`: crash consistency. Each iteration runs random txns in a
-  child process that kills itself with SIGKILL at a write or sync chosen by the seed (before,
-  after, or after a torn prefix of the page); the parent reopens the file, runs `kv_check`, and
+  child process that stops at a write or sync chosen by the seed (before, after, or after a
+  torn prefix of the page) and is killed there by the parent (`sy_proc_kill`: SIGKILL, on
+  Windows TerminateProcess); the parent reopens the file, runs `kv_check`, and
   requires the state of the acknowledged commits or the next one, then one more commit. 500
   iterations by default; `--iterations N --start I --seed S` for more (10000 iterations take
   about 30 s in four parallel parts).
+- CI: the Ports native workflow (job `kv-windows`) builds `check-kv` and
+  `check-kv-crash --iterations 100` for win/x86_64 on windows-2025 and runs them natively.
+  win/arm64 (windows-11-arm) is a known break of cx 0.5.127, which refuses `sys.io` and
+  `testx.check` for that target (unresolved `strerror`, `INT_MAX`, `cx_rmtree`); the cell checks
+  for exactly that refusal until 0.5.128.
