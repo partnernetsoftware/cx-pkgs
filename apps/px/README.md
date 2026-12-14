@@ -50,7 +50,9 @@
 | Reverse Tunnel HA (multi-tunnel pool across independent chains) | TOML `chains = ["ch1","ch2"]`, `rtcp_pool = 2` | P3b-2 |
 | Shadowsocks AEAD & 2022 TCP (`ss://`, `ss+wss://`, `ss+mtls://`, `ss+grpc://`) | `px -L ss://2022-blake3-aes-256-gcm:<b64>@:8388` / `-F ss://aes-256-gcm:pw@host:8388` | P4a |
 | Shadowsocks AEAD & 2022 UDP (`ssu://`, anti-amplification silent drop) | `px -L ssu://2022-blake3-chacha20-poly1305:<b64>@:8388` | P4a |
-| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2 + P4a |
+| KCP reliable-UDP transport (`*+kcp://`, optional AEAD, anti-amplification) | `px -L socks5+kcp://:8388?crypt=aes-256-gcm&psk=secret` | P4b |
+| Hardened SSHv2 tunnel-only server/client (`sshd://`, `ssh://`, `direct-tcpip`, opt-in `tcpip-forward`) | `px -L sshd://u:p@:2222?key=host.pem` / `-F ssh://u:p@host:2222?hostkey=<64-hex>` | P4b |
+| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2 + P4a + P4b |
 
 ## Query & TOML Parameters
 
@@ -118,8 +120,11 @@ cx apps/px/tests/check-px-p2c.cx
 cx apps/px/tests/check-px-p3a.cx
 cx apps/px/tests/check-px-p3b1.cx
 cx apps/px/tests/check-px-p3b2.cx
+cx pkgs/proxy/check-kcp.cx
+cx pkgs/proxy/check-ssh.cx
 cx apps/px/tests/check-px-p4a.cx
 cx apps/px/tests/check-px-drain.cx
+cx apps/px/tests/check-px-p4b.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)

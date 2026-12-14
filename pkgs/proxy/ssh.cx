@@ -1,0 +1,2077 @@
+/* proxy.ssh -- Clean-room hardened SSHv2 tunnel-only transport & connection state machine (pure cx).
+ *
+ * Standards implemented (clean-room from public RFCs & OpenSSH protocol specs):
+ *   - RFC 4251 (Architecture & wire types), RFC 4252 (User Authentication: password & publickey)
+ *   - RFC 4253 (Transport Layer), RFC 4254 (Connection: direct-tcpip & tcpip-forward ONLY)
+ *   - RFC 8731 (curve25519-sha256 KEX), RFC 8709 (ssh-ed25519 host & user keys)
+ *   - OpenSSH chacha20-poly1305@openssh.com & RFC 5647 aes256-gcm@openssh.com
+ *
+ * Security invariants (hard-enforced, NEVER weakened):
+ *   - Pure cx, zero libc, zero #include, zero platform #if.
+ *   - NEVER imports crypto.bn or crypto.p256; all Ed25519 operations use constant-time crypto.ed25519sign.
+ *   - Zero legacy weak algorithms (no ssh-rsa SHA-1, no CBC/CTR, no DH group1/14).
+ *   - Fail-closed client host key verification (?hostkey=<64-hex-sha256>); no silent TOFU;
+ *     explicit secure=false records skipped_hostkey_verify so callers emit mandatory WARN.
+ *   - Tunnel-only server (2:cc mandatory): unconditionally refuses "session" channel opens and ALL
+ *     channel requests ("exec", "shell", "subsystem", "pty-req", etc.) so px can NEVER execute commands.
+ *   - Constant-time password & publickey matching (crypto.ct), per-connection auth failure cap (3),
+ *     host private key generated with strict 0600 permissions, encrypted PEM keys refused.
+ *   - Per-channel lazy 64 KiB RX buffer + 8 MiB per-connection RX cap with lossless rx_paused backpressure.
+ */
+#pragma cx module ssh
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.syscall
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+#pragma cx use crypto.sha256
+#pragma cx use crypto.x25519
+#pragma cx use crypto.gcm
+#pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.ed25519sign
+#pragma cx use proxy.pemkey
+
+enum {
+    PX_SSH_MSG_USERAUTH_REQUEST    = 50,
+    PX_SSH_MSG_CHANNEL_OPEN        = 90,
+    PX_SSH_MSG_CHANNEL_REQUEST     = 98,
+
+    PX_SSH_CIPH_CHACHA20           = 1,
+    PX_SSH_CIPH_AES256GCM          = 2,
+
+    PX_SSH_ST_USERAUTH             = 5,
+    PX_SSH_ST_READY                = 6,
+
+    PX_SSH_CH_OPENING              = 1,
+    PX_SSH_CH_OPEN                 = 2,
+    PX_SSH_CH_CLOSED               = 3,
+
+    PX_SSH_WIRE_MAX_PKT            = 35000,
+    PX_SSH_RX_CAP                  = 131072,
+
+    PX_SSH_MSG_IGNORE              = 2,
+    PX_SSH_MSG_KEXINIT             = 20,
+
+    PX_SSH_ERR_PROTO               = -3501,
+    PX_SSH_ERR_ALG                 = -3502,
+    PX_SSH_ERR_HOSTKEY             = -3503,
+    PX_SSH_ERR_AUTH                = -3504,
+    PX_SSH_ERR_FLOW                = -3506,
+    PX_SSH_ERR_KEY                 = -3507
+};
+
+/* Internal SSHv2 message numbers, states, limits, and errors */
+static const int PX_SSH_MSG_DISCONNECT         = 1;
+static const int PX_SSH_MSG_UNIMPLEMENTED      = 3;
+static const int PX_SSH_MSG_DEBUG              = 4;
+static const int PX_SSH_MSG_SERVICE_REQUEST    = 5;
+static const int PX_SSH_MSG_SERVICE_ACCEPT     = 6;
+static const int PX_SSH_MSG_NEWKEYS            = 21;
+static const int PX_SSH_MSG_KEX_ECDH_INIT      = 30;
+static const int PX_SSH_MSG_KEX_ECDH_REPLY     = 31;
+static const int PX_SSH_MSG_USERAUTH_FAILURE   = 51;
+static const int PX_SSH_MSG_USERAUTH_SUCCESS   = 52;
+static const int PX_SSH_MSG_GLOBAL_REQUEST     = 80;
+static const int PX_SSH_MSG_REQUEST_SUCCESS    = 81;
+static const int PX_SSH_MSG_REQUEST_FAILURE    = 82;
+static const int PX_SSH_MSG_CHANNEL_OPEN_CONF  = 91;
+static const int PX_SSH_MSG_CHANNEL_OPEN_FAIL  = 92;
+static const int PX_SSH_MSG_CHANNEL_WIN_ADJ    = 93;
+static const int PX_SSH_MSG_CHANNEL_DATA       = 94;
+static const int PX_SSH_MSG_CHANNEL_EOF        = 96;
+static const int PX_SSH_MSG_CHANNEL_CLOSE      = 97;
+static const int PX_SSH_MSG_CHANNEL_SUCCESS    = 99;
+static const int PX_SSH_MSG_CHANNEL_FAILURE    = 100;
+
+static const int PX_SSH_OPEN_ADMIN_PROHIBITED  = 1;
+static const int PX_SSH_OPEN_CONNECT_FAILED    = 2;
+static const int PX_SSH_OPEN_UNKNOWN_TYPE      = 3;
+static const int PX_SSH_OPEN_RESOURCE_SHORTAGE = 4;
+
+static const int PX_SSH_CIPH_NONE              = 0;
+
+static const int PX_SSH_ST_BANNER              = 0;
+static const int PX_SSH_ST_KEXINIT             = 1;
+static const int PX_SSH_ST_KEXDH               = 2;
+static const int PX_SSH_ST_NEWKEYS             = 3;
+static const int PX_SSH_ST_SVC_AUTH            = 4;
+static const int PX_SSH_ST_CLOSED              = 7;
+
+static const int PX_SSH_CH_FREE                = 0;
+
+static const int PX_SSH_DEF_CHANNELS           = 64;
+static const int PX_SSH_HARD_MAX_CHANNELS      = 256;
+static const int PX_SSH_CHAN_BUF               = 65536;
+static const int PX_SSH_DEF_CONN_BUF           = 8388608;  /* 8 MiB per-connection RX cap */
+static const int PX_SSH_INIT_WIN               = 262144;   /* 256 KiB per-channel initial window */
+static const int PX_SSH_MAX_WIN                = 2147483647;
+static const int PX_SSH_MAX_PKT                = 32768;
+static const int PX_SSH_TX_CAP                 = 262144;
+static const int PX_SSH_MAX_AUTH_FAILS         = 3;
+
+static const int PX_SSH_ERR_OVERCAP            = -3505;
+static const unsigned PX_SSH_SEQ_LIMIT         = 0x80000000U; /* 2^31 packet cap before rekey/close */
+
+typedef struct {
+    int alg;
+    unsigned seq;
+    unsigned char key[64];
+    unsigned char iv[12];
+} px_ssh_cipher_t;
+
+typedef struct {
+    int state;
+    unsigned local_id;
+    unsigned remote_id;
+    int is_forwarded;        /* 0=direct-tcpip, 1=forwarded-tcpip */
+    int accepted;
+    int local_eof;
+    int peer_eof;
+    int local_closed;
+    int peer_closed;
+    int open_failed;
+    unsigned open_fail_code;
+    long send_win;
+    long recv_win;
+    long rx_consumed;
+    unsigned peer_max_pkt;
+    char target_host[256];
+    int target_port;
+    char orig_host[128];
+    int orig_port;
+    unsigned char *rx;
+    long rx_off;
+    long rx_len;
+} px_ssh_chan_t;
+
+typedef struct {
+    int is_server;
+    int secure;              /* client: 1=fail-closed hostkey pin (default), 0=explicit skip with WARN */
+    int allow_bind;          /* server: 1=permit tcpip-forward, 0=refuse (default) */
+    int prefer_aes_gcm;      /* 0=chacha20-poly1305 first (default), 1=aes256-gcm first */
+    char user[128];
+    char pass[128];
+    int has_pass;
+    unsigned char host_priv[32];     /* server Ed25519 host private key */
+    unsigned char host_pub[32];      /* server Ed25519 host public key */
+    int has_hostkey;
+    char hostkey_pin[68];            /* client expected 64-hex SHA-256 of host key blob */
+    unsigned char cli_priv[32];      /* client Ed25519 userauth private key */
+    unsigned char cli_pub[32];
+    int has_cli_key;
+    unsigned char auth_pub[32];      /* server authorized Ed25519 user public key */
+    int has_auth_pub;
+    int max_channels;
+} px_ssh_cfg_t;
+
+typedef struct {
+    int is_server;
+    int state;
+    int closed;
+    int close_err;
+    int authed;
+    int skipped_hostkey_verify;
+    int auth_fails;
+    int refused_non_tunnel;
+    int open_fail_recvd;
+    int chan_fail_recvd;
+    char peer_hostkey_fp[65];
+    char err_msg[256];
+
+    px_ssh_cfg_t cfg;
+
+    /* Handshake transcript state */
+    char local_banner[64];
+    long local_banner_len;
+    char peer_banner[256];
+    long peer_banner_len;
+    unsigned char local_kexinit[1024];
+    long local_kexinit_len;
+    unsigned char peer_kexinit[4096];
+    long peer_kexinit_len;
+    int peer_kexinit_seen;
+    int strict_kex;          /* CVE-2023-48795 Terrapin strict kex active */
+    int neg_ciph_c2s;
+    int neg_ciph_s2c;
+    unsigned char eph_priv[32];
+    unsigned char eph_pub[32];
+    unsigned char shared_k[40];      /* mpint encoded K */
+    long shared_k_len;
+    unsigned char exch_hash[32];
+    unsigned char session_id[32];
+    int has_session_id;
+    int newkeys_sent;
+    int newkeys_recvd;
+    int auth_req_sent;
+
+    px_ssh_cipher_t rx_ciph;
+    px_ssh_cipher_t tx_ciph;
+    px_ssh_cipher_t pend_rx_ciph;
+    px_ssh_cipher_t pend_tx_ciph;
+
+    /* Pending tcpip-forward request (server side) / response (client side) */
+    int has_fwd_req;
+    char fwd_req_addr[128];
+    int fwd_req_port;
+    int fwd_req_want_reply;
+    int fwd_resp_ready;      /* client: 0=none, 1=ok, -1=failed */
+    int fwd_resp_port;
+
+    /* Channels & connection RX cap */
+    px_ssh_chan_t *chans;
+    int chans_cap;
+    int max_channels;
+    unsigned next_chan_id;
+    long conn_buf_bytes;
+    long max_conn_buf;
+    int rx_paused;
+
+    /* Wire buffers */
+    unsigned char *rx_wire;
+    long rx_len;
+    unsigned char *tx_wire;
+    long tx_off;
+    long tx_len;
+} px_ssh_t;
+
+static void pxsh_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static unsigned pxsh_be32(const unsigned char *p) {
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | (unsigned)p[3];
+}
+
+static void pxsh_put_be32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)((v >> 24) & 0xffU);
+    p[1] = (unsigned char)((v >> 16) & 0xffU);
+    p[2] = (unsigned char)((v >> 8) & 0xffU);
+    p[3] = (unsigned char)(v & 0xffU);
+}
+
+static void pxsh_hex(const unsigned char *in, long n, char *out) {
+    static const char hx[16] = {'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'};
+    long i;
+    for (i = 0; i < n; i++) {
+        out[i * 2] = hx[(in[i] >> 4) & 0xf];
+        out[i * 2 + 1] = hx[in[i] & 0xf];
+    }
+    out[n * 2] = 0;
+}
+
+static int pxsh_hex_dec(const char *hex, long hlen, unsigned char *out, long out_len) {
+    long i;
+    if (!hex || hlen != out_len * 2) return -EINVAL;
+    for (i = 0; i < out_len; i++) {
+        int hi = -1, lo = -1;
+        char c1 = hex[i * 2], c2 = hex[i * 2 + 1];
+        if (c1 >= '0' && c1 <= '9') hi = c1 - '0';
+        else if (c1 >= 'a' && c1 <= 'f') hi = 10 + (c1 - 'a');
+        else if (c1 >= 'A' && c1 <= 'F') hi = 10 + (c1 - 'A');
+        if (c2 >= '0' && c2 <= '9') lo = c2 - '0';
+        else if (c2 >= 'a' && c2 <= 'f') lo = 10 + (c2 - 'a');
+        else if (c2 >= 'A' && c2 <= 'F') lo = 10 + (c2 - 'A');
+        if (hi < 0 || lo < 0) return -EINVAL;
+        out[i] = (unsigned char)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static int pxsh_put_str(unsigned char *buf, long cap, long *pos, const void *s, long slen) {
+    if (*pos + 4 + slen > cap) return -ENOSPC;
+    pxsh_put_be32(buf + *pos, (unsigned)slen);
+    *pos += 4;
+    if (slen > 0) mm_copy(buf + *pos, cap - *pos, s, slen);
+    *pos += slen;
+    return 0;
+}
+
+static int pxsh_put_cstr(unsigned char *buf, long cap, long *pos, const char *s) {
+    return pxsh_put_str(buf, cap, pos, s, tx_len(s, 4096));
+}
+
+static int pxsh_get_u32(const unsigned char *buf, long len, long *pos, unsigned *out) {
+    if (*pos + 4 > len) return -EINVAL;
+    *out = pxsh_be32(buf + *pos);
+    *pos += 4;
+    return 0;
+}
+
+static int pxsh_get_str(const unsigned char *buf, long len, long *pos,
+                        const unsigned char **sp, long *slen) {
+    unsigned n;
+    if (pxsh_get_u32(buf, len, pos, &n) != 0) return -EINVAL;
+    if ((long)n > len - *pos) return -EINVAL;
+    *sp = buf + *pos;
+    *slen = (long)n;
+    *pos += (long)n;
+    return 0;
+}
+
+static int pxsh_copy_cstr(char *dst, long cap, const unsigned char *src, long slen) {
+    long i;
+    if (!dst || cap <= 0 || slen < 0 || slen >= cap) return -EINVAL;
+    for (i = 0; i < slen; i++) {
+        if (src[i] == 0) return -EINVAL;
+        dst[i] = (char)src[i];
+    }
+    dst[slen] = 0;
+    return 0;
+}
+
+/* Build canonical RFC 8709 "ssh-ed25519" host/user public key blob (51 bytes). */
+long px_ssh_build_ed25519_pubblob(const unsigned char pub32[32], unsigned char *out, long cap) {
+    long pos = 0;
+    if (!pub32 || !out || cap < 51) return -ENOSPC;
+    pxsh_put_str(out, cap, &pos, "ssh-ed25519", 11);
+    pxsh_put_str(out, cap, &pos, pub32, 32);
+    return pos;
+}
+
+void px_ssh_ed25519_fingerprint(const unsigned char pub32[32], char fp_hex[65]) {
+    unsigned char blob[51], dg[32];
+    px_ssh_build_ed25519_pubblob(pub32, blob, 51);
+    cs_sha256(blob, 51, dg);
+    pxsh_hex(dg, 32, fp_hex);
+}
+
+/* Parse an authorized_key specification: either 64-hex raw Ed25519 pubkey or OpenSSH "ssh-ed25519 <b64>". */
+int px_ssh_parse_ed25519_pubkey(const char *spec, unsigned char pub32[32]) {
+    long len;
+    if (!spec || !spec[0] || !pub32) return -EINVAL;
+    len = tx_len(spec, 512);
+    if (len == 64 && pxsh_hex_dec(spec, 64, pub32, 32) == 0) return 0;
+    if (len > 12 && mm_same(spec, "ssh-ed25519 ", 12)) {
+        const char *b64 = spec + 12;
+        long blen = 0, dlen = 0, pos = 0;
+        unsigned char blob[128];
+        const unsigned char *alg, *key;
+        long alen, klen;
+        while (*b64 == ' ' || *b64 == '\t') b64++;
+        while (b64[blen] && b64[blen] != ' ' && b64[blen] != '\t' &&
+               b64[blen] != '\r' && b64[blen] != '\n') blen++;
+        dlen = cs_b64_decode(b64, blen, blob, (long)sizeof blob);
+        if (dlen < 51) return -EINVAL;
+        if (pxsh_get_str(blob, dlen, &pos, &alg, &alen) != 0) return -EINVAL;
+        if (alen != 11 || !mm_same(alg, "ssh-ed25519", 11)) return -EINVAL;
+        if (pxsh_get_str(blob, dlen, &pos, &key, &klen) != 0 || klen != 32) return -EINVAL;
+        mm_copy(pub32, 32, key, 32);
+        return 0;
+    }
+    return -EINVAL;
+}
+
+/* Minimal DER TLV helper for Ed25519 PKCS#8 PrivateKeyInfo (zero crypto.bn dependency). */
+static int pxsh_der_tlv(const unsigned char *p, long n, unsigned char *tag,
+                        const unsigned char **val, long *vlen, long *cons) {
+    long len = 0, off = 2;
+    if (n < 2) return -EINVAL;
+    *tag = p[0];
+    if ((p[1] & 0x80) == 0) {
+        len = (long)p[1];
+    } else {
+        int nb = (int)(p[1] & 0x7f);
+        int i;
+        if (nb <= 0 || nb > 2 || 2 + nb > n) return -EINVAL;
+        for (i = 0; i < nb; i++) len = (len << 8) | (long)p[2 + i];
+        off = 2 + nb;
+    }
+    if (off + len > n) return -EINVAL;
+    *val = p + off;
+    *vlen = len;
+    *cons = off + len;
+    return 0;
+}
+
+static long pxsh_find_sub(const char *hay, long hlen, const char *needle, long nlen) {
+    long i;
+    if (nlen <= 0 || nlen > hlen) return -1;
+    for (i = 0; i <= hlen - nlen; i++) {
+        if (mm_same(hay + i, needle, nlen)) return i;
+    }
+    return -1;
+}
+
+/* Decode an unencrypted Ed25519 PKCS#8 PEM private key. Rejects encrypted PEMs and non-Ed25519 keys. */
+int px_ssh_parse_ed25519_pem(const char *pem, long pem_len, unsigned char priv32[32]) {
+    static const unsigned char oid_ed25519[5] = {0x06, 0x03, 0x2b, 0x65, 0x70};
+    long b_pos, e_pos, body_off, body_len, dlen, c1, c2, c3, c4;
+    char b64[512];
+    long b64n = 0, i;
+    unsigned char der[256];
+    unsigned char tag;
+    const unsigned char *v1, *v2, *v3, *v4;
+    long l1, l2, l3, l4, pos = 0;
+
+    if (!pem || pem_len <= 0 || !priv32) return -EINVAL;
+    if (pxsh_find_sub(pem, pem_len, "ENCRYPTED", 9) >= 0) return PX_SSH_ERR_KEY;
+    b_pos = pxsh_find_sub(pem, pem_len, "-----BEGIN PRIVATE KEY-----", 27);
+    if (b_pos < 0) return PX_SSH_ERR_KEY;
+    body_off = b_pos + 27;
+    e_pos = pxsh_find_sub(pem + body_off, pem_len - body_off, "-----END PRIVATE KEY-----", 25);
+    if (e_pos < 0) return PX_SSH_ERR_KEY;
+    body_len = e_pos;
+    for (i = 0; i < body_len; i++) {
+        char ch = pem[body_off + i];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (b64n >= (long)sizeof(b64) - 1) return PX_SSH_ERR_KEY;
+        b64[b64n++] = ch;
+    }
+    dlen = cs_b64_decode(b64, b64n, der, (long)sizeof der);
+    cs_ct_wipe(b64, (long)sizeof b64);
+    if (dlen < 46) { cs_ct_wipe(der, (long)sizeof der); return PX_SSH_ERR_KEY; }
+
+    /* SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.112 }, OCTET STRING { OCTET STRING[32] } } */
+    if (pxsh_der_tlv(der, dlen, &tag, &v1, &l1, &c1) != 0 || tag != 0x30) {
+        cs_ct_wipe(der, (long)sizeof der); return PX_SSH_ERR_KEY;
+    }
+    /* version */
+    if (pxsh_der_tlv(v1 + pos, l1 - pos, &tag, &v2, &l2, &c2) != 0 || tag != 0x02) {
+        cs_ct_wipe(der, (long)sizeof der); return PX_SSH_ERR_KEY;
+    }
+    pos += c2;
+    /* AlgorithmIdentifier */
+    if (pxsh_der_tlv(v1 + pos, l1 - pos, &tag, &v2, &l2, &c2) != 0 || tag != 0x30 ||
+        l2 < 5 || !mm_same(v2, oid_ed25519, 5)) {
+        cs_ct_wipe(der, (long)sizeof der); return PX_SSH_ERR_KEY;
+    }
+    pos += c2;
+    /* Outer OCTET STRING */
+    if (pxsh_der_tlv(v1 + pos, l1 - pos, &tag, &v3, &l3, &c3) != 0 || tag != 0x04) {
+        cs_ct_wipe(der, (long)sizeof der); return PX_SSH_ERR_KEY;
+    }
+    /* Inner OCTET STRING[32] */
+    if (pxsh_der_tlv(v3, l3, &tag, &v4, &l4, &c4) != 0 || tag != 0x04 || l4 != 32) {
+        cs_ct_wipe(der, (long)sizeof der); return PX_SSH_ERR_KEY;
+    }
+    mm_copy(priv32, 32, v4, 32);
+    cs_ct_wipe(der, (long)sizeof der);
+    return 0;
+}
+
+/* Load an Ed25519 host key from PATH, or generate on first run with strict 0600 permissions (2:cc mandatory). */
+int px_ssh_load_or_gen_hostkey(const char *path, unsigned char priv32[32],
+                               unsigned char pub32[32], char fp_hex[65], int *generated) {
+    sy_stat_t st;
+    if (generated) *generated = 0;
+    if (!path || !path[0] || !priv32 || !pub32 || !fp_hex) return -EINVAL;
+
+    if (sy_lstat(path, &st) == 0) {
+        char buf[1024];
+        long sz;
+        int fd;
+        if (st.kind != 'f') return PX_SSH_ERR_KEY;
+        fd = sy_open_read(path);
+        if (fd < 0) return fd;
+        sz = sy_reg_size(fd);
+        if (sz <= 0 || sz >= (long)sizeof(buf)) { sy_close(fd); return PX_SSH_ERR_KEY; }
+        if (sy_read_full(fd, buf, sz) != 0) { sy_close(fd); cs_ct_wipe(buf, (long)sizeof buf); return PX_SSH_ERR_KEY; }
+        sy_close(fd);
+        buf[sz] = 0;
+        {
+            long n = sz;
+            {
+                int rc = px_ssh_parse_ed25519_pem(buf, n, priv32);
+                cs_ct_wipe(buf, (long)sizeof buf);
+                if (rc != 0) return rc;
+            }
+        }
+
+        cs_ed25519_pubkey(priv32, pub32);
+        px_ssh_ed25519_fingerprint(pub32, fp_hex);
+        return 0;
+    }
+
+    /* Generate fresh Ed25519 host key via OS random and persist with 0600 permissions */
+    {
+        unsigned char der[128];
+        char pem[512];
+        long der_len = 0, pem_len = 0;
+        int rc, old_mask;
+        if (sy_random(priv32, 32) != 0) return -EIO;
+        rc = px_pkcs8_encode(PX_KEY_ED25519, priv32, der, (long)sizeof der, &der_len);
+        if (rc == 0) rc = px_pem_encode("PRIVATE KEY", der, der_len, pem, (long)sizeof pem, &pem_len);
+        cs_ct_wipe(der, (long)sizeof der);
+        if (rc != 0) { cs_ct_wipe(priv32, 32); return rc; }
+        old_mask = sy_umask(0177);
+        rc = sy_write_file(path, pem, pem_len, 0600);
+        sy_umask(old_mask);
+        cs_ct_wipe(pem, (long)sizeof pem);
+        if (rc != 0) { cs_ct_wipe(priv32, 32); return rc; }
+        sy_chmod(path, 0600);
+        cs_ed25519_pubkey(priv32, pub32);
+        px_ssh_ed25519_fingerprint(pub32, fp_hex);
+        if (generated) *generated = 1;
+        return 0;
+    }
+}
+
+/* ---- Transport framing, encryption & KEX helpers ---- */
+
+static void pxsh_set_err(px_ssh_t *s, int code, const char *msg) {
+    s->closed = 1;
+    s->state = PX_SSH_ST_CLOSED;
+    if (!s->close_err) s->close_err = code;
+    if (msg && !s->err_msg[0]) {
+        long n = tx_len(msg, (long)sizeof(s->err_msg) - 1);
+        mm_copy(s->err_msg, (long)sizeof s->err_msg, msg, n);
+        s->err_msg[n] = 0;
+    }
+}
+
+static void pxsh_compact_tx(px_ssh_t *s) {
+    if (s->tx_off > 0) {
+        if (s->tx_len > 0) mm_move(s->tx_wire, PX_SSH_TX_CAP, s->tx_wire + s->tx_off, s->tx_len);
+        s->tx_off = 0;
+    }
+}
+
+static int pxsh_tx_raw(px_ssh_t *s, const unsigned char *data, long len) {
+    pxsh_compact_tx(s);
+    if (s->tx_len + len > PX_SSH_TX_CAP) return -ENOBUFS;
+    mm_copy(s->tx_wire + s->tx_len, PX_SSH_TX_CAP - s->tx_len, data, len);
+    s->tx_len += len;
+    return 0;
+}
+
+static void pxsh_inc_gcm_iv(unsigned char iv[12]) {
+    int i;
+    for (i = 11; i >= 4; i--) {
+        iv[i] = (unsigned char)(iv[i] + 1);
+        if (iv[i] != 0) break;
+    }
+}
+
+static void pxsh_seq_nonce(unsigned seq, unsigned char nonce[12]) {
+    pxsh_zero(nonce, 12);
+    pxsh_put_be32(nonce + 8, seq);
+}
+
+/* Emit one SSHv2 binary packet (plaintext before NEWKEYS, AEAD after NEWKEYS). */
+static int pxsh_send_pkt(px_ssh_t *s, const unsigned char *payload, long plen) {
+    unsigned char pkt[PX_SSH_WIRE_MAX_PKT + 64];
+    long align, pad_len, body_len, total;
+
+    if (!s || plen <= 0 || plen > PX_SSH_MAX_PKT) return -EINVAL;
+    /* Prevent 32-bit sequence rollover / AEAD nonce reuse without rekey */
+    if (s->tx_ciph.alg != PX_SSH_CIPH_NONE && s->tx_ciph.seq >= PX_SSH_SEQ_LIMIT) {
+        pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh tx sequence limit reached (rekey required)");
+        return PX_SSH_ERR_FLOW;
+    }
+    align = (s->tx_ciph.alg == PX_SSH_CIPH_AES256GCM) ? 16 : 8;
+    if (s->tx_ciph.alg == PX_SSH_CIPH_NONE) {
+        pad_len = align - ((5 + plen) % align);
+        if (pad_len < 4) pad_len += align;
+    } else {
+        /* AEAD ciphers align encrypted part (padding_length + payload + padding) to block/8 bytes */
+        pad_len = align - ((1 + plen) % align);
+        if (pad_len < 4) pad_len += align;
+    }
+    body_len = 1 + plen + pad_len;
+
+    if (s->tx_ciph.alg == PX_SSH_CIPH_NONE) {
+        pxsh_put_be32(pkt, (unsigned)body_len);
+        pkt[4] = (unsigned char)pad_len;
+        mm_copy(pkt + 5, (long)sizeof(pkt) - 5, payload, plen);
+        if (sy_random(pkt + 5 + plen, pad_len) != 0) return -EIO;
+        total = 4 + body_len;
+        s->tx_ciph.seq++;
+        return pxsh_tx_raw(s, pkt, total);
+    }
+
+    {
+        unsigned char plain[PX_SSH_WIRE_MAX_PKT + 32];
+        unsigned char len4[4];
+        pxsh_put_be32(len4, (unsigned)body_len);
+        plain[0] = (unsigned char)pad_len;
+        mm_copy(plain + 1, (long)sizeof(plain) - 1, payload, plen);
+        if (sy_random(plain + 1 + plen, pad_len) != 0) return -EIO;
+
+        if (s->tx_ciph.alg == PX_SSH_CIPH_CHACHA20) {
+            unsigned char nonce[12], poly_blk[64], tag[16];
+            cs_poly1305_t pst;
+            pxsh_seq_nonce(s->tx_ciph.seq, nonce);
+            cs_chacha20_xor(s->tx_ciph.key + 32, nonce, 0, len4, pkt, 4);
+            cs_chacha20_block(s->tx_ciph.key, nonce, 0, poly_blk);
+            cs_chacha20_xor(s->tx_ciph.key, nonce, 1, plain, pkt + 4, body_len);
+            cs_poly1305_init(&pst, poly_blk);
+            cs_poly1305_update(&pst, pkt, 4 + body_len);
+            cs_poly1305_final(&pst, tag);
+            cs_ct_wipe(poly_blk, 64);
+            mm_copy(pkt + 4 + body_len, 16, tag, 16);
+            total = 4 + body_len + 16;
+        } else {
+            /* aes256-gcm@openssh.com (RFC 5647) */
+            mm_copy(pkt, 4, len4, 4);
+            if (cs_gcm_seal(s->tx_ciph.key, 32, s->tx_ciph.iv, 12, len4, 4,
+                            plain, body_len, pkt + 4, pkt + 4 + body_len) != 0) {
+                cs_ct_wipe(plain, body_len);
+                return -EIO;
+            }
+            pxsh_inc_gcm_iv(s->tx_ciph.iv);
+            total = 4 + body_len + 16;
+        }
+        cs_ct_wipe(plain, body_len);
+        s->tx_ciph.seq++;
+        return pxsh_tx_raw(s, pkt, total);
+    }
+}
+
+static void pxsh_send_disconnect(px_ssh_t *s, unsigned reason, const char *desc) {
+    unsigned char pl[256];
+    long pos = 0;
+    pl[pos++] = PX_SSH_MSG_DISCONNECT;
+    pxsh_put_be32(pl + pos, reason); pos += 4;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, desc ? desc : "disconnected");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "");
+    pxsh_send_pkt(s, pl, pos);
+}
+
+static int pxsh_name_in_list(const unsigned char *list, long llen, const char *want) {
+    long wlen = tx_len(want, 128);
+    long i = 0;
+    while (i <= llen) {
+        long start = i;
+        while (i < llen && list[i] != ',') i++;
+        if (i - start == wlen && mm_same(list + start, want, wlen)) return 1;
+        i++;
+    }
+    return 0;
+}
+
+static int pxsh_negotiate_cipher(const unsigned char *cli_list, long clen,
+                                 const unsigned char *srv_list, long slen) {
+    /* RFC 4253 sec.7.1: iterate client preference list in order */
+    long i = 0;
+    while (i < clen) {
+        long start = i;
+        long nlen;
+        while (i < clen && cli_list[i] != ',') i++;
+        nlen = i - start;
+        if (nlen == 29 && mm_same(cli_list + start, "chacha20-poly1305@openssh.com", 29) &&
+            pxsh_name_in_list(srv_list, slen, "chacha20-poly1305@openssh.com")) {
+            return PX_SSH_CIPH_CHACHA20;
+        }
+        if (nlen == 22 && mm_same(cli_list + start, "aes256-gcm@openssh.com", 22) &&
+            pxsh_name_in_list(srv_list, slen, "aes256-gcm@openssh.com")) {
+            return PX_SSH_CIPH_AES256GCM;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static int pxsh_send_kexinit(px_ssh_t *s) {
+    unsigned char pl[512];
+    long pos = 0;
+    const char *ciph = s->cfg.prefer_aes_gcm
+        ? "aes256-gcm@openssh.com,chacha20-poly1305@openssh.com"
+        : "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com";
+    pl[pos++] = PX_SSH_MSG_KEXINIT;
+    if (sy_random(pl + pos, 16) != 0) return -EIO;
+    pos += 16;
+    /* Advertise OpenSSH strict kex (CVE-2023-48795 / Terrapin mitigation) */
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos,
+                  s->is_server
+                      ? "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com"
+                      : "curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-c-v00@openssh.com");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "ssh-ed25519");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, ciph);
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, ciph);
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "hmac-sha2-256");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "hmac-sha2-256");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "none");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "none");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "");
+    pl[pos++] = 0; /* first_kex_packet_follows = FALSE */
+    pxsh_put_be32(pl + pos, 0U); pos += 4;
+    mm_copy(s->local_kexinit, (long)sizeof s->local_kexinit, pl, pos);
+    s->local_kexinit_len = pos;
+    return pxsh_send_pkt(s, pl, pos);
+}
+
+static long pxsh_encode_mpint(const unsigned char raw[32], unsigned char out[40]) {
+    long i = 0, n, pos = 0;
+    while (i < 32 && raw[i] == 0) i++;
+    if (i == 32) { pxsh_put_be32(out, 0U); return 4; }
+    n = 32 - i;
+    if (raw[i] & 0x80) {
+        pxsh_put_be32(out, (unsigned)(n + 1));
+        pos = 4;
+        out[pos++] = 0;
+    } else {
+        pxsh_put_be32(out, (unsigned)n);
+        pos = 4;
+    }
+    mm_copy(out + pos, 40 - pos, raw + i, n);
+    return pos + n;
+}
+
+static void pxsh_sha_put_str(cs_sha256_t *h, const void *d, long n) {
+    unsigned char b[4];
+    pxsh_put_be32(b, (unsigned)n);
+    cs_sha256_update(h, b, 4);
+    if (n > 0) cs_sha256_update(h, d, n);
+}
+
+static void pxsh_compute_exchange_hash(px_ssh_t *s, const unsigned char ks_blob[51],
+                                       const unsigned char qc[32], const unsigned char qs[32],
+                                       unsigned char h_out[32]) {
+    cs_sha256_t h;
+    cs_sha256_init(&h);
+    if (s->is_server) {
+        pxsh_sha_put_str(&h, s->peer_banner, s->peer_banner_len);
+        pxsh_sha_put_str(&h, s->local_banner, s->local_banner_len);
+        pxsh_sha_put_str(&h, s->peer_kexinit, s->peer_kexinit_len);
+        pxsh_sha_put_str(&h, s->local_kexinit, s->local_kexinit_len);
+    } else {
+        pxsh_sha_put_str(&h, s->local_banner, s->local_banner_len);
+        pxsh_sha_put_str(&h, s->peer_banner, s->peer_banner_len);
+        pxsh_sha_put_str(&h, s->local_kexinit, s->local_kexinit_len);
+        pxsh_sha_put_str(&h, s->peer_kexinit, s->peer_kexinit_len);
+    }
+    pxsh_sha_put_str(&h, ks_blob, 51);
+    pxsh_sha_put_str(&h, qc, 32);
+    pxsh_sha_put_str(&h, qs, 32);
+    cs_sha256_update(&h, s->shared_k, s->shared_k_len);
+    cs_sha256_final(&h, h_out);
+}
+
+static void pxsh_derive_key(const px_ssh_t *s, unsigned char letter, unsigned char *out, long want) {
+    cs_sha256_t h;
+    unsigned char k1[32], k2[32];
+    cs_sha256_init(&h);
+    cs_sha256_update(&h, s->shared_k, s->shared_k_len);
+    cs_sha256_update(&h, s->exch_hash, 32);
+    cs_sha256_update(&h, &letter, 1);
+    cs_sha256_update(&h, s->session_id, 32);
+    cs_sha256_final(&h, k1);
+    mm_copy(out, want, k1, want < 32 ? want : 32);
+    if (want > 32) {
+        cs_sha256_init(&h);
+        cs_sha256_update(&h, s->shared_k, s->shared_k_len);
+        cs_sha256_update(&h, s->exch_hash, 32);
+        cs_sha256_update(&h, k1, 32);
+        cs_sha256_final(&h, k2);
+        mm_copy(out + 32, want - 32, k2, want - 32 < 32 ? want - 32 : 32);
+        cs_ct_wipe(k2, 32);
+    }
+    cs_ct_wipe(k1, 32);
+}
+
+static void pxsh_prepare_pending_keys(px_ssh_t *s) {
+    unsigned char iv_c2s[16], iv_s2c[16], k_c2s[64], k_s2c[64];
+    pxsh_zero(&s->pend_rx_ciph, (long)sizeof s->pend_rx_ciph);
+    pxsh_zero(&s->pend_tx_ciph, (long)sizeof s->pend_tx_ciph);
+    pxsh_derive_key(s, 'A', iv_c2s, 12);
+    pxsh_derive_key(s, 'B', iv_s2c, 12);
+    pxsh_derive_key(s, 'C', k_c2s, s->neg_ciph_c2s == PX_SSH_CIPH_CHACHA20 ? 64 : 32);
+    pxsh_derive_key(s, 'D', k_s2c, s->neg_ciph_s2c == PX_SSH_CIPH_CHACHA20 ? 64 : 32);
+
+    if (s->is_server) {
+        s->pend_rx_ciph.alg = s->neg_ciph_c2s;
+        mm_copy(s->pend_rx_ciph.key, 64, k_c2s, 64);
+        mm_copy(s->pend_rx_ciph.iv, 12, iv_c2s, 12);
+        s->pend_tx_ciph.alg = s->neg_ciph_s2c;
+        mm_copy(s->pend_tx_ciph.key, 64, k_s2c, 64);
+        mm_copy(s->pend_tx_ciph.iv, 12, iv_s2c, 12);
+    } else {
+        s->pend_tx_ciph.alg = s->neg_ciph_c2s;
+        mm_copy(s->pend_tx_ciph.key, 64, k_c2s, 64);
+        mm_copy(s->pend_tx_ciph.iv, 12, iv_c2s, 12);
+        s->pend_rx_ciph.alg = s->neg_ciph_s2c;
+        mm_copy(s->pend_rx_ciph.key, 64, k_s2c, 64);
+        mm_copy(s->pend_rx_ciph.iv, 12, iv_s2c, 12);
+    }
+    cs_ct_wipe(iv_c2s, 16); cs_ct_wipe(iv_s2c, 16);
+    cs_ct_wipe(k_c2s, 64);  cs_ct_wipe(k_s2c, 64);
+    cs_ct_wipe(s->shared_k, (long)sizeof s->shared_k);
+    s->shared_k_len = 0;
+}
+
+static int pxsh_send_newkeys(px_ssh_t *s) {
+    unsigned char b = PX_SSH_MSG_NEWKEYS;
+    unsigned next_seq;
+    int rc = pxsh_send_pkt(s, &b, 1);
+    if (rc != 0) return rc;
+    next_seq = s->strict_kex ? 0U : s->tx_ciph.seq;
+    s->tx_ciph = s->pend_tx_ciph;
+    s->tx_ciph.seq = next_seq;
+    cs_ct_wipe(&s->pend_tx_ciph, (long)sizeof s->pend_tx_ciph);
+    s->newkeys_sent = 1;
+    return 0;
+}
+
+static int pxsh_send_userauth_req(px_ssh_t *s) {
+    unsigned char pl[512];
+    long pos = 0;
+    if (s->cfg.has_cli_key) {
+        unsigned char pubblob[51], tosign[600], sig[64], sigblob[84];
+        long tpos = 0, spos = 0;
+        px_ssh_build_ed25519_pubblob(s->cfg.cli_pub, pubblob, 51);
+        /* RFC 4252 sec.7 signature payload: string session_id || byte 50 || user || "ssh-connection" || "publickey" || TRUE || "ssh-ed25519" || pubblob */
+        pxsh_put_str(tosign, (long)sizeof tosign, &tpos, s->session_id, 32);
+        tosign[tpos++] = PX_SSH_MSG_USERAUTH_REQUEST;
+        pxsh_put_cstr(tosign, (long)sizeof tosign, &tpos, s->cfg.user);
+        pxsh_put_cstr(tosign, (long)sizeof tosign, &tpos, "ssh-connection");
+        pxsh_put_cstr(tosign, (long)sizeof tosign, &tpos, "publickey");
+        tosign[tpos++] = 1;
+        pxsh_put_cstr(tosign, (long)sizeof tosign, &tpos, "ssh-ed25519");
+        pxsh_put_str(tosign, (long)sizeof tosign, &tpos, pubblob, 51);
+        cs_ed25519_sign(s->cfg.cli_priv, tosign, tpos, sig);
+        pxsh_put_cstr(sigblob, (long)sizeof sigblob, &spos, "ssh-ed25519");
+        pxsh_put_str(sigblob, (long)sizeof sigblob, &spos, sig, 64);
+
+        pl[pos++] = PX_SSH_MSG_USERAUTH_REQUEST;
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, s->cfg.user);
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, "ssh-connection");
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, "publickey");
+        pl[pos++] = 1;
+        pxsh_put_cstr(pl, (long)sizeof pl, &pos, "ssh-ed25519");
+        pxsh_put_str(pl, (long)sizeof pl, &pos, pubblob, 51);
+        pxsh_put_str(pl, (long)sizeof pl, &pos, sigblob, spos);
+        return pxsh_send_pkt(s, pl, pos);
+    }
+    /* Password auth */
+    pl[pos++] = PX_SSH_MSG_USERAUTH_REQUEST;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, s->cfg.user);
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "ssh-connection");
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "password");
+    pl[pos++] = 0; /* FALSE */
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, s->cfg.pass);
+    return pxsh_send_pkt(s, pl, pos);
+}
+
+/* ---- Channel Table Helpers ---- */
+
+static px_ssh_chan_t *pxsh_find_chan(px_ssh_t *s, unsigned local_id) {
+    int i;
+    if (!s || !s->chans) return 0;
+    for (i = 0; i < s->chans_cap; i++) {
+        if (s->chans[i].state != PX_SSH_CH_FREE && s->chans[i].local_id == local_id) {
+            return &s->chans[i];
+        }
+    }
+    return 0;
+}
+
+static int pxsh_active_chans(const px_ssh_t *s) {
+    int i, cnt = 0;
+    if (!s || !s->chans) return 0;
+    for (i = 0; i < s->chans_cap; i++) {
+        if (s->chans[i].state != PX_SSH_CH_FREE && s->chans[i].state != PX_SSH_CH_CLOSED) cnt++;
+    }
+    return cnt;
+}
+
+static px_ssh_chan_t *pxsh_alloc_chan(px_ssh_t *s) {
+    int i;
+    if (!s || !s->chans) return 0;
+    if (pxsh_active_chans(s) >= s->max_channels) return 0;
+    for (i = 0; i < s->chans_cap; i++) {
+        if (s->chans[i].state == PX_SSH_CH_FREE) {
+            px_ssh_chan_t *ch = &s->chans[i];
+            pxsh_zero(ch, (long)sizeof(*ch));
+            ch->local_id = s->next_chan_id++;
+            ch->recv_win = PX_SSH_INIT_WIN;
+            ch->peer_max_pkt = 16384;
+            return ch;
+        }
+    }
+    return 0;
+}
+
+void px_ssh_chan_free(px_ssh_t *s, unsigned local_id) {
+    px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
+    if (!ch) return;
+    if (ch->rx) {
+        s->conn_buf_bytes -= ch->rx_len;
+        if (s->conn_buf_bytes < 0) s->conn_buf_bytes = 0;
+        mm_free(ch->rx);
+        ch->rx = 0;
+    }
+    if (s->conn_buf_bytes < s->max_conn_buf) s->rx_paused = 0;
+    pxsh_zero(ch, (long)sizeof(*ch));
+}
+
+/* ---- Public Lifecycle & Config API ---- */
+
+void px_ssh_cfg_init(px_ssh_cfg_t *cfg) {
+    if (!cfg) return;
+    pxsh_zero(cfg, (long)sizeof(*cfg));
+    cfg->secure = 1; /* fail-closed hostkey pin by default */
+    cfg->max_channels = PX_SSH_DEF_CHANNELS;
+}
+
+int px_ssh_init(px_ssh_t *s, const px_ssh_cfg_t *cfg) {
+    static const char banner[] = "SSH-2.0-px_0.4\r\n";
+    int cap;
+    if (!s || !cfg) return -EINVAL;
+    pxsh_zero(s, (long)sizeof(*s));
+    s->is_server = cfg->is_server ? 1 : 0;
+    s->cfg = *cfg;
+    if (s->is_server && !s->cfg.has_hostkey) return PX_SSH_ERR_KEY;
+    cap = cfg->max_channels > 0 ? cfg->max_channels : PX_SSH_DEF_CHANNELS;
+    if (cap > PX_SSH_HARD_MAX_CHANNELS) cap = PX_SSH_HARD_MAX_CHANNELS;
+    s->max_channels = cap;
+    s->chans_cap = cap;
+    s->max_conn_buf = PX_SSH_DEF_CONN_BUF;
+    s->next_chan_id = 1U;
+    s->rx_wire = (unsigned char *)mm_alloc(PX_SSH_RX_CAP);
+    s->tx_wire = (unsigned char *)mm_alloc(PX_SSH_TX_CAP);
+    s->chans = (px_ssh_chan_t *)mm_zalloc((long)sizeof(px_ssh_chan_t) * s->chans_cap);
+    if (!s->rx_wire || !s->tx_wire || !s->chans) {
+        if (s->rx_wire) mm_free(s->rx_wire);
+        if (s->tx_wire) mm_free(s->tx_wire);
+        if (s->chans) mm_free(s->chans);
+        pxsh_zero(s, (long)sizeof(*s));
+        return -ENOMEM;
+    }
+    mm_copy(s->local_banner, (long)sizeof s->local_banner, "SSH-2.0-px_0.4", 14);
+    s->local_banner[14] = 0;
+    s->local_banner_len = 14;
+    s->state = PX_SSH_ST_BANNER;
+    /* Queue banner immediately (RFC 4253 sec.4.2) */
+    pxsh_tx_raw(s, (const unsigned char *)banner, 16);
+    /* Queue KEXINIT immediately after banner for 1-RTT pipelining */
+    if (pxsh_send_kexinit(s) != 0) { px_ssh_free(s); return -EIO; }
+    return 0;
+}
+
+void px_ssh_free(px_ssh_t *s) {
+    int i;
+    if (!s) return;
+    if (s->chans) {
+        for (i = 0; i < s->chans_cap; i++) {
+            if (s->chans[i].rx) mm_free(s->chans[i].rx);
+        }
+        mm_free(s->chans);
+    }
+    if (s->rx_wire) mm_free(s->rx_wire);
+    if (s->tx_wire) mm_free(s->tx_wire);
+    cs_ct_wipe(&s->cfg, (long)sizeof s->cfg);
+    cs_ct_wipe(&s->rx_ciph, (long)sizeof s->rx_ciph);
+    cs_ct_wipe(&s->tx_ciph, (long)sizeof s->tx_ciph);
+    cs_ct_wipe(&s->pend_rx_ciph, (long)sizeof s->pend_rx_ciph);
+    cs_ct_wipe(&s->pend_tx_ciph, (long)sizeof s->pend_tx_ciph);
+    cs_ct_wipe(s->eph_priv, 32);
+    cs_ct_wipe(s->shared_k, (long)sizeof s->shared_k);
+    pxsh_zero(s, (long)sizeof(*s));
+}
+
+int px_ssh_can_read_wire(const px_ssh_t *s) {
+    return s && !s->closed && !s->rx_paused && s->rx_len < PX_SSH_RX_CAP;
+}
+
+/* ---- Inbound SSH Packet Dispatch ---- */
+
+static int pxsh_handle_kexinit(px_ssh_t *s, const unsigned char *pl, long plen) {
+    long pos = 17; /* msg(1) + cookie(16) */
+    const unsigned char *kex, *hk, *c_c2s, *c_s2c, *m_c2s, *m_s2c, *z_c2s, *z_s2c;
+    long kex_l, hk_l, cc_l, cs_l, mc_l, ms_l, zc_l, zs_l;
+    const char *our_ciph = s->cfg.prefer_aes_gcm
+        ? "aes256-gcm@openssh.com,chacha20-poly1305@openssh.com"
+        : "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com";
+    long our_clen = tx_len(our_ciph, 128);
+
+    /* Peer-initiated rekey KEXINIT is unsupported: disconnect cleanly instead of entering undefined state */
+    if (s->peer_kexinit_seen || s->newkeys_recvd || s->state != PX_SSH_ST_KEXINIT) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh rekey KEXINIT not supported; closing connection");
+        return PX_SSH_ERR_PROTO;
+    }
+    /* Strict kex: initial KEXINIT MUST be the very first binary packet (seq 0 before increment) */
+    if (s->rx_ciph.seq != 1U) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh strict kex violation: KEXINIT was not first packet");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (plen < 22 || plen > (long)sizeof s->peer_kexinit) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh bad KEXINIT length");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (pxsh_get_str(pl, plen, &pos, &kex, &kex_l) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &hk, &hk_l) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &c_c2s, &cc_l) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &c_s2c, &cs_l) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &m_c2s, &mc_l) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &m_s2c, &ms_l) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &z_c2s, &zc_l) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &z_s2c, &zs_l) != 0) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh malformed KEXINIT");
+        return PX_SSH_ERR_PROTO;
+    }
+    (void)m_c2s; (void)m_s2c; (void)mc_l; (void)ms_l;
+
+    /* Strict algorithm negotiation: ONLY curve25519-sha256 + strict kex + ssh-ed25519 + AEAD + none compression */
+    if (!pxsh_name_in_list(kex, kex_l, "curve25519-sha256") &&
+        !pxsh_name_in_list(kex, kex_l, "curve25519-sha256@libssh.org")) {
+        pxsh_send_disconnect(s, 3, "no common KEX (require curve25519-sha256)");
+        pxsh_set_err(s, PX_SSH_ERR_ALG, "ssh peer lacks curve25519-sha256");
+        return PX_SSH_ERR_ALG;
+    }
+    {
+        const char *want_strict = s->is_server
+            ? "kex-strict-c-v00@openssh.com"
+            : "kex-strict-s-v00@openssh.com";
+        if (!pxsh_name_in_list(kex, kex_l, want_strict)) {
+            pxsh_send_disconnect(s, 3, "strict kex required (CVE-2023-48795)");
+            pxsh_set_err(s, PX_SSH_ERR_ALG, "ssh peer lacks strict kex (CVE-2023-48795)");
+            return PX_SSH_ERR_ALG;
+        }
+        s->strict_kex = 1;
+    }
+    if (!pxsh_name_in_list(hk, hk_l, "ssh-ed25519")) {
+        pxsh_send_disconnect(s, 3, "no common hostkey (require ssh-ed25519)");
+        pxsh_set_err(s, PX_SSH_ERR_ALG, "ssh peer lacks ssh-ed25519");
+        return PX_SSH_ERR_ALG;
+    }
+    if (!pxsh_name_in_list(z_c2s, zc_l, "none") || !pxsh_name_in_list(z_s2c, zs_l, "none")) {
+        pxsh_send_disconnect(s, 3, "compression unsupported");
+        pxsh_set_err(s, PX_SSH_ERR_ALG, "ssh compression unsupported");
+        return PX_SSH_ERR_ALG;
+    }
+    if (s->is_server) {
+        s->neg_ciph_c2s = pxsh_negotiate_cipher(c_c2s, cc_l, (const unsigned char *)our_ciph, our_clen);
+        s->neg_ciph_s2c = pxsh_negotiate_cipher(c_s2c, cs_l, (const unsigned char *)our_ciph, our_clen);
+    } else {
+        s->neg_ciph_c2s = pxsh_negotiate_cipher((const unsigned char *)our_ciph, our_clen, c_c2s, cc_l);
+        s->neg_ciph_s2c = pxsh_negotiate_cipher((const unsigned char *)our_ciph, our_clen, c_s2c, cs_l);
+    }
+    if (!s->neg_ciph_c2s || !s->neg_ciph_s2c) {
+        pxsh_send_disconnect(s, 3, "no common AEAD cipher (require chacha20-poly1305 or aes256-gcm)");
+        pxsh_set_err(s, PX_SSH_ERR_ALG, "ssh peer lacks AEAD cipher");
+        return PX_SSH_ERR_ALG;
+    }
+
+    mm_copy(s->peer_kexinit, (long)sizeof s->peer_kexinit, pl, plen);
+    s->peer_kexinit_len = plen;
+    s->peer_kexinit_seen = 1;
+    s->state = PX_SSH_ST_KEXDH;
+
+    if (!s->is_server) {
+        /* Client generates ephemeral X25519 key and sends SSH_MSG_KEX_ECDH_INIT */
+        unsigned char req[64];
+        long rpos = 0;
+        if (sy_random(s->eph_priv, 32) != 0 || cs_x25519_base(s->eph_priv, s->eph_pub) != 0) {
+            pxsh_set_err(s, -EIO, "ssh x25519 keygen failed");
+            return -EIO;
+        }
+        req[rpos++] = PX_SSH_MSG_KEX_ECDH_INIT;
+        pxsh_put_str(req, (long)sizeof req, &rpos, s->eph_pub, 32);
+        return pxsh_send_pkt(s, req, rpos);
+    }
+    return 0;
+}
+
+static int pxsh_handle_kexdh_init(px_ssh_t *s, const unsigned char *pl, long plen) {
+    long pos = 1;
+    const unsigned char *qc;
+    long qcl;
+    unsigned char shared[32], ks_blob[51], sig[64], sig_blob[84], rep[256];
+    long sb_pos = 0, rpos = 0;
+
+    if (!s->is_server || s->state != PX_SSH_ST_KEXDH) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh unexpected KEX_ECDH_INIT");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (pxsh_get_str(pl, plen, &pos, &qc, &qcl) != 0 || qcl != 32) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh bad client x25519 pubkey");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (sy_random(s->eph_priv, 32) != 0 ||
+        cs_x25519_base(s->eph_priv, s->eph_pub) != 0 ||
+        cs_x25519(s->eph_priv, qc, shared) != 0) {
+        cs_ct_wipe(shared, 32);
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh x25519 shared secret failed");
+        return PX_SSH_ERR_PROTO;
+    }
+    s->shared_k_len = pxsh_encode_mpint(shared, s->shared_k);
+    cs_ct_wipe(shared, 32);
+    cs_ct_wipe(s->eph_priv, 32);
+
+    px_ssh_build_ed25519_pubblob(s->cfg.host_pub, ks_blob, 51);
+    pxsh_compute_exchange_hash(s, ks_blob, qc, s->eph_pub, s->exch_hash);
+    if (!s->has_session_id) {
+        mm_copy(s->session_id, 32, s->exch_hash, 32);
+        s->has_session_id = 1;
+    }
+
+    cs_ed25519_sign(s->cfg.host_priv, s->exch_hash, 32, sig);
+    pxsh_put_cstr(sig_blob, (long)sizeof sig_blob, &sb_pos, "ssh-ed25519");
+    pxsh_put_str(sig_blob, (long)sizeof sig_blob, &sb_pos, sig, 64);
+
+    rep[rpos++] = PX_SSH_MSG_KEX_ECDH_REPLY;
+    pxsh_put_str(rep, (long)sizeof rep, &rpos, ks_blob, 51);
+    pxsh_put_str(rep, (long)sizeof rep, &rpos, s->eph_pub, 32);
+    pxsh_put_str(rep, (long)sizeof rep, &rpos, sig_blob, sb_pos);
+    if (pxsh_send_pkt(s, rep, rpos) != 0) return -ENOBUFS;
+
+    pxsh_prepare_pending_keys(s);
+    if (pxsh_send_newkeys(s) != 0) return -ENOBUFS;
+    s->state = PX_SSH_ST_NEWKEYS;
+    return 0;
+}
+
+static int pxsh_handle_kexdh_reply(px_ssh_t *s, const unsigned char *pl, long plen) {
+    long pos = 1, kpos = 0, spos = 0;
+    const unsigned char *ks, *qs, *sigb, *kalg, *kpub, *salg, *sraw;
+    long ksl, qsl, sigbl, kalgl, kpubl, salgl, srawl;
+    unsigned char shared[32], dg[32];
+
+    if (s->is_server || s->state != PX_SSH_ST_KEXDH) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh unexpected KEX_ECDH_REPLY");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (pxsh_get_str(pl, plen, &pos, &ks, &ksl) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &qs, &qsl) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &sigb, &sigbl) != 0 ||
+        ksl != 51 || qsl != 32) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh malformed KEX_ECDH_REPLY");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (pxsh_get_str(ks, ksl, &kpos, &kalg, &kalgl) != 0 || kalgl != 11 ||
+        !mm_same(kalg, "ssh-ed25519", 11) ||
+        pxsh_get_str(ks, ksl, &kpos, &kpub, &kpubl) != 0 || kpubl != 32) {
+        pxsh_set_err(s, PX_SSH_ERR_HOSTKEY, "ssh server hostkey is not ssh-ed25519");
+        return PX_SSH_ERR_HOSTKEY;
+    }
+    if (pxsh_get_str(sigb, sigbl, &spos, &salg, &salgl) != 0 || salgl != 11 ||
+        !mm_same(salg, "ssh-ed25519", 11) ||
+        pxsh_get_str(sigb, sigbl, &spos, &sraw, &srawl) != 0 || srawl != 64) {
+        pxsh_set_err(s, PX_SSH_ERR_HOSTKEY, "ssh malformed ed25519 KEX signature");
+        return PX_SSH_ERR_HOSTKEY;
+    }
+
+    /* Record peer hostkey SHA-256 fingerprint for diagnostics and fail-closed verification */
+    cs_sha256(ks, ksl, dg);
+    pxsh_hex(dg, 32, s->peer_hostkey_fp);
+
+    if (s->cfg.secure) {
+        unsigned char want_dg[32];
+        if (!s->cfg.hostkey_pin[0] ||
+            pxsh_hex_dec(s->cfg.hostkey_pin, tx_len(s->cfg.hostkey_pin, 68), want_dg, 32) != 0) {
+            tx_fmt(s->err_msg, (unsigned long)sizeof s->err_msg,
+                   "ssh hostkey pin missing; peer sha256=%s; pass ?hostkey=%s",
+                   s->peer_hostkey_fp, s->peer_hostkey_fp);
+            pxsh_set_err(s, PX_SSH_ERR_HOSTKEY, 0);
+            return PX_SSH_ERR_HOSTKEY;
+        }
+        if (!cs_ct_eq(dg, want_dg, 32)) {
+            tx_fmt(s->err_msg, (unsigned long)sizeof s->err_msg,
+                   "ssh hostkey mismatch; peer sha256=%s; pass ?hostkey=%s",
+                   s->peer_hostkey_fp, s->peer_hostkey_fp);
+            pxsh_set_err(s, PX_SSH_ERR_HOSTKEY, 0);
+            return PX_SSH_ERR_HOSTKEY;
+        }
+    } else {
+        s->skipped_hostkey_verify = 1;
+    }
+
+    if (cs_x25519(s->eph_priv, qs, shared) != 0) {
+        cs_ct_wipe(shared, 32);
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh x25519 shared secret invalid");
+        return PX_SSH_ERR_PROTO;
+    }
+    s->shared_k_len = pxsh_encode_mpint(shared, s->shared_k);
+    cs_ct_wipe(shared, 32);
+    cs_ct_wipe(s->eph_priv, 32);
+
+    pxsh_compute_exchange_hash(s, ks, s->eph_pub, qs, s->exch_hash);
+    if (cs_ed25519_verify(kpub, s->exch_hash, 32, sraw) != 0) {
+        pxsh_set_err(s, PX_SSH_ERR_HOSTKEY, "ssh server ed25519 KEX signature invalid");
+        return PX_SSH_ERR_HOSTKEY;
+    }
+    if (!s->has_session_id) {
+        mm_copy(s->session_id, 32, s->exch_hash, 32);
+        s->has_session_id = 1;
+    }
+
+    pxsh_prepare_pending_keys(s);
+    if (pxsh_send_newkeys(s) != 0) return -ENOBUFS;
+    s->state = PX_SSH_ST_NEWKEYS;
+    return 0;
+}
+
+static int pxsh_handle_userauth_req(px_ssh_t *s, const unsigned char *pl, long plen) {
+    long pos = 1;
+    const unsigned char *user, *svc, *meth;
+    long ulen, svcl, ml;
+    int ok = 0;
+
+    if (!s->is_server || s->state != PX_SSH_ST_USERAUTH) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh unexpected USERAUTH_REQUEST");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (pxsh_get_str(pl, plen, &pos, &user, &ulen) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &svc, &svcl) != 0 ||
+        pxsh_get_str(pl, plen, &pos, &meth, &ml) != 0) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh malformed USERAUTH_REQUEST");
+        return PX_SSH_ERR_PROTO;
+    }
+    if (svcl == 14 && mm_same(svc, "ssh-connection", 14)) {
+        /* Constant-time username comparison against padded fixed buffers */
+        unsigned char u_got[128], u_want[128];
+        long want_ulen = tx_len(s->cfg.user, 127);
+        int user_ok;
+        pxsh_zero(u_got, 128); pxsh_zero(u_want, 128);
+        if (ulen > 0 && ulen <= 127) mm_copy(u_got, 128, user, ulen);
+        if (want_ulen > 0) mm_copy(u_want, 128, s->cfg.user, want_ulen);
+        user_ok = (want_ulen == 0) ? 1 : (ulen == want_ulen && cs_ct_eq(u_got, u_want, 128));
+        cs_ct_wipe(u_got, 128); cs_ct_wipe(u_want, 128);
+
+        if (ml == 8 && mm_same(meth, "password", 8) && s->cfg.has_pass && pos < plen) {
+            int chg = (int)pl[pos++];
+            const unsigned char *pw;
+            long pwl;
+            if (chg == 0 && pxsh_get_str(pl, plen, &pos, &pw, &pwl) == 0) {
+                unsigned char p_got[128], p_want[128];
+                long want_plen = tx_len(s->cfg.pass, 127);
+                pxsh_zero(p_got, 128); pxsh_zero(p_want, 128);
+                if (pwl > 0 && pwl <= 127) mm_copy(p_got, 128, pw, pwl);
+                if (want_plen > 0) mm_copy(p_want, 128, s->cfg.pass, want_plen);
+                if (user_ok && pwl == want_plen && cs_ct_eq(p_got, p_want, 128)) ok = 1;
+                cs_ct_wipe(p_got, 128); cs_ct_wipe(p_want, 128);
+            }
+        } else if (ml == 9 && mm_same(meth, "publickey", 9) && s->cfg.has_auth_pub && pos < plen) {
+            int has_sig = (int)pl[pos++];
+            const unsigned char *alg, *pblob, *sblob;
+            long algl, pbl, sbl;
+            if (has_sig == 1 &&
+                pxsh_get_str(pl, plen, &pos, &alg, &algl) == 0 &&
+                pxsh_get_str(pl, plen, &pos, &pblob, &pbl) == 0 &&
+                pxsh_get_str(pl, plen, &pos, &sblob, &sbl) == 0 &&
+                algl == 11 && mm_same(alg, "ssh-ed25519", 11) && pbl == 51) {
+                unsigned char expect_blob[51];
+                const unsigned char *salg, *sraw;
+                long salgl, srawl, spos = 0;
+                px_ssh_build_ed25519_pubblob(s->cfg.auth_pub, expect_blob, 51);
+                if (user_ok && cs_ct_eq(pblob, expect_blob, 51) &&
+                    pxsh_get_str(sblob, sbl, &spos, &salg, &salgl) == 0 &&
+                    salgl == 11 && mm_same(salg, "ssh-ed25519", 11) &&
+                    pxsh_get_str(sblob, sbl, &spos, &sraw, &srawl) == 0 && srawl == 64) {
+                    unsigned char tosign[700];
+                    long tpos = 0;
+                    pxsh_put_str(tosign, (long)sizeof tosign, &tpos, s->session_id, 32);
+                    tosign[tpos++] = PX_SSH_MSG_USERAUTH_REQUEST;
+                    pxsh_put_str(tosign, (long)sizeof tosign, &tpos, user, ulen);
+                    pxsh_put_str(tosign, (long)sizeof tosign, &tpos, svc, svcl);
+                    pxsh_put_str(tosign, (long)sizeof tosign, &tpos, meth, ml);
+                    tosign[tpos++] = 1;
+                    pxsh_put_str(tosign, (long)sizeof tosign, &tpos, alg, algl);
+                    pxsh_put_str(tosign, (long)sizeof tosign, &tpos, pblob, pbl);
+                    if (cs_ed25519_verify(s->cfg.auth_pub, tosign, tpos, sraw) == 0) ok = 1;
+                }
+            }
+        }
+    }
+
+    if (ok) {
+        unsigned char b = PX_SSH_MSG_USERAUTH_SUCCESS;
+        s->authed = 1;
+        s->state = PX_SSH_ST_READY;
+        return pxsh_send_pkt(s, &b, 1);
+    }
+
+    s->auth_fails++;
+    if (s->auth_fails >= PX_SSH_MAX_AUTH_FAILS) {
+        pxsh_send_disconnect(s, 14, "too many authentication failures");
+        pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh too many auth failures");
+        return PX_SSH_ERR_AUTH;
+    }
+    {
+        unsigned char rep[64];
+        long rpos = 0;
+        rep[rpos++] = PX_SSH_MSG_USERAUTH_FAILURE;
+        pxsh_put_cstr(rep, (long)sizeof rep, &rpos,
+                      s->cfg.has_auth_pub && s->cfg.has_pass ? "publickey,password" :
+                      (s->cfg.has_auth_pub ? "publickey" : "password"));
+        rep[rpos++] = 0; /* partial_success = FALSE */
+        pxsh_send_pkt(s, rep, rpos);
+    }
+    return 0;
+}
+
+static void pxsh_send_chan_open_fail(px_ssh_t *s, unsigned peer_cid, unsigned code, const char *desc) {
+    unsigned char rep[128];
+    long rpos = 0;
+    rep[rpos++] = PX_SSH_MSG_CHANNEL_OPEN_FAIL;
+    pxsh_put_be32(rep + rpos, peer_cid); rpos += 4;
+    pxsh_put_be32(rep + rpos, code); rpos += 4;
+    pxsh_put_cstr(rep, (long)sizeof rep, &rpos, desc);
+    pxsh_put_cstr(rep, (long)sizeof rep, &rpos, "");
+    pxsh_send_pkt(s, rep, rpos);
+}
+
+static int pxsh_handle_channel_open(px_ssh_t *s, const unsigned char *pl, long plen) {
+    long pos = 1;
+    const unsigned char *ctype;
+    long ctl;
+    unsigned peer_cid, init_win, max_pkt;
+
+    if (pxsh_get_str(pl, plen, &pos, &ctype, &ctl) != 0 ||
+        pxsh_get_u32(pl, plen, &pos, &peer_cid) != 0 ||
+        pxsh_get_u32(pl, plen, &pos, &init_win) != 0 ||
+        pxsh_get_u32(pl, plen, &pos, &max_pkt) != 0) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh malformed CHANNEL_OPEN");
+        return PX_SSH_ERR_PROTO;
+    }
+
+    /* 2:cc mandatory tunnel-only invariant: server accepts ONLY direct-tcpip; client accepts ONLY forwarded-tcpip.
+     * Unconditionally refuse "session" and any non-tunnel channel type. */
+    if (s->is_server) {
+        if (ctl != 12 || !mm_same(ctype, "direct-tcpip", 12)) {
+            s->refused_non_tunnel++;
+            pxsh_send_chan_open_fail(s, peer_cid, PX_SSH_OPEN_ADMIN_PROHIBITED,
+                                     "tunnel-only: non-tunnel channels prohibited");
+            return 0;
+        }
+    } else {
+        if (ctl != 15 || !mm_same(ctype, "forwarded-tcpip", 15)) {
+            s->refused_non_tunnel++;
+            pxsh_send_chan_open_fail(s, peer_cid, PX_SSH_OPEN_ADMIN_PROHIBITED,
+                                     "tunnel-only: unexpected channel type");
+            return 0;
+        }
+    }
+
+    {
+        const unsigned char *dst_h, *orig_h;
+        long dst_hl, orig_hl;
+        unsigned dst_p, orig_p;
+        px_ssh_chan_t *ch;
+
+        if (pxsh_get_str(pl, plen, &pos, &dst_h, &dst_hl) != 0 ||
+            pxsh_get_u32(pl, plen, &pos, &dst_p) != 0 ||
+            pxsh_get_str(pl, plen, &pos, &orig_h, &orig_hl) != 0 ||
+            pxsh_get_u32(pl, plen, &pos, &orig_p) != 0 ||
+            dst_p > 65535U || orig_p > 65535U) {
+            pxsh_send_chan_open_fail(s, peer_cid, PX_SSH_OPEN_CONNECT_FAILED, "bad channel address");
+            return 0;
+        }
+
+        ch = pxsh_alloc_chan(s);
+        if (!ch) {
+            pxsh_send_chan_open_fail(s, peer_cid, PX_SSH_OPEN_RESOURCE_SHORTAGE, "channel limit reached");
+            return PX_SSH_ERR_OVERCAP;
+        }
+        ch->state = PX_SSH_CH_OPEN;
+        ch->remote_id = peer_cid;
+        ch->is_forwarded = s->is_server ? 0 : 1;
+        ch->accepted = 0;
+        ch->send_win = (long)init_win;
+        if (ch->send_win > PX_SSH_MAX_WIN) ch->send_win = PX_SSH_MAX_WIN;
+        ch->peer_max_pkt = (max_pkt >= 512 && max_pkt <= PX_SSH_MAX_PKT) ? max_pkt : 16384;
+        if (pxsh_copy_cstr(ch->target_host, (long)sizeof ch->target_host, dst_h, dst_hl) != 0) {
+            px_ssh_chan_free(s, ch->local_id);
+            pxsh_send_chan_open_fail(s, peer_cid, PX_SSH_OPEN_CONNECT_FAILED, "bad host");
+            return 0;
+        }
+        ch->target_port = (int)dst_p;
+        if (orig_hl > 0 && orig_hl < (long)sizeof ch->orig_host) {
+            pxsh_copy_cstr(ch->orig_host, (long)sizeof ch->orig_host, orig_h, orig_hl);
+        }
+        ch->orig_port = (int)orig_p;
+
+        /* Confirm open immediately so data can pipeline; caller handles target dial/close if refused */
+        {
+            unsigned char conf[32];
+            long cpos = 0;
+            conf[cpos++] = PX_SSH_MSG_CHANNEL_OPEN_CONF;
+            pxsh_put_be32(conf + cpos, peer_cid); cpos += 4;
+            pxsh_put_be32(conf + cpos, ch->local_id); cpos += 4;
+            pxsh_put_be32(conf + cpos, (unsigned)ch->recv_win); cpos += 4;
+            pxsh_put_be32(conf + cpos, 16384U); cpos += 4;
+            pxsh_send_pkt(s, conf, cpos);
+        }
+    }
+    return 0;
+}
+
+static int pxsh_handle_pkt(px_ssh_t *s, const unsigned char *pl, long plen) {
+    int mtype;
+    if (plen < 1) { pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh empty packet"); return PX_SSH_ERR_PROTO; }
+    mtype = (int)pl[0];
+
+    if (mtype == PX_SSH_MSG_DISCONNECT) {
+        pxsh_set_err(s, -ECONNRESET, "ssh peer disconnected");
+        return -ECONNRESET;
+    }
+
+    /* Terrapin (CVE-2023-48795) strict kex: during initial KEX, IGNORE/DEBUG/UNIMPLEMENTED
+     * and any non-KEX message MUST immediately terminate the connection. */
+    if (!s->newkeys_recvd) {
+        if (mtype != PX_SSH_MSG_KEXINIT && mtype != PX_SSH_MSG_KEX_ECDH_INIT &&
+            mtype != PX_SSH_MSG_KEX_ECDH_REPLY && mtype != PX_SSH_MSG_NEWKEYS) {
+            pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh strict kex violation: unexpected message during initial KEX");
+            return PX_SSH_ERR_PROTO;
+        }
+    } else if (mtype == PX_SSH_MSG_IGNORE || mtype == PX_SSH_MSG_DEBUG) {
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_KEXINIT) return pxsh_handle_kexinit(s, pl, plen);
+    if (mtype == PX_SSH_MSG_KEX_ECDH_INIT) return pxsh_handle_kexdh_init(s, pl, plen);
+    if (mtype == PX_SSH_MSG_KEX_ECDH_REPLY) return pxsh_handle_kexdh_reply(s, pl, plen);
+
+    if (mtype == PX_SSH_MSG_NEWKEYS) {
+        unsigned next_seq;
+        if (s->state != PX_SSH_ST_NEWKEYS || !s->newkeys_sent) {
+            pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh unexpected NEWKEYS");
+            return PX_SSH_ERR_PROTO;
+        }
+        next_seq = s->strict_kex ? 0U : s->rx_ciph.seq;
+        s->rx_ciph = s->pend_rx_ciph;
+        s->rx_ciph.seq = next_seq;
+        cs_ct_wipe(&s->pend_rx_ciph, (long)sizeof s->pend_rx_ciph);
+        s->newkeys_recvd = 1;
+        s->state = PX_SSH_ST_SVC_AUTH;
+        if (!s->is_server) {
+            unsigned char req[32];
+            long rpos = 0;
+            req[rpos++] = PX_SSH_MSG_SERVICE_REQUEST;
+            pxsh_put_cstr(req, (long)sizeof req, &rpos, "ssh-userauth");
+            return pxsh_send_pkt(s, req, rpos);
+        }
+        return 0;
+    }
+
+    /* Require encrypted transport for everything after NEWKEYS */
+    if (!s->newkeys_recvd || s->rx_ciph.alg == PX_SSH_CIPH_NONE) {
+        pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh plaintext message before encryption");
+        return PX_SSH_ERR_PROTO;
+    }
+
+    if (mtype == PX_SSH_MSG_SERVICE_REQUEST && s->is_server && s->state == PX_SSH_ST_SVC_AUTH) {
+        long pos = 1;
+        const unsigned char *sn;
+        long snl;
+        if (pxsh_get_str(pl, plen, &pos, &sn, &snl) != 0 || snl != 12 || !mm_same(sn, "ssh-userauth", 12)) {
+            pxsh_send_disconnect(s, 7, "service not available");
+            pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh unknown service request");
+            return PX_SSH_ERR_PROTO;
+        }
+        {
+            unsigned char rep[32];
+            long rpos = 0;
+            rep[rpos++] = PX_SSH_MSG_SERVICE_ACCEPT;
+            pxsh_put_cstr(rep, (long)sizeof rep, &rpos, "ssh-userauth");
+            s->state = PX_SSH_ST_USERAUTH;
+            return pxsh_send_pkt(s, rep, rpos);
+        }
+    }
+
+    if (mtype == PX_SSH_MSG_SERVICE_ACCEPT && !s->is_server && s->state == PX_SSH_ST_SVC_AUTH) {
+        s->state = PX_SSH_ST_USERAUTH;
+        s->auth_req_sent = 1;
+        return pxsh_send_userauth_req(s);
+    }
+
+    if (mtype == PX_SSH_MSG_USERAUTH_REQUEST) return pxsh_handle_userauth_req(s, pl, plen);
+
+    if (mtype == PX_SSH_MSG_USERAUTH_SUCCESS && !s->is_server && s->state == PX_SSH_ST_USERAUTH) {
+        s->authed = 1;
+        s->state = PX_SSH_ST_READY;
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_USERAUTH_FAILURE && !s->is_server && s->state == PX_SSH_ST_USERAUTH) {
+        pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh authentication rejected by server");
+        return PX_SSH_ERR_AUTH;
+    }
+
+    /* Require completed authentication for all connection-layer messages */
+    if (!s->authed || s->state != PX_SSH_ST_READY) {
+        pxsh_set_err(s, PX_SSH_ERR_AUTH, "ssh connection message before authentication");
+        return PX_SSH_ERR_AUTH;
+    }
+
+    if (mtype == PX_SSH_MSG_GLOBAL_REQUEST) {
+        long pos = 1;
+        const unsigned char *rname;
+        long rnl;
+        int want_rep;
+        if (pxsh_get_str(pl, plen, &pos, &rname, &rnl) != 0 || pos >= plen) {
+            pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh malformed GLOBAL_REQUEST");
+            return PX_SSH_ERR_PROTO;
+        }
+        want_rep = pl[pos++] ? 1 : 0;
+        if (s->is_server && s->cfg.allow_bind && rnl == 13 && mm_same(rname, "tcpip-forward", 13)) {
+            const unsigned char *baddr;
+            long bal;
+            unsigned bport;
+            if (pxsh_get_str(pl, plen, &pos, &baddr, &bal) == 0 &&
+                pxsh_get_u32(pl, plen, &pos, &bport) == 0 && bport <= 65535U &&
+                !s->has_fwd_req &&
+                pxsh_copy_cstr(s->fwd_req_addr, (long)sizeof s->fwd_req_addr, baddr, bal) == 0) {
+                s->has_fwd_req = 1;
+                s->fwd_req_port = (int)bport;
+                s->fwd_req_want_reply = want_rep;
+                return 0;
+            }
+        }
+        if (want_rep) {
+            unsigned char b = PX_SSH_MSG_REQUEST_FAILURE;
+            pxsh_send_pkt(s, &b, 1);
+        }
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_REQUEST_SUCCESS && !s->is_server) {
+        long pos = 1;
+        unsigned bp = 0;
+        if (plen >= 5) pxsh_get_u32(pl, plen, &pos, &bp);
+        s->fwd_resp_ready = 1;
+        s->fwd_resp_port = (int)bp;
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_REQUEST_FAILURE && !s->is_server) {
+        s->fwd_resp_ready = -1;
+        s->fwd_resp_port = 0;
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_CHANNEL_OPEN) return pxsh_handle_channel_open(s, pl, plen);
+
+    if (mtype == PX_SSH_MSG_CHANNEL_OPEN_CONF) {
+        long pos = 1;
+        unsigned lcid, rcid, win, mpkt;
+        px_ssh_chan_t *ch;
+        if (pxsh_get_u32(pl, plen, &pos, &lcid) != 0 ||
+            pxsh_get_u32(pl, plen, &pos, &rcid) != 0 ||
+            pxsh_get_u32(pl, plen, &pos, &win) != 0 ||
+            pxsh_get_u32(pl, plen, &pos, &mpkt) != 0) return PX_SSH_ERR_PROTO;
+        ch = pxsh_find_chan(s, lcid);
+        if (ch && ch->state == PX_SSH_CH_OPENING) {
+            ch->remote_id = rcid;
+            ch->send_win = (long)win;
+            if (ch->send_win > PX_SSH_MAX_WIN) ch->send_win = PX_SSH_MAX_WIN;
+            ch->peer_max_pkt = (mpkt >= 512 && mpkt <= PX_SSH_MAX_PKT) ? mpkt : 16384;
+            ch->state = PX_SSH_CH_OPEN;
+        }
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_CHANNEL_OPEN_FAIL) {
+        long pos = 1;
+        unsigned lcid, code;
+        px_ssh_chan_t *ch;
+        if (pxsh_get_u32(pl, plen, &pos, &lcid) != 0 ||
+            pxsh_get_u32(pl, plen, &pos, &code) != 0) return PX_SSH_ERR_PROTO;
+        s->open_fail_recvd++;
+        ch = pxsh_find_chan(s, lcid);
+        if (ch) {
+            ch->open_failed = 1;
+            ch->open_fail_code = code;
+            ch->state = PX_SSH_CH_CLOSED;
+        }
+        return 0;
+    }
+    if (mtype == PX_SSH_MSG_CHANNEL_FAILURE) {
+        s->chan_fail_recvd++;
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_CHANNEL_WIN_ADJ) {
+        long pos = 1;
+        unsigned lcid, inc;
+        px_ssh_chan_t *ch;
+        if (pxsh_get_u32(pl, plen, &pos, &lcid) != 0 ||
+            pxsh_get_u32(pl, plen, &pos, &inc) != 0) return PX_SSH_ERR_PROTO;
+        ch = pxsh_find_chan(s, lcid);
+        if (ch) {
+            if (ch->send_win + (long)inc > (long)PX_SSH_MAX_WIN) {
+                pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh channel window overflow");
+                return PX_SSH_ERR_FLOW;
+            }
+            ch->send_win += (long)inc;
+        }
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_CHANNEL_DATA) {
+        long pos = 1;
+        unsigned lcid;
+        const unsigned char *data;
+        long dlen;
+        px_ssh_chan_t *ch;
+        if (pxsh_get_u32(pl, plen, &pos, &lcid) != 0 ||
+            pxsh_get_str(pl, plen, &pos, &data, &dlen) != 0) {
+            pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh malformed CHANNEL_DATA");
+            return PX_SSH_ERR_PROTO;
+        }
+        ch = pxsh_find_chan(s, lcid);
+        if (!ch || ch->state == PX_SSH_CH_CLOSED) return 0;
+        if (dlen > ch->recv_win) {
+            pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh peer exceeded channel receive window");
+            return PX_SSH_ERR_FLOW;
+        }
+        ch->recv_win -= dlen;
+        if (dlen > 0) {
+            if (!ch->rx) {
+                ch->rx = (unsigned char *)mm_alloc(PX_SSH_CHAN_BUF);
+                if (!ch->rx) return -ENOMEM;
+                ch->rx_off = 0;
+                ch->rx_len = 0;
+            }
+            if (ch->rx_off > 0) {
+                if (ch->rx_len > 0) mm_move(ch->rx, PX_SSH_CHAN_BUF, ch->rx + ch->rx_off, ch->rx_len);
+                ch->rx_off = 0;
+            }
+            if (ch->rx_len + dlen > PX_SSH_CHAN_BUF) {
+                pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh channel RX overflow");
+                return PX_SSH_ERR_FLOW;
+            }
+            mm_copy(ch->rx + ch->rx_len, PX_SSH_CHAN_BUF - ch->rx_len, data, dlen);
+            ch->rx_len += dlen;
+            s->conn_buf_bytes += dlen;
+            if (s->conn_buf_bytes >= s->max_conn_buf) s->rx_paused = 1;
+        }
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_CHANNEL_EOF) {
+        long pos = 1;
+        unsigned lcid;
+        px_ssh_chan_t *ch;
+        if (pxsh_get_u32(pl, plen, &pos, &lcid) != 0) return PX_SSH_ERR_PROTO;
+        ch = pxsh_find_chan(s, lcid);
+        if (ch) ch->peer_eof = 1;
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_CHANNEL_CLOSE) {
+        long pos = 1;
+        unsigned lcid;
+        px_ssh_chan_t *ch;
+        if (pxsh_get_u32(pl, plen, &pos, &lcid) != 0) return PX_SSH_ERR_PROTO;
+        ch = pxsh_find_chan(s, lcid);
+        if (ch) {
+            ch->peer_eof = 1;
+            ch->peer_closed = 1;
+            if (!ch->local_closed) {
+                unsigned char rep[8];
+                rep[0] = PX_SSH_MSG_CHANNEL_CLOSE;
+                pxsh_put_be32(rep + 1, ch->remote_id);
+                pxsh_send_pkt(s, rep, 5);
+                ch->local_closed = 1;
+            }
+            ch->state = PX_SSH_CH_CLOSED;
+        }
+        return 0;
+    }
+
+    if (mtype == PX_SSH_MSG_CHANNEL_REQUEST) {
+        /* 2:cc mandatory tunnel-only invariant: unconditionally refuse exec/shell/subsystem/pty-req/etc. */
+        long pos = 1;
+        unsigned lcid;
+        const unsigned char *rtype;
+        long rtl;
+        int want_rep = 0;
+        px_ssh_chan_t *ch;
+        s->refused_non_tunnel++;
+        if (pxsh_get_u32(pl, plen, &pos, &lcid) == 0 &&
+            pxsh_get_str(pl, plen, &pos, &rtype, &rtl) == 0 && pos < plen) {
+            want_rep = pl[pos] ? 1 : 0;
+            ch = pxsh_find_chan(s, lcid);
+            if (want_rep && ch) {
+                unsigned char rep[8];
+                rep[0] = PX_SSH_MSG_CHANNEL_FAILURE;
+                pxsh_put_be32(rep + 1, ch->remote_id);
+                pxsh_send_pkt(s, rep, 5);
+            }
+        }
+        return 0;
+    }
+
+    return 0;
+}
+
+/* Feed raw TCP/carrier bytes into the SSHv2 state machine. */
+int px_ssh_feed(px_ssh_t *s, const unsigned char *wire, long len) {
+    long pos = 0;
+    int last_soft = 0;
+
+    if (!s || s->closed) return s ? (s->close_err ? s->close_err : -EPIPE) : -EINVAL;
+    if (len < 0 || (len > 0 && !wire)) return -EINVAL;
+    if (s->rx_len + len > PX_SSH_RX_CAP) return -ENOBUFS;
+    if (len > 0) {
+        mm_copy(s->rx_wire + s->rx_len, PX_SSH_RX_CAP - s->rx_len, wire, len);
+        s->rx_len += len;
+    }
+
+    /* 1. Version banner exchange (RFC 4253 sec.4.2) */
+    if (s->state == PX_SSH_ST_BANNER) {
+        long i, nl = -1;
+        for (i = 0; i < s->rx_len && i < 255; i++) {
+            if (s->rx_wire[i] == '\n') { nl = i; break; }
+        }
+        if (nl < 0) {
+            if (s->rx_len >= 255) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh banner exceeds 255 bytes");
+                return PX_SSH_ERR_PROTO;
+            }
+            return 0;
+        }
+        {
+            long blen = nl;
+            if (blen > 0 && s->rx_wire[blen - 1] == '\r') blen--;
+            if (blen < 8 || !mm_same(s->rx_wire, "SSH-2.0-", 8)) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh peer is not SSH-2.0");
+                return PX_SSH_ERR_PROTO;
+            }
+            mm_copy(s->peer_banner, (long)sizeof s->peer_banner, s->rx_wire, blen);
+            s->peer_banner[blen] = 0;
+            s->peer_banner_len = blen;
+            pos = nl + 1;
+            s->state = PX_SSH_ST_KEXINIT;
+        }
+    }
+
+    /* 2. Binary packet framing loop with lossless per-channel/per-connection RX pause */
+    while (!s->closed) {
+        long avail = s->rx_len - pos;
+        unsigned char dec_buf[PX_SSH_WIRE_MAX_PKT + 32];
+        const unsigned char *payload = 0;
+        long plen = 0, wire_need = 0;
+
+        /* Prevent 32-bit RX sequence rollover / AEAD nonce reuse without rekey */
+        if (s->rx_ciph.alg != PX_SSH_CIPH_NONE && s->rx_ciph.seq >= PX_SSH_SEQ_LIMIT) {
+            pxsh_set_err(s, PX_SSH_ERR_FLOW, "ssh rx sequence limit reached (rekey required)");
+            return PX_SSH_ERR_FLOW;
+        }
+        if (s->rx_ciph.alg == PX_SSH_CIPH_NONE) {
+            unsigned body_len;
+            int pad_len;
+            if (avail < 4) break;
+            body_len = pxsh_be32(s->rx_wire + pos);
+            if (body_len < 6 || body_len > PX_SSH_WIRE_MAX_PKT) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh plaintext packet length out of range");
+                return PX_SSH_ERR_PROTO;
+            }
+            wire_need = 4 + (long)body_len;
+            if (avail < wire_need) break;
+            pad_len = (int)s->rx_wire[pos + 4];
+            if (pad_len < 4 || (long)pad_len >= (long)body_len) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh bad plaintext padding");
+                return PX_SSH_ERR_PROTO;
+            }
+            payload = s->rx_wire + pos + 5;
+            plen = (long)body_len - 1 - (long)pad_len;
+        } else if (s->rx_ciph.alg == PX_SSH_CIPH_CHACHA20) {
+            unsigned char nonce[12], len4[4], poly_blk[64], exp_tag[16];
+            unsigned body_len;
+            int pad_len;
+            cs_poly1305_t pst;
+            if (avail < 4) break;
+            pxsh_seq_nonce(s->rx_ciph.seq, nonce);
+            cs_chacha20_xor(s->rx_ciph.key + 32, nonce, 0, s->rx_wire + pos, len4, 4);
+            body_len = pxsh_be32(len4);
+            if (body_len < 6 || body_len > PX_SSH_WIRE_MAX_PKT) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh chacha20 packet length out of range");
+                return PX_SSH_ERR_PROTO;
+            }
+            wire_need = 4 + (long)body_len + 16;
+            if (avail < wire_need) break;
+            /* Verify Poly1305 MAC BEFORE decrypting */
+            cs_chacha20_block(s->rx_ciph.key, nonce, 0, poly_blk);
+            cs_poly1305_init(&pst, poly_blk);
+            cs_poly1305_update(&pst, s->rx_wire + pos, 4 + (long)body_len);
+            cs_poly1305_final(&pst, exp_tag);
+            cs_ct_wipe(poly_blk, 64);
+            if (!cs_ct_eq(exp_tag, s->rx_wire + pos + 4 + (long)body_len, 16)) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh chacha20-poly1305 MAC failure");
+                return PX_SSH_ERR_PROTO;
+            }
+            cs_chacha20_xor(s->rx_ciph.key, nonce, 1, s->rx_wire + pos + 4, dec_buf, (long)body_len);
+            pad_len = (int)dec_buf[0];
+            if (pad_len < 4 || (long)pad_len >= (long)body_len) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh bad chacha20 padding");
+                return PX_SSH_ERR_PROTO;
+            }
+            payload = dec_buf + 1;
+            plen = (long)body_len - 1 - (long)pad_len;
+        } else {
+            /* aes256-gcm@openssh.com */
+            unsigned body_len;
+            int pad_len;
+            if (avail < 4) break;
+            body_len = pxsh_be32(s->rx_wire + pos);
+            if (body_len < 6 || body_len > PX_SSH_WIRE_MAX_PKT) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh aes-gcm packet length out of range");
+                return PX_SSH_ERR_PROTO;
+            }
+            wire_need = 4 + (long)body_len + 16;
+            if (avail < wire_need) break;
+            if (cs_gcm_open(s->rx_ciph.key, 32, s->rx_ciph.iv, 12,
+                            s->rx_wire + pos, 4,
+                            s->rx_wire + pos + 4, (long)body_len,
+                            dec_buf, s->rx_wire + pos + 4 + (long)body_len) != 0) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh aes256-gcm MAC failure");
+                return PX_SSH_ERR_PROTO;
+            }
+            pad_len = (int)dec_buf[0];
+            if (pad_len < 4 || (long)pad_len >= (long)body_len) {
+                pxsh_set_err(s, PX_SSH_ERR_PROTO, "ssh bad aes-gcm padding");
+                return PX_SSH_ERR_PROTO;
+            }
+            payload = dec_buf + 1;
+            plen = (long)body_len - 1 - (long)pad_len;
+        }
+
+        /* Backpressure check BEFORE advancing seq/IV/pos: if legal CHANNEL_DATA exceeds local RX buf, pause! */
+        if (plen >= 9 && payload[0] == PX_SSH_MSG_CHANNEL_DATA) {
+            unsigned lcid = pxsh_be32(payload + 1);
+            long dlen = (long)pxsh_be32(payload + 5);
+            px_ssh_chan_t *dst = pxsh_find_chan(s, lcid);
+            if (dst && dlen > 0 && dlen <= dst->recv_win &&
+                (s->conn_buf_bytes + dlen > s->max_conn_buf || dst->rx_len + dlen > PX_SSH_CHAN_BUF)) {
+                s->rx_paused = 1;
+                break;
+            }
+        }
+
+        if (s->rx_ciph.alg == PX_SSH_CIPH_AES256GCM) pxsh_inc_gcm_iv(s->rx_ciph.iv);
+        s->rx_ciph.seq++;
+        pos += wire_need;
+        {
+            int rc = pxsh_handle_pkt(s, payload, plen);
+            if (s->closed) return s->close_err;
+            if (rc < 0) last_soft = rc;
+        }
+    }
+
+    if (pos > 0) {
+        if (s->rx_len > pos) mm_move(s->rx_wire, PX_SSH_RX_CAP, s->rx_wire + pos, s->rx_len - pos);
+        s->rx_len -= pos;
+    }
+    return last_soft;
+}
+
+long px_ssh_tx_avail(const px_ssh_t *s) {
+    return s ? s->tx_len : 0;
+}
+
+long px_ssh_take_tx(px_ssh_t *s, unsigned char *out, long cap) {
+    long take;
+    if (!s || !out || cap <= 0) return 0;
+    take = s->tx_len < cap ? s->tx_len : cap;
+    if (take > 0) {
+        mm_copy(out, cap, s->tx_wire + s->tx_off, take);
+        s->tx_off += take;
+        s->tx_len -= take;
+        if (s->tx_len == 0) s->tx_off = 0;
+    }
+    return take;
+}
+
+/* ---- High-Level Tunnel Channel Operations ---- */
+
+long px_ssh_open_direct_tcpip(px_ssh_t *s, const char *dst_host, int dst_port,
+                              const char *orig_host, int orig_port) {
+    px_ssh_chan_t *ch;
+    unsigned char pl[512];
+    long pos = 0;
+    if (!s || s->closed || !s->authed || !dst_host || !dst_host[0] || dst_port < 1 || dst_port > 65535)
+        return -EINVAL;
+    ch = pxsh_alloc_chan(s);
+    if (!ch) return PX_SSH_ERR_OVERCAP;
+    ch->state = PX_SSH_CH_OPENING;
+    ch->accepted = 1;
+    pxsh_copy_cstr(ch->target_host, (long)sizeof ch->target_host,
+                   (const unsigned char *)dst_host, tx_len(dst_host, 255));
+    ch->target_port = dst_port;
+
+    pl[pos++] = PX_SSH_MSG_CHANNEL_OPEN;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "direct-tcpip");
+    pxsh_put_be32(pl + pos, ch->local_id); pos += 4;
+    pxsh_put_be32(pl + pos, (unsigned)ch->recv_win); pos += 4;
+    pxsh_put_be32(pl + pos, 16384U); pos += 4;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, dst_host);
+    pxsh_put_be32(pl + pos, (unsigned)dst_port); pos += 4;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, (orig_host && orig_host[0]) ? orig_host : "127.0.0.1");
+    pxsh_put_be32(pl + pos, (unsigned)(orig_port > 0 ? orig_port : 0)); pos += 4;
+    if (pxsh_send_pkt(s, pl, pos) != 0) {
+        px_ssh_chan_free(s, ch->local_id);
+        return -ENOBUFS;
+    }
+    return (long)ch->local_id;
+}
+
+int px_ssh_request_tcpip_forward(px_ssh_t *s, const char *bind_addr, int bind_port) {
+    unsigned char pl[256];
+    long pos = 0;
+    if (!s || s->closed || !s->authed || bind_port < 0 || bind_port > 65535) return -EINVAL;
+    s->fwd_resp_ready = 0;
+    s->fwd_resp_port = 0;
+    pl[pos++] = PX_SSH_MSG_GLOBAL_REQUEST;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "tcpip-forward");
+    pl[pos++] = 1; /* want_reply = TRUE */
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, (bind_addr && bind_addr[0]) ? bind_addr : "127.0.0.1");
+    pxsh_put_be32(pl + pos, (unsigned)bind_port); pos += 4;
+    return pxsh_send_pkt(s, pl, pos);
+}
+
+int px_ssh_reply_tcpip_forward(px_ssh_t *s, int ok, int bound_port) {
+    unsigned char pl[16];
+    long pos = 0;
+    if (!s || !s->has_fwd_req) return -EINVAL;
+    s->has_fwd_req = 0;
+    if (!s->fwd_req_want_reply) return 0;
+    if (ok) {
+        pl[pos++] = PX_SSH_MSG_REQUEST_SUCCESS;
+        if (s->fwd_req_port == 0 && bound_port > 0) {
+            pxsh_put_be32(pl + pos, (unsigned)bound_port); pos += 4;
+        }
+    } else {
+        pl[pos++] = PX_SSH_MSG_REQUEST_FAILURE;
+    }
+    return pxsh_send_pkt(s, pl, pos);
+}
+
+long px_ssh_open_forwarded_tcpip(px_ssh_t *s, const char *bind_addr, int bind_port,
+                                 const char *orig_addr, int orig_port) {
+    px_ssh_chan_t *ch;
+    unsigned char pl[512];
+    long pos = 0;
+    if (!s || !s->is_server || s->closed || !s->authed) return -EINVAL;
+    ch = pxsh_alloc_chan(s);
+    if (!ch) return PX_SSH_ERR_OVERCAP;
+    ch->state = PX_SSH_CH_OPENING;
+    ch->is_forwarded = 1;
+    ch->accepted = 1;
+    pl[pos++] = PX_SSH_MSG_CHANNEL_OPEN;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, "forwarded-tcpip");
+    pxsh_put_be32(pl + pos, ch->local_id); pos += 4;
+    pxsh_put_be32(pl + pos, (unsigned)ch->recv_win); pos += 4;
+    pxsh_put_be32(pl + pos, 16384U); pos += 4;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, (bind_addr && bind_addr[0]) ? bind_addr : "127.0.0.1");
+    pxsh_put_be32(pl + pos, (unsigned)bind_port); pos += 4;
+    pxsh_put_cstr(pl, (long)sizeof pl, &pos, (orig_addr && orig_addr[0]) ? orig_addr : "127.0.0.1");
+    pxsh_put_be32(pl + pos, (unsigned)(orig_port > 0 ? orig_port : 0)); pos += 4;
+    if (pxsh_send_pkt(s, pl, pos) != 0) {
+        px_ssh_chan_free(s, ch->local_id);
+        return -ENOBUFS;
+    }
+    return (long)ch->local_id;
+}
+
+px_ssh_chan_t *px_ssh_accept_channel(px_ssh_t *s) {
+    int i;
+    if (!s || !s->chans) return 0;
+    for (i = 0; i < s->chans_cap; i++) {
+        if (s->chans[i].state == PX_SSH_CH_OPEN && !s->chans[i].accepted) {
+            s->chans[i].accepted = 1;
+            return &s->chans[i];
+        }
+    }
+    return 0;
+}
+
+px_ssh_chan_t *px_ssh_get_channel(px_ssh_t *s, unsigned local_id) {
+    return pxsh_find_chan(s, local_id);
+}
+
+long px_ssh_chan_write(px_ssh_t *s, unsigned local_id, const unsigned char *data, long len) {
+    px_ssh_chan_t *ch;
+    long sent = 0;
+    if (!s || s->closed || (!data && len > 0) || len < 0) return -EINVAL;
+    ch = pxsh_find_chan(s, local_id);
+    if (!ch || ch->local_eof || ch->local_closed) return -EPIPE;
+    if (ch->state == PX_SSH_CH_OPENING) return -EAGAIN;
+    if (ch->state != PX_SSH_CH_OPEN) return -EPIPE;
+    if (len == 0) return 0;
+
+    while (sent < len && ch->send_win > 0) {
+        long chunk = len - sent;
+        long maxp = (long)ch->peer_max_pkt;
+        long tx_avail;
+        unsigned char pl[16400];
+        if (maxp > 16300) maxp = 16300;
+        if (chunk > maxp) chunk = maxp;
+        if (chunk > ch->send_win) chunk = ch->send_win;
+        pxsh_compact_tx(s);
+        tx_avail = PX_SSH_TX_CAP - s->tx_len;
+        if (tx_avail < 96 + chunk) break;
+        pl[0] = PX_SSH_MSG_CHANNEL_DATA;
+        pxsh_put_be32(pl + 1, ch->remote_id);
+        pxsh_put_be32(pl + 5, (unsigned)chunk);
+        mm_copy(pl + 9, (long)sizeof(pl) - 9, data + sent, chunk);
+        if (pxsh_send_pkt(s, pl, 9 + chunk) != 0) break;
+        ch->send_win -= chunk;
+        sent += chunk;
+    }
+    return sent > 0 ? sent : -EAGAIN;
+}
+
+long px_ssh_chan_read(px_ssh_t *s, unsigned local_id, unsigned char *out, long cap) {
+    px_ssh_chan_t *ch;
+    long take;
+    if (!s || !out || cap <= 0) return -EINVAL;
+    ch = pxsh_find_chan(s, local_id);
+    if (!ch) return -ENOENT;
+    if (ch->rx_len == 0) {
+        if (ch->open_failed) return -ECONNREFUSED;
+        if (ch->peer_eof || ch->peer_closed || ch->state == PX_SSH_CH_CLOSED) return 0;
+        return -EAGAIN;
+    }
+    take = ch->rx_len < cap ? ch->rx_len : cap;
+    mm_copy(out, cap, ch->rx + ch->rx_off, take);
+    ch->rx_off += take;
+    ch->rx_len -= take;
+    if (ch->rx_len == 0) ch->rx_off = 0;
+    s->conn_buf_bytes -= take;
+    if (s->conn_buf_bytes < 0) s->conn_buf_bytes = 0;
+    if (s->conn_buf_bytes < s->max_conn_buf) s->rx_paused = 0;
+    ch->rx_consumed += take;
+    if (ch->rx_len == 0 && (ch->peer_eof || ch->state == PX_SSH_CH_CLOSED) && ch->rx) {
+        mm_free(ch->rx);
+        ch->rx = 0;
+    }
+    if (!ch->peer_eof && !ch->peer_closed && ch->rx_consumed >= PX_SSH_INIT_WIN / 2) {
+        unsigned char wu[16];
+        wu[0] = PX_SSH_MSG_CHANNEL_WIN_ADJ;
+        pxsh_put_be32(wu + 1, ch->remote_id);
+        pxsh_put_be32(wu + 5, (unsigned)ch->rx_consumed);
+        if (pxsh_send_pkt(s, wu, 9) == 0) {
+            ch->recv_win += ch->rx_consumed;
+            ch->rx_consumed = 0;
+        }
+    }
+    return take;
+}
+
+int px_ssh_chan_eof(px_ssh_t *s, unsigned local_id) {
+    px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
+    unsigned char pl[8];
+    if (!ch || ch->local_eof || ch->local_closed || ch->state != PX_SSH_CH_OPEN) return 0;
+    ch->local_eof = 1;
+    pl[0] = PX_SSH_MSG_CHANNEL_EOF;
+    pxsh_put_be32(pl + 1, ch->remote_id);
+    return pxsh_send_pkt(s, pl, 5);
+}
+
+int px_ssh_chan_close(px_ssh_t *s, unsigned local_id) {
+    px_ssh_chan_t *ch = pxsh_find_chan(s, local_id);
+    unsigned char pl[8];
+    if (!ch) return 0;
+    if (!ch->local_closed && !s->closed && ch->state == PX_SSH_CH_OPEN) {
+        ch->local_closed = 1;
+        pl[0] = PX_SSH_MSG_CHANNEL_CLOSE;
+        pxsh_put_be32(pl + 1, ch->remote_id);
+        pxsh_send_pkt(s, pl, 5);
+    }
+    ch->state = PX_SSH_CH_CLOSED;
+    return 0;
+}
+
+/* Helper for negative tests: inject an arbitrary SSHv2 packet directly through the active cipher. */
+int px_ssh_send_raw_msg(px_ssh_t *s, const unsigned char *pl, long plen) {
+    return pxsh_send_pkt(s, pl, plen);
+}

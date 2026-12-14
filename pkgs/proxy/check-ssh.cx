@@ -1,0 +1,444 @@
+/* Unit tests for proxy.ssh:
+ * 1. Static guard: proxy.ssh NEVER imports crypto.bn or crypto.p256.
+ * 2. Host key auto-generation with strict 0600 permissions + reload + encrypted PEM refusal.
+ * 3. Full SSHv2 handshake (curve25519-sha256 + ssh-ed25519 + chacha20-poly1305 & aes256-gcm).
+ * 4. Password auth (constant-time) & Ed25519 publickey auth; bad auth cap (3 failures -> disconnect).
+ * 5. Fail-closed hostkey pin verification (missing/wrong pin refused with peer sha256 hint; explicit secure=false sets flag).
+ * 6. Tunnel-only enforcement (2:cc mandatory): server refuses "session" channel open and "exec"/"shell"/"subsystem" requests.
+ * 7. direct-tcpip 65537B (32768*2+1) bidirectional small-read transfer + tcpip-forward opt-in/refusal.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use crypto.sha256
+#pragma cx use crypto.ed25519sign
+#pragma cx use proxy.ssh
+
+static int has_sub(const char *hay, long hlen, const char *needle) {
+    long nlen = tx_len(needle, 256);
+    long i;
+    if (nlen <= 0 || nlen > hlen) return 0;
+    for (i = 0; i <= hlen - nlen; i++) {
+        if (mm_same(hay + i, needle, nlen)) return 1;
+    }
+    return 0;
+}
+
+static int pump_pair(px_ssh_t *a, px_ssh_t *b) {
+    unsigned char buf[16384];
+    int round;
+    for (round = 0; round < 32; round++) {
+        int prog = 0;
+        long n;
+        while ((n = px_ssh_take_tx(a, buf, (long)sizeof buf)) > 0) {
+            prog = 1;
+            if (px_ssh_feed(b, buf, n) < 0 && b->closed) return -1;
+        }
+        while ((n = px_ssh_take_tx(b, buf, (long)sizeof buf)) > 0) {
+            prog = 1;
+            if (px_ssh_feed(a, buf, n) < 0 && a->closed) return -1;
+        }
+        if (!prog) break;
+    }
+    return 0;
+}
+
+static int run_handshake_and_65537(int use_aes_gcm, int use_pubkey,
+                                   const unsigned char hpriv[32], const unsigned char hpub[32],
+                                   const char *hfp) {
+    px_ssh_cfg_t sc, cc;
+    px_ssh_t srv, cli;
+    unsigned char upk[32], upub[32];
+    long cid, N = 65537, sent = 0, got = 0;
+    unsigned char *src, *dst;
+    unsigned char h1[32], h2[32];
+    px_ssh_chan_t *sch;
+    int i, ok = 0;
+
+    px_ssh_cfg_init(&sc);
+    sc.is_server = 1;
+    sc.prefer_aes_gcm = use_aes_gcm;
+    sc.allow_bind = 1;
+    mm_copy(sc.host_priv, 32, hpriv, 32);
+    mm_copy(sc.host_pub, 32, hpub, 32);
+    sc.has_hostkey = 1;
+    mm_copy(sc.user, 6, "alice", 6);
+    mm_copy(sc.pass, 10, "s3cr3t-pw", 10);
+    sc.has_pass = 1;
+
+    px_ssh_cfg_init(&cc);
+    cc.is_server = 0;
+    cc.prefer_aes_gcm = use_aes_gcm;
+    cc.secure = 1;
+    mm_copy(cc.hostkey_pin, 65, hfp, 65);
+    mm_copy(cc.user, 6, "alice", 6);
+
+    if (use_pubkey) {
+        for (i = 0; i < 32; i++) upk[i] = (unsigned char)(0x40 + i);
+        cs_ed25519_pubkey(upk, upub);
+        mm_copy(sc.auth_pub, 32, upub, 32);
+        sc.has_auth_pub = 1;
+        mm_copy(cc.cli_priv, 32, upk, 32);
+        mm_copy(cc.cli_pub, 32, upub, 32);
+        cc.has_cli_key = 1;
+    } else {
+        mm_copy(cc.pass, 10, "s3cr3t-pw", 10);
+        cc.has_pass = 1;
+    }
+
+    if (px_ssh_init(&srv, &sc) != 0 || px_ssh_init(&cli, &cc) != 0) return 0;
+    pump_pair(&cli, &srv);
+    if (!cli.authed || !srv.authed) { px_ssh_free(&cli); px_ssh_free(&srv); return 0; }
+    if (use_aes_gcm && cli.tx_ciph.alg != PX_SSH_CIPH_AES256GCM) { px_ssh_free(&cli); px_ssh_free(&srv); return 0; }
+    if (!use_aes_gcm && cli.tx_ciph.alg != PX_SSH_CIPH_CHACHA20) { px_ssh_free(&cli); px_ssh_free(&srv); return 0; }
+
+    cid = px_ssh_open_direct_tcpip(&cli, "example.internal", 8080, "127.0.0.1", 50000);
+    pump_pair(&cli, &srv);
+    sch = px_ssh_accept_channel(&srv);
+    if (cid <= 0 || !sch || !mm_same(sch->target_host, "example.internal", 16) || sch->target_port != 8080) {
+        px_ssh_free(&cli); px_ssh_free(&srv); return 0;
+    }
+
+    src = (unsigned char *)mm_alloc(N);
+    dst = (unsigned char *)mm_alloc(N);
+    for (i = 0; i < (int)N; i++) src[i] = (unsigned char)((i * 29 + 11) & 0xff);
+
+    for (i = 0; i < 600 && got < N; i++) {
+        if (sent < N) {
+            long w = px_ssh_chan_write(&cli, (unsigned)cid, src + sent, N - sent);
+            if (w > 0) sent += w;
+        }
+        pump_pair(&cli, &srv);
+        for (;;) {
+            long r = px_ssh_chan_read(&srv, sch->local_id, dst + got, N - got > 512 ? 512 : N - got);
+            if (r > 0) {
+                got += r;
+                if (srv.rx_len > 0 && px_ssh_can_read_wire(&srv)) px_ssh_feed(&srv, 0, 0);
+            } else break;
+        }
+        pump_pair(&cli, &srv);
+    }
+
+    cs_sha256(src, N, h1);
+    cs_sha256(dst, N, h2);
+    ok = (sent == N && got == N && mm_same(h1, h2, 32) && dst[N - 1] == src[N - 1]);
+    mm_free(src); mm_free(dst);
+    px_ssh_free(&cli); px_ssh_free(&srv);
+    return ok;
+}
+
+int main(void) {
+    char hk_path[128], hfp[65], hfp2[65];
+    unsigned char hpriv[32], hpub[32], hpriv2[32], hpub2[32];
+    int gen1 = 0, gen2 = 0;
+
+    tk_begin("ssh.");
+
+    /* 1. Static guard: proxy.ssh MUST NOT import crypto.bn or crypto.p256 */
+    {
+        int fd = sy_open_read("pkgs/proxy/ssh.cx");
+        long sz = fd >= 0 ? sy_reg_size(fd) : -1;
+        char *src = sz > 0 ? (char *)mm_alloc(sz + 1) : 0;
+        int rd_ok = (fd >= 0 && src && sy_read_full(fd, src, sz) == 0);
+        if (fd >= 0) sy_close(fd);
+        tk_ok(rd_ok && !has_sub(src, sz, "use crypto.bn") && !has_sub(src, sz, "use crypto.p256"),
+              "static-guard-no-bn-or-p256");
+        if (src) mm_free(src);
+    }
+
+    /* 2. Host key first-run auto-generation with strict 0600 permissions + reload + encrypted PEM refusal */
+    tx_fmt(hk_path, (unsigned long)sizeof hk_path, "/tmp/px-ssh-hk-%d.pem", (int)sy_pid());
+    sy_unlink(hk_path);
+    {
+        sy_stat_t st;
+        int rc1 = px_ssh_load_or_gen_hostkey(hk_path, hpriv, hpub, hfp, &gen1);
+        int st_ok = (sy_lstat(hk_path, &st) == 0 && (st.mode & 0777) == 0600);
+        int rc2 = px_ssh_load_or_gen_hostkey(hk_path, hpriv2, hpub2, hfp2, &gen2);
+        unsigned char dummy[32];
+        static const char enc_pem[] = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        tk_ok(rc1 == 0 && gen1 == 1 && st_ok && rc2 == 0 && gen2 == 0 &&
+              mm_same(hpriv, hpriv2, 32) && mm_same(hfp, hfp2, 64),
+              "hostkey-autogen-0600-and-reload");
+        tk_ok(px_ssh_parse_ed25519_pem(enc_pem, (long)sizeof(enc_pem) - 1, dummy) == PX_SSH_ERR_KEY,
+              "reject-encrypted-hostkey-pem");
+        sy_unlink(hk_path);
+    }
+
+    /* 3. Full handshakes + 65537B transfers (ChaCha20+password, AES256-GCM+Ed25519 publickey) */
+    tk_ok(run_handshake_and_65537(0, 0, hpriv, hpub, hfp), "chacha20-password-direct-tcpip-65537");
+    tk_ok(run_handshake_and_65537(1, 1, hpriv, hpub, hfp), "aes256gcm-ed25519-pubkey-direct-tcpip-65537");
+
+    /* 4. Fail-closed hostkey pin negative controls + explicit secure=false flag */
+    {
+        px_ssh_cfg_t sc, cc;
+        px_ssh_t srv, cli;
+        px_ssh_cfg_init(&sc);
+        sc.is_server = 1; mm_copy(sc.host_priv, 32, hpriv, 32); mm_copy(sc.host_pub, 32, hpub, 32);
+        sc.has_hostkey = 1; mm_copy(sc.user, 2, "u", 2); mm_copy(sc.pass, 2, "p", 2); sc.has_pass = 1;
+
+        /* Missing hostkey pin fails closed and prints peer sha256 hint */
+        px_ssh_cfg_init(&cc);
+        cc.is_server = 0; cc.secure = 1;
+        mm_copy(cc.user, 2, "u", 2); mm_copy(cc.pass, 2, "p", 2); cc.has_pass = 1;
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        pump_pair(&cli, &srv);
+        tk_ok(cli.closed && cli.close_err == PX_SSH_ERR_HOSTKEY &&
+              has_sub(cli.err_msg, tx_len(cli.err_msg, 255), hfp),
+              "fail-closed-missing-hostkey-prints-pin-hint");
+        px_ssh_free(&cli); px_ssh_free(&srv);
+
+        /* Wrong hostkey pin rejected */
+        mm_fill(cc.hostkey_pin, 64, '0', 64); cc.hostkey_pin[64] = 0;
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        pump_pair(&cli, &srv);
+        tk_ok(cli.closed && cli.close_err == PX_SSH_ERR_HOSTKEY &&
+              has_sub(cli.err_msg, tx_len(cli.err_msg, 255), hfp),
+              "fail-closed-wrong-hostkey-refused");
+        px_ssh_free(&cli); px_ssh_free(&srv);
+
+        /* Explicit secure=false succeeds and sets skipped_hostkey_verify for WARN logging */
+        cc.secure = 0; cc.hostkey_pin[0] = 0;
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        pump_pair(&cli, &srv);
+        tk_ok(cli.authed && cli.skipped_hostkey_verify == 1, "explicit-secure-false-sets-warn-flag");
+        px_ssh_free(&cli); px_ssh_free(&srv);
+    }
+
+    /* 5. Tunnel-only enforcement (2:cc mandatory): refuse session, exec, shell, subsystem */
+    {
+        px_ssh_cfg_t sc, cc;
+        px_ssh_t srv, cli;
+        unsigned char req[128];
+        long pos, cid;
+        px_ssh_chan_t *sch;
+
+        px_ssh_cfg_init(&sc);
+        sc.is_server = 1; mm_copy(sc.host_priv, 32, hpriv, 32); mm_copy(sc.host_pub, 32, hpub, 32);
+        sc.has_hostkey = 1; mm_copy(sc.user, 2, "u", 2); mm_copy(sc.pass, 2, "p", 2); sc.has_pass = 1;
+        sc.allow_bind = 0; /* default: tcpip-forward refused */
+
+        px_ssh_cfg_init(&cc);
+        cc.is_server = 0; cc.secure = 1; mm_copy(cc.hostkey_pin, 65, hfp, 65);
+        mm_copy(cc.user, 2, "u", 2); mm_copy(cc.pass, 2, "p", 2); cc.has_pass = 1;
+
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        pump_pair(&cli, &srv);
+
+        /* Attempt CHANNEL_OPEN("session") -> must be refused */
+        pos = 0;
+        req[pos++] = PX_SSH_MSG_CHANNEL_OPEN;
+        req[pos++] = 0; req[pos++] = 0; req[pos++] = 0; req[pos++] = 7;
+        mm_copy(req + pos, 7, "session", 7); pos += 7;
+        req[pos++] = 0; req[pos++] = 0; req[pos++] = 0; req[pos++] = 99;
+        req[pos++] = 0; req[pos++] = 1; req[pos++] = 0; req[pos++] = 0;
+        req[pos++] = 0; req[pos++] = 0; req[pos++] = 0x40; req[pos++] = 0;
+        px_ssh_send_raw_msg(&cli, req, pos);
+        pump_pair(&cli, &srv);
+        tk_ok(srv.refused_non_tunnel == 1 && px_ssh_accept_channel(&srv) == 0,
+              "tunnel-only-refuses-session-channel");
+
+        /* Open a legal direct-tcpip channel, then attempt exec / shell / subsystem requests on it */
+        cid = px_ssh_open_direct_tcpip(&cli, "127.0.0.1", 80, "127.0.0.1", 12345);
+        pump_pair(&cli, &srv);
+        sch = px_ssh_accept_channel(&srv);
+        {
+            const char *bad_reqs[3];
+            int k;
+            bad_reqs[0] = "exec";
+            bad_reqs[1] = "shell";
+            bad_reqs[2] = "subsystem";
+            for (k = 0; k < 3; k++) {
+                long rl = tx_len(bad_reqs[k], 32);
+                pos = 0;
+                req[pos++] = PX_SSH_MSG_CHANNEL_REQUEST;
+                req[pos++] = 0; req[pos++] = 0; req[pos++] = 0; req[pos++] = (unsigned char)sch->local_id;
+                req[pos++] = 0; req[pos++] = 0; req[pos++] = 0; req[pos++] = (unsigned char)rl;
+                mm_copy(req + pos, rl, bad_reqs[k], rl); pos += rl;
+                req[pos++] = 1; /* want_reply */
+                px_ssh_send_raw_msg(&cli, req, pos);
+            }
+            pump_pair(&cli, &srv);
+            tk_ok(cid > 0 && sch != 0 && srv.refused_non_tunnel == 4,
+                  "tunnel-only-refuses-exec-shell-subsystem");
+        }
+
+        /* Default allow_bind=0 refuses tcpip-forward */
+        px_ssh_request_tcpip_forward(&cli, "127.0.0.1", 0);
+        pump_pair(&cli, &srv);
+        tk_ok(cli.fwd_resp_ready == -1 && srv.has_fwd_req == 0, "tcpip-forward-refused-by-default");
+        px_ssh_free(&cli); px_ssh_free(&srv);
+    }
+
+    /* 6. Per-connection auth failure cap (3 bad passwords -> server disconnects) */
+    {
+        px_ssh_cfg_t sc, cc;
+        px_ssh_t srv, cli;
+        unsigned char bad_auth[64];
+        long pos;
+        int tries;
+        px_ssh_cfg_init(&sc);
+        sc.is_server = 1; mm_copy(sc.host_priv, 32, hpriv, 32); mm_copy(sc.host_pub, 32, hpub, 32);
+        sc.has_hostkey = 1; mm_copy(sc.user, 2, "u", 2); mm_copy(sc.pass, 5, "good", 5); sc.has_pass = 1;
+        px_ssh_cfg_init(&cc);
+        cc.is_server = 0; cc.secure = 1; mm_copy(cc.hostkey_pin, 65, hfp, 65);
+        mm_copy(cc.user, 2, "u", 2); mm_copy(cc.pass, 4, "bad", 4); cc.has_pass = 1;
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        pump_pair(&cli, &srv); /* attempt 1 fails */
+        /* Send 2 more raw bad password attempts to verify server disconnects at 3 */
+        pos = 0;
+        bad_auth[pos++] = PX_SSH_MSG_USERAUTH_REQUEST;
+        bad_auth[pos++] = 0; bad_auth[pos++] = 0; bad_auth[pos++] = 0; bad_auth[pos++] = 1; bad_auth[pos++] = 'u';
+        bad_auth[pos++] = 0; bad_auth[pos++] = 0; bad_auth[pos++] = 0; bad_auth[pos++] = 14;
+        mm_copy(bad_auth + pos, 14, "ssh-connection", 14); pos += 14;
+        bad_auth[pos++] = 0; bad_auth[pos++] = 0; bad_auth[pos++] = 0; bad_auth[pos++] = 8;
+        mm_copy(bad_auth + pos, 8, "password", 8); pos += 8;
+        bad_auth[pos++] = 0;
+        bad_auth[pos++] = 0; bad_auth[pos++] = 0; bad_auth[pos++] = 3;
+        bad_auth[pos++] = 'n'; bad_auth[pos++] = 'o'; bad_auth[pos++] = 'p';
+        cli.closed = 0; cli.state = PX_SSH_ST_USERAUTH;
+        for (tries = 0; tries < 2 && !srv.closed; tries++) {
+            px_ssh_send_raw_msg(&cli, bad_auth, pos);
+            pump_pair(&cli, &srv);
+        }
+        tk_ok(srv.closed && srv.close_err == PX_SSH_ERR_AUTH && srv.auth_fails == 3,
+              "auth-failure-cap-disconnects-at-3");
+        px_ssh_free(&cli); px_ssh_free(&srv);
+    }
+
+    /* 6b. Terrapin (CVE-2023-48795) strict kex: IGNORE during KEX disconnects, non-strict KEXINIT rejected, seq resets at NEWKEYS (2:cc) */
+    {
+        px_ssh_cfg_t sc, cc;
+        px_ssh_t srv, cli;
+        unsigned char buf[4096];
+        long n;
+        px_ssh_cfg_init(&sc);
+        sc.is_server = 1; mm_copy(sc.host_priv, 32, hpriv, 32); mm_copy(sc.host_pub, 32, hpub, 32);
+        sc.has_hostkey = 1; mm_copy(sc.user, 2, "u", 2); mm_copy(sc.pass, 5, "good", 5); sc.has_pass = 1;
+        px_ssh_cfg_init(&cc);
+        cc.is_server = 0; cc.secure = 1; mm_copy(cc.hostkey_pin, 65, hfp, 65);
+        mm_copy(cc.user, 2, "u", 2); mm_copy(cc.pass, 5, "good", 5); cc.has_pass = 1;
+
+        /* 6b-1: Inject SSH_MSG_IGNORE right after client KEXINIT (before NEWKEYS) -> server MUST disconnect */
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        {
+            unsigned char ign[8];
+            ign[0] = PX_SSH_MSG_IGNORE;
+            ign[1] = 0; ign[2] = 0; ign[3] = 0; ign[4] = 2; ign[5] = 'x'; ign[6] = 'y';
+            px_ssh_send_raw_msg(&cli, ign, 7);
+        }
+        n = px_ssh_take_tx(&cli, buf, (long)sizeof buf);
+        px_ssh_feed(&srv, buf, n);
+        tk_ok(srv.closed && srv.close_err == PX_SSH_ERR_PROTO,
+              "terrapin-strict-kex-ignore-during-kex-disconnects");
+        px_ssh_free(&cli); px_ssh_free(&srv);
+
+        /* 6b-2: Peer KEXINIT without kex-strict-c-v00@openssh.com -> server MUST reject */
+        px_ssh_init(&srv, &sc);
+        {
+            unsigned char wire[512], pl[256];
+            long p = 0, w = 0, body, pad;
+            const char *ban = "SSH-2.0-legacy_peer\r\n";
+            mm_copy(wire, 21, ban, 21); w = 21;
+            pl[p++] = PX_SSH_MSG_KEXINIT;
+            mm_fill(pl + p, 16, 0x33, 16); p += 16;
+            /* kex_algorithms without kex-strict */
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=17; mm_copy(pl+p, 17, "curve25519-sha256", 17); p+=17;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=11; mm_copy(pl+p, 11, "ssh-ed25519", 11); p+=11;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=29; mm_copy(pl+p, 29, "chacha20-poly1305@openssh.com", 29); p+=29;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=29; mm_copy(pl+p, 29, "chacha20-poly1305@openssh.com", 29); p+=29;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=13; mm_copy(pl+p, 13, "hmac-sha2-256", 13); p+=13;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=13; mm_copy(pl+p, 13, "hmac-sha2-256", 13); p+=13;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=4;  mm_copy(pl+p, 4,  "none", 4); p+=4;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=4;  mm_copy(pl+p, 4,  "none", 4); p+=4;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=0;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=0;
+            pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=0; pl[p++]=0;
+            pad = 8 - ((5 + p) % 8); if (pad < 4) pad += 8;
+            body = 1 + p + pad;
+            wire[w++] = (unsigned char)((body >> 24) & 0xff);
+            wire[w++] = (unsigned char)((body >> 16) & 0xff);
+            wire[w++] = (unsigned char)((body >> 8) & 0xff);
+            wire[w++] = (unsigned char)(body & 0xff);
+            wire[w++] = (unsigned char)pad;
+            mm_copy(wire + w, p, pl, p); w += p;
+            mm_fill(wire + w, pad, 0, pad); w += pad;
+            px_ssh_feed(&srv, wire, w);
+        }
+        tk_ok(srv.closed && srv.close_err == PX_SSH_ERR_ALG,
+              "terrapin-reject-peer-without-strict-kex");
+        px_ssh_free(&srv);
+
+        /* 6b-3: Sequence reset on NEWKEYS + seq rollover limit (2^31) + clean rekey KEXINIT disconnect (2:cc) */
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        pump_pair(&cli, &srv);
+        tk_ok(cli.strict_kex == 1 && srv.strict_kex == 1 &&
+              cli.tx_ciph.seq == 2U && srv.rx_ciph.seq == 2U &&
+              srv.tx_ciph.seq == 2U && cli.rx_ciph.seq == 2U,
+              "strict-kex-resets-tx-rx-seq-at-newkeys");
+
+        /* TX seq rollover guard at 2^31 - 1 -> 1 packet ok, next packet closes cleanly with PX_SSH_ERR_FLOW */
+        cli.tx_ciph.seq = 0x7FFFFFFFU;
+        srv.rx_ciph.seq = 0x7FFFFFFFU;
+        {
+            unsigned char ign[8];
+            int rc1, rc2;
+            ign[0] = PX_SSH_MSG_IGNORE; ign[1]=0; ign[2]=0; ign[3]=0; ign[4]=0;
+            rc1 = px_ssh_send_raw_msg(&cli, ign, 5);
+            rc2 = px_ssh_send_raw_msg(&cli, ign, 5);
+            tk_ok(rc1 == 0 && rc2 == PX_SSH_ERR_FLOW && cli.closed && cli.close_err == PX_SSH_ERR_FLOW,
+                  "seq-rollover-tx-disconnects-at-2-pow-31");
+        }
+        px_ssh_free(&cli); px_ssh_free(&srv);
+
+        /* RX seq rollover guard at 2^31 */
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        pump_pair(&cli, &srv);
+        {
+            unsigned char ign[8];
+            ign[0] = PX_SSH_MSG_IGNORE; ign[1]=0; ign[2]=0; ign[3]=0; ign[4]=0;
+            px_ssh_send_raw_msg(&cli, ign, 5);
+            srv.rx_ciph.seq = 0x80000000U;
+            n = px_ssh_take_tx(&cli, buf, (long)sizeof buf);
+            px_ssh_feed(&srv, buf, n);
+            tk_ok(srv.closed && srv.close_err == PX_SSH_ERR_FLOW,
+                  "seq-rollover-rx-disconnects-at-2-pow-31");
+        }
+        px_ssh_free(&cli); px_ssh_free(&srv);
+
+        /* Peer-initiated rekey KEXINIT after READY -> clean disconnect (not undefined state) */
+        px_ssh_init(&srv, &sc); px_ssh_init(&cli, &cc);
+        pump_pair(&cli, &srv);
+        {
+            unsigned char rk[32];
+            mm_fill(rk, 32, 0, 32);
+            rk[0] = PX_SSH_MSG_KEXINIT;
+            px_ssh_send_raw_msg(&cli, rk, 32);
+            pump_pair(&cli, &srv);
+            tk_ok(srv.closed && srv.close_err == PX_SSH_ERR_PROTO,
+                  "rekey-kexinit-disconnects-cleanly");
+        }
+        px_ssh_free(&cli); px_ssh_free(&srv);
+    }
+
+    /* 7. OpenSSH authorized_key parser (both 64-hex and "ssh-ed25519 <b64>") */
+    {
+        unsigned char parsed[32];
+        char hex64[65];
+        static const char hx[16] = {'0','1','2','3','4','5','6','7','8','9','a','b','c','d','e','f'};
+        int i;
+        for (i = 0; i < 32; i++) {
+            hex64[i * 2] = hx[(hpub[i] >> 4) & 0xf];
+            hex64[i * 2 + 1] = hx[hpub[i] & 0xf];
+        }
+        hex64[64] = 0;
+        tk_ok(px_ssh_parse_ed25519_pubkey(hex64, parsed) == 0 && mm_same(parsed, hpub, 32) &&
+              px_ssh_parse_ed25519_pubkey("ssh-rsa AAAA", parsed) < 0,
+              "parse-ed25519-authorized-key-and-reject-rsa");
+    }
+
+    return tk_end("SSH", 0);
+}

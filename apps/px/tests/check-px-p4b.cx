@@ -1,0 +1,864 @@
+/* Offline loopback E2E and negative test suite for px P4b:
+ * - KCP UDP transport (plain, aes-256-gcm, chacha20-poly1305) with 65537B SHA-256 drain
+ * - KCP UDP anti-amplification negative control (100 unauthed/tampered packets -> 0 reply bytes)
+ * - SSHv2 tunnel-only server/client (direct-tcpip, tcpip-forward opt-in bind=true,
+ *   chacha20-poly1305@openssh.com & aes256-gcm@openssh.com, password & Ed25519 pubkey auth)
+ * - Auto-generated 0600 Ed25519 host key + fail-closed hostkey pin + wrong pin + secure=false WARN
+ * - Tunnel-only negative controls: session / exec / shell / subsystem strictly refused
+ * - Auth failure rate limit (disconnect at 3 wrong passwords) + encrypted host PEM refused
+ * - Multi-hop socks5+kcp -> sshd chain
+ * Zero external tools, 127.0.0.1 loopback only, 25s watchdog, zero orphan processes. */
+
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use crypto.ed25519sign
+#pragma cx use crypto.b64
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sig
+#pragma cx use sys.time
+#pragma cx use log.log
+#pragma cx use proxy.evloop
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.socks5
+#pragma cx use proxy.kcp
+#pragma cx use proxy.ssh
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static px_srv_t *g_child_srv;
+static void child_stop_sig(int sig) { (void)sig; if (g_child_srv) px_srv_stop(g_child_srv); }
+
+static char g_log_cap[16384];
+static long g_log_len;
+static void cap_log_sink(const char *data, long len, void *ctx) {
+    (void)ctx;
+    if (!data || len <= 0) return;
+    long sp = (long)sizeof(g_log_cap) - 1 - g_log_len;
+    if (sp > 0) {
+        long cp = len < sp ? len : sp;
+        mm_copy(g_log_cap + g_log_len, sp, data, cp);
+        g_log_len += cp;
+        g_log_cap[g_log_len] = 0;
+    }
+}
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact(int fd, void *buf, long n, long timeout_ms) {
+    long got = 0;
+    long end = sy_now_ms() + timeout_ms;
+    while (got < n) {
+        long rem = end - sy_now_ms();
+        long r;
+        if (rem <= 0) return -1;
+        r = sy_tcp_recv_until(fd, (unsigned char *)buf + got, n - got, sy_deadline_in(rem));
+        if (r <= 0) return -1;
+        got += r;
+    }
+    return 0;
+}
+
+static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long pos = 0;
+    long end = sy_now_ms() + timeout_ms;
+    while (pos < cap - 1 && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        int r;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        r = sy_poll(&p, 1, 200);
+        if (r > 0 && (p.revents & SY_POLLIN)) {
+            char c = 0;
+            long n = sy_read(fd, &c, 1);
+            if (n <= 0) break;
+            if (c == '\n') { buf[pos] = 0; return pos; }
+            buf[pos++] = c;
+        } else if (r > 0 && (p.revents & (SY_POLLHUP | SY_POLLERR))) {
+            break;
+        }
+    }
+    buf[pos] = 0;
+    return pos;
+}
+
+static int parse_ports_line(const char *line, int *ports, int max_n) {
+    int n = 0;
+    const char *p = line;
+    while (*p && n < max_n) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p < '0' || *p > '9') break;
+        int v = 0;
+        while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+        ports[n++] = v;
+    }
+    return n;
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) {
+        sy_signal(pid, SIGTERM);
+        sy_wait(pid, 0);
+    }
+}
+
+/* ---- Child 1: TCP echo backend (single-process poll loop) ---- */
+static int echo_backend_child(void *arg) {
+    (void)arg;
+    sy_addr_t ba;
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    int lfd = sy_tcp_listen_at(&ba, 32, SY_LISTEN_REUSEADDR);
+    if (lfd < 0) return 1;
+    px_set_nonblock(lfd);
+    {
+        char line[64];
+        long ln = tx_fmt(line, (unsigned long)sizeof line, "%d\n", sy_tcp_port(lfd));
+        sy_write_all(1, line, ln);
+    }
+    int cfds[16];
+    int nc = 0, i;
+    long end = sy_now_ms() + 22000;
+    unsigned char *buf = (unsigned char *)mm_alloc(32768);
+    if (!buf) { sy_close(lfd); return 1; }
+    while (sy_now_ms() < end) {
+        sy_pollfd_t pf[17];
+        int np = 1;
+        pf[0].fd = lfd; pf[0].events = SY_POLLIN; pf[0].revents = 0;
+        for (i = 0; i < nc; i++) { pf[np].fd = cfds[i]; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++; }
+        int pr = sy_poll(pf, np, 50);
+        if (pr <= 0) continue;
+        if (pf[0].revents & SY_POLLIN) {
+            sy_addr_t peer;
+            int cfd = px_tcp_accept_nb(lfd, &peer);
+            if (cfd >= 0) {
+                if (nc < 16) { px_set_nonblock(cfd); cfds[nc++] = cfd; }
+                else sy_close(cfd);
+            }
+        }
+        for (i = nc - 1; i >= 0; i--) {
+            if (pf[i + 1].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                long r = sy_recv(cfds[i], buf, 32768);
+                if (r > 0) {
+                    if (sy_tcp_send_until(cfds[i], buf, r, sy_deadline_in(4000)) != r) {
+                        sy_close(cfds[i]); cfds[i] = cfds[--nc];
+                    }
+                } else if (r == 0 || (r != -EAGAIN && r != -EWOULDBLOCK)) {
+                    sy_close(cfds[i]); cfds[i] = cfds[--nc];
+                }
+            }
+        }
+    }
+    for (i = 0; i < nc; i++) sy_close(cfds[i]);
+    sy_close(lfd);
+    mm_free(buf);
+    return 0;
+}
+
+typedef struct {
+    const char *toml;
+    long toml_len;
+    const char *log_file;
+} px_child_args_t;
+
+static int px_srv_child(void *arg) {
+    px_child_args_t *a = (px_child_args_t *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int i, rc;
+    char line[256];
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    rc = px_cfg_load_toml(a->toml, a->toml_len, cfg);
+    if (rc != 0) {
+        long ln = tx_fmt(line, (unsigned long)sizeof line, "ERR TOML %d\n", rc);
+        sy_write_all(1, line, ln);
+        px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+        return 2;
+    }
+    g_log_len = 0; g_log_cap[0] = 0;
+    log_init_sink(lg, LOG_INFO, LOG_FMT_TEXT, cap_log_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) { px_cfg_free(cfg); mm_free(cfg); mm_free(lg); return 3; }
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop_sig);
+    rc = px_srv_start(srv);
+    if (rc != 0) {
+        long ln = tx_fmt(line, (unsigned long)sizeof line, "ERR START %d\n", rc);
+        sy_write_all(1, line, ln);
+        px_srv_free(srv); px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+        return 4;
+    }
+    {
+        long pos = 0;
+        for (i = 0; i < cfg->nservices; i++) {
+            pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - (unsigned long)pos),
+                          i == 0 ? "%d" : " %d", px_srv_bound_port(srv, i));
+        }
+        line[pos++] = '\n';
+        sy_write_all(1, line, pos);
+    }
+    {
+        long end = sy_now_ms() + 22000;
+        while (srv->running && sy_now_ms() < end) {
+            if (px_srv_step(srv, 50) < 0) break;
+        }
+    }
+    px_srv_free(srv);
+    if (a->log_file && a->log_file[0] && g_log_len > 0) {
+        sy_write_file(a->log_file, g_log_cap, g_log_len, 0600);
+    }
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return 0;
+}
+
+static int socks5_connect(int proxy_port, int echo_port) {
+    unsigned char greet[3] = { 5, 1, 0 }, gresp[2];
+    unsigned char req[10] = { 5, 1, 0, 1, 127, 0, 0, 1,
+                              (unsigned char)((echo_port >> 8) & 0xff),
+                              (unsigned char)(echo_port & 0xff) };
+    unsigned char rresp[10];
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    if (fd < 0) return -1;
+    if (send_all(fd, greet, 3, 2000) != 0 || recv_exact(fd, gresp, 2, 2000) != 0 ||
+        gresp[0] != 5 || gresp[1] != 0) { sy_close(fd); return -2; }
+    if (send_all(fd, req, 10, 2000) != 0 || recv_exact(fd, rresp, 10, 4000) != 0 ||
+        rresp[0] != 5 || rresp[1] != 0) { sy_close(fd); return -3; }
+    return fd;
+}
+
+static int socks5_roundtrip(int proxy_port, int echo_port, const char *msg) {
+    long ml = tx_len(msg, 256);
+    char rbuf[256];
+    int fd = socks5_connect(proxy_port, echo_port);
+    if (fd < 0) return fd;
+    if (send_all(fd, msg, ml, 3000) != 0 || recv_exact(fd, rbuf, ml, 4000) != 0) {
+        sy_close(fd); return -4;
+    }
+    sy_close(fd);
+    return mm_same(rbuf, msg, ml) ? 0 : -5;
+}
+
+/* 65537-byte deterministic SHA-256 backpressure verification */
+static int socks5_65537_sha256(int proxy_port, int echo_port) {
+    const long N = 65537;
+    unsigned char *src = (unsigned char *)mm_alloc(N);
+    unsigned char *dst = (unsigned char *)mm_alloc(N);
+    unsigned char h1[32], h2[32];
+    int fd, ok = 0;
+    long sent = 0, got = 0, i, end;
+    if (!src || !dst) { if (src) mm_free(src); if (dst) mm_free(dst); return 0; }
+    for (i = 0; i < N; i++) src[i] = (unsigned char)((i * 73 + 19) & 0xff);
+    cs_sha256(src, N, h1);
+    fd = socks5_connect(proxy_port, echo_port);
+    if (fd < 0) { mm_free(src); mm_free(dst); return 0; }
+    px_set_nonblock(fd);
+    end = sy_now_ms() + 8000;
+    while (got < N && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd;
+        p.events = SY_POLLIN | (sent < N ? SY_POLLOUT : 0);
+        p.revents = 0;
+        if (sy_poll(&p, 1, 50) < 0) break;
+        if ((p.revents & SY_POLLOUT) && sent < N) {
+            long chunk = N - sent;
+            if (chunk > 8192) chunk = 8192;
+            long w = sy_send(fd, src + sent, chunk);
+            if (w > 0) sent += w;
+            else if (w < 0 && w != -EAGAIN && w != -EWOULDBLOCK) break;
+        }
+        if (p.revents & (SY_POLLIN | SY_POLLHUP)) {
+            long r = sy_recv(fd, dst + got, N - got);
+            if (r > 0) got += r;
+            else if (r == 0 || (r < 0 && r != -EAGAIN && r != -EWOULDBLOCK)) break;
+        }
+    }
+    sy_close(fd);
+    if (got == N) {
+        cs_sha256(dst, N, h2);
+        ok = mm_same(h1, h2, 32);
+    }
+    mm_free(src); mm_free(dst);
+    return ok;
+}
+
+/* Raw SSH client helper over loopback TCP for negative controls & tcpip-forward E2E */
+static int raw_ssh_step_io(int fd, px_ssh_t *cli, long timeout_ms) {
+    unsigned char buf[16384];
+    long end = sy_now_ms() + timeout_ms;
+    px_set_nonblock(fd);
+    while (sy_now_ms() < end) {
+        long tn = px_ssh_take_tx(cli, buf, (long)sizeof buf);
+        if (tn > 0) {
+            if (send_all(fd, buf, tn, 2000) != 0) return -EPIPE;
+            continue;
+        }
+        sy_pollfd_t p;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        int pr = sy_poll(&p, 1, 20);
+        if (pr > 0 && (p.revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR))) {
+            long r = sy_recv(fd, buf, (long)sizeof buf);
+            if (r <= 0) return r == 0 ? 0 : (int)r;
+            if (px_ssh_feed(cli, buf, r) < 0) return -EPROTO;
+            return 1;
+        }
+        if (pr == 0) return 2; /* idle tick */
+    }
+    return -ETIMEDOUT;
+}
+
+static int raw_ssh_connect_auth(int port, const char *user, const char *pass,
+                                const char *hostkey_fp, px_ssh_t *cli) {
+    px_ssh_cfg_t cfg;
+    px_ssh_cfg_init(&cfg);
+    cfg.is_server = 0;
+    mm_copy(cfg.user, (long)sizeof cfg.user, user, tx_len(user, 60));
+    if (pass) {
+        mm_copy(cfg.pass, (long)sizeof cfg.pass, pass, tx_len(pass, 60));
+        cfg.has_pass = 1;
+    }
+    if (hostkey_fp && hostkey_fp[0]) {
+        mm_copy(cfg.hostkey_pin, (long)sizeof cfg.hostkey_pin, hostkey_fp, 64);
+        cfg.hostkey_pin[64] = 0;
+        cfg.secure = 1;
+    } else {
+        cfg.secure = 0;
+    }
+    if (px_ssh_init(cli, &cfg) != 0) return -1;
+    int fd = px_tcp_dial_nb("127.0.0.1", port, 3000, 1, 0);
+    if (fd < 0) { px_ssh_free(cli); return -1; }
+    long end = sy_now_ms() + 4000;
+    while (!cli->authed && !cli->closed && sy_now_ms() < end) {
+        int r = raw_ssh_step_io(fd, cli, 200);
+        if (r <= 0) break;
+    }
+    if (!cli->authed) { sy_close(fd); return -1; }
+    return fd;
+}
+
+int main(void) {
+    int e_fds[2] = { -1, -1 }, s_fds[2] = { -1, -1 }, c_fds[2] = { -1, -1 };
+    int e_pid = -1, s_pid = -1, c_pid = -1;
+    int echo_port = 0, s_ports[8], c_ports[8];
+    char line[512];
+    char hostkey_path[128], clikey_path[128], enc_pem_path[128];
+    char srv_log[128], cli_log[128];
+    char host_fp[65];
+    char auth_pub_line[160];
+    int pid = sy_pid();
+
+    tk_begin("PX_P4B");
+    sy_sig_ignore(SIGPIPE);
+
+    tx_fmt(hostkey_path, (unsigned long)sizeof hostkey_path, "/tmp/px-p4b-host-%d.pem", pid);
+    tx_fmt(clikey_path, (unsigned long)sizeof clikey_path, "/tmp/px-p4b-cli-%d.pem", pid);
+    tx_fmt(enc_pem_path, (unsigned long)sizeof enc_pem_path, "/tmp/px-p4b-enc-%d.pem", pid);
+    tx_fmt(srv_log, (unsigned long)sizeof srv_log, "/tmp/px-p4b-srv-%d.log", pid);
+    tx_fmt(cli_log, (unsigned long)sizeof cli_log, "/tmp/px-p4b-cli-%d.log", pid);
+    sy_unlink(hostkey_path); sy_unlink(clikey_path); sy_unlink(enc_pem_path);
+    sy_unlink(srv_log); sy_unlink(cli_log);
+
+    /* 0. Generate deterministic client Ed25519 key PEM + OpenSSH authorized pubkey line */
+    {
+        unsigned char cpriv[32], cpub[32], der[128], blob[64];
+        char pem[512], b64[128];
+        long dlen = 0, plen = 0, blen, b64n;
+        int i;
+        for (i = 0; i < 32; i++) cpriv[i] = (unsigned char)(0x61 + i);
+        cs_ed25519_pubkey(cpriv, cpub);
+        tk_ok(px_pkcs8_encode(PX_KEY_ED25519, cpriv, der, (long)sizeof der, &dlen) == 0 &&
+              px_pem_encode("PRIVATE KEY", der, dlen, pem, (long)sizeof pem, &plen) == 0 &&
+              plen > 0 && sy_write_file(clikey_path, pem, plen, 0600) == 0, "gen-client-ed25519-pem");
+        blen = px_ssh_build_ed25519_pubblob(cpub, blob, (long)sizeof blob);
+        b64n = cs_b64_encode(blob, blen, b64, (long)sizeof b64);
+        b64[b64n] = 0;
+        tx_fmt(auth_pub_line, (unsigned long)sizeof auth_pub_line, "ssh-ed25519 %s", b64);
+    }
+
+    /* 1. Start echo backend */
+    e_pid = sy_fork_session(echo_backend_child, 0, e_fds);
+    tk_ok(e_pid > 0 && read_line_fd(e_fds[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, &echo_port, 1) == 1 && echo_port > 0, "start-echo-backend");
+
+    /* 2. Start P4b upstream server with 6 services:
+     *    s0: socks5+kcp (plain)
+     *    s1: socks5+kcp (aes-256-gcm + psk)
+     *    s2: socks5+kcp (chacha20-poly1305 + psk)
+     *    s3: sshd (password auth + auto-generated 0600 hostkey_path, bind=false)
+     *    s4: sshd (ed25519 pubkey auth + aes256-gcm + bind=true)
+     *    s5: sshd+kcp (chacha20-poly1305 KCP outer -> SSHv2 inner) */
+    char *s_toml = (char *)mm_alloc(8192);
+    long sn = 0;
+    sn += tx_fmt(s_toml + sn, (unsigned long)(8192 - sn),
+                 "[px]\nmax_conns = 24\nservices = [\"s0\",\"s1\",\"s2\",\"s3\",\"s4\",\"s5\"]\n");
+    sn += tx_fmt(s_toml + sn, (unsigned long)(8192 - sn),
+                 "[service.s0]\nurl = \"socks5+kcp://127.0.0.1:0\"\n");
+    sn += tx_fmt(s_toml + sn, (unsigned long)(8192 - sn),
+                 "[service.s1]\nurl = \"socks5+kcp://127.0.0.1:0?crypt=aes-256-gcm&psk=kcp-secret-256\"\n");
+    sn += tx_fmt(s_toml + sn, (unsigned long)(8192 - sn),
+                 "[service.s2]\nurl = \"socks5+kcp://127.0.0.1:0?crypt=chacha20-poly1305&psk=kcp-secret-cc\"\n");
+    sn += tx_fmt(s_toml + sn, (unsigned long)(8192 - sn),
+                 "[service.s3]\nurl = \"sshd://alice:sshpass123@127.0.0.1:0?key=%s\"\n", hostkey_path);
+    sn += tx_fmt(s_toml + sn, (unsigned long)(8192 - sn),
+                 "[service.s4]\nurl = \"sshd://bob@127.0.0.1:0?key=%s&bind=true&cipher=aes256-gcm\"\n"
+                 "ssh_pubkey = \"%s\"\n", hostkey_path, auth_pub_line);
+    sn += tx_fmt(s_toml + sn, (unsigned long)(8192 - sn),
+                 "[service.s5]\nurl = \"sshd+kcp://alice:sshpass123@127.0.0.1:0?key=%s&crypt=aes-256-gcm&psk=nest-psk\"\n",
+                 hostkey_path);
+
+    px_child_args_t s_args;
+    s_args.toml = s_toml; s_args.toml_len = sn; s_args.log_file = srv_log;
+    s_pid = sy_fork_session(px_srv_child, &s_args, s_fds);
+    tk_ok(s_pid > 0 && read_line_fd(s_fds[0], line, (long)sizeof line, 4000) > 0 &&
+          parse_ports_line(line, s_ports, 8) == 6 && s_ports[0] > 0 && s_ports[5] > 0,
+          "start-p4b-upstream-servers");
+
+    /* 3. Verify auto-generated Ed25519 hostkey file exists with strict 0600 mode and extract fingerprint */
+    {
+        sy_stat_t st;
+        unsigned char hp[32], hpub[32];
+        int gen = 0;
+        int st_ok = (sy_lstat(hostkey_path, &st) == 0 && st.kind == 'f' && (st.mode & 0777) == 0600);
+        int ld_ok = (px_ssh_load_or_gen_hostkey(hostkey_path, hp, hpub, host_fp, &gen) == 0 && gen == 0);
+        tk_ok(st_ok && ld_ok && tx_len(host_fp, 80) == 64, "ssh-hostkey-autogen-0600-and-reload");
+    }
+
+    /* 4. Start P4b client px with 8 local SOCKS5 listeners mapping to each upstream combo & negative case:
+     *    c0: -> s0 (socks5+kcp plain)
+     *    c1: -> s1 (socks5+kcp aes-256-gcm)
+     *    c2: -> s2 (socks5+kcp chacha20-poly1305)
+     *    c3: -> s3 (ssh password + pinned hostkey)
+     *    c4: -> s4 (ssh ed25519 pubkey + aes256-gcm + pinned hostkey)
+     *    c5: -> s3 (ssh missing hostkey -> fail-closed + pin hint)
+     *    c6: -> s3 (ssh wrong hostkey -> fail-closed)
+     *    c7: -> s3 (ssh explicit secure=false -> succeeds + WARN) */
+    char *c_toml = (char *)mm_alloc(8192);
+    long cn = 0;
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[px]\nmax_conns = 24\nservices = [\"c0\",\"c1\",\"c2\",\"c3\",\"c4\",\"c5\",\"c6\",\"c7\"]\n");
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[hop.h0]\naddr = \"socks5+kcp://127.0.0.1:%d\"\n[chain.ch0]\nhops = [\"h0\"]\n[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n", s_ports[0]);
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[hop.h1]\naddr = \"socks5+kcp://127.0.0.1:%d?crypt=aes-256-gcm&psk=kcp-secret-256\"\n[chain.ch1]\nhops = [\"h1\"]\n[service.c1]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch1\"\n", s_ports[1]);
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[hop.h2]\naddr = \"socks5+kcp://127.0.0.1:%d?crypt=chacha20-poly1305&psk=kcp-secret-cc\"\n[chain.ch2]\nhops = [\"h2\"]\n[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\n", s_ports[2]);
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[hop.h3]\naddr = \"ssh://alice:sshpass123@127.0.0.1:%d?hostkey=%s\"\n[chain.ch3]\nhops = [\"h3\"]\n[service.c3]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch3\"\n", s_ports[3], host_fp);
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[hop.h4]\naddr = \"ssh://bob@127.0.0.1:%d?key=%s&hostkey=%s&cipher=aes256-gcm\"\n[chain.ch4]\nhops = [\"h4\"]\n[service.c4]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch4\"\n", s_ports[4], clikey_path, host_fp);
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[hop.h5]\naddr = \"ssh://alice:sshpass123@127.0.0.1:%d\"\n[chain.ch5]\nhops = [\"h5\"]\n[service.c5]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch5\"\n", s_ports[3]);
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[hop.h6]\naddr = \"ssh://alice:sshpass123@127.0.0.1:%d?hostkey=0000000000000000000000000000000000000000000000000000000000000000\"\n[chain.ch6]\nhops = [\"h6\"]\n[service.c6]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch6\"\n", s_ports[3]);
+    cn += tx_fmt(c_toml + cn, (unsigned long)(8192 - cn),
+                 "[hop.h7]\naddr = \"ssh://alice:sshpass123@127.0.0.1:%d?secure=false\"\n[chain.ch7]\nhops = [\"h7\"]\n[service.c7]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch7\"\n", s_ports[3]);
+
+    px_child_args_t c_args;
+    c_args.toml = c_toml; c_args.toml_len = cn; c_args.log_file = cli_log;
+    c_pid = sy_fork_session(px_srv_child, &c_args, c_fds);
+    tk_ok(c_pid > 0 && read_line_fd(c_fds[0], line, (long)sizeof line, 4000) > 0 &&
+          parse_ports_line(line, c_ports, 8) == 8 && c_ports[0] > 0 && c_ports[7] > 0,
+          "start-p4b-client-px");
+
+    /* 5. KCP positive E2E + 65537B SHA-256 backpressure */
+    tk_ok(socks5_roundtrip(c_ports[0], echo_port, "KCP-PLAIN-OK") == 0, "kcp-plain-roundtrip");
+    tk_ok(socks5_65537_sha256(c_ports[0], echo_port), "kcp-plain-65537-sha256");
+    tk_ok(socks5_65537_sha256(c_ports[1], echo_port), "kcp-aes256gcm-65537-sha256");
+    tk_ok(socks5_roundtrip(c_ports[2], echo_port, "KCP-CHACHA20-OK") == 0, "kcp-chacha20-roundtrip");
+
+    /* 6. KCP UDP anti-amplification negative control: 100 random/tampered packets -> ZERO reply bytes */
+    {
+        sy_addr_t ba, dst, from;
+        sy_addr_loopback(&ba, SY_AF_INET4, 0);
+        sy_addr_loopback(&dst, SY_AF_INET4, s_ports[1]);
+        int ufd = sy_udp_bind(&ba);
+        int i, replies = 0;
+        unsigned char junk[96], rbuf[256];
+        px_set_nonblock(ufd);
+        for (i = 0; i < 100; i++) {
+            mm_fill(junk, (long)sizeof junk, (unsigned char)(i * 31 + 7), (long)sizeof junk);
+            sy_udp_send_to(ufd, junk, 32 + (i % 64), &dst);
+        }
+        {
+            long end = sy_now_ms() + 250;
+            while (sy_now_ms() < end) {
+                sy_pollfd_t p;
+                p.fd = ufd; p.events = SY_POLLIN; p.revents = 0;
+                if (sy_poll(&p, 1, 30) > 0 && (p.revents & SY_POLLIN)) {
+                    long r = sy_udp_recv_from(ufd, rbuf, (long)sizeof rbuf, &from, 10);
+                    if (r > 0) replies++;
+                }
+            }
+        }
+        sy_close(ufd);
+        tk_ok(replies == 0 && socks5_roundtrip(c_ports[1], echo_port, "AFTER-FLOOD-OK") == 0,
+              "kcp-aead-udp-anti-amplification-zero-reply");
+    }
+
+    /* 7. SSH positive E2E: password + chacha20-poly1305 (65537B), pubkey + aes256-gcm (65537B), sshd+kcp */
+    tk_ok(socks5_65537_sha256(c_ports[3], echo_port), "ssh-chacha20-password-direct-tcpip-65537");
+    tk_ok(socks5_65537_sha256(c_ports[4], echo_port), "ssh-aes256gcm-ed25519-pubkey-direct-tcpip-65537");
+
+    /* 8. SSH hostkey fail-closed negative controls */
+    tk_ok(socks5_connect(c_ports[5], echo_port) < 0, "ssh-fail-closed-missing-hostkey-refused");
+    tk_ok(socks5_connect(c_ports[6], echo_port) < 0, "ssh-fail-closed-wrong-hostkey-refused");
+    tk_ok(socks5_roundtrip(c_ports[7], echo_port, "SSH-INSECURE-OPT-IN") == 0,
+          "ssh-explicit-secure-false-succeeds");
+
+    /* 9. SSH negative control: tunnel-only refuses session, exec, shell, subsystem & default tcpip-forward */
+    {
+        px_ssh_t *raw = (px_ssh_t *)mm_zalloc((long)sizeof(px_ssh_t));
+        int sfd = raw_ssh_connect_auth(s_ports[3], "alice", "sshpass123", host_fp, raw);
+        int ok_sess = 0, ok_exec = 0, ok_fwd_refused = 0;
+        if (sfd >= 0) {
+            /* Send CHANNEL_OPEN("session") -> must get CHANNEL_OPEN_FAILURE (92) */
+            unsigned char m[64];
+            long p = 0;
+            m[p++] = 90; /* SSH_MSG_CHANNEL_OPEN */
+            m[p++] = 0; m[p++] = 0; m[p++] = 0; m[p++] = 7;
+            mm_copy(m + p, 7, "session", 7); p += 7;
+            m[p++] = 0; m[p++] = 0; m[p++] = 0; m[p++] = 77;
+            m[p++] = 0; m[p++] = 1; m[p++] = 0; m[p++] = 0;
+            m[p++] = 0; m[p++] = 0; m[p++] = 0x40; m[p++] = 0;
+            px_ssh_send_raw_msg(raw, m, p);
+            /* Open a valid direct-tcpip channel and attempt exec/shell/subsystem on it -> all refused (100) */
+            long dch = px_ssh_open_direct_tcpip(raw, "127.0.0.1", echo_port, "127.0.0.1", 12345);
+            if (dch > 0) {
+                long e1 = sy_now_ms() + 1500;
+                px_ssh_chan_t *ch = px_ssh_get_channel(raw, (unsigned)dch);
+                while (ch && ch->state == PX_SSH_CH_OPENING && sy_now_ms() < e1) {
+                    if (raw_ssh_step_io(sfd, raw, 50) <= 0) break;
+                }
+                if (ch && ch->state == PX_SSH_CH_OPEN) {
+                    static const char *reqs[3] = { "exec", "shell", "subsystem" };
+                    int ri;
+                    for (ri = 0; ri < 3; ri++) {
+                        long rl = tx_len(reqs[ri], 16);
+                        p = 0;
+                        m[p++] = 98; /* SSH_MSG_CHANNEL_REQUEST */
+                        m[p++] = (unsigned char)((ch->remote_id >> 24) & 0xff);
+                        m[p++] = (unsigned char)((ch->remote_id >> 16) & 0xff);
+                        m[p++] = (unsigned char)((ch->remote_id >> 8) & 0xff);
+                        m[p++] = (unsigned char)(ch->remote_id & 0xff);
+                        m[p++] = 0; m[p++] = 0; m[p++] = 0; m[p++] = (unsigned char)rl;
+                        mm_copy(m + p, rl, reqs[ri], rl); p += rl;
+                        m[p++] = 1; /* want_reply = true */
+                        px_ssh_send_raw_msg(raw, m, p);
+                    }
+                }
+            }
+            /* Send tcpip-forward on bind=false listener -> must get REQUEST_FAILURE (82) */
+            px_ssh_request_tcpip_forward(raw, "127.0.0.1", 0);
+            long end = sy_now_ms() + 2000;
+            while ((raw->fwd_resp_ready == 0 || raw->open_fail_recvd < 1 || raw->chan_fail_recvd < 3) &&
+                   sy_now_ms() < end) {
+                int r = raw_ssh_step_io(sfd, raw, 100);
+                if (r <= 0) break;
+            }
+            ok_sess = (raw->open_fail_recvd >= 1);
+            ok_exec = (raw->chan_fail_recvd >= 3);
+            ok_fwd_refused = (raw->fwd_resp_ready == -1);
+            sy_close(sfd);
+        }
+        px_ssh_free(raw); mm_free(raw);
+        tk_ok(ok_sess, "ssh-live-refuses-session-channel");
+        tk_ok(ok_exec, "ssh-live-refuses-exec-shell-subsystem");
+        tk_ok(ok_fwd_refused, "ssh-live-refuses-tcpip-forward-by-default");
+    }
+
+    /* 10. SSH live tcpip-forward reverse port forwarding on bind=true listener (s4) */
+    {
+        px_ssh_t *raw = (px_ssh_t *)mm_zalloc((long)sizeof(px_ssh_t));
+        px_ssh_cfg_t cfg;
+        unsigned char cpriv[32];
+        int i, sfd = -1, ok_rfwd = 0;
+        for (i = 0; i < 32; i++) cpriv[i] = (unsigned char)(0x61 + i);
+        px_ssh_cfg_init(&cfg);
+        cfg.is_server = 0;
+        cfg.prefer_aes_gcm = 1;
+        mm_copy(cfg.user, (long)sizeof cfg.user, "bob", 3);
+        mm_copy(cfg.cli_priv, 32, cpriv, 32);
+        cs_ed25519_pubkey(cpriv, cfg.cli_pub);
+        cfg.has_cli_key = 1;
+        mm_copy(cfg.hostkey_pin, (long)sizeof cfg.hostkey_pin, host_fp, 64);
+        cfg.hostkey_pin[64] = 0;
+        cfg.secure = 1;
+        if (px_ssh_init(raw, &cfg) == 0) {
+            sfd = px_tcp_dial_nb("127.0.0.1", s_ports[4], 3000, 1, 0);
+            if (sfd >= 0) {
+                long end = sy_now_ms() + 3000;
+                while (!raw->authed && !raw->closed && sy_now_ms() < end) {
+                    if (raw_ssh_step_io(sfd, raw, 100) <= 0) break;
+                }
+                if (raw->authed) {
+                    px_ssh_request_tcpip_forward(raw, "127.0.0.1", 0);
+                    end = sy_now_ms() + 2000;
+                    while (raw->fwd_resp_ready == 0 && sy_now_ms() < end) {
+                        if (raw_ssh_step_io(sfd, raw, 100) <= 0) break;
+                    }
+                    if (raw->fwd_resp_ready == 1 && raw->fwd_resp_port > 0) {
+                        int ext = px_tcp_dial_nb("127.0.0.1", raw->fwd_resp_port, 2000, 1, 0);
+                        if (ext >= 0) {
+                            unsigned char msg[] = "REVERSE-SSH-OK";
+                            unsigned char rbuf[32];
+                            px_set_nonblock(ext);
+                            send_all(ext, msg, 14, 1000);
+                            end = sy_now_ms() + 3000;
+                            unsigned ch_id = 0;
+                            while (sy_now_ms() < end) {
+                                raw_ssh_step_io(sfd, raw, 50);
+                                px_ssh_chan_t *ac = px_ssh_accept_channel(raw);
+                                if (ac) ch_id = ac->local_id;
+                                if (ch_id > 0) {
+                                    unsigned char tmp[64];
+                                    long r = px_ssh_chan_read(raw, ch_id, tmp, (long)sizeof tmp);
+                                    if (r > 0) {
+                                        px_ssh_chan_write(raw, ch_id, tmp, r);
+                                        raw_ssh_step_io(sfd, raw, 50);
+                                    }
+                                }
+                                long er = sy_recv(ext, rbuf, 14);
+                                if (er == 14 && mm_same(rbuf, msg, 14)) { ok_rfwd = 1; break; }
+                            }
+                            sy_close(ext);
+                        }
+                    }
+                }
+                sy_close(sfd);
+            }
+        }
+        px_ssh_free(raw); mm_free(raw);
+        tk_ok(ok_rfwd, "ssh-live-tcpip-forward-reverse-roundtrip");
+    }
+
+    /* 11. SSH password brute-force rate limit: 3 wrong passwords -> disconnect */
+    {
+        px_ssh_t *raw = (px_ssh_t *)mm_zalloc((long)sizeof(px_ssh_t));
+        px_ssh_cfg_t cfg;
+        px_ssh_cfg_init(&cfg);
+        cfg.is_server = 0;
+        mm_copy(cfg.user, (long)sizeof cfg.user, "alice", 5);
+        mm_copy(cfg.pass, (long)sizeof cfg.pass, "wrong1", 6);
+        cfg.has_pass = 1;
+        mm_copy(cfg.hostkey_pin, (long)sizeof cfg.hostkey_pin, host_fp, 64);
+        cfg.hostkey_pin[64] = 0;
+        cfg.secure = 1;
+        int fd = -1, disconnected = 0;
+        if (px_ssh_init(raw, &cfg) == 0) {
+            fd = px_tcp_dial_nb("127.0.0.1", s_ports[3], 2000, 1, 0);
+            if (fd >= 0) {
+                int extra_sent = 0;
+                long end = sy_now_ms() + 3000;
+                while (!raw->closed && sy_now_ms() < end) {
+                    int r = raw_ssh_step_io(fd, raw, 100);
+                    if (r <= 0) { disconnected = 1; break; }
+                    if (raw->state == PX_SSH_ST_USERAUTH && raw->auth_req_sent && extra_sent < 2) {
+                        /* Send two more wrong password requests (total 3 -> server disconnects) */
+                        unsigned char m[64];
+                        long p = 0;
+                        m[p++] = 50; /* SSH_MSG_USERAUTH_REQUEST */
+                        m[p++] = 0; m[p++] = 0; m[p++] = 0; m[p++] = 5;
+                        mm_copy(m + p, 5, "alice", 5); p += 5;
+                        m[p++] = 0; m[p++] = 0; m[p++] = 0; m[p++] = 14;
+                        mm_copy(m + p, 14, "ssh-connection", 14); p += 14;
+                        m[p++] = 0; m[p++] = 0; m[p++] = 0; m[p++] = 8;
+                        mm_copy(m + p, 8, "password", 8); p += 8;
+                        m[p++] = 0; /* FALSE */
+                        m[p++] = 0; m[p++] = 0; m[p++] = 0; m[p++] = 5;
+                        mm_copy(m + p, 5, "badpw", 5); p += 5;
+                        px_ssh_send_raw_msg(raw, m, p);
+                        extra_sent++;
+                    }
+                }
+                if (raw->closed) disconnected = 1;
+                sy_close(fd);
+            }
+        }
+        px_ssh_free(raw); mm_free(raw);
+        tk_ok(disconnected, "ssh-live-auth-brute-force-disconnect-at-3");
+    }
+
+    /* 12. Encrypted SSH host key PEM refused at startup */
+    {
+        const char *enc = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        sy_write_file(enc_pem_path, enc, tx_len(enc, 256), 0600);
+        char bad_toml[512];
+        long bl = tx_fmt(bad_toml, (unsigned long)sizeof bad_toml,
+                         "[px]\nservices = [\"s0\"]\n[service.s0]\nurl = \"sshd://u:p@127.0.0.1:0?key=%s\"\n",
+                         enc_pem_path);
+        px_cfg_t *bcfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+        log_logger_t *blg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+        px_cfg_init(bcfg);
+        int lrc = px_cfg_load_toml(bad_toml, bl, bcfg);
+        log_init_sink(blg, LOG_ERROR, LOG_FMT_TEXT, cap_log_sink, 0);
+        px_srv_t *bsrv = px_srv_new(bcfg, blg);
+        int src = bsrv ? px_srv_start(bsrv) : -1;
+        tk_ok(lrc == 0 && src < 0, "ssh-refuse-encrypted-host-pem-at-startup");
+        if (bsrv) px_srv_free(bsrv);
+        px_cfg_free(bcfg); mm_free(bcfg); mm_free(blg);
+    }
+
+    /* 12a. Live Terrapin strict-kex IGNORE-during-KEX & post-auth rekey KEXINIT disconnect (2:cc) */
+    {
+        px_ssh_cfg_t cfg;
+        px_ssh_t *raw = (px_ssh_t *)mm_zalloc((long)sizeof(px_ssh_t));
+        px_ssh_cfg_init(&cfg);
+        cfg.is_server = 0;
+        mm_copy(cfg.user, (long)sizeof cfg.user, "alice", 6);
+        mm_copy(cfg.pass, (long)sizeof cfg.pass, "sshpass123", 11);
+        cfg.has_pass = 1;
+        mm_copy(cfg.hostkey_pin, (long)sizeof cfg.hostkey_pin, host_fp, 64);
+        cfg.hostkey_pin[64] = 0;
+        cfg.secure = 1;
+        int ok_terrapin = 0;
+        if (px_ssh_init(raw, &cfg) == 0) {
+            unsigned char ign[8];
+            int fd;
+            ign[0] = PX_SSH_MSG_IGNORE; ign[1]=0; ign[2]=0; ign[3]=0; ign[4]=1; ign[5]='!';
+            px_ssh_send_raw_msg(raw, ign, 6);
+            fd = px_tcp_dial_nb("127.0.0.1", s_ports[3], 2000, 1, 0);
+            if (fd >= 0) {
+                long end = sy_now_ms() + 2500;
+                while (!raw->closed && sy_now_ms() < end) {
+                    int r = raw_ssh_step_io(fd, raw, 100);
+                    if (r <= 0) { ok_terrapin = 1; break; }
+                }
+                if (raw->closed) ok_terrapin = 1;
+                sy_close(fd);
+            }
+        }
+        px_ssh_free(raw);
+        tk_ok(ok_terrapin, "ssh-live-terrapin-ignore-during-kex-disconnects");
+
+        /* Live post-auth rekey KEXINIT -> server disconnects cleanly */
+        int ok_rekey = 0;
+        if (px_ssh_init(raw, &cfg) == 0) {
+            int fd = px_tcp_dial_nb("127.0.0.1", s_ports[3], 2000, 1, 0);
+            if (fd >= 0) {
+                int sent_rk = 0;
+                long end = sy_now_ms() + 3000;
+                while (!raw->closed && sy_now_ms() < end) {
+                    int r = raw_ssh_step_io(fd, raw, 100);
+                    if (r <= 0) { if (sent_rk) ok_rekey = 1; break; }
+                    if (raw->authed && !sent_rk) {
+                        unsigned char rk[32];
+                        mm_fill(rk, 32, 0, 32);
+                        rk[0] = PX_SSH_MSG_KEXINIT;
+                        px_ssh_send_raw_msg(raw, rk, 32);
+                        sent_rk = 1;
+                    }
+                }
+                if (sent_rk && raw->closed) ok_rekey = 1;
+                sy_close(fd);
+            }
+        }
+        px_ssh_free(raw); mm_free(raw);
+        tk_ok(ok_rekey, "ssh-live-rekey-kexinit-disconnects-cleanly");
+    }
+
+    /* 12a-kcp. Live KCP AEAD cross-session salt replay silently dropped with 0 reply bytes (2:cc) */
+    {
+        px_kcp_t *kc = (px_kcp_t *)mm_zalloc((long)sizeof(px_kcp_t));
+        unsigned char first_pkt[PX_KCP_OUT_PKT_MAX], rbuf[2048];
+        long flen = 0;
+        sy_addr_t dst, src;
+        int ok_krep = 0;
+        if (kc && px_kcp_init(kc, 0x7711U, 0) == 0 &&
+            px_kcp_set_crypt(kc, PX_KCP_CRYPT_AES256, "kcp-secret-256", 14) == 0) {
+            long now = sy_now_ms();
+            px_kcp_update(kc, now);
+            px_kcp_send(kc, (const unsigned char *)"\x05\x01\x00", 3);
+            px_kcp_flush(kc, now + 30);
+            flen = px_kcp_pop_tx(kc, first_pkt, (long)sizeof first_pkt);
+        }
+        if (kc) { px_kcp_free(kc); mm_free(kc); }
+        if (flen > 0 && sy_addr_parse(&dst, "127.0.0.1", s_ports[1]) == 0) {
+            sy_addr_t la;
+            sy_addr_loopback(&la, SY_AF_INET4, 0);
+            int u1 = sy_udp_bind(&la), u2 = sy_udp_bind(&la);
+            if (u1 >= 0 && u2 >= 0) {
+                sy_pollfd_t pf;
+                px_set_nonblock(u1); px_set_nonblock(u2);
+                /* First legitimate session receives an authenticated reply from server */
+                sy_udp_send_to(u1, first_pkt, flen, &dst);
+                pf.fd = u1; pf.events = SY_POLLIN; pf.revents = 0;
+                int got1 = (sy_poll(&pf, 1, 500) > 0 && px_udp_recv_nb(u1, rbuf, (long)sizeof rbuf, &src) > 0);
+                /* Replay the exact same first packet from a new source port -> cross-session salt replay filter MUST drop with 0 bytes */
+                sy_udp_send_to(u2, first_pkt, flen, &dst);
+                pf.fd = u2; pf.events = SY_POLLIN; pf.revents = 0;
+                int got2 = (sy_poll(&pf, 1, 250) > 0);
+                ok_krep = (got1 && !got2);
+            }
+            if (u1 >= 0) sy_close(u1);
+            if (u2 >= 0) sy_close(u2);
+        }
+        tk_ok(ok_krep, "kcp-live-cross-session-salt-replay-zero-reply");
+    }
+
+    /* 12b. Multi-layer ssh+kcp (AEAD KCP outer + SSHv2 inner) E2E roundtrip */
+    {
+        char kst[1024];
+        long kn = tx_fmt(kst, (unsigned long)sizeof kst,
+                         "[px]\nmax_conns = 8\nservices = [\"ks0\"]\n"
+                         "[hop.h0]\naddr = \"ssh+kcp://alice:sshpass123@127.0.0.1:%d?crypt=aes-256-gcm&psk=nest-psk&hostkey=%s\"\n"
+                         "[chain.ch0]\nhops = [\"h0\"]\n"
+                         "[service.ks0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n",
+                         s_ports[5], host_fp);
+        px_child_args_t kargs;
+        int kfds[2] = { -1, -1 }, kpid, kport = 0;
+        kargs.toml = kst; kargs.toml_len = kn; kargs.log_file = 0;
+        kpid = sy_fork_session(px_srv_child, &kargs, kfds);
+        int ok_ks = 0;
+        if (kpid > 0 && read_line_fd(kfds[0], line, (long)sizeof line, 3000) > 0 &&
+            parse_ports_line(line, &kport, 1) == 1 && kport > 0) {
+            ok_ks = (socks5_roundtrip(kport, echo_port, "SSH-OVER-KCP-AEAD-OK") == 0);
+        }
+        stop_child(kpid, kfds[0]);
+        tk_ok(ok_ks, "ssh-over-kcp-aead-nested-roundtrip");
+    }
+
+    /* 13. Graceful shutdown & log verification (hostkey pin hint + secure=false WARN + ssh_refused_non_tunnel) */
+    stop_child(c_pid, c_fds[0]);
+    stop_child(s_pid, s_fds[0]);
+    stop_child(e_pid, e_fds[0]);
+    {
+        char *lbuf = (char *)mm_alloc(16384);
+        int cfd = sy_open_read(cli_log);
+        long csz = (cfd >= 0) ? sy_reg_size(cfd) : 0;
+        long cl = 0;
+        if (cfd >= 0 && csz > 0 && csz < 16383 && sy_read_full(cfd, lbuf, csz) == 0) cl = csz;
+        if (cfd >= 0) sy_close(cfd);
+        lbuf[cl] = 0;
+        tk_ok(cl > 0 && tx_find(lbuf, cl, "hostkey=", 8) >= 0 && tx_find(lbuf, cl, host_fp, 64) >= 0,
+              "ssh-client-log-contains-hostkey-pin-hint");
+        tk_ok(cl > 0 && tx_find(lbuf, cl, "WARN", 4) >= 0 && tx_find(lbuf, cl, "ssh_insecure_skip_hostkey", 25) >= 0,
+              "ssh-client-log-warns-on-secure-false");
+
+        int sfd = sy_open_read(srv_log);
+        long ssz = (sfd >= 0) ? sy_reg_size(sfd) : 0;
+        long sl = 0;
+        if (sfd >= 0 && ssz > 0 && ssz < 16383 && sy_read_full(sfd, lbuf, ssz) == 0) sl = ssz;
+        if (sfd >= 0) sy_close(sfd);
+        lbuf[sl] = 0;
+        tk_ok(sl > 0 && tx_find(lbuf, sl, "ssh_refused_non_tunnel", 22) >= 0,
+              "ssh-server-log-records-refused-non-tunnel");
+        mm_free(lbuf);
+    }
+
+    sy_unlink(hostkey_path); sy_unlink(clikey_path); sy_unlink(enc_pem_path);
+    sy_unlink(srv_log); sy_unlink(cli_log);
+    mm_free(s_toml); mm_free(c_toml);
+    return tk_end("PX_P4B", 0);
+}

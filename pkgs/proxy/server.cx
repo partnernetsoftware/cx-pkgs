@@ -39,10 +39,13 @@
 #pragma cx use proxy.pemkey
 #pragma cx use crypto.b64
 #pragma cx use crypto.ct
+#pragma cx use crypto.ed25519sign
 #pragma cx use proxy.tlsserver
 #pragma cx use proxy.mux
 #pragma cx use proxy.h2
 #pragma cx use proxy.ss
+#pragma cx use proxy.kcp
+#pragma cx use proxy.ssh
 #pragma cx use proxy.chain
 #pragma cx use proxy.rules
 #pragma cx use proxy.hosts
@@ -72,7 +75,8 @@ enum {
     PX_TAG_DNS_UDP        = 8,
     PX_TAG_DNS_TCP        = 9,
     PX_TAG_API_LISTEN     = 10,
-    PX_TAG_METRICS_LISTEN = 11
+    PX_TAG_METRICS_LISTEN = 11,
+    PX_TAG_SSH_FWD        = 12
 };
 
 enum {
@@ -93,6 +97,7 @@ enum {
     PX_ST_RTCP_BIND_WAIT,
     PX_ST_MUX_CARRIER,
     PX_ST_H2_CARRIER,
+    PX_ST_SSH_CARRIER,
     PX_ST_RELAY,
     PX_ST_S5_UDP_CTRL,
     PX_ST_API_HTTP,
@@ -109,7 +114,8 @@ enum {
     PX_DP_SNI = 5,
     PX_DP_TCP_FWD = 6,
     PX_DP_H2_CONNECT = 7,
-    PX_DP_SS = 8
+    PX_DP_SS = 8,
+    PX_DP_SSH_DIRECT = 9
 };
 
 typedef struct {
@@ -129,6 +135,13 @@ typedef struct {
     px_up_stream_t *up_stream;  /* NULL for pure-TCP fast path; non-NULL for TLS/WS/WSS chains */
     px_mux_t *srv_mux;          /* non-NULL on PX_ST_MUX_CARRIER */
     px_h2_t *srv_h2;            /* non-NULL on PX_ST_H2_CARRIER */
+    px_ssh_t *srv_ssh;          /* non-NULL on PX_ST_SSH_CARRIER */
+    int ssh_fwd_fd;             /* active SSH tcpip-forward listener fd, or -1 */
+    int ssh_fwd_port;           /* bound port of ssh_fwd_fd */
+    int ssh_refused_logged;     /* count of refused non-tunnel requests already logged */
+    px_kcp_t *srv_kcp;          /* non-NULL for KCP UDP listener sessions */
+    unsigned kcp_conv;          /* KCP conversation ID */
+    sy_addr_t kcp_peer;         /* KCP client UDP peer address */
     void *srv_owner;            /* back-pointer to px_srv_t for virtual child streams */
     int parent_cid;             /* >= 0 for virtual mux/h2/grpc child stream, -1 otherwise */
     unsigned stream_sid;        /* logical stream ID inside parent carrier */
@@ -182,6 +195,13 @@ typedef struct {
     px_ss_cfg_t *ss_cfg;        /* SS/SSU listener cipher config */
     px_ss_replay_t *ss_replay;  /* SS/SSU bounded salt replay filter (4096 entries) */
     px_ss_cfg_t *up_ss_cfg;     /* UDP forwarder upstream SSU cipher config (-F ssu://) */
+    px_kcp_salt_replay_t *kcp_replay; /* KCP AEAD post-auth cross-session salt replay filter */
+    int has_ssh_hostkey;
+    unsigned char ssh_host_priv[32];
+    unsigned char ssh_host_pub[32];
+    char ssh_host_fp[65];
+    int has_ssh_auth_pub;
+    unsigned char ssh_auth_pub[32];
     px_svc_cfg_t cfg;
 } px_svc_rt_t;
 
@@ -397,6 +417,7 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
         s->conns[i].parent_cid = -1;
         s->conns[i].s5_udp_fd = -1;
         s->conns[i].s5_bind_fd = -1;
+        s->conns[i].ssh_fwd_fd = -1;
     }
     for (i = 0; i < PX_UDP_MAX_SESS; i++) s->udp_svc_by_slot[i] = -1;
     /* Cap max_conns safely inside SY_POLL_MAX headroom: 2 fds per conn + listeners. */
@@ -431,8 +452,8 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
         c->state != PX_ST_RTCP_BIND_WAIT && c->state != PX_ST_API_HTTP && c->state != PX_ST_METRICS_HTTP) {
         px_metrics_on_close(&s->metrics, c->svc_idx);
     }
-    /* If closing a mux/h2 carrier, tear down all its virtual child streams first. */
-    if (c->srv_mux || c->srv_h2) {
+    /* If closing a mux/h2/ssh carrier, tear down all its virtual child streams first. */
+    if (c->srv_mux || c->srv_h2 || c->srv_ssh) {
         int j;
         for (j = 0; j < PX_SRV_MAX_CONNS; j++) {
             if (j != cid && s->conns[j].state != PX_ST_FREE && s->conns[j].parent_cid == cid) {
@@ -442,8 +463,20 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
         }
         if (c->srv_mux) { px_mux_free(c->srv_mux); mm_free(c->srv_mux); c->srv_mux = 0; }
         if (c->srv_h2)  { px_h2_free(c->srv_h2);   mm_free(c->srv_h2);  c->srv_h2 = 0; }
+        if (c->srv_ssh) { px_ssh_free(c->srv_ssh); mm_free(c->srv_ssh); c->srv_ssh = 0; }
     }
-    /* If closing a virtual child stream, notify parent mux/h2 session and free stream slot. */
+    if (c->ssh_fwd_fd >= 0) {
+        px_ev_del(&s->ev, c->ssh_fwd_fd);
+        sy_close(c->ssh_fwd_fd);
+        c->ssh_fwd_fd = -1;
+        c->ssh_fwd_port = 0;
+    }
+    if (c->srv_kcp) {
+        px_kcp_free(c->srv_kcp);
+        mm_free(c->srv_kcp);
+        c->srv_kcp = 0;
+    }
+    /* If closing a virtual child stream, notify parent mux/h2/ssh session and free stream slot. */
     if (c->parent_cid >= 0 && c->parent_cid < PX_SRV_MAX_CONNS) {
         px_conn_t *p = &s->conns[c->parent_cid];
         if (p->state == PX_ST_MUX_CARRIER && p->srv_mux && !p->srv_mux->closed) {
@@ -455,6 +488,9 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
                 else px_h2_stream_write(p->srv_h2, c->stream_sid, 0, 0, 1);
             }
             px_h2_stream_free(p->srv_h2, c->stream_sid);
+        } else if (p->state == PX_ST_SSH_CARRIER && p->srv_ssh && !p->srv_ssh->closed) {
+            px_ssh_chan_close(p->srv_ssh, c->stream_sid);
+            px_ssh_chan_free(p->srv_ssh, c->stream_sid);
         }
         c->parent_cid = -1;
     }
@@ -569,6 +605,10 @@ void px_srv_close(px_srv_t *s) {
             px_tls_cred_free(&s->svcs[i].tls_cred);
             s->svcs[i].has_tls_cred = 0;
         }
+        if (s->svcs[i].has_ssh_hostkey) {
+            cs_ct_wipe(s->svcs[i].ssh_host_priv, 32);
+            s->svcs[i].has_ssh_hostkey = 0;
+        }
         if (s->svcs[i].ss_cfg) {
             px_ss_cfg_wipe(s->svcs[i].ss_cfg);
             mm_free(s->svcs[i].ss_cfg);
@@ -582,6 +622,10 @@ void px_srv_close(px_srv_t *s) {
             px_ss_cfg_wipe(s->svcs[i].up_ss_cfg);
             mm_free(s->svcs[i].up_ss_cfg);
             s->svcs[i].up_ss_cfg = 0;
+        }
+        if (s->svcs[i].kcp_replay) {
+            mm_free(s->svcs[i].kcp_replay);
+            s->svcs[i].kcp_replay = 0;
         }
         for (k = 0; k < PX_RTCP_MAX_POOL; k++) s->svcs[i].rtcp_wait_cids[k] = -1;
     }
@@ -698,6 +742,7 @@ static int pxs_start_rtcp_bind_slot(px_srv_t *s, int svc_idx, int slot) {
         c->parent_cid = -1;
         c->s5_udp_fd = -1;
         c->s5_bind_fd = -1;
+        c->ssh_fwd_fd = -1;
         c->ing_rule_idx = -1;
         c->ing_node_idx = -1;
         c->last_ms = now;
@@ -844,13 +889,42 @@ int px_srv_start(px_srv_t *s) {
                 return -EINVAL;
             }
         }
+        if (u->handler == PX_H_SSH) {
+            if (u->key_path[0]) {
+                int gen = 0;
+                rc = px_ssh_load_or_gen_hostkey(u->key_path, rt->ssh_host_priv, rt->ssh_host_pub,
+                                                rt->ssh_host_fp, &gen);
+                if (rc != 0) {
+                    pxs_log_svc(s, LOG_ERROR, "ssh_hostkey_load_failed", rt->cfg.name, u->key_path, rc);
+                    px_srv_close(s);
+                    return -EINVAL;
+                }
+                rt->has_ssh_hostkey = 1;
+                pxs_log_svc(s, LOG_INFO, gen ? "ssh_hostkey_generated_0600" : "ssh_hostkey_loaded",
+                            rt->cfg.name, rt->ssh_host_fp, 0);
+            } else {
+                if (sy_random(rt->ssh_host_priv, 32) != 0) { px_srv_close(s); return -EIO; }
+                cs_ed25519_pubkey(rt->ssh_host_priv, rt->ssh_host_pub);
+                px_ssh_ed25519_fingerprint(rt->ssh_host_pub, rt->ssh_host_fp);
+                rt->has_ssh_hostkey = 1;
+                pxs_log_svc(s, LOG_INFO, "ssh_hostkey_ephemeral", rt->cfg.name, rt->ssh_host_fp, 0);
+            }
+            if (u->ssh_pubkey[0]) {
+                if (px_ssh_parse_ed25519_pubkey(u->ssh_pubkey, rt->ssh_auth_pub) != 0) {
+                    pxs_log_svc(s, LOG_ERROR, "ssh_invalid_authorized_pubkey", rt->cfg.name, 0, -EINVAL);
+                    px_srv_close(s);
+                    return -EINVAL;
+                }
+                rt->has_ssh_auth_pub = 1;
+            }
+        }
 
         rc = pxs_bind_addr(u->host, u->port, &ba);
         if (rc != 0) {
             px_srv_close(s);
             return rc;
         }
-        if (u->handler == PX_H_UDP || u->handler == PX_H_SSU) {
+        if (u->handler == PX_H_UDP || u->handler == PX_H_SSU || u->listener == PX_L_KCP) {
             fd = sy_udp_bind(&ba);
             if (fd < 0) { px_srv_close(s); return fd; }
             rc = px_ev_add(&s->ev, fd, PX_EV_READ, PX_TAG_UDP_LISTEN, i);
@@ -943,14 +1017,16 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
         return;
     }
 
-    if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER) {
+    if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER || c->state == PX_ST_SSH_CARRIER) {
         int can_rd = (c->state == PX_ST_MUX_CARRIER)
             ? px_mux_can_read_wire(c->srv_mux)
-            : px_h2_can_read_wire(c->srv_h2);
+            : (c->state == PX_ST_H2_CARRIER ? px_h2_can_read_wire(c->srv_h2)
+                                            : px_ssh_can_read_wire(c->srv_ssh));
         int has_tx = (c->u2c.len > 0) ||
             (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0) ||
             (c->srv_mux && c->srv_mux->tx_len > 0) ||
-            (c->srv_h2 && c->srv_h2->tx_len > 0);
+            (c->srv_h2 && c->srv_h2->tx_len > 0) ||
+            (c->srv_ssh && c->srv_ssh->tx_len > 0);
         if (c->cli_stream) {
             if (can_rd && !c->cli_eof && buf_space(&c->c2u) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0)
                 cev |= PX_EV_READ;
@@ -1035,6 +1111,17 @@ static int pxs_flush_buf(int fd, px_buf_t *b, long *counter) {
 static int pxs_flush_stream_tx(px_conn_t *c) {
     px_up_stream_t *st = c->up_stream;
     if (!st) return pxs_flush_buf(c->up_fd, &c->c2u, &c->rx_bytes);
+    if (st->is_udp) {
+        while (c->c2u.len > 0) {
+            long enc = px_stream_encode(st, c->c2u.data + c->c2u.off, c->c2u.len);
+            if (enc < 0) return (int)enc;
+            if (enc == 0) break;
+            buf_consume(&c->c2u, enc);
+            c->rx_bytes += enc;
+        }
+        px_stream_kcp_flush_udp(st, sy_now_ms());
+        return 0;
+    }
     for (;;) {
         while (st->wire_tx_len > 0) {
             long w = sy_send(c->up_fd, st->wire_tx + st->wire_tx_off, st->wire_tx_len);
@@ -1059,9 +1146,35 @@ static int pxs_flush_stream_tx(px_conn_t *c) {
     return 0;
 }
 
+static void pxs_kcp_flush_srv(px_srv_t *s, px_conn_t *c, long now_ms) {
+    unsigned char dg[PX_KCP_MTU_MAX + 64];
+    long dlen;
+    int lfd;
+    if (!s || !c || !c->srv_kcp || c->svc_idx < 0 || c->svc_idx >= s->nsvcs) return;
+    lfd = s->svcs[c->svc_idx].listen_fd;
+    if (lfd < 0) return;
+    px_kcp_flush(c->srv_kcp, now_ms);
+    while ((dlen = px_kcp_pop_tx(c->srv_kcp, dg, (long)sizeof dg)) > 0) {
+        sy_udp_send_to(lfd, dg, dlen, &c->kcp_peer);
+    }
+}
+
 static void pxs_carrier_drain_tx(px_srv_t *s, int cid);
 
 static int pxs_flush_cli_tx(px_conn_t *c) {
+    if (c->srv_kcp && c->srv_owner) {
+        px_srv_t *s = (px_srv_t *)c->srv_owner;
+        long now = sy_now_ms();
+        while (c->u2c.len > 0) {
+            long kw = px_kcp_send(c->srv_kcp, c->u2c.data + c->u2c.off, c->u2c.len);
+            if (kw == -EAGAIN) break;
+            if (kw < 0) return (int)kw;
+            buf_consume(&c->u2c, kw);
+            c->tx_bytes += kw;
+        }
+        pxs_kcp_flush_srv(s, c, now);
+        return 0;
+    }
     if (c->parent_cid >= 0 && c->srv_owner) {
         px_srv_t *s = (px_srv_t *)c->srv_owner;
         px_conn_t *p = &s->conns[c->parent_cid];
@@ -1108,6 +1221,18 @@ static int pxs_flush_cli_tx(px_conn_t *c) {
                     buf_consume(&c->u2c, sw);
                     c->tx_bytes += sw;
                 }
+            }
+            pxs_carrier_drain_tx(s, c->parent_cid);
+            return 0;
+        }
+        if (p->state == PX_ST_SSH_CARRIER && p->srv_ssh) {
+            while (c->u2c.len > 0) {
+                long sw = px_ssh_chan_write(p->srv_ssh, c->stream_sid,
+                                            c->u2c.data + c->u2c.off, c->u2c.len);
+                if (sw == -EAGAIN) break;
+                if (sw < 0) return (int)sw;
+                buf_consume(&c->u2c, sw);
+                c->tx_bytes += sw;
             }
             pxs_carrier_drain_tx(s, c->parent_cid);
             return 0;
@@ -1362,6 +1487,10 @@ static void pxs_fail_proto(px_srv_t *s, int cid, int proto, int rc, int is_bypas
             px_h2_send_status(p->srv_h2, c->stream_sid, is_bypass_block ? "403" : "502", 1);
             c->cli_shut_wr = 1;
             pxs_carrier_drain_tx(s, c->parent_cid);
+        } else if (p->state == PX_ST_SSH_CARRIER && p->srv_ssh && !p->srv_ssh->closed) {
+            px_ssh_chan_close(p->srv_ssh, c->stream_sid);
+            c->cli_shut_wr = 1;
+            pxs_carrier_drain_tx(s, c->parent_cid);
         }
         pxs_close_conn(s, cid);
     } else {
@@ -1466,6 +1595,15 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "h2_connect_ok", cid, c->dns_host, c->dns_port, 0);
+        if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+        pxs_sync_events(s, cid);
+        return;
+    }
+    if (proto == PX_DP_SSH_DIRECT) {
+        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        c->state = PX_ST_RELAY;
+        c->last_ms = sy_now_ms();
+        pxs_log_conn(s, LOG_DEBUG, "ssh_direct_tcpip_ok", cid, c->dns_host, c->dns_port, 0);
         if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
         pxs_sync_events(s, cid);
         return;
@@ -1742,7 +1880,7 @@ static void pxs_carrier_drain_tx(px_srv_t *s, int cid) {
     px_conn_t *c;
     if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
     c = &s->conns[cid];
-    if (c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER) return;
+    if (c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER && c->state != PX_ST_SSH_CARRIER) return;
     /* Loop take_tx -> flush until mux/h2 tx_wire is empty or cli_fd hits EAGAIN. */
     for (;;) {
         long took = 0, before_u2c, before_wtx, after_u2c, after_wtx;
@@ -1753,6 +1891,7 @@ static void pxs_carrier_drain_tx(px_srv_t *s, int cid) {
             if (sp <= 0) break;
             if (c->srv_mux) wn = px_mux_take_tx(c->srv_mux, c->u2c.data + c->u2c.off + c->u2c.len, sp);
             else if (c->srv_h2) wn = px_h2_take_tx(c->srv_h2, c->u2c.data + c->u2c.off + c->u2c.len, sp);
+            else if (c->srv_ssh) wn = px_ssh_take_tx(c->srv_ssh, c->u2c.data + c->u2c.off + c->u2c.len, sp);
             if (wn <= 0) break;
             c->u2c.len += wn;
             took += wn;
@@ -1768,7 +1907,9 @@ static void pxs_carrier_drain_tx(px_srv_t *s, int cid) {
         after_u2c = c->u2c.len;
         after_wtx = c->cli_stream ? px_stream_wire_tx_len(c->cli_stream) : 0;
         {
-            long rem_tx = (c->srv_mux ? c->srv_mux->tx_len : 0) + (c->srv_h2 ? c->srv_h2->tx_len : 0);
+            long rem_tx = (c->srv_mux ? c->srv_mux->tx_len : 0) +
+                          (c->srv_h2 ? c->srv_h2->tx_len : 0) +
+                          (c->srv_ssh ? c->srv_ssh->tx_len : 0);
             if (rem_tx <= 0) break;
             /* Stop when cli_fd hit EAGAIN and made no forward progress */
             if (after_u2c >= before_u2c && after_wtx >= before_wtx && took == 0) break;
@@ -1819,6 +1960,7 @@ static int pxs_alloc_virtual_child(px_srv_t *s, int carrier_cid, unsigned sid, i
         }
         ch->s5_udp_fd = -1;
         ch->s5_bind_fd = -1;
+        ch->ssh_fwd_fd = -1;
         ch->peer_addr = p->peer_addr;
         ch->orig_peer_addr = p->orig_peer_addr;
         ch->sel_target_idx = -1;
@@ -1860,7 +2002,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
     long now = sy_now_ms();
     int j, pass;
 
-    if (c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER) return;
+    if (c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER && c->state != PX_ST_SSH_CARRIER) return;
 
     /* Iterate drain -> feed -> accept -> child-pump until no buffered bytes can advance. */
     for (pass = 0; pass < 64; pass++) {
@@ -1907,6 +2049,27 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                 if (c->srv_h2->rx_len < before_rx + take) progress = 1;
                 if (frc < 0 && c->srv_h2->closed) {
                     pxs_log_conn(s, LOG_WARN, "h2_carrier_goaway", cid, 0, 0, frc);
+                    pxs_carrier_drain_tx(s, cid);
+                    if (c->state != PX_ST_FREE) pxs_enter_drain_close(s, cid);
+                    return;
+                }
+            }
+        } else if (c->srv_ssh && (c->c2u.len > 0 || (c->srv_ssh->rx_len > 0 && !c->srv_ssh->rx_paused))) {
+            long sp = PX_SSH_RX_CAP - c->srv_ssh->rx_len;
+            long take = c->c2u.len < sp ? c->c2u.len : sp;
+            long before_rx = c->srv_ssh->rx_len;
+            int frc;
+            if (take < 0) take = 0;
+            if (take > 0 || (c->srv_ssh->rx_len > 0 && !c->srv_ssh->rx_paused)) {
+                frc = px_ssh_feed(c->srv_ssh, take > 0 ? c->c2u.data + c->c2u.off : 0, take);
+                if (take > 0) { buf_consume(&c->c2u, take); progress = 1; }
+                if (c->srv_ssh->rx_len < before_rx + take) progress = 1;
+                if (c->srv_ssh->refused_non_tunnel > c->ssh_refused_logged) {
+                    c->ssh_refused_logged = c->srv_ssh->refused_non_tunnel;
+                    pxs_log_conn(s, LOG_WARN, "ssh_refused_non_tunnel", cid, 0, 0, -EACCES);
+                }
+                if (frc < 0 && c->srv_ssh->closed) {
+                    pxs_log_conn(s, LOG_WARN, "ssh_carrier_closed", cid, 0, 0, frc);
                     pxs_carrier_drain_tx(s, cid);
                     if (c->state != PX_ST_FREE) pxs_enter_drain_close(s, cid);
                     return;
@@ -1976,6 +2139,51 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                     pxs_begin_target(s, ch_cid, PX_DP_H2_CONNECT, host, port, 0, 0, 1);
                 }
             }
+        } else if (c->srv_ssh && c->srv_ssh->authed) {
+            /* Handle optional tcpip-forward request (only allowed when u->allow_bind == 1) */
+            if (c->srv_ssh->has_fwd_req) {
+                if (!u->allow_bind || c->ssh_fwd_fd >= 0) {
+                    px_ssh_reply_tcpip_forward(c->srv_ssh, 0, 0);
+                } else {
+                    sy_addr_t fba, fla;
+                    const char *bh = (c->srv_ssh->fwd_req_addr[0] &&
+                                      !mm_same(c->srv_ssh->fwd_req_addr, "0.0.0.0", 7))
+                                     ? c->srv_ssh->fwd_req_addr : "127.0.0.1";
+                    int ffd = -1;
+                    if (pxs_bind_addr(bh, c->srv_ssh->fwd_req_port, &fba) == 0) {
+                        ffd = sy_tcp_listen_at(&fba, 16, SY_LISTEN_REUSEADDR);
+                    }
+                    if (ffd >= 0) {
+                        px_set_nonblock(ffd);
+                        if (px_ev_add(&s->ev, ffd, PX_EV_READ, PX_TAG_SSH_FWD, cid) == 0) {
+                            int bp = (sy_sock_local(ffd, &fla) == 0) ? fla.port : c->srv_ssh->fwd_req_port;
+                            c->ssh_fwd_fd = ffd;
+                            c->ssh_fwd_port = bp;
+                            px_ssh_reply_tcpip_forward(c->srv_ssh, 1, bp);
+                            pxs_log_conn(s, LOG_INFO, "ssh_tcpip_forward_listening", cid, bh, bp, 0);
+                        } else {
+                            sy_close(ffd);
+                            px_ssh_reply_tcpip_forward(c->srv_ssh, 0, 0);
+                        }
+                    } else {
+                        px_ssh_reply_tcpip_forward(c->srv_ssh, 0, 0);
+                    }
+                }
+                progress = 1;
+            }
+            for (;;) {
+                px_ssh_chan_t *sch = px_ssh_accept_channel(c->srv_ssh);
+                int ch_cid;
+                if (!sch) break;
+                progress = 1;
+                ch_cid = pxs_alloc_virtual_child(s, cid, sch->local_id, 0);
+                if (ch_cid < 0) {
+                    px_ssh_chan_close(c->srv_ssh, sch->local_id);
+                    px_ssh_chan_free(c->srv_ssh, sch->local_id);
+                    continue;
+                }
+                pxs_begin_target(s, ch_cid, PX_DP_SSH_DIRECT, sch->target_host, sch->target_port, 0, 0, 1);
+            }
         }
 
         /* 3. Pump data between carrier streams and their virtual child connections in a drain loop */
@@ -2035,6 +2243,21 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                                 else if (r != -EAGAIN) { pxs_close_conn(s, j); ch = 0; break; }
                             }
                         }
+                    } else if (c->srv_ssh) {
+                        if (ch->u2c.len > 0) {
+                            long bu = ch->u2c.len;
+                            if (pxs_flush_cli_tx(ch) < 0) { pxs_close_conn(s, j); ch = 0; break; }
+                            if (ch->u2c.len < bu) { ch_prog = 1; progress = 1; }
+                        }
+                        buf_compact(&ch->c2u);
+                        long sp = buf_space(&ch->c2u);
+                        if (sp > 0) {
+                            long r = px_ssh_chan_read(c->srv_ssh, ch->stream_sid,
+                                                      ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
+                            if (r > 0) { ch->c2u.len += r; ch->last_ms = now; ch_prog = 1; progress = 1; }
+                            else if (r == 0) { ch->cli_eof = 1; ch_prog = 1; }
+                            else if (r != -EAGAIN) { pxs_close_conn(s, j); ch = 0; break; }
+                        }
                     }
                 }
                 if (!ch) break;
@@ -2068,9 +2291,46 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
     if (c->state != PX_ST_FREE && c->cli_eof && c->u2c.len == 0 &&
         (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0) &&
         (!c->srv_mux || c->srv_mux->tx_len == 0) &&
-        (!c->srv_h2 || c->srv_h2->tx_len == 0)) {
+        (!c->srv_h2 || c->srv_h2->tx_len == 0) &&
+        (!c->srv_ssh || c->srv_ssh->tx_len == 0)) {
         pxs_close_conn(s, cid);
     }
+}
+
+static void pxs_enter_ssh_carrier(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+    const px_url_t *u = &svc->cfg.listener;
+    px_ssh_cfg_t scfg;
+    px_ssh_cfg_init(&scfg);
+    scfg.is_server = 1;
+    scfg.allow_bind = u->allow_bind ? 1 : 0;
+    scfg.prefer_aes_gcm = u->ssh_prefer_gcm ? 1 : 0;
+    if (!svc->has_ssh_hostkey) { pxs_close_conn(s, cid); return; }
+    mm_copy(scfg.host_priv, 32, svc->ssh_host_priv, 32);
+    mm_copy(scfg.host_pub, 32, svc->ssh_host_pub, 32);
+    scfg.has_hostkey = 1;
+    if (u->has_auth) {
+        long ul = tx_len(u->user, (long)sizeof(scfg.user) - 1);
+        long pl = tx_len(u->pass, (long)sizeof(scfg.pass) - 1);
+        if (ul > 0) { mm_copy(scfg.user, (long)sizeof scfg.user, u->user, ul); scfg.user[ul] = 0; }
+        if (pl > 0) { mm_copy(scfg.pass, (long)sizeof scfg.pass, u->pass, pl); scfg.pass[pl] = 0; scfg.has_pass = 1; }
+    }
+    if (svc->has_ssh_auth_pub) {
+        mm_copy(scfg.auth_pub, 32, svc->ssh_auth_pub, 32);
+        scfg.has_auth_pub = 1;
+    }
+    c->srv_ssh = (px_ssh_t *)mm_zalloc((long)sizeof(px_ssh_t));
+    if (!c->srv_ssh || px_ssh_init(c->srv_ssh, &scfg) != 0) {
+        cs_ct_wipe(&scfg, (long)sizeof scfg);
+        if (c->srv_ssh) { mm_free(c->srv_ssh); c->srv_ssh = 0; }
+        pxs_close_conn(s, cid);
+        return;
+    }
+    cs_ct_wipe(&scfg, (long)sizeof scfg);
+    c->state = PX_ST_SSH_CARRIER;
+    c->last_ms = sy_now_ms();
+    pxs_carrier_pump(s, cid);
 }
 
 static void pxs_enter_mux_carrier(px_srv_t *s, int cid) {
@@ -2155,6 +2415,9 @@ static void pxs_enter_post_pp(px_srv_t *s, int cid) {
         c->state = PX_ST_SNI_HELLO;
     } else if (u->handler == PX_H_SS) {
         c->state = PX_ST_SS_HDR;
+    } else if (u->handler == PX_H_SSH) {
+        pxs_enter_ssh_carrier(s, cid);
+        return;
     } else {
         c->state = PX_ST_SNIFF;
     }
@@ -2346,6 +2609,9 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_SNI_HELLO;
             } else if (u->handler == PX_H_SS) {
                 c->state = PX_ST_SS_HDR;
+            } else if (u->handler == PX_H_SSH) {
+                pxs_enter_ssh_carrier(s, cid);
+                return;
             } else {
                 c->state = PX_ST_SNIFF;
             }
@@ -2448,6 +2714,9 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_SNI_HELLO;
             } else if (u->handler == PX_H_SS) {
                 c->state = PX_ST_SS_HDR;
+            } else if (u->handler == PX_H_SSH) {
+                pxs_enter_ssh_carrier(s, cid);
+                return;
             } else {
                 c->state = PX_ST_SNIFF;
             }
@@ -2784,6 +3053,8 @@ static void pxs_check_relay_done(px_srv_t *s, int cid) {
             } else if (p->state == PX_ST_H2_CARRIER && p->srv_h2 && !p->srv_h2->closed) {
                 if (c->is_grpc_stream) px_h2_send_grpc_trailers(p->srv_h2, c->stream_sid, "0");
                 else px_h2_stream_write(p->srv_h2, c->stream_sid, 0, 0, 1);
+            } else if (p->state == PX_ST_SSH_CARRIER && p->srv_ssh && !p->srv_ssh->closed) {
+                px_ssh_chan_eof(p->srv_ssh, c->stream_sid);
             }
             c->cli_shut_wr = 1;
             pxs_carrier_drain_tx(s, c->parent_cid);
@@ -2877,6 +3148,7 @@ static void pxs_on_accept(px_srv_t *s, int svc_idx) {
             c->parent_cid = -1;
             c->s5_udp_fd = -1;
             c->s5_bind_fd = -1;
+            c->ssh_fwd_fd = -1;
             c->peer_addr = peer;
             c->orig_peer_addr = peer;
             c->sel_target_idx = -1;
@@ -3247,6 +3519,7 @@ static void pxs_on_mgmt_accept(px_srv_t *s, int is_metrics) {
             c->parent_cid = -1;
             c->s5_udp_fd = -1;
             c->s5_bind_fd = -1;
+            c->ssh_fwd_fd = -1;
             c->sel_target_idx = -1;
             c->rtcp_slot = -1;
             c->ing_rule_idx = -1;
@@ -3271,8 +3544,9 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
 
     if ((revents & PX_EV_WRITE) &&
         (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0) ||
-         (c->srv_mux && c->srv_mux->tx_len > 0) || (c->srv_h2 && c->srv_h2->tx_len > 0))) {
-        if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER) {
+         (c->srv_mux && c->srv_mux->tx_len > 0) || (c->srv_h2 && c->srv_h2->tx_len > 0) ||
+         (c->srv_ssh && c->srv_ssh->tx_len > 0))) {
+        if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER || c->state == PX_ST_SSH_CARRIER) {
             pxs_carrier_drain_tx(s, cid);
             if (c->state == PX_ST_FREE) return;
             c->last_ms = sy_now_ms();
@@ -3398,7 +3672,7 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
                 pxs_step_mgmt(s, cid);
                 return;
             }
-            if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER) {
+            if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER || c->state == PX_ST_SSH_CARRIER) {
                 pxs_carrier_pump(s, cid);
                 return;
             }
@@ -3602,26 +3876,32 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
         if (lim) lim_b = px_lim_budget(lim, &c->peer_addr, 1, now, &lim_w);
         if (c->up_stream) {
             px_up_stream_t *st = c->up_stream;
-            if (st->wire_rx_off > 0 && st->wire_rx_len > 0) {
-                mm_move(st->wire_rx, PX_STREAM_BUF_CAP, st->wire_rx + st->wire_rx_off, st->wire_rx_len);
-                st->wire_rx_off = 0;
-            } else if (st->wire_rx_len == 0) {
-                st->wire_rx_off = 0;
-            }
-            long sp = PX_STREAM_BUF_CAP - st->wire_rx_len;
-            if (lim && lim_b >= 0 && lim_b < sp) sp = lim_b;
-            if (sp > 0) {
-                long r = sy_recv(c->up_fd, st->wire_rx + st->wire_rx_len, sp);
-                if (r > 0) {
-                    st->wire_rx_len += r;
-                    c->last_ms = lim ? now : sy_now_ms();
-                    if (lim) px_lim_charge(lim, &c->peer_addr, 1, r, c->last_ms);
-                    if (c->svc_idx >= 0) px_metrics_on_bytes(&s->metrics, c->svc_idx, 0, r);
-                } else if (r == 0) {
-                    st->peer_eof = 1;
-                } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
-                    pxs_close_conn(s, cid);
-                    return;
+            if (st->is_udp) {
+                if (px_stream_kcp_recv_udp(st, sy_now_ms()) > 0) {
+                    c->last_ms = sy_now_ms();
+                }
+            } else {
+                if (st->wire_rx_off > 0 && st->wire_rx_len > 0) {
+                    mm_move(st->wire_rx, PX_STREAM_BUF_CAP, st->wire_rx + st->wire_rx_off, st->wire_rx_len);
+                    st->wire_rx_off = 0;
+                } else if (st->wire_rx_len == 0) {
+                    st->wire_rx_off = 0;
+                }
+                long sp = PX_STREAM_BUF_CAP - st->wire_rx_len;
+                if (lim && lim_b >= 0 && lim_b < sp) sp = lim_b;
+                if (sp > 0) {
+                    long r = sy_recv(c->up_fd, st->wire_rx + st->wire_rx_len, sp);
+                    if (r > 0) {
+                        st->wire_rx_len += r;
+                        c->last_ms = lim ? now : sy_now_ms();
+                        if (lim) px_lim_charge(lim, &c->peer_addr, 1, r, c->last_ms);
+                        if (c->svc_idx >= 0) px_metrics_on_bytes(&s->metrics, c->svc_idx, 0, r);
+                    } else if (r == 0) {
+                        st->peer_eof = 1;
+                    } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
                 }
             }
             if (pxs_drain_stream_app(c) < 0) {
@@ -3682,6 +3962,126 @@ static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
         if (svc->cfg.admission && svc->cfg.admission->enabled &&
             !px_admission_allow(svc->cfg.admission, &from)) {
             continue; /* Anti-amplification: drop silently with zero reply */
+        }
+
+        if (u->listener == PX_L_KCP) {
+            /* KCP UDP transport listener:
+             * Anti-amplification & cross-session replay invariant:
+             * validate framing + per-session-salt AEAD BEFORE allocating any session;
+             * reject previously seen session salts on new sessions (insert only post-auth). */
+            unsigned conv = 0;
+            unsigned char pkt_salt[PX_KCP_SALT_LEN];
+            int cid = -1, k, is_new_kcp = 0;
+            if (px_kcp_probe_packet(u->kcp_crypt, u->kcp_key, s->udp_pkt, r, &conv, pkt_salt) != 0) {
+                s->total_rejected++;
+                continue;
+            }
+            for (k = 0; k < PX_SRV_MAX_CONNS; k++) {
+                px_conn_t *kc = &s->conns[k];
+                if (kc->state != PX_ST_FREE && kc->srv_kcp && kc->svc_idx == svc_idx &&
+                    kc->kcp_conv == conv && kc->kcp_peer.port == from.port &&
+                    kc->kcp_peer.family == from.family &&
+                    mm_same(kc->kcp_peer.ip, from.ip, from.family == SY_AF_INET6 ? 16 : 4)) {
+                    cid = k;
+                    break;
+                }
+            }
+            if (cid < 0) {
+                int lim = (u->max_conns > 0 && u->max_conns < s->max_conns) ? u->max_conns : s->max_conns;
+                if (u->kcp_crypt != 0 && svc->kcp_replay &&
+                    px_kcp_salt_replay_seen(svc->kcp_replay, pkt_salt)) {
+                    s->total_rejected++;
+                    continue; /* Cross-session replay rejected silently (0 reply bytes) */
+                }
+                if (svc->paused || s->nconns >= lim) { s->total_rejected++; continue; }
+                for (k = 0; k < PX_SRV_MAX_CONNS; k++) {
+                    if (s->conns[k].state == PX_ST_FREE) { cid = k; break; }
+                }
+                if (cid < 0) { s->total_rejected++; continue; }
+                if (u->kcp_crypt != 0 && !svc->kcp_replay) {
+                    svc->kcp_replay = (px_kcp_salt_replay_t *)mm_zalloc((long)sizeof(px_kcp_salt_replay_t));
+                    if (!svc->kcp_replay) { s->total_rejected++; continue; }
+                    px_kcp_salt_replay_init(svc->kcp_replay);
+                }
+                {
+                    px_conn_t *kc = &s->conns[cid];
+                    px_kcp_t *kcp = (px_kcp_t *)mm_zalloc((long)sizeof(px_kcp_t));
+                    if (!kcp || px_kcp_init(kcp, conv, 1) != 0) {
+                        if (kcp) mm_free(kcp);
+                        continue;
+                    }
+                    if (u->kcp_mtu > 0) px_kcp_set_mtu(kcp, u->kcp_mtu);
+                    if (u->kcp_crypt != 0 &&
+                        px_kcp_set_crypt(kcp, u->kcp_crypt, u->kcp_key, tx_len(u->kcp_key, 128)) != 0) {
+                        px_kcp_free(kcp); mm_free(kcp);
+                        continue;
+                    }
+                    pxs_zero(kc, (long)sizeof(*kc));
+                    kc->svc_idx = svc_idx;
+                    kc->cli_fd = -1;
+                    kc->up_fd = -1;
+                    kc->parent_cid = -1;
+                    kc->s5_udp_fd = -1;
+                    kc->s5_bind_fd = -1;
+                    kc->ssh_fwd_fd = -1;
+                    kc->sel_target_idx = -1;
+                    kc->rtcp_slot = -1;
+                    kc->ing_rule_idx = -1;
+                    kc->ing_node_idx = -1;
+                    kc->srv_owner = s;
+                    kc->srv_kcp = kcp;
+                    kc->kcp_conv = conv;
+                    kc->kcp_peer = from;
+                    kc->peer_addr = from;
+                    kc->orig_peer_addr = from;
+                    kc->last_ms = now;
+                    kc->deadline_ms = now + (u->timeout_ms > 0 ? u->timeout_ms : 10000);
+                    s->nconns++;
+                    s->total_accepted++;
+                    px_metrics_on_accept(&s->metrics, svc_idx);
+                    is_new_kcp = 1;
+                    if (u->handler == PX_H_TCP) pxs_begin_tcp_fwd(s, cid);
+                    else if (u->handler == PX_H_SOCKS5) kc->state = PX_ST_S5_GREET;
+                    else if (u->handler == PX_H_SOCKS4) kc->state = PX_ST_S4_REQ;
+                    else if (u->handler == PX_H_HTTP) kc->state = PX_ST_HTTP_HDR;
+                    else if (u->handler == PX_H_SS) kc->state = PX_ST_SS_HDR;
+                    else if (u->handler == PX_H_SSH) pxs_enter_ssh_carrier(s, cid);
+                    else kc->state = PX_ST_SNIFF;
+                }
+            }
+            {
+                px_conn_t *kc = &s->conns[cid];
+                if (kc->state == PX_ST_FREE || !kc->srv_kcp) continue;
+                if (px_kcp_input(kc->srv_kcp, s->udp_pkt, r, now) < 0) {
+                    s->total_rejected++;
+                    continue;
+                }
+                if (is_new_kcp && u->kcp_crypt != 0 && svc->kcp_replay) {
+                    px_kcp_salt_replay_insert(svc->kcp_replay, pkt_salt);
+                }
+                kc->last_ms = now;
+                for (;;) {
+                    buf_compact(&kc->c2u);
+                    long sp = buf_space(&kc->c2u);
+                    long kr;
+                    if (sp <= 0) break;
+                    kr = px_kcp_recv(kc->srv_kcp, kc->c2u.data + kc->c2u.off + kc->c2u.len, sp);
+                    if (kr <= 0) break;
+                    kc->c2u.len += kr;
+                    if (kc->state == PX_ST_SSH_CARRIER) {
+                        pxs_carrier_pump(s, cid);
+                    } else if (kc->state == PX_ST_RELAY) {
+                        if (pxs_pump_cli_to_up(kc) < 0) { pxs_close_conn(s, cid); break; }
+                    } else if (kc->state != PX_ST_DNS_WAIT) {
+                        pxs_step_handshake(s, cid);
+                    }
+                    if (kc->state == PX_ST_FREE) break;
+                }
+                if (kc->state != PX_ST_FREE && kc->srv_kcp) {
+                    pxs_kcp_flush_srv(s, kc, now);
+                }
+            }
+            continue;
         }
 
         if (u->handler == PX_H_SSU) {
@@ -3939,7 +4339,8 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
             }
             if (c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL &&
                 c->state != PX_ST_S5_BIND_WAIT && c->state != PX_ST_RTCP_BIND_WAIT &&
-                c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER) {
+                c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER &&
+                c->state != PX_ST_SSH_CARRIER) {
                 if (now >= c->deadline_ms) {
                     pxs_log_conn(s, LOG_WARN, "handshake_timeout", i, 0, 0, -ETIMEDOUT);
                     pxs_close_conn(s, i);
@@ -3978,6 +4379,39 @@ static void pxs_on_dns_tcp(px_srv_t *s, int slot_idx, int revents) {
     }
 }
 
+static void pxs_on_ssh_fwd(px_srv_t *s, int carrier_cid) {
+    px_conn_t *p;
+    if (carrier_cid < 0 || carrier_cid >= PX_SRV_MAX_CONNS) return;
+    p = &s->conns[carrier_cid];
+    if (p->state != PX_ST_SSH_CARRIER || !p->srv_ssh || p->ssh_fwd_fd < 0) return;
+    for (;;) {
+        sy_addr_t peer;
+        int afd = px_tcp_accept_nb(p->ssh_fwd_fd, &peer);
+        long sid;
+        int ch_cid;
+        if (afd == -EAGAIN || afd == -EWOULDBLOCK) break;
+        if (afd < 0) break;
+        sid = px_ssh_open_forwarded_tcpip(p->srv_ssh, "127.0.0.1", p->ssh_fwd_port, "127.0.0.1", peer.port);
+        if (sid <= 0) { sy_close(afd); continue; }
+        ch_cid = pxs_alloc_virtual_child(s, carrier_cid, (unsigned)sid, 0);
+        if (ch_cid < 0) {
+            px_ssh_chan_close(p->srv_ssh, (unsigned)sid);
+            px_ssh_chan_free(p->srv_ssh, (unsigned)sid);
+            sy_close(afd);
+            continue;
+        }
+        px_set_nonblock(afd);
+        if (px_ev_add(&s->ev, afd, PX_EV_READ, PX_TAG_CONN_UP, ch_cid) != 0) {
+            sy_close(afd);
+            pxs_close_conn(s, ch_cid);
+            continue;
+        }
+        s->conns[ch_cid].up_fd = afd;
+        s->conns[ch_cid].state = PX_ST_RELAY;
+        pxs_carrier_drain_tx(s, carrier_cid);
+    }
+}
+
 /* Advance the reactor by one poll cycle (up to TIMEOUT_MS). Returns >=0 or <0 on fatal error. */
 int px_srv_step(px_srv_t *s, long timeout_ms) {
     px_ev_ready_t rd[PX_EV_MAX];
@@ -3993,6 +4427,9 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
     }
     for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
         px_conn_t *c = &s->conns[i];
+        if (c->state != PX_ST_FREE && (c->srv_kcp || (c->up_stream && c->up_stream->is_udp))) {
+            if (wait_ms > 10) wait_ms = 10;
+        }
         if (c->state == PX_ST_RELAY && (c->lim_paused_cli || c->lim_paused_up)) {
             px_limiter_t *lim = s->svcs[c->svc_idx].cfg.limiter;
             if (lim) {
@@ -4025,7 +4462,44 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
         else if (rd[i].tag == PX_TAG_DNS_TCP) pxs_on_dns_tcp(s, rd[i].aux, rd[i].revents);
         else if (rd[i].tag == PX_TAG_API_LISTEN) pxs_on_mgmt_accept(s, 0);
         else if (rd[i].tag == PX_TAG_METRICS_LISTEN) pxs_on_mgmt_accept(s, 1);
+        else if (rd[i].tag == PX_TAG_SSH_FWD) pxs_on_ssh_fwd(s, rd[i].aux);
     }
+
+    /* Drive KCP ARQ periodic updates/retransmissions on active KCP listeners & upstream streams. */
+    now = sy_now_ms();
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        px_conn_t *c = &s->conns[i];
+        if (c->state == PX_ST_FREE) continue;
+        if (c->srv_kcp) {
+            px_kcp_update(c->srv_kcp, now);
+            if (c->u2c.len > 0) pxs_flush_cli_tx(c);
+            pxs_kcp_flush_srv(s, c, now);
+            if (c->state != PX_ST_FREE && c->srv_kcp && px_kcp_rx_avail(c->srv_kcp) > 0) {
+                buf_compact(&c->c2u);
+                long sp = buf_space(&c->c2u);
+                if (sp > 0) {
+                    long kr = px_kcp_recv(c->srv_kcp, c->c2u.data + c->c2u.off + c->c2u.len, sp);
+                    if (kr > 0) {
+                        c->c2u.len += kr;
+                        if (c->state == PX_ST_SSH_CARRIER) pxs_carrier_pump(s, i);
+                        else if (c->state == PX_ST_RELAY) {
+                            if (pxs_pump_cli_to_up(c) < 0) pxs_close_conn(s, i);
+                        } else if (c->state != PX_ST_DNS_WAIT) pxs_step_handshake(s, i);
+                    }
+                }
+            }
+        }
+        if (c->state != PX_ST_FREE && c->up_stream && c->up_stream->is_udp) {
+            px_stream_kcp_tick(c->up_stream, now);
+            if (c->state == PX_ST_RELAY && c->c2u.len > 0) {
+                if (pxs_pump_cli_to_up(c) < 0) { pxs_close_conn(s, i); continue; }
+            }
+            if (c->state == PX_ST_RELAY && px_stream_has_buffered_rx(c->up_stream)) {
+                if (pxs_pump_up_to_cli(c) < 0) pxs_close_conn(s, i);
+            }
+        }
+    }
+
 
     now = sy_now_ms();
     /* Advance async DNS timers / server failover. */

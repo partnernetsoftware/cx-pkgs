@@ -38,16 +38,16 @@ The mainline goal of `px` is complete parity with the GOST v3 (`gost.run`) proto
 
 Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in weighted progress), `Planned` (scheduled by phase).
 
-### 2.0 Parity Summary (updated at the close of each phase; P4a)
+### 2.0 Parity Summary (updated at the close of each phase; P4b)
 
 | Category | Total | Strict Done (1.0) | Partial (0.5) | Planned (0.0) | Strict % | Weighted % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Handlers | 21 | 10 | 1 | 10 | 47.6% | 50.0% |
-| Listeners | 27 | 10 | 0 | 17 | 37.0% | 37.0% |
-| Dialers | 21 | 9 | 0 | 12 | 42.9% | 42.9% |
-| Connectors | 11 | 7 | 1 | 3 | 63.6% | 68.2% |
+| Handlers | 21 | 11 | 1 | 9 | 52.4% | 54.8% |
+| Listeners | 27 | 12 | 1 | 14 | 44.4% | 46.3% |
+| Dialers | 21 | 12 | 0 | 9 | 57.1% | 57.1% |
+| Connectors | 11 | 8 | 1 | 2 | 72.7% | 77.3% |
 | Core Mechanisms | 19 | 11 | 5 | 3 | 57.9% | 71.1% |
-| **Total** | **99** | **47** | **7** | **45** | **47.5%** | **51.0%** |
+| **Total** | **99** | **54** | **8** | **37** | **54.5%** | **58.6%** |
 
 ### 2.1 Handlers (21 / 21 GOST v3 Handlers)
 
@@ -68,7 +68,7 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `dns` | DNS proxy/forwarder (UDP/TCP/DoT/DoH upstream + cache) | Planned | P3 |
 | `ss` | Shadowsocks TCP server (AEAD + 2022 SIP022; replay filter, zero weak ciphers, clock-skew WARN) | Done | P4a |
 | `ssu` | Shadowsocks UDP relay server (AEAD + 2022 SIP022; anti-amplification silent drop, 64-bit replay window) | Done | P4a |
-| `sshd` | SSH port-forwarding server (`direct-tcpip`, `tcpip-forward`) | Planned | P4 |
+| `sshd` | SSH tunnel-only server (`direct-tcpip`, opt-in `tcpip-forward`; refuses session/exec/shell/subsystem; Ed25519 0600 hostkey; constant-time auth with 3-fail cap) | Done | P4b |
 | `red` | Transparent TCP redirect handler (`SO_ORIGINAL_DST` / `TPROXY`) | Planned | P4 |
 | `redu` | Transparent UDP redirect handler (`TPROXY` / `IP_RECVORIGDSTADDR`) | Planned | P4 |
 | `masque` | HTTP/3 CONNECT-UDP / CONNECT-IP proxy (RFC 9298 / RFC 9484) | Planned | P5 |
@@ -95,9 +95,9 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `ohttp` | Obfs-HTTP listener | Planned | P3 |
 | `otls` | Obfs-TLS listener | Planned | P3 |
 | `pht` | Plain HTTP Tunnel listener (long-poll HTTP/1.1 tunnel) | Planned | P4 |
-| `kcp` | KCP reliable-UDP listener | Planned | P4 |
-| `ssh` | SSH reverse-tunnel listener | Planned | P4 |
-| `sshd` | SSH server listener | Planned | P4 |
+| `kcp` | KCP reliable-UDP listener (ARQ + optional AEAD + anti-amplification zero-reply probe) | Done | P4b |
+| `ssh` | SSH reverse-tunnel listener (`tcpip-forward` / `forwarded-tcpip` server+client core Done; standalone CLI `-L ssh://` sugar deferred) | Partial | P4b |
+| `sshd` | SSH server listener (`sshd://`, `sshd+kcp://`, composable over TLS/WS) | Done | P4b |
 | `red` | Transparent TCP listener | Planned | P4 |
 | `redu` | Transparent UDP listener | Planned | P4 |
 | `quic` | QUIC v1 (RFC 9000) listener | Planned | P5 |
@@ -124,9 +124,9 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `ohttp` | Obfs-HTTP client dialer | Planned | P3 |
 | `otls` | Obfs-TLS client dialer | Planned | P3 |
 | `pht` | Plain HTTP Tunnel client dialer | Planned | P4 |
-| `kcp` | KCP client dialer | Planned | P4 |
-| `ssh` | SSH client dialer | Planned | P4 |
-| `sshd` | SSHD tunnel dialer | Planned | P4 |
+| `kcp` | KCP client dialer (reliable UDP ARQ + optional AEAD) | Done | P4b |
+| `ssh` | SSH client dialer (`curve25519-sha256`, Ed25519 fail-closed hostkey pin, ChaCha20/AES-GCM, password & Ed25519 pubkey) | Done | P4b |
+| `sshd` | SSHD tunnel dialer (`ssh://`, `ssh+kcp://`, multi-hop composable) | Done | P4b |
 | `quic` | QUIC v1 client dialer | Planned | P5 |
 | `http3` | HTTP/3 client dialer | Planned | P5 |
 | `h3-masque` | HTTP/3 MASQUE (CONNECT-UDP/IP) dialer | Planned | P5 |
@@ -146,7 +146,7 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `http2` | HTTP/2 CONNECT client connector | Done | P3b-1 |
 | `ss` | Shadowsocks TCP client connector (AEAD + 2022; composable over TLS/WS/WSS/mux/H2/gRPC) | Done | P4a |
 | `ssu` | Shadowsocks UDP client connector (AEAD + 2022; SIP004 & SIP022 AES-ECB/GCM + XChaCha20) | Done | P4a |
-| `sshd` | SSH `direct-tcpip` client connector | Planned | P4 |
+| `sshd` | SSH `direct-tcpip` client connector | Done | P4b |
 | `masque` | MASQUE CONNECT-UDP / CONNECT-IP connector | Planned | P5 |
 
 ### 2.5 Core Mechanisms & Control Plane (GOST v3 Architecture Concepts)

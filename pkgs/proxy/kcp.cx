@@ -1,0 +1,1101 @@
+/* proxy.kcp -- Clean-room KCP ARQ transport with optional AEAD packet wrapper (pure cx).
+ *
+ * Wire specification (public KCP ARQ 24-byte little-endian header):
+ *   [conv:4_le][cmd:1][frg:1][wnd:2_le][ts:4_le][sn:4_le][una:4_le][len:4_le][data:len]
+ *   Commands: 81=PUSH, 82=ACK, 83=WASK, 84=WINS.
+ *
+ * Optional AEAD packet wrapper (when crypt != NONE):
+ *   [nonce:12 (sy_random)][AEAD_Seal(subkey, nonce, "", kcp_dgram)][tag:16]
+ *   Key derivation: HKDF-SHA256(salt="px-kcp-v1", ikm=psk, info=suite_name).
+ *
+ * Security & DoS invariants:
+ *   - Pure cx, zero libc, zero #include, zero platform #if.
+ *   - Bounded queues (PX_KCP_MAX_SEG=128) and hard MTU cap (512..1400).
+ *   - UDP anti-amplification (2:cc mandatory): unauthenticated or invalid datagrams are
+ *     silently dropped with ZERO reply bytes; prior to peer authentication, cumulative
+ *     emitted bytes never exceed received valid bytes.
+ */
+#pragma cx module kcp
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use crypto.sha256
+#pragma cx use crypto.hkdf
+#pragma cx use crypto.gcm
+#pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.ct
+#pragma cx use sys.syscall
+
+enum {
+    PX_KCP_MTU_MAX      = 1400,
+    PX_KCP_MAX_SEG      = 128,
+    PX_KCP_MAX_ACKS     = 128,
+    PX_KCP_OUT_CAP      = 64,
+    PX_KCP_OUT_PKT_MAX  = 1460,
+    PX_KCP_SALT_LEN     = 16,
+    PX_KCP_REPLAY_CAP   = 256,
+
+    PX_KCP_CRYPT_NONE     = 0,
+    PX_KCP_CRYPT_AES128   = 1,
+    PX_KCP_CRYPT_AES256   = 2,
+    PX_KCP_CRYPT_CHACHA20 = 3,
+
+    PX_KCP_ERR_PROTO    = -3401,
+    PX_KCP_ERR_AUTH     = -3402,
+    PX_KCP_ERR_CONV     = -3403,
+    PX_KCP_ERR_REPLAY   = -3404,
+    PX_KCP_ERR_FLOW     = -3405
+};
+
+static const int PX_KCP_CMD_PUSH     = 81;
+static const int PX_KCP_CMD_ACK      = 82;
+static const int PX_KCP_CMD_WASK     = 83;
+static const int PX_KCP_CMD_WINS     = 84;
+static const int PX_KCP_OVERHEAD     = 24;
+static const int PX_KCP_AEAD_OVHD    = 44;   /* 16B session salt + 12B nonce + 16B tag */
+static const unsigned long long PX_KCP_MAX_PKTS = 0x80000000ULL; /* 2^31 packets per session subkey */
+static const int PX_KCP_MTU_MIN      = 512;
+static const int PX_KCP_MTU_DEF      = 1350;
+static const int PX_KCP_RTO_NDL      = 30;
+static const int PX_KCP_RTO_MIN      = 100;
+static const int PX_KCP_RTO_DEF      = 200;
+static const int PX_KCP_RTO_MAX      = 15000;
+static const int PX_KCP_PROBE_INIT   = 1000;
+static const int PX_KCP_PROBE_LIMIT  = 30000;
+
+typedef struct {
+    unsigned sn;
+    unsigned ts;
+    unsigned rto;
+    unsigned fastack;
+    unsigned xmit;
+    long resendts;
+    int len;
+    int off;
+    unsigned char *data;
+} px_kcp_seg_t;
+
+typedef struct {
+    unsigned sn;
+    unsigned ts;
+} px_kcp_ack_t;
+
+typedef struct {
+    int len;
+    unsigned char data[PX_KCP_OUT_PKT_MAX];
+} px_kcp_pkt_t;
+
+typedef struct {
+    unsigned conv;
+    int is_server;
+    int conv_locked;
+    int mtu;
+    int mss;
+    int nodelay;
+    int interval;
+    int fastresend;
+    int nocwnd;
+    int snd_wnd;
+    int rcv_wnd;
+    int rmt_wnd;
+    int cwnd;
+    int ssthresh;
+    int incr;
+
+    unsigned snd_una;
+    unsigned snd_nxt;
+    unsigned rcv_nxt;
+
+    int rx_rttval;
+    int rx_srtt;
+    int rx_rto;
+    int rx_minrto;
+
+    long current_ms;
+    long ts_flush;
+    long ts_probe;
+    long probe_wait;
+    unsigned probe;
+    int updated;
+    long last_rx_ms;
+
+    /* Optional AEAD packet encryption (per-session random 16B salt -> HKDF subkey + directional monotonic nonce) */
+    int crypt;
+    int key_len;
+    unsigned char master_prk[32];
+    unsigned char sess_salt[PX_KCP_SALT_LEN];
+    int has_sess_salt;
+    unsigned char key[32];
+    unsigned long long tx_seq;       /* 1..PX_KCP_MAX_PKTS-1 monotonic packet counter */
+    int rx_win_init;
+    unsigned long long rx_max_seq;
+    unsigned long long rx_bitmap[16]; /* 1024-packet sliding anti-replay window */
+    int closed;
+
+    /* Anti-amplification tracking */
+    int peer_authed;
+    long unauthed_rx_bytes;
+    long unauthed_tx_bytes;
+    long dropped_bad_pkts;
+
+    /* Bounded segment queues */
+    px_kcp_seg_t snd_queue[PX_KCP_MAX_SEG];
+    int nsnd_que;
+    px_kcp_seg_t snd_buf[PX_KCP_MAX_SEG];
+    int nsnd_buf;
+    px_kcp_seg_t rcv_buf[PX_KCP_MAX_SEG];
+    int nrcv_buf;
+    px_kcp_seg_t rcv_queue[PX_KCP_MAX_SEG];
+    int nrcv_que;
+
+    px_kcp_ack_t acks[PX_KCP_MAX_ACKS];
+    int nacks;
+
+    /* Outbound UDP datagram ring (heap-allocated on init) */
+    px_kcp_pkt_t *out_ring;
+    int out_head;
+    int out_count;
+} px_kcp_t;
+
+/* Bounded post-auth cross-session salt replay filter (256 slots) */
+typedef struct {
+    unsigned char salts[PX_KCP_REPLAY_CAP][PX_KCP_SALT_LEN];
+    unsigned char used[PX_KCP_REPLAY_CAP];
+    int head;
+} px_kcp_salt_replay_t;
+
+static void pxk_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static unsigned pxk_le16(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static unsigned pxk_le32(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+static void pxk_put_le16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 0xffU);
+    p[1] = (unsigned char)((v >> 8) & 0xffU);
+}
+
+static void pxk_put_le32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v & 0xffU);
+    p[1] = (unsigned char)((v >> 8) & 0xffU);
+    p[2] = (unsigned char)((v >> 16) & 0xffU);
+    p[3] = (unsigned char)((v >> 24) & 0xffU);
+}
+
+static unsigned long long pxk_le64(const unsigned char *p) {
+    unsigned long long lo = (unsigned long long)pxk_le32(p);
+    unsigned long long hi = (unsigned long long)pxk_le32(p + 4);
+    return lo | (hi << 32);
+}
+
+static void pxk_put_le64(unsigned char *p, unsigned long long v) {
+    pxk_put_le32(p, (unsigned)(v & 0xffffffffULL));
+    pxk_put_le32(p + 4, (unsigned)((v >> 32) & 0xffffffffULL));
+}
+
+static int pxk_crypt_info(int crypt, const char **info_out, int *klen_out) {
+    if (crypt == PX_KCP_CRYPT_AES128) { *info_out = "aes-128-gcm"; *klen_out = 16; return 0; }
+    if (crypt == PX_KCP_CRYPT_AES256) { *info_out = "aes-256-gcm"; *klen_out = 32; return 0; }
+    if (crypt == PX_KCP_CRYPT_CHACHA20) { *info_out = "chacha20-poly1305"; *klen_out = 32; return 0; }
+    return -EINVAL;
+}
+
+static void pxk_derive_subkey(const unsigned char master_prk[32], int crypt,
+                              const unsigned char salt[PX_KCP_SALT_LEN],
+                              unsigned char out_key[32], int klen) {
+    unsigned char info[64];
+    const char *alg = "";
+    long alen, pos = 0;
+    int kl = 0;
+    pxk_crypt_info(crypt, &alg, &kl);
+    alen = tx_len(alg, 32);
+    mm_copy(info, 64, "px-kcp-subkey:", 14); pos = 14;
+    mm_copy(info + pos, 64 - pos, alg, alen); pos += alen;
+    mm_copy(info + pos, 64 - pos, salt, PX_KCP_SALT_LEN); pos += PX_KCP_SALT_LEN;
+    cs_hkdf_expand_sha256(master_prk, 32, info, pos, out_key, klen);
+    cs_ct_wipe(info, (long)sizeof info);
+}
+
+static int pxk_rx_win_check(const px_kcp_t *k, unsigned long long seq) {
+    unsigned long long diff;
+    if (seq == 0ULL || seq >= PX_KCP_MAX_PKTS) return -1;
+    if (!k->rx_win_init) return 0;
+    if (seq > k->rx_max_seq) return 0;
+    diff = k->rx_max_seq - seq;
+    if (diff >= 1024ULL) return -1;
+    if ((k->rx_bitmap[diff >> 6] >> (diff & 63ULL)) & 1ULL) return -1;
+    return 0;
+}
+
+static void pxk_rx_win_record(px_kcp_t *k, unsigned long long seq) {
+    if (!k->rx_win_init) {
+        pxk_zero(k->rx_bitmap, (long)sizeof k->rx_bitmap);
+        k->rx_bitmap[0] = 1ULL;
+        k->rx_max_seq = seq;
+        k->rx_win_init = 1;
+        return;
+    }
+    if (seq > k->rx_max_seq) {
+        unsigned long long shift = seq - k->rx_max_seq;
+        if (shift >= 1024ULL) {
+            pxk_zero(k->rx_bitmap, (long)sizeof k->rx_bitmap);
+        } else {
+            int wshift = (int)(shift >> 6);
+            int bshift = (int)(shift & 63ULL);
+            int i;
+            for (i = 15; i >= 0; i--) {
+                unsigned long long v = (i - wshift >= 0) ? k->rx_bitmap[i - wshift] : 0ULL;
+                if (bshift > 0) {
+                    v <<= bshift;
+                    if (i - wshift - 1 >= 0) v |= (k->rx_bitmap[i - wshift - 1] >> (64 - bshift));
+                }
+                k->rx_bitmap[i] = v;
+            }
+        }
+        k->rx_bitmap[0] |= 1ULL;
+        k->rx_max_seq = seq;
+    } else {
+        unsigned long long diff = k->rx_max_seq - seq;
+        if (diff < 1024ULL) k->rx_bitmap[diff >> 6] |= (1ULL << (diff & 63ULL));
+    }
+}
+
+void px_kcp_salt_replay_init(px_kcp_salt_replay_t *r) {
+    if (r) pxk_zero(r, (long)sizeof(*r));
+}
+
+int px_kcp_salt_replay_seen(const px_kcp_salt_replay_t *r, const unsigned char salt[PX_KCP_SALT_LEN]) {
+    int i;
+    if (!r || !salt) return 0;
+    for (i = 0; i < PX_KCP_REPLAY_CAP; i++) {
+        if (r->used[i] && cs_ct_eq(r->salts[i], salt, PX_KCP_SALT_LEN)) return 1;
+    }
+    return 0;
+}
+
+void px_kcp_salt_replay_insert(px_kcp_salt_replay_t *r, const unsigned char salt[PX_KCP_SALT_LEN]) {
+    if (!r || !salt) return;
+    if (px_kcp_salt_replay_seen(r, salt)) return;
+    mm_copy(r->salts[r->head], PX_KCP_SALT_LEN, salt, PX_KCP_SALT_LEN);
+    r->used[r->head] = 1;
+    r->head = (r->head + 1) % PX_KCP_REPLAY_CAP;
+}
+
+static int pxk_itimediff(unsigned later, unsigned earlier) {
+    return (int)(later - earlier);
+}
+
+int px_kcp_parse_crypt(const char *name) {
+    long n;
+    if (!name || !name[0]) return PX_KCP_CRYPT_NONE;
+    n = tx_len(name, 64);
+    if (n == 4 && mm_same(name, "none", 4)) return PX_KCP_CRYPT_NONE;
+    if (n == 11 && mm_same(name, "aes-128-gcm", 11)) return PX_KCP_CRYPT_AES128;
+    if (n == 11 && mm_same(name, "aes-256-gcm", 11)) return PX_KCP_CRYPT_AES256;
+    if (n == 17 && mm_same(name, "chacha20-poly1305", 17)) return PX_KCP_CRYPT_CHACHA20;
+    return -EINVAL;
+}
+
+int px_kcp_init(px_kcp_t *k, unsigned conv, int is_server) {
+    if (!k) return -EINVAL;
+    pxk_zero(k, (long)sizeof(*k));
+    k->out_ring = (px_kcp_pkt_t *)mm_zalloc((long)sizeof(px_kcp_pkt_t) * PX_KCP_OUT_CAP);
+    if (!k->out_ring) return -ENOMEM;
+    k->conv = conv;
+    k->is_server = is_server ? 1 : 0;
+    k->conv_locked = (is_server && conv == 0) ? 0 : 1;
+    k->mtu = PX_KCP_MTU_DEF;
+    k->mss = k->mtu - PX_KCP_OVERHEAD;
+    k->nodelay = 1;
+    k->interval = 20;
+    k->fastresend = 2;
+    k->nocwnd = 1;
+    k->snd_wnd = 64;
+    k->rcv_wnd = 64;
+    k->rmt_wnd = 64;
+    k->cwnd = 64;
+    k->ssthresh = 32;
+    k->rx_rto = PX_KCP_RTO_DEF;
+    k->rx_minrto = PX_KCP_RTO_NDL;
+    return 0;
+}
+
+void px_kcp_free(px_kcp_t *k) {
+    int i;
+    if (!k) return;
+    for (i = 0; i < k->nsnd_que; i++) if (k->snd_queue[i].data) mm_free(k->snd_queue[i].data);
+    for (i = 0; i < k->nsnd_buf; i++) if (k->snd_buf[i].data) mm_free(k->snd_buf[i].data);
+    for (i = 0; i < k->nrcv_buf; i++) if (k->rcv_buf[i].data) mm_free(k->rcv_buf[i].data);
+    for (i = 0; i < k->nrcv_que; i++) if (k->rcv_queue[i].data) mm_free(k->rcv_queue[i].data);
+    if (k->out_ring) mm_free(k->out_ring);
+    cs_ct_wipe(k->master_prk, (long)sizeof k->master_prk);
+    cs_ct_wipe(k->sess_salt, (long)sizeof k->sess_salt);
+    cs_ct_wipe(k->key, (long)sizeof k->key);
+    pxk_zero(k, (long)sizeof(*k));
+}
+
+int px_kcp_set_mtu(px_kcp_t *k, int mtu) {
+    int ovhd;
+    if (!k || mtu < PX_KCP_MTU_MIN || mtu > PX_KCP_MTU_MAX) return -EINVAL;
+    k->mtu = mtu;
+    ovhd = PX_KCP_OVERHEAD + (k->crypt != PX_KCP_CRYPT_NONE ? PX_KCP_AEAD_OVHD : 0);
+    k->mss = k->mtu - ovhd;
+    return 0;
+}
+
+void px_kcp_set_nodelay(px_kcp_t *k, int nodelay, int interval, int resend, int nc) {
+    if (!k) return;
+    k->nodelay = nodelay ? 1 : 0;
+    k->rx_minrto = k->nodelay ? PX_KCP_RTO_NDL : PX_KCP_RTO_MIN;
+    if (interval >= 5 && interval <= 500) k->interval = interval;
+    if (resend >= 0 && resend <= 8) k->fastresend = resend;
+    k->nocwnd = nc ? 1 : 0;
+}
+
+int px_kcp_set_crypt(px_kcp_t *k, int crypt, const char *psk, long psk_len) {
+    const char *info;
+    int klen;
+    if (!k) return -EINVAL;
+    if (crypt == PX_KCP_CRYPT_NONE) {
+        cs_ct_wipe(k->master_prk, (long)sizeof k->master_prk);
+        cs_ct_wipe(k->sess_salt, (long)sizeof k->sess_salt);
+        cs_ct_wipe(k->key, (long)sizeof k->key);
+        k->crypt = PX_KCP_CRYPT_NONE;
+        k->key_len = 0;
+        k->has_sess_salt = 0;
+        k->mss = k->mtu - PX_KCP_OVERHEAD;
+        return 0;
+    }
+    if (!psk || psk_len <= 0) return -EINVAL;
+    if (pxk_crypt_info(crypt, &info, &klen) != 0) return -EINVAL;
+    (void)info;
+
+    cs_hkdf_extract_sha256((const unsigned char *)"px-kcp-v2", 9,
+                           (const unsigned char *)psk, psk_len, k->master_prk);
+    k->crypt = crypt;
+    k->key_len = klen;
+    k->tx_seq = 1ULL;
+    k->rx_win_init = 0;
+    k->rx_max_seq = 0ULL;
+    pxk_zero(k->rx_bitmap, (long)sizeof k->rx_bitmap);
+    k->has_sess_salt = 0;
+    cs_ct_wipe(k->key, (long)sizeof k->key);
+    if (!k->is_server) {
+        if (sy_random(k->sess_salt, PX_KCP_SALT_LEN) != 0) {
+            cs_ct_wipe(k->master_prk, 32);
+            return -EIO;
+        }
+        pxk_derive_subkey(k->master_prk, crypt, k->sess_salt, k->key, klen);
+        k->has_sess_salt = 1;
+    }
+    k->mss = k->mtu - PX_KCP_OVERHEAD - PX_KCP_AEAD_OVHD;
+    return 0;
+}
+
+static int pxk_encode_hdr(unsigned char *dst, unsigned conv, int cmd, int frg,
+                          unsigned wnd, unsigned ts, unsigned sn, unsigned una, unsigned len) {
+    pxk_put_le32(dst, conv);
+    dst[4] = (unsigned char)cmd;
+    dst[5] = (unsigned char)frg;
+    pxk_put_le16(dst + 6, wnd);
+    pxk_put_le32(dst + 8, ts);
+    pxk_put_le32(dst + 12, sn);
+    pxk_put_le32(dst + 16, una);
+    pxk_put_le32(dst + 20, len);
+    return PX_KCP_OVERHEAD;
+}
+
+static int pxk_emit_dgram(px_kcp_t *k, const unsigned char *raw, int raw_len) {
+    int slot, out_len;
+    unsigned char *dst;
+    if (!k || !k->out_ring || raw_len <= 0 || raw_len > PX_KCP_MTU_MAX) return -EINVAL;
+    if (k->closed) return PX_KCP_ERR_FLOW;
+    if (k->out_count >= PX_KCP_OUT_CAP) return -ENOSPC;
+
+    out_len = raw_len + (k->crypt != PX_KCP_CRYPT_NONE ? PX_KCP_AEAD_OVHD : 0);
+    if (out_len > PX_KCP_OUT_PKT_MAX) return -EMSGSIZE;
+
+    /* Strict UDP anti-amplification guard: before peer authentication, server never emits more than received. */
+    if (k->is_server && !k->peer_authed) {
+        if (k->unauthed_tx_bytes + out_len > k->unauthed_rx_bytes) return 0;
+    }
+
+    slot = (k->out_head + k->out_count) % PX_KCP_OUT_CAP;
+    dst = k->out_ring[slot].data;
+
+    if (k->crypt == PX_KCP_CRYPT_NONE) {
+        mm_copy(dst, PX_KCP_OUT_PKT_MAX, raw, raw_len);
+        k->out_ring[slot].len = raw_len;
+    } else {
+        unsigned char nonce[12];
+        unsigned dir_id;
+        int rc;
+        if (!k->has_sess_salt) return 0; /* Server never emits before locking peer's authenticated session salt */
+        if (k->tx_seq == 0ULL || k->tx_seq >= PX_KCP_MAX_PKTS) {
+            k->closed = 1;
+            return PX_KCP_ERR_FLOW;
+        }
+        dir_id = k->is_server ? 2U : 1U;
+        pxk_put_le32(nonce, dir_id);
+        pxk_put_le64(nonce + 4, k->tx_seq);
+
+        mm_copy(dst, PX_KCP_SALT_LEN, k->sess_salt, PX_KCP_SALT_LEN);
+        mm_copy(dst + PX_KCP_SALT_LEN, 12, nonce, 12);
+        if (k->crypt == PX_KCP_CRYPT_CHACHA20) {
+            rc = cs_chacha20poly1305_seal(k->key, nonce, k->sess_salt, PX_KCP_SALT_LEN, raw, raw_len,
+                                          dst + PX_KCP_SALT_LEN + 12, dst + PX_KCP_SALT_LEN + 12 + raw_len);
+        } else {
+            rc = cs_gcm_seal(k->key, k->key_len, nonce, 12, k->sess_salt, PX_KCP_SALT_LEN, raw, raw_len,
+                             dst + PX_KCP_SALT_LEN + 12, dst + PX_KCP_SALT_LEN + 12 + raw_len);
+        }
+        cs_ct_wipe(nonce, 12);
+        if (rc != 0) return -EIO;
+        k->tx_seq++;
+        k->out_ring[slot].len = out_len;
+    }
+    k->out_count++;
+    if (k->is_server && !k->peer_authed) k->unauthed_tx_bytes += out_len;
+    return 0;
+}
+
+int px_kcp_has_tx(const px_kcp_t *k) {
+    return k ? k->out_count : 0;
+}
+
+long px_kcp_pop_tx(px_kcp_t *k, unsigned char *out, long cap) {
+    px_kcp_pkt_t *p;
+    int len;
+    if (!k || !k->out_ring || k->out_count <= 0) return 0;
+    p = &k->out_ring[k->out_head];
+    len = p->len;
+    if (!out || cap < len) return -ENOBUFS;
+    mm_copy(out, cap, p->data, len);
+    k->out_head = (k->out_head + 1) % PX_KCP_OUT_CAP;
+    k->out_count--;
+    return len;
+}
+
+long px_kcp_rx_avail(const px_kcp_t *k) {
+    long total = 0;
+    int i;
+    if (!k) return 0;
+    for (i = 0; i < k->nrcv_que; i++) total += k->rcv_queue[i].len - k->rcv_queue[i].off;
+    return total;
+}
+
+int px_kcp_can_send(const px_kcp_t *k) {
+    if (!k) return 0;
+    return k->nsnd_que < PX_KCP_MAX_SEG;
+}
+
+int px_kcp_wait_snd(const px_kcp_t *k) {
+    return k ? (k->nsnd_buf + k->nsnd_que) : 0;
+}
+
+/* Queue stream bytes for reliable transmission. Returns bytes queued (>=0) or -EAGAIN if queue full. */
+long px_kcp_send(px_kcp_t *k, const unsigned char *data, long len) {
+    long sent = 0;
+    if (!k || (!data && len > 0) || len < 0) return -EINVAL;
+    if (len == 0) return 0;
+    while (sent < len && k->nsnd_que < PX_KCP_MAX_SEG) {
+        long rem = len - sent;
+        int chunk = rem > k->mss ? k->mss : (int)rem;
+        unsigned char *buf = (unsigned char *)mm_alloc((long)chunk);
+        px_kcp_seg_t *seg;
+        if (!buf) return sent > 0 ? sent : -ENOMEM;
+        mm_copy(buf, chunk, data + sent, chunk);
+        seg = &k->snd_queue[k->nsnd_que++];
+        pxk_zero(seg, (long)sizeof(*seg));
+        seg->data = buf;
+        seg->len = chunk;
+        sent += chunk;
+    }
+    return sent > 0 ? sent : -EAGAIN;
+}
+
+/* Read ordered stream bytes from rcv_queue. Returns bytes read (>0) or -EAGAIN if empty. */
+long px_kcp_recv(px_kcp_t *k, unsigned char *out, long cap) {
+    long got = 0;
+    int recover;
+    if (!k || !out || cap <= 0) return -EINVAL;
+    if (k->nrcv_que == 0) return -EAGAIN;
+    recover = (k->nrcv_que >= k->rcv_wnd) ? 1 : 0;
+
+    while (k->nrcv_que > 0 && got < cap) {
+        px_kcp_seg_t *seg = &k->rcv_queue[0];
+        long avail = seg->len - seg->off;
+        long take = (cap - got) < avail ? (cap - got) : avail;
+        mm_copy(out + got, cap - got, seg->data + seg->off, take);
+        seg->off += (int)take;
+        got += take;
+        if (seg->off >= seg->len) {
+            if (seg->data) mm_free(seg->data);
+            if (k->nrcv_que > 1) {
+                mm_move(&k->rcv_queue[0], (long)sizeof(px_kcp_seg_t) * PX_KCP_MAX_SEG,
+                        &k->rcv_queue[1], (long)sizeof(px_kcp_seg_t) * (k->nrcv_que - 1));
+            }
+            k->nrcv_que--;
+        }
+    }
+
+    /* Promote contiguous in-order segments from rcv_buf -> rcv_queue */
+    while (k->nrcv_buf > 0 && k->nrcv_que < k->rcv_wnd && k->nrcv_que < PX_KCP_MAX_SEG) {
+        if (k->rcv_buf[0].sn != k->rcv_nxt) break;
+        k->rcv_queue[k->nrcv_que++] = k->rcv_buf[0];
+        if (k->nrcv_buf > 1) {
+            mm_move(&k->rcv_buf[0], (long)sizeof(px_kcp_seg_t) * PX_KCP_MAX_SEG,
+                    &k->rcv_buf[1], (long)sizeof(px_kcp_seg_t) * (k->nrcv_buf - 1));
+        }
+        k->nrcv_buf--;
+        k->rcv_nxt++;
+    }
+
+    if (recover && k->nrcv_que < k->rcv_wnd) {
+        k->probe |= 2U; /* tell peer window opened */
+    }
+    return got;
+}
+
+static void pxk_update_ack(px_kcp_t *k, int rtt) {
+    int rto;
+    if (rtt < 0) rtt = 0;
+    if (k->rx_srtt == 0) {
+        k->rx_srtt = rtt;
+        k->rx_rttval = rtt / 2;
+    } else {
+        int delta = rtt - k->rx_srtt;
+        if (delta < 0) delta = -delta;
+        k->rx_rttval = (3 * k->rx_rttval + delta) / 4;
+        k->rx_srtt = (7 * k->rx_srtt + rtt) / 8;
+        if (k->rx_srtt < 1) k->rx_srtt = 1;
+    }
+    rto = k->rx_srtt + (k->interval > 4 * k->rx_rttval ? k->interval : 4 * k->rx_rttval);
+    if (rto < k->rx_minrto) rto = k->rx_minrto;
+    if (rto > PX_KCP_RTO_MAX) rto = PX_KCP_RTO_MAX;
+    k->rx_rto = rto;
+}
+
+static void pxk_shrink_buf(px_kcp_t *k) {
+    if (k->nsnd_buf > 0) k->snd_una = k->snd_buf[0].sn;
+    else k->snd_una = k->snd_nxt;
+}
+
+static void pxk_parse_una(px_kcp_t *k, unsigned una) {
+    int i = 0;
+    while (i < k->nsnd_buf) {
+        if (pxk_itimediff(una, k->snd_buf[i].sn) > 0) {
+            if (k->snd_buf[i].data) mm_free(k->snd_buf[i].data);
+            i++;
+        } else {
+            break;
+        }
+    }
+    if (i > 0) {
+        if (i < k->nsnd_buf) {
+            mm_move(&k->snd_buf[0], (long)sizeof(px_kcp_seg_t) * PX_KCP_MAX_SEG,
+                    &k->snd_buf[i], (long)sizeof(px_kcp_seg_t) * (k->nsnd_buf - i));
+        }
+        k->nsnd_buf -= i;
+    }
+}
+
+static void pxk_parse_ack(px_kcp_t *k, unsigned sn) {
+    int i;
+    if (pxk_itimediff(sn, k->snd_una) < 0 || pxk_itimediff(sn, k->snd_nxt) >= 0) return;
+    for (i = 0; i < k->nsnd_buf; i++) {
+        if (k->snd_buf[i].sn == sn) {
+            if (k->snd_buf[i].data) mm_free(k->snd_buf[i].data);
+            if (i + 1 < k->nsnd_buf) {
+                mm_move(&k->snd_buf[i], (long)sizeof(px_kcp_seg_t) * (PX_KCP_MAX_SEG - i),
+                        &k->snd_buf[i + 1], (long)sizeof(px_kcp_seg_t) * (k->nsnd_buf - i - 1));
+            }
+            k->nsnd_buf--;
+            break;
+        }
+        if (pxk_itimediff(sn, k->snd_buf[i].sn) < 0) break;
+    }
+}
+
+static void pxk_parse_fastack(px_kcp_t *k, unsigned maxack) {
+    int i;
+    if (pxk_itimediff(maxack, k->snd_una) < 0 || pxk_itimediff(maxack, k->snd_nxt) >= 0) return;
+    for (i = 0; i < k->nsnd_buf; i++) {
+        if (pxk_itimediff(maxack, k->snd_buf[i].sn) < 0) break;
+        if (k->snd_buf[i].sn != maxack) k->snd_buf[i].fastack++;
+    }
+}
+
+static void pxk_parse_data(px_kcp_t *k, unsigned sn, const unsigned char *data, int len) {
+    int i, pos = k->nrcv_buf;
+    unsigned char *cp;
+    if (pxk_itimediff(sn, k->rcv_nxt + (unsigned)k->rcv_wnd) >= 0 ||
+        pxk_itimediff(sn, k->rcv_nxt) < 0) return;
+    for (i = 0; i < k->nrcv_buf; i++) {
+        if (k->rcv_buf[i].sn == sn) return; /* duplicate */
+        if (pxk_itimediff(sn, k->rcv_buf[i].sn) < 0) { pos = i; break; }
+    }
+    if (k->nrcv_buf >= PX_KCP_MAX_SEG) return;
+    cp = (len > 0) ? (unsigned char *)mm_alloc((long)len) : 0;
+    if (len > 0 && !cp) return;
+    if (len > 0) mm_copy(cp, len, data, len);
+    if (pos < k->nrcv_buf) {
+        mm_move(&k->rcv_buf[pos + 1], (long)sizeof(px_kcp_seg_t) * (PX_KCP_MAX_SEG - pos - 1),
+                &k->rcv_buf[pos], (long)sizeof(px_kcp_seg_t) * (k->nrcv_buf - pos));
+    }
+    pxk_zero(&k->rcv_buf[pos], (long)sizeof(px_kcp_seg_t));
+    k->rcv_buf[pos].sn = sn;
+    k->rcv_buf[pos].len = len;
+    k->rcv_buf[pos].data = cp;
+    k->nrcv_buf++;
+
+    while (k->nrcv_buf > 0 && k->nrcv_que < k->rcv_wnd && k->nrcv_que < PX_KCP_MAX_SEG) {
+        if (k->rcv_buf[0].sn != k->rcv_nxt) break;
+        k->rcv_queue[k->nrcv_que++] = k->rcv_buf[0];
+        if (k->nrcv_buf > 1) {
+            mm_move(&k->rcv_buf[0], (long)sizeof(px_kcp_seg_t) * PX_KCP_MAX_SEG,
+                    &k->rcv_buf[1], (long)sizeof(px_kcp_seg_t) * (k->nrcv_buf - 1));
+        }
+        k->nrcv_buf--;
+        k->rcv_nxt++;
+    }
+}
+
+/* Feed one incoming UDP datagram. Silently rejects invalid/unauthenticated datagrams (0 reply bytes). */
+int px_kcp_input(px_kcp_t *k, const unsigned char *pkt, long len, long now_ms) {
+    unsigned char plain_buf[PX_KCP_OUT_PKT_MAX];
+    const unsigned char *buf;
+    long blen, off = 0;
+    unsigned prev_una, maxack = 0;
+    int flag = 0, segs = 0;
+
+    if (!k || !pkt || len <= 0 || len > PX_KCP_OUT_PKT_MAX) {
+        if (k) k->dropped_bad_pkts++;
+        return PX_KCP_ERR_PROTO;
+    }
+
+    unsigned long long rx_seq = 0ULL;
+    unsigned char first_subkey[32];
+    int lock_first_salt = 0;
+
+    if (k->closed) { k->dropped_bad_pkts++; return PX_KCP_ERR_FLOW; }
+    if (k->crypt != PX_KCP_CRYPT_NONE) {
+        const unsigned char *pkt_salt;
+        const unsigned char *pkt_nonce;
+        const unsigned char *use_key;
+        unsigned expect_dir = k->is_server ? 1U : 2U;
+        unsigned got_dir;
+        int rc;
+        if (len < PX_KCP_AEAD_OVHD + PX_KCP_OVERHEAD) {
+            k->dropped_bad_pkts++;
+            return PX_KCP_ERR_AUTH;
+        }
+        pkt_salt = pkt;
+        pkt_nonce = pkt + PX_KCP_SALT_LEN;
+        got_dir = pxk_le32(pkt_nonce);
+        rx_seq = pxk_le64(pkt_nonce + 4);
+        if (got_dir != expect_dir) {
+            k->dropped_bad_pkts++;
+            return PX_KCP_ERR_AUTH;
+        }
+        blen = len - PX_KCP_AEAD_OVHD;
+        if (k->has_sess_salt) {
+            if (!cs_ct_eq(pkt_salt, k->sess_salt, PX_KCP_SALT_LEN)) {
+                k->dropped_bad_pkts++;
+                return PX_KCP_ERR_AUTH;
+            }
+            use_key = k->key;
+        } else {
+            pxk_derive_subkey(k->master_prk, k->crypt, pkt_salt, first_subkey, k->key_len);
+            use_key = first_subkey;
+            lock_first_salt = 1;
+        }
+        if (pxk_rx_win_check(k, rx_seq) != 0) {
+            if (lock_first_salt) cs_ct_wipe(first_subkey, 32);
+            k->dropped_bad_pkts++;
+            return PX_KCP_ERR_REPLAY;
+        }
+        if (k->crypt == PX_KCP_CRYPT_CHACHA20) {
+            rc = cs_chacha20poly1305_open(use_key, pkt_nonce, pkt_salt, PX_KCP_SALT_LEN,
+                                          pkt + PX_KCP_SALT_LEN + 12, blen,
+                                          plain_buf, pkt + PX_KCP_SALT_LEN + 12 + blen);
+        } else {
+            rc = cs_gcm_open(use_key, k->key_len, pkt_nonce, 12, pkt_salt, PX_KCP_SALT_LEN,
+                             pkt + PX_KCP_SALT_LEN + 12, blen,
+                             plain_buf, pkt + PX_KCP_SALT_LEN + 12 + blen);
+        }
+        if (rc != 0) {
+            if (lock_first_salt) cs_ct_wipe(first_subkey, 32);
+            k->dropped_bad_pkts++;
+            return PX_KCP_ERR_AUTH;
+        }
+        buf = plain_buf;
+    } else {
+        if (len < PX_KCP_OVERHEAD) {
+            k->dropped_bad_pkts++;
+            return PX_KCP_ERR_PROTO;
+        }
+        buf = pkt;
+        blen = len;
+    }
+
+    /* Pre-validate entire datagram framing before mutating state or crediting anti-amplification budget */
+    {
+        long scan = 0;
+        int bad_rc = 0;
+        while (scan < blen) {
+            unsigned c, slen;
+            int cmd;
+            if (blen - scan < PX_KCP_OVERHEAD) { bad_rc = PX_KCP_ERR_PROTO; break; }
+            c = pxk_le32(buf + scan);
+            cmd = (int)buf[scan + 4];
+            slen = pxk_le32(buf + scan + 20);
+            if (cmd != PX_KCP_CMD_PUSH && cmd != PX_KCP_CMD_ACK &&
+                cmd != PX_KCP_CMD_WASK && cmd != PX_KCP_CMD_WINS) {
+                bad_rc = PX_KCP_ERR_PROTO; break;
+            }
+            if ((long)slen > blen - scan - PX_KCP_OVERHEAD || (int)slen > k->mtu) {
+                bad_rc = PX_KCP_ERR_PROTO; break;
+            }
+            if (k->conv_locked && c != k->conv) {
+                bad_rc = PX_KCP_ERR_CONV; break;
+            }
+            scan += PX_KCP_OVERHEAD + (long)slen;
+            segs++;
+        }
+        if (!bad_rc && segs == 0) bad_rc = PX_KCP_ERR_PROTO;
+        if (bad_rc != 0) {
+            if (lock_first_salt) cs_ct_wipe(first_subkey, 32);
+            k->dropped_bad_pkts++;
+            return bad_rc;
+        }
+    }
+
+    if (!k->conv_locked) {
+        k->conv = pxk_le32(buf);
+        k->conv_locked = 1;
+    }
+    if (k->crypt != PX_KCP_CRYPT_NONE) {
+        if (lock_first_salt) {
+            mm_copy(k->sess_salt, PX_KCP_SALT_LEN, pkt, PX_KCP_SALT_LEN);
+            mm_copy(k->key, 32, first_subkey, 32);
+            cs_ct_wipe(first_subkey, 32);
+            k->has_sess_salt = 1;
+        }
+        pxk_rx_win_record(k, rx_seq);
+        k->peer_authed = 1;
+    } else if (k->is_server && !k->peer_authed) {
+        k->unauthed_rx_bytes += len;
+    }
+
+    k->current_ms = now_ms;
+    k->last_rx_ms = now_ms;
+    prev_una = k->snd_una;
+
+    while (off < blen) {
+        int cmd = (int)buf[off + 4];
+        unsigned wnd = pxk_le16(buf + off + 6);
+        unsigned ts = pxk_le32(buf + off + 8);
+        unsigned sn = pxk_le32(buf + off + 12);
+        unsigned una = pxk_le32(buf + off + 16);
+        int slen = (int)pxk_le32(buf + off + 20);
+        const unsigned char *payload = buf + off + PX_KCP_OVERHEAD;
+        off += PX_KCP_OVERHEAD + slen;
+
+        k->rmt_wnd = (int)wnd;
+        pxk_parse_una(k, una);
+        pxk_shrink_buf(k);
+
+        if (cmd == PX_KCP_CMD_ACK) {
+            int rtt = pxk_itimediff((unsigned)now_ms, ts);
+            if (rtt >= 0 && rtt < 60000) pxk_update_ack(k, rtt);
+            pxk_parse_ack(k, sn);
+            pxk_shrink_buf(k);
+            if (!flag || pxk_itimediff(sn, maxack) > 0) {
+                flag = 1;
+                maxack = sn;
+            }
+            if (k->is_server) k->peer_authed = 1;
+        } else if (cmd == PX_KCP_CMD_PUSH) {
+            if (pxk_itimediff(sn, k->rcv_nxt + (unsigned)k->rcv_wnd) < 0) {
+                if (k->nacks < PX_KCP_MAX_ACKS) {
+                    k->acks[k->nacks].sn = sn;
+                    k->acks[k->nacks].ts = ts;
+                    k->nacks++;
+                }
+                if (pxk_itimediff(sn, k->rcv_nxt) >= 0) {
+                    pxk_parse_data(k, sn, payload, slen);
+                }
+            }
+        } else if (cmd == PX_KCP_CMD_WASK) {
+            k->probe |= 2U;
+        } else if (cmd == PX_KCP_CMD_WINS) {
+            /* rmt_wnd already updated above */
+        }
+    }
+
+    if (flag) pxk_parse_fastack(k, maxack);
+
+    if (pxk_itimediff(k->snd_una, prev_una) > 0 && k->cwnd < k->rmt_wnd) {
+        int mss = k->mss;
+        if (k->cwnd < k->ssthresh) {
+            k->cwnd++;
+            k->incr += mss;
+        } else {
+            if (k->incr < mss) k->incr = mss;
+            k->incr += (mss * mss) / k->incr + (mss / 16);
+            if ((k->cwnd + 1) * mss <= k->incr) k->cwnd++;
+        }
+        if (k->cwnd > k->rmt_wnd) {
+            k->cwnd = k->rmt_wnd;
+            k->incr = k->rmt_wnd * mss;
+        }
+    }
+    return 0;
+}
+
+static unsigned pxk_wnd_unused(const px_kcp_t *k) {
+    if (k->nrcv_que < k->rcv_wnd) return (unsigned)(k->rcv_wnd - k->nrcv_que);
+    return 0U;
+}
+
+void px_kcp_flush(px_kcp_t *k, long now_ms) {
+    unsigned char pkt[PX_KCP_MTU_MAX];
+    int pkt_len = 0;
+    int max_raw;
+    unsigned wnd;
+    int cwnd, i, lost = 0, change = 0;
+
+    if (!k || !k->updated) return;
+    k->current_ms = now_ms;
+    max_raw = k->mtu - (k->crypt != PX_KCP_CRYPT_NONE ? PX_KCP_AEAD_OVHD : 0);
+    wnd = pxk_wnd_unused(k);
+
+    /* 1. Flush pending ACKs */
+    for (i = 0; i < k->nacks; i++) {
+        if (pkt_len + PX_KCP_OVERHEAD > max_raw) {
+            pxk_emit_dgram(k, pkt, pkt_len);
+            pkt_len = 0;
+        }
+        pkt_len += pxk_encode_hdr(pkt + pkt_len, k->conv, PX_KCP_CMD_ACK, 0, wnd,
+                                  k->acks[i].ts, k->acks[i].sn, k->rcv_nxt, 0);
+    }
+    k->nacks = 0;
+
+    /* 2. Probe remote window if closed */
+    if (k->rmt_wnd == 0) {
+        if (k->probe_wait == 0) {
+            k->probe_wait = PX_KCP_PROBE_INIT;
+            k->ts_probe = now_ms + k->probe_wait;
+        } else if (now_ms >= k->ts_probe) {
+            if (k->probe_wait < PX_KCP_PROBE_INIT) k->probe_wait = PX_KCP_PROBE_INIT;
+            k->probe_wait += k->probe_wait / 2;
+            if (k->probe_wait > PX_KCP_PROBE_LIMIT) k->probe_wait = PX_KCP_PROBE_LIMIT;
+            k->ts_probe = now_ms + k->probe_wait;
+            k->probe |= 1U;
+        }
+    } else {
+        k->ts_probe = 0;
+        k->probe_wait = 0;
+    }
+
+    if (k->probe & 1U) {
+        if (pkt_len + PX_KCP_OVERHEAD > max_raw) { pxk_emit_dgram(k, pkt, pkt_len); pkt_len = 0; }
+        pkt_len += pxk_encode_hdr(pkt + pkt_len, k->conv, PX_KCP_CMD_WASK, 0, wnd, 0, 0, k->rcv_nxt, 0);
+    }
+    if (k->probe & 2U) {
+        if (pkt_len + PX_KCP_OVERHEAD > max_raw) { pxk_emit_dgram(k, pkt, pkt_len); pkt_len = 0; }
+        pkt_len += pxk_encode_hdr(pkt + pkt_len, k->conv, PX_KCP_CMD_WINS, 0, wnd, 0, 0, k->rcv_nxt, 0);
+    }
+    k->probe = 0;
+
+    /* 3. Move snd_queue -> snd_buf within window */
+    cwnd = k->snd_wnd < k->rmt_wnd ? k->snd_wnd : k->rmt_wnd;
+    if (!k->nocwnd && k->cwnd < cwnd) cwnd = k->cwnd;
+    if (cwnd < 1 && k->rmt_wnd > 0) cwnd = 1;
+
+    while (k->nsnd_que > 0 && k->nsnd_buf < PX_KCP_MAX_SEG &&
+           pxk_itimediff(k->snd_nxt, k->snd_una + (unsigned)cwnd) < 0) {
+        px_kcp_seg_t *dst = &k->snd_buf[k->nsnd_buf++];
+        *dst = k->snd_queue[0];
+        if (k->nsnd_que > 1) {
+            mm_move(&k->snd_queue[0], (long)sizeof(px_kcp_seg_t) * PX_KCP_MAX_SEG,
+                    &k->snd_queue[1], (long)sizeof(px_kcp_seg_t) * (k->nsnd_que - 1));
+        }
+        k->nsnd_que--;
+        dst->sn = k->snd_nxt++;
+        dst->ts = (unsigned)now_ms;
+        dst->rto = (unsigned)k->rx_rto;
+        dst->resendts = now_ms;
+        dst->fastack = 0;
+        dst->xmit = 0;
+    }
+
+    /* 4. Emit initial / RTO / fast-retransmit PUSH segments */
+    for (i = 0; i < k->nsnd_buf; i++) {
+        px_kcp_seg_t *seg = &k->snd_buf[i];
+        int need_send = 0;
+        if (seg->xmit == 0) {
+            need_send = 1;
+            seg->xmit++;
+            seg->rto = (unsigned)k->rx_rto;
+            seg->resendts = now_ms + (long)seg->rto;
+        } else if (now_ms >= seg->resendts) {
+            need_send = 1;
+            seg->xmit++;
+            if (!k->nodelay) seg->rto += (unsigned)k->rx_rto;
+            else seg->rto += seg->rto / 2;
+            if ((int)seg->rto > PX_KCP_RTO_MAX) seg->rto = PX_KCP_RTO_MAX;
+            seg->resendts = now_ms + (long)seg->rto;
+            lost = 1;
+        } else if (k->fastresend > 0 && (int)seg->fastack >= k->fastresend) {
+            need_send = 1;
+            seg->xmit++;
+            seg->fastack = 0;
+            seg->resendts = now_ms + (long)seg->rto;
+            change = 1;
+        }
+
+        if (need_send) {
+            int need = PX_KCP_OVERHEAD + seg->len;
+            if (pkt_len > 0 && pkt_len + need > max_raw) {
+                pxk_emit_dgram(k, pkt, pkt_len);
+                pkt_len = 0;
+            }
+            seg->ts = (unsigned)now_ms;
+            pkt_len += pxk_encode_hdr(pkt + pkt_len, k->conv, PX_KCP_CMD_PUSH, 0, wnd,
+                                      seg->ts, seg->sn, k->rcv_nxt, (unsigned)seg->len);
+            if (seg->len > 0 && seg->data) {
+                mm_copy(pkt + pkt_len, max_raw - pkt_len, seg->data, seg->len);
+                pkt_len += seg->len;
+            }
+        }
+    }
+
+    if (pkt_len > 0) pxk_emit_dgram(k, pkt, pkt_len);
+
+    if (change) {
+        int inflight = (int)(k->snd_nxt - k->snd_una);
+        k->ssthresh = inflight / 2;
+        if (k->ssthresh < 2) k->ssthresh = 2;
+        k->cwnd = k->ssthresh + k->fastresend;
+        k->incr = k->cwnd * k->mss;
+    }
+    if (lost) {
+        k->ssthresh = k->cwnd / 2;
+        if (k->ssthresh < 2) k->ssthresh = 2;
+        k->cwnd = 1;
+        k->incr = k->mss;
+    }
+    if (k->cwnd < 1) {
+        k->cwnd = 1;
+        k->incr = k->mss;
+    }
+}
+
+void px_kcp_update(px_kcp_t *k, long now_ms) {
+    if (!k) return;
+    k->current_ms = now_ms;
+    if (!k->updated) {
+        k->updated = 1;
+        k->ts_flush = now_ms;
+    }
+    if (now_ms >= k->ts_flush) {
+        k->ts_flush += k->interval;
+        if (now_ms >= k->ts_flush) k->ts_flush = now_ms + k->interval;
+        px_kcp_flush(k, now_ms);
+    }
+}
+
+long px_kcp_check(const px_kcp_t *k, long now_ms) {
+    long ts_flush, tm_packet = 0x7fffffffL;
+    int i;
+    if (!k || !k->updated) return now_ms;
+    ts_flush = k->ts_flush;
+    if (now_ms - ts_flush >= 10000 || ts_flush - now_ms >= 10000) ts_flush = now_ms;
+    if (now_ms >= ts_flush) return now_ms;
+    for (i = 0; i < k->nsnd_buf; i++) {
+        long diff = k->snd_buf[i].resendts - now_ms;
+        if (diff <= 0) return now_ms;
+        if (diff < tm_packet) tm_packet = diff;
+    }
+    {
+        long df = ts_flush - now_ms;
+        long d = df < tm_packet ? df : tm_packet;
+        if (d > k->interval) d = k->interval;
+        return now_ms + d;
+    }
+}
+
+/* Pre-session anti-amplification & AEAD probe for KCP UDP listeners.
+ * Verifies packet framing (and per-session-salt AEAD tag if crypt != NONE) BEFORE allocating any session slot,
+ * extracts the 32-bit conversation ID into CONV_OUT and 16B session salt into SALT_OUT (optional).
+ * Returns 0 on valid client-to-server packet, <0 to silent-drop. */
+int px_kcp_probe_packet(int crypt, const char *psk,
+                        const unsigned char *pkt, long len,
+                        unsigned *conv_out, unsigned char salt_out[PX_KCP_SALT_LEN]) {
+    unsigned char plain[PX_KCP_MTU_MAX + 64];
+    const unsigned char *raw;
+    long raw_len;
+    unsigned char cmd;
+    unsigned dlen;
+
+    if (!pkt || len < PX_KCP_OVERHEAD || !conv_out) return -EINVAL;
+    if (crypt != PX_KCP_CRYPT_NONE) {
+        unsigned char prk[32], key[32];
+        const unsigned char *pkt_salt, *pkt_nonce;
+        const char *info;
+        int klen;
+        long blen;
+        unsigned got_dir;
+        unsigned long long seq;
+        int rc;
+        if (pxk_crypt_info(crypt, &info, &klen) != 0) return -EINVAL;
+        (void)info;
+        if (!psk || !psk[0]) return -EINVAL;
+        if (len < PX_KCP_AEAD_OVHD + PX_KCP_OVERHEAD ||
+            len - PX_KCP_AEAD_OVHD > (long)sizeof plain) return PX_KCP_ERR_AUTH;
+        pkt_salt = pkt;
+        pkt_nonce = pkt + PX_KCP_SALT_LEN;
+        got_dir = pxk_le32(pkt_nonce);
+        seq = pxk_le64(pkt_nonce + 4);
+        /* Only client->server (dir=1) packets in valid sequence range may initiate/hit a listener */
+        if (got_dir != 1U || seq == 0ULL || seq >= PX_KCP_MAX_PKTS) return PX_KCP_ERR_AUTH;
+        blen = len - PX_KCP_AEAD_OVHD;
+        cs_hkdf_extract_sha256((const unsigned char *)"px-kcp-v2", 9,
+                               (const unsigned char *)psk, tx_len(psk, 1024), prk);
+        pxk_derive_subkey(prk, crypt, pkt_salt, key, klen);
+        cs_ct_wipe(prk, 32);
+        if (crypt == PX_KCP_CRYPT_CHACHA20) {
+            rc = cs_chacha20poly1305_open(key, pkt_nonce, pkt_salt, PX_KCP_SALT_LEN,
+                                          pkt + PX_KCP_SALT_LEN + 12, blen,
+                                          plain, pkt + PX_KCP_SALT_LEN + 12 + blen);
+        } else {
+            rc = cs_gcm_open(key, klen, pkt_nonce, 12, pkt_salt, PX_KCP_SALT_LEN,
+                             pkt + PX_KCP_SALT_LEN + 12, blen,
+                             plain, pkt + PX_KCP_SALT_LEN + 12 + blen);
+        }
+        cs_ct_wipe(key, 32);
+        if (rc != 0) return PX_KCP_ERR_AUTH;
+        if (salt_out) mm_copy(salt_out, PX_KCP_SALT_LEN, pkt_salt, PX_KCP_SALT_LEN);
+        raw = plain;
+        raw_len = blen;
+    } else {
+        raw = pkt;
+        raw_len = len;
+    }
+    if (raw_len < PX_KCP_OVERHEAD) return PX_KCP_ERR_PROTO;
+    cmd = raw[4];
+    if (cmd < PX_KCP_CMD_PUSH || cmd > PX_KCP_CMD_WINS) return PX_KCP_ERR_PROTO;
+    dlen = pxk_le32(raw + 20);
+    if ((long)dlen > raw_len - PX_KCP_OVERHEAD) return PX_KCP_ERR_PROTO;
+    *conv_out = pxk_le32(raw);
+    return 0;
+}
