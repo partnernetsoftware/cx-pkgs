@@ -27,7 +27,7 @@ This document defines positioning, hard security red lines, row-by-row parity ta
 6. **Operational & live-test boundaries**:
    - Never touch, inspect, modify, or restart the owner's running proxy processes or their configurations.
    - Tier 4 live interoperability tests are executed or explicitly authorized by the owner; agents never download or run third-party reference binaries and never connect to external nodes.
-   - `apps/px/COMPATIBILITY.md` and all repository documents must never contain real IP addresses, domain names, or credentials/keys.
+   - `apps/px/COMPATIBILITY.md`, logs, and all repository documents must never contain IP addresses, domain names, or credentials/keys of real deployments or live-test nodes (public RFC/specification documentation URLs cited in Sections 2 and 3 remain permitted).
 7. **cx-pkgs engineering rules**: zero `#include` outside L0 `std/`, zero platform `#if` in `pkgs/proxy` or `apps/px`, zero external interpreters (`python`/`perl`/`node`/`bun`/`ruby`) in product/tools/CI, single gate command ceiling <= 90 s, and strict compliance with `tools/check-purity.cx` and `tools/check-std-floor.cx`.
 
 ---
@@ -38,32 +38,32 @@ The mainline goal of `px` is complete parity with the GOST v3 (`gost.run`) proto
 
 Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in weighted progress), `Planned` (scheduled by phase).
 
-### 2.0 Parity Summary (updated at the close of each phase; baseline `cx-pkgs aedf5a6`)
+### 2.0 Parity Summary (updated at the close of each phase; P2b-1)
 
 | Category | Total | Strict Done (1.0) | Partial (0.5) | Planned (0.0) | Strict % | Weighted % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Handlers | 21 | 3 | 2 | 16 | 14.3% | 19.0% |
-| Listeners | 27 | 2 | 0 | 25 | 7.4% | 7.4% |
+| Handlers | 21 | 7 | 1 | 13 | 33.3% | 35.7% |
+| Listeners | 27 | 4 | 0 | 23 | 14.8% | 14.8% |
 | Dialers | 21 | 4 | 0 | 17 | 19.0% | 19.0% |
-| Connectors | 11 | 2 | 1 | 8 | 18.2% | 22.7% |
+| Connectors | 11 | 4 | 1 | 6 | 36.4% | 40.9% |
 | Core Mechanisms | 19 | 2 | 5 | 12 | 10.5% | 23.7% |
-| **Total** | **99** | **13** | **8** | **78** | **13.1%** | **17.2%** |
+| **Total** | **99** | **21** | **7** | **71** | **21.2%** | **24.7%** |
 
 ### 2.1 Handlers (21 / 21 GOST v3 Handlers)
 
 | GOST Handler | Description | Status | Phase |
 | --- | --- | --- | --- |
-| `auto` | Protocol multiplexer (first-byte dispatch: HTTP / SOCKS5 / SOCKS4 / Relay) | Partial (HTTP+SOCKS5 Done; SOCKS4/Relay P2b) | P1 / P2b |
-| `socks5` | RFC 1928 / RFC 1929 CONNECT + UDP ASSOCIATE (+ BIND in P2b) | Partial (CONNECT+UDP Done; BIND P2b) | P1 / P2b |
+| `auto` | Protocol multiplexer (first-byte dispatch: HTTP / SOCKS5 / SOCKS4 / Relay) | Partial (HTTP+SOCKS5+SOCKS4 Done; Relay P2b-2) | P1 / P2b |
+| `socks5` | RFC 1928 / RFC 1929 CONNECT + UDP ASSOCIATE + opt-in BIND | Done | P1 / P2b-1 |
 | `http` | RFC 9110 / RFC 9112 CONNECT + plain HTTP forward proxy | Done | P1 |
 | `tcp` | Local TCP port forwarding (multi-target + chain) | Done | P1 |
 | `udp` | Local UDP port forwarding (bounded NAT table + TTL) | Done | P1 |
-| `relay` | GOST Relay v1 server (TCP forward/proxy, UDP-over-Stream, `bind=true`) | Planned | P2b |
-| `rtcp` | Remote TCP port forwarding (local or via BIND chain) | Planned | P2b |
-| `rudp` | Remote UDP port forwarding (local or via BIND chain) | Planned | P2b |
-| `runix` | Remote Unix domain socket forwarding | Planned | P2b |
-| `socks4` | SOCKS4 / SOCKS4a TCP proxy (CONNECT) | Planned | P2b |
-| `sni` | TLS ClientHello SNI passthrough proxy (no MITM decryption) | Planned | P2b |
+| `relay` | GOST Relay v1 server (TCP forward/proxy, UDP-over-Stream, `bind=true`; Spec TBD) | Planned | P2b-2 |
+| `rtcp` | Remote TCP port forwarding (local or via SOCKS5 BIND chain) | Done | P2b-1 |
+| `rudp` | Remote UDP port forwarding (via Relay/BIND chain) | Planned | P2b-2 |
+| `runix` | Remote Unix domain socket forwarding (local `unix://` Done in P2b-1) | Planned | P2b-2 |
+| `socks4` | SOCKS4 / SOCKS4a TCP proxy (CONNECT) | Done | P2b-1 |
+| `sni` | TLS ClientHello SNI passthrough proxy (no MITM decryption) | Done | P2b-1 |
 | `http2` | HTTP/2 CONNECT & Extended CONNECT proxy (RFC 9113) | Planned | P3 |
 | `dns` | DNS proxy/forwarder (UDP/TCP/DoT/DoH upstream + cache) | Planned | P3 |
 | `ss` | Shadowsocks TCP server (AEAD + 2022 SIP022) | Planned | P4 |
@@ -81,10 +81,10 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | --- | --- | --- | --- |
 | `tcp` | Standard TCP listener | Done | P1 |
 | `udp` | Standard UDP listener | Done | P1 |
-| `rtcp` | Remote TCP listener (via upstream BIND) | Planned | P2b |
-| `rudp` | Remote UDP listener (via upstream BIND) | Planned | P2b |
-| `runix` | Remote Unix socket listener (via upstream BIND) | Planned | P2b |
-| `ws` | WebSocket (RFC 6455) server listener | Planned | P2b |
+| `rtcp` | Remote TCP listener (via upstream SOCKS5 BIND) | Done | P2b-1 |
+| `rudp` | Remote UDP listener (via upstream BIND) | Planned | P2b-2 |
+| `runix` | Remote Unix socket listener (local `unix://` Done in P2b-1) | Planned | P2b-2 |
+| `ws` | WebSocket (RFC 6455) server listener | Done | P2b-1 |
 | `tls` | TLS 1.3 server listener (constant-time Ed25519 / P-256 ECDSA) | Planned | P2c |
 | `mtls` | Multiplexed TLS listener (smux/yamux over TLS) | Planned | P3 |
 | `mws` | Multiplexed WebSocket listener (smux/yamux over WS/WSS) | Planned | P3 |
@@ -137,12 +137,12 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 
 | GOST Connector | Description | Status | Phase |
 | --- | --- | --- | --- |
-| `socks5` | SOCKS5 client connector (CONNECT + auth; BIND/UDP in P2b) | Partial (CONNECT+auth Done; BIND/UDP P2b) | P1 / P2b |
+| `socks5` | SOCKS5 client connector (CONNECT + auth + BIND Done; UDP ASSOCIATE client in P2b-2) | Partial (CONNECT+auth+BIND Done; UDP P2b-2) | P1 / P2b |
 | `http` | HTTP/1.1 CONNECT client connector (+ Basic auth) | Done | P1 |
 | `forward` | Direct TCP/UDP forwarding connector | Done | P1 |
-| `relay` | GOST Relay v1 client connector (`CmdConnect`, `CmdBind`, `CmdAssociate`, `nodelay`) | Planned | P2b |
-| `socks4` | SOCKS4 / SOCKS4a client connector | Planned | P2b |
-| `sni` | SNI client connector | Planned | P2b |
+| `relay` | GOST Relay v1 client connector (`CmdConnect`, `CmdBind`, `CmdAssociate`, `nodelay`; Spec TBD) | Planned | P2b-2 |
+| `socks4` | SOCKS4 / SOCKS4a client connector | Done | P2b-1 |
+| `sni` | SNI client connector | Done | P2b-1 |
 | `http2` | HTTP/2 CONNECT client connector | Planned | P3 |
 | `ss` | Shadowsocks TCP client connector (AEAD + 2022) | Planned | P4 |
 | `ssu` | Shadowsocks UDP client connector (AEAD + 2022) | Planned | P4 |
@@ -181,12 +181,12 @@ Every protocol below is implemented clean-room from its public specification. Re
 
 | Protocol | Primary Specification / RFC | Reference License (Interop Only) | Key Crypto / Transport Dependencies | Phase |
 | --- | --- | --- | --- | --- |
-| SOCKS4 / 4a | Ying-Da Lee SOCKS4 spec; Tor SOCKS4a spec | Public domain / spec | TCP | P2b |
-| SOCKS5 | RFC 1928, RFC 1929 | IETF RFC | TCP, UDP, `ct_eq` | P1 (Done) / P2b (BIND) |
+| SOCKS4 / 4a | Ying-Da Lee SOCKS4 spec; Tor SOCKS4a spec | Public domain / spec | TCP | P2b-1 (Done) |
+| SOCKS5 | RFC 1928, RFC 1929 | IETF RFC | TCP, UDP, `ct_eq` | P1 / P2b-1 (Done: CONNECT+UDP+BIND) |
 | HTTP/1.1 Proxy | RFC 9110, RFC 9112 | IETF RFC | TCP, Base64, `ct_eq` | P1 (Done) |
-| WebSocket | RFC 6455 | IETF RFC | SHA-1, Base64, `sy_random` | P2a (Client Done) / P2b (Server) |
+| WebSocket | RFC 6455 | IETF RFC | SHA-1, Base64, `sy_random` | P2a (Client) / P2b-1 (Server Done) |
 | TLS 1.3 | RFC 8446, RFC 8448, RFC 8032, RFC 6979 | IETF RFC | X25519, AES-GCM, ChaCha20-Poly1305, SHA-256/384, HKDF, X.509; Server adds CT Ed25519 + P-256 ECDSA sign | P2a (Client Done) / P2c (Server) |
-| GOST Relay v1 | `go-gost/relay` public protocol README & wire spec | MIT (reference) | TCP/TLS/WS, `ct_eq`, UDP-over-Stream | P2b |
+| GOST Relay v1 | `go-gost/relay` public protocol README (**Spec TBD** for byte-level feature/status wire layout) | MIT (reference) | TCP/TLS/WS, `ct_eq`, UDP-over-Stream | P2b-2 |
 | HTTP/2 & gRPC | RFC 9113, RFC 7541 (HPACK), gRPC-over-HTTP2 spec | IETF RFC / Apache-2.0 spec | TLS 1.3 (ALPN `h2`), HPACK, stream flow control | P3 |
 | Obfs (`ohttp`/`otls`) | Public simple-obfs / GOST obfs wire framing docs | GPL-3.0 / MIT (reference; clean-room spec) | HTTP/1.1 or TLS record framing | P3 |
 | Configurable TLS Profile | RFC 8446 extension/group/ALPN negotiation | IETF RFC | Parameterized TLS 1.3 ClientHello builder | P3 |

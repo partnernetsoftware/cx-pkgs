@@ -22,11 +22,15 @@
 #pragma cx use text.text
 #pragma cx use sysx.net
 #pragma cx use sys.fs
+#pragma cx use sys.posix
 #pragma cx use sys.time
 #pragma cx use log.log
 #pragma cx use proxy.pxurl
 #pragma cx use proxy.evloop
 #pragma cx use proxy.socks5
+#pragma cx use proxy.socks4
+#pragma cx use proxy.sni
+#pragma cx use proxy.ws
 #pragma cx use proxy.httpproxy
 #pragma cx use proxy.udprelay
 #pragma cx use proxy.tlsclient
@@ -45,16 +49,22 @@ enum {
     PX_TAG_CONN_CLI   = 3,
     PX_TAG_CONN_UP    = 4,
     PX_TAG_UDP_UP     = 5,
-    PX_TAG_S5_UDP     = 6
+    PX_TAG_S5_UDP     = 6,
+    PX_TAG_S5_BIND    = 7
 };
 
 enum {
     PX_ST_FREE = 0,
+    PX_ST_WS_HDR,
     PX_ST_SNIFF,
     PX_ST_S5_GREET,
     PX_ST_S5_AUTH,
     PX_ST_S5_REQ,
+    PX_ST_S5_BIND_WAIT,
+    PX_ST_S4_REQ,
+    PX_ST_SNI_HELLO,
     PX_ST_HTTP_HDR,
+    PX_ST_RTCP_BIND_WAIT,
     PX_ST_RELAY,
     PX_ST_S5_UDP_CTRL,
     PX_ST_DRAIN_CLOSE
@@ -71,8 +81,10 @@ typedef struct {
     int svc_idx;
     int cli_fd;
     int up_fd;
-    px_up_stream_t *up_stream; /* NULL for pure-TCP fast path; non-NULL for TLS/WS/WSS chains */
+    px_up_stream_t *cli_stream; /* NULL for pure-TCP/Unix; non-NULL for WS server listener */
+    px_up_stream_t *up_stream;  /* NULL for pure-TCP fast path; non-NULL for TLS/WS/WSS chains */
     int s5_udp_fd;      /* SOCKS5 UDP ASSOCIATE relay socket, or -1 */
+    int s5_bind_fd;     /* SOCKS5 BIND temporary listener socket, or -1 */
     sy_addr_t s5_udp_cli;
     int s5_udp_has_cli;
     int cli_eof;
@@ -91,6 +103,12 @@ typedef struct {
     int listen_fd;
     int bound_port;
     int rr_idx;
+    int rtcp_wait_cid;
+    long rtcp_next_retry_ms;
+    long rtcp_backoff_ms;
+    int unix_owned;
+    unsigned long unix_dev;
+    long unix_ino;
     px_svc_cfg_t cfg;
 } px_svc_rt_t;
 
@@ -215,6 +233,9 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
         s->svcs[i].listen_fd = -1;
         s->svcs[i].bound_port = 0;
         s->svcs[i].rr_idx = 0;
+        s->svcs[i].rtcp_wait_cid = -1;
+        s->svcs[i].rtcp_next_retry_ms = 0;
+        s->svcs[i].rtcp_backoff_ms = 200;
         s->svcs[i].cfg = cfg->services[i];
     }
     for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
@@ -222,6 +243,7 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
         s->conns[i].cli_fd = -1;
         s->conns[i].up_fd = -1;
         s->conns[i].s5_udp_fd = -1;
+        s->conns[i].s5_bind_fd = -1;
     }
     for (i = 0; i < PX_UDP_MAX_SESS; i++) s->udp_svc_by_slot[i] = -1;
     /* Cap max_conns safely inside SY_POLL_MAX headroom: 2 fds per conn + listeners. */
@@ -236,10 +258,29 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
     if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
     c = &s->conns[cid];
     if (c->state == PX_ST_FREE) return;
+    if (c->state == PX_ST_RTCP_BIND_WAIT && c->svc_idx >= 0 && c->svc_idx < s->nsvcs) {
+        if (s->svcs[c->svc_idx].rtcp_wait_cid == cid) {
+            s->svcs[c->svc_idx].rtcp_wait_cid = -1;
+            if (s->running) {
+                long bo = s->svcs[c->svc_idx].rtcp_backoff_ms;
+                if (bo < 200) bo = 200;
+                s->svcs[c->svc_idx].rtcp_next_retry_ms = sy_now_ms() + bo;
+                s->svcs[c->svc_idx].rtcp_backoff_ms = (bo * 2 > 5000) ? 5000 : bo * 2;
+            }
+        }
+    }
     if (c->cli_fd >= 0) {
         px_ev_del(&s->ev, c->cli_fd);
-        sy_close(c->cli_fd);
+        if (c->cli_stream) {
+            px_stream_free(c->cli_stream, 1);
+            c->cli_stream = 0;
+        } else {
+            sy_close(c->cli_fd);
+        }
         c->cli_fd = -1;
+    } else if (c->cli_stream) {
+        px_stream_free(c->cli_stream, 0);
+        c->cli_stream = 0;
     }
     if (c->up_fd >= 0) {
         px_ev_del(&s->ev, c->up_fd);
@@ -258,6 +299,11 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
         px_ev_del(&s->ev, c->s5_udp_fd);
         sy_close(c->s5_udp_fd);
         c->s5_udp_fd = -1;
+    }
+    if (c->s5_bind_fd >= 0) {
+        px_ev_del(&s->ev, c->s5_bind_fd);
+        sy_close(c->s5_bind_fd);
+        c->s5_bind_fd = -1;
     }
     {
         int rfds[PX_UDP_MAX_SESS];
@@ -282,14 +328,26 @@ void px_srv_close(px_srv_t *s) {
             if (fd >= 0) { px_ev_del(&s->ev, fd); sy_close(fd); }
         }
     }
+    s->running = 0;
     for (i = 0; i < s->nsvcs; i++) {
         if (s->svcs[i].listen_fd >= 0) {
             px_ev_del(&s->ev, s->svcs[i].listen_fd);
             sy_close(s->svcs[i].listen_fd);
             s->svcs[i].listen_fd = -1;
         }
+        if (s->svcs[i].cfg.listener.listener == PX_L_UNIX &&
+            s->svcs[i].unix_owned && s->svcs[i].cfg.listener.unix_path[0]) {
+            sy_stat_t st;
+            if (sy_lstat(s->svcs[i].cfg.listener.unix_path, &st) == 0 &&
+                st.kind == 's' &&
+                st.dev == s->svcs[i].unix_dev &&
+                st.ino == s->svcs[i].unix_ino) {
+                sy_unlink(s->svcs[i].cfg.listener.unix_path);
+            }
+            s->svcs[i].unix_owned = 0;
+        }
+        s->svcs[i].rtcp_wait_cid = -1;
     }
-    s->running = 0;
 }
 
 void px_srv_free(px_srv_t *s) {
@@ -327,6 +385,52 @@ static int pxs_bind_addr(const char *host, int port, sy_addr_t *out) {
     return 0;
 }
 
+static int pxs_start_rtcp_bind(px_srv_t *s, int svc_idx) {
+    px_svc_rt_t *rt = &s->svcs[svc_idx];
+    const px_url_t *u = &rt->cfg.listener;
+    int fd = -1, cid = -1, i, rc;
+    px_up_stream_t *st = 0;
+    px_s5_addr_t bnd;
+
+    if (rt->rtcp_wait_cid >= 0) return 0;
+    if (s->nconns >= s->max_conns || px_ev_count(&s->ev) + 2 > PX_EV_MAX) return -ENOSPC;
+    for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
+        if (s->conns[i].state == PX_ST_FREE) { cid = i; break; }
+    }
+    if (cid < 0) return -ENOSPC;
+
+    rc = px_chain_bind_socks5(&rt->cfg.chain, u->host, u->port, u->timeout_ms,
+                              s->logger, s->tls_hooks, &fd, &st, &bnd, 0, 0);
+    if (rc < 0) return rc;
+
+    if (px_ev_add(&s->ev, fd, PX_EV_READ, PX_TAG_CONN_UP, cid) != 0) {
+        if (st) px_stream_free(st, 1);
+        else sy_close(fd);
+        return -ENOSPC;
+    }
+
+    {
+        px_conn_t *c = &s->conns[cid];
+        long now = sy_now_ms();
+        pxs_zero(c, (long)sizeof(*c));
+        c->state = PX_ST_RTCP_BIND_WAIT;
+        c->svc_idx = svc_idx;
+        c->cli_fd = -1;
+        c->up_fd = fd;
+        c->up_stream = st;
+        c->s5_udp_fd = -1;
+        c->s5_bind_fd = -1;
+        c->last_ms = now;
+        c->deadline_ms = now + (u->idle_ms > 0 ? u->idle_ms : 300000);
+        s->nconns++;
+    }
+    rt->rtcp_wait_cid = cid;
+    rt->bound_port = bnd.port;
+    rt->rtcp_backoff_ms = 200;
+    rt->rtcp_next_retry_ms = 0;
+    return 0;
+}
+
 int px_srv_start(px_srv_t *s) {
     int i;
     if (!s || s->nsvcs <= 0) return -EINVAL;
@@ -336,6 +440,53 @@ int px_srv_start(px_srv_t *s) {
         sy_addr_t ba, la;
         int fd, rc;
         char red[256];
+
+        if (u->handler == PX_H_RTCP && rt->cfg.chain.nhops > 0) {
+            rc = pxs_start_rtcp_bind(s, i);
+            if (rc != 0) { px_srv_close(s); return rc; }
+            if (px_url_redact(u, red, (long)sizeof red) < 0) red[0] = 0;
+            pxs_log_svc(s, LOG_INFO, "listening_rtcp_remote", rt->cfg.name, red, rt->bound_port);
+            continue;
+        }
+
+        if (u->listener == PX_L_UNIX) {
+            sy_stat_t st;
+            int lrc = sy_lstat(u->unix_path, &st);
+            int mode = (u->unix_mode > 0 && u->unix_mode <= 0777) ? u->unix_mode : 0600;
+            int old_mask;
+            if (lrc == 0) {
+                /* Refuse to unlink regular files, directories, symlinks, or any non-socket path. */
+                if (st.kind != 's') {
+                    px_srv_close(s);
+                    return -EEXIST;
+                }
+                if (sy_unlink(u->unix_path) < 0) {
+                    px_srv_close(s);
+                    return -EACCES;
+                }
+            } else if (lrc != -ENOENT) {
+                px_srv_close(s);
+                return lrc;
+            }
+            old_mask = sy_umask(0777 & ~mode);
+            fd = sy_unix_listen(u->unix_path, 64);
+            if (old_mask >= 0) sy_umask(old_mask);
+            if (fd < 0) { px_srv_close(s); return fd; }
+            sy_chmod(u->unix_path, mode);
+            if (sy_lstat(u->unix_path, &st) == 0 && st.kind == 's') {
+                rt->unix_owned = 1;
+                rt->unix_dev = st.dev;
+                rt->unix_ino = st.ino;
+            }
+            px_set_nonblock(fd);
+            rc = px_ev_add(&s->ev, fd, PX_EV_READ, PX_TAG_TCP_LISTEN, i);
+            if (rc != 0) { sy_close(fd); px_srv_close(s); return rc; }
+            rt->listen_fd = fd;
+            rt->bound_port = 0;
+            if (px_url_redact(u, red, (long)sizeof red) < 0) red[0] = 0;
+            pxs_log_svc(s, LOG_INFO, "listening_unix", rt->cfg.name, red, 0);
+            continue;
+        }
 
         rc = pxs_bind_addr(u->host, u->port, &ba);
         if (rc != 0) {
@@ -371,13 +522,23 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
     if (c->state == PX_ST_FREE) return;
 
     if (c->state == PX_ST_DRAIN_CLOSE) {
-        if (c->u2c.len > 0 && c->cli_fd >= 0) cev |= PX_EV_WRITE;
+        if ((c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) && c->cli_fd >= 0)
+            cev |= PX_EV_WRITE;
         if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
         return;
     }
 
-    if (c->state == PX_ST_S5_UDP_CTRL) {
-        if (c->u2c.len > 0) cev |= PX_EV_WRITE;
+    if (c->state == PX_ST_RTCP_BIND_WAIT) {
+        if (c->up_fd >= 0) {
+            uev |= PX_EV_READ;
+            if (c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0) uev |= PX_EV_WRITE;
+            px_ev_mod(&s->ev, c->up_fd, uev);
+        }
+        return;
+    }
+
+    if (c->state == PX_ST_S5_UDP_CTRL || c->state == PX_ST_S5_BIND_WAIT) {
+        if (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) cev |= PX_EV_WRITE;
         cev |= PX_EV_READ; /* monitor TCP control EOF */
         if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
         return;
@@ -385,15 +546,27 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
 
     if (c->state != PX_ST_RELAY) {
         /* Handshake states: read client header/frames while buffer has space; write replies when queued. */
-        if (!c->cli_eof && buf_space(&c->c2u) > 0) cev |= PX_EV_READ;
-        if (c->u2c.len > 0) cev |= PX_EV_WRITE;
+        if (c->cli_stream) {
+            if (!c->cli_eof && buf_space(&c->c2u) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0) cev |= PX_EV_READ;
+            if (c->u2c.len > 0 || px_stream_wire_tx_len(c->cli_stream) > 0) cev |= PX_EV_WRITE;
+        } else {
+            if (!c->cli_eof && buf_space(&c->c2u) > 0) cev |= PX_EV_READ;
+            if (c->u2c.len > 0) cev |= PX_EV_WRITE;
+        }
         if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
         return;
     }
 
     /* Relay state with explicit backpressure and half-close awareness. */
-    if (!c->cli_eof && (PX_SRV_BUF_CAP - c->c2u.len) > 0) cev |= PX_EV_READ;
-    if (c->u2c.len > 0 && !c->cli_shut_wr) cev |= PX_EV_WRITE;
+    if (c->cli_stream) {
+        if (!c->cli_eof && (PX_SRV_BUF_CAP - c->c2u.len) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0)
+            cev |= PX_EV_READ;
+        if ((c->u2c.len > 0 || px_stream_wire_tx_len(c->cli_stream) > 0) && !c->cli_shut_wr)
+            cev |= PX_EV_WRITE;
+    } else {
+        if (!c->cli_eof && (PX_SRV_BUF_CAP - c->c2u.len) > 0) cev |= PX_EV_READ;
+        if (c->u2c.len > 0 && !c->cli_shut_wr) cev |= PX_EV_WRITE;
+    }
     if (c->up_stream) {
         if (!c->up_eof && (PX_SRV_BUF_CAP - c->u2c.len) > 0 && px_stream_wire_rx_space(c->up_stream) > 0)
             uev |= PX_EV_READ;
@@ -449,6 +622,55 @@ static int pxs_flush_stream_tx(px_conn_t *c) {
     return 0;
 }
 
+static int pxs_flush_cli_tx(px_conn_t *c) {
+    px_up_stream_t *st = c->cli_stream;
+    if (!st) return pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes);
+    for (;;) {
+        while (st->wire_tx_len > 0) {
+            long w = sy_send(c->cli_fd, st->wire_tx + st->wire_tx_off, st->wire_tx_len);
+            if (w > 0) {
+                st->wire_tx_off += w;
+                st->wire_tx_len -= w;
+                if (st->wire_tx_len == 0) st->wire_tx_off = 0;
+                c->tx_bytes += w;
+                continue;
+            }
+            if (w == -EAGAIN || w == -EWOULDBLOCK) return 0;
+            return (int)(w < 0 ? w : -EPIPE);
+        }
+        if (c->u2c.len <= 0) break;
+        {
+            long enc = px_stream_encode(st, c->u2c.data + c->u2c.off, c->u2c.len);
+            if (enc < 0) return (int)enc;
+            if (enc == 0) break;
+            buf_consume(&c->u2c, enc);
+        }
+    }
+    return 0;
+}
+
+static int pxs_drain_cli_app(px_conn_t *c) {
+    px_up_stream_t *st = c->cli_stream;
+    int progress = 1;
+    if (!st) return 0;
+    while (progress) {
+        long before_c2u = c->c2u.len;
+        progress = 0;
+        if (px_stream_pump_decode(st) < 0) return -EPROTO;
+        buf_compact(&c->c2u);
+        {
+            long sp = buf_space(&c->c2u);
+            if (sp > 0) {
+                long got = px_stream_take_app(st, c->c2u.data + c->c2u.off + c->c2u.len, sp);
+                if (got > 0) c->c2u.len += got;
+            }
+        }
+        if (c->c2u.len > before_c2u) progress = 1;
+    }
+    if (st->peer_eof && !px_stream_has_buffered_rx(st)) c->cli_eof = 1;
+    return 0;
+}
+
 static int pxs_drain_stream_app(px_conn_t *c) {
     px_up_stream_t *st = c->up_stream;
     int progress = 1;
@@ -484,7 +706,8 @@ static void pxs_enter_drain_close(px_srv_t *s, int cid) {
         c->up_fd = -1;
     }
     c->state = PX_ST_DRAIN_CLOSE;
-    if (pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes) < 0 || c->u2c.len == 0) {
+    if (pxs_flush_cli_tx(c) < 0 ||
+        (c->u2c.len == 0 && (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0))) {
         pxs_close_conn(s, cid);
         return;
     }
@@ -501,6 +724,13 @@ static void pxs_queue_http_err(px_srv_t *s, int cid, int status, int auth_chal) 
 static void pxs_queue_s5_err(px_srv_t *s, int cid, unsigned char rep) {
     unsigned char resp[16];
     long n = px_s5_build_reply(resp, (long)sizeof resp, rep, 0);
+    if (n > 0) buf_append(&s->conns[cid].u2c, resp, n);
+    pxs_enter_drain_close(s, cid);
+}
+
+static void pxs_queue_s4_err(px_srv_t *s, int cid, int rep) {
+    unsigned char resp[8];
+    long n = px_s4_build_reply(resp, (long)sizeof resp, rep, 0, 0);
     if (n > 0) buf_append(&s->conns[cid].u2c, resp, n);
     pxs_enter_drain_close(s, cid);
 }
@@ -533,11 +763,146 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
         unsigned char *in = c->c2u.data + c->c2u.off;
         long inlen = c->c2u.len;
 
+        if (c->state == PX_ST_WS_HDR) {
+            char ckey[64], resp[512];
+            long hend = 0, rn;
+            int r = px_ws_parse_upgrade_req(in, inlen, u->ws_path[0] ? u->ws_path : "/ws",
+                                            ckey, (long)sizeof ckey, &hend);
+            if (r == 0) break;
+            if (r == -ENOENT) { pxs_queue_http_err(s, cid, 404, 0); return; }
+            if (r < 0) { pxs_queue_http_err(s, cid, 400, 0); return; }
+            rn = px_ws_build_upgrade_resp(resp, (long)sizeof resp, ckey);
+            if (rn < 0) { pxs_queue_http_err(s, cid, 400, 0); return; }
+            buf_consume(&c->c2u, hend);
+            {
+                px_up_stream_t *cst = px_stream_new(c->cli_fd);
+                px_ws_t *ws = (px_ws_t *)mm_zalloc((long)sizeof(px_ws_t));
+                if (!cst || !ws) {
+                    if (cst) px_stream_free(cst, 0);
+                    if (ws) mm_free(ws);
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                px_ws_init_server(ws);
+                if (px_stream_push_ws(cst, ws) != 0) {
+                    mm_free(ws);
+                    px_stream_free(cst, 0);
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                /* Queue plaintext 101 response directly onto wire_tx before any WS frames. */
+                mm_copy(cst->wire_tx, PX_STREAM_BUF_CAP, resp, rn);
+                cst->wire_tx_off = 0;
+                cst->wire_tx_len = rn;
+                /* Any pipelined WS frames after HTTP Upgrade move into wire_rx. */
+                if (c->c2u.len > 0) {
+                    long mv = c->c2u.len < PX_STREAM_BUF_CAP ? c->c2u.len : PX_STREAM_BUF_CAP;
+                    mm_copy(cst->wire_rx, PX_STREAM_BUF_CAP, c->c2u.data + c->c2u.off, mv);
+                    cst->wire_rx_off = 0;
+                    cst->wire_rx_len = mv;
+                    buf_reset(&c->c2u);
+                }
+                c->cli_stream = cst;
+                if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
+                if (px_stream_wire_tx_len(cst) > 0 && pxs_flush_cli_tx(c) < 0) {
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+            }
+            if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP) {
+                int ti = svc->rr_idx % u->ntargets;
+                int rc;
+                svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
+                c->state = PX_ST_RELAY;
+                rc = pxs_connect_upstream(s, cid, u->targets[ti].host, u->targets[ti].port);
+                if (rc < 0) {
+                    pxs_log_conn(s, LOG_WARN, "ws_tcp_fwd_dial_failed", cid, u->targets[ti].host, u->targets[ti].port, rc);
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                pxs_sync_events(s, cid);
+                return;
+            } else if (u->handler == PX_H_SOCKS5) {
+                c->state = PX_ST_S5_GREET;
+            } else if (u->handler == PX_H_SOCKS4) {
+                c->state = PX_ST_S4_REQ;
+            } else if (u->handler == PX_H_HTTP) {
+                c->state = PX_ST_HTTP_HDR;
+            } else if (u->handler == PX_H_SNI) {
+                c->state = PX_ST_SNI_HELLO;
+            } else {
+                c->state = PX_ST_SNIFF;
+            }
+            continue;
+        }
+
         if (c->state == PX_ST_SNIFF) {
             if (inlen < 1) break;
             if (in[0] == PX_S5_VER) c->state = PX_ST_S5_GREET;
+            else if (in[0] == PX_S4_VER) c->state = PX_ST_S4_REQ;
             else c->state = PX_ST_HTTP_HDR;
             continue;
+        }
+
+        if (c->state == PX_ST_S4_REQ) {
+            px_s4_req_t req;
+            long cons = 0;
+            int r = px_s4_parse_req(in, inlen, &req, &cons);
+            if (r == 0) break;
+            if (r < 0) { pxs_queue_s4_err(s, cid, PX_S4_REP_REJECTED); return; }
+            buf_consume(&c->c2u, cons);
+            if (req.cmd != PX_S4_CMD_CONNECT) {
+                pxs_queue_s4_err(s, cid, PX_S4_REP_REJECTED);
+                return;
+            }
+            {
+                int rc = pxs_connect_upstream(s, cid, req.host, req.port);
+                unsigned char rep[8];
+                long rn;
+                if (rc < 0) {
+                    pxs_log_conn(s, LOG_WARN, "socks4_connect_failed", cid, req.host, req.port, rc);
+                    pxs_queue_s4_err(s, cid, PX_S4_REP_REJECTED);
+                    return;
+                }
+                rn = px_s4_build_reply(rep, (long)sizeof rep, PX_S4_REP_GRANTED, req.ip, req.port);
+                if (rn > 0) buf_append(&c->u2c, rep, rn);
+                c->state = PX_ST_RELAY;
+                c->last_ms = sy_now_ms();
+                pxs_log_conn(s, LOG_DEBUG, "socks4_connect_ok", cid, req.host, req.port, 0);
+                pxs_flush_cli_tx(c);
+                if (c->c2u.len > 0) pxs_flush_stream_tx(c);
+                pxs_sync_events(s, cid);
+                return;
+            }
+        }
+
+        if (c->state == PX_ST_SNI_HELLO) {
+            char host[256];
+            int r = px_sni_extract(in, inlen, host, (long)sizeof host);
+            if (r == 0) break;
+            if (r < 0) {
+                pxs_log_conn(s, LOG_WARN, "sni_extract_failed", cid, 0, 0, r);
+                pxs_close_conn(s, cid);
+                return;
+            }
+            {
+                int tport = u->sni_port > 0 ? u->sni_port : 443;
+                int rc = pxs_connect_upstream(s, cid, host, tport);
+                if (rc < 0) {
+                    pxs_log_conn(s, LOG_WARN, "sni_connect_failed", cid, host, tport, rc);
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                /* Keep unmodified ClientHello bytes in c->c2u and forward verbatim. */
+                c->state = PX_ST_RELAY;
+                c->last_ms = sy_now_ms();
+                pxs_log_conn(s, LOG_DEBUG, "sni_connect_ok", cid, host, tport, 0);
+                if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                pxs_sync_events(s, cid);
+                return;
+            }
         }
 
         if (c->state == PX_ST_S5_GREET) {
@@ -570,7 +935,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                     buf_append(&c->u2c, rep, 2);
                     c->state = PX_ST_S5_REQ;
                 }
-                pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes);
+                pxs_flush_cli_tx(c);
             }
             continue;
         }
@@ -592,7 +957,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                     pxs_enter_drain_close(s, cid);
                     return;
                 }
-                pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes);
+                pxs_flush_cli_tx(c);
                 c->state = PX_ST_S5_REQ;
             }
             continue;
@@ -626,8 +991,49 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_RELAY;
                 c->last_ms = sy_now_ms();
                 pxs_log_conn(s, LOG_DEBUG, "socks5_connect_ok", cid, dst.host, dst.port, 0);
-                pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes);
+                pxs_flush_cli_tx(c);
                 if (c->c2u.len > 0) pxs_flush_stream_tx(c);
+                pxs_sync_events(s, cid);
+                return;
+            }
+
+            if (cmd == PX_S5_CMD_BIND) {
+                sy_addr_t ba, la;
+                int bfd;
+                unsigned char rep[32];
+                long rn;
+                if (!u->allow_bind) {
+                    pxs_log_conn(s, LOG_WARN, "socks5_bind_disabled", cid, dst.host, dst.port, -EACCES);
+                    pxs_queue_s5_err(s, cid, PX_S5_REP_NOT_ALLOWED);
+                    return;
+                }
+                /* Safe loopback default unless client explicitly requests a non-zero address. */
+                if (dst.atyp == PX_S5_ATYP_V4 &&
+                    dst.ip[0] == 0 && dst.ip[1] == 0 && dst.ip[2] == 0 && dst.ip[3] == 0) {
+                    sy_addr_loopback(&ba, SY_AF_INET4, dst.port);
+                } else if (px_s5_addr_to_sy(&dst, &ba) != 0) {
+                    sy_addr_loopback(&ba, SY_AF_INET4, dst.port);
+                }
+                bfd = sy_tcp_listen_at(&ba, 8, SY_LISTEN_REUSEADDR);
+                if (bfd < 0) {
+                    pxs_log_conn(s, LOG_WARN, "socks5_bind_listen_failed", cid, dst.host, dst.port, bfd);
+                    pxs_queue_s5_err(s, cid, px_s5_errno_to_rep(bfd));
+                    return;
+                }
+                px_set_nonblock(bfd);
+                if (px_ev_add(&s->ev, bfd, PX_EV_READ, PX_TAG_S5_BIND, cid) != 0) {
+                    sy_close(bfd);
+                    pxs_queue_s5_err(s, cid, PX_S5_REP_GENERAL);
+                    return;
+                }
+                c->s5_bind_fd = bfd;
+                if (sy_sock_local(bfd, &la) != 0) la = ba;
+                rn = px_s5_build_reply(rep, (long)sizeof rep, PX_S5_REP_OK, &la);
+                if (rn > 0) buf_append(&c->u2c, rep, rn);
+                c->state = PX_ST_S5_BIND_WAIT;
+                c->last_ms = sy_now_ms();
+                pxs_log_conn(s, LOG_DEBUG, "socks5_bind_listening", cid, dst.host, la.port, 0);
+                pxs_flush_cli_tx(c);
                 pxs_sync_events(s, cid);
                 return;
             }
@@ -663,7 +1069,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 if (rn > 0) buf_append(&c->u2c, rep, rn);
                 c->state = PX_ST_S5_UDP_CTRL;
                 c->last_ms = sy_now_ms();
-                pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes);
+                pxs_flush_cli_tx(c);
                 pxs_sync_events(s, cid);
                 return;
             }
@@ -702,7 +1108,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_RELAY;
                 c->last_ms = sy_now_ms();
                 pxs_log_conn(s, LOG_DEBUG, "http_connect_ok", cid, req.host, req.port, 0);
-                pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes);
+                pxs_flush_cli_tx(c);
                 if (c->c2u.len > 0) pxs_flush_stream_tx(c);
                 pxs_sync_events(s, cid);
                 return;
@@ -756,8 +1162,20 @@ static void pxs_check_relay_done(px_srv_t *s, int cid) {
         }
     }
     if (c->up_eof && c->u2c.len == 0 && !c->cli_shut_wr && c->cli_fd >= 0) {
-        sy_shutdown(c->cli_fd, SY_SHUT_WR);
-        c->cli_shut_wr = 1;
+        if (c->cli_stream) {
+            if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+            if (px_stream_wire_tx_len(c->cli_stream) == 0) {
+                px_stream_queue_close(c->cli_stream);
+                if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                if (px_stream_wire_tx_len(c->cli_stream) == 0) {
+                    sy_shutdown(c->cli_fd, SY_SHUT_WR);
+                    c->cli_shut_wr = 1;
+                }
+            }
+        } else {
+            sy_shutdown(c->cli_fd, SY_SHUT_WR);
+            c->cli_shut_wr = 1;
+        }
     }
     if (c->cli_shut_wr && c->up_shut_wr) {
         pxs_close_conn(s, cid);
@@ -778,8 +1196,10 @@ static void pxs_on_accept(px_srv_t *s, int svc_idx) {
         if (cfd == -EAGAIN || cfd == -EWOULDBLOCK) break;
         if (cfd < 0) break;
 
-        if (u->nodelay) sy_sockopt_set(cfd, SY_SO_NODELAY, 1);
-        if (u->keepalive) sy_sockopt_set(cfd, SY_SO_KEEPALIVE, 1);
+        if (u->listener != PX_L_UNIX) {
+            if (u->nodelay) sy_sockopt_set(cfd, SY_SO_NODELAY, 1);
+            if (u->keepalive) sy_sockopt_set(cfd, SY_SO_KEEPALIVE, 1);
+        }
 
         /* Ensure we have both a conn slot and room for client+upstream in evloop. */
         if (s->nconns >= lim || px_ev_count(&s->ev) + 2 > PX_EV_MAX) {
@@ -811,12 +1231,16 @@ static void pxs_on_accept(px_srv_t *s, int svc_idx) {
             c->cli_fd = cfd;
             c->up_fd = -1;
             c->s5_udp_fd = -1;
+            c->s5_bind_fd = -1;
             c->last_ms = now;
             c->deadline_ms = now + (u->timeout_ms > 0 ? u->timeout_ms : 10000);
             s->nconns++;
             s->total_accepted++;
 
-            if (u->handler == PX_H_TCP) {
+            if (u->listener == PX_L_WS) {
+                c->state = PX_ST_WS_HDR;
+            } else if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP ||
+                       u->handler == PX_H_UNIX || u->handler == PX_H_RUNIX) {
                 int ti = svc->rr_idx % u->ntargets;
                 int rc;
                 svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
@@ -830,8 +1254,12 @@ static void pxs_on_accept(px_srv_t *s, int svc_idx) {
                 pxs_sync_events(s, cid);
             } else if (u->handler == PX_H_SOCKS5) {
                 c->state = PX_ST_S5_GREET;
+            } else if (u->handler == PX_H_SOCKS4) {
+                c->state = PX_ST_S4_REQ;
             } else if (u->handler == PX_H_HTTP) {
                 c->state = PX_ST_HTTP_HDR;
+            } else if (u->handler == PX_H_SNI) {
+                c->state = PX_ST_SNI_HELLO;
             } else {
                 c->state = PX_ST_SNIFF;
             }
@@ -848,19 +1276,22 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
         return;
     }
 
-    if ((revents & PX_EV_WRITE) && c->u2c.len > 0) {
-        if (pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes) < 0) {
+    if ((revents & PX_EV_WRITE) &&
+        (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0))) {
+        if (pxs_flush_cli_tx(c) < 0) {
             pxs_close_conn(s, cid);
             return;
         }
         c->last_ms = sy_now_ms();
-        if (c->state == PX_ST_DRAIN_CLOSE && c->u2c.len == 0) {
+        if (c->state == PX_ST_DRAIN_CLOSE && c->u2c.len == 0 &&
+            (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0)) {
             pxs_close_conn(s, cid);
             return;
         }
         if (c->state == PX_ST_RELAY && c->up_stream && px_stream_has_buffered_rx(c->up_stream)) {
             if (pxs_drain_stream_app(c) < 0) { pxs_close_conn(s, cid); return; }
-            if (c->u2c.len > 0 && pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes) < 0) {
+            if ((c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) &&
+                pxs_flush_cli_tx(c) < 0) {
                 pxs_close_conn(s, cid);
                 return;
             }
@@ -872,27 +1303,81 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
     }
 
     if (revents & (PX_EV_READ | PX_EV_HUP)) {
-        if (c->state == PX_ST_S5_UDP_CTRL) {
-            unsigned char tmp[64];
-            long r = sy_recv(c->cli_fd, tmp, (long)sizeof tmp);
-            if (r == 0 || (r < 0 && r != -EAGAIN && r != -EWOULDBLOCK)) {
-                /* RFC 1928: closing TCP control connection terminates UDP association. */
-                pxs_close_conn(s, cid);
-                return;
-            }
-        } else if (c->state != PX_ST_DRAIN_CLOSE) {
-            buf_compact(&c->c2u);
-            long sp = buf_space(&c->c2u);
-            if (sp > 0) {
-                long r = sy_recv(c->cli_fd, c->c2u.data + c->c2u.off + c->c2u.len, sp);
-                if (r > 0) {
-                    c->c2u.len += r;
-                    c->last_ms = sy_now_ms();
-                } else if (r == 0) {
-                    c->cli_eof = 1;
-                } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
+        if (c->state == PX_ST_S5_UDP_CTRL || c->state == PX_ST_S5_BIND_WAIT) {
+            if (c->cli_stream) {
+                px_up_stream_t *cst = c->cli_stream;
+                if (cst->wire_rx_off > 0 && cst->wire_rx_len > 0) {
+                    mm_move(cst->wire_rx, PX_STREAM_BUF_CAP, cst->wire_rx + cst->wire_rx_off, cst->wire_rx_len);
+                    cst->wire_rx_off = 0;
+                } else if (cst->wire_rx_len == 0) {
+                    cst->wire_rx_off = 0;
+                }
+                long sp = PX_STREAM_BUF_CAP - cst->wire_rx_len;
+                if (sp > 0) {
+                    long r = sy_recv(c->cli_fd, cst->wire_rx + cst->wire_rx_len, sp);
+                    if (r > 0) {
+                        cst->wire_rx_len += r;
+                        if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
+                        if (px_stream_wire_tx_len(cst) > 0 && pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                        if (c->cli_eof) { pxs_close_conn(s, cid); return; }
+                    } else if (r == 0 || (r < 0 && r != -EAGAIN && r != -EWOULDBLOCK)) {
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                }
+            } else {
+                unsigned char tmp[64];
+                long r = sy_recv(c->cli_fd, tmp, (long)sizeof tmp);
+                if (r == 0 || (r < 0 && r != -EAGAIN && r != -EWOULDBLOCK)) {
+                    /* RFC 1928: closing TCP control connection terminates UDP association or BIND. */
                     pxs_close_conn(s, cid);
                     return;
+                }
+            }
+        } else if (c->state != PX_ST_DRAIN_CLOSE) {
+            if (c->cli_stream) {
+                px_up_stream_t *cst = c->cli_stream;
+                if (cst->wire_rx_off > 0 && cst->wire_rx_len > 0) {
+                    mm_move(cst->wire_rx, PX_STREAM_BUF_CAP, cst->wire_rx + cst->wire_rx_off, cst->wire_rx_len);
+                    cst->wire_rx_off = 0;
+                } else if (cst->wire_rx_len == 0) {
+                    cst->wire_rx_off = 0;
+                }
+                long sp = PX_STREAM_BUF_CAP - cst->wire_rx_len;
+                if (sp > 0) {
+                    long r = sy_recv(c->cli_fd, cst->wire_rx + cst->wire_rx_len, sp);
+                    if (r > 0) {
+                        cst->wire_rx_len += r;
+                        c->last_ms = sy_now_ms();
+                    } else if (r == 0) {
+                        cst->peer_eof = 1;
+                    } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                }
+                if (pxs_drain_cli_app(c) < 0) {
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                if (px_stream_wire_tx_len(cst) > 0 && pxs_flush_cli_tx(c) < 0) {
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+            } else {
+                buf_compact(&c->c2u);
+                long sp = buf_space(&c->c2u);
+                if (sp > 0) {
+                    long r = sy_recv(c->cli_fd, c->c2u.data + c->c2u.off + c->c2u.len, sp);
+                    if (r > 0) {
+                        c->c2u.len += r;
+                        c->last_ms = sy_now_ms();
+                    } else if (r == 0) {
+                        c->cli_eof = 1;
+                    } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
                 }
             }
             if (c->state == PX_ST_RELAY) {
@@ -913,7 +1398,8 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
     if (c->state == PX_ST_RELAY) {
         if (c->up_stream && px_stream_has_buffered_rx(c->up_stream)) {
             if (pxs_drain_stream_app(c) < 0) { pxs_close_conn(s, cid); return; }
-            if (c->u2c.len > 0 && pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes) < 0) {
+            if ((c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) &&
+                pxs_flush_cli_tx(c) < 0) {
                 pxs_close_conn(s, cid);
                 return;
             }
@@ -924,8 +1410,131 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
     }
 }
 
+static void pxs_on_s5_bind(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    sy_addr_t peer;
+    int afd;
+    unsigned char rep[32];
+    long rn;
+
+    if (c->state != PX_ST_S5_BIND_WAIT || c->s5_bind_fd < 0) return;
+    afd = px_tcp_accept_nb(c->s5_bind_fd, &peer);
+    if (afd == -EAGAIN || afd == -EWOULDBLOCK) return;
+    if (afd < 0) { pxs_close_conn(s, cid); return; }
+
+    /* One accepted peer per RFC 1928 BIND control connection; close temp listener now. */
+    px_ev_del(&s->ev, c->s5_bind_fd);
+    sy_close(c->s5_bind_fd);
+    c->s5_bind_fd = -1;
+
+    if (px_ev_add(&s->ev, afd, PX_EV_READ, PX_TAG_CONN_UP, cid) != 0) {
+        sy_close(afd);
+        pxs_close_conn(s, cid);
+        return;
+    }
+    c->up_fd = afd;
+    rn = px_s5_build_reply(rep, (long)sizeof rep, PX_S5_REP_OK, &peer);
+    if (rn > 0) buf_append(&c->u2c, rep, rn);
+    c->state = PX_ST_RELAY;
+    c->last_ms = sy_now_ms();
+    pxs_log_conn(s, LOG_DEBUG, "socks5_bind_accepted", cid, 0, peer.port, 0);
+    if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+    if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+    pxs_sync_events(s, cid);
+}
+
 static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
     px_conn_t *c = &s->conns[cid];
+    if (c->state == PX_ST_RTCP_BIND_WAIT) {
+        px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+        const px_url_t *u = &svc->cfg.listener;
+        if (revents & (PX_EV_ERR | PX_EV_NVAL)) {
+            pxs_close_conn(s, cid);
+            return;
+        }
+        if ((revents & PX_EV_WRITE) && c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0) {
+            if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+        }
+        if (revents & (PX_EV_READ | PX_EV_HUP)) {
+            if (c->up_stream) {
+                px_up_stream_t *st = c->up_stream;
+                if (st->wire_rx_off > 0 && st->wire_rx_len > 0) {
+                    mm_move(st->wire_rx, PX_STREAM_BUF_CAP, st->wire_rx + st->wire_rx_off, st->wire_rx_len);
+                    st->wire_rx_off = 0;
+                } else if (st->wire_rx_len == 0) {
+                    st->wire_rx_off = 0;
+                }
+                long sp = PX_STREAM_BUF_CAP - st->wire_rx_len;
+                if (sp > 0) {
+                    long r = sy_recv(c->up_fd, st->wire_rx + st->wire_rx_len, sp);
+                    if (r > 0) st->wire_rx_len += r;
+                    else if (r == 0) st->peer_eof = 1;
+                    else if (r != -EAGAIN && r != -EWOULDBLOCK) { pxs_close_conn(s, cid); return; }
+                }
+                if (pxs_drain_stream_app(c) < 0) { pxs_close_conn(s, cid); return; }
+                if (px_stream_wire_tx_len(st) > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+            } else {
+                buf_compact(&c->u2c);
+                long sp = buf_space(&c->u2c);
+                if (sp > 0) {
+                    long r = sy_recv(c->up_fd, c->u2c.data + c->u2c.off + c->u2c.len, sp);
+                    if (r > 0) c->u2c.len += r;
+                    else if (r == 0) { pxs_close_conn(s, cid); return; }
+                    else if (r != -EAGAIN && r != -EWOULDBLOCK) { pxs_close_conn(s, cid); return; }
+                }
+            }
+            {
+                unsigned char rep = 0;
+                px_s5_addr_t pbnd;
+                long cons = 0;
+                int pr = px_s5_parse_reply(c->u2c.data + c->u2c.off, c->u2c.len, &rep, &pbnd, &cons);
+                if (pr == 0) {
+                    if (c->up_eof) { pxs_close_conn(s, cid); return; }
+                    pxs_sync_events(s, cid);
+                    return;
+                }
+                if (pr < 0 || rep != PX_S5_REP_OK) {
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                buf_consume(&c->u2c, cons);
+                /* Remote peer accepted on BIND listener; dial local forwarding target now. */
+                {
+                    int ti = svc->rr_idx % u->ntargets;
+                    int lfd;
+                    svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
+                    lfd = px_tcp_dial_nb(u->targets[ti].host, u->targets[ti].port,
+                                         u->timeout_ms, u->nodelay, u->keepalive);
+                    if (lfd < 0) {
+                        pxs_log_conn(s, LOG_WARN, "rtcp_local_dial_failed", cid, u->targets[ti].host, u->targets[ti].port, lfd);
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                    px_set_nonblock(lfd);
+                    if (px_ev_add(&s->ev, lfd, PX_EV_READ, PX_TAG_CONN_CLI, cid) != 0) {
+                        sy_close(lfd);
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                    c->cli_fd = lfd;
+                    c->state = PX_ST_RELAY;
+                    c->last_ms = sy_now_ms();
+                    if (svc->rtcp_wait_cid == cid) {
+                        svc->rtcp_wait_cid = -1;
+                        svc->rtcp_backoff_ms = 200;
+                        svc->rtcp_next_retry_ms = sy_now_ms();
+                    }
+                    pxs_log_conn(s, LOG_DEBUG, "rtcp_remote_connected", cid, u->targets[ti].host, u->targets[ti].port, 0);
+                    if (c->u2c.len > 0 && pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                    pxs_check_relay_done(s, cid);
+                    return;
+                }
+            }
+        }
+        pxs_sync_events(s, cid);
+        return;
+    }
+
     if (c->state != PX_ST_RELAY) return;
 
     if (revents & PX_EV_NVAL) {
@@ -939,8 +1548,9 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
         } else {
             c->up_eof = 1;
         }
-        if (c->u2c.len > 0) pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes);
-        if (c->u2c.len == 0 && (!c->up_stream || !px_stream_has_buffered_rx(c->up_stream))) {
+        if (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) pxs_flush_cli_tx(c);
+        if (c->u2c.len == 0 && (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0) &&
+            (!c->up_stream || !px_stream_has_buffered_rx(c->up_stream))) {
             pxs_close_conn(s, cid);
             return;
         }
@@ -955,6 +1565,18 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
             return;
         }
         c->last_ms = sy_now_ms();
+        if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream)) {
+            if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
+            if ((c->c2u.len > 0 || (c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0)) &&
+                pxs_flush_stream_tx(c) < 0) {
+                pxs_close_conn(s, cid);
+                return;
+            }
+            if (px_stream_wire_tx_len(c->cli_stream) > 0 && pxs_flush_cli_tx(c) < 0) {
+                pxs_close_conn(s, cid);
+                return;
+            }
+        }
     }
 
     if (revents & (PX_EV_READ | PX_EV_HUP)) {
@@ -1003,7 +1625,8 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
                 }
             }
         }
-        if (c->u2c.len > 0 && pxs_flush_buf(c->cli_fd, &c->u2c, &c->tx_bytes) < 0) {
+        if ((c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) &&
+            pxs_flush_cli_tx(c) < 0) {
             pxs_close_conn(s, cid);
             return;
         }
@@ -1147,12 +1770,13 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
         {
             const px_url_t *u = &s->svcs[c->svc_idx].cfg.listener;
             long idle = u->idle_ms > 0 ? u->idle_ms : 300000;
-            if (c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL) {
+            if (c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL &&
+                c->state != PX_ST_S5_BIND_WAIT && c->state != PX_ST_RTCP_BIND_WAIT) {
                 if (now >= c->deadline_ms) {
                     pxs_log_conn(s, LOG_WARN, "handshake_timeout", i, 0, 0, -ETIMEDOUT);
                     pxs_close_conn(s, i);
                 }
-            } else if (now - c->last_ms >= idle) {
+            } else if (c->state != PX_ST_RTCP_BIND_WAIT && now - c->last_ms >= idle) {
                 pxs_log_conn(s, LOG_DEBUG, "idle_timeout", i, 0, 0, -ETIMEDOUT);
                 pxs_close_conn(s, i);
             }
@@ -1183,9 +1807,23 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
         else if (rd[i].tag == PX_TAG_CONN_UP) pxs_on_conn_up(s, rd[i].aux, rd[i].revents);
         else if (rd[i].tag == PX_TAG_UDP_UP) pxs_on_udp_up(s, rd[i].aux);
         else if (rd[i].tag == PX_TAG_S5_UDP) pxs_on_s5_udp(s, rd[i].aux);
+        else if (rd[i].tag == PX_TAG_S5_BIND) pxs_on_s5_bind(s, rd[i].aux);
     }
 
     now = sy_now_ms();
+    /* Replenish remote RTCP BIND control listeners with monotonic backoff on errors. */
+    for (i = 0; i < s->nsvcs; i++) {
+        px_svc_rt_t *rt = &s->svcs[i];
+        if (rt->cfg.listener.handler == PX_H_RTCP && rt->cfg.chain.nhops > 0 &&
+            rt->rtcp_wait_cid < 0 && rt->rtcp_next_retry_ms > 0 && now >= rt->rtcp_next_retry_ms) {
+            if (pxs_start_rtcp_bind(s, i) < 0) {
+                long bo = rt->rtcp_backoff_ms;
+                if (bo < 200) bo = 200;
+                rt->rtcp_next_retry_ms = now + bo;
+                rt->rtcp_backoff_ms = (bo * 2 > 5000) ? 5000 : bo * 2;
+            }
+        }
+    }
     if (now >= s->next_reap_ms) {
         pxs_reap_timeouts(s, now);
         s->next_reap_ms = now + 250;

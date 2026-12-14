@@ -1,0 +1,176 @@
+/* proxy.socks4 -- SOCKS4 / SOCKS4a protocol codecs (server & client, pure cx).
+ *
+ * Implements the Ying-Da Lee SOCKS4 specification and Tor SOCKS4a extension:
+ *   - Request:  VN(0x04) | CD(1=CONNECT, 2=BIND) | DSTPORT(2 BE) | DSTIP(4) |
+ *               USERID(NUL-terminated) | [HOSTNAME(NUL-terminated if DSTIP==0.0.0.x, x!=0)]
+ *   - Response: VN(0x00) | CD(0x5A=granted, 0x5B=rejected, 0x5C/0x5D) | DSTPORT(2 BE) | DSTIP(4)
+ *
+ * Security & privacy invariants:
+ *   - Pure memory streaming codecs (zero socket I/O, zero heap allocation).
+ *   - Client builder emits SOCKS4a (DSTIP=0.0.0.1 + hostname) for non-IPv4 hosts so
+ *     DNS resolution stays on the upstream hop; refuses IPv6 literals (-EAFNOSUPPORT).
+ *   - Bounded userid (<=127 B) and hostname (<=255 B) reject unbounded NUL-less inputs.
+ */
+#pragma cx module socks4
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sysx.net
+
+enum {
+    PX_S4_VER          = 0x04,
+    PX_S4_CMD_CONNECT  = 0x01,
+    PX_S4_CMD_BIND     = 0x02,
+    PX_S4_REP_GRANTED  = 0x5A,
+    PX_S4_REP_REJECTED = 0x5B,
+    PX_S4_REP_NO_IDENT = 0x5C,
+    PX_S4_REP_BAD_ID   = 0x5D,
+    PX_S4_MAX_USER     = 128,
+    PX_S4_MAX_HOST     = 256
+};
+
+typedef struct {
+    int cmd;
+    int port;
+    unsigned char ip[4];
+    int is_4a;
+    char user[PX_S4_MAX_USER];
+    char host[PX_S4_MAX_HOST];
+} px_s4_req_t;
+
+static void s4_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static long s4_find_nul(const unsigned char *buf, long off, long n, long max_len) {
+    long i, lim = n;
+    if (off + max_len + 1 < lim) lim = off + max_len + 1;
+    for (i = off; i < lim; i++) {
+        if (buf[i] == 0) return i;
+    }
+    return -1;
+}
+
+/* Parse a SOCKS4/SOCKS4a request from buf[0..n).
+ * Returns: 0 = need more bytes, 1 = parsed (*consumed set), <0 = protocol error. */
+int px_s4_parse_req(const unsigned char *buf, long n, px_s4_req_t *req, long *consumed) {
+    long uend, hend, ulen, hlen, pos;
+    if (!buf || n < 0 || !req || !consumed) return -EINVAL;
+    if (n < 9) return 0;
+    if (buf[0] != PX_S4_VER) return -EBADMSG;
+
+    s4_zero(req, (long)sizeof(*req));
+    req->cmd = buf[1];
+    req->port = ((int)buf[2] << 8) | (int)buf[3];
+    mm_copy(req->ip, 4, buf + 4, 4);
+
+    uend = s4_find_nul(buf, 8, n, PX_S4_MAX_USER - 1);
+    if (uend < 0) {
+        if (n - 8 >= PX_S4_MAX_USER) return -ERANGE;
+        return 0;
+    }
+    ulen = uend - 8;
+    if (ulen > 0) mm_copy(req->user, PX_S4_MAX_USER, buf + 8, ulen);
+    req->user[ulen] = 0;
+    pos = uend + 1;
+
+    /* SOCKS4a: DSTIP == 0.0.0.x with x != 0 */
+    if (req->ip[0] == 0 && req->ip[1] == 0 && req->ip[2] == 0 && req->ip[3] != 0) {
+        req->is_4a = 1;
+        if (pos >= n) return 0;
+        hend = s4_find_nul(buf, pos, n, PX_S4_MAX_HOST - 1);
+        if (hend < 0) {
+            if (n - pos >= PX_S4_MAX_HOST) return -ERANGE;
+            return 0;
+        }
+        hlen = hend - pos;
+        if (hlen <= 0) return -EBADMSG;
+        mm_copy(req->host, PX_S4_MAX_HOST, buf + pos, hlen);
+        req->host[hlen] = 0;
+        pos = hend + 1;
+    } else {
+        req->is_4a = 0;
+        tx_fmt(req->host, (unsigned long)sizeof req->host, "%u.%u.%u.%u",
+               (unsigned)req->ip[0], (unsigned)req->ip[1],
+               (unsigned)req->ip[2], (unsigned)req->ip[3]);
+    }
+
+    *consumed = pos;
+    return 1;
+}
+
+/* Build 8-byte SOCKS4/SOCKS4a server reply. */
+long px_s4_build_reply(unsigned char *out, long cap, int rep_code, const unsigned char ip4[4], int port) {
+    if (!out || cap < 8) return -ERANGE;
+    out[0] = 0x00;
+    out[1] = (unsigned char)(rep_code & 0xff);
+    out[2] = (unsigned char)((port >> 8) & 0xff);
+    out[3] = (unsigned char)(port & 0xff);
+    if (ip4) {
+        out[4] = ip4[0]; out[5] = ip4[1]; out[6] = ip4[2]; out[7] = ip4[3];
+    } else {
+        out[4] = 0; out[5] = 0; out[6] = 0; out[7] = 0;
+    }
+    return 8;
+}
+
+/* Build client SOCKS4 (IPv4) or SOCKS4a (domain) CONNECT request. */
+long px_s4_build_req(unsigned char *out, long cap, const char *host, int port, const char *userid) {
+    sy_addr_t a;
+    long ulen = 0, hlen = 0, pos = 0;
+    int is_v4 = 0;
+    if (!out || !host || !host[0] || port < 1 || port > 65535) return -EINVAL;
+    if (userid && userid[0]) {
+        ulen = tx_len(userid, PX_S4_MAX_USER);
+        if (ulen >= PX_S4_MAX_USER) return -ERANGE;
+    }
+    if (sy_addr_parse(&a, host, port) == 0) {
+        if (a.family == SY_AF_INET6) return -EAFNOSUPPORT;
+        if (a.family == SY_AF_INET4) is_v4 = 1;
+    }
+    if (!is_v4) {
+        hlen = tx_len(host, PX_S4_MAX_HOST);
+        if (hlen <= 0 || hlen >= PX_S4_MAX_HOST) return -ERANGE;
+    }
+    if (cap < 8 + ulen + 1 + (is_v4 ? 0 : hlen + 1)) return -ERANGE;
+
+    out[0] = PX_S4_VER;
+    out[1] = PX_S4_CMD_CONNECT;
+    out[2] = (unsigned char)((port >> 8) & 0xff);
+    out[3] = (unsigned char)(port & 0xff);
+    if (is_v4) {
+        out[4] = a.ip[0]; out[5] = a.ip[1]; out[6] = a.ip[2]; out[7] = a.ip[3];
+    } else {
+        out[4] = 0; out[5] = 0; out[6] = 0; out[7] = 1;
+    }
+    pos = 8;
+    if (ulen > 0) {
+        mm_copy(out + pos, cap - pos, userid, ulen);
+        pos += ulen;
+    }
+    out[pos++] = 0;
+    if (!is_v4) {
+        mm_copy(out + pos, cap - pos, host, hlen);
+        pos += hlen;
+        out[pos++] = 0;
+    }
+    return pos;
+}
+
+/* Parse 8-byte SOCKS4/SOCKS4a server reply. */
+int px_s4_parse_reply(const unsigned char *buf, long n, int *rep_out,
+                      unsigned char ip4_out[4], int *port_out, long *consumed) {
+    if (!buf || n < 0 || !rep_out || !consumed) return -EINVAL;
+    if (n < 8) return 0;
+    if (buf[0] != 0x00) return -EBADMSG;
+    *rep_out = (int)buf[1];
+    if (port_out) *port_out = ((int)buf[2] << 8) | (int)buf[3];
+    if (ip4_out) {
+        ip4_out[0] = buf[4]; ip4_out[1] = buf[5];
+        ip4_out[2] = buf[6]; ip4_out[3] = buf[7];
+    }
+    *consumed = 8;
+    return 1;
+}

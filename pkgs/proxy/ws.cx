@@ -29,6 +29,7 @@ enum {
 };
 
 typedef struct {
+    int is_server;
     int in_frag;
     int closed;
     unsigned char mask_override[4];
@@ -37,11 +38,17 @@ typedef struct {
 
 void px_ws_init(px_ws_t *ws) {
     if (!ws) return;
+    ws->is_server = 0;
     ws->in_frag = 0;
     ws->closed = 0;
     ws->use_mask_override = 0;
     ws->mask_override[0] = 0; ws->mask_override[1] = 0;
     ws->mask_override[2] = 0; ws->mask_override[3] = 0;
+}
+
+void px_ws_init_server(px_ws_t *ws) {
+    px_ws_init(ws);
+    if (ws) ws->is_server = 1;
 }
 
 /* ---- Minimal pure-cx SHA-1 (RFC 3174), used exclusively for RFC 6455 Sec-WebSocket-Accept ---- */
@@ -247,56 +254,144 @@ int px_ws_parse_upgrade_resp(const unsigned char *buf, long n, const char *clien
     return 1;
 }
 
-/* Encode one client-to-server masked RFC 6455 frame. Returns wire bytes or <0. */
+/* Parse and validate client HTTP/1.1 WebSocket Upgrade request (RFC 6455 sec.4.2.1).
+ * Returns: 0 = need more, 1 = valid (*hdr_end set, key_out populated),
+ *         -ENOENT = path mismatch, <0 = malformed/refused. */
+int px_ws_parse_upgrade_req(const unsigned char *buf, long n, const char *expected_path,
+                            char *key_out, long key_cap, long *hdr_end) {
+    const char *s = (const char *)buf;
+    long hend = -1, i, pos, eol, pstart, pend, qpos;
+    int got_upg = 0, got_conn = 0, got_ver = 0, got_key = 0;
+
+    if (!buf || n < 0 || !key_out || key_cap < 32 || !hdr_end) return -EINVAL;
+    for (i = 0; i + 3 < n && i < 8192; i++) {
+        if (s[i] == '\r' && s[i + 1] == '\n' && s[i + 2] == '\r' && s[i + 3] == '\n') {
+            hend = i + 4;
+            break;
+        }
+    }
+    if (hend < 0) return n >= 8192 ? -ERANGE : 0;
+
+    /* Request line: GET <path> HTTP/1.1 */
+    eol = 0;
+    while (eol + 1 < hend && !(s[eol] == '\r' && s[eol + 1] == '\n')) eol++;
+    if (eol < 14 || !mm_same(s, "GET ", 4)) return -EPROTO;
+    pstart = 4;
+    pend = pstart;
+    while (pend < eol && s[pend] != ' ') pend++;
+    if (pend <= pstart || pend + 9 > eol) return -EPROTO;
+    if (!mm_same(s + pend, " HTTP/1.1", 9)) return -EPROTO;
+
+    if (expected_path && expected_path[0]) {
+        long elen = tx_len(expected_path, 256), plen;
+        qpos = pstart;
+        while (qpos < pend && s[qpos] != '?') qpos++;
+        plen = qpos - pstart;
+        if (plen != elen || !mm_same(s + pstart, expected_path, elen)) return -ENOENT;
+    }
+
+    pos = eol + 2;
+    while (pos < hend - 2) {
+        long le = pos, col = -1, vs, ve;
+        while (le + 1 < hend && !(s[le] == '\r' && s[le + 1] == '\n')) le++;
+        if (le == pos) break;
+        for (i = pos; i < le; i++) if (s[i] == ':') { col = i; break; }
+        if (col <= pos) return -EPROTO;
+        vs = col + 1;
+        while (vs < le && (s[vs] == ' ' || s[vs] == '\t')) vs++;
+        ve = le;
+        while (ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t')) ve--;
+        if (pxw_eq_ci(s + pos, col - pos, "upgrade")) {
+            if (pxw_has_token_ci(s + vs, ve - vs, "websocket")) got_upg = 1;
+        } else if (pxw_eq_ci(s + pos, col - pos, "connection")) {
+            if (pxw_has_token_ci(s + vs, ve - vs, "upgrade")) got_conn = 1;
+        } else if (pxw_eq_ci(s + pos, col - pos, "sec-websocket-version")) {
+            if (ve - vs == 2 && s[vs] == '1' && s[vs + 1] == '3') got_ver = 1;
+        } else if (pxw_eq_ci(s + pos, col - pos, "sec-websocket-key")) {
+            long kl = ve - vs;
+            if (kl > 0 && kl < key_cap && kl <= 64) {
+                mm_copy(key_out, key_cap, s + vs, kl);
+                key_out[kl] = 0;
+                got_key = 1;
+            }
+        }
+        pos = le + 2;
+    }
+
+    if (!got_upg || !got_conn || !got_ver || !got_key) return -EPROTO;
+    *hdr_end = hend;
+    return 1;
+}
+
+/* Build server HTTP/1.1 101 Switching Protocols response. */
+long px_ws_build_upgrade_resp(char *out, long cap, const char *client_key) {
+    char acc[32];
+    int n;
+    if (!out || cap <= 0 || !client_key) return -EINVAL;
+    if (px_ws_accept_key(client_key, acc, (long)sizeof acc) != 28) return -EINVAL;
+    n = tx_fmt(out, (unsigned long)cap,
+               "HTTP/1.1 101 Switching Protocols\r\n"
+               "Upgrade: websocket\r\n"
+               "Connection: Upgrade\r\n"
+               "Sec-WebSocket-Accept: %s\r\n\r\n", acc);
+    return (n > 0 && (long)n < cap) ? (long)n : -ERANGE;
+}
+
+/* Encode one RFC 6455 frame: masked when client (is_server==0), unmasked when server (is_server==1). */
 long px_ws_encode_frame(px_ws_t *ws, int opcode, const unsigned char *payload, long plen,
                         unsigned char *out, long cap) {
     unsigned char mask[4];
-    long hlen, i;
+    int do_mask = (ws && ws->is_server) ? 0 : 1;
+    long hlen, moff, i;
 
     if (!out || plen < 0 || plen > PX_WS_MAX_FRAME || (plen > 0 && !payload)) return -EINVAL;
-    if (ws && ws->use_mask_override) {
-        mm_copy(mask, 4, ws->mask_override, 4);
-    } else {
-        if (sy_random(mask, 4) != 0) return -EIO;
+    if (do_mask) {
+        if (ws && ws->use_mask_override) {
+            mm_copy(mask, 4, ws->mask_override, 4);
+        } else {
+            if (sy_random(mask, 4) != 0) return -EIO;
+        }
     }
 
-    if (plen < 126) hlen = 2 + 4;
-    else if (plen <= 65535) hlen = 4 + 4;
-    else hlen = 10 + 4;
+    if (plen < 126) moff = 2;
+    else if (plen <= 65535) moff = 4;
+    else moff = 10;
+    hlen = moff + (do_mask ? 4 : 0);
 
     if (hlen + plen > cap) return -ERANGE;
 
     out[0] = (unsigned char)(0x80 | (opcode & 0x0f));
     if (plen < 126) {
-        out[1] = (unsigned char)(0x80 | plen);
-        mm_copy(out + 2, cap - 2, mask, 4);
+        out[1] = (unsigned char)((do_mask ? 0x80 : 0x00) | plen);
     } else if (plen <= 65535) {
-        out[1] = (unsigned char)(0x80 | 126);
+        out[1] = (unsigned char)((do_mask ? 0x80 : 0x00) | 126);
         out[2] = (unsigned char)((plen >> 8) & 0xff);
         out[3] = (unsigned char)(plen & 0xff);
-        mm_copy(out + 4, cap - 4, mask, 4);
     } else {
-        out[1] = (unsigned char)(0x80 | 127);
+        out[1] = (unsigned char)((do_mask ? 0x80 : 0x00) | 127);
         out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0;
         out[6] = (unsigned char)((plen >> 24) & 0xff);
         out[7] = (unsigned char)((plen >> 16) & 0xff);
         out[8] = (unsigned char)((plen >> 8) & 0xff);
         out[9] = (unsigned char)(plen & 0xff);
-        mm_copy(out + 10, cap - 10, mask, 4);
     }
 
-    for (i = 0; i < plen; i++) {
-        out[hlen + i] = (unsigned char)(payload[i] ^ mask[i & 3]);
+    if (do_mask) {
+        mm_copy(out + moff, cap - moff, mask, 4);
+        for (i = 0; i < plen; i++) {
+            out[hlen + i] = (unsigned char)(payload[i] ^ mask[i & 3]);
+        }
+    } else if (plen > 0) {
+        mm_copy(out + hlen, cap - hlen, payload, plen);
     }
     return hlen + plen;
 }
 
-/* Decode zero or more complete server-to-client frames from WIRE[0..NLEN).
- * - Unmasked server frames required (RFC 6455 sec.5.1): masked server frames return -EPROTO.
- * - Binary/text/continuation payload written into APP_OUT[0..APP_CAP).
- * - PING frames automatically produce a masked PONG frame in PONG_OUT[0..PONG_CAP).
- * - CLOSE frames set *CLOSED_OUT = 1.
- * Returns 0 on success (with *CONSUMED_OUT, *APP_LEN_OUT, *PONG_LEN_OUT), or <0 on protocol error. */
+/* Decode zero or more complete RFC 6455 frames from WIRE[0..NLEN).
+ * - Client (is_server==0): requires unmasked frames (RFC 6455 sec.5.1).
+ * - Server (is_server==1): requires masked frames and unmasks payload (RFC 6455 sec.5.1).
+ * - PING frames automatically produce a PONG frame (masked for client, unmasked for server).
+ * - CLOSE frames set *CLOSED_OUT = 1. */
 int px_ws_feed(px_ws_t *ws, const unsigned char *wire, long nlen,
                unsigned char *app_out, long app_cap,
                unsigned char *pong_out, long pong_cap,
@@ -318,8 +413,15 @@ int px_ws_feed(px_ws_t *ws, const unsigned char *wire, long nlen,
         int masked = (b1 & 0x80) != 0;
         unsigned long long plen = (unsigned long long)(b1 & 0x7f);
         long hlen = 2;
+        unsigned char mkey[4];
+        long i;
 
-        if (rsv != 0 || masked) return -EPROTO;
+        if (rsv != 0) return -EPROTO;
+        if (ws->is_server) {
+            if (!masked) return -EPROTO;
+        } else {
+            if (masked) return -EPROTO;
+        }
 
         if (plen == 126) {
             if (pos + 4 > nlen) break;
@@ -334,6 +436,12 @@ int px_ws_feed(px_ws_t *ws, const unsigned char *wire, long nlen,
             hlen = 10;
         }
 
+        if (masked) {
+            if (pos + hlen + 4 > nlen) break;
+            mm_copy(mkey, 4, wire + pos + hlen, 4);
+            hlen += 4;
+        }
+
         if (plen > (unsigned long long)PX_WS_MAX_FRAME) return -EMSGSIZE;
         if ((long)(nlen - pos) < hlen + (long)plen) break; /* incomplete frame */
 
@@ -346,8 +454,14 @@ int px_ws_feed(px_ws_t *ws, const unsigned char *wire, long nlen,
                 pos += hlen + (long)plen;
                 break;
             } else if (op == PX_WS_OP_PING) {
+                unsigned char pbuf[128];
+                if (masked) {
+                    for (i = 0; i < (long)plen; i++) pbuf[i] = (unsigned char)(wire[pos + hlen + i] ^ mkey[i & 3]);
+                } else if (plen > 0) {
+                    mm_copy(pbuf, (long)sizeof pbuf, wire + pos + hlen, (long)plen);
+                }
                 if (pong_out && pong_cap > pong_n) {
-                    long wn = px_ws_encode_frame(ws, PX_WS_OP_PONG, wire + pos + hlen, (long)plen,
+                    long wn = px_ws_encode_frame(ws, PX_WS_OP_PONG, pbuf, (long)plen,
                                                  pong_out + pong_n, pong_cap - pong_n);
                     if (wn < 0) break; /* wait for space */
                     pong_n += wn;
@@ -373,7 +487,13 @@ int px_ws_feed(px_ws_t *ws, const unsigned char *wire, long nlen,
 
         if (app_n + (long)plen > app_cap) break; /* backpressure: stop before this frame */
         if (plen > 0) {
-            mm_copy(app_out + app_n, app_cap - app_n, wire + pos + hlen, (long)plen);
+            if (masked) {
+                for (i = 0; i < (long)plen; i++) {
+                    app_out[app_n + i] = (unsigned char)(wire[pos + hlen + i] ^ mkey[i & 3]);
+                }
+            } else {
+                mm_copy(app_out + app_n, app_cap - app_n, wire + pos + hlen, (long)plen);
+            }
             app_n += (long)plen;
         }
         ws->in_frag = fin ? 0 : 1;

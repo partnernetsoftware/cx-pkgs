@@ -6,16 +6,20 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 
 | Feature | Scheme / CLI | Status | Notes |
 | --- | --- | --- | --- |
-| Auto HTTP/SOCKS5 | `-L :port` / `-L auto://:port` | P1 | Sniffs first byte `0x05` -> SOCKS5, else HTTP/1.1 |
-| SOCKS5 server | `-L socks5://[user:pass@][host]:port` | P1 | RFC 1928 `CONNECT` + `UDP ASSOCIATE`, RFC 1929 auth |
+| Auto HTTP/SOCKS5/SOCKS4 | `-L :port` / `-L auto://:port` | P1 / P2b-1 | Sniffs first byte `0x05` -> SOCKS5, `0x04` -> SOCKS4/4a, else HTTP/1.1 |
+| SOCKS5 server | `-L socks5://[user:pass@][host]:port[?bind=true]` | P1 / P2b-1 | RFC 1928 `CONNECT` + `UDP ASSOCIATE` + opt-in `BIND`, RFC 1929 auth |
+| SOCKS4 / SOCKS4a server & client | `-L/-F socks4://`, `socks4a://` | P2b-1 | Ying-Da Lee SOCKS4 + Tor SOCKS4a (`0.0.0.x` remote DNS) |
 | HTTP/1.1 proxy server | `-L http://[user:pass@][host]:port` | P1 | RFC 9110 `CONNECT` + plain forward, Basic auth, smuggling guards |
+| SNI passthrough proxy | `-L/-F sni://[host]:port[?port=443]` | P2b-1 | RFC 6066 / 8446 ClientHello SNI extraction; zero-MITM verbatim forwarding |
 | Local TCP forward | `-L tcp://[host]:port/t1:p1[,t2:p2]` | P1 | Round-robin target selection; supports `-F` chains |
 | Local UDP forward | `-L udp://[host]:port/target:port` | P1 | Bounded NAT table (64 sessions, LRU + idle TTL) |
-| Multi-hop forward chains | `-F socks5://... -F http://...` | P1 | Up to 8 hops; remote DNS preserved on final hop |
+| Remote TCP forward (`rtcp`) | `-L rtcp://[host]:port/target:port [-F socks5://...]` | P2b-1 | Local fallback without `-F`; remote port bind via standard RFC 1928 SOCKS5 `BIND` with automatic re-bind & backoff (**Not live-tested with gost**; gost peer may use extensions or relay — pending owner live interop test) |
+| Unix domain socket listener | `-L unix:///path.sock/t:p`, `socks5+unix:///path.sock[?mode=0600]` | P2b-1 | Local Unix stream forwarding & proxy listener; default mode `0600`; refuses non-socket paths (`rc=2`, never unlinks); verifies `(dev, ino)` before unlink on shutdown |
+| Multi-hop forward chains | `-F socks5://... -F socks4a://... -F http://... -F sni://...` | P1 / P2b-1 | Up to 8 hops; remote DNS preserved on final hop |
 | TLS 1.3 client transports | `-F tls://`, `https://`, `socks5+tls://`, `http+tls://` | P2a | TLS 1.3 only; fail-closed by default; `sni`/`ca`/`pin`/`secure` |
-| WebSocket client transports | `-F ws://`, `socks5+ws://`, `http+ws://` | P2a | RFC 6455; `sy_random` masking; `path`/`host`; PING->PONG |
+| WebSocket client & server transports | `-L/-F ws://`, `socks5+ws://`, `http+ws://` | P2a / P2b-1 | RFC 6455 client & server; client masks with `sy_random`, server refuses unmasked client frames; `path`/`host`; PING->PONG |
 | WSS client transports | `-F wss://`, `socks5+wss://`, `http+wss://` | P2a | RFC 6455 over TLS 1.3; supports multi-hop nesting |
-| Relay / `rtcp` / `rudp` | `-L rtcp://`, `-L rudp://`, `-F relay://` | P2b | Planned for GOST peer interop |
+| Relay / `rudp` | `-L/-F relay://`, `-L rudp://` | P2b-2 | Paused pending public wire-format specification confirmation (strict clean-room; no source reverse-engineering) |
 | TLS server (`-L tls/https/wss`) | `-L socks5+tls://...` | P2c | Planned (constant-time signing + RFC 8032/6979/8448 vectors) |
 
 ## Behavioral Differences from GOST v3
@@ -32,7 +36,8 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 4. **System CA bundles**:
    - On Linux, `px` reads `SSL_CERT_FILE` or standard system CA paths automatically.
    - On macOS and Windows, P2a does not integrate with OS trust stores yet; pass `?ca=<pem>` or `?pin=<64-hex>` explicitly.
-5. **Config file format**: `px` uses named-section TOML (`-C px.toml`) rather than GOST's YAML/JSON format.
+5. **SOCKS5 `BIND` default**: `px` refuses `CMD=BIND` (`0x02` Not Allowed) by default and requires explicit `?bind=true` (or TOML `bind = true`) to prevent unintended port-binding exposure.
+6. **Config file format**: `px` uses named-section TOML (`-C px.toml`) rather than GOST's YAML/JSON format.
 
 ## Platform & L0 Constraints
 

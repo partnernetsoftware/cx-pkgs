@@ -5,7 +5,7 @@
 ## Security & Scope Boundaries
 
 - **Loopback by default**: omitting the bind host on `-L` (for example `-L :8080` or `-L socks5://:1080`) always binds `127.0.0.1`. Exposing a listener on a non-loopback address requires an explicit host such as `0.0.0.0:1080`.
-- **Standard protocols only**: implements RFC 1928/1929 SOCKS5, RFC 9110/9112 HTTP/1.1 proxy, RFC 8446 TLS 1.3 (client), RFC 6455 WebSocket (client), and standard TCP/UDP port forwarding. No obfuscation, traffic masquerading, fingerprint spoofing, or anti-detection techniques.
+- **Standard protocols & clean-room specs**: implements RFC 1928/1929 SOCKS5 (CONNECT, UDP ASSOCIATE, opt-in BIND), SOCKS4/4a, RFC 9110/9112 HTTP/1.1 proxy, RFC 6066/8446 SNI passthrough, RFC 8446 TLS 1.3 (client), RFC 6455 WebSocket (client & server), Unix domain socket listeners, and TCP/UDP/remote-TCP (`rtcp`) port forwarding. Permanent red line: zero anti-AV binary evasion (plain, readable, auditable source).
 - **Strict TLS 1.3 verification (fail-closed by default)**:
   - `px` supports **TLS 1.3 only** (no TLS 1.2 downgrade; peers supporting only TLS 1.2 fail with an explicit version error).
   - By default (`secure=true`), certificate chain, hostname/IP SAN, and validity period are strictly verified.
@@ -17,21 +17,26 @@
 - **Remote DNS preservation**: when forwarding through `-F` chains, target hostnames are passed verbatim to the last hop (`ATYP=DOMAIN` for SOCKS5, `host:port` for HTTP `CONNECT`), avoiding local DNS leaks.
 - **Credential redaction**: listener/forwarder URLs logged at startup or error time redact embedded `user:pass@` via `px_url_redact`.
 
-## Implemented Features (P1 + P2a)
+## Implemented Features (P1 + P2a + P2b-1)
 
 | Feature | CLI Example | Status |
 | --- | --- | --- |
-| Auto SOCKS5/HTTP listener | `px -L :8080` | P1 |
-| SOCKS5 server (CONNECT + UDP ASSOCIATE + user/pass auth) | `px -L socks5://user:pass@:1080` | P1 |
+| Auto SOCKS5/SOCKS4/HTTP listener | `px -L :8080` | P1 / P2b-1 |
+| SOCKS5 server (CONNECT + UDP ASSOCIATE + opt-in BIND + user/pass auth) | `px -L socks5://user:pass@:1080?bind=true` | P1 / P2b-1 |
+| SOCKS4 / SOCKS4a server & client | `px -L socks4a://:1081` / `-F socks4a://127.0.0.1:1081` | P2b-1 |
 | HTTP/1.1 proxy (CONNECT + plain forward + Basic auth) | `px -L http://user:pass@:8080` | P1 |
+| SNI passthrough proxy (zero-MITM ClientHello forwarding) | `px -L sni://:8443?port=443` / `-F sni://node:8443` | P2b-1 |
 | Local TCP port forward (round-robin multi-target) | `px -L tcp://:9000/127.0.0.1:8081,127.0.0.1:8082` | P1 |
 | Local UDP port forward (bounded NAT table + idle TTL) | `px -L udp://:5353/127.0.0.1:53?ttl=30s` | P1 |
-| Multi-hop upstream chain (SOCKS5 / HTTP) | `px -L :1080 -F socks5://h1:1080 -F http://h2:8080` | P1 |
+| Remote TCP port forward (`rtcp` via SOCKS5 BIND + auto-rebind) | `px -L rtcp://:2222/127.0.0.1:22 -F socks5://node:1080` | P2b-1 |
+| Unix domain socket listener & forwarding | `px -L unix:///tmp/px.sock/127.0.0.1:80`, `-L socks5+unix:///tmp/s5.sock` | P2b-1 |
+| Multi-hop upstream chain (SOCKS5 / SOCKS4a / HTTP / SNI) | `px -L :1080 -F socks5://h1:1080 -F http://h2:8080` | P1 / P2b-1 |
 | TLS 1.3 client transports (`tls`, `https`, `socks5+tls`, `http+tls`) | `px -L :1080 -F socks5+tls://node:8443?sni=node.example&pin=<sha256>` | P2a |
-| WebSocket / WSS client transports (`ws`, `wss`, `socks5+ws`, `http+ws`, `socks5+wss`, `http+wss`) | `px -L :1080 -F socks5+wss://node:8443/ws?host=node.example&ca=/path/ca.pem` | P2a |
-| Named-section TOML configuration | `px -C px.toml` | P1 + P2a |
+| WebSocket client & server transports (`ws`, `socks5+ws`, `http+ws`, `tcp+ws`) | `px -L socks5+ws://:8080/ws` / `-F socks5+ws://node:8080/ws` | P2a / P2b-1 |
+| WSS client transports (`wss`, `socks5+wss`, `http+wss`) | `px -L :1080 -F socks5+wss://node:8443/ws?host=node.example&ca=/path/ca.pem` | P2a |
+| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 |
 
-## Query & TOML Parameters for P2a Transports
+## Query & TOML Parameters
 
 - `sni=<hostname>` / `serverName=<hostname>` (TOML: `sni`): overrides TLS SNI and certificate hostname verification target.
 - `ca=<path>` (TOML: `ca`): PEM CA bundle file path.
@@ -39,6 +44,9 @@
 - `secure=true|false` (TOML: `secure`): defaults to `true`; `false` skips CA/hostname checks with mandatory `WARN tls_insecure_skip_verify`.
 - `path=<ws-path>` (TOML: `ws_path`) / URL path: WebSocket Upgrade request path (default `/ws`).
 - `host=<http-host>` (TOML: `ws_host`): WebSocket Upgrade HTTP `Host:` header override.
+- `bind=true|false` (TOML: `bind`): opt-in SOCKS5 `CMD=BIND` support on `-L socks5://` listeners (default `false`).
+- `port=<1..65535>` (TOML: `sni_port`): target port override for `-L sni://` passthrough listeners (default `443`).
+- `mode=<octal>` (e.g. `0660`): permission bits for `-L *+unix://` socket files (default `0600`, owner-only). Startup refuses existing regular files, symlinks, and directories (`rc=2`) without unlinking them; shutdown unlinks only the `(dev, ino)` socket created by this process.
 
 ## Build & Run
 
@@ -56,6 +64,8 @@ All automated tests are pure `.cx`, completely offline, require zero external to
 ```sh
 cx pkgs/proxy/check-pxurl.cx
 cx pkgs/proxy/check-socks5.cx
+cx pkgs/proxy/check-socks4.cx
+cx pkgs/proxy/check-sni.cx
 cx pkgs/proxy/check-httpproxy.cx
 cx pkgs/proxy/check-udprelay.cx
 cx pkgs/proxy/check-evloop.cx
@@ -65,6 +75,7 @@ cx pkgs/proxy/check-ws.cx
 cx pkgs/proxy/check-tlsclient.cx
 cx apps/px/tests/check-px-p1.cx
 cx apps/px/tests/check-px-p2a.cx
+cx apps/px/tests/check-px-p2b.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)
