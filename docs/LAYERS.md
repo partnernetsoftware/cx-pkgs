@@ -8,11 +8,11 @@ Node built-ins/npm, Python stdlib/PyPI, QuickJS core/modules, Bun built-ins).
 
 | Tier | Where | Examples | Promise |
 |------|-------|----------|---------|
-| L0 core | unisacc repo (`cx/sys`, `cx/mem`, `cx/text`, `ext/*`) | `sys.*`, `mem.*`, `text.*` | Ships with the compiler; stability policy in unisacc `docs/cx/stability.md` |
-| L1 official | this repo, `pkgs/<domain>/` | `http.*`, `crypto.*`, `net.ws`, `sec.redact`, `fmt.numfmt` | Maintained here, tracks `min_core`, every package has a check |
+| L0 core | this repo (`std/sys`, `std/mem`, `std/text`, `std/core`, ...) | `sys.*`, `mem.*`, `text.*`, `core.*` | Compiled into `cx.com` via `std.lock.tsv`; six-target stability contract |
+| L1 official | this repo, `pkgs/<domain>/` and published `ports/` (`port.*`) | `http.*`, `crypto.*`, `net.ws`, `sec.redact`, `fmt.numfmt`, `port.*` | Maintained here, tracks `min_core`, every package has a check |
 | L2 experimental | `pkgs/<domain>/` marked `L2` in `index.tsv` | (none yet) | May change or be removed between minor versions |
 
-Reserved namespace prefixes (L0, never published here): `sys`, `mem`, `text`, `ext`, `testx`.
+Reserved namespace prefixes (L0, never published under `pkgs/`): `sys`, `mem`, `text`, `ext`. (`testx` is an L1 package prefix under `pkgs/testx/`.)
 
 ## Admission rules for a package
 
@@ -41,7 +41,17 @@ consuming repo. Small CLI programs with a `main` and no reusable API are not pac
 Keep original applications under `apps/` and `.cx` rewrites of established
 tools under `ports/`. A port documents its upstream or reference specification,
 provenance and supported behavior, and ships offline `tests/check-*.cx`.
-Neither application entry points nor ports belong in the library index.
+Application entry points under `apps/` do not belong in `index.tsv`; published
+CLI ports may be registered in `index.tsv` under the `port.*` namespace.
+
+## Canonical packages and known exceptions
+
+- **Regex**: `regex.regex` (`pkgs/regex/regex.cx`) is the canonical regex package; `textx.regex` is legacy and scheduled for convergence (no breaking removal without a migration plan).
+- **JSON**: `json.json` (`pkgs/json/json.cx`) is the canonical JSON package; `textx.json` is legacy and scheduled for convergence.
+- **CSV**: `pkgs/glob/csv.cx` currently resides under `glob/` for historical reasons; a dedicated `csv` domain package is planned.
+- **`apps/ujs/` purity exemption**: `apps/ujs/` carries a documented long-term exemption in `tools/check-purity.cx` for its own non-`.cx` corpus/frontend assets and build scripts; all other directories follow strict `.cx`-only code purity.
+- **`sqlite.db` FFI dependency**: `pkgs/sqlite/db.cx` dynamically loads the host system `libsqlite` via `sys.ffi` (unlike pure-`.cx` packages).
+- **`sysx.run` deferred registration**: `pkgs/sysx/run.cx` imports `sysx.poll` via a `cxroot.tsv` alias to `std/sys/poll.cx` (no `pkgs/sysx/poll.cx` file); registration in `index.tsv` is deferred until that alias is resolved.
 
 ## Consumers
 

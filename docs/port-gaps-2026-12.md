@@ -1,9 +1,12 @@
 # Ports gap report, 2026-12
 
-The batch7 ports (zstd, xz, sqlite3, zword) were written against the current
-cx 0.2.16 floor and cxroot packages.  This report records the library and
-tooling gaps they exposed.  Each row names the owner layer and the temporary
-workaround that lives in the port today.
+> Historical snapshot (2026-12): the batch7 ports (`zstd`, `xz`, `sqlite3`, `zword`) were
+> originally written against the retired `unisacc 0.2.16` floor. The current `cx-pkgs` floor is
+> signed `cx v0.5.123` (see `ports-floor.tsv`), and `DEVSVC-FRM-ROOT` below is historical
+> (`unisacc` has been archived and superseded by `cx`).
+
+This report records the library and tooling gaps they exposed. Each row names the owner layer and
+the temporary workaround that lives in the port today.
 
 | id | need | workaround in the ports | owner |
 | --- | --- | --- | --- |
