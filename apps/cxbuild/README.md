@@ -1,12 +1,13 @@
 # `cxbuild`
 
 `cxbuild` is POSIX make written in pure `cx` from the text of IEEE Std 1003.1-2024 (the
-`make` utility page). It has no GNU extensions. Invoked under the name `make` (through a
-link or a copy), it behaves the same and its messages start with `make:`.
+`make` utility page), with a GNU make compatibility layer written from the GNU make manual
+(see [GNU extensions](#gnu-extensions)). Invoked under the name `make` (through a link or a
+copy), it behaves the same and its messages start with `make:`.
 
 ```
 cx apps/cxbuild/cxbuild.cx -o cxbuild
-./cxbuild [-einpqrstkS] [-f makefile]... [-j maxjobs] [macro[::[:]]=value...] [target...]
+./cxbuild [-einpqrstkSw] [-C dir]... [-f makefile]... [-j maxjobs] [macro[::[:]]=value...] [target...]
 ```
 
 Without `-f` it reads `./makefile`, else `./Makefile`. Without a target operand it makes
@@ -82,6 +83,39 @@ macros (blanks and backslashes escaped with a backslash).
   `don't know how to make 'x' (needed by 'y')`, circular dependencies, recursive macros, and
   failing commands.
 
+## GNU extensions
+
+The extensions are on unless the makefile has the `.POSIX` special target (as its first
+non-comment line). After `.POSIX`, cxbuild is plain POSIX make: the conditional lines are
+syntax errors, `$(subst ...)` and the other function forms are ordinary macro references,
+`X := y` is a rule, and `%` is an ordinary character in target names.
+
+| Area | Supported |
+| --- | --- |
+| Assignment | `:=` (simple, like `::=`); `override` (wins over the command line; later plain assignments are ignored); `export NAME...`, `export NAME = value` (any operator), `export` alone (export all names made of letters, digits and `_`), `unexport`, `.EXPORT_ALL_VARIABLES`; `sinclude` |
+| Conditionals | `ifeq (a,b)`, `ifeq 'a' "b"`, `ifneq`, `ifdef NAME`, `ifndef` (empty values count as undefined), `else`, `else ifeq ...`, `endif`, nesting up to 256; they may sit inside recipes; a skipped branch is not expanded; missing or extra `else`/`endif` are errors with `file:line` |
+| Pattern rules | `%.o: %.c` with GNU matching: a pattern without `/` matches the file name part and the directory is put back on the prerequisites; rules whose prerequisites exist or are targets win over rules that need chaining (up to 4 levels); then the shortest stem, then the first defined; `%` match-anything rules come last; a rule with the same target and prerequisites replaces an earlier one, and without commands cancels it; pattern rules are tried before suffix rules; `$*` is the stem |
+| Static pattern rules | `targets: target-pattern: prereq-patterns` with `$*` as the stem; targets that do not match are skipped with a warning |
+| Functions | `subst patsubst strip findstring filter filter-out sort word words wordlist firstword lastword dir notdir suffix basename addsuffix addprefix join wildcard realpath abspath if or and foreach origin flavor shell error warning info` |
+| Options | `-C dir` (repeatable, relative to the previous), `-w` / `--print-directory`, `--no-print-directory` |
+| Recursion | `$(MAKE)` sub-makes get the options and command-line macros through `MAKEFLAGS`, exported variables through the environment, and `MAKELEVEL` one higher |
+
+Where GNU make's defaults differ from POSIX, cxbuild keeps the POSIX behaviour even with
+the extensions on. Each row is fixed by a case in `tests/check-cxbuild-gnu.cx`; a switch can
+be added later if a real project needs the GNU default.
+
+| Behaviour | cxbuild | GNU make |
+| --- | --- | --- |
+| Shell for command lines | `sh -ec` (errors in the middle of a line stop it) | `sh -c` unless `.POSIX` |
+| Directory lines in sub-makes | only with `-C` or `-w` | printed automatically in every sub-make |
+| Nothing to do | no message | `make: 'x' is up to date.` |
+| `MAKEFLAGS` | `-ks NAME=value` | `ks -- NAME=value` |
+| Backslash-newline in macro values | blanks before the backslash are kept (`a  b`) | collapsed to one space |
+| `t:: x` | refused | double-colon rule |
+
+`$(shell ...)` converts newlines to spaces and drops one trailing newline but keeps leading
+white space; `!=` also drops leading white space, as POSIX requires.
+
 ## Exit status
 
 | Code | Meaning |
@@ -93,8 +127,11 @@ macros (blanks and backslashes escaped with a backslash).
 ## Limits
 
 - Not implemented: archive members `lib(member.o)` (taken as plain names), XSI SCCS lookups,
-  parallel builds (`-j` is accepted and ignored), GNU make extensions (functions, `%` pattern
-  rules, `:=`, double-colon rules).
+  parallel builds (`-j` is accepted and ignored). GNU make features not yet implemented:
+  `define`/`endef`, `call`, `value`, `eval`, target-specific variables, `vpath`,
+  double-colon rules, and the removal of intermediate files made by chained pattern rules.
+- `$(realpath)` resolves symlinks component by component with `lstat` and `readlink`, because
+  `sy_realpath` does not canonicalize on lnx/x86_64 with cx 0.5.127.
 - Windows is refused (POSIX make needs a POSIX shell).
 - Caps: include nesting 64, macro expansion depth 1000, prerequisite chain depth 5000,
   `!=` output 1 MiB, makefile size 64 MiB; going over them is an error.
@@ -103,6 +140,7 @@ macros (blanks and backslashes escaped with a backslash).
 
 ```
 cx apps/cxbuild/tests/check-cxbuild.cx --
+cx apps/cxbuild/tests/check-cxbuild-gnu.cx --
 ```
 
 The check builds `cxbuild` with `$CX_DRIVER` (default `cx`). It runs a table of small
@@ -112,3 +150,5 @@ code, standard output, diagnostics and files left behind. It also checks signal 
 `tests/fixtures/selfhost.mk.txt`, which builds three cx-pkgs checks with `cx`: their outputs
 must equal direct runs, and a second run must do nothing. When `/usr/bin/make` exists, the
 same table is run with it and the number of agreeing cases is printed as a record only.
+`check-cxbuild-gnu` does the same for the GNU layer: one case or more per function and
+directive, the `.POSIX` switch, and each row of the defaults table.

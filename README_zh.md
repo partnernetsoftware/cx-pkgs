@@ -95,12 +95,14 @@ URL 中的凭据、认证和代理。不加 `-L` 时照常输出重定向响应�
 
 ### cxbuild 应用
 
-`apps/cxbuild` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX make，不含 GNU 扩展：
-`cxbuild [-einpqrstkS] [-f makefile]... [-j maxjobs] [macro=value...] [target...]`，以 `make` 为名调用时行为相同。
+`apps/cxbuild` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX make，另有按 GNU make 手册实现的兼容层：
+`cxbuild [-einpqrstkSw] [-C dir]... [-f makefile]... [-j maxjobs] [macro=value...] [target...]`，以 `make` 为名调用时行为相同。
 支持全部宏定义形式（`=`、`::=`、`:::=`、`?=`、`+=`、`!=`）、后缀与模式替换、内部宏、目标规则与推导规则（含规范默认规则）、
 特殊目标、`include`/`-include`、纳秒时间戳、每条命令行一个 `sh -c` 及 `-`、`@`、`+` 前缀，收到信号时删除未建完的目标。
-不支持归档成员、SCCS 与并行构建。详见 [apps/cxbuild/README.md](apps/cxbuild/README.md)。
-验证：`cx apps/cxbuild/tests/check-cxbuild.cx --`（离线）。
+makefile 不以 `.POSIX` 开头时还支持 `:=`、`override`、`export`/`unexport`、`ifeq`/`ifneq`/`ifdef`/`ifndef`、`%` 模式规则与静态模式规则、
+GNU 文本/文件名/条件/控制函数、`-C` 与递归 `$(MAKE)`；GNU make 默认行为与 POSIX 不同之处保留 POSIX 行为（对照表见应用 README）。
+不支持归档成员、SCCS、并行构建，`define`/`call`/`eval` 尚未实现。详见 [apps/cxbuild/README.md](apps/cxbuild/README.md)。
+验证：`cx apps/cxbuild/tests/check-cxbuild.cx --` 与 `cx apps/cxbuild/tests/check-cxbuild-gnu.cx --`（离线）。
 
 ## 镜像与范围规则
 

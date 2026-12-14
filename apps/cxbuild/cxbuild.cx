@@ -23,7 +23,13 @@
  *     -q -t -r -p -e, cycle detection, removal of the target being built on SIGHUP, SIGINT,
  *     SIGQUIT or SIGTERM unless it is phony or precious or a directory.
  *   - -j is accepted and targets are still updated one at a time (allowed by the standard).
- * Not implemented: archive members lib(member.o) (treated as plain names), XSI SCCS lookup.
+ * GNU make layer (from the GNU make manual), on unless .POSIX is seen: :=, override,
+ *   export/unexport, ifeq/ifneq/ifdef/ifndef/else/endif, % pattern and static pattern rules,
+ *   the text, file-name, conditional and control functions, sinclude, -C, -w, MAKELEVEL.
+ *   Where GNU defaults differ from POSIX (sh -e, directory lines, MAKEFLAGS format) the POSIX
+ *   behaviour is kept.
+ * Not implemented: archive members lib(member.o) (treated as plain names), XSI SCCS lookup,
+ *   define/call/value/eval, parallel builds.
  * Exit: 0 success, 1 -q found a target out of date, 2 any error. Windows is refused. */
 #pragma cx use mem.heap
 #pragma cx use mem.bytes
@@ -40,7 +46,10 @@
 #pragma cx use sys.sysinfo
 
 enum {
+    SRC_OVERRIDE = 0,             /* GNU "override" directive */
     SRC_CMDLINE = 1, SRC_MAKEFLAGS = 2, SRC_ENV = 3, SRC_BUILTIN = 4, SRC_FILE = 5,
+    COND_DEPTH_MAX = 256,         /* nested ifeq/ifdef levels */
+    PATTERN_CHAIN_MAX = 4,        /* pattern rules chained through intermediate files */
     INCLUDE_DEPTH_MAX = 64,       /* the standard asks for at least 16 */
     EXPAND_DEPTH_MAX = 1000,      /* the standard asks for at least 100 levels of indirection */
     BUILD_DEPTH_MAX = 5000,       /* prerequisite chain depth */
@@ -182,6 +191,9 @@ static int g_ignore_all, g_silent_all, g_precious_all, g_posix;
 static int g_errors;          /* failed targets (with -k) */
 static int g_q_outdated;      /* -q found something to do */
 static int g_abort;           /* an error without -k: stop */
+static int g_gnu = 1;         /* GNU extensions; off once .POSIX is seen */
+static int g_export_all;      /* GNU "export" without names */
+static int g_makelevel;
 
 typedef struct { char *text; const char *file; int line; } cmd_t;
 typedef struct { cmd_t *v; int n, cap; } cmdlist;
@@ -197,7 +209,19 @@ typedef struct target {
     int state;            /* 0 new, 1 being built, 2 done */
     int failed;
     long time;            /* after processing: mtime ns, T_MISSING, or T_INF */
+    char *stem;           /* static pattern rule stem ($*), or 0 */
 } target;
+
+/* GNU pattern rule: "%.o: %.c". A rule without commands cancels an earlier one. */
+typedef struct {
+    char *tpat;
+    strv prereqs;
+    cmdlist *cl;
+    int seq;
+} prule;
+
+static prule **g_prules;
+static int g_nprules, g_capprules;
 
 static hmap g_targets;    /* name -> target */
 static hmap g_infer;      /* ".s2.s1" or ".s2" -> cmdlist */
@@ -211,6 +235,8 @@ typedef struct {
     int imm;              /* immediate-expansion: the value is not rescanned */
     int src;
     int busy;
+    int exp;              /* GNU: 1 export, -1 unexport, 0 default */
+    int undef;            /* entry kept only for its export mark or a foreach restore */
 } macro;
 
 static hmap g_macros;
@@ -230,14 +256,30 @@ static void fatal(const char *msg, const char *arg) { fatal_at(g_cur_file, g_cur
 
 /* ---------------------------------------------------------------- macros */
 
-static macro *macro_get(const char *name) { return (macro *)hm_get(&g_macros, name); }
+static macro *macro_get(const char *name) {
+    macro *m = (macro *)hm_get(&g_macros, name);
+    return m && !m->undef ? m : 0;
+}
 
-/* Store a definition if SRC may override what is there (see "Macros" in the standard). */
+/* Store a definition if SRC may override what is there (see "Macros" in the standard;
+   a GNU "override" definition wins over everything but another override). */
 static void macro_set(const char *name, const char *val, int imm, int src) {
-    macro *m = macro_get(name);
+    macro *m = (macro *)hm_get(&g_macros, name);
+    if (m && m->undef) {
+        mm_free(m->val);
+        m->val = xstrdup(val);
+        m->imm = imm;
+        m->src = src;
+        m->undef = 0;
+        return;
+    }
     if (m) {
         int old = m->src;
-        if (src == SRC_FILE) {
+        if (src == SRC_OVERRIDE) {
+            /* always */
+        } else if (old == SRC_OVERRIDE) {
+            return;
+        } else if (src == SRC_FILE) {
             if (old == SRC_CMDLINE || old == SRC_MAKEFLAGS) return;
             if (old == SRC_ENV && opt_e) return;
         } else if (old < src) {
@@ -256,12 +298,15 @@ static void macro_set(const char *name, const char *val, int imm, int src) {
     m->imm = imm;
     m->src = src;
     m->busy = 0;
+    m->exp = 0;
+    m->undef = 0;
     hm_put(&g_macros, m->name, m);
 }
 
 static int macro_may_set(const char *name, int src) {
     macro *m = macro_get(name);
-    if (!m) return 1;
+    if (!m || src == SRC_OVERRIDE) return 1;
+    if (m->src == SRC_OVERRIDE) return 0;
     if (src == SRC_FILE) return !(m->src == SRC_CMDLINE || m->src == SRC_MAKEFLAGS || (m->src == SRC_ENV && opt_e));
     return m->src >= src;
 }
@@ -404,6 +449,8 @@ static long ref_end(const char *s, long n, long i) {
     return -1;
 }
 
+static int call_function(const char *body, long n, char open, mg_buf *out, const ictx *c, int depth);
+
 static void expand_into(const char *s, long n, mg_buf *out, const ictx *c, int keep_dollars, int depth) {
     long i = 0;
     if (depth > EXPAND_DEPTH_MAX) fatal("macro expansion nested too deeply (over 1000 levels)", 0);
@@ -424,6 +471,7 @@ static void expand_into(const char *s, long n, mg_buf *out, const ictx *c, int k
             long e = ref_end(s, n, i), k, colon = -1;
             mg_buf name, val, spec;
             if (e < 0) fatal("unterminated macro reference", 0);
+            if (g_gnu && call_function(s + i + 1, e - i - 1, s[i], out, c, depth)) { i = e + 1; continue; }
             /* the first ':' outside nested references splits the name from a substitution */
             for (k = i + 1; k < e; k++) {
                 if (s[k] == '$' && k + 1 < e && (s[k + 1] == '(' || s[k + 1] == '{')) {
@@ -470,6 +518,643 @@ static char *expand(const char *s, const ictx *c) {
     r = xstrdup(sb_z(&b));
     mg_free(&b);
     return r;
+}
+
+/* ---------------------------------------------------------------- GNU functions */
+
+static char *shell_capture_gnu(const char *cmd);
+static void apply_exports(void);
+
+/* A '%' pattern: PRE % SUF, or a literal word when HAS is 0.  "\%" is a literal '%'. */
+typedef struct { char *pre; long pl; char *suf; long sl; int has; } pat_t;
+
+static void pat_parse(const char *s, long n, pat_t *p) {
+    mg_buf a, b;
+    long i;
+    int seen = 0;
+    mg_init(&a);
+    mg_init(&b);
+    for (i = 0; i < n; i++) {
+        if (!seen && s[i] == '\\' && i + 1 < n && s[i + 1] == '%') { sb_addc(&a, '%'); i++; continue; }
+        if (!seen && s[i] == '%') { seen = 1; continue; }
+        sb_addc(seen ? &b : &a, s[i]);
+    }
+    p->pl = a.len;
+    p->sl = b.len;
+    p->pre = xstrdup(sb_z(&a));
+    p->suf = xstrdup(sb_z(&b));
+    p->has = seen;
+    mg_free(&a);
+    mg_free(&b);
+}
+
+static void pat_free(pat_t *p) { mm_free(p->pre); mm_free(p->suf); }
+
+/* Does word W match P? The stem in *STEM_OFF / *STEM_LEN. */
+static int pat_match(const pat_t *p, const char *w, long wl, long *so, long *sl) {
+    if (!p->has) return wl == p->pl && mm_same(w, p->pre, wl);
+    if (wl < p->pl + p->sl) return 0;
+    if (!mm_same(w, p->pre, p->pl) || !mm_same(w + wl - p->sl, p->suf, p->sl)) return 0;
+    *so = p->pl;
+    *sl = wl - p->pl - p->sl;
+    return 1;
+}
+
+static void pat_apply(const pat_t *r, const char *stem, long stl, mg_buf *out) {
+    sb_add(out, r->pre, r->pl);
+    if (r->has) {
+        sb_add(out, stem, stl);
+        sb_add(out, r->suf, r->sl);
+    }
+}
+
+/* Next whitespace-separated word of S from *I. Length, 0 at the end. */
+static long next_word(const char *s, long n, long *i, const char **w) {
+    long b;
+    while (*i < n && is_ws((unsigned char)s[*i])) (*i)++;
+    b = *i;
+    while (*i < n && !is_ws((unsigned char)s[*i])) (*i)++;
+    *w = s + b;
+    return *i - b;
+}
+
+static void out_word(mg_buf *out, int *first, const char *w, long wl) {
+    if (!*first) sb_addc(out, ' ');
+    *first = 0;
+    sb_add(out, w, wl);
+}
+
+/* Split the argument text into at most MAXN arguments at commas outside nested references. */
+typedef struct { const char *p; long n; } arg_t;
+
+static int split_args(const char *a, long n, char open, int maxn, arg_t *v) {
+    char close = open == '(' ? ')' : '}';
+    long i, b = 0, depth = 0;
+    int k = 0;
+    for (i = 0; i < n; i++) {
+        if (a[i] == '$' && i + 1 < n && (a[i + 1] == '(' || a[i + 1] == '{')) {
+            long e = ref_end(a, n, i + 1);
+            if (e < 0) break;
+            i = e;
+            continue;
+        }
+        if (a[i] == open) depth++;
+        else if (a[i] == close) depth--;
+        else if (a[i] == ',' && depth == 0 && k < maxn - 1) {
+            v[k].p = a + b;
+            v[k].n = i - b;
+            k++;
+            b = i + 1;
+        }
+    }
+    v[k].p = a + b;
+    v[k].n = n - b;
+    return k + 1;
+}
+
+static char *arg_expand(const arg_t *a, const ictx *c, int depth) {
+    mg_buf b;
+    char *r;
+    mg_init(&b);
+    expand_into(a->p, a->n, &b, c, 0, depth + 1);
+    r = xstrdup(sb_z(&b));
+    mg_free(&b);
+    return r;
+}
+
+static long parse_count(const char *s, const char *fname, int allow_zero) {
+    long i = 0, n = zlen(s), v = 0, b, e;
+    char msg[160];
+    while (i < n && is_ws((unsigned char)s[i])) i++;
+    b = i;
+    while (i < n && s[i] >= '0' && s[i] <= '9' && i - b < 18) { v = v * 10 + (s[i] - '0'); i++; }
+    e = i;
+    while (i < n && is_ws((unsigned char)s[i])) i++;
+    if (e == b || i != n) {
+        cx_fmt(msg, sizeof msg, "*** non-numeric argument to '%s' function: '%s'.  Stop.", fname, s);
+        fatal(msg, 0);
+    }
+    if (!allow_zero && v == 0) {
+        cx_fmt(msg, sizeof msg, "*** argument to '%s' function must be greater than 0.  Stop.", fname);
+        fatal(msg, 0);
+    }
+    return v;
+}
+
+static int cmp_str(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static void sort_strv(strv *v) {
+    int i, j;
+    for (i = 1; i < v->n; i++) {
+        char *x = v->v[i];
+        for (j = i - 1; j >= 0 && cmp_str(v->v[j], x) > 0; j--) v->v[j + 1] = v->v[j];
+        v->v[j + 1] = x;
+    }
+}
+
+/* Shell-style match of NAME against PAT (* ? [set] [!set], backslash escapes). */
+static int fn_match(const char *pat, const char *name) {
+    if (*pat == 0) return *name == 0;
+    if (*pat == '*') {
+        while (*pat == '*') pat++;
+        if (!*pat) return 1;
+        for (; *name; name++) if (fn_match(pat, name)) return 1;
+        return fn_match(pat, name);
+    }
+    if (!*name) return 0;
+    if (*pat == '?') return fn_match(pat + 1, name + 1);
+    if (*pat == '[') {
+        const char *p = pat + 1;
+        int neg = 0, hit = 0;
+        if (*p == '!' || *p == '^') { neg = 1; p++; }
+        if (*p == ']') { if (*name == ']') hit = 1; p++; }
+        while (*p && *p != ']') {
+            if (p[1] == '-' && p[2] && p[2] != ']') {
+                if ((unsigned char)*name >= (unsigned char)p[0] && (unsigned char)*name <= (unsigned char)p[2]) hit = 1;
+                p += 3;
+            } else {
+                if (*p == *name) hit = 1;
+                p++;
+            }
+        }
+        if (*p != ']') return *name == '[' && fn_match(pat + 1, name + 1);
+        return hit != neg && fn_match(p + 1, name + 1);
+    }
+    if (*pat == '\\' && pat[1]) pat++;
+    return *pat == *name && fn_match(pat + 1, name + 1);
+}
+
+static int has_glob(const char *s, long n) {
+    long i;
+    for (i = 0; i < n; i++) if (s[i] == '*' || s[i] == '?' || s[i] == '[') return 1;
+    return 0;
+}
+
+/* Expand one glob pattern component by component into OUT. */
+static void glob_rec(const char *dir, const char *rest, strv *out) {
+    long n = zlen(rest), k = 0;
+    char comp[1024];
+    const char *tail;
+    mg_buf b;
+    while (k < n && rest[k] != '/') k++;
+    if (k >= (long)sizeof comp) return;
+    mm_copy(comp, sizeof comp, rest, k);
+    comp[k] = 0;
+    tail = k < n ? rest + k + 1 : 0;
+    mg_init(&b);
+    if (!has_glob(comp, k)) {
+        sb_addz(&b, dir);
+        sb_addz(&b, comp);
+        if (tail) {
+            sb_addc(&b, '/');
+            glob_rec(sb_z(&b), tail, out);
+        } else {
+            sy_stat_t st;
+            if (sy_lstat(sb_z(&b), &st) == 0) sv_push(out, xstrdup((char *)b.data));
+        }
+        mg_free(&b);
+        return;
+    }
+    {
+        sy_dir_t d;
+        if (sy_dir_open(&d, dir[0] ? dir : ".") != 0) { mg_free(&b); return; }
+        while (sy_dir_next(&d) == 1) {
+            char nm[1024];
+            if (d.name_n >= (long)sizeof nm) continue;
+            mm_copy(nm, sizeof nm, d.name, d.name_n);
+            nm[d.name_n] = 0;
+            if (nm[0] == '.' && comp[0] != '.') continue;
+            if (!fn_match(comp, nm)) continue;
+            mg_clear(&b);
+            sb_addz(&b, dir);
+            sb_addz(&b, nm);
+            if (tail) {
+                sb_addc(&b, '/');
+                glob_rec(sb_z(&b), tail, out);
+            } else {
+                sv_push(out, xstrdup(sb_z(&b)));
+            }
+        }
+        sy_dir_close(&d);
+    }
+    mg_free(&b);
+}
+
+static void fn_wildcard(const char *arg, mg_buf *out) {
+    long i = 0, n = zlen(arg), wl;
+    const char *w;
+    int first = 1, k;
+    while ((wl = next_word(arg, n, &i, &w)) > 0) {
+        strv res;
+        char *pw = xstrndup(w, wl);
+        res.v = 0; res.n = res.cap = 0;
+        if (pw[0] == '/') glob_rec("/", pw + 1, &res);
+        else glob_rec("", pw, &res);
+        sort_strv(&res);
+        for (k = 0; k < res.n; k++) out_word(out, &first, res.v[k], zlen(res.v[k]));
+        mm_free(pw);
+    }
+}
+
+static void split_path_into(const char *p, strv *out) {
+    long i = 0, n = zlen(p);
+    while (i < n) {
+        long b;
+        while (i < n && p[i] == '/') i++;
+        b = i;
+        while (i < n && p[i] != '/') i++;
+        if (i > b) sv_push(out, xstrndup(p + b, i - b));
+    }
+}
+
+/* Lexical absolute name: no ".", "..", or repeated slashes. */
+static void abspath_into(const char *w, long wl, mg_buf *out) {
+    char cwd[4096];
+    mg_buf full;
+    strv parts;
+    long i = 0, n;
+    int k;
+    mg_init(&full);
+    if (wl == 0 || w[0] != '/') {
+        if (sy_cwd(cwd, sizeof cwd) < 0) cwd[0] = 0;
+        sb_addz(&full, cwd);
+        sb_addc(&full, '/');
+    }
+    sb_add(&full, w, wl);
+    n = full.len;
+    parts.v = 0; parts.n = parts.cap = 0;
+    while (i < n) {
+        long b;
+        while (i < n && full.data[i] == '/') i++;
+        b = i;
+        while (i < n && full.data[i] != '/') i++;
+        if (i == b) break;
+        if (i - b == 1 && full.data[b] == '.') continue;
+        if (i - b == 2 && full.data[b] == '.' && full.data[b + 1] == '.') { if (parts.n) parts.n--; continue; }
+        sv_push(&parts, xstrndup((char *)full.data + b, i - b));
+    }
+    if (!parts.n) sb_addc(out, '/');
+    for (k = 0; k < parts.n; k++) { sb_addc(out, '/'); sb_addz(out, parts.v[k]); }
+    mg_free(&full);
+}
+
+/* Canonical absolute name of an existing file: symlinks, "." and ".." resolved component by
+   component with lstat and readlink.  Workaround: sy_realpath returns its input unchanged on
+   lnx/x86_64 with cx 0.5.127 (the x86_64 code generator replaces libc realpath by a copy; repro
+   realpath_not_canonical.cx in the cxbuild review notes).  0, or -1 when it does not resolve. */
+static int canonical_path(const char *path, mg_buf *out) {
+    strv done, todo;
+    char cwd[4096], link[4096];
+    int links = 0, k;
+    done.v = 0; done.n = done.cap = 0;
+    todo.v = 0; todo.n = todo.cap = 0;
+    if (path[0] != '/') {
+        if (sy_cwd(cwd, sizeof cwd) < 0) return -1;
+        split_path_into(cwd, &done);
+    }
+    /* todo is a stack: push the components in reverse so the first one is on top */
+    {
+        strv comps;
+        comps.v = 0; comps.n = comps.cap = 0;
+        split_path_into(path, &comps);
+        for (k = comps.n - 1; k >= 0; k--) sv_push(&todo, comps.v[k]);
+    }
+    while (todo.n > 0) {
+        char *c = todo.v[--todo.n];
+        mg_buf cand;
+        sy_stat_t st;
+        if (eq(c, ".")) continue;
+        if (eq(c, "..")) { if (done.n) done.n--; continue; }
+        mg_init(&cand);
+        for (k = 0; k < done.n; k++) { sb_addc(&cand, '/'); sb_addz(&cand, done.v[k]); }
+        sb_addc(&cand, '/');
+        sb_addz(&cand, c);
+        if (sy_lstat(sb_z(&cand), &st) != 0) { mg_free(&cand); return -1; }
+        if (st.kind == 'l') {
+            strv comps;
+            long ln;
+            if (++links > 40) { mg_free(&cand); return -1; }
+            ln = sy_readlink((char *)cand.data, link, sizeof link - 1);
+            mg_free(&cand);
+            if (ln <= 0) return -1;
+            link[ln] = 0;
+            if (link[0] == '/') done.n = 0;
+            comps.v = 0; comps.n = comps.cap = 0;
+            split_path_into(link, &comps);
+            for (k = comps.n - 1; k >= 0; k--) sv_push(&todo, comps.v[k]);
+            continue;
+        }
+        mg_free(&cand);
+        sv_push(&done, c);
+    }
+    if (!done.n) sb_addc(out, '/');
+    for (k = 0; k < done.n; k++) { sb_addc(out, '/'); sb_addz(out, done.v[k]); }
+    return 0;
+}
+
+static const char *origin_of(const char *name) {
+    macro *m;
+    if (zlen(name) <= 2 && internal_char(name[0]) && (name[1] == 0 || name[1] == 'D' || name[1] == 'F')) return "automatic";
+    m = macro_get(name);
+    if (!m) return "undefined";
+    switch (m->src) {
+    case SRC_OVERRIDE: return "override";
+    case SRC_CMDLINE: case SRC_MAKEFLAGS: return "command line";
+    case SRC_ENV: return opt_e ? "environment override" : "environment";
+    case SRC_BUILTIN: return "default";
+    }
+    return "file";
+}
+
+static char *strip_ws(const char *s) {
+    mg_buf b;
+    long i = 0, n = zlen(s), wl;
+    const char *w;
+    int first = 1;
+    char *r;
+    mg_init(&b);
+    while ((wl = next_word(s, n, &i, &w)) > 0) out_word(&b, &first, w, wl);
+    r = xstrdup(sb_z(&b));
+    mg_free(&b);
+    return r;
+}
+
+static const char *const g_functions[] = {
+    "subst", "patsubst", "strip", "findstring", "filter", "filter-out", "sort", "word", "words", "wordlist",
+    "firstword", "lastword", "dir", "notdir", "suffix", "basename", "addsuffix", "addprefix", "join",
+    "wildcard", "realpath", "abspath", "if", "or", "and", "foreach", "origin", "flavor", "shell",
+    "error", "warning", "info", 0
+};
+
+/* $(name args): 1 when BODY is a GNU function call (and OUT has its value). */
+static int call_function(const char *body, long n, char open, mg_buf *out, const ictx *c, int depth) {
+    long k = 0, as;
+    int f, na, first = 1, i;
+    char fname[16];
+    arg_t a[4];
+    const char *args;
+    long alen;
+    while (k < n && k < 12 && ((body[k] >= 'a' && body[k] <= 'z') || body[k] == '-')) k++;
+    if (k == 0 || k >= n || !is_blank((unsigned char)body[k])) return 0;
+    mm_copy(fname, sizeof fname, body, k);
+    fname[k] = 0;
+    for (f = 0; g_functions[f]; f++) if (eq(g_functions[f], fname)) break;
+    if (!g_functions[f]) return 0;
+    as = k;
+    while (as < n && is_blank((unsigned char)body[as])) as++;
+    args = body + as;
+    alen = n - as;
+
+    if (eq(fname, "if")) {
+        char *cond;
+        na = split_args(args, alen, open, 3, a);
+        {
+            long b = 0, e = a[0].n;
+            while (b < e && is_ws((unsigned char)a[0].p[b])) b++;
+            while (e > b && is_ws((unsigned char)a[0].p[e - 1])) e--;
+            a[0].p += b;
+            a[0].n = e - b;
+        }
+        cond = arg_expand(&a[0], c, depth);
+        if (cond[0] && na > 1) expand_into(a[1].p, a[1].n, out, c, 0, depth + 1);
+        else if (!cond[0] && na > 2) expand_into(a[2].p, a[2].n, out, c, 0, depth + 1);
+        mm_free(cond);
+        return 1;
+    }
+    if (eq(fname, "or") || eq(fname, "and")) {
+        arg_t many[64];
+        char *v = 0;
+        int isor = eq(fname, "or");
+        na = split_args(args, alen, open, 64, many);
+        for (i = 0; i < na; i++) {
+            if (v) mm_free(v);
+            v = arg_expand(&many[i], c, depth);
+            if (isor && v[0]) break;
+            if (!isor && !v[0]) break;
+        }
+        if (v && (isor ? v[0] != 0 : (i == na || v[0]))) sb_addz(out, v);
+        if (v) mm_free(v);
+        return 1;
+    }
+    if (eq(fname, "foreach")) {
+        char *var, *list, *vn;
+        macro *m;
+        macro saved;
+        int existed;
+        long li = 0, ln, wl;
+        const char *w;
+        na = split_args(args, alen, open, 3, a);
+        if (na < 3) fatal("*** insufficient number of arguments (2) to function 'foreach'.  Stop.", 0);
+        var = arg_expand(&a[0], c, depth);
+        list = arg_expand(&a[1], c, depth);
+        vn = strip_ws(var);
+        m = (macro *)hm_get(&g_macros, vn);
+        existed = m != 0;
+        if (!m) {
+            macro_set(vn, "", 1, SRC_FILE);
+            m = (macro *)hm_get(&g_macros, vn);
+            m->undef = 1;
+        }
+        saved = *m;
+        m->val = xstrdup("");
+        ln = zlen(list);
+        while ((wl = next_word(list, ln, &li, &w)) > 0) {
+            mm_free(m->val);
+            m->val = xstrndup(w, wl);
+            m->imm = 1;
+            m->undef = 0;
+            if (!first) sb_addc(out, ' ');
+            first = 0;
+            expand_into(a[2].p, a[2].n, out, c, 0, depth + 1);
+        }
+        mm_free(m->val);
+        m->val = saved.val;
+        m->imm = saved.imm;
+        m->src = saved.src;
+        m->undef = existed ? saved.undef : 1;
+        mm_free(var);
+        mm_free(list);
+        mm_free(vn);
+        return 1;
+    }
+
+    {
+        /* every other function expands all its arguments first */
+        int maxn = 1;
+        char *x[3];
+        long xl0;
+        if (eq(fname, "subst") || eq(fname, "patsubst") || eq(fname, "wordlist")) maxn = 3;
+        else if (eq(fname, "findstring") || eq(fname, "filter") || eq(fname, "filter-out") || eq(fname, "word") ||
+                 eq(fname, "addsuffix") || eq(fname, "addprefix") || eq(fname, "join")) maxn = 2;
+        na = split_args(args, alen, open, maxn, a);
+        for (i = 0; i < maxn; i++) x[i] = i < na ? arg_expand(&a[i], c, depth) : xstrdup("");
+        if (na < maxn && maxn > 1) {
+            char msg[160];
+            cx_fmt(msg, sizeof msg, "*** insufficient number of arguments (%d) to function '%s'.  Stop.", na, fname);
+            fatal(msg, 0);
+        }
+        xl0 = zlen(x[0]);
+
+        if (eq(fname, "subst")) {
+            long fl = zlen(x[0]), tl = zlen(x[1]), sl = zlen(x[2]), p = 0;
+            if (fl == 0) { sb_addz(out, x[2]); sb_addz(out, x[1]); }
+            else while (p < sl) {
+                if (p + fl <= sl && mm_same(x[2] + p, x[0], fl)) { sb_add(out, x[1], tl); p += fl; }
+                else sb_addc(out, x[2][p++]);
+            }
+        } else if (eq(fname, "patsubst")) {
+            pat_t pp, rp;
+            long wi = 0, tl = zlen(x[2]), wl, so, sl;
+            const char *w;
+            pat_parse(x[0], xl0, &pp);
+            pat_parse(x[1], zlen(x[1]), &rp);
+            while ((wl = next_word(x[2], tl, &wi, &w)) > 0) {
+                if (!first) sb_addc(out, ' ');
+                first = 0;
+                if (pat_match(&pp, w, wl, &so, &sl)) {
+                    if (pp.has) pat_apply(&rp, w + so, sl, out);
+                    else sb_addz(out, x[1]);
+                } else sb_add(out, w, wl);
+            }
+            pat_free(&pp);
+            pat_free(&rp);
+        } else if (eq(fname, "strip")) {
+            char *s = strip_ws(x[0]);
+            sb_addz(out, s);
+            mm_free(s);
+        } else if (eq(fname, "findstring")) {
+            if (tx_find(x[1], zlen(x[1]), x[0], xl0) >= 0) sb_addz(out, x[0]);
+        } else if (eq(fname, "filter") || eq(fname, "filter-out")) {
+            pat_t ps[256];
+            int np = 0, keep = eq(fname, "filter");
+            long pi = 0, ti = 0, pl, tl = zlen(x[1]), wl, so, sl;
+            const char *w;
+            while (np < 256 && (pl = next_word(x[0], xl0, &pi, &w)) > 0) pat_parse(w, pl, &ps[np++]);
+            while ((wl = next_word(x[1], tl, &ti, &w)) > 0) {
+                int hit = 0, j;
+                for (j = 0; j < np && !hit; j++) hit = pat_match(&ps[j], w, wl, &so, &sl);
+                if (hit == keep) out_word(out, &first, w, wl);
+            }
+            for (i = 0; i < np; i++) pat_free(&ps[i]);
+        } else if (eq(fname, "sort")) {
+            strv v;
+            v.v = 0; v.n = v.cap = 0;
+            split_words(x[0], &v);
+            sort_strv(&v);
+            for (i = 0; i < v.n; i++) if (i == 0 || !eq(v.v[i], v.v[i - 1])) out_word(out, &first, v.v[i], zlen(v.v[i]));
+        } else if (eq(fname, "word") || eq(fname, "wordlist")) {
+            long s1 = parse_count(x[0], fname, 0), e1 = s1, wi = 0, cnt = 0, wl;
+            const char *text = eq(fname, "word") ? x[1] : x[2], *w;
+            long tl = zlen(text);
+            if (eq(fname, "wordlist")) e1 = parse_count(x[1], fname, 1);
+            while ((wl = next_word(text, tl, &wi, &w)) > 0) {
+                cnt++;
+                if (cnt >= s1 && cnt <= e1) out_word(out, &first, w, wl);
+            }
+        } else if (eq(fname, "words")) {
+            long wi = 0, cnt = 0;
+            const char *w;
+            char num[24];
+            while (next_word(x[0], xl0, &wi, &w) > 0) cnt++;
+            cx_fmt(num, sizeof num, "%ld", cnt);
+            sb_addz(out, num);
+        } else if (eq(fname, "firstword") || eq(fname, "lastword")) {
+            long wi = 0, wl, ll = 0;
+            const char *w, *last = 0;
+            while ((wl = next_word(x[0], xl0, &wi, &w)) > 0) {
+                if (!last || eq(fname, "lastword")) { last = w; ll = wl; }
+            }
+            if (last) sb_add(out, last, ll);
+        } else if (eq(fname, "dir") || eq(fname, "notdir") || eq(fname, "suffix") || eq(fname, "basename") ||
+                   eq(fname, "realpath") || eq(fname, "abspath")) {
+            long wi = 0, wl;
+            const char *w;
+            while ((wl = next_word(x[0], xl0, &wi, &w)) > 0) {
+                long sl = wl, dot = -1, q;
+                while (sl > 0 && w[sl - 1] != '/') sl--;
+                for (q = wl - 1; q >= sl; q--) if (w[q] == '.') { dot = q; break; }
+                if (eq(fname, "dir")) {
+                    if (!first) sb_addc(out, ' ');
+                    first = 0;
+                    if (sl == 0) sb_add(out, "./", 2);
+                    else sb_add(out, w, sl);
+                } else if (eq(fname, "notdir")) {
+                    if (!first) sb_addc(out, ' ');
+                    first = 0;
+                    sb_add(out, w + sl, wl - sl);
+                } else if (eq(fname, "suffix")) {
+                    if (dot >= 0) out_word(out, &first, w + dot, wl - dot);
+                } else if (eq(fname, "basename")) {
+                    out_word(out, &first, w, dot >= 0 ? dot : wl);
+                } else if (eq(fname, "abspath")) {
+                    if (!first) sb_addc(out, ' ');
+                    first = 0;
+                    abspath_into(w, wl, out);
+                } else {
+                    char *in = xstrndup(w, wl);
+                    mg_buf res;
+                    mg_init(&res);
+                    if (canonical_path(in, &res) == 0) out_word(out, &first, sb_z(&res), res.len);
+                    mg_free(&res);
+                    mm_free(in);
+                }
+            }
+        } else if (eq(fname, "addsuffix") || eq(fname, "addprefix")) {
+            long wi = 0, wl, tl = zlen(x[1]);
+            const char *w;
+            int suf = eq(fname, "addsuffix");
+            while ((wl = next_word(x[1], tl, &wi, &w)) > 0) {
+                if (!first) sb_addc(out, ' ');
+                first = 0;
+                if (!suf) sb_addz(out, x[0]);
+                sb_add(out, w, wl);
+                if (suf) sb_addz(out, x[0]);
+            }
+        } else if (eq(fname, "join")) {
+            long ia = 0, ib = 0, la, lb, ta = xl0, tb = zlen(x[1]);
+            const char *wa, *wb;
+            for (;;) {
+                la = next_word(x[0], ta, &ia, &wa);
+                lb = next_word(x[1], tb, &ib, &wb);
+                if (!la && !lb) break;
+                if (!first) sb_addc(out, ' ');
+                first = 0;
+                sb_add(out, wa, la);
+                sb_add(out, wb, lb);
+            }
+        } else if (eq(fname, "wildcard")) {
+            fn_wildcard(x[0], out);
+        } else if (eq(fname, "origin") || eq(fname, "flavor")) {
+            char *nm = strip_ws(x[0]);
+            if (eq(fname, "origin")) sb_addz(out, origin_of(nm));
+            else {
+                macro *m = macro_get(nm);
+                sb_addz(out, !m ? "undefined" : m->imm ? "simple" : "recursive");
+            }
+            mm_free(nm);
+        } else if (eq(fname, "shell")) {
+            char *r = shell_capture_gnu(x[0]);
+            sb_addz(out, r);
+            mm_free(r);
+        } else if (eq(fname, "error")) {
+            mg_buf m;
+            mg_init(&m);
+            sb_addz(&m, "*** ");
+            sb_addz(&m, x[0]);
+            sb_addz(&m, ".  Stop.");
+            fatal(sb_z(&m), 0);
+        } else if (eq(fname, "warning")) {
+            sy_eprintf("%s:%d: %s\n", g_cur_file, g_cur_line, x[0]);
+        } else if (eq(fname, "info")) {
+            out_str(1, x[0], xl0);
+            out_str(1, "\n", 1);
+        }
+        for (i = 0; i < maxn; i++) mm_free(x[i]);
+        return 1;
+    }
 }
 
 /* ---------------------------------------------------------------- targets and rules */
@@ -545,6 +1230,8 @@ typedef struct {
     cmdlist *cl;         /* created at the first command */
     const char *file;
     int line;
+    prule *pr[64];       /* GNU pattern rules of this line */
+    int npr;
 } rulectx;
 
 static rulectx g_rc;
@@ -552,6 +1239,7 @@ static rulectx g_rc;
 static void rule_attach(cmdlist *cl) {
     int i;
     if (g_rc.discard) return;
+    if (g_rc.npr) { for (i = 0; i < g_rc.npr; i++) g_rc.pr[i]->cl = cl; return; }
     if (g_rc.is_default) { g_default_cmds = cl; return; }
     if (g_rc.infer) { hm_put(&g_infer, g_rc.infer, cl); return; }
     for (i = 0; i < g_rc.targets.n; i++) {
@@ -580,6 +1268,7 @@ static void rule_end(void) {
     g_rc.is_default = 0;
     g_rc.discard = 0;
     g_rc.cl = 0;
+    g_rc.npr = 0;
 }
 
 /* ---------------------------------------------------------------- shell */
@@ -623,6 +1312,7 @@ static int shell_run(const char *line, int ignore) {
     sy_spawn_init(&o);
     o.argv = argv;
     if (slash) o.flags |= SY_SPAWN_NO_PATH;
+    apply_exports();
     rc = sy_proc_spawn(&o, &c);
     if (rc < 0) {
         sy_eprintf("%s: cannot run the shell %s (err=%d)\n", g_prog, sh, rc);
@@ -638,8 +1328,40 @@ static int shell_run(const char *line, int ignore) {
     return st.exited ? st.code : 128 + st.sig;
 }
 
-/* != : run CMD, capture stdout, trim per the standard. */
-static char *shell_capture(const char *cmd) {
+static int g_in_export;
+
+static int name_is_alnum(const char *s) {
+    if (!*s) return 0;
+    for (; *s; s++) if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') || *s == '_')) return 0;
+    return 1;
+}
+
+/* GNU export/unexport: bring the environment in line before a command runs. */
+static void apply_exports(void) {
+    long i;
+    char lv[24];
+    if (!g_gnu || g_in_export) return;
+    g_in_export = 1;
+    for (i = 0; i < g_macros.cap; i++) {
+        macro *m = g_macros.e[i].key ? (macro *)g_macros.e[i].val : 0;
+        if (!m) continue;
+        if (m->exp < 0) { sy_unsetenv(m->name); continue; }
+        if (m->undef) continue;
+        if (m->exp > 0 || (g_export_all && name_is_alnum(m->name) && (m->src == SRC_FILE || m->src == SRC_OVERRIDE))) {
+            char *v = m->imm ? xstrdup(m->val) : expand(m->val, 0);
+            sy_setenv(m->name, v, 1);
+            mm_free(v);
+        }
+    }
+    cx_fmt(lv, sizeof lv, "%d", g_makelevel + 1);
+    sy_setenv("MAKELEVEL", lv, 1);
+    g_in_export = 0;
+}
+
+/* Run CMD and return its stdout with newlines turned into spaces: != (POSIX: leading
+   white space and one trailing newline removed) or $(shell) (GNU: one trailing newline
+   or CR LF removed). */
+static char *shell_output(const char *cmd, int gnu) {
     char *sh = shell_path();
     char *argv[4];
     char *buf = (char *)xalloc(SHELL_OUT_MAX + 1);
@@ -650,19 +1372,31 @@ static char *shell_capture(const char *cmd) {
     argv[2] = (char *)cmd;
     argv[3] = 0;
     buf[0] = 0;
+    apply_exports();
     sy_run(argv, buf, SHELL_OUT_MAX + 1, &cut);   /* a non-zero exit status is not an error */
     mm_free(sh);
-    if (cut) fatal("output of a != command is over 1 MiB", 0);
+    if (cut) fatal(gnu ? "output of a shell function is over 1 MiB" : "output of a != command is over 1 MiB", 0);
     n = zlen(buf);
-    while (b < n && is_ws((unsigned char)buf[b])) b++;
-    if (n > b && buf[n - 1] == '\n') n--;
-    for (k = b; k < n; k++) if (buf[k] == '\n') buf[k] = ' ';
+    if (!gnu) while (b < n && is_ws((unsigned char)buf[b])) b++;
+    if (n > b && buf[n - 1] == '\n') {
+        n--;
+        if (gnu && n > b && buf[n - 1] == '\r') n--;
+    }
     {
-        char *r = xstrndup(buf + b, n - b);
+        long w = b;
+        char *r;
+        for (k = b; k < n; k++) {
+            if (gnu && buf[k] == '\r' && k + 1 < n && buf[k + 1] == '\n') continue;
+            buf[w++] = buf[k] == '\n' ? ' ' : buf[k];
+        }
+        r = xstrndup(buf + b, w - b);
         mm_free(buf);
         return r;
     }
 }
+
+static char *shell_capture(const char *cmd) { return shell_output(cmd, 0); }
+static char *shell_capture_gnu(const char *cmd) { return shell_output(cmd, 1); }
 
 /* ---------------------------------------------------------------- parser */
 
@@ -749,7 +1483,28 @@ static void do_include(const char *rest, int optional, const char *file, int lin
     }
 }
 
-static void assign(const char *text, long opstart, long oplen, const char *opstr, const char *file, int line) {
+/* GNU export (V 1) or unexport (V -1) of NAME, defined or not. */
+static void mark_export(const char *name, int v) {
+    macro *m = (macro *)hm_get(&g_macros, name);
+    if (!m) {
+        macro_set(name, "", 0, SRC_FILE);
+        m = (macro *)hm_get(&g_macros, name);
+        m->undef = 1;
+    }
+    m->exp = v;
+}
+
+static void mark_export_list(const char *raw, int v) {
+    char *ex = expand(raw, 0);
+    strv names;
+    int i;
+    names.v = 0; names.n = names.cap = 0;
+    split_words(ex, &names);
+    for (i = 0; i < names.n; i++) mark_export(names.v[i], v);
+    mm_free(ex);
+}
+
+static void assign(const char *text, long opstart, long oplen, const char *opstr, const char *file, int line, int src, int exportit) {
     char *rawname = xstrndup(text, opstart), *name;
     const char *val = text + opstart + oplen;
     long nb = 0, ne, k;
@@ -768,30 +1523,32 @@ static void assign(const char *text, long opstart, long oplen, const char *opstr
     {
         const char *nm = name + nb;
         if (eq(opstr, "=")) {
-            macro_set(nm, val, 0, SRC_FILE);
-        } else if (eq(opstr, "::=")) {
-            char *v = expand(val, 0);
-            macro_set(nm, v, 1, SRC_FILE);
-            mm_free(v);
+            macro_set(nm, val, 0, src);
+        } else if (eq(opstr, "::=") || eq(opstr, ":=")) {
+            if (macro_may_set(nm, src)) {
+                char *v = expand(val, 0);
+                macro_set(nm, v, 1, src);
+                mm_free(v);
+            }
         } else if (eq(opstr, ":::=")) {
             mg_buf b;
             mg_init(&b);
             expand_into(val, zlen(val), &b, 0, 1, 0);
-            macro_set(nm, sb_z(&b), 0, SRC_FILE);
+            macro_set(nm, sb_z(&b), 0, src);
             mg_free(&b);
         } else if (eq(opstr, "!=")) {
-            if (macro_may_set(nm, SRC_FILE)) {
+            if (macro_may_set(nm, src)) {
                 char *cmd = expand(val, 0), *out = shell_capture(cmd);
-                macro_set(nm, out, 0, SRC_FILE);
+                macro_set(nm, out, 0, src);
                 mm_free(cmd);
                 mm_free(out);
             }
         } else if (eq(opstr, "?=")) {
-            if (!macro_get(nm)) macro_set(nm, val, 0, SRC_FILE);
+            if (!macro_get(nm)) macro_set(nm, val, 0, src);
         } else { /* += */
             macro *m = macro_get(nm);
-            if (!m) macro_set(nm, val, 0, SRC_FILE);
-            else if (macro_may_set(nm, SRC_FILE)) {
+            if (!m) macro_set(nm, val, 0, src);
+            else if (macro_may_set(nm, src)) {
                 mg_buf b;
                 mg_init(&b);
                 sb_addz(&b, m->val);
@@ -803,19 +1560,152 @@ static void assign(const char *text, long opstart, long oplen, const char *opstr
                 } else {
                     sb_addz(&b, val);
                 }
-                macro_set(nm, sb_z(&b), m->imm, SRC_FILE);
+                macro_set(nm, sb_z(&b), m->imm, src == SRC_FILE && m->src == SRC_OVERRIDE ? SRC_OVERRIDE : src);
                 mg_free(&b);
             }
         }
+        if (exportit) mark_export(nm, 1);
     }
     mm_free(name);
 }
 
+/* Index of the first top-level ':' in S[0..N) outside macro references, or -1. */
+static long top_colon(const char *s, long n) {
+    long i;
+    for (i = 0; i < n; i++) {
+        if (s[i] == '$' && i + 1 < n && (s[i + 1] == '(' || s[i + 1] == '{')) {
+            long e = ref_end(s, n, i + 1);
+            if (e < 0) return -1;
+            i = e;
+            continue;
+        }
+        if (s[i] == ':') return i;
+    }
+    return -1;
+}
+
+static int has_percent(const char *s) {
+    for (; *s; s++) {
+        if (*s == '\\' && s[1] == '%') { s++; continue; }
+        if (*s == '%') return 1;
+    }
+    return 0;
+}
+
+static int strv_same(const strv *a, const strv *b) {
+    int i;
+    if (a->n != b->n) return 0;
+    for (i = 0; i < a->n; i++) if (!eq(a->v[i], b->v[i])) return 0;
+    return 1;
+}
+
+/* GNU pattern rule targets TG with prerequisites PR: replace a rule with the same target and
+   prerequisites (moving it to the end), otherwise append. */
+static void define_pattern_rules(strv *tg, strv *pr, const char *file, int line) {
+    int i, j;
+    static int seq;
+    for (i = 0; i < tg->n; i++) {
+        prule *r;
+        if (!has_percent(tg->v[i])) fatal_at(file, line, "mixed pattern and normal targets in one rule", 0);
+        for (j = 0; j < g_nprules; j++) {
+            if (eq(g_prules[j]->tpat, tg->v[i]) && strv_same(&g_prules[j]->prereqs, pr)) {
+                int k;
+                for (k = j; k + 1 < g_nprules; k++) g_prules[k] = g_prules[k + 1];
+                g_nprules--;
+                break;
+            }
+        }
+        if (g_nprules == g_capprules) {
+            int nc = g_capprules ? g_capprules * 2 : 16;
+            prule **nv = (prule **)xalloc((long)nc * (long)sizeof(prule *));
+            if (g_nprules) mm_copy(nv, (long)nc * (long)sizeof(prule *), g_prules, (long)g_nprules * (long)sizeof(prule *));
+            if (g_prules) mm_free(g_prules);
+            g_prules = nv;
+            g_capprules = nc;
+        }
+        r = (prule *)xalloc(sizeof(prule));
+        r->tpat = tg->v[i];
+        r->prereqs.v = 0; r->prereqs.n = r->prereqs.cap = 0;
+        for (j = 0; j < pr->n; j++) if (!eq(pr->v[j], ".WAIT")) sv_push(&r->prereqs, pr->v[j]);
+        r->cl = 0;
+        r->seq = seq++;
+        g_prules[g_nprules++] = r;
+        if (g_rc.npr >= 64) fatal_at(file, line, "more than 64 pattern targets in one rule", 0);
+        g_rc.pr[g_rc.npr++] = r;
+    }
+}
+
+/* PATTERN with its '%' replaced by STEM (a pattern without '%' is used as is). */
+static char *pat_subst(const char *pattern, const char *stem, long stl) {
+    pat_t p;
+    mg_buf b;
+    char *r;
+    pat_parse(pattern, zlen(pattern), &p);
+    mg_init(&b);
+    if (p.has) pat_apply(&p, stem, stl, &b);
+    else sb_add(&b, p.pre, p.pl);
+    r = xstrdup(sb_z(&b));
+    mg_free(&b);
+    pat_free(&p);
+    return r;
+}
+
+static void note_first_target(const char *name) {
+    if (!g_first_target && !is_special(name) && !(name[0] == '.' && name[1] >= 'A' && name[1] <= 'Z'))
+        g_first_target = (char *)name;
+}
+
+/* GNU static pattern rule "targets: target-pattern: prereq-patterns". */
+static void static_pattern_rule(const char *text, long colon, long colon2, const char *cmd, long cmdlen, int has_cmd,
+                                const char *file, int line) {
+    char *traw = xstrndup(text, colon), *praw = xstrndup(text + colon + 1, colon2), *texp, *tpexp, *ppexp;
+    strv tg, pp;
+    pat_t tp;
+    int i, j;
+    texp = expand(traw, 0);
+    tpexp = strip_ws(expand(praw, 0));
+    ppexp = expand(text + colon + 1 + colon2 + 1, 0);
+    tg.v = 0; tg.n = tg.cap = 0;
+    pp.v = 0; pp.n = pp.cap = 0;
+    split_words(texp, &tg);
+    split_words(ppexp, &pp);
+    if (tg.n == 0) fatal_at(file, line, "rule without a target", 0);
+    pat_parse(tpexp, zlen(tpexp), &tp);
+    if (!tp.has) fatal_at(file, line, "target pattern contains no '%':", tpexp);
+    rule_end();
+    g_rc.active = 1;
+    g_rc.file = file;
+    g_rc.line = line;
+    for (i = 0; i < tg.n; i++) {
+        long so, sl;
+        target *t;
+        if (!pat_match(&tp, tg.v[i], zlen(tg.v[i]), &so, &sl)) {
+            sy_eprintf("%s: %s:%d: warning: target '%s' does not match the target pattern\n", g_prog, file, line, tg.v[i]);
+            continue;
+        }
+        t = tgt_get(tg.v[i]);
+        t->explicit_rule = 1;
+        t->stem = xstrndup(tg.v[i] + so, sl);
+        for (j = 0; j < pp.n; j++) sv_push(&t->deps, pat_subst(pp.v[j], t->stem, sl));
+        sv_push(&g_rc.targets, tg.v[i]);
+        note_first_target(tg.v[i]);
+    }
+    pat_free(&tp);
+    mm_free(traw);
+    mm_free(praw);
+    if (has_cmd) rule_command(cmd, cmdlen, file, line);
+}
+
 static void rule_line(const char *text, long colon, const char *cmd, long cmdlen, int has_cmd, const char *file, int line) {
-    char *traw = xstrndup(text, colon), *texp, *pexp;
+    char *traw, *texp, *pexp;
     strv tg, pr;
     int i, j;
     if (text[colon + 1] == ':') fatal_at(file, line, "double-colon rules are not POSIX and not supported", 0);
+    if (g_gnu) {
+        long c2 = top_colon(text + colon + 1, zlen(text + colon + 1));
+        if (c2 >= 0) { static_pattern_rule(text, colon, c2, cmd, cmdlen, has_cmd, file, line); return; }
+    }
+    traw = xstrndup(text, colon);
     texp = expand(traw, 0);
     mm_free(traw);
     pexp = expand(text + colon + 1, 0);
@@ -847,8 +1737,14 @@ static void rule_line(const char *text, long colon, const char *cmd, long cmdlen
             g_default_cmds = 0;
         } else if (eq(s, ".POSIX")) {
             g_posix = 1;
+            g_gnu = 0;
         }
         /* .NOTPARALLEL, .WAIT, .SCCS_GET: nothing to do when updating one target at a time */
+    } else if (g_gnu && tg.n == 1 && eq(tg.v[0], ".EXPORT_ALL_VARIABLES")) {
+        g_export_all = 1;
+        g_rc.discard = 1;
+    } else if (g_gnu && has_percent(tg.v[0])) {
+        define_pattern_rules(&tg, &pr, file, line);
     } else if (tg.n == 1 && pr.n == 0 && inference_name(tg.v[0])) {
         g_rc.infer = tg.v[0];
         hm_put(&g_infer, g_rc.infer, cl_new());   /* the rule exists from here, even without commands */
@@ -859,11 +1755,167 @@ static void rule_line(const char *text, long colon, const char *cmd, long cmdlen
             t->explicit_rule = 1;
             for (j = 0; j < pr.n; j++) sv_push(&t->deps, pr.v[j]);
             sv_push(&g_rc.targets, tg.v[i]);
-            if (!g_first_target && !is_special(tg.v[i]) && !(tg.v[i][0] == '.' && tg.v[i][1] >= 'A' && tg.v[i][1] <= 'Z'))
-                g_first_target = tg.v[i];
+            note_first_target(tg.v[i]);
         }
     }
     if (has_cmd) rule_command(cmd, cmdlen, file, line);
+}
+
+/* The first top-level assignment operator in L[b..e): its start and length, or -1. */
+static long find_assign_op(const char *L, long b, long e, long *oplen) {
+    long i;
+    for (i = b; i < e; i++) {
+        char c = L[i];
+        if (c == '$' && i + 1 < e && (L[i + 1] == '(' || L[i + 1] == '{')) { i = skip_ref(L, e, i); continue; }
+        if (c == '=') {
+            if (i > b && (L[i - 1] == '!' || L[i - 1] == '?' || L[i - 1] == '+')) { *oplen = 2; return i - 1; }
+            *oplen = 1;
+            return i;
+        }
+        if (c == ':') {
+            if (i + 2 < e && L[i + 1] == ':' && L[i + 2] == '=') { *oplen = 3; return i; }
+            if (i + 3 < e && L[i + 1] == ':' && L[i + 2] == ':' && L[i + 3] == '=') { *oplen = 4; return i; }
+            if (g_gnu && i + 1 < e && L[i + 1] == '=') { *oplen = 2; return i; }
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static int word_at(const char *L, long b, long e, const char *kw) {
+    long k = zlen(kw);
+    return e - b >= k && tx_same(L + b, k, kw, k) && (b + k == e || is_blank((unsigned char)L[b + k]));
+}
+
+static long skip_blanks(const char *L, long i, long e) {
+    while (i < e && is_blank((unsigned char)L[i])) i++;
+    return i;
+}
+
+/* ---------------------------------------------------------------- GNU conditionals */
+
+typedef struct { int parent, on, taken, seen_else; const char *file; int line; } cond_t;
+static cond_t g_cond[COND_DEPTH_MAX];
+static int g_ncond;
+
+static int cond_on(void) { return g_ncond == 0 || g_cond[g_ncond - 1].on; }
+
+static char *trim_dup(const char *s, long n) {
+    long b = 0, e = n;
+    while (b < e && is_ws((unsigned char)s[b])) b++;
+    while (e > b && is_ws((unsigned char)s[e - 1])) e--;
+    return xstrndup(s + b, e - b);
+}
+
+/* Evaluate "ifeq ...", "ifneq ...", "ifdef ..." or "ifndef ..." (KW and the rest R[0..n)). */
+static int cond_eval(const char *kw, const char *r, long n, const char *file, int line) {
+    if (eq(kw, "ifdef") || eq(kw, "ifndef")) {
+        long h = 0;
+        char *raw, *name;
+        macro *m;
+        int def;
+        while (h < n && r[h] != '#') h++;
+        raw = trim_dup(r, h);
+        name = strip_ws(expand(raw, 0));
+        m = macro_get(name);
+        def = m && m->val[0];
+        mm_free(raw);
+        mm_free(name);
+        return eq(kw, "ifdef") ? def : !def;
+    }
+    {
+        char *a1, *a2, *x1, *x2;
+        int same;
+        if (n > 0 && r[0] == '(') {
+            long e = ref_end(r, n, 0), k, depth = 0, comma = -1;
+            if (e < 0) fatal_at(file, line, "invalid syntax in conditional", 0);
+            for (k = 1; k < e; k++) {
+                if (r[k] == '$' && k + 1 < e && (r[k + 1] == '(' || r[k + 1] == '{')) { k = skip_ref(r, e, k); continue; }
+                if (r[k] == '(') depth++;
+                else if (r[k] == ')') depth--;
+                else if (r[k] == ',' && depth == 0) { comma = k; break; }
+            }
+            if (comma < 0) fatal_at(file, line, "invalid syntax in conditional", 0);
+            a1 = trim_dup(r + 1, comma - 1);
+            a2 = trim_dup(r + comma + 1, e - comma - 1);
+        } else if (n > 0 && (r[0] == '"' || r[0] == '\'')) {
+            long q1 = 1, q2, s2;
+            while (q1 < n && r[q1] != r[0]) q1++;
+            s2 = skip_blanks(r, q1 + 1, n);
+            if (q1 >= n || s2 >= n || (r[s2] != '"' && r[s2] != '\'')) fatal_at(file, line, "invalid syntax in conditional", 0);
+            q2 = s2 + 1;
+            while (q2 < n && r[q2] != r[s2]) q2++;
+            if (q2 >= n) fatal_at(file, line, "invalid syntax in conditional", 0);
+            a1 = xstrndup(r + 1, q1 - 1);
+            a2 = xstrndup(r + s2 + 1, q2 - s2 - 1);
+        } else {
+            fatal_at(file, line, "invalid syntax in conditional", 0);
+            return 0;
+        }
+        x1 = expand(a1, 0);
+        x2 = expand(a2, 0);
+        same = eq(x1, x2);
+        mm_free(a1); mm_free(a2); mm_free(x1); mm_free(x2);
+        return eq(kw, "ifeq") ? same : !same;
+    }
+}
+
+static const char *cond_keyword(const char *L, long b, long e) {
+    static const char *const kws[] = {"ifeq", "ifneq", "ifdef", "ifndef", 0};
+    int i;
+    for (i = 0; kws[i]; i++) {
+        long k = zlen(kws[i]);
+        if (e - b >= k && tx_same(L + b, k, kws[i], k) && (b + k == e || is_blank((unsigned char)L[b + k]) ||
+                                                           ((i < 2) && (L[b + k] == '(' || L[b + k] == '"' || L[b + k] == '\''))))
+            return kws[i];
+    }
+    return 0;
+}
+
+/* A conditional directive line: handled (1) or not one (0). */
+static int cond_line(const char *L, long n, const char *file, int line) {
+    long b = skip_blanks(L, 0, n), e = n;
+    const char *kw = cond_keyword(L, b, e);
+    if (kw) {
+        int parent = cond_on();
+        long r = skip_blanks(L, b + zlen(kw), e);
+        cond_t *c;
+        if (g_ncond >= COND_DEPTH_MAX) fatal_at(file, line, "conditionals nested deeper than 256 levels", 0);
+        c = &g_cond[g_ncond++];
+        c->parent = parent;
+        c->on = parent && cond_eval(kw, L + r, e - r, file, line);
+        c->taken = c->on;
+        c->seen_else = 0;
+        c->file = file;
+        c->line = line;
+        return 1;
+    }
+    if (word_at(L, b, e, "else")) {
+        cond_t *c;
+        long r = skip_blanks(L, b + 4, e);
+        if (g_ncond == 0) fatal_at(file, line, "else without a conditional", 0);
+        c = &g_cond[g_ncond - 1];
+        if (c->seen_else) fatal_at(file, line, "only one else per conditional", 0);
+        kw = r < e && L[r] != '#' ? cond_keyword(L, r, e) : 0;
+        if (r < e && L[r] != '#' && !kw) fatal_at(file, line, "extraneous text after else", 0);
+        if (kw) {
+            long rr = skip_blanks(L, r + zlen(kw), e);
+            c->on = c->parent && !c->taken && cond_eval(kw, L + rr, e - rr, file, line);
+        } else {
+            c->on = c->parent && !c->taken;
+            c->seen_else = 1;
+        }
+        if (c->on) c->taken = 1;
+        return 1;
+    }
+    if (word_at(L, b, e, "endif")) {
+        long r = skip_blanks(L, b + 5, e);
+        if (r < e && L[r] != '#') fatal_at(file, line, "extraneous text after endif", 0);
+        if (g_ncond == 0) fatal_at(file, line, "endif without a conditional", 0);
+        g_ncond--;
+        return 1;
+    }
+    return 0;
 }
 
 /* One logical non-command line (continuations joined). */
@@ -884,13 +1936,14 @@ static void process_line(const char *L, long n, const char *file, int line) {
     while (b < e && is_blank((unsigned char)L[b])) b++;
     if (b == e && semi < 0) return;                 /* comment or blank line: the rule goes on */
 
-    /* include lines */
+    /* include lines (GNU: also sinclude) */
     {
-        long k = b;
+        long k = b, kl = 7;
         int optional = 0;
         if (L[k] == '-') { optional = 1; k++; }
+        else if (g_gnu && e - k > 8 && tx_same(L + k, 8, "sinclude", 8)) { optional = 1; k++; }
         if (e - k > 7 && tx_same(L + k, 7, "include", 7) && is_blank((unsigned char)L[k + 7])) {
-            long r = k + 7;
+            long r = k + kl;
             while (r < e && is_blank((unsigned char)L[r])) r++;
             if (r < e && !(L[r] == '=' || L[r] == ':' || ((L[r] == '+' || L[r] == '?' || L[r] == '!') && r + 1 < e && L[r + 1] == '='))) {
                 long t = e;
@@ -905,31 +1958,44 @@ static void process_line(const char *L, long n, const char *file, int line) {
         }
     }
 
-    /* macro definitions: the first top-level '=' or a ':' starting ::= / :::= */
-    for (i = b; i < e; i++) {
-        char c = L[i];
-        if (c == '$' && i + 1 < e && (L[i + 1] == '(' || L[i + 1] == '{')) { i = skip_ref(L, e, i); continue; }
-        if (c == '=') {
-            opstart = i;
-            oplen = 1;
-            if (i > b && (L[i - 1] == '!' || L[i - 1] == '?' || L[i - 1] == '+')) { opstart = i - 1; oplen = 2; }
-            break;
+    /* GNU directives: override, export, unexport */
+    {
+        int src = SRC_FILE, exportit = 0;
+        long ae = hash >= 0 ? hash : n;
+        if (g_gnu) {
+            if (word_at(L, b, e, "override")) {
+                src = SRC_OVERRIDE;
+                b = skip_blanks(L, b + 8, e);
+                if (word_at(L, b, e, "export")) { exportit = 1; b = skip_blanks(L, b + 6, e); }
+                if (find_assign_op(L, b, e, &oplen) < 0) fatal_at(file, line, "override needs a macro assignment", 0);
+            } else if (word_at(L, b, e, "export") || word_at(L, b, e, "unexport")) {
+                int un = L[b] == 'u';
+                long r = skip_blanks(L, b + (un ? 8 : 6), e);
+                rule_end();
+                if (r >= e) { g_export_all = !un; return; }
+                if (!un && find_assign_op(L, r, e, &oplen) >= 0) {
+                    exportit = 1;
+                    b = r;
+                } else {
+                    char *names = xstrndup(L + r, ae - r);
+                    mark_export_list(names, un ? -1 : 1);
+                    mm_free(names);
+                    return;
+                }
+            }
         }
-        if (c == ':') {
-            if (i + 2 < e && L[i + 1] == ':' && L[i + 2] == '=') { opstart = i; oplen = 3; }
-            else if (i + 3 < e && L[i + 1] == ':' && L[i + 2] == ':' && L[i + 3] == '=') { opstart = i; oplen = 4; }
-            break;
+        /* macro definitions: the first top-level '=', or a ':' starting ::=, :::= (or GNU :=) */
+        opstart = find_assign_op(L, b, e, &oplen);
+        if (opstart >= 0) {
+            char *text;
+            mm_copy(op, sizeof op, L + opstart, oplen);
+            op[oplen] = 0;
+            rule_end();
+            text = xstrndup(L + b, ae - b);
+            assign(text, opstart - b, oplen, op, file, line, src, exportit);
+            mm_free(text);
+            return;
         }
-    }
-    if (opstart >= 0) {
-        char *text;
-        mm_copy(op, sizeof op, L + opstart, oplen);
-        op[oplen] = 0;
-        rule_end();
-        text = xstrndup(L + b, (hash >= 0 ? hash : n) - b);
-        assign(text, opstart - b, oplen, op, file, line);
-        mm_free(text);
-        return;
     }
     if (colon >= 0 && colon < e) {
         char *text = xstrndup(L + b, e - b);
@@ -950,7 +2016,7 @@ static void process_line(const char *L, long n, const char *file, int line) {
 
 static void parse_buffer(const char *text, long len, const char *file) {
     long pos = 0;
-    int lineno = 0;
+    int lineno = 0, cond_base = g_ncond;
     mg_buf L;
     rule_end();
     mg_init(&L);
@@ -975,7 +2041,7 @@ static void parse_buffer(const char *text, long len, const char *file) {
             }
             g_cur_file = file;
             g_cur_line = (int)start_line;
-            rule_command((char *)L.data, L.len, file, (int)start_line);
+            if (cond_on()) rule_command((char *)L.data, L.len, file, (int)start_line);
             continue;
         }
         mg_clear(&L);
@@ -991,8 +2057,18 @@ static void parse_buffer(const char *text, long len, const char *file) {
             sb_add(&L, text + ns, ne - ns);
         }
         sb_z(&L);
+        if (g_gnu) {
+            g_cur_file = file;
+            g_cur_line = (int)start_line;
+            if (cond_line((char *)L.data, L.len, file, (int)start_line)) {
+                if (g_ncond < cond_base) fatal_at(file, (int)start_line, "endif closes a conditional opened in another file", 0);
+                continue;
+            }
+        }
+        if (!cond_on()) continue;
         process_line((char *)L.data, L.len, file, (int)start_line);
     }
+    if (g_ncond > cond_base) fatal_at(g_cond[g_ncond - 1].file, g_cond[g_ncond - 1].line, "missing endif for this conditional", 0);
     rule_end();
     mg_free(&L);
 }
@@ -1141,13 +2217,96 @@ static int fail_target(target *t) {
     return -1;
 }
 
+/* Prerequisites of pattern rule R for NAME (dir part DL bytes, stem SO/SL in the matched
+   subject) into OUT. */
+static void prule_prereqs(const prule *r, const char *name, long dl, int slash, const char *stem, long sl, strv *out) {
+    int j;
+    for (j = 0; j < r->prereqs.n; j++) {
+        const char *p = r->prereqs.v[j];
+        if (has_percent(p)) {
+            char *s = pat_subst(p, stem, sl);
+            if (!slash && dl > 0) {
+                mg_buf b;
+                mg_init(&b);
+                sb_add(&b, name, dl);
+                sb_addz(&b, s);
+                mm_free(s);
+                s = xstrdup(sb_z(&b));
+                mg_free(&b);
+            }
+            sv_push(out, s);
+        } else {
+            sv_push(out, xstrdup(p));
+        }
+    }
+}
+
+/* GNU pattern rule for NAME: rules whose prerequisites exist or are targets come first,
+   then rules that need other rules (chains up to PATTERN_CHAIN_MAX), then match-anything
+   rules; within a tier the shortest stem, then the first defined. */
+static cmdlist *find_pattern(const char *name, int depth, strv *pre_out, char **stem_out) {
+    long n = zlen(name), dl = n, best_sl = 0, best_full = 0;
+    int i, best = -1, best_tier = 99, best_slash = 0;
+    long best_so = 0;
+    while (dl > 0 && name[dl - 1] != '/') dl--;
+    for (i = 0; i < g_nprules; i++) {
+        prule *r = g_prules[i];
+        pat_t tp;
+        long so, sl;
+        int slash, tier = 0, j, matchany = eq(r->tpat, "%");
+        const char *subj;
+        strv pr;
+        if (!r->cl || (matchany && depth > 0)) continue;
+        slash = tx_find(r->tpat, zlen(r->tpat), "/", 1) >= 0;
+        subj = slash ? name : name + dl;
+        pat_parse(r->tpat, zlen(r->tpat), &tp);
+        if (!pat_match(&tp, subj, slash ? n : n - dl, &so, &sl)) { pat_free(&tp); continue; }
+        pat_free(&tp);
+        pr.v = 0; pr.n = pr.cap = 0;
+        prule_prereqs(r, name, dl, slash, subj + so, sl, &pr);
+        for (j = 0; j < pr.n && tier < 99; j++) {
+            strv tmp;
+            char *ts = 0, *tip = 0;
+            if (file_or_target(pr.v[j])) continue;
+            tmp.v = 0; tmp.n = tmp.cap = 0;
+            if (depth + 1 < PATTERN_CHAIN_MAX &&
+                (find_pattern(pr.v[j], depth + 1, &tmp, &ts) || find_inference(pr.v[j], &tip, &ts)))
+                tier = 1;
+            else
+                tier = 99;
+        }
+        if (tier < 99 && matchany) tier += 2;
+        if (tier < best_tier || (tier == best_tier && tier < 99 && sl + (slash ? 0 : dl) < best_full)) {
+            best = i;
+            best_tier = tier;
+            best_full = sl + (slash ? 0 : dl);
+            best_sl = sl;
+            best_so = so;
+            best_slash = slash;
+        }
+    }
+    if (best < 0 || best_tier >= 99) return 0;
+    {
+        prule *r = g_prules[best];
+        const char *subj = best_slash ? name : name + dl;
+        mg_buf b;
+        prule_prereqs(r, name, dl, best_slash, subj + best_so, best_sl, pre_out);
+        mg_init(&b);
+        if (!best_slash) sb_add(&b, name, dl);
+        sb_add(&b, subj + best_so, best_sl);
+        *stem_out = xstrdup(sb_z(&b));
+        mg_free(&b);
+        return r->cl;
+    }
+}
+
 static int build(const char *name, const char *parent, int depth) {
     target *t = tgt_get(name);
     cmdlist *cl;
     char *ip = 0, *stem = 0;
-    int via_default = 0, k, bad = 0, outdated;
+    int via_default = 0, k, bad = 0, outdated, via_pattern = 0;
     long mt;
-    strv pre;
+    strv pre, impl;
     if (t->state == 2) return t->failed ? -1 : 0;
     if (t->state == 1) {
         sy_eprintf("%s: circular dependency: '%s' depends on itself%s%s%s\n", g_prog, name,
@@ -1160,6 +2319,8 @@ static int build(const char *name, const char *parent, int depth) {
     t->state = 1;
     mt = stat_time(name);
     cl = t->cl;
+    impl.v = 0; impl.n = impl.cap = 0;
+    if (!cl && g_gnu && (cl = find_pattern(name, 0, &impl, &stem)) != 0) via_pattern = 1;
     if (!cl) cl = find_inference(name, &ip, &stem);
     if (!cl && !t->explicit_rule && !t->phony && mt == T_MISSING && g_default_cmds) { cl = g_default_cmds; via_default = 1; }
     if (!cl && !t->explicit_rule && !t->phony) {
@@ -1169,6 +2330,7 @@ static int build(const char *name, const char *parent, int depth) {
         return fail_target(t);
     }
     pre.v = 0; pre.n = pre.cap = 0;
+    for (k = 0; k < impl.n; k++) sv_push(&pre, impl.v[k]);   /* pattern prerequisites come first */
     for (k = 0; k < t->deps.n; k++) if (!eq(t->deps.v[k], ".WAIT")) sv_push(&pre, t->deps.v[k]);
     if (ip) sv_push(&pre, ip);
     for (k = 0; k < pre.n && !g_abort; k++) if (build(pre.v[k], name, depth + 1) != 0) bad = 1;
@@ -1207,8 +2369,8 @@ static int build(const char *name, const char *parent, int depth) {
         }
         c.at = name;
         c.pct = "";
-        c.lt = via_default ? name : (ip ? ip : (pre.n ? pre.v[0] : ""));
-        c.star = stem ? stem : strip_known_suffix(name);
+        c.lt = via_default ? name : via_pattern ? (impl.n ? impl.v[0] : "") : (ip ? ip : (pre.n ? pre.v[0] : ""));
+        c.star = t->stem ? t->stem : stem ? stem : strip_known_suffix(name);
         c.q = sb_z(&q);
         c.hat = sb_z(&hat);
         c.plus = sb_z(&plus);
@@ -1447,11 +2609,18 @@ static void define_cmac(const cmac *m, int src) {
     }
 }
 
+static char g_dir_msg[4200];
+
+static void print_leaving(void) {
+    out_str(1, g_dir_msg, zlen(g_dir_msg));
+}
+
 int main(int argc, char **argv) {
     strv files, targets, mf_macros;
-    char cwd[4096];
-    int i, k, dashdash = 0;
+    char cwd[4096], start_cwd[4096];
+    int i, k, dashdash = 0, opt_w = 0, no_print_dir = 0, dir_changes = 0;
     const char *mf;
+    if (sy_cwd(start_cwd, sizeof start_cwd) < 0) start_cwd[0] = 0;
     files.v = 0; files.n = files.cap = 0;
     targets.v = 0; targets.n = targets.cap = 0;
     mf_macros.v = 0; mf_macros.n = mf_macros.cap = 0;
@@ -1474,14 +2643,28 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         cmac m;
         if (!dashdash && eq(a, "--")) { dashdash = 1; continue; }
+        if (!dashdash && a[0] == '-' && a[1] == '-') {
+            if (eq(a, "--no-print-directory")) no_print_dir = 1;
+            else if (eq(a, "--print-directory")) opt_w = 1;
+            else usage_exit("unknown option", a);
+            continue;
+        }
         if (!dashdash && a[0] == '-' && a[1]) {
             for (k = 1; a[k]; k++) {
                 char c = a[k];
-                if (c == 'f' || c == 'j') {
+                if (c == 'w') { opt_w = 1; continue; }
+                if (c == 'f' || c == 'j' || c == 'C') {
                     const char *v = a[k + 1] ? a + k + 1 : (i + 1 < argc ? argv[++i] : 0);
-                    if (!v) usage_exit(c == 'f' ? "-f needs a makefile" : "-j needs a number", 0);
+                    if (!v) usage_exit(c == 'f' ? "-f needs a makefile" : c == 'C' ? "-C needs a directory" : "-j needs a number", 0);
                     if (c == 'f') sv_push(&files, (char *)v);
-                    else {
+                    else if (c == 'C') {
+                        int rc = sy_chdir(v);
+                        if (rc != 0) {
+                            sy_eprintf("%s: cannot change to directory %s (err=%d)\n", g_prog, v, rc);
+                            return 2;
+                        }
+                        dir_changes++;
+                    } else {
                         long j, val = 0;
                         for (j = 0; v[j]; j++) {
                             if (v[j] < '0' || v[j] > '9' || j > 8) usage_exit("-j needs a positive number, got", v);
@@ -1501,6 +2684,26 @@ int main(int argc, char **argv) {
         }
         if (parse_macro_operand(a, &m)) add_cmac(&m);
         else sv_push(&targets, (char *)a);
+    }
+
+    {
+        const char *lv = sy_env("MAKELEVEL");
+        long j;
+        g_makelevel = 0;
+        for (j = 0; lv && lv[j] >= '0' && lv[j] <= '9' && j < 6; j++) g_makelevel = g_makelevel * 10 + (lv[j] - '0');
+    }
+    if ((opt_w || dir_changes) && !opt_s && !no_print_dir) {
+        char here[4096], lvl[24];
+        if (sy_cwd(here, sizeof here) < 0) here[0] = 0;
+        if (g_makelevel > 0) cx_fmt(lvl, sizeof lvl, "[%d]", g_makelevel);
+        else lvl[0] = 0;
+        {
+            char msg[4300];
+            cx_fmt(msg, sizeof msg, "%s%s: Entering directory '%s'\n", g_prog, lvl, here);
+            out_str(1, msg, zlen(msg));
+        }
+        cx_fmt(g_dir_msg, sizeof g_dir_msg, "%s%s: Leaving directory '%s'\n", g_prog, lvl, here);
+        sy_atexit(print_leaving);
     }
 
     /* macro sources in their logical order: command line, MAKEFLAGS, environment, built-in */
@@ -1535,10 +2738,10 @@ int main(int argc, char **argv) {
         const char *a0 = argc > 0 && argv[0] ? argv[0] : "cxbuild";
         int slash = 0;
         for (k = 0; a0[k]; k++) if (a0[k] == '/') slash = 1;
-        if (slash && a0[0] != '/' && cwd[0]) {
+        if (slash && a0[0] != '/' && start_cwd[0]) {
             mg_buf b;
             mg_init(&b);
-            sb_addz(&b, cwd);
+            sb_addz(&b, start_cwd);
             sb_addc(&b, '/');
             sb_addz(&b, a0);
             macro_set("MAKE", sb_z(&b), 0, SRC_BUILTIN);
@@ -1556,6 +2759,11 @@ int main(int argc, char **argv) {
         mm_free(v);
     }
 
+    {
+        char lv[24];
+        cx_fmt(lv, sizeof lv, "%d", g_makelevel);
+        macro_set("MAKELEVEL", lv, 0, SRC_BUILTIN);
+    }
     if (!opt_r) parse_buffer(g_builtin_rules, (long)sizeof g_builtin_rules - 1, "(built-in rules)");
     g_first_target = 0;
 

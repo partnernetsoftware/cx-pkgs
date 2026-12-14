@@ -113,16 +113,21 @@ Verification: `cx apps/cxvault/tests/check-cxvault.cx --` and
 
 ### cxbuild app
 
-`apps/cxbuild` is POSIX make (IEEE Std 1003.1-2024) written from the standard's text, with
-no GNU extensions:
-`cxbuild [-einpqrstkS] [-f makefile]... [-j maxjobs] [macro=value...] [target...]`. Invoked
-as `make`, it behaves the same. It implements every macro form (`=`, `::=`, `:::=`, `?=`,
+`apps/cxbuild` is POSIX make (IEEE Std 1003.1-2024) written from the standard's text, plus a
+GNU make compatibility layer written from the GNU make manual:
+`cxbuild [-einpqrstkSw] [-C dir]... [-f makefile]... [-j maxjobs] [macro=value...] [target...]`.
+Invoked as `make`, it behaves the same. It implements every macro form (`=`, `::=`, `:::=`, `?=`,
 `+=`, `!=`), substitution and pattern references, the internal macros, target and inference
 rules with the standard's default rules, the special targets, `include`/`-include`,
 nanosecond timestamps, one `sh -c` per command line with `-`, `@` and `+` prefixes, and
-removes a partly built target on signals. Archive members, SCCS and parallel builds are not
-implemented. See [apps/cxbuild/README.md](apps/cxbuild/README.md).
-Verification: `cx apps/cxbuild/tests/check-cxbuild.cx --` (offline).
+removes a partly built target on signals. Unless the makefile starts with `.POSIX` it also
+accepts `:=`, `override`, `export`/`unexport`, `ifeq`/`ifneq`/`ifdef`/`ifndef`, `%` pattern
+and static pattern rules, the GNU text, file-name, conditional and control functions, `-C`
+and recursive `$(MAKE)`. Where GNU make's defaults differ from POSIX it keeps the POSIX
+behaviour (table in the app README). Archive members, SCCS, parallel builds and
+`define`/`call`/`eval` are not implemented yet. See [apps/cxbuild/README.md](apps/cxbuild/README.md).
+Verification: `cx apps/cxbuild/tests/check-cxbuild.cx --` and
+`cx apps/cxbuild/tests/check-cxbuild-gnu.cx --` (offline).
 
 ## Mirror & Scope Rules
 
