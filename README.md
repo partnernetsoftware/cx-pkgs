@@ -111,6 +111,19 @@ extended payloads. See [apps/cxvault/README.md](apps/cxvault/README.md).
 Verification: `cx apps/cxvault/tests/check-cxvault.cx --` and
 `cx apps/cxvault/tests/check-cxvault-pass.cx --` (offline).
 
+### cxbuild app
+
+`apps/cxbuild` is POSIX make (IEEE Std 1003.1-2024) written from the standard's text, with
+no GNU extensions:
+`cxbuild [-einpqrstkS] [-f makefile]... [-j maxjobs] [macro=value...] [target...]`. Invoked
+as `make`, it behaves the same. It implements every macro form (`=`, `::=`, `:::=`, `?=`,
+`+=`, `!=`), substitution and pattern references, the internal macros, target and inference
+rules with the standard's default rules, the special targets, `include`/`-include`,
+nanosecond timestamps, one `sh -c` per command line with `-`, `@` and `+` prefixes, and
+removes a partly built target on signals. Archive members, SCCS and parallel builds are not
+implemented. See [apps/cxbuild/README.md](apps/cxbuild/README.md).
+Verification: `cx apps/cxbuild/tests/check-cxbuild.cx --` (offline).
+
 ## Mirror & Scope Rules
 
 - **`std/`** is a byte-identical upstream mirror of `unisacc/cx/` (`sys`, `mem`, `text`, `core`, `stream`).
