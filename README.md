@@ -41,7 +41,7 @@ scope and offline checks. `apps/` is reserved for original applications.
 | `ports/fd` | File finder on `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` (`-g -i -t -e -d`) | `cx ports/fd/tests/check-fd.cx --` |
 | `ports/jq-lite` | Small JSON query CLI on `pkgs/json` (`.`, `.a.b[0]`, `.[]`, `keys`, `length`, `-r -c`) | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
 | `ports/curl` | Direct HTTP/1.1 GET with optional redirects using `http.httpc` | `cx ports/curl/tests/check-curl.cx --` |
-| `pkgs/regex` | Linear-time Pike VM regex engine (`O(M*N)`, captures, `RX_ICASE`, `RX_MULTILINE`) | `cx pkgs/regex/check-regex.cx --` |
+| `pkgs/regex` | Linear-time Pike VM regex engine (`O(M*N)`, captures, `RX_ICASE`, `RX_MULTILINE`; POSIX ERE with leftmost-longest spans for awk) | `cx pkgs/regex/check-regex.cx --`, `cx pkgs/regex/check-regex-ere.cx --` |
 | `pkgs/ignore` | Reusable `.gitignore` loader and matcher (root/nested, `!` negation, `dir/`) | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | Bounded `stat` wrapper (`size`/`mtime`/`mode`/`kind`) and `max_depth`-pruning walker | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | Bounded JSON parser and emitter (depth/node caps, byte-offset errors, big numbers, `\uXXXX`) | `cx pkgs/json/check-json.cx --` |
@@ -129,6 +129,18 @@ differ from POSIX it keeps the POSIX behaviour (table in the app README). Archiv
 SCCS are not implemented. See [apps/cxbuild/README.md](apps/cxbuild/README.md).
 Verification: `cx apps/cxbuild/tests/check-cxbuild.cx --` and
 `cx apps/cxbuild/tests/check-cxbuild-gnu.cx --` (offline).
+
+### cxawk app
+
+`apps/cxawk` is POSIX awk (IEEE Std 1003.1-2024) written from the standard's text:
+`cxawk [-F sepstring] [-v assignment]... program [argument...]` or with `-f progfile`.
+It implements the whole grammar (including the ERE/division ambiguity and every getline form),
+fields and records with the standard's `FS` rules and `RS=""` paragraph mode, numeric strings,
+`CONVFMT`/`OFMT`, every built-in function, `printf` with all conversions, flags and `*`,
+output to files and pipes, `getline` from files and commands, user functions, and errors with
+source lines. EREs come from `pkgs/regex` (`rx_compile_ere`, leftmost-longest spans). Bytes are
+characters (POSIX locale). See [apps/cxawk/README.md](apps/cxawk/README.md).
+Verification: `cx apps/cxawk/tests/check-cxawk.cx --` (offline).
 
 ## Mirror & Scope Rules
 

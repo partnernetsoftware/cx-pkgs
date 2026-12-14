@@ -103,6 +103,28 @@ Pike 在参数和工作区检查通过后，从指令数、捕获槽数、剩余
 
 `rx_bre_test_word_metered` 沿 `rx_bre_test_metered` 的签名与额度合同，仅接受 GNU BRE 程序。它验证同样的原记录外邻和绝对 `start`，但首个边缘合格的匹配即可返回 `1`，无需证明最长，也不返回区间。普通 Pike 不保存捕获；现有可执行的反向引用程序复用其有界捕获，保留编号和锚，只新增整词判定。穷尽才返回 `0`；空间、状态、工作及其它错误仍为负值，已执行工作不退。旧布尔、整记录与区间不使用这个提前停机策略，不扩大折叠反向引用、反向引用区间或 locale。
 
+## POSIX ERE (awk)
+
+- `long rx_compile_ere(const char *pat, long patlen, int flags, void *prog, long progcap, char *err, long errcap)`
+  compiles the `rx_compile` syntax with POSIX additions. Bracket expressions take `[:class:]`
+  names (the twelve C-locale classes), `[.c.]` and `[=c=]` entries, and `.` matches every
+  byte including LF. `flags` is 0 or `RX_ICASE`; anything else is `RX_E_BADARG`. The result is
+  an ordinary Pike program: `rx_search`, `rx_match` and `rx_work_size` work on it unchanged.
+- `int rx_ere_find_longest(const void *prog, const char *bytes, long len, long start, void *work, long workcap, RxSpan *out)`
+  returns the leftmost-longest whole span at or after `start`, with the record edges at 0 and
+  `len`: 1 with `*out` set, 0 for no match, or a negative code. It needs a `rx_compile_ere`
+  program (other programs give `RX_E_UNSUP`) and a work buffer of `rx_work_size(prog)`
+  bytes. There is no work budget.
+- The plain `rx_compile` dialect is unchanged: `.` stops at LF and `[[:alpha:]]` is an
+  ordinary bracket expression.
+- Builds with cx 0.5.123 and 0.5.127: the Pike thread macros take at most 8 parameters (the
+  0.5.123 preprocessor refuses more and `__VA_ARGS__`), and the backreference work table is
+  located from the work buffer's byte address (0.5.127 rejects
+  `(T *)(run.queue + state_cap)` on a member pointer).
+
+`cx pkgs/regex/check-regex-ere.cx --` runs the offline ERE checks (leftmost-longest spans,
+classes, `.` and LF, argument errors, the unchanged Pike dialect).
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.
