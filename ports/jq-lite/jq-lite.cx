@@ -1,16 +1,19 @@
-/* ports/jq-lite/jq-lite.cx -- small JSON query CLI built on pkgs/json, argx, fsx, and std/.
+/* ports/jq-lite/jq-lite.cx -- clean-room JSON query CLI built on pkgs/json, argx, fsx, and std/.
  *
  * Usage:
  *   cx ports/jq-lite/jq-lite.cx -- [-r] [-c] FILTER [FILE]
  *
- * Supported filters (v1):
- *   '.'          identity
- *   '.a.b[0]'    object field and array index path traversal
- *   '.[]'        iterate array elements or object values (also '.a.b[]')
- *   'keys'       sorted-order/document-order keys array of an object
- *   'length'     length of array, object, or string (or 0 for null)
+ * Supported filters (v2):
+ *   '.'                  identity
+ *   '.a.b[0]', '.[-1]'   object field and array index path traversal (incl. .["key"])
+ *   '.[]', '.a.b[].c'    iterate array elements or object values, composable in paths
+ *   'f1 | f2'            pipeline composition across value streams
+ *   'select(expr)'       filter values by truthiness, ==/!=/</<=/>/>=, and/or/not
+ *   'map(filter)'        apply filter to each element and collect into a JSON array
+ *   'keys'               sorted keys of an object (or 0..n-1 for an array)
+ *   'length'             length of array, object, or string (0 for null)
  *
- * Exit codes: 0 success, 1 missing/empty result, 2 usage/parse/I/O error.
+ * Exit codes: 0 success, 1 missing/empty result, 2 usage/parse/type/I/O error.
  */
 #pragma cx use argx.args
 #pragma cx use json.json
@@ -23,10 +26,780 @@
 static const ax_opt g_opts[] = {
     { "--raw-output", "-r", AX_FLAG, 0, 0, "output raw strings without quotes", 0, -1, 0 },
     { "--compact-output", "-c", AX_FLAG, 0, 0, "compact single-line JSON output", 0, -1, 0 },
-    { "FILTER", 0, AX_STR, AX_REQ, "FILTER", "query filter ('.', '.a.b[0]', '.[]', 'keys', 'length')", 0, -1, 0 },
+    { "FILTER", 0, AX_STR, AX_REQ, "FILTER", "query filter ('.a.b', '.[i]', '.[]', '|', 'select', 'map', 'keys', 'length')", 0, -1, 0 },
     { "FILE", 0, AX_STR, 0, "FILE", "optional JSON input file (default: stdin)", 0, -1, 0 },
     { 0, 0, 0, 0, 0, 0, 0, -1, 0 }
 };
+
+typedef struct {
+    int *ids;
+    int count;
+    int cap;
+} JqStream;
+
+typedef struct {
+    JsDoc *doc;
+    char err[256];
+    int has_err;
+    int had_miss;
+} JqCtx;
+
+static void jq_err(JqCtx *ctx, const char *msg) {
+    if (ctx->has_err) return;
+    ctx->has_err = 1;
+    long n = tx_len(msg, 250);
+    mm_copy(ctx->err, 255, msg, n);
+    ctx->err[n] = 0;
+}
+
+static int st_init(JqStream *s, int cap) {
+    if (cap < 16) cap = 16;
+    s->ids = (int *)mm_alloc((size_t)cap * sizeof(int));
+    if (!s->ids) { s->count = 0; s->cap = 0; return -1; }
+    s->count = 0;
+    s->cap = cap;
+    return 0;
+}
+
+static void st_free(JqStream *s) {
+    if (s->ids) mm_free(s->ids);
+    s->ids = 0; s->count = 0; s->cap = 0;
+}
+
+static int st_push(JqStream *s, int id) {
+    if (s->count >= s->cap) {
+        int ncap = s->cap * 2;
+        int *nb = (int *)mm_alloc((size_t)ncap * sizeof(int));
+        if (!nb) return -1;
+        mm_copy(nb, (long)ncap * (long)sizeof(int), s->ids, (long)s->count * (long)sizeof(int));
+        mm_free(s->ids);
+        s->ids = nb;
+        s->cap = ncap;
+    }
+    s->ids[s->count++] = id;
+    return 0;
+}
+
+static char *jq_strdup(const char *s, long len) {
+    char *p = (char *)mm_alloc((size_t)(len + 1));
+    if (!p) return 0;
+    if (len > 0) mm_copy(p, len + 1, s, len);
+    p[len] = 0;
+    return p;
+}
+
+static int jq_alloc_node(JqCtx *ctx, int type) {
+    if (ctx->doc->count >= ctx->doc->cap) {
+        jq_err(ctx, "node capacity exceeded");
+        return -1;
+    }
+    int id = ctx->doc->count++;
+    JsNode *n = &ctx->doc->nodes[id];
+    mm_fill(n, (long)sizeof(JsNode), 0, (long)sizeof(JsNode));
+    n->type = type;
+    n->first_child = -1;
+    n->last_child = -1;
+    n->next_sib = -1;
+    return id;
+}
+
+static int jq_new_null(JqCtx *ctx) {
+    return jq_alloc_node(ctx, JS_NULL);
+}
+
+static int jq_new_bool(JqCtx *ctx, int v) {
+    int id = jq_alloc_node(ctx, JS_BOOL);
+    if (id >= 0) ctx->doc->nodes[id].bval = v ? 1 : 0;
+    return id;
+}
+
+static int jq_new_num_i64(JqCtx *ctx, long v) {
+    int id = jq_alloc_node(ctx, JS_NUM);
+    if (id < 0) return -1;
+    char buf[64];
+    int n = snprintf(buf, sizeof buf, "%ld", v);
+    if (n < 0) n = 0;
+    ctx->doc->nodes[id].str = jq_strdup(buf, n);
+    ctx->doc->nodes[id].slen = n;
+    return id;
+}
+
+static int jq_new_num_str(JqCtx *ctx, const char *s, long len) {
+    int id = jq_alloc_node(ctx, JS_NUM);
+    if (id < 0) return -1;
+    ctx->doc->nodes[id].str = jq_strdup(s, len);
+    ctx->doc->nodes[id].slen = len;
+    return id;
+}
+
+static int jq_new_str(JqCtx *ctx, const char *s, long len) {
+    int id = jq_alloc_node(ctx, JS_STR);
+    if (id < 0) return -1;
+    ctx->doc->nodes[id].str = jq_strdup(s, len);
+    ctx->doc->nodes[id].slen = len;
+    return id;
+}
+
+static void jq_arr_append(JqCtx *ctx, int arr_id, int child_id) {
+    JsNode *an = &ctx->doc->nodes[arr_id];
+    ctx->doc->nodes[child_id].next_sib = -1;
+    if (an->first_child < 0) an->first_child = child_id;
+    else ctx->doc->nodes[an->last_child].next_sib = child_id;
+    an->last_child = child_id;
+    an->count++;
+}
+
+/* Deep-clone a node (without copying its parent's key/next_sib) so it can be inserted into a new array. */
+static int jq_clone(JqCtx *ctx, int src_id) {
+    if (src_id < 0 || src_id >= ctx->doc->count) return jq_new_null(ctx);
+    int stype = ctx->doc->nodes[src_id].type;
+    int sbval = ctx->doc->nodes[src_id].bval;
+    char *sstr = ctx->doc->nodes[src_id].str;
+    long sslen = ctx->doc->nodes[src_id].slen;
+    int ch = ctx->doc->nodes[src_id].first_child;
+    int dst = jq_alloc_node(ctx, stype);
+    if (dst < 0) return -1;
+    ctx->doc->nodes[dst].bval = sbval;
+    if (sstr) {
+        ctx->doc->nodes[dst].str = jq_strdup(sstr, sslen);
+        ctx->doc->nodes[dst].slen = sslen;
+    }
+    if (stype == JS_ARRAY || stype == JS_OBJECT) {
+        while (ch >= 0) {
+            char *ckey = ctx->doc->nodes[ch].key;
+            long cklen = ctx->doc->nodes[ch].klen;
+            int next_ch = ctx->doc->nodes[ch].next_sib;
+            int c2 = jq_clone(ctx, ch);
+            if (c2 < 0) return -1;
+            if (stype == JS_OBJECT && ckey) {
+                ctx->doc->nodes[c2].key = jq_strdup(ckey, cklen);
+                ctx->doc->nodes[c2].klen = cklen;
+            }
+            jq_arr_append(ctx, dst, c2);
+            ch = next_ch;
+        }
+    }
+    return dst;
+}
+
+static int jq_truthy(const JsDoc *doc, int id) {
+    if (id < 0 || id >= doc->count) return 0;
+    const JsNode *n = &doc->nodes[id];
+    if (n->type == JS_NULL) return 0;
+    if (n->type == JS_BOOL) return n->bval != 0;
+    return 1;
+}
+
+static int jq_parse_double(const char *s, double *out) {
+    if (!s || !s[0]) return 0;
+    char *end = 0;
+    double v = strtod(s, &end);
+    if (!end || end == s) return 0;
+    *out = v;
+    return 1;
+}
+
+static int jq_cmp_nodes(const JsDoc *doc, int a, int b, int *comparable) {
+    *comparable = 1;
+    const JsNode *na = &doc->nodes[a];
+    const JsNode *nb = &doc->nodes[b];
+    if (na->type != nb->type) {
+        *comparable = 0;
+        return (na->type < nb->type) ? -1 : 1;
+    }
+    if (na->type == JS_NULL) return 0;
+    if (na->type == JS_BOOL) return (na->bval == nb->bval) ? 0 : (na->bval < nb->bval ? -1 : 1);
+    if (na->type == JS_NUM) {
+        double da = 0.0, db = 0.0;
+        jq_parse_double(na->str, &da);
+        jq_parse_double(nb->str, &db);
+        if (da < db) return -1;
+        if (da > db) return 1;
+        return 0;
+    }
+    if (na->type == JS_STR) {
+        long minl = na->slen < nb->slen ? na->slen : nb->slen;
+        for (long i = 0; i < minl; i++) {
+            unsigned char ca = (unsigned char)na->str[i];
+            unsigned char cb = (unsigned char)nb->str[i];
+            if (ca != cb) return ca < cb ? -1 : 1;
+        }
+        if (na->slen < nb->slen) return -1;
+        if (na->slen > nb->slen) return 1;
+        return 0;
+    }
+    if (na->type == JS_ARRAY) {
+        int ca = na->first_child, cb = nb->first_child;
+        while (ca >= 0 && cb >= 0) {
+            int subc = 1;
+            int d = jq_cmp_nodes(doc, ca, cb, &subc);
+            if (d != 0) return d;
+            ca = doc->nodes[ca].next_sib;
+            cb = doc->nodes[cb].next_sib;
+        }
+        if (ca < 0 && cb < 0) return 0;
+        return ca < 0 ? -1 : 1;
+    }
+    if (na->type == JS_OBJECT) {
+        if (na->count != nb->count) return na->count < nb->count ? -1 : 1;
+        int ca = na->first_child;
+        while (ca >= 0) {
+            int cb = js_obj_get(doc, b, doc->nodes[ca].key);
+            if (cb < 0) return -1;
+            int subc = 1;
+            int d = jq_cmp_nodes(doc, ca, cb, &subc);
+            if (d != 0) return d;
+            ca = doc->nodes[ca].next_sib;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static void trim_span(const char *s, long *a, long *b) {
+    while (*a < *b && (s[*a] == ' ' || s[*a] == '\t' || s[*a] == '\n' || s[*a] == '\r')) (*a)++;
+    while (*b > *a && (s[*b - 1] == ' ' || s[*b - 1] == '\t' || s[*b - 1] == '\n' || s[*b - 1] == '\r')) (*b)--;
+}
+
+static int span_eq(const char *s, long a, long b, const char *lit) {
+    long n = tx_len(lit, 256);
+    if (b - a != n) return 0;
+    for (long i = 0; i < n; i++) if (s[a + i] != lit[i]) return 0;
+    return 1;
+}
+
+static int span_starts(const char *s, long a, long b, const char *pfx) {
+    long n = tx_len(pfx, 256);
+    if (b - a < n) return 0;
+    for (long i = 0; i < n; i++) if (s[a + i] != pfx[i]) return 0;
+    return 1;
+}
+
+static int is_word_ch(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+/* Find top-level binary operator outside () [] "". Returns index or -1. */
+static long find_top_op(const char *s, long a, long b, const char *op, int word_op) {
+    long oplen = tx_len(op, 16);
+    int dp = 0, db = 0, in_str = 0;
+    for (long i = a; i + oplen <= b; i++) {
+        char c = s[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < b) { i++; continue; }
+            if (c == '"') in_str = 0;
+            continue;
+        }
+        if (c == '"') { in_str = 1; continue; }
+        if (c == '(') { dp++; continue; }
+        if (c == ')') { dp--; continue; }
+        if (c == '[') { db++; continue; }
+        if (c == ']') { db--; continue; }
+        if (dp != 0 || db != 0) continue;
+        int match = 1;
+        for (long k = 0; k < oplen; k++) if (s[i + k] != op[k]) { match = 0; break; }
+        if (!match) continue;
+        if (word_op) {
+            if (i > a && is_word_ch((unsigned char)s[i - 1])) continue;
+            if (i + oplen < b && is_word_ch((unsigned char)s[i + oplen])) continue;
+        } else if (oplen == 1 && (op[0] == '<' || op[0] == '>')) {
+            if (i + 1 < b && s[i + 1] == '=') continue;
+        }
+        return i;
+    }
+    return -1;
+}
+
+static int eval_filter(JqCtx *ctx, const char *s, long a, long b, int in_id, JqStream *out);
+static int validate_filter(JqCtx *ctx, const char *s, long a, long b);
+
+static int validate_path(JqCtx *ctx, const char *s, long a, long b) {
+    long p = a + 1;
+    while (p < b && !ctx->has_err) {
+        if (s[p] == '.') {
+            p++;
+            if (p >= b) { jq_err(ctx, "trailing '.' in path"); return -1; }
+            continue;
+        }
+        if (s[p] == '[') {
+            p++;
+            if (p < b && s[p] == ']') { p++; continue; }
+            if (p < b && s[p] == '"') {
+                p++;
+                while (p < b && s[p] != '"') {
+                    if (s[p] == '\\' && p + 1 < b) p++;
+                    p++;
+                }
+                if (p >= b || s[p] != '"') { jq_err(ctx, "unterminated string key in [...]"); return -1; }
+                p++;
+                if (p >= b || s[p] != ']') { jq_err(ctx, "expected ']' after string key"); return -1; }
+                p++;
+                continue;
+            }
+            if (p < b && s[p] == '-') p++;
+            int has_d = 0;
+            while (p < b && s[p] >= '0' && s[p] <= '9') { p++; has_d = 1; }
+            if (!has_d || p >= b || s[p] != ']') { jq_err(ctx, "bad index in filter"); return -1; }
+            p++;
+        } else if (is_word_ch((unsigned char)s[p])) {
+            while (p < b && is_word_ch((unsigned char)s[p])) p++;
+        } else {
+            jq_err(ctx, "invalid character in path");
+            return -1;
+        }
+    }
+    return ctx->has_err ? -1 : 0;
+}
+
+static int validate_stage(JqCtx *ctx, const char *s, long a, long b) {
+    trim_span(s, &a, &b);
+    if (a >= b) { jq_err(ctx, "empty filter stage"); return -1; }
+    while (b - a >= 2 && s[a] == '(' && s[b - 1] == ')') {
+        int dp = 0, in_str = 0, wraps = 1;
+        for (long i = a; i < b; i++) {
+            char c = s[i];
+            if (in_str) { if (c == '\\' && i + 1 < b) i++; else if (c == '"') in_str = 0; continue; }
+            if (c == '"') { in_str = 1; continue; }
+            if (c == '(') dp++;
+            else if (c == ')') { dp--; if (dp == 0 && i < b - 1) { wraps = 0; break; } }
+        }
+        if (!wraps) break;
+        a++; b--;
+        trim_span(s, &a, &b);
+    }
+    long op_pos = find_top_op(s, a, b, "or", 1);
+    if (op_pos >= 0) return (validate_filter(ctx, s, a, op_pos) == 0 && validate_filter(ctx, s, op_pos + 2, b) == 0) ? 0 : -1;
+    op_pos = find_top_op(s, a, b, "and", 1);
+    if (op_pos >= 0) return (validate_filter(ctx, s, a, op_pos) == 0 && validate_filter(ctx, s, op_pos + 3, b) == 0) ? 0 : -1;
+    static const char *const k_vops[6] = { "==", "!=", "<=", ">=", "<", ">" };
+    for (int oi = 0; oi < 6; oi++) {
+        op_pos = find_top_op(s, a, b, k_vops[oi], 0);
+        if (op_pos >= 0) {
+            long olen = tx_len(k_vops[oi], 4);
+            return (validate_filter(ctx, s, a, op_pos) == 0 && validate_filter(ctx, s, op_pos + olen, b) == 0) ? 0 : -1;
+        }
+    }
+    if (span_eq(s, a, b, ".") || span_eq(s, a, b, "not") || span_eq(s, a, b, "null") ||
+        span_eq(s, a, b, "true") || span_eq(s, a, b, "false") ||
+        span_eq(s, a, b, "keys") || span_eq(s, a, b, "length")) return 0;
+    if (b - a >= 2 && s[a] == '"' && s[b - 1] == '"') return 0;
+    if ((s[a] >= '0' && s[a] <= '9') || (s[a] == '-' && a + 1 < b && s[a + 1] >= '0' && s[a + 1] <= '9')) {
+        int ok = 1;
+        for (long i = a + (s[a] == '-' ? 1 : 0); i < b; i++) {
+            if (!((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) { ok = 0; break; }
+        }
+        if (ok) return 0;
+    }
+    if (span_starts(s, a, b, "select(") && s[b - 1] == ')') return validate_filter(ctx, s, a + 7, b - 1);
+    if (span_starts(s, a, b, "map(") && s[b - 1] == ')') return validate_filter(ctx, s, a + 4, b - 1);
+    if (s[a] == '.') return validate_path(ctx, s, a, b);
+    char msg[256];
+    long n = b - a;
+    if (n > 80) n = 80;
+    snprintf(msg, sizeof msg, "unsupported filter '%.*s'", (int)n, s + a);
+    jq_err(ctx, msg);
+    return -1;
+}
+
+static int validate_filter(JqCtx *ctx, const char *s, long a, long b) {
+    trim_span(s, &a, &b);
+    if (a >= b) { jq_err(ctx, "empty filter"); return -1; }
+    int dp = 0, db = 0, in_str = 0;
+    for (long i = a; i < b; i++) {
+        char c = s[i];
+        if (in_str) { if (c == '\\' && i + 1 < b) i++; else if (c == '"') in_str = 0; continue; }
+        if (c == '"') { in_str = 1; continue; }
+        if (c == '(') dp++;
+        else if (c == ')') { dp--; if (dp < 0) { jq_err(ctx, "unmatched ')' in filter"); return -1; } }
+        else if (c == '[') db++;
+        else if (c == ']') { db--; if (db < 0) { jq_err(ctx, "unmatched ']' in filter"); return -1; } }
+    }
+    if (in_str) { jq_err(ctx, "unterminated string in filter"); return -1; }
+    if (dp != 0) { jq_err(ctx, "unclosed '(' in filter"); return -1; }
+    if (db != 0) { jq_err(ctx, "unclosed '[' in filter"); return -1; }
+    long pipe_pos = find_top_op(s, a, b, "|", 0);
+    if (pipe_pos < 0) return validate_stage(ctx, s, a, b);
+    if (validate_stage(ctx, s, a, pipe_pos) != 0) return -1;
+    return validate_filter(ctx, s, pipe_pos + 1, b);
+}
+static int eval_path(JqCtx *ctx, const char *s, long a, long b, int in_id, JqStream *out) {
+    JqStream cur, next;
+    if (st_init(&cur, 16) < 0) return -1;
+    st_push(&cur, in_id);
+    long p = a + 1; /* skip leading '.' */
+    while (p < b && !ctx->has_err) {
+        if (s[p] == '.') {
+            p++;
+            if (p >= b) { jq_err(ctx, "trailing '.' in path"); break; }
+            continue;
+        }
+        if (s[p] == '[') {
+            p++;
+            if (p < b && s[p] == ']') {
+                p++;
+                if (st_init(&next, 16) < 0) { st_free(&cur); return -1; }
+                for (int i = 0; i < cur.count; i++) {
+                    int id = cur.ids[i];
+                    if (id < 0 || id >= ctx->doc->count) { jq_err(ctx, "cannot iterate null"); break; }
+                    const JsNode *cn = &ctx->doc->nodes[id];
+                    if (cn->type != JS_ARRAY && cn->type != JS_OBJECT) {
+                        jq_err(ctx, "cannot iterate non-container");
+                        break;
+                    }
+                    int ch = cn->first_child;
+                    while (ch >= 0) {
+                        st_push(&next, ch);
+                        ch = ctx->doc->nodes[ch].next_sib;
+                    }
+                }
+                st_free(&cur);
+                cur = next;
+                continue;
+            }
+            if (p < b && s[p] == '"') {
+                p++;
+                char key[256];
+                int kl = 0;
+                while (p < b && s[p] != '"') {
+                    if (s[p] == '\\' && p + 1 < b) p++;
+                    if (kl < 255) key[kl++] = s[p];
+                    p++;
+                }
+                if (p >= b || s[p] != '"') { jq_err(ctx, "unterminated string key in [...]"); break; }
+                p++;
+                if (p >= b || s[p] != ']') { jq_err(ctx, "expected ']' after string key"); break; }
+                p++;
+                key[kl] = 0;
+                if (st_init(&next, 16) < 0) { st_free(&cur); return -1; }
+                for (int i = 0; i < cur.count; i++) {
+                    int id = cur.ids[i];
+                    if (id >= 0 && id < ctx->doc->count &&
+                        ctx->doc->nodes[id].type != JS_OBJECT && ctx->doc->nodes[id].type != JS_NULL) {
+                        jq_err(ctx, "cannot index non-object with string");
+                        break;
+                    }
+                    int found = (id >= 0 && ctx->doc->nodes[id].type == JS_OBJECT) ? js_obj_get(ctx->doc, id, key) : -1;
+                    if (found < 0) {
+                        ctx->had_miss = 1;
+                        found = jq_new_null(ctx);
+                    }
+                    if (found >= 0) st_push(&next, found);
+                }
+                cur = next;
+                continue;
+            }
+            int neg = 0;
+            if (p < b && s[p] == '-') { neg = 1; p++; }
+            int idx = 0, has_d = 0;
+            while (p < b && s[p] >= '0' && s[p] <= '9') {
+                idx = idx * 10 + (s[p++] - '0');
+                has_d = 1;
+            }
+            if (!has_d || p >= b || s[p] != ']') {
+                jq_err(ctx, "bad index in filter");
+                break;
+            }
+            p++;
+            if (neg) idx = -idx;
+            if (st_init(&next, 16) < 0) { st_free(&cur); return -1; }
+            for (int i = 0; i < cur.count; i++) {
+                int id = cur.ids[i];
+                int found = -1;
+                if (id >= 0 && id < ctx->doc->count) {
+                    int ty = ctx->doc->nodes[id].type;
+                    if (ty != JS_ARRAY && ty != JS_NULL) {
+                        jq_err(ctx, "cannot index non-array with number");
+                        break;
+                    }
+                    if (ty == JS_ARRAY) {
+                        int real_idx = idx < 0 ? (ctx->doc->nodes[id].count + idx) : idx;
+                        if (real_idx >= 0) found = js_arr_get(ctx->doc, id, real_idx);
+                    }
+                }
+                if (found < 0) {
+                    ctx->had_miss = 1;
+                    found = jq_new_null(ctx);
+                }
+                if (found >= 0) st_push(&next, found);
+            }
+            st_free(&cur);
+            cur = next;
+        } else {
+            char key[256];
+            int kl = 0;
+            while (p < b && s[p] != '.' && s[p] != '[' && s[p] != ' ' && s[p] != '\t') {
+                if (kl < 255) key[kl++] = s[p];
+                p++;
+            }
+            if (kl == 0) { jq_err(ctx, "empty field name in path"); break; }
+            key[kl] = 0;
+            if (st_init(&next, 16) < 0) { st_free(&cur); return -1; }
+            for (int i = 0; i < cur.count; i++) {
+                int id = cur.ids[i];
+                if (id >= 0 && id < ctx->doc->count &&
+                    ctx->doc->nodes[id].type != JS_OBJECT && ctx->doc->nodes[id].type != JS_NULL) {
+                    jq_err(ctx, "cannot index non-object with string");
+                    break;
+                }
+                int found = (id >= 0 && ctx->doc->nodes[id].type == JS_OBJECT) ? js_obj_get(ctx->doc, id, key) : -1;
+                if (found < 0) {
+                    ctx->had_miss = 1;
+                    found = jq_new_null(ctx);
+                }
+                if (found >= 0) st_push(&next, found);
+            }
+            cur = next;
+        }
+    }
+    if (!ctx->has_err) {
+        for (int i = 0; i < cur.count; i++) st_push(out, cur.ids[i]);
+    }
+    st_free(&cur);
+    return ctx->has_err ? -1 : 0;
+}
+
+static int eval_stage(JqCtx *ctx, const char *s, long a, long b, int in_id, JqStream *out) {
+    trim_span(s, &a, &b);
+    if (a >= b) { jq_err(ctx, "empty filter stage"); return -1; }
+
+    /* Strip outer balanced parentheses. */
+    while (b - a >= 2 && s[a] == '(' && s[b - 1] == ')') {
+        int dp = 0, in_str = 0, wraps = 1;
+        for (long i = a; i < b; i++) {
+            char c = s[i];
+            if (in_str) { if (c == '\\' && i + 1 < b) i++; else if (c == '"') in_str = 0; continue; }
+            if (c == '"') { in_str = 1; continue; }
+            if (c == '(') dp++;
+            else if (c == ')') { dp--; if (dp == 0 && i < b - 1) { wraps = 0; break; } }
+        }
+        if (!wraps) break;
+        a++; b--;
+        trim_span(s, &a, &b);
+    }
+
+    /* Boolean 'or' / 'and' */
+    long op_pos = find_top_op(s, a, b, "or", 1);
+    if (op_pos >= 0) {
+        JqStream ls, rs;
+        st_init(&ls, 4); st_init(&rs, 4);
+        eval_filter(ctx, s, a, op_pos, in_id, &ls);
+        int tv = (ls.count > 0 && jq_truthy(ctx->doc, ls.ids[0])) ? 1 : 0;
+        if (!ctx->has_err && !tv) {
+            eval_filter(ctx, s, op_pos + 2, b, in_id, &rs);
+            tv = (rs.count > 0 && jq_truthy(ctx->doc, rs.ids[0])) ? 1 : 0;
+        }
+        st_free(&ls); st_free(&rs);
+        if (!ctx->has_err) st_push(out, jq_new_bool(ctx, tv));
+        return ctx->has_err ? -1 : 0;
+    }
+    op_pos = find_top_op(s, a, b, "and", 1);
+    if (op_pos >= 0) {
+        JqStream ls, rs;
+        st_init(&ls, 4); st_init(&rs, 4);
+        eval_filter(ctx, s, a, op_pos, in_id, &ls);
+        int tv = (ls.count > 0 && jq_truthy(ctx->doc, ls.ids[0])) ? 1 : 0;
+        if (!ctx->has_err && tv) {
+            eval_filter(ctx, s, op_pos + 3, b, in_id, &rs);
+            tv = (rs.count > 0 && jq_truthy(ctx->doc, rs.ids[0])) ? 1 : 0;
+        }
+        st_free(&ls); st_free(&rs);
+        if (!ctx->has_err) st_push(out, jq_new_bool(ctx, tv));
+        return ctx->has_err ? -1 : 0;
+    }
+
+    /* Comparison operators */
+    static const char *const k_cmp_ops[6] = { "==", "!=", "<=", ">=", "<", ">" };
+    for (int oi = 0; oi < 6; oi++) {
+        op_pos = find_top_op(s, a, b, k_cmp_ops[oi], 0);
+        if (op_pos >= 0) {
+            long olen = tx_len(k_cmp_ops[oi], 4);
+            JqStream ls, rs;
+            st_init(&ls, 4); st_init(&rs, 4);
+            eval_filter(ctx, s, a, op_pos, in_id, &ls);
+            if (!ctx->has_err) eval_filter(ctx, s, op_pos + olen, b, in_id, &rs);
+            if (!ctx->has_err && ls.count > 0 && rs.count > 0) {
+                int comp = 1;
+                int d = jq_cmp_nodes(ctx->doc, ls.ids[0], rs.ids[0], &comp);
+                int res = 0;
+                if (oi == 0) res = (comp && d == 0);
+                else if (oi == 1) res = (!comp || d != 0);
+                else if (oi == 2) res = (d <= 0);
+                else if (oi == 3) res = (d >= 0);
+                else if (oi == 4) res = (d < 0);
+                else res = (d > 0);
+                st_push(out, jq_new_bool(ctx, res));
+            }
+            st_free(&ls); st_free(&rs);
+            return ctx->has_err ? -1 : 0;
+        }
+    }
+
+    /* Builtins & literals */
+    if (span_eq(s, a, b, ".")) {
+        st_push(out, in_id);
+        return 0;
+    }
+    if (span_eq(s, a, b, "not")) {
+        st_push(out, jq_new_bool(ctx, !jq_truthy(ctx->doc, in_id)));
+        return 0;
+    }
+    if (span_eq(s, a, b, "null")) { st_push(out, jq_new_null(ctx)); return 0; }
+    if (span_eq(s, a, b, "true")) { st_push(out, jq_new_bool(ctx, 1)); return 0; }
+    if (span_eq(s, a, b, "false")) { st_push(out, jq_new_bool(ctx, 0)); return 0; }
+
+    /* String literal */
+    if (b - a >= 2 && s[a] == '"' && s[b - 1] == '"') {
+        char buf[1024];
+        long bl = 0;
+        for (long i = a + 1; i < b - 1 && bl < 1023; i++) {
+            if (s[i] == '\\' && i + 1 < b - 1) {
+                i++;
+                if (s[i] == 'n') buf[bl++] = '\n';
+                else if (s[i] == 't') buf[bl++] = '\t';
+                else if (s[i] == 'r') buf[bl++] = '\r';
+                else buf[bl++] = s[i];
+            } else buf[bl++] = s[i];
+        }
+        st_push(out, jq_new_str(ctx, buf, bl));
+        return 0;
+    }
+
+    /* Number literal */
+    if ((s[a] >= '0' && s[a] <= '9') || (s[a] == '-' && a + 1 < b && s[a + 1] >= '0' && s[a + 1] <= '9')) {
+        int ok = 1;
+        for (long i = a + (s[a] == '-' ? 1 : 0); i < b; i++) {
+            if (!((s[i] >= '0' && s[i] <= '9') || s[i] == '.')) { ok = 0; break; }
+        }
+        if (ok) {
+            st_push(out, jq_new_num_str(ctx, s + a, b - a));
+            return 0;
+        }
+    }
+
+    if (span_eq(s, a, b, "keys")) {
+        const JsNode *r = &ctx->doc->nodes[in_id];
+        if (r->type == JS_OBJECT) {
+            int n = r->count;
+            int *kids = n > 0 ? (int *)mm_alloc((size_t)n * sizeof(int)) : 0;
+            int k = 0, cur = r->first_child;
+            while (cur >= 0 && k < n) { kids[k++] = cur; cur = ctx->doc->nodes[cur].next_sib; }
+            for (int i = 1; i < k; i++) {
+                int key_id = kids[i];
+                int j = i - 1;
+                while (j >= 0 && strcmp(ctx->doc->nodes[kids[j]].key, ctx->doc->nodes[key_id].key) > 0) {
+                    kids[j + 1] = kids[j];
+                    j--;
+                }
+                kids[j + 1] = key_id;
+            }
+            int arr = jq_alloc_node(ctx, JS_ARRAY);
+            if (arr >= 0) {
+                for (int i = 0; i < k; i++) {
+                    char *kptr = ctx->doc->nodes[kids[i]].key;
+                    long klen = ctx->doc->nodes[kids[i]].klen;
+                    int ks = jq_new_str(ctx, kptr, klen);
+                    if (ks >= 0) jq_arr_append(ctx, arr, ks);
+                }
+                st_push(out, arr);
+            }
+            if (kids) mm_free(kids);
+            return ctx->has_err ? -1 : 0;
+        } else if (r->type == JS_ARRAY) {
+            int arr = jq_alloc_node(ctx, JS_ARRAY);
+            if (arr >= 0) {
+                for (int i = 0; i < r->count; i++) {
+                    int kn = jq_new_num_i64(ctx, (long)i);
+                    if (kn >= 0) jq_arr_append(ctx, arr, kn);
+                }
+                st_push(out, arr);
+            }
+            return ctx->has_err ? -1 : 0;
+        }
+        jq_err(ctx, "keys requires object or array");
+        return -1;
+    }
+
+    if (span_eq(s, a, b, "length")) {
+        const JsNode *r = &ctx->doc->nodes[in_id];
+        long lv = 0;
+        if (r->type == JS_ARRAY || r->type == JS_OBJECT) lv = (long)r->count;
+        else if (r->type == JS_STR) lv = r->slen;
+        else if (r->type == JS_NULL) lv = 0;
+        else { jq_err(ctx, "length unsupported on this type"); return -1; }
+        int nid = jq_new_num_i64(ctx, lv);
+        if (nid >= 0) st_push(out, nid);
+        return ctx->has_err ? -1 : 0;
+    }
+
+    if (span_starts(s, a, b, "select(") && s[b - 1] == ')') {
+        JqStream cond;
+        st_init(&cond, 4);
+        int saved_miss = ctx->had_miss;
+        eval_filter(ctx, s, a + 7, b - 1, in_id, &cond);
+        ctx->had_miss = saved_miss;
+        if (!ctx->has_err && cond.count > 0 && jq_truthy(ctx->doc, cond.ids[0])) {
+            st_push(out, in_id);
+        }
+        st_free(&cond);
+        return ctx->has_err ? -1 : 0;
+    }
+
+    if (span_starts(s, a, b, "map(") && s[b - 1] == ')') {
+        const JsNode *r = &ctx->doc->nodes[in_id];
+        if (r->type != JS_ARRAY && r->type != JS_OBJECT) {
+            jq_err(ctx, "map requires array or object");
+            return -1;
+        }
+        int arr = jq_alloc_node(ctx, JS_ARRAY);
+        if (arr < 0) return -1;
+        int ch = r->first_child;
+        while (ch >= 0 && !ctx->has_err) {
+            int next_ch = ctx->doc->nodes[ch].next_sib;
+            JqStream sub;
+            st_init(&sub, 8);
+            int saved_miss = ctx->had_miss;
+            eval_filter(ctx, s, a + 4, b - 1, ch, &sub);
+            ctx->had_miss = saved_miss;
+            for (int i = 0; i < sub.count && !ctx->has_err; i++) {
+                int cloned = jq_clone(ctx, sub.ids[i]);
+                if (cloned >= 0) jq_arr_append(ctx, arr, cloned);
+            }
+            st_free(&sub);
+            ch = next_ch;
+        }
+        if (!ctx->has_err) st_push(out, arr);
+        return ctx->has_err ? -1 : 0;
+    }
+
+    if (s[a] == '.') {
+        return eval_path(ctx, s, a, b, in_id, out);
+    }
+
+    char msg[256];
+    long n = b - a;
+    if (n > 80) n = 80;
+    snprintf(msg, sizeof msg, "unsupported filter '%.*s'", (int)n, s + a);
+    jq_err(ctx, msg);
+    return -1;
+}
+
+/* Split filter on top-level '|' and evaluate pipeline stages left-to-right. */
+static int eval_filter(JqCtx *ctx, const char *s, long a, long b, int in_id, JqStream *out) {
+    trim_span(s, &a, &b);
+    if (a >= b) { jq_err(ctx, "empty filter"); return -1; }
+    long pipe_pos = find_top_op(s, a, b, "|", 0);
+    if (pipe_pos < 0) {
+        return eval_stage(ctx, s, a, b, in_id, out);
+    }
+    JqStream mid;
+    if (st_init(&mid, 16) < 0) return -1;
+    eval_stage(ctx, s, a, pipe_pos, in_id, &mid);
+    for (int i = 0; i < mid.count && !ctx->has_err; i++) {
+        eval_filter(ctx, s, pipe_pos + 1, b, mid.ids[i], out);
+    }
+    st_free(&mid);
+    return ctx->has_err ? -1 : 0;
+}
 
 static char *read_stdin_all(long *out_n) {
     long cap = 65536, n = 0;
@@ -106,83 +879,30 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    JqCtx ctx;
+    mm_fill(&ctx, (long)sizeof ctx, 0, (long)sizeof ctx);
+    ctx.doc = &doc;
+
+    JqStream out;
+    st_init(&out, 32);
+    long flen = tx_len(flt, 65535);
+    if (validate_filter(&ctx, flt, 0, flen) == 0) {
+        eval_filter(&ctx, flt, 0, flen, doc.root, &out);
+    }
     int rc = 0;
-    if (tx_eqz(flt, ".")) {
-        emit_node(&doc, doc.root, raw, compact);
-    } else if (tx_eqz(flt, "keys")) {
-        const JsNode *r = &doc.nodes[doc.root];
-        if (r->type != JS_OBJECT) {
-            fprintf(stderr, "jq-lite: keys requires object\n");
-            rc = 2;
-        } else {
-            putchar('[');
-            int cur = r->first_child, first = 1;
-            while (cur >= 0) {
-                if (!first) printf("%s", compact ? "," : ", ");
-                printf("\"%.*s\"", (int)doc.nodes[cur].klen, doc.nodes[cur].key);
-                first = 0;
-                cur = doc.nodes[cur].next_sib;
-            }
-            printf("]\n");
-        }
-    } else if (tx_eqz(flt, "length")) {
-        const JsNode *r = &doc.nodes[doc.root];
-        if (r->type == JS_ARRAY || r->type == JS_OBJECT) printf("%d\n", r->count);
-        else if (r->type == JS_STR) printf("%ld\n", r->slen);
-        else if (r->type == JS_NULL) printf("0\n");
-        else { fprintf(stderr, "jq-lite: length unsupported on this type\n"); rc = 2; }
-    } else if (flt[0] == '.') {
-        int cur = doc.root;
-        const char *p = flt + 1;
-        int iter_all = 0;
-        while (*p && cur >= 0) {
-            if (*p == '.') { p++; continue; }
-            if (*p == '[') {
-                p++;
-                if (*p == ']') {
-                    p++;
-                    iter_all = 1;
-                    break;
-                }
-                int idx = 0, has_d = 0;
-                while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p++ - '0'); has_d = 1; }
-                if (!has_d || *p != ']') { fprintf(stderr, "jq-lite: bad index in filter\n"); rc = 2; break; }
-                p++;
-                cur = js_arr_get(&doc, cur, idx);
-            } else {
-                char key[256];
-                int kl = 0;
-                while (*p && *p != '.' && *p != '[' && kl < 255) key[kl++] = *p++;
-                key[kl] = 0;
-                cur = js_obj_get(&doc, cur, key);
-            }
-        }
-        if (rc == 0) {
-            if (cur < 0) {
-                printf("null\n");
-                rc = 1;
-            } else if (iter_all) {
-                const JsNode *cn = &doc.nodes[cur];
-                if (cn->type != JS_ARRAY && cn->type != JS_OBJECT) {
-                    fprintf(stderr, "jq-lite: cannot iterate non-container\n");
-                    rc = 2;
-                } else {
-                    int ch = cn->first_child;
-                    if (ch < 0) rc = 1;
-                    while (ch >= 0) {
-                        emit_node(&doc, ch, raw, compact);
-                        ch = doc.nodes[ch].next_sib;
-                    }
-                }
-            } else {
-                emit_node(&doc, cur, raw, compact);
-            }
-        }
-    } else {
-        fprintf(stderr, "jq-lite: unsupported filter '%s'\n", flt);
+    if (ctx.has_err) {
+        fprintf(stderr, "jq-lite: %s\n", ctx.err);
         rc = 2;
+    } else if (out.count == 0) {
+        rc = 1;
+    } else {
+        for (int i = 0; i < out.count; i++) {
+            emit_node(&doc, out.ids[i], raw, compact);
+        }
+        if (ctx.had_miss) rc = 1;
     }
 
+    st_free(&out);
     js_doc_free(&doc);
     mm_free(src);
     ax_close(h);
