@@ -34,6 +34,8 @@
 #pragma cx use proxy.httpproxy
 #pragma cx use proxy.udprelay
 #pragma cx use proxy.tlsclient
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
 #pragma cx use proxy.chain
 #pragma cx use proxy.config
 
@@ -55,6 +57,7 @@ enum {
 
 enum {
     PX_ST_FREE = 0,
+    PX_ST_TLS_HS,
     PX_ST_WS_HDR,
     PX_ST_SNIFF,
     PX_ST_S5_GREET,
@@ -81,7 +84,8 @@ typedef struct {
     int svc_idx;
     int cli_fd;
     int up_fd;
-    px_up_stream_t *cli_stream; /* NULL for pure-TCP/Unix; non-NULL for WS server listener */
+    px_tls_srv *tls_srv;        /* non-NULL only while PX_ST_TLS_HS is in progress */
+    px_up_stream_t *cli_stream; /* NULL for pure-TCP/Unix; non-NULL for WS/TLS/WSS server listener */
     px_up_stream_t *up_stream;  /* NULL for pure-TCP fast path; non-NULL for TLS/WS/WSS chains */
     int s5_udp_fd;      /* SOCKS5 UDP ASSOCIATE relay socket, or -1 */
     int s5_bind_fd;     /* SOCKS5 BIND temporary listener socket, or -1 */
@@ -109,6 +113,8 @@ typedef struct {
     int unix_owned;
     unsigned long unix_dev;
     long unix_ino;
+    int has_tls_cred;
+    px_tls_cred tls_cred;
     px_svc_cfg_t cfg;
 } px_svc_rt_t;
 
@@ -269,6 +275,11 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
             }
         }
     }
+    if (c->tls_srv) {
+        px_tlss_free(c->tls_srv);
+        mm_free(c->tls_srv);
+        c->tls_srv = 0;
+    }
     if (c->cli_fd >= 0) {
         px_ev_del(&s->ev, c->cli_fd);
         if (c->cli_stream) {
@@ -345,6 +356,10 @@ void px_srv_close(px_srv_t *s) {
                 sy_unlink(s->svcs[i].cfg.listener.unix_path);
             }
             s->svcs[i].unix_owned = 0;
+        }
+        if (s->svcs[i].has_tls_cred) {
+            px_tls_cred_free(&s->svcs[i].tls_cred);
+            s->svcs[i].has_tls_cred = 0;
         }
         s->svcs[i].rtcp_wait_cid = -1;
     }
@@ -486,6 +501,21 @@ int px_srv_start(px_srv_t *s) {
             if (px_url_redact(u, red, (long)sizeof red) < 0) red[0] = 0;
             pxs_log_svc(s, LOG_INFO, "listening_unix", rt->cfg.name, red, 0);
             continue;
+        }
+
+        if (u->listener == PX_L_TLS || u->listener == PX_L_WSS) {
+            if (!u->cert_path[0] || !u->key_path[0]) {
+                pxs_log_svc(s, LOG_ERROR, "tls_listener_missing_cert_or_key", rt->cfg.name, 0, -1);
+                px_srv_close(s);
+                return -EINVAL;
+            }
+            rc = px_tls_cred_load_files(&rt->tls_cred, u->cert_path, u->key_path);
+            if (rc != 0) {
+                pxs_log_svc(s, LOG_ERROR, "tls_listener_cred_load_failed", rt->cfg.name, 0, rc);
+                px_srv_close(s);
+                return rc;
+            }
+            rt->has_tls_cred = 1;
         }
 
         rc = pxs_bind_addr(u->host, u->port, &ba);
@@ -763,6 +793,160 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
         unsigned char *in = c->c2u.data + c->c2u.off;
         long inlen = c->c2u.len;
 
+        if (c->state == PX_ST_TLS_HS) {
+            unsigned char *tx_tmp;
+            unsigned char *app_tmp;
+            long cons = 0, tx_n = 0, app_n = 0;
+            int r;
+            if (!c->tls_srv) { pxs_close_conn(s, cid); return; }
+            tx_tmp = (unsigned char *)mm_alloc(PX_SRV_BUF_CAP);
+            app_tmp = (unsigned char *)mm_alloc(PX_SRV_BUF_CAP);
+            if (!tx_tmp || !app_tmp) {
+                if (tx_tmp) mm_free(tx_tmp);
+                if (app_tmp) mm_free(app_tmp);
+                pxs_close_conn(s, cid);
+                return;
+            }
+            r = px_tlss_feed_net(c->tls_srv, in, inlen, &cons,
+                                 tx_tmp, PX_SRV_BUF_CAP, &tx_n,
+                                 app_tmp, PX_SRV_BUF_CAP, &app_n);
+            if (r == PX_TLSS_ERR_NON_TLS || r == PX_TLSS_ERR_NOT_TLS13) {
+                mm_free(tx_tmp);
+                mm_free(app_tmp);
+                if (u->fallback_host[0] && u->fallback_port > 0) {
+                    int ffd;
+                    px_tlss_free(c->tls_srv);
+                    mm_free(c->tls_srv);
+                    c->tls_srv = 0;
+                    ffd = px_tcp_dial_nb(u->fallback_host, u->fallback_port,
+                                         u->timeout_ms, u->nodelay, u->keepalive);
+                    if (ffd < 0) {
+                        pxs_log_conn(s, LOG_WARN, "tls_fallback_dial_failed", cid,
+                                     u->fallback_host, u->fallback_port, ffd);
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                    px_set_nonblock(ffd);
+                    if (px_ev_add(&s->ev, ffd, PX_EV_READ, PX_TAG_CONN_UP, cid) != 0) {
+                        sy_close(ffd);
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                    c->up_fd = ffd;
+                    c->state = PX_ST_RELAY;
+                    c->last_ms = sy_now_ms();
+                    pxs_log_conn(s, LOG_INFO, "tls_probe_fallback", cid,
+                                 u->fallback_host, u->fallback_port, r);
+                    if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) {
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                    pxs_sync_events(s, cid);
+                    return;
+                }
+                pxs_log_conn(s, LOG_WARN, "tls_handshake_rejected", cid, 0, 0, r);
+                pxs_close_conn(s, cid);
+                return;
+            }
+            if (r < 0) {
+                mm_free(tx_tmp);
+                mm_free(app_tmp);
+                pxs_log_conn(s, LOG_WARN, "tls_handshake_failed", cid, 0, 0, r);
+                pxs_close_conn(s, cid);
+                return;
+            }
+            if (cons > 0) buf_consume(&c->c2u, cons);
+            if (tx_n > 0) {
+                if (buf_append(&c->u2c, tx_tmp, tx_n) < 0) {
+                    mm_free(tx_tmp);
+                    mm_free(app_tmp);
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                if (pxs_flush_cli_tx(c) < 0) {
+                    mm_free(tx_tmp);
+                    mm_free(app_tmp);
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+            }
+            mm_free(tx_tmp);
+            if (c->tls_srv->state != PX_TLSS_OPEN) {
+                mm_free(app_tmp);
+                if (c->cli_eof) { pxs_close_conn(s, cid); return; }
+                pxs_sync_events(s, cid);
+                break;
+            }
+            /* TLS 1.3 handshake completed: transfer px_tls_srv into c->cli_stream layer 0. */
+            {
+                px_up_stream_t *cst = px_stream_new(c->cli_fd);
+                if (!cst || px_stream_push_tls_srv(cst, c->tls_srv) != 0) {
+                    if (cst) px_stream_free(cst, 0);
+                    mm_free(app_tmp);
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                c->tls_srv = 0;
+                if (c->u2c.len > 0) {
+                    long mv = c->u2c.len < PX_STREAM_BUF_CAP ? c->u2c.len : PX_STREAM_BUF_CAP;
+                    mm_copy(cst->wire_tx, PX_STREAM_BUF_CAP, c->u2c.data + c->u2c.off, mv);
+                    cst->wire_tx_off = 0;
+                    cst->wire_tx_len = mv;
+                    buf_reset(&c->u2c);
+                }
+                if (c->c2u.len > 0) {
+                    long mv = c->c2u.len < PX_STREAM_BUF_CAP ? c->c2u.len : PX_STREAM_BUF_CAP;
+                    mm_copy(cst->wire_rx, PX_STREAM_BUF_CAP, c->c2u.data + c->c2u.off, mv);
+                    cst->wire_rx_off = 0;
+                    cst->wire_rx_len = mv;
+                    buf_reset(&c->c2u);
+                }
+                if (app_n > 0) buf_append(&c->c2u, app_tmp, app_n);
+                mm_free(app_tmp);
+                c->cli_stream = cst;
+                if (cst->wire_rx_len > 0 && pxs_drain_cli_app(c) < 0) {
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                if (px_stream_wire_tx_len(cst) > 0 && pxs_flush_cli_tx(c) < 0) {
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+            }
+            pxs_log_conn(s, LOG_DEBUG, "tls_handshake_ok", cid, 0, 0, 0);
+            if (u->listener == PX_L_WSS) {
+                c->state = PX_ST_WS_HDR;
+                continue;
+            }
+            if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP) {
+                int ti = svc->rr_idx % u->ntargets;
+                int rc;
+                svc->rr_idx = (svc->rr_idx + 1) % u->ntargets;
+                c->state = PX_ST_RELAY;
+                rc = pxs_connect_upstream(s, cid, u->targets[ti].host, u->targets[ti].port);
+                if (rc < 0) {
+                    pxs_log_conn(s, LOG_WARN, "tls_tcp_fwd_dial_failed", cid,
+                                 u->targets[ti].host, u->targets[ti].port, rc);
+                    pxs_close_conn(s, cid);
+                    return;
+                }
+                if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+                pxs_sync_events(s, cid);
+                return;
+            } else if (u->handler == PX_H_SOCKS5) {
+                c->state = PX_ST_S5_GREET;
+            } else if (u->handler == PX_H_SOCKS4) {
+                c->state = PX_ST_S4_REQ;
+            } else if (u->handler == PX_H_HTTP) {
+                c->state = PX_ST_HTTP_HDR;
+            } else if (u->handler == PX_H_SNI) {
+                c->state = PX_ST_SNI_HELLO;
+            } else {
+                c->state = PX_ST_SNIFF;
+            }
+            continue;
+        }
+
         if (c->state == PX_ST_WS_HDR) {
             char ckey[64], resp[512];
             long hend = 0, rn;
@@ -775,34 +959,66 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
             if (rn < 0) { pxs_queue_http_err(s, cid, 400, 0); return; }
             buf_consume(&c->c2u, hend);
             {
-                px_up_stream_t *cst = px_stream_new(c->cli_fd);
+                int had_tls = (c->cli_stream != 0);
+                px_up_stream_t *cst = had_tls ? c->cli_stream : px_stream_new(c->cli_fd);
                 px_ws_t *ws = (px_ws_t *)mm_zalloc((long)sizeof(px_ws_t));
                 if (!cst || !ws) {
-                    if (cst) px_stream_free(cst, 0);
+                    if (!had_tls && cst) px_stream_free(cst, 0);
                     if (ws) mm_free(ws);
                     pxs_close_conn(s, cid);
                     return;
                 }
                 px_ws_init_server(ws);
-                if (px_stream_push_ws(cst, ws) != 0) {
-                    mm_free(ws);
-                    px_stream_free(cst, 0);
-                    pxs_close_conn(s, cid);
-                    return;
+                if (had_tls) {
+                    /* Encode plaintext 101 response through existing outer TLS layer (layer 0) first. */
+                    if (px_stream_encode_from(cst, cst->nlayers - 1, (const unsigned char *)resp, rn) != rn) {
+                        mm_free(ws);
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                    if (px_stream_push_ws(cst, ws) != 0) {
+                        mm_free(ws);
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                    /* Any already-decrypted pipelined WS frames move to the layer below WS (layer 0 rx). */
+                    if (c->c2u.len > 0) {
+                        px_layer_t *below = &cst->layers[cst->nlayers - 2];
+                        if (below->rx_off > 0 && below->rx_len > 0) {
+                            mm_move(below->rx, PX_STREAM_BUF_CAP, below->rx + below->rx_off, below->rx_len);
+                            below->rx_off = 0;
+                        } else if (below->rx_len == 0) {
+                            below->rx_off = 0;
+                        }
+                        long sp = PX_STREAM_BUF_CAP - below->rx_len;
+                        long mv = c->c2u.len < sp ? c->c2u.len : sp;
+                        if (mv > 0) {
+                            mm_copy(below->rx + below->rx_len, sp, c->c2u.data + c->c2u.off, mv);
+                            below->rx_len += mv;
+                        }
+                        buf_reset(&c->c2u);
+                    }
+                } else {
+                    if (px_stream_push_ws(cst, ws) != 0) {
+                        mm_free(ws);
+                        px_stream_free(cst, 0);
+                        pxs_close_conn(s, cid);
+                        return;
+                    }
+                    /* Queue plaintext 101 response directly onto wire_tx before any WS frames. */
+                    mm_copy(cst->wire_tx, PX_STREAM_BUF_CAP, resp, rn);
+                    cst->wire_tx_off = 0;
+                    cst->wire_tx_len = rn;
+                    /* Any pipelined WS frames after HTTP Upgrade move into wire_rx. */
+                    if (c->c2u.len > 0) {
+                        long mv = c->c2u.len < PX_STREAM_BUF_CAP ? c->c2u.len : PX_STREAM_BUF_CAP;
+                        mm_copy(cst->wire_rx, PX_STREAM_BUF_CAP, c->c2u.data + c->c2u.off, mv);
+                        cst->wire_rx_off = 0;
+                        cst->wire_rx_len = mv;
+                        buf_reset(&c->c2u);
+                    }
+                    c->cli_stream = cst;
                 }
-                /* Queue plaintext 101 response directly onto wire_tx before any WS frames. */
-                mm_copy(cst->wire_tx, PX_STREAM_BUF_CAP, resp, rn);
-                cst->wire_tx_off = 0;
-                cst->wire_tx_len = rn;
-                /* Any pipelined WS frames after HTTP Upgrade move into wire_rx. */
-                if (c->c2u.len > 0) {
-                    long mv = c->c2u.len < PX_STREAM_BUF_CAP ? c->c2u.len : PX_STREAM_BUF_CAP;
-                    mm_copy(cst->wire_rx, PX_STREAM_BUF_CAP, c->c2u.data + c->c2u.off, mv);
-                    cst->wire_rx_off = 0;
-                    cst->wire_rx_len = mv;
-                    buf_reset(&c->c2u);
-                }
-                c->cli_stream = cst;
                 if (pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
                 if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
                 if (px_stream_wire_tx_len(cst) > 0 && pxs_flush_cli_tx(c) < 0) {
@@ -1237,7 +1453,15 @@ static void pxs_on_accept(px_srv_t *s, int svc_idx) {
             s->nconns++;
             s->total_accepted++;
 
-            if (u->listener == PX_L_WS) {
+            if (u->listener == PX_L_TLS || u->listener == PX_L_WSS) {
+                c->tls_srv = (px_tls_srv *)mm_zalloc((long)sizeof(px_tls_srv));
+                if (!c->tls_srv) {
+                    pxs_close_conn(s, cid);
+                    continue;
+                }
+                px_tlss_init(c->tls_srv, &svc->tls_cred);
+                c->state = PX_ST_TLS_HS;
+            } else if (u->listener == PX_L_WS) {
                 c->state = PX_ST_WS_HDR;
             } else if (u->handler == PX_H_TCP || u->handler == PX_H_RTCP ||
                        u->handler == PX_H_UNIX || u->handler == PX_H_RUNIX) {

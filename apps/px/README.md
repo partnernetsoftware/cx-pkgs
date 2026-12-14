@@ -5,7 +5,7 @@
 ## Security & Scope Boundaries
 
 - **Loopback by default**: omitting the bind host on `-L` (for example `-L :8080` or `-L socks5://:1080`) always binds `127.0.0.1`. Exposing a listener on a non-loopback address requires an explicit host such as `0.0.0.0:1080`.
-- **Standard protocols & clean-room specs**: implements RFC 1928/1929 SOCKS5 (CONNECT, UDP ASSOCIATE, opt-in BIND), SOCKS4/4a, RFC 9110/9112 HTTP/1.1 proxy, RFC 6066/8446 SNI passthrough, RFC 8446 TLS 1.3 (client), RFC 6455 WebSocket (client & server), Unix domain socket listeners, and TCP/UDP/remote-TCP (`rtcp`) port forwarding. Permanent red line: zero anti-AV binary evasion (plain, readable, auditable source).
+- **Standard protocols & clean-room specs**: implements RFC 1928/1929 SOCKS5 (CONNECT, UDP ASSOCIATE, opt-in BIND), SOCKS4/4a, RFC 9110/9112 HTTP/1.1 proxy, RFC 6066/8446 SNI passthrough, RFC 8446 TLS 1.3 (client & constant-time server), RFC 6455 WebSocket (client & server), Unix domain socket listeners, and TCP/UDP/remote-TCP (`rtcp`) port forwarding. Permanent red line: zero anti-AV binary evasion (plain, readable, auditable source).
 - **Strict TLS 1.3 verification (fail-closed by default)**:
   - `px` supports **TLS 1.3 only** (no TLS 1.2 downgrade; peers supporting only TLS 1.2 fail with an explicit version error).
   - By default (`secure=true`), certificate chain, hostname/IP SAN, and validity period are strictly verified.
@@ -17,7 +17,7 @@
 - **Remote DNS preservation**: when forwarding through `-F` chains, target hostnames are passed verbatim to the last hop (`ATYP=DOMAIN` for SOCKS5, `host:port` for HTTP `CONNECT`), avoiding local DNS leaks.
 - **Credential redaction**: listener/forwarder URLs logged at startup or error time redact embedded `user:pass@` via `px_url_redact`.
 
-## Implemented Features (P1 + P2a + P2b-1)
+## Implemented Features (P1 + P2a + P2b-1 + P2c)
 
 | Feature | CLI Example | Status |
 | --- | --- | --- |
@@ -33,8 +33,10 @@
 | Multi-hop upstream chain (SOCKS5 / SOCKS4a / HTTP / SNI) | `px -L :1080 -F socks5://h1:1080 -F http://h2:8080` | P1 / P2b-1 |
 | TLS 1.3 client transports (`tls`, `https`, `socks5+tls`, `http+tls`) | `px -L :1080 -F socks5+tls://node:8443?sni=node.example&pin=<sha256>` | P2a |
 | WebSocket client & server transports (`ws`, `socks5+ws`, `http+ws`, `tcp+ws`) | `px -L socks5+ws://:8080/ws` / `-F socks5+ws://node:8080/ws` | P2a / P2b-1 |
-| WSS client transports (`wss`, `socks5+wss`, `http+wss`) | `px -L :1080 -F socks5+wss://node:8443/ws?host=node.example&ca=/path/ca.pem` | P2a |
-| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 |
+| TLS 1.3 server listeners (`tls`, `https`, `socks5+tls`, `http+tls`) | `px -L socks5+tls://:8443?cert=fullchain.pem&key=priv.pem&fallback=127.0.0.1:80` | P2c |
+| WSS client & server transports (`wss`, `socks5+wss`, `http+wss`) | `px -L socks5+wss://:8443/ws?cert=c.pem&key=k.pem` / `-F socks5+wss://node:8443/ws?ca=ca.pem` | P2a / P2c |
+| Constant-time signing (`crypto.ed25519sign`, `crypto.p256ct`) | Ed25519 (RFC 8032) & P-256 ECDSA (RFC 6979) with zero `crypto.bn`/`crypto.p256` imports | P2c |
+| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c |
 
 ## Query & TOML Parameters
 
@@ -47,6 +49,8 @@
 - `bind=true|false` (TOML: `bind`): opt-in SOCKS5 `CMD=BIND` support on `-L socks5://` listeners (default `false`).
 - `port=<1..65535>` (TOML: `sni_port`): target port override for `-L sni://` passthrough listeners (default `443`).
 - `mode=<octal>` (e.g. `0660`): permission bits for `-L *+unix://` socket files (default `0600`, owner-only). Startup refuses existing regular files, symlinks, and directories (`rc=2`) without unlinking them; shutdown unlinks only the `(dev, ino)` socket created by this process.
+- `cert=<pem-path>` & `key=<pem-path>` (TOML: `cert`, `key`): required for TLS/WSS server listeners (`-L *+tls://`, `-L *+wss://`). Supports PEM certificate chains (`CERTIFICATE`), unencrypted PKCS#8 (`PRIVATE KEY`) for Ed25519 / P-256, and unencrypted SEC1 (`EC PRIVATE KEY`) for P-256. Encrypted private keys, unsupported key types, and cert/key mismatches are refused at startup (`rc=2`).
+- `fallback=<host:port>` (TOML: `fallback`): optional probe-resistance fallback target for TLS/WSS listeners. Non-TLS probes and TLS 1.2-only ClientHellos are forwarded transparently (with unconsumed initial bytes preserved) to the fallback backend.
 
 ## Build & Run
 
@@ -72,10 +76,15 @@ cx pkgs/proxy/check-evloop.cx
 cx pkgs/proxy/check-chain.cx
 cx pkgs/proxy/check-config.cx
 cx pkgs/proxy/check-ws.cx
+cx pkgs/crypto/check-ed25519sign.cx
+cx pkgs/crypto/check-p256ct.cx
+cx pkgs/proxy/check-pemkey.cx
 cx pkgs/proxy/check-tlsclient.cx
+cx pkgs/proxy/check-tlsserver.cx
 cx apps/px/tests/check-px-p1.cx
 cx apps/px/tests/check-px-p2a.cx
 cx apps/px/tests/check-px-p2b.cx
+cx apps/px/tests/check-px-p2c.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)

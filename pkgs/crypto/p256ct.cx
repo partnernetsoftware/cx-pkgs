@@ -1,0 +1,588 @@
+#pragma cx module p256ct
+#pragma cx use crypto.sha256
+#pragma cx use crypto.ct
+/* crypto/p256ct -- Constant-time NIST P-256 (secp256r1) ECDSA signing with RFC 6979.
+ *
+ * Security invariants:
+ *   - Pure cx, zero libc, zero heap allocation.
+ *   - NEVER imports crypto.bn or crypto.p256 (those are non-constant-time verification modules).
+ *   - Dedicated fixed 8x32-bit limb Montgomery arithmetic for GF(p) and GF(n) with constant-time
+ *     conditional moves and fixed loop bounds.
+ *   - Complete projective point addition formula for a = -3 (Renes-Costello-Batina 2015,
+ *     Algorithm 4): valid for all points including doubling, negation, and infinity with zero
+ *     secret-dependent branches.
+ *   - Fixed 256-iteration double-and-add scalar multiplication with constant-time cmov and zero
+ *     secret-indexed memory lookups.
+ *   - Deterministic nonce generation per RFC 6979 sec.3.2 (HMAC-SHA256) to prevent RNG bias.
+ *   - All secret intermediates (private key, nonce k, k^-1, HMAC K/V) are wiped via cs_ct_wipe.
+ *
+ * Exports:
+ *   cs_p256ct_pubkey(priv32, pub65)                          uncompressed 0x04||X||Y public key
+ *   cs_p256ct_sign_raw(priv32, hash32, r32, s32, k32_opt)    RFC 6979 raw (r, s) signature
+ *   cs_p256ct_sign_der(priv32, hash32, der, cap, der_len)    ASN.1 DER ECDSA-Sig-Value
+ */
+
+typedef struct { unsigned v[8]; } p256_fe;
+typedef struct { p256_fe x, y, z; } p256_pt;
+
+/* NIST P-256 prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1 (little-endian 32-bit limbs) */
+static const p256_fe P256_P = {{
+    0xffffffffU, 0xffffffffU, 0xffffffffU, 0x00000000U,
+    0x00000000U, 0x00000000U, 0x00000001U, 0xffffffffU
+}};
+/* p - 2 (for Fermat inversion mod p) */
+static const p256_fe P256_P_M2 = {{
+    0xfffffffdU, 0xffffffffU, 0xffffffffU, 0x00000000U,
+    0x00000000U, 0x00000000U, 0x00000001U, 0xffffffffU
+}};
+/* R mod p = 2^256 mod p */
+static const p256_fe P256_RP = {{
+    0x00000001U, 0x00000000U, 0x00000000U, 0xffffffffU,
+    0xffffffffU, 0xffffffffU, 0xfffffffeU, 0x00000000U
+}};
+/* R^2 mod p */
+static const p256_fe P256_R2P = {{
+    0x00000003U, 0x00000000U, 0xffffffffU, 0xfffffffbU,
+    0xfffffffeU, 0xffffffffU, 0xfffffffdU, 0x00000004U
+}};
+/* b * R mod p (for Renes-Costello-Batina Algorithm 4, a = -3) */
+static const p256_fe P256_B_M = {{
+    0x29c4bddfU, 0xd89cdf62U, 0x78843090U, 0xacf005cdU,
+    0xf7212ed6U, 0xe5a220abU, 0x04874834U, 0xdc30061dU
+}};
+/* Generator G in Montgomery form */
+static const p256_fe P256_GX_M = {{
+    0x18a9143cU, 0x79e730d4U, 0x5fedb601U, 0x75ba95fcU,
+    0x77622510U, 0x79fb732bU, 0xa53755c6U, 0x18905f76U
+}};
+static const p256_fe P256_GY_M = {{
+    0xce95560aU, 0xddf25357U, 0xba19e45cU, 0x8b4ab8e4U,
+    0xdd21f325U, 0xd2e88688U, 0x25885d85U, 0x8571ff18U
+}};
+
+/* Group order n */
+static const p256_fe P256_N = {{
+    0xfc632551U, 0xf3b9cac2U, 0xa7179e84U, 0xbce6faadU,
+    0xffffffffU, 0xffffffffU, 0x00000000U, 0xffffffffU
+}};
+/* n - 2 (for Fermat inversion mod n) */
+static const p256_fe P256_N_M2 = {{
+    0xfc63254fU, 0xf3b9cac2U, 0xa7179e84U, 0xbce6faadU,
+    0xffffffffU, 0xffffffffU, 0x00000000U, 0xffffffffU
+}};
+/* R^2 mod n */
+static const p256_fe P256_R2N = {{
+    0xbe79eea2U, 0x83244c95U, 0x49bd6fa6U, 0x4699799cU,
+    0x2b6bec59U, 0x2845b239U, 0xf3d95620U, 0x66e12d94U
+}};
+/* 1 in non-Montgomery form */
+static const p256_fe P256_ONE = {{ 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U }};
+static const p256_fe P256_ZERO = {{ 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U }};
+
+/* -p^-1 mod 2^32 = 1; -n^-1 mod 2^32 = 0xee00bc4f */
+static const unsigned P256_N0INV = 0xee00bc4fU;
+
+/* ---- Constant-time 256-bit limb primitives ---- */
+
+static void ct_cmov8(p256_fe *dst, const p256_fe *src, unsigned bit) {
+    unsigned mask = 0U - (bit & 1U);
+    int i;
+    for (i = 0; i < 8; i++) {
+        dst->v[i] ^= mask & (dst->v[i] ^ src->v[i]);
+    }
+}
+
+static unsigned ct_add8(p256_fe *r, const p256_fe *a, const p256_fe *b) {
+    uint64_t c = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        c += (uint64_t)a->v[i] + (uint64_t)b->v[i];
+        r->v[i] = (unsigned)(c & 0xffffffffULL);
+        c >>= 32;
+    }
+    return (unsigned)c;
+}
+
+static unsigned ct_sub8(p256_fe *r, const p256_fe *a, const p256_fe *b) {
+    uint64_t bw = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        uint64_t diff = (uint64_t)a->v[i] - (uint64_t)b->v[i] - bw;
+        r->v[i] = (unsigned)(diff & 0xffffffffULL);
+        bw = (diff >> 63) & 1ULL;
+    }
+    return (unsigned)bw;
+}
+
+/* Returns 1 if a == 0, else 0 (constant time) */
+static unsigned ct_is_zero8(const p256_fe *a) {
+    unsigned or_all = 0;
+    int i;
+    for (i = 0; i < 8; i++) or_all |= a->v[i];
+    return (unsigned)(((uint64_t)or_all - 1ULL) >> 63);
+}
+
+/* Returns 1 if a >= b, else 0 (constant time) */
+static unsigned ct_gte8(const p256_fe *a, const p256_fe *b) {
+    p256_fe tmp;
+    return 1U - ct_sub8(&tmp, a, b);
+}
+
+static void fe_from_be(p256_fe *a, const unsigned char b[32]) {
+    int i;
+    for (i = 0; i < 8; i++) {
+        int o = 28 - 4 * i;
+        a->v[i] = ((unsigned)b[o] << 24) | ((unsigned)b[o + 1] << 16) |
+                  ((unsigned)b[o + 2] << 8) | (unsigned)b[o + 3];
+    }
+}
+
+static void fe_to_be(unsigned char b[32], const p256_fe *a) {
+    int i;
+    for (i = 0; i < 8; i++) {
+        int o = 28 - 4 * i;
+        unsigned w = a->v[i];
+        b[o]     = (unsigned char)(w >> 24);
+        b[o + 1] = (unsigned char)(w >> 16);
+        b[o + 2] = (unsigned char)(w >> 8);
+        b[o + 3] = (unsigned char)w;
+    }
+}
+
+/* ---- Generic constant-time modular arithmetic mod M (with -M^-1 mod 2^32 = m0inv) ---- */
+
+static void mod_add(p256_fe *r, const p256_fe *a, const p256_fe *b, const p256_fe *m) {
+    p256_fe s, d;
+    unsigned c = ct_add8(&s, a, b);
+    unsigned bw = ct_sub8(&d, &s, m);
+    /* Use d if carry == 1 or borrow == 0 */
+    ct_cmov8(&s, &d, c | (1U - bw));
+    *r = s;
+}
+
+static void mod_sub(p256_fe *r, const p256_fe *a, const p256_fe *b, const p256_fe *m) {
+    p256_fe d, s;
+    unsigned bw = ct_sub8(&d, a, b);
+    ct_add8(&s, &d, m);
+    ct_cmov8(&d, &s, bw);
+    *r = d;
+}
+
+/* Constant-time CIOS Montgomery multiplication: r = a * b * R^-1 mod m.
+ * Fixed 8x8 loops, constant-time final subtraction. */
+static void mont_mul(p256_fe *r, const p256_fe *a, const p256_fe *b,
+                     const p256_fe *m, unsigned m0inv) {
+    unsigned t[10];
+    int i, j;
+    for (i = 0; i < 10; i++) t[i] = 0U;
+
+    for (i = 0; i < 8; i++) {
+        uint64_t c = 0;
+        uint64_t ai = (uint64_t)a->v[i];
+        for (j = 0; j < 8; j++) {
+            c += (uint64_t)t[j] + ai * (uint64_t)b->v[j];
+            t[j] = (unsigned)(c & 0xffffffffULL);
+            c >>= 32;
+        }
+        c += (uint64_t)t[8];
+        t[8] = (unsigned)(c & 0xffffffffULL);
+        t[9] = (unsigned)(c >> 32);
+
+        {
+            uint64_t u = (uint64_t)((unsigned)(t[0] * m0inv));
+            c = (uint64_t)t[0] + u * (uint64_t)m->v[0];
+            c >>= 32;
+            for (j = 1; j < 8; j++) {
+                c += (uint64_t)t[j] + u * (uint64_t)m->v[j];
+                t[j - 1] = (unsigned)(c & 0xffffffffULL);
+                c >>= 32;
+            }
+            c += (uint64_t)t[8];
+            t[7] = (unsigned)(c & 0xffffffffULL);
+            c >>= 32;
+            t[8] = (unsigned)(t[9] + c);
+            t[9] = 0U;
+        }
+    }
+
+    {
+        p256_fe res, sub;
+        unsigned bw;
+        for (i = 0; i < 8; i++) res.v[i] = t[i];
+        bw = ct_sub8(&sub, &res, m);
+        /* Subtract m iff t[8] != 0 or res >= m (pure bitwise, zero branches) */
+        {
+            unsigned t8_nz = (unsigned)((0ULL - (uint64_t)t[8]) >> 63);
+            ct_cmov8(&res, &sub, t8_nz | (1U - bw));
+        }
+        *r = res;
+    }
+}
+
+/* ---- GF(p) wrappers (Montgomery form, m0inv = 1) ---- */
+
+static void fp_add(p256_fe *r, const p256_fe *a, const p256_fe *b) { mod_add(r, a, b, &P256_P); }
+static void fp_sub(p256_fe *r, const p256_fe *a, const p256_fe *b) { mod_sub(r, a, b, &P256_P); }
+static void fp_mul(p256_fe *r, const p256_fe *a, const p256_fe *b) { mont_mul(r, a, b, &P256_P, 1U); }
+static void fp_sq(p256_fe *r, const p256_fe *a) { mont_mul(r, a, a, &P256_P, 1U); }
+
+/* Constant-time inversion in Montgomery GF(p): r = a^(p-2) * R mod p (exponent P256_P_M2 is public). */
+static void fp_inv(p256_fe *r, const p256_fe *a) {
+    p256_fe acc = P256_RP;
+    int i;
+    for (i = 255; i >= 0; i--) {
+        fp_sq(&acc, &acc);
+        if ((P256_P_M2.v[i >> 5] >> (i & 31)) & 1U) {
+            fp_mul(&acc, &acc, a);
+        }
+    }
+    *r = acc;
+}
+
+/* ---- GF(n) wrappers (Montgomery form, m0inv = P256_N0INV) ---- */
+
+static void fn_add(p256_fe *r, const p256_fe *a, const p256_fe *b) { mod_add(r, a, b, &P256_N); }
+static void fn_mul(p256_fe *r, const p256_fe *a, const p256_fe *b) { mont_mul(r, a, b, &P256_N, P256_N0INV); }
+static void fn_sq(p256_fe *r, const p256_fe *a) { mont_mul(r, a, a, &P256_N, P256_N0INV); }
+static void fn_to_mont(p256_fe *r, const p256_fe *a) { fn_mul(r, a, &P256_R2N); }
+static void fn_from_mont(p256_fe *r, const p256_fe *a) { fn_mul(r, a, &P256_ONE); }
+
+/* Constant-time inversion in Montgomery GF(n): r = a^(n-2) mod n (exponent P256_N_M2 is public). */
+static void fn_inv(p256_fe *r, const p256_fe *a) {
+    p256_fe acc;
+    int i;
+    fn_to_mont(&acc, &P256_ONE);
+    for (i = 255; i >= 0; i--) {
+        fn_sq(&acc, &acc);
+        if ((P256_N_M2.v[i >> 5] >> (i & 31)) & 1U) {
+            fn_mul(&acc, &acc, a);
+        }
+    }
+    *r = acc;
+}
+
+/* ---- Complete projective P-256 point arithmetic (Renes-Costello-Batina 2015, Alg. 4, a = -3) ---- */
+
+static void pt_infinity(p256_pt *p) {
+    p->x = P256_ZERO;
+    p->y = P256_RP;
+    p->z = P256_ZERO;
+}
+
+static void pt_generator(p256_pt *p) {
+    p->x = P256_GX_M;
+    p->y = P256_GY_M;
+    p->z = P256_RP;
+}
+
+static void pt_cmov(p256_pt *dst, const p256_pt *src, unsigned bit) {
+    ct_cmov8(&dst->x, &src->x, bit);
+    ct_cmov8(&dst->y, &src->y, bit);
+    ct_cmov8(&dst->z, &src->z, bit);
+}
+
+/* Complete addition formula for prime-order Weierstrass curve y^2 = x^3 - 3x + b.
+ * Valid for all P, Q (including P=Q, P=-Q, P=O, Q=O) without any branches. */
+static void pt_add(p256_pt *r, const p256_pt *p, const p256_pt *q) {
+    p256_fe t0, t1, t2, t3, t4, x3, y3, z3;
+
+    fp_mul(&t0, &p->x, &q->x);
+    fp_mul(&t1, &p->y, &q->y);
+    fp_mul(&t2, &p->z, &q->z);
+
+    fp_add(&t3, &p->x, &p->y);
+    fp_add(&t4, &q->x, &q->y);
+    fp_mul(&t3, &t3, &t4);
+    fp_add(&t4, &t0, &t1);
+    fp_sub(&t3, &t3, &t4);
+
+    fp_add(&t4, &p->y, &p->z);
+    fp_add(&x3, &q->y, &q->z);
+    fp_mul(&t4, &t4, &x3);
+    fp_add(&x3, &t1, &t2);
+    fp_sub(&t4, &t4, &x3);
+
+    fp_add(&x3, &p->x, &p->z);
+    fp_add(&y3, &q->x, &q->z);
+    fp_mul(&x3, &x3, &y3);
+    fp_add(&y3, &t0, &t2);
+    fp_sub(&y3, &x3, &y3);
+
+    fp_mul(&z3, &P256_B_M, &t2);
+    fp_sub(&x3, &y3, &z3);
+    fp_add(&z3, &x3, &x3);
+    fp_add(&x3, &x3, &z3);
+    fp_sub(&z3, &t1, &x3);
+    fp_add(&x3, &t1, &x3);
+
+    fp_mul(&y3, &P256_B_M, &y3);
+    fp_add(&t1, &t2, &t2);
+    fp_add(&t2, &t1, &t2);
+    fp_sub(&y3, &y3, &t2);
+    fp_sub(&y3, &y3, &t0);
+    fp_add(&t1, &y3, &y3);
+    fp_add(&y3, &t1, &y3);
+
+    fp_add(&t1, &t0, &t0);
+    fp_add(&t0, &t1, &t0);
+    fp_sub(&t0, &t0, &t2);
+
+    fp_mul(&t1, &t4, &y3);
+    fp_mul(&t2, &t0, &y3);
+    fp_mul(&y3, &x3, &z3);
+    fp_add(&y3, &y3, &t2);
+    fp_mul(&x3, &t3, &x3);
+    fp_sub(&x3, &x3, &t1);
+    fp_mul(&z3, &t4, &z3);
+    fp_mul(&t1, &t3, &t0);
+    fp_add(&z3, &z3, &t1);
+
+    r->x = x3;
+    r->y = y3;
+    r->z = z3;
+}
+
+/* Constant-time scalar multiplication: r = k * base.
+ * Fixed 256 iterations (MSB to LSB), zero secret branches, zero secret indexing. */
+static void pt_scalarmult(p256_pt *r, const p256_fe *k, const p256_pt *base) {
+    p256_pt acc, sum;
+    int i;
+    pt_infinity(&acc);
+    for (i = 255; i >= 0; i--) {
+        unsigned bit = (k->v[i >> 5] >> (i & 31)) & 1U;
+        pt_add(&acc, &acc, &acc);
+        pt_add(&sum, &acc, base);
+        pt_cmov(&acc, &sum, bit);
+    }
+    *r = acc;
+}
+
+static void pt_to_affine(p256_fe *x_out, p256_fe *y_out, const p256_pt *p) {
+    p256_fe zi, xm, ym;
+    fp_inv(&zi, &p->z);
+    fp_mul(&xm, &p->x, &zi);
+    fp_mul(&ym, &p->y, &zi);
+    /* Convert out of Montgomery domain */
+    fp_mul(x_out, &xm, &P256_ONE);
+    fp_mul(y_out, &ym, &P256_ONE);
+}
+
+/* ---- RFC 6979 sec.3.2 deterministic HMAC-SHA256 DRBG ---- */
+
+static void hmac_sha256_3(const unsigned char key[32],
+                          const unsigned char *a, long alen,
+                          const unsigned char *b, long blen,
+                          const unsigned char *c, long clen,
+                          unsigned char out[32]) {
+    unsigned char ipad[64], opad[64], inner[32];
+    cs_sha256_t h;
+    int i;
+    for (i = 0; i < 64; i++) {
+        unsigned char kb = i < 32 ? key[i] : 0;
+        ipad[i] = (unsigned char)(kb ^ 0x36);
+        opad[i] = (unsigned char)(kb ^ 0x5c);
+    }
+    cs_sha256_init(&h);
+    cs_sha256_update(&h, ipad, 64);
+    if (a && alen > 0) cs_sha256_update(&h, a, alen);
+    if (b && blen > 0) cs_sha256_update(&h, b, blen);
+    if (c && clen > 0) cs_sha256_update(&h, c, clen);
+    cs_sha256_final(&h, inner);
+
+    cs_sha256_init(&h);
+    cs_sha256_update(&h, opad, 64);
+    cs_sha256_update(&h, inner, 32);
+    cs_sha256_final(&h, out);
+
+    cs_ct_wipe(ipad, 64);
+    cs_ct_wipe(opad, 64);
+    cs_ct_wipe(inner, 32);
+    cs_ct_wipe(&h, (long)sizeof h);
+}
+
+/* ---- Public API ---- */
+
+int cs_p256ct_pubkey(const unsigned char priv32[32], unsigned char pub65[65]) {
+    p256_fe d, ax, ay;
+    p256_pt g, q;
+    if (!priv32 || !pub65) return -EINVAL;
+    fe_from_be(&d, priv32);
+    if (ct_is_zero8(&d) || ct_gte8(&d, &P256_N)) {
+        cs_ct_wipe(&d, (long)sizeof d);
+        return -EINVAL;
+    }
+    pt_generator(&g);
+    pt_scalarmult(&q, &d, &g);
+    pt_to_affine(&ax, &ay, &q);
+    pub65[0] = 0x04;
+    fe_to_be(pub65 + 1, &ax);
+    fe_to_be(pub65 + 33, &ay);
+    cs_ct_wipe(&d, (long)sizeof d);
+    cs_ct_wipe(&q, (long)sizeof q);
+    return 0;
+}
+
+/* Internal RFC 6979 deterministic P-256 ECDSA core shared by public signing and test-only k check. */
+static int p256ct_sign_core(const unsigned char priv32[32], const unsigned char hash32[32],
+                            unsigned char r32[32], unsigned char s32[32], unsigned char k32_opt[32]) {
+    p256_fe d, z, zred, k, r, s, dm, zm, km, kinv, rm, sm, ax, ay;
+    p256_pt g, rpt;
+    unsigned char x_oct[32], h_oct[32], K[32], V[32], z0 = 0x00, z1 = 0x01;
+    unsigned char msg_cat[65];
+    int i, tries;
+
+    if (!priv32 || !hash32) return -EINVAL;
+    if (!k32_opt && (!r32 || !s32)) return -EINVAL;
+
+    fe_from_be(&d, priv32);
+    if (ct_is_zero8(&d) || ct_gte8(&d, &P256_N)) {
+        cs_ct_wipe(&d, (long)sizeof d);
+        return -EINVAL;
+    }
+
+    /* bits2octets(h1): reduce hash32 mod n */
+    fe_from_be(&z, hash32);
+    {
+        unsigned bw = ct_sub8(&zred, &z, &P256_N);
+        ct_cmov8(&z, &zred, 1U - bw);
+    }
+    fe_to_be(x_oct, &d);
+    fe_to_be(h_oct, &z);
+
+    /* RFC 6979 sec.3.2 steps b..g */
+    for (i = 0; i < 32; i++) { V[i] = 0x01; K[i] = 0x00; }
+
+    /* Step d: K = HMAC_K(V || 0x00 || int2octets(x) || bits2octets(h1)) */
+    msg_cat[0] = 0x00;
+    for (i = 0; i < 32; i++) { msg_cat[1 + i] = x_oct[i]; msg_cat[33 + i] = h_oct[i]; }
+    hmac_sha256_3(K, V, 32, msg_cat, 65, 0, 0, K);
+    /* Step e: V = HMAC_K(V) */
+    hmac_sha256_3(K, V, 32, 0, 0, 0, 0, V);
+    /* Step f: K = HMAC_K(V || 0x01 || int2octets(x) || bits2octets(h1)) */
+    msg_cat[0] = 0x01;
+    hmac_sha256_3(K, V, 32, msg_cat, 65, 0, 0, K);
+    /* Step g: V = HMAC_K(V) */
+    hmac_sha256_3(K, V, 32, 0, 0, 0, 0, V);
+
+    pt_generator(&g);
+    fn_to_mont(&dm, &d);
+    fn_to_mont(&zm, &z);
+
+    for (tries = 0; tries < 64; tries++) {
+        /* Step h1/h2: V = HMAC_K(V); T = V (qlen == hlen == 256 bits) */
+        hmac_sha256_3(K, V, 32, 0, 0, 0, 0, V);
+        fe_from_be(&k, V);
+
+        if (!ct_is_zero8(&k) && !ct_gte8(&k, &P256_N)) {
+            /* Compute R = k * G, r = Rx mod n */
+            pt_scalarmult(&rpt, &k, &g);
+            pt_to_affine(&ax, &ay, &rpt);
+            {
+                p256_fe tmp;
+                unsigned bw = ct_sub8(&tmp, &ax, &P256_N);
+                r = ax;
+                ct_cmov8(&r, &tmp, 1U - bw);
+            }
+            if (!ct_is_zero8(&r)) {
+                /* s = k^-1 * (z + r * d) mod n */
+                fn_to_mont(&km, &k);
+                fn_inv(&kinv, &km);
+                fn_to_mont(&rm, &r);
+                fn_mul(&sm, &rm, &dm);
+                fn_add(&sm, &sm, &zm);
+                fn_mul(&sm, &sm, &kinv);
+                fn_from_mont(&s, &sm);
+                if (!ct_is_zero8(&s)) {
+                    if (r32) fe_to_be(r32, &r);
+                    if (s32) fe_to_be(s32, &s);
+                    if (k32_opt) fe_to_be(k32_opt, &k);
+                    goto ok;
+                }
+            }
+        }
+        /* Step h3: K = HMAC_K(V || 0x00); V = HMAC_K(V) */
+        hmac_sha256_3(K, V, 32, &z0, 1, 0, 0, K);
+        hmac_sha256_3(K, V, 32, 0, 0, 0, 0, V);
+        (void)z1;
+    }
+
+    cs_ct_wipe(&d, (long)sizeof d);
+    cs_ct_wipe(&k, (long)sizeof k);
+    cs_ct_wipe(&dm, (long)sizeof dm);
+    cs_ct_wipe(&km, (long)sizeof km);
+    cs_ct_wipe(&kinv, (long)sizeof kinv);
+    cs_ct_wipe(x_oct, 32);
+    cs_ct_wipe(K, 32);
+    cs_ct_wipe(V, 32);
+    cs_ct_wipe(msg_cat, 65);
+    return -EIO;
+
+ok:
+    cs_ct_wipe(&d, (long)sizeof d);
+    cs_ct_wipe(&k, (long)sizeof k);
+    cs_ct_wipe(&dm, (long)sizeof dm);
+    cs_ct_wipe(&km, (long)sizeof km);
+    cs_ct_wipe(&kinv, (long)sizeof kinv);
+    cs_ct_wipe(&rpt, (long)sizeof rpt);
+    cs_ct_wipe(x_oct, 32);
+    cs_ct_wipe(K, 32);
+    cs_ct_wipe(V, 32);
+    cs_ct_wipe(msg_cat, 65);
+    return 0;
+}
+
+/* Public RFC 6979 deterministic ECDSA P-256/SHA-256 signature over 32-byte digest HASH32.
+ * Outputs ONLY 32-byte big-endian (r32, s32); nonce k is never exposed by public signing APIs. */
+int cs_p256ct_sign_raw(const unsigned char priv32[32], const unsigned char hash32[32],
+                       unsigned char r32[32], unsigned char s32[32]) {
+    if (!r32 || !s32) return -EINVAL;
+    return p256ct_sign_core(priv32, hash32, r32, s32, 0);
+}
+
+/* INTERNAL TEST-VECTOR HELPER ONLY (forbidden outside pkgs/crypto/; enforced by static guard).
+ * Computes the RFC 6979 nonce k for verifying Appendix A.2.5 vectors in check-p256ct.cx. */
+int p256ct_rfc6979_k(const unsigned char priv32[32], const unsigned char hash32[32],
+                     unsigned char k32[32]) {
+    if (!k32) return -EINVAL;
+    return p256ct_sign_core(priv32, hash32, 0, 0, k32);
+}
+
+static long der_put_uint(unsigned char *out, long cap, const unsigned char v[32]) {
+    long off = 0, len, need_pad;
+    while (off < 31 && v[off] == 0) off++;
+    need_pad = (v[off] & 0x80) ? 1 : 0;
+    len = (32 - off) + need_pad;
+    if (2 + len > cap) return -ERANGE;
+    out[0] = 0x02;
+    out[1] = (unsigned char)len;
+    if (need_pad) out[2] = 0x00;
+    {
+        long i;
+        for (i = 0; i < 32 - off; i++) out[2 + need_pad + i] = v[off + i];
+    }
+    return 2 + len;
+}
+
+int cs_p256ct_sign_der(const unsigned char priv32[32], const unsigned char hash32[32],
+                       unsigned char *der, long cap, long *der_len) {
+    unsigned char r[32], s[32], body[72];
+    long rn, sn, total;
+    int rc;
+    if (!der || !der_len) return -EINVAL;
+    rc = cs_p256ct_sign_raw(priv32, hash32, r, s);
+    if (rc != 0) return rc;
+    rn = der_put_uint(body, (long)sizeof body, r);
+    if (rn < 0) return (int)rn;
+    sn = der_put_uint(body + rn, (long)sizeof body - rn, s);
+    if (sn < 0) return (int)sn;
+    total = rn + sn;
+    if (2 + total > cap) return -ERANGE;
+    der[0] = 0x30;
+    der[1] = (unsigned char)total;
+    {
+        long i;
+        for (i = 0; i < total; i++) der[2 + i] = body[i];
+    }
+    *der_len = 2 + total;
+    return 0;
+}

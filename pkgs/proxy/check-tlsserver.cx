@@ -1,0 +1,423 @@
+/* Unit tests for proxy.tlsserver:
+ *   1. Static guard: tlsserver.cx NEVER imports crypto.bn, crypto.p256, or crypto.tls13
+ *   2. RFC 8448 sec.3 server key-schedule & ServerHello byte-for-byte verification
+ *   3. Full in-memory px tlsclient <-> px tlsserver TLS 1.3 handshake (P-256 CA chain + pin + app echo + close_notify)
+ *   4. Full Ed25519 TLS 1.3 server handshake & CertificateVerify signature verification via crypto.ed25519sign
+ *   5. Non-TLS probe (HTTP GET) returns PX_TLSS_ERR_NON_TLS with consumed == 0 (probe-fallback ready)
+ *   6. TLS 1.2-only ClientHello returns PX_TLSS_ERR_NOT_TLS13 with consumed == 0
+ *   7. Tampered client Finished rejected with PX_TLSS_ERR_VERIFY
+ *   8. Missing matching sigalg rejected with PX_TLSS_ERR_SIGALG
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use crypto.ct
+#pragma cx use crypto.b64
+#pragma cx use crypto.sha256
+#pragma cx use crypto.x25519
+#pragma cx use crypto.ed25519sign
+#pragma cx use http.x509chain
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
+#pragma cx use proxy.tlsclient
+
+static long load_file(const char *path, unsigned char *buf, long cap) {
+    int fd = sy_open_read(path);
+    long sz;
+    if (fd < 0) return -1;
+    sz = sy_reg_size(fd);
+    if (sz <= 0 || sz > cap || sy_read_full(fd, buf, sz) != 0) { sy_close(fd); return -1; }
+    sy_close(fd);
+    return sz;
+}
+
+static int hexeq(const unsigned char *b, long n, const char *hex) {
+    unsigned char tmp[128];
+    long hl = tx_len(hex, 256);
+    if (hl != 2 * n || n > 128) return 0;
+    if (cs_hex_decode(hex, hl, tmp, 128) != n) return 0;
+    return cs_ct_eq(b, tmp, n);
+}
+
+typedef struct {
+    px_tls_srv *srv;
+    unsigned char s2c[32768];
+    long s2c_off, s2c_len;
+    unsigned char c2s[32768];
+    long c2s_len;
+    int srv_err;
+} mem_pipe;
+
+static int mp_write(void *ctx, const unsigned char *buf, long n, long end_ms) {
+    mem_pipe *mp = (mem_pipe *)ctx;
+    unsigned char tx[32768], app[64];
+    long cons = 0, tx_len = 0, app_len = 0;
+    int rc;
+    (void)end_ms;
+    if (mp->c2s_len + n > (long)sizeof mp->c2s) return -ENOBUFS;
+    mm_copy(mp->c2s + mp->c2s_len, (long)sizeof mp->c2s - mp->c2s_len, buf, n);
+    mp->c2s_len += n;
+    rc = px_tlss_feed_net(mp->srv, mp->c2s, mp->c2s_len, &cons, tx, (long)sizeof tx, &tx_len, app, 64, &app_len);
+    if (rc != 0) { mp->srv_err = rc; return rc; }
+    if (cons > 0) {
+        long rem = mp->c2s_len - cons;
+        if (rem > 0) mm_move(mp->c2s, (long)sizeof mp->c2s, mp->c2s + cons, rem);
+        mp->c2s_len = rem;
+    }
+    if (tx_len > 0) {
+        if (mp->s2c_len + tx_len > (long)sizeof mp->s2c) return -ENOBUFS;
+        mm_copy(mp->s2c + mp->s2c_len, (long)sizeof mp->s2c - mp->s2c_len, tx, tx_len);
+        mp->s2c_len += tx_len;
+    }
+    return 0;
+}
+
+static int mp_read(void *ctx, unsigned char *buf, long n, long end_ms) {
+    mem_pipe *mp = (mem_pipe *)ctx;
+    (void)end_ms;
+    if (mp->s2c_len - mp->s2c_off < n) return -EAGAIN;
+    mm_copy(buf, n, mp->s2c + mp->s2c_off, n);
+    mp->s2c_off += n;
+    return 0;
+}
+
+int main(void) {
+    static const unsigned char ca_priv[32] = {
+        0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01,
+        0x12,0x23,0x34,0x45,0x56,0x67,0x78,0x89,0x9a,0xab,0xbc,0xcd,0xde,0xef,0x01,0x02
+    };
+    static const unsigned char leaf_p256[32] = {
+        0x21,0x32,0x43,0x54,0x65,0x76,0x87,0x98,0xa9,0xba,0xcb,0xdc,0xed,0xfe,0x0f,0x10,
+        0x31,0x42,0x53,0x64,0x75,0x86,0x97,0xa8,0xb9,0xca,0xdb,0xec,0xfd,0x0e,0x1f,0x20
+    };
+    static const unsigned char leaf_ed[32] = {
+        0x9d,0x61,0xb1,0x9d,0xef,0xfd,0x5a,0x60,0xba,0x84,0x4a,0xf4,0x92,0xec,0x2c,0xc4,
+        0x44,0x49,0xc5,0x69,0x7b,0x32,0x69,0x19,0x70,0x3b,0xac,0x03,0x1c,0xae,0x7f,0x60
+    };
+    static const unsigned char ip127[4] = {127, 0, 0, 1};
+    unsigned char ca_der[2048], leaf_der[2048], ed_der[2048], kder[256];
+    long ca_len = 0, leaf_len = 0, ed_len = 0, klen = 0;
+    char ca_pem[4096], chain_pem[8192], key_pem[1024], ed_pem[4096], ed_key_pem[1024];
+    long ca_plen = 0, l_plen = 0, k_plen = 0, ed_plen = 0, edk_plen = 0;
+    px_tls_cred p256_cred, ed_cred;
+
+    tk_begin("tlsserver.");
+
+    /* 1. Static guard: tlsserver.cx must NEVER import crypto.bn, crypto.p256, or crypto.tls13 */
+    {
+        int fd = sy_open_read("pkgs/proxy/tlsserver.cx");
+        char *src = (char *)mm_zalloc(65536);
+        long n = (fd >= 0 && src) ? sy_read(fd, src, 65535) : -1;
+        if (fd >= 0) sy_close(fd);
+        tk_ok(n > 0 && src != 0 &&
+              !tk_has(src, "use crypto.bn") &&
+              !tk_has(src, "use crypto.p256\n") &&
+              !tk_has(src, "use crypto.tls13"),
+              "static-guard-no-nonct-imports");
+        if (src) mm_free(src);
+    }
+
+    /* Build P-256 CA + Leaf and Ed25519 Leaf credentials in memory */
+    px_x509_build_cert(PX_KEY_P256, ca_priv, "px-test-ca", 0, 0, 1, 1,
+                       "250101000000Z", "450101000000Z",
+                       PX_KEY_P256, 0, 0, ca_der, (long)sizeof ca_der, &ca_len);
+    px_x509_build_cert(PX_KEY_P256, leaf_p256, "localhost", "localhost", ip127, 0, 2,
+                       "250101000000Z", "450101000000Z",
+                       PX_KEY_P256, ca_priv, "px-test-ca", leaf_der, (long)sizeof leaf_der, &leaf_len);
+    px_pem_encode("CERTIFICATE", ca_der, ca_len, ca_pem, (long)sizeof ca_pem, &ca_plen);
+    px_pem_encode("CERTIFICATE", leaf_der, leaf_len, chain_pem, (long)sizeof chain_pem, &l_plen);
+    mm_copy(chain_pem + l_plen, (unsigned long)(sizeof chain_pem - (unsigned long)l_plen), ca_pem, (unsigned long)ca_plen + 1);
+    px_pkcs8_encode(PX_KEY_P256, leaf_p256, kder, (long)sizeof kder, &klen);
+    px_pem_encode("PRIVATE KEY", kder, klen, key_pem, (long)sizeof key_pem, &k_plen);
+    tk_ok(px_tls_cred_load_mem(&p256_cred, chain_pem, l_plen + ca_plen, key_pem, k_plen) == 0,
+          "load-runtime-p256-cred");
+
+    px_x509_build_cert(PX_KEY_ED25519, leaf_ed, "ed.local", "ed.local", 0, 0, 3,
+                       "250101000000Z", "450101000000Z",
+                       PX_KEY_ED25519, 0, 0, ed_der, (long)sizeof ed_der, &ed_len);
+    px_pem_encode("CERTIFICATE", ed_der, ed_len, ed_pem, (long)sizeof ed_pem, &ed_plen);
+    px_pkcs8_encode(PX_KEY_ED25519, leaf_ed, kder, (long)sizeof kder, &klen);
+    px_pem_encode("PRIVATE KEY", kder, klen, ed_key_pem, (long)sizeof ed_key_pem, &edk_plen);
+    tk_ok(px_tls_cred_load_mem(&ed_cred, ed_pem, ed_plen, ed_key_pem, edk_plen) == 0,
+          "load-runtime-ed25519-cred");
+
+    /* 2. RFC 8448 sec.3 verification: feed official rfc-ch.bin with RFC 8448 server_priv and server_random
+     *    and verify our server produces the EXACT RFC 8448 ServerHello and c_hs/s_hs traffic secrets & keys! */
+    {
+        static const unsigned char rfc_srv_priv[32] = {
+            0xb1, 0x58, 0x0e, 0xea, 0xdf, 0x6d, 0xd5, 0x89, 0xb8, 0xef, 0x4f, 0x2d, 0x56, 0x52, 0x57, 0x8c,
+            0xc8, 0x10, 0xe9, 0x98, 0x01, 0x91, 0xec, 0x8d, 0x05, 0x83, 0x08, 0xce, 0xa2, 0x16, 0xa2, 0x1e
+        };
+        unsigned char rfc_ch[512], rfc_sh[512], ch_rec[520];
+        unsigned char *tx = (unsigned char *)mm_alloc(32768);
+        unsigned char app[64];
+        long n_ch = load_file("pkgs/crypto/fixtures/tls/rfc-ch.bin", rfc_ch, 512);
+        long n_sh = load_file("pkgs/crypto/fixtures/tls/rfc-sh.bin", rfc_sh, 512);
+        long cons = 0, tx_len = 0, app_len = 0;
+        px_tls_srv srv;
+        tk_ok(n_ch == 196 && n_sh == 90, "rfc8448-load-ch-sh");
+        /* Wrap rfc-ch.bin in a TLS 1.2 legacy plaintext record */
+        ch_rec[0] = 22; ch_rec[1] = 0x03; ch_rec[2] = 0x01;
+        ch_rec[3] = (unsigned char)(n_ch >> 8); ch_rec[4] = (unsigned char)(n_ch & 0xff);
+        mm_copy(ch_rec + 5, (unsigned long)n_ch, rfc_ch, (unsigned long)n_ch);
+
+        px_tlss_init(&srv, &p256_cred);
+        /* Use RFC 8448 server_random directly from rfc-sh.bin[6..37] and server_priv */
+        px_tlss_set_hooks(&srv, rfc_srv_priv, rfc_sh + 6);
+        tk_ok(px_tlss_feed_net(&srv, ch_rec, 5 + n_ch, &cons, tx, 32768, &tx_len, app, 64, &app_len) == 0 &&
+              cons == 5 + n_ch && srv.state == PX_TLSS_WAIT_CFIN,
+              "rfc8448-server-accept-ch");
+        /* Exact byte-for-byte ServerHello match against RFC 8448 sec.3! */
+        tk_ok(tx_len > 5 + n_sh && tx[0] == 22 &&
+              (((long)tx[3] << 8) | (long)tx[4]) == n_sh &&
+              cs_ct_eq(tx + 5, rfc_sh, n_sh),
+              "rfc8448-exact-serverhello-bytes");
+        /* Exact RFC 8448 sec.3 handshake traffic secrets & AEAD keys/IVs */
+        tk_ok(hexeq(srv.c_hs_secret, 32, "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21") &&
+              hexeq(srv.s_hs_secret, 32, "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38") &&
+              hexeq(srv.s_hs_k.key, 16, "3fce516009c21727d0f2e4e86ee403bc") &&
+              hexeq(srv.s_hs_k.iv, 12, "5d313eb2671276ee13000b30") &&
+              hexeq(srv.c_hs_k.key, 16, "dbfaa693d1762c5b666af5d950258d01") &&
+              hexeq(srv.c_hs_k.iv, 12, "5bd3c71b836e0b76bb73265f"),
+              "rfc8448-exact-handshake-secrets-and-keys");
+        px_tlss_free(&srv);
+        mm_free(tx);
+    }
+
+    /* 3. Full live in-memory px tlsclient <-> px tlsserver handshake (P-256 CA chain + bidirectional data + close) */
+    {
+        px_tls_t *cli = (px_tls_t *)mm_zalloc(sizeof(px_tls_t));
+        px_tls_srv srv;
+        px_tls_opts_t opts;
+        px_tls_test_hooks_t chooks;
+        mem_pipe *mp = (mem_pipe *)mm_zalloc(sizeof(mem_pipe));
+        unsigned char *c2s = (unsigned char *)mm_alloc(32768);
+        unsigned char *s2c = (unsigned char *)mm_alloc(32768);
+        unsigned char app_s[1024], app_c[1024];
+        long cons = 0, tx_n = 0, app_sn = 0, app_cn = 0, pcons = 0;
+        int eof = 0, i;
+        char ca_path[128];
+        /* Write temp CA PEM to verify real file-based CA chain verification */
+        mm_copy(ca_path, 128, "/tmp/px-tlss-ca.pem", 20);
+        sy_write_file(ca_path, ca_pem, ca_plen, 0600);
+
+        mm_fill(&chooks, sizeof chooks, 0, sizeof chooks);
+        chooks.enabled = 1;
+        for (i = 0; i < 32; i++) { chooks.priv[i] = (unsigned char)(0x55 + i); chooks.rand[i] = (unsigned char)(0xa0 + i); }
+        chooks.now_s = 1780272000L; /* 2026-06-01 */
+
+        mm_fill(&opts, sizeof opts, 0, sizeof opts);
+        opts.host = "localhost";
+        opts.sni = "localhost";
+        opts.ca_path = ca_path;
+        opts.secure = 1;
+        opts.timeout_ms = 5000;
+        opts.hooks = &chooks;
+
+        px_tls_init(cli);
+        px_tlss_init(&srv, &p256_cred);
+        mp->srv = &srv;
+
+        /* Complete 1-RTT TLS 1.3 handshake between px tlsclient and px tlsserver */
+        tk_ok(px_tls_handshake_io(cli, mp_read, mp_write, mp, &opts) == 0 &&
+              cli->connected == 1 && srv.state == PX_TLSS_OPEN &&
+              mm_same(srv.sni, "localhost", 10),
+              "live-tlsclient-tlsserver-p256-ca-handshake");
+
+        /* Bidirectional encrypted application data */
+        {
+            const char *msg_c = "hello-from-px-tlsclient-over-tls13";
+            const char *msg_s = "reply-from-px-tlsserver-p256ct-ok!";
+            long n1 = px_tls_seal_app(cli, (const unsigned char *)msg_c, 34, c2s, 32768, &pcons);
+            tk_ok(n1 > 34 && pcons == 34 &&
+                  px_tlss_feed_net(&srv, c2s, n1, &cons, s2c, 32768, &tx_n, app_s, 1024, &app_sn) == 0 &&
+                  app_sn == 34 && mm_same(app_s, msg_c, 34),
+                  "live-app-c2s-decrypt");
+            long n2 = px_tlss_seal_app(&srv, (const unsigned char *)msg_s, 34, s2c, 32768);
+            tk_ok(n2 > 34 &&
+                  px_tls_feed_net(cli, s2c, n2, app_c, 1024, &cons, &app_cn, &eof) == 0 &&
+                  app_cn == 34 && mm_same(app_c, msg_s, 34),
+                  "live-app-s2c-decrypt");
+            /* Server close_notify */
+            long nc = px_tlss_seal_close(&srv, s2c, 32768);
+            tk_ok(nc > 16 &&
+                  px_tls_feed_net(cli, s2c, nc, app_c, 1024, &cons, &app_cn, &eof) == 0 &&
+                  eof == 1,
+                  "live-close-notify");
+        }
+
+        sy_unlink(ca_path);
+        px_tls_wipe(cli);
+        mm_free(cli);
+        px_tlss_free(&srv);
+        mm_free(mp);
+        mm_free(c2s);
+        mm_free(s2c);
+    }
+
+    /* 4. Ed25519 TLS 1.3 server handshake: build ClientHello offering sigalg 0x0807 (ed25519),
+     *    decrypt server flight, verify CertificateVerify Ed25519 signature via cs_ed25519_verify! */
+    {
+        unsigned char cpriv[32], cpub[32], ch_rec[256], *tx = (unsigned char *)mm_alloc(32768);
+        unsigned char app[64];
+        long cons = 0, tx_len = 0, app_len = 0;
+        px_tls_srv srv;
+        int i;
+        for (i = 0; i < 32; i++) cpriv[i] = (unsigned char)(0x40 + i);
+        cs_x25519_base(cpriv, cpub);
+        /* Build minimal TLS 1.3 ClientHello with ChaCha20-Poly1305 (0x1303) + X25519 + sigalg ed25519 (0x0807) */
+        {
+            long p = 5 + 4, ext_pos, ext_len, body_len;
+            ch_rec[5] = 1;
+            ch_rec[p++] = 0x03; ch_rec[p++] = 0x03;
+            for (i = 0; i < 32; i++) ch_rec[p++] = (unsigned char)(i + 1);
+            ch_rec[p++] = 0; /* sid len */
+            ch_rec[p++] = 0; ch_rec[p++] = 2; ch_rec[p++] = 0x13; ch_rec[p++] = 0x03; /* CHACHA20 */
+            ch_rec[p++] = 1; ch_rec[p++] = 0; /* comp null */
+            ext_pos = p; p += 2;
+            /* supported_versions = 0x0304 */
+            ch_rec[p++] = 0x00; ch_rec[p++] = 0x2b; ch_rec[p++] = 0x00; ch_rec[p++] = 0x03;
+            ch_rec[p++] = 0x02; ch_rec[p++] = 0x03; ch_rec[p++] = 0x04;
+            /* key_share = x25519 */
+            ch_rec[p++] = 0x00; ch_rec[p++] = 0x33; ch_rec[p++] = 0x00; ch_rec[p++] = 38;
+            ch_rec[p++] = 0x00; ch_rec[p++] = 36;
+            ch_rec[p++] = 0x00; ch_rec[p++] = 0x1d; ch_rec[p++] = 0x00; ch_rec[p++] = 32;
+            mm_copy(ch_rec + p, 32, cpub, 32); p += 32;
+            /* signature_algorithms = ed25519 (0x0807) */
+            ch_rec[p++] = 0x00; ch_rec[p++] = 0x0d; ch_rec[p++] = 0x00; ch_rec[p++] = 4;
+            ch_rec[p++] = 0x00; ch_rec[p++] = 2; ch_rec[p++] = 0x08; ch_rec[p++] = 0x07;
+            ext_len = p - (ext_pos + 2);
+            ch_rec[ext_pos] = (unsigned char)(ext_len >> 8); ch_rec[ext_pos + 1] = (unsigned char)(ext_len & 0xff);
+            body_len = p - 9;
+            ch_rec[6] = 0; ch_rec[7] = (unsigned char)(body_len >> 8); ch_rec[8] = (unsigned char)(body_len & 0xff);
+            ch_rec[0] = 22; ch_rec[1] = 0x03; ch_rec[2] = 0x01;
+            ch_rec[3] = (unsigned char)((p - 5) >> 8); ch_rec[4] = (unsigned char)((p - 5) & 0xff);
+
+            px_tlss_init(&srv, &ed_cred);
+            tk_ok(px_tlss_feed_net(&srv, ch_rec, p, &cons, tx, 32768, &tx_len, app, 64, &app_len) == 0 &&
+                  srv.state == PX_TLSS_WAIT_CFIN && srv.suite == PX_TLSS_SUITE_CHACHA20,
+                  "ed25519-chacha20-server-flight");
+
+            /* Decrypt server's encrypted handshake flight and verify Ed25519 CertificateVerify signature */
+            {
+                long sh_rlen = 5 + (((long)tx[3] << 8) | (long)tx[4]);
+                px_tlss_keys shk;
+                unsigned char plain[8192];
+                long plen = 0;
+                int itype = 0, cv_ok = 0;
+                tlss_make_keys(srv.s_hs_secret, srv.suite, &shk);
+                if (sh_rlen < tx_len &&
+                    tlss_record_open(&shk, tx + sh_rlen, tx_len - sh_rlen, plain, (long)sizeof plain, &plen, &itype) == 0 &&
+                    itype == 22) {
+                    /* Walk EE -> Cert -> CV in plain[0..plen) and compute Transcript(CH || SH || EE || Cert) */
+                    cs_sha256_t tr_cv;
+                    unsigned char th_cv[32], cv_in[130];
+                    long off = 0;
+                    cs_sha256_init(&tr_cv);
+                    cs_sha256_update(&tr_cv, ch_rec + 5, p - 5);
+                    cs_sha256_update(&tr_cv, tx + 5, sh_rlen - 5);
+                    while (off + 4 <= plen) {
+                        unsigned mtype = plain[off];
+                        long mlen = 4 + (((long)plain[off + 1] << 16) | ((long)plain[off + 2] << 8) | (long)plain[off + 3]);
+                        if (off + mlen > plen) break;
+                        if (mtype == 15) { /* CertificateVerify */
+                            unsigned alg = ((unsigned)plain[off + 4] << 8) | (unsigned)plain[off + 5];
+                            long slen = ((long)plain[off + 6] << 8) | (long)plain[off + 7];
+                            cs_sha256_final(&tr_cv, th_cv);
+                            mm_fill(cv_in, 64, 0x20, 64);
+                            mm_copy(cv_in + 64, 33, "TLS 1.3, server CertificateVerify", 33);
+                            cv_in[97] = 0x00;
+                            mm_copy(cv_in + 98, 32, th_cv, 32);
+                            if (alg == 0x0807U && slen == 64 &&
+                                cs_ed25519_verify(ed_cred.pub, cv_in, 130, plain + off + 8) == 0) {
+                                cv_ok = 1;
+                            }
+                            break;
+                        }
+                        cs_sha256_update(&tr_cv, plain + off, mlen);
+                        off += mlen;
+                    }
+                }
+                tk_ok(cv_ok == 1, "ed25519-certverify-signature-verified");
+            }
+
+            /* Feed a matching client Finished sealed with srv.c_hs_k? Verify via server's own c_hs_secret! */
+            {
+                unsigned char cfin[36], cfin_rec[128];
+                px_tlss_keys ck = srv.c_hs_k;
+                long rn;
+                cfin[0] = 20; cfin[1] = 0; cfin[2] = 0; cfin[3] = 32;
+                tlss_finished_mac(srv.c_hs_secret, srv.th_sfin, cfin + 4);
+                /* First test: tamper 1 bit -> must reject */
+                cfin[35] ^= 0x01;
+                {
+                    px_tls_srv bad_srv = srv;
+                    px_tlss_keys ck_bad = bad_srv.c_hs_k;
+                    rn = tlss_record_seal(&ck_bad, 22, cfin, 36, cfin_rec, (long)sizeof cfin_rec);
+                    tk_ok(px_tlss_feed_net(&bad_srv, cfin_rec, rn, &cons, tx, 32768, &tx_len, app, 64, &app_len) == PX_TLSS_ERR_VERIFY,
+                          "reject-tampered-client-finished");
+                }
+                /* Now restore valid client Finished -> must transition to OPEN */
+                cfin[35] ^= 0x01;
+                rn = tlss_record_seal(&ck, 22, cfin, 36, cfin_rec, (long)sizeof cfin_rec);
+                tk_ok(px_tlss_feed_net(&srv, cfin_rec, rn, &cons, tx, 32768, &tx_len, app, 64, &app_len) == 0 &&
+                      srv.state == PX_TLSS_OPEN,
+                      "ed25519-server-complete-handshake");
+            }
+            px_tlss_free(&srv);
+
+            /* Same ClientHello (only ed25519 sigalg) against P-256 server must fail with PX_TLSS_ERR_SIGALG */
+            px_tlss_init(&srv, &p256_cred);
+            tk_ok(px_tlss_feed_net(&srv, ch_rec, p, &cons, tx, 32768, &tx_len, app, 64, &app_len) == PX_TLSS_ERR_SIGALG &&
+                  cons == 0,
+                  "reject-missing-matching-sigalg");
+            px_tlss_free(&srv);
+        }
+        mm_free(tx);
+    }
+
+    /* 5. Probe fallback detection: plaintext HTTP GET & TLS 1.2-only ClientHello leave consumed == 0 */
+    {
+        px_tls_srv srv;
+        unsigned char tx[256], app[64];
+        long cons = 99, tx_len = 0, app_len = 0;
+        const char *http_probe = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        px_tlss_init(&srv, &p256_cred);
+        tk_ok(px_tlss_feed_net(&srv, (const unsigned char *)http_probe, tx_len = 37, &cons,
+                               tx, 256, &tx_len, app, 64, &app_len) == PX_TLSS_ERR_NON_TLS &&
+              cons == 0,
+              "non-tls-http-probe-unconsumed");
+        px_tlss_free(&srv);
+
+        /* TLS 1.2-only ClientHello (no supported_versions 0x0304) */
+        {
+            unsigned char ch12[64];
+            long p = 5 + 4;
+            int i;
+            mm_fill(ch12, sizeof ch12, 0, sizeof ch12);
+            ch12[5] = 1;
+            ch12[p++] = 0x03; ch12[p++] = 0x03;
+            for (i = 0; i < 32; i++) ch12[p++] = (unsigned char)i;
+            ch12[p++] = 0; /* sid */
+            ch12[p++] = 0; ch12[p++] = 2; ch12[p++] = 0xc0; ch12[p++] = 0x2f; /* TLS 1.2 suite */
+            ch12[p++] = 1; ch12[p++] = 0; /* comp */
+            ch12[6] = 0; ch12[7] = 0; ch12[8] = (unsigned char)(p - 9);
+            ch12[0] = 22; ch12[1] = 0x03; ch12[2] = 0x01;
+            ch12[3] = 0; ch12[4] = (unsigned char)(p - 5);
+            px_tlss_init(&srv, &p256_cred);
+            cons = 99;
+            tk_ok(px_tlss_feed_net(&srv, ch12, p, &cons, tx, 256, &tx_len, app, 64, &app_len) == PX_TLSS_ERR_NOT_TLS13 &&
+                  cons == 0,
+                  "tls12-only-ch-refused-unconsumed");
+            px_tlss_free(&srv);
+        }
+    }
+
+    px_tls_cred_free(&p256_cred);
+    px_tls_cred_free(&ed_cred);
+    return tk_end("TLSSERVER", 0);
+}

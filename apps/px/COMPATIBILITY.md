@@ -18,9 +18,9 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 | Multi-hop forward chains | `-F socks5://... -F socks4a://... -F http://... -F sni://...` | P1 / P2b-1 | Up to 8 hops; remote DNS preserved on final hop |
 | TLS 1.3 client transports | `-F tls://`, `https://`, `socks5+tls://`, `http+tls://` | P2a | TLS 1.3 only; fail-closed by default; `sni`/`ca`/`pin`/`secure` |
 | WebSocket client & server transports | `-L/-F ws://`, `socks5+ws://`, `http+ws://` | P2a / P2b-1 | RFC 6455 client & server; client masks with `sy_random`, server refuses unmasked client frames; `path`/`host`; PING->PONG |
-| WSS client transports | `-F wss://`, `socks5+wss://`, `http+wss://` | P2a | RFC 6455 over TLS 1.3; supports multi-hop nesting |
+| WSS client & server transports | `-L/-F wss://`, `socks5+wss://`, `http+wss://` | P2a / P2c | RFC 6455 over TLS 1.3; supports multi-hop client & server nesting |
+| TLS 1.3 server (`-L tls/https/wss`) | `-L tls://`, `https://`, `socks5+tls://`, `http+tls://`, `*+wss://` | P2c | RFC 8446 TLS 1.3 only; constant-time Ed25519 (RFC 8032) & P-256 ECDSA (RFC 6979); unencrypted PKCS#8/SEC1 PEM (`cert=`/`key=` required; no auto self-signed); optional `fallback=host:port` probe fallback |
 | Relay / `rudp` | `-L/-F relay://`, `-L rudp://` | P2b-2 | Paused pending public wire-format specification confirmation (strict clean-room; no source reverse-engineering) |
-| TLS server (`-L tls/https/wss`) | `-L socks5+tls://...` | P2c | Planned (constant-time signing + RFC 8032/6979/8448 vectors) |
 
 ## Behavioral Differences from GOST v3
 
@@ -41,6 +41,6 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 
 ## Platform & L0 Constraints
 
-- **Linux x86_64**: verified on `cx v0.5.124` (all unit tests + offline P1 & P2a loopback E2E) and floor `unisacc v0.2.16` (`ports-native` green).
+- **Linux x86_64**: verified on `cx v0.5.124` (all unit tests + offline P1, P2a, P2b-1, P2c loopback E2E) and floor `cx v0.5.123` (`ports-native` green).
 - **Windows x86_64**: P2a client TLS/WS uses L0 `sy_random` and non-blocking `sysx.net`/`sy_poll`; Windows runtime support awaits L0 `std` additions (`BCryptGenRandom`, non-blocking Winsock, `WSAPoll` scaling) scheduled for `cx v0.5.126`–`v0.5.127`.
 - **`sy_poll` capacity**: current L0 `SY_POLL_MAX = 64` caps `px` default `--max-conns` to 24 concurrent TCP tunnels until `sy_poll` scales.

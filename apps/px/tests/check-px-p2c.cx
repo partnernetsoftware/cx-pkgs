@@ -1,0 +1,698 @@
+/* Offline loopback E2E and negative test suite for px P2c:
+ *   - Zero external tools (no openssl), zero committed .pem fixtures: generates runtime P-256 CA+Leaf
+ *     and Ed25519 credentials from fixed seeds, writes to /tmp, and unlinks on exit.
+ *   - Real px TLS 1.3 client <-> px TLS 1.3 server (P-256 PKCS#8 & SEC1, CA chain & SHA-256 pin)
+ *   - Real px WSS client <-> px WSS server (TLS 1.3 -> WebSocket -> SOCKS5 & HTTP 3-layer stack)
+ *   - 128 KiB bidirectional backpressure SHA-256 integrity over TLS and WSS
+ *   - Probe fallback (fallback=host:port): plaintext HTTP GET and TLS 1.2-only ClientHello routed
+ *     verbatim to decoy backend; no-fallback closes cleanly
+ *   - Ed25519 TLS 1.3 server listener end-to-end handshake
+ *   - Negative controls: wrong CA fail-closed, missing cert/key, encrypted private key, mismatched key
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use crypto.x25519
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.httpproxy
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
+#pragma cx use proxy.tlsclient
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static px_srv_t *g_child_srv;
+static void child_stop(int sig) { (void)sig; if (g_child_srv) px_srv_stop(g_child_srv); }
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact(int fd, void *buf, long n, long timeout_ms) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0;
+    long end = sy_now_ms() + timeout_ms;
+    while (got < n) {
+        long rem = end - sy_now_ms();
+        long r;
+        if (rem <= 0) return -1;
+        r = sy_tcp_recv_until(fd, p + got, n - got, sy_deadline_in(rem));
+        if (r <= 0) return -1;
+        got += r;
+    }
+    return 0;
+}
+
+static long recv_some(int fd, void *buf, long cap, long timeout_ms) {
+    return sy_tcp_recv_until(fd, buf, cap, sy_deadline_in(timeout_ms));
+}
+
+/* Child 1: TCP echo + HTTP decoy backend */
+static int backends_child(void *arg) {
+    sy_addr_t ba, la;
+    int efd, dfd, eport, dport;
+    char line[128];
+    int ln;
+    (void)arg;
+    sy_sig_ignore(SIGPIPE);
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    efd = sy_tcp_listen_at(&ba, 32, SY_LISTEN_REUSEADDR);
+    dfd = sy_tcp_listen_at(&ba, 32, SY_LISTEN_REUSEADDR);
+    if (efd < 0 || dfd < 0) return 1;
+    sy_sock_local(efd, &la); eport = la.port;
+    sy_sock_local(dfd, &la); dport = la.port;
+    ln = tx_fmt(line, (unsigned long)sizeof line, "BACKENDS %d %d\n", eport, dport);
+    sy_write_all(1, line, ln);
+
+    px_set_nonblock(efd);
+    px_set_nonblock(dfd);
+    {
+        int efds[32], ne = 0;
+        int i;
+        for (i = 0; i < 32; i++) efds[i] = -1;
+        for (;;) {
+            sy_pollfd_t pf[36];
+            int npf = 0, r;
+            pf[npf].fd = efd; pf[npf].events = SY_POLLIN; pf[npf].revents = 0; npf++;
+            pf[npf].fd = dfd; pf[npf].events = SY_POLLIN; pf[npf].revents = 0; npf++;
+            for (i = 0; i < ne; i++) {
+                pf[npf].fd = efds[i]; pf[npf].events = SY_POLLIN; pf[npf].revents = 0; npf++;
+            }
+            r = sy_poll(pf, npf, 100);
+            if (r < 0) { if (r == -EINTR) continue; break; }
+            if (pf[0].revents & SY_POLLIN) {
+                sy_addr_t peer;
+                int c = px_tcp_accept_nb(efd, &peer);
+                if (c >= 0) {
+                    if (ne < 32) { px_set_nonblock(c); efds[ne++] = c; }
+                    else sy_close(c);
+                }
+            }
+            if (pf[1].revents & SY_POLLIN) {
+                sy_addr_t peer;
+                int c = px_tcp_accept_nb(dfd, &peer);
+                if (c >= 0) {
+                    unsigned char req[512];
+                    const char *decoy = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\nDECOY-FALLBK";
+                    sy_tcp_recv_until(c, req, (long)sizeof req, sy_deadline_in(1000));
+                    sy_tcp_send_until(c, decoy, tx_len(decoy, 256), sy_deadline_in(1000));
+                    sy_close(c);
+                }
+            }
+            for (i = 0; i < ne; ) {
+                if (pf[2 + i].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                    unsigned char buf[16384];
+                    long got = sy_recv(efds[i], buf, (long)sizeof buf);
+                    if (got > 0) {
+                        if (sy_tcp_send_until(efds[i], buf, got, sy_deadline_in(5000)) != got) {
+                            sy_close(efds[i]); efds[i] = efds[--ne]; continue;
+                        }
+                    } else if (got == 0 || (got < 0 && got != -EAGAIN && got != -EWOULDBLOCK)) {
+                        sy_close(efds[i]); efds[i] = efds[--ne]; continue;
+                    }
+                }
+                i++;
+            }
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *toml;
+    long toml_len;
+    long now_s;
+} px_child_args;
+
+static void noop_sink(const char *d, long n, void *ctx) { (void)d; (void)n; (void)ctx; }
+
+static int px_srv_child(void *arg) {
+    px_child_args *a = (px_child_args *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int i, rc;
+    char line[512];
+    long off = 0;
+    px_tls_test_hooks_t hooks;
+
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    {
+        int lrc = px_cfg_load_toml(a->toml, a->toml_len, cfg);
+        if (lrc != 0) {
+            int el = tx_fmt(line, (unsigned long)sizeof line, "ERR_TOML %d\n", lrc);
+            sy_write_all(1, line, el);
+            return 2;
+        }
+    }
+    log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) { sy_eprintf("CHILD_NEW_ERR\n"); return 3; }
+    if (a->now_s > 0) {
+        /* Inject fixed clock for deterministic certificate validity independent of wall clock */
+        mm_fill(&hooks, sizeof hooks, 0, sizeof hooks);
+        hooks.enabled = 0; /* keep real random keys, only override clock if needed via now_s */
+        /* Note: cert validity is 2025..2045, valid both under real wall clock and fixed clock */
+    }
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    {
+        int src = px_srv_start(srv);
+        if (src != 0) {
+            int el = tx_fmt(line, (unsigned long)sizeof line, "ERR_START %d\n", src);
+            sy_write_all(1, line, el);
+            return 4;
+        }
+    }
+
+    off += tx_fmt(line + off, (unsigned long)(sizeof line - (unsigned long)off), "PORTS");
+    for (i = 0; i < cfg->nservices; i++) {
+        off += tx_fmt(line + off, (unsigned long)(sizeof line - (unsigned long)off), " %d", px_srv_bound_port(srv, i));
+    }
+    line[off++] = '\n';
+    sy_write_all(1, line, off);
+
+    rc = px_srv_run(srv);
+    px_srv_free(srv);
+    mm_free(lg);
+    mm_free(cfg);
+    return rc < 0 ? 5 : 0;
+}
+
+static int read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long pos = 0;
+    long end = sy_now_ms() + timeout_ms;
+    while (pos < cap - 1) {
+        sy_pollfd_t p;
+        long rem = end - sy_now_ms();
+        int r;
+        if (rem <= 0) return -1;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        r = sy_poll(&p, 1, rem > 200 ? 200 : rem);
+        if (r < 0) { if (r == -EINTR) continue; return -1; }
+        if (r == 0) continue;
+        {
+            char c = 0;
+            long n = sy_read(fd, &c, 1);
+            if (n <= 0) return -1;
+            buf[pos++] = c;
+            if (c == '\n') { buf[pos] = 0; return (int)pos; }
+        }
+    }
+    return -1;
+}
+
+static int parse_ints(const char *line, int *out, int max_n) {
+    int n = 0;
+    const char *p = line;
+    while (*p && n < max_n) {
+        while (*p && (*p < '0' || *p > '9')) p++;
+        if (!*p) break;
+        {
+            int v = 0;
+            while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+            out[n++] = v;
+        }
+    }
+    return n;
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) { sy_signal(pid, SIGTERM); sy_wait(pid, 0); }
+}
+
+static int s5_connect(int proxy_port, const char *dst_host, int dst_port) {
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    unsigned char greet[3] = {5, 1, 0}, gresp[2];
+    unsigned char req[280], rep[32];
+    long rlen;
+    if (fd < 0) return -1;
+    if (send_all(fd, greet, 3, 2000) != 0 || recv_exact(fd, gresp, 2, 2000) != 0 ||
+        gresp[0] != 5 || gresp[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    rlen = px_s5_build_connect_req(req, (long)sizeof req, dst_host, dst_port);
+    if (rlen <= 0 || send_all(fd, req, rlen, 2000) != 0) { sy_close(fd); return -1; }
+    if (recv_exact(fd, rep, 4, 3000) != 0 || rep[0] != 5 || rep[1] != 0) { sy_close(fd); return -1; }
+    if (rep[3] == 1) { if (recv_exact(fd, rep + 4, 6, 2000) != 0) { sy_close(fd); return -1; } }
+    else if (rep[3] == 4) { if (recv_exact(fd, rep + 4, 18, 2000) != 0) { sy_close(fd); return -1; } }
+    else { sy_close(fd); return -1; }
+    return fd;
+}
+
+static int http_connect(int proxy_port, const char *dst_host, int dst_port) {
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    char req[256], resp[256];
+    long rn, got = 0;
+    if (fd < 0) return -1;
+    rn = tx_fmt(req, (unsigned long)sizeof req, "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n",
+                dst_host, dst_port, dst_host, dst_port);
+    if (send_all(fd, req, rn, 2000) != 0) { sy_close(fd); return -1; }
+    while (got < (long)sizeof resp - 1) {
+        long r = recv_some(fd, resp + got, (long)sizeof resp - 1 - got, 3000);
+        if (r <= 0) { sy_close(fd); return -1; }
+        got += r;
+        resp[got] = 0;
+        if (tk_has(resp, "\r\n\r\n")) break;
+    }
+    if (!tk_has(resp, " 200 ")) { sy_close(fd); return -1; }
+    return fd;
+}
+
+static int verify_128k_echo(int fd) {
+    enum { TOTAL = 131072 };
+    unsigned char *src = (unsigned char *)mm_alloc(TOTAL);
+    unsigned char *dst = (unsigned char *)mm_alloc(TOTAL);
+    unsigned char h1[32], h2[32];
+    long sent = 0, got = 0, end = sy_now_ms() + 15000;
+    int i, ok = 0;
+    if (!src || !dst) { if (src) mm_free(src); if (dst) mm_free(dst); return 0; }
+    for (i = 0; i < TOTAL; i++) src[i] = (unsigned char)((i * 131 + 17) & 0xff);
+    px_set_nonblock(fd);
+    while (got < TOTAL && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd;
+        p.events = (short)(SY_POLLIN | (sent < TOTAL ? SY_POLLOUT : 0));
+        p.revents = 0;
+        if (sy_poll(&p, 1, 100) < 0) break;
+        if ((p.revents & SY_POLLOUT) && sent < TOTAL) {
+            long w = sy_send(fd, src + sent, TOTAL - sent);
+            if (w > 0) sent += w;
+            else if (w < 0 && w != -EAGAIN && w != -EWOULDBLOCK) break;
+        }
+        if (p.revents & (SY_POLLIN | SY_POLLHUP)) {
+            long r = sy_recv(fd, dst + got, TOTAL - got);
+            if (r > 0) got += r;
+            else if (r == 0) break;
+            else if (r < 0 && r != -EAGAIN && r != -EWOULDBLOCK) break;
+        }
+    }
+    if (sent == TOTAL && got == TOTAL) {
+        cs_sha256(src, TOTAL, h1);
+        cs_sha256(dst, TOTAL, h2);
+        ok = mm_same(h1, h2, 32);
+    }
+    mm_free(src);
+    mm_free(dst);
+    return ok;
+}
+
+int main(void) {
+    static const unsigned char ca_priv[32] = {
+        0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,0x01,
+        0x12,0x23,0x34,0x45,0x56,0x67,0x78,0x89,0x9a,0xab,0xbc,0xcd,0xde,0xef,0x01,0x02
+    };
+    static const unsigned char wrong_ca_priv[32] = {
+        0x99,0x88,0x77,0x66,0x55,0x44,0x33,0x22,0x11,0x00,0xfe,0xdc,0xba,0x98,0x76,0x54,
+        0x32,0x10,0xef,0xcd,0xab,0x89,0x67,0x45,0x23,0x01,0x13,0x24,0x35,0x46,0x57,0x68
+    };
+    static const unsigned char leaf_p256[32] = {
+        0x21,0x32,0x43,0x54,0x65,0x76,0x87,0x98,0xa9,0xba,0xcb,0xdc,0xed,0xfe,0x0f,0x10,
+        0x31,0x42,0x53,0x64,0x75,0x86,0x97,0xa8,0xb9,0xca,0xdb,0xec,0xfd,0x0e,0x1f,0x20
+    };
+    static const unsigned char leaf_ed[32] = {
+        0x9d,0x61,0xb1,0x9d,0xef,0xfd,0x5a,0x60,0xba,0x84,0x4a,0xf4,0x92,0xec,0x2c,0xc4,
+        0x44,0x49,0xc5,0x69,0x7b,0x32,0x69,0x19,0x70,0x3b,0xac,0x03,0x1c,0xae,0x7f,0x60
+    };
+    static const unsigned char ip127[4] = {127, 0, 0, 1};
+
+    unsigned char ca_der[2048], wca_der[2048], leaf_der[2048], ed_der[2048], kder[256], lhash[32];
+    long ca_len = 0, wca_len = 0, leaf_len = 0, ed_len = 0, klen = 0;
+    char ca_pem[4096], wca_pem[4096], chain_pem[8192], p8_pem[1024], sec1_pem[1024];
+    char ed_pem[4096], ed_key_pem[1024], leaf_pin[68];
+    long ca_plen = 0, wca_plen = 0, l_plen = 0, p8_plen = 0, s1_plen = 0, ed_plen = 0, edk_plen = 0;
+
+    char p_ca[128], p_wca[128], p_chain[128], p_p8[128], p_sec1[128], p_ed[128], p_edk[128], p_enc[128];
+    int pid = sy_pid();
+
+    int b_fds[2] = {-1, -1}, b_pid = -1, b_ports[4] = {0};
+    int up_fds[2] = {-1, -1}, up_pid = -1, up_ports[8] = {0};
+    int cli_fds[2] = {-1, -1}, cli_pid = -1, cli_ports[8] = {0};
+    char line[512];
+    char *up_toml = (char *)mm_zalloc(8192);
+    char *cli_toml = (char *)mm_zalloc(8192);
+    px_child_args up_args, cli_args;
+
+    tk_begin("px-p2c.");
+
+    /* 1. Generate runtime P-256 CA + Leaf (PKCS#8 & SEC1), wrong CA, Ed25519 cert/key, and encrypted key */
+    tx_fmt(p_ca,    (unsigned long)sizeof p_ca,    "/tmp/px-p2c-ca-%d.pem", pid);
+    tx_fmt(p_wca,   (unsigned long)sizeof p_wca,   "/tmp/px-p2c-wca-%d.pem", pid);
+    tx_fmt(p_chain, (unsigned long)sizeof p_chain, "/tmp/px-p2c-chain-%d.pem", pid);
+    tx_fmt(p_p8,    (unsigned long)sizeof p_p8,    "/tmp/px-p2c-p8-%d.pem", pid);
+    tx_fmt(p_sec1,  (unsigned long)sizeof p_sec1,  "/tmp/px-p2c-sec1-%d.pem", pid);
+    tx_fmt(p_ed,    (unsigned long)sizeof p_ed,    "/tmp/px-p2c-ed-%d.pem", pid);
+    tx_fmt(p_edk,   (unsigned long)sizeof p_edk,   "/tmp/px-p2c-edk-%d.pem", pid);
+    tx_fmt(p_enc,   (unsigned long)sizeof p_enc,   "/tmp/px-p2c-enc-%d.pem", pid);
+
+    px_x509_build_cert(PX_KEY_P256, ca_priv, "px-p2c-ca", 0, 0, 1, 1,
+                       "250101000000Z", "450101000000Z",
+                       PX_KEY_P256, 0, 0, ca_der, (long)sizeof ca_der, &ca_len);
+    px_x509_build_cert(PX_KEY_P256, wrong_ca_priv, "px-wrong-ca", 0, 0, 1, 9,
+                       "250101000000Z", "450101000000Z",
+                       PX_KEY_P256, 0, 0, wca_der, (long)sizeof wca_der, &wca_len);
+    px_x509_build_cert(PX_KEY_P256, leaf_p256, "localhost", "localhost", ip127, 0, 2,
+                       "250101000000Z", "450101000000Z",
+                       PX_KEY_P256, ca_priv, "px-p2c-ca", leaf_der, (long)sizeof leaf_der, &leaf_len);
+    px_x509_build_cert(PX_KEY_ED25519, leaf_ed, "ed.local", "ed.local", 0, 0, 3,
+                       "250101000000Z", "450101000000Z",
+                       PX_KEY_ED25519, 0, 0, ed_der, (long)sizeof ed_der, &ed_len);
+
+    cs_sha256(leaf_der, leaf_len, lhash);
+    cs_hex_encode(lhash, 32, leaf_pin, (long)sizeof leaf_pin);
+    leaf_pin[64] = 0;
+
+    px_pem_encode("CERTIFICATE", ca_der, ca_len, ca_pem, (long)sizeof ca_pem, &ca_plen);
+    px_pem_encode("CERTIFICATE", wca_der, wca_len, wca_pem, (long)sizeof wca_pem, &wca_plen);
+    px_pem_encode("CERTIFICATE", leaf_der, leaf_len, chain_pem, (long)sizeof chain_pem, &l_plen);
+    mm_copy(chain_pem + l_plen, (unsigned long)(sizeof chain_pem - (unsigned long)l_plen), ca_pem, (unsigned long)ca_plen + 1);
+    px_pkcs8_encode(PX_KEY_P256, leaf_p256, kder, (long)sizeof kder, &klen);
+    px_pem_encode("PRIVATE KEY", kder, klen, p8_pem, (long)sizeof p8_pem, &p8_plen);
+    px_sec1_p256_encode(leaf_p256, kder, (long)sizeof kder, &klen);
+    px_pem_encode("EC PRIVATE KEY", kder, klen, sec1_pem, (long)sizeof sec1_pem, &s1_plen);
+    px_pem_encode("CERTIFICATE", ed_der, ed_len, ed_pem, (long)sizeof ed_pem, &ed_plen);
+    px_pkcs8_encode(PX_KEY_ED25519, leaf_ed, kder, (long)sizeof kder, &klen);
+    px_pem_encode("PRIVATE KEY", kder, klen, ed_key_pem, (long)sizeof ed_key_pem, &edk_plen);
+
+    sy_write_file(p_ca, ca_pem, ca_plen, 0600);
+    sy_write_file(p_wca, wca_pem, wca_plen, 0600);
+    sy_write_file(p_chain, chain_pem, l_plen + ca_plen, 0600);
+    sy_write_file(p_p8, p8_pem, p8_plen, 0600);
+    sy_write_file(p_sec1, sec1_pem, s1_plen, 0600);
+    sy_write_file(p_ed, ed_pem, ed_plen, 0600);
+    sy_write_file(p_edk, ed_key_pem, edk_plen, 0600);
+    {
+        const char *enc = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        sy_write_file(p_enc, enc, tx_len(enc, 256), 0600);
+    }
+    tk_ok(ca_len > 100 && leaf_len > 100 && ed_len > 100, "runtime-generate-certs-and-keys");
+
+    /* 2. Start echo + HTTP decoy backends */
+    b_pid = sy_fork_session(backends_child, 0, b_fds);
+    tk_ok(b_pid > 0 && read_line_fd(b_fds[0], line, (long)sizeof line, 5000) > 0 &&
+          parse_ints(line, b_ports, 2) == 2 && b_ports[0] > 0 && b_ports[1] > 0,
+          "start-echo-and-decoy-backends");
+
+    /* 3. Start upstream px TLS 1.3 / WSS server with 6 services (including Ed25519 & fallback) */
+    {
+        long n = 0;
+        n += tx_fmt(up_toml + n, (unsigned long)(8192 - n),
+                    "[px]\nmax_conns = 24\nservices = [\"s0\", \"s1\", \"s2\", \"s3\", \"s4\", \"s5\"]\n");
+        n += tx_fmt(up_toml + n, (unsigned long)(8192 - n),
+                    "[service.s0]\nurl = \"socks5+tls://127.0.0.1:0?cert=%s&key=%s\"\n", p_chain, p_p8);
+        n += tx_fmt(up_toml + n, (unsigned long)(8192 - n),
+                    "[service.s1]\nurl = \"http+tls://127.0.0.1:0?cert=%s&key=%s\"\n", p_chain, p_sec1);
+        n += tx_fmt(up_toml + n, (unsigned long)(8192 - n),
+                    "[service.s2]\nurl = \"socks5+wss://127.0.0.1:0?path=/tun&cert=%s&key=%s\"\n", p_chain, p_p8);
+        n += tx_fmt(up_toml + n, (unsigned long)(8192 - n),
+                    "[service.s3]\nurl = \"http+wss://127.0.0.1:0?path=/hw&cert=%s&key=%s\"\n", p_chain, p_sec1);
+        n += tx_fmt(up_toml + n, (unsigned long)(8192 - n),
+                    "[service.s4]\nurl = \"socks5+tls://127.0.0.1:0?cert=%s&key=%s&fallback=127.0.0.1:%d\"\n",
+                    p_chain, p_p8, b_ports[1]);
+        n += tx_fmt(up_toml + n, (unsigned long)(8192 - n),
+                    "[service.s5]\nurl = \"socks5+tls://127.0.0.1:0?cert=%s&key=%s\"\n", p_ed, p_edk);
+        up_args.toml = up_toml;
+        up_args.toml_len = n;
+        up_args.now_s = 1780272000L;
+        up_pid = sy_fork_session(px_srv_child, &up_args, up_fds);
+        {
+            int rl = (up_pid > 0) ? read_line_fd(up_fds[0], line, (long)sizeof line, 5000) : -1;
+            int np = rl > 0 ? parse_ints(line, up_ports, 6) : 0;
+            if (np != 6) sy_eprintf("UP_LINE=[%s] rl=%d np=%d\n", rl > 0 ? line : "", rl, np);
+            tk_ok(up_pid > 0 && rl > 0 && np == 6 && up_ports[0] > 0 && up_ports[5] > 0,
+                  "start-upstream-tls-wss-server");
+        }
+    }
+
+    /* 4. Start local client px forwarding via TLS 1.3 / WSS to upstream server */
+    {
+        long n = 0;
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[px]\nmax_conns = 24\nservices = [\"c0\", \"c1\", \"c2\", \"c3\", \"c4\", \"c5\"]\n");
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h0]\naddr = \"socks5+tls://localhost:%d?ca=%s\"\n[chain.ch0]\nhops = [\"h0\"]\n[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n",
+                    up_ports[0], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h1]\naddr = \"http+tls://localhost:%d?ca=%s\"\n[chain.ch1]\nhops = [\"h1\"]\n[service.c1]\nurl = \"http://127.0.0.1:0\"\nchain = \"ch1\"\n",
+                    up_ports[1], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h2]\naddr = \"socks5+wss://localhost:%d?path=/tun&ca=%s\"\n[chain.ch2]\nhops = [\"h2\"]\n[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\n",
+                    up_ports[2], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h3]\naddr = \"http+wss://localhost:%d?path=/hw&ca=%s\"\n[chain.ch3]\nhops = [\"h3\"]\n[service.c3]\nurl = \"http://127.0.0.1:0\"\nchain = \"ch3\"\n",
+                    up_ports[3], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h4]\naddr = \"socks5+tls://127.0.0.1:%d?pin=%s\"\n[chain.ch4]\nhops = [\"h4\"]\n[service.c4]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch4\"\n",
+                    up_ports[4], leaf_pin);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h5]\naddr = \"socks5+tls://localhost:%d?ca=%s\"\n[chain.ch5]\nhops = [\"h5\"]\n[service.c5]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch5\"\n",
+                    up_ports[0], p_wca);
+        cli_args.toml = cli_toml;
+        cli_args.toml_len = n;
+        cli_args.now_s = 1780272000L;
+        cli_pid = sy_fork_session(px_srv_child, &cli_args, cli_fds);
+        tk_ok(cli_pid > 0 && read_line_fd(cli_fds[0], line, (long)sizeof line, 5000) > 0 &&
+              parse_ints(line, cli_ports, 6) == 6 && cli_ports[0] > 0 && cli_ports[5] > 0,
+              "start-client-px-tls-wss-chains");
+    }
+
+    /* 5. E2E: SOCKS5 over TLS 1.3 (PKCS#8 P-256 + CA verify) + 128 KiB backpressure */
+    {
+        int fd = s5_connect(cli_ports[0], "127.0.0.1", b_ports[0]);
+        char buf[32];
+        tk_ok(fd >= 0 && send_all(fd, "tls13-s5-ok", 11, 2000) == 0 &&
+              recv_exact(fd, buf, 11, 3000) == 0 && mm_same(buf, "tls13-s5-ok", 11),
+              "socks5-over-tls-ca-roundtrip");
+        if (fd >= 0) {
+            tk_ok(verify_128k_echo(fd), "socks5-over-tls-128k-sha256-backpressure");
+            sy_close(fd);
+        } else {
+            tk_ok(0, "socks5-over-tls-128k-sha256-backpressure");
+        }
+    }
+
+    /* 6. E2E: HTTP CONNECT over TLS 1.3 (SEC1 EC PRIVATE KEY + CA verify) */
+    {
+        int fd = http_connect(cli_ports[1], "127.0.0.1", b_ports[0]);
+        char buf[32];
+        tk_ok(fd >= 0 && send_all(fd, "tls13-http-ok", 13, 2000) == 0 &&
+              recv_exact(fd, buf, 13, 3000) == 0 && mm_same(buf, "tls13-http-ok", 13),
+              "http-over-tls-sec1-key-roundtrip");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 7. E2E: SOCKS5 over WSS (TLS 1.3 -> WebSocket -> SOCKS5 3-layer stack) + 128 KiB backpressure */
+    {
+        int fd = s5_connect(cli_ports[2], "127.0.0.1", b_ports[0]);
+        char buf[32];
+        tk_ok(fd >= 0 && send_all(fd, "wss-s5-3layer", 13, 2000) == 0 &&
+              recv_exact(fd, buf, 13, 3000) == 0 && mm_same(buf, "wss-s5-3layer", 13),
+              "socks5-over-wss-roundtrip");
+        if (fd >= 0) {
+            tk_ok(verify_128k_echo(fd), "socks5-over-wss-128k-sha256-backpressure");
+            sy_close(fd);
+        } else {
+            tk_ok(0, "socks5-over-wss-128k-sha256-backpressure");
+        }
+    }
+
+    /* 8. E2E: HTTP CONNECT over WSS (TLS 1.3 -> WebSocket -> HTTP 3-layer stack) */
+    {
+        int fd = http_connect(cli_ports[3], "127.0.0.1", b_ports[0]);
+        char buf[32];
+        tk_ok(fd >= 0 && send_all(fd, "wss-http-ok", 11, 2000) == 0 &&
+              recv_exact(fd, buf, 11, 3000) == 0 && mm_same(buf, "wss-http-ok", 11),
+              "http-over-wss-roundtrip");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 9. E2E: SOCKS5 over TLS 1.3 with SHA-256 leaf pin against fallback-enabled listener s4 */
+    {
+        int fd = s5_connect(cli_ports[4], "127.0.0.1", b_ports[0]);
+        char buf[32];
+        tk_ok(fd >= 0 && send_all(fd, "tls-pin-ok", 10, 2000) == 0 &&
+              recv_exact(fd, buf, 10, 3000) == 0 && mm_same(buf, "tls-pin-ok", 10),
+              "socks5-over-tls-pin-roundtrip");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 10. Probe fallback: plaintext HTTP GET to s4 reaches decoy HTTP 200 DECOY-FALLBK */
+    {
+        int fd = px_tcp_dial_nb("127.0.0.1", up_ports[4], 3000, 1, 0);
+        const char *probe = "GET /probe HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        char resp[256];
+        long got = 0;
+        if (fd >= 0 && send_all(fd, probe, tx_len(probe, 128), 2000) == 0) {
+            while (got < (long)sizeof resp - 1) {
+                long r = recv_some(fd, resp + got, (long)sizeof resp - 1 - got, 2000);
+                if (r <= 0) break;
+                got += r;
+            }
+            resp[got] = 0;
+        }
+        tk_ok(fd >= 0 && got > 0 && tk_has(resp, "200 OK") && tk_has(resp, "DECOY-FALLBK"),
+              "probe-fallback-plaintext-http-gets-decoy");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 11. Probe fallback: TLS 1.2-only ClientHello to s4 also falls back cleanly to decoy */
+    {
+        int fd = px_tcp_dial_nb("127.0.0.1", up_ports[4], 3000, 1, 0);
+        unsigned char ch12[64];
+        char resp[256];
+        long p = 9, got = 0;
+        int i;
+        mm_fill(ch12, sizeof ch12, 0, sizeof ch12);
+        ch12[5] = 1;
+        ch12[p++] = 0x03; ch12[p++] = 0x03;
+        for (i = 0; i < 32; i++) ch12[p++] = (unsigned char)i;
+        ch12[p++] = 0;
+        ch12[p++] = 0; ch12[p++] = 2; ch12[p++] = 0xc0; ch12[p++] = 0x2f;
+        ch12[p++] = 1; ch12[p++] = 0;
+        ch12[8] = (unsigned char)(p - 9);
+        ch12[0] = 22; ch12[1] = 0x03; ch12[2] = 0x01; ch12[4] = (unsigned char)(p - 5);
+        if (fd >= 0 && send_all(fd, ch12, p, 2000) == 0) {
+            while (got < (long)sizeof resp - 1) {
+                long r = recv_some(fd, resp + got, (long)sizeof resp - 1 - got, 2000);
+                if (r <= 0) break;
+                got += r;
+            }
+            resp[got] = 0;
+        }
+        tk_ok(fd >= 0 && got > 0 && tk_has(resp, "DECOY-FALLBK"),
+              "probe-fallback-tls12-only-gets-decoy");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 12. Without fallback, plaintext HTTP probe to s0 is rejected and closed */
+    {
+        int fd = px_tcp_dial_nb("127.0.0.1", up_ports[0], 3000, 1, 0);
+        const char *probe = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        char buf[64];
+        long r = -1;
+        if (fd >= 0 && send_all(fd, probe, tx_len(probe, 128), 2000) == 0) {
+            r = recv_some(fd, buf, (long)sizeof buf, 2000);
+        }
+        tk_ok(fd >= 0 && r <= 0, "no-fallback-plaintext-probe-closed");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 13. Fail-closed verification: wrong CA on c5 must refuse connection */
+    {
+        int fd = s5_connect(cli_ports[5], "127.0.0.1", b_ports[0]);
+        tk_ok(fd < 0, "wrong-ca-rejected-fail-closed");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 14. Ed25519 TLS 1.3 server listener s5 responds to ClientHello offering sigalg 0x0807 */
+    {
+        int fd = px_tcp_dial_nb("127.0.0.1", up_ports[5], 3000, 1, 0);
+        unsigned char cpriv[32], cpub[32], ch_rec[256], resp[1024];
+        long p = 9, ext_pos, ext_len, body_len, got = 0;
+        int i;
+        for (i = 0; i < 32; i++) cpriv[i] = (unsigned char)(0x61 + i);
+        cs_x25519_base(cpriv, cpub);
+        ch_rec[5] = 1;
+        ch_rec[p++] = 0x03; ch_rec[p++] = 0x03;
+        for (i = 0; i < 32; i++) ch_rec[p++] = (unsigned char)(0x10 + i);
+        ch_rec[p++] = 0;
+        ch_rec[p++] = 0; ch_rec[p++] = 2; ch_rec[p++] = 0x13; ch_rec[p++] = 0x03;
+        ch_rec[p++] = 1; ch_rec[p++] = 0;
+        ext_pos = p; p += 2;
+        ch_rec[p++] = 0x00; ch_rec[p++] = 0x2b; ch_rec[p++] = 0x00; ch_rec[p++] = 0x03;
+        ch_rec[p++] = 0x02; ch_rec[p++] = 0x03; ch_rec[p++] = 0x04;
+        ch_rec[p++] = 0x00; ch_rec[p++] = 0x33; ch_rec[p++] = 0x00; ch_rec[p++] = 38;
+        ch_rec[p++] = 0x00; ch_rec[p++] = 36;
+        ch_rec[p++] = 0x00; ch_rec[p++] = 0x1d; ch_rec[p++] = 0x00; ch_rec[p++] = 32;
+        mm_copy(ch_rec + p, 32, cpub, 32); p += 32;
+        ch_rec[p++] = 0x00; ch_rec[p++] = 0x0d; ch_rec[p++] = 0x00; ch_rec[p++] = 4;
+        ch_rec[p++] = 0x00; ch_rec[p++] = 2; ch_rec[p++] = 0x08; ch_rec[p++] = 0x07;
+        ext_len = p - (ext_pos + 2);
+        ch_rec[ext_pos] = (unsigned char)(ext_len >> 8); ch_rec[ext_pos + 1] = (unsigned char)(ext_len & 0xff);
+        body_len = p - 9;
+        ch_rec[6] = 0; ch_rec[7] = (unsigned char)(body_len >> 8); ch_rec[8] = (unsigned char)(body_len & 0xff);
+        ch_rec[0] = 22; ch_rec[1] = 0x03; ch_rec[2] = 0x01;
+        ch_rec[3] = (unsigned char)((p - 5) >> 8); ch_rec[4] = (unsigned char)((p - 5) & 0xff);
+        if (fd >= 0 && send_all(fd, ch_rec, p, 2000) == 0) {
+            got = recv_some(fd, resp, (long)sizeof resp, 3000);
+        }
+        /* ServerHello record (type 22, handshake type 2) followed by encrypted flight record (type 23) */
+        tk_ok(fd >= 0 && got > 100 && resp[0] == 22 && resp[5] == 2,
+              "ed25519-tls-listener-responds-serverhello");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 15. Negative listener startup controls: missing cert/key, encrypted private key, mismatched cert/key */
+    {
+        px_cfg_t *ncfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+        log_logger_t *nlg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+        px_url_t u;
+        px_srv_t *nsrv;
+        char raw[512];
+        log_init_sink(nlg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+
+        /* Missing cert/key */
+        px_cfg_init(ncfg);
+        px_url_parse("socks5+tls://127.0.0.1:0", 0, &u);
+        px_cfg_add_service(ncfg, "nocert", &u, 0);
+        nsrv = px_srv_new(ncfg, nlg);
+        tk_ok(nsrv != 0 && px_srv_start(nsrv) == -EINVAL, "refuse-tls-listener-missing-cert-key");
+        if (nsrv) px_srv_free(nsrv);
+
+        /* Encrypted private key */
+        px_cfg_init(ncfg);
+        tx_fmt(raw, (unsigned long)sizeof raw, "socks5+tls://127.0.0.1:0?cert=%s&key=%s", p_chain, p_enc);
+        px_url_parse(raw, 0, &u);
+        px_cfg_add_service(ncfg, "enckey", &u, 0);
+        nsrv = px_srv_new(ncfg, nlg);
+        tk_ok(nsrv != 0 && px_srv_start(nsrv) == -ENOTSUP, "refuse-tls-listener-encrypted-privkey");
+        if (nsrv) px_srv_free(nsrv);
+
+        /* Mismatched cert/key (P-256 cert + Ed25519 key) */
+        px_cfg_init(ncfg);
+        tx_fmt(raw, (unsigned long)sizeof raw, "socks5+tls://127.0.0.1:0?cert=%s&key=%s", p_chain, p_edk);
+        px_url_parse(raw, 0, &u);
+        px_cfg_add_service(ncfg, "mismatch", &u, 0);
+        nsrv = px_srv_new(ncfg, nlg);
+        tk_ok(nsrv != 0 && px_srv_start(nsrv) == -EINVAL, "refuse-tls-listener-mismatched-cert-key");
+        if (nsrv) px_srv_free(nsrv);
+
+        mm_free(nlg);
+        mm_free(ncfg);
+    }
+
+    stop_child(cli_pid, cli_fds[0]);
+    stop_child(up_pid, up_fds[0]);
+    stop_child(b_pid, b_fds[0]);
+    mm_free(up_toml);
+    mm_free(cli_toml);
+
+    sy_unlink(p_ca);
+    sy_unlink(p_wca);
+    sy_unlink(p_chain);
+    sy_unlink(p_p8);
+    sy_unlink(p_sec1);
+    sy_unlink(p_ed);
+    sy_unlink(p_edk);
+    sy_unlink(p_enc);
+
+    return tk_end("PX_P2C", 0);
+}

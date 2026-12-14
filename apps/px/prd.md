@@ -38,16 +38,16 @@ The mainline goal of `px` is complete parity with the GOST v3 (`gost.run`) proto
 
 Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in weighted progress), `Planned` (scheduled by phase).
 
-### 2.0 Parity Summary (updated at the close of each phase; P2b-1)
+### 2.0 Parity Summary (updated at the close of each phase; P2c)
 
 | Category | Total | Strict Done (1.0) | Partial (0.5) | Planned (0.0) | Strict % | Weighted % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Handlers | 21 | 7 | 1 | 13 | 33.3% | 35.7% |
-| Listeners | 27 | 4 | 0 | 23 | 14.8% | 14.8% |
+| Listeners | 27 | 5 | 0 | 22 | 18.5% | 18.5% |
 | Dialers | 21 | 4 | 0 | 17 | 19.0% | 19.0% |
 | Connectors | 11 | 4 | 1 | 6 | 36.4% | 40.9% |
-| Core Mechanisms | 19 | 2 | 5 | 12 | 10.5% | 23.7% |
-| **Total** | **99** | **21** | **7** | **71** | **21.2%** | **24.7%** |
+| Core Mechanisms | 19 | 2 | 6 | 11 | 10.5% | 26.3% |
+| **Total** | **99** | **22** | **8** | **69** | **22.2%** | **26.3%** |
 
 ### 2.1 Handlers (21 / 21 GOST v3 Handlers)
 
@@ -85,7 +85,7 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `rudp` | Remote UDP listener (via upstream BIND) | Planned | P2b-2 |
 | `runix` | Remote Unix socket listener (local `unix://` Done in P2b-1) | Planned | P2b-2 |
 | `ws` | WebSocket (RFC 6455) server listener | Done | P2b-1 |
-| `tls` | TLS 1.3 server listener (constant-time Ed25519 / P-256 ECDSA) | Planned | P2c |
+| `tls` | TLS 1.3 server listener (constant-time Ed25519 / P-256 ECDSA; + `wss` layering) | Done | P2c |
 | `mtls` | Multiplexed TLS listener (smux/yamux over TLS) | Planned | P3 |
 | `mws` | Multiplexed WebSocket listener (smux/yamux over WS/WSS) | Planned | P3 |
 | `http2` | HTTP/2 over TLS listener | Planned | P3 |
@@ -167,7 +167,7 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | Router | Destination CIDR/domain routing table (multi-chain / direct / reject) | Planned | P3 |
 | Ingress | Reverse proxy / tunnel hostname-to-endpoint mapping | Planned | P3 |
 | Reverse Proxy Tunnel + HA | TunnelID/ConnectorID registration over Relay/TLS + multi-tunnel HA | Planned | P3 |
-| Probe Resistance | Active-probe fallback (serve static response / forward to benign fallback target on auth failure) | Planned | P2c / P3 |
+| Probe Resistance | Active-probe fallback (`fallback=host:port` on non-TLS / TLS 1.2 Done; auth-failure static response P3) | Partial (`fallback` Done; auth-failure P3) | P2c / P3 |
 | PROXY Protocol | HAProxy PROXY protocol v1 & v2 (receive and emit) | Planned | P3 |
 | WebAPI | Localhost-default HTTP JSON control API (dynamic config, status, reload) | Planned | P3 |
 | Metrics / Recorder / Observer | Prometheus `/metrics`, structured JSON access logs, connection/traffic counters | Partial (JSON log Done; metrics P3) | P1 / P3 |
@@ -185,7 +185,7 @@ Every protocol below is implemented clean-room from its public specification. Re
 | SOCKS5 | RFC 1928, RFC 1929 | IETF RFC | TCP, UDP, `ct_eq` | P1 / P2b-1 (Done: CONNECT+UDP+BIND) |
 | HTTP/1.1 Proxy | RFC 9110, RFC 9112 | IETF RFC | TCP, Base64, `ct_eq` | P1 (Done) |
 | WebSocket | RFC 6455 | IETF RFC | SHA-1, Base64, `sy_random` | P2a (Client) / P2b-1 (Server Done) |
-| TLS 1.3 | RFC 8446, RFC 8448, RFC 8032, RFC 6979 | IETF RFC | X25519, AES-GCM, ChaCha20-Poly1305, SHA-256/384, HKDF, X.509; Server adds CT Ed25519 + P-256 ECDSA sign | P2a (Client Done) / P2c (Server) |
+| TLS 1.3 | RFC 8446, RFC 8448, RFC 8032, RFC 6979 | IETF RFC | X25519, AES-GCM, ChaCha20-Poly1305, SHA-256/384, HKDF, X.509; Server adds CT Ed25519 + P-256 ECDSA sign | P2a (Client) / P2c (Server Done) |
 | GOST Relay v1 | `go-gost/relay` public protocol README (**Spec TBD** for byte-level feature/status wire layout) | MIT (reference) | TCP/TLS/WS, `ct_eq`, UDP-over-Stream | P2b-2 |
 | HTTP/2 & gRPC | RFC 9113, RFC 7541 (HPACK), gRPC-over-HTTP2 spec | IETF RFC / Apache-2.0 spec | TLS 1.3 (ALPN `h2`), HPACK, stream flow control | P3 |
 | Obfs (`ohttp`/`otls`) | Public simple-obfs / GOST obfs wire framing docs | GPL-3.0 / MIT (reference; clean-room spec) | HTTP/1.1 or TLS record framing | P3 |
