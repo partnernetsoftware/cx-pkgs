@@ -42,7 +42,9 @@ Errors are negative `KV_E_*` codes: `INVAL`, `IO`, `CORRUPT`, `LOCKED`, `NOMEM`,
 - No mmap: pages are read and written with pread/pwrite. Decoded pages are cached, 256 pages
   (1 MiB) at most.
 - Single process: the lock is `flock` (exclusive for writing, shared for `KV_RDONLY`); it does
-  not coordinate threads. Windows is not supported (no pread/pwrite in std there).
+  not coordinate threads.
+- Windows: kv builds for win/x86_64 but does not run there: std's `sy_pread`, `sy_pwrite` and
+  `sy_flock` (sys.posix) return `-ENOSYS` on Windows, so `kv_open` fails with `KV_E_IO`.
 - A new file gets its two meta pages, a sync, then a sync of its directory, so the file name
   survives a power loss; `kv_open` fails when either sync fails (a file system that cannot sync
   directories, `EINVAL`, counts as done). A creation cut short is finished by the next open.

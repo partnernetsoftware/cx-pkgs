@@ -40,6 +40,9 @@ cx apps/cxawk/cxawk.cx -o cxawk
   `10abc` are not numeric.
 - Comparisons are numeric when both sides are numbers, numeric strings or uninitialized;
   otherwise they compare bytes. Fields that are empty after splitting are uninitialized.
+  The comparison operators do not associate (the standard's operator table gives them no
+  associativity): `a < b < c` is a syntax error, `(a < b) < c` compares the 0 or 1 of the
+  first comparison.
 - Number to string: whole numbers print as integers, at any size (`1e30` prints all its
   digits, as `%d` of the exact value). Other numbers use `CONVFMT`, or `OFMT` in `print`.
 - Array subscripts are strings (numbers convert through the rule above), and `for (k in a)`
@@ -73,6 +76,9 @@ single character or ERE separator), `sub`, `gsub`, `match`, `sprintf`, `tolower`
   or a field (fields rebuild `$0`).
 - `substr(s, m, n)`: `m` and `n` are truncated toward zero, and a start before 1 counts as 1
   (`substr("hello", 0, 2)` is `he`, as in other awks; the standard leaves this open).
+- `index(s, t)`: the standard gives "the position, in characters, numbering from 1, of the
+  first occurrence of t within s". An empty `t` occurs at position 1 of every string
+  (`substr(s, 1, 0)` is `""`), so `index(s, "")` is 1, also for an empty `s`.
 - `printf`/`sprintf`: `%c %d %i %o %u %x %X %e %E %f %F %g %G %s %%`, with flags `-+ #0`,
   width and precision as digits or `*`. A negative `*` width left-justifies. A `%` that does
   not start a conversion is copied. Backslash sequences in the format are not processed again.
@@ -122,7 +128,10 @@ literal), as the standard says. Compiled dynamic EREs are cached (512 at a time)
 - Not implemented: multibyte locales (bytes are characters), a multi-character `RS` (only the
   first character is used), hexadecimal constants (the standard allows but does not require
   them), and Windows (commands need a POSIX shell).
-- Speed: about 0.4 s for 300 000 numeric records on x86_64 (a field sum).
+- Speed: records are split only when a field or `NF` is used, only as far as the field used
+  (a blank or one-character `FS`), and a field becomes a string value on first use. A sum of
+  `$1` over 300 000 five-field records (6.7 MB) takes about 0.35 s on x86_64 (gawk: 0.14 s);
+  reading the records alone about 0.17 s.
 
 ## Verification
 
