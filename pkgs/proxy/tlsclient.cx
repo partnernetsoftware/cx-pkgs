@@ -1,0 +1,660 @@
+/* proxy.tlsclient -- non-blocking streaming TLS 1.3 client transport (pure cx).
+ *
+ * Built on crypto.tls13, crypto.record, crypto.x509, crypto.sha256, crypto.b64,
+ * crypto.ct, http.x509chain, and sys.syscall (sy_random). Zero #include, zero #if.
+ *
+ * Security & compatibility invariants:
+ *   - TLS 1.3 only (no TLS 1.2 downgrade; explicit error if peer responds with TLS 1.2).
+ *   - Strict fail-closed verification by default (secure=1):
+ *       * If pin=<64-hex> is set: constant-time leaf SHA-256 verification + validity check
+ *         (self-signed peers trusted cleanly with no CA needed and no warning).
+ *       * Otherwise: loads ca= file or Linux system CA (SSL_CERT_FILE + standard paths)
+ *         and verifies chain + hostname/IP SAN + validity via http.x509chain.
+ *       * On any verification failure, aborts before sending Finished and records the
+ *         peer leaf SHA-256 fingerprint + "?pin=<hex>" hint in tls->err / tls->leaf_fp.
+ *   - Explicit secure=0 skips certificate chain verification (still verifies TLS 1.3
+ *     CertificateVerify + Finished) and sets tls->skipped_verify = 1 so callers emit
+ *     a mandatory WARN log.
+ *   - Optional deterministic test hooks (priv/rand/now_s) allow zero-openssl offline
+ *     loopback testing against RFC 8448 / synthetic TLS 1.3 fixtures.
+ */
+#pragma cx module tlsclient
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+#pragma cx use crypto.x509
+#pragma cx use crypto.tls13
+#pragma cx use crypto.record
+#pragma cx use http.httperr
+#pragma cx use http.x509chain
+#pragma cx use sys.syscall
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use sysx.net
+
+enum {
+    PX_TLS_REC_MAX      = 16640,
+    PX_TLS_APP_CHUNK    = 16384,
+    PX_TLS_HS_ACC_MAX   = 32768,
+    PX_TLS_ERR_VERIFY   = -2001,
+    PX_TLS_ERR_V12      = -2002,
+    PX_TLS_ERR_PROTO    = -2003,
+    PX_TLS_ERR_TIMEOUT  = -2004,
+    PX_TLS_ERR_IO       = -2005
+};
+
+typedef struct {
+    int enabled;
+    unsigned char priv[32];
+    unsigned char rand[32];
+    long now_s;
+} px_tls_test_hooks_t;
+
+typedef struct {
+    const char *host;
+    const char *sni;
+    const char *ca_path;
+    const char *pin_hex;
+    int secure;             /* 1 = fail-closed (default), 0 = explicit skip-verify */
+    long timeout_ms;
+    const px_tls_test_hooks_t *hooks;
+} px_tls_opts_t;
+
+typedef int (*px_tls_read_fn)(void *ctx, unsigned char *buf, long n, long end_ms);
+typedef int (*px_tls_write_fn)(void *ctx, const unsigned char *buf, long n, long end_ms);
+
+typedef struct {
+    cs_tls13_client cl;
+    int connected;
+    int eof;
+    int skipped_verify;
+    char leaf_fp[68];
+    char err[256];
+    unsigned char rx_buf[PX_TLS_REC_MAX + 64];
+    long rx_len;
+} px_tls_t;
+
+static void pxt_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static void pxt_set_err(px_tls_t *t, const char *msg) {
+    long n;
+    if (!t || !msg) return;
+    n = tx_len(msg, (long)sizeof(t->err) - 1);
+    if (n > 0) mm_copy(t->err, (long)sizeof(t->err), msg, n);
+    t->err[n] = 0;
+}
+
+void px_tls_init(px_tls_t *t) {
+    if (!t) return;
+    pxt_zero(t, (long)sizeof(*t));
+}
+
+void px_tls_wipe(px_tls_t *t) {
+    if (!t) return;
+    cs_ct_wipe(&t->cl, (long)sizeof(t->cl));
+    t->connected = 0;
+}
+
+/* Inspect a ServerHello handshake message (starting at type=0x02) to detect TLS 1.2 or older.
+ * Returns 1 if it is a legacy ServerHello lacking supported_versions=0x0304 (and not HRR). */
+static int pxt_is_tls12_server_hello(const unsigned char *msg, long n) {
+    long pos;
+    int sid_len, ext_len;
+    if (!msg || n < 38 || msg[0] != 2) return 0;
+    /* Legacy version at msg[4..5]: 0x0303 (TLS 1.2) or older */
+    if (msg[4] != 0x03 || msg[5] < 0x01 || msg[5] > 0x03) return 0;
+    pos = 4 + 2 + 32; /* header(4) + legacy_ver(2) + random(32) */
+    if (pos >= n) return 1;
+    sid_len = msg[pos++];
+    pos += sid_len + 2 + 1; /* session_id + cipher_suite(2) + legacy_comp(1) */
+    if (pos >= n) return 1; /* no extensions at all -> definitely TLS 1.2 or older */
+    if (pos + 2 > n) return 1;
+    ext_len = ((int)msg[pos] << 8) | (int)msg[pos + 1];
+    pos += 2;
+    if (pos + ext_len > n) return 0;
+    {
+        long end = pos + ext_len;
+        while (pos + 4 <= end) {
+            int etype = ((int)msg[pos] << 8) | (int)msg[pos + 1];
+            int elen = ((int)msg[pos + 2] << 8) | (int)msg[pos + 3];
+            pos += 4;
+            if (pos + elen > end) break;
+            if (etype == 0x002b && elen == 2 && msg[pos] == 0x03 && msg[pos + 1] == 0x04) {
+                return 0; /* TLS 1.3 supported_versions present */
+            }
+            pos += elen;
+        }
+    }
+    return 1;
+}
+
+/* Load CA trust store: explicit ca_path -> SSL_CERT_FILE -> Linux standard CA bundle paths.
+ * On macOS/Windows without ca_path or SSL_CERT_FILE, returns 0 certs loaded (caller enforces
+ * fail-closed with peer fingerprint + pin= hint). */
+static int pxt_load_ca_store(HcTrustStore *ts, const char *ca_path) {
+    static const char *const linux_paths[5] = {
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+    };
+    int i;
+    hc_trust_init(ts);
+    if (ca_path && ca_path[0]) {
+        int r = hc_trust_load_file(ts, ca_path);
+        return (r > 0 && ts->count > 0) ? 0 : -ENOENT;
+    }
+    {
+        const char *env_ca = sy_env("SSL_CERT_FILE");
+        if (env_ca && env_ca[0]) {
+            int r = hc_trust_load_file(ts, env_ca);
+            if (r > 0 && ts->count > 0) return 0;
+            return -ENOENT;
+        }
+    }
+    for (i = 0; i < 5; i++) {
+        int r = hc_trust_load_file(ts, linux_paths[i]);
+        if (r > 0 && ts->count > 0) return 0;
+    }
+    return -ENOENT;
+}
+
+/* Compute leaf SHA-256 fingerprint, extract chain DERs, and perform certificate verification.
+ * Returns:
+ *   0  -> verified via CA chain (call normal cs_tls13_client_recv next)
+ *   1  -> verified via pin or explicit secure=0 (bypass cs_tls13_on_certificate identity check
+ *         while still loading leaf into cl and feeding transcript so CertificateVerify runs!)
+ *   <0 -> PX_TLS_ERR_VERIFY (t->err populated with leaf sha256 + pin= hint) */
+static int pxt_handle_cert_msg(px_tls_t *t, const unsigned char *msg, long n,
+                               const cs_x509_identity *peer, long now_s,
+                               const px_tls_opts_t *opts) {
+    cs_tls13_cert_iter it;
+    const unsigned char *ders[HC_MAX_CHAIN_CERTS];
+    unsigned char *copies[HC_MAX_CHAIN_CERTS];
+    long derlens[HC_MAX_CHAIN_CERTS];
+    unsigned char leaf_sha[32];
+    int count = 0, i, r, ret = PX_TLS_ERR_VERIFY;
+
+    pxt_zero(copies, (long)sizeof copies);
+    if (n < 4 || cs_tls13_cert_begin(&it, msg + 4, n - 4) != 0) {
+        pxt_set_err(t, "TLS malformed Certificate message");
+        return PX_TLS_ERR_PROTO;
+    }
+    while (count < HC_MAX_CHAIN_CERTS) {
+        const unsigned char *der = 0;
+        long dlen = 0;
+        r = cs_tls13_cert_next(&it, &der, &dlen);
+        if (r == 1) break;
+        if (r < 0 || !der || dlen <= 0 || dlen > HC_MAX_CERT_DER) {
+            pxt_set_err(t, "TLS invalid certificate entry");
+            ret = PX_TLS_ERR_PROTO;
+            goto cleanup;
+        }
+        copies[count] = (unsigned char *)mm_alloc(dlen);
+        if (!copies[count]) { ret = -ENOMEM; goto cleanup; }
+        mm_copy(copies[count], dlen, der, dlen);
+        ders[count] = copies[count];
+        derlens[count] = dlen;
+        count++;
+    }
+    if (count == 0) {
+        pxt_set_err(t, "TLS peer sent empty certificate list");
+        ret = PX_TLS_ERR_VERIFY;
+        goto cleanup;
+    }
+
+    /* Always compute peer leaf SHA-256 fingerprint for diagnostics and pin matching. */
+    cs_sha256(ders[0], derlens[0], leaf_sha);
+    cs_hex_encode(leaf_sha, 32, t->leaf_fp, (long)sizeof(t->leaf_fp));
+
+    /* Explicit secure=0: skip chain/hostname/expiry checks, still require valid X.509 & CV sig. */
+    if (!opts->secure) {
+        t->skipped_verify = 1;
+        ret = 1;
+        goto cleanup;
+    }
+
+    /* Explicit pin=<64-hex>: constant-time leaf fingerprint verification (no CA needed, no WARN). */
+    if (opts->pin_hex && opts->pin_hex[0]) {
+        unsigned char exp_pin[32];
+        cs_x509 leaf_parsed;
+        if (tx_len(opts->pin_hex, 68) != 64 || cs_hex_decode(opts->pin_hex, 64, exp_pin, 32) != 32) {
+            pxt_set_err(t, "TLS invalid pin format (expected 64 hex chars)");
+            ret = PX_TLS_ERR_VERIFY;
+            goto cleanup;
+        }
+        if (!cs_ct_eq(leaf_sha, exp_pin, 32)) {
+            tx_fmt(t->err, (unsigned long)sizeof(t->err),
+                   "TLS pin mismatch; peer leaf sha256=%s; pass ?pin=%s to trust",
+                   t->leaf_fp, t->leaf_fp);
+            ret = PX_TLS_ERR_VERIFY;
+            goto cleanup;
+        }
+        if (cs_x509_parse(ders[0], derlens[0], &leaf_parsed) != 0 || !cs_x509_valid_at(&leaf_parsed, now_s)) {
+            tx_fmt(t->err, (unsigned long)sizeof(t->err),
+                   "TLS pinned certificate expired or unparseable; peer leaf sha256=%s",
+                   t->leaf_fp);
+            ret = PX_TLS_ERR_VERIFY;
+            goto cleanup;
+        }
+        ret = 1;
+        goto cleanup;
+    }
+
+    /* Default fail-closed CA chain verification. */
+    {
+        HcTrustStore ts;
+        int ca_rc = pxt_load_ca_store(&ts, opts->ca_path);
+        if (ca_rc != 0 || ts.count <= 0) {
+            hc_trust_free(&ts);
+            tx_fmt(t->err, (unsigned long)sizeof(t->err),
+                   "TLS no CA trust store available (specify ?ca=<pem> or ?pin=%s); peer leaf sha256=%s",
+                   t->leaf_fp, t->leaf_fp);
+            ret = PX_TLS_ERR_VERIFY;
+            goto cleanup;
+        }
+        r = hc_verify_chain_identity(ders, derlens, count, peer, now_s, 0, 0, &ts);
+        hc_trust_free(&ts);
+        if (r != HC_OK) {
+            tx_fmt(t->err, (unsigned long)sizeof(t->err),
+                   "TLS verify failed (%s); peer leaf sha256=%s; to trust this peer pass ?pin=%s",
+                   hc_strerror(r), t->leaf_fp, t->leaf_fp);
+            ret = PX_TLS_ERR_VERIFY;
+            goto cleanup;
+        }
+        ret = 0;
+    }
+
+cleanup:
+    /* When ret == 1 (pin or secure=0), populate cl.leaf/cl.cert and advance transcript directly
+     * so cs_tls13_client_recv still enforces CertificateVerify signature and Finished MAC. */
+    if (ret == 1) {
+        if (derlens[0] > CS_TLS13_MAX_CERT) {
+            pxt_set_err(t, "TLS leaf certificate exceeds max size");
+            ret = PX_TLS_ERR_PROTO;
+        } else {
+            mm_copy(t->cl.leaf, CS_TLS13_MAX_CERT, ders[0], derlens[0]);
+            t->cl.leaflen = derlens[0];
+            if (cs_x509_parse(t->cl.leaf, t->cl.leaflen, &t->cl.cert) != 0) {
+                pxt_set_err(t, "TLS leaf certificate parse failed");
+                ret = PX_TLS_ERR_PROTO;
+            } else if (cs_tls13_transcript_add(&t->cl.tr, msg, n) != 0) {
+                pxt_set_err(t, "TLS transcript error");
+                ret = PX_TLS_ERR_PROTO;
+            } else {
+                t->cl.state = CS_TLS13_WAIT_CERTIFICATE_VERIFY;
+            }
+        }
+    }
+    for (i = 0; i < count; i++) {
+        if (copies[i]) mm_free(copies[i]);
+    }
+    return ret;
+}
+
+static int pxt_read_record_io(px_tls_read_fn rfn, void *io_ctx, unsigned char *rec,
+                              long cap, long end_ms, long *rlen_out) {
+    unsigned char hdr[5];
+    long len;
+    int rc = rfn(io_ctx, hdr, 5, end_ms);
+    if (rc < 0) return rc;
+    len = ((long)hdr[3] << 8) | (long)hdr[4];
+    if (5 + len > cap) return PX_TLS_ERR_PROTO;
+    mm_copy(rec, cap, hdr, 5);
+    if (len > 0) {
+        rc = rfn(io_ctx, rec + 5, len, end_ms);
+        if (rc < 0) return rc;
+    }
+    *rlen_out = 5 + len;
+    return 0;
+}
+
+/* Perform a complete TLS 1.3 client handshake over an arbitrary stream (raw TCP fd or
+ * nested tunnel) via RFN/WFN callbacks. */
+int px_tls_handshake_io(px_tls_t *t, px_tls_read_fn rfn, px_tls_write_fn wfn, void *io_ctx,
+                        const px_tls_opts_t *opts) {
+    unsigned char priv[32], rnd[32], done[CS_TLS13_HASH];
+    unsigned char *rec = 0, *plain = 0, *hs_acc = 0;
+    long hs_len = 0, n = 0, now_s, end_ms;
+    const char *peer_name;
+    cs_x509_identity peer_id;
+    sy_addr_t parsed_ip;
+    int rc = PX_TLS_ERR_PROTO, r, inner;
+
+    if (!t || !rfn || !wfn || !opts || !opts->host || !opts->host[0]) return -EINVAL;
+    px_tls_init(t);
+
+    peer_name = (opts->sni && opts->sni[0]) ? opts->sni : opts->host;
+    pxt_zero(&peer_id, (long)sizeof(peer_id));
+    if (sy_addr_parse(&parsed_ip, peer_name, 0) == 0) {
+        peer_id.ip = parsed_ip.ip;
+        peer_id.ip_len = (parsed_ip.family == SY_AF_INET4) ? 4 : 16;
+    } else {
+        peer_id.dns = peer_name;
+    }
+
+    if (opts->hooks && opts->hooks->enabled) {
+        mm_copy(priv, 32, opts->hooks->priv, 32);
+        mm_copy(rnd, 32, opts->hooks->rand, 32);
+        now_s = opts->hooks->now_s;
+    } else {
+        if (sy_random(priv, 32) != 0 || sy_random(rnd, 32) != 0) {
+            pxt_set_err(t, "TLS entropy unavailable (sy_random failed)");
+            return PX_TLS_ERR_IO;
+        }
+        now_s = sy_wall_s();
+    }
+
+    rec = (unsigned char *)mm_alloc(PX_TLS_REC_MAX + 5);
+    plain = (unsigned char *)mm_alloc(PX_TLS_REC_MAX);
+    hs_acc = (unsigned char *)mm_alloc(PX_TLS_HS_ACC_MAX);
+    if (!rec || !plain || !hs_acc) {
+        rc = -ENOMEM;
+        goto cleanup;
+    }
+
+    end_ms = sy_now_ms() + (opts->timeout_ms > 0 ? opts->timeout_ms : 10000);
+
+    r = cs_tls13_client_start_identity(&t->cl, priv, rnd, &peer_id, now_s, plain, PX_TLS_REC_MAX, &n);
+    if (r != 0 || n <= 0 || n + 5 > PX_TLS_REC_MAX + 5) {
+        pxt_set_err(t, "TLS ClientHello build failed");
+        rc = PX_TLS_ERR_PROTO;
+        goto cleanup;
+    }
+    rec[0] = 22; rec[1] = 3; rec[2] = 1;
+    rec[3] = (unsigned char)(n >> 8);
+    rec[4] = (unsigned char)(n & 0xff);
+    mm_copy(rec + 5, PX_TLS_REC_MAX, plain, n);
+    r = wfn(io_ctx, rec, n + 5, end_ms);
+    if (r < 0) { pxt_set_err(t, "TLS ClientHello send failed"); rc = r; goto cleanup; }
+
+    while (t->cl.state != CS_TLS13_CONNECTED) {
+        long rlen = 0;
+        r = pxt_read_record_io(rfn, io_ctx, rec, PX_TLS_REC_MAX + 5, end_ms, &rlen);
+        if (r < 0) {
+            pxt_set_err(t, r == -ETIMEDOUT ? "TLS handshake timeout" : "TLS handshake I/O error");
+            rc = r == -ETIMEDOUT ? PX_TLS_ERR_TIMEOUT : PX_TLS_ERR_IO;
+            goto cleanup;
+        }
+        if (rec[0] == 20) continue; /* change_cipher_spec */
+        if (rec[0] == 21) {
+            pxt_set_err(t, "TLS plaintext alert from peer");
+            rc = PX_TLS_ERR_PROTO;
+            goto cleanup;
+        }
+        if (rec[0] == 22) {
+            long off = 0, plen = rlen - 5;
+            while (off < plen) {
+                long framed = cs_tls13_message(rec + 5 + off, plen - off);
+                if (framed <= 0) {
+                    pxt_set_err(t, "TLS truncated ServerHello");
+                    rc = PX_TLS_ERR_PROTO;
+                    goto cleanup;
+                }
+                if (pxt_is_tls12_server_hello(rec + 5 + off, framed)) {
+                    pxt_set_err(t, "peer only supports TLS 1.2 or older (px requires TLS 1.3)");
+                    rc = PX_TLS_ERR_V12;
+                    goto cleanup;
+                }
+                r = cs_tls13_client_recv(&t->cl, rec + 5 + off, framed);
+                off += framed;
+                if (r == 1) { /* HelloRetryRequest */
+                    r = cs_tls13_client_retry(&t->cl, priv, plain, PX_TLS_REC_MAX, &n);
+                    if (r != 0 || n <= 0) {
+                        pxt_set_err(t, "TLS HelloRetryRequest failed");
+                        rc = PX_TLS_ERR_PROTO;
+                        goto cleanup;
+                    }
+                    rec[0] = 22; rec[1] = 3; rec[2] = 1;
+                    rec[3] = (unsigned char)(n >> 8);
+                    rec[4] = (unsigned char)(n & 0xff);
+                    mm_copy(rec + 5, PX_TLS_REC_MAX, plain, n);
+                    r = wfn(io_ctx, rec, n + 5, end_ms);
+                    if (r < 0) { pxt_set_err(t, "TLS retry send failed"); rc = r; goto cleanup; }
+                    continue;
+                }
+                if (r != 0) {
+                    pxt_set_err(t, "TLS ServerHello rejected");
+                    rc = PX_TLS_ERR_PROTO;
+                    goto cleanup;
+                }
+            }
+            continue;
+        }
+        if (rec[0] != 23) {
+            pxt_set_err(t, "TLS unexpected record type");
+            rc = PX_TLS_ERR_PROTO;
+            goto cleanup;
+        }
+
+        {
+            long outn = 0, off = 0;
+            r = cs_tls13_record_open(&t->cl.hs_read, rec, rlen, plain, PX_TLS_REC_MAX, &outn, &inner);
+            if (r != 0) {
+                pxt_set_err(t, "TLS handshake record decrypt failed");
+                rc = PX_TLS_ERR_PROTO;
+                goto cleanup;
+            }
+            if (inner == 21) {
+                pxt_set_err(t, "TLS encrypted alert during handshake");
+                rc = PX_TLS_ERR_PROTO;
+                goto cleanup;
+            }
+            if (inner != 22) {
+                pxt_set_err(t, "TLS expected handshake record");
+                rc = PX_TLS_ERR_PROTO;
+                goto cleanup;
+            }
+            if (hs_len + outn > PX_TLS_HS_ACC_MAX) {
+                pxt_set_err(t, "TLS handshake too large");
+                rc = PX_TLS_ERR_PROTO;
+                goto cleanup;
+            }
+            mm_copy(hs_acc + hs_len, PX_TLS_HS_ACC_MAX - hs_len, plain, outn);
+            hs_len += outn;
+
+            while (off < hs_len && t->cl.state != CS_TLS13_CONNECTED) {
+                long framed = cs_tls13_message(hs_acc + off, hs_len - off);
+                if (framed == -EAGAIN) break;
+                if (framed <= 0) {
+                    pxt_set_err(t, "TLS malformed handshake message");
+                    rc = PX_TLS_ERR_PROTO;
+                    goto cleanup;
+                }
+                if (hs_acc[off] == CS_TLS13_HS_CERTIFICATE) {
+                    int vrc = pxt_handle_cert_msg(t, hs_acc + off, framed, &peer_id, now_s, opts);
+                    if (vrc < 0) { rc = vrc; goto cleanup; }
+                    if (vrc == 1) {
+                        /* Already loaded leaf & advanced transcript; skip cs_tls13_client_recv for this msg. */
+                        off += framed;
+                        continue;
+                    }
+                }
+                r = cs_tls13_client_recv(&t->cl, hs_acc + off, framed);
+                if (r != 0) {
+                    if (hs_acc[off] == CS_TLS13_HS_CERTIFICATE) {
+                        tx_fmt(t->err, (unsigned long)sizeof(t->err),
+                               "TLS certificate identity/validity rejected; peer leaf sha256=%s; pass ?pin=%s to trust",
+                               t->leaf_fp, t->leaf_fp);
+                        rc = PX_TLS_ERR_VERIFY;
+                    } else {
+                        pxt_set_err(t, "TLS handshake cryptographic verification failed");
+                        rc = PX_TLS_ERR_PROTO;
+                    }
+                    goto cleanup;
+                }
+                off += framed;
+            }
+            if (off > 0) {
+                long rem = hs_len - off;
+                if (rem > 0) mm_move(hs_acc, PX_TLS_HS_ACC_MAX, hs_acc + off, rem);
+                hs_len = rem;
+            }
+        }
+    }
+
+    /* Send encrypted client Finished. */
+    r = cs_tls13_client_finished(&t->cl, done);
+    if (r != 0) { pxt_set_err(t, "TLS Finished compute failed"); rc = PX_TLS_ERR_PROTO; goto cleanup; }
+    plain[0] = CS_TLS13_HS_FINISHED;
+    plain[1] = 0; plain[2] = 0; plain[3] = (unsigned char)CS_TLS13_HASH;
+    mm_copy(plain + 4, PX_TLS_REC_MAX - 4, done, CS_TLS13_HASH);
+    n = cs_tls13_record_seal(&t->cl.hs_write, 22, plain, 4 + CS_TLS13_HASH, rec, PX_TLS_REC_MAX + 5);
+    if (n < 0) { pxt_set_err(t, "TLS Finished seal failed"); rc = PX_TLS_ERR_PROTO; goto cleanup; }
+    r = wfn(io_ctx, rec, n, end_ms);
+    if (r < 0) { pxt_set_err(t, "TLS Finished send failed"); rc = r; goto cleanup; }
+
+    t->connected = 1;
+    rc = 0;
+
+cleanup:
+    if (rc != 0) cs_ct_wipe(&t->cl, (long)sizeof(t->cl));
+    cs_ct_wipe(priv, 32);
+    cs_ct_wipe(rnd, 32);
+    cs_ct_wipe(done, CS_TLS13_HASH);
+    if (rec) mm_free(rec);
+    if (plain) mm_free(plain);
+    if (hs_acc) mm_free(hs_acc);
+    return rc;
+}
+
+/* ---- Non-blocking fd adapters for direct TLS-over-TCP handshake ---- */
+
+static int pxt_fd_read(void *ctx, unsigned char *buf, long n, long end_ms) {
+    int fd = *(int *)ctx;
+    long got = 0;
+    while (got < n) {
+        long rem = end_ms - sy_now_ms();
+        long r;
+        if (rem <= 0) return -ETIMEDOUT;
+        r = sy_tcp_recv_until(fd, buf + got, n - got, sy_deadline_in(rem));
+        if (r < 0) return (int)r;
+        if (r == 0) return -ECONNRESET;
+        got += r;
+    }
+    return 0;
+}
+
+static int pxt_fd_write(void *ctx, const unsigned char *buf, long n, long end_ms) {
+    int fd = *(int *)ctx;
+    long off = 0;
+    while (off < n) {
+        long rem = end_ms - sy_now_ms();
+        long w;
+        if (rem <= 0) return -ETIMEDOUT;
+        w = sy_tcp_send_until(fd, buf + off, n - off, sy_deadline_in(rem));
+        if (w < 0) return (int)w;
+        if (w == 0) return -EPIPE;
+        off += w;
+    }
+    return 0;
+}
+
+int px_tls_handshake_fd(px_tls_t *t, int fd, const px_tls_opts_t *opts) {
+    return px_tls_handshake_io(t, pxt_fd_read, pxt_fd_write, &fd, opts);
+}
+
+/* ---- Pure-memory non-blocking record codec for reactor data plane ---- */
+
+/* Encrypt PLAIN[0..NLEN) into one or more TLS 1.3 application_data records in OUT[0..CAP).
+ * Returns ciphertext bytes written (>=0), or -ERANGE if OUT lacks space for the first chunk. */
+long px_tls_seal_app(px_tls_t *t, const unsigned char *plain, long nlen,
+                     unsigned char *out, long cap, long *plain_consumed) {
+    long off = 0, wpos = 0;
+    if (!t || !t->connected || !out || nlen < 0 || !plain_consumed) return -EINVAL;
+    *plain_consumed = 0;
+    while (off < nlen) {
+        long chunk = nlen - off;
+        long max_p = cap - wpos - 22;
+        long rlen;
+        if (chunk > PX_TLS_APP_CHUNK) chunk = PX_TLS_APP_CHUNK;
+        if (max_p <= 0) break;
+        if (chunk > max_p) chunk = max_p;
+        rlen = cs_tls13_record_seal(&t->cl.ap_write, 23, plain + off, chunk, out + wpos, cap - wpos);
+        if (rlen < 0) return wpos > 0 ? wpos : PX_TLS_ERR_PROTO;
+        wpos += rlen;
+        off += chunk;
+    }
+    *plain_consumed = off;
+    return wpos;
+}
+
+long px_tls_seal_close_notify(px_tls_t *t, unsigned char *out, long cap) {
+    static const unsigned char cn[2] = { 1, 0 }; /* warning, close_notify */
+    if (!t || !t->connected || !out || cap < 24) return -EINVAL;
+    return cs_tls13_record_seal(&t->cl.ap_write, 21, cn, 2, out, cap);
+}
+
+/* Decrypt zero or more complete TLS 1.3 records from NET_IN[0..NLEN) into APP_OUT[0..APP_CAP).
+ * Silently skips post-handshake messages (e.g. NewSessionTicket) and ChangeCipherSpec;
+ * sets *EOF_OUT=1 on close_notify alert. Stops cleanly on backpressure if APP_OUT lacks space. */
+int px_tls_feed_net(px_tls_t *t, const unsigned char *net_in, long nlen,
+                    unsigned char *app_out, long app_cap,
+                    long *consumed_out, long *app_len_out, int *eof_out) {
+    long pos = 0, app_n = 0;
+    if (!t || !t->connected || !consumed_out || !app_len_out || !eof_out) return -EINVAL;
+    *consumed_out = 0;
+    *app_len_out = 0;
+    *eof_out = t->eof;
+
+    while (pos + 5 <= nlen && !t->eof) {
+        unsigned char rtype = net_in[pos];
+        long rlen = ((long)net_in[pos + 3] << 8) | (long)net_in[pos + 4];
+        long total = 5 + rlen;
+        if (rlen < 0 || total > PX_TLS_REC_MAX + 5) return PX_TLS_ERR_PROTO;
+        if (pos + total > nlen) break; /* partial record */
+
+        if (rtype == 20) {
+            pos += total;
+            continue;
+        }
+        if (rtype != 23) return PX_TLS_ERR_PROTO;
+
+        /* Conservative check: decrypted plaintext is at most rlen - 17 bytes.
+         * If app_out has less than that remaining, pause for backpressure. */
+        {
+            long est_plain = rlen > 17 ? (rlen - 17) : 0;
+            if (est_plain > app_cap - app_n) break;
+        }
+        {
+            long outn = 0;
+            int inner = 0;
+            int r = cs_tls13_record_open(&t->cl.ap_read, net_in + pos, total,
+                                         t->rx_buf, PX_TLS_REC_MAX, &outn, &inner);
+            if (r != 0) return PX_TLS_ERR_PROTO;
+            pos += total;
+            if (inner == 23) {
+                if (outn > 0) {
+                    if (app_n + outn > app_cap) return -ERANGE;
+                    mm_copy(app_out + app_n, app_cap - app_n, t->rx_buf, outn);
+                    app_n += outn;
+                }
+            } else if (inner == 22) {
+                /* Post-handshake message (e.g. NewSessionTicket): ignore safely. */
+                continue;
+            } else if (inner == 21) {
+                if (outn >= 2 && t->rx_buf[1] == 0) {
+                    t->eof = 1;
+                    *eof_out = 1;
+                    break;
+                }
+                return PX_TLS_ERR_PROTO;
+            } else {
+                return PX_TLS_ERR_PROTO;
+            }
+        }
+    }
+
+    *consumed_out = pos;
+    *app_len_out = app_n;
+    return 0;
+}

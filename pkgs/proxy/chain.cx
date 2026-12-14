@@ -1,18 +1,23 @@
-/* proxy.chain -- multi-hop proxy chain dialer (direct, SOCKS5, HTTP CONNECT).
+/* proxy.chain -- multi-hop proxy chain dialer (TCP, TLS 1.3, WS, WSS; SOCKS5 & HTTP CONNECT).
  *
- * Establishes a TCP tunnel through 0..PX_CHAIN_MAX_HOPS upstream proxy nodes to
- * target_host:target_port.
+ * Establishes a tunnel through 0..PX_CHAIN_MAX_HOPS upstream proxy nodes to
+ * target_host:target_port, returning a px_up_stream_t with arbitrary stacked
+ * transport layers (0 layers for pure TCP -> zero-overhead fast path).
  *
  * Security & privacy invariants:
  *   - Hostnames are forwarded verbatim to the last hop (SOCKS5 ATYP=DOMAIN or
  *     HTTP CONNECT host:port) so DNS never leaks locally when a chain is configured.
- *   - Supports RFC 1928/1929 SOCKS5 hops and RFC 9110 HTTP CONNECT hops, in any
- *     combination and order (e.g., -F socks5://... -F http://... -F socks5://...).
+ *   - Supports TCP, TLS 1.3, WS, and WSS upstream transports on every hop.
+ *   - TLS verification is strict fail-closed by default; explicit secure=false logs
+ *     a mandatory WARN tls_insecure_skip_verify event via the configured logger.
  *   - Enforces a single monotonic deadline across the entire chain dial.
- *   - Returns an owned non-blocking connected fd ready for the reactor event loop.
  */
 #pragma cx module chain
 #pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use log.log
 #pragma cx use sysx.net
 #pragma cx use sys.fs
 #pragma cx use sys.time
@@ -20,15 +25,45 @@
 #pragma cx use proxy.evloop
 #pragma cx use proxy.socks5
 #pragma cx use proxy.httpproxy
+#pragma cx use proxy.ws
+#pragma cx use proxy.tlsclient
 
 enum {
-    PX_CHAIN_MAX_HOPS = 8
+    PX_CHAIN_MAX_HOPS    = 8,
+    PX_LAYER_TLS         = 1,
+    PX_LAYER_WS          = 2,
+    PX_STREAM_MAX_LAYERS = 16,
+    PX_STREAM_BUF_CAP    = 40960,
+    PX_STREAM_CHUNK_MAX  = 16000
 };
 
 typedef struct {
     px_url_t hops[PX_CHAIN_MAX_HOPS];
     int nhops;
 } px_chain_t;
+
+typedef struct {
+    int type;
+    px_tls_t *tls;
+    px_ws_t *ws;
+    unsigned char *rx;
+    long rx_off;
+    long rx_len;
+} px_layer_t;
+
+typedef struct {
+    int fd;
+    int nlayers;
+    px_layer_t layers[PX_STREAM_MAX_LAYERS]; /* [0]=outermost (socket), [nlayers-1]=innermost */
+    unsigned char *wire_rx;
+    long wire_rx_off;
+    long wire_rx_len;
+    unsigned char *wire_tx;
+    long wire_tx_off;
+    long wire_tx_len;
+    int peer_eof;
+    int close_sent;
+} px_up_stream_t;
 
 void px_chain_init(px_chain_t *c) {
     if (!c) return;
@@ -39,17 +74,289 @@ int px_chain_add(px_chain_t *c, const px_url_t *hop) {
     if (!c || !hop) return -EINVAL;
     if (c->nhops >= PX_CHAIN_MAX_HOPS) return -ENOSPC;
     if (hop->handler != PX_H_SOCKS5 && hop->handler != PX_H_HTTP) return -EAFNOSUPPORT;
-    if (hop->listener != PX_L_TCP) return -EAFNOSUPPORT;
+    if (hop->listener != PX_L_TCP && hop->listener != PX_L_TLS &&
+        hop->listener != PX_L_WS && hop->listener != PX_L_WSS) {
+        return -EAFNOSUPPORT;
+    }
     c->hops[c->nhops++] = *hop;
     return 0;
 }
+
+int px_chain_needs_stream(const px_chain_t *c) {
+    int i;
+    if (!c) return 0;
+    for (i = 0; i < c->nhops; i++) {
+        if (c->hops[i].listener != PX_L_TCP) return 1;
+    }
+    return 0;
+}
+
+/* ---- Layered upstream stream lifecycle & buffer helpers ---- */
+
+static void pxsb_compact(unsigned char *buf, long *off, long *len) {
+    if (*off > 0 && *len > 0) {
+        mm_move(buf, PX_STREAM_BUF_CAP, buf + *off, *len);
+    }
+    *off = 0;
+}
+
+px_up_stream_t *px_stream_new(int fd) {
+    px_up_stream_t *st = (px_up_stream_t *)mm_zalloc((long)sizeof(px_up_stream_t));
+    if (!st) return 0;
+    st->fd = fd;
+    return st;
+}
+
+void px_stream_free(px_up_stream_t *st, int close_fd) {
+    int i;
+    if (!st) return;
+    for (i = 0; i < st->nlayers; i++) {
+        if (st->layers[i].tls) {
+            px_tls_wipe(st->layers[i].tls);
+            mm_free(st->layers[i].tls);
+        }
+        if (st->layers[i].ws) mm_free(st->layers[i].ws);
+        if (st->layers[i].rx) mm_free(st->layers[i].rx);
+    }
+    if (st->wire_rx) mm_free(st->wire_rx);
+    if (st->wire_tx) mm_free(st->wire_tx);
+    if (close_fd && st->fd >= 0) sy_close(st->fd);
+    mm_free(st);
+}
+
+static int px_stream_ensure_wire(px_up_stream_t *st) {
+    if (!st->wire_rx) {
+        st->wire_rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+        if (!st->wire_rx) return -ENOMEM;
+    }
+    if (!st->wire_tx) {
+        st->wire_tx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+        if (!st->wire_tx) return -ENOMEM;
+    }
+    return 0;
+}
+
+static int px_stream_push_tls(px_up_stream_t *st, px_tls_t *tls) {
+    px_layer_t *ly;
+    if (st->nlayers >= PX_STREAM_MAX_LAYERS) return -ENOSPC;
+    if (px_stream_ensure_wire(st) != 0) return -ENOMEM;
+    ly = &st->layers[st->nlayers];
+    ly->type = PX_LAYER_TLS;
+    ly->tls = tls;
+    ly->ws = 0;
+    ly->rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    if (!ly->rx) return -ENOMEM;
+    ly->rx_off = 0;
+    ly->rx_len = 0;
+    st->nlayers++;
+    return 0;
+}
+
+static int px_stream_push_ws(px_up_stream_t *st, px_ws_t *ws) {
+    px_layer_t *ly;
+    if (st->nlayers >= PX_STREAM_MAX_LAYERS) return -ENOSPC;
+    if (px_stream_ensure_wire(st) != 0) return -ENOMEM;
+    ly = &st->layers[st->nlayers];
+    ly->type = PX_LAYER_WS;
+    ly->tls = 0;
+    ly->ws = ws;
+    ly->rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    if (!ly->rx) return -ENOMEM;
+    ly->rx_off = 0;
+    ly->rx_len = 0;
+    st->nlayers++;
+    return 0;
+}
+
+/* Encode payload starting at layer START_LAYER down to layer 0 (outermost), appending to st->wire_tx.
+ * Returns >=0 (bytes consumed from IN) or <0 on error. */
+static long px_stream_encode_from(px_up_stream_t *st, int start_layer,
+                                  const unsigned char *in, long in_len) {
+    unsigned char *tmp_a = 0, *tmp_b = 0;
+    const unsigned char *cur;
+    long cur_len, chunk, consumed = 0;
+    int k;
+
+    if (!st || in_len <= 0) return 0;
+    if (start_layer < 0) {
+        /* Append directly to wire_tx */
+        pxsb_compact(st->wire_tx, &st->wire_tx_off, &st->wire_tx_len);
+        long sp = PX_STREAM_BUF_CAP - st->wire_tx_len;
+        long take = in_len < sp ? in_len : sp;
+        if (take <= 0) return 0;
+        mm_copy(st->wire_tx + st->wire_tx_len, sp, in, take);
+        st->wire_tx_len += take;
+        return take;
+    }
+
+    chunk = in_len > PX_STREAM_CHUNK_MAX ? PX_STREAM_CHUNK_MAX : in_len;
+    pxsb_compact(st->wire_tx, &st->wire_tx_off, &st->wire_tx_len);
+    if (PX_STREAM_BUF_CAP - st->wire_tx_len < chunk + 512) return 0; /* backpressure */
+
+    tmp_a = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    tmp_b = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    if (!tmp_a || !tmp_b) {
+        if (tmp_a) mm_free(tmp_a);
+        if (tmp_b) mm_free(tmp_b);
+        return -ENOMEM;
+    }
+    cur = in;
+    cur_len = chunk;
+    consumed = chunk;
+
+    {
+        int toggle = 0;
+        for (k = start_layer; k >= 0; k--) {
+            unsigned char *dst = (toggle++ & 1) ? tmp_b : tmp_a;
+            long out_n = 0;
+        if (st->layers[k].type == PX_LAYER_TLS) {
+            long pcons = 0;
+            out_n = px_tls_seal_app(st->layers[k].tls, cur, cur_len, dst, PX_STREAM_BUF_CAP, &pcons);
+            if (out_n < 0 || pcons != cur_len) { consumed = -EPROTO; break; }
+        } else if (st->layers[k].type == PX_LAYER_WS) {
+            out_n = px_ws_encode_frame(st->layers[k].ws, PX_WS_OP_BINARY, cur, cur_len, dst, PX_STREAM_BUF_CAP);
+            if (out_n < 0) { consumed = out_n; break; }
+        }
+            cur = dst;
+            cur_len = out_n;
+        }
+    }
+
+    if (consumed > 0) {
+        long sp = PX_STREAM_BUF_CAP - st->wire_tx_len;
+        if (cur_len > sp) {
+            consumed = 0; /* should not happen given headroom guard above */
+        } else {
+            mm_copy(st->wire_tx + st->wire_tx_len, sp, cur, cur_len);
+            st->wire_tx_len += cur_len;
+        }
+    }
+
+    mm_free(tmp_a);
+    mm_free(tmp_b);
+    return consumed;
+}
+
+/* Public reactor helper: encode plaintext from IN[0..IN_LEN) into st->wire_tx.
+ * Returns plaintext bytes consumed (>=0) or <0 on error. */
+long px_stream_encode(px_up_stream_t *st, const unsigned char *in, long in_len) {
+    if (!st || st->nlayers == 0) return -EINVAL;
+    return px_stream_encode_from(st, st->nlayers - 1, in, in_len);
+}
+
+/* Queue graceful protocol shutdown frames (innermost WS CLOSE + outer TLS close_notify). */
+int px_stream_queue_close(px_up_stream_t *st) {
+    int k;
+    if (!st || st->nlayers == 0 || st->close_sent) return 0;
+    st->close_sent = 1;
+    for (k = st->nlayers - 1; k >= 0; k--) {
+        if (st->layers[k].type == PX_LAYER_WS) {
+            unsigned char cf[16];
+            long cn = px_ws_encode_frame(st->layers[k].ws, PX_WS_OP_CLOSE, 0, 0, cf, (long)sizeof cf);
+            if (cn > 0) px_stream_encode_from(st, k - 1, cf, cn);
+        } else if (st->layers[k].type == PX_LAYER_TLS && st->layers[k].tls->connected) {
+            unsigned char cn_rec[64];
+            long rn = px_tls_seal_close_notify(st->layers[k].tls, cn_rec, (long)sizeof cn_rec);
+            if (rn > 0) px_stream_encode_from(st, k - 1, cn_rec, rn);
+        }
+    }
+    return 0;
+}
+
+/* Pump decoding from wire_rx through layers[0..nlayers-1].
+ * Any WS PONG generated at layer k is automatically re-encoded through layers[k-1..0] into wire_tx.
+ * Returns 0 on success or <0 on protocol/crypto error. */
+int px_stream_pump_decode(px_up_stream_t *st) {
+    int k;
+    if (!st || st->nlayers == 0) return 0;
+    for (k = 0; k < st->nlayers; k++) {
+        unsigned char *src = (k == 0) ? st->wire_rx : st->layers[k - 1].rx;
+        long *src_off = (k == 0) ? &st->wire_rx_off : &st->layers[k - 1].rx_off;
+        long *src_len = (k == 0) ? &st->wire_rx_len : &st->layers[k - 1].rx_len;
+        px_layer_t *ly = &st->layers[k];
+        long cons = 0, out_n = 0;
+        int eof = 0, r;
+
+        if (*src_len <= 0) continue;
+        pxsb_compact(ly->rx, &ly->rx_off, &ly->rx_len);
+        long dst_sp = PX_STREAM_BUF_CAP - ly->rx_len;
+        if (dst_sp <= 0) continue;
+
+        if (ly->type == PX_LAYER_TLS) {
+            r = px_tls_feed_net(ly->tls, src + *src_off, *src_len,
+                                ly->rx + ly->rx_len, dst_sp, &cons, &out_n, &eof);
+            if (r < 0) return r;
+            *src_off += cons; *src_len -= cons;
+            if (*src_len == 0) *src_off = 0;
+            ly->rx_len += out_n;
+            if (eof) st->peer_eof = 1;
+        } else if (ly->type == PX_LAYER_WS) {
+            unsigned char pong[256];
+            long pong_n = 0;
+            r = px_ws_feed(ly->ws, src + *src_off, *src_len,
+                           ly->rx + ly->rx_len, dst_sp, pong, (long)sizeof pong,
+                           &cons, &out_n, &pong_n, &eof);
+            if (r < 0) return r;
+            *src_off += cons; *src_len -= cons;
+            if (*src_len == 0) *src_off = 0;
+            ly->rx_len += out_n;
+            if (pong_n > 0) {
+                long pr = px_stream_encode_from(st, k - 1, pong, pong_n);
+                if (pr < 0) return (int)pr;
+            }
+            if (eof) st->peer_eof = 1;
+        }
+    }
+    return 0;
+}
+
+/* Pull decoded application plaintext from the innermost layer into OUT[0..CAP). */
+long px_stream_take_app(px_up_stream_t *st, unsigned char *out, long cap) {
+    px_layer_t *ly;
+    long take;
+    if (!st || st->nlayers == 0 || !out || cap <= 0) return 0;
+    ly = &st->layers[st->nlayers - 1];
+    if (ly->rx_len <= 0) return 0;
+    take = ly->rx_len < cap ? ly->rx_len : cap;
+    mm_copy(out, cap, ly->rx + ly->rx_off, take);
+    ly->rx_off += take;
+    ly->rx_len -= take;
+    if (ly->rx_len == 0) ly->rx_off = 0;
+    return take;
+}
+
+long px_stream_app_avail(const px_up_stream_t *st) {
+    if (!st || st->nlayers == 0) return 0;
+    return st->layers[st->nlayers - 1].rx_len;
+}
+
+int px_stream_has_buffered_rx(const px_up_stream_t *st) {
+    int k;
+    if (!st || st->nlayers == 0) return 0;
+    if (st->wire_rx_len > 0) return 1;
+    for (k = 0; k < st->nlayers; k++) {
+        if (st->layers[k].rx_len > 0) return 1;
+    }
+    return 0;
+}
+
+long px_stream_wire_tx_len(const px_up_stream_t *st) {
+    return st ? st->wire_tx_len : 0;
+}
+
+long px_stream_wire_rx_space(const px_up_stream_t *st) {
+    if (!st || !st->wire_rx) return 0;
+    return PX_STREAM_BUF_CAP - st->wire_rx_len;
+}
+
+/* ---- Blocking-with-deadline I/O over px_up_stream_t (used during chain/layer handshakes) ---- */
 
 static long pxc_rem_ms(long end_ms) {
     long rem = end_ms - sy_now_ms();
     return rem > 0 ? rem : 0;
 }
 
-static int pxc_send_all(int fd, const unsigned char *buf, long n, long end_ms) {
+static int pxc_fd_send_all(int fd, const unsigned char *buf, long n, long end_ms) {
     long off = 0;
     while (off < n) {
         long rem = pxc_rem_ms(end_ms);
@@ -63,23 +370,181 @@ static int pxc_send_all(int fd, const unsigned char *buf, long n, long end_ms) {
     return 0;
 }
 
-static int pxc_recv_exact(int fd, unsigned char *buf, long n, long end_ms) {
-    long got = 0;
-    while (got < n) {
-        long rem = pxc_rem_ms(end_ms);
-        long r;
-        if (rem <= 0) return -ETIMEDOUT;
-        r = sy_tcp_recv_until(fd, buf + got, n - got, sy_deadline_in(rem));
-        if (r < 0) return (int)r;
-        if (r == 0) return -ECONNRESET;
-        got += r;
+static int pxc_stream_flush_tx_sync(px_up_stream_t *st, long end_ms) {
+    int rc;
+    if (!st || st->wire_tx_len <= 0) return 0;
+    rc = pxc_fd_send_all(st->fd, st->wire_tx + st->wire_tx_off, st->wire_tx_len, end_ms);
+    if (rc < 0) return rc;
+    st->wire_tx_off = 0;
+    st->wire_tx_len = 0;
+    return 0;
+}
+
+static int pxc_stream_send_all(px_up_stream_t *st, const unsigned char *buf, long n, long end_ms) {
+    long off = 0;
+    if (st->nlayers == 0) return pxc_fd_send_all(st->fd, buf, n, end_ms);
+    while (off < n) {
+        long c = px_stream_encode(st, buf + off, n - off);
+        int rc;
+        if (c < 0) return (int)c;
+        if (c == 0) {
+            rc = pxc_stream_flush_tx_sync(st, end_ms);
+            if (rc < 0) return rc;
+            continue;
+        }
+        off += c;
+        rc = pxc_stream_flush_tx_sync(st, end_ms);
+        if (rc < 0) return rc;
     }
     return 0;
 }
 
-/* Perform one SOCKS5 CONNECT handshake over an already-connected fd to DST_HOST:DST_PORT.
- * Reads exact frame lengths so any server-first payload after the reply stays unread in the socket. */
-static int pxc_hop_socks5(int fd, const px_url_t *hop, const char *dst_host, int dst_port, long end_ms) {
+static int pxc_stream_recv_exact(px_up_stream_t *st, unsigned char *buf, long n, long end_ms) {
+    long got = 0;
+    if (st->nlayers == 0) {
+        while (got < n) {
+            long rem = pxc_rem_ms(end_ms), r;
+            if (rem <= 0) return -ETIMEDOUT;
+            r = sy_tcp_recv_until(st->fd, buf + got, n - got, sy_deadline_in(rem));
+            if (r < 0) return (int)r;
+            if (r == 0) return -ECONNRESET;
+            got += r;
+        }
+        return 0;
+    }
+    while (got < n) {
+        long take = px_stream_take_app(st, buf + got, n - got);
+        if (take > 0) { got += take; continue; }
+        if (st->peer_eof) return -ECONNRESET;
+        pxsb_compact(st->wire_rx, &st->wire_rx_off, &st->wire_rx_len);
+        long sp = PX_STREAM_BUF_CAP - st->wire_rx_len;
+        long rem = pxc_rem_ms(end_ms), r;
+        if (rem <= 0) return -ETIMEDOUT;
+        if (sp <= 0) return -ENOBUFS;
+        r = sy_tcp_recv_until(st->fd, st->wire_rx + st->wire_rx_len, sp, sy_deadline_in(rem));
+        if (r < 0) return (int)r;
+        if (r == 0) return -ECONNRESET;
+        st->wire_rx_len += r;
+        if (px_stream_pump_decode(st) < 0) return -EPROTO;
+        if (st->wire_tx_len > 0) {
+            int frc = pxc_stream_flush_tx_sync(st, end_ms);
+            if (frc < 0) return frc;
+        }
+    }
+    return 0;
+}
+
+static int pxc_tls_io_read(void *ctx, unsigned char *buf, long n, long end_ms) {
+    return pxc_stream_recv_exact((px_up_stream_t *)ctx, buf, n, end_ms);
+}
+
+static int pxc_tls_io_write(void *ctx, const unsigned char *buf, long n, long end_ms) {
+    return pxc_stream_send_all((px_up_stream_t *)ctx, buf, n, end_ms);
+}
+
+/* ---- Structured TLS logging helpers ---- */
+
+static void pxc_log_tls_warn(log_logger_t *lg, const char *host, int port, const char *fp) {
+    log_rec_t r;
+    if (!lg) return;
+    log_begin(&r, lg, LOG_WARN, "tls_insecure_skip_verify");
+    log_kv_str(&r, "host", host ? host : "");
+    log_kv_int(&r, "port", port);
+    log_kv_str(&r, "leaf_sha256", fp ? fp : "");
+    log_end(&r);
+}
+
+static void pxc_log_tls_err(log_logger_t *lg, const char *host, int port, const char *err, const char *fp) {
+    log_rec_t r;
+    if (!lg) return;
+    log_begin(&r, lg, LOG_ERROR, "tls_handshake_failed");
+    log_kv_str(&r, "host", host ? host : "");
+    log_kv_int(&r, "port", port);
+    log_kv_str(&r, "reason", err ? err : "");
+    if (fp && fp[0]) log_kv_str(&r, "leaf_sha256", fp);
+    log_end(&r);
+}
+
+/* ---- Per-hop transport & proxy handshakes ---- */
+
+static int pxc_hop_tls(px_up_stream_t *st, const px_url_t *hop, long end_ms,
+                       log_logger_t *logger, const px_tls_test_hooks_t *hooks,
+                       char *err_buf, long err_cap) {
+    px_tls_t *tls = (px_tls_t *)mm_zalloc((long)sizeof(px_tls_t));
+    px_tls_opts_t opts;
+    int rc;
+    if (!tls) return -ENOMEM;
+
+    opts.host = hop->host;
+    opts.sni = hop->sni[0] ? hop->sni : 0;
+    opts.ca_path = hop->ca[0] ? hop->ca : 0;
+    opts.pin_hex = hop->pin[0] ? hop->pin : 0;
+    opts.secure = hop->secure;
+    opts.timeout_ms = pxc_rem_ms(end_ms);
+    opts.hooks = hooks;
+
+    rc = px_tls_handshake_io(tls, pxc_tls_io_read, pxc_tls_io_write, st, &opts);
+    if (rc != 0) {
+        if (err_buf && err_cap > 0) {
+            long el = tx_len(tls->err, err_cap - 1);
+            if (el > 0) mm_copy(err_buf, err_cap, tls->err, el);
+            err_buf[el] = 0;
+        }
+        pxc_log_tls_err(logger, hop->host, hop->port, tls->err, tls->leaf_fp);
+        px_tls_wipe(tls);
+        mm_free(tls);
+        return rc;
+    }
+
+    if (tls->skipped_verify) {
+        pxc_log_tls_warn(logger, hop->host, hop->port, tls->leaf_fp);
+    }
+
+    rc = px_stream_push_tls(st, tls);
+    if (rc != 0) {
+        px_tls_wipe(tls);
+        mm_free(tls);
+        return rc;
+    }
+    return 0;
+}
+
+static int pxc_hop_ws(px_up_stream_t *st, const px_url_t *hop, long end_ms) {
+    char req[1024], key[32];
+    unsigned char rx[4096];
+    long rlen = 0, n, hend = 0;
+    int rc;
+    px_ws_t *ws;
+
+    n = px_ws_build_upgrade(req, (long)sizeof req, hop->host, hop->port,
+                            hop->ws_host[0] ? hop->ws_host : 0,
+                            hop->ws_path[0] ? hop->ws_path : "/ws", 0, key);
+    if (n < 0) return (int)n;
+    rc = pxc_stream_send_all(st, (const unsigned char *)req, n, end_ms);
+    if (rc < 0) return rc;
+
+    while (1) {
+        if (rlen >= (long)sizeof(rx)) return -EBADMSG;
+        rc = pxc_stream_recv_exact(st, rx + rlen, 1, end_ms);
+        if (rc < 0) return rc;
+        rlen++;
+        if (rlen >= 4 && rx[rlen - 4] == '\r' && rx[rlen - 3] == '\n' &&
+            rx[rlen - 2] == '\r' && rx[rlen - 1] == '\n') {
+            break;
+        }
+    }
+    if (px_ws_parse_upgrade_resp(rx, rlen, key, &hend) != 1) return -EPROTO;
+
+    ws = (px_ws_t *)mm_zalloc((long)sizeof(px_ws_t));
+    if (!ws) return -ENOMEM;
+    px_ws_init(ws);
+    rc = px_stream_push_ws(st, ws);
+    if (rc != 0) { mm_free(ws); return rc; }
+    return 0;
+}
+
+static int pxc_hop_socks5(px_up_stream_t *st, const px_url_t *hop,
+                          const char *dst_host, int dst_port, long end_ms) {
     unsigned char tx[512], rx[512];
     long n, cons = 0, rlen;
     unsigned char method = 0, status = 0, rep = 0;
@@ -88,10 +553,10 @@ static int pxc_hop_socks5(int fd, const px_url_t *hop, const char *dst_host, int
 
     n = px_s5_build_greeting(tx, (long)sizeof tx, hop->has_auth);
     if (n < 0) return (int)n;
-    rc = pxc_send_all(fd, tx, n, end_ms);
+    rc = pxc_stream_send_all(st, tx, n, end_ms);
     if (rc < 0) return rc;
 
-    rc = pxc_recv_exact(fd, rx, 2, end_ms);
+    rc = pxc_stream_recv_exact(st, rx, 2, end_ms);
     if (rc < 0) return rc;
     if (px_s5_parse_method_reply(rx, 2, &method, &cons) != 1) return -EBADMSG;
 
@@ -99,9 +564,9 @@ static int pxc_hop_socks5(int fd, const px_url_t *hop, const char *dst_host, int
         if (!hop->has_auth) return -EACCES;
         n = px_s5_build_auth_req(tx, (long)sizeof tx, hop->user, hop->pass);
         if (n < 0) return (int)n;
-        rc = pxc_send_all(fd, tx, n, end_ms);
+        rc = pxc_stream_send_all(st, tx, n, end_ms);
         if (rc < 0) return rc;
-        rc = pxc_recv_exact(fd, rx, 2, end_ms);
+        rc = pxc_stream_recv_exact(st, rx, 2, end_ms);
         if (rc < 0) return rc;
         if (px_s5_parse_auth_reply(rx, 2, &status, &cons) != 1) return -EBADMSG;
         if (status != 0x00) return -EACCES;
@@ -111,27 +576,26 @@ static int pxc_hop_socks5(int fd, const px_url_t *hop, const char *dst_host, int
 
     n = px_s5_build_connect_req(tx, (long)sizeof tx, dst_host, dst_port);
     if (n < 0) return (int)n;
-    rc = pxc_send_all(fd, tx, n, end_ms);
+    rc = pxc_stream_send_all(st, tx, n, end_ms);
     if (rc < 0) return rc;
 
-    /* Read 4-byte fixed header: VER REP RSV ATYP */
-    rc = pxc_recv_exact(fd, rx, 4, end_ms);
+    rc = pxc_stream_recv_exact(st, rx, 4, end_ms);
     if (rc < 0) return rc;
     rlen = 4;
     if (rx[3] == PX_S5_ATYP_V4) {
-        rc = pxc_recv_exact(fd, rx + 4, 6, end_ms);
+        rc = pxc_stream_recv_exact(st, rx + 4, 6, end_ms);
         if (rc < 0) return rc;
         rlen += 6;
     } else if (rx[3] == PX_S5_ATYP_V6) {
-        rc = pxc_recv_exact(fd, rx + 4, 18, end_ms);
+        rc = pxc_stream_recv_exact(st, rx + 4, 18, end_ms);
         if (rc < 0) return rc;
         rlen += 18;
     } else if (rx[3] == PX_S5_ATYP_DOMAIN) {
         int dlen;
-        rc = pxc_recv_exact(fd, rx + 4, 1, end_ms);
+        rc = pxc_stream_recv_exact(st, rx + 4, 1, end_ms);
         if (rc < 0) return rc;
         dlen = rx[4];
-        rc = pxc_recv_exact(fd, rx + 5, (long)dlen + 2, end_ms);
+        rc = pxc_stream_recv_exact(st, rx + 5, (long)dlen + 2, end_ms);
         if (rc < 0) return rc;
         rlen += 1 + (long)dlen + 2;
     } else {
@@ -148,9 +612,8 @@ static int pxc_hop_socks5(int fd, const px_url_t *hop, const char *dst_host, int
     return -EIO;
 }
 
-/* Perform one HTTP CONNECT handshake over an already-connected fd to DST_HOST:DST_PORT.
- * Reads byte-by-byte up to "\r\n\r\n" so server-first tunnel bytes stay unread in the socket. */
-static int pxc_hop_http(int fd, const px_url_t *hop, const char *dst_host, int dst_port, long end_ms) {
+static int pxc_hop_http(px_up_stream_t *st, const px_url_t *hop,
+                        const char *dst_host, int dst_port, long end_ms) {
     char req[1024];
     unsigned char rx[4096];
     long rlen = 0, n, hend = 0;
@@ -160,12 +623,12 @@ static int pxc_hop_http(int fd, const px_url_t *hop, const char *dst_host, int d
                                   hop->has_auth ? hop->user : 0,
                                   hop->has_auth ? hop->pass : 0);
     if (n < 0) return (int)n;
-    rc = pxc_send_all(fd, (const unsigned char *)req, n, end_ms);
+    rc = pxc_stream_send_all(st, (const unsigned char *)req, n, end_ms);
     if (rc < 0) return rc;
 
     while (1) {
         if (rlen >= (long)sizeof(rx)) return -EBADMSG;
-        rc = pxc_recv_exact(fd, rx + rlen, 1, end_ms);
+        rc = pxc_stream_recv_exact(st, rx + rlen, 1, end_ms);
         if (rc < 0) return rc;
         rlen++;
         if (rlen >= 4 && rx[rlen - 4] == '\r' && rx[rlen - 3] == '\n' &&
@@ -181,14 +644,23 @@ static int pxc_hop_http(int fd, const px_url_t *hop, const char *dst_host, int d
     return -EIO;
 }
 
-/* Dial DST_HOST:DST_PORT through chain C (or directly if C is NULL / empty).
- * Returns a connected non-blocking TCP fd (>=0) or negative errno. */
-int px_chain_dial(const px_chain_t *c, const char *dst_host, int dst_port,
-                  long timeout_ms, int nodelay, int keepalive) {
+/* Dial DST_HOST:DST_PORT through chain C, supporting TCP/TLS/WS/WSS hops.
+ * On success: sets *FD_OUT to a connected non-blocking fd, and *STREAM_OUT to a
+ * heap-allocated px_up_stream_t* (or NULL when all hops are pure TCP). */
+int px_chain_dial_stream(const px_chain_t *c, const char *dst_host, int dst_port,
+                         long timeout_ms, int nodelay, int keepalive,
+                         log_logger_t *logger, const px_tls_test_hooks_t *hooks,
+                         int *fd_out, px_up_stream_t **stream_out,
+                         char *err_buf, long err_cap) {
     long end_ms;
     int fd, i, rc;
+    px_up_stream_t *st;
 
-    if (!dst_host || !dst_host[0] || dst_port < 1 || dst_port > 65535) return -EINVAL;
+    if (!dst_host || !dst_host[0] || dst_port < 1 || dst_port > 65535 || !fd_out || !stream_out)
+        return -EINVAL;
+    *fd_out = -1;
+    *stream_out = 0;
+    if (err_buf && err_cap > 0) err_buf[0] = 0;
     if (timeout_ms <= 0) timeout_ms = 10000;
     end_ms = sy_now_ms() + timeout_ms;
 
@@ -196,34 +668,64 @@ int px_chain_dial(const px_chain_t *c, const char *dst_host, int dst_port,
         fd = px_tcp_dial_nb(dst_host, dst_port, timeout_ms, nodelay, keepalive);
         if (fd < 0) return fd;
         if (px_set_nonblock(fd) < 0) { sy_close(fd); return -EIO; }
-        return fd;
+        *fd_out = fd;
+        return 0;
     }
 
-    /* Connect TCP to hop[0]. */
     fd = px_tcp_dial_nb(c->hops[0].host, c->hops[0].port, pxc_rem_ms(end_ms),
                         c->hops[0].nodelay, c->hops[0].keepalive);
     if (fd < 0) return fd;
 
-    /* Cascade through each hop to the next hop, and finally to dst_host:dst_port. */
+    st = px_stream_new(fd);
+    if (!st) { sy_close(fd); return -ENOMEM; }
+
     for (i = 0; i < c->nhops; i++) {
+        const px_url_t *hop = &c->hops[i];
         const char *nhost = (i + 1 < c->nhops) ? c->hops[i + 1].host : dst_host;
         int nport = (i + 1 < c->nhops) ? c->hops[i + 1].port : dst_port;
-        if (c->hops[i].handler == PX_H_SOCKS5) {
-            rc = pxc_hop_socks5(fd, &c->hops[i], nhost, nport, end_ms);
-        } else if (c->hops[i].handler == PX_H_HTTP) {
-            rc = pxc_hop_http(fd, &c->hops[i], nhost, nport, end_ms);
+
+        if (hop->listener == PX_L_TLS || hop->listener == PX_L_WSS) {
+            rc = pxc_hop_tls(st, hop, end_ms, logger, hooks, err_buf, err_cap);
+            if (rc < 0) { px_stream_free(st, 1); return rc; }
+        }
+        if (hop->listener == PX_L_WS || hop->listener == PX_L_WSS) {
+            rc = pxc_hop_ws(st, hop, end_ms);
+            if (rc < 0) { px_stream_free(st, 1); return rc; }
+        }
+
+        if (hop->handler == PX_H_SOCKS5) {
+            rc = pxc_hop_socks5(st, hop, nhost, nport, end_ms);
+        } else if (hop->handler == PX_H_HTTP) {
+            rc = pxc_hop_http(st, hop, nhost, nport, end_ms);
         } else {
             rc = -EAFNOSUPPORT;
         }
-        if (rc < 0) {
-            sy_close(fd);
-            return rc;
-        }
+        if (rc < 0) { px_stream_free(st, 1); return rc; }
     }
 
     if (px_set_nonblock(fd) < 0) {
-        sy_close(fd);
+        px_stream_free(st, 1);
         return -EIO;
     }
-    return fd;
+
+    *fd_out = fd;
+    if (st->nlayers > 0) {
+        *stream_out = st;
+    } else {
+        px_stream_free(st, 0); /* pure TCP fast path: release wrapper, keep fd */
+        *stream_out = 0;
+    }
+    return 0;
+}
+
+/* Legacy pure-TCP chain dialer (kept for P1 callers & unit tests). */
+int px_chain_dial(const px_chain_t *c, const char *dst_host, int dst_port,
+                  long timeout_ms, int nodelay, int keepalive) {
+    int fd = -1, rc;
+    px_up_stream_t *st = 0;
+    if (px_chain_needs_stream(c)) return -EAFNOSUPPORT;
+    rc = px_chain_dial_stream(c, dst_host, dst_port, timeout_ms, nodelay, keepalive,
+                              0, 0, &fd, &st, 0, 0);
+    if (st) px_stream_free(st, 0);
+    return rc < 0 ? rc : fd;
 }

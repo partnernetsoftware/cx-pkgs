@@ -1,0 +1,995 @@
+/* Offline loopback E2E and negative test suite for px P2a (TLS 1.3 / WS / WSS client transports).
+ *
+ * Zero external tools (no openssl, no python, no internet). Reuses pkgs/crypto/fixtures/tls/syn-*.bin
+ * with deterministic client test hooks (px_srv_set_tls_hooks) to run real TLS 1.3 encrypted tunnels
+ * and RFC 6455 WebSocket upgrades over 127.0.0.1 loopback sockets.
+ *
+ * Covers:
+ *   1. -F socks5+tls://...?sni=example.com&pin=<fp> (trusted via pin, no WARN)
+ *   2. -F http+tls://...?sni=example.com&pin=<fp> (HTTP CONNECT over TLS 1.3)
+ *   3. -F socks5+ws://.../custom?host=gw.example (WS custom path/Host + server PING -> auto PONG)
+ *   4. -F socks5+wss://.../ws?sni=example.com&pin=<fp> (TLS 1.3 + WS + 128 KiB SHA-256 backpressure)
+ *   5. -F http+wss://.../ws?sni=example.com&pin=<fp> (HTTP CONNECT over WSS)
+ *   6. Default fail-closed (missing CA, secure=true) refuses and logs peer leaf sha256 + ?pin= hint
+ *   7. Explicit secure=false succeeds and logs WARN tls_insecure_skip_verify
+ *   8. Peer supporting only TLS 1.2 refused with explicit TLS 1.2/1.3 error in logs
+ *   9. TOML [hop.<name>] with sni/pin/ws_path fields
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use crypto.tls13
+#pragma cx use crypto.record
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.httpproxy
+#pragma cx use proxy.ws
+#pragma cx use proxy.tlsclient
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static const unsigned char g_syn_priv[32] = {
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10
+};
+static const unsigned char g_syn_rand[32] = {
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f
+};
+static const long g_syn_now = 1700000000L;
+
+static px_srv_t *g_child_srv;
+
+static void child_stop(int sig) {
+    (void)sig;
+    if (g_child_srv) px_srv_stop(g_child_srv);
+}
+
+static long load_fix(const char *path, unsigned char *buf, long cap) {
+    int fd = sy_open_read(path);
+    long sz;
+    if (fd < 0) return -1;
+    sz = sy_reg_size(fd);
+    if (sz <= 0 || sz > cap) { sy_close(fd); return -1; }
+    if (sy_read_full(fd, buf, sz) != 0) { sy_close(fd); return -1; }
+    sy_close(fd);
+    return sz;
+}
+
+static int send_all(int fd, const void *buf, long n) {
+    const unsigned char *p = (const unsigned char *)buf;
+    long off = 0;
+    while (off < n) {
+        long w = sy_tcp_send_until(fd, p + off, n - off, sy_deadline_in(5000));
+        if (w <= 0) return -1;
+        off += w;
+    }
+    return 0;
+}
+
+static int recv_exact(int fd, void *buf, long n) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0;
+    while (got < n) {
+        long r = sy_tcp_recv_until(fd, p + got, n - got, sy_deadline_in(5000));
+        if (r <= 0) return -1;
+        got += r;
+    }
+    return 0;
+}
+
+/* Pre-loaded synthetic TLS 1.3 fixture flight & keys (read-only after init). */
+typedef struct {
+    unsigned char flight_wire[4096];
+    long flight_len;
+    cs_tls13_keys hs_r;   /* server reads client Finished with this */
+    cs_tls13_keys ap_w;   /* server encrypts app_data with this */
+    cs_tls13_keys ap_r;   /* server decrypts client app_data with this */
+    char leaf_fp[68];
+} syn_srv_mat_t;
+
+static syn_srv_mat_t g_mat;
+
+static int init_syn_material(void) {
+    unsigned char sh[256], ee[256], cert[2048], cv[512], fin[128], hello[512], plain[4096];
+    long n_sh, n_ee, n_cert, n_cv, n_fin, hn = 0, flen = 0, rn;
+    cs_tls13_client ref;
+    cs_tls13_keys hs_w;
+    unsigned char sha[32];
+
+    n_sh = load_fix("pkgs/crypto/fixtures/tls/syn-sh.bin", sh, (long)sizeof sh);
+    n_ee = load_fix("pkgs/crypto/fixtures/tls/syn-ee.bin", ee, (long)sizeof ee);
+    n_cert = load_fix("pkgs/crypto/fixtures/tls/syn-cert.bin", cert, (long)sizeof cert);
+    n_cv = load_fix("pkgs/crypto/fixtures/tls/syn-cv.bin", cv, (long)sizeof cv);
+    n_fin = load_fix("pkgs/crypto/fixtures/tls/syn-finished.bin", fin, (long)sizeof fin);
+    if (n_sh <= 0 || n_ee <= 0 || n_cert <= 0 || n_cv <= 0 || n_fin <= 0) return -1;
+
+    if (cs_tls13_client_start(&ref, g_syn_priv, g_syn_rand, "example.com", 11, g_syn_now, hello, 512, &hn) != 0)
+        return -1;
+    if (cs_tls13_client_recv(&ref, sh, n_sh) != 0) return -1;
+    hs_w = ref.hs_read;
+    g_mat.hs_r = ref.hs_write;
+    if (cs_tls13_client_recv(&ref, ee, n_ee) != 0) return -1;
+    if (cs_tls13_client_recv(&ref, cert, n_cert) != 0) return -1;
+    if (cs_tls13_client_recv(&ref, cv, n_cv) != 0) return -1;
+    if (cs_tls13_client_recv(&ref, fin, n_fin) != 0) return -1;
+
+    g_mat.ap_w = ref.ap_read;
+    g_mat.ap_r = ref.ap_write;
+    cs_sha256(ref.leaf, ref.leaflen, sha);
+    cs_hex_encode(sha, 32, g_mat.leaf_fp, 68);
+
+    g_mat.flight_len = 0;
+    g_mat.flight_wire[g_mat.flight_len++] = 22;
+    g_mat.flight_wire[g_mat.flight_len++] = 3;
+    g_mat.flight_wire[g_mat.flight_len++] = 3;
+    g_mat.flight_wire[g_mat.flight_len++] = (unsigned char)(n_sh >> 8);
+    g_mat.flight_wire[g_mat.flight_len++] = (unsigned char)(n_sh & 0xff);
+    mm_copy(g_mat.flight_wire + g_mat.flight_len, 4096 - g_mat.flight_len, sh, n_sh);
+    g_mat.flight_len += n_sh;
+    /* CCS */
+    g_mat.flight_wire[g_mat.flight_len++] = 20;
+    g_mat.flight_wire[g_mat.flight_len++] = 3;
+    g_mat.flight_wire[g_mat.flight_len++] = 3;
+    g_mat.flight_wire[g_mat.flight_len++] = 0;
+    g_mat.flight_wire[g_mat.flight_len++] = 1;
+    g_mat.flight_wire[g_mat.flight_len++] = 1;
+    /* Encrypted server flight */
+    mm_copy(plain + flen, 4096 - flen, ee, n_ee); flen += n_ee;
+    mm_copy(plain + flen, 4096 - flen, cert, n_cert); flen += n_cert;
+    mm_copy(plain + flen, 4096 - flen, cv, n_cv); flen += n_cv;
+    mm_copy(plain + flen, 4096 - flen, fin, n_fin); flen += n_fin;
+    rn = cs_tls13_record_seal(&hs_w, 22, plain, flen,
+                              g_mat.flight_wire + g_mat.flight_len, 4096 - g_mat.flight_len);
+    if (rn <= 0) return -1;
+    g_mat.flight_len += rn;
+    return 0;
+}
+
+/* ---- Mock peer server stream abstraction (supports raw, TLS 1.3, WS, and WSS) ---- */
+
+typedef struct {
+    int fd;
+    int use_tls;
+    int use_ws;
+    cs_tls13_keys ap_w;
+    cs_tls13_keys ap_r;
+    unsigned char rx_app[65536];
+    long rx_off;
+    long rx_len;
+    unsigned char ws_buf[131072];
+    long ws_len;
+    int got_pong;
+} mock_peer_t;
+
+static int mp_raw_write(mock_peer_t *m, const unsigned char *buf, long n) {
+    if (!m->use_tls) return send_all(m->fd, buf, n);
+    long off = 0;
+    while (off < n) {
+        long chunk = (n - off) > 16000 ? 16000 : (n - off);
+        unsigned char rec[16640];
+        long rn = cs_tls13_record_seal(&m->ap_w, 23, buf + off, chunk, rec, (long)sizeof rec);
+        if (rn <= 0 || send_all(m->fd, rec, rn) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+static int mp_raw_read_some(mock_peer_t *m, unsigned char *out, long cap) {
+    if (!m->use_tls) {
+        long r = sy_tcp_recv_until(m->fd, out, cap, sy_deadline_in(5000));
+        return r > 0 ? (int)r : -1;
+    }
+    for (;;) {
+        unsigned char hdr[5], rec[16645], plain[16640];
+        long rlen, outn = 0;
+        int inner = 0;
+        if (recv_exact(m->fd, hdr, 5) != 0) return -1;
+        rlen = ((long)hdr[3] << 8) | (long)hdr[4];
+        if (rlen < 0 || rlen > 16640) return -1;
+        mm_copy(rec, (long)sizeof rec, hdr, 5);
+        if (rlen > 0 && recv_exact(m->fd, rec + 5, rlen) != 0) return -1;
+        if (hdr[0] == 20) continue;
+        if (hdr[0] != 23) return -1;
+        if (cs_tls13_record_open(&m->ap_r, rec, 5 + rlen, plain, (long)sizeof plain, &outn, &inner) != 0)
+            return -1;
+        if (inner == 21) return 0; /* close_notify EOF */
+        if (inner == 22) continue;
+        if (inner == 23) {
+            if (outn > cap) return -1;
+            mm_copy(out, cap, plain, outn);
+            return (int)outn;
+        }
+    }
+}
+
+static int mp_write(mock_peer_t *m, const unsigned char *buf, long n) {
+    if (!m->use_ws) return mp_raw_write(m, buf, n);
+    /* Server-to-client unmasked RFC 6455 binary frame(s) */
+    long off = 0;
+    while (off < n) {
+        long chunk = (n - off) > 16000 ? 16000 : (n - off);
+        unsigned char frm[16400];
+        long hlen = 2;
+        frm[0] = 0x82;
+        if (chunk < 126) {
+            frm[1] = (unsigned char)chunk;
+        } else {
+            frm[1] = 126;
+            frm[2] = (unsigned char)((chunk >> 8) & 0xff);
+            frm[3] = (unsigned char)(chunk & 0xff);
+            hlen = 4;
+        }
+        mm_copy(frm + hlen, (long)sizeof(frm) - hlen, buf + off, chunk);
+        if (mp_raw_write(m, frm, hlen + chunk) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+/* Read exact N application bytes through optional TLS + WS layers. */
+static int mp_read_exact(mock_peer_t *m, unsigned char *out, long n) {
+    long got = 0;
+    while (got < n) {
+        if (m->rx_len > 0) {
+            long take = m->rx_len < (n - got) ? m->rx_len : (n - got);
+            mm_copy(out + got, n - got, m->rx_app + m->rx_off, take);
+            m->rx_off += take;
+            m->rx_len -= take;
+            if (m->rx_len == 0) m->rx_off = 0;
+            got += take;
+            continue;
+        }
+        if (!m->use_ws) {
+            int r = mp_raw_read_some(m, m->rx_app, (long)sizeof m->rx_app);
+            if (r <= 0) return -1;
+            m->rx_off = 0;
+            m->rx_len = r;
+            continue;
+        }
+        /* Decode masked client-to-server WS frames */
+        for (;;) {
+            /* Try parse one frame from ws_buf */
+            if (m->ws_len >= 2) {
+                unsigned char b0 = m->ws_buf[0], b1 = m->ws_buf[1];
+                int op = b0 & 0x0f;
+                int masked = (b1 & 0x80) != 0;
+                long plen = b1 & 0x7f;
+                long hlen = 2;
+                if (!masked) return -1; /* client MUST mask */
+                if (plen == 126) {
+                    if (m->ws_len < 4) goto need_more;
+                    plen = ((long)m->ws_buf[2] << 8) | (long)m->ws_buf[3];
+                    hlen = 4;
+                } else if (plen == 127) {
+                    return -1;
+                }
+                if (m->ws_len < hlen + 4 + plen) goto need_more;
+                {
+                    unsigned char mask[4];
+                    long i;
+                    mm_copy(mask, 4, m->ws_buf + hlen, 4);
+                    if (op == 0x08) return -1; /* CLOSE */
+                    if (op == 0x0A) {
+                        m->got_pong = 1;
+                    } else if (op == 0x02 || op == 0x01 || op == 0x00) {
+                        if (m->rx_off > 0 && m->rx_len > 0) {
+                            mm_move(m->rx_app, (long)sizeof m->rx_app, m->rx_app + m->rx_off, m->rx_len);
+                        }
+                        m->rx_off = 0;
+                        if (m->rx_len + plen > (long)sizeof(m->rx_app)) return -1;
+                        for (i = 0; i < plen; i++) {
+                            m->rx_app[m->rx_len++] = (unsigned char)(m->ws_buf[hlen + 4 + i] ^ mask[i & 3]);
+                        }
+                    }
+                    {
+                        long rem = m->ws_len - (hlen + 4 + plen);
+                        if (rem > 0) mm_move(m->ws_buf, (long)sizeof m->ws_buf, m->ws_buf + hlen + 4 + plen, rem);
+                        m->ws_len = rem;
+                    }
+                    if (m->rx_len > 0) break;
+                    continue;
+                }
+            }
+need_more:
+            {
+                int r = mp_raw_read_some(m, m->ws_buf + m->ws_len, (long)sizeof(m->ws_buf) - m->ws_len);
+                if (r <= 0) return -1;
+                m->ws_len += r;
+            }
+        }
+    }
+    return 0;
+}
+
+static int mp_read_some(mock_peer_t *m, unsigned char *out, long cap) {
+    if (m->rx_len > 0) {
+        long take = m->rx_len < cap ? m->rx_len : cap;
+        mm_copy(out, cap, m->rx_app + m->rx_off, take);
+        m->rx_off += take; m->rx_len -= take;
+        if (m->rx_len == 0) m->rx_off = 0;
+        return (int)take;
+    }
+    if (mp_read_exact(m, out, 1) != 0) return 0;
+    {
+        long extra = m->rx_len < (cap - 1) ? m->rx_len : (cap - 1);
+        if (extra > 0) {
+            mm_copy(out + 1, cap - 1, m->rx_app + m->rx_off, extra);
+            m->rx_off += extra; m->rx_len -= extra;
+            if (m->rx_len == 0) m->rx_off = 0;
+        }
+        return (int)(1 + extra);
+    }
+}
+
+/* Handle one accepted client on the mock TLS/WS/WSS/TLS12 proxy server.
+ * Mode: 0=TLS13+auto(S5/HTTP), 1=WS+auto, 2=WSS+auto, 3=TLS12-only. */
+static void handle_mock_peer(int cfd, int mode) {
+    static mock_peer_t mp;
+    px_s5_addr_t dst;
+    int tfd = -1;
+    unsigned char first;
+
+    mp.fd = cfd; mp.use_tls = 0; mp.use_ws = 0;
+    mp.rx_off = 0; mp.rx_len = 0; mp.ws_len = 0; mp.got_pong = 0;
+
+    if (mode == 3) {
+        /* Read ClientHello record and send TLS 1.2 ServerHello */
+        unsigned char hdr[5], ch[2048], v12[47];
+        long rlen, i;
+        if (recv_exact(cfd, hdr, 5) == 0) {
+            rlen = ((long)hdr[3] << 8) | (long)hdr[4];
+            if (rlen > 0 && rlen <= (long)sizeof ch) recv_exact(cfd, ch, rlen);
+            for (i = 0; i < 47; i++) v12[i] = 0;
+            v12[0] = 22; v12[1] = 3; v12[2] = 3; v12[3] = 0; v12[4] = 42;
+            v12[5] = 2; v12[8] = 38; v12[9] = 3; v12[10] = 3;
+            v12[44] = 0xc0; v12[45] = 0x2f;
+            send_all(cfd, v12, 47);
+        }
+        sy_close(cfd);
+        return;
+    }
+
+    if (mode == 0 || mode == 2) {
+        /* Perform synthetic TLS 1.3 server handshake */
+        unsigned char hdr[5], ch[2048], fin_rec[256], fin_plain[256];
+        long rlen, outn = 0;
+        int inner = 0;
+        cs_tls13_keys hs_r = g_mat.hs_r;
+        if (recv_exact(cfd, hdr, 5) != 0) { sy_close(cfd); return; }
+        rlen = ((long)hdr[3] << 8) | (long)hdr[4];
+        if (rlen <= 0 || rlen > (long)sizeof ch || recv_exact(cfd, ch, rlen) != 0) { sy_close(cfd); return; }
+        if (send_all(cfd, g_mat.flight_wire, g_mat.flight_len) != 0) { sy_close(cfd); return; }
+        /* Read client Finished record (may fail if client rejected certificate -> expected for negative tests!) */
+        if (recv_exact(cfd, hdr, 5) != 0) { sy_close(cfd); return; }
+        rlen = ((long)hdr[3] << 8) | (long)hdr[4];
+        if (rlen <= 0 || rlen + 5 > (long)sizeof fin_rec) { sy_close(cfd); return; }
+        mm_copy(fin_rec, (long)sizeof fin_rec, hdr, 5);
+        if (recv_exact(cfd, fin_rec + 5, rlen) != 0) { sy_close(cfd); return; }
+        if (cs_tls13_record_open(&hs_r, fin_rec, 5 + rlen, fin_plain, (long)sizeof fin_plain, &outn, &inner) != 0 ||
+            inner != 22 || outn != 36 || fin_plain[0] != CS_TLS13_HS_FINISHED) {
+            sy_close(cfd);
+            return;
+        }
+        mp.use_tls = 1;
+        mp.ap_w = g_mat.ap_w;
+        mp.ap_r = g_mat.ap_r;
+    }
+
+    if (mode == 1 || mode == 2) {
+        /* Read HTTP Upgrade request, extract Sec-WebSocket-Key, reply 101, and send an unsolicited PING */
+        char hbuf[2048], key[64], acc[32], resp[256];
+        long hlen = 0, i, rn;
+        key[0] = 0;
+        while (hlen < (long)sizeof(hbuf) - 1) {
+            if (mp_read_exact(&mp, (unsigned char *)&hbuf[hlen], 1) != 0) { sy_close(cfd); return; }
+            hlen++;
+            if (hlen >= 4 && hbuf[hlen - 4] == '\r' && hbuf[hlen - 3] == '\n' &&
+                hbuf[hlen - 2] == '\r' && hbuf[hlen - 1] == '\n') break;
+        }
+        hbuf[hlen] = 0;
+        for (i = 0; i + 19 < hlen; i++) {
+            if (mm_same(hbuf + i, "Sec-WebSocket-Key:", 18)) {
+                long s = i + 18, e;
+                while (s < hlen && hbuf[s] == ' ') s++;
+                e = s;
+                while (e < hlen && hbuf[e] != '\r' && hbuf[e] != '\n') e++;
+                if (e - s > 0 && e - s < 60) {
+                    mm_copy(key, 64, hbuf + s, e - s);
+                    key[e - s] = 0;
+                }
+                break;
+            }
+        }
+        if (!key[0] || px_ws_accept_key(key, acc, (long)sizeof acc) != 28) { sy_close(cfd); return; }
+        rn = tx_fmt(resp, (unsigned long)sizeof resp,
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: %s\r\n\r\n", acc);
+        if (mp_raw_write(&mp, (const unsigned char *)resp, rn) != 0) { sy_close(cfd); return; }
+        /* Send an unmasked server PING frame ("ok") to exercise client auto-PONG */
+        {
+            static const unsigned char ping[4] = { 0x89, 0x02, 'o', 'k' };
+            if (mp_raw_write(&mp, ping, 4) != 0) { sy_close(cfd); return; }
+        }
+        mp.use_ws = 1;
+    }
+
+    /* Inside tunnel: sniff first byte (0x05 -> SOCKS5 CONNECT, else HTTP CONNECT) */
+    if (mp_read_exact(&mp, &first, 1) != 0) { sy_close(cfd); return; }
+    if (first == 0x05) {
+        unsigned char b[512], rep[16];
+        int nm, alen;
+        long rlen;
+        if (mp_read_exact(&mp, b, 1) != 0) { sy_close(cfd); return; }
+        nm = b[0];
+        if (nm > 0 && mp_read_exact(&mp, b, nm) != 0) { sy_close(cfd); return; }
+        b[0] = 0x05; b[1] = 0x00;
+        if (mp_write(&mp, b, 2) != 0) { sy_close(cfd); return; }
+        /* Read CONNECT request */
+        if (mp_read_exact(&mp, b, 4) != 0) { sy_close(cfd); return; }
+        if (b[3] == 0x01) {
+            if (mp_read_exact(&mp, b + 4, 6) != 0) { sy_close(cfd); return; }
+            alen = 10;
+        } else if (b[3] == 0x03) {
+            if (mp_read_exact(&mp, b + 4, 1) != 0) { sy_close(cfd); return; }
+            if (mp_read_exact(&mp, b + 5, b[4] + 2) != 0) { sy_close(cfd); return; }
+            alen = 5 + b[4] + 2;
+        } else { sy_close(cfd); return; }
+        {
+            int cmd = 0;
+            long cons = 0;
+            if (px_s5_parse_req(b, alen, &cmd, &dst, &cons) != 1 || cmd != PX_S5_CMD_CONNECT) {
+                sy_close(cfd); return;
+            }
+        }
+        tfd = px_tcp_dial_nb(dst.host, dst.port, 3000, 1, 0);
+        rlen = px_s5_build_reply(rep, (long)sizeof rep, tfd >= 0 ? PX_S5_REP_OK : PX_S5_REP_CONN_REFUSED, 0);
+        if (mp_write(&mp, rep, rlen) != 0 || tfd < 0) {
+            if (tfd >= 0) sy_close(tfd);
+            sy_close(cfd);
+            return;
+        }
+    } else {
+        /* HTTP CONNECT */
+        char hbuf[2048];
+        long hlen = 1;
+        px_http_req_t req;
+        hbuf[0] = (char)first;
+        while (hlen < (long)sizeof(hbuf) - 1) {
+            if (mp_read_exact(&mp, (unsigned char *)&hbuf[hlen], 1) != 0) { sy_close(cfd); return; }
+            hlen++;
+            if (hlen >= 4 && hbuf[hlen - 4] == '\r' && hbuf[hlen - 3] == '\n' &&
+                hbuf[hlen - 2] == '\r' && hbuf[hlen - 1] == '\n') break;
+        }
+        if (px_http_parse_req((const unsigned char *)hbuf, hlen, &req) != 1 || !req.is_connect) {
+            sy_close(cfd); return;
+        }
+        tfd = px_tcp_dial_nb(req.host, req.port, 3000, 1, 0);
+        if (tfd < 0) { sy_close(cfd); return; }
+        {
+            char ok[64];
+            long okn = px_http_build_connect_ok(ok, (long)sizeof ok);
+            if (mp_write(&mp, (const unsigned char *)ok, okn) != 0) { sy_close(tfd); sy_close(cfd); return; }
+        }
+    }
+
+    /* Relay loop between mock_peer_t (client side) and raw echo backend (tfd).
+     * Because tests send client->echo then read echo->client, simple chunked relay suffices
+     * for both small messages and 128 KiB streaming. */
+    {
+        unsigned char io[16384];
+        long to_tfd = 0, from_tfd = 0;
+        for (;;) {
+            sy_pollfd_t pf[2];
+            int n;
+            pf[0].fd = cfd; pf[0].events = SY_POLLIN; pf[0].revents = 0;
+            pf[1].fd = tfd; pf[1].events = SY_POLLIN; pf[1].revents = 0;
+            if (mp.rx_len > 0 || (mp.use_ws && mp.ws_len >= 6)) {
+                int r = mp_read_some(&mp, io, (long)sizeof io);
+                if (r <= 0) { sy_shutdown(tfd, SY_SHUT_WR); break; }
+                if (send_all(tfd, io, r) != 0) break;
+                to_tfd += r;
+                continue;
+            }
+            n = sy_poll(pf, 2, 100);
+            if (n < 0) break;
+            if (pf[0].revents & (SY_POLLIN | SY_POLLHUP)) {
+                int r = mp_read_some(&mp, io, (long)sizeof io);
+                if (r <= 0) { sy_shutdown(tfd, SY_SHUT_WR); break; }
+                if (send_all(tfd, io, r) != 0) break;
+                to_tfd += r;
+            }
+            if (pf[1].revents & (SY_POLLIN | SY_POLLHUP)) {
+                long r = sy_recv(tfd, io, (long)sizeof io);
+                if (r <= 0) break;
+                if (mp_write(&mp, io, r) != 0) break;
+                from_tfd += r;
+            }
+        }
+        /* Drain any remaining bytes from tfd -> client after client half-close */
+        for (;;) {
+            long r = sy_tcp_recv_until(tfd, io, (long)sizeof io, sy_deadline_in(1000));
+            if (r <= 0) break;
+            if (mp_write(&mp, io, r) != 0) break;
+            from_tfd += r;
+        }
+    }
+
+    /* Graceful FIN close: send FIN first and drain any trailing client close_notify
+     * so Linux loopback does not emit TCP RST while client is still reading tail bytes. */
+    sy_shutdown(cfd, SY_SHUT_WR);
+    {
+        unsigned char drain[256];
+        while (sy_tcp_recv_until(cfd, drain, (long)sizeof drain, sy_deadline_in(200)) > 0) {}
+    }
+    sy_close(tfd);
+    sy_close(cfd);
+}
+
+/* Dedicated non-blocking echo server process (handles full-duplex 128 KiB backpressure cleanly). */
+static int echo_server_proc(void *arg) {
+    (void)arg;
+    int lfd = sy_tcp_listen(0, 16);
+    char line[64];
+    int n;
+    if (lfd < 0) return 1;
+    n = tx_fmt(line, (unsigned long)sizeof line, "ECHO %d\n", sy_tcp_port(lfd));
+    sy_write_all(1, line, n);
+    for (;;) {
+        int cfd = sy_tcp_accept(lfd, 500);
+        if (cfd < 0) continue;
+        px_set_nonblock(cfd);
+        {
+            unsigned char *buf = (unsigned char *)mm_alloc(262144);
+            long off = 0, len = 0;
+            int eof = 0;
+            if (buf) {
+                long end = sy_now_ms() + 10000;
+                while (sy_now_ms() < end && (!eof || len > 0)) {
+                    sy_pollfd_t p;
+                    p.fd = cfd;
+                    p.events = (!eof && off + len < 262144 ? SY_POLLIN : 0) | (len > 0 ? SY_POLLOUT : 0);
+                    p.revents = 0;
+                    if (sy_poll(&p, 1, 100) < 0) break;
+                    if (p.revents & (SY_POLLIN | SY_POLLHUP)) {
+                        long r = sy_recv(cfd, buf + off + len, 262144 - off - len);
+                        if (r > 0) len += r;
+                        else if (r == 0) eof = 1;
+                        else if (r != -EAGAIN && r != -EWOULDBLOCK) break;
+                    }
+                    if ((p.revents & SY_POLLOUT) && len > 0) {
+                        long w = sy_send(cfd, buf + off, len);
+                        if (w > 0) { off += w; len -= w; if (len == 0) off = 0; }
+                        else if (w != -EAGAIN && w != -EWOULDBLOCK) break;
+                    }
+                }
+                mm_free(buf);
+            }
+        }
+        sy_close(cfd);
+    }
+    return 0;
+}
+
+/* Mock upstream proxy process hosting TLS 1.3, WS, WSS, and TLS 1.2-only listeners. */
+static int mock_upstream_proc(void *arg) {
+    (void)arg;
+    int lf_tls = sy_tcp_listen(0, 16);
+    int lf_ws  = sy_tcp_listen(0, 16);
+    int lf_wss = sy_tcp_listen(0, 16);
+    int lf_v12 = sy_tcp_listen(0, 16);
+    char line[128];
+    int n;
+    if (lf_tls < 0 || lf_ws < 0 || lf_wss < 0 || lf_v12 < 0) return 1;
+    n = tx_fmt(line, (unsigned long)sizeof line, "UP %d %d %d %d\n",
+               sy_tcp_port(lf_tls), sy_tcp_port(lf_ws), sy_tcp_port(lf_wss), sy_tcp_port(lf_v12));
+    sy_write_all(1, line, n);
+    for (;;) {
+        sy_pollfd_t pf[4];
+        int i;
+        pf[0].fd = lf_tls; pf[0].events = SY_POLLIN; pf[0].revents = 0;
+        pf[1].fd = lf_ws;  pf[1].events = SY_POLLIN; pf[1].revents = 0;
+        pf[2].fd = lf_wss; pf[2].events = SY_POLLIN; pf[2].revents = 0;
+        pf[3].fd = lf_v12; pf[3].events = SY_POLLIN; pf[3].revents = 0;
+        if (sy_poll(pf, 4, 200) <= 0) continue;
+        for (i = 0; i < 4; i++) {
+            if (pf[i].revents & SY_POLLIN) {
+                int cfd = sy_tcp_accept(pf[i].fd, 200);
+                if (cfd >= 0) handle_mock_peer(cfd, i);
+            }
+        }
+    }
+    return 0;
+}
+
+/* px server child process configured via TOML string + deterministic TLS test hooks.
+ * Writes "READY <p0> <p1> ...\n" to stdout, and routes px structured logs to stderr/stdout pipe. */
+typedef struct {
+    const char *toml;
+    long toml_len;
+    const char *log_path;
+} px_child_args_t;
+
+static char g_child_log[16384];
+static long g_child_log_len;
+static const char *g_child_log_path;
+
+static void file_log_sink(const char *data, long len, void *ctx) {
+    (void)ctx;
+    if (!data || len <= 0) return;
+    if (g_child_log_len + len < (long)sizeof(g_child_log)) {
+        mm_copy(g_child_log + g_child_log_len, (long)sizeof(g_child_log) - g_child_log_len, data, len);
+        g_child_log_len += len;
+    }
+    if (g_child_log_path) sy_write_file(g_child_log_path, g_child_log, g_child_log_len, 0600);
+}
+
+static int px_child_proc(void *arg) {
+    px_child_args_t *a = (px_child_args_t *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t lg;
+    px_srv_t *srv;
+    px_tls_test_hooks_t hooks;
+    char line[256];
+    int i, off;
+
+    px_cfg_init(cfg);
+    if (px_cfg_load_toml(a->toml, a->toml_len, cfg) != 0) return 2;
+    g_child_log_len = 0;
+    g_child_log_path = a->log_path;
+    log_init_sink(&lg, LOG_DEBUG, LOG_FMT_TEXT, file_log_sink, 0);
+
+    hooks.enabled = 1;
+    mm_copy(hooks.priv, 32, g_syn_priv, 32);
+    mm_copy(hooks.rand, 32, g_syn_rand, 32);
+    hooks.now_s = g_syn_now;
+
+    srv = px_srv_new(cfg, &lg);
+    if (!srv) return 3;
+    px_srv_set_tls_hooks(srv, &hooks);
+    g_child_srv = srv;
+    sy_sig_handle(SIGTERM, child_stop);
+    if (px_srv_start(srv) != 0) return 4;
+
+    off = tx_fmt(line, (unsigned long)sizeof line, "READY");
+    for (i = 0; i < cfg->nservices; i++) {
+        off += tx_fmt(line + off, (unsigned long)sizeof(line) - (unsigned long)off,
+                      " %d", px_srv_bound_port(srv, i));
+    }
+    line[off++] = '\n';
+    sy_write_all(1, line, off);
+
+    px_srv_run(srv);
+    px_srv_free(srv);
+    if (g_child_log_path) sy_write_file(g_child_log_path, g_child_log, g_child_log_len, 0600);
+    mm_free(cfg);
+    return 0;
+}
+
+static int read_line_fd(int fd, char *buf, long cap) {
+    long len = 0;
+    while (len < cap - 1) {
+        sy_pollfd_t p;
+        long r;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 5000) <= 0) return -1;
+        r = sy_read(fd, buf + len, 1);
+        if (r <= 0) return -1;
+        if (buf[len] == '\n') { buf[len] = 0; return (int)len; }
+        len++;
+    }
+    buf[len] = 0;
+    return (int)len;
+}
+
+static int parse_ints(const char *s, int *out, int max_n) {
+    int n = 0;
+    long i = 0;
+    while (s[i] && n < max_n) {
+        while (s[i] && (s[i] < '0' || s[i] > '9')) i++;
+        if (!s[i]) break;
+        int v = 0;
+        while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+        out[n++] = v;
+    }
+    return n;
+}
+
+static int socks5_echo_roundtrip(int px_port, int echo_port, const char *payload, long plen) {
+    unsigned char buf[512], rx[512];
+    long n, cons = 0;
+    unsigned char meth = 0, rep = 0;
+    px_s5_addr_t bnd;
+    int fd = px_tcp_dial_nb("127.0.0.1", px_port, 3000, 1, 0);
+    if (fd < 0) return -1;
+
+    n = px_s5_build_greeting(buf, (long)sizeof buf, 0);
+    if (send_all(fd, buf, n) != 0 || recv_exact(fd, rx, 2) != 0 ||
+        px_s5_parse_method_reply(rx, 2, &meth, &cons) != 1 || meth != 0) {
+        sy_close(fd); return -2;
+    }
+    n = px_s5_build_connect_req(buf, (long)sizeof buf, "127.0.0.1", echo_port);
+    if (send_all(fd, buf, n) != 0 || recv_exact(fd, rx, 10) != 0 ||
+        px_s5_parse_reply(rx, 10, &rep, &bnd, &cons) != 1 || rep != PX_S5_REP_OK) {
+        sy_close(fd); return -3;
+    }
+    if (send_all(fd, payload, plen) != 0 || recv_exact(fd, rx, plen) != 0 ||
+        !mm_same(rx, payload, plen)) {
+        sy_close(fd); return -4;
+    }
+    sy_close(fd);
+    return 0;
+}
+
+static int http_connect_echo_roundtrip(int px_port, int echo_port, const char *payload, long plen) {
+    char req[512], resp[512];
+    unsigned char rx[512];
+    long n, rlen = 0, hend = 0;
+    int status = 0;
+    int fd = px_tcp_dial_nb("127.0.0.1", px_port, 3000, 1, 0);
+    if (fd < 0) return -1;
+
+    n = px_http_build_connect_req(req, (long)sizeof req, "127.0.0.1", echo_port, 0, 0);
+    if (send_all(fd, req, n) != 0) { sy_close(fd); return -2; }
+    while (rlen < (long)sizeof(resp) - 1) {
+        if (recv_exact(fd, resp + rlen, 1) != 0) { sy_close(fd); return -3; }
+        rlen++;
+        if (rlen >= 4 && resp[rlen - 4] == '\r' && resp[rlen - 3] == '\n' &&
+            resp[rlen - 2] == '\r' && resp[rlen - 1] == '\n') break;
+    }
+    if (px_http_parse_connect_resp((const unsigned char *)resp, rlen, &status, &hend) != 1 || status != 200) {
+        sy_close(fd); return -4;
+    }
+    if (send_all(fd, payload, plen) != 0 || recv_exact(fd, rx, plen) != 0 ||
+        !mm_same(rx, payload, plen)) {
+        sy_close(fd); return -5;
+    }
+    sy_close(fd);
+    return 0;
+}
+
+static int socks5_backpressure_128k(int px_port, int echo_port) {
+    unsigned char hdr[64], rx[64];
+    long n, cons = 0, total = 131072, sent = 0, got = 0, i;
+    unsigned char meth = 0, rep = 0;
+    px_s5_addr_t bnd;
+    unsigned char *src = (unsigned char *)mm_alloc(total);
+    unsigned char *dst = (unsigned char *)mm_alloc(total);
+    unsigned char h1[32], h2[32];
+    int fd;
+
+    if (!src || !dst) { if (src) mm_free(src); if (dst) mm_free(dst); return -1; }
+    for (i = 0; i < total; i++) src[i] = (unsigned char)((i * 73 + 19) & 0xff);
+    cs_sha256(src, total, h1);
+
+    fd = px_tcp_dial_nb("127.0.0.1", px_port, 3000, 1, 0);
+    if (fd < 0) { mm_free(src); mm_free(dst); return -2; }
+
+    n = px_s5_build_greeting(hdr, (long)sizeof hdr, 0);
+    if (send_all(fd, hdr, n) != 0 || recv_exact(fd, rx, 2) != 0 ||
+        px_s5_parse_method_reply(rx, 2, &meth, &cons) != 1 || meth != 0) {
+        sy_close(fd); mm_free(src); mm_free(dst); return -3;
+    }
+    n = px_s5_build_connect_req(hdr, (long)sizeof hdr, "127.0.0.1", echo_port);
+    if (send_all(fd, hdr, n) != 0 || recv_exact(fd, rx, 10) != 0 ||
+        px_s5_parse_reply(rx, 10, &rep, &bnd, &cons) != 1 || rep != PX_S5_REP_OK) {
+        sy_close(fd); mm_free(src); mm_free(dst); return -4;
+    }
+
+    px_set_nonblock(fd);
+    {
+        long end = sy_now_ms() + 10000;
+        int why = 0;
+        long last_r = 0;
+        while (got < total && sy_now_ms() < end) {
+            sy_pollfd_t p;
+            p.fd = fd;
+            p.events = SY_POLLIN | (sent < total ? SY_POLLOUT : 0);
+            p.revents = 0;
+            if (sy_poll(&p, 1, 100) < 0) { why = 1; break; }
+            if ((p.revents & SY_POLLOUT) && sent < total) {
+                long w = sy_send(fd, src + sent, total - sent);
+                if (w > 0) sent += w;
+                else if (w != -EAGAIN && w != -EWOULDBLOCK) { why = 2; last_r = w; break; }
+                if (sent == total) sy_shutdown(fd, SY_SHUT_WR);
+            }
+            if (p.revents & (SY_POLLIN | SY_POLLHUP)) {
+                long r = sy_recv(fd, dst + got, total - got);
+                if (r > 0) got += r;
+                else if (r == 0) { why = 3; break; }
+                else if (r != -EAGAIN && r != -EWOULDBLOCK) { why = 4; last_r = r; break; }
+            }
+        }
+        sy_close(fd);
+        cs_sha256(dst, total, h2);
+        {
+            int ok = (sent == total && got == total && mm_same(h1, h2, 32));
+            (void)why; (void)last_r;
+            mm_free(src);
+            mm_free(dst);
+            return ok ? 0 : -5;
+        }
+    }
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) {
+        sy_kill(pid);
+        sy_wait(pid, 0);
+    }
+}
+
+int main(void) {
+    int p_echo = -1, p_up = -1, p_px = -1;
+    int f_echo[2] = { -1, -1 }, f_up[2] = { -1, -1 }, f_px[2] = { -1, -1 };
+    int echo_port = 0, up_ports[4] = { 0, 0, 0, 0 }, px_ports[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    char line[256], toml[4096], log_path[128], log_buf[16384];
+    px_child_args_t pargs;
+
+    tk_begin("px-p2a.");
+
+    tk_ok(init_syn_material() == 0, "init-syn-tls13-material");
+
+    /* 1. Start echo backend & mock TLS/WS/WSS/TLS12 upstream proxy */
+    p_echo = sy_fork_session(echo_server_proc, 0, f_echo);
+    tk_ok(p_echo > 0 && read_line_fd(f_echo[0], line, (long)sizeof line) > 0 &&
+          parse_ints(line, &echo_port, 1) == 1 && echo_port > 0, "start-echo-backend");
+
+    p_up = sy_fork_session(mock_upstream_proc, 0, f_up);
+    tk_ok(p_up > 0 && read_line_fd(f_up[0], line, (long)sizeof line) > 0 &&
+          parse_ints(line, up_ports, 4) == 4 && up_ports[0] > 0 && up_ports[3] > 0, "start-mock-upstreams");
+
+    /* 2. Build TOML config with 8 services exercising all P2a positive & negative modes */
+    tx_fmt(log_path, (unsigned long)sizeof log_path, "/tmp/px-p2a-test-%d.log", (int)sy_pid());
+    {
+        int tlen = tx_fmt(toml, (unsigned long)sizeof toml,
+            "[px]\n"
+            "log_level = \"info\"\n"
+            "log_format = \"text\"\n"
+            "services = [\"s5tls\", \"htls\", \"s5ws\", \"s5wss\", \"hwss\", \"badca\", \"insec\", \"v12\"]\n\n"
+            "[hop.h_s5tls]\n"
+            "addr = \"socks5+tls://127.0.0.1:%d\"\n"
+            "sni = \"example.com\"\n"
+            "pin = \"%s\"\n\n"
+            "[chain.c_s5tls]\n"
+            "hops = [\"h_s5tls\"]\n\n"
+            "[service.s5tls]\n"
+            "url = \"socks5://127.0.0.1:0\"\n"
+            "chain = \"c_s5tls\"\n\n"
+            "[hop.h_htls]\n"
+            "addr = \"http+tls://127.0.0.1:%d?sni=example.com&pin=%s\"\n\n"
+            "[chain.c_htls]\n"
+            "hops = [\"h_htls\"]\n\n"
+            "[service.htls]\n"
+            "url = \"http://127.0.0.1:0\"\n"
+            "chain = \"c_htls\"\n\n"
+            "[hop.h_s5ws]\n"
+            "addr = \"socks5+ws://127.0.0.1:%d/custom?host=gw.example\"\n\n"
+            "[chain.c_s5ws]\n"
+            "hops = [\"h_s5ws\"]\n\n"
+            "[service.s5ws]\n"
+            "url = \"socks5://127.0.0.1:0\"\n"
+            "chain = \"c_s5ws\"\n\n"
+            "[hop.h_s5wss]\n"
+            "addr = \"socks5+wss://127.0.0.1:%d\"\n"
+            "sni = \"example.com\"\n"
+            "pin = \"%s\"\n"
+            "ws_path = \"/ws\"\n\n"
+            "[chain.c_s5wss]\n"
+            "hops = [\"h_s5wss\"]\n\n"
+            "[service.s5wss]\n"
+            "url = \"socks5://127.0.0.1:0\"\n"
+            "chain = \"c_s5wss\"\n\n"
+            "[hop.h_hwss]\n"
+            "addr = \"http+wss://127.0.0.1:%d/ws?sni=example.com&pin=%s\"\n\n"
+            "[chain.c_hwss]\n"
+            "hops = [\"h_hwss\"]\n\n"
+            "[service.hwss]\n"
+            "url = \"http://127.0.0.1:0\"\n"
+            "chain = \"c_hwss\"\n\n"
+            "[hop.h_badca]\n"
+            "addr = \"socks5+tls://127.0.0.1:%d?sni=example.com&ca=/nonexistent-px-ca.pem\"\n\n"
+            "[chain.c_badca]\n"
+            "hops = [\"h_badca\"]\n\n"
+            "[service.badca]\n"
+            "url = \"socks5://127.0.0.1:0\"\n"
+            "chain = \"c_badca\"\n\n"
+            "[hop.h_insec]\n"
+            "addr = \"socks5+tls://127.0.0.1:%d?sni=example.com&secure=false\"\n\n"
+            "[chain.c_insec]\n"
+            "hops = [\"h_insec\"]\n\n"
+            "[service.insec]\n"
+            "url = \"socks5://127.0.0.1:0\"\n"
+            "chain = \"c_insec\"\n\n"
+            "[hop.h_v12]\n"
+            "addr = \"socks5+tls://127.0.0.1:%d?sni=example.com&pin=%s\"\n\n"
+            "[chain.c_v12]\n"
+            "hops = [\"h_v12\"]\n\n"
+            "[service.v12]\n"
+            "url = \"socks5://127.0.0.1:0\"\n"
+            "chain = \"c_v12\"\n",
+            up_ports[0], g_mat.leaf_fp,
+            up_ports[0], g_mat.leaf_fp,
+            up_ports[1],
+            up_ports[2], g_mat.leaf_fp,
+            up_ports[2], g_mat.leaf_fp,
+            up_ports[0],
+            up_ports[0],
+            up_ports[3], g_mat.leaf_fp);
+        pargs.toml = toml;
+        pargs.toml_len = tlen;
+        pargs.log_path = log_path;
+    }
+
+    p_px = sy_fork_session(px_child_proc, &pargs, f_px);
+    tk_ok(p_px > 0 && read_line_fd(f_px[0], line, (long)sizeof line) > 0 &&
+          parse_ints(line, px_ports, 8) == 8 && px_ports[0] > 0 && px_ports[7] > 0, "start-px-p2a");
+
+    /* 3. Positive E2E tests */
+    tk_ok(socks5_echo_roundtrip(px_ports[0], echo_port, "hello-socks5-tls13", 18) == 0, "socks5-tls-pin-echo");
+    tk_ok(http_connect_echo_roundtrip(px_ports[1], echo_port, "hello-http-tls13", 16) == 0, "http-tls-pin-echo");
+    tk_ok(socks5_echo_roundtrip(px_ports[2], echo_port, "hello-socks5-ws-ping", 20) == 0, "socks5-ws-echo");
+    tk_ok(socks5_echo_roundtrip(px_ports[3], echo_port, "hello-socks5-wss", 16) == 0, "socks5-wss-echo");
+    tk_ok(http_connect_echo_roundtrip(px_ports[4], echo_port, "hello-http-wss", 14) == 0, "http-wss-echo");
+    tk_ok(socks5_backpressure_128k(px_ports[3], echo_port) == 0, "socks5-wss-128k-sha256");
+
+    /* Verify that pin-based TLS/WSS produced ZERO tls_insecure_skip_verify warnings so far */
+    {
+        int lfd = sy_open_read(log_path);
+        long n = 0;
+        if (lfd >= 0) {
+            n = sy_read(lfd, log_buf, (long)sizeof(log_buf) - 1);
+            sy_close(lfd);
+        }
+        if (n < 0) n = 0;
+        log_buf[n] = 0;
+        tk_ok(!tk_has(log_buf, "tls_insecure_skip_verify"), "pin-trust-has-no-warn");
+    }
+
+    /* 4. Negative tests: default fail-closed + explicit secure=false WARN + TLS 1.2 refusal */
+    tk_ok(socks5_echo_roundtrip(px_ports[5], echo_port, "fail", 4) < 0, "default-fail-closed-refuses-bad-ca");
+    tk_ok(socks5_echo_roundtrip(px_ports[6], echo_port, "explicit-insecure-ok", 20) == 0, "explicit-secure-false-succeeds");
+    tk_ok(socks5_echo_roundtrip(px_ports[7], echo_port, "v12", 3) < 0, "tls12-peer-refused");
+
+    /* Stop px cleanly and inspect structured log for all mandatory diagnostics */
+    stop_child(p_px, f_px[0]); p_px = -1; f_px[0] = -1;
+    {
+        int lfd = sy_open_read(log_path);
+        long n = 0;
+        if (lfd >= 0) {
+            n = sy_read(lfd, log_buf, (long)sizeof(log_buf) - 1);
+            sy_close(lfd);
+        }
+        if (n < 0) n = 0;
+        log_buf[n] = 0;
+        tk_ok(tk_has(log_buf, "tls_handshake_failed") && tk_has(log_buf, g_mat.leaf_fp) &&
+              tk_has(log_buf, "?pin="), "fail-closed-log-contains-pin-hint");
+        tk_ok(tk_has(log_buf, "WARN") && tk_has(log_buf, "tls_insecure_skip_verify"),
+              "insecure-log-contains-warn");
+        tk_ok(tk_has(log_buf, "TLS 1.2") && tk_has(log_buf, "TLS 1.3"),
+              "tls12-log-contains-explicit-version-error");
+    }
+
+    sy_unlink(log_path);
+    stop_child(p_up, f_up[0]);
+    stop_child(p_echo, f_echo[0]);
+
+    return tk_end("PX_P2A", 0);
+}

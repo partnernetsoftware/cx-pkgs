@@ -1,0 +1,231 @@
+/* Unit tests for proxy.tlsclient (zero-openssl offline loopback using crypto/fixtures/tls/syn-*.bin).
+ *
+ * Covers:
+ *   1. Pin-based trust (constant-time leaf SHA-256) succeeds with skipped_verify=0
+ *   2. Default fail-closed with missing/wrong CA refuses and reports peer leaf sha256 + ?pin= hint
+ *   3. Wrong pin refuses and reports actual peer leaf sha256 + ?pin= hint
+ *   4. Expired time with valid pin refuses (strict expiry enforcement)
+ *   5. Explicit secure=0 succeeds with skipped_verify=1 (still verifies CertificateVerify + Finished)
+ *   6. TLS 1.2 ServerHello peer receives explicit PX_TLS_ERR_V12 version error (no 1.2 downgrade)
+ *   7. Non-blocking record seal/open round-trip, NewSessionTicket skip, and close_notify EOF
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use crypto.tls13
+#pragma cx use crypto.record
+#pragma cx use proxy.tlsclient
+
+static const unsigned char g_syn_priv[32] = {
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10
+};
+static const unsigned char g_syn_rand[32] = {
+    0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f
+};
+static const long g_syn_now = 1700000000L;
+
+static long load_fix(const char *path, unsigned char *buf, long cap) {
+    int fd = sy_open_read(path);
+    long sz, n;
+    if (fd < 0) return -1;
+    sz = sy_reg_size(fd);
+    if (sz <= 0 || sz > cap) { sy_close(fd); return -1; }
+    n = sy_read_full(fd, buf, sz);
+    sy_close(fd);
+    return n == 0 ? sz : -1;
+}
+
+typedef struct {
+    unsigned char s2c[16384];
+    long s2c_off;
+    long s2c_len;
+    unsigned char c2s[16384];
+    long c2s_len;
+} mem_io_t;
+
+static int mem_read(void *ctx, unsigned char *buf, long n, long end_ms) {
+    mem_io_t *m = (mem_io_t *)ctx;
+    (void)end_ms;
+    if (m->s2c_len - m->s2c_off < n) return -ECONNRESET;
+    mm_copy(buf, n, m->s2c + m->s2c_off, n);
+    m->s2c_off += n;
+    return 0;
+}
+
+static int mem_write(void *ctx, const unsigned char *buf, long n, long end_ms) {
+    mem_io_t *m = (mem_io_t *)ctx;
+    (void)end_ms;
+    if (m->c2s_len + n > (long)sizeof(m->c2s)) return -ENOSPC;
+    mm_copy(m->c2s + m->c2s_len, (long)sizeof(m->c2s) - m->c2s_len, buf, n);
+    m->c2s_len += n;
+    return 0;
+}
+
+/* Build complete server TLS 1.3 flight (plaintext ServerHello + encrypted EE/Cert/CV/Finished)
+ * using the synthetic fixture messages and return server application keys for post-handshake test. */
+static int build_syn_server_flight(mem_io_t *io, char leaf_fp_out[68],
+                                   cs_tls13_keys *srv_ap_write, cs_tls13_keys *srv_ap_read) {
+    unsigned char sh[256], ee[256], cert[2048], cv[512], fin[128], hello[512];
+    unsigned char flight[4096];
+    long n_sh, n_ee, n_cert, n_cv, n_fin, hn = 0, flen = 0, recn;
+    cs_tls13_client ref;
+    cs_tls13_keys hs_w;
+    unsigned char sha[32];
+
+    n_sh = load_fix("pkgs/crypto/fixtures/tls/syn-sh.bin", sh, (long)sizeof sh);
+    n_ee = load_fix("pkgs/crypto/fixtures/tls/syn-ee.bin", ee, (long)sizeof ee);
+    n_cert = load_fix("pkgs/crypto/fixtures/tls/syn-cert.bin", cert, (long)sizeof cert);
+    n_cv = load_fix("pkgs/crypto/fixtures/tls/syn-cv.bin", cv, (long)sizeof cv);
+    n_fin = load_fix("pkgs/crypto/fixtures/tls/syn-finished.bin", fin, (long)sizeof fin);
+    if (n_sh <= 0 || n_ee <= 0 || n_cert <= 0 || n_cv <= 0 || n_fin <= 0) return -1;
+
+    /* Drive reference state machine to obtain exact handshake/application keys and leaf DER. */
+    if (cs_tls13_client_start(&ref, g_syn_priv, g_syn_rand, "example.com", 11, g_syn_now, hello, 512, &hn) != 0)
+        return -1;
+    if (cs_tls13_client_recv(&ref, sh, n_sh) != 0) return -1;
+    hs_w = ref.hs_read; /* client's hs_read == server's hs_write */
+    if (cs_tls13_client_recv(&ref, ee, n_ee) != 0) return -1;
+    if (cs_tls13_client_recv(&ref, cert, n_cert) != 0) return -1;
+    if (cs_tls13_client_recv(&ref, cv, n_cv) != 0) return -1;
+    if (cs_tls13_client_recv(&ref, fin, n_fin) != 0) return -1;
+
+    cs_sha256(ref.leaf, ref.leaflen, sha);
+    cs_hex_encode(sha, 32, leaf_fp_out, 68);
+    if (srv_ap_write) *srv_ap_write = ref.ap_read;  /* server write == client read */
+    if (srv_ap_read)  *srv_ap_read  = ref.ap_write; /* server read  == client write */
+
+    io->s2c_off = 0; io->s2c_len = 0; io->c2s_len = 0;
+    /* 1. Plaintext ServerHello record */
+    io->s2c[io->s2c_len++] = 22; io->s2c[io->s2c_len++] = 3; io->s2c[io->s2c_len++] = 3;
+    io->s2c[io->s2c_len++] = (unsigned char)(n_sh >> 8);
+    io->s2c[io->s2c_len++] = (unsigned char)(n_sh & 0xff);
+    mm_copy(io->s2c + io->s2c_len, (long)sizeof(io->s2c) - io->s2c_len, sh, n_sh);
+    io->s2c_len += n_sh;
+    /* 2. Middlebox compatibility ChangeCipherSpec */
+    io->s2c[io->s2c_len++] = 20; io->s2c[io->s2c_len++] = 3; io->s2c[io->s2c_len++] = 3;
+    io->s2c[io->s2c_len++] = 0; io->s2c[io->s2c_len++] = 1; io->s2c[io->s2c_len++] = 1;
+    /* 3. Single encrypted handshake flight containing EE + Cert + CV + Finished */
+    mm_copy(flight + flen, (long)sizeof(flight) - flen, ee, n_ee); flen += n_ee;
+    mm_copy(flight + flen, (long)sizeof(flight) - flen, cert, n_cert); flen += n_cert;
+    mm_copy(flight + flen, (long)sizeof(flight) - flen, cv, n_cv); flen += n_cv;
+    mm_copy(flight + flen, (long)sizeof(flight) - flen, fin, n_fin); flen += n_fin;
+    recn = cs_tls13_record_seal(&hs_w, 22, flight, flen, io->s2c + io->s2c_len, (long)sizeof(io->s2c) - io->s2c_len);
+    if (recn <= 0) return -1;
+    io->s2c_len += recn;
+    return 0;
+}
+
+int main(void) {
+    static mem_io_t io;
+    static px_tls_t tls;
+    px_tls_test_hooks_t hooks;
+    px_tls_opts_t opts;
+    cs_tls13_keys srv_w, srv_r;
+    char leaf_fp[68], bad_pin[68];
+    int rc;
+
+    tk_begin("tlsclient.");
+
+    hooks.enabled = 1;
+    mm_copy(hooks.priv, 32, g_syn_priv, 32);
+    mm_copy(hooks.rand, 32, g_syn_rand, 32);
+    hooks.now_s = g_syn_now;
+
+    tk_ok(build_syn_server_flight(&io, leaf_fp, &srv_w, &srv_r) == 0 && tx_len(leaf_fp, 68) == 64, "build-syn-flight");
+
+    /* 1. Trusted by exact pin -> succeeds, skipped_verify=0, full app record round-trip + NST skip + close_notify */
+    opts.host = "example.com"; opts.sni = "example.com"; opts.ca_path = 0;
+    opts.pin_hex = leaf_fp; opts.secure = 1; opts.timeout_ms = 5000; opts.hooks = &hooks;
+    rc = px_tls_handshake_io(&tls, mem_read, mem_write, &io, &opts);
+    tk_ok(rc == 0 && tls.connected == 1 && tls.skipped_verify == 0 &&
+          tx_same(tls.leaf_fp, 64, leaf_fp, 64), "pin-trust-succeeds");
+
+    {
+        unsigned char wire[1024], plain[256];
+        long wlen = 0, pcons = 0, cons = 0, appn = 0, slen;
+        int inner = 0, eof = 0;
+        /* Client -> server record */
+        wlen = px_tls_seal_app(&tls, (const unsigned char *)"hello-tls13", 11, wire, (long)sizeof wire, &pcons);
+        tk_ok(wlen > 11 && pcons == 11, "seal-app");
+        tk_ok(cs_tls13_record_open(&srv_r, wire, wlen, plain, (long)sizeof plain, &slen, &inner) == 0 &&
+              inner == 23 && slen == 11 && mm_same(plain, "hello-tls13", 11), "server-decrypt-client-app");
+
+        /* Server -> client: NewSessionTicket (inner=22) + app_data (inner=23) + close_notify (inner=21) */
+        wlen = 0;
+        {
+            static const unsigned char nst[8] = { 4, 0, 0, 4, 1, 2, 3, 4 };
+            static const unsigned char cn[2] = { 1, 0 };
+            long r1 = cs_tls13_record_seal(&srv_w, 22, nst, 8, wire + wlen, (long)sizeof(wire) - wlen);
+            wlen += r1;
+            long r2 = cs_tls13_record_seal(&srv_w, 23, (const unsigned char *)"world-tls13", 11, wire + wlen, (long)sizeof(wire) - wlen);
+            wlen += r2;
+            long r3 = cs_tls13_record_seal(&srv_w, 21, cn, 2, wire + wlen, (long)sizeof(wire) - wlen);
+            wlen += r3;
+        }
+        tk_ok(px_tls_feed_net(&tls, wire, wlen, plain, (long)sizeof plain, &cons, &appn, &eof) == 0 &&
+              cons == wlen && appn == 11 && mm_same(plain, "world-tls13", 11) && eof == 1,
+              "feed-nst-app-closenotify");
+    }
+    px_tls_wipe(&tls);
+
+    /* 2. Default fail-closed with nonexistent CA -> refuses and emits leaf sha256 + ?pin= hint */
+    build_syn_server_flight(&io, leaf_fp, 0, 0);
+    opts.ca_path = "/nonexistent-px-ca-bundle.pem"; opts.pin_hex = 0; opts.secure = 1;
+    rc = px_tls_handshake_io(&tls, mem_read, mem_write, &io, &opts);
+    tk_ok(rc == PX_TLS_ERR_VERIFY && tk_has(tls.err, leaf_fp) && tk_has(tls.err, "?pin="),
+          "fail-closed-missing-ca-prints-pin-hint");
+
+    /* 3. Default fail-closed with wrong pin -> refuses and prints actual leaf sha256 + ?pin= hint */
+    build_syn_server_flight(&io, leaf_fp, 0, 0);
+    mm_copy(bad_pin, 68, leaf_fp, 65);
+    bad_pin[0] = (bad_pin[0] == 'a') ? 'b' : 'a';
+    opts.ca_path = 0; opts.pin_hex = bad_pin; opts.secure = 1;
+    rc = px_tls_handshake_io(&tls, mem_read, mem_write, &io, &opts);
+    tk_ok(rc == PX_TLS_ERR_VERIFY && tk_has(tls.err, "pin mismatch") && tk_has(tls.err, leaf_fp),
+          "wrong-pin-refused-with-hint");
+
+    /* 4. Valid pin but expired timestamp -> refused */
+    build_syn_server_flight(&io, leaf_fp, 0, 0);
+    hooks.now_s = 2500000000L; /* far future beyond cert notAfter */
+    opts.pin_hex = leaf_fp; opts.secure = 1;
+    rc = px_tls_handshake_io(&tls, mem_read, mem_write, &io, &opts);
+    tk_ok(rc == PX_TLS_ERR_VERIFY && tk_has(tls.err, "expired"), "expired-pinned-cert-refused");
+    hooks.now_s = g_syn_now;
+
+    /* 5. Explicit secure=0 -> succeeds with skipped_verify=1 (still verifies CV + Finished) */
+    build_syn_server_flight(&io, leaf_fp, 0, 0);
+    opts.ca_path = 0; opts.pin_hex = 0; opts.secure = 0;
+    rc = px_tls_handshake_io(&tls, mem_read, mem_write, &io, &opts);
+    tk_ok(rc == 0 && tls.connected == 1 && tls.skipped_verify == 1, "explicit-insecure-sets-skipped-flag");
+    px_tls_wipe(&tls);
+
+    /* 6. Peer responding with TLS 1.2 ServerHello (no supported_versions=0x0304) -> explicit PX_TLS_ERR_V12 */
+    {
+        unsigned char v12[64];
+        long i;
+        for (i = 0; i < 64; i++) v12[i] = 0;
+        /* Record header: type=22, ver=0x0303, len=42 */
+        v12[0] = 22; v12[1] = 3; v12[2] = 3; v12[3] = 0; v12[4] = 42;
+        /* Handshake ServerHello: type=2, len=38, legacy_ver=0x0303, random(32), sid_len=0, suite=0xc02f, comp=0 */
+        v12[5] = 2; v12[6] = 0; v12[7] = 0; v12[8] = 38;
+        v12[9] = 3; v12[10] = 3;
+        v12[43] = 0; /* sid_len */
+        v12[44] = 0xc0; v12[45] = 0x2f; /* TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 */
+        v12[46] = 0; /* comp */
+        io.s2c_off = 0; io.s2c_len = 47; io.c2s_len = 0;
+        mm_copy(io.s2c, (long)sizeof(io.s2c), v12, 47);
+        opts.pin_hex = 0; opts.ca_path = 0; opts.secure = 1;
+        rc = px_tls_handshake_io(&tls, mem_read, mem_write, &io, &opts);
+        tk_ok(rc == PX_TLS_ERR_V12 && tk_has(tls.err, "TLS 1.2") && tk_has(tls.err, "TLS 1.3"),
+              "tls12-peer-explicit-error");
+    }
+
+    return tk_end("TLSCLIENT", 0);
+}
