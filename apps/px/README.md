@@ -78,6 +78,14 @@ Requires `cx` >= `0.5.124` (earlier `0.5.116` had a `sizeof *ptr` bug on carried
 ```sh
 cx -o px apps/px/px.cx
 ./px -L socks5://:1080 -F socks5+tls://127.0.0.1:8443?pin=<64-hex-sha256>
+cx build -b win/x86_64 apps/px/px.cx -o px.exe   # native Windows x86_64 client (P2w)
+```
+
+The whole suite table (`apps/px/tests/suites.tsv`) runs with one command; `OS` decides which rows are skipped (`windows` skips the rows marked `skip`, each with its reason):
+
+```sh
+cx apps/px/tests/run-suites.cx -- linux /abs/path/cx.com   # an APE is retried as /bin/sh cx.com
+cx.exe -run apps/px/tests/run-suites.cx -- windows C:\abs\path\cx.exe
 ```
 
 ## Testing
@@ -152,5 +160,5 @@ PIN=$(openssl x509 -in /tmp/px-cert.pem -outform DER | sha256sum | awk '{print $
 - **Real GOST interop**: `px` implements standard RFC 1928/1929/9110/8446/6455 and GOST v3 CLI flag/URL syntax (`-L`, `-F`, `socks5+tls`, `http+wss`, etc.), but automated tests run only against local loopback mocks and have **not yet been verified live against a real GOST peer**. See `COMPATIBILITY.md` for default differences with GOST (notably TLS verification).
 - **Platform support**:
   - `lnx/x86_64`: full unit + loopback E2E verified on `v0.5.124` and floor `unisacc v0.2.16` compile-green (`ports-native`).
-  - `win/x86_64`: blocked at runtime on L0 `std` gaps (Windows `sy_random`, non-blocking `sysx.net`, `WSAPoll` scaling) scheduled in `cx` `v0.5.126`–`v0.5.127`; tracked under `compat-known-breaks.tsv` for floor `v0.2.16` (`__hostcall12`).
+  - `win/x86_64` (P2w): `px.exe` client built with signed `cx v0.5.127`; unit suites, P1/P2a loopback E2E and a Defender scan run natively in the `px Windows` workflow. Server-side features are not supported on Windows yet; see `COMPATIBILITY.md`. `px.exe` is unsigned until the Authenticode step lands.
   - `osx/*` and `lnx/arm64`: untested natively yet; macOS/Windows CA store integration is deferred beyond P2a (use `?ca=` or `?pin=`).

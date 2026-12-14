@@ -15,6 +15,9 @@
  *  12. Credential redaction in server logs
  *
  * Note: all peers are local loopback mocks; no external network access is performed.
+ * Children are this program re-executed (sy_self_path + sy_proc_spawn, "--px-kid ROLE"),
+ * so the suite runs the same way on Linux, macOS and Windows; readiness lines come back
+ * over a loopback control socket, never through pipes or signals.
  */
 #pragma cx use testx.check
 #pragma cx use mem.bytes
@@ -29,6 +32,7 @@
 #pragma cx use sys.proc
 #pragma cx use sys.time
 #pragma cx use sys.sig
+#pragma cx use sys.env
 #pragma cx use log.log
 #pragma cx use proxy.pxurl
 #pragma cx use proxy.evloop
@@ -89,20 +93,73 @@ static long recv_until_eof(int fd, unsigned char *buf, long cap, long ms) {
     return got;
 }
 
-static int read_line_fd(int fd, char *dst, long cap, long ms) {
-    long pos = 0;
-    long end = sy_now_ms() + ms;
-    while (pos + 1 < cap) {
-        char c = 0;
-        long rem = end - sy_now_ms();
-        if (rem <= 0) return -ETIMEDOUT;
-        if (sy_readable(fd, rem) <= 0) return -ETIMEDOUT;
-        if (sy_read(fd, &c, 1) != 1) return -EIO;
-        if (c == '\n') break;
-        dst[pos++] = c;
+/* ---- Portable child processes: the test re-executes itself as "--px-kid CTLPORT ROLE ARGS" ---- */
+
+typedef struct { sy_child_t c; int on; } kid_t;
+
+static int g_kid_lfd = -1;   /* parent: loopback control listener */
+static int g_kid_fd = -1;    /* child: control connection back to the parent */
+
+/* Spawn ROLE with ARGS and wait up to 5 s for its one readiness line (without '\n') in LINE.
+   The line length, or -1. */
+static int kid_start(kid_t *k, const char *role, const char **args, int nargs, char *line, long cap) {
+    char self[4096], port[16];
+    char *argv[16];
+    sy_spawn_t o;
+    long got = 0, end;
+    int i, cfd;
+    k->on = 0;
+    if (nargs > 11) return -1;
+    if (g_kid_lfd < 0 && (g_kid_lfd = sy_tcp_listen(0, 16)) < 0) return -1;
+    if (sy_self_path(self, (int)sizeof self) <= 0) return -1;
+    tx_fmt(port, (unsigned long)sizeof port, "%d", sy_tcp_port(g_kid_lfd));
+    argv[0] = self; argv[1] = "--px-kid"; argv[2] = port; argv[3] = (char *)role;
+    for (i = 0; i < nargs; i++) argv[4 + i] = (char *)args[i];
+    argv[4 + nargs] = 0;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_NULL;
+    o.out_fd = SY_STDIO_NULL;
+    o.pgroup = -1;
+    if (sy_proc_spawn(&o, &k->c) < 0) return -1;
+    k->on = 1;
+    cfd = sy_tcp_accept(g_kid_lfd, 5000);
+    if (cfd < 0) return -1;
+    end = sy_now_ms() + 5000;
+    while (got + 1 < cap) {
+        long rem = end - sy_now_ms(), r;
+        if (rem <= 0) break;
+        r = sy_tcp_recv_until(cfd, (unsigned char *)line + got, 1, sy_deadline_in(rem));
+        if (r <= 0) break;
+        if (line[got] == '\n') { line[got] = 0; sy_close(cfd); return (int)got; }
+        got++;
     }
-    dst[pos] = 0;
-    return (int)pos;
+    sy_close(cfd);
+    return -1;
+}
+
+static void kid_stop(kid_t *k) {
+    sy_exit_t st;
+    if (!k->on) return;
+    sy_proc_kill(&k->c, SIGKILL);
+    sy_proc_wait(&k->c, &st);
+    sy_proc_close(&k->c);
+    k->on = 0;
+}
+
+/* Child: report the readiness line to the parent and drop the control connection. */
+static void kid_ready(const char *line, long n) {
+    if (g_kid_fd < 0) return;
+    send_all(g_kid_fd, line, n, 2000);
+    sy_close(g_kid_fd);
+    g_kid_fd = -1;
+}
+
+static int kid_int(const char *s) {
+    int v = 0;
+    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+    return v;
 }
 
 static int parse_ports_line(const char *s, int *ports, int maxp) {
@@ -157,7 +214,7 @@ static int run_mock_backends(void *ud) {
     p_udp = ula.port;
 
     ln = tx_fmt(line, (unsigned long)sizeof line, "%d %d %d %d %d\n", p_e1, p_e2, p_raw, p_http, p_udp);
-    sy_write_all(1, line, ln);
+    kid_ready(line, ln);
 
     px_ev_init(&ev);
     px_ev_add(&ev, l_e1, PX_EV_READ, 1, 0);
@@ -244,7 +301,7 @@ static int run_domain_probe_s5(void *ud) {
     if (lfd < 0) return 1;
     port = sy_tcp_port(lfd);
     ln = tx_fmt(line, (unsigned long)sizeof line, "%d\n", port);
-    sy_write_all(1, line, ln);
+    kid_ready(line, ln);
 
     for (;;) {
         int cfd = sy_tcp_accept(lfd, 5000);
@@ -274,11 +331,22 @@ static int run_domain_probe_s5(void *ud) {
     return 0;
 }
 
-/* ---- Child helper: run a px_srv_t from a px_cfg_t and print bound ports on stdout ---- */
+/* ---- Child helper: run a px_srv_t from a px_cfg_t and report bound ports to the parent ---- */
 
-static void log_to_stderr(const char *data, long len, void *ctx) {
+static char g_kid_log[16384];
+static long g_kid_log_len;
+static const char *g_kid_log_path;
+
+/* Logs go to stderr, or (when the role was given a log path) are rewritten whole into that file. */
+static void kid_log_sink(const char *data, long len, void *ctx) {
     (void)ctx;
-    if (data && len > 0) sy_write_all(2, data, len);
+    if (!data || len <= 0) return;
+    if (!g_kid_log_path) { sy_write_all(2, data, len); return; }
+    if (g_kid_log_len + len < (long)sizeof(g_kid_log)) {
+        mm_copy(g_kid_log + g_kid_log_len, (long)sizeof(g_kid_log) - g_kid_log_len, data, len);
+        g_kid_log_len += len;
+    }
+    sy_write_file(g_kid_log_path, g_kid_log, g_kid_log_len, 0600);
 }
 
 static int run_px_child(void *ud) {
@@ -292,7 +360,7 @@ static int run_px_child(void *ud) {
     sy_sig_ignore(SIGPIPE);
     sy_sig_handle(SIGTERM, child_stop);
     sy_sig_handle(SIGINT, child_stop);
-    log_init_sink(&lg, cfg->log_level, cfg->log_fmt, log_to_stderr, 0);
+    log_init_sink(&lg, cfg->log_level, cfg->log_fmt, kid_log_sink, 0);
     srv = px_srv_new(cfg, &lg);
     if (!srv) return 1;
     g_child_srv = srv;
@@ -303,16 +371,93 @@ static int run_px_child(void *ud) {
                       i == 0 ? "%d" : " %d", px_srv_bound_port(srv, i));
     }
     line[pos++] = '\n';
-    sy_write_all(1, line, pos);
+    kid_ready(line, pos);
     px_srv_run(srv);
     px_srv_free(srv);
     return 0;
 }
 
-static px_cfg_t g_cfg_up;
-static px_cfg_t g_cfg_main;
-static px_cfg_t g_cfg_neg;
-static px_cfg_t g_cfg_dns;
+static px_cfg_t g_cfg;
+
+static void build_cfg_up(px_cfg_t *cfg) {
+    px_url_t u;
+    px_cfg_init(cfg);
+    px_url_parse("socks5://u2:p2@127.0.0.1:0", 0, &u);
+    px_cfg_add_service(cfg, "up-s5", &u, 0);
+    px_url_parse("http://u3:p3@127.0.0.1:0", 0, &u);
+    px_cfg_add_service(cfg, "up-http", &u, 0);
+}
+
+/* Main px with 6 services; the last one is the 2-hop chain auto -> socks5(u2:p2) -> http(u3:p3). */
+static void build_cfg_main(px_cfg_t *cfg, int p_e1, int p_e2, int p_udp, int up0, int up1) {
+    px_url_t u;
+    px_chain_t ch;
+    char spec[128];
+    px_cfg_init(cfg);
+    cfg->log_level = LOG_INFO;
+    px_url_parse("auto://127.0.0.1:0", 0, &u);
+    px_cfg_add_service(cfg, "auto", &u, 0);
+    px_url_parse("socks5://alice:s3cr3t@127.0.0.1:0", 0, &u);
+    px_cfg_add_service(cfg, "s5-auth", &u, 0);
+    px_url_parse("http://bob:pw42@127.0.0.1:0", 0, &u);
+    px_cfg_add_service(cfg, "http-auth", &u, 0);
+    tx_fmt(spec, (unsigned long)sizeof spec, "tcp://127.0.0.1:0/127.0.0.1:%d,127.0.0.1:%d", p_e1, p_e2);
+    px_url_parse(spec, 0, &u);
+    px_cfg_add_service(cfg, "tcp-fwd", &u, 0);
+    tx_fmt(spec, (unsigned long)sizeof spec, "udp://127.0.0.1:0/127.0.0.1:%d?ttl=400ms", p_udp);
+    px_url_parse(spec, 0, &u);
+    px_cfg_add_service(cfg, "udp-fwd", &u, 0);
+    px_chain_init(&ch);
+    tx_fmt(spec, (unsigned long)sizeof spec, "socks5://u2:p2@127.0.0.1:%d", up0);
+    px_url_parse(spec, 1, &u);
+    px_chain_add(&ch, &u);
+    tx_fmt(spec, (unsigned long)sizeof spec, "http://u3:p3@127.0.0.1:%d", up1);
+    px_url_parse(spec, 1, &u);
+    px_chain_add(&ch, &u);
+    px_url_parse("auto://127.0.0.1:0", 0, &u);
+    px_cfg_add_service(cfg, "chained", &u, &ch);
+}
+
+/* Negative-testing px (max_conns=2, timeout=350ms). */
+static void build_cfg_neg(px_cfg_t *cfg) {
+    px_url_t u;
+    px_cfg_init(cfg);
+    cfg->max_conns = 2;
+    px_url_parse("auto://127.0.0.1:0?timeout=350ms", 0, &u);
+    px_cfg_add_service(cfg, "neg", &u, 0);
+}
+
+/* Remote-DNS preservation px (-F socks5://probe). */
+static void build_cfg_dns(px_cfg_t *cfg, int probe_port) {
+    px_url_t u;
+    px_chain_t ch;
+    char spec[128];
+    px_cfg_init(cfg);
+    px_chain_init(&ch);
+    tx_fmt(spec, (unsigned long)sizeof spec, "socks5://127.0.0.1:%d", probe_port);
+    px_url_parse(spec, 1, &u);
+    px_chain_add(&ch, &u);
+    px_url_parse("auto://127.0.0.1:0", 0, &u);
+    px_cfg_add_service(cfg, "dns-chain", &u, &ch);
+}
+
+/* Child entry: argv = SELF --px-kid CTLPORT ROLE ARGS... */
+static int kid_main(int argc, char **argv) {
+    const char *role = argv[3];
+    g_kid_fd = sy_tcp_connect(kid_int(argv[2]));
+    if (g_kid_fd < 0) return 1;
+    if (tx_eqz(role, "mock")) return run_mock_backends(0);
+    if (tx_eqz(role, "probe")) return run_domain_probe_s5(0);
+    if (tx_eqz(role, "up")) { build_cfg_up(&g_cfg); return run_px_child(&g_cfg); }
+    if (tx_eqz(role, "neg")) { build_cfg_neg(&g_cfg); return run_px_child(&g_cfg); }
+    if (tx_eqz(role, "dns") && argc == 5) { build_cfg_dns(&g_cfg, kid_int(argv[4])); return run_px_child(&g_cfg); }
+    if (tx_eqz(role, "main") && argc == 10) {
+        build_cfg_main(&g_cfg, kid_int(argv[4]), kid_int(argv[5]), kid_int(argv[6]), kid_int(argv[7]), kid_int(argv[8]));
+        g_kid_log_path = argv[9];
+        return run_px_child(&g_cfg);
+    }
+    return 1;
+}
 
 static int dial_and_check_s5(int proxy_port, const char *user, const char *pass,
                              const char *dst_host, int dst_port, unsigned char *rep_out) {
@@ -370,118 +515,91 @@ static int dial_and_check_s5(int proxy_port, const char *user, const char *pass,
     return fd;
 }
 
-static void stop_child(int pid, int fds[2]) {
-    if (pid > 0) {
-        sy_kill(pid);
-        sy_wait(pid, 0);
-    }
-    if (fds[0] >= 0) sy_close(fds[0]);
-    if (fds[1] >= 0) sy_close(fds[1]);
-}
-
-int main(void) {
-    int p_mock = -1, p_probe = -1, p_up = -1, p_main = -1, p_neg = -1, p_dns = -1;
-    int f_mock[2] = {-1,-1}, f_probe[2] = {-1,-1}, f_up[2] = {-1,-1};
-    int f_main[2] = {-1,-1}, f_neg[2] = {-1,-1}, f_dns[2] = {-1,-1};
+int main(int argc, char **argv) {
+    kid_t k_mock, k_probe, k_up, k_main, k_neg, k_dns;
     int mock_ports[5], up_ports[2], main_ports[6], neg_ports[1], dns_ports[1], probe_ports[1];
     int p_e1, p_e2, p_raw, p_http, p_udp;
-    char line[256];
-    px_url_t u;
-    px_chain_t ch;
-    tk_begin("px-p1.");
+    char line[256], log_path[1200];
+    char a_e1[16], a_e2[16], a_udp[16], a_up0[16], a_up1[16], a_probe[16];
 
     sy_sig_ignore(SIGPIPE);
+    if (argc >= 4 && tx_eqz(argv[1], "--px-kid")) return kid_main(argc, argv);
+
+    tk_begin("px-p1.");
+
+    /* 0. An L0 -ENOSYS during listener setup is one clear refusal, never a half-started server:
+          service 1 of 2 fails, so service 0 (already listening) must be closed again. */
+    {
+        log_logger_t lg;
+        px_srv_t *srv;
+        int rc;
+        build_cfg_up(&g_cfg);
+        log_init_sink(&lg, LOG_ERROR, LOG_FMT_TEXT, kid_log_sink, 0);
+        srv = px_srv_new(&g_cfg, &lg);
+        px_srv_set_test_start_err(srv, 1, -ENOSYS);
+        rc = srv ? px_srv_start(srv) : -ENOMEM;
+        tk_ok(rc == -ENOSYS && tx_eqz(px_srv_unsupported(srv), "http+tcp listener (service 'up-http')"),
+              "enosys-start-names-feature");
+        tk_ok(srv && srv->svcs[0].listen_fd < 0 && !srv->running, "enosys-start-leaves-nothing-listening");
+        if (srv) {
+            px_srv_set_test_start_err(srv, 0, 0);
+            tk_ok(px_srv_start(srv) == 0 && px_srv_unsupported(srv)[0] == 0, "start-after-enosys-clean");
+            px_srv_free(srv);
+        }
+    }
 
     /* 1. Start mock backends + domain probe */
-    p_mock = sy_fork_session(run_mock_backends, 0, f_mock);
-    tk_ok(p_mock > 0 && read_line_fd(f_mock[0], line, (long)sizeof line, 3000) > 0 &&
+    tk_ok(kid_start(&k_mock, "mock", 0, 0, line, (long)sizeof line) > 0 &&
           parse_ports_line(line, mock_ports, 5) == 5, "start-mock-backends");
     p_e1 = mock_ports[0]; p_e2 = mock_ports[1]; p_raw = mock_ports[2];
     p_http = mock_ports[3]; p_udp = mock_ports[4];
 
-    p_probe = sy_fork_session(run_domain_probe_s5, 0, f_probe);
-    tk_ok(p_probe > 0 && read_line_fd(f_probe[0], line, (long)sizeof line, 3000) > 0 &&
+    tk_ok(kid_start(&k_probe, "probe", 0, 0, line, (long)sizeof line) > 0 &&
           parse_ports_line(line, probe_ports, 1) == 1, "start-domain-probe");
 
     /* 2. Start upstream px (for 2-hop chain: hop0=socks5(auth), hop1=http(auth)) */
-    px_cfg_init(&g_cfg_up);
-    px_url_parse("socks5://u2:p2@127.0.0.1:0", 0, &u);
-    px_cfg_add_service(&g_cfg_up, "up-s5", &u, 0);
-    px_url_parse("http://u3:p3@127.0.0.1:0", 0, &u);
-    px_cfg_add_service(&g_cfg_up, "up-http", &u, 0);
-    p_up = sy_fork_session(run_px_child, &g_cfg_up, f_up);
-    tk_ok(p_up > 0 && read_line_fd(f_up[0], line, (long)sizeof line, 3000) > 0 &&
+    tk_ok(kid_start(&k_up, "up", 0, 0, line, (long)sizeof line) > 0 &&
           parse_ports_line(line, up_ports, 2) == 2, "start-upstream-px");
 
-    /* 3. Start main px with 6 services */
-    px_cfg_init(&g_cfg_main);
-    g_cfg_main.log_level = LOG_INFO;
-    px_url_parse("auto://127.0.0.1:0", 0, &u);
-    px_cfg_add_service(&g_cfg_main, "auto", &u, 0);
-    px_url_parse("socks5://alice:s3cr3t@127.0.0.1:0", 0, &u);
-    px_cfg_add_service(&g_cfg_main, "s5-auth", &u, 0);
-    px_url_parse("http://bob:pw42@127.0.0.1:0", 0, &u);
-    px_cfg_add_service(&g_cfg_main, "http-auth", &u, 0);
+    /* 3. Start main px with 6 services, logging into a temp file */
+    tx_fmt(log_path, (unsigned long)sizeof log_path, "%s/px-p1-main-%d.log", sy_tmpdir(), (int)sy_pid());
+    tx_fmt(a_e1, (unsigned long)sizeof a_e1, "%d", p_e1);
+    tx_fmt(a_e2, (unsigned long)sizeof a_e2, "%d", p_e2);
+    tx_fmt(a_udp, (unsigned long)sizeof a_udp, "%d", p_udp);
+    tx_fmt(a_up0, (unsigned long)sizeof a_up0, "%d", up_ports[0]);
+    tx_fmt(a_up1, (unsigned long)sizeof a_up1, "%d", up_ports[1]);
     {
-        char fspec[128];
-        tx_fmt(fspec, (unsigned long)sizeof fspec, "tcp://127.0.0.1:0/127.0.0.1:%d,127.0.0.1:%d", p_e1, p_e2);
-        px_url_parse(fspec, 0, &u);
-        px_cfg_add_service(&g_cfg_main, "tcp-fwd", &u, 0);
-        tx_fmt(fspec, (unsigned long)sizeof fspec, "udp://127.0.0.1:0/127.0.0.1:%d?ttl=400ms", p_udp);
-        px_url_parse(fspec, 0, &u);
-        px_cfg_add_service(&g_cfg_main, "udp-fwd", &u, 0);
+        const char *a[6];
+        a[0] = a_e1; a[1] = a_e2; a[2] = a_udp; a[3] = a_up0; a[4] = a_up1; a[5] = log_path;
+        tk_ok(kid_start(&k_main, "main", a, 6, line, (long)sizeof line) > 0 &&
+              parse_ports_line(line, main_ports, 6) == 6, "start-main-px");
     }
-    /* 2-hop chain service: auto -> socks5(u2:p2) -> http(u3:p3) -> target */
-    px_chain_init(&ch);
-    {
-        char hspec[128];
-        tx_fmt(hspec, (unsigned long)sizeof hspec, "socks5://u2:p2@127.0.0.1:%d", up_ports[0]);
-        px_url_parse(hspec, 1, &u);
-        px_chain_add(&ch, &u);
-        tx_fmt(hspec, (unsigned long)sizeof hspec, "http://u3:p3@127.0.0.1:%d", up_ports[1]);
-        px_url_parse(hspec, 1, &u);
-        px_chain_add(&ch, &u);
-    }
-    px_url_parse("auto://127.0.0.1:0", 0, &u);
-    px_cfg_add_service(&g_cfg_main, "chained", &u, &ch);
 
-    p_main = sy_fork_session(run_px_child, &g_cfg_main, f_main);
-    tk_ok(p_main > 0 && read_line_fd(f_main[0], line, (long)sizeof line, 3000) > 0 &&
-          parse_ports_line(line, main_ports, 6) == 6, "start-main-px");
-
-    /* Verify stderr logs redact credentials */
+    /* Verify logs redact credentials */
     {
         char lbuf[2048];
         long ln = 0;
-        if (sy_readable(f_main[1], 300) > 0) ln = sy_read(f_main[1], lbuf, (long)sizeof(lbuf) - 1);
+        int lfd;
+        sy_sleep_ms(300);
+        lfd = sy_open_read(log_path);
+        if (lfd >= 0) { ln = sy_read(lfd, lbuf, (long)sizeof(lbuf) - 1); sy_close(lfd); }
         if (ln < 0) ln = 0;
         lbuf[ln] = 0;
         tk_ok(tk_has(lbuf, "listening") && !tk_has(lbuf, "s3cr3t") && !tk_has(lbuf, "pw42"), "logs-redact-creds");
     }
 
     /* 4. Start negative-testing px (max_conns=2, timeout=350ms) */
-    px_cfg_init(&g_cfg_neg);
-    g_cfg_neg.max_conns = 2;
-    px_url_parse("auto://127.0.0.1:0?timeout=350ms", 0, &u);
-    px_cfg_add_service(&g_cfg_neg, "neg", &u, 0);
-    p_neg = sy_fork_session(run_px_child, &g_cfg_neg, f_neg);
-    tk_ok(p_neg > 0 && read_line_fd(f_neg[0], line, (long)sizeof line, 3000) > 0 &&
+    tk_ok(kid_start(&k_neg, "neg", 0, 0, line, (long)sizeof line) > 0 &&
           parse_ports_line(line, neg_ports, 1) == 1, "start-neg-px");
 
     /* 5. Start remote-DNS preservation px (-F socks5://probe) */
-    px_cfg_init(&g_cfg_dns);
-    px_chain_init(&ch);
+    tx_fmt(a_probe, (unsigned long)sizeof a_probe, "%d", probe_ports[0]);
     {
-        char hspec[128];
-        tx_fmt(hspec, (unsigned long)sizeof hspec, "socks5://127.0.0.1:%d", probe_ports[0]);
-        px_url_parse(hspec, 1, &u);
-        px_chain_add(&ch, &u);
+        const char *a[1];
+        a[0] = a_probe;
+        tk_ok(kid_start(&k_dns, "dns", a, 1, line, (long)sizeof line) > 0 &&
+              parse_ports_line(line, dns_ports, 1) == 1, "start-dns-px");
     }
-    px_url_parse("auto://127.0.0.1:0", 0, &u);
-    px_cfg_add_service(&g_cfg_dns, "dns-chain", &u, &ch);
-    p_dns = sy_fork_session(run_px_child, &g_cfg_dns, f_dns);
-    tk_ok(p_dns > 0 && read_line_fd(f_dns[0], line, (long)sizeof line, 3000) > 0 &&
-          parse_ports_line(line, dns_ports, 1) == 1, "start-dns-px");
 
     /* ==== TEST 1: auto listener serving SOCKS5 CONNECT ==== */
     {
@@ -792,12 +910,13 @@ int main(void) {
         }
     }
 
-    stop_child(p_dns, f_dns);
-    stop_child(p_neg, f_neg);
-    stop_child(p_main, f_main);
-    stop_child(p_up, f_up);
-    stop_child(p_probe, f_probe);
-    stop_child(p_mock, f_mock);
+    kid_stop(&k_dns);
+    kid_stop(&k_neg);
+    kid_stop(&k_main);
+    kid_stop(&k_up);
+    kid_stop(&k_probe);
+    kid_stop(&k_mock);
+    sy_unlink(log_path);
 
     return tk_end("PX_P1", 0);
 }
