@@ -147,6 +147,39 @@ classes, `.` and LF, argument errors, the unchanged Pike dialect).
 
 `cx pkgs/regex/check-regex-spans.cx --` runs the offline checks.
 
+## Required-literal prefilter
+
+Every Pike program (`rx_compile`, `rx_compile_ere`, `rx_compile_bre`,
+`rx_compile_bre_flags`) carries a literal of up to 32 bytes that every match contains, when
+there is one:
+
+- The literal is the longest run of `CHAR` instructions that every path from the start to
+  `MATCH` passes through (no alternation, optional part or possibly empty repeat can avoid
+  them), consecutive in the program with only zero-width steps (group marks, anchors, word
+  edges) between them. Under `RX_ICASE` it is stored in lowercase and searched without case.
+- `rx_search`, `rx_match`, `rx_find_all` and `rx_ere_find_longest` first look for it in the
+  record from the start position: no occurrence means no match, without running the engine.
+- When every match starts with the literal, the search starts at its first occurrence. When
+  the pattern is exactly the literal (no groups, anchors or other atoms), its first occurrence
+  is the match.
+- Not analysed (no prefilter): programs over 512 instructions and back-reference programs.
+  The metered and budgeted BRE searches (`rx_bre_*_metered`, `rx_bre_test_budgeted`) do not
+  use it, so their work accounting is unchanged.
+- Results are the same with and without it: `check-regex-prefilter.cx` compares every search
+  entry point on random patterns with the prefilter on and off.
+
+API:
+
+- `int rx_prefilter_literal(const void *prog, const unsigned char **lit)` returns the
+  literal's length (0 for none) and, with `lit`, its bytes.
+- `int rx_prefilter_kind(const void *prog)` returns `0` (inside the match), `1` (every match
+  starts with it) or `2` (the pattern is the literal).
+- `void rx_prefilter_disable(void *prog)` turns the prefilter of one compiled program off
+  (for differential tests; there is no global switch).
+
+`cx pkgs/regex/check-regex-prefilter.cx -- [--cases N] [--seed S]` checks the extraction on
+hand-picked patterns and runs the on/off differential (default 3000 patterns of seed 1).
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.

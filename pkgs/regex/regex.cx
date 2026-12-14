@@ -15,6 +15,8 @@
  * rx_compile_bre is an opt-in GNU BRE subset for C-locale byte-record search.
  * It emits the same Pike program; GNU capture selection is not part of its contract.
  * rx_compile_bre_backref opts into a separate bounded boolean engine.
+ * Pike programs carry a literal that every match contains (when there is one); searches
+ * that cannot find it return no match without running the engine (README, prefilter).
  */
 #pragma cx module regex
 #pragma cx use mem.bytes
@@ -114,6 +116,8 @@ typedef struct {
     unsigned char bits[32];
 } RxClass;
 
+enum { RX_LIT_MAX = 32 };
+
 typedef struct {
     int magic;
     int flags;
@@ -124,7 +128,19 @@ typedef struct {
     int max_classes;
     int inst_off;
     int cls_off;
+    /* prefilter: bytes every match contains (lowercase with RX_ICASE); lit_len 0 for none.
+     * lit_kind: RX_LIT_INNER somewhere in the match, RX_LIT_PREFIX every match starts with
+     * it, RX_LIT_EXACT the pattern is that literal and nothing else (no groups, no anchors). */
+    int lit_len;
+    int lit_kind;
+    unsigned char lit[RX_LIT_MAX];
 } RxProgHdr;
+
+enum { RX_LIT_INNER = 0, RX_LIT_PREFIX = 1, RX_LIT_EXACT = 2 };
+
+/* The header size the BRE expansion budget was defined with (before the prefilter fields),
+ * so the budget does not move with the header. */
+enum { RX_HDR_BUDGET_SIZE = 40 };
 
 typedef struct {
     long start;
@@ -1038,13 +1054,147 @@ static int rx_check_bre_expansion(const char *pat, long len, int flags, long hdr
         return rx_error(diag, err, errcap, RX_E_UNSUP, c.reference_at, "BRE backreferences are not supported");
     }
     if (c.finite_at >= 0) {
-        long room = RX_BRE_MAX_EXPANSION - hdr_sz - (long)header.nclasses * (long)sizeof(RxClass);
+        long room = RX_BRE_MAX_EXPANSION - RX_HDR_BUDGET_SIZE - (long)header.nclasses * (long)sizeof(RxClass);
         if (room < 0 || c.peak_insts > room / (long)sizeof(RxInst))
             return rx_error(diag, err, errcap, RX_E_LIMIT, c.finite_at, "finite BRE repeat expansion exceeds limit");
     }
     if (header.nclasses > max_cls || c.peak_insts > max_insts)
         return rx_error(diag, err, errcap, RX_E_NOMEM, c.finite_at, "program buffer too small");
     return RX_OK;
+}
+
+/* ---- prefilter: a literal that every match contains */
+
+long rx_work_size(const void *prog);
+
+enum { RX_LIT_SCAN_MAX = 512 };   /* programs larger than this get no prefilter */
+
+/* Is MATCH reachable from instruction 0 without passing instruction SKIP?  STAMP/STACK are
+ * scratch of n entries; MARK distinguishes this walk. */
+static int rx_lit_reachable_without(const RxInst *insts, int n, int skip, unsigned short *stamp,
+                                    unsigned short mark, int *stack) {
+    int top = 0;
+    if (skip == 0) return 0;
+    stack[top++] = 0;
+    stamp[0] = mark;
+    while (top > 0) {
+        int pc = stack[--top], next[2], k, nn = 0;
+        const RxInst *ins = &insts[pc];
+        if (ins->op == RX_OP_MATCH) return 1;
+        if (ins->op == RX_OP_JMP) next[nn++] = ins->x;
+        else if (ins->op == RX_OP_SPLIT) { next[nn++] = ins->x; next[nn++] = ins->y; }
+        else next[nn++] = pc + 1;
+        for (k = 0; k < nn; k++) {
+            int q = next[k];
+            if (q < 0 || q >= n || q == skip || stamp[q] == mark) continue;
+            stamp[q] = mark;
+            stack[top++] = q;
+        }
+    }
+    return 0;
+}
+
+/* Find the longest run of characters that every path from the start to MATCH reads one after
+ * the other: CHAR instructions that no path can avoid, consecutive in the program (a CHAR
+ * always continues at the next instruction), with only zero-width steps between them. */
+static void rx_find_literal(RxProgHdr *hdr, const RxInst *insts) {
+    int n = hdr->ninsts, pc, run = 0, best = 0, best_at = -1, run_at = -1, k;
+    unsigned short stamp[RX_LIT_SCAN_MAX];
+    int stack[RX_LIT_SCAN_MAX];
+    unsigned char must[RX_LIT_SCAN_MAX];
+    unsigned short mark = 0;
+    hdr->lit_len = 0;
+    if (n <= 0 || n > RX_LIT_SCAN_MAX) return;
+    for (pc = 0; pc < n; pc++) {
+        if (insts[pc].op == RX_OP_BACKREF) return;
+        stamp[pc] = 0;
+    }
+    for (pc = 0; pc < n; pc++) {
+        must[pc] = 0;
+        if (insts[pc].op != RX_OP_CHAR) continue;
+        mark++;
+        must[pc] = !rx_lit_reachable_without(insts, n, pc, stamp, mark, stack);
+    }
+    for (pc = 0; pc <= n; pc++) {
+        int op = pc < n ? insts[pc].op : RX_OP_MATCH;
+        if (op == RX_OP_CHAR && must[pc]) {
+            if (!run) run_at = pc;
+            run++;
+            continue;
+        }
+        if (run && (op == RX_OP_SAVE || op == RX_OP_BOL || op == RX_OP_EOL || op == RX_OP_WORD)) continue;
+        if (run > best) { best = run; best_at = run_at; }
+        run = 0;
+    }
+    if (best <= 0) return;
+    for (pc = best_at, k = 0; k < best && k < RX_LIT_MAX; pc++) {
+        if (insts[pc].op == RX_OP_CHAR) hdr->lit[k++] = (unsigned char)insts[pc].arg;
+    }
+    hdr->lit_len = k;
+    hdr->lit_kind = RX_LIT_INNER;
+    /* a prefix: only SAVEs before the run, so every path reads the run first */
+    for (pc = 0; pc < best_at && insts[pc].op == RX_OP_SAVE; pc++) {}
+    if (pc == best_at) {
+        hdr->lit_kind = RX_LIT_PREFIX;
+        /* exact: [SAVE 0] CHAR... [SAVE 1] [MATCH] with the whole run in the literal */
+        if (best_at == 1 && best == k && n == best + 3 && hdr->ngroups == 0 &&
+            insts[best_at + best].op == RX_OP_SAVE && insts[best_at + best + 1].op == RX_OP_MATCH)
+            hdr->lit_kind = RX_LIT_EXACT;
+    }
+}
+
+/* The first position at or after FROM where the program's literal occurs in BUF[.., LEN),
+ * or -1. */
+static long rx_lit_find(const RxProgHdr *hdr, const char *buf, long from, long len) {
+    const unsigned char *s = (const unsigned char *)buf;
+    const unsigned char *lit = hdr->lit;
+    int m = hdr->lit_len, icase = (hdr->flags & RX_ICASE) != 0, c0 = lit[0];
+    long i, last = len - m;
+    for (i = from; i <= last; i++) {
+        int c = icase ? rx_lower(s[i]) : s[i], k;
+        if (c != c0) continue;
+        for (k = 1; k < m; k++) {
+            int d = icase ? rx_lower(s[i + k]) : s[i + k];
+            if (d != lit[k]) break;
+        }
+        if (k == m) return i;
+    }
+    return -1;
+}
+
+/* With valid search arguments and a literal: the position of its first occurrence at or after
+ * START, or -1 when it does not occur (no match is possible).  -2 when the engine must decide
+ * alone (no literal, or arguments the engine reports as an error). */
+static long rx_prefilter_scan(const void *prog, const char *buf, long len, long start,
+                              const void *work, long workcap) {
+    const RxProgHdr *hdr = (const RxProgHdr *)prog;
+    if (!prog || (!buf && len > 0) || len < 0 || start < 0 || start > len || !work) return -2;
+    if (hdr->magic != 0x52585631 || hdr->lit_len <= 0) return -2;
+    if (workcap < rx_work_size(prog)) return -2;
+    return rx_lit_find(hdr, buf, start, len);
+}
+
+/* The prefilter literal of a compiled Pike program (length, 0 for none) and, with LIT, its
+ * bytes (lowercase under RX_ICASE). */
+int rx_prefilter_literal(const void *prog, const unsigned char **lit) {
+    const RxProgHdr *hdr = (const RxProgHdr *)prog;
+    if (!prog || hdr->magic != 0x52585631) return RX_E_BADARG;
+    if (lit) *lit = hdr->lit;
+    return hdr->lit_len;
+}
+
+/* RX_LIT_INNER (0), RX_LIT_PREFIX (1) or RX_LIT_EXACT (2) for a program with a literal. */
+int rx_prefilter_kind(const void *prog) {
+    const RxProgHdr *hdr = (const RxProgHdr *)prog;
+    if (!prog || hdr->magic != 0x52585631) return RX_E_BADARG;
+    return hdr->lit_kind;
+}
+
+/* Turn the prefilter of compiled program PROG off (searches then always run the engine; for
+ * differential tests). */
+void rx_prefilter_disable(void *prog) {
+    RxProgHdr *hdr = (RxProgHdr *)prog;
+    if (prog && hdr->magic == 0x52585631) hdr->lit_len = 0;
 }
 
 static long rx_compile_mode(const char *pat, long patlen, int flags, int bre, int backref,
@@ -1143,7 +1293,10 @@ static long rx_compile_mode(const char *pat, long patlen, int flags, int bre, in
         }
         hdr->flags = nslots;
         hdr->magic = RX_BACKREF_MAGIC;
-    } else hdr->magic = 0x52585631;
+    } else {
+        hdr->magic = 0x52585631;
+        rx_find_literal(hdr, c.insts);
+    }
     return hdr_sz + (long)hdr->max_insts * (long)sizeof(RxInst) + (long)hdr->nclasses * (long)sizeof(RxClass);
 }
 
@@ -1941,10 +2094,27 @@ static int rx_exec_span(const void *prog, const char *buf, long len, long start,
 #undef RX_PIKE_NO_PAY
 
 int rx_match(const void *prog, const char *buf, long len, long *caps, int ncaps, void *work, long workcap) {
+    if (rx_prefilter_scan(prog, buf, len, 0, work, workcap) == -1) return 0;
     return rx_exec_core(prog, buf, len, 0, 1, caps, ncaps, work, workcap);
 }
 
 int rx_search(const void *prog, const char *buf, long len, long start, long *caps, int ncaps, void *work, long workcap) {
+    long at = rx_prefilter_scan(prog, buf, len, start, work, workcap);
+    if (at == -1) return 0;
+    if (at >= 0) {
+        const RxProgHdr *hdr = (const RxProgHdr *)prog;
+        if (hdr->lit_kind == RX_LIT_EXACT) {
+            /* the first occurrence is the first match, of the literal's length */
+            if (caps && ncaps > 0) {
+                int k;
+                for (k = 0; k < 2 * ncaps; k++) caps[k] = -1;
+                caps[0] = at;
+                caps[1] = at + hdr->lit_len;
+            }
+            return 1;
+        }
+        if (hdr->lit_kind == RX_LIT_PREFIX) start = at;   /* no match starts before it */
+    }
     return rx_exec_core(prog, buf, len, start, 0, caps, ncaps, work, workcap);
 }
 
@@ -2108,6 +2278,16 @@ int rx_ere_find_longest(const void *prog, const char *bytes, long len, long star
     if (hdr->magic != 0x52585631) return RX_E_BADARG;
     if (!(hdr->flags & (RX_PIKE_ERE_PROGRAM | RX_PIKE_BRE_PROGRAM))) return RX_E_UNSUP;
     if (!work || workcap < rx_work_size(prog)) return RX_E_NOMEM;
+    if (hdr->lit_len > 0) {
+        long at = rx_lit_find(hdr, bytes, start, len);
+        if (at < 0) return 0;
+        if (hdr->lit_kind == RX_LIT_EXACT) {
+            out->start = at;
+            out->end = at + hdr->lit_len;
+            return 1;
+        }
+        if (hdr->lit_kind == RX_LIT_PREFIX) start = at;
+    }
     unsigned long long fuel = ~0ULL;
     long caps[2];
     int rc = rx_exec_longest(prog, bytes, len, start, caps, work, workcap, &fuel);
