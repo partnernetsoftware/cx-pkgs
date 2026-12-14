@@ -22,6 +22,16 @@ the header comment of `check.cx`.
 
 ## To do
 
-- Make the guard `cx_rmtree` itself support Windows: recognize reparse points (junctions,
-  symbolic links) and delete only below the allowed roots. Then remove the `sy_remove_all`
-  fallback from `tk_cleanup`.
+- The compiler gets a rooted guard entry point, `cx_rmtree_under(root, path)`, planned for cx
+  v0.5.129. It deletes on every target, Windows included, only strictly below an explicitly given
+  root. It compares the canonical root and path byte for byte, walks by handle, and removes
+  junctions and symbolic links as links. `cx_rmtree(path)` keeps refusing every deletion on
+  Windows.
+- Once the cx-pkgs floor compiler is at least the release with `cx_rmtree_under`:
+  - `tk_scratch` records the canonical path of each scratch directory when it makes it, through
+    a new std `sy_final_path`;
+  - `tk_cleanup` calls `cx_rmtree_under(recorded root, dir)` on every target;
+  - the `sy_remove_all` fallback is removed.
+
+  Until then the fallback stays, because the floor cell would otherwise regress.
+- `check-remove-all-links` and `check-testx-cleanup` remain the regressions for this change.
