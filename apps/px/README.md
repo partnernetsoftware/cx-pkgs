@@ -17,7 +17,7 @@
 - **Remote DNS preservation**: when forwarding through `-F` chains, target hostnames are passed verbatim to the last hop (`ATYP=DOMAIN` for SOCKS5, `host:port` for HTTP `CONNECT`), avoiding local DNS leaks.
 - **Credential redaction**: listener/forwarder URLs logged at startup or error time redact embedded `user:pass@` via `px_url_redact`.
 
-## Implemented Features (P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2)
+## Implemented Features (P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2 + P4a)
 
 | Feature | CLI Example | Status |
 | --- | --- | --- |
@@ -48,7 +48,9 @@
 | Prometheus `/metrics` (Text 0.0.4, mandatory auth by default) | `px -C px.toml --metrics '127.0.0.1:9090/metrics?token=...'` | P3b-2 |
 | Ingress hostname/SNI router with multi-endpoint HA failover | TOML `[ingress.<name>]` + `ingress = "<name>"` | P3b-2 |
 | Reverse Tunnel HA (multi-tunnel pool across independent chains) | TOML `chains = ["ch1","ch2"]`, `rtcp_pool = 2` | P3b-2 |
-| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2 |
+| Shadowsocks AEAD & 2022 TCP (`ss://`, `ss+wss://`, `ss+mtls://`, `ss+grpc://`) | `px -L ss://2022-blake3-aes-256-gcm:<b64>@:8388` / `-F ss://aes-256-gcm:pw@host:8388` | P4a |
+| Shadowsocks AEAD & 2022 UDP (`ssu://`, anti-amplification silent drop) | `px -L ssu://2022-blake3-chacha20-poly1305:<b64>@:8388` | P4a |
+| Named-section TOML configuration | `px -C px.toml` | P1 + P2a + P2b-1 + P2c + P3a + P3b-1 + P3b-2 + P4a |
 
 ## Query & TOML Parameters
 
@@ -107,10 +109,16 @@ cx pkgs/proxy/check-h2.cx
 cx pkgs/proxy/check-metrics.cx
 cx pkgs/proxy/check-webapi.cx
 cx pkgs/proxy/check-ingress.cx
+cx pkgs/crypto/check-md5.cx
+cx pkgs/crypto/check-sha1.cx
+cx pkgs/crypto/check-blake3.cx
+cx pkgs/crypto/check-xchacha20poly1305.cx
+cx pkgs/proxy/check-ss.cx
 cx apps/px/tests/check-px-p2c.cx
 cx apps/px/tests/check-px-p3a.cx
 cx apps/px/tests/check-px-p3b1.cx
 cx apps/px/tests/check-px-p3b2.cx
+cx apps/px/tests/check-px-p4a.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)

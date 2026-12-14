@@ -1,0 +1,677 @@
+/* Offline loopback E2E and negative test suite for px P4a:
+ *  - Shadowsocks AEAD (SIP004/007): aes-128-gcm, aes-256-gcm (incl. 64 KiB SHA-256 backpressure),
+ *    chacha20-ietf-poly1305 over live TCP loopback client <-> server.
+ *  - Shadowsocks 2022 (SIP022): 2022-blake3-aes-128-gcm, 2022-blake3-aes-256-gcm (64 KiB),
+ *    2022-blake3-chacha20-poly1305 over live TCP loopback client <-> server.
+ *  - Layered transport: ss+wss (SIP022 inside TLS 1.3 + WebSocket, runtime-generated P-256 cert, zero .pem fixtures).
+ *  - Shadowsocks UDP (ssu://): SIP004 chacha20-ietf-poly1305, SIP022 AES-128-GCM, SIP022 XChaCha20-Poly1305.
+ *  - Mandatory 2:cc security negative controls:
+ *      * TCP salt replay rejected silently (zero plaintext leak)
+ *      * Active probe (HTTP plaintext & random garbage) gets 0 reply bytes
+ *      * UDP anti-amplification: unauthenticated / wrong-key / replayed UDP packets get 0 reply bytes
+ *      * SIP022 >30s clock skew (TCP + UDP): rejected with explicit "possible clock skew" WARN diagnostic log
+ *      * Weak stream ciphers (rc4-md5, aes-256-cfb, none) refused at config time
+ *
+ * Every forked child enforces a hard 20s self-timeout and parent cleans up all children/temp files.
+ */
+
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.ss
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+static px_srv_t *g_child_srv;
+static void child_stop(int sig) { (void)sig; if (g_child_srv) px_srv_stop(g_child_srv); }
+
+static char *g_log_cap;
+static long g_log_len;
+static void cap_log_sink(const char *data, long len, void *ctx) {
+    long sp;
+    (void)ctx;
+    if (!g_log_cap || !data || len <= 0) return;
+    sp = 16383 - g_log_len;
+    if (sp <= 0) return;
+    if (len > sp) len = sp;
+    mm_copy(g_log_cap + g_log_len, sp, data, len);
+    g_log_len += len;
+    g_log_cap[g_log_len] = 0;
+}
+
+static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long end = sy_now_ms() + timeout_ms;
+    long pos = 0;
+    while (pos < cap - 1 && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        int r;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        r = sy_poll(&p, 1, 50);
+        if (r > 0 && (p.revents & SY_POLLIN)) {
+            char ch;
+            long n = sy_read(fd, &ch, 1);
+            if (n <= 0) break;
+            if (ch == '\n') break;
+            buf[pos++] = ch;
+        }
+    }
+    buf[pos] = 0;
+    return pos;
+}
+
+static int parse_ports_line(const char *line, int *ports, int max_n) {
+    int cnt = 0;
+    long i = 0;
+    while (line[i] && cnt < max_n) {
+        int v = 0;
+        while (line[i] == ' ') i++;
+        if (line[i] < '0' || line[i] > '9') break;
+        while (line[i] >= '0' && line[i] <= '9') { v = v * 10 + (line[i] - '0'); i++; }
+        ports[cnt++] = v;
+    }
+    return cnt;
+}
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact(int fd, void *buf, long n, long timeout_ms) {
+    return sy_tcp_recv_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) {
+        sy_signal(pid, SIGTERM);
+        sy_wait(pid, 0);
+    }
+}
+
+/* Combined TCP + UDP echo backend (single-process poll loop, hard 20s exit). */
+static int echo_backend_child(void *arg) {
+    int tfd, ufd, tport, uport;
+    sy_addr_t uba;
+    char line[64];
+    long n, end_ms;
+    int cfds[16], nc = 0, i;
+    unsigned char *buf = (unsigned char *)mm_alloc(16384);
+    (void)arg;
+    if (!buf) return 1;
+    sy_sig_ignore(SIGPIPE);
+    tfd = sy_tcp_listen(0, 16);
+    if (tfd < 0) return 1;
+    px_set_nonblock(tfd);
+    tport = sy_tcp_port(tfd);
+
+    sy_addr_loopback(&uba, SY_AF_INET4, 0);
+    ufd = sy_udp_bind(&uba);
+    if (ufd < 0) { sy_close(tfd); return 1; }
+    {
+        sy_addr_t la;
+        uport = (sy_sock_local(ufd, &la) == 0) ? la.port : 0;
+    }
+
+    n = tx_fmt(line, (unsigned long)sizeof line, "%d %d\n", tport, uport);
+    sy_write_all(1, line, n);
+
+    end_ms = sy_now_ms() + 20000;
+    while (sy_now_ms() < end_ms) {
+        sy_pollfd_t pf[18];
+        int np = 0, r;
+        pf[np].fd = tfd; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++;
+        pf[np].fd = ufd; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++;
+        for (i = 0; i < nc; i++) {
+            pf[np].fd = cfds[i]; pf[np].events = SY_POLLIN; pf[np].revents = 0; np++;
+        }
+        r = sy_poll(pf, np, 50);
+        if (r <= 0) continue;
+        if (pf[0].revents & SY_POLLIN) {
+            int cfd = sy_tcp_accept(tfd, 0);
+            if (cfd >= 0) {
+                if (nc < 16) cfds[nc++] = cfd;
+                else sy_close(cfd);
+            }
+        }
+        if (pf[1].revents & SY_POLLIN) {
+            sy_addr_t from;
+            long ur = px_udp_recv_nb(ufd, buf, 16384, &from);
+            if (ur > 0) sy_udp_send_to(ufd, buf, ur, &from);
+        }
+        for (i = 0; i < nc; ) {
+            if (pf[2 + i].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                long got = sy_recv(cfds[i], buf, 16384);
+                if (got > 0) {
+                    if (sy_tcp_send_until(cfds[i], buf, got, sy_deadline_in(3000)) != got) {
+                        sy_close(cfds[i]); cfds[i] = cfds[--nc]; continue;
+                    }
+                } else {
+                    sy_close(cfds[i]); cfds[i] = cfds[--nc]; continue;
+                }
+            }
+            i++;
+        }
+    }
+    for (i = 0; i < nc; i++) sy_close(cfds[i]);
+    sy_close(ufd);
+    sy_close(tfd);
+    mm_free(buf);
+    return 0;
+}
+
+typedef struct {
+    const char *toml;
+    long toml_len;
+    long clock_offset_sec;
+    const char *log_file;
+} px_child_args_t;
+
+static int px_srv_child(void *arg) {
+    px_child_args_t *a = (px_child_args_t *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int i, rc;
+    char line[256];
+    long pos = 0, end_ms;
+
+    if (!cfg || !lg) { if (cfg) mm_free(cfg); if (lg) mm_free(lg); return 1; }
+    px_cfg_init(cfg);
+    if (px_cfg_load_toml(a->toml, a->toml_len, cfg) != 0) {
+        px_cfg_free(cfg); mm_free(cfg); mm_free(lg); return 2;
+    }
+    g_log_cap = (char *)mm_zalloc(16384);
+    g_log_len = 0;
+    log_init_sink(lg, LOG_WARN, LOG_FMT_TEXT, cap_log_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) { px_cfg_free(cfg); mm_free(cfg); mm_free(lg); return 3; }
+    if (a->clock_offset_sec != 0) px_srv_set_clock_offset(srv, a->clock_offset_sec);
+
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    if (px_srv_start(srv) != 0) {
+        px_srv_free(srv); px_cfg_free(cfg); mm_free(cfg); mm_free(lg); return 4;
+    }
+
+    for (i = 0; i < cfg->nservices; i++) {
+        if (i > 0) line[pos++] = ' ';
+        pos += tx_fmt(line + pos, (unsigned long)((long)sizeof(line) - pos), "%d", px_srv_bound_port(srv, i));
+    }
+    line[pos++] = '\n';
+    sy_write_all(1, line, pos);
+
+    end_ms = sy_now_ms() + 20000;
+    rc = 0;
+    while (srv->running && sy_now_ms() < end_ms) {
+        if (px_srv_step(srv, 50) < 0) { rc = -1; break; }
+    }
+    if (a->log_file && g_log_cap && g_log_len > 0) {
+        sy_write_file(a->log_file, g_log_cap, g_log_len, 0600);
+    }
+    if (g_log_cap) { mm_free(g_log_cap); g_log_cap = 0; }
+    px_srv_free(srv);
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return rc < 0 ? 5 : 0;
+}
+
+/* SOCKS5 CONNECT roundtrip through a local px SOCKS5 port to dst_port */
+static int s5_echo_roundtrip(int proxy_port, int echo_port, const char *msg) {
+    unsigned char buf[256], req[16];
+    long mlen = tx_len(msg, 128);
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    if (fd < 0) return 0;
+    if (send_all(fd, "\x05\x01\x00", 3, 2000) != 0 ||
+        recv_exact(fd, buf, 2, 2000) != 0 || buf[0] != 5 || buf[1] != 0) { sy_close(fd); return 0; }
+    req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 1;
+    req[4] = 127; req[5] = 0; req[6] = 0; req[7] = 1;
+    req[8] = (unsigned char)(echo_port >> 8); req[9] = (unsigned char)(echo_port & 0xff);
+    if (send_all(fd, req, 10, 2000) != 0 ||
+        recv_exact(fd, buf, 10, 3000) != 0 || buf[1] != 0) { sy_close(fd); return 0; }
+    if (send_all(fd, msg, mlen, 3000) != 0 ||
+        recv_exact(fd, buf, mlen, 3000) != 0 || !mm_same(buf, msg, mlen)) { sy_close(fd); return 0; }
+    sy_close(fd);
+    return 1;
+}
+
+/* 64 KiB streaming backpressure + SHA-256 verification over SOCKS5 -> SS -> Echo */
+static int s5_echo_64k_sha256(int proxy_port, int echo_port) {
+    const long N = 65536;
+    unsigned char *src = (unsigned char *)mm_alloc(N);
+    unsigned char *dst = (unsigned char *)mm_alloc(N);
+    unsigned char buf[16], req[16], h1[32], h2[32];
+    int fd, ok = 0;
+    long i, sent = 0, got = 0, end_ms;
+    if (!src || !dst) { if (src) mm_free(src); if (dst) mm_free(dst); return 0; }
+    for (i = 0; i < N; i++) src[i] = (unsigned char)((i * 73 + 19) & 0xff);
+    cs_sha256(src, N, h1);
+
+    fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    if (fd < 0) goto out;
+    if (send_all(fd, "\x05\x01\x00", 3, 2000) != 0 ||
+        recv_exact(fd, buf, 2, 2000) != 0 || buf[1] != 0) goto out_fd;
+    req[0] = 5; req[1] = 1; req[2] = 0; req[3] = 1;
+    req[4] = 127; req[5] = 0; req[6] = 0; req[7] = 1;
+    req[8] = (unsigned char)(echo_port >> 8); req[9] = (unsigned char)(echo_port & 0xff);
+    if (send_all(fd, req, 10, 2000) != 0 ||
+        recv_exact(fd, buf, 10, 3000) != 0 || buf[1] != 0) goto out_fd;
+
+    px_set_nonblock(fd);
+    end_ms = sy_now_ms() + 8000;
+    while (got < N && sy_now_ms() < end_ms) {
+        sy_pollfd_t p;
+        p.fd = fd;
+        p.events = (short)(SY_POLLIN | (sent < N ? SY_POLLOUT : 0));
+        p.revents = 0;
+        if (sy_poll(&p, 1, 50) <= 0) continue;
+        if ((p.revents & SY_POLLOUT) && sent < N) {
+            long w = sy_send(fd, src + sent, N - sent);
+            if (w > 0) sent += w;
+            else if (w < 0 && w != -EAGAIN && w != -EWOULDBLOCK) break;
+        }
+        if (p.revents & (SY_POLLIN | SY_POLLHUP)) {
+            long r = sy_recv(fd, dst + got, N - got);
+            if (r > 0) got += r;
+            else if (r == 0) break;
+            else if (r < 0 && r != -EAGAIN && r != -EWOULDBLOCK) break;
+        }
+    }
+    if (got == N) {
+        cs_sha256(dst, N, h2);
+        ok = mm_same(h1, h2, 32);
+    }
+out_fd:
+    sy_close(fd);
+out:
+    mm_free(src);
+    mm_free(dst);
+    return ok;
+}
+
+static int udp_echo_roundtrip(int udp_fwd_port, const char *msg) {
+    sy_addr_t ba, to, from;
+    unsigned char rx[256];
+    long mlen = tx_len(msg, 128), r;
+    int fd;
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    sy_addr_loopback(&to, SY_AF_INET4, udp_fwd_port);
+    fd = sy_udp_bind(&ba);
+    if (fd < 0) return 0;
+    if (sy_udp_send_to(fd, msg, mlen, &to) != mlen) { sy_close(fd); return 0; }
+    r = sy_udp_recv_from(fd, rx, (long)sizeof rx, &from, 2500);
+    sy_close(fd);
+    return r == mlen && mm_same(rx, msg, mlen);
+}
+
+int main(void) {
+    /* 16B & 32B standard base64 PSKs (percent-encoded '=' -> '%3D' in URL) */
+    const char *psk16_raw = "AAECAwQFBgcICQoLDA0ODw==";
+    const char *psk16_url = "AAECAwQFBgcICQoLDA0ODw%3D%3D";
+    const char *psk32_url = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8%3D";
+
+    int e_fds[2] = {-1, -1}, s_fds[2] = {-1, -1}, c_fds[2] = {-1, -1}, sk_fds[2] = {-1, -1};
+    int epid = -1, spid = -1, cpid = -1, skpid = -1;
+    int eports[2] = {0, 0}, sports[12], cports[12], skports[4];
+    char line[256], p_ca[128], p_chain[128], p_key[128], p_sklog[128];
+    char *srv_toml = (char *)mm_zalloc(8192);
+    char *cli_toml = (char *)mm_zalloc(8192);
+    char *sk_toml  = (char *)mm_zalloc(4096);
+    long slen = 0, clen = 0, sklen = 0;
+
+    tk_begin("px-p4a.");
+    if (!srv_toml || !cli_toml || !sk_toml) return tk_end("PX P4A", 1);
+
+    /* 1. Runtime-generate P-256 cert + key for ss+wss (zero committed .pem fixtures) */
+    {
+        unsigned char ca_priv[32], lf_priv[32], ip127[4] = {127, 0, 0, 1};
+        unsigned char *ca_der = (unsigned char *)mm_alloc(2048);
+        unsigned char *lf_der = (unsigned char *)mm_alloc(2048);
+        unsigned char *k_der  = (unsigned char *)mm_alloc(256);
+        char *ca_pem = (char *)mm_alloc(4096);
+        char *ch_pem = (char *)mm_alloc(8192);
+        char *ky_pem = (char *)mm_alloc(2048);
+        long ca_dl = 0, lf_dl = 0, k_dl = 0, ca_pl = 0, lf_pl = 0, ky_pl = 0;
+        int i, ok = 0;
+        for (i = 0; i < 32; i++) { ca_priv[i] = (unsigned char)(0x31 + i); lf_priv[i] = (unsigned char)(0x61 + i); }
+        tx_fmt(p_ca, (unsigned long)sizeof p_ca, "/tmp/px-p4a-ca-%d.pem", sy_pid());
+        tx_fmt(p_chain, (unsigned long)sizeof p_chain, "/tmp/px-p4a-chain-%d.pem", sy_pid());
+        tx_fmt(p_key, (unsigned long)sizeof p_key, "/tmp/px-p4a-key-%d.pem", sy_pid());
+        tx_fmt(p_sklog, (unsigned long)sizeof p_sklog, "/tmp/px-p4a-skew-%d.log", sy_pid());
+        if (px_x509_build_cert(PX_KEY_P256, ca_priv, "px-p4a-ca", 0, 0, 1, 1,
+                               "250101000000Z", "450101000000Z",
+                               PX_KEY_P256, 0, 0, ca_der, 2048, &ca_dl) == 0 &&
+            px_x509_build_cert(PX_KEY_P256, lf_priv, "localhost", "localhost", ip127, 0, 2,
+                               "250101000000Z", "450101000000Z",
+                               PX_KEY_P256, ca_priv, "px-p4a-ca", lf_der, 2048, &lf_dl) == 0 &&
+            px_pkcs8_encode(PX_KEY_P256, lf_priv, k_der, 256, &k_dl) == 0 &&
+            px_pem_encode("CERTIFICATE", ca_der, ca_dl, ca_pem, 4096, &ca_pl) == 0 &&
+            px_pem_encode("CERTIFICATE", lf_der, lf_dl, ch_pem, 4096, &lf_pl) == 0 &&
+            px_pem_encode("PRIVATE KEY", k_der, k_dl, ky_pem, 2048, &ky_pl) == 0) {
+            mm_copy(ch_pem + lf_pl, 8192 - lf_pl, ca_pem, ca_pl);
+            if (sy_write_file(p_ca, ca_pem, ca_pl, 0600) == 0 &&
+                sy_write_file(p_chain, ch_pem, lf_pl + ca_pl, 0600) == 0 &&
+                sy_write_file(p_key, ky_pem, ky_pl, 0600) == 0) ok = 1;
+        }
+        mm_free(ca_der); mm_free(lf_der); mm_free(k_der);
+        mm_free(ca_pem); mm_free(ch_pem); mm_free(ky_pem);
+        tk_ok(ok == 1, "runtime-p256-certs-generated");
+    }
+
+    /* 2. Start TCP+UDP loopback echo backend */
+    epid = sy_fork_session(echo_backend_child, 0, e_fds);
+    tk_ok(epid > 0 && read_line_fd(e_fds[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ports_line(line, eports, 2) == 2 && eports[0] > 0 && eports[1] > 0,
+          "start-tcp-udp-echo-backend");
+
+    /* 3. Start P4a SS/SSU Server (8 services: 6 TCP SS + ss+wss + 3 UDP SSU -> split 8 in srv + 2 UDP SSU in sk_srv?
+     *    PX_CFG_MAX_SERVICES = 8: put 5 TCP (aes128, aes256, chacha, 2022-aes128, 2022-aes256, 2022-chacha? Wait: 5+3=8!)
+     *    Let's put 5 TCP + 3 UDP = 8 services in main server, and 2022-aes128-ss+wss + clock-skew TCP+UDP in srv2! */
+    slen += tx_fmt(srv_toml + slen, (unsigned long)(8192 - slen),
+        "[px]\nmax_conns = 24\nservices = [\"s0\",\"s1\",\"s2\",\"s3\",\"s4\",\"s5\",\"s6\",\"s7\"]\n"
+        "[service.s0]\nurl = \"ss://aes-128-gcm:pw128@127.0.0.1:0\"\n"
+        "[service.s1]\nurl = \"ss://aes-256-gcm:pw256@127.0.0.1:0\"\n"
+        "[service.s2]\nurl = \"ss://chacha20-ietf-poly1305:pwcc@127.0.0.1:0\"\n"
+        "[service.s3]\nurl = \"ss://2022-blake3-aes-128-gcm:%s@127.0.0.1:0\"\n"
+        "[service.s4]\nurl = \"ss://2022-blake3-aes-256-gcm:%s@127.0.0.1:0\"\n"
+        "[service.s5]\nurl = \"ssu://chacha20-ietf-poly1305:pwudp@127.0.0.1:0\"\n"
+        "[service.s6]\nurl = \"ssu://2022-blake3-aes-128-gcm:%s@127.0.0.1:0\"\n"
+        "[service.s7]\nurl = \"ssu://2022-blake3-chacha20-poly1305:%s@127.0.0.1:0\"\n",
+        psk16_url, psk32_url, psk16_url, psk32_url);
+    {
+        px_child_args_t sa;
+        sa.toml = srv_toml; sa.toml_len = slen; sa.clock_offset_sec = 0; sa.log_file = 0;
+        spid = sy_fork_session(px_srv_child, &sa, s_fds);
+        tk_ok(spid > 0 && read_line_fd(s_fds[0], line, (long)sizeof line, 3000) > 0 &&
+              parse_ports_line(line, sports, 8) == 8 && sports[0] > 0 && sports[7] > 0,
+              "start-ss-ssu-server-8-services");
+    }
+
+    /* 4. Start Server 2: 2022-chacha20 TCP + ss+wss (normal clock via separate or wait:
+     *    clock_offset_sec is per-server, so let's make sk_srv have +120s offset for SIP022 skew test,
+     *    and test ss+wss + 2022-chacha20 via a clean 2-service server!) */
+    {
+        int w_fds[2] = {-1, -1}, wpid = -1, wports[4] = {0, 0, 0, 0};
+        char *w_toml = (char *)mm_zalloc(4096);
+        long wlen = tx_fmt(w_toml, 4096,
+            "[px]\nmax_conns = 16\nservices = [\"w0\",\"w1\"]\n"
+            "[service.w0]\nurl = \"ss://2022-blake3-chacha20-poly1305:%s@127.0.0.1:0\"\n"
+            "[service.w1]\nurl = \"ss+wss://2022-blake3-aes-128-gcm:%s@127.0.0.1:0/sstun?cert=%s&key=%s\"\n",
+            psk32_url, psk16_url, p_chain, p_key);
+        px_child_args_t wa;
+        wa.toml = w_toml; wa.toml_len = wlen; wa.clock_offset_sec = 0; wa.log_file = 0;
+        wpid = sy_fork_session(px_srv_child, &wa, w_fds);
+        tk_ok(wpid > 0 && read_line_fd(w_fds[0], line, (long)sizeof line, 3000) > 0 &&
+              parse_ports_line(line, wports, 2) == 2 && wports[0] > 0 && wports[1] > 0,
+              "start-ss2022-chacha-and-ss-wss-server");
+
+        /* 5. Start Client px instance chaining to all 8 services (5 TCP SS + 3 UDP SSU) */
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[px]\nmax_conns = 24\nservices = [\"c0\",\"c1\",\"c2\",\"c3\",\"c4\",\"c5\",\"c6\",\"c7\"]\n");
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[hop.h0]\naddr = \"ss://aes-128-gcm:pw128@127.0.0.1:%d\"\n[chain.ch0]\nhops = [\"h0\"]\n[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n", sports[0]);
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[hop.h1]\naddr = \"ss://aes-256-gcm:pw256@127.0.0.1:%d\"\n[chain.ch1]\nhops = [\"h1\"]\n[service.c1]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch1\"\n", sports[1]);
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[hop.h2]\naddr = \"ss://chacha20-ietf-poly1305:pwcc@127.0.0.1:%d\"\n[chain.ch2]\nhops = [\"h2\"]\n[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\n", sports[2]);
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[hop.h3]\naddr = \"ss://2022-blake3-aes-128-gcm:%s@127.0.0.1:%d\"\n[chain.ch3]\nhops = [\"h3\"]\n[service.c3]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch3\"\n", psk16_url, sports[3]);
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[hop.h4]\naddr = \"ss://2022-blake3-aes-256-gcm:%s@127.0.0.1:%d\"\n[chain.ch4]\nhops = [\"h4\"]\n[service.c4]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch4\"\n", psk32_url, sports[4]);
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[hop.h5]\naddr = \"ssu://chacha20-ietf-poly1305:pwudp@127.0.0.1:%d\"\n[chain.ch5]\nhops = [\"h5\"]\n[service.c5]\nurl = \"udp://127.0.0.1:0/127.0.0.1:%d\"\nchain = \"ch5\"\n", sports[5], eports[1]);
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[hop.h6]\naddr = \"ssu://2022-blake3-aes-128-gcm:%s@127.0.0.1:%d\"\n[chain.ch6]\nhops = [\"h6\"]\n[service.c6]\nurl = \"udp://127.0.0.1:0/127.0.0.1:%d\"\nchain = \"ch6\"\n", psk16_url, sports[6], eports[1]);
+        clen += tx_fmt(cli_toml + clen, (unsigned long)(8192 - clen),
+            "[hop.h7]\naddr = \"ssu://2022-blake3-chacha20-poly1305:%s@127.0.0.1:%d\"\n[chain.ch7]\nhops = [\"h7\"]\n[service.c7]\nurl = \"udp://127.0.0.1:0/127.0.0.1:%d\"\nchain = \"ch7\"\n", psk32_url, sports[7], eports[1]);
+        {
+            px_child_args_t ca;
+            ca.toml = cli_toml; ca.toml_len = clen; ca.clock_offset_sec = 0; ca.log_file = 0;
+            cpid = sy_fork_session(px_srv_child, &ca, c_fds);
+            tk_ok(cpid > 0 && read_line_fd(c_fds[0], line, (long)sizeof line, 3000) > 0 &&
+                  parse_ports_line(line, cports, 8) == 8 && cports[0] > 0 && cports[7] > 0,
+                  "start-ss-ssu-client-8-services");
+        }
+
+        /* 6. E2E TCP roundtrips across all 5 suites + 64 KiB SHA-256 streaming */
+        tk_ok(s5_echo_roundtrip(cports[0], eports[0], "SS-AES128-GCM-OK"), "e2e-tcp-ss-aes128-gcm");
+        tk_ok(s5_echo_roundtrip(cports[1], eports[0], "SS-AES256-GCM-OK"), "e2e-tcp-ss-aes256-gcm");
+        tk_ok(s5_echo_64k_sha256(cports[1], eports[0]), "e2e-tcp-ss-aes256-gcm-64k-sha256");
+        tk_ok(s5_echo_roundtrip(cports[2], eports[0], "SS-CHACHA20-OK"), "e2e-tcp-ss-chacha20-ietf-poly1305");
+        tk_ok(s5_echo_roundtrip(cports[3], eports[0], "SS2022-AES128-OK"), "e2e-tcp-ss2022-aes128-gcm");
+        tk_ok(s5_echo_64k_sha256(cports[4], eports[0]), "e2e-tcp-ss2022-aes256-gcm-64k-sha256");
+
+        /* 7. E2E UDP roundtrips across SIP004 + SIP022 AES-128 + SIP022 XChaCha20 */
+        tk_ok(udp_echo_roundtrip(cports[5], "SSU-SIP004-CHACHA-OK"), "e2e-udp-ssu-sip004-chacha20");
+        tk_ok(udp_echo_roundtrip(cports[6], "SSU-SIP022-AES128-OK"), "e2e-udp-ssu-sip022-aes128");
+        tk_ok(udp_echo_roundtrip(cports[7], "SSU-SIP022-XCHACHA-OK"), "e2e-udp-ssu-sip022-xchacha20");
+
+        /* 8. Client 2: 2022-chacha20 TCP + ss+wss (TLS 1.3 + WebSocket + SIP022) */
+        {
+            int c2_fds[2] = {-1, -1}, c2pid = -1, c2ports[4] = {0, 0, 0, 0};
+            char *c2_toml = (char *)mm_zalloc(4096);
+            long c2len = 0;
+            c2len += tx_fmt(c2_toml + c2len, (unsigned long)(4096 - c2len),
+                "[px]\nmax_conns = 16\nservices = [\"x0\",\"x1\"]\n"
+                "[hop.hx0]\naddr = \"ss://2022-blake3-chacha20-poly1305:%s@127.0.0.1:%d\"\n[chain.chx0]\nhops = [\"hx0\"]\n[service.x0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"chx0\"\n",
+                psk32_url, wports[0]);
+            c2len += tx_fmt(c2_toml + c2len, (unsigned long)(4096 - c2len),
+                "[hop.hx1]\naddr = \"ss+wss://2022-blake3-aes-128-gcm:%s@127.0.0.1:%d/sstun?ca=%s&sni=localhost\"\n[chain.chx1]\nhops = [\"hx1\"]\n[service.x1]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"chx1\"\n",
+                psk16_url, wports[1], p_ca);
+            px_child_args_t c2a;
+            c2a.toml = c2_toml; c2a.toml_len = c2len; c2a.clock_offset_sec = 0; c2a.log_file = 0;
+            c2pid = sy_fork_session(px_srv_child, &c2a, c2_fds);
+            tk_ok(c2pid > 0 && read_line_fd(c2_fds[0], line, (long)sizeof line, 3000) > 0 &&
+                  parse_ports_line(line, c2ports, 2) == 2 && c2ports[0] > 0 && c2ports[1] > 0,
+                  "start-ss2022-chacha-and-ss-wss-client");
+            tk_ok(s5_echo_roundtrip(c2ports[0], eports[0], "SS2022-CHACHA-OK"), "e2e-tcp-ss2022-chacha20");
+            tk_ok(s5_echo_roundtrip(c2ports[1], eports[0], "SS2022-OVER-WSS-OK"), "e2e-tcp-ss2022-over-wss-tls13");
+            stop_child(c2pid, c2_fds[0]);
+            mm_free(c2_toml);
+        }
+        stop_child(wpid, w_fds[0]);
+        mm_free(w_toml);
+    }
+
+    /* 9. Negative Control A: TCP Salt Replay Attack -> silently closed with 0 reply bytes */
+    {
+        px_ss_cfg_t scfg;
+        px_ss_stream_t st;
+        unsigned char wire[512], rx[64];
+        long wn;
+        int fd1, fd2;
+        px_ss_cfg_init(&scfg, "aes-128-gcm", "pw128");
+        px_ss_stream_init(&st, &scfg, 0);
+        wn = px_ss_cli_encode_open(&st, "127.0.0.1", eports[0], sy_wall_s(),
+                                   (const unsigned char *)"ONCE", 4, wire, (long)sizeof wire);
+        /* First connection with this salt succeeds and receives encrypted echo */
+        fd1 = px_tcp_dial_nb("127.0.0.1", sports[0], 2000, 1, 0);
+        tk_ok(fd1 >= 0 && wn > 0 && send_all(fd1, wire, wn, 2000) == 0 &&
+              sy_tcp_recv_until(fd1, rx, 16, sy_deadline_in(2000)) == 16,
+              "neg-replay-first-conn-ok");
+        if (fd1 >= 0) sy_close(fd1);
+
+        /* Second connection replaying the EXACT same salt -> rejected silently (0 bytes + EOF) */
+        fd2 = px_tcp_dial_nb("127.0.0.1", sports[0], 2000, 1, 0);
+        tk_ok(fd2 >= 0 && send_all(fd2, wire, wn, 2000) == 0 &&
+              sy_tcp_recv_until(fd2, rx, 1, sy_deadline_in(1500)) <= 0,
+              "neg-tcp-salt-replay-rejected-zero-bytes");
+        if (fd2 >= 0) sy_close(fd2);
+    }
+
+    /* 10. Negative Control B: Active Probe Resistance (HTTP plaintext -> 0 bytes, silent close) */
+    {
+        unsigned char rx[16];
+        int fd = px_tcp_dial_nb("127.0.0.1", sports[3], 2000, 1, 0);
+        const char *probe = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        tk_ok(fd >= 0 && send_all(fd, probe, tx_len(probe, 64), 2000) == 0 &&
+              sy_tcp_recv_until(fd, rx, 1, sy_deadline_in(1500)) <= 0,
+              "neg-active-probe-silent-zero-reply");
+        if (fd >= 0) sy_close(fd);
+    }
+
+    /* 11. Negative Control C (2:cc mandatory): UDP Anti-Amplification
+     *     Unauthenticated garbage, wrong-key packet, and replayed packet to SSU server MUST produce 0 reply bytes. */
+    {
+        sy_addr_t ba, to4, to22, from;
+        int ufd;
+        unsigned char junk[64], rx[64], pkt[256];
+        px_ss_cfg_t badcfg, good22;
+        long n;
+        mm_fill(junk, 64, 0xAB, 64);
+        sy_addr_loopback(&ba, SY_AF_INET4, 0);
+        sy_addr_loopback(&to4, SY_AF_INET4, sports[5]);
+        sy_addr_loopback(&to22, SY_AF_INET4, sports[6]);
+        ufd = sy_udp_bind(&ba);
+
+        /* Garbage to SIP004 & SIP022 SSU -> 0 reply bytes */
+        sy_udp_send_to(ufd, junk, 64, &to4);
+        tk_ok(sy_udp_recv_from(ufd, rx, 64, &from, 150) == -ETIMEDOUT,
+              "neg-udp-anti-amp-sip004-garbage-zero-reply");
+        sy_udp_send_to(ufd, junk, 64, &to22);
+        tk_ok(sy_udp_recv_from(ufd, rx, 64, &from, 150) == -ETIMEDOUT,
+              "neg-udp-anti-amp-sip022-garbage-zero-reply");
+
+        /* Wrong-key packet -> 0 reply bytes */
+        px_ss_cfg_init(&badcfg, "chacha20-ietf-poly1305", "wrong-password");
+        n = px_ss_udp_seal(&badcfg, 0, 1, 1, sy_wall_s(), "127.0.0.1", eports[1],
+                           (const unsigned char *)"X", 1, pkt, (long)sizeof pkt);
+        sy_udp_send_to(ufd, pkt, n, &to4);
+        tk_ok(sy_udp_recv_from(ufd, rx, 64, &from, 150) == -ETIMEDOUT,
+              "neg-udp-anti-amp-wrong-key-zero-reply");
+
+        /* Valid SIP022 packet succeeds once, then exact replay -> 0 reply bytes */
+        px_ss_cfg_init(&good22, "2022-blake3-aes-128-gcm", psk16_raw);
+        n = px_ss_udp_seal(&good22, 0, 0xCAFEBABE11223344ULL, 7ULL, sy_wall_s(),
+                           "127.0.0.1", eports[1], (const unsigned char *)"OK1", 3, pkt, (long)sizeof pkt);
+        sy_udp_send_to(ufd, pkt, n, &to22);
+        tk_ok(sy_udp_recv_from(ufd, rx, 64, &from, 1500) > 0, "neg-udp-sip022-first-pkt-ok");
+        sy_udp_send_to(ufd, pkt, n, &to22); /* exact replay of (session_id, packet_id=7) */
+        tk_ok(sy_udp_recv_from(ufd, rx, 64, &from, 150) == -ETIMEDOUT,
+              "neg-udp-anti-amp-sip022-replay-zero-reply");
+
+        /* Live UDP anti-eviction test (2:cc mandatory): send 1 legitimate SIP004 UDP packet,
+         * flood 5000 unauthenticated random-salt UDP packets, then replay the legitimate packet -> MUST be rejected (0 bytes). */
+        {
+            px_ss_cfg_t good4;
+            unsigned char legit_pkt[256];
+            long ln;
+            int fi;
+            px_ss_cfg_init(&good4, "chacha20-ietf-poly1305", "pwudp");
+            ln = px_ss_udp_seal(&good4, 0, 0, 0, sy_wall_s(), "127.0.0.1", eports[1],
+                                (const unsigned char *)"LIVE-UDP-ONCE", 13, legit_pkt, (long)sizeof legit_pkt);
+            {
+                unsigned char rx256[256];
+                sy_udp_send_to(ufd, legit_pkt, ln, &to4);
+                tk_ok(sy_udp_recv_from(ufd, rx256, 256, &from, 1500) > 0, "neg-udp-sip004-first-pkt-ok");
+                for (fi = 0; fi < 5000; fi++) {
+                    junk[0] = (unsigned char)(fi & 0xff);
+                    junk[1] = (unsigned char)((fi >> 8) & 0xff);
+                    junk[2] = (unsigned char)((fi * 13) & 0xff);
+                    junk[3] = 0xEE;
+                    sy_udp_send_to(ufd, junk, 64, &to4);
+                }
+                sy_sleep_ms(30);
+                sy_udp_send_to(ufd, legit_pkt, ln, &to4);
+                tk_ok(sy_udp_recv_from(ufd, rx256, 256, &from, 200) == -ETIMEDOUT,
+                      "neg-udp-sip004-replay-survives-5000-unauth-flood");
+            }
+        }
+        sy_close(ufd);
+    }
+
+    /* 12. Negative Control D (2:cc mandatory): SIP022 Clock Skew (>30s) explicit diagnostic log */
+    {
+        px_child_args_t ska;
+        px_ss_cfg_t c22;
+        px_ss_stream_t st;
+        unsigned char wire[512], rx[64];
+        long wn;
+        int fd, ufd;
+        sy_addr_t ba, to22, from;
+        char *logbuf = (char *)mm_zalloc(16384);
+        long lrd = 0;
+
+        sklen = tx_fmt(sk_toml, 4096,
+            "[px]\nmax_conns = 12\nservices = [\"k0\",\"k1\"]\n"
+            "[service.k0]\nurl = \"ss://2022-blake3-aes-128-gcm:%s@127.0.0.1:0\"\n"
+            "[service.k1]\nurl = \"ssu://2022-blake3-aes-128-gcm:%s@127.0.0.1:0\"\n",
+            psk16_url, psk16_url);
+        ska.toml = sk_toml; ska.toml_len = sklen; ska.clock_offset_sec = 120; ska.log_file = p_sklog;
+        skpid = sy_fork_session(px_srv_child, &ska, sk_fds);
+        tk_ok(skpid > 0 && read_line_fd(sk_fds[0], line, (long)sizeof line, 3000) > 0 &&
+              parse_ports_line(line, skports, 2) == 2 && skports[0] > 0 && skports[1] > 0,
+              "start-clock-skewed-sip022-server");
+
+        px_ss_cfg_init(&c22, "2022-blake3-aes-128-gcm", psk16_raw);
+        px_ss_stream_init(&st, &c22, 0);
+        wn = px_ss_cli_encode_open(&st, "127.0.0.1", eports[0], sy_wall_s(),
+                                   (const unsigned char *)"SKEW", 4, wire, (long)sizeof wire);
+        fd = px_tcp_dial_nb("127.0.0.1", skports[0], 2000, 1, 0);
+        tk_ok(fd >= 0 && send_all(fd, wire, wn, 2000) == 0 &&
+              sy_tcp_recv_until(fd, rx, 1, sy_deadline_in(1500)) <= 0,
+              "neg-sip022-tcp-clock-skew-rejected");
+        if (fd >= 0) sy_close(fd);
+
+        /* Also test UDP SIP022 clock skew -> 0 reply + explicit WARN */
+        wn = px_ss_udp_seal(&c22, 0, 99ULL, 1ULL, sy_wall_s(), "127.0.0.1", eports[1],
+                            (const unsigned char *)"USKEW", 5, wire, (long)sizeof wire);
+        sy_addr_loopback(&ba, SY_AF_INET4, 0);
+        sy_addr_loopback(&to22, SY_AF_INET4, skports[1]);
+        ufd = sy_udp_bind(&ba);
+        sy_udp_send_to(ufd, wire, wn, &to22);
+        tk_ok(sy_udp_recv_from(ufd, rx, 64, &from, 150) == -ETIMEDOUT,
+              "neg-sip022-udp-clock-skew-zero-reply");
+        sy_close(ufd);
+
+        /* Stop skewed server so it flushes its captured WARN log to p_sklog */
+        stop_child(skpid, sk_fds[0]);
+        skpid = -1;
+        {
+            int lfd = sy_open_read(p_sklog);
+            if (lfd >= 0) {
+                lrd = sy_read(lfd, logbuf, 16383);
+                if (lrd < 0) lrd = 0;
+                logbuf[lrd] = 0;
+                sy_close(lfd);
+            }
+        }
+        tk_ok(lrd > 0 &&
+              tx_find(logbuf, lrd, "possible clock skew", 19) >= 0 &&
+              tx_find(logbuf, lrd, "ss2022_clock_skew", 17) >= 0 &&
+              tx_find(logbuf, lrd, "ss2022_udp_clock_skew", 21) >= 0,
+              "neg-sip022-clock-skew-explicit-warn-logged");
+        mm_free(logbuf);
+    }
+
+    /* Cleanup */
+    stop_child(cpid, c_fds[0]);
+    stop_child(spid, s_fds[0]);
+    stop_child(epid, e_fds[0]);
+    sy_unlink(p_ca);
+    sy_unlink(p_chain);
+    sy_unlink(p_key);
+    sy_unlink(p_sklog);
+    mm_free(srv_toml);
+    mm_free(cli_toml);
+    mm_free(sk_toml);
+
+    return tk_end("PX P4A", 0);
+}

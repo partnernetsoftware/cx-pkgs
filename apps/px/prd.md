@@ -38,16 +38,16 @@ The mainline goal of `px` is complete parity with the GOST v3 (`gost.run`) proto
 
 Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in weighted progress), `Planned` (scheduled by phase).
 
-### 2.0 Parity Summary (updated at the close of each phase; P3b-2)
+### 2.0 Parity Summary (updated at the close of each phase; P4a)
 
 | Category | Total | Strict Done (1.0) | Partial (0.5) | Planned (0.0) | Strict % | Weighted % |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Handlers | 21 | 8 | 1 | 12 | 38.1% | 40.5% |
+| Handlers | 21 | 10 | 1 | 10 | 47.6% | 50.0% |
 | Listeners | 27 | 10 | 0 | 17 | 37.0% | 37.0% |
 | Dialers | 21 | 9 | 0 | 12 | 42.9% | 42.9% |
-| Connectors | 11 | 5 | 1 | 5 | 45.5% | 50.0% |
+| Connectors | 11 | 7 | 1 | 3 | 63.6% | 68.2% |
 | Core Mechanisms | 19 | 11 | 5 | 3 | 57.9% | 71.1% |
-| **Total** | **99** | **43** | **7** | **49** | **43.4%** | **47.0%** |
+| **Total** | **99** | **47** | **7** | **45** | **47.5%** | **51.0%** |
 
 ### 2.1 Handlers (21 / 21 GOST v3 Handlers)
 
@@ -66,8 +66,8 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `sni` | TLS ClientHello SNI passthrough proxy (no MITM decryption) | Done | P2b-1 |
 | `http2` | HTTP/2 CONNECT proxy (RFC 9113 + RFC 7541 HPACK + TLS 1.3 ALPN `h2` + DoS guards) | Done | P3b-1 |
 | `dns` | DNS proxy/forwarder (UDP/TCP/DoT/DoH upstream + cache) | Planned | P3 |
-| `ss` | Shadowsocks TCP server (AEAD + 2022 SIP022) | Planned | P4 |
-| `ssu` | Shadowsocks UDP relay server (AEAD + 2022 SIP022) | Planned | P4 |
+| `ss` | Shadowsocks TCP server (AEAD + 2022 SIP022; replay filter, zero weak ciphers, clock-skew WARN) | Done | P4a |
+| `ssu` | Shadowsocks UDP relay server (AEAD + 2022 SIP022; anti-amplification silent drop, 64-bit replay window) | Done | P4a |
 | `sshd` | SSH port-forwarding server (`direct-tcpip`, `tcpip-forward`) | Planned | P4 |
 | `red` | Transparent TCP redirect handler (`SO_ORIGINAL_DST` / `TPROXY`) | Planned | P4 |
 | `redu` | Transparent UDP redirect handler (`TPROXY` / `IP_RECVORIGDSTADDR`) | Planned | P4 |
@@ -144,8 +144,8 @@ Status legend: `Done` (merged on `cx-pkgs/main`), `Partial` (counted as `0.5` in
 | `socks4` | SOCKS4 / SOCKS4a client connector | Done | P2b-1 |
 | `sni` | SNI client connector | Done | P2b-1 |
 | `http2` | HTTP/2 CONNECT client connector | Done | P3b-1 |
-| `ss` | Shadowsocks TCP client connector (AEAD + 2022) | Planned | P4 |
-| `ssu` | Shadowsocks UDP client connector (AEAD + 2022) | Planned | P4 |
+| `ss` | Shadowsocks TCP client connector (AEAD + 2022; composable over TLS/WS/WSS/mux/H2/gRPC) | Done | P4a |
+| `ssu` | Shadowsocks UDP client connector (AEAD + 2022; SIP004 & SIP022 AES-ECB/GCM + XChaCha20) | Done | P4a |
 | `sshd` | SSH `direct-tcpip` client connector | Planned | P4 |
 | `masque` | MASQUE CONNECT-UDP / CONNECT-IP connector | Planned | P5 |
 
@@ -190,8 +190,8 @@ Every protocol below is implemented clean-room from its public specification. Re
 | HTTP/2 & gRPC | RFC 9113, RFC 7541 (HPACK), gRPC-over-HTTP2 spec | IETF RFC / Apache-2.0 spec | TLS 1.3 (ALPN `h2`), HPACK, stream flow control | P3b-1 (Done) |
 | Obfs (`ohttp`/`otls`) | Public simple-obfs / GOST obfs wire framing docs | GPL-3.0 / MIT (reference; clean-room spec) | HTTP/1.1 or TLS record framing | P3 |
 | Configurable TLS Profile | RFC 8446 extension/group/ALPN negotiation | IETF RFC | Parameterized TLS 1.3 ClientHello builder | P3 |
-| Shadowsocks AEAD | SIP004 / SIP007 (`shadowsocks.org` specs) | CC0-1.0 spec / MIT-Apache ref | HKDF-SHA1, AES-128/256-GCM, ChaCha20-Poly1305, MD5 (legacy EVP_BytesToKey) | P4 |
-| Shadowsocks 2022 | SIP022 (`shadowsocks.org/doc/sip022.html`, `Shadowsocks-NET/shadowsocks-specs`) | CC0-1.0 spec | BLAKE3 (KDF + keyed hash), AES-128/256-GCM, AES-ECB (UDP header), ChaCha20-Poly1305, XChaCha20-Poly1305 | P4 |
+| Shadowsocks AEAD | SIP004 / SIP007 (`shadowsocks.org` specs) | CC0-1.0 spec / MIT-Apache ref | HKDF-SHA1, AES-128/256-GCM, ChaCha20-Poly1305, MD5 (legacy EVP_BytesToKey quarantined to `proxy.ss`) | P4a (Done) |
+| Shadowsocks 2022 | SIP022 (`shadowsocks.org/doc/sip022.html`, `Shadowsocks-NET/shadowsocks-specs`) | CC0-1.0 spec | BLAKE3 (KDF + keyed hash), AES-128/256-GCM, AES-ECB (UDP header), ChaCha20-Poly1305, XChaCha20-Poly1305 | P4a (Done) |
 | Trojan | Trojan Protocol public spec (`trojan-gfw` protocol doc) | GPL-3.0 ref (clean-room spec) | TLS 1.3, SHA-224 hex, HTTP/TCP fallback | P4 |
 | VLESS (+ Vision / REALITY) | Project X VLESS / XTLS Vision / REALITY public protocol docs (`xtls.github.io`; REALITY connects to user-configured site, no default host) | MPL-2.0 ref (clean-room spec) | TLS 1.3, UUID, X25519 + HKDF + AES-GCM (REALITY ServerHello/SessionID auth) | P4 |
 | VMess AEAD | V2Fly / Project X VMess AEAD public protocol docs | MIT ref (clean-room spec) | SHA-256, SHAKE128, KDF, AES-128-GCM, ChaCha20-Poly1305, CRC32, FNV1a | P4 |

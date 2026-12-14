@@ -29,6 +29,8 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 | Prometheus Metrics | `--metrics [user:pass@]127.0.0.1:port/metrics[?token=...&public=true]` or TOML `[metrics]` | P3b-2 | Prometheus Text Exposition Format 0.0.4; **mandatory auth by default**; `public=true` / `metrics_public = true` allowed ONLY on loopback (`rc=2` on non-loopback without auth); enforces same `Host:` (`421`) and `Origin:` (`403`) browser guards |
 | Ingress routing | TOML `[ingress.<name>]` (`rules = ["app.local=h1:p1,h2:p2","*.wild.local=..."]`) + `ingress = "<name>"` | P3b-2 | Exact > longest-wildcard > `*` catch-all precedence over HTTP `Host:` / SNI / SOCKS hostnames with per-rule multi-endpoint Selector HA failover |
 | Reverse Tunnel HA | TOML `[service.<name>]` `chains = ["ch1","ch2"]`, `rtcp_pool = 2` | P3b-2 | Up to 4 concurrent SOCKS5 `BIND` reverse control tunnels across independent upstream chains with per-slot exponential backoff and zero-downtime survival when an upstream node dies (**Not live-tested with gost**) |
+| Shadowsocks AEAD & 2022 TCP (`ss`) | `-L/-F ss://method:key@host:port`, `ss+wss://...`, `ss+mtls://...`, `ss+grpc://...` | P4a | Clean-room SIP004/007 (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`) and SIP022 (`2022-blake3-aes-128-gcm`, `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305`); refuses all weak/stream ciphers (`rc4-md5`, `aes-*-cfb/ctr`, `none`) at parse/startup (`rc=2`); 4096-slot post-auth salt replay filter (salts inserted only after AEAD authentication); zero-reply silent drop on probe/replay; explicit `WARN` log on SIP022 clock skew (>30s) (**Not live-tested with gost / shadowsocks-rust**) |
+| Shadowsocks AEAD & 2022 UDP (`ssu`) | `-L/-F ssu://method:key@host:port` | P4a | Clean-room SIP004/007 UDP + SIP022 UDP (AES-ECB header + AES-GCM / XChaCha20-Poly1305 + 64-bit sliding replay window + 30s clock-skew check with explicit `WARN` log); strict anti-amplification: unauthenticated/replayed/malformed UDP packets are silently dropped with zero reply bytes (**Not live-tested with gost / shadowsocks-rust**) |
 
 ## Behavioral Differences from GOST v3
 
@@ -49,6 +51,7 @@ This document tracks CLI, protocol, and platform compatibility for `px` relative
 
 ## Platform & L0 Constraints
 
-- **Linux x86_64**: verified on `cx v0.5.124` (all unit tests + offline P1, P2a, P2b-1, P2c, P3a, P3b-1, P3b-2 loopback E2E) and floor `cx v0.5.123` (`ports-native` green).
+- **Linux x86_64**: verified on `cx v0.5.124` (all unit tests + offline P1, P2a, P2b-1, P2c, P3a, P3b-1, P3b-2, P4a loopback E2E) and floor `cx v0.5.123` (`ports-native` green).
 - **Windows x86_64**: P2a client TLS/WS uses L0 `sy_random` and non-blocking `sysx.net`/`sy_poll`; Windows runtime support awaits L0 `std` additions (`BCryptGenRandom`, non-blocking Winsock, `WSAPoll` scaling) scheduled for `cx v0.5.126`–`v0.5.127`.
 - **`sy_poll` capacity**: current L0 `SY_POLL_MAX = 64` caps `px` default `--max-conns` to 24 concurrent TCP tunnels until `sy_poll` scales.
+- **Shadowsocks replay table capacity vs. SIP022 clock window**: each Shadowsocks service keeps a 4096-slot post-auth salt ring buffer (`PX_SS_REPLAY_CAP = 4096`). Unauthenticated packets cannot evict entries, but under SIP022's ±30 s (60 s total) timestamp window, sustained authenticated connection rates above ~68 conn/s per service may wrap the 4096-slot ring before the 60 s window expires (known fixed-memory trade-off).

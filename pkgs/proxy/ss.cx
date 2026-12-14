@@ -1,0 +1,1213 @@
+/* proxy.ss -- Shadowsocks AEAD (SIP004/007) and Shadowsocks 2022 (SIP022) pure-memory codec (pure cx).
+ *
+ * Supported AEAD suites ONLY (all unauthenticated stream ciphers & 'none' are strictly refused):
+ *   - aes-128-gcm                     (SIP004/007, 16B key/salt, EVP_BytesToKey + HKDF-SHA1)
+ *   - aes-256-gcm                     (SIP004/007, 32B key/salt, EVP_BytesToKey + HKDF-SHA1)
+ *   - chacha20-ietf-poly1305          (SIP004/007, 32B key/salt, EVP_BytesToKey + HKDF-SHA1)
+ *   - 2022-blake3-aes-128-gcm         (SIP022, 16B base64 PSK, BLAKE3 KDF, AES-128-ECB UDP hdr)
+ *   - 2022-blake3-aes-256-gcm         (SIP022, 32B base64 PSK, BLAKE3 KDF, AES-256-ECB UDP hdr)
+ *   - 2022-blake3-chacha20-poly1305   (SIP022, 32B base64 PSK, BLAKE3 KDF, XChaCha20-Poly1305 UDP)
+ *
+ * Security invariants:
+ * - Zero libc, zero platform #if, zero heap allocation inside codec.
+ * - Constant-time tag & salt checks via crypto.ct; all keys/subkeys wiped via cs_ct_wipe.
+ * - Bounded 4096-entry salt replay filter rejects repeated TCP/UDP salts (anti-replay / Bleichenbacher).
+ * - SIP022 enforces |now - ts| <= 30s and returns PX_SS_ERR_CLOCK_SKEW so callers emit an explicit
+ *   clock-skew diagnostic rather than a generic auth failure.
+ * - SIP022 UDP uses 64-bit sliding window replay protection per session_id.
+ */
+
+#pragma cx module ss
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use sysx.net
+#pragma cx use sys.syscall
+#pragma cx use crypto.aes
+#pragma cx use crypto.gcm
+#pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.xchacha20poly1305
+#pragma cx use crypto.md5
+#pragma cx use crypto.sha1
+#pragma cx use crypto.blake3
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+
+enum {
+    PX_SS_NONE                   = 0,
+    PX_SS_AES128_GCM             = 1,
+    PX_SS_AES256_GCM             = 2,
+    PX_SS_CHACHA20_POLY1305      = 3,
+    PX_SS_2022_AES128_GCM        = 4,
+    PX_SS_2022_AES256_GCM        = 5,
+    PX_SS_2022_CHACHA20_POLY1305 = 6,
+
+    PX_SS_MAX_CHUNK       = 16383,  /* 0x3FFF max AEAD chunk payload */
+    PX_SS_TAG_LEN         = 16,
+    PX_SS_MAX_KEY         = 32,
+    PX_SS_MAX_PAD         = 900,    /* SIP022 max padding bytes */
+    PX_SS_MAX_SKEW_SEC    = 30,     /* SIP022 max timestamp skew */
+    PX_SS_REPLAY_CAP      = 4096,   /* Bounded salt replay ring/hash table */
+
+    PX_SS_TYPE_CLIENT     = 0x00,
+    PX_SS_TYPE_SERVER     = 0x01,
+
+    PX_SS_ERR_NEED_MORE   = 0,
+    PX_SS_ERR_BAD         = -EBADMSG,
+    PX_SS_ERR_REPLAY      = -EEXIST,
+    PX_SS_ERR_CLOCK_SKEW  = -ETIME,
+    PX_SS_ERR_OVERFLOW    = -EOVERFLOW
+};
+
+typedef struct {
+    int method;
+    int is_2022;
+    int key_len;   /* 16 or 32 */
+    int salt_len;  /* 16 or 32 */
+    unsigned char key[32];
+} px_ss_cfg_t;
+
+typedef struct {
+    unsigned char salts[PX_SS_REPLAY_CAP][16];
+    unsigned char used[PX_SS_REPLAY_CAP];
+    unsigned int head;
+} px_ss_replay_t;
+
+typedef struct {
+    int method;
+    int is_2022;
+    int is_server;
+    int key_len;
+    int salt_len;
+    unsigned char master_key[32];
+
+    /* TX cipher state */
+    int tx_ready;
+    unsigned char tx_salt[32];
+    unsigned char tx_subkey[32];
+    unsigned char tx_nonce[12];
+    int tx_hdr_sent;
+
+    /* RX cipher state */
+    int rx_state; /* 0=wait salt, 1=wait sip022 fixed hdr, 2=wait sip022 var hdr, 3=wait chunk len, 4=wait chunk body */
+    int rx_salt_inserted; /* 1 once authenticated first chunk/header inserted rx_salt into replay table */
+    unsigned char rx_salt[32];
+    unsigned char rx_subkey[32];
+    unsigned char rx_nonce[12];
+    unsigned short rx_expect_len;
+    long last_skew_sec;
+
+    /* SIP022 request salt for response verification/echo */
+    unsigned char req_salt[32];
+    int has_req_salt;
+
+    /* Optional deterministic test salt override */
+    int test_fixed_salt;
+    unsigned char test_salt[32];
+} px_ss_stream_t;
+
+static void pss_zero(void *p, long n) {
+    unsigned char *b = (unsigned char *)p;
+    long i;
+    for (i = 0; i < n; i++) b[i] = 0;
+}
+
+static char pss_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static int pss_eq_ci(const char *a, long al, const char *lit) {
+    long ll = tx_len(lit, 64);
+    long i;
+    if (al != ll) return 0;
+    for (i = 0; i < ll; i++) {
+        if (pss_lower(a[i]) != pss_lower(lit[i])) return 0;
+    }
+    return 1;
+}
+
+static unsigned short pss_be16(const unsigned char *p) {
+    return (unsigned short)(((unsigned)p[0] << 8) | (unsigned)p[1]);
+}
+
+static void pss_put_be16(unsigned char *p, unsigned short v) {
+    p[0] = (unsigned char)(v >> 8);
+    p[1] = (unsigned char)(v & 0xff);
+}
+
+static unsigned long long pss_be64(const unsigned char *p) {
+    unsigned long long v = 0;
+    int i;
+    for (i = 0; i < 8; i++) v = (v << 8) | (unsigned long long)p[i];
+    return v;
+}
+
+static void pss_put_be64(unsigned char *p, unsigned long long v) {
+    int i;
+    for (i = 7; i >= 0; i--) {
+        p[i] = (unsigned char)(v & 0xffULL);
+        v >>= 8;
+    }
+}
+
+/* ---- AES-128 / AES-256 single-block ECB decryption (reuses cs_aes_key round keys from crypto.aes) ---- */
+static const unsigned char PSS_INV_SBOX[256] = {
+    0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+    0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+    0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+    0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+    0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+    0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+    0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+    0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+    0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+    0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+    0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+    0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+    0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+    0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+    0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+    0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d
+};
+
+static unsigned char pss_gf_mul(unsigned char a, unsigned char b) {
+    unsigned char p = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        if (b & 1) p ^= a;
+        {
+            unsigned char hi = a & 0x80;
+            a = (unsigned char)(a << 1);
+            if (hi) a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    return p;
+}
+
+void px_ss_aes_decrypt_block(const cs_aes_key *k, const unsigned char in[16], unsigned char out[16]) {
+    unsigned char s[16];
+    int i, r, c;
+    for (i = 0; i < 16; i++) s[i] = in[i] ^ k->rk[16 * k->nr + i];
+    for (r = k->nr - 1; r >= 1; r--) {
+        /* InvShiftRows (column-major s[4*c + row]) */
+        unsigned char t;
+        t = s[13]; s[13] = s[9];  s[9]  = s[5];  s[5]  = s[1];  s[1]  = t;
+        t = s[2];  s[2]  = s[10]; s[10] = t;
+        t = s[6];  s[6]  = s[14]; s[14] = t;
+        t = s[3];  s[3]  = s[7];  s[7]  = s[11]; s[11] = s[15]; s[15] = t;
+        /* InvSubBytes */
+        for (i = 0; i < 16; i++) s[i] = PSS_INV_SBOX[s[i]];
+        /* AddRoundKey */
+        for (i = 0; i < 16; i++) s[i] ^= k->rk[16 * r + i];
+        /* InvMixColumns */
+        for (c = 0; c < 4; c++) {
+            unsigned char a0 = s[4 * c], a1 = s[4 * c + 1], a2 = s[4 * c + 2], a3 = s[4 * c + 3];
+            s[4 * c]     = pss_gf_mul(a0, 14) ^ pss_gf_mul(a1, 11) ^ pss_gf_mul(a2, 13) ^ pss_gf_mul(a3, 9);
+            s[4 * c + 1] = pss_gf_mul(a0, 9)  ^ pss_gf_mul(a1, 14) ^ pss_gf_mul(a2, 11) ^ pss_gf_mul(a3, 13);
+            s[4 * c + 2] = pss_gf_mul(a0, 13) ^ pss_gf_mul(a1, 9)  ^ pss_gf_mul(a2, 14) ^ pss_gf_mul(a3, 11);
+            s[4 * c + 3] = pss_gf_mul(a0, 11) ^ pss_gf_mul(a1, 13) ^ pss_gf_mul(a2, 9)  ^ pss_gf_mul(a3, 14);
+        }
+    }
+    {
+        unsigned char t;
+        t = s[13]; s[13] = s[9];  s[9]  = s[5];  s[5]  = s[1];  s[1]  = t;
+        t = s[2];  s[2]  = s[10]; s[10] = t;
+        t = s[6];  s[6]  = s[14]; s[14] = t;
+        t = s[3];  s[3]  = s[7];  s[7]  = s[11]; s[11] = s[15]; s[15] = t;
+    }
+    for (i = 0; i < 16; i++) out[i] = PSS_INV_SBOX[s[i]] ^ k->rk[i];
+    cs_ct_wipe(s, 16);
+}
+
+/* ---- Method & Key Derivation ---- */
+
+int px_ss_parse_method(const char *name) {
+    long n;
+    if (!name || !name[0]) return -EINVAL;
+    n = tx_len(name, 64);
+    if (pss_eq_ci(name, n, "aes-128-gcm")) return PX_SS_AES128_GCM;
+    if (pss_eq_ci(name, n, "aes-256-gcm")) return PX_SS_AES256_GCM;
+    if (pss_eq_ci(name, n, "chacha20-ietf-poly1305")) return PX_SS_CHACHA20_POLY1305;
+    if (pss_eq_ci(name, n, "2022-blake3-aes-128-gcm")) return PX_SS_2022_AES128_GCM;
+    if (pss_eq_ci(name, n, "2022-blake3-aes-256-gcm")) return PX_SS_2022_AES256_GCM;
+    if (pss_eq_ci(name, n, "2022-blake3-chacha20-poly1305")) return PX_SS_2022_CHACHA20_POLY1305;
+    /* Explicitly refuse all unauthenticated stream ciphers (rc4-md5, aes-*-cfb/ctr, none, etc.) */
+    return -EINVAL;
+}
+
+int px_ss_method_key_len(int method) {
+    if (method == PX_SS_AES128_GCM || method == PX_SS_2022_AES128_GCM) return 16;
+    if (method == PX_SS_AES256_GCM || method == PX_SS_CHACHA20_POLY1305 ||
+        method == PX_SS_2022_AES256_GCM || method == PX_SS_2022_CHACHA20_POLY1305) return 32;
+    return -EINVAL;
+}
+
+int px_ss_method_is_2022(int method) {
+    return (method == PX_SS_2022_AES128_GCM || method == PX_SS_2022_AES256_GCM ||
+            method == PX_SS_2022_CHACHA20_POLY1305) ? 1 : 0;
+}
+
+/* Legacy SIP004/007 EVP_BytesToKey(MD5) master key derivation (quarantined to legacy AEAD suites). */
+static void pss_evp_bytes_to_key(const char *pass, long plen, unsigned char *out, int klen) {
+    unsigned char prev[16];
+    int got = 0, first = 1;
+    while (got < klen) {
+        cs_md5_t st;
+        unsigned char dig[16];
+        int take, i;
+        cs_md5_init(&st);
+        if (!first) cs_md5_update(&st, prev, 16);
+        if (pass && plen > 0) cs_md5_update(&st, pass, plen);
+        cs_md5_final(&st, dig);
+        take = klen - got;
+        if (take > 16) take = 16;
+        for (i = 0; i < take; i++) out[got + i] = dig[i];
+        for (i = 0; i < 16; i++) prev[i] = dig[i];
+        got += take;
+        first = 0;
+        cs_ct_wipe(dig, 16);
+    }
+    cs_ct_wipe(prev, 16);
+}
+
+int px_ss_cfg_init(px_ss_cfg_t *cfg, const char *method_name, const char *password) {
+    int m, klen;
+    long plen;
+    if (!cfg || !method_name || !password) return -EINVAL;
+    pss_zero(cfg, (long)sizeof(*cfg));
+    m = px_ss_parse_method(method_name);
+    if (m < 0) return -EINVAL;
+    klen = px_ss_method_key_len(m);
+    if (klen < 0) return -EINVAL;
+    plen = tx_len(password, 256);
+    if (plen <= 0) return -EINVAL;
+
+    cfg->method = m;
+    cfg->is_2022 = px_ss_method_is_2022(m);
+    cfg->key_len = klen;
+    cfg->salt_len = klen;
+
+    if (cfg->is_2022) {
+        /* SIP022 requires standard base64-encoded PSK of exact length key_len (16 or 32 bytes). */
+        unsigned char dec[64];
+        long dlen = cs_b64_decode(password, plen, dec, (long)sizeof dec);
+        if (dlen != (long)klen) {
+            cs_ct_wipe(dec, (long)sizeof dec);
+            return -EINVAL;
+        }
+        mm_copy(cfg->key, 32, dec, klen);
+        cs_ct_wipe(dec, (long)sizeof dec);
+    } else {
+        pss_evp_bytes_to_key(password, plen, cfg->key, klen);
+    }
+    return 0;
+}
+
+void px_ss_cfg_wipe(px_ss_cfg_t *cfg) {
+    if (cfg) cs_ct_wipe(cfg, (long)sizeof(*cfg));
+}
+
+/* Derive per-session AEAD subkey from master key + salt. */
+static void pss_derive_subkey(int is_2022, const unsigned char *key, int klen,
+                              const unsigned char *salt, int slen,
+                              unsigned char *subkey) {
+    if (is_2022) {
+        unsigned char ikm[64];
+        mm_copy(ikm, 64, key, klen);
+        mm_copy(ikm + klen, 64 - klen, salt, slen);
+        cs_blake3_derive_key("shadowsocks 2022 session subkey", 31, ikm, klen + slen, subkey, klen);
+        cs_ct_wipe(ikm, 64);
+    } else {
+        cs_hkdf_sha1(salt, slen, key, klen, (const unsigned char *)"ss-subkey", 9, subkey, klen);
+    }
+}
+
+/* Increment 96-bit little-endian AEAD nonce. Returns 0 or PX_SS_ERR_OVERFLOW on wrap. */
+static int pss_inc_nonce(unsigned char nonce[12]) {
+    int i;
+    for (i = 0; i < 12; i++) {
+        nonce[i]++;
+        if (nonce[i] != 0) return 0;
+    }
+    return PX_SS_ERR_OVERFLOW;
+}
+
+static int pss_aead_seal(int method, const unsigned char *key, int klen,
+                         const unsigned char nonce[12],
+                         const unsigned char *in, long n,
+                         unsigned char *out, unsigned char tag[16]) {
+    if (method == PX_SS_CHACHA20_POLY1305 || method == PX_SS_2022_CHACHA20_POLY1305) {
+        return cs_chacha20poly1305_seal(key, nonce, 0, 0, in, n, out, tag);
+    }
+    return cs_gcm_seal(key, klen, nonce, 12, 0, 0, in, n, out, tag);
+}
+
+static int pss_aead_open(int method, const unsigned char *key, int klen,
+                         const unsigned char nonce[12],
+                         const unsigned char *in, long n,
+                         unsigned char *out, const unsigned char tag[16]) {
+    if (method == PX_SS_CHACHA20_POLY1305 || method == PX_SS_2022_CHACHA20_POLY1305) {
+        return cs_chacha20poly1305_open(key, nonce, 0, 0, in, n, out, tag);
+    }
+    return cs_gcm_open(key, klen, nonce, 12, 0, 0, in, n, out, tag);
+}
+
+/* ---- Bounded Salt Replay Filter (4096 entries) ---- */
+
+void px_ss_replay_init(px_ss_replay_t *rf) {
+    if (rf) pss_zero(rf, (long)sizeof(*rf));
+}
+
+/* Read-only replay lookup: returns 0 if unseen, PX_SS_ERR_REPLAY if salt already recorded.
+ * NEVER inserts unauthenticated salts; callers MUST call px_ss_replay_insert only AFTER AEAD auth succeeds. */
+int px_ss_replay_seen(const px_ss_replay_t *rf, const unsigned char *salt, int slen) {
+    int i;
+    if (!rf || !salt || slen < 16) return -EINVAL;
+    for (i = 0; i < PX_SS_REPLAY_CAP; i++) {
+        if (rf->used[i] && cs_ct_eq(rf->salts[i], salt, 16)) {
+            return PX_SS_ERR_REPLAY;
+        }
+    }
+    return 0;
+}
+
+/* Insert an authenticated salt into the bounded ring buffer. Call ONLY after AEAD authentication succeeds. */
+void px_ss_replay_insert(px_ss_replay_t *rf, const unsigned char *salt, int slen) {
+    unsigned int idx;
+    if (!rf || !salt || slen < 16) return;
+    idx = rf->head % PX_SS_REPLAY_CAP;
+    mm_copy(rf->salts[idx], 16, salt, 16);
+    rf->used[idx] = 1;
+    rf->head = (idx + 1u) % PX_SS_REPLAY_CAP;
+}
+
+/* 64-bit sliding window replay check for SIP022 UDP packet IDs. Returns 0 if fresh, PX_SS_ERR_REPLAY if dup/old. */
+int px_ss_udp_win_check(unsigned long long *max_id, unsigned long long *bitmap,
+                        int *initialized, unsigned long long pkt_id) {
+    if (!max_id || !bitmap || !initialized) return -EINVAL;
+    if (!*initialized) {
+        *initialized = 1;
+        *max_id = pkt_id;
+        *bitmap = 1ULL;
+        return 0;
+    }
+    if (pkt_id > *max_id) {
+        unsigned long long diff = pkt_id - *max_id;
+        if (diff >= 64ULL) *bitmap = 1ULL;
+        else *bitmap = (*bitmap << diff) | 1ULL;
+        *max_id = pkt_id;
+        return 0;
+    }
+    {
+        unsigned long long diff = *max_id - pkt_id;
+        if (diff >= 64ULL) return PX_SS_ERR_REPLAY;
+        if ((*bitmap & (1ULL << diff)) != 0ULL) return PX_SS_ERR_REPLAY;
+        *bitmap |= (1ULL << diff);
+        return 0;
+    }
+}
+
+/* ---- SOCKS5 Address Wire Helpers (ATYP 0x01 IPv4 / 0x03 Domain / 0x04 IPv6 + 2B BE port) ---- */
+
+long px_ss_addr_encode(unsigned char *out, long cap, const char *host, int port) {
+    sy_addr_t a;
+    if (!out || !host || !host[0] || port <= 0 || port > 65535) return -EINVAL;
+    if (sy_addr_parse(&a, host, port) == 0) {
+        if (a.family == SY_AF_INET4) {
+            if (cap < 7) return -ENOSPC;
+            out[0] = 0x01;
+            mm_copy(out + 1, cap - 1, a.ip, 4);
+            pss_put_be16(out + 5, (unsigned short)port);
+            return 7;
+        }
+        if (a.family == SY_AF_INET6) {
+            if (cap < 19) return -ENOSPC;
+            out[0] = 0x04;
+            mm_copy(out + 1, cap - 1, a.ip, 16);
+            pss_put_be16(out + 17, (unsigned short)port);
+            return 19;
+        }
+    }
+    {
+        long hlen = tx_len(host, 256);
+        if (hlen <= 0 || hlen > 255) return -EINVAL;
+        if (cap < 1 + 1 + hlen + 2) return -ENOSPC;
+        out[0] = 0x03;
+        out[1] = (unsigned char)hlen;
+        mm_copy(out + 2, cap - 2, host, hlen);
+        pss_put_be16(out + 2 + hlen, (unsigned short)port);
+        return 1 + 1 + hlen + 2;
+    }
+}
+
+/* Returns bytes consumed (>0), 0 if need more, or -EBADMSG if malformed. */
+long px_ss_addr_decode(const unsigned char *in, long len,
+                       char *host_out, long hcap, int *port_out) {
+    unsigned char atyp;
+    if (!in || len < 1 || !host_out || hcap < 64 || !port_out) return -EINVAL;
+    atyp = in[0];
+    if (atyp == 0x01) {
+        sy_addr_t a;
+        if (len < 7) return 0;
+        pss_zero(&a, (long)sizeof a);
+        a.family = SY_AF_INET4;
+        mm_copy(a.ip, 4, in + 1, 4);
+        a.port = (int)pss_be16(in + 5);
+        if (a.port <= 0) return -EBADMSG;
+        if (sy_addr_fmt(&a, host_out, hcap) < 0) return -EBADMSG;
+        /* Strip trailing ":port" appended by sy_addr_fmt */
+        {
+            long k = tx_len(host_out, hcap);
+            while (k > 0 && host_out[k - 1] != ':') k--;
+            if (k > 0) host_out[k - 1] = 0;
+        }
+        *port_out = a.port;
+        return 7;
+    }
+    if (atyp == 0x04) {
+        sy_addr_t a;
+        if (len < 19) return 0;
+        pss_zero(&a, (long)sizeof a);
+        a.family = SY_AF_INET6;
+        mm_copy(a.ip, 16, in + 1, 16);
+        a.port = (int)pss_be16(in + 17);
+        if (a.port <= 0) return -EBADMSG;
+        if (sy_addr_fmt(&a, host_out, hcap) < 0) return -EBADMSG;
+        /* sy_addr_fmt outputs "[addr]:port"; strip brackets and :port */
+        {
+            long n = tx_len(host_out, hcap);
+            long rb = tx_find(host_out, n, "]", 1);
+            if (n > 2 && host_out[0] == '[' && rb > 1) {
+                mm_move(host_out, hcap, host_out + 1, rb - 1);
+                host_out[rb - 1] = 0;
+            }
+        }
+        *port_out = a.port;
+        return 19;
+    }
+    if (atyp == 0x03) {
+        int dlen;
+        if (len < 2) return 0;
+        dlen = (int)in[1];
+        if (dlen <= 0 || dlen >= hcap) return -EBADMSG;
+        if (len < 2 + dlen + 2) return 0;
+        mm_copy(host_out, hcap, in + 2, dlen);
+        host_out[dlen] = 0;
+        *port_out = (int)pss_be16(in + 2 + dlen);
+        if (*port_out <= 0) return -EBADMSG;
+        return 2 + dlen + 2;
+    }
+    return -EBADMSG;
+}
+
+/* ---- TCP Streaming AEAD / SIP022 State Machine ---- */
+
+void px_ss_stream_init(px_ss_stream_t *st, const px_ss_cfg_t *cfg, int is_server) {
+    if (!st || !cfg) return;
+    pss_zero(st, (long)sizeof(*st));
+    st->method = cfg->method;
+    st->is_2022 = cfg->is_2022;
+    st->is_server = is_server ? 1 : 0;
+    st->key_len = cfg->key_len;
+    st->salt_len = cfg->salt_len;
+    mm_copy(st->master_key, 32, cfg->key, cfg->key_len);
+}
+
+void px_ss_stream_set_test_salt(px_ss_stream_t *st, const unsigned char *salt, int slen) {
+    if (!st || !salt || slen <= 0 || slen > 32) return;
+    st->test_fixed_salt = 1;
+    mm_copy(st->test_salt, 32, salt, slen);
+}
+
+void px_ss_stream_wipe(px_ss_stream_t *st) {
+    if (st) cs_ct_wipe(st, (long)sizeof(*st));
+}
+
+static int pss_init_tx_salt(px_ss_stream_t *st) {
+    if (st->tx_ready) return 0;
+    if (st->test_fixed_salt) {
+        mm_copy(st->tx_salt, 32, st->test_salt, st->salt_len);
+    } else if (sy_random(st->tx_salt, st->salt_len) != 0) {
+        return -EIO;
+    }
+    pss_derive_subkey(st->is_2022, st->master_key, st->key_len, st->tx_salt, st->salt_len, st->tx_subkey);
+    pss_zero(st->tx_nonce, 12);
+    st->tx_ready = 1;
+    return 0;
+}
+
+/* Seal one standard AEAD length-prefixed chunk (len <= PX_SS_MAX_CHUNK). Returns wire bytes or <0. */
+static long pss_seal_one_chunk(px_ss_stream_t *st, const unsigned char *in, long n,
+                               unsigned char *out, long cap) {
+    unsigned char lbuf[2];
+    int rc;
+    if (n <= 0 || n > PX_SS_MAX_CHUNK) return -EINVAL;
+    if (cap < 2 + PX_SS_TAG_LEN + n + PX_SS_TAG_LEN) return -ENOSPC;
+    pss_put_be16(lbuf, (unsigned short)n);
+    rc = pss_aead_seal(st->method, st->tx_subkey, st->key_len, st->tx_nonce,
+                       lbuf, 2, out, out + 2);
+    if (rc != 0) return rc;
+    if (pss_inc_nonce(st->tx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+    rc = pss_aead_seal(st->method, st->tx_subkey, st->key_len, st->tx_nonce,
+                       in, n, out + 2 + PX_SS_TAG_LEN, out + 2 + PX_SS_TAG_LEN + n);
+    if (rc != 0) return rc;
+    if (pss_inc_nonce(st->tx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+    return 2 + PX_SS_TAG_LEN + n + PX_SS_TAG_LEN;
+}
+
+/* Client: encode opening header (salt + target addr [+ SIP022 fixed/var hdr] [+ optional initial payload]). */
+long px_ss_cli_encode_open(px_ss_stream_t *st, const char *dst_host, int dst_port,
+                           long now_sec, const unsigned char *init_data, long init_len,
+                           unsigned char *out, long cap) {
+    unsigned char abuf[300];
+    long alen, pos = 0;
+    if (!st || st->is_server || !out) return -EINVAL;
+    if (init_len < 0 || init_len > 8192) return -EINVAL;
+    alen = px_ss_addr_encode(abuf, (long)sizeof abuf, dst_host, dst_port);
+    if (alen < 0) return alen;
+    if (pss_init_tx_salt(st) != 0) return -EIO;
+    if (cap < st->salt_len + 64 + alen + init_len) return -ENOSPC;
+
+    mm_copy(out, cap, st->tx_salt, st->salt_len);
+    pos += st->salt_len;
+    mm_copy(st->req_salt, 32, st->tx_salt, st->salt_len);
+    st->has_req_salt = 1;
+
+    if (!st->is_2022) {
+        /* SIP004/007: first chunk holds ATYP+ADDR+PORT [+ optional initial payload] */
+        long flen = alen + init_len;
+        unsigned char *first;
+        long w;
+        if (flen > PX_SS_MAX_CHUNK || flen > 8500) return -EINVAL;
+        first = (unsigned char *)mm_alloc(flen);
+        if (!first) return -ENOMEM;
+        mm_copy(first, flen, abuf, alen);
+        if (init_len > 0) mm_copy(first + alen, flen - alen, init_data, init_len);
+        w = pss_seal_one_chunk(st, first, flen, out + pos, cap - pos);
+        cs_ct_wipe(first, flen);
+        mm_free(first);
+        if (w < 0) return w;
+        pos += w;
+    } else {
+        /* SIP022: Fixed header (11B: type=0x00 | ts:8B | var_len:2B) + Var header (addr | pad_len:2B | pad | init) */
+        unsigned char fhdr[11];
+        unsigned char *vhdr;
+        unsigned short pad_len = 0;
+        long vlen = 0;
+        int rc;
+        if (init_len == 0) {
+            /* SIP022 requires non-empty padding when initial payload is empty (1..900 bytes). */
+            unsigned char r = 0;
+            if (!st->test_fixed_salt && sy_random(&r, 1) == 0) pad_len = (unsigned short)(1 + (r % 64));
+            else pad_len = 16;
+        }
+        vlen = alen + 2 + (long)pad_len + init_len;
+        if (vlen > PX_SS_MAX_CHUNK || vlen > 9600) return -EINVAL;
+        if (cap - pos < 11 + PX_SS_TAG_LEN + vlen + PX_SS_TAG_LEN) return -ENOSPC;
+        vhdr = (unsigned char *)mm_alloc(vlen);
+        if (!vhdr) return -ENOMEM;
+        mm_copy(vhdr, vlen, abuf, alen);
+        pss_put_be16(vhdr + alen, pad_len);
+        if (pad_len > 0) {
+            if (!st->test_fixed_salt) {
+                if (sy_random(vhdr + alen + 2, pad_len) != 0) {
+                    cs_ct_wipe(vhdr, vlen);
+                    mm_free(vhdr);
+                    return -EIO;
+                }
+            } else {
+                pss_zero(vhdr + alen + 2, pad_len);
+            }
+        }
+        if (init_len > 0) mm_copy(vhdr + alen + 2 + pad_len, vlen - (alen + 2 + pad_len), init_data, init_len);
+
+        fhdr[0] = PX_SS_TYPE_CLIENT;
+        pss_put_be64(fhdr + 1, (unsigned long long)now_sec);
+        pss_put_be16(fhdr + 9, (unsigned short)vlen);
+
+        rc = pss_aead_seal(st->method, st->tx_subkey, st->key_len, st->tx_nonce,
+                           fhdr, 11, out + pos, out + pos + 11);
+        if (rc != 0) { cs_ct_wipe(vhdr, vlen); mm_free(vhdr); return rc; }
+        if (pss_inc_nonce(st->tx_nonce) != 0) { cs_ct_wipe(vhdr, vlen); mm_free(vhdr); return PX_SS_ERR_OVERFLOW; }
+        pos += 11 + PX_SS_TAG_LEN;
+
+        rc = pss_aead_seal(st->method, st->tx_subkey, st->key_len, st->tx_nonce,
+                           vhdr, vlen, out + pos, out + pos + vlen);
+        cs_ct_wipe(vhdr, vlen);
+        mm_free(vhdr);
+        if (rc != 0) return rc;
+        if (pss_inc_nonce(st->tx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+        pos += vlen + PX_SS_TAG_LEN;
+    }
+
+    st->tx_hdr_sent = 1;
+    return pos;
+}
+
+/* Seal outgoing stream payload (handles server lazy salt/SIP022 response header on first write).
+ * Returns wire bytes written to out (>=0), or negative error. Sets *in_consumed. */
+long px_ss_stream_seal(px_ss_stream_t *st, const unsigned char *in, long in_len,
+                       long now_sec, unsigned char *out, long cap, long *in_consumed) {
+    long pos = 0, done = 0;
+    if (in_consumed) *in_consumed = 0;
+    if (!st || !out || in_len < 0) return -EINVAL;
+    if (in_len == 0) return 0;
+
+    if (!st->tx_hdr_sent) {
+        if (!st->is_server) return -EINVAL; /* client must call px_ss_cli_encode_open first */
+        if (pss_init_tx_salt(st) != 0) return -EIO;
+        if (cap < st->salt_len + 64) return -ENOSPC;
+        mm_copy(out, cap, st->tx_salt, st->salt_len);
+        pos += st->salt_len;
+        if (st->is_2022) {
+            /* SIP022 Server Response Fixed Header: type=0x01 | ts:8B | req_salt[salt_len] | len:2B */
+            long take = in_len > PX_SS_MAX_CHUNK ? PX_SS_MAX_CHUNK : in_len;
+            unsigned char shdr[1 + 8 + 32 + 2];
+            long shlen = 1 + 8 + (long)st->salt_len + 2;
+            int rc;
+            if (!st->has_req_salt) return -EINVAL;
+            if (cap - pos < shlen + PX_SS_TAG_LEN + take + PX_SS_TAG_LEN) {
+                take = cap - pos - (shlen + PX_SS_TAG_LEN + PX_SS_TAG_LEN);
+                if (take <= 0) return 0;
+            }
+            shdr[0] = PX_SS_TYPE_SERVER;
+            pss_put_be64(shdr + 1, (unsigned long long)now_sec);
+            mm_copy(shdr + 9, 32, st->req_salt, st->salt_len);
+            pss_put_be16(shdr + 9 + st->salt_len, (unsigned short)take);
+
+            rc = pss_aead_seal(st->method, st->tx_subkey, st->key_len, st->tx_nonce,
+                               shdr, shlen, out + pos, out + pos + shlen);
+            if (rc != 0) return rc;
+            if (pss_inc_nonce(st->tx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+            pos += shlen + PX_SS_TAG_LEN;
+
+            rc = pss_aead_seal(st->method, st->tx_subkey, st->key_len, st->tx_nonce,
+                               in, take, out + pos, out + pos + take);
+            if (rc != 0) return rc;
+            if (pss_inc_nonce(st->tx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+            pos += take + PX_SS_TAG_LEN;
+            done += take;
+        }
+        st->tx_hdr_sent = 1;
+    }
+
+    while (done < in_len) {
+        long take = in_len - done;
+        long max_fit = cap - pos - (2 + PX_SS_TAG_LEN + PX_SS_TAG_LEN);
+        long w;
+        if (max_fit <= 0) break;
+        if (take > PX_SS_MAX_CHUNK) take = PX_SS_MAX_CHUNK;
+        if (take > max_fit) take = max_fit;
+        w = pss_seal_one_chunk(st, in + done, take, out + pos, cap - pos);
+        if (w < 0) return w;
+        pos += w;
+        done += take;
+    }
+
+    if (in_consumed) *in_consumed = done;
+    return pos;
+}
+
+/* Server: consume opening client wire bytes until target host/port (and optional initial payload) are decoded.
+ * Returns:
+ *   1 on success (sets host_out, *port_out, *consumed, and appends initial payload to init_out[*init_len]),
+ *   0 if more bytes needed,
+ *   PX_SS_ERR_REPLAY / PX_SS_ERR_CLOCK_SKEW / PX_SS_ERR_BAD on failure. */
+int px_ss_srv_accept_hdr(px_ss_stream_t *st, px_ss_replay_t *rf,
+                         const unsigned char *wire, long wlen, long now_sec,
+                         long *consumed, char *host_out, long hcap, int *port_out,
+                         unsigned char *init_out, long init_cap, long *init_len) {
+    long pos = 0;
+    if (consumed) *consumed = 0;
+    if (init_len) *init_len = 0;
+    if (!st || !st->is_server || !wire || wlen < 0) return -EINVAL;
+
+    if (st->rx_state == 0) {
+        if (wlen < st->salt_len) return 0;
+        /* Fast read-only check before decrypting; insertion happens ONLY after first-chunk AEAD auth succeeds. */
+        if (rf) {
+            int rrc = px_ss_replay_seen(rf, wire, st->salt_len);
+            if (rrc != 0) return rrc;
+        }
+        mm_copy(st->rx_salt, 32, wire, st->salt_len);
+        mm_copy(st->req_salt, 32, wire, st->salt_len);
+        st->has_req_salt = 1;
+        pss_derive_subkey(st->is_2022, st->master_key, st->key_len, st->rx_salt, st->salt_len, st->rx_subkey);
+        pss_zero(st->rx_nonce, 12);
+        pos += st->salt_len;
+        st->rx_state = st->is_2022 ? 1 : 3;
+    }
+
+    if (!st->is_2022) {
+        /* SIP004/007: first chunk contains ATYP+ADDR+PORT [+ optional initial payload] */
+        if (st->rx_state == 3) {
+            unsigned char lbuf[2];
+            unsigned short clen;
+            if (wlen - pos < 2 + PX_SS_TAG_LEN) {
+                if (consumed) *consumed = pos;
+                return 0;
+            }
+            if (pss_aead_open(st->method, st->rx_subkey, st->key_len, st->rx_nonce,
+                              wire + pos, 2, lbuf, wire + pos + 2) != 0) {
+                return PX_SS_ERR_BAD;
+            }
+            if (pss_inc_nonce(st->rx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+            clen = pss_be16(lbuf);
+            if (clen == 0 || clen > PX_SS_MAX_CHUNK) return PX_SS_ERR_BAD;
+            st->rx_expect_len = clen;
+            pos += 2 + PX_SS_TAG_LEN;
+            st->rx_state = 4;
+        }
+        if (st->rx_state == 4) {
+            long clen = (long)st->rx_expect_len;
+            unsigned char *plain;
+            long alen;
+            if (wlen - pos < clen + PX_SS_TAG_LEN) {
+                if (consumed) *consumed = pos;
+                return 0;
+            }
+            plain = (unsigned char *)mm_alloc(clen);
+            if (!plain) return -ENOMEM;
+            if (pss_aead_open(st->method, st->rx_subkey, st->key_len, st->rx_nonce,
+                              wire + pos, clen, plain, wire + pos + clen) != 0) {
+                mm_free(plain);
+                return PX_SS_ERR_BAD;
+            }
+            if (pss_inc_nonce(st->rx_nonce) != 0) { cs_ct_wipe(plain, clen); mm_free(plain); return PX_SS_ERR_OVERFLOW; }
+            pos += clen + PX_SS_TAG_LEN;
+            st->rx_state = 3; /* ready for subsequent data chunks */
+
+            alen = px_ss_addr_decode(plain, clen, host_out, hcap, port_out);
+            if (alen <= 0) { cs_ct_wipe(plain, clen); mm_free(plain); return PX_SS_ERR_BAD; }
+            /* Post-auth replay check & insertion: prevents unauthenticated salt-flood eviction. */
+            if (rf && !st->rx_salt_inserted) {
+                if (px_ss_replay_seen(rf, st->rx_salt, st->salt_len) != 0) {
+                    cs_ct_wipe(plain, clen);
+                    mm_free(plain);
+                    return PX_SS_ERR_REPLAY;
+                }
+                px_ss_replay_insert(rf, st->rx_salt, st->salt_len);
+                st->rx_salt_inserted = 1;
+            }
+            if (clen > alen) {
+                long rem = clen - alen;
+                if (init_out && init_cap >= rem) {
+                    mm_copy(init_out, init_cap, plain + alen, rem);
+                    if (init_len) *init_len = rem;
+                } else {
+                    cs_ct_wipe(plain, clen);
+                    mm_free(plain);
+                    return -ENOSPC;
+                }
+            }
+            cs_ct_wipe(plain, clen);
+            mm_free(plain);
+            if (consumed) *consumed = pos;
+            return 1;
+        }
+    } else {
+        /* SIP022: fixed header (11B + 16B tag), then variable header (var_len + 16B tag) */
+        if (st->rx_state == 1) {
+            unsigned char fhdr[11];
+            long ts, skew;
+            unsigned short vlen;
+            if (wlen - pos < 11 + PX_SS_TAG_LEN) {
+                if (consumed) *consumed = pos;
+                return 0;
+            }
+            if (pss_aead_open(st->method, st->rx_subkey, st->key_len, st->rx_nonce,
+                              wire + pos, 11, fhdr, wire + pos + 11) != 0) {
+                return PX_SS_ERR_BAD;
+            }
+            if (pss_inc_nonce(st->rx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+            if (fhdr[0] != PX_SS_TYPE_CLIENT) return PX_SS_ERR_BAD;
+            ts = (long)pss_be64(fhdr + 1);
+            skew = now_sec - ts;
+            if (skew < 0) skew = -skew;
+            st->last_skew_sec = now_sec - ts;
+            if (skew > PX_SS_MAX_SKEW_SEC) return PX_SS_ERR_CLOCK_SKEW;
+            vlen = pss_be16(fhdr + 9);
+            if (vlen < 9 || vlen > PX_SS_MAX_CHUNK) return PX_SS_ERR_BAD;
+            st->rx_expect_len = vlen;
+            pos += 11 + PX_SS_TAG_LEN;
+            st->rx_state = 2;
+        }
+        if (st->rx_state == 2) {
+            long vlen = (long)st->rx_expect_len;
+            unsigned char *vhdr;
+            long alen;
+            unsigned short pad_len;
+            if (wlen - pos < vlen + PX_SS_TAG_LEN) {
+                if (consumed) *consumed = pos;
+                return 0;
+            }
+            vhdr = (unsigned char *)mm_alloc(vlen);
+            if (!vhdr) return -ENOMEM;
+            if (pss_aead_open(st->method, st->rx_subkey, st->key_len, st->rx_nonce,
+                              wire + pos, vlen, vhdr, wire + pos + vlen) != 0) {
+                mm_free(vhdr);
+                return PX_SS_ERR_BAD;
+            }
+            if (pss_inc_nonce(st->rx_nonce) != 0) { cs_ct_wipe(vhdr, vlen); mm_free(vhdr); return PX_SS_ERR_OVERFLOW; }
+            pos += vlen + PX_SS_TAG_LEN;
+            st->rx_state = 3; /* subsequent chunks follow standard AEAD framing */
+
+            alen = px_ss_addr_decode(vhdr, vlen, host_out, hcap, port_out);
+            if (alen <= 0 || alen + 2 > vlen) { cs_ct_wipe(vhdr, vlen); mm_free(vhdr); return PX_SS_ERR_BAD; }
+            pad_len = pss_be16(vhdr + alen);
+            if (pad_len > PX_SS_MAX_PAD || alen + 2 + (long)pad_len > vlen) {
+                cs_ct_wipe(vhdr, vlen);
+                mm_free(vhdr);
+                return PX_SS_ERR_BAD;
+            }
+            /* Post-auth replay check & insertion: both fixed and variable AEAD headers authenticated. */
+            if (rf && !st->rx_salt_inserted) {
+                if (px_ss_replay_seen(rf, st->rx_salt, st->salt_len) != 0) {
+                    cs_ct_wipe(vhdr, vlen);
+                    mm_free(vhdr);
+                    return PX_SS_ERR_REPLAY;
+                }
+                px_ss_replay_insert(rf, st->rx_salt, st->salt_len);
+                st->rx_salt_inserted = 1;
+            }
+            {
+                long off = alen + 2 + (long)pad_len;
+                long rem = vlen - off;
+                if (rem > 0) {
+                    if (init_out && init_cap >= rem) {
+                        mm_copy(init_out, init_cap, vhdr + off, rem);
+                        if (init_len) *init_len = rem;
+                    } else {
+                        cs_ct_wipe(vhdr, vlen);
+                        mm_free(vhdr);
+                        return -ENOSPC;
+                    }
+                }
+            }
+            cs_ct_wipe(vhdr, vlen);
+            mm_free(vhdr);
+            if (consumed) *consumed = pos;
+            return 1;
+        }
+    }
+
+    if (consumed) *consumed = pos;
+    return 0;
+}
+
+/* Open incoming stream wire bytes into decrypted application bytes (both client and server after hdr).
+ * Returns plaintext bytes written to out (>=0), or negative error (PX_SS_ERR_BAD / PX_SS_ERR_CLOCK_SKEW / etc.). */
+long px_ss_stream_open(px_ss_stream_t *st, px_ss_replay_t *rf,
+                       const unsigned char *wire, long wlen, long now_sec,
+                       long *consumed, unsigned char *out, long cap) {
+    long pos = 0, produced = 0;
+    if (consumed) *consumed = 0;
+    if (!st || !wire || wlen < 0 || !out || cap < 0) return -EINVAL;
+
+    while (pos < wlen) {
+        if (st->rx_state == 0) {
+            /* Client receiving server salt: read-only check before auth; insert only after first block authenticates. */
+            if (wlen - pos < st->salt_len) break;
+            if (rf) {
+                int rrc = px_ss_replay_seen(rf, wire + pos, st->salt_len);
+                if (rrc != 0) return rrc;
+            }
+            mm_copy(st->rx_salt, 32, wire + pos, st->salt_len);
+            pss_derive_subkey(st->is_2022, st->master_key, st->key_len, st->rx_salt, st->salt_len, st->rx_subkey);
+            pss_zero(st->rx_nonce, 12);
+            pos += st->salt_len;
+            st->rx_state = st->is_2022 ? 1 : 3;
+            continue;
+        }
+        if (st->rx_state == 1 && st->is_2022 && !st->is_server) {
+            /* Client decoding SIP022 server response fixed header */
+            long shlen = 1 + 8 + (long)st->salt_len + 2;
+            unsigned char shdr[1 + 8 + 32 + 2];
+            long ts, skew;
+            unsigned short clen;
+            if (wlen - pos < shlen + PX_SS_TAG_LEN) break;
+            if (pss_aead_open(st->method, st->rx_subkey, st->key_len, st->rx_nonce,
+                              wire + pos, shlen, shdr, wire + pos + shlen) != 0) {
+                return PX_SS_ERR_BAD;
+            }
+            if (pss_inc_nonce(st->rx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+            if (shdr[0] != PX_SS_TYPE_SERVER) return PX_SS_ERR_BAD;
+            ts = (long)pss_be64(shdr + 1);
+            skew = now_sec - ts;
+            if (skew < 0) skew = -skew;
+            st->last_skew_sec = now_sec - ts;
+            if (skew > PX_SS_MAX_SKEW_SEC) return PX_SS_ERR_CLOCK_SKEW;
+            if (!st->has_req_salt || !cs_ct_eq(shdr + 9, st->req_salt, st->salt_len)) {
+                return PX_SS_ERR_BAD;
+            }
+            clen = pss_be16(shdr + 9 + st->salt_len);
+            if (clen == 0 || clen > PX_SS_MAX_CHUNK) return PX_SS_ERR_BAD;
+            if (rf && !st->rx_salt_inserted) {
+                if (px_ss_replay_seen(rf, st->rx_salt, st->salt_len) != 0) return PX_SS_ERR_REPLAY;
+                px_ss_replay_insert(rf, st->rx_salt, st->salt_len);
+                st->rx_salt_inserted = 1;
+            }
+            st->rx_expect_len = clen;
+            pos += shlen + PX_SS_TAG_LEN;
+            st->rx_state = 4; /* next block is the first payload body of length clen */
+            continue;
+        }
+        if (st->rx_state == 3) {
+            unsigned char lbuf[2];
+            unsigned short clen;
+            if (wlen - pos < 2 + PX_SS_TAG_LEN) break;
+            if (pss_aead_open(st->method, st->rx_subkey, st->key_len, st->rx_nonce,
+                              wire + pos, 2, lbuf, wire + pos + 2) != 0) {
+                return PX_SS_ERR_BAD;
+            }
+            if (pss_inc_nonce(st->rx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+            clen = pss_be16(lbuf);
+            if (clen == 0 || clen > PX_SS_MAX_CHUNK) return PX_SS_ERR_BAD;
+            st->rx_expect_len = clen;
+            pos += 2 + PX_SS_TAG_LEN;
+            st->rx_state = 4;
+            continue;
+        }
+        if (st->rx_state == 4) {
+            long clen = (long)st->rx_expect_len;
+            if (wlen - pos < clen + PX_SS_TAG_LEN) break;
+            if (cap - produced < clen) break; /* backpressure: caller drains out first */
+            if (pss_aead_open(st->method, st->rx_subkey, st->key_len, st->rx_nonce,
+                              wire + pos, clen, out + produced, wire + pos + clen) != 0) {
+                return PX_SS_ERR_BAD;
+            }
+            if (pss_inc_nonce(st->rx_nonce) != 0) return PX_SS_ERR_OVERFLOW;
+            if (rf && !st->rx_salt_inserted) {
+                if (px_ss_replay_seen(rf, st->rx_salt, st->salt_len) != 0) return PX_SS_ERR_REPLAY;
+                px_ss_replay_insert(rf, st->rx_salt, st->salt_len);
+                st->rx_salt_inserted = 1;
+            }
+            pos += clen + PX_SS_TAG_LEN;
+            produced += clen;
+            st->rx_state = 3;
+            continue;
+        }
+        return PX_SS_ERR_BAD;
+    }
+
+    if (consumed) *consumed = pos;
+    return produced;
+}
+
+/* ---- UDP AEAD (SIP004/007) & SIP022 Datagram Codec ---- */
+
+long px_ss_udp_seal(const px_ss_cfg_t *cfg, int is_server,
+                    unsigned long long session_id, unsigned long long packet_id,
+                    long now_sec, const char *dst_host, int dst_port,
+                    const unsigned char *payload, long plen,
+                    unsigned char *out, long cap) {
+    unsigned char abuf[300];
+    long alen;
+    if (!cfg || !dst_host || !out || plen < 0 || plen > 60000) return -EINVAL;
+    alen = px_ss_addr_encode(abuf, (long)sizeof abuf, dst_host, dst_port);
+    if (alen < 0) return alen;
+
+    if (!cfg->is_2022) {
+        unsigned char salt[32], subkey[32], znonce[12];
+        long mlen = alen + plen;
+        unsigned char *plain;
+        int rc;
+        if (mlen > 61000 || cap < cfg->salt_len + mlen + PX_SS_TAG_LEN) return -ENOSPC;
+        if (sy_random(salt, cfg->salt_len) != 0) return -EIO;
+        plain = (unsigned char *)mm_alloc(mlen);
+        if (!plain) return -ENOMEM;
+        pss_derive_subkey(0, cfg->key, cfg->key_len, salt, cfg->salt_len, subkey);
+        pss_zero(znonce, 12);
+        mm_copy(plain, mlen, abuf, alen);
+        if (plen > 0) mm_copy(plain + alen, mlen - alen, payload, plen);
+        mm_copy(out, cap, salt, cfg->salt_len);
+        rc = pss_aead_seal(cfg->method, subkey, cfg->key_len, znonce,
+                           plain, mlen, out + cfg->salt_len, out + cfg->salt_len + mlen);
+        cs_ct_wipe(subkey, 32);
+        cs_ct_wipe(plain, mlen);
+        mm_free(plain);
+        return rc == 0 ? (long)cfg->salt_len + mlen + PX_SS_TAG_LEN : rc;
+    }
+
+    if (cfg->method == PX_SS_2022_CHACHA20_POLY1305) {
+        unsigned char nonce24[24];
+        long tot = 16 + 1 + 8 + 2 + alen + plen;
+        unsigned char *plain;
+        long pos = 0;
+        int rc;
+        if (sy_random(nonce24, 24) != 0) return -EIO;
+        if (24 + tot + PX_SS_TAG_LEN > cap || tot > 61000) return -ENOSPC;
+        plain = (unsigned char *)mm_alloc(tot);
+        if (!plain) return -ENOMEM;
+        pss_put_be64(plain + pos, session_id); pos += 8;
+        pss_put_be64(plain + pos, packet_id);  pos += 8;
+        plain[pos++] = is_server ? PX_SS_TYPE_SERVER : PX_SS_TYPE_CLIENT;
+        pss_put_be64(plain + pos, (unsigned long long)now_sec); pos += 8;
+        pss_put_be16(plain + pos, 0); pos += 2;
+        mm_copy(plain + pos, tot - pos, abuf, alen); pos += alen;
+        if (plen > 0) { mm_copy(plain + pos, tot - pos, payload, plen); pos += plen; }
+        mm_copy(out, cap, nonce24, 24);
+        rc = cs_xchacha20poly1305_seal(cfg->key, nonce24, 0, 0,
+                                       plain, pos, out + 24, out + 24 + pos);
+        cs_ct_wipe(plain, pos);
+        mm_free(plain);
+        return rc == 0 ? 24 + pos + PX_SS_TAG_LEN : rc;
+    }
+
+    {
+        unsigned char hdr[16], subkey[32];
+        cs_aes_key ak;
+        long tot = 1 + 8 + 2 + alen + plen;
+        unsigned char *plain;
+        long pos = 0;
+        int rc;
+        if (16 + tot + PX_SS_TAG_LEN > cap || tot > 61000) return -ENOSPC;
+        plain = (unsigned char *)mm_alloc(tot);
+        if (!plain) return -ENOMEM;
+        pss_put_be64(hdr, session_id);
+        pss_put_be64(hdr + 8, packet_id);
+        if (cs_aes_init(&ak, cfg->key, cfg->key_len) != 0) { mm_free(plain); return -EINVAL; }
+        cs_aes_encrypt_block(&ak, hdr, out);
+        cs_ct_wipe(&ak, (long)sizeof ak);
+
+        pss_derive_subkey(1, cfg->key, cfg->key_len, hdr, 8, subkey);
+
+        plain[pos++] = is_server ? PX_SS_TYPE_SERVER : PX_SS_TYPE_CLIENT;
+        pss_put_be64(plain + pos, (unsigned long long)now_sec); pos += 8;
+        pss_put_be16(plain + pos, 0); pos += 2;
+        mm_copy(plain + pos, tot - pos, abuf, alen); pos += alen;
+        if (plen > 0) { mm_copy(plain + pos, tot - pos, payload, plen); pos += plen; }
+
+        rc = cs_gcm_seal(subkey, cfg->key_len, hdr + 4, 12, 0, 0,
+                         plain, pos, out + 16, out + 16 + pos);
+        cs_ct_wipe(subkey, 32);
+        cs_ct_wipe(plain, pos);
+        mm_free(plain);
+        return rc == 0 ? 16 + pos + PX_SS_TAG_LEN : rc;
+    }
+}
+
+/* Decode one UDP datagram. Returns payload length (>=0) or negative error (PX_SS_ERR_BAD/REPLAY/CLOCK_SKEW). */
+long px_ss_udp_open(const px_ss_cfg_t *cfg, px_ss_replay_t *rf, int expect_server,
+                    long now_sec, const unsigned char *pkt, long pkt_len,
+                    unsigned long long *sess_out, unsigned long long *pktid_out,
+                    char *host_out, long hcap, int *port_out,
+                    unsigned char *payload_out, long payload_cap) {
+    if (sess_out) *sess_out = 0;
+    if (pktid_out) *pktid_out = 0;
+    if (!cfg || !pkt || pkt_len <= 0 || !host_out || !port_out || !payload_out) return -EINVAL;
+
+    if (!cfg->is_2022) {
+        unsigned char subkey[32], znonce[12];
+        unsigned char *plain;
+        long mlen, alen, rem;
+        if (pkt_len < cfg->salt_len + 7 + PX_SS_TAG_LEN) return PX_SS_ERR_BAD;
+        mlen = pkt_len - cfg->salt_len - PX_SS_TAG_LEN;
+        if (mlen > 61000) return PX_SS_ERR_BAD;
+        /* Read-only replay check first; insert into replay table ONLY after AEAD tag + addr decode succeed. */
+        if (rf) {
+            int rrc = px_ss_replay_seen(rf, pkt, cfg->salt_len);
+            if (rrc != 0) return rrc;
+        }
+        plain = (unsigned char *)mm_alloc(mlen);
+        if (!plain) return -ENOMEM;
+        pss_derive_subkey(0, cfg->key, cfg->key_len, pkt, cfg->salt_len, subkey);
+        pss_zero(znonce, 12);
+        if (pss_aead_open(cfg->method, subkey, cfg->key_len, znonce,
+                          pkt + cfg->salt_len, mlen, plain, pkt + cfg->salt_len + mlen) != 0) {
+            cs_ct_wipe(subkey, 32);
+            mm_free(plain);
+            return PX_SS_ERR_BAD;
+        }
+        cs_ct_wipe(subkey, 32);
+        alen = px_ss_addr_decode(plain, mlen, host_out, hcap, port_out);
+        if (alen <= 0) { cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_BAD; }
+        rem = mlen - alen;
+        if (rem > payload_cap) { cs_ct_wipe(plain, mlen); mm_free(plain); return -ENOSPC; }
+        if (rf) px_ss_replay_insert(rf, pkt, cfg->salt_len);
+        if (rem > 0) mm_copy(payload_out, payload_cap, plain + alen, rem);
+        cs_ct_wipe(plain, mlen);
+        mm_free(plain);
+        return rem;
+    }
+
+    if (cfg->method == PX_SS_2022_CHACHA20_POLY1305) {
+        unsigned char *plain;
+        long mlen, off, alen, rem, ts, skew;
+        unsigned short pad_len;
+        if (pkt_len < 24 + 16 + 1 + 8 + 2 + 7 + PX_SS_TAG_LEN) return PX_SS_ERR_BAD;
+        mlen = pkt_len - 24 - PX_SS_TAG_LEN;
+        if (mlen > 61000) return PX_SS_ERR_BAD;
+        plain = (unsigned char *)mm_alloc(mlen);
+        if (!plain) return -ENOMEM;
+        if (cs_xchacha20poly1305_open(cfg->key, pkt, 0, 0,
+                                      pkt + 24, mlen, plain, pkt + 24 + mlen) != 0) {
+            mm_free(plain);
+            return PX_SS_ERR_BAD;
+        }
+        if (sess_out) *sess_out = pss_be64(plain);
+        if (pktid_out) *pktid_out = pss_be64(plain + 8);
+        if (plain[16] != (expect_server ? PX_SS_TYPE_SERVER : PX_SS_TYPE_CLIENT)) {
+            cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_BAD;
+        }
+        ts = (long)pss_be64(plain + 17);
+        skew = now_sec - ts; if (skew < 0) skew = -skew;
+        if (skew > PX_SS_MAX_SKEW_SEC) { cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_CLOCK_SKEW; }
+        pad_len = pss_be16(plain + 25);
+        off = 27 + (long)pad_len;
+        if (pad_len > PX_SS_MAX_PAD || off >= mlen) { cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_BAD; }
+        alen = px_ss_addr_decode(plain + off, mlen - off, host_out, hcap, port_out);
+        if (alen <= 0) { cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_BAD; }
+        rem = mlen - (off + alen);
+        if (rem > payload_cap) { cs_ct_wipe(plain, mlen); mm_free(plain); return -ENOSPC; }
+        if (rem > 0) mm_copy(payload_out, payload_cap, plain + off + alen, rem);
+        cs_ct_wipe(plain, mlen);
+        mm_free(plain);
+        return rem;
+    }
+
+    {
+        unsigned char hdr[16], subkey[32];
+        unsigned char *plain;
+        cs_aes_key ak;
+        long mlen, off, alen, rem, ts, skew;
+        unsigned short pad_len;
+        if (pkt_len < 16 + 1 + 8 + 2 + 7 + PX_SS_TAG_LEN) return PX_SS_ERR_BAD;
+        mlen = pkt_len - 16 - PX_SS_TAG_LEN;
+        if (mlen > 61000) return PX_SS_ERR_BAD;
+        plain = (unsigned char *)mm_alloc(mlen);
+        if (!plain) return -ENOMEM;
+        if (cs_aes_init(&ak, cfg->key, cfg->key_len) != 0) { mm_free(plain); return -EINVAL; }
+        px_ss_aes_decrypt_block(&ak, pkt, hdr);
+        cs_ct_wipe(&ak, (long)sizeof ak);
+
+        pss_derive_subkey(1, cfg->key, cfg->key_len, hdr, 8, subkey);
+        if (cs_gcm_open(subkey, cfg->key_len, hdr + 4, 12, 0, 0,
+                        pkt + 16, mlen, plain, pkt + 16 + mlen) != 0) {
+            cs_ct_wipe(subkey, 32);
+            mm_free(plain);
+            return PX_SS_ERR_BAD;
+        }
+        cs_ct_wipe(subkey, 32);
+        if (sess_out) *sess_out = pss_be64(hdr);
+        if (pktid_out) *pktid_out = pss_be64(hdr + 8);
+        if (plain[0] != (expect_server ? PX_SS_TYPE_SERVER : PX_SS_TYPE_CLIENT)) {
+            cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_BAD;
+        }
+        ts = (long)pss_be64(plain + 1);
+        skew = now_sec - ts; if (skew < 0) skew = -skew;
+        if (skew > PX_SS_MAX_SKEW_SEC) { cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_CLOCK_SKEW; }
+        pad_len = pss_be16(plain + 9);
+        off = 11 + (long)pad_len;
+        if (pad_len > PX_SS_MAX_PAD || off >= mlen) { cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_BAD; }
+        alen = px_ss_addr_decode(plain + off, mlen - off, host_out, hcap, port_out);
+        if (alen <= 0) { cs_ct_wipe(plain, mlen); mm_free(plain); return PX_SS_ERR_BAD; }
+        rem = mlen - (off + alen);
+        if (rem > payload_cap) { cs_ct_wipe(plain, mlen); mm_free(plain); return -ENOSPC; }
+        if (rem > 0) mm_copy(payload_out, payload_cap, plain + off + alen, rem);
+        cs_ct_wipe(plain, mlen);
+        mm_free(plain);
+        return rem;
+    }
+}

@@ -32,6 +32,7 @@
 #pragma cx use proxy.tlsserver
 #pragma cx use proxy.mux
 #pragma cx use proxy.h2
+#pragma cx use proxy.ss
 
 enum {
     PX_CHAIN_MAX_HOPS    = 8,
@@ -41,6 +42,7 @@ enum {
     PX_LAYER_MUX         = 4,
     PX_LAYER_H2          = 5,
     PX_LAYER_GRPC        = 6,
+    PX_LAYER_SS          = 7,
     PX_STREAM_MAX_LAYERS = 16,
     PX_STREAM_BUF_CAP    = 40960,
     PX_STREAM_CHUNK_MAX  = 16000
@@ -58,6 +60,7 @@ typedef struct {
     px_ws_t *ws;
     px_mux_t *mux;
     px_h2_t *h2;
+    px_ss_stream_t *ss;
     unsigned stream_sid;
     unsigned char *grpc_buf;
     long grpc_len;
@@ -78,6 +81,7 @@ typedef struct {
     long wire_tx_len;
     int peer_eof;
     int close_sent;
+    long clock_offset_sec;
 } px_up_stream_t;
 
 void px_chain_init(px_chain_t *c) {
@@ -89,14 +93,22 @@ int px_chain_add(px_chain_t *c, const px_url_t *hop) {
     if (!c || !hop) return -EINVAL;
     if (c->nhops >= PX_CHAIN_MAX_HOPS) return -ENOSPC;
     if (hop->handler != PX_H_SOCKS5 && hop->handler != PX_H_HTTP &&
-        hop->handler != PX_H_SOCKS4 && hop->handler != PX_H_SNI) return -EAFNOSUPPORT;
-    if (hop->listener != PX_L_TCP && hop->listener != PX_L_TLS &&
+        hop->handler != PX_H_SOCKS4 && hop->handler != PX_H_SNI &&
+        hop->handler != PX_H_SS && hop->handler != PX_H_SSU) return -EAFNOSUPPORT;
+    if (hop->handler == PX_H_SSU) {
+        if (hop->listener != PX_L_UDP) return -EAFNOSUPPORT;
+    } else if (hop->listener != PX_L_TCP && hop->listener != PX_L_TLS &&
         hop->listener != PX_L_WS && hop->listener != PX_L_WSS &&
         hop->listener != PX_L_MTCP && hop->listener != PX_L_MTLS &&
         hop->listener != PX_L_MWS && hop->listener != PX_L_MWSS &&
         hop->listener != PX_L_H2 && hop->listener != PX_L_H2C &&
         hop->listener != PX_L_GRPC && hop->listener != PX_L_GRPCC) {
         return -EAFNOSUPPORT;
+    }
+    if (hop->handler == PX_H_SS || hop->handler == PX_H_SSU) {
+        px_ss_cfg_t tmp_ss;
+        if (!hop->has_auth || px_ss_cfg_init(&tmp_ss, hop->user, hop->pass) != 0) return -EINVAL;
+        px_ss_cfg_wipe(&tmp_ss);
     }
     c->hops[c->nhops++] = *hop;
     return 0;
@@ -106,7 +118,7 @@ int px_chain_needs_stream(const px_chain_t *c) {
     int i;
     if (!c) return 0;
     for (i = 0; i < c->nhops; i++) {
-        if (c->hops[i].listener != PX_L_TCP) return 1;
+        if (c->hops[i].listener != PX_L_TCP || c->hops[i].handler == PX_H_SS) return 1;
     }
     return 0;
 }
@@ -142,6 +154,7 @@ void px_stream_free(px_up_stream_t *st, int close_fd) {
         if (st->layers[i].ws) mm_free(st->layers[i].ws);
         if (st->layers[i].mux) { px_mux_free(st->layers[i].mux); mm_free(st->layers[i].mux); }
         if (st->layers[i].h2) { px_h2_free(st->layers[i].h2); mm_free(st->layers[i].h2); }
+        if (st->layers[i].ss) { px_ss_stream_wipe(st->layers[i].ss); mm_free(st->layers[i].ss); }
         if (st->layers[i].grpc_buf) mm_free(st->layers[i].grpc_buf);
         if (st->layers[i].rx) mm_free(st->layers[i].rx);
     }
@@ -245,6 +258,20 @@ static int px_stream_push_h2(px_up_stream_t *st, px_h2_t *h2, unsigned sid, int 
     return 0;
 }
 
+int px_stream_push_ss(px_up_stream_t *st, px_ss_stream_t *ss) {
+    px_layer_t *ly;
+    if (st->nlayers >= PX_STREAM_MAX_LAYERS) return -ENOSPC;
+    if (px_stream_ensure_wire(st) != 0) return -ENOMEM;
+    ly = &st->layers[st->nlayers];
+    mm_fill(ly, sizeof *ly, 0, sizeof *ly);
+    ly->type = PX_LAYER_SS;
+    ly->ss = ss;
+    ly->rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    if (!ly->rx) return -ENOMEM;
+    st->nlayers++;
+    return 0;
+}
+
 /* Encode payload starting at layer START_LAYER down to layer 0 (outermost), appending to st->wire_tx.
  * Returns >=0 (bytes consumed from IN) or <0 on error. */
 long px_stream_encode_from(px_up_stream_t *st, int start_layer,
@@ -333,8 +360,16 @@ long px_stream_encode_from(px_up_stream_t *st, int start_layer,
             if (k == start_layer) consumed = chunk_len;
             out_n = px_h2_take_tx(h2, dst, PX_STREAM_BUF_CAP);
             if (out_n <= 0) { consumed = 0; cur_len = 0; break; }
+        } else if (st->layers[k].type == PX_LAYER_SS) {
+            long scons = 0;
+            out_n = px_ss_stream_seal(st->layers[k].ss, cur, cur_len,
+                                      sy_wall_s() + st->clock_offset_sec,
+                                      dst, PX_STREAM_BUF_CAP, &scons);
+            if (out_n < 0) { consumed = out_n; break; }
+            if (k == start_layer) consumed = scons;
+            if (out_n == 0) { consumed = 0; cur_len = 0; break; }
         }
-            cur = dst;
+        cur = dst;
             cur_len = out_n;
         }
     }
@@ -514,6 +549,14 @@ int px_stream_pump_decode(px_up_stream_t *st) {
                 long pr = px_stream_encode_from(st, k - 1, ctrl, cn);
                 if (pr < 0) return (int)pr;
             }
+        } else if (ly->type == PX_LAYER_SS) {
+            long dn = px_ss_stream_open(ly->ss, 0, src + *src_off, *src_len,
+                                        sy_wall_s() + st->clock_offset_sec,
+                                        &cons, ly->rx + ly->rx_len, dst_sp);
+            if (dn < 0) return (int)dn;
+            *src_off += cons; *src_len -= cons;
+            if (*src_len == 0) *src_off = 0;
+            ly->rx_len += dn;
         }
     }
     return 0;
@@ -1039,14 +1082,39 @@ static int pxc_hop_http(px_up_stream_t *st, const px_url_t *hop,
     return -EIO;
 }
 
-/* Dial DST_HOST:DST_PORT through chain C, supporting TCP/TLS/WS/WSS hops.
+static int pxc_hop_ss(px_up_stream_t *st, const px_url_t *hop,
+                      const char *dst_host, int dst_port, long end_ms) {
+    px_ss_cfg_t scfg;
+    px_ss_stream_t *ss;
+    unsigned char hdr[2048];
+    long hn;
+    int rc;
+    if (px_ss_cfg_init(&scfg, hop->user, hop->pass) != 0) return -EINVAL;
+    ss = (px_ss_stream_t *)mm_zalloc((long)sizeof(px_ss_stream_t));
+    if (!ss) { px_ss_cfg_wipe(&scfg); return -ENOMEM; }
+    px_ss_stream_init(ss, &scfg, 0);
+    px_ss_cfg_wipe(&scfg);
+
+    hn = px_ss_cli_encode_open(ss, dst_host, dst_port,
+                               sy_wall_s() + st->clock_offset_sec,
+                               0, 0, hdr, (long)sizeof hdr);
+    if (hn < 0) { px_ss_stream_wipe(ss); mm_free(ss); return (int)hn; }
+    rc = pxc_stream_send_all(st, hdr, hn, end_ms);
+    if (rc < 0) { px_ss_stream_wipe(ss); mm_free(ss); return rc; }
+    rc = px_stream_push_ss(st, ss);
+    if (rc < 0) { px_ss_stream_wipe(ss); mm_free(ss); return rc; }
+    return 0;
+}
+
+/* Dial DST_HOST:DST_PORT through chain C, supporting TCP/TLS/WS/WSS/Mux/H2/gRPC/SS hops.
  * On success: sets *FD_OUT to a connected non-blocking fd, and *STREAM_OUT to a
  * heap-allocated px_up_stream_t* (or NULL when all hops are pure TCP). */
-int px_chain_dial_stream(const px_chain_t *c, const char *dst_host, int dst_port,
-                         long timeout_ms, int nodelay, int keepalive,
-                         log_logger_t *logger, const px_tls_test_hooks_t *hooks,
-                         int *fd_out, px_up_stream_t **stream_out,
-                         char *err_buf, long err_cap) {
+int px_chain_dial_stream_ex(const px_chain_t *c, const char *dst_host, int dst_port,
+                            long timeout_ms, int nodelay, int keepalive,
+                            log_logger_t *logger, const px_tls_test_hooks_t *hooks,
+                            long clock_offset_sec,
+                            int *fd_out, px_up_stream_t **stream_out,
+                            char *err_buf, long err_cap) {
     long end_ms;
     int fd, i, rc;
     px_up_stream_t *st;
@@ -1073,6 +1141,7 @@ int px_chain_dial_stream(const px_chain_t *c, const char *dst_host, int dst_port
 
     st = px_stream_new(fd);
     if (!st) { sy_close(fd); return -ENOMEM; }
+    st->clock_offset_sec = clock_offset_sec;
 
     for (i = 0; i < c->nhops; i++) {
         const px_url_t *hop = &c->hops[i];
@@ -1109,6 +1178,8 @@ int px_chain_dial_stream(const px_chain_t *c, const char *dst_host, int dst_port
             rc = pxc_hop_http(st, hop, nhost, nport, end_ms);
         } else if (hop->handler == PX_H_SOCKS4) {
             rc = pxc_hop_socks4(st, hop, nhost, nport, end_ms);
+        } else if (hop->handler == PX_H_SS) {
+            rc = pxc_hop_ss(st, hop, nhost, nport, end_ms);
         } else if (hop->handler == PX_H_SNI) {
             /* SNI passthrough hop: routing happens via the client's TLS ClientHello SNI. */
             rc = (i + 1 == c->nhops) ? 0 : -EAFNOSUPPORT;
@@ -1131,6 +1202,15 @@ int px_chain_dial_stream(const px_chain_t *c, const char *dst_host, int dst_port
         *stream_out = 0;
     }
     return 0;
+}
+
+int px_chain_dial_stream(const px_chain_t *c, const char *dst_host, int dst_port,
+                         long timeout_ms, int nodelay, int keepalive,
+                         log_logger_t *logger, const px_tls_test_hooks_t *hooks,
+                         int *fd_out, px_up_stream_t **stream_out,
+                         char *err_buf, long err_cap) {
+    return px_chain_dial_stream_ex(c, dst_host, dst_port, timeout_ms, nodelay, keepalive,
+                                   logger, hooks, 0, fd_out, stream_out, err_buf, err_cap);
 }
 
 /* Request an RFC 1928 SOCKS5 BIND listener on the last hop of chain C.
@@ -1192,6 +1272,7 @@ int px_chain_bind_socks5(const px_chain_t *c, const char *bind_host, int bind_po
             if (hop->handler == PX_H_SOCKS5) rc = pxc_hop_socks5(st, hop, nhost, nport, end_ms);
             else if (hop->handler == PX_H_HTTP) rc = pxc_hop_http(st, hop, nhost, nport, end_ms);
             else if (hop->handler == PX_H_SOCKS4) rc = pxc_hop_socks4(st, hop, nhost, nport, end_ms);
+            else if (hop->handler == PX_H_SS) rc = pxc_hop_ss(st, hop, nhost, nport, end_ms);
             else rc = -EAFNOSUPPORT;
         }
         if (rc < 0) { px_stream_free(st, 1); return rc; }
