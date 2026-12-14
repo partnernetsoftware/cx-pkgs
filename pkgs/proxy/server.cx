@@ -947,13 +947,17 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
         int can_rd = (c->state == PX_ST_MUX_CARRIER)
             ? px_mux_can_read_wire(c->srv_mux)
             : px_h2_can_read_wire(c->srv_h2);
+        int has_tx = (c->u2c.len > 0) ||
+            (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0) ||
+            (c->srv_mux && c->srv_mux->tx_len > 0) ||
+            (c->srv_h2 && c->srv_h2->tx_len > 0);
         if (c->cli_stream) {
             if (can_rd && !c->cli_eof && buf_space(&c->c2u) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0)
                 cev |= PX_EV_READ;
-            if (c->u2c.len > 0 || px_stream_wire_tx_len(c->cli_stream) > 0) cev |= PX_EV_WRITE;
+            if (has_tx) cev |= PX_EV_WRITE;
         } else {
             if (can_rd && !c->cli_eof && buf_space(&c->c2u) > 0) cev |= PX_EV_READ;
-            if (c->u2c.len > 0) cev |= PX_EV_WRITE;
+            if (has_tx) cev |= PX_EV_WRITE;
         }
         if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
         return;
@@ -1739,22 +1743,36 @@ static void pxs_carrier_drain_tx(px_srv_t *s, int cid) {
     if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
     c = &s->conns[cid];
     if (c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER) return;
+    /* Loop take_tx -> flush until mux/h2 tx_wire is empty or cli_fd hits EAGAIN. */
     for (;;) {
-        long sp = buf_space(&c->u2c);
-        long wn = 0;
-        if (sp <= 0) break;
-        buf_compact(&c->u2c);
-        sp = buf_space(&c->u2c);
-        if (sp <= 0) break;
-        if (c->srv_mux) wn = px_mux_take_tx(c->srv_mux, c->u2c.data + c->u2c.off + c->u2c.len, sp);
-        else if (c->srv_h2) wn = px_h2_take_tx(c->srv_h2, c->u2c.data + c->u2c.off + c->u2c.len, sp);
-        if (wn <= 0) break;
-        c->u2c.len += wn;
-    }
-    if (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0)) {
-        if (pxs_flush_cli_tx(c) < 0) {
-            pxs_close_conn(s, cid);
-            return;
+        long took = 0, before_u2c, before_wtx, after_u2c, after_wtx;
+        for (;;) {
+            long sp, wn = 0;
+            buf_compact(&c->u2c);
+            sp = buf_space(&c->u2c);
+            if (sp <= 0) break;
+            if (c->srv_mux) wn = px_mux_take_tx(c->srv_mux, c->u2c.data + c->u2c.off + c->u2c.len, sp);
+            else if (c->srv_h2) wn = px_h2_take_tx(c->srv_h2, c->u2c.data + c->u2c.off + c->u2c.len, sp);
+            if (wn <= 0) break;
+            c->u2c.len += wn;
+            took += wn;
+        }
+        before_u2c = c->u2c.len;
+        before_wtx = c->cli_stream ? px_stream_wire_tx_len(c->cli_stream) : 0;
+        if (before_u2c > 0 || before_wtx > 0) {
+            if (pxs_flush_cli_tx(c) < 0) {
+                pxs_close_conn(s, cid);
+                return;
+            }
+        }
+        after_u2c = c->u2c.len;
+        after_wtx = c->cli_stream ? px_stream_wire_tx_len(c->cli_stream) : 0;
+        {
+            long rem_tx = (c->srv_mux ? c->srv_mux->tx_len : 0) + (c->srv_h2 ? c->srv_h2->tx_len : 0);
+            if (rem_tx <= 0) break;
+            /* Stop when cli_fd hit EAGAIN and made no forward progress */
+            if (after_u2c >= before_u2c && after_wtx >= before_wtx && took == 0) break;
+            if (after_u2c > 0 && after_u2c == before_u2c && after_wtx == before_wtx) break;
         }
     }
     pxs_sync_events(s, cid);
@@ -1840,177 +1858,217 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
     const px_url_t *u = &svc->cfg.listener;
     long now = sy_now_ms();
-    int j;
+    int j, pass;
 
     if (c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER) return;
 
-    /* 1. Feed incoming carrier wire bytes (or resume paused rx_wire frames) into mux/HTTP/2 engine */
-    if (c->srv_mux && (c->c2u.len > 0 || (c->srv_mux->rx_len > 0 && px_mux_can_read_wire(c->srv_mux)))) {
-        long sp = PX_MUX_RX_CAP - c->srv_mux->rx_len;
-        long take = c->c2u.len < sp ? c->c2u.len : sp;
-        int frc;
-        if (take < 0) take = 0;
-        frc = px_mux_feed(c->srv_mux, take > 0 ? c->c2u.data + c->c2u.off : 0, take, now);
-        if (take > 0) buf_consume(&c->c2u, take);
-        if (frc < 0 && c->srv_mux->closed) {
-            pxs_log_conn(s, LOG_WARN, "mux_carrier_closed", cid, 0, 0, frc);
-            pxs_carrier_drain_tx(s, cid);
-            if (c->state != PX_ST_FREE) pxs_enter_drain_close(s, cid);
-            return;
-        }
-    } else if (c->srv_h2 && (c->c2u.len > 0 || (c->srv_h2->rx_len > 0 && px_h2_can_read_wire(c->srv_h2)))) {
-        long sp = PX_H2_RX_CAP - c->srv_h2->rx_len;
-        long take = c->c2u.len < sp ? c->c2u.len : sp;
-        int frc;
-        if (take < 0) take = 0;
-        frc = px_h2_feed(c->srv_h2, take > 0 ? c->c2u.data + c->c2u.off : 0, take, now);
-        if (take > 0) buf_consume(&c->c2u, take);
-        if (frc < 0 && c->srv_h2->closed) {
-            pxs_log_conn(s, LOG_WARN, "h2_carrier_goaway", cid, 0, 0, frc);
-            pxs_carrier_drain_tx(s, cid);
-            if (c->state != PX_ST_FREE) pxs_enter_drain_close(s, cid);
-            return;
-        }
-    }
+    /* Iterate drain -> feed -> accept -> child-pump until no buffered bytes can advance. */
+    for (pass = 0; pass < 64; pass++) {
+        int progress = 0;
 
-    /* 2. Accept newly opened logical streams and attach virtual child connections */
-    if (c->srv_mux) {
-        for (;;) {
-            long sid = px_mux_accept_stream(c->srv_mux);
-            int ch_cid;
-            if (sid <= 0) break;
-            ch_cid = pxs_alloc_virtual_child(s, cid, (unsigned)sid, 0);
-            if (ch_cid < 0) {
-                px_mux_stream_reset(c->srv_mux, (unsigned)sid);
-                continue;
+        /* 0. Drain any buffered ciphertext/plaintext from outer TLS/WS cli_stream into c->c2u */
+        if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream) && buf_space(&c->c2u) > 0) {
+            long before = c->c2u.len;
+            if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
+            if (px_stream_wire_tx_len(c->cli_stream) > 0 && pxs_flush_cli_tx(c) < 0) {
+                pxs_close_conn(s, cid);
+                return;
             }
-            pxs_init_child_handler(s, ch_cid);
+            if (c->c2u.len > before) progress = 1;
         }
-    } else if (c->srv_h2) {
-        int is_grpc_listener = (u->listener == PX_L_GRPC || u->listener == PX_L_GRPCC);
-        for (;;) {
-            px_h2_stream_t *hst = px_h2_accept_stream(c->srv_h2);
-            int ch_cid;
-            if (!hst) break;
-            if (u->has_auth && !pxs_h2_check_auth(u, hst->proxy_auth)) {
-                px_h2_send_status(c->srv_h2, hst->sid, "407", 1);
-                px_h2_stream_free(c->srv_h2, hst->sid);
-                continue;
+
+        /* 1. Feed incoming carrier wire bytes (or resume paused rx_wire frames) into mux/HTTP/2 engine */
+        if (c->srv_mux && (c->c2u.len > 0 || (c->srv_mux->rx_len > 0 && !c->srv_mux->rx_paused))) {
+            long sp = PX_MUX_RX_CAP - c->srv_mux->rx_len;
+            long take = c->c2u.len < sp ? c->c2u.len : sp;
+            long before_rx = c->srv_mux->rx_len;
+            int frc;
+            if (take < 0) take = 0;
+            if (take > 0 || (c->srv_mux->rx_len > 0 && !c->srv_mux->rx_paused)) {
+                frc = px_mux_feed(c->srv_mux, take > 0 ? c->c2u.data + c->c2u.off : 0, take, now);
+                if (take > 0) { buf_consume(&c->c2u, take); progress = 1; }
+                if (c->srv_mux->rx_len < before_rx + take) progress = 1;
+                if (frc < 0 && c->srv_mux->closed) {
+                    pxs_log_conn(s, LOG_WARN, "mux_carrier_closed", cid, 0, 0, frc);
+                    pxs_carrier_drain_tx(s, cid);
+                    if (c->state != PX_ST_FREE) pxs_enter_drain_close(s, cid);
+                    return;
+                }
             }
-            if (is_grpc_listener) {
-                const char *wpath = u->ws_path[0] ? u->ws_path : "/px.Tunnel/Stream";
-                long wplen = tx_len(wpath, 255);
-                if (!mm_same(hst->method, "POST", 4) || hst->method[4] != 0 ||
-                    !mm_same(hst->content_type, "application/grpc", 16) ||
-                    tx_len(hst->path, 255) != wplen || !mm_same(hst->path, wpath, wplen)) {
-                    px_h2_send_status(c->srv_h2, hst->sid, "404", 1);
-                    px_h2_stream_free(c->srv_h2, hst->sid);
-                    continue;
+        } else if (c->srv_h2 && (c->c2u.len > 0 || (c->srv_h2->rx_len > 0 && !c->srv_h2->rx_paused))) {
+            long sp = PX_H2_RX_CAP - c->srv_h2->rx_len;
+            long take = c->c2u.len < sp ? c->c2u.len : sp;
+            long before_rx = c->srv_h2->rx_len;
+            int frc;
+            if (take < 0) take = 0;
+            if (take > 0 || (c->srv_h2->rx_len > 0 && !c->srv_h2->rx_paused)) {
+                frc = px_h2_feed(c->srv_h2, take > 0 ? c->c2u.data + c->c2u.off : 0, take, now);
+                if (take > 0) { buf_consume(&c->c2u, take); progress = 1; }
+                if (c->srv_h2->rx_len < before_rx + take) progress = 1;
+                if (frc < 0 && c->srv_h2->closed) {
+                    pxs_log_conn(s, LOG_WARN, "h2_carrier_goaway", cid, 0, 0, frc);
+                    pxs_carrier_drain_tx(s, cid);
+                    if (c->state != PX_ST_FREE) pxs_enter_drain_close(s, cid);
+                    return;
                 }
-                ch_cid = pxs_alloc_virtual_child(s, cid, hst->sid, 1);
+            }
+        }
+
+        /* 2. Accept newly opened logical streams and attach virtual child connections */
+        if (c->srv_mux) {
+            for (;;) {
+                long sid = px_mux_accept_stream(c->srv_mux);
+                int ch_cid;
+                if (sid <= 0) break;
+                progress = 1;
+                ch_cid = pxs_alloc_virtual_child(s, cid, (unsigned)sid, 0);
                 if (ch_cid < 0) {
-                    px_h2_stream_reset(c->srv_h2, hst->sid, PX_H2_EC_REFUSED);
+                    px_mux_stream_reset(c->srv_mux, (unsigned)sid);
                     continue;
                 }
-                px_h2_send_grpc_ok(c->srv_h2, hst->sid);
                 pxs_init_child_handler(s, ch_cid);
-            } else {
-                char host[PX_URL_MAX_HOST];
-                int port = 0;
-                long alen = tx_len(hst->authority, PX_URL_MAX_HOST - 1);
-                if (!mm_same(hst->method, "CONNECT", 7) || hst->method[7] != 0 ||
-                    px_split_hostport(hst->authority, alen, host, (long)sizeof host, &port) != 0 ||
-                    !host[0] || port < 1) {
-                    px_h2_send_status(c->srv_h2, hst->sid, "400", 1);
+            }
+        } else if (c->srv_h2) {
+            int is_grpc_listener = (u->listener == PX_L_GRPC || u->listener == PX_L_GRPCC);
+            for (;;) {
+                px_h2_stream_t *hst = px_h2_accept_stream(c->srv_h2);
+                int ch_cid;
+                if (!hst) break;
+                progress = 1;
+                if (u->has_auth && !pxs_h2_check_auth(u, hst->proxy_auth)) {
+                    px_h2_send_status(c->srv_h2, hst->sid, "407", 1);
                     px_h2_stream_free(c->srv_h2, hst->sid);
                     continue;
                 }
-                ch_cid = pxs_alloc_virtual_child(s, cid, hst->sid, 0);
-                if (ch_cid < 0) {
-                    px_h2_stream_reset(c->srv_h2, hst->sid, PX_H2_EC_REFUSED);
-                    continue;
-                }
-                pxs_begin_target(s, ch_cid, PX_DP_H2_CONNECT, host, port, 0, 0, 1);
-            }
-        }
-    }
-
-    /* 3. Pump data between carrier streams and their virtual child connections */
-    for (j = 0; j < PX_SRV_MAX_CONNS; j++) {
-        px_conn_t *ch = &s->conns[j];
-        if (ch->state == PX_ST_FREE || ch->parent_cid != cid) continue;
-        /* Inbound: carrier -> child->c2u */
-        if (!ch->cli_eof) {
-            if (c->srv_mux) {
-                buf_compact(&ch->c2u);
-                long sp = buf_space(&ch->c2u);
-                if (sp > 0) {
-                    long r = px_mux_stream_read(c->srv_mux, ch->stream_sid,
-                                                ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
-                    if (r > 0) { ch->c2u.len += r; ch->last_ms = now; }
-                    else if (r == 0) ch->cli_eof = 1;
-                    else if (r != -EAGAIN) { pxs_close_conn(s, j); continue; }
-                }
-            } else if (c->srv_h2) {
-                if (ch->is_grpc_stream && ch->grpc_rx) {
-                    long gsp = PX_SRV_BUF_CAP - ch->grpc_rx_len;
-                    if (gsp > 0) {
-                        long r = px_h2_stream_read(c->srv_h2, ch->stream_sid,
-                                                   ch->grpc_rx + ch->grpc_rx_len, gsp);
-                        if (r > 0) { ch->grpc_rx_len += r; ch->last_ms = now; }
-                        else if (r == 0) ch->cli_eof = 1;
-                        else if (r != -EAGAIN) { pxs_close_conn(s, j); continue; }
+                if (is_grpc_listener) {
+                    const char *wpath = u->ws_path[0] ? u->ws_path : "/px.Tunnel/Stream";
+                    long wplen = tx_len(wpath, 255);
+                    if (!mm_same(hst->method, "POST", 4) || hst->method[4] != 0 ||
+                        !mm_same(hst->content_type, "application/grpc", 16) ||
+                        tx_len(hst->path, 255) != wplen || !mm_same(hst->path, wpath, wplen)) {
+                        px_h2_send_status(c->srv_h2, hst->sid, "404", 1);
+                        px_h2_stream_free(c->srv_h2, hst->sid);
+                        continue;
                     }
-                    buf_compact(&ch->c2u);
-                    while (ch->grpc_rx_len > 0 && buf_space(&ch->c2u) > 0) {
-                        long gout = 0, gcons = 0;
-                        int gr = px_grpc_decode_chunk(ch->grpc_rx, ch->grpc_rx_len,
-                                                      ch->c2u.data + ch->c2u.off + ch->c2u.len,
-                                                      buf_space(&ch->c2u), &gout, &gcons);
-                        if (gr == 0) break;
-                        if (gr < 0) { pxs_close_conn(s, j); ch = 0; break; }
-                        ch->c2u.len += gout;
-                        if (gcons < ch->grpc_rx_len) {
-                            mm_move(ch->grpc_rx, PX_SRV_BUF_CAP, ch->grpc_rx + gcons, ch->grpc_rx_len - gcons);
-                        }
-                        ch->grpc_rx_len -= gcons;
+                    ch_cid = pxs_alloc_virtual_child(s, cid, hst->sid, 1);
+                    if (ch_cid < 0) {
+                        px_h2_stream_reset(c->srv_h2, hst->sid, PX_H2_EC_REFUSED);
+                        continue;
                     }
-                    if (!ch) continue;
+                    px_h2_send_grpc_ok(c->srv_h2, hst->sid);
+                    pxs_init_child_handler(s, ch_cid);
                 } else {
-                    buf_compact(&ch->c2u);
-                    long sp = buf_space(&ch->c2u);
-                    if (sp > 0) {
-                        long r = px_h2_stream_read(c->srv_h2, ch->stream_sid,
-                                                   ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
-                        if (r > 0) { ch->c2u.len += r; ch->last_ms = now; }
-                        else if (r == 0) ch->cli_eof = 1;
-                        else if (r != -EAGAIN) { pxs_close_conn(s, j); continue; }
+                    char host[PX_URL_MAX_HOST];
+                    int port = 0;
+                    long alen = tx_len(hst->authority, PX_URL_MAX_HOST - 1);
+                    if (!mm_same(hst->method, "CONNECT", 7) || hst->method[7] != 0 ||
+                        px_split_hostport(hst->authority, alen, host, (long)sizeof host, &port) != 0 ||
+                        !host[0] || port < 1) {
+                        px_h2_send_status(c->srv_h2, hst->sid, "400", 1);
+                        px_h2_stream_free(c->srv_h2, hst->sid);
+                        continue;
                     }
+                    ch_cid = pxs_alloc_virtual_child(s, cid, hst->sid, 0);
+                    if (ch_cid < 0) {
+                        px_h2_stream_reset(c->srv_h2, hst->sid, PX_H2_EC_REFUSED);
+                        continue;
+                    }
+                    pxs_begin_target(s, ch_cid, PX_DP_H2_CONNECT, host, port, 0, 0, 1);
                 }
             }
         }
-        /* Advance child handshake or relay */
-        if (ch->state == PX_ST_RELAY) {
-            if ((ch->c2u.len > 0 || (ch->up_stream && px_stream_wire_tx_len(ch->up_stream) > 0)) &&
-                pxs_flush_stream_tx(ch) < 0) {
-                pxs_close_conn(s, j);
-                continue;
+
+        /* 3. Pump data between carrier streams and their virtual child connections in a drain loop */
+        for (j = 0; j < PX_SRV_MAX_CONNS; j++) {
+            px_conn_t *ch = &s->conns[j];
+            int ch_pass;
+            if (ch->state == PX_ST_FREE || ch->parent_cid != cid) continue;
+            for (ch_pass = 0; ch_pass < 16; ch_pass++) {
+                int ch_prog = 0;
+                if (ch->state == PX_ST_FREE || ch->parent_cid != cid) break;
+                /* Inbound: carrier -> child->c2u */
+                if (!ch->cli_eof) {
+                    if (c->srv_mux) {
+                        buf_compact(&ch->c2u);
+                        long sp = buf_space(&ch->c2u);
+                        if (sp > 0) {
+                            long r = px_mux_stream_read(c->srv_mux, ch->stream_sid,
+                                                        ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
+                            if (r > 0) { ch->c2u.len += r; ch->last_ms = now; ch_prog = 1; progress = 1; }
+                            else if (r == 0) { ch->cli_eof = 1; ch_prog = 1; }
+                            else if (r != -EAGAIN) { pxs_close_conn(s, j); ch = 0; break; }
+                        }
+                    } else if (c->srv_h2) {
+                        if (ch->is_grpc_stream && ch->grpc_rx) {
+                            long gsp = PX_SRV_BUF_CAP - ch->grpc_rx_len;
+                            if (gsp > 0) {
+                                long r = px_h2_stream_read(c->srv_h2, ch->stream_sid,
+                                                           ch->grpc_rx + ch->grpc_rx_len, gsp);
+                                if (r > 0) { ch->grpc_rx_len += r; ch->last_ms = now; ch_prog = 1; progress = 1; }
+                                else if (r == 0) { ch->cli_eof = 1; ch_prog = 1; }
+                                else if (r != -EAGAIN) { pxs_close_conn(s, j); ch = 0; break; }
+                            }
+                            buf_compact(&ch->c2u);
+                            while (ch->grpc_rx_len > 0 && buf_space(&ch->c2u) > 0) {
+                                long gout = 0, gcons = 0;
+                                int gr = px_grpc_decode_chunk(ch->grpc_rx, ch->grpc_rx_len,
+                                                              ch->c2u.data + ch->c2u.off + ch->c2u.len,
+                                                              buf_space(&ch->c2u), &gout, &gcons);
+                                if (gr == 0) break;
+                                if (gr < 0) { pxs_close_conn(s, j); ch = 0; break; }
+                                ch->c2u.len += gout;
+                                if (gcons < ch->grpc_rx_len) {
+                                    mm_move(ch->grpc_rx, PX_SRV_BUF_CAP, ch->grpc_rx + gcons, ch->grpc_rx_len - gcons);
+                                }
+                                ch->grpc_rx_len -= gcons;
+                                ch_prog = 1;
+                            }
+                            if (!ch) break;
+                        } else {
+                            buf_compact(&ch->c2u);
+                            long sp = buf_space(&ch->c2u);
+                            if (sp > 0) {
+                                long r = px_h2_stream_read(c->srv_h2, ch->stream_sid,
+                                                           ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
+                                if (r > 0) { ch->c2u.len += r; ch->last_ms = now; ch_prog = 1; progress = 1; }
+                                else if (r == 0) { ch->cli_eof = 1; ch_prog = 1; }
+                                else if (r != -EAGAIN) { pxs_close_conn(s, j); ch = 0; break; }
+                            }
+                        }
+                    }
+                }
+                if (!ch) break;
+                /* Advance child handshake or relay */
+                if (ch->state == PX_ST_RELAY) {
+                    long b_c2u = ch->c2u.len;
+                    long b_u2c = ch->u2c.len;
+                    if (pxs_pump_cli_to_up(ch) < 0) { pxs_close_conn(s, j); ch = 0; break; }
+                    if (pxs_pump_up_to_cli(ch) < 0) { pxs_close_conn(s, j); ch = 0; break; }
+                    if (ch->c2u.len < b_c2u || ch->u2c.len < b_u2c) { ch_prog = 1; progress = 1; }
+                    pxs_check_relay_done(s, j);
+                    if (ch->state == PX_ST_FREE) break;
+                } else if (ch->state != PX_ST_DNS_WAIT && (ch->c2u.len > 0 || ch->cli_eof)) {
+                    int prev_st = ch->state;
+                    long b_c2u = ch->c2u.len;
+                    pxs_step_handshake(s, j);
+                    if (ch->state == PX_ST_FREE) break;
+                    if (ch->state != prev_st || ch->c2u.len != b_c2u) { ch_prog = 1; progress = 1; }
+                }
+                if (!ch_prog) break;
             }
-            if (ch->u2c.len > 0 && pxs_flush_cli_tx(ch) < 0) {
-                pxs_close_conn(s, j);
-                continue;
-            }
-            pxs_check_relay_done(s, j);
-        } else if (ch->state != PX_ST_DNS_WAIT && (ch->c2u.len > 0 || ch->cli_eof)) {
-            pxs_step_handshake(s, j);
         }
+
+        if (c->state == PX_ST_FREE) return;
+        if (!progress) break;
     }
 
     /* 4. Flush carrier frames, sync read-pause backpressure, and handle carrier EOF */
     pxs_carrier_drain_tx(s, cid);
     if (c->state != PX_ST_FREE) pxs_sync_events(s, cid);
     if (c->state != PX_ST_FREE && c->cli_eof && c->u2c.len == 0 &&
-        (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0)) {
+        (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0) &&
+        (!c->srv_mux || c->srv_mux->tx_len == 0) &&
+        (!c->srv_h2 || c->srv_h2->tx_len == 0)) {
         pxs_close_conn(s, cid);
     }
 }
@@ -3212,23 +3270,28 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
     }
 
     if ((revents & PX_EV_WRITE) &&
-        (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0))) {
-        if (pxs_flush_cli_tx(c) < 0) {
-            pxs_close_conn(s, cid);
-            return;
-        }
-        c->last_ms = sy_now_ms();
-        if (c->state == PX_ST_DRAIN_CLOSE && c->u2c.len == 0 &&
-            (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0)) {
-            pxs_close_conn(s, cid);
-            return;
-        }
+        (c->u2c.len > 0 || (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) > 0) ||
+         (c->srv_mux && c->srv_mux->tx_len > 0) || (c->srv_h2 && c->srv_h2->tx_len > 0))) {
         if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER) {
+            pxs_carrier_drain_tx(s, cid);
+            if (c->state == PX_ST_FREE) return;
+            c->last_ms = sy_now_ms();
             pxs_carrier_pump(s, cid);
             if (c->state == PX_ST_FREE) return;
-        }
-        if (c->state == PX_ST_RELAY && c->up_stream && px_stream_has_buffered_rx(c->up_stream)) {
-            if (pxs_pump_up_to_cli(c) < 0) { pxs_close_conn(s, cid); return; }
+        } else {
+            if (pxs_flush_cli_tx(c) < 0) {
+                pxs_close_conn(s, cid);
+                return;
+            }
+            c->last_ms = sy_now_ms();
+            if (c->state == PX_ST_DRAIN_CLOSE && c->u2c.len == 0 &&
+                (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0)) {
+                pxs_close_conn(s, cid);
+                return;
+            }
+            if (c->state == PX_ST_RELAY && c->up_stream && px_stream_has_buffered_rx(c->up_stream)) {
+                if (pxs_pump_up_to_cli(c) < 0) { pxs_close_conn(s, cid); return; }
+            }
         }
     }
 

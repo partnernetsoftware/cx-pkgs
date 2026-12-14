@@ -119,6 +119,7 @@ cx apps/px/tests/check-px-p3a.cx
 cx apps/px/tests/check-px-p3b1.cx
 cx apps/px/tests/check-px-p3b2.cx
 cx apps/px/tests/check-px-p4a.cx
+cx apps/px/tests/check-px-drain.cx
 ```
 
 ### Manual OpenSSL Interop Check (Optional, Not Part of CI Gates)

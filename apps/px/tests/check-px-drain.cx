@@ -1,0 +1,521 @@
+/* Deterministic 65537-byte (32768*2 + 1) stream/carrier drain regression suite.
+ *
+ * Tests both directions separately on every framed/multiplexed transport path so that
+ * any regression leaving trailing bytes stranded in cli_stream, up_stream, srv_mux/srv_h2
+ * rx/tx buffers, or virtual child streams fails deterministically on the FIRST run:
+ *   1. Uplink burst ("SINK"): client bursts 65537 B while backend delays 40 ms then reads
+ *      all 65537 B, verifies first/mid/last byte + SHA-256, and replies "OK" + 32B SHA-256.
+ *   2. Downlink burst ("PUSH"): client sends 4 B trigger; backend bursts 65537 B immediately;
+ *      client delays 40 ms then reads in 512 B chunks, asserts zero stalls (>400 ms idle = fail),
+ *      exact byte 0 / 32768 / 65536 + full SHA-256, then exchanges an 8 B sentinel "TAIL-OK!"
+ *      on the SAME connection to prove zero trailing truncation or framing shift.
+ *
+ * Paths covered (7 stacks):
+ *   - TLS 1.3 (socks5+tls)
+ *   - WSS (socks5+wss)
+ *   - Shadowsocks AEAD (ss://aes-256-gcm) & SIP022 over WSS (ss+wss://2022-blake3-aes-128-gcm)
+ *   - Mux Yamux over TLS (socks5+mtls?mux=yamux)
+ *   - Mux Smux over TCP (socks5+mtcp?mux=smux)
+ *   - HTTP/2 CONNECT over TLS (h2://)
+ *   - gRPC over TLS (socks5+grpc://)
+ *
+ * Pure cx, zero external tools, zero .pem fixtures, 127.0.0.1 loopback only, hard 20s watchdogs.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
+#pragma cx use proxy.tlsclient
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+enum {
+    DRAIN_N = 65537,       /* 32768 * 2 + 1: strictly > 2x PX_SRV_BUF_CAP with odd tail byte */
+    DRAIN_READ_STEP = 512, /* small-chunk reader to force multi-round backpressure & drain */
+    DRAIN_STALL_MS = 800   /* fast stall detection (normal loopback chunk < 2 ms) */
+};
+
+static px_srv_t *g_child_srv;
+static void child_stop(int sig) { (void)sig; if (g_child_srv) px_srv_stop(g_child_srv); }
+static void noop_sink(const char *d, long n, void *ctx) { (void)d; (void)n; (void)ctx; }
+
+static void fill_pattern(unsigned char *buf, long n) {
+    long i;
+    for (i = 0; i < n; i++) buf[i] = (unsigned char)((i * 131L + 17L) & 0xffL);
+}
+
+static int send_all(int fd, const void *buf, long n, long timeout_ms) {
+    return sy_tcp_send_until(fd, buf, n, sy_deadline_in(timeout_ms)) == n ? 0 : -1;
+}
+
+static int recv_exact_fast(int fd, void *buf, long n, long stall_ms, long *got_out) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0;
+    if (got_out) *got_out = 0;
+    while (got < n) {
+        sy_pollfd_t pf;
+        int pr;
+        pf.fd = fd;
+        pf.events = SY_POLLIN;
+        pf.revents = 0;
+        pr = sy_poll(&pf, 1, stall_ms);
+        if (pr <= 0) { if (got_out) *got_out = got; return -ETIMEDOUT; }
+        {
+            long r = sy_recv(fd, p + got, n - got);
+            if (r > 0) got += r;
+            else if (r == 0) { if (got_out) *got_out = got; return -ECONNRESET; }
+            else if (r != -EAGAIN && r != -EWOULDBLOCK) { if (got_out) *got_out = got; return (int)r; }
+        }
+    }
+    if (got_out) *got_out = got;
+    return 0;
+}
+
+/* Backend child: supports two deterministic commands per connection:
+ *   "SINK" -> sleep 40ms (force peer/px buffer backlog), read DRAIN_N bytes, reply "OK" + SHA256(32B),
+ *             then echo 8-byte sentinel.
+ *   "PUSH" -> immediately burst DRAIN_N pattern bytes, then echo 8-byte sentinel. */
+static int backend_child(void *arg) {
+    sy_addr_t ba, la;
+    int lfd, port, ln;
+    char line[64];
+    unsigned char *pat = (unsigned char *)mm_alloc(DRAIN_N);
+    unsigned char *rx = (unsigned char *)mm_alloc(DRAIN_N);
+    long end_ms = sy_now_ms() + 20000;
+    (void)arg;
+    if (!pat || !rx) return 1;
+    fill_pattern(pat, DRAIN_N);
+    sy_sig_ignore(SIGPIPE);
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    lfd = sy_tcp_listen_at(&ba, 32, SY_LISTEN_REUSEADDR);
+    if (lfd < 0) return 1;
+    sy_sock_local(lfd, &la);
+    port = la.port;
+    ln = tx_fmt(line, (unsigned long)sizeof line, "BACK %d\n", port);
+    sy_write_all(1, line, ln);
+    px_set_nonblock(lfd);
+
+    while (sy_now_ms() < end_ms) {
+        sy_pollfd_t pf;
+        int cfd;
+        sy_addr_t peer;
+        pf.fd = lfd; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 100) <= 0) continue;
+        cfd = px_tcp_accept_nb(lfd, &peer);
+        if (cfd < 0) continue;
+        {
+            unsigned char cmd[4], sent8[8];
+            long got = 0;
+            if (recv_exact_fast(cfd, cmd, 4, 2000, &got) == 0) {
+                if (mm_same(cmd, "SINK", 4)) {
+                    unsigned char h[32], resp[34];
+                    /* Delay 40ms so client bursts all 65537 B into px before backend drains */
+                    sy_sleep_ms(40);
+                    if (recv_exact_fast(cfd, rx, DRAIN_N, 2000, &got) == 0) {
+                        cs_sha256(rx, DRAIN_N, h);
+                        resp[0] = 'O'; resp[1] = 'K';
+                        mm_copy(resp + 2, 32, h, 32);
+                        send_all(cfd, resp, 34, 2000);
+                        if (recv_exact_fast(cfd, sent8, 8, 2000, &got) == 0) {
+                            send_all(cfd, sent8, 8, 2000);
+                        }
+                    }
+                } else if (mm_same(cmd, "PUSH", 4)) {
+                    if (send_all(cfd, pat, DRAIN_N, 5000) == 0) {
+                        if (recv_exact_fast(cfd, sent8, 8, 2000, &got) == 0) {
+                            send_all(cfd, sent8, 8, 2000);
+                        }
+                    }
+                }
+            }
+            sy_close(cfd);
+        }
+    }
+    sy_close(lfd);
+    mm_free(pat);
+    mm_free(rx);
+    return 0;
+}
+
+typedef struct {
+    const char *toml;
+    long toml_len;
+    long now_s;
+} px_child_args;
+
+static int px_srv_child(void *arg) {
+    px_child_args *a = (px_child_args *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    int i, rc;
+    char line[256];
+    long pos = 0, end_ms;
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    if (px_cfg_load_toml(a->toml, a->toml_len, cfg) != 0) return 2;
+    log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) return 3;
+    if (a->now_s > 0) px_srv_set_clock_offset(srv, a->now_s - sy_wall_s());
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop);
+    if (px_srv_start(srv) != 0) { px_srv_free(srv); return 4; }
+    pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - pos), "PORTS");
+    for (i = 0; i < cfg->nservices; i++) {
+        pos += tx_fmt(line + pos, (unsigned long)(sizeof(line) - pos), " %d", px_srv_bound_port(srv, i));
+    }
+    line[pos++] = '\n';
+    sy_write_all(1, line, pos);
+    end_ms = sy_now_ms() + 20000;
+    while (srv->running && sy_now_ms() < end_ms) {
+        rc = px_srv_step(srv, 50);
+        if (rc < 0) break;
+    }
+    px_srv_free(srv);
+    px_cfg_free(cfg);
+    mm_free(cfg);
+    mm_free(lg);
+    return 0;
+}
+
+static long read_line_fd(int fd, char *buf, long cap, long timeout_ms) {
+    long pos = 0, end = sy_now_ms() + timeout_ms;
+    while (pos < cap - 1 && sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 50) <= 0) continue;
+        {
+            long r = sy_read(fd, buf + pos, 1);
+            if (r <= 0) break;
+            if (buf[pos] == '\n') { buf[pos] = 0; return pos; }
+            pos++;
+        }
+    }
+    buf[pos] = 0;
+    return -1;
+}
+
+static int parse_ints(const char *s, int *out, int maxn) {
+    int n = 0;
+    long i = 0;
+    while (s[i] && n < maxn) {
+        while (s[i] && (s[i] < '0' || s[i] > '9')) i++;
+        if (!s[i]) break;
+        {
+            int v = 0;
+            while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+            out[n++] = v;
+        }
+    }
+    return n;
+}
+
+static void stop_child(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) { sy_signal(pid, SIGTERM); sy_wait(pid, 0); }
+}
+
+static int s5_connect(int proxy_port, const char *dst_host, int dst_port) {
+    int fd = px_tcp_dial_nb("127.0.0.1", proxy_port, 3000, 1, 0);
+    unsigned char greet[3] = {5, 1, 0}, gresp[2], req[280], rep[32];
+    long rlen, got = 0;
+    if (fd < 0) return -1;
+    if (send_all(fd, greet, 3, 2000) != 0 ||
+        recv_exact_fast(fd, gresp, 2, 2000, &got) != 0 ||
+        gresp[0] != 5 || gresp[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    rlen = px_s5_build_connect_req(req, (long)sizeof req, dst_host, dst_port);
+    if (rlen <= 0 || send_all(fd, req, rlen, 2000) != 0) { sy_close(fd); return -1; }
+    if (recv_exact_fast(fd, rep, 4, 3000, &got) != 0 || rep[0] != 5 || rep[1] != 0) {
+        sy_close(fd); return -1;
+    }
+    if (rep[3] == 1) { if (recv_exact_fast(fd, rep + 4, 6, 2000, &got) != 0) { sy_close(fd); return -1; } }
+    else if (rep[3] == 4) { if (recv_exact_fast(fd, rep + 4, 18, 2000, &got) != 0) { sy_close(fd); return -1; } }
+    else { sy_close(fd); return -1; }
+    return fd;
+}
+
+/* Deterministic UPLINK test: burst 65537 B -> backend reads after 40ms delay -> returns OK + SHA256 -> sentinel. */
+static int test_uplink_65537(int cli_port, int back_port, const char *tag) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *pat = (unsigned char *)mm_alloc(DRAIN_N);
+    unsigned char want_h[32], resp[34], sent8[8];
+    long got = 0;
+    int ok = 0;
+    if (fd < 0 || !pat) {
+        if (fd >= 0) sy_close(fd);
+        if (pat) mm_free(pat);
+        sy_eprintf("DRAIN_FAIL %s uplink connect failed\n", tag);
+        return 0;
+    }
+    fill_pattern(pat, DRAIN_N);
+    cs_sha256(pat, DRAIN_N, want_h);
+
+    if (send_all(fd, "SINK", 4, 2000) == 0 &&
+        send_all(fd, pat, DRAIN_N, 5000) == 0 &&
+        recv_exact_fast(fd, resp, 34, DRAIN_STALL_MS + 400, &got) == 0 &&
+        resp[0] == 'O' && resp[1] == 'K' && mm_same(resp + 2, want_h, 32) &&
+        send_all(fd, "TAIL-OK!", 8, 1000) == 0 &&
+        recv_exact_fast(fd, sent8, 8, DRAIN_STALL_MS, &got) == 0 &&
+        mm_same(sent8, "TAIL-OK!", 8)) {
+        ok = 1;
+    } else {
+        sy_eprintf("DRAIN_FAIL %s uplink stalled/mismatch got=%ld\n", tag, got);
+    }
+    sy_close(fd);
+    mm_free(pat);
+    return ok;
+}
+
+/* Deterministic DOWNLINK test: trigger 65537 B burst -> delay 40ms -> read in 512 B chunks ->
+ * fast stall check (800ms per chunk) -> exact byte 0/32768/65536 + SHA256 + 8B sentinel on same conn. */
+static int test_downlink_65537_small_read(int cli_port, int back_port, const char *tag) {
+    int fd = s5_connect(cli_port, "127.0.0.1", back_port);
+    unsigned char *pat = (unsigned char *)mm_alloc(DRAIN_N);
+    unsigned char *dst = (unsigned char *)mm_alloc(DRAIN_N);
+    unsigned char h1[32], h2[32], sent8[8];
+    long got = 0, sgot = 0;
+    int ok = 0;
+    if (fd < 0 || !pat || !dst) {
+        if (fd >= 0) sy_close(fd);
+        if (pat) mm_free(pat);
+        if (dst) mm_free(dst);
+        sy_eprintf("DRAIN_FAIL %s downlink connect failed\n", tag);
+        return 0;
+    }
+    fill_pattern(pat, DRAIN_N);
+    cs_sha256(pat, DRAIN_N, h1);
+
+    if (send_all(fd, "PUSH", 4, 2000) == 0) {
+        /* Delay 40ms so backend + upstream px push full 65537 B into transport/carrier buffers */
+        sy_sleep_ms(40);
+        px_set_nonblock(fd);
+        while (got < DRAIN_N) {
+            sy_pollfd_t pf;
+            int pr;
+            long want = DRAIN_N - got;
+            if (want > DRAIN_READ_STEP) want = DRAIN_READ_STEP;
+            pf.fd = fd; pf.events = SY_POLLIN; pf.revents = 0;
+            pr = sy_poll(&pf, 1, DRAIN_STALL_MS);
+            if (pr <= 0) {
+                sy_eprintf("DRAIN_FAIL %s downlink stalled at got=%ld/%d\n", tag, got, DRAIN_N);
+                break;
+            }
+            {
+                long r = sy_recv(fd, dst + got, want);
+                if (r > 0) {
+                    got += r;
+                    if ((got & 4095) < DRAIN_READ_STEP) sy_sleep_ms(1);
+                } else if (r == 0) {
+                    sy_eprintf("DRAIN_FAIL %s downlink early EOF at got=%ld/%d\n", tag, got, DRAIN_N);
+                    break;
+                } else if (r != -EAGAIN && r != -EWOULDBLOCK) {
+                    sy_eprintf("DRAIN_FAIL %s downlink recv err=%ld at got=%ld\n", tag, r, got);
+                    break;
+                }
+            }
+        }
+        if (got == DRAIN_N) {
+            cs_sha256(dst, DRAIN_N, h2);
+            if (dst[0] == pat[0] && dst[32768] == pat[32768] && dst[65536] == pat[65536] &&
+                mm_same(h1, h2, 32) &&
+                send_all(fd, "TAIL-OK!", 8, 1000) == 0 &&
+                recv_exact_fast(fd, sent8, 8, DRAIN_STALL_MS, &sgot) == 0 &&
+                mm_same(sent8, "TAIL-OK!", 8)) {
+                ok = 1;
+            } else {
+                sy_eprintf("DRAIN_FAIL %s downlink tail/hash/sentinel mismatch last=%u want=%u sgot=%ld\n",
+                           tag, (unsigned)dst[65536], (unsigned)pat[65536], sgot);
+            }
+        }
+    }
+    sy_close(fd);
+    mm_free(pat);
+    mm_free(dst);
+    return ok;
+}
+
+int main(void) {
+    char p_ca[128], p_chain[128], p_key[128];
+    char line[256];
+    int b_fds[2] = {-1, -1}, s_fds[2] = {-1, -1}, c_fds[2] = {-1, -1};
+    int b_pid = -1, s_pid = -1, c_pid = -1;
+    int back_port = 0, sports[8], cports[8];
+    char *srv_toml = (char *)mm_alloc(8192);
+    char *cli_toml = (char *)mm_alloc(8192);
+    const char *psk16_url = "AAECAwQFBgcICQoLDA0ODw%3D%3D";
+    const char *psk16_raw = "AAECAwQFBgcICQoLDA0ODw==";
+
+    tk_begin("px-drain.");
+    sy_sig_ignore(SIGPIPE);
+
+    /* 1. Runtime P-256 CA + Leaf generation (zero .pem fixtures) */
+    {
+        unsigned char ca_priv[32], lf_priv[32], ip127[4] = {127, 0, 0, 1};
+        unsigned char *ca_der = (unsigned char *)mm_alloc(2048);
+        unsigned char *lf_der = (unsigned char *)mm_alloc(2048);
+        unsigned char *k_der = (unsigned char *)mm_alloc(256);
+        char *ca_pem = (char *)mm_alloc(4096);
+        char *ch_pem = (char *)mm_alloc(8192);
+        char *ky_pem = (char *)mm_alloc(2048);
+        long ca_dl = 0, lf_dl = 0, k_dl = 0, ca_pl = 0, lf_pl = 0, ky_pl = 0;
+        int i, ok = 0;
+        for (i = 0; i < 32; i++) {
+            ca_priv[i] = (unsigned char)(0x33 + i);
+            lf_priv[i] = (unsigned char)(0x63 + i);
+        }
+        tx_fmt(p_ca, (unsigned long)sizeof p_ca, "/tmp/px-drain-ca-%d.pem", sy_pid());
+        tx_fmt(p_chain, (unsigned long)sizeof p_chain, "/tmp/px-drain-ch-%d.pem", sy_pid());
+        tx_fmt(p_key, (unsigned long)sizeof p_key, "/tmp/px-drain-ky-%d.pem", sy_pid());
+        if (px_x509_build_cert(PX_KEY_P256, ca_priv, "px-drain-ca", 0, 0, 1, 1,
+                               "250101000000Z", "450101000000Z",
+                               PX_KEY_P256, 0, 0, ca_der, 2048, &ca_dl) == 0 &&
+            px_x509_build_cert(PX_KEY_P256, lf_priv, "localhost", "localhost", ip127, 0, 2,
+                               "250101000000Z", "450101000000Z",
+                               PX_KEY_P256, ca_priv, "px-drain-ca", lf_der, 2048, &lf_dl) == 0 &&
+            px_pkcs8_encode(PX_KEY_P256, lf_priv, k_der, 256, &k_dl) == 0 &&
+            px_pem_encode("CERTIFICATE", ca_der, ca_dl, ca_pem, 4096, &ca_pl) == 0 &&
+            px_pem_encode("CERTIFICATE", lf_der, lf_dl, ch_pem, 4096, &lf_pl) == 0 &&
+            px_pem_encode("PRIVATE KEY", k_der, k_dl, ky_pem, 2048, &ky_pl) == 0) {
+            mm_copy(ch_pem + lf_pl, 8192 - lf_pl, ca_pem, ca_pl);
+            if (sy_write_file(p_ca, ca_pem, ca_pl, 0600) == 0 &&
+                sy_write_file(p_chain, ch_pem, lf_pl + ca_pl, 0600) == 0 &&
+                sy_write_file(p_key, ky_pem, ky_pl, 0600) == 0) ok = 1;
+        }
+        mm_free(ca_der); mm_free(lf_der); mm_free(k_der);
+        mm_free(ca_pem); mm_free(ch_pem); mm_free(ky_pem);
+        tk_ok(ok == 1, "runtime-p256-certs");
+    }
+
+    /* 2. Start deterministic SINK/PUSH backend */
+    b_pid = sy_fork_session(backend_child, 0, b_fds);
+    tk_ok(b_pid > 0 && read_line_fd(b_fds[0], line, (long)sizeof line, 3000) > 0 &&
+          parse_ints(line, &back_port, 1) == 1 && back_port > 0,
+          "start-sink-push-backend");
+
+    /* 3. Start upstream server px with all 7 framed/multiplexed listeners:
+     *    s0: socks5+tls, s1: socks5+wss, s2: ss (aes-256-gcm), s3: ss+wss (SIP022),
+     *    s4: socks5+mtls (yamux), s5: socks5+mtcp (smux), s6: h2, s7: socks5+grpc */
+    {
+        long n = 0;
+        px_child_args sa;
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[px]\nmax_conns = 24\nservices = [\"s0\",\"s1\",\"s2\",\"s3\",\"s4\",\"s5\",\"s6\",\"s7\"]\n");
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s0]\nurl = \"socks5+tls://127.0.0.1:0?cert=%s&key=%s\"\n", p_chain, p_key);
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s1]\nurl = \"socks5+wss://127.0.0.1:0/ws?cert=%s&key=%s\"\n", p_chain, p_key);
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s2]\nurl = \"ss://aes-256-gcm:drainpw@127.0.0.1:0\"\n");
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[auth.a22]\nuser = \"2022-blake3-aes-128-gcm\"\npass = \"%s\"\n"
+                    "[service.s3]\nurl = \"ss+wss://127.0.0.1:0/ssw?cert=%s&key=%s\"\nauth = \"a22\"\n",
+                    psk16_raw, p_chain, p_key);
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s4]\nurl = \"socks5+mtls://127.0.0.1:0?cert=%s&key=%s&mux=yamux\"\n", p_chain, p_key);
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s5]\nurl = \"socks5+mtcp://127.0.0.1:0?mux=smux\"\n");
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s6]\nurl = \"h2://127.0.0.1:0?cert=%s&key=%s\"\n", p_chain, p_key);
+        n += tx_fmt(srv_toml + n, (unsigned long)(8192 - n),
+                    "[service.s7]\nurl = \"socks5+grpc://127.0.0.1:0/px.Tunnel/Stream?cert=%s&key=%s\"\n", p_chain, p_key);
+        sa.toml = srv_toml; sa.toml_len = n; sa.now_s = 1780272000L;
+        s_pid = sy_fork_session(px_srv_child, &sa, s_fds);
+        tk_ok(s_pid > 0 && read_line_fd(s_fds[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ints(line, sports, 8) == 8 && sports[0] > 0 && sports[7] > 0,
+              "start-upstream-7-stacks");
+    }
+
+    /* 4. Start local client px forwarding socks5:// -> each of the 8 upstream services */
+    {
+        long n = 0;
+        px_child_args ca;
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[px]\nmax_conns = 24\nservices = [\"c0\",\"c1\",\"c2\",\"c3\",\"c4\",\"c5\",\"c6\",\"c7\"]\n");
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h0]\naddr = \"socks5+tls://127.0.0.1:%d?ca=%s&sni=localhost\"\n[chain.ch0]\nhops = [\"h0\"]\n[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n",
+                    sports[0], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h1]\naddr = \"socks5+wss://127.0.0.1:%d/ws?ca=%s&sni=localhost\"\n[chain.ch1]\nhops = [\"h1\"]\n[service.c1]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch1\"\n",
+                    sports[1], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h2]\naddr = \"ss://aes-256-gcm:drainpw@127.0.0.1:%d\"\n[chain.ch2]\nhops = [\"h2\"]\n[service.c2]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch2\"\n",
+                    sports[2]);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h3]\naddr = \"ss+wss://2022-blake3-aes-128-gcm:%s@127.0.0.1:%d/ssw?ca=%s&sni=localhost\"\n[chain.ch3]\nhops = [\"h3\"]\n[service.c3]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch3\"\n",
+                    psk16_url, sports[3], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h4]\naddr = \"socks5+mtls://127.0.0.1:%d?ca=%s&sni=localhost&mux=yamux\"\n[chain.ch4]\nhops = [\"h4\"]\n[service.c4]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch4\"\n",
+                    sports[4], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h5]\naddr = \"socks5+mtcp://127.0.0.1:%d?mux=smux\"\n[chain.ch5]\nhops = [\"h5\"]\n[service.c5]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch5\"\n",
+                    sports[5]);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h6]\naddr = \"h2://127.0.0.1:%d?ca=%s&sni=localhost\"\n[chain.ch6]\nhops = [\"h6\"]\n[service.c6]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch6\"\n",
+                    sports[6], p_ca);
+        n += tx_fmt(cli_toml + n, (unsigned long)(8192 - n),
+                    "[hop.h7]\naddr = \"socks5+grpc://127.0.0.1:%d/px.Tunnel/Stream?ca=%s&sni=localhost\"\n[chain.ch7]\nhops = [\"h7\"]\n[service.c7]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch7\"\n",
+                    sports[7], p_ca);
+        ca.toml = cli_toml; ca.toml_len = n; ca.now_s = 1780272000L;
+        c_pid = sy_fork_session(px_srv_child, &ca, c_fds);
+        tk_ok(c_pid > 0 && read_line_fd(c_fds[0], line, (long)sizeof line, 4000) > 0 &&
+              parse_ints(line, cports, 8) == 8 && cports[0] > 0 && cports[7] > 0,
+              "start-client-px-7-stacks");
+    }
+
+    /* 5. Deterministic 65537B uplink + downlink small-read tests across all 8 stacks */
+    tk_ok(test_uplink_65537(cports[0], back_port, "tls"), "tls-uplink-65537-tail-exact");
+    tk_ok(test_downlink_65537_small_read(cports[0], back_port, "tls"), "tls-downlink-65537-small-read-tail-exact");
+
+    tk_ok(test_uplink_65537(cports[1], back_port, "wss"), "wss-uplink-65537-tail-exact");
+    tk_ok(test_downlink_65537_small_read(cports[1], back_port, "wss"), "wss-downlink-65537-small-read-tail-exact");
+
+    tk_ok(test_uplink_65537(cports[2], back_port, "ss-aead"), "ss-aead-uplink-65537-tail-exact");
+    tk_ok(test_downlink_65537_small_read(cports[2], back_port, "ss-aead"), "ss-aead-downlink-65537-small-read-tail-exact");
+
+    tk_ok(test_uplink_65537(cports[3], back_port, "ss22-wss"), "ss22-wss-uplink-65537-tail-exact");
+    tk_ok(test_downlink_65537_small_read(cports[3], back_port, "ss22-wss"), "ss22-wss-downlink-65537-small-read-tail-exact");
+
+    tk_ok(test_uplink_65537(cports[4], back_port, "mux-yamux-mtls"), "mux-yamux-mtls-uplink-65537-tail-exact");
+    tk_ok(test_downlink_65537_small_read(cports[4], back_port, "mux-yamux-mtls"), "mux-yamux-mtls-downlink-65537-small-read-tail-exact");
+
+    tk_ok(test_uplink_65537(cports[5], back_port, "mux-smux-mtcp"), "mux-smux-mtcp-uplink-65537-tail-exact");
+    tk_ok(test_downlink_65537_small_read(cports[5], back_port, "mux-smux-mtcp"), "mux-smux-mtcp-downlink-65537-small-read-tail-exact");
+
+    tk_ok(test_uplink_65537(cports[6], back_port, "h2"), "h2-uplink-65537-tail-exact");
+    tk_ok(test_downlink_65537_small_read(cports[6], back_port, "h2"), "h2-downlink-65537-small-read-tail-exact");
+
+    tk_ok(test_uplink_65537(cports[7], back_port, "grpc"), "grpc-uplink-65537-tail-exact");
+    tk_ok(test_downlink_65537_small_read(cports[7], back_port, "grpc"), "grpc-downlink-65537-small-read-tail-exact");
+
+    stop_child(c_pid, c_fds[0]);
+    stop_child(s_pid, s_fds[0]);
+    stop_child(b_pid, b_fds[0]);
+    sy_unlink(p_ca);
+    sy_unlink(p_chain);
+    sy_unlink(p_key);
+    mm_free(srv_toml);
+    mm_free(cli_toml);
+
+    return tk_end("PX_DRAIN", 0);
+}
