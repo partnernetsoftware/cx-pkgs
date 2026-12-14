@@ -82,6 +82,17 @@ each; the body idle limit is 30 s, not a total transfer limit.
 The offline check uses a loopback fixture. To compare the shared behaviors with
 an installed curl, append `--oracle /path/to/curl` to the check command.
 
+### cxserve app
+
+`apps/cxserve` is a static-file HTTP/1.1 server (Linux in milestone 1):
+`cxserve [DIR] [-l HOST:PORT] [--follow-symlinks]`, default `.` on `127.0.0.1:8080`.
+It serves `GET`/`HEAD` with `Content-Type`, `ETag`/`Last-Modified` and `304`, single
+`Range` (`206`/`416`), `index.html` or an escaped HTML listing, keep-alive with a request
+cap, and one access-log line per request. Traversal, encoded `/`, NUL, out-of-root
+symlinks, oversized request lines and headers, slow senders and other methods are
+refused. See [apps/cxserve/README.md](apps/cxserve/README.md).
+Verification: `cx apps/cxserve/tests/check-cxserve.cx --` (offline, loopback).
+
 ## Mirror & Scope Rules
 
 - **`std/`** is a byte-identical upstream mirror of `unisacc/cx/` (`sys`, `mem`, `text`, `core`, `stream`).

@@ -69,6 +69,16 @@ URL 中的凭据、认证和代理。不加 `-L` 时照常输出重定向响应�
 离线检查使用回环夹具。要与已安装的 curl 对拍，可在检查命令末尾加
 `--oracle /path/to/curl`。
 
+### cxserve 应用
+
+`apps/cxserve` 是静态文件 HTTP/1.1 服务器（里程碑 1 仅 Linux）：
+`cxserve [DIR] [-l HOST:PORT] [--follow-symlinks]`，默认目录 `.`，默认监听 `127.0.0.1:8080`。
+支持 `GET`/`HEAD`、`Content-Type`、`ETag`/`Last-Modified` 与 `304`、单段 `Range`（`206`/`416`）、
+`index.html` 或转义后的 HTML 目录列表、带单连接请求上限的 keep-alive，每个请求一行访问日志。
+路径穿越、编码 `/`、NUL、指向根外的符号链接、超长请求行与头部、慢速发送方和其它方法均被拒绝。
+详见 [apps/cxserve/README.md](apps/cxserve/README.md)。
+验证：`cx apps/cxserve/tests/check-cxserve.cx --`（离线，回环）。
+
 ## 镜像与范围规则
 
 - **`std/`** 是 `unisacc/cx/` 的逐字节上游镜像（`sys`、`mem`、`text`、`core`、`stream`）。

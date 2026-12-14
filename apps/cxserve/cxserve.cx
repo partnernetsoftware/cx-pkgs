@@ -1,0 +1,1206 @@
+/* cxserve -- static-file HTTP/1.1 server written in pure cx (milestone 1, Linux).
+ *
+ * Usage:
+ *   cxserve [DIR] [-l HOST:PORT] [--follow-symlinks] [--port-file PATH]
+ *           [--idle-timeout MS] [--header-timeout MS] [--max-requests N]
+ *           [--max-conns N] [-V] [-h]
+ *
+ * Behavior:
+ *   - Serves DIR (default ".") on HOST:PORT (default 127.0.0.1:8080; loopback unless asked).
+ *   - GET and HEAD only (405 otherwise). Content-Type by extension, Content-Length,
+ *     Last-Modified, ETag (size + mtime), If-None-Match / If-Modified-Since -> 304,
+ *     single byte Range -> 206 / 416 (multi-range answers 200 with the full body),
+ *     If-Range.
+ *   - Directories: index.html when present, else an HTML listing (escaped names).
+ *   - Paths: percent-decoded, "..", encoded '/', NUL and control bytes refused with 400.
+ *     Symlinks that resolve outside DIR answer 404 unless --follow-symlinks.
+ *   - Caps: request line 4096 bytes (414), header block 8192 bytes and 128 fields (431),
+ *     header completion and idle keep-alive timeouts (408 / close), per-connection
+ *     request cap, 63 concurrent connections (503 beyond).
+ *   - Single-threaded readiness loop on proxy.evloop; request parsing by net.httpd.
+ *   - One access-log line per request on stderr via log.log.
+ *   - SIGINT/SIGTERM: stop accepting, finish in-flight responses, exit 0.
+ *   - Linux only in this version; other systems refuse with a message and exit 2.
+ */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use text.edit
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.sig
+#pragma cx use sys.time
+#pragma cx use sys.sysinfo
+#pragma cx use sys.env
+#pragma cx use sysx.net
+#pragma cx use log.log
+#pragma cx use net.httpd
+#pragma cx use proxy.evloop
+
+#define CXS_VERSION "cxserve 0.1.0"
+
+enum {
+    CXS_MAX_CONNS = PX_EV_MAX - 1,  /* one poll slot is the listener */
+    CXS_MAX_LINE = 4096,            /* request-line cap -> 414 */
+    CXS_MAX_HDR = 8192,             /* header block cap -> 431 (net.httpd) */
+    CXS_RBUF = 16384,               /* header block plus pipelined bytes */
+    CXS_FBUF = 65536,               /* file streaming chunk */
+    CXS_PATH = 4096,
+    CXS_DIR_MAX = 65536,            /* listing entries; more are cut with a note */
+    CXS_DRAIN_MS = 2000,
+    CXS_STOP_MS = 5000
+};
+
+enum { CS_FREE = 0, CS_READ = 1, CS_WRITE = 2, CS_DRAIN = 3 };
+
+typedef struct {
+    int state;
+    int fd;
+    int nreq;
+    int close_after;
+    long last_ms;       /* last byte moved in either direction */
+    long req_start_ms;  /* first byte of the current request, 0 when none */
+    long drain_until;
+    char rbuf[CXS_RBUF];
+    long rlen;
+    mg_buf out;         /* response head plus in-memory body */
+    long ooff;
+    long out_head;      /* bytes of OUT that are the head */
+    int ffd;            /* file body, or -1 */
+    long foff;
+    long frem;
+    long fpos;
+    long flen;
+    long body_sent;
+    int status;
+    char method[16];
+    char path[256];
+} cxs_conn_t;
+
+typedef struct {
+    char root[CXS_PATH];
+    long root_len;
+    int follow_symlinks;
+    long idle_ms;
+    long header_ms;
+    int max_requests;
+    int max_conns;
+} cxs_cfg_t;
+
+static cxs_cfg_t g_cfg;
+static cxs_conn_t g_conns[CXS_MAX_CONNS];
+static unsigned char g_fbuf[CXS_FBUF];
+static hs_request g_req;
+static px_ev_t g_ev;
+static log_logger_t g_log;
+static volatile int g_stop;
+static long g_dir_off[CXS_DIR_MAX];
+static long g_dir_tmp[CXS_DIR_MAX];
+
+/* ---- small helpers ---- */
+
+static int eqs(const char *a, const char *b) { return tx_eqz(a, b); }
+
+static long slen(const char *s) { return tx_len(s, 1L << 20); }
+
+static void stderr_sink(const char *data, long len, void *ctx) {
+    (void)ctx;
+    if (data && len > 0) sy_write_all(2, data, len);
+}
+
+static void on_stop_sig(int sig) { (void)sig; g_stop = 1; }
+
+static int ob_put(mg_buf *b, const char *s) { return mg_append(b, s, slen(s)); }
+
+static int ob_putn(mg_buf *b, const char *s, long n) { return mg_append(b, s, n); }
+
+static int ob_long(mg_buf *b, long v) {
+    char t[32];
+    int n = tx_fmt(t, sizeof t, "%ld", v);
+    return n < 0 ? n : mg_append(b, t, n);
+}
+
+static int hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int parse_long(const char *s, long n, long *out) {
+    long v = 0, i;
+    if (n <= 0 || n > 18) return -EINVAL;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -EINVAL;
+        v = v * 10 + (s[i] - '0');
+    }
+    *out = v;
+    return 0;
+}
+
+static const char *reason_of(int code) {
+    switch (code) {
+    case 200: return "OK";
+    case 206: return "Partial Content";
+    case 301: return "Moved Permanently";
+    case 304: return "Not Modified";
+    case 400: return "Bad Request";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 408: return "Request Timeout";
+    case 414: return "URI Too Long";
+    case 416: return "Range Not Satisfiable";
+    case 417: return "Expectation Failed";
+    case 431: return "Request Header Fields Too Large";
+    case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
+    case 503: return "Service Unavailable";
+    case 505: return "HTTP Version Not Supported";
+    }
+    return "Error";
+}
+
+/* ---- dates: IMF-fixdate, RFC 9110 5.6.7 ---- */
+
+static const char g_months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+static const char g_wdays[] = "SunMonTueWedThuFriSat";
+
+/* Formatted by hand: the cx 0.5.126 runtime strftime leaves %a and %b unexpanded
+   (repro: cxserve/repro/utcfmt.cx). */
+static int http_date(char *out, int cap, long sec) {
+    long days, secs, z, era, doe, yoe, y, doy, mp, d, m, wd;
+    if (sec < 0) return -EINVAL;
+    days = sec / 86400;
+    secs = sec % 86400;
+    wd = (days + 4) % 7;
+    z = days + 719468;
+    era = z / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) y++;
+    return tx_fmt(out, (unsigned long)cap, "%.3s, %02ld %.3s %04ld %02ld:%02ld:%02ld GMT",
+                  g_wdays + wd * 3, d, g_months + (m - 1) * 3, y,
+                  secs / 3600, (secs / 60) % 60, secs % 60) == 29 ? 0 : -EINVAL;
+}
+
+static long days_from_civil(long y, long m, long d) {
+    long era, yoe, doy, doe;
+    y -= m <= 2;
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static int two_digits(const char *s, long *v) {
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9') return -1;
+    *v = (s[0] - '0') * 10 + (s[1] - '0');
+    return 0;
+}
+
+/* "Sun, 06 Nov 1994 08:49:37 GMT" -> epoch seconds; -1 when not that form. */
+static long parse_http_date(const char *s, long n) {
+    long d, y1, y2, hh, mm, ss, mon = -1, i;
+    if (n != 29 || s[3] != ',' || s[4] != ' ' || s[7] != ' ' || s[11] != ' ' ||
+        s[16] != ' ' || s[19] != ':' || s[22] != ':' || s[25] != ' ' ||
+        !tx_same(s + 26, 3, "GMT", 3)) return -1;
+    if (two_digits(s + 5, &d) || two_digits(s + 12, &y1) || two_digits(s + 14, &y2) ||
+        two_digits(s + 17, &hh) || two_digits(s + 20, &mm) || two_digits(s + 23, &ss)) return -1;
+    for (i = 0; i < 12; i++) {
+        if (tx_same(s + 8, 3, g_months + i * 3, 3)) { mon = i + 1; break; }
+    }
+    if (mon < 0 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 60) return -1;
+    return days_from_civil(y1 * 100 + y2, mon, d) * 86400 + hh * 3600 + mm * 60 + ss;
+}
+
+/* ---- content types ---- */
+
+static const char *const g_types[] = {
+    "html", "text/html; charset=utf-8",
+    "htm", "text/html; charset=utf-8",
+    "css", "text/css; charset=utf-8",
+    "js", "text/javascript; charset=utf-8",
+    "mjs", "text/javascript; charset=utf-8",
+    "json", "application/json",
+    "txt", "text/plain; charset=utf-8",
+    "md", "text/markdown; charset=utf-8",
+    "csv", "text/csv; charset=utf-8",
+    "tsv", "text/tab-separated-values; charset=utf-8",
+    "xml", "application/xml",
+    "svg", "image/svg+xml",
+    "png", "image/png",
+    "jpg", "image/jpeg",
+    "jpeg", "image/jpeg",
+    "gif", "image/gif",
+    "webp", "image/webp",
+    "ico", "image/x-icon",
+    "avif", "image/avif",
+    "wasm", "application/wasm",
+    "pdf", "application/pdf",
+    "zip", "application/zip",
+    "gz", "application/gzip",
+    "tar", "application/x-tar",
+    "mp4", "video/mp4",
+    "webm", "video/webm",
+    "mp3", "audio/mpeg",
+    "wav", "audio/wav",
+    "ogg", "audio/ogg",
+    "woff", "font/woff",
+    "woff2", "font/woff2",
+    "ttf", "font/ttf",
+    "otf", "font/otf",
+    0, 0
+};
+
+static const char *content_type(const char *path) {
+    long n = slen(path), i = n, el;
+    int k;
+    while (i > 0 && path[i - 1] != '.' && path[i - 1] != '/') i--;
+    if (i == 0 || path[i - 1] != '.') return "application/octet-stream";
+    el = n - i;
+    for (k = 0; g_types[k]; k += 2) {
+        if (tx_ieq(path + i, el, g_types[k], slen(g_types[k]))) return g_types[k + 1];
+    }
+    return "application/octet-stream";
+}
+
+/* ---- path handling ---- */
+
+/* Percent-decode the request path into DST and normalize it to "/seg/seg".
+   "." and empty segments drop; "..", encoded '/' or '\', NUL and control bytes refuse.
+   Returns the length, -EINVAL (400) or -ENAMETOOLONG (414). */
+static long clean_path(const char *in, char *dst, long cap) {
+    long i = 0, n = slen(in), o = 0;
+    if (n <= 0 || in[0] != '/') return -EINVAL;
+    while (i < n) {
+        long seg_start;
+        while (i < n && in[i] == '/') i++;
+        if (i >= n) break;
+        if (o + 1 >= cap) return -ENAMETOOLONG;
+        seg_start = o;
+        dst[o++] = '/';
+        while (i < n && in[i] != '/') {
+            int c = (unsigned char)in[i];
+            if (c == '%') {
+                int h, l;
+                if (i + 2 >= n) return -EINVAL;
+                h = hexval((unsigned char)in[i + 1]);
+                l = hexval((unsigned char)in[i + 2]);
+                if (h < 0 || l < 0) return -EINVAL;
+                c = h * 16 + l;
+                if (c == '/' || c == '\\') return -EINVAL;
+                i += 3;
+            } else {
+                i++;
+            }
+            if (c < 0x20 || c == 0x7f) return -EINVAL;
+            if (o + 1 >= cap) return -ENAMETOOLONG;
+            dst[o++] = (char)c;
+        }
+        if (o - seg_start == 2 && dst[seg_start + 1] == '.') { o = seg_start; continue; }
+        if (o - seg_start == 3 && dst[seg_start + 1] == '.' && dst[seg_start + 2] == '.') return -EINVAL;
+    }
+    dst[o] = 0;
+    return o;
+}
+
+/* Canonical absolute form of PATH into OUT: '.', '..' and every symlink resolved
+   (at most 40 links). Hand-written because the cx 0.5.126 runtime realpath returns
+   its input unchanged (repro: cxserve/repro/realpath.cx). 0 or -errno. */
+static int canon_path(const char *path, char *out, long cap) {
+    static char pend[2 * CXS_PATH], tmp[2 * CXS_PATH], cand[CXS_PATH], lnk[CXS_PATH];
+    long pl, pos = 0, ol = 0, links = 0;
+    int rc;
+    if (!path || !path[0] || cap < 2) return -EINVAL;
+    if (path[0] == '/') {
+        pl = slen(path);
+        if (pl + 1 > (long)sizeof pend) return -ENAMETOOLONG;
+        mm_copy(pend, sizeof pend, path, pl + 1);
+    } else {
+        if (sy_cwd(tmp, CXS_PATH) != 0) return -ENOENT;
+        if (tx_fmt(pend, sizeof pend, "%s/%s", tmp, path) < 0) return -ENAMETOOLONG;
+        pl = slen(pend);
+    }
+    out[0] = 0;
+    while (pos < pl) {
+        long s, e;
+        sy_stat_t st;
+        while (pos < pl && pend[pos] == '/') pos++;
+        if (pos >= pl) break;
+        s = pos;
+        while (pos < pl && pend[pos] != '/') pos++;
+        e = pos;
+        if (e - s == 1 && pend[s] == '.') continue;
+        if (e - s == 2 && pend[s] == '.' && pend[s + 1] == '.') {
+            while (ol > 0 && out[ol - 1] != '/') ol--;
+            if (ol > 0) ol--;
+            out[ol] = 0;
+            continue;
+        }
+        if (ol + 1 + (e - s) + 1 > cap || ol + 1 + (e - s) + 1 > (long)sizeof cand) return -ENAMETOOLONG;
+        mm_copy(cand, sizeof cand, out, ol);
+        cand[ol] = '/';
+        mm_copy(cand + ol + 1, sizeof cand - ol - 1, pend + s, e - s);
+        cand[ol + 1 + e - s] = 0;
+        rc = sy_lstat(cand, &st);
+        if (rc < 0) return rc;
+        if (st.kind == 'l') {
+            long tl, rest = pl - pos;
+            if (++links > 40) return -ELOOP;
+            tl = sy_readlink(cand, lnk, sizeof lnk);
+            if (tl < 0) return (int)tl;
+            if (tl >= (long)sizeof lnk) return -ENAMETOOLONG;
+            if (tl + rest + 1 > (long)sizeof tmp) return -ENAMETOOLONG;
+            mm_copy(tmp, sizeof tmp, lnk, tl);
+            mm_copy(tmp + tl, sizeof tmp - tl, pend + pos, rest);
+            tmp[tl + rest] = 0;
+            pl = tl + rest;
+            mm_copy(pend, sizeof pend, tmp, pl + 1);
+            pos = 0;
+            if (tl > 0 && lnk[0] == '/') { ol = 0; out[0] = 0; }
+            continue;
+        }
+        if (pos < pl && st.kind != 'd') return -ENOTDIR;
+        ol += 1 + (e - s);
+        mm_copy(out, cap, cand, ol + 1);
+    }
+    if (ol == 0) { out[0] = '/'; out[1] = 0; }
+    return 0;
+}
+
+static int under_root(const char *real) {
+    long rl = g_cfg.root_len;
+    if (rl == 1 && g_cfg.root[0] == '/') return real[0] == '/';
+    return tx_same(real, rl, g_cfg.root, rl) && (real[rl] == 0 || real[rl] == '/');
+}
+
+/* Resolve FS (root + clean path) for serving: the path to open in OUT and its stat.
+   0, or an HTTP status (404, 403). Without --follow-symlinks the resolved target must
+   stay inside the root. */
+static int resolve(const char *fs, char *out, int cap, sy_stat_t *st) {
+    int rc;
+    if (g_cfg.follow_symlinks) {
+        long n = slen(fs);
+        if (n + 1 > cap) return 404;
+        mm_copy(out, cap, fs, n + 1);
+    } else {
+        rc = canon_path(fs, out, cap);
+        if (rc < 0) return rc == -EACCES ? 403 : 404;
+        if (!under_root(out)) return 404;
+    }
+    rc = sy_stat(out, st);
+    if (rc < 0) return rc == -EACCES ? 403 : 404;
+    return 0;
+}
+
+/* ---- HTML listing ---- */
+
+static void html_escape(mg_buf *b, const char *s, long n) {
+    long i;
+    for (i = 0; i < n; i++) {
+        switch (s[i]) {
+        case '&': ob_put(b, "&amp;"); break;
+        case '<': ob_put(b, "&lt;"); break;
+        case '>': ob_put(b, "&gt;"); break;
+        case '"': ob_put(b, "&quot;"); break;
+        case '\'': ob_put(b, "&#39;"); break;
+        default: ob_putn(b, s + i, 1); break;
+        }
+    }
+}
+
+static void url_encode(mg_buf *b, const char *s, long n) {
+    static const char hx[] = "0123456789ABCDEF";
+    long i;
+    for (i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~') {
+            ob_putn(b, s + i, 1);
+        } else {
+            char t[3];
+            t[0] = '%'; t[1] = hx[c >> 4]; t[2] = hx[c & 15];
+            ob_putn(b, t, 3);
+        }
+    }
+}
+
+static int name_cmp(const char *base, long a, long b) {
+    const unsigned char *x = (const unsigned char *)base + a, *y = (const unsigned char *)base + b;
+    while (*x && *x == *y) { x++; y++; }
+    return (int)*x - (int)*y;
+}
+
+static void sort_names(const char *base, long n) {
+    long width, i;
+    for (width = 1; width < n; width *= 2) {
+        for (i = 0; i < n; i += 2 * width) {
+            long lo = i, mid = i + width < n ? i + width : n, hi = i + 2 * width < n ? i + 2 * width : n;
+            long a = lo, b = mid, k = lo;
+            while (a < mid && b < hi) {
+                if (name_cmp(base, g_dir_off[a], g_dir_off[b]) <= 0) {
+                    g_dir_tmp[k] = g_dir_off[a]; a++;
+                } else {
+                    g_dir_tmp[k] = g_dir_off[b]; b++;
+                }
+                k++;
+            }
+            while (a < mid) g_dir_tmp[k++] = g_dir_off[a++];
+            while (b < hi) g_dir_tmp[k++] = g_dir_off[b++];
+        }
+        for (i = 0; i < n; i++) g_dir_off[i] = g_dir_tmp[i];
+    }
+}
+
+/* Directory listing of FSDIR (clean URL path REL) into B. 0 or -errno. */
+static int build_listing(mg_buf *b, const char *fsdir, const char *rel) {
+    sy_dir_t d;
+    mg_buf names;
+    long n = 0, i, rl = slen(rel);
+    int rc, cut = 0;
+    mg_init(&names);
+    rc = sy_dir_open(&d, fsdir);
+    if (rc < 0) return rc;
+    while ((rc = sy_dir_next(&d)) == 1) {
+        if ((d.name_n == 1 && d.name[0] == '.') ||
+            (d.name_n == 2 && d.name[0] == '.' && d.name[1] == '.')) continue;
+        if (n >= CXS_DIR_MAX) { cut = 1; continue; }
+        g_dir_off[n++] = names.len;
+        if (mg_append(&names, d.name, d.name_n) != 0 || mg_push(&names, 0) != 0) {
+            sy_dir_close(&d);
+            mg_free(&names);
+            return -ENOMEM;
+        }
+    }
+    sy_dir_close(&d);
+    if (rc < 0) { mg_free(&names); return rc; }
+    sort_names((const char *)names.data, n);
+    ob_put(b, "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of ");
+    html_escape(b, rl ? rel : "/", rl ? rl : 1);
+    if (rl) ob_put(b, "/");
+    ob_put(b, "</title></head>\n<body><h1>Index of ");
+    html_escape(b, rl ? rel : "/", rl ? rl : 1);
+    if (rl) ob_put(b, "/");
+    ob_put(b, "</h1>\n<ul>\n");
+    if (rl) ob_put(b, "<li><a href=\"../\">../</a></li>\n");
+    for (i = 0; i < n; i++) {
+        const char *nm = (const char *)names.data + g_dir_off[i];
+        long nl = slen(nm);
+        char full[CXS_PATH];
+        sy_stat_t st;
+        int is_dir = 0;
+        if (tx_fmt(full, sizeof full, "%s/%s", fsdir, nm) > 0 && sy_stat(full, &st) == 0 && st.kind == 'd') is_dir = 1;
+        ob_put(b, "<li><a href=\"");
+        url_encode(b, nm, nl);
+        if (is_dir) ob_put(b, "/");
+        ob_put(b, "\">");
+        html_escape(b, nm, nl);
+        if (is_dir) ob_put(b, "/");
+        ob_put(b, "</a></li>\n");
+    }
+    if (cut) ob_put(b, "<li>(listing truncated)</li>\n");
+    ob_put(b, "</ul>\n</body></html>\n");
+    mg_free(&names);
+    return 0;
+}
+
+/* ---- response assembly ---- */
+
+static void head_begin(cxs_conn_t *c, int status) {
+    char date[64];
+    c->status = status;
+    mg_clear(&c->out);
+    ob_put(&c->out, "HTTP/1.1 ");
+    ob_long(&c->out, status);
+    ob_put(&c->out, " ");
+    ob_put(&c->out, reason_of(status));
+    ob_put(&c->out, "\r\nServer: cxserve\r\n");
+    if (http_date(date, sizeof date, sy_wall_s()) == 0) {
+        ob_put(&c->out, "Date: ");
+        ob_put(&c->out, date);
+        ob_put(&c->out, "\r\n");
+    }
+}
+
+static void head_kv(cxs_conn_t *c, const char *k, const char *v) {
+    ob_put(&c->out, k);
+    ob_put(&c->out, ": ");
+    ob_put(&c->out, v);
+    ob_put(&c->out, "\r\n");
+}
+
+static void head_end(cxs_conn_t *c, long content_length) {
+    if (content_length >= 0) {
+        ob_put(&c->out, "Content-Length: ");
+        ob_long(&c->out, content_length);
+        ob_put(&c->out, "\r\n");
+    }
+    ob_put(&c->out, c->close_after ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n");
+    c->out_head = c->out.len;
+}
+
+/* Status-only response with a short text body; IS_HEAD drops the body. */
+static void respond_text(cxs_conn_t *c, int status, int is_head, const char *extra_k, const char *extra_v) {
+    char body[96];
+    int n = tx_fmt(body, sizeof body, "%d %s\n", status, reason_of(status));
+    head_begin(c, status);
+    head_kv(c, "Content-Type", "text/plain; charset=utf-8");
+    if (extra_k) head_kv(c, extra_k, extra_v);
+    head_end(c, n);
+    if (!is_head) ob_putn(&c->out, body, n);
+}
+
+/* ---- connection lifecycle ---- */
+
+static long now_ms(void) { return sy_now_ms(); }
+
+static void conn_close(cxs_conn_t *c) {
+    if (c->state == CS_FREE) return;
+    px_ev_del(&g_ev, c->fd);
+    sy_close(c->fd);
+    if (c->ffd >= 0) { sy_close(c->ffd); c->ffd = -1; }
+    mg_free(&c->out);
+    c->state = CS_FREE;
+    c->fd = -1;
+}
+
+static void access_log(cxs_conn_t *c) {
+    log_rec_t r;
+    if (log_begin(&r, &g_log, LOG_INFO, "access") <= 0) return;
+    log_kv_str(&r, "method", c->method);
+    log_kv_str(&r, "path", c->path);
+    log_kv_int(&r, "status", c->status);
+    log_kv_int(&r, "bytes", c->body_sent);
+    log_kv_int(&r, "ms", now_ms() - c->req_start_ms);
+    log_end(&r);
+}
+
+static void set_log_target(cxs_conn_t *c, const char *method, const char *path) {
+    long n = slen(method), m = slen(path);
+    if (n > (long)sizeof c->method - 1) n = (long)sizeof c->method - 1;
+    if (m > (long)sizeof c->path - 1) m = (long)sizeof c->path - 1;
+    mm_copy(c->method, sizeof c->method, method, n);
+    c->method[n] = 0;
+    mm_copy(c->path, sizeof c->path, path, m);
+    c->path[m] = 0;
+}
+
+static void begin_write(cxs_conn_t *c) {
+    c->state = CS_WRITE;
+    c->ooff = 0;
+    c->body_sent = 0;
+    c->fpos = 0;
+    c->flen = 0;
+    px_ev_mod(&g_ev, c->fd, PX_EV_WRITE);
+}
+
+/* Error before or without a parsed request: answer STATUS and close. */
+static void fail_close(cxs_conn_t *c, int status) {
+    c->close_after = 1;
+    if (c->method[0] == 0) set_log_target(c, "-", "-");
+    respond_text(c, status, 0, 0, 0);
+    c->rlen = 0;
+    begin_write(c);
+}
+
+/* Entity tag list match (weak comparison), RFC 9110 13.1.2. */
+static int etag_list_match(const char *list, long n, const char *etag) {
+    long i = 0, el = slen(etag);
+    while (i < n) {
+        long s, e;
+        while (i < n && (list[i] == ' ' || list[i] == '\t' || list[i] == ',')) i++;
+        if (i >= n) break;
+        if (list[i] == '*') return 1;
+        if (i + 1 < n && list[i] == 'W' && list[i + 1] == '/') i += 2;
+        s = i;
+        if (i < n && list[i] == '"') {
+            i++;
+            while (i < n && list[i] != '"') i++;
+            if (i < n) i++;
+        } else {
+            while (i < n && list[i] != ',') i++;
+        }
+        e = i;
+        if (tx_same(list + s, e - s, etag, el)) return 1;
+        while (i < n && list[i] != ',') i++;
+    }
+    return 0;
+}
+
+/* Parse a single byte range against SIZE. 1: [*a, *b] satisfiable; 0: ignore Range
+   (bad syntax or several ranges); -1: unsatisfiable (416). */
+static int parse_range(const char *v, long n, long size, long *a, long *b) {
+    long dash = -1, i, x, y;
+    if (n < 7 || !tx_same(v, 6, "bytes=", 6)) return 0;
+    v += 6; n -= 6;
+    while (n > 0 && (v[0] == ' ' || v[0] == '\t')) { v++; n--; }
+    while (n > 0 && (v[n - 1] == ' ' || v[n - 1] == '\t')) n--;
+    for (i = 0; i < n; i++) {
+        if (v[i] == ',') return 0;
+        if (v[i] == '-' && dash < 0) dash = i;
+    }
+    if (dash < 0) return 0;
+    if (dash == 0) {
+        if (parse_long(v + 1, n - 1, &y) != 0) return 0;
+        if (y == 0 || size == 0) return -1;
+        *a = y >= size ? 0 : size - y;
+        *b = size - 1;
+        return 1;
+    }
+    if (parse_long(v, dash, &x) != 0) return 0;
+    if (dash == n - 1) {
+        y = size - 1;
+    } else {
+        if (parse_long(v + dash + 1, n - dash - 1, &y) != 0) return 0;
+        if (y < x) return 0;
+        if (y > size - 1) y = size - 1;
+    }
+    if (x >= size) return -1;
+    *a = x;
+    *b = y;
+    return 1;
+}
+
+static int hdr(const char *name, char *out, long cap) {
+    int n = hs_req_header(&g_req, name, out, cap);
+    return n < 0 ? -1 : n;
+}
+
+/* Serve the regular file REAL. It is opened first (O_NONBLOCK, so a FIFO swapped in
+   after the stat cannot stall the loop) and every header comes from fstat of that fd. */
+static void serve_file(cxs_conn_t *c, const char *real, int is_head) {
+    char etag[64], lm[64], v[512], cr[96];
+    sy_stat_t fst;
+    const sy_stat_t *st = &fst;
+    long size, a = 0, b;
+    int n, ranged = 0, fd = sy_open_read_nonblocking(real);
+    if (fd < 0) { respond_text(c, fd == -EACCES ? 403 : 404, is_head, 0, 0); return; }
+    if (sy_fstat(fd, &fst) != 0 || fst.kind != 'f') {
+        sy_close(fd);
+        respond_text(c, 404, is_head, 0, 0);
+        return;
+    }
+    size = st->size;
+    b = size - 1;
+    tx_fmt(etag, sizeof etag, "\"%lx-%lx\"", (unsigned long)size, (unsigned long)st->mtime_ns);
+    if (http_date(lm, sizeof lm, st->mtime) != 0) lm[0] = 0;
+
+    n = hdr("If-None-Match", v, sizeof v);
+    if (n >= 0) {
+        if (etag_list_match(v, n, etag)) goto not_modified;
+    } else {
+        n = hdr("If-Modified-Since", v, sizeof v);
+        if (n >= 0) {
+            long ims = parse_http_date(v, n);
+            if (ims >= 0 && st->mtime <= ims) goto not_modified;
+        }
+    }
+
+    n = hdr("Range", v, sizeof v);
+    if (n >= 0) {
+        char ir[256];
+        int irn = hdr("If-Range", ir, sizeof ir);
+        int use = 1;
+        if (irn >= 0) {
+            if (ir[0] == '"') use = tx_same(ir, irn, etag, slen(etag));
+            else use = parse_http_date(ir, irn) == st->mtime;
+        }
+        if (use) {
+            int pr = parse_range(v, n, size, &a, &b);
+            if (pr < 0) {
+                sy_close(fd);
+                tx_fmt(cr, sizeof cr, "bytes */%ld", size);
+                respond_text(c, 416, is_head, "Content-Range", cr);
+                return;
+            }
+            if (pr > 0) ranged = 1;
+        }
+    }
+    if (!ranged) { a = 0; b = size - 1; }
+    if (is_head) { sy_close(fd); fd = -1; }
+
+    head_begin(c, ranged ? 206 : 200);
+    head_kv(c, "Content-Type", content_type(real));
+    if (lm[0]) head_kv(c, "Last-Modified", lm);
+    head_kv(c, "ETag", etag);
+    head_kv(c, "Accept-Ranges", "bytes");
+    if (ranged) {
+        tx_fmt(cr, sizeof cr, "bytes %ld-%ld/%ld", a, b, size);
+        head_kv(c, "Content-Range", cr);
+    }
+    head_end(c, size == 0 ? 0 : b - a + 1);
+    if (fd >= 0) {
+        c->ffd = fd;
+        c->foff = a;
+        c->frem = size == 0 ? 0 : b - a + 1;
+    }
+    return;
+
+not_modified:
+    sy_close(fd);
+    head_begin(c, 304);
+    if (lm[0]) head_kv(c, "Last-Modified", lm);
+    head_kv(c, "ETag", etag);
+    head_end(c, -1);
+}
+
+static void handle_request(cxs_conn_t *c) {
+    static char clean[CXS_PATH];
+    static char fs[CXS_PATH];
+    static char real[CXS_PATH];
+    const char *method = hs_req_method(&g_req);
+    const char *raw_path = hs_req_path(&g_req);
+    int is_head = eqs(method, "HEAD");
+    long cl;
+    sy_stat_t st;
+    int rc;
+
+    set_log_target(c, method, raw_path);
+    c->nreq++;
+    if (!hs_req_keep_alive(&g_req) || c->nreq >= g_cfg.max_requests || g_stop) c->close_after = 1;
+    cl = hs_req_content_length(&g_req);
+    if (cl > 0 || hs_req_is_chunked(&g_req) || hs_req_expect_continue(&g_req)) c->close_after = 1;
+
+    if (!is_head && !eqs(method, "GET")) { respond_text(c, 405, 0, "Allow", "GET, HEAD"); return; }
+
+    rc = (int)clean_path(raw_path, clean, sizeof clean);
+    if (rc == -ENAMETOOLONG) { respond_text(c, 414, is_head, 0, 0); return; }
+    if (rc < 0) { respond_text(c, 400, is_head, 0, 0); return; }
+    if (tx_fmt(fs, sizeof fs, "%s%s", (g_cfg.root_len == 1 ? "" : g_cfg.root), clean) < 0) {
+        respond_text(c, 414, is_head, 0, 0);
+        return;
+    }
+    if (fs[0] == 0) { fs[0] = '/'; fs[1] = 0; }
+    rc = resolve(fs, real, sizeof real, &st);
+    if (rc) { respond_text(c, rc, is_head, 0, 0); return; }
+
+    if (st.kind == 'd') {
+        long pl = slen(raw_path);
+        char idx[CXS_PATH];
+        if (pl == 0 || raw_path[pl - 1] != '/') {
+            mg_buf loc;
+            mg_init(&loc);
+            ob_put(&loc, raw_path);
+            ob_put(&loc, "/");
+            if (hs_req_query(&g_req)[0]) ob_put(&loc, hs_req_query(&g_req));
+            mg_push(&loc, 0);
+            respond_text(c, 301, is_head, "Location", (const char *)loc.data);
+            mg_free(&loc);
+            return;
+        }
+        if (tx_fmt(idx, sizeof idx, "%s/index.html", fs) > 0) {
+            sy_stat_t ist;
+            if (resolve(idx, real, sizeof real, &ist) == 0 && ist.kind == 'f') {
+                serve_file(c, real, is_head);
+                return;
+            }
+        }
+        {
+            mg_buf body;
+            mg_init(&body);
+            if (resolve(fs, real, sizeof real, &st) != 0 || build_listing(&body, real, clean) != 0) {
+                mg_free(&body);
+                respond_text(c, 403, is_head, 0, 0);
+                return;
+            }
+            head_begin(c, 200);
+            head_kv(c, "Content-Type", "text/html; charset=utf-8");
+            head_kv(c, "Cache-Control", "no-cache");
+            head_end(c, body.len);
+            if (!is_head) ob_putn(&c->out, (const char *)body.data, body.len);
+            mg_free(&body);
+            return;
+        }
+    }
+    if (st.kind != 'f') { respond_text(c, 404, is_head, 0, 0); return; }
+    serve_file(c, real, is_head);
+}
+
+/* Move response bytes. 1 done, 0 would block, -1 broken connection. */
+static int conn_flush(cxs_conn_t *c) {
+    for (;;) {
+        long w;
+        if (c->ooff < c->out.len) {
+            w = sy_send(c->fd, c->out.data + c->ooff, c->out.len - c->ooff);
+            if (w == -EAGAIN || w == -EWOULDBLOCK) return 0;
+            if (w <= 0) return -1;
+            if (c->ooff + w > c->out_head) {
+                long from = c->ooff > c->out_head ? c->ooff : c->out_head;
+                c->body_sent += c->ooff + w - from;
+            }
+            c->ooff += w;
+            c->last_ms = now_ms();
+            continue;
+        }
+        if (c->ffd >= 0 && c->frem > 0) {
+            if (c->fpos >= c->flen) {
+                long want = c->frem < CXS_FBUF ? c->frem : CXS_FBUF;
+                long r = sy_pread(c->ffd, g_fbuf, want, (int64_t)c->foff);
+                if (r <= 0) return -1;  /* file shrank under us: the length is promised */
+                c->flen = r;
+                c->fpos = 0;
+            }
+            w = sy_send(c->fd, g_fbuf + c->fpos, c->flen - c->fpos);
+            if (w == -EAGAIN || w == -EWOULDBLOCK) {
+                /* g_fbuf is shared: drop the unsent tail and re-read it next time. */
+                c->flen = 0; c->fpos = 0;
+                return 0;
+            }
+            if (w <= 0) return -1;
+            c->fpos += w;
+            c->foff += w;
+            c->frem -= w;
+            c->body_sent += w;
+            c->last_ms = now_ms();
+            if (c->fpos >= c->flen) { c->fpos = 0; c->flen = 0; }
+            continue;
+        }
+        return 1;
+    }
+}
+
+static void process_input(cxs_conn_t *c);
+
+static void finish_response(cxs_conn_t *c) {
+    access_log(c);
+    if (c->ffd >= 0) { sy_close(c->ffd); c->ffd = -1; }
+    c->method[0] = 0;
+    c->req_start_ms = c->rlen > 0 ? now_ms() : 0;
+    if (c->close_after) {
+        sy_shutdown(c->fd, SY_SHUT_WR);
+        c->state = CS_DRAIN;
+        c->drain_until = now_ms() + CXS_DRAIN_MS;
+        px_ev_mod(&g_ev, c->fd, PX_EV_READ);
+        return;
+    }
+    c->state = CS_READ;
+    px_ev_mod(&g_ev, c->fd, PX_EV_READ);
+}
+
+static void pump_write(cxs_conn_t *c) {
+    int r = conn_flush(c);
+    if (r < 0) { access_log(c); conn_close(c); return; }
+    if (r == 0) return;
+    finish_response(c);
+}
+
+static void process_input(cxs_conn_t *c) {
+    while (c->state == CS_READ && c->rlen > 0) {
+        long i, nl = -1, hend = 0;
+        int rc;
+        for (i = 0; i < c->rlen; i++) { if (c->rbuf[i] == '\n') { nl = i; break; } }
+        if ((nl < 0 && c->rlen > CXS_MAX_LINE) || nl > CXS_MAX_LINE) { fail_close(c, 414); pump_write(c); return; }
+        rc = hs_parse_request(&g_req, c->rbuf, c->rlen, CXS_MAX_HDR, &hend);
+        if (rc == HS_PARSE_NEED_MORE) return;
+        if (rc < 0) {
+            int st = hs_req_err_status(&g_req);
+            fail_close(c, st >= 400 ? st : 400);
+            pump_write(c);
+            return;
+        }
+        if (c->req_start_ms == 0) c->req_start_ms = now_ms();
+        handle_request(c);
+        mm_move(c->rbuf, CXS_RBUF, c->rbuf + hend, c->rlen - hend);
+        c->rlen -= hend;
+        if (c->close_after) c->rlen = 0;
+        begin_write(c);
+        pump_write(c);
+    }
+}
+
+static void on_readable(cxs_conn_t *c) {
+    long r;
+    if (c->state == CS_DRAIN) {
+        char sink[4096];
+        r = sy_recv(c->fd, sink, sizeof sink);
+        if (r == -EAGAIN || r == -EWOULDBLOCK) return;
+        if (r <= 0) conn_close(c);
+        return;
+    }
+    if (c->state != CS_READ) return;
+    if (c->rlen >= CXS_RBUF) return;
+    r = sy_recv(c->fd, c->rbuf + c->rlen, CXS_RBUF - c->rlen);
+    if (r == -EAGAIN || r == -EWOULDBLOCK) return;
+    if (r <= 0) { conn_close(c); return; }
+    if (c->rlen == 0) c->req_start_ms = now_ms();
+    c->rlen += r;
+    c->last_ms = now_ms();
+    process_input(c);
+}
+
+static void accept_ready(int lfd) {
+    for (;;) {
+        sy_addr_t peer;
+        int i, slot = -1, active = 0;
+        int fd = px_tcp_accept_nb(lfd, &peer);
+        if (fd < 0) return;
+        for (i = 0; i < CXS_MAX_CONNS; i++) {
+            if (g_conns[i].state == CS_FREE) { if (slot < 0) slot = i; }
+            else active++;
+        }
+        if (slot < 0 || active >= g_cfg.max_conns) {
+            static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sy_send(fd, busy, (long)sizeof busy - 1);
+            sy_close(fd);
+            continue;
+        }
+        {
+            cxs_conn_t *c = &g_conns[slot];
+            c->state = CS_READ;
+            c->fd = fd;
+            c->nreq = 0;
+            c->close_after = 0;
+            c->last_ms = now_ms();
+            c->req_start_ms = 0;
+            c->rlen = 0;
+            mg_init(&c->out);
+            c->ooff = 0;
+            c->out_head = 0;
+            c->ffd = -1;
+            c->frem = 0;
+            c->method[0] = 0;
+            c->path[0] = 0;
+            if (px_ev_add(&g_ev, fd, PX_EV_READ, 1, slot) != 0) {
+                c->state = CS_FREE;
+                sy_close(fd);
+            }
+        }
+    }
+}
+
+static void sweep_timeouts(void) {
+    long now = now_ms();
+    int i;
+    for (i = 0; i < CXS_MAX_CONNS; i++) {
+        cxs_conn_t *c = &g_conns[i];
+        if (c->state == CS_READ) {
+            if (c->rlen == 0 && (now - c->last_ms >= g_cfg.idle_ms || g_stop)) conn_close(c);
+            else if (c->rlen > 0 && now - c->req_start_ms >= g_cfg.header_ms) {
+                fail_close(c, 408);
+                pump_write(c);
+            }
+        } else if (c->state == CS_WRITE) {
+            if (now - c->last_ms >= g_cfg.idle_ms) { access_log(c); conn_close(c); }
+        } else if (c->state == CS_DRAIN) {
+            if (now >= c->drain_until) conn_close(c);
+        }
+    }
+}
+
+static int active_conns(void) {
+    int i, n = 0;
+    for (i = 0; i < CXS_MAX_CONNS; i++) if (g_conns[i].state != CS_FREE) n++;
+    return n;
+}
+
+static int serve_loop(int lfd) {
+    px_ev_ready_t rd[PX_EV_MAX];
+    long stop_deadline = 0;
+    int listening = 1;
+    for (;;) {
+        int n, i;
+        if (g_stop && listening) {
+            px_ev_del(&g_ev, lfd);
+            sy_close(lfd);
+            listening = 0;
+            stop_deadline = now_ms() + CXS_STOP_MS;
+            sweep_timeouts();
+        }
+        if (!listening) {
+            if (active_conns() == 0) return 0;
+            if (now_ms() >= stop_deadline) {
+                for (i = 0; i < CXS_MAX_CONNS; i++) conn_close(&g_conns[i]);
+                return 0;
+            }
+        }
+        n = px_ev_wait(&g_ev, 100, rd, PX_EV_MAX);
+        if (n < 0 && n != -EINTR) {
+            sy_eprintf("cxserve: poll failed (err=%d)\n", n);
+            return 1;
+        }
+        for (i = 0; i < n; i++) {
+            cxs_conn_t *c;
+            if (listening && rd[i].fd == lfd) { accept_ready(lfd); continue; }
+            if (rd[i].aux < 0 || rd[i].aux >= CXS_MAX_CONNS) continue;
+            c = &g_conns[rd[i].aux];
+            if (c->state == CS_FREE || c->fd != rd[i].fd) continue;
+            if (c->state == CS_WRITE) {
+                if (rd[i].revents & (PX_EV_ERR | PX_EV_NVAL)) { access_log(c); conn_close(c); continue; }
+                pump_write(c);
+            } else {
+                on_readable(c);
+            }
+        }
+        sweep_timeouts();
+    }
+}
+
+/* ---- command line ---- */
+
+static void usage(int fd) {
+    static const char text[] =
+        CXS_VERSION " - static-file HTTP/1.1 server\n"
+        "\n"
+        "Usage: cxserve [DIR] [options]\n"
+        "\n"
+        "  DIR                    directory to serve (default .)\n"
+        "  -l HOST:PORT           listen address (default 127.0.0.1:8080; [::1]:PORT for IPv6)\n"
+        "  --follow-symlinks      serve symlinks that resolve outside DIR\n"
+        "  --port-file PATH       write the bound port to PATH once listening\n"
+        "  --idle-timeout MS      close idle keep-alive connections after MS (default 15000)\n"
+        "  --header-timeout MS    answer 408 when a request head takes longer (default 10000)\n"
+        "  --max-requests N       requests per connection before close (default 100)\n"
+        "  --max-conns N          concurrent connections, 1..63 (default 63)\n"
+        "  -V, --version          print version and exit\n"
+        "  -h, --help             print this help and exit\n";
+    sy_write_all(fd, text, (long)sizeof text - 1);
+}
+
+static int opt_long(const char *s, long lo, long hi, long *out) {
+    long v;
+    if (!s || parse_long(s, slen(s), &v) != 0 || v < lo || v > hi) return -EINVAL;
+    *out = v;
+    return 0;
+}
+
+/* HOST:PORT, [V6]:PORT or :PORT into A. */
+static int parse_listen(const char *s, sy_addr_t *a) {
+    long n = slen(s), colon = -1, i, port;
+    char host[64];
+    const char *h;
+    long hl;
+    if (n <= 0) return -EINVAL;
+    if (s[0] == '[') {
+        for (i = 1; i < n && s[i] != ']'; i++) {}
+        if (i >= n || i + 1 >= n || s[i + 1] != ':') return -EINVAL;
+        h = s + 1; hl = i - 1; colon = i + 1;
+    } else {
+        for (i = n - 1; i >= 0; i--) if (s[i] == ':') { colon = i; break; }
+        if (colon < 0) return -EINVAL;
+        h = s; hl = colon;
+    }
+    if (parse_long(s + colon + 1, n - colon - 1, &port) != 0 || port > 65535) return -EINVAL;
+    if (hl == 0) { h = "127.0.0.1"; hl = 9; }
+    if (tx_same(h, hl, "localhost", 9)) { h = "127.0.0.1"; hl = 9; }
+    if (hl >= (long)sizeof host) return -EINVAL;
+    mm_copy(host, sizeof host, h, hl);
+    host[hl] = 0;
+    return sy_addr_parse(a, host, (int)port);
+}
+
+int main(int argc, char **argv) {
+    const char *dir = 0, *listen = "127.0.0.1:8080", *port_file = 0;
+    sy_addr_t addr;
+    long v;
+    int i, lfd, rc, port;
+    char abuf[96];
+
+    if (!eqs(sy_os_name(), "linux")) {
+        sy_eprintf("cxserve: %s is not supported in this version (Linux only)\n", sy_os_name());
+        return 2;
+    }
+    g_cfg.follow_symlinks = 0;
+    g_cfg.idle_ms = 15000;
+    g_cfg.header_ms = 10000;
+    g_cfg.max_requests = 100;
+    g_cfg.max_conns = CXS_MAX_CONNS;
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (eqs(a, "-h") || eqs(a, "--help")) { usage(1); return 0; }
+        if (eqs(a, "-V") || eqs(a, "--version")) { sy_write_all(1, CXS_VERSION "\n", slen(CXS_VERSION) + 1); return 0; }
+        if (eqs(a, "--follow-symlinks")) { g_cfg.follow_symlinks = 1; continue; }
+        if (eqs(a, "--tls")) { sy_eprintf("cxserve: --tls is not supported in this version\n"); return 2; }
+        if (eqs(a, "-l") || eqs(a, "--port-file") || eqs(a, "--idle-timeout") ||
+            eqs(a, "--header-timeout") || eqs(a, "--max-requests") || eqs(a, "--max-conns")) {
+            const char *val;
+            if (i + 1 >= argc) { sy_eprintf("cxserve: %s requires a value\n", a); return 2; }
+            val = argv[++i];
+            if (eqs(a, "-l")) listen = val;
+            else if (eqs(a, "--port-file")) port_file = val;
+            else if (eqs(a, "--idle-timeout")) {
+                if (opt_long(val, 1, 86400000, &v)) { sy_eprintf("cxserve: invalid --idle-timeout\n"); return 2; }
+                g_cfg.idle_ms = v;
+            } else if (eqs(a, "--header-timeout")) {
+                if (opt_long(val, 1, 86400000, &v)) { sy_eprintf("cxserve: invalid --header-timeout\n"); return 2; }
+                g_cfg.header_ms = v;
+            } else if (eqs(a, "--max-requests")) {
+                if (opt_long(val, 1, 1000000, &v)) { sy_eprintf("cxserve: invalid --max-requests\n"); return 2; }
+                g_cfg.max_requests = (int)v;
+            } else {
+                if (opt_long(val, 1, CXS_MAX_CONNS, &v)) { sy_eprintf("cxserve: invalid --max-conns (1..%d)\n", CXS_MAX_CONNS); return 2; }
+                g_cfg.max_conns = (int)v;
+            }
+            continue;
+        }
+        if (a[0] == '-' && a[1]) { sy_eprintf("cxserve: unknown option: %s\n", a); usage(2); return 2; }
+        if (dir) { sy_eprintf("cxserve: more than one directory given\n"); return 2; }
+        dir = a;
+    }
+    if (!dir) dir = ".";
+
+    rc = canon_path(dir, g_cfg.root, sizeof g_cfg.root);
+    if (rc < 0) { sy_eprintf("cxserve: cannot resolve directory '%s' (err=%d)\n", dir, rc); return 2; }
+    g_cfg.root_len = slen(g_cfg.root);
+    {
+        sy_stat_t st;
+        if (sy_stat(g_cfg.root, &st) != 0 || st.kind != 'd') {
+            sy_eprintf("cxserve: '%s' is not a directory\n", dir);
+            return 2;
+        }
+    }
+    if (parse_listen(listen, &addr) != 0) { sy_eprintf("cxserve: invalid listen address '%s'\n", listen); return 2; }
+
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGINT, on_stop_sig);
+    sy_sig_handle(SIGTERM, on_stop_sig);
+    log_init_sink(&g_log, LOG_INFO, LOG_FMT_TEXT, stderr_sink, 0);
+
+    lfd = sy_tcp_listen_at(&addr, 128, SY_LISTEN_REUSEADDR);
+    if (lfd < 0) { sy_eprintf("cxserve: cannot listen on %s (err=%d)\n", listen, lfd); return 1; }
+    if (px_set_nonblock(lfd) < 0) { sy_eprintf("cxserve: cannot set listener non-blocking\n"); sy_close(lfd); return 1; }
+    port = sy_tcp_port(lfd);
+    if (sy_sock_local(lfd, &addr) == 0) port = addr.port;
+    if (sy_addr_fmt(&addr, abuf, sizeof abuf) < 0) abuf[0] = 0;
+
+    for (i = 0; i < CXS_MAX_CONNS; i++) { g_conns[i].state = CS_FREE; g_conns[i].fd = -1; g_conns[i].ffd = -1; }
+    hs_req_init(&g_req);
+    px_ev_init(&g_ev);
+    px_ev_add(&g_ev, lfd, PX_EV_READ, 0, -1);
+
+    {
+        log_rec_t r;
+        if (log_begin(&r, &g_log, LOG_INFO, "listening") > 0) {
+            log_kv_str(&r, "addr", abuf);
+            log_kv_str(&r, "root", g_cfg.root);
+            log_kv_bool(&r, "follow_symlinks", g_cfg.follow_symlinks);
+            log_end(&r);
+        }
+    }
+    if (port_file) {
+        char pb[16];
+        int pn = tx_fmt(pb, sizeof pb, "%d\n", port);
+        if (pn <= 0 || sy_write_atomic(port_file, pb, pn, 0600) != 0) {
+            sy_eprintf("cxserve: cannot write port file '%s'\n", port_file);
+            sy_close(lfd);
+            return 1;
+        }
+    }
+    rc = serve_loop(lfd);
+    hs_req_free(&g_req);
+    {
+        log_rec_t r;
+        if (log_begin(&r, &g_log, LOG_INFO, "stopped") > 0) log_end(&r);
+    }
+    return rc;
+}
