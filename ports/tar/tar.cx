@@ -1,0 +1,302 @@
+/* Clean-room POSIX ustar tar (-c create, -x extract, -t list, -f FILE, -C DIR, -v).
+ * Licensed under MIT OR Apache-2.0. Uses archive.tar for USTAR framing and
+ * tar_path_safe() to block path traversal, absolute paths, and symlink/hardlink escapes.
+ */
+#pragma cx use archive.tar
+#pragma cx use fsx.fs
+#pragma cx use mem.bytes
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.sig
+#pragma cx use text.text
+
+enum {
+    TAR_BUF_MAX = 4 * 1024 * 1024,
+    TAR_END_BLOCKS = 2,
+    TAR_META_MAX = 2147483647,
+    TAR_PATH_CAP = 512,
+    TAR_DIR_CAP = 4096
+};
+
+static unsigned char g_buf[TAR_BUF_MAX + 1];
+static unsigned char g_file_buf[TAR_BUF_MAX];
+static const unsigned char g_zero[TAR_BLOCK_SIZE];
+static char g_dir_paths[TAR_DIR_CAP][TAR_PATH_CAP];
+static int g_dir_modes[TAR_DIR_CAP];
+static int g_dir_count = 0;
+
+static int fail(const char *reason) {
+    sy_eprintf("tar: %s\n", reason);
+    return 2;
+}
+
+static long read_all_fd(int fd, unsigned char *dst, long cap) {
+    long total = 0;
+    for (;;) {
+        long n = sy_read(fd, dst + total, cap - total);
+        if (n < 0) return -1;
+        if (n == 0) return total;
+        total += n;
+        if (total >= cap) return -2;
+    }
+}
+
+static long octal_field(const unsigned char *s, int width, unsigned long limit) {
+    unsigned long value = 0;
+    int i = 0;
+    for (; i < width && s[i] >= '0' && s[i] <= '7'; i++) {
+        unsigned long digit = (unsigned long)(s[i] - '0');
+        if (value > limit / 8 || (value == limit / 8 && digit > limit % 8)) return -1;
+        value = value * 8 + digit;
+    }
+    if (i == 0 || i == width) return -1;
+    for (; i < width; i++) if (s[i] != 0 && s[i] != ' ') return -1;
+    return (long)value;
+}
+
+static int path_field_ok(const unsigned char *s, int width) {
+    int i = 0;
+    for (; i < width && s[i]; i++) if (s[i] < 0x20 || s[i] > 0x7e) return 0;
+    for (; i < width; i++) if (s[i]) return 0;
+    return 1;
+}
+
+static int ensure_parent_dirs(const char *path) {
+    char tmp[TAR_PATH_CAP];
+    long n = tx_len(path, TAR_PATH_CAP - 1);
+    if (n <= 0 || n >= TAR_PATH_CAP - 1) return -1;
+    if (mm_copy(tmp, sizeof tmp, path, n)) return -1;
+    tmp[n] = 0;
+    for (long i = 1; i < n; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = 0;
+            if (!fsx_is_dir(tmp)) {
+                if (sy_mkdir(tmp, 0755) != 0 && !fsx_is_dir(tmp)) return -1;
+            }
+            tmp[i] = '/';
+        }
+    }
+    return 0;
+}
+
+static const char *process_archive(long len, int extract, int verbose) {
+    struct tar_reader r;
+    struct tar_entry e;
+    g_dir_count = 0;
+    if (len % TAR_BLOCK_SIZE) return "incomplete archive block";
+    tar_reader_init(&r, g_buf, len);
+    while (r.pos < len) {
+        const unsigned char *hdr = g_buf + r.pos;
+        if (mm_same(hdr, g_zero, TAR_BLOCK_SIZE)) {
+            if (len - r.pos < TAR_END_BLOCKS * TAR_BLOCK_SIZE) return "missing second zero block";
+            if (!mm_same(hdr + TAR_BLOCK_SIZE, g_zero, TAR_BLOCK_SIZE)) return "missing second zero block";
+            for (long p = r.pos + TAR_END_BLOCKS * TAR_BLOCK_SIZE; p < len; p += TAR_BLOCK_SIZE)
+                if (!mm_same(g_buf + p, g_zero, TAR_BLOCK_SIZE)) return "nonzero tail padding";
+            if (extract) {
+                for (int i = g_dir_count - 1; i >= 0; i--) {
+                    if (sy_chmod(g_dir_paths[i], g_dir_modes[i]) != 0)
+                        return "cannot chmod directory";
+                }
+            }
+            return 0;
+        }
+        if (!mm_same(hdr + 257, "ustar\00000", 8)) return "expected USTAR magic and version 00";
+        if (!mm_same(hdr + 500, g_zero, 12)) return "unsupported USTAR header extension";
+        int type = hdr[156];
+        if (type != TAR_TYPE_REG && type != 0 && type != TAR_TYPE_DIR)
+            return "unsupported member type";
+        long size = octal_field(hdr + 124, 12, TAR_BUF_MAX);
+        if (size < 0 || (type == TAR_TYPE_DIR && size != 0)) return "invalid member size";
+        if (size > len - r.pos - TAR_BLOCK_SIZE) return "truncated member data";
+        if (octal_field(hdr + 100, 8, TAR_META_MAX) < 0 ||
+            octal_field(hdr + 108, 8, TAR_META_MAX) < 0 ||
+            octal_field(hdr + 116, 8, TAR_META_MAX) < 0 ||
+            octal_field(hdr + 136, 12, TAR_META_MAX) < 0) return "invalid member metadata";
+        if (octal_field(hdr + 148, 8, TAR_META_MAX) < 0) return "invalid header checksum field";
+        if (!path_field_ok(hdr, 100) || !path_field_ok(hdr + 345, 155))
+            return "invalid member name field";
+        if (!hdr[0] && type != TAR_TYPE_DIR) return "empty regular member name";
+
+        int rc = tar_reader_next(&r, &e);
+        if (rc == TAR_ERR_CHKSUM) return "bad header checksum";
+        if (rc != 1) return "invalid USTAR header";
+        if (!tar_path_safe(e.name)) return "unsafe member path";
+
+        if (!extract) {
+            long n = tx_len(e.name, sizeof e.name);
+            if (sy_write_all(1, e.name, n) || sy_write_all(1, "\n", 1))
+                return "cannot write stdout";
+        } else {
+            if (verbose) sy_eprintf("%s\n", e.name);
+            int mode = (int)(e.mode & 0777);
+            if (e.typeflag == TAR_TYPE_DIR) {
+                char dpath[TAR_PATH_CAP];
+                long dn = tx_len(e.name, TAR_PATH_CAP - 1);
+                if (dn <= 0 || mm_copy(dpath, sizeof dpath, e.name, dn)) return "invalid directory name";
+                while (dn > 1 && dpath[dn - 1] == '/') dn--;
+                dpath[dn] = 0;
+                if (ensure_parent_dirs(dpath) != 0) return "cannot create parent directory";
+                if (!fsx_is_dir(dpath)) {
+                    if (sy_mkdir(dpath, 0755) != 0 && !fsx_is_dir(dpath))
+                        return "cannot create directory";
+                }
+                if (g_dir_count >= TAR_DIR_CAP) return "too many directories in archive";
+                if (mm_copy(g_dir_paths[g_dir_count], TAR_PATH_CAP, dpath, dn + 1))
+                    return "invalid directory name";
+                g_dir_modes[g_dir_count++] = mode;
+            } else {
+                if (ensure_parent_dirs(e.name) != 0) return "cannot create parent directory";
+                int fd = sy_open(e.name, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                if (fd < 0) return "cannot create output file";
+                int wr = (e.size > 0) ? sy_write_all(fd, e.data, e.size) : 0;
+                int cl = sy_close(fd);
+                if (wr || cl) return "cannot write output file";
+                if (sy_chmod(e.name, mode) != 0) return "cannot chmod output file";
+            }
+        }
+    }
+    return "missing two zero blocks";
+}
+
+static const char *add_path(struct tar_writer *w, const char *path, int verbose) {
+    sy_stat_t st;
+    if (sy_lstat(path, &st) != 0) return "cannot stat input path";
+    if (!tar_path_safe(path)) return "unsafe input path";
+    if (st.kind == 'd') {
+        char dname[TAR_PATH_CAP];
+        long n = tx_len(path, TAR_PATH_CAP - 2);
+        if (n <= 0 || mm_copy(dname, sizeof dname, path, n)) return "input path too long";
+        if (dname[n - 1] != '/') dname[n++] = '/';
+        dname[n] = 0;
+        if (verbose) sy_eprintf("%s\n", dname);
+        if (tar_writer_add(w, dname, 0, 0, st.mode & 07777, st.mtime, (char)TAR_TYPE_DIR, 0) != TAR_OK)
+            return "archive buffer overflow";
+        int wk = -1;
+        if (fsx_walk_open(&wk, path, 0, 0) != 0) return "cannot walk directory";
+        const char *rel = 0;
+        int kind = 0;
+        const char *err = 0;
+        while (!err && fsx_walk_next(wk, &rel, &kind) == 1) {
+            char child[TAR_PATH_CAP];
+            if (fsx_join(child, sizeof child, path, rel) <= 0) { err = "child path too long"; break; }
+            sy_stat_t cst;
+            if (sy_lstat(child, &cst) != 0) { err = "cannot stat child"; break; }
+            if (cst.kind == 'd') {
+                long cn = tx_len(child, TAR_PATH_CAP - 2);
+                if (cn <= 0) { err = "child path too long"; break; }
+                if (child[cn - 1] != '/') { child[cn++] = '/'; child[cn] = 0; }
+                if (verbose) sy_eprintf("%s\n", child);
+                if (tar_writer_add(w, child, 0, 0, cst.mode & 07777, cst.mtime, (char)TAR_TYPE_DIR, 0) != TAR_OK)
+                    err = "archive buffer overflow";
+            } else if (cst.kind == 'f') {
+                int fd = sy_open_read(child);
+                if (fd < 0) { err = "cannot open input file"; break; }
+                long fn = read_all_fd(fd, g_file_buf, TAR_BUF_MAX);
+                sy_close(fd);
+                if (fn < 0) { err = "input file exceeds archive limit"; break; }
+                if (verbose) sy_eprintf("%s\n", child);
+                if (tar_writer_add(w, child, g_file_buf, fn, cst.mode & 07777, cst.mtime, (char)TAR_TYPE_REG, 0) != TAR_OK)
+                    err = "archive buffer overflow";
+            }
+        }
+        fsx_walk_close(wk);
+        return err;
+    } else if (st.kind == 'f') {
+        int fd = sy_open_read(path);
+        if (fd < 0) return "cannot open input file";
+        long fn = read_all_fd(fd, g_file_buf, TAR_BUF_MAX);
+        sy_close(fd);
+        if (fn < 0) return "input file exceeds archive limit";
+        if (verbose) sy_eprintf("%s\n", path);
+        if (tar_writer_add(w, path, g_file_buf, fn, st.mode & 07777, st.mtime, (char)TAR_TYPE_REG, 0) != TAR_OK)
+            return "archive buffer overflow";
+        return 0;
+    }
+    return "unsupported input file type";
+}
+
+int main(int argc, char **argv) {
+    int mode = 0; /* 'c', 'x', 't' */
+    int verbose = 0;
+    const char *archive = 0;
+    const char *chdir_to = 0;
+    int first_arg = 1;
+
+    while (first_arg < argc && argv[first_arg][0] == '-' && argv[first_arg][1] != 0) {
+        const char *a = argv[first_arg];
+        if (tx_eqz(a, "--")) { first_arg++; break; }
+        for (int i = 1; a[i]; i++) {
+            char c = a[i];
+            if (c == 'c' || c == 'x' || c == 't') {
+                if (mode && mode != c) return fail("specify only one of -c, -x, -t");
+                mode = c;
+            } else if (c == 'v') {
+                verbose = 1;
+            } else if (c == 'f') {
+                if (a[i + 1]) { archive = a + i + 1; break; }
+                if (first_arg + 1 >= argc) return fail("-f requires an archive path");
+                archive = argv[++first_arg];
+                break;
+            } else if (c == 'C') {
+                if (a[i + 1]) { chdir_to = a + i + 1; break; }
+                if (first_arg + 1 >= argc) return fail("-C requires a directory");
+                chdir_to = argv[++first_arg];
+                break;
+            } else {
+                return fail("usage: tar (-c|-x|-t) [-v] [-f FILE] [-C DIR] [PATH...]");
+            }
+        }
+        first_arg++;
+    }
+    if (!mode) return fail("usage: tar (-c|-x|-t) [-v] [-f FILE] [-C DIR] [PATH...]");
+
+    int sig = sy_sig_ignore(SIGPIPE);
+    if (sig < 0 && sig != -EINVAL && sig != -ENOSYS) return fail("cannot ignore SIGPIPE");
+
+    int use_file = archive && !tx_eqz(archive, "-");
+
+    if (mode == 'c') {
+        if (first_arg >= argc) return fail("-c requires at least one input path");
+        int out_fd = 1;
+        if (use_file) {
+            out_fd = sy_open(archive, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (out_fd < 0) return fail("cannot create archive file");
+        }
+        if (chdir_to && sy_chdir(chdir_to) != 0) {
+            if (use_file) sy_close(out_fd);
+            return fail("cannot chdir");
+        }
+        struct tar_writer w;
+        tar_writer_init(&w, g_buf, TAR_BUF_MAX);
+        for (int i = first_arg; i < argc; i++) {
+            const char *err = add_path(&w, argv[i], verbose);
+            if (err) {
+                if (use_file) sy_close(out_fd);
+                return fail(err);
+            }
+        }
+        if (tar_writer_finish(&w) != TAR_OK) {
+            if (use_file) sy_close(out_fd);
+            return fail("cannot finalize archive");
+        }
+        int wr = sy_write_all(out_fd, g_buf, w.pos);
+        int cl = use_file ? sy_close(out_fd) : 0;
+        if (wr || cl) return fail("cannot write archive");
+        return 0;
+    }
+
+    int in_fd = 0;
+    if (use_file) {
+        sy_stat_t st;
+        if (sy_stat(archive, &st) || st.kind != 'f') return fail("expected a regular archive file");
+        in_fd = sy_open_read(archive);
+        if (in_fd < 0) return fail("cannot open archive file");
+    }
+    long len = read_all_fd(in_fd, g_buf, TAR_BUF_MAX + 1);
+    if (use_file) sy_close(in_fd);
+    if (len < 0) return fail(len == -2 ? "archive exceeds 4194304 bytes" : "cannot read archive");
+    if (chdir_to && sy_chdir(chdir_to) != 0) return fail("cannot chdir");
+    const char *err = process_archive(len, mode == 'x', verbose);
+    if (err) return fail(err);
+    return 0;
+}

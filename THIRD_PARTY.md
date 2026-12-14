@@ -25,3 +25,9 @@ binary is included.
 
 System call numbers, socket constants and loader flags in `std/sys` and
 `pkgs/sysx` describe the Linux, XNU and Windows platform interfaces.
+
+## POSIX ustar tar (`ports/tar`)
+
+`ports/tar/tar.cx` is a clean-room implementation of POSIX.1-1988 ustar
+(`-c`/`-x`/`-t`/`-f`/`-C`/`-v`) licensed under MIT OR Apache-2.0. No GPL or
+third-party tar source code is used.
