@@ -163,3 +163,13 @@ PIN=$(openssl x509 -in /tmp/px-cert.pem -outform DER | sha256sum | awk '{print $
   - `lnx/x86_64`: full unit + loopback E2E verified on `v0.5.124` and floor `unisacc v0.2.16` compile-green (`ports-native`).
   - `win/x86_64` (P2w): `px.exe` client built with signed `cx v0.5.127`; unit suites, P1/P2a loopback E2E and a Defender scan run natively in the `px Windows` workflow. Server-side features are not supported on Windows yet; see `COMPATIBILITY.md`. `px.exe` is unsigned until the Authenticode step lands.
   - `osx/*` and `lnx/arm64`: untested natively yet; macOS/Windows CA store integration is deferred beyond P2a (use `?ca=` or `?pin=`).
+
+## Known issues in earlier versions
+
+- **HTTP/2 header values over 1024 bytes were cut (fixed in `proxy.h2` 0.4.0).** From cx-pkgs
+  commit 73cdf39 (P3b-1) until `proxy.h2` 0.4.0, the HTTP/2 headers `px` sends on an outbound
+  HTTP/2 CONNECT or gRPC hop were cut to their first 1024 bytes without an error. Only values
+  longer than 1024 bytes were affected; in practice that is a long `proxy-authorization`
+  (`user:pass` in the hop URL over about 760 bytes) or a very long `:authority`/`:path`. The peer
+  received a wrong value, so the hop's authentication failed or reached the wrong target. Header
+  values up to 1024 bytes, HTTP/1.1, WebSocket and the other transports were not affected.

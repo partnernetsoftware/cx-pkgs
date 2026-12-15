@@ -10,7 +10,7 @@ English | [中文](README_zh.md)
 - **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
   - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https` / `pageclass`
   - `crypto.*`: `bn` / `ct` / `sha256` / `b64` / `der` / `aes` / `gcm` / `chacha20poly1305` / `hkdf` / `x25519` / `p256` / `rsa` / `x509` / `record` / `tls13` (migrated from `unisacc` `ext/crypto`; `tls13` and `x509` are the ones `http.tlsconn` and `http.x509chain` stand on), plus `bech32` (BIP-173) and `scrypt` (RFC 7914 scrypt and PBKDF2-HMAC-SHA-256), used by `apps/cxvault`
-  - `net.*`: `ws` (RFC 6455 WebSocket over an fd) / `wsframe` (the one WebSocket handshake and frame codec, shared with `proxy.ws`) / `httpd`
+  - `net.*`: `ws` (RFC 6455 WebSocket over an fd) / `wsframe` (the one WebSocket handshake and frame codec, shared with `proxy.ws`) / `hpack` (the one RFC 7541 HPACK codec) / `h2frame` (RFC 9113 frame header, SETTINGS checks, padding, flood counters), both shared with `proxy.h2` / `httpd`
   - `sec.*`: `redact` (redaction of logs, URLs and credentials)
   - `workspace.*`: `cxrootwalk` (finds the nearest `cxroot.tsv` upwards)
   - `fmt.*`: `numfmt` (number and compact-unit formatting)
@@ -259,6 +259,16 @@ Verification: `cx apps/cxkv/tests/check-cxkv.cx --` (offline).
 `net.wsframe` holds the only RFC 6455 handshake, frame-header and masking code; `net.ws` (blocking
 fd API) and `proxy.ws` (streaming codec) both call it. `http.https` makes its request through
 `http.httpc`, the only TLS 1.3 HTTP client. Public symbols and signatures are unchanged.
+
+`net.hpack` and `net.h2frame` hold the only HPACK and HTTP/2 frame-layer code; `proxy.h2` calls them
+(`proxy.h2` 0.4.0). Behaviour changes in `proxy.h2` 0.4.0:
+- the HPACK dynamic table keeps every entry its size allows (up to 124 at 4096 bytes); a peer
+  that filled it with small entries was answered with COMPRESSION_ERROR;
+- header values longer than 1024 bytes are sent whole (they were cut at 1024);
+- after the peer lowers SETTINGS_HEADER_TABLE_SIZE the next header block starts with a dynamic
+  table size update (RFC 7541 sec.4.2);
+- a PADDED or PRIORITY frame too short for those fields is a FRAME_SIZE_ERROR (it was a
+  PROTOCOL_ERROR).
 
 Behaviour changes in `net.ws` 0.2.0 (RFC 6455 requirements, a security fix):
 
