@@ -41,7 +41,7 @@ scope and offline checks. `apps/` is reserved for original applications.
 | `ports/fd` | File finder on `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` (`-g -i -t -e -d`) | `cx ports/fd/tests/check-fd.cx --` |
 | `ports/jq-lite` | Small JSON query CLI on `pkgs/json` (`.`, `.a.b[0]`, `.[]`, `keys`, `length`, `-r -c`) | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
 | `ports/curl` | Direct HTTP/1.1 GET with optional redirects using `http.httpc` | `cx ports/curl/tests/check-curl.cx --` |
-| `pkgs/regex` | Linear-time Pike VM regex engine (`O(M*N)`, captures, `RX_ICASE`, `RX_MULTILINE`; POSIX ERE with leftmost-longest spans for awk; BRE spans, groups and back-reference spans for sed) | `cx pkgs/regex/check-regex.cx --`, `cx pkgs/regex/check-regex-ere.cx --`, `cx pkgs/regex/check-regex-spans.cx --` |
+| `pkgs/regex` | Linear-time Pike VM regex engine (`O(M*N)`, captures, `RX_ICASE`, `RX_MULTILINE`; POSIX ERE with leftmost-longest spans for awk; BRE spans, groups and back-reference spans for sed; a lazy DFA that tells whether a record or which line matches) | `cx pkgs/regex/check-regex.cx --`, `cx pkgs/regex/check-regex-ere.cx --`, `cx pkgs/regex/check-regex-spans.cx --`, `cx pkgs/regex/check-regex-dfa.cx --` |
 | `pkgs/ignore` | Reusable `.gitignore` loader and matcher (root/nested, `!` negation, `dir/`) | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | Bounded `stat` wrapper (`size`/`mtime`/`mode`/`kind`) and `max_depth`-pruning walker | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | Bounded JSON parser and emitter (depth/node caps, byte-offset errors, big numbers, `\uXXXX`) | `cx pkgs/json/check-json.cx --` |
@@ -162,8 +162,9 @@ Verification: `cx apps/cxsed/tests/check-cxsed.cx --` (offline).
 It implements BREs with back-references, EREs and fixed strings, pattern lists from `-e`, `-f`
 and the operand (with null patterns), the options `-c -l -q -i -n -s -v -x`, file name prefixes,
 standard input and `-`, and the standard's exit statuses. REs come from `pkgs/regex` (the
-required-literal prefilter; back-reference patterns are pre-tested with each `\N` widened to
-`.*`). Bytes are characters (POSIX locale). `ports/grep` is a separate GNU-style port.
+required-literal prefilter; patterns without a literal are searched a block at a time by the
+lazy DFA; back-reference patterns are pre-tested with each `\N` widened to `.*`). Bytes are
+characters (POSIX locale). `ports/grep` is a separate GNU-style port.
 See [apps/cxgrep/README.md](apps/cxgrep/README.md).
 Verification: `cx apps/cxgrep/tests/check-cxgrep.cx --` (offline).
 

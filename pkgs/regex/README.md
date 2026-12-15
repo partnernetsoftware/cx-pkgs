@@ -191,6 +191,53 @@ API:
 first-byte sets on hand-picked patterns and runs the on/off differential (default 3000
 patterns of seed 1).
 
+## Lazy DFA
+
+For programs without back-references (every Pike program), a lazy DFA answers two questions without the Pike engine:
+- does a record match;
+- where is the first line that matches.
+
+Whether a match exists does not depend on the engine's priorities, so these answers are exact. Spans stay with the Pike engine (`rx_search` captures, `rx_ere_find_longest`, `rx_match_span`); callers use the DFA to skip records that cannot match.
+
+### Construction
+- **Byte classes:** the 256 bytes are split into classes that no consuming instruction tells apart. Word bytes and `'\n'` are kept apart too, for the assertions.
+- **States:** a state is a sorted set of program counters before their closure, plus the left context. The left context is one of:
+  - the start of the record;
+  - after `'\n'`;
+  - after a word byte;
+  - after another byte.
+- **Transitions:** a transition on a class, or on the end of the record, takes the closure. Its assertions use the Pike rules:
+  - `^` at the start, or after `'\n'` under `RX_MULTILINE`;
+  - `$` at the end, or before `'\n'` under `RX_MULTILINE`;
+  - word edges, from the word-ness of the bytes on each side.
+
+  If `MATCH` is in the closure, a match ends there; the consuming instructions then step.
+- **Search mode:** program counter 0 joins every state.
+- **`RX_DFA_LINES`:** `'\n'` ends a record, and the next line starts from the start state.
+- **On demand:** states and transitions are built when first needed, in the caller's memory.
+- **Skipping:** in search mode, when every match is non-empty and starts with a byte of the first-byte set, a state with nothing under way skips to the next such byte. With up to three bytes in the set, 8-byte words are tested at once.
+
+### Limits (going past them is an error code, never growth)
+
+| Limit | Value |
+| --- | --- |
+| States of one DFA | the caller's `max_states`, at most `RX_DFA_MAX_STATES` = 65536 |
+| Memory of one DFA | `rx_dfa_size(prog, max_states)`, at most `RX_DFA_MAX_BYTES` = 256 MiB (else `RX_E_LIMIT`) |
+| When the next state does not fit | `RX_E_STATES`; the DFA stays failed (later calls answer `RX_E_STATES` at once) and the caller goes back to the Pike engine |
+| Back-reference programs | `RX_E_UNSUP` |
+
+### API
+- `long rx_dfa_size(const void *prog, int max_states)` returns the bytes for a DFA of `prog` with that state limit, or `RX_E_LIMIT`, `RX_E_UNSUP` or `RX_E_BADARG`.
+- `int rx_dfa_init(const void *prog, int mode, int max_states, void *dfa, long cap)` builds the DFA in `dfa`. `mode` is `RX_DFA_SEARCH` (a match anywhere, as `rx_search`) or `RX_DFA_FULL` (the whole record, as `rx_match`), optionally with `| RX_DFA_LINES`. `prog` must stay alive while `dfa` is used.
+- `int rx_dfa_test(void *dfa, const char *buf, long len)`: `buf` is one record. Returns 1 (it matches), 0 or `RX_E_STATES`.
+- `long rx_dfa_find_line(void *dfa, const char *buf, long len, long start)`, in LINES mode: `start` is a line start. Returns a position inside the first line at or after `start` that matches (it may be that line's `'\n'`, or `len` for a last line without one), -1 for none, or `RX_E_STATES`.
+
+`cx pkgs/regex/check-regex-dfa.cx --` compares the DFA with the Pike engine, in every mode:
+- **Hand-picked patterns** in every dialect, with `RX_ICASE`, `RX_MULTILINE`, anchors and word edges, on every string up to length 6 over the six bytes `a b B _` space and newline.
+- **Generated patterns:** 160, from a fixed seed, on every string up to length 4.
+- **Long subjects** at every alignment, for the skip.
+- **Limits:** the state cap and its failure state, the size limits, and back-reference programs.
+
 ## Library / Tooling Gaps Observed
 
 1. **Worktree `cxroot.tsv` resolution**: Running `cx` inside `.claude/worktrees/<name>` fails with `cxroot.tsv: bad DIR` because `cxroot.tsv` entries pointing to `../unisacc/...` assume checkout root depth and `cxroot.tsv` rejects absolute paths.

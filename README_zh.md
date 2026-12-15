@@ -37,7 +37,7 @@
 | `ports/fd` | 基于 `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` 的文件查找工具（`-g -i -t -e -d`） | `cx ports/fd/tests/check-fd.cx --` |
 | `ports/jq-lite` | 基于 `pkgs/json` 的轻量 JSON 查询工具（`.`、`.a.b[0]`、`.[]`、`keys`、`length`、`-r -c`） | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
 | `ports/curl` | 基于 `http.httpc` 的直连 HTTP/1.1 GET，可选择跟随重定向 | `cx ports/curl/tests/check-curl.cx --` |
-| `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`；供 awk 使用的 POSIX ERE 与最左最长匹配；供 sed 使用的 BRE 区间、子匹配与反向引用区间） | `cx pkgs/regex/check-regex.cx --`、`cx pkgs/regex/check-regex-ere.cx --`、`cx pkgs/regex/check-regex-spans.cx --` |
+| `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`；供 awk 使用的 POSIX ERE 与最左最长匹配；供 sed 使用的 BRE 区间、子匹配与反向引用区间；判定记录是否匹配、哪一行匹配的惰性 DFA） | `cx pkgs/regex/check-regex.cx --`、`cx pkgs/regex/check-regex-ere.cx --`、`cx pkgs/regex/check-regex-spans.cx --`、`cx pkgs/regex/check-regex-dfa.cx --` |
 | `pkgs/ignore` | 可复用 `.gitignore` 规则加载与匹配库（根/嵌套、`!` 取反、`dir/`） | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | 有界 `stat` 包装（`size`/`mtime`/`mode`/`kind`）与 `max_depth` 剪枝遍历 | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | 有界 JSON 解析与序列化库（深度/节点上限、偏移报错、大数、`\uXXXX`） | `cx pkgs/json/check-json.cx --` |
@@ -125,7 +125,7 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 
 `apps/cxgrep` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX grep：`cxgrep [-E|-F] [-c|-l|-q] [-insvx] [-e pattern_list]... [-f pattern_file]... [pattern_list] [file...]`。
 实现含反向引用的 BRE、ERE 与固定字符串，`-e`、`-f` 与操作数给出的模式列表（含空模式），`-c -l -q -i -n -s -v -x`，多文件名前缀，标准输入与 `-`，以及规范规定的退出状态。
-正则由 `pkgs/regex` 提供（必需字面量预筛；含反向引用的模式先用把每个 `\N` 放宽为 `.*` 的模式预检）。按字节计字符（POSIX locale）。`ports/grep` 是另一个 GNU 风格的移植。
+正则由 `pkgs/regex` 提供（必需字面量预筛；没有字面量的模式用惰性 DFA 整块查找；含反向引用的模式先用把每个 `\N` 放宽为 `.*` 的模式预检）。按字节计字符（POSIX locale）。`ports/grep` 是另一个 GNU 风格的移植。
 详见 [apps/cxgrep/README.md](apps/cxgrep/README.md)。
 验证：`cx apps/cxgrep/tests/check-cxgrep.cx --`（离线）。
 

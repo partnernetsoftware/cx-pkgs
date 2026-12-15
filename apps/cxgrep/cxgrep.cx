@@ -13,8 +13,8 @@
  *   back-references through rx_compile_bre_backref, EREs (-E) through rx_compile_ere, fixed
  *   strings (-F) as byte strings. -i is ASCII case folding; -x matches the whole line.
  * - Speed: input is read 1 MiB at a time and searched a block of lines at a time. When every
- *   pattern has a needle (a byte string each line it matches holds), only lines holding a needle
- *   are matched; see the README.
+ *   pattern has a needle (a byte string each line it matches holds) or a lazy DFA (patterns
+ *   without one, no back-references), only the lines they find are looked at; see the README.
  * - Choices the standard leaves open: -E and -F together, the last wins; -q over -l over -c; a
  *   file operand "-" is standard input, "(standard input)".
  * Exit: 0 a line was selected, 1 none, 2 an error (a file that cannot be read, a bad pattern, a
@@ -37,6 +37,10 @@ enum {
     READ_PAD = 160,               /* readable bytes after the data, for whole-word loads (> RARE_STEP + 8) */
     RARE_STEP = 32,               /* bytes per step of the rare-byte scan */
     NEEDLE_MAX = 64,              /* longest needle prefix used to find candidate lines */
+    DFA_STATES = 4096,            /* states of a pattern's lazy DFA */
+    DFA_MIN_STATES = 64,          /* fewer than this and a pattern gets no DFA */
+    DFA_BYTES_MAX = 64 << 20,     /* memory of one pattern's DFA */
+    DFA_BYTES_ALL = 256 << 20,    /* memory of all the DFAs */
     OUT_CAP = 1 << 16             /* output buffer */
 };
 
@@ -59,7 +63,9 @@ typedef struct {
     int ndscan;                   /* 0 not chosen yet, 'r' rare byte, 'h' Horspool */
     long ndrare;                  /* index of the needle's rarest byte */
     long *ndskip;                 /* Horspool shifts, 256 */
-    long next;                    /* next needle position in the block: -2 unknown, -1 none */
+    unsigned char *dfa;           /* PK_PIKE without a needle: a lazy DFA in LINES mode, or 0 */
+    int sure;                     /* a line found by the needle or the DFA is matched */
+    long next;                    /* next found position in the block: -2 unknown, -1 none */
 } pattern;
 
 static const char *g_prog = "cxgrep";
@@ -71,7 +77,8 @@ static int g_error;               /* a file could not be read, or a line could n
 static int g_selected;            /* some line was selected */
 static int g_multi;               /* more than one file operand: prefix lines with the file name */
 static unsigned char g_fold[256];
-static int g_needles;             /* every pattern has a needle: lines without one are never searched */
+static int g_finders;             /* every pattern has a needle or a DFA: lines without one are skipped */
+static long g_dfa_bytes;          /* memory given to DFAs so far */
 static long g_freq[256];          /* byte counts of the start of the first input, to rank needle bytes */
 static long g_freq_n;             /* bytes counted; 0 before the first input */
 
@@ -407,6 +414,30 @@ static void set_needle(pattern *p) {
     if (n <= 0 || !lit) return;
     p->nd = lit;
     p->ndlen = n < NEEDLE_MAX ? n : NEEDLE_MAX;
+    p->sure = p->ndwhole && !g_x;
+}
+
+/* A pattern without a needle and without back-references gets a lazy DFA of pkgs/regex, which
+   finds the next line it matches (LINES mode; FULL under -x). Within DFA_BYTES_MAX for the
+   pattern and DFA_BYTES_ALL for all of them, else none. */
+static void set_dfa(pattern *p) {
+    int states = DFA_STATES;
+    long size = -1;
+    if (p->kind != PK_PIKE || p->nd) return;
+    while (states >= DFA_MIN_STATES) {
+        size = rx_dfa_size(p->prog, states);
+        if (size > 0 && size <= DFA_BYTES_MAX && g_dfa_bytes + size <= DFA_BYTES_ALL) break;
+        states /= 2;
+    }
+    if (states < DFA_MIN_STATES) return;
+    p->dfa = (unsigned char *)xalloc(size);
+    if (rx_dfa_init(p->prog, RX_DFA_LINES | (g_x ? RX_DFA_FULL : RX_DFA_SEARCH), states, p->dfa, size) != RX_OK) {
+        mm_free(p->dfa);
+        p->dfa = 0;
+        return;
+    }
+    g_dfa_bytes += size;
+    p->sure = 1;
 }
 
 /* Choose how to look for P's needle, from the byte counts of the first input: a needle byte
@@ -574,7 +605,10 @@ static long find_byte(const pattern *p, const unsigned char *s, long i, long e) 
     }
 }
 
+/* the next position at or after I in a line P matches (the DFA), or where P's needle lies;
+   -1 for none, RX_E_STATES when the DFA ran out of states */
 static long find_needle(const pattern *p, const unsigned char *s, long i, long e) {
+    if (p->dfa) return rx_dfa_find_line(p->dfa, (const char *)s, e, i);
     if (p->ndlen == 1) return find_byte(p, s, i, e);
     return p->ndscan == 'r' ? find_rare(p, s, i, e) : find_horspool(p, s, i, e);
 }
@@ -644,42 +678,50 @@ static int skip_lines(const unsigned char *s, long i, long e) {
 static int search_lines(const unsigned char *s, long b, long e) {
     long cur = b;
     int k, r;
-    if (!g_needles) {
+    if (g_finders) {
+        if (!g_freq_n) {
+            long n = e - b < 65536 ? e - b : 65536, j;
+            for (j = 0; j < n; j++) g_freq[s[b + j]]++;
+            g_freq_n = n;
+            for (k = 0; k < g_npats; k++) if (g_pats[k].nd) choose_scan(&g_pats[k]);
+        }
+        for (k = 0; k < g_npats; k++) g_pats[k].next = -2;
         while (cur < e) {
-            long nl = find_nl(s, cur, e);
+            long cand = -1, ls, nl;
+            int sure = 0;
+            for (k = 0; k < g_npats; k++) {
+                pattern *p = &g_pats[k];
+                if (p->next == -2 || (p->next >= 0 && p->next < cur)) p->next = find_needle(p, s, cur, e);
+                if (p->next == RX_E_STATES) break;
+                if (p->next >= 0 && (cand < 0 || p->next < cand)) cand = p->next;
+            }
+            if (k < g_npats) {
+                /* a DFA ran out of states: the lines from CUR on, and the rest of the run, go
+                   line by line */
+                g_finders = 0;
+                break;
+            }
+            if (cand < 0) return skip_lines(s, cur, e);
+            for (ls = cand; ls > cur && s[ls - 1] != '\n'; ls--) {}
+            if (ls > cur && skip_lines(s, cur, ls)) return 1;
+            nl = find_nl(s, cand, e);
             g_lineno++;
-            r = selected(s + cur, nl - cur, g_name);
+            /* a line the DFA found, or that holds a needle that is the whole pattern (without -x),
+               is a match: no need to run the matchers */
+            for (k = 0; k < g_npats && !sure; k++) sure = g_pats[k].next == cand && g_pats[k].sure;
+            r = sure ? !g_v : selected(s + ls, nl - ls, g_name);
             if (r < 0) return -1;
-            if (r && take_line(s + cur, nl - cur)) return 1;
+            if (r && take_line(s + ls, nl - ls)) return 1;
             cur = nl + 1;
         }
-        return 0;
+        if (cur >= e) return 0;
     }
-    if (!g_freq_n) {
-        long n = e - b < 65536 ? e - b : 65536, j;
-        for (j = 0; j < n; j++) g_freq[s[b + j]]++;
-        g_freq_n = n;
-        for (k = 0; k < g_npats; k++) choose_scan(&g_pats[k]);
-    }
-    for (k = 0; k < g_npats; k++) g_pats[k].next = -2;
     while (cur < e) {
-        long cand = -1, ls, nl;
-        int whole = 0;
-        for (k = 0; k < g_npats; k++) {
-            pattern *p = &g_pats[k];
-            if (p->next == -2 || (p->next >= 0 && p->next < cur)) p->next = find_needle(p, s, cur, e);
-            if (p->next >= 0 && (cand < 0 || p->next < cand)) cand = p->next;
-        }
-        if (cand < 0) return skip_lines(s, cur, e);
-        for (ls = cand; ls > cur && s[ls - 1] != '\n'; ls--) {}
-        if (ls > cur && skip_lines(s, cur, ls)) return 1;
-        nl = find_nl(s, cand, e);
+        long nl = find_nl(s, cur, e);
         g_lineno++;
-        /* without -x, a whole needle in the line is a match: no need to run the matchers */
-        if (!g_x) for (k = 0; k < g_npats && !whole; k++) whole = g_pats[k].next == cand && g_pats[k].ndwhole;
-        r = whole ? !g_v : selected(s + ls, nl - ls, g_name);
+        r = selected(s + cur, nl - cur, g_name);
         if (r < 0) return -1;
-        if (r && take_line(s + ls, nl - ls)) return 1;
+        if (r && take_line(s + cur, nl - cur)) return 1;
         cur = nl + 1;
     }
     return 0;
@@ -812,10 +854,11 @@ int main(int argc, char **argv) {
         i++;
     }
     for (k = 0; k < g_npats; k++) compile(&g_pats[k]);
-    g_needles = g_npats > 0;
+    g_finders = g_npats > 0;
     for (k = 0; k < g_npats; k++) {
         set_needle(&g_pats[k]);
-        if (!g_pats[k].nd) g_needles = 0;
+        set_dfa(&g_pats[k]);
+        if (!g_pats[k].nd && !g_pats[k].dfa) g_finders = 0;
     }
     g_multi = argc - i > 1 && !g_q;
     if (i >= argc) search_path("-");

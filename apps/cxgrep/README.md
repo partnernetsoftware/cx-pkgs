@@ -73,6 +73,13 @@ Where the standard leaves a choice:
 
 - **Back-reference lines:** a line searched by a pattern with back-references can be at most 65536 bytes, with the library's state and work limits. A longer or too complex line is an error for that file.
 - **Multibyte locales:** not implemented; bytes are characters. `-i` folds ASCII only.
+- **Lazy DFAs:** each pattern's DFA is limited, and going past a limit never changes the output:
+
+| Limit | Value | Past it |
+| --- | --- | --- |
+| States of a pattern's DFA | 4096 (`DFA_STATES`) | the run goes on line by line |
+| Memory of a pattern's DFA | 64 MiB (`DFA_BYTES_MAX`) | fewer states, down to 64, then no DFA |
+| Memory of all DFAs | 256 MiB (`DFA_BYTES_ALL`) | later patterns get no DFA |
 
 ## Speed
 
@@ -90,12 +97,17 @@ The input is read 1 MiB at a time, and each read's complete lines are searched a
   - Otherwise the needle is found with Horspool.
   - A one-byte needle is found a word at a time.
   - Under `-i`, OR 0x20 folds both cases of a letter.
-- **Without needles:** when a pattern has no needle (a class, an alternation, a null pattern), every line is matched. Line ends are still found a word at a time.
+- **Lazy DFA:** a pattern without a needle and without back-references (a class, an alternation) gets a lazy DFA of `pkgs/regex`. It is built in LINES mode (FULL under `-x`), and finds the next line the pattern matches in the block. A line it finds is selected without the matcher.
+- **Several patterns:** the earliest line any needle or DFA finds comes first.
+- **DFA out of states:** cxgrep goes on line by line from the line it had reached, for the rest of the run. Its output is the same, with no line repeated or skipped.
+- **Without needles or DFAs:** a null pattern, a back-reference pattern without a literal, or a pattern whose DFA would pass the memory limits means every line is matched. Line ends are still found a word at a time.
 - **Output modes:** `-c`, `-l` and `-q` never build an output line.
 
 Speed against GNU grep 3.x on 60 MB of `.cx` sources (1.35 million lines, `LC_ALL=C`). Both write their output to a file, because GNU grep stops at the first match when its output is `/dev/null`.
 
 The host was shared, with a load of 10 to 20, so the figures are the lowest CPU time (user plus system) of five runs, and both programs printed the same counts. Times are in milliseconds. The figures are informational only:
+
+M3 changes only the rows without a needle (the last three): see the M3 table below.
 
 | Pattern | M1 (line at a time) | M2 (needles) | GNU grep | M2 / GNU |
 | --- | --- | --- | --- | --- |
@@ -110,11 +122,23 @@ The host was shared, with a load of 10 to 20, so the figures are the lowest CPU 
 | `-E 'while\|switch'` | 2669 | 2640 | 57 | 46.3 |
 | `\(ab\)\1` | 3250 | 3082 | 70 | 44.0 |
 
+M3 (lazy DFA), the same way, in another session (load 6 to 9):
+
+| Pattern | M2 | M3 | GNU grep | M3 / GNU |
+| --- | --- | --- | --- | --- |
+| `[0-9][0-9][0-9]` | 1844 | 307 | 117 | 2.6 |
+| `-E 'while\|switch'` | 2607 | 303 | 54 | 5.6 |
+| `static` (a needle, unchanged) | 126 | 131 | 60 | 2.2 |
+
+- **The DFA loop:** about 8 ns per byte built by cx, because each step's load depends on the previous one.
+- **Classes:** most bytes are skipped from a state with nothing under way. For `[0-9]...`, they are bytes outside the digits, looked at one by one.
+- **Alternation:** `while|switch` stops at every `w` and `s` (3.6% of this text, 2.2 million times). The 8-byte word test of those bytes keeps it at 5.6x; GNU grep searches for the two words themselves.
+
 Where the rest of the time goes:
 - **No match:** the time is the read plus the 32-byte scan. GNU grep scans with vector instructions. The same scan loop takes 28 ms built by cx, 17 ms with gcc -O0 and 11 ms with gcc -O2.
 - **`-F` with several words:** each word is searched on its own.
 - **`-n`:** the skipped lines are counted.
-- **Patterns without a needle:** the class and the alternation still match line by line in the engine.
+- **Patterns without a needle:** in M2 the class and the alternation matched line by line in the engine; M3 gives them the lazy DFA (table above).
 - **Back-references:** before the `.*` pre-test they took 85 s.
 
 ## Verification

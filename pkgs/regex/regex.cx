@@ -2430,3 +2430,420 @@ int rx_find_all(const void *prog, const char *buf, long len, RxSpan *out, int ma
     }
     return count;
 }
+
+/* ---------------------------------------------------------------- lazy DFA
+ *
+ * For programs without back-references: does a record match, and which is the first line that
+ * matches (README, DFA). States are built on demand from the Pike program (subset construction)
+ * into caller-owned memory with a fixed state limit; when the next state does not fit, the call
+ * returns RX_E_STATES and the DFA stays failed, so the caller goes back to the Pike engine.
+ *
+ * A state is a sorted set of program counters before their closure plus the left context (the
+ * start of the record, after '\n', after a word byte, after another byte). A transition on a byte
+ * class, or on END (the end of the record), takes the closure with the assertions decided by the
+ * left context and by that class as the right context, notes whether MATCH is in it (a match
+ * ends here), and steps the consuming instructions. In search mode program counter 0 joins every
+ * state (a match may start anywhere). In LINES mode '\n' ends the record: its column holds the
+ * END decision and leads back to the start state. A row entry is -1 (not built yet), the row
+ * offset (state * width) of the next state, or -2 - that offset when a match ends here: the scan
+ * loop tests one sign per byte.
+ * Skipping: in search mode, when every match is non-empty and starts with a byte of the program's
+ * first-byte set, a state whose set is {0} alone (nothing under way) is idle: an entry leading to
+ * it is RX_DFA_IDLE + offset, and the scan then skips to the next byte of the set and goes on
+ * from that idle state. Its left context does not matter: with a first-byte set no assertion is
+ * reachable from pc 0 before a consuming instruction (rx_find_first), so every idle state steps
+ * alike. No match can end at an END or a '\n' passed over from an idle state, since a match
+ * there would be empty.
+ */
+
+enum {
+    RX_DFA_SEARCH = 0,
+    RX_DFA_FULL   = 1,
+    RX_DFA_LINES  = 2,
+    RX_DFA_MAX_STATES = 65536,          /* hard limit on states */
+    RX_DFA_MAX_BYTES  = 268435456,      /* hard limit on a DFA's memory (256 MiB) */
+    RX_DFA_IDLE = -(1 << 30),           /* row entries below RX_DFA_IDLE / 2 lead to an idle state */
+    RX_DFA_MAGIC = 0x52584446
+};
+
+enum { RX_CTX_START = 0, RX_CTX_NL = 1, RX_CTX_WORD = 2, RX_CTX_OTHER = 3 };
+
+typedef struct {
+    int magic;
+    int mode;
+    int failed;
+    int nstates;
+    int max_states;
+    int width;            /* byte classes + 1 (END) */
+    int ninsts;
+    int hash_cap;         /* a power of two */
+    long arena_cap;       /* ints */
+    long arena_used;
+    const void *prog;
+    long cls_off;         /* unsigned char[256]: the class of each byte */
+    long rep_off;         /* unsigned char[width]: a byte of each class */
+    long rows_off;        /* int[max_states * width] */
+    long st_off;          /* int[max_states * 3]: arena offset, set size, left context */
+    long hash_off;        /* int[hash_cap]: state + 1, 0 empty */
+    long arena_off;       /* int[arena_cap]: the sets */
+    long mark_off;        /* int[ninsts]: generation marks */
+    long stack_off;       /* int[ninsts + 8]: closure stack */
+    long set_off;         /* int[ninsts + 1]: the set being built */
+    long first_off;       /* unsigned char[256]: 1 for the bytes a match can start with */
+    int skip;             /* idle states skip to the next byte of the first-byte set */
+    int nfirst;           /* bytes in the first-byte set when at most 3 (else 0) */
+    unsigned char firstb[3];
+    int gen;
+} RxDfa;
+
+#define RX_DFA_AT(d, off, type) ((type *)((unsigned char *)(d) + (d)->off))
+
+static long rx_dfa_align(long n) { return (n + 15) & ~15L; }
+
+static int rx_dfa_ctx_of(int b);
+static int rx_dfa_takes(const RxProgHdr *hdr, const RxInst *ins, const RxClass *classes, int b);
+
+/* Split the 256 bytes into classes that no consuming instruction, no left context and no '\n'
+   rule tells apart: CLS[b] is the class of byte b, REP[c] a byte of class c. The number of
+   classes. */
+static int rx_dfa_classes(const RxProgHdr *hdr, unsigned char *cls, unsigned char *rep) {
+    const RxInst *insts = (const RxInst *)((const unsigned char *)hdr + hdr->inst_off);
+    const RxClass *classes = (const RxClass *)((const unsigned char *)hdr + hdr->cls_off);
+    int n = hdr->ninsts, nclass = 0, b, pc;
+    for (b = 0; b < 256; b++) {
+        int j, found = -1;
+        for (j = 0; j < nclass && found < 0; j++) {
+            int c = rep[j], same = rx_dfa_ctx_of(c) == rx_dfa_ctx_of(b);
+            for (pc = 0; same && pc < n; pc++) {
+                const RxInst *ins = &insts[pc];
+                if (ins->op != RX_OP_CHAR && ins->op != RX_OP_ANY && ins->op != RX_OP_CLASS) continue;
+                same = rx_dfa_takes(hdr, ins, classes, c) == rx_dfa_takes(hdr, ins, classes, b);
+            }
+            if (same) found = j;
+        }
+        if (found < 0) {
+            found = nclass;
+            rep[nclass++] = (unsigned char)b;
+        }
+        cls[b] = (unsigned char)found;
+    }
+    return nclass;
+}
+
+/* Bytes for a DFA of PROG with MAX_STATES states, or a negative code. */
+long rx_dfa_size(const void *prog, int max_states) {
+    const RxProgHdr *hdr = (const RxProgHdr *)prog;
+    unsigned char cls[256], rep[256];
+    long n, width, total;
+    if (prog && hdr->magic == RX_BACKREF_MAGIC) return RX_E_UNSUP;
+    if (!prog || hdr->magic != 0x52585631 || max_states < 2) return RX_E_BADARG;
+    if (max_states > RX_DFA_MAX_STATES) return RX_E_LIMIT;
+    n = hdr->ninsts;
+    width = rx_dfa_classes(hdr, cls, rep) + 1;
+    total = rx_dfa_align((long)sizeof(RxDfa)) + rx_dfa_align(256) + rx_dfa_align(257) +
+            rx_dfa_align((long)max_states * width * 4) + rx_dfa_align((long)max_states * 3 * 4) +
+            rx_dfa_align((long)max_states * 2 * 4 * 2) + rx_dfa_align((long)max_states * (n + 1) * 4) +
+            3 * rx_dfa_align((n + 8) * 4) + rx_dfa_align(256);
+    if (total > RX_DFA_MAX_BYTES) return RX_E_LIMIT;
+    return total;
+}
+
+static int rx_dfa_ctx_of(int b) {
+    if (b == '\n') return RX_CTX_NL;
+    return rx_is_word(b) ? RX_CTX_WORD : RX_CTX_OTHER;
+}
+
+/* 1 when the consuming instruction INS takes byte B (the Pike engine's rule) */
+static int rx_dfa_takes(const RxProgHdr *hdr, const RxInst *ins, const RxClass *classes, int b) {
+    if (ins->op == RX_OP_CHAR) return ((hdr->flags & RX_ICASE) ? rx_lower(b) : b) == ins->arg;
+    if (ins->op == RX_OP_ANY) return ins->arg || b != '\n';
+    if (ins->op == RX_OP_CLASS) return rx_cls_has(&classes[ins->arg], b);
+    return 0;
+}
+
+int rx_dfa_init(const void *prog, int mode, int max_states, void *mem, long cap) {
+    const RxProgHdr *hdr = (const RxProgHdr *)prog;
+    const RxInst *insts;
+    const RxClass *classes;
+    RxDfa *d = (RxDfa *)mem;
+    long need = rx_dfa_size(prog, max_states), off, k;
+    unsigned char *cls, *rep;
+    int n, b, pc, nclass, hc;
+    if (need < 0) return (int)need;
+    if (!mem || cap < need || (mode & ~(RX_DFA_FULL | RX_DFA_LINES))) return mem && cap >= need ? RX_E_BADARG : RX_E_NOMEM;
+    insts = (const RxInst *)((const unsigned char *)prog + hdr->inst_off);
+    classes = (const RxClass *)((const unsigned char *)prog + hdr->cls_off);
+    n = hdr->ninsts;
+    for (pc = 0; pc < n; pc++) if (insts[pc].op == RX_OP_BACKREF) return RX_E_UNSUP;
+    mm_fill(d, (long)sizeof(RxDfa), 0, (long)sizeof(RxDfa));
+    d->magic = RX_DFA_MAGIC;
+    d->mode = mode;
+    d->max_states = max_states;
+    d->ninsts = n;
+    d->prog = prog;
+    off = rx_dfa_align((long)sizeof(RxDfa));
+    d->cls_off = off; off += rx_dfa_align(256);
+    d->rep_off = off; off += rx_dfa_align(257);
+    cls = RX_DFA_AT(d, cls_off, unsigned char);
+    rep = RX_DFA_AT(d, rep_off, unsigned char);
+    nclass = rx_dfa_classes(hdr, cls, rep);
+    d->width = nclass + 1;
+    for (hc = 16; hc < 2 * max_states; hc *= 2) {}
+    d->hash_cap = hc;
+    d->rows_off = off; off += rx_dfa_align((long)max_states * d->width * 4);
+    d->st_off = off; off += rx_dfa_align((long)max_states * 3 * 4);
+    d->hash_off = off; off += rx_dfa_align((long)hc * 4);
+    d->arena_cap = (long)max_states * (n + 1);
+    d->arena_off = off; off += rx_dfa_align(d->arena_cap * 4);
+    d->mark_off = off; off += rx_dfa_align((long)(n + 8) * 4);
+    d->stack_off = off; off += rx_dfa_align((long)(n + 8) * 4);
+    d->set_off = off; off += rx_dfa_align((long)(n + 8) * 4);
+    d->first_off = off; off += rx_dfa_align(256);
+    {
+        unsigned char *first = RX_DFA_AT(d, first_off, unsigned char);
+        for (b = 0; b < 256; b++) first[b] = (unsigned char)((hdr->first[b >> 3] >> (b & 7)) & 1);
+        d->skip = !(mode & RX_DFA_FULL) && hdr->first_kind != RX_FIRST_NONE;
+        d->nfirst = 0;
+        for (b = 0; b < 256; b++) {
+            if (!first[b]) continue;
+            if (d->nfirst == 3) { d->nfirst = -1; break; }
+            if (d->nfirst >= 0) d->firstb[d->nfirst++] = (unsigned char)b;
+        }
+        if (d->nfirst < 0) d->nfirst = 0;
+    }
+    if (off > cap) return RX_E_NOMEM;
+    mm_fill(RX_DFA_AT(d, hash_off, int), (long)hc * 4, 0, (long)hc * 4);
+    mm_fill(RX_DFA_AT(d, mark_off, int), (long)(n + 8) * 4, 0, (long)(n + 8) * 4);
+    for (k = 0; k < (long)max_states * d->width; k++) RX_DFA_AT(d, rows_off, int)[k] = -1;
+    return RX_OK;
+}
+
+/* The state for SET[0..count) with left context CTX: found or added; -1 when the limits are hit. */
+static int rx_dfa_state(RxDfa *d, const int *set, int count, int ctx) {
+    int *hash = RX_DFA_AT(d, hash_off, int), *st = RX_DFA_AT(d, st_off, int);
+    int *arena = RX_DFA_AT(d, arena_off, int);
+    /* the hash covers the set only: states that differ only in their left context share a probe
+       chain, and the context comparison below tells them apart */
+    unsigned long h = 1469598103934665603UL;
+    int k, slot, s;
+    for (k = 0; k < count; k++) h = (h ^ (unsigned long)set[k]) * 1099511628211UL;
+    slot = (int)(h & (unsigned long)(d->hash_cap - 1));
+    for (;;) {
+        s = hash[slot] - 1;
+        if (s < 0) break;
+        if (st[s * 3 + 1] == count && st[s * 3 + 2] == ctx) {
+            const int *have = arena + st[s * 3];
+            for (k = 0; k < count && have[k] == set[k]; k++) {}
+            if (k == count) return s;
+        }
+        slot = (slot + 1) & (d->hash_cap - 1);
+    }
+    if (d->nstates >= d->max_states || d->arena_used + count > d->arena_cap) return -1;
+    s = d->nstates++;
+    st[s * 3] = (int)d->arena_used;
+    st[s * 3 + 1] = count;
+    st[s * 3 + 2] = ctx;
+    for (k = 0; k < count; k++) arena[d->arena_used + k] = set[k];
+    d->arena_used += count;
+    hash[slot] = s + 1;
+    return s;
+}
+
+/* The start state: {0} at the start of a record */
+static int rx_dfa_start(RxDfa *d) {
+    int zero = 0;
+    if (d->nstates > 0) return 0;
+    return rx_dfa_state(d, &zero, 1, RX_CTX_START);
+}
+
+/* Build the transition of state S on column COL (a byte class, or width - 1 for END) and store
+   its row entry in *OUT: RX_OK, or RX_E_STATES. */
+static int rx_dfa_build(RxDfa *d, int s, int col, int *out) {
+    const RxProgHdr *hdr = (const RxProgHdr *)d->prog;
+    const RxInst *insts = (const RxInst *)((const unsigned char *)d->prog + hdr->inst_off);
+    const RxClass *classes = (const RxClass *)((const unsigned char *)d->prog + hdr->cls_off);
+    int *st = RX_DFA_AT(d, st_off, int), *arena = RX_DFA_AT(d, arena_off, int);
+    int *mark = RX_DFA_AT(d, mark_off, int), *stack = RX_DFA_AT(d, stack_off, int);
+    int *set = RX_DFA_AT(d, set_off, int);
+    int n = d->ninsts, endcol = d->width - 1, ctx = st[s * 3 + 2], count = st[s * 3 + 1];
+    int is_end = col == endcol, b = is_end ? -1 : RX_DFA_AT(d, rep_off, unsigned char)[col];
+    int lines_nl = (d->mode & RX_DFA_LINES) && b == '\n';
+    int full = (d->mode & RX_DFA_FULL) != 0, multi = (hdr->flags & RX_MULTILINE) != 0;
+    int left_word = ctx == RX_CTX_WORD, right_word = b >= 0 && !lines_nl && rx_is_word(b);
+    int at_end = is_end || lines_nl, matched = 0, top = 0, k, next, nset = 0, entry;
+    const int *from = arena + st[s * 3];
+    int gen;
+    if (++d->gen == 0x7fffffff) {
+        mm_fill(mark, (long)n * 4, 0, (long)n * 4);
+        d->gen = 1;
+    }
+    gen = d->gen;
+    /* closure: a pc is marked -gen when pushed (so the stack holds each pc once, at most N),
+       and gen once found to be a consuming instruction */
+#define RX_DFA_PUSH(p) do { int q_ = (p); \
+        if (q_ >= 0 && q_ < n && mark[q_] != gen && mark[q_] != -gen) { mark[q_] = -gen; stack[top++] = q_; } \
+    } while (0)
+    for (k = count - 1; k >= 0; k--) RX_DFA_PUSH(from[k]);
+    while (top > 0) {
+        int pc = stack[--top];
+        const RxInst *ins = &insts[pc];
+        switch (ins->op) {
+        case RX_OP_JMP: RX_DFA_PUSH(ins->x); break;
+        case RX_OP_SPLIT: RX_DFA_PUSH(ins->y); RX_DFA_PUSH(ins->x); break;
+        case RX_OP_SAVE: RX_DFA_PUSH(pc + 1); break;
+        case RX_OP_BOL:
+            if (ctx == RX_CTX_START || (multi && ctx == RX_CTX_NL)) RX_DFA_PUSH(pc + 1);
+            break;
+        case RX_OP_EOL:
+            if (at_end || (multi && b == '\n')) RX_DFA_PUSH(pc + 1);
+            break;
+        case RX_OP_WORD:
+            if (ins->arg & (1 << (2 * left_word + right_word))) RX_DFA_PUSH(pc + 1);
+            break;
+        case RX_OP_MATCH:
+            if (!full || at_end) matched = 1;
+            break;
+        default:
+            mark[pc] = gen;
+            break;
+        }
+    }
+#undef RX_DFA_PUSH
+    if (at_end) {
+        next = rx_dfa_start(d);
+    } else {
+        /* step: the set after B, in program order */
+        for (k = 0; k < n; k++)
+            if (mark[k] == d->gen && rx_dfa_takes(hdr, &insts[k], classes, b)) set[nset++] = k + 1;
+        if (!full && (nset == 0 || set[0] != 0)) {
+            int j;
+            for (j = nset; j > 0; j--) set[j] = set[j - 1];
+            set[0] = 0;
+            nset++;
+        }
+        next = rx_dfa_state(d, set, nset, rx_dfa_ctx_of(b));
+    }
+    if (next < 0) {
+        d->failed = 1;
+        return RX_E_STATES;
+    }
+    entry = next * d->width;
+    if (matched) entry = -2 - entry;
+    else if (d->skip && nset == 1 && set[0] == 0 && !at_end) entry = RX_DFA_IDLE + entry;
+    RX_DFA_AT(d, rows_off, int)[s * d->width + col] = entry;
+    *out = entry;
+    return RX_OK;
+}
+
+/* The first position at or after POS whose byte is in the first-byte set, or LEN. With at most
+   three bytes in the set, the aligned 8-byte words that lie wholly in S[0..len) are tested at
+   once: bit 8K+7 of ~(((v & 0x7f..) + 0x7f..) | v | 0x7f..) is set exactly when byte K of v is
+   zero, so the lowest flag is the answer. Other bytes are looked at one by one. */
+static long rx_dfa_skip(const RxDfa *d, const unsigned char *s, long pos, long len) {
+    const unsigned char *first = (const unsigned char *)d + d->first_off;
+    if (d->nfirst > 0) {
+        unsigned long ones = 0x0101010101010101UL, low7 = 0x7F7F7F7F7F7F7F7FUL;
+        unsigned long ra = ones * d->firstb[0], rb = ones * d->firstb[d->nfirst > 1],
+                      rc = ones * d->firstb[d->nfirst - 1];
+        while (pos < len) {
+            long a = (long)((unsigned long)(s + pos) & 7), w = pos - a;
+            if (w >= 0 && w + 8 <= len) {
+                unsigned long v = *(const unsigned long *)(s + w), x = v ^ ra, y = v ^ rb, z = v ^ rc, m;
+                m = ~(((x & low7) + low7) | x | low7) | ~(((y & low7) + low7) | y | low7) |
+                    ~(((z & low7) + low7) | z | low7);
+                m &= ~0UL << (8 * a);
+                if (m) return w + (long)(((((m & (~m + 1)) - 1) & ones) * ones) >> 56) - 1;
+                pos = w + 8;
+            } else {
+                if (first[s[pos]]) return pos;
+                pos++;
+            }
+        }
+        return len;
+    }
+    while (pos < len && !first[s[pos]]) pos++;
+    return pos;
+}
+
+static int rx_dfa_ready(RxDfa *d) {
+    if (!d || d->magic != RX_DFA_MAGIC) return RX_E_BADARG;
+    if (d->failed) return RX_E_STATES;
+    if (d->nstates == 0 && rx_dfa_start(d) < 0) { d->failed = 1; return RX_E_STATES; }
+    return RX_OK;
+}
+
+/* BUF[0..len) is one record (not LINES mode): 1 it matches, 0 not, or RX_E_STATES. */
+int rx_dfa_test(void *mem, const char *buf, long len) {
+    RxDfa *d = (RxDfa *)mem;
+    const unsigned char *s = (const unsigned char *)buf, *cls;
+    const int *rows;
+    int st = 0, w, t, rc = rx_dfa_ready(d);
+    long pos;
+    if (rc < 0) return rc;
+    if ((d->mode & RX_DFA_LINES) || (!buf && len > 0) || len < 0) return RX_E_BADARG;
+    cls = RX_DFA_AT(d, cls_off, unsigned char);
+    rows = RX_DFA_AT(d, rows_off, int);
+    w = d->width;
+    /* ST is the row offset of the state (the start state is row 0) */
+    pos = 0;
+    while (pos < len) {
+        t = rows[st + cls[s[pos]]];
+        if (t < 0) {
+            if (t == -1 && rx_dfa_build(d, st / w, cls[s[pos]], &t) < 0) return RX_E_STATES;
+            if (t < RX_DFA_IDLE / 2) {
+                st = t - RX_DFA_IDLE;
+                pos = rx_dfa_skip(d, s, pos + 1, len);
+                if (pos >= len) return 0;
+                continue;
+            }
+            if (t < -1) return 1;
+        }
+        st = t;
+        pos++;
+    }
+    t = rows[st + w - 1];
+    if (t == -1 && rx_dfa_build(d, st / w, w - 1, &t) < 0) return RX_E_STATES;
+    return t < -1;
+}
+
+/* LINES mode: BUF[start..len) holds lines that end with '\n' (the last one may end at LEN);
+   START is the start of a line. A position inside the first line that matches (its '\n', or
+   LEN for a last line without one, may be that position), -1 when none does, or RX_E_STATES. */
+long rx_dfa_find_line(void *mem, const char *buf, long len, long start) {
+    RxDfa *d = (RxDfa *)mem;
+    const unsigned char *s = (const unsigned char *)buf, *cls;
+    const int *rows;
+    int st = 0, w, t, rc = rx_dfa_ready(d);
+    long pos;
+    if (rc < 0) return rc;
+    if (!(d->mode & RX_DFA_LINES) || (!buf && len > 0) || len < 0 || start < 0 || start > len) return RX_E_BADARG;
+    cls = RX_DFA_AT(d, cls_off, unsigned char);
+    rows = RX_DFA_AT(d, rows_off, int);
+    w = d->width;
+    /* ST is the row offset of the state (the start state is row 0) */
+    pos = start;
+    while (pos < len) {
+        t = rows[st + cls[s[pos]]];
+        if (t < 0) {
+            if (t == -1 && rx_dfa_build(d, st / w, cls[s[pos]], &t) < 0) return RX_E_STATES;
+            if (t < RX_DFA_IDLE / 2) {
+                st = t - RX_DFA_IDLE;
+                pos = rx_dfa_skip(d, s, pos + 1, len);
+                if (pos >= len) return -1;
+                continue;
+            }
+            if (t < -1) return pos;
+        }
+        st = t;
+        pos++;
+    }
+    /* a last line without '\n' ends at LEN */
+    if (len > start && s[len - 1] != '\n') {
+        t = rows[st + w - 1];
+        if (t == -1 && rx_dfa_build(d, st / w, w - 1, &t) < 0) return RX_E_STATES;
+        if (t < -1) return len;
+    }
+    return -1;
+}
+
+#undef RX_DFA_AT

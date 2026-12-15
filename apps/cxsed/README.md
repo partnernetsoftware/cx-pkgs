@@ -86,6 +86,12 @@ standard (`a i q r =` take one address; `: }` and comments none).
   `.` in `s.a\.b.X.`), the escaped delimiter is the literal character.
 - Group spans for `s` come from `rx_match_span` on the leftmost-longest match. Among the
   paths that cover that span, groups follow the first one in priority order.
+- **Lazy DFA:** each RE without back-references also gets a lazy DFA of `pkgs/regex`, which
+  tells whether a pattern space matches. An address, or an `s` from the start of the pattern
+  space, runs the Pike engine only when the DFA finds a match.
+  - **Limits:** 1024 states and 4 MiB for one DFA, and 64 MiB for all of them.
+  - **Past a limit:** an RE past a limit, or whose DFA runs out of states, uses the Pike
+    engine alone, with the same results.
 
 ## Output and exit status
 

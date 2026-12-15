@@ -99,6 +99,12 @@ characters, so `/\056/` matches only a period. `\.` and the other escaped ERE ch
 stay escaped. A string used as an ERE has its escapes applied twice (once as a string
 literal), as the standard says. Compiled dynamic EREs are cached (512 at a time).
 
+Each ERE also gets a lazy DFA of `pkgs/regex` that tells whether a record matches. A pattern
+test, or a `match`/`sub`/`gsub` from the start of a string, runs the Pike engine only when the
+DFA finds a match. The limits are 1024 states and 4 MiB for one DFA, and 64 MiB for all of them.
+An ERE past a limit, or whose DFA runs out of states, uses the Pike engine alone, with the same
+results.
+
 ## Input and output
 
 - `print > file` truncates on first use and `>> file` appends. `| cmd` writes to `sh -c cmd`.
