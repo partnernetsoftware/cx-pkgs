@@ -31,10 +31,12 @@ Recipient and identity files skip empty lines and lines starting with `#`.
 
 ## Passphrases
 
-- The passphrase is read with `--passphrase-fd N` as one line from descriptor `N` (up to the
+- Without `--passphrase-fd`, `-p` opens `/dev/tty`, disables terminal echo via `sys.tty`,
+  prompts for the passphrase (and confirms it when encrypting), and restores echo before
+  continuing. If no terminal is available, `cxvault` exits 2 and suggests `--passphrase-fd N`.
+- With `--passphrase-fd N`, the passphrase is read as one line from descriptor `N` (up to the
   first LF; a CR before it is dropped), for example `cxvault -p --passphrase-fd 3 ... 3<FILE`.
-  No environment variable is read. Reading the passphrase from the terminal is not supported
-  yet: `-p` without `--passphrase-fd` exits 2 with a message saying so.
+  No environment variable is read.
 - Empty passphrases and passphrases over 4096 bytes are refused (exit 2).
 - `--passphrase-fd 0` is refused when the input also comes from stdin.
 - The work factor of a file is checked before scrypt runs, so a hostile file cannot make
