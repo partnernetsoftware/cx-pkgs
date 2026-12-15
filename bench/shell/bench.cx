@@ -1,0 +1,1694 @@
+/* bench/shell/bench.cx -- benchmark driver: the cx POSIX tool apps (apps/cxawk ... apps/cxsh)
+ * against pinned official reference binaries (GNU tools from the Ubuntu 24.04 archive .deb files,
+ * busybox from busybox.net), one row per tool, dimension and reference; never a total score.
+ *
+ *   cx bench/shell/bench.cx -- --refs DIR --out FILE [--tool NAME]... [--rounds N] [--target T]
+ *        [--version vX.Y.Z] [--host NAME] [--cold-runs N] [--corpus-mb N] [--budget-s N] [--keep]
+ *        [--refs-table F] [--tools-table F] [--cases-table F]
+ *   cx bench/shell/bench.cx -- --fetch --refs DIR [--target T] [--refs-table F]
+ *   cx bench/shell/bench.cx -- --op NAME ARG...      the pure logic, for check-bench-shell.cx
+ *
+ * Run from the repository root (the tables and apps/ are found from there).
+ * - Every artifact of the target in refs.tsv is checked against its SHA-256 (crypto.sha256) before
+ *   anything runs; a missing file or another digest is refused (exit 3), nothing is measured.
+ * - A .deb is unpacked with dpkg-deb -x into a private temporary directory; the busybox binary is
+ *   copied there.  References are run by absolute path, never through PATH.  When the GNU name
+ *   (gnu_argv0) is not the member's file name, a link with that name is made so argv[0] is it
+ *   (bash runs as sh, in its POSIX mode).
+ * - The cx app is built with $CX_DRIVER (default cx); a driver ending in .com runs as sh DRIVER.
+ * - Inputs come from a fixed-seed generator: a text corpus (--corpus-mb, default 20), a directory
+ *   tree, a file pair, a makefile and a shell script.
+ * - Per tool, an implementation that cannot start on the host (probe = the cold invocation; it
+ *   fails on an exit code outside ok_codes or on any standard error output, which is how a
+ *   dynamic loader refusal shows) is reported "unavailable" with the reason; its rows stay.
+ * - Rounds interleave the implementations: cx, gnu, busybox, cx, gnu, busybox, ...  In each slot
+ *   an implementation runs the cold invocation --cold-runs times (the slot value is the median
+ *   wall time) and the workload once (user+sys CPU and ru_maxrss from wait4).  The row value is
+ *   the median of the slot values; the raw slot values are kept.  Children are forked, and Linux
+ *   keeps the forked image's high-water mark in ru_maxrss, so peak RSS has a floor of this
+ *   driver's resident size at the fork (about 1 MiB).
+ * - Agreement: the fixed cases of cases.tsv plus the workload output; a case agrees when the exit
+ *   codes are equal and the standard outputs are equal after the tool's normalisation.
+ * - Every child has a deadline, capped by --budget-s (default 75) counted from the start, so one
+ *   invocation fits a CI step's timeout; work that no longer fits is recorded as "budget".
+ * - --out FILE: created with the header, or appended to when it already starts with that header.
+ * Exit: 0 done; 2 usage or table error; 3 an artifact refused; 4 setup failed (work directory,
+ * unpacking, results file). */
+#pragma cx use mem.heap
+#pragma cx use mem.grow
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use crypto.sha256
+
+enum {
+    EXIT_USAGE = 2, EXIT_REFUSE = 3, EXIT_SETUP = 4,
+    PATH_CAP = 2048,
+    ERR_CAP = 1024,
+    TABLE_MAX = 1 << 20,          /* bytes of one table */
+    OUTPUT_MAX = 256 << 20,       /* bytes of one captured output that is compared */
+    MAX_REFS = 32, MAX_TOOLS = 16, MAX_CASES = 512, MAX_ARGS = 64,
+    MAX_ROUNDS = 15, MAX_COLD = 50, MAX_IMPL = 3,
+    ARENA_CAP = 65536,
+    BUILD_MS = 60000, UNPACK_MS = 30000, PROBE_MS = 10000, WORK_MS = 30000, CASE_MS = 10000,
+    COLD_MS = 5000, FETCH_MS = 80000,
+    SPIN_NS = 20000000            /* reap by spinning this long before sleeping between polls */
+};
+
+/* sentinel measurement values (real values are >= 0) */
+enum { V_ERROR = -1, V_TIMEOUT = -2, V_BUDGET = -3, V_NA = -4 };
+
+enum { NORM_BYTES = 0, NORM_LF = 1, NORM_SORT = 2 };
+
+#define REFS_HEADER "name\ttarget\tkind\tversion\turl\tsha256\tmember"
+#define TOOLS_HEADER "tool\tsrc\tgnu_ref\tgnu_argv0\tbusybox_applet\tnorm\tok_codes\tinputs\tcold_args\twork_args"
+#define CASES_HEADER "tool\tcase\targs\tstdin\tfiles"
+#define RESULTS_HEADER "tool\ttarget\tdimension\tunit\tcx\treference\tref_version\tref_value\tratio\trounds\traw_cx\traw_ref\thost"
+
+typedef struct {
+    char name[64], target[32], kind[8], version[64], url[512], sha[72], member[256], file[256];
+} ref_t;
+
+typedef struct {
+    char tool[32], src[256], gnu_ref[64], argv0[32], applet[32], norm[8], ok[64], inputs[128];
+    char cold[1024], work[1024];
+} tool_t;
+
+typedef struct {
+    char tool[32], name[64], args[1024], in[2048], files[4096];
+} case_t;
+
+typedef struct {
+    unsigned char *text;   /* the file; fields NUL-terminated in place */
+    char **cell;           /* nrow * ncol */
+    int *line;             /* source line of each row */
+    int nrow, ncol;
+} tsv_t;
+
+typedef struct { int code; int timed_out; int64_t wall_ns; long cpu_ms; long rss_kb; } run_t;
+
+typedef struct {
+    int avail;                  /* starts and passes the probe */
+    char why[256];              /* why not available */
+    char label[64], version[64];
+    char exe[PATH_CAP];         /* what is executed */
+    char bin[PATH_CAP];         /* the binary measured for size */
+    char applet[32];            /* busybox applet, else empty */
+    int work_ok;                /* the workload validation run exited with an ok code */
+    int work_code;
+    char work_out[PATH_CAP];
+    long cold[MAX_ROUNDS], cpu[MAX_ROUNDS], rss[MAX_ROUNDS];
+    long size;
+    const char *link;
+    int codes[MAX_CASES];
+} impl_t;
+
+static char g_err[ERR_CAP];
+
+static ref_t g_refs[MAX_REFS];
+static int g_nrefs;
+static int g_unpacked[MAX_REFS];
+static tool_t g_tools[MAX_TOOLS];
+static int g_ntools;
+static case_t *g_cases;
+static int g_ncases;
+
+static const char *g_target = "lnx/x86_64";
+static const char *g_refdir;
+static const char *g_version = "-";
+static char g_host[128];
+static char g_work[PATH_CAP];
+static int g_rounds = 3, g_cold_runs = 10;
+static long g_corpus_mb = 20;
+static int64_t g_t0, g_budget_ns;
+static int g_have_corpus, g_have_tree, g_have_pair, g_have_mk, g_have_script, g_have_base;
+
+/* ---------------------------------------------------------------- strings */
+
+static long zlen(const char *s) { long n = 0; if (!s) return 0; while (s[n]) n++; return n; }
+
+static int zeq(const char *a, const char *b) {
+    long i = 0;
+    if (!a || !b) return 0;
+    while (a[i] && a[i] == b[i]) i++;
+    return a[i] == b[i];
+}
+
+static int zpre(const char *s, const char *p) {
+    long i = 0;
+    while (p[i]) { if (s[i] != p[i]) return 0; i++; }
+    return 1;
+}
+
+static int zsuf(const char *s, const char *p) {
+    long n = zlen(s), m = zlen(p);
+    return n >= m && zeq(s + n - m, p);
+}
+
+static int zcpy(char *d, long cap, const char *s) {
+    long n = zlen(s), i;
+    if (n + 1 > cap) { if (cap > 0) d[0] = 0; return -1; }
+    for (i = 0; i <= n; i++) d[i] = s[i];
+    return 0;
+}
+
+static const char *base_name(const char *p) {
+    long i = zlen(p);
+    while (i > 0 && p[i - 1] != '/') i--;
+    return p + i;
+}
+
+static int put(mg_buf *b, const char *s) { return mg_append(b, s, zlen(s)); }
+
+/* ---------------------------------------------------------------- values, median, order, ratio */
+
+static const char *val_str(long v, char *buf, long cap) {
+    if (v == V_ERROR) return "error";
+    if (v == V_TIMEOUT) return "timeout";
+    if (v == V_BUDGET) return "budget";
+    if (v < 0) return "n/a";
+    cx_fmt(buf, (size_t)cap, "%ld", v);
+    return buf;
+}
+
+/* The median of N values; with an even count the mean of the two middle ones (rounded down).
+   A sentinel among them (error, timeout, budget) is the result: a partial series has no median. */
+static long median(const long *v, int n) {
+    long s[64];
+    int i, j;
+    if (n <= 0 || n > 64) return V_NA;
+    for (i = 0; i < n; i++) if (v[i] < 0) return v[i];
+    for (i = 0; i < n; i++) {
+        long x = v[i];
+        for (j = i; j > 0 && s[j - 1] > x; j--) s[j] = s[j - 1];
+        s[j] = x;
+    }
+    if (n & 1) return s[n / 2];
+    return (s[n / 2 - 1] + s[n / 2]) / 2;
+}
+
+/* Slot K of the interleaved schedule: implementation K mod NIMPL in round K div NIMPL, so each
+   round runs cx, gnu, busybox in that order before the next round starts. */
+static int order_impl(int k, int nimpl) { return k % nimpl; }
+static int order_round(int k, int nimpl) { return k / nimpl; }
+
+/* CX / REF with three decimals, rounded half up; "-" when either is not a value or REF is 0. */
+static const char *ratio_str(long cx, long ref, char *buf, long cap) {
+    long m;
+    if (cx < 0 || ref <= 0) return "-";
+    m = (cx * 1000 + ref / 2) / ref;
+    cx_fmt(buf, (size_t)cap, "%ld.%03ld", m / 1000, m % 1000);
+    return buf;
+}
+
+/* One results row: 13 fields joined by tabs, a newline at the end.  An empty or missing field is
+   "-"; a tab, CR or newline inside a field becomes a space. */
+static int row_put(mg_buf *o, const char *const *f) {
+    int i;
+    for (i = 0; i < 13; i++) {
+        const char *s = f[i] && f[i][0] ? f[i] : "-";
+        long k;
+        for (k = 0; s[k]; k++) {
+            char c = s[k];
+            if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+            if (mg_push(o, c)) return -1;
+        }
+        if (mg_push(o, i == 12 ? '\n' : '\t')) return -1;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- normalisation */
+
+static int norm_parse(const char *s) {
+    if (zeq(s, "bytes")) return NORM_BYTES;
+    if (zeq(s, "lf")) return NORM_LF;
+    if (zeq(s, "sort")) return NORM_SORT;
+    return -1;
+}
+
+/* CR LF pairs become LF; other bytes are kept. */
+static int norm_lf(const unsigned char *p, long n, mg_buf *o) {
+    long i, s = 0;
+    for (i = 0; i + 1 < n; i++) {
+        if (p[i] == '\r' && p[i + 1] == '\n') {
+            if (mg_append(o, p + s, i - s)) return -1;
+            s = i + 1;
+        }
+    }
+    return mg_append(o, p + s, n - s);
+}
+
+static int line_cmp(const unsigned char *b, long ao, long al, long bo, long bl) {
+    long i, m = al < bl ? al : bl;
+    for (i = 0; i < m; i++) if (b[ao + i] != b[bo + i]) return b[ao + i] < b[bo + i] ? -1 : 1;
+    return al < bl ? -1 : al > bl ? 1 : 0;
+}
+
+/* lf, then the lines sorted by bytes (a last line without a newline gets one). */
+static int norm_sort(const unsigned char *p, long n, mg_buf *o) {
+    mg_buf t;
+    long nl = 0, i, s, k, w;
+    long *off, *len, *idx, *tmp;
+    mg_init(&t);
+    if (norm_lf(p, n, &t)) { mg_free(&t); return -1; }
+    for (i = 0; i < t.len; i++) if (t.data[i] == '\n') nl++;
+    if (t.len > 0 && t.data[t.len - 1] != '\n') nl++;
+    off = (long *)mm_alloc((nl + 1) * (long)sizeof(long));
+    len = (long *)mm_alloc((nl + 1) * (long)sizeof(long));
+    idx = (long *)mm_alloc((nl + 1) * (long)sizeof(long));
+    tmp = (long *)mm_alloc((nl + 1) * (long)sizeof(long));
+    if (!off || !len || !idx || !tmp) { mm_free(off); mm_free(len); mm_free(idx); mm_free(tmp); mg_free(&t); return -1; }
+    k = 0; s = 0;
+    for (i = 0; i < t.len; i++) if (t.data[i] == '\n') { off[k] = s; len[k] = i - s; k++; s = i + 1; }
+    if (s < t.len) { off[k] = s; len[k] = t.len - s; k++; }
+    for (i = 0; i < nl; i++) idx[i] = i;
+    /* bottom-up merge sort of the line indices (stable) */
+    for (w = 1; w < nl; w *= 2) {
+        long lo;
+        for (lo = 0; lo < nl; lo += 2 * w) {
+            long mid = lo + w < nl ? lo + w : nl, hi = lo + 2 * w < nl ? lo + 2 * w : nl;
+            long a = lo, b = mid, d = lo;
+            while (a < mid && b < hi)
+                tmp[d++] = line_cmp(t.data, off[idx[b]], len[idx[b]], off[idx[a]], len[idx[a]]) < 0 ? idx[b++] : idx[a++];
+            while (a < mid) tmp[d++] = idx[a++];
+            while (b < hi) tmp[d++] = idx[b++];
+        }
+        { long *x = idx; idx = tmp; tmp = x; }
+    }
+    for (i = 0; i < nl; i++) {
+        if (mg_append(o, t.data + off[idx[i]], len[idx[i]]) || mg_push(o, '\n')) { nl = -1; break; }
+    }
+    mm_free(off); mm_free(len); mm_free(idx); mm_free(tmp); mg_free(&t);
+    return nl < 0 ? -1 : 0;
+}
+
+/* O := the normalised form of P[0..N) under RULE; 0, or -1 (bad rule, no memory). */
+static int norm_apply(int rule, const unsigned char *p, long n, mg_buf *o) {
+    if (rule == NORM_BYTES) return mg_append(o, p, n);
+    if (rule == NORM_LF) return norm_lf(p, n, o);
+    if (rule == NORM_SORT) return norm_sort(p, n, o);
+    return -1;
+}
+
+/* 1 when the exit codes are equal and the outputs are equal after RULE, else 0; -1 on no memory */
+static int agree(int rule, const unsigned char *a, long an, int ac, const unsigned char *b, long bn, int bc) {
+    mg_buf x, y;
+    int eq;
+    if (ac != bc) return 0;
+    mg_init(&x); mg_init(&y);
+    if (norm_apply(rule, a, an, &x) || norm_apply(rule, b, bn, &y)) { mg_free(&x); mg_free(&y); return -1; }
+    eq = x.len == y.len && (x.len == 0 || mm_same(x.data, y.data, x.len));
+    mg_free(&x); mg_free(&y);
+    return eq;
+}
+
+static int agree_files(int rule, const char *fa, int ac, const char *fb, int bc) {
+    unsigned char *a = 0, *b = 0;
+    int64_t an = 0, bn = 0;
+    int r;
+    if (sy_read_file(fa, &a, &an, OUTPUT_MAX) < 0) return 0;
+    if (sy_read_file(fb, &b, &bn, OUTPUT_MAX) < 0) { mm_free(a); return 0; }
+    r = agree(rule, a, (long)an, ac, b, (long)bn, bc);
+    mm_free(a); mm_free(b);
+    return r == 1;
+}
+
+/* ---------------------------------------------------------------- escapes */
+
+/* Decodes one escape at S[*I] == '\\'; the byte, or -1 for an unknown or unfinished escape. */
+static int esc_byte(const char *s, long *i) {
+    char c = s[*i + 1];
+    *i += 2;
+    if (c == 'n') return '\n';
+    if (c == 't') return '\t';
+    if (c == '\\') return '\\';
+    if (c == '|') return '|';
+    if (c == '-') return '-';
+    return -1;
+}
+
+/* Splits SPEC at unescaped '|' and decodes \n \t \\ \| \- in each piece.  A SPEC of "-" alone is
+   no argument.  The pieces go NUL-terminated into ARENA (CAP bytes), AV[0..count) points at them.
+   The count, or -1 (bad escape, too many pieces, arena full). */
+static int split_args(const char *spec, char *arena, long cap, char **av, int maxa) {
+    long i = 0, w = 0;
+    int n = 0;
+    if (zeq(spec, "-")) return 0;
+    if (cap < 1 || maxa < 1) return -1;
+    av[n++] = arena;
+    while (spec[i]) {
+        int c;
+        if (spec[i] == '|') {
+            if (w + 1 > cap || n >= maxa) return -1;
+            arena[w++] = 0;
+            av[n++] = arena + w;
+            i++;
+            continue;
+        }
+        if (spec[i] == '\\') { c = esc_byte(spec, &i); if (c < 0) return -1; }
+        else c = (unsigned char)spec[i++];
+        if (w + 1 >= cap) return -1;
+        arena[w++] = (char)c;
+    }
+    if (w + 1 > cap) return -1;
+    arena[w] = 0;
+    return n;
+}
+
+/* Text column: "-" is empty, otherwise the escapes decoded ('|' is a plain byte). */
+static int decode_text(const char *spec, mg_buf *o) {
+    long i = 0;
+    if (zeq(spec, "-")) return 0;
+    while (spec[i]) {
+        int c;
+        if (spec[i] == '\\') { c = esc_byte(spec, &i); if (c < 0) return -1; }
+        else c = (unsigned char)spec[i++];
+        if (mg_push(o, c)) return -1;
+    }
+    return 0;
+}
+
+/* split_args, then every "@IN@" replaced by INDIR (0: kept). */
+static int expand_args(const char *spec, const char *indir, char *arena, long cap, char **av, int maxa) {
+    char raw[ARENA_CAP];
+    char *rv[MAX_ARGS];
+    int n, k;
+    long w = 0;
+    n = split_args(spec, raw, sizeof raw, rv, maxa < MAX_ARGS ? maxa : MAX_ARGS);
+    if (n < 0) return -1;
+    for (k = 0; k < n; k++) {
+        const char *s = rv[k];
+        long i = 0;
+        av[k] = arena + w;
+        while (s[i]) {
+            if (indir && zpre(s + i, "@IN@")) {
+                long m = zlen(indir), j;
+                if (w + m + 1 > cap) return -1;
+                for (j = 0; j < m; j++) arena[w++] = indir[j];
+                i += 4;
+                continue;
+            }
+            if (w + 2 > cap) return -1;
+            arena[w++] = s[i++];
+        }
+        arena[w++] = 0;
+    }
+    return n;
+}
+
+/* ---------------------------------------------------------------- tables */
+
+static int tsv_err(const char *path, int line, const char *msg, const char *detail) {
+    if (detail) cx_fmt(g_err, sizeof g_err, "%s:%d: %s: %s", path, line, msg, detail);
+    else cx_fmt(g_err, sizeof g_err, "%s:%d: %s", path, line, msg);
+    return -1;
+}
+
+static void tsv_free(tsv_t *t) {
+    if (t->text) mm_free(t->text);
+    if (t->cell) mm_free(t->cell);
+    if (t->line) mm_free(t->line);
+    t->text = 0; t->cell = 0; t->line = 0; t->nrow = 0;
+}
+
+/* the error (its detail may point into T), then T freed; -1 */
+static int tsv_fail(tsv_t *t, const char *path, int line, const char *msg, const char *detail) {
+    tsv_err(path, line, msg, detail);
+    tsv_free(t);
+    return -1;
+}
+
+/* Reads PATH: line 1 must be HEADER exactly; every other line has as many tab-separated, non-empty
+   fields as the header.  LF line ends only, a newline after the last line, no empty lines. */
+static int tsv_load(const char *path, const char *header, tsv_t *t) {
+    int64_t n = 0;
+    long i, start = 0, nl = 0;
+    int ncol = 1, lineno = 0, row = 0;
+    unsigned char *d = 0;
+    t->text = 0; t->cell = 0; t->line = 0; t->nrow = 0;
+    for (i = 0; header[i]; i++) if (header[i] == '\t') ncol++;
+    t->ncol = ncol;
+    if (sy_read_file(path, &d, &n, TABLE_MAX) < 0) return tsv_err(path, 0, "cannot read the table", 0);
+    t->text = d;
+    if (n == 0 || d[n - 1] != '\n') return tsv_err(path, 0, "no newline at the end", 0);
+    for (i = 0; i < n; i++) if (d[i] == '\n') nl++;
+    t->cell = (char **)mm_alloc(nl * ncol * (long)sizeof(char *));
+    t->line = (int *)mm_alloc(nl * (long)sizeof(int));
+    if (!t->cell || !t->line) return tsv_err(path, 0, "out of memory", 0);
+    for (i = 0; i < n; i++) {
+        char *ln;
+        long j, len;
+        int col = 0;
+        if (d[i] == '\r') return tsv_err(path, lineno + 1, "carriage return (LF line ends only)", 0);
+        if (d[i] != '\n') continue;
+        lineno++;
+        d[i] = 0;
+        ln = (char *)d + start;
+        len = i - start;
+        start = i + 1;
+        if (lineno == 1) {
+            if (!zeq(ln, header)) return tsv_err(path, 1, "header differs from the expected columns", 0);
+            continue;
+        }
+        if (len == 0) return tsv_err(path, lineno, "empty line", 0);
+        t->cell[row * ncol] = ln;
+        for (j = 0; j < len; j++) {
+            if (ln[j] != '\t') continue;
+            col++;
+            if (col >= ncol) break;
+            ln[j] = 0;
+            t->cell[row * ncol + col] = ln + j + 1;
+        }
+        if (col + 1 != ncol) {
+            char m[64];
+            cx_fmt(m, sizeof m, "%d fields, want %d", j < len ? ncol + 1 : col + 1, ncol);
+            return tsv_err(path, lineno, m, 0);
+        }
+        for (col = 0; col < ncol; col++)
+            if (!t->cell[row * ncol + col][0]) {
+                char m[64];
+                cx_fmt(m, sizeof m, "field %d is empty", col + 1);
+                return tsv_err(path, lineno, m, 0);
+            }
+        t->line[row] = lineno;
+        row++;
+    }
+    t->nrow = row;
+    return 0;
+}
+
+static int is_name(const char *s) {
+    long i;
+    if (!s[0]) return 0;
+    for (i = 0; s[i]; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '+'))
+            return 0;
+    }
+    return 1;
+}
+
+static int is_hex64(const char *s) {
+    long i;
+    for (i = 0; s[i]; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return i == 64;
+}
+
+/* relative, no ".." component, no empty component */
+static int rel_ok(const char *s) {
+    long i = 0;
+    if (!s[0] || s[0] == '/') return 0;
+    while (s[i]) {
+        long j = i;
+        while (s[j] && s[j] != '/') j++;
+        if (j == i && s[j]) return 0;
+        if (j - i == 2 && s[i] == '.' && s[i + 1] == '.') return 0;
+        i = s[j] ? j + 1 : j;
+    }
+    return 1;
+}
+
+static int cp_field(char *d, long cap, const char *s, const char *path, int line, const char *col) {
+    if (zcpy(d, cap, s)) return tsv_err(path, line, "field too long", col);
+    return 0;
+}
+
+static int refs_load(const char *path) {
+    tsv_t t;
+    int r, i;
+    g_nrefs = 0;
+    if (tsv_load(path, REFS_HEADER, &t)) { tsv_free(&t); return -1; }
+    if (t.nrow > MAX_REFS) { return tsv_fail(&t, path, 0, "too many rows", 0); }
+    for (r = 0; r < t.nrow; r++) {
+        char **c = t.cell + r * t.ncol;
+        int ln = t.line[r];
+        ref_t *x = &g_refs[r];
+        const char *b;
+        if (!is_name(c[0])) { return tsv_fail(&t, path, ln, "bad name", c[0]); }
+        for (i = 0; i < r; i++)
+            if (zeq(g_refs[i].name, c[0]) && zeq(g_refs[i].target, c[1])) { return tsv_fail(&t, path, ln, "duplicate name for the target", c[0]); }
+        if (!zpre(c[1], "lnx/") && !zpre(c[1], "osx/") && !zpre(c[1], "win/")) { return tsv_fail(&t, path, ln, "bad target", c[1]); }
+        if (!zeq(c[2], "deb") && !zeq(c[2], "bin")) { return tsv_fail(&t, path, ln, "kind must be deb or bin", c[2]); }
+        if (!zpre(c[4], "https://")) { return tsv_fail(&t, path, ln, "url must be https", c[4]); }
+        b = base_name(c[4]);
+        if (!b[0] || zeq(b, ".") || zeq(b, "..")) { return tsv_fail(&t, path, ln, "url has no file name", c[4]); }
+        if (!is_hex64(c[5])) { return tsv_fail(&t, path, ln, "sha256 must be 64 lowercase hex digits", c[5]); }
+        if (zeq(c[2], "deb") ? zeq(c[6], "-") || !rel_ok(c[6]) : !zeq(c[6], "-"))
+            return tsv_fail(&t, path, ln, zeq(c[2], "deb") ? "member must be a relative path in the package" : "member must be - for a plain binary", c[6]);
+        if (cp_field(x->name, sizeof x->name, c[0], path, ln, "name") || cp_field(x->target, sizeof x->target, c[1], path, ln, "target")
+            || cp_field(x->kind, sizeof x->kind, c[2], path, ln, "kind") || cp_field(x->version, sizeof x->version, c[3], path, ln, "version")
+            || cp_field(x->url, sizeof x->url, c[4], path, ln, "url") || cp_field(x->sha, sizeof x->sha, c[5], path, ln, "sha256")
+            || cp_field(x->member, sizeof x->member, c[6], path, ln, "member") || cp_field(x->file, sizeof x->file, b, path, ln, "url")) {
+            tsv_free(&t);
+            return -1;
+        }
+        g_nrefs++;
+    }
+    tsv_free(&t);
+    return 0;
+}
+
+static const ref_t *find_ref(const char *name, const char *target) {
+    int i;
+    for (i = 0; i < g_nrefs; i++) if (zeq(g_refs[i].name, name) && zeq(g_refs[i].target, target)) return &g_refs[i];
+    return 0;
+}
+
+static int ref_named(const char *name, const char *kind) {
+    int i;
+    for (i = 0; i < g_nrefs; i++) if (zeq(g_refs[i].name, name) && zeq(g_refs[i].kind, kind)) return 1;
+    return 0;
+}
+
+static int ok_codes_valid(const char *s) {
+    long i = 0;
+    while (1) {
+        long v = 0, d = 0;
+        while (s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; d++; if (v > 255) return 0; }
+        if (!d) return 0;
+        if (!s[i]) return 1;
+        if (s[i] != ',') return 0;
+        i++;
+    }
+}
+
+static int ok_code(const char *s, int code) {
+    long i = 0;
+    if (code < 0) return 0;
+    while (s[i]) {
+        long v = 0;
+        while (s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0');
+        if (v == code) return 1;
+        if (s[i] == ',') i++;
+    }
+    return 0;
+}
+
+static int inputs_valid(const char *s) {
+    char arena[256];
+    char *av[16];
+    int n, k;
+    if (zeq(s, "-")) return 1;
+    n = split_args(s, arena, sizeof arena, av, 16);
+    if (n <= 0) return 0;
+    for (k = 0; k < n; k++)
+        if (!zeq(av[k], "corpus") && !zeq(av[k], "tree") && !zeq(av[k], "pair") && !zeq(av[k], "makefile") && !zeq(av[k], "script"))
+            return 0;
+    return 1;
+}
+
+static int has_input(const char *s, const char *name) {
+    char arena[256];
+    char *av[16];
+    int n, k;
+    n = split_args(s, arena, sizeof arena, av, 16);
+    for (k = 0; k < n; k++) if (zeq(av[k], name)) return 1;
+    return 0;
+}
+
+static int args_valid(const char *s) {
+    char arena[ARENA_CAP];
+    char *av[MAX_ARGS];
+    return split_args(s, arena, sizeof arena, av, MAX_ARGS) >= 0;
+}
+
+static int tools_load(const char *path) {
+    tsv_t t;
+    int r, i;
+    g_ntools = 0;
+    if (tsv_load(path, TOOLS_HEADER, &t)) { tsv_free(&t); return -1; }
+    if (t.nrow > MAX_TOOLS) { return tsv_fail(&t, path, 0, "too many rows", 0); }
+    for (r = 0; r < t.nrow; r++) {
+        char **c = t.cell + r * t.ncol;
+        int ln = t.line[r];
+        tool_t *x = &g_tools[r];
+        if (!is_name(c[0])) { return tsv_fail(&t, path, ln, "bad tool name", c[0]); }
+        for (i = 0; i < r; i++) if (zeq(g_tools[i].tool, c[0])) { return tsv_fail(&t, path, ln, "duplicate tool", c[0]); }
+        if (!rel_ok(c[1]) || !zsuf(c[1], ".cx")) { return tsv_fail(&t, path, ln, "src must be a relative .cx path", c[1]); }
+        if (!ref_named(c[2], "deb")) { return tsv_fail(&t, path, ln, "gnu_ref is not a deb row of refs.tsv", c[2]); }
+        if (!is_name(c[3])) { return tsv_fail(&t, path, ln, "bad gnu_argv0", c[3]); }
+        if (!zeq(c[4], "-") && !is_name(c[4])) { return tsv_fail(&t, path, ln, "bad busybox_applet", c[4]); }
+        if (norm_parse(c[5]) < 0) { return tsv_fail(&t, path, ln, "norm must be lf, sort or bytes", c[5]); }
+        if (!ok_codes_valid(c[6])) { return tsv_fail(&t, path, ln, "ok_codes must be codes 0..255 separated by ','", c[6]); }
+        if (!inputs_valid(c[7])) { return tsv_fail(&t, path, ln, "inputs must be - or corpus|tree|pair|makefile|script", c[7]); }
+        if (!args_valid(c[8])) { return tsv_fail(&t, path, ln, "bad escape in cold_args", c[8]); }
+        if (!args_valid(c[9])) { return tsv_fail(&t, path, ln, "bad escape in work_args", c[9]); }
+        if (cp_field(x->tool, sizeof x->tool, c[0], path, ln, "tool") || cp_field(x->src, sizeof x->src, c[1], path, ln, "src")
+            || cp_field(x->gnu_ref, sizeof x->gnu_ref, c[2], path, ln, "gnu_ref") || cp_field(x->argv0, sizeof x->argv0, c[3], path, ln, "gnu_argv0")
+            || cp_field(x->applet, sizeof x->applet, zeq(c[4], "-") ? "" : c[4], path, ln, "busybox_applet")
+            || cp_field(x->norm, sizeof x->norm, c[5], path, ln, "norm") || cp_field(x->ok, sizeof x->ok, c[6], path, ln, "ok_codes")
+            || cp_field(x->inputs, sizeof x->inputs, c[7], path, ln, "inputs") || cp_field(x->cold, sizeof x->cold, c[8], path, ln, "cold_args")
+            || cp_field(x->work, sizeof x->work, c[9], path, ln, "work_args")) {
+            tsv_free(&t);
+            return -1;
+        }
+        g_ntools++;
+    }
+    tsv_free(&t);
+    return 0;
+}
+
+static const tool_t *find_tool(const char *name) {
+    int i;
+    for (i = 0; i < g_ntools; i++) if (zeq(g_tools[i].tool, name)) return &g_tools[i];
+    return 0;
+}
+
+/* "path=content" entries (a file) and "path/" entries (a directory) */
+static int files_valid(const char *s) {
+    char arena[ARENA_CAP];
+    char *av[MAX_ARGS];
+    int n, k;
+    if (zeq(s, "-")) return 1;
+    n = split_args(s, arena, sizeof arena, av, MAX_ARGS);
+    if (n <= 0) return 0;
+    for (k = 0; k < n; k++) {
+        long e = 0;
+        while (av[k][e] && av[k][e] != '=') e++;
+        if (e == 0) return 0;
+        if (!av[k][e]) {                      /* a directory */
+            if (e < 2 || av[k][e - 1] != '/') return 0;
+            av[k][e - 1] = 0;
+        } else {
+            if (av[k][e - 1] == '/') return 0;
+            av[k][e] = 0;
+        }
+        if (!rel_ok(av[k])) return 0;
+    }
+    return 1;
+}
+
+static int cases_load(const char *path) {
+    tsv_t t;
+    int r, i;
+    mg_buf scratch;
+    g_ncases = 0;
+    if (tsv_load(path, CASES_HEADER, &t)) { tsv_free(&t); return -1; }
+    if (t.nrow > MAX_CASES) { return tsv_fail(&t, path, 0, "too many rows", 0); }
+    if (!g_cases) g_cases = (case_t *)mm_alloc(MAX_CASES * (long)sizeof(case_t));
+    if (!g_cases) { return tsv_fail(&t, path, 0, "out of memory", 0); }
+    for (r = 0; r < t.nrow; r++) {
+        char **c = t.cell + r * t.ncol;
+        int ln = t.line[r], bad;
+        case_t *x = &g_cases[r];
+        if (!find_tool(c[0])) { return tsv_fail(&t, path, ln, "unknown tool", c[0]); }
+        if (!is_name(c[1])) { return tsv_fail(&t, path, ln, "bad case name", c[1]); }
+        for (i = 0; i < r; i++)
+            if (zeq(g_cases[i].tool, c[0]) && zeq(g_cases[i].name, c[1])) { return tsv_fail(&t, path, ln, "duplicate case", c[1]); }
+        if (!args_valid(c[2])) { return tsv_fail(&t, path, ln, "bad escape in args", c[2]); }
+        mg_init(&scratch);
+        bad = decode_text(c[3], &scratch);
+        mg_free(&scratch);
+        if (bad) { return tsv_fail(&t, path, ln, "bad escape in stdin", c[3]); }
+        if (!files_valid(c[4])) { return tsv_fail(&t, path, ln, "files must be - or path=content entries with relative paths", c[4]); }
+        if (cp_field(x->tool, sizeof x->tool, c[0], path, ln, "tool") || cp_field(x->name, sizeof x->name, c[1], path, ln, "case")
+            || cp_field(x->args, sizeof x->args, c[2], path, ln, "args") || cp_field(x->in, sizeof x->in, c[3], path, ln, "stdin")
+            || cp_field(x->files, sizeof x->files, c[4], path, ln, "files")) {
+            tsv_free(&t);
+            return -1;
+        }
+        g_ncases++;
+    }
+    tsv_free(&t);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- SHA-256, ELF */
+
+static unsigned char g_iobuf[65536];
+
+/* HEX := the SHA-256 of PATH; 0, or -errno */
+static int sha_file(const char *path, char hex[65]) {
+    static const char digits[16] = "0123456789abcdef";
+    cs_sha256_t s;
+    unsigned char md[32];
+    int fd, k;
+    fd = sy_open_read(path);
+    if (fd < 0) return fd;
+    cs_sha256_init(&s);
+    for (;;) {
+        long got = sy_read(fd, g_iobuf, sizeof g_iobuf);
+        if (got < 0) { sy_close(fd); return (int)got; }
+        if (got == 0) break;
+        cs_sha256_update(&s, g_iobuf, got);
+    }
+    sy_close(fd);
+    cs_sha256_final(&s, md);
+    for (k = 0; k < 32; k++) { hex[2 * k] = digits[md[k] >> 4]; hex[2 * k + 1] = digits[md[k] & 15]; }
+    hex[64] = 0;
+    return 0;
+}
+
+/* 0 when PATH exists and hashes to WANT; otherwise the refusal is printed and EXIT_REFUSE returned. */
+static int verify_path(const char *path, const char *want, const char *name) {
+    char got[65];
+    int rc = sha_file(path, got);
+    if (rc < 0) {
+        sy_eprintf("BENCH_SHELL REFUSE missing artifact name=%s file=%s (%s)\n", name, path, sy_strerror(-rc));
+        return EXIT_REFUSE;
+    }
+    if (!zeq(got, want)) {
+        sy_eprintf("BENCH_SHELL REFUSE sha256 mismatch name=%s file=%s want=%s got=%s\n", name, path, want, got);
+        return EXIT_REFUSE;
+    }
+    return 0;
+}
+
+static long le(const unsigned char *b, int n) {
+    long v = 0;
+    int i;
+    for (i = n - 1; i >= 0; i--) v = (v << 8) | b[i];
+    return v;
+}
+
+/* "dynamic" (an ELF64 with a PT_INTERP program header), "static" (an ELF64 without one), "ape"
+   (an Actually Portable Executable), else "unknown". */
+static const char *link_kind(const unsigned char *b, long n) {
+    long phoff, phent, phnum, i;
+    if (n >= 6 && b[0] == 'M' && b[1] == 'Z' && b[2] == 'q' && b[3] == 'F' && b[4] == 'p' && b[5] == 'D') return "ape";
+    if (n < 64 || b[0] != 0x7f || b[1] != 'E' || b[2] != 'L' || b[3] != 'F' || b[4] != 2 || b[5] != 1) return "unknown";
+    phoff = le(b + 0x20, 8); phent = le(b + 0x36, 2); phnum = le(b + 0x38, 2);
+    if (phent < 4 || phoff < 64 || phoff > n) return "unknown";
+    for (i = 0; i < phnum; i++) {
+        long at = phoff + i * phent;
+        if (at + 4 > n) return "unknown";
+        if (le(b + at, 4) == 3) return "dynamic";
+    }
+    return "static";
+}
+
+/* ---------------------------------------------------------------- children */
+
+static long left_ms(void) {
+    int64_t l = g_budget_ns - (sy_mono_ns() - g_t0);
+    return l <= 0 ? 0 : (long)(l / 1000000);
+}
+
+static long cap_ms(long want) {
+    long l = left_ms();
+    return want < l ? want : l;
+}
+
+static int open_out(const char *path) {
+    sy_unlink(path);
+    return sy_open_new(path, 0644);
+}
+
+/* Runs ARGV in CWD with stdin from IN (0: /dev/null), stdout to OUT and stderr to ERR (files).
+   PATHSEARCH: argv[0] is looked up on PATH, else it is a path.  USAGE: the child is reaped with its
+   resource usage (wall time, user+sys CPU, ru_maxrss), which gives no exit status (code -1);
+   otherwise the exit code is taken (128+N for signal N).  Past DEADLINE_MS the process group is
+   killed and timed_out set.  0, or -errno when it could not start. */
+static int run_child(char **argv, const char *cwd, const char *in, const char *out, const char *err,
+                     long deadline_ms, int pathsearch, int usage, run_t *r) {
+    sy_spawn_t o;
+    sy_child_t c;
+    int fi, fo, fe, rc;
+    int64_t t0;
+    r->code = -1; r->timed_out = 0; r->wall_ns = 0; r->cpu_ms = 0; r->rss_kb = 0;
+    fi = sy_open_read(in ? in : "/dev/null");
+    if (fi < 0) return fi;
+    fo = open_out(out);
+    if (fo < 0) { sy_close(fi); return fo; }
+    fe = open_out(err);
+    if (fe < 0) { sy_close(fi); sy_close(fo); return fe; }
+    sy_spawn_init(&o);
+    o.argv = argv; o.cwd = cwd; o.in_fd = fi; o.out_fd = fo; o.err_fd = fe;
+    o.flags = pathsearch ? 0 : SY_SPAWN_NO_PATH;
+    o.pgroup = -1;
+    if (!usage) {
+        sy_exit_t ex;
+        o.deadline_ms = deadline_ms > 0 ? deadline_ms : 1;
+        t0 = sy_mono_ns();
+        rc = sy_proc_run(&o, &ex);
+        r->wall_ns = sy_mono_ns() - t0;
+        sy_close(fi); sy_close(fo); sy_close(fe);
+        if (rc < 0) return rc;
+        r->timed_out = ex.timed_out;
+        r->code = ex.exited ? ex.code : 128 + ex.sig;
+        return 0;
+    }
+    t0 = sy_mono_ns();
+    rc = sy_proc_spawn(&o, &c);
+    sy_close(fi); sy_close(fo); sy_close(fe);
+    if (rc < 0) return rc;
+    {
+        sy_rusage_t ru;
+        int64_t limit = (int64_t)(deadline_ms > 0 ? deadline_ms : 1) * 1000000;
+        for (;;) {
+            int64_t now;
+            int w = sy_wait_rusage(c.pid, 1, &ru);
+            if (w == c.pid) break;
+            if (w < 0) { sy_proc_close(&c); return w; }
+            now = sy_mono_ns();
+            if (now - t0 >= limit) {
+                sy_proc_kill(&c, SIGKILL);
+                w = sy_wait_rusage(c.pid, 0, &ru);
+                r->timed_out = 1;
+                break;
+            }
+            if (now - t0 > SPIN_NS) sy_sleep_ms(1);
+        }
+        r->wall_ns = sy_mono_ns() - t0;
+        r->cpu_ms = ru.user_ms + ru.sys_ms;
+        r->rss_kb = ru.maxrss_kb;
+    }
+    sy_proc_close(&c);
+    return 0;
+}
+
+/* first line of a file, at most CAP-1 bytes, tabs as spaces */
+static void first_line(const char *path, char *dst, long cap) {
+    unsigned char *d = 0;
+    int64_t n = 0;
+    long i;
+    dst[0] = 0;
+    if (sy_read_file(path, &d, &n, 1 << 20) < 0) return;
+    for (i = 0; i < n && i + 1 < cap && d[i] != '\n'; i++) dst[i] = d[i] == '\t' ? ' ' : (char)d[i];
+    dst[i] = 0;
+    mm_free(d);
+}
+
+/* every occurrence of the work directory in S becomes "WORK" (reasons do not carry host paths) */
+static void scrub(char *s) {
+    long n = zlen(g_work), i = 0, w = 0;
+    if (!n) return;
+    while (s[i]) {
+        if (zpre(s + i, g_work)) { s[w++] = 'W'; s[w++] = 'O'; s[w++] = 'R'; s[w++] = 'K'; i += n; continue; }
+        s[w++] = s[i++];
+    }
+    s[w] = 0;
+}
+
+/* ---------------------------------------------------------------- inputs (fixed seed) */
+
+static unsigned long g_rng;
+static unsigned long rnd(void) { g_rng = g_rng * 6364136223846793005UL + 1442695040888963407UL; return g_rng >> 33; }
+
+static const char *const g_words[32] = {
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet", "kilo",
+    "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango", "uniform", "victor",
+    "whiskey", "xray", "yankee", "zulu", "amber", "basalt", "cobalt", "dune", "ember", "fjord"
+};
+
+static int put_num(mg_buf *b, unsigned long v) {
+    char t[24];
+    int n = 0;
+    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n > 0) if (mg_push(b, t[--n])) return -1;
+    return 0;
+}
+
+/* one corpus line: KEY WORD NUMBER and 2..8 more words or numbers */
+static int gen_line(mg_buf *b) {
+    long k, extra = 2 + (long)(rnd() % 7);
+    if (put(b, g_words[rnd() % 32]) || put_num(b, rnd() % 500) || mg_push(b, ' ')) return -1;
+    if (put(b, g_words[rnd() % 32]) || mg_push(b, ' ') || put_num(b, rnd() % 100000)) return -1;
+    for (k = 0; k < extra; k++) {
+        if (mg_push(b, ' ')) return -1;
+        if (rnd() % 3 == 0) { if (put_num(b, rnd() % 10000)) return -1; }
+        else if (put(b, g_words[rnd() % 32])) return -1;
+    }
+    return mg_push(b, '\n');
+}
+
+static int write_buf(const char *dir, const char *name, mg_buf *b) {
+    char p[PATH_CAP];
+    int rc;
+    if (cx_fmt(p, sizeof p, "%s/%s", dir, name)) return -1;
+    rc = sy_write_file(p, b->data ? (const void *)b->data : (const void *)"", b->len, 0644);
+    return rc ? -1 : 0;
+}
+
+static int gen_corpus(const char *in) {
+    mg_buf b;
+    long target = g_corpus_mb * 1048576L;
+    int rc = 0;
+    mg_init(&b);
+    if (mg_reserve(&b, target + 256)) return -1;
+    g_rng = 0x5eed0001UL;
+    while (b.len < target) if (gen_line(&b)) { rc = -1; break; }
+    if (!rc) rc = write_buf(in, "corpus.txt", &b);
+    mg_free(&b);
+    return rc;
+}
+
+/* tree/dNN/sNN/fNN.{txt,c}: 30 x 30 directories, 20 files each */
+static int gen_tree(const char *in) {
+    char p[PATH_CAP];
+    int a, s, f;
+    g_rng = 0x5eed0002UL;
+    for (a = 0; a < 30; a++)
+        for (s = 0; s < 30; s++) {
+            if (cx_fmt(p, sizeof p, "%s/tree/d%02d/s%02d", in, a, s) || sy_mkdir_all(p, 0755)) return -1;
+            for (f = 0; f < 20; f++) {
+                char content[32];
+                if (cx_fmt(p, sizeof p, "%s/tree/d%02d/s%02d/f%02d%s", in, a, s, f, rnd() % 4 ? ".txt" : ".c")) return -1;
+                cx_fmt(content, sizeof content, "%lu\n", (unsigned long)(rnd() % 1000));
+                if (sy_write_file(p, content, zlen(content), 0644)) return -1;
+            }
+        }
+    return 0;
+}
+
+/* old.txt: 60000 corpus lines; new.txt: the same with about 2% of the lines deleted, changed or
+   preceded by an inserted line */
+static int gen_pair(const char *in) {
+    mg_buf a, b, line;
+    long i;
+    int rc = 0;
+    mg_init(&a); mg_init(&b); mg_init(&line);
+    g_rng = 0x5eed0003UL;
+    for (i = 0; i < 60000 && !rc; i++) {
+        unsigned long r;
+        line.len = 0;
+        if (gen_line(&line)) { rc = -1; break; }
+        r = rnd() % 100;
+        if (mg_append(&a, line.data, line.len)) rc = -1;
+        if (r == 0) continue;
+        if (r == 1) { if (put(&b, "changed ") || put_num(&b, i) || mg_append(&b, line.data, line.len)) rc = -1; continue; }
+        if (r == 2) { if (put(&b, "inserted ") || put_num(&b, i) || mg_push(&b, '\n')) rc = -1; }
+        if (mg_append(&b, line.data, line.len)) rc = -1;
+    }
+    if (!rc) rc = write_buf(in, "old.txt", &a);
+    if (!rc) rc = write_buf(in, "new.txt", &b);
+    mg_free(&a); mg_free(&b); mg_free(&line);
+    return rc;
+}
+
+/* bench.mk: 20000 targets in a binary tree under "all", one echo each (run with -n) */
+static int gen_makefile(const char *in) {
+    mg_buf b;
+    long i, n = 20000;
+    int rc = 0;
+    mg_init(&b);
+    if (put(&b, "CFLAGS = -O2\nFLAGS = $(CFLAGS) -DLEVEL=3\nall: t1\n\t@echo done $(FLAGS)\n")) rc = -1;
+    for (i = 1; i <= n && !rc; i++) {
+        if (put(&b, "t") || put_num(&b, i) || put(&b, ":")) rc = -1;
+        if (2 * i <= n && (put(&b, " t") || put_num(&b, 2 * i))) rc = -1;
+        if (2 * i + 1 <= n && (put(&b, " t") || put_num(&b, 2 * i + 1))) rc = -1;
+        if (put(&b, "\n\t@echo build $@ $(FLAGS)\n")) rc = -1;
+    }
+    if (!rc) rc = write_buf(in, "bench.mk", &b);
+    mg_free(&b);
+    return rc;
+}
+
+/* bench.sh: builtins only (no external utility), a loop with arithmetic, a function, case and
+   parameter expansion */
+static int gen_script(const char *in) {
+    mg_buf b;
+    int rc;
+    mg_init(&b);
+    rc = put(&b,
+        "i=0\ns=0\nstr=\n"
+        "f() { s=$((s + $1 % 7)); }\n"
+        "while [ \"$i\" -lt 30000 ]; do\n"
+        "  f \"$i\"\n"
+        "  case $i in\n"
+        "    *7) str=\"x$str\"; str=${str%xxxxxxxxxx} ;;\n"
+        "    *3|*5) v=${i#1}; s=$((s + ${#v})) ;;\n"
+        "    *) : ;;\n"
+        "  esac\n"
+        "  i=$((i + 1))\n"
+        "done\n"
+        "echo \"$i $s ${#str}\"\n");
+    if (!rc) rc = write_buf(in, "bench.sh", &b);
+    mg_free(&b);
+    return rc;
+}
+
+static int ensure_inputs(const tool_t *t, const char *in) {
+    if (!g_have_base) {
+        char p[PATH_CAP];
+        mg_buf e;
+        mg_init(&e);
+        if (sy_mkdir_all(in, 0755) || write_buf(in, "empty.txt", &e)) return -1;
+        if (cx_fmt(p, sizeof p, "%s/emptydir", in) || sy_mkdir_all(p, 0755)) return -1;
+        if (put(&e, "all:\n") || write_buf(in, "cold.mk", &e)) { mg_free(&e); return -1; }
+        mg_free(&e);
+        g_have_base = 1;
+    }
+    if (has_input(t->inputs, "corpus") && !g_have_corpus) { if (gen_corpus(in)) return -1; g_have_corpus = 1; }
+    if (has_input(t->inputs, "tree") && !g_have_tree) { if (gen_tree(in)) return -1; g_have_tree = 1; }
+    if (has_input(t->inputs, "pair") && !g_have_pair) { if (gen_pair(in)) return -1; g_have_pair = 1; }
+    if (has_input(t->inputs, "makefile") && !g_have_mk) { if (gen_makefile(in)) return -1; g_have_mk = 1; }
+    if (has_input(t->inputs, "script") && !g_have_script) { if (gen_script(in)) return -1; g_have_script = 1; }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- implementations */
+
+static int build_cx(const tool_t *t, impl_t *im) {
+    const char *driver = sy_env("CX_DRIVER");
+    char dir[PATH_CAP], out[PATH_CAP], err[PATH_CAP], name[64];
+    char *av[8];
+    int n = 0, rc;
+    long dl;
+    run_t r;
+    if (!driver || !driver[0]) driver = "cx";
+    zcpy(name, sizeof name, base_name(t->src));
+    name[zlen(name) - 3] = 0;
+    if (cx_fmt(dir, sizeof dir, "%s/bin/%s", g_work, t->tool) || sy_mkdir_all(dir, 0755)) return -1;
+    cx_fmt(im->exe, sizeof im->exe, "%s/%s", dir, name);
+    cx_fmt(out, sizeof out, "%s/build.out", dir);
+    cx_fmt(err, sizeof err, "%s/build.err", dir);
+    if (zsuf(driver, ".com")) { av[n++] = "/bin/sh"; av[n++] = (char *)driver; }
+    else av[n++] = (char *)driver;
+    av[n++] = (char *)t->src; av[n++] = "-o"; av[n++] = im->exe; av[n] = 0;
+    dl = cap_ms(BUILD_MS);
+    if (dl <= 0) { zcpy(im->why, sizeof im->why, "build: budget"); return -1; }
+    rc = run_child(av, 0, 0, out, err, dl, 1, 0, &r);
+    if (rc < 0 || r.code != 0 || r.timed_out) {
+        char l[200];
+        first_line(err, l, sizeof l);
+        cx_fmt(im->why, sizeof im->why, "build failed rc=%d code=%d: %s", rc, r.code, l);
+        sy_eprintf("BENCH_SHELL build %s failed: %s\n", t->src, im->why);
+        return -1;
+    }
+    zcpy(im->bin, sizeof im->bin, im->exe);
+    return 0;
+}
+
+static int unpack_ref(const ref_t *r, char *dir, long cap) {
+    int idx = (int)(r - g_refs);
+    if (cx_fmt(dir, cap, "%s/ref/%s", g_work, r->name)) return -1;
+    if (!g_unpacked[idx]) {
+        char src[PATH_CAP], out[PATH_CAP], err[PATH_CAP];
+        char *av[6];
+        run_t x;
+        int rc;
+        if (sy_mkdir_all(dir, 0700)) return -1;
+        cx_fmt(src, sizeof src, "%s/%s", g_refdir, r->file);
+        cx_fmt(out, sizeof out, "%s.out", dir);
+        cx_fmt(err, sizeof err, "%s.err", dir);
+        if (zeq(r->kind, "deb")) {
+            av[0] = "dpkg-deb"; av[1] = "-x"; av[2] = src; av[3] = dir; av[4] = 0;
+            rc = run_child(av, 0, 0, out, err, cap_ms(UNPACK_MS), 1, 0, &x);
+            if (rc < 0 || x.code != 0 || x.timed_out) {
+                char l[200];
+                first_line(err, l, sizeof l);
+                sy_eprintf("BENCH_SHELL unpack %s failed rc=%d code=%d: %s\n", r->file, rc, x.code, l);
+                return -1;
+            }
+        } else {
+            char dst[PATH_CAP];
+            cx_fmt(dst, sizeof dst, "%s/%s", dir, r->file);
+            if (sy_copy(src, dst, 0755) || sy_chmod(dst, 0755)) { sy_eprintf("BENCH_SHELL copy %s failed\n", r->file); return -1; }
+        }
+        g_unpacked[idx] = 1;
+    }
+    return 0;
+}
+
+static void impl_init(impl_t *im, const char *label, const char *version) {
+    mm_fill(im, sizeof *im, 0, sizeof *im);
+    zcpy(im->label, sizeof im->label, label);
+    zcpy(im->version, sizeof im->version, version);
+    im->link = "unknown";
+    im->size = V_NA;
+}
+
+static int setup_gnu(const tool_t *t, impl_t *im) {
+    const ref_t *r = find_ref(t->gnu_ref, g_target);
+    char dir[PATH_CAP];
+    impl_init(im, t->gnu_ref, r ? r->version : "-");
+    if (!r) { zcpy(im->why, sizeof im->why, "no reference for the target"); return -1; }
+    if (unpack_ref(r, dir, sizeof dir)) { zcpy(im->why, sizeof im->why, "unpack failed"); return -1; }
+    cx_fmt(im->bin, sizeof im->bin, "%s/%s", dir, r->member);
+    if (sy_exists(im->bin) != 1) { cx_fmt(im->why, sizeof im->why, "member %s not in the package", r->member); return -1; }
+    if (zeq(base_name(r->member), t->argv0)) zcpy(im->exe, sizeof im->exe, im->bin);
+    else {
+        char ld[PATH_CAP];
+        cx_fmt(ld, sizeof ld, "%s/argv0/%s", g_work, t->tool);
+        if (sy_mkdir_all(ld, 0700)) return -1;
+        cx_fmt(im->exe, sizeof im->exe, "%s/%s", ld, t->argv0);
+        if (sy_exists(im->exe) != 1 && sy_symlink(im->bin, im->exe)) { zcpy(im->why, sizeof im->why, "argv0 link failed"); return -1; }
+    }
+    return 0;
+}
+
+static int setup_busybox(const tool_t *t, impl_t *im, const ref_t *r) {
+    char dir[PATH_CAP];
+    impl_init(im, r->name, r->version);
+    zcpy(im->applet, sizeof im->applet, t->applet);
+    if (unpack_ref(r, dir, sizeof dir)) { zcpy(im->why, sizeof im->why, "copy failed"); return -1; }
+    cx_fmt(im->bin, sizeof im->bin, "%s/%s", dir, r->file);
+    zcpy(im->exe, sizeof im->exe, im->bin);
+    return 0;
+}
+
+static void measure_size(impl_t *im) {
+    unsigned char *d = 0;
+    int64_t n = 0;
+    if (!im->bin[0] || sy_read_file(im->bin, &d, &n, OUTPUT_MAX) < 0) { im->size = V_ERROR; return; }
+    im->size = (long)n;
+    im->link = link_kind(d, (long)n);
+    mm_free(d);
+}
+
+/* argv for IM with the arguments of SPEC (@IN@ expanded) */
+static int impl_argv(const impl_t *im, const char *spec, const char *in, char *arena, long cap, char **av) {
+    char *args[MAX_ARGS];
+    int n, k, w = 0;
+    n = expand_args(spec, in, arena, cap, args, MAX_ARGS);
+    if (n < 0) return -1;
+    av[w++] = (char *)im->exe;
+    if (im->applet[0]) av[w++] = (char *)im->applet;
+    for (k = 0; k < n; k++) av[w++] = args[k];
+    av[w] = 0;
+    return w;
+}
+
+/* ---------------------------------------------------------------- one tool */
+
+static void join_vals(const long *v, int n, char *dst, long cap) {
+    long w = 0;
+    int i;
+    dst[0] = 0;
+    for (i = 0; i < n; i++) {
+        char b[32];
+        const char *s = val_str(v[i], b, sizeof b);
+        long m = zlen(s), j;
+        if (w + m + 2 > cap) break;
+        if (i) dst[w++] = ',';
+        for (j = 0; j < m; j++) dst[w++] = s[j];
+        dst[w] = 0;
+    }
+}
+
+static int emit(mg_buf *res, const tool_t *t, const char *dim, const char *unit, const char *cxv, const impl_t *ref,
+                const char *refv, const char *ratio, const char *rounds, const char *rawcx, const char *rawref) {
+    const char *f[13];
+    f[0] = t->tool; f[1] = g_target; f[2] = dim; f[3] = unit; f[4] = cxv; f[5] = ref->label; f[6] = ref->version;
+    f[7] = refv; f[8] = ratio; f[9] = rounds; f[10] = rawcx; f[11] = rawref; f[12] = g_host;
+    sy_printf("BENCH_SHELL ROW %s %s %s cx=%s %s=%s ratio=%s\n", t->tool, dim, unit, cxv, ref->label, refv, ratio);
+    return row_put(res, f);
+}
+
+/* the fixed cases of tool T for implementation K; codes into im->codes, outputs into work/cases */
+static int run_cases(const tool_t *t, impl_t *im, int k, const char *in) {
+    int i, ci = 0;
+    for (i = 0; i < g_ncases; i++) {
+        const case_t *c = &g_cases[i];
+        char dir[PATH_CAP], out[PATH_CAP], err[PATH_CAP], inp[PATH_CAP];
+        char arena[ARENA_CAP], farena[ARENA_CAP];
+        char *av[MAX_ARGS + 4], *fv[MAX_ARGS];
+        mg_buf text;
+        int n, nf, f;
+        run_t r;
+        long dl;
+        if (!zeq(c->tool, t->tool)) continue;
+        im->codes[ci] = V_ERROR;
+        if (!im->avail) { ci++; continue; }
+        cx_fmt(dir, sizeof dir, "%s/cases/%s/%d-%d", g_work, t->tool, k, ci);
+        cx_fmt(out, sizeof out, "%s/cases/%s/%d-%d.out", g_work, t->tool, k, ci);
+        cx_fmt(err, sizeof err, "%s/cases/%s/%d-%d.err", g_work, t->tool, k, ci);
+        cx_fmt(inp, sizeof inp, "%s/cases/%s/%d-%d.in", g_work, t->tool, k, ci);
+        ci++;
+        if (sy_mkdir_all(dir, 0755)) continue;
+        nf = split_args(c->files, farena, sizeof farena, fv, MAX_ARGS);
+        for (f = 0; f < nf; f++) {
+            char p[PATH_CAP];
+            long e = 0;
+            mg_buf body;
+            while (fv[f][e] && fv[f][e] != '=') e++;
+            if (!fv[f][e]) { cx_fmt(p, sizeof p, "%s/%s", dir, fv[f]); sy_mkdir_all(p, 0755); continue; }
+            fv[f][e] = 0;
+            cx_fmt(p, sizeof p, "%s/%s", dir, fv[f]);
+            { long j = zlen(p); while (j > 0 && p[j - 1] != '/') j--; p[j - 1] = 0; sy_mkdir_all(p, 0755); p[j - 1] = '/'; }
+            mg_init(&body);
+            mg_append(&body, fv[f] + e + 1, zlen(fv[f] + e + 1));
+            sy_write_file(p, body.data ? (const void *)body.data : (const void *)"", body.len, 0644);
+            mg_free(&body);
+        }
+        mg_init(&text);
+        decode_text(c->in, &text);
+        sy_write_file(inp, text.data ? (const void *)text.data : (const void *)"", text.len, 0644);
+        mg_free(&text);
+        n = impl_argv(im, c->args, in, arena, sizeof arena, av);
+        if (n < 0) continue;
+        dl = cap_ms(CASE_MS);
+        if (dl <= 0) { im->codes[ci - 1] = V_BUDGET; continue; }
+        if (run_child(av, dir, inp, out, err, dl, 0, 0, &r) < 0) continue;
+        im->codes[ci - 1] = r.timed_out ? V_TIMEOUT : r.code;
+    }
+    return ci;
+}
+
+static int bench_tool(const tool_t *t, mg_buf *res) {
+    impl_t *im;
+    int nim = 0, k, i, rule = norm_parse(t->norm), ncase = 0;
+    char in[PATH_CAP], outdir[PATH_CAP], buf[PATH_CAP], errp[PATH_CAP];
+    char arena[ARENA_CAP];
+    char *av[MAX_ARGS + 4];
+    const ref_t *bb = find_ref("busybox", g_target);
+    char rounds_s[16];
+    im = (impl_t *)mm_zalloc(MAX_IMPL * (long)sizeof(impl_t));
+    if (!im) return -1;
+    cx_fmt(rounds_s, sizeof rounds_s, "%d", g_rounds);
+    cx_fmt(in, sizeof in, "%s/in", g_work);
+    cx_fmt(outdir, sizeof outdir, "%s/out/%s", g_work, t->tool);
+    if (sy_mkdir_all(outdir, 0755) || ensure_inputs(t, in)) { sy_eprintf("BENCH_SHELL inputs for %s failed\n", t->tool); mm_free(im); return -1; }
+
+    impl_init(&im[0], "cx", g_version);
+    im[0].avail = build_cx(t, &im[0]) == 0;
+    im[1].avail = setup_gnu(t, &im[1]) == 0;
+    nim = 2;
+    if (t->applet[0] && bb) { im[2].avail = setup_busybox(t, &im[2], bb) == 0; nim = 3; }
+
+    /* probe: the cold invocation must exit with an ok code */
+    for (k = 0; k < nim; k++) {
+        run_t r;
+        int rc;
+        char l[1024];
+        sy_stat_t st;
+        measure_size(&im[k]);
+        if (!im[k].avail) continue;
+        cx_fmt(buf, sizeof buf, "%s/%d.probe.out", outdir, k);
+        cx_fmt(errp, sizeof errp, "%s/%d.probe.err", outdir, k);
+        if (impl_argv(&im[k], t->cold, in, arena, sizeof arena, av) < 0) { im[k].avail = 0; continue; }
+        rc = run_child(av, in, 0, buf, errp, cap_ms(PROBE_MS), 0, 0, &r);
+        first_line(errp, l, sizeof l);
+        if (rc < 0 || r.timed_out || !ok_code(t->ok, r.code) || sy_stat(errp, &st) != 0 || st.size != 0) {
+            scrub(l);
+            cx_fmt(im[k].why, sizeof im[k].why, "probe rc=%d exit=%d: %s", rc, r.code, l);
+            im[k].avail = 0;
+            sy_eprintf("BENCH_SHELL %s %s unavailable: %s\n", t->tool, im[k].label, im[k].why);
+        }
+    }
+    /* workload validation (and warm-up): exit status and the output kept for agreement */
+    for (k = 0; k < nim; k++) {
+        run_t r;
+        int rc;
+        long dl;
+        if (!im[k].avail) continue;
+        cx_fmt(im[k].work_out, sizeof im[k].work_out, "%s/%d.work.out", outdir, k);
+        cx_fmt(errp, sizeof errp, "%s/%d.work.err", outdir, k);
+        if (impl_argv(&im[k], t->work, in, arena, sizeof arena, av) < 0) continue;
+        dl = cap_ms(WORK_MS);
+        if (dl <= 0) { im[k].work_code = V_BUDGET; continue; }
+        rc = run_child(av, in, 0, im[k].work_out, errp, dl, 0, 0, &r);
+        im[k].work_code = rc < 0 ? V_ERROR : r.timed_out ? V_TIMEOUT : r.code;
+        im[k].work_ok = rc == 0 && !r.timed_out && ok_code(t->ok, r.code);
+        if (!im[k].work_ok) sy_eprintf("BENCH_SHELL %s %s workload exit=%d\n", t->tool, im[k].label, im[k].work_code);
+    }
+    /* interleaved rounds */
+    for (k = 0; k < g_rounds * nim; k++) {
+        int x = order_impl(k, nim), rd = order_round(k, nim), j;
+        long cold[MAX_COLD];
+        impl_t *m = &im[x];
+        run_t r;
+        cx_fmt(buf, sizeof buf, "%s/%d.run.out", outdir, x);
+        cx_fmt(errp, sizeof errp, "%s/%d.run.err", outdir, x);
+        m->cold[rd] = V_ERROR; m->cpu[rd] = V_ERROR; m->rss[rd] = V_ERROR;
+        if (!m->avail) continue;
+        if (impl_argv(m, t->cold, in, arena, sizeof arena, av) < 0) continue;
+        for (j = 0; j < g_cold_runs; j++) {
+            long dl = cap_ms(COLD_MS);
+            if (dl <= 0) { cold[j] = V_BUDGET; continue; }
+            if (run_child(av, in, 0, buf, errp, dl, 0, 1, &r) < 0) cold[j] = V_ERROR;
+            else cold[j] = r.timed_out ? V_TIMEOUT : (long)(r.wall_ns / 1000);
+        }
+        m->cold[rd] = median(cold, g_cold_runs);
+        if (!m->work_ok) { m->cpu[rd] = m->rss[rd] = m->work_code < 0 ? m->work_code : V_ERROR; continue; }
+        if (impl_argv(m, t->work, in, arena, sizeof arena, av) < 0) continue;
+        {
+            long dl = cap_ms(WORK_MS);
+            if (dl <= 0) { m->cpu[rd] = m->rss[rd] = V_BUDGET; continue; }
+            if (run_child(av, in, 0, buf, errp, dl, 0, 1, &r) < 0) continue;
+            m->cpu[rd] = r.timed_out ? V_TIMEOUT : r.cpu_ms;
+            m->rss[rd] = r.timed_out ? V_TIMEOUT : r.rss_kb;
+        }
+    }
+    /* agreement cases */
+    for (k = 0; k < nim; k++) ncase = run_cases(t, &im[k], k, in);
+
+    /* rows: one per dimension and reference */
+    {
+        char cxv[64], rv[64], ra[32], rawc[512], rawr[512];
+        long cxm, rfm;
+        for (k = 1; k < nim; k++) {
+            impl_t *rf = &im[k];
+            const char *unav = rf->avail ? 0 : "unavailable";
+            int dim;
+            for (dim = 0; dim < 3; dim++) {
+                const long *cv = dim == 0 ? im[0].cold : dim == 1 ? im[0].cpu : im[0].rss;
+                const long *fv = dim == 0 ? rf->cold : dim == 1 ? rf->cpu : rf->rss;
+                cxm = im[0].avail ? median(cv, g_rounds) : V_ERROR;
+                rfm = rf->avail ? median(fv, g_rounds) : V_NA;
+                if (im[0].avail) join_vals(cv, g_rounds, rawc, sizeof rawc); else zcpy(rawc, sizeof rawc, im[0].why);
+                if (rf->avail) join_vals(fv, g_rounds, rawr, sizeof rawr); else zcpy(rawr, sizeof rawr, rf->why);
+                emit(res, t, dim == 0 ? "cold_start" : dim == 1 ? "throughput" : "peak_rss", dim == 0 ? "us" : dim == 1 ? "cpu_ms" : "KiB",
+                     val_str(cxm, cxv, sizeof cxv), rf, unav ? unav : val_str(rfm, rv, sizeof rv),
+                     unav ? "-" : ratio_str(cxm, rfm, ra, sizeof ra), rounds_s, rawc, rawr);
+            }
+            {
+                char lc[64], lr[64];
+                cx_fmt(lc, sizeof lc, "link=%s", im[0].link);
+                cx_fmt(lr, sizeof lr, "link=%s", rf->link);
+                emit(res, t, "binary_size", "bytes", val_str(im[0].size, cxv, sizeof cxv), rf, val_str(rf->size, rv, sizeof rv),
+                     ratio_str(im[0].size, rf->size, ra, sizeof ra), "1", lc, lr);
+            }
+            if (!im[0].avail || !rf->avail) {
+                emit(res, t, "agreement", "cases", im[0].avail ? "-" : "error", rf, unav ? unav : "-", "-", "1",
+                     im[0].avail ? "-" : im[0].why, unav ? rf->why : "-");
+                continue;
+            }
+            {
+                int eq = 0, m = 0, ci = 0;
+                long w = 0;
+                rawc[0] = 0;
+                for (i = 0; i < g_ncases; i++) {
+                    const case_t *c = &g_cases[i];
+                    char fa[PATH_CAP], fb[PATH_CAP];
+                    int same;
+                    if (!zeq(c->tool, t->tool)) continue;
+                    cx_fmt(fa, sizeof fa, "%s/cases/%s/0-%d.out", g_work, t->tool, ci);
+                    cx_fmt(fb, sizeof fb, "%s/cases/%s/%d-%d.out", g_work, t->tool, k, ci);
+                    same = im[0].codes[ci] >= 0 && rf->codes[ci] >= 0 && agree_files(rule, fa, im[0].codes[ci], fb, rf->codes[ci]);
+                    ci++;
+                    m++;
+                    if (same) { eq++; continue; }
+                    if (w + zlen(c->name) + 2 < (long)sizeof rawc) {
+                        if (w) rawc[w++] = ',';
+                        zcpy(rawc + w, sizeof rawc - w, c->name);
+                        w += zlen(c->name);
+                    }
+                }
+                m++;
+                if (im[0].work_code >= 0 && rf->work_code >= 0
+                    && agree_files(rule, im[0].work_out, im[0].work_code, rf->work_out, rf->work_code)) eq++;
+                else if (w + 10 < (long)sizeof rawc) { if (w) rawc[w++] = ','; zcpy(rawc + w, sizeof rawc - w, "workload"); w += 8; }
+                cx_fmt(cxv, sizeof cxv, "%d/%d", eq, m);
+                cx_fmt(rv, sizeof rv, "%d/%d", m, m);
+                emit(res, t, "agreement", "cases", cxv, rf, rv, ratio_str(eq, m, ra, sizeof ra), "1", w ? rawc : "-", "-");
+            }
+        }
+    }
+    (void)ncase;
+    mm_free(im);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- fetch, verify, results */
+
+static int verify_all(void) {
+    int i, bad = 0, n = 0;
+    for (i = 0; i < g_nrefs; i++) {
+        char p[PATH_CAP];
+        if (!zeq(g_refs[i].target, g_target)) continue;
+        n++;
+        if (cx_fmt(p, sizeof p, "%s/%s", g_refdir, g_refs[i].file)) { bad = EXIT_REFUSE; continue; }
+        if (verify_path(p, g_refs[i].sha, g_refs[i].name)) bad = EXIT_REFUSE;
+    }
+    if (!n) { sy_eprintf("BENCH_SHELL REFUSE no reference rows for target %s\n", g_target); return EXIT_REFUSE; }
+    if (!bad) sy_printf("BENCH_SHELL verified %d artifacts (sha256) target=%s\n", n, g_target);
+    return bad;
+}
+
+static int fetch_all(void) {
+    int i;
+    if (sy_mkdir_all(g_refdir, 0700)) { sy_eprintf("BENCH_SHELL cannot make %s\n", g_refdir); return EXIT_SETUP; }
+    for (i = 0; i < g_nrefs; i++) {
+        char p[PATH_CAP], o[PATH_CAP], e[PATH_CAP], have[65];
+        char *av[12];
+        run_t r;
+        int rc;
+        if (!zeq(g_refs[i].target, g_target)) continue;
+        cx_fmt(p, sizeof p, "%s/%s", g_refdir, g_refs[i].file);
+        if (sha_file(p, have) == 0 && zeq(have, g_refs[i].sha)) continue;
+        cx_fmt(o, sizeof o, "%s/.fetch.out", g_refdir);
+        cx_fmt(e, sizeof e, "%s/.fetch.err", g_refdir);
+        av[0] = "curl"; av[1] = "-fsSL"; av[2] = "--retry"; av[3] = "3"; av[4] = "--connect-timeout"; av[5] = "20";
+        av[6] = "-o"; av[7] = p; av[8] = g_refs[i].url; av[9] = 0;
+        rc = run_child(av, 0, 0, o, e, cap_ms(FETCH_MS), 1, 0, &r);
+        sy_printf("BENCH_SHELL fetch %s rc=%d exit=%d\n", g_refs[i].url, rc, r.code);
+        if (rc < 0 || r.code != 0) { char l[512]; first_line(e, l, sizeof l); sy_eprintf("BENCH_SHELL curl: %s\n", l); }
+        sy_unlink(o);
+        sy_unlink(e);
+        if (verify_path(p, g_refs[i].sha, g_refs[i].name)) { sy_unlink(p); return EXIT_REFUSE; }
+    }
+    return verify_all();
+}
+
+static int write_results(const char *path, mg_buf *rows) {
+    unsigned char *old = 0;
+    int64_t n = 0;
+    mg_buf all;
+    int rc;
+    long h = zlen(RESULTS_HEADER);
+    mg_init(&all);
+    if (sy_read_file(path, &old, &n, OUTPUT_MAX) == 0 && n > 0) {
+        if (n < h + 1 || !mm_same(old, RESULTS_HEADER, h) || old[h] != '\n' || old[n - 1] != '\n') {
+            sy_eprintf("BENCH_SHELL %s exists and does not start with the results header\n", path);
+            mm_free(old);
+            return EXIT_SETUP;
+        }
+        mg_append(&all, old, (long)n);
+        mm_free(old);
+    } else {
+        if (old) mm_free(old);
+        put(&all, RESULTS_HEADER "\n");
+    }
+    if (mg_append(&all, rows->data ? (const void *)rows->data : (const void *)"", rows->len)) { mg_free(&all); return EXIT_SETUP; }
+    rc = sy_write_atomic(path, all.data, all.len, 0644);
+    mg_free(&all);
+    if (rc) { sy_eprintf("BENCH_SHELL cannot write %s\n", path); return EXIT_SETUP; }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- --op (pure logic) */
+
+static int op_usage(void) { sy_eprintf("bench: bad --op arguments\n"); return EXIT_USAGE; }
+
+static int parse_long(const char *s, long *v) {
+    long i = 0, x = 0, neg = 0;
+    if (s[0] == '-') { neg = 1; i = 1; }
+    if (!s[i]) return -1;
+    for (; s[i]; i++) { if (s[i] < '0' || s[i] > '9') return -1; x = x * 10 + (s[i] - '0'); if (x > 1000000000000L) return -1; }
+    *v = neg ? -x : x;
+    return 0;
+}
+
+static int run_op(int argc, char **argv) {
+    const char *op = argv[0];
+    char b[64];
+    if (zeq(op, "median")) {
+        long v[64];
+        int i;
+        if (argc < 2 || argc - 1 > 64) return op_usage();
+        for (i = 1; i < argc; i++) if (parse_long(argv[i], &v[i - 1])) return op_usage();
+        sy_printf("%s\n", val_str(median(v, argc - 1), b, sizeof b));
+        return 0;
+    }
+    if (zeq(op, "order")) {
+        long ni, nr;
+        int k;
+        if (argc != 3 || parse_long(argv[1], &ni) || parse_long(argv[2], &nr) || ni < 1 || nr < 1 || ni * nr > 1000) return op_usage();
+        for (k = 0; k < ni * nr; k++) sy_printf("%s%d.%d", k ? " " : "", order_impl(k, (int)ni), order_round(k, (int)ni));
+        sy_printf("\n");
+        return 0;
+    }
+    if (zeq(op, "norm")) {
+        unsigned char *d = 0;
+        int64_t n = 0;
+        mg_buf o;
+        int rule;
+        if (argc != 3) return op_usage();
+        rule = norm_parse(argv[1]);
+        if (rule < 0) { sy_eprintf("bench: unknown normalisation %s\n", argv[1]); return EXIT_USAGE; }
+        if (sy_read_file(argv[2], &d, &n, OUTPUT_MAX) < 0) { sy_eprintf("bench: cannot read %s\n", argv[2]); return EXIT_USAGE; }
+        mg_init(&o);
+        if (norm_apply(rule, d, (long)n, &o)) { mm_free(d); mg_free(&o); return EXIT_SETUP; }
+        if (o.len) sy_write_all(1, o.data, o.len);
+        mm_free(d); mg_free(&o);
+        return 0;
+    }
+    if (zeq(op, "agree")) {
+        long ca, cb;
+        int rule;
+        if (argc != 6 || parse_long(argv[3], &ca) || parse_long(argv[5], &cb)) return op_usage();
+        rule = norm_parse(argv[1]);
+        if (rule < 0) { sy_eprintf("bench: unknown normalisation %s\n", argv[1]); return EXIT_USAGE; }
+        sy_printf("%s\n", agree_files(rule, argv[2], (int)ca, argv[4], (int)cb) ? "equal" : "differ");
+        return 0;
+    }
+    if (zeq(op, "refs") || zeq(op, "tools") || zeq(op, "cases")) {
+        int i;
+        if ((zeq(op, "refs") && argc != 2) || (zeq(op, "tools") && argc != 3) || (zeq(op, "cases") && argc != 4)) return op_usage();
+        if (refs_load(zeq(op, "refs") ? argv[1] : argv[argc - 1])) { sy_eprintf("bench: %s\n", g_err); return EXIT_USAGE; }
+        if (zeq(op, "refs")) {
+            sy_printf("refs rows=%d\n", g_nrefs);
+            for (i = 0; i < g_nrefs; i++)
+                sy_printf("%s %s %s %s %s\n", g_refs[i].name, g_refs[i].target, g_refs[i].kind, g_refs[i].file, g_refs[i].member);
+            return 0;
+        }
+        if (tools_load(zeq(op, "tools") ? argv[1] : argv[2])) { sy_eprintf("bench: %s\n", g_err); return EXIT_USAGE; }
+        if (zeq(op, "tools")) {
+            sy_printf("tools rows=%d\n", g_ntools);
+            for (i = 0; i < g_ntools; i++)
+                sy_printf("%s %s %s %s %s %s\n", g_tools[i].tool, g_tools[i].src, g_tools[i].gnu_ref, g_tools[i].argv0,
+                          g_tools[i].applet[0] ? g_tools[i].applet : "-", g_tools[i].norm);
+            return 0;
+        }
+        if (cases_load(argv[1])) { sy_eprintf("bench: %s\n", g_err); return EXIT_USAGE; }
+        sy_printf("cases rows=%d\n", g_ncases);
+        for (i = 0; i < g_ntools; i++) {
+            int j, n = 0;
+            for (j = 0; j < g_ncases; j++) if (zeq(g_cases[j].tool, g_tools[i].tool)) n++;
+            sy_printf("%s %d\n", g_tools[i].tool, n);
+        }
+        return 0;
+    }
+    if (zeq(op, "args")) {
+        char arena[ARENA_CAP];
+        char *av[MAX_ARGS];
+        int n, k;
+        if (argc != 2 && argc != 3) return op_usage();
+        n = expand_args(argv[1], argc == 3 ? argv[2] : 0, arena, sizeof arena, av, MAX_ARGS);
+        if (n < 0) { sy_eprintf("bench: bad argument list\n"); return EXIT_USAGE; }
+        sy_printf("n=%d\n", n);
+        for (k = 0; k < n; k++) sy_printf("[%s]\n", av[k]);
+        return 0;
+    }
+    if (zeq(op, "text")) {
+        mg_buf o;
+        if (argc != 2) return op_usage();
+        mg_init(&o);
+        if (decode_text(argv[1], &o)) { mg_free(&o); sy_eprintf("bench: bad text\n"); return EXIT_USAGE; }
+        if (o.len) sy_write_all(1, o.data, o.len);
+        mg_free(&o);
+        return 0;
+    }
+    if (zeq(op, "verify")) {
+        int rc;
+        if (argc != 3) return op_usage();
+        rc = verify_path(argv[1], argv[2], "fixture");
+        if (!rc) sy_printf("ok\n");
+        return rc;
+    }
+    if (zeq(op, "ratio")) {
+        long a, r;
+        if (argc != 3 || parse_long(argv[1], &a) || parse_long(argv[2], &r)) return op_usage();
+        sy_printf("%s\n", ratio_str(a, r, b, sizeof b));
+        return 0;
+    }
+    if (zeq(op, "row")) {
+        mg_buf o;
+        if (argc != 14) return op_usage();
+        mg_init(&o);
+        row_put(&o, (const char *const *)(argv + 1));
+        sy_write_all(1, o.data, o.len);
+        mg_free(&o);
+        return 0;
+    }
+    if (zeq(op, "header")) { sy_printf("%s\n", RESULTS_HEADER); return 0; }
+    if (zeq(op, "link")) {
+        unsigned char *d = 0;
+        int64_t n = 0;
+        if (argc != 2 || sy_read_file(argv[1], &d, &n, OUTPUT_MAX) < 0) return op_usage();
+        sy_printf("%s\n", link_kind(d, (long)n));
+        mm_free(d);
+        return 0;
+    }
+    if (zeq(op, "codes")) {
+        long c;
+        if (argc != 3 || !ok_codes_valid(argv[1]) || parse_long(argv[2], &c)) return op_usage();
+        sy_printf("%s\n", ok_code(argv[1], (int)c) ? "ok" : "not-ok");
+        return 0;
+    }
+    sy_eprintf("bench: unknown --op %s\n", op);
+    return EXIT_USAGE;
+}
+
+/* ---------------------------------------------------------------- main */
+
+static int usage(const char *msg) {
+    sy_eprintf("bench: %s\nusage: bench --refs DIR --out FILE [--tool NAME]... [--rounds N] [--target T] [--version V] [--host H]\n"
+               "             [--cold-runs N] [--corpus-mb N] [--budget-s N] [--keep] [--refs-table F] [--tools-table F] [--cases-table F]\n"
+               "       bench --fetch --refs DIR [--target T] [--refs-table F]\n"
+               "       bench --op NAME ARG...\n", msg);
+    return EXIT_USAGE;
+}
+
+int main(int argc, char **argv) {
+    const char *out = 0, *refs_table = "bench/shell/refs.tsv", *tools_table = "bench/shell/tools.tsv";
+    const char *cases_table = "bench/shell/cases.tsv", *host = 0;
+    const char *sel[MAX_TOOLS];
+    int nsel = 0, fetch = 0, keep = 0, i, rc = 0;
+    long budget_s = 75, v;
+    char outbuf[PATH_CAP];
+    mg_buf res;
+
+    g_t0 = sy_mono_ns();
+    if (argc >= 3 && zeq(argv[1], "--op")) return run_op(argc - 2, argv + 2);
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        const char *val = i + 1 < argc ? argv[i + 1] : 0;
+        if (zeq(a, "--fetch")) { fetch = 1; continue; }
+        if (zeq(a, "--keep")) { keep = 1; continue; }
+        if (!val) return usage("an option needs a value");
+        i++;
+        if (zeq(a, "--refs")) g_refdir = val;
+        else if (zeq(a, "--out")) out = val;
+        else if (zeq(a, "--target")) g_target = val;
+        else if (zeq(a, "--version")) g_version = val;
+        else if (zeq(a, "--host")) host = val;
+        else if (zeq(a, "--refs-table")) refs_table = val;
+        else if (zeq(a, "--tools-table")) tools_table = val;
+        else if (zeq(a, "--cases-table")) cases_table = val;
+        else if (zeq(a, "--tool")) { if (nsel >= MAX_TOOLS) return usage("too many --tool"); sel[nsel++] = val; }
+        else if (zeq(a, "--rounds")) { if (parse_long(val, &v) || v < 3 || v > MAX_ROUNDS) return usage("--rounds must be 3..15"); g_rounds = (int)v; }
+        else if (zeq(a, "--cold-runs")) { if (parse_long(val, &v) || v < 1 || v > MAX_COLD) return usage("--cold-runs must be 1..50"); g_cold_runs = (int)v; }
+        else if (zeq(a, "--corpus-mb")) { if (parse_long(val, &v) || v < 1 || v > 200) return usage("--corpus-mb must be 1..200"); g_corpus_mb = v; }
+        else if (zeq(a, "--budget-s")) { if (parse_long(val, &v) || v < 1 || v > 3600) return usage("--budget-s must be 1..3600"); budget_s = v; }
+        else return usage("unknown option");
+    }
+    g_budget_ns = (int64_t)budget_s * 1000000000;
+    if (!g_refdir) return usage("--refs DIR is required");
+    if (refs_load(refs_table)) { sy_eprintf("bench: %s\n", g_err); return EXIT_USAGE; }
+    if (fetch) return fetch_all();
+    if (!out) {
+        if (zeq(g_version, "-")) return usage("--out FILE (or --version) is required");
+        cx_fmt(outbuf, sizeof outbuf, "results-%s.tsv", g_version);
+        out = outbuf;
+    }
+    if (tools_load(tools_table) || cases_load(cases_table)) { sy_eprintf("bench: %s\n", g_err); return EXIT_USAGE; }
+    for (i = 0; i < nsel; i++) if (!find_tool(sel[i])) { sy_eprintf("bench: unknown tool %s\n", sel[i]); return EXIT_USAGE; }
+    rc = verify_all();
+    if (rc) return rc;
+
+    if (host) zcpy(g_host, sizeof g_host, host);
+    else {
+        const char *os = sy_env("ImageOS"), *ver = sy_env("ImageVersion");
+        if (os && os[0]) cx_fmt(g_host, sizeof g_host, "%s-%s", os, ver && ver[0] ? ver : "unknown");
+        else zcpy(g_host, sizeof g_host, "local");
+    }
+    {
+        const char *tmp = sy_tmpdir();
+        if (!tmp || sy_mkdtemp(tmp, "cx-bench-shell-", g_work, sizeof g_work)) { sy_eprintf("BENCH_SHELL cannot make a work directory\n"); return EXIT_SETUP; }
+    }
+    sy_setenv("LC_ALL", "C", 1);
+    mg_init(&res);
+    for (i = 0; i < g_ntools; i++) {
+        int j, want = nsel == 0;
+        for (j = 0; j < nsel; j++) if (zeq(sel[j], g_tools[i].tool)) want = 1;
+        if (!want) continue;
+        sy_printf("BENCH_SHELL tool %s (%ld ms left)\n", g_tools[i].tool, left_ms());
+        if (bench_tool(&g_tools[i], &res)) rc = EXIT_SETUP;
+    }
+    if (write_results(out, &res)) rc = EXIT_SETUP;
+    else sy_printf("BENCH_SHELL results %s version=%s host=%s rounds=%d\n", out, g_version, g_host, g_rounds);
+    mg_free(&res);
+    if (keep) sy_printf("BENCH_SHELL work directory kept: %s\n", g_work);
+    else sy_remove_all(g_work);
+    return rc;
+}
