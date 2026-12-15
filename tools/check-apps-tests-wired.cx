@@ -1,0 +1,249 @@
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+/* Coverage gate and sharded runner for apps/<app>/tests/check-*.cx.
+ *
+ * Usage:
+ *   cx -run tools/check-apps-tests-wired.cx -- --check
+ *   cx -run tools/check-apps-tests-wired.cx -- --run <cx-binary> <shard>
+ */
+enum { MAX_ROWS = 256, MAX_PATH = 256 };
+
+typedef struct {
+    char path[MAX_PATH];
+    char shard[32];
+    char status[24];
+    char reason[128];
+    char expires[32];
+    int seen;
+} app_row_t;
+
+static app_row_t g_rows[MAX_ROWS];
+static int g_nrows;
+static char g_disk[MAX_ROWS][MAX_PATH];
+static int g_ndisk;
+
+static int ends_with(const char *s, const char *suf) {
+    long sl = tx_len(s, 1024), fl = tx_len(suf, 1024);
+    if (sl < fl) return 0;
+    return tx_same(s + sl - fl, fl, suf, fl);
+}
+
+static int starts_with(const char *s, const char *pre) {
+    long sl = tx_len(s, 1024), pl = tx_len(pre, 1024);
+    if (sl < pl) return 0;
+    return tx_same(s, pl, pre, pl);
+}
+
+static void trim_copy(const char *s, long n, char *dst, long cap) {
+    long a = 0, b = n;
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+    long len = b - a;
+    if (len >= cap) len = cap - 1;
+    long i;
+    for (i = 0; i < len; i++) dst[i] = s[a + i];
+    dst[len] = 0;
+}
+
+static int valid_semver(const char *s) {
+    long i = 0;
+    int dots = 0, digits = 0;
+    if (s[0] == 'v') i = 1;
+    for (; s[i]; i++) {
+        if (s[i] >= '0' && s[i] <= '9') { digits++; continue; }
+        if (s[i] == '.' && digits > 0) { dots++; digits = 0; continue; }
+        return 0;
+    }
+    return dots == 2 && digits > 0;
+}
+
+static char g_buf[65536];
+
+static int load_manifest(const char *mpath) {
+    char *buf = g_buf;
+    int fd = sy_open(mpath, O_RDONLY, 0);
+    long n = 0;
+    if (fd < 0) { sy_eprintf("APPS_TESTS_WIRED FAIL unreadable %s\n", mpath); return -1; }
+    for (;;) {
+        long r = sy_read(fd, buf + n, (long)sizeof g_buf - 1 - n);
+        if (r <= 0) break;
+        n += r;
+        if (n >= (long)sizeof g_buf - 1) break;
+    }
+    sy_close(fd);
+    if (n <= 0) { sy_eprintf("APPS_TESTS_WIRED FAIL empty %s\n", mpath); return -1; }
+    buf[n] = 0;
+    g_nrows = 0;
+    long pos = 0;
+    int line_no = 0;
+    while (pos < n) {
+        long start = pos;
+        while (pos < n && buf[pos] != '\n') pos++;
+        long len = pos - start;
+        if (pos < n && buf[pos] == '\n') pos++;
+        line_no++;
+        if (len == 0) continue;
+        if (line_no == 1) continue;
+        const char *ln = buf + start;
+        long cols[6];
+        int nc = 0;
+        long cstart = 0, i;
+        for (i = 0; i <= len; i++) {
+            if (i == len || ln[i] == '\t') {
+                if (nc < 6) cols[nc] = cstart;
+                nc++;
+                cstart = i + 1;
+            }
+        }
+        if (nc != 5) {
+            sy_eprintf("APPS_TESTS_WIRED FAIL line %d: expected 5 columns, got %d\n", line_no, nc);
+            return -1;
+        }
+        if (g_nrows >= MAX_ROWS) { sy_eprintf("APPS_TESTS_WIRED FAIL too many rows\n"); return -1; }
+        app_row_t *r = &g_rows[g_nrows++];
+        long ends[5];
+        for (i = 0; i < 4; i++) ends[i] = cols[i + 1] - 1;
+        ends[4] = len;
+        trim_copy(ln + cols[0], ends[0] - cols[0], r->path, sizeof r->path);
+        trim_copy(ln + cols[1], ends[1] - cols[1], r->shard, sizeof r->shard);
+        trim_copy(ln + cols[2], ends[2] - cols[2], r->status, sizeof r->status);
+        trim_copy(ln + cols[3], ends[3] - cols[3], r->reason, sizeof r->reason);
+        trim_copy(ln + cols[4], ends[4] - cols[4], r->expires, sizeof r->expires);
+        r->seen = 0;
+        if (!r->path[0] || !r->shard[0]) {
+            sy_eprintf("APPS_TESTS_WIRED FAIL line %d: empty path or shard\n", line_no);
+            return -1;
+        }
+        if (!tx_eqz(r->status, "run") && !tx_eqz(r->status, "known-skip")) {
+            sy_eprintf("APPS_TESTS_WIRED FAIL line %d: bad status %s\n", line_no, r->status);
+            return -1;
+        }
+        if (tx_eqz(r->status, "known-skip")) {
+            if (!r->reason[0] || tx_eqz(r->reason, "-") || !valid_semver(r->expires)) {
+                sy_eprintf("APPS_TESTS_WIRED FAIL line %d: known-skip requires reason and semver expires\n", line_no);
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void scan_dir(const char *dir, int in_tests) {
+    sy_dir_t d;
+    if (sy_dir_open(&d, dir) != 0) return;
+    while (sy_dir_next(&d) == 1) {
+        if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
+        char full[MAX_PATH];
+        cx_fmt(full, sizeof full, "%s/%s", dir, d.name);
+        sy_stat_t st;
+        if (sy_lstat(full, &st) != 0) continue;
+        if (st.kind == 'd') {
+            scan_dir(full, in_tests || tx_eqz(d.name, "tests"));
+        } else if (in_tests && starts_with(d.name, "check-") && ends_with(d.name, ".cx")) {
+            if (g_ndisk < MAX_ROWS) {
+                trim_copy(full, tx_len(full, MAX_PATH), g_disk[g_ndisk++], MAX_PATH);
+            }
+        }
+    }
+    sy_dir_close(&d);
+}
+
+static int check_wiring(const char *mpath, const char *extra_neg) {
+    int i, j, fail = 0;
+    if (load_manifest(mpath) != 0) return 1;
+    g_ndisk = 0;
+    scan_dir("apps", 0);
+    if (extra_neg && g_ndisk < MAX_ROWS) {
+        trim_copy(extra_neg, tx_len(extra_neg, MAX_PATH), g_disk[g_ndisk++], MAX_PATH);
+    }
+    for (i = 0; i < g_ndisk; i++) {
+        int found = 0;
+        for (j = 0; j < g_nrows; j++) {
+            if (tx_eqz(g_disk[i], g_rows[j].path)) {
+                g_rows[j].seen = 1;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            if (!extra_neg) sy_eprintf("APPS_TESTS_WIRED FAIL unregistered: %s\n", g_disk[i]);
+            fail++;
+        }
+    }
+    for (j = 0; j < g_nrows; j++) {
+        if (!g_rows[j].seen) {
+            if (!extra_neg) sy_eprintf("APPS_TESTS_WIRED FAIL missing on disk: %s\n", g_rows[j].path);
+            fail++;
+        }
+    }
+    return fail == 0 ? 0 : 1;
+}
+
+static int run_shard(const char *cx, const char *shard) {
+    int i, ran = 0, failed = 0;
+    if (load_manifest("facts/apps-tests-manifest.tsv") != 0) return 1;
+    for (i = 0; i < g_nrows; i++) {
+        if (!tx_eqz(g_rows[i].shard, shard)) continue;
+        if (!tx_eqz(g_rows[i].status, "run")) continue;
+        sy_spawn_t sp;
+        sy_exit_t ex;
+        char *av[6];
+        int ai = 0, rc;
+        sy_spawn_init(&sp);
+#ifndef _WIN32
+        if (ends_with(cx, ".com")) {
+            av[ai++] = (char *)"/bin/sh";
+            av[ai++] = (char *)cx;
+        } else
+#endif
+        {
+            av[ai++] = (char *)cx;
+        }
+        av[ai++] = (char *)"-run";
+        av[ai++] = g_rows[i].path;
+        av[ai] = 0;
+        sp.argv = av;
+        sp.deadline_ms = 90000;
+        sy_printf("APPS_GATE RUN shard=%s test=%s\n", shard, g_rows[i].path);
+        rc = sy_proc_run(&sp, &ex);
+        ran++;
+        if (rc != 0 || !ex.exited || ex.code != 0 || ex.timed_out) {
+            sy_eprintf("APPS_GATE FAIL shard=%s test=%s rc=%d code=%d timed=%d\n",
+                       shard, g_rows[i].path, rc, ex.code, ex.timed_out);
+            failed++;
+        }
+    }
+    if (ran == 0) {
+        sy_eprintf("APPS_GATE FAIL shard=%s ran=0\n", shard);
+        return 1;
+    }
+    if (failed > 0) {
+        sy_eprintf("APPS_GATE FAIL shard=%s failed=%d/%d\n", shard, failed, ran);
+        return 1;
+    }
+    sy_printf("APPS_GATE PASS shard=%s ran=%d/%d\n", shard, ran, ran);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || tx_eqz(argv[1], "--check")) {
+        if (check_wiring("facts/apps-tests-manifest.tsv", 0) != 0) return 1;
+        if (check_wiring("facts/apps-tests-manifest.tsv", "apps/fake/tests/check-unregistered.cx") == 0) {
+            sy_eprintf("APPS_TESTS_WIRED FAIL neg self-test did not refuse\n");
+            return 1;
+        }
+        sy_printf("APPS_TESTS_WIRED PASS rows=%d neg_unregistered=refused\n", g_nrows);
+        return 0;
+    }
+    if (argc >= 4 && tx_eqz(argv[1], "--run")) {
+        return run_shard(argv[2], argv[3]);
+    }
+    sy_eprintf("usage: check-apps-tests-wired --check | --run <cx-binary> <shard>\n");
+    return 2;
+}
