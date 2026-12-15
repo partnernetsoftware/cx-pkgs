@@ -28,10 +28,12 @@
 #pragma cx use sys.proc
 #pragma cx use sys.time
 #pragma cx use sys.sig
+#pragma cx use sys.posix
 #pragma cx use regex.regex
 
 enum {
     CALL_DEPTH_MAX = 3000,        /* nested user function calls */
+    STACK_RESERVE = 2 << 20,      /* stack kept free below the deepest call (stack_guard_init) */
     NEST_MAX = 2500,              /* parentheses, statements, prefix operators nested in the source */
     EXPR_DEPTH_MAX = 5000,        /* depth of one expression tree (operator chains included) */
     REGEX_CACHE_MAX = 512,        /* dynamic regular expressions kept compiled */
@@ -143,9 +145,12 @@ static astr *g_empty;
 
 /* ---------------------------------------------------------------- values */
 
-enum { V_UNINIT, V_NUM, V_STR, V_STRNUM };
+enum { V_UNINIT, V_NUM, V_STR, V_STRNUM, V_INPUT };
 
-/* V_NUM: n. V_STR: s. V_STRNUM: s, with n its numeric value. V_UNINIT: "" and 0. */
+/* V_NUM: n. V_STR: s. V_STRNUM: s, with n its numeric value. V_UNINIT: "" and 0.
+   V_INPUT: s from input, not yet classified: it becomes V_STRNUM or V_STR (v_resolve) the
+   first time its numeric status matters, so a field that is only moved around or printed is
+   never parsed. */
 typedef struct { int t; double n; astr *s; } val;
 
 static void v_init(val *v) { v->t = V_UNINIT; v->n = 0; v->s = 0; }
@@ -259,16 +264,25 @@ static double str_to_num(const char *s, long n) {
     return neg ? -v : v;
 }
 
-/* A string value that becomes a numeric string when it looks like a number. */
+/* A string value that becomes a numeric string when it looks like a number (decided lazily). */
 static void v_set_input(val *v, astr *s) {
-    double d;
     v_set_str(v, s);
-    if (looks_numeric(s->s, s->len, &d)) { v->t = V_STRNUM; v->n = d; }
+    v->t = V_INPUT;
 }
 
 static void v_set_input_z(val *v, const char *p, long n) { v_set_input(v, s_new(p, n)); }
 
+/* Classify a V_INPUT value (the value is logically unchanged, so a const one may be classified). */
+static void v_resolve(const val *cv) {
+    val *v = (val *)cv;
+    double d;
+    if (v->t != V_INPUT) return;
+    if (looks_numeric(v->s->s, v->s->len, &d)) { v->t = V_STRNUM; v->n = d; }
+    else v->t = V_STR;
+}
+
 static double v_num(const val *v) {
+    if (v->t == V_INPUT) v_resolve(v);
     if (v->t == V_NUM || v->t == V_STRNUM) return v->n;
     if (v->t == V_STR) return str_to_num(v->s->s, v->s->len);
     return 0;
@@ -326,7 +340,7 @@ static astr *num_to_str(double d, int output) {
 
 /* String value (a new reference); OUTPUT selects OFMT for numbers. */
 static astr *v_str_fmt(const val *v, int output) {
-    if (v->t == V_STR || v->t == V_STRNUM) return s_ref(v->s);
+    if (v->t == V_STR || v->t == V_STRNUM || v->t == V_INPUT) return s_ref(v->s);
     if (v->t == V_NUM) return num_to_str(v->n, output);
     return s_ref(g_empty);
 }
@@ -334,6 +348,7 @@ static astr *v_str_fmt(const val *v, int output) {
 static astr *v_str(const val *v) { return v_str_fmt(v, 0); }
 
 static int v_bool(const val *v) {
+    v_resolve(v);
     if (v->t == V_NUM) return v->n != 0;
     if (v->t == V_STRNUM) return v->n != 0;
     if (v->t == V_STR) return v->s->len > 0;
@@ -343,8 +358,11 @@ static int v_bool(const val *v) {
 /* The standard's comparison: numeric when both sides are numbers, numeric strings or
    uninitialized (and not both strings); otherwise bytewise. -1, 0, 1. */
 static int v_compare(const val *a, const val *b) {
-    int an = a->t == V_NUM || a->t == V_STRNUM || a->t == V_UNINIT;
-    int bn = b->t == V_NUM || b->t == V_STRNUM || b->t == V_UNINIT;
+    int an, bn;
+    v_resolve(a);
+    v_resolve(b);
+    an = a->t == V_NUM || a->t == V_STRNUM || a->t == V_UNINIT;
+    bn = b->t == V_NUM || b->t == V_STRNUM || b->t == V_UNINIT;
     if (an && bn) {
         double x = v_num(a), y = v_num(b);
         return x < y ? -1 : x > y ? 1 : x == y ? 0 : 2;   /* 2: unordered (NaN) */
@@ -360,56 +378,81 @@ static int v_compare(const val *a, const val *b) {
 
 /* ---------------------------------------------------------------- arrays */
 
-/* Associative array kept in insertion order (for-in visits elements in that order). */
+/* Associative array kept in insertion order (for-in visits elements in that order).  The index
+   is open addressing with linear probing: a slot holds the full hash and the element, so a probe
+   touches an element only when the hashes agree.  An element carries its key bytes inline; the
+   key as a string is made only when a for-in asks for it. */
 typedef struct aent {
-    astr *key;
     unsigned long h;
     val v;
-    struct aent *hnext, *prev, *next;
+    struct aent *prev, *next;
+    astr *key;                 /* the key as a string, 0 until arr_key */
+    long kn;
+    char kb[1];                /* the key bytes, NUL-terminated */
 } aent;
 
-typedef struct { aent **b; long nb, n; aent *first, *last; } arr;
+typedef struct { unsigned long h; aent *e; } aslot;
+
+typedef struct { aslot *s; long cap, n; aent *first, *last; unsigned long dels; } arr;   /* DELS counts removals */
+
+enum { ARR_CAP0 = 16 };
+
+static long arr_home(const arr *a, unsigned long h) { return (long)((h ^ (h >> 29)) & (unsigned long)(a->cap - 1)); }
 
 static arr *arr_new(void) {
     arr *a = (arr *)xzalloc(sizeof(arr));
-    a->nb = 16;
-    a->b = (aent **)xzalloc(16 * (long)sizeof(aent *));
+    a->cap = ARR_CAP0;
+    a->s = (aslot *)xzalloc(ARR_CAP0 * (long)sizeof(aslot));
     return a;
 }
 
 static void arr_grow(arr *a) {
-    long nb = a->nb * 2, i;
-    aent **nbk = (aent **)xzalloc(nb * (long)sizeof(aent *));
-    for (i = 0; i < a->nb; i++) {
-        aent *e = a->b[i];
-        while (e) {
-            aent *nx = e->hnext;
-            long k = (long)(e->h & (unsigned long)(nb - 1));
-            e->hnext = nbk[k];
-            nbk[k] = e;
-            e = nx;
+    long cap = a->cap * 2, i;
+    aslot *ns = (aslot *)xzalloc(cap * (long)sizeof(aslot));
+    aslot *old = a->s;
+    long ocap = a->cap;
+    a->s = ns;
+    a->cap = cap;
+    for (i = 0; i < ocap; i++) {
+        if (old[i].e) {
+            long k = arr_home(a, old[i].h);
+            while (ns[k].e) k = (k + 1) & (cap - 1);
+            ns[k] = old[i];
         }
     }
-    mm_free(a->b);
-    a->b = nbk;
-    a->nb = nb;
+    mm_free(old);
+}
+
+/* The slot of key K, or of the empty slot where it would go. */
+static long arr_slot(const arr *a, unsigned long h, const char *k, long kn) {
+    long i = arr_home(a, h);
+    for (;;) {
+        aent *e = a->s[i].e;
+        if (!e) return i;
+        if (a->s[i].h == h && e->kn == kn && tx_same(e->kb, kn, k, kn)) return i;
+        i = (i + 1) & (a->cap - 1);
+    }
 }
 
 static aent *arr_find(arr *a, const char *k, long kn, int create) {
     unsigned long h = hash_bytes(k, kn);
-    aent *e = a->b[h & (unsigned long)(a->nb - 1)];
-    while (e) {
-        if (e->h == h && e->key->len == kn && tx_same(e->key->s, kn, k, kn)) return e;
-        e = e->hnext;
+    long i = arr_slot(a, h, k, kn);
+    aent *e = a->s[i].e;
+    if (e || !create) return e;
+    if ((a->n + 1) * 2 > a->cap) {
+        arr_grow(a);
+        i = arr_slot(a, h, k, kn);
     }
-    if (!create) return 0;
-    if (a->n + 1 > a->nb * 2) arr_grow(a);
-    e = (aent *)xzalloc(sizeof(aent));
-    e->key = s_new(k, kn);
+    e = (aent *)xalloc((long)sizeof(aent) + kn);
     e->h = h;
     v_init(&e->v);
-    e->hnext = a->b[h & (unsigned long)(a->nb - 1)];
-    a->b[h & (unsigned long)(a->nb - 1)] = e;
+    e->key = 0;
+    e->kn = kn;
+    if (kn > 0) mm_copy(e->kb, kn + 1, k, kn);
+    e->kb[kn] = 0;
+    a->s[i].h = h;
+    a->s[i].e = e;
+    e->next = 0;
     e->prev = a->last;
     if (a->last) a->last->next = e;
     else a->first = e;
@@ -418,20 +461,35 @@ static aent *arr_find(arr *a, const char *k, long kn, int create) {
     return e;
 }
 
+/* The key of E as a string (made once, kept with the element). */
+static astr *arr_key(aent *e) {
+    if (!e->key) e->key = s_new(e->kb, e->kn);
+    return e->key;
+}
+
 static void arr_unlink(arr *a, aent *e) {
-    long k = (long)(e->h & (unsigned long)(a->nb - 1));
-    aent *p = a->b[k];
-    if (p == e) {
-        a->b[k] = e->hnext;
-    } else {
-        while (p->hnext != e) p = p->hnext;
-        p->hnext = e->hnext;
+    long i = arr_slot(a, e->h, e->kb, e->kn), j;
+    /* backward-shift deletion: later elements of the probe run move into the hole */
+    a->s[i].e = 0;
+    j = i;
+    for (;;) {
+        long home;
+        j = (j + 1) & (a->cap - 1);
+        if (!a->s[j].e) break;
+        home = arr_home(a, a->s[j].h);
+        /* the element at J may fill the hole at I unless its home lies cyclically in (I, J] */
+        if ((j > i && (home <= i || home > j)) || (j < i && (home <= i && home > j))) {
+            a->s[i] = a->s[j];
+            a->s[j].e = 0;
+            i = j;
+        }
     }
     if (e->prev) e->prev->next = e->next;
     else a->first = e->next;
     if (e->next) e->next->prev = e->prev;
     else a->last = e->prev;
     a->n--;
+    a->dels++;
     s_unref(e->key);
     v_free(&e->v);
     mm_free(e);
@@ -2551,6 +2609,7 @@ static void format_values(mg_buf *out, const char *fmt, long flen, val *args, in
             case 'c': {
                 char ch[1];
                 long n = 1;
+                v_resolve(a);
                 if (a->t == V_NUM || a->t == V_STRNUM) ch[0] = (char)(long)a->n;
                 else {
                     astr *s = v_str(a);
@@ -2608,6 +2667,20 @@ typedef struct frame { cell *locals; int n; val ret; struct frame *up; } frame;
 
 static frame *g_frame;
 static int g_depth;
+/* Stack guard for calls: deep recursion whose calls each evaluate deep expressions can exhaust
+   the stack long before CALL_DEPTH_MAX.  A call is refused once the stack used since main passes
+   the stack limit (RLIMIT_STACK) less STACK_RESERVE, kept for the deepest expression one call can
+   evaluate (source nesting is capped at NEST_MAX; measured at under 900 bytes a level); where the
+   limit is unknown, unlimited or under twice the reserve, the budget is 1 MiB. */
+static unsigned long g_stack_top, g_stack_budget;
+
+static void stack_guard_init(void *top) {
+    sy_rlimit_t rl;
+    g_stack_top = (unsigned long)top;
+    g_stack_budget = 1UL << 20;
+    if (sy_getrlimit(SY_RLIM_STACK, &rl) == 0 && rl.cur >= 2ULL * STACK_RESERVE && rl.cur < (1ULL << 40))
+        g_stack_budget = (unsigned long)(rl.cur - STACK_RESERVE);
+}
 static int g_jump;
 static int g_phase;
 static int g_exit_code;
@@ -2829,6 +2902,12 @@ static void call_func(node *n, val *out) {
     for (arg = n->a; arg; arg = arg->next) nargs++;
     if (nargs > np) rt_error("too many arguments in a call to", f->name);
     if (g_depth >= CALL_DEPTH_MAX) rt_error("function calls nested deeper than 3000 in", f->name);
+    {
+        char probe;
+        unsigned long here = (unsigned long)&probe;
+        if (g_stack_top > here && g_stack_top - here > g_stack_budget)
+            rt_error("function calls nested too deeply for the stack in", f->name);
+    }
     locals = (cell *)xzalloc((long)(np > 0 ? np : 1) * (long)sizeof(cell));
     for (i = 0, arg = n->a; arg; arg = arg->next, i++) {
         if (arg->op == N_VAR || arg->op == N_LOCAL) {
@@ -2861,7 +2940,7 @@ static void call_func(node *n, val *out) {
         v_free(&locals[i].v);
         if (locals[i].a) {
             arr_clear(locals[i].a);
-            mm_free(locals[i].a->b);
+            mm_free(locals[i].a->s);
             mm_free(locals[i].a);
         }
     }
@@ -3583,10 +3662,12 @@ static void exec_one(node *s) {
         aent *e;
         if (n == 0) return;
         keys = (astr **)xalloc(n * (long)sizeof(astr *));
-        for (e = a->first; e; e = e->next) keys[i++] = s_ref(e->key);
+        unsigned long dels = a->dels;
+        for (e = a->first; e; e = e->next) keys[i++] = s_ref(arr_key(e));
         for (k = 0; k < n; k++) {
             val v;
-            if (!arr_find(a, keys[k]->s, keys[k]->len, 0)) continue;
+            /* a key is skipped once deleted; only a removal since the snapshot can do that */
+            if (a->dels != dels && !arr_find(a, keys[k]->s, keys[k]->len, 0)) continue;
             v_init(&v);
             v_set_str(&v, s_ref(keys[k]));    /* indexes are strings, not numeric strings */
             store(s->a, &v);
@@ -3728,6 +3809,7 @@ static void read_progfile(const char *path, mg_buf *src) {
 int main(int argc, char **argv) {
     mg_buf src;
     int i = 1, have_f = 0, k;
+    stack_guard_init(&src);
     char **vassign = (char **)xzalloc((long)(argc + 1) * (long)sizeof(char *));
     int nvassign = 0;
     const char *fs_opt = 0;

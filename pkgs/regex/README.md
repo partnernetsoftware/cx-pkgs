@@ -162,6 +162,13 @@ there is one:
 - When every match starts with the literal, the search starts at its first occurrence. When
   the pattern is exactly the literal (no groups, anchors or other atoms), its first occurrence
   is the match.
+- First-byte set: when every match is non-empty and the first byte it reads comes from a
+  known set (no anchor, word edge or back-reference before it), the program carries that set
+  (a bit per byte, computed with the engine's own test of each instruction).
+  - `rx_search`, `rx_match` and `rx_ere_find_longest` start at the first byte of the set.
+  - While no thread is alive, the engine skips bytes outside the set.
+  - A pattern that is one byte of the set and nothing else (`[0-9]`, `.`, `x`, with no groups
+    or anchors) matches that byte directly, without the engine.
 - Not analysed (no prefilter): programs over 512 instructions and back-reference programs.
   The metered and budgeted BRE searches (`rx_bre_*_metered`, `rx_bre_test_budgeted`) do not
   use it, so their work accounting is unchanged.
@@ -174,11 +181,15 @@ API:
   literal's length (0 for none) and, with `lit`, its bytes.
 - `int rx_prefilter_kind(const void *prog)` returns `0` (inside the match), `1` (every match
   starts with it) or `2` (the pattern is the literal).
-- `void rx_prefilter_disable(void *prog)` turns the prefilter of one compiled program off
-  (for differential tests; there is no global switch).
+- `int rx_prefilter_first(const void *prog, unsigned char *set)` returns `0` (no first-byte
+  set), `1` (a set) or `2` (the pattern is one byte of the set); with `set` (32 bytes), the set
+  (bit `b & 7` of byte `b >> 3`).
+- `void rx_prefilter_disable(void *prog)` turns the prefilter (literal and first-byte set) of
+  one compiled program off (for differential tests; there is no global switch).
 
-`cx pkgs/regex/check-regex-prefilter.cx -- [--cases N] [--seed S]` checks the extraction on
-hand-picked patterns and runs the on/off differential (default 3000 patterns of seed 1).
+`cx pkgs/regex/check-regex-prefilter.cx -- [--cases N] [--seed S]` checks the extraction and the
+first-byte sets on hand-picked patterns and runs the on/off differential (default 3000
+patterns of seed 1).
 
 ## Library / Tooling Gaps Observed
 

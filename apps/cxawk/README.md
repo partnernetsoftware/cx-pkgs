@@ -125,6 +125,11 @@ literal), as the standard says. Compiled dynamic EREs are cached (512 at a time)
   parentheses, statements, prefix operators, `$` operands, subscripts and getline operands,
   and expression trees 5000 deep (an operator chain such as `1 + 1 + ...` counts one level per
   operator). Programs within both caps run with a 4 MiB stack.
+- Recursion: a user function call is also refused (an error, not a stack overflow) once the
+  stack in use passes the stack limit (`RLIMIT_STACK`) less 2 MiB, kept for the deepest
+  expression one call can evaluate; where the limit is unknown or under 4 MiB the budget is
+  1 MiB. With the usual 8 MiB stack, plain recursion runs to the 3000-call cap; recursion
+  whose calls each evaluate deeply nested expressions stops earlier.
 - Not implemented: multibyte locales (bytes are characters), a multi-character `RS` (only the
   first character is used), hexadecimal constants (the standard allows but does not require
   them), and Windows (commands need a POSIX shell).
