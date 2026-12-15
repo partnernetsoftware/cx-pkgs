@@ -266,8 +266,12 @@ Behaviour changes in `http.https` 0.2.0:
 - Trust is unchanged or stricter. The host must be in the pin table, or the caller passes the pin
   with the new `hx_get_pin`. Host name, validity, chain and pin are checked by `http.x509chain`.
   A close-delimited body must end with TLS `close_notify`.
-- `http.httpc` 0.8.0 adds `HcStreamOptions.require_close_notify` for that last rule. Its default
-  is unchanged: a bare end of connection still ends a close-delimited HTTPS body.
+- Behaviour change in `http.httpc` 0.9.0: an HTTPS body delimited by the end of the connection
+  (no `Content-Length`, not chunked) must end with TLS `close_notify`; a bare end of connection is
+  `HC_ETLS`, because it cannot be told apart from a truncation (RFC 8446 sec.6.1). Bodies with a
+  length or chunked framing are not affected. The error text is `connection ended without TLS
+  close_notify; set allow_unnotified_close=1 for this upstream to accept it`: setting
+  `HcStreamOptions.allow_unnotified_close = 1` for that upstream restores the old behaviour.
 
 Checks (shard `net` of the apps gate): `pkgs/net/check-ws.cx`, `check-ws-rfc.cx`,
 `check-ws-role.cx`, `check-httpd.cx`, and `pkgs/http/check-https.cx`. The last one runs a local
