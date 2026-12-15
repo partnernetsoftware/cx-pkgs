@@ -1,0 +1,530 @@
+/* apps/cxgrep/cxgrep.cx -- POSIX grep (IEEE Std 1003.1-2024, "grep"), written from the text of
+ * the standard only.
+ *
+ *   cxgrep [-E|-F] [-c|-l|-q] [-insvx] -e pattern_list [-e pattern_list]... [-f pattern_file]... [file...]
+ *   cxgrep [-E|-F] [-c|-l|-q] [-insvx] [-e pattern_list]... -f pattern_file [-f pattern_file]... [file...]
+ *   cxgrep [-E|-F] [-c|-l|-q] [-insvx] pattern_list [file...]
+ *
+ * Also runs as "grep" (argv[0] only appears in messages).
+ * - Patterns: -e and the operand are split at newlines (two adjacent newlines, or a trailing one,
+ *   give a null pattern); -f files give one pattern per line. A null pattern matches every line
+ *   (with -x: only empty lines).
+ * - BREs through pkgs/regex rx_compile_bre_flags (with the required-literal prefilter), BREs with
+ *   back-references through rx_compile_bre_backref, EREs (-E) through rx_compile_ere, fixed
+ *   strings (-F) as byte strings. -i is ASCII case folding; -x matches the whole line.
+ * - Choices the standard leaves open: -E and -F together, the last wins; -q over -l over -c; a
+ *   file operand "-" is standard input, "(standard input)".
+ * Exit: 0 a line was selected, 1 none, 2 an error (a file that cannot be read, a bad pattern, a
+ * usage or output error); with -q a selected line gives 0 even after an error. */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.sig
+#pragma cx use regex.regex
+
+enum {
+    BACKREF_STATES = 4096,        /* states per start position for patterns with back-references */
+    BACKREF_WORK = 4194304,       /* work units per line for patterns with back-references */
+    BACKREF_LINE_MAX = 65536,     /* longest line a back-reference pattern can search */
+    READ_CHUNK = 1 << 20,         /* bytes read at a time */
+    OUT_CAP = 1 << 16             /* output buffer */
+};
+
+enum { PK_ALL, PK_FIXED, PK_PIKE, PK_BACKREF };
+
+typedef struct {
+    int kind;
+    unsigned char *text;          /* PK_FIXED: the bytes (lowercase under -i) */
+    long len;
+    unsigned char *prog;          /* PK_PIKE, PK_BACKREF */
+    unsigned char *work;
+    long worksz;
+    unsigned char *pre;           /* PK_BACKREF: Pike program of the pattern with each \N widened to .*, or 0 */
+    unsigned char *prework;
+    long preworksz;
+} pattern;
+
+static const char *g_prog = "cxgrep";
+static int g_mode = 'G';          /* 'G' BRE, 'E' ERE, 'F' fixed strings */
+static int g_c, g_l, g_q, g_i, g_n, g_s, g_v, g_x;
+static pattern *g_pats;
+static int g_npats, g_capats;
+static int g_error;               /* a file could not be read, or a line could not be searched */
+static int g_selected;            /* some line was selected */
+static int g_multi;               /* more than one file operand: prefix lines with the file name */
+static unsigned char g_fold[256];
+
+/* ---------------------------------------------------------------- utilities */
+
+static long zlen(const char *s) { return tx_len(s, 1L << 40); }
+static int eq(const char *a, const char *b) { return tx_eqz(a, b); }
+
+static void die_mem(void) {
+    sy_eprintf("%s: out of memory\n", g_prog);
+    sy_exit(2);
+}
+
+static void *xalloc(long n) {
+    void *p = mm_alloc(n > 0 ? n : 1);
+    if (!p) die_mem();
+    return p;
+}
+
+static void usage(void) {
+    sy_eprintf("usage: %s [-E|-F] [-c|-l|-q] [-insvx] -e pattern_list [-e pattern_list]... [-f pattern_file]... [file...]\n"
+               "       %s [-E|-F] [-c|-l|-q] [-insvx] [-e pattern_list]... -f pattern_file [-f pattern_file]... [file...]\n"
+               "       %s [-E|-F] [-c|-l|-q] [-insvx] pattern_list [file...]\n", g_prog, g_prog, g_prog);
+    sy_exit(2);
+}
+
+/* ---------------------------------------------------------------- output */
+
+static unsigned char g_obuf[OUT_CAP];
+static long g_olen;
+static int g_oerr;
+
+static void out_flush(void) {
+    if (g_olen > 0 && !g_oerr && sy_write_all(1, g_obuf, g_olen) != 0) g_oerr = 1;
+    g_olen = 0;
+}
+
+static void out_add(const void *p, long n) {
+    const unsigned char *s = (const unsigned char *)p;
+    if (g_oerr) return;
+    if (n >= OUT_CAP) {
+        out_flush();
+        if (!g_oerr && sy_write_all(1, s, n) != 0) g_oerr = 1;
+        return;
+    }
+    if (g_olen + n > OUT_CAP) out_flush();
+    mm_copy(g_obuf + g_olen, OUT_CAP - g_olen, s, n);
+    g_olen += n;
+}
+
+static void out_z(const char *s) { out_add(s, zlen(s)); }
+
+static void out_num(long v) {
+    char t[32];
+    int k = 0;
+    if (v == 0) t[k++] = '0';
+    while (v > 0) { t[k++] = (char)('0' + v % 10); v /= 10; }
+    while (k > 0) { char c = t[--k]; out_add(&c, 1); }
+}
+
+/* Exit after flushing; an output error turns 0 or 1 into 2. */
+static void finish(int code) {
+    out_flush();
+    if (g_oerr) {
+        sy_eprintf("%s: write error on standard output\n", g_prog);
+        code = 2;
+    }
+    sy_exit(code);
+}
+
+/* ---------------------------------------------------------------- patterns */
+
+static void add_pattern(const char *s, long n) {
+    pattern *p;
+    if (g_npats == g_capats) {
+        int cap = g_capats ? g_capats * 2 : 16;
+        pattern *np = (pattern *)xalloc((long)cap * (long)sizeof(pattern));
+        if (g_npats) mm_copy(np, (long)cap * (long)sizeof(pattern), g_pats, (long)g_npats * (long)sizeof(pattern));
+        if (g_pats) mm_free(g_pats);
+        g_pats = np;
+        g_capats = cap;
+    }
+    p = &g_pats[g_npats++];
+    mm_fill(p, sizeof(pattern), 0, sizeof(pattern));
+    p->text = (unsigned char *)xalloc(n + 1);
+    if (n) mm_copy(p->text, n + 1, s, n);
+    p->text[n] = 0;
+    p->len = n;
+}
+
+/* -e and the operand: patterns separated by newlines (a trailing newline ends in a null one) */
+static void add_list(const char *s, long n) {
+    long b = 0, i;
+    for (i = 0; i <= n; i++) {
+        if (i == n || s[i] == '\n') {
+            add_pattern(s + b, i - b);
+            b = i + 1;
+        }
+    }
+}
+
+/* -f: patterns terminated by newlines (a final newline adds no null pattern) */
+static void add_file(const char *path) {
+    int fd = eq(path, "-") ? 0 : sy_open(path, O_RDONLY | O_CLOEXEC, 0);
+    mg_buf b;
+    long b0 = 0, i;
+    char chunk[65536];
+    if (fd < 0) {
+        sy_eprintf("%s: %s: cannot open the pattern file\n", g_prog, path);
+        sy_exit(2);
+    }
+    mg_init(&b);
+    for (;;) {
+        long k = sy_read(fd, chunk, sizeof chunk);
+        if (k < 0) {
+            sy_eprintf("%s: %s: cannot read the pattern file\n", g_prog, path);
+            sy_exit(2);
+        }
+        if (k == 0) break;
+        if (mg_append(&b, chunk, k) != 0) die_mem();
+    }
+    if (fd > 0) sy_close(fd);
+    for (i = 0; i < b.len; i++) {
+        if (b.data[i] == '\n') {
+            add_pattern((const char *)b.data + b0, i - b0);
+            b0 = i + 1;
+        }
+    }
+    if (b0 < b.len) add_pattern((const char *)b.data + b0, b.len - b0);
+    mg_free(&b);
+}
+
+static void pattern_error(const pattern *p, const char *why) {
+    sy_eprintf("%s: invalid pattern '%s': %s\n", g_prog, (const char *)p->text, why);
+    sy_exit(2);
+}
+
+/* A back-reference pattern with each \1..\9 replaced by .* matches every line the pattern
+   matches (a back-reference matches some string), so a line it rejects needs no backtracking.
+   Bracket expressions are copied as they are: a backslash in them is an ordinary character. */
+static void compile_pretest(pattern *p) {
+    const unsigned char *s = p->text;
+    long n = p->len, i = 0, cap, rc = RX_E_NOMEM;
+    mg_buf w;
+    char err[200];
+    mg_init(&w);
+    while (i < n) {
+        unsigned char c = s[i];
+        if (c == '\\' && i + 1 < n) {
+            if (s[i + 1] >= '1' && s[i + 1] <= '9') {
+                if (mg_append(&w, ".*", 2) != 0) die_mem();
+            } else if (mg_append(&w, s + i, 2) != 0) die_mem();
+            i += 2;
+            continue;
+        }
+        if (c == '[') {
+            long j = i + 1;
+            if (j < n && s[j] == '^') j++;
+            if (j < n && s[j] == ']') j++;
+            while (j < n && s[j] != ']') {
+                if (s[j] == '[' && j + 1 < n && (s[j + 1] == ':' || s[j + 1] == '.' || s[j + 1] == '=')) {
+                    unsigned char d = s[j + 1];
+                    j += 2;
+                    while (j + 1 < n && !(s[j] == d && s[j + 1] == ']')) j++;
+                    j += 2;
+                } else {
+                    j++;
+                }
+            }
+            if (j >= n) { mg_free(&w); return; }   /* malformed: no pre-test */
+            if (mg_append(&w, s + i, j + 1 - i) != 0) die_mem();
+            i = j + 1;
+            continue;
+        }
+        if (mg_append(&w, &c, 1) != 0) die_mem();
+        i++;
+    }
+    for (cap = 1024 + 96 * w.len; cap <= (1L << 26); cap *= 2) {
+        p->pre = (unsigned char *)xalloc(cap);
+        rc = rx_compile_bre_flags((const char *)w.data, w.len, 0, p->pre, cap, err, sizeof err);
+        if (rc != RX_E_NOMEM) break;
+        mm_free(p->pre);
+        p->pre = 0;
+    }
+    mg_free(&w);
+    if (rc <= 0) {
+        if (p->pre) mm_free(p->pre);
+        p->pre = 0;
+        return;
+    }
+    p->preworksz = rx_work_size(p->pre);
+    p->prework = (unsigned char *)xalloc(p->preworksz);
+}
+
+static void compile(pattern *p) {
+    long cap, rc = RX_E_NOMEM;
+    char err[200];
+    const char *s = (const char *)p->text;
+    int flags = g_i ? RX_ICASE : 0;
+    if (p->len == 0) { p->kind = PK_ALL; return; }
+    if (g_mode == 'F') {
+        long k;
+        p->kind = PK_FIXED;
+        if (g_i) for (k = 0; k < p->len; k++) p->text[k] = g_fold[p->text[k]];
+        return;
+    }
+    err[0] = 0;
+    for (cap = 1024 + 96 * p->len; cap <= (1L << 26); cap *= 2) {
+        p->prog = (unsigned char *)xalloc(cap);
+        if (g_mode == 'E') rc = rx_compile_ere(s, p->len, flags, p->prog, cap, err, sizeof err);
+        else rc = rx_compile_bre_flags(s, p->len, flags, p->prog, cap, err, sizeof err);
+        if (rc != RX_E_NOMEM) break;
+        mm_free(p->prog);
+        p->prog = 0;
+    }
+    if (rc == RX_E_UNSUP && g_mode == 'G') {
+        /* back-references: the bounded backtracking backend, which has no case folding */
+        if (g_i) pattern_error(p, "back-references cannot be used with -i");
+        mm_free(p->prog);
+        cap = 65536;
+        p->prog = (unsigned char *)xalloc(cap);
+        rc = rx_compile_bre_backref(s, p->len, p->prog, cap, err, sizeof err);
+        if (rc > 0) {
+            p->kind = PK_BACKREF;
+            p->worksz = rx_bre_backref_work_size(BACKREF_STATES);
+            if (p->worksz <= 0) die_mem();
+            p->work = (unsigned char *)xalloc(p->worksz);
+            compile_pretest(p);
+            return;
+        }
+    }
+    if (rc <= 0) pattern_error(p, err[0] ? err : "too large");
+    p->kind = PK_PIKE;
+    p->worksz = rx_work_size(p->prog);
+    p->work = (unsigned char *)xalloc(p->worksz);
+}
+
+/* ---------------------------------------------------------------- matching */
+
+/* 1 when the fixed string P occurs in S[0..n) (the whole line under -x) */
+static int fixed_match(const pattern *p, const unsigned char *s, long n) {
+    const unsigned char *t = p->text;
+    long m = p->len, i, j, last;
+    if (g_x) {
+        if (n != m) return 0;
+        if (g_i) {
+            for (i = 0; i < n; i++) if (g_fold[s[i]] != t[i]) return 0;
+            return 1;
+        }
+        return mm_same(s, t, n);
+    }
+    if (m > n) return 0;
+    last = n - m;
+    if (g_i) {
+        unsigned char c0 = t[0];
+        for (i = 0; i <= last; i++) {
+            if (g_fold[s[i]] != c0) continue;
+            for (j = 1; j < m && g_fold[s[i + j]] == t[j]; j++) {}
+            if (j == m) return 1;
+        }
+        return 0;
+    }
+    {
+        unsigned char c0 = t[0];
+        for (i = 0; i <= last; i++) {
+            if (s[i] != c0) continue;
+            for (j = 1; j < m && s[i + j] == t[j]; j++) {}
+            if (j == m) return 1;
+        }
+    }
+    return 0;
+}
+
+static int pattern_match(pattern *p, const unsigned char *s, long n, const char *name) {
+    int rc;
+    switch (p->kind) {
+    case PK_ALL: return g_x ? n == 0 : 1;
+    case PK_FIXED: return fixed_match(p, s, n);
+    case PK_PIKE:
+        if (g_x) rc = rx_match(p->prog, (const char *)s, n, 0, 0, p->work, p->worksz);
+        else rc = rx_search(p->prog, (const char *)s, n, 0, 0, 0, p->work, p->worksz);
+        break;
+    default:
+        if (p->pre) {
+            rc = g_x ? rx_match(p->pre, (const char *)s, n, 0, 0, p->prework, p->preworksz)
+                     : rx_search(p->pre, (const char *)s, n, 0, 0, 0, p->prework, p->preworksz);
+            if (rc == 0) return 0;
+        }
+        if (n > BACKREF_LINE_MAX) {
+            sy_eprintf("%s: %s: a line is longer than %d bytes, too long for a pattern with back-references\n",
+                       g_prog, name, BACKREF_LINE_MAX);
+            return -1;
+        }
+        if (g_x) {
+            RxWorkBudget budget;
+            budget.remaining = BACKREF_WORK;
+            rc = rx_bre_test_full_metered(p->prog, (const char *)s, n, p->work, p->worksz, BACKREF_STATES,
+                                          BACKREF_WORK, &budget);
+        } else {
+            rc = rx_bre_backref_test(p->prog, (const char *)s, n, 0, p->work, p->worksz, BACKREF_STATES, BACKREF_WORK);
+        }
+        break;
+    }
+    if (rc < 0) {
+        sy_eprintf("%s: %s: %s\n", g_prog, name,
+                   rc == RX_E_STATES || rc == RX_E_WORK ? "a pattern with back-references is too complex for a line"
+                                                        : "matching failed");
+        return -1;
+    }
+    return rc > 0;
+}
+
+/* 1 when the line is selected, 0 when not, -1 when it could not be searched */
+static int selected(const unsigned char *s, long n, const char *name) {
+    int k, hit = 0;
+    for (k = 0; k < g_npats && !hit; k++) {
+        int r = pattern_match(&g_pats[k], s, n, name);
+        if (r < 0) return -1;
+        hit = r;
+    }
+    return g_v ? !hit : hit;
+}
+
+/* ---------------------------------------------------------------- files */
+
+/* Search one open file; NAME labels output and messages.  0, or -1 after an error in it. */
+static int search_fd(int fd, const char *name) {
+    static unsigned char *buf;
+    static long cap;
+    long start = 0, end = 0, lineno = 0, count = 0;
+    int eof = 0, err = 0;
+    if (!buf) { cap = READ_CHUNK * 2; buf = (unsigned char *)xalloc(cap); }
+    for (;;) {
+        long i, nl = -1;
+        for (i = start; i < end; i++) if (buf[i] == '\n') { nl = i; break; }
+        if (nl < 0 && !eof) {
+            long k;
+            if (start > 0) {
+                mm_move(buf, cap, buf + start, end - start);
+                end -= start;
+                start = 0;
+            }
+            if (cap - end < READ_CHUNK) {
+                unsigned char *nb = (unsigned char *)xalloc(cap * 2);
+                mm_copy(nb, cap * 2, buf, end);
+                mm_free(buf);
+                buf = nb;
+                cap *= 2;
+            }
+            k = sy_read(fd, buf + end, READ_CHUNK);
+            if (k < 0) {
+                if (!g_s) sy_eprintf("%s: %s: read error\n", g_prog, name);
+                err = 1;
+                break;
+            }
+            if (k == 0) eof = 1;
+            end += k;
+            continue;
+        }
+        if (nl < 0 && start >= end) break;
+        {
+            long n = (nl < 0 ? end : nl) - start;
+            int r;
+            lineno++;
+            r = selected(buf + start, n, name);
+            if (r < 0) { err = 1; break; }
+            if (r) {
+                g_selected = 1;
+                if (g_q) finish(0);
+                if (g_l) {
+                    out_z(name);
+                    out_add("\n", 1);
+                    break;
+                }
+                count++;
+                if (!g_c) {
+                    if (g_multi) { out_z(name); out_add(":", 1); }
+                    if (g_n) { out_num(lineno); out_add(":", 1); }
+                    out_add(buf + start, n);
+                    out_add("\n", 1);
+                }
+            }
+            start = nl < 0 ? end : nl + 1;
+        }
+    }
+    if (g_c && !g_l) {
+        if (g_multi) { out_z(name); out_add(":", 1); }
+        out_num(count);
+        out_add("\n", 1);
+    }
+    return err ? -1 : 0;
+}
+
+static void search_path(const char *path) {
+    const char *name = path;
+    int fd;
+    if (eq(path, "-")) {
+        name = "(standard input)";
+        fd = 0;
+    } else {
+        sy_stat_t st;
+        fd = sy_open(path, O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0) {
+            if (!g_s) sy_eprintf("%s: %s: cannot open\n", g_prog, path);
+            g_error = 1;
+            return;
+        }
+        if (sy_fstat(fd, &st) == 0 && st.kind == 'd') {
+            if (!g_s) sy_eprintf("%s: %s: is a directory\n", g_prog, path);
+            sy_close(fd);
+            g_error = 1;
+            return;
+        }
+    }
+    if (search_fd(fd, name) != 0) g_error = 1;
+    if (fd > 0) sy_close(fd);
+}
+
+/* ---------------------------------------------------------------- main */
+
+int main(int argc, char **argv) {
+    int i = 1, have = 0, k;
+    for (k = 0; k < 256; k++) g_fold[k] = (unsigned char)(k >= 'A' && k <= 'Z' ? k + 32 : k);
+    if (argc > 0 && argv[0]) {
+        const char *b = argv[0];
+        long j;
+        for (j = 0; argv[0][j]; j++) if (argv[0][j] == '/') b = argv[0] + j + 1;
+        if (eq(b, "grep")) g_prog = "grep";
+    }
+    while (i < argc) {
+        const char *a = argv[i];
+        if (a[0] != '-' || a[1] == 0) break;
+        if (eq(a, "--")) { i++; break; }
+        for (k = 1; a[k]; k++) {
+            int o = a[k];
+            if (o == 'E' || o == 'F') g_mode = o;
+            else if (o == 'c') g_c = 1;
+            else if (o == 'l') g_l = 1;
+            else if (o == 'q') g_q = 1;
+            else if (o == 'i') g_i = 1;
+            else if (o == 'n') g_n = 1;
+            else if (o == 's') g_s = 1;
+            else if (o == 'v') g_v = 1;
+            else if (o == 'x') g_x = 1;
+            else if (o == 'e' || o == 'f') {
+                const char *arg = a[k + 1] ? a + k + 1 : (i + 1 < argc ? argv[++i] : 0);
+                if (!arg) {
+                    sy_eprintf("%s: option -%c needs an argument\n", g_prog, o);
+                    usage();
+                }
+                if (o == 'e') add_list(arg, zlen(arg));
+                else add_file(arg);
+                have = 1;
+                break;
+            } else {
+                sy_eprintf("%s: unknown option -%c\n", g_prog, o);
+                usage();
+            }
+        }
+        i++;
+    }
+    if (!have) {
+        if (i >= argc) usage();
+        add_list(argv[i], zlen(argv[i]));
+        i++;
+    }
+    for (k = 0; k < g_npats; k++) compile(&g_pats[k]);
+    g_multi = argc - i > 1 && !g_q;
+    if (i >= argc) search_path("-");
+    else for (; i < argc; i++) search_path(argv[i]);
+    finish(g_error ? 2 : g_selected ? 0 : 1);
+    return 0;
+}

@@ -155,6 +155,18 @@ of input, `l` folding, and script errors with line and column. REs come from `pk
 (leftmost-longest spans and group spans). See [apps/cxsed/README.md](apps/cxsed/README.md).
 Verification: `cx apps/cxsed/tests/check-cxsed.cx --` (offline).
 
+### cxgrep app
+
+`apps/cxgrep` is POSIX grep (IEEE Std 1003.1-2024) written from the standard's text:
+`cxgrep [-E|-F] [-c|-l|-q] [-insvx] [-e pattern_list]... [-f pattern_file]... [pattern_list] [file...]`.
+It implements BREs with back-references, EREs and fixed strings, pattern lists from `-e`, `-f`
+and the operand (with null patterns), the options `-c -l -q -i -n -s -v -x`, file name prefixes,
+standard input and `-`, and the standard's exit statuses. REs come from `pkgs/regex` (the
+required-literal prefilter; back-reference patterns are pre-tested with each `\N` widened to
+`.*`). Bytes are characters (POSIX locale). `ports/grep` is a separate GNU-style port.
+See [apps/cxgrep/README.md](apps/cxgrep/README.md).
+Verification: `cx apps/cxgrep/tests/check-cxgrep.cx --` (offline).
+
 ### cxsort app
 
 `apps/cxsort` is POSIX sort (IEEE Std 1003.1-2024) written from the standard's text:

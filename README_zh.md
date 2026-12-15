@@ -121,6 +121,14 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 `l` 折行，脚本错误带行列号。正则由 `pkgs/regex` 提供（最左最长区间与子匹配区间）。详见 [apps/cxsed/README.md](apps/cxsed/README.md)。
 验证：`cx apps/cxsed/tests/check-cxsed.cx --`（离线）。
 
+### cxgrep 应用
+
+`apps/cxgrep` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX grep：`cxgrep [-E|-F] [-c|-l|-q] [-insvx] [-e pattern_list]... [-f pattern_file]... [pattern_list] [file...]`。
+实现含反向引用的 BRE、ERE 与固定字符串，`-e`、`-f` 与操作数给出的模式列表（含空模式），`-c -l -q -i -n -s -v -x`，多文件名前缀，标准输入与 `-`，以及规范规定的退出状态。
+正则由 `pkgs/regex` 提供（必需字面量预筛；含反向引用的模式先用把每个 `\N` 放宽为 `.*` 的模式预检）。按字节计字符（POSIX locale）。`ports/grep` 是另一个 GNU 风格的移植。
+详见 [apps/cxgrep/README.md](apps/cxgrep/README.md)。
+验证：`cx apps/cxgrep/tests/check-cxgrep.cx --`（离线）。
+
 ### cxsort 应用
 
 `apps/cxsort` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX sort：`cxsort [-m] [-o output] [-bdfinrsu] [-t char] [-k keydef]... [file...]` 与 `cxsort -c|-C`。
