@@ -1,0 +1,464 @@
+#pragma cx use http.httpc
+#pragma cx use http.httperr
+#pragma cx use net.hpack
+#pragma cx use net.h2frame
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use sysx.run
+#pragma cx use testx.check
+/* check-httpc-h2.cx -- http.httpc pool over HTTP/2 (RFC 9113), end to end.
+ *
+ * Plain HTTP with prior knowledge (sec.3.3): a forked local server speaks HTTP/2 from a script.
+ * It logs every accepted connection ("A<n>") and every complete request ("R<n> <sid> METHOD PATH
+ * <body bytes>") before it answers, so the log shows which connection carried which stream.
+ * The answer is chosen by the :path. HTTPS: openssl s_server with "-alpn h2" carries the frames;
+ * the answers are written to its stdin. SKIP for HTTPS when openssl is absent. */
+
+enum { CONNS = 8, SBUF = 65536 };
+typedef struct {
+    int fd, id, preface, refused_once;
+    long len;
+    unsigned char buf[SBUF];
+    hpk_dec_t dec;
+    unsigned sid;                 /* the request being received */
+    char method[16], path[128];
+    long body;
+} sconn_t;
+
+static int g_listen, g_port;
+static int g_goaway_seen, g_refuse_seen;
+static long g_max_body;
+
+static void slog(const char *s) { sy_write_all(1, s, (long)strlen(s)); }
+
+static long put_frame(unsigned char *out, int type, unsigned flags, unsigned sid, const void *pl, long n) {
+    h2f_put_head(out, n, type, flags, sid);
+    if (n) memcpy(out + 9, pl, (size_t)n);
+    return 9 + n;
+}
+
+/* HEADERS (:status 200, content-length 5) and DATA "hello" with END_STREAM on SID. */
+static long put_ok(unsigned char *out, unsigned sid) {
+    unsigned char blk[128];
+    long pos = 0, n;
+    pos = hpk_encode(blk, (long)sizeof blk, pos, ":status", 7, "200", 3, 0);
+    pos = hpk_encode(blk, (long)sizeof blk, pos, "content-length", 14, "5", 1, 0);
+    n = put_frame(out, H2F_HEADERS, H2F_FL_END_HEADERS, sid, blk, pos);
+    return n + put_frame(out + n, H2F_DATA, H2F_FL_END_STREAM, sid, "hello", 5);
+}
+
+static long put_u32(unsigned char *out, int type, unsigned sid, unsigned long v) {
+    unsigned char pl[4] = {(unsigned char)(v >> 24), (unsigned char)(v >> 16), (unsigned char)(v >> 8), (unsigned char)v};
+    return put_frame(out, type, 0, sid, pl, 4);
+}
+
+static int on_field(void *ud, const char *name, long nlen, const char *val, long vlen) {
+    sconn_t *c = (sconn_t *)ud;
+    if (nlen == 7 && !memcmp(name, ":method", 7) && vlen < 16) { memcpy(c->method, val, (size_t)vlen); c->method[vlen] = 0; }
+    if (nlen == 5 && !memcmp(name, ":path", 5) && vlen < 128) { memcpy(c->path, val, (size_t)vlen); c->path[vlen] = 0; }
+    return 0;
+}
+
+/* The request on C is complete: log it and answer by path. 0: keep the connection, 1: close it. */
+static int answer(sconn_t *c) {
+    unsigned char out[512];
+    char line[256];
+    long n = 0;
+    cx_fmt(line, sizeof line, "R%d %u %s %s %ld\n", c->id, c->sid, c->method, c->path, c->body);
+    slog(line);
+    if (!strcmp(c->path, "/drop")) return 1;                          /* no GOAWAY, no answer */
+    if (!strncmp(c->path, "/goaway", 7) && !g_goaway_seen++) {
+        /* sec.6.8: this stream was not processed */
+        unsigned char pl[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        unsigned last = c->sid > 2 ? c->sid - 2 : 0;
+        pl[0] = (unsigned char)(last >> 24); pl[1] = (unsigned char)(last >> 16);
+        pl[2] = (unsigned char)(last >> 8); pl[3] = (unsigned char)last;
+        n = put_frame(out, H2F_GOAWAY, 0, 0, pl, 8);
+        sy_send_all(c->fd, out, n);
+        sy_sleep_ms(50);
+        return 1;
+    }
+    if (!strcmp(c->path, "/refuse") && !g_refuse_seen++) {
+        n = put_u32(out, H2F_RST_STREAM, c->sid, H2F_REFUSED_STREAM);
+        sy_send_all(c->fd, out, n);
+        return 0;
+    }
+    n = put_ok(out, c->sid);
+    sy_send_all(c->fd, out, n);
+    return 0;
+}
+
+/* Frames in C->buf; 1 when the connection is to be closed. */
+static int serve(sconn_t *c) {
+    long off = 0;
+    int close_it = 0;
+    if (!c->preface) {
+        if (c->len < 24) return 0;
+        if (memcmp(c->buf, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24)) return 1;
+        c->preface = 1;
+        off = 24;
+    }
+    while (!close_it && c->len - off >= 9) {
+        h2f_head_t h;
+        unsigned char *pl = c->buf + off + 9;
+        h2f_get_head(c->buf + off, &h);
+        if (c->len - off - 9 < h.len) break;
+        if (h.type == H2F_SETTINGS && !(h.flags & H2F_FL_ACK)) {
+            unsigned char ack[9];
+            sy_send_all(c->fd, ack, put_frame(ack, H2F_SETTINGS, H2F_FL_ACK, 0, 0, 0));
+        } else if (h.type == H2F_HEADERS) {
+            c->sid = h.sid;
+            c->method[0] = c->path[0] = 0;
+            c->body = 0;
+            hpk_decode(&c->dec, pl, h.len, 65536, on_field, c);
+            if (h.flags & H2F_FL_END_STREAM) close_it = answer(c);
+        } else if (h.type == H2F_DATA && h.sid == c->sid) {
+            c->body += h.len;
+            if (h.flags & H2F_FL_END_STREAM) close_it = answer(c);
+        }
+        off += 9 + h.len;
+    }
+    memmove(c->buf, c->buf + off, (size_t)(c->len - off));
+    c->len -= off;
+    return close_it;
+}
+
+static int server_main(void *arg) {
+    sconn_t *cs = (sconn_t *)calloc(CONNS, sizeof(sconn_t));
+    int next = 1, i;
+    long until = sy_now_ms() + 30000;
+    (void)arg;
+    if (!cs) return 1;
+    for (i = 0; i < CONNS; i++) cs[i].fd = -1;
+    while (sy_now_ms() < until) {
+        int fd = sy_tcp_accept(g_listen, 0);
+        if (fd >= 0) {
+            char line[32];
+            unsigned char st[9];
+            for (i = 0; i < CONNS && cs[i].fd >= 0; i++) {}
+            if (i == CONNS) { sy_close(fd); continue; }
+            memset(&cs[i], 0, sizeof cs[i]);
+            cs[i].fd = fd;
+            cs[i].id = next++;
+            hpk_dec_init(&cs[i].dec, 4096);
+            cx_fmt(line, sizeof line, "A%d\n", cs[i].id);
+            slog(line);
+            sy_send_all(fd, st, put_frame(st, H2F_SETTINGS, 0, 0, 0, 0));
+        }
+        for (i = 0; i < CONNS; i++) {
+            sconn_t *c = &cs[i];
+            long n;
+            if (c->fd < 0) continue;
+            if (sy_readable(c->fd, 0) <= 0) continue;
+            n = sy_recv(c->fd, c->buf + c->len, SBUF - c->len);
+            if (n <= 0 || (c->len += n, serve(c))) { sy_close(c->fd); c->fd = -1; hpk_dec_free(&c->dec); }
+        }
+        sy_sleep_ms(1);
+    }
+    return 0;
+}
+
+typedef struct { int pid, out, err; char log[4096]; long n; } server_t;
+
+static int server_start(server_t *s) {
+    int fds[2];
+    memset(s, 0, sizeof *s);
+    g_goaway_seen = g_refuse_seen = 0;
+    g_listen = sy_tcp_listen(0, 16);
+    g_port = g_listen < 0 ? -1 : sy_tcp_port(g_listen);
+    if (g_port <= 0) return 0;
+    s->pid = sy_fork_session(server_main, 0, fds);
+    sy_close(g_listen);
+    if (s->pid <= 0) return 0;
+    s->out = fds[0];
+    s->err = fds[1];
+    return 1;
+}
+
+static const char *server_stop(server_t *s) {
+    int exited = 0, code = 0;
+    if (s->pid <= 0) return s->log; /* never started: no child to stop, no pipes to close */
+    while (sy_readable(s->out, 60) > 0) {
+        long r = sy_read(s->out, s->log + s->n, (long)sizeof s->log - 1 - s->n);
+        if (r <= 0) break;
+        s->n += r;
+        s->log[s->n] = 0;
+    }
+    sy_signal(s->pid, 9);
+    sy_wait_status(s->pid, 0, &exited, &code, 0);
+    sy_close(s->out);
+    sy_close(s->err);
+    return s->log;
+}
+
+typedef struct { char body[256]; long n; int status; char head[512]; long head_n; } sink_t;
+
+static int on_hdr(int status, const char *h, long n, void *ud) {
+    sink_t *k = (sink_t *)ud;
+    k->status = status;
+    if (n >= 0 && n < (long)sizeof k->head) { memcpy(k->head, h, (size_t)n); k->head[n] = 0; k->head_n = n; }
+    return 0;
+}
+
+static int on_data(const char *p, long n, void *ud) {
+    sink_t *k = (sink_t *)ud;
+    if (k->n + n < (long)sizeof k->body) { memcpy(k->body + k->n, p, (size_t)n); k->n += n; }
+    return 0;
+}
+
+static int req(HcPool *p, const char *method, const char *path, const char *body, sink_t *k) {
+    HcReq q = {0};
+    char u[128];
+    static const char *const hdrs[] = {"Connection: close", "X-Trace: a1"};
+    cx_fmt(u, sizeof u, "http://127.0.0.1:%d%s", g_port, path);
+    q.method = method;
+    q.url = u;
+    q.hdrs = hdrs;
+    q.nhdrs = 2;
+    q.body = body;
+    q.body_len = body ? (long)strlen(body) : 0;
+    q.hdr_ms = 3000;
+    q.max_body = g_max_body;
+    memset(k, 0, sizeof *k);
+    return hc_pool_stream(p, &q, 0, on_hdr, on_data, k, 0, 0);
+}
+
+static HcPool *h2pool(void) {
+    HcPoolOpts o = {0};
+    HcPool *p = 0;
+    o.h2_prior_knowledge = 1;
+    return hc_pool_new(&o, &p) == HC_OK ? p : 0;
+}
+
+/* Two requests on a fresh pool and server; compare return codes, statistics and the server log. */
+static void pair(const char *name, const char *m1, const char *path1, int want1, const char *m2,
+                 const char *path2, int want2, long dials, long retries, const char *want_log) {
+    server_t s;
+    sink_t a, b;
+    HcPool *p = h2pool();
+    HcPoolStats st = {0};
+    int r1 = -100, r2 = -100, good;
+    const char *log;
+    memset(&b, 0, sizeof b);
+    if (server_start(&s) && p) {
+        r1 = req(p, m1, path1, !strcmp(m1, "POST") ? "abc" : 0, &a);
+        if (m2) r2 = req(p, m2, path2, 0, &b);
+        hc_pool_stats(p, &st);
+    }
+    log = server_stop(&s);
+    hc_pool_free(p);
+    good = r1 == want1 && (!m2 || r2 == want2) && st.dials == dials && st.retries == retries &&
+           !strcmp(log, want_log) && (want1 || !strcmp(a.body, "hello")) && (!m2 || want2 || !strcmp(b.body, "hello"));
+    if (!good)
+        fprintf(stderr, "  %s: rc=%d,%d dials=%ld retries=%ld body=[%s] log=[%s]\n", name, r1, r2,
+                st.dials, st.retries, a.body, log);
+    tk_ok(good, name);
+}
+
+static void case_plain(void) {
+    server_t s;
+    sink_t a;
+    HcPool *p;
+    int rc = -100;
+#if defined(_WIN32)
+    /* The cleartext server runs in a forked session, which Windows does not have: assert the
+     * refusal; the TLS case below carries the h2 client path there. */
+    int fds[2];
+    tk_ok(sy_fork_session(server_main, 0, fds) == -ENOSYS, "h2.plain-server-fork-refused-on-windows");
+    return;
+#endif
+    p = h2pool();
+    if (server_start(&s) && p) rc = req(p, "GET", "/ok", 0, &a);
+    server_stop(&s);
+    hc_pool_free(p);
+    if (!(rc == 0 && a.status == 200 && !strcmp(a.head, "content-length: 5")))
+        fprintf(stderr, "  get: rc=%d status=%d head=[%s] body=[%s]\n", rc, a.status, a.head, a.body);
+    tk_ok(rc == 0 && a.status == 200 && !strcmp(a.body, "hello") && !strcmp(a.head, "content-length: 5"),
+          "h2.prior-knowledge-get");
+    g_max_body = 4;
+    pair("h2.max-body", "GET", "/ok", HC_ETOO_LARGE, 0, 0, 0, 1, 0, "A1\nR1 1 GET /ok 0\n");
+    g_max_body = 0;
+    pair("h2.one-connection-two-streams", "GET", "/ok", 0, "GET", "/ok", 0, 1, 0,
+         "A1\nR1 1 GET /ok 0\nR1 3 GET /ok 0\n");
+    pair("h2.request-body", "POST", "/ok", 0, 0, 0, 0, 1, 0, "A1\nR1 1 POST /ok 3\n");
+    /* sec.6.8: GOAWAY below the stream: not processed; an idempotent request is retried once */
+    pair("h2.goaway-refused-get-retried", "GET", "/goaway", 0, 0, 0, 0, 2, 1,
+         "A1\nR1 1 GET /goaway 0\nA2\nR2 1 GET /goaway 0\n");
+    pair("h2.goaway-refused-post-not-retried", "POST", "/goaway", HC_EH2REFUSED, 0, 0, 0, 1, 0,
+         "A1\nR1 1 POST /goaway 3\n");
+    /* sec.8.7: REFUSED_STREAM */
+    pair("h2.refused-stream-get-retried", "GET", "/refuse", 0, 0, 0, 0, 2, 1,
+         "A1\nR1 1 GET /refuse 0\nA2\nR2 1 GET /refuse 0\n");
+    /* the peer closes mid-request without GOAWAY: the request may have been processed */
+    pair("h2.peer-close-no-goaway-not-retried", "GET", "/drop", HC_EIO, 0, 0, 0, 1, 0,
+         "A1\nR1 1 GET /drop 0\n");
+    pair("h2.peer-close-on-reused-connection-not-retried", "GET", "/ok", 0, "GET", "/drop", HC_EIO, 1, 0,
+         "A1\nR1 1 GET /ok 0\nR1 3 GET /drop 0\n");
+    /* after the drop the pool dials again */
+    pair("h2.closed-connection-not-reused", "GET", "/drop", HC_EIO, "GET", "/ok", 0, 2, 0,
+         "A1\nR1 1 GET /drop 0\nA2\nR2 1 GET /ok 0\n");
+}
+
+static void case_opts(void) {
+    HcPoolOpts o = {0};
+    HcPool *p = 0;
+    o.h2_prior_knowledge = 2;
+    tk_ok(hc_pool_new(&o, &p) == HC_EINVAL && !p, "h2.opts-prior-knowledge-range");
+    o.h2_prior_knowledge = 0;
+    o.http1_only = -1;
+    tk_ok(hc_pool_new(&o, &p) == HC_EINVAL && !p, "h2.opts-http1-only-range");
+}
+
+/* ---- HTTPS: ALPN selects h2 (sec.3.2) ---- */
+
+static char g_dir[4096], g_pin[65];
+
+static int tool(char **argv, const char *tag) {
+    int rc = tk_run(argv, g_dir, 5000);
+    if (!rc && !tk_truncated()) return 1;
+    fprintf(stderr, "%s: rc=%d %s\n", tag, rc, tk_err());
+    return tk_ok(0, tag);
+}
+
+static int prepare(void) {
+    char *key[] = {"openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                   "-out", "leaf.key", 0};
+    char *cert[] = {"openssl", "req", "-new", "-x509", "-key", "leaf.key", "-sha256", "-days", "2",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                    "-out", "good.pem", 0};
+    char *digest[] = {"openssl", "x509", "-in", "good.pem", "-noout", "-sha256", "-fingerprint", 0};
+    const char *q;
+    int n = 0;
+    if (!tool(key, "key") || !tool(cert, "cert") || !tool(digest, "pin")) return 0;
+    q = strchr(tk_out(), '=');
+    if (q) while (*++q && *q != '\n' && n < 64) if (*q != ':') g_pin[n++] = *q;
+    g_pin[n] = 0;
+    return n == 64;
+}
+
+typedef struct { int rc[2]; char body[2][16]; HcPoolStats st; } tls_result_t;
+
+static int tls_port;
+
+static int tls_client(void *arg) {
+    tls_result_t res;
+    HcPool *p = 0;
+    HcPoolOpts o = {0};
+    char u[128];
+    int i;
+    (void)arg;
+    memset(&res, 0, sizeof res);
+    hc_pool_new(&o, &p);
+    cx_fmt(u, sizeof u, "https://127.0.0.1:%d/r", tls_port);
+    for (i = 0; i < 2; i++) {
+        HcReq q = {0};
+        sink_t k;
+        const char *pins[] = {g_pin};
+        memset(&k, 0, sizeof k);
+        q.url = u; q.tls_pins = pins; q.npins = 1; q.conn_ms = 2000; q.hdr_ms = 3000;
+        res.rc[i] = hc_pool_stream(p, &q, 0, on_hdr, on_data, &k, 0, 0);
+        memcpy(res.body[i], k.body, 15);
+    }
+    hc_pool_stats(p, &res.st);
+    hc_pool_free(p);
+    sy_write_all(1, &res, (long)sizeof res);
+    return 0;
+}
+
+/* Two pooled HTTPS GETs against s_server -alpn h2; each HEADERS frame it relays is answered. */
+static int tls_run(tls_result_t *res, int *streams) {
+    char bind[64];
+    int fd = sy_tcp_listen(0, 1), i, ready = 0, exited = 0, code = 0, fds[2], pid;
+    sy_spawn_t sp;
+    sy_child_t server;
+    sy_addr_t addr;
+    static unsigned char in[SBUF];
+    long seen = 0, off = 0, until;
+    int preface = 0;
+    tls_port = fd < 0 ? -1 : sy_tcp_port(fd);
+    if (fd >= 0) sy_close(fd);
+    memset(res, 0, sizeof *res);
+    *streams = 0;
+    if (tls_port <= 0 || cx_fmt(bind, sizeof bind, "127.0.0.1:%d", tls_port)) return 0;
+    {
+        char *srv[] = {"openssl", "s_server", "-quiet", "-naccept", "2", "-accept", bind, "-tls1_3",
+                       "-alpn", "h2", "-cert", "good.pem", "-key", "leaf.key", 0};
+        sy_spawn_init(&sp);
+        sp.argv = srv; sp.cwd = g_dir; sp.in_fd = sp.out_fd = SY_STDIO_PIPE; sp.err_fd = SY_STDIO_NULL;
+        if (sy_proc_spawn(&sp, &server)) return 0;
+    }
+    if (!sy_addr_parse(&addr, "127.0.0.1", tls_port)) for (i = 0; i < 150 && !ready; i++) {
+        fd = sy_tcp_connect_to(&addr, 20);
+        if (fd >= 0) { sy_close(fd); ready = 1; }
+        else sy_sleep_ms(12);
+    }
+    pid = ready ? sy_fork_session(tls_client, 0, fds) : -1;
+    until = sy_now_ms() + 8000;
+    while (pid > 0 && sy_now_ms() < until) {
+        long got;
+        if (sy_readable(fds[0], 0) > 0) break;
+        if (sy_readable(server.out_fd, 30) <= 0) continue;
+        got = sy_read(server.out_fd, (char *)in + seen, SBUF - seen);
+        if (got <= 0) break;
+        seen += got;
+        if (!preface && seen >= 24) {
+            unsigned char st[9];
+            if (memcmp(in, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24)) break;
+            preface = 1;
+            off = 24;
+            sy_write_all(server.in_fd, st, put_frame(st, H2F_SETTINGS, 0, 0, 0, 0));
+        }
+        while (preface && seen - off >= 9) {
+            h2f_head_t h;
+            unsigned char out[512];
+            h2f_get_head(in + off, &h);
+            if (seen - off - 9 < h.len) break;
+            if (h.type == H2F_SETTINGS && !(h.flags & H2F_FL_ACK))
+                sy_write_all(server.in_fd, out, put_frame(out, H2F_SETTINGS, H2F_FL_ACK, 0, 0, 0));
+            if (h.type == H2F_HEADERS) {
+                (*streams)++;
+                sy_write_all(server.in_fd, out, put_ok(out, h.sid));
+            }
+            off += 9 + h.len;
+        }
+    }
+    if (pid > 0) {
+        long got = 0, r;
+        while (got < (long)sizeof *res && sy_readable(fds[0], 3000) > 0 &&
+               (r = sy_read(fds[0], (char *)res + got, (long)sizeof *res - got)) > 0) got += r;
+        sy_wait_status(pid, 0, &exited, &code, 0);
+        sy_close(fds[0]);
+        sy_close(fds[1]);
+        if (got != (long)sizeof *res) res->rc[0] = -9999;
+    }
+    sy_signal(server.pid, 9);
+    sy_wait_status(server.pid, 0, &exited, &code, 0);
+    sy_close(server.in_fd);
+    sy_close(server.out_fd);
+    return pid > 0 && preface;
+}
+
+static void case_tls(void) {
+    char *probe[] = {"openssl", "version", 0};
+    tls_result_t r;
+    int streams = 0, ran;
+    if (tk_run(probe, 0, 5000) != 0) { printf("SKIP\thttpc-h2.tls\topenssl not installed\n"); return; }
+    if (!tk_ok(!tk_scratch("cx-httpc-h2", g_dir, sizeof g_dir), "tls.scratch") || !prepare()) return;
+    ran = tls_run(&r, &streams);
+    if (!(ran && !r.rc[0] && !r.rc[1] && streams == 2 && r.st.dials == 1 && r.st.reuses == 1))
+        fprintf(stderr, "  tls: ran=%d rc=%d,%d streams=%d dials=%ld reuses=%ld body=[%s]\n", ran, r.rc[0],
+                r.rc[1], streams, r.st.dials, r.st.reuses, r.body[0]);
+    tk_ok(ran && !r.rc[0] && !r.rc[1] && !strcmp(r.body[0], "hello") && !strcmp(r.body[1], "hello") &&
+          streams == 2 && r.st.dials == 1 && r.st.reuses == 1, "h2.tls-alpn-one-connection-two-streams");
+}
+
+int main(void) {
+    tk_begin("httpc-h2.");
+    case_opts();
+    case_plain();
+    case_tls();
+    return tk_end("HTTPC_H2", 0);
+}

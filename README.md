@@ -8,7 +8,7 @@ English | [中文](README_zh.md)
 
 - **L0 core packages** (not in this repo): built into `unisacc.com` (`sys.*`, `text.*`, `mem.*`).
 - **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
-  - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` (TLS 1.3 with ALPN) / `h2client` (RFC 9113 client connection, byte in/byte out; pool integration follows) / `httpc` / `https` / `pageclass`
+  - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` (TLS 1.3 with ALPN) / `h2client` (RFC 9113 client connection, byte in/byte out; used by the `httpc` pool) / `httpc` / `https` / `pageclass`
   - `crypto.*`: `bn` / `ct` / `sha256` / `b64` / `der` / `aes` / `gcm` / `chacha20poly1305` / `hkdf` / `x25519` / `p256` / `rsa` / `x509` / `record` / `tls13` (migrated from `unisacc` `ext/crypto`; `tls13` and `x509` are the ones `http.tlsconn` and `http.x509chain` stand on), plus `bech32` (BIP-173) and `scrypt` (RFC 7914 scrypt and PBKDF2-HMAC-SHA-256), used by `apps/cxvault`
   - `net.*`: `ws` (RFC 6455 WebSocket over an fd) / `wsframe` (the one WebSocket handshake and frame codec, shared with `proxy.ws`) / `hpack` (the one RFC 7541 HPACK codec) / `h2frame` (RFC 9113 frame header, SETTINGS checks, padding, flood counters), both shared with `proxy.h2` / `httpd`
   - `sec.*`: `redact` (redaction of logs, URLs and credentials)
@@ -321,8 +321,24 @@ Connection pool in `http.httpc` 0.10.0 (keep-alive, opt-in):
   request is resent once on a new connection; other methods return `HC_ESTALE` and are not
   resent (RFC 9110 sec.9.2.2).
 
+HTTP/2 in the pool, `http.httpc` 0.11.0 over `http.h2client` (RFC 9113):
+
+- A new HTTPS pool connection offers ALPN `h2, http/1.1`. When the server picks `h2`, requests to
+  that origin share the one connection as HTTP/2 streams; otherwise nothing changes.
+  `HcPoolOpts.http1_only = 1` stops the offer. Plain `http://` origins speak HTTP/2 only with
+  `HcPoolOpts.h2_prior_knowledge = 1` (sec.3.3).
+- Callbacks see the same shapes as over HTTP/1.1: `on_hdr` gets the status and the field lines
+  (lowercase names), `on_data` the body. `Connection`, `Keep-Alive`, `Proxy-Connection` and
+  `Upgrade` request fields are dropped (sec.8.2.2); `Host` becomes `:authority`.
+- Retry: a request the server says it did not process (GOAWAY below its stream, or
+  `REFUSED_STREAM`, `HC_EH2REFUSED`) is sent once more on a new connection only when its method is
+  idempotent; otherwise `HC_EH2REFUSED` is returned. A connection that closes without GOAWAY while
+  a request is in flight is `HC_EIO` and is never retried: the server may have processed it.
+- Protocol errors from the server are `HC_EH2PROTO`, flow-control errors `HC_EH2FLOW`.
+
 Checks (shard `net` of the apps gate): `pkgs/net/check-ws.cx`, `check-ws-rfc.cx`,
-`check-ws-role.cx`, `check-httpd.cx`, `pkgs/http/check-httpc-pool.cx`, and `pkgs/http/check-https.cx`. The last one runs a local
+`check-ws-role.cx`, `check-httpd.cx`, `pkgs/http/check-httpc-pool.cx`, `pkgs/http/check-h2client.cx`,
+`pkgs/http/check-httpc-h2.cx`, and `pkgs/http/check-https.cx`. The last one runs a local
 `openssl s_server` and proves that existing callers see the same status and body for each response
 form.
 

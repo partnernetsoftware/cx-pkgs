@@ -10,6 +10,7 @@
 #pragma cx use http.httpurl
 #pragma cx use http.x509chain
 #pragma cx use http.tlsconn
+#pragma cx use http.h2client
 #pragma cx use crypto.sha256
 #pragma cx use sys.proc
 /* httpc -- HTTP/1.1 + HTTPS (TLS 1.3) streaming & buffered client (B2+B3+B4).
@@ -394,6 +395,9 @@ typedef struct {
     HcTlsConn *tc;
     int dead;
     long ka_ms;
+    int want_h2;         /* in: offer "h2" by ALPN on a new TLS connection */
+    int got_h2;          /* out: the server chose h2; FD/TC are handed back unused */
+    H2c *h2;             /* a pooled HTTP/2 connection (owned by the pool) */
 } HcSlot;
 
 static int hc_has_close_token(const char *v, long n);
@@ -772,11 +776,29 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
     if (u.is_https && !reused) {
         tc = (HcTlsConn *)mm_alloc((long)sizeof(HcTlsConn));
         if (!tc) { rc = HC_ENOMEM; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
-        rc = b ? hc_tls_handshake_until(tc, fd, &peer, b->at, b->timeout_rc,
-                                        req->tls_pins, req->npins, roots, err, errcap)
-               : hc_tls_handshake_identity(tc, fd, &peer, conn_ms, req->tls_pins, req->npins,
-                                           roots ? roots : ts.count > 0 ? &ts : NULL, err, errcap);
-        if (rc != HC_OK) goto cleanup;
+        if (slot && slot->want_h2) {
+            static const char *const offer[] = {"h2", "http/1.1"};
+            char proto[16];
+            rc = hc_tls_handshake_identity_alpn(tc, fd, &peer, conn_ms, req->tls_pins, req->npins,
+                                                roots ? roots : ts.count > 0 ? &ts : NULL,
+                                                offer, 2, err, errcap);
+            if (rc != HC_OK) goto cleanup;
+            if (hc_tls_alpn(tc, proto, (long)sizeof proto) == 2 && proto[0] == 'h' && proto[1] == '2') {
+                /* RFC 9113 sec.3.2: the request goes out as HTTP/2; the pool drives it. */
+                slot->fd = fd;
+                slot->tc = tc;
+                slot->got_h2 = 1;
+                fd = -1;
+                tc = NULL;
+                goto cleanup;
+            }
+        } else {
+            rc = b ? hc_tls_handshake_until(tc, fd, &peer, b->at, b->timeout_rc,
+                                            req->tls_pins, req->npins, roots, err, errcap)
+                   : hc_tls_handshake_identity(tc, fd, &peer, conn_ms, req->tls_pins, req->npins,
+                                               roots ? roots : ts.count > 0 ? &ts : NULL, err, errcap);
+            if (rc != HC_OK) goto cleanup;
+        }
     }
 
     rc = hc_budget_phase(b, idle_ms, HC_ETIMEOUT_IDLE);
@@ -1153,6 +1175,8 @@ typedef struct {
     int  max_total;        /* idle connections kept in all;  0 => 16; max 256 */
     long idle_ms;          /* drop an idle connection after; 0 => 30000; max 300000 */
     int  max_requests;     /* requests per connection; 0 => 100; max 10000 */
+    int  http1_only;       /* 1: never offer h2 by ALPN on HTTPS connections */
+    int  h2_prior_knowledge; /* 1: plain http:// origins speak HTTP/2 directly (RFC 9113 sec.3.3) */
 } HcPoolOpts;
 
 typedef struct { long dials, reuses, retries, closed_unclean, evicted_idle, evicted_cap; } HcPoolStats;
@@ -1160,6 +1184,7 @@ typedef struct { long dials, reuses, retries, closed_unclean, evicted_idle, evic
 typedef struct {
     int fd;                /* < 0: free */
     HcTlsConn *tc;
+    H2c *h2;               /* non-null: an HTTP/2 connection */
     int uses;
     long last_ms;
     long idle_limit_ms;
@@ -1174,7 +1199,16 @@ struct HcPool {
 };
 typedef struct HcPool HcPool;
 
+static int hcp_h2_flush(int fd, HcTlsConn *tc, H2c *h2);
+
 static void hcp_close(HcPoolConn *c, int quiet) {
+    if (c->h2) {
+        /* RFC 9113 sec.6.8: say goodbye; a write failure changes nothing here. */
+        if (!quiet && c->fd >= 0 && h2c_goaway(c->h2) == HC_OK) hcp_h2_flush(c->fd, c->tc, c->h2);
+        h2c_free(c->h2);
+        mm_free(c->h2);
+        c->h2 = NULL;
+    }
     if (c->tc) {
         if (quiet) hc_tls_discard(c->tc); else hc_tls_close(c->tc);
         mm_free(c->tc);
@@ -1207,7 +1241,14 @@ int hc_pool_new(const HcPoolOpts *opts, HcPool **out) {
     memset(p, 0, sizeof *p);
     p->conns = (HcPoolConn *)mm_alloc((long)sizeof(HcPoolConn) * total);
     if (!p->conns) { mm_free(p); return HC_ENOMEM; }
-    for (i = 0; i < total; i++) { p->conns[i].fd = -1; p->conns[i].tc = NULL; }
+    if (o->http1_only < 0 || o->http1_only > 1 || o->h2_prior_knowledge < 0 || o->h2_prior_knowledge > 1) {
+        mm_free(p->conns);
+        mm_free(p);
+        return HC_EINVAL;
+    }
+    for (i = 0; i < total; i++) { p->conns[i].fd = -1; p->conns[i].tc = NULL; p->conns[i].h2 = NULL; }
+    p->o.http1_only = o->http1_only;
+    p->o.h2_prior_knowledge = o->h2_prior_knowledge;
     p->o.max_per_origin = (int)per;
     p->o.max_total = (int)total;
     p->o.idle_ms = idle;
@@ -1306,6 +1347,23 @@ static void hcp_expire(HcPool *p, long now) {
     }
 }
 
+/* An idle HTTP/2 connection may carry SETTINGS, PING or GOAWAY: take them in and answer.
+ * 0 when it can still open a stream. */
+static int hcp_h2_idle(HcPoolConn *c) {
+    char buf[4096];
+    for (;;) {
+        long n;
+        if (!(c->tc && !hc_tls_idle(c->tc)) && sy_readable(c->fd, 0) == 0) break;
+        n = hc_io_recv(c->fd, c->tc, buf, (long)sizeof buf, 1, HC_ETIMEOUT_IDLE, NULL);
+        if (n == HC_ETIMEOUT_IDLE) break;
+        if (n <= 0) return HC_EIO;
+        if (h2c_feed(c->h2, (const unsigned char *)buf, n, sy_now_ms()) != HC_OK) return HC_EH2PROTO;
+    }
+    if (h2c_tick(c->h2, sy_now_ms()) != HC_OK) return HC_EH2PROTO;
+    if (hcp_h2_flush(c->fd, c->tc, c->h2) != HC_OK) return HC_EIO;
+    return h2c_can_open(c->h2);
+}
+
 /* Most recently used idle connection for KEY that has nothing to read; -1 when none. */
 static int hcp_checkout(HcPool *p, const char *key, HcSlot *slot) {
     for (;;) {
@@ -1315,16 +1373,24 @@ static int hcp_checkout(HcPool *p, const char *key, HcSlot *slot) {
             if (c->fd >= 0 && !strcmp(c->key, key) && (best < 0 || c->last_ms > p->conns[best].last_ms)) best = i;
         }
         if (best < 0) return -1;
-        /* An idle connection must be silent: EOF, an alert or stray bytes mean it is unusable. */
-        if (sy_readable(p->conns[best].fd, 0) != 0) {
+        if (p->conns[best].h2) {
+            if (hcp_h2_idle(&p->conns[best]) != HC_OK) {
+                hcp_close(&p->conns[best], 1);
+                p->st.closed_unclean++;
+                continue;
+            }
+        } else if (sy_readable(p->conns[best].fd, 0) != 0) {
+            /* An idle HTTP/1.1 connection must be silent: EOF, an alert or stray bytes mean it is unusable. */
             hcp_close(&p->conns[best], 0);
             p->st.closed_unclean++;
             continue;
         }
         slot->fd = p->conns[best].fd;
         slot->tc = p->conns[best].tc;
+        slot->h2 = p->conns[best].h2;
         p->conns[best].fd = -1;
         p->conns[best].tc = NULL;
+        p->conns[best].h2 = NULL;
         return best;
     }
 }
@@ -1334,7 +1400,7 @@ static void hcp_checkin(HcPool *p, const char *key, HcSlot *slot, int uses) {
     long now = sy_now_ms();
     HcPoolConn *c;
     if (uses >= p->o.max_requests) {
-        HcPoolConn t = {slot->fd, slot->tc};
+        HcPoolConn t = {slot->fd, slot->tc, slot->h2};
         hcp_close(&t, 0);
         return;
     }
@@ -1352,6 +1418,7 @@ static void hcp_checkin(HcPool *p, const char *key, HcSlot *slot, int uses) {
     c = &p->conns[free_i];
     c->fd = slot->fd;
     c->tc = slot->tc;
+    c->h2 = slot->h2;
     c->uses = uses;
     c->last_ms = now;
     c->idle_limit_ms = p->o.idle_ms;
@@ -1368,6 +1435,173 @@ static int hcp_idempotent(const char *m) {
     return 0;
 }
 
+static int hcp_h2_flush(int fd, HcTlsConn *tc, H2c *h2) {
+    char buf[16384];
+    while (h2c_tx_pending(h2) > 0) {
+        long n = h2c_take_tx(h2, (unsigned char *)buf, (long)sizeof buf);
+        int rc = hc_io_send(fd, tc, buf, n, NULL, 0, NULL, NULL);
+        if (rc != HC_OK) return rc;
+    }
+    return HC_OK;
+}
+
+/* Request fields as HTTP/2 names and values. Connection-specific fields, which HTTP/1.1 callers
+ * may pass, are dropped (RFC 9113 sec.8.2.2); everything else goes to h2c_open, which checks it. */
+typedef struct { char *mem; const char **names, **values; int n; } HcpH2Fields;
+
+static int hcp_h2_fields(const HcReq *req, HcpH2Fields *f) {
+    static const char *const drop[] = {"connection", "keep-alive", "proxy-connection", "upgrade", 0};
+    long need = 0, at = 0;
+    int i, j;
+    memset(f, 0, sizeof *f);
+    for (i = 0; i < req->nhdrs; i++) {
+        long col = -1;
+        if (!hc_valid_hdr_line(req->hdrs[i], &col)) return HC_EINVAL;
+        need += (long)strlen(req->hdrs[i]) + 2;
+    }
+    f->mem = (char *)mm_alloc(need + 1);
+    f->names = (const char **)mm_alloc((long)sizeof(char *) * (req->nhdrs + 1));
+    f->values = (const char **)mm_alloc((long)sizeof(char *) * (req->nhdrs + 1));
+    if (!f->mem || !f->names || !f->values) return HC_ENOMEM;
+    for (i = 0; i < req->nhdrs; i++) {
+        const char *h = req->hdrs[i];
+        long col = -1, len = (long)strlen(h), v, e;
+        int skip = 0;
+        hc_valid_hdr_line(h, &col);
+        for (j = 0; drop[j]; j++)
+            if (col == (long)strlen(drop[j]) && hc_ieq_n(h, col, drop[j])) skip = 1;
+        if (skip) continue;
+        for (v = col + 1; v < len && (h[v] == ' ' || h[v] == '\t'); v++) {}
+        for (e = len; e > v && (h[e - 1] == ' ' || h[e - 1] == '\t'); e--) {}
+        f->names[f->n] = f->mem + at;
+        memcpy(f->mem + at, h, (size_t)col);
+        at += col;
+        f->mem[at++] = 0;
+        f->values[f->n] = f->mem + at;
+        memcpy(f->mem + at, h + v, (size_t)(e - v));
+        at += e - v;
+        f->mem[at++] = 0;
+        f->n++;
+    }
+    return HC_OK;
+}
+
+static void hcp_h2_fields_free(HcpH2Fields *f) {
+    if (f->mem) mm_free(f->mem);
+    if (f->names) mm_free((void *)f->names);
+    if (f->values) mm_free((void *)f->values);
+}
+
+/* One request on the HTTP/2 connection in SLOT. On return SLOT->h2 is null when the connection
+ * must not be used again (its FD/TC are still the caller's to close). HC_EH2REFUSED: the server
+ * did not process the request (GOAWAY above it, or REFUSED_STREAM); nothing was retried here. */
+static int hcp_h2_exchange(const HcReq *req, const HcStreamOptions *options, HcSlot *slot,
+                           HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap) {
+    HcUrl u;
+    H2cReq rq;
+    H2cInfo in;
+    HcpH2Fields f;
+    char authority[HC_URL_HOST_CAP + 16], buf[16384];
+    const char *method = (req->method && req->method[0]) ? req->method : "GET";
+    long hdr_ms = req->hdr_ms > 0 ? req->hdr_ms : HC_DEF_HDR_MS;
+    long idle_ms = req->idle_ms > 0 ? req->idle_ms : HC_DEF_IDLE_MS;
+    long max_body = req->max_body == 0 ? HC_DEF_MAX_BODY : req->max_body;
+    long max_hdr = req->max_hdr > 0 ? req->max_hdr : HC_DEF_MAX_HDR;
+    long sid = -1, sent = 0, total = 0, deadline;
+    int rc, head_done = 0, conn_bad = 0;
+    H2c *c = slot->h2;
+
+    rc = hc_parse_url(req->url, &u);
+    if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); return rc; }
+    if (!hc_valid_method(method) || req->body_len < 0 || (req->body_len > 0 && !req->body)) {
+        hc_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+    if (cx_fmt(authority, sizeof authority, hc_is_ipv6_host(u.host) ? "[%s]" : "%s", u.host) ||
+        (u.port != (u.is_https ? 443 : 80) &&
+         cx_fmt(authority + strlen(authority), sizeof authority - strlen(authority), ":%d", u.port))) {
+        hc_set_err(err, errcap, hc_strerror(HC_EURL));
+        return HC_EURL;
+    }
+    rc = hcp_h2_fields(req, &f);
+    if (rc == HC_OK) {
+        rq.method = method;
+        rq.scheme = u.is_https ? "https" : "http";
+        rq.authority = authority;
+        rq.path = u.path_query;
+        rq.names = f.names;
+        rq.values = f.values;
+        rq.nfields = f.n;
+        sid = h2c_open(c, &rq, req->body_len == 0);
+        if (sid < 0) rc = (int)sid;
+    }
+    hcp_h2_fields_free(&f);
+    if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); return rc; }
+
+    deadline = sy_now_ms() + hdr_ms;
+    for (;;) {
+        long n, wait;
+        if (sent < req->body_len) {
+            long k = h2c_send(c, (unsigned)sid, (const unsigned char *)req->body + sent, req->body_len - sent, 1);
+            if (k < 0) { rc = (int)k; break; }
+            sent += k;
+        }
+        if (hcp_h2_flush(slot->fd, slot->tc, c) != HC_OK) { rc = HC_EIO; conn_bad = 1; break; }
+        h2c_info(c, (unsigned)sid, &in);
+        if (in.status && !head_done) {
+            long off = 0;
+            head_done = 1;
+            deadline = sy_now_ms() + idle_ms;
+            if (in.head_len > max_hdr) { rc = HC_ETOO_LARGE; break; }
+            while (off + 1 < in.head_len && !(in.head[off] == '\r' && in.head[off + 1] == '\n')) off++;
+            off += 2;
+            if (options && options->on_head &&
+                options->on_head(in.status, in.head, in.head_len, ud)) { rc = HC_ECANCEL; break; }
+            {
+                /* the legacy span: the field lines without their last CRLF, as for HTTP/1.1 */
+                long span = in.head_len - off - 2;
+                if (span > 0) span -= 2;
+                if (on_hdr && on_hdr(in.status, in.head + off, span, ud)) { rc = HC_ECANCEL; break; }
+            }
+        }
+        if (in.avail > 0) {
+            n = h2c_read(c, (unsigned)sid, (unsigned char *)buf, (long)sizeof buf);
+            total += n;
+            if (max_body > 0 && total > max_body) { rc = HC_ETOO_LARGE; break; }
+            if (on_data && on_data(buf, n, ud)) { rc = HC_ECANCEL; break; }
+            continue;
+        }
+        if (in.err) { rc = in.err; break; }
+        if (in.done) { rc = HC_OK; break; }
+        /* Before the head: the header deadline. After it: idle time since the last bytes. */
+        wait = deadline - sy_now_ms();
+        if (wait <= 0) { rc = head_done ? HC_ETIMEOUT_IDLE : HC_ETIMEOUT_HDR; conn_bad = 1; break; }
+        n = hc_io_recv(slot->fd, slot->tc, buf, (long)sizeof buf, wait < 250 ? wait : 250, HC_ETIMEOUT_IDLE, NULL);
+        if (n == HC_ETIMEOUT_IDLE) {
+            h2c_tick(c, sy_now_ms());            /* a SETTINGS timeout fails the stream */
+            continue;
+        }
+        if (n <= 0) {
+            /* No GOAWAY: the request may have been processed, so it is an error, never a retry. */
+            rc = n == 0 ? HC_EIO : (int)n;
+            conn_bad = 1;
+            hc_set_err(err, errcap, "connection closed before the HTTP/2 response completed");
+            break;
+        }
+        if (head_done) deadline = sy_now_ms() + idle_ms;
+        h2c_feed(c, (const unsigned char *)buf, n, sy_now_ms());
+    }
+    h2c_release(c, (unsigned)sid);
+    if (!conn_bad && hcp_h2_flush(slot->fd, slot->tc, c) != HC_OK) conn_bad = 1;
+    if (conn_bad || h2c_can_open(c) != HC_OK) {
+        h2c_free(c);
+        mm_free(c);
+        slot->h2 = NULL;
+    }
+    if (rc != HC_OK && (!err || !err[0])) hc_set_err(err, errcap, hc_strerror(rc));
+    return rc;
+}
+
 static int hcp_call(HcPool *p, const HcReq *req, const HcStreamOptions *options,
                     const HcTrustStore *roots, HcHdrCb on_hdr, HcDataCb on_data, void *ud,
                     char *err, long errcap) {
@@ -1375,7 +1609,7 @@ static int hcp_call(HcPool *p, const HcReq *req, const HcStreamOptions *options,
     HcTrustStore ts;
     HcReq q;
     HcSlot slot;
-    int rc, at, uses = 0, attempt;
+    int rc, at, uses = 0, attempt, https, want_h2;
     hc_set_err(err, errcap, "");
     if (!p || !req || !req->url || sy_pid() != p->pid) {
         hc_set_err(err, errcap, hc_strerror(HC_EINVAL));
@@ -1396,14 +1630,52 @@ static int hcp_call(HcPool *p, const HcReq *req, const HcStreamOptions *options,
     }
     rc = hcp_key(&q, roots, key);
     if (rc != HC_OK) { hc_trust_free(&ts); hc_set_err(err, errcap, hc_strerror(rc)); return rc; }
+    https = hc_ieq_n(q.url, 8, "https://");
+    want_h2 = https ? !p->o.http1_only : p->o.h2_prior_knowledge;
     hcp_expire(p, sy_now_ms());
     for (attempt = 0; attempt < 2; attempt++) {
+        memset(&slot, 0, sizeof slot);
         slot.fd = -1;
-        slot.tc = NULL;
+        slot.ka_ms = -1;
+        slot.want_h2 = https && want_h2;
         at = attempt ? -1 : hcp_checkout(p, key, &slot);
         uses = at >= 0 ? p->conns[at].uses : 0;
         if (at >= 0) p->st.reuses++; else p->st.dials++;
-        rc = hc_stream_impl(&q, options, roots, on_hdr, on_data, ud, err, errcap, NULL, &slot);
+        if (at < 0 && want_h2 && !https) {
+            HcUrl u;
+            rc = hc_parse_url(q.url, &u);
+            if (rc == HC_OK)
+                rc = hc_connect_plain(&q, &u, q.conn_ms > 0 ? q.conn_ms : HC_DEF_CONN_MS, &slot.fd, err, errcap);
+            if (rc != HC_OK) break;
+            slot.got_h2 = 1;
+        } else if (!slot.h2) {
+            rc = hc_stream_impl(&q, options, roots, on_hdr, on_data, ud, err, errcap, NULL, &slot);
+        }
+        if (slot.got_h2) {
+            slot.h2 = (H2c *)mm_alloc((long)sizeof(H2c));
+            rc = !slot.h2 ? HC_ENOMEM : h2c_init(slot.h2, NULL, sy_now_ms());
+            if (rc != HC_OK) {
+                HcPoolConn t = {slot.fd, slot.tc, NULL};
+                if (slot.h2) mm_free(slot.h2);
+                hcp_close(&t, 1);
+                hc_set_err(err, errcap, hc_strerror(rc));
+                break;
+            }
+        }
+        if (slot.h2) {
+            hc_set_err(err, errcap, "");
+            rc = hcp_h2_exchange(&q, options, &slot, on_hdr, on_data, ud, err, errcap);
+            if (slot.h2) hcp_checkin(p, key, &slot, uses + 1);
+            else {
+                HcPoolConn t = {slot.fd, slot.tc, NULL};
+                hcp_close(&t, 0);
+            }
+            /* Only a request the server says it never processed is retried, and only when its
+             * method is idempotent (RFC 9113 sec.8.7, RFC 9110 sec.9.2.2). */
+            if (rc != HC_EH2REFUSED || attempt || !hcp_idempotent(q.method)) break;
+            p->st.retries++;
+            continue;
+        }
         if (slot.fd >= 0) {
             hcp_checkin(p, key, &slot, uses + 1);
             break;
