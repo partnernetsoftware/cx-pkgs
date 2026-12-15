@@ -41,6 +41,7 @@
 #pragma cx use proxy.ssh
 #pragma cx use proxy.trojan
 #pragma cx use proxy.vless
+#pragma cx use proxy.vmess
 
 enum {
     PX_CHAIN_MAX_HOPS    = 8,
@@ -54,6 +55,7 @@ enum {
     PX_LAYER_KCP         = 8,
     PX_LAYER_SSH         = 9,
     PX_LAYER_VLESS       = 10,
+    PX_LAYER_VMESS       = 11,
     PX_STREAM_MAX_LAYERS = 16,
     PX_STREAM_BUF_CAP    = 40960,
     PX_STREAM_CHUNK_MAX  = 16000
@@ -63,6 +65,15 @@ typedef struct {
     px_url_t hops[PX_CHAIN_MAX_HOPS];
     int nhops;
 } px_chain_t;
+
+/* VMess client session: the request decides both chunk streams; the 38-byte response header is
+ * checked once before the first downstream chunk. */
+typedef struct {
+    px_vmess_req_t req;
+    px_vmess_stream_t tx;
+    px_vmess_stream_t rx;
+    int resp_ok;
+} px_vmess_cl_t;
 
 typedef struct {
     int type;
@@ -74,6 +85,7 @@ typedef struct {
     px_ss_stream_t *ss;
     px_kcp_t *kcp;
     px_ssh_t *ssh;
+    px_vmess_cl_t *vm;
     unsigned stream_sid;
     int hdr_left;          /* PX_LAYER_VLESS: response header bytes still to strip */
     unsigned char *grpc_buf;
@@ -112,13 +124,13 @@ int px_chain_add(px_chain_t *c, const px_url_t *hop) {
         hop->handler != PX_H_SOCKS4 && hop->handler != PX_H_SNI &&
         hop->handler != PX_H_SS && hop->handler != PX_H_SSU &&
         hop->handler != PX_H_SSH && hop->handler != PX_H_TROJAN &&
-        hop->handler != PX_H_VLESS) return -EAFNOSUPPORT;
-    if (hop->handler == PX_H_TROJAN || hop->handler == PX_H_VLESS) {
+        hop->handler != PX_H_VLESS && hop->handler != PX_H_VMESS) return -EAFNOSUPPORT;
+    if (hop->handler == PX_H_TROJAN || hop->handler == PX_H_VLESS || hop->handler == PX_H_VMESS) {
         char sec[PX_URL_MAX_USER + PX_URL_MAX_PASS + 2];
         unsigned char id[16];
         long sl = px_url_secret(hop, sec, (long)sizeof sec);
         int bad = sl <= 0;
-        if (!bad && hop->handler == PX_H_VLESS) bad = px_vless_parse_uuid(sec, sl, id) != 0;
+        if (!bad && (hop->handler == PX_H_VLESS || hop->handler == PX_H_VMESS)) bad = px_vless_parse_uuid(sec, sl, id) != 0;
         mm_fill(sec, sizeof sec, 0, sizeof sec);
         mm_fill(id, sizeof id, 0, sizeof id);
         if (bad) return -EINVAL;
@@ -153,7 +165,8 @@ int px_chain_needs_stream(const px_chain_t *c) {
     if (!c) return 0;
     for (i = 0; i < c->nhops; i++) {
         if (c->hops[i].listener != PX_L_TCP || c->hops[i].handler == PX_H_SS ||
-            c->hops[i].handler == PX_H_SSH || c->hops[i].handler == PX_H_VLESS) return 1;
+            c->hops[i].handler == PX_H_SSH || c->hops[i].handler == PX_H_VLESS ||
+            c->hops[i].handler == PX_H_VMESS) return 1;
     }
     return 0;
 }
@@ -192,6 +205,12 @@ void px_stream_free(px_up_stream_t *st, int close_fd) {
         if (st->layers[i].ss) { px_ss_stream_wipe(st->layers[i].ss); mm_free(st->layers[i].ss); }
         if (st->layers[i].kcp) { px_kcp_free(st->layers[i].kcp); mm_free(st->layers[i].kcp); }
         if (st->layers[i].ssh) { px_ssh_free(st->layers[i].ssh); mm_free(st->layers[i].ssh); }
+        if (st->layers[i].vm) {
+            px_vmess_stream_wipe(&st->layers[i].vm->tx);
+            px_vmess_stream_wipe(&st->layers[i].vm->rx);
+            mm_fill(st->layers[i].vm, sizeof(px_vmess_cl_t), 0, sizeof(px_vmess_cl_t));
+            mm_free(st->layers[i].vm);
+        }
         if (st->layers[i].grpc_buf) mm_free(st->layers[i].grpc_buf);
         if (st->layers[i].rx) mm_free(st->layers[i].rx);
     }
@@ -339,6 +358,22 @@ static int px_stream_push_vless(px_up_stream_t *st) {
     return 0;
 }
 
+/* VMess client layer: outbound bytes become chunks of the request stream; inbound bytes are the
+ * response header followed by chunks of the response stream.  Takes ownership of VM. */
+static int px_stream_push_vmess(px_up_stream_t *st, px_vmess_cl_t *vm) {
+    px_layer_t *ly;
+    if (st->nlayers >= PX_STREAM_MAX_LAYERS) return -ENOSPC;
+    if (px_stream_ensure_wire(st) != 0) return -ENOMEM;
+    ly = &st->layers[st->nlayers];
+    mm_fill(ly, sizeof *ly, 0, sizeof *ly);
+    ly->type = PX_LAYER_VMESS;
+    ly->vm = vm;
+    st->nlayers++;   /* counted first so px_stream_free releases VM on every later failure */
+    ly->rx = (unsigned char *)mm_alloc(PX_STREAM_BUF_CAP);
+    if (!ly->rx) return -ENOMEM;
+    return 0;
+}
+
 static int px_stream_push_ssh(px_up_stream_t *st, px_ssh_t *ssh, unsigned cid) {
     px_layer_t *ly;
     if (st->nlayers >= PX_STREAM_MAX_LAYERS) return -ENOSPC;
@@ -415,6 +450,24 @@ long px_stream_encode_from(px_up_stream_t *st, int start_layer,
     }
 
     chunk = in_len > PX_STREAM_CHUNK_MAX ? PX_STREAM_CHUNK_MAX : in_len;
+    /* A gRPC layer below the start layer must carry the whole encoded record in one message, since
+     * the layers above it have already advanced their state; size the input to fit its window,
+     * leaving 128 bytes for the framing the layers in between add. */
+    for (k = start_layer - 1; k >= 0; k--) {
+        if (st->layers[k].type == PX_LAYER_GRPC) {
+            px_h2_t *h2 = st->layers[k].h2;
+            px_h2_stream_t *hs = px_h2_get_stream(h2, st->layers[k].stream_sid);
+            long avail, tx_sp;
+            if (!hs || h2->closed || hs->reset || hs->local_eof) return -EPIPE;
+            avail = h2->conn_send_win < hs->send_win ? h2->conn_send_win : hs->send_win;
+            tx_sp = PX_H2_TX_CAP - h2->tx_len - 128;
+            if (tx_sp < avail) avail = tx_sp;
+            avail -= 16 + 128;
+            if (avail > 14000 - 128) avail = 14000 - 128;
+            if (avail <= 0) return 0;
+            if (chunk > avail) chunk = avail;
+        }
+    }
     pxsb_compact(st->wire_tx, &st->wire_tx_off, &st->wire_tx_len);
     if (PX_STREAM_BUF_CAP - st->wire_tx_len < chunk + 512) return 0; /* backpressure */
 
@@ -506,6 +559,20 @@ long px_stream_encode_from(px_up_stream_t *st, int start_layer,
         } else if (st->layers[k].type == PX_LAYER_VLESS) {
             mm_copy(dst, PX_STREAM_BUF_CAP, cur, cur_len);
             out_n = cur_len;
+        } else if (st->layers[k].type == PX_LAYER_VMESS) {
+            /* An inner hop's record may exceed one chunk: split into as many chunks as needed. */
+            unsigned char padb[64];
+            long off = 0, w = 0;
+            while (off < cur_len) {
+                long n = cur_len - off < PX_VMESS_CHUNK_PAYLOAD ? cur_len - off : PX_VMESS_CHUNK_PAYLOAD;
+                if ((st->layers[k].vm->tx.opt & PX_VMESS_OPT_P) && sy_random(padb, 64) != 0) { w = -EIO; break; }
+                w = px_vmess_chunk_seal(&st->layers[k].vm->tx, cur + off, n, padb, dst + out_n,
+                                        PX_STREAM_BUF_CAP - out_n);
+                if (w < 0) break;
+                out_n += w;
+                off += n;
+            }
+            if (w < 0) { consumed = w; break; }
         }
         cur = dst;
             cur_len = out_n;
@@ -753,6 +820,31 @@ int px_stream_pump_decode(px_up_stream_t *st) {
                 ly->rx_len += take;
                 *src_off += take; *src_len -= take;
             }
+            if (*src_len == 0) *src_off = 0;
+        } else if (ly->type == PX_LAYER_VMESS) {
+            px_vmess_cl_t *vm = ly->vm;
+            if (!vm->resp_ok) {
+                long used = 0;
+                int pr = px_vmess_parse_resp(&vm->req, src + *src_off, *src_len, &used);
+                if (pr < 0) return pr;
+                if (pr == 1) {
+                    vm->resp_ok = 1;
+                    *src_off += used; *src_len -= used;
+                }
+            }
+            /* A whole chunk (<= 2 + 2^14 bytes) must fit in OUT before it is opened. */
+            while (vm->resp_ok && *src_len > 0 && !vm->rx.ended &&
+                   PX_STREAM_BUF_CAP - ly->rx_len >= PX_VMESS_CHUNK_MAX) {
+                long on = 0, used = 0;
+                int cr = px_vmess_chunk_open(&vm->rx, src + *src_off, *src_len, ly->rx + ly->rx_len,
+                                             PX_STREAM_BUF_CAP - ly->rx_len, &on, &used);
+                if (cr < 0) return cr;
+                if (cr == 0) break;
+                ly->rx_len += on;
+                *src_off += used; *src_len -= used;
+                if (cr == 2) st->peer_eof = 1;
+            }
+            if (vm->rx.ended && *src_len > 0) return -EBADMSG;   /* bytes after the end chunk */
             if (*src_len == 0) *src_off = 0;
         } else if (ly->type == PX_LAYER_SSH) {
             unsigned char ctrl[1024];
@@ -1084,8 +1176,9 @@ static int pxc_hop_mux(px_up_stream_t *st, const px_url_t *hop, long end_ms) {
 static int pxc_build_basic_auth(const px_url_t *hop, char *out, long cap) {
     char up[300], b64[420];
     long ulen, blen;
-    /* Trojan/VLESS credentials belong to the inner handler and never leave as HTTP Basic auth. */
-    if (!hop || !hop->has_auth || hop->handler == PX_H_TROJAN || hop->handler == PX_H_VLESS) {
+    /* Trojan/VLESS/VMess credentials belong to the inner handler and never leave as HTTP Basic auth. */
+    if (!hop || !hop->has_auth || hop->handler == PX_H_TROJAN || hop->handler == PX_H_VLESS ||
+        hop->handler == PX_H_VMESS) {
         out[0] = 0;
         return 0;
     }
@@ -1410,6 +1503,62 @@ static int pxc_hop_vless(px_up_stream_t *st, const px_url_t *hop,
     return px_stream_push_vless(st);
 }
 
+/* VMess hop (TCP only): request header written at dial time with fresh random keys; data security
+ * from security= (default aes-128-gcm), options S|M (D6). */
+static int pxc_hop_vmess(px_up_stream_t *st, const px_url_t *hop,
+                         const char *dst_host, int dst_port, long end_ms) {
+    char sec[PX_URL_MAX_USER + PX_URL_MAX_PASS + 2];
+    unsigned char id[16], hdr[512], rnd[12 + 16 + 16 + 2], padb[16];
+    px_vmess_user_t u;
+    px_vmess_cl_t *vm;
+    long sl, hn, hl;
+    int rc;
+    sl = px_url_secret(hop, sec, (long)sizeof sec);
+    if (sl <= 0) return -EINVAL;
+    rc = px_vless_parse_uuid(sec, sl, id);
+    mm_fill(sec, sizeof sec, 0, sizeof sec);
+    if (rc != 0) return -EINVAL;
+    hl = tx_len(dst_host, 256);
+    if (hl <= 0 || hl > 255) { mm_fill(id, sizeof id, 0, sizeof id); return -EINVAL; }
+    px_vmess_user_init(&u, id);
+    mm_fill(id, sizeof id, 0, sizeof id);
+    vm = (px_vmess_cl_t *)mm_zalloc((long)sizeof(px_vmess_cl_t));
+    if (!vm) { mm_fill(&u, sizeof u, 0, sizeof u); return -ENOMEM; }
+    /* rnd: Rand(4) Nonce(8) | ReqIV(16) | ReqKey(16) | P source(1) | RespV(1) */
+    if (sy_random(rnd, (long)sizeof rnd) != 0 || sy_random(padb, (long)sizeof padb) != 0) {
+        mm_fill(&u, sizeof u, 0, sizeof u);
+        mm_free(vm);
+        return -EIO;
+    }
+    vm->req.cmd = PX_VMESS_CMD_TCP;
+    mm_copy(vm->req.host, (long)sizeof vm->req.host, dst_host, hl);
+    vm->req.host[hl] = 0;
+    vm->req.port = dst_port;
+    vm->req.sec = hop->vmess_sec ? hop->vmess_sec : PX_VMESS_SEC_AES128GCM;
+    vm->req.opt = PX_VMESS_OPT_S | PX_VMESS_OPT_M;
+    vm->req.pad = rnd[44] & 15;
+    mm_copy(vm->req.req_iv, 16, rnd + 12, 16);
+    mm_copy(vm->req.req_key, 16, rnd + 28, 16);
+    vm->req.resp_v = rnd[45];
+    hn = px_vmess_build_req(&u, &vm->req, sy_wall_s() + st->clock_offset_sec, rnd, padb, hdr, (long)sizeof hdr);
+    mm_fill(&u, sizeof u, 0, sizeof u);
+    mm_fill(rnd, sizeof rnd, 0, sizeof rnd);
+    if (hn < 0 || px_vmess_stream_init(&vm->tx, &vm->req, 0) != 0 || px_vmess_stream_init(&vm->rx, &vm->req, 1) != 0) {
+        mm_fill(vm, sizeof *vm, 0, sizeof *vm);
+        mm_free(vm);
+        return hn < 0 ? (int)hn : -EINVAL;
+    }
+    rc = pxc_stream_send_all(st, hdr, hn, end_ms);
+    if (rc < 0) {
+        px_vmess_stream_wipe(&vm->tx);
+        px_vmess_stream_wipe(&vm->rx);
+        mm_fill(vm, sizeof *vm, 0, sizeof *vm);
+        mm_free(vm);
+        return rc;
+    }
+    return px_stream_push_vmess(st, vm);
+}
+
 static void pxc_log_ssh_warn(log_logger_t *lg, const char *msg, const char *host, int port, const char *err) {
     log_rec_t r;
     if (!lg) return;
@@ -1654,6 +1803,8 @@ static int pxc_dial(const px_chain_t *c, const char *dst_host, int dst_port,
             rc = pxc_hop_trojan(st, hop, nhost, nport, hop_udp, end_ms);
         } else if (hop->handler == PX_H_VLESS) {
             rc = pxc_hop_vless(st, hop, nhost, nport, hop_udp, end_ms);
+        } else if (hop->handler == PX_H_VMESS) {
+            rc = hop_udp ? -EAFNOSUPPORT : pxc_hop_vmess(st, hop, nhost, nport, end_ms);
         } else if (hop->handler == PX_H_SNI) {
             /* SNI passthrough hop: routing happens via the client's TLS ClientHello SNI. */
             rc = (i + 1 == c->nhops) ? 0 : -EAFNOSUPPORT;

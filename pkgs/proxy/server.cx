@@ -59,6 +59,7 @@
 #pragma cx use proxy.config
 #pragma cx use proxy.trojan
 #pragma cx use proxy.vless
+#pragma cx use proxy.vmess
 #pragma cx use proxy.router
 
 enum {
@@ -98,6 +99,7 @@ enum {
     PX_ST_SS_HDR,
     PX_ST_TROJAN_HDR,
     PX_ST_VLESS_HDR,
+    PX_ST_VMESS_HDR,
     PX_ST_UDPS,
     PX_ST_DNS_WAIT,
     PX_ST_RTCP_BIND_WAIT,
@@ -123,7 +125,8 @@ enum {
     PX_DP_SS = 8,
     PX_DP_SSH_DIRECT = 9,
     PX_DP_TROJAN = 10,
-    PX_DP_VLESS = 11
+    PX_DP_VLESS = 11,
+    PX_DP_VMESS = 12
 };
 
 enum {
@@ -159,6 +162,20 @@ typedef struct {
     long off;
     long len;
 } px_buf_t;
+
+/* VMess server session.  c2u carries the client's chunk stream; whole chunks move to RAW and are opened
+ * into PLAIN, which is what reaches the upstream.  Upstream bytes are read into TMP and sealed into u2c
+ * one chunk at a time, so u2c only ever holds wire bytes.  TMP is a separate PX_VMESS_CHUNK_MAX
+ * allocation: an inline array sized by an imported enum constant is laid out with zero length
+ * by cx 0.5.128, which made the session block too small. */
+typedef struct {
+    px_vmess_req_t req;
+    px_vmess_stream_t rx;       /* client -> server (request key) */
+    px_vmess_stream_t tx;       /* server -> client (response key) */
+    px_buf_t raw;
+    px_buf_t plain;
+    unsigned char *tmp;
+} px_vmess_srv_t;
 
 typedef struct {
     int state;
@@ -213,6 +230,8 @@ typedef struct {
     long rx_bytes;
     px_buf_t c2u;       /* client -> upstream */
     px_buf_t u2c;       /* upstream -> client */
+    px_vmess_srv_t *vm; /* VMess listener after authentication, else NULL */
+    int vm_refused;     /* VMess listener: header refused, discard until the handshake deadline */
 } px_conn_t;
 
 typedef struct {
@@ -241,6 +260,8 @@ typedef struct {
     unsigned char ssh_auth_pub[32];
     px_trojan_auth_t *trojan_auth;  /* Trojan listener: hex SHA-224 of every configured password */
     px_vless_auth_t *vless_auth;    /* VLESS listener: every configured UUID */
+    px_vmess_auth_t *vmess_auth;    /* VMess listener: every configured UUID */
+    px_vmess_replay_t *vmess_replay;
     px_svc_cfg_t cfg;
 } px_svc_rt_t;
 
@@ -251,6 +272,7 @@ typedef struct {
     px_conn_t *conns;
     int nconns;
     int max_conns;
+    int vmess_window_s;
     px_udp_table_t udp_tbl;
     int udp_svc_by_slot[PX_UDP_MAX_SESS];
     unsigned long long udp_ss_cli_sid[PX_UDP_MAX_SESS];
@@ -468,6 +490,7 @@ px_srv_t *px_srv_new(const px_cfg_t *cfg, log_logger_t *logger) {
     mc = cfg->max_conns > 0 ? cfg->max_conns : 24;
     if (mc > PX_SRV_MAX_CONNS) mc = PX_SRV_MAX_CONNS;
     s->max_conns = mc;
+    s->vmess_window_s = cfg->vmess_window_s > 0 ? cfg->vmess_window_s : 90;
     return s;
 }
 
@@ -553,6 +576,18 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
         mm_free(c->ss_hdr_st);
         c->ss_hdr_st = 0;
     }
+    if (c->vm) {
+        px_vmess_stream_wipe(&c->vm->rx);
+        px_vmess_stream_wipe(&c->vm->tx);
+        if (c->vm->tmp) {
+            cs_ct_wipe(c->vm->tmp, PX_VMESS_CHUNK_MAX);
+            mm_free(c->vm->tmp);
+        }
+        cs_ct_wipe(c->vm, (long)sizeof(px_vmess_srv_t));
+        mm_free(c->vm);
+        c->vm = 0;
+    }
+    c->vm_refused = 0;
     if (c->udps) {
         mm_free(c->udps);
         c->udps = 0;
@@ -684,6 +719,15 @@ void px_srv_close(px_srv_t *s) {
             px_vless_auth_wipe(s->svcs[i].vless_auth);
             mm_free(s->svcs[i].vless_auth);
             s->svcs[i].vless_auth = 0;
+        }
+        if (s->svcs[i].vmess_auth) {
+            px_vmess_auth_wipe(s->svcs[i].vmess_auth);
+            mm_free(s->svcs[i].vmess_auth);
+            s->svcs[i].vmess_auth = 0;
+        }
+        if (s->svcs[i].vmess_replay) {
+            mm_free(s->svcs[i].vmess_replay);
+            s->svcs[i].vmess_replay = 0;
         }
         for (k = 0; k < PX_RTCP_MAX_POOL; k++) s->svcs[i].rtcp_wait_cids[k] = -1;
     }
@@ -827,7 +871,13 @@ static int pxs_start_rtcp_bind_slot(px_srv_t *s, int svc_idx, int slot) {
     return 0;
 }
 
-/* Build the constant-time credential table of a Trojan/VLESS service from the listener userinfo
+static int pxs_stream_auth_add(px_svc_rt_t *rt, int handler, const char *sec, long n) {
+    if (handler == PX_H_TROJAN) return px_trojan_auth_add(rt->trojan_auth, sec, n);
+    if (handler == PX_H_VMESS) return px_vmess_auth_add(rt->vmess_auth, sec, n);
+    return px_vless_auth_add(rt->vless_auth, sec, n);
+}
+
+/* Build the constant-time credential table of a Trojan/VLESS/VMess service from the listener userinfo
  * plus the TOML `users` list. Fails closed (-EINVAL) on zero credentials or a malformed UUID. */
 static int pxs_load_stream_auth(px_srv_t *s, int svc_idx) {
     px_svc_rt_t *rt = &s->svcs[svc_idx];
@@ -839,6 +889,12 @@ static int pxs_load_stream_auth(px_srv_t *s, int svc_idx) {
         rt->trojan_auth = (px_trojan_auth_t *)mm_zalloc((long)sizeof(px_trojan_auth_t));
         if (!rt->trojan_auth) return -ENOMEM;
         px_trojan_auth_init(rt->trojan_auth);
+    } else if (u->handler == PX_H_VMESS) {
+        rt->vmess_auth = (px_vmess_auth_t *)mm_zalloc((long)sizeof(px_vmess_auth_t));
+        rt->vmess_replay = (px_vmess_replay_t *)mm_zalloc((long)sizeof(px_vmess_replay_t));
+        if (!rt->vmess_auth || !rt->vmess_replay) return -ENOMEM;
+        px_vmess_auth_init(rt->vmess_auth);
+        px_vmess_replay_init(rt->vmess_replay);
     } else {
         rt->vless_auth = (px_vless_auth_t *)mm_zalloc((long)sizeof(px_vless_auth_t));
         if (!rt->vless_auth) return -ENOMEM;
@@ -846,16 +902,14 @@ static int pxs_load_stream_auth(px_srv_t *s, int svc_idx) {
     }
     sl = u->has_auth ? px_url_secret(u, sec, (long)sizeof sec) : -1;
     if (sl > 0) {
-        rc = (u->handler == PX_H_TROJAN) ? px_trojan_auth_add(rt->trojan_auth, sec, sl)
-                                         : px_vless_auth_add(rt->vless_auth, sec, sl);
+        rc = pxs_stream_auth_add(rt, u->handler, sec, sl);
         n++;
     }
     cs_ct_wipe(sec, (long)sizeof sec);
     for (k = 0; rc == 0 && rt->cfg.users && k < rt->cfg.nusers; k++) {
         const char *us = rt->cfg.users + (long)k * PX_CFG_USER_CAP;
         long ul = tx_len(us, PX_CFG_USER_CAP - 1);
-        rc = (u->handler == PX_H_TROJAN) ? px_trojan_auth_add(rt->trojan_auth, us, ul)
-                                         : px_vless_auth_add(rt->vless_auth, us, ul);
+        rc = pxs_stream_auth_add(rt, u->handler, us, ul);
         n++;
     }
     if (rc != 0) return rc;
@@ -987,17 +1041,19 @@ static int pxs_start(px_srv_t *s) {
             }
             px_ss_replay_init(rt->ss_replay);
         }
-        if (u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS) {
+        if (u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS || u->handler == PX_H_VMESS) {
             rc = pxs_load_stream_auth(s, i);
             if (rc != 0) {
                 pxs_log_svc(s, LOG_ERROR, u->handler == PX_H_TROJAN ? "trojan_invalid_credentials"
-                                                                    : "vless_invalid_uuid",
+                                          : u->handler == PX_H_VMESS ? "vmess_invalid_uuid" : "vless_invalid_uuid",
                             rt->cfg.name, 0, rc);
                 px_srv_close(s);
                 return -EINVAL;
             }
+            /* VMess seals its own header; its data is clear only for clients allowed security "none". */
             if (u->listener != PX_L_TLS && u->listener != PX_L_WSS && u->listener != PX_L_MTLS &&
-                u->listener != PX_L_MWSS && u->listener != PX_L_GRPC && !px_host_is_loopback(u->host)) {
+                u->listener != PX_L_MWSS && u->listener != PX_L_GRPC && !px_host_is_loopback(u->host) &&
+                (u->handler != PX_H_VMESS || u->vmess_sec == 5)) {
                 pxs_log_svc(s, LOG_WARN, "plaintext_credentials_on_public_bind", rt->cfg.name, u->host, u->port);
             }
             if (u->allow_private) {
@@ -1129,6 +1185,17 @@ int px_srv_start(px_srv_t *s) {
     return rc;
 }
 
+/* Client bytes still owed to the upstream (VMess: undecoded c2u or decoded PLAIN). */
+static int pxs_c2u_pending(const px_conn_t *c) {
+    return c->c2u.len > 0 || (c->vm && c->vm->plain.len > 0);
+}
+
+/* Room for one more upstream read: a VMess read must fit as one whole chunk in u2c. */
+static int pxs_up_rd_room(const px_conn_t *c) {
+    if (c->vm) return PX_SRV_BUF_CAP - c->u2c.len >= PX_VMESS_CHUNK_MAX + 2;
+    return PX_SRV_BUF_CAP - c->u2c.len > 0;
+}
+
 static void pxs_sync_events(px_srv_t *s, int cid) {
     px_conn_t *c = &s->conns[cid];
     int cev = 0, uev = 0;
@@ -1232,13 +1299,13 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
             if (c->u2c.len > 0 && !c->cli_shut_wr) cev |= PX_EV_WRITE;
         }
         if (c->up_stream) {
-            if (allow_up_rd && !c->up_eof && (PX_SRV_BUF_CAP - c->u2c.len) > 0 && px_stream_wire_rx_space(c->up_stream) > 0)
+            if (allow_up_rd && !c->up_eof && pxs_up_rd_room(c) && px_stream_wire_rx_space(c->up_stream) > 0)
                 uev |= PX_EV_READ;
-            if ((c->c2u.len > 0 || px_stream_wire_tx_len(c->up_stream) > 0) && !c->up_shut_wr)
+            if ((pxs_c2u_pending(c) || px_stream_wire_tx_len(c->up_stream) > 0) && !c->up_shut_wr)
                 uev |= PX_EV_WRITE;
         } else {
-            if (allow_up_rd && !c->up_eof && (PX_SRV_BUF_CAP - c->u2c.len) > 0) uev |= PX_EV_READ;
-            if (c->c2u.len > 0 && !c->up_shut_wr) uev |= PX_EV_WRITE;
+            if (allow_up_rd && !c->up_eof && pxs_up_rd_room(c)) uev |= PX_EV_READ;
+            if (pxs_c2u_pending(c) && !c->up_shut_wr) uev |= PX_EV_WRITE;
         }
     }
 
@@ -1260,15 +1327,77 @@ static int pxs_flush_buf(int fd, px_buf_t *b, long *counter) {
     return 0;
 }
 
+/* VMess server: move the client's chunk bytes out of c2u and open every whole chunk into PLAIN.
+ * The end chunk ends the client's direction; anything after it, or a bad chunk, is an error. */
+static int pxs_vm_open(px_conn_t *c) {
+    px_vmess_srv_t *vm = c->vm;
+    long mv;
+    buf_compact(&vm->raw);
+    mv = c->c2u.len < buf_space(&vm->raw) ? c->c2u.len : buf_space(&vm->raw);
+    if (mv > 0) {
+        buf_append(&vm->raw, c->c2u.data + c->c2u.off, mv);
+        buf_consume(&c->c2u, mv);
+    }
+    while (vm->raw.len > 0) {
+        long on = 0, used = 0;
+        int r;
+        if (vm->rx.ended) return -EBADMSG;
+        buf_compact(&vm->plain);
+        if (buf_space(&vm->plain) < PX_VMESS_CHUNK_MAX) break;
+        r = px_vmess_chunk_open(&vm->rx, vm->raw.data + vm->raw.off, vm->raw.len,
+                                vm->plain.data + vm->plain.len, buf_space(&vm->plain), &on, &used);
+        if (r < 0) return r;
+        if (r == 0) break;
+        vm->plain.len += on;
+        buf_consume(&vm->raw, used);
+        if (r == 2) c->cli_eof = 1;
+    }
+    return 0;
+}
+
+/* VMess server: plain bytes one upstream read may take (0 = wait for the client to drain u2c). */
+static long pxs_vm_up_take(px_conn_t *c) {
+    buf_compact(&c->u2c);
+    return buf_space(&c->u2c) < PX_VMESS_CHUNK_MAX + 2 ? 0 : PX_VMESS_CHUNK_PAYLOAD;
+}
+
+/* VMess server: seal N upstream bytes from vm->tmp as one chunk at the end of u2c. */
+static int pxs_vm_seal_u2c(px_conn_t *c, long n) {
+    unsigned char padb[64];
+    long w;
+    if ((c->vm->tx.opt & PX_VMESS_OPT_P) && sy_random(padb, 64) != 0) return -EIO;
+    w = px_vmess_chunk_seal(&c->vm->tx, c->vm->tmp, n, padb, c->u2c.data + c->u2c.off + c->u2c.len,
+                            buf_space(&c->u2c));
+    if (w < 0) return (int)w;
+    c->u2c.len += w;
+    return 0;
+}
+
+static int pxs_flush_up_buf(px_conn_t *c, px_buf_t *b);
+
+/* VMess opens chunks only while PLAIN has a whole chunk of room, so whole chunks can wait in RAW
+ * with nothing left to write; keep opening and writing until neither makes progress. */
 static int pxs_flush_stream_tx(px_conn_t *c) {
+    if (!c->vm) return pxs_flush_up_buf(c, &c->c2u);
+    for (;;) {
+        long raw0 = c->vm->raw.len, c2u0 = c->c2u.len;
+        int r = pxs_vm_open(c);
+        if (r < 0) return r;
+        r = pxs_flush_up_buf(c, &c->vm->plain);
+        if (r < 0) return r;
+        if (c->vm->plain.len > 0 || (c->vm->raw.len == raw0 && c->c2u.len == c2u0)) return 0;
+    }
+}
+
+static int pxs_flush_up_buf(px_conn_t *c, px_buf_t *b) {
     px_up_stream_t *st = c->up_stream;
-    if (!st) return pxs_flush_buf(c->up_fd, &c->c2u, &c->rx_bytes);
+    if (!st) return pxs_flush_buf(c->up_fd, b, &c->rx_bytes);
     if (st->is_udp) {
-        while (c->c2u.len > 0) {
-            long enc = px_stream_encode(st, c->c2u.data + c->c2u.off, c->c2u.len);
+        while (b->len > 0) {
+            long enc = px_stream_encode(st, b->data + b->off, b->len);
             if (enc < 0) return (int)enc;
             if (enc == 0) break;
-            buf_consume(&c->c2u, enc);
+            buf_consume(b, enc);
             c->rx_bytes += enc;
         }
         px_stream_kcp_flush_udp(st, sy_now_ms());
@@ -1287,12 +1416,12 @@ static int pxs_flush_stream_tx(px_conn_t *c) {
             if (w == -EAGAIN || w == -EWOULDBLOCK) return 0;
             return (int)(w < 0 ? w : -EPIPE);
         }
-        if (c->c2u.len <= 0) break;
+        if (b->len <= 0) break;
         {
-            long enc = px_stream_encode(st, c->c2u.data + c->c2u.off, c->c2u.len);
+            long enc = px_stream_encode(st, b->data + b->off, b->len);
             if (enc < 0) return (int)enc;
             if (enc == 0) break;
-            buf_consume(&c->c2u, enc);
+            buf_consume(b, enc);
         }
     }
     return 0;
@@ -1469,10 +1598,13 @@ static int pxs_drain_stream_app(px_conn_t *c) {
         }
         buf_compact(&c->u2c);
         {
-            long sp = buf_space(&c->u2c);
+            long sp = c->vm ? pxs_vm_up_take(c) : buf_space(&c->u2c);
             if (sp > 0) {
-                long got = px_stream_take_app(st, c->u2c.data + c->u2c.off + c->u2c.len, sp);
-                if (got > 0) c->u2c.len += got;
+                long got = px_stream_take_app(st, c->vm ? c->vm->tmp : c->u2c.data + c->u2c.off + c->u2c.len, sp);
+                if (got > 0) {
+                    if (!c->vm) c->u2c.len += got;
+                    else if (pxs_vm_seal_u2c(c, got) < 0) return -EIO;
+                }
             }
         }
         if (c->u2c.len > before_u2c) progress = 1;
@@ -1493,7 +1625,7 @@ static int pxs_pump_cli_to_up(px_conn_t *c) {
             if (px_stream_wire_tx_len(c->cli_stream) > 0 && pxs_flush_cli_tx(c) < 0) return -EPIPE;
         }
         after_drain = c->c2u.len;
-        if (c->c2u.len > 0 || (c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0)) {
+        if (pxs_c2u_pending(c) || (c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0)) {
             if (pxs_flush_stream_tx(c) < 0) return -EPIPE;
         }
         if (after_drain > 0 && c->c2u.len == after_drain) break; /* downstream write hit EAGAIN */
@@ -1769,22 +1901,31 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         pxs_sync_events(s, cid);
         return;
     }
-    if (proto == PX_DP_TROJAN || proto == PX_DP_VLESS) {
+    if (proto == PX_DP_TROJAN || proto == PX_DP_VLESS || proto == PX_DP_VMESS) {
         if (proto == PX_DP_VLESS) {
             unsigned char rh[2];
             long rn = px_vless_build_resp(rh, 2);
             if (rn > 0) buf_append(&c->u2c, rh, rn);
+        } else if (proto == PX_DP_VMESS) {
+            unsigned char rh[PX_VMESS_RESP_LEN];
+            long rn = px_vmess_build_resp(&c->vm->req, rh, (long)sizeof rh);
+            if (rn <= 0 || buf_append(&c->u2c, rh, rn) != 0) { pxs_close_conn(s, cid); return; }
         }
-        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        /* VMess c2u holds chunk bytes; the PROXY header joins the decoded side. */
+        if (pp_len > 0) {
+            if (c->vm) buf_append(&c->vm->plain, pp_hdr, pp_len);
+            else pxs_prepend_c2u(c, pp_hdr, pp_len);
+        }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
-        pxs_log_conn(s, LOG_DEBUG, proto == PX_DP_TROJAN ? "trojan_connect_ok" : "vless_connect_ok",
+        pxs_log_conn(s, LOG_DEBUG, proto == PX_DP_TROJAN ? "trojan_connect_ok"
+                                   : proto == PX_DP_VMESS ? "vmess_connect_ok" : "vless_connect_ok",
                      cid, c->dns_host, c->dns_port, 0);
         if (c->u2c.len > 0 && pxs_flush_cli_tx(c) < 0) { pxs_close_conn(s, cid); return; }
         if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream)) {
             if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
         }
-        if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
+        if (pxs_c2u_pending(c) && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
         pxs_sync_events(s, cid);
         return;
     }
@@ -1832,7 +1973,7 @@ static int pxs_addr_is_private(const sy_addr_t *a) {
 
 static int pxs_svc_guards_private(const px_svc_rt_t *svc) {
     const px_url_t *u = &svc->cfg.listener;
-    return (u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS) && !u->allow_private;
+    return (u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS || u->handler == PX_H_VMESS) && !u->allow_private;
 }
 
 /* Post-DNS checks shared by TCP dials and UDP sends: Bypass block, Router CIDR rules and the
@@ -2168,8 +2309,9 @@ static void pxs_carrier_drain_tx(px_srv_t *s, int cid) {
 static int pxs_h2_check_auth(const px_url_t *u, const char *auth_hdr) {
     char up[300], b64[420], want[512];
     long ulen, blen, wlen, glen;
-    /* Trojan/VLESS credentials authenticate the inner header, not the HTTP/2 request. */
-    if (!u || !u->has_auth || u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS) return 1;
+    /* Trojan/VLESS/VMess credentials authenticate the inner header, not the HTTP/2 request. */
+    if (!u || !u->has_auth || u->handler == PX_H_TROJAN || u->handler == PX_H_VLESS ||
+        u->handler == PX_H_VMESS) return 1;
     if (!auth_hdr || !auth_hdr[0]) return 0;
     ulen = (long)tx_fmt(up, (unsigned long)sizeof up, "%s:%s", u->user, u->pass);
     if (ulen <= 0 || ulen >= (long)sizeof up) return 0;
@@ -2241,6 +2383,8 @@ static void pxs_init_child_handler(px_srv_t *s, int child_cid) {
         ch->state = PX_ST_TROJAN_HDR;
     } else if (u->handler == PX_H_VLESS) {
         ch->state = PX_ST_VLESS_HDR;
+    } else if (u->handler == PX_H_VMESS) {
+        ch->state = PX_ST_VMESS_HDR;
     } else {
         ch->state = PX_ST_SNIFF;
     }
@@ -2521,6 +2665,9 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                     if (ch->c2u.len < b_c2u || ch->u2c.len < b_u2c) { ch_prog = 1; progress = 1; }
                     pxs_check_relay_done(s, j);
                     if (ch->state == PX_ST_FREE) break;
+                    /* Draining u2c can re-open the upstream read gate (a VMess read needs a whole
+                     * chunk of room), so the child's upstream interest is recomputed here. */
+                    pxs_sync_events(s, j);
                 } else if (ch->state != PX_ST_DNS_WAIT && (ch->c2u.len > 0 || ch->cli_eof)) {
                     int prev_st = ch->state;
                     long b_c2u = ch->c2u.len;
@@ -3053,6 +3200,8 @@ static void pxs_enter_post_pp(px_srv_t *s, int cid) {
         c->state = PX_ST_TROJAN_HDR;
     } else if (u->handler == PX_H_VLESS) {
         c->state = PX_ST_VLESS_HDR;
+    } else if (u->handler == PX_H_VMESS) {
+        c->state = PX_ST_VMESS_HDR;
     } else if (u->handler == PX_H_SSH) {
         pxs_enter_ssh_carrier(s, cid);
         return;
@@ -3255,6 +3404,8 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_TROJAN_HDR;
             } else if (u->handler == PX_H_VLESS) {
                 c->state = PX_ST_VLESS_HDR;
+            } else if (u->handler == PX_H_VMESS) {
+                c->state = PX_ST_VMESS_HDR;
             } else if (u->handler == PX_H_SSH) {
                 pxs_enter_ssh_carrier(s, cid);
                 return;
@@ -3364,6 +3515,8 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->state = PX_ST_TROJAN_HDR;
             } else if (u->handler == PX_H_VLESS) {
                 c->state = PX_ST_VLESS_HDR;
+            } else if (u->handler == PX_H_VMESS) {
+                c->state = PX_ST_VMESS_HDR;
             } else if (u->handler == PX_H_SSH) {
                 pxs_enter_ssh_carrier(s, cid);
                 return;
@@ -3409,6 +3562,43 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 return;
             }
             pxs_begin_target(s, cid, is_trojan ? PX_DP_TROJAN : PX_DP_VLESS, rhost, rport, 0, 0, 1);
+            return;
+        }
+
+        if (c->state == PX_ST_VMESS_HDR) {
+            px_vmess_req_t q;
+            long cons = 0;
+            int user = -1, r;
+            /* A refused header never gets a byte back: discard input until the handshake deadline. */
+            if (c->vm_refused) { buf_reset(&c->c2u); break; }
+            r = svc->vmess_auth ? px_vmess_parse_req(svc->vmess_auth, svc->vmess_replay, pxs_wall_s(s),
+                                                     s->vmess_window_s, in, inlen, &q, &user, &cons)
+                                : -EACCES;
+            if (r == 0) break;
+            if (r == 1 && q.sec == PX_VMESS_SEC_NONE && u->vmess_sec != 5) r = -EACCES;
+            if (r < 0) {
+                c->vm_refused = 1;
+                s->total_rejected++;
+                px_metrics_on_reject(&s->metrics, PX_REJ_AUTH);
+                pxs_log_conn(s, LOG_WARN, r == -EEXIST ? "vmess_replay_refused"
+                                          : r == -ENOSPC ? "vmess_replay_table_full" : "vmess_auth_failed",
+                             cid, 0, 0, r);
+                cs_ct_wipe(&q, (long)sizeof q);
+                buf_reset(&c->c2u);
+                break;
+            }
+            c->vm = (px_vmess_srv_t *)mm_zalloc((long)sizeof(px_vmess_srv_t));
+            if (c->vm) c->vm->tmp = (unsigned char *)mm_alloc(PX_VMESS_CHUNK_MAX);
+            if (!c->vm || !c->vm->tmp) { cs_ct_wipe(&q, (long)sizeof q); pxs_close_conn(s, cid); return; }
+            c->vm->req = q;
+            cs_ct_wipe(&q, (long)sizeof q);
+            if (px_vmess_stream_init(&c->vm->rx, &c->vm->req, 0) != 0 ||
+                px_vmess_stream_init(&c->vm->tx, &c->vm->req, 1) != 0) {
+                pxs_close_conn(s, cid);
+                return;
+            }
+            buf_consume(&c->c2u, cons);
+            pxs_begin_target(s, cid, PX_DP_VMESS, c->vm->req.host, c->vm->req.port, 0, 0, 1);
             return;
         }
 
@@ -3732,7 +3922,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
 static void pxs_check_relay_done(px_srv_t *s, int cid) {
     px_conn_t *c = &s->conns[cid];
     if (c->state != PX_ST_RELAY) return;
-    if (c->cli_eof && c->c2u.len == 0 && !c->up_shut_wr && c->up_fd >= 0) {
+    if (c->cli_eof && !pxs_c2u_pending(c) && !c->up_shut_wr && c->up_fd >= 0) {
         if (c->up_stream) {
             if (pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
             if (px_stream_wire_tx_len(c->up_stream) == 0) {
@@ -4565,7 +4755,7 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
     }
 
     if ((revents & PX_EV_WRITE) &&
-        (c->c2u.len > 0 || (c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0))) {
+        (pxs_c2u_pending(c) || (c->up_stream && px_stream_wire_tx_len(c->up_stream) > 0))) {
         if (pxs_flush_stream_tx(c) < 0) {
             pxs_close_conn(s, cid);
             return;
@@ -4619,18 +4809,19 @@ static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
                 pxs_close_conn(s, cid);
                 return;
             }
-            if ((c->c2u.len > 0 || px_stream_wire_tx_len(st) > 0) && pxs_flush_stream_tx(c) < 0) {
+            if ((pxs_c2u_pending(c) || px_stream_wire_tx_len(st) > 0) && pxs_flush_stream_tx(c) < 0) {
                 pxs_close_conn(s, cid);
                 return;
             }
         } else {
             buf_compact(&c->u2c);
-            long sp = buf_space(&c->u2c);
+            long sp = c->vm ? pxs_vm_up_take(c) : buf_space(&c->u2c);
             if (lim && lim_b >= 0 && lim_b < sp) sp = lim_b;
             if (sp > 0) {
-                long r = sy_recv(c->up_fd, c->u2c.data + c->u2c.off + c->u2c.len, sp);
+                long r = sy_recv(c->up_fd, c->vm ? c->vm->tmp : c->u2c.data + c->u2c.off + c->u2c.len, sp);
                 if (r > 0) {
-                    c->u2c.len += r;
+                    if (!c->vm) c->u2c.len += r;
+                    else if (pxs_vm_seal_u2c(c, r) < 0) { pxs_close_conn(s, cid); return; }
                     c->last_ms = lim ? now : sy_now_ms();
                     if (lim) px_lim_charge(lim, &c->peer_addr, 1, r, c->last_ms);
                     if (c->svc_idx >= 0) px_metrics_on_bytes(&s->metrics, c->svc_idx, 0, r);
