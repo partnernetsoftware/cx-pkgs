@@ -1,0 +1,280 @@
+/* tools/check-known-rejects.cx -- a failed build is skipped only on a listed compiler rejection.
+ *
+ * A gate that builds an input the floor cx cannot compile on one target (px on win/arm64 today)
+ * calls this with the build log. Each rejection the floor is known to produce is a row of
+ * facts/known-build-rejects.tsv:
+ *   target  stage  input  message  owner  expires_version
+ * MESSAGE is the cx diagnostic lines of the rejection, in order, joined by the two characters
+ * backslash-n, compared byte for byte (no substring, no pattern). One field is normalized on both
+ * sides before the comparison: the byte offset in "reject at merged:<digits>" becomes "merged:N",
+ * because it is a position in the merged translation unit and moves with every edit to any module
+ * merged before the rejected one.
+ *
+ * A log is accepted only when
+ *   - its last cx diagnostic line is exactly "cx: <target> logic compiler rejected input";
+ *   - the diagnostic lines before it (pragma spelling warnings dropped) equal the MESSAGE of a row
+ *     with the same target, stage and input;
+ *   - that row has not expired (expires_version at or below --version refuses).
+ * Anything else, a rejection not in the table, the same message for another target or input, or
+ * a log without the terminal line, is refused, so the gate stays red.
+ *
+ * Usage (no arguments: --self-test --check):
+ *   cx -run tools/check-known-rejects.cx -- --check [--version V] [--table PATH]
+ *   cx -run tools/check-known-rejects.cx -- --check --version V --target T --stage S --input P --log FILE
+ *   cx -run tools/check-known-rejects.cx -- --self-test
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+#define KR_MAX_TABLE (64 * 1024)   /* 2 rows today, under 1 KiB */
+#define KR_MAX_LOG (1024 * 1024)   /* a px build log is under 64 KiB */
+#define KR_MAX_ROWS 32             /* 2 rows today */
+#define KR_MAX_MSG 1024            /* longest message today is under 200 bytes */
+#define KR_MAX_LINE 512            /* one diagnostic line; longest today is under 120 bytes */
+
+typedef struct {
+    char target[32], stage[32], input[256], message[KR_MAX_MSG], expires[32];
+    int line;
+} kr_row_t;
+
+enum { KR_OK = 0, KR_TABLE, KR_NO_TERMINAL, KR_UNLISTED, KR_EXPIRED, KR_OVER_CAP };
+
+static kr_row_t g_rows[KR_MAX_ROWS];
+static int g_nrows;
+static char g_table[KR_MAX_TABLE + 1];
+static char g_log[KR_MAX_LOG + 1];
+static int g_quiet;
+
+static void say(const char *msg, const char *a, const char *b) {
+    if (!g_quiet) sy_eprintf("KNOWN_REJECTS FAIL %s%s%s\n", msg, a ? a : "", b ? b : "");
+}
+
+static long read_file(const char *path, char *buf, long cap) {
+    int fd = sy_open(path, O_RDONLY, 0);
+    long n = 0, r;
+    if (fd < 0) return -1;
+    while ((r = sy_read(fd, buf + n, cap - n)) > 0) n += r;
+    sy_close(fd);
+    if (r < 0) return -1;
+    if (n >= cap) return -2;
+    buf[n] = 0;
+    return n;
+}
+
+static long version_num(const char *s) {
+    long part[3] = {0, 0, 0};
+    int k = 0, digits = 0;
+    if (*s == 'v') s++;
+    for (; *s; s++) {
+        if (*s >= '0' && *s <= '9') {
+            if (part[k] > 99999) return -1;
+            part[k] = part[k] * 10 + (*s - '0');
+            digits++;
+        } else if (*s == '.' && digits > 0 && k < 2) {
+            k++;
+            digits = 0;
+        } else return -1;
+    }
+    if (k != 2 || digits == 0) return -1;
+    return (part[0] * 100000 + part[1]) * 100000 + part[2];
+}
+
+/* Copy S (N bytes) to OUT with "merged:<digits>" written as "merged:N". 0, or -1 over CAP. */
+static int normalize(const char *s, long n, char *out, long cap) {
+    long i = 0, o = 0;
+    while (i < n) {
+        if (n - i >= 7 && tx_prefix(s + i, n - i, "merged:", 7) && i + 7 < n && s[i + 7] >= '0' && s[i + 7] <= '9') {
+            if (o + 8 >= cap) return -1;
+            cx_fmt(out + o, cap - o, "merged:N");
+            o += 8;
+            i += 7;
+            while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+            continue;
+        }
+        if (o + 1 >= cap) return -1;
+        out[o++] = s[i++];
+    }
+    out[o] = 0;
+    return 0;
+}
+
+/* Parse TABLE (NUL-terminated, edited in place) into g_rows. 0, or KR_TABLE with a message. */
+static int load_table(char *t) {
+    int lineno = 0;
+    g_nrows = 0;
+    while (*t) {
+        char *end = t, *f[6];
+        int nf = 0;
+        while (*end && *end != '\n') end++;
+        if (*end) *end++ = 0;
+        lineno++;
+        if (t[0] == '#' || t[0] == 0 || tx_prefix(t, tx_len(t, 65536), "target\t", 7)) { t = end; continue; }
+        f[nf++] = t;
+        for (char *p = t; *p; p++)
+            if (*p == '\t') { *p = 0; if (nf < 6) f[nf++] = p + 1; else { nf = 7; break; } }
+        if (nf != 6) { char l[16]; cx_fmt(l, sizeof l, "%d", lineno); say("table line ", l, ": needs 6 tab-separated fields"); return KR_TABLE; }
+        if (g_nrows == KR_MAX_ROWS) { say("table has more rows than the cap", 0, 0); return KR_TABLE; }
+        kr_row_t *r = &g_rows[g_nrows];
+        if (cx_fmt(r->target, sizeof r->target, "%s", f[0]) || cx_fmt(r->stage, sizeof r->stage, "%s", f[1]) ||
+            cx_fmt(r->input, sizeof r->input, "%s", f[2]) || cx_fmt(r->expires, sizeof r->expires, "%s", f[5])) {
+            say("table field too long on row for ", f[2], 0); return KR_TABLE;
+        }
+        if (!f[1][0] || !f[3][0] || !f[4][0]) { say("empty stage, message or owner for ", f[2], 0); return KR_TABLE; }
+        if (normalize(f[3], tx_len(f[3], KR_MAX_MSG + 1), r->message, sizeof r->message)) { say("message over the cap for ", f[2], 0); return KR_TABLE; }
+        if (version_num(r->expires) < 0) { say("expires_version must be X.Y.Z for ", f[2], 0); return KR_TABLE; }
+        r->line = lineno;
+        g_nrows++;
+        t = end;
+    }
+    return KR_OK;
+}
+
+/* Is the line S (N bytes, no newline) a cx diagnostic that names the rejection (not a pragma
+   spelling warning)? */
+static int is_diag(const char *s, long n) {
+    if (n < 4 || !tx_prefix(s, n, "cx: ", 4)) return 0;
+    if (tx_find(s, n, "#pragma unisa is deprecated", 27) >= 0) return 0;
+    if (tx_find(s, n, "old-spelling pragmas", 20) >= 0) return 0;
+    return 1;
+}
+
+/* Check LOG (N bytes) for TARGET/STAGE/INPUT at VERSION (-1: no expiry check). KR_OK when the
+   rejection is a listed, unexpired row; else the code of the refusal. */
+static int check_log(const char *log, long n, const char *target, const char *stage, const char *input, long version) {
+    static char msg[KR_MAX_MSG], last[KR_MAX_LINE], line[KR_MAX_LINE], terminal[KR_MAX_LINE];
+    long p = 0, used = 0;
+    int have_last = 0, i;
+    msg[0] = 0;
+    if (cx_fmt(terminal, sizeof terminal, "cx: %s logic compiler rejected input", target)) return KR_OVER_CAP;
+    while (p < n) {
+        long q = p, e;
+        while (q < n && log[q] != '\n') q++;
+        e = q;
+        if (e > p && log[e - 1] == '\r') e--;
+        if (is_diag(log + p, e - p)) {
+            if (normalize(log + p, e - p, line, sizeof line)) { say("diagnostic line over the cap", 0, 0); return KR_OVER_CAP; }
+            if (have_last) {   /* the previous diagnostic was not the last one: it is part of the message */
+                long ll = tx_len(last, sizeof last);
+                if (used + ll + 2 >= (long)sizeof msg) { say("rejection message over the cap", 0, 0); return KR_OVER_CAP; }
+                if (used) { msg[used++] = '\\'; msg[used++] = 'n'; }
+                cx_fmt(msg + used, sizeof msg - used, "%s", last);
+                used += ll;
+            }
+            cx_fmt(last, sizeof last, "%s", line);
+            have_last = 1;
+        }
+        p = q + 1;
+    }
+    if (!have_last || !tx_eqz(last, terminal)) { say("log does not end its diagnostics with: ", terminal, 0); return KR_NO_TERMINAL; }
+    for (i = 0; i < g_nrows; i++) {
+        kr_row_t *r = &g_rows[i];
+        if (!tx_eqz(r->target, target) || !tx_eqz(r->stage, stage) || !tx_eqz(r->input, input) || !tx_eqz(r->message, msg)) continue;
+        if (version >= 0 && version_num(r->expires) <= version) { say("known rejection expired: ", r->input, r->expires); return KR_EXPIRED; }
+        if (!g_quiet) sy_printf("KNOWN_REJECTS MATCH target=%s stage=%s input=%s row=%d expires=%s\n", target, stage, input, r->line, r->expires);
+        return KR_OK;
+    }
+    say("rejection not in the table: ", msg, 0);
+    return KR_UNLISTED;
+}
+
+static int expect_code(int got, int want, const char *name) {
+    if (got != want) {
+        sy_eprintf("KNOWN_REJECTS self-test FAIL %s got=%d want=%d\n", name, got, want);
+        return 1;
+    }
+    sy_printf("KNOWN_REJECTS %s=%s\n", name, want ? "refused" : "accepted");
+    return 0;
+}
+
+static int self_test(void) {
+    static char tab[] =
+        "# test\ntarget\tstage\tinput\tmessage\towner\texpires_version\n"
+        "win/arm64\tbuild\tapps/px/px.cx\tcx: arm64 reject at merged:1 near ',  E = -EOVERFLOW };'\to\t0.5.132\n"
+        "win/arm64\tbuild\tapps/px/px.cx\tcx: arm64 vla-dims 'b64'\\ncx: arm64 reject at merged:7 near '];  int a;'\to\t0.5.131\n";
+    static char bad_tab[] = "win/arm64\tbuild\tapps/px/px.cx\tmessage-without-owner\n";
+    static const char one[] =
+        "cx: std/sys/net.cx:1: warning: #pragma unisa is deprecated. Use #pragma cx instead.\r\n"
+        "cx: arm64 reject at merged:31870 near ',  E = -EOVERFLOW };'\r\n"
+        "cx: win/arm64 logic compiler rejected input\r\n";
+    static const char two[] =
+        "cx: arm64 vla-dims 'b64'\ncx: arm64 reject at merged:28119 near '];  int a;'\ncx: warning: 40 more old-spelling pragmas. Use #pragma cx instead.\n"
+        "cx: win/arm64 logic compiler rejected input\nException: build failed\n";
+    static const char unlisted[] =
+        "cx: arm64 reject at merged:900 near 'int fresh;'\ncx: win/arm64 logic compiler rejected input\n";
+    static const char other_target[] =
+        "cx: arm64 reject at merged:31870 near ',  E = -EOVERFLOW };'\ncx: win/x86_64 logic compiler rejected input\n";
+    static const char no_terminal[] = "cx: arm64 reject at merged:31870 near ',  E = -EOVERFLOW };'\nlink error\n";
+    static const char extra_line[] =
+        "cx: arm64 vla-dims 'n'\ncx: arm64 reject at merged:31870 near ',  E = -EOVERFLOW };'\ncx: win/arm64 logic compiler rejected input\n";
+    static const char substring[] =
+        "cx: arm64 reject at merged:31870 near ',  E = -EOVERFLOW };' and more\ncx: win/arm64 logic compiler rejected input\n";
+    static const char spaces[] =
+        "cx: arm64 reject at merged:31870 near ', E = -EOVERFLOW };'\ncx: win/arm64 logic compiler rejected input\n";
+    static char t[sizeof tab];
+    int bad = 0;
+    g_quiet = 1;
+    cx_fmt(t, sizeof t, "%s", bad_tab);
+    bad |= expect_code(load_table(t), KR_TABLE, "neg_table_malformed");
+    cx_fmt(t, sizeof t, "%s", tab);
+    if (load_table(t) != KR_OK || g_nrows != 2) { sy_eprintf("KNOWN_REJECTS self-test FAIL table\n"); return 1; }
+#define KR_RUN(text, tg, inp, ver) check_log(text, (long)sizeof text - 1, tg, "build", inp, ver)
+    bad |= expect_code(KR_RUN(one, "win/arm64", "apps/px/px.cx", version_num("0.5.130")), KR_OK, "pos_one_line_crlf");
+    bad |= expect_code(KR_RUN(two, "win/arm64", "apps/px/px.cx", version_num("0.5.130")), KR_OK, "pos_two_lines");
+    bad |= expect_code(KR_RUN(unlisted, "win/arm64", "apps/px/px.cx", -1), KR_UNLISTED, "neg_unlisted_rejection");
+    bad |= expect_code(KR_RUN(other_target, "win/x86_64", "apps/px/px.cx", -1), KR_UNLISTED, "neg_same_message_other_target");
+    bad |= expect_code(KR_RUN(one, "win/x86_64", "apps/px/px.cx", -1), KR_NO_TERMINAL, "neg_terminal_names_other_target");
+    bad |= expect_code(KR_RUN(one, "win/arm64", "apps/cxsh/cxsh.cx", -1), KR_UNLISTED, "neg_same_message_other_input");
+    bad |= expect_code(KR_RUN(no_terminal, "win/arm64", "apps/px/px.cx", -1), KR_NO_TERMINAL, "neg_no_terminal_line");
+    bad |= expect_code(KR_RUN(extra_line, "win/arm64", "apps/px/px.cx", -1), KR_UNLISTED, "neg_extra_unlisted_line");
+    bad |= expect_code(KR_RUN(substring, "win/arm64", "apps/px/px.cx", -1), KR_UNLISTED, "neg_listed_text_as_substring");
+    bad |= expect_code(KR_RUN(spaces, "win/arm64", "apps/px/px.cx", -1), KR_UNLISTED, "neg_whitespace_differs");
+    bad |= expect_code(KR_RUN(two, "win/arm64", "apps/px/px.cx", version_num("0.5.131")), KR_EXPIRED, "neg_expired");
+#undef KR_RUN
+    g_quiet = 0;
+    return bad;
+}
+
+int main(int argc, char **argv) {
+    const char *table = "facts/known-build-rejects.tsv", *target = 0, *stage = "build", *input = 0, *log = 0;
+    long version = -1, n;
+    int i, check = 0, st = 0;
+    for (i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--check")) check = 1;
+        else if (tx_eqz(argv[i], "--self-test")) st = 1;
+        else if (tx_eqz(argv[i], "--version") && i + 1 < argc) {
+            version = version_num(argv[++i]);
+            if (version < 0) { sy_eprintf("KNOWN_REJECTS FAIL --version needs X.Y.Z\n"); return 2; }
+        } else if (tx_eqz(argv[i], "--table") && i + 1 < argc) table = argv[++i];
+        else if (tx_eqz(argv[i], "--target") && i + 1 < argc) target = argv[++i];
+        else if (tx_eqz(argv[i], "--stage") && i + 1 < argc) stage = argv[++i];
+        else if (tx_eqz(argv[i], "--input") && i + 1 < argc) input = argv[++i];
+        else if (tx_eqz(argv[i], "--log") && i + 1 < argc) log = argv[++i];
+        else {
+            sy_eprintf("usage: check-known-rejects.cx -- --check [--version V] [--table PATH] [--target T --stage S --input P --log FILE] | --self-test\n");
+            return 2;
+        }
+    }
+    if (!check && !st) check = st = 1;   /* tools/run-checks.cx runs gates without arguments */
+    if (log && (!target || !input)) { sy_eprintf("KNOWN_REJECTS FAIL --log needs --target and --input\n"); return 2; }
+    if (st && self_test() != 0) return 1;
+    if (!check) return 0;
+    n = read_file(table, g_table, (long)sizeof g_table);
+    if (n == -2) { sy_eprintf("KNOWN_REJECTS FAIL %s is over the 64 KiB cap\n", table); return 1; }
+    if (n < 0) { sy_eprintf("KNOWN_REJECTS FAIL cannot read %s\n", table); return 1; }
+    if (load_table(g_table) != KR_OK) return 1;
+    for (i = 0; version >= 0 && i < g_nrows; i++)
+        if (version_num(g_rows[i].expires) <= version) {
+            sy_eprintf("KNOWN_REJECTS FAIL row %d (%s on %s) expired at %s\n", g_rows[i].line, g_rows[i].input, g_rows[i].target, g_rows[i].expires);
+            return 1;
+        }
+    if (log) {
+        n = read_file(log, g_log, (long)sizeof g_log);
+        if (n == -2) { sy_eprintf("KNOWN_REJECTS FAIL %s is over the 1 MiB cap\n", log); return 1; }
+        if (n < 0) { sy_eprintf("KNOWN_REJECTS FAIL cannot read %s\n", log); return 1; }
+        return check_log(g_log, n, target, stage, input, version) == KR_OK ? 0 : 1;
+    }
+    sy_printf("KNOWN_REJECTS PASS rows=%d\n", g_nrows);
+    return 0;
+}
