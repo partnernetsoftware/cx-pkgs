@@ -265,6 +265,11 @@ All packages in this repo use `#pragma cx` (`min_core = 0.1.12`).
 2. No direct calls to raw libc/POSIX: go through `sys.*` / `text.*` / `mem.*` and declared dependencies so the package builds on every target.
 3. Keep a header comment stating the purpose and the interface, and register the exact SHA256 in `index.tsv`.
 
+cx-pkgs `main` accepts linear history only: a push whose range contains a merge commit is refused by
+`tools/check-no-test-shrink.cx`, which attributes every deleted test line to the single commit that
+deleted it. A deletion is registered in `facts/test-replacements.tsv` by a row bound to that commit's
+full SHA; the row may land in a later commit of the same push.
+
 See [docs/LAYERS.md](docs/LAYERS.md) for tiers and admission rules.
 
 ## Migrated extension packages (`unisacc` pins planned for v0.1.17 / MIG-CD)
