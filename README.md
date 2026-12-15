@@ -180,6 +180,18 @@ in the same run, devices are never created, and set-ID bits need a restored owne
 See [apps/cxpax/README.md](apps/cxpax/README.md).
 Verification: `cx apps/cxpax/tests/check-cxpax.cx --` (offline).
 
+### cxfind app
+
+`apps/cxfind` is POSIX find (IEEE Std 1003.1-2024) written from the standard's text:
+`cxfind [-H|-L] path... [expression]` with every primary of the standard except `-atime`
+(`-name -iname -path -type -perm` with symbolic modes, `-size -links -user -group -nouser
+-nogroup -mtime -ctime -newer -prune -depth -xdev -mount -exec ... ;`, `-exec ... {} +`, `-ok`,
+`-print -print0`) and the operators `( ) ! -a -o`. Directories are opened from their parent's
+descriptor without following links and checked against what was examined, so a directory
+swapped during the search is not entered; the depth is limited by neither descriptors nor
+`PATH_MAX`. `-exec` runs utilities without a shell. See [apps/cxfind/README.md](apps/cxfind/README.md).
+Verification: `cx apps/cxfind/tests/check-cxfind.cx --` (offline).
+
 ### toolfuzz app
 
 `apps/toolfuzz` is a reproducible fuzzer for cxawk, cxsed and cxbuild: case K of seed S is

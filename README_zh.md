@@ -135,6 +135,12 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 解包对不可信归档是安全的：默认拒绝绝对路径与 `..`，从不跟随符号链接（每级目录都以 `O_NOFOLLOW` 打开），已有条目先删除再新建而不是写入，硬链接只能指向本次已解出的文件，从不创建设备文件，setuid/setgid 位需先还原属主。详见 [apps/cxpax/README.md](apps/cxpax/README.md)。
 验证：`cx apps/cxpax/tests/check-cxpax.cx --`（离线）。
 
+### cxfind 应用
+
+`apps/cxfind` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX find：`cxfind [-H|-L] path... [expression]`，实现除 `-atime` 外的全部规范 primary（`-name -iname -path -type`、支持符号模式的 `-perm`、`-size -links -user -group -nouser -nogroup -mtime -ctime -newer -prune -depth -xdev -mount`、`-exec ... ;`、`-exec ... {} +`、`-ok`、`-print -print0`）及运算符 `( ) ! -a -o`。
+目录从父目录句柄以不跟随链接方式打开并核对设备号与 inode，搜索中被替换的目录不会进入；深度不受文件句柄数与 `PATH_MAX` 限制。`-exec` 不经 shell 直接运行。详见 [apps/cxfind/README.md](apps/cxfind/README.md)。
+验证：`cx apps/cxfind/tests/check-cxfind.cx --`（离线）。
+
 ### toolfuzz 应用
 
 `apps/toolfuzz` 是 cxawk、cxsed、cxbuild 的可复现模糊测试器：同一种子 S 的第 K 个用例总是同一份程序、脚本或 makefile，

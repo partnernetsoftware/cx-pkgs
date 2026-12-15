@@ -1,0 +1,1007 @@
+/* apps/cxfind/cxfind.cx -- POSIX find (IEEE Std 1003.1-2024, "find"), written from the text of
+ * the standard only.
+ *
+ *   cxfind [-H|-L] path... [expression]
+ *
+ * - Primaries: -name -iname -path -nouser -nogroup -mount -xdev -prune -perm -type -links -user
+ *   -group -size -ctime -mtime -exec ... ; -exec ... {} + -ok ... ; -print -print0 -newer -depth;
+ *   operators ( ) ! -a -o.  -atime is refused: the file-system layer gives no access times.
+ * - Traversal through directory descriptors: every directory below a path operand is opened
+ *   with openat(O_NOFOLLOW) from its parent's descriptor (following only with -L) and checked to
+ *   be the directory that was examined (device and inode), so a directory swapped for a link
+ *   while find runs is not entered.  Names come from the open descriptor; children are examined
+ *   with fstatat on it.  At most FD_KEEP directory descriptors stay open; deeper levels are
+ *   reopened from the nearest open ancestor, so the depth is not limited by PATH_MAX or by
+ *   descriptors.  Entries of a directory are visited in byte order of their names.
+ * - -exec and -ok run the utility directly (PATH search, no shell), in the starting directory.
+ * - Output is buffered and flushed before a utility runs; a write error ends the run (exit 1),
+ *   and a closed output pipe ends it through SIGPIPE.
+ * Exit: 0; 1 when a file could not be examined, an output write failed, a utility could not be
+ * run, an -exec ... {} + invocation exited non-zero, a loop was found, or for a usage error. */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sys.proc
+#pragma cx use sys.sig
+
+enum {
+    FD_KEEP = 128,               /* directory descriptors kept open */
+    ARGS_BYTES = 131072,         /* bytes of arguments per -exec ... {} + invocation */
+    OUT_BLOCK = 65536
+};
+
+static int g_rc;
+
+static long zlen(const char *s) { return tx_len(s, 1L << 40); }
+static int eq(const char *a, const char *b) { return tx_eqz(a, b); }
+
+static void die(const char *msg, const char *arg) {
+    if (arg) sy_eprintf("cxfind: %s: %s\n", msg, arg);
+    else sy_eprintf("cxfind: %s\n", msg);
+    sy_exit(1);
+}
+
+static void warn(const char *msg, const char *arg, int err) {
+    if (err) sy_eprintf("cxfind: %s: %s (err=%d)\n", arg, msg, err);
+    else sy_eprintf("cxfind: %s: %s\n", arg, msg);
+    g_rc = 1;
+}
+
+static void *xalloc(long n) {
+    void *p = mm_alloc(n > 0 ? n : 1);
+    if (!p) die("out of memory", 0);
+    return p;
+}
+
+static void *xgrow(void *p, long n) {
+    void *q = mm_grow(p, n > 0 ? n : 1);
+    if (!q) die("out of memory", 0);
+    return q;
+}
+
+static char *xstrndup(const char *s, long n) {
+    char *p = (char *)xalloc(n + 1);
+    if (n > 0) mm_copy(p, n + 1, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static void sb_add(mg_buf *b, const void *p, long n) { if (n > 0 && mg_append(b, p, n) != 0) die("out of memory", 0); }
+static void sb_addc(mg_buf *b, int c) { if (mg_push(b, c) != 0) die("out of memory", 0); }
+
+static char *sb_z(mg_buf *b) {
+    if (mg_push(b, 0) != 0) die("out of memory", 0);
+    b->len--;
+    return (char *)b->data;
+}
+
+/* ---------------------------------------------------------------- output */
+
+static unsigned char g_obuf[OUT_BLOCK];
+static long g_on;
+
+/* A write error ends the run: nothing more can be reported where it was asked for. */
+static void out_flush(void) {
+    if (g_on > 0 && sy_write_all(1, g_obuf, g_on) < 0) die("write error on standard output", 0);
+    g_on = 0;
+}
+
+static void out_put(const void *p, long n) {
+    if (n > OUT_BLOCK - g_on) {
+        out_flush();
+        if (n > OUT_BLOCK) {
+            if (sy_write_all(1, p, n) < 0) die("write error on standard output", 0);
+            return;
+        }
+    }
+    mm_copy(g_obuf + g_on, OUT_BLOCK - g_on, p, n);
+    g_on += n;
+}
+
+/* ---------------------------------------------------------------- pattern matching (2.14) */
+
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+static int cls_match(const char *name, long n, int c) {
+    int al = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'), di = c >= '0' && c <= '9';
+    if (n == 5 && tx_same(name, 5, "alpha", 5)) return al;
+    if (n == 5 && tx_same(name, 5, "digit", 5)) return di;
+    if (n == 5 && tx_same(name, 5, "alnum", 5)) return al || di;
+    if (n == 5 && tx_same(name, 5, "upper", 5)) return c >= 'A' && c <= 'Z';
+    if (n == 5 && tx_same(name, 5, "lower", 5)) return c >= 'a' && c <= 'z';
+    if (n == 5 && tx_same(name, 5, "space", 5)) return c == ' ' || (c >= '\t' && c <= '\r');
+    if (n == 5 && tx_same(name, 5, "blank", 5)) return c == ' ' || c == '\t';
+    if (n == 5 && tx_same(name, 5, "punct", 5)) return c > 32 && c < 127 && !al && !di;
+    if (n == 5 && tx_same(name, 5, "print", 5)) return c >= 32 && c < 127;
+    if (n == 5 && tx_same(name, 5, "graph", 5)) return c > 32 && c < 127;
+    if (n == 5 && tx_same(name, 5, "cntrl", 5)) return c < 32 || c == 127;
+    if (n == 6 && tx_same(name, 6, "xdigit", 6)) return di || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    return 0;
+}
+
+/* A bracket expression starting after '[' at *I against C (ICASE: either case); 1/0, or -1 when
+ * it is not closed (the '[' is then an ordinary character). */
+static int bracket(const char *p, long pn, long *i, int c, int icase) {
+    long k = *i;
+    int neg = 0, hit = 0, first = 1;
+    if (k < pn && p[k] == '!') { neg = 1; k++; }
+    while (k < pn) {
+        int lo, hi;
+        if (p[k] == ']' && !first) { *i = k + 1; return neg ? !hit : hit; }
+        first = 0;
+        if (p[k] == '[' && k + 1 < pn && p[k + 1] == ':') {
+            long e = k + 2;
+            while (e + 1 < pn && !(p[e] == ':' && p[e + 1] == ']')) e++;
+            if (e + 1 >= pn) return -1;
+            if (cls_match(p + k + 2, e - k - 2, c) || (icase && (cls_match(p + k + 2, e - k - 2, lower(c)) ||
+                                                              cls_match(p + k + 2, e - k - 2, c >= 'a' && c <= 'z' ? c - 32 : c))))
+                hit = 1;
+            k = e + 2;
+            continue;
+        }
+        if (p[k] == '\\' && k + 1 < pn) k++;
+        lo = (unsigned char)p[k];
+        if (k + 2 < pn && p[k + 1] == '-' && p[k + 2] != ']') {
+            long q = k + 2;
+            if (p[q] == '\\' && q + 1 < pn) q++;
+            hi = (unsigned char)p[q];
+            if ((c >= lo && c <= hi) || (icase && ((lower(c) >= lower(lo) && lower(c) <= lower(hi)) ||
+                                                    (c >= 'a' && c <= 'z' && c - 32 >= lo && c - 32 <= hi))))
+                hit = 1;
+            k = q + 1;
+        } else {
+            if (c == lo || (icase && lower(c) == lower(lo))) hit = 1;
+            k++;
+        }
+    }
+    return -1;
+}
+
+/* Pattern matching notation without the filename-expansion rules: '*' and '?' match '/' too. */
+static int match_at(const char *p, long pn, long pi, const char *s, long sn, long si, int icase) {
+    while (pi < pn) {
+        int pc = (unsigned char)p[pi];
+        if (pc == '*') {
+            long k;
+            while (pi < pn && p[pi] == '*') pi++;
+            if (pi == pn) return 1;
+            for (k = si; k <= sn; k++) if (match_at(p, pn, pi, s, sn, k, icase)) return 1;
+            return 0;
+        }
+        if (si >= sn) return 0;
+        if (pc == '?') { pi++; si++; continue; }
+        if (pc == '[') {
+            long k = pi + 1;
+            int r = bracket(p, pn, &k, (unsigned char)s[si], icase);
+            if (r == -1) {
+                if (s[si] != '[') return 0;
+                pi++; si++;
+                continue;
+            }
+            if (!r) return 0;
+            pi = k; si++;
+            continue;
+        }
+        if (pc == '\\' && pi + 1 < pn) { pi++; pc = (unsigned char)p[pi]; }
+        if ((unsigned char)s[si] != pc && !(icase && lower((unsigned char)s[si]) == lower(pc))) return 0;
+        pi++; si++;
+    }
+    return si == sn;
+}
+
+/* ---------------------------------------------------------------- users and groups */
+
+typedef struct { char *name; long id; } idname;
+static idname *g_users, *g_groups;
+static int g_nusers, g_ngroups, g_dbread;
+
+static void load_db(const char *path, idname **tab, int *nt) {
+    unsigned char *b;
+    int64_t n;
+    long i = 0;
+    if (sy_read_file(path, &b, &n, 1 << 24) != 0) return;
+    while (i < n) {
+        long s = i, c1 = -1, c2 = -1, c3 = -1, k;
+        while (i < n && b[i] != '\n') i++;
+        for (k = s; k < i; k++) {
+            if (b[k] != ':') continue;
+            if (c1 < 0) c1 = k; else if (c2 < 0) c2 = k; else if (c3 < 0) { c3 = k; break; }
+        }
+        if (c3 > c2 + 1 && c2 > c1 && c1 > s) {
+            long id = 0;
+            int ok = 1;
+            for (k = c2 + 1; k < c3; k++) {
+                if (b[k] < '0' || b[k] > '9' || id > 100000000000L) { ok = 0; break; }
+                id = id * 10 + (b[k] - '0');
+            }
+            if (ok) {
+                *tab = (idname *)xgrow(*tab, (*nt + 1) * (long)sizeof(idname));
+                (*tab)[*nt].name = xstrndup((const char *)b + s, c1 - s);
+                (*tab)[*nt].id = id;
+                (*nt)++;
+            }
+        }
+        i++;
+    }
+    mm_free(b);
+}
+
+static void db_init(void) {
+    if (g_dbread) return;
+    g_dbread = 1;
+    load_db("/etc/passwd", &g_users, &g_nusers);
+    load_db("/etc/group", &g_groups, &g_ngroups);
+}
+
+static int id_known(idname *t, int n, long id) {
+    int i;
+    for (i = 0; i < n; i++) if (t[i].id == id) return 1;
+    return 0;
+}
+
+/* NAME as an ID: a name in the database, else a decimal number; -1 when neither. */
+static long lookup_id(idname *t, int n, const char *name) {
+    int i;
+    long v = 0;
+    const char *p = name;
+    for (i = 0; i < n; i++) if (eq(t[i].name, name)) return t[i].id;
+    if (!*p) return -1;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9' || v > 100000000000L) return -1;
+        v = v * 10 + (*p - '0');
+    }
+    return v;
+}
+
+/* ---------------------------------------------------------------- expression */
+
+enum {
+    N_AND, N_OR, N_NOT,
+    P_NAME, P_INAME, P_PATH, P_NOUSER, P_NOGROUP, P_TRUE, P_PRUNE, P_PERM, P_TYPE, P_LINKS,
+    P_USER, P_GROUP, P_SIZE, P_CTIME, P_MTIME, P_EXEC, P_EXECPLUS, P_OK, P_PRINT, P_PRINT0, P_NEWER
+};
+
+typedef struct node node;
+struct node {
+    int kind;
+    node *a, *b;
+    const char *str;             /* pattern */
+    long num;                    /* n, id, type letter, mode */
+    int cmp;                     /* '+' more, '-' less, '=' exactly; -perm: '-' at least */
+    int bytes;                   /* -size ...c */
+    int64_t ns;                  /* -newer: the reference time */
+    char **argv;                 /* -exec/-ok: utility and arguments up to ';' or "{} +" */
+    int argc;                    /* arguments before ";" (or before "{} +") */
+    char **set;                  /* -exec +: aggregated pathnames */
+    long nset, setcap, setbytes, fixedbytes;
+};
+
+static char **g_args;
+static int g_nargs, g_pos;
+static int g_depth, g_xdev, g_mount, g_action;
+static int g_follow;             /* 0, 'H', 'L' */
+static long g_now;
+static node **g_plus;            /* every -exec ... {} + node, for the final invocations */
+static int g_nplus;
+
+static node *new_node(int kind) {
+    node *n = (node *)xalloc(sizeof(node));
+    mm_fill(n, sizeof *n, 0, sizeof *n);
+    n->kind = kind;
+    return n;
+}
+
+static const char *need_arg(const char *prim) {
+    if (g_pos >= g_nargs) die("missing argument to", prim);
+    return g_args[g_pos++];
+}
+
+/* "+n", "-n" or "n". */
+static void parse_n(node *n, const char *s, const char *prim, int allow_c) {
+    long v = 0;
+    const char *p = s;
+    n->cmp = '=';
+    if (*p == '+' || *p == '-') n->cmp = *p++;
+    if (*p < '0' || *p > '9') die("invalid number", s);
+    for (; *p >= '0' && *p <= '9'; p++) {
+        if (v > 1000000000000000L) die("number too large", s);
+        v = v * 10 + (*p - '0');
+    }
+    if (allow_c && *p == 'c') { n->bytes = 1; p++; }
+    if (*p) { (void)prim; die("invalid number", s); }
+    n->num = v;
+}
+
+/* -perm mode: an octal number, or a symbolic mode applied to an all-clear template. */
+static long parse_perm(const char *s) {
+    long tmpl = 0, umask_bits;
+    const char *p = s;
+    int um;
+    if (*p >= '0' && *p <= '7') {
+        long v = 0;
+        for (; *p; p++) {
+            if (*p < '0' || *p > '7' || v > 07777) die("invalid mode", s);
+            v = v * 8 + (*p - '0');
+        }
+        return v;
+    }
+    um = sy_umask(0);
+    if (um >= 0) sy_umask(um); else um = 022;
+    umask_bits = um;
+    for (;;) {
+        long who = 0;
+        int whoset = 0;
+        while (*p == 'u' || *p == 'g' || *p == 'o' || *p == 'a') {
+            if (*p == 'u') who |= 04700;
+            else if (*p == 'g') who |= 02070;
+            else if (*p == 'o') who |= 01007;
+            else who |= 07777;
+            whoset = 1;
+            p++;
+        }
+        if (*p != '+' && *p != '-' && *p != '=') die("invalid mode", s);
+        while (*p == '+' || *p == '-' || *p == '=') {
+            int op = *p++;
+            long bits = 0, mask;
+            if (*p == 'u' || *p == 'g' || *p == 'o') {
+                /* permcopy from the template */
+                long src = *p == 'u' ? (tmpl >> 6) & 7 : *p == 'g' ? (tmpl >> 3) & 7 : tmpl & 7;
+                bits = src << 6 | src << 3 | src;
+                p++;
+            } else {
+                while (*p == 'r' || *p == 'w' || *p == 'x' || *p == 'X' || *p == 's' || *p == 't') {
+                    if (*p == 'r') bits |= 0444;
+                    else if (*p == 'w') bits |= 0222;
+                    else if (*p == 'x') bits |= 0111;
+                    else if (*p == 'X') { if (tmpl & 0111) bits |= 0111; }
+                    else if (*p == 's') bits |= 06000;
+                    else bits |= 01000;
+                    p++;
+                }
+            }
+            if (whoset) {
+                mask = who;
+                /* o with s alone changes neither set-ID bit */
+                bits &= mask;
+            } else {
+                mask = 07777;
+                bits &= ~umask_bits | 07000;
+                if (op != '=') bits &= 07777;
+            }
+            if (op == '+') tmpl |= bits;
+            else if (op == '-') tmpl &= ~bits;
+            else {
+                tmpl &= ~(whoset ? (who & 07777) : 07777);
+                tmpl |= bits;
+            }
+        }
+        if (*p == ',') { p++; continue; }
+        if (*p) die("invalid mode", s);
+        return tmpl & 07777;
+    }
+}
+
+static node *parse_or(void);
+
+static node *parse_exec(int kind, const char *prim) {
+    node *n = new_node(kind);
+    int start = g_pos, k;
+    while (g_pos < g_nargs) {
+        const char *a = g_args[g_pos];
+        if (eq(a, ";")) break;
+        if (kind == P_EXEC && eq(a, "+") && g_pos > start && eq(g_args[g_pos - 1], "{}")) { n->kind = P_EXECPLUS; break; }
+        g_pos++;
+    }
+    if (g_pos >= g_nargs) die("missing terminating ';' or '{} +' for", prim);
+    if (g_pos == start) die("missing utility for", prim);
+    n->argc = g_pos - start - (n->kind == P_EXECPLUS ? 1 : 0);
+    n->argv = (char **)xalloc((n->argc + 1) * (long)sizeof(char *));
+    for (k = 0; k < n->argc; k++) {
+        n->argv[k] = g_args[start + k];
+        n->fixedbytes += zlen(g_args[start + k]) + 1 + (long)sizeof(char *);
+    }
+    n->argv[n->argc] = 0;
+    g_pos++;
+    if (n->kind == P_EXECPLUS) {
+        g_plus = (node **)xgrow(g_plus, (g_nplus + 1) * (long)sizeof(node *));
+        g_plus[g_nplus++] = n;
+    }
+    g_action = 1;
+    return n;
+}
+
+static node *parse_primary(void) {
+    const char *a;
+    node *n;
+    sy_stat_t st;
+    if (g_pos >= g_nargs) die("expression expected", "end of arguments");
+    a = g_args[g_pos++];
+    if (eq(a, "(")) {
+        n = parse_or();
+        if (g_pos >= g_nargs || !eq(g_args[g_pos], ")")) die("missing ')'", 0);
+        g_pos++;
+        return n;
+    }
+    if (eq(a, "!")) {
+        n = new_node(N_NOT);
+        n->a = parse_primary();
+        return n;
+    }
+    if (eq(a, "-name") || eq(a, "-iname") || eq(a, "-path")) {
+        n = new_node(eq(a, "-name") ? P_NAME : eq(a, "-iname") ? P_INAME : P_PATH);
+        n->str = need_arg(a);
+        return n;
+    }
+    if (eq(a, "-nouser")) { db_init(); return new_node(P_NOUSER); }
+    if (eq(a, "-nogroup")) { db_init(); return new_node(P_NOGROUP); }
+    if (eq(a, "-xdev")) { g_xdev = 1; return new_node(P_TRUE); }
+    if (eq(a, "-mount")) { g_mount = 1; return new_node(P_TRUE); }
+    if (eq(a, "-depth")) { g_depth = 1; return new_node(P_TRUE); }
+    if (eq(a, "-prune")) return new_node(P_PRUNE);
+    if (eq(a, "-perm")) {
+        const char *m = need_arg(a);
+        n = new_node(P_PERM);
+        n->cmp = '=';
+        if (*m == '-') { n->cmp = '-'; m++; }
+        n->num = parse_perm(m);
+        return n;
+    }
+    if (eq(a, "-type")) {
+        const char *t = need_arg(a);
+        if (!t[0] || t[1] || tx_chr("bcdlpfs", 7, t[0]) < 0) die("invalid -type", t);
+        n = new_node(P_TYPE);
+        n->num = t[0];
+        return n;
+    }
+    if (eq(a, "-links") || eq(a, "-size") || eq(a, "-ctime") || eq(a, "-mtime")) {
+        n = new_node(eq(a, "-links") ? P_LINKS : eq(a, "-size") ? P_SIZE : eq(a, "-ctime") ? P_CTIME : P_MTIME);
+        parse_n(n, need_arg(a), a, n->kind == P_SIZE);
+        return n;
+    }
+    if (eq(a, "-atime")) die("-atime is not supported (the file-system layer gives no access times)", 0);
+    if (eq(a, "-user") || eq(a, "-group")) {
+        const char *u = need_arg(a);
+        db_init();
+        n = new_node(eq(a, "-user") ? P_USER : P_GROUP);
+        n->num = n->kind == P_USER ? lookup_id(g_users, g_nusers, u) : lookup_id(g_groups, g_ngroups, u);
+        if (n->num < 0) die(n->kind == P_USER ? "no such user" : "no such group", u);
+        return n;
+    }
+    if (eq(a, "-newer")) {
+        const char *f = need_arg(a);
+        int rc = sy_stat(f, &st);
+        if (rc != 0) rc = sy_lstat(f, &st);
+        if (rc != 0) die("cannot examine the -newer file", f);
+        n = new_node(P_NEWER);
+        n->ns = st.mtime_ns ? st.mtime_ns : (int64_t)st.mtime * 1000000000LL;
+        return n;
+    }
+    if (eq(a, "-exec")) return parse_exec(P_EXEC, a);
+    if (eq(a, "-ok")) return parse_exec(P_OK, a);
+    if (eq(a, "-print")) { g_action = 1; return new_node(P_PRINT); }
+    if (eq(a, "-print0")) { g_action = 1; return new_node(P_PRINT0); }
+    die("unknown primary or operator", a);
+    return 0;
+}
+
+static int at_and_end(void) {
+    return g_pos >= g_nargs || eq(g_args[g_pos], ")") || eq(g_args[g_pos], "-o");
+}
+
+static node *parse_and(void) {
+    node *l = parse_primary();
+    while (!at_and_end()) {
+        node *n = new_node(N_AND);
+        if (eq(g_args[g_pos], "-a")) {
+            g_pos++;
+            if (at_and_end()) die("expression expected after", "-a");
+        }
+        n->a = l;
+        n->b = parse_primary();
+        l = n;
+    }
+    return l;
+}
+
+static node *parse_or(void) {
+    node *l = parse_and();
+    while (g_pos < g_nargs && eq(g_args[g_pos], "-o")) {
+        node *n = new_node(N_OR);
+        g_pos++;
+        if (g_pos >= g_nargs || eq(g_args[g_pos], ")")) die("expression expected after", "-o");
+        n->a = l;
+        n->b = parse_and();
+        l = n;
+    }
+    return l;
+}
+
+/* ---------------------------------------------------------------- running utilities */
+
+/* Run ARGV in the starting directory with the standard streams of find; its exit status, or -1
+ * when it could not be run (reported). */
+static int run_utility(char **argv) {
+    sy_spawn_t o;
+    sy_child_t c;
+    sy_exit_t st;
+    int rc;
+    long k;
+    out_flush();
+    sy_spawn_init(&o);
+    o.argv = argv;
+    for (k = 0; argv[0][k]; k++) if (argv[0][k] == '/') { o.flags |= SY_SPAWN_NO_PATH; break; }
+    rc = sy_proc_spawn(&o, &c);
+    if (rc < 0) { warn("cannot run", argv[0], rc); return -1; }
+    rc = sy_proc_wait(&c, &st);
+    sy_proc_close(&c);
+    if (rc < 0) { warn("cannot wait for", argv[0], rc); return -1; }
+    if (st.exited) return st.code;
+    return 128 + st.sig;
+}
+
+/* "{}" inside an argument is replaced by PATH (the whole-"{}" case included). */
+static char *subst_braces(const char *a, const char *path) {
+    mg_buf b;
+    long i, n = zlen(a), pl = zlen(path);
+    mg_init(&b);
+    for (i = 0; i < n; i++) {
+        if (a[i] == '{' && i + 1 < n && a[i + 1] == '}') { sb_add(&b, path, pl); i++; continue; }
+        sb_addc(&b, a[i]);
+    }
+    return sb_z(&b);
+}
+
+static int exec_one(node *n, const char *path, int ask) {
+    char **argv = (char **)xalloc((n->argc + 1) * (long)sizeof(char *));
+    int k, rc, ok = 1;
+    for (k = 0; k < n->argc; k++) argv[k] = subst_braces(n->argv[k], path);
+    argv[n->argc] = 0;
+    if (ask) {
+        mg_buf pr;
+        unsigned char c;
+        long r;
+        int first = -1;
+        mg_init(&pr);
+        sb_addc(&pr, '<');
+        for (k = 0; k < n->argc; k++) { sb_addc(&pr, ' '); sb_add(&pr, argv[k], zlen(argv[k])); }
+        sb_add(&pr, " >? ", 4);
+        out_flush();
+        sy_write_all(2, pr.data, pr.len);
+        mg_free(&pr);
+        /* one whole line from standard input; affirmative is a leading y or Y */
+        while ((r = sy_read(0, &c, 1)) == 1) {
+            if (first < 0) first = c;
+            if (c == '\n') break;
+        }
+        ok = first == 'y' || first == 'Y';
+    }
+    if (ok) {
+        rc = run_utility(argv);
+        ok = rc == 0;
+    }
+    for (k = 0; k < n->argc; k++) mm_free(argv[k]);
+    mm_free(argv);
+    return ok;
+}
+
+static void exec_set(node *n) {
+    char **argv;
+    long k;
+    int rc;
+    if (n->nset == 0) return;
+    argv = (char **)xalloc((n->argc + n->nset + 1) * (long)sizeof(char *));
+    for (k = 0; k < n->argc; k++) argv[k] = n->argv[k];
+    for (k = 0; k < n->nset; k++) argv[n->argc + k] = n->set[k];
+    argv[n->argc + n->nset] = 0;
+    rc = run_utility(argv);
+    if (rc != 0) g_rc = 1;
+    for (k = 0; k < n->nset; k++) mm_free(n->set[k]);
+    n->nset = 0;
+    n->setbytes = 0;
+    mm_free(argv);
+}
+
+static void exec_add(node *n, const char *path) {
+    long pl = zlen(path) + 1 + (long)sizeof(char *);
+    if (n->nset > 0 && n->fixedbytes + n->setbytes + pl > ARGS_BYTES) exec_set(n);
+    if (n->nset == n->setcap) {
+        n->setcap = n->setcap ? n->setcap * 2 : 64;
+        n->set = (char **)xgrow(n->set, n->setcap * (long)sizeof(char *));
+    }
+    n->set[n->nset++] = xstrndup(path, zlen(path));
+    n->setbytes += pl;
+}
+
+/* ---------------------------------------------------------------- evaluation */
+
+typedef struct {
+    const char *path;            /* pathname as find writes it */
+    long pathn;
+    sy_stat_t st;
+    long links;
+    int prune;
+} entry;
+
+/* The basename: trailing slashes are ignored; "/" stays "/". */
+static void base_of(const char *p, long n, const char **b, long *bn) {
+    long e = n, s;
+    while (e > 1 && p[e - 1] == '/') e--;
+    if (e == 1 && p[0] == '/') { *b = p; *bn = 1; return; }
+    s = e;
+    while (s > 0 && p[s - 1] != '/') s--;
+    *b = p + s;
+    *bn = e - s;
+}
+
+static int cmp_n(const node *n, long v) {
+    if (n->cmp == '+') return v > n->num;
+    if (n->cmp == '-') return v < n->num;
+    return v == n->num;
+}
+
+static int kind_letter(const sy_stat_t *st) {
+    switch (st->kind) {
+    case 'f': return 'f';
+    case 'd': return 'd';
+    case 'l': return 'l';
+    case 'p': return 'p';
+    case 's': return 's';
+    case 'c': return 'c';
+    case 'b': return 'b';
+    }
+    return '?';
+}
+
+static int eval(node *n, entry *e) {
+    switch (n->kind) {
+    case N_AND: return eval(n->a, e) && eval(n->b, e);
+    case N_OR: return eval(n->a, e) || eval(n->b, e);
+    case N_NOT: return !eval(n->a, e);
+    case P_NAME:
+    case P_INAME: {
+        const char *b;
+        long bn;
+        base_of(e->path, e->pathn, &b, &bn);
+        return match_at(n->str, zlen(n->str), 0, b, bn, 0, n->kind == P_INAME);
+    }
+    case P_PATH: return match_at(n->str, zlen(n->str), 0, e->path, e->pathn, 0, 0);
+    case P_NOUSER: return !id_known(g_users, g_nusers, e->st.uid);
+    case P_NOGROUP: return !id_known(g_groups, g_ngroups, e->st.gid);
+    case P_TRUE: return 1;
+    case P_PRUNE: e->prune = 1; return 1;
+    case P_PERM: {
+        long m = e->st.mode & 07777;
+        return n->cmp == '-' ? (m & n->num) == n->num : m == n->num;
+    }
+    case P_TYPE: return kind_letter(&e->st) == n->num;
+    case P_LINKS: return cmp_n(n, e->links);
+    case P_USER: return e->st.uid == n->num;
+    case P_GROUP: return e->st.gid == n->num;
+    case P_SIZE: return cmp_n(n, n->bytes ? e->st.size : (e->st.size + 511) / 512);
+    case P_CTIME: return cmp_n(n, (g_now - e->st.ctime) >= 0 ? (g_now - e->st.ctime) / 86400 : -((e->st.ctime - g_now + 86399) / 86400));
+    case P_MTIME: return cmp_n(n, (g_now - e->st.mtime) >= 0 ? (g_now - e->st.mtime) / 86400 : -((e->st.mtime - g_now + 86399) / 86400));
+    case P_NEWER: {
+        int64_t t = e->st.mtime_ns ? e->st.mtime_ns : (int64_t)e->st.mtime * 1000000000LL;
+        return t > n->ns;
+    }
+    case P_EXEC: return exec_one(n, e->path, 0);
+    case P_OK: return exec_one(n, e->path, 1);
+    case P_EXECPLUS: exec_add(n, e->path); return 1;
+    case P_PRINT: out_put(e->path, e->pathn); out_put("\n", 1); return 1;
+    case P_PRINT0: out_put(e->path, e->pathn); out_put("", 1); return 1;
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------- traversal */
+
+static node *g_expr;
+
+typedef struct {
+    int fd;                      /* open directory, or -1 (reopened on demand) */
+    char *name;                  /* name in the parent (the path operand for level 0) */
+    int follow;                  /* entered following a symbolic link */
+    unsigned long dev;
+    long ino;
+    sy_stat_t st;                /* for -depth */
+    long links;
+    char *names;                 /* children, NUL-separated, sorted */
+    long *offs;
+    long n, idx;
+    long pathlen;                /* length of the path of this directory */
+} level;
+
+static level *g_lv;
+static long g_nlv, g_lvcap;
+static int g_open;               /* directory descriptors open */
+static unsigned long g_rootdev;
+static mg_buf g_path;
+
+static int open_dir_at(int pfd, const char *name, int follow) {
+    if (follow) return sy_openat(pfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    return sy_openat_dir_nofollow(pfd, name);
+}
+
+/* The directory opened is the one examined. */
+static int same_dir(int fd, const level *l) {
+    sy_stat_t st;
+    return sy_fstat(fd, &st) == 0 && st.kind == 'd' && st.dev == l->dev && st.ino == l->ino;
+}
+
+static void evict(long keep_from) {
+    long i;
+    for (i = 0; i < g_nlv && g_open > FD_KEEP; i++) {
+        if (i >= keep_from) break;
+        if (g_lv[i].fd >= 0) { sy_close(g_lv[i].fd); g_lv[i].fd = -1; g_open--; }
+    }
+}
+
+/* The descriptor of level K, reopened from the nearest open ancestor when it was closed. */
+static int level_fd(long k) {
+    long a, j;
+    if (g_lv[k].fd >= 0) return g_lv[k].fd;
+    for (a = k; a >= 0 && g_lv[a].fd < 0; a--) {}
+    if (a < 0) {
+        int fd = g_lv[0].follow ? sy_open(g_lv[0].name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) : sy_open_dir_nofollow(g_lv[0].name);
+        if (fd < 0 || !same_dir(fd, &g_lv[0])) { if (fd >= 0) sy_close(fd); return -1; }
+        g_lv[0].fd = fd;
+        g_open++;
+        a = 0;
+    }
+    for (j = a + 1; j <= k; j++) {
+        int fd = open_dir_at(g_lv[j - 1].fd, g_lv[j].name, g_lv[j].follow);
+        if (fd < 0 || !same_dir(fd, &g_lv[j])) { if (fd >= 0) sy_close(fd); return -1; }
+        g_lv[j].fd = fd;
+        g_open++;
+    }
+    evict(k - FD_KEEP + 1 > 0 ? k - FD_KEEP + 1 : 0);
+    return g_lv[k].fd;
+}
+
+static void act(entry *e) {
+    e->prune = 0;
+    (void)eval(g_expr, e);
+}
+
+/* Read the names of directory FD into L (sorted). 0, or -errno. */
+static int read_names(int fd, level *l) {
+    long cap = 65536, i, j, off = 0;
+    int n;
+    for (;;) {
+        l->names = (char *)xgrow(l->names, cap);
+        n = sy_dir_names(fd, l->names, (int)cap);
+        if (n != -ENOSPC) break;
+        if (cap > (1L << 30)) return -ENOSPC;
+        cap *= 2;
+    }
+    if (n < 0) return n;
+    l->n = n;
+    l->idx = 0;
+    l->offs = (long *)xgrow(l->offs, (n + 1) * (long)sizeof(long));
+    for (i = 0; i < n; i++) { l->offs[i] = off; off += zlen(l->names + off) + 1; }
+    for (i = 1; i < n; i++) {
+        long v = l->offs[i];
+        const char *s = l->names + v;
+        for (j = i; j > 0; j--) {
+            const char *t = l->names + l->offs[j - 1];
+            if (tx_cmp(t, zlen(t), s, zlen(s)) <= 0) break;
+            l->offs[j] = l->offs[j - 1];
+        }
+        l->offs[j] = v;
+    }
+    return 0;
+}
+
+static void push_level(int fd, const char *name, int follow, const entry *e) {
+    level *l;
+    if (g_nlv == g_lvcap) {
+        g_lvcap = g_lvcap ? g_lvcap * 2 : 64;
+        g_lv = (level *)xgrow(g_lv, g_lvcap * (long)sizeof(level));
+    }
+    l = &g_lv[g_nlv];
+    mm_fill(l, sizeof *l, 0, sizeof *l);
+    l->fd = fd;
+    l->name = xstrndup(name, zlen(name));
+    l->follow = follow;
+    l->dev = e->st.dev;
+    l->ino = e->st.ino;
+    l->st = e->st;
+    l->links = e->links;
+    l->pathlen = e->pathn;
+    g_nlv++;
+    g_open++;
+    if (read_names(fd, l) != 0) {
+        warn("cannot read the directory", e->path, 0);
+        l->n = 0;
+    }
+    evict(g_nlv - FD_KEEP > 0 ? g_nlv - FD_KEEP : 0);
+}
+
+static void pop_level(void) {
+    level *l = &g_lv[g_nlv - 1];
+    if (g_depth) {
+        entry e;
+        g_path.len = l->pathlen;
+        e.path = sb_z(&g_path);
+        e.pathn = l->pathlen;
+        e.st = l->st;
+        e.links = l->links;
+        act(&e);
+    }
+    if (l->fd >= 0) { sy_close(l->fd); g_open--; }
+    mm_free(l->name);
+    mm_free(l->names);
+    mm_free(l->offs);
+    g_nlv--;
+}
+
+/* Links of an examined file.  The file-system layer reports no link count from a name, so when
+ * -links is used a regular file, directory or FIFO is opened (read-only, non-blocking, not
+ * following a final link) and counted through its descriptor.  Symbolic links, devices and
+ * sockets are not opened (opening a device can act on it); they count as 1. */
+static int g_need_links;
+
+static long links_at(int dfd, const char *name, const char *path, int follow, const sy_stat_t *st0) {
+    sy_stat_t st;
+    long links = 1;
+    int fd, fl;
+    if (!g_need_links || (st0->kind != 'f' && st0->kind != 'd' && st0->kind != 'p')) return 1;
+    fl = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (follow ? 0 : O_NOFOLLOW);
+    fd = dfd >= 0 ? sy_openat(dfd, name, fl, 0) : sy_open(path, fl, 0);
+    if (fd < 0) { warn("cannot count the links of", path, fd); return 1; }
+    if (sy_fstat_links(fd, &st, &links) != 0 || st.dev != st0->dev || st.ino != st0->ino) links = 1;
+    sy_close(fd);
+    return links;
+}
+
+/* Decide about descending into the directory E (already acted on unless -depth). */
+static int may_descend(const entry *e, int is_root) {
+    long i;
+    if (e->st.kind != 'd' || e->prune) return 0;
+    if (!is_root && (g_xdev || g_mount) && e->st.dev != g_rootdev) return 0;
+    for (i = 0; i < g_nlv; i++) {
+        if (g_lv[i].dev == e->st.dev && g_lv[i].ino == e->st.ino) {
+            warn("directory loop; not entered", e->path, 0);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void walk(const char *op) {
+    entry e;
+    int rc, follow_root = g_follow != 0, root_follow_used = 0;
+    long opn = zlen(op);
+    g_path.len = 0;
+    sb_add(&g_path, op, opn);
+    e.path = sb_z(&g_path);
+    e.pathn = opn;
+    rc = follow_root ? sy_stat(op, &e.st) : sy_lstat(op, &e.st);
+    if (rc == 0 && follow_root) {
+        sy_stat_t ls;
+        root_follow_used = sy_lstat(op, &ls) == 0 && ls.kind == 'l';
+    }
+    if (rc != 0 && follow_root) rc = sy_lstat(op, &e.st);
+    if (rc != 0) { warn("cannot examine", op, rc); return; }
+    e.links = links_at(-1, 0, op, follow_root, &e.st);
+    g_rootdev = e.st.dev;
+    e.prune = 0;
+    if (!g_depth) act(&e);
+    if (may_descend(&e, 1)) {
+        int fd = root_follow_used ? sy_open(op, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0) : sy_open_dir_nofollow(op);
+        level probe;
+        probe.dev = e.st.dev;
+        probe.ino = e.st.ino;
+        if (fd < 0 || !same_dir(fd, &probe)) {
+            if (fd >= 0) sy_close(fd);
+            warn("cannot open the directory", op, fd < 0 ? fd : 0);
+            if (g_depth) act(&e);
+            return;
+        }
+        push_level(fd, op, root_follow_used, &e);
+    } else {
+        if (g_depth) act(&e);
+        return;
+    }
+    while (g_nlv > 0) {
+        level *l = &g_lv[g_nlv - 1];
+        const char *name;
+        int dfd;
+        entry c;
+        long nl;
+        if (l->idx >= l->n) { pop_level(); continue; }
+        name = l->names + l->offs[l->idx++];
+        nl = zlen(name);
+        g_path.len = l->pathlen;
+        if (l->pathlen == 0 || g_path.data[l->pathlen - 1] != '/') sb_addc(&g_path, '/');
+        sb_add(&g_path, name, nl);
+        c.path = sb_z(&g_path);
+        c.pathn = g_path.len;
+        dfd = level_fd(g_nlv - 1);
+        if (dfd < 0) {
+            warn("directory changed or vanished during the search; rest skipped", c.path, 0);
+            l->idx = l->n;
+            continue;
+        }
+        if (g_follow == 'L') {
+            rc = sy_stat(c.path, &c.st);
+            if (rc != 0) rc = sy_lstatat(dfd, name, &c.st);
+        } else {
+            rc = sy_lstatat(dfd, name, &c.st);
+        }
+        if (rc != 0) { warn("cannot examine", c.path, rc); continue; }
+        c.links = links_at(dfd, name, c.path, g_follow == 'L', &c.st);
+        c.prune = 0;
+        if (g_mount && c.st.dev != g_rootdev) continue;
+        if (!g_depth) act(&c);
+        if (may_descend(&c, 0)) {
+            int follow = g_follow == 'L';
+            int fd = open_dir_at(dfd, name, follow);
+            level probe;
+            probe.dev = c.st.dev;
+            probe.ino = c.st.ino;
+            if (fd < 0 || !same_dir(fd, &probe)) {
+                if (fd >= 0) sy_close(fd);
+                warn(fd < 0 ? "cannot open the directory" : "directory changed during the search; not entered", c.path, fd < 0 ? fd : 0);
+                if (g_depth) act(&c);
+                continue;
+            }
+            push_level(fd, name, follow, &c);
+            g_lv[g_nlv - 1].pathlen = c.pathn;
+        } else if (g_depth) {
+            act(&c);
+        }
+    }
+}
+
+static int uses_links(node *n) {
+    if (!n) return 0;
+    return n->kind == P_LINKS || uses_links(n->a) || uses_links(n->b);
+}
+
+int main(int argc, char **argv) {
+    int i = 1, npaths;
+    char **paths;
+    /* options */
+    while (i < argc && argv[i][0] == '-' && argv[i][1] && !argv[i][2] && (argv[i][1] == 'H' || argv[i][1] == 'L' || argv[i][1] == '-')) {
+        if (argv[i][1] == '-') { i++; break; }
+        g_follow = argv[i][1];
+        i++;
+    }
+    paths = argv + i;
+    npaths = 0;
+    while (i < argc && argv[i][0] != '-' && !eq(argv[i], "!") && !eq(argv[i], "(")) { i++; npaths++; }
+    g_args = argv + i;
+    g_nargs = argc - i;
+    g_pos = 0;
+    g_now = sy_wall_s();
+    if (g_nargs > 0) {
+        g_expr = parse_or();
+        if (g_pos < g_nargs) die("unexpected argument", g_args[g_pos]);
+        if (!g_action) {
+            node *n = new_node(N_AND);
+            n->a = g_expr;
+            n->b = new_node(P_PRINT);
+            g_expr = n;
+        }
+    } else {
+        g_expr = new_node(P_PRINT);
+    }
+    g_need_links = uses_links(g_expr);
+    mg_init(&g_path);
+    if (npaths == 0) {
+        static char dot[] = ".";
+        walk(dot);
+    }
+    for (i = 0; i < npaths; i++) walk(paths[i]);
+    for (i = 0; i < g_nplus; i++) exec_set(g_plus[i]);
+    out_flush();
+    return g_rc;
+}
