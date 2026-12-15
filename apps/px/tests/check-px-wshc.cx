@@ -1,0 +1,337 @@
+/* Offline loopback E2E for the px WebSocket half-close bound (proxy.ws header, RFC 6455 sec.5.5.1):
+ *  - a socks5+ws listener with ?ws_half_close=300ms tunnels to a backend that never closes;
+ *  - the client sends a Close (code 1001) and keeps its TCP connection open;
+ *  - about 300 ms later px answers with a Close carrying 1001, closes the TCP connection, and logs
+ *    ws_half_close_timeout.
+ * The same bound on the client side, px -> px through a chain hop (case_chain).
+ * Also checks that the option is parsed and refused when bad.  On Windows the E2E cases are n/a:
+ * the refusal of sy_fork_session is asserted instead.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use sys.sysinfo
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.ws
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+enum { HC_MS = 300 };
+
+static px_srv_t *g_child_srv;
+
+static void child_stop_sig(int sig) {
+    (void)sig;
+    if (g_child_srv) px_srv_stop(g_child_srv);
+}
+
+/* log lines go to stdout, the same pipe that carries the bound port */
+static void log_to_stdout(const char *data, long len, void *ctx) {
+    (void)ctx;
+    sy_write_all(1, data, len);
+}
+
+typedef struct {
+    const char *toml;
+    long toml_len;
+} child_args_t;
+
+static int px_srv_child(void *arg) {
+    child_args_t *a = (child_args_t *)arg;
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    char line[64];
+    int ln, rc;
+    if (!cfg || !lg) return 1;
+    px_cfg_init(cfg);
+    if (px_cfg_load_toml(a->toml, a->toml_len, cfg) != 0) return 2;
+    log_init_sink(lg, LOG_INFO, LOG_FMT_TEXT, log_to_stdout, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv) return 3;
+    g_child_srv = srv;
+    sy_sig_ignore(SIGPIPE);
+    sy_sig_handle(SIGTERM, child_stop_sig);
+    if (px_srv_start(srv) != 0) return 4;
+    ln = tx_fmt(line, (unsigned long)sizeof line, "PORT %d\n", px_srv_bound_port(srv, 0));
+    if (ln > 0) sy_write_all(1, line, ln);
+    rc = px_srv_run(srv);
+    px_srv_free(srv);
+    return rc == 0 ? 0 : 5;
+}
+
+/* Reads FD until a line containing NEEDLE arrives (1) or TIMEOUT_MS passes (0).  A line that
+ * starts with "PORT " stores its number in *PORT when PORT is non-NULL. */
+static int wait_line(int fd, const char *needle, int *port, long timeout_ms) {
+    char buf[1024];
+    long pos = 0;
+    long end = sy_now_ms() + timeout_ms;
+    while (sy_now_ms() < end) {
+        sy_pollfd_t p;
+        p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 50) <= 0) continue;
+        if (sy_read(fd, buf + pos, 1) <= 0) return 0;
+        if (buf[pos] != '\n' && pos < (long)sizeof buf - 2) { pos++; continue; }
+        buf[pos] = 0;
+        if (port && mm_same(buf, "PORT ", 5)) {
+            const char *q = buf + 5;
+            int v = 0;
+            while (*q >= '0' && *q <= '9') v = v * 10 + (*q++ - '0');
+            *port = v;
+        }
+        if (tx_contains(buf, pos, needle, tx_len(needle, 256))) return 1;
+        pos = 0;
+    }
+    return 0;
+}
+
+static int send_frame(int fd, px_ws_t *ws, int op, const unsigned char *p, long n) {
+    unsigned char f[64];
+    long fn = px_ws_encode_frame(ws, op, p, n, f, (long)sizeof f);
+    if (fn <= 0) return -1;
+    return sy_tcp_send_until(fd, f, fn, sy_deadline_in(2000)) == fn ? 0 : -1;
+}
+
+/* One server frame (unmasked, payload < 126): opcode, payload into P[0..*N).  0, or <0. */
+static int recv_frame(int fd, int *op, unsigned char *p, long *n, long timeout_ms) {
+    unsigned char h[2];
+    sy_deadline_t dl = sy_deadline_in(timeout_ms);
+    long got = 0, len;
+    while (got < 2) {
+        long r = sy_tcp_recv_until(fd, h + got, 2 - got, dl);
+        if (r <= 0) return -1;
+        got += r;
+    }
+    len = h[1] & 0x7F;
+    if ((h[1] & 0x80) || len > 125) return -2;
+    got = 0;
+    while (got < len) {
+        long r = sy_tcp_recv_until(fd, p + got, len - got, dl);
+        if (r <= 0) return -1;
+        got += r;
+    }
+    *op = h[0] & 0x0F;
+    *n = len;
+    return 0;
+}
+
+/* Data from server frames until N bytes are in P. */
+static int recv_data(int fd, unsigned char *p, long n) {
+    long have = 0;
+    while (have < n) {
+        unsigned char b[128];
+        long bn = 0;
+        int op = 0;
+        if (recv_frame(fd, &op, b, &bn, 3000) != 0 || op != PX_WS_OP_BINARY || have + bn > n) return -1;
+        mm_copy(p + have, n - have, b, bn);
+        have += bn;
+    }
+    return 0;
+}
+
+static void case_option(void) {
+    px_url_t u;
+    tk_ok(px_url_parse("socks5+ws://127.0.0.1:0/t", 0, &u) == 0 && u.ws_half_close_ms == 30000,
+          "ws-half-close-default-30s");
+    tk_ok(px_url_parse("socks5+ws://127.0.0.1:0/t?ws_half_close=300ms", 0, &u) == 0 && u.ws_half_close_ms == 300,
+          "ws-half-close-option-ms");
+    tk_ok(px_url_parse("socks5+ws://127.0.0.1:0/t?ws_half_close=2s", 0, &u) == 0 && u.ws_half_close_ms == 2000,
+          "ws-half-close-option-s");
+    tk_ok(px_url_parse("socks5+ws://127.0.0.1:0/t?ws_half_close=0", 0, &u) == -EINVAL, "ws-half-close-zero-refused");
+    tk_ok(px_url_parse("socks5+ws://127.0.0.1:0/t?ws_half_close", 0, &u) == -EINVAL, "ws-half-close-empty-refused");
+}
+
+static int start_px(const char *toml, long n, int fds[2], int *port) {
+    child_args_t a;
+    int pid;
+    a.toml = toml;
+    a.toml_len = n;
+    pid = sy_fork_session(px_srv_child, &a, fds);
+    if (pid > 0 && !wait_line(fds[0], "PORT ", port, 3000)) *port = 0;
+    return pid;
+}
+
+static void stop_px(int pid, int fd) {
+    if (fd >= 0) sy_close(fd);
+    if (pid > 0) { sy_kill(pid); sy_wait(pid, 0); }   /* SIGTERM would drain open conns */
+}
+
+/* Server side: a WS listener answers a client's Close after the bound. */
+static void case_server(void) {
+    char toml[512], req[512], resp[512], key[32];
+    int srv_f[2] = {-1, -1};
+    int srv_pid, px_port = 0, bfd, bport, fd = -1, n;
+    long rn, rlen = 0, t0, dt = -1;
+    unsigned char rep[16], cp[128];
+    px_ws_t ws;
+
+    /* backend: a listener that is never accepted from; the kernel completes the connection and
+     * nothing ever closes it, so px never ends its own direction */
+    bfd = sy_tcp_listen(0, 4);
+    bport = bfd >= 0 ? sy_tcp_port(bfd) : -1;
+    tk_ok(bfd >= 0 && bport > 0, "start-backend");
+
+    n = tx_fmt(toml, (unsigned long)sizeof toml,
+               "[px]\nservices = [\"s0\"]\n\n[service.s0]\nurl = \"socks5+ws://127.0.0.1:0/tunnel?ws_half_close=%dms\"\n",
+               HC_MS);
+    srv_pid = start_px(toml, n, srv_f, &px_port);
+    tk_ok(srv_pid > 0 && px_port > 0, "start-px");
+
+    /* WS upgrade, then socks5 CONNECT to the backend over WS frames */
+    fd = px_port > 0 ? sy_tcp_connect(px_port) : -1;
+    if (fd >= 0) px_set_nonblock(fd);   /* the *_until deadlines need a non-blocking socket */
+    px_ws_init(&ws);
+    rn = px_ws_build_upgrade(req, (long)sizeof req, "127.0.0.1", px_port, "127.0.0.1", "/tunnel", 0, key);
+    {
+        int up = 0;
+        if (fd >= 0 && rn > 0 && sy_tcp_send_until(fd, req, rn, sy_deadline_in(2000)) == rn) {
+            long got = 0;
+            sy_deadline_t dl = sy_deadline_in(2000);
+            while (got < (long)sizeof resp - 1) {
+                long r = sy_tcp_recv_until(fd, resp + got, 1, dl);   /* byte-wise: frames follow the head */
+                if (r <= 0) break;
+                got += r;
+                if (got >= 4 && mm_same(resp + got - 4, "\r\n\r\n", 4)) {
+                    up = px_ws_parse_upgrade_resp((const unsigned char *)resp, got, key, &rlen) == 1;
+                    break;
+                }
+            }
+        }
+        tk_ok(up, "ws-upgrade");
+    }
+    {
+        unsigned char g[3] = {5, 1, 0};
+        unsigned char c[10] = {5, 1, 0, 1, 127, 0, 0, 1, 0, 0};
+        int ok;
+        c[8] = (unsigned char)(bport >> 8);
+        c[9] = (unsigned char)bport;
+        ok = send_frame(fd, &ws, PX_WS_OP_BINARY, g, 3) == 0 && recv_data(fd, rep, 2) == 0 &&
+             rep[0] == 5 && rep[1] == 0 &&
+             send_frame(fd, &ws, PX_WS_OP_BINARY, c, 10) == 0 && recv_data(fd, rep, 10) == 0 && rep[1] == 0;
+        tk_ok(ok, "socks5-connect-over-ws");
+    }
+
+    /* our Close (1001); TCP stays open; px must answer by itself after about HC_MS */
+    {
+        unsigned char cl[2] = {0x03, 0xE9};
+        int op = 0, eof = 0;
+        long cn = 0;
+        int sent = send_frame(fd, &ws, PX_WS_OP_CLOSE, cl, 2) == 0;
+        t0 = sy_now_ms();
+        if (sent && recv_frame(fd, &op, cp, &cn, 5000) == 0) {
+            dt = sy_now_ms() - t0;
+            /* then the TCP connection ends */
+            {
+                unsigned char b[8];
+                long r = sy_tcp_recv_until(fd, b, (long)sizeof b, sy_deadline_in(3000));
+                eof = r == 0 || r == -ECONNRESET;
+            }
+        }
+        tk_ok(sent && op == PX_WS_OP_CLOSE && cn == 2 && cp[0] == 0x03 && cp[1] == 0xE9,
+              "close-answered-with-echoed-code");
+        tk_ok(dt >= HC_MS - 50 && dt <= HC_MS + 2000, "close-answered-after-bound");
+        tk_ok(eof, "tcp-closed-after-answer");
+        if (dt >= 0) sy_eprintf("  answered after %ld ms (bound %d ms)\n", dt, HC_MS);
+    }
+    tk_ok(wait_line(srv_f[0], "ws_half_close_timeout", 0, 3000), "log-ws-half-close-timeout");
+
+    if (fd >= 0) sy_close(fd);
+    stop_px(srv_pid, srv_f[0]);
+    if (bfd >= 0) sy_close(bfd);
+}
+
+/* Client side, px -> px: app -> px client (chain hop socks5+ws, ?ws_half_close=300ms) -> px server
+ * -> backend.  The backend closes, so the px server ends its direction with a Close; the app keeps
+ * its connection open, so the px client's own direction never ends and its answer is due after the
+ * bound.  The px client then answers, closes, and logs ws_half_close_timeout. */
+static void case_chain(void) {
+    char toml[1024];
+    int sf[2] = {-1, -1}, cf[2] = {-1, -1};
+    int spid, cpid, sport = 0, cport = 0, bfd, bport, app = -1, afd = -1, n, ok;
+    long t0 = 0, dt = -1;
+
+    bfd = sy_tcp_listen(0, 4);
+    bport = bfd >= 0 ? sy_tcp_port(bfd) : -1;
+    n = tx_fmt(toml, (unsigned long)sizeof toml,
+               "[px]\nservices = [\"s0\"]\n\n[service.s0]\nurl = \"socks5+ws://127.0.0.1:0/tunnel\"\n");
+    spid = start_px(toml, n, sf, &sport);
+    n = tx_fmt(toml, (unsigned long)sizeof toml,
+               "[px]\nservices = [\"c0\"]\n\n"
+               "[hop.h0]\naddr = \"socks5+ws://127.0.0.1:%d/tunnel?ws_half_close=%dms\"\n"
+               "[chain.ch0]\nhops = [\"h0\"]\n\n"
+               "[service.c0]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ch0\"\n",
+               sport, HC_MS);
+    cpid = sport > 0 ? start_px(toml, n, cf, &cport) : -1;
+    tk_ok(bport > 0 && spid > 0 && sport > 0 && cpid > 0 && cport > 0, "chain-start-px-pair");
+
+    /* app: socks5 CONNECT to the backend through the px client */
+    app = cport > 0 ? sy_tcp_connect(cport) : -1;
+    if (app >= 0) px_set_nonblock(app);
+    {
+        unsigned char g[3] = {5, 1, 0}, rep[16];
+        unsigned char c[10] = {5, 1, 0, 1, 127, 0, 0, 1, 0, 0};
+        sy_deadline_t dl = sy_deadline_in(3000);
+        c[8] = (unsigned char)(bport >> 8);
+        c[9] = (unsigned char)bport;
+        ok = app >= 0 && sy_tcp_send_until(app, g, 3, dl) == 3 && sy_tcp_recv_until(app, rep, 2, dl) == 2 &&
+             rep[1] == 0 && sy_tcp_send_until(app, c, 10, dl) == 10 && sy_tcp_recv_until(app, rep, 10, dl) == 10 &&
+             rep[1] == 0;
+    }
+    if (ok) {
+        sy_pollfd_t p;
+        p.fd = bfd; p.events = SY_POLLIN; p.revents = 0;
+        if (sy_poll(&p, 1, 3000) > 0) afd = sy_tcp_accept(bfd, 0);
+    }
+    tk_ok(ok && afd >= 0, "chain-socks5-connect-through-ws-hop");
+
+    /* the backend closes; the app does not */
+    if (afd >= 0) {
+        sy_close(afd);
+        t0 = sy_now_ms();
+        if (wait_line(cf[0], "ws_half_close_timeout", 0, 5000)) dt = sy_now_ms() - t0;
+    }
+    tk_ok(dt >= HC_MS - 50 && dt <= HC_MS + 2000, "chain-close-answered-after-bound");
+    if (dt >= 0) sy_eprintf("  chain answered after %ld ms (bound %d ms)\n", dt, HC_MS);
+    {
+        /* the app sees the end of the backend direction (forwarded EOF) */
+        unsigned char b[8];
+        long r = app >= 0 ? sy_tcp_recv_until(app, b, (long)sizeof b, sy_deadline_in(3000)) : -1;
+        tk_ok(r == 0 || r == -ECONNRESET, "chain-app-sees-eof");
+    }
+    if (app >= 0) sy_close(app);
+    stop_px(cpid, cf[0]);
+    stop_px(spid, sf[0]);
+    if (bfd >= 0) sy_close(bfd);
+}
+
+int main(void) {
+    tk_begin("px-wshc.");
+    sy_sig_ignore(SIGPIPE);
+    case_option();
+    if (tx_eqz(sy_os_name(), "windows")) {
+        /* n/a on Windows: the E2E cases need two px processes from sy_fork_session, which Windows
+         * refuses; assert that refusal instead of skipping */
+        int fds[2] = {-1, -1};
+        child_args_t a;
+        a.toml = "";
+        a.toml_len = 0;
+        tk_ok(sy_fork_session(px_srv_child, &a, fds) == -ENOSYS, "windows-fork-refused");
+        return tk_end("PX_WSHC", 0);
+    }
+    case_server();
+    case_chain();
+    return tk_end("PX_WSHC", 0);
+}

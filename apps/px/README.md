@@ -65,6 +65,7 @@
 - `secure=true|false` (TOML: `secure`): defaults to `true`; `false` skips CA/hostname checks with mandatory `WARN tls_insecure_skip_verify`.
 - `path=<ws-path>` (TOML: `ws_path`) / URL path: WebSocket Upgrade request path (default `/ws`).
 - `host=<http-host>` (TOML: `ws_host`): WebSocket Upgrade HTTP `Host:` header override.
+- `ws_half_close=<duration>` (default `30s`): a WebSocket tunnel treats a peer's Close as the end of one direction and answers it when its own direction ends; if that has not happened after this long, px answers the Close (echoing its code), closes the connection and logs `ws_half_close_timeout`.
 - `bind=true|false` (TOML: `bind`): opt-in SOCKS5 `CMD=BIND` support on `-L socks5://` listeners (default `false`).
 - `port=<1..65535>` (TOML: `sni_port`): target port override for `-L sni://` passthrough listeners (default `443`).
 - `mode=<octal>` (e.g. `0660`): permission bits for `-L *+unix://` socket files (default `0600`, owner-only). Startup refuses existing regular files, symlinks, and directories (`rc=2`) without unlinking them; shutdown unlinks only the `(dev, ino)` socket created by this process.
