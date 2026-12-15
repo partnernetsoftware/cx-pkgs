@@ -186,10 +186,22 @@ API:
   (bit `b & 7` of byte `b >> 3`).
 - `void rx_prefilter_disable(void *prog)` turns the prefilter (literal and first-byte set) of
   one compiled program off (for differential tests; there is no global switch).
+- `int rx_prefilter_set(const void *prog, unsigned char *out, int *lens)` gives the literal set
+  of a program that has no literal, such as `while` and `switch` for `while|switch`. Every match
+  contains at least one of the literals.
+  - **Return value:** the number of literals, at most `RX_LITSET_MAX` = 8, or 0 for none.
+  - **Output:** literal k is written to `out + k * RX_LITSET_LEN`, its first `RX_LITSET_LEN` =
+    16 bytes at most, in lowercase under `RX_ICASE`, and its length to `lens[k]`.
+  - **Computation:** done on each call from the program (runs of characters that no jump enters
+    in the middle, and that together cut every path to a match; runs are dropped, shortest
+    first, while the rest still cut). It is not stored in the program, whose layout is
+    unchanged. The searches do not use it; callers such as cxgrep search for the literals
+    themselves.
 
-`cx pkgs/regex/check-regex-prefilter.cx -- [--cases N] [--seed S]` checks the extraction and the
-first-byte sets on hand-picked patterns and runs the on/off differential (default 3000
-patterns of seed 1).
+`cx pkgs/regex/check-regex-prefilter.cx -- [--cases N] [--seed S]` checks the extraction, the
+first-byte sets and the literal sets on hand-picked patterns, and runs the on/off differential
+(default 3000 patterns of seed 1). For the generated patterns that have a literal set, the first
+match and the leftmost-longest match from every start must hold one of its literals.
 
 ## Lazy DFA
 

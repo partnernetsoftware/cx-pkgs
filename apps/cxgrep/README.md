@@ -85,13 +85,14 @@ Where the standard leaves a choice:
 
 The input is read 1 MiB at a time, and each read's complete lines are searched as one block.
 
-- **Needles:** each pattern may have a needle, a byte string that every line it matches contains:
+- **Needles:** each pattern may have needles, byte strings of which every line it matches contains one:
   - for `-F`, the string itself;
-  - for an RE, the required literal of `pkgs/regex`'s prefilter;
+  - for an RE, the required literal of `pkgs/regex`'s prefilter, or else its literal set (`rx_prefilter_set`: `while` and `switch` for `while|switch`), one needle per literal;
   - for a back-reference pattern, the literal of its pre-test;
   - in each case, at most the first 64 bytes.
+- **Literal sets:** a pattern with a literal set also gets a lazy DFA. Its needles find the lines, the DFA tells whether a line they found matches, and the matcher decides when the DFA has run out of states.
 - **Block search:** when every pattern has a needle, the block is searched for the needles, not line by line. Lines with no needle are never matched: they are only counted (`-n`, `-v -c`) or copied (`-v`).
-- **Matching:** only a line that holds a needle is matched. When the needle is the whole pattern (a fixed string, or an RE that is one literal) and there is no `-x`, the line is selected without running the matcher.
+- **Matching:** only a line that holds a needle is matched, and only the patterns whose needles (or DFA) landed in it are tried. When the needle is the whole pattern (a fixed string, or an RE that is one literal) and there is no `-x`, the line is selected without running the matcher.
 - **How a needle is found:** the counts of the first 64 KiB of input pick the needle's rarest byte.
   - If that byte is rarer than 1 in 256, it is looked for 32 bytes at a time (64-bit words, with a zero-byte test that may flag extra bytes but never misses one); each flag is then checked.
   - Otherwise the needle is found with Horspool.
@@ -133,6 +134,15 @@ M3 (lazy DFA), the same way, in another session (load 6 to 9):
 - **The DFA loop:** about 8 ns per byte built by cx, because each step's load depends on the previous one.
 - **Classes:** most bytes are skipped from a state with nothing under way. For `[0-9]...`, they are bytes outside the digits, looked at one by one.
 - **Alternation:** `while|switch` stops at every `w` and `s` (3.6% of this text, 2.2 million times). The 8-byte word test of those bytes keeps it at 5.6x; GNU grep searches for the two words themselves.
+
+M4 (literal sets: one needle per branch, the DFA confirms the lines found), the same way (load 7 to 8):
+
+| Pattern | M3 | M4 | GNU grep | M4 / GNU |
+| --- | --- | --- | --- | --- |
+| `-E 'while\|switch'` | 305 | 155 | 56 | 2.7 |
+| `-i -E 'while\|switch'` | 278 | 167 | 66 | 2.5 |
+| `'return\|break\|continue'` | 490 | 482 | 180 | 2.6 |
+| `[0-9][0-9][0-9]` (no set, the DFA) | 303 | 303 | 113 | 2.6 |
 
 Where the rest of the time goes:
 - **No match:** the time is the read plus the 32-byte scan. GNU grep scans with vector instructions. The same scan loop takes 28 ms built by cx, 17 ms with gcc -O0 and 11 ms with gcc -O2.

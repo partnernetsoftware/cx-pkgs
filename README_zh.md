@@ -37,7 +37,7 @@
 | `ports/fd` | 基于 `pkgs/ignore` + `pkgs/regex` + `pkgs/fsxplus` 的文件查找工具（`-g -i -t -e -d`） | `cx ports/fd/tests/check-fd.cx --` |
 | `ports/jq-lite` | 基于 `pkgs/json` 的轻量 JSON 查询工具（`.`、`.a.b[0]`、`.[]`、`keys`、`length`、`-r -c`） | `cx ports/jq-lite/tests/check-jq-lite.cx --` |
 | `ports/curl` | 基于 `http.httpc` 的直连 HTTP/1.1 GET，可选择跟随重定向 | `cx ports/curl/tests/check-curl.cx --` |
-| `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`；供 awk 使用的 POSIX ERE 与最左最长匹配；供 sed 使用的 BRE 区间、子匹配与反向引用区间；判定记录是否匹配、哪一行匹配的惰性 DFA） | `cx pkgs/regex/check-regex.cx --`、`cx pkgs/regex/check-regex-ere.cx --`、`cx pkgs/regex/check-regex-spans.cx --`、`cx pkgs/regex/check-regex-dfa.cx --` |
+| `pkgs/regex` | 线性时间 Pike VM 正则引擎（`O(M*N)`、捕获组、`RX_ICASE`、`RX_MULTILINE`；供 awk 使用的 POSIX ERE 与最左最长匹配；供 sed 使用的 BRE 区间、子匹配与反向引用区间；分支字面量集合；判定记录是否匹配、哪一行匹配的惰性 DFA） | `cx pkgs/regex/check-regex.cx --`、`cx pkgs/regex/check-regex-ere.cx --`、`cx pkgs/regex/check-regex-spans.cx --`、`cx pkgs/regex/check-regex-dfa.cx --` |
 | `pkgs/ignore` | 可复用 `.gitignore` 规则加载与匹配库（根/嵌套、`!` 取反、`dir/`） | `cx pkgs/ignore/check-ignore.cx --` |
 | `pkgs/fsxplus` | 有界 `stat` 包装（`size`/`mtime`/`mode`/`kind`）与 `max_depth` 剪枝遍历 | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | 有界 JSON 解析与序列化库（深度/节点上限、偏移报错、大数、`\uXXXX`） | `cx pkgs/json/check-json.cx --` |
