@@ -273,8 +273,29 @@ Behaviour changes in `http.https` 0.2.0:
   close_notify; set allow_unnotified_close=1 for this upstream to accept it`: setting
   `HcStreamOptions.allow_unnotified_close = 1` for that upstream restores the old behaviour.
 
+Connection pool in `http.httpc` 0.10.0 (keep-alive, opt-in):
+
+- `hc_pool_new` / `hc_pool_free` / `hc_pool_stream` / `hc_pool_stream_trusted` / `hc_pool_do` /
+  `hc_pool_stats`. The existing entries are unchanged: they still send `Connection: close` and
+  never reuse a connection.
+- Single-threaded: one pool belongs to one thread of the process that created it. Use from a
+  forked child is `HC_EINVAL`; freeing it there closes the descriptors without writing.
+- A connection is reused only for the same scheme, host, port, `resolved_ip` and trust
+  configuration (pins, CA file content or snapshot roots). It goes back to the pool only when the
+  response ended exactly at its framing (`Content-Length`, chunked, or no body by rule) with
+  nothing unread, over HTTP/1.1, without `Connection: close` on either side. Close-delimited
+  bodies, errors, timeouts, `max_body` overflow and a callback that stops the stream all close it.
+- Limits (`HcPoolOpts`, 0 = default, above the maximum = `HC_EINVAL`): idle connections per
+  origin 4 (max 64), in all 16 (max 256), idle time 30 s (max 300 s), requests per connection
+  100 (max 10000). `Keep-Alive: timeout=N` lowers the idle time of that connection to N seconds;
+  `timeout=0` disables reuse.
+- An idle connection that has become readable (closed by the server) is dropped before use. If a
+  reused connection ends before any response byte, a GET, HEAD, OPTIONS, TRACE, PUT or DELETE
+  request is resent once on a new connection; other methods return `HC_ESTALE` and are not
+  resent (RFC 9110 sec.9.2.2).
+
 Checks (shard `net` of the apps gate): `pkgs/net/check-ws.cx`, `check-ws-rfc.cx`,
-`check-ws-role.cx`, `check-httpd.cx`, and `pkgs/http/check-https.cx`. The last one runs a local
+`check-ws-role.cx`, `check-httpd.cx`, `pkgs/http/check-httpc-pool.cx`, and `pkgs/http/check-https.cx`. The last one runs a local
 `openssl s_server` and proves that existing callers see the same status and body for each response
 form.
 

@@ -1,0 +1,622 @@
+#!/usr/bin/env -S cx -run
+#pragma cx use http.httpc
+#pragma cx use http.httperr
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use sysx.run
+#pragma cx use testx.check
+/* check-httpc-pool.cx -- http.httpc 0.10.0 connection pool (keep-alive).
+ *
+ * Plain HTTP: a forked local server logs every accepted connection ("A<n>") and every request
+ * ("R<n> METHOD PATH [close]") before it answers, so the log shows exactly which connection carried
+ * which request. The answer is chosen by the request path. HTTPS: openssl s_server answers on one
+ * TLS connection; reuse is read from the pool statistics. SKIP for HTTPS when openssl is absent. */
+
+typedef struct { const char *path, *reply; int action; } route_t;
+enum { KEEP, CLOSE_AFTER, DROP_IF_REUSED, PARTIAL, SLOW, CLOSE_LATER };
+
+static const route_t routes[] = {
+    {"/cl", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", KEEP},
+    {"/chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-T: 1\r\n\r\n", KEEP},
+    {"/204", "HTTP/1.1 204 No Content\r\n\r\n", KEEP},
+    {"/304", "HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n", KEEP},
+    {"/head", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", KEEP},
+    {"/close", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", CLOSE_AFTER},
+    {"/close-token", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: x-a, CLOSE\r\n\r\nok", KEEP},
+    {"/h10", "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok", KEEP},
+    {"/eof", "HTTP/1.1 200 OK\r\n\r\nok", CLOSE_AFTER},
+    {"/extra", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokXX", KEEP},
+    {"/chunk-extra", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nXX", KEEP},
+    {"/ka1", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nKeep-Alive: timeout=1, max=5\r\n\r\nok", KEEP},
+    {"/ka0", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nKeep-Alive: timeout=0\r\n\r\nok", KEEP},
+    {"/slow", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab", SLOW},
+    {"/drop-once", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", DROP_IF_REUSED},
+    {"/part", "HTTP/1.1 20", PARTIAL},
+    {"/later", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", CLOSE_LATER},
+    {"/big", 0, KEEP},
+    {0, 0, 0}
+};
+
+enum { CONNS = 16, BIG = 100000 };
+typedef struct { int fd, id, served; long close_at; long len; char buf[8192]; } sconn_t;
+
+static int g_listen, g_port;
+static char g_big[BIG + 64];
+
+static void slog(const char *s) { sy_write_all(1, s, (long)strlen(s)); }
+
+static long req_len(const char *b, long n) {
+    char *e, *cl;
+    long hl, body = 0;
+    e = strstr((char *)b, "\r\n\r\n");
+    if (!e) return -1;
+    hl = e - b + 4;
+    cl = strstr((char *)b, "Content-Length: ");
+    if (cl && cl < e) body = atol(cl + 16);
+    return hl + body <= n ? hl + body : -1;
+}
+
+/* One request in C->buf[0..len): log it, answer by route. 0: keep the connection, 1: close it. */
+static int serve_one(sconn_t *c, long len) {
+    char method[16] = {0}, path[128] = {0}, line[256];
+    const route_t *r;
+    char *sp1 = strchr(c->buf, ' '), *sp2 = sp1 ? strchr(sp1 + 1, ' ') : 0;
+    int close_hdr = strstr(c->buf, "\r\nConnection: close\r\n") != 0;
+    if (!sp1 || !sp2 || sp1 - c->buf >= 16 || sp2 - sp1 - 1 >= 128) return 1;
+    memcpy(method, c->buf, (size_t)(sp1 - c->buf));
+    memcpy(path, sp1 + 1, (size_t)(sp2 - sp1 - 1));
+    cx_fmt(line, sizeof line, "R%d %s %s%s\n", c->id, method, path, close_hdr ? " close" : "");
+    slog(line);
+    c->served++;
+    memmove(c->buf, c->buf + len, (size_t)(c->len - len));
+    c->len -= len;
+    for (r = routes; r->path; r++) if (!strcmp(r->path, path)) break;
+    if (!r->path) return 1;
+    if (!strcmp(path, "/big")) { sy_send_all(c->fd, g_big, (long)strlen(g_big)); return 0; }
+    if (r->action == DROP_IF_REUSED && c->served > 1) return 1;
+    sy_send_all(c->fd, r->reply, (long)strlen(r->reply));
+    if (r->action == SLOW) { sy_sleep_ms(400); sy_send_all(c->fd, "cd", 2); }
+    if (r->action == CLOSE_LATER) c->close_at = sy_now_ms() + 80;
+    return r->action == CLOSE_AFTER || r->action == PARTIAL;
+}
+
+static int server_main(void *arg) {
+    sconn_t *cs = (sconn_t *)calloc(CONNS, sizeof(sconn_t));
+    int next = 1, i;
+    long until = sy_now_ms() + 30000;
+    (void)arg;
+    if (!cs) return 1;
+    for (i = 0; i < CONNS; i++) cs[i].fd = -1;
+    while (sy_now_ms() < until) {
+        int fd = sy_tcp_accept(g_listen, 0);
+        if (fd >= 0) {
+            char line[32];
+            for (i = 0; i < CONNS && cs[i].fd >= 0; i++) {}
+            if (i == CONNS) { sy_close(fd); continue; }
+            memset(&cs[i], 0, sizeof cs[i]);
+            cs[i].fd = fd;
+            cs[i].id = next++;
+            cx_fmt(line, sizeof line, "A%d\n", cs[i].id);
+            slog(line);
+        }
+        for (i = 0; i < CONNS; i++) {
+            sconn_t *c = &cs[i];
+            long n, len;
+            if (c->fd < 0) continue;
+            if (c->close_at && sy_now_ms() >= c->close_at) { sy_close(c->fd); c->fd = -1; continue; }
+            if (sy_readable(c->fd, 0) <= 0) continue;
+            n = sy_recv(c->fd, c->buf + c->len, (long)sizeof c->buf - 1 - c->len);
+            if (n <= 0) { sy_close(c->fd); c->fd = -1; continue; }
+            c->len += n;
+            c->buf[c->len] = 0;
+            while (c->fd >= 0 && (len = req_len(c->buf, c->len)) > 0) {
+                if (serve_one(c, len)) { sy_close(c->fd); c->fd = -1; }
+                c->buf[c->len] = 0;
+            }
+        }
+        sy_sleep_ms(1);
+    }
+    return 0;
+}
+
+typedef struct { int pid, out, err; char log[4096]; long n; } server_t;
+
+static int server_start(server_t *s) {
+    int fds[2];
+    memset(s, 0, sizeof *s);
+    g_listen = sy_tcp_listen(0, 16);
+    g_port = g_listen < 0 ? -1 : sy_tcp_port(g_listen);
+    if (g_port <= 0) return 0;
+    s->pid = sy_fork_session(server_main, 0, fds);
+    sy_close(g_listen);
+    if (s->pid <= 0) return 0;
+    s->out = fds[0];
+    s->err = fds[1];
+    return 1;
+}
+
+static void server_drain(server_t *s, long quiet_ms) {
+    while (sy_readable(s->out, quiet_ms) > 0) {
+        long r = sy_read(s->out, s->log + s->n, (long)sizeof s->log - 1 - s->n);
+        if (r <= 0) break;
+        s->n += r;
+        s->log[s->n] = 0;
+    }
+}
+
+static const char *server_stop(server_t *s) {
+    int exited = 0, code = 0;
+    server_drain(s, 60);
+    sy_signal(s->pid, 9);
+    sy_wait_status(s->pid, 0, &exited, &code, 0);
+    sy_close(s->out);
+    sy_close(s->err);
+    return s->log;
+}
+
+typedef struct { char body[256]; long n; int stop_after; int calls; HcPool *nest; char url2[128]; int nest_rc; } sink_t;
+
+static int on_hdr(int status, const char *h, long n, void *ud) { (void)status; (void)h; (void)n; (void)ud; return 0; }
+
+static int on_data(const char *p, long n, void *ud) {
+    sink_t *k = (sink_t *)ud;
+    k->calls++;
+    if (k->nest) {
+        HcReq q = {0};
+        sink_t inner = {0};
+        HcPool *pool = k->nest;
+        k->nest = 0;
+        q.url = k->url2;
+        k->nest_rc = hc_pool_stream(pool, &q, 0, on_hdr, on_data, &inner, 0, 0);
+    }
+    if (k->n + n < (long)sizeof k->body) { memcpy(k->body + k->n, p, (size_t)n); k->n += n; }
+    return k->stop_after && k->calls >= k->stop_after;
+}
+
+static char g_url[128];
+static const char *url(const char *path) {
+    cx_fmt(g_url, sizeof g_url, "http://127.0.0.1:%d%s", g_port, path);
+    return g_url;
+}
+
+/* One pooled request; the body (if any) lands in K. */
+static int get(HcPool *p, const char *method, const char *path, sink_t *k) {
+    HcReq q = {0};
+    sink_t local = {0};
+    q.method = method;
+    q.url = url(path);
+    if (!k) k = &local;
+    return hc_pool_stream(p, &q, 0, on_hdr, on_data, k, 0, 0);
+}
+
+static HcPool *pool(int per, int total, long idle, int reqs) {
+    HcPoolOpts o = {per, total, idle, reqs};
+    HcPool *p = 0;
+    return hc_pool_new(&o, &p) == HC_OK ? p : 0;
+}
+
+/* Run two requests (PATH1 then PATH2) on a fresh pool and server; compare the server log. */
+static void pair(const char *name, const char *m1, const char *path1, int rc1, const char *m2,
+                 const char *path2, const char *want_log) {
+    server_t s;
+    sink_t a = {0}, b = {0};
+    HcPool *p = pool(0, 0, 0, 0);
+    int r1 = -100, r2 = -100;
+    const char *log;
+    if (server_start(&s) && p) {
+        r1 = get(p, m1, path1, &a);
+        r2 = get(p, m2, path2, &b);
+    }
+    log = server_stop(&s);
+    hc_pool_free(p);
+    if (!(r1 == rc1 && r2 == 0 && !strcmp(log, want_log) && !strcmp(b.body, "ok")))
+        fprintf(stderr, "  %s: rc=%d,%d body2=[%s] log=[%s]\n", name, r1, r2, b.body, log);
+    tk_ok(r1 == rc1 && r2 == 0 && !strcmp(log, want_log) && !strcmp(b.body, "ok"), name);
+}
+
+static void case_reuse(void) {
+    pair("reuse.content-length", "GET", "/cl", 0, "GET", "/cl", "A1\nR1 GET /cl\nR1 GET /cl\n");
+    pair("reuse.chunked-trailer", "GET", "/chunk", 0, "GET", "/cl", "A1\nR1 GET /chunk\nR1 GET /cl\n");
+    pair("reuse.head", "HEAD", "/head", 0, "GET", "/cl", "A1\nR1 HEAD /head\nR1 GET /cl\n");
+    pair("reuse.204", "GET", "/204", 0, "GET", "/cl", "A1\nR1 GET /204\nR1 GET /cl\n");
+    pair("reuse.304", "GET", "/304", 0, "GET", "/cl", "A1\nR1 GET /304\nR1 GET /cl\n");
+    pair("reuse.post-then-get", "POST", "/cl", 0, "GET", "/cl", "A1\nR1 POST /cl\nR1 GET /cl\n");
+}
+
+static void case_no_reuse(void) {
+    pair("close.response-connection-close", "GET", "/close", 0, "GET", "/cl", "A1\nR1 GET /close\nA2\nR2 GET /cl\n");
+    pair("close.response-close-token", "GET", "/close-token", 0, "GET", "/cl", "A1\nR1 GET /close-token\nA2\nR2 GET /cl\n");
+    pair("close.http10", "GET", "/h10", 0, "GET", "/cl", "A1\nR1 GET /h10\nA2\nR2 GET /cl\n");
+    pair("close.close-delimited", "GET", "/eof", 0, "GET", "/cl", "A1\nR1 GET /eof\nA2\nR2 GET /cl\n");
+    pair("close.extra-after-length", "GET", "/extra", 0, "GET", "/cl", "A1\nR1 GET /extra\nA2\nR2 GET /cl\n");
+    pair("close.extra-after-chunks", "GET", "/chunk-extra", 0, "GET", "/cl", "A1\nR1 GET /chunk-extra\nA2\nR2 GET /cl\n");
+    pair("close.keep-alive-timeout-0", "GET", "/ka0", 0, "GET", "/cl", "A1\nR1 GET /ka0\nA2\nR2 GET /cl\n");
+    pair("close.partial-head", "GET", "/part", HC_EPROTO, "GET", "/cl", "A1\nR1 GET /part\nA2\nR2 GET /cl\n");
+}
+
+/* Request header Connection: close; and the one-shot entry, unchanged: Connection: close, no reuse. */
+static void case_request_close(void) {
+    server_t s;
+    HcPool *p = pool(0, 0, 0, 0);
+    HcReq q = {0};
+    HcResp r1 = {0}, r2 = {0};
+    const char *hdrs[] = {"Connection: close"};
+    sink_t k = {0};
+    int a = -100, b = -100, c = -100, d = -100;
+    const char *log;
+    if (server_start(&s) && p) {
+        q.url = url("/cl"); q.hdrs = hdrs; q.nhdrs = 1;
+        a = hc_pool_stream(p, &q, 0, on_hdr, on_data, &k, 0, 0);
+        b = get(p, "GET", "/cl", 0);
+        HcReq o = {0};
+        o.url = url("/cl");
+        c = hc_do(&o, &r1, 0, 0);
+        d = hc_do(&o, &r2, 0, 0);
+    }
+    log = server_stop(&s);
+    hc_pool_free(p);
+    tk_ok(!a && !b && !strcmp(log, "A1\nR1 GET /cl close\nA2\nR2 GET /cl\nA3\nR3 GET /cl close\nA4\nR4 GET /cl close\n") &&
+          !c && !d && r1.body_len == 2 && r2.body_len == 2, "close.request-header-and-one-shot");
+    if (a || b || c || d) fprintf(stderr, "  log=[%s]\n", log);
+    hc_resp_free(&r1);
+    hc_resp_free(&r2);
+}
+
+/* A stopped stream (callback cancel), max_body, and a read timeout all close the connection. */
+static void case_abort(void) {
+    struct { const char *name; int stop; long max_body, idle_ms; const char *path; int want; const char *log; } t[] = {
+        {"abort.callback-stop", 1, -1, 0, "/big", HC_ECANCEL, "A1\nR1 GET /big\nA2\nR2 GET /cl\n"},
+        {"abort.max-body", 0, 10, 0, "/big", HC_ETOO_LARGE, "A1\nR1 GET /big\nA2\nR2 GET /cl\n"},
+        {"abort.idle-timeout", 0, 0, 150, "/slow", HC_ETIMEOUT_IDLE, "A1\nR1 GET /slow\nA2\nR2 GET /cl\n"},
+    };
+    int i;
+    for (i = 0; i < 3; i++) {
+        server_t s;
+        HcPool *p = pool(0, 0, 0, 0);
+        HcReq q = {0};
+        sink_t k = {0};
+        int a = -100, b = -100;
+        const char *log;
+        k.stop_after = t[i].stop;
+        if (server_start(&s) && p) {
+            q.url = url(t[i].path); q.max_body = t[i].max_body; q.idle_ms = t[i].idle_ms;
+            a = hc_pool_stream(p, &q, 0, on_hdr, on_data, &k, 0, 0);
+            b = get(p, "GET", "/cl", 0);
+        }
+        log = server_stop(&s);
+        hc_pool_free(p);
+        if (!(a == t[i].want && !b && !strcmp(log, t[i].log))) fprintf(stderr, "  %s: rc=%d,%d log=[%s]\n", t[i].name, a, b, log);
+        tk_ok(a == t[i].want && !b && !strcmp(log, t[i].log), t[i].name);
+    }
+}
+
+/* The server closed an idle connection. */
+static void case_stale(void) {
+    server_t s;
+    HcPool *p;
+    HcPoolStats st;
+    sink_t k = {0};
+    int a = -100, b = -100;
+    const char *log;
+
+    /* closed while idle: the readable probe sees it, a new connection is dialled, nothing resent */
+    p = pool(0, 0, 0, 0);
+    if (server_start(&s) && p) { a = get(p, "GET", "/later", 0); sy_sleep_ms(200); b = get(p, "GET", "/cl", 0); }
+    log = server_stop(&s);
+    hc_pool_stats(p, &st);
+    tk_ok(!a && !b && !strcmp(log, "A1\nR1 GET /later\nA2\nR2 GET /cl\n") && st.closed_unclean == 1 &&
+          st.retries == 0 && st.dials == 2 && st.reuses == 0, "stale.probe-detects-close");
+    hc_pool_free(p);
+
+    /* closed after our request was sent: GET is resent once on a new connection */
+    p = pool(0, 0, 0, 0);
+    a = b = -100;
+    if (server_start(&s) && p) { a = get(p, "GET", "/cl", 0); b = get(p, "GET", "/drop-once", &k); }
+    log = server_stop(&s);
+    hc_pool_stats(p, &st);
+    tk_ok(!a && !b && !strcmp(k.body, "ok") &&
+          !strcmp(log, "A1\nR1 GET /cl\nR1 GET /drop-once\nA2\nR2 GET /drop-once\n") && st.retries == 1,
+          "stale.get-retried-once");
+    if (b) fprintf(stderr, "  get-retry: rc=%d log=[%s]\n", b, log);
+    hc_pool_free(p);
+
+    /* the resend goes to a new connection, never to another idle one (which may be stale too) */
+    p = pool(0, 0, 0, 0);
+    a = b = -100;
+    if (server_start(&s) && p) {
+        sink_t n = {0};
+        n.nest = p;
+        cx_fmt(n.url2, sizeof n.url2, "http://127.0.0.1:%d/cl", g_port);
+        a = get(p, "GET", "/cl", &n) | n.nest_rc;     /* leaves two idle connections */
+        memset(&k, 0, sizeof k);
+        b = get(p, "GET", "/drop-once", &k);
+    }
+    log = server_stop(&s);
+    hc_pool_stats(p, &st);
+    {
+        long ll = (long)strlen(log), tl = (long)strlen("A3\nR3 GET /drop-once\n");
+        tk_ok(!a && !b && !strcmp(k.body, "ok") && st.retries == 1 && st.dials == 3 && ll >= tl &&
+              !strcmp(log + ll - tl, "A3\nR3 GET /drop-once\n"), "stale.resend-on-new-connection");
+    }
+    hc_pool_free(p);
+
+    /* the same for POST: not resent, HC_ESTALE, the server saw it once */
+    p = pool(0, 0, 0, 0);
+    a = b = -100;
+    if (server_start(&s) && p) { a = get(p, "GET", "/cl", 0); b = get(p, "POST", "/drop-once", 0); }
+    log = server_stop(&s);
+    hc_pool_stats(p, &st);
+    tk_ok(!a && b == HC_ESTALE && !strcmp(log, "A1\nR1 GET /cl\nR1 POST /drop-once\n") && st.retries == 0,
+          "stale.post-not-resent");
+    hc_pool_free(p);
+
+    /* a response byte arrived: never resent, even for GET */
+    p = pool(0, 0, 0, 0);
+    a = b = -100;
+    if (server_start(&s) && p) { a = get(p, "GET", "/cl", 0); b = get(p, "GET", "/part", 0); }
+    log = server_stop(&s);
+    hc_pool_stats(p, &st);
+    tk_ok(!a && b == HC_EPROTO && !strcmp(log, "A1\nR1 GET /cl\nR1 GET /part\n") && st.retries == 0,
+          "stale.after-first-byte-not-resent");
+    hc_pool_free(p);
+}
+
+static void case_limits(void) {
+    server_t s;
+    HcPool *p;
+    HcPoolStats st;
+    const char *log;
+    int a = -100, b = -100, c = -100;
+
+    p = pool(0, 0, 100, 0);   /* pool idle limit 100 ms */
+    if (server_start(&s) && p) { a = get(p, "GET", "/cl", 0); sy_sleep_ms(160); b = get(p, "GET", "/cl", 0); }
+    log = server_stop(&s);
+    hc_pool_stats(p, &st);
+    tk_ok(!a && !b && !strcmp(log, "A1\nR1 GET /cl\nA2\nR2 GET /cl\n") && st.evicted_idle == 1, "limit.pool-idle");
+    hc_pool_free(p);
+
+    p = pool(0, 0, 0, 0);     /* Keep-Alive: timeout=1 caps the 30 s default */
+    a = b = c = -100;
+    if (server_start(&s) && p) {
+        a = get(p, "GET", "/ka1", 0); b = get(p, "GET", "/ka1", 0); sy_sleep_ms(1100); c = get(p, "GET", "/cl", 0);
+    }
+    log = server_stop(&s);
+    tk_ok(!a && !b && !c && !strcmp(log, "A1\nR1 GET /ka1\nR1 GET /ka1\nA2\nR2 GET /cl\n"), "limit.keep-alive-timeout");
+    hc_pool_free(p);
+
+    p = pool(0, 0, 0, 2);     /* two requests per connection */
+    a = b = c = -100;
+    if (server_start(&s) && p) { a = get(p, "GET", "/cl", 0); b = get(p, "GET", "/cl", 0); c = get(p, "GET", "/cl", 0); }
+    log = server_stop(&s);
+    tk_ok(!a && !b && !c && !strcmp(log, "A1\nR1 GET /cl\nR1 GET /cl\nA2\nR2 GET /cl\n"), "limit.max-requests");
+    hc_pool_free(p);
+
+    /* max_total 1: each other key evicts the one before (B evicts A, then the new A evicts B) */
+    p = pool(0, 1, 0, 0);
+    a = b = c = -100;
+    if (server_start(&s) && p) {
+        HcReq q = {0};
+        char u2[128];
+        sink_t k = {0};
+        a = get(p, "GET", "/cl", 0);
+        cx_fmt(u2, sizeof u2, "http://localhost:%d/cl", g_port);
+        q.url = u2; q.resolved_ip = "127.0.0.1";
+        b = hc_pool_stream(p, &q, 0, on_hdr, on_data, &k, 0, 0);
+        c = get(p, "GET", "/cl", 0);
+    }
+    log = server_stop(&s);
+    hc_pool_stats(p, &st);
+    tk_ok(!a && !b && !c && !strcmp(log, "A1\nR1 GET /cl\nA2\nR2 GET /cl\nA3\nR3 GET /cl\n") && st.evicted_cap == 2,
+          "limit.max-total-and-key");
+    hc_pool_free(p);
+
+    /* max_per_origin 1: a request made from inside a body callback holds a second connection */
+    p = pool(1, 0, 0, 0);
+    a = b = c = -100;
+    if (server_start(&s) && p) {
+        sink_t k = {0};
+        k.nest = p;
+        cx_fmt(k.url2, sizeof k.url2, "http://127.0.0.1:%d/cl", g_port);
+        a = get(p, "GET", "/cl", &k);
+        b = k.nest_rc;
+        c = get(p, "GET", "/cl", 0);
+    }
+    log = server_stop(&s);
+    hc_pool_stats(p, &st);
+    tk_ok(!a && !b && !c && !strcmp(log, "A1\nR1 GET /cl\nA2\nR2 GET /cl\nR1 GET /cl\n") && st.evicted_cap == 1,
+          "limit.max-per-origin");
+    if (a || b || c || st.evicted_cap != 1) fprintf(stderr, "  per-origin: rc=%d,%d,%d cap=%ld log=[%s]\n", a, b, c, st.evicted_cap, log);
+    hc_pool_free(p);
+
+    {
+        HcPoolOpts bad[] = {{65, 0, 0, 0}, {0, 257, 0, 0}, {0, 0, 300001, 0}, {0, 0, 0, 10001}, {-1, 0, 0, 0}};
+        int i, all = 1;
+        for (i = 0; i < 5; i++) {
+            HcPool *q = 0;
+            if (hc_pool_new(&bad[i], &q) != HC_EINVAL || q) all = 0;
+        }
+        HcPoolOpts top = {64, 256, 300000, 10000};
+        HcPool *q = 0;
+        all = all && hc_pool_new(&top, &q) == HC_OK && q;
+        hc_pool_free(q);
+        tk_ok(all, "limit.option-caps");
+    }
+}
+
+static int fork_child(void *arg) {
+    HcPool *p = (HcPool *)arg;
+    return get(p, "GET", "/cl", 0) == HC_EINVAL ? 7 : 1;
+}
+
+/* A forked child may not use the parent's pool; the parent's connection stays usable. */
+static void case_fork(void) {
+    server_t s;
+    HcPool *p = pool(0, 0, 0, 0);
+    int a = -100, b = -100, exited = 0, code = -1, fds[2];
+    const char *log;
+    if (server_start(&s) && p) {
+        a = get(p, "GET", "/cl", 0);
+        int pid = sy_fork_session(fork_child, p, fds);
+        if (pid > 0) { sy_wait_status(pid, 0, &exited, &code, 0); sy_close(fds[0]); sy_close(fds[1]); }
+        b = get(p, "GET", "/cl", 0);
+    }
+    log = server_stop(&s);
+    tk_ok(!a && !b && exited && code == 7 && !strcmp(log, "A1\nR1 GET /cl\nR1 GET /cl\n"), "fork.child-refused");
+    hc_pool_free(p);
+}
+
+/* ---- HTTPS through openssl s_server ---- */
+
+static char g_dir[4096], g_pin[65], g_bad_pin[65];
+
+static int tool(char **argv, const char *tag) {
+    int rc = tk_run(argv, g_dir, 5000);
+    if (!rc && !tk_truncated()) return 1;
+    fprintf(stderr, "%s: rc=%d %s\n", tag, rc, tk_err());
+    return tk_ok(0, tag);
+}
+
+static int pin_of(const char *pem, char *pin) {
+    char *digest[] = {"openssl", "x509", "-in", (char *)pem, "-noout", "-sha256", "-fingerprint", 0};
+    const char *p;
+    int n = 0;
+    if (!tool(digest, "pin")) return 0;
+    p = strchr(tk_out(), '=');
+    if (p) while (*++p && *p != '\n' && n < 64) if (*p != ':') pin[n++] = *p;
+    pin[n] = 0;
+    return n == 64;
+}
+
+static int prepare(void) {
+    char *key[] = {"openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                   "-out", "leaf.key", 0};
+    char *good[] = {"openssl", "req", "-new", "-x509", "-key", "leaf.key", "-sha256", "-days", "2",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+                    "-out", "good.pem", 0};
+    char *other[] = {"openssl", "req", "-new", "-x509", "-key", "leaf.key", "-sha256", "-days", "2",
+                     "-subj", "/CN=other.invalid", "-addext", "subjectAltName=DNS:other.invalid",
+                     "-out", "other.pem", 0};
+    return tool(key, "key") && tool(good, "cert-good") && tool(other, "cert-other") &&
+           pin_of("good.pem", g_pin) && pin_of("other.pem", g_bad_pin);
+}
+
+typedef struct { int rc[2]; char body[2][16]; HcPoolStats st; } tls_result_t;
+
+static int tls_port;
+static const char *tls_pin2;
+
+static int tls_client(void *arg) {
+    tls_result_t res;
+    HcPool *p = pool(0, 0, 0, 0);
+    char u[128];
+    int i;
+    (void)arg;
+    memset(&res, 0, sizeof res);
+    cx_fmt(u, sizeof u, "https://127.0.0.1:%d/r", tls_port);
+    for (i = 0; i < 2; i++) {
+        HcReq q = {0};
+        sink_t k = {0};
+        const char *pins[] = {i ? tls_pin2 : g_pin};
+        q.url = u; q.tls_pins = pins; q.npins = 1; q.conn_ms = 600; q.hdr_ms = 1500;
+        res.rc[i] = hc_pool_stream(p, &q, 0, on_hdr, on_data, &k, 0, 0);
+        memcpy(res.body[i], k.body, 15);
+    }
+    hc_pool_stats(p, &res.st);
+    hc_pool_free(p);
+    sy_write_all(1, &res, (long)sizeof res);
+    return 0;
+}
+
+/* Two pooled HTTPS GETs; the second uses PIN2. The server answers each request it sees. */
+static int tls_pair(const char *pin2, tls_result_t *res) {
+    char bind[64];
+    int fd = sy_tcp_listen(0, 1), i, ready = 0, exited = 0, code = 0, fds[2], pid, answered = 0;
+    sy_spawn_t sp;
+    sy_child_t server;
+    sy_addr_t addr;
+    long seen = 0, until;
+    char req[8192];
+    static const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    tls_port = fd < 0 ? -1 : sy_tcp_port(fd);
+    if (fd >= 0) sy_close(fd);
+    memset(res, 0, sizeof *res);
+    if (tls_port <= 0 || cx_fmt(bind, sizeof bind, "127.0.0.1:%d", tls_port)) return 0;
+    {
+        char *srv[] = {"openssl", "s_server", "-quiet", "-naccept", "3", "-accept", bind, "-tls1_3",
+                       "-cert", "good.pem", "-key", "leaf.key", 0};
+        sy_spawn_init(&sp);
+        sp.argv = srv; sp.cwd = g_dir; sp.in_fd = sp.out_fd = SY_STDIO_PIPE; sp.err_fd = SY_STDIO_NULL;
+        if (sy_proc_spawn(&sp, &server)) return 0;
+    }
+    if (!sy_addr_parse(&addr, "127.0.0.1", tls_port)) for (i = 0; i < 150 && !ready; i++) {
+        fd = sy_tcp_connect_to(&addr, 20);
+        if (fd >= 0) { sy_close(fd); ready = 1; }
+        else sy_sleep_ms(12);
+    }
+    tls_pin2 = pin2;
+    pid = ready ? sy_fork_session(tls_client, 0, fds) : -1;
+    req[0] = 0;
+    until = sy_now_ms() + 6000;
+    /* answer each complete request head that s_server prints */
+    while (pid > 0 && sy_now_ms() < until) {
+        char *e;
+        if (sy_readable(fds[0], 0) > 0) break;
+        if (sy_readable(server.out_fd, 30) <= 0) continue;
+        long got = sy_read(server.out_fd, req + seen, (long)sizeof req - 1 - seen);
+        if (got <= 0) break;
+        seen += got;
+        req[seen] = 0;
+        while ((e = strstr(req, "\r\n\r\n")) != 0) {
+            long used = e + 4 - req;
+            sy_write_all(server.in_fd, reply, (long)sizeof reply - 1);
+            answered++;
+            memmove(req, req + used, (size_t)(seen - used + 1));
+            seen -= used;
+        }
+    }
+    if (pid > 0) {
+        long got = 0, r;
+        while (got < (long)sizeof *res && sy_readable(fds[0], 3000) > 0 &&
+               (r = sy_read(fds[0], (char *)res + got, (long)sizeof *res - got)) > 0) got += r;
+        sy_wait_status(pid, 0, &exited, &code, 0);
+        sy_close(fds[0]);
+        sy_close(fds[1]);
+        if (got != (long)sizeof *res) res->rc[0] = -9999;
+    }
+    sy_signal(server.pid, 9);
+    sy_wait_status(server.pid, 0, &exited, &code, 0);
+    sy_close(server.in_fd);
+    sy_close(server.out_fd);
+    return pid > 0 && answered >= 1;
+}
+
+static void case_tls(void) {
+    char *probe[] = {"openssl", "version", 0};
+    tls_result_t r;
+    if (tk_run(probe, 0, 5000) != 0) { printf("SKIP\thttpc-pool.tls\topenssl not installed\n"); return; }
+    if (!tk_ok(!tk_scratch("cx-httpc-pool", g_dir, sizeof g_dir), "tls.scratch") || !prepare()) return;
+    tk_ok(tls_pair(g_pin, &r) && !r.rc[0] && !r.rc[1] && !strcmp(r.body[0], "ok") && !strcmp(r.body[1], "ok") &&
+          r.st.dials == 1 && r.st.reuses == 1, "tls.reuse-one-connection");
+    /* other pin: other trust identity, so a new connection; its handshake fails the pin */
+    tk_ok(tls_pair(g_bad_pin, &r) && !r.rc[0] && r.rc[1] != 0 && r.st.dials == 2 && r.st.reuses == 0,
+          "tls.trust-identity-separates");
+}
+
+int main(void) {
+    long i, h;
+    tk_begin("httpc-pool.");
+    cx_fmt(g_big, sizeof g_big, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", BIG);
+    h = (long)strlen(g_big);
+    for (i = h; i < h + BIG; i++) g_big[i] = 'x';
+    case_reuse();
+    case_no_reuse();
+    case_request_close();
+    case_abort();
+    case_stale();
+    case_limits();
+    case_fork();
+    case_tls();
+    return tk_end("HTTPC_POOL", 0);
+}

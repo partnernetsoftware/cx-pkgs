@@ -10,6 +10,8 @@
 #pragma cx use http.httpurl
 #pragma cx use http.x509chain
 #pragma cx use http.tlsconn
+#pragma cx use crypto.sha256
+#pragma cx use sys.proc
 /* httpc -- HTTP/1.1 + HTTPS (TLS 1.3) streaming & buffered client (B2+B3+B4).
  *
  * Features:
@@ -23,6 +25,8 @@
  *   - Optional req->resolved_ip bypasses DNS (uses sy_addr_parse directly).
  *   - HTTPS (https://) via lib.tlsconn + lib.x509chain: fail-closed HC_ETLS_NOTRUST
  *     unless req->tls_pins (npins > 0) and/or req->ca_pem_path is supplied.
+ *   - Opt-in keep-alive through HcPool (hc_pool_*); every other entry uses one connection
+ *     per request and sends Connection: close.
  */
 
 enum {
@@ -376,7 +380,68 @@ typedef struct {
     long content_length;
     long raw_off;
     long raw_len;
+    int http10;          /* status line says HTTP/1.0 */
+    int conn_close;      /* a Connection field carries the token "close" */
+    long ka_timeout;     /* Keep-Alive: timeout=N seconds; -1 when absent */
 } HcParsedHdr;
+
+/* Pool hand-off for one exchange. In: FD/TC of an idle pooled connection, or FD < 0 to dial.
+ * Out: FD/TC of a connection that ended at an exact message boundary and may be reused (FD < 0
+ * otherwise), DEAD when a reused connection failed before any response byte, KA_MS the idle
+ * limit announced by Keep-Alive (-1: none). */
+typedef struct {
+    int fd;
+    HcTlsConn *tc;
+    int dead;
+    long ka_ms;
+} HcSlot;
+
+static int hc_has_close_token(const char *v, long n);
+
+/* The caller asked for Connection: close. */
+static int hc_req_says_close(const HcReq *req) {
+    int i;
+    for (i = 0; i < req->nhdrs; i++) {
+        const char *h = req->hdrs[i];
+        long col = -1, n = (long)strlen(h);
+        if (!hc_valid_hdr_line(h, &col) || !hc_ieq_n(h, col, "connection")) continue;
+        if (hc_has_close_token(h + col + 1, n - col - 1)) return 1;
+    }
+    return 0;
+}
+
+/* Token match of "close" in a comma-separated field value. */
+static int hc_has_close_token(const char *v, long n) {
+    long i = 0;
+    while (i < n) {
+        long s, e;
+        while (i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == ',')) i++;
+        s = i;
+        while (i < n && v[i] != ',') i++;
+        e = i;
+        while (e > s && (v[e - 1] == ' ' || v[e - 1] == '\t')) e--;
+        if (hc_ieq_n(v + s, e - s, "close")) return 1;
+    }
+    return 0;
+}
+
+/* "timeout=N" in a Keep-Alive value, in seconds; -1 when absent or malformed. */
+static long hc_ka_timeout(const char *v, long n) {
+    long i;
+    for (i = 0; i + 8 <= n; i++) {
+        if ((i == 0 || v[i - 1] == ' ' || v[i - 1] == ',' || v[i - 1] == '\t') &&
+            hc_ieq_n(v + i, 8, "timeout=")) {
+            long j = i + 8, t = 0;
+            if (j >= n || v[j] < '0' || v[j] > '9') return -1;
+            while (j < n && v[j] >= '0' && v[j] <= '9') {
+                if (t > 100000) return -1;
+                t = t * 10 + (v[j++] - '0');
+            }
+            return t;
+        }
+    }
+    return -1;
+}
 
 static int hc_parse_resp_hdrs(const char *buf, long hdr_end, int crlf, HcParsedHdr *out) {
     long pos;
@@ -393,6 +458,8 @@ static int hc_parse_resp_hdrs(const char *buf, long hdr_end, int crlf, HcParsedH
     if (sl_len > 12 && buf[12] != ' ') return HC_EPROTO;
     s = (buf[9] - '0') * 100 + (buf[10] - '0') * 10 + (buf[11] - '0');
     out->status = s;
+    out->http10 = hc_ieq_n(buf, 8, "http/1.0");
+    out->ka_timeout = -1;
 
     /* The legacy span starts after the status line and excludes the separator. */
     out->raw_off = pos;
@@ -420,6 +487,11 @@ static int hc_parse_resp_hdrs(const char *buf, long hdr_end, int crlf, HcParsedH
                 if (out->has_cl && cl != out->content_length) return HC_EPROTO;
                 out->has_cl = 1;
                 out->content_length = cl;
+            } else if (hc_ieq_n(name, col, "connection")) {
+                if (hc_has_close_token(val, vlen)) out->conn_close = 1;
+            } else if (hc_ieq_n(name, col, "keep-alive")) {
+                long t = hc_ka_timeout(val, vlen);
+                if (t >= 0 && (out->ka_timeout < 0 || t < out->ka_timeout)) out->ka_timeout = t;
             }
         }
         pos = next;
@@ -546,8 +618,9 @@ static long hc_recv_body(int fd, HcTlsConn *tc, char *buf, long cap, long timeou
     return n;
 }
 
+/* At the terminating chunk, *REST_OUT is the count of bytes after it in IN. */
 static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_body, long *total_body,
-                           HcDataCb on_data, void *ud, int *done_out, HcIoBudget *b) {
+                           HcDataCb on_data, void *ud, int *done_out, long *rest_out, HcIoBudget *b) {
     /* The same idle deadline applies throughout a prefetched fragment. */
     unsigned char outbuf[8192];
     long off = 0;
@@ -565,6 +638,7 @@ static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_bo
         off += consumed;
         if (r == DK_END) {
             *done_out = 1;
+            *rest_out = inlen - off;
             return HC_OK;
         }
         if (r == DK_NEED_IN && consumed == 0) break;
@@ -575,7 +649,7 @@ static int hc_feed_chunked(dk_state *dk, const char *in, long inlen, long max_bo
 /* With null OPTIONS, this has exactly the legacy callback contract. */
 static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
                           const HcTrustStore *roots, HcHdrCb on_hdr, HcDataCb on_data,
-                          void *ud, char *err, long errcap, HcIoBudget *b) {
+                          void *ud, char *err, long errcap, HcIoBudget *b, HcSlot *slot) {
     HcUrl u;
     HcBuf reqbuf;
     HcParsedHdr ph;
@@ -591,6 +665,10 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
     int sep = 0;
     long hdr_deadline = 0;
     HcWireCb wire = options ? options->on_wire : NULL;
+    int reused = slot && slot->fd >= 0;
+    int boundary = 0;        /* the response ended exactly at its framing, nothing unread */
+    long got = 0;            /* response bytes received */
+    HcReq pooled;
 
     hc_set_err(err, errcap, "");
     memset(&reqbuf, 0, sizeof reqbuf);
@@ -648,7 +726,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
             hc_set_err(err, errcap, hc_strerror(HC_ETLS_NOTRUST));
             return HC_ETLS_NOTRUST;
         }
-        if (has_ca) {
+        if (has_ca && !reused) {
             int loaded = hc_trust_load_file(&ts, req->ca_pem_path);
             if (loaded < 0) {
                 rc = loaded;
@@ -663,21 +741,35 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
         }
     }
 
-    rc = hc_build_request(req, &u, &reqbuf);
+    if (slot) {
+        /* HTTP/1.1 connections persist by default: no generated Connection field. */
+        pooled = *req;
+        pooled.omit_default_connection = 1;
+        slot->dead = 0;
+        slot->ka_ms = -1;
+    }
+    rc = hc_build_request(slot ? &pooled : req, &u, &reqbuf);
     if (rc != HC_OK) {
         hc_set_err(err, errcap, hc_strerror(rc));
         goto cleanup;
     }
 
-    rc = b ? hc_dial_until(req, &u, b, conn_ms, &fd, err, errcap)
-           : hc_connect_plain(req, &u, conn_ms, &fd, err, errcap);
-    if (rc != HC_OK) {
-        goto cleanup;
+    if (reused) {
+        fd = slot->fd;
+        tc = slot->tc;
+        slot->fd = -1;
+        slot->tc = NULL;
+    } else {
+        rc = b ? hc_dial_until(req, &u, b, conn_ms, &fd, err, errcap)
+               : hc_connect_plain(req, &u, conn_ms, &fd, err, errcap);
+        if (rc != HC_OK) {
+            goto cleanup;
+        }
     }
 
     if (!b) sy_sockopt_set(fd, SY_SO_SNDTIMEO_MS, idle_ms);
 
-    if (u.is_https) {
+    if (u.is_https && !reused) {
         tc = (HcTlsConn *)mm_alloc((long)sizeof(HcTlsConn));
         if (!tc) { rc = HC_ENOMEM; hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
         rc = b ? hc_tls_handshake_until(tc, fd, &peer, b->at, b->timeout_rc,
@@ -691,6 +783,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
     if (rc != HC_OK) goto budget_fail;
     rc = hc_io_send(fd, tc, reqbuf.buf, reqbuf.len, wire, HC_WIRE_SEND_HEAD, ud, b);
     if (rc != HC_OK) {
+        if (reused && (rc == HC_EIO || rc == HC_ETLS)) slot->dead = 1;
         hc_set_err(err, errcap, rc == HC_ECANCEL || hc_is_timeout(rc) ?
                                  hc_strerror(rc) : "failed to send request headers");
         goto cleanup;
@@ -766,6 +859,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
             goto budget_fail;
         }
         long n = hc_io_recv(fd, tc, hbuf + hlen, hcap - hlen, rem_ms, HC_ETIMEOUT_HDR, b);
+        if (reused && !got && (n == 0 || n == HC_EIO || n == HC_ETLS)) slot->dead = 1;
         if (n < 0) {
             rc = (int)n;
             hc_set_err(err, errcap, hc_strerror(rc));
@@ -778,6 +872,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
         }
         scan = hlen > 3 ? hlen - 3 : 0;
         hlen += n;
+        got += n;
     }
 
     if (on_hdr) {
@@ -791,6 +886,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
     if (hc_ieq_n(method, (long)strlen(method), "head") ||
         ph.status == 204 || ph.status == 304 || (ph.status >= 100 && ph.status < 200)) {
         rc = HC_OK;
+        boundary = ph.status != 101 && hlen == hdr_end + sep;
         goto cleanup;
     }
 
@@ -800,7 +896,8 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
     {
         const char *extra = hbuf + hdr_end + sep;
         long extra_len = hlen - (hdr_end + sep);
-        long total_body = 0;
+        long total_body = 0, rest = 0;
+        int overrun = ph.has_cl && extra_len > ph.content_length;
         char rbuf[8192];
         if (ph.has_cl && extra_len > ph.content_length) extra_len = ph.content_length;
         if (wire && extra_len > 0) {
@@ -813,7 +910,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
             int done = 0;
             dk_init(&dk);
             if (extra_len > 0) {
-                rc = hc_feed_chunked(&dk, extra, extra_len, max_body, &total_body, on_data, ud, &done, b);
+                rc = hc_feed_chunked(&dk, extra, extra_len, max_body, &total_body, on_data, ud, &done, &rest, b);
                 if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
             }
             while (!done) {
@@ -825,10 +922,11 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
                     hc_set_err(err, errcap, "truncated chunked response");
                     goto cleanup;
                 }
-                rc = hc_feed_chunked(&dk, rbuf, n, max_body, &total_body, on_data, ud, &done, b);
+                rc = hc_feed_chunked(&dk, rbuf, n, max_body, &total_body, on_data, ud, &done, &rest, b);
                 if (rc != HC_OK) { hc_set_err(err, errcap, hc_strerror(rc)); goto cleanup; }
             }
             rc = HC_OK;
+            boundary = !rest;
         } else if (ph.has_cl) {
             long rem = ph.content_length;
             if (max_body > 0 && rem > max_body) {
@@ -857,6 +955,7 @@ static int hc_stream_impl(const HcReq *req, const HcStreamOptions *options,
                 if (rc != HC_OK) goto budget_fail;
             }
             rc = HC_OK;
+            boundary = !overrun;
         } else {
             /* Close-delimited body */
             if (extra_len > 0) {
@@ -898,6 +997,15 @@ cleanup:
         rc = hc_budget_check(b);
         if (rc != HC_OK) hc_set_err(err, errcap, hc_strerror(rc));
     }
+    if (slot && rc == HC_OK && boundary && !ph.http10 && !ph.conn_close && ph.ka_timeout != 0 &&
+        !hc_req_says_close(req) && (!tc || hc_tls_idle(tc))) {
+        /* Exact message boundary on a persistent connection: hand it back to the pool. */
+        slot->fd = fd;
+        slot->tc = tc;
+        slot->ka_ms = ph.ka_timeout > 0 ? ph.ka_timeout * 1000 : -1;
+        fd = -1;
+        tc = NULL;
+    }
     if (tc) {
         if (b) hc_tls_discard(tc); else hc_tls_close(tc);
         mm_free(tc);
@@ -911,7 +1019,7 @@ cleanup:
 
 int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr,
                  HcDataCb on_data, void *ud, char *err, long errcap) {
-    return hc_stream_impl(req, options, NULL, on_hdr, on_data, ud, err, errcap, NULL);
+    return hc_stream_impl(req, options, NULL, on_hdr, on_data, ud, err, errcap, NULL, NULL);
 }
 
 /* Plain HTTP only: one numeric target and no resolver. The URL still supplies
@@ -925,7 +1033,7 @@ int hc_stream_until(const HcReq *req, const HcStreamOptions *options, sy_deadlin
         return HC_EINVAL;
     }
     HcIoBudget b = {total, total, HC_ETIMEOUT_TOTAL, 0};
-    return hc_stream_impl(req, options, NULL, on_hdr, on_data, ud, err, errcap, &b);
+    return hc_stream_impl(req, options, NULL, on_hdr, on_data, ud, err, errcap, &b, NULL);
 }
 
 /* Borrow a published CA snapshot only for this HTTPS call. The URL still
@@ -938,7 +1046,7 @@ int hc_stream_trusted(const HcReq *req, const HcStreamOptions *options,
         return HC_EINVAL;
     }
     const HcTrustStore *roots = (const HcTrustStore *)snapshot;
-    return hc_stream_impl(req, options, roots, on_hdr, on_data, ud, err, errcap, NULL);
+    return hc_stream_impl(req, options, roots, on_hdr, on_data, ud, err, errcap, NULL, NULL);
 }
 
 /* Absolute HTTPS stream with one numeric target and a borrowed CA snapshot.
@@ -951,7 +1059,7 @@ int hc_stream_trusted_until(const HcReq *req, const HcStreamOptions *options,
         return HC_EINVAL;
     }
     HcIoBudget b = {total, total, HC_ETIMEOUT_TOTAL, 0};
-    return hc_stream_impl(req, options, (const HcTrustStore *)snapshot, on_hdr, on_data, ud, err, errcap, &b);
+    return hc_stream_impl(req, options, (const HcTrustStore *)snapshot, on_hdr, on_data, ud, err, errcap, &b, NULL);
 }
 
 int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap) {
@@ -981,6 +1089,8 @@ static int hc_do_on_data(const char *chunk, long len, void *ud) {
     return 0;
 }
 
+static int hc_do_finish(HcDoCtx *ctx_p, HcResp *resp, int rc, char *err, long errcap);
+
 int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap) {
     HcDoCtx ctx;
     int rc;
@@ -993,6 +1103,12 @@ int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap) {
     ctx.resp = resp;
 
     rc = hc_stream(req, hc_do_on_hdr, hc_do_on_data, &ctx, err, errcap);
+    return hc_do_finish(&ctx, resp, rc, err, errcap);
+}
+
+/* Turn the collected callbacks of one exchange into RESP (or free them on failure). */
+static int hc_do_finish(HcDoCtx *ctx_p, HcResp *resp, int rc, char *err, long errcap) {
+    HcDoCtx ctx = *ctx_p;
     if (ctx.oom) {
         hcb_free(&ctx.body);
         hc_resp_free(resp);
@@ -1017,4 +1133,320 @@ int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap) {
     resp->body = ctx.body.buf;
     resp->body_len = ctx.body.len;
     return HC_OK;
+}
+
+/* ---- Connection pool (keep-alive) ----------------------------------------------------------
+ * Single-threaded by contract: one HcPool is used by one thread of the creating process.
+ * Existing entries above never pool; only hc_pool_* reuse connections. */
+
+enum {
+    HC_POOL_PER_ORIGIN_DEF = 4,   HC_POOL_PER_ORIGIN_MAX = 64,
+    HC_POOL_TOTAL_DEF = 16,       HC_POOL_TOTAL_MAX = 256,
+    HC_POOL_IDLE_DEF_MS = 30000,  HC_POOL_IDLE_MAX_MS = 300000,
+    HC_POOL_REQ_DEF = 100,        HC_POOL_REQ_MAX = 10000,
+    HC_POOL_PINS_MAX = 64,
+    HC_POOL_KEY = 8 + HC_URL_HOST_CAP + 8 + 64 + 2 * 32 + 8
+};
+
+typedef struct {
+    int  max_per_origin;   /* idle connections kept per key; 0 => 4; max 64 */
+    int  max_total;        /* idle connections kept in all;  0 => 16; max 256 */
+    long idle_ms;          /* drop an idle connection after; 0 => 30000; max 300000 */
+    int  max_requests;     /* requests per connection; 0 => 100; max 10000 */
+} HcPoolOpts;
+
+typedef struct { long dials, reuses, retries, closed_unclean, evicted_idle, evicted_cap; } HcPoolStats;
+
+typedef struct {
+    int fd;                /* < 0: free */
+    HcTlsConn *tc;
+    int uses;
+    long last_ms;
+    long idle_limit_ms;
+    char key[HC_POOL_KEY];
+} HcPoolConn;
+
+struct HcPool {
+    HcPoolOpts o;
+    int pid;
+    HcPoolConn *conns;     /* o.max_total entries */
+    HcPoolStats st;
+};
+typedef struct HcPool HcPool;
+
+static void hcp_close(HcPoolConn *c, int quiet) {
+    if (c->tc) {
+        if (quiet) hc_tls_discard(c->tc); else hc_tls_close(c->tc);
+        mm_free(c->tc);
+    }
+    if (c->fd >= 0) sy_close(c->fd);
+    c->fd = -1;
+    c->tc = NULL;
+}
+
+static int hcp_opt(long v, long def, long max, long *out) {
+    if (v < 0 || v > max) return 0;
+    *out = v ? v : def;
+    return 1;
+}
+
+int hc_pool_new(const HcPoolOpts *opts, HcPool **out) {
+    HcPoolOpts z = {0};
+    const HcPoolOpts *o = opts ? opts : &z;
+    long per, total, idle, reqs;
+    HcPool *p;
+    int i;
+    if (!out) return HC_EINVAL;
+    *out = NULL;
+    if (!hcp_opt(o->max_per_origin, HC_POOL_PER_ORIGIN_DEF, HC_POOL_PER_ORIGIN_MAX, &per) ||
+        !hcp_opt(o->max_total, HC_POOL_TOTAL_DEF, HC_POOL_TOTAL_MAX, &total) ||
+        !hcp_opt(o->idle_ms, HC_POOL_IDLE_DEF_MS, HC_POOL_IDLE_MAX_MS, &idle) ||
+        !hcp_opt(o->max_requests, HC_POOL_REQ_DEF, HC_POOL_REQ_MAX, &reqs)) return HC_EINVAL;
+    p = (HcPool *)mm_alloc((long)sizeof *p);
+    if (!p) return HC_ENOMEM;
+    memset(p, 0, sizeof *p);
+    p->conns = (HcPoolConn *)mm_alloc((long)sizeof(HcPoolConn) * total);
+    if (!p->conns) { mm_free(p); return HC_ENOMEM; }
+    for (i = 0; i < total; i++) { p->conns[i].fd = -1; p->conns[i].tc = NULL; }
+    p->o.max_per_origin = (int)per;
+    p->o.max_total = (int)total;
+    p->o.idle_ms = idle;
+    p->o.max_requests = (int)reqs;
+    p->pid = sy_pid();
+    *out = p;
+    return HC_OK;
+}
+
+/* In a forked child the descriptors are closed without writing: the TLS state belongs to the parent. */
+void hc_pool_free(HcPool *p) {
+    int i, quiet;
+    if (!p) return;
+    quiet = sy_pid() != p->pid;
+    for (i = 0; i < p->o.max_total; i++) hcp_close(&p->conns[i], quiet);
+    mm_free(p->conns);
+    mm_free(p);
+}
+
+void hc_pool_stats(const HcPool *p, HcPoolStats *out) {
+    if (!out) return;
+    if (!p) { memset(out, 0, sizeof *out); return; }
+    *out = p->st;
+}
+
+static void hcp_hex(char *out, const unsigned char *d, int n) {
+    static const char hx[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < n; i++) { out[2 * i] = hx[d[i] >> 4]; out[2 * i + 1] = hx[d[i] & 15]; }
+    out[2 * n] = 0;
+}
+
+/* Trust identity: SHA-256 over the sorted pin digests, and SHA-256 over every root DER. A
+ * connection verified under one trust configuration is never handed to another. */
+static int hcp_trust_id(const HcReq *req, const HcTrustStore *roots, char out[2 * 32 + 2 * 32 + 2]) {
+    unsigned char pd[HC_POOL_PINS_MAX][32], d[32], tmp[32];
+    cs_sha256_t s;
+    int i, j, n = req->tls_pins ? req->npins : 0;
+    if (n < 0 || n > HC_POOL_PINS_MAX) return HC_EINVAL;
+    for (i = 0; i < n; i++) {
+        char low[160];
+        long k, len = req->tls_pins[i] ? (long)strlen(req->tls_pins[i]) : 0;
+        if (len >= (long)sizeof low) return HC_EINVAL;
+        for (k = 0; k < len; k++) low[k] = hc_lower(req->tls_pins[i][k]);
+        cs_sha256(low, len, pd[i]);
+        for (j = i; j > 0 && memcmp(pd[j - 1], pd[j], 32) > 0; j--) {
+            memcpy(tmp, pd[j], 32); memcpy(pd[j], pd[j - 1], 32); memcpy(pd[j - 1], tmp, 32);
+        }
+    }
+    cs_sha256_init(&s);
+    for (i = 0; i < n; i++) cs_sha256_update(&s, pd[i], 32);
+    cs_sha256_final(&s, d);
+    hcp_hex(out, d, 32);
+    cs_sha256_init(&s);
+    if (roots) {
+        for (i = 0; i < roots->count; i++) {
+            unsigned char len8[8];
+            long L = roots->items[i].derlen;
+            for (j = 0; j < 8; j++) len8[j] = (unsigned char)(L >> (8 * j));
+            cs_sha256_update(&s, len8, 8);
+            cs_sha256_update(&s, roots->items[i].der, L);
+        }
+    }
+    cs_sha256_final(&s, d);
+    out[64] = roots ? 'r' : '-';
+    hcp_hex(out + 65, d, 32);
+    return HC_OK;
+}
+
+static int hcp_key(const HcReq *req, const HcTrustStore *roots, char *key) {
+    HcUrl u;
+    char host[HC_URL_HOST_CAP], trust[2 * 32 + 2 * 32 + 2];
+    long i, n;
+    int rc = hc_parse_url(req->url, &u);
+    if (rc != HC_OK) return rc;
+    n = (long)strlen(u.host);
+    for (i = 0; i <= n; i++) host[i] = hc_lower(u.host[i]);
+    if (u.is_https) {
+        rc = hcp_trust_id(req, roots, trust);
+        if (rc != HC_OK) return rc;
+    } else {
+        trust[0] = '-';
+        trust[1] = 0;
+    }
+    if (req->resolved_ip && strlen(req->resolved_ip) > 64) return HC_EINVAL;
+    if (cx_fmt(key, HC_POOL_KEY, "%s|%s|%d|%s|%s", u.is_https ? "https" : "http", host, u.port,
+               req->resolved_ip ? req->resolved_ip : "", trust)) return HC_EINVAL;
+    return HC_OK;
+}
+
+static void hcp_expire(HcPool *p, long now) {
+    int i;
+    for (i = 0; i < p->o.max_total; i++) {
+        HcPoolConn *c = &p->conns[i];
+        if (c->fd >= 0 && now - c->last_ms >= c->idle_limit_ms) { hcp_close(c, 0); p->st.evicted_idle++; }
+    }
+}
+
+/* Most recently used idle connection for KEY that has nothing to read; -1 when none. */
+static int hcp_checkout(HcPool *p, const char *key, HcSlot *slot) {
+    for (;;) {
+        int i, best = -1;
+        for (i = 0; i < p->o.max_total; i++) {
+            HcPoolConn *c = &p->conns[i];
+            if (c->fd >= 0 && !strcmp(c->key, key) && (best < 0 || c->last_ms > p->conns[best].last_ms)) best = i;
+        }
+        if (best < 0) return -1;
+        /* An idle connection must be silent: EOF, an alert or stray bytes mean it is unusable. */
+        if (sy_readable(p->conns[best].fd, 0) != 0) {
+            hcp_close(&p->conns[best], 0);
+            p->st.closed_unclean++;
+            continue;
+        }
+        slot->fd = p->conns[best].fd;
+        slot->tc = p->conns[best].tc;
+        p->conns[best].fd = -1;
+        p->conns[best].tc = NULL;
+        return best;
+    }
+}
+
+static void hcp_checkin(HcPool *p, const char *key, HcSlot *slot, int uses) {
+    int i, free_i = -1, same = 0, old_same = -1, old_any = -1;
+    long now = sy_now_ms();
+    HcPoolConn *c;
+    if (uses >= p->o.max_requests) {
+        HcPoolConn t = {slot->fd, slot->tc};
+        hcp_close(&t, 0);
+        return;
+    }
+    for (i = 0; i < p->o.max_total; i++) {
+        c = &p->conns[i];
+        if (c->fd < 0) { if (free_i < 0) free_i = i; continue; }
+        if (old_any < 0 || c->last_ms < p->conns[old_any].last_ms) old_any = i;
+        if (!strcmp(c->key, key)) {
+            same++;
+            if (old_same < 0 || c->last_ms < p->conns[old_same].last_ms) old_same = i;
+        }
+    }
+    if (same >= p->o.max_per_origin) { hcp_close(&p->conns[old_same], 0); p->st.evicted_cap++; free_i = old_same; }
+    else if (free_i < 0) { hcp_close(&p->conns[old_any], 0); p->st.evicted_cap++; free_i = old_any; }
+    c = &p->conns[free_i];
+    c->fd = slot->fd;
+    c->tc = slot->tc;
+    c->uses = uses;
+    c->last_ms = now;
+    c->idle_limit_ms = p->o.idle_ms;
+    if (slot->ka_ms >= 0 && slot->ka_ms < c->idle_limit_ms) c->idle_limit_ms = slot->ka_ms;
+    memcpy(c->key, key, sizeof c->key);
+}
+
+/* RFC 9110 sec.9.2.2: methods whose repetition has the same intended effect. */
+static int hcp_idempotent(const char *m) {
+    static const char *const ok[] = {"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE", 0};
+    int i;
+    if (!m || !m[0]) return 1;
+    for (i = 0; ok[i]; i++) if (hc_ieq_n(m, (long)strlen(m), ok[i]) && strlen(m) == strlen(ok[i])) return 1;
+    return 0;
+}
+
+static int hcp_call(HcPool *p, const HcReq *req, const HcStreamOptions *options,
+                    const HcTrustStore *roots, HcHdrCb on_hdr, HcDataCb on_data, void *ud,
+                    char *err, long errcap) {
+    char key[HC_POOL_KEY];
+    HcTrustStore ts;
+    HcReq q;
+    HcSlot slot;
+    int rc, at, uses = 0, attempt;
+    hc_set_err(err, errcap, "");
+    if (!p || !req || !req->url || sy_pid() != p->pid) {
+        hc_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+    if (options && options->on_wire) {
+        hc_set_err(err, errcap, "wire observation is not available on pooled connections");
+        return HC_EINVAL;
+    }
+    hc_trust_init(&ts);
+    q = *req;
+    /* A CA path is read once per call, and its roots become part of the key. */
+    if (!roots && q.ca_pem_path && q.ca_pem_path[0] && hc_ieq_n(q.url, 8, "https://")) {
+        int loaded = hc_trust_load_file(&ts, q.ca_pem_path);
+        if (loaded < 0) { hc_trust_free(&ts); hc_set_err(err, errcap, hc_strerror(loaded)); return loaded; }
+        q.ca_pem_path = NULL;
+        if (ts.count > 0) roots = &ts;
+    }
+    rc = hcp_key(&q, roots, key);
+    if (rc != HC_OK) { hc_trust_free(&ts); hc_set_err(err, errcap, hc_strerror(rc)); return rc; }
+    hcp_expire(p, sy_now_ms());
+    for (attempt = 0; attempt < 2; attempt++) {
+        slot.fd = -1;
+        slot.tc = NULL;
+        at = attempt ? -1 : hcp_checkout(p, key, &slot);
+        uses = at >= 0 ? p->conns[at].uses : 0;
+        if (at >= 0) p->st.reuses++; else p->st.dials++;
+        rc = hc_stream_impl(&q, options, roots, on_hdr, on_data, ud, err, errcap, NULL, &slot);
+        if (slot.fd >= 0) {
+            hcp_checkin(p, key, &slot, uses + 1);
+            break;
+        }
+        if (rc == HC_OK || !slot.dead) break;
+        /* A reused connection ended before any response byte: the server closed it while idle. */
+        p->st.closed_unclean++;
+        if (!hcp_idempotent(q.method)) {
+            rc = HC_ESTALE;
+            hc_set_err(err, errcap, hc_strerror(rc));
+            break;
+        }
+        p->st.retries++;
+    }
+    hc_trust_free(&ts);
+    return rc;
+}
+
+int hc_pool_stream(HcPool *p, const HcReq *req, const HcStreamOptions *options,
+                   HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap) {
+    return hcp_call(p, req, options, NULL, on_hdr, on_data, ud, err, errcap);
+}
+
+int hc_pool_stream_trusted(HcPool *p, const HcReq *req, const HcStreamOptions *options,
+                           const HcTrustSnapshot *snapshot, HcHdrCb on_hdr, HcDataCb on_data,
+                           void *ud, char *err, long errcap) {
+    if (!snapshot) {
+        hc_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+    return hcp_call(p, req, options, (const HcTrustStore *)snapshot, on_hdr, on_data, ud, err, errcap);
+}
+
+int hc_pool_do(HcPool *p, const HcReq *req, HcResp *resp, char *err, long errcap) {
+    HcDoCtx ctx;
+    int rc;
+    if (!req || !resp) {
+        hc_set_err(err, errcap, hc_strerror(HC_EINVAL));
+        return HC_EINVAL;
+    }
+    memset(resp, 0, sizeof *resp);
+    memset(&ctx, 0, sizeof ctx);
+    ctx.resp = resp;
+    rc = hcp_call(p, req, NULL, NULL, hc_do_on_hdr, hc_do_on_data, &ctx, err, errcap);
+    return hc_do_finish(&ctx, resp, rc, err, errcap);
 }
