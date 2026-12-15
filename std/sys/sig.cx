@@ -2,6 +2,10 @@
 // api: returns-neg-errno	all	tests/check-std-floor.cx
 #pragma cx export sy_sig_handle
 // api: returns-neg-errno	all	tests/check-std-floor.cx
+#pragma cx export sy_sig_poll
+// api: returns-ptr-or-null	all	tests/check-std-floor.cx
+#pragma cx export sy_sig_win_thunk
+// api: returns-neg-errno	all	tests/check-std-floor.cx
 #pragma cx export sy_sig_default
 // api: returns-neg-errno	all	tests/check-std-floor.cx
 #pragma cx export sy_sig_ignore
@@ -18,6 +22,7 @@
 #pragma cx dock
 #pragma cx use sys.syscall
 #pragma cx use sys.mem
+#pragma cx use sys.winbridge
 #include <signal.h>
 
 void sy_abort(void) { abort(); }
@@ -50,44 +55,10 @@ int sy_sig_c99_abi(int signals[6], long dispositions[3]) {
 #define __syscall6(nr, a, b, c, d, e) sy_host_syscall6((long)(nr), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e))
 #endif
 #endif
-/* L0 sys/sig: signal dispositions registered with the kernel, raise, and exit handlers
-   (plans/cx-layers.md, plans/cx-l0-sig-2026-10-30.md). 0 or -errno, never errno.
-
-   Why this unit exists: the prelude's signal()/sigaction() only fill an in-process table that
-   raise() reads (include/signal.h says so); nothing reaches the kernel, so an outside SIGINT or
-   SIGTERM never runs a handler and SIGPIPE cannot be ignored. Here the dispositions are real
-   rt_sigaction calls.
-
-   How a handler is entered: compiled code uses the unisa tape ABI, not the platform C ABI the
-   kernel calls a handler with (x86_64: argument 0 is rax, the kernel passes the signal in rdi;
-   arm64: the return address lives on the x7 tape, the kernel leaves it in x30). One page made
-   once at run time (sys.mem: map, write, then read+execute) holds a small entry thunk that moves
-   the signal into the tape's argument register and jumps to syg_dispatch, which calls the
-   handler kept in syg_fn[sig].
-     Linux x86_64: entry  mov %rdi,%rax; movabs $syg_dispatch,%rcx; jmp *%rcx
-                   restorer (SA_RESTORER, required there)  mov $15,%rax; syscall  (rt_sigreturn)
-     Linux arm64:  entry  mov x16,sp; sub x7,x16,#16; str x30,[x7]; ldr x16,=syg_dispatch; br x16
-                   The tape shares the process stack and runs BELOW the hardware sp, so a signal
-                   frame pushed at sp would land on live tape frames: handlers run on an
-                   alternate stack (sigaltstack, 256 KiB, SA_ONSTACK) and the thunk starts the
-                   tape just under the frame there. No restorer: the kernel's vdso returns.
-     macOS x86_64: the raw __sigaction (46) takes a trampoline, and there is no libsystem
-                   _sigtramp: the thunk itself is it. Entered as tramp(handler, infostyle,
-                   sig, siginfo, uctx), it saves uctx/infostyle on the stack, calls
-                   syg_dispatch(sig) and ends with sigreturn(uctx, infostyle) (0x20000b8).
-     macOS arm64:  the same trampoline contract (x0..x4) on an alternate stack (sigaltstack 53,
-                   SA_ONSTACK) as on Linux arm64; x1/x4 kept above sp, the tape below them,
-                   sigreturn through svc #0x80 with x16 = 184.
-                   2026-10-30: written from the contract, compiled for osx/x86_64 and osx/arm64;
-                   never run on a Mac here (UNMEASURED), so a fault would show up there first.
-     Windows: no POSIX dispositions (-ENOSYS).
-   Flags: SA_RESTART (a read interrupted by a handled signal is restarted, as BSD signal()), the
-   signal itself is blocked while its handler runs (no SA_NODEFER), so "default, then raise"
-   inside a handler takes effect when the handler returns.
-   Limits: handlers run on the thread that takes the signal and the alternate stack is set for
-   the first thread that installs one (arm64). errno is per unit (plans/errno-per-unit-
-   2026-10-30.md): a handler that calls into its own unit's prelude should save and restore that
-   errno itself. */
+/* L0 sys/sig: kernel signal dispositions, raise, and exit handlers. 0 or -errno.
+   Unix: entry thunk page bridges platform C ABI -> unisa tape ABI (SA_RESTART; arm64 SA_ONSTACK).
+   Windows: SetConsoleCtrlHandler runs on an OS thread (deferred delivery via sy_sig_poll();
+   CTRL_CLOSE/CTRL_LOGOFF/CTRL_SHUTDOWN have Windows's ~5s bounded wait). */
 
 #define SYG_NSIG 65
 #define SYG_NAX 32
@@ -107,10 +78,10 @@ static void syg_dispatch(int sig) {
     if (f) f(sig);
 }
 
-/* The largest signal number this platform takes; 0 when it has no POSIX signals. */
+/* The largest signal number this platform takes; Windows supports SIGINT(2)/SIGTERM(15). */
 static int syg_max(void) {
 #if defined(_WIN32)
-    return 0;
+    return 15;
 #elif defined(__APPLE__)
     return 31;
 #else
@@ -127,6 +98,95 @@ static void syg_put32(unsigned char *p, unsigned int v) {
     int i;
     for (i = 0; i < 4; i++) { p[i] = (unsigned char)(v & 0xff); v = v >> 8; }
 }
+
+#if defined(_WIN32)
+static int syg_win_installed;
+static volatile int syg_win_kind[16];
+static volatile unsigned int syg_win_pending;
+static unsigned char *syg_win_thunk_page;
+
+static int syg_win_ctrl_handler(unsigned int ctrl_type) {
+    int sig = 0;
+    if (ctrl_type == 0u || ctrl_type == 1u) sig = 2;
+    else if (ctrl_type == 2u || ctrl_type == 5u || ctrl_type == 6u) sig = 15;
+    if (!sig) return 0;
+    if (syg_win_kind[sig] == 1) return 1;
+    if (syg_win_kind[sig] == 2) {
+        syg_win_pending = syg_win_pending | (1u << sig);
+        return 1;
+    }
+    return 0;
+}
+
+#if defined(__x86_64__)
+static int syg_win_emit_xmm(unsigned char *p, unsigned char op) {
+    int i, n = 0;
+    for (i = 0; i < 10; i++) {
+        int reg = 6 + i;
+        if (reg >= 8) { p[n++] = 0x44; reg -= 8; }
+        p[n++] = 0x0f; p[n++] = op;
+        p[n++] = (unsigned char)(0x84 | (reg << 3));
+        p[n++] = 0x24;
+        syg_put32(p + n, (unsigned int)(i * 16));
+        n += 4;
+    }
+    return n;
+}
+#endif
+
+static unsigned long long syg_win_callback_addr(void) {
+#if defined(__x86_64__)
+    /* Win64->SysV thunk: preserve rdi, rsi, xmm6-xmm15; keep 16B rsp alignment before call. */
+    if (!syg_win_thunk_page) {
+        void *pg = 0;
+        unsigned char *p;
+        int n = 0;
+        if (sy_map_none(&pg, SYG_PAGE) != 0) return 0;
+        if (sy_protect_rw(pg, SYG_PAGE) != 0) { sy_unmap(pg, SYG_PAGE); return 0; }
+        p = (unsigned char *)pg;
+        p[n++] = 0x57; p[n++] = 0x56;                            /* push rdi; push rsi */
+        p[n++] = 0x48; p[n++] = 0x81; p[n++] = 0xec;             /* sub rsp, 168 */
+        syg_put32(p + n, 168u); n += 4;
+        n += syg_win_emit_xmm(p + n, 0x11);                      /* save xmm6..xmm15 */
+        p[n++] = 0x89; p[n++] = 0xcf;                            /* mov edi, ecx */
+        p[n++] = 0x48; p[n++] = 0xb8;                            /* movabs rax, &syg_win_ctrl_handler */
+        syg_put64(p + n, (unsigned long)(void *)syg_win_ctrl_handler); n += 8;
+        p[n++] = 0xff; p[n++] = 0xd0;                            /* call rax */
+        n += syg_win_emit_xmm(p + n, 0x10);                      /* restore xmm6..xmm15 */
+        p[n++] = 0x48; p[n++] = 0x81; p[n++] = 0xc4;             /* add rsp, 168 */
+        syg_put32(p + n, 168u); n += 4;
+        p[n++] = 0x5e; p[n++] = 0x5f; p[n++] = 0xc3;             /* pop rsi; pop rdi; ret */
+        if (sy_protect_rx(pg, SYG_PAGE) != 0) { sy_unmap(pg, SYG_PAGE); return 0; }
+        syg_win_thunk_page = p;
+    }
+    return (unsigned long long)(void *)syg_win_thunk_page;
+#else
+    return (unsigned long long)(void *)syg_win_ctrl_handler;
+#endif
+}
+
+static int syg_win_ensure(void) {
+    unsigned long long fn, cb;
+    if (syg_win_installed) return 0;
+    fn = sy_win_sym("SetConsoleCtrlHandler");
+    if (!fn) return -ENOSYS;
+    cb = syg_win_callback_addr();
+    if (!cb) return -ENOMEM;
+    if (sy_win_call4(fn, cb, 1, 0, 0) == 0) return -EIO;
+    syg_win_installed = 1;
+    return 0;
+}
+#endif
+
+static void *syg_win_thunk_os(void) {
+#if defined(_WIN32) && defined(__x86_64__)
+    return (void *)syg_win_thunk_page;
+#else
+    return 0;
+#endif
+}
+
+void *sy_sig_win_thunk(void) { return syg_win_thunk_os(); }
 
 /* Write the thunk bytes for this machine into P (writable). 0, or -ENOSYS. */
 static int syg_code(unsigned char *p) {
@@ -196,6 +256,9 @@ static int syg_code(unsigned char *p) {
 
 /* The thunk page, made once. 0, or -errno. */
 static int syg_ready(void) {
+#if defined(_WIN32)
+    return 0;
+#else
     void *pg = 0;
     int rc;
     if (syg_page) return 0;
@@ -207,6 +270,7 @@ static int syg_ready(void) {
     if (rc != 0) { sy_unmap(pg, SYG_PAGE); return rc; }
     syg_page = (unsigned char *)pg;
     return 0;
+#endif
 }
 
 /* arm64 Linux: one alternate signal stack (see the head comment). 0, or -errno. */
@@ -252,9 +316,14 @@ static int syg_altstack(void) {
    0, or -errno. */
 static int syg_act(int sig, int kind) {
 #if defined(_WIN32)
-    (void)sig;
-    (void)kind;
-    return -ENOSYS;
+    int rc;
+    if (sig != 2 && sig != 15) return -ENOSYS;
+    if (kind != 0) {
+        rc = syg_win_ensure();
+        if (rc != 0) return rc;
+    }
+    syg_win_kind[sig] = kind;
+    return 0;
 #elif defined(__APPLE__)
     struct { void *handler; void *tramp; unsigned int mask; int flags; } a;
     long r;
@@ -305,7 +374,12 @@ static int syg_act(int sig, int kind) {
 /* The kernel's kill(getpid(), SIG). 0, or -errno. */
 static int syg_kill_self(int sig) {
 #if defined(_WIN32)
-    (void)sig;
+    if (sig != 2 && sig != 15) return -ENOSYS;
+    if (syg_win_kind[sig] == 1) return 0;
+    if (syg_win_kind[sig] == 2) {
+        syg_win_pending = syg_win_pending | (1u << sig);
+        return 0;
+    }
     return -ENOSYS;
 #else
     errno = 0;
@@ -347,6 +421,24 @@ int sy_sig_ignore(int sig) {
     if (rc == 0) syg_fn[sig] = 0;
     return rc;
 }
+
+static int syg_poll_os(void) {
+#if defined(_WIN32)
+    unsigned int mask = syg_win_pending;
+    int fired = 0;
+    if (!mask) return 0;
+    syg_win_pending = syg_win_pending & ~mask;
+    if ((mask & (1u << 2)) && syg_win_kind[2] == 2 && syg_fn[2]) { syg_fn[2](2); fired++; }
+    if ((mask & (1u << 15)) && syg_win_kind[15] == 2 && syg_fn[15]) { syg_fn[15](15); fired++; }
+    return fired;
+#else
+    return 0;
+#endif
+}
+
+/* Dispatch any deferred signals recorded by the Windows console control callback on the
+   calling (main) thread. Returns count of handlers invoked (always 0 on Unix). */
+int sy_sig_poll(void) { return syg_poll_os(); }
 
 /* Send SIG to this process through the kernel (its handler, if any, has run when this returns,
    unless SIG is blocked, e.g. inside its own handler). 0, or -errno; -ENOSYS on Windows. */
