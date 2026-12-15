@@ -1,0 +1,470 @@
+/* Unit tests for proxy.vmess (VMess AEAD codec).
+ *
+ * Cases named "selfcheck-*" only prove that px's own encoder and decoder agree with each other; they say
+ * nothing about interoperability with other VMess implementations.  KDF cases derive the expected value
+ * from the HMAC definition with cs_hmac_sha256, independently of px_vmess_kdf's code path.
+ *
+ * Cases named "fixture-*" compare with values derived independently from the V2Fly developer document by
+ * 2:ompcdx2 (design ruling D7; vmess-aead-v1.json, SHA-256 4074e869...5e21e6; derived without px code or
+ * any VMess implementation).  They pin the KDF reading, the EAuID, the request (117 bytes) and the
+ * response (38 bytes).  Still not network interoperability evidence. */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use crypto.b64
+#pragma cx use crypto.ct
+#pragma cx use crypto.sha256
+#pragma cx use crypto.gcm
+#pragma cx use crypto.crc32
+#pragma cx use proxy.vmess
+#pragma cx use proxy.vless
+#pragma cx use crypto.aes
+#pragma cx use text.text
+#pragma cx use sys.io
+
+static const char *U0 = "5783a3e7-e373-51cd-8642-c83782b807c5";
+static const char *U1 = "de305d54-75b4-431b-adb2-eb6b9e546014";
+static const long long NOW = 1700000000LL;
+static const int WIN = 90;
+
+static unsigned char g_buf[4096];
+static px_vmess_auth_t g_auth;
+static px_vmess_replay_t g_rp;
+
+static void fill_req(px_vmess_req_t *r, const char *host, int port, int sec, int opt, int pad) {
+    int i;
+    mm_fill(r, (long)sizeof(*r), 0, (long)sizeof(*r));
+    r->cmd = PX_VMESS_CMD_TCP;
+    tx_copy(r->host, (long)sizeof r->host, host, tx_len(host, 256));
+    r->port = port;
+    r->sec = sec;
+    r->opt = opt;
+    r->pad = pad;
+    for (i = 0; i < 16; i++) { r->req_iv[i] = (unsigned char)(0x10 + i); r->req_key[i] = (unsigned char)(0x80 + 3 * i); }
+    r->resp_v = 0x5a;
+}
+
+static const unsigned char RND[12] = { 1, 2, 3, 4, 9, 8, 7, 6, 5, 4, 3, 2 };
+static const unsigned char PADB[64] = { 0xee };
+
+static int hex_eq(const unsigned char *d, long n, const char *hex) {
+    static char buf[2 * 512 + 1];
+    if (n * 2 >= (long)sizeof buf || cs_hex_encode(d, n, buf, (long)sizeof buf) < 0) return 0;
+    return tx_len(hex, (long)sizeof buf) == n * 2 && mm_same(buf, hex, n * 2);
+}
+
+static int parse(const unsigned char *b, long n, long long now, px_vmess_req_t *o, int *u, long *used) {
+    return px_vmess_parse_req(&g_auth, &g_rp, now, WIN, b, n, o, u, used);
+}
+
+/* HMAC with hash H(m) = HMAC-SHA256(K1, m): the KDF's second level written from the definition. */
+static void hmac_over_hmac(const char *k1, long k1n, const unsigned char *k2, long k2n,
+                           const unsigned char *m, long mn, unsigned char out[32]) {
+    unsigned char kb[64], buf[64 + 128], inner[32];
+    long i;
+    mm_fill(kb, 64, 0, 64);
+    mm_copy(kb, 64, k2, k2n);
+    for (i = 0; i < 64; i++) buf[i] = (unsigned char)(kb[i] ^ 0x36);
+    mm_copy(buf + 64, 128, m, mn);
+    cs_hmac_sha256(k1, k1n, buf, 64 + mn, inner);
+    for (i = 0; i < 64; i++) buf[i] = (unsigned char)(kb[i] ^ 0x5c);
+    mm_copy(buf + 64, 128, inner, 32);
+    cs_hmac_sha256(k1, k1n, buf, 96, out);
+}
+
+/* Seal an arbitrary instruction section for USER the way a client would, to reach checks that a
+   well-formed builder never produces.  Bytes written. */
+static long seal_custom(const px_vmess_user_t *u, const unsigned char *ins, long hl, long alen_override,
+                        unsigned char *out) {
+    unsigned char k[32], n[32], len2[2];
+    const unsigned char *p[3];
+    long pl[3];
+    long lv = alen_override >= 0 ? alen_override : hl;
+    px_vmess_eauid(u, NOW, RND, out);
+    mm_copy(out + 34, 8, RND + 4, 8);
+    len2[0] = (unsigned char)(lv >> 8);
+    len2[1] = (unsigned char)lv;
+    p[1] = out; pl[1] = 16; p[2] = RND + 4; pl[2] = 8;
+    p[0] = (const unsigned char *)"VMess Header AEAD Key_Length"; pl[0] = 28;
+    px_vmess_kdf(u->cmdkey, 16, p, pl, 3, k);
+    p[0] = (const unsigned char *)"VMess Header AEAD Nonce_Length"; pl[0] = 30;
+    px_vmess_kdf(u->cmdkey, 16, p, pl, 3, n);
+    cs_gcm_seal(k, 16, n, 12, out, 16, len2, 2, out + 16, out + 18);
+    p[0] = (const unsigned char *)"VMess Header AEAD Key"; pl[0] = 21;
+    px_vmess_kdf(u->cmdkey, 16, p, pl, 3, k);
+    p[0] = (const unsigned char *)"VMess Header AEAD Nonce"; pl[0] = 23;
+    px_vmess_kdf(u->cmdkey, 16, p, pl, 3, n);
+    cs_gcm_seal(k, 16, n, 12, out, 16, ins, hl, out + 42, out + 42 + hl);
+    return 42 + hl + 16;
+}
+
+/* A valid instruction for 1.2.3.4:443 into INS; returns its length (FNV included). */
+static long good_ins(unsigned char *ins, int opt, int sec, int pad) {
+    long i, hl;
+    ins[0] = 1;
+    for (i = 0; i < 16; i++) { ins[1 + i] = (unsigned char)i; ins[17 + i] = (unsigned char)(i * 7); }
+    ins[33] = 0x33;
+    ins[34] = (unsigned char)opt;
+    ins[35] = (unsigned char)((pad << 4) | sec);
+    ins[36] = 0;
+    ins[37] = 1;
+    ins[38] = 0x01;
+    ins[39] = 0xbb;
+    ins[40] = 1;
+    ins[41] = 1; ins[42] = 2; ins[43] = 3; ins[44] = 4;
+    hl = 45;
+    for (i = 0; i < pad; i++) ins[hl++] = 0xaa;
+    {
+        unsigned f = cs_fnv1a32(ins, hl);
+        ins[hl] = (unsigned char)(f >> 24); ins[hl + 1] = (unsigned char)(f >> 16);
+        ins[hl + 2] = (unsigned char)(f >> 8); ins[hl + 3] = (unsigned char)f;
+    }
+    return hl + 4;
+}
+
+static int refuse_ins(const px_vmess_user_t *u, unsigned char *ins, long hl, int want) {
+    px_vmess_req_t o;
+    int user;
+    long used, n;
+    px_vmess_replay_init(&g_rp);
+    n = seal_custom(u, ins, hl, -1, g_buf);
+    return parse(g_buf, n, NOW, &o, &user, &used) == want;
+}
+
+/* Seal a sequence of chunks with one stream, open them byte-dribbled with the peer stream. */
+static int stream_roundtrip(int sec, int opt, int dir) {
+    static unsigned char pl[16384], wire[3 * 16400], got[16384 * 2], tmp[16384];
+    px_vmess_req_t r;
+    px_vmess_stream_t tx, rx;
+    long sizes[4] = { 1, 1000, 0, 0 }, off = 0, w = 0, gotn = 0, i, step;
+    int k, rc, ends = 0;
+    sizes[2] = PX_VMESS_CHUNK_PAYLOAD;
+    for (i = 0; i < 16384; i++) pl[i] = (unsigned char)(i * 31 + 7);
+    fill_req(&r, "example.test", 443, sec, opt, 0);
+    if (px_vmess_stream_init(&tx, &r, dir) || px_vmess_stream_init(&rx, &r, dir)) return 0;
+    for (k = 0; k < 4; k++) {
+        long n = px_vmess_chunk_seal(&tx, pl, sizes[k], PADB, wire + w, (long)sizeof wire - w);
+        if (n < 2) return 0;
+        w += n;
+    }
+    /* feed 1, 2, 3 ... bytes at a time */
+    step = 1;
+    while (off < w) {
+        long have = step, used = 0, outn = 0;
+        if (have > w - off) have = w - off;
+        rc = px_vmess_chunk_open(&rx, wire + off, have, tmp, (long)sizeof tmp, &outn, &used);
+        if (rc < 0) return 0;
+        if (rc == 0) { step++; if (off + step > w) step = w - off; continue; }
+        mm_copy(got + gotn, (long)sizeof got - gotn, tmp, outn);
+        gotn += outn;
+        off += used;
+        if (rc == 2) ends++;
+        step = 1;
+    }
+    if (ends != 1 || gotn != 1 + 1000 + PX_VMESS_CHUNK_PAYLOAD) return 0;
+    return mm_same(got, pl, 1) && mm_same(got + 1, pl, 1000) && mm_same(got + 1001, pl, PX_VMESS_CHUNK_PAYLOAD);
+}
+
+int main(void) {
+    px_vmess_req_t r, o;
+    px_vmess_user_t u0, u1;
+    unsigned char id[16], out[32], ref[32], ins[400], tmp[16384];
+    int user, rc, i;
+    long n, used, k;
+    tk_begin("vmess.");
+
+    /* ---- KDF from the HMAC definition ---- */
+    {
+        const unsigned char key[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        const unsigned char *p[1];
+        long pl[1];
+        px_vmess_kdf(key, 16, 0, 0, 0, out);
+        cs_hmac_sha256("VMess AEAD KDF", 14, key, 16, ref);
+        tk_ok(mm_same(out, ref, 32), "kdf-no-path-is-hmac-sha256");
+        p[0] = (const unsigned char *)"AES Auth ID Encryption";
+        pl[0] = 22;
+        px_vmess_kdf(key, 16, p, pl, 1, out);
+        hmac_over_hmac("VMess AEAD KDF", 14, p[0], 22, key, 16, ref);
+        tk_ok(mm_same(out, ref, 32), "kdf-one-path-is-nested-hmac");
+        tk_ok(px_vmess_kdf(0, 16, 0, 0, 0, out) == -EINVAL && px_vmess_kdf(key, 16, p, pl, 5, out) == -EINVAL &&
+              px_vmess_kdf(key, 65, 0, 0, 0, out) == -EINVAL, "kdf-bad-args");
+    }
+
+    /* ---- independent fixtures (D7) ---- */
+    {
+        static const unsigned char rnd[12] = { 0xde, 0xad, 0xbe, 0xef, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7 };
+        static const unsigned char padb[2] = { 0xca, 0xfe };
+        static const char *req_hex =
+            "bddad33cfa11c8fca0bb1a8e2139237765cb93b5992f0040d6db2f3a7e6052166e73a0a1a2a3a4a5a6a7"
+            "bf314533de50b15f3d1ad8cd869d090e4c24e534f0d6e0dde966aafba80d6f54b167ac6ea4a3108099e2de3f"
+            "fdc6fffaee0e4deedc0a26b2edcbdfb1f37154eb8451daf1c5ee650599a2ba";
+        px_vmess_user_t fu;
+        px_vmess_auth_t fa;
+        const unsigned char *p[3];
+        long pl[3];
+        unsigned char e[16];
+        px_vless_parse_uuid("00112233-4455-4677-8899-aabbccddeeff", 36, id);
+        px_vmess_user_init(&fu, id);
+        tk_ok(hex_eq(fu.cmdkey, 16, "8bc17118994a028971369f225ac29eed"), "fixture-cmdkey");
+        px_vmess_kdf(fu.cmdkey, 16, 0, 0, 0, out);
+        tk_ok(hex_eq(out, 32, "aa1bd3365861ae63436c871cefdab8df4c45445fafa2a8e95428e5ec46a12e59"), "fixture-kdf-h0");
+        px_vmess_eauid(&fu, NOW, rnd, e);
+        tk_ok(hex_eq(e, 16, "bddad33cfa11c8fca0bb1a8e21392377"), "fixture-eauid");
+        p[0] = (const unsigned char *)"VMess Header AEAD Key_Length"; pl[0] = 28;
+        p[1] = e; pl[1] = 16;
+        p[2] = rnd + 4; pl[2] = 8;
+        px_vmess_kdf(fu.cmdkey, 16, p, pl, 3, out);
+        tk_ok(hex_eq(out, 32, "4e238c7ad8ecf116817106c07d68c5edbcb3a9fdcb6d10cf3b1f043ed3e53a54"), "fixture-kdf-h3-alength-key");
+        fill_req(&r, "example.org", 443, PX_VMESS_SEC_AES128GCM, PX_VMESS_OPT_S, 2);
+        for (i = 0; i < 16; i++) { r.req_iv[i] = (unsigned char)i; r.req_key[i] = (unsigned char)(0x10 + i); }
+        r.resp_v = 0x42;
+        n = px_vmess_build_req(&fu, &r, NOW, rnd, padb, g_buf, (long)sizeof g_buf);
+        tk_ok(n == 117 && hex_eq(g_buf, 117, req_hex), "fixture-request-117");
+        px_vmess_auth_init(&fa);
+        px_vmess_auth_add(&fa, "00112233-4455-4677-8899-aabbccddeeff", 36);
+        px_vmess_replay_init(&g_rp);
+        tk_ok(px_vmess_parse_req(&fa, &g_rp, NOW, WIN, g_buf, n, &o, &user, &used) == 1 && used == 117 &&
+              tx_eqz(o.host, "example.org") && o.port == 443 && o.pad == 2 && o.resp_v == 0x42, "fixture-request-parses");
+        n = px_vmess_build_resp(&r, g_buf, (long)sizeof g_buf);
+        tk_ok(n == 38 && hex_eq(g_buf, 38, "9bdfb1639712b6a6348d0087b8d1af379ecf70afb5ebb377066e79586918c758b5afc6888061"),
+              "fixture-response-38");
+        px_vmess_auth_wipe(&fa);
+    }
+
+    /* ---- users ---- */
+    px_vmess_auth_init(&g_auth);
+    tk_ok(px_vmess_auth_add(&g_auth, U0, 36) == 0 && px_vmess_auth_add(&g_auth, "nope", 4) == -EINVAL, "auth-add");
+    px_vless_parse_uuid(U0, 36, id);
+    px_vmess_user_init(&u0, id);
+    px_vless_parse_uuid(U1, 36, id);
+    px_vmess_user_init(&u1, id);
+    tk_ok(cs_ct_eq(u0.cmdkey, g_auth.u[0].cmdkey, 16) && !cs_ct_eq(u0.cmdkey, u1.cmdkey, 16), "cmdkey-per-uuid");
+
+    /* EAuID carries the time and a CRC over time||rand. */
+    {
+        unsigned char e[16], pt[16];
+        px_vmess_eauid(&u0, NOW, RND, e);
+        cs_aes_decrypt_block(&u0.ak, e, pt);
+        tk_ok(pt[0] == 0 && pt[7] == (unsigned char)NOW && mm_same(pt + 8, RND, 4) &&
+              (((unsigned)pt[12] << 24) | ((unsigned)pt[13] << 16) | ((unsigned)pt[14] << 8) | pt[15]) == cs_crc32(pt, 12),
+              "eauid-layout");
+    }
+
+    /* ---- request header roundtrips (selfcheck) ---- */
+    {
+        const char *hosts[3] = { "192.0.2.7", "2001:db8::1", "a.example.test" };
+        int ok = 1;
+        for (i = 0; i < 3; i++) {
+            int pad;
+            for (pad = 0; pad <= 15; pad += 15) {
+                fill_req(&r, hosts[i], 8443, PX_VMESS_SEC_AES128GCM, PX_VMESS_OPT_S | PX_VMESS_OPT_M, pad);
+                px_vmess_replay_init(&g_rp);
+                n = px_vmess_build_req(&u0, &r, NOW, RND, PADB, g_buf, (long)sizeof g_buf);
+                rc = parse(g_buf, n, NOW, &o, &user, &used);
+                if (rc != 1 || used != n || user != 0 || !tx_eqz(o.host, hosts[i]) || o.port != 8443 ||
+                    o.sec != r.sec || o.opt != r.opt || o.pad != pad || !mm_same(o.req_key, r.req_key, 16) ||
+                    !mm_same(o.req_iv, r.req_iv, 16) || o.resp_v != r.resp_v) ok = 0;
+            }
+        }
+        tk_ok(ok, "selfcheck-header-v4-v6-domain-pad");
+    }
+
+    /* Byte-by-byte: need more until the last byte, then complete; trailing data is not consumed. */
+    fill_req(&r, "a.example.test", 443, PX_VMESS_SEC_CHACHA20POLY1305, PX_VMESS_OPT_S, 3);
+    px_vmess_replay_init(&g_rp);
+    n = px_vmess_build_req(&u0, &r, NOW, RND, PADB, g_buf, (long)sizeof g_buf);
+    {
+        int ok = 1;
+        for (k = 0; k < n; k++) if (parse(g_buf, k, NOW, &o, &user, &used) != 0) ok = 0;
+        g_buf[n] = 0x77;
+        tk_ok(ok && parse(g_buf, n + 1, NOW, &o, &user, &used) == 1 && used == n, "selfcheck-header-byte-by-byte");
+    }
+
+    /* Multi-user: 32 users, match at slot 0 and slot 31. */
+    {
+        px_vmess_auth_t big;
+        char uu[37];
+        int ok = 1;
+        px_vmess_auth_init(&big);
+        for (i = 0; i < 32; i++) {
+            tx_copy(uu, (long)sizeof uu, "00000000-0000-4000-8000-0000000000", 34);
+            uu[34] = (char)('a' + i / 16);
+            uu[35] = "0123456789abcdef"[i % 16];
+            uu[36] = 0;
+            if (px_vmess_auth_add(&big, uu, 36) != 0) ok = 0;
+        }
+        ok = ok && px_vmess_auth_add(&big, U0, 36) == -ENOSPC;
+        for (i = 0; i < 32; i += 31) {
+            px_vmess_replay_init(&g_rp);
+            fill_req(&r, "192.0.2.1", 80, PX_VMESS_SEC_NONE, PX_VMESS_OPT_S, 0);
+            n = px_vmess_build_req(&big.u[i], &r, NOW, RND, PADB, g_buf, (long)sizeof g_buf);
+            if (px_vmess_parse_req(&big, &g_rp, NOW, WIN, g_buf, n, &o, &user, &used) != 1 || user != i) ok = 0;
+        }
+        tk_ok(ok, "multi-user-slot-0-and-31-cap-32");
+    }
+
+    /* ---- refusals ---- */
+    fill_req(&r, "192.0.2.1", 80, PX_VMESS_SEC_AES128GCM, PX_VMESS_OPT_S | PX_VMESS_OPT_M, 0);
+    px_vmess_replay_init(&g_rp);
+    n = px_vmess_build_req(&u1, &r, NOW, RND, PADB, g_buf, (long)sizeof g_buf);
+    tk_ok(parse(g_buf, n, NOW, &o, &user, &used) == -EACCES, "unknown-user-refused");
+    n = px_vmess_build_req(&u0, &r, NOW, RND, PADB, g_buf, (long)sizeof g_buf);
+    tk_ok(parse(g_buf, n, NOW + WIN, &o, &user, &used) == 1, "time-at-window-edge-ok");
+    px_vmess_replay_init(&g_rp);
+    tk_ok(parse(g_buf, n, NOW - WIN, &o, &user, &used) == 1, "time-at-other-window-edge-ok");
+    px_vmess_replay_init(&g_rp);
+    tk_ok(parse(g_buf, n, NOW + WIN + 1, &o, &user, &used) == -EACCES &&
+          parse(g_buf, n, NOW - WIN - 1, &o, &user, &used) == -EACCES, "time-outside-window-refused");
+    px_vmess_replay_init(&g_rp);
+    tk_ok(parse(g_buf, n, NOW, &o, &user, &used) == 1 && parse(g_buf, n, NOW, &o, &user, &used) == -EEXIST &&
+          parse(g_buf, 16, NOW, &o, &user, &used) == -EEXIST, "replayed-eauid-refused");
+    {
+        int ok = 1;
+        static const int flips[3] = { 3, 17, 50 };   /* EAuID, ALength tag, AHeader */
+        static const int want[3] = { -EACCES, -EBADMSG, -EBADMSG };
+        for (i = 0; i < 3; i++) {
+            px_vmess_replay_init(&g_rp);
+            g_buf[flips[i]] ^= 0x01;
+            if (parse(g_buf, n, NOW, &o, &user, &used) != want[i]) ok = 0;
+            g_buf[flips[i]] ^= 0x01;
+        }
+        px_vmess_replay_init(&g_rp);
+        g_buf[n - 1] ^= 0x80;
+        ok = ok && parse(g_buf, n, NOW, &o, &user, &used) == -EBADMSG;
+        g_buf[n - 1] ^= 0x80;
+        tk_ok(ok, "tampered-eauid-alength-aheader-refused");
+    }
+
+    /* Instruction-level refusals through a hand-sealed header. */
+    k = good_ins(ins, PX_VMESS_OPT_S, PX_VMESS_SEC_AES128GCM, 0);
+    tk_ok(refuse_ins(&u0, ins, k, 1), "custom-seal-baseline-accepted");
+    {
+        struct { int at; int val; const char *name; } bad[12] = {
+            { 0, 2, "version-2" }, { 36, 1, "reserved-nonzero" }, { 37, 2, "udp-cmd" }, { 37, 3, "mux-cmd" },
+            { 34, 0x03, "opt-R" }, { 34, 0x11, "opt-A" }, { 34, 0x41, "opt-reserved-bit" }, { 34, 0x04, "no-S-basic-format" },
+            { 35, 0x01, "sec-legacy-cfb" }, { 35, 0x06, "sec-zero" }, { 34, 0x09, "opt-P-without-M" }, { 38, 0, "port-zero" } };
+        int ok = 1;
+        for (i = 0; i < 12; i++) {
+            long hl = good_ins(ins, PX_VMESS_OPT_S, PX_VMESS_SEC_AES128GCM, 0);
+            unsigned f;
+            ins[bad[i].at] = (unsigned char)bad[i].val;
+            if (bad[i].at == 38) ins[39] = 0;
+            f = cs_fnv1a32(ins, hl - 4);
+            ins[hl - 4] = (unsigned char)(f >> 24); ins[hl - 3] = (unsigned char)(f >> 16);
+            ins[hl - 2] = (unsigned char)(f >> 8); ins[hl - 1] = (unsigned char)f;
+            if (!refuse_ins(&u0, ins, hl, -EBADMSG)) { ok = 0; sy_printf("NOTE\t%s\n", bad[i].name); }
+        }
+        tk_ok(ok, "instruction-fields-refused");
+    }
+    k = good_ins(ins, PX_VMESS_OPT_S | PX_VMESS_OPT_M | PX_VMESS_OPT_P, PX_VMESS_SEC_NONE, 0);
+    tk_ok(refuse_ins(&u0, ins, k, -EBADMSG), "opt-P-with-sec-none-refused");
+    k = good_ins(ins, PX_VMESS_OPT_S, PX_VMESS_SEC_AES128GCM, 0);
+    ins[k - 1] ^= 1;
+    tk_ok(refuse_ins(&u0, ins, k, -EBADMSG), "fnv-mismatch-refused");
+    k = good_ins(ins, PX_VMESS_OPT_S, PX_VMESS_SEC_AES128GCM, 2);
+    ins[35] = (unsigned char)((5 << 4) | PX_VMESS_SEC_AES128GCM);   /* claims more padding than present */
+    {
+        unsigned f = cs_fnv1a32(ins, k - 4);
+        ins[k - 4] = (unsigned char)(f >> 24); ins[k - 3] = (unsigned char)(f >> 16);
+        ins[k - 2] = (unsigned char)(f >> 8); ins[k - 1] = (unsigned char)f;
+    }
+    tk_ok(refuse_ins(&u0, ins, k, -EBADMSG), "length-mismatch-refused");
+    {
+        px_vmess_req_t oo;
+        int uu;
+        long uz;
+        k = good_ins(ins, PX_VMESS_OPT_S, PX_VMESS_SEC_AES128GCM, 0);
+        px_vmess_replay_init(&g_rp);
+        n = seal_custom(&u0, ins, k, 2049, g_buf);
+        tk_ok(parse(g_buf, n, NOW, &oo, &uu, &uz) == -EBADMSG, "alength-over-2048-refused");
+    }
+
+    /* Replay ring full of in-window entries refuses; once the oldest is older than 2 x window it is reused. */
+    {
+        int ok;
+        fill_req(&r, "192.0.2.1", 80, PX_VMESS_SEC_AES128GCM, PX_VMESS_OPT_S, 0);
+        px_vmess_replay_init(&g_rp);
+        g_rp.n = PX_VMESS_REPLAY_CAP;
+        for (i = 0; i < PX_VMESS_REPLAY_CAP; i++) { g_rp.id[i][0] = 0xff; g_rp.id[i][1] = (unsigned char)i; g_rp.t[i] = NOW; }
+        n = px_vmess_build_req(&u0, &r, NOW, RND, PADB, g_buf, (long)sizeof g_buf);
+        ok = parse(g_buf, n, NOW, &o, &user, &used) == -ENOSPC;
+        g_rp.t[g_rp.head] = NOW - 2LL * WIN - 1;
+        ok = ok && parse(g_buf, n, NOW, &o, &user, &used) == 1 && g_rp.head == 1 &&
+             parse(g_buf, n, NOW, &o, &user, &used) == -EEXIST;
+        tk_ok(ok, "replay-ring-full-refuses-then-recycles-expired");
+    }
+
+    /* ---- response ---- */
+    fill_req(&r, "192.0.2.1", 80, PX_VMESS_SEC_AES128GCM, PX_VMESS_OPT_S, 0);
+    n = px_vmess_build_resp(&r, g_buf, (long)sizeof g_buf);
+    {
+        int ok = n == PX_VMESS_RESP_LEN;
+        for (k = 0; k < n; k++) if (px_vmess_parse_resp(&r, g_buf, k, &used) != 0) ok = 0;
+        ok = ok && px_vmess_parse_resp(&r, g_buf, n, &used) == 1 && used == n;
+        tk_ok(ok, "selfcheck-response-byte-by-byte");
+        r.resp_v ^= 1;
+        tk_ok(px_vmess_parse_resp(&r, g_buf, n, &used) == -EBADMSG, "response-wrong-respv-refused");
+        r.resp_v ^= 1;
+        g_buf[20] ^= 1;
+        tk_ok(px_vmess_parse_resp(&r, g_buf, n, &used) == -EBADMSG, "response-tampered-refused");
+    }
+
+    /* ---- chunk stream ---- */
+    {
+        int ok = 1, s, dir;
+        static const int secs[3] = { 0x03, 0x04, 0x05 };
+        for (s = 0; s < 3; s++)
+            for (dir = 0; dir < 2; dir++) {
+                if (!stream_roundtrip(secs[s], PX_VMESS_OPT_S, dir)) { ok = 0; sy_printf("NOTE\t%s\n", "S"); }
+                if (!stream_roundtrip(secs[s], PX_VMESS_OPT_S | PX_VMESS_OPT_M, dir)) { ok = 0; sy_printf("NOTE\t%s\n", "SM"); }
+                if (secs[s] != 0x05 && !stream_roundtrip(secs[s], PX_VMESS_OPT_S | PX_VMESS_OPT_M | PX_VMESS_OPT_P, dir)) { ok = 0; sy_printf("NOTE\t%s\n", "SMP"); }
+            }
+        tk_ok(ok, "selfcheck-stream-gcm-chacha-none-S-M-P-both-directions");
+    }
+    {
+        px_vmess_stream_t tx, rx;
+        long outn;
+        fill_req(&r, "192.0.2.1", 80, PX_VMESS_SEC_AES128GCM, PX_VMESS_OPT_S | PX_VMESS_OPT_M, 0);
+        px_vmess_stream_init(&tx, &r, 0);
+        tk_ok(px_vmess_chunk_seal(&tx, tmp, PX_VMESS_CHUNK_PAYLOAD + 1, PADB, g_buf, (long)sizeof g_buf) == -EINVAL,
+              "chunk-payload-over-cap-refused");
+        n = px_vmess_chunk_seal(&tx, tmp, 100, PADB, g_buf, (long)sizeof g_buf);
+        px_vmess_stream_init(&rx, &r, 1);   /* response keys cannot open a request chunk */
+        tk_ok(px_vmess_chunk_open(&rx, g_buf, n, tmp, (long)sizeof tmp, &outn, &used) == -EBADMSG, "chunk-wrong-direction-refused");
+        px_vmess_stream_init(&rx, &r, 0);
+        g_buf[10] ^= 1;
+        tk_ok(px_vmess_chunk_open(&rx, g_buf, n, tmp, (long)sizeof tmp, &outn, &used) == -EBADMSG, "chunk-tampered-refused");
+        fill_req(&r, "192.0.2.1", 80, PX_VMESS_SEC_NONE, PX_VMESS_OPT_S, 0);
+        px_vmess_stream_init(&rx, &r, 0);
+        g_buf[0] = 0x40; g_buf[1] = 0x01;   /* 16385 > 2^14 */
+        tk_ok(px_vmess_chunk_open(&rx, g_buf, 2, tmp, (long)sizeof tmp, &outn, &used) == -EBADMSG, "chunk-length-over-2^14-refused");
+        px_vmess_stream_init(&rx, &r, 0);
+        px_vmess_stream_init(&tx, &r, 0);
+        n = px_vmess_chunk_seal(&tx, tmp, 0, PADB, g_buf, (long)sizeof g_buf);
+        tk_ok(px_vmess_chunk_open(&rx, g_buf, n, tmp, (long)sizeof tmp, &outn, &used) == 2 &&
+              px_vmess_chunk_open(&rx, g_buf, n, tmp, (long)sizeof tmp, &outn, &used) == -EBADMSG, "data-after-end-chunk-refused");
+    }
+
+    /* Chunk 256 opened by hand from the spec: AES-128-GCM, key = request key, nonce = count (2 bytes BE) ||
+       IV[2..12), plain 2-byte length (option S only). */
+    {
+        px_vmess_stream_t tx;
+        unsigned char nonce[12], pt[8];
+        long c, w = 0;
+        int ok = 1;
+        fill_req(&r, "192.0.2.1", 80, PX_VMESS_SEC_AES128GCM, PX_VMESS_OPT_S, 0);
+        px_vmess_stream_init(&tx, &r, 0);
+        for (c = 0; c <= 256; c++) {
+            tmp[0] = (unsigned char)c;
+            w = px_vmess_chunk_seal(&tx, tmp, 1, PADB, g_buf, (long)sizeof g_buf);
+            if (w != 2 + 1 + 16) ok = 0;
+        }
+        nonce[0] = 1; nonce[1] = 0;
+        mm_copy(nonce + 2, 10, r.req_iv + 2, 10);
+        ok = ok && g_buf[0] == 0 && g_buf[1] == 17 &&
+             cs_gcm_open(r.req_key, 16, nonce, 12, 0, 0, g_buf + 2, 1, pt, g_buf + 3) == 0 && pt[0] == 0;
+        tk_ok(ok, "chunk-nonce-count-256-from-spec");
+    }
+
+    px_vmess_auth_wipe(&g_auth);
+    return tk_end("VMESS", 0);
+}

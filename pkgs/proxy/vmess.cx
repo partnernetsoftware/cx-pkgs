@@ -1,0 +1,635 @@
+/* proxy.vmess -- VMess AEAD request/response headers and the standard-format chunk stream.
+ *
+ * Clean-room from the public V2Fly developer specification ("VMess Protocol", AEAD sections); no
+ * implementation source was read.  Pure memory codecs (no socket I/O), driven byte by byte in tests.
+ *
+ * Request  = EAuID(16) ALength(18) Nonce(8) AHeader(hlen + 16) Data...
+ *   EAuID    = AES-128(KDF(CmdKey, "AES Auth ID Encryption")[:16], Time(8,BE) Rand(4) CRC32(Time||Rand)(4))
+ *   ALength  = AES-128-GCM(2-byte BE hlen), AHeader = AES-128-GCM(instruction); keys and nonces from
+ *              KDF(CmdKey, label, EAuID, Nonce), AD = EAuID.
+ *   Instruction = Ver(1)=1 ReqIV(16) ReqKey(16) RespV(1) Opt(1) P<<4|Sec(1) Rsv(1)=0 Cmd(1) Port(2,BE)
+ *                 Atyp(1) Addr Random(P) FNV1a32(all before it)(4,BE)
+ * Response = AES-128-GCM(2-byte BE length) AES-128-GCM(RespV Opt Cmd M), keys from SHA256(ReqKey)[:16]
+ *            and SHA256(ReqIV)[:16] through KDF, no AD.
+ * Data     = chunks Len(2,BE) Packet(Len - P) Padding(P); Len <= 2^14; AEAD nonce = count(2,BE) || IV[2..12).
+ *
+ * KDF(key, path...): HMAC-SHA256 keyed with "VMess AEAD KDF" is the hash of the next level, each path
+ * element keys one more HMAC level over the previous one, and the last level hashes KEY.  This is the
+ * nested reading of the specification's pseudo-code; check-vmess pins it against independently derived
+ * fixtures (design ruling D7).
+ *
+ * Scope (P4d rulings): Sec 0x03 AES-128-GCM, 0x04 ChaCha20-Poly1305, 0x05 none; options S (required),
+ * M, P; Cmd 0x01 TCP only (D5).  Refused: MD5 authentication, Sec 0x01/0x06, options R and A and the
+ * reserved bits, UDP, a non-zero reserved byte, response commands (dynamic port).
+ *
+ * Invariants:
+ *   - Parsers return 0 need more, 1 complete (*consumed = bytes used), <0 errno.  The server treats every
+ *     negative result alike (no response, read and discard until the handshake timeout); the distinct
+ *     codes exist for tests: -EACCES no user / time / CRC, -EEXIST replayed EAuID, -ENOSPC replay table
+ *     full of in-window entries, -EBADMSG anything wrong after authentication.
+ *   - User matching decrypts the EAuID under every user slot and selects without an early exit.
+ *   - Opt P: the padding length is drawn from the mask before the length mask (the length covers the
+ *     padding, so it must be known first).  The specification does not state the order (gap V7).
+ */
+#pragma cx module vmess
+#pragma cx use mem.bytes
+#pragma cx use crypto.ct
+#pragma cx use crypto.md5
+#pragma cx use crypto.sha256
+#pragma cx use crypto.aes
+#pragma cx use crypto.gcm
+#pragma cx use crypto.chacha20poly1305
+#pragma cx use crypto.shake128
+#pragma cx use crypto.crc32
+#pragma cx use proxy.vless
+#pragma cx use sysx.net
+
+enum { PX_VMESS_MAX_USERS = 32, PX_VMESS_REPLAY_CAP = 4096, PX_VMESS_HDR_MAX = 2048 };
+
+static const int PX_VMESS_SEC_AES128GCM = 0x03;
+static const int PX_VMESS_SEC_CHACHA20POLY1305 = 0x04;
+static const int PX_VMESS_SEC_NONE = 0x05;
+static const int PX_VMESS_OPT_S = 0x01;
+static const int PX_VMESS_OPT_M = 0x04;
+static const int PX_VMESS_OPT_P = 0x08;
+static const int PX_VMESS_CMD_TCP = 0x01;
+static const int PX_VMESS_CHUNK_MAX = 16384;
+/* Largest payload one chunk can carry whatever the options: 2^14 minus tag minus the largest padding. */
+static const int PX_VMESS_CHUNK_PAYLOAD = 16384 - 16 - 63;
+static const int PX_VMESS_REQ_RND = 12;   /* Rand(4) + Nonce(8) of one request */
+static const int PX_VMESS_RESP_LEN = 38;  /* 18 + 4 + 16 */
+
+static const int VM_ATYP_V4 = 0x01;
+static const int VM_ATYP_DOMAIN = 0x02;
+static const int VM_ATYP_V6 = 0x03;
+static const int VM_INSTR_FIXED = 41;     /* Ver .. Atyp */
+static const int VM_PREFIX = 42;          /* EAuID + ALength + Nonce */
+
+typedef struct {
+    unsigned char cmdkey[16];
+    cs_aes_key ak;                         /* KDF(CmdKey, "AES Auth ID Encryption")[:16] */
+} px_vmess_user_t;
+
+typedef struct {
+    px_vmess_user_t u[PX_VMESS_MAX_USERS];
+    int n;
+} px_vmess_auth_t;
+
+typedef struct {
+    unsigned char id[PX_VMESS_REPLAY_CAP][16];
+    long long t[PX_VMESS_REPLAY_CAP];
+    int head;                              /* oldest entry once the ring is full */
+    int n;
+} px_vmess_replay_t;
+
+typedef struct {
+    int cmd;
+    char host[256];
+    int port;
+    int sec;
+    int opt;
+    int pad;                               /* P, 0..15 random bytes before the checksum */
+    unsigned char req_iv[16];
+    unsigned char req_key[16];
+    unsigned char resp_v;
+} px_vmess_req_t;
+
+typedef struct {
+    int sec;
+    int opt;
+    unsigned char key[32];                 /* AES-128: first 16; ChaCha20: MD5(k) || MD5(MD5(k)) */
+    unsigned char iv[16];
+    unsigned count;
+    cs_shake128_t mask;
+    int pend;                              /* receiver: 1 once the current chunk's length is decoded */
+    long pend_len;
+    long pend_pad;
+    int ended;                             /* receiver: the empty end chunk was seen */
+} px_vmess_stream_t;
+
+/* ---- KDF ---------------------------------------------------------------------------------------- */
+
+enum { VM_KDF_MAX_PATH = 4, VM_KDF_MSG_MAX = 448 };
+
+/* H_0 = SHA-256; H_l = HMAC over H_{l-1} keyed with KEYS[l-1] (block size 64, output 32). */
+static int vm_kdf_h(int lvl, const unsigned char *const *keys, const long *klens,
+                    const unsigned char *m, long n, unsigned char out[32]) {
+    unsigned char kb[64], buf[VM_KDF_MSG_MAX + 64], inner[32];
+    long i, kl;
+    if (lvl == 0) return cs_sha256(m, n, out);
+    if (n < 0 || n > VM_KDF_MSG_MAX) return -EINVAL;
+    kl = klens[lvl - 1];
+    mm_fill(kb, 64, 0, 64);
+    if (kl > 64) {
+        if (vm_kdf_h(lvl - 1, keys, klens, keys[lvl - 1], kl, kb) != 0) return -EINVAL;
+    } else if (kl > 0) {
+        mm_copy(kb, 64, keys[lvl - 1], kl);
+    }
+    for (i = 0; i < 64; i++) buf[i] = (unsigned char)(kb[i] ^ 0x36);
+    if (n > 0) mm_copy(buf + 64, VM_KDF_MSG_MAX, m, n);
+    if (vm_kdf_h(lvl - 1, keys, klens, buf, 64 + n, inner) != 0) return -EINVAL;
+    for (i = 0; i < 64; i++) buf[i] = (unsigned char)(kb[i] ^ 0x5c);
+    mm_copy(buf + 64, VM_KDF_MSG_MAX, inner, 32);
+    i = vm_kdf_h(lvl - 1, keys, klens, buf, 96, out);
+    cs_ct_wipe(kb, 64);
+    cs_ct_wipe(buf, (long)sizeof buf);
+    cs_ct_wipe(inner, 32);
+    return (int)i;
+}
+
+/* KDF(KEY, PATH[0..NPATH)) -> 32 bytes. */
+int px_vmess_kdf(const unsigned char *key, long klen, const unsigned char *const *path, const long *plens,
+                 int npath, unsigned char out[32]) {
+    const unsigned char *keys[VM_KDF_MAX_PATH + 1];
+    long klens[VM_KDF_MAX_PATH + 1];
+    int i;
+    if (!key || klen < 0 || klen > 64 || !out || npath < 0 || npath > VM_KDF_MAX_PATH || (npath && (!path || !plens)))
+        return -EINVAL;
+    keys[0] = (const unsigned char *)"VMess AEAD KDF";
+    klens[0] = 14;
+    for (i = 0; i < npath; i++) {
+        if (!path[i] || plens[i] < 0) return -EINVAL;
+        keys[i + 1] = path[i];
+        klens[i + 1] = plens[i];
+    }
+    return vm_kdf_h(npath + 1, keys, klens, key, klen, out);
+}
+
+/* KDF with a text label and up to two binary path elements. */
+static int vm_kdf3(const unsigned char *key, long klen, const char *label,
+                   const unsigned char *a, long al, const unsigned char *b, long bl, unsigned char out[32]) {
+    const unsigned char *p[3];
+    long pl[3];
+    long ll = 0;
+    int np = 1;
+    while (label[ll]) ll++;
+    p[0] = (const unsigned char *)label;
+    pl[0] = ll;
+    if (a) { p[np] = a; pl[np] = al; np++; }
+    if (b) { p[np] = b; pl[np] = bl; np++; }
+    return px_vmess_kdf(key, klen, p, pl, np, out);
+}
+
+/* ---- users and the authentication ID ------------------------------------------------------------ */
+
+int px_vmess_user_init(px_vmess_user_t *u, const unsigned char uuid[16]) {
+    static const char salt[] = "c48619fe-8f02-49e0-b9e9-edf763e17e21";
+    unsigned char m[16 + 36], k[32];
+    if (!u || !uuid) return -EINVAL;
+    mm_copy(m, (long)sizeof m, uuid, 16);
+    mm_copy(m + 16, 36, salt, 36);
+    cs_md5(m, 52, u->cmdkey);
+    if (vm_kdf3(u->cmdkey, 16, "AES Auth ID Encryption", 0, 0, 0, 0, k) != 0) return -EINVAL;
+    cs_aes_init(&u->ak, k, 16);
+    cs_ct_wipe(m, (long)sizeof m);
+    cs_ct_wipe(k, 32);
+    return 0;
+}
+
+void px_vmess_auth_init(px_vmess_auth_t *a) {
+    if (a) mm_fill(a, (long)sizeof(*a), 0, (long)sizeof(*a));
+}
+
+/* Add a user by UUID text (8-4-4-4-12 or 32 hex digits).  0, -EINVAL bad text, -ENOSPC full. */
+int px_vmess_auth_add(px_vmess_auth_t *a, const char *s, long n) {
+    unsigned char id[16];
+    int r;
+    if (!a || !s) return -EINVAL;
+    if (a->n >= PX_VMESS_MAX_USERS) return -ENOSPC;
+    if (px_vless_parse_uuid(s, n, id) != 0) return -EINVAL;
+    r = px_vmess_user_init(&a->u[a->n], id);
+    cs_ct_wipe(id, 16);
+    if (r == 0) a->n++;
+    return r;
+}
+
+void px_vmess_auth_wipe(px_vmess_auth_t *a) {
+    if (a) cs_ct_wipe(a, (long)sizeof(*a));
+}
+
+static void vm_be64(unsigned char *p, long long v) {
+    int i;
+    for (i = 7; i >= 0; i--) { p[i] = (unsigned char)v; v >>= 8; }
+}
+
+static long long vm_rd64(const unsigned char *p) {
+    unsigned long long v = 0;
+    int i;
+    for (i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return (long long)v;
+}
+
+static void vm_be32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static unsigned vm_rd32(const unsigned char *p) {
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | (unsigned)p[3];
+}
+
+void px_vmess_eauid(const px_vmess_user_t *u, long long now_s, const unsigned char rand4[4], unsigned char out[16]) {
+    unsigned char pt[16];
+    vm_be64(pt, now_s);
+    mm_copy(pt + 8, 8, rand4, 4);
+    vm_be32(pt + 12, cs_crc32(pt, 12));
+    cs_aes_encrypt_block(&u->ak, pt, out);
+    cs_ct_wipe(pt, 16);
+}
+
+/* ---- replay ring ---------------------------------------------------------------------------------- */
+
+void px_vmess_replay_init(px_vmess_replay_t *r) {
+    if (r) mm_fill(r, (long)sizeof(*r), 0, (long)sizeof(*r));
+}
+
+static int vm_replay_seen(const px_vmess_replay_t *r, const unsigned char id[16]) {
+    int i, hit = 0;
+    for (i = 0; i < r->n; i++) hit |= cs_ct_eq(r->id[i], id, 16);
+    return hit;
+}
+
+/* 0, or -ENOSPC when every slot still holds an entry younger than 2 x WINDOW. */
+static int vm_replay_add(px_vmess_replay_t *r, const unsigned char id[16], long long now_s, int window_s) {
+    int slot;
+    if (r->n < PX_VMESS_REPLAY_CAP) {
+        slot = r->n++;
+    } else {
+        if (r->t[r->head] >= now_s - 2LL * window_s) return -ENOSPC;
+        slot = r->head;
+        r->head = (r->head + 1) % PX_VMESS_REPLAY_CAP;
+    }
+    mm_copy(r->id[slot], 16, id, 16);
+    r->t[slot] = now_s;
+    return 0;
+}
+
+/* ---- addresses ------------------------------------------------------------------------------------ */
+
+static int vm_domain_byte_ok(int c) {
+    return c >= 0x20 && c != 0x7f;
+}
+
+/* Atyp + address bytes for HOST into OUT (cap >= 257).  Bytes written, or -EINVAL. */
+static long vm_put_addr(const char *host, int port, unsigned char *out) {
+    sy_addr_t sa;
+    long hl = 0, i;
+    if (sy_addr_parse(&sa, host, port) == 0 && sa.family == SY_AF_INET4) {
+        out[0] = (unsigned char)VM_ATYP_V4;
+        mm_copy(out + 1, 4, sa.ip, 4);
+        return 5;
+    }
+    if (sy_addr_parse(&sa, host, port) == 0 && sa.family == SY_AF_INET6) {
+        out[0] = (unsigned char)VM_ATYP_V6;
+        mm_copy(out + 1, 16, sa.ip, 16);
+        return 17;
+    }
+    while (hl < 256 && host[hl]) hl++;
+    if (hl < 1 || hl > 255) return -EINVAL;
+    for (i = 0; i < hl; i++) if (!vm_domain_byte_ok((unsigned char)host[i])) return -EINVAL;
+    out[0] = (unsigned char)VM_ATYP_DOMAIN;
+    out[1] = (unsigned char)hl;
+    mm_copy(out + 2, 255, host, hl);
+    return 2 + hl;
+}
+
+static long vm_put_u8dec(char *o, unsigned v) {
+    long k = 0;
+    if (v >= 100) o[k++] = (char)('0' + v / 100);
+    if (v >= 10) o[k++] = (char)('0' + (v / 10) % 10);
+    o[k++] = (char)('0' + v % 10);
+    return k;
+}
+
+/* Address at P (Atyp first) with at most AVAIL bytes into HOST.  Bytes used, or -EBADMSG. */
+static long vm_get_addr(const unsigned char *p, long avail, char *host, long cap) {
+    if (avail < 1) return -EBADMSG;
+    if (p[0] == VM_ATYP_V4) {
+        long k = 0;
+        int i;
+        if (avail < 5) return -EBADMSG;
+        for (i = 0; i < 4; i++) {
+            if (i) host[k++] = '.';
+            k += vm_put_u8dec(host + k, p[1 + i]);
+        }
+        host[k] = 0;
+        return 5;
+    }
+    if (p[0] == VM_ATYP_V6) {
+        sy_addr_t a;
+        char fmt[96];
+        int fl;
+        long rb = 1;
+        if (avail < 17) return -EBADMSG;
+        mm_fill(&a, (long)sizeof a, 0, (long)sizeof a);
+        a.family = SY_AF_INET6;
+        a.port = 1;
+        mm_copy(a.ip, 16, p + 1, 16);
+        fl = sy_addr_fmt(&a, fmt, (int)sizeof fmt);
+        if (fl <= 2 || fmt[0] != '[') return -EBADMSG;
+        while (rb < fl && fmt[rb] != ']') rb++;
+        if (rb >= fl || rb <= 1 || rb - 1 >= cap) return -EBADMSG;
+        mm_copy(host, cap, fmt + 1, rb - 1);
+        host[rb - 1] = 0;
+        return 17;
+    }
+    if (p[0] == VM_ATYP_DOMAIN) {
+        long dl, i;
+        if (avail < 2) return -EBADMSG;
+        dl = p[1];
+        if (dl == 0 || avail < 2 + dl || dl >= cap) return -EBADMSG;
+        for (i = 0; i < dl; i++) if (!vm_domain_byte_ok(p[2 + i])) return -EBADMSG;
+        mm_copy(host, cap, p + 2, dl);
+        host[dl] = 0;
+        return 2 + dl;
+    }
+    return -EBADMSG;
+}
+
+static int vm_opts_ok(int opt, int sec) {
+    if (opt & ~(PX_VMESS_OPT_S | PX_VMESS_OPT_M | PX_VMESS_OPT_P)) return 0;   /* R, A, reserved */
+    if (!(opt & PX_VMESS_OPT_S)) return 0;                                      /* basic format */
+    if ((opt & PX_VMESS_OPT_P) && (!(opt & PX_VMESS_OPT_M) || sec == PX_VMESS_SEC_NONE)) return 0;
+    return sec == PX_VMESS_SEC_AES128GCM || sec == PX_VMESS_SEC_CHACHA20POLY1305 || sec == PX_VMESS_SEC_NONE;
+}
+
+/* ---- request ------------------------------------------------------------------------------------- */
+
+/* Client: the whole request header into OUT.  RND = Rand(4) Nonce(8); the random padding bytes are
+   R->pad bytes of PADB.  Bytes written, -EINVAL, -ENOSPC. */
+long px_vmess_build_req(const px_vmess_user_t *u, const px_vmess_req_t *r, long long now_s,
+                        const unsigned char rnd[12], const unsigned char *padb, unsigned char *out, long cap) {
+    unsigned char ins[VM_INSTR_FIXED + 255 + 15 + 4], k[32], n[32], len2[2];
+    const unsigned char *nonce8;
+    long al, hl, total;
+    if (!u || !r || !rnd || !out || cap < 0 || (r->pad && !padb)) return -EINVAL;
+    if (r->cmd != PX_VMESS_CMD_TCP || r->port < 1 || r->port > 65535 || r->pad < 0 || r->pad > 15) return -EINVAL;
+    if (!vm_opts_ok(r->opt, r->sec)) return -EINVAL;
+    ins[0] = 1;
+    mm_copy(ins + 1, 16, r->req_iv, 16);
+    mm_copy(ins + 17, 16, r->req_key, 16);
+    ins[33] = r->resp_v;
+    ins[34] = (unsigned char)r->opt;
+    ins[35] = (unsigned char)((r->pad << 4) | r->sec);
+    ins[36] = 0;
+    ins[37] = (unsigned char)r->cmd;
+    ins[38] = (unsigned char)(r->port >> 8);
+    ins[39] = (unsigned char)r->port;
+    al = vm_put_addr(r->host, r->port, ins + 40);
+    if (al < 0) return -EINVAL;
+    hl = 40 + al;
+    if (r->pad) mm_copy(ins + hl, 15, padb, r->pad);
+    hl += r->pad;
+    vm_be32(ins + hl, cs_fnv1a32(ins, hl));
+    hl += 4;
+    total = VM_PREFIX + hl + 16;
+    if (cap < total) return -ENOSPC;
+    px_vmess_eauid(u, now_s, rnd, out);
+    nonce8 = rnd + 4;
+    mm_copy(out + 34, 8, nonce8, 8);
+    len2[0] = (unsigned char)(hl >> 8);
+    len2[1] = (unsigned char)hl;
+    vm_kdf3(u->cmdkey, 16, "VMess Header AEAD Key_Length", out, 16, nonce8, 8, k);
+    vm_kdf3(u->cmdkey, 16, "VMess Header AEAD Nonce_Length", out, 16, nonce8, 8, n);
+    cs_gcm_seal(k, 16, n, 12, out, 16, len2, 2, out + 16, out + 18);
+    vm_kdf3(u->cmdkey, 16, "VMess Header AEAD Key", out, 16, nonce8, 8, k);
+    vm_kdf3(u->cmdkey, 16, "VMess Header AEAD Nonce", out, 16, nonce8, 8, n);
+    cs_gcm_seal(k, 16, n, 12, out, 16, ins, hl, out + VM_PREFIX, out + VM_PREFIX + hl);
+    cs_ct_wipe(ins, (long)sizeof ins);
+    cs_ct_wipe(k, 32);
+    return total;
+}
+
+/* Server: authenticate and decode one request header.  See the invariants above. */
+int px_vmess_parse_req(const px_vmess_auth_t *a, px_vmess_replay_t *rp, long long now_s, int window_s,
+                       const unsigned char *buf, long len, px_vmess_req_t *out, int *user, long *consumed) {
+    unsigned char pt[16], k[32], n[32], len2[2], ins[PX_VMESS_HDR_MAX];
+    const px_vmess_user_t *u;
+    int i, pick = 0, found = 0, sec, pad;
+    long hl, used, al;
+    if (!a || !rp || !buf || !out || !user || !consumed || len < 0 || window_s < 1) return -EINVAL;
+    if (len < 16) return 0;
+    for (i = 0; i < PX_VMESS_MAX_USERS; i++) {
+        long long dt;
+        int live = (int)(((unsigned)(i - a->n)) >> 31), ok;
+        cs_aes_decrypt_block(&a->u[i].ak, buf, pt);
+        dt = vm_rd64(pt) - now_s;
+        ok = live & (vm_rd32(pt + 12) == cs_crc32(pt, 12)) & (dt >= -window_s) & (dt <= window_s);
+        pick |= i & -(ok & !found);   /* first matching slot, selected by mask */
+        found |= ok;
+    }
+    cs_ct_wipe(pt, 16);
+    if (!found) return -EACCES;
+    if (vm_replay_seen(rp, buf)) return -EEXIST;
+    if (len < VM_PREFIX) return 0;
+    u = &a->u[pick];
+    vm_kdf3(u->cmdkey, 16, "VMess Header AEAD Key_Length", buf, 16, buf + 34, 8, k);
+    vm_kdf3(u->cmdkey, 16, "VMess Header AEAD Nonce_Length", buf, 16, buf + 34, 8, n);
+    if (cs_gcm_open(k, 16, n, 12, buf, 16, buf + 16, 2, len2, buf + 18) != 0) return -EBADMSG;
+    hl = ((long)len2[0] << 8) | len2[1];
+    if (hl < VM_INSTR_FIXED + 1 + 4 || hl > PX_VMESS_HDR_MAX) return -EBADMSG;
+    if (len < VM_PREFIX + hl + 16) return 0;
+    vm_kdf3(u->cmdkey, 16, "VMess Header AEAD Key", buf, 16, buf + 34, 8, k);
+    vm_kdf3(u->cmdkey, 16, "VMess Header AEAD Nonce", buf, 16, buf + 34, 8, n);
+    if (cs_gcm_open(k, 16, n, 12, buf, 16, buf + VM_PREFIX, hl, ins, buf + VM_PREFIX + hl) != 0) return -EBADMSG;
+    cs_ct_wipe(k, 32);
+    if (vm_rd32(ins + hl - 4) != cs_fnv1a32(ins, hl - 4)) return -EBADMSG;
+    sec = ins[35] & 0x0f;
+    pad = ins[35] >> 4;
+    if (ins[0] != 1 || ins[36] != 0 || ins[37] != PX_VMESS_CMD_TCP || !vm_opts_ok(ins[34], sec)) return -EBADMSG;
+    mm_fill(out, (long)sizeof(*out), 0, (long)sizeof(*out));
+    out->port = ((int)ins[38] << 8) | ins[39];
+    if (out->port == 0) return -EBADMSG;
+    al = vm_get_addr(ins + 40, hl - 4 - pad - 40, out->host, (long)sizeof out->host);
+    if (al < 0 || 40 + al + pad + 4 != hl) return -EBADMSG;
+    out->cmd = ins[37];
+    out->sec = sec;
+    out->opt = ins[34];
+    out->pad = pad;
+    mm_copy(out->req_iv, 16, ins + 1, 16);
+    mm_copy(out->req_key, 16, ins + 17, 16);
+    out->resp_v = ins[33];
+    cs_ct_wipe(ins, (long)sizeof ins);
+    if (vm_replay_add(rp, buf, now_s, window_s) != 0) return -ENOSPC;
+    used = VM_PREFIX + hl + 16;
+    *user = pick;
+    *consumed = used;
+    return 1;
+}
+
+/* ---- response ------------------------------------------------------------------------------------ */
+
+static void vm_resp_keys(const px_vmess_req_t *r, unsigned char key16[16], unsigned char iv16[16]) {
+    unsigned char h[32];
+    cs_sha256(r->req_key, 16, h);
+    mm_copy(key16, 16, h, 16);
+    cs_sha256(r->req_iv, 16, h);
+    mm_copy(iv16, 16, h, 16);
+    cs_ct_wipe(h, 32);
+}
+
+static void vm_resp_aead(const px_vmess_req_t *r, int part, unsigned char key[32], unsigned char nonce[32]) {
+    unsigned char rk[16], ri[16];
+    vm_resp_keys(r, rk, ri);
+    vm_kdf3(rk, 16, part ? "AEAD Resp Header Key" : "AEAD Resp Header Len Key", 0, 0, 0, 0, key);
+    vm_kdf3(ri, 16, part ? "AEAD Resp Header IV" : "AEAD Resp Header Len IV", 0, 0, 0, 0, nonce);
+    cs_ct_wipe(rk, 16);
+    cs_ct_wipe(ri, 16);
+}
+
+/* Server: RespV, Opt 0, Cmd 0, M 0 -> 38 bytes. */
+long px_vmess_build_resp(const px_vmess_req_t *r, unsigned char *out, long cap) {
+    unsigned char k[32], n[32], len2[2] = { 0, 4 }, hdr[4];
+    if (!r || !out) return -EINVAL;
+    if (cap < PX_VMESS_RESP_LEN) return -ENOSPC;
+    hdr[0] = r->resp_v;
+    hdr[1] = 0;
+    hdr[2] = 0;
+    hdr[3] = 0;
+    vm_resp_aead(r, 0, k, n);
+    cs_gcm_seal(k, 16, n, 12, 0, 0, len2, 2, out, out + 2);
+    vm_resp_aead(r, 1, k, n);
+    cs_gcm_seal(k, 16, n, 12, 0, 0, hdr, 4, out + 18, out + 22);
+    cs_ct_wipe(k, 32);
+    return PX_VMESS_RESP_LEN;
+}
+
+/* Client: check the response header.  0 need more, 1 ok (*consumed), -EBADMSG. */
+int px_vmess_parse_resp(const px_vmess_req_t *r, const unsigned char *buf, long len, long *consumed) {
+    unsigned char k[32], n[32], len2[2], hdr[4];
+    long hl;
+    if (!r || !buf || !consumed || len < 0) return -EINVAL;
+    if (len < 18) return 0;
+    vm_resp_aead(r, 0, k, n);
+    if (cs_gcm_open(k, 16, n, 12, 0, 0, buf, 2, len2, buf + 2) != 0) return -EBADMSG;
+    hl = ((long)len2[0] << 8) | len2[1];
+    if (hl != 4) return -EBADMSG;   /* any command (dynamic port) is refused */
+    if (len < 18 + hl + 16) return 0;
+    vm_resp_aead(r, 1, k, n);
+    if (cs_gcm_open(k, 16, n, 12, 0, 0, buf + 18, hl, hdr, buf + 18 + hl) != 0) return -EBADMSG;
+    cs_ct_wipe(k, 32);
+    if (hdr[0] != r->resp_v || hdr[2] != 0 || hdr[3] != 0) return -EBADMSG;
+    *consumed = 18 + hl + 16;
+    return 1;
+}
+
+/* ---- chunk stream ---------------------------------------------------------------------------------- */
+
+/* DIR 0: client -> server (request key and IV); DIR 1: server -> client (response key and IV). */
+int px_vmess_stream_init(px_vmess_stream_t *s, const px_vmess_req_t *r, int dir) {
+    unsigned char key16[16], iv16[16];
+    if (!s || !r || (dir != 0 && dir != 1) || !vm_opts_ok(r->opt, r->sec)) return -EINVAL;
+    mm_fill(s, (long)sizeof(*s), 0, (long)sizeof(*s));
+    if (dir == 0) {
+        mm_copy(key16, 16, r->req_key, 16);
+        mm_copy(iv16, 16, r->req_iv, 16);
+    } else {
+        vm_resp_keys(r, key16, iv16);
+    }
+    s->sec = r->sec;
+    s->opt = r->opt;
+    mm_copy(s->iv, 16, iv16, 16);
+    if (r->sec == PX_VMESS_SEC_CHACHA20POLY1305) {
+        cs_md5(key16, 16, s->key);
+        cs_md5(s->key, 16, s->key + 16);
+    } else {
+        mm_copy(s->key, 32, key16, 16);
+    }
+    cs_shake128_init(&s->mask);
+    cs_shake128_update(&s->mask, iv16, 16);
+    cs_ct_wipe(key16, 16);
+    return 0;
+}
+
+void px_vmess_stream_wipe(px_vmess_stream_t *s) {
+    if (s) cs_ct_wipe(s, (long)sizeof(*s));
+}
+
+static unsigned vm_mask16(px_vmess_stream_t *s) {
+    unsigned char b[2];
+    cs_shake128_squeeze(&s->mask, b, 2);
+    return ((unsigned)b[0] << 8) | b[1];
+}
+
+static long vm_tag(const px_vmess_stream_t *s) {
+    return s->sec == PX_VMESS_SEC_NONE ? 0 : 16;
+}
+
+static void vm_nonce(const px_vmess_stream_t *s, unsigned char n[12]) {
+    n[0] = (unsigned char)(s->count >> 8);
+    n[1] = (unsigned char)s->count;
+    mm_copy(n + 2, 10, s->iv + 2, 10);
+}
+
+/* Sender: one chunk carrying N payload bytes (N = 0 is the end chunk).  PADB supplies the random
+   padding bytes (at least 63 when option P is on).  Bytes written, -EINVAL, -ENOSPC. */
+long px_vmess_chunk_seal(px_vmess_stream_t *s, const unsigned char *pl, long n, const unsigned char *padb,
+                         unsigned char *out, long cap) {
+    long pad = 0, tag, L;
+    unsigned m = 0;
+    unsigned char nonce[12];
+    if (!s || !out || n < 0 || n > PX_VMESS_CHUNK_PAYLOAD || (n > 0 && !pl)) return -EINVAL;
+    if ((s->opt & PX_VMESS_OPT_P) && !padb) return -EINVAL;
+    if (s->opt & PX_VMESS_OPT_P) pad = (long)(vm_mask16(s) % 64);
+    tag = vm_tag(s);
+    L = n + tag + pad;
+    if (cap < 2 + L) return -ENOSPC;
+    if (s->opt & PX_VMESS_OPT_M) m = vm_mask16(s);
+    out[0] = (unsigned char)(((unsigned)L ^ m) >> 8);
+    out[1] = (unsigned char)((unsigned)L ^ m);
+    vm_nonce(s, nonce);
+    if (s->sec == PX_VMESS_SEC_AES128GCM) {
+        cs_gcm_seal(s->key, 16, nonce, 12, 0, 0, pl ? pl : out, n, out + 2, out + 2 + n);
+    } else if (s->sec == PX_VMESS_SEC_CHACHA20POLY1305) {
+        cs_chacha20poly1305_seal(s->key, nonce, 0, 0, pl ? pl : out, n, out + 2, out + 2 + n);
+    } else if (n > 0) {
+        mm_copy(out + 2, cap - 2, pl, n);
+    }
+    if (pad) mm_copy(out + 2 + n + tag, pad, padb, pad);
+    s->count++;
+    return 2 + L;
+}
+
+/* Receiver: decode the next chunk from BUF.  0 need more; 1 a chunk (*outn payload bytes into OUT,
+   *consumed wire bytes); 2 the end chunk; -EBADMSG on a bad length or tag.  OUT needs
+   PX_VMESS_CHUNK_MAX bytes. */
+int px_vmess_chunk_open(px_vmess_stream_t *s, const unsigned char *buf, long len,
+                        unsigned char *out, long cap, long *outn, long *consumed) {
+    unsigned char nonce[12];
+    long tag, n;
+    if (!s || !buf || !out || !outn || !consumed || len < 0 || cap < PX_VMESS_CHUNK_MAX) return -EINVAL;
+    if (s->ended) return -EBADMSG;
+    if (!s->pend) {
+        unsigned m = 0;
+        long pad = 0;
+        if (len < 2) return 0;
+        if (s->opt & PX_VMESS_OPT_P) pad = (long)(vm_mask16(s) % 64);
+        if (s->opt & PX_VMESS_OPT_M) m = vm_mask16(s);
+        s->pend_len = (long)((((unsigned)buf[0] << 8) | buf[1]) ^ m);
+        s->pend_pad = pad;
+        s->pend = 1;
+    }
+    tag = vm_tag(s);
+    if (s->pend_len > PX_VMESS_CHUNK_MAX || s->pend_len < tag + s->pend_pad) return -EBADMSG;
+    if (len < 2 + s->pend_len) return 0;
+    n = s->pend_len - tag - s->pend_pad;
+    vm_nonce(s, nonce);
+    if (s->sec == PX_VMESS_SEC_AES128GCM) {
+        if (cs_gcm_open(s->key, 16, nonce, 12, 0, 0, buf + 2, n, out, buf + 2 + n) != 0) return -EBADMSG;
+    } else if (s->sec == PX_VMESS_SEC_CHACHA20POLY1305) {
+        if (cs_chacha20poly1305_open(s->key, nonce, 0, 0, buf + 2, n, out, buf + 2 + n) != 0) return -EBADMSG;
+    } else if (n > 0) {
+        mm_copy(out, cap, buf + 2, n);
+    }
+    s->count++;
+    s->pend = 0;
+    *outn = n;
+    *consumed = 2 + s->pend_len;
+    if (n == 0) {
+        s->ended = 1;
+        return 2;
+    }
+    return 1;
+}
