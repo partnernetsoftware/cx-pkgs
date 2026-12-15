@@ -36,7 +36,7 @@ cx apps/cxfind/cxfind.cx -o cxfind
 | `-links n` | The link count is `n` |
 | `-user name`, `-group name` | Owner or group; a name from `/etc/passwd` or `/etc/group`, else a decimal ID. An unknown name is an error |
 | `-nouser`, `-nogroup` | The owner or group ID is in neither database |
-| `-mtime n`, `-ctime n` | (start time - file time) / 86400, remainder discarded, is `n` |
+| `-atime n`, `-mtime n`, `-ctime n` | (start time - file time) / 86400, remainder discarded, is `n` |
 | `-newer file` | The modification time (nanoseconds) is later than `file`'s (taken once, through a symbolic link when it resolves) |
 | `-exec utility [arg...] ;` | The utility exits 0. Every `{}` in an argument becomes the pathname |
 | `-exec utility [arg...] {} +` | Always true. Pathnames are collected and run in sets of at most 128 KiB of arguments; a set that exits non-zero makes the exit status 1 |
@@ -87,7 +87,6 @@ A closed output pipe ends the search through `SIGPIPE`.
 
 ## Not implemented
 
-- `-atime` is refused: the file-system layer gives no access times.
 - Locales: bytes are characters, and `-ok` accepts `y`/`Y` only.
 
 ## Verification
@@ -111,7 +110,6 @@ A closed output pipe ends the search through `SIGPIPE`.
   as sorted lines, and printed as `RECORD` lines only. With GNU find 4.8 the differences are:
   - GNU's `-size` unit suffixes;
   - its `-perm` ignoring the umask for symbolic modes without `who`;
-  - its day count for `-mtime -1`;
-  - `-atime`;
+  - its day count for `-mtime -1` and `-atime -1`;
   - its directory order inside one `-exec ... {} +` line and for `-ok` prompts;
   - message wording.

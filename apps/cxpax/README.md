@@ -68,8 +68,9 @@ cx apps/cxpax/cxpax.cx -o cxpax
 | `-X` | Do not descend into directories on another device |
 | `-l` | Copy mode: hard links to the sources where possible |
 | `-p string` | `a` (no access time), `m` (no modification time), `o` (owner), `p` (mode bits), `e` (everything) |
+| `-t` | Write and copy modes: give each file and directory read its access time back afterwards (where std can set times: not on macOS or Windows) |
 | `-s /old/new/[gpsS]` | Rename names with a BRE (`&`, `\1`..`\9`); the first expression that matches wins; `p` writes `old >> new` to stderr; `S` also renames symbolic link contents. A name renamed to "" is skipped |
-| `-o options` | `delete=pattern`, `exthdr.name=` (`%d %f %p %%`), `globexthdr.name=` (`%n %p %%`), `linkdata`, `invalid=` (accepted; names with NUL bytes are always bypassed), `keyword=value` (global headers in write mode), `keyword:=value` (per file) |
+| `-o options` | `delete=pattern`, `exthdr.name=` (`%d %f %p %%`), `globexthdr.name=` (`%n %p %%`), `linkdata`, `times` (pax format: `atime` and `mtime` records for every member; ustar has no place for them), `invalid=` (accepted; names with NUL bytes are always bypassed), `keyword=value` (global headers in write mode), `keyword:=value` (per file) |
 | `--allow-absolute`, `--allow-dotdot` | Extension: extract absolute names and names with `..` |
 
 - **Patterns.** Patterns use the filename-expansion rules: `*`, `?` and brackets (with `!`,
@@ -133,7 +134,6 @@ protect against what the archive does, not against a concurrent attacker.
 
 - **Refused options:**
   - `-i` (interactive renaming);
-  - `-t` and `-o times` (the file-system layer gives no access times);
   - `-o listopt=`;
   - the cpio format.
 - **Not restored:** times and owners of symbolic links (no `lutimes`/`lchown` in the
