@@ -1,0 +1,600 @@
+#pragma cx use sys.io
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use net.hpack
+#pragma cx use net.h2frame
+#pragma cx use http.httperr
+#pragma cx use http.h2client
+/* http.h2client against RFC 9113, driven by hand-written server byte streams: each case feeds
+   frames to the client and reads back the frames it wrote.  Case names carry the section. */
+
+static int bad;
+static void ok(int c, const char *name) {
+    sy_printf("%s\t%s\n", c ? "PASS" : "FAIL", name);
+    if (!c) bad = 1;
+}
+
+static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
+
+/* ---- the server side of the script ---- */
+static unsigned char sb[200000];
+static long sn;
+
+static void frame(int type, unsigned flags, unsigned sid, const unsigned char *pl, long n) {
+    h2f_put_head(sb + sn, n, type, flags, sid);
+    if (n) mm_copy(sb + sn + 9, (long)sizeof sb - sn - 9, pl, n);
+    sn += 9 + n;
+}
+
+static void set1(unsigned id, unsigned long v) {
+    unsigned char p[6];
+    p[0] = (unsigned char)(id >> 8); p[1] = (unsigned char)id;
+    p[2] = (unsigned char)(v >> 24); p[3] = (unsigned char)(v >> 16); p[4] = (unsigned char)(v >> 8); p[5] = (unsigned char)v;
+    frame(H2F_SETTINGS, 0, 0, p, 6);
+}
+
+static void u32frame(int type, unsigned flags, unsigned sid, unsigned long v) {
+    unsigned char p[4];
+    p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v;
+    frame(type, flags, sid, p, 4);
+}
+
+/* a header block from "name", "value" pairs */
+static long block(unsigned char *out, const char *const *kv, int n) {
+    long pos = 0;
+    int i;
+    for (i = 0; i < n; i++) pos = hpk_encode(out, 70000, pos, kv[2 * i], slen(kv[2 * i]), kv[2 * i + 1], slen(kv[2 * i + 1]), 0);
+    return pos;
+}
+
+static void headers(unsigned sid, unsigned flags, const char *const *kv, int n) {
+    static unsigned char b[70000];
+    frame(H2F_HEADERS, flags | H2F_FL_END_HEADERS, sid, b, block(b, kv, n));
+}
+
+static int feed(H2c *c, long now) {
+    int r = h2c_feed(c, sb, sn, now);
+    sn = 0;
+    return r;
+}
+
+/* ---- the client's frames ---- */
+static unsigned char tx[300000];
+static long txn;
+
+static void drain(H2c *c) { txn = h2c_take_tx(c, tx, (long)sizeof tx); }
+
+/* the Nth frame of TYPE (on SID, or any when SID is ~0) in what was drained; payload in *P */
+static long find(int type, unsigned sid, int nth, const unsigned char **p, unsigned *flags) {
+    long pos = 0;
+    if (txn >= 24 && mm_same(tx, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24)) pos = 24;
+    while (pos + 9 <= txn) {
+        h2f_head_t h;
+        h2f_get_head(tx + pos, &h);
+        if (h.type == type && (sid == ~0U || h.sid == sid) && nth-- == 0) {
+            if (p) *p = tx + pos + 9;
+            if (flags) *flags = h.flags;
+            return h.len;
+        }
+        pos += 9 + h.len;
+    }
+    return -1;
+}
+
+static unsigned long be32(const unsigned char *p) {
+    return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) | ((unsigned long)p[2] << 8) | p[3];
+}
+
+static unsigned long goaway_code(void) {
+    const unsigned char *p;
+    return find(H2F_GOAWAY, 0, 0, &p, 0) == 8 ? be32(p + 4) : 0xffffffffUL;
+}
+
+static unsigned long rst_code(unsigned sid) {
+    const unsigned char *p;
+    return find(H2F_RST_STREAM, sid, 0, &p, 0) == 4 ? be32(p) : 0xffffffffUL;
+}
+
+static char seen[4096];
+static long seen_n;
+static int collect(void *ud, const char *name, long nlen, const char *val, long vlen) {
+    (void)ud;
+    mm_copy(seen + seen_n, 4096 - seen_n, name, nlen); seen_n += nlen;
+    seen[seen_n++] = ' ';
+    mm_copy(seen + seen_n, 4096 - seen_n, val, vlen); seen_n += vlen;
+    seen[seen_n++] = ';';
+    return 0;
+}
+
+static const H2cReq get_req = {"GET", "https", "example.com", "/", 0, 0, 0};
+static const H2cReq post_req = {"POST", "https", "example.com", "/up", 0, 0, 0};
+
+/* a connection past the SETTINGS exchange, with SETTINGS from the server applied */
+static void ready(H2c *c, const H2cOpts *o) {
+    h2c_init(c, o, 1000);
+    frame(H2F_SETTINGS, 0, 0, 0, 0);
+    frame(H2F_SETTINGS, H2F_FL_ACK, 0, 0, 0);
+    feed(c, 1000);
+    drain(c);
+}
+
+static const char *const ok200_5[4] = {":status", "200", "content-length", "5"};
+static const char *const ok200[2] = {":status", "200"};
+
+int main(void) {
+    H2c c;
+    H2cInfo in;
+    H2cOpts small = {65535, 65535, 0};
+    unsigned char buf[70000];
+    const unsigned char *p;
+    unsigned fl;
+    long sid, sid2, n;
+    int r, i;
+
+    /* ---- sec.3.4: preface, SETTINGS, connection window */
+    h2c_init(&c, 0, 1000);
+    drain(&c);
+    n = find(H2F_SETTINGS, 0, 0, &p, &fl);
+    ok(txn > 24 && mm_same(tx, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24), "3.4-preface");
+    ok(n == 30 && fl == 0 && p[1] == H2F_SET_ENABLE_PUSH && be32(p + 2) == 0 &&
+       p[13] == H2F_SET_INITIAL_WINDOW_SIZE && be32(p + 14) == H2C_STREAM_WIN &&
+       p[19] == H2F_SET_MAX_HEADER_LIST_SIZE && be32(p + 20) == H2C_MAX_LIST &&
+       p[25] == H2F_SET_MAX_CONCURRENT_STREAMS && be32(p + 26) == 0, "3.4-our-settings");
+    ok(find(H2F_WINDOW_UPDATE, 0, 0, &p, 0) == 4 && be32(p) == H2C_CONN_WIN - 65535, "6.9-connection-window-raised");
+    u32frame(H2F_WINDOW_UPDATE, 0, 0, 100);
+    ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_PROTOCOL_ERROR, "3.4-first-frame-must-be-settings");
+    h2c_free(&c);
+
+    h2c_init(&c, 0, 1000);
+    set1(H2F_SET_MAX_FRAME_SIZE, 20000);
+    ok(feed(&c, 1000) == HC_OK && (drain(&c), find(H2F_SETTINGS, 0, 1, 0, &fl)) == 0 && fl == H2F_FL_ACK, "6.5.3-settings-acknowledged");
+    ok(h2c_tick(&c, 10999) == HC_OK, "6.5.3-ack-timeout-not-yet");
+    ok(h2c_tick(&c, 11000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_SETTINGS_TIMEOUT, "6.5.3-ack-timeout-goaway");
+    h2c_free(&c);
+    ready(&c, 0);
+    ok(h2c_tick(&c, 60000) == HC_OK, "6.5.3-acked-no-timeout");
+    h2c_free(&c);
+
+    /* ---- a simple exchange */
+    ready(&c, 0);
+    sid = h2c_open(&c, &get_req, 1);
+    drain(&c);
+    ok(sid == 1 && find(H2F_HEADERS, 1, 0, 0, &fl) > 0 && fl == (H2F_FL_END_STREAM | H2F_FL_END_HEADERS), "8.1-request-headers-end-stream");
+    headers(1, 0, ok200_5, 2);
+    frame(H2F_DATA, H2F_FL_END_STREAM, 1, (const unsigned char *)"hello", 5);
+    r = feed(&c, 1001);
+    h2c_info(&c, 1, &in);
+    ok(r == HC_OK && in.done && in.status == 200 && in.head_len == slen("HTTP/2 200\r\ncontent-length: 5\r\n\r\n") &&
+       mm_same(in.head, "HTTP/2 200\r\ncontent-length: 5\r\n\r\n", in.head_len) && in.avail == 5 &&
+       h2c_read(&c, 1, buf, 100) == 5 && mm_same(buf, "hello", 5), "8.1-response");
+    h2c_release(&c, 1);
+    sid = h2c_open(&c, &get_req, 1);
+    ok(sid == 3, "5.1.1-ids-odd-increasing");
+    h2c_free(&c);
+
+    /* ---- request fields (sec.8.2, 8.3.1) */
+    ready(&c, 0);
+    {
+        const char *nm[3] = {"Connection", "x", "y"};
+        const char *vl[3] = {"close", "1", "2"};
+        H2cReq q = get_req;
+        q.names = nm; q.values = vl; q.nfields = 1;
+        ok(h2c_open(&c, &q, 1) == HC_EINVAL, "8.2.2-connection-field-refused");
+        nm[0] = "TE"; vl[0] = "gzip";
+        ok(h2c_open(&c, &q, 1) == HC_EINVAL, "8.2.2-te-other-than-trailers-refused");
+        nm[0] = "X-Upper"; vl[0] = "v\r\nx: y";
+        ok(h2c_open(&c, &q, 1) == HC_EINVAL, "8.2.1-crlf-in-value-refused");
+        nm[0] = "X-Upper"; vl[0] = "v"; nm[1] = "Host"; vl[1] = "other"; nm[2] = "Authorization"; vl[2] = "Basic eA==";
+        q.nfields = 3;
+        drain(&c);
+        sid = h2c_open(&c, &q, 1);
+        drain(&c);
+        n = find(H2F_HEADERS, (unsigned)sid, 0, &p, 0);
+        {
+            hpk_dec_t d;
+            hpk_dec_init(&d, 4096);
+            seen_n = 0;
+            ok(sid > 0 && n > 0 && hpk_decode(&d, p, n, 65536, collect, 0) == 0 &&
+               seen_n == slen(":method GET;:scheme https;:authority example.com;:path /;x-upper v;authorization Basic eA==;") &&
+               mm_same(seen, ":method GET;:scheme https;:authority example.com;:path /;x-upper v;authorization Basic eA==;", seen_n),
+               "8.3.1-pseudo-first-names-lowercased-host-dropped");
+            hpk_dec_free(&d);
+            { long j; int sens = 0; for (j = 0; j + 1 < n; j++) if (p[j] == 0x1f && p[j + 1] == 0x08) sens = 1;
+            ok(sens,   /* never-indexed literal, name index 23 (authorization) */
+               "7541-6.2.3-authorization-never-indexed"); }
+        }
+    }
+    h2c_free(&c);
+
+    /* ---- sec.5.1.2: the server's MAX_CONCURRENT_STREAMS */
+    h2c_init(&c, 0, 1000);
+    set1(H2F_SET_MAX_CONCURRENT_STREAMS, 1);
+    feed(&c, 1000);
+    sid = h2c_open(&c, &get_req, 1);
+    ok(sid == 1 && h2c_open(&c, &get_req, 1) == HC_EH2REFUSED, "5.1.2-peer-concurrency-cap");
+    headers(1, H2F_FL_END_STREAM, ok200, 1);
+    feed(&c, 1000);
+    ok(h2c_open(&c, &get_req, 1) == 3, "5.1.2-slot-free-after-close");
+    h2c_free(&c);
+
+    /* ---- sec.6.9: sending within the windows */
+    h2c_init(&c, 0, 1000);
+    set1(H2F_SET_INITIAL_WINDOW_SIZE, 10);
+    feed(&c, 1000);
+    sid = h2c_open(&c, &post_req, 0);
+    for (i = 0; i < 70000; i++) buf[i] = (unsigned char)i;
+    ok(h2c_send(&c, (unsigned)sid, buf, 100, 1) == 10, "6.9.1-stream-window-limits-send");
+    set1(H2F_SET_INITIAL_WINDOW_SIZE, 30);
+    feed(&c, 1000);
+    ok(h2c_send(&c, (unsigned)sid, buf + 10, 90, 1) == 20, "6.9.2-initial-window-delta-applies");
+    u32frame(H2F_WINDOW_UPDATE, 0, (unsigned)sid, 70);
+    feed(&c, 1000);
+    drain(&c);
+    ok(h2c_send(&c, (unsigned)sid, buf + 30, 70, 1) == 70 && (drain(&c), find(H2F_DATA, (unsigned)sid, 0, 0, &fl)) == 70 &&
+       (fl & H2F_FL_END_STREAM), "6.9-window-update-releases-rest");
+    h2c_free(&c);
+    h2c_init(&c, 0, 1000);
+    set1(H2F_SET_INITIAL_WINDOW_SIZE, 1000000);
+    feed(&c, 1000);
+    sid = h2c_open(&c, &post_req, 0);
+    ok(h2c_send(&c, (unsigned)sid, buf, 70000, 0) == 65535, "6.9.1-connection-window-limits-send");
+    u32frame(H2F_WINDOW_UPDATE, 0, 0, 0x7fffffffUL);
+    u32frame(H2F_WINDOW_UPDATE, 0, 0, 1);
+    ok(feed(&c, 1000) == HC_EH2FLOW && (drain(&c), goaway_code()) == H2F_FLOW_CONTROL_ERROR, "6.9.1-connection-window-overflow");
+    h2c_free(&c);
+    h2c_init(&c, 0, 1000);
+    feed(&c, 1000);
+    set1(H2F_SET_INITIAL_WINDOW_SIZE, 65535);
+    feed(&c, 1000);
+    sid = h2c_open(&c, &post_req, 0);
+    set1(H2F_SET_INITIAL_WINDOW_SIZE, 0x7fffffffUL);
+    u32frame(H2F_WINDOW_UPDATE, 0, (unsigned)sid, 1000);
+    r = feed(&c, 1000);
+    ok(r == HC_EH2FLOW || (h2c_info(&c, (unsigned)sid, &in), in.err == HC_EH2FLOW), "6.9.2-initial-window-overflow");
+    h2c_free(&c);
+    ready(&c, 0);
+    sid = h2c_open(&c, &post_req, 0);
+    u32frame(H2F_WINDOW_UPDATE, 0, (unsigned)sid, 0);
+    feed(&c, 1000);
+    drain(&c);
+    ok(h2c_info(&c, (unsigned)sid, &in) == 0 && in.err == HC_EH2PROTO && rst_code((unsigned)sid) == H2F_PROTOCOL_ERROR,
+       "6.9-zero-increment-stream-error");
+    u32frame(H2F_WINDOW_UPDATE, 0, 0, 0);
+    ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_PROTOCOL_ERROR, "6.9-zero-increment-connection-error");
+    h2c_free(&c);
+
+    /* ---- sec.6.9: receiving; WINDOW_UPDATE only once the reader consumed */
+    ready(&c, &small);
+    sid = h2c_open(&c, &get_req, 1);
+    headers(1, 0, ok200, 1);
+    frame(H2F_DATA, 0, 1, buf, 16384);
+    frame(H2F_DATA, 0, 1, buf, 16384);
+    frame(H2F_DATA, 0, 1, buf, 8000);
+    feed(&c, 1000);
+    drain(&c);
+    ok(find(H2F_WINDOW_UPDATE, 1, 0, 0, 0) < 0 && find(H2F_WINDOW_UPDATE, 0, 0, 0, 0) < 0, "6.9-no-window-update-while-unread");
+    h2c_read(&c, 1, buf, 40768);
+    drain(&c);
+    ok(find(H2F_WINDOW_UPDATE, 1, 0, &p, 0) == 4 && be32(p) == 40768, "6.9-window-update-after-read");
+    frame(H2F_DATA, 0, 1, buf, 16384);
+    frame(H2F_DATA, 0, 1, buf, 16384);
+    frame(H2F_DATA, 0, 1, buf, 16384);
+    frame(H2F_DATA, 0, 1, buf, 16384);
+    frame(H2F_DATA, 0, 1, buf, 1);
+    ok(feed(&c, 1000) == HC_EH2FLOW && (drain(&c), goaway_code()) == H2F_FLOW_CONTROL_ERROR, "6.9-data-over-window");
+    h2c_free(&c);
+    {
+        H2cOpts sw = {65535, 16777216, 0}, cw = {1048576, 65535, 0};
+        ready(&c, &sw);
+        h2c_open(&c, &get_req, 1);
+        headers(1, 0, ok200, 1);
+        for (i = 0; i < 4; i++) frame(H2F_DATA, 0, 1, buf, 16384);
+        ok(feed(&c, 1000) == HC_EH2FLOW && (drain(&c), goaway_code()) == H2F_FLOW_CONTROL_ERROR, "6.9-data-over-stream-window");
+        h2c_free(&c);
+        ready(&c, &cw);
+        h2c_open(&c, &get_req, 1);
+        h2c_open(&c, &get_req, 1);
+        headers(1, 0, ok200, 1);
+        headers(3, 0, ok200, 1);
+        for (i = 0; i < 2; i++) frame(H2F_DATA, 0, 1, buf, 16384);
+        for (i = 0; i < 2; i++) frame(H2F_DATA, 0, 3, buf, 16384);
+        ok(feed(&c, 1000) == HC_EH2FLOW && (drain(&c), goaway_code()) == H2F_FLOW_CONTROL_ERROR, "6.9-data-over-connection-window");
+        h2c_free(&c);
+    }
+
+    /* ---- sec.8.1, 8.1.1: response framing */
+    {
+        static const char *const c1xx[2] = {":status", "103"};
+        static const char *const trl[2] = {"grpc-status", "0"};
+        static const char *const trl_bad[2] = {":status", "200"};
+        ready(&c, 0);
+        h2c_open(&c, &get_req, 1);
+        headers(1, 0, c1xx, 1);
+        headers(1, 0, ok200_5, 2);
+        frame(H2F_DATA, 0, 1, (const unsigned char *)"hello", 5);
+        headers(1, H2F_FL_END_STREAM, trl, 1);
+        feed(&c, 1000);
+        h2c_info(&c, 1, &in);
+        ok(in.done && in.status == 200 && in.trailers_len == 16 && mm_same(in.trailers, "grpc-status: 0\r\n", 16),
+           "8.1-interim-head-then-final-and-trailers");
+        h2c_release(&c, 1);
+        h2c_open(&c, &get_req, 1);
+        headers(3, H2F_FL_END_STREAM, c1xx, 1);
+        feed(&c, 1000);
+        h2c_info(&c, 3, &in);
+        ok(in.err == HC_EH2PROTO, "8.1-interim-head-with-end-stream-refused");
+        h2c_release(&c, 3);
+        h2c_open(&c, &get_req, 1);
+        headers(5, 0, ok200_5, 2);
+        frame(H2F_DATA, H2F_FL_END_STREAM, 5, (const unsigned char *)"hell", 4);
+        feed(&c, 1000);
+        drain(&c);
+        ok(h2c_info(&c, 5, &in) == 0 && in.err == HC_EH2PROTO && rst_code(5) == H2F_PROTOCOL_ERROR, "8.1.1-content-length-short");
+        h2c_release(&c, 5);
+        h2c_open(&c, &get_req, 1);
+        headers(7, 0, ok200_5, 2);
+        frame(H2F_DATA, 0, 7, (const unsigned char *)"hello!", 6);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 7, &in) == 0 && in.err == HC_EH2PROTO, "8.1.1-content-length-long");
+        h2c_release(&c, 7);
+        h2c_open(&c, &get_req, 1);
+        headers(9, 0, ok200, 1);
+        headers(9, 0, trl, 1);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 9, &in) == 0 && in.err == HC_EH2PROTO, "8.1-trailers-without-end-stream-refused");
+        h2c_release(&c, 9);
+        h2c_open(&c, &get_req, 1);
+        headers(11, 0, ok200, 1);
+        headers(11, H2F_FL_END_STREAM, trl_bad, 1);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 11, &in) == 0 && in.err == HC_EH2PROTO, "8.1-pseudo-field-in-trailers-refused");
+        h2c_release(&c, 11);
+        h2c_open(&c, &get_req, 1);
+        frame(H2F_DATA, 0, 13, (const unsigned char *)"x", 1);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 13, &in) == 0 && in.err == HC_EH2PROTO, "8.1-data-before-head-refused");
+        h2c_release(&c, 13);
+        h2c_open(&c, &get_req, 1);
+        headers(15, H2F_FL_END_STREAM, ok200, 1);
+        frame(H2F_DATA, 0, 15, (const unsigned char *)"late", 4);
+        feed(&c, 1000);
+        drain(&c);
+        ok(h2c_info(&c, 15, &in) == 0 && in.avail == 0 && rst_code(15) == H2F_STREAM_CLOSED, "5.1-data-after-end-stream-refused");
+        h2c_free(&c);
+    }
+
+    /* ---- sec.8.2, 8.3.2: response field checks */
+    {
+        static const char *const upper[4] = {":status", "200", "X-Bad", "1"};
+        static const char *const conn[4] = {":status", "200", "connection", "close"};
+        static const char *const twice[4] = {":status", "200", ":status", "204"};
+        static const char *const late[4] = {"x", "1", ":status", "200"};
+        static const char *const none[2] = {"x", "1"};
+        static const char *const reqp[4] = {":status", "200", ":path", "/"};
+        static const char *const ws[4] = {":status", "200", "x", " padded"};
+        static const char *const *const sets[7] = {upper, conn, twice, late, none, reqp, ws};
+        static const int counts[7] = {2, 2, 2, 2, 1, 2, 2};
+        static const char *const names[7] = {"8.2.1-uppercase-name-refused", "8.2.2-connection-specific-refused",
+            "8.3.2-status-twice-refused", "8.3-pseudo-after-regular-refused", "8.3.2-missing-status-refused",
+            "8.3-request-pseudo-in-response-refused", "8.2.1-value-whitespace-refused"};
+        int k;
+        ready(&c, 0);
+        for (k = 0; k < 7; k++) {
+            sid = h2c_open(&c, &get_req, 1);
+            headers((unsigned)sid, H2F_FL_END_STREAM, sets[k], counts[k]);
+            feed(&c, 1000);
+            ok(h2c_info(&c, (unsigned)sid, &in) == 0 && in.err == HC_EH2PROTO && !in.done, names[k]);
+            h2c_release(&c, (unsigned)sid);
+        }
+        sid = h2c_open(&c, &get_req, 1);
+        headers((unsigned)sid, H2F_FL_END_STREAM, ok200, 1);
+        ok(feed(&c, 1000) == HC_OK && h2c_info(&c, (unsigned)sid, &in) == 0 && in.done, "8.2-connection-survives-stream-errors");
+        h2c_free(&c);
+    }
+
+    /* ---- sec.6.8 GOAWAY, sec.8.7 retry */
+    ready(&c, 0);
+    sid = h2c_open(&c, &get_req, 1);
+    sid2 = h2c_open(&c, &get_req, 1);
+    {
+        unsigned char g[8] = {0, 0, 0, 1, 0, 0, 0, 0};
+        frame(H2F_GOAWAY, 0, 0, g, 8);
+    }
+    headers(1, H2F_FL_END_STREAM, ok200, 1);
+    feed(&c, 1000);
+    ok(h2c_info(&c, 3, &in) == 0 && in.err == HC_EH2REFUSED, "6.8-stream-above-last-id-refused");
+    ok(h2c_info(&c, 1, &in) == 0 && in.done && !in.err, "6.8-stream-at-last-id-completes");
+    ok(h2c_open(&c, &get_req, 1) == HC_EH2REFUSED && h2c_can_open(&c) == HC_EH2REFUSED, "6.8-no-new-streams");
+    h2c_free(&c);
+    ready(&c, 0);
+    h2c_open(&c, &get_req, 1);
+    h2c_open(&c, &get_req, 1);
+    u32frame(H2F_RST_STREAM, 0, 1, H2F_REFUSED_STREAM);
+    headers(3, H2F_FL_END_STREAM, ok200, 1);
+    u32frame(H2F_RST_STREAM, 0, 3, H2F_NO_ERROR);
+    feed(&c, 1000);
+    ok(h2c_info(&c, 1, &in) == 0 && in.err == HC_EH2REFUSED, "8.7-refused-stream-retryable");
+    ok(h2c_info(&c, 3, &in) == 0 && in.done && !in.err, "8.1-rst-no-error-after-full-response");
+    h2c_free(&c);
+
+    /* ---- sec.6.5.2, 6.6, 6.7 */
+    ready(&c, 0);
+    set1(H2F_SET_ENABLE_PUSH, 1);
+    ok(feed(&c, 1000) == HC_EH2PROTO, "6.5.2-server-enable-push-refused");
+    h2c_free(&c);
+    ready(&c, 0);
+    h2c_open(&c, &get_req, 1);
+    {
+        unsigned char pp[4] = {0, 0, 0, 2};
+        frame(H2F_PUSH_PROMISE, H2F_FL_END_HEADERS, 1, pp, 4);
+    }
+    ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_PROTOCOL_ERROR, "6.6-push-promise-refused");
+    h2c_free(&c);
+    ready(&c, 0);
+    frame(H2F_PING, 0, 0, (const unsigned char *)"12345678", 8);
+    feed(&c, 1000);
+    drain(&c);
+    ok(find(H2F_PING, 0, 0, &p, &fl) == 8 && fl == H2F_FL_ACK && mm_same(p, "12345678", 8), "6.7-ping-acknowledged");
+    for (i = 0; i < 33; i++) frame(H2F_PING, 0, 0, (const unsigned char *)"12345678", 8);
+    ok(feed(&c, 2000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_ENHANCE_YOUR_CALM, "10.5-ping-flood");
+    h2c_free(&c);
+    ready(&c, 0);
+    for (i = 0; i < 33; i++) frame(H2F_SETTINGS, 0, 0, 0, 0);
+    ok(feed(&c, 2000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_ENHANCE_YOUR_CALM, "10.5-settings-flood");
+    h2c_free(&c);
+    ready(&c, 0);
+    h2c_open(&c, &get_req, 1);
+    h2c_release(&c, 1);
+    for (i = 0; i < 101; i++) u32frame(H2F_RST_STREAM, 0, 1, H2F_CANCEL);
+    ok(feed(&c, 2000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_ENHANCE_YOUR_CALM, "10.5-rst-stream-flood");
+    h2c_free(&c);
+
+    /* ---- sec.6.10, 10.5: CONTINUATION */
+    {
+        static unsigned char b[70000];
+        long bl;
+        ready(&c, 0);
+        h2c_open(&c, &get_req, 1);
+        bl = block(b, ok200_5, 2);
+        frame(H2F_HEADERS, 0, 1, b, 2);
+        frame(H2F_CONTINUATION, H2F_FL_END_HEADERS, 1, b + 2, bl - 2);
+        frame(H2F_DATA, H2F_FL_END_STREAM, 1, (const unsigned char *)"hello", 5);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 1, &in) == 0 && in.done && in.status == 200, "6.10-continuation-joins-block");
+        h2c_open(&c, &get_req, 1);
+        frame(H2F_HEADERS, 0, 3, b, 1);
+        frame(H2F_DATA, 0, 3, (const unsigned char *)"x", 1);
+        ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_PROTOCOL_ERROR, "6.10-interleaved-frame-refused");
+        h2c_free(&c);
+        ready(&c, 0);
+        h2c_open(&c, &get_req, 1);
+        frame(H2F_HEADERS, 0, 1, b, 1);
+        for (i = 0; i < 33; i++) frame(H2F_CONTINUATION, 0, 1, b, 0);
+        ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_ENHANCE_YOUR_CALM, "10.5-continuation-count-cap");
+        h2c_free(&c);
+        ready(&c, 0);
+        h2c_open(&c, &get_req, 1);
+        for (i = 0; i < 16384; i++) b[i] = 0x82;
+        frame(H2F_HEADERS, 0, 1, b, 16384);
+        for (i = 0; i < 4; i++) frame(H2F_CONTINUATION, 0, 1, b, 16384);
+        ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_ENHANCE_YOUR_CALM, "10.5-header-block-size-cap");
+        h2c_free(&c);
+    }
+
+    /* ---- sec.10.5.1 and RFC 7541 sec.4: HPACK */
+    {
+        static unsigned char b[70000];
+        long bl = 0;
+        ready(&c, 0);
+        h2c_open(&c, &get_req, 1);
+        b[bl++] = 0x88;                                         /* :status 200 */
+        b[bl++] = 0x40; b[bl++] = 0x01; b[bl++] = 'b';          /* b: 4000 x 'v', indexed */
+        bl = hpk_int_encode(b, 70000, bl, 0x00, 7, 4000);
+        for (i = 0; i < 4000; i++) b[bl++] = 'v';
+        for (i = 0; i < 200; i++) b[bl++] = 0xbe;               /* 800 KB of references, under the field cap */
+        for (n = 0; n < bl; ) {
+            long k = bl - n > 16384 ? 16384 : bl - n;
+            frame(n == 0 ? H2F_HEADERS : H2F_CONTINUATION, (n + k == bl ? H2F_FL_END_HEADERS : 0) | (n == 0 ? H2F_FL_END_STREAM : 0), 1, b + n, k);
+            n += k;
+        }
+        r = feed(&c, 1000);
+        drain(&c);
+        ok(r == HC_OK && h2c_info(&c, 1, &in) == 0 && in.err == HC_ETOO_LARGE && rst_code(1) == H2F_CANCEL,
+           "10.5.1-hpack-bomb-stream-fails");
+        h2c_release(&c, 1);
+        h2c_open(&c, &get_req, 1);
+        b[0] = 0x88; b[1] = 0xbe;                               /* the table still holds b: v... */
+        frame(H2F_HEADERS, H2F_FL_END_HEADERS | H2F_FL_END_STREAM, 3, b, 2);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 3, &in) == 0 && in.done && in.head_len == 12 + 3 + 4000 + 2 + 2, "7541-4-table-in-step-after-bomb");
+        h2c_release(&c, 3);
+        b[0] = 0x80;
+        h2c_open(&c, &get_req, 1);
+        frame(H2F_HEADERS, H2F_FL_END_HEADERS, 5, b, 1);
+        ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_COMPRESSION_ERROR, "7541-compression-error-is-connection-error");
+        h2c_free(&c);
+        /* a block for a stream we released still updates the table */
+        ready(&c, 0);
+        h2c_open(&c, &get_req, 1);
+        h2c_release(&c, 1);
+        b[0] = 0x88; b[1] = 0x40; b[2] = 0x01; b[3] = 'k'; b[4] = 0x01; b[5] = 'v';
+        frame(H2F_HEADERS, H2F_FL_END_HEADERS | H2F_FL_END_STREAM, 1, b, 6);
+        h2c_open(&c, &get_req, 1);
+        b[0] = 0x88; b[1] = 0xbe;
+        frame(H2F_HEADERS, H2F_FL_END_HEADERS | H2F_FL_END_STREAM, 3, b, 2);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 3, &in) == 0 && in.done && in.head_len == 12 + 6 + 2 && mm_same(in.head + 12, "k: v\r\n", 6),
+           "5.1-released-stream-block-decoded");
+        h2c_free(&c);
+        /* the server lowers its table: our next block starts with a size update */
+        h2c_init(&c, 0, 1000);
+        set1(H2F_SET_HEADER_TABLE_SIZE, 0);
+        feed(&c, 1000);
+        drain(&c);
+        h2c_open(&c, &get_req, 1);
+        h2c_open(&c, &get_req, 1);
+        drain(&c);
+        ok(find(H2F_HEADERS, 1, 0, &p, 0) > 0 && p[0] == 0x20 && find(H2F_HEADERS, 3, 0, &p, 0) > 0 && p[0] != 0x20,
+           "7541-4.2-size-update-after-lowered-limit");
+        h2c_free(&c);
+    }
+
+    /* ---- our MAX_HEADER_LIST_SIZE counts 32 bytes per field (sec.6.5.2); and at most 256 fields */
+    {
+        static unsigned char b[4096];
+        H2cOpts lo = {0, 0, 1024};
+        long bl;
+        ready(&c, &lo);
+        h2c_open(&c, &get_req, 1);
+        bl = 0;
+        b[bl++] = 0x88;
+        for (i = 0; i < 40; i++) { b[bl++] = 0x00; b[bl++] = 0x01; b[bl++] = 'a'; b[bl++] = 0x01; b[bl++] = 'b'; }
+        frame(H2F_HEADERS, H2F_FL_END_HEADERS | H2F_FL_END_STREAM, 1, b, bl);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 1, &in) == 0 && in.err == HC_ETOO_LARGE, "6.5.2-header-list-size-counts-overhead");
+        h2c_free(&c);
+        ready(&c, 0);
+        h2c_open(&c, &get_req, 1);
+        bl = 0;
+        b[bl++] = 0x88;
+        for (i = 0; i < 300; i++) { b[bl++] = 0x00; b[bl++] = 0x01; b[bl++] = 'a'; b[bl++] = 0x01; b[bl++] = 'b'; }
+        frame(H2F_HEADERS, H2F_FL_END_HEADERS | H2F_FL_END_STREAM, 1, b, bl);
+        feed(&c, 1000);
+        ok(h2c_info(&c, 1, &in) == 0 && in.err == HC_ETOO_LARGE, "10.5-field-count-cap");
+        h2c_free(&c);
+    }
+
+    /* ---- sec.4.2, 5.1: frame size and stream ids */
+    ready(&c, 0);
+    frame(H2F_DATA, 0, 1, buf, 16385);
+    ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_FRAME_SIZE_ERROR, "4.2-frame-over-max-size");
+    h2c_free(&c);
+    ready(&c, 0);
+    headers(5, H2F_FL_END_STREAM, ok200, 1);
+    ok(feed(&c, 1000) == HC_EH2PROTO && (drain(&c), goaway_code()) == H2F_PROTOCOL_ERROR, "5.1.1-idle-stream-refused");
+    h2c_free(&c);
+    ready(&c, 0);
+    headers(2, H2F_FL_END_STREAM, ok200, 1);
+    ok(feed(&c, 1000) == HC_EH2PROTO, "5.1.1-server-initiated-stream-refused");
+    h2c_free(&c);
+
+    /* ---- large request headers are split by the peer's frame size */
+    ready(&c, 0);
+    {
+        static char big[40001];
+        const char *nm[1] = {"x-big"};
+        const char *vl[1];
+        H2cReq q = get_req;
+        for (i = 0; i < 40000; i++) big[i] = (char)('a' + i % 26);
+        big[40000] = 0;
+        vl[0] = big; q.names = nm; q.values = vl; q.nfields = 1;
+        sid = h2c_open(&c, &q, 1);
+        drain(&c);
+        ok(sid == 1 && find(H2F_HEADERS, 1, 0, 0, &fl) == 16384 && !(fl & H2F_FL_END_HEADERS) &&
+           find(H2F_CONTINUATION, 1, 0, 0, &fl) > 0 && (fl & H2F_FL_END_HEADERS), "4.3-request-block-split");
+    }
+    h2c_free(&c);
+
+    sy_printf("CHECK_H2CLIENT\tfailed=%d\n", bad);
+    return bad;
+}

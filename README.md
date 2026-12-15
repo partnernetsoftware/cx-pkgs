@@ -8,7 +8,7 @@ English | [中文](README_zh.md)
 
 - **L0 core packages** (not in this repo): built into `unisacc.com` (`sys.*`, `text.*`, `mem.*`).
 - **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
-  - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https` / `pageclass`
+  - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` (TLS 1.3 with ALPN) / `h2client` (RFC 9113 client connection, byte in/byte out; pool integration follows) / `httpc` / `https` / `pageclass`
   - `crypto.*`: `bn` / `ct` / `sha256` / `b64` / `der` / `aes` / `gcm` / `chacha20poly1305` / `hkdf` / `x25519` / `p256` / `rsa` / `x509` / `record` / `tls13` (migrated from `unisacc` `ext/crypto`; `tls13` and `x509` are the ones `http.tlsconn` and `http.x509chain` stand on), plus `bech32` (BIP-173) and `scrypt` (RFC 7914 scrypt and PBKDF2-HMAC-SHA-256), used by `apps/cxvault`
   - `net.*`: `ws` (RFC 6455 WebSocket over an fd) / `wsframe` (the one WebSocket handshake and frame codec, shared with `proxy.ws`) / `hpack` (the one RFC 7541 HPACK codec) / `h2frame` (RFC 9113 frame header, SETTINGS checks, padding, flood counters), both shared with `proxy.h2` / `httpd`
   - `sec.*`: `redact` (redaction of logs, URLs and credentials)
