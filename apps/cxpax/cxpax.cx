@@ -1,0 +1,2358 @@
+/* apps/cxpax/cxpax.cx -- POSIX pax (IEEE Std 1003.1-2024, "pax"), written from the text of the
+ * standard only, with a small tar front end.
+ *
+ *   cxpax [-cdnv] [-H|-L] [-f archive] [-o options] [-s replstr]... [pattern...]          list
+ *   cxpax -r [-cdknuv] [-H|-L] [-f archive] [-o options] [-p string] [-s replstr] [pattern...]
+ *   cxpax -w [-dtuvXz] [-H|-L] [-b blocksize] [[-a] [-f archive]] [-o options] [-s replstr]
+ *         [-x format] [file...]
+ *   cxpax -rw [-dklnuvX] [-H|-L] [-p string] [-s replstr] [file...] directory           copy
+ *   cxpax tar {c|x|t}[vzf] ...   (also when run as "tar")
+ *
+ * - Formats: ustar and pax (typeflag x/g extended headers: path linkpath size mtime atime uid gid
+ *   uname gname, hdrcharset, comment) are read and written; GNU long names (typeflag L/K),
+ *   base-256 numbers and the old GNU magic are read only; cpio is not supported.
+ *   -z (or gzip input, detected) reads gzip through textx.inflate (several members are fine);
+ *   writing -z emits one gzip member per MiB through textx.deflate.
+ * - Extraction never follows a symbolic link: every directory on the way is opened with
+ *   O_NOFOLLOW from the destination root, so a member cannot be written through a link that an
+ *   earlier member (or anyone) planted; an existing entry is removed and created anew instead of
+ *   being written into.  Absolute names and ".." components are refused unless
+ *   --allow-absolute / --allow-dotdot; a hard link must name a regular file extracted earlier
+ *   in this run; devices are never created; S_ISUID/S_ISGID are set only when the owner was
+ *   restored (-p e or -p o).
+ * Exit: 0; 1 when any file or member could not be processed (processing goes on where the
+ * standard says so); 2 for a usage error. */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sys.proc
+#pragma cx use sys.sig
+#pragma cx use regex.regex
+#pragma cx use textx.inflate
+#pragma cx use textx.deflate
+
+enum {
+    BLK = 512,
+    IOBUF = 65536,
+    GZ_CHUNK = 1048576,           /* uncompressed bytes per written gzip member */
+    XHDR_MAX = 1 << 24,           /* bytes of one extended header or GNU long name */
+    BACKREF_STATES = 4096,
+    BACKREF_WORK = 4194304,
+    NGROUPS = 10,
+    EXIT_TROUBLE = 1,
+    EXIT_USAGE = 2
+};
+
+#define USTAR_SIZE_MAX 8589934591LL        /* 077777777777 */
+#define USTAR_ID_MAX 2097151L              /* 07777777 */
+#define USTAR_TIME_MAX 8589934591LL
+
+/* ---------------------------------------------------------------- utilities */
+
+static int g_rc;                 /* exit status so far */
+static const char *g_prog = "cxpax";
+
+static long zlen(const char *s) { return tx_len(s, 1L << 40); }
+static int eq(const char *a, const char *b) { return tx_eqz(a, b); }
+
+static void die(const char *msg, const char *arg) {
+    if (arg) sy_eprintf("%s: %s: %s\n", g_prog, msg, arg);
+    else sy_eprintf("%s: %s\n", g_prog, msg);
+    sy_exit(EXIT_TROUBLE);
+}
+
+static void usage(const char *msg, const char *arg) {
+    if (arg) sy_eprintf("%s: %s: %s\n", g_prog, msg, arg);
+    else sy_eprintf("%s: %s\n", g_prog, msg);
+    sy_eprintf("usage: cxpax [-cdnv] [-f archive] [pattern...]\n"
+               "       cxpax -r [-cdiknuv] [-f archive] [-p string] [-s replstr] [pattern...]\n"
+               "       cxpax -w [-dtuvXz] [-b blocksize] [[-a] [-f archive]] [-x format] [file...]\n"
+               "       cxpax -rw [-dklnuvX] [-p string] [-s replstr] [file...] directory\n"
+               "       cxpax tar {c|x|t}[vzf] [archive] [-C dir] [file...]\n");
+    sy_exit(EXIT_USAGE);
+}
+
+/* A diagnostic that makes the exit status non-zero; processing goes on. */
+static void warn(const char *msg, const char *arg, int err) {
+    if (arg && err) sy_eprintf("%s: %s: %s (err=%d)\n", g_prog, arg, msg, err);
+    else if (arg) sy_eprintf("%s: %s: %s\n", g_prog, arg, msg);
+    else sy_eprintf("%s: %s\n", g_prog, msg);
+    g_rc = EXIT_TROUBLE;
+}
+
+static void *xalloc(long n) {
+    void *p = mm_alloc(n > 0 ? n : 1);
+    if (!p) die("out of memory", 0);
+    return p;
+}
+
+static void *xzalloc(long n) {
+    void *p = xalloc(n);
+    mm_fill(p, n, 0, n);
+    return p;
+}
+
+static char *xstrndup(const char *s, long n) {
+    char *p = (char *)xalloc(n + 1);
+    if (n > 0) mm_copy(p, n + 1, s, n);
+    p[n] = 0;
+    return p;
+}
+
+static char *xstrdup(const char *s) { return xstrndup(s, zlen(s)); }
+
+static void sb_add(mg_buf *b, const void *p, long n) { if (n > 0 && mg_append(b, p, n) != 0) die("out of memory", 0); }
+static void sb_addz(mg_buf *b, const char *s) { sb_add(b, s, zlen(s)); }
+static void sb_addc(mg_buf *b, int c) { if (mg_push(b, c) != 0) die("out of memory", 0); }
+static void sb_set(mg_buf *b, const void *p, long n) { b->len = 0; sb_add(b, p, n); }
+
+static char *sb_z(mg_buf *b) {
+    if (mg_push(b, 0) != 0) die("out of memory", 0);
+    b->len--;
+    return (char *)b->data;
+}
+
+static int write_all(int fd, const void *p, long n) { return n > 0 ? sy_write_all(fd, p, n) : 0; }
+
+/* ---------------------------------------------------------------- options */
+
+static int g_mode;               /* 'l' list, 'r' read, 'w' write, 'c' copy */
+static int g_opt_c, g_opt_d, g_opt_k, g_opt_l, g_opt_n, g_opt_u, g_opt_v, g_opt_X, g_opt_a, g_opt_z;
+static int g_follow;             /* 0, 'H' or 'L' */
+static const char *g_archive;    /* -f */
+static long g_blocksize;         /* -b; 0: the format's default */
+static int g_format;             /* 'p' pax, 'u' ustar; 0: default (pax) */
+static int g_allow_abs, g_allow_dotdot;
+/* -p */
+static int g_p_atime = 1, g_p_mtime = 1, g_p_owner, g_p_mode;
+/* -o */
+static int g_linkdata;
+static const char *g_exthdr_name = "%d/PaxHeaders.%p/%f";
+static const char *g_globexthdr_name;
+
+typedef struct { char *key; char *val; long vlen; } kvrec;
+typedef struct { kvrec *v; int n, cap; } kvlist;
+
+static kvlist g_o_global;        /* -o keyword=value */
+static kvlist g_o_file;          /* -o keyword:=value */
+static char **g_delete;          /* -o delete=pattern */
+static int g_ndelete;
+
+static void kv_add(kvlist *l, const char *key, long keyn, const char *val, long vlen) {
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 16;
+        l->v = (kvrec *)mm_grow(l->v, l->cap * (long)sizeof(kvrec));
+        if (!l->v) die("out of memory", 0);
+    }
+    l->v[l->n].key = xstrndup(key, keyn);
+    l->v[l->n].val = xstrndup(val, vlen);
+    l->v[l->n].vlen = vlen;
+    l->n++;
+}
+
+static void kv_clear(kvlist *l) {
+    int i;
+    for (i = 0; i < l->n; i++) { mm_free(l->v[i].key); mm_free(l->v[i].val); }
+    l->n = 0;
+}
+
+/* The last value of KEY in L, or 0. */
+static kvrec *kv_last(kvlist *l, const char *key) {
+    int i;
+    for (i = l->n - 1; i >= 0; i--) if (eq(l->v[i].key, key)) return &l->v[i];
+    return 0;
+}
+
+/* ---------------------------------------------------------------- pattern matching (2.14) */
+
+static int cls_match(const char *name, long n, int c) {
+    if (n == 5 && tx_same(name, 5, "alpha", 5)) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    if (n == 5 && tx_same(name, 5, "digit", 5)) return c >= '0' && c <= '9';
+    if (n == 5 && tx_same(name, 5, "alnum", 5)) return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    if (n == 5 && tx_same(name, 5, "upper", 5)) return c >= 'A' && c <= 'Z';
+    if (n == 5 && tx_same(name, 5, "lower", 5)) return c >= 'a' && c <= 'z';
+    if (n == 5 && tx_same(name, 5, "space", 5)) return c == ' ' || (c >= '\t' && c <= '\r');
+    if (n == 5 && tx_same(name, 5, "blank", 5)) return c == ' ' || c == '\t';
+    if (n == 5 && tx_same(name, 5, "punct", 5)) return c > 32 && c < 127 && !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'));
+    if (n == 5 && tx_same(name, 5, "print", 5)) return c >= 32 && c < 127;
+    if (n == 5 && tx_same(name, 5, "graph", 5)) return c > 32 && c < 127;
+    if (n == 5 && tx_same(name, 5, "cntrl", 5)) return c < 32 || c == 127;
+    if (n == 6 && tx_same(name, 6, "xdigit", 6)) return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    return 0;
+}
+
+/* A bracket expression at P[*i] ('[' already seen at *i - 1) against C: 1/0, or -1 when the
+ * bracket is not closed (then '[' is an ordinary character). */
+static int bracket(const char *p, long pn, long *i, int c) {
+    long k = *i;
+    int neg = 0, hit = 0, first = 1;
+    if (k < pn && p[k] == '!') { neg = 1; k++; }
+    while (k < pn) {
+        int lo;
+        if (p[k] == ']' && !first) { *i = k + 1; return neg ? !hit : hit; }
+        first = 0;
+        if (p[k] == '[' && k + 1 < pn && p[k + 1] == ':') {
+            long e = k + 2;
+            while (e + 1 < pn && !(p[e] == ':' && p[e + 1] == ']')) e++;
+            if (e + 1 >= pn) return -1;
+            if (cls_match(p + k + 2, e - k - 2, c)) hit = 1;
+            k = e + 2;
+            continue;
+        }
+        if (p[k] == '\\' && k + 1 < pn) k++;
+        lo = (unsigned char)p[k];
+        if (k + 2 < pn && p[k + 1] == '-' && p[k + 2] != ']') {
+            int hi = (unsigned char)p[k + 2];
+            if (p[k + 2] == '\\' && k + 3 < pn) hi = (unsigned char)p[k + 3], k++;
+            if (c >= lo && c <= hi) hit = 1;
+            k += 3;
+        } else {
+            if (c == lo) hit = 1;
+            k++;
+        }
+    }
+    return -1;
+}
+
+/* Filename-expansion matching: '/' and a leading '.' of a component must match explicitly. */
+static int fnmatch_at(const char *p, long pn, long pi, const char *s, long sn, long si) {
+    while (pi < pn) {
+        int pc = (unsigned char)p[pi];
+        int lead = si == 0 || s[si - 1] == '/';
+        if (pc == '*') {
+            long k;
+            while (pi < pn && p[pi] == '*') pi++;
+            if (si < sn && lead && s[si] == '.') return 0;
+            if (pi == pn) {
+                for (k = si; k < sn; k++) if (s[k] == '/') return 0;
+                return 1;
+            }
+            for (k = si; k <= sn; k++) {
+                if (fnmatch_at(p, pn, pi, s, sn, k)) return 1;
+                if (k < sn && s[k] == '/') return 0;
+            }
+            return 0;
+        }
+        if (si >= sn) return 0;
+        if (pc == '?') {
+            if (s[si] == '/' || (lead && s[si] == '.')) return 0;
+            pi++; si++;
+            continue;
+        }
+        if (pc == '[') {
+            long k = pi + 1;
+            int r;
+            if (s[si] == '/' || (lead && s[si] == '.')) {
+                r = -1;
+                /* a bracket never matches '/' or a leading '.'; an unclosed one is literal */
+                if (bracket(p, pn, &k, (unsigned char)s[si]) != -1) return 0;
+            } else {
+                r = bracket(p, pn, &k, (unsigned char)s[si]);
+            }
+            if (r == -1) {
+                if (s[si] != '[') return 0;
+                pi++; si++;
+                continue;
+            }
+            if (!r) return 0;
+            pi = k; si++;
+            continue;
+        }
+        if (pc == '\\' && pi + 1 < pn) { pi++; pc = (unsigned char)p[pi]; }
+        if ((unsigned char)s[si] != pc) return 0;
+        pi++; si++;
+    }
+    return si == sn;
+}
+
+static int fnmatch_z(const char *pat, const char *s) { return fnmatch_at(pat, zlen(pat), 0, s, zlen(s), 0); }
+
+/* Plain pattern match without the pathname rules (for -o delete= keywords). */
+static int kmatch(const char *p, const char *s) {
+    if (!*p) return !*s;
+    if (*p == '*') {
+        for (;; s++) { if (kmatch(p + 1, s)) return 1; if (!*s) return 0; }
+    }
+    if (!*s) return 0;
+    if (*p == '?' || *p == *s) return kmatch(p + 1, s + 1);
+    if (*p == '[') {
+        long k = 1;
+        int r = bracket(p, zlen(p), &k, (unsigned char)*s);
+        if (r == 1) return kmatch(p + k, s + 1);
+        if (r == 0) return 0;
+        return *s == '[' && kmatch(p + 1, s + 1);
+    }
+    return 0;
+}
+
+static int deleted_key(const char *key) {
+    int i;
+    for (i = 0; i < g_ndelete; i++) if (kmatch(g_delete[i], key)) return 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- -s replstr */
+
+enum { RE_PIKE, RE_BACKREF };
+
+typedef struct {
+    int kind;
+    unsigned char *prog, *work;
+    long worksz;
+    char *repl;
+    long repln;
+    int g, p, sym;               /* flags g, p, S (apply to symbolic link contents) */
+} subst;
+
+static subst *g_subst;
+static int g_nsubst;
+
+static void add_subst(const char *arg) {
+    int d = (unsigned char)arg[0];
+    long i = 1, n = zlen(arg), rs, cap, rc = RX_E_NOMEM;
+    mg_buf re, rp;
+    subst *s;
+    char err[200];
+    if (!d || d == '\\' || d == '\n') usage("bad -s delimiter", arg);
+    mg_init(&re);
+    mg_init(&rp);
+    while (i < n && arg[i] != d) {
+        if (arg[i] == '\\' && i + 1 < n) {
+            if (arg[i + 1] == d) { sb_addc(&re, d); i += 2; continue; }
+            if (arg[i + 1] == 'n') { sb_addc(&re, '\n'); i += 2; continue; }
+            sb_addc(&re, arg[i]);
+            sb_addc(&re, arg[i + 1]);
+            i += 2;
+            continue;
+        }
+        sb_addc(&re, arg[i++]);
+    }
+    if (i >= n) usage("unterminated -s expression", arg);
+    rs = ++i;
+    while (i < n && arg[i] != d) {
+        if (arg[i] == '\\' && i + 1 < n) {
+            if (arg[i + 1] == d) { sb_addc(&rp, d); i += 2; continue; }
+            sb_addc(&rp, arg[i]);
+            sb_addc(&rp, arg[i + 1]);
+            i += 2;
+            continue;
+        }
+        sb_addc(&rp, arg[i++]);
+    }
+    (void)rs;
+    if (i >= n) usage("unterminated -s expression", arg);
+    i++;
+    g_subst = (subst *)mm_grow(g_subst, (g_nsubst + 1) * (long)sizeof(subst));
+    if (!g_subst) die("out of memory", 0);
+    s = &g_subst[g_nsubst++];
+    mm_fill(s, sizeof *s, 0, sizeof *s);
+    for (; i < n; i++) {
+        if (arg[i] == 'g') s->g = 1;
+        else if (arg[i] == 'p') s->p = 1;
+        else if (arg[i] == 's') s->sym = 0;
+        else if (arg[i] == 'S') s->sym = 1;
+        else usage("bad -s flag", arg);
+    }
+    s->repl = xstrndup(rp.len ? (const char *)rp.data : "", rp.len);
+    s->repln = rp.len;
+    for (cap = 1024 + 96 * re.len; cap <= (1L << 26); cap *= 2) {
+        s->prog = (unsigned char *)xalloc(cap);
+        rc = rx_compile_bre_flags(re.len ? (const char *)re.data : "", re.len, RX_DOTALL, s->prog, cap, err, sizeof err);
+        if (rc != RX_E_NOMEM) break;
+        mm_free(s->prog);
+        s->prog = 0;
+    }
+    if (rc == RX_E_UNSUP) {
+        mm_free(s->prog);
+        cap = 65536;
+        s->prog = (unsigned char *)xalloc(cap);
+        rc = rx_compile_bre_backref_spans(re.len ? (const char *)re.data : "", re.len, RX_DOTALL, s->prog, cap, err, sizeof err);
+        if (rc > 0) {
+            s->kind = RE_BACKREF;
+            s->worksz = rx_bre_backref_work_size(BACKREF_STATES);
+            s->work = (unsigned char *)xalloc(s->worksz);
+            mg_free(&re);
+            mg_free(&rp);
+            return;
+        }
+    }
+    if (rc <= 0) usage("invalid -s regular expression", arg);
+    s->kind = RE_PIKE;
+    s->worksz = rx_work_size(s->prog);
+    s->work = (unsigned char *)xalloc(s->worksz);
+    mg_free(&re);
+    mg_free(&rp);
+}
+
+static int s_find(subst *s, const char *str, long n, long start, long *caps) {
+    int rc, k;
+    if (s->kind == RE_BACKREF) {
+        rc = rx_bre_backref_find_longest(s->prog, str, n, start, caps, NGROUPS, s->work, s->worksz, BACKREF_STATES, BACKREF_WORK);
+        return rc == 1;
+    }
+    {
+        RxSpan sp;
+        rc = rx_ere_find_longest(s->prog, str, n, start, s->work, s->worksz, &sp);
+        if (rc != 1) return 0;
+        rc = rx_match_span(s->prog, str, n, sp.start, sp.end, caps, NGROUPS, s->work, s->worksz);
+        if (rc != 1) for (k = 0; k < 2 * NGROUPS; k++) caps[k] = -1;
+        caps[0] = sp.start;
+        caps[1] = sp.end;
+        return 1;
+    }
+}
+
+/* Apply the -s expressions to NAME (first successful one wins); SYMLINK: NAME is the contents of
+ * a symbolic link.  The result replaces NAME. */
+static void apply_subst(mg_buf *name, int symlink) {
+    int i;
+    for (i = 0; i < g_nsubst; i++) {
+        subst *s = &g_subst[i];
+        long caps[2 * NGROUPS], pos = 0, n = name->len, last = -1;
+        int any = 0;
+        mg_buf out;
+        const char *str = sb_z(name);
+        if (symlink && !s->sym) continue;
+        mg_init(&out);
+        while (pos <= n && s_find(s, str, n, pos, caps)) {
+            long k;
+            if (caps[1] == caps[0] && caps[0] == last) {   /* empty match right after the last one */
+                if (caps[0] >= n) break;
+                sb_addc(&out, str[caps[0]]);
+                pos = caps[0] + 1;
+                continue;
+            }
+            sb_add(&out, str + pos, caps[0] - pos);
+            for (k = 0; k < s->repln; k++) {
+                int c = (unsigned char)s->repl[k];
+                if (c == '&') { sb_add(&out, str + caps[0], caps[1] - caps[0]); continue; }
+                if (c == '\\' && k + 1 < s->repln) {
+                    int d = (unsigned char)s->repl[++k];
+                    if (d >= '1' && d <= '9') {
+                        if (caps[2 * (d - '0')] >= 0) sb_add(&out, str + caps[2 * (d - '0')], caps[2 * (d - '0') + 1] - caps[2 * (d - '0')]);
+                        continue;
+                    }
+                    if (d == 'n') { sb_addc(&out, '\n'); continue; }
+                    sb_addc(&out, d);
+                    continue;
+                }
+                sb_addc(&out, c);
+            }
+            any = 1;
+            last = caps[1];
+            if (caps[1] == caps[0]) {
+                if (caps[0] < n) sb_addc(&out, str[caps[0]]);
+                pos = caps[0] + 1;
+            } else {
+                pos = caps[1];
+            }
+            if (!s->g) break;
+        }
+        if (any) {
+            if (pos < n) sb_add(&out, str + pos, n - pos);
+            if (s->p) sy_eprintf("%s >> %.*s\n", str, (int)out.len, out.len ? (const char *)out.data : "");
+            sb_set(name, out.data, out.len);
+            mg_free(&out);
+            return;
+        }
+        mg_free(&out);
+    }
+}
+
+/* ---------------------------------------------------------------- user and group names */
+
+typedef struct { char *name; long id; } idname;
+static idname *g_users, *g_groups;
+static int g_nusers, g_ngroups, g_dbread;
+
+static void load_db(const char *path, idname **tab, int *nt) {
+    unsigned char *b;
+    int64_t n;
+    long i = 0;
+    if (sy_read_file(path, &b, &n, 1 << 24) != 0) return;
+    while (i < n) {
+        long s = i, c1 = -1, c2 = -1, c3 = -1, k;
+        while (i < n && b[i] != '\n') i++;
+        for (k = s; k < i; k++) {
+            if (b[k] != ':') continue;
+            if (c1 < 0) c1 = k; else if (c2 < 0) c2 = k; else if (c3 < 0) { c3 = k; break; }
+        }
+        if (c3 > c2 && c2 > c1 && c1 > s) {
+            long id = 0;
+            int ok = c3 > c2 + 1;
+            for (k = c2 + 1; k < c3; k++) {
+                if (b[k] < '0' || b[k] > '9' || id > 100000000000L) { ok = 0; break; }
+                id = id * 10 + (b[k] - '0');
+            }
+            if (ok) {
+                *tab = (idname *)mm_grow(*tab, (*nt + 1) * (long)sizeof(idname));
+                if (!*tab) die("out of memory", 0);
+                (*tab)[*nt].name = xstrndup((const char *)b + s, c1 - s);
+                (*tab)[*nt].id = id;
+                (*nt)++;
+            }
+        }
+        i++;
+    }
+    mm_free(b);
+}
+
+static void db_init(void) {
+    if (g_dbread) return;
+    g_dbread = 1;
+    load_db("/etc/passwd", &g_users, &g_nusers);
+    load_db("/etc/group", &g_groups, &g_ngroups);
+}
+
+static const char *id_name(idname *t, int n, long id) {
+    int i;
+    for (i = 0; i < n; i++) if (t[i].id == id) return t[i].name;
+    return "";
+}
+
+static long name_id(idname *t, int n, const char *name) {
+    int i;
+    if (!name[0]) return -1;
+    for (i = 0; i < n; i++) if (eq(t[i].name, name)) return t[i].id;
+    return -1;
+}
+
+/* ---------------------------------------------------------------- members */
+
+typedef struct {
+    mg_buf path, link, uname, gname;
+    int type;                    /* '0' regular, '1' hard link, '2' symlink, '3' '4' devices, '5' dir, '6' FIFO */
+    int rawtype;                 /* the typeflag as stored */
+    long mode;
+    long uid, gid;
+    int64_t size;                /* bytes of data in the archive that belong to the member */
+    long mtime, mtime_ns;
+    int has_atime;
+    long atime, atime_ns;
+    long devmajor, devminor;
+} member;
+
+static void m_init(member *m) {
+    mm_fill(m, sizeof *m, 0, sizeof *m);
+    mg_init(&m->path);
+    mg_init(&m->link);
+    mg_init(&m->uname);
+    mg_init(&m->gname);
+}
+
+static void m_reset(member *m) {
+    m->path.len = m->link.len = m->uname.len = m->gname.len = 0;
+    m->type = m->rawtype = '0';
+    m->mode = m->uid = m->gid = 0;
+    m->size = 0;
+    m->mtime = m->mtime_ns = 0;
+    m->has_atime = 0;
+    m->atime = m->atime_ns = 0;
+    m->devmajor = m->devminor = 0;
+}
+
+/* ---------------------------------------------------------------- numbers and times */
+
+static int parse_dec(const char *s, long n, int64_t *out) {
+    int64_t v = 0;
+    long i;
+    if (n <= 0 || n > 19) return -1;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        v = v * 10 + (s[i] - '0');
+    }
+    *out = v;
+    return 0;
+}
+
+/* "[-]digits[.digits]" seconds since the Epoch, truncated toward minus infinity. */
+static int parse_time(const char *s, long n, long *sec, long *ns) {
+    long i = 0, b;
+    int neg = 0;
+    int64_t whole;
+    long frac = 0, scale = 100000000;
+    if (i < n && s[i] == '-') { neg = 1; i++; }
+    b = i;
+    while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    if (parse_dec(s + b, i - b, &whole) != 0) return -1;
+    if (i < n) {
+        if (s[i] != '.') return -1;
+        for (i++; i < n; i++) {
+            if (s[i] < '0' || s[i] > '9') return -1;
+            if (scale > 0) { frac += (s[i] - '0') * scale; scale /= 10; }
+        }
+    }
+    if (!neg) { *sec = (long)whole; *ns = frac; }
+    else if (frac == 0) { *sec = -(long)whole; *ns = 0; }
+    else { *sec = -(long)whole - 1; *ns = 1000000000L - frac; }
+    return 0;
+}
+
+/* A ustar numeric field: octal (leading blanks, ended by NUL or space) or base-256 (GNU). */
+static int num_field(const unsigned char *f, long n, int64_t *out) {
+    int64_t v = 0;
+    long i = 0;
+    if (f[0] & 0x80) {
+        int neg = f[0] == 0xff;
+        v = neg ? -1 : (f[0] & 0x3f);
+        for (i = 1; i < n; i++) {
+            if (!neg && v > (int64_t)0x7fffffffffffffLL) return -1;
+            v = (int64_t)((uint64_t)v << 8) | f[i];
+        }
+        *out = v;
+        return 0;
+    }
+    while (i < n && f[i] == ' ') i++;
+    for (; i < n && f[i] >= '0' && f[i] <= '7'; i++) {
+        if (v > ((int64_t)1 << 59)) return -1;
+        v = v * 8 + (f[i] - '0');
+    }
+    if (i < n && f[i] != ' ' && f[i] != 0) return -1;
+    *out = v;
+    return 0;
+}
+
+static void put_octal(unsigned char *f, long n, int64_t v) {
+    long i;
+    /* n-1 digits and a NUL */
+    f[n - 1] = 0;
+    for (i = n - 2; i >= 0; i--) { f[i] = (unsigned char)('0' + (v & 7)); v >>= 3; }
+}
+
+static void put_str(unsigned char *f, long n, const char *s, long sn) {
+    if (sn > n) sn = n;
+    if (sn > 0) mm_copy(f, n, s, sn);
+}
+
+static long hdr_sum(const unsigned char *h, int sgn) {
+    long s = 0, i;
+    for (i = 0; i < BLK; i++) {
+        int c = (i >= 148 && i < 156) ? ' ' : h[i];
+        s += sgn ? (long)(signed char)c : (long)c;
+    }
+    return s;
+}
+
+/* ---------------------------------------------------------------- archive input */
+
+typedef struct {
+    int fd;
+    int gz;
+    zl_state *zs;
+    unsigned char *in;           /* compressed input */
+    long inlen, inpos;
+    unsigned char *buf;          /* bytes for the reader */
+    long len, pos;
+    int eof;
+    int seekable;
+    int64_t off;                 /* archive bytes consumed */
+    int64_t left;                /* data bytes left in the current member */
+    long pad;                    /* padding after them */
+    const char *name;
+} ain;
+
+static long raw_read(ain *a, unsigned char *p, long n) {
+    long r = sy_read(a->fd, p, n);
+    if (r < 0) die("cannot read the archive", a->name);
+    return r;
+}
+
+static void ain_open(ain *a, int fd, const char *name) {
+    sy_stat_t st;
+    mm_fill(a, sizeof *a, 0, sizeof *a);
+    a->fd = fd;
+    a->name = name;
+    a->buf = (unsigned char *)xalloc(IOBUF);
+    a->in = (unsigned char *)xalloc(IOBUF);
+    /* gzip is recognized by its first two bytes */
+    while (a->inlen < 2) {
+        long r = raw_read(a, a->in + a->inlen, IOBUF - a->inlen);
+        if (r == 0) break;
+        a->inlen += r;
+    }
+    a->gz = a->inlen >= 2 && a->in[0] == 0x1f && a->in[1] == 0x8b;
+    if (g_opt_z && !a->gz && a->inlen > 0) die("the archive is not gzip-compressed", name);
+    if (a->gz) {
+        a->zs = (zl_state *)xalloc(sizeof(zl_state));
+        zl_init(a->zs, ZL_GZIP);
+    } else {
+        a->seekable = sy_fstat(fd, &st) == 0 && st.kind == 'f';
+        if (a->inlen > 0) mm_copy(a->buf, IOBUF, a->in, a->inlen);
+        a->len = a->inlen;
+        a->inlen = 0;
+    }
+}
+
+/* Refill a->buf (empty) with up to IOBUF bytes; 0 at the end. */
+static long ain_fill(ain *a) {
+    a->pos = a->len = 0;
+    if (a->eof) return 0;
+    if (!a->gz) {
+        long r = raw_read(a, a->buf, IOBUF);
+        if (r == 0) a->eof = 1;
+        a->len = r;
+        return r;
+    }
+    while (a->len == 0) {
+        long used = 0, got = 0, rc;
+        if (a->inpos == a->inlen) {
+            a->inpos = 0;
+            a->inlen = raw_read(a, a->in, IOBUF);
+            if (a->inlen == 0) {
+                if (zl_end(a->zs) != 0) die("the gzip data is truncated", a->name);
+                a->eof = 1;
+                return 0;
+            }
+        }
+        if (zl_done(a->zs)) {
+            /* another gzip member, or zero padding after the last one */
+            long k;
+            for (k = a->inpos; k < a->inlen && a->in[k] == 0; k++) {}
+            if (k == a->inlen) { a->inpos = a->inlen; continue; }
+            if (k != a->inpos) die("garbage after the gzip data", a->name);
+            zl_init(a->zs, ZL_GZIP);
+        }
+        rc = zl_feed(a->zs, a->in + a->inpos, a->inlen - a->inpos, &used, a->buf, IOBUF, &got);
+        if (rc < 0) die("invalid gzip data", a->name);
+        a->inpos += used;
+        a->len = got;
+    }
+    return a->len;
+}
+
+/* Exactly N bytes into P (or fewer at the end); the count. */
+static long ain_read(ain *a, unsigned char *p, long n) {
+    long got = 0;
+    while (got < n) {
+        long k;
+        if (a->pos == a->len && ain_fill(a) == 0) break;
+        k = a->len - a->pos < n - got ? a->len - a->pos : n - got;
+        mm_copy(p + got, n - got, a->buf + a->pos, k);
+        a->pos += k;
+        got += k;
+    }
+    a->off += got;
+    return got;
+}
+
+static void ain_skip(ain *a, int64_t n) {
+    unsigned char tmp[BLK];
+    long k = a->len - a->pos < n ? a->len - a->pos : (long)n;
+    a->pos += k;
+    a->off += k;
+    n -= k;
+    if (n <= 0) return;
+    if (a->seekable && !a->eof) {
+        sy_stat_t st;
+        if (sy_fstat(a->fd, &st) == 0) {
+            long here = sy_lseek(a->fd, 0, SEEK_CUR);
+            if (here >= 0 && here + n <= st.size && sy_lseek(a->fd, (long)n, SEEK_CUR) >= 0) {
+                a->off += n;
+                return;
+            }
+        }
+    }
+    while (n > 0) {
+        long r = ain_read(a, tmp, n < BLK ? (long)n : BLK);
+        if (r == 0) die("unexpected end of the archive", a->name);
+        n -= r;
+    }
+}
+
+/* Data of the current member. */
+static long data_read(ain *a, unsigned char *p, long n) {
+    long r;
+    if (n > a->left) n = (long)a->left;
+    if (n <= 0) return 0;
+    r = ain_read(a, p, n);
+    if (r < n) die("unexpected end of the archive", a->name);
+    a->left -= r;
+    return r;
+}
+
+static void data_finish(ain *a) {
+    ain_skip(a, a->left + a->pad);
+    a->left = 0;
+    a->pad = 0;
+}
+
+/* ---------------------------------------------------------------- header reading */
+
+static kvlist g_global;          /* typeflag g records so far */
+
+/* Parse extended header records into L.  0, or -1 when malformed. */
+static int parse_records(const unsigned char *p, long n, kvlist *l) {
+    long i = 0;
+    while (i < n) {
+        long len = 0, k = i, eqp, vs;
+        while (k < n && p[k] >= '0' && p[k] <= '9') {
+            if (len > XHDR_MAX) return -1;
+            len = len * 10 + (p[k] - '0');
+            k++;
+        }
+        if (k == i || k >= n || p[k] != ' ' || len <= k - i + 1 || i + len > n || p[i + len - 1] != '\n') return -1;
+        k++;
+        eqp = k;
+        while (eqp < i + len - 1 && p[eqp] != '=') eqp++;
+        if (eqp >= i + len - 1 || eqp == k) return -1;
+        vs = eqp + 1;
+        kv_add(l, (const char *)p + k, eqp - k, (const char *)p + vs, i + len - 1 - vs);
+        i += len;
+    }
+    return 0;
+}
+
+/* Apply one record (VAL of VLEN bytes) to M; returns -1 for a bad value. */
+static int apply_record(member *m, const char *key, const char *val, long vlen) {
+    int64_t v;
+    if (eq(key, "path")) { sb_set(&m->path, val, vlen); return 0; }
+    if (eq(key, "linkpath")) { sb_set(&m->link, val, vlen); return 0; }
+    if (eq(key, "uname")) { sb_set(&m->uname, val, vlen); return 0; }
+    if (eq(key, "gname")) { sb_set(&m->gname, val, vlen); return 0; }
+    if (eq(key, "size")) { if (parse_dec(val, vlen, &v) != 0) return -1; m->size = v; return 0; }
+    if (eq(key, "uid")) { if (parse_dec(val, vlen, &v) != 0) return -1; m->uid = (long)v; return 0; }
+    if (eq(key, "gid")) { if (parse_dec(val, vlen, &v) != 0) return -1; m->gid = (long)v; return 0; }
+    if (eq(key, "mtime")) return parse_time(val, vlen, &m->mtime, &m->mtime_ns);
+    if (eq(key, "atime")) { m->has_atime = 1; return parse_time(val, vlen, &m->atime, &m->atime_ns); }
+    return 0;    /* comment, charset, hdrcharset, ctime and extensions: nothing to do */
+}
+
+/* The value for KEY by the standard's precedence: -o key:=value, typeflag x, -o key=value, typeflag g.
+ * 0: no value (the ustar field stands); a zero-length value also means the ustar field. */
+static kvrec *pick(kvlist *x, const char *key) {
+    kvrec *r;
+    if (deleted_key(key)) return 0;
+    if ((r = kv_last(&g_o_file, key))) return r;
+    if ((r = kv_last(x, key))) return r;
+    if ((r = kv_last(&g_o_global, key))) return r;
+    return kv_last(&g_global, key);
+}
+
+static const char *const g_keys[] = {"path", "linkpath", "uname", "gname", "size", "uid", "gid", "mtime", "atime", 0};
+
+/* The next member's header into M, with a->left/a->pad set for its data.
+ * 1, 0 at the end of the archive, -1 on a fatal format error. */
+static int next_member(ain *a, member *m, int *format_pax) {
+    unsigned char h[BLK];
+    kvlist x;
+    mg_buf longname, longlink;
+    int have_ln = 0, have_ll = 0, zeros = 0, i;
+    mm_fill(&x, sizeof x, 0, sizeof x);
+    mg_init(&longname);
+    mg_init(&longlink);
+    for (;;) {
+        long r = ain_read(a, h, BLK), k;
+        int64_t size, v;
+        int t, ustar, gnu;
+        if (r == 0) {
+            if (!zeros) warn("the archive has no end-of-archive blocks", a->name, 0);
+            kv_clear(&x);
+            return 0;
+        }
+        if (r < BLK) { warn("unexpected end of the archive", a->name, 0); kv_clear(&x); return -1; }
+        for (k = 0; k < BLK && h[k] == 0; k++) {}
+        if (k == BLK) {
+            if (zeros) { kv_clear(&x); return 0; }
+            zeros = 1;
+            continue;
+        }
+        if (zeros) { warn("a header follows a single zero block", a->name, 0); }
+        zeros = 0;
+        if (num_field(h + 148, 8, &v) != 0 || (v != hdr_sum(h, 0) && v != hdr_sum(h, 1))) {
+            warn("header checksum mismatch (not an archive, or damaged)", a->name, 0);
+            kv_clear(&x);
+            return -1;
+        }
+        ustar = tx_same((const char *)h + 257, 6, "ustar", 6) && h[263] == '0' && h[264] == '0';
+        gnu = tx_same((const char *)h + 257, 8, "ustar  ", 8);
+        t = h[156];
+        if (num_field(h + 124, 12, &size) != 0 || size < 0) { warn("bad size field", a->name, 0); kv_clear(&x); return -1; }
+        if (t == 'x' || t == 'g' || t == 'L' || t == 'K') {
+            unsigned char *d;
+            if (size > XHDR_MAX) { warn("extended header too large", a->name, 0); kv_clear(&x); return -1; }
+            d = (unsigned char *)xalloc((long)size + 1);
+            if (ain_read(a, d, (long)size) != size) { mm_free(d); warn("unexpected end of the archive", a->name, 0); kv_clear(&x); return -1; }
+            ain_skip(a, (BLK - size % BLK) % BLK);
+            if (t == 'x' || t == 'g') {
+                kvlist *l = &x, tmp;
+                if (format_pax) *format_pax = 1;
+                mm_fill(&tmp, sizeof tmp, 0, sizeof tmp);
+                if (t == 'g') l = &tmp;
+                if (parse_records(d, (long)size, l) != 0) warn("malformed extended header records ignored", a->name, 0);
+                if (t == 'g') {
+                    /* a global record replaces an earlier one with the same keyword; empty deletes */
+                    int j, q;
+                    for (j = 0; j < tmp.n; j++) {
+                        for (q = 0; q < g_global.n; q++) {
+                            if (!eq(g_global.v[q].key, tmp.v[j].key)) continue;
+                            mm_free(g_global.v[q].key); mm_free(g_global.v[q].val);
+                            g_global.v[q] = g_global.v[--g_global.n];
+                            q--;
+                        }
+                        if (tmp.v[j].vlen > 0) kv_add(&g_global, tmp.v[j].key, zlen(tmp.v[j].key), tmp.v[j].val, tmp.v[j].vlen);
+                    }
+                    kv_clear(&tmp);
+                    mm_free(tmp.v);
+                }
+            } else {
+                long n = (long)size;
+                while (n > 0 && d[n - 1] == 0) n--;
+                if (t == 'L') { sb_set(&longname, d, n); have_ln = 1; }
+                else { sb_set(&longlink, d, n); have_ll = 1; }
+            }
+            mm_free(d);
+            continue;
+        }
+        /* the file's own header */
+        m_reset(m);
+        {
+            long nl = 0, pl = 0;
+            while (nl < 100 && h[nl]) nl++;
+            if (ustar) while (pl < 155 && h[345 + pl]) pl++;
+            if (pl > 0) { sb_add(&m->path, h + 345, pl); sb_addc(&m->path, '/'); }
+            sb_add(&m->path, h, nl);
+            nl = 0;
+            while (nl < 100 && h[157 + nl]) nl++;
+            sb_add(&m->link, h + 157, nl);
+            if (ustar || gnu) {
+                nl = 0; while (nl < 32 && h[265 + nl]) nl++;
+                sb_add(&m->uname, h + 265, nl);
+                nl = 0; while (nl < 32 && h[297 + nl]) nl++;
+                sb_add(&m->gname, h + 297, nl);
+            }
+        }
+        if (have_ln) sb_set(&m->path, longname.data, longname.len);
+        if (have_ll) sb_set(&m->link, longlink.data, longlink.len);
+        m->rawtype = t;
+        if (num_field(h + 100, 8, &v) != 0) v = 0;
+        m->mode = (long)(v & 07777);
+        if (num_field(h + 108, 8, &v) != 0) v = 0;
+        m->uid = (long)v;
+        if (num_field(h + 116, 8, &v) != 0) v = 0;
+        m->gid = (long)v;
+        if (num_field(h + 136, 12, &v) != 0) v = 0;
+        m->mtime = (long)v;
+        if ((ustar || gnu) && (t == '3' || t == '4')) {
+            if (num_field(h + 329, 8, &v) == 0) m->devmajor = (long)v;
+            if (num_field(h + 337, 8, &v) == 0) m->devminor = (long)v;
+        }
+        m->size = size;
+        for (i = 0; g_keys[i]; i++) {
+            kvrec *rec = pick(&x, g_keys[i]);
+            if (!rec || rec->vlen == 0) continue;
+            if (apply_record(m, g_keys[i], rec->val, rec->vlen) != 0) warn("bad extended header value ignored", g_keys[i], 0);
+        }
+        kv_clear(&x);
+        mm_free(x.v);
+        mg_free(&longname);
+        mg_free(&longlink);
+        /* the type, and which data blocks follow */
+        if (t == 0 || t == '0' || t == '7') m->type = '0';
+        else if (t >= '1' && t <= '6') m->type = t;
+        else {
+            m->type = '0';
+            warn("unknown file type, extracted as a regular file", sb_z(&m->path), 0);
+        }
+        if (m->type == '0' && !ustar && !gnu && m->path.len > 0 && m->path.data[m->path.len - 1] == '/') m->type = '5';
+        a->left = (m->type == '0' || m->type == '1') ? m->size : 0;
+        a->pad = (long)((BLK - a->left % BLK) % BLK);
+        if (m->type == '1' && m->size == 0) a->left = 0;
+        return 1;
+    }
+}
+
+/* ---------------------------------------------------------------- selection */
+
+typedef struct { char *pat; int hits; } patrec;
+static patrec *g_pats;
+static int g_npats;
+static mg_buf g_seldirs;         /* selected directories, each NUL-terminated */
+
+static void strip_slashes(mg_buf *b) {
+    while (b->len > 1 && b->data[b->len - 1] == '/') b->len--;
+}
+
+static int under_selected_dir(const char *p) {
+    long i = 0;
+    while (i < g_seldirs.len) {
+        const char *d = (const char *)g_seldirs.data + i;
+        long dn = zlen(d);
+        if (tx_same(p, dn, d, dn) && p[dn] == '/') return 1;
+        i += dn + 1;
+    }
+    return 0;
+}
+
+/* Is member path P (trailing slashes removed) selected by the patterns? */
+static int selected(const char *p, int is_dir) {
+    int i, hit = 0;
+    if (g_npats == 0) return !g_opt_c;
+    if (!g_opt_d && under_selected_dir(p)) hit = 1;
+    for (i = 0; i < g_npats && !hit; i++) {
+        if (g_opt_n && g_pats[i].hits) continue;
+        if (fnmatch_z(g_pats[i].pat, p)) {
+            g_pats[i].hits++;
+            hit = 1;
+            if (is_dir && !g_opt_d) { sb_addz(&g_seldirs, p); sb_addc(&g_seldirs, 0); }
+        }
+    }
+    return g_opt_c ? !hit : hit;
+}
+
+static void report_unmatched(void) {
+    int i;
+    if (g_opt_c) return;
+    for (i = 0; i < g_npats; i++) if (!g_pats[i].hits) warn("pattern not matched", g_pats[i].pat, 0);
+}
+
+/* ---------------------------------------------------------------- listing */
+
+static void mode_string(const member *m, char *s) {
+    static const char kinds[] = "-hlcbdp";
+    long md = m->mode;
+    int t = m->type >= '0' && m->type <= '6' ? kinds[m->type - '0'] : '-';
+    s[0] = (char)(t == 'h' ? '-' : t);
+    s[1] = md & 0400 ? 'r' : '-';
+    s[2] = md & 0200 ? 'w' : '-';
+    s[3] = md & 04000 ? (md & 0100 ? 's' : 'S') : (md & 0100 ? 'x' : '-');
+    s[4] = md & 040 ? 'r' : '-';
+    s[5] = md & 020 ? 'w' : '-';
+    s[6] = md & 02000 ? (md & 010 ? 's' : 'S') : (md & 010 ? 'x' : '-');
+    s[7] = md & 04 ? 'r' : '-';
+    s[8] = md & 02 ? 'w' : '-';
+    s[9] = md & 01000 ? (md & 01 ? 't' : 'T') : (md & 01 ? 'x' : '-');
+    s[10] = 0;
+}
+
+static void list_member(member *m) {
+    mg_buf o;
+    mg_init(&o);
+    if (!g_opt_v) {
+        sb_add(&o, m->path.data, m->path.len);
+    } else {
+        char ms[12], when[64], own[40], grp[40], size[48], line[256];
+        mode_string(m, ms);
+        if (m->uname.len) cx_fmt(own, sizeof own, "%.*s", (int)(m->uname.len > 32 ? 32 : m->uname.len), (const char *)m->uname.data);
+        else cx_fmt(own, sizeof own, "%ld", m->uid);
+        if (m->gname.len) cx_fmt(grp, sizeof grp, "%.*s", (int)(m->gname.len > 32 ? 32 : m->gname.len), (const char *)m->gname.data);
+        else cx_fmt(grp, sizeof grp, "%ld", m->gid);
+        if (m->type == '3' || m->type == '4') cx_fmt(size, sizeof size, "%ld, %ld", m->devmajor, m->devminor);
+        else cx_fmt(size, sizeof size, "%lld", (long long)(m->type == '1' || m->type == '2' || m->type == '5' ? 0 : m->size));
+        {
+            static const char *const mon[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            char rest[48], mm[8];
+            int mo;
+            if (sy_local_fmt(mm, sizeof mm, "%m", m->mtime) < 0 || sy_local_fmt(rest, sizeof rest, "%e %H:%M %Y", m->mtime) < 0 ||
+                (mo = (mm[0] - '0') * 10 + (mm[1] - '0')) < 1 || mo > 12)
+                cx_fmt(when, sizeof when, "%ld", m->mtime);
+            else
+                cx_fmt(when, sizeof when, "%s %s", mon[mo - 1], rest);
+        }
+        cx_fmt(line, sizeof line, "%s %3d %-8s %-8s %8s %s ", ms, 1, own, grp, size, when);
+        sb_addz(&o, line);
+        sb_add(&o, m->path.data, m->path.len);
+        if (m->type == '1') { sb_addz(&o, " == "); sb_add(&o, m->link.data, m->link.len); }
+        if (m->type == '2') { sb_addz(&o, " -> "); sb_add(&o, m->link.data, m->link.len); }
+    }
+    sb_addc(&o, '\n');
+    if (write_all(1, o.data, o.len) < 0) die("cannot write the listing", 0);
+    mg_free(&o);
+}
+
+/* ---------------------------------------------------------------- safe extraction */
+
+static int g_rootfd = -1;        /* destination root (read: ".", copy: the directory) */
+static const char *g_rootpath;   /* its path for path-based calls */
+static int g_umask;
+static long g_now;
+
+/* Regular files extracted in this run (normalized paths), for hard links. */
+static mg_buf g_extracted;
+
+static void mark_extracted(const char *rel) { sb_addz(&g_extracted, rel); sb_addc(&g_extracted, 0); }
+
+static int was_extracted(const char *rel) {
+    long i = 0;
+    while (i < g_extracted.len) {
+        const char *s = (const char *)g_extracted.data + i;
+        long n = zlen(s);
+        if (eq(s, rel)) return 1;
+        i += n + 1;
+    }
+    return 0;
+}
+
+/* Directories whose mode and times are set at the end (they may be needed writable until then). */
+typedef struct { char *rel; long mode; long mtime, mtime_ns, atime, atime_ns; int has_atime; long uid, gid; int own; } dirfix;
+static dirfix *g_dirs;
+static int g_ndirs;
+
+/* NAME normalized into OUT ("a/./b//c" -> "a/b/c"); refused (with a message) when absolute or with
+ * "..", unless allowed.  0, or -1.  *ABS is set for an allowed absolute name. */
+static int normalize(const char *name, mg_buf *out, int *abs, const char *what) {
+    long i = 0, n = zlen(name);
+    out->len = 0;
+    *abs = 0;
+    if (n > 0 && name[0] == '/') {
+        if (!g_allow_abs) { warn("absolute name refused (use --allow-absolute)", name, 0); return -1; }
+        *abs = 1;
+    }
+    while (i < n) {
+        long b;
+        while (i < n && name[i] == '/') i++;
+        b = i;
+        while (i < n && name[i] != '/') i++;
+        if (i == b || (i - b == 1 && name[b] == '.')) continue;
+        if (i - b == 2 && name[b] == '.' && name[b + 1] == '.' && !g_allow_dotdot) {
+            warn(what, name, 0);
+            return -1;
+        }
+        if (out->len) sb_addc(out, '/');
+        sb_add(out, name + b, i - b);
+    }
+    sb_z(out);
+    return 0;
+}
+
+/* The path of REL for path-based calls. */
+static void full_path(const char *rel, int abs, mg_buf *out) {
+    out->len = 0;
+    if (abs) sb_addc(out, '/');
+    else { sb_addz(out, g_rootpath); if (rel[0]) sb_addc(out, '/'); }
+    sb_addz(out, rel);
+    sb_z(out);
+}
+
+/* Open the directory that holds the last component of REL, never following a symbolic link,
+ * making missing directories (mode 0777 less the umask).  The fd (to close), with *LEAF the last
+ * component; -1 with a message. */
+static int walk_parent(const char *rel, int abs, int create, const char **leaf) {
+    int fd = abs ? sy_open_dir_nofollow("/") : sy_openat(g_rootfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    const char *p = rel;
+    char comp[4096];
+    if (fd < 0) { warn("cannot open the destination directory", abs ? "/" : g_rootpath, fd); return -1; }
+    for (;;) {
+        const char *slash = p;
+        long n;
+        int nfd;
+        while (*slash && *slash != '/') slash++;
+        if (!*slash) { *leaf = p; return fd; }
+        n = slash - p;
+        if (n >= (long)sizeof comp) { sy_close(fd); warn("name component too long", rel, 0); return -1; }
+        mm_copy(comp, sizeof comp, p, n);
+        comp[n] = 0;
+        if (n == 2 && comp[0] == '.' && comp[1] == '.') nfd = sy_openat(fd, "..", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        else {
+            nfd = sy_openat_dir_nofollow(fd, comp);
+            if (nfd == -ENOENT && create) {
+                int rc = sy_mkdirat(fd, comp, 0777);
+                if (rc != 0 && rc != -EEXIST) { sy_close(fd); warn("cannot make directory for", rel, rc); return -1; }
+                nfd = sy_openat_dir_nofollow(fd, comp);
+            }
+        }
+        sy_close(fd);
+        if (nfd < 0) {
+            if (nfd == -ELOOP || nfd == -ENOTDIR) warn("refused: a directory on the way is a symbolic link or not a directory", rel, 0);
+            else warn("cannot open directory for", rel, nfd);
+            return -1;
+        }
+        fd = nfd;
+        p = slash + 1;
+    }
+}
+
+/* What is at LEAF in DFD: 0 nothing, else the kind letter of sy_stat_t; ST filled. */
+static int leaf_kind(int dfd, const char *leaf, sy_stat_t *st) {
+    if (sy_lstatat(dfd, leaf, st) != 0) return 0;
+    return st->kind ? st->kind : '?';
+}
+
+/* Make room for a new entry LEAF: refuse with -k, keep with -u when not older, remove a
+ * non-directory.  1 go on, 0 skip quietly, -1 error. */
+static int make_room(int dfd, const char *leaf, const member *m, const char *rel, int want_dir) {
+    sy_stat_t st;
+    int k = leaf_kind(dfd, leaf, &st), rc;
+    if (!k) return 1;
+    if (want_dir && k == 'd') return 1;
+    if (g_opt_k) return 0;
+    if (g_opt_u && st.mtime >= m->mtime) return 0;
+    if (m->type == '6' && k == 'p') return 1;
+    if (k == 'd') {
+        rc = sy_unlinkat(dfd, leaf, 1);
+        if (rc != 0) { warn("cannot replace a non-empty directory", rel, rc); return -1; }
+        return 1;
+    }
+    rc = sy_unlinkat(dfd, leaf, 0);
+    if (rc != 0) { warn("cannot remove the existing file", rel, rc); return -1; }
+    return 1;
+}
+
+/* Data source for a member: the archive or a file. */
+typedef struct { ain *a; int fd; int64_t left; const char *name; } dsrc;
+
+static long src_read(dsrc *s, unsigned char *p, long n) {
+    if (s->a) return data_read(s->a, p, n);
+    if (n > s->left) n = (long)s->left;
+    if (n <= 0) return 0;
+    {
+        long r = sy_read(s->fd, p, n);
+        if (r <= 0) {
+            /* the file shrank: the rest is zeros, and that is an error */
+            warn("file changed while being copied", s->name, r < 0 ? (int)r : 0);
+            mm_fill(p, n, 0, n);
+            r = n;
+        }
+        s->left -= r;
+        return r;
+    }
+}
+
+/* Owner to restore: names from the databases first, then the numbers. */
+static void owner_of(const member *m, long *uid, long *gid) {
+    long u, g;
+    char nb[300];
+    db_init();
+    cx_fmt(nb, sizeof nb, "%.*s", (int)(m->uname.len > 256 ? 256 : m->uname.len), m->uname.len ? (const char *)m->uname.data : "");
+    u = name_id(g_users, g_nusers, nb);
+    cx_fmt(nb, sizeof nb, "%.*s", (int)(m->gname.len > 256 ? 256 : m->gname.len), m->gname.len ? (const char *)m->gname.data : "");
+    g = name_id(g_groups, g_ngroups, nb);
+    *uid = u >= 0 ? u : m->uid;
+    *gid = g >= 0 ? g : m->gid;
+}
+
+static long final_mode(long mode, int owned) {
+    if (!g_p_mode) return mode & 0777 & ~(long)g_umask;
+    if (!owned) mode &= ~06000L;
+    return mode & 07777;
+}
+
+static void set_times(const char *path, const member *m) {
+    long as, ans, ms, mns;
+    int rc;
+    if (!g_p_mtime && !g_p_atime) return;
+    ms = g_p_mtime ? m->mtime : g_now;
+    mns = g_p_mtime ? m->mtime_ns : 0;
+    if (g_p_atime && m->has_atime) { as = m->atime; ans = m->atime_ns; }
+    else if (g_p_atime) { as = ms; ans = mns; }
+    else { as = g_now; ans = 0; }
+    rc = sy_utimes(path, as, ans, ms, mns);
+    if (rc != 0 && rc != -ENOSYS) warn("cannot set the times of", path, rc);
+}
+
+static int restore_owner(const char *path, const member *m) {
+    long uid, gid;
+    int rc;
+    if (!g_p_owner) return 0;
+    owner_of(m, &uid, &gid);
+    rc = sy_chown(path, (int)uid, (int)gid);
+    if (rc != 0) { warn("cannot restore the owner of", path, rc); return 0; }
+    return 1;
+}
+
+/* Write the member's data into the new file FD; all-zero blocks become holes. */
+static int copy_data(dsrc *s, int fd, int64_t size, const char *rel) {
+    unsigned char *b = (unsigned char *)xalloc(IOBUF);
+    int64_t done = 0;
+    int hole = 0, ok = 1;
+    while (done < size) {
+        long want = size - done < IOBUF ? (long)(size - done) : IOBUF, got = src_read(s, b, want), k, z;
+        if (got <= 0) break;
+        for (k = 0; k < got; k += BLK) {
+            long n = got - k < BLK ? got - k : BLK;
+            for (z = 0; z < n && b[k + z] == 0; z++) {}
+            if (z == n) {
+                if (sy_lseek(fd, n, SEEK_CUR) < 0) ok = 0;
+                hole = 1;
+            } else {
+                if (sy_write_all(fd, b + k, n) < 0) ok = 0;
+                hole = 0;
+            }
+        }
+        done += got;
+    }
+    if (ok && hole && sy_truncate(fd, (long)size) != 0) ok = 0;
+    mm_free(b);
+    if (!ok) warn("cannot write", rel, 0);
+    return ok;
+}
+
+/* Extract or copy member M (path already renamed); data from S.  The data is consumed in every case. */
+static void extract(member *m, dsrc *s) {
+    mg_buf rel, fp, trel;
+    const char *leaf;
+    int abs = 0, dfd, rc, room, owned;
+    mg_init(&rel);
+    mg_init(&fp);
+    mg_init(&trel);
+    if (zlen(sb_z(&m->path)) != m->path.len) {
+        warn("name contains a NUL byte; skipped", 0, 0);
+        goto done;
+    }
+    if (normalize(sb_z(&m->path), &rel, &abs, "name with \"..\" refused (use --allow-dotdot)") != 0) goto done;
+    if (!rel.len) {
+        if (m->type != '5') warn("empty name refused", sb_z(&m->path), 0);
+        goto done;
+    }
+    full_path((const char *)rel.data, abs, &fp);
+    if (g_opt_v) sy_eprintf("%s\n", (const char *)fp.data);
+    dfd = walk_parent((const char *)rel.data, abs, 1, &leaf);
+    if (dfd < 0) goto done;
+    switch (m->type) {
+    case '5': {
+        room = make_room(dfd, leaf, m, (const char *)rel.data, 1);
+        if (room == 1) {
+            sy_stat_t st;
+            if (!leaf_kind(dfd, leaf, &st)) {
+                rc = sy_mkdirat(dfd, leaf, 0700);
+                if (rc != 0) { warn("cannot make directory", (const char *)fp.data, rc); break; }
+            }
+            g_dirs = (dirfix *)mm_grow(g_dirs, (g_ndirs + 1) * (long)sizeof(dirfix));
+            if (!g_dirs) die("out of memory", 0);
+            g_dirs[g_ndirs].rel = xstrndup((const char *)rel.data, rel.len);
+            g_dirs[g_ndirs].mode = m->mode;
+            g_dirs[g_ndirs].mtime = m->mtime;
+            g_dirs[g_ndirs].mtime_ns = m->mtime_ns;
+            g_dirs[g_ndirs].has_atime = m->has_atime;
+            g_dirs[g_ndirs].atime = m->atime;
+            g_dirs[g_ndirs].atime_ns = m->atime_ns;
+            owner_of(m, &g_dirs[g_ndirs].uid, &g_dirs[g_ndirs].gid);
+            g_dirs[g_ndirs].own = abs;
+            g_ndirs++;
+        }
+        break;
+    }
+    case '1': {
+        const char *tleaf;
+        int tabs, tfd;
+        if (normalize(sb_z(&m->link), &trel, &tabs, "hard link target with \"..\" refused") != 0) break;
+        if (tabs != abs || !was_extracted((const char *)trel.data)) {
+            warn("hard link refused: the target was not extracted from this archive", (const char *)fp.data, 0);
+            break;
+        }
+        room = make_room(dfd, leaf, m, (const char *)rel.data, 0);
+        if (room != 1) break;
+        tfd = walk_parent((const char *)trel.data, tabs, 0, &tleaf);
+        if (tfd < 0) break;
+        rc = sy_linkat(tfd, tleaf, dfd, leaf, 0);
+        sy_close(tfd);
+        if (rc != 0) { warn("cannot make the hard link", (const char *)fp.data, rc); break; }
+        mark_extracted((const char *)rel.data);
+        break;
+    }
+    case '2': {
+        room = make_room(dfd, leaf, m, (const char *)rel.data, 0);
+        if (room != 1) break;
+        rc = sy_symlink(sb_z(&m->link), (const char *)fp.data);
+        if (rc != 0) warn("cannot make the symbolic link", (const char *)fp.data, rc);
+        break;
+    }
+    case '3':
+    case '4':
+        warn("device files are not restored", (const char *)fp.data, 0);
+        break;
+    case '6': {
+        room = make_room(dfd, leaf, m, (const char *)rel.data, 0);
+        if (room != 1) break;
+        {
+            sy_stat_t st;
+            if (leaf_kind(dfd, leaf, &st) != 'p') {
+                rc = sy_mkfifo((const char *)fp.data, 0600);
+                if (rc != 0) { warn("cannot make the FIFO", (const char *)fp.data, rc); break; }
+            }
+        }
+        owned = restore_owner((const char *)fp.data, m);
+        rc = sy_chmod((const char *)fp.data, (int)final_mode(m->mode, owned));
+        if (rc != 0) warn("cannot set the mode of", (const char *)fp.data, rc);
+        set_times((const char *)fp.data, m);
+        break;
+    }
+    default: {
+        int fd;
+        room = make_room(dfd, leaf, m, (const char *)rel.data, 0);
+        if (room != 1) break;
+        fd = sy_openat(dfd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) { warn("cannot create", (const char *)fp.data, fd); break; }
+        copy_data(s, fd, m->size, (const char *)fp.data);
+        owned = restore_owner((const char *)fp.data, m);
+        rc = sy_fchmod(fd, (int)final_mode(m->mode, owned));
+        if (rc != 0 && rc != -ENOSYS) warn("cannot set the mode of", (const char *)fp.data, rc);
+        sy_close(fd);
+        set_times((const char *)fp.data, m);
+        mark_extracted((const char *)rel.data);
+        break;
+    }
+    }
+    sy_close(dfd);
+done:
+    mg_free(&rel);
+    mg_free(&fp);
+    mg_free(&trel);
+}
+
+/* Directory modes, owners and times, deepest first; a directory replaced meanwhile is skipped. */
+static void fix_dirs(void) {
+    int i;
+    mg_buf fp;
+    mg_init(&fp);
+    for (i = g_ndirs - 1; i >= 0; i--) {
+        dirfix *d = &g_dirs[i];
+        const char *leaf;
+        int pfd = walk_parent(d->rel, d->own, 0, &leaf), fd, owned = 0, rc;
+        member m;
+        if (pfd < 0) continue;
+        fd = sy_openat_dir_nofollow(pfd, leaf);
+        sy_close(pfd);
+        if (fd < 0) continue;
+        full_path(d->rel, d->own, &fp);
+        if (g_p_owner) {
+            rc = sy_chown((const char *)fp.data, (int)d->uid, (int)d->gid);
+            if (rc != 0) warn("cannot restore the owner of", (const char *)fp.data, rc);
+            else owned = 1;
+        }
+        rc = sy_fchmod(fd, (int)final_mode(d->mode, owned));
+        if (rc != 0 && rc != -ENOSYS) warn("cannot set the mode of", (const char *)fp.data, rc);
+        sy_close(fd);
+        m_init(&m);
+        m.mtime = d->mtime;
+        m.mtime_ns = d->mtime_ns;
+        m.has_atime = d->has_atime;
+        m.atime = d->atime;
+        m.atime_ns = d->atime_ns;
+        set_times((const char *)fp.data, &m);
+    }
+    mg_free(&fp);
+}
+
+static void open_root(const char *dir) {
+    g_rootpath = dir;
+    g_rootfd = sy_open_dir_nofollow(dir);
+    if (g_rootfd < 0) die("cannot open the destination directory", dir);
+    g_umask = sy_umask(0);
+    if (g_umask < 0) g_umask = 022;
+    else sy_umask(g_umask);
+    g_now = sy_wall_s();
+}
+
+/* ---------------------------------------------------------------- list and read modes */
+
+static int open_archive_in(void) {
+    int fd;
+    if (!g_archive || eq(g_archive, "-")) return 0;
+    fd = sy_open(g_archive, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) die("cannot open the archive", g_archive);
+    return fd;
+}
+
+static void do_list_or_read(void) {
+    ain a;
+    member m;
+    int rc;
+    ain_open(&a, open_archive_in(), g_archive ? g_archive : "standard input");
+    m_init(&m);
+    if (g_mode == 'r') open_root(".");
+    while ((rc = next_member(&a, &m, 0)) == 1) {
+        mg_buf key;
+        int is_dir = m.type == '5';
+        mg_init(&key);
+        sb_set(&key, m.path.data, m.path.len);
+        strip_slashes(&key);
+        if (!selected(sb_z(&key), is_dir)) { mg_free(&key); data_finish(&a); continue; }
+        mg_free(&key);
+        if (g_nsubst) {
+            apply_subst(&m.path, 0);
+            if (m.type == '1') apply_subst(&m.link, 0);
+            if (m.type == '2') apply_subst(&m.link, 1);
+            if (m.path.len == 0) { data_finish(&a); continue; }
+        }
+        if (g_mode == 'l') list_member(&m);
+        else {
+            dsrc s;
+            s.a = &a; s.fd = -1; s.left = 0; s.name = 0;
+            extract(&m, &s);
+        }
+        data_finish(&a);
+    }
+    if (g_mode == 'r') fix_dirs();
+    report_unmatched();
+}
+
+/* ---------------------------------------------------------------- archive output */
+
+typedef struct {
+    int fd;
+    int gz;
+    unsigned char *buf;          /* uncompressed bytes waiting */
+    long n, cap;
+    unsigned char *zbuf;
+    long zcap;
+    int64_t total;               /* uncompressed bytes written */
+    const char *name;
+} aout;
+
+static void aout_flush(aout *o) {
+    if (o->n == 0) return;
+    if (o->gz) {
+        long k = dz_gzip(o->buf, o->n, o->zbuf, o->zcap);
+        if (k < 0) die("compression failed", 0);
+        if (sy_write_all(o->fd, o->zbuf, k) < 0) die("cannot write the archive", o->name);
+    } else if (sy_write_all(o->fd, o->buf, o->n) < 0) {
+        die("cannot write the archive", o->name);
+    }
+    o->n = 0;
+}
+
+static void aout_open(aout *o, int fd, const char *name, int gz) {
+    mm_fill(o, sizeof *o, 0, sizeof *o);
+    o->fd = fd;
+    o->name = name;
+    o->gz = gz;
+    o->cap = gz ? GZ_CHUNK : IOBUF;
+    o->buf = (unsigned char *)xalloc(o->cap);
+    if (gz) {
+        o->zcap = dz_gzip_bound(o->cap);
+        o->zbuf = (unsigned char *)xalloc(o->zcap);
+    }
+}
+
+static void aout_put(aout *o, const void *p, long n) {
+    const unsigned char *q = (const unsigned char *)p;
+    while (n > 0) {
+        long k = o->cap - o->n < n ? o->cap - o->n : n;
+        mm_copy(o->buf + o->n, o->cap - o->n, q, k);
+        o->n += k;
+        q += k;
+        n -= k;
+        o->total += k;
+        if (o->n == o->cap) aout_flush(o);
+    }
+}
+
+static void aout_zeros(aout *o, int64_t n) {
+    static unsigned char z[BLK];
+    while (n > 0) {
+        long k = n < BLK ? (long)n : BLK;
+        aout_put(o, z, k);
+        n -= k;
+    }
+}
+
+static long blocksize(void) {
+    if (g_blocksize) return g_blocksize;
+    return g_format == 'u' ? 10240 : 5120;
+}
+
+/* Two zero blocks, then zeros up to a multiple of the block size. */
+static void aout_finish(aout *o) {
+    long bs = blocksize();
+    aout_zeros(o, 2 * BLK);
+    if (o->total % bs) aout_zeros(o, bs - o->total % bs);
+    aout_flush(o);
+}
+
+/* ---------------------------------------------------------------- header writing */
+
+static int portable_bytes(const char *s, long n) {
+    long i;
+    for (i = 0; i < n; i++) {
+        int c = (unsigned char)s[i];
+        if (!((c >= 0x20 && c <= 0x7e) || (c >= 0x07 && c <= 0x0d))) return 0;
+    }
+    return 1;
+}
+
+static int alnum_only(const char *s, long n) {
+    long i;
+    for (i = 0; i < n; i++) {
+        int c = (unsigned char)s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return 0;
+    }
+    return 1;
+}
+
+static int valid_utf8(const char *s, long n) {
+    long i = 0;
+    while (i < n) {
+        int c = (unsigned char)s[i], k, need;
+        if (c < 0x80) { i++; continue; }
+        if (c >= 0xc2 && c <= 0xdf) need = 1;
+        else if (c >= 0xe0 && c <= 0xef) need = 2;
+        else if (c >= 0xf0 && c <= 0xf4) need = 3;
+        else return 0;
+        if (i + need > n - 1) return 0;
+        for (k = 1; k <= need; k++) if (((unsigned char)s[i + k] & 0xc0) != 0x80) return 0;
+        i += need + 1;
+    }
+    return 1;
+}
+
+/* Split PATH into ustar prefix and name: the name part length, or -1 when it cannot be split. */
+static long split_name(const char *p, long n) {
+    long i;
+    if (n <= 100) return 0;
+    for (i = 0; i < n; i++) {
+        if (p[i] != '/') continue;
+        if (i <= 155 && n - i - 1 <= 100 && n - i - 1 > 0) return i;
+    }
+    return -1;
+}
+
+static void add_rec(mg_buf *x, const char *key, const char *val, long vlen) {
+    long base, len, d;
+    char num[24];
+    if (deleted_key(key)) return;
+    base = 1 + zlen(key) + 1 + vlen + 1;
+    d = 1;
+    for (;;) {
+        long t = base + d, k = 0;
+        while (t > 0) { k++; t /= 10; }
+        if (k == d) break;
+        d = k;
+    }
+    len = base + d;
+    cx_fmt(num, sizeof num, "%ld ", len);
+    sb_addz(x, num);
+    sb_addz(x, key);
+    sb_addc(x, '=');
+    sb_add(x, val, vlen);
+    sb_addc(x, '\n');
+}
+
+static long g_seq_global;
+
+/* "%d", "%f", "%p", "%n", "%%" substitutions for extended header names. */
+static void hdr_name(const char *fmt, const char *path, long n, mg_buf *out) {
+    long i, slash = -1, k;
+    char num[32];
+    for (k = n - 1; k >= 0; k--) if (path[k] == '/') { slash = k; break; }
+    out->len = 0;
+    for (i = 0; fmt[i]; i++) {
+        if (fmt[i] != '%' || !fmt[i + 1]) { sb_addc(out, fmt[i]); continue; }
+        i++;
+        if (fmt[i] == 'd') { if (slash > 0) sb_add(out, path, slash); else sb_addc(out, slash == 0 ? '/' : '.'); }
+        else if (fmt[i] == 'f') sb_add(out, path + slash + 1, n - slash - 1);
+        else if (fmt[i] == 'p') { cx_fmt(num, sizeof num, "%ld", (long)sy_pid()); sb_addz(out, num); }
+        else if (fmt[i] == 'n') { cx_fmt(num, sizeof num, "%ld", g_seq_global); sb_addz(out, num); }
+        else if (fmt[i] == '%') sb_addc(out, '%');
+        else { sb_addc(out, '%'); sb_addc(out, fmt[i]); }
+    }
+}
+
+/* A ustar header block for M (path PATH, link LINK) into H; the numbers that do not fit are left
+ * for extended records (pax) or reported (ustar: -1). */
+static void fill_header(unsigned char *h, const char *path, long pn, const member *m, int type, int64_t size) {
+    long sp = split_name(path, pn), i;
+    mm_fill(h, BLK, 0, BLK);
+    if (sp < 0) put_str(h, 100, path + pn - (pn > 100 ? 100 : pn), pn > 100 ? 100 : pn);
+    else if (sp == 0) put_str(h, 100, path, pn);
+    else { put_str(h + 345, 155, path, sp); put_str(h, 100, path + sp + 1, pn - sp - 1); }
+    put_octal(h + 100, 8, m->mode & 07777);
+    put_octal(h + 108, 8, m->uid >= 0 && m->uid <= USTAR_ID_MAX ? m->uid : 0);
+    put_octal(h + 116, 8, m->gid >= 0 && m->gid <= USTAR_ID_MAX ? m->gid : 0);
+    put_octal(h + 124, 12, size >= 0 && size <= USTAR_SIZE_MAX ? size : 0);
+    put_octal(h + 136, 12, m->mtime >= 0 && m->mtime <= USTAR_TIME_MAX ? m->mtime : 0);
+    h[156] = (unsigned char)type;
+    if (m->link.len <= 100) put_str(h + 157, 100, (const char *)m->link.data, m->link.len);
+    else put_str(h + 157, 100, (const char *)m->link.data, 100);
+    mm_copy(h + 257, 8, "ustar\0" "00", 8);
+    put_str(h + 265, 31, (const char *)m->uname.data, m->uname.len);
+    put_str(h + 297, 31, (const char *)m->gname.data, m->gname.len);
+    if (type == '3' || type == '4') {
+        put_octal(h + 329, 8, m->devmajor);
+        put_octal(h + 337, 8, m->devminor);
+    }
+    for (i = 148; i < 156; i++) h[i] = ' ';
+    {
+        long s = hdr_sum(h, 0);
+        put_octal(h + 148, 7, s);
+        h[155] = ' ';
+    }
+}
+
+/* Write the headers of M (with an extended header first when the pax format needs one).
+ * 0, or -1 when the member cannot be represented in the chosen format (nothing written). */
+static int write_header(aout *o, member *m, int64_t datasize) {
+    unsigned char h[BLK];
+    mg_buf x;
+    const char *path = sb_z(&m->path);
+    long pn = m->path.len;
+    char num[64];
+    int i, binary = 0;
+    mg_init(&x);
+    if (g_format == 'u') {
+        if (split_name(path, pn) < 0) { warn("name too long for ustar; not archived", path, 0); return -1; }
+        if (m->link.len > 100) { warn("link name too long for ustar; not archived", path, 0); return -1; }
+        if (datasize > USTAR_SIZE_MAX) { warn("file too large for ustar; not archived", path, 0); return -1; }
+        if (m->uid > USTAR_ID_MAX || m->gid > USTAR_ID_MAX) warn("user or group ID too large for ustar; stored as 0", path, 0);
+        if (m->mtime < 0 || m->mtime > USTAR_TIME_MAX) warn("modification time out of ustar range; stored as 0", path, 0);
+    } else {
+        for (i = 0; i < g_o_file.n; i++) add_rec(&x, g_o_file.v[i].key, g_o_file.v[i].val, g_o_file.v[i].vlen);
+        if (!valid_utf8(path, pn) || !valid_utf8((const char *)m->link.data, m->link.len) ||
+            !valid_utf8((const char *)m->uname.data, m->uname.len) || !valid_utf8((const char *)m->gname.data, m->gname.len)) {
+            add_rec(&x, "hdrcharset", "BINARY", 6);
+            binary = 1;
+        }
+        (void)binary;
+        if (split_name(path, pn) < 0 || !portable_bytes(path, pn)) add_rec(&x, "path", path, pn);
+        if (m->link.len > 100 || !portable_bytes((const char *)m->link.data, m->link.len)) add_rec(&x, "linkpath", (const char *)m->link.data, m->link.len);
+        if (datasize > USTAR_SIZE_MAX) { cx_fmt(num, sizeof num, "%lld", (long long)datasize); add_rec(&x, "size", num, zlen(num)); }
+        if (m->uid > USTAR_ID_MAX) { cx_fmt(num, sizeof num, "%ld", m->uid); add_rec(&x, "uid", num, zlen(num)); }
+        if (m->gid > USTAR_ID_MAX) { cx_fmt(num, sizeof num, "%ld", m->gid); add_rec(&x, "gid", num, zlen(num)); }
+        if (m->uname.len && (!alnum_only((const char *)m->uname.data, m->uname.len) || m->uname.len > 31))
+            add_rec(&x, "uname", (const char *)m->uname.data, m->uname.len);
+        if (m->gname.len && (!alnum_only((const char *)m->gname.data, m->gname.len) || m->gname.len > 31))
+            add_rec(&x, "gname", (const char *)m->gname.data, m->gname.len);
+        if (m->mtime < 0 || m->mtime > USTAR_TIME_MAX || m->mtime_ns) {
+            if (m->mtime_ns) {
+                long s = m->mtime, ns = m->mtime_ns;
+                int k;
+                if (s < 0 && ns) { s += 1; ns = 1000000000L - ns; }
+                cx_fmt(num, sizeof num, "%s%ld.%09ld", (m->mtime < 0) ? (s == 0 ? "-" : "") : "", s, ns);
+                k = (int)zlen(num);
+                while (num[k - 1] == '0') k--;
+                add_rec(&x, "mtime", num, k);
+            } else {
+                cx_fmt(num, sizeof num, "%ld", m->mtime);
+                add_rec(&x, "mtime", num, zlen(num));
+            }
+        }
+        if (x.len > 0) {
+            mg_buf xn;
+            member xm;
+            mg_init(&xn);
+            hdr_name(g_exthdr_name, path, pn, &xn);
+            m_init(&xm);
+            xm.mode = 0644;
+            xm.uid = m->uid;
+            xm.gid = m->gid;
+            xm.mtime = m->mtime >= 0 && m->mtime <= USTAR_TIME_MAX ? m->mtime : 0;
+            {
+                const char *xp = sb_z(&xn);
+                long xl = xn.len;
+                if (split_name(xp, xl) < 0) { xp += xl - 100; xl = 100; }
+                fill_header(h, xp, xl, &xm, 'x', x.len);
+            }
+            put_octal(h + 124, 12, x.len);
+            for (i = 148; i < 156; i++) h[i] = ' ';
+            put_octal(h + 148, 7, hdr_sum(h, 0));
+            h[155] = ' ';
+            aout_put(o, h, BLK);
+            aout_put(o, x.data, x.len);
+            aout_zeros(o, (BLK - x.len % BLK) % BLK);
+            mg_free(&xn);
+        }
+    }
+    fill_header(h, path, pn, m, m->type, m->type == '0' || (m->type == '1' && datasize) ? datasize : 0);
+    aout_put(o, h, BLK);
+    mg_free(&x);
+    return 0;
+}
+
+static void write_global(aout *o) {
+    unsigned char h[BLK];
+    mg_buf x, xn;
+    member gm;
+    const char *dir = sy_env("TMPDIR");
+    int i;
+    if (g_o_global.n == 0 || g_format == 'u') return;
+    mg_init(&x);
+    mg_init(&xn);
+    for (i = 0; i < g_o_global.n; i++) add_rec(&x, g_o_global.v[i].key, g_o_global.v[i].val, g_o_global.v[i].vlen);
+    if (x.len == 0) { mg_free(&x); return; }
+    g_seq_global++;
+    if (g_globexthdr_name) hdr_name(g_globexthdr_name, "", 0, &xn);
+    else {
+        mg_buf f;
+        mg_init(&f);
+        sb_addz(&f, dir && dir[0] ? dir : "/tmp");
+        sb_addz(&f, "/GlobalHead.%p.%n");
+        hdr_name(sb_z(&f), "", 0, &xn);
+        mg_free(&f);
+    }
+    m_init(&gm);
+    gm.mode = 0644;
+    {
+        const char *xp = sb_z(&xn);
+        long xl = xn.len;
+        if (split_name(xp, xl) < 0) { xp += xl - 100; xl = 100; }
+        fill_header(h, xp, xl, &gm, 'g', x.len);
+    }
+    put_octal(h + 124, 12, x.len);
+    for (i = 148; i < 156; i++) h[i] = ' ';
+    put_octal(h + 148, 7, hdr_sum(h, 0));
+    h[155] = ' ';
+    aout_put(o, h, BLK);
+    aout_put(o, x.data, x.len);
+    aout_zeros(o, (BLK - x.len % BLK) % BLK);
+    mg_free(&x);
+    mg_free(&xn);
+}
+
+/* ---------------------------------------------------------------- file traversal (write, copy) */
+
+typedef struct { unsigned long dev; long ino; char *name; } linkrec;
+static linkrec *g_links;
+static int g_nlinks;
+
+typedef struct { unsigned long dev; long ino; } dirid;
+
+/* -u with -a: names already in the archive and their times. */
+typedef struct { char *name; long mtime; } oldrec;
+static oldrec *g_old;
+static int g_nold;
+
+static int older_than_archived(const char *name, long mtime) {
+    int i;
+    for (i = g_nold - 1; i >= 0; i--) if (eq(g_old[i].name, name)) return mtime <= g_old[i].mtime;
+    return 0;
+}
+
+static aout g_out;
+static int g_aborted;
+
+static void emit(member *m, const char *src, int fd, sy_stat_t *st);
+
+/* Archive or copy PATH (with ST from lstat or stat), then its hierarchy. */
+static void visit(const char *path, int top, unsigned long topdev, dirid *stack, int depth) {
+    sy_stat_t st;
+    int rc, follow = g_follow == 'L' || (g_follow == 'H' && top);
+    member m;
+    if (g_aborted) return;
+    rc = follow ? sy_stat(path, &st) : sy_lstat(path, &st);
+    if (rc != 0 && follow) rc = sy_lstat(path, &st);
+    if (rc != 0) { warn("cannot find", path, rc); return; }
+    if (top) topdev = st.dev;
+    m_init(&m);
+    sb_addz(&m.path, path);
+    m.mode = st.mode & 07777;
+    m.uid = st.uid;
+    m.gid = st.gid;
+    m.mtime = st.mtime;
+    m.mtime_ns = (long)(st.mtime_ns - (int64_t)st.mtime * 1000000000LL);
+    if (m.mtime_ns < 0 || m.mtime_ns > 999999999L) m.mtime_ns = 0;
+    db_init();
+    sb_addz(&m.uname, id_name(g_users, g_nusers, st.uid));
+    sb_addz(&m.gname, id_name(g_groups, g_ngroups, st.gid));
+    switch (st.kind) {
+    case 'f': m.type = '0'; break;
+    case 'd': m.type = '5'; break;
+    case 'l': {
+        char t[4096];
+        long n = sy_readlink(path, t, sizeof t);
+        if (n < 0) { warn("cannot read the symbolic link", path, (int)n); goto out; }
+        m.type = '2';
+        sb_add(&m.link, t, n);
+        break;
+    }
+    case 'p': m.type = '6'; break;
+    case 'c':
+    case 'b':
+        m.type = st.kind == 'c' ? '3' : '4';
+        m.devmajor = (long)(((st.rdev >> 8) & 0xfff) | ((st.rdev >> 32) & ~0xfffUL));
+        m.devminor = (long)((st.rdev & 0xff) | ((st.rdev >> 12) & ~0xffUL));
+        break;
+    default:
+        warn("sockets and other special files are not archived", path, 0);
+        goto out;
+    }
+    if (m.type == '0') {
+        int fd = sy_open(path, O_RDONLY | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW), 0);
+        if (fd < 0) { warn("cannot open", path, fd); goto out; }
+        emit(&m, path, fd, &st);
+        sy_close(fd);
+    } else {
+        emit(&m, path, -1, &st);
+    }
+    if (m.type == '5' && !g_opt_d) {
+        sy_dir_t d;
+        char **names = 0;
+        long nn = 0, i, j;
+        int k;
+        if (g_opt_X && st.dev != topdev) goto out;
+        for (k = 0; k < depth; k++) {
+            if (stack[k].dev == st.dev && stack[k].ino == st.ino) {
+                warn("directory loop detected; stopping", path, 0);
+                g_aborted = 1;
+                goto out;
+            }
+        }
+        if (sy_dir_open(&d, path) != 0) { warn("cannot read the directory", path, 0); goto out; }
+        while (sy_dir_next(&d) == 1) {
+            if (eq(d.name, ".") || eq(d.name, "..")) continue;
+            names = (char **)mm_grow(names, (nn + 1) * (long)sizeof(char *));
+            if (!names) die("out of memory", 0);
+            names[nn++] = xstrdup(d.name);
+        }
+        sy_dir_close(&d);
+        for (i = 1; i < nn; i++) {
+            char *v = names[i];
+            for (j = i; j > 0 && tx_cmp(names[j - 1], zlen(names[j - 1]), v, zlen(v)) > 0; j--) names[j] = names[j - 1];
+            names[j] = v;
+        }
+        {
+            dirid *ns = (dirid *)xalloc((depth + 1) * (long)sizeof(dirid));
+            long pl = zlen(path);
+            if (depth) mm_copy(ns, (depth + 1) * (long)sizeof(dirid), stack, depth * (long)sizeof(dirid));
+            ns[depth].dev = st.dev;
+            ns[depth].ino = st.ino;
+            for (i = 0; i < nn; i++) {
+                mg_buf child;
+                mg_init(&child);
+                sb_addz(&child, path);
+                if (pl == 0 || path[pl - 1] != '/') sb_addc(&child, '/');
+                sb_addz(&child, names[i]);
+                visit(sb_z(&child), 0, topdev, ns, depth + 1);
+                mg_free(&child);
+                mm_free(names[i]);
+            }
+            mm_free(ns);
+        }
+        mm_free(names);
+    }
+out:
+    mg_free(&m.path);
+    mg_free(&m.link);
+    mg_free(&m.uname);
+    mg_free(&m.gname);
+}
+
+static mg_buf g_copydest;
+
+/* One file found by the traversal: archive it (write) or copy it (copy). */
+static void emit(member *m, const char *src, int fd, sy_stat_t *st) {
+    long links = 1;
+    int i;
+    sy_stat_t fst;
+    if (m->type == '0' && sy_fstat_links(fd, &fst, &links) == 0) m->size = fst.size;
+    else if (m->type == '0') m->size = st->size;
+    if (g_nsubst) {
+        apply_subst(&m->path, 0);
+        if (m->type == '2') apply_subst(&m->link, 1);
+        if (m->path.len == 0) return;
+    }
+    if (m->type == '5' && g_mode == 'w' && (m->path.len == 0 || m->path.data[m->path.len - 1] != '/')) sb_addc(&m->path, '/');
+    if (g_opt_u && g_mode == 'w' && older_than_archived(sb_z(&m->path), m->mtime)) return;
+    /* a second name of a file already archived or copied is a hard link */
+    if (m->type == '0' && links > 1) {
+        for (i = 0; i < g_nlinks; i++) {
+            if (g_links[i].dev == st->dev && g_links[i].ino == st->ino) {
+                sb_set(&m->link, g_links[i].name, zlen(g_links[i].name));
+                m->type = '1';
+                break;
+            }
+        }
+        if (m->type == '0') {
+            g_links = (linkrec *)mm_grow(g_links, (g_nlinks + 1) * (long)sizeof(linkrec));
+            if (!g_links) die("out of memory", 0);
+            g_links[g_nlinks].dev = st->dev;
+            g_links[g_nlinks].ino = st->ino;
+            g_links[g_nlinks].name = xstrndup((const char *)sb_z(&m->path), m->path.len);
+            g_nlinks++;
+        }
+    }
+    if (g_mode == 'w') {
+        int64_t datasize = m->type == '0' || (m->type == '1' && g_linkdata) ? m->size : 0;
+        unsigned char *b;
+        int64_t done = 0;
+        if (g_opt_v) sy_eprintf("%s\n", sb_z(&m->path));
+        if (write_header(&g_out, m, datasize) != 0) return;
+        if (datasize == 0) return;
+        b = (unsigned char *)xalloc(IOBUF);
+        if (m->type == '1') {
+            /* -o linkdata: the data again, from this name */
+            fd = sy_open(src, O_RDONLY | O_CLOEXEC, 0);
+        }
+        while (done < datasize) {
+            long want = datasize - done < IOBUF ? (long)(datasize - done) : IOBUF;
+            long r = fd >= 0 ? sy_read(fd, b, want) : -1;
+            if (r <= 0) {
+                warn("file changed while being archived; padded with zeros", src, r < 0 ? (int)r : 0);
+                aout_zeros(&g_out, datasize - done);
+                done = datasize;
+                break;
+            }
+            aout_put(&g_out, b, r);
+            done += r;
+        }
+        aout_zeros(&g_out, (BLK - datasize % BLK) % BLK);
+        if (m->type == '1' && fd >= 0) sy_close(fd);
+        mm_free(b);
+        return;
+    }
+    /* copy mode: the member as if read from an archive, with the destination as the root */
+    {
+        dsrc s;
+        mg_buf rel;
+        const char *p = sb_z(&m->path);
+        while (*p == '/') p++;
+        mg_init(&rel);
+        sb_addz(&rel, p);
+        if (rel.len == 0) { mg_free(&rel); return; }
+        sb_set(&m->path, rel.data, rel.len);
+        mg_free(&rel);
+        if (m->type == '1') {
+            const char *q = sb_z(&m->link);
+            mg_buf t;
+            mg_init(&t);
+            while (*q == '/') q++;
+            sb_addz(&t, q);
+            sb_set(&m->link, t.data, t.len);
+            mg_free(&t);
+        }
+        if (g_opt_l && m->type == '0') {
+            /* -l: a hard link to the source when possible */
+            mg_buf r2;
+            int abs = 0, dfd, rc;
+            const char *leaf;
+            mg_init(&r2);
+            if (normalize(sb_z(&m->path), &r2, &abs, "name with \"..\" refused (use --allow-dotdot)") == 0 && r2.len) {
+                dfd = walk_parent((const char *)r2.data, 0, 1, &leaf);
+                if (dfd >= 0) {
+                    if (make_room(dfd, leaf, m, (const char *)r2.data, 0) == 1) {
+                        rc = sy_linkat(sy_at_fdcwd(), src, dfd, leaf, 0);
+                        if (rc == 0) {
+                            if (g_opt_v) sy_eprintf("%s/%s\n", g_rootpath, (const char *)r2.data);
+                            mark_extracted((const char *)r2.data);
+                            sy_close(dfd);
+                            mg_free(&r2);
+                            return;
+                        }
+                    }
+                    sy_close(dfd);
+                }
+            }
+            mg_free(&r2);
+        }
+        s.a = 0;
+        s.fd = fd;
+        s.left = m->size;
+        s.name = src;
+        extract(m, &s);
+    }
+}
+
+/* Operands, or one name per line on standard input. */
+static void for_each_operand(char **ops, int nops) {
+    int i;
+    if (nops > 0) {
+        for (i = 0; i < nops && !g_aborted; i++) visit(ops[i], 1, 0, 0, 0);
+        return;
+    }
+    {
+        mg_buf line;
+        unsigned char b[4096];
+        long r, k;
+        mg_init(&line);
+        while ((r = sy_read(0, b, sizeof b)) > 0 && !g_aborted) {
+            for (k = 0; k < r; k++) {
+                if (b[k] != '\n') { sb_addc(&line, b[k]); continue; }
+                if (line.len) visit(sb_z(&line), 1, 0, 0, 0);
+                line.len = 0;
+            }
+        }
+        if (line.len && !g_aborted) visit(sb_z(&line), 1, 0, 0, 0);
+        mg_free(&line);
+    }
+}
+
+/* ---------------------------------------------------------------- write and copy modes */
+
+/* -a: find where the existing archive ends (its first zero block) and its format. */
+static long append_point(int fd, int *pax) {
+    ain a;
+    member m;
+    int rc;
+    long end;
+    ain_open(&a, fd, g_archive);
+    if (a.gz) die("cannot append to a compressed archive", g_archive);
+    m_init(&m);
+    end = 0;
+    for (;;) {
+        int64_t before = a.off;
+        rc = next_member(&a, &m, pax);
+        if (rc != 1) {
+            if (rc < 0) die("cannot append: the archive is damaged", g_archive);
+            break;
+        }
+        if (g_opt_u) {
+            g_old = (oldrec *)mm_grow(g_old, (g_nold + 1) * (long)sizeof(oldrec));
+            if (!g_old) die("out of memory", 0);
+            g_old[g_nold].name = xstrndup((const char *)sb_z(&m.path), m.path.len);
+            g_old[g_nold].mtime = m.mtime;
+            g_nold++;
+        }
+        (void)before;
+        data_finish(&a);
+        end = (long)a.off;
+    }
+    return end;
+}
+
+static void do_write(char **ops, int nops) {
+    int fd = 1;
+    if (g_opt_a) {
+        int pax = 0;
+        long end;
+        if (!g_archive || eq(g_archive, "-")) usage("-a needs -f archive", 0);
+        if (g_opt_z) usage("-a cannot be used with -z", 0);
+        fd = sy_open(g_archive, O_RDWR | O_CLOEXEC, 0);
+        if (fd < 0) die("cannot open the archive", g_archive);
+        end = append_point(fd, &pax);
+        if (g_format && g_format != (pax ? 'p' : 'u') && end > 0)
+            die("the archive has a different format than -x", g_archive);
+        if (!g_format) g_format = pax ? 'p' : (end > 0 ? 'u' : 'p');
+        if (sy_lseek(fd, end, SEEK_SET) < 0) die("cannot seek in the archive", g_archive);
+        aout_open(&g_out, fd, g_archive, 0);
+        g_out.total = end;
+    } else {
+        if (g_archive && !eq(g_archive, "-")) {
+            fd = sy_open(g_archive, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            if (fd < 0) die("cannot create the archive", g_archive);
+        }
+        if (!g_format) g_format = 'p';
+        aout_open(&g_out, fd, g_archive ? g_archive : "standard output", g_opt_z);
+    }
+    write_global(&g_out);
+    for_each_operand(ops, nops);
+    aout_finish(&g_out);
+    if (g_opt_a && sy_truncate(fd, (long)g_out.total) != 0) warn("cannot truncate the archive", g_archive, 0);
+    if (fd != 1 && sy_close(fd) != 0) die("cannot close the archive", g_archive);
+}
+
+static void do_copy(char **ops, int nops, const char *dir) {
+    sy_stat_t st;
+    if (sy_stat(dir, &st) != 0 || st.kind != 'd') die("the destination is not a directory", dir);
+    open_root(dir);
+    for_each_operand(ops, nops);
+    fix_dirs();
+}
+
+/* ---------------------------------------------------------------- options */
+
+static void parse_o(const char *arg) {
+    long i = 0, n = zlen(arg);
+    while (i < n) {
+        mg_buf key, val;
+        int colon = 0, has_val = 0;
+        mg_init(&key);
+        mg_init(&val);
+        while (i < n && (arg[i] == ' ' || arg[i] == '\t' || arg[i] == '\n')) i++;
+        if (i >= n) break;
+        while (i < n && arg[i] != '=' && arg[i] != ',' && !(arg[i] == ':' && i + 1 < n && arg[i + 1] == '=')) sb_addc(&key, arg[i++]);
+        if (i < n && arg[i] == ':') { colon = 1; i++; }
+        if (i < n && arg[i] == '=') {
+            has_val = 1;
+            i++;
+            if (eq(sb_z(&key), "listopt")) usage("-o listopt is not supported", arg);
+            while (i < n && arg[i] != ',') {
+                if (arg[i] == '\\' && i + 1 < n && arg[i + 1] == ',') { sb_addc(&val, ','); i += 2; continue; }
+                sb_addc(&val, arg[i++]);
+            }
+        }
+        if (i < n && arg[i] == ',') i++;
+        sb_z(&key);
+        sb_z(&val);
+        if (eq((const char *)key.data, "delete") && has_val && !colon) {
+            g_delete = (char **)mm_grow(g_delete, (g_ndelete + 1) * (long)sizeof(char *));
+            if (!g_delete) die("out of memory", 0);
+            g_delete[g_ndelete++] = xstrndup((const char *)val.data, val.len);
+        } else if (eq((const char *)key.data, "exthdr.name") && has_val) {
+            g_exthdr_name = xstrndup((const char *)val.data, val.len);
+        } else if (eq((const char *)key.data, "globexthdr.name") && has_val) {
+            g_globexthdr_name = xstrndup((const char *)val.data, val.len);
+        } else if (eq((const char *)key.data, "invalid") && has_val) {
+            /* names that cannot be created (NUL bytes) are bypassed whatever the action */
+        } else if (eq((const char *)key.data, "linkdata") && !has_val) {
+            g_linkdata = 1;
+        } else if (eq((const char *)key.data, "times") && !has_val) {
+            usage("-o times is not supported (no access times from the file system layer)", 0);
+        } else if (has_val && key.len > 0) {
+            kv_add(colon ? &g_o_file : &g_o_global, (const char *)key.data, key.len, (const char *)val.data, val.len);
+        } else {
+            usage("unknown -o keyword", (const char *)key.data);
+        }
+        mg_free(&key);
+        mg_free(&val);
+    }
+}
+
+static void parse_p(const char *s) {
+    for (; *s; s++) {
+        switch (*s) {
+        case 'a': g_p_atime = 0; break;
+        case 'm': g_p_mtime = 0; break;
+        case 'o': g_p_owner = 1; break;
+        case 'p': g_p_mode = 1; break;
+        case 'e': g_p_owner = 1; g_p_mode = 1; g_p_atime = 1; g_p_mtime = 1; break;
+        default: usage("unknown -p character", s);
+        }
+    }
+}
+
+static void parse_b(const char *s) {
+    long v = 0;
+    const char *p = s;
+    if (!*p) usage("bad block size", s);
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9' || v > 100000000L) usage("bad block size", s);
+        v = v * 10 + (*p - '0');
+    }
+    if (v <= 0 || v % BLK != 0 || v > 1048576) usage("block size must be a multiple of 512 up to 1048576", s);
+    g_blocksize = v;
+}
+
+static int g_r, g_w;
+
+/* pax options; returns the index of the first operand. */
+static int parse_pax(int argc, char **argv, int start) {
+    int i;
+    for (i = start; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] != '-' || a[1] == 0) break;
+        if (eq(a, "--")) { i++; break; }
+        if (a[1] == '-') {
+            if (eq(a, "--allow-absolute")) { g_allow_abs = 1; continue; }
+            if (eq(a, "--allow-dotdot")) { g_allow_dotdot = 1; continue; }
+            usage("unknown option", a);
+        }
+        for (a++; *a; a++) {
+            int c = *a;
+            const char *arg;
+            switch (c) {
+            case 'r': g_r = 1; continue;
+            case 'w': g_w = 1; continue;
+            case 'a': g_opt_a = 1; continue;
+            case 'c': g_opt_c = 1; continue;
+            case 'd': g_opt_d = 1; continue;
+            case 'k': g_opt_k = 1; continue;
+            case 'l': g_opt_l = 1; continue;
+            case 'n': g_opt_n = 1; continue;
+            case 'u': g_opt_u = 1; continue;
+            case 'v': g_opt_v = 1; continue;
+            case 'X': g_opt_X = 1; continue;
+            case 'z': g_opt_z = 1; continue;
+            case 'H': g_follow = 'H'; continue;
+            case 'L': g_follow = 'L'; continue;
+            case 'i': usage("-i (interactive renaming) is not supported", 0);
+            case 't': usage("-t is not supported (no access times from the file system layer)", 0);
+            }
+            if (c != 'b' && c != 'f' && c != 'o' && c != 'p' && c != 's' && c != 'x') {
+                char o[3] = {'-', (char)c, 0};
+                usage("unknown option", o);
+            }
+            if (a[1]) arg = a + 1;
+            else if (i + 1 < argc) arg = argv[++i];
+            else { char o[3] = {'-', (char)c, 0}; usage("option needs an argument", o); }
+            if (c == 'b') parse_b(arg);
+            else if (c == 'f') g_archive = arg;
+            else if (c == 'o') parse_o(arg);
+            else if (c == 'p') parse_p(arg);
+            else if (c == 's') add_subst(arg);
+            else {
+                if (eq(arg, "pax")) g_format = 'p';
+                else if (eq(arg, "ustar")) g_format = 'u';
+                else if (eq(arg, "cpio")) usage("the cpio format is not supported", 0);
+                else usage("unknown format", arg);
+            }
+            break;
+        }
+    }
+    return i;
+}
+
+static void run(char **ops, int nops) {
+    int i;
+    if (g_r && g_w) g_mode = 'c';
+    else if (g_r) g_mode = 'r';
+    else if (g_w) g_mode = 'w';
+    else g_mode = 'l';
+    if (g_opt_a && g_mode != 'w') usage("-a is only for -w", 0);
+    if (g_opt_z && g_mode == 'c') usage("-z is not for copy mode", 0);
+    if (g_mode == 'c') {
+        if (nops < 1) usage("copy mode needs a destination directory", 0);
+        if (g_archive) usage("-f is not for copy mode", 0);
+        do_copy(ops, nops - 1, ops[nops - 1]);
+        return;
+    }
+    if (g_mode == 'w') { do_write(ops, nops); return; }
+    g_pats = (patrec *)xzalloc((nops + 1) * (long)sizeof(patrec));
+    for (i = 0; i < nops; i++) g_pats[i].pat = ops[i];
+    g_npats = nops;
+    do_list_or_read();
+}
+
+/* ---------------------------------------------------------------- tar front end */
+
+static int tar_main(int argc, char **argv, int start) {
+    const char *key;
+    const char *dir = 0;
+    char **ops;
+    int i = start, nops = 0, mode = 0, k;
+    g_prog = "cxpax tar";
+    if (i >= argc) usage("tar needs one of c, x, t", 0);
+    key = argv[i++];
+    if (key[0] == '-') key++;
+    ops = (char **)xalloc((argc + 1) * (long)sizeof(char *));
+    for (k = 0; key[k]; k++) {
+        int c = key[k];
+        if (c == 'c' || c == 'x' || c == 't') { if (mode && mode != c) usage("tar takes one of c, x, t", 0); mode = c; }
+        else if (c == 'v') g_opt_v = 1;
+        else if (c == 'z') g_opt_z = 1;
+        else if (c == 'f') { if (i >= argc) usage("f needs an archive name", 0); g_archive = argv[i++]; }
+        else if (c == 'p') g_p_mode = 1;
+        else if (c == 'k') g_opt_k = 1;
+        else { char o[2] = {(char)c, 0}; usage("unknown tar key", o); }
+    }
+    for (; i < argc; i++) {
+        const char *a = argv[i];
+        if (eq(a, "-C")) { if (i + 1 >= argc) usage("-C needs a directory", 0); dir = argv[++i]; continue; }
+        if (eq(a, "-v")) { g_opt_v = 1; continue; }
+        if (eq(a, "-z")) { g_opt_z = 1; continue; }
+        if (eq(a, "-f")) { if (i + 1 >= argc) usage("-f needs an archive name", 0); g_archive = argv[++i]; continue; }
+        if (eq(a, "--allow-absolute")) { g_allow_abs = 1; continue; }
+        if (eq(a, "--allow-dotdot")) { g_allow_dotdot = 1; continue; }
+        ops[nops++] = argv[i];
+    }
+    if (!mode) usage("tar needs one of c, x, t", 0);
+    if (g_archive && !eq(g_archive, "-") && dir && g_archive[0] != '/') {
+        /* the archive name is relative to where tar was started, not to -C */
+        char cwd[4096];
+        mg_buf p;
+        mg_init(&p);
+        if (sy_cwd(cwd, sizeof cwd) < 0) die("cannot get the working directory", 0);
+        sb_addz(&p, cwd);
+        sb_addc(&p, '/');
+        sb_addz(&p, g_archive);
+        g_archive = sb_z(&p);
+    }
+    if (dir && sy_chdir(dir) != 0) die("cannot change to directory", dir);
+    if (mode == 'c') {
+        g_w = 1;
+        if (nops == 0) usage("tar c needs files", 0);
+    } else if (mode == 'x') {
+        g_r = 1;
+    }
+    if (mode == 't' && g_opt_v == 0) { /* plain names */ }
+    run(ops, nops);
+    return g_rc;
+}
+
+int main(int argc, char **argv) {
+    const char *base = argc > 0 ? argv[0] : "cxpax";
+    long n = zlen(base), i;
+    int first;
+    for (i = n; i > 0 && base[i - 1] != '/'; i--) {}
+    base += i;
+    sy_sig_ignore(SIGPIPE);
+    if (eq(base, "tar")) return tar_main(argc, argv, 1);
+    if (argc > 1 && eq(argv[1], "tar")) return tar_main(argc, argv, 2);
+    first = parse_pax(argc, argv, 1);
+    run(argv + first, argc - first);
+    return g_rc;
+}

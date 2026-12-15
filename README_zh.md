@@ -128,6 +128,13 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 排序稳定（`-s` 去掉最终比较）。大输入按 `-S` 字节分段排序写入 `$TMPDIR`，每次归并 16 路；退出及收到信号时删除临时段。按字节计字符（C locale）。详见 [apps/cxsort/README.md](apps/cxsort/README.md)。
 验证：`cx apps/cxsort/tests/check-cxsort.cx --`（离线）。
 
+### cxpax 应用
+
+`apps/cxpax` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX pax，附 tar 入口（`cxpax tar cf/xf/tf`，或以 `tar` 名运行）。
+支持 ustar 与 pax 归档的列出、解包、打包与复制（扩展头用于长文件名、长链接、超过 8 GiB 的大小、大 ID、用户/组名与带小数的时间），可读 GNU 长名与 base-256 数值，`-z` 读写 gzip。
+解包对不可信归档是安全的：默认拒绝绝对路径与 `..`，从不跟随符号链接（每级目录都以 `O_NOFOLLOW` 打开），已有条目先删除再新建而不是写入，硬链接只能指向本次已解出的文件，从不创建设备文件，setuid/setgid 位需先还原属主。详见 [apps/cxpax/README.md](apps/cxpax/README.md)。
+验证：`cx apps/cxpax/tests/check-cxpax.cx --`（离线）。
+
 ### toolfuzz 应用
 
 `apps/toolfuzz` 是 cxawk、cxsed、cxbuild 的可复现模糊测试器：同一种子 S 的第 K 个用例总是同一份程序、脚本或 makefile，

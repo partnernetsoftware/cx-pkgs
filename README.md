@@ -167,6 +167,19 @@ the runs are removed on exit and on signals. Bytes are characters (C locale).
 See [apps/cxsort/README.md](apps/cxsort/README.md).
 Verification: `cx apps/cxsort/tests/check-cxsort.cx --` (offline).
 
+### cxpax app
+
+`apps/cxpax` is POSIX pax (IEEE Std 1003.1-2024) written from the standard's text, with a tar
+front end (`cxpax tar cf/xf/tf`, or run as `tar`). It lists, reads, writes and copies ustar and
+pax archives (extended headers for long names, links, sizes over 8 GiB, large IDs, names and
+fractional times), reads GNU long names and base-256 numbers, and reads and writes gzip
+(`-z`). Extraction is safe on untrusted archives: absolute names and `..` are refused by
+default, no symbolic link is ever followed (every directory is opened with `O_NOFOLLOW`),
+existing entries are replaced rather than written into, hard links must name files extracted
+in the same run, devices are never created, and set-ID bits need a restored owner.
+See [apps/cxpax/README.md](apps/cxpax/README.md).
+Verification: `cx apps/cxpax/tests/check-cxpax.cx --` (offline).
+
 ### toolfuzz app
 
 `apps/toolfuzz` is a reproducible fuzzer for cxawk, cxsed and cxbuild: case K of seed S is
