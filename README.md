@@ -10,7 +10,7 @@ English | [中文](README_zh.md)
 - **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
   - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https` / `pageclass`
   - `crypto.*`: `bn` / `ct` / `sha256` / `b64` / `der` / `aes` / `gcm` / `chacha20poly1305` / `hkdf` / `x25519` / `p256` / `rsa` / `x509` / `record` / `tls13` (migrated from `unisacc` `ext/crypto`; `tls13` and `x509` are the ones `http.tlsconn` and `http.x509chain` stand on), plus `bech32` (BIP-173) and `scrypt` (RFC 7914 scrypt and PBKDF2-HMAC-SHA-256), used by `apps/cxvault`
-  - `net.*`: `ws` (RFC 6455 WebSocket)
+  - `net.*`: `ws` (RFC 6455 WebSocket over an fd) / `wsframe` (the one WebSocket handshake and frame codec, shared with `proxy.ws`) / `httpd`
   - `sec.*`: `redact` (redaction of logs, URLs and credentials)
   - `workspace.*`: `cxrootwalk` (finds the nearest `cxroot.tsv` upwards)
   - `fmt.*`: `numfmt` (number and compact-unit formatting)
@@ -236,6 +236,43 @@ pages with two checksummed meta pages; a commit copies changed pages, syncs, the
 the meta page, so a crash leaves the old or the new state. See
 [apps/cxkv/README.md](apps/cxkv/README.md) and [pkgs/kv/FORMAT.md](pkgs/kv/FORMAT.md).
 Verification: `cx apps/cxkv/tests/check-cxkv.cx --` (offline).
+
+### WebSocket and HTTPS packages: one implementation each
+
+`net.wsframe` holds the only RFC 6455 handshake, frame-header and masking code; `net.ws` (blocking
+fd API) and `proxy.ws` (streaming codec) both call it. `http.https` makes its request through
+`http.httpc`, the only TLS 1.3 HTTP client. Public symbols and signatures are unchanged.
+
+Behaviour changes in `net.ws` 0.2.0 (RFC 6455 requirements, a security fix):
+
+- The client key and every masking key come from `sy_random()`. 0.1.x derived them from the pid
+  and the clock, so an observer could predict them (sec.5.3, sec.10.3).
+- `ws_client_handshake` accepts only an `HTTP/1.1 101` status line with `Upgrade: websocket`,
+  `Connection: Upgrade` and the matching `Sec-WebSocket-Accept` (sec.4.2.2). 0.1.x accepted any
+  response containing ` 101 ` and checked only the accept value.
+- Frames with RSV bits set (no extension is negotiated), a 64-bit length with the top bit set, or a
+  fragmented or over-125-byte control frame are refused (sec.5.2, sec.5.5).
+- `ws_recv_frame` does not check the masking direction, because it has no role. The new
+  `ws_recv_frame_role(fd, is_server, ...)` does: a server refuses unmasked frames, and a client
+  refuses masked frames (sec.5.1).
+
+Behaviour changes in `http.https` 0.2.0:
+
+- A chunked body is returned decoded, and every `Transfer-Encoding` field is removed from the
+  returned head. The head therefore describes the body that follows it, and `hx_split` reports
+  `chunked=0`. Nothing is re-chunked and no `Content-Length` is added. Callers that dechunk only
+  when `hx_split` says so work unchanged.
+- Interim 1xx heads are not returned; the head is that of the final response.
+- Trust is unchanged or stricter. The host must be in the pin table, or the caller passes the pin
+  with the new `hx_get_pin`. Host name, validity, chain and pin are checked by `http.x509chain`.
+  A close-delimited body must end with TLS `close_notify`.
+- `http.httpc` 0.8.0 adds `HcStreamOptions.require_close_notify` for that last rule. Its default
+  is unchanged: a bare end of connection still ends a close-delimited HTTPS body.
+
+Checks (shard `net` of the apps gate): `pkgs/net/check-ws.cx`, `check-ws-rfc.cx`,
+`check-ws-role.cx`, `check-httpd.cx`, and `pkgs/http/check-https.cx`. The last one runs a local
+`openssl s_server` and proves that existing callers see the same status and body for each response
+form.
 
 ## Mirror & Scope Rules
 
