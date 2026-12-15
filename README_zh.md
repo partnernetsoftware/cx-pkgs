@@ -141,6 +141,12 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 目录从父目录句柄以不跟随链接方式打开并核对设备号与 inode，搜索中被替换的目录不会进入；深度不受文件句柄数与 `PATH_MAX` 限制。`-exec` 不经 shell 直接运行。详见 [apps/cxfind/README.md](apps/cxfind/README.md)。
 验证：`cx apps/cxfind/tests/check-cxfind.cx --`（离线）。
 
+### cxsh 应用
+
+`apps/cxsh` 是按 IEEE Std 1003.1-2024（XCU 2 及内建工具各页）规范原文实现的 POSIX shell：`cxsh [-efnuvx] [-o option]... [-c string | -s | file] [arg...]`，实现完整语法、here-document、全部展开（波浪号、参数、`$( )`、反引号、`$(( ))`、字段分割、路径名展开）、全部重定向、特殊内建及 `alias cd command echo getopts printf pwd read test type umask unalias wait`。
+外部工具以 fork 与 execve 启动，从不经由其它 shell。仅非交互（无作业控制），仅支持 POSIX 系统。`cxbuild` 的配方可在其下运行。详见 [apps/cxsh/README.md](apps/cxsh/README.md)。
+验证：`cx apps/cxsh/tests/check-cxsh.cx --`（离线）。
+
 ### toolfuzz 应用
 
 `apps/toolfuzz` 是 cxawk、cxsed、cxbuild 的可复现模糊测试器：同一种子 S 的第 K 个用例总是同一份程序、脚本或 makefile，

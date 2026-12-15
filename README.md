@@ -192,6 +192,17 @@ swapped during the search is not entered; the depth is limited by neither descri
 `PATH_MAX`. `-exec` runs utilities without a shell. See [apps/cxfind/README.md](apps/cxfind/README.md).
 Verification: `cx apps/cxfind/tests/check-cxfind.cx --` (offline).
 
+### cxsh app
+
+`apps/cxsh` is a POSIX shell (IEEE Std 1003.1-2024, XCU 2 and the built-in utility pages)
+written from the standard's text: `cxsh [-efnuvx] [-o option]... [-c string | -s | file] [arg...]`
+with the full grammar, here-documents, every expansion (tilde, parameters, `$( )`, backquotes,
+`$(( ))`, field splitting, pathname expansion), all redirections, the special built-ins and
+`alias cd command echo getopts printf pwd read test type umask unalias wait`. Utilities are
+started with fork and execve, never through another shell. Non-interactive (no job control);
+POSIX systems only. `cxbuild` recipes run under it. See [apps/cxsh/README.md](apps/cxsh/README.md).
+Verification: `cx apps/cxsh/tests/check-cxsh.cx --` (offline).
+
 ### toolfuzz app
 
 `apps/toolfuzz` is a reproducible fuzzer for cxawk, cxsed and cxbuild: case K of seed S is
