@@ -12,6 +12,9 @@
  * - BREs through pkgs/regex rx_compile_bre_flags (with the required-literal prefilter), BREs with
  *   back-references through rx_compile_bre_backref, EREs (-E) through rx_compile_ere, fixed
  *   strings (-F) as byte strings. -i is ASCII case folding; -x matches the whole line.
+ * - Speed: input is read 1 MiB at a time and searched a block of lines at a time. When every
+ *   pattern has a needle (a byte string each line it matches holds), only lines holding a needle
+ *   are matched; see the README.
  * - Choices the standard leaves open: -E and -F together, the last wins; -q over -l over -c; a
  *   file operand "-" is standard input, "(standard input)".
  * Exit: 0 a line was selected, 1 none, 2 an error (a file that cannot be read, a bad pattern, a
@@ -31,6 +34,9 @@ enum {
     BACKREF_WORK = 4194304,       /* work units per line for patterns with back-references */
     BACKREF_LINE_MAX = 65536,     /* longest line a back-reference pattern can search */
     READ_CHUNK = 1 << 20,         /* bytes read at a time */
+    READ_PAD = 160,               /* readable bytes after the data, for whole-word loads (> RARE_STEP + 8) */
+    RARE_STEP = 32,               /* bytes per step of the rare-byte scan */
+    NEEDLE_MAX = 64,              /* longest needle prefix used to find candidate lines */
     OUT_CAP = 1 << 16             /* output buffer */
 };
 
@@ -46,6 +52,14 @@ typedef struct {
     unsigned char *pre;           /* PK_BACKREF: Pike program of the pattern with each \N widened to .*, or 0 */
     unsigned char *prework;
     long preworksz;
+    const unsigned char *nd;      /* needle: bytes every matching line contains (lowercase under ndfold), or 0 */
+    long ndlen;
+    int ndfold;
+    int ndwhole;                  /* without -x, a line holding the needle is matched */
+    int ndscan;                   /* 0 not chosen yet, 'r' rare byte, 'h' Horspool */
+    long ndrare;                  /* index of the needle's rarest byte */
+    long *ndskip;                 /* Horspool shifts, 256 */
+    long next;                    /* next needle position in the block: -2 unknown, -1 none */
 } pattern;
 
 static const char *g_prog = "cxgrep";
@@ -57,6 +71,9 @@ static int g_error;               /* a file could not be read, or a line could n
 static int g_selected;            /* some line was selected */
 static int g_multi;               /* more than one file operand: prefix lines with the file name */
 static unsigned char g_fold[256];
+static int g_needles;             /* every pattern has a needle: lines without one are never searched */
+static long g_freq[256];          /* byte counts of the start of the first input, to rank needle bytes */
+static long g_freq_n;             /* bytes counted; 0 before the first input */
 
 /* ---------------------------------------------------------------- utilities */
 
@@ -367,6 +384,201 @@ static int pattern_match(pattern *p, const unsigned char *s, long n, const char 
     return rc > 0;
 }
 
+/* The needle of P: a byte string that every line P matches contains. A fixed string is its own
+   needle; a Pike program gives its prefilter literal; a back-reference pattern gives the literal
+   of its pre-test. The first NEEDLE_MAX bytes of a needle are a needle too. */
+static void set_needle(pattern *p) {
+    const unsigned char *lit = 0;
+    long n = 0;
+    p->nd = 0;
+    p->ndlen = 0;
+    p->ndfold = g_i;
+    if (p->kind == PK_FIXED) {
+        lit = p->text;
+        n = p->len;
+        p->ndwhole = n <= NEEDLE_MAX;
+    } else if (p->kind == PK_PIKE) {
+        n = rx_prefilter_literal(p->prog, &lit);
+        p->ndwhole = n > 0 && n <= NEEDLE_MAX && rx_prefilter_kind(p->prog) == RX_LIT_EXACT;
+    } else if (p->kind == PK_BACKREF && p->pre) {
+        n = rx_prefilter_literal(p->pre, &lit);
+        p->ndfold = 0;
+    }
+    if (n <= 0 || !lit) return;
+    p->nd = lit;
+    p->ndlen = n < NEEDLE_MAX ? n : NEEDLE_MAX;
+}
+
+/* Choose how to look for P's needle, from the byte counts of the first input: a needle byte
+   rarer than 1 in 256 is looked for a word at a time; otherwise Horspool skips along. */
+static void choose_scan(pattern *p) {
+    long k, best = 0;
+    for (k = 1; k < p->ndlen; k++) {
+        unsigned char c = p->nd[k], b = p->nd[best];
+        long fc = g_freq[c], fb = g_freq[b];
+        if (p->ndfold && c >= 'a' && c <= 'z') fc += g_freq[c - 32];
+        if (p->ndfold && b >= 'a' && b <= 'z') fb += g_freq[b - 32];
+        if (fc <= fb) best = k;
+    }
+    p->ndrare = best;
+    {
+        unsigned char b = p->nd[best];
+        long fb = g_freq[b] + (p->ndfold && b >= 'a' && b <= 'z' ? g_freq[b - 32] : 0);
+        if (fb * 256 < g_freq_n) { p->ndscan = 'r'; return; }
+    }
+    p->ndscan = 'h';
+    p->ndskip = (long *)xalloc(256 * (long)sizeof(long));
+    for (k = 0; k < 256; k++) p->ndskip[k] = p->ndlen;
+    for (k = 0; k + 1 < p->ndlen; k++) {
+        unsigned char c = p->nd[k];
+        p->ndskip[c] = p->ndlen - 1 - k;
+        if (p->ndfold && c >= 'a' && c <= 'z') p->ndskip[c - 32] = p->ndlen - 1 - k;
+    }
+}
+
+/* ---------------------------------------------------------------- word-at-a-time scanning */
+
+/* The data buffer is read a 64-bit word at a time from 8-byte aligned addresses: it comes from
+   mm_alloc (malloc, aligned for any type), and READ_PAD readable bytes follow the data. Bytes
+   past the data only make candidates that are checked against the end. All targets are
+   little-endian: byte K of a word is bits 8K..8K+7. */
+#define W_ONES 0x0101010101010101UL
+#define W_LOW7 0x7F7F7F7F7F7F7F7FUL
+
+static unsigned long wload(const unsigned char *a) { return *(const unsigned long *)a; }
+
+/* bit 8K+7 set exactly when byte K of W is zero */
+static unsigned long wzero(unsigned long w) { return ~(((w & W_LOW7) + W_LOW7) | w | W_LOW7); }
+
+/* the byte index of the lowest flag of Z (not 0) */
+static long wfirst(unsigned long z) { return (long)(((((z & (~z + 1)) - 1) & W_ONES) * W_ONES) >> 56) - 1; }
+
+/* the number of flags in Z */
+static long wcount(unsigned long z) { return (long)((((z >> 7) & W_ONES) * W_ONES) >> 56); }
+
+static long walign(const unsigned char *s, long i) { return i - (long)((unsigned long)(s + i) & 7); }
+
+/* the first '\n' in S[i..e), or e */
+static long find_nl(const unsigned char *s, long i, long e) {
+    long w = walign(s, i);
+    unsigned long z;
+    if (i >= e) return e;
+    z = wzero(wload(s + w) ^ (W_ONES * '\n')) & (~0UL << (8 * (i - w)));
+    for (;;) {
+        if (z) {
+            long p = w + wfirst(z);
+            return p < e ? p : e;
+        }
+        w += 8;
+        if (w >= e) return e;
+        z = wzero(wload(s + w) ^ (W_ONES * '\n'));
+    }
+}
+
+/* the number of '\n' in S[i..e) */
+static long count_nl(const unsigned char *s, long i, long e) {
+    long c = 0;
+    while (i < e && ((unsigned long)(s + i) & 7)) c += s[i++] == '\n';
+    for (; i + 8 <= e; i += 8) c += wcount(wzero(wload(s + i) ^ (W_ONES * '\n')));
+    for (; i < e; i++) c += s[i] == '\n';
+    return c;
+}
+
+/* 1 when P's needle lies at S+AT */
+static int needle_at(const pattern *p, const unsigned char *s, long at) {
+    const unsigned char *t = p->nd;
+    long m = p->ndlen, k;
+    if (p->ndfold) { for (k = 0; k < m && g_fold[s[at + k]] == t[k]; k++) {} }
+    else { for (k = 0; k < m && s[at + k] == t[k]; k++) {} }
+    return k == m;
+}
+
+/* The first J' >= J, J' < LIM, stepping by RARE_STEP, whose RARE_STEP bytes may hold the byte of
+   REP (after OR LOW), or LIM. The zero-byte test may flag extra bytes, never miss one. This loop
+   is most of the time of a search without matches, so it works on locals only, one loop per
+   case, four words per step. */
+static long rare_step(const unsigned char *s, long j, long lim, unsigned long rep, unsigned long low) {
+    unsigned long ones = W_ONES, highs = 0x8080808080808080UL;
+    if (low) {
+        for (; j < lim; j += RARE_STEP) {
+            const unsigned long *w = (const unsigned long *)(s + j);
+            unsigned long x0 = (w[0] | low) ^ rep, x1 = (w[1] | low) ^ rep;
+            unsigned long x2 = (w[2] | low) ^ rep, x3 = (w[3] | low) ^ rep;
+            if ((((x0 - ones) & ~x0) | ((x1 - ones) & ~x1) | ((x2 - ones) & ~x2) | ((x3 - ones) & ~x3)) & highs)
+                return j;
+        }
+        return lim;
+    }
+    for (; j < lim; j += RARE_STEP) {
+        const unsigned long *w = (const unsigned long *)(s + j);
+        unsigned long x0 = w[0] ^ rep, x1 = w[1] ^ rep, x2 = w[2] ^ rep, x3 = w[3] ^ rep;
+        if ((((x0 - ones) & ~x0) | ((x1 - ones) & ~x1) | ((x2 - ones) & ~x2) | ((x3 - ones) & ~x3)) & highs)
+            return j;
+    }
+    return lim;
+}
+
+/* The first position at or after I where P's needle lies wholly in S[..e), or -1.
+   Rare-byte scan: 32 bytes at a time are tested for the rarest needle byte (also its uppercase
+   under folding: OR 0x20 maps both cases of a letter to the lowercase one), and each flagged
+   group is then checked byte by byte. */
+static long find_rare(const pattern *p, const unsigned char *s, long i, long e) {
+    long a = p->ndrare, m = p->ndlen, lim = e - m + a + 1, j = walign(s, i + a);
+    unsigned char c = p->nd[a];
+    unsigned long rep = W_ONES * c, low = 0;
+    if (p->ndfold && c >= 'a' && c <= 'z') low = W_ONES * 0x20;
+    /* the rarest byte of a needle at X is at X + a, and i <= X <= e - m: so before LIM */
+    for (;;) {
+        long k, top;
+        j = rare_step(s, j, lim, rep, low);
+        if (j >= lim) return -1;
+        top = j + RARE_STEP < lim ? j + RARE_STEP : lim;
+        for (k = j < i + a ? i + a : j; k < top; k++) {
+            if ((s[k] | (unsigned char)low) != c) continue;
+            if (needle_at(p, s, k - a)) return k - a;
+        }
+        j += RARE_STEP;
+    }
+}
+
+/* Horspool: the shift for the byte under the needle's last position, until the last bytes agree */
+static long find_horspool(const pattern *p, const unsigned char *s, long i, long e) {
+    const long *d = p->ndskip;
+    long m = p->ndlen, x = i + m - 1;
+    unsigned char last = p->nd[m - 1];
+    int fold = p->ndfold;
+    while (x < e) {
+        unsigned char c = s[x];
+        if ((fold ? g_fold[c] : c) == last && needle_at(p, s, x - m + 1)) return x - m + 1;
+        x += d[c];
+    }
+    return -1;
+}
+
+/* a one-byte needle: the first word holding it gives its position (the zero test is exact) */
+static long find_byte(const pattern *p, const unsigned char *s, long i, long e) {
+    unsigned char c = p->nd[0];
+    unsigned long rep = W_ONES * c, low = 0, z;
+    long w = walign(s, i);
+    if (p->ndfold && c >= 'a' && c <= 'z') low = W_ONES * 0x20;
+    if (i >= e) return -1;
+    z = wzero((wload(s + w) | low) ^ rep) & (~0UL << (8 * (i - w)));
+    for (;;) {
+        if (z) {
+            long at = w + wfirst(z);
+            return at < e ? at : -1;
+        }
+        w += 8;
+        if (w >= e) return -1;
+        z = wzero((wload(s + w) | low) ^ rep);
+    }
+}
+
+static long find_needle(const pattern *p, const unsigned char *s, long i, long e) {
+    if (p->ndlen == 1) return find_byte(p, s, i, e);
+    return p->ndscan == 'r' ? find_rare(p, s, i, e) : find_horspool(p, s, i, e);
+}
+
 /* 1 when the line is selected, 0 when not, -1 when it could not be searched */
 static int selected(const unsigned char *s, long n, const char *name) {
     int k, hit = 0;
@@ -380,69 +592,147 @@ static int selected(const unsigned char *s, long n, const char *name) {
 
 /* ---------------------------------------------------------------- files */
 
+/* the state of the file being searched */
+static const char *g_name;
+static long g_lineno, g_count;
+
+/* Act on a selected line S[0..n) (its number is g_lineno).  0 to go on, 1 when the file is done
+   (-l). */
+static int take_line(const unsigned char *s, long n) {
+    g_selected = 1;
+    if (g_q) finish(0);
+    if (g_l) {
+        out_z(g_name);
+        out_add("\n", 1);
+        return 1;
+    }
+    g_count++;
+    if (!g_c) {
+        if (g_multi) { out_z(g_name); out_add(":", 1); }
+        if (g_n) { out_num(g_lineno); out_add(":", 1); }
+        out_add(s, n);
+        out_add("\n", 1);
+    }
+    return 0;
+}
+
+/* Every line of S[i..e) matches no pattern (each ends with '\n', the last one possibly at e).
+   0 to go on, 1 when the file is done. */
+static int skip_lines(const unsigned char *s, long i, long e) {
+    if (!g_v) {
+        if (g_n) g_lineno += count_nl(s, i, e) + (s[e - 1] != '\n');
+        return 0;
+    }
+    if (g_c) {
+        long k = count_nl(s, i, e) + (s[e - 1] != '\n');
+        g_selected = 1;
+        g_lineno += k;
+        g_count += k;
+        return 0;
+    }
+    while (i < e) {
+        long nl = find_nl(s, i, e);
+        g_lineno++;
+        if (take_line(s + i, nl - i)) return 1;
+        i = nl + 1;
+    }
+    return 0;
+}
+
+/* Search the lines of S[b..e) (each ends with '\n', the last one possibly at e).
+   0 to go on, 1 when the file is done, -1 after an error. */
+static int search_lines(const unsigned char *s, long b, long e) {
+    long cur = b;
+    int k, r;
+    if (!g_needles) {
+        while (cur < e) {
+            long nl = find_nl(s, cur, e);
+            g_lineno++;
+            r = selected(s + cur, nl - cur, g_name);
+            if (r < 0) return -1;
+            if (r && take_line(s + cur, nl - cur)) return 1;
+            cur = nl + 1;
+        }
+        return 0;
+    }
+    if (!g_freq_n) {
+        long n = e - b < 65536 ? e - b : 65536, j;
+        for (j = 0; j < n; j++) g_freq[s[b + j]]++;
+        g_freq_n = n;
+        for (k = 0; k < g_npats; k++) choose_scan(&g_pats[k]);
+    }
+    for (k = 0; k < g_npats; k++) g_pats[k].next = -2;
+    while (cur < e) {
+        long cand = -1, ls, nl;
+        int whole = 0;
+        for (k = 0; k < g_npats; k++) {
+            pattern *p = &g_pats[k];
+            if (p->next == -2 || (p->next >= 0 && p->next < cur)) p->next = find_needle(p, s, cur, e);
+            if (p->next >= 0 && (cand < 0 || p->next < cand)) cand = p->next;
+        }
+        if (cand < 0) return skip_lines(s, cur, e);
+        for (ls = cand; ls > cur && s[ls - 1] != '\n'; ls--) {}
+        if (ls > cur && skip_lines(s, cur, ls)) return 1;
+        nl = find_nl(s, cand, e);
+        g_lineno++;
+        /* without -x, a whole needle in the line is a match: no need to run the matchers */
+        if (!g_x) for (k = 0; k < g_npats && !whole; k++) whole = g_pats[k].next == cand && g_pats[k].ndwhole;
+        r = whole ? !g_v : selected(s + ls, nl - ls, g_name);
+        if (r < 0) return -1;
+        if (r && take_line(s + ls, nl - ls)) return 1;
+        cur = nl + 1;
+    }
+    return 0;
+}
+
 /* Search one open file; NAME labels output and messages.  0, or -1 after an error in it. */
 static int search_fd(int fd, const char *name) {
     static unsigned char *buf;
     static long cap;
-    long start = 0, end = 0, lineno = 0, count = 0;
+    long start = 0, end = 0;
     int eof = 0, err = 0;
-    if (!buf) { cap = READ_CHUNK * 2; buf = (unsigned char *)xalloc(cap); }
+    if (!buf) { cap = READ_CHUNK * 2; buf = (unsigned char *)xalloc(cap + READ_PAD); }
+    g_name = name;
+    g_lineno = 0;
+    g_count = 0;
     for (;;) {
-        long i, nl = -1;
-        for (i = start; i < end; i++) if (buf[i] == '\n') { nl = i; break; }
-        if (nl < 0 && !eof) {
-            long k;
-            if (start > 0) {
-                mm_move(buf, cap, buf + start, end - start);
-                end -= start;
-                start = 0;
-            }
-            if (cap - end < READ_CHUNK) {
-                unsigned char *nb = (unsigned char *)xalloc(cap * 2);
-                mm_copy(nb, cap * 2, buf, end);
-                mm_free(buf);
-                buf = nb;
-                cap *= 2;
-            }
-            k = sy_read(fd, buf + end, READ_CHUNK);
-            if (k < 0) {
-                if (!g_s) sy_eprintf("%s: %s: read error\n", g_prog, name);
-                err = 1;
-                break;
-            }
-            if (k == 0) eof = 1;
-            end += k;
-            continue;
+        long last = end, k;
+        int r = 0;
+        while (last > start && buf[last - 1] != '\n') last--;
+        if (last > start) {
+            r = search_lines(buf, start, last);
+            start = last;
+        } else if (eof && start < end) {
+            r = search_lines(buf, start, end);
+            start = end;
         }
-        if (nl < 0 && start >= end) break;
-        {
-            long n = (nl < 0 ? end : nl) - start;
-            int r;
-            lineno++;
-            r = selected(buf + start, n, name);
-            if (r < 0) { err = 1; break; }
-            if (r) {
-                g_selected = 1;
-                if (g_q) finish(0);
-                if (g_l) {
-                    out_z(name);
-                    out_add("\n", 1);
-                    break;
-                }
-                count++;
-                if (!g_c) {
-                    if (g_multi) { out_z(name); out_add(":", 1); }
-                    if (g_n) { out_num(lineno); out_add(":", 1); }
-                    out_add(buf + start, n);
-                    out_add("\n", 1);
-                }
-            }
-            start = nl < 0 ? end : nl + 1;
+        if (r < 0) { err = 1; break; }
+        if (r > 0 || (eof && start >= end)) break;
+        if (eof) continue;   /* the last line, without a newline */
+        if (start > 0) {
+            mm_move(buf, cap, buf + start, end - start);
+            end -= start;
+            start = 0;
         }
+        if (cap - end < READ_CHUNK) {
+            unsigned char *nb = (unsigned char *)xalloc(cap * 2 + READ_PAD);
+            mm_copy(nb, cap * 2, buf, end);
+            mm_free(buf);
+            buf = nb;
+            cap *= 2;
+        }
+        k = sy_read(fd, buf + end, READ_CHUNK);
+        if (k < 0) {
+            if (!g_s) sy_eprintf("%s: %s: read error\n", g_prog, name);
+            err = 1;
+            break;
+        }
+        if (k == 0) eof = 1;
+        end += k;
     }
     if (g_c && !g_l) {
         if (g_multi) { out_z(name); out_add(":", 1); }
-        out_num(count);
+        out_num(g_count);
         out_add("\n", 1);
     }
     return err ? -1 : 0;
@@ -522,6 +812,11 @@ int main(int argc, char **argv) {
         i++;
     }
     for (k = 0; k < g_npats; k++) compile(&g_pats[k]);
+    g_needles = g_npats > 0;
+    for (k = 0; k < g_npats; k++) {
+        set_needle(&g_pats[k]);
+        if (!g_pats[k].nd) g_needles = 0;
+    }
     g_multi = argc - i > 1 && !g_q;
     if (i >= argc) search_path("-");
     else for (; i < argc; i++) search_path(argv[i]);

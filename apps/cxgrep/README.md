@@ -73,33 +73,58 @@ Where the standard leaves a choice:
 
 - **Back-reference lines:** a line searched by a pattern with back-references can be at most 65536 bytes, with the library's state and work limits. A longer or too complex line is an error for that file.
 - **Multibyte locales:** not implemented; bytes are characters. `-i` folds ASCII only.
-- **Speed:** cxgrep is a plain line-at-a-time matcher.
 
-Speed against GNU grep 3.x, on 60 MB of `.cx` sources (1.35 million lines, `LC_ALL=C`, best of three runs, same counts from both). These figures are informational only:
+## Speed
 
-| Pattern | cxgrep | GNU grep | Ratio |
-| --- | --- | --- | --- |
-| `static` | 0.57 s | 0.08 s | 7.2 |
-| `[0-9][0-9][0-9]` | 2.08 s | 0.08 s | 25.7 |
-| `-E 'while\|switch'` | 2.77 s | 0.08 s | 34.6 |
-| `-i RETURN` | 0.94 s | 0.08 s | 12.2 |
-| `-v -c x` | 0.55 s | 0.08 s | 6.5 |
-| `-F` five words | 1.35 s | 0.08 s | 17.1 |
-| `^#pragma` | 0.61 s | 0.07 s | 8.4 |
-| `zzqqzz` (no match) | 0.55 s | 0.10 s | 5.7 |
-| `\(ab\)\1` | 3.57 s | 0.08 s | 47 |
+The input is read 1 MiB at a time, and each read's complete lines are searched as one block.
 
-- **Fixed per-line cost:** the no-match literal (0.55 s) shows the cost of splitting lines and calling the matcher for each line.
-- **Without a required literal** (the class, the alternation), the engine runs on every line.
+- **Needles:** each pattern may have a needle, a byte string that every line it matches contains:
+  - for `-F`, the string itself;
+  - for an RE, the required literal of `pkgs/regex`'s prefilter;
+  - for a back-reference pattern, the literal of its pre-test;
+  - in each case, at most the first 64 bytes.
+- **Block search:** when every pattern has a needle, the block is searched for the needles, not line by line. Lines with no needle are never matched: they are only counted (`-n`, `-v -c`) or copied (`-v`).
+- **Matching:** only a line that holds a needle is matched. When the needle is the whole pattern (a fixed string, or an RE that is one literal) and there is no `-x`, the line is selected without running the matcher.
+- **How a needle is found:** the counts of the first 64 KiB of input pick the needle's rarest byte.
+  - If that byte is rarer than 1 in 256, it is looked for 32 bytes at a time (64-bit words, with a zero-byte test that may flag extra bytes but never misses one); each flag is then checked.
+  - Otherwise the needle is found with Horspool.
+  - A one-byte needle is found a word at a time.
+  - Under `-i`, OR 0x20 folds both cases of a letter.
+- **Without needles:** when a pattern has no needle (a class, an alternation, a null pattern), every line is matched. Line ends are still found a word at a time.
+- **Output modes:** `-c`, `-l` and `-q` never build an output line.
+
+Speed against GNU grep 3.x on 60 MB of `.cx` sources (1.35 million lines, `LC_ALL=C`). Both write their output to a file, because GNU grep stops at the first match when its output is `/dev/null`.
+
+The host was shared, with a load of 10 to 20, so the figures are the lowest CPU time (user plus system) of five runs, and both programs printed the same counts. Times are in milliseconds. The figures are informational only:
+
+| Pattern | M1 (line at a time) | M2 (needles) | GNU grep | M2 / GNU |
+| --- | --- | --- | --- | --- |
+| `static` | 484 | 131 | 61 | 2.1 |
+| `zzqqzz` (no match) | 437 | 56 | 25 | 2.2 |
+| `-i RETURN` | 911 | 204 | 101 | 2.0 |
+| `-F` five words | 1339 | 606 | 212 | 2.8 |
+| `^#pragma` | 521 | 137 | 55 | 2.4 |
+| `-v -c x` | 423 | 236 | 58 | 4.0 |
+| `-n static` | 518 | 257 | 85 | 3.0 |
+| `[0-9][0-9][0-9]` | 1903 | 1863 | 117 | 15.9 |
+| `-E 'while\|switch'` | 2669 | 2640 | 57 | 46.3 |
+| `\(ab\)\1` | 3250 | 3082 | 70 | 44.0 |
+
+Where the rest of the time goes:
+- **No match:** the time is the read plus the 32-byte scan. GNU grep scans with vector instructions. The same scan loop takes 28 ms built by cx, 17 ms with gcc -O0 and 11 ms with gcc -O2.
+- **`-F` with several words:** each word is searched on its own.
+- **`-n`:** the skipped lines are counted.
+- **Patterns without a needle:** the class and the alternation still match line by line in the engine.
 - **Back-references:** before the `.*` pre-test they took 85 s.
 
 ## Verification
 
-- **Table suite:** `cx apps/cxgrep/tests/check-cxgrep.cx --` builds `cxgrep` and runs about 140 table cases, whose expected results come from the standard's text.
+- **Table suite:** `cx apps/cxgrep/tests/check-cxgrep.cx --` builds `cxgrep` and runs 159 checks: 145 table cases, whose expected results come from the standard's text, and generated inputs.
   - **Matchers:** BRE (with back-references and the pre-test), ERE and `-F`, each with `-i`, `-x` and `-v`.
   - **Patterns:** null patterns, and pattern lists from `-e`, `-f` and the operand.
   - **Output and files:** `-c` `-l` `-q` `-n` `-s` and their combinations, file name prefixes, standard input and `-`.
   - **Input edges:** a line without a newline, NUL and high bytes, a line over the back-reference cap.
+  - **Needle searches:** a rare needle at the start and at the very end of the input, with `-i` and `-n`; Horspool shifts for uppercase input; one-byte needles; a fixed string longer than its needle; two needles in order; `-x`, which a needle alone never satisfies; `-v`, `-c` and `-n` over skipped lines; lines across the 1 MiB reads.
   - **Exit and syntax:** errors and exit statuses, option syntax, and the standard's examples.
 - **GNU grep comparison:** when `/usr/bin/grep` exists, the same table is run with it, and the agreement is printed as a `RECORD` line only. With GNU grep 3.x the differences are:
   - error messages;
