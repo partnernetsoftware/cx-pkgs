@@ -121,6 +121,13 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 `l` 折行，脚本错误带行列号。正则由 `pkgs/regex` 提供（最左最长区间与子匹配区间）。详见 [apps/cxsed/README.md](apps/cxsed/README.md)。
 验证：`cx apps/cxsed/tests/check-cxsed.cx --`（离线）。
 
+### cxsort 应用
+
+`apps/cxsort` 是按 IEEE Std 1003.1-2024 规范原文实现的 POSIX sort：`cxsort [-m] [-o output] [-bdfinrsu] [-t char] [-k keydef]... [file...]` 与 `cxsort -c|-C`。
+实现多个带字符偏移与逐键 `b d f i n r` 修饰的 `-k` 键、`-t` 与默认空白字段、任意长度的精确 `-n`、按字节的最终比较（随 `-r` 反转）、`-u`、`-c`/`-C`、`-m`，`-o` 可指向输入文件。
+排序稳定（`-s` 去掉最终比较）。大输入按 `-S` 字节分段排序写入 `$TMPDIR`，每次归并 16 路；退出及收到信号时删除临时段。按字节计字符（C locale）。详见 [apps/cxsort/README.md](apps/cxsort/README.md)。
+验证：`cx apps/cxsort/tests/check-cxsort.cx --`（离线）。
+
 ### toolfuzz 应用
 
 `apps/toolfuzz` 是 cxawk、cxsed、cxbuild 的可复现模糊测试器：同一种子 S 的第 K 个用例总是同一份程序、脚本或 makefile，

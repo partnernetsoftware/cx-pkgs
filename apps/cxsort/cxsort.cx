@@ -1,0 +1,912 @@
+/* apps/cxsort/cxsort.cx -- POSIX sort (IEEE Std 1003.1-2024, "sort"), written from the text of
+ * the standard only.
+ *
+ *   cxsort [-m] [-o output] [-bdfinrsu] [-t char] [-k keydef]... [-S size] [file...]
+ *   cxsort [-c|-C] [-bdfinrsu] [-t char] [-k keydef]... [file]
+ *
+ * - Keys: -k field_start[type][,field_end[type]] with .character offsets and the b d f i n r
+ *   modifiers; global -b -d -f -i -n -r apply to keys without modifiers; at most KEYS_MAX keys.
+ *   Fields: each -t char separates (not part of a field), or by default a field is a maximal run
+ *   of non-blanks with the blanks before it.
+ * - Order: keys in command-line order; lines whose keys compare equal are compared byte by byte
+ *   as whole lines (with the global -r), except with -u or -s.  The C locale: bytes are
+ *   characters and collate by value.  -n: optional blanks, optional '-', digits with an optional
+ *   '.', by arithmetic value (exact, any length).
+ * - The sort is stable (merge sort; runs merge in input order), so -u keeps the first line of
+ *   each set of equal keys and -s keeps equal lines in input order.
+ * - Large input: lines are gathered up to -S bytes (default DEFAULT_BUFFER), each such run is
+ *   sorted and written to a temporary directory under $TMPDIR, and the runs are merged FANIN at
+ *   a time.  Temporary files are removed at exit and on SIGINT/SIGTERM/SIGHUP/SIGPIPE.
+ * - -o may name an input: all input is read before the output is opened (with -m, an input that
+ *   is the output file is copied to a temporary file first).
+ * - -c/-C check one input; disorder (or, with -u, an equal key) gives exit 1, with -c a message
+ *   "cxsort: FILE:LINE: disorder: TEXT" on stderr.
+ * Exit: 0; 1 for disorder under -c/-C; 2 for a usage error or an input, output or memory error. */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.sig
+
+enum {
+    KEYS_MAX = 64,          /* -k options */
+    FANIN = 16,             /* sources merged at once */
+    READ_CHUNK = 65536,     /* bytes read per call */
+    OUT_BLOCK = 65536,      /* output buffer */
+    EXIT_DISORDER = 1,
+    EXIT_TROUBLE = 2
+};
+
+#define DEFAULT_BUFFER (64L << 20)   /* line bytes per in-memory run */
+#define MIN_BUFFER 64L               /* smallest -S */
+
+/* ---------------------------------------------------------------- state */
+
+typedef struct {
+    long sf, sc;            /* start: field (1-based), character in it (1-based) */
+    long ef, ec;            /* end: field (0: end of line), character (0: end of the field) */
+    int sb, eb;             /* skip leading blanks before counting characters */
+    int d, f, i, n, r;
+    int mods;               /* a modifier was attached */
+} skey;
+
+static skey g_key[KEYS_MAX];
+static int g_nkey;          /* keys compared (with no -k, the one whole-line key) */
+static int g_explicit;      /* -k given: spans are cached per line */
+static int g_gb, g_gd, g_gf, g_gi, g_gn, g_gr;
+static int g_tab = -1;
+static int g_unique, g_stable, g_check, g_merge;
+static const char *g_outpath;
+static long g_bufsize = DEFAULT_BUFFER;
+
+static char g_tmpdir[4096];  /* "" until the first temporary file */
+static long g_ntmp;          /* temporary names handed out: tmpdir/t0 .. t<g_ntmp-1> */
+
+/* ---------------------------------------------------------------- errors and cleanup */
+
+static long zlen(const char *s) { return tx_len(s, 1L << 30); }
+static int eq(const char *a, const char *b) { return tx_eqz(a, b); }
+
+static void tmp_name(long k, char *dst, long cap) { tx_fmt(dst, cap, "%s/t%ld", g_tmpdir, k); }
+
+static void cleanup(void) {
+    long k;
+    char p[4200];
+    if (!g_tmpdir[0]) return;
+    for (k = 0; k < g_ntmp; k++) { tmp_name(k, p, sizeof p); sy_unlink(p); }
+    sy_rmdir(g_tmpdir);
+    g_tmpdir[0] = 0;
+}
+
+static void on_signal(int sig) {
+    cleanup();
+    sy_exit(128 + sig);
+}
+
+static void die(const char *msg, const char *arg, int err) {
+    if (arg && err) sy_eprintf("cxsort: %s %s (err=%d)\n", msg, arg, err);
+    else if (arg) sy_eprintf("cxsort: %s %s\n", msg, arg);
+    else sy_eprintf("cxsort: %s\n", msg);
+    cleanup();
+    sy_exit(EXIT_TROUBLE);
+}
+
+static void usage(const char *msg, const char *arg) {
+    if (arg) sy_eprintf("cxsort: %s: %s\n", msg, arg);
+    else sy_eprintf("cxsort: %s\n", msg);
+    sy_eprintf("usage: cxsort [-m] [-o output] [-bdfinrsu] [-t char] [-k keydef]... [-S size] [file...]\n"
+               "       cxsort [-c|-C] [-bdfinrsu] [-t char] [-k keydef]... [file]\n");
+    sy_exit(EXIT_TROUBLE);
+}
+
+static void *xalloc(long n) {
+    void *p = mm_alloc(n > 0 ? n : 1);
+    if (!p) die("out of memory", 0, 0);
+    return p;
+}
+
+static void *xgrow(void *p, long n) {
+    void *q = mm_grow(p, n > 0 ? n : 1);
+    if (!q) die("out of memory", 0, 0);
+    return q;
+}
+
+/* A fresh temporary file name (the directory is made on first use). */
+static long tmp_new(char *dst, long cap) {
+    if (!g_tmpdir[0]) {
+        int rc = sy_mkdtemp(sy_tmpdir(), "cxsort-", g_tmpdir, sizeof g_tmpdir);
+        if (rc != 0) { g_tmpdir[0] = 0; die("cannot make a temporary directory in", sy_tmpdir(), rc); }
+    }
+    tmp_name(g_ntmp, dst, cap);
+    return g_ntmp++;
+}
+
+/* ---------------------------------------------------------------- comparison */
+
+static int is_blank(int c) { return c == ' ' || c == '\t'; }
+static int is_alnum(int c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+
+/* Offset where field F (1-based) begins; N when the line has fewer fields. */
+static long field_begin(const unsigned char *p, long n, long f) {
+    long pos = 0;
+    if (g_tab >= 0) {
+        while (--f > 0) {
+            while (pos < n && p[pos] != g_tab) pos++;
+            if (pos >= n) return n;
+            pos++;
+        }
+        return pos;
+    }
+    while (--f > 0) {
+        while (pos < n && is_blank(p[pos])) pos++;
+        while (pos < n && !is_blank(p[pos])) pos++;
+    }
+    return pos;
+}
+
+/* Offset just after the last character of field F. */
+static long field_end(const unsigned char *p, long n, long f) {
+    long pos = field_begin(p, n, f);
+    if (g_tab >= 0) {
+        while (pos < n && p[pos] != g_tab) pos++;
+        return pos;
+    }
+    while (pos < n && is_blank(p[pos])) pos++;
+    while (pos < n && !is_blank(p[pos])) pos++;
+    return pos;
+}
+
+/* The key K of line P (N bytes) as [*S, *E). */
+static void key_span(const unsigned char *p, long n, const skey *k, long *s_out, long *e_out) {
+    long s = field_begin(p, n, k->sf), e;
+    if (k->sb) while (s < n && is_blank(p[s])) s++;
+    s += k->sc - 1;
+    if (s > n) s = n;
+    if (k->ef == 0) e = n;
+    else if (k->ec == 0) e = field_end(p, n, k->ef);
+    else {
+        e = field_begin(p, n, k->ef);
+        if (k->eb) while (e < n && is_blank(p[e])) e++;
+        e += k->ec;
+        if (e > n) e = n;
+    }
+    if (e < s) e = s;
+    *s_out = s;
+    *e_out = e;
+}
+
+static void spans_of(const unsigned char *p, long n, long *sp) {
+    int i;
+    for (i = 0; i < g_nkey; i++) key_span(p, n, &g_key[i], &sp[2 * i], &sp[2 * i + 1]);
+}
+
+static int cmp_bytes(const unsigned char *a, long an, const unsigned char *b, long bn) {
+    long m = an < bn ? an : bn;
+    int c = m > 0 ? mm_cmp(a, b, m) : 0;
+    if (c) return c < 0 ? -1 : 1;
+    return an < bn ? -1 : an > bn ? 1 : 0;
+}
+
+/* An initial numeric string: [blanks][-]digits[.digits]. */
+typedef struct {
+    int neg, zero;
+    const unsigned char *ip; long il;     /* integer digits without leading zeros */
+    const unsigned char *fp; long fl;     /* fraction digits without trailing zeros */
+} num_t;
+
+static void num_parse(const unsigned char *p, long n, num_t *v) {
+    long i = 0, b;
+    while (i < n && is_blank(p[i])) i++;
+    v->neg = i < n && p[i] == '-';
+    if (v->neg) i++;
+    while (i < n && p[i] == '0') i++;
+    b = i;
+    while (i < n && p[i] >= '0' && p[i] <= '9') i++;
+    v->ip = p + b;
+    v->il = i - b;
+    v->fp = p + i;
+    v->fl = 0;
+    if (i < n && p[i] == '.') {
+        i++;
+        b = i;
+        while (i < n && p[i] >= '0' && p[i] <= '9') i++;
+        v->fp = p + b;
+        v->fl = i - b;
+        while (v->fl > 0 && v->fp[v->fl - 1] == '0') v->fl--;
+    }
+    v->zero = v->il == 0 && v->fl == 0;
+}
+
+static int cmp_num(const unsigned char *a, long an, const unsigned char *b, long bn) {
+    num_t x, y;
+    int sx, sy, m;
+    long k, fm;
+    num_parse(a, an, &x);
+    num_parse(b, bn, &y);
+    sx = x.zero ? 0 : x.neg ? -1 : 1;
+    sy = y.zero ? 0 : y.neg ? -1 : 1;
+    if (sx != sy) return sx < sy ? -1 : 1;
+    if (sx == 0) return 0;
+    if (x.il != y.il) m = x.il < y.il ? -1 : 1;
+    else {
+        m = 0;
+        for (k = 0; k < x.il && !m; k++) if (x.ip[k] != y.ip[k]) m = x.ip[k] < y.ip[k] ? -1 : 1;
+        fm = x.fl < y.fl ? x.fl : y.fl;
+        for (k = 0; k < fm && !m; k++) if (x.fp[k] != y.fp[k]) m = x.fp[k] < y.fp[k] ? -1 : 1;
+        if (!m && x.fl != y.fl) m = x.fl < y.fl ? -1 : 1;
+    }
+    return sx < 0 ? -m : m;
+}
+
+static int ignored(int c, int d, int i) {
+    if (d && !is_blank(c) && !is_alnum(c)) return 1;
+    if (i && (c < 0x20 || c > 0x7e)) return 1;
+    return 0;
+}
+
+static int fold(int c) { return c >= 'a' && c <= 'z' ? c - 32 : c; }
+
+static int cmp_text(const unsigned char *a, long an, const unsigned char *b, long bn, int d, int f, int i) {
+    long x = 0, y = 0;
+    for (;;) {
+        int ca, cb;
+        while (x < an && ignored(a[x], d, i)) x++;
+        while (y < bn && ignored(b[y], d, i)) y++;
+        if (x == an || y == bn) break;
+        ca = f ? fold(a[x]) : a[x];
+        cb = f ? fold(b[y]) : b[y];
+        if (ca != cb) return ca < cb ? -1 : 1;
+        x++;
+        y++;
+    }
+    return (x < an) - (y < bn);
+}
+
+static int cmp_key(const skey *k, const unsigned char *a, long an, const unsigned char *b, long bn) {
+    if (k->n) return cmp_num(a, an, b, bn);
+    if (k->d || k->f || k->i) return cmp_text(a, an, b, bn, k->d, k->f, k->i);
+    return cmp_bytes(a, an, b, bn);
+}
+
+/* Set when the only key is the whole line without modifiers other than r: lines then compare
+ * as bytes and the byte-wise last resort cannot add anything. */
+static int g_plain;
+
+/* Order of two lines; SA/SB are their cached key spans or 0. */
+static int cmp_lines(const unsigned char *a, long an, const long *sa, const unsigned char *b, long bn, const long *sb) {
+    int i, c;
+    if (g_plain) {
+        c = cmp_bytes(a, an, b, bn);
+        return g_gr ? -c : c;
+    }
+    for (i = 0; i < g_nkey; i++) {
+        const skey *k = &g_key[i];
+        long as, ae, bs, be;
+        if (sa) { as = sa[2 * i]; ae = sa[2 * i + 1]; } else key_span(a, an, k, &as, &ae);
+        if (sb) { bs = sb[2 * i]; be = sb[2 * i + 1]; } else key_span(b, bn, k, &bs, &be);
+        c = cmp_key(k, a + as, ae - as, b + bs, be - bs);
+        if (c) return k->r ? -c : c;
+    }
+    if (g_unique || g_stable) return 0;
+    c = cmp_bytes(a, an, b, bn);
+    return g_gr ? -c : c;
+}
+
+/* ---------------------------------------------------------------- output */
+
+typedef struct {
+    int fd;
+    unsigned char buf[OUT_BLOCK];
+    long n;
+    const char *name;
+} writer;
+
+static writer g_w;
+
+static void w_flush(writer *w) {
+    int rc;
+    if (w->n == 0) return;
+    rc = sy_write_all(w->fd, w->buf, w->n);
+    if (rc < 0) die("write error on", w->name, rc);
+    w->n = 0;
+}
+
+static void w_line(writer *w, const unsigned char *p, long n) {
+    if (n + 1 > OUT_BLOCK - w->n) {
+        w_flush(w);
+        if (n + 1 > OUT_BLOCK) {
+            int rc = n > 0 ? sy_write_all(w->fd, p, n) : 0;
+            if (rc < 0) die("write error on", w->name, rc);
+            w->buf[w->n++] = '\n';
+            return;
+        }
+    }
+    if (n > 0) mm_copy(w->buf + w->n, OUT_BLOCK - w->n, p, n);
+    w->n += n;
+    w->buf[w->n++] = '\n';
+}
+
+static void w_open_file(writer *w, const char *path) {
+    int fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) die("cannot open for writing", path, fd);
+    w->fd = fd;
+    w->n = 0;
+    w->name = path;
+}
+
+static void w_close(writer *w) {
+    w_flush(w);
+    if (w->fd > 2) {
+        int rc = sy_close(w->fd);
+        if (rc != 0) die("cannot close", w->name, rc);
+    }
+    w->fd = -1;
+}
+
+/* The final output: -o OUTPUT or standard output. */
+static void out_open(void) {
+    if (g_outpath) w_open_file(&g_w, g_outpath);
+    else { g_w.fd = 1; g_w.n = 0; g_w.name = "standard output"; }
+}
+
+/* -u: lines written so far, for the next comparison (the last one is kept). */
+typedef struct { mg_buf b; long sp[2 * KEYS_MAX]; int have; } lastline;
+
+static int uniq_skip(lastline *l, const unsigned char *p, long n, const long *sp) {
+    if (!g_unique) return 0;
+    if (l->have && cmp_lines((const unsigned char *)l->b.data, l->b.len, g_explicit ? l->sp : 0, p, n, sp) == 0) return 1;
+    l->b.len = 0;
+    if (n > 0 && mg_append(&l->b, p, n) != 0) die("out of memory", 0, 0);
+    if (g_explicit) spans_of((const unsigned char *)l->b.data, l->b.len, l->sp);
+    l->have = 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- in-memory runs */
+
+static unsigned char *g_base;   /* line bytes of the current run */
+static long g_cap, g_used;
+static long *g_off, *g_len;     /* per line */
+static long *g_sp;              /* per line, 2 * g_nkey spans (with -k) */
+static long g_nrec, g_reccap;
+static long *g_idx, *g_tmpidx;
+static long g_idxcap;
+
+static char **g_runs;           /* temporary run files, in input order */
+static long g_nruns, g_runcap;
+
+static void rec_add(long off, long n) {
+    if (g_nrec == g_reccap) {
+        g_reccap = g_reccap ? g_reccap * 2 : 1024;
+        g_off = (long *)xgrow(g_off, g_reccap * (long)sizeof(long));
+        g_len = (long *)xgrow(g_len, g_reccap * (long)sizeof(long));
+    }
+    g_off[g_nrec] = off;
+    g_len[g_nrec] = n;
+    g_nrec++;
+}
+
+static int cmp_idx(long x, long y) {
+    const long *sx = 0, *sy = 0;
+    if (g_explicit) {
+        sx = &g_sp[x * 2 * g_nkey];
+        sy = &g_sp[y * 2 * g_nkey];
+    }
+    return cmp_lines(&g_base[g_off[x]], g_len[x], sx, &g_base[g_off[y]], g_len[y], sy);
+}
+
+/* Stable merge sort of A[0..N) using T as scratch. */
+static void msort(long *a, long *t, long n) {
+    long h, i, j, k;
+    if (n <= 12) {
+        for (i = 1; i < n; i++) {
+            long v = a[i];
+            for (j = i; j > 0 && cmp_idx(a[j - 1], v) > 0; j--) a[j] = a[j - 1];
+            a[j] = v;
+        }
+        return;
+    }
+    h = n / 2;
+    msort(a, t, h);
+    msort(a + h, t, n - h);
+    if (cmp_idx(a[h - 1], a[h]) <= 0) return;
+    mm_copy(t, h * (long)sizeof(long), a, h * (long)sizeof(long));
+    i = 0; j = h; k = 0;
+    while (i < h && j < n) {
+        if (cmp_idx(a[j], t[i]) < 0) a[k++] = a[j++];
+        else a[k++] = t[i++];
+    }
+    while (i < h) a[k++] = t[i++];
+}
+
+/* Sort the current run's lines into g_idx. */
+static void run_sort(void) {
+    long i;
+    if (g_nrec > g_idxcap) {
+        g_idxcap = g_nrec;
+        g_idx = (long *)xgrow(g_idx, g_idxcap * (long)sizeof(long));
+        g_tmpidx = (long *)xgrow(g_tmpidx, (g_idxcap / 2 + 1) * (long)sizeof(long));
+    }
+    if (g_explicit) {
+        g_sp = (long *)xgrow(g_sp, (g_nrec ? g_nrec : 1) * 2 * g_nkey * (long)sizeof(long));
+        for (i = 0; i < g_nrec; i++) spans_of(&g_base[g_off[i]], g_len[i], &g_sp[i * 2 * g_nkey]);
+    }
+    for (i = 0; i < g_nrec; i++) g_idx[i] = i;
+    msort(g_idx, g_tmpidx, g_nrec);
+}
+
+/* Write the sorted run to W (with -u, the first line of each set of equal keys). */
+static void run_write(writer *w) {
+    lastline l;
+    long i;
+    mg_init(&l.b);
+    l.have = 0;
+    for (i = 0; i < g_nrec; i++) {
+        long x = g_idx[i];
+        const long *sp = g_explicit ? &g_sp[x * 2 * g_nkey] : 0;
+        if (uniq_skip(&l, &g_base[g_off[x]], g_len[x], sp)) continue;
+        w_line(w, &g_base[g_off[x]], g_len[x]);
+    }
+    mg_free(&l.b);
+}
+
+static void run_push(const char *path) {
+    if (g_nruns == g_runcap) {
+        g_runcap = g_runcap ? g_runcap * 2 : 16;
+        g_runs = (char **)xgrow(g_runs, g_runcap * (long)sizeof(char *));
+    }
+    g_runs[g_nruns] = (char *)xalloc(zlen(path) + 1);
+    mm_copy(g_runs[g_nruns], zlen(path) + 1, path, zlen(path) + 1);
+    g_nruns++;
+}
+
+/* Sort the complete lines gathered so far into a new temporary run; keep the partial line
+ * [LSTART, g_used) at the start of the buffer. */
+static void run_spill(long *lstart, long *scan) {
+    static writer w;
+    char path[4200];
+    long keep = g_used - *lstart;
+    tmp_new(path, sizeof path);
+    run_sort();
+    w_open_file(&w, path);
+    run_write(&w);
+    w_close(&w);
+    run_push(path);
+    g_nrec = 0;
+    if (keep > 0) mm_move(g_base, g_cap, &g_base[*lstart], keep);
+    g_used = keep;
+    *scan -= *lstart;
+    *lstart = 0;
+}
+
+static long rec_bytes(void) { return g_nrec * (long)sizeof(long) * (3 + (g_explicit ? 2 * g_nkey : 0)); }
+
+static int open_input(const char *path) {
+    int fd;
+    if (eq(path, "-")) return 0;
+    fd = sy_open(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) die("cannot open", path, fd);
+    return fd;
+}
+
+/* Read all of FD into the current run, spilling runs when the buffer is full. */
+static void read_all(int fd, const char *name) {
+    long lstart = g_used, scan = g_used;
+    for (;;) {
+        long r, j;
+        if (g_used == g_cap) {
+            if (g_cap >= g_bufsize && lstart > 0) run_spill(&lstart, &scan);
+            else {
+                long nc = g_cap ? g_cap * 2 : READ_CHUNK;
+                if (g_cap < g_bufsize && nc > g_bufsize) nc = g_bufsize;
+                if (nc <= g_cap) nc = g_cap * 2;
+                g_base = (unsigned char *)xgrow(g_base, nc);
+                g_cap = nc;
+            }
+            continue;
+        }
+        r = sy_read(fd, &g_base[g_used], g_cap - g_used < READ_CHUNK ? g_cap - g_used : READ_CHUNK);
+        if (r < 0) die("cannot read", name, (int)r);
+        if (r == 0) {
+            if (lstart < g_used) {   /* an incomplete last line gets its newline on output */
+                rec_add(lstart, g_used - lstart);
+                lstart = g_used;
+            }
+            return;
+        }
+        g_used += r;
+        for (j = scan; j < g_used; j++) {
+            if (g_base[j] != '\n') continue;
+            rec_add(lstart, j - lstart);
+            lstart = j + 1;
+        }
+        scan = g_used;
+        if (rec_bytes() > g_bufsize && g_nrec > 1) run_spill(&lstart, &scan);
+    }
+}
+
+/* ---------------------------------------------------------------- merging */
+
+typedef struct {
+    int fd;
+    const char *name;
+    unsigned char *buf;
+    long cap, pos, len;
+    int eof;
+    const unsigned char *line;
+    long n, lineno;
+    int have;
+    long sp[2 * KEYS_MAX];
+} reader;
+
+static void rd_open(reader *r, const char *path, const char *name) {
+    r->fd = open_input(path);
+    r->name = name;
+    r->cap = READ_CHUNK;
+    r->buf = (unsigned char *)xalloc(r->cap);
+    r->pos = r->len = 0;
+    r->eof = 0;
+    r->have = 0;
+    r->lineno = 0;
+}
+
+static void rd_close(reader *r) {
+    if (r->fd > 0) sy_close(r->fd);
+    r->fd = -1;
+    mm_free(r->buf);
+    r->buf = 0;
+}
+
+/* Advance to the next line; r->have is 0 at the end. */
+static void rd_next(reader *r) {
+    for (;;) {
+        long j;
+        for (j = r->pos; j < r->len; j++) if (r->buf[j] == '\n') break;
+        if (j < r->len) {
+            r->line = r->buf + r->pos;
+            r->n = j - r->pos;
+            r->pos = j + 1;
+            break;
+        }
+        if (r->eof) {
+            if (r->pos == r->len) { r->have = 0; return; }
+            r->line = r->buf + r->pos;
+            r->n = r->len - r->pos;
+            r->pos = r->len;
+            break;
+        }
+        if (r->pos > 0) {
+            if (r->len > r->pos) mm_move(r->buf, r->cap, r->buf + r->pos, r->len - r->pos);
+            r->len -= r->pos;
+            r->pos = 0;
+        }
+        if (r->len == r->cap) {
+            r->cap *= 2;
+            r->buf = (unsigned char *)xgrow(r->buf, r->cap);
+        }
+        {
+            long k = sy_read(r->fd, r->buf + r->len, r->cap - r->len);
+            if (k < 0) die("cannot read", r->name, (int)k);
+            if (k == 0) r->eof = 1;
+            r->len += k;
+        }
+    }
+    r->have = 1;
+    r->lineno++;
+    if (g_explicit) spans_of(r->line, r->n, r->sp);
+}
+
+/* Merge SRC[0..N) (paths) into W; ties go to the earlier source. */
+static void merge_into(char **src, long n, writer *w) {
+    reader rd[FANIN];
+    lastline l;
+    long i;
+    mg_init(&l.b);
+    l.have = 0;
+    for (i = 0; i < n; i++) {
+        rd_open(&rd[i], src[i], eq(src[i], "-") ? "standard input" : src[i]);
+        rd_next(&rd[i]);
+    }
+    for (;;) {
+        long best = -1;
+        for (i = 0; i < n; i++) {
+            if (!rd[i].have) continue;
+            if (best < 0 || cmp_lines(rd[i].line, rd[i].n, g_explicit ? rd[i].sp : 0,
+                                      rd[best].line, rd[best].n, g_explicit ? rd[best].sp : 0) < 0) best = i;
+        }
+        if (best < 0) break;
+        if (!uniq_skip(&l, rd[best].line, rd[best].n, g_explicit ? rd[best].sp : 0))
+            w_line(w, rd[best].line, rd[best].n);
+        rd_next(&rd[best]);
+    }
+    for (i = 0; i < n; i++) rd_close(&rd[i]);
+    mg_free(&l.b);
+}
+
+static int is_tmp(const char *p) {
+    long n = zlen(g_tmpdir);
+    return n > 0 && tx_same(p, n, g_tmpdir, n) && p[n] == '/';
+}
+
+/* Merge LIST[0..N) to the final output, FANIN at a time; temporary sources are removed. */
+static void merge_all(char **list, long n) {
+    while (n > FANIN) {
+        long g, m = 0;
+        for (g = 0; g < n; g += FANIN) {
+            long k = n - g < FANIN ? n - g : FANIN, i;
+            char path[4200];
+            static writer w;
+            if (k == 1) { list[m++] = list[g]; continue; }
+            tmp_new(path, sizeof path);
+            w_open_file(&w, path);
+            merge_into(list + g, k, &w);
+            w_close(&w);
+            for (i = g; i < g + k; i++) if (is_tmp(list[i])) sy_unlink(list[i]);
+            list[m] = (char *)xalloc(zlen(path) + 1);
+            mm_copy(list[m], zlen(path) + 1, path, zlen(path) + 1);
+            m++;
+        }
+        n = m;
+    }
+    out_open();
+    merge_into(list, n, &g_w);
+    w_close(&g_w);
+}
+
+/* ---------------------------------------------------------------- modes */
+
+static int same_file(const char *a, const char *b) {
+    sy_stat_t x, y;
+    if (eq(a, "-") || eq(b, "-")) return 0;
+    if (sy_stat(a, &x) != 0 || sy_stat(b, &y) != 0) return 0;
+    return x.kind == 'f' && y.kind == 'f' && x.ino == y.ino && x.dev == y.dev;
+}
+
+static int do_sort(char **files, long nf) {
+    long i;
+    for (i = 0; i < nf; i++) {
+        int fd = open_input(files[i]);
+        read_all(fd, eq(files[i], "-") ? "standard input" : files[i]);
+        if (fd > 0) sy_close(fd);
+    }
+    if (g_nruns == 0) {
+        run_sort();
+        out_open();
+        run_write(&g_w);
+        w_close(&g_w);
+        return 0;
+    }
+    if (g_nrec > 0) {
+        long ls = g_used, sc = g_used;
+        run_spill(&ls, &sc);
+    }
+    mm_free(g_base); g_base = 0; g_cap = g_used = 0;
+    mm_free(g_off); mm_free(g_len); mm_free(g_sp); mm_free(g_idx); mm_free(g_tmpidx);
+    g_off = g_len = g_sp = g_idx = g_tmpidx = 0;
+    merge_all(g_runs, g_nruns);
+    return 0;
+}
+
+static int do_merge(char **files, long nf) {
+    long i;
+    if (g_outpath) {
+        for (i = 0; i < nf; i++) {
+            if (same_file(files[i], g_outpath)) {
+                char path[4200];
+                int rc;
+                tmp_new(path, sizeof path);
+                rc = sy_copy(files[i], path, 0600);
+                if (rc != 0) die("cannot copy", files[i], rc);
+                files[i] = (char *)xalloc(zlen(path) + 1);
+                mm_copy(files[i], zlen(path) + 1, path, zlen(path) + 1);
+            }
+        }
+    }
+    for (i = 0; i < nf; i++) {   /* every input must open before any output */
+        if (!eq(files[i], "-")) {
+            int fd = open_input(files[i]);
+            sy_close(fd);
+        }
+    }
+    merge_all(files, nf);
+    return 0;
+}
+
+static void say_disorder(const reader *r, const char *what) {
+    mg_buf m;
+    char head[4300];
+    mg_init(&m);
+    tx_fmt(head, sizeof head, "cxsort: %s:%ld: %s: ", r->name, r->lineno, what);
+    if (mg_append(&m, head, zlen(head)) != 0 || (r->n > 0 && mg_append(&m, r->line, r->n) != 0) || mg_push(&m, '\n') != 0)
+        die("out of memory", 0, 0);
+    sy_write_all(2, m.data, m.len);
+    mg_free(&m);
+}
+
+static int do_check(const char *file) {
+    reader r;
+    lastline prev;
+    int rc = 0;
+    mg_init(&prev.b);
+    prev.have = 0;
+    rd_open(&r, file, eq(file, "-") ? "-" : file);
+    for (rd_next(&r); r.have; rd_next(&r)) {
+        if (prev.have) {
+            int c = cmp_lines((const unsigned char *)prev.b.data, prev.b.len, g_explicit ? prev.sp : 0,
+                              r.line, r.n, g_explicit ? r.sp : 0);
+            if (c > 0 || (g_unique && c == 0)) {
+                if (g_check == 'c') say_disorder(&r, c > 0 ? "disorder" : "duplicate key");
+                rc = EXIT_DISORDER;
+                break;
+            }
+        }
+        prev.b.len = 0;
+        if (r.n > 0 && mg_append(&prev.b, r.line, r.n) != 0) die("out of memory", 0, 0);
+        if (g_explicit) mm_copy(prev.sp, sizeof prev.sp, r.sp, 2 * g_nkey * (long)sizeof(long));
+        prev.have = 1;
+    }
+    rd_close(&r);
+    mg_free(&prev.b);
+    return rc;
+}
+
+/* ---------------------------------------------------------------- options */
+
+static int set_flag(int c, int *b, int *d, int *f, int *i, int *n, int *r) {
+    switch (c) {
+    case 'b': *b = 1; return 1;
+    case 'd': *d = 1; return 1;
+    case 'f': *f = 1; return 1;
+    case 'i': *i = 1; return 1;
+    case 'n': *n = 1; return 1;
+    case 'r': *r = 1; return 1;
+    }
+    return 0;
+}
+
+/* A positive (or, with ZERO_OK, non-negative) decimal number at *P. */
+static int parse_num(const char **p, long *out, int zero_ok) {
+    long v = 0;
+    const char *s = *p;
+    if (*s < '0' || *s > '9') return -1;
+    while (*s >= '0' && *s <= '9') {
+        if (v > 100000000000L) return -1;
+        v = v * 10 + (*s - '0');
+        s++;
+    }
+    if (v == 0 && !zero_ok) return -1;
+    *p = s;
+    *out = v;
+    return 0;
+}
+
+static void parse_key(const char *def) {
+    skey k;
+    const char *p = def;
+    int dummy = 0;
+    mm_fill(&k, sizeof k, 0, sizeof k);
+    k.sc = 1;
+    if (g_nkey >= KEYS_MAX) usage("too many -k options (at most 64)", def);
+    if (parse_num(&p, &k.sf, 0) != 0) usage("invalid key definition", def);
+    if (*p == '.' && (p++, parse_num(&p, &k.sc, 0) != 0)) usage("invalid key definition", def);
+    while (*p && *p != ',') {
+        if (*p == 'b') k.sb = 1;
+        else if (!set_flag(*p, &dummy, &k.d, &k.f, &k.i, &k.n, &k.r)) usage("invalid key definition", def);
+        k.mods = 1;
+        p++;
+    }
+    if (*p == ',') {
+        p++;
+        if (parse_num(&p, &k.ef, 0) != 0) usage("invalid key definition", def);
+        if (*p == '.' && (p++, parse_num(&p, &k.ec, 1) != 0)) usage("invalid key definition", def);
+        while (*p) {
+            if (*p == 'b') k.eb = 1;
+            else if (!set_flag(*p, &dummy, &k.d, &k.f, &k.i, &k.n, &k.r)) usage("invalid key definition", def);
+            k.mods = 1;
+            p++;
+        }
+    }
+    g_key[g_nkey++] = k;
+}
+
+static void parse_size(const char *s) {
+    const char *p = s;
+    long v, mul = 1024;
+    if (parse_num(&p, &v, 0) != 0) usage("invalid buffer size", s);
+    if (*p) {
+        if (p[1]) usage("invalid buffer size", s);
+        if (*p == 'b') mul = 1;
+        else if (*p == 'k' || *p == 'K') mul = 1024;
+        else if (*p == 'm' || *p == 'M') mul = 1024L * 1024;
+        else if (*p == 'g' || *p == 'G') mul = 1024L * 1024 * 1024;
+        else usage("invalid buffer size", s);
+    }
+    if (v > (1L << 50) / mul) usage("invalid buffer size", s);
+    g_bufsize = v * mul;
+    if (g_bufsize < MIN_BUFFER) g_bufsize = MIN_BUFFER;
+}
+
+int main(int argc, char **argv) {
+    char **files = (char **)xalloc((argc + 1) * (long)sizeof(char *));
+    long nf = 0;
+    int i, opts_done = 0;
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (opts_done || a[0] != '-' || a[1] == 0) { files[nf++] = argv[i]; continue; }
+        if (eq(a, "--")) { opts_done = 1; continue; }
+        for (a++; *a; a++) {
+            int c = *a;
+            const char *arg;
+            if (set_flag(c, &g_gb, &g_gd, &g_gf, &g_gi, &g_gn, &g_gr)) continue;
+            if (c == 'u') { g_unique = 1; continue; }
+            if (c == 's') { g_stable = 1; continue; }
+            if (c == 'm') { g_merge = 1; continue; }
+            if (c == 'c' || c == 'C') {
+                if (g_check && g_check != c) usage("-c and -C are exclusive", 0);
+                g_check = c;
+                continue;
+            }
+            if (c != 'o' && c != 't' && c != 'k' && c != 'S') {
+                char o[3] = {'-', (char)c, 0};
+                usage("unknown option", o);
+            }
+            if (a[1]) arg = a + 1;
+            else if (i + 1 < argc) arg = argv[++i];
+            else {
+                char o[3] = {'-', (char)c, 0};
+                usage("option needs an argument", o);
+            }
+            if (c == 'o') {
+                if (g_outpath && !eq(g_outpath, arg)) usage("more than one -o", arg);
+                g_outpath = arg;
+            } else if (c == 't') {
+                if (arg[0] == 0 || arg[1] != 0) usage("the -t separator must be one character", arg);
+                if (g_tab >= 0 && g_tab != (unsigned char)arg[0]) usage("more than one -t separator", arg);
+                g_tab = (unsigned char)arg[0];
+            } else if (c == 'k') {
+                parse_key(arg);
+            } else {
+                parse_size(arg);
+            }
+            break;
+        }
+    }
+    if (nf == 0) files[nf++] = "-";
+    files[nf] = 0;
+
+    /* Keys without modifiers take the global options; with no -k the key is the whole line. */
+    g_explicit = g_nkey > 0;
+    if (!g_explicit) {
+        mm_fill(&g_key[0], sizeof g_key[0], 0, sizeof g_key[0]);
+        g_key[0].sf = 1;
+        g_key[0].sc = 1;
+        g_nkey = 1;
+    }
+    for (i = 0; i < g_nkey; i++) {
+        skey *k = &g_key[i];
+        if (k->mods) continue;
+        k->sb = k->eb = g_gb;
+        k->d = g_gd; k->f = g_gf; k->i = g_gi; k->n = g_gn; k->r = g_gr;
+    }
+
+    g_plain = !g_explicit && !g_key[0].sb && !g_key[0].d && !g_key[0].f && !g_key[0].i && !g_key[0].n;
+
+    sy_sig_handle(SIGINT, on_signal);
+    sy_sig_handle(SIGTERM, on_signal);
+    sy_sig_handle(SIGHUP, on_signal);
+    sy_sig_handle(SIGPIPE, on_signal);   /* a reader that went away: remove the runs, exit quietly */
+
+    if (g_check) {
+        if (nf > 1) usage("-c and -C take one file", files[1]);
+        if (g_outpath || g_merge) usage("-c and -C cannot be used with -o or -m", 0);
+        return do_check(files[0]);
+    }
+    if (g_merge) do_merge(files, nf);
+    else do_sort(files, nf);
+    cleanup();
+    return 0;
+}

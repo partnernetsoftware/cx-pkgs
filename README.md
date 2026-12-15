@@ -155,6 +155,18 @@ of input, `l` folding, and script errors with line and column. REs come from `pk
 (leftmost-longest spans and group spans). See [apps/cxsed/README.md](apps/cxsed/README.md).
 Verification: `cx apps/cxsed/tests/check-cxsed.cx --` (offline).
 
+### cxsort app
+
+`apps/cxsort` is POSIX sort (IEEE Std 1003.1-2024) written from the standard's text:
+`cxsort [-m] [-o output] [-bdfinrsu] [-t char] [-k keydef]... [file...]` and `cxsort -c|-C`.
+It implements multiple `-k` keys with character offsets and per-key `b d f i n r` modifiers,
+`-t` and the default blank fields, exact `-n` at any length, the byte-wise last resort (with
+`-r`), `-u`, `-c`/`-C`, `-m`, and `-o` onto an input. The sort is stable (`-s` drops the last
+resort). Large inputs are sorted in runs of `-S` bytes in `$TMPDIR` and merged 16 at a time;
+the runs are removed on exit and on signals. Bytes are characters (C locale).
+See [apps/cxsort/README.md](apps/cxsort/README.md).
+Verification: `cx apps/cxsort/tests/check-cxsort.cx --` (offline).
+
 ### toolfuzz app
 
 `apps/toolfuzz` is a reproducible fuzzer for cxawk, cxsed and cxbuild: case K of seed S is
