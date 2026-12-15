@@ -27,7 +27,10 @@
  *     "-" or no IN/OUT means stdin/stdout.
  *   - With -o, output goes to a temporary sibling that is renamed over OUT only on success, and
  *     removed on any failure or SIGINT/SIGTERM.  Output to stdout cannot be taken back: a
- *     decryption that fails late has already written the chunks before the failing one.
+ *     decryption that fails late has already written the chunks before the failing one: every chunk
+ *     that authenticates is written before the next is read (as the age reference does).
+ *   - Armor is detected by five dashes at the start (after whitespace); a non-binary file with a
+ *     BEGIN line further on is refused as malformed armor.
  *   - Refused: wrong identity, header MAC mismatch, malformed header or X25519 stanza, low-order
  *     X25519 shares and recipients (all-zero shared secret), a tampered, reordered, truncated or
  *     extended payload, an empty final chunk after other chunks, non-canonical base64.
@@ -347,6 +350,7 @@ typedef struct {
     int armor;
     int armor_done;      /* END line seen */
     int last_line;       /* a short or padded data line was seen: END must follow */
+    int line_eof;        /* the last armor line read ended at EOF, without LF */
     unsigned char dec[64];
     long dpos, dlen;
     int err;
@@ -382,14 +386,20 @@ static int raw_getc(src_t *s) {
 
 static int is_ws(int c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
 
-/* Read one armor line (without LF, optional CR stripped) into LINE. Length, -1 at EOF, -2 on error. */
+/* Read one armor line (without LF, optional CR stripped) into LINE. Length, -1 at EOF, -2 on error.
+ * A line cut by EOF (no LF) sets s->line_eof; only the END line may end that way. */
 static long armor_line(src_t *s, char *line, long cap) {
     long n = 0;
     int c;
+    s->line_eof = 0;
     for (;;) {
         c = raw_getc(s);
         if (c == -2) return -2;
-        if (c == -1) return n > 0 ? -2 : -1;  /* an armor line must end with LF */
+        if (c == -1) {
+            if (n == 0) return -1;
+            s->line_eof = 1;
+            break;
+        }
         if (c == '\n') break;
         if (n >= cap) return -2;
         line[n++] = (char)c;
@@ -415,7 +425,7 @@ static int armor_next(src_t *s) {
         s->armor_done = 1;
         return 0;
     }
-    if (s->last_line || n == 0 || n > 64 || n % 4 != 0) return -EBADMSG;
+    if (s->line_eof || s->last_line || n == 0 || n > 64 || n % 4 != 0) return -EBADMSG;
     for (i = 0; i < n; i++) if (line[i] == '=') { s->last_line = 1; break; }
     if (n < 64) s->last_line = 1;
     r = cs_b64_decode(line, n, s->dec, sizeof s->dec);
@@ -436,13 +446,20 @@ static int src_open(src_t *s, int fd) {
     s->err = 0;
     while (!s->reof && s->rlen < 4096) { if (raw_fill(s) < 0) return -EIO; }
     for (i = 0; i < s->rlen && is_ws(s->raw[i]); i++) {}
-    if (s->rlen - i >= bl && tx_same((const char *)s->raw + i, bl, ARMOR_BEGIN, bl)) {
+    /* A binary age file starts with its version line, never with dashes: text that starts with
+     * five dashes is armor, and anything but the exact BEGIN line is malformed armor. */
+    if (s->rlen - i >= 5 && tx_same((const char *)s->raw + i, 5, "-----", 5)) {
         char line[80];
         long n;
         s->rpos = i;
         n = armor_line(s, line, sizeof line);
-        if (n != bl) return -EBADMSG;  /* nothing may follow the BEGIN marker on its line */
+        if (n != bl || s->line_eof || !tx_same(line, bl, ARMOR_BEGIN, bl)) return -EBADMSG;
         s->armor = 1;
+    } else if (!(s->rlen - i >= 21 && tx_same((const char *)s->raw + i, 21, "age-encryption.org/v1", 21))) {
+        /* not a binary age file: an armor BEGIN line further on means text before the armor */
+        long j;
+        for (j = i; j + bl <= s->rlen; j++)
+            if (s->raw[j] == (unsigned char)0x2d && tx_same((const char *)s->raw + j, bl, ARMOR_BEGIN, bl)) return -EBADMSG;
     }
     return 0;
 }
@@ -541,6 +558,11 @@ static int stream_seal(int in_fd, sink_t *out, const unsigned char key[32]) {
     }
 }
 
+/* Every chunk that authenticates is written before the next one is looked at, so a stream that
+ * fails later (truncated, extended, a second final chunk) has released exactly its authentic
+ * prefix, as the age reference does.  A full chunk with more data after it is opened as
+ * non-final, then as final (a final chunk followed by trailing data); the chunk at the end of
+ * the input is opened as final, then as non-final (a stream cut after a full chunk). */
 static int stream_open(src_t *in, sink_t *out, const unsigned char key[32]) {
     unsigned long counter = 0;
     long have = src_read(in, g_ct, CHUNK_CT);
@@ -549,7 +571,7 @@ static int stream_open(src_t *in, sink_t *out, const unsigned char key[32]) {
     for (;;) {
         unsigned char nonce[12], peek = 0;
         long more = 0, plen;
-        int last;
+        int last, opened;
         if (have == CHUNK_CT) {
             more = src_read(in, &peek, 1);
             if (more < 0) return fail("malformed armor");
@@ -558,8 +580,17 @@ static int stream_open(src_t *in, sink_t *out, const unsigned char key[32]) {
         if (have < TAG) return fail("payload chunk is truncated");
         plen = have - TAG;
         stream_nonce(nonce, counter, last);
-        if (cs_chacha20poly1305_open(key, nonce, 0, 0, g_ct, plen, g_pt, g_ct + plen) != 0)
-            return fail("payload authentication failed (tampered, truncated, reordered or extended)");
+        opened = cs_chacha20poly1305_open(key, nonce, 0, 0, g_ct, plen, g_pt, g_ct + plen) == 0;
+        if (!opened && plen == CHUNK) {
+            /* the other flag: a final chunk with data after it, or a full chunk at a cut */
+            stream_nonce(nonce, counter, !last);
+            if (cs_chacha20poly1305_open(key, nonce, 0, 0, g_ct, plen, g_pt, g_ct + plen) == 0) {
+                if (sink_write(out, g_pt, plen) != 0) return fail("write error");
+                return fail(last ? "payload authentication failed: the stream is truncated (no final chunk)"
+                                 : "payload authentication failed: data after the final chunk");
+            }
+        }
+        if (!opened) return fail("payload authentication failed (tampered, truncated, reordered or extended)");
         if (last && plen == 0 && counter > 0) return fail("final payload chunk is empty");
         if (sink_write(out, g_pt, plen) != 0) return fail("write error");
         if (last) {
@@ -895,7 +926,7 @@ static int do_decrypt(key32 *ids, int ni, int max_wf, const char *in, const char
     hkdf32(0, 0, fk, FILE_KEY, "header", hk);
     cs_hmac_sha256(hk, 32, g_hdr, mac_input, want);
     if (!cs_ct_eq(want, mac, 32)) { rc = fail("header MAC mismatch (header tampered or wrong file key)"); goto done; }
-    if (src_read(&g_src, nonce, 16) != 16) { rc = fail("payload nonce is missing"); goto done; }
+    if (src_read(&g_src, nonce, 16) != 16) { rc = fail("malformed header (the payload nonce is missing or short)"); goto done; }
     hkdf32(nonce, 16, fk, FILE_KEY, "payload", pk_key);
     out_fd = out_open(out);
     if (out_fd < 0) goto done;

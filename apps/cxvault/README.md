@@ -2,9 +2,9 @@
 
 `cxvault` encrypts and decrypts files in the age v1 format, implemented from the C2SP age v1
 specification (<https://age-encryption.org/v1>) in pure `cx` on `pkgs/crypto`. It supports
-X25519 recipients and identities and passphrases (scrypt). The official age test suite is
-not wired in yet; until it is, no claim of interoperability with other age implementations
-is made.
+X25519 recipients and identities and passphrases (scrypt). Against the official age test
+vectors (C2SP CCTV, 147 vectors), 128 pass and 19 are skipped because they need hybrid
+ML-KEM-768 + X25519 recipients, which `cxvault` does not implement (see Verification).
 
 ```
 cx apps/cxvault/cxvault.cx -o cxvault
@@ -49,7 +49,7 @@ Recipient and identity files skip empty lines and lines starting with `#`.
 | X25519 stanza | `-> X25519 <ephemeral share>`; wrap key HKDF-SHA-256(shared secret, salt share and recipient, info `age-encryption.org/v1/X25519`); body ChaCha20-Poly1305 of the 16-byte file key |
 | scrypt stanza | `-> scrypt <16-byte salt> <work factor>`; wrap key scrypt(passphrase, `age-encryption.org/v1/scrypt` and salt, N = 2^work factor, r 8, p 1); body ChaCha20-Poly1305 of the file key. It must be the only stanza in the header |
 | Payload | 16-byte nonce, payload key HKDF-SHA-256(file key, salt nonce, info `payload`), STREAM of 64 KiB ChaCha20-Poly1305 chunks with an 11-byte counter and a final flag |
-| Armor | `-----BEGIN AGE ENCRYPTED FILE-----`, padded base64 in 64-column lines, `-----END AGE ENCRYPTED FILE-----`; on input, surrounding whitespace and CRLF line ends are accepted |
+| Armor | `-----BEGIN AGE ENCRYPTED FILE-----`, padded base64 in 64-column lines, `-----END AGE ENCRYPTED FILE-----`; on input, surrounding whitespace, CRLF line ends and an END line without a final line end are accepted. Input that starts with five dashes (after whitespace) is read as armor, and a file that is not binary age but holds a BEGIN line further on is refused as malformed armor (text before the armor) |
 
 ## Security behavior
 
@@ -72,8 +72,11 @@ Recipient and identity files skip empty lines and lines starting with `#`.
 - With `-o`, output goes to `.cxvault-<random>.tmp` next to `OUT` (mode `0600`) and is
   renamed over `OUT` only on success; on a failure or `SIGINT`/`SIGTERM` the temporary file
   is removed and an existing `OUT` is left untouched.
-  Output to stdout cannot be taken back: a decryption that fails late has already written
-  the chunks before the failing one.
+- Output to stdout cannot be taken back: a decryption that fails late has already written
+  the chunks before the failing one. Every chunk that authenticates is written before the
+  next one is read, as in the age reference implementation. So a stream cut after a full
+  chunk, a final chunk followed by more data, and a second final chunk all release their
+  authentic prefix and then fail.
 - Binary output is not written to a terminal; use `-a` or `-o`.
 - Memory is bounded (two 64 KiB chunks and a header of at most 1 MiB, plus the scrypt work
   memory) whatever the file size.
@@ -101,12 +104,59 @@ Recipient and identity files skip empty lines and lines starting with `#`.
 ```
 cx apps/cxvault/tests/check-cxvault.cx --
 cx apps/cxvault/tests/check-cxvault-pass.cx --
+cx apps/cxvault/tests/check-cxvault-cctv.cx --
 cx pkgs/crypto/check-scrypt.cx --
 ```
 
+### Official test vectors
+
+```
+cx apps/cxvault/tests/check-cxvault-cctv.cx --
+```
+
+The age test vectors of C2SP CCTV are kept in `tests/cctv/`: 147 vectors from upstream commit
+b88c4b20. Each is stored in base64 and checked against the upstream size and SHA-256 in
+`tests/cctv/manifest.tsv`; the source and license are in `tests/cctv/SOURCE.md`. Only the
+decryption direction is tested.
+
+- **Expected outcomes:**
+  - A `success` vector must decrypt with exit 0, and the SHA-256 of its plaintext must equal
+    the vector's `payload`.
+  - Every other vector must fail with exit 1 and a message of the expected class: header,
+    armor, no match, header MAC or payload failure.
+  - For payload failures, the plaintext released before the failure must also match
+    `payload`.
+- **How keys are given:**
+  - Identities are passed with `-i`.
+  - Each passphrase is given on descriptor 3 (`-p --passphrase-fd 3 --max-work-factor 22`),
+    so no terminal is needed.
+- **Armored vectors that succeed:** they are also decoded and re-encoded by an armor codec in
+  the check. The canonical re-encoding must decode to the same bytes, and `cxvault` must
+  decrypt both the de-armored and the re-encoded file to the same payload.
+
+| Result | Vectors |
+| --- | --- |
+| Pass | 128 |
+| Skipped: hybrid ML-KEM-768 + X25519 recipients (`AGE-SECRET-KEY-PQ-1...`) are not implemented | 19 (`hybrid*`, `armor_hybrid`) |
+| Fail | 0 |
+
+- **The skip list:** skipped vectors are listed one by one in `tests/cctv/skip.tsv`, and no
+  other vector can be skipped.
+  - A listed vector must still be refused because of its identity type, so an entry fails as
+    stale once the feature exists.
+  - The directory must hold exactly 147 vectors.
+- **Aliases between cxvault's errors and the test suite's classes** (allowed by the
+  test-suite README where an API cannot tell cases apart):
+  - A scrypt work factor over `--max-work-factor` is refused while the header is read; it
+    counts as a header failure.
+  - `-p` on a file without an scrypt stanza is a usage refusal (exit 2); the passphrase
+    unwraps no stanza, so it counts as no match.
+
+### Specification-level checks
+
 The checks build `cxvault` with `$CX_DRIVER` (default `cx`) and compare it with a
 spec-level age v1 encoder and decoder written in the tests. Both sides use `pkgs/crypto`,
-so this shows consistency with the specification text, not interoperability. They cover
+so this shows consistency with the specification text. They cover
 keygen; round trips at 0, 1, 64 KiB minus one, 64 KiB, 64 KiB plus one, 128 KiB, 1 MiB and
 1 MiB plus one bytes; armor; several recipients; stdin and stdout; passphrases on a
 descriptor; and every refusal listed above. `check-scrypt` runs the RFC 7914 vectors (the
