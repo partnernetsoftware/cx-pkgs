@@ -1,0 +1,643 @@
+#!/usr/bin/env -S cx -run
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sysx.net
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use testx.check
+#pragma cx use net.wsframe
+#pragma cx use net.ws
+#pragma cx use proxy.ws
+/* check-ws-rfc6455.cx -- the message rules of RFC 6455 in net.wsframe (wsf_conn_t), net.ws
+ * (ws_recv_msg, ws_close) and proxy.ws (px_ws_feed).  Case names start with the RFC section.
+ *
+ * Every vector is hand-written here from the RFC text (no third-party suite).  Each vector runs
+ * three ways and all three must agree:
+ *   pure  -- wsf_parse_head + wsf_rx_head + wsf_rx_payload, giving a trace of events;
+ *   ws    -- the bytes written into one end of a socketpair, ws_recv_msg on the other; what it
+ *            sends back (Pong, Close) is read from the first end;
+ *   px    -- px_ws_feed over the bytes, with its PONG_OUT checked.
+ * Trace tokens: "T1:5" data of a text message, last frame, 5 bytes ("B0:3" binary, not last);
+ * "PI:n" ping; "PO" pong; "CL:code:reply"; "X" data dropped after our Close; "E:code" error with
+ * the close code to send.
+ */
+
+enum { CAP_DEF = 1 << 20, WIRE_MAX = 300000 };
+
+static const unsigned char g_mk[4] = { 0x37, 0xfa, 0x21, 0x3d };
+
+/* ---- building frames */
+
+typedef struct { unsigned char b[WIRE_MAX]; long n; int masked; } wire_t;
+
+/* One frame; LEN < 0: strlen(DATA); DATA 0: LEN bytes of 'a'.  RSV: bits 0x70. */
+static void fr_raw(wire_t *w, int fin, int rsv, int op, int masked, const char *data, long len) {
+    unsigned char hdr[WSF_HEAD_MAX];
+    long h, i;
+    if (len < 0) len = data ? tx_len(data, 1 << 20) : 0;
+    h = wsf_encode_head(masked, g_mk, op, len, hdr);
+    if (!fin) hdr[0] &= 0x7f;
+    hdr[0] |= (unsigned char)rsv;
+    for (i = 0; i < h; i++) w->b[w->n++] = hdr[i];
+    for (i = 0; i < len; i++) {
+        unsigned char c = data ? (unsigned char)data[i] : 'a';
+        w->b[w->n++] = masked ? (unsigned char)(c ^ g_mk[i & 3]) : c;
+    }
+}
+
+static void fr(wire_t *w, int fin, int op, const char *data, long len) { fr_raw(w, fin, 0, op, w->masked, data, len); }
+
+static void fr_close(wire_t *w, int code, const char *reason, long rlen) {
+    char pl[200];
+    long n = 0, i;
+    if (code >= 0) { pl[n++] = (char)(code >> 8); pl[n++] = (char)(code & 0xff); }
+    for (i = 0; i < rlen; i++) pl[n++] = reason ? reason[i] : (char)(0x61 + i % 26);
+    fr(w, 1, WSF_OP_CLOSE, pl, n);
+}
+
+static void w_init(wire_t *w, int to_server) { w->n = 0; w->masked = to_server; }
+
+/* ---- pure */
+
+static void tr_add(char *tr, long cap, const char *tok) {
+    long n = tx_len(tr, cap);
+    if (n && n + 1 < cap) tr[n++] = ' ', tr[n] = 0;
+    cx_fmt(tr + n, cap - n, "%s", tok);
+}
+
+/* Run WIRE through the pure layer as ROLE (WSF_ROLE_SERVER: the peer is a client). */
+static long g_pure_end;   /* where the Close ended in the last pure() run */
+
+static void pure(int role, const wire_t *w, long maxf, long maxm, int close_sent, char *tr, long cap) {
+    wsf_conn_t c;
+    long pos = 0;
+    static unsigned char pl[WIRE_MAX];
+    tr[0] = 0;
+    wsf_conn_init(&c, role, maxf, maxm);
+    c.close_sent = close_sent;
+    while (pos < w->n) {
+        wsf_head_t h;
+        wsf_ev_t ev;
+        char tok[48];
+        int code, r = wsf_parse_head(w->b + pos, w->n - pos, role, &h);
+        if (r < 0) { tr_add(tr, cap, "E:1002"); return; }
+        if (r == 0) { tr_add(tr, cap, "MORE"); return; }
+        if (wsf_rx_head(&c, &h, &code) < 0) { cx_fmt(tok, sizeof tok, "E:%d", code); tr_add(tr, cap, tok); return; }
+        if ((unsigned long long)(w->n - pos - r) < h.plen) { tr_add(tr, cap, "MORE"); return; }
+        mm_copy(pl, (long)sizeof pl, w->b + pos + r, (long)h.plen);
+        if (h.masked) wsf_mask(pl, (long)h.plen, h.mkey, 0);
+        if (wsf_rx_payload(&c, &h, pl, (long)h.plen, &ev, &code) < 0) { cx_fmt(tok, sizeof tok, "E:%d", code); tr_add(tr, cap, tok); return; }
+        if (ev.type == WSF_EV_DATA) cx_fmt(tok, sizeof tok, "%c%d:%ld", ev.op == WSF_OP_TEXT ? 'T' : 'B', ev.fin_msg, ev.n);
+        else if (ev.type == WSF_EV_PING) cx_fmt(tok, sizeof tok, "PI:%ld", ev.n);
+        else if (ev.type == WSF_EV_PONG) cx_fmt(tok, sizeof tok, "PO");
+        else if (ev.type == WSF_EV_CLOSE) cx_fmt(tok, sizeof tok, "CL:%d:%d", ev.code, ev.reply);
+        else cx_fmt(tok, sizeof tok, "X");
+        tr_add(tr, cap, tok);
+        pos += r + (long)h.plen;
+        if (ev.type == WSF_EV_CLOSE) { g_pure_end = pos; return; }
+    }
+}
+
+/* ---- the frames a peer sent back (Pong and Close), parsed */
+
+typedef struct { int npong; long pong_len[8]; int nclose; int close_code[4]; int masked_ok; } back_t;
+
+static void parse_back(const unsigned char *b, long n, int from_client, back_t *k) {
+    long pos = 0;
+    mm_fill(k, (long)sizeof *k, 0, (long)sizeof *k);
+    k->masked_ok = 1;
+    while (pos < n) {
+        wsf_head_t h;
+        unsigned char pl[WSF_CTRL_MAX];
+        int r = wsf_parse_head(b + pos, n - pos, WSF_ROLE_ANY, &h);
+        if (r <= 0 || (unsigned long long)(n - pos - r) < h.plen || h.plen > WSF_CTRL_MAX) { k->masked_ok = 0; return; }
+        if (h.masked != from_client) k->masked_ok = 0;
+        mm_copy(pl, (long)sizeof pl, b + pos + r, (long)h.plen);
+        if (h.masked) wsf_mask(pl, (long)h.plen, h.mkey, 0);
+        if (h.op == WSF_OP_PONG && k->npong < 8) k->pong_len[k->npong++] = (long)h.plen;
+        if (h.op == WSF_OP_CLOSE && k->nclose < 4) k->close_code[k->nclose++] = h.plen >= 2 ? (pl[0] << 8) | pl[1] : 0;
+        pos += r + (long)h.plen;
+    }
+}
+
+/* ---- net.ws over a socketpair */
+
+typedef struct { int rc; int close_code; long msgs; long bytes; back_t back; } wsres_t;
+
+static void via_ws(int is_server, const wire_t *w, long cap, long maxm, wsres_t *res) {
+    int sv[2];
+    static unsigned char buf[WIRE_MAX], back[4096];
+    long bn = 0;
+    ws_conn_t c;
+    mm_fill(res, (long)sizeof *res, 0, (long)sizeof *res);
+    if (sy_socketpair(sv) != 0) { res->rc = -99; return; }
+    sy_send_all(sv[0], w->b, w->n);
+    sy_shutdown(sv[0], SY_SHUT_WR);
+    ws_conn_init(&c, sv[1], is_server, maxm);
+    for (;;) {
+        int op = 0;
+        long len = 0;
+        res->rc = ws_recv_msg(&c, buf, cap, &op, &len);
+        if (res->rc != 0) break;
+        res->msgs++;
+        res->bytes += len;
+    }
+    res->close_code = c.close_code;
+    sy_close(sv[1]);
+    for (;;) {
+        long r = sy_recv(sv[0], back + bn, (long)sizeof back - bn);
+        if (r <= 0) break;
+        bn += r;
+    }
+    sy_close(sv[0]);
+    parse_back(back, bn, !is_server, &res->back);
+}
+
+/* ---- proxy.ws */
+
+typedef struct { int rc; int closed; long app; long consumed; back_t back; } pxres_t;
+
+static void via_px(int is_server, const wire_t *w, long maxf, long maxm, pxres_t *res) {
+    px_ws_t ws;
+    static unsigned char app[WIRE_MAX], pong[4096];
+    long cons = 0, appn = 0, pongn = 0;
+    if (is_server) px_ws_init_server(&ws); else px_ws_init(&ws);
+    ws.f.max_frame = maxf;
+    ws.f.max_msg = maxm;
+    res->rc = px_ws_feed(&ws, w->b, w->n, app, (long)sizeof app, pong, (long)sizeof pong,
+                         &cons, &appn, &pongn, &res->closed);
+    res->app = appn;
+    res->consumed = cons;
+    parse_back(pong, pongn, !is_server, &res->back);
+}
+
+/* ---- one vector, three ways */
+
+static long num_at(const char *p) {
+    long v = 0;
+    while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+    return v;
+}
+
+static int errno_of(int code) { return code == 1007 ? -EILSEQ : code == 1009 ? -EMSGSIZE : -EPROTO; }
+
+/* WANT: the pure trace.  The other two must agree with it: an error closes with its code; a Close
+ * is answered with its code (or empty); pings are answered with equal-length pongs; data arrives. */
+static void vec(const char *name, int is_server, const wire_t *w, long maxf, long maxm, const char *want) {
+    char tr[2048], label[160];
+    const char *e;
+    int ecode = 0, ccode = -1, creply = 0, npings = 0, ok;
+    long data = 0;
+    wsres_t wr;
+    pxres_t pr;
+    pure(is_server ? WSF_ROLE_SERVER : WSF_ROLE_CLIENT, w, maxf, maxm, 0, tr, (long)sizeof tr);
+    cx_fmt(label, sizeof label, "%s.pure", name);
+    if (!tk_ok(tx_eqz(tr, want), label)) sy_eprintf("  trace [%s] want [%s]\n", tr, want);
+    /* what the trace says */
+    for (e = tr; *e; e++) {
+        if ((e == tr || e[-1] == ' ') && e[0] == 'E' && e[1] == ':') ecode = (int)num_at(e + 2);
+        if ((e == tr || e[-1] == ' ') && e[0] == 'C' && e[1] == 'L') {
+            const char *p = e + 3;
+            ccode = (int)num_at(p);
+            while (*p && *p != ':') p++;
+            creply = p[0] == ':' && p[1] == '1';
+        }
+        if ((e == tr || e[-1] == ' ') && e[0] == 'P' && e[1] == 'I') npings++;
+        if ((e == tr || e[-1] == ' ') && (e[0] == 'T' || e[0] == 'B') && (e[1] == '0' || e[1] == '1') && e[2] == ':')
+            data += num_at(e + 3);
+    }
+    /* net.ws: one frame and one message cap (maxm); skip vectors whose frame cap differs */
+    if (maxf == maxm) {
+        via_ws(is_server, w, maxm + 1 < WIRE_MAX ? maxm + 1 : WIRE_MAX, maxm, &wr);
+        if (ecode) ok = wr.rc == -1 && wr.close_code == ecode && wr.back.nclose == 1 && wr.back.close_code[0] == ecode;
+        else if (ccode >= 0) ok = wr.rc == WS_CLOSED && wr.close_code == ccode &&
+                                  wr.back.nclose == creply && (!creply || wr.back.close_code[0] == (ccode == 1005 ? 0 : ccode));
+        else ok = wr.rc == -1 && wr.close_code == 0 && wr.back.nclose == 0;   /* read end */
+        ok = ok && wr.back.npong == npings && wr.back.masked_ok && wr.bytes <= data;
+        cx_fmt(label, sizeof label, "%s.ws", name);
+        if (!tk_ok(ok, label))
+            sy_eprintf("  ws rc=%d code=%d msgs=%ld bytes=%ld pongs=%d closes=%d c0=%d masked_ok=%d (trace %s)\n", wr.rc, wr.close_code,
+                       wr.msgs, wr.bytes, wr.back.npong, wr.back.nclose, wr.back.close_code[0], wr.back.masked_ok, tr);
+    }
+    via_px(is_server, w, maxf, maxm, &pr);
+    if (ecode) ok = pr.rc == errno_of(ecode) && pr.back.nclose == 1 && pr.back.close_code[0] == ecode;
+    else if (ccode >= 0) ok = pr.rc == 0 && pr.closed && pr.back.nclose == creply &&
+                              (!creply || pr.back.close_code[0] == (ccode == 1005 ? 0 : ccode)) && pr.consumed == g_pure_end;
+    else ok = pr.rc == 0 && !pr.closed && pr.back.nclose == 0 && pr.app == data;
+    ok = ok && pr.back.npong == npings && pr.back.masked_ok;
+    cx_fmt(label, sizeof label, "%s.px", name);
+    if (!tk_ok(ok, label))
+        sy_eprintf("  px rc=%d closed=%d app=%ld cons=%ld pongs=%d closes=%d c0=%d (trace %s)\n", pr.rc, pr.closed, pr.app,
+                   pr.consumed, pr.back.npong, pr.back.nclose, pr.back.close_code[0], tr);
+}
+
+/* ---- sec.5.1 masking by role */
+
+static void case_5_1(void) {
+    wire_t w;
+    w_init(&w, 1); w.masked = 0; fr(&w, 1, WSF_OP_TEXT, "hi", -1);
+    vec("5.1-server-refuses-unmasked", 1, &w, CAP_DEF, CAP_DEF, "E:1002");
+    w_init(&w, 0); w.masked = 1; fr(&w, 1, WSF_OP_TEXT, "hi", -1);
+    vec("5.1-client-refuses-masked", 0, &w, CAP_DEF, CAP_DEF, "E:1002");
+    w_init(&w, 1); fr(&w, 1, WSF_OP_TEXT, "hi", -1); fr_close(&w, 1000, 0, 0);
+    vec("5.1-server-accepts-masked", 1, &w, CAP_DEF, CAP_DEF, "T1:2 CL:1000:1");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_TEXT, "hi", -1); fr_close(&w, 1000, 0, 0);
+    vec("5.1-client-accepts-unmasked", 0, &w, CAP_DEF, CAP_DEF, "T1:2 CL:1000:1");
+    w_init(&w, 1); w.masked = 0; fr(&w, 1, WSF_OP_PING, "p", -1);
+    vec("5.1-server-refuses-unmasked-ping", 1, &w, CAP_DEF, CAP_DEF, "E:1002");
+}
+
+/* ---- sec.5.2 base framing */
+
+static void case_5_2(void) {
+    static const int reserved[] = { 3, 4, 5, 6, 7, 0xB, 0xC, 0xD, 0xE, 0xF };
+    static const int rsv[] = { 0x40, 0x20, 0x10 };
+    char name[64];
+    wire_t w;
+    int i, srv;
+    for (srv = 0; srv < 2; srv++) {
+        for (i = 0; i < 10; i++) {
+            w_init(&w, srv); fr(&w, 1, reserved[i], "x", -1);
+            cx_fmt(name, sizeof name, "5.2-reserved-opcode-%x-%s", reserved[i], srv ? "server" : "client");
+            vec(name, srv, &w, CAP_DEF, CAP_DEF, "E:1002");
+        }
+        for (i = 0; i < 3; i++) {
+            w_init(&w, srv); fr_raw(&w, 1, rsv[i], WSF_OP_TEXT, srv, "x", -1);
+            cx_fmt(name, sizeof name, "5.2-rsv-%x-%s", rsv[i], srv ? "server" : "client");
+            vec(name, srv, &w, CAP_DEF, CAP_DEF, "E:1002");
+        }
+    }
+    /* a 64-bit length with the most significant bit set */
+    w_init(&w, 0);
+    w.b[0] = 0x82; w.b[1] = 127; w.b[2] = 0x80;
+    for (i = 3; i < 10; i++) w.b[i] = 0;
+    w.b[9] = 1; w.n = 10;
+    vec("5.2-length-top-bit", 0, &w, CAP_DEF, CAP_DEF, "E:1002");
+}
+
+/* ---- sec.5.4 fragmentation */
+
+static void case_5_4(void) {
+    wire_t w;
+    w_init(&w, 0); fr(&w, 0, WSF_OP_TEXT, "ab", -1); fr(&w, 1, WSF_OP_CONT, "cd", -1); fr_close(&w, 1000, 0, 0);
+    vec("5.4-two-fragments", 0, &w, CAP_DEF, CAP_DEF, "T0:2 T1:2 CL:1000:1");
+    w_init(&w, 1); fr(&w, 0, WSF_OP_BINARY, "a", -1); fr(&w, 0, WSF_OP_CONT, "b", -1); fr(&w, 1, WSF_OP_CONT, "c", -1); fr_close(&w, 1001, 0, 0);
+    vec("5.4-three-fragments", 1, &w, CAP_DEF, CAP_DEF, "B0:1 B0:1 B1:1 CL:1001:1");
+    w_init(&w, 0); fr(&w, 0, WSF_OP_TEXT, "", 0); fr(&w, 0, WSF_OP_CONT, "", 0); fr(&w, 1, WSF_OP_CONT, "", 0); fr_close(&w, -1, 0, 0);
+    vec("5.4-empty-fragments", 0, &w, CAP_DEF, CAP_DEF, "T0:0 T0:0 T1:0 CL:1005:1");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_CONT, "x", -1);
+    vec("5.4-continuation-without-message", 0, &w, CAP_DEF, CAP_DEF, "E:1002");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_TEXT, "a", -1); fr(&w, 1, WSF_OP_CONT, "x", -1);
+    vec("5.4-continuation-after-finished-message", 0, &w, CAP_DEF, CAP_DEF, "T1:1 E:1002");
+    w_init(&w, 1); fr(&w, 0, WSF_OP_TEXT, "a", -1); fr(&w, 1, WSF_OP_BINARY, "b", -1);
+    vec("5.4-new-message-inside-one", 1, &w, CAP_DEF, CAP_DEF, "T0:1 E:1002");
+    w_init(&w, 1); fr(&w, 0, WSF_OP_TEXT, "a", -1); fr(&w, 1, WSF_OP_TEXT, "b", -1);
+    vec("5.4-new-text-inside-text", 1, &w, CAP_DEF, CAP_DEF, "T0:1 E:1002");
+    w_init(&w, 0);
+    fr(&w, 0, WSF_OP_TEXT, "ab", -1); fr(&w, 1, WSF_OP_PING, "p1", -1); fr(&w, 1, WSF_OP_PONG, "q", -1);
+    fr(&w, 0, WSF_OP_CONT, "cd", -1); fr(&w, 1, WSF_OP_PING, "", 0); fr(&w, 1, WSF_OP_CONT, "ef", -1); fr_close(&w, 1000, 0, 0);
+    vec("5.4-control-between-fragments", 0, &w, CAP_DEF, CAP_DEF, "T0:2 PI:2 PO T0:2 PI:0 T1:2 CL:1000:1");
+    w_init(&w, 1); fr(&w, 0, WSF_OP_BINARY, "ab", -1); fr_close(&w, 1000, 0, 0);
+    vec("5.4-close-between-fragments", 1, &w, CAP_DEF, CAP_DEF, "B0:2 CL:1000:1");
+    w_init(&w, 0); fr(&w, 0, WSF_OP_TEXT, "a", -1); fr(&w, 1, WSF_OP_CONT, "b", -1); fr(&w, 1, WSF_OP_BINARY, "c", -1); fr_close(&w, 1000, 0, 0);
+    vec("5.4-message-after-fragmented-one", 0, &w, CAP_DEF, CAP_DEF, "T0:1 T1:1 B1:1 CL:1000:1");
+}
+
+/* ---- sec.5.5 control frames */
+
+static void case_5_5(void) {
+    wire_t w;
+    w_init(&w, 1); fr(&w, 1, WSF_OP_PING, 0, 125); fr_close(&w, 1000, 0, 0);
+    vec("5.5-ping-125", 1, &w, CAP_DEF, CAP_DEF, "PI:125 CL:1000:1");
+    w_init(&w, 1); fr(&w, 1, WSF_OP_PING, 0, 126);
+    vec("5.5-ping-126-refused", 1, &w, CAP_DEF, CAP_DEF, "E:1002");
+    w_init(&w, 0); fr(&w, 0, WSF_OP_PING, "x", -1);
+    vec("5.5-fragmented-ping-refused", 0, &w, CAP_DEF, CAP_DEF, "E:1002");
+    w_init(&w, 0); fr(&w, 0, WSF_OP_CLOSE, "", 0);
+    vec("5.5-fragmented-close-refused", 0, &w, CAP_DEF, CAP_DEF, "E:1002");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_PONG, 0, 126);
+    vec("5.5-pong-126-refused", 0, &w, CAP_DEF, CAP_DEF, "E:1002");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_PING, "a", -1); fr(&w, 1, WSF_OP_PING, "bb", -1); fr_close(&w, 1000, 0, 0);
+    vec("5.5.2-each-ping-answered", 0, &w, CAP_DEF, CAP_DEF, "PI:1 PI:2 CL:1000:1");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_PONG, "unsolicited", -1); fr_close(&w, 1000, 0, 0);
+    vec("5.5.3-unsolicited-pong", 0, &w, CAP_DEF, CAP_DEF, "PO CL:1000:1");
+}
+
+/* ---- sec.5.5.1 / sec.7.4 close */
+
+static int code_ok(int c) { return (c >= 1000 && c <= 1003) || (c >= 1007 && c <= 1014) || (c >= 3000 && c <= 4999); }
+
+static void case_close(void) {
+    static const int extra[] = { 0, 1, 999, 1016, 1999, 2000, 2999, 3000, 3999, 4000, 4999, 5000, 65535 };
+    char name[64], want[64];
+    wire_t w;
+    int c, i;
+    for (c = 1000; c <= 1015; c++) {
+        w_init(&w, 0); fr_close(&w, c, 0, 0);
+        cx_fmt(name, sizeof name, "7.4-close-code-%d", c);
+        if (code_ok(c)) cx_fmt(want, sizeof want, "CL:%d:1", c); else cx_fmt(want, sizeof want, "E:1002");
+        vec(name, 0, &w, CAP_DEF, CAP_DEF, want);
+    }
+    for (i = 0; i < (int)(sizeof extra / sizeof extra[0]); i++) {
+        c = extra[i];
+        w_init(&w, 1); fr_close(&w, c, 0, 0);
+        cx_fmt(name, sizeof name, "7.4-close-code-%d", c);
+        if (code_ok(c)) cx_fmt(want, sizeof want, "CL:%d:1", c); else cx_fmt(want, sizeof want, "E:1002");
+        vec(name, 1, &w, CAP_DEF, CAP_DEF, want);
+    }
+    w_init(&w, 0); fr_close(&w, -1, 0, 0);
+    vec("5.5.1-close-empty", 0, &w, CAP_DEF, CAP_DEF, "CL:1005:1");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_CLOSE, "\x03", 1);
+    vec("5.5.1-close-one-byte", 0, &w, CAP_DEF, CAP_DEF, "E:1002");
+    /* the byte after the one-byte payload must not be read: a ping first leaves 0x03 0xE8 (1000)
+     * in the control buffers, so reading two bytes would see a valid code */
+    w_init(&w, 0); fr(&w, 1, WSF_OP_PING, "\x03\xe8", 2); fr(&w, 1, WSF_OP_CLOSE, "\x03", 1);
+    vec("5.5.1-close-one-byte-after-ping", 0, &w, CAP_DEF, CAP_DEF, "PI:2 E:1002");
+    w_init(&w, 0); fr_close(&w, 1000, "bye \xc3\xa9", 6);
+    vec("5.5.1-close-reason-utf8", 0, &w, CAP_DEF, CAP_DEF, "CL:1000:1");
+    w_init(&w, 0); fr_close(&w, 1000, "bad \xc3", 5);
+    vec("5.5.1-close-reason-truncated-utf8", 0, &w, CAP_DEF, CAP_DEF, "E:1007");
+    w_init(&w, 1); fr_close(&w, 1001, "\xed\xa0\x80", 3);
+    vec("5.5.1-close-reason-surrogate", 1, &w, CAP_DEF, CAP_DEF, "E:1007");
+    w_init(&w, 1); fr_close(&w, 4000, 0, 123); fr_raw(&w, 1, 0, WSF_OP_TEXT, 1, "after", -1);
+    vec("5.5.1-close-reason-123-then-nothing-read", 1, &w, CAP_DEF, CAP_DEF, "CL:4000:1");
+}
+
+/* sec.5.5.1: after we sent a Close, data is discarded and the peer's Close gets no answer. */
+static void case_after_our_close(void) {
+    wire_t w;
+    char tr[256];
+    px_ws_t ws;
+    static unsigned char app[4096], out[4096];
+    unsigned char cf[16];
+    long cons, appn, pongn;
+    int closed, r;
+    w_init(&w, 0); fr(&w, 1, WSF_OP_TEXT, "late", -1); fr(&w, 0, WSF_OP_BINARY, "x", -1); fr(&w, 1, WSF_OP_PING, "p", -1); fr_close(&w, 1000, 0, 0);
+    pure(WSF_ROLE_CLIENT, &w, CAP_DEF, CAP_DEF, 1, tr, (long)sizeof tr);
+    if (!tk_ok(tx_eqz(tr, "X X PI:1 CL:1000:0"), "5.5.1-after-our-close.pure")) sy_eprintf("  trace [%s]\n", tr);
+    px_ws_init(&ws);
+    r = (int)px_ws_encode_frame(&ws, PX_WS_OP_CLOSE, 0, 0, cf, (long)sizeof cf);
+    r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+    {
+        back_t k;
+        parse_back(out, pongn, 1, &k);
+        tk_ok(r == 0 && appn == 0 && closed && cons == w.n && k.nclose == 0 && k.npong == 1, "5.5.1-after-our-close.px");
+    }
+    /* net.ws: ws_close sends one Close and waits through data for the peer's */
+    {
+        int sv[2];
+        ws_conn_t c;
+        unsigned char back[256];
+        long bn = 0;
+        back_t k;
+        if (sy_socketpair(sv) != 0) { tk_ok(0, "5.5.1-ws-close.socketpair"); return; }
+        w_init(&w, 0); fr(&w, 1, WSF_OP_BINARY, 0, 3000); fr(&w, 1, WSF_OP_TEXT, "\xff", 1); fr_close(&w, 1000, 0, 0);
+        sy_send_all(sv[0], w.b, w.n);
+        ws_conn_init(&c, sv[1], 0, 16);
+        r = ws_close(&c, 1001, "going", 5000);
+        sy_close(sv[1]);
+        for (;;) { long k2 = sy_recv(sv[0], back + bn, (long)sizeof back - bn); if (k2 <= 0) break; bn += k2; }
+        sy_close(sv[0]);
+        parse_back(back, bn, 1, &k);
+        tk_ok(r == 0 && c.close_code == 1000 && k.nclose == 1 && k.close_code[0] == 1001 && k.masked_ok, "5.5.1-ws-close-handshake");
+    }
+    {
+        int sv[2];
+        ws_conn_t c;
+        if (sy_socketpair(sv) != 0) return;
+        ws_conn_init(&c, sv[1], 1, 0);
+        r = ws_close(&c, 1000, 0, 200);   /* the peer never answers */
+        tk_ok(r == -1, "5.5.1-ws-close-timeout");
+        sy_close(sv[0]);
+        sy_close(sv[1]);
+    }
+}
+
+/* ---- sec.8.1 UTF-8 */
+
+typedef struct { const char *name; const char *s; long n; } u8_t;
+
+static const u8_t g_valid[] = {
+    { "ascii", "a", 1 }, { "2byte-min", "\xc2\x80", 2 }, { "2byte-max", "\xdf\xbf", 2 },
+    { "3byte-min", "\xe0\xa0\x80", 3 }, { "3byte-before-surrogates", "\xed\x9f\xbf", 3 },
+    { "3byte-after-surrogates", "\xee\x80\x80", 3 }, { "3byte-max", "\xef\xbf\xbf", 3 },
+    { "4byte-min", "\xf0\x90\x80\x80", 4 }, { "4byte-max", "\xf4\x8f\xbf\xbf", 4 },
+    { "4byte-mid", "\xf3\xbf\xbf\xbf", 4 }, { 0, 0, 0 }
+};
+
+static const u8_t g_invalid[] = {
+    { "overlong-2-c0", "\xc0\xaf", 2 }, { "overlong-2-c1", "\xc1\xbf", 2 },
+    { "overlong-3", "\xe0\x9f\xbf", 3 }, { "overlong-4", "\xf0\x8f\xbf\xbf", 4 },
+    { "surrogate-low", "\xed\xa0\x80", 3 }, { "surrogate-high", "\xed\xbf\xbf", 3 },
+    { "above-10ffff", "\xf4\x90\x80\x80", 4 }, { "f5", "\xf5\x80\x80\x80", 4 }, { "ff", "\xff", 1 },
+    { "lone-continuation", "\x80", 1 }, { "missing-continuation", "\xc3\x28", 2 },
+    { "truncated-at-fin-2", "\xc3", 1 }, { "truncated-at-fin-3", "\xe2\x82", 2 },
+    { "truncated-at-fin-4", "\xf0\x9f\x98", 3 }, { 0, 0, 0 }
+};
+
+static void case_8_1(void) {
+    char name[96], want[96];
+    wire_t w;
+    int i;
+    long k;
+    for (i = 0; g_valid[i].name; i++) {
+        w_init(&w, 0); fr(&w, 1, WSF_OP_TEXT, g_valid[i].s, g_valid[i].n); fr_close(&w, 1000, 0, 0);
+        cx_fmt(name, sizeof name, "8.1-valid-%s", g_valid[i].name);
+        cx_fmt(want, sizeof want, "T1:%ld CL:1000:1", g_valid[i].n);
+        vec(name, 0, &w, CAP_DEF, CAP_DEF, want);
+        /* split across fragments at every point */
+        for (k = 1; k < g_valid[i].n; k++) {
+            w_init(&w, 1); fr(&w, 0, WSF_OP_TEXT, g_valid[i].s, k); fr(&w, 1, WSF_OP_CONT, g_valid[i].s + k, g_valid[i].n - k); fr_close(&w, 1000, 0, 0);
+            cx_fmt(name, sizeof name, "8.1-valid-%s-split-%ld", g_valid[i].name, k);
+            cx_fmt(want, sizeof want, "T0:%ld T1:%ld CL:1000:1", k, g_valid[i].n - k);
+            vec(name, 1, &w, CAP_DEF, CAP_DEF, want);
+        }
+    }
+    for (i = 0; g_invalid[i].name; i++) {
+        w_init(&w, 0); fr(&w, 1, WSF_OP_TEXT, g_invalid[i].s, g_invalid[i].n);
+        cx_fmt(name, sizeof name, "8.1-invalid-%s", g_invalid[i].name);
+        vec(name, 0, &w, CAP_DEF, CAP_DEF, "E:1007");
+        /* binary data is not checked */
+        w_init(&w, 0); fr(&w, 1, WSF_OP_BINARY, g_invalid[i].s, g_invalid[i].n); fr_close(&w, 1000, 0, 0);
+        cx_fmt(name, sizeof name, "8.1-binary-not-checked-%s", g_invalid[i].name);
+        cx_fmt(want, sizeof want, "B1:%ld CL:1000:1", g_invalid[i].n);
+        vec(name, 0, &w, CAP_DEF, CAP_DEF, want);
+    }
+    /* across fragments: an invalid sequence split over two frames */
+    w_init(&w, 1); fr(&w, 0, WSF_OP_TEXT, "a\xed", 2); fr(&w, 1, WSF_OP_CONT, "\xa0\x80", 2);
+    vec("8.1-surrogate-across-fragments", 1, &w, CAP_DEF, CAP_DEF, "T0:2 E:1007");
+    w_init(&w, 0); fr(&w, 0, WSF_OP_TEXT, "\xe2\x82", 2); fr(&w, 1, WSF_OP_CONT, "", 0);
+    vec("8.1-truncated-at-last-fragment", 0, &w, CAP_DEF, CAP_DEF, "T0:2 E:1007");
+    w_init(&w, 0); fr(&w, 0, WSF_OP_TEXT, "\xe2\x82", 2); fr(&w, 1, WSF_OP_PING, "", 0); fr(&w, 1, WSF_OP_CONT, "\xac", 1); fr_close(&w, 1000, 0, 0);
+    vec("8.1-split-around-ping", 0, &w, CAP_DEF, CAP_DEF, "T0:2 PI:0 T1:1 CL:1000:1");
+    /* fails early: the bad byte is in the first fragment, the message is not finished */
+    w_init(&w, 0); fr(&w, 0, WSF_OP_TEXT, "ok\xc0", 3); fr(&w, 1, WSF_OP_CONT, "zz", 2);
+    vec("8.1-fail-fast-first-fragment", 0, &w, CAP_DEF, CAP_DEF, "E:1007");
+    /* the state of a finished message does not leak into the next */
+    w_init(&w, 0); fr(&w, 1, WSF_OP_TEXT, "\xc3\xa9", 2); fr(&w, 1, WSF_OP_TEXT, "\xa9", 1);
+    vec("8.1-new-message-starts-clean", 0, &w, CAP_DEF, CAP_DEF, "T1:2 E:1007");
+}
+
+/* ---- sec.10.4 caps */
+
+static void case_10_4(void) {
+    wire_t w;
+    w_init(&w, 0); fr(&w, 1, WSF_OP_BINARY, 0, 1000); fr_close(&w, 1000, 0, 0);
+    vec("10.4-frame-at-cap", 0, &w, 1000, 1000, "B1:1000 CL:1000:1");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_BINARY, 0, 1001);
+    vec("10.4-frame-over-cap", 0, &w, 1000, 1000, "E:1009");
+    w_init(&w, 1); fr(&w, 0, WSF_OP_TEXT, 0, 600); fr(&w, 1, WSF_OP_CONT, 0, 400); fr_close(&w, 1000, 0, 0);
+    vec("10.4-message-at-cap", 1, &w, 1000, 1000, "T0:600 T1:400 CL:1000:1");
+    w_init(&w, 1); fr(&w, 0, WSF_OP_TEXT, 0, 600); fr(&w, 1, WSF_OP_CONT, 0, 401);
+    vec("10.4-message-over-cap", 1, &w, 1000, 1000, "T0:600 E:1009");
+    w_init(&w, 0); fr(&w, 0, WSF_OP_BINARY, 0, 500); fr(&w, 0, WSF_OP_CONT, 0, 500); fr(&w, 1, WSF_OP_CONT, 0, 1);
+    vec("10.4-message-over-cap-frames-under", 0, &w, 600, 1000, "B0:500 B0:500 E:1009");
+    w_init(&w, 0); fr(&w, 1, WSF_OP_PING, 0, 125); fr_close(&w, 1000, 0, 0);
+    vec("10.4-control-not-capped-by-data-cap", 0, &w, 10, 10, "PI:125 CL:1000:1");
+    /* the header alone is refused: the payload is never read (net.ws over a socketpair) */
+    {
+        int sv[2];
+        ws_conn_t c;
+        static unsigned char buf[100];
+        unsigned char hdr[WSF_HEAD_MAX];
+        long h = wsf_encode_head(0, g_mk, WSF_OP_BINARY, 1 << 30, hdr);
+        int op, r;
+        long len;
+        if (sy_socketpair(sv) != 0) { tk_ok(0, "10.4-refused-on-header.socketpair"); return; }
+        sy_send_all(sv[0], hdr, h);   /* no payload follows, and the write side stays open */
+        ws_conn_init(&c, sv[1], 0, 0);
+        r = ws_recv_msg(&c, buf, (long)sizeof buf, &op, &len);
+        tk_ok(r == -1 && c.close_code == 1009, "10.4-refused-on-header");
+        sy_close(sv[0]);
+        sy_close(sv[1]);
+    }
+}
+
+/* ---- proxy.ws: answers are never dropped */
+
+static void case_px_room(void) {
+    wire_t w;
+    px_ws_t ws;
+    static unsigned char app[4096], out[64];
+    long cons = 0, appn = 0, pongn = 0;
+    int closed = 0, r;
+    w_init(&w, 0); fr(&w, 1, WSF_OP_BINARY, "ab", -1); fr(&w, 1, WSF_OP_PING, 0, 40); fr(&w, 1, WSF_OP_BINARY, "cd", -1);
+    px_ws_init(&ws);
+    r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, 20, &cons, &appn, &pongn, &closed);
+    tk_ok(r == 0 && appn == 2 && pongn == 0 && cons == 4, "5.5.2-px-stops-before-ping-without-room");
+    r = px_ws_feed(&ws, w.b + cons, w.n - cons, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+    tk_ok(r == 0 && appn == 2 && pongn == 2 + 4 + 40, "5.5.2-px-answers-when-room");
+    px_ws_init(&ws);
+    r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, 0, 0, &cons, &appn, &pongn, &closed);
+    tk_ok(r == -EINVAL && appn == 2, "5.5.2-px-null-pong-out-refused");
+    w_init(&w, 0); fr_close(&w, 1000, 0, 0);
+    px_ws_init(&ws);
+    r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, 7, &cons, &appn, &pongn, &closed);
+    tk_ok(r == 0 && !closed && cons == 0 && pongn == 0, "5.5.1-px-close-waits-for-room");
+    {
+        unsigned char fr2[256];
+        tk_ok(px_ws_set_limits(&ws, 100, 50) == -EINVAL && px_ws_set_limits(&ws, PX_WS_MAX_FRAME + 1, 1 << 21) == -EINVAL &&
+              px_ws_set_limits(&ws, 100, 1000) == 0 && ws.f.max_frame == 100 && ws.f.max_msg == 1000 &&
+              px_ws_encode_frame(&ws, PX_WS_OP_BINARY, fr2, 10, fr2 + 100, 50) > 0, "10.4-px-set-limits");
+    }
+}
+
+/* proxy.ws half-close (tunnel layers): the answer to a Close waits for the caller, data after our
+ * Close still arrives, and the checks of the Close itself are unchanged. */
+static void case_px_half_close(void) {
+    wire_t w;
+    px_ws_t ws;
+    static unsigned char app[4096], out[256];
+    unsigned char cf[16];
+    long cons = 0, appn = 0, pongn = 0;
+    int closed = 0, r;
+    back_t k;
+    w_init(&w, 0); fr(&w, 1, WSF_OP_BINARY, "tail", -1); fr_close(&w, -1, 0, 0);
+    px_ws_init(&ws);
+    px_ws_set_half_close(&ws, PX_WS_HALF_CLOSE_MS);
+    r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+    tk_ok(r == 0 && closed && appn == 4 && pongn == 0 && cons == w.n, "5.5.1-px-half-close-answer-deferred");
+    px_ws_init(&ws);
+    px_ws_set_half_close(&ws, PX_WS_HALF_CLOSE_MS);
+    px_ws_encode_frame(&ws, PX_WS_OP_CLOSE, 0, 0, cf, (long)sizeof cf);
+    w_init(&w, 0); fr(&w, 1, WSF_OP_BINARY, "more", -1); fr(&w, 1, WSF_OP_PING, "p", -1); fr_close(&w, 1000, 0, 0);
+    r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+    parse_back(out, pongn, 1, &k);
+    tk_ok(r == 0 && closed && appn == 4 && mm_same(app, "more", 4) && k.npong == 1 && k.nclose == 0,
+          "5.5.1-px-half-close-data-after-our-close");
+    px_ws_init(&ws);
+    px_ws_set_half_close(&ws, PX_WS_HALF_CLOSE_MS);
+    w_init(&w, 0); fr_close(&w, 1005, 0, 0);
+    r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+    parse_back(out, pongn, 1, &k);
+    tk_ok(r == -EPROTO && k.nclose == 1 && k.close_code[0] == 1002, "7.4-px-half-close-bad-code-still-refused");
+    px_ws_init(&ws);
+    px_ws_set_half_close(&ws, PX_WS_HALF_CLOSE_MS);
+    w_init(&w, 0); fr(&w, 1, WSF_OP_TEXT, "\xc0\xaf", 2);
+    r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+    parse_back(out, pongn, 1, &k);
+    tk_ok(r == -EILSEQ && k.nclose == 1 && k.close_code[0] == 1007, "8.1-px-half-close-utf8-still-checked");
+
+    /* the delayed answer is bounded: due exactly PX_WS_HALF_CLOSE_MS after it was first seen */
+    {
+        long t0 = 5000, n0, n1, n2, n3;
+        px_ws_init(&ws);
+        px_ws_set_half_close(&ws, PX_WS_HALF_CLOSE_MS);
+        w_init(&w, 0); fr_close(&w, 1001, 0, 0);
+        r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+        n0 = px_ws_close_due(&ws, t0, out, (long)sizeof out);
+        n1 = px_ws_close_due(&ws, t0 + PX_WS_HALF_CLOSE_MS - 1, out, (long)sizeof out);
+        n2 = px_ws_close_due(&ws, t0 + PX_WS_HALF_CLOSE_MS, out, (long)sizeof out);
+        parse_back(out, n2 > 0 ? n2 : 0, 1, &k);
+        n3 = px_ws_close_due(&ws, t0 + 2 * PX_WS_HALF_CLOSE_MS, out, (long)sizeof out);
+        tk_ok(r == 0 && pongn == 0 && n0 == 0 && n1 == 0 && n2 > 0 && k.nclose == 1 && k.close_code[0] == 1001 &&
+              n3 == 0, "5.5.1-px-half-close-answer-bounded");
+        px_ws_init(&ws);
+        r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+        tk_ok(px_ws_close_due(&ws, t0, out, (long)sizeof out) == 0 &&
+              px_ws_close_due(&ws, t0 + 10 * PX_WS_HALF_CLOSE_MS, out, (long)sizeof out) == 0,
+              "5.5.1-px-strict-mode-nothing-due");
+        px_ws_init(&ws);
+        px_ws_set_half_close(&ws, PX_WS_HALF_CLOSE_MS);
+        px_ws_encode_frame(&ws, PX_WS_OP_CLOSE, 0, 0, cf, (long)sizeof cf);
+        r = px_ws_feed(&ws, w.b, w.n, app, (long)sizeof app, out, (long)sizeof out, &cons, &appn, &pongn, &closed);
+        px_ws_close_due(&ws, t0, out, (long)sizeof out);
+        tk_ok(px_ws_close_due(&ws, t0 + PX_WS_HALF_CLOSE_MS, out, (long)sizeof out) == 0,
+              "5.5.1-px-half-close-no-second-close");
+        tk_ok(px_ws_set_half_close(&ws, -1) == -EINVAL, "px-half-close-negative-timeout-refused");
+    }
+}
+
+/* ---- the codec pieces */
+
+static void case_codec(void) {
+    unsigned char out[200];
+    char reason[130];
+    long i;
+    for (i = 0; i < 130; i++) reason[i] = 'r';
+    tk_ok(wsf_encode_close(0, g_mk, 1000, reason, 123, out, (long)sizeof out) == 2 + 2 + 123, "5.5-close-reason-123-encodes");
+    tk_ok(wsf_encode_close(0, g_mk, 1000, reason, 124, out, (long)sizeof out) == -EINVAL, "5.5-close-reason-124-refused");
+    tk_ok(wsf_encode_close(0, g_mk, 1005, 0, 0, out, (long)sizeof out) == -EINVAL, "7.4.1-encode-1005-refused");
+    tk_ok(wsf_encode_close(0, g_mk, 1006, 0, 0, out, (long)sizeof out) == -EINVAL, "7.4.1-encode-1006-refused");
+    tk_ok(wsf_encode_close(0, g_mk, 0, reason, 1, out, (long)sizeof out) == -EINVAL, "5.5.1-encode-reason-without-code-refused");
+    tk_ok(wsf_encode_close(1, g_mk, 1000, 0, 0, out, 7) == -ERANGE, "5.5.1-encode-close-short-buffer");
+}
+
+int main(void) {
+    tk_begin("ws6455.");
+    case_5_1();
+    case_5_2();
+    case_5_4();
+    case_5_5();
+    case_close();
+    case_after_our_close();
+    case_8_1();
+    case_10_4();
+    case_px_room();
+    case_px_half_close();
+    case_codec();
+    return tk_end("WS_RFC6455", 0);
+}

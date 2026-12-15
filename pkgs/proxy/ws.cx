@@ -9,7 +9,25 @@
  *     exceeding PX_WS_MAX_FRAME (64 KiB) to prevent memory amplification.
  *   - Handles fragmentation (FIN=0 + continuation 0x00), automatic PING -> PONG,
  *     and CLOSE (0x08) cleanly in pure memory so it stacks over TCP or TLS 1.3.
- *
+ *   - Since 0.3.0 the message rules are net.wsframe's wsf_conn_t: reserved opcodes refused,
+ *     sec.5.4 fragment order, strict UTF-8 for text (sec.8.1), close codes checked and a received
+ *     Close answered with its code (sec.5.5.1, sec.7.4), a Pong is never dropped for lack of room.
+ *   - Caps: PX_WS_MAX_FRAME (64 KiB) per data frame and PX_WS_MAX_MSG (1 MiB) per message, over
+ *     either is a 1009 close.  Why 1 MiB for a tunnel: px forwards each frame as it arrives and
+ *     never holds a whole message, so the message cap is not a memory bound; it bounds a peer that
+ *     keeps one message open forever.  Tunnel peers write one message per write call (tens of KiB
+ *     at most), so 1 MiB leaves a wide margin.  px_ws_set_limits changes both per connection.
+ *   - Half-close (px_ws_set_half_close, set by proxy.chain and proxy.server for every tunnel
+ *     layer): a tunnel carries one TCP stream each way and uses Close as the end of one direction,
+ *     like a TCP FIN.  The tunnel delays its answer to a received Close to keep TCP half-close
+ *     semantics: the caller answers when its own direction ends (px_stream_queue_close).  Sec.5.5.1
+ *     says an endpoint SHOULD answer a Close as soon as practical, so the delay is a trade-off
+ *     inside that SHOULD, not a MUST broken.  The delay is bounded: px_ws_close_due answers the
+ *     Close once TIMEOUT_MS (PX_WS_HALF_CLOSE_MS, 30 s, for tunnels) has passed since the caller
+ *     first saw it, and the caller then closes the connection.  Data frames that arrive after our
+ *     own Close are still delivered: sec.5.5.1 forbids us to send data after our Close, not to
+ *     accept it.  Code, reason and UTF-8 checks are unchanged.
+ *     Without it (the default) a Close is answered at once and later data is discarded.
  * The handshake, frame-header and masking code is net.wsframe, shared with net.ws.
  */
 #pragma cx module ws
@@ -24,15 +42,21 @@ enum {
     PX_WS_OP_CLOSE  = 0x08,
     PX_WS_OP_PING   = 0x09,
     PX_WS_OP_PONG   = 0x0A,
-    PX_WS_MAX_FRAME = 65536
+    PX_WS_MAX_FRAME = 65536,
+    PX_WS_MAX_MSG   = 1 << 20,
+    PX_WS_HALF_CLOSE_MS = 30000
 };
 
 typedef struct {
     int is_server;
     int in_frag;
-    int closed;
+    int closed;              /* the peer's Close arrived */
     unsigned char mask_override[4];
     int use_mask_override;
+    long half_close_ms;      /* 0: off; else the longest delay before a Close is answered */
+    long peer_close_ms;      /* when px_ws_close_due first saw the peer's Close (0: not yet) */
+    int peer_close_code;     /* the code our delayed answer carries */
+    wsf_conn_t f;            /* message state and caps (net.wsframe) */
 } px_ws_t;
 
 void px_ws_init(px_ws_t *ws) {
@@ -41,13 +65,17 @@ void px_ws_init(px_ws_t *ws) {
     ws->in_frag = 0;
     ws->closed = 0;
     ws->use_mask_override = 0;
+    ws->half_close_ms = 0;
+    ws->peer_close_ms = 0;
+    ws->peer_close_code = 0;
     ws->mask_override[0] = 0; ws->mask_override[1] = 0;
     ws->mask_override[2] = 0; ws->mask_override[3] = 0;
+    wsf_conn_init(&ws->f, WSF_ROLE_CLIENT, PX_WS_MAX_FRAME, PX_WS_MAX_MSG);
 }
 
 void px_ws_init_server(px_ws_t *ws) {
     px_ws_init(ws);
-    if (ws) ws->is_server = 1;
+    if (ws) { ws->is_server = 1; ws->f.role = WSF_ROLE_SERVER; }
 }
 
 void px_ws_sha1(const unsigned char *data, long len, unsigned char out[20]) {
@@ -86,7 +114,8 @@ long px_ws_build_upgrade_resp(char *out, long cap, const char *client_key) {
     return wsf_build_upgrade_resp(out, cap, client_key);
 }
 
-/* Encode one RFC 6455 frame: masked when client (is_server==0), unmasked when server (is_server==1). */
+/* Encode one RFC 6455 frame: masked when client (is_server==0), unmasked when server (is_server==1).
+ * Encoding a CLOSE records that we sent one (sec.5.5.1: later data frames are discarded). */
 long px_ws_encode_frame(px_ws_t *ws, int opcode, const unsigned char *payload, long plen,
                         unsigned char *out, long cap) {
     unsigned char mask[4], hdr[WSF_HEAD_MAX];
@@ -106,19 +135,68 @@ long px_ws_encode_frame(px_ws_t *ws, int opcode, const unsigned char *payload, l
         mm_copy(out + hlen, cap - hlen, payload, plen);
         if (do_mask) wsf_mask(out + hlen, plen, mask, 0);
     }
+    if (ws && opcode == PX_WS_OP_CLOSE) ws->f.close_sent = 1;
     return hlen + plen;
 }
 
+/* Frame and message caps of WS (defaults PX_WS_MAX_FRAME, PX_WS_MAX_MSG); 0 or -EINVAL. */
+int px_ws_set_limits(px_ws_t *ws, long max_frame, long max_msg) {
+    if (!ws || max_frame <= 0 || max_frame > PX_WS_MAX_FRAME || max_msg < max_frame) return -EINVAL;
+    ws->f.max_frame = max_frame;
+    ws->f.max_msg = max_msg;
+    return 0;
+}
+
+/* Close as the end of one direction of a tunnel, the answer to a Close delayed by at most
+ * TIMEOUT_MS (see the file header).  0 turns the mode off; <0 is -EINVAL. */
+int px_ws_set_half_close(px_ws_t *ws, long timeout_ms) {
+    if (!ws || timeout_ms < 0) return -EINVAL;
+    ws->half_close_ms = timeout_ms;
+    return 0;
+}
+
+/* A Close with CODE (0: none) into OUT[0..CAP); its length, or <0. */
+static long px_ws_close_frame(px_ws_t *ws, int code, unsigned char *out, long cap) {
+    unsigned char mask[4];
+    int do_mask = ws->is_server ? 0 : 1;
+    long n;
+    if (do_mask) {
+        if (ws->use_mask_override) mm_copy(mask, 4, ws->mask_override, 4);
+        else if (wsf_new_mask(mask) != 0) return -EIO;
+    }
+    n = wsf_encode_close(do_mask, mask, code, 0, 0, out, cap);
+    if (n > 0) ws->f.close_sent = 1;
+    return n;
+}
+
+/* Half-close bound.  Returns 0 while nothing is due; once the peer's Close has waited
+ * half_close_ms since the first call that saw it (NOW_MS), writes our answering Close into
+ * OUT[0..CAP) and returns its length; the caller sends it and closes the connection.
+ * <0 on a short OUT.  Call it on every timer tick of a half-closed tunnel. */
+long px_ws_close_due(px_ws_t *ws, long now_ms, unsigned char *out, long cap) {
+    if (!ws || !ws->half_close_ms || !ws->closed || ws->f.close_sent) return 0;
+    if (!ws->peer_close_ms) { ws->peer_close_ms = now_ms ? now_ms : 1; return 0; }
+    if (now_ms - ws->peer_close_ms < ws->half_close_ms) return 0;
+    return px_ws_close_frame(ws, ws->peer_close_code, out, cap);
+}
+
 /* Decode zero or more complete RFC 6455 frames from WIRE[0..NLEN).
- * - Client (is_server==0): requires unmasked frames (RFC 6455 sec.5.1).
- * - Server (is_server==1): requires masked frames and unmasks payload (RFC 6455 sec.5.1).
- * - PING frames automatically produce a PONG frame (masked for client, unmasked for server).
- * - CLOSE frames set *CLOSED_OUT = 1. */
+ * - Client (is_server==0): requires unmasked frames; server: masked frames, unmasked here (sec.5.1).
+ * - Data payloads go to APP_OUT in order; text is checked as strict UTF-8 across fragments (sec.8.1);
+ *   fragments must follow sec.5.4 (control frames may come between them).
+ * - PING produces a PONG with the same payload in PONG_OUT; a CLOSE is checked (code, reason) and
+ *   answered in PONG_OUT with a Close echoing its code (sec.5.5.1, sec.7.4), *CLOSED_OUT = 1.
+ *   When PONG_OUT has no room the feed stops before that frame (nothing is dropped); a NULL
+ *   PONG_OUT with a control frame to answer is -EINVAL.
+ * - After we sent a Close (px_ws_encode_frame), data frames are discarded.
+ * Errors: -EPROTO (1002), -EILSEQ (1007), -EMSGSIZE (1009: over the frame or message cap); the
+ * Close with that code is in PONG_OUT when it fits, and *CONSUMED_OUT/ *PONG_LEN_OUT are set. */
 int px_ws_feed(px_ws_t *ws, const unsigned char *wire, long nlen,
                unsigned char *app_out, long app_cap,
                unsigned char *pong_out, long pong_cap,
                long *consumed_out, long *app_len_out, long *pong_len_out, int *closed_out) {
     long pos = 0, app_n = 0, pong_n = 0;
+    int rc = 0, code = 0;
 
     if (!ws || !consumed_out || !app_len_out || !pong_len_out || !closed_out) return -EINVAL;
     *consumed_out = 0;
@@ -128,65 +206,76 @@ int px_ws_feed(px_ws_t *ws, const unsigned char *wire, long nlen,
 
     while (pos + 2 <= nlen && !ws->closed) {
         wsf_head_t h;
-        int op;
+        wsf_ev_t ev;
         long hlen, plen;
         int r = wsf_parse_head(wire + pos, nlen - pos,
                                ws->is_server ? WSF_ROLE_SERVER : WSF_ROLE_CLIENT, &h);
-        if (r < 0) return r;
+        if (r < 0) { rc = r; code = WSF_CLOSE_PROTOCOL; break; }
         if (r == 0) break;                                     /* incomplete header */
         hlen = r;
-        if (h.plen > (unsigned long long)PX_WS_MAX_FRAME) return -EMSGSIZE;
+        if (h.op < 8 && ws->f.close_sent && !ws->half_close_ms) {
+            /* discarded after our Close; caps do not apply to what is thrown away */
+            if ((unsigned long long)(nlen - pos - hlen) < h.plen) break;
+            pos += hlen + (long)h.plen;
+            continue;
+        }
+        r = wsf_rx_head(&ws->f, &h, &code);
+        if (r < 0) { rc = r; break; }
         plen = (long)h.plen;
         if (nlen - pos < hlen + plen) break;                   /* incomplete frame */
-        op = h.op;
 
-        if (op >= 8) {
-            if (op == PX_WS_OP_CLOSE) {
+        if (h.op >= 8) {
+            unsigned char pbuf[WSF_CTRL_MAX];
+            if (plen > 0) mm_copy(pbuf, (long)sizeof pbuf, wire + pos + hlen, plen);
+            if (h.masked) wsf_mask(pbuf, plen, h.mkey, 0);
+            if (h.op == PX_WS_OP_PING || (h.op == PX_WS_OP_CLOSE && !ws->half_close_ms)) {
+                /* room for the answer first: a Pong of PLEN, or a Close with a code */
+                long need = (h.op == PX_WS_OP_PING ? plen : 2) + 6;
+                if (!pong_out) { rc = -EINVAL; break; }
+                if (pong_cap - pong_n < need) break;           /* wait for room */
+            }
+            r = wsf_rx_payload(&ws->f, &h, pbuf, plen, &ev, &code);
+            if (r < 0) { rc = r; break; }
+            if (ev.type == WSF_EV_PING) {
+                long wn = px_ws_encode_frame(ws, PX_WS_OP_PONG, pbuf, plen,
+                                             pong_out + pong_n, pong_cap - pong_n);
+                if (wn < 0) { rc = (int)wn; break; }
+                pong_n += wn;
+            } else if (ev.type == WSF_EV_CLOSE) {
+                if (ev.reply && !ws->half_close_ms) {
+                    long wn = px_ws_close_frame(ws, wsf_close_reply_code(&ev),
+                                                pong_out + pong_n, pong_cap - pong_n);
+                    if (wn < 0) { rc = (int)wn; break; }
+                    pong_n += wn;
+                }
+                if (ev.reply) ws->peer_close_code = wsf_close_reply_code(&ev);
                 ws->closed = 1;
                 *closed_out = 1;
                 pos += hlen + plen;
                 break;
-            } else if (op == PX_WS_OP_PING) {
-                unsigned char pbuf[128];
-                if (plen > 0) mm_copy(pbuf, (long)sizeof pbuf, wire + pos + hlen, plen);
-                if (h.masked) wsf_mask(pbuf, plen, h.mkey, 0);
-                if (pong_out && pong_cap > pong_n) {
-                    long wn = px_ws_encode_frame(ws, PX_WS_OP_PONG, pbuf, plen,
-                                                 pong_out + pong_n, pong_cap - pong_n);
-                    if (wn < 0) break; /* wait for space */
-                    pong_n += wn;
-                }
-                pos += hlen + plen;
-                continue;
-            } else if (op == PX_WS_OP_PONG) {
-                pos += hlen + plen;
-                continue;
-            } else {
-                return -EPROTO;
             }
+            pos += hlen + plen;
+            continue;
         }
 
-        /* Data frame: binary, text, or continuation */
-        if (op == PX_WS_OP_CONT) {
-            if (!ws->in_frag) return -EPROTO;
-        } else if (op == PX_WS_OP_BINARY || op == PX_WS_OP_TEXT) {
-            if (ws->in_frag) return -EPROTO;
-        } else {
-            return -EPROTO;
-        }
-
-        if (app_n + plen > app_cap) break; /* backpressure: stop before this frame */
+        if (app_n + plen > app_cap) break;                     /* backpressure: stop before this frame */
         if (plen > 0) {
             mm_copy(app_out + app_n, app_cap - app_n, wire + pos + hlen, plen);
             if (h.masked) wsf_mask(app_out + app_n, plen, h.mkey, 0);
-            app_n += plen;
         }
-        ws->in_frag = h.fin ? 0 : 1;
+        r = wsf_rx_payload(&ws->f, &h, app_out + app_n, plen, &ev, &code);
+        if (r < 0) { rc = r; break; }
+        if (ev.type == WSF_EV_DATA || (ws->half_close_ms && ev.type == WSF_EV_NONE)) app_n += plen;
+        ws->in_frag = ws->f.msg_op != 0;
         pos += hlen + plen;
     }
 
+    if (rc < 0 && code && pong_out && !ws->f.close_sent) {
+        long wn = px_ws_close_frame(ws, code, pong_out + pong_n, pong_cap - pong_n);
+        if (wn > 0) pong_n += wn;
+    }
     *consumed_out = pos;
     *app_len_out = app_n;
     *pong_len_out = pong_n;
-    return 0;
+    return rc;
 }

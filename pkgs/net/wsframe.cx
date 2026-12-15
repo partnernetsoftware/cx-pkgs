@@ -13,10 +13,26 @@
  *   wsf_mask(buf, n, mask, off)              XOR with the masking key from payload offset OFF
  *   wsf_parse_head(wire, n, role, &h)        one frame header: 0 need more, >0 its length, <0 refused
  *
+ * Message layer (since 0.2.0, pure, used by net.ws and proxy.ws):
+ *   wsf_utf8_init/feed/done                  streaming strict UTF-8 check (sec.8.1, RFC 3629)
+ *   wsf_close_code_ok(code)                  may CODE appear in a Close frame on the wire (sec.7.4)
+ *   wsf_conn_init(c, role, max_frame, max_msg)
+ *   wsf_rx_head(c, &h, &code)                frame checks before its payload is read
+ *   wsf_rx_payload(c, &h, pl, n, &ev, &code) one unmasked frame -> one event (data, ping, pong, close)
+ *   wsf_encode_close(masked, mask, code, reason, rlen, out, cap)   a whole Close frame
+ * On an error both rx calls return <0 and set CODE to the close code to send: 1002 protocol error,
+ * 1007 invalid UTF-8 in a text message or a close reason, 1009 frame or message over its cap.
+ *
  * Role for wsf_parse_head: WSF_ROLE_SERVER refuses unmasked frames, WSF_ROLE_CLIENT refuses masked
  * frames (sec.5.1), WSF_ROLE_ANY checks neither (only for net.ws's role-less ws_recv_frame).
- * Always refused: RSV bits (no extension is negotiated), a 64-bit length with the top bit set,
- * and a control frame that is fragmented or over 125 bytes (sec.5.5). Size caps belong to callers.
+ * Always refused: RSV bits (no extension is negotiated), a reserved opcode 3-7 or 0xB-0xF
+ * (sec.5.2), a 64-bit length with the top bit set, and a control frame that is fragmented or over
+ * 125 bytes (sec.5.5). Size caps are in wsf_conn_t.
+ *
+ * Close codes (sec.7.4): 1000-1003 and 1007-1011 (sec.7.4.1), 1012-1014 (assigned later in the IANA
+ * "WebSocket Close Code Number Registry" that sec.11.7 sets up) and 3000-4999 (sec.7.4.2) may be
+ * sent.  1004, 1005, 1006 and 1015 "MUST NOT be set" in a Close frame, and every other code below
+ * 3000 is unassigned: a Close frame carrying one is a protocol error (1002).
  */
 #pragma cx module wsframe
 #pragma cx use mem.bytes
@@ -37,7 +53,18 @@ enum {
     WSF_ROLE_ANY    = -1,
     WSF_ROLE_CLIENT = 0,
     WSF_ROLE_SERVER = 1,
-    WSF_HEAD_MAX  = 14
+    WSF_HEAD_MAX  = 14,
+    WSF_CTRL_MAX  = 125,
+    WSF_CLOSE_NORMAL    = 1000,
+    WSF_CLOSE_PROTOCOL  = 1002,
+    WSF_CLOSE_NO_STATUS = 1005,
+    WSF_CLOSE_BAD_DATA  = 1007,
+    WSF_CLOSE_TOO_BIG   = 1009,
+    WSF_EV_NONE  = 0,    /* nothing for the application (a data frame dropped after our Close) */
+    WSF_EV_DATA  = 1,
+    WSF_EV_PING  = 2,
+    WSF_EV_PONG  = 3,
+    WSF_EV_CLOSE = 4
 };
 
 typedef struct {
@@ -319,6 +346,7 @@ int wsf_parse_head(const unsigned char *wire, long n, int role, wsf_head_t *h) {
     h->masked = (wire[1] & 0x80) != 0;
     h->plen = (unsigned long long)(wire[1] & 0x7f);
     if (wire[0] & 0x70) return -EPROTO;
+    if ((h->op >= 3 && h->op <= 7) || h->op >= 0x0B) return -EPROTO;   /* reserved opcodes (sec.5.2) */
     if (role == WSF_ROLE_SERVER && !h->masked) return -EPROTO;
     if (role == WSF_ROLE_CLIENT && h->masked) return -EPROTO;
     if (h->plen == 126) {
@@ -341,4 +369,183 @@ int wsf_parse_head(const unsigned char *wire, long n, int role, wsf_head_t *h) {
         for (k = 0; k < 4; k++) h->mkey[k] = 0;
     }
     return (int)hlen;
+}
+
+/* ---- message layer */
+
+/* Streaming UTF-8 check (RFC 3629 sec.4): NEED continuation bytes still expected, the next one in
+ * [LO, HI].  Refuses overlong forms, surrogates D800-DFFF, values above 10FFFF and the bytes C0,
+ * C1, F5-FF at the first byte that cannot start or continue a valid sequence. */
+typedef struct {
+    int need;
+    unsigned char lo, hi;
+} wsf_utf8_t;
+
+void wsf_utf8_init(wsf_utf8_t *u) {
+    u->need = 0;
+    u->lo = 0x80;
+    u->hi = 0xBF;
+}
+
+/* 0 while S[0..N) continues valid UTF-8, -1 at the first invalid byte. */
+int wsf_utf8_feed(wsf_utf8_t *u, const unsigned char *s, long n) {
+    long i;
+    for (i = 0; i < n; i++) {
+        unsigned c = s[i];
+        if (u->need) {
+            if (c < u->lo || c > u->hi) return -1;
+            u->need--;
+            u->lo = 0x80;
+            u->hi = 0xBF;
+            continue;
+        }
+        if (c < 0x80) continue;
+        if (c >= 0xC2 && c <= 0xDF) { u->need = 1; continue; }
+        if (c == 0xE0) { u->need = 2; u->lo = 0xA0; continue; }
+        if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) { u->need = 2; continue; }
+        if (c == 0xED) { u->need = 2; u->hi = 0x9F; continue; }
+        if (c == 0xF0) { u->need = 3; u->lo = 0x90; continue; }
+        if (c >= 0xF1 && c <= 0xF3) { u->need = 3; continue; }
+        if (c == 0xF4) { u->need = 3; u->hi = 0x8F; continue; }
+        return -1;
+    }
+    return 0;
+}
+
+/* 1 when the text fed so far ends on a whole character. */
+int wsf_utf8_done(const wsf_utf8_t *u) { return u->need == 0; }
+
+/* May CODE be carried by a Close frame (see the file header)? */
+int wsf_close_code_ok(int code) {
+    if (code >= 1000 && code <= 1003) return 1;
+    if (code >= 1007 && code <= 1014) return 1;
+    return code >= 3000 && code <= 4999;
+}
+
+typedef struct {
+    int role;              /* WSF_ROLE_CLIENT or WSF_ROLE_SERVER */
+    long max_frame;        /* payload cap of one data frame */
+    long max_msg;          /* cap of one whole (possibly fragmented) message */
+    int msg_op;            /* WSF_OP_TEXT/BINARY while a message is open, else 0 */
+    long msg_len;
+    wsf_utf8_t u8;
+    int close_sent;        /* we sent a Close: data frames are dropped until the peer's Close */
+    int close_rcvd;        /* the peer's Close arrived: nothing more is read */
+} wsf_conn_t;
+
+typedef struct {
+    int type;              /* WSF_EV_* */
+    int op;                /* DATA: the message's opcode (TEXT or BINARY) */
+    int fin_msg;           /* DATA: this frame ends the message */
+    int code;              /* CLOSE: the peer's code, WSF_CLOSE_NO_STATUS when it sent none */
+    int reply;             /* CLOSE: 1 when the caller must answer with a Close echoing CODE
+                            * (wsf_close_reply_code); PING: always 1 (a Pong with the same data) */
+    const unsigned char *data;   /* DATA: the payload; PING/PONG: the payload; CLOSE: the reason */
+    long n;
+} wsf_ev_t;
+
+void wsf_conn_init(wsf_conn_t *c, int role, long max_frame, long max_msg) {
+    c->role = role;
+    c->max_frame = max_frame;
+    c->max_msg = max_msg;
+    c->msg_op = 0;
+    c->msg_len = 0;
+    wsf_utf8_init(&c->u8);
+    c->close_sent = 0;
+    c->close_rcvd = 0;
+}
+
+/* Checks on header H before its payload is read: 0, or <0 with *CODE the close code to send. */
+int wsf_rx_head(wsf_conn_t *c, const wsf_head_t *h, int *code) {
+    *code = WSF_CLOSE_PROTOCOL;
+    if (c->close_rcvd) return -EPROTO;
+    if (h->op >= 8) return 0;   /* control frames: fin and size checked by wsf_parse_head */
+    if (h->op == WSF_OP_CONT) {
+        if (!c->msg_op) return -EPROTO;                    /* sec.5.4: nothing to continue */
+    } else if (c->msg_op) {
+        return -EPROTO;                                    /* sec.5.4: a new message inside one */
+    }
+    if (h->plen > (unsigned long long)c->max_frame) { *code = WSF_CLOSE_TOO_BIG; return -EMSGSIZE; }
+    if ((h->op == WSF_OP_CONT ? c->msg_len : 0) + (long)h->plen > c->max_msg) {
+        *code = WSF_CLOSE_TOO_BIG;
+        return -EMSGSIZE;
+    }
+    *code = 0;
+    return 0;
+}
+
+/* One frame whose header passed wsf_rx_head; PL[0..N) its unmasked payload.  0 with *EV set, or
+ * <0 with *CODE the close code to send. */
+int wsf_rx_payload(wsf_conn_t *c, const wsf_head_t *h, const unsigned char *pl, long n,
+                   wsf_ev_t *ev, int *code) {
+    ev->type = WSF_EV_NONE;
+    ev->op = h->op;
+    ev->fin_msg = 0;
+    ev->code = 0;
+    ev->reply = 0;
+    ev->data = pl;
+    ev->n = n;
+    *code = 0;
+    if (h->op == WSF_OP_PING) { ev->type = WSF_EV_PING; ev->reply = 1; return 0; }
+    if (h->op == WSF_OP_PONG) { ev->type = WSF_EV_PONG; return 0; }
+    if (h->op == WSF_OP_CLOSE) {
+        wsf_utf8_t u;
+        if (n == 1) { *code = WSF_CLOSE_PROTOCOL; return -EPROTO; }           /* sec.5.5.1 */
+        ev->code = n == 0 ? WSF_CLOSE_NO_STATUS : (pl[0] << 8) | pl[1];
+        if (n > 0 && !wsf_close_code_ok(ev->code)) { *code = WSF_CLOSE_PROTOCOL; return -EPROTO; }
+        wsf_utf8_init(&u);
+        if (n > 2 && (wsf_utf8_feed(&u, pl + 2, n - 2) != 0 || !wsf_utf8_done(&u))) {
+            *code = WSF_CLOSE_BAD_DATA;
+            return -EILSEQ;
+        }
+        ev->type = WSF_EV_CLOSE;
+        ev->data = n > 2 ? pl + 2 : pl;
+        ev->n = n > 2 ? n - 2 : 0;
+        ev->reply = !c->close_sent;
+        c->close_rcvd = 1;
+        return 0;
+    }
+    if (h->op != WSF_OP_CONT) {
+        c->msg_op = h->op;
+        c->msg_len = 0;
+        wsf_utf8_init(&c->u8);
+    }
+    c->msg_len += n;
+    if (c->msg_op == WSF_OP_TEXT &&
+        (wsf_utf8_feed(&c->u8, pl, n) != 0 || (h->fin && !wsf_utf8_done(&c->u8)))) {
+        *code = WSF_CLOSE_BAD_DATA;
+        return -EILSEQ;
+    }
+    ev->op = c->msg_op;
+    ev->fin_msg = h->fin;
+    if (h->fin) c->msg_op = 0;
+    ev->type = c->close_sent ? WSF_EV_NONE : WSF_EV_DATA;   /* sec.5.5.1: after our Close, discard */
+    return 0;
+}
+
+/* The code a Close reply echoes: the peer's, or none (0) when its Close had no code. */
+int wsf_close_reply_code(const wsf_ev_t *ev) {
+    return ev->code == WSF_CLOSE_NO_STATUS ? 0 : ev->code;
+}
+
+/* A whole Close frame with CODE (0: no code, no reason) and REASON[0..RLEN) into OUT; its length,
+ * -EINVAL for a code that may not be sent or a reason over 123 bytes, -ERANGE when CAP is short. */
+long wsf_encode_close(int masked, const unsigned char mask[4], int code, const char *reason, long rlen,
+                      unsigned char *out, long cap) {
+    unsigned char hdr[WSF_HEAD_MAX], pl[WSF_CTRL_MAX];
+    long n = 0, h, i;
+    if (code != 0 && !wsf_close_code_ok(code)) return -EINVAL;
+    if (rlen < 0 || rlen > WSF_CTRL_MAX - 2 || (rlen > 0 && (!reason || code == 0))) return -EINVAL;
+    if (code) {
+        pl[n++] = (unsigned char)(code >> 8);
+        pl[n++] = (unsigned char)(code & 0xff);
+        for (i = 0; i < rlen; i++) pl[n++] = (unsigned char)reason[i];
+    }
+    h = wsf_encode_head(masked, mask, WSF_OP_CLOSE, n, hdr);
+    if (h < 0) return h;
+    if (h + n > cap) return -ERANGE;
+    for (i = 0; i < h; i++) out[i] = hdr[i];
+    for (i = 0; i < n; i++) out[h + i] = pl[i];
+    if (masked) wsf_mask(out + h, n, mask, 0);
+    return h + n;
 }
