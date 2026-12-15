@@ -23,11 +23,17 @@ English | [中文](README_zh.md)
 - Single package index: `index.tsv` (`pkg / ver / tier / min_core / sha256 / path / deps / desc`).
 - Verification entries (one command for all checks):
   ```bash
-  cx tools/check-all.cx --
+  cx tools/run-checks.cx --
   ```
   Set `CX_DRIVER=/path/to/gcc_cx.com` (or `clang_cx.com`) to run every sub-check
   through that driver instead of the installed `cx`; the first output line is
   `CHECK_ALL driver=<value>`.
+- On native Windows x64, `cx -run` (cx <= 0.5.130) runs the program inside the `cx.exe` process
+  unless `CX_NO_INPROC=1` is set. Such a program then sees `cx.exe` as its own path
+  (`sy_self_path`), inherits cx.exe's binary `_fmode` and its console control handler, and so
+  behaves differently from the same program built with `-o` and started on its own. The apps
+  and std gates set `CX_NO_INPROC=1` so every test runs as a real process. The compiler
+  change is scheduled for v0.5.131.
 
 ## Ports (`ports/`) and New Libraries (`pkgs/`)
 

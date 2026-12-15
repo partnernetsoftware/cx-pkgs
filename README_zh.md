@@ -22,7 +22,7 @@
 - 唯一包索引：`index.tsv`（`pkg / ver / tier / min_core / sha256 / path / deps / desc`）。
 - 一键全量校验入口：
   ```bash
-  cx tools/check-all.cx --
+  cx tools/run-checks.cx --
   ```
 
 ## 工具移植（`ports/`）与新增库包（`pkgs/`）
