@@ -21,8 +21,9 @@ the cxsh suites have not yet run natively there.
 
 - **Interactive and non-interactive.** The shell is interactive with `-i`, or when there is no
   `-c` and no script operand and standard input and standard error are terminals.
-- **No command-line editing, no history.** Lines are read in the terminal's own (canonical)
-  mode; `set -o vi` is refused. Bytes are handled in the POSIX locale.
+- **History, no command-line editing.** An interactive shell keeps a command history list for
+  `fc`. Lines are read in the terminal's own (canonical) mode; `set -o vi` is refused. Bytes are
+  handled in the POSIX locale.
 - **One command at a time.** Input is parsed one complete command, run, then the next is read,
   so `alias` and `set -n` affect what follows. Standard input is read one byte at a time, so a
   utility started by a script read from standard input reads the rest of that input.
@@ -49,7 +50,7 @@ the cxsh suites have not yet run natively there.
 - **Special:** `:` `.` `break` `continue` `eval` `exec` `exit` `export` `readonly` `return` `set`
   `shift` `trap` `unset`. Assignments before them stay in effect; a redirection or usage error in
   one makes a non-interactive shell exit.
-- **Regular:** `alias` `bg` `cd` `command` `echo` `false` `fg` `getopts` `jobs` `kill` `printf`
+- **Regular:** `alias` `bg` `cd` `command` `echo` `false` `fc` `fg` `getopts` `jobs` `kill` `printf`
   `pwd` `read` `test` `[` `true` `type` `ulimit` `umask` `unalias` `wait`.
 - **Extension to POSIX:** `local [-] [name[=value]...]`, as in the dash and ash manuals (BusyBox
   scripts depend on it). Inside a function each name becomes local: its value and export
@@ -125,9 +126,45 @@ here; the test suite records them only as information.
 - Prompts: `PS1` (default `$ `, `# ` for the superuser) before each command and `PS2` (default
   `> `) before each continuation line, written to standard error. Both are parameter-expanded
   (command substitution and arithmetic expansion are also performed); in `PS1` each `!` becomes
-  the history number of the next command, always 1 since there is no history, and `!!` a `!`.
+  the history number of the next command (1 in a shell without history), and `!!` a `!`.
 - Start-up: `ENV`, when the real and effective user and group ids are equal, is
   parameter-expanded and the file it names is read with `.`.
+- History (XCU `fc`, "Command History List"): an interactive shell reading commands enters
+  each complete command as typed, one entry per command including its continuation lines and
+  here-document text, before running it. Blank and comment-only lines are not entered; a
+  command with a syntax error is. Scripts, `-c` strings and `.` files enter nothing, and `fc`
+  outside an interactive shell is an error (status 2).
+  - Numbers start at 1 and wrap after 32767 to 1; `-N` and ranges follow the order of the list,
+    not the numbers.
+  - `HISTSIZE` is the number of entries kept: default 128, at most 32767; an empty,
+    non-numeric or 0 value means the default. It is read before every new entry, so a change
+    takes effect at once.
+  - The history file is `HISTFILE`, read once, just after the `ENV` file. When `HISTFILE` is
+    unset it is `$HOME/.cxsh_history`. This is not `.sh_history`: other shells use that name
+    with another format, so sharing it would corrupt both. A superuser without `HISTFILE` and
+    an empty `HISTFILE` get no file. The file is created with mode 0600.
+  - Format: each entry followed by a NUL byte, so commands keep their newlines. Each command is
+    appended with one write to a file opened with `O_APPEND`, after it has run (so `exit` and
+    `exec` lines are kept too). When the file holds more than twice `HISTSIZE` entries, the
+    next shell to start rewrites it with the newest `HISTSIZE` entries: it writes a temporary
+    file and then renames it over the history file.
+  - A `HISTFILE` that exists but is not in this format (its last byte is not NUL) is loaded
+    line by line, read only: new commands are not saved to it, and one notice says so. A file
+    that cannot be opened leaves the history in memory only, with one notice.
+- `fc [-r] [-e editor] [first [last]]`, `fc -l [-nr] [first [last]]`, `fc -s [old=new] [first]`:
+  - `first`/`last` are `[+]number`, `-number` (`-1` is the command before `fc`) or a string
+    (the newest entry beginning with it). The defaults follow XCU fc: `-l` lists the previous
+    16, editing takes the previous command, and a first newer than last reverses the order.
+    In a range, numbers outside the list are replaced by the oldest or newest entry.
+  - `-N` operands are taken as numbers, not options.
+  - Editing writes the commands to a new mode-0600 file in `TMPDIR` (else `/tmp`), runs
+    `-e editor`, else `FCEDIT`, else `ed` on it, then runs the result in the current shell; the
+    file is removed afterwards. A non-zero editor status runs and enters nothing.
+  - `-s` re-runs without an editor. `old=new` replaces the first occurrence of `old`; when `old`
+    does not occur, the command runs unchanged.
+  - The commands about to run are written to standard error (XCU fc only gives `fc`'s standard
+    output a format for listings). They replace the `fc` command in the history list.
+    Redirections and assignments on `fc` apply to them too, and the status is theirs.
 - Errors (XCU 2.8.1): a syntax error, an expansion error, an error in a special built-in or an
   assignment error abandons the current command, including the rest of its input line, and the
   shell reads the next one with `$?` set (2, or 1 for redirection and assignment errors).
@@ -193,8 +230,10 @@ it is in the terminal's foreground, puts itself in its own process group, and ig
 - 64 saved descriptors per redirection scope.
 - 512 processes per job are tracked; 4096 nested redirection scopes are restored after an
   interactive error.
-- Not implemented: `times`, `fc`, `hash`, `LINENO`, history and line editing, and detecting
-  signals ignored when the shell started.
+- History: 32767 entries at most (`HISTSIZE`), 64 KiB per entry (longer commands are stored
+  truncated), history files up to 64 MiB (a larger file is not loaded).
+- Not implemented: `times`, `hash`, `LINENO`, line editing, and detecting signals ignored when the
+  shell started.
 
 ## Verification
 
