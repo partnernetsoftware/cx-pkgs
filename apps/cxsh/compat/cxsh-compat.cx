@@ -1,0 +1,463 @@
+/* cxsh-compat -- run real shell scripts under cxsh and a reference shell and compare them.
+ *
+ *   cx apps/cxsh/compat/cxsh-compat.cx -- --cxsh BIN --ref SHELL --list FILE
+ *        --mode parse|run [--ro DIR]...
+ *   cx apps/cxsh/compat/cxsh-compat.cx -- --self-test
+ *
+ * Every sample is a real script on this machine. It is never run in place: the tool copies it
+ * into a fresh scratch directory per shell, and runs it there with HOME set to an empty
+ * directory, PATH=/usr/bin:/bin, LC_ALL=C, stdin /dev/null and a 5 s deadline.
+ *   parse  `SHELL -n COPY`: status only (the scripts are not executed).
+ *   run    `SHELL COPY ARG...`: status, stdout, and the names of files left in the scratch
+ *          directory. LIST lines are `PATH<TAB>ARG<TAB>...`.
+ * The reference shell is only a way to find candidates: a difference is classified by reading
+ * the standard, never by taking either shell as right.
+ *
+ * Sandbox, checked before anything runs; any failure refuses with rc 2 (SANDBOX_REFUSE):
+ *   - a user namespace other than the initial one (/proc/self/uid_map is not "0 0 4294967295");
+ *   - a network namespace with no interface but lo (/proc/net/dev);
+ *   - a PID namespace with its own /proc: at most 64 processes are visible, so a script's
+ *     `kill -1` or `kill 0` cannot reach the user's other processes;
+ *   - HOME is an empty directory under the temporary directory;
+ *   - the working directory is under the temporary directory and holds nothing but HOME;
+ *   - the temporary directory holds nothing but the working directory (a private tmpfs, so a
+ *     script cannot touch other users' temporary files);
+ *   - every existing directory of a fixed list where a user may write (/home, /root, /etc,
+ *     /usr, /var, /var/tmp, /run, /dev/shm, /opt, /srv, /mnt, /media), every --ro directory and
+ *     the directory of every sample is read-only: a probe file cannot be created there.
+ * One way to get there (built binaries kept outside /tmp, e.g. under ~/.cache):
+ *   unshare -rnmp --fork --mount-proc sh -c 'for d in /home /etc /usr /var /run /opt /srv /mnt
+ *     /media /dev/shm; do [ -d $d ] && mount --bind $d $d && mount -o remount,bind,ro $d; done;
+ *     mount -t tmpfs tmpfs /tmp && w=$(mktemp -d) && mkdir $w/home && cd $w &&
+ *     HOME=$w/home BIN/cxsh-compat --cxsh BIN/cxsh --ref /bin/sh --list LIST --mode parse'
+ *
+ * Run mode refuses the whole list (status 2, `RUN_REFUSE reason=parse-only-tree PATH`, nothing
+ * runs) when any path, as given or resolved, has a component naming a parse-only tree
+ * (moltbaby, bbt-zgrid): their scripts are only ever parsed.
+ *
+ * Output: one row per sample, `same|differ<TAB>CXSH<TAB>REF<TAB>OUT<TAB>FILES<TAB>PATH<TAB>MSG`
+ * (CXSH/REF are `rc=N`, `sig=N` or `timeout`; OUT and FILES are `=` or `!`; MSG is cxsh's first
+ * stderr line), then `CXSH_COMPAT mode=M total=T ran=R same=S differ=D` with ran == total.
+ * rc 0 when every sample ran, 1 when some could not be prepared, 2 on a refusal or bad usage.
+ */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.env
+
+enum { MAX_RO = 32, MAX_ARGS = 32, PATH_CAP = 4096, LINE_CAP = 8192, NAMES_CAP = 65536,
+       DEADLINE_MS = 5000, OUT_MAX = 1 << 20 };
+
+/* ---------------------------------------------------------------- sandbox rules (pure) */
+
+/* 1 when the uid_map text is not the initial namespace's "0 0 4294967295". */
+static int sb_uidmap_ok(const char *map) {
+    unsigned long v[3];
+    int i = 0;
+    const char *p = map;
+    if (!map) return 0;
+    for (i = 0; i < 3; i++) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p < '0' || *p > '9') return 0;
+        v[i] = 0;
+        while (*p >= '0' && *p <= '9') v[i] = v[i] * 10 + (unsigned long)(*p++ - '0');
+    }
+    return !(v[0] == 0 && v[1] == 0 && v[2] == 4294967295UL);
+}
+
+/* 1 when /proc/net/dev text lists lo and no other interface. */
+static int sb_netdev_ok(const char *dev) {
+    const char *p = dev;
+    int line = 0, lo = 0;
+    if (!dev) return 0;
+    while (*p) {
+        const char *e = p;
+        while (*e && *e != '\n') e++;
+        if (line >= 2) {
+            const char *s = p, *c;
+            while (s < e && *s == ' ') s++;
+            c = s;
+            while (c < e && *c != ':') c++;
+            if (c == e) return 0;
+            if (c - s == 2 && s[0] == 'l' && s[1] == 'o') lo = 1;
+            else return 0;
+        }
+        line++;
+        p = *e ? e + 1 : e;
+    }
+    return lo;
+}
+
+/* Trees whose scripts may be parsed but never executed, even in the sandbox (owner ruling). */
+static const char *const g_parse_only[] = { "moltbaby", "bbt-zgrid", 0 };
+
+/* 1 when PATH has a component naming a parse-only tree. */
+static int sb_parse_only(const char *path) {
+    const char *c = path;
+    int i;
+    while (*c) {
+        const char *e;
+        while (*c == '/') c++;
+        e = c;
+        while (*e && *e != '/') e++;
+        for (i = 0; g_parse_only[i]; i++) {
+            long n = tx_len(g_parse_only[i], 64);
+            if (e - c == n && mm_cmp(c, g_parse_only[i], n) == 0) return 1;
+        }
+        c = e;
+    }
+    return 0;
+}
+
+/* 1 when PROCS processes in /proc mean a PID namespace of our own. */
+static int sb_pidns_ok(int procs) { return procs >= 1 && procs <= 64; }
+
+/* 1 when PATH is absolute, strictly under TMP, and has no "." or ".." component. */
+static int sb_under_tmp(const char *path, const char *tmp) {
+    long tl = tx_len(tmp, PATH_CAP), i;
+    if (!path || !tmp || tl <= 0 || path[0] != '/') return 0;
+    while (tl > 1 && tmp[tl - 1] == '/') tl--;
+    if (mm_cmp(path, tmp, tl) != 0 || path[tl] != '/' || !path[tl + 1]) return 0;
+    for (i = 0; path[i]; i++)
+        if (path[i] == '/' && path[i + 1] == '.' &&
+            (path[i + 2] == '/' || !path[i + 2] || (path[i + 2] == '.' && (path[i + 3] == '/' || !path[i + 3]))))
+            return 0;
+    return 1;
+}
+
+/* ---------------------------------------------------------------- live checks */
+
+static char g_names[NAMES_CAP];
+static char g_tmpbuf[PATH_CAP];
+
+/* Entry count of DIR (names in g_names), or -1. */
+static int dir_list(const char *dir) {
+    int fd = sy_open_dir_nofollow(dir), n;
+    if (fd < 0) return -1;
+    n = sy_dir_names(fd, g_names, NAMES_CAP);
+    sy_close(fd);
+    return n;
+}
+
+static char *read_small(const char *path) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    char *s;
+    if (sy_read_file(path, &b, &n, 65536) != 0) return 0;
+    s = (char *)mm_alloc((long)n + 1);
+    if (s) { mm_copy(s, n + 1, b, n); s[n] = 0; }
+    mm_free(b);
+    return s;
+}
+
+/* 1 when no file can be created in DIR. */
+static int dir_readonly(const char *dir) {
+    char probe[PATH_CAP];
+    int fd;
+    tx_fmt(probe, sizeof probe, "%s/.cxsh-compat-probe-%d", dir, (int)sy_pid());
+    fd = sy_open_new(probe, 0600);
+    if (fd < 0) return 1;
+    sy_close(fd);
+    sy_unlink(probe);
+    return 0;
+}
+
+static int refuse(const char *reason, const char *detail) {
+    sy_printf("SANDBOX_REFUSE reason=%s%s%s\n", reason, detail ? " " : "", detail ? detail : "");
+    return 2;
+}
+
+static const char *const g_guard[] = { "/home", "/root", "/etc", "/usr", "/var", "/var/tmp", "/run",
+                                       "/dev/shm", "/opt", "/srv", "/mnt", "/media", 0 };
+
+static int sandbox_check(const char *home, const char *cwd, const char *tmp, char **ro, int nro) {
+    char *s;
+    int ok, i, n;
+    long tl;
+    s = read_small("/proc/self/uid_map");
+    ok = sb_uidmap_ok(s);
+    if (s) mm_free(s);
+    if (!ok) return refuse("initial-user-namespace", "(run under unshare -r)");
+    s = read_small("/proc/net/dev");
+    ok = sb_netdev_ok(s);
+    if (s) mm_free(s);
+    if (!ok) return refuse("network", "(an interface other than lo; run under unshare -n)");
+    n = dir_list("/proc");
+    if (n < 0) return refuse("pid-namespace", "(/proc unreadable)");
+    {
+        const char *q = g_names;
+        int procs = 0;
+        for (i = 0; i < n; i++, q += tx_len(q, PATH_CAP) + 1)
+            if (q[0] >= '0' && q[0] <= '9') procs++;
+        if (!sb_pidns_ok(procs)) return refuse("pid-namespace", "(run under unshare -p --fork --mount-proc)");
+    }
+    if (!home || !sb_under_tmp(home, tmp)) return refuse("home-not-temporary", home);
+    if (dir_list(home) != 0) return refuse("home-not-empty", home);
+    if (!sb_under_tmp(cwd, tmp)) return refuse("cwd-not-temporary", cwd);
+    n = dir_list(cwd);
+    if (n < 0) return refuse("cwd-unreadable", cwd);
+    if (n > 0) {
+        /* only HOME itself may be there */
+        long cl = tx_len(cwd, PATH_CAP);
+        if (!(n == 1 && mm_cmp(home, cwd, cl) == 0 && home[cl] == '/' && tx_eqz(home + cl + 1, g_names)))
+            return refuse("cwd-not-empty", cwd);
+    }
+    /* the temporary directory: only the top directory holding cwd */
+    tl = tx_len(tmp, PATH_CAP);
+    while (tl > 1 && tmp[tl - 1] == '/') tl--;
+    {
+        char top[PATH_CAP];
+        long e = tl + 1;
+        while (cwd[e] && cwd[e] != '/') e++;
+        tx_fmt(top, sizeof top, "%.*s", (int)(e - tl - 1), cwd + tl + 1);
+        tx_fmt(g_tmpbuf, sizeof g_tmpbuf, "%.*s", (int)tl, tmp);
+        n = dir_list(g_tmpbuf);
+        if (!(n == 1 && tx_eqz(g_names, top))) return refuse("tmp-shared", "(mount a private tmpfs on the temporary directory)");
+    }
+    for (i = 0; g_guard[i]; i++) {
+        sy_stat_t sb;
+        if (sy_stat(g_guard[i], &sb) != 0) continue;
+        if (!dir_readonly(g_guard[i])) return refuse("writable", g_guard[i]);
+    }
+    for (i = 0; i < nro; i++)
+        if (!dir_readonly(ro[i])) return refuse("writable", ro[i]);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- running a sample */
+
+typedef struct { int code, sig, timed_out, failed; } run_t;
+
+static void status_text(const run_t *r, char *out, int cap) {
+    if (r->failed) tx_fmt(out, cap, "spawn-failed");
+    else if (r->timed_out) tx_fmt(out, cap, "timeout");
+    else if (r->sig) tx_fmt(out, cap, "sig=%d", r->sig);
+    else tx_fmt(out, cap, "rc=%d", r->code);
+}
+
+/* Run SHELL on a copy of SRC inside DIR/work; stdout and stderr go to DIR/out and DIR/err. */
+static int run_one(const char *shell, const char *src, const char *dir, const char *home,
+                   int parse, char **args, int nargs, run_t *r) {
+    char work[PATH_CAP], copy[PATH_CAP], outp[PATH_CAP], errp[PATH_CAP], hv[PATH_CAP];
+    char *argv[MAX_ARGS + 4], *envp[4];
+    sy_spawn_t o;
+    sy_exit_t st;
+    int k = 0, i, ofd, efd, rc;
+    tx_fmt(work, sizeof work, "%s/work", dir);
+    tx_fmt(copy, sizeof copy, "%s/sample.sh", dir);
+    tx_fmt(outp, sizeof outp, "%s/out", dir);
+    tx_fmt(errp, sizeof errp, "%s/err", dir);
+    if (sy_mkdir_all(work, 0700) != 0 || sy_copy(src, copy, 0600) != 0) return -1;
+    argv[k++] = (char *)shell;
+    if (parse) argv[k++] = "-n";
+    argv[k++] = copy;
+    for (i = 0; i < nargs; i++) argv[k++] = args[i];
+    argv[k] = 0;
+    tx_fmt(hv, sizeof hv, "HOME=%s", home);
+    envp[0] = hv; envp[1] = "PATH=/usr/bin:/bin"; envp[2] = "LC_ALL=C"; envp[3] = 0;
+    ofd = sy_open_new(outp, 0600);
+    efd = sy_open_new(errp, 0600);
+    if (ofd < 0 || efd < 0) { if (ofd >= 0) sy_close(ofd); if (efd >= 0) sy_close(efd); return -1; }
+    sy_spawn_init(&o);
+    o.argv = argv; o.env = envp; o.cwd = work;
+    o.in_fd = SY_STDIO_NULL; o.out_fd = ofd; o.err_fd = efd;
+    o.flags = SY_SPAWN_NO_PATH; o.pgroup = -1; o.deadline_ms = DEADLINE_MS;
+    rc = sy_proc_run(&o, &st);
+    sy_close(ofd);
+    sy_close(efd);
+    r->failed = rc != 0;
+    r->timed_out = st.timed_out;
+    r->sig = st.exited ? 0 : st.sig;
+    r->code = st.exited ? st.code : 0;
+    return 0;
+}
+
+static int same_file(const char *a, const char *b) {
+    unsigned char *x = 0, *y = 0;
+    int64_t nx = 0, ny = 0;
+    int same;
+    if (sy_read_file(a, &x, &nx, OUT_MAX) != 0) return 0;
+    if (sy_read_file(b, &y, &ny, OUT_MAX) != 0) { mm_free(x); return 0; }
+    same = nx == ny && (nx == 0 || mm_cmp(x, y, nx) == 0);
+    mm_free(x);
+    mm_free(y);
+    return same;
+}
+
+/* Sorted-insensitive comparison of two directory listings: same names, same count. */
+static int same_names(const char *a, const char *b) {
+    static char na[NAMES_CAP];
+    int ca = dir_list(a), cb, i;
+    const char *p;
+    if (ca < 0) return 0;
+    mm_copy(na, NAMES_CAP, g_names, NAMES_CAP);
+    cb = dir_list(b);
+    if (cb != ca) return 0;
+    for (i = 0, p = na; i < ca; i++, p += tx_len(p, PATH_CAP) + 1) {
+        const char *q = g_names;
+        int j, found = 0;
+        for (j = 0; j < cb; j++, q += tx_len(q, PATH_CAP) + 1) if (tx_eqz(p, q)) { found = 1; break; }
+        if (!found) return 0;
+    }
+    return 1;
+}
+
+static void first_line(const char *path, const char *strip, char *out, int cap) {
+    char *s = read_small(path);
+    long i = 0, k = 0, sl = tx_len(strip, PATH_CAP);
+    out[0] = 0;
+    if (!s) return;
+    while (s[i] && s[i] != '\n' && k + 1 < cap) {
+        if (sl > 0 && mm_cmp(s + i, strip, sl) == 0) { out[k++] = '@'; i += sl; continue; }
+        out[k++] = s[i] == '\t' ? ' ' : s[i];
+        i++;
+    }
+    out[k] = 0;
+    mm_free(s);
+}
+
+/* ---------------------------------------------------------------- self-test */
+
+static int self_test(void) {
+    int bad = 0;
+    bad += !sb_uidmap_ok("         0       1001          1\n");
+    bad += sb_uidmap_ok("         0          0 4294967295\n");
+    bad += sb_uidmap_ok("");
+    bad += !sb_netdev_ok("Inter-|   Receive\n face |bytes\n    lo: 0 0\n");
+    bad += sb_netdev_ok("Inter-|   Receive\n face |bytes\n    lo: 0 0\n  eth0: 1 2\n");
+    bad += sb_netdev_ok("Inter-|   Receive\n face |bytes\n");
+    bad += !sb_parse_only("/home/u/repos/moltbaby/x.sh");
+    bad += !sb_parse_only("/a/bbt-zgrid/b/c.sh");
+    bad += !sb_parse_only("moltbaby/x.sh");
+    bad += sb_parse_only("/home/u/repos/moltbaby2/x.sh");
+    bad += sb_parse_only("/home/u/notmoltbaby/x.sh");
+    bad += sb_parse_only("/usr/bin/savelog");
+    bad += !sb_pidns_ok(3);
+    bad += sb_pidns_ok(65);
+    bad += sb_pidns_ok(0);
+    bad += !sb_under_tmp("/tmp/x.abc/home", "/tmp");
+    bad += !sb_under_tmp("/tmp/x.abc", "/tmp/");
+    bad += sb_under_tmp("/tmp", "/tmp");
+    bad += sb_under_tmp("/tmpx/a", "/tmp");
+    bad += sb_under_tmp("/tmp/../home/u", "/tmp");
+    bad += sb_under_tmp("/tmp/a/./b", "/tmp");
+    bad += sb_under_tmp("tmp/a", "/tmp");
+    bad += sb_under_tmp("/home/u", "/tmp");
+    if (bad) { sy_printf("CXSH_COMPAT_SELFTEST failed=%d\n", bad); return 1; }
+    sy_printf("CXSH_COMPAT_SELFTEST uidmap=PASS netdev=PASS pidns=PASS tmp-path=PASS parse-only=PASS PASS\n");
+    return 0;
+}
+
+/* ---------------------------------------------------------------- main */
+
+int main(int argc, char **argv) {
+    const char *cxsh = 0, *ref = 0, *list = 0, *mode = 0, *home, *tmp;
+    char *ro[MAX_RO], cwd[PATH_CAP];
+    int nro = 0, i, parse, total = 0, ran = 0, same = 0, differ = 0, unprepared = 0, rc;
+    unsigned char *lb = 0;
+    int64_t ln = 0;
+    char *p;
+    for (i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--self-test")) return self_test();
+        if (i + 1 >= argc) { sy_eprintf("cxsh-compat: %s needs a value\n", argv[i]); return 2; }
+        if (tx_eqz(argv[i], "--cxsh")) cxsh = argv[++i];
+        else if (tx_eqz(argv[i], "--ref")) ref = argv[++i];
+        else if (tx_eqz(argv[i], "--list")) list = argv[++i];
+        else if (tx_eqz(argv[i], "--mode")) mode = argv[++i];
+        else if (tx_eqz(argv[i], "--ro")) {
+            if (nro >= MAX_RO) { sy_eprintf("cxsh-compat: more than %d --ro\n", MAX_RO); return 2; }
+            ro[nro++] = argv[++i];
+        } else { sy_eprintf("cxsh-compat: unknown option %s\n", argv[i]); return 2; }
+    }
+    if (!cxsh || !ref || !list || !mode || (!tx_eqz(mode, "parse") && !tx_eqz(mode, "run"))) {
+        sy_eprintf("usage: cxsh-compat --cxsh BIN --ref SHELL --list FILE --mode parse|run [--ro DIR]...\n");
+        return 2;
+    }
+    parse = tx_eqz(mode, "parse");
+    home = sy_env("HOME");
+    tmp = sy_tmpdir();
+    if (sy_cwd(cwd, sizeof cwd) < 0) return refuse("cwd-unreadable", 0);
+    rc = sandbox_check(home, cwd, tmp, ro, nro);
+    if (rc) return rc;
+    if (sy_read_file(list, &lb, &ln, 16 << 20) != 0) { sy_eprintf("cxsh-compat: cannot read %s\n", list); return 2; }
+    p = (char *)lb;
+    p[ln > 0 && p[ln - 1] == '\n' ? ln - 1 : ln] = 0;   /* the list ends in a newline or at its last byte */
+    if (!parse) {   /* run mode: refuse the whole list before anything runs */
+        const char *q = p;
+        while (*q) {
+            char path[PATH_CAP], real[PATH_CAP];
+            long k = 0;
+            while (q[k] && q[k] != '\n' && q[k] != '\t' && k < PATH_CAP - 1) k++;
+            tx_fmt(path, sizeof path, "%.*s", (int)k, q);
+            if (sb_parse_only(path) || (sy_realpath(path, real, sizeof real) >= 0 && sb_parse_only(real))) {
+                sy_printf("RUN_REFUSE reason=parse-only-tree %s\n", path);
+                return 2;
+            }
+            while (*q && *q != '\n') q++;
+            if (*q) q++;
+        }
+    }
+    while (*p) {
+        char *e = p, *args[MAX_ARGS], dir[2][PATH_CAP], srcdir[PATH_CAP], st[2][32], msg[512], outp[2][PATH_CAP], wk[2][PATH_CAP];
+        int nargs = 0, k, ok = 1, so, sf;
+        run_t r[2];
+        long sl;
+        while (*e && *e != '\n') e++;
+        if (*e) *e++ = 0;
+        if (!*p || *p == '#') { p = e; continue; }
+        total++;
+        {   /* split PATH<TAB>ARG... */
+            char *t = p;
+            while (*t && *t != '\t') t++;
+            while (*t == '\t' && nargs < MAX_ARGS) {
+                *t++ = 0;
+                args[nargs++] = t;
+                while (*t && *t != '\t') t++;
+            }
+            if (*t) { sy_printf("UNPREPARED\ttoo-many-args\t%s\n", p); unprepared++; p = e; continue; }
+        }
+        if (parse && nargs) { sy_printf("UNPREPARED\targs-in-parse-mode\t%s\n", p); unprepared++; p = e; continue; }
+        sl = tx_len(p, PATH_CAP);
+        while (sl > 0 && p[sl - 1] != '/') sl--;
+        tx_fmt(srcdir, sizeof srcdir, "%.*s", (int)(sl > 1 ? sl - 1 : 1), p);
+        if (p[0] != '/' || !dir_readonly(srcdir)) {
+            sy_printf("UNPREPARED\tsource-not-read-only\t%s\n", p);
+            unprepared++;
+            p = e;
+            continue;
+        }
+        for (k = 0; k < 2 && ok; k++) {
+            tx_fmt(dir[k], PATH_CAP, "%s/s%d-%c", cwd, total, k ? 'r' : 'c');
+            tx_fmt(outp[k], PATH_CAP, "%s/out", dir[k]);
+            tx_fmt(wk[k], PATH_CAP, "%s/work", dir[k]);
+            if (run_one(k ? ref : cxsh, p, dir[k], home, parse, args, nargs, &r[k]) != 0) ok = 0;
+        }
+        if (!ok) { sy_printf("UNPREPARED\tcopy-failed\t%s\n", p); unprepared++; p = e; continue; }
+        ran++;
+        status_text(&r[0], st[0], sizeof st[0]);
+        status_text(&r[1], st[1], sizeof st[1]);
+        so = parse ? 1 : same_file(outp[0], outp[1]);
+        sf = parse ? 1 : same_names(wk[0], wk[1]);
+        {
+            char errp[PATH_CAP], copy[PATH_CAP];
+            tx_fmt(errp, sizeof errp, "%s/err", dir[0]);
+            tx_fmt(copy, sizeof copy, "%s/sample.sh", dir[0]);
+            first_line(errp, copy, msg, sizeof msg);
+        }
+        if (tx_eqz(st[0], st[1]) && so && sf) same++; else differ++;
+        sy_printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\n", tx_eqz(st[0], st[1]) && so && sf ? "same" : "differ",
+                  st[0], st[1], so ? "=" : "!", sf ? "=" : "!", p, msg);
+        sy_remove_all(dir[0]);
+        sy_remove_all(dir[1]);
+        p = e;
+    }
+    mm_free(lb);
+    sy_printf("CXSH_COMPAT mode=%s total=%d ran=%d same=%d differ=%d unprepared=%d\n",
+              mode, total, ran, same, differ, unprepared);
+    return ran == total ? 0 : 1;
+}

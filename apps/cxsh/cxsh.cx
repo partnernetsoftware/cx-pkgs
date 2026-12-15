@@ -2486,6 +2486,7 @@ static int g_trap_ignored_at_entry[NSIG_MAX];
 static volatile int g_pending[NSIG_MAX];
 static volatile int g_any_pending;
 static int g_in_trap;
+static int g_trap_status;        /* $? immediately before the running trap action (XCU exit) */
 static int g_trap_interrupted;   /* a trapped signal arrived (wait returns > 128) */
 
 static void on_signal(int sig) {
@@ -2504,6 +2505,7 @@ static void run_traps(void) {
         if (g_trap[s] && g_trap[s][0]) {
             g_trap_interrupted = s;
             saved = g_status;
+            g_trap_status = saved;
             g_in_trap = 1;
             run_string(g_trap[s], zlen(g_trap[s]), "trap");
             g_in_trap = 0;
@@ -2520,7 +2522,13 @@ static void sh_exit(int code) {
         g_exit_trap_ran = 1;
         g_trap[0] = 0;
         g_status = code;
+        g_trap_status = code;
         g_exiting = 0;
+        /* the shell is leaving whatever it was in: a pending return/break/continue (e.g. -e
+         * firing on `return 1`) must not cut the EXIT action short */
+        g_returning = 0;
+        g_breaks = 0;
+        g_conts = 0;
         g_in_trap = 1;
         run_string(act, zlen(act), "trap");
         if (g_exiting) code = g_status;
@@ -2547,6 +2555,7 @@ static void sh_fatal(int code) {
 /* A forked subshell: traps with actions go back to default (ignored ones stay ignored). */
 static void subshell_traps(void) {
     int s;
+    g_in_trap = 0; /* an exit in the subshell ends the subshell, not the trap action */
     for (s = 0; s < NSIG_MAX; s++) {
         if (g_trap[s] && g_trap[s][0]) {
             g_trap_interrupted = s;
@@ -3085,7 +3094,7 @@ static int exec_node(node_t *n);
 static int flow_pending(void) { return g_breaks || g_conts || g_returning || g_exiting || g_discard || g_abort; }
 
 static void check_errexit(int st) {
-    if (st != 0 && g_opt[O_ERREXIT] && !g_errexit_off && !g_in_trap) sh_exit(st);
+    if (st != 0 && g_opt[O_ERREXIT] && !g_errexit_off) sh_exit(st);
 }
 
 /* ---------------------------------------------------------------- command search and exec */
@@ -3195,6 +3204,8 @@ static void restore_tmp(tmpvars_t *tmp) {
     while (tmp->n > 0) {
         tmpvar_t *t = &tmp->v[--tmp->n];
         var_t *v = var_find(t->name);
+        /* unset meanwhile: the saved variable comes back */
+        if (!v && t->existed) v = var_make(t->name, zlen(t->name));
         if (v && !(v->flags & V_READONLY)) {
             if (v->val) mm_free(v->val);
             v->val = t->val;
@@ -3222,15 +3233,23 @@ static void xtrace_cmd(char **argv) {
     sb_free(&b);
 }
 
+/* Variables made local by the running function (extension, see bi_local): saved values,
+ * restored when the function returns. */
+static tmpvars_t *g_frame;
+
 static int call_function(func_t *f, int argc, char **argv) {
     sv_t saved = g_pos, np = {0, 0, 0};
     int i, st, saved_loops = g_loops;
+    tmpvars_t frame = {0, 0}, *outer = g_frame;
     if (g_funcdepth >= MAX_DEPTH) { sh_error("%s: function nesting too deep", f->name, 0); return 2; }
     for (i = 1; i < argc; i++) sv_push(&np, xstrdup(argv[i]));
     g_pos = np;
     g_funcdepth++;
     g_loops = 0;
+    g_frame = &frame;
     st = exec_node(f->body);
+    g_frame = outer;
+    restore_tmp(&frame);
     g_loops = saved_loops;
     g_funcdepth--;
     if (g_returning) { g_returning = 0; st = g_status; }
@@ -3641,7 +3660,11 @@ static int run_source(void) {
     P = &ps;
     for (;;) {
         if (!parse_complete(&t)) break;
-        if (t) exec_node(t);
+        if (t) {
+            long rd = g_lineno; /* reading position: running a command moves g_lineno to its own line */
+            exec_node(t);
+            g_lineno = rd;
+        }
         if (g_exiting || g_returning || g_breaks || g_conts) break;
         if (g_any_pending) run_traps();
     }
@@ -3899,7 +3922,7 @@ static int bi_exec(int argc, char **argv) {
 }
 
 static int bi_exit(int argc, char **argv) {
-    long n = g_status;
+    long n = g_in_trap ? g_trap_status : g_status;
     if (argc > 2) { bi_error("exit", "too many arguments", 0); sh_fatal(2); return 2; }
     if (argc == 2 && !parse_num(argv[1], &n)) { bi_error("exit", "bad number", argv[1]); sh_fatal(2); return 2; }
     g_status = (int)(n & 255);
@@ -3969,6 +3992,44 @@ static int set_attr(int argc, char **argv, int flag) {
 
 static int bi_export(int argc, char **argv) { return set_attr(argc, argv, V_EXPORT); }
 static int bi_readonly(int argc, char **argv) { return set_attr(argc, argv, V_READONLY); }
+
+/* local [name[=value] | -]... -- an extension to POSIX (as in the Almquist shells' manuals):
+ * each name becomes local to the running function, visible to the functions it calls (dynamic
+ * scope), and gets its previous value back when the function returns.  Without "=value" the
+ * variable keeps its current value.  "-" is accepted and does nothing. */
+static int bi_local(int argc, char **argv) {
+    int i, st = 0;
+    if (!g_frame) { bi_error("local", "not in a function", 0); return 2; }
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        long k = 0, j;
+        int seen = 0;
+        if (eq(a, "-")) continue;
+        while (a[k] && a[k] != '=') k++;
+        if (!is_name(a, k)) { bi_error("local", "bad variable name", a); st = 1; continue; }
+        for (j = 0; j < g_frame->n; j++) {
+            const char *nm = g_frame->v[j].name;
+            if (zlen(nm) == k && mm_cmp(nm, a, k) == 0) { seen = 1; break; }
+        }
+        {
+            char *nm = xstrndup(a, k);
+            var_t *v = var_find(nm);
+            if (v && (v->flags & V_READONLY)) { bi_error("local", "is read only", nm); mm_free(nm); st = 1; continue; }
+            if (!seen) {
+                tmpvar_t *t;
+                g_frame->v = (tmpvar_t *)mm_grow(g_frame->v, (g_frame->n + 1) * (long)sizeof(tmpvar_t));
+                t = &g_frame->v[g_frame->n++];
+                t->name = xstrdup(nm);
+                t->existed = v != 0;
+                t->flags = v ? v->flags : 0;
+                t->val = v && v->val ? xstrdup(v->val) : 0;
+            }
+            if (a[k] == '=' && var_set(nm, a + k + 1, 0)) st = 1;
+            mm_free(nm);
+        }
+    }
+    return st;
+}
 
 static int bi_return(int argc, char **argv) {
     long n = g_status;
@@ -4075,7 +4136,8 @@ static int bi_shift(int argc, char **argv) {
     long n = 1, i;
     if (argc > 2) { bi_error("shift", "too many arguments", 0); sh_fatal(2); return 2; }
     if (argc == 2 && (!parse_num(argv[1], &n) || n < 0)) { bi_error("shift", "bad number", argv[1]); sh_fatal(2); return 2; }
-    if (n > g_pos.n) { bi_error("shift", "can't shift that many", argv[argc - 1]); sh_fatal(2); return 2; }
+    if (n > g_pos.n) { bi_error("shift", "can't shift that many", argc == 2 ? argv[1] : 0); sh_fatal(2); return 2; }
+    if (n == 0) return 0; /* nothing to move; v may be unallocated */
     for (i = 0; i < n; i++) mm_free(g_pos.v[i]);
     for (i = n; i <= g_pos.n; i++) g_pos.v[i - n] = g_pos.v[i];
     g_pos.n -= n;
@@ -5361,6 +5423,7 @@ static const builtin_t g_builtins[] = {
     { "bg", 32, 0 },
     { "kill", 33, 0 },
     { "ulimit", 34, 0 },
+    { "local", 35, 0 },
     { 0, 0, 0 }
 };
 
@@ -5401,6 +5464,7 @@ static int bi_call(const builtin_t *bi, int argc, char **argv) {
     case 32: return bi_bg(argc, argv);
     case 33: return bi_kill(argc, argv);
     case 34: return bi_ulimit(argc, argv);
+    case 35: return bi_local(argc, argv);
     }
     return 2;
 }
@@ -5483,6 +5547,10 @@ int main(int argc, char **argv) {
     var_set("IFS", " \t\n", 0);
     if (!var_get("PS4")) var_set("PS4", "+ ", 0);
     var_set("OPTIND", "1", 0);
+    {   /* PPID (XCU 2.5.3): the parent process ID, set once during initialization */
+        int pp = sy_ppid();
+        if (pp >= 0) { char nb[24]; tx_fmt(nb, sizeof nb, "%d", pp); var_set("PPID", nb, 0); }
+    }
     {
         char *c = cwd_physical();
         const char *pwd = var_get("PWD");

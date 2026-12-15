@@ -51,6 +51,11 @@ the cxsh suites have not yet run natively there.
   one makes a non-interactive shell exit.
 - **Regular:** `alias` `bg` `cd` `command` `echo` `false` `fg` `getopts` `jobs` `kill` `printf`
   `pwd` `read` `test` `[` `true` `type` `ulimit` `umask` `unalias` `wait`.
+- **Extension to POSIX:** `local [-] [name[=value]...]`, as in the dash and ash manuals (BusyBox
+  scripts depend on it). Inside a function each name becomes local: its value and export
+  attribute are saved and restored when the function returns, and functions it calls see the
+  local value (dynamic scope). `local x` without a value keeps the current value; `local -` is
+  accepted and does nothing. Outside a function `local` is an error (status 2).
 - **Notes.**
   - `echo` takes `-n` as its first operand and interprets the XSI escapes (`\c` ends output).
   - `printf` supports `%s %b %c %d %i %o %u %x %X %%` with flags, width, precision and `*`;
@@ -94,6 +99,19 @@ interactive shell ignores it.
 skipped simple commands: `if`/`while`/`until` conditions counted as successful, so loop and branch
 bodies ran (`while :` never ended), and redirections on compound commands were performed.
 Do not use `-n` from those commits on untrusted scripts.
+
+**Known issues, fixed (M3a compatibility run).** Measured in the cxsh of cx-pkgs commits 99c6855
+(M1), dfff407 (M2) and f7d1fcc:
+- `shift 0` (also `shift $(($OPTIND - 1))` after `getopts` found no options) with no positional
+  parameters crashed the shell (status 139); `savelog`, `which` and the xfs tools hit it.
+- Error messages after a function call, command substitution, here-document or compound command
+  named a wrong line.
+- `PPID` was not set.
+- `exit` without an operand at the end of a trap action used the status of the last command in
+  the action instead of the status from before the action (for example the exit status of
+  `xzmore`).
+- With `-e`, a failing command inside a trap action did not end the shell, and when `-e` fired
+  on a function's `return n` the `EXIT` action stopped at its first compound command.
 
 **`-e` in an interactive shell.** The `set -e` text has no exception for interactive shells: "when
 any command fails (for any of the reasons listed in Section 2.8.1 or by returning an exit status
@@ -162,6 +180,8 @@ it is in the terminal's foreground, puts itself in its own process group, and ig
   restores the default. Subshells reset traps that have actions. `KILL` and `STOP` cannot be
   trapped. The `EXIT` action runs once, with `$?` the exit status, also when the shell exits
   because of an error.
+- `set -e` also applies inside trap actions: a failing command there ends the shell with its
+  status (after the `EXIT` action, when the failing action is a signal's).
 - Without job control, asynchronous lists ignore `SIGINT` and `SIGQUIT` and read standard input
   from `/dev/null`.
 
@@ -183,6 +203,16 @@ comes from the standard's text, plus generated cases (a script read from standar
 file operands, deep nesting and the nesting cap, a 60-stage pipeline, a 200 KB here-document, a
 5000-iteration loop, an interactive shell reading a pipe with `-i`). When `/bin/dash` exists the
 table also runs with it and differences are printed as `RECORD` lines only.
+
+`apps/cxsh/compat/cxsh-compat.cx` compares cxsh with a reference shell over real scripts
+(`--mode parse`: `-n` only; `--mode run`: exit status, standard output and the names of files
+created in a scratch directory). It runs only inside a sandbox it checks itself: a fresh user,
+network and PID namespace, a private temporary directory, an empty `HOME`, and read-only system
+and home directories; anywhere else it refuses with status 2 and `SANDBOX_REFUSE reason=...`.
+Run mode also refuses (status 2, `RUN_REFUSE reason=parse-only-tree`) a list with any path under a
+directory named `moltbaby` or `bbt-zgrid`: those trees are only ever parsed.
+The recipe is in its header; `apps/cxsh/compat/report.md` holds the last report.
+`cx apps/cxsh/tests/check-cxsh-compat.cx --` checks its refusals and its comparison.
 
 `cx apps/cxsh/tests/check-cxsh-pty.cx --` starts cxsh as the leader of a new session on a fresh
 pseudo-terminal and types to it: interactive detection and `-m` by default, `PS1`/`PS2`, errors
