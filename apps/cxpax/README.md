@@ -68,7 +68,7 @@ cx apps/cxpax/cxpax.cx -o cxpax
 | `-X` | Do not descend into directories on another device |
 | `-l` | Copy mode: hard links to the sources where possible |
 | `-p string` | `a` (no access time), `m` (no modification time), `o` (owner), `p` (mode bits), `e` (everything) |
-| `-t` | Write and copy modes: give each file and directory read its access time back afterwards (where std can set times: not on macOS or Windows) |
+| `-t` | Write and copy modes: give each file and directory read its access time back afterwards (where std can set times: not on Windows; macOS keeps microseconds) |
 | `-s /old/new/[gpsS]` | Rename names with a BRE (`&`, `\1`..`\9`); the first expression that matches wins; `p` writes `old >> new` to stderr; `S` also renames symbolic link contents. A name renamed to "" is skipped |
 | `-o options` | `delete=pattern`, `exthdr.name=` (`%d %f %p %%`), `globexthdr.name=` (`%n %p %%`), `linkdata`, `times` (pax format: `atime` and `mtime` records for every member; ustar has no place for them), `invalid=` (accepted; names with NUL bytes are always bypassed), `keyword=value` (global headers in write mode), `keyword:=value` (per file) |
 | `--allow-absolute`, `--allow-dotdot` | Extension: extract absolute names and names with `..` |
