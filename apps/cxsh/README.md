@@ -87,6 +87,14 @@ noexec, `-u` nounset, `-v` verbose (input lines are written to standard error as
 except in an `if`/`while`/`until` condition, after `!`, and in any `&&`/`||` element but the last.
 Command substitutions inherit `-e`.
 
+`-n` reads and parses commands and executes none of them, whatever construct holds them; an
+interactive shell ignores it.
+
+**Known issue, fixed.** In the cxsh of cx-pkgs commits 99c6855 to daf9461 (M1 and M2), `-n` only
+skipped simple commands: `if`/`while`/`until` conditions counted as successful, so loop and branch
+bodies ran (`while :` never ended), and redirections on compound commands were performed.
+Do not use `-n` from those commits on untrusted scripts.
+
 **`-e` in an interactive shell.** The `set -e` text has no exception for interactive shells: "when
 any command fails (for any of the reasons listed in Section 2.8.1 or by returning an exit status
 greater than zero), the shell immediately shall exit". cxsh follows it: with `-e` an interactive
