@@ -168,6 +168,17 @@ characters (POSIX locale). `ports/grep` is a separate GNU-style port.
 See [apps/cxgrep/README.md](apps/cxgrep/README.md).
 Verification: `cx apps/cxgrep/tests/check-cxgrep.cx --` (offline).
 
+### cxdiff app
+
+`apps/cxdiff` is POSIX diff (IEEE Std 1003.1-2024) written from the standard's text and Myers'
+O(ND) paper: `cxdiff [-c|-e|-f|-u|-C n|-U n] [-br] file1 file2`. It implements the default, `-e`,
+`-f`, copied-context and unified-context formats, `-b`, directory comparison with `-r` (links
+followed, loops reported), binary files, standard input and the standard's exit statuses. Changes
+come from Myers' linear-space algorithm (O((N+M)*D) time, O(N+M) memory) and are minimal unless a
+search passes its documented limit. `ports/diff` is a separate GNU-style port.
+See [apps/cxdiff/README.md](apps/cxdiff/README.md).
+Verification: `cx apps/cxdiff/tests/check-cxdiff.cx --` (offline).
+
 ### cxsort app
 
 `apps/cxsort` is POSIX sort (IEEE Std 1003.1-2024) written from the standard's text:

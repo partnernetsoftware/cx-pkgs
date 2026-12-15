@@ -1,0 +1,972 @@
+/* apps/cxdiff/cxdiff.cx -- POSIX diff (IEEE Std 1003.1-2024, "diff"), written from the text of
+ * the standard and from E. W. Myers, "An O(ND) Difference Algorithm and Its Variations"
+ * (Algorithmica 1(2), 1986) only.
+ *
+ *   cxdiff [-c|-e|-f|-u|-C n|-U n] [-br] file1 file2
+ *
+ * Also runs as "diff" (argv[0] only appears in messages).
+ * - Lines are compared whole; with -b, white space at the end of a line is ignored and other runs
+ *   of white space compare equal. A last line without a newline differs from the same text with one.
+ * - The changes come from Myers' linear-space algorithm: forward and backward greedy searches
+ *   meet in a middle snake, and the parts on either side are solved the same way (an explicit
+ *   stack, no recursion). First the common prefix and suffix and the lines that occur in only one
+ *   file are taken out (neither changes the longest common subsequence). The search is exact
+ *   until a pair of files has taken 2^27 diagonal steps; after that a middle-snake search that
+ *   reaches D = 256 cuts at the furthest point either side reached: the changes still turn file1
+ *   into file2 but may then not be the fewest.
+ * - Formats: the default, -e (an ed script, last change first), -f (the same commands, first
+ *   change first, the letter before the numbers), -c/-C n (copied context), -u/-U n (unified).
+ *   A text line that is a single "." is written as ".." under -e and -f, the block ends there,
+ *   "s/.//" makes it "." again and "a" goes on with the rest.
+ * - Directories: "Only in", "Common subdirectories", "diff options path1 path2" before each pair
+ *   of files that differ; -r enters common subdirectories, following symbolic links; a directory
+ *   that is one of its own ancestors is reported and skipped. Special files are not compared.
+ * - Files with a NUL byte are not text: "Files X and Y differ" when their bytes differ.
+ * - Choices the standard leaves open: the last format option wins; a last line without a newline
+ *   is followed by "\ No newline at end of file" (not with -e or -f, which cannot express it);
+ *   standard input is named "-" and dated now.
+ * Limits (each an error, exit 2): 1073741824 bytes per file, 16777216 lines per file,
+ * directories nested 1024 deep below an operand.
+ * Exit: 0 no differences, 1 differences written, 2 an error. */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sys.sig
+
+enum {
+    FILE_BYTES_MAX = 1 << 30,     /* bytes of one input file */
+    LINES_MAX = 1 << 24,          /* lines of one input file */
+    DEPTH_MAX = 1024,             /* directories entered below an operand directory (-r) */
+    WORK_MAX = 1 << 27,           /* diagonal steps of exact search per pair of files */
+    CUT_D = 256,                  /* past WORK_MAX, a middle-snake search cuts at this D */
+    READ_CHUNK = 1 << 20,         /* bytes read at a time */
+    NAMES_MAX = 1 << 30,          /* bytes of one directory's entry names */
+    CTX_MAX = 1000000000,         /* larger -C/-U values act as this one */
+    OUT_CAP = 1 << 16             /* output buffer */
+};
+
+enum { F_NORMAL, F_ED, F_FWD, F_CTX, F_UNI };
+
+static const char *g_prog = "cxdiff";
+static int g_fmt = F_NORMAL;
+static long g_ctx = 3;
+static int g_b, g_r;
+static int g_error;               /* an error was reported: the exit status is 2 */
+static int g_differ;              /* a difference was written */
+static char g_opts[4096];         /* the options as given, for "diff options path1 path2" */
+static long g_optlen;
+
+static long zlen(const char *s) { return tx_len(s, 1L << 40); }
+static int eq(const char *a, const char *b) { return tx_eqz(a, b); }
+
+static void die_mem(void) {
+    sy_eprintf("%s: out of memory\n", g_prog);
+    sy_exit(2);
+}
+
+static void *xalloc(long n) {
+    void *p = mm_alloc(n > 0 ? n : 1);
+    if (!p) die_mem();
+    return p;
+}
+
+static void *xzalloc(long n) {
+    void *p = mm_zalloc(n > 0 ? n : 1);
+    if (!p) die_mem();
+    return p;
+}
+
+static void usage(void) {
+    sy_eprintf("usage: %s [-c|-e|-f|-u|-C n|-U n] [-br] file1 file2\n", g_prog);
+    sy_exit(2);
+}
+
+static void fail(const char *path, const char *what) {
+    sy_eprintf("%s: %s: %s\n", g_prog, path, what);
+    g_error = 1;
+}
+
+/* ---------------------------------------------------------------- output */
+
+static unsigned char g_obuf[OUT_CAP];
+static long g_olen;
+static int g_oerr;
+
+static void out_flush(void) {
+    if (g_olen > 0 && !g_oerr && sy_write_all(1, g_obuf, g_olen) != 0) g_oerr = 1;
+    g_olen = 0;
+}
+
+static void out_add(const void *p, long n) {
+    const unsigned char *s = (const unsigned char *)p;
+    if (g_oerr) return;
+    if (n >= OUT_CAP) {
+        out_flush();
+        if (!g_oerr && sy_write_all(1, s, n) != 0) g_oerr = 1;
+        return;
+    }
+    if (g_olen + n > OUT_CAP) out_flush();
+    mm_copy(g_obuf + g_olen, OUT_CAP - g_olen, s, n);
+    g_olen += n;
+}
+
+static void out_z(const char *s) { out_add(s, zlen(s)); }
+
+static void out_num(long v) {
+    char t[32];
+    int k = 0;
+    if (v == 0) t[k++] = '0';
+    while (v > 0) { t[k++] = (char)('0' + v % 10); v /= 10; }
+    while (k > 0) { char c = t[--k]; out_add(&c, 1); }
+}
+
+/* Exit after flushing; an output error turns 0 or 1 into 2. */
+static void finish(int code) {
+    out_flush();
+    if (g_oerr) {
+        sy_eprintf("%s: write error on standard output\n", g_prog);
+        code = 2;
+    }
+    sy_exit(code);
+}
+
+/* ---------------------------------------------------------------- input */
+
+typedef struct {
+    const char *name;             /* the path, as written in output */
+    unsigned char *buf;
+    long len;
+    int shared;                   /* buf is the standard input's, not freed here */
+    long sec, nsec;               /* modification time */
+    long n;                       /* lines */
+    int *start;                   /* n + 1 line starts: line i is buf[start[i] .. start[i + 1]) */
+    int noeol;                    /* the last line has no newline */
+    int *id;                      /* line identities (equal lines, equal ids) */
+    unsigned char *chg;           /* 1: a deleted (file1) or inserted (file2) line */
+} file;
+
+static unsigned char *g_in_buf;   /* standard input, read once */
+static long g_in_len, g_in_sec, g_in_nsec;
+static int g_in_done;
+
+/* Read FD to its end into *PBUF (HINT: its expected size). 0, or -1 after a message. */
+static int read_all(int fd, const char *name, long hint, unsigned char **pbuf, long *plen) {
+    long cap = hint > 0 ? hint + 1 : READ_CHUNK, len = 0;
+    unsigned char *buf;
+    if (cap > FILE_BYTES_MAX + 1L) cap = FILE_BYTES_MAX + 1L;
+    buf = (unsigned char *)xalloc(cap);
+    for (;;) {
+        long k, want;
+        if (len == cap) {
+            long nc = cap * 2;
+            unsigned char *nb;
+            if (nc > FILE_BYTES_MAX + 1L) nc = FILE_BYTES_MAX + 1L;
+            nb = (unsigned char *)xalloc(nc);
+            mm_copy(nb, nc, buf, len);
+            mm_free(buf);
+            buf = nb;
+            cap = nc;
+        }
+        want = cap - len < READ_CHUNK ? cap - len : READ_CHUNK;
+        k = sy_read(fd, buf + len, want);
+        if (k < 0) { fail(name, "read error"); mm_free(buf); return -1; }
+        if (k == 0) break;
+        len += k;
+        if (len > FILE_BYTES_MAX) { fail(name, "larger than 1073741824 bytes"); mm_free(buf); return -1; }
+    }
+    *pbuf = buf;
+    *plen = len;
+    return 0;
+}
+
+static void clear_file(file *f, const char *path) {
+    f->name = path; f->buf = 0; f->len = 0; f->shared = 0; f->sec = 0; f->nsec = 0;
+    f->n = 0; f->start = 0; f->noeol = 0; f->id = 0; f->chg = 0;
+}
+
+/* Read PATH ("-": standard input) into F. 0, or -1 after a message. */
+static int load(file *f, const char *path) {
+    sy_stat_t st;
+    int fd;
+    clear_file(f, path);
+    if (eq(path, "-")) {
+        if (!g_in_done) {
+            sy_ts_t ts;
+            if (read_all(0, "-", 0, &g_in_buf, &g_in_len) != 0) return -1;
+            if (sy_wall(&ts) == 0) { g_in_sec = ts.sec; g_in_nsec = ts.nsec; }
+            g_in_done = 1;
+        }
+        f->buf = g_in_buf; f->len = g_in_len; f->shared = 1;
+        f->sec = g_in_sec; f->nsec = g_in_nsec;
+        return 0;
+    }
+    fd = sy_open(path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) { fail(path, "cannot open"); return -1; }
+    if (sy_fstat(fd, &st) != 0) { fail(path, "cannot stat"); sy_close(fd); return -1; }
+    if (st.kind == 'd') { fail(path, "is a directory"); sy_close(fd); return -1; }
+    if (st.kind == 'f' && st.size > FILE_BYTES_MAX) {
+        fail(path, "larger than 1073741824 bytes");
+        sy_close(fd);
+        return -1;
+    }
+    if (read_all(fd, path, st.kind == 'f' ? st.size : 0, &f->buf, &f->len) != 0) { sy_close(fd); return -1; }
+    sy_close(fd);
+    f->sec = st.mtime;
+    f->nsec = (long)(st.mtime_ns - (int64_t)st.mtime * 1000000000LL);
+    if (f->nsec < 0 || f->nsec > 999999999) f->nsec = 0;
+    return 0;
+}
+
+static void unload(file *f) {
+    if (f->buf && !f->shared) mm_free(f->buf);
+    if (f->start) mm_free(f->start);
+    if (f->id) mm_free(f->id);
+    if (f->chg) mm_free(f->chg);
+    clear_file(f, f->name);
+}
+
+/* Find the lines of F. 0, or -1 after a message (too many lines). */
+static int split_lines(file *f) {
+    long i, n = 0, k = 0;
+    for (i = 0; i < f->len; i++) if (f->buf[i] == '\n') n++;
+    f->noeol = f->len > 0 && f->buf[f->len - 1] != '\n';
+    n += f->noeol;
+    if (n > LINES_MAX) { fail(f->name, "more than 16777216 lines"); return -1; }
+    f->n = n;
+    f->start = (int *)xalloc((n + 1) * (long)sizeof(int));
+    f->start[0] = 0;
+    for (i = 0; i < f->len; i++) if (f->buf[i] == '\n') f->start[++k] = (int)(i + 1);
+    f->start[n] = (int)f->len;
+    return 0;
+}
+
+/* ---------------------------------------------------------------- line identities */
+
+/* white space other than newline, in the POSIX locale */
+static int is_ws(int c) { return c == ' ' || c == '\t' || c == '\v' || c == '\f' || c == '\r'; }
+
+/* end of a line's text for comparison: without its newline, and under -b without white space at the end */
+static long text_end(const unsigned char *s, long n) {
+    if (n > 0 && s[n - 1] == '\n') n--;
+    if (g_b) while (n > 0 && is_ws(s[n - 1])) n--;
+    return n;
+}
+
+static unsigned long line_hash(const unsigned char *s, long n) {
+    unsigned long h = 14695981039346656037UL;
+    long i = 0, e;
+    if (!g_b) {
+        for (i = 0; i < n; i++) h = (h ^ s[i]) * 1099511628211UL;
+        return h;
+    }
+    e = text_end(s, n);
+    while (i < e) {
+        if (is_ws(s[i])) {
+            while (i < e && is_ws(s[i])) i++;
+            h = (h ^ ' ') * 1099511628211UL;
+        } else {
+            h = (h ^ s[i++]) * 1099511628211UL;
+        }
+    }
+    return (h ^ (n > 0 && s[n - 1] == '\n' ? 1UL : 2UL)) * 1099511628211UL;
+}
+
+static int line_eq(const unsigned char *a, long an, const unsigned char *b, long bn) {
+    long ae, be, i = 0, j = 0;
+    if (!g_b) return an == bn && mm_same(a, b, an);
+    if ((an > 0 && a[an - 1] == '\n') != (bn > 0 && b[bn - 1] == '\n')) return 0;
+    ae = text_end(a, an);
+    be = text_end(b, bn);
+    while (i < ae && j < be) {
+        int wa = is_ws(a[i]), wb = is_ws(b[j]);
+        if (wa != wb) return 0;
+        if (wa) {
+            while (i < ae && is_ws(a[i])) i++;
+            while (j < be && is_ws(b[j])) j++;
+            continue;
+        }
+        if (a[i] != b[j]) return 0;
+        i++;
+        j++;
+    }
+    return i == ae && j == be;
+}
+
+static int same_line(const file *f, long i, const file *g, long j) {
+    return line_eq(f->buf + f->start[i], f->start[i + 1] - f->start[i], g->buf + g->start[j], g->start[j + 1] - g->start[j]);
+}
+
+/* Give the lines [pre, a->n - suf) of A and [pre, b->n - suf) of B an id (equal lines, equal
+   ids: equal hashes are confirmed byte by byte). The number of ids. */
+static long assign_ids(file *a, file *b, long pre, long suf) {
+    long total = a->n + b->n - 2 * (pre + suf), size = 16, nc = 0, i;
+    int *slot, *rep;
+    unsigned long *ch;
+    int side;
+    while (size < 2 * total) size *= 2;
+    slot = (int *)xzalloc(size * (long)sizeof(int));
+    rep = (int *)xalloc((total + 1) * (long)sizeof(int));
+    ch = (unsigned long *)xalloc((total + 1) * (long)sizeof(unsigned long));
+    a->id = (int *)xalloc((a->n + 1) * (long)sizeof(int));
+    b->id = (int *)xalloc((b->n + 1) * (long)sizeof(int));
+    for (side = 0; side < 2; side++) {
+        file *f = side ? b : a;
+        for (i = pre; i < f->n - suf; i++) {
+            const unsigned char *s = f->buf + f->start[i];
+            long n = f->start[i + 1] - f->start[i];
+            unsigned long h = line_hash(s, n);
+            long at = (long)(h & (unsigned long)(size - 1));
+            for (;;) {
+                int c = slot[at];
+                if (!c) {
+                    slot[at] = (int)(nc + 1);
+                    ch[nc] = h;
+                    rep[nc] = (int)(side ? a->n + i : i);
+                    f->id[i] = (int)nc++;
+                    break;
+                }
+                c--;
+                if (ch[c] == h) {
+                    long r = rep[c];
+                    const file *g = r < a->n ? a : b;
+                    long ri = r < a->n ? r : r - a->n;
+                    if (line_eq(g->buf + g->start[ri], g->start[ri + 1] - g->start[ri], s, n)) {
+                        f->id[i] = c;
+                        break;
+                    }
+                }
+                at = (at + 1) & (size - 1);
+            }
+        }
+    }
+    mm_free(slot);
+    mm_free(rep);
+    mm_free(ch);
+    return nc;
+}
+
+/* ---------------------------------------------------------------- the shortest edit script */
+
+static int *g_xa, *g_xb;          /* ids of the lines that occur in both files */
+static unsigned char *g_ca, *g_cb;  /* 1: that line is deleted (g_ca) or inserted (g_cb) */
+static int *g_fv, *g_bv;          /* furthest x on each diagonal, forward and backward; -1 none */
+static long g_off;                /* index of diagonal 0 in g_fv and g_bv */
+static long g_work;               /* diagonal steps taken for this pair of files */
+static long *g_stk;               /* pending parts: xo, xl, yo, yl each */
+static long g_stkn, g_stkcap;
+
+typedef struct { long x0, y0, x1, y1; } cut;
+
+/* Split g_xa[xo..xl) against g_xb[yo..yl) (the first lines differ, the last lines differ, neither
+   is empty). C gets a middle snake (x0, y0) .. (x1, y1) of a shortest edit script: the parts before
+   and after it take fewer edits than the whole. Once the pair has taken WORK_MAX diagonal steps, a
+   search that reaches D = CUT_D gets instead one point (x0 == x1) on the furthest diagonal
+   reached, forward or backward; both parts are then smaller. */
+static void find_cut(long xo, long xl, long yo, long yl, cut *c) {
+    const int *a = g_xa + xo, *b = g_xb + yo;
+    int *fv = g_fv + g_off, *bv = g_bv + g_off;
+    long n = xl - xo, m = yl - yo, delta = n - m, d, k;
+    int odd = (int)(delta & 1);
+    fv[0] = 0;          /* the first lines differ: no snake from (0, 0) */
+    bv[delta] = (int)n; /* nor back from (n, m) */
+    for (d = 1;; d++) {
+        long lo, hi;
+        /* forward: diagonals -d .. d within -m .. n, of d's parity */
+        lo = -d < -m ? -m : -d;
+        if ((lo + d) & 1) lo++;
+        hi = d < n ? d : n;
+        if ((hi + d) & 1) hi--;
+        for (k = lo; k <= hi; k += 2) {
+            long x = -1, y, xs, ys;
+            /* down from diagonal k + 1, or right from diagonal k - 1, on step d - 1 */
+            if (k + 1 <= d - 1 && k + 1 <= n && fv[k + 1] >= 0 && fv[k + 1] - k <= m) x = fv[k + 1];
+            if (k - 1 >= -(d - 1) && k - 1 >= -m && fv[k - 1] >= 0 && fv[k - 1] + 1 <= n && fv[k - 1] + 1 > x) x = fv[k - 1] + 1;
+            if (x < 0) { fv[k] = -1; continue; }
+            y = x - k;
+            xs = x;
+            ys = y;
+            while (x < n && y < m && a[x] == b[y]) { x++; y++; }
+            fv[k] = (int)x;
+            if (odd && k >= delta - (d - 1) && k <= delta + (d - 1) && bv[k] >= 0 && x >= bv[k]) {
+                c->x0 = xo + xs; c->y0 = yo + ys; c->x1 = xo + x; c->y1 = yo + y;
+                return;
+            }
+        }
+        /* backward: diagonals delta - d .. delta + d within -m .. n */
+        lo = delta - d < -m ? -m : delta - d;
+        if ((lo - delta + d) & 1) lo++;
+        hi = delta + d < n ? delta + d : n;
+        if ((hi - delta + d) & 1) hi--;
+        for (k = lo; k <= hi; k += 2) {
+            long x = n + 1, y, xe, ye;
+            /* left from diagonal k + 1, or up from diagonal k - 1, on step d - 1 */
+            if (k + 1 <= delta + (d - 1) && k + 1 <= n && bv[k + 1] >= 1) x = bv[k + 1] - 1;
+            if (k - 1 >= delta - (d - 1) && k - 1 >= -m && bv[k - 1] >= 0 && bv[k - 1] - k >= 0 && bv[k - 1] < x) x = bv[k - 1];
+            if (x > n) { bv[k] = -1; continue; }
+            y = x - k;
+            xe = x;
+            ye = y;
+            while (x > 0 && y > 0 && a[x - 1] == b[y - 1]) { x--; y--; }
+            bv[k] = (int)x;
+            if (!odd && k >= -d && k <= d && fv[k] >= 0 && fv[k] >= x) {
+                c->x0 = xo + x; c->y0 = yo + y; c->x1 = xo + xe; c->y1 = yo + ye;
+                return;
+            }
+        }
+        g_work += 2 * d + 2;
+        if (d >= CUT_D && g_work > WORK_MAX) {
+            /* cut at the point furthest from its own corner (never at the far corner, which
+               would leave the whole problem on one side) */
+            long bf = -1, bfk = 0, bb = -1, bbk = 0;
+            lo = -d < -m ? -m : -d;
+            if ((lo + d) & 1) lo++;
+            hi = d < n ? d : n;
+            if ((hi + d) & 1) hi--;
+            for (k = lo; k <= hi; k += 2)
+                if (fv[k] >= 0 && !(fv[k] == n && k == delta) && 2 * fv[k] - k > bf) { bf = 2 * fv[k] - k; bfk = k; }
+            lo = delta - d < -m ? -m : delta - d;
+            if ((lo - delta + d) & 1) lo++;
+            hi = delta + d < n ? delta + d : n;
+            if ((hi - delta + d) & 1) hi--;
+            for (k = lo; k <= hi; k += 2)
+                if (bv[k] >= 0 && !(bv[k] == 0 && k == 0) && n + m - (2 * bv[k] - k) > bb) { bb = n + m - (2 * bv[k] - k); bbk = k; }
+            if (bf >= 0 && bf >= bb) {
+                c->x0 = c->x1 = xo + fv[bfk];
+                c->y0 = c->y1 = yo + fv[bfk] - bfk;
+                return;
+            }
+            if (bb >= 0) {
+                c->x0 = c->x1 = xo + bv[bbk];
+                c->y0 = c->y1 = yo + bv[bbk] - bbk;
+                return;
+            }
+        }
+    }
+}
+
+static void push(long xo, long xl, long yo, long yl) {
+    if (xo == xl && yo == yl) return;
+    if (g_stkn + 4 > g_stkcap) {
+        long nc = g_stkcap ? g_stkcap * 2 : 256;
+        long *ns = (long *)xalloc(nc * (long)sizeof(long));
+        if (g_stkn) mm_copy(ns, nc * (long)sizeof(long), g_stk, g_stkn * (long)sizeof(long));
+        if (g_stk) mm_free(g_stk);
+        g_stk = ns;
+        g_stkcap = nc;
+    }
+    g_stk[g_stkn++] = xo;
+    g_stk[g_stkn++] = xl;
+    g_stk[g_stkn++] = yo;
+    g_stk[g_stkn++] = yl;
+}
+
+/* Mark in g_ca / g_cb the lines of g_xa[0..na) and g_xb[0..nb) outside one longest common
+   subsequence (or, once searches cut, one common subsequence). */
+static void solve(long na, long nb) {
+    push(0, na, 0, nb);
+    while (g_stkn > 0) {
+        long xo, xl, yo, yl, i;
+        cut c;
+        g_stkn -= 4;
+        xo = g_stk[g_stkn]; xl = g_stk[g_stkn + 1]; yo = g_stk[g_stkn + 2]; yl = g_stk[g_stkn + 3];
+        while (xo < xl && yo < yl && g_xa[xo] == g_xb[yo]) { xo++; yo++; }
+        while (xl > xo && yl > yo && g_xa[xl - 1] == g_xb[yl - 1]) { xl--; yl--; }
+        if (xo == xl) { for (i = yo; i < yl; i++) g_cb[i] = 1; continue; }
+        if (yo == yl) { for (i = xo; i < xl; i++) g_ca[i] = 1; continue; }
+        find_cut(xo, xl, yo, yl, &c);
+        push(c.x1, xl, c.y1, yl);
+        push(xo, c.x0, yo, c.y0);
+    }
+}
+
+/* Set a->chg and b->chg: the lines an edit script from A to B deletes and inserts. */
+static void diff_lines(file *a, file *b) {
+    long pre = 0, suf = 0, nc, na = 0, nb = 0, i;
+    unsigned char *mask;
+    int *ia, *ib;
+    a->chg = (unsigned char *)xzalloc(a->n + 1);
+    b->chg = (unsigned char *)xzalloc(b->n + 1);
+    /* matching the equal first and last lines keeps a longest common subsequence */
+    while (pre < a->n && pre < b->n && same_line(a, pre, b, pre)) pre++;
+    while (suf < a->n - pre && suf < b->n - pre && same_line(a, a->n - 1 - suf, b, b->n - 1 - suf)) suf++;
+    nc = assign_ids(a, b, pre, suf);
+    mask = (unsigned char *)xzalloc(nc + 1);
+    ia = (int *)xalloc((a->n + 1) * (long)sizeof(int));
+    ib = (int *)xalloc((b->n + 1) * (long)sizeof(int));
+    for (i = pre; i < a->n - suf; i++) mask[a->id[i]] |= 1;
+    for (i = pre; i < b->n - suf; i++) mask[b->id[i]] |= 2;
+    /* lines that occur in only one file are in no common subsequence */
+    g_xa = (int *)xalloc((a->n + 1) * (long)sizeof(int));
+    g_xb = (int *)xalloc((b->n + 1) * (long)sizeof(int));
+    for (i = pre; i < a->n - suf; i++) {
+        if (mask[a->id[i]] == 3) { g_xa[na] = a->id[i]; ia[na++] = (int)i; }
+        else a->chg[i] = 1;
+    }
+    for (i = pre; i < b->n - suf; i++) {
+        if (mask[b->id[i]] == 3) { g_xb[nb] = b->id[i]; ib[nb++] = (int)i; }
+        else b->chg[i] = 1;
+    }
+    g_ca = (unsigned char *)xzalloc(na + 1);
+    g_cb = (unsigned char *)xzalloc(nb + 1);
+    g_fv = (int *)xalloc((na + nb + 3) * (long)sizeof(int));
+    g_bv = (int *)xalloc((na + nb + 3) * (long)sizeof(int));
+    g_off = nb + 1;
+    g_work = 0;
+    solve(na, nb);
+    for (i = 0; i < na; i++) if (g_ca[i]) a->chg[ia[i]] = 1;
+    for (i = 0; i < nb; i++) if (g_cb[i]) b->chg[ib[i]] = 1;
+    mm_free(mask); mm_free(ia); mm_free(ib);
+    mm_free(g_xa); mm_free(g_xb); mm_free(g_ca); mm_free(g_cb); mm_free(g_fv); mm_free(g_bv);
+}
+
+/* ---------------------------------------------------------------- hunks and formats */
+
+typedef struct { long a0, a1, b0, b1; } hunk;   /* file1 lines [a0, a1) become file2 lines [b0, b1) */
+
+static hunk *g_h;
+static long g_nh, g_hcap;
+
+static void make_hunks(const file *a, const file *b) {
+    long i = 0, j = 0;
+    g_nh = 0;
+    while (i < a->n || j < b->n) {
+        hunk h;
+        if (!((i < a->n && a->chg[i]) || (j < b->n && b->chg[j]))) { i++; j++; continue; }
+        h.a0 = i;
+        h.b0 = j;
+        while (i < a->n && a->chg[i]) i++;
+        while (j < b->n && b->chg[j]) j++;
+        h.a1 = i;
+        h.b1 = j;
+        if (g_nh == g_hcap) {
+            long nc = g_hcap ? g_hcap * 2 : 64;
+            hunk *nh = (hunk *)xalloc(nc * (long)sizeof(hunk));
+            if (g_nh) mm_copy(nh, nc * (long)sizeof(hunk), g_h, g_nh * (long)sizeof(hunk));
+            if (g_h) mm_free(g_h);
+            g_h = nh;
+            g_hcap = nc;
+        }
+        g_h[g_nh++] = h;
+    }
+}
+
+/* line I of F after PRE; a last line without a newline gets one and the marker line */
+static void out_line(const file *f, long i, const char *pre) {
+    out_z(pre);
+    out_add(f->buf + f->start[i], f->start[i + 1] - f->start[i]);
+    if (i == f->n - 1 && f->noeol) out_z("\n\\ No newline at end of file\n");
+}
+
+/* lines [s, e) as "s" or "s,e" (1-based, e > s) */
+static void out_range(long s, long e, const char *sep) {
+    out_num(s + 1);
+    if (e - s > 1) { out_z(sep); out_num(e); }
+}
+
+static void put_normal(const file *a, const file *b) {
+    long k, x;
+    for (k = 0; k < g_nh; k++) {
+        hunk h = g_h[k];
+        if (h.a0 == h.a1) { out_num(h.a0); out_z("a"); out_range(h.b0, h.b1, ","); }
+        else if (h.b0 == h.b1) { out_range(h.a0, h.a1, ","); out_z("d"); out_num(h.b0); }
+        else { out_range(h.a0, h.a1, ","); out_z("c"); out_range(h.b0, h.b1, ","); }
+        out_z("\n");
+        for (x = h.a0; x < h.a1; x++) out_line(a, x, "< ");
+        if (h.a0 < h.a1 && h.b0 < h.b1) out_z("---\n");
+        for (x = h.b0; x < h.b1; x++) out_line(b, x, "> ");
+    }
+}
+
+/* the text lines [y0, y1) of F for an a or c command, ended by "." */
+static void ed_text(const file *f, long y0, long y1) {
+    long y;
+    for (y = y0; y < y1; y++) {
+        long s = f->start[y], e = f->start[y + 1];
+        if (e > s && f->buf[e - 1] == '\n') e--;
+        if (e - s == 1 && f->buf[s] == '.') {
+            out_z("..\n.\ns/.//\n");
+            if (y + 1 == y1) return;
+            out_z("a\n");
+            continue;
+        }
+        out_add(f->buf + s, e - s);
+        out_z("\n");
+    }
+    out_z(".\n");
+}
+
+/* -e: last change first, "N,Mc"; -f: first change first, "cN M" */
+static void put_ed(const file *b, int fwd) {
+    long i;
+    for (i = 0; i < g_nh; i++) {
+        hunk h = g_h[fwd ? i : g_nh - 1 - i];
+        const char *sep = fwd ? " " : ",";
+        int cmd = h.a0 == h.a1 ? 'a' : h.b0 == h.b1 ? 'd' : 'c';
+        char letter = (char)cmd;
+        if (fwd) out_add(&letter, 1);
+        if (cmd == 'a') out_num(h.a0);
+        else out_range(h.a0, h.a1, sep);
+        if (!fwd) out_add(&letter, 1);
+        out_z("\n");
+        if (cmd != 'd') ed_text(b, h.b0, h.b1);
+    }
+}
+
+static void out_time(const file *f, const char *fmt) {
+    char t[160];
+    if (sy_local_fmt(t, sizeof t, fmt, f->sec) < 0) t[0] = 0;
+    out_z(t);
+}
+
+static void out_nsec(long v) {
+    char t[10];
+    int k;
+    for (k = 8; k >= 0; k--) { t[k] = (char)('0' + v % 10); v /= 10; }
+    t[9] = 0;
+    out_z(t);
+}
+
+/* the last hunk of the group that starts at hunk I: hunks closer than 2n + 1 unchanged lines */
+static long group_end(long i) {
+    while (i + 1 < g_nh && g_h[i + 1].a0 - g_h[i].a1 <= 2 * g_ctx) i++;
+    return i;
+}
+
+/* -c range: "s,e" for two or more lines, else the ending line number */
+static void out_crange(long s, long e) {
+    if (e - s >= 2) { out_num(s + 1); out_z(","); out_num(e); }
+    else out_num(e);
+}
+
+/* -u range: "s" for one line, "s,0" (the line before) when empty, else "s,count" */
+static void out_urange(long s, long e) {
+    if (e - s == 1) out_num(s + 1);
+    else if (e == s) { out_num(s); out_z(",0"); }
+    else { out_num(s + 1); out_z(","); out_num(e - s); }
+}
+
+static void put_context(const file *a, const file *b, int unified) {
+    long i = 0;
+    if (unified) {
+        out_z("--- "); out_z(a->name); out_z("\t"); out_time(a, "%Y-%m-%d %H:%M:%S");
+        out_z("."); out_nsec(a->nsec); out_z(" "); out_time(a, "%z"); out_z("\n");
+        out_z("+++ "); out_z(b->name); out_z("\t"); out_time(b, "%Y-%m-%d %H:%M:%S");
+        out_z("."); out_nsec(b->nsec); out_z(" "); out_time(b, "%z"); out_z("\n");
+    } else {
+        out_z("*** "); out_z(a->name); out_z(" "); out_time(a, "%a %b %e %T %Y"); out_z("\n");
+        out_z("--- "); out_z(b->name); out_z(" "); out_time(b, "%a %b %e %T %Y"); out_z("\n");
+    }
+    while (i < g_nh) {
+        long j = group_end(i), as, ae, bs, be, x, k;
+        int dels = 0, adds = 0;
+        as = g_h[i].a0 - g_ctx < 0 ? 0 : g_h[i].a0 - g_ctx;
+        ae = g_h[j].a1 + g_ctx > a->n ? a->n : g_h[j].a1 + g_ctx;
+        bs = g_h[i].b0 - (g_h[i].a0 - as);
+        be = g_h[j].b1 + (ae - g_h[j].a1);
+        for (k = i; k <= j; k++) {
+            if (g_h[k].a1 > g_h[k].a0) dels = 1;
+            if (g_h[k].b1 > g_h[k].b0) adds = 1;
+        }
+        if (unified) {
+            out_z("@@ -"); out_urange(as, ae); out_z(" +"); out_urange(bs, be); out_z(" @@\n");
+            x = as;
+            for (k = i; k <= j; k++) {
+                long y;
+                for (; x < g_h[k].a0; x++) out_line(a, x, " ");
+                for (; x < g_h[k].a1; x++) out_line(a, x, "-");
+                for (y = g_h[k].b0; y < g_h[k].b1; y++) out_line(b, y, "+");
+            }
+            for (; x < ae; x++) out_line(a, x, " ");
+        } else {
+            out_z("***************\n*** "); out_crange(as, ae); out_z(" ****\n");
+            if (dels) {
+                k = i;
+                for (x = as; x < ae; x++) {
+                    while (k <= j && x >= g_h[k].a1) k++;
+                    if (k <= j && x >= g_h[k].a0) out_line(a, x, g_h[k].b1 > g_h[k].b0 ? "! " : "- ");
+                    else out_line(a, x, "  ");
+                }
+            }
+            out_z("--- "); out_crange(bs, be); out_z(" ----\n");
+            if (adds) {
+                k = i;
+                for (x = bs; x < be; x++) {
+                    while (k <= j && x >= g_h[k].b1) k++;
+                    if (k <= j && x >= g_h[k].b0) out_line(b, x, g_h[k].a1 > g_h[k].a0 ? "! " : "+ ");
+                    else out_line(b, x, "  ");
+                }
+            }
+        }
+        i = j + 1;
+    }
+}
+
+/* ---------------------------------------------------------------- files and directories */
+
+static void out_diff_command(const char *p1, const char *p2) {
+    out_z("diff ");
+    if (g_optlen) { out_add(g_opts, g_optlen); out_z(" "); }
+    out_z(p1); out_z(" "); out_z(p2); out_z("\n");
+}
+
+/* Compare the files P1 and P2; DIRMODE: they are entries of two directories. */
+static void compare_files(const char *p1, const char *p2, int dirmode) {
+    file a, b;
+    if (load(&a, p1) != 0) return;
+    if (load(&b, p2) != 0) { unload(&a); return; }
+    if (tx_chr((const char *)a.buf, a.len, 0) >= 0 || tx_chr((const char *)b.buf, b.len, 0) >= 0) {
+        if (a.len != b.len || !mm_same(a.buf, b.buf, a.len)) {
+            if (dirmode) out_diff_command(p1, p2);
+            out_z("Files "); out_z(p1); out_z(" and "); out_z(p2); out_z(" differ\n");
+            g_differ = 1;
+        }
+    } else if (split_lines(&a) == 0 && split_lines(&b) == 0 && !(a.len == b.len && mm_same(a.buf, b.buf, a.len))) {
+        diff_lines(&a, &b);
+        make_hunks(&a, &b);
+        if (g_nh > 0) {
+            g_differ = 1;
+            if (dirmode) out_diff_command(p1, p2);
+            if (g_fmt == F_NORMAL) put_normal(&a, &b);
+            else if (g_fmt == F_ED) put_ed(&b, 0);
+            else if (g_fmt == F_FWD) put_ed(&b, 1);
+            else put_context(&a, &b, g_fmt == F_UNI);
+        }
+    }
+    unload(&a);
+    unload(&b);
+}
+
+static char *join(const char *dir, const char *name) {
+    long dn = zlen(dir), nn = zlen(name), k = 0;
+    char *p = (char *)xalloc(dn + nn + 2);
+    mm_copy(p, dn + nn + 2, dir, dn);
+    k = dn;
+    if (dn == 0 || dir[dn - 1] != '/') p[k++] = '/';
+    mm_copy(p + k, nn + 1, name, nn);
+    p[k + nn] = 0;
+    return p;
+}
+
+typedef struct {
+    char *names;                  /* NUL-terminated names, one after another */
+    long *off;                    /* their offsets, sorted by bytes */
+    long n;
+} listing;
+
+static void sort_names(listing *l) {
+    long *tmp = (long *)xalloc((l->n + 1) * (long)sizeof(long)), w, i;
+    for (w = 1; w < l->n; w *= 2) {
+        for (i = 0; i < l->n; i += 2 * w) {
+            long m = i + w < l->n ? i + w : l->n, e = i + 2 * w < l->n ? i + 2 * w : l->n;
+            long p = i, q = m, o = i;
+            while (p < m && q < e) {
+                const char *s = l->names + l->off[p], *t = l->names + l->off[q];
+                if (tx_cmp(s, zlen(s), t, zlen(t)) <= 0) tmp[o++] = l->off[p++];
+                else tmp[o++] = l->off[q++];
+            }
+            while (p < m) tmp[o++] = l->off[p++];
+            while (q < e) tmp[o++] = l->off[q++];
+        }
+        mm_copy(l->off, l->n * (long)sizeof(long), tmp, l->n * (long)sizeof(long));
+    }
+    mm_free(tmp);
+}
+
+/* The entry names of directory PATH, sorted. 0, or -1 after a message. */
+static int list_dir(const char *path, listing *l) {
+    long cap = 65536, i, at = 0;
+    int fd = sy_open(path, O_RDONLY | O_CLOEXEC, 0), n;
+    l->names = 0; l->off = 0; l->n = 0;
+    if (fd < 0) { fail(path, "cannot open"); return -1; }
+    for (;;) {
+        l->names = (char *)xalloc(cap);
+        n = sy_dir_names(fd, l->names, (int)cap);
+        if (n != -ENOSPC) break;
+        mm_free(l->names);
+        l->names = 0;
+        if (cap >= NAMES_MAX) break;
+        cap *= 2;
+    }
+    sy_close(fd);
+    if (n < 0) { fail(path, "cannot read the directory"); if (l->names) mm_free(l->names); l->names = 0; return -1; }
+    l->n = n;
+    l->off = (long *)xalloc((n + 1) * (long)sizeof(long));
+    for (i = 0; i < n; i++) { l->off[i] = at; at += zlen(l->names + at) + 1; }
+    sort_names(l);
+    return 0;
+}
+
+static const char *kind_name(int k) {
+    if (k == 'f') return "regular file";
+    if (k == 'd') return "directory";
+    if (k == 'p') return "fifo";
+    if (k == 'c') return "character special file";
+    if (k == 'b') return "block special file";
+    if (k == 's') return "socket";
+    if (k == 'l') return "symbolic link";
+    return "special file";
+}
+
+typedef struct { unsigned long dev; long ino; } ident;
+
+static ident g_anc1[DEPTH_MAX + 1];    /* the directories being compared in file1's tree, from the operand down */
+static ident g_anc2[DEPTH_MAX + 1];    /* the same in file2's tree */
+
+static void compare_dirs(const char *p1, const char *p2, int depth);
+
+/* Enter the common subdirectories Q1 and Q2 (stat S1 and S2) at DEPTH below the operands. */
+static void enter(const char *q1, const char *q2, const sy_stat_t *s1, const sy_stat_t *s2, int depth) {
+    int k;
+    if (depth > DEPTH_MAX) { fail(q1, "directories nested more than 1024 deep"); return; }
+    for (k = 0; k < depth; k++) {
+        if (g_anc1[k].dev == s1->dev && g_anc1[k].ino == s1->ino) { fail(q1, "directory loop: an ancestor of itself"); return; }
+        if (g_anc2[k].dev == s2->dev && g_anc2[k].ino == s2->ino) { fail(q2, "directory loop: an ancestor of itself"); return; }
+    }
+    g_anc1[depth].dev = s1->dev; g_anc1[depth].ino = s1->ino;
+    g_anc2[depth].dev = s2->dev; g_anc2[depth].ino = s2->ino;
+    compare_dirs(q1, q2, depth);
+}
+
+/* Compare the entries of the directories P1 and P2 (DEPTH below the operands). */
+static void compare_dirs(const char *p1, const char *p2, int depth) {
+    listing l1, l2;
+    long i = 0, j = 0;
+    if (list_dir(p1, &l1) != 0) return;
+    if (list_dir(p2, &l2) != 0) { mm_free(l1.names); mm_free(l1.off); return; }
+    while (i < l1.n || j < l2.n) {
+        const char *s = i < l1.n ? l1.names + l1.off[i] : 0, *t = j < l2.n ? l2.names + l2.off[j] : 0;
+        int c = !s ? 1 : !t ? -1 : tx_cmp(s, zlen(s), t, zlen(t));
+        if (c < 0) { out_z("Only in "); out_z(p1); out_z(": "); out_z(s); out_z("\n"); g_differ = 1; i++; continue; }
+        if (c > 0) { out_z("Only in "); out_z(p2); out_z(": "); out_z(t); out_z("\n"); g_differ = 1; j++; continue; }
+        {
+            char *q1 = join(p1, s), *q2 = join(p2, t);
+            sy_stat_t s1, s2;
+            if (sy_stat(q1, &s1) != 0) fail(q1, "cannot stat");
+            else if (sy_stat(q2, &s2) != 0) fail(q2, "cannot stat");
+            else if (s1.kind == 'd' && s2.kind == 'd') {
+                out_z("Common subdirectories: "); out_z(q1); out_z(" and "); out_z(q2); out_z("\n");
+                if (g_r) enter(q1, q2, &s1, &s2, depth + 1);
+            } else if (s1.kind == 'f' && s2.kind == 'f') {
+                compare_files(q1, q2, 1);
+            } else if ((s1.kind == 'f' || s1.kind == 'd') && (s2.kind == 'f' || s2.kind == 'd')) {
+                out_z("File "); out_z(q1); out_z(" is a "); out_z(kind_name(s1.kind));
+                out_z(" while file "); out_z(q2); out_z(" is a "); out_z(kind_name(s2.kind)); out_z("\n");
+                g_differ = 1;
+            } else {
+                out_z("File "); out_z(q1); out_z(" and file "); out_z(q2); out_z(" are not compared (special file)\n");
+            }
+            mm_free(q1);
+            mm_free(q2);
+        }
+        i++;
+        j++;
+    }
+    mm_free(l1.names); mm_free(l1.off);
+    mm_free(l2.names); mm_free(l2.off);
+}
+
+static int is_dir(const char *path, sy_stat_t *st) {
+    if (eq(path, "-")) return 0;
+    return sy_stat(path, st) == 0 && st->kind == 'd';
+}
+
+static const char *base_name(const char *p) {
+    const char *b = p;
+    long k;
+    for (k = 0; p[k]; k++) if (p[k] == '/' && p[k + 1]) b = p + k + 1;
+    return b;
+}
+
+static void run(const char *p1, const char *p2) {
+    sy_stat_t s1, s2;
+    int d1 = is_dir(p1, &s1), d2 = is_dir(p2, &s2);
+    if (d1 && d2) {
+        g_anc1[0].dev = s1.dev; g_anc1[0].ino = s1.ino;
+        g_anc2[0].dev = s2.dev; g_anc2[0].ino = s2.ino;
+        compare_dirs(p1, p2, 0);
+    } else if (d1 || d2) {
+        const char *file_op = d1 ? p2 : p1;
+        char *q;
+        if (eq(file_op, "-")) { fail(d1 ? p1 : p2, "cannot compare standard input with a directory"); return; }
+        q = join(d1 ? p1 : p2, base_name(file_op));
+        if (d1) compare_files(q, p2, 0);
+        else compare_files(p1, q, 0);
+        mm_free(q);
+    } else {
+        compare_files(p1, p2, 0);
+    }
+}
+
+/* ---------------------------------------------------------------- main */
+
+static void opt_record(const char *s) {
+    long n = zlen(s);
+    if (g_optlen + n + 1 >= (long)sizeof g_opts) return;
+    if (g_optlen) g_opts[g_optlen++] = ' ';
+    mm_copy(g_opts + g_optlen, (long)sizeof g_opts - g_optlen, s, n);
+    g_optlen += n;
+}
+
+/* the decimal value of S (digits only), at most CTX_MAX; -1 when S is not a number */
+static long parse_count(const char *s) {
+    long v = 0, k;
+    if (!s[0]) return -1;
+    for (k = 0; s[k]; k++) {
+        if (s[k] < '0' || s[k] > '9') return -1;
+        if (v < CTX_MAX) v = v * 10 + (s[k] - '0');
+    }
+    return v > CTX_MAX ? CTX_MAX : v;
+}
+
+int main(int argc, char **argv) {
+    int i = 1, k;
+    if (argc > 0 && argv[0]) {
+        const char *b = base_name(argv[0]);
+        if (eq(b, "diff")) g_prog = "diff";
+    }
+    while (i < argc) {
+        const char *a = argv[i];
+        if (a[0] != '-' || a[1] == 0) break;
+        if (eq(a, "--")) { i++; break; }
+        opt_record(a);
+        for (k = 1; a[k]; k++) {
+            int o = a[k];
+            if (o == 'b') g_b = 1;
+            else if (o == 'r') g_r = 1;
+            else if (o == 'c') { g_fmt = F_CTX; g_ctx = 3; }
+            else if (o == 'u') { g_fmt = F_UNI; g_ctx = 3; }
+            else if (o == 'e') g_fmt = F_ED;
+            else if (o == 'f') g_fmt = F_FWD;
+            else if (o == 'C' || o == 'U') {
+                const char *arg = a[k + 1] ? a + k + 1 : 0;
+                long v;
+                if (!arg) {
+                    if (i + 1 >= argc) { sy_eprintf("%s: option -%c needs an argument\n", g_prog, o); usage(); }
+                    arg = argv[++i];
+                    opt_record(arg);
+                }
+                v = parse_count(arg);
+                if (v < 0 || (o == 'C' && v == 0)) {
+                    sy_eprintf("%s: -%c: %s is not a %s decimal integer\n", g_prog, o, arg, o == 'C' ? "positive" : "non-negative");
+                    usage();
+                }
+                g_fmt = o == 'C' ? F_CTX : F_UNI;
+                g_ctx = v;
+                break;
+            } else {
+                sy_eprintf("%s: unknown option -%c\n", g_prog, o);
+                usage();
+            }
+        }
+        i++;
+    }
+    if (argc - i != 2) usage();
+    run(argv[i], argv[i + 1]);
+    finish(g_error ? 2 : g_differ ? 1 : 0);
+    return 0;
+}
