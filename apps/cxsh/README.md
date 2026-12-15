@@ -11,9 +11,9 @@ cx build apps/cxsh/cxsh.cx -o cxsh
 ./cxsh [-efimnuvx] [-o option]... -s [arg...]
 ```
 
-**POSIX systems only.** cxsh runs on Linux and macOS. On Windows it refuses at start; a Windows
-version will be designed separately on process creation (CreateProcess), not by re-executing
-the shell with serialized state. Job control and the terminal handling are tested on Linux; on
+**POSIX systems only.** cxsh runs on Linux and macOS. On Windows it still refuses at start; the
+Windows port runs subshells by re-executing cxsh with a state file (see Subshells), and is not
+finished yet. Job control and the terminal handling are tested on Linux; on
 macOS they use the same std calls (whose terminal and wait behaviour std checks natively), but
 the cxsh suites have not yet run natively there.
 
@@ -222,6 +222,35 @@ it is in the terminal's foreground, puts itself in its own process group, and ig
 - Without job control, asynchronous lists ignore `SIGINT` and `SIGQUIT` and read standard input
   from `/dev/null`.
 
+## Subshells
+
+On POSIX a subshell (`( )`, `$( )`, each element of a multi-command pipeline, `&`) is a fork.
+With `CXSH_SUBSHELL=reexec` in the environment every subshell instead starts a new cxsh as
+`cxsh --subshell FILE`, the way the Windows port will. FILE is a private temporary file (in
+`TMPDIR`, else `/tmp`, created exclusively, mode 0600) that holds the shell state and the
+command; the new shell removes it after reading it. The state is variables with their flags,
+options, positional parameters, `$0`, `$$` (the parent's value), `$?`, `$!`, functions,
+aliases, traps (reset in the subshell as after a fork), the job list, the history list,
+the working directory and the umask. Open descriptors are inherited. A state file of another
+version, with an unknown record, a bad field or without its `end` record is refused with
+status 2; if the state cannot be written the command fails with status 2.
+`--subshell` is internal and not listed by `--help`.
+
+## Windows rules
+
+On Windows these rules are always on. `--test-win-rules` (first option, test-only, not listed
+by `--help`) turns them on elsewhere so they can be tested on Linux:
+
+- `\r\n` is read as `\n` in a script file, `-c` text, a `.` file and standard input; a lone `\r`
+  stays.
+- No PATH search for a command name with `/`, `\` (so `\\?\` names) or a drive prefix (`C:`).
+- `PATH` is split at `;`. A name that does not already end with one of the `PATHEXT` extensions
+  (default `.COM;.EXE;.BAT;.CMD`, recognised case-insensitively) is tried with each extension in
+  order, in each PATH directory in turn; the name without an extension is not tried.
+- A `.bat` or `.cmd` file runs as `%COMSPEC% /d /c FILE ARGS` (`cmd.exe` when `COMSPEC` is
+  unset). `cmd.exe` parses that line again, so an argument (or the file name) holding
+  `" % ^ & | < > ( ) !` or a line break is refused with status 126 and nothing runs.
+
 ## Limits
 
 - Parser nesting: 6000 grammar levels (over 1000 nested compound commands); deeper input is refused
@@ -252,6 +281,16 @@ Run mode also refuses (status 2, `RUN_REFUSE reason=parse-only-tree`) a list wit
 directory named `moltbaby` or `bbt-zgrid`: those trees are only ever parsed.
 The recipe is in its header; `apps/cxsh/compat/report.md` holds the last report.
 `cx apps/cxsh/tests/check-cxsh-compat.cx --` checks its refusals and its comparison.
+
+`cx apps/cxsh/tests/check-cxsh-state.cx --` checks the subshell state file: every global of the
+shell is either written or listed as transient with a reason; a state file read back and written
+again is byte-equal; malformed files are refused; a table of scripts gives byte-equal output,
+errors and status with `CXSH_SUBSHELL=fork` and `CXSH_SUBSHELL=reexec`.
+`cx apps/cxsh/tests/check-cxsh-reexec.cx --` runs the whole `check-cxsh` suite with
+`CXSH_SUBSHELL=reexec` (its own CI shard, `cxsh-reexec`).
+
+`cx apps/cxsh/tests/check-cxsh-win-rules.cx --` checks the Windows rules with
+`--test-win-rules`, each with a control run without it.
 
 `cx apps/cxsh/tests/check-cxsh-pty.cx --` starts cxsh as the leader of a new session on a fresh
 pseudo-terminal and types to it: interactive detection and `-m` by default, `PS1`/`PS2`, errors
