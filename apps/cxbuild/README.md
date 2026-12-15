@@ -148,8 +148,8 @@ exits 2.
   GNU make features not yet implemented: target-specific variables, `vpath`, double-colon
   rules, the job server, `-j` without a number, `-l`, `--output-sync`, and the removal of
   intermediate files made by chained pattern rules.
-- `$(realpath)` resolves symlinks component by component with `lstat` and `readlink`, because
-  `sy_realpath` does not canonicalize on lnx/x86_64 with cx 0.5.127.
+- `$(realpath)` is std `sy_realpath` (cx 0.5.128 or later: earlier x86_64 code generators
+  returned the input unchanged).
 - Windows is refused (POSIX make needs a POSIX shell).
 - Caps: include nesting 64, macro expansion depth 1000, prerequisite chain depth 5000,
   `!=` output 1 MiB, makefile size 64 MiB, 256 parallel jobs; going over them is an error.
