@@ -1,11 +1,15 @@
 /* apps/cxsh/cxsh.cx -- POSIX sh (IEEE Std 1003.1-2024, XCU 2 "Shell Command Language" and the
  * "sh" utility), written from the text of the standard only.
  *
- *   cxsh [-efnuvx] [-o option]... [script [arg...]]
- *   cxsh [-efnuvx] [-o option]... -c command_string [command_name [arg...]]
- *   cxsh [-efnuvx] [-o option]... -s [arg...]
+ *   cxsh [-eifmnuvx] [-o option]... [script [arg...]]
+ *   cxsh [-eifmnuvx] [-o option]... -c command_string [command_name [arg...]]
+ *   cxsh [-eifmnuvx] [-o option]... -s [arg...]
  *
- * - Non-interactive only: no job control, no line editing, bytes in the C/POSIX locale.
+ * - Interactive mode (-i, or standard input and standard error on a terminal with no script
+ *   and no -c): PS1/PS2 prompts, ENV, shell errors return to the prompt, and job control
+ *   (set -m, on by default) with jobs, fg, bg, kill %n and wait %n.  Lines are read in the
+ *   terminal's canonical mode, so the terminal driver does the editing (erase, kill); there is
+ *   no history and no vi/emacs mode.  Bytes are handled in the C/POSIX locale.
  * - Input is parsed one complete command at a time and run before the next is read, so
  *   aliases and "set -n" take effect as the standard describes.  Standard input is read one
  *   byte at a time, so a utility started by the script reads the rest of the script's input.
@@ -25,7 +29,6 @@
 #pragma cx use sys.proc
 #pragma cx use sys.sig
 #pragma cx use sys.time
-#pragma cx use sys.signalnums
 #pragma cx use sys.sysinfo
 
 enum {
@@ -205,6 +208,13 @@ static int g_lastbg = 0;        /* $! (0: none yet) */
 static int g_rootpid;           /* $$ */
 static int g_subshell;          /* > 0 inside a subshell environment (forked) */
 static int g_is_c;              /* -c was given */
+static int g_interactive;       /* the shell is interactive (-i) */
+static int g_jc;                /* job control is active: -m on, a terminal, not a subshell */
+static int g_ttyfd = -1;        /* the controlling terminal (a high, close-on-exec descriptor) */
+static int g_shpgid;            /* the shell's own process group */
+static int g_discard;           /* a foreground job was suspended: drop the rest of the command */
+static int g_abort;             /* interactive: a shell error abandons the current command (XCU 2.8.1) */
+static int g_ps1_next;          /* the next line read from the terminal starts a command */
 
 /* Flow control. */
 static int g_breaks;            /* pending break levels */
@@ -251,10 +261,15 @@ static const char *var_get(const char *name) {
 
 static void sh_error(const char *fmt, const char *a, const char *b);
 
+static int g_optchar = 1;             /* getopts: index in the current argument */
+static int g_optind_by_getopts;       /* getopts itself is storing OPTIND */
+
 /* Assign; returns 0, or 1 when NAME is readonly (diagnosed). */
 static int var_set(const char *name, const char *val, int extra_flags) {
     var_t *v = var_make(name, zlen(name));
     if (v->flags & V_READONLY) { sh_error("%s: is read only", name, 0); return 1; }
+    /* the application set OPTIND (for example back to 1): getopts starts a new argument */
+    if (!g_optind_by_getopts && eq(name, "OPTIND")) g_optchar = 1;
     if (v->val) mm_free(v->val);
     v->val = xstrdup(val ? val : "");
     v->flags |= V_SET | extra_flags;
@@ -327,6 +342,8 @@ static void sh_error(const char *fmt, const char *a, const char *b) {
 
 /* ---------------------------------------------------------------- input sources */
 
+static void write_prompt(int ps1);
+
 typedef struct src {
     struct src *prev;
     char *buf;           /* text read so far (whole text for strings) */
@@ -335,6 +352,7 @@ typedef struct src {
     int eof;
     char *alias;         /* alias name while its value is being read, else 0 */
     int alias_blank;     /* the alias value ended in a blank */
+    int prompt;          /* interactive terminal input: write PS1/PS2 before each line */
 } src_t;
 
 static src_t *g_src;
@@ -370,6 +388,7 @@ static void src_pop(void) {
 static int src_fill(src_t *x) {
     long got = 0;
     if (x->fd < 0 || x->eof) return 0;
+    if (x->prompt) { write_prompt(g_ps1_next); g_ps1_next = 0; }
     for (;;) {
         char c;
         long r = sy_read(x->fd, &c, 1);
@@ -395,7 +414,7 @@ static int g_alias_pending_blank;   /* the last alias value ended in a blank */
 static int lx_peek(void) {
     for (;;) {
         src_t *x = g_src;
-        if (!x) return -1;
+        if (!x || g_abort) return -1;
         if (x->pos < x->len) return (unsigned char)x->buf[x->pos];
         if (src_fill(x)) continue;
         if (x->alias && x->prev) {
@@ -412,10 +431,13 @@ enum { CAP_MAX = 256 };
 static sb_t *g_cap[CAP_MAX];
 static int g_ncap;
 
+static int g_last_c = '\n';   /* the last byte the lexer consumed */
+
 static int lx_get(void) {
     int c = lx_peek(), i;
     if (c < 0) return -1;
     g_src->pos++;
+    g_last_c = c;
     if (c == '\n') g_lineno++;
     for (i = 0; i < g_ncap; i++) sb_addc(g_cap[i], c);
     return c;
@@ -456,6 +478,7 @@ typedef struct node {
     sv_t assigns;        /* N_CMD prefix assignments (raw "name=value") */
     redir_t *rd;
     char *name;          /* N_FOR variable, N_FUNC name, N_CASE raw word */
+    char *jtext;         /* a top-level AND-OR list: its text, for job listings */
     int flag;            /* N_FOR: has "in"; N_PIPE: number of commands */
     struct citem *ci;
     long line;
@@ -498,13 +521,17 @@ typedef struct {
 
 static pstate_t *P;
 
-static void syntax_error(const char *what, const char *near) __attribute__((noreturn));
 static void sh_exit(int code) __attribute__((noreturn));
+static void sh_fatal(int code);
 
+/* Reports the error and leaves through sh_fatal.  In an interactive shell sh_fatal returns
+ * with g_abort set: the lexer then reads as at end of input, so every parse function returns
+ * quickly; the partial tree is discarded by the caller. */
 static void syntax_error(const char *what, const char *near) {
+    if (g_abort) return;
     if (near && near[0]) sh_error("syntax error: %s near '%s'", what, near);
     else sh_error("syntax error: %s", what, 0);
-    sh_exit(2);
+    sh_fatal(2);
 }
 
 static node_t *p_compound_list(void);
@@ -515,7 +542,7 @@ static int scan_squote(sb_t *b) {
     sb_addc(b, lx_get());
     for (;;) {
         int c = lx_get();
-        if (c < 0) syntax_error("unterminated quoted string", "'");
+        if (c < 0) { syntax_error("unterminated quoted string", "'"); return 0; }
         sb_addc(b, c);
         if (c == '\'') return 0;
     }
@@ -526,11 +553,11 @@ static int scan_dsquote(sb_t *b) {
     sb_addc(b, lx_get());   /* the quote; '$' already added */
     for (;;) {
         int c = lx_get();
-        if (c < 0) syntax_error("unterminated quoted string", "$'");
+        if (c < 0) { syntax_error("unterminated quoted string", "$'"); return 0; }
         sb_addc(b, c);
         if (c == '\\') {
             int d = lx_get();
-            if (d < 0) syntax_error("unterminated quoted string", "$'");
+            if (d < 0) { syntax_error("unterminated quoted string", "$'"); return 0; }
             sb_addc(b, d);
             continue;
         }
@@ -542,11 +569,11 @@ static int scan_backquote(sb_t *b) {
     sb_addc(b, lx_get());
     for (;;) {
         int c = lx_get();
-        if (c < 0) syntax_error("unterminated command substitution", "`");
+        if (c < 0) { syntax_error("unterminated command substitution", "`"); return 0; }
         sb_addc(b, c);
         if (c == '\\') {
             int d = lx_get();
-            if (d < 0) syntax_error("unterminated command substitution", "`");
+            if (d < 0) { syntax_error("unterminated command substitution", "`"); return 0; }
             sb_addc(b, d);
             continue;
         }
@@ -558,12 +585,12 @@ static int scan_dquote(sb_t *b) {
     sb_addc(b, lx_get());
     for (;;) {
         int c = lx_peek();
-        if (c < 0) syntax_error("unterminated quoted string", "\"");
+        if (c < 0) { syntax_error("unterminated quoted string", "\""); return 0; }
         if (c == '"') { sb_addc(b, lx_get()); return 0; }
         if (c == '\\') {
             lx_get();
             c = lx_get();
-            if (c < 0) syntax_error("unterminated quoted string", "\"");
+            if (c < 0) { syntax_error("unterminated quoted string", "\""); return 0; }
             if (c == '\n') continue;
             sb_addc(b, '\\');
             sb_addc(b, c);
@@ -579,10 +606,10 @@ static int scan_dquote(sb_t *b) {
 static void scan_cmdsubst(sb_t *b) {
     pstate_t sub, *saved = P;
     node_t *n;
-    if (g_ncap >= CAP_MAX) syntax_error("command substitution nested too deeply", 0);
+    if (g_ncap >= CAP_MAX) { syntax_error("command substitution nested too deeply", 0); return; }
     mm_fill(&sub, (long)sizeof sub, 0, (long)sizeof sub);
     sub.depth = saved ? saved->depth + 1 : 1;
-    if (sub.depth > PARSE_DEPTH_MAX) syntax_error("nesting too deep", 0);
+    if (sub.depth > PARSE_DEPTH_MAX) { syntax_error("nesting too deep", 0); return; }
     sub.cmdpos = 1;
     g_cap[g_ncap++] = b;
     P = &sub;
@@ -606,12 +633,12 @@ static int scan_dollar(sb_t *b, int in_dq) {
             sb_addc(b, lx_get());
             for (;;) {
                 c = lx_peek();
-                if (c < 0) syntax_error("unterminated arithmetic expansion", "$((");
+                if (c < 0) { syntax_error("unterminated arithmetic expansion", "$(("); return 0; }
                 if (c == '(') { depth++; sb_addc(b, lx_get()); continue; }
                 if (c == ')') {
                     if (depth == 0) {
                         sb_addc(b, lx_get());
-                        if (lx_peek() != ')') syntax_error("unterminated arithmetic expansion", "$((");
+                        if (lx_peek() != ')') { syntax_error("unterminated arithmetic expansion", "$(("); return 0; }
                         sb_addc(b, lx_get());
                         return 0;
                     }
@@ -635,12 +662,12 @@ static int scan_dollar(sb_t *b, int in_dq) {
         sb_addc(b, lx_get());
         for (;;) {
             c = lx_peek();
-            if (c < 0) syntax_error("unterminated parameter expansion", "${");
+            if (c < 0) { syntax_error("unterminated parameter expansion", "${"); return 0; }
             if (c == '}') { sb_addc(b, lx_get()); return 0; }
             if (c == '\\') {
                 lx_get();
                 c = lx_get();
-                if (c < 0) syntax_error("unterminated parameter expansion", "${");
+                if (c < 0) { syntax_error("unterminated parameter expansion", "${"); return 0; }
                 if (c == '\n') continue;
                 sb_addc(b, '\\');
                 sb_addc(b, c);
@@ -937,11 +964,11 @@ static redir_t *p_redirect(void) {
     default: syntax_error("redirection expected", tok_text(t.t));
     }
     P->cmdpos = 0;
-    if (tk_type() != T_WORD) unexpected();
+    if (tk_type() != T_WORD) { unexpected(); r->word = xstrdup(""); return r; }
     tk_take(&t);
     r->word = t.w;
     if (r->op == R_HERE || r->op == R_HERED) {
-        if (P->nhd >= HD_MAX) syntax_error("too many here-documents", 0);
+        if (P->nhd >= HD_MAX) { syntax_error("too many here-documents", 0); return r; }
         P->hd[P->nhd++] = r;
     }
     return r;
@@ -1157,6 +1184,7 @@ static node_t *p_case(void) {
     expect_word("in");
     for (;;) {
         citem_t *ci;
+        if (g_abort) break;
         P->cmdpos = 1;
         skip_newlines();
         if (tk_is("esac")) { tk_drop(); break; }
@@ -1271,20 +1299,43 @@ static node_t *p_command(void) {
     return n;
 }
 
+/* Text captured while parsing an AND-OR list: the token after it (and blanks, ';', '&',
+ * newline) trimmed. */
+static char *cap_text(sb_t *b) {
+    long n = b->n;
+    while (n > 0 && (is_blank((unsigned char)b->p[n - 1]) || b->p[n - 1] == '\n' || b->p[n - 1] == ';' || b->p[n - 1] == '&')) n--;
+    {
+        long s = 0;
+        while (s < n && (is_blank((unsigned char)b->p[s]) || b->p[s] == '\n')) s++;
+        return xstrndup(b->p ? b->p + s : "", n - s);
+    }
+}
+
 /* One complete_command: 1 with *OUT set, 0 at end of input. */
 static int parse_complete(node_t **out) {
     node_t *list = 0;
+    sb_t whole = {0, 0, 0};
+    long start = 0;
     *out = 0;
     P->cmdpos = 1;
+    if (g_ncap >= CAP_MAX) syntax_error("command substitution nested too deeply", 0);
+    g_cap[g_ncap++] = &whole;
     for (;;) {
         int t = tk_type();
-        if (t == T_NL) { tk_drop(); P->cmdpos = 1; continue; }
-        if (t == T_EOF) return 0;
+        if (t == T_NL) { tk_drop(); P->cmdpos = 1; g_ps1_next = 1; whole.n = 0; continue; }
+        if (t == T_EOF) { g_ncap--; sb_free(&whole); return 0; }
         break;
     }
     for (;;) {
         node_t *n = p_and_or();
         int t = tk_type();
+        if (n) {
+            /* the AND-OR list's own text names its job (jobs, fg, bg, stop notices) */
+            sb_t part = {0, 0, 0};
+            sb_add(&part, whole.p + start, whole.n - start);
+            n->jtext = cap_text(&part);
+            sb_free(&part);
+        }
         if (t == T_AMP || t == T_SEMI) {
             if (t == T_AMP) {
                 node_t *bg = node_new(N_BG);
@@ -1294,6 +1345,7 @@ static int parse_complete(node_t **out) {
             tk_drop();
             list = seq(list, n);
             P->cmdpos = 1;
+            start = whole.n;
             t = tk_type();
             if (t == T_NL || t == T_EOF) break;
             continue;
@@ -1302,6 +1354,8 @@ static int parse_complete(node_t **out) {
         if (t == T_NL || t == T_EOF) break;
         unexpected();
     }
+    g_ncap--;
+    sb_free(&whole);
     if (tk_type() == T_NL) tk_drop();
     if (P->nhd) read_heredocs();
     *out = list;
@@ -1335,10 +1389,11 @@ static void xb_free(xb_t *x) { sb_free(&x->b); sb_free(&x->m); }
 
 enum { X_DQ = 1, X_ASSIGN = 2, X_HEREDOC = 4, X_NOSPLIT = 8 };
 
-static void expansion_error(const char *fmt, const char *a) __attribute__((noreturn));
+static void expansion_error(const char *fmt, const char *a);
 static void expansion_error(const char *fmt, const char *a) {
+    if (g_abort) return;   /* the command is already abandoned: one diagnostic */
     sh_error(fmt, a, 0);
-    sh_exit(2);
+    sh_fatal(2);
 }
 
 static void expand_part(const char *w, long *ip, long n, int ctx, int term, xb_t *o);
@@ -1353,6 +1408,7 @@ static void opt_flags(sb_t *b) {
     int i;
     for (i = 0; i < O_COUNT; i++) if (g_opt[i] && g_optletter[i]) sb_addc(b, g_optletter[i]);
     if (g_is_c) sb_addc(b, 'c');
+    if (g_interactive) sb_addc(b, 'i');
 }
 
 /* Value of parameter NAME[0..N) other than @ and *; *SET says whether it is set.
@@ -1746,7 +1802,7 @@ static void param_expand(const char *w, long *ip, long n, int ctx, xb_t *o) {
     long bn = end - (i + 1), k = 0, nm;
     int len_op = 0, colon = 0, op = 0, set;
     char *val;
-    if (end >= n) expansion_error("bad substitution", 0);
+    if (end >= n) { expansion_error("bad substitution", 0); *ip = n; return; }
     *ip = end + 1;
     if (bn > 1 && b[0] == '#') { len_op = 1; k = 1; }
     nm = k;
@@ -1758,13 +1814,13 @@ static void param_expand(const char *w, long *ip, long n, int ctx, xb_t *o) {
         long tn = bn < 255 ? bn : 255;
         mm_copy(t, sizeof t, b, tn);
         t[tn] = 0;
-        expansion_error("${%s}: bad substitution", t);
+        { expansion_error("${%s}: bad substitution", t); *ip = n; return; }
     }
     if (len_op && k == 1 && bn == 1) { len_op = 0; k = 1; }    /* ${#} */
     if (len_op && k != bn) {
         /* "${#-}" etc. are not length operations when an operator follows */
         if (nm == 1 && b[1] == '-' ) { len_op = 0; k = 1; nm = 0; }
-        else expansion_error("bad substitution", 0);
+        else { expansion_error("bad substitution", 0); *ip = n; return; }
     }
     {
         const char *name = b + nm;
@@ -1772,12 +1828,12 @@ static void param_expand(const char *w, long *ip, long n, int ctx, xb_t *o) {
         int all = namen == 1 && (name[0] == '@' || name[0] == '*');
         if (k < bn) {
             if (b[k] == ':') { colon = 1; k++; }
-            if (k >= bn) expansion_error("bad substitution", 0);
+            if (k >= bn) { expansion_error("bad substitution", 0); *ip = n; return; }
             op = b[k++];
             if (!colon && (op == '#' || op == '%') && k < bn && b[k] == op) { op = op == '#' ? 'H' : 'P'; k++; }
-            if (colon && !(op == '-' || op == '=' || op == '?' || op == '+')) expansion_error("bad substitution", 0);
+            if (colon && !(op == '-' || op == '=' || op == '?' || op == '+')) { expansion_error("bad substitution", 0); *ip = n; return; }
             if (!(op == '-' || op == '=' || op == '?' || op == '+' || op == '#' || op == '%' || op == 'H' || op == 'P'))
-                expansion_error("bad substitution", 0);
+                { expansion_error("bad substitution", 0); *ip = n; return; }
         }
         if (all) {
             set = g_pos.n > 0;
@@ -1789,7 +1845,7 @@ static void param_expand(const char *w, long *ip, long n, int ctx, xb_t *o) {
             char t[32];
             if (all) tx_fmt(t, sizeof t, "%ld", g_pos.n);
             else {
-                if (!set && g_opt[O_NOUNSET]) { char nmz[256]; long q = namen < 255 ? namen : 255; mm_copy(nmz, sizeof nmz, name, q); nmz[q] = 0; expansion_error("%s: parameter not set", nmz); }
+                if (!set && g_opt[O_NOUNSET]) { char nmz[256]; long q = namen < 255 ? namen : 255; mm_copy(nmz, sizeof nmz, name, q); nmz[q] = 0; { expansion_error("%s: parameter not set", nmz); *ip = n; return; } }
                 tx_fmt(t, sizeof t, "%ld", zlen(val));
             }
             emit_value(o, t, ctx);
@@ -1816,7 +1872,7 @@ static void param_expand(const char *w, long *ip, long n, int ctx, xb_t *o) {
                 if (use_word) {
                     char *nv;
                     char nmz[256];
-                    if (!is_name(name, namen)) expansion_error("bad substitution: cannot assign", 0);
+                    if (!is_name(name, namen)) { expansion_error("bad substitution: cannot assign", 0); *ip = n; return; }
                     nv = expand_nosplit(b + k, bn - k, X_ASSIGN);
                     mm_copy(nmz, sizeof nmz, name, namen);
                     nmz[namen] = 0;
@@ -1834,9 +1890,12 @@ static void param_expand(const char *w, long *ip, long n, int ctx, xb_t *o) {
                     long q = namen < 255 ? namen : 255;
                     mm_copy(nmz, sizeof nmz, name, q);
                     nmz[q] = 0;
+                    if (g_abort) { *ip = n; return; }
                     if (msg[0]) sh_error("%s: %s", nmz, msg);
                     else sh_error("%s: parameter null or not set", nmz, 0);
-                    sh_exit(2);
+                    sh_fatal(2);
+                    *ip = n;
+                    return;
                 }
                 if (all) emit_all(o, name[0] == '*', ctx);
                 else emit_value(o, val, ctx);
@@ -1848,7 +1907,7 @@ static void param_expand(const char *w, long *ip, long n, int ctx, xb_t *o) {
                 long q = namen < 255 ? namen : 255;
                 mm_copy(nmz, sizeof nmz, name, q);
                 nmz[q] = 0;
-                expansion_error("%s: parameter not set", nmz);
+                { expansion_error("%s: parameter not set", nmz); *ip = n; return; }
             }
             if (op == 0) {
                 if (all) emit_all(o, name[0] == '*', ctx);
@@ -2104,7 +2163,7 @@ static void expand_part(const char *w, long *ip, long n, int ctx, int term, xb_t
                     long q = e - i - 1 < 255 ? e - i - 1 : 255;
                     mm_copy(nm, sizeof nm, w + i + 1, q);
                     nm[q] = 0;
-                    expansion_error("%s: parameter not set", nm);
+                    { expansion_error("%s: parameter not set", nm); *ip = n; return; }
                 }
                 emit_value(o, v, ctx);
                 mm_free(v);
@@ -2119,7 +2178,7 @@ static void expand_part(const char *w, long *ip, long n, int ctx, int term, xb_t
                     char nm[2];
                     nm[0] = (char)d;
                     nm[1] = 0;
-                    expansion_error("%s: parameter not set", nm);
+                    { expansion_error("%s: parameter not set", nm); *ip = n; return; }
                 }
                 emit_value(o, v, ctx);
                 mm_free(v);
@@ -2218,18 +2277,18 @@ static long ar_primary(ar_t *a) {
         int ok;
         char t[80];
         while (is_alnum((unsigned char)a->s[a->i])) a->i++;
-        if (a->i - st >= 79) ar_fail("number too long");
+        if (a->i - st >= 79) { ar_fail("number too long"); return 0; }
         mm_copy(t, sizeof t, a->s + st, a->i - st);
         t[a->i - st] = 0;
         v = str_to_long(t, &ok);
-        if (!ok) ar_fail("bad number");
+        if (!ok) { ar_fail("bad number"); return 0; }
         return v;
     }
     if (is_alpha(c)) {
         long st = a->i;
         char name[256];
         while (is_alnum((unsigned char)a->s[a->i])) a->i++;
-        if (a->i - st >= 255) ar_fail("name too long");
+        if (a->i - st >= 255) { ar_fail("name too long"); return 0; }
         mm_copy(name, sizeof name, a->s + st, a->i - st);
         name[a->i - st] = 0;
         return a->noeval ? 0 : ar_var(name);
@@ -2281,7 +2340,7 @@ static long ar_apply(ar_t *a, int op, long x, long y) {
     case '*': return (long)(ux * uy);
     case '/': case '%':
         if (a->noeval) return 0;
-        if (y == 0) ar_fail("division by zero");
+        if (y == 0) { ar_fail("division by zero"); return 0; }
         if (y == -1) return op == '/' ? (long)(0UL - ux) : 0;
         return op == '/' ? x / y : x % y;
     case '+': return (long)(ux + uy);
@@ -2362,11 +2421,11 @@ static long ar_assign(ar_t *a) {
         if (op) {
             a->i += oplen;
             v = ar_assign(a);
-            if (!a->noeval) {
+            if (!a->noeval && !g_abort) {
                 char t[32];
                 if (op != '=') v = ar_apply(a, op, ar_var(name), v);
                 tx_fmt(t, sizeof t, "%ld", v);
-                if (var_set(name, t, 0)) sh_exit(1);
+                if (var_set(name, t, 0)) { sh_fatal(1); return 0; }
             }
             return v;
         }
@@ -2391,26 +2450,14 @@ static long arith_eval(const char *s) {
 
 /* ---------------------------------------------------------------- signals and traps (XCU 2.11, trap) */
 
-/* Signal numbers come from std's generated sys.signalnums table; the running OS picks the column. */
-typedef struct { const char *name; int lnx, osx; } sigdef_t;
-static const sigdef_t g_sigs[] = {
-    { "HUP", sn_lnx_SIGHUP, sn_osx_SIGHUP }, { "INT", sn_lnx_SIGINT, sn_osx_SIGINT },
-    { "QUIT", sn_lnx_SIGQUIT, sn_osx_SIGQUIT }, { "ILL", sn_lnx_SIGILL, sn_osx_SIGILL },
-    { "ABRT", sn_lnx_SIGABRT, sn_osx_SIGABRT }, { "FPE", sn_lnx_SIGFPE, sn_osx_SIGFPE },
-    { "KILL", sn_lnx_SIGKILL, sn_osx_SIGKILL }, { "USR1", sn_lnx_SIGUSR1, sn_osx_SIGUSR1 },
-    { "SEGV", sn_lnx_SIGSEGV, sn_osx_SIGSEGV }, { "USR2", sn_lnx_SIGUSR2, sn_osx_SIGUSR2 },
-    { "PIPE", sn_lnx_SIGPIPE, sn_osx_SIGPIPE }, { "ALRM", 14, 14 },
-    { "TERM", sn_lnx_SIGTERM, sn_osx_SIGTERM }, { "CHLD", sn_lnx_SIGCHLD, sn_osx_SIGCHLD },
-    { "CONT", sn_lnx_SIGCONT, sn_osx_SIGCONT }, { "STOP", sn_lnx_SIGSTOP, sn_osx_SIGSTOP },
-    { "WINCH", sn_lnx_SIGWINCH, sn_osx_SIGWINCH }, { 0, 0, 0 }
-};
+/* Signal names and numbers come from std sys.sysinfo (generated per-OS table of the POSIX
+   signals). */
 static int g_osx;
-
-static int sig_num(const sigdef_t *d) { return g_osx ? d->osx : d->lnx; }
 
 /* Signal number for NAME ("INT", "SIGINT", "2", "EXIT" -> 0); -1 when unknown. */
 static int sig_parse(const char *s) {
-    int i;
+    int i, n;
+    char full[32];
     if (is_digit((unsigned char)s[0])) {
         long v = 0;
         for (i = 0; s[i]; i++) { if (!is_digit((unsigned char)s[i])) return -1; v = v * 10 + s[i] - '0'; if (v >= NSIG_MAX) return -1; }
@@ -2418,22 +2465,28 @@ static int sig_parse(const char *s) {
     }
     if (s[0] == 'S' && s[1] == 'I' && s[2] == 'G') s += 3;
     if (eq(s, "EXIT")) return 0;
-    for (i = 0; g_sigs[i].name; i++) if (eq(s, g_sigs[i].name)) return sig_num(&g_sigs[i]);
-    return -1;
+    if (zlen(s) + 4 > (long)sizeof full) return -1;
+    tx_fmt(full, sizeof full, "SIG%s", s);
+    n = sy_sig_number(full);
+    return n > 0 ? n : -1;
 }
 
+/* Name of signal N without "SIG" ("INT"), "EXIT" for 0, 0 when unknown. */
 static const char *sig_label(int n) {
-    int i;
+    const char *s;
     if (n == 0) return "EXIT";
-    for (i = 0; g_sigs[i].name; i++) if (sig_num(&g_sigs[i]) == n) return g_sigs[i].name;
-    return 0;
+    s = sy_sig_name(n);
+    return s ? s + 3 : 0;
 }
+
+static int sig_of(const char *name) { return sig_parse(name); }
 
 static char *g_trap[NSIG_MAX];          /* 0: default; "": ignore; else the action */
 static int g_trap_ignored_at_entry[NSIG_MAX];
 static volatile int g_pending[NSIG_MAX];
 static volatile int g_any_pending;
 static int g_in_trap;
+static int g_trap_interrupted;   /* a trapped signal arrived (wait returns > 128) */
 
 static void on_signal(int sig) {
     if (sig > 0 && sig < NSIG_MAX) { g_pending[sig] = 1; g_any_pending = 1; }
@@ -2449,6 +2502,7 @@ static void run_traps(void) {
         if (!g_pending[s]) continue;
         g_pending[s] = 0;
         if (g_trap[s] && g_trap[s][0]) {
+            g_trap_interrupted = s;
             saved = g_status;
             g_in_trap = 1;
             run_string(g_trap[s], zlen(g_trap[s]), "trap");
@@ -2474,11 +2528,28 @@ static void sh_exit(int code) {
     sy_exit(code & 255);
 }
 
+/* A shell error of XCU 2.8.1 that makes a non-interactive shell exit.  An interactive shell
+ * abandons the command and reads the next one, unless -e is on: the set -e text ("when any
+ * command fails (for any of the reasons listed in 2.8.1 ...) the shell immediately shall
+ * exit") is taken over 2.8.1's "shall not exit" for interactive shells.
+ * Abandoning returns with g_abort set: callers return at once, the lexer reads end of input,
+ * flow_pending() stops every list and loop, and the read loop (run_interactive) recovers. */
+static void sh_fatal(int code) {
+    if (g_abort) return;
+    if (g_interactive && (!g_opt[O_ERREXIT] || g_errexit_off)) {
+        g_status = code;
+        g_abort = 1;
+        return;
+    }
+    sh_exit(code);
+}
+
 /* A forked subshell: traps with actions go back to default (ignored ones stay ignored). */
 static void subshell_traps(void) {
     int s;
     for (s = 0; s < NSIG_MAX; s++) {
         if (g_trap[s] && g_trap[s][0]) {
+            g_trap_interrupted = s;
             g_trap[s] = 0;
             if (s > 0) sy_sig_default(s);
         }
@@ -2489,10 +2560,248 @@ static void subshell_traps(void) {
 
 /* ---------------------------------------------------------------- processes */
 
-typedef struct job { struct job *next; int pid; int done; int status; } job_t;
+/* Background jobs (XCU 2.9.3.1, 2.11).  Every asynchronous list is a job; with job control
+ * (g_jc) each job is its own process group, and a stopped foreground pipeline becomes a
+ * suspended job.  Process states: 'r' running, 'z' stopped (val = signal), 'e' exited (val =
+ * code), 's' killed (val = signal). */
+enum { JOB_PIDS_MAX = 512 };
+typedef struct job {
+    struct job *next;
+    int id;              /* job number */
+    int pgid;            /* process group (job control), else 0 */
+    int n;
+    int pids[JOB_PIDS_MAX];
+    char st[JOB_PIDS_MAX];
+    int val[JOB_PIDS_MAX];
+    char *cmd;
+    long seq;            /* last time it was created, stopped or resumed: current/previous */
+    int changed;         /* state changed and not yet reported */
+    int has_modes;
+    int foreign;         /* inherited by a subshell: listed, not a child of this process */
+    sy_tty_t modes;      /* terminal modes saved when it was suspended */
+} job_t;
 static job_t *g_jobs;
+static long g_jobseq;
+static sy_tty_t g_shmodes;
+static int g_have_shmodes;
 
 static int status_of(int exited, int code, int sig) { return exited ? code : 128 + sig; }
+
+static job_t *job_new(const char *cmd) {
+    job_t *j = (job_t *)xzalloc((long)sizeof(job_t)), **pp;
+    int id = 1;
+    job_t *k;
+    for (k = g_jobs; k; k = k->next) if (k->id >= id) id = k->id + 1;
+    j->id = id;
+    j->cmd = xstrdup(cmd ? cmd : "");
+    j->seq = ++g_jobseq;
+    for (pp = &g_jobs; *pp; pp = &(*pp)->next) {}
+    *pp = j;
+    return j;
+}
+
+static void job_free(job_t *j) {
+    job_t **pp;
+    for (pp = &g_jobs; *pp; pp = &(*pp)->next) if (*pp == j) { *pp = j->next; break; }
+    mm_free(j->cmd);
+    mm_free(j);
+}
+
+static void job_add_pid(job_t *j, int pid) {
+    if (j->n >= JOB_PIDS_MAX) return;
+    j->pids[j->n] = pid;
+    j->st[j->n] = 'r';
+    j->val[j->n] = 0;
+    j->n++;
+}
+
+/* 'z' if any process is stopped, 'r' if any runs, else the last process's 'e' or 's'. */
+static int job_state(const job_t *j) {
+    int k, run = 0;
+    for (k = 0; k < j->n; k++) { if (j->st[k] == 'z') return 'z'; if (j->st[k] == 'r') run = 1; }
+    if (run) return 'r';
+    return j->n ? j->st[j->n - 1] : 'e';
+}
+
+/* The job's status as $? would show it: exit code, or 128 + the signal that killed or stopped
+ * the last process (a stopped job: the stopping signal of a stopped process). */
+static int job_status(const job_t *j) {
+    int k;
+    if (job_state(j) == 'z') for (k = 0; k < j->n; k++) if (j->st[k] == 'z') return 128 + j->val[k];
+    if (!j->n) return 0;
+    return j->st[j->n - 1] == 'e' ? j->val[j->n - 1] : 128 + j->val[j->n - 1];
+}
+
+static job_t *job_of_pid(int pid, int *idx) {
+    job_t *j;
+    int k;
+    for (j = g_jobs; j; j = j->next) for (k = 0; k < j->n; k++) if (j->pids[k] == pid) { if (idx) *idx = k; return j; }
+    return 0;
+}
+
+/* Record a state change from sy_wait_job. */
+static void job_note(int pid, int s, int v) {
+    int k;
+    job_t *j = job_of_pid(pid, &k);
+    if (!j) return;
+    if (j->st[k] == s && j->val[k] == v) return;
+    j->st[k] = (char)(s == 'c' ? 'r' : s);
+    j->val[k] = v;
+    j->changed = 1;
+    if (s == 'z') j->seq = ++g_jobseq;
+}
+
+/* Collect state changes of every job's processes without blocking. */
+static void jobs_poll(void) {
+    job_t *j;
+    int k;
+    for (j = g_jobs; j; j = j->next) if (!j->foreign)
+        for (k = 0; k < j->n; k++) {
+            int s = 0, v = 0;
+            if (j->st[k] != 'r' && j->st[k] != 'z') continue;
+            for (;;) {
+                int r = sy_wait_job(j->pids[k], 1, &s, &v);
+                if (r == -EINTR) continue;
+                if (r == j->pids[k]) job_note(r, s, v);
+                else if (r == -ECHILD) { j->st[k] = 'e'; j->val[k] = 127; j->changed = 1; }
+                break;
+            }
+        }
+}
+
+/* Current ('+') and previous ('-') jobs: the most recent suspended jobs first, then the most
+ * recent others (jobs utility, STDOUT). */
+static void job_marks(job_t **cur, job_t **prev) {
+    job_t *j, *c = 0, *p = 0;
+    int pass;
+    for (pass = 0; pass < 2; pass++) {
+        for (;;) {
+            job_t *best = 0;
+            for (j = g_jobs; j; j = j->next) {
+                if (j == c || j == p) continue;
+                if ((job_state(j) == 'z') != (pass == 0)) continue;
+                if (!best || j->seq > best->seq) best = j;
+            }
+            if (!best) break;
+            if (!c) c = best; else if (!p) p = best; else break;
+            if (c && p) break;
+        }
+    }
+    *cur = c;
+    *prev = p;
+}
+
+/* The <state> field of the jobs utility. */
+static void job_state_text(const job_t *j, sb_t *b) {
+    int s = job_state(j), k;
+    if (s == 'r') { sb_adds(b, "Running"); return; }
+    if (s == 'z') {
+        int sig = 0;
+        for (k = 0; k < j->n; k++) if (j->st[k] == 'z') { sig = j->val[k]; break; }
+        sb_adds(b, "Stopped (SIG");
+        sb_adds(b, sig_label(sig) ? sig_label(sig) : "?");
+        sb_addc(b, ')');
+        return;
+    }
+    if (s == 'e') {
+        int code = j->val[j->n - 1];
+        char t[32];
+        if (code == 0) { sb_adds(b, "Done"); return; }
+        tx_fmt(t, sizeof t, "Done(%d)", code);
+        sb_adds(b, t);
+        return;
+    }
+    sb_adds(b, "Killed (SIG");
+    sb_adds(b, sig_label(j->val[j->n - 1]) ? sig_label(j->val[j->n - 1]) : "?");
+    sb_addc(b, ')');
+}
+
+/* One jobs line, "[%d] %c %s %s\n" (with -l the process group or pid before the state). */
+static void job_line(const job_t *j, int longfmt, int fd) {
+    job_t *c, *p;
+    sb_t b = {0, 0, 0};
+    char t[64];
+    job_marks(&c, &p);
+    tx_fmt(t, sizeof t, "[%d] %c ", j->id, j == c ? '+' : j == p ? '-' : ' ');
+    sb_adds(&b, t);
+    if (longfmt) { tx_fmt(t, sizeof t, "%d ", j->pgid ? j->pgid : (j->n ? j->pids[j->n - 1] : 0)); sb_adds(&b, t); }
+    job_state_text(j, &b);
+    sb_addc(&b, ' ');
+    sb_adds(&b, j->cmd);
+    sb_addc(&b, '\n');
+    put_fd(fd, b.p, b.n);
+    sb_free(&b);
+}
+
+/* Before a prompt (XCU 2.11): report jobs that finished or stopped since the last report;
+ * finished ones leave the list. */
+static void jobs_notify(void) {
+    job_t *j, *nx;
+    jobs_poll();
+    for (j = g_jobs; j; j = nx) {
+        nx = j->next;
+        if (!j->changed) continue;
+        j->changed = 0;
+        if (job_state(j) == 'r') continue;
+        job_line(j, 0, 2);
+        if (job_state(j) != 'z') job_free(j);
+    }
+}
+
+/* Job control setup in a forked child: its process group, the terminal for a foreground job,
+ * and the default dispositions of the job-control signals the interactive shell ignores. */
+static void child_jc(int pgid, int fg) {
+    int me = sy_pid();
+    sy_setpgid(0, pgid ? pgid : me);
+    if (fg) sy_tcsetpgrp(g_ttyfd, pgid ? pgid : me);
+}
+
+static void child_signals(void) {
+    static const char *const names[] = { "INT", "QUIT", "TERM", "TSTP", "TTIN", "TTOU", 0 };
+    int k;
+    for (k = 0; names[k]; k++) {
+        int s = sig_of(names[k]);
+        if (s > 0 && !g_trap_ignored_at_entry[s] && !(g_trap[s] && !g_trap[s][0])) sy_sig_default(s);
+    }
+}
+
+static int g_defer_child_signals;   /* fork_job: the group and terminal come first */
+
+static int fork_child(void) {
+    int pid = sy_fork();
+    if (pid < 0) { sh_error("fork: %s", sy_strerror(-pid), 0); return -1; }
+    if (pid == 0) {
+        g_subshell++;
+        if (g_interactive && !g_defer_child_signals) child_signals();
+        g_interactive = 0;
+        g_jc = 0;
+        subshell_traps();
+        { job_t *j; for (j = g_jobs; j; j = j->next) j->foreign = 1; }   /* jobs in a subshell report the parent's jobs */
+    }
+    return pid;
+}
+
+/* Fork a process of a job.  With job control: the first process (*PGID 0) leads a new group,
+ * later ones join it; FG gives the group the terminal. */
+static int fork_job(int *pgid, int fg) {
+    int jc = g_jc, inter = g_interactive, pid;
+    /* the child takes the terminal while SIGTTOU is still ignored, then gets the defaults */
+    g_defer_child_signals = jc;
+    pid = fork_child();
+    g_defer_child_signals = 0;
+    if (pid == 0) {
+        if (jc) {
+            child_jc(*pgid, fg);
+            if (inter) child_signals();
+        }
+        return 0;
+    }
+    if (pid > 0 && jc) {
+        if (!*pgid) *pgid = pid;
+        sy_setpgid(pid, *pgid);
+    }
+    return pid;
+}
 
 /* Wait for PID; its status (128+n for a signal). */
 static int wait_pid(int pid) {
@@ -2505,15 +2814,75 @@ static int wait_pid(int pid) {
     }
 }
 
-static int fork_child(void) {
-    int pid = sy_fork();
-    if (pid < 0) { sh_error("fork: %s", sy_strerror(-pid), 0); return -1; }
-    if (pid == 0) {
-        g_subshell++;
-        subshell_traps();
-        { job_t *j = g_jobs; g_jobs = 0; while (j) { job_t *nx = j->next; mm_free(j); j = nx; } }
+/* Take the terminal back after a foreground job (XCU 2.11).  A job that completed leaves its
+ * terminal modes (stty); a suspended one keeps its own, restored by fg, and the shell's are
+ * put back. */
+static void tty_take_back(job_t *suspended) {
+    if (!g_jc) return;
+    sy_tcsetpgrp(g_ttyfd, g_shpgid);
+    if (suspended) {
+        if (sy_tty_get(g_ttyfd, &suspended->modes) == 0) suspended->has_modes = 1;
+        if (g_have_shmodes) sy_tty_set(g_ttyfd, &g_shmodes, 0);
+    } else g_have_shmodes = sy_tty_get(g_ttyfd, &g_shmodes) == 0;
+}
+
+/* Wait for the N processes of a foreground pipeline (process group PGID with job control).
+ * A stop turns them into a suspended job (reported on standard error) and makes the rest of
+ * the current command be dropped.  Returns the status of the last process. */
+static int g_fg_fail;   /* status of the last failing process of the last wait_fg (pipefail) */
+static const char *g_jobtext;   /* text of the AND-OR list being run (a suspended job's name) */
+
+static int wait_fg(const int *pids, int n, int pgid, job_t *resumed) {
+    int k, stopped = 0, st = 0;
+    int sts[JOB_PIDS_MAX];
+    char state[JOB_PIDS_MAX];
+    int vals[JOB_PIDS_MAX];
+    if (n > JOB_PIDS_MAX) n = JOB_PIDS_MAX;
+    if (!g_jc && !resumed) {
+        for (k = 0; k < n; k++) st = pids[k] > 0 ? wait_pid(pids[k]) : 127;
+        return st;
     }
-    return pid;
+    for (k = 0; k < n; k++) {
+        int s = 0, v = 0, r;
+        state[k] = 'r';
+        vals[k] = 0;
+        sts[k] = 0;
+        if (resumed && resumed->st[k] != 'r' && resumed->st[k] != 'z') { state[k] = resumed->st[k]; vals[k] = resumed->val[k]; continue; }
+        if (pids[k] <= 0) { state[k] = 'e'; vals[k] = 127; continue; }
+        for (;;) {
+            r = sy_wait_job(pids[k], 0, &s, &v);
+            if (r == -EINTR) { run_traps(); continue; }
+            if (r != pids[k]) { s = 'e'; v = 127; }
+            if (s == 'c') continue;
+            break;
+        }
+        state[k] = (char)s;
+        vals[k] = v;
+        if (s == 'z') stopped = 1;
+    }
+    g_fg_fail = 0;
+    for (k = 0; k < n; k++) { sts[k] = state[k] == 'e' ? vals[k] : 128 + vals[k]; if (sts[k]) g_fg_fail = sts[k]; }
+    st = n ? sts[n - 1] : 0;
+    if (stopped) {
+        job_t *j = resumed;
+        if (!j) {
+            j = job_new(g_jobtext);
+            j->pgid = pgid;
+            for (k = 0; k < n; k++) job_add_pid(j, pids[k]);
+        }
+        for (k = 0; k < n && k < j->n; k++) { j->st[k] = state[k]; j->val[k] = vals[k]; }
+        j->seq = ++g_jobseq;
+        j->changed = 0;
+        tty_take_back(j);
+        put_fd(2, "\n", 1);
+        job_line(j, 0, 2);
+        for (k = 0; k < n; k++) if (state[k] == 'z') { st = 128 + vals[k]; break; }
+        g_discard = 1;
+        return st;
+    }
+    tty_take_back(0);
+    if (resumed) job_free(resumed);
+    return st;
 }
 
 /* ---------------------------------------------------------------- redirections (XCU 2.7) */
@@ -2541,17 +2910,25 @@ static int dup_high(int fd) {
     return d;
 }
 
+/* Open save scopes, innermost last: an interactive shell abandoning a command after an
+ * error (XCU 2.8.1) restores them all. */
+enum { SAVE_SCOPES_MAX = 4096 };
+static fdsaves_t *g_scopes[SAVE_SCOPES_MAX];
+static int g_nscopes;
+
 static void save_fd(fdsaves_t *sv, int fd) {
     int k;
     if (!sv) return;
     for (k = 0; k < sv->n; k++) if (sv->v[k].fd == fd) return;
     if (sv->n >= 64) return;
+    if (sv->n == 0 && g_nscopes < SAVE_SCOPES_MAX) g_scopes[g_nscopes++] = sv;
     sv->v[sv->n].fd = fd;
     sv->v[sv->n].saved = fd_is_open(fd) ? dup_high(fd) : -1;
     sv->n++;
 }
 
 static void restore_fds(fdsaves_t *sv) {
+    if (sv->n > 0 && g_nscopes > 0 && g_scopes[g_nscopes - 1] == sv) g_nscopes--;
     while (sv->n > 0) {
         fdsave_t *f = &sv->v[--sv->n];
         if (f->saved >= 0) { sy_dup2(f->saved, f->fd); sy_close(f->saved); }
@@ -2618,11 +2995,13 @@ static int apply_redirs(redir_t *r, fdsaves_t *sv) {
         if (fd < 0) fd = (r->op == R_IN || r->op == R_DUPIN || r->op == R_RW || r->op == R_HERE || r->op == R_HERED) ? 0 : 1;
         if (r->op == R_HERE || r->op == R_HERED) {
             char *text = expand_heredoc(r);
+            if (g_abort) { mm_free(text); return 1; }
             nfd = heredoc_fd(text);
             mm_free(text);
             if (nfd < 0) { sh_error("cannot create here-document", 0, 0); return 1; }
         } else {
             target = expand_nosplit(r->word, zlen(r->word), 0);
+            if (g_abort) { mm_free(target); return 1; }
             if (r->op == R_DUPIN || r->op == R_DUPOUT) {
                 if (eq(target, "-")) {
                     save_fd(sv, fd);
@@ -2703,7 +3082,7 @@ static const builtin_t *builtin_find(const char *name);
 
 static int exec_node(node_t *n);
 
-static int flow_pending(void) { return g_breaks || g_conts || g_returning || g_exiting; }
+static int flow_pending(void) { return g_breaks || g_conts || g_returning || g_exiting || g_discard || g_abort; }
 
 static void check_errexit(int st) {
     if (st != 0 && g_opt[O_ERREXIT] && !g_errexit_off && !g_in_trap) sh_exit(st);
@@ -2785,6 +3164,7 @@ static int do_assign(const char *raw, int extra, tmpvars_t *tmp) {
     mm_copy(name, sizeof name, raw, k);
     name[k] = 0;
     val = expand_nosplit(raw + k + 1, zlen(raw + k + 1), X_ASSIGN);
+    if (g_abort) { mm_free(val); return 1; }
     if (g_opt[O_XTRACE]) {
         sb_t b = {0, 0, 0};
         const char *ps4 = var_get("PS4");
@@ -2870,13 +3250,14 @@ static int exec_simple(node_t *n) {
     g_lineno = n->line;
     g_cmdsub_status = -1;
     expand_fields(n->words.v, n->words.n, &args);
+    if (g_abort) { sv_free(&args, 1); return g_status; }
     if (args.n == 0) {
         /* no command name: assignments affect the shell; redirections in a saved scope */
         fdsaves_t sv;
         int bad = 0;
         sv.n = 0;
         for (i = 0; i < n->assigns.n && !bad; i++) bad = do_assign(n->assigns.v[i], 0, 0);
-        if (bad) { sv_free(&args, 1); if (!g_subshell || 1) sh_exit(1); }
+        if (bad) { sv_free(&args, 1); sh_fatal(1); return 1; }
         st = g_cmdsub_status >= 0 ? g_cmdsub_status : 0;
         if (apply_redirs(n->rd, &sv)) st = 1;
         restore_fds(&sv);
@@ -2894,10 +3275,11 @@ static int exec_simple(node_t *n) {
         if (bi && bi->special) {
             fdsaves_t sv;
             sv.n = 0;
-            for (i = 0; i < n->assigns.n; i++) if (do_assign(n->assigns.v[i], 0, 0)) sh_exit(1);
+            for (i = 0; i < n->assigns.n; i++) if (do_assign(n->assigns.v[i], 0, 0)) { sv_free(&args, 1); sh_fatal(1); return 1; }
+            if (g_abort) { sv_free(&args, 1); return g_status; }
             if (g_opt[O_XTRACE]) xtrace_cmd(argv);
             /* "exec" without a command: its redirections stay in effect */
-            if (apply_redirs(n->rd, argc == 1 && eq(argv[0], "exec") ? 0 : &sv)) { restore_fds(&sv); sh_exit(1); }
+            if (apply_redirs(n->rd, argc == 1 && eq(argv[0], "exec") ? 0 : &sv)) { restore_fds(&sv); sv_free(&args, 1); sh_fatal(1); return 1; }
             st = bi_call(bi, argc, argv);
             restore_fds(&sv);
             sv_free(&args, 1);
@@ -2908,7 +3290,7 @@ static int exec_simple(node_t *n) {
             tmpvars_t tmp = {0, 0};
             fdsaves_t sv;
             sv.n = 0;
-            for (i = 0; i < n->assigns.n; i++) if (do_assign(n->assigns.v[i], V_EXPORT, &tmp)) { restore_tmp(&tmp); sv_free(&args, 1); sh_exit(1); }
+            for (i = 0; i < n->assigns.n; i++) if (do_assign(n->assigns.v[i], V_EXPORT, &tmp)) { restore_tmp(&tmp); sv_free(&args, 1); sh_fatal(1); return 1; }
             if (g_opt[O_XTRACE]) xtrace_cmd(argv);
             if (apply_redirs(n->rd, &sv)) { restore_fds(&sv); restore_tmp(&tmp); sv_free(&args, 1); return 1; }
             st = f ? call_function(f, argc, argv) : bi_call(bi, argc, argv);
@@ -2925,14 +3307,17 @@ static int exec_simple(node_t *n) {
                 }
                 xtrace_cmd(argv);
             }
-            pid = fork_child();
-            if (pid < 0) { sv_free(&args, 1); return 2; }
-            if (pid == 0) {
-                for (i = 0; i < n->assigns.n; i++) if (do_assign(n->assigns.v[i], V_EXPORT, 0)) sy_exit(1);
-                if (apply_redirs(n->rd, 0)) sy_exit(1);
-                exec_external(argv);
+            {
+                int pg = 0;
+                pid = fork_job(&pg, 1);
+                if (pid < 0) { sv_free(&args, 1); return 2; }
+                if (pid == 0) {
+                    for (i = 0; i < n->assigns.n; i++) if (do_assign(n->assigns.v[i], V_EXPORT, 0)) sy_exit(1);
+                    if (apply_redirs(n->rd, 0)) sy_exit(1);
+                    exec_external(argv);
+                }
+                st = wait_fg(&pid, 1, pg, 0);
             }
-            st = wait_pid(pid);
             sv_free(&args, 1);
             return st;
         }
@@ -3013,12 +3398,12 @@ static node_t *parse_text_all(const char *s, long n) {
 }
 
 static int exec_pipeline(node_t *n) {
-    int cnt = n->flag, k, in = -1, st = 0, fail = 0;
+    int cnt = n->flag, k, in = -1, st = 0, fail = 0, pg = 0;
     int *pids = (int *)xzalloc((long)cnt * (long)sizeof(int));
     for (k = 0; k < cnt; k++) {
         int p[2] = { -1, -1 }, pid;
         if (k + 1 < cnt && sy_pipe(p) != 0) { sh_error("pipe failed", 0, 0); break; }
-        pid = fork_child();
+        pid = fork_job(&pg, 1);
         if (pid == 0) {
             if (in >= 0) { sy_dup2(in, 0); sy_close(in); }
             if (p[1] >= 0) { sy_close(p[0]); sy_dup2(p[1], 1); sy_close(p[1]); }
@@ -3032,6 +3417,11 @@ static int exec_pipeline(node_t *n) {
         if (pid < 0) break;
     }
     if (in >= 0) sy_close(in);
+    if (g_jc) {
+        /* job control: one wait for the whole group, so a stop suspends the pipeline */
+        st = wait_fg(pids, cnt, pg, 0);
+        fail = g_fg_fail;
+    } else
     for (k = 0; k < cnt; k++) {
         if (pids[k] > 0) {
             int s = wait_pid(pids[k]);
@@ -3128,6 +3518,8 @@ static int exec_compound(node_t *n) {
 static int exec_node(node_t *n) {
     int st = 0;
     if (!n) return g_status = 0, 0;
+    if (g_abort) return g_status;
+    if (n->jtext) g_jobtext = n->jtext;
     if (g_any_pending) run_traps();
     switch (n->t) {
     case N_CMD:
@@ -3163,36 +3555,46 @@ static int exec_node(node_t *n) {
         check_errexit(st);
         break;
     case N_BG: {
-        int pid = fork_child();
+        int pg = 0, jc = g_jc, inter = g_interactive;
+        int pid = fork_job(&pg, 0);
         if (pid == 0) {
-            int z;
-            sy_sig_ignore(sig_parse("INT"));
-            z = sy_open("/dev/null", O_RDONLY, 0);
-            if (z >= 0 && z != 0) { sy_dup2(z, 0); sy_close(z); }
+            if (!jc) {
+                /* XCU 2.9.3.1: without job control, SIGINT and SIGQUIT ignored, stdin /dev/null */
+                int z;
+                sy_sig_ignore(sig_of("INT"));
+                sy_sig_ignore(sig_of("QUIT"));
+                z = sy_open("/dev/null", O_RDONLY, 0);
+                if (z >= 0 && z != 0) { sy_dup2(z, 0); sy_close(z); }
+            }
             g_errexit_off = 0;
             exec_node(n->a);
             sh_exit(g_status);
         }
         if (pid > 0) {
-            job_t *j = (job_t *)xzalloc((long)sizeof(job_t));
-            j->pid = pid;
-            j->next = g_jobs;
-            g_jobs = j;
+            job_t *j = job_new(n->a ? n->a->jtext : "");
+            j->pgid = pg;
+            job_add_pid(j, pid);
             g_lastbg = pid;
+            if (inter) {
+                char t[64];
+                tx_fmt(t, sizeof t, "[%d] %d\n", j->id, pid);
+                put_fd(2, t, zlen(t));
+            }
         }
         st = 0;
         g_status = 0;
         break;
     }
     case N_SUB: {
-        int pid = fork_child();
+        int pg = 0;
+        int pid = fork_job(&pg, 1);
         if (pid == 0) {
             if (apply_redirs(n->rd, 0)) sy_exit(1);
             g_loops = 0;
             exec_node(n->a);
             sh_exit(g_status);
         }
-        st = pid < 0 ? 2 : wait_pid(pid);
+        st = pid < 0 ? 2 : wait_fg(&pid, 1, pg, 0);
         g_status = st;
         check_errexit(st);
         break;
@@ -3245,6 +3647,102 @@ static int run_source(void) {
     while (g_src && g_src != base) src_pop();
     P = saved;
     return g_status;
+}
+
+/* ---------------------------------------------------------------- interactive shell */
+
+/* PS1 (or PS2) after parameter expansion; in PS1 each "!" is the history number of the next
+ * command (always 1: there is no history) and "!!" a literal "!" (XCU 2.5.3). */
+static void write_prompt(int ps1) {
+    const char *v = var_get(ps1 ? "PS1" : "PS2");
+    char *e;
+    sb_t b = {0, 0, 0};
+    long k;
+    if (!v) v = ps1 ? (sy_euid() == 0 ? "# " : "$ ") : "> ";
+    if (ps1) jobs_notify();
+    e = expand_nosplit(v, zlen(v), 0);
+    for (k = 0; e[k]; k++) {
+        if (ps1 && e[k] == '!') {
+            if (e[k + 1] == '!') { sb_addc(&b, '!'); k++; }
+            else sb_addc(&b, '1');
+        } else sb_addc(&b, e[k]);
+    }
+    put_fd(2, b.p, b.n);
+    sb_free(&b);
+    mm_free(e);
+}
+
+static pstate_t g_ia_ps;
+
+/* After a shell error in an interactive shell: drop the rest of the input line and the
+ * parser state.  Every function, loop, dot script and redirection scope has already
+ * returned through the g_abort path, restoring its own state. */
+static void ia_recover(src_t *base, int line_done) {
+    while (g_src && g_src != base) src_pop();
+    while (g_nscopes > 0) restore_fds(g_scopes[g_nscopes - 1]);
+    g_ncap = 0;
+    g_abort = 0;
+    if (g_src && !line_done) {
+        /* the error came before the end of its line: the rest of the line is not run */
+        int c, prompt = g_src->prompt;
+        g_src->prompt = 0;
+        do c = lx_get(); while (c >= 0 && c != '\n');
+        if (g_src) g_src->prompt = prompt;
+    }
+    mm_fill(&g_ia_ps, (long)sizeof g_ia_ps, 0, (long)sizeof g_ia_ps);
+    P = &g_ia_ps;
+    g_alias_pending_blank = 0;
+}
+
+/* The interactive read-run loop (XCU 2.8.1: after a shell error, read the next command). */
+static int run_interactive(void) {
+    src_t *base = g_src;
+    g_src->prompt = 1;
+    mm_fill(&g_ia_ps, (long)sizeof g_ia_ps, 0, (long)sizeof g_ia_ps);
+    P = &g_ia_ps;
+    for (;;) {
+        node_t *t;
+        int more, line_done;
+        g_ps1_next = 1;
+        more = parse_complete(&t);
+        if (g_abort) { ia_recover(base, g_last_c == '\n'); continue; }
+        if (!more) break;
+        line_done = g_last_c == '\n';
+        if (t) exec_node(t);
+        if (g_abort) ia_recover(base, line_done);
+        g_discard = 0;
+        if (g_exiting) break;
+        if (g_any_pending) run_traps();
+    }
+    return g_status;
+}
+
+/* Job control start-up (XCU 2.11): with a controlling terminal, wait until the shell's group
+ * is in the foreground, lead an own group and take the terminal. */
+static void jc_start(void) {
+    int fd = sy_open("/dev/tty", O_RDWR, 0), me = sy_pid(), tries;
+    if (fd < 0) { g_opt[O_MONITOR] = 0; return; }   /* no controlling terminal: no job control */
+    g_ttyfd = dup_high(fd);
+    sy_close(fd);
+    if (g_ttyfd < 0) { g_opt[O_MONITOR] = 0; return; }
+    for (tries = 0; tries < 1000; tries++) {
+        long fg = sy_tcgetpgrp(g_ttyfd);
+        long pg = sy_getpgid(0);
+        if (fg < 0 || fg == pg) break;
+        sy_killpg((int)pg, sig_of("TTIN"));   /* a background job of another shell: stop until fg */
+    }
+    if (sy_getpgid(0) != me) sy_setpgid(0, me);
+    g_shpgid = (int)sy_getpgid(0);
+    sy_tcsetpgrp(g_ttyfd, g_shpgid);
+    g_have_shmodes = sy_tty_get(g_ttyfd, &g_shmodes) == 0;
+    g_jc = 1;
+}
+
+/* set -m / +m at run time. */
+static void jc_update(void) {
+    if (g_subshell) return;
+    if (g_opt[O_MONITOR] && !g_jc) jc_start();
+    else if (!g_opt[O_MONITOR]) g_jc = 0;
 }
 
 static int run_string(const char *text, long n, const char *name) {
@@ -3308,8 +3806,8 @@ static int bi_colon(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 
 static int loop_count(int argc, char **argv, long *n) {
     *n = 1;
-    if (argc > 2) { bi_error(argv[0], "too many arguments", 0); sh_exit(2); }
-    if (argc == 2 && (!parse_num(argv[1], n) || *n < 1)) { bi_error(argv[0], "bad number", argv[1]); sh_exit(2); }
+    if (argc > 2) { bi_error(argv[0], "too many arguments", 0); sh_fatal(2); return 2; }
+    if (argc == 2 && (!parse_num(argv[1], n) || *n < 1)) { bi_error(argv[0], "bad number", argv[1]); sh_fatal(2); return 2; }
     return 0;
 }
 
@@ -3338,7 +3836,7 @@ static int bi_dot(int argc, char **argv) {
     char *path;
     int noexec = 0, st;
     long line = g_lineno;
-    if (argc < 2) { bi_error(".", "filename argument required", 0); sh_exit(2); }
+    if (argc < 2) { bi_error(".", "filename argument required", 0); sh_fatal(2); return 2; }
     if (has_byte(argv[1], '/')) path = xstrdup(argv[1]);
     else {
         path = 0;
@@ -3360,11 +3858,11 @@ static int bi_dot(int argc, char **argv) {
             }
         }
         (void)noexec;
-        if (!path) { bi_error(".", "not found", argv[1]); sh_exit(2); }
+        if (!path) { bi_error(".", "not found", argv[1]); sh_fatal(2); return 2; }
     }
-    if (read_file(path, &text) < 0) { bi_error(".", "cannot open", argv[1]); mm_free(path); sh_exit(2); }
+    if (read_file(path, &text) < 0) { bi_error(".", "cannot open", argv[1]); mm_free(path); sh_fatal(2); return 2; }
     mm_free(path);
-    if (g_dotdepth >= MAX_DEPTH) { bi_error(".", "nesting too deep", 0); sh_exit(2); }
+    if (g_dotdepth >= MAX_DEPTH) { bi_error(".", "nesting too deep", 0); sh_fatal(2); return 2; }
     g_dotdepth++;
     g_lineno = 1;
     g_status = 0;
@@ -3401,8 +3899,8 @@ static int bi_exec(int argc, char **argv) {
 
 static int bi_exit(int argc, char **argv) {
     long n = g_status;
-    if (argc > 2) { bi_error("exit", "too many arguments", 0); sh_exit(2); }
-    if (argc == 2 && !parse_num(argv[1], &n)) { bi_error("exit", "bad number", argv[1]); sh_exit(2); }
+    if (argc > 2) { bi_error("exit", "too many arguments", 0); sh_fatal(2); return 2; }
+    if (argc == 2 && !parse_num(argv[1], &n)) { bi_error("exit", "bad number", argv[1]); sh_fatal(2); return 2; }
     g_status = (int)(n & 255);
     g_exiting = 1;
     if (g_in_trap && g_exit_trap_ran) sy_exit(g_status);
@@ -3455,10 +3953,10 @@ static int set_attr(int argc, char **argv, int flag) {
         const char *a = argv[i];
         long k = 0;
         while (a[k] && a[k] != '=') k++;
-        if (!is_name(a, k)) { bi_error(argv[0], "bad variable name", a); sh_exit(2); }
+        if (!is_name(a, k)) { bi_error(argv[0], "bad variable name", a); sh_fatal(2); return 2; }
         if (a[k] == '=') {
             char *nm = xstrndup(a, k);
-            if (var_set(nm, a + k + 1, flag)) { mm_free(nm); sh_exit(1); }
+            if (var_set(nm, a + k + 1, flag)) { mm_free(nm); sh_fatal(1); return 1; }
             mm_free(nm);
         } else {
             var_t *v = var_make(a, k);
@@ -3473,8 +3971,8 @@ static int bi_readonly(int argc, char **argv) { return set_attr(argc, argv, V_RE
 
 static int bi_return(int argc, char **argv) {
     long n = g_status;
-    if (argc > 2) { bi_error("return", "too many arguments", 0); sh_exit(2); }
-    if (argc == 2 && !parse_num(argv[1], &n)) { bi_error("return", "bad number", argv[1]); sh_exit(2); }
+    if (argc > 2) { bi_error("return", "too many arguments", 0); sh_fatal(2); return 2; }
+    if (argc == 2 && !parse_num(argv[1], &n)) { bi_error("return", "bad number", argv[1]); sh_fatal(2); return 2; }
     if (!g_funcdepth && !g_dotdepth) { bi_error("return", "not in a function or dot script", 0); return 1; }
     g_status = (int)(n & 255);
     g_returning = 1;
@@ -3483,7 +3981,11 @@ static int bi_return(int argc, char **argv) {
 
 static int set_option_name(const char *name, int on) {
     int i;
-    for (i = 0; i < O_COUNT; i++) if (eq(g_optname[i], name)) { g_opt[i] = on; return 0; }
+    for (i = 0; i < O_COUNT; i++) if (eq(g_optname[i], name)) {
+        if (i == O_VI && on) return 1;    /* no line editing modes */
+        g_opt[i] = on;
+        return 0;
+    }
     return 1;
 }
 
@@ -3522,10 +4024,11 @@ static int bi_set(int argc, char **argv) {
     for (; i < argc; i++) {
         const char *a = argv[i];
         int on, k;
-        if (eq(a, "--")) { i++; set_positional(argc - i, argv + i); return 0; }
+        if (eq(a, "--")) { i++; set_positional(argc - i, argv + i); jc_update(); return 0; }
         if ((a[0] != '-' && a[0] != '+') || !a[1]) {
             if (eq(a, "-")) { g_opt[O_VERBOSE] = g_opt[O_XTRACE] = 0; i++; }
             set_positional(argc - i, argv + i);
+            jc_update();
             return 0;
         }
         on = a[0] == '-';
@@ -3549,7 +4052,7 @@ static int bi_set(int argc, char **argv) {
                     sb_free(&b);
                     return 0;
                 }
-                if (set_option_name(argv[++i], on)) { bi_error("set", "illegal option", argv[i]); sh_exit(2); }
+                if (set_option_name(argv[++i], on)) { bi_error("set", "illegal option", argv[i]); sh_fatal(2); return 2; }
                 continue;
             }
             if (set_option_letter(a[k], on)) {
@@ -3558,18 +4061,20 @@ static int bi_set(int argc, char **argv) {
                 t[1] = a[k];
                 t[2] = 0;
                 bi_error("set", "illegal option", t);
-                sh_exit(2);
+                sh_fatal(2);
+                return 2;
             }
         }
     }
+    jc_update();
     return 0;
 }
 
 static int bi_shift(int argc, char **argv) {
     long n = 1, i;
-    if (argc > 2) { bi_error("shift", "too many arguments", 0); sh_exit(2); }
-    if (argc == 2 && (!parse_num(argv[1], &n) || n < 0)) { bi_error("shift", "bad number", argv[1]); sh_exit(2); }
-    if (n > g_pos.n) { bi_error("shift", "can't shift that many", argv[argc - 1]); sh_exit(2); }
+    if (argc > 2) { bi_error("shift", "too many arguments", 0); sh_fatal(2); return 2; }
+    if (argc == 2 && (!parse_num(argv[1], &n) || n < 0)) { bi_error("shift", "bad number", argv[1]); sh_fatal(2); return 2; }
+    if (n > g_pos.n) { bi_error("shift", "can't shift that many", argv[argc - 1]); sh_fatal(2); return 2; }
     for (i = 0; i < n; i++) mm_free(g_pos.v[i]);
     for (i = n; i <= g_pos.n; i++) g_pos.v[i - n] = g_pos.v[i];
     g_pos.n -= n;
@@ -3626,7 +4131,7 @@ static int bi_unset(int argc, char **argv) {
         if (eq(argv[i], "--")) { i++; break; }
         if (eq(argv[i], "-f")) fn = 1;
         else if (eq(argv[i], "-v")) fn = 0;
-        else { bi_error("unset", "illegal option", argv[i]); sh_exit(2); }
+        else { bi_error("unset", "illegal option", argv[i]); sh_fatal(2); return 2; }
     }
     for (; i < argc; i++) {
         if (fn) func_unset(argv[i]);
@@ -4244,28 +4749,354 @@ static int bi_umask(int argc, char **argv) {
     return 0;
 }
 
+/* ---- job ids (XBD 3.182): %%, %+, %-, %n, %string, %?string */
+
+static job_t *job_find(const char *id, const char *who) {
+    job_t *j, *c, *p, *hit = 0;
+    const char *s;
+    long n;
+    if (id[0] != '%') return 0;
+    s = id + 1;
+    job_marks(&c, &p);
+    if (!*s || eq(s, "%") || eq(s, "+")) hit = c;
+    else if (eq(s, "-")) hit = p;
+    else if (parse_num(s, &n)) { for (j = g_jobs; j; j = j->next) if (j->id == n) hit = j; }
+    else {
+        int contains = s[0] == '?', count = 0;
+        const char *want = contains ? s + 1 : s;
+        for (j = g_jobs; j; j = j->next) {
+            int ok;
+            if (contains) { long k, wl = zlen(want), cl = zlen(j->cmd); ok = 0; for (k = 0; k + wl <= cl; k++) if (mm_cmp(j->cmd + k, want, wl) == 0) { ok = 1; break; } }
+            else ok = zlen(want) <= zlen(j->cmd) && mm_cmp(j->cmd, want, zlen(want)) == 0;
+            if (ok) { hit = j; count++; }
+        }
+        if (count > 1) { bi_error(who, "ambiguous job", id); return 0; }
+    }
+    if (!hit) bi_error(who, "no such job", id);
+    return hit;
+}
+
+/* ---- jobs */
+
+static int bi_jobs(int argc, char **argv) {
+    int i = 1, longfmt = 0, pids = 0, st = 0;
+    job_t *j, *nx;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        int k;
+        if (eq(argv[i], "--")) { i++; break; }
+        for (k = 1; argv[i][k]; k++) {
+            if (argv[i][k] == 'l') longfmt = 1;
+            else if (argv[i][k] == 'p') pids = 1;
+            else { bi_error("jobs", "illegal option", argv[i]); return 2; }
+        }
+    }
+    jobs_poll();
+    if (i < argc) {
+        for (; i < argc; i++) {
+            j = job_find(argv[i], "jobs");
+            if (!j) { st = 1; continue; }
+            if (pids) { char t[32]; tx_fmt(t, sizeof t, "%d\n", j->pgid ? j->pgid : j->pids[j->n - 1]); put_fd(1, t, zlen(t)); continue; }
+            job_line(j, longfmt, 1);
+            j->changed = 0;
+            if (job_state(j) != 'r' && job_state(j) != 'z') job_free(j);
+        }
+        return st;
+    }
+    for (j = g_jobs; j; j = nx) {
+        nx = j->next;
+        if (pids) { char t[32]; tx_fmt(t, sizeof t, "%d\n", j->pgid ? j->pgid : j->pids[j->n - 1]); put_fd(1, t, zlen(t)); continue; }
+        job_line(j, longfmt, 1);
+        j->changed = 0;
+        /* reporting a finished job removes it (jobs, DESCRIPTION) */
+        if (job_state(j) != 'r' && job_state(j) != 'z') job_free(j);
+    }
+    return 0;
+}
+
+/* ---- fg, bg */
+
+static void job_continue(job_t *j) {
+    int k;
+    if (j->pgid) sy_killpg(j->pgid, sig_of("CONT"));
+    else for (k = 0; k < j->n; k++) if (j->st[k] == 'z') sy_signal(j->pids[k], sig_of("CONT"));
+    for (k = 0; k < j->n; k++) if (j->st[k] == 'z') { j->st[k] = 'r'; j->val[k] = 0; }
+}
+
+static int bi_fg(int argc, char **argv) {
+    job_t *j, *c, *p;
+    int i = 1;
+    if (!g_jc) { bi_error("fg", "no job control", 0); return 1; }
+    if (i < argc && eq(argv[i], "--")) i++;
+    jobs_poll();
+    if (i < argc) j = job_find(argv[i], "fg");
+    else { job_marks(&c, &p); j = c; if (!j) bi_error("fg", "no current job", 0); }
+    if (!j) return 1;
+    put_fd(1, j->cmd, zlen(j->cmd));
+    put_fd(1, "\n", 1);
+    if (j->pgid) sy_tcsetpgrp(g_ttyfd, j->pgid);
+    if (j->has_modes) sy_tty_set(g_ttyfd, &j->modes, 0);
+    job_continue(j);
+    return wait_fg(j->pids, j->n, j->pgid, j);
+}
+
+static int bi_bg(int argc, char **argv) {
+    job_t *j, *c, *p;
+    int i = 1, st = 0;
+    if (!g_jc) { bi_error("bg", "no job control", 0); return 1; }
+    if (i < argc && eq(argv[i], "--")) i++;
+    jobs_poll();
+    if (i >= argc) {
+        job_marks(&c, &p);
+        if (!c) { bi_error("bg", "no current job", 0); return 1; }
+        argv[--i] = "%+";
+        argc = i + 1;
+    }
+    for (; i < argc; i++) {
+        char t[64];
+        j = job_find(argv[i], "bg");
+        if (!j) { st = 1; continue; }
+        if (job_state(j) == 'z') job_continue(j);
+        j->seq = ++g_jobseq;
+        g_lastbg = j->pids[j->n - 1];
+        tx_fmt(t, sizeof t, "[%d] ", j->id);
+        put_fd(1, t, zlen(t));
+        put_fd(1, j->cmd, zlen(j->cmd));
+        put_fd(1, "\n", 1);
+    }
+    return st;
+}
+
+/* ---- kill (intrinsic: job ids name this shell's jobs) */
+
+static int kill_list(int argc, char **argv, int i) {
+    if (i >= argc) {
+        sb_t b = {0, 0, 0};
+        int s, first = 1;
+        for (s = 1; s < NSIG_MAX; s++) {
+            const char *nm = sig_label(s);
+            if (!nm || sig_of(nm) != s) continue;
+            if (!first) sb_addc(&b, ' ');
+            sb_adds(&b, nm);
+            first = 0;
+        }
+        sb_addc(&b, '\n');
+        put_fd(1, b.p, b.n);
+        sb_free(&b);
+        return 0;
+    }
+    for (; i < argc; i++) {
+        long v;
+        const char *nm;
+        if (!parse_num(argv[i], &v)) { bi_error("kill", "bad exit status", argv[i]); return 1; }
+        if (v > 128) v -= 128;   /* an exit status of a process killed by the signal */
+        nm = sig_label((int)v);
+        if (!nm || v == 0) { bi_error("kill", "unknown signal", argv[i]); return 1; }
+        put_fd(1, nm, zlen(nm));
+        put_fd(1, "\n", 1);
+    }
+    return 0;
+}
+
+static int bi_kill(int argc, char **argv) {
+    int i = 1, sig = sig_of("TERM"), st = 0;
+    if (argc < 2) { bi_error("kill", "usage: kill [-s signal_name] pid... | kill -l [exit_status]", 0); return 2; }
+    if (eq(argv[1], "-l")) return kill_list(argc, argv, 2);
+    if (eq(argv[1], "-s")) {
+        if (argc < 3) { bi_error("kill", "-s needs a signal name", 0); return 2; }
+        sig = sig_parse(argv[2]);
+        if (sig < 0 || is_digit((unsigned char)argv[2][0])) { bi_error("kill", "unknown signal", argv[2]); return 2; }
+        i = 3;
+    } else if (argv[1][0] == '-' && argv[1][1] && !eq(argv[1], "--")) {
+        sig = sig_parse(argv[1] + 1);
+        if (sig < 0) { bi_error("kill", "unknown signal", argv[1]); return 2; }
+        i = 2;
+    }
+    if (i < argc && eq(argv[i], "--")) i++;
+    if (i >= argc) { bi_error("kill", "no process id", 0); return 2; }
+    for (; i < argc; i++) {
+        int r;
+        if (argv[i][0] == '%') {
+            job_t *j = job_find(argv[i], "kill");
+            int k;
+            if (!j) { st = 1; continue; }
+            if (j->pgid) r = sy_killpg(j->pgid, sig);
+            else { r = 0; for (k = 0; k < j->n; k++) if (j->st[k] == 'r' || j->st[k] == 'z') { int e = sy_signal(j->pids[k], sig); if (e < 0) r = e; } }
+            if (r == 0 && j->pgid && (sig == sig_of("TERM") || sig == sig_of("HUP"))) sy_killpg(j->pgid, sig_of("CONT"));
+        } else {
+            long pid;
+            if (!parse_num(argv[i], &pid) && !(argv[i][0] == '-' && parse_num(argv[i] + 1, &pid) && (pid = -pid, 1))) {
+                bi_error("kill", "bad process id", argv[i]);
+                st = 1;
+                continue;
+            }
+            r = pid > 0 ? sy_signal((int)pid, sig) : pid < -1 ? sy_killpg((int)-pid, sig) : -EINVAL;
+        }
+        if (r < 0) { bi_error("kill", sy_strerror(-r), argv[i]); st = 1; }
+    }
+    return st;
+}
+
+/* ---- ulimit (XCU ulimit, Issue 8 options) */
+
+typedef struct { int opt; int res; long unit; const char *what; } ulim_t;
+static const ulim_t g_ulims[] = {
+    { 'c', SY_RLIM_CORE, 512, "core file size (512-byte blocks)" },
+    { 'd', SY_RLIM_DATA, 1024, "data segment size (kbytes)" },
+    { 'f', SY_RLIM_FSIZE, 512, "file size (512-byte blocks)" },
+    { 'n', SY_RLIM_NOFILE, 1, "open files" },
+    { 's', SY_RLIM_STACK, 1024, "stack size (kbytes)" },
+    { 't', SY_RLIM_CPU, 1, "cpu time (seconds)" },
+    { 'v', SY_RLIM_AS, 1024, "address space (kbytes)" },
+    { 0, 0, 0, 0 }
+};
+
+static int ulim_unlimited(unsigned long long v) { return v >= 0x7fffffffffffffffULL; }
+
+static void ulim_value(sb_t *b, unsigned long long v, long unit) {
+    char t[32];
+    if (ulim_unlimited(v)) { sb_adds(b, "unlimited"); return; }
+    tx_fmt(t, sizeof t, "%llu", v / (unsigned long long)unit);
+    sb_adds(b, t);
+}
+
+static int bi_ulimit(int argc, char **argv) {
+    int i = 1, hard = 0, soft = 0, all = 0, r;
+    const ulim_t *u = 0;
+    sy_rlimit_t rl;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        int k;
+        if (eq(argv[i], "--")) { i++; break; }
+        for (k = 1; argv[i][k]; k++) {
+            int c = argv[i][k], m;
+            if (c == 'H') hard = 1;
+            else if (c == 'S') soft = 1;
+            else if (c == 'a') all = 1;
+            else {
+                for (m = 0; g_ulims[m].opt && g_ulims[m].opt != c; m++) {}
+                if (!g_ulims[m].opt) { bi_error("ulimit", "illegal option", argv[i]); return 2; }
+                u = &g_ulims[m];
+            }
+        }
+    }
+    if (all) {
+        sb_t b = {0, 0, 0};
+        int m;
+        for (m = 0; g_ulims[m].opt; m++) {
+            char t[96];
+            if (sy_getrlimit(g_ulims[m].res, &rl) < 0) continue;
+            tx_fmt(t, sizeof t, "%-36s(-%c) ", g_ulims[m].what, g_ulims[m].opt);
+            sb_adds(&b, t);
+            ulim_value(&b, hard ? rl.max : rl.cur, g_ulims[m].unit);
+            sb_addc(&b, '\n');
+        }
+        put_fd(1, b.p, b.n);
+        sb_free(&b);
+        return 0;
+    }
+    if (!u) u = &g_ulims[2];   /* -f */
+    if ((r = sy_getrlimit(u->res, &rl)) < 0) { bi_error("ulimit", sy_strerror(-r), 0); return 1; }
+    if (i >= argc) {
+        sb_t b = {0, 0, 0};
+        ulim_value(&b, hard && !soft ? rl.max : rl.cur, u->unit);
+        sb_addc(&b, '\n');
+        put_fd(1, b.p, b.n);
+        sb_free(&b);
+        return 0;
+    }
+    {
+        unsigned long long v;
+        if (eq(argv[i], "unlimited")) v = g_osx ? 0x7fffffffffffffffULL : ~0ULL;
+        else {
+            long n;
+            if (!parse_num(argv[i], &n) || n < 0) { bi_error("ulimit", "bad limit", argv[i]); return 1; }
+            v = (unsigned long long)n * (unsigned long long)u->unit;
+            if (u->unit > 1 && v / (unsigned long long)u->unit != (unsigned long long)n) { bi_error("ulimit", "limit out of range", argv[i]); return 1; }
+        }
+        if (!hard && !soft) { hard = 1; soft = 1; }
+        if (hard) rl.max = v;
+        if (soft) rl.cur = v;
+        if ((r = sy_setrlimit(u->res, &rl)) < 0) { bi_error("ulimit", sy_strerror(-r), argv[i]); return 1; }
+    }
+    return 0;
+}
+
 /* ---- wait */
 
+/* Wait for a state change of PID; -EINTR as soon as a signal with a trap action arrives (wait:
+ * "the reception of a signal for which a trap has been set shall cause the wait utility to
+ * return immediately").  Handlers are installed with SA_RESTART, so the blocking wait is
+ * replaced by polling. */
+static int wait_intr(int pid, int *s, int *v) {
+    for (;;) {
+        int r = sy_wait_job(pid, 1, s, v);
+        if (r != 0 && r != -EINTR) return r;
+        if (g_any_pending && !g_in_trap) return -EINTR;
+        sy_sleep_ms(5);
+    }
+}
+
+/* -EINTR from wait_intr: the trap runs, wait returns 128 + its signal. */
+static int wait_trapped(void) {
+    g_trap_interrupted = 0;
+    run_traps();
+    return g_trap_interrupted ? 128 + g_trap_interrupted : -1;
+}
+
+/* Wait until every process of J has terminated (through stops); the job's status. */
+static int wait_job(job_t *j) {
+    int k;
+    for (k = 0; k < j->n; k++) {
+        while (j->st[k] == 'r' || j->st[k] == 'z') {
+            int s = 0, v = 0, r = wait_intr(j->pids[k], &s, &v);
+            if (r == -EINTR) { int t = wait_trapped(); if (t > 0) return t; continue; }
+            if (r != j->pids[k]) { j->st[k] = 'e'; j->val[k] = 127; break; }
+            job_note(r, s, v);
+        }
+    }
+    return job_status(j);
+}
+
 static int bi_wait(int argc, char **argv) {
-    int i, st = 0;
-    if (argc == 1) {
-        while (g_jobs) {
-            job_t *j = g_jobs;
-            g_jobs = j->next;
-            if (!j->done) wait_pid(j->pid);
-            mm_free(j);
-            if (g_any_pending) { run_traps(); }
+    int i = 1, st = 0;
+    if (i < argc && eq(argv[i], "--")) i++;
+    if (i >= argc) {
+        /* all known processes; the status is 0 (wait, EXIT STATUS) */
+        job_t *j, *nx;
+        for (j = g_jobs; j; j = nx) {
+            int t;
+            nx = j->next;
+            if (j->foreign) continue;
+            t = wait_job(j);
+            if (job_state(j) == 'r' || job_state(j) == 'z') return t;   /* a trap interrupted it */
+            job_free(j);
         }
         return 0;
     }
-    for (i = 1; i < argc; i++) {
-        long pid;
-        job_t **pp, *j = 0;
-        if (!parse_num(argv[i], &pid) || pid <= 0) { bi_error("wait", "bad process id", argv[i]); st = 2; continue; }
-        for (pp = &g_jobs; *pp; pp = &(*pp)->next) if ((*pp)->pid == pid) { j = *pp; *pp = j->next; break; }
-        if (!j) { st = 127; continue; }
-        st = j->done ? j->status : wait_pid(j->pid);
-        mm_free(j);
+    for (; i < argc; i++) {
+        job_t *j;
+        int k;
+        if (argv[i][0] == '%') {
+            j = job_find(argv[i], "wait");
+            if (!j) { st = 127; continue; }
+        } else {
+            long pid;
+            if (!parse_num(argv[i], &pid) || pid <= 0) { bi_error("wait", "bad process id", argv[i]); st = 2; continue; }
+            j = job_of_pid((int)pid, &k);
+            if (!j) { st = 127; continue; }
+            /* a pid operand: that process's status */
+            while (j->st[k] == 'r' || j->st[k] == 'z') {
+                int s = 0, v = 0, r = wait_intr((int)pid, &s, &v);
+                if (r == -EINTR) { int t = wait_trapped(); if (t > 0) return t; continue; }
+                if (r != pid) { j->st[k] = 'e'; j->val[k] = 127; break; }
+                job_note(r, s, v);
+            }
+            st = j->st[k] == 'e' ? j->val[k] : 128 + j->val[k];
+            if (job_state(j) != 'r' && job_state(j) != 'z') job_free(j);
+            continue;
+        }
+        st = wait_job(j);
+        if (job_state(j) == 'r' || job_state(j) == 'z') return st;   /* a trap interrupted it */
+        job_free(j);
     }
     return st;
 }
@@ -4299,7 +5130,12 @@ static int describe(const char *name, int verbose) {
         else r = 1;
     } else if ((p = path_search(name, &noexec))) {
         if (verbose) { sb_adds(&b, name); sb_adds(&b, " is "); }
-        sb_adds(&b, p);
+        if (p[0] != '/') {
+            /* a relative PATH entry: command -v writes an absolute pathname */
+            char *c = cwd_physical();
+            if (c) { sb_adds(&b, c); if (!(c[0] == '/' && !c[1])) sb_addc(&b, '/'); mm_free(c); }
+            sb_adds(&b, p[0] == '.' && p[1] == '/' ? p + 2 : p);
+        } else sb_adds(&b, p);
         mm_free(p);
     } else r = 1;
     if (r) {
@@ -4335,7 +5171,17 @@ static int bi_command(int argc, char **argv) {
     if (i >= argc) return 0;
     if (v || V) {
         int st = 0;
+        char *savedpath = 0;
+        int hadpath = 0;
+        if (p) {
+            /* -p: the default PATH, which finds all the standard utilities */
+            const char *cur = var_get("PATH");
+            hadpath = cur != 0;
+            savedpath = cur ? xstrdup(cur) : 0;
+            var_set("PATH", "/usr/bin:/bin", 0);
+        }
         for (; i < argc; i++) if (describe(argv[i], V)) st = 127;
+        if (p) { if (hadpath) { var_set("PATH", savedpath, 0); mm_free(savedpath); } else var_unset("PATH"); }
         return st;
     }
     {
@@ -4358,7 +5204,12 @@ static int bi_command(int argc, char **argv) {
 
 /* ---- getopts */
 
-static int g_optchar = 1;     /* index in the current argument */
+/* getopts' own store of OPTIND (any other assignment restarts the scan, see var_set). */
+static void optind_store(long ind) {
+    g_optind_by_getopts = 1;
+    var_setnum("OPTIND", ind);
+    g_optind_by_getopts = 0;
+}
 
 static int bi_getopts(int argc, char **argv) {
     const char *spec, *name, *arg;
@@ -4373,7 +5224,7 @@ static int bi_getopts(int argc, char **argv) {
     silent = spec[0] == ':';
     if (argc > 3) { args = argv + 3; nargs = argc - 3; } else { args = g_pos.v; nargs = (int)g_pos.n; }
     if (!oi || !parse_num(oi, &ind) || ind < 1) ind = 1;
-    if (ind == 1 && g_optchar > 1 && 0) g_optchar = 1;
+    if (!is_name(name, zlen(name))) { bi_error("getopts", "bad variable name", name); return 2; }
     var_unset("OPTARG");
     if (ind > nargs) goto done;
     arg = args[ind - 1];
@@ -4394,7 +5245,7 @@ static int bi_getopts(int argc, char **argv) {
         else { sb_t b = {0, 0, 0}; sb_adds(&b, "illegal option -- "); sb_adds(&b, opt); sh_error("%s", b.p, 0); sb_free(&b); }
         var_set(name, "?", 0);
         if (!arg[g_optchar]) { ind++; g_optchar = 1; }
-        var_setnum("OPTIND", ind);
+        optind_store(ind);
         return 0;
     }
     if (hit[1] == ':') {
@@ -4405,17 +5256,17 @@ static int bi_getopts(int argc, char **argv) {
             g_optchar = 1;
             if (silent) { var_set(name, ":", 0); var_set("OPTARG", opt, 0); }
             else { sb_t b = {0, 0, 0}; sb_adds(&b, "option requires an argument -- "); sb_adds(&b, opt); sh_error("%s", b.p, 0); sb_free(&b); var_set(name, "?", 0); }
-            var_setnum("OPTIND", ind);
+            optind_store(ind);
             return 0;
         }
     } else if (!arg[g_optchar]) { ind++; g_optchar = 1; }
     var_set(name, opt, 0);
-    var_setnum("OPTIND", ind);
+    optind_store(ind);
     return 0;
 done:
     g_optchar = 1;
     var_set(name, "?", 0);
-    var_setnum("OPTIND", ind);
+    optind_store(ind);
     return 1;
 }
 
@@ -4504,6 +5355,11 @@ static const builtin_t g_builtins[] = {
     { "umask", 27, 0 },
     { "unalias", 28, 0 },
     { "wait", 29, 0 },
+    { "jobs", 30, 0 },
+    { "fg", 31, 0 },
+    { "bg", 32, 0 },
+    { "kill", 33, 0 },
+    { "ulimit", 34, 0 },
     { 0, 0, 0 }
 };
 
@@ -4539,6 +5395,11 @@ static int bi_call(const builtin_t *bi, int argc, char **argv) {
     case 27: return bi_umask(argc, argv);
     case 28: return bi_unalias(argc, argv);
     case 29: return bi_wait(argc, argv);
+    case 30: return bi_jobs(argc, argv);
+    case 31: return bi_fg(argc, argv);
+    case 32: return bi_bg(argc, argv);
+    case 33: return bi_kill(argc, argv);
+    case 34: return bi_ulimit(argc, argv);
     }
     return 2;
 }
@@ -4573,8 +5434,42 @@ static void usage(void) {
     sy_exit(2);
 }
 
+/* The ENV file of an interactive shell (XCU sh, ENVIRONMENT VARIABLES). */
+static void env_step(void *unused) {
+    const char *v = var_get("ENV");
+    char *path;
+    (void)unused;
+    if (!v || !*v) return;
+    path = expand_nosplit(v, zlen(v), 0);
+    if (*path) {
+        char *av[3];
+        av[0] = (char *)".";
+        av[1] = path;
+        av[2] = 0;
+        g_status = bi_dot(2, av);
+    }
+    mm_free(path);
+}
+
+/* Interactive start-up: signals the interactive shell ignores, job control, ENV. */
+static void interactive_start(int monitor_set) {
+    static const char *const ign[] = { "INT", "QUIT", "TERM", 0 };
+    static const char *const jcign[] = { "TSTP", "TTIN", "TTOU", 0 };
+    int k;
+    if (!var_get("PS1")) var_set("PS1", sy_euid() == 0 ? "# " : "$ ", 0);
+    if (!var_get("PS2")) var_set("PS2", "> ", 0);
+    if (!monitor_set) g_opt[O_MONITOR] = 1;
+    if (g_opt[O_MONITOR]) jc_start();
+    for (k = 0; ign[k]; k++) sy_sig_ignore(sig_of(ign[k]));
+    if (g_jc) for (k = 0; jcign[k]; k++) sy_sig_ignore(sig_of(jcign[k]));
+    if ((long)sy_uid() == sy_euid() && sy_gid() == sy_egid()) {
+        env_step(0);
+        if (g_abort) ia_recover(g_src, 1);
+    }
+}
+
 int main(int argc, char **argv) {
-    int i = 1, cmd = 0, from_stdin = 0;
+    int i = 1, cmd = 0, from_stdin = 0, force_i = 0, monitor_set = 0;
     const char *cmdstr = 0;
     if (eq(sy_os_name(), "windows")) {
         sy_eprintf("cxsh: POSIX systems only (Linux, macOS)\n");
@@ -4606,11 +5501,13 @@ int main(int argc, char **argv) {
         for (k = 1; a[k]; k++) {
             if (a[k] == 'c' && on) { cmd = 1; continue; }
             if (a[k] == 's' && on) { from_stdin = 1; continue; }
-            if (a[k] == 'i') continue;
+            if (a[k] == 'i') { force_i = on; continue; }
             if (a[k] == 'o') {
                 if (i + 1 >= argc || set_option_name(argv[++i], on)) usage();
+                if (eq(argv[i], "monitor")) monitor_set = 1;
                 continue;
             }
+            if (a[k] == 'm') monitor_set = 1;
             if (set_option_letter(a[k], on)) usage();
         }
     }
@@ -4624,6 +5521,9 @@ int main(int argc, char **argv) {
         g_is_c = 1;
         if (i < argc) { g_arg0 = argv[i++]; g_cmdname = g_arg0; }
         set_positional(argc - i, argv + i);
+        g_interactive = force_i;
+        if (g_interactive) interactive_start(monitor_set);
+        else if (g_opt[O_MONITOR]) jc_start();
         run_string(cmdstr, zlen(cmdstr), "-c");
         sh_exit(g_status);
     }
@@ -4641,12 +5541,21 @@ int main(int argc, char **argv) {
         }
         set_positional(argc - i, argv + i);
         src_push_fd(fd);
+        if (g_opt[O_MONITOR]) jc_start();
         run_source();
         sh_exit(g_status);
     }
     set_positional(argc - i, argv + i);
     src_push_fd(0);
-    run_source();
+    g_interactive = force_i || (sy_isatty(0) && sy_isatty(2));
+    if (g_interactive) {
+        interactive_start(monitor_set);
+        run_interactive();
+        if (!g_exiting) put_fd(2, "\n", 1);
+    } else {
+        if (g_opt[O_MONITOR]) jc_start();
+        run_source();
+    }
     sh_exit(g_status);
     return 0;
 }

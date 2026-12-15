@@ -6,19 +6,23 @@ the shell `cxbuild` recipes can run under (`SHELL=cxsh`, commands run as `cxsh -
 
 ```
 cx build apps/cxsh/cxsh.cx -o cxsh
-./cxsh [-efnuvx] [-o option]... [script [arg...]]
-./cxsh [-efnuvx] [-o option]... -c command_string [command_name [arg...]]
-./cxsh [-efnuvx] [-o option]... -s [arg...]
+./cxsh [-efimnuvx] [-o option]... [script [arg...]]
+./cxsh [-efimnuvx] [-o option]... -c command_string [command_name [arg...]]
+./cxsh [-efimnuvx] [-o option]... -s [arg...]
 ```
 
 **POSIX systems only.** cxsh runs on Linux and macOS. On Windows it refuses at start; a Windows
 version will be designed separately on process creation (CreateProcess), not by re-executing
-the shell with serialized state.
+the shell with serialized state. Job control and the terminal handling are tested on Linux; on
+macOS they use the same std calls (whose terminal and wait behaviour std checks natively), but
+the cxsh suites have not yet run natively there.
 
 ## Scope
 
-- **Non-interactive.** No job control, no command-line editing, no history. `-i` is accepted and
-  ignored. Bytes are handled in the POSIX locale.
+- **Interactive and non-interactive.** The shell is interactive with `-i`, or when there is no
+  `-c` and no script operand and standard input and standard error are terminals.
+- **No command-line editing, no history.** Lines are read in the terminal's own (canonical)
+  mode; `set -o vi` is refused. Bytes are handled in the POSIX locale.
 - **One command at a time.** Input is parsed one complete command, run, then the next is read,
   so `alias` and `set -n` affect what follows. Standard input is read one byte at a time, so a
   utility started by a script read from standard input reads the rest of that input.
@@ -44,9 +48,9 @@ the shell with serialized state.
 
 - **Special:** `:` `.` `break` `continue` `eval` `exec` `exit` `export` `readonly` `return` `set`
   `shift` `trap` `unset`. Assignments before them stay in effect; a redirection or usage error in
-  one makes the (non-interactive) shell exit.
-- **Regular:** `alias` `cd` `command` `echo` `false` `getopts` `printf` `pwd` `read` `test` `[`
-  `true` `type` `umask` `unalias` `wait`.
+  one makes a non-interactive shell exit.
+- **Regular:** `alias` `bg` `cd` `command` `echo` `false` `fg` `getopts` `jobs` `kill` `printf`
+  `pwd` `read` `test` `[` `true` `type` `ulimit` `umask` `unalias` `wait`.
 - **Notes.**
   - `echo` takes `-n` as its first operand and interprets the XSI escapes (`\c` ends output).
   - `printf` supports `%s %b %c %d %i %o %u %x %X %%` with flags, width, precision and `*`;
@@ -55,40 +59,103 @@ the shell with serialized state.
   - `read` supports `-r` and `-d delim`.
   - `cd` supports `-L`/`-P`, `-` and `CDPATH`, and keeps `PWD`/`OLDPWD`.
   - `umask` takes octal and symbolic modes, `-S` prints symbolically.
-  - `command` supports `-p -v -V`.
+  - `command` supports `-p -v -V`; `-v` writes absolute pathnames (a relative `PATH` entry is
+    resolved against the working directory), and `-p` with `-v`/`-V` searches the default path.
+  - `getopts` restarts its scan whenever `OPTIND` is assigned by anything but `getopts`; an
+    invalid variable name is an error (status 2).
+  - `jobs [-l|-p] [job_id...]`: `[n] c state command`, states `Running`, `Done`, `Done(code)`,
+    `Stopped (SIGTSTP)` (or the stopping signal), and `Killed (SIGname)` for a job ended by a
+    signal; `-l` adds the process group, `-p` prints only it.
+  - `fg [job_id]` writes the command and waits for the job in the foreground; `bg [job_id...]`
+    writes `[n] command` and continues the jobs in the background. Both need job control.
+  - `kill [-s name | -name | -number] pid|-pgid|job_id...` and `kill -l [exit_status]`. A job
+    that is signalled with `TERM` or `HUP` is also sent `CONT`, so that a stopped job acts on it.
+  - `wait [pid|job_id...]` waits until the processes terminate (also through stops); a trapped
+    signal interrupts it with status 128 + n. Unknown pids and jobs give 127.
+  - `ulimit [-H|-S] [-a|-c|-d|-f|-n|-s|-t|-v] [limit|unlimited]`: units of 512 bytes for `-c`
+    and `-f`, KiB for `-d`, `-s`, `-v`, seconds for `-t`; the default is `-f`. A new limit without
+    `-H`/`-S` sets both; a report without them shows the soft limit.
 
 ## Options
 
-`-a` allexport, `-C` noclobber, `-e` errexit, `-f` noglob, `-n` noexec, `-u` nounset, `-v`
-verbose (input lines are written to standard error as they are read), `-x` xtrace (`PS4`, default
-`+ `), and with `-o`: those names plus `pipefail` (2024). `-b`, `-h`, `-m`, `ignoreeof`, `nolog`
-and `vi` are accepted and have no effect in a non-interactive shell.
+`-a` allexport, `-C` noclobber, `-e` errexit, `-f` noglob, `-m` monitor (job control), `-n`
+noexec, `-u` nounset, `-v` verbose (input lines are written to standard error as they are read),
+`-x` xtrace (`PS4`, default `+ `), and with `-o`: those names plus `pipefail` (2024). `-b`, `-h`,
+`ignoreeof` and `nolog` are accepted and have no effect. `vi` is refused (no line editing).
 
 `-e` follows XCU 2.8.1 and `set`: a failing simple command, subshell or pipeline ends the shell,
 except in an `if`/`while`/`until` condition, after `!`, and in any `&&`/`||` element but the last.
 Command substitutions inherit `-e`.
+
+**`-e` in an interactive shell.** The `set -e` text has no exception for interactive shells: "when
+any command fails (for any of the reasons listed in Section 2.8.1 or by returning an exit status
+greater than zero), the shell immediately shall exit". cxsh follows it: with `-e` an interactive
+shell exits on a failing command and also on the shell errors of 2.8.1, which without `-e` only
+abandon the current command (the "shall not exit" column of 2.8.1's table). Other shells differ
+here; the test suite records them only as information.
+
+## Interactive use
+
+- Prompts: `PS1` (default `$ `, `# ` for the superuser) before each command and `PS2` (default
+  `> `) before each continuation line, written to standard error. Both are parameter-expanded
+  (command substitution and arithmetic expansion are also performed); in `PS1` each `!` becomes
+  the history number of the next command, always 1 since there is no history, and `!!` a `!`.
+- Start-up: `ENV`, when the real and effective user and group ids are equal, is
+  parameter-expanded and the file it names is read with `.`.
+- Errors (XCU 2.8.1): a syntax error, an expansion error, an error in a special built-in or an
+  assignment error abandons the current command, including the rest of its input line, and the
+  shell reads the next one with `$?` set (2, or 1 for redirection and assignment errors).
+  Redirections, functions, loops and `.` scripts that were active are left as when they end.
+- The interactive shell ignores `SIGINT`, `SIGQUIT` and `SIGTERM`; utilities it starts get the
+  default actions (unless they were ignored when the shell started or by `trap ''`).
+- End of input (`^D` at the start of a line) ends the shell with the last status.
+
+## Job control (`set -m`)
+
+On by default in an interactive shell with a controlling terminal (XCU 2.11). The shell waits until
+it is in the terminal's foreground, puts itself in its own process group, and ignores `SIGTSTP`,
+`SIGTTIN` and `SIGTTOU`.
+
+- Every pipeline, subshell and external command run in the foreground is a process group that
+  owns the terminal while it runs; the shell takes the terminal back afterwards. A job that
+  finishes keeps the terminal modes it set (`stty`); a stopped job's modes are saved and restored
+  by `fg`, and the shell's are put back.
+- A foreground job stopped by `^Z` (or `SIGSTOP`, `SIGTTIN`, `SIGTTOU`) becomes a suspended job,
+  reported on standard error as with `jobs`; the rest of the command it was part of is not run.
+- An asynchronous list is a job in its own process group (it does not ignore `SIGINT` and reads
+  the terminal); an interactive shell writes `[n] pid` to standard error.
+- Before each `PS1` the shell reports jobs that stopped or finished since the last report;
+  finished jobs then leave the job list.
+- Without job control (non-interactive, or `set +m`), asynchronous lists ignore `SIGINT` and
+  `SIGQUIT` and read standard input from `/dev/null`; jobs are still listed by `jobs`, and `%n`
+  works in `kill` and `wait`.
+- Job ids: `%%`, `%+`, `%-`, `%n`, `%string` (prefix), `%?string` (substring). The current job
+  (`+`) is the most recently suspended job, else the most recent one; `-` the one before it.
+- A subshell (including `$( )`) lists its parent's jobs with `jobs`, e.g. `$(jobs -p)`.
 
 ## Exit status
 
 - The status of the last command.
 - 127 when a utility is not found, 126 when it is found but cannot be executed.
 - 128 + n when a command is ended by signal n.
-- 2 for a syntax error or an expansion error (`${x?}`, unset with `-u`, bad arithmetic); the shell
-  exits.
-- A failed redirection gives 1 for that command (the shell exits for special built-ins).
+- 2 for a syntax error or an expansion error (`${x?}`, unset with `-u`, bad arithmetic); a
+  non-interactive shell exits.
+- A failed redirection gives 1 for that command (a non-interactive shell exits for special
+  built-ins).
 
 ## Traps and signals
 
-- `trap action condition...` with `EXIT`/`0` and signal names (with or without `SIG`) or numbers:
-  `HUP INT QUIT ILL ABRT FPE KILL USR1 SEGV USR2 PIPE ALRM TERM CHLD CONT STOP WINCH`. Numbers are
-  those of the running system (std's generated `sys.signalnums` table).
+- `trap action condition...` with `EXIT`/`0` and signal names (with or without `SIG`) or numbers.
+  Names and numbers are those of the running system (std `sys.sysinfo`, generated from the
+  standard's signal table).
 - An action runs between commands, never inside a signal handler (the handler only records the
   signal). A signal that arrives while a foreground utility runs is handled after it finishes.
 - `trap '' sig` ignores the signal and the ignoring is inherited by utilities; `trap - sig`
   restores the default. Subshells reset traps that have actions. `KILL` and `STOP` cannot be
   trapped. The `EXIT` action runs once, with `$?` the exit status, also when the shell exits
   because of an error.
-- Asynchronous lists ignore `SIGINT` and read standard input from `/dev/null`.
+- Without job control, asynchronous lists ignore `SIGINT` and `SIGQUIT` and read standard input
+  from `/dev/null`.
 
 ## Limits
 
@@ -96,13 +163,21 @@ Command substitutions inherit `-e`.
   as "nesting too deep" with status 2.
 - Function and `.` nesting: 1000 levels.
 - 64 saved descriptors per redirection scope.
-- Not implemented: `times`, `kill`, `fc`, `jobs`, `bg`, `fg`, `ulimit`, `hash`, `LINENO`, and
-  detecting signals ignored when the shell started.
+- 512 processes per job are tracked; 4096 nested redirection scopes are restored after an
+  interactive error.
+- Not implemented: `times`, `fc`, `hash`, `LINENO`, history and line editing, and detecting
+  signals ignored when the shell started.
 
 ## Verification
 
 `cx apps/cxsh/tests/check-cxsh.cx --` builds cxsh and runs a table of cases whose expected output
 comes from the standard's text, plus generated cases (a script read from standard input, script
 file operands, deep nesting and the nesting cap, a 60-stage pipeline, a 200 KB here-document, a
-5000-iteration loop). When `/bin/dash` exists the table also runs with it and differences are
-printed as `RECORD` lines only.
+5000-iteration loop, an interactive shell reading a pipe with `-i`). When `/bin/dash` exists the
+table also runs with it and differences are printed as `RECORD` lines only.
+
+`cx apps/cxsh/tests/check-cxsh-pty.cx --` starts cxsh as the leader of a new session on a fresh
+pseudo-terminal and types to it: interactive detection and `-m` by default, `PS1`/`PS2`, errors
+returning to the prompt, `^D`, `^Z` with `jobs`/`bg`/`fg` and the terminal's foreground group,
+`kill %1` on a stopped job with `wait %1`, `^C` reaching the job and not the shell, a background
+write stopped by `SIGTTOU` under `stty tostop`, and `-e` ending an interactive shell.
