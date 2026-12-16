@@ -11,7 +11,7 @@ create them with `openssl` at test time (R1).
   2001-01-01.
 - Keys are named `*-TEST-ONLY.key` and start with a TEST-ONLY header line. They are public.
   Never use them to protect anything.
-- Rebuild a set with `cx -run tools/gen-tls-fixtures.cx -- --write <set>` (identity, explicit-ca, purpose). This is a
+- Rebuild a set with `cx -run tools/gen-tls-fixtures.cx -- --write <set>` (identity, explicit-ca, purpose, nc). This is a
   development-time tool that needs `openssl`; CI never runs it. Commit the whole set,
   `MANIFEST.tsv` included.
 - `tools/check-tls-fixtures.cx` (a static gate) refuses each of the following:
@@ -31,3 +31,4 @@ Sets:
 | `identity` | `pkgs/http/fixtures/replay-https-identity.cx`, `pkgs/http/check-tlsconn-alpn.cx` (cn-ip.pem), `pkgs/http/check-https.cx` (dns.pem, wrong-dns.pem) |
 | `explicit-ca` | `pkgs/http/fixtures/replay-https-explicit-ca.cx` (ca.pem, leaf.pem, other.pem, the RSA size-boundary certificates) |
 | `purpose` | `pkgs/http/fixtures/replay-https-purpose.cx` (key usage, extended key usage, unknown extensions, expired leaf and anchor, path lengths) |
+| `nc` | `pkgs/http/fixtures/replay-https-name-constraints.cx` (nameConstraints policies of the root, malformed policies, constrained intermediates, the leaves they apply to) |
