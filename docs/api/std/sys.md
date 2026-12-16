@@ -3157,7 +3157,7 @@ Run FN(sig) when SIG arrives, from the kernel or sy_raise. FN must not be 0 (use
 sy_sig_default/sy_sig_ignore). 0, or -errno: -EINVAL for a bad number, SIGKILL or SIGSTOP;
 -ENOSYS where handlers cannot be entered (macOS, Windows). The previous handler is replaced.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L409)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L410)
 
 ### sy_sig_default
 
@@ -3167,7 +3167,7 @@ int sy_sig_default(int sig)
 
 Give SIG its default action back. 0, or -errno (-EINVAL for a bad number or SIGKILL/SIGSTOP).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L424)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L425)
 
 ### sy_sig_ignore
 
@@ -3177,7 +3177,7 @@ int sy_sig_ignore(int sig)
 
 Ignore SIG (SIGPIPE: a write to a closed pipe then returns -EPIPE). 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L433)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L434)
 
 ### sy_sig_poll
 
@@ -3188,7 +3188,7 @@ int sy_sig_poll(void)
 Dispatch any deferred signals recorded by the Windows console control callback on the
 calling (main) thread. Returns count of handlers invoked (always 0 on Unix).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L457)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L458)
 
 ### sy_raise
 
@@ -3199,7 +3199,7 @@ int sy_raise(int sig)
 Send SIG to this process through the kernel (its handler, if any, has run when this returns,
 unless SIG is blocked, e.g. inside its own handler). 0, or -errno; -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L461)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L462)
 
 ### sy_atexit
 
@@ -3212,7 +3212,7 @@ at most 32). The prelude atexit cannot serve here: its table is one per unit, an
 unit that calls exit() runs its own. Not run on exit() called from another unit, _exit,
 or death by a signal. 0, -EINVAL for 0, -ENOMEM when full.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L481)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L482)
 
 ### sy_exit
 
@@ -3223,7 +3223,7 @@ void sy_exit(int code)
 Run the sy_atexit handlers, then exit(CODE). Streams the caller opened with fopen in its own
 unit are not flushed by this unit's exit: fflush them first.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L491)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sig.cx#L492)
 
 ## sys.signalnums
 
