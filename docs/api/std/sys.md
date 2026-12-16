@@ -302,7 +302,7 @@ Source: [`std/sys/fd.cx`](../../../std/sys/fd.cx) · explicit exports (`std/api.
 int sy_dup(int fd)
 ```
 
-Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fd.cx#L41)
+Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fd.cx#L37)
 
 ### sy_dup2
 
@@ -310,7 +310,7 @@ Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/
 int sy_dup2(int oldfd, int newfd)
 ```
 
-Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `std/sys/tests/check-dup2.cx` · [source](../../../std/sys/fd.cx#L45)
+Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `std/sys/tests/check-dup2.cx` · [source](../../../std/sys/fd.cx#L41)
 
 ## sys.ffi
 
@@ -4374,7 +4374,7 @@ Source: [`std/sys/winbridge.cx`](../../../std/sys/winbridge.cx) · explicit expo
 unsigned long long sy_win_addr0(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L213)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L217)
 
 ### sy_win_addr1
 
@@ -4382,7 +4382,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_addr1(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L214)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L218)
 
 ### sy_win_addr3
 
@@ -4390,7 +4390,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_addr3(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L215)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L219)
 
 ### sy_win_hostcall
 
@@ -4398,7 +4398,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_hostcall(unsigned long long fn, const void *args, int argc)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L216)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L220)
 
 ### sy_win_hostcall12
 
@@ -4406,7 +4406,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_hostcall12(unsigned long long fn, const void *args, int argc)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L217)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L221)
 
 ### sy_win_sym
 
@@ -4414,7 +4414,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_sym(const char *name)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L218)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L222)
 
 ### sy_win_call4
 
@@ -4422,7 +4422,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_call4(unsigned long long fn, unsigned long long a0, unsigned long long a1, unsigned long long a2, unsigned long long a3)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L219)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L223)
 
 ### sy_win_fail
 
@@ -4430,7 +4430,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_fail(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L220)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L224)
 
 ### sy_win_ft2unix
 
@@ -4438,7 +4438,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 long sy_win_ft2unix(const void *ft_ptr)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L221)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L225)
 
 ### sy_win_dup
 
@@ -4446,7 +4446,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_dup(int fd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L222)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L226)
 
 ### sy_win_fd_handle
 
@@ -4454,7 +4454,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_fd_handle(int fd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L223)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L227)
 
 ### sy_win_dup2
 
@@ -4462,7 +4462,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_dup2(int fd, int nfd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-dup2.cx` · [source](../../../std/sys/winbridge.cx#L224)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-dup2.cx` · [source](../../../std/sys/winbridge.cx#L228)
 
 ### sy_win_environ
 
@@ -4470,4 +4470,4 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/te
 char **sy_win_environ(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L225)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L229)
