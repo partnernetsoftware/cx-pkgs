@@ -3812,7 +3812,7 @@ Non-blocking RFC 8446 TLS 1.3 server transport with x25519/secp256r1 key exchang
 void px_tlss_init(px_tls_srv *s, const px_tls_cred *cred)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L790)
+[source](../../../pkgs/proxy/tlsserver.cx#L795)
 
 ### px_tlss_set_groups
 
@@ -3823,7 +3823,18 @@ int px_tlss_set_groups(px_tls_srv *s, const unsigned *groups, int n)
 Key exchange preference: N (1 or 2) of 0x001d (x25519) and 0x0017 (secp256r1), most preferred
 first. A client without a share for any of them but supporting one gets a HelloRetryRequest.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L801)
+[source](../../../pkgs/proxy/tlsserver.cx#L806)
+
+### px_tlss_set_suite
+
+```c
+int px_tlss_set_suite(px_tls_srv *s, int suite)
+```
+
+Cipher suite preference: SUITE (PX_TLSS_SUITE_AES128_GCM or PX_TLSS_SUITE_CHACHA20) is chosen
+whenever the client offers it; 0 restores the client's order (the default).
+
+[source](../../../pkgs/proxy/tlsserver.cx#L820)
 
 ### px_tlss_set_alpn_list
 
@@ -3834,7 +3845,7 @@ int px_tlss_set_alpn_list(px_tls_srv *s, const char *const *protos, int n)
 Strict ALPN: N (1..4) protocols, most preferred first, each 1..31 bytes. The first one the client
 offers is selected; a client offering ALPN without any of them gets no_application_protocol.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L815)
+[source](../../../pkgs/proxy/tlsserver.cx#L829)
 
 ### px_tlss_set_hooks
 
@@ -3842,7 +3853,7 @@ offers is selected; a client offering ALPN without any of them gets no_applicati
 void px_tlss_set_hooks(px_tls_srv *s, const unsigned char srv_priv[32], const unsigned char srv_rand[32])
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L831)
+[source](../../../pkgs/proxy/tlsserver.cx#L845)
 
 ### px_tlss_set_alpn
 
@@ -3850,7 +3861,7 @@ void px_tlss_set_hooks(px_tls_srv *s, const unsigned char srv_priv[32], const un
 void px_tlss_set_alpn(px_tls_srv *s, const char *proto)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L838)
+[source](../../../pkgs/proxy/tlsserver.cx#L852)
 
 ### px_tlss_free
 
@@ -3858,7 +3869,7 @@ void px_tlss_set_alpn(px_tls_srv *s, const char *proto)
 void px_tlss_free(px_tls_srv *s)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L850)
+[source](../../../pkgs/proxy/tlsserver.cx#L864)
 
 ### px_tlss_feed_net
 
@@ -3875,7 +3886,7 @@ Feed raw TCP bytes from client.
 - During OPEN: decrypts application_data records into app_out (*app_len); handles close_notify.
 Returns 0 on progress/need-more-data, or negative PX_TLSS_ERR_* / -errno on fatal error.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L863)
+[source](../../../pkgs/proxy/tlsserver.cx#L877)
 
 ### px_tlss_seal_app
 
@@ -3883,7 +3894,7 @@ Returns 0 on progress/need-more-data, or negative PX_TLSS_ERR_* / -errno on fata
 long px_tlss_seal_app(px_tls_srv *s, const unsigned char *plain, long len, unsigned char *out, long out_cap)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L1102)
+[source](../../../pkgs/proxy/tlsserver.cx#L1116)
 
 ### px_tlss_seal_close
 
@@ -3891,7 +3902,7 @@ long px_tlss_seal_app(px_tls_srv *s, const unsigned char *plain, long len, unsig
 long px_tlss_seal_close(px_tls_srv *s, unsigned char *out, long out_cap)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L1119)
+[source](../../../pkgs/proxy/tlsserver.cx#L1133)
 
 ### Constants and types
 
