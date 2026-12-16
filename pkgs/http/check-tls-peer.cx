@@ -23,6 +23,8 @@
 
 static const char *g_cx;
 static char g_reply_path[4096];
+static char g_events_path[4096];   /* the peer's stdout: Windows spawn has no pipes */
+static int g_stdin_pipe;           /* the next peer_start gives the peer a stdin pipe (p->c.in_fd) */
 static const char g_reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npeer body";
 
 typedef struct { sy_child_t c; int port; char out[4096]; long n; } peer_t;
@@ -45,6 +47,18 @@ static long peer_read(peer_t *p) {
     return got;
 }
 
+/* The peer writes its stdout to g_events_path and p->c.out_fd reads that file, so peer_read
+   also returns 0 while nothing new has been written. Read until a line arrives, the peer exits
+   (the child keeps its exit status for peer_finish), or UNTIL. */
+static void peer_wait_line(peer_t *p, long until) {
+    sy_exit_t st;
+    while (sy_now_ms() < until && !strchr(p->out, '\n')) {
+        if (peer_read(p) > 0) continue;
+        if (sy_proc_try_wait(&p->c, &st) == 1) { while (peer_read(p) > 0) {} return; }
+        sy_sleep_ms(10);
+    }
+}
+
 /* Start the peer with ARGS (NULL-terminated); 0 once it printed its port. */
 static int peer_start(peer_t *p, const char *const *args) {
     char *av[32];
@@ -57,7 +71,14 @@ static int peer_start(peer_t *p, const char *const *args) {
     av[i] = 0;
     sy_spawn_init(&sp);
     sp.argv = av; sp.out_fd = SY_STDIO_PIPE; sp.err_fd = SY_STDIO_NULL;
+    sp.out_fd = sy_open(g_events_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int rfd = sy_open(g_events_path, O_RDONLY, 0);
+    if (g_stdin_pipe) sp.in_fd = SY_STDIO_PIPE;
+    if (sp.out_fd < 0 || rfd < 0) { if (sp.out_fd >= 0) sy_close(sp.out_fd); if (rfd >= 0) sy_close(rfd); return -1; }
     if (sy_proc_spawn(&sp, &p->c) != 0) return -1;
+    sy_close(sp.out_fd);
+    p->c.out_fd = rfd;
+    peer_wait_line(p, until);
     while (sy_now_ms() < until && !strchr(p->out, '\n') && peer_read(p) > 0) {}
     if (strncmp(p->out, "PORT ", 5) != 0) return -1;
     p->port = atoi(p->out + 5);
@@ -67,6 +88,7 @@ static int peer_start(peer_t *p, const char *const *args) {
 /* Read the rest of the peer's stdout and its exit code. */
 static int peer_finish(peer_t *p) {
     sy_exit_t st;
+    sy_proc_wait(&p->c, &st);   /* the file holds all the peer wrote once it exited */
     while (p->n < (long)sizeof p->out - 1 && peer_read(p) > 0) {}
     sy_close(p->c.out_fd);
     if (sy_proc_wait(&p->c, &st) != 0 || !st.exited) return -1;
@@ -113,6 +135,20 @@ out:
 
 static int has(const peer_t *p, const char *s) { return strstr(p->out, s) != 0; }
 
+#ifndef _WIN32
+/* The client of the --stdin-app case, in a child (the parent feeds the peer's stdin meanwhile). The
+   child first closes its copy of the peer's stdin pipe, or the peer would never see the end of it. */
+static int stream_client(void *arg) {
+    peer_t *p = arg;
+    int port = p->port;
+    char body[256], alpn[32];
+    sy_close(p->c.in_fd);
+    int rc = client("127.0.0.1", port, "localhost", 1, 0, "POST /s HTTP/1.1\r\nHost: stream.test\r\n\r\nupload", body,
+                    sizeof body, alpn);
+    return rc == 0 && tx_eqz(body, "first second") ? 0 : 1;
+}
+#endif
+
 /* A ClientHello record (AES-128-GCM, ecdsa_secp256r1_sha256, groups x25519 and secp256r1) with server
    name SNI and one key share of GROUP (32 or 65 bytes in SHARE). */
 static long hello(unsigned char *r, const char *sni, unsigned group, const unsigned char *share, int slen) {
@@ -153,6 +189,7 @@ int main(void) {
         if (!tmp || !*tmp) tmp = sy_env("TEMP");
         if (!tmp || !*tmp) tmp = "/tmp";
         cx_fmt(g_reply_path, sizeof g_reply_path, "%s/tls-peer-reply-%d.txt", tmp, sy_pid());
+        cx_fmt(g_events_path, sizeof g_events_path, "%s/tls-peer-events-%d.txt", tmp, sy_pid());
         fd = sy_open(g_reply_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         tk_ok(fd >= 0 && sy_write_all(fd, g_reply, (long)sizeof g_reply - 1) == 0, "reply-file");
         if (fd >= 0) sy_close(fd);
@@ -236,6 +273,39 @@ int main(void) {
         code = peer_finish(&p);
         tk_ok(rc == 0 && code == 0 && has(&p, "HELLO n=1 sni=(absent) retry=0 "), "ipv6-without-sni");
     }
+#ifndef _WIN32
+    /* --stdin-app: what the driver writes to the peer's stdin reaches the client as application data,
+       the end of stdin ends the connection with close_notify; the client's bytes go to --app-out */
+    {
+        char out_path[4200];
+        const char *a[] = {"--cert", ID "dns.pem", "--key", ID "leaf-TEST-ONLY.key", "--stdin-app", "yes",
+                           "--app-out", out_path, 0};
+        int fds[2] = {-1, -1}, pid = -1, ok_child = 0, exited = 0, ccode = -1;
+        size_t an = 0;
+        char *app = 0;
+        cx_fmt(out_path, sizeof out_path, "%s.app", g_events_path);
+        g_stdin_pipe = 1;
+        rc = peer_start(&p, a);
+        g_stdin_pipe = 0;
+        if (rc == 0 && (pid = sy_fork_session(stream_client, &p, fds)) > 0) {
+            long until = sy_now_ms() + 8000;
+            while (sy_now_ms() < until && !has(&p, "REQUEST n=1 ")) { if (!peer_read(&p)) sy_sleep_ms(10); }
+            sy_write_all(p.c.in_fd, "first ", 6);
+            sy_sleep_ms(50);
+            sy_write_all(p.c.in_fd, "second", 6);
+            sy_close(p.c.in_fd);
+            ok_child = sy_wait_status(pid, 0, &exited, &ccode, 0) == pid && exited && ccode == 0;
+            sy_close(fds[0]); sy_close(fds[1]);
+        } else if (p.c.in_fd >= 0) sy_close(p.c.in_fd);
+        code = peer_finish(&p);
+        app = cx_read(out_path, &an);
+        tk_ok(rc == 0 && ok_child && code == 0 && has(&p, "REQUEST n=1 bytes=45 host=stream.test\n") &&
+              has(&p, "END n=1 server_flight=1 client_records=1 client_close_notify=0 close_notify=1\n") &&
+              app && an == 45 && !strncmp(app + 39, "upload", 6), "stdin-app-stream");
+        free(app);
+        sy_unlink(out_path);
+    }
+#endif
     /* usage refusals exit 2 without a port */
     {
         static const char *const bad[][8] = {
@@ -252,5 +322,6 @@ int main(void) {
         tk_ok(ok, "usage-refusals-exit-2");
     }
     sy_unlink(g_reply_path);
+    sy_unlink(g_events_path);
     return tk_end("TLS_PEER", 0);
 }

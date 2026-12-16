@@ -26,6 +26,16 @@
  *   --request-out FILE   the request header block of the last answered connection is written to FILE
  *   --close-notify no    after the reply the connection ends without close_notify (a bare end of
  *                        connection, as a truncation an attacker can cause); default yes
+ * Streaming (for the deadline suites; as s_server -quiet -no_ign_eof):
+ *   --stdin-app yes      after the handshake, what arrives on stdin is sent as application data, one
+ *                        record per read; at the end of stdin the connection ends with close_notify
+ *                        (or without it, --close-notify no). The client's request header block is
+ *                        reported as above; no --reply is sent.
+ *   --app-out FILE       every application data byte the client sends is appended to FILE.
+ *   END n=<i> server_flight=<0|1> client_records=<k> client_close_notify=<0|1> close_notify=<0|1>
+ *                        after each connection: whether the server flight (through Finished) went
+ *                        out, the client's application data records, whether the client sent
+ *                        close_notify, and whether the peer sent it.
  * Exit status: 0 when every accepted connection completed its handshake, 1 otherwise, 2 for usage.
  */
 #pragma cx use mem.bytes
@@ -48,6 +58,22 @@ static char g_req[TP_REQ + 1], g_reply[TP_REPLY];
 static long g_reply_len = -1;
 static const char *g_req_out;   /* --request-out FILE, or 0 */
 static int g_no_notify;         /* --close-notify no */
+static int g_stdin_app;         /* --stdin-app */
+static int g_app_out = -1;      /* --app-out FILE, opened */
+static long g_records;          /* the client's application data records on this connection */
+static int g_notified, g_flight, g_client_notify;
+
+/* Records whose outer type is application data in the first N bytes of g_in, whole ones only. */
+static long app_records(long n) {
+    long p = 0, k = 0;
+    while (p + 5 <= n) {
+        long len = 5 + (((long)g_in[p + 3] << 8) | g_in[p + 4]);
+        if (p + len > n) break;
+        if (g_in[p] == 23) k++;
+        p += len;
+    }
+    return k;
+}
 
 /* sy_readable has no Windows branch; sy_poll covers sockets on every target. */
 static int sock_ready(int fd, long ms) {
@@ -111,6 +137,65 @@ static void hello_sni(const unsigned char *r, long n, char *out, long cap) {
     }
 }
 
+/* After the handshake with --stdin-app; HAVE bytes are waiting in g_in and APPN bytes of the client's
+   application data, decrypted with its Finished, in g_app. Forwards stdin to the client and the
+   client's application data to --app-out (and its request header block to a REQUEST line) until
+   stdin ends, the client closes, or DEADLINE (sy_now_ms). */
+static void stream_app(int fd, int idx, px_tls_srv *srv, long have, long appn, long deadline) {
+    char line[640], host[256];
+    long req = 0;
+    int asked = 0, fresh = have > 0, early = appn > 0;
+    g_records += early;
+    while (sy_now_ms() < deadline) {
+        sy_pollfd_t p[2];
+        long cons = 0, txn = 0, got, n;
+        int rc;
+        if (early) { early = 0; goto data; }
+        appn = 0;
+        p[0].fd = fd; p[0].events = SY_POLLIN; p[0].revents = 0;
+        p[1].fd = 0; p[1].events = SY_POLLIN; p[1].revents = 0;
+        if (!fresh && sy_poll(p, 2, 50) <= 0) continue;
+        if (p[1].revents) {
+            got = sy_read(0, (char *)g_app, 16000);
+            if (got <= 0) {                               /* the end of stdin ends the connection */
+                n = g_no_notify ? 0 : px_tlss_seal_close(srv, g_tx, (long)sizeof g_tx);
+                if (n > 0 && !send_all(fd, g_tx, n)) g_notified = 1;
+                return;
+            }
+            n = px_tlss_seal_app(srv, g_app, got, g_tx, (long)sizeof g_tx);
+            if (n <= 0 || send_all(fd, g_tx, n)) return;
+        }
+        if (!p[0].revents && !fresh) continue;
+        if (p[0].revents) {
+            got = sy_recv(fd, g_in + have, (long)sizeof g_in - have);
+            if (got <= 0) return;
+            have += got;
+        }
+        fresh = 0;
+        rc = px_tlss_feed_net(srv, g_in, have, &cons, g_tx, (long)sizeof g_tx, &txn, g_app, (long)sizeof g_app, &appn);
+        send_all(fd, g_tx, txn);
+        if (rc != 0) return;
+        g_records += app_records(cons) - (srv->peer_eof ? 1 : 0);   /* close_notify is a record too */
+        mm_move(g_in, (long)sizeof g_in, g_in + cons, have - cons);
+        have -= cons;
+    data:
+        if (appn > 0 && g_app_out >= 0) sy_write_all(g_app_out, g_app, appn);
+        if (appn > 0 && !asked) {
+            long room = TP_REQ - req, k = appn > room ? room : appn;
+            mm_copy(g_req + req, room + 1, g_app, k);
+            req += k;
+            g_req[req] = 0;
+            if (strstr(g_req, "\r\n\r\n")) {
+                asked = 1;
+                host_of(host, sizeof host);
+                cx_fmt(line, sizeof line, "REQUEST n=%d bytes=%ld host=%s\n", idx, req, host);
+                say(line);
+            }
+        }
+        if (srv->peer_eof) { g_client_notify = 1; return; }
+    }
+}
+
 /* One connection: handshake, then (with --reply) read the request header block and answer it.
    Returns 0 when the handshake completed. */
 static int serve(int fd, int idx, const px_tls_cred *cred, const unsigned *groups, int ng,
@@ -120,6 +205,7 @@ static int serve(int fd, int idx, const px_tls_cred *cred, const unsigned *group
     int rc = 0, said_hello = 0, answered = 0;
     char line[640], host[256], sni1[256], sni[256] = "(absent)", cur[256];
     tx_copy(sni1, sizeof sni1, "(no retry)", 10);
+    g_records = 0; g_notified = 0; g_flight = 0; g_client_notify = 0;
     px_tlss_init(&srv, cred);
     if (ng > 0) px_tlss_set_groups(&srv, groups, ng);
     if (na > 0) px_tlss_set_alpn_list(&srv, alpn, na);
@@ -133,6 +219,7 @@ static int serve(int fd, int idx, const px_tls_cred *cred, const unsigned *group
         if (srv.state == PX_TLSS_WAIT_CH) hello_sni(g_in, have, cur, sizeof cur);
         rc = px_tlss_feed_net(&srv, g_in, have, &cons, g_tx, (long)sizeof g_tx, &txn, g_app, (long)sizeof g_app, &appn);
         send_all(fd, g_tx, txn);              /* a fatal alert comes with its error code */
+        if (srv.state == PX_TLSS_WAIT_CFIN || srv.state == PX_TLSS_OPEN) g_flight = 1;
         if (cur[0] && (cons > 0 || rc != 0)) { /* a hello was handled: the first becomes sni1 on a retry */
             if (rc == 0 && srv.state == PX_TLSS_WAIT_CH && srv.hrr_sent) tx_copy(sni1, sizeof sni1, cur, tx_len(cur, 255));
             else tx_copy(sni, sizeof sni, cur, tx_len(cur, 255));
@@ -149,6 +236,10 @@ static int serve(int fd, int idx, const px_tls_cred *cred, const unsigned *group
                    srv.negotiated_alpn[0] ? srv.negotiated_alpn : "(none)",
                    !srv.hrr_sent ? "-" : srv.hrr_group == 0x0017U ? "p256" : "x25519");
             say(line);
+            if (g_stdin_app) {
+                stream_app(fd, idx, &srv, have, appn, deadline);
+                break;
+            }
             if (g_reply_len < 0) break;
         }
         if (appn > 0 && !answered) {
@@ -179,6 +270,9 @@ static int serve(int fd, int idx, const px_tls_cred *cred, const unsigned *group
                srv.hrr_sent, sni1);
         say(line);
     }
+    cx_fmt(line, sizeof line, "END n=%d server_flight=%d client_records=%ld client_close_notify=%d close_notify=%d\n",
+           idx, g_flight, g_records, g_client_notify, g_notified);
+    say(line);
     px_tlss_free(&srv);
     return said_hello ? 0 : 1;
 }
@@ -215,13 +309,19 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[i], "--accept-ms")) accept_ms = atol(argv[i + 1]);
         else if (tx_eqz(argv[i], "--reply")) reply = argv[i + 1];
         else if (tx_eqz(argv[i], "--request-out")) g_req_out = argv[i + 1];
+        else if (tx_eqz(argv[i], "--app-out")) {
+            g_app_out = sy_open(argv[i + 1], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (g_app_out < 0) break;
+        }
         else if (tx_eqz(argv[i], "--close-notify") && (tx_eqz(argv[i + 1], "yes") || tx_eqz(argv[i + 1], "no")))
             g_no_notify = tx_eqz(argv[i + 1], "no");
+        else if (tx_eqz(argv[i], "--stdin-app") && tx_eqz(argv[i + 1], "yes")) g_stdin_app = 1;
         else break;
     }
     if (i != argc || !cert || !key || accept_n < 1 || accept_n > 64 || accept_ms < 100 || accept_ms > 30000) {
         sy_eprintf("usage: tls-peer --cert PEM --key KEY [--host H] [--groups G] [--alpn P,..] [--naccept N] "
                    "[--request-out FILE] [--close-notify yes|no] "
+                   "[--stdin-app yes] [--app-out FILE] "
                    "[--accept-ms MS] [--reply FILE]\n");
         return 2;
     }
