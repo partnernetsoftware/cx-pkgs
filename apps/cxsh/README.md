@@ -11,9 +11,12 @@ cx build apps/cxsh/cxsh.cx -o cxsh
 ./cxsh [-efimnuvx] [-o option]... -s [arg...]
 ```
 
-**POSIX systems only.** cxsh runs on Linux and macOS. On Windows it still refuses at start; the
-Windows port runs subshells by re-executing cxsh with a state file (see Subshells), and is not
-finished yet. Job control and the terminal handling are tested on Linux; on
+**Systems.** cxsh runs on Linux, macOS and Windows. Windows has no fork: utilities start
+through `sy_proc_spawn` on the shell's descriptors 0-2 with the redirections applied around the
+start (descriptors above 2 are not passed), every subshell re-executes cxsh with a state file
+(see Subshells), and there is no job control (`set -m` is refused). `CXSH_SUBSHELL=spawn`
+selects the same no-fork path on POSIX, where `check-cxsh-spawn` runs the whole suite on it.
+Job control and the terminal handling are tested on Linux; on
 macOS they use the same std calls (whose terminal and wait behaviour std checks natively), but
 the cxsh suites have not yet run natively there.
 
