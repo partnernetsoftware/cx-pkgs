@@ -7,6 +7,7 @@
 #pragma cx use crypto.sha256
 #pragma cx use crypto.x509
 #pragma cx use http.httperr
+#pragma cx use sys.roots
 /* x509chain -- PEM root CA bundle loader + X.509 certificate chain & pin verifier
  * (B4 + B3 verification core of the httpc contract).
  *
@@ -48,6 +49,9 @@ typedef struct {
     int cap;
 } HcTrustStore;
 
+/* The system store: a stock one holds about 150 roots in a few hundred KiB. */
+enum { HC_SYS_MAX_ROOTS = 4096, HC_SYS_MAX_BUNDLE = 16 * 1024 * 1024 };
+
 /* Every recognized certificate block, including repeats, can add one anchor. */
 enum {
     HC_CA_MAX_BYTES = 1024 * 1024,
@@ -74,16 +78,17 @@ void hc_trust_free(HcTrustStore *ts) {
     memset(ts, 0, sizeof *ts);
 }
 
+/* 0 when added, 1 when left out (bad size or unparseable), HC_ENOMEM. */
 static int hcx_append_root(HcTrustStore *ts, const unsigned char *der, long derlen) {
     unsigned char *copy;
     cs_x509 parsed;
-    if (derlen <= 0 || derlen > HC_MAX_CERT_DER) return 0;
+    if (derlen <= 0 || derlen > HC_MAX_CERT_DER) return 1;
     copy = (unsigned char *)mm_alloc(derlen);
     if (!copy) return HC_ENOMEM;
     memcpy(copy, der, (size_t)derlen);
     if (cs_x509_parse(copy, derlen, &parsed) != 0) {
         mm_free(copy);
-        return 0; /* skip unparseable/unsupported root in system bundle */
+        return 1;
     }
     if (ts->count >= ts->cap) {
         int ncap = ts->cap ? ts->cap * 2 : 64;
@@ -108,19 +113,29 @@ static long hcx_find_lit(const char *buf, long len, long start, const char *lit)
     return -1;
 }
 
-/* Parse all "-----BEGIN CERTIFICATE-----" blocks from PEM_BYTES into TS.
- * Returns number of parsed root certs added (>= 0), or negative HC_* on error. */
-int hc_trust_load_pem(HcTrustStore *ts, const char *pem_bytes, long pem_len) {
+/* Drop TS->items[from..] (a strict load that failed). */
+static void hcx_truncate(HcTrustStore *ts, int from) {
+    int i;
+    for (i = from; i < ts->count; i++) mm_free(ts->items[i].der);
+    ts->count = from;
+}
+
+/* Parse the "-----BEGIN CERTIFICATE-----" blocks of PEM_BYTES into TS.
+ * Lenient (STRICT 0): a block that does not decode or parse is skipped, and a BEGIN without an
+ * END ends the scan. Strict: either is HC_EPROTO, as is more than HC_SYS_MAX_ROOTS blocks, and TS
+ * is left as it was. Returns the count, or a negative HC_* code. */
+static int hcx_load_pem(HcTrustStore *ts, const char *pem_bytes, long pem_len, int strict) {
     const char *beg_mark = "-----BEGIN CERTIFICATE-----";
     const char *end_mark = "-----END CERTIFICATE-----";
     long beg_len = (long)strlen(beg_mark);
     long end_len = (long)strlen(end_mark);
     long pos = 0;
-    int added = 0;
+    int added = 0, before, blocks = 0, rc = 0;
     char *b64buf = NULL;
     unsigned char *derbuf = NULL;
 
     if (!ts || !pem_bytes || pem_len < 0) return HC_EINVAL;
+    before = ts->count;
     b64buf = (char *)mm_alloc(16384);
     derbuf = (unsigned char *)mm_alloc(HC_MAX_CERT_DER);
     if (!b64buf || !derbuf) {
@@ -135,8 +150,9 @@ int hc_trust_load_pem(HcTrustStore *ts, const char *pem_bytes, long pem_len) {
         if (b < 0) break;
         b += beg_len;
         e = hcx_find_lit(pem_bytes, pem_len, b, end_mark);
-        if (e < 0) break;
+        if (e < 0) { if (strict) rc = HC_EPROTO; break; }
         pos = e + end_len;
+        if (strict && ++blocks > HC_SYS_MAX_ROOTS) { rc = HC_EPROTO; break; }
 
         for (p = b; p < e; p++) {
             char c = pem_bytes[p];
@@ -148,19 +164,67 @@ int hc_trust_load_pem(HcTrustStore *ts, const char *pem_bytes, long pem_len) {
             int dlen = cs_b64_decode(b64buf, blen, derbuf, HC_MAX_CERT_DER);
             if (dlen > 0) {
                 int r = hcx_append_root(ts, derbuf, (long)dlen);
-                if (r < 0) {
-                    mm_free(b64buf);
-                    mm_free(derbuf);
-                    return r;
-                }
-                if (ts->count > 0) added++;
+                if (r < 0 || (r && strict)) { rc = r < 0 ? r : HC_EPROTO; break; }
+                if (r == 0) added++;
+            } else if (strict) {
+                rc = HC_EPROTO;
+                break;
             }
+        } else if (strict) {
+            rc = HC_EPROTO;
+            break;
         }
     }
 
     mm_free(b64buf);
     mm_free(derbuf);
+    if (rc < 0) {
+        if (strict) hcx_truncate(ts, before);
+        return rc;
+    }
     return added;
+}
+
+int hc_trust_load_pem(HcTrustStore *ts, const char *pem_bytes, long pem_len) {
+    return hcx_load_pem(ts, pem_bytes, pem_len, 0);
+}
+
+/* hc_trust_load_pem that refuses instead of skipping: HC_EPROTO, TS unchanged. */
+int hc_trust_load_pem_strict(HcTrustStore *ts, const char *pem_bytes, long pem_len) {
+    return hcx_load_pem(ts, pem_bytes, pem_len, 1);
+}
+
+static int hcx_system_root(void *ud, const unsigned char *der, long n) {
+    return hcx_append_root((HcTrustStore *)ud, der, n) != 0;   /* unparseable or no memory: stop */
+}
+
+/* Add the operating system's trusted roots (sys.roots) to TS: the system PEM bundle where there is
+ * one, else the system store. Every root must parse: a bad block, a BEGIN without an END or a root
+ * crypto.x509 cannot read fails the whole load, so the trust set is never silently smaller.
+ * Returns the number added (> 0); HC_ETRUST_SYSTEM when the store cannot be read, is empty or is
+ * malformed, or this system has no reader; HC_ENOMEM. On an error TS is as before. */
+int hc_trust_load_system(HcTrustStore *ts) {
+    const char *bundle;
+    int before, rc;
+    if (!ts) return HC_EINVAL;
+    before = ts->count;
+    bundle = sy_sys_roots_bundle();
+    if (bundle) {
+        unsigned char *buf = 0;
+        int64_t n = 0;
+        rc = sy_read_file(bundle, &buf, &n, HC_SYS_MAX_BUNDLE);
+        if (rc < 0) return rc == -ENOMEM ? HC_ENOMEM : HC_ETRUST_SYSTEM;
+        /* Must be the strict parse: the lenient one would drop bad roots silently. No test tells
+         * the two apart, because the bundle path is fixed and a stock bundle parses whole. */
+        rc = hc_trust_load_pem_strict(ts, (const char *)buf, (long)n);
+        mm_free(buf);
+    } else {
+        rc = sy_sys_roots(hcx_system_root, ts);
+        if (rc < 0) hcx_truncate(ts, before);
+        else rc = ts->count - before;
+    }
+    if (rc == HC_ENOMEM) return rc;
+    return rc > 0 ? rc : HC_ETRUST_SYSTEM;
 }
 
 /* Load a PEM CA bundle file from disk into TS.
@@ -276,7 +340,7 @@ static int hcx_parse_ca(HcTrustStore *roots, const char *pem, long len) {
             if (nder <= 0) return HC_ECA_PEM;
             int prev = roots->count;
             int rc = hcx_append_root(roots, der, nder);
-            if (rc) return rc;
+            if (rc < 0) return rc;
             if (roots->count != prev + 1) return HC_ECA_PEM;
             active = 0;
         } else if (active) {

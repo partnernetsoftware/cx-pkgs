@@ -283,6 +283,22 @@ Behaviour changes in `net.ws` 0.2.0 (RFC 6455 requirements, a security fix):
   `ws_recv_frame_role(fd, is_server, ...)` does: a server refuses unmasked frames, and a client
   refuses masked frames (sec.5.1).
 
+System trust roots, `http.x509chain` 0.1.4 over the L0 unit `sys.roots`:
+
+- `hc_trust_load_system(&store)` adds the operating system's trusted roots and returns how many;
+  `HC_ETRUST_SYSTEM` when the store cannot be read, is empty, or holds a block or root that does
+  not parse (the store is then left as it was): the trust set is never silently smaller.
+  `hc_trust_load_pem_strict` is that strict parse for any PEM text; `hc_trust_load_pem` and
+  `hc_trust_load_file` still skip what they cannot parse.
+- Linux: the first CA bundle that exists of `/etc/ssl/certs/ca-certificates.crt`,
+  `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`,
+  `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`.
+- macOS: `/etc/ssl/cert.pem`, the root set Apple ships with the system. Admin and user trust
+  settings are not seen: a root distrusted there is still loaded, a root added there is not.
+  Load such roots yourself with `hc_trust_load_file`. Once cx can load Security.framework at run
+  time (planned for v0.5.132), macOS will read the trust settings instead.
+- Windows: `HC_ETRUST_SYSTEM` until the crypt32 ROOT reader lands.
+
 Behaviour changes in `http.https` 0.2.0:
 
 - A chunked body is returned decoded, and every `Transfer-Encoding` field is removed from the
@@ -397,3 +413,7 @@ The following extension packages are mirrored from `unisacc/ext/` and are **plan
   Authority. A server chaining to either failed verification, and `hc_trust_load_file` on a system
   bundle skipped both roots without an error. This was a refusal, never a wrong value. Fixed in
   `crypto.x509` 0.1.2, which accepts exactly that form when it decodes to the same bits.
+- `http.x509chain` 0.1.3 and earlier: `hc_trust_load_pem` and `hc_trust_load_file`, loading into
+  a store that already held a root, counted a skipped block in the returned number. Only the
+  returned count was too high; the roots loaded, and so the trust result, were right. Fixed in
+  `http.x509chain` 0.1.4.
