@@ -99,7 +99,7 @@ Source: [`std/sys/dl.cx`](../../../std/sys/dl.cx) · explicit exports (`std/api.
 int sy_rtld_now(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/dl.cx#L408)
+Errors: `returns-neg-errno-or-null` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/dl.cx#L409)
 
 ### sy_dl_addr
 
@@ -109,7 +109,7 @@ int sy_dl_addr(int slot, unsigned long long *out)
 
 Slot 0 dlopen, 1 dlsym, 2 dlclose, 3 dlerror. The address, or -EINVAL.
 
-Errors: `returns-neg-errno-or-null` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/dl.cx#L411)
+Errors: `returns-neg-errno-or-null` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/dl.cx#L412)
 
 ## sys.dlcall
 
@@ -4339,7 +4339,7 @@ no echo, no line editing, no signal keys, no CR/NL translation, no output
 processing, 8-bit characters, a read returns after 1 byte. Only T changes;
 apply it with sy_tty_set. 0, or -EINVAL.
 
-Errors: `returns-neg-errno` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/tty.cx#L74)
+Errors: `returns-neg-errno` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/tty.cx#L107)
 
 ### sy_tty_size
 
@@ -4351,7 +4351,7 @@ The size of the terminal on FD in character cells. 0, or -errno
 (-ENOTTY: not a terminal, -EBADF: not open). A terminal that reports
 0 x 0 (some ptys before a size is set) gives 0 with ROWS and COLS 0.
 
-Errors: `returns-neg-errno` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/tty.cx#L82)
+Errors: `returns-neg-errno` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/tty.cx#L115)
 
 ### sy_tty_noecho
 
@@ -4363,7 +4363,7 @@ Toggle terminal echo on FD while preserving canonical line editing and all
 other termios flags (for password prompts). ON != 0 disables echo; ON == 0
 re-enables echo. 0 on success, -errno on failure (-ENOTTY, -EBADF, -ENOSYS).
 
-Errors: `returns-neg-errno` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/tty.cx#L91)
+Errors: `returns-neg-errno` · platforms: `linux,macos` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/tty.cx#L124)
 
 ## sys.winbridge
 
