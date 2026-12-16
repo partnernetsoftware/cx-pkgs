@@ -19,7 +19,6 @@ Guide: [`std/sys/README.md`](../../../std/sys/README.md)
 | [`sys.hostid`](#syshostid) | `#pragma cx use sys.hostid` | - | - | - |  |
 | [`sys.inotify`](#sysinotify) | `#pragma cx use sys.inotify` | - | - | - |  |
 | [`sys.io`](#sysio) | `#pragma cx use sys.io` | - | - | - |  |
-| [`sys.kernel`](#syskernel) | `#pragma cx use sys.kernel` | - | - | - |  |
 | [`sys.landlock`](#syslandlock) | `#pragma cx use sys.landlock` | - | - | - | Landlock ABI 1 filesystem rules. |
 | [`sys.mem`](#sysmem) | `#pragma cx use sys.mem` | - | - | - |  |
 | [`sys.net`](#sysnet) | `#pragma cx use sys.net` | - | - | - |  |
@@ -1117,56 +1116,6 @@ FD_CLOEXEC on FD on (ON != 0) or off: F_GETFD then F_SETFD. 0, or -errno
 (-EBADF for a closed fd; -ENOSYS on Windows).
 
 Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L121)
-
-## sys.kernel
-
-Source: [`std/sys/kernel.cx`](../../../std/sys/kernel.cx) · explicit exports (`std/api.tsv`)
-
-### sy_kernel_blob_load
-
-```c
-int sy_kernel_blob_load(const unsigned char *bytes, long n, int want, uint64_t service, SyKernelBlob *out)
-```
-
-The caller authenticates the blob and owns the sealed mapping on success.
-
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/kernel.cx#L88)
-
-### sy_kernel_blob_drop
-
-```c
-void sy_kernel_blob_drop(SyKernelBlob *blob)
-```
-
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/kernel.cx#L113)
-
-### sy_kernel_blob_call1
-
-```c
-int64_t sy_kernel_blob_call1(const SyKernelBlob *blob, uint64_t arg)
-```
-
-Call an authenticated blob with one machine word through the native ABI bridge.
-
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/kernel.cx#L131)
-
-### core_run
-
-```c
-int core_run(const CoreModel *m, unsigned char *input, int inputn, const char *src, I maxsteps, CoreResult *result)
-```
-
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/kernel.cx#L194)
-
-### Constants and types
-
-| Name | Kind | Definition | Note |
-| --- | --- | --- | --- |
-| `I` | type | `typedef int64_t I` | The assembly execution kernel behind the core_run interface of cx/core/execute.cx. |
-| `Buf` | type | `typedef struct { unsigned char *b; I *at; int n, cap; } Buf` |  |
-| `CoreModel` | type | `typedef struct CoreModel` |  |
-| `CoreResult` | type | `typedef struct { Buf out, err; const char *reason; int reason_n; I steps; } CoreResult` |  |
-| `SyKernelBlob` | type | `typedef struct SyKernelBlob` |  |
 
 ## sys.landlock
 
