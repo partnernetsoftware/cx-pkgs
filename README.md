@@ -18,6 +18,14 @@ English | [中文](README_zh.md)
   - `log.*`: `errormon` (severity classifier, alert mapper, and JSONL error logger)
 - **L2 community / industry extensions** (opening later): vertical-domain packages, all registered in `index.tsv`.
 
+## API reference
+
+[`docs/api/`](docs/api/README.md) is the API reference for `std/` and `pkgs/`: one Markdown page per
+package plus `docs/api/index.tsv`, the index openc99.com/docs searches. It is generated from the
+sources: a function's doc is the comment block directly above its definition, its first sentence
+the summary. After changing an API run `cx tools/gen-api-docs.cx -- --write`; CI (tests-wired)
+runs `--check` and fails on drift.
+
 ## Fact table and verification
 
 - Single package index: `index.tsv` (`pkg / ver / tier / min_core / sha256 / path / deps / desc`).
