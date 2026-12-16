@@ -738,7 +738,7 @@ int sy_rename(const char *from, const char *to)
 
 Rename FROM to TO. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1046)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1047)
 
 ### sy_unlink
 
@@ -748,7 +748,7 @@ int sy_unlink(const char *path)
 
 Unlink PATH. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1052)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1053)
 
 ### sy_rmdir
 
@@ -760,7 +760,7 @@ Remove the empty directory PATH (Rust std::fs::remove_dir). 0, or -errno:
 -EINVAL for an empty argument, -ENOTEMPTY / -EEXIST / -ENOTDIR from the
 prelude rmdir.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1061)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1062)
 
 ### sy_symlink
 
@@ -771,7 +771,7 @@ int sy_symlink(const char *target, const char *link)
 Make LINK a symbolic link holding TARGET (not checked: a dangling link is allowed).
 0, or -errno: -EINVAL for an empty argument, -EEXIST when LINK exists; -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1081)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1082)
 
 ### sy_readlink
 
@@ -785,7 +785,7 @@ may NUL-terminate at the returned length when it is < CAP.  Returns the target
 byte length, or -errno: -EINVAL for an empty/null argument, -EINVAL for a null
 DST or non-positive CAP, -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1107)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1108)
 
 ### sy_exists
 
@@ -799,7 +799,7 @@ other failure (ENOTDIR, EACCES, ...) and for an empty PATH: those are not
 and every other L0 function answer "0 means success", so `sy_exists(p) == 0`
 asks for "absent" and reads as the opposite of what it looks like.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1133)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1134)
 
 ### sy_access
 
@@ -811,7 +811,7 @@ Test PATH's accessibility for MODE (R_OK|W_OK|X_OK or F_OK, the prelude's flags;
 Rust std::fs::metadata's permission half).  0 when accessible, -errno otherwise
 (-ENOENT absent, -EACCES denied).  -EINVAL for an empty PATH.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1153)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1154)
 
 ### sy_mkdir_all
 
@@ -823,7 +823,7 @@ mkdir -p (Rust create_dir_all; Node mkdir recursive).  Every missing ancestor is
 0 (an existing directory counts), -ENOTDIR when PATH or an ancestor exists and is not a directory,
 else -errno.  Both '/' and (Windows) '\\' separate components; platform root prefix is skipped.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1177)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1178)
 
 ### sy_read_file
 
@@ -835,7 +835,7 @@ Read all of PATH into a new buffer (*OUT, free with mm_free; one 0 byte follows 
 counted in *N).  MAX > 0 bounds the size: a larger file is -EFBIG, nothing allocated.  -errno
 otherwise; -ENOMEM when the buffer cannot be had.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1209)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1210)
 
 ### sy_write_file
 
@@ -845,7 +845,7 @@ int sy_write_file(const char *path, const void *buf, int64_t n, int mode)
 
 Create or truncate PATH (MODE when created) and write N bytes.  0, or -errno.  Not atomic.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1274)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1275)
 
 ### sy_append_file
 
@@ -855,7 +855,7 @@ int sy_append_file(const char *path, const void *buf, int64_t n, int mode)
 
 Append N bytes to PATH, creating it with MODE.  0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1279)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1280)
 
 ### sy_write_atomic
 
@@ -866,7 +866,7 @@ int sy_write_atomic(const char *path, const void *buf, int64_t n, int mode)
 Replace PATH with N bytes: write a sibling temporary, fsync, rename over PATH.  On failure PATH is
 untouched and the temporary is removed.  0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1309)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1310)
 
 ### sy_mkdtemp
 
@@ -877,7 +877,7 @@ int sy_mkdtemp(const char *dir, const char *prefix, char *path, int cap)
 Make a fresh directory (mode 0700) DIR/PREFIXxxxxxxxx and write its path into PATH (CAP bytes).
 0, -ERANGE when PATH is too small, else -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1332)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1333)
 
 ### sy_privdir_open
 
@@ -889,7 +889,7 @@ Open (and optionally create) a private directory by walking components without
 following symlinks/reparse points and verifying owner + 0700 / private ACL.
 Returns a directory handle/fd (>= 0), or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2013)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2014)
 
 ### sy_privdir_open_file
 
@@ -900,7 +900,7 @@ int sy_privdir_open_file(int dirfd, const char *name, int write_mode)
 Open a single-component regular file inside a capability directory handle.
 write_mode: 0=read-only existing, 1=read-write/create, 2=exclusive create.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2020)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2021)
 
 ### sy_privdir_publish
 
@@ -910,7 +910,7 @@ int sy_privdir_publish(int dirfd, const char *tmpname, const char *dstname)
 
 Atomically replace DSTNAME with TMPNAME inside the capability directory DIRFD.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2026)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2027)
 
 ### sy_privdir_unlink
 
@@ -920,7 +920,7 @@ int sy_privdir_unlink(int dirfd, const char *name)
 
 Unlink a single-component entry NAME inside the capability directory DIRFD.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2032)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2033)
 
 ### Constants and types
 
