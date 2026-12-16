@@ -51,8 +51,6 @@ stale or doubled close is -EBADF.  Only L0 sy_/tx_/mm_/pt_ calls and the implici
 long fsx_join(char *dst, long cap, const char *a, const char *b)
 ```
 
----- paths ----
-
 [source](../../../pkgs/fsx/fs.cx#L54)
 
 ### fsx_join_under
@@ -78,8 +76,6 @@ int fsx_inside(const char *root, const char *path)
 ```c
 int fsx_exists(const char *path)
 ```
-
----- whole files ----
 
 [source](../../../pkgs/fsx/fs.cx#L95)
 
@@ -189,8 +185,6 @@ int fsx_walk_close(int w)
 int fsx_sha256(const char *path, char hex[65])
 ```
 
----- hashes ----
-
 [source](../../../pkgs/fsx/fs.cx#L539)
 
 ### fsx_tree_sha256
@@ -223,4 +217,4 @@ int fsx_unlock(int h)
 
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
-| `fsx_ent` | type | `typedef struct { char *rel; int kind; } fsx_ent` | ---- walk ---- |
+| `fsx_ent` | type | `typedef struct { char *rel; int kind; } fsx_ent` |  |

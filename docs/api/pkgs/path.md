@@ -58,8 +58,6 @@ long pt_root_len(int style, const char *p, long n)
 long pt_join_as(int style, char *dst, long cap, const char *a, const char *b)
 ```
 
----- join ----
-
 [source](../../../pkgs/path/path.cx#L88)
 
 ### pt_join
@@ -148,8 +146,6 @@ int pt_stem(const char *p, long n, long *off, long *len)
 int pt_next_as(int style, const char *p, long n, long *pos, long *off, long *len)
 ```
 
----- iteration ----
-
 [source](../../../pkgs/path/path.cx#L225)
 
 ### pt_next
@@ -165,8 +161,6 @@ int pt_next(const char *p, long n, long *pos, long *off, long *len)
 ```c
 long pt_normalize_as(int style, char *dst, long cap, const char *p, long n)
 ```
-
----- normalize ----
 
 [source](../../../pkgs/path/path.cx#L245)
 

@@ -7,7 +7,7 @@ A function's doc is the comment block directly above its definition; the first s
 its summary. Machine index for search: [`index.tsv`](index.tsv). Searchable online at
 https://openc99.com/docs/.
 
-Totals: 40 packages, 201 modules, 1700 functions, 697 with a doc comment.
+Totals: 40 packages, 201 modules, 1700 functions, 689 with a doc comment.
 
 | Package | Modules | Functions | Documented |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@ Totals: 40 packages, 201 modules, 1700 functions, 697 with a doc comment.
 | [pkgs/col](pkgs/col.md) | 2 | 12 | 0 |
 | [pkgs/crypto](pkgs/crypto.md) | 27 | 178 | 48 |
 | [pkgs/fmt](pkgs/fmt.md) | 1 | 2 | 2 |
-| [pkgs/fsx](pkgs/fsx.md) | 1 | 20 | 7 |
+| [pkgs/fsx](pkgs/fsx.md) | 1 | 20 | 4 |
 | [pkgs/fsxplus](pkgs/fsxplus.md) | 1 | 5 | 0 |
 | [pkgs/glob](pkgs/glob.md) | 2 | 10 | 6 |
 | [pkgs/http](pkgs/http.md) | 9 | 66 | 25 |
@@ -29,17 +29,17 @@ Totals: 40 packages, 201 modules, 1700 functions, 697 with a doc comment.
 | [pkgs/mail](pkgs/mail.md) | 1 | 7 | 3 |
 | [pkgs/net](pkgs/net.md) | 5 | 85 | 26 |
 | [pkgs/os](pkgs/os.md) | 2 | 9 | 9 |
-| [pkgs/path](pkgs/path.md) | 1 | 26 | 3 |
+| [pkgs/path](pkgs/path.md) | 1 | 26 | 0 |
 | [pkgs/pm](pkgs/pm.md) | 1 | 7 | 0 |
 | [pkgs/proc](pkgs/proc.md) | 2 | 3 | 2 |
-| [pkgs/proxy](pkgs/proxy.md) | 32 | 375 | 134 |
+| [pkgs/proxy](pkgs/proxy.md) | 32 | 375 | 133 |
 | [pkgs/regex](pkgs/regex.md) | 1 | 35 | 18 |
 | [pkgs/sec](pkgs/sec.md) | 1 | 1 | 1 |
 | [pkgs/sqlite](pkgs/sqlite.md) | 1 | 20 | 4 |
 | [pkgs/stream](pkgs/stream.md) | 1 | 15 | 0 |
 | [pkgs/sysx](pkgs/sysx.md) | 10 | 42 | 29 |
 | [pkgs/testx](pkgs/testx.md) | 1 | 24 | 10 |
-| [pkgs/textx](pkgs/textx.md) | 8 | 71 | 13 |
+| [pkgs/textx](pkgs/textx.md) | 8 | 71 | 12 |
 | [pkgs/toml](pkgs/toml.md) | 2 | 13 | 0 |
 | [pkgs/tsvx](pkgs/tsvx.md) | 3 | 25 | 9 |
 | [pkgs/url](pkgs/url.md) | 1 | 7 | 0 |
