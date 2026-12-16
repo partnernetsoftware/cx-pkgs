@@ -20,7 +20,7 @@
 | `sys.ffi` | `ffi.cx` | 外来调用（sy_ffi_call） |
 | `sys.poll` | `poll.cx` | 轮询（sy_poll） |
 | `sys.tty` | `tty.cx` | 终端（sy_tty_raw/sy_tty_size 等） |
-| `sys.fd` | `fd.cx` | 描述符复制（sy_dup/sy_dup2；Windows 上 sy_dup2 为 -ENOSYS） |
+| `sys.fd` | `fd.cx` | 描述符复制（sy_dup/sy_dup2；Windows 上 sy_dup2 为 UCRT _dup2，0-2 同步进程标准句柄） |
 | `sys.roots` | `roots.cx` | 系统信任根证书：sy_sys_roots_bundle 返回系统 PEM bundle 路径（Linux 为 `/etc/ssl/certs/ca-certificates.crt`、`/etc/pki/tls/certs/ca-bundle.crt`、`/etc/ssl/ca-bundle.pem`、`/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` 中第一个存在的；macOS 为 `/etc/ssl/cert.pem`；Windows 为 0）；sy_sys_roots 按 DER 逐张回调，Windows 待 `sys.roots_win`（crypt32 ROOT）接入，其余平台为 -ENOSYS。PEM 解析在 `http.x509chain`（严格模式），L0 不重复。待办：cx vcx 修好运行期动态加载后（0.5.132 仍未提供），macOS 改为经 Security.framework 读 system/admin/user 三个域的信任设置（Deny 移除、Unspecified 不变、非 SSL 策略忽略、任一错误整体失败） |
 
 `net`、`reaper`、`trace` 的实现在可选扩展层，分别由 `sysx.net`、`sysx.reaper`、`sysx.trace` 提供；旧 `sys.trace`、`sys.reaper` 路径不再存在，`sys.net` 保留原符号链接供 csih 兼容，实现在 `ext/sysx/net.cx`。公开 `sy_*`/`rp_*` API 与错误行为不变。`sysx.trace` 仅用于构造工具，产品目录由 `tests/trace-tools-only.cx` 禁入；net/reaper 的真实 API 检查分别为 `tools/check-cx-sys-net.cx`、`tools/check-reaper.cx`、`tools/check-netpack.cx`、`tools/check-e2stream.cx`。
