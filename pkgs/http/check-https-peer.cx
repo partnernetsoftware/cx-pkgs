@@ -1,0 +1,163 @@
+/* pkgs/http/check-https-peer.cx -- the cx https client (http.httpc over http.tlsconn) against the in-tree
+ * TLS 1.3 peer (pkgs/http/fixtures/tls-peer.cx) on 127.0.0.1, on every target.
+ *
+ * Cases (certificates: pkgs/http/fixtures/tls/identity, committed, TEST-ONLY keys):
+ *   ok            dns.pem, CA ca.pem: status 200, the reply body, the peer saw SNI localhost and Host
+ *   name-mismatch wrong-dns.pem (no localhost name): HC_ETLS_HOST, no request reaches the peer
+ *   pin-only      no CA, the SHA-256 pin of dns.pem: status 200
+ *   pin-mismatch  no CA, the pin of wrong-dns.pem against dns.pem: HC_ETLS_PIN, no request
+ *   retry         the peer offers secp256r1 only: one HelloRetryRequest, then status 200
+ *
+ * IPv4 only, so the Windows cells run it while the IPv6 cases of replay-https-identity wait for
+ * Windows IPv6 listening. The peer's stdout goes to a file (Windows sy_proc_spawn has no pipes).
+ */
+#pragma cx use http.httpc
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use testx.check
+#pragma cx use crypto.b64
+#pragma cx use crypto.sha256
+
+static const char fixtures[] = "pkgs/http/fixtures/tls/identity";
+static const char body[] = "peer body\n";
+static char peer_exe[4096], reply_path[4096], trace_path[4096];
+
+/* SHA-256 of the DER certificate in PEM file PATH as upper-case hex. 1 on success. */
+static int pem_pin(const char *path, char hex[65]) {
+    size_t len;
+    char *raw = cx_read(path, &len), b64[4096];
+    unsigned char der[3072], md[32];
+    const char *p = raw ? strstr(raw, "-----BEGIN CERTIFICATE-----") : 0, *e = p ? strstr(p, "-----END") : 0;
+    long n = 0, dn;
+    if (!e) { free(raw); return 0; }
+    for (p += 27; p < e && n < (long)sizeof b64; p++) if (*p != '\n' && *p != '\r') b64[n++] = *p;
+    free(raw);
+    dn = cs_b64_decode(b64, n, der, sizeof der);
+    if (dn <= 0) return 0;
+    cs_sha256(der, dn, md);
+    for (int i = 0; i < 32; i++) { hex[2 * i] = "0123456789ABCDEF"[md[i] >> 4]; hex[2 * i + 1] = "0123456789ABCDEF"[md[i] & 15]; }
+    hex[64] = 0;
+    return 1;
+}
+
+/* Append what the peer wrote to FD to BUF[*N..CAP): until a newline after the first *N bytes (LINE)
+   or, without LINE, until nothing more comes; polls until UNTIL (sy_now_ms). Drops CR. */
+static void peer_read(int fd, char *buf, long cap, long *n, int line, long until) {
+    long from = *n;
+    for (;;) {
+        long got = *n < cap - 1 ? sy_read(fd, buf + *n, cap - 1 - *n) : 0, w = *n;
+        if (got > 0) {
+            for (long i = *n; i < *n + got; i++) if (buf[i] != '\r') buf[w++] = buf[i];
+            *n = w; buf[w] = 0;
+            continue;
+        }
+        if ((line && strchr(buf + from, '\n')) || (!line && got == 0) || *n >= cap - 1 || sy_now_ms() >= until) return;
+        sy_sleep_ms(5);
+    }
+}
+
+/* The first CAP-1 bytes of S on one line ('\n' as '|'), for INFO lines. */
+static const char *flat(const char *s, char *out, long cap) {
+    long i = 0;
+    for (; s[i] && i < cap - 1; i++) out[i] = s[i] == '\n' ? '|' : s[i];
+    out[i] = 0;
+    return out;
+}
+
+typedef struct { int status, heads; long bytes; int bad; } Capture;
+
+static int on_head(int status, const char *data, long len, void *arg) {
+    Capture *c = arg;
+    c->heads++;
+    c->status = status;
+    return 0;
+}
+
+static int on_body(const char *data, long len, void *arg) {
+    Capture *c = arg;
+    if (len > (long)sizeof body - 1 - c->bytes || memcmp(data, body + c->bytes, len)) { c->bad = 1; return 1; }
+    c->bytes += len;
+    return 0;
+}
+
+/* One case: start the peer with CERT (and --groups p256 when RETRY), fetch https://localhost:PORT/
+   with the CA or PIN given, compare rc with WANT; a success also needs the body and the peer's
+   HELLO (SNI localhost, retry as asked) and REQUEST lines, a refusal no REQUEST. */
+static void run_case(const char *name, const char *cert_pem, const char *ca_pem, const char *pin, int retry, int want) {
+    char cert[4096], key[4096], ca[4096], url[128], events[4096] = {0}, err[400] = {0}, label[96], one[320];
+    long en = 0;
+    int rfd = -1, src, port, rc = -999;
+    sy_spawn_t sp;
+    sy_child_t peer;
+    sy_exit_t st;
+    Capture cap = {0};
+    cx_fmt(label, sizeof label, "%s", name);
+    if (!tk_ok(!cx_path_join(cert, sizeof cert, fixtures, cert_pem) &&
+               !cx_path_join(key, sizeof key, fixtures, "leaf-TEST-ONLY.key") &&
+               (!ca_pem || !cx_path_join(ca, sizeof ca, fixtures, ca_pem)), "paths")) return;
+    char *av[] = {peer_exe, "--cert", cert, "--key", key, "--host", "127.0.0.1", "--naccept", "1",
+        "--reply", reply_path, "--accept-ms", "4000", retry ? "--groups" : 0, "p256", 0};
+    sy_spawn_init(&sp);
+    sp.argv = av; sp.flags |= SY_SPAWN_ERR_TO_OUT; sp.deadline_ms = 30000;
+    sp.out_fd = sy_open(trace_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    rfd = sy_open(trace_path, O_RDONLY, 0);
+    src = sp.out_fd < 0 ? sp.out_fd : rfd < 0 ? rfd : sy_proc_spawn(&sp, &peer);
+    if (sp.out_fd >= 0) sy_close(sp.out_fd);
+    if (!tk_ok(src == 0, "peer-start")) {
+        sy_printf("INFO\thttps-peer.peer-start\t%s spawn rc=%d\n", name, src);
+        if (rfd >= 0) sy_close(rfd);
+        return;
+    }
+    peer_read(rfd, events, sizeof events, &en, 1, sy_now_ms() + 8000);
+    port = strncmp(events, "PORT ", 5) ? -1 : atoi(events + 5);
+    if (tk_ok(port > 0 && !cx_fmt(url, sizeof url, "https://localhost:%d/reply", port), "peer-port")) {
+        HcReq req = {0};
+        const char *pins[] = {pin};
+        req.url = url; req.resolved_ip = "127.0.0.1"; req.ca_pem_path = ca_pem ? ca : 0;
+        if (pin) { req.tls_pins = pins; req.npins = 1; }
+        req.conn_ms = req.hdr_ms = req.idle_ms = 3000;
+        rc = hc_stream_ex(&req, 0, on_head, on_body, &cap, err, sizeof err);
+    } else sy_printf("INFO\thttps-peer.peer-port\t%s peer said [%s]\n", name, flat(events, one, 200));
+    int waited = sy_proc_wait(&peer, &st);
+    peer_read(rfd, events, sizeof events, &en, 0, 0);
+    sy_close(rfd);
+    tk_ok(!waited && st.exited && st.code == (want ? 1 : 0) && strstr(events, "DONE accepted=1\n"), "peer-exit");
+    int request = strstr(events, "\nREQUEST n=1 ") != 0;
+    int ok = rc == want;
+    if (want == 0) {
+        char hello[64];
+        cx_fmt(hello, sizeof hello, "\nHELLO n=1 sni=localhost retry=%d ", retry);
+        ok = ok && cap.status == 200 && cap.heads == 1 && !cap.bad && cap.bytes == (long)sizeof body - 1 &&
+             strstr(events, hello) && strstr(events, "host=localhost:");
+    } else ok = ok && !request && !cap.heads;
+    if (!ok) sy_printf("INFO\thttps-peer.%s\trc=%d want=%d status=%d bytes=%ld err=%s events=[%s]\n",
+                       name, rc, want, cap.status, cap.bytes, err, flat(events, one, sizeof one));
+    tk_ok(ok, label);
+}
+
+int main(void) {
+    char dir[4096], pin_dns[65], pin_wrong[65], path[4096];
+    tk_begin("https-peer.");
+    if (!tk_ok(!tk_scratch("cx-https-peer", dir, sizeof dir), "scratch")) return tk_end("CHECK_HTTPS_PEER", 0);
+    if (!tk_ok(!cx_path_join(peer_exe, sizeof peer_exe, dir, "tls-peer.exe") &&
+               !cx_path_join(reply_path, sizeof reply_path, dir, "reply") &&
+               !cx_path_join(trace_path, sizeof trace_path, dir, "events"), "scratch-paths"))
+        return tk_end("CHECK_HTTPS_PEER", 0);
+    if (!tk_ok(tk_build("pkgs/http/fixtures/tls-peer.cx", peer_exe) == 0, "peer-build")) {
+        fprintf(stderr, "peer-build: %s\n", tk_err());
+        return tk_end("CHECK_HTTPS_PEER", 0);
+    }
+    if (!tk_ok(!tk_write(dir, "reply", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\npeer body\n"), "reply-file"))
+        return tk_end("CHECK_HTTPS_PEER", 0);
+    if (!tk_ok(!cx_path_join(path, sizeof path, fixtures, "dns.pem") && pem_pin(path, pin_dns) &&
+               !cx_path_join(path, sizeof path, fixtures, "wrong-dns.pem") && pem_pin(path, pin_wrong), "pins"))
+        return tk_end("CHECK_HTTPS_PEER", 0);
+    run_case("ok", "dns.pem", "ca.pem", 0, 0, 0);
+    run_case("name-mismatch", "wrong-dns.pem", "ca.pem", 0, 0, HC_ETLS_HOST);
+    run_case("pin-only", "dns.pem", 0, pin_dns, 0, 0);
+    run_case("pin-mismatch", "dns.pem", 0, pin_wrong, 0, HC_ETLS_PIN);
+    run_case("retry", "dns.pem", "ca.pem", 0, 1, 0);
+    return tk_end("CHECK_HTTPS_PEER", 0);
+}
