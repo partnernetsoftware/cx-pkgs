@@ -1,0 +1,300 @@
+#pragma cx use http.httpc
+#pragma cx use http.httperr
+#pragma cx use http.tlsconn
+#pragma cx use http.x509chain
+#pragma cx use net.hpack
+#pragma cx use net.h2frame
+#pragma cx use crypto.x509
+#pragma cx use crypto.sha256
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use testx.check
+/* pkgs/http/interop/check-tls-interop-openssl.cx -- http against a pinned openssl s_server (R1 Class 2).
+ *
+ * Not a six-target suite: .github/workflows/tls-interop.yml runs it on the runners of
+ * facts/tls-interop.tsv after tools/check-tls-interop-pin.cx has matched `openssl version`
+ * (a different version is refused there, never run here). The six-target suites use the in-tree
+ * peer; this one keeps one case per interop row of the R1 design against the real openssl, with the
+ * committed fixtures of pkgs/http/fixtures/tls/:
+ *   identity-success      identity/cn-ip.pem trusted through identity/ca.pem, https://127.0.0.1
+ *   explicit-ca-success   explicit-ca/leaf.pem through explicit-ca/ca.pem, https://first.test
+ *   https-get-tls13       deadline/leaf.pem by pin, s_server -www: 200 and "TLSv1.3" in the page
+ *   alpn-h2-chosen        s_server -alpn h2: http.tlsconn offering h2, http/1.1 gets h2
+ *   alpn-http11-chosen    s_server -alpn http/1.1: the same offer gets http/1.1
+ *   h2-get                s_server -alpn h2 -quiet carries frames: one pooled GET over HTTP/2
+ * Every case line names the peer: peer=openssl-<version> (--peer VERSION, as the pin row has it).
+ *
+ * Usage: cx -run pkgs/http/interop/check-tls-interop-openssl.cx -- --peer "OpenSSL 3.0.13"
+ */
+
+static const char g_tls[] = "pkgs/http/fixtures/tls";
+static char g_peer[64];
+
+/* "OpenSSL 3.0.13" -> "openssl-3.0.13" */
+static void peer_name(const char *v) {
+    const char *sp = strchr(v, ' ');
+    cx_fmt(g_peer, sizeof g_peer, "openssl-%s", sp ? sp + 1 : v);
+}
+
+static void line(const char *name, int ok, const char *fmt, const char *detail) {
+    printf("TLS_INTEROP case=%s peer=%s ok=%d %s%s\n", name, g_peer, ok, fmt, detail ? detail : "");
+}
+
+/* A free loopback port: bound, read, released. */
+static int free_port(void) {
+    int fd = sy_tcp_listen(0, 1), port = fd < 0 ? -1 : sy_tcp_port(fd);
+    if (fd >= 0) sy_close(fd);
+    return port;
+}
+
+/* s_server in set directory SET with ARGS (after -accept and -tls1_3), stdin and stdout piped when
+   PIPED; *PORT gets its port. Ready when a TCP connect succeeds (s_server without -naccept serves
+   until it is killed, so the probe costs nothing). 0, or -1. */
+static int start(const char *set, char **args, int piped, sy_child_t *child, int *port) {
+    char bind[64], dir[1024];
+    char *argv[32] = {"openssl", "s_server", "-accept", bind, "-tls1_3"};
+    int n = 5, ready = 0;
+    sy_addr_t a;
+    sy_spawn_t sp;
+    *port = free_port();
+    if (*port <= 0 || cx_fmt(bind, sizeof bind, "127.0.0.1:%d", *port) || cx_path_join(dir, sizeof dir, g_tls, set)) return -1;
+    while (args[n - 5] && n < 31) { argv[n] = args[n - 5]; n++; }
+    argv[n] = 0;
+    sy_spawn_init(&sp);
+    sp.argv = argv; sp.cwd = dir;
+    sp.in_fd = sp.out_fd = piped ? SY_STDIO_PIPE : SY_STDIO_NULL;
+    sp.err_fd = SY_STDIO_NULL;
+    if (sy_proc_spawn(&sp, child)) return -1;
+    if (!sy_addr_parse(&a, "127.0.0.1", *port)) for (int i = 0; i < 200 && !ready; i++) {
+        int fd = sy_tcp_connect_to(&a, 20);
+        if (fd >= 0) { sy_close(fd); ready = 1; } else sy_sleep_ms(12);
+    }
+    return ready ? 0 : -1;
+}
+
+static void stop(sy_child_t *c, int piped) {
+    int exited = 0, code = 0;
+    sy_signal(c->pid, 9);
+    sy_wait_status(c->pid, 0, &exited, &code, 0);
+    if (piped) { sy_close(c->in_fd); sy_close(c->out_fd); }
+}
+
+typedef struct { char body[4096]; long n; int status; } sink_t;
+static int on_hdr(int status, const char *h, long n, void *ud) { (void)h; (void)n; ((sink_t *)ud)->status = status; return 0; }
+static int on_data(const char *p, long n, void *ud) {
+    sink_t *k = (sink_t *)ud;
+    if (k->n + n < (long)sizeof k->body) { memcpy(k->body + k->n, p, (size_t)n); k->n += n; k->body[k->n] = 0; }
+    return 0;
+}
+
+/* One GET of URL (RESOLVED or 0) trusting CA (a PEM path) or PIN, from s_server -www in SET serving
+   CERT with KEY. The status, or a negative HC_* code; the page in *K. */
+static int www_get(const char *set, const char *cert, const char *key, const char *host, const char *resolved,
+                   const char *ca, const char *pin, sink_t *k, char *err, long cap) {
+    char *args[] = {"-www", "-cert", (char *)cert, "-key", (char *)key, 0};
+    sy_child_t s;
+    int port, rc = HC_ECONN;
+    memset(k, 0, sizeof *k);
+    if (!start(set, args, 0, &s, &port)) {
+        char url[256];
+        HcReq q = {0};
+        const char *pins[] = {pin};
+        cx_fmt(url, sizeof url, "https://%s:%d/", host, port);
+        q.url = url; q.resolved_ip = resolved; q.ca_pem_path = ca; q.conn_ms = 3000; q.hdr_ms = q.idle_ms = 3000;
+        if (pin) { q.tls_pins = pins; q.npins = 1; }
+        rc = hc_stream_ex(&q, 0, on_hdr, on_data, k, err, cap);
+    }
+    stop(&s, 0);
+    return rc ? rc : k->status;
+}
+
+/* The sha256 pin of the certificate in PEM file PATH into PIN. */
+static int pin_of(const char *path, char pin[65]) {
+    HcTrustStore ts = {0};
+    int ok = hc_trust_load_file(&ts, path) == 1 && !cs_sha256_hex(ts.items[0].der, ts.items[0].derlen, pin);
+    hc_trust_free(&ts);
+    return ok;
+}
+
+/* The protocol s_server -alpn ALPN chooses for an http.tlsconn offer of h2, http/1.1, into GOT. */
+static int alpn(const char *server_alpn, char *got, long cap, char *err, long ecap) {
+    /* -www: without it s_server reads commands from stdin and ends at its end */
+    char *args[] = {"-www", "-alpn", (char *)server_alpn, "-cert", "leaf.pem", "-key", "leaf-TEST-ONLY.key", 0};
+    const char *offer[2] = {"h2", "http/1.1"};
+    char pem[1024];
+    HcTrustSnapshot *roots = NULL;
+    sy_child_t s;
+    int port, rc = -1;
+    got[0] = 0;
+    if (cx_path_join(pem, sizeof pem, g_tls, "deadline/leaf.pem") || hc_trust_snapshot_load(pem, &roots)) return -1;
+    if (!start("deadline", args, 0, &s, &port)) {
+        sy_addr_t a;
+        int fd = sy_addr_loopback(&a, SY_AF_INET4, port) ? -1 : sy_tcp_connect_until(&a, sy_deadline_in(2000));
+        if (fd >= 0) {
+            HcTlsConn tc;
+            cs_x509_identity peer = {0, a.ip, 4};
+            rc = hc_tls_handshake_until_alpn(&tc, fd, &peer, sy_deadline_in(3000), HC_ETIMEOUT_TOTAL, NULL, 0,
+                                             (const HcTrustStore *)roots, offer, 2, err, ecap);
+            if (rc == HC_OK && hc_tls_alpn(&tc, got, cap) < 0) rc = -2;
+            if (rc == HC_OK) hc_tls_close(&tc);
+            sy_close(fd);
+        }
+    }
+    stop(&s, 0);
+    hc_trust_snapshot_free(roots);
+    return rc;
+}
+
+/* ---- h2-get: s_server -quiet relays the frames; the driver answers ---- */
+
+static long put_frame(unsigned char *out, int type, unsigned flags, unsigned sid, const void *pl, long n) {
+    h2f_put_head(out, n, type, flags, sid);
+    if (n) memcpy(out + 9, pl, (size_t)n);
+    return 9 + n;
+}
+
+static long put_ok(unsigned char *out, unsigned sid) {
+    unsigned char blk[128];
+    long pos = 0, n;
+    pos = hpk_encode(blk, (long)sizeof blk, pos, ":status", 7, "200", 3, 0);
+    pos = hpk_encode(blk, (long)sizeof blk, pos, "content-length", 14, "5", 1, 0);
+    n = put_frame(out, H2F_HEADERS, H2F_FL_END_HEADERS, sid, blk, pos);
+    return n + put_frame(out + n, H2F_DATA, H2F_FL_END_STREAM, sid, "hello", 5);
+}
+
+typedef struct { int rc; char body[16]; HcPoolStats st; } h2_result_t;
+static int g_h2_port;
+static char g_h2_pin[65];
+
+static int h2_client(void *arg) {
+    h2_result_t res;
+    HcPool *p = 0;
+    HcPoolOpts o = {0};
+    char u[128];
+    sink_t k;
+    HcReq q = {0};
+    const char *pins[] = {g_h2_pin};
+    (void)arg;
+    memset(&res, 0, sizeof res);
+    memset(&k, 0, sizeof k);
+    hc_pool_new(&o, &p);
+    cx_fmt(u, sizeof u, "https://127.0.0.1:%d/r", g_h2_port);
+    q.url = u; q.tls_pins = pins; q.npins = 1; q.conn_ms = 3000; q.hdr_ms = 3000;
+    res.rc = hc_pool_stream(p, &q, 0, on_hdr, on_data, &k, 0, 0);
+    memcpy(res.body, k.body, 15);
+    hc_pool_stats(p, &res.st);
+    hc_pool_free(p);
+    sy_write_all(1, &res, (long)sizeof res);
+    return 0;
+}
+
+static int h2_get(h2_result_t *res, int *streams) {
+    char *args[] = {"-quiet", "-alpn", "h2", "-cert", "leaf.pem", "-key", "leaf-TEST-ONLY.key", 0};
+    static unsigned char in[65536];
+    long seen = 0, off = 0, until;
+    int preface = 0, fds[2], pid = -1, exited = 0, code = 0;
+    sy_child_t s;
+    memset(res, 0, sizeof *res);
+    *streams = 0;
+    if (start("deadline", args, 1, &s, &g_h2_port)) { stop(&s, 1); return 0; }
+    pid = sy_fork_session(h2_client, 0, fds);
+    until = sy_now_ms() + 8000;
+    while (pid > 0 && sy_now_ms() < until) {
+        long got;
+        if (sy_readable(fds[0], 0) > 0) break;
+        if (sy_readable(s.out_fd, 30) <= 0) continue;
+        got = sy_read(s.out_fd, (char *)in + seen, (long)sizeof in - seen);
+        if (got <= 0) break;
+        seen += got;
+        if (!preface && seen >= 24) {
+            unsigned char st[9];
+            if (memcmp(in, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", 24)) break;
+            preface = 1;
+            off = 24;
+            sy_write_all(s.in_fd, st, put_frame(st, H2F_SETTINGS, 0, 0, 0, 0));
+        }
+        while (preface && seen - off >= 9) {
+            h2f_head_t h;
+            unsigned char out[512];
+            h2f_get_head(in + off, &h);
+            if (seen - off - 9 < h.len) break;
+            if (h.type == H2F_SETTINGS && !(h.flags & H2F_FL_ACK))
+                sy_write_all(s.in_fd, out, put_frame(out, H2F_SETTINGS, H2F_FL_ACK, 0, 0, 0));
+            if (h.type == H2F_HEADERS) { (*streams)++; sy_write_all(s.in_fd, out, put_ok(out, h.sid)); }
+            off += 9 + h.len;
+        }
+    }
+    if (pid > 0) {
+        long got = 0, r;
+        while (got < (long)sizeof *res && sy_readable(fds[0], 3000) > 0 &&
+               (r = sy_read(fds[0], (char *)res + got, (long)sizeof *res - got)) > 0) got += r;
+        sy_wait_status(pid, 0, &exited, &code, 0);
+        sy_close(fds[0]);
+        sy_close(fds[1]);
+        if (got != (long)sizeof *res) res->rc = -9999;
+    }
+    stop(&s, 1);
+    return pid > 0 && preface;
+}
+
+int main(int argc, char **argv) {
+    char err[256], detail[512], path[1024], got[32];
+    sink_t k;
+    int rc;
+    if (argc != 3 || strcmp(argv[1], "--peer")) {
+        fprintf(stderr, "usage: check-tls-interop-openssl --peer \"OpenSSL <version>\"\n");
+        return 2;
+    }
+    peer_name(argv[2]);
+    tk_begin("tls-interop.");
+
+    rc = www_get("identity", "cn-ip.pem", "leaf-TEST-ONLY.key", "127.0.0.1", 0, "pkgs/http/fixtures/tls/identity/ca.pem", 0,
+                 &k, err, sizeof err);
+    cx_fmt(detail, sizeof detail, "rc=%d err=%s", rc, err);
+    line("identity-success", rc == 200, "", detail);
+    tk_ok(rc == 200, "identity-success");
+
+    err[0] = 0;
+    rc = www_get("explicit-ca", "leaf.pem", "leaf-TEST-ONLY.key", "first.test", "127.0.0.1",
+                 "pkgs/http/fixtures/tls/explicit-ca/ca.pem", 0, &k, err, sizeof err);
+    cx_fmt(detail, sizeof detail, "rc=%d err=%s", rc, err);
+    line("explicit-ca-success", rc == 200, "", detail);
+    tk_ok(rc == 200, "explicit-ca-success");
+
+    {
+        char pin[65] = {0};
+        err[0] = 0;
+        rc = !cx_path_join(path, sizeof path, g_tls, "deadline/leaf.pem") && pin_of(path, pin)
+                 ? www_get("deadline", "leaf.pem", "leaf-TEST-ONLY.key", "127.0.0.1", 0, 0, pin, &k, err, sizeof err) : -1;
+        int ok = rc == 200 && strstr(k.body, "TLSv1.3") != 0;
+        cx_fmt(detail, sizeof detail, "rc=%d bytes=%ld err=%s", rc, k.n, err);
+        line("https-get-tls13", ok, "", detail);
+        tk_ok(ok, "https-get-tls13");
+    }
+
+    err[0] = 0;
+    rc = alpn("h2", got, sizeof got, err, sizeof err);
+    cx_fmt(detail, sizeof detail, "rc=%d alpn=%s err=%s", rc, got, err);
+    line("alpn-h2-chosen", rc == HC_OK && !strcmp(got, "h2"), "", detail);
+    tk_ok(rc == HC_OK && !strcmp(got, "h2"), "alpn-h2-chosen");
+
+    err[0] = 0;
+    rc = alpn("http/1.1", got, sizeof got, err, sizeof err);
+    cx_fmt(detail, sizeof detail, "rc=%d alpn=%s err=%s", rc, got, err);
+    line("alpn-http11-chosen", rc == HC_OK && !strcmp(got, "http/1.1"), "", detail);
+    tk_ok(rc == HC_OK && !strcmp(got, "http/1.1"), "alpn-http11-chosen");
+
+    {
+        h2_result_t r;
+        int streams = 0, ran = !cx_path_join(path, sizeof path, g_tls, "deadline/leaf.pem") && pin_of(path, g_h2_pin) &&
+                                h2_get(&r, &streams);
+        int ok = ran && !r.rc && !strcmp(r.body, "hello") && streams == 1 && r.st.dials == 1;
+        cx_fmt(detail, sizeof detail, "ran=%d rc=%d streams=%d dials=%ld body=%s", ran, r.rc, streams, r.st.dials, r.body);
+        line("h2-get", ok, "", detail);
+        tk_ok(ok, "h2-get");
+    }
+    return tk_end("TLS_INTEROP", 0);
+}
