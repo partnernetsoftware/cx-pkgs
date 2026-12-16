@@ -28,12 +28,12 @@ English | [中文](README_zh.md)
   Set `CX_DRIVER=/path/to/gcc_cx.com` (or `clang_cx.com`) to run every sub-check
   through that driver instead of the installed `cx`; the first output line is
   `CHECK_ALL driver=<value>`.
-- On native Windows x64, `cx -run` (cx <= 0.5.130) runs the program inside the `cx.exe` process
+- On native Windows x64, `cx -run` (cx <= 0.5.131) runs the program inside the `cx.exe` process
   unless `CX_NO_INPROC=1` is set. Such a program then sees `cx.exe` as its own path
   (`sy_self_path`), inherits cx.exe's binary `_fmode` and its console control handler, and so
   behaves differently from the same program built with `-o` and started on its own. The apps
   and std gates set `CX_NO_INPROC=1` so every test runs as a real process. The compiler
-  change is scheduled for v0.5.131.
+  change is not in v0.5.131.
 
 ## Ports (`ports/`) and New Libraries (`pkgs/`)
 
@@ -421,6 +421,6 @@ The following extension packages are mirrored from `unisacc/ext/` and are **plan
   of SOL_SOCKET, SO_ERROR, SO_REUSEADDR and other socket constants, so every nonblocking connect
   (`sy_tcp_connect_to` with a time limit, `sy_tcp_connect_until`, and the `httpc`, `https`, `ws` and px
   clients over them) failed with `-EINVAL`, and `SO_REUSEADDR` was silently not set. `std/sys/net.cx`
-  now carries the Darwin values itself until a fixed cx is the floor. Separately, `net.httpd` and
+  carried the Darwin values itself until cx v0.5.131 became the floor. Separately, `net.httpd` and
   `proxy.evloop` refused on macOS with `-ENOSYS` (they called the Linux-only raw socket layer); both
   now use `sys.net` (`net.httpd` 0.1.1, `proxy.evloop` 0.3.1).
