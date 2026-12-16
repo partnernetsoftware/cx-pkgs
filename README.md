@@ -36,12 +36,12 @@ runs `--check` and fails on drift.
   Set `CX_DRIVER=/path/to/gcc_cx.com` (or `clang_cx.com`) to run every sub-check
   through that driver instead of the installed `cx`; the first output line is
   `CHECK_ALL driver=<value>`.
-- On native Windows x64, `cx -run` (cx <= 0.5.131) runs the program inside the `cx.exe` process
+- On native Windows x64, `cx -run` (cx <= 0.5.132) runs the program inside the `cx.exe` process
   unless `CX_NO_INPROC=1` is set. Such a program then sees `cx.exe` as its own path
   (`sy_self_path`), inherits cx.exe's binary `_fmode` and its console control handler, and so
   behaves differently from the same program built with `-o` and started on its own. The apps
   and std gates set `CX_NO_INPROC=1` so every test runs as a real process. The compiler
-  change is not in v0.5.131.
+  change is not in v0.5.132.
 
 ## Ports (`ports/`) and New Libraries (`pkgs/`)
 
@@ -304,7 +304,8 @@ System trust roots, `http.x509chain` 0.1.4 over the L0 unit `sys.roots`:
 - macOS: `/etc/ssl/cert.pem`, the root set Apple ships with the system. Admin and user trust
   settings are not seen: a root distrusted there is still loaded, a root added there is not.
   Load such roots yourself with `hc_trust_load_file`. Once cx can load Security.framework at run
-  time (planned for v0.5.132), macOS will read the trust settings instead.
+  time (not in v0.5.132, which still declares no dlopen on Darwin), macOS will read the trust
+  settings instead.
 - Windows: `HC_ETRUST_SYSTEM` until the crypt32 ROOT reader lands.
 
 Behaviour changes in `http.https` 0.2.0:
