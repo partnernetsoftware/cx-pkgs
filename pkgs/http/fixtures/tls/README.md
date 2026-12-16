@@ -12,7 +12,7 @@ create them with `openssl` at test time (R1).
   (high.pem, high-leaf.pem, pss-leaf.pem): valid 100 years from the day they were made.
 - Keys are named `*-TEST-ONLY.key` and start with a TEST-ONLY header line. They are public.
   Never use them to protect anything.
-- Rebuild a set with `cx -run tools/gen-tls-fixtures.cx -- --write <set>` (identity, explicit-ca, purpose, nc, budget). This is a
+- Rebuild a set with `cx -run tools/gen-tls-fixtures.cx -- --write <set>` (identity, explicit-ca, purpose, nc, budget, deadline). This is a
   development-time tool that needs `openssl`; CI never runs it. Commit the whole set,
   `MANIFEST.tsv` included.
 - `tools/check-tls-fixtures.cx` (a static gate) refuses each of the following:
@@ -34,3 +34,4 @@ Sets:
 | `purpose` | `pkgs/http/fixtures/replay-https-purpose.cx` (key usage, extended key usage, unknown extensions, expired leaf and anchor, path lengths) |
 | `nc` | `pkgs/http/fixtures/replay-https-name-constraints.cx` (nameConstraints policies of the root, malformed policies, constrained intermediates, the leaves they apply to) |
 | `budget` | `pkgs/http/fixtures/replay-https-validation-budget.cx` (verification work: anchor scans, signatures, name constraints against 620 SANs, RSA exponent width), `pkgs/proxy/check-pemkey.cx` (leaf.pem over 4096 DER bytes) |
+| `deadline` | `pkgs/http/fixtures/replay-https-handshake-deadline.cx` (a self-signed leaf for 127.0.0.1, ::1 and fixture.invalid, trusted directly; an unrelated root) |
