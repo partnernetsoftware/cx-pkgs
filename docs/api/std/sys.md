@@ -889,7 +889,7 @@ Open (and optionally create) a private directory by walking components without
 following symlinks/reparse points and verifying owner + 0700 / private ACL.
 Returns a directory handle/fd (>= 0), or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2001)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1996)
 
 ### sy_privdir_open_file
 
@@ -900,7 +900,7 @@ int sy_privdir_open_file(int dirfd, const char *name, int write_mode)
 Open a single-component regular file inside a capability directory handle.
 write_mode: 0=read-only existing, 1=read-write/create, 2=exclusive create.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2008)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2003)
 
 ### sy_privdir_publish
 
@@ -910,7 +910,7 @@ int sy_privdir_publish(int dirfd, const char *tmpname, const char *dstname)
 
 Atomically replace DSTNAME with TMPNAME inside the capability directory DIRFD.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2014)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2009)
 
 ### sy_privdir_unlink
 
@@ -920,7 +920,7 @@ int sy_privdir_unlink(int dirfd, const char *name)
 
 Unlink a single-component entry NAME inside the capability directory DIRFD.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2020)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2015)
 
 ### Constants and types
 
@@ -1213,7 +1213,7 @@ int sy_map_none(void **out, long n)
 
 Map N bytes of anonymous private memory, no access, into *OUT.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L156)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L145)
 
 ### sy_unmap
 
@@ -1223,7 +1223,7 @@ int sy_unmap(void *p, long n)
 
 Drop a mapping from sy_map_none.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L163)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L152)
 
 ### sy_protect_rw
 
@@ -1233,7 +1233,7 @@ int sy_protect_rw(void *p, long n)
 
 Allow read and write on N bytes at P.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L169)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L158)
 
 ### sy_protect_rx
 
@@ -1243,7 +1243,7 @@ int sy_protect_rx(void *p, long n)
 
 Allow read and execute on N bytes at P.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L175)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L164)
 
 ### sy_map_file
 
@@ -1255,7 +1255,7 @@ Map the first N bytes of open file FD privately into *OUT: readable, and writabl
 (stores never reach the file). N must be 1..MAX; MAX bounds the mapping. The caller may close FD
 afterwards; drop the mapping with sy_unmap(*OUT, N). 0 on success, -errno on failure.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L247)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L236)
 
 ## sys.net
 
@@ -4374,7 +4374,7 @@ Source: [`std/sys/winbridge.cx`](../../../std/sys/winbridge.cx) · explicit expo
 unsigned long long sy_win_addr0(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L168)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L193)
 
 ### sy_win_addr1
 
@@ -4382,7 +4382,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_addr1(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L169)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L194)
 
 ### sy_win_addr3
 
@@ -4390,7 +4390,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_addr3(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L170)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L195)
 
 ### sy_win_hostcall
 
@@ -4398,7 +4398,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_hostcall(unsigned long long fn, const void *args, int argc)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L171)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L196)
 
 ### sy_win_hostcall12
 
@@ -4406,7 +4406,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_hostcall12(unsigned long long fn, const void *args, int argc)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L172)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L197)
 
 ### sy_win_sym
 
@@ -4414,7 +4414,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_sym(const char *name)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L173)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L198)
 
 ### sy_win_call4
 
@@ -4422,7 +4422,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_call4(unsigned long long fn, unsigned long long a0, unsigned long long a1, unsigned long long a2, unsigned long long a3)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L174)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L199)
 
 ### sy_win_fail
 
@@ -4430,7 +4430,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_fail(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L175)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L200)
 
 ### sy_win_ft2unix
 
@@ -4438,7 +4438,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 long sy_win_ft2unix(const void *ft_ptr)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L176)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L201)
 
 ### sy_win_dup
 
@@ -4446,7 +4446,15 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_dup(int fd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L177)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L202)
+
+### sy_win_fd_handle
+
+```c
+unsigned long long sy_win_fd_handle(int fd)
+```
+
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L203)
 
 ### sy_win_environ
 
@@ -4454,4 +4462,4 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 char **sy_win_environ(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L178)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L204)
