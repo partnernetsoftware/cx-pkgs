@@ -30,7 +30,7 @@
 
 ## DNS 与 IP 身份合同
 
-从包仓根运行 `timeout -k 2s 75s cx pkgs/http/fixtures/replay-https-identity.cx --`，可追加固定 TLS 参考绝对路径。夹具在 IPv4 和 IPv6 回环用临时签发证书核对解密后的 HTTP Host、ClientHello 的 SNI 和验证结果；强制 P-256 触发 HRR 并核对两次 ClientHello。成功核对响应正文，拒绝核对对端无 HTTP 字节且头及正文回调均未触发。
+从包仓根运行 `timeout -k 2s 75s cx pkgs/http/fixtures/replay-https-identity.cx --`，可追加固定 TLS 参考绝对路径。夹具在 IPv4 和 IPv6 回环用 `pkgs/http/fixtures/tls/identity/` 中已提交的证书和树内对端 `pkgs/http/fixtures/tls-peer.cx`（不依赖运行机的 openssl）核对解密后的 HTTP Host、每个 ClientHello 的 SNI 和验证结果；对端只开 P-256 时触发 HRR，并核对两次 ClientHello。成功核对响应正文，拒绝核对对端无 HTTP 字节且头及正文回调均未触发。
 
 URL 决定验证身份，拨号覆盖和 HTTP Host 不参与。IP 仅匹配证书同族的二进制 `iPAddress` SAN，不接受 CN 或数字 `dNSName`，初始和重试的 ClientHello 都省略整个 SNI 扩展。固定 curl 8.23.0/OpenSSL 3.0.22 仍接受仅数字 CN 的证书，CX 故意拒绝。DNS 的 SNI、大小写、尾点及既有 CN 规则不变。
 
