@@ -1,0 +1,256 @@
+/* pkgs/http/fixtures/tls-peer.cx -- the in-tree TLS 1.3 test peer (R1; replaces openssl s_server).
+ *
+ * A suite starts this program (sy_proc_spawn, stdout piped) with a certificate and TEST-ONLY key
+ * from a committed fixture set (pkgs/http/fixtures/tls/<set>/) and drives a client at it. The peer
+ * is proxy.tlsserver, which is allowed on the test side only (cc ruling 1).
+ *
+ * Usage:
+ *   tls-peer --cert PEM --key KEY [--host 127.0.0.1|::1] [--groups x25519|p256|x25519,p256|p256,x25519]
+ *            [--alpn P1,P2,...] [--naccept N] [--reply FILE] [--accept-ms MS]
+ *   PEM may hold the leaf followed by its chain. --naccept N serves N connections, one at a time
+ *   (default 1). --reply FILE is sent, as application data, once a request's header block has
+ *   arrived ("\r\n\r\n"); without it the peer closes after the handshake.
+ *
+ * Stdout, one line per event, each flushed before the peer waits for anything:
+ *   PORT <n>                                    the listening port, first line
+ *   HELLO n=<i> sni=<name|(absent)> retry=<0|1> sni1=<name|(absent)|(no retry)> alpn=<proto|(none)>
+ *         retry_group=<x25519|p256|->           handshake <i> (1-based) completed; sni is the server
+ *                                               name of the hello that completed it, sni1 the one of
+ *                                               the hello answered with a HelloRetryRequest
+ *   REQUEST n=<i> bytes=<k> host=<Host header|(absent)>
+ *                                               the request header block of connection <i>
+ *   FAIL n=<i> rc=<px_tlss or -errno code> sni=<..> retry=<0|1> sni1=<..>
+ *                                               the connection ended without a completed handshake
+ *   DONE accepted=<k>
+ * Exit status: 0 when every accepted connection completed its handshake, 1 otherwise, 2 for usage.
+ */
+#pragma cx use mem.bytes
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsserver
+
+#define TP_BUF (PX_TLSS_MAX_CIPHER + 5)
+#define TP_REQ 8192          /* a suite request is under 1 KiB */
+#define TP_REPLY 65536       /* a suite reply is under 1 KiB */
+
+static unsigned char g_in[4 * TP_BUF], g_tx[4 * TP_BUF], g_app[TP_BUF];
+static char g_req[TP_REQ + 1], g_reply[TP_REPLY];
+static long g_reply_len = -1;
+
+/* sy_readable has no Windows branch; sy_poll covers sockets on every target. */
+static int sock_ready(int fd, long ms) {
+    sy_pollfd_t p;
+    p.fd = fd; p.events = SY_POLLIN; p.revents = 0;
+    return sy_poll(&p, 1, ms);
+}
+
+static void say(const char *line) {
+    sy_write_all(1, line, (long)tx_len(line, 1024));
+}
+
+static int send_all(int fd, const unsigned char *p, long n) {
+    return n <= 0 ? 0 : sy_send_all(fd, p, n);
+}
+
+/* The Host header value of the request in g_req (NUL-terminated header block), into OUT. */
+static void host_of(char *out, long cap) {
+    const char *h = strstr(g_req, "\r\nHost: ");
+    long n = 0;
+    tx_copy(out, cap, "(absent)", 8);
+    if (!h) return;
+    h += 8;
+    while (h[n] && h[n] != '\r' && n < cap - 1) n++;
+    tx_copy(out, cap, h, n);
+}
+
+/* The server_name (RFC 6066) of the ClientHello record at REC[0..N), into OUT; "(absent)" when it has
+   none, "" when REC is not a whole ClientHello record. */
+static void hello_sni(const unsigned char *r, long n, char *out, long cap) {
+    long p, end, e;
+    out[0] = 0;
+    if (n >= 6 && r[0] == 20) {                           /* the client's CCS after a retry */
+        long c = 5 + (((long)r[3] << 8) | r[4]);
+        r += c; n -= c;
+    }
+    if (n < 9 || r[0] != 22 || r[5] != 1) return;
+    end = 5 + (((long)r[3] << 8) | r[4]);
+    if (end > n) return;
+    p = 9 + 2 + 32;
+    if (p >= end) return;
+    p += 1 + r[p];                                        /* session id */
+    if (p + 2 > end) return;
+    p += 2 + (((long)r[p] << 8) | r[p + 1]);              /* cipher suites */
+    if (p + 1 > end) return;
+    p += 1 + r[p];                                        /* compression */
+    if (p + 2 > end) return;
+    e = p + 2 + (((long)r[p] << 8) | r[p + 1]);
+    if (e > end) return;
+    tx_copy(out, cap, "(absent)", 8);
+    for (p += 2; p + 4 <= e;) {
+        unsigned t = ((unsigned)r[p] << 8) | r[p + 1];
+        long l = ((long)r[p + 2] << 8) | r[p + 3];
+        if (p + 4 + l > e) return;
+        if (t == 0 && l >= 5 && r[p + 6] == 0) {
+            long nl = ((long)r[p + 7] << 8) | r[p + 8];
+            if (9 + nl <= 4 + l && nl > 0 && nl < cap) tx_copy(out, cap, (const char *)r + p + 9, nl);
+            return;
+        }
+        p += 4 + l;
+    }
+}
+
+/* One connection: handshake, then (with --reply) read the request header block and answer it.
+   Returns 0 when the handshake completed. */
+static int serve(int fd, int idx, const px_tls_cred *cred, const unsigned *groups, int ng,
+                 const char *const *alpn, int na, long budget_ms) {
+    px_tls_srv srv;
+    long have = 0, req = 0, deadline = sy_now_ms() + budget_ms;
+    int rc = 0, said_hello = 0, answered = 0;
+    char line[640], host[256], sni1[256], sni[256] = "(absent)", cur[256];
+    tx_copy(sni1, sizeof sni1, "(no retry)", 10);
+    px_tlss_init(&srv, cred);
+    if (ng > 0) px_tlss_set_groups(&srv, groups, ng);
+    if (na > 0) px_tlss_set_alpn_list(&srv, alpn, na);
+    while (sy_now_ms() < deadline) {
+        long cons = 0, txn = 0, appn = 0, got;
+        if (sock_ready(fd, 50) <= 0) continue;
+        got = sy_recv(fd, g_in + have, (long)sizeof g_in - have);
+        if (got <= 0) { rc = got < 0 ? (int)got : -ECONNRESET; break; }
+        have += got;
+        cur[0] = 0;
+        if (srv.state == PX_TLSS_WAIT_CH) hello_sni(g_in, have, cur, sizeof cur);
+        rc = px_tlss_feed_net(&srv, g_in, have, &cons, g_tx, (long)sizeof g_tx, &txn, g_app, (long)sizeof g_app, &appn);
+        send_all(fd, g_tx, txn);              /* a fatal alert comes with its error code */
+        if (cur[0] && (cons > 0 || rc != 0)) { /* a hello was handled: the first becomes sni1 on a retry */
+            if (rc == 0 && srv.state == PX_TLSS_WAIT_CH && srv.hrr_sent) tx_copy(sni1, sizeof sni1, cur, tx_len(cur, 255));
+            else tx_copy(sni, sizeof sni, cur, tx_len(cur, 255));
+        }
+        if (rc != 0) break;
+        if (cons > 0) {
+            mm_move(g_in, (long)sizeof g_in, g_in + cons, have - cons);
+            have -= cons;
+        }
+        if (srv.state == PX_TLSS_OPEN && !said_hello) {
+            said_hello = 1;
+            cx_fmt(line, sizeof line, "HELLO n=%d sni=%s retry=%d sni1=%s alpn=%s retry_group=%s\n", idx,
+                   sni, srv.hrr_sent, sni1,
+                   srv.negotiated_alpn[0] ? srv.negotiated_alpn : "(none)",
+                   !srv.hrr_sent ? "-" : srv.hrr_group == 0x0017U ? "p256" : "x25519");
+            say(line);
+            if (g_reply_len < 0) break;
+        }
+        if (appn > 0 && !answered) {
+            long room = TP_REQ - req;
+            if (appn > room) appn = room;
+            mm_copy(g_req + req, room, g_app, appn);
+            req += appn;
+            g_req[req] = 0;
+            if (strstr(g_req, "\r\n\r\n")) {
+                long n;
+                answered = 1;
+                host_of(host, sizeof host);
+                cx_fmt(line, sizeof line, "REQUEST n=%d bytes=%ld host=%s\n", idx, req, host);
+                say(line);
+                n = px_tlss_seal_app(&srv, (const unsigned char *)g_reply, g_reply_len, g_tx, (long)sizeof g_tx);
+                if (n > 0) send_all(fd, g_tx, n);
+                n = px_tlss_seal_close(&srv, g_tx, (long)sizeof g_tx);
+                if (n > 0) send_all(fd, g_tx, n);
+                break;
+            }
+        }
+        if (srv.peer_eof) break;
+    }
+    if (!said_hello) {
+        cx_fmt(line, sizeof line, "FAIL n=%d rc=%d sni=%s retry=%d sni1=%s\n", idx, rc ? rc : -ETIMEDOUT, sni,
+               srv.hrr_sent, sni1);
+        say(line);
+    }
+    px_tlss_free(&srv);
+    return said_hello ? 0 : 1;
+}
+
+static int split(char *s, char **out, int max) {
+    int n = 0;
+    while (s && *s && n < max) {
+        char *c = strchr(s, ',');
+        out[n++] = s;
+        if (!c) break;
+        *c = 0;
+        s = c + 1;
+    }
+    return n;
+}
+
+int main(int argc, char **argv) {
+    const char *cert = 0, *key = 0, *host = "127.0.0.1", *reply = 0;
+    char *alpn_arg = 0, *groups_arg = 0, *names[4];
+    const char *alpn[4];
+    unsigned groups[2];
+    int ng = 0, na = 0, accept_n = 1, fails = 0, done = 0, i, lfd, port;
+    long accept_ms = 5000;
+    px_tls_cred cred;
+    sy_addr_t addr;
+    char line[64];
+    for (i = 1; i + 1 < argc; i += 2) {
+        if (tx_eqz(argv[i], "--cert")) cert = argv[i + 1];
+        else if (tx_eqz(argv[i], "--key")) key = argv[i + 1];
+        else if (tx_eqz(argv[i], "--host")) host = argv[i + 1];
+        else if (tx_eqz(argv[i], "--groups")) groups_arg = argv[i + 1];
+        else if (tx_eqz(argv[i], "--alpn")) alpn_arg = argv[i + 1];
+        else if (tx_eqz(argv[i], "--naccept")) accept_n = atoi(argv[i + 1]);
+        else if (tx_eqz(argv[i], "--accept-ms")) accept_ms = atol(argv[i + 1]);
+        else if (tx_eqz(argv[i], "--reply")) reply = argv[i + 1];
+        else break;
+    }
+    if (i != argc || !cert || !key || accept_n < 1 || accept_n > 64 || accept_ms < 100 || accept_ms > 30000) {
+        sy_eprintf("usage: tls-peer --cert PEM --key KEY [--host H] [--groups G] [--alpn P,..] [--naccept N] "
+                   "[--accept-ms MS] [--reply FILE]\n");
+        return 2;
+    }
+    if (groups_arg) {
+        int n = split(groups_arg, names, 2);
+        for (i = 0; i < n; i++) {
+            if (tx_eqz(names[i], "x25519")) groups[ng++] = 0x001dU;
+            else if (tx_eqz(names[i], "p256")) groups[ng++] = 0x0017U;
+            else { sy_eprintf("tls-peer: unknown group %s\n", names[i]); return 2; }
+        }
+    }
+    if (alpn_arg) {
+        na = split(alpn_arg, names, 4);
+        for (i = 0; i < na; i++) alpn[i] = names[i];
+    }
+    if (reply) {
+        int fd = sy_open(reply, O_RDONLY, 0);
+        if (fd < 0) { sy_eprintf("tls-peer: cannot read %s\n", reply); return 2; }
+        g_reply_len = sy_read(fd, g_reply, (long)sizeof g_reply);
+        sy_close(fd);
+        if (g_reply_len < 0 || g_reply_len == (long)sizeof g_reply) { sy_eprintf("tls-peer: bad reply file\n"); return 2; }
+    }
+    px_tls_cred_init(&cred);
+    if (px_tls_cred_load_files(&cred, cert, key) != 0) { sy_eprintf("tls-peer: cannot load %s / %s\n", cert, key); return 2; }
+    if (sy_addr_parse(&addr, host, 0) != 0 || (lfd = sy_tcp_listen_at(&addr, 8, SY_LISTEN_V6ONLY)) < 0 ||
+        (port = sy_tcp_port(lfd)) <= 0) {
+        sy_eprintf("tls-peer: cannot listen on %s\n", host);
+        return 2;
+    }
+    cx_fmt(line, sizeof line, "PORT %d\n", port);
+    say(line);
+    for (i = 1; i <= accept_n; i++) {
+        int c = sy_tcp_accept(lfd, accept_ms);
+        if (c < 0) break;
+        done++;
+        fails += serve(c, i, &cred, groups, ng, alpn, na, accept_ms);
+        sy_close(c);
+    }
+    sy_close(lfd);
+    px_tls_cred_free(&cred);
+    cx_fmt(line, sizeof line, "DONE accepted=%d\n", done);
+    say(line);
+    return fails || done < accept_n ? 1 : 0;
+}
