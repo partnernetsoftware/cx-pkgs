@@ -424,3 +424,17 @@ The following extension packages are mirrored from `unisacc/ext/` and are **plan
   carried the Darwin values itself until cx v0.5.131 became the floor. Separately, `net.httpd` and
   `proxy.evloop` refused on macOS with `-ENOSYS` (they called the Linux-only raw socket layer); both
   now use `sys.net` (`net.httpd` 0.1.1, `proxy.evloop` 0.3.1).
+- Deadline handshakes and streams on arm64, cx v0.5.129 and v0.5.130: on lnx/arm64 and osx/arm64, a
+  call with 9 or more arguments passes a one-word struct argument in 4th position wrongly; the callee
+  sees the 5th argument's value. Shown for 9- and 12-argument calls. In cx-pkgs, three functions take
+  `sy_deadline_t` (a one-word struct) as the 4th of more than 8 parameters:
+  - `hc_tls_handshake_until_alpn` (12 parameters) sees `timeout_rc` (negative) as the deadline and
+    fails at once with `HC_EINVAL` ("invalid argument"); lnx/arm64 CI observed this for this function;
+  - `hc_tls_handshake_until` (10 parameters) has the same shape and is inferred to fail the same way;
+  - `hc_stream_trusted_until` sees the numeric value of the `on_hdr` callback pointer as the deadline.
+    With a null `on_hdr` it fails at once with `HC_EINVAL`. With a non-null `on_hdr`, depending on
+    where the program is loaded, the stream may fail at once with `HC_ETIMEOUT_TOTAL`, or the total
+    deadline may not take effect at all. This case has not been run end to end.
+  win/arm64 was not measured. The cx-pkgs API is unchanged. Fixed in cx v0.5.131: the 9- and
+  12-argument reproduction gives the expected values on lnx/arm64 and osx/arm64. cx v0.5.131 is the
+  cx-pkgs floor from this release on; programs built with cx v0.5.130 or earlier stay affected.
