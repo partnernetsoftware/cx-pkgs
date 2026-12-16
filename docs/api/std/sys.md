@@ -889,7 +889,7 @@ Open (and optionally create) a private directory by walking components without
 following symlinks/reparse points and verifying owner + 0700 / private ACL.
 Returns a directory handle/fd (>= 0), or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1977)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2001)
 
 ### sy_privdir_open_file
 
@@ -900,7 +900,7 @@ int sy_privdir_open_file(int dirfd, const char *name, int write_mode)
 Open a single-component regular file inside a capability directory handle.
 write_mode: 0=read-only existing, 1=read-write/create, 2=exclusive create.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1984)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2008)
 
 ### sy_privdir_publish
 
@@ -910,7 +910,7 @@ int sy_privdir_publish(int dirfd, const char *tmpname, const char *dstname)
 
 Atomically replace DSTNAME with TMPNAME inside the capability directory DIRFD.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1990)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2014)
 
 ### sy_privdir_unlink
 
@@ -920,7 +920,7 @@ int sy_privdir_unlink(int dirfd, const char *name)
 
 Unlink a single-component entry NAME inside the capability directory DIRFD.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1996)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2020)
 
 ### Constants and types
 
@@ -1213,7 +1213,7 @@ int sy_map_none(void **out, long n)
 
 Map N bytes of anonymous private memory, no access, into *OUT.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L145)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L156)
 
 ### sy_unmap
 
@@ -1223,7 +1223,7 @@ int sy_unmap(void *p, long n)
 
 Drop a mapping from sy_map_none.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L152)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L163)
 
 ### sy_protect_rw
 
@@ -1233,7 +1233,7 @@ int sy_protect_rw(void *p, long n)
 
 Allow read and write on N bytes at P.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L158)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L169)
 
 ### sy_protect_rx
 
@@ -1243,7 +1243,7 @@ int sy_protect_rx(void *p, long n)
 
 Allow read and execute on N bytes at P.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L164)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L175)
 
 ### sy_map_file
 
@@ -1255,7 +1255,7 @@ Map the first N bytes of open file FD privately into *OUT: readable, and writabl
 (stores never reach the file). N must be 1..MAX; MAX bounds the mapping. The caller may close FD
 afterwards; drop the mapping with sy_unmap(*OUT, N). 0 on success, -errno on failure.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L235)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L247)
 
 ## sys.net
 
