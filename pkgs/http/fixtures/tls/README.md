@@ -34,4 +34,4 @@ Sets:
 | `purpose` | `pkgs/http/fixtures/replay-https-purpose.cx` (key usage, extended key usage, unknown extensions, expired leaf and anchor, path lengths) |
 | `nc` | `pkgs/http/fixtures/replay-https-name-constraints.cx` (nameConstraints policies of the root, malformed policies, constrained intermediates, the leaves they apply to) |
 | `budget` | `pkgs/http/fixtures/replay-https-validation-budget.cx` (verification work: anchor scans, signatures, name constraints against 620 SANs, RSA exponent width), `pkgs/proxy/check-pemkey.cx` (leaf.pem over 4096 DER bytes) |
-| `deadline` | `pkgs/http/fixtures/replay-https-handshake-deadline.cx`, `pkgs/http/fixtures/replay-https-stream-deadline.cx`, `pkgs/http/check-httpc-h2.cx` (a self-signed leaf for 127.0.0.1, ::1 and fixture.invalid, trusted directly; an unrelated root) |
+| `deadline` | `pkgs/http/fixtures/replay-https-handshake-deadline.cx`, `pkgs/http/fixtures/replay-https-stream-deadline.cx`, `pkgs/http/check-httpc-h2.cx`, `pkgs/http/fixtures/replay-https-record-deadline.cx` (a self-signed leaf for 127.0.0.1, ::1 and fixture.invalid, trusted directly; an unrelated root) |
