@@ -9,7 +9,7 @@ create them with `openssl` at test time (R1).
 - Every certificate is valid from 2026-01-01 to 2126-01-01 (UTC).
 - Keys are named `*-TEST-ONLY.key` and start with a TEST-ONLY header line. They are public.
   Never use them to protect anything.
-- Rebuild a set with `cx -run tools/gen-tls-fixtures.cx -- --write identity`. This is a
+- Rebuild a set with `cx -run tools/gen-tls-fixtures.cx -- --write <set>` (identity, explicit-ca). This is a
   development-time tool that needs `openssl`; CI never runs it. Commit the whole set,
   `MANIFEST.tsv` included.
 - `tools/check-tls-fixtures.cx` (a static gate) refuses each of the following:
@@ -24,3 +24,4 @@ Sets:
 | Set | For |
 |---|---|
 | `identity` | `pkgs/http/fixtures/replay-https-identity.cx`, `pkgs/http/check-tlsconn-alpn.cx` (cn-ip.pem), `pkgs/http/check-https.cx` (dns.pem, wrong-dns.pem) |
+| `explicit-ca` | `pkgs/http/fixtures/replay-https-explicit-ca.cx` (ca.pem, leaf.pem, other.pem, the RSA size-boundary certificates) |
