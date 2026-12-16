@@ -3896,13 +3896,26 @@ long px_tlss_seal_app(px_tls_srv *s, const unsigned char *plain, long len, unsig
 
 [source](../../../pkgs/proxy/tlsserver.cx#L1116)
 
+### px_tlss_seal_ticket
+
+```c
+long px_tlss_seal_ticket(px_tls_srv *s, const unsigned char *msg, long len, unsigned char *out, long out_cap)
+```
+
+Seal one NewSessionTicket (RFC 8446 sec.4.6.1) MSG of LEN bytes, the whole handshake message
+(type 4, 24-bit length, body), as a record into OUT. tlsserver accepts no pre-shared key, so a
+client that offers the ticket later gets a full handshake. The record length, or -errno:
+-EINVAL before the handshake completed or for a message that is not one NewSessionTicket.
+
+[source](../../../pkgs/proxy/tlsserver.cx#L1137)
+
 ### px_tlss_seal_close
 
 ```c
 long px_tlss_seal_close(px_tls_srv *s, unsigned char *out, long out_cap)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L1133)
+[source](../../../pkgs/proxy/tlsserver.cx#L1143)
 
 ### Constants and types
 
