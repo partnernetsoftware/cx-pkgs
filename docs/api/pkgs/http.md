@@ -209,7 +209,7 @@ Returns value length (>= 0) on hit, or -1 if not found / buffer too small.
 int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1042)
+[source](../../../pkgs/http/httpc.cx#L1046)
 
 ### hc_stream_until
 
@@ -222,7 +222,7 @@ Host. TOTAL is a positive, absolute monotonic deadline, not a duration.
 Callbacks are synchronous; check both before and after calling them.
 Bytes already committed by the kernel cannot be undone.
 
-[source](../../../pkgs/http/httpc.cx#L1051)
+[source](../../../pkgs/http/httpc.cx#L1055)
 
 ### hc_stream_trusted
 
@@ -233,7 +233,7 @@ int hc_stream_trusted(const HcReq *req, const HcStreamOptions *options, const Hc
 Borrow a published CA snapshot only for this HTTPS call. The URL still
 determines the peer identity. Never consult a path or fall back to HTTP.
 
-[source](../../../pkgs/http/httpc.cx#L1063)
+[source](../../../pkgs/http/httpc.cx#L1067)
 
 ### hc_stream_trusted_until
 
@@ -244,7 +244,7 @@ int hc_stream_trusted_until(const HcReq *req, const HcStreamOptions *options, co
 Absolute HTTPS stream with one numeric target and a borrowed CA snapshot.
 TLS owns no descriptor; neither success nor failure sends a cleanup record.
 
-[source](../../../pkgs/http/httpc.cx#L1076)
+[source](../../../pkgs/http/httpc.cx#L1080)
 
 ### hc_stream
 
@@ -252,7 +252,7 @@ TLS owns no descriptor; neither success nor failure sends a cleanup record.
 int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1087)
+[source](../../../pkgs/http/httpc.cx#L1091)
 
 ### hc_do
 
@@ -260,7 +260,7 @@ int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char
 int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1116)
+[source](../../../pkgs/http/httpc.cx#L1120)
 
 ### hc_pool_new
 
@@ -268,7 +268,7 @@ int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap)
 int hc_pool_new(const HcPoolOpts *opts, HcPool **out)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1227)
+[source](../../../pkgs/http/httpc.cx#L1231)
 
 ### hc_pool_free
 
@@ -278,7 +278,7 @@ void hc_pool_free(HcPool *p)
 
 In a forked child the descriptors are closed without writing: the TLS state belongs to the parent.
 
-[source](../../../pkgs/http/httpc.cx#L1262)
+[source](../../../pkgs/http/httpc.cx#L1266)
 
 ### hc_pool_stats
 
@@ -286,7 +286,7 @@ In a forked child the descriptors are closed without writing: the TLS state belo
 void hc_pool_stats(const HcPool *p, HcPoolStats *out)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1271)
+[source](../../../pkgs/http/httpc.cx#L1275)
 
 ### hc_pool_stream
 
@@ -294,7 +294,7 @@ void hc_pool_stats(const HcPool *p, HcPoolStats *out)
 int hc_pool_stream(HcPool *p, const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1697)
+[source](../../../pkgs/http/httpc.cx#L1701)
 
 ### hc_pool_stream_trusted
 
@@ -302,7 +302,7 @@ int hc_pool_stream(HcPool *p, const HcReq *req, const HcStreamOptions *options, 
 int hc_pool_stream_trusted(HcPool *p, const HcReq *req, const HcStreamOptions *options, const HcTrustSnapshot *snapshot, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1702)
+[source](../../../pkgs/http/httpc.cx#L1706)
 
 ### hc_pool_do
 
@@ -310,7 +310,7 @@ int hc_pool_stream_trusted(HcPool *p, const HcReq *req, const HcStreamOptions *o
 int hc_pool_do(HcPool *p, const HcReq *req, HcResp *resp, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1712)
+[source](../../../pkgs/http/httpc.cx#L1716)
 
 ### Constants and types
 
@@ -687,7 +687,7 @@ int hc_io_budget_phase(HcIoBudget *b, long phase_ms, int phase_timeout)
 int hc_io_budget_tick(HcIoBudget *b, int progressed)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L630)
+[source](../../../pkgs/http/tlsconn.cx#L634)
 
 ### hc_tls_idle
 
@@ -697,7 +697,7 @@ int hc_tls_idle(const HcTlsConn *tc)
 
 1 when the connection is open and holds no unread plaintext: safe to idle in a pool.
 
-[source](../../../pkgs/http/tlsconn.cx#L635)
+[source](../../../pkgs/http/tlsconn.cx#L639)
 
 ### hc_tls_discard
 
@@ -707,7 +707,7 @@ void hc_tls_discard(HcTlsConn *tc)
 
 Destroy local state without touching the borrowed descriptor or the wire.
 
-[source](../../../pkgs/http/tlsconn.cx#L640)
+[source](../../../pkgs/http/tlsconn.cx#L644)
 
 ### hc_tls_write_until
 
@@ -718,7 +718,7 @@ int hc_tls_write_until(HcTlsConn *tc, const void *buf, long n, HcIoBudget *b)
 Send application data on a borrowed nonblocking, authenticated connection.
 A transport/record failure discards the context, not the caller's FD.
 
-[source](../../../pkgs/http/tlsconn.cx#L664)
+[source](../../../pkgs/http/tlsconn.cx#L672)
 
 ### hc_tls_read_until
 
@@ -728,7 +728,7 @@ long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b)
 
 Cached plaintext and control records do not renew the receive gate.
 
-[source](../../../pkgs/http/tlsconn.cx#L713)
+[source](../../../pkgs/http/tlsconn.cx#L721)
 
 ### Constants and types
 
