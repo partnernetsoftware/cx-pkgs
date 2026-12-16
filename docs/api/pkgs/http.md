@@ -278,7 +278,7 @@ long hck_send_until(int fd, const void *buf, long n, sy_deadline_t d)
 
 Send up to N bytes of BUF on FD before D: bytes sent, -ETIMEDOUT, or -errno.
 
-[source](../../../pkgs/http/hcclock.cx#L179)
+[source](../../../pkgs/http/hcclock.cx#L183)
 
 ### hck_recv_until
 
@@ -288,7 +288,7 @@ long hck_recv_until(int fd, void *buf, long n, sy_deadline_t d)
 
 Receive up to N bytes into BUF from FD before D: bytes, 0 at EOF, -ETIMEDOUT, or -errno.
 
-[source](../../../pkgs/http/hcclock.cx#L184)
+[source](../../../pkgs/http/hcclock.cx#L188)
 
 ### hck_connect_until
 
@@ -299,7 +299,7 @@ int hck_connect_until(const sy_addr_t *a, sy_deadline_t d)
 Connect a TCP socket to A before D: the nonblocking descriptor, or -errno (-ETIMEDOUT), as
 sy_tcp_connect_until.
 
-[source](../../../pkgs/http/hcclock.cx#L190)
+[source](../../../pkgs/http/hcclock.cx#L194)
 
 ### hck_connect
 
@@ -310,7 +310,7 @@ int hck_connect(const sy_addr_t *a, long ms)
 Connect a TCP socket to A within MS milliseconds: the blocking descriptor, or -errno
 (-ETIMEDOUT).
 
-[source](../../../pkgs/http/hcclock.cx#L209)
+[source](../../../pkgs/http/hcclock.cx#L213)
 
 ## http.httpc
 
