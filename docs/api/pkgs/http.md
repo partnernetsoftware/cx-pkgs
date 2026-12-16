@@ -5,7 +5,7 @@
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
 | [`http.h2client`](#httph2client) | `#pragma cx use http.h2client` | 0.1.0 | mem.bytes,mem.heap,net.hpack,net.h2frame,http.httperr | `pkgs/http/check-h2client.cx` | RFC 9113 HTTP/2 client connection: streams, flow control, GOAWAY, DoS caps (no I/O) |
-| [`http.hcclock`](#httphcclock) | `#pragma cx use http.hcclock` | 0.1.0 | - | - | The http package's one entry to time and blocking waits (fixture clock seam) |
+| [`http.hcclock`](#httphcclock) | `#pragma cx use http.hcclock` | 0.1.0 | - | `pkgs/http/check-hcclock.cx` | The http package's one entry to time and blocking waits (fixture clock seam) |
 | [`http.httpc`](#httphttpc) | `#pragma cx use http.httpc` | 0.11.0 | http.hcclock,http.httperr,http.httpurl,http.x509chain,http.tlsconn,crypto.x509,crypto.sha256,http.h2client | `pkgs/http/check-httpc.cx` | HTTP/1.1 + HTTPS client (chunked, streaming, timeouts); pool speaks HTTP/2 |
 | [`http.httperr`](#httphttperr) | `#pragma cx use http.httperr` | 0.1.6 | - | - | Unified HTTP/TLS error codes and strerror |
 | [`http.https`](#httphttps) | `#pragma cx use http.https` | 0.2.1 | http.httpc,crypto.sha256 | `pkgs/http/check-https.cx` | Pinned one-shot HTTPS GET over http.httpc |
@@ -193,7 +193,7 @@ long hck_now_ms(void)
 
 Monotonic milliseconds; only differences are meaningful.
 
-[source](../../../pkgs/http/hcclock.cx#L19)
+[source](../../../pkgs/http/hcclock.cx#L50)
 
 ### hck_now_ns
 
@@ -203,7 +203,60 @@ int64_t hck_now_ns(void)
 
 Monotonic nanoseconds, the clock of sy_deadline_t; -1 when it cannot be read.
 
-[source](../../../pkgs/http/hcclock.cx#L22)
+[source](../../../pkgs/http/hcclock.cx#L53)
+
+### hck_deadline_in
+
+```c
+sy_deadline_t hck_deadline_in(long ms)
+```
+
+A deadline MS milliseconds from now on the clock in use.
+
+[source](../../../pkgs/http/hcclock.cx#L56)
+
+### hck_epoch
+
+```c
+long hck_epoch(void)
+```
+
+Changes whenever a clock is installed or removed: a value saved under one clock is stale.
+
+[source](../../../pkgs/http/hcclock.cx#L64)
+
+### hck_same_epoch
+
+```c
+int hck_same_epoch(long epoch)
+```
+
+1 when the clock in use is still the one of EPOCH (an earlier hck_epoch()); else 0, and
+hck_test_error() reads "fixture clock changed" until the next install or removal. A request
+takes EPOCH before it runs a caller's callback, the only place a clock can change under it.
+
+[source](../../../pkgs/http/hcclock.cx#L71)
+
+### hck_test_error
+
+```c
+const char *hck_test_error(void)
+```
+
+The sticky fixture-clock failure ("fixture clock stalled", "fixture clock bad record"), or 0.
+
+[source](../../../pkgs/http/hcclock.cx#L78)
+
+### hc_test_set_clock
+
+```c
+int hc_test_set_clock(int wake_fd)
+```
+
+Install the fixture clock reading records from WAKE_FD, or (WAKE_FD -1) return to the real
+clock. HC_OK, or HC_EINVAL for another negative descriptor.
+
+[source](../../../pkgs/http/hcclock.cx#L82)
 
 ### hck_readable
 
@@ -211,9 +264,11 @@ Monotonic nanoseconds, the clock of sy_deadline_t; -1 when it cannot be read.
 int hck_readable(int fd, long ms)
 ```
 
-1 when FD is readable within MS milliseconds, 0 on timeout, -errno on error.
+1 when FD is readable within MS milliseconds (MS < 0: no limit), 0 on timeout, -errno. The
+limit starts at the virtual time of the call; records already queued count as time spent
+waiting.
 
-[source](../../../pkgs/http/hcclock.cx#L25)
+[source](../../../pkgs/http/hcclock.cx#L157)
 
 ### hck_send_until
 
@@ -223,7 +278,7 @@ long hck_send_until(int fd, const void *buf, long n, sy_deadline_t d)
 
 Send up to N bytes of BUF on FD before D: bytes sent, -ETIMEDOUT, or -errno.
 
-[source](../../../pkgs/http/hcclock.cx#L28)
+[source](../../../pkgs/http/hcclock.cx#L179)
 
 ### hck_recv_until
 
@@ -233,7 +288,18 @@ long hck_recv_until(int fd, void *buf, long n, sy_deadline_t d)
 
 Receive up to N bytes into BUF from FD before D: bytes, 0 at EOF, -ETIMEDOUT, or -errno.
 
-[source](../../../pkgs/http/hcclock.cx#L31)
+[source](../../../pkgs/http/hcclock.cx#L184)
+
+### hck_connect_until
+
+```c
+int hck_connect_until(const sy_addr_t *a, sy_deadline_t d)
+```
+
+Connect a TCP socket to A before D: the nonblocking descriptor, or -errno (-ETIMEDOUT), as
+sy_tcp_connect_until.
+
+[source](../../../pkgs/http/hcclock.cx#L190)
 
 ### hck_connect
 
@@ -241,9 +307,10 @@ Receive up to N bytes into BUF from FD before D: bytes, 0 at EOF, -ETIMEDOUT, or
 int hck_connect(const sy_addr_t *a, long ms)
 ```
 
-Connect a TCP socket to A within MS milliseconds: the descriptor, or -errno (-ETIMEDOUT).
+Connect a TCP socket to A within MS milliseconds: the blocking descriptor, or -errno
+(-ETIMEDOUT).
 
-[source](../../../pkgs/http/hcclock.cx#L34)
+[source](../../../pkgs/http/hcclock.cx#L209)
 
 ## http.httpc
 
@@ -276,7 +343,7 @@ Returns value length (>= 0) on hit, or -1 if not found / buffer too small.
 int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1047)
+[source](../../../pkgs/http/httpc.cx#L1060)
 
 ### hc_stream_until
 
@@ -289,7 +356,7 @@ Host. TOTAL is a positive, absolute monotonic deadline, not a duration.
 Callbacks are synchronous; check both before and after calling them.
 Bytes already committed by the kernel cannot be undone.
 
-[source](../../../pkgs/http/httpc.cx#L1056)
+[source](../../../pkgs/http/httpc.cx#L1069)
 
 ### hc_stream_trusted
 
@@ -300,7 +367,7 @@ int hc_stream_trusted(const HcReq *req, const HcStreamOptions *options, const Hc
 Borrow a published CA snapshot only for this HTTPS call. The URL still
 determines the peer identity. Never consult a path or fall back to HTTP.
 
-[source](../../../pkgs/http/httpc.cx#L1068)
+[source](../../../pkgs/http/httpc.cx#L1081)
 
 ### hc_stream_trusted_until
 
@@ -311,7 +378,7 @@ int hc_stream_trusted_until(const HcReq *req, const HcStreamOptions *options, co
 Absolute HTTPS stream with one numeric target and a borrowed CA snapshot.
 TLS owns no descriptor; neither success nor failure sends a cleanup record.
 
-[source](../../../pkgs/http/httpc.cx#L1081)
+[source](../../../pkgs/http/httpc.cx#L1094)
 
 ### hc_stream
 
@@ -319,7 +386,7 @@ TLS owns no descriptor; neither success nor failure sends a cleanup record.
 int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1092)
+[source](../../../pkgs/http/httpc.cx#L1105)
 
 ### hc_do
 
@@ -327,7 +394,7 @@ int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char
 int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1121)
+[source](../../../pkgs/http/httpc.cx#L1134)
 
 ### hc_pool_new
 
@@ -335,7 +402,7 @@ int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap)
 int hc_pool_new(const HcPoolOpts *opts, HcPool **out)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1232)
+[source](../../../pkgs/http/httpc.cx#L1246)
 
 ### hc_pool_free
 
@@ -345,7 +412,7 @@ void hc_pool_free(HcPool *p)
 
 In a forked child the descriptors are closed without writing: the TLS state belongs to the parent.
 
-[source](../../../pkgs/http/httpc.cx#L1267)
+[source](../../../pkgs/http/httpc.cx#L1281)
 
 ### hc_pool_stats
 
@@ -353,7 +420,7 @@ In a forked child the descriptors are closed without writing: the TLS state belo
 void hc_pool_stats(const HcPool *p, HcPoolStats *out)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1276)
+[source](../../../pkgs/http/httpc.cx#L1290)
 
 ### hc_pool_stream
 
@@ -361,7 +428,7 @@ void hc_pool_stats(const HcPool *p, HcPoolStats *out)
 int hc_pool_stream(HcPool *p, const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1702)
+[source](../../../pkgs/http/httpc.cx#L1728)
 
 ### hc_pool_stream_trusted
 
@@ -369,7 +436,7 @@ int hc_pool_stream(HcPool *p, const HcReq *req, const HcStreamOptions *options, 
 int hc_pool_stream_trusted(HcPool *p, const HcReq *req, const HcStreamOptions *options, const HcTrustSnapshot *snapshot, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1707)
+[source](../../../pkgs/http/httpc.cx#L1733)
 
 ### hc_pool_do
 
@@ -377,7 +444,7 @@ int hc_pool_stream_trusted(HcPool *p, const HcReq *req, const HcStreamOptions *o
 int hc_pool_do(HcPool *p, const HcReq *req, HcResp *resp, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1717)
+[source](../../../pkgs/http/httpc.cx#L1743)
 
 ### Constants and types
 

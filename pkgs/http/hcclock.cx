@@ -1,34 +1,224 @@
 #pragma cx module hcclock
 #pragma cx use sys.time
+#pragma cx use sys.io
+#pragma cx use sys.poll
+#pragma cx use sys.fs
 #pragma cx use sysx.net
+#pragma cx use http.httperr
 /* hcclock -- the one entry to time and blocking waits for the http package (R1, fixture clock).
  *
  * httpc and tlsconn read the clock and wait on descriptors only through these functions, so a
- * deadline suite can later drive them from a fixture clock (plans: httpc-fixture-clock, step 2)
- * instead of the wall clock. tools/check-httpc-clock.cx refuses any other clock read or wait in
- * the package's product files.
+ * deadline suite can drive them from a fixture clock instead of the wall clock
+ * (plans/httpc-fixture-clock.md). tools/check-httpc-clock.cx refuses any other clock read or
+ * wait in the package's product files, and any use of hc_test_set_clock outside test code.
  *
- * This step has the real clock only: every function is the sys call it names.
- *   hck_now_ms / hck_now_ns     monotonic time (sy_now_ms / sy_mono_ns)
- *   hck_readable(fd, ms)        sy_readable
- *   hck_send_until / hck_recv_until(fd, buf, n, d)   sy_tcp_send_until / sy_tcp_recv_until
- *   hck_connect(a, ms)          sy_tcp_connect_to
+ *   hck_now_ms / hck_now_ns     monotonic time
+ *   hck_deadline_in(ms)         a deadline MS from now, on the same clock
+ *   hck_readable(fd, ms)        1 readable, 0 timeout, -errno
+ *   hck_send_until / hck_recv_until(fd, buf, n, d)   one transfer before D on a nonblocking socket
+ *   hck_connect(a, ms)          a connected blocking TCP descriptor, or -errno (-ETIMEDOUT)
+ *   hck_connect_until(a, d)     a connected nonblocking TCP descriptor before D, or -errno
+ *   hck_epoch()                 changes whenever the clock is installed or removed
+ *
+ * Real clock (the default, and the only one a product ever uses): each function is the sys call
+ * it names.
+ *
+ * Fixture clock (hc_test_set_clock(WAKE_FD), test code only): time is virtual. It starts at 1 s
+ * and grows only by records "advance <ms>\n" (MS: 1 to 9 decimal digits) read from WAKE_FD, one
+ * end of a loopback TCP socket pair (a socket on every target, so WSAPoll can watch it). Every
+ * wait polls its descriptor and WAKE_FD together and reports a timeout only when virtual time has
+ * reached its deadline; records are read into the one process-wide virtual time, so a record
+ * taken in by one wait is seen by every later wait. A wait that sees neither readiness nor a
+ * record within 10 s of real time fails with -EIO and hck_test_error() "fixture clock stalled";
+ * any malformed record (negative, non-numeric, over-long, another word, a partial line at end of
+ * stream) fails with -EIO and "fixture clock bad record". Either failure is sticky: every later
+ * wait fails at once, so a broken fixture costs one 10 s cap, not one per case.
  */
 
+enum { HCK_STALL_MS = 10000, HCK_LINE_MAX = 32 };
+static const int64_t HCK_VIRTUAL_START_NS = 1000000000LL;
+
+static int g_wake = -1;            /* fixture clock: the wake descriptor; -1: real clock */
+static int64_t g_vns;              /* virtual time, nanoseconds */
+static long g_epoch;
+static char g_line[HCK_LINE_MAX];
+static int g_line_n;
+static const char *g_error;        /* sticky fixture failure, or 0 */
+static int g_wake_eof;             /* the wake stream ended: no more records */
+
 /* Monotonic milliseconds; only differences are meaningful. */
-long hck_now_ms(void) { return sy_now_ms(); }
+long hck_now_ms(void) { return g_wake < 0 ? sy_now_ms() : (long)(g_vns / 1000000LL); }
 
 /* Monotonic nanoseconds, the clock of sy_deadline_t; -1 when it cannot be read. */
-int64_t hck_now_ns(void) { return sy_mono_ns(); }
+int64_t hck_now_ns(void) { return g_wake < 0 ? sy_mono_ns() : g_vns; }
 
-/* 1 when FD is readable within MS milliseconds, 0 on timeout, -errno on error. */
-int hck_readable(int fd, long ms) { return sy_readable(fd, ms); }
+/* A deadline MS milliseconds from now on the clock in use. */
+sy_deadline_t hck_deadline_in(long ms) {
+    if (g_wake < 0) return sy_deadline_in(ms);
+    sy_deadline_t d;
+    d.at_ns = g_vns + (int64_t)(ms < 0 ? 0 : ms) * 1000000LL;
+    return d;
+}
+
+/* Changes whenever a clock is installed or removed: a value saved under one clock is stale. */
+long hck_epoch(void) { return g_epoch; }
+
+static const char *g_note;         /* "fixture clock changed" after a request saw the clock change */
+
+/* 1 when the clock in use is still the one of EPOCH (an earlier hck_epoch()); else 0, and
+   hck_test_error() reads "fixture clock changed" until the next install or removal. A request
+   takes EPOCH before it runs a caller's callback, the only place a clock can change under it. */
+int hck_same_epoch(long epoch) {
+    if (epoch == g_epoch) return 1;
+    g_note = "fixture clock changed";
+    return 0;
+}
+
+/* The sticky fixture-clock failure ("fixture clock stalled", "fixture clock bad record"), or 0. */
+const char *hck_test_error(void) { return g_error ? g_error : g_note; }
+
+/* Install the fixture clock reading records from WAKE_FD, or (WAKE_FD -1) return to the real
+   clock. HC_OK, or HC_EINVAL for another negative descriptor. */
+int hc_test_set_clock(int wake_fd) {
+    if (wake_fd < -1) return HC_EINVAL;
+    g_wake = wake_fd;
+    g_vns = HCK_VIRTUAL_START_NS;
+    g_line_n = 0;
+    g_error = 0;
+    g_note = 0;
+    g_wake_eof = 0;
+    g_epoch++;
+    return HC_OK;
+}
+
+/* One complete record line (without its newline): 0, or -1 when malformed. */
+static int hck_record(const char *s, int n) {
+    static const char word[] = "advance ";
+    int w = (int)sizeof word - 1;
+    if (n <= w || n > w + 9 || memcmp(s, word, (size_t)w)) return -1;
+    int64_t ms = 0;
+    for (int i = w; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        ms = ms * 10 + (s[i] - '0');
+    }
+    g_vns += ms * 1000000LL;
+    return 0;
+}
+
+/* Take in every record WAKE_FD holds without waiting. 0, or -EIO on a malformed record. */
+static int hck_drain(void) {
+    char buf[256];
+    for (;;) {
+        if (g_wake_eof || sy_readable(g_wake, 0) != 1) return 0;
+        long k = sy_recv(g_wake, buf, (long)sizeof buf);
+        if (k < 0) { g_error = "fixture clock bad record"; return -EIO; }
+        if (k == 0) {
+            g_wake_eof = 1;
+            if (g_line_n) { g_error = "fixture clock bad record"; return -EIO; }
+            return 0;
+        }
+        for (long i = 0; i < k; i++) {
+            if (buf[i] == '\n') {
+                if (hck_record(g_line, g_line_n)) { g_error = "fixture clock bad record"; return -EIO; }
+                g_line_n = 0;
+            } else if (g_line_n >= HCK_LINE_MAX) {
+                g_error = "fixture clock bad record";
+                return -EIO;
+            } else {
+                g_line[g_line_n++] = buf[i];
+            }
+        }
+    }
+}
+
+/* Fixture clock: wait until FD has EVENTS or virtual time reaches UNTIL_NS (UNTIL_NS < 0: no
+   deadline). 1 ready, 0 when the deadline came first, -EIO on a fixture failure, -errno. */
+static int hck_vwait(int fd, short events, int64_t until_ns) {
+    if (g_error) return -EIO;
+    long real_end = sy_now_ms() + HCK_STALL_MS;
+    for (;;) {
+        if (hck_drain()) return -EIO;
+        sy_pollfd_t p[2] = {{fd, events, 0}, {g_wake, SY_POLLIN, 0}};
+        int r = sy_poll(p, 1, 0);
+        if (r < 0) return r;
+        if (r > 0 && p[0].revents) return 1;
+        if (until_ns >= 0 && g_vns >= until_ns) return 0;
+        long left = real_end - sy_now_ms();
+        if (left <= 0) { g_error = "fixture clock stalled"; return -EIO; }
+        r = sy_poll(p, g_wake_eof ? 1 : 2, left);
+        if (r < 0) return r;
+        if (p[0].revents) return 1;
+    }
+}
+
+/* 1 when FD is readable within MS milliseconds (MS < 0: no limit), 0 on timeout, -errno. The
+   limit starts at the virtual time of the call; records already queued count as time spent
+   waiting. */
+int hck_readable(int fd, long ms) {
+    if (g_wake < 0) return sy_readable(fd, ms);
+    return hck_vwait(fd, SY_POLLIN, ms < 0 ? -1 : g_vns + (int64_t)ms * 1000000LL);
+}
+
+/* Send or receive up to N bytes on nonblocking FD before D under the fixture clock. */
+static long hck_vtransfer(int fd, void *rbuf, const void *wbuf, long n, sy_deadline_t d) {
+    if (fd < 0) return -EBADF;
+    if ((!rbuf && !wbuf) || n <= 0 || d.at_ns <= 0) return -EINVAL;
+    for (;;) {
+        if (hck_drain()) return -EIO;
+        if (g_vns >= d.at_ns) return -ETIMEDOUT;
+        long k = wbuf ? sy_send(fd, wbuf, n) : sy_recv(fd, rbuf, n);
+        if (k >= 0) return k;
+        if (k != -EAGAIN && k != -EWOULDBLOCK && k != -EINTR) return k;
+        int r = hck_vwait(fd, wbuf ? SY_POLLOUT : SY_POLLIN, d.at_ns);
+        if (r < 0) return r;
+        if (r == 0) return -ETIMEDOUT;
+    }
+}
 
 /* Send up to N bytes of BUF on FD before D: bytes sent, -ETIMEDOUT, or -errno. */
-long hck_send_until(int fd, const void *buf, long n, sy_deadline_t d) { return sy_tcp_send_until(fd, buf, n, d); }
+long hck_send_until(int fd, const void *buf, long n, sy_deadline_t d) {
+    return g_wake < 0 ? sy_tcp_send_until(fd, buf, n, d) : hck_vtransfer(fd, NULL, buf, n, d);
+}
 
 /* Receive up to N bytes into BUF from FD before D: bytes, 0 at EOF, -ETIMEDOUT, or -errno. */
-long hck_recv_until(int fd, void *buf, long n, sy_deadline_t d) { return sy_tcp_recv_until(fd, buf, n, d); }
+long hck_recv_until(int fd, void *buf, long n, sy_deadline_t d) {
+    return g_wake < 0 ? sy_tcp_recv_until(fd, buf, n, d) : hck_vtransfer(fd, buf, NULL, n, d);
+}
 
-/* Connect a TCP socket to A within MS milliseconds: the descriptor, or -errno (-ETIMEDOUT). */
-int hck_connect(const sy_addr_t *a, long ms) { return sy_tcp_connect_to(a, ms); }
+/* Connect a TCP socket to A before D: the nonblocking descriptor, or -errno (-ETIMEDOUT), as
+   sy_tcp_connect_until. */
+int hck_connect_until(const sy_addr_t *a, sy_deadline_t d) {
+    if (g_wake < 0) return sy_tcp_connect_until(a, d);
+    if (!a || d.at_ns <= 0) return -EINVAL;
+    if (g_vns >= d.at_ns) return -ETIMEDOUT;
+    int busy = 0;
+    int fd = sy_tcp_connect_start(a, &busy);
+    if (fd < 0) return fd;
+    if (busy) {
+        int r = hck_vwait(fd, SY_POLLOUT, d.at_ns);
+        long err = 0;
+        if (r == 0) r = -ETIMEDOUT;
+        else if (r > 0) r = sy_sockopt_get(fd, SY_SO_ERROR, &err) ? -EIO : err ? -(int)err : 0;
+        if (r < 0) { sy_close(fd); return r; }
+    }
+    return fd;
+}
+
+/* Connect a TCP socket to A within MS milliseconds: the blocking descriptor, or -errno
+   (-ETIMEDOUT). */
+int hck_connect(const sy_addr_t *a, long ms) {
+    if (g_wake < 0) return sy_tcp_connect_to(a, ms);
+    int busy = 0;
+    int64_t until = ms < 0 ? -1 : g_vns + (int64_t)ms * 1000000LL;
+    int fd = sy_tcp_connect_start(a, &busy);
+    if (fd < 0) return fd;
+    if (busy) {
+        int r = hck_vwait(fd, SY_POLLOUT, until);
+        long err = 0;
+        if (r == 0) r = -ETIMEDOUT;
+        else if (r > 0) r = sy_sockopt_get(fd, SY_SO_ERROR, &err) ? -EIO : err ? -(int)err : 0;
+        if (r < 0) { sy_close(fd); return r; }
+    }
+    if (sy_fd_nonblock(fd, 0)) { sy_close(fd); return -EIO; }
+    return fd;
+}

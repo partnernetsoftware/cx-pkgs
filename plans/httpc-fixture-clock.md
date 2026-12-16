@@ -65,9 +65,17 @@ A product file that references it is refused (section 5).
 
 - Process state and timing. The hook is process-wide. A suite installs it once before its first
   request and removes it after its last one, with no connection, pool slot or budget alive across
-  either change: a deadline computed on one clock is never compared on the other. Installing or
-  removing it while a pool holds connections returns `HC_EINVAL`. A mutant proves the removal: after
-  `hc_test_set_clock(-1)` a paced real-clock case must time out on real time again.
+  either change: a deadline computed on one clock is never compared on the other. Every install or
+  removal moves `hck_epoch()`; a pooled connection records the epoch at checkin and one saved under
+  another epoch is expired at the next checkout instead of compared (step 2: this replaces the
+  `HC_EINVAL` refusal first planned, which would have needed a process-wide count of pooled
+  connections; pools are owned by their callers). Suites take their deadlines with
+  `hck_deadline_in`, on the clock in use. A case proves the removal: after `hc_test_set_clock(-1)`
+  a wait times out on real time again. A request in flight (2:cc): the clock can only change under
+  it inside a caller's callback, so httpc takes `hck_epoch()` before every callback and, if it
+  changed, ends the request with `HC_EIO` ("fixture clock changed", `hck_test_error()`) instead of
+  comparing deadlines of the old clock with the new one; check-hcclock switches the clock from
+  on_head, to the real clock and to another fixture clock, and requires that error at once.
 - The 10 s cap inside the 90 s command window. After the first "fixture clock stalled" in a
   process, every later wait fails at once with the same error (no second 10 s wait), the suite
   prints its remaining cases as FAIL and ends, so a broken fixture costs at most one cap.
