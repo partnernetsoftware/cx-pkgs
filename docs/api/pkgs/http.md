@@ -193,7 +193,7 @@ long hck_now_ms(void)
 
 Monotonic milliseconds; only differences are meaningful.
 
-[source](../../../pkgs/http/hcclock.cx#L50)
+[source](../../../pkgs/http/hcclock.cx#L66)
 
 ### hck_now_ns
 
@@ -203,7 +203,7 @@ int64_t hck_now_ns(void)
 
 Monotonic nanoseconds, the clock of sy_deadline_t; -1 when it cannot be read.
 
-[source](../../../pkgs/http/hcclock.cx#L53)
+[source](../../../pkgs/http/hcclock.cx#L69)
 
 ### hck_deadline_in
 
@@ -213,7 +213,7 @@ sy_deadline_t hck_deadline_in(long ms)
 
 A deadline MS milliseconds from now on the clock in use.
 
-[source](../../../pkgs/http/hcclock.cx#L56)
+[source](../../../pkgs/http/hcclock.cx#L72)
 
 ### hck_epoch
 
@@ -223,7 +223,7 @@ long hck_epoch(void)
 
 Changes whenever a clock is installed or removed: a value saved under one clock is stale.
 
-[source](../../../pkgs/http/hcclock.cx#L64)
+[source](../../../pkgs/http/hcclock.cx#L80)
 
 ### hck_same_epoch
 
@@ -235,7 +235,7 @@ int hck_same_epoch(long epoch)
 hck_test_error() reads "fixture clock changed" until the next install or removal. A request
 takes EPOCH before it runs a caller's callback, the only place a clock can change under it.
 
-[source](../../../pkgs/http/hcclock.cx#L71)
+[source](../../../pkgs/http/hcclock.cx#L87)
 
 ### hck_test_error
 
@@ -245,7 +245,7 @@ const char *hck_test_error(void)
 
 The sticky fixture-clock failure ("fixture clock stalled", "fixture clock bad record"), or 0.
 
-[source](../../../pkgs/http/hcclock.cx#L78)
+[source](../../../pkgs/http/hcclock.cx#L94)
 
 ### hc_test_set_clock
 
@@ -256,7 +256,18 @@ int hc_test_set_clock(int wake_fd)
 Install the fixture clock reading records from WAKE_FD, or (WAKE_FD -1) return to the real
 clock. HC_OK, or HC_EINVAL for another negative descriptor.
 
-[source](../../../pkgs/http/hcclock.cx#L82)
+[source](../../../pkgs/http/hcclock.cx#L98)
+
+### hc_test_advance
+
+```c
+int hc_test_advance(long ms)
+```
+
+Fixture clock only: MS milliseconds (0 or more) pass for this process at once, as when a
+client callback runs that long. HC_OK, or HC_EINVAL under the real clock or for MS < 0.
+
+[source](../../../pkgs/http/hcclock.cx#L114)
 
 ### hck_readable
 
@@ -268,7 +279,7 @@ int hck_readable(int fd, long ms)
 limit starts at the virtual time of the call; records already queued count as time spent
 waiting.
 
-[source](../../../pkgs/http/hcclock.cx#L157)
+[source](../../../pkgs/http/hcclock.cx#L202)
 
 ### hck_send_until
 
@@ -278,7 +289,7 @@ long hck_send_until(int fd, const void *buf, long n, sy_deadline_t d)
 
 Send up to N bytes of BUF on FD before D: bytes sent, -ETIMEDOUT, or -errno.
 
-[source](../../../pkgs/http/hcclock.cx#L183)
+[source](../../../pkgs/http/hcclock.cx#L229)
 
 ### hck_recv_until
 
@@ -288,7 +299,7 @@ long hck_recv_until(int fd, void *buf, long n, sy_deadline_t d)
 
 Receive up to N bytes into BUF from FD before D: bytes, 0 at EOF, -ETIMEDOUT, or -errno.
 
-[source](../../../pkgs/http/hcclock.cx#L188)
+[source](../../../pkgs/http/hcclock.cx#L234)
 
 ### hck_connect_until
 
@@ -299,7 +310,7 @@ int hck_connect_until(const sy_addr_t *a, sy_deadline_t d)
 Connect a TCP socket to A before D: the nonblocking descriptor, or -errno (-ETIMEDOUT), as
 sy_tcp_connect_until.
 
-[source](../../../pkgs/http/hcclock.cx#L194)
+[source](../../../pkgs/http/hcclock.cx#L240)
 
 ### hck_connect
 
@@ -310,7 +321,7 @@ int hck_connect(const sy_addr_t *a, long ms)
 Connect a TCP socket to A within MS milliseconds: the blocking descriptor, or -errno
 (-ETIMEDOUT).
 
-[source](../../../pkgs/http/hcclock.cx#L213)
+[source](../../../pkgs/http/hcclock.cx#L259)
 
 ## http.httpc
 

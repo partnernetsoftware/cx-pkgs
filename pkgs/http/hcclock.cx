@@ -24,15 +24,28 @@
  * it names.
  *
  * Fixture clock (hc_test_set_clock(WAKE_FD), test code only): time is virtual. It starts at 1 s
- * and grows only by records "advance <ms>\n" (MS: 1 to 9 decimal digits) read from WAKE_FD, one
+ * and grows only by records "advance <ms> <bytes>\n" (each 1 to 9 decimal digits; BYTES below)
+ * read from WAKE_FD, one
  * end of a loopback TCP socket pair (a socket on every target, so WSAPoll can watch it). Every
  * wait polls its descriptor and WAKE_FD together and reports a timeout only when virtual time has
  * reached its deadline; records are read into the one process-wide virtual time, so a record
  * taken in by one wait is seen by every later wait. A wait that sees neither readiness nor a
  * record within 10 s of real time fails with -EIO and hck_test_error() "fixture clock stalled";
- * any malformed record (negative, non-numeric, over-long, another word, a partial line at end of
- * stream) fails with -EIO and "fixture clock bad record". Either failure is sticky: every later
+ * any malformed record (negative, non-numeric, over-long, another word, a missing field, a
+ * partial line at end of stream) fails with -EIO and "fixture clock bad record". Either failure
+ * is sticky: every later
  * wait fails at once, so a broken fixture costs one 10 s cap, not one per case.
+ *
+ * Order (step 3). Two TCP connections keep no order between them: a peer's bytes on the data
+ * connection can reach the client after a record it wrote later on WAKE_FD (TCP small queues
+ * and autocorking defer one socket's segments and not the other's). So every record names the
+ * bytes it follows (2:cc): BYTES is the peer's running total written on all its data
+ * connections since the clock was installed, not the bytes since the last record. The record is
+ * held, time unchanged and nothing more read from WAKE_FD, until the receives of hck_recv_until
+ * since the install total BYTES; the wait for them keeps the 10 s cap, so a client that reads
+ * its data any other way ends with "fixture clock stalled". Each record applied is
+ * acknowledged with one byte "." on WAKE_FD: a peer that waits for it before its next event
+ * (lockstep) never has two records in flight.
  */
 
 enum { HCK_STALL_MS = 10000, HCK_LINE_MAX = 32 };
@@ -45,6 +58,9 @@ static char g_line[HCK_LINE_MAX];
 static int g_line_n;
 static const char *g_error;        /* sticky fixture failure, or 0 */
 static int g_wake_eof;             /* the wake stream ended: no more records */
+static int64_t g_rx;               /* bytes received through hck_recv_until since the install */
+static int g_held;                 /* a complete record waits for its bytes */
+static int64_t g_held_ms, g_held_need;
 
 /* Monotonic milliseconds; only differences are meaningful. */
 long hck_now_ms(void) { return g_wake < 0 ? sy_now_ms() : (long)(g_vns / 1000000LL); }
@@ -87,46 +103,75 @@ int hc_test_set_clock(int wake_fd) {
     g_error = 0;
     g_note = 0;
     g_wake_eof = 0;
+    g_rx = 0;
+    g_held = 0;
     g_epoch++;
     return HC_OK;
 }
 
-/* One complete record line (without its newline): 0, or -1 when malformed. */
+/* Fixture clock only: MS milliseconds (0 or more) pass for this process at once, as when a
+   client callback runs that long. HC_OK, or HC_EINVAL under the real clock or for MS < 0. */
+int hc_test_advance(long ms) {
+    if (g_wake < 0 || ms < 0) return HC_EINVAL;
+    g_vns += (int64_t)ms * 1000000LL;
+    return HC_OK;
+}
+
+/* One complete record line (without its newline) held as g_held_ms / g_held_need: 0, or -1 when
+   malformed (not "advance <ms> <bytes>", each number 1 to 9 decimal digits, one space apart). */
 static int hck_record(const char *s, int n) {
     static const char word[] = "advance ";
     int w = (int)sizeof word - 1;
-    if (n <= w || n > w + 9 || memcmp(s, word, (size_t)w)) return -1;
-    int64_t ms = 0;
-    for (int i = w; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9') return -1;
-        ms = ms * 10 + (s[i] - '0');
+    if (n <= w || memcmp(s, word, (size_t)w)) return -1;
+    int64_t v[2] = {0, 0};
+    for (int f = 0, i = w; f < 2; f++) {
+        int start = i;
+        while (i < n && s[i] >= '0' && s[i] <= '9') v[f] = v[f] * 10 + (s[i++] - '0');
+        if (i == start || i - start > 9) return -1;
+        if (f == 1) {
+            if (i != n) return -1;
+        } else if (i == n || s[i++] != ' ') {
+            return -1;
+        }
     }
-    g_vns += ms * 1000000LL;
+    g_held_ms = v[0];
+    g_held_need = v[1];
+    g_held = 1;
     return 0;
 }
 
-/* Take in every record WAKE_FD holds without waiting. 0, or -EIO on a malformed record. */
+/* Apply the held record once its bytes have been received: 1 when none is held after the call,
+   0 while one still waits. */
+static int hck_release(void) {
+    if (!g_held) return 1;
+    if (g_rx < g_held_need) return 0;
+    g_vns += g_held_ms * 1000000LL;
+    g_held = 0;
+    (void)sy_send_all(g_wake, ".", 1);   /* the acknowledgement; a gone peer needs none */
+    return 1;
+}
+
+/* Take in the records WAKE_FD holds without waiting, one byte at a time so that nothing is read
+   past a record that must wait for its bytes. 0, or -EIO on a malformed record. */
 static int hck_drain(void) {
-    char buf[256];
     for (;;) {
-        if (g_wake_eof || sy_readable(g_wake, 0) != 1) return 0;
-        long k = sy_recv(g_wake, buf, (long)sizeof buf);
+        if (!hck_release() || g_wake_eof || sy_readable(g_wake, 0) != 1) return 0;
+        char c;
+        long k = sy_recv(g_wake, &c, 1);
         if (k < 0) { g_error = "fixture clock bad record"; return -EIO; }
         if (k == 0) {
             g_wake_eof = 1;
             if (g_line_n) { g_error = "fixture clock bad record"; return -EIO; }
             return 0;
         }
-        for (long i = 0; i < k; i++) {
-            if (buf[i] == '\n') {
-                if (hck_record(g_line, g_line_n)) { g_error = "fixture clock bad record"; return -EIO; }
-                g_line_n = 0;
-            } else if (g_line_n >= HCK_LINE_MAX) {
-                g_error = "fixture clock bad record";
-                return -EIO;
-            } else {
-                g_line[g_line_n++] = buf[i];
-            }
+        if (c == '\n') {
+            if (hck_record(g_line, g_line_n)) { g_error = "fixture clock bad record"; return -EIO; }
+            g_line_n = 0;
+        } else if (g_line_n >= HCK_LINE_MAX) {
+            g_error = "fixture clock bad record";
+            return -EIO;
+        } else {
+            g_line[g_line_n++] = c;
         }
     }
 }
@@ -145,7 +190,7 @@ static int hck_vwait(int fd, short events, int64_t until_ns) {
         if (until_ns >= 0 && g_vns >= until_ns) return 0;
         long left = real_end - sy_now_ms();
         if (left <= 0) { g_error = "fixture clock stalled"; return -EIO; }
-        r = sy_poll(p, g_wake_eof ? 1 : 2, left);
+        r = sy_poll(p, g_wake_eof || g_held ? 1 : 2, left);   /* a held record waits for FD */
         if (r < 0) return r;
         if (p[0].revents) return 1;
     }
@@ -174,6 +219,7 @@ static long hck_vtransfer(int fd, void *rbuf, const void *wbuf, long n, sy_deadl
         if (r < 0) return r;
         if (r == 0) return -ETIMEDOUT;
         long k = wbuf ? sy_send(fd, wbuf, n) : sy_recv(fd, rbuf, n);
+        if (k > 0 && rbuf) g_rx += k;
         if (k >= 0) return k;
         if (k != -EAGAIN && k != -EWOULDBLOCK && k != -EINTR) return k;
     }

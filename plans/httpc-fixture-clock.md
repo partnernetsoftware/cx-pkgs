@@ -85,6 +85,23 @@ A product file that references it is refused (section 5).
   clock read, and nothing else changes. Who may call it is checked statically (section 5), not by
   visibility tricks.
 
+- Order across the two connections (step 3, 2:cc). TCP keeps no order between two connections:
+  under load a peer's bytes on the data connection reach the client after a record it wrote
+  later on the wake channel (TCP small queues and autocorking defer one socket's segments and not
+  the other's; seen on lnx/x86_64 with client, peer and four busy loops on one core). So every
+  record is `advance <ms> <bytes>\n`, both fields required (each 1 to 9 decimal digits, one space
+  apart; a missing field is "fixture clock bad record"). BYTES is the fixture's running total of
+  bytes written on all its data connections since the clock was installed, not the bytes since
+  the last record. The client counts the bytes it receives through `hck_recv_until` since the
+  install and holds a record, time unchanged and nothing more read from the wake channel, until
+  that count reaches BYTES. Every data read of a suite on the fixture clock must therefore go
+  through `hck_recv_until`; a read by any other path is never counted, and the held record ends
+  the next wait after the 10 s cap with "fixture clock stalled".
+- Lockstep. Each record taken in is acknowledged with one byte `.` on the wake channel; the
+  fixture waits for it (real time, 10 s cap) before its next event, so at most one record is in
+  flight. A client callback that runs N ms is `hc_test_advance(N)` (test code only, the same
+  guard as `hc_test_set_clock`).
+
 ### 3. Fixture-driven suites
 
 The peer owns the timeline. Each event is "do X, then advance the client clock by N ms",
@@ -99,6 +116,10 @@ written to the wake pipe after the bytes are on the wire. Examples:
   today with the sleeps replaced by advances.
 
 The assertions keep their exact codes and byte sets. Budgets keep their values.
+
+Step 3 as landed: the deadline cases of check-httpc are `deadline-fixture-ipv{4,6}-*`, with the
+same events, budgets, codes and byte sets as the real-clock cases they replace; the elapsed time
+the complete case checks is virtual.
 
 ### 4. Mutants (T5)
 
@@ -116,6 +137,14 @@ the idle case must end with "fixture clock stalled", never with a pass.
   Self-test with a planted call of each kind.
 - The same check scans every non-test file under `apps/` and `pkgs/` (not a `check-*.cx`, not
   under `fixtures/`) and refuses any reference to `hc_test_set_clock`.
+- Step 3 edges (`deadline-fixture-ipv{4,6}-*`): idle 184/186 against 185, header 154/156 against
+  155, total 259/261 against 260, and a clock that never advances (IPv4 only, one 10 s cap) ends
+  with "fixture clock stalled". check-hcclock adds `bytes-over-sent-stalls`: a record naming more
+  bytes than were sent is never taken in and ends with "fixture clock stalled" within the cap.
+  The connect budget has no edge pair: a loopback connect completes in the kernel backlog, so no
+  fixture can hold it open.
+- Smoke set as landed: `deadline-smoke-ipv{4,6}-real-clock-paced-completes` (30 ms gaps, idle
+  2000 ms) and `-stalled-idles` (idle 400 ms, the peer holds the connection).
 - Real-clock smoke set (2:omp-cc1): a few cases on the real clock with second-scale budgets,
   asserting only that a stalled peer ends in the expected timeout code and a paced peer completes.
   It checks the wiring of the real clock (which the fixture clock would hide), not its precision:
