@@ -388,3 +388,12 @@ The following extension packages are mirrored from `unisacc/ext/` and are **plan
 - **`pkgs/fsx`** (`fs.cx`, plus `120000` symlink `path -> ../path`): Extended filesystem helpers. Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=chain` to `ext/fsx` via `build/ext-package-pins.tsv` and `build/ext-package-files/fsx.tsv`.
 - **`pkgs/textx`** (`build.cx`, `chunked.cx`, `inflate.cx`, `isotime.cx`, `json.cx`, `num.cx`, `regex.cx`): Text, JSON, HTTP chunked, inflate, ISO-8601 time, numeric, and regex utilities; `deflate` stays in `unisacc` core and is not part of `pkgs/textx`. Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=chain` to `ext/textx` via `build/ext-package-pins.tsv` and `build/ext-package-files/textx.tsv`.
 - **`pkgs/sysx`** (`childdepth.cx`, `exec.cx`, `linuxns.cx`, `processcore.cx`, `process.cx`, `process_group.cx`, `process_group_osx.cx`, `reaper.cx`, `run.cx`, `trace.cx`, `README.md`): Process, namespace, and execution helpers (11 regular files). Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=kernel` to `ext/sysx` via `build/ext-package-pins.tsv` and `build/ext-package-files/sysx.tsv`; the 6 local alias symlinks stay local in `unisacc/ext/sysx` and are excluded from this repository and the pin manifest.
+
+## Known issues in earlier versions
+
+- `crypto.x509` 0.1.1 (from cx-pkgs ba159dc, "Enforce TLS server certificate key usage") refused a
+  certificate whose keyUsage named bits end with one extra all-zero octet (`03 03 07 06 00`). Two
+  roots in the Mozilla set are encoded that way: Trustwave Global ECC P256 and P384 Certification
+  Authority. A server chaining to either failed verification, and `hc_trust_load_file` on a system
+  bundle skipped both roots without an error. This was a refusal, never a wrong value. Fixed in
+  `crypto.x509` 0.1.2, which accepts exactly that form when it decodes to the same bits.
