@@ -23,4 +23,4 @@ Sets:
 
 | Set | For |
 |---|---|
-| `identity` | `pkgs/http/fixtures/replay-https-identity.cx` |
+| `identity` | `pkgs/http/fixtures/replay-https-identity.cx`, `pkgs/http/check-tlsconn-alpn.cx` (cn-ip.pem) |

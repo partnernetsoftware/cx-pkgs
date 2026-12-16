@@ -824,7 +824,7 @@ concurrent writes to a regular file are not an atomic file snapshot.
 void hc_trust_snapshot_free(HcTrustSnapshot *snapshot)
 ```
 
-[source](../../../pkgs/http/x509chain.cx#L390)
+[source](../../../pkgs/http/x509chain.cx#L393)
 
 ### hc_verify_chain_identity
 
@@ -835,7 +835,7 @@ int hc_verify_chain_identity(const unsigned char *const *ders, const long *derle
 Verify a peer certificate chain (ders[0] = leaf, ders[1..ncerts-1] = intermediates/root).
 Returns HC_OK or a named HC_ETLS_* refusal.
 
-[source](../../../pkgs/http/x509chain.cx#L465)
+[source](../../../pkgs/http/x509chain.cx#L468)
 
 ### hc_verify_chain
 
@@ -843,7 +843,7 @@ Returns HC_OK or a named HC_ETLS_* refusal.
 int hc_verify_chain(const unsigned char *const *ders, const long *derlens, int ncerts, const char *host, long now_s, const char *const *pins, int npins, const HcTrustStore *ts)
 ```
 
-[source](../../../pkgs/http/x509chain.cx#L593)
+[source](../../../pkgs/http/x509chain.cx#L596)
 
 ### Constants and types
 
