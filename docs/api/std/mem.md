@@ -530,7 +530,7 @@ Errors: `returns-null-or-neg-on-oom` · platforms: `all` · test: `tests/check-s
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `ms_slice` | type | `typedef struct { const unsigned char *p; long n; } ms_slice` |  |
-| `ms_slice_mut` | type | `typedef struct { unsigned char *p; long n; } ms_slice_mut` | ---- mutable borrow (Rust's &mut [u8]) ---- A mutable slice borrows writable bytes it still does not own: it is a non-const pointer + length, so writes are bounds-checked. |
+| `ms_slice_mut` | type | `typedef struct { unsigned char *p; long n; } ms_slice_mut` | A mutable slice borrows writable bytes it still does not own: it is a non-const pointer + length, so writes are bounds-checked. |
 
 ## mem.vec
 

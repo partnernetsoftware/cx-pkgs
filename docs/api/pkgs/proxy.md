@@ -848,8 +848,6 @@ Security & DoS defenses (all covered by negative controls in check-h2.cx):
 int px_hpack_huff_decode(const unsigned char *in, long in_len, char *out, long cap, long *out_len)
 ```
 
----- HPACK: adapters over net.hpack ----
-
 [source](../../../pkgs/proxy/h2.cx#L230)
 
 ### px_hpack_init
@@ -1059,7 +1057,6 @@ int px_h2_stream_reset(px_h2_t *h, unsigned sid, unsigned ec)
 long px_grpc_encode_chunk(const unsigned char *payload, long plen, unsigned char *out, long cap)
 ```
 
----- gRPC 5-byte Frame + Protobuf Field-1 Bytes Codec (per 2:cc ruling #3) ----
 Wire layout: [compressed:1=0][msg_len:4_be][tag:1=0x0a][varint(plen)][payload:plen]
 
 [source](../../../pkgs/proxy/h2.cx#L1112)

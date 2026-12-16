@@ -694,8 +694,6 @@ int re_next(const void *prog, const char *subj, long len, long *pos, long *caps,
 long re_u16_of(const char *s, long n, long byteoff)
 ```
 
----- UTF-16 conversion ----
-
 [source](../../../pkgs/textx/regex.cx#L609)
 
 ### re_u16_at
