@@ -417,3 +417,10 @@ The following extension packages are mirrored from `unisacc/ext/` and are **plan
   a store that already held a root, counted a skipped block in the returned number. Only the
   returned count was too high; the roots loaded, and so the trust result, were right. Fixed in
   `http.x509chain` 0.1.4.
+- macOS x86_64 networking before this release: cx v0.5.129 gives osx/x86_64 programs the Linux values
+  of SOL_SOCKET, SO_ERROR, SO_REUSEADDR and other socket constants, so every nonblocking connect
+  (`sy_tcp_connect_to` with a time limit, `sy_tcp_connect_until`, and the `httpc`, `https`, `ws` and px
+  clients over them) failed with `-EINVAL`, and `SO_REUSEADDR` was silently not set. `std/sys/net.cx`
+  now carries the Darwin values itself until a fixed cx is the floor. Separately, `net.httpd` and
+  `proxy.evloop` refused on macOS with `-ENOSYS` (they called the Linux-only raw socket layer); both
+  now use `sys.net` (`net.httpd` 0.1.1, `proxy.evloop` 0.3.1).
