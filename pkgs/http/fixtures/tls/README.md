@@ -8,10 +8,11 @@ create them with `openssl` at test time (R1).
   time text; for a key they are `-`.
 - Every certificate is valid from 2026-01-01 to 2126-01-01 (UTC), except a certificate that a
   suite needs expired: its purpose starts with `EXPIRED ` and it was valid 2000-01-01 to
-  2001-01-01.
+  2001-01-01; and the three certificates of `budget` signed with the key of the 1789-bit exponent
+  (high.pem, high-leaf.pem, pss-leaf.pem): valid 100 years from the day they were made.
 - Keys are named `*-TEST-ONLY.key` and start with a TEST-ONLY header line. They are public.
   Never use them to protect anything.
-- Rebuild a set with `cx -run tools/gen-tls-fixtures.cx -- --write <set>` (identity, explicit-ca, purpose, nc). This is a
+- Rebuild a set with `cx -run tools/gen-tls-fixtures.cx -- --write <set>` (identity, explicit-ca, purpose, nc, budget). This is a
   development-time tool that needs `openssl`; CI never runs it. Commit the whole set,
   `MANIFEST.tsv` included.
 - `tools/check-tls-fixtures.cx` (a static gate) refuses each of the following:
@@ -32,3 +33,4 @@ Sets:
 | `explicit-ca` | `pkgs/http/fixtures/replay-https-explicit-ca.cx` (ca.pem, leaf.pem, other.pem, the RSA size-boundary certificates) |
 | `purpose` | `pkgs/http/fixtures/replay-https-purpose.cx` (key usage, extended key usage, unknown extensions, expired leaf and anchor, path lengths) |
 | `nc` | `pkgs/http/fixtures/replay-https-name-constraints.cx` (nameConstraints policies of the root, malformed policies, constrained intermediates, the leaves they apply to) |
+| `budget` | `pkgs/http/fixtures/replay-https-validation-budget.cx` (verification work: anchor scans, signatures, name constraints against 620 SANs, RSA exponent width), `pkgs/proxy/check-pemkey.cx` (leaf.pem over 4096 DER bytes) |
