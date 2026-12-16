@@ -2144,7 +2144,7 @@ int px_pem_encode(const char *label, const unsigned char *der, long der_len, cha
 | `PX_KEY_P256` | const | `PX_KEY_P256 = 1` |  |
 | `PX_KEY_ED25519` | const | `PX_KEY_ED25519 = 2` |  |
 | `PX_TLS_MAX_CERTS` | const | `PX_TLS_MAX_CERTS = 8` |  |
-| `PX_TLS_MAX_CERT_DER` | const | `PX_TLS_MAX_CERT_DER = 4096` |  |
+| `PX_TLS_MAX_CERT_DER` | const | `PX_TLS_MAX_CERT_DER = 8192` | one certificate: the HTTPS client's limit (HC_MAX_CERT_DER) |
 | `PX_TLS_MAX_CHAIN_DER` | const | `PX_TLS_MAX_CHAIN_DER = 16384` |  |
 | `PX_TLS_MAX_PEM_FILE` | const | `PX_TLS_MAX_PEM_FILE = 65536` |  |
 | `px_tls_cred` | type | `typedef struct px_tls_cred` |  |
