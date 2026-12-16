@@ -17,6 +17,12 @@
   - `log.*`：`errormon`（严重度分类、告警映射与 JSONL 错误日志）
 - **L2 社区 / 行业扩展包**（后续开放）：垂直领域扩展，统一登记于 `index.tsv`。
 
+## API 参考
+
+[`docs/api/`](docs/api/README.md) 是 `std/` 与 `pkgs/` 的 API 参考：每个包一页 Markdown，另有
+openc99.com/docs 搜索用的 `docs/api/index.tsv`。全部由源码生成：函数定义正上方的注释块就是它的文档，首句为摘要。
+改了 API 后运行 `cx tools/gen-api-docs.cx -- --write`；CI（tests-wired）跑 `--check`，不一致即失败。
+
 ## 事实表与校验
 
 - 唯一包索引：`index.tsv`（`pkg / ver / tier / min_core / sha256 / path / deps / desc`）。
