@@ -5,13 +5,14 @@
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
 | [`http.h2client`](#httph2client) | `#pragma cx use http.h2client` | 0.1.0 | mem.bytes,mem.heap,net.hpack,net.h2frame,http.httperr | `pkgs/http/check-h2client.cx` | RFC 9113 HTTP/2 client connection: streams, flow control, GOAWAY, DoS caps (no I/O) |
-| [`http.httpc`](#httphttpc) | `#pragma cx use http.httpc` | 0.11.0 | http.httperr,http.httpurl,http.x509chain,http.tlsconn,crypto.x509,crypto.sha256,http.h2client | `pkgs/http/check-httpc.cx` | HTTP/1.1 + HTTPS client (chunked, streaming, timeouts); pool speaks HTTP/2 |
+| [`http.hcclock`](#httphcclock) | `#pragma cx use http.hcclock` | 0.1.0 | - | - | The http package's one entry to time and blocking waits (fixture clock seam) |
+| [`http.httpc`](#httphttpc) | `#pragma cx use http.httpc` | 0.11.0 | http.hcclock,http.httperr,http.httpurl,http.x509chain,http.tlsconn,crypto.x509,crypto.sha256,http.h2client | `pkgs/http/check-httpc.cx` | HTTP/1.1 + HTTPS client (chunked, streaming, timeouts); pool speaks HTTP/2 |
 | [`http.httperr`](#httphttperr) | `#pragma cx use http.httperr` | 0.1.6 | - | - | Unified HTTP/TLS error codes and strerror |
 | [`http.https`](#httphttps) | `#pragma cx use http.https` | 0.2.1 | http.httpc,crypto.sha256 | `pkgs/http/check-https.cx` | Pinned one-shot HTTPS GET over http.httpc |
 | [`http.httpsse`](#httphttpsse) | `#pragma cx use http.httpsse` | 0.1.0 | http.httperr | `pkgs/http/check-httpsse.cx` | Incremental Server-Sent Events (SSE) parser |
 | [`http.httpurl`](#httphttpurl) | `#pragma cx use http.httpurl` | 0.1.0 | http.httperr | `pkgs/http/check-httpurl.cx` | Strict HTTP/HTTPS URL parser |
 | [`http.pageclass`](#httppageclass) | `#pragma cx use http.pageclass` | 0.1.0 | - | `pkgs/http/check-pageclass.cx` | Pure HTML and status page classifier (ok/login/expired/captcha/paywall) |
-| [`http.tlsconn`](#httptlsconn) | `#pragma cx use http.tlsconn` | 0.2.1 | http.httperr,http.x509chain,crypto.x509 | - | High-level TLS 1.3 client connection over sysx.net |
+| [`http.tlsconn`](#httptlsconn) | `#pragma cx use http.tlsconn` | 0.2.1 | http.httperr,http.x509chain,http.hcclock,crypto.x509 | - | High-level TLS 1.3 client connection over sysx.net |
 | [`http.x509chain`](#httpx509chain) | `#pragma cx use http.x509chain` | 0.1.4 | http.httperr | `pkgs/http/check-x509chain.cx` | X.509 certificate chain and CA bundle verifier |
 
 ## http.h2client
@@ -178,6 +179,72 @@ int h2c_goaway(H2c *c)
 | `H2c` | type | `typedef struct H2c` |  |
 | `h2c_hctx` | type | `typedef struct h2c_hctx` |  |
 
+## http.hcclock
+
+Source: [`pkgs/http/hcclock.cx`](../../../pkgs/http/hcclock.cx)
+
+The http package's one entry to time and blocking waits (fixture clock seam)
+
+### hck_now_ms
+
+```c
+long hck_now_ms(void)
+```
+
+Monotonic milliseconds; only differences are meaningful.
+
+[source](../../../pkgs/http/hcclock.cx#L19)
+
+### hck_now_ns
+
+```c
+int64_t hck_now_ns(void)
+```
+
+Monotonic nanoseconds, the clock of sy_deadline_t; -1 when it cannot be read.
+
+[source](../../../pkgs/http/hcclock.cx#L22)
+
+### hck_readable
+
+```c
+int hck_readable(int fd, long ms)
+```
+
+1 when FD is readable within MS milliseconds, 0 on timeout, -errno on error.
+
+[source](../../../pkgs/http/hcclock.cx#L25)
+
+### hck_send_until
+
+```c
+long hck_send_until(int fd, const void *buf, long n, sy_deadline_t d)
+```
+
+Send up to N bytes of BUF on FD before D: bytes sent, -ETIMEDOUT, or -errno.
+
+[source](../../../pkgs/http/hcclock.cx#L28)
+
+### hck_recv_until
+
+```c
+long hck_recv_until(int fd, void *buf, long n, sy_deadline_t d)
+```
+
+Receive up to N bytes into BUF from FD before D: bytes, 0 at EOF, -ETIMEDOUT, or -errno.
+
+[source](../../../pkgs/http/hcclock.cx#L31)
+
+### hck_connect
+
+```c
+int hck_connect(const sy_addr_t *a, long ms)
+```
+
+Connect a TCP socket to A within MS milliseconds: the descriptor, or -errno (-ETIMEDOUT).
+
+[source](../../../pkgs/http/hcclock.cx#L34)
+
 ## http.httpc
 
 Source: [`pkgs/http/httpc.cx`](../../../pkgs/http/httpc.cx)
@@ -190,7 +257,7 @@ HTTP/1.1 + HTTPS client (chunked, streaming, timeouts); pool speaks HTTP/2
 void hc_resp_free(HcResp *r)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L178)
+[source](../../../pkgs/http/httpc.cx#L179)
 
 ### hc_hdr_get
 
@@ -201,7 +268,7 @@ int hc_hdr_get(const char *raw_hdrs, long raw_hdrs_len, const char *name, char *
 Case-insensitive lookup of the first matching header value in raw_hdrs.
 Returns value length (>= 0) on hit, or -1 if not found / buffer too small.
 
-[source](../../../pkgs/http/httpc.cx#L187)
+[source](../../../pkgs/http/httpc.cx#L188)
 
 ### hc_stream_ex
 
@@ -209,7 +276,7 @@ Returns value length (>= 0) on hit, or -1 if not found / buffer too small.
 int hc_stream_ex(const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1046)
+[source](../../../pkgs/http/httpc.cx#L1047)
 
 ### hc_stream_until
 
@@ -222,7 +289,7 @@ Host. TOTAL is a positive, absolute monotonic deadline, not a duration.
 Callbacks are synchronous; check both before and after calling them.
 Bytes already committed by the kernel cannot be undone.
 
-[source](../../../pkgs/http/httpc.cx#L1055)
+[source](../../../pkgs/http/httpc.cx#L1056)
 
 ### hc_stream_trusted
 
@@ -233,7 +300,7 @@ int hc_stream_trusted(const HcReq *req, const HcStreamOptions *options, const Hc
 Borrow a published CA snapshot only for this HTTPS call. The URL still
 determines the peer identity. Never consult a path or fall back to HTTP.
 
-[source](../../../pkgs/http/httpc.cx#L1067)
+[source](../../../pkgs/http/httpc.cx#L1068)
 
 ### hc_stream_trusted_until
 
@@ -244,7 +311,7 @@ int hc_stream_trusted_until(const HcReq *req, const HcStreamOptions *options, co
 Absolute HTTPS stream with one numeric target and a borrowed CA snapshot.
 TLS owns no descriptor; neither success nor failure sends a cleanup record.
 
-[source](../../../pkgs/http/httpc.cx#L1080)
+[source](../../../pkgs/http/httpc.cx#L1081)
 
 ### hc_stream
 
@@ -252,7 +319,7 @@ TLS owns no descriptor; neither success nor failure sends a cleanup record.
 int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1091)
+[source](../../../pkgs/http/httpc.cx#L1092)
 
 ### hc_do
 
@@ -260,7 +327,7 @@ int hc_stream(const HcReq *req, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char
 int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1120)
+[source](../../../pkgs/http/httpc.cx#L1121)
 
 ### hc_pool_new
 
@@ -268,7 +335,7 @@ int hc_do(const HcReq *req, HcResp *resp, char *err, long errcap)
 int hc_pool_new(const HcPoolOpts *opts, HcPool **out)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1231)
+[source](../../../pkgs/http/httpc.cx#L1232)
 
 ### hc_pool_free
 
@@ -278,7 +345,7 @@ void hc_pool_free(HcPool *p)
 
 In a forked child the descriptors are closed without writing: the TLS state belongs to the parent.
 
-[source](../../../pkgs/http/httpc.cx#L1266)
+[source](../../../pkgs/http/httpc.cx#L1267)
 
 ### hc_pool_stats
 
@@ -286,7 +353,7 @@ In a forked child the descriptors are closed without writing: the TLS state belo
 void hc_pool_stats(const HcPool *p, HcPoolStats *out)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1275)
+[source](../../../pkgs/http/httpc.cx#L1276)
 
 ### hc_pool_stream
 
@@ -294,7 +361,7 @@ void hc_pool_stats(const HcPool *p, HcPoolStats *out)
 int hc_pool_stream(HcPool *p, const HcReq *req, const HcStreamOptions *options, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1701)
+[source](../../../pkgs/http/httpc.cx#L1702)
 
 ### hc_pool_stream_trusted
 
@@ -302,7 +369,7 @@ int hc_pool_stream(HcPool *p, const HcReq *req, const HcStreamOptions *options, 
 int hc_pool_stream_trusted(HcPool *p, const HcReq *req, const HcStreamOptions *options, const HcTrustSnapshot *snapshot, HcHdrCb on_hdr, HcDataCb on_data, void *ud, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1706)
+[source](../../../pkgs/http/httpc.cx#L1707)
 
 ### hc_pool_do
 
@@ -310,7 +377,7 @@ int hc_pool_stream_trusted(HcPool *p, const HcReq *req, const HcStreamOptions *o
 int hc_pool_do(HcPool *p, const HcReq *req, HcResp *resp, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/httpc.cx#L1716)
+[source](../../../pkgs/http/httpc.cx#L1717)
 
 ### Constants and types
 
@@ -591,7 +658,7 @@ High-level TLS 1.3 client connection over sysx.net
 int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *peer, long timeout_ms, const char *const *pins, int npins, const HcTrustStore *ts, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L397)
+[source](../../../pkgs/http/tlsconn.cx#L398)
 
 ### hc_tls_handshake_until
 
@@ -603,7 +670,7 @@ Borrow an already connected, nonblocking FD for one handshake. UNTIL is a
 positive absolute monotonic deadline. The caller selects the limit's error.
 A failed handshake is not reusable; the caller still owns and closes FD.
 
-[source](../../../pkgs/http/tlsconn.cx#L406)
+[source](../../../pkgs/http/tlsconn.cx#L407)
 
 ### hc_tls_handshake_until_alpn
 
@@ -615,7 +682,7 @@ hc_tls_handshake_until with an ALPN offer of ALPN[0..NALPN) in preference order 
 "h2", "http/1.1").  A bad or oversized list is HC_EINVAL.  The server's choice, which
 crypto.tls13 has checked against the offer, is read with hc_tls_alpn.
 
-[source](../../../pkgs/http/tlsconn.cx#L421)
+[source](../../../pkgs/http/tlsconn.cx#L422)
 
 ### hc_tls_handshake_identity_alpn
 
@@ -625,7 +692,7 @@ int hc_tls_handshake_identity_alpn(HcTlsConn *tc, int fd, const cs_x509_identity
 
 hc_tls_handshake_identity with the same ALPN offer as hc_tls_handshake_until_alpn.
 
-[source](../../../pkgs/http/tlsconn.cx#L436)
+[source](../../../pkgs/http/tlsconn.cx#L437)
 
 ### hc_tls_alpn
 
@@ -636,7 +703,7 @@ long hc_tls_alpn(const HcTlsConn *tc, char *out, long cap)
 The negotiated ALPN protocol as a C string in OUT[0..CAP): its length, 0 when none was
 negotiated (the peer speaks HTTP/1.1), or HC_EINVAL when it does not fit.
 
-[source](../../../pkgs/http/tlsconn.cx#L450)
+[source](../../../pkgs/http/tlsconn.cx#L451)
 
 ### hc_tls_handshake
 
@@ -644,7 +711,7 @@ negotiated (the peer speaks HTTP/1.1), or HC_EINVAL when it does not fit.
 int hc_tls_handshake(HcTlsConn *tc, int fd, const char *host, long timeout_ms, const char *const *pins, int npins, const HcTrustStore *ts, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L461)
+[source](../../../pkgs/http/tlsconn.cx#L462)
 
 ### hc_tls_write_all
 
@@ -652,7 +719,7 @@ int hc_tls_handshake(HcTlsConn *tc, int fd, const char *host, long timeout_ms, c
 int hc_tls_write_all(HcTlsConn *tc, const void *buf, long n)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L468)
+[source](../../../pkgs/http/tlsconn.cx#L469)
 
 ### hc_tls_read
 
@@ -663,7 +730,7 @@ long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeou
 Read decrypted application data into BUF[0..CAP).
 Returns >0 bytes read, 0 on clean close_notify/EOF, or negative HC_* error.
 
-[source](../../../pkgs/http/tlsconn.cx#L489)
+[source](../../../pkgs/http/tlsconn.cx#L490)
 
 ### hc_tls_close
 
@@ -671,7 +738,7 @@ Returns >0 bytes read, 0 on clean close_notify/EOF, or negative HC_* error.
 void hc_tls_close(HcTlsConn *tc)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L566)
+[source](../../../pkgs/http/tlsconn.cx#L567)
 
 ### hc_io_budget_phase
 
@@ -679,7 +746,7 @@ void hc_tls_close(HcTlsConn *tc)
 int hc_io_budget_phase(HcIoBudget *b, long phase_ms, int phase_timeout)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L612)
+[source](../../../pkgs/http/tlsconn.cx#L613)
 
 ### hc_io_budget_tick
 
@@ -687,7 +754,7 @@ int hc_io_budget_phase(HcIoBudget *b, long phase_ms, int phase_timeout)
 int hc_io_budget_tick(HcIoBudget *b, int progressed)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L634)
+[source](../../../pkgs/http/tlsconn.cx#L635)
 
 ### hc_tls_idle
 
@@ -697,7 +764,7 @@ int hc_tls_idle(const HcTlsConn *tc)
 
 1 when the connection is open and holds no unread plaintext: safe to idle in a pool.
 
-[source](../../../pkgs/http/tlsconn.cx#L639)
+[source](../../../pkgs/http/tlsconn.cx#L640)
 
 ### hc_tls_discard
 
@@ -707,7 +774,7 @@ void hc_tls_discard(HcTlsConn *tc)
 
 Destroy local state without touching the borrowed descriptor or the wire.
 
-[source](../../../pkgs/http/tlsconn.cx#L644)
+[source](../../../pkgs/http/tlsconn.cx#L645)
 
 ### hc_tls_write_until
 
@@ -718,7 +785,7 @@ int hc_tls_write_until(HcTlsConn *tc, const void *buf, long n, HcIoBudget *b)
 Send application data on a borrowed nonblocking, authenticated connection.
 A transport/record failure discards the context, not the caller's FD.
 
-[source](../../../pkgs/http/tlsconn.cx#L672)
+[source](../../../pkgs/http/tlsconn.cx#L673)
 
 ### hc_tls_read_until
 
@@ -728,7 +795,7 @@ long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b)
 
 Cached plaintext and control records do not renew the receive gate.
 
-[source](../../../pkgs/http/tlsconn.cx#L721)
+[source](../../../pkgs/http/tlsconn.cx#L722)
 
 ### Constants and types
 
