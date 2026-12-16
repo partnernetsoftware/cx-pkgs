@@ -23,7 +23,7 @@ Guide: [`std/sys/README.md`](../../../std/sys/README.md)
 | [`sys.mem`](#sysmem) | `#pragma cx use sys.mem` | - | - | - |  |
 | [`sys.net`](#sysnet) | `#pragma cx use sys.net` | - | - | - |  |
 | [`sys.netmsg`](#sysnetmsg) | `#pragma cx use sys.netmsg` | - | - | - |  |
-| [`sys.netnb`](#sysnetnb) | `#pragma cx use sys.netnb` | - | - | - |  |
+| [`sys.netnb`](#sysnetnb) | `#pragma cx use sys.netnb` | - | - | `std/sys/tests/check-netnb.cx` |  |
 | [`sys.netpoll`](#sysnetpoll) | `#pragma cx use sys.netpoll` | - | - | - |  |
 | [`sys.netraw`](#sysnetraw) | `#pragma cx use sys.netraw` | - | - | - |  |
 | [`sys.netwin`](#sysnetwin) | `#pragma cx use sys.netwin` | - | - | - |  |
@@ -1667,9 +1667,9 @@ Source: [`std/sys/netnb.cx`](../../../std/sys/netnb.cx) · explicit exports (`st
 int sy_snb_get(int fd)
 ```
 
-1 when FD is non-blocking, 0 when blocking, or -errno (-EBADF, -ENOSYS on osx/win).
+1 when FD is non-blocking, 0 when blocking, or -errno (-EBADF, -ENOSYS on Windows).
 
-Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/netnb.cx#L39)
+Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/netnb.cx#L41)
 
 ### sy_snb_set_nonblock
 
@@ -1678,9 +1678,9 @@ int sy_snb_set_nonblock(int fd, int on)
 ```
 
 Turn the non-blocking flag of FD on (ON nonzero) or off, keeping the other status flags.
-0, or -errno (-EBADF, -ENOSYS on osx/win).
+0, or -errno (-EBADF, -ENOSYS on Windows).
 
-Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/netnb.cx#L49)
+Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/netnb.cx#L51)
 
 ## sys.netpoll
 
