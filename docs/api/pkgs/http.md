@@ -591,7 +591,7 @@ High-level TLS 1.3 client connection over sysx.net
 int hc_tls_handshake_identity(HcTlsConn *tc, int fd, const cs_x509_identity *peer, long timeout_ms, const char *const *pins, int npins, const HcTrustStore *ts, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L403)
+[source](../../../pkgs/http/tlsconn.cx#L408)
 
 ### hc_tls_handshake_until
 
@@ -603,7 +603,7 @@ Borrow an already connected, nonblocking FD for one handshake. UNTIL is a
 positive absolute monotonic deadline. The caller selects the limit's error.
 A failed handshake is not reusable; the caller still owns and closes FD.
 
-[source](../../../pkgs/http/tlsconn.cx#L412)
+[source](../../../pkgs/http/tlsconn.cx#L417)
 
 ### hc_tls_handshake_until_alpn
 
@@ -615,7 +615,7 @@ hc_tls_handshake_until with an ALPN offer of ALPN[0..NALPN) in preference order 
 "h2", "http/1.1").  A bad or oversized list is HC_EINVAL.  The server's choice, which
 crypto.tls13 has checked against the offer, is read with hc_tls_alpn.
 
-[source](../../../pkgs/http/tlsconn.cx#L427)
+[source](../../../pkgs/http/tlsconn.cx#L432)
 
 ### hc_tls_handshake_identity_alpn
 
@@ -625,7 +625,7 @@ int hc_tls_handshake_identity_alpn(HcTlsConn *tc, int fd, const cs_x509_identity
 
 hc_tls_handshake_identity with the same ALPN offer as hc_tls_handshake_until_alpn.
 
-[source](../../../pkgs/http/tlsconn.cx#L442)
+[source](../../../pkgs/http/tlsconn.cx#L447)
 
 ### hc_tls_alpn
 
@@ -636,7 +636,7 @@ long hc_tls_alpn(const HcTlsConn *tc, char *out, long cap)
 The negotiated ALPN protocol as a C string in OUT[0..CAP): its length, 0 when none was
 negotiated (the peer speaks HTTP/1.1), or HC_EINVAL when it does not fit.
 
-[source](../../../pkgs/http/tlsconn.cx#L456)
+[source](../../../pkgs/http/tlsconn.cx#L461)
 
 ### hc_tls_handshake
 
@@ -644,7 +644,7 @@ negotiated (the peer speaks HTTP/1.1), or HC_EINVAL when it does not fit.
 int hc_tls_handshake(HcTlsConn *tc, int fd, const char *host, long timeout_ms, const char *const *pins, int npins, const HcTrustStore *ts, char *err, long errcap)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L467)
+[source](../../../pkgs/http/tlsconn.cx#L472)
 
 ### hc_tls_write_all
 
@@ -652,7 +652,7 @@ int hc_tls_handshake(HcTlsConn *tc, int fd, const char *host, long timeout_ms, c
 int hc_tls_write_all(HcTlsConn *tc, const void *buf, long n)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L474)
+[source](../../../pkgs/http/tlsconn.cx#L479)
 
 ### hc_tls_read
 
@@ -663,7 +663,7 @@ long hc_tls_read(HcTlsConn *tc, void *buf, long cap, long timeout_ms, int timeou
 Read decrypted application data into BUF[0..CAP).
 Returns >0 bytes read, 0 on clean close_notify/EOF, or negative HC_* error.
 
-[source](../../../pkgs/http/tlsconn.cx#L495)
+[source](../../../pkgs/http/tlsconn.cx#L500)
 
 ### hc_tls_close
 
@@ -671,7 +671,7 @@ Returns >0 bytes read, 0 on clean close_notify/EOF, or negative HC_* error.
 void hc_tls_close(HcTlsConn *tc)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L572)
+[source](../../../pkgs/http/tlsconn.cx#L577)
 
 ### hc_io_budget_phase
 
@@ -679,7 +679,7 @@ void hc_tls_close(HcTlsConn *tc)
 int hc_io_budget_phase(HcIoBudget *b, long phase_ms, int phase_timeout)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L618)
+[source](../../../pkgs/http/tlsconn.cx#L623)
 
 ### hc_io_budget_tick
 
@@ -687,7 +687,7 @@ int hc_io_budget_phase(HcIoBudget *b, long phase_ms, int phase_timeout)
 int hc_io_budget_tick(HcIoBudget *b, int progressed)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L636)
+[source](../../../pkgs/http/tlsconn.cx#L641)
 
 ### hc_tls_idle
 
@@ -697,7 +697,7 @@ int hc_tls_idle(const HcTlsConn *tc)
 
 1 when the connection is open and holds no unread plaintext: safe to idle in a pool.
 
-[source](../../../pkgs/http/tlsconn.cx#L641)
+[source](../../../pkgs/http/tlsconn.cx#L646)
 
 ### hc_tls_discard
 
@@ -707,7 +707,7 @@ void hc_tls_discard(HcTlsConn *tc)
 
 Destroy local state without touching the borrowed descriptor or the wire.
 
-[source](../../../pkgs/http/tlsconn.cx#L646)
+[source](../../../pkgs/http/tlsconn.cx#L651)
 
 ### hc_tls_write_until
 
@@ -718,7 +718,7 @@ int hc_tls_write_until(HcTlsConn *tc, const void *buf, long n, HcIoBudget *b)
 Send application data on a borrowed nonblocking, authenticated connection.
 A transport/record failure discards the context, not the caller's FD.
 
-[source](../../../pkgs/http/tlsconn.cx#L670)
+[source](../../../pkgs/http/tlsconn.cx#L675)
 
 ### hc_tls_read_until
 
@@ -728,7 +728,7 @@ long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b)
 
 Cached plaintext and control records do not renew the receive gate.
 
-[source](../../../pkgs/http/tlsconn.cx#L719)
+[source](../../../pkgs/http/tlsconn.cx#L724)
 
 ### Constants and types
 
