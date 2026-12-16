@@ -29,7 +29,7 @@
 | [`proxy.ss`](#proxyss) | `#pragma cx use proxy.ss` | 0.4.0 | crypto.aes,crypto.b64,crypto.blake3,crypto.chacha20poly1305,crypto.ct,crypto.gcm,crypto.md5,crypto.sha1,crypto.xchacha20poly1305,mem.bytes,mem.heap,sys.syscall,sysx.net,text.text | `pkgs/proxy/check-ss.cx` | Shadowsocks AEAD (SIP004/007) and Shadowsocks 2022 (SIP022) TCP/UDP codecs with replay filters and strict clock-skew checks |
 | [`proxy.ssh`](#proxyssh) | `#pragma cx use proxy.ssh` | 0.4.2 | crypto.b64,crypto.chacha20poly1305,crypto.ct,crypto.ed25519sign,crypto.gcm,crypto.sha256,crypto.x25519,mem.bytes,mem.heap,proxy.pemkey,sys.fs,sys.posix,sys.syscall,text.fmt,text.text | `pkgs/proxy/check-ssh.cx` | Clean-room hardened SSHv2 tunnel-only transport (strict kex, 2^31 seq cap, curve25519-sha256, Ed25519, ChaCha20/AES-GCM, direct-tcpip, opt-in tcpip-forward) |
 | [`proxy.tlsclient`](#proxytlsclient) | `#pragma cx use proxy.tlsclient` | 0.3.2 | crypto.b64,crypto.ct,crypto.record,crypto.sha256,crypto.tls13,crypto.x509,http.httperr,http.x509chain,mem.bytes,mem.heap,sys.env,sys.syscall,sys.time,sysx.net,text.fmt,text.text | `pkgs/proxy/check-tlsclient.cx` | Non-blocking streaming TLS 1.3 client transport with RFC 7301 ALPN and fail-closed X.509/pin verification |
-| [`proxy.tlsserver`](#proxytlsserver) | `#pragma cx use proxy.tlsserver` | 0.3.1 | crypto.chacha20poly1305,crypto.ct,crypto.ed25519sign,crypto.gcm,crypto.hkdf,crypto.p256ct,crypto.sha256,crypto.x25519,mem.bytes,mem.heap,proxy.pemkey,sys.syscall,text.text | `pkgs/proxy/check-tlsserver.cx` | Non-blocking RFC 8446 TLS 1.3 server transport with RFC 7301 ALPN, constant-time Ed25519/P-256 signing, and probe fallback |
+| [`proxy.tlsserver`](#proxytlsserver) | `#pragma cx use proxy.tlsserver` | 0.4.0 | crypto.chacha20poly1305,crypto.ct,crypto.ed25519sign,crypto.gcm,crypto.hkdf,crypto.p256ct,crypto.sha256,crypto.x25519,mem.bytes,mem.heap,proxy.pemkey,sys.syscall,text.text | `pkgs/proxy/check-tlsserver.cx` | Non-blocking RFC 8446 TLS 1.3 server transport with x25519/secp256r1 key exchange and HelloRetryRequest, RFC 7301 ALPN (single offer or strict list), constant-time Ed25519/P-256 signing, and probe fal... |
 | [`proxy.trojan`](#proxytrojan) | `#pragma cx use proxy.trojan` | 0.1.0 | crypto.ct,crypto.sha224,mem.bytes,sysx.net,text.text | `pkgs/proxy/check-trojan.cx` | Clean-room Trojan request and UDP frame codec with constant-time multi-user SHA-224 auth |
 | [`proxy.udprelay`](#proxyudprelay) | `#pragma cx use proxy.udprelay` | 0.1.0 | mem.bytes,sys.fs,sysx.net | `pkgs/proxy/check-udprelay.cx` | Bounded UDP NAT session table with LRU eviction and idle TTL reaping |
 | [`proxy.vless`](#proxyvless) | `#pragma cx use proxy.vless` | 0.1.0 | crypto.ct,mem.bytes,sysx.net | `pkgs/proxy/check-vless.cx` | Clean-room VLESS v0 request/response and UDP frame codec with constant-time multi-UUID auth |
@@ -3804,7 +3804,7 @@ sets *EOF_OUT=1 on close_notify alert. Stops cleanly on backpressure if APP_OUT 
 
 Source: [`pkgs/proxy/tlsserver.cx`](../../../pkgs/proxy/tlsserver.cx)
 
-Non-blocking RFC 8446 TLS 1.3 server transport with RFC 7301 ALPN, constant-time Ed25519/P-256 signing, and probe fallback
+Non-blocking RFC 8446 TLS 1.3 server transport with x25519/secp256r1 key exchange and HelloRetryRequest, RFC 7301 ALPN (single offer or strict list), constant-time Ed25519/P-256 signing, and probe fallback
 
 ### px_tlss_init
 
@@ -3812,7 +3812,29 @@ Non-blocking RFC 8446 TLS 1.3 server transport with RFC 7301 ALPN, constant-time
 void px_tlss_init(px_tls_srv *s, const px_tls_cred *cred)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L654)
+[source](../../../pkgs/proxy/tlsserver.cx#L790)
+
+### px_tlss_set_groups
+
+```c
+int px_tlss_set_groups(px_tls_srv *s, const unsigned *groups, int n)
+```
+
+Key exchange preference: N (1 or 2) of 0x001d (x25519) and 0x0017 (secp256r1), most preferred
+first. A client without a share for any of them but supporting one gets a HelloRetryRequest.
+
+[source](../../../pkgs/proxy/tlsserver.cx#L801)
+
+### px_tlss_set_alpn_list
+
+```c
+int px_tlss_set_alpn_list(px_tls_srv *s, const char *const *protos, int n)
+```
+
+Strict ALPN: N (1..4) protocols, most preferred first, each 1..31 bytes. The first one the client
+offers is selected; a client offering ALPN without any of them gets no_application_protocol.
+
+[source](../../../pkgs/proxy/tlsserver.cx#L815)
 
 ### px_tlss_set_hooks
 
@@ -3820,7 +3842,7 @@ void px_tlss_init(px_tls_srv *s, const px_tls_cred *cred)
 void px_tlss_set_hooks(px_tls_srv *s, const unsigned char srv_priv[32], const unsigned char srv_rand[32])
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L661)
+[source](../../../pkgs/proxy/tlsserver.cx#L831)
 
 ### px_tlss_set_alpn
 
@@ -3828,7 +3850,7 @@ void px_tlss_set_hooks(px_tls_srv *s, const unsigned char srv_priv[32], const un
 void px_tlss_set_alpn(px_tls_srv *s, const char *proto)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L668)
+[source](../../../pkgs/proxy/tlsserver.cx#L838)
 
 ### px_tlss_free
 
@@ -3836,7 +3858,7 @@ void px_tlss_set_alpn(px_tls_srv *s, const char *proto)
 void px_tlss_free(px_tls_srv *s)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L680)
+[source](../../../pkgs/proxy/tlsserver.cx#L850)
 
 ### px_tlss_feed_net
 
@@ -3853,7 +3875,7 @@ Feed raw TCP bytes from client.
 - During OPEN: decrypts application_data records into app_out (*app_len); handles close_notify.
 Returns 0 on progress/need-more-data, or negative PX_TLSS_ERR_* / -errno on fatal error.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L693)
+[source](../../../pkgs/proxy/tlsserver.cx#L863)
 
 ### px_tlss_seal_app
 
@@ -3861,7 +3883,7 @@ Returns 0 on progress/need-more-data, or negative PX_TLSS_ERR_* / -errno on fata
 long px_tlss_seal_app(px_tls_srv *s, const unsigned char *plain, long len, unsigned char *out, long out_cap)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L899)
+[source](../../../pkgs/proxy/tlsserver.cx#L1102)
 
 ### px_tlss_seal_close
 
@@ -3869,7 +3891,7 @@ long px_tlss_seal_app(px_tls_srv *s, const unsigned char *plain, long len, unsig
 long px_tlss_seal_close(px_tls_srv *s, unsigned char *out, long out_cap)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L916)
+[source](../../../pkgs/proxy/tlsserver.cx#L1119)
 
 ### Constants and types
 
@@ -3884,10 +3906,11 @@ long px_tlss_seal_close(px_tls_srv *s, unsigned char *out, long out_cap)
 | `PX_TLSS_ERR_NON_TLS` | const | `PX_TLSS_ERR_NON_TLS = -1001` | first bytes are not a TLS ClientHello record (eligible for fallback) |
 | `PX_TLSS_ERR_NOT_TLS13` | const | `PX_TLSS_ERR_NOT_TLS13 = -1002` | ClientHello does not offer TLS 1.3 0x0304 (eligible for fallback) |
 | `PX_TLSS_ERR_SUITE` | const | `PX_TLSS_ERR_SUITE = -1003` | no common AEAD-SHA256 suite (0x1301 / 0x1303) |
-| `PX_TLSS_ERR_KEYSHARE` | const | `PX_TLSS_ERR_KEYSHARE = -1004` | no X25519 key_share offered |
+| `PX_TLSS_ERR_KEYSHARE` | const | `PX_TLSS_ERR_KEYSHARE = -1004` | no key_share (or supported group) for any server group |
 | `PX_TLSS_ERR_SIGALG` | const | `PX_TLSS_ERR_SIGALG = -1005` | client does not accept server cert's signature algorithm |
 | `PX_TLSS_ERR_VERIFY` | const | `PX_TLSS_ERR_VERIFY = -1006` | client Finished MAC verification failed |
 | `PX_TLSS_ERR_PROTO` | const | `PX_TLSS_ERR_PROTO = -1007` | malformed TLS record or handshake message |
+| `PX_TLSS_ERR_ALPN` | const | `PX_TLSS_ERR_ALPN = -1008` | client ALPN offer shares no protocol with the server's list; |
 | `PX_TLSS_SUITE_AES128_GCM` | const | `PX_TLSS_SUITE_AES128_GCM = 0x1301` |  |
 | `PX_TLSS_SUITE_CHACHA20` | const | `PX_TLSS_SUITE_CHACHA20 = 0x1303` |  |
 | `PX_TLSS_MAX_PLAIN` | const | `PX_TLSS_MAX_PLAIN = 16384` |  |

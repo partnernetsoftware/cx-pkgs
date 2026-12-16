@@ -18,7 +18,7 @@
 | [`crypto.hkdf`](#cryptohkdf) | `#pragma cx use crypto.hkdf` | 0.1.0 | crypto.sha256 | - | HKDF-SHA256 extract and expand |
 | [`crypto.md5`](#cryptomd5) | `#pragma cx use crypto.md5` | 0.1.1 | - | `pkgs/crypto/check-md5.cx` | RFC 1321 MD5 digest quarantined solely for wire formats that fix it: Shadowsocks SIP004 EVP_BytesToKey and VMess AEAD key derivation |
 | [`crypto.p256`](#cryptop256) | `#pragma cx use crypto.p256` | 0.1.1 | crypto.bn,crypto.der,crypto.sha256 | - | ECDSA P-256 verification, ECDH and point encoding |
-| [`crypto.p256ct`](#cryptop256ct) | `#pragma cx use crypto.p256ct` | 0.1.1 | crypto.ct,crypto.sha256 | `pkgs/crypto/check-p256ct.cx` | Constant-time NIST P-256 ECDSA deterministic signing (RFC 6979; zero crypto.bn/p256) |
+| [`crypto.p256ct`](#cryptop256ct) | `#pragma cx use crypto.p256ct` | 0.2.0 | crypto.ct,crypto.sha256 | `pkgs/crypto/check-p256ct.cx` | Constant-time NIST P-256 ECDSA deterministic signing (RFC 6979) and ECDH with peer validation (zero crypto.bn/p256) |
 | [`crypto.record`](#cryptorecord) | `#pragma cx use crypto.record` | 0.1.0 | crypto.chacha20poly1305,crypto.ct,crypto.gcm,crypto.tls13 | - | TLS 1.3 record protection helpers |
 | [`crypto.rsa`](#cryptorsa) | `#pragma cx use crypto.rsa` | 0.1.1 | crypto.bn,crypto.ct,crypto.sha256 | - | RSA PKCS#1 v1.5 (SHA-1/256/384/512) and RSA-PSS SHA-256 verification |
 | [`crypto.scrypt`](#cryptoscrypt) | `#pragma cx use crypto.scrypt` | 0.1.0 | crypto.ct,crypto.sha256,mem.bytes,mem.heap | `pkgs/crypto/check-scrypt.cx` | scrypt (RFC 7914) with a memory cap checked before allocation, PBKDF2-HMAC-SHA-256 and the Salsa20/8 core |
@@ -920,7 +920,7 @@ The whole check: hash, parse the DER signature, verify.
 
 Source: [`pkgs/crypto/p256ct.cx`](../../../pkgs/crypto/p256ct.cx)
 
-Constant-time NIST P-256 ECDSA deterministic signing (RFC 6979; zero crypto.bn/p256)
+Constant-time NIST P-256 ECDSA deterministic signing (RFC 6979) and ECDH with peer validation (zero crypto.bn/p256)
 
 ### cs_p256ct_pubkey
 
@@ -928,7 +928,20 @@ Constant-time NIST P-256 ECDSA deterministic signing (RFC 6979; zero crypto.bn/p
 int cs_p256ct_pubkey(const unsigned char priv32[32], unsigned char pub65[65])
 ```
 
-[source](../../../pkgs/crypto/p256ct.cx#L405)
+[source](../../../pkgs/crypto/p256ct.cx#L406)
+
+### cs_p256ct_ecdh
+
+```c
+int cs_p256ct_ecdh(const unsigned char priv32[32], const unsigned char *peer, long peer_len, unsigned char out32[32])
+```
+
+ECDH (SEC 1 sec.3.3.1, TLS 1.3 secp256r1 key exchange): OUT32 = x(priv32 * peer). The peer point must
+be SEC1 uncompressed (0x04 || X || Y, 65 bytes) with X, Y < p on the curve: anything else, a scalar out
+of [1, n-1], or a product at infinity is -EINVAL. The peer point is public, so its validation may
+branch; the scalar multiplication is the constant-time ladder above.
+
+[source](../../../pkgs/crypto/p256ct.cx#L430)
 
 ### cs_p256ct_sign_raw
 
@@ -939,7 +952,7 @@ int cs_p256ct_sign_raw(const unsigned char priv32[32], const unsigned char hash3
 Public RFC 6979 deterministic ECDSA P-256/SHA-256 signature over 32-byte digest HASH32.
 Outputs ONLY 32-byte big-endian (r32, s32); nonce k is never exposed by public signing APIs.
 
-[source](../../../pkgs/crypto/p256ct.cx#L536)
+[source](../../../pkgs/crypto/p256ct.cx#L578)
 
 ### p256ct_rfc6979_k
 
@@ -950,7 +963,7 @@ int p256ct_rfc6979_k(const unsigned char priv32[32], const unsigned char hash32[
 INTERNAL TEST-VECTOR HELPER ONLY (forbidden outside pkgs/crypto/; enforced by static guard).
 Computes the RFC 6979 nonce k for verifying Appendix A.2.5 vectors in check-p256ct.cx.
 
-[source](../../../pkgs/crypto/p256ct.cx#L544)
+[source](../../../pkgs/crypto/p256ct.cx#L586)
 
 ### cs_p256ct_sign_der
 
@@ -958,7 +971,7 @@ Computes the RFC 6979 nonce k for verifying Appendix A.2.5 vectors in check-p256
 int cs_p256ct_sign_der(const unsigned char priv32[32], const unsigned char hash32[32], unsigned char *der, long cap, long *der_len)
 ```
 
-[source](../../../pkgs/crypto/p256ct.cx#L566)
+[source](../../../pkgs/crypto/p256ct.cx#L608)
 
 ### Constants and types
 

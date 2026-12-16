@@ -7,7 +7,7 @@ A function's doc is the comment block directly above its definition; the first s
 its summary. Machine index for search: [`index.tsv`](index.tsv). Searchable online at
 https://openc99.com/docs/.
 
-Totals: 40 packages, 201 modules, 1700 functions, 689 with a doc comment.
+Totals: 40 packages, 201 modules, 1703 functions, 692 with a doc comment.
 
 | Package | Modules | Functions | Documented |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ Totals: 40 packages, 201 modules, 1700 functions, 689 with a doc comment.
 | [pkgs/bits](pkgs/bits.md) | 1 | 12 | 2 |
 | [pkgs/cli](pkgs/cli.md) | 1 | 5 | 4 |
 | [pkgs/col](pkgs/col.md) | 2 | 12 | 0 |
-| [pkgs/crypto](pkgs/crypto.md) | 27 | 178 | 48 |
+| [pkgs/crypto](pkgs/crypto.md) | 27 | 179 | 49 |
 | [pkgs/fmt](pkgs/fmt.md) | 1 | 2 | 2 |
 | [pkgs/fsx](pkgs/fsx.md) | 1 | 20 | 4 |
 | [pkgs/fsxplus](pkgs/fsxplus.md) | 1 | 5 | 0 |
@@ -32,7 +32,7 @@ Totals: 40 packages, 201 modules, 1700 functions, 689 with a doc comment.
 | [pkgs/path](pkgs/path.md) | 1 | 26 | 0 |
 | [pkgs/pm](pkgs/pm.md) | 1 | 7 | 0 |
 | [pkgs/proc](pkgs/proc.md) | 2 | 3 | 2 |
-| [pkgs/proxy](pkgs/proxy.md) | 32 | 375 | 133 |
+| [pkgs/proxy](pkgs/proxy.md) | 32 | 377 | 135 |
 | [pkgs/regex](pkgs/regex.md) | 1 | 35 | 18 |
 | [pkgs/sec](pkgs/sec.md) | 1 | 1 | 1 |
 | [pkgs/sqlite](pkgs/sqlite.md) | 1 | 20 | 4 |
