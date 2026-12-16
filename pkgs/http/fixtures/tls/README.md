@@ -18,6 +18,8 @@ create them with `openssl` at test time (R1).
   - a file that differs from its row, or a file that is not listed;
   - a certificate with less than one year of validity left, unless its purpose starts with
     `EXPIRED ` and it has already expired (a marked certificate that is still valid is refused);
+  - an `EXPIRED ` certificate that no negative case uses: some test file must name its set
+    (`fixtures/tls/<set>`) and have a line with the quoted file name and `HC_ETLS_EXPIRED`;
   - a key without the TEST-ONLY name or header;
   - any reference to `fixtures/tls/` from code that is not a test;
   - a `pkgs/http` product file that uses a `proxy.*` module.
