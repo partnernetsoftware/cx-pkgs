@@ -4129,7 +4129,7 @@ the value, and do not compare readings across processes. For a durable
 wall-clock timestamp use sy_wall_s() instead.
 -1 when the clock cannot be read.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L118)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L119)
 
 ### sy_wall_s
 
@@ -4139,7 +4139,7 @@ long sy_wall_s(void)
 
 Wall-clock seconds since the epoch, or -1.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L125)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L126)
 
 ### sy_mono
 
@@ -4150,7 +4150,7 @@ int sy_mono(sy_ts_t *t)
 The monotonic clock (same origin as sy_now_ms, retaining nanoseconds) into T.
 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L146)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L147)
 
 ### sy_wall
 
@@ -4160,7 +4160,7 @@ int sy_wall(sy_ts_t *t)
 
 The wall clock (since the epoch) into T. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L149)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L150)
 
 ### sy_ts_ms
 
@@ -4170,7 +4170,7 @@ long sy_ts_ms(const sy_ts_t *from, const sy_ts_t *to)
 
 TO minus FROM in milliseconds (negative when TO is earlier), rounded toward zero.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L152)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L153)
 
 ### sy_local_fmt
 
@@ -4182,7 +4182,7 @@ SEC (seconds since the epoch) as local time, formatted by strftime FMT into
 OUT (CAP bytes, NUL-terminated). The length, -ERANGE when it does not fit,
 -EINVAL for a bad argument or a time localtime cannot represent.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L162)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L163)
 
 ### sy_utc_fmt
 
@@ -4192,7 +4192,7 @@ int sy_utc_fmt(char *out, int cap, const char *fmt, long sec)
 
 UTC equivalent of sy_local_fmt; never changes the process timezone.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/check-time.cx` · [source](../../../std/sys/time.cx#L184)
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/check-time.cx` · [source](../../../std/sys/time.cx#L185)
 
 ### sy_sleep_ms
 
@@ -4203,7 +4203,7 @@ int sy_sleep_ms(long ms)
 Sleep MS milliseconds (poll with no fds; Windows: Sleep); an interruption resumes
 for what is left and the whole call never runs past MS. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L291)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L298)
 
 ### sy_readable
 
@@ -4212,9 +4212,10 @@ int sy_readable(int fd, long ms)
 ```
 
 Wait up to MS (negative: forever) for FD to be readable (or hung up).
-1 readable, 0 timed out, -errno; -ENOSYS on Windows (no readiness wait here).
+1 readable, 0 timed out, -errno; on Windows only sockets can be waited on (WSAPoll), any other
+descriptor gives -ENOSYS.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L304)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L312)
 
 ### sy_set_mtime
 
@@ -4227,7 +4228,7 @@ The path is stat'ed first on non-Windows so ENOENT, ENOTDIR and EACCES come
 from stat. The set itself is syt_utimes_os (Linux utimensat, Apple utimes);
 a failure there with no errno is -EIO.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L415)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L423)
 
 ### sy_mono_ns
 
@@ -4238,7 +4239,7 @@ int64_t sy_mono_ns(void)
 Monotonic nanoseconds (same origin as sy_now_ms), 64 bits wide so Windows' 32-bit
 long does not limit it. Negative -errno when the clock cannot be read.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L422)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L430)
 
 ### sy_deadline_never
 
@@ -4246,7 +4247,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 sy_deadline_t sy_deadline_never(void)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L432)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L440)
 
 ### sy_deadline_in
 
@@ -4256,7 +4257,7 @@ sy_deadline_t sy_deadline_in(long ms)
 
 MS from now; MS <= 0 gives a deadline that has already passed.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L439)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L447)
 
 ### sy_deadline_left
 
@@ -4266,7 +4267,7 @@ long sy_deadline_left(const sy_deadline_t *d)
 
 Milliseconds left, rounded up: 0 once passed, -1 for no deadline.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L449)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L457)
 
 ### sy_deadline_passed
 
@@ -4276,7 +4277,7 @@ int sy_deadline_passed(const sy_deadline_t *d)
 
 1 when the deadline has passed, 0 otherwise (no deadline: 0).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L461)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L469)
 
 ### sy_deadline_min
 
@@ -4286,7 +4287,7 @@ sy_deadline_t sy_deadline_min(const sy_deadline_t *a, const sy_deadline_t *b)
 
 The earlier of two deadlines; a missing one (at_ns 0) yields to the other.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L467)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L475)
 
 ### sy_sleep_until
 
@@ -4296,7 +4297,7 @@ int sy_sleep_until(const sy_deadline_t *d)
 
 Sleep up to D, resuming after an interruption. 0, -EINVAL for no deadline or NULL.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L474)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L482)
 
 ### sy_timer_next
 
@@ -4307,7 +4308,7 @@ int sy_timer_next(const sy_deadline_t *ds, int n, long *wait_ms)
 Index of the earliest of DS[0..N), with *WAIT_MS its sy_deadline_left; -1 when none has a
 deadline (*WAIT_MS -1); -EINVAL for a bad argument.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L486)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/time.cx#L494)
 
 ### Constants and types
 
