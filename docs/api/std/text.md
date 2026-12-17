@@ -285,7 +285,7 @@ long tx_atol(const char *s)
 
 atol(S): strtol(S, 0, 10).
 
-Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L29)
+Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L31)
 
 ### tx_strtol
 
@@ -295,7 +295,7 @@ long tx_strtol(const char *s, char **end, int base)
 
 strtol(S, END, BASE). errno is not reported; see tx_strtol_r.
 
-Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L34)
+Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L36)
 
 ### tx_strtoul
 
@@ -305,7 +305,7 @@ unsigned long tx_strtoul(const char *s, char **end, int base)
 
 strtoul(S, END, BASE). errno is not reported; see tx_strtoul_r.
 
-Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L39)
+Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L41)
 
 ### tx_strtod
 
@@ -315,7 +315,7 @@ double tx_strtod(const char *s, char **end)
 
 strtod(S, END). errno is not reported; see tx_strtod_r.
 
-Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L44)
+Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L46)
 
 ### tx_strtol_r
 
@@ -326,7 +326,7 @@ int tx_strtol_r(const char *s, char **end, int base, long *out)
 strtol into *OUT; END as strtol (may be 0). 0, -EINVAL (null S or OUT, base not 0
 or 2..36, or no digits: *OUT 0 and *END S), or -ERANGE (*OUT LONG_MIN/LONG_MAX).
 
-Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L50)
+Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L52)
 
 ### tx_strtoul_r
 
@@ -337,7 +337,7 @@ int tx_strtoul_r(const char *s, char **end, int base, unsigned long *out)
 strtoul into *OUT, as tx_strtol_r; -ERANGE leaves *OUT ULONG_MAX. A leading '-'
 negates in unsigned arithmetic, as strtoul does.
 
-Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L65)
+Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L67)
 
 ### tx_strtod_r
 
@@ -348,7 +348,21 @@ int tx_strtod_r(const char *s, char **end, double *out)
 strtod into *OUT, as tx_strtol_r; -ERANGE on overflow (*OUT +-HUGE_VAL) or
 underflow (*OUT the zero or subnormal strtod gives).
 
-Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L80)
+Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/text/num.cx#L82)
+
+### tx_dtoa_shortest
+
+```c
+int tx_dtoa_shortest(double v, char *dg, int cap, int *point, int ties)
+```
+
+Errors: `returns-len-or-neg-on-error` · platforms: `all` · test: `std/text/tests/check-dtoa.cx` · [source](../../../std/text/num.cx#L146)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `tx_big` | type | `typedef struct { unsigned int d[TX_BIGW]; } tx_big` |  |
 
 ## text.pinscan
 
