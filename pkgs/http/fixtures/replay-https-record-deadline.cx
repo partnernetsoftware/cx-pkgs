@@ -8,6 +8,7 @@
 #pragma cx use crypto.record
 #pragma cx use crypto.x509
 #pragma cx use http.httperr
+#pragma cx use http.hcclock
 #pragma cx use http.tlsconn
 #pragma cx use http.x509chain
 #pragma cx use testx.check
@@ -20,6 +21,40 @@ static char g_peer[4096];
 enum { WRITE_OK, STALL, CONTROL, PROGRESS, CACHE, FORGED, EXPIRED_CACHE, TOTAL, TOTAL_FIRST, LATE, HALF, CLEAN };
 enum { PLAIN = 16000, WIRE = PLAIN + 22 };
 typedef struct { int listener, mode, release; } Fixture;
+
+/* Fixture clock (plans/httpc-fixture-clock.md, step 4). The read cases and the two lag cases run
+   on the fixture clock of http.hcclock: the peer seals every record itself, so it knows the bytes
+   it has sent, and each of its pauses is "advance <ms> <bytes>" on the wake channel, in lockstep
+   (it waits for the client's acknowledgement). The write cases (write, stall, late) stay on the
+   real clock: they test a send blocked on the kernel's buffers, and the record format counts
+   only the bytes the peer sends. */
+enum { LAG_READ = CLEAN + 1, LAG_WRITE };
+/* named apart from http.hcclock's own statics (the arm64 backend rejects a second g_wake) */
+static int g_fx_wake = -1, g_fx_cwake = -1;   /* the wake channel: the peer's end, the client's */
+static long g_fx_sent;                        /* the peer's bytes on the data connection */
+
+static int on_fixture_clock(int mode) { return mode != WRITE_OK && mode != STALL && mode != LATE; }
+
+/* The peer's pause: MS milliseconds of the client's clock after the bytes sent so far. */
+static int peer_advance(long ms) {
+    char rec[40], ack;
+    if (cx_fmt(rec, sizeof rec, "advance %ld %ld\n", ms, g_fx_sent) || sy_send_all(g_fx_wake, rec, (long)strlen(rec)))
+        return 1;
+    return sy_readable(g_fx_wake, 10000) != 1 || sy_recv(g_fx_wake, &ack, 1) != 1 || ack != '.';
+}
+
+/* A loopback TCP socket pair for the wake channel. 1 on success. */
+static int wake_pair(void) {
+    int l = sy_tcp_listen(0, 4);
+    if (l < 0) return 0;
+    g_fx_wake = sy_tcp_connect(sy_tcp_port(l));
+    g_fx_cwake = g_fx_wake >= 0 ? sy_tcp_accept(l, 2000) : -1;
+    sy_close(l);
+    if (g_fx_wake >= 0 && g_fx_cwake >= 0) return 1;
+    if (g_fx_wake >= 0) sy_close(g_fx_wake);
+    g_fx_wake = g_fx_cwake = -1;
+    return 0;
+}
 
 static int zero(const void *p, long n) {
     const unsigned char *q = p;
@@ -57,7 +92,9 @@ static int send_record(int fd, cs_tls13_keys *k, int type, const char *p, long n
     long z = cs_tls13_record_seal(k, type, (const unsigned char *)p, n, rec, sizeof rec);
     if (z <= 0) return 1;
     if (bad) rec[z - 1] ^= 1;
-    return sy_send_all(fd, rec, z) != 0;
+    if (sy_send_all(fd, rec, z)) return 1;
+    g_fx_sent += z;
+    return 0;
 }
 
 static int no_reply(int fd) {
@@ -68,7 +105,7 @@ static int no_reply(int fd) {
 static int read_peer(int fd, int mode) {
     cs_tls13_keys k;
     if (keys(&k)) return 1;
-    if (mode == TOTAL_FIRST) return !no_reply(fd);
+    if (mode == TOTAL_FIRST) return peer_advance(56) || !no_reply(fd);   /* past the total of 55 */
     if (mode == HALF) {
         unsigned char part[] = {23, 3, 3, 0, 17, 1};
         return sy_send_all(fd, part, sizeof part) || sy_shutdown(fd, SY_SHUT_WR) || !no_reply(fd);
@@ -79,21 +116,26 @@ static int read_peer(int fd, int mode) {
         /* NewSessionTicket with one-byte nonce and ticket, no extensions. */
         const char ticket[] = {4,0,0,15, 0,0,0,60, 0,0,0,1, 1,42, 0,1,7, 0,0};
         for (int i = 0; i < 4; i++) {
-            sy_sleep_ms(35);
+            if (peer_advance(35)) return 1;
             int rc = i & 1 ? send_record(fd, &k, 23, NULL, 0, 0)
                            : send_record(fd, &k, 22, ticket, sizeof ticket, 0);
             if (rc) return 1;
         }
+        if (peer_advance(41)) return 1;   /* 4 x 35 + 41: the idle 180 after "A" has passed */
     } else if (mode == PROGRESS || mode == TOTAL) {
-        sy_sleep_ms(110);
+        if (peer_advance(110)) return 1;
         if (send_record(fd, &k, 23, "B", 1, 0)) return 1;
         if (mode == PROGRESS) {
-            sy_sleep_ms(110);
+            if (peer_advance(110)) return 1;
             if (send_record(fd, &k, 23, "C", 1, 0)) return 1;
+        } else if (peer_advance(111)) {   /* 110 + 111: past the total of 220 */
+            return 1;
         }
     } else if (mode == FORGED) {
-        sy_sleep_ms(60);
+        if (peer_advance(60)) return 1;
         if (send_record(fd, &k, 23, "X", 1, 1)) return 1;
+    } else if (mode == CACHE) {
+        if (peer_advance(69)) return 1;   /* the client's own 112 + 69: past the idle 180 */
     } else if (mode == CLEAN) {
         if (send_record(fd, &k, 21, "\1\0", 2, 0)) return 1;
     }
@@ -167,12 +209,30 @@ static int write_peer(int fd, const Fixture *f) {
     return sy_write_all(1, report, sizeof report) || !prefix || (f->mode == WRITE_OK ? !opened : n <= 0 || n >= WIRE || opened);
 }
 
+/* LAG_WRITE peer: the one record of "0123456789" must arrive whole and open. */
+static int lag_write_peer(int fd) {
+    unsigned char wire[64], plain[64];
+    cs_tls13_keys k;
+    long n = 0, pl = 0;
+    int inner = 0;
+    if (keys(&k)) return 1;
+    while (n < 32 && sy_readable(fd, 5000) == 1) {
+        long got = sy_recv(fd, wire + n, (long)sizeof wire - n);
+        if (got <= 0) break;
+        n += got;
+    }
+    return n != 32 || cs_tls13_record_open(&k, wire, n, plain, sizeof plain, &pl, &inner) || inner != 23 ||
+           pl != 10 || memcmp(plain, "0123456789", 10) || !no_reply(fd);
+}
+
 static int peer(void *arg) {
     Fixture *f = arg;
     int fd = sy_tcp_accept(f->listener, 900);
     sy_close(f->listener);
     if (fd < 0) return 1;
-    int rc = f->mode == WRITE_OK || f->mode == STALL || f->mode == LATE ? write_peer(fd, f) : read_peer(fd, f->mode);
+    if (g_fx_cwake >= 0) sy_close(g_fx_cwake);
+    int rc = f->mode == WRITE_OK || f->mode == STALL || f->mode == LATE ? write_peer(fd, f) :
+             f->mode == LAG_WRITE ? lag_write_peer(fd) : read_peer(fd, f->mode);
     sy_close(fd);
     return rc;
 }
@@ -234,10 +294,42 @@ static int write_case(HcTlsConn *tc, int mode, int release, int pipefd) {
            (want == HC_OK ? seq == 1 && proof[0] == WIRE && proof[2] : !seq && proof[0] > 0 && proof[0] < WIRE && !proof[2]);
 }
 
-static int read_case(HcTlsConn *tc, int mode) {
+/* LAG_READ: the receive that completes the record "A" takes 600 ms, past the idle 500. The read
+   returns "A" (its plaintext is read, 2:cc), and the next read reports HC_ETIMEOUT_IDLE. Before
+   wire-bytes the record's plaintext was dropped and the first read returned the timeout.
+   LAG_WRITE: the one send of a 10-byte record takes 600 ms; the write that put it all on the wire
+   returns HC_OK (before: the timeout), and the peer opens the record. */
+static int lag_case(HcTlsConn *tc, int mode) {
     int fd = tc->fd;
-    long start = sy_now_ms();
-    sy_deadline_t t = sy_deadline_in(mode == TOTAL ? 220 : mode == TOTAL_FIRST ? 55 : 750);
+    sy_deadline_t t = hck_deadline_in(5000);
+    HcIoBudget b = {t, t, HC_ETIMEOUT_TOTAL, 0};
+    int rc = hc_io_budget_phase(&b, 500, HC_ETIMEOUT_IDLE), rc2 = -100;
+    char x[2] = {0};
+    unsigned long seq = 0;
+    if (mode == LAG_READ) {
+        cs_tls13_keys k;
+        unsigned char rec[64];
+        long z = keys(&k) ? -1 : cs_tls13_record_seal(&k, 23, (const unsigned char *)"A", 1, rec, sizeof rec);
+        if (!rc) rc = z > 0 ? hc_test_receive_lag(z, 600) : HC_EINVAL;
+        if (!rc) rc = (int)hc_tls_read_until(tc, x, 1, &b);
+        seq = tc->cl.ap_read.seq;   /* before the next read: its timeout discards the context */
+        if (rc == 1) rc2 = (int)hc_tls_read_until(tc, x + 1, 1, &b);
+    } else {
+        if (!rc) rc = hc_test_transfer_lag(600);
+        if (!rc) rc = hc_tls_write_until(tc, "0123456789", 10, &b);
+        seq = tc->cl.ap_write.seq;
+    }
+    long now = hck_now_ms();
+    int clean = finish(tc, fd, mode == LAG_READ, &b);
+    printf("TLS_RECORD_LAG mode=%d rc=%d next=%d bytes=%s seq=%lu ms=%ld\n", mode, rc, rc2, x, seq, now);
+    return clean && seq == 1 && (mode == LAG_READ ? rc == 1 && x[0] == 'A' && rc2 == HC_ETIMEOUT_IDLE : rc == HC_OK);
+}
+
+static int read_case(HcTlsConn *tc, int mode) {
+    if (mode == LAG_READ || mode == LAG_WRITE) return lag_case(tc, mode);
+    int fd = tc->fd;
+    long start = hck_now_ms();
+    sy_deadline_t t = hck_deadline_in(mode == TOTAL ? 220 : mode == TOTAL_FIRST ? 55 : 750);
     HcIoBudget b = {t, t, HC_ETIMEOUT_TOTAL, 0};
     int rc = hc_io_budget_phase(&b, 180, HC_ETIMEOUT_IDLE);
     int selected_total = b.at.at_ns == t.at_ns && b.timeout_rc == HC_ETIMEOUT_TOTAL;
@@ -254,7 +346,7 @@ static int read_case(HcTlsConn *tc, int mode) {
     while (!rc && n < 3) {
         bytes[n] = '?';
         int64_t before = b.at.at_ns;
-        if (n == 1 && (mode == CACHE || mode == EXPIRED_CACHE)) sy_sleep_ms(mode == CACHE ? 112 : 205);
+        if (n == 1 && (mode == CACHE || mode == EXPIRED_CACHE)) hc_test_advance(mode == CACHE ? 112 : 205);
         rc = (int)hc_tls_read_until(tc, bytes + n, 1, &b);
         if (mode == CACHE && n == 1) unchanged_cache = before == b.at.at_ns;
         if (rc != 1) break;
@@ -268,7 +360,7 @@ static int read_case(HcTlsConn *tc, int mode) {
     int sticky = mode != CLEAN || hc_tls_read_until(tc, bytes + n, 1, &b) == 0;
     int clean = finish(tc, fd, want < 0, &b);
     printf("TLS_RECORD_READ mode=%d rc=%d bytes=%s seq=%lu untouched=%d cache_same=%d selected_total=%d ms=%ld\n",
-           mode, rc, bytes, seq, untouched, unchanged_cache, selected_total, sy_now_ms() - start);
+           mode, rc, bytes, seq, untouched, unchanged_cache, selected_total, hck_now_ms() - start);
     return clean && rc == want && !strcmp(bytes, want_bytes) && untouched && unchanged_cache && sticky &&
            selected_total == (mode == TOTAL_FIRST) &&
            ((mode != TOTAL_FIRST && mode != TOTAL) || (b.at.at_ns == t.at_ns && b.timeout_rc == HC_ETIMEOUT_TOTAL)) &&
@@ -282,11 +374,19 @@ static int fixed(int mode, int family) {
     int l = listen_at(&a, family, writing), gate[2], pipes[2];
     if (l < 0) return 0;
     if (sy_pipe(gate)) { sy_close(l); return 0; }
+    if (on_fixture_clock(mode) && !wake_pair()) { sy_close(l); sy_close(gate[0]); sy_close(gate[1]); return 0; }
     Fixture f = {l, mode, gate[0]};
     int pid = sy_fork_session(peer, &f, pipes);
     sy_close(l);
     sy_close(gate[0]);
-    if (pid <= 0) { sy_close(gate[1]); return 0; }
+    if (g_fx_wake >= 0) sy_close(g_fx_wake);
+    g_fx_wake = -1;
+    if (pid <= 0) {
+        sy_close(gate[1]);
+        if (g_fx_cwake >= 0) sy_close(g_fx_cwake);
+        g_fx_cwake = -1;
+        return 0;
+    }
     sy_close(pipes[1]);
     int fd = sy_tcp_connect_until(&a, sy_deadline_in(550)), ok = 0;
     if (fd >= 0) {
@@ -294,8 +394,18 @@ static int fixed(int mode, int family) {
         tc.fd = fd;
         tc.connected = 1;
         if (keys(&tc.cl.ap_read) || keys(&tc.cl.ap_write) || (writing && sy_sockopt_set(fd, SY_SO_SNDBUF, 4096))) sy_close(fd);
-        else ok = writing ? write_case(&tc, mode, gate[1], pipes[0]) : read_case(&tc, mode);
+        else if (writing) ok = write_case(&tc, mode, gate[1], pipes[0]);
+        else {
+            hc_test_set_clock(g_fx_cwake);
+            ok = read_case(&tc, mode);
+            const char *note = hck_test_error();
+            if (note) printf("TLS_RECORD fixture clock failure: %s\n", note);
+            ok = ok && !note;
+            hc_test_set_clock(-1);
+        }
     }
+    if (g_fx_cwake >= 0) sy_close(g_fx_cwake);
+    g_fx_cwake = -1;
     sy_close(gate[1]);
     sy_close(pipes[0]);
     int exited = 0, code = -1;
@@ -423,7 +533,7 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "--wire-proof")) return !wire_proof(atoi(argv[2]), argv[3], argv[4]);
     if (argc == 4 && !strcmp(argv[1], "--fixed")) {
         int mode = atoi(argv[2]), family = atoi(argv[3]);
-        if (mode < WRITE_OK || mode > CLEAN || (family != SY_AF_INET4 && family != SY_AF_INET6)) return 2;
+        if (mode < WRITE_OK || mode > LAG_WRITE || (family != SY_AF_INET4 && family != SY_AF_INET6)) return 2;
         return !fixed(mode, family);
     }
     if (argc != 1) return 2;
@@ -437,14 +547,15 @@ int main(int argc, char **argv) {
                !tk_build("pkgs/http/fixtures/tls-peer.cx", g_peer) &&
                !cx_path_join(pem, sizeof pem, dir, "leaf.pem") && !hc_trust_snapshot_load(pem, &roots), "strict-trust-fixture"))
         return tk_end("TLS_RECORD_DEADLINE", 0);
-    const char *names[] = {"write", "stall", "control", "progress", "cache", "forged", "expired-cache", "total", "total-first", "late", "half", "clean"};
+    const char *names[] = {"write", "stall", "control", "progress", "cache", "forged", "expired-cache", "total", "total-first", "late", "half", "clean",
+                           "lag-read", "lag-write"};
     for (int f = SY_AF_INET4; f <= SY_AF_INET6; f += SY_AF_INET6 - SY_AF_INET4) {
         char name[48];
         if (cx_fmt(name, sizeof name, "peer-ipv%d", f)) return 1;
         tk_ok(live(dir, (const HcTrustStore *)roots, f), name);
-        for (int m = WRITE_OK; m <= CLEAN; m++) {
+        for (int m = WRITE_OK; m <= LAG_WRITE; m++) {
             if (m == LATE) continue; /* This mode requires a delayed real sendmsg return. */
-            if (cx_fmt(name, sizeof name, "%s-ipv%d", names[m], f)) return 1;
+            if (cx_fmt(name, sizeof name, on_fixture_clock(m) ? "fixture-%s-ipv%d" : "%s-ipv%d", names[m], f)) return 1;
             tk_ok(fixed(m, f), name);
         }
     }

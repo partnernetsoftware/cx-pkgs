@@ -7,7 +7,7 @@ Guide: [`pkgs/http/README.md`](../../../pkgs/http/README.md)
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
 | [`http.h2client`](#httph2client) | `#pragma cx use http.h2client` | 0.1.0 | mem.bytes,mem.heap,net.hpack,net.h2frame,http.httperr | `pkgs/http/check-h2client.cx` | RFC 9113 HTTP/2 client connection: streams, flow control, GOAWAY, DoS caps (no I/O) |
-| [`http.hcclock`](#httphcclock) | `#pragma cx use http.hcclock` | 0.1.1 | - | `pkgs/http/check-hcclock.cx` | The http package's one entry to time and blocking waits (fixture clock seam) |
+| [`http.hcclock`](#httphcclock) | `#pragma cx use http.hcclock` | 0.1.2 | - | `pkgs/http/check-hcclock.cx` | The http package's one entry to time and blocking waits (fixture clock seam) |
 | [`http.httpc`](#httphttpc) | `#pragma cx use http.httpc` | 0.11.1 | http.hcclock,http.httperr,http.httpurl,http.x509chain,http.tlsconn,crypto.x509,crypto.sha256,http.h2client | `pkgs/http/check-httpc.cx` | HTTP/1.1 + HTTPS client (chunked, streaming, timeouts); pool speaks HTTP/2 |
 | [`http.httperr`](#httphttperr) | `#pragma cx use http.httperr` | 0.1.6 | - | - | Unified HTTP/TLS error codes and strerror |
 | [`http.https`](#httphttps) | `#pragma cx use http.https` | 0.2.1 | http.httpc,crypto.sha256 | `pkgs/http/check-https.cx` | Pinned one-shot HTTPS GET over http.httpc |
@@ -195,7 +195,7 @@ long hck_now_ms(void)
 
 Monotonic milliseconds; only differences are meaningful.
 
-[source](../../../pkgs/http/hcclock.cx#L67)
+[source](../../../pkgs/http/hcclock.cx#L68)
 
 ### hck_now_ns
 
@@ -205,7 +205,7 @@ int64_t hck_now_ns(void)
 
 Monotonic nanoseconds, the clock of sy_deadline_t; -1 when it cannot be read.
 
-[source](../../../pkgs/http/hcclock.cx#L70)
+[source](../../../pkgs/http/hcclock.cx#L71)
 
 ### hck_deadline_in
 
@@ -215,7 +215,7 @@ sy_deadline_t hck_deadline_in(long ms)
 
 A deadline MS milliseconds from now on the clock in use.
 
-[source](../../../pkgs/http/hcclock.cx#L73)
+[source](../../../pkgs/http/hcclock.cx#L74)
 
 ### hck_epoch
 
@@ -225,7 +225,7 @@ long hck_epoch(void)
 
 Changes whenever a clock is installed or removed: a value saved under one clock is stale.
 
-[source](../../../pkgs/http/hcclock.cx#L81)
+[source](../../../pkgs/http/hcclock.cx#L82)
 
 ### hck_same_epoch
 
@@ -237,7 +237,7 @@ int hck_same_epoch(long epoch)
 hck_test_error() reads "fixture clock changed" until the next install or removal. A request
 takes EPOCH before it runs a caller's callback, the only place a clock can change under it.
 
-[source](../../../pkgs/http/hcclock.cx#L88)
+[source](../../../pkgs/http/hcclock.cx#L89)
 
 ### hck_test_error
 
@@ -247,7 +247,7 @@ const char *hck_test_error(void)
 
 The sticky fixture-clock failure ("fixture clock stalled", "fixture clock bad record"), or 0.
 
-[source](../../../pkgs/http/hcclock.cx#L95)
+[source](../../../pkgs/http/hcclock.cx#L96)
 
 ### hc_test_set_clock
 
@@ -258,7 +258,7 @@ int hc_test_set_clock(int wake_fd)
 Install the fixture clock reading records from WAKE_FD, or (WAKE_FD -1) return to the real
 clock. HC_OK, or HC_EINVAL for another negative descriptor.
 
-[source](../../../pkgs/http/hcclock.cx#L99)
+[source](../../../pkgs/http/hcclock.cx#L100)
 
 ### hc_test_advance
 
@@ -269,7 +269,7 @@ int hc_test_advance(long ms)
 Fixture clock only: MS milliseconds (0 or more) pass for this process at once, as when a
 client callback runs that long. HC_OK, or HC_EINVAL under the real clock or for MS < 0.
 
-[source](../../../pkgs/http/hcclock.cx#L116)
+[source](../../../pkgs/http/hcclock.cx#L119)
 
 ### hc_test_transfer_lag
 
@@ -281,7 +281,21 @@ Fixture clock only: the next send or receive of hck_send_until / hck_recv_until 
 bytes takes MS milliseconds (0 or more): virtual time grows by MS after the bytes have moved,
 as when the system call itself is slow. HC_OK, or HC_EINVAL under the real clock or for MS < 0.
 
-[source](../../../pkgs/http/hcclock.cx#L125)
+[source](../../../pkgs/http/hcclock.cx#L128)
+
+### hc_test_receive_lag
+
+```c
+int hc_test_receive_lag(long total, long ms)
+```
+
+Fixture clock only: the receive of hck_recv_until that brings the bytes received since the
+install to TOTAL (1 or more) or past it takes MS milliseconds (0 or more), as a slow system
+call would; one receive, then the lag is spent. For the last read of a unit made of several
+receives, such as a TLS record (step 4). HC_OK, or HC_EINVAL under the real clock or for a
+TOTAL below 1 or an MS below 0.
+
+[source](../../../pkgs/http/hcclock.cx#L139)
 
 ### hck_readable
 
@@ -293,7 +307,7 @@ int hck_readable(int fd, long ms)
 limit starts at the virtual time of the call; records already queued count as time spent
 waiting.
 
-[source](../../../pkgs/http/hcclock.cx#L215)
+[source](../../../pkgs/http/hcclock.cx#L230)
 
 ### hck_send_until
 
@@ -303,7 +317,7 @@ long hck_send_until(int fd, const void *buf, long n, sy_deadline_t d)
 
 Send up to N bytes of BUF on FD before D: bytes sent, -ETIMEDOUT, or -errno.
 
-[source](../../../pkgs/http/hcclock.cx#L246)
+[source](../../../pkgs/http/hcclock.cx#L265)
 
 ### hck_recv_until
 
@@ -313,7 +327,7 @@ long hck_recv_until(int fd, void *buf, long n, sy_deadline_t d)
 
 Receive up to N bytes into BUF from FD before D: bytes, 0 at EOF, -ETIMEDOUT, or -errno.
 
-[source](../../../pkgs/http/hcclock.cx#L251)
+[source](../../../pkgs/http/hcclock.cx#L270)
 
 ### hck_connect_until
 
@@ -324,7 +338,7 @@ int hck_connect_until(const sy_addr_t *a, sy_deadline_t d)
 Connect a TCP socket to A before D: the nonblocking descriptor, or -errno (-ETIMEDOUT), as
 sy_tcp_connect_until.
 
-[source](../../../pkgs/http/hcclock.cx#L257)
+[source](../../../pkgs/http/hcclock.cx#L276)
 
 ### hck_connect
 
@@ -335,7 +349,7 @@ int hck_connect(const sy_addr_t *a, long ms)
 Connect a TCP socket to A within MS milliseconds: the blocking descriptor, or -errno
 (-ETIMEDOUT).
 
-[source](../../../pkgs/http/hcclock.cx#L276)
+[source](../../../pkgs/http/hcclock.cx#L295)
 
 ## http.httpc
 
