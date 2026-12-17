@@ -274,6 +274,11 @@ comes from the standard's text, plus generated cases (a script read from standar
 file operands, deep nesting and the nesting cap, a 60-stage pipeline, a 200 KB here-document, a
 5000-iteration loop, an interactive shell reading a pipe with `-i`). When `/bin/dash` exists the
 table also runs with it and differences are printed as `RECORD` lines only.
+The table is run in three programs so that each stays under 45 s on the slowest CI cell:
+`check-cxsh.cx` (default `--part core`), `check-cxsh-jobs.cx` (`--part jobs`, the background
+`kill`/`jobs` rows) and `check-cxsh-wait.cx` (`--part wait`, the `wait` and asynchronous-list
+rows). `--part all` runs the whole table in one process, as `check-cxsh-spawn` and
+`check-cxsh-reexec` do.
 
 `apps/cxsh/compat/cxsh-compat.cx` compares cxsh with a reference shell over real scripts
 (`--mode parse`: `-n` only; `--mode run`: exit status, standard output and the names of files
