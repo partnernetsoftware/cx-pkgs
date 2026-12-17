@@ -19,3 +19,10 @@ the call returned the timeout code instead of the byte count:
 
 Now the bytes are returned and reported first, and the next transfer reports the timeout. A
 deadline that a caller's callback itself runs past still ends the request at once.
+
+**A TLS record whose last bytes arrived as the deadline passed was dropped.** Fixed in
+http.tlsconn 0.2.3. Affected: http.tlsconn 0.1.3 to 0.2.2 (`hc_tls_read_until`; the 0.2.2 fix
+above left this path). The receive that completed a record was followed by a deadline check
+that returned the timeout, so the whole record, read off the wire, was lost. Now a completed
+record is opened and returned, and the next read reports the timeout; a record still incomplete
+at the deadline ends the read as before.

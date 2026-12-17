@@ -150,6 +150,33 @@ the idle case must end with "fixture clock stalled", never with a pass.
   It checks the wiring of the real clock (which the fixture clock would hide), not its precision:
   no assertion on how close to a budget a timeout lands.
 
+### 5a. Step 4 as landed, and the cases kept on the real clock (2:cc)
+
+On the fixture clock (`replay-https-record-deadline.cx`, IPv4 and IPv6): the fixed-key read
+cases `fixture-{control,progress,cache,forged,expired-cache,total,total-first,half,clean}`. The
+peer seals every record itself, so it knows its bytes; its pauses are lockstep `advance <ms>
+<bytes>` records, the client's own pauses `hc_test_advance`. A case that ends in a timeout gets
+a last advance past its budget (on the real clock time went on while the peer waited). New:
+`fixture-lag-read` (`hc_test_receive_lag`: the receive that completes the record takes 600 ms past
+the idle 500; the read returns the record's plaintext and the next read the timeout) and
+`fixture-lag-write` (`hc_test_transfer_lag` on the one send of a record; the write returns
+`HC_OK`). `hc_test_receive_lag(total, ms)` lags the receive that brings the bytes received since
+the install to TOTAL, the last of the reads a TLS record needs; the same static guard as the
+other hooks.
+
+Kept on the real clock, each with its reason:
+
+| Suite | Cases | Why |
+|---|---|---|
+| check-httpc | `deadline-ipv{4,6}-write-total-keeps-prefix`, `deadline-ipv{4,6}-write-resumes-suffix-then-idles`, `wire-partial-send-prefix-on-error` | a send blocked on full kernel buffers; under the fixture clock a POLLOUT wait does not advance, the peer cannot tell when the client blocks, and records count only the peer's bytes |
+| check-httpc | `deadline-rejections-predial` | refused before any wait: no clock read |
+| check-httpc | `budget-late-wake-*` | the budget arithmetic against the real monotonic clock (a sleep past the gate) |
+| check-httpc | `deadline-smoke-*` | the real-clock smoke set, by design |
+| record-deadline | `write-*`, `stall-*` (and `late`, not run) | a send blocked on full kernel buffers, as above |
+| record-deadline | `peer-*` | the live tls-peer process: its encrypted bytes are not counted by the driver |
+| handshake-deadline | all | the live tls-peer process or forked raw peers; no timeout flake seen in CI |
+| stream-deadline | all | the live tls-peer behind a relay; moved only if CI shows a timeout flake (2:cc) |
+
 ### 6. Rejected options
 
 - A std-wide hook on `sy_mono_ns`: every std wait and every product would change behaviour.
