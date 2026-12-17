@@ -1,0 +1,1402 @@
+/* gui.x11: X11 client speaking the core wire protocol directly (no Xlib, no xcb).
+
+   Scope: connect over the Unix socket (or TCP for host:N displays) with MIT-MAGIC-COOKIE-1 from
+   $XAUTHORITY / ~/.Xauthority; windows with ICCCM/EWMH title, class, size hints and
+   WM_DELETE_WINDOW / _NET_WM_PING; input events translated to gu_event (gui.ev) with keysym to
+   Unicode mapping from GetKeyboardMapping; PutImage blits of a 0xXXRRGGBB framebuffer, split
+   into strips under the server's maximum request length; CLIPBOARD and PRIMARY selections
+   (owner side answers TARGETS, UTF8_STRING, STRING, TEXT; requester side reads UTF8_STRING
+   with a STRING fallback).
+
+   Limits, stated rather than hidden: one screen (the display's), TrueColor visuals of depth 24
+   or 32 at 32 bits per pixel; no MIT-SHM (needs shmget/shmat, not in std); no INCR selection
+   transfers (texts larger than one request are refused/reported empty); keysyms map to Unicode
+   for Latin-1, the 0x01xxxxxx Unicode keysyms, keypad and named keys, not the legacy
+   Latin-2..Greek/Cyrillic tables; XKB groups and level 3 (AltGr) are not interpreted.
+
+   Every function returns 0 or a positive value on success and -errno on failure; protocol
+   errors raised by requests that have no reply are recorded (x11_last_error) and reported by
+   the next x11_sync. All requests are written immediately; there is no output buffer. */
+#pragma cx module x11
+#pragma cx use gui.ev
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.time
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+
+enum {
+    X11_IN_CAP = 1 << 20,          /* input buffer: one reply up to 1 MiB */
+    X11_QUEUE_CAP = 512,           /* events held while a reply is awaited */
+    X11_WIN_CAP = 16,              /* windows whose size is tracked per connection */
+    X11_TIMEOUT_MS = 5000,         /* reply wait */
+    X11_CLIP_CAP = 1 << 20         /* largest clipboard text kept */
+};
+
+/* Selection selectors for x11_clip_set / x11_clip_request */
+enum { X11_SEL_CLIPBOARD = 0, X11_SEL_PRIMARY = 1 };
+
+/* X event masks used by x11_create_window */
+enum {
+    X11_EM_KEY_PRESS = 0x1, X11_EM_KEY_RELEASE = 0x2, X11_EM_BUTTON_PRESS = 0x4,
+    X11_EM_BUTTON_RELEASE = 0x8, X11_EM_ENTER = 0x10, X11_EM_LEAVE = 0x20,
+    X11_EM_MOTION = 0x40, X11_EM_EXPOSURE = 0x8000, X11_EM_STRUCTURE = 0x20000,
+    X11_EM_FOCUS = 0x200000, X11_EM_PROPERTY = 0x400000
+};
+
+/* Parsed DISPLAY */
+typedef struct {
+    char host[256];     /* empty or "unix": local socket */
+    char path[108];     /* socket path when local */
+    int display;        /* N of :N */
+    int screen;         /* S of :N.S */
+    int tcp;            /* 1: connect to host port 6000+N */
+} x11_display_t;
+
+/* One cookie chosen from an Xauthority file */
+typedef struct {
+    char name[64];
+    unsigned char data[256];
+    int name_len, data_len;
+} x11_auth_t;
+
+typedef struct {
+    unsigned win;
+    int w, h;
+} x11_wsize_t;
+
+typedef struct {
+    int fd;
+    unsigned seq;                       /* sequence number of the last request sent */
+    unsigned id_base, id_mask, id_next;
+    unsigned max_req;                   /* in 4-byte units */
+    unsigned root, root_visual, colormap, white, black;
+    int root_depth, screen_w, screen_h;
+    int bpp, img_msb;                   /* bits per pixel of root_depth, image byte order */
+    unsigned red_mask, green_mask, blue_mask;
+    int min_kc, max_kc, per_kc;
+    unsigned *keymap;                   /* (max_kc - min_kc + 1) * per_kc keysyms */
+    char vendor[64];
+    unsigned release;
+    /* atoms */
+    unsigned a_protocols, a_delete, a_ping, a_net_name, a_utf8, a_clipboard, a_targets,
+             a_text, a_prop, a_incr, a_net_pid, a_net_icon_name;
+    /* input */
+    unsigned char *in;
+    long in_len;
+    unsigned char *queue;               /* X11_QUEUE_CAP raw 32-byte events */
+    int q_head, q_n;
+    /* blit scratch */
+    unsigned char *out;
+    long out_cap;
+    /* last protocol error not yet reported */
+    int err_code, err_major, err_minor;
+    int err_async;                      /* err_* came from a request without a reply */
+    unsigned err_seq, err_value;
+    long last_time;                     /* server time of the last input event */
+    x11_wsize_t sizes[X11_WIN_CAP];
+    /* clipboard */
+    unsigned char *clip_own[2];
+    long clip_own_n[2];
+    unsigned clip_owner_win[2];
+    unsigned char *clip_in;
+    long clip_in_n;
+    int clip_tried_string;
+    unsigned clip_req_win;
+    int clip_req_sel;
+    int xtest_op;                       /* XTEST major opcode, 0 unknown, -1 absent */
+} x11_conn;
+
+/* ---------- little-endian helpers (the client sends byte order 'l') ---------- */
+
+static void x11p_p16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
+static void x11p_p32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+static unsigned x11p_g16(const unsigned char *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
+static unsigned x11p_g32(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+static int x11p_s16(const unsigned char *p) { int v = (int)x11p_g16(p); return v >= 32768 ? v - 65536 : v; }
+static long x11p_pad4(long n) { return (n + 3) & ~3L; }
+
+/* ---------- DISPLAY and Xauthority (pure; exercised offline by the check) ---------- */
+
+/* Parse a DISPLAY value: ":N[.S]", "unix:N", "host:N[.S]", or an absolute socket path
+   ending in ":N[.S]" (macOS launchd form). 0 or -EINVAL. */
+int x11_parse_display(const char *s, x11_display_t *d) {
+    const char *colon = 0, *p;
+    long hl;
+    int n = 0, digits = 0, scr = 0;
+    if (!s || !d) return -EINVAL;
+    memset(d, 0, sizeof *d);
+    for (p = s; *p; p++) if (*p == ':') colon = p;
+    if (!colon) return -EINVAL;
+    p = colon + 1;
+    while (*p >= '0' && *p <= '9') { n = n * 10 + (*p - '0'); p++; digits++; if (n > 65535) return -EINVAL; }
+    if (!digits) return -EINVAL;
+    if (*p == '.') {
+        p++;
+        digits = 0;
+        while (*p >= '0' && *p <= '9') { scr = scr * 10 + (*p - '0'); p++; digits++; if (scr > 255) return -EINVAL; }
+        if (!digits) return -EINVAL;
+    }
+    if (*p) return -EINVAL;
+    d->display = n;
+    d->screen = scr;
+    hl = (long)(colon - s);
+    if (hl > 0 && s[0] == '/') {                 /* socket path given in full */
+        if (hl >= (long)sizeof d->path) return -EINVAL;
+        memcpy(d->path, s, (size_t)hl);
+        d->path[hl] = 0;
+        return 0;
+    }
+    if (hl >= (long)sizeof d->host) return -EINVAL;
+    memcpy(d->host, s, (size_t)hl);
+    d->host[hl] = 0;
+    if (hl == 0 || strcmp(d->host, "unix") == 0) {
+        snprintf(d->path, sizeof d->path, "/tmp/.X11-unix/X%d", n);
+        d->host[0] = 0;
+        return 0;
+    }
+    d->tcp = 1;
+    return 0;
+}
+
+/* Pick a MIT-MAGIC-COOKIE-1 entry for display number DISPLAY from Xauthority bytes B[N].
+   Entries for another display number are skipped; an entry with an empty number matches any.
+   1 found, 0 none, -EINVAL malformed. */
+int x11_auth_pick(const unsigned char *b, long n, int display, x11_auth_t *out) {
+    long i = 0;
+    char want[16];
+    int wl = snprintf(want, sizeof want, "%d", display);
+    if (!b || n < 0 || !out) return -EINVAL;
+    memset(out, 0, sizeof *out);
+    while (i < n) {
+        long f[4], off[4];
+        int k;
+        if (i + 2 > n) return -EINVAL;
+        i += 2;                                   /* family */
+        for (k = 0; k < 4; k++) {
+            if (i + 2 > n) return -EINVAL;
+            f[k] = ((long)b[i] << 8) | b[i + 1];
+            off[k] = i + 2;
+            i += 2 + f[k];
+            if (i > n) return -EINVAL;
+        }
+        /* k: 0 address, 1 number, 2 name, 3 data */
+        if (f[1] != 0 && (f[1] != wl || memcmp(b + off[1], want, (size_t)wl) != 0)) continue;
+        if (f[2] != 18 || memcmp(b + off[2], "MIT-MAGIC-COOKIE-1", 18) != 0) continue;
+        if (f[3] > (long)sizeof out->data) continue;
+        memcpy(out->name, "MIT-MAGIC-COOKIE-1", 18);
+        out->name_len = 18;
+        memcpy(out->data, b + off[3], (size_t)f[3]);
+        out->data_len = (int)f[3];
+        return 1;
+    }
+    return 0;
+}
+
+/* Read $XAUTHORITY or $HOME/.Xauthority and pick a cookie (x11_auth_pick). 1, 0 none, -errno. */
+int x11_auth_load(int display, x11_auth_t *out) {
+    const char *p = sy_env("XAUTHORITY");
+    char path[512];
+    unsigned char *buf = 0;
+    int64_t n = 0;
+    int rc;
+    if (!out) return -EINVAL;
+    memset(out, 0, sizeof *out);
+    if (!p || !p[0]) {
+        const char *h = sy_env("HOME");
+        if (!h || !h[0]) return 0;
+        if (snprintf(path, sizeof path, "%s/.Xauthority", h) >= (int)sizeof path) return -ENAMETOOLONG;
+        p = path;
+    }
+    rc = sy_read_file(p, &buf, &n, 1 << 20);
+    if (rc < 0) return rc == -ENOENT ? 0 : rc;
+    rc = x11_auth_pick(buf, (long)n, display, out);
+    free(buf);
+    return rc;
+}
+
+/* Build the connection setup request (byte order 'l', protocol 11.0) into DST[CAP].
+   Length or -ENOSPC. */
+long x11_setup_request(unsigned char *dst, long cap, const x11_auth_t *a) {
+    long nl = a ? a->name_len : 0, dl = a ? a->data_len : 0;
+    long n = 12 + x11p_pad4(nl) + x11p_pad4(dl);
+    if (!dst || n > cap) return -ENOSPC;
+    memset(dst, 0, (size_t)n);
+    dst[0] = 'l';
+    x11p_p16(dst + 2, 11);
+    x11p_p16(dst + 4, 0);
+    x11p_p16(dst + 6, (unsigned)nl);
+    x11p_p16(dst + 8, (unsigned)dl);
+    if (nl) memcpy(dst + 12, a->name, (size_t)nl);
+    if (dl) memcpy(dst + 12 + x11p_pad4(nl), a->data, (size_t)dl);
+    return n;
+}
+
+/* Parse a successful setup reply B[N] (the whole reply, 8-byte header included) into C for
+   screen SCREEN. 0; -EPROTO malformed; -EOPNOTSUPP no usable 24/32-bit TrueColor visual. */
+int x11_setup_parse(x11_conn *c, const unsigned char *b, long n, int screen) {
+    long vl, i, nfmt, nscr, k;
+    int fmt_bpp[256];
+    if (!c || !b || n < 40 || b[0] != 1) return -EPROTO;
+    if (8 + 4 * (long)x11p_g16(b + 6) != n) return -EPROTO;
+    c->release = x11p_g32(b + 8);
+    c->id_base = x11p_g32(b + 12);
+    c->id_mask = x11p_g32(b + 16);
+    vl = (long)x11p_g16(b + 24);
+    c->max_req = x11p_g16(b + 26);
+    nscr = b[28];
+    nfmt = b[29];
+    c->img_msb = b[30];
+    c->min_kc = b[34];
+    c->max_kc = b[35];
+    if (c->id_mask == 0 || c->max_req < 64 || screen >= nscr) return -EPROTO;
+    i = 40;
+    if (i + vl > n) return -EPROTO;
+    k = vl < (long)sizeof c->vendor - 1 ? vl : (long)sizeof c->vendor - 1;
+    memcpy(c->vendor, b + i, (size_t)k);
+    c->vendor[k] = 0;
+    i += x11p_pad4(vl);
+    for (k = 0; k < 256; k++) fmt_bpp[k] = 0;
+    for (k = 0; k < nfmt; k++) {
+        if (i + 8 > n) return -EPROTO;
+        fmt_bpp[b[i]] = b[i + 1];
+        i += 8;
+    }
+    for (k = 0; k <= screen; k++) {
+        long ndep, d;
+        int found = 0;
+        if (i + 40 > n) return -EPROTO;
+        if (k == screen) {
+            c->root = x11p_g32(b + i);
+            c->colormap = x11p_g32(b + i + 4);
+            c->white = x11p_g32(b + i + 8);
+            c->black = x11p_g32(b + i + 12);
+            c->screen_w = (int)x11p_g16(b + i + 20);
+            c->screen_h = (int)x11p_g16(b + i + 22);
+            c->root_visual = x11p_g32(b + i + 32);
+            c->root_depth = b[i + 38];
+        }
+        ndep = b[i + 39];
+        i += 40;
+        for (d = 0; d < ndep; d++) {
+            long nvis, v;
+            int depth;
+            if (i + 8 > n) return -EPROTO;
+            depth = b[i];
+            nvis = (long)x11p_g16(b + i + 2);
+            i += 8;
+            for (v = 0; v < nvis; v++) {
+                if (i + 24 > n) return -EPROTO;
+                if (k == screen && x11p_g32(b + i) == c->root_visual && depth == c->root_depth) {
+                    if (b[i + 4] != 4) return -EOPNOTSUPP;          /* TrueColor */
+                    c->red_mask = x11p_g32(b + i + 8);
+                    c->green_mask = x11p_g32(b + i + 12);
+                    c->blue_mask = x11p_g32(b + i + 16);
+                    found = 1;
+                }
+                i += 24;
+            }
+        }
+        if (k == screen && !found) return -EPROTO;
+    }
+    c->bpp = fmt_bpp[c->root_depth & 255];
+    if ((c->root_depth != 24 && c->root_depth != 32) || c->bpp != 32) return -EOPNOTSUPP;
+    if (c->red_mask != 0xff0000u || c->green_mask != 0xff00u || c->blue_mask != 0xffu) return -EOPNOTSUPP;
+    c->id_next = 0;
+    return 0;
+}
+
+/* ---------- keysyms ---------- */
+
+static int x11p_is_upper(unsigned ks) {
+    return (ks >= 'A' && ks <= 'Z') || (ks >= 0xc0 && ks <= 0xde && ks != 0xd7);
+}
+static int x11p_is_lower(unsigned ks) {
+    return (ks >= 'a' && ks <= 'z') || (ks >= 0xdf && ks <= 0xfe && ks != 0xf7);
+}
+static unsigned x11p_lower(unsigned ks) { return x11p_is_upper(ks) ? ks + 32 : ks; }
+static unsigned x11p_upper(unsigned ks) {
+    if (ks == 0xdf || ks == 0xff) return ks;      /* ssharp, ydiaeresis: no Latin-1 capital */
+    return x11p_is_lower(ks) ? ks - 32 : ks;
+}
+
+/* Choose the keysym of a keycode's group-1 list SYMS[N] for X key state STATE (core protocol
+   rules: Shift, Lock as caps lock on letters, Mod2 as Num Lock on the keypad). */
+unsigned x11_keysym_pick(const unsigned *syms, int n, unsigned state) {
+    unsigned s0 = n > 0 ? syms[0] : 0, s1 = n > 1 ? syms[1] : 0;
+    int shift = (state & 1) != 0, lock = (state & 2) != 0, num = (state & 16) != 0;
+    if (s1 == 0) {
+        if (x11p_is_upper(s0) || x11p_is_lower(s0)) { s1 = x11p_upper(s0); s0 = x11p_lower(s0); }
+        else s1 = s0;
+    }
+    if (num && s1 >= 0xff80 && s1 <= 0xffbd) return shift ? s0 : s1;
+    if (lock && (x11p_is_lower(s0) || x11p_is_upper(s0)) && s1 == x11p_upper(s0)) shift = !shift;
+    return shift ? s1 : s0;
+}
+
+/* Unicode code point a keysym types, 0 for none. */
+int x11_keysym_cp(unsigned ks) {
+    if ((ks >= 0x20 && ks <= 0x7e) || (ks >= 0xa0 && ks <= 0xff)) return (int)ks;
+    if (ks >= 0x01000100u && ks <= 0x0110ffffu) return (int)(ks & 0xffffffu);
+    if (ks >= 0xffb0 && ks <= 0xffb9) return '0' + (int)(ks - 0xffb0);
+    switch (ks) {
+    case 0xff80: return ' ';
+    case 0xffaa: return '*';
+    case 0xffab: return '+';
+    case 0xffac: return ',';
+    case 0xffad: return '-';
+    case 0xffae: return '.';
+    case 0xffaf: return '/';
+    case 0xffbd: return '=';
+    default: return 0;
+    }
+}
+
+/* GU_KEY_* code of a keysym: a named key, else its code point (lower case for letters so that
+   shortcuts compare one value), else GU_KEY_UNKNOWN; 0 for NoSymbol. */
+int x11_keysym_key(unsigned ks) {
+    int cp;
+    if (ks == 0) return GU_KEY_NONE;
+    if (ks >= 0xffbe && ks <= 0xffd5) return GU_KEY_F1 + (int)(ks - 0xffbe);
+    switch (ks) {
+    case 0xff08: return GU_KEY_BACKSPACE;
+    case 0xff09: case 0xfe20: case 0xff89: return GU_KEY_TAB;
+    case 0xff0d: case 0xff8d: return GU_KEY_ENTER;
+    case 0xff1b: return GU_KEY_ESCAPE;
+    case 0xffff: case 0xff9f: return GU_KEY_DELETE;
+    case 0xff51: case 0xff96: return GU_KEY_LEFT;
+    case 0xff52: case 0xff97: return GU_KEY_UP;
+    case 0xff53: case 0xff98: return GU_KEY_RIGHT;
+    case 0xff54: case 0xff99: return GU_KEY_DOWN;
+    case 0xff50: case 0xff95: return GU_KEY_HOME;
+    case 0xff57: case 0xff9c: return GU_KEY_END;
+    case 0xff55: case 0xff9a: return GU_KEY_PAGE_UP;
+    case 0xff56: case 0xff9b: return GU_KEY_PAGE_DOWN;
+    case 0xff63: case 0xff9e: return GU_KEY_INSERT;
+    case 0xffe1: case 0xffe2: return GU_KEY_SHIFT;
+    case 0xffe3: case 0xffe4: return GU_KEY_CTRL;
+    case 0xffe7: case 0xffe8: case 0xffe9: case 0xffea: return GU_KEY_ALT;
+    case 0xffeb: case 0xffec: return GU_KEY_SUPER;
+    case 0xffe5: return GU_KEY_CAPS_LOCK;
+    case 0xff7f: return GU_KEY_NUM_LOCK;
+    case 0xff67: return GU_KEY_MENU;
+    case 0xff61: return GU_KEY_PRINT;
+    case 0xff13: return GU_KEY_PAUSE;
+    default: break;
+    }
+    cp = x11_keysym_cp(ks);
+    if (cp) return (int)x11p_lower((unsigned)cp);
+    return GU_KEY_UNKNOWN;
+}
+
+/* gu_event mods of an X key/button state */
+int x11_state_mods(unsigned state) {
+    int m = 0;
+    if (state & 1) m |= GU_MOD_SHIFT;
+    if (state & 2) m |= GU_MOD_CAPS;
+    if (state & 4) m |= GU_MOD_CTRL;
+    if (state & 8) m |= GU_MOD_ALT;
+    if (state & 16) m |= GU_MOD_NUM;
+    if (state & 64) m |= GU_MOD_SUPER;
+    return m;
+}
+
+/* Keysym for KEYCODE under STATE from the connection's keyboard map; 0 if none. */
+unsigned x11_keysym(const x11_conn *c, int keycode, unsigned state) {
+    if (!c || !c->keymap || keycode < c->min_kc || keycode > c->max_kc || c->per_kc <= 0) return 0;
+    return x11_keysym_pick(c->keymap + (long)(keycode - c->min_kc) * c->per_kc,
+                           c->per_kc < 2 ? c->per_kc : 2, state);
+}
+
+/* ---------- transport ---------- */
+
+static int x11p_send(x11_conn *c, const unsigned char *b, long n) {
+    int rc = sy_send_all(c->fd, b, n);
+    return rc < 0 ? rc : 0;
+}
+
+/* send one request B[N] (N a multiple of 4); returns its sequence number or -errno */
+static long x11p_req(x11_conn *c, const unsigned char *b, long n) {
+    int rc = x11p_send(c, b, n);
+    if (rc < 0) return rc;
+    c->seq++;
+    return (long)c->seq;
+}
+
+/* length of the packet at the head of the input buffer, 0 if incomplete */
+static long x11p_packet_len(const x11_conn *c) {
+    long n;
+    if (c->in_len < 32) return 0;
+    n = 32;
+    if (c->in[0] == 1 || (c->in[0] & 0x7f) == 35) n = 32 + 4 * (long)x11p_g32(c->in + 4);
+    return n <= c->in_len ? n : 0;
+}
+
+static void x11p_consume(x11_conn *c, long n) {
+    memmove(c->in, c->in + n, (size_t)(c->in_len - n));
+    c->in_len -= n;
+}
+
+/* read what is available, waiting at most MS (-1 forever); 1 read, 0 timeout, -errno */
+static int x11p_fill(x11_conn *c, long ms) {
+    sy_pollfd_t p;
+    long r;
+    int rc;
+    if (c->in_len >= X11_IN_CAP) return -ENOBUFS;
+    p.fd = c->fd; p.events = SY_POLLIN; p.revents = 0;
+    rc = sy_poll(&p, 1, ms);
+    if (rc < 0) return rc;
+    if (rc == 0) return 0;
+    r = sy_recv(c->fd, c->in + c->in_len, X11_IN_CAP - c->in_len);
+    if (r < 0) return (int)r;
+    if (r == 0) return -EPIPE;
+    c->in_len += r;
+    return 1;
+}
+
+/* full 32-bit sequence for a 16-bit one from the server */
+static unsigned x11p_seq_full(const x11_conn *c, unsigned s16) {
+    unsigned s = (c->seq & ~0xffffu) | s16;
+    if (s > c->seq) s -= 0x10000u;
+    return s;
+}
+
+static void x11p_queue_push(x11_conn *c, const unsigned char *ev) {
+    int at;
+    if (c->q_n >= X11_QUEUE_CAP) {                 /* drop the oldest */
+        c->q_head = (c->q_head + 1) % X11_QUEUE_CAP;
+        c->q_n--;
+    }
+    at = (c->q_head + c->q_n) % X11_QUEUE_CAP;
+    memcpy(c->queue + at * 32, ev, 32);
+    c->q_n++;
+}
+
+static void x11p_record_error(x11_conn *c, const unsigned char *e) {
+    if (c->err_code && c->err_async) return;       /* keep the first unreported one */
+    c->err_async = 1;
+    c->err_code = e[1];
+    c->err_seq = x11p_seq_full(c, x11p_g16(e + 2));
+    c->err_value = x11p_g32(e + 4);
+    c->err_minor = (int)x11p_g16(e + 8);
+    c->err_major = e[10];
+}
+
+/* Wait for the reply to request SEQ. On success *R points into the input buffer (valid until
+   the next call on C) and the reply length is returned; events met meanwhile are queued. A
+   protocol error for SEQ gives -EIO (details in x11_last_error). */
+static long x11p_reply(x11_conn *c, unsigned seq, const unsigned char **r) {
+    long end = sy_now_ms() + X11_TIMEOUT_MS;
+    for (;;) {
+        long n;
+        int rc;
+        while ((n = x11p_packet_len(c)) > 0) {
+            unsigned char t = c->in[0] & 0x7f;
+            if (t == 0 || t == 1) {
+                unsigned s = x11p_seq_full(c, x11p_g16(c->in + 2));
+                if (s == seq) {
+                    if (t == 0) {
+                        int keep = c->err_code && c->err_async;
+                        if (!keep) {                 /* describe this one; an unreported async error wins */
+                            x11p_record_error(c, c->in);
+                            c->err_async = 0;
+                        }
+                        x11p_consume(c, n);
+                        return -EIO;
+                    }
+                    *r = c->in;
+                    return n;
+                }
+                if (t == 0) x11p_record_error(c, c->in);
+                x11p_consume(c, n);                /* stale reply or async error */
+                continue;
+            }
+            if (t != 35) x11p_queue_push(c, c->in);
+            x11p_consume(c, n);
+        }
+        if (sy_now_ms() >= end) return -ETIMEDOUT;
+        rc = x11p_fill(c, end - sy_now_ms());
+        if (rc < 0) return rc;
+    }
+}
+
+/* drop the reply returned by x11p_reply (length N) from the input buffer */
+static void x11p_reply_done(x11_conn *c, long n) { x11p_consume(c, n); }
+
+/* ---------- connection ---------- */
+
+static unsigned x11p_new_id(x11_conn *c) {
+    unsigned step = c->id_mask & (~c->id_mask + 1);  /* lowest set bit */
+    unsigned id = c->id_base | ((c->id_next * step) & c->id_mask);
+    c->id_next++;
+    return id;
+}
+
+/* Allocate an XID for a resource created by the caller. */
+unsigned x11_new_id(x11_conn *c) { return c ? x11p_new_id(c) : 0; }
+
+/* Intern NAME; atom id > 0 or -errno. ONLY_IF_EXISTS: 1 to not create it. */
+long x11_intern(x11_conn *c, const char *name, int only_if_exists) {
+    unsigned char b[8 + 256];
+    long nl, len, seq, rn;
+    const unsigned char *r;
+    unsigned a;
+    if (!c || !name) return -EINVAL;
+    nl = (long)strlen(name);
+    if (nl == 0 || nl > 255) return -EINVAL;
+    len = 8 + x11p_pad4(nl);
+    memset(b, 0, (size_t)len);
+    b[0] = 16;
+    b[1] = (unsigned char)(only_if_exists ? 1 : 0);
+    x11p_p16(b + 2, (unsigned)(len / 4));
+    x11p_p16(b + 4, (unsigned)nl);
+    memcpy(b + 8, name, (size_t)nl);
+    seq = x11p_req(c, b, len);
+    if (seq < 0) return seq;
+    rn = x11p_reply(c, (unsigned)seq, &r);
+    if (rn < 0) return rn;
+    a = x11p_g32(r + 8);
+    x11p_reply_done(c, rn);
+    return a ? (long)a : -ENOENT;
+}
+
+/* Name of atom ATOM into DST[CAP]; length or -errno. */
+long x11_atom_name(x11_conn *c, unsigned atom, char *dst, long cap) {
+    unsigned char b[8];
+    long seq, rn, nl;
+    const unsigned char *r;
+    if (!c || !dst || cap <= 0) return -EINVAL;
+    b[0] = 17; b[1] = 0; x11p_p16(b + 2, 2); x11p_p32(b + 4, atom);
+    seq = x11p_req(c, b, 8);
+    if (seq < 0) return seq;
+    rn = x11p_reply(c, (unsigned)seq, &r);
+    if (rn < 0) return rn;
+    nl = (long)x11p_g16(r + 8);
+    if (nl >= cap) nl = cap - 1;
+    memcpy(dst, r + 32, (size_t)nl);
+    dst[nl] = 0;
+    x11p_reply_done(c, rn);
+    return nl;
+}
+
+static int x11p_load_keymap(x11_conn *c) {
+    unsigned char b[8];
+    long seq, rn, nsyms, i, count = c->max_kc - c->min_kc + 1;
+    const unsigned char *r;
+    if (count <= 0 || count > 255) return -EPROTO;
+    b[0] = 101; b[1] = 0; x11p_p16(b + 2, 2);
+    b[4] = (unsigned char)c->min_kc; b[5] = (unsigned char)count; b[6] = b[7] = 0;
+    seq = x11p_req(c, b, 8);
+    if (seq < 0) return (int)seq;
+    rn = x11p_reply(c, (unsigned)seq, &r);
+    if (rn < 0) return (int)rn;
+    c->per_kc = r[1];
+    nsyms = (long)x11p_g32(r + 4);
+    if (c->per_kc <= 0 || nsyms != count * c->per_kc) { x11p_reply_done(c, rn); return -EPROTO; }
+    free(c->keymap);
+    c->keymap = (unsigned *)malloc((size_t)nsyms * sizeof(unsigned));
+    if (!c->keymap) { x11p_reply_done(c, rn); return -ENOMEM; }
+    for (i = 0; i < nsyms; i++) c->keymap[i] = x11p_g32(r + 32 + 4 * i);
+    x11p_reply_done(c, rn);
+    return 0;
+}
+
+static int x11p_atoms(x11_conn *c) {
+    static const char *names[11] = {
+        "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_NAME", "UTF8_STRING",
+        "CLIPBOARD", "TARGETS", "TEXT", "CX_SELECTION", "INCR", "_NET_WM_PID"
+    };
+    unsigned *dst[11];
+    long a;
+    int i;
+    dst[0] = &c->a_protocols; dst[1] = &c->a_delete; dst[2] = &c->a_ping; dst[3] = &c->a_net_name;
+    dst[4] = &c->a_utf8; dst[5] = &c->a_clipboard; dst[6] = &c->a_targets; dst[7] = &c->a_text;
+    dst[8] = &c->a_prop; dst[9] = &c->a_incr; dst[10] = &c->a_net_pid;
+    for (i = 0; i < 11; i++) {
+        a = x11_intern(c, names[i], 0);
+        if (a < 0) return (int)a;
+        *dst[i] = (unsigned)a;
+    }
+    a = x11_intern(c, "_NET_WM_ICON_NAME", 0);
+    if (a < 0) return (int)a;
+    c->a_net_icon_name = (unsigned)a;
+    return 0;
+}
+
+/* Free a connection object (closes the socket). */
+void x11_close(x11_conn *c) {
+    if (!c) return;
+    if (c->fd >= 0) sy_close(c->fd);
+    free(c->in); free(c->queue); free(c->out); free(c->keymap);
+    free(c->clip_own[0]); free(c->clip_own[1]); free(c->clip_in);
+    free(c);
+}
+
+static char x11p_refusal[256];
+
+/* The reason the server gave for the last refused connection ("" if none). */
+const char *x11_refusal(void) { return x11p_refusal; }
+
+/* Connect to DISPLAY (NULL: $DISPLAY). On success *OUT is a new connection. -errno:
+   -EINVAL bad or missing DISPLAY, -ECONNREFUSED/-ENOENT no server, -EACCES refused (the
+   server's reason: x11_refusal), -EOPNOTSUPP unsupported visual. Letters fold to lower case in
+   GU_KEY_* codes only for ASCII and Latin-1. */
+int x11_open(const char *display, x11_conn **out) {
+    x11_display_t d;
+    x11_auth_t a;
+    x11_conn *c;
+    unsigned char req[12 + 64 + 256];
+    long n, need;
+    int rc, have_auth;
+    if (!out) return -EINVAL;
+    *out = 0;
+    x11p_refusal[0] = 0;
+    if (!display) display = sy_env("DISPLAY");
+    if (!display || !display[0]) return -EINVAL;
+    rc = x11_parse_display(display, &d);
+    if (rc < 0) return rc;
+    have_auth = x11_auth_load(d.display, &a);
+    if (have_auth < 0) have_auth = 0;
+    c = (x11_conn *)calloc(1, sizeof *c);
+    if (!c) return -ENOMEM;
+    c->fd = -1;
+    c->in = (unsigned char *)malloc(X11_IN_CAP);
+    c->queue = (unsigned char *)malloc(X11_QUEUE_CAP * 32);
+    if (!c->in || !c->queue) { x11_close(c); return -ENOMEM; }
+    if (d.tcp) rc = sy_tcp_dial(d.host, 6000 + d.display);
+    else rc = sy_unix_connect(d.path, X11_TIMEOUT_MS);
+    if (rc < 0) { x11_close(c); return rc; }
+    c->fd = rc;
+    n = x11_setup_request(req, sizeof req, have_auth > 0 ? &a : 0);
+    if (n < 0 || x11p_send(c, req, n) < 0) { x11_close(c); return -EPIPE; }
+    /* setup reply: 8-byte header then 4*len bytes */
+    for (;;) {
+        if (c->in_len >= 8) {
+            need = 8 + 4 * (long)x11p_g16(c->in + 6);
+            if (c->in_len >= need) break;
+        }
+        rc = x11p_fill(c, X11_TIMEOUT_MS);
+        if (rc <= 0) { x11_close(c); return rc == 0 ? -ETIMEDOUT : rc; }
+    }
+    if (c->in[0] != 1) {
+        long rl = c->in[0] == 0 ? c->in[1] : (long)(need - 8);
+        if (rl > need - 8) rl = need - 8;
+        if (rl < 0) rl = 0;
+        if (rl > (long)sizeof x11p_refusal - 1) rl = (long)sizeof x11p_refusal - 1;
+        memcpy(x11p_refusal, c->in + 8, (size_t)rl);
+        x11p_refusal[rl] = 0;
+        x11_close(c);
+        return -EACCES;
+    }
+    rc = x11_setup_parse(c, c->in, need, d.screen);
+    x11p_consume(c, need);
+    if (rc < 0) { x11_close(c); return rc; }
+    rc = x11p_atoms(c);
+    if (rc == 0) rc = x11p_load_keymap(c);
+    if (rc < 0) { x11_close(c); return rc; }
+    *out = c;
+    return 0;
+}
+
+/* Socket of the connection, for the caller's poll loop. */
+int x11_fd(const x11_conn *c) { return c ? c->fd : -EINVAL; }
+
+/* Round trip (GetInputFocus). 0, or -EIO once for a protocol error raised by a request without
+   a reply since the last sync; x11_last_error describes it until the next error. */
+int x11_sync(x11_conn *c) {
+    unsigned char b[4];
+    long seq, rn;
+    const unsigned char *r;
+    int had;
+    if (!c) return -EINVAL;
+    b[0] = 43; b[1] = 0; x11p_p16(b + 2, 1);
+    seq = x11p_req(c, b, 4);
+    if (seq < 0) return (int)seq;
+    rn = x11p_reply(c, (unsigned)seq, &r);
+    if (rn < 0) return (int)rn;
+    x11p_reply_done(c, rn);
+    had = c->err_code != 0 && c->err_async;
+    c->err_async = 0;
+    return had ? -EIO : 0;
+}
+
+/* The last protocol error: code (0 none), major opcode and bad value. Clears it. */
+int x11_last_error(x11_conn *c, int *major, unsigned *value) {
+    int e;
+    if (!c) return -EINVAL;
+    e = c->err_code;
+    if (major) *major = c->err_major;
+    if (value) *value = c->err_value;
+    c->err_code = 0;
+    c->err_async = 0;
+    return e;
+}
+
+/* ---------- windows ---------- */
+
+static void x11p_track(x11_conn *c, unsigned win, int w, int h) {
+    int i, free_i = -1;
+    for (i = 0; i < X11_WIN_CAP; i++) {
+        if (c->sizes[i].win == win) { c->sizes[i].w = w; c->sizes[i].h = h; return; }
+        if (!c->sizes[i].win && free_i < 0) free_i = i;
+    }
+    if (free_i >= 0) { c->sizes[free_i].win = win; c->sizes[free_i].w = w; c->sizes[free_i].h = h; }
+}
+
+static x11_wsize_t *x11p_size_of(x11_conn *c, unsigned win) {
+    int i;
+    for (i = 0; i < X11_WIN_CAP; i++) if (c->sizes[i].win == win) return &c->sizes[i];
+    return 0;
+}
+
+/* Change property PROP of WIN to DATA (N units of FORMAT bits) with TYPE. */
+int x11_change_property(x11_conn *c, unsigned win, unsigned prop, unsigned type, int format,
+                        const void *data, long n) {
+    unsigned char h[24];
+    long bytes, padded;
+    static const unsigned char zeros[4] = {0, 0, 0, 0};
+    int rc;
+    if (!c || (format != 8 && format != 16 && format != 32) || n < 0) return -EINVAL;
+    bytes = n * (format / 8);
+    padded = x11p_pad4(bytes);
+    if ((24 + padded) / 4 > (long)c->max_req) return -E2BIG;
+    h[0] = 18; h[1] = 0;                          /* Replace */
+    x11p_p16(h + 2, (unsigned)((24 + padded) / 4));
+    x11p_p32(h + 4, win); x11p_p32(h + 8, prop); x11p_p32(h + 12, type);
+    h[16] = (unsigned char)format; h[17] = h[18] = h[19] = 0;
+    x11p_p32(h + 20, (unsigned)n);
+    rc = x11p_send(c, h, 24);
+    if (rc == 0 && bytes) rc = x11p_send(c, (const unsigned char *)data, bytes);
+    if (rc == 0 && padded > bytes) rc = x11p_send(c, zeros, padded - bytes);
+    if (rc < 0) return rc;
+    c->seq++;
+    return 0;
+}
+
+/* Read property PROP of WIN (at most CAP bytes) into DST; *TYPE and *FORMAT receive the
+   property's type and format. Length in bytes, 0 when absent (*TYPE 0), or -errno. DELETE: 1 to
+   delete it after reading. */
+long x11_get_property(x11_conn *c, unsigned win, unsigned prop, int del, unsigned char *dst,
+                      long cap, unsigned *type, int *format) {
+    unsigned char b[24];
+    long seq, rn, n, unit;
+    const unsigned char *r;
+    if (!c || !dst || cap < 0) return -EINVAL;
+    if (cap > X11_IN_CAP - 64) cap = X11_IN_CAP - 64;    /* the reply must fit the input buffer */
+    b[0] = 20; b[1] = (unsigned char)(del ? 1 : 0); x11p_p16(b + 2, 6);
+    x11p_p32(b + 4, win); x11p_p32(b + 8, prop); x11p_p32(b + 12, 0);
+    x11p_p32(b + 16, 0); x11p_p32(b + 20, (unsigned)((cap + 3) / 4));
+    seq = x11p_req(c, b, 24);
+    if (seq < 0) return seq;
+    rn = x11p_reply(c, (unsigned)seq, &r);
+    if (rn < 0) return rn;
+    if (type) *type = x11p_g32(r + 8);
+    if (format) *format = r[1];
+    unit = r[1] ? r[1] / 8 : 1;
+    n = (long)x11p_g32(r + 16) * unit;
+    if (n > cap) n = cap;
+    if (n > rn - 32) n = rn - 32;
+    if (n > 0) memcpy(dst, r + 32, (size_t)n);
+    x11p_reply_done(c, rn);
+    return n;
+}
+
+/* Set the window title (WM_NAME, _NET_WM_NAME, _NET_WM_ICON_NAME) to UTF-8 TITLE. */
+int x11_set_title(x11_conn *c, unsigned win, const char *title) {
+    long n;
+    int rc;
+    if (!c || !title) return -EINVAL;
+    n = (long)strlen(title);
+    rc = x11_change_property(c, win, c->a_net_name, c->a_utf8, 8, title, n);
+    if (rc == 0) rc = x11_change_property(c, win, c->a_net_icon_name, c->a_utf8, 8, title, n);
+    if (rc == 0) rc = x11_change_property(c, win, 39 /* WM_NAME */, 31 /* STRING */, 8, title, n);
+    return rc;
+}
+
+/* WM_NORMAL_HINTS: minimum size, resize increments and base size (0 to leave one out). */
+int x11_set_size_hints(x11_conn *c, unsigned win, int min_w, int min_h, int inc_w, int inc_h,
+                       int base_w, int base_h) {
+    unsigned h[18];
+    int i;
+    unsigned char b[72];
+    if (!c) return -EINVAL;
+    for (i = 0; i < 18; i++) h[i] = 0;
+    if (min_w > 0 || min_h > 0) { h[0] |= 16; h[5] = (unsigned)min_w; h[6] = (unsigned)min_h; }
+    if (inc_w > 0 || inc_h > 0) { h[0] |= 64; h[9] = (unsigned)inc_w; h[10] = (unsigned)inc_h; }
+    if (base_w > 0 || base_h > 0) { h[0] |= 256; h[15] = (unsigned)base_w; h[16] = (unsigned)base_h; }
+    for (i = 0; i < 18; i++) x11p_p32(b + 4 * i, h[i]);
+    return x11_change_property(c, win, 40 /* WM_NORMAL_HINTS */, 41 /* WM_SIZE_HINTS */, 32, b, 18);
+}
+
+/* WM_CLASS = INSTANCE, CLASS. */
+int x11_set_class(x11_conn *c, unsigned win, const char *instance, const char *klass) {
+    char b[256];
+    long a, k;
+    if (!c || !instance || !klass) return -EINVAL;
+    a = (long)strlen(instance); k = (long)strlen(klass);
+    if (a + k + 2 > (long)sizeof b) return -E2BIG;
+    memcpy(b, instance, (size_t)a + 1);
+    memcpy(b + a + 1, klass, (size_t)k + 1);
+    return x11_change_property(c, win, 67 /* WM_CLASS */, 31, 8, b, a + k + 2);
+}
+
+/* Create a top-level InputOutput window W x H at X,Y with a black background, all input events
+   selected, WM_DELETE_WINDOW and _NET_WM_PING protocols and _NET_WM_PID. Window id or -errno.
+   It is not mapped: call x11_map. */
+long x11_create_window(x11_conn *c, int x, int y, int w, int h) {
+    unsigned char b[44], p[8];
+    unsigned win;
+    int rc;
+    if (!c || w <= 0 || h <= 0 || w > 32767 || h > 32767) return -EINVAL;
+    win = x11p_new_id(c);
+    memset(b, 0, sizeof b);
+    b[0] = 1; b[1] = 0;                       /* CopyFromParent depth */
+    x11p_p16(b + 2, 11);
+    x11p_p32(b + 4, win); x11p_p32(b + 8, c->root);
+    x11p_p16(b + 12, (unsigned)x); x11p_p16(b + 14, (unsigned)y);
+    x11p_p16(b + 16, (unsigned)w); x11p_p16(b + 18, (unsigned)h);
+    x11p_p16(b + 20, 0); x11p_p16(b + 22, 1);   /* border 0, InputOutput */
+    x11p_p32(b + 24, 0);                        /* CopyFromParent visual */
+    x11p_p32(b + 28, 0x2 | 0x10 | 0x800);       /* BackPixel, BitGravity, EventMask */
+    x11p_p32(b + 32, c->black);
+    x11p_p32(b + 36, 1);                        /* NorthWest */
+    x11p_p32(b + 40, X11_EM_KEY_PRESS | X11_EM_KEY_RELEASE | X11_EM_BUTTON_PRESS |
+                     X11_EM_BUTTON_RELEASE | X11_EM_ENTER | X11_EM_LEAVE | X11_EM_MOTION |
+                     X11_EM_EXPOSURE | X11_EM_STRUCTURE | X11_EM_FOCUS | X11_EM_PROPERTY);
+    rc = (int)x11p_req(c, b, 44);
+    if (rc < 0) return rc;
+    x11p_p32(p, c->a_delete); x11p_p32(p + 4, c->a_ping);
+    rc = x11_change_property(c, win, c->a_protocols, 4 /* ATOM */, 32, p, 2);
+    if (rc == 0) {
+        x11p_p32(p, (unsigned)sy_pid());
+        rc = x11_change_property(c, win, c->a_net_pid, 6 /* CARDINAL */, 32, p, 1);
+    }
+    if (rc < 0) return rc;
+    x11p_track(c, win, w, h);
+    return (long)win;
+}
+
+static int x11p_simple(x11_conn *c, int op, unsigned arg) {
+    unsigned char b[8];
+    b[0] = (unsigned char)op; b[1] = 0; x11p_p16(b + 2, 2); x11p_p32(b + 4, arg);
+    return (int)(x11p_req(c, b, 8) < 0 ? -EPIPE : 0);
+}
+
+int x11_map(x11_conn *c, unsigned win) { return c ? x11p_simple(c, 8, win) : -EINVAL; }
+int x11_unmap(x11_conn *c, unsigned win) { return c ? x11p_simple(c, 10, win) : -EINVAL; }
+
+int x11_destroy_window(x11_conn *c, unsigned win) {
+    x11_wsize_t *s;
+    if (!c) return -EINVAL;
+    s = x11p_size_of(c, win);
+    if (s) s->win = 0;
+    return x11p_simple(c, 4, win);
+}
+
+/* Resize WIN's client area to W x H. */
+int x11_resize(x11_conn *c, unsigned win, int w, int h) {
+    unsigned char b[20];
+    if (!c || w <= 0 || h <= 0) return -EINVAL;
+    b[0] = 12; b[1] = 0; x11p_p16(b + 2, 5);
+    x11p_p32(b + 4, win); x11p_p16(b + 8, 4 | 8); x11p_p16(b + 10, 0);
+    x11p_p32(b + 12, (unsigned)w); x11p_p32(b + 16, (unsigned)h);
+    return (int)(x11p_req(c, b, 20) < 0 ? -EPIPE : 0);
+}
+
+/* Give WIN the input focus (revert to parent). */
+int x11_focus(x11_conn *c, unsigned win) {
+    unsigned char b[12];
+    if (!c) return -EINVAL;
+    b[0] = 42; b[1] = 2; x11p_p16(b + 2, 3); x11p_p32(b + 4, win); x11p_p32(b + 8, 0);
+    return (int)(x11p_req(c, b, 12) < 0 ? -EPIPE : 0);
+}
+
+/* Ring the bell at PERCENT (-100..100). */
+int x11_bell(x11_conn *c, int percent) {
+    unsigned char b[4];
+    if (!c || percent < -100 || percent > 100) return -EINVAL;
+    b[0] = 104; b[1] = (unsigned char)(signed char)percent; x11p_p16(b + 2, 1);
+    return (int)(x11p_req(c, b, 4) < 0 ? -EPIPE : 0);
+}
+
+/* Create a graphics context for drawable WIN (graphics exposures off). GC id or -errno. */
+long x11_create_gc(x11_conn *c, unsigned win) {
+    unsigned char b[20];
+    unsigned gc;
+    if (!c) return -EINVAL;
+    gc = x11p_new_id(c);
+    b[0] = 55; b[1] = 0; x11p_p16(b + 2, 5);
+    x11p_p32(b + 4, gc); x11p_p32(b + 8, win); x11p_p32(b + 12, 0x10000); x11p_p32(b + 16, 0);
+    if (x11p_req(c, b, 20) < 0) return -EPIPE;
+    return (long)gc;
+}
+
+int x11_free_gc(x11_conn *c, unsigned gc) { return c ? x11p_simple(c, 60, gc) : -EINVAL; }
+
+/* Rows of width W that fit one PutImage request on C. */
+int x11_put_rows_max(const x11_conn *c, int w) {
+    long room;
+    if (!c || w <= 0) return 0;
+    room = (long)c->max_req * 4 - 24;
+    return (int)(room / ((long)w * 4));
+}
+
+/* Blit the W x H rectangle of PX (0xXXRRGGBB pixels, STRIDE pixels per row, first pixel of the
+   rectangle at PX) to (X, Y) of WIN with GC, as PutImage ZPixmap strips. */
+int x11_put_image(x11_conn *c, unsigned win, unsigned gc, int x, int y, int w, int h,
+                  const uint32_t *px, long stride) {
+    int rows, row;
+    long need;
+    if (!c || !px || w <= 0 || h <= 0 || stride < w || w > 32767 || h > 32767) return -EINVAL;
+    rows = x11_put_rows_max(c, w);
+    if (rows <= 0) return -E2BIG;
+    if (rows > h) rows = h;
+    need = 24 + (long)rows * w * 4;
+    if (need > c->out_cap) {
+        unsigned char *nb = (unsigned char *)realloc(c->out, (size_t)need);
+        if (!nb) return -ENOMEM;
+        c->out = nb;
+        c->out_cap = need;
+    }
+    for (row = 0; row < h; row += rows) {
+        int n = h - row < rows ? h - row : rows, r, i;
+        long bytes = (long)n * w * 4;
+        unsigned char *b = c->out;
+        int rc;
+        b[0] = 72; b[1] = 2;                       /* ZPixmap */
+        x11p_p16(b + 2, (unsigned)((24 + bytes) / 4));
+        x11p_p32(b + 4, win); x11p_p32(b + 8, gc);
+        x11p_p16(b + 12, (unsigned)w); x11p_p16(b + 14, (unsigned)n);
+        x11p_p16(b + 16, (unsigned)x); x11p_p16(b + 18, (unsigned)(y + row));
+        b[20] = 0; b[21] = (unsigned char)c->root_depth; b[22] = b[23] = 0;
+        for (r = 0; r < n; r++) {
+            const uint32_t *src = px + (long)(row + r) * stride;
+            unsigned char *d = b + 24 + (long)r * w * 4;
+            if (!c->img_msb) memcpy(d, src, (size_t)w * 4);
+            else for (i = 0; i < w; i++) {
+                uint32_t v = src[i];
+                d[4 * i] = (unsigned char)(v >> 24); d[4 * i + 1] = (unsigned char)(v >> 16);
+                d[4 * i + 2] = (unsigned char)(v >> 8); d[4 * i + 3] = (unsigned char)v;
+            }
+        }
+        rc = x11p_send(c, b, 24 + bytes);
+        if (rc < 0) return rc;
+        c->seq++;
+    }
+    return 0;
+}
+
+/* Read back the W x H rectangle at (X, Y) of WIN into DST (0x00RRGGBB, W pixels per row);
+   used by tests to verify blits. 0 or -errno. */
+int x11_get_image(x11_conn *c, unsigned win, int x, int y, int w, int h, uint32_t *dst) {
+    unsigned char b[20];
+    long seq, rn, i, n = (long)w * h;
+    const unsigned char *r;
+    if (!c || !dst || w <= 0 || h <= 0) return -EINVAL;
+    if (32 + n * 4 > X11_IN_CAP) return -E2BIG;
+    b[0] = 73; b[1] = 2; x11p_p16(b + 2, 5);
+    x11p_p32(b + 4, win);
+    x11p_p16(b + 8, (unsigned)x); x11p_p16(b + 10, (unsigned)y);
+    x11p_p16(b + 12, (unsigned)w); x11p_p16(b + 14, (unsigned)h);
+    x11p_p32(b + 16, 0xffffffffu);
+    seq = x11p_req(c, b, 20);
+    if (seq < 0) return (int)seq;
+    rn = x11p_reply(c, (unsigned)seq, &r);
+    if (rn < 0) return (int)rn;
+    if (rn - 32 < n * 4) { x11p_reply_done(c, rn); return -EPROTO; }
+    for (i = 0; i < n; i++) {
+        const unsigned char *p = r + 32 + 4 * i;
+        uint32_t v = c->img_msb ? ((uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3])
+                                : ((uint32_t)p[2] << 16 | (uint32_t)p[1] << 8 | p[0]);
+        dst[i] = v;
+    }
+    x11p_reply_done(c, rn);
+    return 0;
+}
+
+/* ---------- selections (clipboard) ---------- */
+
+static unsigned x11p_sel_atom(const x11_conn *c, int which) {
+    return which == X11_SEL_PRIMARY ? 1u /* PRIMARY */ : c->a_clipboard;
+}
+
+/* Own selection WHICH from window WIN with UTF-8 TEXT[N]. */
+int x11_clip_set(x11_conn *c, unsigned win, int which, const char *text, long n) {
+    unsigned char b[16];
+    unsigned char *copy;
+    if (!c || (which != 0 && which != 1) || !text || n < 0 || n > X11_CLIP_CAP) return -EINVAL;
+    copy = (unsigned char *)malloc((size_t)n + 1);
+    if (!copy) return -ENOMEM;
+    memcpy(copy, text, (size_t)n);
+    copy[n] = 0;
+    free(c->clip_own[which]);
+    c->clip_own[which] = copy;
+    c->clip_own_n[which] = n;
+    c->clip_owner_win[which] = win;
+    b[0] = 22; b[1] = 0; x11p_p16(b + 2, 4);
+    x11p_p32(b + 4, win); x11p_p32(b + 8, x11p_sel_atom(c, which));
+    x11p_p32(b + 12, (unsigned)c->last_time);
+    return (int)(x11p_req(c, b, 16) < 0 ? -EPIPE : 0);
+}
+
+static int x11p_convert(x11_conn *c, unsigned win, int which, unsigned target) {
+    unsigned char b[24];
+    b[0] = 24; b[1] = 0; x11p_p16(b + 2, 6);
+    x11p_p32(b + 4, win); x11p_p32(b + 8, x11p_sel_atom(c, which)); x11p_p32(b + 12, target);
+    x11p_p32(b + 16, c->a_prop); x11p_p32(b + 20, (unsigned)c->last_time);
+    return (int)(x11p_req(c, b, 24) < 0 ? -EPIPE : 0);
+}
+
+/* Ask for the text of selection WHICH, delivered to WIN; a GU_EV_CLIP_TEXT event follows from
+   x11_next_event (empty text when there is none), then x11_clip_text has it. */
+int x11_clip_request(x11_conn *c, unsigned win, int which) {
+    if (!c || (which != 0 && which != 1)) return -EINVAL;
+    c->clip_tried_string = 0;
+    c->clip_req_win = win;
+    c->clip_req_sel = which;
+    return x11p_convert(c, win, which, c->a_utf8);
+}
+
+/* Text received by the last GU_EV_CLIP_TEXT (NUL terminated) and its length in *N. */
+const char *x11_clip_text(const x11_conn *c, long *n) {
+    if (n) *n = c && c->clip_in ? c->clip_in_n : 0;
+    return c && c->clip_in ? (const char *)c->clip_in : "";
+}
+
+static void x11p_send_notify(x11_conn *c, const unsigned char *rq, unsigned prop) {
+    unsigned char b[44];
+    memset(b, 0, sizeof b);
+    b[0] = 25; b[1] = 0; x11p_p16(b + 2, 11);
+    memcpy(b + 4, rq + 12, 4);                    /* destination: the requestor */
+    x11p_p32(b + 8, 0);                           /* no event mask */
+    b[12] = 31;                                   /* SelectionNotify */
+    memcpy(b + 16, rq + 4, 4);                    /* time */
+    memcpy(b + 20, rq + 12, 4);                   /* requestor */
+    memcpy(b + 24, rq + 16, 4);                   /* selection */
+    memcpy(b + 28, rq + 20, 4);                   /* target */
+    x11p_p32(b + 32, prop);
+    (void)x11p_req(c, b, 44);
+}
+
+/* answer a SelectionRequest event RQ (owner side) */
+static void x11p_answer_request(x11_conn *c, const unsigned char *rq) {
+    unsigned requestor = x11p_g32(rq + 12), sel = x11p_g32(rq + 16), target = x11p_g32(rq + 20);
+    unsigned prop = x11p_g32(rq + 24);
+    int which = sel == c->a_clipboard ? 0 : sel == 1 ? 1 : -1;
+    if (prop == 0) prop = target;                 /* obsolete clients */
+    if (which < 0 || !c->clip_own[which]) { x11p_send_notify(c, rq, 0); return; }
+    if (target == c->a_targets) {
+        unsigned char t[16];
+        x11p_p32(t, c->a_targets); x11p_p32(t + 4, c->a_utf8);
+        x11p_p32(t + 8, 31); x11p_p32(t + 12, c->a_text);
+        if (x11_change_property(c, requestor, prop, 4, 32, t, 4) < 0) prop = 0;
+    } else if (target == c->a_utf8 || target == c->a_text || target == 31) {
+        unsigned type = target == 31 ? 31u : c->a_utf8;
+        if (x11_change_property(c, requestor, prop, type, 8, c->clip_own[which],
+                                c->clip_own_n[which]) < 0) prop = 0;
+    } else {
+        prop = 0;
+    }
+    x11p_send_notify(c, rq, prop);
+}
+
+static int x11p_store_clip(x11_conn *c, const unsigned char *p, long n) {
+    unsigned char *nb = (unsigned char *)malloc((size_t)n + 1);
+    if (!nb) return -ENOMEM;
+    if (n) memcpy(nb, p, (size_t)n);
+    nb[n] = 0;
+    free(c->clip_in);
+    c->clip_in = nb;
+    c->clip_in_n = n;
+    return 0;
+}
+
+/* SelectionNotify for our request: 1 to report CLIP_TEXT, 0 when a fallback was asked */
+static int x11p_selection_notify(x11_conn *c, const unsigned char *ev) {
+    unsigned prop = x11p_g32(ev + 20);
+    static unsigned char tmp[X11_CLIP_CAP];
+    unsigned type = 0;
+    int format = 0;
+    long n;
+    if (prop == 0) {
+        if (!c->clip_tried_string) {
+            c->clip_tried_string = 1;
+            if (x11p_convert(c, c->clip_req_win, c->clip_req_sel, 31) == 0) return 0;
+        }
+        x11p_store_clip(c, (const unsigned char *)"", 0);
+        return 1;
+    }
+    n = x11_get_property(c, x11p_g32(ev + 8), prop, 1, tmp, X11_CLIP_CAP, &type, &format);
+    if (n < 0 || type == c->a_incr || format != 8) n = 0;
+    x11p_store_clip(c, tmp, n);
+    return 1;
+}
+
+/* ---------- events ---------- */
+
+static int x11p_take_raw(x11_conn *c, unsigned char *ev, long ms) {
+    for (;;) {
+        long n;
+        int rc;
+        if (c->q_n > 0) {
+            memcpy(ev, c->queue + c->q_head * 32, 32);
+            c->q_head = (c->q_head + 1) % X11_QUEUE_CAP;
+            c->q_n--;
+            return 1;
+        }
+        while ((n = x11p_packet_len(c)) > 0) {
+            unsigned char t = c->in[0] & 0x7f;
+            if (t == 0) { x11p_record_error(c, c->in); x11p_consume(c, n); continue; }
+            if (t == 1 || t == 35) { x11p_consume(c, n); continue; }
+            memcpy(ev, c->in, 32);
+            x11p_consume(c, n);
+            return 1;
+        }
+        rc = x11p_fill(c, ms);
+        if (rc <= 0) return rc;
+        ms = 0;
+    }
+}
+
+/* peek: is the next buffered event a KeyPress for KEYCODE at TIME (auto repeat pair)? */
+static int x11p_repeat_follows(x11_conn *c, int keycode, unsigned time) {
+    const unsigned char *p = 0;
+    if (c->q_n > 0) p = c->queue + c->q_head * 32;
+    else if (x11p_packet_len(c) == 32) p = c->in;
+    if (!p) {
+        if (x11p_fill(c, 0) <= 0) return 0;
+        if (x11p_packet_len(c) == 32) p = c->in;
+    }
+    return p && (p[0] & 0x7f) == 2 && p[1] == keycode && x11p_g32(p + 4) == time;
+}
+
+/* Translate raw event EV; 1 when E is filled, 0 when the event is handled internally or not
+   of interest. */
+int x11_translate(x11_conn *c, const unsigned char *ev, gu_event *e) {
+    int t = ev[0] & 0x7f;
+    gu_event_clear(e);
+    switch (t) {
+    case 2: case 3: {                            /* KeyPress, KeyRelease */
+        unsigned state = x11p_g16(ev + 28), ks;
+        c->last_time = (long)x11p_g32(ev + 4);
+        ks = x11_keysym(c, ev[1], state);
+        e->type = t == 2 ? GU_EV_KEY_DOWN : GU_EV_KEY_UP;
+        e->key = x11_keysym_key(ks);
+        e->cp = t == 2 ? x11_keysym_cp(ks) : 0;
+        e->mods = x11_state_mods(state);
+        e->native = ks;
+        break;
+    }
+    case 4: case 5: {                            /* ButtonPress, ButtonRelease */
+        int btn = ev[1];
+        c->last_time = (long)x11p_g32(ev + 4);
+        if (btn >= 4 && btn <= 7) {
+            if (t == 5) return 0;
+            e->type = GU_EV_SCROLL;
+            e->dy = btn == 4 ? 1 : btn == 5 ? -1 : 0;
+            e->dx = btn == 6 ? -1 : btn == 7 ? 1 : 0;
+        } else {
+            e->type = t == 4 ? GU_EV_BUTTON_DOWN : GU_EV_BUTTON_UP;
+            e->button = btn > 7 ? btn - 4 : btn;
+        }
+        e->mods = x11_state_mods(x11p_g16(ev + 28));
+        e->native = (unsigned)btn;
+        break;
+    }
+    case 6: case 7: case 8:                      /* MotionNotify, EnterNotify, LeaveNotify */
+        c->last_time = (long)x11p_g32(ev + 4);
+        e->type = t == 6 ? GU_EV_MOTION : t == 7 ? GU_EV_ENTER : GU_EV_LEAVE;
+        e->mods = x11_state_mods(x11p_g16(ev + 28));
+        break;
+    case 9: case 10:                             /* FocusIn, FocusOut */
+        if (ev[1] == 7) return 0;                /* NotifyPointer */
+        e->type = t == 9 ? GU_EV_FOCUS_IN : GU_EV_FOCUS_OUT;
+        e->win = x11p_g32(ev + 4);
+        e->native = ev[1];
+        return 1;
+    case 12:                                     /* Expose */
+        e->type = GU_EV_EXPOSE;
+        e->win = x11p_g32(ev + 4);
+        e->x = (int)x11p_g16(ev + 8); e->y = (int)x11p_g16(ev + 10);
+        e->w = (int)x11p_g16(ev + 12); e->h = (int)x11p_g16(ev + 14);
+        e->native = x11p_g16(ev + 16);           /* count of expose events that follow */
+        return 1;
+    case 22: {                                   /* ConfigureNotify */
+        unsigned win = x11p_g32(ev + 8);
+        int w = (int)x11p_g16(ev + 20), h = (int)x11p_g16(ev + 22);
+        x11_wsize_t *s = x11p_size_of(c, win);
+        if (s && s->w == w && s->h == h) return 0;
+        x11p_track(c, win, w, h);
+        e->type = GU_EV_RESIZE;
+        e->win = win; e->w = w; e->h = h;
+        return 1;
+    }
+    case 33: {                                   /* ClientMessage */
+        unsigned type = x11p_g32(ev + 8), proto = x11p_g32(ev + 12);
+        if (ev[1] != 32 || type != c->a_protocols) return 0;
+        if (proto == c->a_delete) {
+            e->type = GU_EV_CLOSE;
+            e->win = x11p_g32(ev + 4);
+            return 1;
+        }
+        if (proto == c->a_ping) {                 /* _NET_WM_PING: send it back to the root */
+            unsigned char b[44];
+            memset(b, 0, sizeof b);
+            b[0] = 25; x11p_p16(b + 2, 11);
+            x11p_p32(b + 4, c->root);
+            x11p_p32(b + 8, 0x100000 | 0x80000); /* SubstructureNotify | SubstructureRedirect */
+            memcpy(b + 12, ev, 32);
+            x11p_p32(b + 12 + 4, c->root);
+            (void)x11p_req(c, b, 44);
+        }
+        return 0;
+    }
+    case 29: {                                   /* SelectionClear */
+        unsigned sel = x11p_g32(ev + 12);
+        int which = sel == c->a_clipboard ? 0 : sel == 1 ? 1 : -1;
+        if (which < 0) return 0;
+        free(c->clip_own[which]);
+        c->clip_own[which] = 0;
+        c->clip_own_n[which] = 0;
+        e->type = GU_EV_CLIP_LOST;
+        e->win = x11p_g32(ev + 8);
+        e->native = (unsigned)which;
+        return 1;
+    }
+    case 30:                                     /* SelectionRequest */
+        x11p_answer_request(c, ev);
+        return 0;
+    case 31:                                     /* SelectionNotify */
+        if (!x11p_selection_notify(c, ev)) return 0;
+        e->type = GU_EV_CLIP_TEXT;
+        e->win = x11p_g32(ev + 8);
+        return 1;
+    case 34:                                     /* MappingNotify */
+        if (ev[4] == 1) (void)x11p_load_keymap(c);
+        return 0;
+    default:
+        return 0;
+    }
+    /* key, button, motion, crossing: common fields */
+    e->win = x11p_g32(ev + 12);
+    e->x = x11p_s16(ev + 24);
+    e->y = x11p_s16(ev + 26);
+    e->time_ms = (long)x11p_g32(ev + 4);
+    return 1;
+}
+
+/* Next translated event, waiting at most MS (-1 forever, 0 poll). 1 event, 0 none, -errno.
+   An auto-repeat KeyRelease/KeyPress pair is reported as one KEY_DOWN with repeat=1. */
+int x11_next_event(x11_conn *c, gu_event *e, long ms) {
+    unsigned char ev[32];
+    long end = ms < 0 ? -1 : sy_now_ms() + ms;
+    if (!c || !e) return -EINVAL;
+    for (;;) {
+        long left = end < 0 ? -1 : end - sy_now_ms();
+        int rc;
+        if (end >= 0 && left < 0) left = 0;
+        rc = x11p_take_raw(c, ev, left);
+        if (rc <= 0) return rc;
+        if ((ev[0] & 0x7f) == 3 && x11p_repeat_follows(c, ev[1], x11p_g32(ev + 4))) {
+            unsigned char next[32];
+            if (x11p_take_raw(c, next, 0) == 1) {
+                if (x11_translate(c, next, e) == 1) { e->repeat = 1; return 1; }
+            }
+            continue;
+        }
+        if (x11_translate(c, ev, e) == 1) return 1;
+        if (end >= 0 && sy_now_ms() >= end) {
+            if (c->q_n == 0 && x11p_packet_len(c) == 0) return 0;
+        }
+    }
+}
+
+/* SendEvent: deliver the 32-byte event EV to window DEST (MASK 0: to its owner client). */
+int x11_send_event(x11_conn *c, unsigned dest, unsigned mask, const unsigned char *ev) {
+    unsigned char b[44];
+    if (!c || !ev) return -EINVAL;
+    b[0] = 25; b[1] = 0; x11p_p16(b + 2, 11);
+    x11p_p32(b + 4, dest); x11p_p32(b + 8, mask);
+    memcpy(b + 12, ev, 32);
+    return (int)(x11p_req(c, b, 44) < 0 ? -EPIPE : 0);
+}
+
+/* Ask window WIN (of any client) to close as a window manager would: a WM_PROTOCOLS
+   ClientMessage carrying WM_DELETE_WINDOW. */
+int x11_send_delete(x11_conn *c, unsigned win) {
+    unsigned char ev[32];
+    if (!c) return -EINVAL;
+    memset(ev, 0, sizeof ev);
+    ev[0] = 33; ev[1] = 32;
+    x11p_p32(ev + 4, win); x11p_p32(ev + 8, c->a_protocols); x11p_p32(ev + 12, c->a_delete);
+    return x11_send_event(c, win, 0, ev);
+}
+
+/* ---------- XTEST (input injection, for tests) ---------- */
+
+/* Major opcode of extension NAME, 0 if absent, -errno. */
+int x11_query_extension(x11_conn *c, const char *name) {
+    unsigned char b[8 + 64];
+    long nl, len, seq, rn;
+    const unsigned char *r;
+    int op;
+    if (!c || !name) return -EINVAL;
+    nl = (long)strlen(name);
+    if (nl == 0 || nl > 60) return -EINVAL;
+    len = 8 + x11p_pad4(nl);
+    memset(b, 0, (size_t)len);
+    b[0] = 98; x11p_p16(b + 2, (unsigned)(len / 4)); x11p_p16(b + 4, (unsigned)nl);
+    memcpy(b + 8, name, (size_t)nl);
+    seq = x11p_req(c, b, len);
+    if (seq < 0) return (int)seq;
+    rn = x11p_reply(c, (unsigned)seq, &r);
+    if (rn < 0) return (int)rn;
+    op = r[8] ? r[9] : 0;
+    x11p_reply_done(c, rn);
+    return op;
+}
+
+/* Inject a core input event through XTEST: TYPE 2 KeyPress, 3 KeyRelease, 4 ButtonPress,
+   5 ButtonRelease, 6 MotionNotify (absolute X, Y on the root); DETAIL keycode or button.
+   -EOPNOTSUPP when the server has no XTEST. */
+int x11_fake_input(x11_conn *c, int type, int detail, int x, int y) {
+    unsigned char b[36];
+    if (!c) return -EINVAL;
+    if (c->xtest_op == 0) {
+        int op = x11_query_extension(c, "XTEST");
+        if (op < 0) return op;
+        c->xtest_op = op ? op : -1;
+    }
+    if (c->xtest_op < 0) return -EOPNOTSUPP;
+    memset(b, 0, sizeof b);
+    b[0] = (unsigned char)c->xtest_op; b[1] = 2; x11p_p16(b + 2, 9);
+    b[4] = (unsigned char)type; b[5] = (unsigned char)detail;
+    x11p_p32(b + 12, type == 6 ? c->root : 0);
+    x11p_p16(b + 24, (unsigned)x); x11p_p16(b + 26, (unsigned)y);
+    return (int)(x11p_req(c, b, 36) < 0 ? -EPIPE : 0);
+}
+
+/* A keycode that produces KEYSYM without modifiers (column 0), 0 if none. */
+int x11_keycode_of(const x11_conn *c, unsigned keysym) {
+    int kc;
+    if (!c || !c->keymap) return 0;
+    for (kc = c->min_kc; kc <= c->max_kc; kc++)
+        if (c->keymap[(long)(kc - c->min_kc) * c->per_kc] == keysym) return kc;
+    return 0;
+}
+
+/* Server facts for diagnostics: screen size, depth and vendor. */
+int x11_screen_info(const x11_conn *c, int *w, int *h, int *depth, const char **vendor) {
+    if (!c) return -EINVAL;
+    if (w) *w = c->screen_w;
+    if (h) *h = c->screen_h;
+    if (depth) *depth = c->root_depth;
+    if (vendor) *vendor = c->vendor;
+    return 0;
+}
