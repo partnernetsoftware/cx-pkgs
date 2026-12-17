@@ -4,13 +4,13 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`sqlite.db`](#sqlitedb) | `#pragma cx use sqlite.db` | 0.1.0 | - | `pkgs/sqlite/check-db.cx` | SQLite3 wrapper via sys.ffi (unisacc only; requires dynamic FFI / uffi_*) |
+| [`sqlite.db`](#sqlitedb) | `#pragma cx use sqlite.db` | 0.1.0 | - | `pkgs/sqlite/check-db.cx` | SQLite3 wrapper via sys.ffi (libsqlite3 loaded at run time; does not build under cx 0.5.134, whose sys.ffi lacks the uffi_* bridge) |
 
 ## sqlite.db
 
 Source: [`pkgs/sqlite/db.cx`](../../../pkgs/sqlite/db.cx)
 
-SQLite3 wrapper via sys.ffi (unisacc only; requires dynamic FFI / uffi_*)
+SQLite3 wrapper via sys.ffi (libsqlite3 loaded at run time; does not build under cx 0.5.134, whose sys.ffi lacks the uffi_* bridge)
 
 ### sq_libversion
 

@@ -16,7 +16,7 @@ Bounded stat wrapper (size/mtime/mode/kind) and max_depth-pruning directory walk
 
 bounded stat wrapper and max_depth-pruning directory walker (prefix fp_).
 
-Kept as a separate package (pkgs/fsxplus) so pkgs/fsx stays byte-identical with unisacc/ext/fsx.
+A separate package (pkgs/fsxplus): new filesystem capabilities go here, not into pkgs/fsx.
 Only L0 sys.fs / mem.heap / mem.bytes / text.text and fsx.fs are used; no libc, no platform #if.
 
 ### fp_stat
