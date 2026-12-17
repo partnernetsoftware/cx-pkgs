@@ -2,9 +2,9 @@
 
 | module | version | state |
 |---|---|---|
-| `textx.width` | 0.1.0 | M1 in progress (G8) |
-| `vt.parse` | 0.1.0 | M1 in progress (G7) |
-| `vt.screen` | 0.1.0 | M1 in progress (G7) |
+| `textx.width` | 0.1.0 | M1 implemented (G8) |
+| `vt.parse` | 0.1.0 | M1 implemented (G7) |
+| `vt.screen` | 0.1.0 | M1 implemented (G7) |
 | grapheme clusters, VS16, ZWJ, reflow | - | M2, not started |
 
 Design accepted by 2:cc for cx v0.5.136 (G7 and G8). Author 2:omp-cc2.

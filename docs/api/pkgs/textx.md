@@ -453,20 +453,20 @@ tw_cp_width(cp): -1 for C0, DEL, C1 and values outside 0..0x10FFFF; 0, 1 or 2 ce
 by the per-code-point rules of unicode-width 0.2 listed in tools/gen-textx-width.cx.
 VS16 and ZWJ sequences are not handled here (plans/vt.md, M2).
 
-### tw_cp_width
-
-```c
-int tw_cp_width(long cp)
-```
-
-Red-first stub (plans/vt.md): every code point is 1 until the generated table replaces it.
-
-[source](../../../pkgs/textx/width.cx#L11)
-
 ### tw_unicode
 
 ```c
 const char *tw_unicode(void)
 ```
 
-[source](../../../pkgs/textx/width.cx#L16)
+The Unicode version of the table (a function: callers in other modules cannot see TW_UNICODE).
+
+[source](../../../pkgs/textx/width.cx#L214)
+
+### tw_cp_width
+
+```c
+int tw_cp_width(long cp)
+```
+
+[source](../../../pkgs/textx/width.cx#L218)
