@@ -7,7 +7,7 @@ A function's doc is the comment block directly above its definition; the first s
 its summary. Machine index for search: [`index.tsv`](index.tsv). Searchable online at
 https://openc99.com/docs/.
 
-Totals: 41 packages, 216 modules, 1805 functions, 727 with a doc comment.
+Totals: 42 packages, 217 modules, 1810 functions, 732 with a doc comment.
 
 | Package | Modules | Functions | Documented |
 | --- | --- | --- | --- |
@@ -32,6 +32,7 @@ Totals: 41 packages, 216 modules, 1805 functions, 727 with a doc comment.
 | [pkgs/os](pkgs/os.md) | 2 | 9 | 9 |
 | [pkgs/path](pkgs/path.md) | 1 | 26 | 0 |
 | [pkgs/pm](pkgs/pm.md) | 1 | 7 | 0 |
+| [pkgs/png](pkgs/png.md) | 1 | 5 | 5 |
 | [pkgs/proc](pkgs/proc.md) | 2 | 3 | 2 |
 | [pkgs/proxy](pkgs/proxy.md) | 32 | 380 | 138 |
 | [pkgs/regex](pkgs/regex.md) | 1 | 35 | 18 |
