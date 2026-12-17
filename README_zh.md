@@ -52,6 +52,8 @@ openc99.com/docs 搜索用的 `docs/api/index.tsv`。全部由源码生成：函
 | `pkgs/fsxplus` | 有界 `stat` 包装（`size`/`mtime`/`mode`/`kind`）与 `max_depth` 剪枝遍历 | `cx pkgs/fsxplus/check-fsxplus.cx --` |
 | `pkgs/json` | 有界 JSON 解析与序列化库（深度/节点上限、偏移报错、大数、`\uXXXX`） | `cx pkgs/json/check-json.cx --` |
 | `pkgs/kv` | 单文件写时复制 B+ 树键值库（`kv.kv`）：读快照、游标、溢出页大值、空闲页复用、崩溃一致提交、`kv_check`；格式见 `pkgs/kv/FORMAT.md` | `cx pkgs/kv/check-kv.cx --`、`cx pkgs/kv/check-kv-crash.cx --` |
+| `pkgs/vt` | 终端模拟核心（`vt.parse`、`vt.screen`）：带 UTF-8 的 DEC/ANSI 解析器，格子屏幕含滚动区、备用屏、滚回、SGR 颜色、应答；用生成的用例族和录制语料对照 MiniCon 的 vt100 检查（见 `pkgs/vt/README.md`） | `cx pkgs/vt/check-vt.cx --` |
+| `pkgs/textx`（`textx.width`） | 码位的终端格宽（Unicode 17.0，按 unicode-width 0.2 的逐码位规则），由 `tools/gen-textx-width.cx` 从 `facts/textx-width.tsv` 生成 | `cx pkgs/textx/check-textx-width.cx --` |
 | `pkgs/testx` | 轻量断言与测试检查助手（`testx.check`） | `cx tools/verify-index.cx --` |
 
 ### curl 移植版
