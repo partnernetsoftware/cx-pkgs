@@ -2012,7 +2012,7 @@ ready entries, 0 when the time ran out, or -errno (-EINVAL: N outside
 0..SY_POLL_MAX). An interruption resumes for what is left of MS. An fd
 that is not open is not an error: its revents is SY_POLLNVAL.
 
-Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/poll.cx#L62)
+Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/poll.cx#L87)
 
 ### sy_poll_until
 
@@ -2024,7 +2024,7 @@ Wait for readiness strictly before the positive monotonic deadline D.
 Return the ready count or -errno; only expiration returns -ETIMEDOUT.
 As in sy_poll, report descriptor errors as events.
 
-Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/poll.cx#L80)
+Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/poll.cx#L105)
 
 ### Constants and types
 
@@ -4419,7 +4419,7 @@ Source: [`std/sys/winbridge.cx`](../../../std/sys/winbridge.cx) · explicit expo
 unsigned long long sy_win_addr0(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L558)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L847)
 
 ### sy_win_addr1
 
@@ -4427,7 +4427,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_addr1(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L559)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L848)
 
 ### sy_win_addr3
 
@@ -4435,7 +4435,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_addr3(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L560)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L849)
 
 ### sy_win_hostcall
 
@@ -4443,7 +4443,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_hostcall(unsigned long long fn, const void *args, int argc)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L561)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L850)
 
 ### sy_win_hostcall12
 
@@ -4451,7 +4451,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_hostcall12(unsigned long long fn, const void *args, int argc)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L562)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L851)
 
 ### sy_win_sym
 
@@ -4459,7 +4459,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_sym(const char *name)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L563)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L852)
 
 ### sy_win_call4
 
@@ -4467,7 +4467,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_call4(unsigned long long fn, unsigned long long a0, unsigned long long a1, unsigned long long a2, unsigned long long a3)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L564)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L853)
 
 ### sy_win_fail
 
@@ -4475,7 +4475,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_fail(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L565)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L854)
 
 ### sy_win_ft2unix
 
@@ -4483,7 +4483,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 long sy_win_ft2unix(const void *ft_ptr)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L566)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L855)
 
 ### sy_win_dup
 
@@ -4491,7 +4491,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_dup(int fd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L567)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L856)
 
 ### sy_win_fd_handle
 
@@ -4499,7 +4499,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_fd_handle(int fd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L568)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L857)
 
 ### sy_win_dup2
 
@@ -4507,7 +4507,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_dup2(int fd, int nfd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-dup2.cx` · [source](../../../std/sys/winbridge.cx#L569)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-dup2.cx` · [source](../../../std/sys/winbridge.cx#L858)
 
 ### sy_win_pipe
 
@@ -4515,7 +4515,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/te
 int sy_win_pipe(int *fds)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-pipe.cx` · [source](../../../std/sys/winbridge.cx#L570)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-pipe.cx` · [source](../../../std/sys/winbridge.cx#L859)
 
 ### sy_win_environ
 
@@ -4523,7 +4523,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/te
 char **sy_win_environ(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L571)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L860)
 
 ### sy_win_pty_slot
 
@@ -4534,7 +4534,7 @@ int sy_win_pty_slot(int fd)
 Windows pseudo consoles (std/sys/winbridge.cx, MiniCon G1); elsewhere -1, -ENOSYS or 0.
 sy_win_pty_slot: the slot of master FD, or -1 (at once while none is open).
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L574)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L863)
 
 ### sy_win_pty_read
 
@@ -4542,7 +4542,7 @@ Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/chec
 long sy_win_pty_read(int slot, void *buf, long n)
 ```
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L575)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L864)
 
 ### sy_win_pty_write
 
@@ -4550,7 +4550,7 @@ Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/chec
 long sy_win_pty_write(int slot, const void *buf, long n)
 ```
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L576)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L865)
 
 ### sy_win_pty_close
 
@@ -4558,7 +4558,7 @@ Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/chec
 int sy_win_pty_close(int slot)
 ```
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L577)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L866)
 
 ### sy_win_pty_nonblock
 
@@ -4566,7 +4566,7 @@ Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/chec
 int sy_win_pty_nonblock(int slot, int on)
 ```
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L578)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L867)
 
 ### sy_win_pty_open
 
@@ -4574,7 +4574,7 @@ Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/chec
 int sy_win_pty_open(int *master, char *name, int cap)
 ```
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L579)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L868)
 
 ### sy_win_pty_resize
 
@@ -4582,7 +4582,7 @@ Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/chec
 int sy_win_pty_resize(int fd, int rows, int cols)
 ```
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L580)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L869)
 
 ### sy_win_pty_size
 
@@ -4590,7 +4590,7 @@ Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/chec
 int sy_win_pty_size(int fd, int *rows, int *cols)
 ```
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L581)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L870)
 
 ### sy_win_pty_hpc
 
@@ -4598,4 +4598,45 @@ Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/chec
 unsigned long long sy_win_pty_hpc(int fd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L582)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L871)
+
+### sy_pipe_listen
+
+```c
+int sy_pipe_listen(const char *name)
+```
+
+Named pipes (MiniCon G3): NAME is the full \\.\pipe\NAME path. The fds read, write, close
+and poll like any other; sy_fd_nonblock makes accept and read return -EAGAIN.
+sy_pipe_listen: a listener fd, -EADDRINUSE when another process holds NAME, -EINVAL for a name
+that is no pipe path. sy_pipe_accept: the next client's fd. sy_pipe_connect: a client fd,
+waiting up to MS while every instance is busy (-ENOENT, -ETIMEDOUT). -ENOSYS off Windows,
+where unix sockets do this job.
+
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L878)
+
+### sy_pipe_accept
+
+```c
+int sy_pipe_accept(int lfd)
+```
+
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L879)
+
+### sy_pipe_connect
+
+```c
+int sy_pipe_connect(const char *name, int ms)
+```
+
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L880)
+
+### sy_win_slot_poll
+
+```c
+int sy_win_slot_poll(const int *fds, const short *events, short *revents, int n, int ms, int *others)
+```
+
+sy_poll's Windows half for pseudo-console and pipe fds; see sy_win_slot_poll_os.
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L882)
