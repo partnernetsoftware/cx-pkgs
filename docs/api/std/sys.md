@@ -1213,7 +1213,7 @@ int sy_map_none(void **out, long n)
 
 Map N bytes of anonymous private memory, no access, into *OUT.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L138)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L191)
 
 ### sy_unmap
 
@@ -1223,7 +1223,7 @@ int sy_unmap(void *p, long n)
 
 Drop a mapping from sy_map_none.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L145)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L198)
 
 ### sy_protect_rw
 
@@ -1231,9 +1231,9 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_protect_rw(void *p, long n)
 ```
 
-Allow read and write on N bytes at P.
+Allow read and write on N bytes at P (sy_map_none memory only).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L151)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L204)
 
 ### sy_protect_rx
 
@@ -1241,9 +1241,9 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_protect_rx(void *p, long n)
 ```
 
-Allow read and execute on N bytes at P.
+Allow read and execute on N bytes at P (sy_map_none memory only).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L157)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L210)
 
 ### sy_map_file
 
@@ -1255,7 +1255,7 @@ Map the first N bytes of open file FD privately into *OUT: readable, and writabl
 (stores never reach the file). N must be 1..MAX; MAX bounds the mapping. The caller may close FD
 afterwards; drop the mapping with sy_unmap(*OUT, N). 0 on success, -errno on failure.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L226)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/mem.cx#L279)
 
 ## sys.net
 
