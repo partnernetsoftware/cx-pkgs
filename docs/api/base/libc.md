@@ -107,29 +107,13 @@ void perror(const char *prefix)
 
 Source: [`std/libc/cx_process_strings.cx`](../../../std/libc/cx_process_strings.cx)
 
-### usleep
-
-```c
-int usleep(unsigned int usec)
-```
-
-[source](../../../std/libc/cx_process_strings.cx#L1)
-
-### sleep
-
-```c
-unsigned int sleep(unsigned int sec)
-```
-
-[source](../../../std/libc/cx_process_strings.cx#L2)
-
 ### strcat
 
 ```c
 char *strcat(char *dst, const char *src)
 ```
 
-[source](../../../std/libc/cx_process_strings.cx#L3)
+[source](../../../std/libc/cx_process_strings.cx#L1)
 
 ### strncat
 
@@ -137,7 +121,7 @@ char *strcat(char *dst, const char *src)
 char *strncat(char *dst, const char *src, size_t n)
 ```
 
-[source](../../../std/libc/cx_process_strings.cx#L4)
+[source](../../../std/libc/cx_process_strings.cx#L2)
 
 ### execl
 
@@ -145,7 +129,7 @@ char *strncat(char *dst, const char *src, size_t n)
 int execl(const char *path, const char *a0, const char *a1, const char *a2, const char *a3, const char *a4)
 ```
 
-[source](../../../std/libc/cx_process_strings.cx#L5)
+[source](../../../std/libc/cx_process_strings.cx#L3)
 
 ## libc.cx_stdout_linux
 
