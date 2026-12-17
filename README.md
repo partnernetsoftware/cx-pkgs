@@ -4,6 +4,13 @@ English | [中文](README_zh.md)
 
 `partnernetsoftware/cx-pkgs` is the registry and source home for **extension library packages** of the `.cx` ecosystem. It is decoupled from the compiler repository [`cx`](https://github.com/partnernetsoftware/cx) and versions on its own.
 
+## Writing cx code (agents start here)
+
+[`docs/AGENT-GUIDE.md`](docs/AGENT-GUIDE.md) is the language, toolchain and std guide for agents:
+CLI, `.cx` vs `.c`, modules and `cxroot.tsv`, finding an API, pitfalls and the verification
+recipe. The skill [`skills/write-cx/SKILL.md`](skills/write-cx/SKILL.md) is the short procedure;
+its examples run in CI with `cx test skills/write-cx/examples`.
+
 ## Layers
 
 - **L0 core packages** (`std/` in this repo): the standard library of `cx.com` (`sys.*`, `text.*`, `mem.*`), pinned by cx's `std.lock.tsv`.
