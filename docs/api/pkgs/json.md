@@ -168,7 +168,7 @@ prefix), -1 on bad arguments. *OUTLEN (may be 0) gets the bytes written.
 long js_emit(const js_val *v, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/json/json.cx#L596)
+[source](../../../pkgs/json/json.cx#L520)
 
 ### js_emit_pretty
 
@@ -176,7 +176,7 @@ long js_emit(const js_val *v, unsigned char *out, long cap)
 long js_emit_pretty(const js_val *v, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/json/json.cx#L597)
+[source](../../../pkgs/json/json.cx#L521)
 
 ### js_mk_obj
 
@@ -184,7 +184,7 @@ long js_emit_pretty(const js_val *v, unsigned char *out, long cap)
 js_val *js_mk_obj(void)
 ```
 
-[source](../../../pkgs/json/json.cx#L618)
+[source](../../../pkgs/json/json.cx#L542)
 
 ### js_mk_arr
 
@@ -192,7 +192,7 @@ js_val *js_mk_obj(void)
 js_val *js_mk_arr(void)
 ```
 
-[source](../../../pkgs/json/json.cx#L619)
+[source](../../../pkgs/json/json.cx#L543)
 
 ### js_mk_num
 
@@ -200,7 +200,7 @@ js_val *js_mk_arr(void)
 js_val *js_mk_num(double d)
 ```
 
-[source](../../../pkgs/json/json.cx#L620)
+[source](../../../pkgs/json/json.cx#L544)
 
 ### js_mk_bool
 
@@ -208,7 +208,7 @@ js_val *js_mk_num(double d)
 js_val *js_mk_bool(int b)
 ```
 
-[source](../../../pkgs/json/json.cx#L621)
+[source](../../../pkgs/json/json.cx#L545)
 
 ### js_mk_null
 
@@ -216,7 +216,7 @@ js_val *js_mk_bool(int b)
 js_val *js_mk_null(void)
 ```
 
-[source](../../../pkgs/json/json.cx#L622)
+[source](../../../pkgs/json/json.cx#L546)
 
 ### js_mk_str
 
@@ -224,7 +224,7 @@ js_val *js_mk_null(void)
 js_val *js_mk_str(const char *s, long n)
 ```
 
-[source](../../../pkgs/json/json.cx#L623)
+[source](../../../pkgs/json/json.cx#L547)
 
 ### js_obj_setn
 
@@ -232,7 +232,7 @@ js_val *js_mk_str(const char *s, long n)
 int js_obj_setn(js_val *o, const char *key, long kn, js_val *child)
 ```
 
-[source](../../../pkgs/json/json.cx#L654)
+[source](../../../pkgs/json/json.cx#L578)
 
 ### js_obj_set
 
@@ -240,7 +240,7 @@ int js_obj_setn(js_val *o, const char *key, long kn, js_val *child)
 int js_obj_set(js_val *o, const char *key, js_val *child)
 ```
 
-[source](../../../pkgs/json/json.cx#L667)
+[source](../../../pkgs/json/json.cx#L591)
 
 ### js_arr_push
 
@@ -248,7 +248,7 @@ int js_obj_set(js_val *o, const char *key, js_val *child)
 int js_arr_push(js_val *a, js_val *child)
 ```
 
-[source](../../../pkgs/json/json.cx#L673)
+[source](../../../pkgs/json/json.cx#L597)
 
 ### js_clone
 
@@ -261,7 +261,7 @@ freed, nothing leaks). Object member order and repeated keys, array order, strin
 bytes) and number bit patterns (-0, NaN payload) are kept. The clone shares no node and no byte with V:
 free either tree first, then the other. Pair it with js_free.
 
-[source](../../../pkgs/json/json.cx#L685)
+[source](../../../pkgs/json/json.cx#L609)
 
 ### js_obj_putn
 
@@ -269,7 +269,7 @@ free either tree first, then the other. Pair it with js_free.
 int js_obj_putn(js_val *o, const char *key, long kn, js_val *child)
 ```
 
-[source](../../../pkgs/json/json.cx#L720)
+[source](../../../pkgs/json/json.cx#L644)
 
 ### js_obj_put
 
@@ -277,7 +277,7 @@ int js_obj_putn(js_val *o, const char *key, long kn, js_val *child)
 int js_obj_put(js_val *o, const char *key, js_val *child)
 ```
 
-[source](../../../pkgs/json/json.cx#L730)
+[source](../../../pkgs/json/json.cx#L654)
 
 ### js_obj_deln
 
@@ -285,7 +285,7 @@ int js_obj_put(js_val *o, const char *key, js_val *child)
 int js_obj_deln(js_val *o, const char *key, long kn)
 ```
 
-[source](../../../pkgs/json/json.cx#L736)
+[source](../../../pkgs/json/json.cx#L660)
 
 ### js_obj_del
 
@@ -293,7 +293,7 @@ int js_obj_deln(js_val *o, const char *key, long kn)
 int js_obj_del(js_val *o, const char *key)
 ```
 
-[source](../../../pkgs/json/json.cx#L747)
+[source](../../../pkgs/json/json.cx#L671)
 
 ### js_assert_tree
 
@@ -301,7 +301,7 @@ int js_obj_del(js_val *o, const char *key)
 int js_assert_tree(const js_val *v)
 ```
 
-[source](../../../pkgs/json/json.cx#L800)
+[source](../../../pkgs/json/json.cx#L724)
 
 ### Constants and types
 
@@ -310,5 +310,4 @@ int js_assert_tree(const js_val *v)
 | `js_val` | type | `typedef struct js_val` |  |
 | `js_ps` | type | `typedef struct js_ps` |  |
 | `js_wr` | type | `typedef struct { unsigned char *o; long cap; long w; int over; int bad; } js_wr` |  |
-| `js_big` | type | `typedef struct { unsigned int d[JS_BIGW]; } js_big` |  |
 | `js_atree` | type | `typedef struct { const js_val **a; long n, cap; const js_val *path[JS_MAXDEPTH + 3]; } js_atree` | js_assert_tree(v): debug check of the tree-ownership contract (no allocation inside the tree is touched). |
