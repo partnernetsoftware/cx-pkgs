@@ -1,0 +1,538 @@
+/* Self-test for pkgs/font (font.outline, font.cff, font.sfnt, font.raster, font.glyph).
+ *
+ *   cx pkgs/font/check-font.cx                         run every case (from the repository root)
+ *   cx pkgs/font/check-font.cx -- --emit DIR           write the test fonts (DIR/test.ttf, test.otf,
+ *                                                      test-cid.otf, test.ttc) for fontref
+ *   cx pkgs/font/check-font.cx -- --ref FILE NAME=PATH...
+ *                                                      compare with fontref output for other fonts
+ *                                                      (system fonts; a dev check, not run by CI)
+ *
+ * 1. The four fonts of fixtures/mkfont.cx (TrueType, name-keyed CFF, CID-keyed CFF, collection)
+ *    against fixtures/expected.txt, which ab_glyph drew from the same bytes: vertical metrics,
+ *    glyph ids, advances, kerning, and every bitmap (box, placement and coverage, within
+ *    FK_TOL_* of the reference: the curves are flattened differently).
+ * 2. font.glyph: cell metrics, wide glyphs, fallback order, lazy file sources, cache hits, misses
+ *    and FIFO eviction.
+ * 3. Malformed input: every truncation of every font and seeded byte corruption must give an
+ *    error or a bounded result, never a crash or a hang.
+ * 4. Installed fonts (only those present on the machine): ASCII and CJK render with ink.
+ */
+#pragma cx use font.outline
+#pragma cx use font.sfnt
+#pragma cx use font.raster
+#pragma cx use font.glyph
+#pragma cx use font.fixtures.mkfont
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+
+/* a pixel may differ by FK_TOL_PX; at most FK_TOL_PCT percent of the box may differ by more than
+   FK_TOL_SOFT, and the boxes may differ by one pixel on each side */
+enum { FK_TOL_PX = 8, FK_TOL_SOFT = 2, FK_TOL_PCT = 1, FK_FONT_CAP = 65536, FK_CANVAS = 256 };
+
+static int fk_pass, fk_fail, fk_quiet;
+static int fk_abs(int v) { return v < 0 ? -v : v; }
+static long fk_worst_px, fk_glyphs;
+
+static void fk_ok(int cond, const char *name) {
+    if (cond) fk_pass++;
+    else {
+        fk_fail++;
+        printf("FAIL\tfont.%s\n", name);
+    }
+}
+
+static unsigned char fk_ttf[FK_FONT_CAP], fk_otf[FK_FONT_CAP], fk_cid[FK_FONT_CAP], fk_ttc[FK_FONT_CAP];
+static long fk_nttf, fk_notf, fk_ncid, fk_nttc;
+static fo_outline fk_ol;
+static unsigned char fk_bmp[FR_MAX_PIXELS];
+static unsigned char fk_ref[FR_MAX_PIXELS];
+
+static int fk_build(void) {
+    fk_nttf = mk_ttf(fk_ttf, FK_FONT_CAP);
+    fk_notf = mk_otf(fk_otf, FK_FONT_CAP);
+    fk_ncid = mk_otf_cid(fk_cid, FK_FONT_CAP);
+    fk_nttc = mk_ttc(fk_ttc, FK_FONT_CAP);
+    return fk_nttf > 0 && fk_notf > 0 && fk_ncid > 0 && fk_nttc > 0;
+}
+
+static int fk_write(const char *dir, const char *name, const unsigned char *d, long n) {
+    char p[1024];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    return sy_write_atomic(p, d, n, 0644);
+}
+
+/* ---------- reference file ---------- */
+
+static unsigned char *fk_txt;
+static long fk_ntxt, fk_pos;
+
+static int fk_line(char *out, long cap) {
+    long k = 0;
+    if (fk_pos >= fk_ntxt) return 0;
+    while (fk_pos < fk_ntxt && fk_txt[fk_pos] != '\n') {
+        if (k + 1 < cap) out[k++] = (char)fk_txt[fk_pos];
+        fk_pos++;
+    }
+    fk_pos++;
+    out[k] = 0;
+    return 1;
+}
+
+static int fk_hex(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+/* faces by reference name */
+typedef struct { char name[32]; sf_face face; float asc, desc, gap; int have; } fk_named;
+static fk_named fk_faces[16];
+static int fk_nfaces;
+
+static fk_named *fk_find(const char *name) {
+    int i;
+    /* the latest font line of that name: a collection's faces share it, one block each */
+    for (i = fk_nfaces - 1; i >= 0; i--) if (strcmp(fk_faces[i].name, name) == 0) return &fk_faces[i];
+    return 0;
+}
+
+static unsigned char *fk_extra_d[16];
+static long fk_extra_n[16];
+static char fk_extra_name[16][32];
+static int fk_nextra;
+
+static int fk_bytes_for(const char *name, const unsigned char **d, long *n) {
+    int i;
+    if (strcmp(name, "ttf") == 0) { *d = fk_ttf; *n = fk_nttf; return 1; }
+    if (strcmp(name, "otf") == 0) { *d = fk_otf; *n = fk_notf; return 1; }
+    if (strcmp(name, "cid") == 0) { *d = fk_cid; *n = fk_ncid; return 1; }
+    if (strcmp(name, "ttc") == 0) { *d = fk_ttc; *n = fk_nttc; return 1; }
+    for (i = 0; i < fk_nextra; i++)
+        if (strcmp(fk_extra_name[i], name) == 0) { *d = fk_extra_d[i]; *n = fk_extra_n[i]; return 1; }
+    return 0;
+}
+
+/* Compare our raster of one glyph with the reference bitmap. */
+static void fk_cmp_glyph(fk_named *fn, unsigned long cp, int px, int rgid, double radv, int rw, int rh,
+                         int rx, int ry, const char *label) {
+    char nm[160];
+    int gid = sf_glyph(&fn->face, cp), adv = 0, r, x, y;
+    float sc = (float)px / (float)(sf_ascent(&fn->face) - sf_descent(&fn->face));
+    fr_rect b;
+    long worst = 0, soft = 0, area;
+    int oy;
+    snprintf(nm, sizeof nm, "%s.gid", label);
+    fk_ok(gid == rgid, nm);
+    if (gid != rgid) {
+        printf("  %s: gid %d, reference %d\n", label, gid, rgid);
+        return;
+    }
+    sf_advance(&fn->face, gid, &adv, 0);
+    snprintf(nm, sizeof nm, "%s.advance", label);
+    fk_ok(fabs((double)((float)adv * sc) - radv) < 0.002, nm);
+    if (gid == 0) {   /* missing: like the reference, nothing drawn */
+        snprintf(nm, sizeof nm, "%s.missing", label);
+        fk_ok(rw == 0 && rh == 0, nm);
+        return;
+    }
+    r = sf_outline(&fn->face, gid, &fk_ol);
+    snprintf(nm, sizeof nm, "%s.outline", label);
+    fk_ok(r == 0, nm);
+    if (r != 0) return;
+    r = fr_render(&fk_ol, sc, sc, fk_bmp, (long)sizeof fk_bmp, &b);
+    snprintf(nm, sizeof nm, "%s.render", label);
+    fk_ok(r == 0, nm);
+    if (r != 0) return;
+    fk_glyphs++;
+    oy = (int)floor((double)((float)sf_ascent(&fn->face) * sc + (float)b.top) + 0.5);
+    if (b.w == 0 || b.h == 0) oy = 0;   /* nothing drawn: no placement, as the reference */
+    snprintf(nm, sizeof nm, "%s.box", label);
+    fk_ok(fk_abs(b.w - rw) <= 1 && fk_abs(b.h - rh) <= 1 && fk_abs(b.left - rx) <= 1 && fk_abs(oy - ry) <= 1, nm);
+    if (!(fk_abs(b.w - rw) <= 1 && fk_abs(b.h - rh) <= 1 && fk_abs(b.left - rx) <= 1 && fk_abs(oy - ry) <= 1))
+        printf("  %s: box %dx%d at %d,%d, reference %dx%d at %d,%d\n", label, b.w, b.h, b.left, oy, rw, rh, rx, ry);
+    /* compare placed coverage over the union of both boxes */
+    {
+        int x0 = b.left < rx ? b.left : rx, y0 = oy < ry ? oy : ry;
+        int x1 = b.left + b.w > rx + rw ? b.left + b.w : rx + rw;
+        int y1 = oy + b.h > ry + rh ? oy + b.h : ry + rh;
+        area = (long)(x1 - x0) * (y1 - y0);
+        for (y = y0; y < y1; y++) {
+            for (x = x0; x < x1; x++) {
+                int a = 0, c = 0;
+                long dlt;
+                if (x >= b.left && x < b.left + b.w && y >= oy && y < oy + b.h)
+                    a = fk_bmp[(long)(y - oy) * b.w + (x - b.left)];
+                if (x >= rx && x < rx + rw && y >= ry && y < ry + rh)
+                    c = fk_ref[(long)(y - ry) * rw + (x - rx)];
+                dlt = a > c ? a - c : c - a;
+                if (dlt > worst) worst = dlt;
+                if (dlt > FK_TOL_SOFT) soft++;
+            }
+        }
+    }
+    if (worst > fk_worst_px) fk_worst_px = worst;
+    snprintf(nm, sizeof nm, "%s.coverage", label);
+    fk_ok(worst <= FK_TOL_PX && soft * 100 <= (long)FK_TOL_PCT * (area > 0 ? area : 1), nm);
+    if (!(worst <= FK_TOL_PX && soft * 100 <= (long)FK_TOL_PCT * (area > 0 ? area : 1)))
+        printf("  %s: worst pixel %ld, %ld of %ld pixels over %d\n", label, worst, soft, area, FK_TOL_SOFT);
+}
+
+/* split LN at spaces into at most 24 tokens (in place) */
+static char *fk_tv[24];
+static int fk_tn;
+static void fk_split(char *ln) {
+    fk_tn = 0;
+    while (*ln && fk_tn < 24) {
+        while (*ln == ' ') *ln++ = 0;
+        if (!*ln) break;
+        fk_tv[fk_tn++] = ln;
+        while (*ln && *ln != ' ') ln++;
+    }
+}
+/* value after the token KEY */
+static const char *fk_after(const char *key) {
+    int i;
+    for (i = 0; i + 1 < fk_tn; i++) if (strcmp(fk_tv[i], key) == 0) return fk_tv[i + 1];
+    return 0;
+}
+static int fk_int(const char *key, int *v) {
+    const char *t = fk_after(key);
+    char *e;
+    if (!t) return 0;
+    *v = (int)strtol(t, &e, 10);
+    return *e == 0;
+}
+static int fk_dbl(const char *key, double *v) {
+    const char *t = fk_after(key);
+    char *e;
+    if (!t) return 0;
+    *v = strtod(t, &e);
+    return *e == 0;
+}
+
+/* Read a fontref file and check every font, glyph and kern line in it. */
+static int fk_run_ref(const char *path) {
+    static char ln[65536];
+    int64_t n = 0;
+    int lines = 0;
+    fk_txt = 0;
+    if (sy_read_file(path, &fk_txt, &n, 64L << 20) != 0 || !fk_txt) {
+        fk_ok(0, "ref.read");
+        printf("  cannot read %s\n", path);
+        return 0;
+    }
+    fk_ntxt = (long)n;
+    fk_pos = 0;
+    while (fk_line(ln, sizeof ln)) {
+        char name[32];
+        lines++;
+        if (strncmp(ln, "font ", 5) == 0) {
+            int face, upem;
+            double asc, desc, gap;
+            const unsigned char *d;
+            long dn;
+            fk_named *fn;
+            char lbl[96];
+            fk_split(ln);
+            if (fk_tn < 2 || !fk_int("face", &face) || !fk_int("upem", &upem) || !fk_dbl("asc", &asc) ||
+                !fk_dbl("desc", &desc) || !fk_dbl("gap", &gap)) continue;
+            snprintf(name, sizeof name, "%s", fk_tv[1]);
+            if (!fk_bytes_for(name, &d, &dn)) { printf("  no bytes for font %s\n", name); fk_ok(0, "ref.font"); continue; }
+            if (fk_nfaces >= 16) continue;
+            fn = &fk_faces[fk_nfaces++];
+            memset(fn, 0, sizeof *fn);
+            snprintf(fn->name, sizeof fn->name, "%s", name);
+            snprintf(lbl, sizeof lbl, "%s.%d.open", name, face);
+            fk_ok(sf_open(&fn->face, d, dn, face) == 0, lbl);
+            snprintf(lbl, sizeof lbl, "%s.%d.metrics", name, face);
+            fk_ok(sf_upem(&fn->face) == upem && sf_ascent(&fn->face) == (int)asc &&
+                  sf_descent(&fn->face) == (int)desc && sf_line_gap(&fn->face) == (int)gap, lbl);
+            fn->have = 1;
+        } else if (strncmp(ln, "glyph ", 6) == 0) {
+            unsigned long cp;
+            int px, gid, w, h, x, y, i, j;
+            double adv;
+            char lbl[96];
+            fk_named *fn;
+            fk_split(ln);
+            if (fk_tn < 4 || !fk_int("gid", &gid) || !fk_dbl("adv", &adv) || !fk_int("w", &w) ||
+                !fk_int("h", &h) || !fk_int("x", &x) || !fk_int("y", &y)) continue;
+            snprintf(name, sizeof name, "%s", fk_tv[1]);
+            cp = strtoul(fk_tv[2], 0, 16);
+            px = (int)strtol(fk_tv[3], 0, 10);
+            if ((long)w * h > FR_MAX_PIXELS) { fk_ok(0, "ref.size"); return lines; }
+            for (j = 0; j < h; j++) {
+                if (!fk_line(ln, sizeof ln)) break;
+                for (i = 0; i < w; i++) {
+                    int a = fk_hex(ln[2 * i]), b = fk_hex(ln[2 * i + 1]);
+                    fk_ref[(long)j * w + i] = (unsigned char)(a < 0 || b < 0 ? 0 : a * 16 + b);
+                }
+            }
+            fn = fk_find(name);
+            if (!fn) continue;
+            snprintf(lbl, sizeof lbl, "%s.u%lx.%d", name, cp, px);
+            fk_cmp_glyph(fn, cp, px, gid, adv, w, h, x, y, lbl);
+        } else if (strncmp(ln, "kern ", 5) == 0) {
+            unsigned long a, b;
+            double v;
+            char lbl[96];
+            fk_named *fn;
+            fk_split(ln);
+            if (fk_tn < 5) continue;
+            snprintf(name, sizeof name, "%s", fk_tv[1]);
+            a = strtoul(fk_tv[2], 0, 16);
+            b = strtoul(fk_tv[3], 0, 16);
+            v = strtod(fk_tv[4], 0);
+            fn = fk_find(name);
+            if (!fn) continue;
+            snprintf(lbl, sizeof lbl, "%s.kern.%lx.%lx", name, a, b);
+            fk_ok(sf_kern(&fn->face, sf_glyph(&fn->face, a), sf_glyph(&fn->face, b)) == (int)v, lbl);
+        }
+    }
+    return lines;
+}
+
+/* ---------- 2. font.glyph ---------- */
+
+static void fk_glyph_api(void) {
+    fg_set *s = 0;
+    fg_metrics m;
+    fg_glyph_t g, g2;
+    long hits, misses, ev, ent;
+    int r;
+    fk_ok(fg_new(&s, 4) == 0 && s, "set.new");
+    if (!s) return;
+    fk_ok(fg_metrics_get(s, 16, &m) == FO_ENOENT, "set.no-primary");
+    fk_ok(fg_add_memory(s, fk_ttf, fk_nttf) == 0, "set.add-ttf");
+    fk_ok(fg_add_memory(s, fk_otf, 10) == FO_EINVAL, "set.add-bad");
+    fk_ok(fg_add_memory(s, fk_otf, fk_notf) == 1, "set.add-otf");
+    fk_ok(fg_metrics_get(s, 22, &m) == 0, "set.metrics");
+    /* hhea 850/-250: scale 22/1100 = 0.02; 'M' is unmapped, so glyph 0's advance 600 -> 12 */
+    fk_ok(m.cell_h == 22 && m.baseline == 17 && m.cell_w == 12 && fabs((double)m.ascent - 17.0) < 1e-4, "set.cell");
+    r = fg_glyph(s, 0x4E2D, 22, &g);
+    fk_ok(r == 1 && g.cells == 2 && g.source == 0 && fabs((double)g.advance - 24.0) < 1e-4 && g.w > 0, "set.wide");
+    r = fg_glyph(s, 'S', 22, &g);
+    /* square 100..500 at 0.02: x 2..10, y from 17 - 10 = 7 to 15 */
+    fk_ok(r == 1 && g.cells == 1 && g.w == 8 && g.h == 8 && g.x == 2 && g.y == 7 && g.alpha &&
+          g.alpha[0] == 255 && g.alpha[63] == 255, "set.square");
+    r = fg_glyph(s, 0x1F600, 22, &g);
+    fk_ok(r == 1 && g.source == 0 && g.cells == 2, "set.supplementary");
+    r = fg_glyph(s, 'Z', 22, &g);
+    fk_ok(r == 0 && g.cells == 1, "set.missing");
+    r = fg_glyph(s, ' ', 22, &g);
+    fk_ok(r == 1 && g.w == 0 && g.h == 0 && g.alpha == 0, "set.space");
+    fg_stats(s, &hits, &misses, &ev, &ent);
+    fk_ok(hits == 0 && misses == 5 && ev == 1 && ent == 4, "set.fifo");
+    r = fg_glyph(s, 'S', 22, &g2);
+    fg_stats(s, &hits, &misses, &ev, &ent);
+    fk_ok(r == 1 && hits == 1 && g2.w == 8, "set.hit");
+    r = fg_glyph(s, 0x4E2D, 22, &g);   /* evicted first: a miss again */
+    fg_stats(s, &hits, &misses, &ev, &ent);
+    fk_ok(r == 1 && misses == 6 && ev == 2, "set.evicted");
+    fk_ok(fg_glyph(s, 'S', 0, &g) == FO_ERANGE && fg_glyph(s, 0x110000, 16, &g) == FO_ERANGE, "set.range");
+    fg_free(s);
+
+    /* FIFO under churn: after any sequence of distinct keys exactly the newest cap are resident */
+    {
+        long k, bad = 0, h0, m0;
+        s = 0;
+        fg_new(&s, 7);
+        fg_add_memory(s, fk_ttf, fk_nttf);
+        for (k = 0; k < 3000; k++) {
+            unsigned long cp = 0x20 + (unsigned long)((k * 7919) % 600);
+            int px = 8 + (int)(k % 5);
+            fg_glyph(s, cp, px, &g);
+            /* every few steps, the 7 newest distinct keys must all hit */
+        }
+        fg_stats(s, &h0, &m0, &ev, &ent);
+        for (k = 2999; k >= 2993; k--) {
+            unsigned long cp = 0x20 + (unsigned long)((k * 7919) % 600);
+            fg_glyph(s, cp, 8 + (int)(k % 5), &g);
+        }
+        fg_stats(s, &hits, &misses, &ev, &ent);
+        if (hits - h0 != 7 || misses != m0) bad++;
+        fg_glyph(s, 0x20 + (unsigned long)((2992L * 7919) % 600), 8 + (int)(2992 % 5), &g);
+        fg_stats(s, &hits, &misses, &ev, &ent);
+        if (misses != m0 + 1 || ent != 7) bad++;
+        fk_ok(bad == 0, "set.churn");
+        fg_clear(s);
+        fg_stats(s, &hits, &misses, &ev, &ent);
+        fk_ok(ent == 0 && fg_glyph(s, 'S', 16, &g) == 1, "set.clear");
+        fg_free(s);
+    }
+
+    /* the otf first: ascent from typo metrics (USE_TYPO_METRICS) */
+    s = 0;
+    fg_new(&s, 64);
+    fg_add_memory(s, fk_otf, fk_notf);
+    fk_ok(fg_metrics_get(s, 20, &m) == 0 && m.cell_h == 20 && fabs((double)m.ascent - 16.0) < 1e-4 &&
+          fabs((double)m.line_gap - 1.8) < 1e-4, "set.typo");
+    r = fg_glyph(s, 0x1F600, 20, &g);   /* not in the otf */
+    fk_ok(r == 0, "set.otf-missing");
+    fg_free(s);
+}
+
+static void fk_files(void) {
+    char dir[512], p1[600], p2[600];
+    fg_set *s = 0;
+    fg_glyph_t g;
+    int r;
+    if (sy_mkdtemp(sy_tmpdir(), "font-", dir, sizeof dir) != 0) { fk_ok(0, "file.tmp"); return; }
+    snprintf(p1, sizeof p1, "%s/a.ttc", dir);
+    snprintf(p2, sizeof p2, "%s/missing.ttf", dir);
+    fk_ok(sy_write_atomic(p1, fk_ttc, fk_nttc, 0644) == 0, "file.write");
+    fg_new(&s, 16);
+    fk_ok(fg_add_file(s, p2) == FO_ENOENT, "file.primary-missing");
+    fk_ok(fg_add_file(s, p1) == 0 && fg_source_state(s, 0) == 1, "file.primary");
+    fk_ok(fg_add_file(s, p2) == 1 && fg_source_state(s, 1) == 0, "file.fallback-lazy");
+    r = fg_glyph(s, 'S', 16, &g);
+    fk_ok(r == 1 && g.face == 0 && fg_source_state(s, 1) == 0, "file.hit-primary");
+    r = fg_glyph(s, 0x1F600, 16, &g);   /* only face 1 (the ttf) of the collection has it */
+    fk_ok(r == 1 && g.source == 0 && g.face == 1, "file.ttc-face");
+    r = fg_glyph(s, 'Z', 16, &g);
+    fk_ok(r == 0 && fg_source_state(s, 1) == -1, "file.fallback-failed");
+    r = fg_glyph(s, 'Y', 16, &g);
+    fk_ok(r == 0 && fg_source_state(s, 1) == -1, "file.fallback-not-retried");
+    fg_free(s);
+    sy_remove_all(dir);
+}
+
+/* ---------- 3. malformed input ---------- */
+
+static unsigned char fk_mut[FK_FONT_CAP];
+
+static void fk_try(const unsigned char *d, long n) {
+    sf_face f;
+    int faces = sf_faces(d, n), i, k;
+    fr_rect b;
+    if (faces < 0) return;
+    if (faces > 4) faces = 4;
+    for (i = 0; i < faces; i++) {
+        if (sf_open(&f, d, n, i) != 0) continue;
+        for (k = 0; k < sf_glyph_count(&f) && k < 64; k++) {
+            int adv;
+            sf_advance(&f, k, &adv, 0);
+            if (sf_outline(&f, k, &fk_ol) == 0) fr_render(&fk_ol, 0.02f, 0.02f, fk_bmp, (long)sizeof fk_bmp, &b);
+        }
+        sf_glyph(&f, 'A');
+        sf_glyph(&f, 0x1F600);
+        sf_kern(&f, 4, 4);
+    }
+}
+
+static unsigned long fk_rng = 0x9E3779B9UL;
+static unsigned long fk_rand(void) {
+    fk_rng ^= fk_rng << 13;
+    fk_rng &= 0xFFFFFFFFUL;
+    fk_rng ^= fk_rng >> 17;
+    fk_rng ^= fk_rng << 5;
+    fk_rng &= 0xFFFFFFFFUL;
+    return fk_rng;
+}
+
+static void fk_malformed(void) {
+    const unsigned char *fonts[4];
+    long lens[4], n;
+    int i, k;
+    fonts[0] = fk_ttf; lens[0] = fk_nttf;
+    fonts[1] = fk_otf; lens[1] = fk_notf;
+    fonts[2] = fk_cid; lens[2] = fk_ncid;
+    fonts[3] = fk_ttc; lens[3] = fk_nttc;
+    for (i = 0; i < 4; i++) {
+        for (n = 0; n < lens[i]; n++) {
+            memcpy(fk_mut, fonts[i], (size_t)n);
+            fk_try(fk_mut, n);
+        }
+        for (k = 0; k < 400; k++) {
+            int j, flips = 1 + (int)(fk_rand() % 4);
+            memcpy(fk_mut, fonts[i], (size_t)lens[i]);
+            for (j = 0; j < flips; j++) fk_mut[fk_rand() % (unsigned long)lens[i]] = (unsigned char)fk_rand();
+            fk_try(fk_mut, lens[i]);
+        }
+    }
+    fk_ok(sf_faces(fk_ttf, 11) == FO_EINVAL && sf_faces((const unsigned char *)"wOFF00000000", 12) == FO_EINVAL,
+          "malformed.refused");
+    fk_ok(1, "malformed.survived");
+}
+
+/* ---------- 4. installed fonts ---------- */
+
+static void fk_system(void) {
+    static const char *paths[] = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "C:/Windows/Fonts/consola.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        0
+    };
+    int i, seen = 0;
+    for (i = 0; paths[i]; i++) {
+        fg_set *s = 0;
+        fg_glyph_t g;
+        char nm[160];
+        int ok = 1, any = 0;
+        unsigned long cps[4];
+        int k;
+        sy_stat_t st;
+        if (sy_stat(paths[i], &st) != 0) continue;
+        seen++;
+        cps[0] = 'M'; cps[1] = 'g'; cps[2] = '@'; cps[3] = 0x4E2D;
+        fg_new(&s, 64);
+        if (fg_add_file(s, paths[i]) != 0) { snprintf(nm, sizeof nm, "system.open %s", paths[i]); fk_ok(0, nm); fg_free(s); continue; }
+        for (k = 0; k < 4; k++) {
+            int r = fg_glyph(s, cps[k], 18, &g), j;
+            long ink = 0;
+            if (r < 0) ok = 0;
+            if (r == 1) {
+                any++;
+                for (j = 0; j < g.w * g.h; j++) ink += g.alpha[j];
+                if (ink == 0 || g.w > 64 || g.h > 64) ok = 0;
+            } else if (k < 3) {
+                ok = 0;   /* a Latin or CJK system font has ASCII */
+            }
+        }
+        snprintf(nm, sizeof nm, "system.%s", paths[i]);
+        fk_ok(ok && any >= 3, nm);
+        fg_free(s);
+    }
+    printf("CHECK_FONT system fonts present=%d\n", seen);
+}
+
+int main(int argc, char **argv) {
+    int i;
+    if (!fk_build()) {
+        printf("FAIL\tfont.build\n");
+        return 1;
+    }
+    if (argc >= 3 && strcmp(argv[1], "--emit") == 0) {
+        int r = fk_write(argv[2], "test.ttf", fk_ttf, fk_nttf) | fk_write(argv[2], "test.otf", fk_otf, fk_notf) |
+                fk_write(argv[2], "test-cid.otf", fk_cid, fk_ncid) | fk_write(argv[2], "test.ttc", fk_ttc, fk_nttc);
+        printf("CHECK_FONT emit %s rc=%d\n", argv[2], r);
+        return r != 0;
+    }
+    if (argc >= 3 && strcmp(argv[1], "--ref") == 0) {
+        for (i = 3; i < argc && fk_nextra < 16; i++) {
+            char *eq = strchr(argv[i], '=');
+            int64_t n = 0;
+            if (!eq || eq - argv[i] >= 31) continue;
+            memcpy(fk_extra_name[fk_nextra], argv[i], (size_t)(eq - argv[i]));
+            fk_extra_name[fk_nextra][eq - argv[i]] = 0;
+            if (sy_read_file(eq + 1, &fk_extra_d[fk_nextra], &n, 256L << 20) != 0) { printf("cannot read %s\n", eq + 1); return 1; }
+            fk_extra_n[fk_nextra++] = (long)n;
+        }
+        fk_run_ref(argv[2]);
+        printf("CHECK_FONT ref glyphs=%ld worst_pixel=%ld pass=%d fail=%d\n", fk_glyphs, fk_worst_px, fk_pass, fk_fail);
+        return fk_fail != 0;
+    }
+    fk_run_ref("pkgs/font/fixtures/expected.txt");
+    printf("CHECK_FONT fixtures glyphs=%ld worst_pixel=%ld\n", fk_glyphs, fk_worst_px);
+    fk_glyph_api();
+    fk_files();
+    fk_malformed();
+    fk_system();
+    printf("CHECK_FONT %s pass=%d fail=%d\n", fk_fail ? "FAIL" : "OK", fk_pass, fk_fail);
+    return fk_fail != 0;
+}

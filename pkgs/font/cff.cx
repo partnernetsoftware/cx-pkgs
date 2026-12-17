@@ -1,0 +1,811 @@
+/* pkgs/font/cff.cx -- CFF (Compact Font Format 1, the OpenType 'CFF ' table) glyph outlines.
+ *
+ * Written from Adobe's CFF specification (#5176) and Type 2 charstring specification (#5177).
+ * cf_open reads the table header, the Name, Top DICT, String and Global Subr INDEXes (offSize
+ * 1-4) and the first font's Top DICT: CharStrings, Private (Subrs, defaultWidthX/nominalWidthX
+ * are skipped: widths come from hmtx), charset, CharstringType (must be 2) and FontMatrix. A Top
+ * DICT with ROS is CID-keyed: FDArray (at most CF_MAX_FD font dicts, each with its own Private
+ * DICT, local Subrs and optional FontMatrix) and FDSelect formats 0 and 3 choose the local subrs
+ * per glyph. Only the first font of a multi-font CFF is used. CFF2 is refused.
+ *
+ * cf_outline runs the glyph's Type 2 charstring and appends it to a font.outline buffer in font
+ * units, y up: every path operator (rmoveto ... vhcurveto, rcurveline, rlinecurve, flex, hflex,
+ * hflex1, flex1), callsubr/callgsubr/return with the standard bias (107, 1131, 32768), the stem
+ * hints (hstem, vstem, hstemhm, vstemhm, hintmask and cntrmask, with the implicit vstem before a
+ * hintmask; hints are counted to skip the mask bytes and otherwise ignored), the optional width
+ * operand of the first stack-clearing operator, numbers in every encoding (28 shortint, 255
+ * 16.16 fixed), endchar and its seac form (base and accent found through StandardEncoding and the
+ * charset; name-keyed fonts only), dotsection, and the arithmetic and storage operators (and, or,
+ * not, abs, add, sub, div, neg, eq, drop, put, get, ifelse, random, mul, sqrt, dup, exch, index,
+ * roll; random always gives 0.5 so outlines are reproducible).
+ *
+ * FontMatrix: a uniform scale with no skew or offset (the usual [0.001 0 0 0.001 0 0], or
+ * [1/2048 ...]) only states units per em, so the charstring coordinates are returned as they are.
+ * Any other matrix (an oblique, a flip) is applied divided by its scale sqrt(|ad - bc|), so the
+ * result stays in font units. A CID font uses the font dict's FontMatrix when it has one,
+ * otherwise the Top DICT's (the two are not multiplied).
+ *
+ * Errors: every offset is checked against the table length; a malformed table or charstring gives
+ * FO_EINVAL (also: CFF2, CharstringType other than 2, an outline operator before the first
+ * moveto, a glyph charstring that ends without endchar, a seac inside a seac component or in a
+ * CID font), a gid outside 0..cf_glyphs-1 gives FO_ERANGE, a seac whose components are not in the
+ * font gives FO_ENOENT, and the caps give FO_E2BIG: argument stack CF_STACK, subroutine nesting
+ * CF_DEPTH, CF_MAX_STEPS operators and operands per glyph (stops subroutine bombs), or a full
+ * outline buffer. A subroutine may end without return; bytes after endchar are ignored. Output
+ * coordinates are clamped to +-CF_COORD_MAX (only arithmetic operators can go that far). Nothing
+ * is read outside [d, d + n) and no call loops without bound. A cf_font holds no heap memory
+ * (about 16.5 KB: keep it static or on the heap); it points into d, which must outlive it.
+ */
+#pragma cx module cff
+#pragma cx use font.outline
+
+enum { CF_MAX_FD = 256, CF_STACK = 48, CF_DEPTH = 10, CF_MAX_STEPS = 262144, CF_TRANS = 32,
+       CF_DICT_ARGS = 48, CF_COORD_MAX = 16777216 };
+
+/* An INDEX: element i is d[data + off(i) .. data + off(i + 1)), offsets read from offs. */
+typedef struct {
+    int count, osz;
+    long offs, data, end;
+} cf_index;
+
+typedef struct {
+    cf_index subrs;   /* local subrs (count 0 when absent) */
+    float m[6];       /* FontMatrix divided by its scale, used when usem */
+    int usem;
+} cf_fd;
+
+typedef struct {
+    const unsigned char *d;
+    long n;
+    cf_index cs, gsubr;
+    int cid, nfd, fdsel_fmt;
+    long fdsel, charset;
+    cf_fd fd[CF_MAX_FD];
+} cf_font;
+
+static long cf_be(const unsigned char *d, long p, int k) {
+    long v = 0;
+    int i;
+    for (i = 0; i < k; i++) v = (v << 8) | d[p + i];
+    return v;
+}
+
+static int cf_idx_parse(const unsigned char *d, long n, long p, cf_index *ix) {
+    long last, first, need;
+    ix->count = 0; ix->osz = 0; ix->offs = 0; ix->data = 0; ix->end = p + 2;
+    if (p < 0 || p + 2 > n) return FO_EINVAL;
+    ix->count = (int)cf_be(d, p, 2);
+    if (ix->count == 0) return 0;
+    if (p + 3 > n) return FO_EINVAL;
+    ix->osz = d[p + 2];
+    if (ix->osz < 1 || ix->osz > 4) return FO_EINVAL;
+    ix->offs = p + 3;
+    need = (long)(ix->count + 1) * ix->osz;
+    if (ix->offs + need > n) return FO_EINVAL;
+    first = cf_be(d, ix->offs, ix->osz);
+    last = cf_be(d, ix->offs + (long)ix->count * ix->osz, ix->osz);
+    if (first != 1 || last < 1) return FO_EINVAL;
+    ix->data = ix->offs + need - 1;
+    if (last > n - ix->data) return FO_EINVAL;
+    ix->end = ix->data + last;
+    return 0;
+}
+
+static int cf_idx_get(const unsigned char *d, const cf_index *ix, int i, long *s, long *e) {
+    long a, b;
+    if (i < 0 || i >= ix->count) return FO_ERANGE;
+    a = cf_be(d, ix->offs + (long)i * ix->osz, ix->osz);
+    b = cf_be(d, ix->offs + (long)(i + 1) * ix->osz, ix->osz);
+    if (a < 1 || b < a || ix->data + b > ix->end) return FO_EINVAL;
+    *s = ix->data + a;
+    *e = ix->data + b;
+    return 0;
+}
+
+/* DICT real number (operator 30 operand); p points after the 30 byte. */
+static int cf_dict_real(const unsigned char *d, long *pp, long e, double *out) {
+    long p = *pp;
+    double mant = 0, scale = 1;
+    int neg = 0, frac = 0, expo = 0, eneg = 0, inexp = 0, done = 0, nd = 0;
+    while (!done) {
+        int k, nib;
+        if (p >= e) return FO_EINVAL;
+        for (k = 0; k < 2 && !done; k++) {
+            nib = k == 0 ? d[p] >> 4 : d[p] & 15;
+            if (nib <= 9) {
+                if (inexp) {
+                    if (expo < 1000) expo = expo * 10 + nib;
+                } else if (nd < 30) {
+                    mant = mant * 10 + nib;
+                    if (frac) scale *= 10;
+                    nd++;
+                } else if (!frac) {
+                    expo++;  /* drop excess integer digits, keep the magnitude */
+                }
+            } else if (nib == 10) {
+                if (frac || inexp) return FO_EINVAL;
+                frac = 1;
+            } else if (nib == 11 || nib == 12) {
+                if (inexp) return FO_EINVAL;
+                inexp = 1;
+                eneg = nib == 12;
+            } else if (nib == 14) {
+                neg = 1;
+            } else if (nib == 15) {
+                done = 1;
+            } else {
+                return FO_EINVAL;
+            }
+        }
+        p++;
+    }
+    mant /= scale;
+    if (expo) mant *= pow(10.0, eneg ? -expo : expo);
+    *out = neg ? -mant : mant;
+    *pp = p;
+    return 0;
+}
+
+/* Operands of operator op (escape ops as 1200 + b) in the DICT d[s..e): their count, -1 when the
+   operator is absent, FO_EINVAL when the DICT is malformed. */
+static int cf_dict_get(const unsigned char *d, long s, long e, int op, double *v, int maxv) {
+    double a[CF_DICT_ARGS];
+    long p = s;
+    int na = 0, i;
+    while (p < e) {
+        int b = d[p];
+        double x;
+        if (b <= 21) {
+            int o = b;
+            p++;
+            if (b == 12) {
+                if (p >= e) return FO_EINVAL;
+                o = 1200 + d[p++];
+            }
+            if (o == op) {
+                for (i = 0; i < na && i < maxv; i++) v[i] = a[i];
+                return na;
+            }
+            na = 0;
+            continue;
+        }
+        if (b >= 32 && b <= 246) {
+            x = b - 139;
+            p++;
+        } else if (b >= 247 && b <= 250) {
+            if (p + 2 > e) return FO_EINVAL;
+            x = (b - 247) * 256 + d[p + 1] + 108;
+            p += 2;
+        } else if (b >= 251 && b <= 254) {
+            if (p + 2 > e) return FO_EINVAL;
+            x = -(b - 251) * 256 - d[p + 1] - 108;
+            p += 2;
+        } else if (b == 28) {
+            if (p + 3 > e) return FO_EINVAL;
+            x = (short)(unsigned short)cf_be(d, p + 1, 2);
+            p += 3;
+        } else if (b == 29) {
+            if (p + 5 > e) return FO_EINVAL;
+            x = (int)(unsigned int)cf_be(d, p + 1, 4);
+            p += 5;
+        } else if (b == 30) {
+            p++;
+            if (cf_dict_real(d, &p, e, &x) < 0) return FO_EINVAL;
+        } else {
+            return FO_EINVAL;
+        }
+        if (na >= CF_DICT_ARGS) return FO_EINVAL;
+        a[na++] = x;
+    }
+    return -1;
+}
+
+/* An offset operand: integral, inside the table. */
+static int cf_off(double v, long n, long *out) {
+    if (!(v >= 0) || v > (double)n || v != floor(v)) return FO_EINVAL;
+    *out = (long)v;
+    return 0;
+}
+
+static int cf_private(cf_font *c, long s, long e, cf_fd *fd) {
+    double v[2];
+    long size, off, so;
+    int k = cf_dict_get(c->d, s, e, 18, v, 2);
+    fd->subrs.count = 0;
+    if (k == -1) return 0;
+    if (k != 2) return FO_EINVAL;
+    if (cf_off(v[0], c->n, &size) < 0 || cf_off(v[1], c->n, &off) < 0) return FO_EINVAL;
+    if (size > c->n - off) return FO_EINVAL;
+    k = cf_dict_get(c->d, off, off + size, 19, v, 1);
+    if (k == -1) return 0;
+    if (k != 1 || cf_off(v[0], c->n - off, &so) < 0) return FO_EINVAL;
+    return cf_idx_parse(c->d, c->n, off + so, &fd->subrs);
+}
+
+/* FontMatrix of the DICT d[s..e) into fd; 0, or -1 when the DICT has none. */
+static int cf_matrix(const cf_font *c, long s, long e, cf_fd *fd) {
+    double m[6], sc;
+    int k = cf_dict_get(c->d, s, e, 1207, m, 6), i;
+    if (k == -1) return -1;
+    if (k != 6) return FO_EINVAL;
+    fd->usem = 0;
+    if (m[1] == 0 && m[2] == 0 && m[4] == 0 && m[5] == 0 && m[0] == m[3] && m[0] > 0) return 0;
+    sc = sqrt(fabs(m[0] * m[3] - m[1] * m[2]));
+    if (!(sc > 0) || sc > 1e30) return FO_EINVAL;
+    for (i = 0; i < 6; i++) {
+        if (!(fabs(m[i] / sc) <= 1e6)) return FO_EINVAL;
+        fd->m[i] = (float)(m[i] / sc);
+    }
+    fd->usem = 1;
+    return 0;
+}
+
+/* Read the CFF table D of N bytes into C; 0 or a negative FO_* code. */
+int cf_open(cf_font *c, const unsigned char *d, long n) {
+    cf_index names, tops, strs, fda;
+    long ts, te, cso, p;
+    double v[2];
+    int r, k, i;
+    cf_fd top;
+    if (!c) return FO_EINVAL;
+    memset(c, 0, sizeof *c);
+    if (!d || n < 4) return FO_EINVAL;
+    c->d = d;
+    c->n = n;
+    if (d[0] != 1 || d[2] < 4) return FO_EINVAL;
+    if ((r = cf_idx_parse(d, n, d[2], &names)) < 0) return r;
+    if ((r = cf_idx_parse(d, n, names.end, &tops)) < 0) return r;
+    if ((r = cf_idx_parse(d, n, tops.end, &strs)) < 0) return r;
+    if ((r = cf_idx_parse(d, n, strs.end, &c->gsubr)) < 0) return r;
+    if (names.count < 1 || tops.count < 1) return FO_EINVAL;
+    if ((r = cf_idx_get(d, &tops, 0, &ts, &te)) < 0) return r;
+    k = cf_dict_get(d, ts, te, 1206, v, 1);
+    if (k == FO_EINVAL) return k;
+    if (k != -1 && (k != 1 || v[0] != 2)) return FO_EINVAL;
+    k = cf_dict_get(d, ts, te, 17, v, 1);
+    if (k != 1 || cf_off(v[0], n, &cso) < 0) return FO_EINVAL;
+    if ((r = cf_idx_parse(d, n, cso, &c->cs)) < 0) return r;
+    if (c->cs.count < 1) return FO_EINVAL;
+    k = cf_dict_get(d, ts, te, 15, v, 1);
+    if (k == FO_EINVAL) return k;
+    c->charset = 0;
+    if (k >= 1 && cf_off(v[0], n, &c->charset) < 0) return FO_EINVAL;
+    memset(&top, 0, sizeof top);
+    if ((r = cf_matrix(c, ts, te, &top)) < -1) return r;
+    k = cf_dict_get(d, ts, te, 1230, v, 2);
+    if (k == FO_EINVAL) return k;
+    if (k == -1) {
+        c->nfd = 1;
+        c->fd[0] = top;
+        return cf_private(c, ts, te, &c->fd[0]);
+    }
+    c->cid = 1;
+    k = cf_dict_get(d, ts, te, 1236, v, 1);
+    if (k != 1 || cf_off(v[0], n, &p) < 0) return FO_EINVAL;
+    if ((r = cf_idx_parse(d, n, p, &fda)) < 0) return r;
+    if (fda.count < 1 || fda.count > CF_MAX_FD) return FO_EINVAL;
+    c->nfd = fda.count;
+    for (i = 0; i < fda.count; i++) {
+        long s, e;
+        if ((r = cf_idx_get(d, &fda, i, &s, &e)) < 0) return r;
+        c->fd[i] = top;
+        if ((r = cf_matrix(c, s, e, &c->fd[i])) < -1) return r;
+        if ((r = cf_private(c, s, e, &c->fd[i])) < 0) return r;
+    }
+    k = cf_dict_get(d, ts, te, 1237, v, 1);
+    if (k != 1 || cf_off(v[0], n, &p) < 0 || p >= n) return FO_EINVAL;
+    c->fdsel = p;
+    c->fdsel_fmt = d[p];
+    if (c->fdsel_fmt == 0) {
+        if (p + 1 + c->cs.count > n) return FO_EINVAL;
+    } else if (c->fdsel_fmt == 3) {
+        long nr;
+        if (p + 3 > n) return FO_EINVAL;
+        nr = cf_be(d, p + 1, 2);
+        if (nr < 1 || p + 3 + 3 * nr + 2 > n) return FO_EINVAL;
+        if (cf_be(d, p + 3, 2) != 0) return FO_EINVAL;
+    } else {
+        return FO_EINVAL;
+    }
+    return 0;
+}
+
+/* Number of glyphs (the CharStrings INDEX count). */
+int cf_glyphs(const cf_font *c) {
+    return c ? c->cs.count : 0;
+}
+
+/* Font dict index of gid, or FO_EINVAL. */
+static int cf_fd_of(const cf_font *c, int gid) {
+    const unsigned char *d = c->d;
+    long p = c->fdsel, nr, i;
+    int fd = -1;
+    if (!c->cid) return 0;
+    if (c->fdsel_fmt == 0) {
+        fd = d[p + 1 + gid];
+    } else {
+        nr = cf_be(d, p + 1, 2);
+        for (i = 0; i < nr; i++) {
+            long q = p + 3 + 3 * i;
+            long first = cf_be(d, q, 2), next = cf_be(d, q + 3, 2);
+            if (gid >= first && gid < next) {
+                fd = d[q + 2];
+                break;
+            }
+            if (gid < first) break;
+        }
+    }
+    if (fd < 0 || fd >= c->nfd) return FO_EINVAL;
+    return fd;
+}
+
+/* StandardEncoding: character code -> SID of its standard glyph name, 0 for none. */
+static const unsigned char CF_STD_HI[] = {
+    161, 96, 162, 97, 163, 98, 164, 99, 165, 100, 166, 101, 167, 102, 168, 103, 169, 104,
+    170, 105, 171, 106, 172, 107, 173, 108, 174, 109, 175, 110, 177, 111, 178, 112, 179, 113,
+    180, 114, 182, 115, 183, 116, 184, 117, 185, 118, 186, 119, 187, 120, 188, 121, 189, 122,
+    191, 123, 193, 124, 194, 125, 195, 126, 196, 127, 197, 128, 198, 129, 199, 130, 200, 131,
+    202, 132, 203, 133, 205, 134, 206, 135, 207, 136, 208, 137, 225, 138, 227, 139, 232, 140,
+    233, 141, 234, 142, 235, 143, 241, 144, 245, 145, 248, 146, 249, 147, 250, 148, 251, 149
+};
+
+static int cf_std_sid(int code) {
+    int i;
+    if (code >= 32 && code <= 126) return code - 31;
+    for (i = 0; i + 1 < (int)sizeof CF_STD_HI; i += 2)
+        if (CF_STD_HI[i] == code) return CF_STD_HI[i + 1];
+    return 0;
+}
+
+/* gid whose charset SID is sid, or -1. */
+static int cf_sid_gid(const cf_font *c, int sid) {
+    const unsigned char *d = c->d;
+    long p = c->charset, n = c->n;
+    int gid, fmt;
+    if (sid <= 0) return -1;
+    if (p == 0) return sid <= 228 && sid < c->cs.count ? sid : -1;
+    if (p < 3 || p >= n) return -1;
+    fmt = d[p++];
+    gid = 1;
+    while (gid < c->cs.count) {
+        long first, left;
+        if (fmt == 0) {
+            if (p + 2 > n) return -1;
+            if (cf_be(d, p, 2) == sid) return gid;
+            p += 2;
+            gid++;
+            continue;
+        }
+        if (fmt != 1 && fmt != 2) return -1;
+        if (p + 2 + fmt > n) return -1;
+        first = cf_be(d, p, 2);
+        left = cf_be(d, p + 2, fmt);
+        p += 2 + fmt;
+        if (sid >= first && sid <= first + left) {
+            long g = gid + (sid - first);
+            return g < c->cs.count ? (int)g : -1;
+        }
+        gid += (int)left + 1;
+    }
+    return -1;
+}
+
+typedef struct {
+    const cf_font *c;
+    fo_outline *o;
+    const cf_fd *fd;
+    double st[CF_STACK];
+    int sp;
+    double x, y, ox, oy;
+    int nstems, havew, seac;
+    long steps;
+    double tr[CF_TRANS];
+} cf_cs;
+
+static double cf_clamp(double v) {
+    if (!(v > -CF_COORD_MAX)) return -CF_COORD_MAX;   /* NaN goes here too */
+    return v < CF_COORD_MAX ? v : CF_COORD_MAX;
+}
+
+/* Glyph space -> output: seac offset, FontMatrix, clamp to +-CF_COORD_MAX (a float always). */
+static void cf_point(cf_cs *s, double *x, double *y) {
+    double x0 = *x + s->ox, y0 = *y + s->oy;
+    if (s->fd->usem) {
+        const float *m = s->fd->m;
+        *x = cf_clamp(m[0] * x0 + m[2] * y0 + m[4]);
+        *y = cf_clamp(m[1] * x0 + m[3] * y0 + m[5]);
+    } else {
+        *x = cf_clamp(x0);
+        *y = cf_clamp(y0);
+    }
+}
+
+static int cf_moveto(cf_cs *s, double dx, double dy) {
+    double x, y;
+    s->x += dx;
+    s->y += dy;
+    x = s->x; y = s->y;
+    cf_point(s, &x, &y);
+    return fo_move(s->o, (float)x, (float)y);
+}
+
+static int cf_lineto(cf_cs *s, double dx, double dy) {
+    double x, y;
+    s->x += dx;
+    s->y += dy;
+    x = s->x; y = s->y;
+    cf_point(s, &x, &y);
+    return fo_line(s->o, (float)x, (float)y);
+}
+
+static int cf_curveto(cf_cs *s, double dx1, double dy1, double dx2, double dy2, double dx3,
+                      double dy3) {
+    double p[6];
+    p[0] = s->x + dx1; p[1] = s->y + dy1;
+    p[2] = p[0] + dx2; p[3] = p[1] + dy2;
+    p[4] = p[2] + dx3; p[5] = p[3] + dy3;
+    s->x = p[4];
+    s->y = p[5];
+    cf_point(s, &p[0], &p[1]);
+    cf_point(s, &p[2], &p[3]);
+    cf_point(s, &p[4], &p[5]);
+    return fo_cubic(s->o, (float)p[0], (float)p[1], (float)p[2], (float)p[3], (float)p[4],
+                    (float)p[5]);
+}
+
+/* Drop the width operand of the first stack-clearing operator when cond says it is there. */
+static void cf_width(cf_cs *s, int cond) {
+    int i;
+    if (!s->havew && cond && s->sp > 0) {
+        for (i = 1; i < s->sp; i++) s->st[i - 1] = s->st[i];
+        s->sp--;
+    }
+    s->havew = 1;
+}
+
+static int cf_bias(int count) {
+    if (count < 1240) return 107;
+    if (count < 33900) return 1131;
+    return 32768;
+}
+
+static int cf_flex(cf_cs *s, const double *a) {
+    int r = cf_curveto(s, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (r < 0) return r;
+    return cf_curveto(s, a[6], a[7], a[8], a[9], a[10], a[11]);
+}
+
+/* The arithmetic and storage operators (escape codes); 0 ok, 1 not one of them, <0 error. */
+static int cf_arith(cf_cs *s, int op) {
+    double *st = s->st, a, b;
+    int sp = s->sp, i, j, k;
+    switch (op) {
+    case 3: case 4: case 10: case 11: case 12: case 15: case 24: case 28:
+        if (sp < 2) return FO_EINVAL;
+        a = st[sp - 2];
+        b = st[sp - 1];
+        if (op == 3) a = (a != 0 && b != 0);
+        else if (op == 4) a = (a != 0 || b != 0);
+        else if (op == 10) a = a + b;
+        else if (op == 11) a = a - b;
+        else if (op == 12) {
+            if (b == 0) return FO_EINVAL;
+            a = a / b;
+        } else if (op == 15) a = (a == b);
+        else if (op == 24) a = a * b;
+        else {
+            st[sp - 2] = b;
+            st[sp - 1] = a;
+            return 0;
+        }
+        st[sp - 2] = a;
+        s->sp = sp - 1;
+        return 0;
+    case 5: case 9: case 14: case 26:
+        if (sp < 1) return FO_EINVAL;
+        a = st[sp - 1];
+        if (op == 5) a = (a == 0);
+        else if (op == 9) a = fabs(a);
+        else if (op == 14) a = -a;
+        else {
+            if (a < 0) return FO_EINVAL;
+            a = sqrt(a);
+        }
+        st[sp - 1] = a;
+        return 0;
+    case 18:
+        if (sp < 1) return FO_EINVAL;
+        s->sp = sp - 1;
+        return 0;
+    case 20:
+        if (sp < 2 || !(st[sp - 1] >= 0 && st[sp - 1] < CF_TRANS)) return FO_EINVAL;
+        i = (int)st[sp - 1];
+        s->tr[i] = st[sp - 2];
+        s->sp = sp - 2;
+        return 0;
+    case 21:
+        if (sp < 1 || !(st[sp - 1] >= 0 && st[sp - 1] < CF_TRANS)) return FO_EINVAL;
+        i = (int)st[sp - 1];
+        st[sp - 1] = s->tr[i];
+        return 0;
+    case 22:
+        if (sp < 4) return FO_EINVAL;
+        a = st[sp - 2] <= st[sp - 1] ? st[sp - 4] : st[sp - 3];
+        st[sp - 4] = a;
+        s->sp = sp - 3;
+        return 0;
+    case 23:
+        if (sp >= CF_STACK) return FO_E2BIG;
+        st[s->sp++] = 0.5;
+        return 0;
+    case 27:
+        if (sp < 1) return FO_EINVAL;
+        if (sp >= CF_STACK) return FO_E2BIG;
+        st[sp] = st[sp - 1];
+        s->sp = sp + 1;
+        return 0;
+    case 29:
+        if (sp < 1) return FO_EINVAL;
+        i = !(st[sp - 1] >= 0) ? 0 : (st[sp - 1] > CF_STACK ? CF_STACK : (int)st[sp - 1]);
+        if (i > sp - 2) return FO_EINVAL;
+        st[sp - 1] = st[sp - 2 - i];
+        return 0;
+    case 30:
+        if (sp < 2) return FO_EINVAL;
+        if (!(fabs(st[sp - 1]) < 1e6) || !(st[sp - 2] >= 0) || st[sp - 2] > sp - 2)
+            return FO_EINVAL;
+        k = (int)st[sp - 2];
+        j = (int)st[sp - 1];
+        s->sp = sp - 2;
+        if (k > 0) {
+            double tmp[CF_STACK];
+            int base = s->sp - k;
+            j %= k;
+            if (j < 0) j += k;
+            for (i = 0; i < k; i++) tmp[(i + j) % k] = st[base + i];
+            for (i = 0; i < k; i++) st[base + i] = tmp[i];
+        }
+        return 0;
+    }
+    return 1;
+}
+
+/* Run the charstring d[p..e); 0 at return / end of a subr, 1 at endchar, 2 at a seac endchar
+   (its four arguments left on the stack), <0 error. */
+static int cf_run(cf_cs *s, long p, long e, int depth) {
+    const unsigned char *d = s->c->d;
+    double *st = s->st;
+    int r, i, n;
+    while (p < e) {
+        int b = d[p];
+        if (++s->steps > CF_MAX_STEPS) return FO_E2BIG;
+        if (b >= 32 || b == 28) {
+            double v;
+            if (b == 28) {
+                if (p + 3 > e) return FO_EINVAL;
+                v = (short)(unsigned short)cf_be(d, p + 1, 2);
+                p += 3;
+            } else if (b <= 246) {
+                v = b - 139;
+                p++;
+            } else if (b <= 254) {
+                if (p + 2 > e) return FO_EINVAL;
+                v = b <= 250 ? (b - 247) * 256 + d[p + 1] + 108 : -(b - 251) * 256 - d[p + 1] - 108;
+                p += 2;
+            } else if (b == 255) {
+                if (p + 5 > e) return FO_EINVAL;
+                v = (int)(unsigned int)cf_be(d, p + 1, 4) / 65536.0;
+                p += 5;
+            }
+            if (s->sp >= CF_STACK) return FO_E2BIG;
+            st[s->sp++] = v;
+            continue;
+        }
+        p++;
+        n = s->sp;
+        r = 0;
+        switch (b) {
+        case 1: case 3: case 18: case 23:   /* hstem vstem hstemhm vstemhm */
+            cf_width(s, s->sp & 1);
+            s->nstems += s->sp / 2;
+            s->sp = 0;
+            break;
+        case 19: case 20: {                 /* hintmask cntrmask */
+            long nb;
+            cf_width(s, s->sp & 1);
+            s->nstems += s->sp / 2;
+            s->sp = 0;
+            nb = (s->nstems + 7) / 8;
+            if (nb > e - p) return FO_EINVAL;
+            p += nb;
+            break;
+        }
+        case 21:                            /* rmoveto */
+            cf_width(s, n > 2);
+            if (s->sp < 2) return FO_EINVAL;
+            r = cf_moveto(s, st[0], st[1]);
+            s->sp = 0;
+            break;
+        case 22: case 4:                    /* hmoveto vmoveto */
+            cf_width(s, n > 1);
+            if (s->sp < 1) return FO_EINVAL;
+            r = b == 22 ? cf_moveto(s, st[0], 0) : cf_moveto(s, 0, st[0]);
+            s->sp = 0;
+            break;
+        case 5:                             /* rlineto */
+            if (n < 2 || (n & 1)) return FO_EINVAL;
+            for (i = 0; i < n && r == 0; i += 2) r = cf_lineto(s, st[i], st[i + 1]);
+            s->sp = 0;
+            break;
+        case 6: case 7: {                   /* hlineto vlineto */
+            int h = b == 6;
+            if (n < 1) return FO_EINVAL;
+            for (i = 0; i < n && r == 0; i++, h = !h)
+                r = h ? cf_lineto(s, st[i], 0) : cf_lineto(s, 0, st[i]);
+            s->sp = 0;
+            break;
+        }
+        case 8:                             /* rrcurveto */
+            if (n < 6 || n % 6) return FO_EINVAL;
+            for (i = 0; i < n && r == 0; i += 6)
+                r = cf_curveto(s, st[i], st[i + 1], st[i + 2], st[i + 3], st[i + 4], st[i + 5]);
+            s->sp = 0;
+            break;
+        case 24:                            /* rcurveline */
+            if (n < 8 || (n - 2) % 6) return FO_EINVAL;
+            for (i = 0; i + 2 < n && r == 0; i += 6)
+                r = cf_curveto(s, st[i], st[i + 1], st[i + 2], st[i + 3], st[i + 4], st[i + 5]);
+            if (r == 0) r = cf_lineto(s, st[n - 2], st[n - 1]);
+            s->sp = 0;
+            break;
+        case 25:                            /* rlinecurve */
+            if (n < 8 || (n - 6) % 2) return FO_EINVAL;
+            for (i = 0; i + 6 < n && r == 0; i += 2) r = cf_lineto(s, st[i], st[i + 1]);
+            if (r == 0)
+                r = cf_curveto(s, st[i], st[i + 1], st[i + 2], st[i + 3], st[i + 4], st[i + 5]);
+            s->sp = 0;
+            break;
+        case 26: case 27: {                 /* vvcurveto hhcurveto */
+            double d1 = 0;
+            i = 0;
+            if (n & 1) {
+                d1 = st[0];
+                i = 1;
+            }
+            if (n - i < 4 || (n - i) % 4) return FO_EINVAL;
+            for (; i < n && r == 0; i += 4) {
+                if (b == 26) r = cf_curveto(s, d1, st[i], st[i + 1], st[i + 2], 0, st[i + 3]);
+                else r = cf_curveto(s, st[i], d1, st[i + 1], st[i + 2], st[i + 3], 0);
+                d1 = 0;
+            }
+            s->sp = 0;
+            break;
+        }
+        case 30: case 31: {                 /* vhcurveto hvcurveto */
+            int h = b == 31;
+            if (n < 4 || (n % 4 != 0 && n % 4 != 1)) return FO_EINVAL;
+            for (i = 0; n - i >= 4 && r == 0; i += 4, h = !h) {
+                double f = n - i == 5 ? st[i + 4] : 0;
+                if (h) r = cf_curveto(s, st[i], 0, st[i + 1], st[i + 2], f, st[i + 3]);
+                else r = cf_curveto(s, 0, st[i], st[i + 1], st[i + 2], st[i + 3], f);
+            }
+            s->sp = 0;
+            break;
+        }
+        case 10: case 29: {                 /* callsubr callgsubr */
+            const cf_index *ix = b == 10 ? &s->fd->subrs : &s->c->gsubr;
+            double k;
+            long a, z;
+            if (n < 1) return FO_EINVAL;
+            k = st[--s->sp] + cf_bias(ix->count);
+            if (!(k >= 0) || k >= ix->count) return FO_EINVAL;
+            if (depth >= CF_DEPTH) return FO_E2BIG;
+            if ((r = cf_idx_get(d, ix, (int)k, &a, &z)) < 0) return r;
+            r = cf_run(s, a, z, depth + 1);
+            if (r != 0) return r;
+            break;
+        }
+        case 11:                            /* return */
+            if (depth == 0) return FO_EINVAL;
+            return 0;
+        case 14:                            /* endchar */
+            cf_width(s, n == 1 || n == 5);
+            if (s->sp == 4) return 2;
+            s->sp = 0;
+            return 1;
+        case 12: {
+            int x;
+            if (p >= e) return FO_EINVAL;
+            x = d[p++];
+            r = cf_arith(s, x);
+            if (r <= 0) {
+                if (r < 0) return r;
+                break;
+            }
+            r = 0;
+            if (x == 0) {                   /* dotsection */
+                s->sp = 0;
+            } else if (x == 35) {           /* flex */
+                if (n != 13) return FO_EINVAL;
+                r = cf_flex(s, st);
+            } else if (x == 34) {           /* hflex */
+                double a[12];
+                if (n != 7) return FO_EINVAL;
+                a[0] = st[0]; a[1] = 0; a[2] = st[1]; a[3] = st[2]; a[4] = st[3]; a[5] = 0;
+                a[6] = st[4]; a[7] = 0; a[8] = st[5]; a[9] = -st[2]; a[10] = st[6]; a[11] = 0;
+                r = cf_flex(s, a);
+            } else if (x == 36) {           /* hflex1 */
+                double a[12];
+                if (n != 9) return FO_EINVAL;
+                a[0] = st[0]; a[1] = st[1]; a[2] = st[2]; a[3] = st[3]; a[4] = st[4]; a[5] = 0;
+                a[6] = st[5]; a[7] = 0; a[8] = st[6]; a[9] = st[7]; a[10] = st[8];
+                a[11] = -(st[1] + st[3] + st[7]);
+                r = cf_flex(s, a);
+            } else if (x == 37) {           /* flex1 */
+                double a[12], dx = 0, dy = 0;
+                if (n != 11) return FO_EINVAL;
+                for (i = 0; i < 10; i++) a[i] = st[i];
+                for (i = 0; i < 10; i += 2) {
+                    dx += st[i];
+                    dy += st[i + 1];
+                }
+                if (fabs(dx) > fabs(dy)) {
+                    a[10] = st[10];
+                    a[11] = -dy;
+                } else {
+                    a[10] = -dx;
+                    a[11] = st[10];
+                }
+                r = cf_flex(s, a);
+            } else {
+                return FO_EINVAL;
+            }
+            s->sp = 0;
+            break;
+        }
+        default:
+            return FO_EINVAL;
+        }
+        if (r < 0) return r;
+    }
+    return depth == 0 ? FO_EINVAL : 0;
+}
+
+static int cf_glyph(const cf_font *c, int gid, fo_outline *o, double ox, double oy, int seac) {
+    cf_cs s;
+    long a, z;
+    int r, fd, bg, ag;
+    double adx, ady, bc, ac;
+    if ((r = cf_idx_get(c->d, &c->cs, gid, &a, &z)) < 0) return r;
+    if ((fd = cf_fd_of(c, gid)) < 0) return fd;
+    memset(&s, 0, sizeof s);
+    s.c = c;
+    s.o = o;
+    s.fd = &c->fd[fd];
+    s.ox = ox;
+    s.oy = oy;
+    r = cf_run(&s, a, z, 0);
+    if (r < 0) return r;
+    if (r == 1) return fo_close(o);
+    /* seac: adx ady bchar achar */
+    if (!seac || c->cid) return FO_EINVAL;
+    adx = s.st[0]; ady = s.st[1]; bc = s.st[2]; ac = s.st[3];
+    if (!(bc >= 0 && bc <= 255 && ac >= 0 && ac <= 255)) return FO_ENOENT;
+    bg = cf_sid_gid(c, cf_std_sid((int)bc));
+    ag = cf_sid_gid(c, cf_std_sid((int)ac));
+    if (bg < 0 || ag < 0) return FO_ENOENT;
+    if ((r = fo_close(o)) < 0) return r;
+    if ((r = cf_glyph(c, bg, o, ox, oy, 0)) < 0) return r;
+    return cf_glyph(c, ag, o, ox + adx, oy + ady, 0);
+}
+
+/* Reset O and append glyph GID in font units, y up; 0 or a negative FO_* code. */
+int cf_outline(const cf_font *c, int gid, fo_outline *o) {
+    int r;
+    if (!c || !o || !c->d) return FO_EINVAL;
+    fo_reset(o);
+    if (gid < 0 || gid >= c->cs.count) return FO_ERANGE;
+    r = cf_glyph(c, gid, o, 0, 0, 1);
+    if (r < 0) return r;
+    return o->overflow ? FO_E2BIG : 0;
+}

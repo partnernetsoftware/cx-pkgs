@@ -1,0 +1,401 @@
+/* pkgs/font/glyph.cx -- font set with fallback and a glyph cache for a terminal cell grid.
+ *
+ * A set holds font sources in priority order: the first added is the primary face (its metrics
+ * size the cell), the rest are fallbacks consulted only for code points the earlier sources lack
+ * (CJK, symbols, emoji outlines). A source is a font file (mapped read-only, or read when it cannot
+ * be mapped; opened on first use, so an unused fallback costs no I/O; a failed open is remembered
+ * and not retried) or caller bytes. In a collection (.ttc) every face is searched in order, as
+ * MiniCon's Rust renderer does; glyph 0 (.notdef) counts as missing.
+ *
+ * Sizes are pixel heights in the ab_glyph sense: a face is scaled by px / (ascent - descent), so
+ * cell_h = px; the cell width is the primary face's advance of 'M' (rounded up). fg_glyph returns
+ * the glyph's coverage placed relative to the top-left of its cell: x = left edge (pixels right of
+ * the pen), y = top edge (pixels below the cell top, the cell top being ascent above the
+ * baseline). cells is the terminal width of the code point (textx.width: 2 for East Asian wide and
+ * emoji, else 1); a wide glyph spans two cells. Coverage is 8-bit, row-major, w bytes per row.
+ *
+ * Cache: keyed by (code point, px) in an open-addressing table (O(1)); FIFO with FG cap entries (a hit does not reorder; the oldest is
+ * evicted at the cap), misses (no face has the glyph) are cached too. A returned glyph's alpha
+ * stays valid until its entry is evicted or the set is cleared or freed: copy it or blit it before
+ * fg_glyph is called cap more times. fg_clear empties the cache (call it after changing the
+ * sources' meaning; adding a source clears it automatically).
+ *
+ * Caps: FG_MAX_SOURCES sources, FG_MAX_FILE bytes per file, px 1..FG_MAX_PX, glyph boxes as
+ * font.raster. Errors are the FO_* codes of font.outline. A set is single-threaded.
+ */
+#pragma cx module glyph
+#pragma cx use font.outline
+#pragma cx use font.sfnt
+#pragma cx use font.raster
+#pragma cx use textx.width
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.mem
+
+enum { FG_MAX_SOURCES = 16, FG_MAX_FACES = 32, FG_MAX_PX = 512, FG_PATH_MAX = 1024 };
+enum { FG_MAX_FILE = 268435456 };
+
+typedef struct {
+    int px;
+    float ascent, descent, line_gap;   /* pixels; descent negative */
+    float advance;                     /* primary face's advance of 'M' */
+    int cell_w, cell_h, baseline;      /* baseline = ceil(ascent) rows below the cell top */
+} fg_metrics;
+
+typedef struct {
+    const unsigned char *alpha;        /* w * h coverage bytes, 0 when w or h is 0 */
+    int w, h, x, y;                    /* box relative to the cell's top-left */
+    int source, face, gid;             /* where it came from */
+    float advance;                     /* pixels */
+    int cells;                         /* 1 or 2 */
+} fg_glyph_t;
+
+typedef struct {
+    char path[FG_PATH_MAX];
+    const unsigned char *d;
+    long n;
+    int mapped;                        /* 1 mapped (sy_unmap), 2 heap (mm_free), 0 caller's */
+    int state;                         /* 0 not opened, 1 open, -1 failed */
+    int nfaces;
+    sf_face *faces;                    /* nfaces entries (heap) */
+} fg_source;
+
+typedef struct {
+    unsigned long cp;
+    int px, found;
+    fg_glyph_t g;
+    unsigned char *alpha;
+    long seq;
+} fg_entry;
+
+typedef struct fg_set {
+    fg_source src[FG_MAX_SOURCES];
+    int nsrc;
+    long cap;
+    fg_entry *ent;                     /* ring of cap entries */
+    long head, count;
+    long *tab;                         /* open addressing: entry index + 1, 0 empty */
+    long tmask;
+    long hits, misses, evictions, opens;
+} fg_set;
+
+static fo_outline fg_ol;
+static unsigned char fg_buf[FR_MAX_PIXELS];
+
+/* New empty set whose cache holds CAP glyphs; free it with fg_free. */
+int fg_new(fg_set **out, long cap) {
+    fg_set *s;
+    if (!out) return FO_EINVAL;
+    *out = 0;
+    if (cap < 1 || cap > 1000000) return FO_EINVAL;
+    s = (fg_set *)mm_zalloc((long)sizeof(fg_set));
+    if (!s) return FO_ENOMEM;
+    s->ent = (fg_entry *)mm_zalloc((long)sizeof(fg_entry) * cap);
+    if (!s->ent) { mm_free(s); return FO_ENOMEM; }
+    s->cap = cap;
+    s->tmask = 1;
+    while (s->tmask < 2 * cap) s->tmask <<= 1;
+    s->tab = (long *)mm_zalloc((long)sizeof(long) * s->tmask);
+    s->tmask -= 1;
+    if (!s->tab) { mm_free(s->ent); mm_free(s); return FO_ENOMEM; }
+    *out = s;
+    return 0;
+}
+
+/* Empty the glyph cache (sources stay). */
+void fg_clear(fg_set *s) {
+    long i;
+    if (!s) return;
+    for (i = 0; i < s->cap; i++) {
+        if (s->ent[i].alpha) mm_free(s->ent[i].alpha);
+        s->ent[i].alpha = 0;
+    }
+    memset(s->ent, 0, (size_t)(sizeof(fg_entry) * s->cap));
+    s->head = s->count = 0;
+    memset(s->tab, 0, (size_t)(sizeof(long) * (s->tmask + 1)));
+}
+
+static void fg_drop_source(fg_source *c) {
+    if (c->faces) mm_free(c->faces);
+    c->faces = 0;
+    if (c->mapped == 1 && c->d) sy_unmap((void *)c->d, c->n);
+    if (c->mapped == 2 && c->d) mm_free((void *)c->d);
+    c->d = 0;
+    c->n = 0;
+    c->mapped = 0;
+}
+
+/* Free the set, its cache and the files it opened. */
+void fg_free(fg_set *s) {
+    int i;
+    if (!s) return;
+    fg_clear(s);
+    mm_free(s->tab);
+    for (i = 0; i < s->nsrc; i++) fg_drop_source(&s->src[i]);
+    mm_free(s->ent);
+    mm_free(s);
+}
+
+/* Parse every face of the source's bytes. */
+static int fg_parse(fg_source *c) {
+    int n = sf_faces(c->d, c->n), i, ok = 0;
+    if (n < 0) return n;
+    if (n > FG_MAX_FACES) n = FG_MAX_FACES;
+    c->faces = (sf_face *)mm_zalloc((long)sizeof(sf_face) * n);
+    if (!c->faces) return FO_ENOMEM;
+    for (i = 0; i < n; i++) {
+        if (sf_open(&c->faces[ok], c->d, c->n, i) == 0) ok++;
+    }
+    if (ok == 0) { mm_free(c->faces); c->faces = 0; return FO_EINVAL; }
+    c->nfaces = ok;
+    return 0;
+}
+
+static int fg_load(fg_set *s, fg_source *c) {
+    int fd, r;
+    long size;
+    void *p = 0;
+    if (c->state == 1) return 0;
+    if (c->state < 0) return FO_ENOENT;
+    s->opens++;
+    c->state = -1;
+    fd = sy_open(c->path, O_RDONLY, 0);
+    if (fd < 0) return FO_ENOENT;
+    size = sy_reg_size(fd);
+    if (size <= 0 || size > FG_MAX_FILE) { sy_close(fd); return FO_EINVAL; }
+    r = sy_map_file(fd, size, FG_MAX_FILE, &p);
+    sy_close(fd);
+    if (r == 0 && p) {
+        c->d = (const unsigned char *)p;
+        c->n = size;
+        c->mapped = 1;
+    } else {
+        unsigned char *b = 0;
+        int64_t n = 0;
+        if (sy_read_file(c->path, &b, &n, FG_MAX_FILE) != 0 || !b) return FO_ENOENT;
+        c->d = b;
+        c->n = (long)n;
+        c->mapped = 2;
+    }
+    r = fg_parse(c);
+    if (r < 0) { fg_drop_source(c); return r; }
+    c->state = 1;
+    return 0;
+}
+
+/* Add a font file (.ttf, .otf, .ttc, .otc). The primary (first) source is opened at once and its
+   errors returned; a fallback is opened when first needed. Returns the source index. */
+int fg_add_file(fg_set *s, const char *path) {
+    fg_source *c;
+    long n;
+    int r;
+    if (!s || !path) return FO_EINVAL;
+    n = (long)strlen(path);
+    if (n == 0 || n >= FG_PATH_MAX) return FO_EINVAL;
+    if (s->nsrc >= FG_MAX_SOURCES) return FO_E2BIG;
+    c = &s->src[s->nsrc];
+    memset(c, 0, sizeof(*c));
+    memcpy(c->path, path, (size_t)n + 1);
+    if (s->nsrc == 0) {
+        r = fg_load(s, c);
+        if (r < 0) { memset(c, 0, sizeof(*c)); return r; }
+    }
+    fg_clear(s);
+    return s->nsrc++;
+}
+
+/* Add font bytes owned by the caller (they must outlive the set). Returns the source index. */
+int fg_add_memory(fg_set *s, const unsigned char *d, long n) {
+    fg_source *c;
+    int r;
+    if (!s || !d || n <= 0) return FO_EINVAL;
+    if (s->nsrc >= FG_MAX_SOURCES) return FO_E2BIG;
+    c = &s->src[s->nsrc];
+    memset(c, 0, sizeof(*c));
+    c->d = d;
+    c->n = n;
+    r = fg_parse(c);
+    if (r < 0) { memset(c, 0, sizeof(*c)); return r; }
+    c->state = 1;
+    fg_clear(s);
+    return s->nsrc++;
+}
+
+int fg_sources(const fg_set *s) { return s ? s->nsrc : 0; }
+
+/* 1 opened, 0 not opened yet, -1 failed to open. */
+int fg_source_state(const fg_set *s, int i) {
+    if (!s || i < 0 || i >= s->nsrc) return FO_ERANGE;
+    return s->src[i].state;
+}
+
+static const sf_face *fg_primary(fg_set *s) {
+    if (s->nsrc < 1 || fg_load(s, &s->src[0]) < 0) return 0;
+    return &s->src[0].faces[0];
+}
+
+static float fg_scale(const sf_face *f, int px) {
+    int h = sf_ascent(f) - sf_descent(f);
+    if (h <= 0) h = sf_upem(f);
+    return (float)px / (float)h;
+}
+
+/* Cell metrics of the primary face at pixel height PX. */
+int fg_metrics_get(fg_set *s, int px, fg_metrics *m) {
+    const sf_face *f;
+    float sc;
+    int adv = 0, g;
+    if (!s || !m) return FO_EINVAL;
+    if (px < 1 || px > FG_MAX_PX) return FO_ERANGE;
+    memset(m, 0, sizeof(*m));
+    f = fg_primary(s);
+    if (!f) return FO_ENOENT;
+    sc = fg_scale(f, px);
+    m->px = px;
+    m->ascent = (float)sf_ascent(f) * sc;
+    m->descent = (float)sf_descent(f) * sc;
+    m->line_gap = (float)sf_line_gap(f) * sc;
+    g = sf_glyph(f, 'M');
+    sf_advance(f, g, &adv, 0);
+    m->advance = (float)adv * sc;
+    m->cell_w = (int)ceil((double)m->advance);
+    if (m->cell_w < 1) m->cell_w = 1;
+    m->cell_h = (int)ceil((double)(m->ascent - m->descent));
+    if (m->cell_h < 1) m->cell_h = 1;
+    m->baseline = (int)ceil((double)m->ascent);
+    return 0;
+}
+
+/* Find the first source/face with a glyph for CP. */
+static int fg_find(fg_set *s, unsigned long cp, int *si, int *fi, int *gid) {
+    int i, k;
+    for (i = 0; i < s->nsrc; i++) {
+        fg_source *c = &s->src[i];
+        if (fg_load(s, c) < 0) continue;
+        for (k = 0; k < c->nfaces; k++) {
+            int g = sf_glyph(&c->faces[k], cp);
+            if (g > 0) { *si = i; *fi = k; *gid = g; return 1; }
+        }
+    }
+    return 0;
+}
+
+static int fg_render(fg_set *s, fg_entry *e) {
+    int si, fi, gid, r, adv = 0, w;
+    const sf_face *f;
+    float sc;
+    fr_rect b;
+    e->found = 0;
+    w = tw_cp_width((long)e->cp);
+    e->g.cells = w == 2 ? 2 : 1;
+    if (!fg_find(s, e->cp, &si, &fi, &gid)) return 0;
+    f = &s->src[si].faces[fi];
+    sc = fg_scale(f, e->px);
+    if ((r = sf_outline(f, gid, &fg_ol)) < 0) return r;
+    if ((r = fr_render(&fg_ol, sc, sc, fg_buf, (long)sizeof(fg_buf), &b)) < 0) return r;
+    sf_advance(f, gid, &adv, 0);
+    e->found = 1;
+    e->g.source = si;
+    e->g.face = fi;
+    e->g.gid = gid;
+    e->g.advance = (float)adv * sc;
+    e->g.w = b.w;
+    e->g.h = b.h;
+    e->g.x = b.left;
+    e->g.y = (int)floor((double)((float)sf_ascent(f) * sc + (float)b.top) + 0.5);
+    if (b.w == 0 || b.h == 0) e->g.x = e->g.y = 0;
+    if ((long)b.w * b.h > 0) {
+        e->alpha = (unsigned char *)mm_alloc((long)b.w * b.h);
+        if (!e->alpha) return FO_ENOMEM;
+        memcpy(e->alpha, fg_buf, (size_t)((long)b.w * b.h));
+    }
+    e->g.alpha = e->alpha;
+    return 0;
+}
+
+static unsigned long fg_hash(unsigned long cp, int px) {
+    unsigned long h = (cp * 0x9E3779B1UL) ^ ((unsigned long)px * 0x85EBCA77UL);
+    h ^= h >> 15;
+    h *= 0x2C1B3C6DUL;
+    h ^= h >> 12;
+    return h & 0xFFFFFFFFUL;
+}
+
+/* slot of (cp, px) in the table, or of the empty slot where it would go */
+static long fg_slot(const fg_set *s, unsigned long cp, int px) {
+    long i = (long)(fg_hash(cp, px) & (unsigned long)s->tmask);
+    for (;;) {
+        long v = s->tab[i];
+        if (v == 0) return i;
+        if (s->ent[v - 1].cp == cp && s->ent[v - 1].px == px) return i;
+        i = (i + 1) & s->tmask;
+    }
+}
+
+/* remove slot I, shifting later members of its probe run back (no tombstones) */
+static void fg_unslot(fg_set *s, long i) {
+    long j = i;
+    s->tab[i] = 0;
+    for (;;) {
+        long k, v;
+        j = (j + 1) & s->tmask;
+        v = s->tab[j];
+        if (v == 0) return;
+        k = (long)(fg_hash(s->ent[v - 1].cp, s->ent[v - 1].px) & (unsigned long)s->tmask);
+        /* move v to i when its home k is not cyclically within (i, j] */
+        if ((i <= j) ? (k <= i || k > j) : (k <= i && k > j)) {
+            s->tab[i] = v;
+            s->tab[j] = 0;
+            i = j;
+        }
+    }
+}
+
+/* Glyph for CP at PX. 1 and *G filled when a source has it; 0 when none has (G holds the cell
+   width only); FO_* on error. */
+int fg_glyph(fg_set *s, unsigned long cp, int px, fg_glyph_t *g) {
+    fg_entry *e;
+    long slot, idx;
+    int r;
+    if (!s || !g) return FO_EINVAL;
+    if (px < 1 || px > FG_MAX_PX || cp > 0x10FFFF) return FO_ERANGE;
+    memset(g, 0, sizeof(*g));
+    slot = fg_slot(s, cp, px);
+    if (s->tab[slot]) {
+        e = &s->ent[s->tab[slot] - 1];
+        s->hits++;
+        *g = e->g;
+        return e->found;
+    }
+    s->misses++;
+    idx = s->head;
+    e = &s->ent[idx];
+    if (s->count == s->cap) {
+        fg_unslot(s, fg_slot(s, e->cp, e->px));
+        if (e->alpha) mm_free(e->alpha);
+        s->evictions++;
+        s->count--;
+    }
+    memset(e, 0, sizeof(*e));
+    e->cp = cp;
+    e->px = px;
+    r = fg_render(s, e);
+    if (r < 0) {
+        if (e->alpha) mm_free(e->alpha);
+        memset(e, 0, sizeof(*e));
+        return r;
+    }
+    s->count++;
+    s->tab[fg_slot(s, cp, px)] = idx + 1;
+    s->head = (s->head + 1) % s->cap;
+    *g = e->g;
+    return e->found;
+}
+
+/* Cache counters: hits, misses, evictions and resident entries. */
+void fg_stats(const fg_set *s, long *hits, long *misses, long *evictions, long *entries) {
+    if (hits) *hits = s ? s->hits : 0;
+    if (misses) *misses = s ? s->misses : 0;
+    if (evictions) *evictions = s ? s->evictions : 0;
+    if (entries) *entries = s ? s->count : 0;
+}
