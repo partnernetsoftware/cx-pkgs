@@ -5,6 +5,7 @@
 | `textx.width` | 0.1.0 | M1 implemented (G8) |
 | `vt.parse` | 0.1.0 | M1 implemented (G7) |
 | `vt.screen` | 0.1.0 | M1 implemented (G7) |
+| `vt.screen` combining marks (M2a) | 0.2.0 | M2a implemented |
 | grapheme clusters, VS16, ZWJ, reflow | - | M2, not started |
 
 Design accepted by 2:cc for cx v0.5.136 (G7 and G8). Author 2:omp-cc2.
@@ -22,7 +23,8 @@ third-party code. It touches no OS facility: input is a byte buffer, output is t
 - No rendering, fonts, selection, hyperlinks (OSC 8), sixel/kitty graphics, DCS payload meaning.
 - No reflow of wrapped lines on resize (rows and columns are cut or padded, like `vt100`).
 - No 8-bit C1 controls: input is UTF-8, bytes 0x80-0x9F are UTF-8 continuation bytes.
-- No grapheme clustering beyond one combining mark per cell. Known limits until M2: a VS16
+- No grapheme clustering beyond combining marks in a cell (M1 kept one mark per cell; M2a below
+  keeps as many as the reference). Known limits until M2: a VS16
   (U+FE0F) after a narrow emoji does not widen it, and ZWJ sequences occupy one cell per
   emoji (the width each code point has on its own).
 
@@ -100,7 +102,8 @@ the six UCD files in DIR (developer step; the files are not committed, their sha
 ### vt.screen
 
 ```c
-typedef struct { unsigned cp, cp2; unsigned fg, bg; unsigned short attr; unsigned char width; } vt_cell;
+typedef struct { unsigned cp; unsigned fg, bg; unsigned short attr; unsigned char width, pad;
+                 unsigned short mk, pad2; } vt_cell;               /* mk: M2a mark pool index */
 vt_screen *vt_screen_new(int rows, int cols, int scrollback);   /* 0 on bad size or no memory */
 void vt_screen_free(vt_screen *s);
 void vt_screen_feed(vt_screen *s, const void *buf, long len);
@@ -164,6 +167,96 @@ disagree.
 
 Red first: the T commit carries the tests and API stubs that do nothing, so every behaviour case
 fails; F carries the implementation.
+
+## M2a: combining marks
+
+Approved by 2:cc (MiniCon M2/M3, cx v0.5.136 train). A cell keeps every combining mark the
+reference keeps, instead of one.
+
+### Behaviour (the reference's observable behaviour)
+
+- A character of width 0 is appended to the cell before the cursor (the left half when that cell
+  is the right half of a wide character; the last cell of the previous row when the cursor is
+  in column 0 of a row that the previous one wrapped into). An empty cell first gets a space.
+- A mark is appended only while the cell text (base and marks, UTF-8) is shorter than
+  `VT_CELL_APPEND_BELOW` = 18 bytes, so a cell holds at most `VT_CELL_TEXT_MAX` = 21 bytes. These
+  two numbers are what `vtref` shows, measured black-box on records whose text is 17, 18, 19 and
+  21 bytes before one more mark (kept, dropped, dropped, dropped); they are named constants, not
+  derived from the reference's code. A dropped mark is counted in `vt_screen_dropped` (the
+  reference counts nothing).
+- Writing a base character into a cell, erasing it, or blanking it as the other half of a wide
+  character removes its marks; moving cells (ICH, DCH, IL, DL, scrolling, scrollback, resize,
+  alternate screen) keeps them.
+
+### Data structure
+
+`vt_cell` stays 20 bytes: `cp2` (4 bytes) becomes `mk` (a 16-bit index, 0 for no marks) and 2
+bytes of padding. Each screen has its own mark pool: entry `i` holds the marks of a cell as UTF-8
+(at most `VT_CELL_TEXT_MAX - 1` = 20 bytes, since the base takes at least one), and equal mark
+sequences share one entry (a hash table finds them). At most `VT_MARKS_MAX` = 65535 entries. The
+pool and its table are allocated on the first mark, so a screen that never sees one pays nothing;
+a full pool takes 65535 x 24 bytes plus a 128 KiB table, about 1.7 MB.
+
+When an entry is needed and the pool is full, the screen scans the primary and alternate grids
+and the scrollback, keeps the entries some cell uses, renumbers them and rewrites the cells'
+indices (their text does not change). If that frees nothing the mark is dropped and counted.
+After a scan that frees fewer than `VT_MARKS_MAX / 16` entries the next scan waits for that many
+further misses, so an input that keeps the pool full of live entries cannot force a scan per
+mark.
+
+Memory, per cell: columns x (primary rows + alternate rows + scrollback lines) x cell size. At the
+caps (1000 columns, 1000 + 1000 rows, 100000 scrollback lines) that is 1000 x 102000 x 20 B =
+2.04 GB, unchanged by M2a; an inline 21-byte text per cell (36-byte cells) would make it 3.67 GB.
+A common 200 x 50 screen with 10000 lines of scrollback is 40 MB (72 MB with 36-byte cells). That
+is why the marks live in the pool.
+
+### API
+
+```c
+int  vt_cell_marks(const vt_screen *s, const vt_cell *c, unsigned *out, int cap); /* count; CAP stored */
+long vt_cell_text(const vt_screen *s, const vt_cell *c, char *out, long cap);    /* base and marks */
+```
+
+`vt_screen_row_text` writes each cell's base and marks. The cell no longer has `cp2`; there was
+no caller outside `pkgs/vt`.
+
+`vt_screen_resize` is all or nothing: it makes every allocation (both grids and every scrollback
+row) before it changes anything, so on `VT_ENOMEM` the screen is as it was. Before M2a a failed
+scrollback row allocation kept that row at the old width (and a failed second grid left the first
+resized) while the screen took the new size, so a later read past the old width was out of
+bounds; a pool reclaim scans every row at the screen width and would have written there
+(found by 2:omp-cc1 in review). `vt_test_fail_alloc(n)` (tests only) makes the n-th allocation of
+`vt.screen` fail and returns how many were made since the previous call; every allocation goes
+through one function for this.
+
+### Tests
+
+- `marks_family` (reference grids in `families.txt`): bases narrow, wide, three-byte, four-byte, an
+  empty cell and column 0, x marks of 2, 3 and 4 bytes and a mix, x 1 to 12 marks; the cap edge at
+  17 and 18 bytes for a narrow and a wide base and at 21 bytes; and two marks and twelve marks in
+  25 contexts (pending wrap, no autowrap, after a narrow or wide wrap, on a wide character,
+  overwritten, either half of a wide character overwritten, ICH, DCH, ECH, EL, SU, SD, IL, DL, an
+  SGR change, the alternate screen, scrolling off the top and inside a region, after BS, column 0).
+- API cases: 21 bytes kept and the next mark dropped with `vt_screen_dropped` + 1; the counts;
+  short output buffers; empty cells and wide halves; scrollback and resize; the pool reclaiming
+  (a cell rewritten with all 65536 two-mark sequences while the other cells' text stays byte for
+  byte the same, nothing dropped) and the pool full of live entries (a new sequence dropped and
+  counted, every other cell unchanged).
+- Resize under allocation failure: every allocation of a resize made to fail in turn gives
+  `VT_ENOMEM` with the size and every row (scrollback included) unchanged, and the retry equals a
+  resize that never failed; a failed scrollback row allocation while the columns grow, then a pool
+  reclaim over every row, leaves the other rows unchanged.
+- Mutants killed (recorded in the commit): the append limit 17 or 19 instead of 18; the old,
+  partial resize.
+
+### Provenance (clean room)
+
+The behaviour above is taken from `vtref` output only. Before 2:cc's clean-room ruling (2026-12-17,
+during the design of this step) the author had read about 80 lines of MiniCon's
+`third_party/vt100/src/cell.rs` (the cell's `set` and `append`) and about 150 lines of
+`screen.rs` (`text`, how a zero-width character is placed); nothing of it was read afterwards.
+The implementation keeps its own structure (a shared pool and a 16-bit index instead of a fixed
+in-cell buffer) and was reviewed for independence by 2:omp-cc1 before it merged.
 
 ## Later (M2, not this lane)
 
