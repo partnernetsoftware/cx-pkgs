@@ -7,12 +7,22 @@
  * 3. vm.pcboot: a synthetic bzImage (setup header per boot.rst) lays out kernel, zero page fields,
  *    command line, initrd (2 MiB aligned, below initrd_addr_max), E820, framebuffer screen_info,
  *    identity page tables and GDT, and the long-mode register state; bad headers are refused.
+ * 4. vm.virtio + vm.vblk + vm.vinput: a driver written here (MMIO registers, feature
+ *    negotiation, split queues in a fake guest memory) reads and writes sectors of a temp image,
+ *    gets the disk id, sees -IOERR past the end, reads the input config (name, EV_BITS, ABS_INFO)
+ *    and receives tablet/keyboard events; malformed chains set NEEDS_RESET.
  * The KVM paths run in .github/workflows/vm-kvm.yml on a runner with /dev/kvm. */
 #pragma cx use vm.uart
 #pragma cx use vm.cpio
 #pragma cx use vm.pcboot
 #pragma cx use vm.kvm
+#pragma cx use vm.virtio
+#pragma cx use vm.vblk
+#pragma cx use vm.vinput
 #pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
 
 static int cv_pass, cv_fail;
 
@@ -235,12 +245,183 @@ static void cv_boot(void) {
     mm_free(k);
 }
 
+/* ---- a tiny virtio driver over fake guest memory ---- */
+static unsigned char cv_gm[1 << 20];
+static int cv_irq_level;
+
+static unsigned char *cv_mem(void *ud, uint64_t gpa, uint64_t n) {
+    (void)ud;
+    if (gpa + n > sizeof cv_gm || gpa + n < gpa) return 0;
+    return cv_gm + gpa;
+}
+
+static void cv_irq(void *ud, vio_dev *d, int level) {
+    (void)ud;
+    (void)d;
+    cv_irq_level = level;
+}
+
+enum { CV_DESC = 0x1000, CV_AVAIL = 0x2000, CV_USED = 0x3000, CV_QN = 8 };
+
+static void cv_w16(uint64_t a, uint32_t v) { cv_wr16(cv_gm + a, v); }
+
+static void cv_desc(int i, uint64_t addr, uint32_t len, int flags, int next) {
+    unsigned char *e = cv_gm + CV_DESC + 16 * i;
+    cv_wr32(e, (uint32_t)addr);
+    cv_wr32(e + 4, (uint32_t)(addr >> 32));
+    cv_wr32(e + 8, len);
+    cv_wr16(e + 12, (uint32_t)flags);
+    cv_wr16(e + 14, (uint32_t)next);
+}
+
+static uint16_t cv_avail_idx;
+
+static void cv_kick(vio_dev *d, int head) {
+    cv_w16(CV_AVAIL + 4 + 2 * (cv_avail_idx % CV_QN), (uint32_t)head);
+    cv_avail_idx++;
+    cv_w16(CV_AVAIL + 2, cv_avail_idx);
+    vio_mmio_write(d, 0x050, 0, 4);
+}
+
+static uint32_t cv_used_len(int k) { return cv_rd32(cv_gm + CV_USED + 4 + 8 * k + 4); }
+static uint32_t cv_used_idx(void) { return cv_gm[CV_USED + 2] | (cv_gm[CV_USED + 3] << 8); }
+
+/* the driver side of device setup (spec 3.1.1), queue 0 or Q */
+static int cv_setup(vio_dev *d, int q) {
+    uint32_t f1;
+    memset(cv_gm, 0, 0x4000);
+    cv_avail_idx = 0;
+    d->ud = 0;
+    d->mem = cv_mem;
+    d->irq = cv_irq;
+    if (vio_mmio_read(d, 0, 4) != 0x74726976 || vio_mmio_read(d, 4, 4) != 2) return 0;
+    vio_mmio_write(d, 0x070, 0, 4);
+    vio_mmio_write(d, 0x070, 1 | 2, 4);
+    vio_mmio_write(d, 0x014, 1, 4);
+    f1 = vio_mmio_read(d, 0x010, 4);
+    if (!(f1 & 1)) return 0; /* VERSION_1 */
+    vio_mmio_write(d, 0x024, 1, 4);
+    vio_mmio_write(d, 0x020, 1, 4);
+    vio_mmio_write(d, 0x070, 1 | 2 | 8, 4);
+    if (!(vio_mmio_read(d, 0x070, 4) & 8)) return 0;
+    vio_mmio_write(d, 0x030, (uint32_t)q, 4);
+    if (vio_mmio_read(d, 0x034, 4) < CV_QN) return 0;
+    vio_mmio_write(d, 0x038, CV_QN, 4);
+    vio_mmio_write(d, 0x080, CV_DESC, 4);
+    vio_mmio_write(d, 0x090, CV_AVAIL, 4);
+    vio_mmio_write(d, 0x0a0, CV_USED, 4);
+    vio_mmio_write(d, 0x044, 1, 4);
+    vio_mmio_write(d, 0x070, 1 | 2 | 8 | 4, 4);
+    return 1;
+}
+
+static vbk_dev cv_blk;
+static vin_dev cv_in;
+
+static void cv_virtio(void) {
+    char dir[256], img[300];
+    static unsigned char disk[64 * 512];
+    unsigned char *rd;
+    int i;
+    cv_ok(sy_mkdtemp(sy_tmpdir(), "cxvm-", dir, sizeof dir) == 0, "virtio tmpdir");
+    snprintf(img, sizeof img, "%s/disk.img", dir);
+    for (i = 0; i < (int)sizeof disk; i++) disk[i] = (unsigned char)(i / 512 + 1);
+    cv_ok(sy_write_file(img, disk, sizeof disk, 0644) == 0, "virtio image");
+    cv_ok(vbk_open(&cv_blk, img, 0) == 0, "vblk open");
+    cv_ok(cv_blk.sectors == 64 && vio_mmio_read(&cv_blk.vio, 0x100, 4) == 64 && vio_mmio_read(&cv_blk.vio, 8, 4) == 2,
+          "vblk capacity and id");
+    cv_ok(cv_setup(&cv_blk.vio, 0), "vblk driver setup");
+    /* read sectors 3..4 into two segments */
+    cv_wr32(cv_gm + 0x5000, 0);
+    cv_wr32(cv_gm + 0x5004, 0);
+    cv_wr32(cv_gm + 0x5008, 3);
+    cv_wr32(cv_gm + 0x500c, 0);
+    cv_desc(0, 0x5000, 16, 1, 1);
+    cv_desc(1, 0x6000, 512, 1 | 2, 2);
+    cv_desc(2, 0x7000, 512, 1 | 2, 3);
+    cv_desc(3, 0x5100, 1, 2, 0);
+    cv_gm[0x5100] = 0xee;
+    cv_kick(&cv_blk.vio, 0);
+    cv_ok(cv_used_idx() == 1 && cv_gm[0x5100] == 0 && cv_used_len(0) == 1025, "vblk read status");
+    cv_ok(cv_gm[0x6000] == 4 && cv_gm[0x61ff] == 4 && cv_gm[0x7000] == 5, "vblk read data");
+    cv_ok(cv_irq_level == 1 && (vio_mmio_read(&cv_blk.vio, 0x060, 4) & 1), "vblk irq raised");
+    vio_mmio_write(&cv_blk.vio, 0x064, 1, 4);
+    cv_ok(cv_irq_level == 0, "vblk irq acked");
+    /* write sector 10 */
+    cv_wr32(cv_gm + 0x5000, 1);
+    cv_wr32(cv_gm + 0x5008, 10);
+    memset(cv_gm + 0x6000, 0xab, 512);
+    cv_desc(0, 0x5000, 16, 1, 1);
+    cv_desc(1, 0x6000, 512, 1, 2);
+    cv_desc(2, 0x5100, 1, 2, 0);
+    cv_kick(&cv_blk.vio, 0);
+    cv_ok(cv_used_idx() == 2 && cv_gm[0x5100] == 0, "vblk write status");
+    /* get id */
+    cv_wr32(cv_gm + 0x5000, 8);
+    cv_desc(0, 0x5000, 16, 1, 1);
+    cv_desc(1, 0x6000, 20, 1 | 2, 2);
+    cv_desc(2, 0x5100, 1, 2, 0);
+    cv_kick(&cv_blk.vio, 0);
+    cv_ok(cv_used_idx() == 3 && memcmp(cv_gm + 0x6000, "cx-qemu-disk", 12) == 0, "vblk get id");
+    /* read past the end */
+    cv_wr32(cv_gm + 0x5000, 0);
+    cv_wr32(cv_gm + 0x5008, 64);
+    cv_desc(0, 0x5000, 16, 1, 1);
+    cv_desc(1, 0x6000, 512, 1 | 2, 2);
+    cv_desc(2, 0x5100, 1, 2, 0);
+    cv_kick(&cv_blk.vio, 0);
+    cv_ok(cv_used_idx() == 4 && cv_gm[0x5100] == 1, "vblk read past end is IOERR");
+    /* a chain pointing outside guest memory */
+    cv_desc(0, 0x7fffffff0ULL, 16, 0, 0);
+    cv_kick(&cv_blk.vio, 0);
+    cv_ok((vio_mmio_read(&cv_blk.vio, 0x070, 4) & 64) != 0, "bad chain sets NEEDS_RESET");
+    vbk_close(&cv_blk);
+    rd = 0;
+    {
+        int64_t n = 0;
+        cv_ok(sy_read_file(img, &rd, &n, 1 << 20) == 0 && n == (int64_t)sizeof disk && rd[10 * 512] == 0xab &&
+                  rd[11 * 512 - 1] == 0xab && rd[11 * 512] == 12,
+              "vblk write reached the file");
+        if (rd) mm_free(rd);
+    }
+    sy_remove_all(dir);
+
+    /* virtio-input tablet */
+    vin_init(&cv_in, 1);
+    cv_ok(vio_mmio_read(&cv_in.vio, 8, 4) == 18, "vinput id");
+    vio_mmio_write(&cv_in.vio, 0x100, 1, 1);
+    cv_ok(vio_mmio_read(&cv_in.vio, 0x102, 1) == 14 && memcmp(cv_in.vio.cfg + 8, "cx-qemu tablet", 14) == 0, "vinput name");
+    vio_mmio_write(&cv_in.vio, 0x100, 0x11, 1);
+    vio_mmio_write(&cv_in.vio, 0x101, 3, 1);
+    cv_ok(vio_mmio_read(&cv_in.vio, 0x102, 1) == 1 && (cv_in.vio.cfg[8] & 3) == 3, "vinput EV_ABS bits");
+    vio_mmio_write(&cv_in.vio, 0x100, 0x12, 1);
+    vio_mmio_write(&cv_in.vio, 0x101, 0, 1);
+    cv_ok(vio_mmio_read(&cv_in.vio, 0x10c, 4) == 32767, "vinput ABS_INFO max");
+    cv_ok(cv_setup(&cv_in.vio, 0), "vinput driver setup");
+    for (i = 0; i < 4; i++) cv_desc(i, 0x8000 + 8 * i, 8, 2, 0);
+    cv_ok(vin_move(&cv_in, 799, 0, 800, 600) == 0, "vinput move");
+    for (i = 0; i < 4; i++) {
+        cv_w16(CV_AVAIL + 4 + 2 * i, (uint32_t)i);
+    }
+    cv_avail_idx = 4;
+    cv_w16(CV_AVAIL + 2, 4);
+    vio_mmio_write(&cv_in.vio, 0x050, 0, 4);
+    cv_ok(cv_used_idx() == 3, "vinput 3 events delivered");
+    cv_ok(cv_gm[0x8000] == 3 && cv_gm[0x8002] == 0 && cv_rd32(cv_gm + 0x8004) == 32767, "vinput ABS_X right edge");
+    cv_ok(cv_gm[0x8008] == 3 && cv_gm[0x800a] == 1 && cv_rd32(cv_gm + 0x800c) == 0, "vinput ABS_Y top");
+    cv_ok(cv_gm[0x8010] == 0 && cv_rd32(cv_gm + 0x8014) == 0, "vinput SYN");
+    cv_ok(vin_ascii_code('A') == (30 | 0x100) && vin_ascii_code('a') == 30 && vin_ascii_code('\n') == 28 &&
+              vin_ascii_code('?') == (53 | 0x100) && vin_ascii_code(0x7f) == 0,
+          "vinput US layout");
+}
+
 int main(void) {
     cv_ok(sizeof(vmk_regs) == 144 && sizeof(vmk_sregs) == 312 && sizeof(vmk_seg) == 24 && sizeof(vmk_cpuid_entry) == 40,
           "kvm struct sizes");
     cv_uart();
     cv_cpio();
     cv_boot();
+    cv_virtio();
     printf("CHECK_VM pass=%d fail=%d\n", cv_pass, cv_fail);
     return cv_fail ? 1 : 0;
 }

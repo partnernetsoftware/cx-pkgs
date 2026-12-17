@@ -6,9 +6,12 @@
 | --- | --- | --- | --- | --- | --- |
 | [`vm.cpio`](#vmcpio) | `#pragma cx use vm.cpio` | 0.1.0 | - | - | newc cpio writer for Linux initramfs images (cx-qemu) |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.1.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu) |
-| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.1.0 | vm.kvm,vm.uart,vm.pcboot,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM: RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
+| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.1.0 | vm.kvm,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM: RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
 | [`vm.uart`](#vmuart) | `#pragma cx use vm.uart` | 0.1.0 | - | - | 16550A UART device model: loopback probe, FIFO id, THR-empty and RX interrupts (cx-qemu) |
+| [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option (cx-qemu) |
+| [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu) |
+| [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.0 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
 
 ## vm.cpio
 
@@ -441,7 +444,7 @@ int vmp_create(vmp_pc *pc, long mem_mb)
 
 Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU.
 
-[source](../../../pkgs/vm/pc.cx#L97)
+[source](../../../pkgs/vm/pc.cx#L105)
 
 ### vmp_destroy
 
@@ -451,7 +454,7 @@ void vmp_destroy(vmp_pc *pc)
 
 Release the vCPU, VM, RAM and /dev/kvm.
 
-[source](../../../pkgs/vm/pc.cx#L131)
+[source](../../../pkgs/vm/pc.cx#L139)
 
 ### vmp_fb_enable
 
@@ -463,7 +466,7 @@ Add a W x H 32-bit linear framebuffer at VMP_FB_GPA (its own memory slot, dirty-
 on, so a change can be detected without comparing pixels). Call before vmp_boot_linux, which
 describes it to the kernel as a VESA LFB (simplefb / simpledrm / vesafb take it over).
 
-[source](../../../pkgs/vm/pc.cx#L148)
+[source](../../../pkgs/vm/pc.cx#L156)
 
 ### vmp_fb_rgba
 
@@ -473,7 +476,7 @@ int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst)
 
 Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes).
 
-[source](../../../pkgs/vm/pc.cx#L169)
+[source](../../../pkgs/vm/pc.cx#L177)
 
 ### vmp_fb_dirty
 
@@ -483,7 +486,18 @@ long vmp_fb_dirty(vmp_pc *pc)
 
 Number of framebuffer pages written since the last call (KVM dirty log; clears it), or -errno.
 
-[source](../../../pkgs/vm/pc.cx#L188)
+[source](../../../pkgs/vm/pc.cx#L196)
+
+### vmp_add_virtio
+
+```c
+int vmp_add_virtio(vmp_pc *pc, vio_dev *d)
+```
+
+Attach virtio device D (vm.virtio) as the next virtio-mmio slot; before vmp_boot_linux, which
+lists the slots on the kernel command line (virtio_mmio.device=4K@ADDR:IRQ). Slot index or -E2BIG.
+
+[source](../../../pkgs/vm/pc.cx#L236)
 
 ### vmp_boot_linux
 
@@ -493,7 +507,7 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
 
 Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry.
 
-[source](../../../pkgs/vm/pc.cx#L210)
+[source](../../../pkgs/vm/pc.cx#L247)
 
 ### vmp_boot_real
 
@@ -503,7 +517,7 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)
 
 Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off).
 
-[source](../../../pkgs/vm/pc.cx#L241)
+[source](../../../pkgs/vm/pc.cx#L288)
 
 ### vmp_com2_send
 
@@ -514,7 +528,7 @@ int vmp_com2_send(vmp_pc *pc, const void *p, long n)
 Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
 0, -ENOMEM, or -E2BIG past 64 MiB queued.
 
-[source](../../../pkgs/vm/pc.cx#L296)
+[source](../../../pkgs/vm/pc.cx#L343)
 
 ### vmp_run
 
@@ -524,7 +538,7 @@ int vmp_run(vmp_pc *pc, long ms)
 
 Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/pc.cx#L416)
+[source](../../../pkgs/vm/pc.cx#L463)
 
 ### Constants and types
 
@@ -652,3 +666,268 @@ Guest OUT of V to register REG (0..7).
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `vmu_uart` | type | `typedef struct vmu_uart` |  |
+
+## vm.vblk
+
+Source: [`pkgs/vm/vblk.cx`](../../../pkgs/vm/vblk.cx)
+
+virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option (cx-qemu)
+
+### vbk_open
+
+```c
+int vbk_open(vbk_dev *b, const char *path, int readonly)
+```
+
+Open the raw image PATH (size a multiple of 512) as a virtio-blk device.
+
+[source](../../../pkgs/vm/vblk.cx#L112)
+
+### vbk_close
+
+```c
+void vbk_close(vbk_dev *b)
+```
+
+[source](../../../pkgs/vm/vblk.cx#L135)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `vbk_dev` | type | `typedef struct vbk_dev` |  |
+
+## vm.vinput
+
+Source: [`pkgs/vm/vinput.cx`](../../../pkgs/vm/vinput.cx)
+
+virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu)
+
+### vin_flush
+
+```c
+void vin_flush(vin_dev *k)
+```
+
+Deliver queued events into the eventq buffers the driver posted, at most 32 at a time.
+
+[source](../../../pkgs/vm/vinput.cx#L109)
+
+### vin_init
+
+```c
+void vin_init(vin_dev *k, int tablet)
+```
+
+Set up K as a keyboard (TABLET 0) or an absolute tablet (1).
+
+[source](../../../pkgs/vm/vinput.cx#L128)
+
+### vin_event
+
+```c
+int vin_event(vin_dev *k, int type, int code, int value)
+```
+
+Queue one input event; -ENOSPC when the queue is full (the event is dropped and counted).
+
+[source](../../../pkgs/vm/vinput.cx#L140)
+
+### vin_key
+
+```c
+int vin_key(vin_dev *k, int code, int down)
+```
+
+[source](../../../pkgs/vm/vinput.cx#L156)
+
+### vin_move
+
+```c
+int vin_move(vin_dev *k, long x, long y, long w, long h)
+```
+
+Pointer to pixel (X, Y) of a W x H screen (tablet).
+
+[source](../../../pkgs/vm/vinput.cx#L163)
+
+### vin_button
+
+```c
+int vin_button(vin_dev *k, int btn, int down)
+```
+
+[source](../../../pkgs/vm/vinput.cx#L175)
+
+### vin_wheel
+
+```c
+int vin_wheel(vin_dev *k, int clicks)
+```
+
+[source](../../../pkgs/vm/vinput.cx#L177)
+
+### vin_ascii_code
+
+```c
+int vin_ascii_code(int ch)
+```
+
+Key code for ASCII CH (US layout) with 0x100 set when shift is held; 0 when there is none.
+
+[source](../../../pkgs/vm/vinput.cx#L194)
+
+### vin_type_char
+
+```c
+int vin_type_char(vin_dev *k, int ch)
+```
+
+Press and release the key(s) for one ASCII character; -EINVAL when it has no key.
+
+[source](../../../pkgs/vm/vinput.cx#L216)
+
+### vin_key_code
+
+```c
+int vin_key_code(const char *name, long n)
+```
+
+Key code for a key name (case-insensitive: "ctrl", "Return", "F4", "Page_Down", or one
+unshifted US-layout character such as "s" or "/"), or 0.
+
+[source](../../../pkgs/vm/vinput.cx#L242)
+
+### vin_combo
+
+```c
+int vin_combo(vin_dev *k, const char *combo)
+```
+
+Press a combination such as "ctrl+shift+t" or "alt+F4": every key down in order, then up in
+reverse. -EINVAL when a part is not a key name (nothing is queued then).
+
+[source](../../../pkgs/vm/vinput.cx#L259)
+
+### vin_flush_some
+
+```c
+void vin_flush_some(vin_dev *k, int max)
+```
+
+Deliver at most MAX queued events (pacing for the guest's input readers).
+
+[source](../../../pkgs/vm/vinput.cx#L280)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `VIN_EV_SYN` | const | `VIN_EV_SYN = 0` |  |
+| `VIN_BTN_LEFT` | const | `VIN_BTN_LEFT = 0x110` |  |
+| `VIN_REL_WHEEL` | const | `VIN_REL_WHEEL = 8` |  |
+| `VIN_KEY_LEFTSHIFT` | const | `VIN_KEY_LEFTSHIFT = 42` |  |
+| `VIN_QCAP` | const | `VIN_QCAP = 4096` |  |
+| `vin_dev` | type | `typedef struct vin_dev` |  |
+| `vin_name` | type | `typedef struct vin_name` |  |
+
+## vm.virtio
+
+Source: [`pkgs/vm/virtio.cx`](../../../pkgs/vm/virtio.cx)
+
+virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu)
+
+### vio_init
+
+```c
+void vio_init(vio_dev *d, uint32_t id, int nq, uint64_t features)
+```
+
+Prepare D as device ID with NQ queues and FEATURES; config bytes go in d->cfg[0..cfg_n).
+
+[source](../../../pkgs/vm/virtio.cx#L73)
+
+### vio_config_changed
+
+```c
+void vio_config_changed(vio_dev *d)
+```
+
+Set the config-change interrupt (after the model changed d->cfg).
+
+[source](../../../pkgs/vm/virtio.cx#L96)
+
+### vio_mmio_read
+
+```c
+uint32_t vio_mmio_read(vio_dev *d, uint32_t off, int size)
+```
+
+[source](../../../pkgs/vm/virtio.cx#L102)
+
+### vio_mmio_write
+
+```c
+void vio_mmio_write(vio_dev *d, uint32_t off, uint32_t v, int size)
+```
+
+[source](../../../pkgs/vm/virtio.cx#L127)
+
+### vio_pop
+
+```c
+int vio_pop(vio_dev *d, int qi, vio_chain *c)
+```
+
+Take the next available descriptor chain of queue QI into C.
+1 when there was one, 0 when the ring is empty, -EINVAL on a malformed chain (the device is
+then flagged NEEDS_RESET as the spec asks).
+
+[source](../../../pkgs/vm/virtio.cx#L194)
+
+### vio_push
+
+```c
+void vio_push(vio_dev *d, int qi, const vio_chain *c, uint32_t written)
+```
+
+Return chain C to the driver with WRITTEN bytes written, and raise the used-buffer interrupt.
+
+[source](../../../pkgs/vm/virtio.cx#L248)
+
+### vio_chain_read
+
+```c
+long vio_chain_read(const vio_chain *c, long off, void *dst, long n)
+```
+
+Copy N bytes at byte offset OFF of the driver-readable segments of C into DST; bytes copied.
+
+[source](../../../pkgs/vm/virtio.cx#L267)
+
+### vio_chain_write
+
+```c
+long vio_chain_write(const vio_chain *c, long off, const void *src, long n)
+```
+
+Copy N bytes from SRC to byte offset OFF of the device-writable segments of C; bytes copied.
+
+[source](../../../pkgs/vm/virtio.cx#L286)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `VIO_MAXQ` | const | `VIO_MAXQ = 4` |  |
+| `VIO_QMAX` | const | `VIO_QMAX = 256` |  |
+| `VIO_MAXSEG` | const | `VIO_MAXSEG = 64` |  |
+| `VIO_CFG_MAX` | const | `VIO_CFG_MAX = 256` |  |
+| `VIO_DESC_NEXT` | const | `VIO_DESC_NEXT = 1` |  |
+| `VIO_DESC_WRITE` | const | `VIO_DESC_WRITE = 2` |  |
+| `VIO_STATUS_FAILED` | const | `VIO_STATUS_FAILED = 128` |  |
+| `VIO_STATUS_NEEDS_RESET` | const | `VIO_STATUS_NEEDS_RESET = 64` |  |
+| `vio_queue` | type | `typedef struct vio_queue` |  |
+| `vio_seg` | type | `typedef struct vio_seg` |  |
+| `vio_chain` | type | `typedef struct vio_chain` |  |
+| `vio_dev` | type | `typedef struct vio_dev` |  |

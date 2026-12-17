@@ -16,6 +16,7 @@
  *   int  vmp_create(vmp_pc *pc, long mem_mb)
  *   int  vmp_boot_linux(vmp_pc *pc, kernel, kn, initrd, in, cmdline)
  *   int  vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)   real-mode code at 0x1000
+ *   int  vmp_add_virtio(vmp_pc *pc, vio_dev *d)   virtio-mmio slot (blk, input, ...) before booting
  *   int  vmp_fb_enable(vmp_pc *pc, w, h)   32-bit framebuffer at 0xd0000000 (before booting)
  *   int  vmp_fb_rgba(pc, dst) / long vmp_fb_dirty(pc)   screenshot pixels / pages changed
  *   int  vmp_run(vmp_pc *pc, long ms)       run until a stop or MS elapsed (0 = no limit)
@@ -26,6 +27,7 @@
 #pragma cx use vm.kvm
 #pragma cx use vm.uart
 #pragma cx use vm.pcboot
+#pragma cx use vm.virtio
 #pragma cx use sys.syscall
 #pragma cx use sys.sig
 #pragma cx use sys.fs
@@ -39,7 +41,8 @@ enum {
     VMP_STOP_ERROR = 4     /* entry failure, internal error or unhandled exit: see pc->why */
 };
 
-enum { VMP_LOW_MAX_MB = 3072, VMP_TICK_MS = 20, VMP_FB_SLOT = 2 };
+enum { VMP_LOW_MAX_MB = 3072, VMP_TICK_MS = 20, VMP_FB_SLOT = 2, VMP_MAX_VIO = 8 };
+#define VMP_VIO_BASE 0xd8000000ULL
 #define VMP_FB_GPA 0xd0000000ULL
 
 typedef struct vmp_pc {
@@ -64,9 +67,14 @@ typedef struct vmp_pc {
     uint32_t fb_w, fb_h, fb_stride;
     long fb_n;
     int out_fd;            /* serial output is also written here when >= 0 */
+    vio_dev *vio[VMP_MAX_VIO]; /* virtio-mmio devices at VMP_VIO_BASE + i * 4 KiB */
+    int nvio;
     long exits;
     char why[160];
 } vmp_pc;
+
+/* legacy PIC lines with nothing on them in this machine */
+static const int vmp_vio_irqs[VMP_MAX_VIO] = {5, 6, 7, 9, 10, 11, 14, 15};
 
 static volatile int vmp_ticks;
 
@@ -206,6 +214,35 @@ long vmp_fb_dirty(vmp_pc *pc) {
     return n;
 }
 
+/* guest-physical [GPA, GPA+N) as a host pointer, or 0 when it is not all inside RAM */
+static unsigned char *vmp_mem(void *ud, uint64_t gpa, uint64_t n) {
+    vmp_pc *pc = (vmp_pc *)ud;
+    if (gpa + n < gpa) return 0;
+    if (gpa + n <= pc->ram_low) return pc->ram + gpa;
+    if (gpa >= (1ULL << 32) && gpa - (1ULL << 32) + n <= pc->ram_high) return pc->ram + pc->ram_low + (gpa - (1ULL << 32));
+    return 0;
+}
+
+static void vmp_vio_irq(void *ud, vio_dev *d, int level) {
+    vmp_pc *pc = (vmp_pc *)ud;
+    int i;
+    for (i = 0; i < pc->nvio; i++) {
+        if (pc->vio[i] == d) vmk_irq_line(&pc->vm, vmp_vio_irqs[i], level);
+    }
+}
+
+/* Attach virtio device D (vm.virtio) as the next virtio-mmio slot; before vmp_boot_linux, which
+   lists the slots on the kernel command line (virtio_mmio.device=4K@ADDR:IRQ). Slot index or -E2BIG. */
+int vmp_add_virtio(vmp_pc *pc, vio_dev *d) {
+    if (!pc || !d) return -EINVAL;
+    if (pc->nvio >= VMP_MAX_VIO) return -E2BIG;
+    d->ud = pc;
+    d->mem = vmp_mem;
+    d->irq = vmp_vio_irq;
+    pc->vio[pc->nvio] = d;
+    return pc->nvio++;
+}
+
 /* Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry. */
 int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsigned char *initrd, long in,
                    const char *cmdline) {
@@ -222,6 +259,16 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
     s.initrd = initrd;
     s.initrd_n = in;
     s.cmdline = cmdline;
+    if (pc->nvio) {
+        static char vmp_cl[2048];
+        int at, i;
+        at = snprintf(vmp_cl, sizeof vmp_cl, "%s", cmdline ? cmdline : "");
+        for (i = 0; i < pc->nvio && at < (int)sizeof vmp_cl; i++)
+            at += snprintf(vmp_cl + at, sizeof vmp_cl - (size_t)at, " virtio_mmio.device=4K@0x%llx:%d",
+                           (unsigned long long)(VMP_VIO_BASE + (uint64_t)i * 4096), vmp_vio_irqs[i]);
+        if (at >= (int)sizeof vmp_cl) return -E2BIG;
+        s.cmdline = vmp_cl;
+    }
     if (pc->fb) {
         s.fb.base = VMP_FB_GPA;
         s.fb.width = pc->fb_w;
@@ -456,8 +503,23 @@ int vmp_run(vmp_pc *pc, long ms) {
             continue;
         }
         if (reason == VMK_EXIT_MMIO) {
-            /* no MMIO devices yet: reads see all ones, writes are dropped */
-            if (!vmk_mmio_is_write(&pc->cpu)) memset(vmk_mmio_data(&pc->cpu), 0xff, 8);
+            uint64_t a = vmk_mmio_addr(&pc->cpu);
+            int len = vmk_mmio_len(&pc->cpu), wr = vmk_mmio_is_write(&pc->cpu), k;
+            unsigned char *md = vmk_mmio_data(&pc->cpu);
+            uint64_t slot = (a - VMP_VIO_BASE) / 4096;
+            if (a >= VMP_VIO_BASE && slot < (uint64_t)pc->nvio && len >= 1 && len <= 4) {
+                vio_dev *vd = pc->vio[slot];
+                uint32_t off = (uint32_t)((a - VMP_VIO_BASE) % 4096), v = 0;
+                if (wr) {
+                    for (k = 0; k < len; k++) v |= (uint32_t)md[k] << (8 * k);
+                    vio_mmio_write(vd, off, v, len);
+                } else {
+                    v = vio_mmio_read(vd, off, len);
+                    for (k = 0; k < len; k++) md[k] = (unsigned char)(v >> (8 * k));
+                }
+            } else if (!wr) {
+                memset(md, 0xff, 8); /* nothing there: open bus */
+            }
             continue;
         }
         if (reason == VMK_EXIT_INTR || reason == VMK_EXIT_IRQ_WINDOW_OPEN) continue;
