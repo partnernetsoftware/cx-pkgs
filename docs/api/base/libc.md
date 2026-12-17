@@ -459,17 +459,9 @@ than INT_MAX returns -1.
 int vsnprintf(char *dst, size_t cap, const char *fmt, va_list ap)
 ```
 
-std/libc/snprintf.cx -- Portable L1 snprintf (shared by x86_64 and arm64 backends).
-A real variadic function: arguments are read with va_arg by the conversion's type, so a
-caller compiled for the platform va_list ABI and this body agree on every target.
-Conversions: d i u x X o c s p %; flags - 0 + space #; width and precision (also *); length
-hh h l ll z j t.  %p prints 0x and lower-case hex, (nil) for NULL (as glibc).  Any other
-conversion (f e g a n ...) stops the formatting there: the output ends before it and the
-length so far is returned, so no later argument is read with the wrong type.  Padding and
-precision zeros are counted, not buffered, so any width and precision work; a result longer
-than INT_MAX returns -1.
+vsnprintf -- the formatter over a va_list; snprintf below is its variadic front end.
 
-[source](../../../std/libc/snprintf.cx#L10)
+[source](../../../std/libc/snprintf.cx#L12)
 
 ### snprintf
 
@@ -477,7 +469,7 @@ than INT_MAX returns -1.
 int snprintf(char *dst, size_t cap, const char *fmt, ...)
 ```
 
-[source](../../../std/libc/snprintf.cx#L127)
+[source](../../../std/libc/snprintf.cx#L129)
 
 ## libc.sscanf
 
