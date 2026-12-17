@@ -4606,14 +4606,9 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/te
 int sy_pipe_listen(const char *name)
 ```
 
-Named pipes (MiniCon G3): NAME is the full \\.\pipe\NAME path. The fds read, write, close
-and poll like any other; sy_fd_nonblock makes accept and read return -EAGAIN.
-sy_pipe_listen: a listener fd, -EADDRINUSE when another process holds NAME, -EINVAL for a name
-that is no pipe path. sy_pipe_accept: the next client's fd. sy_pipe_connect: a client fd,
-waiting up to MS while every instance is busy (-ENOENT, -ETIMEDOUT). -ENOSYS off Windows,
-where unix sockets do this job.
+Listen on the Windows named pipe NAME (the full \\.\pipe\NAME path); -ENOSYS on Linux and macOS, where unix sockets do this job. The fds read, write, close and poll like any other; sy_fd_nonblock makes accept and read return -EAGAIN. -EADDRINUSE when another process holds NAME, -EINVAL for a name that is no pipe path (MiniCon G3).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L880)
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L875)
 
 ### sy_pipe_accept
 
@@ -4621,7 +4616,9 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-wi
 int sy_pipe_accept(int lfd)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L881)
+Accept the next client on a sy_pipe_listen fd (Windows); -ENOSYS on Linux and macOS.
+
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L877)
 
 ### sy_pipe_connect
 
@@ -4629,7 +4626,9 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-wi
 int sy_pipe_connect(const char *name, int ms)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L882)
+Connect to the Windows named pipe NAME, waiting up to MS while every instance is busy (-ENOENT, -ETIMEDOUT); -ENOSYS on Linux and macOS.
+
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L879)
 
 ### sy_win_slot_poll
 
@@ -4639,4 +4638,4 @@ int sy_win_slot_poll(const int *fds, const short *events, short *revents, int n,
 
 sy_poll's Windows half for pseudo-console and pipe fds; see sy_win_slot_poll_os.
 
-Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L884)
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-winpipe.cx` · [source](../../../std/sys/winbridge.cx#L881)
