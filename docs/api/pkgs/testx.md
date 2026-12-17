@@ -6,7 +6,7 @@ Guide: [`pkgs/testx/README.md`](../../../pkgs/testx/README.md)
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`testx.check`](#testxcheck) | `#pragma cx use testx.check` | 0.2.11 | - | - | Minimal assertion and test check helper |
+| [`testx.check`](#testxcheck) | `#pragma cx use testx.check` | 0.2.12 | - | - | Minimal assertion and test check helper |
 
 ## testx.check
 
@@ -223,7 +223,7 @@ int tk_write(const char *dir, const char *rel, const char *text)
 
 DIR/REL := TEXT, parent directories made; 0 or -errno
 
-[source](../../../pkgs/testx/check.cx#L223)
+[source](../../../pkgs/testx/check.cx#L235)
 
 ### tk_cases_init
 
@@ -231,7 +231,7 @@ DIR/REL := TEXT, parent directories made; 0 or -errno
 void tk_cases_init(int argc, char **argv)
 ```
 
-[source](../../../pkgs/testx/check.cx#L235)
+[source](../../../pkgs/testx/check.cx#L247)
 
 ### tk_case
 
@@ -239,7 +239,7 @@ void tk_cases_init(int argc, char **argv)
 int tk_case(const char *name)
 ```
 
-[source](../../../pkgs/testx/check.cx#L241)
+[source](../../../pkgs/testx/check.cx#L253)
 
 ### tk_cleanup
 
@@ -252,7 +252,7 @@ A program built into the directory may stay locked for a moment after it exited 
 keeps the image open while a scanner reads it), so the removal is tried up to 20 times,
 100 ms apart, before it counts as failed.
 
-[source](../../../pkgs/testx/check.cx#L278)
+[source](../../../pkgs/testx/check.cx#L290)
 
 ### tk_end
 
@@ -260,7 +260,7 @@ keeps the image open while a scanner reads it), so the removal is tried up to 20
 int tk_end(const char *marker, const char *extra)
 ```
 
-[source](../../../pkgs/testx/check.cx#L299)
+[source](../../../pkgs/testx/check.cx#L311)
 
 ### Constants and types
 
