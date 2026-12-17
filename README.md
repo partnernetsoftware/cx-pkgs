@@ -2,11 +2,11 @@
 
 English | [中文](README_zh.md)
 
-`partnernetsoftware/cx-pkgs` is the registry and source home for **extension library packages** of the `.cx` ecosystem. It is decoupled from the compiler repository `unisacc` and versions on its own.
+`partnernetsoftware/cx-pkgs` is the registry and source home for **extension library packages** of the `.cx` ecosystem. It is decoupled from the compiler repository [`cx`](https://github.com/partnernetsoftware/cx) and versions on its own.
 
 ## Layers
 
-- **L0 core packages** (not in this repo): built into `unisacc.com` (`sys.*`, `text.*`, `mem.*`).
+- **L0 core packages** (`std/` in this repo): the standard library of `cx.com` (`sys.*`, `text.*`, `mem.*`), pinned by cx's `std.lock.tsv`.
 - **L1 official standard extensions** (this repo, `pkgs/`, domain-neutral building blocks):
   - `http.*`: `httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` (TLS 1.3 with ALPN) / `h2client` (RFC 9113 client connection, byte in/byte out; used by the `httpc` pool) / `httpc` / `https` / `pageclass`
   - `crypto.*`: `bn` / `ct` / `sha256` / `b64` / `der` / `aes` / `gcm` / `chacha20poly1305` / `hkdf` / `x25519` / `p256` / `rsa` / `x509` / `record` / `tls13` (migrated from `unisacc` `ext/crypto`; `tls13` and `x509` are the ones `http.tlsconn` and `http.x509chain` stand on), plus `bech32` (BIP-173) and `scrypt` (RFC 7914 scrypt and PBKDF2-HMAC-SHA-256), used by `apps/cxvault`
@@ -369,8 +369,8 @@ form.
 
 ## Mirror & Scope Rules
 
-- **`std/`** is a byte-identical upstream mirror of `unisacc/cx/` (`sys`, `mem`, `text`, `core`, `stream`).
-- **`pkgs/fsx`** (and migrated `pkgs/{os,path,net,textx,sysx}`) are byte-identical mirrors of `unisacc/ext/*` for MIG-CD pin verification; do not edit mirrored files in place for new features — add new capabilities in separate packages (e.g. `pkgs/fsxplus`).
+- **`std/`** is the upstream of the core library packages (`sys`, `mem`, `text`, `core`, `stream`), the standard library of `cx.com`; cx pins one commit of this repository in `std.lock.tsv`.
+- **`pkgs/fsx`** (and migrated `pkgs/{os,path,net,textx,sysx}`) keep the shape they had when they came from the retired `unisacc`; add new capabilities in separate packages (e.g. `pkgs/fsxplus`).
 - All `cxroot.tsv` entries resolve strictly inside this repository (`std/` and `pkgs/`, no `..`).
 
 ## Using the packages in a project (no compiler changes)
@@ -403,16 +403,11 @@ full SHA; the row may land in a later commit of the same push.
 
 See [docs/LAYERS.md](docs/LAYERS.md) for tiers and admission rules.
 
-## Migrated extension packages (`unisacc` pins planned for v0.1.17 / MIG-CD)
+## Packages migrated from `unisacc`
 
-The following extension packages are mirrored from `unisacc/ext/` and are **planned to be pinned** in `unisacc` for `v0.1.17` (MIG-CD, not yet landed; currently `unisacc` pins only `argx`, `sqlite`, and `tsvx`) via `build/ext-package-pins.tsv`, `build/ext-package-files/<pkg>.tsv`, and `tools/ext-package-pin.cx`:
-
-- **`pkgs/os`** (`osx.cx`, `utc.cx`): OS helpers and UTC time utilities. Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=chain` to `ext/os` via `build/ext-package-pins.tsv` and `build/ext-package-files/os.tsv`.
-- **`pkgs/path`** (`path.cx`): Portable path manipulation helpers. Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=chain` to `ext/path` via `build/ext-package-pins.tsv` and `build/ext-package-files/path.tsv`.
-- **`pkgs/net`** (`addr.cx`, `sock.cx`, `tcp.cx`, `udp.cx`, `unix.cx`, `resolve.cx`, `httpd.cx`, plus `ws.cx` and `check-ws.cx`): Core networking primitives, HTTP server, and WebSocket support. Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=chain` to `ext/net` via `build/ext-package-pins.tsv` and `build/ext-package-files/net.tsv`.
-- **`pkgs/fsx`** (`fs.cx`, plus `120000` symlink `path -> ../path`): Extended filesystem helpers. Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=chain` to `ext/fsx` via `build/ext-package-pins.tsv` and `build/ext-package-files/fsx.tsv`.
-- **`pkgs/textx`** (`build.cx`, `chunked.cx`, `inflate.cx`, `isotime.cx`, `json.cx`, `num.cx`, `regex.cx`): Text, JSON, HTTP chunked, inflate, ISO-8601 time, numeric, and regex utilities; `deflate` stays in `unisacc` core and is not part of `pkgs/textx`. Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=chain` to `ext/textx` via `build/ext-package-pins.tsv` and `build/ext-package-files/textx.tsv`.
-- **`pkgs/sysx`** (`childdepth.cx`, `exec.cx`, `linuxns.cx`, `processcore.cx`, `process.cx`, `process_group.cx`, `process_group_osx.cx`, `reaper.cx`, `run.cx`, `trace.cx`, `README.md`): Process, namespace, and execution helpers (11 regular files). Planned `unisacc` pin (`v0.1.17` MIG-CD): `scope=kernel` to `ext/sysx` via `build/ext-package-pins.tsv` and `build/ext-package-files/sysx.tsv`; the 6 local alias symlinks stay local in `unisacc/ext/sysx` and are excluded from this repository and the pin manifest.
+`pkgs/{os,path,net,fsx,textx,sysx}` and `pkgs/crypto` came from `unisacc/ext/`. `unisacc` is retired
+and archived (replaced by [cx](https://github.com/partnernetsoftware/cx)); the `v0.1.17` MIG-CD pin
+plan for these packages ended with it. They are ordinary cx-pkgs packages now.
 
 ## Known issues in earlier versions
 

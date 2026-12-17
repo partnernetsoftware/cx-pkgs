@@ -2,6 +2,8 @@
 
 Chinese version: [STD_VS_PKGS_DESIGN_zh.md](STD_VS_PKGS_DESIGN_zh.md).
 
+> **Note (2026-12-17):** `unisacc` is retired and archived; [cx](https://github.com/partnernetsoftware/cx) replaced it. Read `unisacc.com` below as `cx.com`; the `unisacc/cx/` mirror no longer exists (cx pins `std/` via `std.lock.tsv`). Kept as the design record.
+
 ## 1. Architecture Overview
 
 `cx-pkgs` separates library code into two tiers:

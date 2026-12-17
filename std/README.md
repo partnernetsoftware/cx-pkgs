@@ -1,21 +1,20 @@
 # `std/` -- Core Library Packages Upstream
 
-`std/` is the upstream source of the core library packages (`sys`, `mem`, `text`, `core`, `stream`) that are compiled into `unisacc.com`. The corresponding `cx/` directory in `unisacc` is a byte-for-byte mirror of `std/`.
+`std/` is the upstream source of the core library packages (`sys`, `mem`, `text`, `core`, `stream`) that make up the standard library of `cx.com`. [cx](https://github.com/partnernetsoftware/cx) pins one commit of this repository in `std.lock.tsv`. (The old `unisacc/cx/` mirror was archived with `unisacc`, which cx replaced.)
 
 ## `std/` vs `pkgs/`
 
-- **`std/`**: Core runtime and compiler-closure packages (`sys`, `mem`, `text`, `core`, `stream`). They travel with the `unisacc.com` product closure and are mirrored byte-for-byte into `unisacc/cx/`.
-- **`pkgs/`**: Peripheral packages consumed on demand via explicit pins (`build/ext-package-pins.tsv` in `unisacc`), outside the core product closure.
+- **`std/`**: Core runtime and compiler-closure packages (`sys`, `mem`, `text`, `core`, `stream`). cx pins them by commit in `std.lock.tsv`.
+- **`pkgs/`**: Peripheral packages consumed on demand via `cxroot.tsv`, outside the standard library.
 
 ## Change Workflow
 
-1. Make all edits in `cx-pkgs/std/` first.
-2. Sync the updated files byte-for-byte into the `unisacc/cx/` mirror via the pin/sync flow.
-3. Never edit the `unisacc/cx/` mirror directly; direct edits cause mirror drift and fail verification.
+1. Make all edits in `cx-pkgs/std/`.
+2. cx bumps `std.lock.tsv` to the new commit and ships it in its next release.
 
 ## Symlink Convention
 
-`std/text/mem` and `std/core/mem` are tracked as git mode `120000` symlinks pointing to `../mem`, matching `cx/text/mem` and `cx/core/mem` in `unisacc`. Keep these symlinks intact when mirroring or verifying.
+`std/text/mem` and `std/core/mem` are tracked as git mode `120000` symlinks pointing to `../mem`. Keep these symlinks intact.
 
 ## Checks
 

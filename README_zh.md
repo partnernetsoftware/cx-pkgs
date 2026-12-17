@@ -2,11 +2,11 @@
 
 [English](README.md) | 中文
 
-`partnernetsoftware/cx-pkgs` 是面向 `.cx` 生态的**扩展应用库包注册表与源码托管仓**（与编译器主仓 `unisacc` 解耦，独立版本演进）。
+`partnernetsoftware/cx-pkgs` 是面向 `.cx` 生态的**扩展应用库包注册表与源码托管仓**（与编译器主仓 [`cx`](https://github.com/partnernetsoftware/cx) 解耦，独立版本演进）。
 
 ## 分层定位
 
-- **L0 核心库包**（不在本仓）：内置于 `unisacc.com`（`sys.*`、`text.*`、`mem.*`）。
+- **L0 核心库包**（本仓 `std/`）：作为 `cx.com` 的标准库（`sys.*`、`text.*`、`mem.*`），由 cx 的 `std.lock.tsv` 钉版本。
 - **L1 官方标准扩展包**（本仓 `pkgs/`，领域无关通用件）：
   - `http.*`：`httperr` / `httpurl` / `httpsse` / `x509chain` / `tlsconn` / `httpc` / `https` / `pageclass`
   - `net.*`：`ws`（RFC 6455 WebSocket）
@@ -187,8 +187,8 @@ ERE 由 `pkgs/regex` 提供（`rx_compile_ere`，最左最长匹配）。按字�
 
 ## 镜像与范围规则
 
-- **`std/`** 是 `unisacc/cx/` 的逐字节上游镜像（`sys`、`mem`、`text`、`core`、`stream`）。
-- **`pkgs/fsx`**（及迁移包 `pkgs/{os,path,net,textx,sysx}`）为 `unisacc/ext/*` 的逐字节镜像，供 MIG-CD pin 校验；新增能力一律放进独立新包（如 `pkgs/fsxplus`），不原地改动镜像文件。
+- **`std/`** 是 `cx.com` 标准库的核心库包（`sys`、`mem`、`text`、`core`、`stream`）上游；cx 用 `std.lock.tsv` 钉本仓一个提交。
+- **`pkgs/fsx`**（及迁移包 `pkgs/{os,path,net,textx,sysx}`）保持从已下架的 `unisacc` 迁来时的形态；新增能力一律放进独立新包（如 `pkgs/fsxplus`）。
 - `cxroot.tsv` 全部路径严格落在仓内（`std/` 与 `pkgs/`，不含 `..`）。
 
 ## 项目接入方式（零侵入编译器）
@@ -215,20 +215,14 @@ R	log	../cx-pkgs/pkgs/log
 
 ## `std/` 核心库包上游
 
-`std/` 存放编译进 `unisacc.com` 产品闭包的核心库包（`sys`、`mem`、`text`、`core`、`stream`）上游源码，`unisacc` 仓的 `cx/` 目录为其逐字节镜像。详细英文说明见 [std/README.md](std/README.md)。
+`std/` 存放 `cx.com` 标准库的核心库包（`sys`、`mem`、`text`、`core`、`stream`）上游源码，cx 由 `std.lock.tsv` 钉版本。详细英文说明见 [std/README.md](std/README.md)。
 
-- **与 `pkgs/` 的区别**：`pkgs/` 为按需 pin 的外围扩展包；`std/` 随 `unisacc.com` 产品闭包发布并逐字节镜像至 `unisacc/cx/`。
-- **改动流程**：所有改动必须先在 `std/` 完成，再同步至 `unisacc/cx/` 镜像；不得直接修改镜像。
-- **符号链接约定**：`std/text/mem` 与 `std/core/mem` 保留 git 模式 `120000` 符号链接，指向 `../mem`（与 `unisacc/cx/` 一致）。
-- **检查位置**：当前不随 `std/` 发布 `check-*.cx`，现有测试批仍保留在 `unisacc` 仓的 `tools/check-*.cx` 与 `tests/`。
+- **与 `pkgs/` 的区别**：`pkgs/` 为按需 pin 的外围扩展包；`std/` 是 `cx.com` 的标准库，由 cx 钉版本。
+- **改动流程**：改动在 `std/` 完成，cx 更新 `std.lock.tsv` 后随下个版本发布。（旧的 `unisacc/cx/` 镜像已随 unisacc 下架封存。）
+- **符号链接约定**：`std/text/mem` 与 `std/core/mem` 保留 git 模式 `120000` 符号链接，指向 `../mem`。
+- **检查位置**：见 [std/README.md](std/README.md) 的 Checks 一节。
 
-## 迁移自 `unisacc` 的扩展包与 pin 计划（`v0.1.17` / MIG-CD）
+## 迁移自 `unisacc` 的扩展包
 
-以下扩展包镜像自 `unisacc/ext/`，**计划于 `v0.1.17`（MIG-CD）落库 pin**（尚未落库；当前 `unisacc` 仅 pin 了 `argx`、`sqlite`、`tsvx`），届时由 `build/ext-package-pins.tsv`、`build/ext-package-files/<pkg>.tsv` 及 `tools/ext-package-pin.cx` 离线校验：
-
-- **`pkgs/os`**（`osx.cx`、`utc.cx`）：OS 辅助与 UTC 时间工具。计划于 `v0.1.17`（MIG-CD）以 `scope=chain` pin 至 `ext/os`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/os.tsv`）。
-- **`pkgs/path`**（`path.cx`）：跨平台路径处理工具。计划于 `v0.1.17`（MIG-CD）以 `scope=chain` pin 至 `ext/path`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/path.tsv`）。
-- **`pkgs/net`**（`addr.cx`、`sock.cx`、`tcp.cx`、`udp.cx`、`unix.cx`、`resolve.cx`、`httpd.cx`，以及 `ws.cx`、`check-ws.cx`）：基础网络原语、HTTP 服务端与 WebSocket 支持。计划于 `v0.1.17`（MIG-CD）以 `scope=chain` pin 至 `ext/net`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/net.tsv`）。
-- **`pkgs/fsx`**（`fs.cx`，含 `120000` 符号链接 `path -> ../path`）：扩展文件系统工具。计划于 `v0.1.17`（MIG-CD）以 `scope=chain` pin 至 `ext/fsx`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/fsx.tsv`）。
-- **`pkgs/textx`**（`build.cx`、`chunked.cx`、`inflate.cx`、`isotime.cx`、`json.cx`、`num.cx`、`regex.cx`）：文本、JSON、HTTP 分块、inflate、ISO-8601 时间、数值与正则工具；`deflate` 留在 `unisacc` core，不在 `pkgs/textx` 中。计划于 `v0.1.17`（MIG-CD）以 `scope=chain` pin 至 `ext/textx`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/textx.tsv`）。
-- **`pkgs/sysx`**（`childdepth.cx`、`exec.cx`、`linuxns.cx`、`processcore.cx`、`process.cx`、`process_group.cx`、`process_group_osx.cx`、`reaper.cx`、`run.cx`、`trace.cx`、`README.md`）：进程、命名空间与执行辅助（11 个常规文件）。计划于 `v0.1.17`（MIG-CD）以 `scope=kernel` pin 至 `ext/sysx`（`build/ext-package-pins.tsv` 与 `build/ext-package-files/sysx.tsv`）；6 个本地 alias 符号链接保留在 `unisacc/ext/sysx` 本地，不入本仓也不入 pin 清单。
+`pkgs/{os,path,net,fsx,textx,sysx}` 与 `pkgs/crypto` 来自 `unisacc/ext/`。`unisacc` 已下架封存（由
+[cx](https://github.com/partnernetsoftware/cx) 取代），这些包的 `v0.1.17` MIG-CD pin 计划随之终止，现为普通 cx-pkgs 包。

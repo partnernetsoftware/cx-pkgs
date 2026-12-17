@@ -2,6 +2,8 @@
 
 英文原版：[STD_VS_PKGS_DESIGN.md](STD_VS_PKGS_DESIGN.md)。
 
+> **说明（2026-12-17）**：`unisacc` 已下架封存，由 [cx](https://github.com/partnernetsoftware/cx) 取代。下文 `unisacc.com` 请读作 `cx.com`；`unisacc/cx/` 镜像已不存在（cx 以 `std.lock.tsv` 钉 `std/`）。本文保留为设计记录。
+
 ## 1. 架构概述
 
 `cx-pkgs` 将库代码划分为两层：
