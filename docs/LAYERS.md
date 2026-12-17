@@ -47,7 +47,7 @@ CLI ports may be registered in `index.tsv` under the `port.*` namespace.
 ## Canonical packages and known exceptions
 
 - **Regex**: `regex.regex` (`pkgs/regex/regex.cx`) is the canonical regex package; `textx.regex` is legacy and scheduled for convergence (no breaking removal without a migration plan).
-- **JSON**: `json.json` (`pkgs/json/json.cx`) is the canonical JSON package; `textx.json` is legacy and scheduled for convergence.
+- **JSON**: `json.json` (`pkgs/json/json.cx`) is the one JSON package. `textx.json` was retired in its favour (same `js_val` API; see `facts/retired-modules.tsv`, kept retired by `tools/check-retired-modules.cx`).
 - **CSV**: `pkgs/glob/csv.cx` currently resides under `glob/` for historical reasons; a dedicated `csv` domain package is planned.
 - **`apps/ujs/` purity exemption**: `apps/ujs/` carries a documented long-term exemption in `tools/check-purity.cx` for its own non-`.cx` corpus/frontend assets and build scripts; all other directories follow strict `.cx`-only code purity.
 - **`sqlite.db` FFI dependency**: `pkgs/sqlite/db.cx` dynamically loads the host system `libsqlite` via `sys.ffi` (unlike pure-`.cx` packages).

@@ -131,7 +131,7 @@ Common calls (all targets):
 | time | `sy_now_ms()` (wall), `sy_mono_ns()` (elapsed, deadlines) |
 | text | `tx_len`, `tx_find`, `tx_eq`, `tx_trim`, `tx_to_i64`, `tx_snprintf` |
 | memory | `mm_alloc`, `mm_zalloc`, `mm_free`, `mem.grow`, `mem.map`, `mem.arena` |
-| JSON | `json.json`: `js_doc_init`, `js_parse`, `js_obj_get`, `js_arr_get`, `js_print`, `js_doc_free` |
+| JSON | `json.json`: `js_parse` (or `js_parse_ex` for caps and exact number text), `js_get`, `js_at`, `js_str`, `js_num`, `js_emit`, `js_free` |
 | argv options | `argx.args` (`ax_parse`, `ax_usage`) |
 | HTTP(S) | `http.httpc` (HTTP/1.1, TLS 1.3, pool, HTTP/2) |
 | tests in this repo | `testx.check` (`tk_ok`, `tk_end`, `tk_run`, `tk_scratch`) |

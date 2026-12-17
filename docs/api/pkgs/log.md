@@ -4,7 +4,7 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`log.errormon`](#logerrormon) | `#pragma cx use log.errormon` | 0.1.0 | - | `pkgs/log/check-errormon.cx` | Severity classifier, alert-level mapper, and JSONL error logger |
+| [`log.errormon`](#logerrormon) | `#pragma cx use log.errormon` | 0.1.1 | - | `pkgs/log/check-errormon.cx` | Severity classifier, alert-level mapper, and JSONL error logger |
 | [`log.log`](#loglog) | `#pragma cx use log.log` | 0.1.0 | - | `pkgs/log/check-log.cx` | Structured logging (text/JSON, levels, KV fields, buffer and callback sinks) |
 
 ## log.errormon

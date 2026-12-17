@@ -7,7 +7,7 @@ A function's doc is the comment block directly above its definition; the first s
 its summary. Machine index for search: [`index.tsv`](index.tsv). Searchable online at
 https://openc99.com/docs/.
 
-Totals: 40 packages, 214 modules, 1771 functions, 711 with a doc comment.
+Totals: 40 packages, 213 modules, 1767 functions, 712 with a doc comment.
 
 | Package | Modules | Functions | Documented |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ Totals: 40 packages, 214 modules, 1771 functions, 711 with a doc comment.
 | [pkgs/glob](pkgs/glob.md) | 2 | 10 | 6 |
 | [pkgs/http](pkgs/http.md) | 10 | 81 | 40 |
 | [pkgs/ignore](pkgs/ignore.md) | 1 | 8 | 0 |
-| [pkgs/json](pkgs/json.md) | 1 | 6 | 0 |
+| [pkgs/json](pkgs/json.md) | 1 | 34 | 6 |
 | [pkgs/kv](pkgs/kv.md) | 1 | 24 | 3 |
 | [pkgs/log](pkgs/log.md) | 2 | 15 | 2 |
 | [pkgs/mail](pkgs/mail.md) | 1 | 7 | 3 |
@@ -40,7 +40,7 @@ Totals: 40 packages, 214 modules, 1771 functions, 711 with a doc comment.
 | [pkgs/stream](pkgs/stream.md) | 1 | 15 | 0 |
 | [pkgs/sysx](pkgs/sysx.md) | 10 | 42 | 29 |
 | [pkgs/testx](pkgs/testx.md) | 1 | 24 | 10 |
-| [pkgs/textx](pkgs/textx.md) | 8 | 71 | 12 |
+| [pkgs/textx](pkgs/textx.md) | 7 | 39 | 7 |
 | [pkgs/toml](pkgs/toml.md) | 2 | 13 | 0 |
 | [pkgs/tsvx](pkgs/tsvx.md) | 3 | 25 | 9 |
 | [pkgs/url](pkgs/url.md) | 1 | 7 | 0 |

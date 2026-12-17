@@ -6,84 +6,309 @@ Guide: [`pkgs/json/README.md`](../../../pkgs/json/README.md)
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`json.json`](#jsonjson) | `#pragma cx use json.json` | 0.1.0 | mem.heap,mem.bytes,text.text | `pkgs/json/check-json.cx` | Bounded JSON parser and emitter (depth/node caps, byte-offset errors, big numbers, unicode escapes) |
+| [`json.json`](#jsonjson) | `#pragma cx use json.json` | 0.2.0 | mem.heap,mem.bytes,text.num | `pkgs/json/check-json.cx` | The JSON package: strict RFC 8259 parser to a js_val tree (exact number text, depth and node caps, byte-offset errors), emitter, builders and editing |
 
 ## json.json
 
 Source: [`pkgs/json/json.cx`](../../../pkgs/json/json.cx)
 
-Bounded JSON parser and emitter (depth/node caps, byte-offset errors, big numbers, unicode escapes)
+The JSON package: strict RFC 8259 parser to a js_val tree (exact number text, depth and node caps, byte-offset errors), emitter, builders and editing
 
-bounded JSON parser and emitter (prefix js_).
-
-Explicit depth cap (JS_MAX_DEPTH = 64) and node cap; errors include byte offset.
-Preserves raw number text (supports arbitrarily large numbers without float loss),
-decodes JSON string escapes including \uXXXX to UTF-8, and preserves duplicate object keys.
-Zero libc, no global mutable state; caller owns JsDoc (js_doc_init / js_doc_free).
-
-### js_doc_init
+### js_free
 
 ```c
-int js_doc_init(JsDoc *doc, int max_nodes)
+void js_free(js_val *v)
 ```
 
-[source](../../../pkgs/json/json.cx#L50)
+[source](../../../pkgs/json/json.cx#L97)
 
-### js_doc_free
+### js_parse_ex
 
 ```c
-void js_doc_free(JsDoc *doc)
+js_val *js_parse_ex(const char *text, long len, int flags, int max_depth, long max_nodes, char *err, long errcap)
 ```
 
-[source](../../../pkgs/json/json.cx#L61)
+[source](../../../pkgs/json/json.cx#L305)
 
 ### js_parse
 
 ```c
-int js_parse(JsDoc *doc, const char *src, long len, char *err, long errcap)
+js_val *js_parse(const char *text, long len, char *err, long errcap)
 ```
 
-[source](../../../pkgs/json/json.cx#L414)
+[source](../../../pkgs/json/json.cx#L319)
 
-### js_obj_get
+### js_parse_keepdup
 
 ```c
-int js_obj_get(const JsDoc *doc, int obj_id, const char *key)
+js_val *js_parse_keepdup(const char *text, long len, char *err, long errcap)
 ```
 
-[source](../../../pkgs/json/json.cx#L431)
+[source](../../../pkgs/json/json.cx#L320)
 
-### js_arr_get
+### js_num_text
 
 ```c
-int js_arr_get(const JsDoc *doc, int arr_id, int idx)
+const char *js_num_text(const js_val *v, long *len)
 ```
 
-[source](../../../pkgs/json/json.cx#L445)
+Source text of a number parsed with JS_NUMTEXT (NUL-terminated; LEN may be 0), else 0.
 
-### js_print
+[source](../../../pkgs/json/json.cx#L322)
+
+### js_kind
 
 ```c
-void js_print(const JsDoc *doc, int id, int compact, int depth)
+int js_kind(const js_val *v)
 ```
 
-[source](../../../pkgs/json/json.cx#L479)
+[source](../../../pkgs/json/json.cx#L327)
+
+### js_len
+
+```c
+long js_len(const js_val *v)
+```
+
+[source](../../../pkgs/json/json.cx#L328)
+
+### js_at
+
+```c
+js_val *js_at(const js_val *v, long i)
+```
+
+[source](../../../pkgs/json/json.cx#L334)
+
+### js_key
+
+```c
+const char *js_key(const js_val *v, long i)
+```
+
+Key of member I of an object, or 0.
+
+[source](../../../pkgs/json/json.cx#L339)
+
+### js_getn
+
+```c
+js_val *js_getn(const js_val *v, const char *key, long kn)
+```
+
+Member KEY (first KN bytes) of object V; the last duplicate wins.
+
+[source](../../../pkgs/json/json.cx#L344)
+
+### js_get
+
+```c
+js_val *js_get(const js_val *v, const char *key)
+```
+
+[source](../../../pkgs/json/json.cx#L351)
+
+### js_str
+
+```c
+const char *js_str(const js_val *v)
+```
+
+[source](../../../pkgs/json/json.cx#L357)
+
+### js_str_len
+
+```c
+long js_str_len(const js_val *v)
+```
+
+[source](../../../pkgs/json/json.cx#L358)
+
+### js_num
+
+```c
+double js_num(const js_val *v)
+```
+
+[source](../../../pkgs/json/json.cx#L359)
+
+### js_bool
+
+```c
+int js_bool(const js_val *v)
+```
+
+[source](../../../pkgs/json/json.cx#L360)
+
+### js_path
+
+```c
+js_val *js_path(const js_val *v, const char *path)
+```
+
+Dotted path: "a.b.0.c". A segment of only digits indexes an array; on an object it is a key.
+
+[source](../../../pkgs/json/json.cx#L362)
+
+### js_esc
+
+```c
+int js_esc(char *dst, long cap, const char *s, long n, long *outlen)
+```
+
+Writes S (N bytes) as a JSON string body (no surrounding quotes) to DST, NUL-terminated.
+Returns 1 when everything fit, 0 when truncated (DST holds the longest whole-escape
+prefix), -1 on bad arguments. *OUTLEN (may be 0) gets the bytes written.
+
+[source](../../../pkgs/json/json.cx#L383)
+
+### js_emit
+
+```c
+long js_emit(const js_val *v, unsigned char *out, long cap)
+```
+
+[source](../../../pkgs/json/json.cx#L596)
+
+### js_emit_pretty
+
+```c
+long js_emit_pretty(const js_val *v, unsigned char *out, long cap)
+```
+
+[source](../../../pkgs/json/json.cx#L597)
+
+### js_mk_obj
+
+```c
+js_val *js_mk_obj(void)
+```
+
+[source](../../../pkgs/json/json.cx#L618)
+
+### js_mk_arr
+
+```c
+js_val *js_mk_arr(void)
+```
+
+[source](../../../pkgs/json/json.cx#L619)
+
+### js_mk_num
+
+```c
+js_val *js_mk_num(double d)
+```
+
+[source](../../../pkgs/json/json.cx#L620)
+
+### js_mk_bool
+
+```c
+js_val *js_mk_bool(int b)
+```
+
+[source](../../../pkgs/json/json.cx#L621)
+
+### js_mk_null
+
+```c
+js_val *js_mk_null(void)
+```
+
+[source](../../../pkgs/json/json.cx#L622)
+
+### js_mk_str
+
+```c
+js_val *js_mk_str(const char *s, long n)
+```
+
+[source](../../../pkgs/json/json.cx#L623)
+
+### js_obj_setn
+
+```c
+int js_obj_setn(js_val *o, const char *key, long kn, js_val *child)
+```
+
+[source](../../../pkgs/json/json.cx#L654)
+
+### js_obj_set
+
+```c
+int js_obj_set(js_val *o, const char *key, js_val *child)
+```
+
+[source](../../../pkgs/json/json.cx#L667)
+
+### js_arr_push
+
+```c
+int js_arr_push(js_val *a, js_val *child)
+```
+
+[source](../../../pkgs/json/json.cx#L673)
+
+### js_clone
+
+```c
+js_val *js_clone(const js_val *v)
+```
+
+js_clone(v): deep copy of the whole tree V, or 0 (V is 0, or out of memory: everything allocated so far is
+freed, nothing leaks). Object member order and repeated keys, array order, strings with embedded NUL (slen
+bytes) and number bit patterns (-0, NaN payload) are kept. The clone shares no node and no byte with V:
+free either tree first, then the other. Pair it with js_free.
+
+[source](../../../pkgs/json/json.cx#L685)
+
+### js_obj_putn
+
+```c
+int js_obj_putn(js_val *o, const char *key, long kn, js_val *child)
+```
+
+[source](../../../pkgs/json/json.cx#L720)
+
+### js_obj_put
+
+```c
+int js_obj_put(js_val *o, const char *key, js_val *child)
+```
+
+[source](../../../pkgs/json/json.cx#L730)
+
+### js_obj_deln
+
+```c
+int js_obj_deln(js_val *o, const char *key, long kn)
+```
+
+[source](../../../pkgs/json/json.cx#L736)
+
+### js_obj_del
+
+```c
+int js_obj_del(js_val *o, const char *key)
+```
+
+[source](../../../pkgs/json/json.cx#L747)
+
+### js_assert_tree
+
+```c
+int js_assert_tree(const js_val *v)
+```
+
+[source](../../../pkgs/json/json.cx#L800)
 
 ### Constants and types
 
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
-| `JS_NULL` | const | `JS_NULL = 0` |  |
-| `JS_BOOL` | const | `JS_BOOL = 1` |  |
-| `JS_NUM` | const | `JS_NUM = 2` |  |
-| `JS_STR` | const | `JS_STR = 3` |  |
-| `JS_ARRAY` | const | `JS_ARRAY = 4` |  |
-| `JS_OBJECT` | const | `JS_OBJECT = 5` |  |
-| `JS_MAX_DEPTH` | const | `JS_MAX_DEPTH = 64` |  |
-| `JS_E_SYNTAX` | const | `JS_E_SYNTAX = -1` |  |
-| `JS_E_DEPTH` | const | `JS_E_DEPTH = -2` |  |
-| `JS_E_NOMEM` | const | `JS_E_NOMEM = -3` |  |
-| `JS_E_BADARG` | const | `JS_E_BADARG = -4` |  |
-| `JsNode` | type | `typedef struct JsNode` |  |
-| `JsDoc` | type | `typedef struct JsDoc` |  |
-| `JsParser` | type | `typedef struct JsParser` |  |
+| `js_val` | type | `typedef struct js_val` |  |
+| `js_ps` | type | `typedef struct js_ps` |  |
+| `js_wr` | type | `typedef struct { unsigned char *o; long cap; long w; int over; int bad; } js_wr` |  |
+| `js_big` | type | `typedef struct { unsigned int d[JS_BIGW]; } js_big` |  |
+| `js_atree` | type | `typedef struct { const js_val **a; long n, cap; const js_val *path[JS_MAXDEPTH + 3]; } js_atree` | js_assert_tree(v): debug check of the tree-ownership contract (no allocation inside the tree is touched). |
