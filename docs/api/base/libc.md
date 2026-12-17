@@ -224,7 +224,7 @@ Single handle codec: fd >= 0 -> (FILE*)(long)(fd + 100); stdin=100, stdout=101, 
 FILE *fopen(const char *path, const char *mode)
 ```
 
-[source](../../../std/libc/file_core.cx#L20)
+[source](../../../std/libc/file_core.cx#L21)
 
 ### fdopen
 
@@ -232,7 +232,7 @@ FILE *fopen(const char *path, const char *mode)
 FILE *fdopen(int fd, const char *mode)
 ```
 
-[source](../../../std/libc/file_core.cx#L30)
+[source](../../../std/libc/file_core.cx#L31)
 
 ### fclose
 
@@ -240,7 +240,7 @@ FILE *fdopen(int fd, const char *mode)
 int fclose(FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L36)
+[source](../../../std/libc/file_core.cx#L37)
 
 ### fwrite
 
@@ -248,7 +248,7 @@ int fclose(FILE *f)
 size_t fwrite(const void *ptr, size_t sz, size_t nmemb, FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L42)
+[source](../../../std/libc/file_core.cx#L43)
 
 ### fread
 
@@ -256,7 +256,7 @@ size_t fwrite(const void *ptr, size_t sz, size_t nmemb, FILE *f)
 size_t fread(void *ptr, size_t sz, size_t nmemb, FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L50)
+[source](../../../std/libc/file_core.cx#L52)
 
 ### fgetc
 
@@ -264,7 +264,7 @@ size_t fread(void *ptr, size_t sz, size_t nmemb, FILE *f)
 int fgetc(FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L58)
+[source](../../../std/libc/file_core.cx#L61)
 
 ### getchar
 
@@ -272,7 +272,7 @@ int fgetc(FILE *f)
 int getchar(void)
 ```
 
-[source](../../../std/libc/file_core.cx#L68)
+[source](../../../std/libc/file_core.cx#L71)
 
 ### ungetc
 
@@ -280,7 +280,7 @@ int getchar(void)
 int ungetc(int c, FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L70)
+[source](../../../std/libc/file_core.cx#L73)
 
 ### feof
 
@@ -288,7 +288,7 @@ int ungetc(int c, FILE *f)
 int feof(FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L80)
+[source](../../../std/libc/file_core.cx#L83)
 
 ### clearerr
 
@@ -296,7 +296,7 @@ int feof(FILE *f)
 void clearerr(FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L86)
+[source](../../../std/libc/file_core.cx#L89)
 
 ### rewind
 
@@ -304,7 +304,7 @@ void clearerr(FILE *f)
 void rewind(FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L91)
+[source](../../../std/libc/file_core.cx#L95)
 
 ### fseek
 
@@ -312,7 +312,7 @@ void rewind(FILE *f)
 int fseek(FILE *f, long off, int whence)
 ```
 
-[source](../../../std/libc/file_core.cx#L99)
+[source](../../../std/libc/file_core.cx#L103)
 
 ### ftell
 
@@ -320,7 +320,7 @@ int fseek(FILE *f, long off, int whence)
 long ftell(FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L106)
+[source](../../../std/libc/file_core.cx#L110)
 
 ### ferror
 
@@ -328,7 +328,7 @@ long ftell(FILE *f)
 int ferror(FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L112)
+[source](../../../std/libc/file_core.cx#L116)
 
 ### fputc
 
@@ -336,7 +336,7 @@ int ferror(FILE *f)
 int fputc(int c, FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L114)
+[source](../../../std/libc/file_core.cx#L118)
 
 ### fputs
 
@@ -344,7 +344,7 @@ int fputc(int c, FILE *f)
 int fputs(const char *s, FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L121)
+[source](../../../std/libc/file_core.cx#L127)
 
 ### fgets
 
@@ -352,7 +352,7 @@ int fputs(const char *s, FILE *f)
 char *fgets(char *buf, int n, FILE *f)
 ```
 
-[source](../../../std/libc/file_core.cx#L129)
+[source](../../../std/libc/file_core.cx#L137)
 
 ### remove
 
@@ -360,7 +360,7 @@ char *fgets(char *buf, int n, FILE *f)
 int remove(const char *path)
 ```
 
-[source](../../../std/libc/file_core.cx#L144)
+[source](../../../std/libc/file_core.cx#L152)
 
 ## libc.inttypes
 
