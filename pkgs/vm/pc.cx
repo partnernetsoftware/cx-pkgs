@@ -1,0 +1,348 @@
+#pragma cx module pc
+/* pkgs/vm/pc.cx -- minimal x86_64 PC machine on KVM (vm.pc): RAM, COM1, CMOS clock, reset paths,
+ * and the single-vCPU run loop. Pure .cx over vm.kvm.
+ *
+ * Implements: the PC/AT I/O map a Linux guest touches when booted directly (no firmware):
+ * COM1 16550 at 0x3f8 / IRQ 4 (vm.uart), MC146818 CMOS RTC at 0x70/0x71 (time and date in BCD,
+ * status registers A-D), the 8042 reset line (0xfe to port 0x64) and the PCI reset control register
+ * 0xcf9, PCI configuration mechanism #1 at 0xcf8/0xcfc answering "no device" (all ones), and the
+ * POST port 0x80. The PIC, IOAPIC, LAPIC and PIT live in the kernel (vm.kvm). Written from the
+ * MC146818 and 8042 data sheets, the PCI Local Bus spec 3.0 section 3.2.2.3.2 and the KVM API
+ * document; no QEMU code (cx-qemu plan 7.5).
+ *
+ * Memory: RAM at guest-physical 0 up to 3 GiB, the rest at 4 GiB; optional framebuffer slot.
+ *
+ *   int  vmp_create(vmp_pc *pc, long mem_mb)
+ *   int  vmp_boot_linux(vmp_pc *pc, kernel, kn, initrd, in, cmdline)
+ *   int  vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)   real-mode code at 0x1000
+ *   int  vmp_run(vmp_pc *pc, long ms)       run until a stop or MS elapsed (0 = no limit)
+ *   void vmp_destroy(vmp_pc *pc)
+ *
+ * vmp_run returns a VMP_STOP_* value (>= 0) or -errno; serial output collects in pc->uart.tx
+ * (vmu_tx_take) and goes to pc->out_fd as it arrives when that is >= 0. */
+#pragma cx use vm.kvm
+#pragma cx use vm.uart
+#pragma cx use vm.pcboot
+#pragma cx use sys.syscall
+#pragma cx use sys.sig
+#pragma cx use sys.fs
+#pragma cx use sys.time
+
+enum {
+    VMP_STOP_TIMEOUT = 0,  /* the time limit passed, the guest is still runnable */
+    VMP_STOP_RESET = 1,    /* the guest asked for a reset (8042, 0xcf9, triple fault) */
+    VMP_STOP_POWEROFF = 2, /* the guest powered off (KVM system event) */
+    VMP_STOP_HALT = 3,     /* HLT exit with interrupts off (real-mode tests) */
+    VMP_STOP_ERROR = 4     /* entry failure, internal error or unhandled exit: see pc->why */
+};
+
+enum { VMP_LOW_MAX_MB = 3072, VMP_TICK_MS = 20 };
+
+typedef struct vmp_pc {
+    vmk_sys sys;
+    vmk_vm vm;
+    vmk_vcpu cpu;
+    unsigned char *ram;
+    long ram_n;
+    uint64_t ram_low, ram_high;
+    vmu_uart uart;
+    int uart_irq;          /* last level driven on IRQ 4 */
+    unsigned char cmos_idx;
+    unsigned char cmos[128];
+    uint32_t pci_addr;
+    int out_fd;            /* serial output is also written here when >= 0 */
+    long exits;
+    char why[160];
+} vmp_pc;
+
+static volatile int vmp_ticks;
+
+static void vmp_on_alarm(int sig) {
+    (void)sig;
+    vmp_ticks++;
+}
+
+/* Arm a periodic SIGALRM so KVM_RUN returns (-EINTR) at least every MS milliseconds. */
+static int vmp_timer(long ms) {
+    long itv[4];
+    int r = sy_sig_handle(14 /* SIGALRM */, vmp_on_alarm);
+    if (r < 0) return r;
+    itv[0] = ms / 1000;
+    itv[1] = (ms % 1000) * 1000;
+    itv[2] = itv[0];
+    itv[3] = itv[1];
+    return (int)sy_syscall6(38 /* setitimer, x86_64 */, 0 /* ITIMER_REAL */, (long)itv, 0, 0, 0);
+}
+
+static void vmp_timer_off(void) {
+    long itv[4];
+    memset(itv, 0, sizeof itv);
+    sy_syscall6(38, 0, (long)itv, 0, 0, 0);
+}
+
+/* Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU. */
+int vmp_create(vmp_pc *pc, long mem_mb) {
+    int r;
+    if (!pc || mem_mb < 64 || mem_mb > (1L << 20)) return -EINVAL;
+    memset(pc, 0, sizeof *pc);
+    pc->sys.fd = -1;
+    pc->vm.fd = -1;
+    pc->cpu.fd = -1;
+    pc->out_fd = -1;
+    vmu_init(&pc->uart);
+    r = vmk_open(&pc->sys);
+    if (r < 0) return r;
+    r = vmk_vm_create(&pc->sys, &pc->vm);
+    if (r < 0) goto fail;
+    pc->ram_n = mem_mb << 20;
+    r = vmk_mem_alloc(pc->ram_n, &pc->ram);
+    if (r < 0) goto fail;
+    pc->ram_low = mem_mb > VMP_LOW_MAX_MB ? ((uint64_t)VMP_LOW_MAX_MB << 20) : (uint64_t)pc->ram_n;
+    pc->ram_high = (uint64_t)pc->ram_n - pc->ram_low;
+    r = vmk_mem_slot(&pc->vm, 0, 0, pc->ram, pc->ram_low, 0);
+    if (r == 0 && pc->ram_high) r = vmk_mem_slot(&pc->vm, 1, 1ULL << 32, pc->ram + pc->ram_low, pc->ram_high, 0);
+    if (r < 0) goto fail;
+    r = vmk_vcpu_create(&pc->vm, 0, &pc->cpu);
+    if (r < 0) goto fail;
+    pc->cmos[0x0a] = 0x26; /* 32.768 kHz base, 1024 Hz rate */
+    pc->cmos[0x0b] = 0x02; /* 24-hour, BCD */
+    pc->cmos[0x0d] = 0x80; /* valid RAM and time */
+    return 0;
+fail:
+    vmp_destroy(pc);
+    return r;
+}
+
+/* Release the vCPU, VM, RAM and /dev/kvm. */
+void vmp_destroy(vmp_pc *pc) {
+    if (!pc) return;
+    vmk_vcpu_close(&pc->cpu);
+    vmk_vm_close(&pc->vm);
+    if (pc->ram) vmk_unmap(pc->ram, pc->ram_n);
+    pc->ram = 0;
+    vmk_close(&pc->sys);
+}
+
+/* Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry. */
+int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsigned char *initrd, long in,
+                   const char *cmdline) {
+    vmb_setup s;
+    vmk_regs regs;
+    vmk_sregs sregs;
+    int r;
+    memset(&s, 0, sizeof s);
+    s.ram = pc->ram;
+    s.ram_low = pc->ram_low;
+    s.ram_high = pc->ram_high;
+    s.kernel = kernel;
+    s.kernel_n = kn;
+    s.initrd = initrd;
+    s.initrd_n = in;
+    s.cmdline = cmdline;
+    r = vmk_get_sregs(&pc->cpu, &sregs);
+    if (r < 0) return r;
+    r = vmb_load_linux(&s, &regs, &sregs);
+    if (r < 0) return r;
+    r = vmk_set_sregs(&pc->cpu, &sregs);
+    if (r < 0) return r;
+    return vmk_set_regs(&pc->cpu, &regs);
+}
+
+/* Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off). */
+int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n) {
+    vmk_regs regs;
+    vmk_sregs sregs;
+    int r;
+    if (!code || n <= 0 || n > 0x7000) return -EINVAL;
+    memcpy(pc->ram + 0x1000, code, (size_t)n);
+    r = vmk_get_sregs(&pc->cpu, &sregs);
+    if (r < 0) return r;
+    sregs.cs.base = 0;
+    sregs.cs.selector = 0;
+    r = vmk_set_sregs(&pc->cpu, &sregs);
+    if (r < 0) return r;
+    memset(&regs, 0, sizeof regs);
+    regs.rip = 0x1000;
+    regs.rsp = 0x8000;
+    regs.rflags = 2;
+    return vmk_set_regs(&pc->cpu, &regs);
+}
+
+static int vmp_bcd(int v) { return ((v / 10) << 4) | (v % 10); }
+
+/* CMOS register IDX: the clock fields come from the host's UTC clock at the time of the read. */
+static int vmp_cmos_read(vmp_pc *pc, int idx) {
+    long t = sy_wall_s();
+    long days = t / 86400, sod = t % 86400;
+    long y, m, d, era, doe, yoe, doy, mp;
+    idx &= 0x7f;
+    /* civil-from-days (proleptic Gregorian) */
+    days += 719468;
+    era = days / 146097;
+    doe = days - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) y++;
+    switch (idx) {
+    case 0x00: return vmp_bcd((int)(sod % 60));
+    case 0x02: return vmp_bcd((int)(sod / 60 % 60));
+    case 0x04: return vmp_bcd((int)(sod / 3600));
+    case 0x06: return vmp_bcd((int)((t / 86400 + 4) % 7) + 1);
+    case 0x07: return vmp_bcd((int)d);
+    case 0x08: return vmp_bcd((int)m);
+    case 0x09: return vmp_bcd((int)(y % 100));
+    case 0x32: return vmp_bcd((int)(y / 100));
+    case 0x0a: return pc->cmos[0x0a] & 0x7f; /* update-in-progress never set */
+    case 0x0c: return 0;
+    default: return pc->cmos[idx];
+    }
+}
+
+static void vmp_uart_sync(vmp_pc *pc) {
+    int lvl = vmu_irq(&pc->uart);
+    if (lvl != pc->uart_irq) {
+        vmk_irq_line(&pc->vm, 4, lvl);
+        pc->uart_irq = lvl;
+    }
+    if (pc->out_fd >= 0 && pc->uart.tx_n > 0) {
+        static unsigned char vmp_obuf[4096];
+        long n;
+        while ((n = vmu_tx_take(&pc->uart, vmp_obuf, sizeof vmp_obuf)) > 0) sy_write_all(pc->out_fd, vmp_obuf, n);
+    }
+}
+
+/* One port access of SIZE bytes. Returns 1 when the guest asked for a reset. */
+static int vmp_pio(vmp_pc *pc, int port, int out, unsigned char *d, int size) {
+    uint32_t v = 0;
+    int i;
+    if (out) {
+        for (i = 0; i < size; i++) v |= (uint32_t)d[i] << (8 * i);
+    }
+    if (port >= 0x3f8 && port <= 0x3ff) {
+        if (out) vmu_write(&pc->uart, port - 0x3f8, (int)(v & 0xff));
+        else d[0] = (unsigned char)vmu_read(&pc->uart, port - 0x3f8);
+        vmp_uart_sync(pc);
+        return 0;
+    }
+    if (port == 0x70 && out) {
+        pc->cmos_idx = (unsigned char)(v & 0x7f);
+        return 0;
+    }
+    if (port == 0x71) {
+        if (out) {
+            if (pc->cmos_idx >= 0x0e || pc->cmos_idx == 0x0b || pc->cmos_idx == 0x0a) pc->cmos[pc->cmos_idx] = (unsigned char)v;
+        } else {
+            d[0] = (unsigned char)vmp_cmos_read(pc, pc->cmos_idx);
+        }
+        return 0;
+    }
+    if (port == 0x64) {
+        if (out && (v & 0xff) == 0xfe) return 1;
+        if (!out) d[0] = 0x1c; /* input buffer empty, system flag, command */
+        return 0;
+    }
+    if (port == 0x60 && !out) {
+        d[0] = 0;
+        return 0;
+    }
+    if (port == 0xcf9 && size == 1) {
+        if (out && (v & 0x04)) return 1;
+        if (!out) d[0] = 0;
+        return 0;
+    }
+    if (port == 0xcf8 && size == 4) {
+        if (out) pc->pci_addr = v;
+        else for (i = 0; i < 4; i++) d[i] = (unsigned char)(pc->pci_addr >> (8 * i));
+        return 0;
+    }
+    if (!out) memset(d, 0xff, (size_t)size); /* nothing there: open bus */
+    return 0;
+}
+
+static int vmp_stop(vmp_pc *pc, int code, const char *what, uint64_t detail) {
+    snprintf(pc->why, sizeof pc->why, "%s (exit %d, detail 0x%llx)", what, vmk_exit_reason(&pc->cpu),
+             (unsigned long long)detail);
+    return code;
+}
+
+/* Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit). */
+int vmp_run(vmp_pc *pc, long ms) {
+    int64_t end = ms > 0 ? sy_mono_ns() + (int64_t)ms * 1000000 : 0;
+    int r, rc = VMP_STOP_TIMEOUT;
+    r = vmp_timer(VMP_TICK_MS);
+    if (r < 0) return r;
+    pc->why[0] = 0;
+    for (;;) {
+        int reason, i, n, size, dir, port;
+        unsigned char *d;
+        if (end && sy_mono_ns() >= end) {
+            rc = VMP_STOP_TIMEOUT;
+            break;
+        }
+        r = vmk_run(&pc->cpu);
+        if (r == -EINTR || r == -EAGAIN) {
+            vmp_uart_sync(pc);
+            continue;
+        }
+        if (r < 0) {
+            rc = r;
+            break;
+        }
+        pc->exits++;
+        reason = vmk_exit_reason(&pc->cpu);
+        if (reason == VMK_EXIT_IO) {
+            int reset = 0;
+            dir = vmk_io_dir(&pc->cpu);
+            size = vmk_io_size(&pc->cpu);
+            port = vmk_io_port(&pc->cpu);
+            n = vmk_io_count(&pc->cpu);
+            d = vmk_io_data(&pc->cpu);
+            if (!d) {
+                rc = vmp_stop(pc, VMP_STOP_ERROR, "io data offset outside kvm_run", 0);
+                break;
+            }
+            for (i = 0; i < n; i++) reset |= vmp_pio(pc, port, dir, d + i * size, size);
+            if (reset) {
+                rc = vmp_stop(pc, VMP_STOP_RESET, "guest reset", (uint64_t)port);
+                break;
+            }
+            continue;
+        }
+        if (reason == VMK_EXIT_MMIO) {
+            /* no MMIO devices yet: reads see all ones, writes are dropped */
+            if (!vmk_mmio_is_write(&pc->cpu)) memset(vmk_mmio_data(&pc->cpu), 0xff, 8);
+            continue;
+        }
+        if (reason == VMK_EXIT_INTR || reason == VMK_EXIT_IRQ_WINDOW_OPEN) continue;
+        if (reason == VMK_EXIT_HLT) {
+            rc = vmp_stop(pc, VMP_STOP_HALT, "hlt", 0);
+            break;
+        }
+        if (reason == VMK_EXIT_SHUTDOWN) {
+            rc = vmp_stop(pc, VMP_STOP_RESET, "triple fault (shutdown)", 0);
+            break;
+        }
+        if (reason == VMK_EXIT_SYSTEM_EVENT) {
+            uint64_t t = vmk_exit_detail(&pc->cpu) & 0xffffffffu;
+            rc = vmp_stop(pc, t == 2 ? VMP_STOP_RESET : VMP_STOP_POWEROFF, "system event", t);
+            break;
+        }
+        if (reason == VMK_EXIT_FAIL_ENTRY) {
+            rc = vmp_stop(pc, VMP_STOP_ERROR, "vm entry failed", vmk_exit_detail(&pc->cpu));
+            break;
+        }
+        if (reason == VMK_EXIT_INTERNAL_ERROR) {
+            rc = vmp_stop(pc, VMP_STOP_ERROR, "kvm internal error", vmk_exit_detail(&pc->cpu));
+            break;
+        }
+        rc = vmp_stop(pc, VMP_STOP_ERROR, "unhandled exit", vmk_exit_detail(&pc->cpu));
+        break;
+    }
+    vmp_timer_off();
+    vmp_uart_sync(pc);
+    return rc;
+}

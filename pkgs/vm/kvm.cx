@@ -1,0 +1,456 @@
+#pragma cx module kvm
+/* pkgs/vm/kvm.cx -- Linux KVM accelerator backend for cx-qemu (vm.kvm), pure .cx.
+ *
+ * Implements: the Linux KVM API (kernel Documentation/virt/kvm/api.rst, "The Definitive KVM API
+ * Documentation") for x86_64 hosts: system, VM and vCPU ioctls, the mmapped kvm_run exit block,
+ * guest memory slots, in-kernel irqchip (PIC + IOAPIC + LAPIC) and PIT, CPUID, register state.
+ * Written from that document and the uapi struct layouts; no QEMU code (cx-qemu plan 7.5).
+ *
+ * Every call goes through two system calls only, ioctl(2) and mmap(2)/munmap(2), reached with
+ * sys.syscall sy_syscall6; the numbers per target are in VMK_NR below, chosen at run time from
+ * sys.sysinfo. Other hosts (macOS, Windows) compile and refuse every call with -ENOSYS.
+ *
+ *   int  vmk_open(vmk_sys *k)                      open /dev/kvm, check API 12, vCPU mmap size
+ *   int  vmk_vm_create(vmk_sys *k, vmk_vm *vm)     KVM_CREATE_VM + TSS / identity map / irqchip / PIT
+ *   int  vmk_mem_alloc(long n, unsigned char **p)  anonymous private RAM for a slot (MAP_NORESERVE)
+ *   int  vmk_mem_slot(vmk_vm *vm, int slot, uint64_t gpa, void *host, uint64_t n, int flags)
+ *   int  vmk_vcpu_create(vmk_vm *vm, int id, vmk_vcpu *c)   vCPU fd, mmapped kvm_run, CPUID set
+ *   int  vmk_run(vmk_vcpu *c)                      KVM_RUN; then read c->run (vmk_exit_* helpers)
+ *   int  vmk_get_regs / vmk_set_regs / vmk_get_sregs / vmk_set_sregs
+ *   int  vmk_irq_line(vmk_vm *vm, int irq, int level)
+ *   int  vmk_dirty_log(vmk_vm *vm, int slot, void *bitmap)
+ *
+ * Results: 0 (or a non-negative value) on success, -errno on failure; -ENOSYS off Linux x86_64,
+ * -ENODEV when /dev/kvm is missing, -EACCES when it is not readable and writable by the caller. */
+#pragma cx use sys.syscall
+#pragma cx use sys.sysinfo
+#pragma cx use sys.fs
+
+/* ---- ioctl numbers: _IO/_IOR/_IOW/_IOWR(KVMIO=0xAE, nr, size) from uapi linux/kvm.h ---- */
+#define VMK_IO(nr) (0xAE00L | (nr))
+#define VMK_IOW(nr, sz) ((1L << 30) | ((long)(sz) << 16) | 0xAE00L | (nr))
+#define VMK_IOR(nr, sz) ((2L << 30) | ((long)(sz) << 16) | 0xAE00L | (nr))
+#define VMK_IOWR(nr, sz) ((3L << 30) | ((long)(sz) << 16) | 0xAE00L | (nr))
+
+#define VMK_GET_API_VERSION VMK_IO(0x00)
+#define VMK_CREATE_VM VMK_IO(0x01)
+#define VMK_CHECK_EXTENSION VMK_IO(0x03)
+#define VMK_GET_VCPU_MMAP_SIZE VMK_IO(0x04)
+#define VMK_GET_SUPPORTED_CPUID VMK_IOWR(0x05, 8)
+#define VMK_CREATE_VCPU VMK_IO(0x41)
+#define VMK_GET_DIRTY_LOG VMK_IOW(0x42, 16)
+#define VMK_SET_USER_MEMORY_REGION VMK_IOW(0x46, 32)
+#define VMK_SET_TSS_ADDR VMK_IO(0x47)
+#define VMK_SET_IDENTITY_MAP_ADDR VMK_IOW(0x48, 8)
+#define VMK_CREATE_IRQCHIP VMK_IO(0x60)
+#define VMK_IRQ_LINE VMK_IOW(0x61, 8)
+#define VMK_CREATE_PIT2 VMK_IOW(0x77, 64)
+#define VMK_RUN VMK_IO(0x80)
+#define VMK_GET_REGS VMK_IOR(0x81, 144)
+#define VMK_SET_REGS VMK_IOW(0x82, 144)
+#define VMK_GET_SREGS VMK_IOR(0x83, 312)
+#define VMK_SET_SREGS VMK_IOW(0x84, 312)
+#define VMK_SET_CPUID2 VMK_IOW(0x90, 8)
+
+/* ---- exit reasons (kvm_run.exit_reason) ---- */
+enum {
+    VMK_EXIT_UNKNOWN = 0,
+    VMK_EXIT_EXCEPTION = 1,
+    VMK_EXIT_IO = 2,
+    VMK_EXIT_HYPERCALL = 3,
+    VMK_EXIT_DEBUG = 4,
+    VMK_EXIT_HLT = 5,
+    VMK_EXIT_MMIO = 6,
+    VMK_EXIT_IRQ_WINDOW_OPEN = 7,
+    VMK_EXIT_SHUTDOWN = 8,
+    VMK_EXIT_FAIL_ENTRY = 9,
+    VMK_EXIT_INTR = 10,
+    VMK_EXIT_INTERNAL_ERROR = 17,
+    VMK_EXIT_SYSTEM_EVENT = 24
+};
+
+enum { VMK_MEM_LOG_DIRTY_PAGES = 1, VMK_MEM_READONLY = 2 };
+enum { VMK_API_VERSION = 12, VMK_MAX_CPUID = 256 };
+
+/* struct kvm_regs */
+typedef struct vmk_regs {
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rsp, rbp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rip, rflags;
+} vmk_regs;
+
+/* struct kvm_segment (24 bytes) */
+typedef struct vmk_seg {
+    uint64_t base;
+    uint32_t limit;
+    uint16_t selector;
+    uint8_t type, present, dpl, db, s, l, g, avl, unusable, pad;
+} vmk_seg;
+
+/* struct kvm_dtable (16 bytes) */
+typedef struct vmk_dtable {
+    uint64_t base;
+    uint16_t limit;
+    uint16_t pad[3];
+} vmk_dtable;
+
+/* struct kvm_sregs (312 bytes) */
+typedef struct vmk_sregs {
+    vmk_seg cs, ds, es, fs, gs, ss, tr, ldt;
+    vmk_dtable gdt, idt;
+    uint64_t cr0, cr2, cr3, cr4, cr8, efer, apic_base;
+    uint64_t interrupt_bitmap[4];
+} vmk_sregs;
+
+/* struct kvm_cpuid_entry2 (40 bytes) */
+typedef struct vmk_cpuid_entry {
+    uint32_t function, index, flags, eax, ebx, ecx, edx;
+    uint32_t pad[3];
+} vmk_cpuid_entry;
+
+typedef struct vmk_cpuid {
+    uint32_t nent, pad;
+    vmk_cpuid_entry e[VMK_MAX_CPUID];
+} vmk_cpuid;
+
+typedef struct vmk_sys {
+    int fd;            /* /dev/kvm */
+    long run_size;     /* KVM_GET_VCPU_MMAP_SIZE */
+} vmk_sys;
+
+typedef struct vmk_vm {
+    vmk_sys *sys;
+    int fd;
+} vmk_vm;
+
+/* The kvm_run block is read through byte offsets (uapi layout, x86_64):
+ *   0 request_interrupt_window u8, 1 immediate_exit u8, 8 exit_reason u32,
+ *   12 ready_for_interrupt_injection u8, 13 if_flag u8, 32.. exit union.
+ *   io:   32 direction u8 (0 in, 1 out), 33 size u8, 34 port u16, 36 count u32, 40 data_offset u64
+ *   mmio: 32 phys_addr u64, 40 data[8], 48 len u32, 52 is_write u8
+ *   fail_entry: 32 hardware_entry_failure_reason u64; internal: 32 suberror u32
+ *   system_event: 32 type u32 */
+typedef struct vmk_vcpu {
+    vmk_vm *vm;
+    int fd;
+    int id;
+    unsigned char *run;
+    long run_size;
+} vmk_vcpu;
+
+/* ---- per-target system call numbers ---- */
+typedef struct vmk_nr {
+    const char *arch;
+    long ioctl, mmap, munmap, memfd_create;
+} vmk_nr;
+
+static const vmk_nr VMK_NR[2] = {
+    {"x86_64", 16, 9, 11, 319},
+    {"arm64", 29, 222, 215, 279},
+};
+
+static const vmk_nr *vmk_nr_get(void) {
+    const char *os = sy_os_name();
+    const char *ar = sy_arch_name();
+    int i;
+    if (!os || strcmp(os, "linux") != 0 || !ar) return 0;
+    for (i = 0; i < 2; i++) {
+        if (strcmp(ar, VMK_NR[i].arch) == 0) return &VMK_NR[i];
+        if (i == 1 && strcmp(ar, "aarch64") == 0) return &VMK_NR[1];
+    }
+    return 0;
+}
+
+static long vmk_ioctl(int fd, long req, long arg) {
+    const vmk_nr *n = vmk_nr_get();
+    if (!n) return -ENOSYS; /* ENOSYS: refuse, KVM exists on Linux only */
+    return sy_syscall6(n->ioctl, (long)fd, req, arg, 0, 0);
+}
+
+/* mmap(2) with offset 0 (sy_syscall6 passes the sixth argument as 0). */
+static long vmk_mmap(long len, long prot, long flags, int fd) {
+    const vmk_nr *n = vmk_nr_get();
+    if (!n) return -ENOSYS; /* ENOSYS: refuse, Linux only */
+    return sy_syscall6(n->mmap, 0, len, prot, flags, (long)fd);
+}
+
+/* Unmap N bytes at P that a vmk_* call mapped. */
+int vmk_unmap(void *p, long n) {
+    const vmk_nr *nr = vmk_nr_get();
+    if (!nr) return -ENOSYS; /* ENOSYS: refuse, Linux only */
+    if (!p || n <= 0) return -EINVAL;
+    return (int)sy_syscall6(nr->munmap, (long)p, n, 0, 0, 0);
+}
+
+/* 1 when this host can attempt KVM (Linux x86_64 build running on Linux x86_64), else 0. */
+int vmk_supported(void) {
+    const vmk_nr *n = vmk_nr_get();
+    return n && strcmp(n->arch, "x86_64") == 0;
+}
+
+/* Open /dev/kvm into K and check the stable API version (12) and the vCPU mmap size.
+   0, -ENODEV (no /dev/kvm), -EACCES, -EPROTO (other API version) or -errno. */
+int vmk_open(vmk_sys *k) {
+    long v, sz;
+    int fd;
+    if (!k) return -EINVAL;
+    k->fd = -1;
+    k->run_size = 0;
+    if (!vmk_supported()) return -ENOSYS; /* ENOSYS: refuse, x86_64 Linux hosts only in V1 */
+    fd = sy_open("/dev/kvm", O_RDWR | O_CLOEXEC, 0);
+    if (fd == -ENOENT) return -ENODEV;
+    if (fd < 0) return fd;
+    v = vmk_ioctl(fd, VMK_GET_API_VERSION, 0);
+    if (v != VMK_API_VERSION) {
+        sy_close(fd);
+        return v < 0 ? (int)v : -EPROTO;
+    }
+    sz = vmk_ioctl(fd, VMK_GET_VCPU_MMAP_SIZE, 0);
+    if (sz < 4096) {
+        sy_close(fd);
+        return sz < 0 ? (int)sz : -EPROTO;
+    }
+    k->fd = fd;
+    k->run_size = sz;
+    return 0;
+}
+
+/* KVM_CHECK_EXTENSION on the system fd: the capability value (0 = absent) or -errno. */
+long vmk_check_ext(vmk_sys *k, long cap) {
+    if (!k || k->fd < 0) return -EINVAL;
+    return vmk_ioctl(k->fd, VMK_CHECK_EXTENSION, cap);
+}
+
+/* Close the system fd. */
+void vmk_close(vmk_sys *k) {
+    if (k && k->fd >= 0) sy_close(k->fd);
+    if (k) k->fd = -1;
+}
+
+/* Create a VM with the x86 PC set-up every guest here needs: TSS and identity-map pages just below
+   4 GiB (Intel VMX needs them for real mode), in-kernel PIC + IOAPIC + LAPIC, and an in-kernel
+   PIT (8254) whose speaker port is left to userspace. */
+int vmk_vm_create(vmk_sys *k, vmk_vm *vm) {
+    long fd, r;
+    uint64_t idmap = 0xfffbc000ULL;
+    uint32_t pit[16];
+    if (!k || !vm || k->fd < 0) return -EINVAL;
+    vm->sys = k;
+    vm->fd = -1;
+    fd = vmk_ioctl(k->fd, VMK_CREATE_VM, 0);
+    if (fd < 0) return (int)fd;
+    vm->fd = (int)fd;
+    r = vmk_ioctl(vm->fd, VMK_SET_IDENTITY_MAP_ADDR, (long)&idmap);
+    if (r >= 0) r = vmk_ioctl(vm->fd, VMK_SET_TSS_ADDR, 0xfffbd000L);
+    if (r >= 0) r = vmk_ioctl(vm->fd, VMK_CREATE_IRQCHIP, 0);
+    if (r >= 0) {
+        memset(pit, 0, sizeof pit);
+        pit[0] = 1; /* KVM_PIT_SPEAKER_DUMMY */
+        r = vmk_ioctl(vm->fd, VMK_CREATE_PIT2, (long)pit);
+    }
+    if (r < 0) {
+        sy_close(vm->fd);
+        vm->fd = -1;
+        return (int)r;
+    }
+    return 0;
+}
+
+/* Close the VM fd (its slots and vCPUs go with it once their fds are closed). */
+void vmk_vm_close(vmk_vm *vm) {
+    if (vm && vm->fd >= 0) sy_close(vm->fd);
+    if (vm) vm->fd = -1;
+}
+
+/* Map N bytes (a multiple of 4096) of zeroed anonymous memory for guest RAM into *P.
+   MAP_NORESERVE: untouched guest pages cost nothing. */
+int vmk_mem_alloc(long n, unsigned char **p) {
+    long r;
+    if (!p || n <= 0 || (n & 4095)) return -EINVAL;
+    *p = 0;
+    r = vmk_mmap(n, 3 /* PROT_READ|PROT_WRITE */, 0x22 | 0x4000 /* MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE */, -1);
+    if (r < 0 && r > -4096) return (int)r;
+    *p = (unsigned char *)r;
+    return 0;
+}
+
+/* Back guest-physical [GPA, GPA+N) with host memory HOST in slot SLOT (FLAGS: VMK_MEM_*).
+   N 0 deletes the slot. */
+int vmk_mem_slot(vmk_vm *vm, int slot, uint64_t gpa, void *host, uint64_t n, int flags) {
+    struct {
+        uint32_t slot, flags;
+        uint64_t gpa, size, uaddr;
+    } reg;
+    if (!vm || vm->fd < 0 || slot < 0) return -EINVAL;
+    if ((gpa & 4095) || (n & 4095) || ((uint64_t)(long)host & 4095)) return -EINVAL;
+    reg.slot = (uint32_t)slot;
+    reg.flags = (uint32_t)flags;
+    reg.gpa = gpa;
+    reg.size = n;
+    reg.uaddr = (uint64_t)(long)host;
+    return (int)vmk_ioctl(vm->fd, VMK_SET_USER_MEMORY_REGION, (long)&reg);
+}
+
+/* KVM_GET_DIRTY_LOG for SLOT into BITMAP (one bit per 4 KiB page, 64-bit aligned, cleared by the
+   kernel after the read). Needs the slot created with VMK_MEM_LOG_DIRTY_PAGES. */
+int vmk_dirty_log(vmk_vm *vm, int slot, void *bitmap) {
+    struct {
+        uint32_t slot, pad;
+        uint64_t bitmap;
+    } d;
+    if (!vm || vm->fd < 0 || !bitmap) return -EINVAL;
+    d.slot = (uint32_t)slot;
+    d.pad = 0;
+    d.bitmap = (uint64_t)(long)bitmap;
+    return (int)vmk_ioctl(vm->fd, VMK_GET_DIRTY_LOG, (long)&d);
+}
+
+/* Raise (LEVEL 1) or lower (0) interrupt line IRQ of the in-kernel PIC/IOAPIC. */
+int vmk_irq_line(vmk_vm *vm, int irq, int level) {
+    uint32_t a[2];
+    if (!vm || vm->fd < 0 || irq < 0) return -EINVAL;
+    a[0] = (uint32_t)irq;
+    a[1] = (uint32_t)(level ? 1 : 0);
+    return (int)vmk_ioctl(vm->fd, VMK_IRQ_LINE, (long)a);
+}
+
+static vmk_cpuid vmk_cpuid_buf;
+
+/* Fill vmk_cpuid_buf with KVM_GET_SUPPORTED_CPUID and adjust it for vCPU ID: leaf 1 gets the
+   initial APIC id in EBX[31:24] and the hypervisor bit ECX[31]; leaf 0xB/0x1F get x2APIC id. */
+static int vmk_cpuid_prepare(vmk_sys *k, int id) {
+    long r;
+    uint32_t i;
+    memset(&vmk_cpuid_buf, 0, sizeof vmk_cpuid_buf);
+    vmk_cpuid_buf.nent = VMK_MAX_CPUID;
+    r = vmk_ioctl(k->fd, VMK_GET_SUPPORTED_CPUID, (long)&vmk_cpuid_buf);
+    if (r < 0) return (int)r;
+    for (i = 0; i < vmk_cpuid_buf.nent; i++) {
+        vmk_cpuid_entry *e = &vmk_cpuid_buf.e[i];
+        if (e->function == 1) {
+            e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
+            e->ecx |= 0x80000000u;
+        }
+        if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
+    }
+    return 0;
+}
+
+/* Create vCPU ID of VM into C: its fd, the mmapped kvm_run block and the host-supported CPUID. */
+int vmk_vcpu_create(vmk_vm *vm, int id, vmk_vcpu *c) {
+    long fd, p;
+    int r;
+    if (!vm || !c || vm->fd < 0 || id < 0) return -EINVAL;
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+    fd = vmk_ioctl(vm->fd, VMK_CREATE_VCPU, (long)id);
+    if (fd < 0) return (int)fd;
+    p = vmk_mmap(vm->sys->run_size, 3, 1 /* MAP_SHARED */, (int)fd);
+    if (p < 0 && p > -4096) {
+        sy_close((int)fd);
+        return (int)p;
+    }
+    c->vm = vm;
+    c->fd = (int)fd;
+    c->id = id;
+    c->run = (unsigned char *)p;
+    c->run_size = vm->sys->run_size;
+    r = vmk_cpuid_prepare(vm->sys, id);
+    if (r == 0) r = (int)vmk_ioctl(c->fd, VMK_SET_CPUID2, (long)&vmk_cpuid_buf);
+    if (r < 0) {
+        vmk_unmap(c->run, c->run_size);
+        sy_close(c->fd);
+        c->fd = -1;
+        c->run = 0;
+        return r;
+    }
+    return 0;
+}
+
+/* Unmap kvm_run and close the vCPU fd. */
+void vmk_vcpu_close(vmk_vcpu *c) {
+    if (!c) return;
+    if (c->run) vmk_unmap(c->run, c->run_size);
+    if (c->fd >= 0) sy_close(c->fd);
+    c->run = 0;
+    c->fd = -1;
+}
+
+/* KVM_RUN once: 0 with c->run describing the exit, -EINTR when a signal stopped it, or -errno. */
+int vmk_run(vmk_vcpu *c) {
+    if (!c || c->fd < 0) return -EINVAL;
+    return (int)vmk_ioctl(c->fd, VMK_RUN, 0);
+}
+
+int vmk_get_regs(vmk_vcpu *c, vmk_regs *r) {
+    if (!c || !r) return -EINVAL;
+    return (int)vmk_ioctl(c->fd, VMK_GET_REGS, (long)r);
+}
+
+int vmk_set_regs(vmk_vcpu *c, const vmk_regs *r) {
+    if (!c || !r) return -EINVAL;
+    return (int)vmk_ioctl(c->fd, VMK_SET_REGS, (long)r);
+}
+
+int vmk_get_sregs(vmk_vcpu *c, vmk_sregs *s) {
+    if (!c || !s) return -EINVAL;
+    return (int)vmk_ioctl(c->fd, VMK_GET_SREGS, (long)s);
+}
+
+int vmk_set_sregs(vmk_vcpu *c, const vmk_sregs *s) {
+    if (!c || !s) return -EINVAL;
+    return (int)vmk_ioctl(c->fd, VMK_SET_SREGS, (long)s);
+}
+
+/* Generic vCPU / VM ioctl for state calls this module does not wrap yet (snapshots). */
+long vmk_vcpu_ioctl(vmk_vcpu *c, long req, void *arg) {
+    if (!c || c->fd < 0) return -EINVAL;
+    return vmk_ioctl(c->fd, req, (long)arg);
+}
+
+long vmk_vm_ioctl(vmk_vm *vm, long req, void *arg) {
+    if (!vm || vm->fd < 0) return -EINVAL;
+    return vmk_ioctl(vm->fd, req, (long)arg);
+}
+
+/* ---- kvm_run accessors ---- */
+static uint32_t vmk_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t vmk_rd64(const unsigned char *p) {
+    return (uint64_t)vmk_rd32(p) | ((uint64_t)vmk_rd32(p + 4) << 32);
+}
+
+int vmk_exit_reason(const vmk_vcpu *c) { return (int)vmk_rd32(c->run + 8); }
+
+/* IO exit: direction (0 in, 1 out), access size, port, repeat count, and the data pointer inside
+   kvm_run (count * size bytes: read them for out, fill them for in). */
+int vmk_io_dir(const vmk_vcpu *c) { return c->run[32]; }
+int vmk_io_size(const vmk_vcpu *c) { return c->run[33]; }
+int vmk_io_port(const vmk_vcpu *c) { return (int)c->run[34] | ((int)c->run[35] << 8); }
+int vmk_io_count(const vmk_vcpu *c) { return (int)vmk_rd32(c->run + 36); }
+
+unsigned char *vmk_io_data(vmk_vcpu *c) {
+    uint64_t off = vmk_rd64(c->run + 40);
+    if (off >= (uint64_t)c->run_size) return 0;
+    return c->run + off;
+}
+
+/* MMIO exit: guest-physical address, length (1..8), 1 for a write; the data bytes at run+40. */
+uint64_t vmk_mmio_addr(const vmk_vcpu *c) { return vmk_rd64(c->run + 32); }
+int vmk_mmio_len(const vmk_vcpu *c) { return (int)vmk_rd32(c->run + 48); }
+int vmk_mmio_is_write(const vmk_vcpu *c) { return c->run[52]; }
+unsigned char *vmk_mmio_data(vmk_vcpu *c) { return c->run + 40; }
+
+/* Entry failure reason / internal error sub-code / system event type, by exit kind. */
+uint64_t vmk_exit_detail(const vmk_vcpu *c) { return vmk_rd64(c->run + 32); }
+
+/* 1 when the guest has interrupts enabled and an interrupt can be injected now. */
+int vmk_ready_for_irq(const vmk_vcpu *c) { return c->run[12]; }
+
+/* Ask KVM_RUN to return as soon as the guest can take an interrupt (1) or not (0). */
+void vmk_request_irq_window(vmk_vcpu *c, int on) { c->run[0] = (unsigned char)(on ? 1 : 0); }
+
+/* Make the next KVM_RUN return at once with -EINTR (used to stop a vCPU from a signal handler). */
+void vmk_immediate_exit(vmk_vcpu *c, int on) { c->run[1] = (unsigned char)(on ? 1 : 0); }

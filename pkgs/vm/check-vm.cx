@@ -1,0 +1,246 @@
+/* Self-test for the portable parts of pkgs/vm (no /dev/kvm needed). From the repository root:
+ *   cx run pkgs/vm/check-vm.cx       prints FAIL lines and a CHECK_VM summary, exit 0 when green
+ * 1. vm.uart: the Linux 8250 probe sequence (scratch, loopback MCR->MSR, FIFO id in IIR), THR
+ *    output, THR-empty interrupt raise/clear, RX data-ready interrupt and LSR, divisor latch.
+ * 2. vm.cpio: newc headers parse back (magic, mode, size, device numbers, name, 4-byte padding),
+ *    trailer, -E2BIG on a full buffer, -EINVAL on an empty name.
+ * 3. vm.pcboot: a synthetic bzImage (setup header per boot.rst) lays out kernel, zero page fields,
+ *    command line, initrd (2 MiB aligned, below initrd_addr_max), E820, framebuffer screen_info,
+ *    identity page tables and GDT, and the long-mode register state; bad headers are refused.
+ * The KVM paths run in .github/workflows/vm-kvm.yml on a runner with /dev/kvm. */
+#pragma cx use vm.uart
+#pragma cx use vm.cpio
+#pragma cx use vm.pcboot
+#pragma cx use vm.kvm
+#pragma cx use mem.heap
+
+static int cv_pass, cv_fail;
+
+static void cv_ok(int cond, const char *what) {
+    if (cond) {
+        cv_pass++;
+    } else {
+        cv_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+static vmu_uart cv_u;
+
+static void cv_uart(void) {
+    unsigned char out[16];
+    vmu_init(&cv_u);
+    /* scratch register */
+    vmu_write(&cv_u, 7, 0xa5);
+    cv_ok(vmu_read(&cv_u, 7) == 0xa5, "uart scratch");
+    /* loopback: MCR 0x1a (loop | OUT2 | RTS) -> MSR CTS | DCD */
+    vmu_write(&cv_u, 4, 0x1a);
+    cv_ok((vmu_read(&cv_u, 6) & 0xf0) == 0x90, "uart loopback msr 0x1a");
+    vmu_write(&cv_u, 4, 0x1f);
+    cv_ok((vmu_read(&cv_u, 6) & 0xf0) == 0xf0, "uart loopback msr 0x1f");
+    vmu_write(&cv_u, 0, 'x');
+    cv_ok((vmu_read(&cv_u, 5) & 1) == 1, "uart loopback data ready");
+    cv_ok(vmu_read(&cv_u, 0) == 'x', "uart loopback byte");
+    cv_ok(vmu_tx_take(&cv_u, out, sizeof out) == 0, "uart loopback not transmitted");
+    vmu_write(&cv_u, 4, 0x0b);
+    cv_ok(vmu_read(&cv_u, 6) == 0xb0, "uart msr normal");
+    /* FIFO id */
+    vmu_write(&cv_u, 2, 0x07);
+    cv_ok((vmu_read(&cv_u, 2) & 0xc0) == 0xc0, "uart fifo id");
+    /* idle IIR, LSR */
+    cv_ok((vmu_read(&cv_u, 2) & 0x0f) == 0x01, "uart iir idle");
+    cv_ok(vmu_read(&cv_u, 5) == 0x60, "uart lsr idle");
+    cv_ok(!vmu_irq(&cv_u), "uart no irq idle");
+    /* THR empty interrupt: enabling ETBEI raises it, IIR read clears it, THR write raises again */
+    vmu_write(&cv_u, 1, 0x02);
+    cv_ok(vmu_irq(&cv_u), "uart thri on enable");
+    cv_ok((vmu_read(&cv_u, 2) & 0x0f) == 0x02, "uart iir thri");
+    cv_ok(!vmu_irq(&cv_u), "uart thri cleared by iir");
+    vmu_write(&cv_u, 0, 'h');
+    vmu_write(&cv_u, 0, 'i');
+    cv_ok(vmu_irq(&cv_u), "uart thri after write");
+    cv_ok(vmu_tx_take(&cv_u, out, sizeof out) == 2 && out[0] == 'h' && out[1] == 'i', "uart tx bytes");
+    /* RX interrupt has priority over THRI */
+    vmu_write(&cv_u, 1, 0x03);
+    cv_ok(vmu_rx_push(&cv_u, (const unsigned char *)"ab", 2) == 2, "uart rx push");
+    cv_ok((vmu_read(&cv_u, 2) & 0x0f) == 0x04, "uart iir rx first");
+    cv_ok(vmu_read(&cv_u, 0) == 'a' && vmu_read(&cv_u, 0) == 'b', "uart rx order");
+    cv_ok((vmu_read(&cv_u, 5) & 1) == 0, "uart rx drained");
+    /* divisor latch does not touch IER/THR */
+    vmu_write(&cv_u, 3, 0x83);
+    vmu_write(&cv_u, 0, 1);
+    vmu_write(&cv_u, 1, 0);
+    cv_ok(vmu_read(&cv_u, 0) == 1 && vmu_read(&cv_u, 1) == 0, "uart dlab");
+    vmu_write(&cv_u, 3, 0x03);
+    cv_ok(vmu_read(&cv_u, 1) == 0x03, "uart ier kept under dlab");
+    cv_ok(vmu_tx_take(&cv_u, out, sizeof out) == 0, "uart dlab no tx");
+}
+
+static long cv_hex(const unsigned char *p) {
+    long v = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        int c = p[i];
+        v = v * 16 + (c >= 'a' ? c - 'a' + 10 : c - '0');
+    }
+    return v;
+}
+
+static unsigned char cv_cpio_mem[4096];
+
+static void cv_cpio(void) {
+    vmc_buf b;
+    long at = 0, ns, sz;
+    unsigned char small[64];
+    vmc_init(&b, cv_cpio_mem, sizeof cv_cpio_mem);
+    cv_ok(vmc_dir(&b, "dev", 0755) == 0, "cpio dir");
+    cv_ok(vmc_node(&b, "dev/console", 0600, 5, 1) == 0, "cpio node");
+    cv_ok(vmc_file(&b, "init", 0755, "hello", 5) == 0, "cpio file");
+    cv_ok(vmc_finish(&b) == 0, "cpio trailer");
+    cv_ok((b.n & 3) == 0, "cpio size aligned");
+    /* entry 1: dev */
+    cv_ok(memcmp(b.p, "070701", 6) == 0, "cpio magic");
+    cv_ok(cv_hex(b.p + 14) == 040755, "cpio dir mode");
+    ns = cv_hex(b.p + 94);
+    cv_ok(ns == 4 && memcmp(b.p + 110, "dev", 4) == 0, "cpio dir name");
+    at = (110 + ns + 3) & ~3L;
+    /* entry 2: dev/console */
+    cv_ok(cv_hex(b.p + at + 14) == 020600, "cpio node mode");
+    cv_ok(cv_hex(b.p + at + 78) == 5 && cv_hex(b.p + at + 86) == 1, "cpio node rdev");
+    ns = cv_hex(b.p + at + 94);
+    at = (at + 110 + ns + 3) & ~3L;
+    /* entry 3: init */
+    cv_ok(cv_hex(b.p + at + 14) == 0100755, "cpio file mode");
+    sz = cv_hex(b.p + at + 54);
+    ns = cv_hex(b.p + at + 94);
+    cv_ok(sz == 5 && ns == 5 && memcmp(b.p + at + 110, "init", 5) == 0, "cpio file header");
+    at = (at + 110 + ns + 3) & ~3L;
+    cv_ok(memcmp(b.p + at, "hello", 5) == 0, "cpio file data");
+    at = (at + sz + 3) & ~3L;
+    ns = cv_hex(b.p + at + 94);
+    cv_ok(ns == 11 && memcmp(b.p + at + 110, "TRAILER!!!", 11) == 0, "cpio trailer name");
+    at = (at + 110 + ns + 3) & ~3L;
+    cv_ok(at == b.n, "cpio ends at trailer");
+    vmc_init(&b, small, sizeof small);
+    cv_ok(vmc_file(&b, "x", 0644, "data", 4) == -E2BIG, "cpio full");
+    cv_ok(b.n == 0, "cpio full leaves buffer");
+    cv_ok(vmc_file(&b, "", 0644, "", 0) == -EINVAL, "cpio empty name");
+}
+
+static void cv_wr16(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void cv_wr32(unsigned char *p, uint32_t v) {
+    cv_wr16(p, v);
+    cv_wr16(p + 2, v >> 16);
+}
+
+static uint32_t cv_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t cv_rd64(const unsigned char *p) { return (uint64_t)cv_rd32(p) | ((uint64_t)cv_rd32(p + 4) << 32); }
+
+enum { CV_RAM = 128 << 20, CV_KERN = 64 * 1024, CV_INITRD = 3000 };
+
+static void cv_boot(void) {
+    unsigned char *ram = (unsigned char *)mm_alloc(CV_RAM);
+    unsigned char *k = (unsigned char *)mm_alloc(CV_KERN);
+    static unsigned char initrd[CV_INITRD];
+    vmb_setup s;
+    vmk_regs regs;
+    vmk_sregs sregs;
+    long setup_n = 0, i;
+    uint64_t *pt;
+    unsigned char *zp;
+    uint64_t rd;
+    if (!ram || !k) {
+        cv_ok(0, "boot alloc");
+        return;
+    }
+    memset(ram, 0, CV_RAM);
+    memset(k, 0, CV_KERN);
+    /* a bzImage: 4 setup sectors + boot sector, then the protected-mode part filled with 0xc3 */
+    k[0x1f1] = 4;
+    cv_wr16(k + 0x1fe, 0xaa55);
+    memcpy(k + 0x202, "HdrS", 4);
+    cv_wr16(k + 0x206, 0x020f);
+    k[0x201] = 0x6a; /* header ends at 0x26c */
+    k[0x211] = 0x01; /* LOADED_HIGH */
+    cv_wr32(k + 0x22c, 0x37ffffff);
+    cv_wr32(k + 0x238, 2047);
+    cv_wr16(k + 0x236, 0x01); /* XLF_KERNEL_64 */
+    memset(k + 5 * 512, 0xc3, CV_KERN - 5 * 512);
+    for (i = 0; i < CV_INITRD; i++) initrd[i] = (unsigned char)(i * 7);
+    cv_ok(vmb_check_bzimage(k, CV_KERN, &setup_n) == 0 && setup_n == 5 * 512, "bzimage header");
+
+    memset(&s, 0, sizeof s);
+    memset(&sregs, 0, sizeof sregs);
+    sregs.apic_base = 0xfee00900ULL;
+    s.ram = ram;
+    s.ram_low = CV_RAM;
+    s.kernel = k;
+    s.kernel_n = CV_KERN;
+    s.initrd = initrd;
+    s.initrd_n = CV_INITRD;
+    s.cmdline = "console=ttyS0 reboot=k";
+    s.fb.base = 0xd0000000ULL;
+    s.fb.width = 1024;
+    s.fb.height = 768;
+    s.fb.stride = 4096;
+    cv_ok(vmb_load_linux(&s, &regs, &sregs) == 0, "load linux");
+    cv_ok(ram[0x100000] == 0xc3 && ram[0x100000 + CV_KERN - 5 * 512 - 1] == 0xc3, "kernel at 1 MiB");
+    zp = ram + 0x7000;
+    cv_ok(memcmp(zp + 0x202, "HdrS", 4) == 0, "zero page header copied");
+    cv_ok(zp[0x210] == 0xff && (zp[0x211] & 0x81) == 0x81, "loader type and flags");
+    cv_ok(cv_rd32(zp + 0x228) == 0x20000 && strcmp((char *)ram + 0x20000, "console=ttyS0 reboot=k") == 0, "cmdline");
+    rd = cv_rd32(zp + 0x218);
+    cv_ok(cv_rd32(zp + 0x21c) == CV_INITRD && (rd & 0x1fffff) == 0 && rd + CV_INITRD <= CV_RAM && rd > 0x100000, "initrd placed");
+    cv_ok(memcmp(ram + rd, initrd, CV_INITRD) == 0, "initrd bytes");
+    cv_ok(zp[0x1e8] == 4, "e820 count");
+    cv_ok(cv_rd64(zp + 0x2d0 + 3 * 20) == 0x100000 && cv_rd64(zp + 0x2d0 + 3 * 20 + 8) == CV_RAM - 0x100000 &&
+              cv_rd32(zp + 0x2d0 + 3 * 20 + 16) == 1, "e820 extended memory");
+    cv_ok(cv_rd32(zp + 0x2d0 + 1 * 20 + 16) == 2, "e820 ebda reserved");
+    cv_ok(zp[0x0f] == 0x23 && cv_rd32(zp + 0x18) == 0xd0000000u && (zp[0x12] | (zp[0x13] << 8)) == 1024 &&
+              (zp[0x24] | (zp[0x25] << 8)) == 4096 && zp[0x16] == 32 && zp[0x27] == 16 && zp[0x2b] == 0, "screen_info lfb");
+    cv_ok(cv_rd32(zp + 0x1c) == 48, "screen_info size 64k units");
+    pt = (uint64_t *)(ram + 0x9000);
+    cv_ok(pt[0] == (0xa000 | 3), "pml4");
+    pt = (uint64_t *)(ram + 0xa000);
+    cv_ok(pt[0] == (0xb000 | 3) && pt[3] == (0xe000 | 3), "pdpt");
+    pt = (uint64_t *)(ram + 0xb000);
+    cv_ok(pt[0] == 0x83 && pt[1] == (0x200000 | 0x83) && pt[2047] == ((2047ULL << 21) | 0x83), "pd 2 MiB pages");
+    pt = (uint64_t *)(ram + 0x500);
+    cv_ok(pt[2] == 0x00af9b000000ffffULL && pt[3] == 0x00cf93000000ffffULL, "gdt");
+    cv_ok(regs.rip == 0x100200 && regs.rsi == 0x7000 && regs.rflags == 2, "regs entry");
+    cv_ok(sregs.cs.selector == 0x10 && sregs.cs.l == 1 && sregs.cs.db == 0 && sregs.ds.selector == 0x18 &&
+              sregs.ss.selector == 0x18, "segments");
+    cv_ok(sregs.cr0 == 0x80000011ULL && sregs.cr3 == 0x9000 && sregs.cr4 == 0x20 && sregs.efer == 0x500, "control regs");
+    cv_ok(sregs.apic_base == 0xfee00900ULL, "apic base kept");
+    /* refusals */
+    s.ram_low = 32 << 20;
+    cv_ok(vmb_load_linux(&s, &regs, &sregs) == -EINVAL, "ram too small");
+    s.ram_low = CV_RAM;
+    cv_wr16(k + 0x206, 0x020b);
+    cv_ok(vmb_load_linux(&s, &regs, &sregs) == -EINVAL, "protocol 2.11 refused");
+    cv_wr16(k + 0x206, 0x020f);
+    cv_wr16(k + 0x236, 0);
+    cv_ok(vmb_load_linux(&s, &regs, &sregs) == -EINVAL, "no 64-bit entry refused");
+    cv_wr16(k + 0x236, 1);
+    k[0x1fe] = 0;
+    cv_ok(vmb_load_linux(&s, &regs, &sregs) == -EINVAL, "boot flag refused");
+    mm_free(ram);
+    mm_free(k);
+}
+
+int main(void) {
+    cv_ok(sizeof(vmk_regs) == 144 && sizeof(vmk_sregs) == 312 && sizeof(vmk_seg) == 24 && sizeof(vmk_cpuid_entry) == 40,
+          "kvm struct sizes");
+    cv_uart();
+    cv_cpio();
+    cv_boot();
+    printf("CHECK_VM pass=%d fail=%d\n", cv_pass, cv_fail);
+    return cv_fail ? 1 : 0;
+}

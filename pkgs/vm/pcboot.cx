@@ -1,0 +1,226 @@
+#pragma cx module pcboot
+/* pkgs/vm/pcboot.cx -- x86_64 Linux direct kernel boot (vm.pcboot), pure .cx, no OS calls.
+ *
+ * Implements: the Linux x86 boot protocol 2.12+ 64-bit entry (kernel Documentation/arch/x86/
+ * boot.rst, "64-bit Boot Protocol"; zero-page.rst for the boot_params layout): the protected-mode
+ * part of a bzImage is copied to 1 MiB, a zero page carries the setup header, command line,
+ * initrd location, E820 map and (optionally) a linear framebuffer in screen_info, identity page
+ * tables map the first 4 GiB with 2 MiB pages, a flat GDT holds __BOOT_CS 0x10 and __BOOT_DS 0x18,
+ * and the vCPU starts in long mode at the kernel's 64-bit entry (load address + 0x200) with RSI
+ * pointing at the zero page. Layout and constants come from those documents and the Intel SDM
+ * vol. 3 (paging, segment descriptors); no QEMU code (cx-qemu plan 7.5).
+ *
+ * Guest-physical layout (low RAM must be at least 64 MiB):
+ *   0x00500 GDT   0x07000 zero page   0x09000 PML4   0x0a000 PDPT   0x0b000-0x0efff 4 PDs
+ *   0x20000 command line (2 KiB)      0x100000 kernel   initrd: top of low RAM, 2 MiB aligned down
+ *
+ *   int vmb_load_linux(const vmb_setup *s, vmk_regs *regs, vmk_sregs *sregs)
+ *
+ * Result: 0, -EINVAL (not a bzImage, protocol below 2.12, no 64-bit entry, bad layout), -E2BIG
+ * (kernel, initrd or command line does not fit). */
+#pragma cx use vm.kvm
+
+enum {
+    VMB_GDT = 0x500,
+    VMB_ZERO_PAGE = 0x7000,
+    VMB_PML4 = 0x9000,
+    VMB_PDPT = 0xa000,
+    VMB_PD = 0xb000,
+    VMB_CMDLINE = 0x20000,
+    VMB_CMDLINE_CAP = 2048,
+    VMB_KERNEL = 0x100000
+};
+
+typedef struct vmb_fb {
+    uint64_t base;      /* guest-physical address of the framebuffer, 0 = none */
+    uint32_t width, height, stride; /* pixels, pixels, bytes per line */
+} vmb_fb;
+
+typedef struct vmb_setup {
+    unsigned char *ram;     /* host pointer to guest-physical 0 */
+    uint64_t ram_low;       /* bytes of RAM at guest-physical 0 (<= 3 GiB) */
+    uint64_t ram_high;      /* bytes of RAM at 4 GiB (0 = none) */
+    const unsigned char *kernel;
+    long kernel_n;
+    const unsigned char *initrd; /* 0 = none */
+    long initrd_n;
+    const char *cmdline;
+    vmb_fb fb;
+} vmb_setup;
+
+static uint32_t vmb_rd16(const unsigned char *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+static uint32_t vmb_rd32(const unsigned char *p) { return vmb_rd16(p) | (vmb_rd16(p + 2) << 16); }
+
+static void vmb_wr16(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void vmb_wr32(unsigned char *p, uint32_t v) {
+    vmb_wr16(p, v);
+    vmb_wr16(p + 2, v >> 16);
+}
+
+static void vmb_wr64(unsigned char *p, uint64_t v) {
+    vmb_wr32(p, (uint32_t)v);
+    vmb_wr32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* Check a bzImage header: 0 and the setup size in bytes in *SETUP_N, or -EINVAL. */
+int vmb_check_bzimage(const unsigned char *k, long n, long *setup_n) {
+    long sects;
+    if (!k || n < 0x1000 || !setup_n) return -EINVAL;
+    if (vmb_rd16(k + 0x1fe) != 0xaa55) return -EINVAL;
+    if (memcmp(k + 0x202, "HdrS", 4) != 0) return -EINVAL;
+    if (vmb_rd16(k + 0x206) < 0x020c) return -EINVAL; /* 64-bit entry needs 2.12 */
+    if (!(vmb_rd16(k + 0x236) & 1)) return -EINVAL;   /* XLF_KERNEL_64 */
+    sects = k[0x1f1] ? k[0x1f1] : 4;
+    *setup_n = (sects + 1) * 512;
+    if (*setup_n >= n) return -EINVAL;
+    return 0;
+}
+
+static int vmb_e820(unsigned char *zp, int i, uint64_t addr, uint64_t size, uint32_t type) {
+    unsigned char *e = zp + 0x2d0 + i * 20;
+    if (i >= 128) return i;
+    vmb_wr64(e, addr);
+    vmb_wr64(e + 8, size);
+    vmb_wr32(e + 16, type);
+    return i + 1;
+}
+
+static void vmb_seg(vmk_seg *s, uint16_t sel, int type, int code64) {
+    memset(s, 0, sizeof *s);
+    s->base = 0;
+    s->limit = 0xffffffffu;
+    s->selector = sel;
+    s->type = (uint8_t)type;
+    s->present = 1;
+    s->dpl = 0;
+    s->s = 1;
+    s->g = 1;
+    s->l = (uint8_t)(code64 ? 1 : 0);
+    s->db = (uint8_t)(code64 ? 0 : 1);
+}
+
+/* Lay a Linux bzImage, initrd, command line and boot tables into guest RAM and fill the initial
+   long-mode register state. SREGS must hold the vCPU's current special registers (KVM_GET_SREGS)
+   so fields this function does not own (apic_base, interrupt bitmap) are kept. */
+int vmb_load_linux(const vmb_setup *s, vmk_regs *regs, vmk_sregs *sregs) {
+    long setup_n, pm_n, cl_n, i;
+    unsigned char *zp, *ram;
+    uint32_t hdr_end, initrd_max;
+    uint64_t initrd_at = 0, *pt;
+    int ne = 0;
+    if (!s || !regs || !sregs || !s->ram || !s->kernel) return -EINVAL;
+    if (s->ram_low < (64ULL << 20) || s->ram_low > (3ULL << 30) || (s->ram_low & 0xfffff)) return -EINVAL;
+    if (vmb_check_bzimage(s->kernel, s->kernel_n, &setup_n) != 0) return -EINVAL;
+    ram = s->ram;
+    pm_n = s->kernel_n - setup_n;
+    if ((uint64_t)VMB_KERNEL + (uint64_t)pm_n + (16ULL << 20) > s->ram_low) return -E2BIG;
+    cl_n = s->cmdline ? (long)strlen(s->cmdline) : 0;
+    if (cl_n >= VMB_CMDLINE_CAP || (vmb_rd32(s->kernel + 0x238) && (uint32_t)cl_n > vmb_rd32(s->kernel + 0x238))) return -E2BIG;
+
+    /* kernel image (protected-mode part) */
+    memcpy(ram + VMB_KERNEL, s->kernel + setup_n, (size_t)pm_n);
+
+    /* zero page: setup header copied from the image, then the loader's fields */
+    zp = ram + VMB_ZERO_PAGE;
+    memset(zp, 0, 4096);
+    hdr_end = 0x202 + s->kernel[0x201];
+    if (hdr_end > 0x280 || hdr_end <= 0x1f1) hdr_end = 0x268;
+    memcpy(zp + 0x1f1, s->kernel + 0x1f1, hdr_end - 0x1f1);
+    zp[0x210] = 0xff;                 /* type_of_loader: undefined */
+    zp[0x211] |= 0x01 | 0x80;         /* LOADED_HIGH | CAN_USE_HEAP */
+    vmb_wr16(zp + 0x224, 0xfe00);     /* heap_end_ptr */
+    memset(ram + VMB_CMDLINE, 0, VMB_CMDLINE_CAP);
+    if (cl_n) memcpy(ram + VMB_CMDLINE, s->cmdline, (size_t)cl_n);
+    vmb_wr32(zp + 0x228, VMB_CMDLINE);
+
+    if (s->initrd && s->initrd_n > 0) {
+        initrd_max = vmb_rd32(s->kernel + 0x22c);
+        if (initrd_max == 0) initrd_max = 0x37ffffff;
+        {
+            uint64_t top = s->ram_low < (uint64_t)initrd_max + 1 ? s->ram_low : (uint64_t)initrd_max + 1;
+            if ((uint64_t)s->initrd_n + VMB_KERNEL + (uint64_t)pm_n + (16ULL << 20) > top) return -E2BIG;
+            initrd_at = (top - (uint64_t)s->initrd_n) & ~0x1fffffULL;
+        }
+        memcpy(ram + initrd_at, s->initrd, (size_t)s->initrd_n);
+        vmb_wr32(zp + 0x218, (uint32_t)initrd_at);
+        vmb_wr32(zp + 0x21c, (uint32_t)s->initrd_n);
+    }
+
+    /* E820: conventional memory, EBDA/BIOS hole, extended memory, RAM above 4 GiB */
+    ne = vmb_e820(zp, ne, 0, 0x9fc00, 1);
+    ne = vmb_e820(zp, ne, 0x9fc00, 0x400, 2);
+    ne = vmb_e820(zp, ne, 0xf0000, 0x10000, 2);
+    ne = vmb_e820(zp, ne, 0x100000, s->ram_low - 0x100000, 1);
+    if (s->ram_high) ne = vmb_e820(zp, ne, 1ULL << 32, s->ram_high, 1);
+    zp[0x1e8] = (unsigned char)ne;
+
+    /* linear framebuffer: screen_info as a VESA LFB (VIDEO_TYPE_VLFB), 32 bpp XRGB8888 */
+    if (s->fb.base) {
+        uint64_t fbsz = (uint64_t)s->fb.stride * s->fb.height;
+        zp[0x0f] = 0x23;
+        vmb_wr16(zp + 0x12, s->fb.width);
+        vmb_wr16(zp + 0x14, s->fb.height);
+        vmb_wr16(zp + 0x16, 32);
+        vmb_wr32(zp + 0x18, (uint32_t)s->fb.base);
+        vmb_wr32(zp + 0x1c, (uint32_t)((fbsz + 0xffff) >> 16)); /* 64 KiB units */
+        vmb_wr16(zp + 0x24, s->fb.stride);
+        zp[0x26] = 8; zp[0x27] = 16; /* red */
+        zp[0x28] = 8; zp[0x29] = 8;  /* green */
+        zp[0x2a] = 8; zp[0x2b] = 0;  /* blue */
+        zp[0x2c] = 8; zp[0x2d] = 24; /* reserved */
+        if (s->fb.base >> 32) {
+            vmb_wr32(zp + 0x36, 2); /* VIDEO_CAPABILITY_64BIT_BASE */
+            vmb_wr32(zp + 0x3a, (uint32_t)(s->fb.base >> 32));
+        }
+    }
+
+    /* identity map of 4 GiB: PML4[0] -> PDPT, PDPT[0..3] -> PD 0..3, 2 MiB pages */
+    memset(ram + VMB_PML4, 0, 0x6000);
+    pt = (uint64_t *)(ram + VMB_PML4);
+    pt[0] = VMB_PDPT | 0x03;
+    pt = (uint64_t *)(ram + VMB_PDPT);
+    for (i = 0; i < 4; i++) pt[i] = (uint64_t)(VMB_PD + i * 0x1000) | 0x03;
+    pt = (uint64_t *)(ram + VMB_PD);
+    for (i = 0; i < 4 * 512; i++) pt[i] = ((uint64_t)i << 21) | 0x83; /* present, rw, 2 MiB */
+
+    /* GDT: null, null, code64 (0x10), data (0x18) */
+    pt = (uint64_t *)(ram + VMB_GDT);
+    pt[0] = 0;
+    pt[1] = 0;
+    pt[2] = 0x00af9b000000ffffULL;
+    pt[3] = 0x00cf93000000ffffULL;
+
+    vmb_seg(&sregs->cs, 0x10, 11, 1);
+    vmb_seg(&sregs->ds, 0x18, 3, 0);
+    sregs->es = sregs->ds;
+    sregs->fs = sregs->ds;
+    sregs->gs = sregs->ds;
+    sregs->ss = sregs->ds;
+    memset(&sregs->tr, 0, sizeof sregs->tr);
+    sregs->tr.limit = 0x67;
+    sregs->tr.type = 11; /* busy 64-bit TSS */
+    sregs->tr.present = 1;
+    memset(&sregs->ldt, 0, sizeof sregs->ldt);
+    sregs->ldt.type = 2;
+    sregs->ldt.present = 1;
+    sregs->ldt.unusable = 1;
+    sregs->gdt.base = VMB_GDT;
+    sregs->gdt.limit = 4 * 8 - 1;
+    sregs->idt.base = 0;
+    sregs->idt.limit = 0;
+    sregs->cr0 = 0x80000011ULL; /* PG | ET | PE */
+    sregs->cr3 = VMB_PML4;
+    sregs->cr4 = 0x20;          /* PAE */
+    sregs->efer = 0x500;        /* LME | LMA */
+
+    memset(regs, 0, sizeof *regs);
+    regs->rip = VMB_KERNEL + 0x200;
+    regs->rsi = VMB_ZERO_PAGE;
+    regs->rsp = 0x8ff0;
+    regs->rflags = 2;
+    return 0;
+}

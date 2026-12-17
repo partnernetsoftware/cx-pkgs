@@ -1,0 +1,212 @@
+/* apps/cx-qemu/cx-qemu.cx -- headless virtual machine runner for agents and CI (cx-qemu V1).
+ *
+ * A UTM-class VM manager written in cx: Linux KVM (pkgs/vm vm.kvm), one vCPU, direct Linux boot.
+ * Takes QEMU's principles only, never its code (company-dev-hub cx-qemu plan, section 7.5).
+ *
+ *   cx-qemu probe                         /dev/kvm reachable? API version and a few capabilities
+ *   cx-qemu selftest                      real-mode code prints "OK" on COM1 and resets the VM
+ *   cx-qemu run --kernel BZIMAGE [--initrd FILE] [--append CMDLINE] [--mem MB] [--timeout SEC]
+ *                                         boot Linux headless; COM1 goes to standard output
+ *   cx-qemu mkinitrd OUT --init FILE [--add SRC:DEST]...
+ *                                         write a newc initramfs: /init, /dev/console, extra files
+ *
+ * Exit status: 0 the guest reset or powered off (run), the probe or self-test passed;
+ * 1 the guest failed (entry failure, internal error) or the self-test saw the wrong output;
+ * 2 usage or host error; 3 no usable /dev/kvm; 124 --timeout passed. */
+#pragma cx use vm.kvm
+#pragma cx use vm.pc
+#pragma cx use vm.cpio
+#pragma cx use vm.uart
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use mem.heap
+
+static const char *cq_prog = "cx-qemu";
+static vmp_pc cq_pc; /* large (serial buffers): static */
+
+static int cq_usage(void) {
+    sy_eprintf("usage: %s probe\n"
+               "       %s selftest\n"
+               "       %s run --kernel BZIMAGE [--initrd FILE] [--append CMDLINE] [--mem MB] [--timeout SEC]\n"
+               "       %s mkinitrd OUT --init FILE [--add SRC:DEST]...\n",
+               cq_prog, cq_prog, cq_prog, cq_prog);
+    return 2;
+}
+
+static int cq_kvm_err(const char *what, int r) {
+    sy_eprintf("%s: %s: %s\n", cq_prog, what, strerror(-r));
+    if (r == -ENODEV || r == -EACCES || r == -ENOSYS || r == -EPERM) return 3;
+    return 2;
+}
+
+static int cq_probe(void) {
+    vmk_sys k;
+    int r = vmk_open(&k);
+    if (r < 0) return cq_kvm_err("/dev/kvm", r);
+    printf("kvm api=12 vcpu_mmap=%ld\n", k.run_size);
+    printf("cap irqchip=%ld user_memory=%ld nr_vcpus=%ld max_vcpus=%ld pit2=%ld immediate_exit=%ld\n",
+           vmk_check_ext(&k, 0), vmk_check_ext(&k, 3), vmk_check_ext(&k, 9), vmk_check_ext(&k, 66),
+           vmk_check_ext(&k, 33), vmk_check_ext(&k, 136));
+    vmk_close(&k);
+    return 0;
+}
+
+/* mov dx,0x3f8; mov al,'O'; out dx,al; mov al,'K'; out dx,al; mov al,10; out dx,al;
+   mov al,0xfe; out 0x64,al (8042 reset); jmp $ */
+static const unsigned char cq_real_code[] = {
+    0xba, 0xf8, 0x03, 0xb0, 'O', 0xee, 0xb0, 'K', 0xee, 0xb0, 0x0a, 0xee,
+    0xb0, 0xfe, 0xe6, 0x64, 0xeb, 0xfe};
+
+static int cq_selftest(void) {
+    unsigned char out[64];
+    long n;
+    int r = vmp_create(&cq_pc, 64);
+    if (r < 0) return cq_kvm_err("create", r);
+    r = vmp_boot_real(&cq_pc, cq_real_code, sizeof cq_real_code);
+    if (r < 0) {
+        vmp_destroy(&cq_pc);
+        return cq_kvm_err("boot", r);
+    }
+    r = vmp_run(&cq_pc, 5000);
+    n = vmu_tx_take(&cq_pc.uart, out, sizeof out - 1);
+    out[n < 0 ? 0 : n] = 0;
+    vmp_destroy(&cq_pc);
+    if (r != VMP_STOP_RESET || n != 3 || memcmp(out, "OK\n", 3) != 0) {
+        printf("selftest FAIL stop=%d why=%s serial=%ld:%s\n", r, cq_pc.why, n, (char *)out);
+        return 1;
+    }
+    printf("selftest ok stop=reset exits=%ld serial=OK\n", cq_pc.exits);
+    return 0;
+}
+
+static int cq_read(const char *path, unsigned char **buf, int64_t *n, int64_t max) {
+    int r = sy_read_file(path, buf, n, max);
+    if (r < 0) sy_eprintf("%s: %s: %s\n", cq_prog, path, strerror(-r));
+    return r;
+}
+
+static int cq_run(int argc, char **argv) {
+    const char *kpath = 0, *ipath = 0, *append = "console=ttyS0 reboot=k panic=-1";
+    long mem = 512, tmo = 0;
+    unsigned char *kern = 0, *initrd = 0;
+    int64_t kn = 0, in = 0;
+    int i, r, rc;
+    for (i = 0; i < argc; i++) {
+        if (i + 1 >= argc) return cq_usage();
+        if (!strcmp(argv[i], "--kernel")) kpath = argv[++i];
+        else if (!strcmp(argv[i], "--initrd")) ipath = argv[++i];
+        else if (!strcmp(argv[i], "--append")) append = argv[++i];
+        else if (!strcmp(argv[i], "--mem")) mem = strtol(argv[++i], 0, 10);
+        else if (!strcmp(argv[i], "--timeout")) tmo = strtol(argv[++i], 0, 10);
+        else return cq_usage();
+    }
+    if (!kpath || mem < 64 || tmo < 0) return cq_usage();
+    if (cq_read(kpath, &kern, &kn, 256L << 20) < 0) return 2;
+    if (ipath && cq_read(ipath, &initrd, &in, 2048L << 20) < 0) {
+        mm_free(kern);
+        return 2;
+    }
+    r = vmp_create(&cq_pc, mem);
+    if (r < 0) {
+        rc = cq_kvm_err("create", r);
+        goto out;
+    }
+    cq_pc.out_fd = 1;
+    r = vmp_boot_linux(&cq_pc, kern, kn, initrd, in, append);
+    if (r < 0) {
+        vmp_destroy(&cq_pc);
+        sy_eprintf("%s: boot: %s (is %s an x86_64 bzImage, protocol 2.12+?)\n", cq_prog, strerror(-r), kpath);
+        rc = 2;
+        goto out;
+    }
+    r = vmp_run(&cq_pc, tmo * 1000);
+    vmp_destroy(&cq_pc);
+    if (r < 0) {
+        rc = cq_kvm_err("run", r);
+    } else if (r == VMP_STOP_TIMEOUT) {
+        sy_eprintf("\n%s: timeout after %ld s (%ld exits)\n", cq_prog, tmo, cq_pc.exits);
+        rc = 124;
+    } else if (r == VMP_STOP_RESET || r == VMP_STOP_POWEROFF) {
+        sy_eprintf("\n%s: guest %s: %s, %ld exits\n", cq_prog, r == VMP_STOP_RESET ? "reset" : "powered off", cq_pc.why,
+                   cq_pc.exits);
+        rc = 0;
+    } else {
+        sy_eprintf("\n%s: guest stopped: %s\n", cq_prog, cq_pc.why);
+        rc = 1;
+    }
+out:
+    mm_free(kern);
+    if (initrd) mm_free(initrd);
+    return rc;
+}
+
+static int cq_mkinitrd(int argc, char **argv) {
+    vmc_buf b;
+    const char *out, *init = 0;
+    unsigned char *data = 0;
+    int64_t n = 0;
+    int i, r;
+    if (argc < 1) return cq_usage();
+    out = argv[0];
+    unsigned char *mem = (unsigned char *)mm_alloc(256L << 20);
+    if (!mem) return 2;
+    vmc_init(&b, mem, 256L << 20);
+    r = vmc_dir(&b, "dev", 0755);
+    if (r == 0) r = vmc_node(&b, "dev/console", 0600, 5, 1);
+    if (r == 0) r = vmc_node(&b, "dev/null", 0666, 1, 3);
+    if (r == 0) r = vmc_dir(&b, "proc", 0755);
+    if (r == 0) r = vmc_dir(&b, "sys", 0755);
+    if (r == 0) r = vmc_dir(&b, "tmp", 01777);
+    if (r == 0) r = vmc_dir(&b, "bin", 0755);
+    for (i = 1; r == 0 && i < argc; i++) {
+        const char *src, *dst;
+        char spec[512];
+        char *colon;
+        if (i + 1 >= argc) break;
+        if (!strcmp(argv[i], "--init")) {
+            init = argv[++i];
+            src = init;
+            dst = "init";
+        } else if (!strcmp(argv[i], "--add")) {
+            if (strlen(argv[i + 1]) >= sizeof spec) break;
+            strcpy(spec, argv[++i]);
+            colon = strchr(spec, ':');
+            if (!colon || colon == spec || !colon[1]) break;
+            *colon = 0;
+            src = spec;
+            dst = colon + 1;
+            while (*dst == '/') dst++;
+        } else {
+            break;
+        }
+        if (cq_read(src, &data, &n, 48L << 20) < 0) {
+            mm_free(mem);
+            return 2;
+        }
+        r = vmc_file(&b, dst, 0755, data, n);
+        mm_free(data);
+        data = 0;
+    }
+    if (r == 0 && (!init || i < argc)) {
+        mm_free(mem);
+        return cq_usage();
+    }
+    if (r == 0) r = vmc_finish(&b);
+    if (r == 0) r = sy_write_atomic(out, b.p, b.n, 0644);
+    mm_free(mem);
+    if (r < 0) {
+        sy_eprintf("%s: mkinitrd %s: %s\n", cq_prog, out, strerror(-r));
+        return 2;
+    }
+    printf("%s: %ld bytes\n", out, b.n);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return cq_usage();
+    if (!strcmp(argv[1], "probe")) return cq_probe();
+    if (!strcmp(argv[1], "selftest")) return cq_selftest();
+    if (!strcmp(argv[1], "run")) return cq_run(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "mkinitrd")) return cq_mkinitrd(argc - 2, argv + 2);
+    return cq_usage();
+}
