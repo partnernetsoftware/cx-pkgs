@@ -416,7 +416,7 @@ int sy_fstat(int fd, sy_stat_t *out)
 
 fstat FD into OUT. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L243)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L249)
 
 ### sy_fstat_links
 
@@ -426,7 +426,7 @@ int sy_fstat_links(int fd, sy_stat_t *out, long *links)
 
 Read the usual FD status and its link count in the same stat snapshot.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L254)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L260)
 
 ### sy_stat_trusted_owner
 
@@ -436,7 +436,7 @@ int sy_stat_trusted_owner(const sy_stat_t *st, long uid)
 
 Root or the selected owner may write; group and others may not.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L263)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L269)
 
 ### sy_reg_size
 
@@ -448,7 +448,7 @@ Byte size of FD when it is a regular file. The size (0 is an empty file),
 or -1 when fstat fails or FD is not a regular file. Callers that only need
 this number do not copy sy_stat_t.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L270)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L276)
 
 ### sy_open
 
@@ -458,7 +458,7 @@ int sy_open(const char *path, int flags, int mode)
 
 Open PATH with the prelude's O_* FLAGS and MODE (used with O_CREAT), retrying EINTR. The fd, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L277)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L283)
 
 ### sy_open_new
 
@@ -469,7 +469,7 @@ int sy_open_new(const char *path, int mode)
 Create a new file. -EEXIST when PATH is already there. The fd, or -errno.
 Linux: close-on-exec, and a final symlink is not followed.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L304)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L310)
 
 ### sy_open_read
 
@@ -479,7 +479,7 @@ int sy_open_read(const char *path)
 
 Open PATH for reading. The fd, or -errno. Linux sets O_NONBLOCK.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L310)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L316)
 
 ### sy_open_read_nonblocking
 
@@ -490,7 +490,7 @@ int sy_open_read_nonblocking(const char *path)
 Open for reading with O_NONBLOCK from the first open, or fail before
 opening if the host cannot guarantee that flag.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L325)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L331)
 
 ### sy_realpath
 
@@ -502,7 +502,7 @@ The canonical absolute path of PATH (symlinks, '.' and '..' resolved) into DST o
 Its length, or -errno (-ENAMETOOLONG when it does not fit). Two names of one file give the same
 result, so module and file identity can compare these.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L410)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L416)
 
 ### sy_self_path
 
@@ -510,7 +510,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_self_path(char *dst, int cap)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L525)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L531)
 
 ### sy_lseek
 
@@ -520,7 +520,7 @@ long sy_lseek(int fd, long off, int whence)
 
 Reposition FD to OFF from WHENCE (the prelude's SEEK_SET/SEEK_CUR/SEEK_END). The new offset, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L531)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L537)
 
 ### sy_read
 
@@ -530,7 +530,7 @@ long sy_read(int fd, void *buf, long n)
 
 Read up to N bytes from FD (retrying EINTR). The count, 0 at end, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L539)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L557)
 
 ### sy_read_once
 
@@ -542,7 +542,7 @@ One read, EINTR not retried: a single interrupted read is -EINTR.  The count,
 0 at end, or -errno.  For callers whose contract is exactly one read and a
 signal means an error, not a silent retry (input.cx's cxi_read).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L548)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L567)
 
 ### sy_read_full
 
@@ -554,7 +554,7 @@ Read exactly N bytes into BUF (retrying EINTR, the read half of sy_write_all).
 0 on success; -errno on error; -EIO when the end of input arrives before N
 bytes (a short read is a named error, not a silent partial).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L558)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L578)
 
 ### sy_write_all
 
@@ -564,7 +564,7 @@ int sy_write_all(int fd, const void *buf, long n)
 
 Write all N bytes of BUF to FD (a file or pipe; sockets: sy_send_all). 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L574)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L595)
 
 ### sy_fsync
 
@@ -574,7 +574,7 @@ int sy_fsync(int fd)
 
 fsync FD. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L589)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L611)
 
 ### sy_fdatasync
 
@@ -586,7 +586,7 @@ Flush FD's data (not the inode metadata) to disk (Rust std::fs::File::sync_data,
 POSIX fdatasync).  Faster than sy_fsync when the size/atime do not need to be
 durable.  0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L619)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L641)
 
 ### sy_truncate
 
@@ -598,7 +598,7 @@ Set FD's length to SIZE bytes (Rust std::fs::File::set_len, POSIX ftruncate).
 A larger SIZE extends (the new bytes read as zero); a smaller SIZE truncates.
 0, or -errno: -EINVAL for a negative SIZE or a bad FD, -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L639)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L661)
 
 ### sy_close
 
@@ -608,7 +608,7 @@ int sy_close(int fd)
 
 Close an owned file descriptor or socket token. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L655)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L678)
 
 ### sy_mkdir
 
@@ -618,7 +618,7 @@ int sy_mkdir(const char *path, int mode)
 
 Make PATH (one level) with MODE. 0, or -errno (-EEXIST when it exists).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L661)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L684)
 
 ### sy_copy
 
@@ -631,7 +631,7 @@ Copy SRC to DST byte-for-byte (Rust std::fs::copy).  Built on sy_open + sy_read
 parts.  The destination is created (O_TRUNC) with MODE.  A short read that is
 not end-of-input is -EIO.  0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L706)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L729)
 
 ### sy_mkfifo
 
@@ -643,7 +643,7 @@ Make PATH a FIFO (named pipe) with MODE permission bits (Rust std::os::unix::
 fs::symlink's sibling; POSIX mkfifo).  0, or -errno: -EINVAL for an empty
 PATH, -ENOSYS on Windows and macOS.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L729)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L752)
 
 ### sy_chmod
 
@@ -653,7 +653,7 @@ int sy_chmod(const char *path, int mode)
 
 Set PATH's permission bits. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L735)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L758)
 
 ### sy_chdir
 
@@ -664,7 +664,7 @@ int sy_chdir(const char *path)
 Make PATH this process's working directory. 0, or -errno (-EINVAL for an empty PATH).
 The prelude chdir is SetCurrentDirectoryA on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L743)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L766)
 
 ### sy_stat
 
@@ -674,7 +674,7 @@ int sy_stat(const char *path, sy_stat_t *out)
 
 stat PATH (following links) into OUT. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L823)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L846)
 
 ### sy_statvfs
 
@@ -682,7 +682,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_statvfs(const char *path, sy_statvfs_t *out)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L911)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L934)
 
 ### sy_disk_avail_mb
 
@@ -692,7 +692,7 @@ long sy_disk_avail_mb(const char *path)
 
 Unprivileged available bytes / 1048576. The MiB count (>=0), or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L917)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L940)
 
 ### sy_lstat
 
@@ -704,7 +704,7 @@ lstat PATH without following the final component. Windows reports reparse
 points (including junctions) as kind 'l'. ctime is creation time, not last
 access; pre-1970 times are no longer clamped to zero. Returns 0 or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L967)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L990)
 
 ### sy_lstatat
 
@@ -717,7 +717,7 @@ unchanged on failure. Does not follow a final symlink; intermediate symlinks
 and trailing slashes use POSIX resolution. Not confinement or an atomic
 snapshot with enumeration or open. Windows returns -ENOSYS for valid inputs.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L991)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1014)
 
 ### sy_is_reg
 
@@ -728,7 +728,7 @@ int sy_is_reg(const char *path)
 1 when PATH is a regular file, 0 when it exists and is not, -ENOENT when
 absent, otherwise -errno. Linux uses lstat, so a symlink is not regular.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L998)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1021)
 
 ### sy_rename
 
@@ -738,7 +738,7 @@ int sy_rename(const char *from, const char *to)
 
 Rename FROM to TO. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1047)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1070)
 
 ### sy_unlink
 
@@ -748,7 +748,7 @@ int sy_unlink(const char *path)
 
 Unlink PATH. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1053)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1076)
 
 ### sy_rmdir
 
@@ -760,7 +760,7 @@ Remove the empty directory PATH (Rust std::fs::remove_dir). 0, or -errno:
 -EINVAL for an empty argument, -ENOTEMPTY / -EEXIST / -ENOTDIR from the
 prelude rmdir.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1062)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1085)
 
 ### sy_symlink
 
@@ -771,7 +771,7 @@ int sy_symlink(const char *target, const char *link)
 Make LINK a symbolic link holding TARGET (not checked: a dangling link is allowed).
 0, or -errno: -EINVAL for an empty argument, -EEXIST when LINK exists; -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1082)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1105)
 
 ### sy_readlink
 
@@ -785,7 +785,7 @@ may NUL-terminate at the returned length when it is < CAP.  Returns the target
 byte length, or -errno: -EINVAL for an empty/null argument, -EINVAL for a null
 DST or non-positive CAP, -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1108)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1131)
 
 ### sy_exists
 
@@ -799,7 +799,7 @@ other failure (ENOTDIR, EACCES, ...) and for an empty PATH: those are not
 and every other L0 function answer "0 means success", so `sy_exists(p) == 0`
 asks for "absent" and reads as the opposite of what it looks like.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1134)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1157)
 
 ### sy_access
 
@@ -811,7 +811,7 @@ Test PATH's accessibility for MODE (R_OK|W_OK|X_OK or F_OK, the prelude's flags;
 Rust std::fs::metadata's permission half).  0 when accessible, -errno otherwise
 (-ENOENT absent, -EACCES denied).  -EINVAL for an empty PATH.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1154)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1177)
 
 ### sy_mkdir_all
 
@@ -823,7 +823,7 @@ mkdir -p (Rust create_dir_all; Node mkdir recursive).  Every missing ancestor is
 0 (an existing directory counts), -ENOTDIR when PATH or an ancestor exists and is not a directory,
 else -errno.  Both '/' and (Windows) '\\' separate components; platform root prefix is skipped.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1178)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1201)
 
 ### sy_read_file
 
@@ -835,7 +835,7 @@ Read all of PATH into a new buffer (*OUT, free with mm_free; one 0 byte follows 
 counted in *N).  MAX > 0 bounds the size: a larger file is -EFBIG, nothing allocated.  -errno
 otherwise; -ENOMEM when the buffer cannot be had.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1210)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1233)
 
 ### sy_write_file
 
@@ -845,7 +845,7 @@ int sy_write_file(const char *path, const void *buf, int64_t n, int mode)
 
 Create or truncate PATH (MODE when created) and write N bytes.  0, or -errno.  Not atomic.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1275)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1298)
 
 ### sy_append_file
 
@@ -855,7 +855,7 @@ int sy_append_file(const char *path, const void *buf, int64_t n, int mode)
 
 Append N bytes to PATH, creating it with MODE.  0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1280)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1303)
 
 ### sy_write_atomic
 
@@ -866,7 +866,7 @@ int sy_write_atomic(const char *path, const void *buf, int64_t n, int mode)
 Replace PATH with N bytes: write a sibling temporary, fsync, rename over PATH.  On failure PATH is
 untouched and the temporary is removed.  0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1310)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1333)
 
 ### sy_mkdtemp
 
@@ -877,7 +877,7 @@ int sy_mkdtemp(const char *dir, const char *prefix, char *path, int cap)
 Make a fresh directory (mode 0700) DIR/PREFIXxxxxxxxx and write its path into PATH (CAP bytes).
 0, -ERANGE when PATH is too small, else -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1333)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L1356)
 
 ### sy_privdir_open
 
@@ -889,7 +889,7 @@ Open (and optionally create) a private directory by walking components without
 following symlinks/reparse points and verifying owner + 0700 / private ACL.
 Returns a directory handle/fd (>= 0), or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2014)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2037)
 
 ### sy_privdir_open_file
 
@@ -900,7 +900,7 @@ int sy_privdir_open_file(int dirfd, const char *name, int write_mode)
 Open a single-component regular file inside a capability directory handle.
 write_mode: 0=read-only existing, 1=read-write/create, 2=exclusive create.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2021)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2044)
 
 ### sy_privdir_publish
 
@@ -910,7 +910,7 @@ int sy_privdir_publish(int dirfd, const char *tmpname, const char *dstname)
 
 Atomically replace DSTNAME with TMPNAME inside the capability directory DIRFD.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2027)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2050)
 
 ### sy_privdir_unlink
 
@@ -920,7 +920,7 @@ int sy_privdir_unlink(int dirfd, const char *name)
 
 Unlink a single-component entry NAME inside the capability directory DIRFD.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2033)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/fs.cx#L2056)
 
 ### Constants and types
 
@@ -1031,7 +1031,7 @@ int sy_vprintf(const char *fmt, va_list ap)
 
 vprintf(FMT, AP) to stdout: bytes written, negative on error.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L32)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L33)
 
 ### sy_veprintf
 
@@ -1041,7 +1041,7 @@ int sy_veprintf(const char *fmt, va_list ap)
 
 vfprintf(stderr, FMT, AP): bytes written, negative on error.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L37)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L38)
 
 ### sy_printf
 
@@ -1051,7 +1051,7 @@ int sy_printf(const char *fmt, ...)
 
 printf(FMT, ...) to stdout.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L42)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L43)
 
 ### sy_eprintf
 
@@ -1061,7 +1061,7 @@ int sy_eprintf(const char *fmt, ...)
 
 fprintf(stderr, FMT, ...).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L52)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L53)
 
 ### sy_puts
 
@@ -1071,7 +1071,7 @@ int sy_puts(const char *s)
 
 puts(S): S and a newline to stdout; what the prelude's puts returns (nonnegative).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L62)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L63)
 
 ### sy_isatty
 
@@ -1081,7 +1081,7 @@ int sy_isatty(int fd)
 
 1 when FD is a terminal, else 0 (isatty; never -errno).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L67)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L68)
 
 ### sy_strerror
 
@@ -1092,7 +1092,7 @@ const char *sy_strerror(int e)
 The prelude's strerror text for E, given as errno (E > 0) or as a sy_* -errno (E < 0).
 The text is static; never 0.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L73)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L74)
 
 ### sy_fd_nonblock
 
@@ -1104,7 +1104,7 @@ O_NONBLOCK on FD on (ON != 0) or off: F_GETFL then F_SETFL on Unix, or
 FIONBIO on Winsock tagged fds on Windows. 0, or -errno (-EBADF for a closed
 fd; -ENOSYS for non-socket Windows handles).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L115)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L118)
 
 ### sy_fd_cloexec
 
@@ -1115,7 +1115,7 @@ int sy_fd_cloexec(int fd, int on)
 FD_CLOEXEC on FD on (ON != 0) or off: F_GETFD then F_SETFD. 0, or -errno
 (-EBADF for a closed fd; -ENOSYS on Windows).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L121)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/io.cx#L124)
 
 ## sys.landlock
 
@@ -2054,7 +2054,7 @@ group led by it). 0, or -errno: -EINVAL for a negative argument, -ESRCH when PID
 this process nor a child, -EACCES for a child that has already exec'd, -EPERM for a session
 leader or a group in another session; -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L186)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L191)
 
 ### sy_at_fdcwd
 
@@ -2065,7 +2065,7 @@ int sy_at_fdcwd(void)
 The directory fd that means "relative to the current directory" for
 sy_openat/sy_linkat (-1 where these calls are unavailable).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L193)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L198)
 
 ### sy_setsid
 
@@ -2076,7 +2076,7 @@ long sy_setsid(void)
 Start a new session (the caller becomes its leader, with no controlling
 tty). The new session id, or -errno (-EPERM for a group leader).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L197)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L202)
 
 ### sy_getpgid
 
@@ -2086,7 +2086,7 @@ long sy_getpgid(int pid)
 
 The process group of PID (0: this process), or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L200)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L205)
 
 ### sy_child_subreaper
 
@@ -2097,7 +2097,7 @@ int sy_child_subreaper(void)
 Adopt orphaned descendants of this process. Set before spawning the job.
 Returns 0 on success, -ENOSYS when the target has no subreaper, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L204)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L209)
 
 ### sy_killpg
 
@@ -2107,7 +2107,7 @@ int sy_killpg(int pgrp, int sig)
 
 Send SIG to every process of group PGRP. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L220)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L225)
 
 ### sy_socketpair
 
@@ -2117,7 +2117,7 @@ int sy_socketpair(int sv[2])
 
 A connected pair of AF_UNIX stream sockets into SV. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L226)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L231)
 
 ### sy_tcgetpgrp
 
@@ -2127,7 +2127,7 @@ long sy_tcgetpgrp(int fd)
 
 The foreground process group of the terminal on FD, or -errno (-ENOTTY).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L232)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L237)
 
 ### sy_tcsetpgrp
 
@@ -2137,7 +2137,7 @@ int sy_tcsetpgrp(int fd, int pgrp)
 
 Make PGRP the foreground process group of the terminal on FD. 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L239)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L244)
 
 ### sy_pty_open
 
@@ -2149,9 +2149,14 @@ Open a new pseudo-terminal: the master side (opened read-write, not as a control
 goes to *MASTER and the slave's path ("/dev/pts/3", "/dev/ttys004") to NAME, NUL-terminated,
 at most CAP bytes. The slave is granted and unlocked (posix_openpt, grantpt, unlockpt, ptsname),
 ready to be opened. 0, or -errno: -EINVAL for a null argument, -ERANGE when CAP is too small
-(the master is closed again), -ENOSYS on Windows.
+(the master is closed again).
+Windows: a ConPTY pseudo console of 24x80; NAME is "conpty:N", not a path; there is no slave:
+SY_SPAWN_PTY takes the master as pty_fd, and sy_close(master) ends the pseudo console (any
+child still on it is terminated). At most 16 at once (then -EMFILE). Whether the child
+exited comes from sy_proc_wait; once it has, a read drains the rest and the next read
+answers 0 or, non-blocking, -EAGAIN (conhost may keep the pipe open), never blocks for good.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L249)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L259)
 
 ### sy_tty_make_ctty
 
@@ -2163,7 +2168,7 @@ Make the terminal on FD the controlling terminal of this process, which must be 
 leader without one (call sy_setsid first). 0, or -errno (-EPERM when not a session leader,
 -ENOTTY for a non-terminal); -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L288)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L299)
 
 ### sy_pty_resize
 
@@ -2173,10 +2178,10 @@ int sy_pty_resize(int fd, int rows, int cols)
 
 Set the window size of the terminal on FD (master or slave) to ROWS x COLS (TIOCSWINSZ);
 the kernel sends SIGWINCH to the terminal's foreground group when the size changes.
-0, or -errno: -EINVAL for ROWS or COLS outside 1..65535, -ENOTTY for a non-terminal,
--ENOSYS on Windows.
+0, or -errno: -EINVAL for ROWS or COLS outside 1..65535, -ENOTTY for a non-terminal.
+Windows: ResizePseudoConsole on a sy_pty_open master; ROWS and COLS are 1..32767.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-pty-spawn.cx` · [source](../../../std/sys/posix.cx#L300)
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-pty-spawn.cx` · [source](../../../std/sys/posix.cx#L311)
 
 ### sy_pty_size
 
@@ -2185,9 +2190,10 @@ int sy_pty_size(int fd, int *rows, int *cols)
 ```
 
 The window size of the terminal on FD (TIOCGWINSZ) into *ROWS and *COLS.
-0, or -errno: -EINVAL for a null pointer, -ENOTTY for a non-terminal, -ENOSYS on Windows.
+0, or -errno: -EINVAL for a null pointer, -ENOTTY for a non-terminal.
+Windows: the size last set on a sy_pty_open master (ConPTY has no query).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-pty-spawn.cx` · [source](../../../std/sys/posix.cx#L310)
+Errors: `returns-neg-errno` · platforms: `all` · test: `std/sys/tests/check-pty-spawn.cx` · [source](../../../std/sys/posix.cx#L323)
 
 ### sy_openat
 
@@ -2197,7 +2203,7 @@ int sy_openat(int dfd, const char *path, int flags, int mode)
 
 openat(2): PATH relative to directory DFD (sy_at_fdcwd() for the cwd). The fd, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L323)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L337)
 
 ### sy_readlinkat
 
@@ -2210,7 +2216,7 @@ Return the byte count without a NUL, or -errno. A full buffer yields
 -ENOSPC and may contain a prefix. AT_FDCWD is not accepted.
 Intermediate components follow normal POSIX resolution.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L339)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L353)
 
 ### sy_openat_read_nofollow
 
@@ -2221,7 +2227,7 @@ int sy_openat_read_nofollow(int dfd, const char *rel)
 Open REL without following a final symlink. POSIX uses O_NONBLOCK and O_CLOEXEC.
 Windows supports files at AT_FDCWD, refuses reparse points, and does not inherit the handle.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L353)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L367)
 
 ### sy_openat_dir_nofollow
 
@@ -2236,7 +2242,7 @@ returns -EBADF. NAME must be nonempty, contain no '/', and be neither "."
 nor ".."; invalid names return -EINVAL. Otherwise return the FD or -errno
 from the directory open, without fallback (-ENOSYS on Windows).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L365)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L379)
 
 ### sy_open_dir_nofollow
 
@@ -2249,7 +2255,7 @@ normalizing trailing '/' so POSIX does not dereference a symlink before O_NOFOLL
 The fd, or -errno (-ENOENT missing, -ELOOP/-ENOTDIR symlink or non-dir, -ENOSYS on Windows).
 Intermediate path component symlinks are outside this guarantee.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L378)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L392)
 
 ### sy_linkat
 
@@ -2259,7 +2265,7 @@ int sy_linkat(int oldd, const char *oldp, int newd, const char *newp, int flags)
 
 linkat(2): a new hard link NEWP (in NEWD) to OLDP (in OLDD). 0, or -errno (-EEXIST: NEWP exists).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L433)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L447)
 
 ### sy_mkdirat
 
@@ -2269,7 +2275,7 @@ int sy_mkdirat(int dfd, const char *name, int mode)
 
 mkdirat(2): directory NAME in DFD with MODE. 0, or -errno (-EEXIST when it exists).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L439)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L453)
 
 ### sy_unlinkat
 
@@ -2281,7 +2287,7 @@ unlinkat(2): remove NAME in DFD; DIR 1 removes an (empty) directory. 0, or -errn
 An L0 primitive for code that owns the entry it removes (a temp file it just
 made); deleting trees and user paths goes through cx_rmtree, the guard.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L447)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L461)
 
 ### sy_dir_names
 
@@ -2296,7 +2302,7 @@ Linux records (getdents64): reclen at byte 16, name at 19. macOS records
 (getdirentries64): reclen at 16, namlen at 18, name at 21 -- written from
 <sys/dirent.h>, not yet run on a Mac.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L458)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L472)
 
 ### sy_tty_get
 
@@ -2307,7 +2313,7 @@ int sy_tty_get(int fd, sy_tty_t *t)
 The modes of the terminal on FD into T. 0, or -errno (-ENOTTY: not a terminal; macOS answers
 the request on a device without terminal modes, /dev/null for one, with ENODEV).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L502)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L516)
 
 ### sy_tty_set
 
@@ -2318,7 +2324,7 @@ int sy_tty_set(int fd, const sy_tty_t *t, int flush)
 Set the terminal on FD to T. FLUSH 1 first waits for output to drain and
 drops unread input (TCSAFLUSH), 0 applies at once (TCSANOW). 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L512)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L526)
 
 ### sy_tty_same
 
@@ -2328,7 +2334,7 @@ int sy_tty_same(const sy_tty_t *a, const sy_tty_t *b)
 
 1 when A and B hold the same modes.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L518)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L532)
 
 ### sy_flock
 
@@ -2339,7 +2345,7 @@ int sy_flock(int fd, int op)
 flock(2) on FD: OP is 1 shared, 2 exclusive, 8 unlock, |4 not to wait.
 0, or -errno (-EWOULDBLOCK when held and not waiting).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L645)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L659)
 
 ### sy_lockf
 
@@ -2347,7 +2353,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_lockf(int fd, int write, int wait)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L667)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L681)
 
 ### sy_unlockf
 
@@ -2355,7 +2361,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_unlockf(int fd)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L669)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L683)
 
 ### sy_trylock_ex
 
@@ -2363,7 +2369,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_trylock_ex(int fd)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L718)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L732)
 
 ### sy_unlock_ex
 
@@ -2371,7 +2377,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_unlock_ex(int fd)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L720)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L734)
 
 ### sy_getrlimit
 
@@ -2379,7 +2385,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_getrlimit(int res, sy_rlimit_t *out)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L747)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L761)
 
 ### sy_setrlimit
 
@@ -2387,7 +2393,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_setrlimit(int res, const sy_rlimit_t *lim)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L759)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L773)
 
 ### sy_rlimit_as
 
@@ -2398,7 +2404,7 @@ long sy_rlimit_as(void)
 Current RLIMIT_AS soft limit in bytes, -1 when unlimited (or no address-space limit
 on Windows), or negative -errno on syscall failure.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L773)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L787)
 
 ### sy_dir_open
 
@@ -2408,7 +2414,7 @@ int sy_dir_open(sy_dir_t *d, const char *path)
 
 Open directory PATH for iteration with sy_dir_next.  0, or -errno (-EMFILE: 32 iterators open).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L938)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L952)
 
 ### sy_dir_next
 
@@ -2419,7 +2425,7 @@ int sy_dir_next(sy_dir_t *d)
 The next entry of D (not "." or ".."): 1 with D->name, D->name_n and D->kind set ('f' 'd' 'l' 's' 'p' or '?'),
 0 at the end, -errno otherwise (-ENAMETOOLONG: the name is over 255 bytes; the entry is skipped).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L955)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L969)
 
 ### sy_dir_close
 
@@ -2429,7 +2435,7 @@ int sy_dir_close(sy_dir_t *d)
 
 Close D.  0, or -EBADF (never opened, or already closed).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L961)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L975)
 
 ### sy_walk_paths
 
@@ -2439,7 +2445,7 @@ int sy_walk_paths(const char *root, int (*visit)(const char *, int, void *), voi
 
 Visit descendants without following links. The callback owns no path storage.
 
-Errors: `returns-neg-errno-or-callback-status` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L972)
+Errors: `returns-neg-errno-or-callback-status` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L986)
 
 ### sy_remove_all
 
@@ -2451,7 +2457,7 @@ rm -r PATH (Rust remove_dir_all; Node rm recursive).  Never follows a symbolic l
 junction or other reparse point is removed as a link and its target is left alone.  An absent PATH
 is 0; "", "/", "." and ".." are -EINVAL.  0, or the first -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1024)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1038)
 
 ### sy_link
 
@@ -2461,7 +2467,7 @@ int sy_link(const char *from, const char *to)
 
 link(2): FROM gets a second name TO.  0, or -errno (-EEXIST).  -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1030)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1044)
 
 ### sy_utimes
 
@@ -2473,7 +2479,7 @@ Set PATH's access and modification times (seconds + nanoseconds; follows symboli
 0, or -errno; -EINVAL for ns outside 0..999999999; -ENOSYS on Windows.  macOS has no utimensat
 system call: setattrlist(2) sets both times, nanoseconds included.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1037)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1051)
 
 ### sy_pread
 
@@ -2483,7 +2489,7 @@ long sy_pread(int fd, void *buf, long n, int64_t off)
 
 read at byte offset OFF without moving the file position.  Bytes read (0 at end), or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1073)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1087)
 
 ### sy_pwrite
 
@@ -2493,7 +2499,7 @@ long sy_pwrite(int fd, const void *buf, long n, int64_t off)
 
 write at byte offset OFF without moving the file position.  Bytes written, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1079)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1093)
 
 ### sy_fchmod
 
@@ -2505,7 +2511,7 @@ Set the permission bits of the open file FD to MODE (0..07777).  0, or -errno:
 -EINVAL for a negative fd or a mode outside 0..07777, -EBADF, -EPERM when the caller
 does not own the file; -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1087)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1101)
 
 ### sy_umask
 
@@ -2517,7 +2523,7 @@ Set the process file-creation mask to MASK (0..0777) and return the previous mas
 (0..0777), so a read is two calls: old = sy_umask(0); sy_umask(old).  umask(2) cannot
 fail; -EINVAL for a MASK outside 0..0777, -ENOSYS on Windows.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1096)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1110)
 
 ### sy_chown
 
@@ -2531,7 +2537,7 @@ below -1, -EPERM when a non-root caller names an owner other than its own or a g
 is not in, -ENOENT; -ENOSYS on Windows.  Linux arm64 has no chown number: every target
 with no chown number goes through fchownat relative to the current directory instead.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1107)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1121)
 
 ### sy_pipe2_sys
 
@@ -2544,7 +2550,7 @@ The pipe2 system call where the target has one (Linux): both ends created with F
 FDS or an unknown flag bit, -EMFILE; -ENOSYS where there is no pipe2 number (macOS,
 Windows), which is the signal for sy_pipe2 in sys.proc to take its own path.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1123)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/posix.cx#L1137)
 
 ### Constants and types
 
@@ -2700,7 +2706,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_spawn(const sy_spawn_t *o, sy_child_t *c)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1455)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1484)
 
 ### sy_proc_kill
 
@@ -2710,7 +2716,7 @@ int sy_proc_kill(sy_child_t *c, int sig)
 
 Signal the child (its whole group when it has one). 0, or -errno (-ESRCH once gone).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1507)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1536)
 
 ### sy_proc_try_wait
 
@@ -2720,7 +2726,7 @@ int sy_proc_try_wait(sy_child_t *c, sy_exit_t *st)
 
 1 reaped (*ST filled), 0 still running, -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1560)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1589)
 
 ### sy_proc_wait
 
@@ -2731,7 +2737,7 @@ int sy_proc_wait(sy_child_t *c, sy_exit_t *st)
 On expiry, signal the group with SIGKILL and reap the direct child.
 Descendants that leave the group are outside this contract.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1579)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1608)
 
 ### sy_proc_end
 
@@ -2739,7 +2745,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_end(sy_child_t *c, int grace_ms, sy_exit_t *st)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1616)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1645)
 
 ### sy_proc_close
 
@@ -2750,7 +2756,7 @@ int sy_proc_close(sy_child_t *c)
 Close the parent ends of the pipes; neither kills nor waits.
 If the child is still LIVE in the ownership table, transfer it to ABANDONED.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1645)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1674)
 
 ### sy_proc_run_capture
 
@@ -2760,7 +2766,7 @@ int sy_proc_run_capture(const sy_spawn_t *o, char *out, int cap, int *cut, sy_ex
 
 spawn + capture merged stdout/stderr (draining pipe continuously to prevent buffer deadlock) + wait + close.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1698)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1727)
 
 ### sy_proc_run
 
@@ -2770,7 +2776,7 @@ int sy_proc_run(const sy_spawn_t *o, sy_exit_t *st)
 
 spawn + wait + close. PIPE stdio is refused (-EINVAL): nothing would drain it.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1704)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1733)
 
 ### sy_ppid
 
@@ -2778,7 +2784,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_ppid(void)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1724)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1753)
 
 ### sy_spawn_pipe
 
@@ -2793,7 +2799,7 @@ ERR_FD instead (ERR_FD required then); SY_SPAWN_STDIN_INHERIT keeps stdin; SY_SP
 execv.  Its pid, or -errno; a failed chdir or exec comes back as its errno (over a close-on-exec
 pipe), with no read end left open and the child reaped.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1732)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1761)
 
 ### sy_wait_status
 
@@ -2805,7 +2811,7 @@ Wait for PID with the status taken apart: *EXITED 1 and *CODE the exit code, or 
 SIG the terminating signal (any pointer may be 0). NOHANG: 0 while it still runs. PID once
 reaped, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1776)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1805)
 
 ### sy_wait_any
 
@@ -2817,7 +2823,7 @@ Reap any direct child and return its PID. In nohang mode, 0 means
 children exist but none is ready. -ECHILD means there are no children.
 Only a positive result writes the optional status outputs.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1784)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1813)
 
 ### sy_wait_job
 
@@ -2825,7 +2831,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_wait_job(int pid, int nohang, int *state, int *value)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1831)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1860)
 
 ### sy_wait_rusage
 
@@ -2836,7 +2842,7 @@ int sy_wait_rusage(int pid, int nohang, sy_rusage_t *out)
 Reap a positive PID with its own usage. Times are truncated to milliseconds,
 high-water RSS is in KiB. Only a positive return writes OUT.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1876)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1905)
 
 ### sy_signal
 
@@ -2846,7 +2852,7 @@ int sy_signal(int pid, int sig)
 
 Send signal SIG to the one process PID (no group). 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1892)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1921)
 
 ### sy_wait
 
@@ -2856,7 +2862,7 @@ int sy_wait(int pid, int nohang)
 
 Wait for PID. NOHANG: -EAGAIN while it still runs. The exit status, as above.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1914)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1943)
 
 ### sy_kill
 
@@ -2867,7 +2873,7 @@ int sy_kill(int pid)
 Kill PID's process group and PID with SIGKILL, then reap PID. Its status
 (normally 128+9), or -errno when PID was not ours to reap.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1932)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1961)
 
 ### sy_pid
 
@@ -2877,7 +2883,7 @@ int sy_pid(void)
 
 This process's pid.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1941)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1970)
 
 ### sy_proc_test_reset
 
@@ -2885,7 +2891,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_reset(void)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1943)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1972)
 
 ### sy_proc_test_slot
 
@@ -2893,7 +2899,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_test_slot(int idx, sy_proc_test_slot_t *out)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1953)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1982)
 
 ### sy_proc_test_meta
 
@@ -2901,7 +2907,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_meta(int *owner_pid, int *lost, int *atexit_armed, unsigned *gen_seq)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1962)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1991)
 
 ### sy_proc_test_events_count
 
@@ -2909,7 +2915,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_test_events_count(void)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1969)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1998)
 
 ### sy_proc_test_event
 
@@ -2917,7 +2923,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_test_event(int idx, sy_proc_test_ev_t *out)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1970)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1999)
 
 ### sy_proc_test_inject_setup_err
 
@@ -2925,7 +2931,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_inject_setup_err(int step, int err)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1975)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2004)
 
 ### sy_proc_test_inject_handshake_wait_err
 
@@ -2933,7 +2939,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_inject_handshake_wait_err(int err)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1979)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2008)
 
 ### sy_proc_test_inject_syscall
 
@@ -2941,7 +2947,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_inject_syscall(int callsite, int pid, int count, int err)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1982)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2011)
 
 ### sy_proc_test_clock_advance
 
@@ -2949,7 +2955,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_clock_advance(long delta_ms)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1995)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2024)
 
 ### Constants and types
 
@@ -3381,7 +3387,7 @@ const char *sy_os_name(void)
 
 Target OS word: "linux", "macos" or "windows". Never 0.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L41)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L47)
 
 ### sy_arch_name
 
@@ -3391,7 +3397,7 @@ const char *sy_arch_name(void)
 
 Target architecture word: "x86_64" or "arm64". Never 0.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L52)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L58)
 
 ### sy_page_size
 
@@ -3401,7 +3407,7 @@ long sy_page_size(void)
 
 The virtual-memory page size in bytes (4096; 16384 on macOS arm64).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L63)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L69)
 
 ### sy_errno_name
 
@@ -3411,7 +3417,7 @@ const char *sy_errno_name(int e)
 
 The errno name of E ("ENOENT"); E may be given as errno or as -errno. 0 for 0 or an unknown code.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L136)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L142)
 
 ### sy_errno_of
 
@@ -3421,7 +3427,7 @@ int sy_errno_of(const char *name)
 
 The positive errno value of NAME ("ENOENT") on this target; 0 when NAME is 0 or unknown.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L142)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L148)
 
 ### sy_sig_name
 
@@ -3431,7 +3437,7 @@ const char *sy_sig_name(int sig)
 
 The signal name of SIG ("SIGINT"); 0 for an unknown number.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L145)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L151)
 
 ### sy_sig_number
 
@@ -3441,7 +3447,7 @@ int sy_sig_number(const char *name)
 
 The signal number of NAME ("SIGUSR1") on this target; 0 when unknown.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L148)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L154)
 
 ### sy_write
 
@@ -3451,7 +3457,7 @@ long sy_write(int fd, const void *buf, long n)
 
 One write(2): the count (maybe fewer than N), or -errno; EINTR retried. N == 0 returns 0.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L151)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L157)
 
 ### sy_seek64
 
@@ -3461,7 +3467,7 @@ int64_t sy_seek64(int fd, int64_t off, int whence)
 
 Reposition FD with a 64-bit offset (WHENCE: SEEK_SET, SEEK_CUR, SEEK_END). The new offset, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L160)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/sysinfo.cx#L167)
 
 ### Constants and types
 
@@ -4413,7 +4419,7 @@ Source: [`std/sys/winbridge.cx`](../../../std/sys/winbridge.cx) · explicit expo
 unsigned long long sy_win_addr0(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L237)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L560)
 
 ### sy_win_addr1
 
@@ -4421,7 +4427,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_addr1(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L238)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L561)
 
 ### sy_win_addr3
 
@@ -4429,7 +4435,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_addr3(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L239)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L562)
 
 ### sy_win_hostcall
 
@@ -4437,7 +4443,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_hostcall(unsigned long long fn, const void *args, int argc)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L240)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L563)
 
 ### sy_win_hostcall12
 
@@ -4445,7 +4451,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_hostcall12(unsigned long long fn, const void *args, int argc)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L241)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L564)
 
 ### sy_win_sym
 
@@ -4453,7 +4459,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_sym(const char *name)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L242)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L565)
 
 ### sy_win_call4
 
@@ -4461,7 +4467,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_call4(unsigned long long fn, unsigned long long a0, unsigned long long a1, unsigned long long a2, unsigned long long a3)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L243)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L566)
 
 ### sy_win_fail
 
@@ -4469,7 +4475,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_fail(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L244)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L567)
 
 ### sy_win_ft2unix
 
@@ -4477,7 +4483,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 long sy_win_ft2unix(const void *ft_ptr)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L245)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L568)
 
 ### sy_win_dup
 
@@ -4485,7 +4491,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_dup(int fd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L246)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L569)
 
 ### sy_win_fd_handle
 
@@ -4493,7 +4499,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 unsigned long long sy_win_fd_handle(int fd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L247)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L570)
 
 ### sy_win_dup2
 
@@ -4501,7 +4507,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/chec
 int sy_win_dup2(int fd, int nfd)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-dup2.cx` · [source](../../../std/sys/winbridge.cx#L248)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-dup2.cx` · [source](../../../std/sys/winbridge.cx#L571)
 
 ### sy_win_pipe
 
@@ -4509,7 +4515,7 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/te
 int sy_win_pipe(int *fds)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-pipe.cx` · [source](../../../std/sys/winbridge.cx#L249)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-pipe.cx` · [source](../../../std/sys/winbridge.cx#L572)
 
 ### sy_win_environ
 
@@ -4517,4 +4523,79 @@ Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/te
 char **sy_win_environ(void)
 ```
 
-Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L250)
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/winbridge.cx#L573)
+
+### sy_win_pty_slot
+
+```c
+int sy_win_pty_slot(int fd)
+```
+
+Windows pseudo consoles (std/sys/winbridge.cx, MiniCon G1); elsewhere -1, -ENOSYS or 0.
+sy_win_pty_slot: the slot of master FD, or -1 (at once while none is open).
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L576)
+
+### sy_win_pty_read
+
+```c
+long sy_win_pty_read(int slot, void *buf, long n)
+```
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L577)
+
+### sy_win_pty_write
+
+```c
+long sy_win_pty_write(int slot, const void *buf, long n)
+```
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L578)
+
+### sy_win_pty_close
+
+```c
+int sy_win_pty_close(int slot)
+```
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L579)
+
+### sy_win_pty_nonblock
+
+```c
+int sy_win_pty_nonblock(int slot, int on)
+```
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L580)
+
+### sy_win_pty_open
+
+```c
+int sy_win_pty_open(int *master, char *name, int cap)
+```
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L581)
+
+### sy_win_pty_resize
+
+```c
+int sy_win_pty_resize(int fd, int rows, int cols)
+```
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L582)
+
+### sy_win_pty_size
+
+```c
+int sy_win_pty_size(int fd, int *rows, int *cols)
+```
+
+Errors: `returns-neg-errno` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L583)
+
+### sy_win_pty_hpc
+
+```c
+unsigned long long sy_win_pty_hpc(int fd)
+```
+
+Errors: `returns-neg-errno-or-null` · platforms: `windows` · test: `std/sys/tests/check-conpty.cx` · [source](../../../std/sys/winbridge.cx#L584)

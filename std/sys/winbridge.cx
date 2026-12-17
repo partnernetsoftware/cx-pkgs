@@ -27,6 +27,24 @@
 #pragma cx export sy_win_fd_handle
 // api: returns-neg-errno-or-null	windows	tests/check-std-floor.cx
 #pragma cx export sy_win_environ
+// api: returns-neg-errno	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_slot
+// api: returns-neg-errno	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_read
+// api: returns-neg-errno	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_write
+// api: returns-neg-errno	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_close
+// api: returns-neg-errno	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_nonblock
+// api: returns-neg-errno	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_open
+// api: returns-neg-errno	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_resize
+// api: returns-neg-errno	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_size
+// api: returns-neg-errno-or-null	windows	std/sys/tests/check-conpty.cx
+#pragma cx export sy_win_pty_hpc
 /* L0 Win32 native bridge for std/sys/ (pure cx: zero #include).
  * Replaces legacy unisacc hostcall(<=6), hostaddr, and ux builtins with cx native
  * LoadLibraryA/GetProcAddress/GetLastError and 4/6-arg ms_abi function pointers.
@@ -193,6 +211,299 @@ static char **sy_win_environ_os(void) {
     char ***pp = f();
     return pp ? *pp : 0;
 }
+
+/* ---- ConPTY pseudo consoles (MiniCon G1) ----
+   One slot per pseudo console. Two one-way named pipes per slot, named with the pid and a
+   counter, FILE_FLAG_FIRST_PIPE_INSTANCE, a DACL for the owner only: our ends are overlapped
+   (output read, input write), the pseudo console's ends synchronous. The master fd is a CRT
+   descriptor over our output-read end; each slot has its own OVERLAPPED and event per
+   direction. sy_read, sy_write, sy_close and sy_fd_nonblock ask sy_win_pty_slot first, which
+   answers -1 at once while no pseudo console is open. */
+#define SYW_PTY_MAX 16
+#define U64 unsigned long long
+#define SP syw_pty[s]   /* the slot in hand */
+static struct {
+    int fd, rows, cols, nonblock, pending;
+    unsigned int rlen, rpos;
+    U64 hpc, out_r, in_w;
+    unsigned char ov_r[32], ov_w[32];   /* OVERLAPPED; hEvent at 24 */
+    unsigned char rbuf[4096];
+} syw_pty[SYW_PTY_MAX];
+static int syw_pty_n;
+static unsigned syw_pty_seq;
+/* kernel32 entry points, then advapi32 (1) and the UCRT (2) ones: syw_f[] in this order */
+static const char *const syw_fn[] = {"ReadFile", "WriteFile", "GetOverlappedResult", "CancelIoEx", "CloseHandle",
+    "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole", "CreateNamedPipeW", "CreateFileW",
+    "CreateEventW", "GetCurrentProcessId", "LocalFree", "\1ConvertStringSecurityDescriptorToSecurityDescriptorW",
+    "\2_open_osfhandle", "\2_close"};
+static U64 syw_f[16];
+#define syw_f_rf syw_f[0]
+#define syw_f_wf syw_f[1]
+#define syw_f_gor syw_f[2]
+#define syw_f_cio syw_f[3]
+#define syw_f_ch syw_f[4]
+#define syw_f_cpc syw_f[5]
+#define syw_f_rpc syw_f[6]
+#define syw_f_clpc syw_f[7]
+#define syw_f_cnp syw_f[8]
+#define syw_f_cfw syw_f[9]
+#define syw_f_ce syw_f[10]
+#define syw_f_pid syw_f[11]
+#define syw_f_lf syw_f[12]
+#define syw_f_sd syw_f[13]
+#define syw_f_osf syw_f[14]
+#define syw_f_close syw_f[15]
+
+static int syw_pty_load(void) {
+    void *lib[3];
+    int i;
+    if (syw_f[15]) return 1;
+    lib[0] = sy_win_k32_os();
+    lib[1] = LoadLibraryA("advapi32.dll");
+    lib[2] = LoadLibraryA("api-ms-win-crt-stdio-l1-1-0.dll");
+    for (i = 0; i < 16; i++) {
+        const char *n = syw_fn[i];
+        int l = *n < 3 ? *n++ : 0;
+        if (!lib[l] || !(syw_f[i] = (U64)(uintptr_t)GetProcAddress(lib[l], n))) return syw_f[15] = 0;
+    }
+    return 1;
+}
+
+static U64 syw_c(U64 fn, int n, U64 a0, U64 a1,
+                                U64 a2, U64 a3, U64 a4,
+                                U64 a5, U64 a6, U64 a7) {
+    U64 a[12];
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3; a[4] = a4; a[5] = a5; a[6] = a6; a[7] = a7;
+    a[8] = a[9] = a[10] = a[11] = 0;
+    return sy_win_hostcall12_os(fn, a, n);
+}
+
+static int syw_err(unsigned int e) {
+    if (e == 109 || e == 232) return -EPIPE;   /* broken pipe, pipe closing */
+    if (e == 6) return -EBADF;
+    if (e == 8 || e == 14) return -ENOMEM;
+    if (e == 5) return -EACCES;
+    if (e == 87) return -EINVAL;
+    return -EIO;
+}
+
+static void syw_close_h(U64 h) {
+    if (h && h != ~0ULL) syw_c(syw_f_ch, 1, h, 0, 0, 0, 0, 0, 0, 0);
+}
+
+/* "\\.\pipe\cx-conpty-<pid>-<seq>-<tag>" as UTF-16 into W */
+static void syw_pipe_name(unsigned short *w, unsigned pid, unsigned seq, char tag) {
+    static const char pre[] = "\\\\.\\pipe\\cx-conpty-";
+    char d[12];
+    int i = 0, k, j;
+    unsigned v[2];
+    for (k = 0; pre[k]; k++) w[i++] = (unsigned short)pre[k];
+    v[0] = pid; v[1] = seq;
+    for (j = 0; j < 2; j++) {
+        k = 0;
+        do { d[k++] = (char)('0' + v[j] % 10); v[j] /= 10; } while (v[j]);
+        while (k) w[i++] = (unsigned short)d[--k];
+        w[i++] = '-';
+    }
+    w[i++] = (unsigned short)tag;
+    w[i] = 0;
+}
+
+static int syw_pty_find(int fd) {
+    int s;
+    if (fd < 0) return -1;
+    for (s = 0; s < SYW_PTY_MAX; s++) if (SP.hpc && SP.fd == fd) return s;
+    return -1;
+}
+
+static int sy_win_pty_slot_os(int fd) { return syw_pty_n ? syw_pty_find(fd) : -1; }
+
+static int sy_win_pty_open_os(int *master, char *name, int cap) {
+    static const unsigned short sddl[] = {'D', ':', 'P', '(', 'A', ';', ';', 'G', 'A', ';', ';', ';', 'O', 'W', ')', 0};
+    unsigned short wi[64], wo[64];
+    unsigned char sa[24];
+    U64 sd = 0, hpc = 0, in_r = ~0ULL, out_w = ~0ULL, in_w = ~0ULL, out_r = ~0ULL, ev_r = 0, ev_w = 0;
+    unsigned pid, seq;
+    char nm[16];
+    int s, n = 0, fd = -1, r = -EIO;
+    if (!master || !name || cap <= 0) return -EINVAL;
+    if (!syw_pty_load()) return -ENOSYS;
+    for (s = 0; s < SYW_PTY_MAX && SP.hpc; s++) {}
+    if (s == SYW_PTY_MAX) return -EMFILE;
+    memcpy(nm, "conpty:", 7); n = 7;
+    if (s >= 10) nm[n++] = (char)('0' + s / 10);
+    nm[n++] = (char)('0' + s % 10);
+    nm[n] = 0;
+    if (n >= cap) return -ERANGE;
+    if (!(syw_c(syw_f_sd, 4, (U64)sddl, 1, (U64)&sd, 0, 0, 0, 0, 0) & 0xFFFFFFFFULL))
+        return syw_err(GetLastError());
+    memset(sa, 0, sizeof sa);
+    *(unsigned int *)sa = 24U;
+    memcpy(sa + 8, &sd, 8);
+    pid = (unsigned)syw_c(syw_f_pid, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    seq = ++syw_pty_seq;
+    syw_pipe_name(wo, pid, seq, 'o');
+    syw_pipe_name(wi, pid, seq, 'i');
+    /* output: the pseudo console writes, we read (overlapped) */
+    out_r = syw_c(syw_f_cnp, 8, (U64)wo, 0x1ULL | 0x40000000ULL | 0x80000ULL, 0, 1, 0, 65536, 0,
+                  (U64)sa);
+    if (out_r != ~0ULL) out_w = syw_c(syw_f_cfw, 7, (U64)wo, 0x40000000ULL, 0, (U64)sa, 3, 0, 0, 0);
+    /* input: we write (overlapped), the pseudo console reads */
+    if (out_w != ~0ULL) in_w = syw_c(syw_f_cnp, 8, (U64)wi, 0x2ULL | 0x40000000ULL | 0x80000ULL, 0, 1, 65536, 0, 0,
+                                     (U64)sa);
+    if (in_w != ~0ULL) in_r = syw_c(syw_f_cfw, 7, (U64)wi, 0x80000000ULL, 0, (U64)sa, 3, 0, 0, 0);
+    if (in_r == ~0ULL) r = syw_err(GetLastError());
+    if (in_r != ~0ULL) {
+        unsigned int hr = (unsigned int)syw_c(syw_f_cpc, 5, 80ULL | (24ULL << 16), in_r, out_w, 0,
+                                              (U64)&hpc, 0, 0, 0);
+        if (hr) { hpc = 0; r = hr == 0x80070008U ? -ENOMEM : -EIO; }
+    }
+    syw_close_h(in_r);
+    syw_close_h(out_w);
+    syw_c(syw_f_lf, 1, sd, 0, 0, 0, 0, 0, 0, 0);
+    if (hpc) {
+        ev_r = syw_c(syw_f_ce, 4, 0, 1, 0, 0, 0, 0, 0, 0);
+        ev_w = syw_c(syw_f_ce, 4, 0, 1, 0, 0, 0, 0, 0, 0);
+        if (ev_r && ev_w) fd = (int)syw_c(syw_f_osf, 2, out_r, 0x8000ULL /* _O_BINARY */, 0, 0, 0, 0, 0, 0);
+        if (fd < 0) r = -EMFILE;
+    }
+    if (fd < 0) {
+        syw_close_h(in_w);
+        syw_close_h(out_r);
+        if (hpc) syw_c(syw_f_clpc, 1, hpc, 0, 0, 0, 0, 0, 0, 0);
+        syw_close_h(ev_r);
+        syw_close_h(ev_w);
+        return r;
+    }
+    memset(&syw_pty[s], 0, sizeof syw_pty[s]);
+    SP.fd = fd; SP.rows = 24; SP.cols = 80;
+    SP.hpc = hpc; SP.out_r = out_r; SP.in_w = in_w;
+    memcpy(SP.ov_r + 24, &ev_r, 8);
+    memcpy(SP.ov_w + 24, &ev_w, 8);
+    syw_pty_n++;
+    memcpy(name, nm, (size_t)n + 1);
+    *master = fd;
+    return 0;
+}
+
+/* Read from slot S: serve the slot buffer, else one overlapped ReadFile into it. Blocking
+   unless the slot is non-blocking (then -EAGAIN while nothing came). A broken pipe is 0 (EOF). */
+static long sy_win_pty_read_os(int s, void *buf, long n) {
+    if (s < 0 || s >= SYW_PTY_MAX || !SP.hpc) return -EBADF;
+    if (!buf || n < 0) return -EINVAL;
+    if (n == 0) return 0;
+    for (;;) {
+        unsigned int got = 0;
+        if (SP.rpos < SP.rlen) {
+            unsigned int k = SP.rlen - SP.rpos;
+            if ((long)k > n) k = (unsigned int)n;
+            memcpy(buf, SP.rbuf + SP.rpos, k);
+            SP.rpos += k;
+            return (long)k;
+        }
+        if (!SP.pending) {
+            memset(SP.ov_r, 0, 24);
+            if (!(syw_c(syw_f_rf, 5, SP.out_r, (U64)SP.rbuf, sizeof SP.rbuf, 0,
+                        (U64)SP.ov_r, 0, 0, 0) & 0xFFFFFFFFULL)) {
+                unsigned int e = GetLastError();
+                if (e == 109) return 0;
+                if (e != 997) return syw_err(e);   /* ERROR_IO_PENDING */
+            }
+            SP.pending = 1;
+        }
+        if (!(syw_c(syw_f_gor, 4, SP.out_r, (U64)SP.ov_r, (U64)&got,
+                    SP.nonblock ? 0 : 1, 0, 0, 0, 0) & 0xFFFFFFFFULL)) {
+            unsigned int e = GetLastError();
+            if (e == 996) return -EAGAIN;          /* ERROR_IO_INCOMPLETE */
+            SP.pending = 0;
+            return e == 109 ? 0 : syw_err(e);
+        }
+        SP.pending = 0;
+        SP.rlen = got;
+        SP.rpos = 0;
+    }
+}
+
+static long sy_win_pty_write_os(int s, const void *buf, long n) {
+    unsigned int put = 0;
+    if (s < 0 || s >= SYW_PTY_MAX || !SP.hpc) return -EBADF;
+    if ((!buf && n > 0) || n < 0) return -EINVAL;
+    if (n == 0) return 0;
+    if (n > 0x40000000L) n = 0x40000000L;
+    memset(SP.ov_w, 0, 24);
+    if (!(syw_c(syw_f_wf, 5, SP.in_w, (U64)buf, (U64)n, 0,
+                (U64)SP.ov_w, 0, 0, 0) & 0xFFFFFFFFULL)) {
+        unsigned int e = GetLastError();
+        if (e != 997) return syw_err(e);
+    }
+    if (!(syw_c(syw_f_gor, 4, SP.in_w, (U64)SP.ov_w, (U64)&put, 1, 0, 0, 0, 0) &
+          0xFFFFFFFFULL))
+        return syw_err(GetLastError());
+    return (long)put;
+}
+
+/* Close slot S in the required order: our input-write end, then our output-read end (after
+   cancelling a read in flight), then ClosePseudoConsole, which can then no longer block on
+   undrained output. */
+static int sy_win_pty_close_os(int s) {
+    U64 ev;
+    unsigned int got = 0;
+    int r;
+    if (s < 0 || s >= SYW_PTY_MAX || !SP.hpc) return -EBADF;
+    syw_close_h(SP.in_w);
+    if (SP.pending) {
+        syw_c(syw_f_cio, 2, SP.out_r, (U64)SP.ov_r, 0, 0, 0, 0, 0, 0);
+        syw_c(syw_f_gor, 4, SP.out_r, (U64)SP.ov_r, (U64)&got, 1, 0, 0, 0, 0);
+    }
+    r = (int)syw_c(syw_f_close, 1, (U64)(unsigned)SP.fd, 0, 0, 0, 0, 0, 0, 0);
+    syw_c(syw_f_clpc, 1, SP.hpc, 0, 0, 0, 0, 0, 0, 0);
+    memcpy(&ev, SP.ov_r + 24, 8); syw_close_h(ev);
+    memcpy(&ev, SP.ov_w + 24, 8); syw_close_h(ev);
+    memset(&syw_pty[s], 0, sizeof syw_pty[s]);
+    syw_pty_n--;
+    return r == 0 ? 0 : -EIO;
+}
+
+static int sy_win_pty_nonblock_os(int s, int on) {
+    if (s < 0 || s >= SYW_PTY_MAX || !SP.hpc) return -EBADF;
+    SP.nonblock = on != 0;
+    return 0;
+}
+
+/* -1 for a pseudo console fd's slot is never returned here: the slot, or -EBADF for a closed
+   fd, or -ENOTTY for any other open fd */
+static int syw_pty_ctl_slot(int fd) {
+    int s = syw_pty_find(fd);
+    if (s >= 0) return s;
+    return sy_win_fd_handle_os(fd) ? -ENOTTY : -EBADF;
+}
+
+static int sy_win_pty_resize_os(int fd, int rows, int cols) {
+    int s = syw_pty_ctl_slot(fd);
+    unsigned int hr;
+    if (s < 0) return s;
+    if (rows < 1 || rows > 32767 || cols < 1 || cols > 32767) return -EINVAL;   /* COORD is SHORT */
+    hr = (unsigned int)syw_c(syw_f_rpc, 2, SP.hpc, (U64)cols | ((U64)rows << 16),
+                             0, 0, 0, 0, 0, 0);
+    if (hr) return -EIO;
+    SP.rows = rows;
+    SP.cols = cols;
+    return 0;
+}
+
+static int sy_win_pty_size_os(int fd, int *rows, int *cols) {
+    int s = syw_pty_ctl_slot(fd);
+    if (s < 0) return s;
+    if (!rows || !cols) return -EINVAL;
+    *rows = SP.rows;
+    *cols = SP.cols;
+    return 0;
+}
+
+static U64 sy_win_pty_hpc_os(int fd) {
+    int s = syw_pty_find(fd);
+    return s < 0 ? 0 : SP.hpc;
+}
 #elif defined(_WIN32)
 /* Legacy unisacc v0.2.19 Windows fallback (no __attribute__((ms_abi))). */
 static unsigned long long sy_win_addr0_os(void) { return (unsigned long long)__hostaddr0(); }
@@ -217,7 +528,19 @@ static unsigned long long sy_win_fd_handle_os(int fd) { (void)fd; return 0; }
 static int sy_win_dup2_os(int fd, int nfd) { (void)fd; (void)nfd; errno = ENOSYS; return -1; }
 static int sy_win_pipe_os(int *fds) { (void)fds; errno = ENOSYS; return -1; }
 static char **sy_win_environ_os(void) { return _unisa_env; }
-#else
+#endif
+#if !(defined(_WIN32) && (defined(__CX_WIN64_FNPTR__) || defined(__CX_WIN_FILEID__)))
+static int sy_win_pty_slot_os(int fd) { return -1; }
+static long sy_win_pty_read_os(int s, void *buf, long n) { return -ENOSYS; }
+static long sy_win_pty_write_os(int s, const void *buf, long n) { return -ENOSYS; }
+static int sy_win_pty_close_os(int s) { return -ENOSYS; }
+static int sy_win_pty_nonblock_os(int s, int on) { return -ENOSYS; }
+static int sy_win_pty_open_os(int *master, char *name, int cap) { return -ENOSYS; }
+static int sy_win_pty_resize_os(int fd, int rows, int cols) { return -ENOSYS; }
+static int sy_win_pty_size_os(int fd, int *rows, int *cols) { return -ENOSYS; }
+static unsigned long long sy_win_pty_hpc_os(int fd) { return 0; }
+#endif
+#if !defined(_WIN32)
 static unsigned long long sy_win_addr0_os(void) { return 0; }
 static unsigned long long sy_win_addr1_os(void) { return 0; }
 static unsigned long long sy_win_addr3_os(void) { return 0; }
@@ -248,3 +571,14 @@ unsigned long long sy_win_fd_handle(int fd) { return sy_win_fd_handle_os(fd); }
 int sy_win_dup2(int fd, int nfd) { return sy_win_dup2_os(fd, nfd); }
 int sy_win_pipe(int *fds) { return sy_win_pipe_os(fds); }
 char **sy_win_environ(void) { return sy_win_environ_os(); }
+/* Windows pseudo consoles (std/sys/winbridge.cx, MiniCon G1); elsewhere -1, -ENOSYS or 0.
+   sy_win_pty_slot: the slot of master FD, or -1 (at once while none is open). */
+int sy_win_pty_slot(int fd) { return sy_win_pty_slot_os(fd); }
+long sy_win_pty_read(int slot, void *buf, long n) { return sy_win_pty_read_os(slot, buf, n); }
+long sy_win_pty_write(int slot, const void *buf, long n) { return sy_win_pty_write_os(slot, buf, n); }
+int sy_win_pty_close(int slot) { return sy_win_pty_close_os(slot); }
+int sy_win_pty_nonblock(int slot, int on) { return sy_win_pty_nonblock_os(slot, on); }
+int sy_win_pty_open(int *master, char *name, int cap) { return sy_win_pty_open_os(master, name, cap); }
+int sy_win_pty_resize(int fd, int rows, int cols) { return sy_win_pty_resize_os(fd, rows, cols); }
+int sy_win_pty_size(int fd, int *rows, int *cols) { return sy_win_pty_size_os(fd, rows, cols); }
+unsigned long long sy_win_pty_hpc(int fd) { return sy_win_pty_hpc_os(fd); }
