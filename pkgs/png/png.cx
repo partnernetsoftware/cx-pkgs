@@ -1,0 +1,729 @@
+#pragma cx module png
+/* pkgs/png/png.cx -- PNG decoder and encoder (ISO/IEC 15948, PNG 3rd edition core), pure .cx.
+ *
+ * Decode: every color type (0 gray, 2 RGB, 3 palette, 4 gray+alpha, 6 RGBA) at every bit depth
+ * it allows (1, 2, 4, 8, 16), Adam7 interlace, all five filters, tRNS (palette alpha, gray and
+ * RGB color keys). Output is always RGBA, 8 or 16 bits per sample:
+ *   PNG_RGBA8   4 bytes per pixel, R G B A
+ *   PNG_RGBA16  4 unsigned shorts per pixel in host byte order (8 bytes)
+ * Samples are widened by bit replication (exact: a d-bit value v becomes v * (2^n-1) / (2^d-1)),
+ * 16-bit samples narrow to 8 bits by keeping the high byte. Gray becomes R = G = B. A pixel whose
+ * raw samples equal the tRNS key gets alpha 0, every other pixel without an alpha channel gets the
+ * maximum. Ancillary chunks other than tRNS (gAMA, cHRM, sRGB, iCCP, text, time, ...) are skipped
+ * (their CRC is still checked); color management is the caller's business.
+ *
+ * Checked, each a -EINVAL: the signature, every chunk CRC, IHDR first and valid (depth/color type
+ * combination, compression 0, filter 0, interlace 0 or 1, 1 <= width, height <= 2^31-1), PLTE
+ * present for type 3 and absent for types 0 and 4, PLTE and tRNS sizes, chunk order (PLTE and tRNS
+ * before IDAT, IDAT consecutive), an unknown critical chunk, the zlib header (method 8, no preset
+ * dictionary, FCHECK) and Adler-32, every filter type byte, palette indices past the palette.
+ * A stream that ends early, a missing IEND or too little image data is -EIO; image data that
+ * inflates to more bytes than the image needs is -EINVAL. Width x height is capped at
+ * PNG_MAX_PIXELS (-E2BIG), so a hostile header cannot ask for an unbounded buffer.
+ *
+ * Encode: png_encode writes rows given in PNG sample layout (packed sub-byte samples, 16-bit samples
+ * big-endian) for any valid color type and depth, optional PLTE and tRNS, optional Adam7; the filter
+ * is fixed (0-4) or adaptive (PNG_FILTER_AUTO: least sum of absolute differences per row, None for
+ * palette and sub-byte images, as libpng does). Compression is textx.deflate (LZ77 + dynamic
+ * Huffman), framed as zlib (RFC 1950) and split into IDAT chunks of at most 1 MiB.
+ * png_encode_rgba8 is the common case: 8-bit RGBA pixels in, a color type 6 PNG out.
+ *
+ *   long png_info(const unsigned char *in, long n, png_image *img)
+ *   long png_decode(const unsigned char *in, long n, int fmt, png_image *img)
+ *   void png_free(png_image *img)
+ *   long png_encode(const unsigned char *rows, long w, long h, long stride, const png_opts *o,
+ *                   unsigned char **out, long *outlen)
+ *   long png_encode_rgba8(const unsigned char *px, long w, long h, long stride,
+ *                         unsigned char **out, long *outlen)
+ *
+ * Results: 0 on success, -errno on failure (-EINVAL bad data or argument, -EIO truncated,
+ * -ENOMEM, -E2BIG over the pixel cap). png_decode fills IMG and allocates IMG->px (free with
+ * png_free); png_encode allocates *OUT (free with mm_free). Inflate and deflate state is static in
+ * textx.inflate / textx.deflate: one decode or encode at a time (not reentrant, not thread safe).
+ * No third-party code. */
+
+#pragma cx use textx.inflate
+#pragma cx use textx.deflate
+#pragma cx use mem.heap
+
+enum { PNG_RGBA8 = 1, PNG_RGBA16 = 2, PNG_FILTER_AUTO = -1, PNG_MAX_PIXELS = 1 << 28 };
+#define PNG_MAX_DIM 0x7fffffffL
+#define PNG_IDAT_MAX (1L << 20)
+
+typedef struct {
+    long w, h;          /* pixels */
+    int depth;          /* bit depth from IHDR: 1 2 4 8 16 */
+    int ctype;          /* color type from IHDR: 0 2 3 4 6 */
+    int interlace;      /* 0 none, 1 Adam7 */
+    int has_trns;       /* 1 when a tRNS chunk was present */
+    int npal;           /* palette entries (type 3; PLTE is also allowed, and ignored, for 2 and 6) */
+    int fmt;            /* PNG_RGBA8 or PNG_RGBA16 after png_decode, 0 after png_info */
+    long stride;        /* bytes per output row: w * 4 or w * 8 */
+    unsigned char *px;  /* h rows of stride bytes; owned, release with png_free */
+} png_image;
+
+typedef struct {
+    int ctype;                  /* 0 2 3 4 6 */
+    int depth;                  /* allowed for ctype */
+    int interlace;              /* 0 or 1 (Adam7) */
+    int filter;                 /* 0..4 fixed, PNG_FILTER_AUTO adaptive */
+    const unsigned char *plte;  /* npal * 3 bytes RGB, required for ctype 3, optional for 2 and 6 */
+    int npal;
+    const unsigned char *trns;  /* raw tRNS payload: palette alphas (type 3), 2 bytes (0), 6 bytes (2) */
+    int ntrns;
+} png_opts;
+
+/* ── shared helpers ───────────────────────────────────────────────────────── */
+
+static unsigned long png_crct[256];
+static int png_crcok;
+
+static void png_crc_init(void) {
+    unsigned long c;
+    int i, k;
+    if (png_crcok) return;
+    for (i = 0; i < 256; i++) {
+        c = (unsigned long)i;
+        for (k = 0; k < 8; k++) c = (c & 1) ? (c >> 1) ^ 0xEDB88320UL : c >> 1;
+        png_crct[i] = c;
+    }
+    png_crcok = 1;
+}
+
+static unsigned long png_crc(unsigned long crc, const unsigned char *p, long n) {
+    unsigned long c = (crc ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
+    long i;
+    png_crc_init();
+    for (i = 0; i < n; i++) c = png_crct[(c ^ p[i]) & 255] ^ (c >> 8);
+    return (c ^ 0xFFFFFFFFUL) & 0xFFFFFFFFUL;
+}
+
+static unsigned long png_adler(const unsigned char *p, long n) {
+    unsigned long a = 1, b = 0;
+    long i = 0;
+    while (i < n) {
+        long end = i + 5552 < n ? i + 5552 : n;
+        for (; i < end; i++) { a += p[i]; b += a; }
+        a %= 65521UL;
+        b %= 65521UL;
+    }
+    return (b << 16) | a;
+}
+
+static unsigned long png_be32(const unsigned char *p) {
+    return ((unsigned long)p[0] << 24) | ((unsigned long)p[1] << 16) | ((unsigned long)p[2] << 8) | p[3];
+}
+
+static void png_put32(unsigned char *p, unsigned long v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static int png_channels(int ctype) {
+    switch (ctype) {
+    case 0: return 1;
+    case 2: return 3;
+    case 3: return 1;
+    case 4: return 2;
+    case 6: return 4;
+    }
+    return 0;
+}
+
+static int png_valid_depth(int ctype, int depth) {
+    switch (ctype) {
+    case 0: return depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16;
+    case 3: return depth == 1 || depth == 2 || depth == 4 || depth == 8;
+    case 2: case 4: case 6: return depth == 8 || depth == 16;
+    }
+    return 0;
+}
+
+/* Adam7 pass origin and step; pass 0 with ilace 0 is the whole image */
+static const int png_a7x0[7] = { 0, 4, 0, 2, 0, 1, 0 };
+static const int png_a7y0[7] = { 0, 0, 4, 0, 2, 0, 1 };
+static const int png_a7dx[7] = { 8, 8, 4, 4, 2, 2, 1 };
+static const int png_a7dy[7] = { 8, 8, 8, 4, 4, 2, 2 };
+
+static void png_pass_dims(long w, long h, int ilace, int pass, long *pw, long *ph) {
+    if (!ilace) { *pw = w; *ph = h; return; }
+    *pw = w > png_a7x0[pass] ? (w - png_a7x0[pass] + png_a7dx[pass] - 1) / png_a7dx[pass] : 0;
+    *ph = h > png_a7y0[pass] ? (h - png_a7y0[pass] + png_a7dy[pass] - 1) / png_a7dy[pass] : 0;
+}
+
+static long png_rowbytes(long pw, int ctype, int depth) {
+    return (pw * png_channels(ctype) * depth + 7) / 8;
+}
+
+/* bytes of filtered image data (filter byte + row) the whole image needs */
+static long png_raw_size(long w, long h, int ctype, int depth, int ilace) {
+    long total = 0, pw, ph;
+    int pass, np = ilace ? 7 : 1;
+    for (pass = 0; pass < np; pass++) {
+        png_pass_dims(w, h, ilace, pass, &pw, &ph);
+        if (pw && ph) total += ph * (1 + png_rowbytes(pw, ctype, depth));
+    }
+    return total;
+}
+
+static int png_paeth(int a, int b, int c) {
+    int p = a + b - c;
+    int pa = p > a ? p - a : a - p;
+    int pb = p > b ? p - b : b - p;
+    int pc = p > c ? p - c : c - p;
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+/* ── decode ───────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    unsigned char pal[256 * 4];   /* RGBA */
+    int npal;
+    int has_trns;
+    unsigned int key[3];          /* gray key in key[0]; RGB keys */
+    const unsigned char *idat;    /* first IDAT payload (when only one) */
+    long idat_n;
+    long idat_total;
+    int idat_chunks;
+} png_dstate;   /* decoder state, private to this module */
+
+static png_dstate png_ds;
+
+static unsigned int png_sample(const unsigned char *row, long idx, int depth) {
+    if (depth == 8) return row[idx];
+    if (depth == 16) return ((unsigned int)row[idx * 2] << 8) | row[idx * 2 + 1];
+    {
+        long bit = idx * depth;
+        int shift = 8 - depth - (int)(bit & 7);
+        return (unsigned int)(row[bit >> 3] >> shift) & ((1u << depth) - 1);
+    }
+}
+
+/* widen a DEPTH-bit sample to 16 bits by bit replication */
+static unsigned int png_w16(unsigned int v, int depth) {
+    switch (depth) {
+    case 1: return v ? 65535u : 0u;
+    case 2: return v * 21845u;
+    case 4: return v * 4369u;
+    case 8: return v * 257u;
+    }
+    return v;
+}
+
+/* store one pixel (16-bit RGBA) at x of output row OUT */
+static void png_store(png_image *img, unsigned char *out, long x, unsigned int r, unsigned int g,
+                      unsigned int b, unsigned int a) {
+    if (img->fmt == PNG_RGBA8) {
+        unsigned char *p = out + x * 4;
+        p[0] = (unsigned char)(r >> 8);
+        p[1] = (unsigned char)(g >> 8);
+        p[2] = (unsigned char)(b >> 8);
+        p[3] = (unsigned char)(a >> 8);
+    } else {
+        unsigned short *p = (unsigned short *)(out + x * 8);
+        p[0] = (unsigned short)r;
+        p[1] = (unsigned short)g;
+        p[2] = (unsigned short)b;
+        p[3] = (unsigned short)a;
+    }
+}
+
+/* convert one unfiltered pass row into the output image */
+static long png_emit_row(png_image *img, const unsigned char *row, long pw, long y, long x0, long dx) {
+    unsigned char *out = img->px + y * img->stride;
+    int d = img->depth;
+    long i, x = x0;
+    for (i = 0; i < pw; i++, x += dx) {
+        unsigned int r, g, b, a = 65535u;
+        switch (img->ctype) {
+        case 0: {
+            unsigned int v = png_sample(row, i, d);
+            if (png_ds.has_trns && v == png_ds.key[0]) a = 0;
+            r = g = b = png_w16(v, d);
+            break;
+        }
+        case 2: {
+            unsigned int v0 = png_sample(row, i * 3, d), v1 = png_sample(row, i * 3 + 1, d),
+                         v2 = png_sample(row, i * 3 + 2, d);
+            if (png_ds.has_trns && v0 == png_ds.key[0] && v1 == png_ds.key[1] && v2 == png_ds.key[2]) a = 0;
+            r = png_w16(v0, d);
+            g = png_w16(v1, d);
+            b = png_w16(v2, d);
+            break;
+        }
+        case 3: {
+            unsigned int v = png_sample(row, i, d);
+            const unsigned char *pe;
+            if ((int)v >= png_ds.npal) return -EINVAL;
+            pe = png_ds.pal + v * 4;
+            r = pe[0] * 257u;
+            g = pe[1] * 257u;
+            b = pe[2] * 257u;
+            a = pe[3] * 257u;
+            break;
+        }
+        case 4:
+            r = g = b = png_w16(png_sample(row, i * 2, d), d);
+            a = png_w16(png_sample(row, i * 2 + 1, d), d);
+            break;
+        default:
+            r = png_w16(png_sample(row, i * 4, d), d);
+            g = png_w16(png_sample(row, i * 4 + 1, d), d);
+            b = png_w16(png_sample(row, i * 4 + 2, d), d);
+            a = png_w16(png_sample(row, i * 4 + 3, d), d);
+            break;
+        }
+        png_store(img, out, x, r, g, b, a);
+    }
+    return 0;
+}
+
+/* undo the filter of ROW (N bytes) in place against PREV (0 for the first row of a pass) */
+static long png_unfilter(int ft, unsigned char *row, const unsigned char *prev, long n, int bpp) {
+    long i;
+    switch (ft) {
+    case 0: break;
+    case 1:
+        for (i = bpp; i < n; i++) row[i] = (unsigned char)(row[i] + row[i - bpp]);
+        break;
+    case 2:
+        if (prev) for (i = 0; i < n; i++) row[i] = (unsigned char)(row[i] + prev[i]);
+        break;
+    case 3:
+        for (i = 0; i < n; i++) {
+            int a = i >= bpp ? row[i - bpp] : 0, b = prev ? prev[i] : 0;
+            row[i] = (unsigned char)(row[i] + ((a + b) >> 1));
+        }
+        break;
+    case 4:
+        for (i = 0; i < n; i++) {
+            int a = i >= bpp ? row[i - bpp] : 0, b = prev ? prev[i] : 0;
+            int c = (prev && i >= bpp) ? prev[i - bpp] : 0;
+            row[i] = (unsigned char)(row[i] + png_paeth(a, b, c));
+        }
+        break;
+    default:
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static long png_check_ihdr(const unsigned char *d, png_image *img) {
+    unsigned long w = png_be32(d), h = png_be32(d + 4);
+    img->w = (long)w;
+    img->h = (long)h;
+    img->depth = d[8];
+    img->ctype = d[9];
+    img->interlace = d[12];
+    if (w == 0 || h == 0 || w > (unsigned long)PNG_MAX_DIM || h > (unsigned long)PNG_MAX_DIM) return -EINVAL;
+    if (!png_valid_depth(img->ctype, img->depth)) return -EINVAL;
+    if (d[10] != 0 || d[11] != 0 || d[12] > 1) return -EINVAL;
+    return 0;
+}
+
+/* walk the chunks; MODE 0 stops after IHDR, 1 walks to IEND and records PLTE/tRNS/IDAT */
+static long png_walk(const unsigned char *in, long n, png_image *img, int mode) {
+    static const unsigned char sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+    long at = 8, i;
+    int seen_ihdr = 0, seen_plte = 0, seen_idat = 0, idat_done = 0, seen_trns = 0;
+    long trns_at = -1, trns_n = 0;
+    if (!in || n < 0) return -EINVAL;
+    if (n < 8) return -EIO;
+    for (i = 0; i < 8; i++)
+        if (in[i] != sig[i]) return -EINVAL;
+    png_ds.npal = 0;
+    png_ds.has_trns = 0;
+    png_ds.idat = 0;
+    png_ds.idat_n = 0;
+    png_ds.idat_total = 0;
+    png_ds.idat_chunks = 0;
+    for (;;) {
+        unsigned long len;
+        const unsigned char *ty, *d;
+        if (n - at < 12) return -EIO;
+        len = png_be32(in + at);
+        if (len > 0x7fffffffUL) return -EINVAL;
+        if ((unsigned long)(n - at - 12) < len) return -EIO;
+        ty = in + at + 4;
+        d = ty + 4;
+        for (i = 0; i < 4; i++)
+            if (!((ty[i] >= 'A' && ty[i] <= 'Z') || (ty[i] >= 'a' && ty[i] <= 'z'))) return -EINVAL;
+        if (png_crc(0, ty, (long)len + 4) != png_be32(d + len)) return -EINVAL;
+        if (!seen_ihdr) {
+            long rc;
+            if (memcmp(ty, "IHDR", 4) != 0 || len != 13) return -EINVAL;
+            rc = png_check_ihdr(d, img);
+            if (rc) return rc;
+            seen_ihdr = 1;
+            if (mode == 0) return 0;
+        } else if (!memcmp(ty, "IHDR", 4)) {
+            return -EINVAL;
+        } else if (!memcmp(ty, "PLTE", 4)) {
+            if (seen_plte || seen_idat || seen_trns) return -EINVAL;
+            if (img->ctype == 0 || img->ctype == 4) return -EINVAL;
+            if (len == 0 || len % 3 || len / 3 > 256) return -EINVAL;
+            if (img->ctype == 3 && (long)(len / 3) > (1L << img->depth)) return -EINVAL;
+            png_ds.npal = (int)(len / 3);
+            for (i = 0; i < png_ds.npal; i++) {
+                png_ds.pal[i * 4] = d[i * 3];
+                png_ds.pal[i * 4 + 1] = d[i * 3 + 1];
+                png_ds.pal[i * 4 + 2] = d[i * 3 + 2];
+                png_ds.pal[i * 4 + 3] = 255;
+            }
+            seen_plte = 1;
+        } else if (!memcmp(ty, "tRNS", 4)) {
+            if (seen_trns || seen_idat) return -EINVAL;
+            seen_trns = 1;
+            trns_at = (long)(d - in);
+            trns_n = (long)len;
+        } else if (!memcmp(ty, "IDAT", 4)) {
+            if (idat_done) return -EINVAL;
+            if (img->ctype == 3 && !seen_plte) return -EINVAL;
+            if (!seen_idat) { png_ds.idat = d; png_ds.idat_n = (long)len; }
+            seen_idat = 1;
+            png_ds.idat_total += (long)len;
+            png_ds.idat_chunks++;
+        } else if (!memcmp(ty, "IEND", 4)) {
+            if (!seen_idat || len != 0) return -EINVAL;
+            break;
+        } else {
+            if (!(ty[0] & 0x20)) return -EINVAL;   /* unknown critical chunk */
+            if (seen_idat) idat_done = 1;
+        }
+        if (seen_idat && memcmp(ty, "IDAT", 4) != 0) idat_done = 1;
+        at += 12 + (long)len;
+    }
+    if (seen_trns) {
+        const unsigned char *t = in + trns_at;
+        if (img->ctype == 3) {
+            if (trns_n > png_ds.npal) return -EINVAL;
+            for (i = 0; i < trns_n; i++) png_ds.pal[i * 4 + 3] = t[i];
+            png_ds.has_trns = 1;
+        } else if (img->ctype == 0) {
+            if (trns_n != 2) return -EINVAL;
+            png_ds.key[0] = ((unsigned int)t[0] << 8) | t[1];
+            png_ds.has_trns = 1;
+        } else if (img->ctype == 2) {
+            if (trns_n != 6) return -EINVAL;
+            for (i = 0; i < 3; i++) png_ds.key[i] = ((unsigned int)t[i * 2] << 8) | t[i * 2 + 1];
+            png_ds.has_trns = 1;
+        }   /* tRNS with an alpha channel is not allowed; ignored, as libpng does */
+    }
+    if (img->ctype == 3 && !seen_plte) return -EINVAL;
+    img->has_trns = png_ds.has_trns;
+    img->npal = png_ds.npal;
+    return 0;
+}
+
+static void png_clear(png_image *img) {
+    img->w = img->h = 0;
+    img->depth = img->ctype = img->interlace = 0;
+    img->has_trns = img->npal = img->fmt = 0;
+    img->stride = 0;
+    img->px = 0;
+}
+
+/* Read the header of the PNG in IN[0..n) into IMG (w, h, depth, ctype, interlace) without decoding
+   pixels: checks the signature and IHDR only. 0 or -errno; IMG->px stays 0. */
+long png_info(const unsigned char *in, long n, png_image *img) {
+    if (!img) return -EINVAL;
+    png_clear(img);
+    return png_walk(in, n, img, 0);
+}
+
+/* concatenated IDAT payloads; points into IN when there is only one chunk */
+static long png_gather(const unsigned char *in, long n, unsigned char **buf, const unsigned char **zs) {
+    long at = 8, k = 0;
+    unsigned char *b;
+    if (png_ds.idat_chunks == 1) { *buf = 0; *zs = png_ds.idat; return 0; }
+    b = (unsigned char *)mm_alloc(png_ds.idat_total > 0 ? png_ds.idat_total : 1);
+    if (!b) return -ENOMEM;
+    while (at + 12 <= n) {
+        long len = (long)png_be32(in + at);
+        if (!memcmp(in + at + 4, "IDAT", 4)) {
+            memcpy(b + k, in + at + 8, (size_t)len);
+            k += len;
+        }
+        if (!memcmp(in + at + 4, "IEND", 4)) break;
+        at += 12 + len;
+    }
+    *buf = b;
+    *zs = b;
+    return 0;
+}
+
+/* Decode the PNG in IN[0..n) to RGBA in FMT (PNG_RGBA8 or PNG_RGBA16) into IMG, which owns the new
+   IMG->px (release with png_free). 0 or -errno (-EINVAL bad data, -EIO truncated, -E2BIG over
+   PNG_MAX_PIXELS, -ENOMEM); on failure IMG is cleared and nothing stays allocated. */
+long png_decode(const unsigned char *in, long n, int fmt, png_image *img) {
+    long rc, raw_n, got = 0, at, zn, y;
+    unsigned char *raw = 0, *cat = 0;
+    const unsigned char *zs;
+    int pass, np, bpp;
+    if (!img) return -EINVAL;
+    png_clear(img);
+    if (fmt != PNG_RGBA8 && fmt != PNG_RGBA16) return -EINVAL;
+    rc = png_walk(in, n, img, 1);
+    if (rc) { png_clear(img); return rc; }
+    if (img->w > PNG_MAX_PIXELS / img->h) { png_clear(img); return -E2BIG; }
+    img->fmt = fmt;
+    img->stride = img->w * (fmt == PNG_RGBA8 ? 4 : 8);
+    raw_n = png_raw_size(img->w, img->h, img->ctype, img->depth, img->interlace);
+    zn = png_ds.idat_total;
+    if (zn < 6) { png_clear(img); return -EIO; }
+    rc = png_gather(in, n, &cat, &zs);
+    if (rc) { png_clear(img); return rc; }
+    /* zlib header: CM 8, window <= 32K, no preset dictionary, FCHECK */
+    if ((zs[0] & 15) != 8 || (zs[0] >> 4) > 7 || (zs[1] & 0x20) || ((zs[0] << 8) | zs[1]) % 31) {
+        rc = -EINVAL;
+        goto fail;
+    }
+    raw = (unsigned char *)mm_alloc(raw_n);
+    img->px = (unsigned char *)mm_zalloc(img->stride * img->h);
+    if (!raw || !img->px) { rc = -ENOMEM; goto fail; }
+    rc = zl_inflate(raw, raw_n, &got, zs + 2, zn - 2);
+    if (rc == -ENOSPC) { rc = -EINVAL; goto fail; }   /* more image data than the image holds */
+    if (rc) goto fail;
+    if (got != raw_n) { rc = -EIO; goto fail; }
+    /* the Adler-32 of the image data is the stream's last four bytes */
+    if (png_adler(raw, raw_n) != png_be32(zs + zn - 4)) { rc = -EINVAL; goto fail; }
+
+    bpp = (png_channels(img->ctype) * img->depth + 7) / 8;
+    np = img->interlace ? 7 : 1;
+    at = 0;
+    for (pass = 0; pass < np; pass++) {
+        long pw, ph, rb;
+        unsigned char *prev = 0;
+        png_pass_dims(img->w, img->h, img->interlace, pass, &pw, &ph);
+        if (!pw || !ph) continue;
+        rb = png_rowbytes(pw, img->ctype, img->depth);
+        for (y = 0; y < ph; y++) {
+            unsigned char *row = raw + at + 1;
+            long oy = img->interlace ? png_a7y0[pass] + y * png_a7dy[pass] : y;
+            rc = png_unfilter(raw[at], row, prev, rb, bpp);
+            if (rc) goto fail;
+            if (img->interlace) rc = png_emit_row(img, row, pw, oy, png_a7x0[pass], png_a7dx[pass]);
+            else rc = png_emit_row(img, row, pw, oy, 0, 1);
+            if (rc) goto fail;
+            prev = row;
+            at += 1 + rb;
+        }
+    }
+    if (cat) mm_free(cat);
+    mm_free(raw);
+    return 0;
+fail:
+    if (cat) mm_free(cat);
+    if (raw) mm_free(raw);
+    if (img->px) mm_free(img->px);
+    png_clear(img);
+    return rc;
+}
+
+/* Release IMG->px and clear IMG; safe on a cleared image. */
+void png_free(png_image *img) {
+    if (!img) return;
+    if (img->px) mm_free(img->px);
+    png_clear(img);
+}
+
+/* ── encode ───────────────────────────────────────────────────────────────── */
+
+static unsigned char *png_eo;
+static long png_en, png_ecap;
+
+static void png_chunk(const char *ty, const unsigned char *d, long len) {
+    unsigned char *p = png_eo + png_en;
+    unsigned long c;
+    png_put32(p, (unsigned long)len);
+    memcpy(p + 4, ty, 4);
+    if (len) memcpy(p + 8, d, (size_t)len);
+    c = png_crc(0, p + 4, len + 4);
+    png_put32(p + 8 + len, c);
+    png_en += 12 + len;
+}
+
+static long png_absum(const unsigned char *r, long n) {
+    long s = 0, i;
+    for (i = 0; i < n; i++) s += r[i] < 128 ? r[i] : 256 - r[i];
+    return s;
+}
+
+static void png_filter(int ft, unsigned char *dst, const unsigned char *row, const unsigned char *prev,
+                       long n, int bpp) {
+    long i;
+    for (i = 0; i < n; i++) {
+        int a = i >= bpp ? row[i - bpp] : 0, b = prev ? prev[i] : 0;
+        int c = (prev && i >= bpp) ? prev[i - bpp] : 0, p;
+        switch (ft) {
+        case 1: p = a; break;
+        case 2: p = b; break;
+        case 3: p = (a + b) >> 1; break;
+        case 4: p = png_paeth(a, b, c); break;
+        default: p = 0; break;
+        }
+        dst[i] = (unsigned char)(row[i] - p);
+    }
+}
+
+/* copy bits [sbit, sbit+nbits) of SRC to bit position DBIT of DST (MSB first) */
+static void png_copy_px(unsigned char *dst, long dbit, const unsigned char *src, long sbit, int nbits) {
+    if (!(nbits & 7) && !(dbit & 7) && !(sbit & 7)) {
+        memcpy(dst + (dbit >> 3), src + (sbit >> 3), (size_t)(nbits >> 3));
+        return;
+    }
+    {
+        int k;
+        for (k = 0; k < nbits; k++, dbit++, sbit++) {
+            int bit = (src[sbit >> 3] >> (7 - (sbit & 7))) & 1;
+            if (bit) dst[dbit >> 3] |= (unsigned char)(0x80 >> (dbit & 7));
+            else dst[dbit >> 3] &= (unsigned char)~(0x80 >> (dbit & 7));
+        }
+    }
+}
+
+/* Encode H rows of W pixels, STRIDE bytes apart, in PNG sample layout for O->ctype and O->depth
+   (sub-byte samples packed MSB first, 16-bit samples big-endian) into a new PNG at *OUT (*OUTLEN
+   bytes; release with mm_free). 0 or -errno; *OUT is 0 on failure. */
+long png_encode(const unsigned char *rows, long w, long h, long stride, const png_opts *o,
+                unsigned char **out, long *outlen) {
+    long raw_n, at, zcap, zn, y, i, total;
+    unsigned char *raw = 0, *z = 0, *line = 0, *cand = 0;
+    unsigned char hdr[13];
+    int pass, np, bpp, pixbits, ctype, depth, ilace;
+    unsigned long ad;
+    long rc = 0;
+    if (out) *out = 0;
+    if (outlen) *outlen = 0;
+    if (!rows || !o || !out || !outlen || w <= 0 || h <= 0 || w > PNG_MAX_DIM || h > PNG_MAX_DIM)
+        return -EINVAL;
+    ctype = o->ctype;
+    depth = o->depth;
+    ilace = o->interlace;
+    if (!png_valid_depth(ctype, depth) || (ilace != 0 && ilace != 1)) return -EINVAL;
+    if (o->filter < PNG_FILTER_AUTO || o->filter > 4) return -EINVAL;
+    if (w > PNG_MAX_PIXELS / h) return -E2BIG;
+    if (stride < png_rowbytes(w, ctype, depth)) return -EINVAL;
+    if (ctype == 3 && (!o->plte || o->npal < 1 || o->npal > (1 << depth))) return -EINVAL;
+    if (o->plte && (ctype == 0 || ctype == 4 || o->npal < 1 || o->npal > 256)) return -EINVAL;
+    if (o->trns && o->ntrns) {
+        if (ctype == 3 && o->ntrns > o->npal) return -EINVAL;
+        if (ctype == 0 && o->ntrns != 2) return -EINVAL;
+        if (ctype == 2 && o->ntrns != 6) return -EINVAL;
+        if (ctype == 4 || ctype == 6) return -EINVAL;
+    }
+    pixbits = png_channels(ctype) * depth;
+    bpp = (pixbits + 7) / 8;
+    raw_n = png_raw_size(w, h, ctype, depth, ilace);
+    raw = (unsigned char *)mm_alloc(raw_n);
+    line = (unsigned char *)mm_alloc(png_rowbytes(w, ctype, depth) * 2 + 2);
+    cand = (unsigned char *)mm_alloc(png_rowbytes(w, ctype, depth) + 1);
+    if (!raw || !line || !cand) { rc = -ENOMEM; goto done; }
+    np = ilace ? 7 : 1;
+    at = 0;
+    for (pass = 0; pass < np; pass++) {
+        long pw, ph, rb;
+        unsigned char *cur = line, *prev = 0;
+        png_pass_dims(w, h, ilace, pass, &pw, &ph);
+        if (!pw || !ph) continue;
+        rb = png_rowbytes(pw, ctype, depth);
+        for (y = 0; y < ph; y++) {
+            long sy = ilace ? png_a7y0[pass] + y * png_a7dy[pass] : y;
+            const unsigned char *src = rows + sy * stride;
+            int ft = o->filter, best;
+            /* gather this pass row into CUR */
+            if (!ilace) {
+                memcpy(cur, src, (size_t)rb);
+            } else {
+                memset(cur, 0, (size_t)rb);
+                for (i = 0; i < pw; i++)
+                    png_copy_px(cur, i * pixbits, src, (png_a7x0[pass] + i * png_a7dx[pass]) * pixbits, pixbits);
+            }
+            if (ft == PNG_FILTER_AUTO) {
+                if (ctype == 3 || depth < 8) {
+                    ft = 0;
+                } else {
+                    long bs = -1;
+                    best = 0;
+                    for (ft = 0; ft < 5; ft++) {
+                        long s;
+                        png_filter(ft, cand, cur, prev, rb, bpp);
+                        s = png_absum(cand, rb);
+                        if (bs < 0 || s < bs) { bs = s; best = ft; }
+                    }
+                    ft = best;
+                }
+            }
+            raw[at] = (unsigned char)ft;
+            png_filter(ft, raw + at + 1, cur, prev, rb, bpp);
+            at += 1 + rb;
+            prev = cur;
+            cur = cur == line ? line + rb + 1 : line;
+        }
+    }
+    zcap = dz_bound(raw_n) + 6;
+    z = (unsigned char *)mm_alloc(zcap);
+    if (!z) { rc = -ENOMEM; goto done; }
+    z[0] = 0x78;
+    z[1] = 0x9C;
+    zn = dz_deflate(raw, raw_n, z + 2, zcap - 6);
+    if (zn < 0) { rc = -EINVAL; goto done; }
+    zn += 2;
+    ad = png_adler(raw, raw_n);
+    png_put32(z + zn, ad);
+    zn += 4;
+    total = 8 + 25 + (o->plte ? 12 + o->npal * 3 : 0) + (o->trns && o->ntrns ? 12 + o->ntrns : 0) +
+            zn + 12 * (zn / PNG_IDAT_MAX + 1) + 12;
+    png_eo = (unsigned char *)mm_alloc(total);
+    if (!png_eo) { rc = -ENOMEM; goto done; }
+    png_ecap = total;
+    png_en = 0;
+    {
+        static const unsigned char sig[8] = { 137, 80, 78, 71, 13, 10, 26, 10 };
+        memcpy(png_eo, sig, 8);
+        png_en = 8;
+    }
+    png_put32(hdr, (unsigned long)w);
+    png_put32(hdr + 4, (unsigned long)h);
+    hdr[8] = (unsigned char)depth;
+    hdr[9] = (unsigned char)ctype;
+    hdr[10] = 0;
+    hdr[11] = 0;
+    hdr[12] = (unsigned char)ilace;
+    png_chunk("IHDR", hdr, 13);
+    if (o->plte) png_chunk("PLTE", o->plte, o->npal * 3);
+    if (o->trns && o->ntrns) png_chunk("tRNS", o->trns, o->ntrns);
+    for (i = 0; i < zn; i += PNG_IDAT_MAX) {
+        long k = zn - i < PNG_IDAT_MAX ? zn - i : PNG_IDAT_MAX;
+        png_chunk("IDAT", z + i, k);
+    }
+    png_chunk("IEND", 0, 0);
+    *out = png_eo;
+    *outlen = png_en;
+    png_eo = 0;
+done:
+    if (raw) mm_free(raw);
+    if (z) mm_free(z);
+    if (line) mm_free(line);
+    if (cand) mm_free(cand);
+    return rc;
+}
+
+/* Encode 8-bit RGBA pixels (H rows, STRIDE bytes apart) as a color type 6 PNG at *OUT
+   (release with mm_free), adaptive filters. 0 or -errno. */
+long png_encode_rgba8(const unsigned char *px, long w, long h, long stride, unsigned char **out, long *outlen) {
+    png_opts o;
+    o.ctype = 6;
+    o.depth = 8;
+    o.interlace = 0;
+    o.filter = PNG_FILTER_AUTO;
+    o.plte = 0;
+    o.npal = 0;
+    o.trns = 0;
+    o.ntrns = 0;
+    return png_encode(px, w, h, stride, &o, out, outlen);
+}
