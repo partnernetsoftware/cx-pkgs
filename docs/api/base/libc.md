@@ -450,9 +450,10 @@ Conversions: d i u x X o c s p %; flags - 0 + space #; width and precision (also
 hh h l ll z j t.  %p prints 0x and lower-case hex, (nil) for NULL (as glibc).  A floating
 conversion (f F e E g G a A) or n stops the formatting there: the output ends before it and
 the length so far is returned, so no later argument is read with the wrong type.  Any
-other directive (%k) is printed back as glibc does and formatting goes on.  Padding and
-precision zeros are counted, not buffered, so any width and precision work; a result longer
-than INT_MAX returns -1.
+other directive (%k) is undefined (C99 7.19.6.1p9): errno is EINVAL, -1 is returned, and dst
+keeps the output before it, unterminated, nothing written after it.  Padding and precision
+zeros are counted, not buffered, so any width and precision work; a result longer than
+INT_MAX returns -1.
 
 ### vsnprintf
 
@@ -462,7 +463,7 @@ int vsnprintf(char *dst, size_t cap, const char *fmt, va_list ap)
 
 vsnprintf -- the formatter over a va_list; snprintf below is its variadic front end.
 
-[source](../../../std/libc/snprintf.cx#L13)
+[source](../../../std/libc/snprintf.cx#L14)
 
 ### snprintf
 
@@ -470,7 +471,7 @@ vsnprintf -- the formatter over a va_list; snprintf below is its variadic front 
 int snprintf(char *dst, size_t cap, const char *fmt, ...)
 ```
 
-[source](../../../std/libc/snprintf.cx#L149)
+[source](../../../std/libc/snprintf.cx#L134)
 
 ## libc.sscanf
 
