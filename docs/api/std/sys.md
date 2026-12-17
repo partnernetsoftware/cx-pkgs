@@ -3085,7 +3085,7 @@ Source: [`std/sys/roots.cx`](../../../std/sys/roots.cx) · explicit exports (`st
 const char *sy_sys_roots_bundle(void)
 ```
 
-Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `std/sys/tests/check-sys-roots.cx` · [source](../../../std/sys/roots.cx#L25)
+Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `std/sys/tests/check-sys-roots.cx` · [source](../../../std/sys/roots.cx#L26)
 
 ### sy_sys_roots
 
@@ -3093,7 +3093,7 @@ Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `std/sy
 int sy_sys_roots(int (*fn)(void *ud, const unsigned char *der, long n), void *ud)
 ```
 
-Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `std/sys/tests/check-sys-roots.cx` · [source](../../../std/sys/roots.cx#L31)
+Errors: `returns-neg-errno` · platforms: `linux,macos,windows` · test: `std/sys/tests/check-sys-roots.cx` · [source](../../../std/sys/roots.cx#L84)
 
 ## sys.runlaunch
 
