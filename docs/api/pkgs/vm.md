@@ -441,7 +441,7 @@ int vmp_create(vmp_pc *pc, long mem_mb)
 
 Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU.
 
-[source](../../../pkgs/vm/pc.cx#L90)
+[source](../../../pkgs/vm/pc.cx#L97)
 
 ### vmp_destroy
 
@@ -451,7 +451,7 @@ void vmp_destroy(vmp_pc *pc)
 
 Release the vCPU, VM, RAM and /dev/kvm.
 
-[source](../../../pkgs/vm/pc.cx#L123)
+[source](../../../pkgs/vm/pc.cx#L131)
 
 ### vmp_fb_enable
 
@@ -463,7 +463,7 @@ Add a W x H 32-bit linear framebuffer at VMP_FB_GPA (its own memory slot, dirty-
 on, so a change can be detected without comparing pixels). Call before vmp_boot_linux, which
 describes it to the kernel as a VESA LFB (simplefb / simpledrm / vesafb take it over).
 
-[source](../../../pkgs/vm/pc.cx#L137)
+[source](../../../pkgs/vm/pc.cx#L148)
 
 ### vmp_fb_rgba
 
@@ -473,7 +473,7 @@ int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst)
 
 Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes).
 
-[source](../../../pkgs/vm/pc.cx#L158)
+[source](../../../pkgs/vm/pc.cx#L169)
 
 ### vmp_fb_dirty
 
@@ -483,7 +483,7 @@ long vmp_fb_dirty(vmp_pc *pc)
 
 Number of framebuffer pages written since the last call (KVM dirty log; clears it), or -errno.
 
-[source](../../../pkgs/vm/pc.cx#L177)
+[source](../../../pkgs/vm/pc.cx#L188)
 
 ### vmp_boot_linux
 
@@ -493,7 +493,7 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
 
 Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry.
 
-[source](../../../pkgs/vm/pc.cx#L199)
+[source](../../../pkgs/vm/pc.cx#L210)
 
 ### vmp_boot_real
 
@@ -503,7 +503,18 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)
 
 Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off).
 
-[source](../../../pkgs/vm/pc.cx#L230)
+[source](../../../pkgs/vm/pc.cx#L241)
+
+### vmp_com2_send
+
+```c
+int vmp_com2_send(vmp_pc *pc, const void *p, long n)
+```
+
+Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
+0, -ENOMEM, or -E2BIG past 64 MiB queued.
+
+[source](../../../pkgs/vm/pc.cx#L296)
 
 ### vmp_run
 
@@ -513,7 +524,7 @@ int vmp_run(vmp_pc *pc, long ms)
 
 Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/pc.cx#L351)
+[source](../../../pkgs/vm/pc.cx#L416)
 
 ### Constants and types
 

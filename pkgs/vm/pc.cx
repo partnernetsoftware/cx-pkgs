@@ -3,7 +3,8 @@
  * and the single-vCPU run loop. Pure .cx over vm.kvm.
  *
  * Implements: the PC/AT I/O map a Linux guest touches when booted directly (no firmware):
- * COM1 16550 at 0x3f8 / IRQ 4 (vm.uart), MC146818 CMOS RTC at 0x70/0x71 (time and date in BCD,
+ * COM1 16550 at 0x3f8 / IRQ 4 (vm.uart; console), COM2 at 0x2f8 / IRQ 3 (guest agent channel:
+ * vmp_com2_send queues host bytes, pc->c2_sink receives guest bytes), MC146818 CMOS RTC at 0x70/0x71 (time and date in BCD,
  * status registers A-D), the 8042 reset line (0xfe to port 0x64) and the PCI reset control register
  * 0xcf9, PCI configuration mechanism #1 at 0xcf8/0xcfc answering "no device" (all ones), and the
  * POST port 0x80. The PIC, IOAPIC, LAPIC and PIT live in the kernel (vm.kvm). Written from the
@@ -50,6 +51,12 @@ typedef struct vmp_pc {
     uint64_t ram_low, ram_high;
     vmu_uart uart;
     int uart_irq;          /* last level driven on IRQ 4 */
+    vmu_uart uart2;        /* COM2 0x2f8 / IRQ 3: the guest agent channel */
+    int uart2_irq;
+    unsigned char *c2_in;  /* host -> guest bytes not yet in the COM2 receiver */
+    long c2_in_n, c2_in_at, c2_in_cap;
+    void (*c2_sink)(void *ud, const unsigned char *p, long n); /* guest -> host COM2 bytes */
+    void *c2_ud;
     unsigned char cmos_idx;
     unsigned char cmos[128];
     uint32_t pci_addr;
@@ -96,6 +103,7 @@ int vmp_create(vmp_pc *pc, long mem_mb) {
     pc->cpu.fd = -1;
     pc->out_fd = -1;
     vmu_init(&pc->uart);
+    vmu_init(&pc->uart2);
     r = vmk_open(&pc->sys);
     if (r < 0) return r;
     r = vmk_vm_create(&pc->sys, &pc->vm);
@@ -128,6 +136,9 @@ void vmp_destroy(vmp_pc *pc) {
     pc->ram = 0;
     if (pc->fb) vmk_unmap(pc->fb, pc->fb_n);
     pc->fb = 0;
+    if (pc->c2_in) free(pc->c2_in);
+    pc->c2_in = 0;
+    pc->c2_in_n = pc->c2_in_at = pc->c2_in_cap = 0;
     vmk_close(&pc->sys);
 }
 
@@ -280,11 +291,51 @@ static int vmp_cmos_read(vmp_pc *pc, int idx) {
     }
 }
 
+/* Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
+   0, -ENOMEM, or -E2BIG past 64 MiB queued. */
+int vmp_com2_send(vmp_pc *pc, const void *p, long n) {
+    long left;
+    if (!pc || (!p && n) || n < 0) return -EINVAL;
+    if (pc->c2_in_at > 0 && pc->c2_in_at == pc->c2_in_n) pc->c2_in_at = pc->c2_in_n = 0;
+    left = pc->c2_in_n + n;
+    if (left > (64L << 20)) return -E2BIG;
+    if (left > pc->c2_in_cap) {
+        long cap = pc->c2_in_cap ? pc->c2_in_cap : 65536;
+        unsigned char *q;
+        while (cap < left) cap *= 2;
+        q = (unsigned char *)realloc(pc->c2_in, (size_t)cap);
+        if (!q) return -ENOMEM;
+        pc->c2_in = q;
+        pc->c2_in_cap = cap;
+    }
+    memcpy(pc->c2_in + pc->c2_in_n, p, (size_t)n);
+    pc->c2_in_n += n;
+    return 0;
+}
+
+static void vmp_com2_pump(vmp_pc *pc) {
+    static unsigned char vmp_c2buf[8192];
+    long n;
+    if (pc->c2_in_at < pc->c2_in_n) {
+        int k = vmu_rx_push(&pc->uart2, pc->c2_in + pc->c2_in_at, (int)(pc->c2_in_n - pc->c2_in_at > 65536 ? 65536 : pc->c2_in_n - pc->c2_in_at));
+        pc->c2_in_at += k;
+    }
+    while ((n = vmu_tx_take(&pc->uart2, vmp_c2buf, sizeof vmp_c2buf)) > 0) {
+        if (pc->c2_sink) pc->c2_sink(pc->c2_ud, vmp_c2buf, n);
+    }
+}
+
 static void vmp_uart_sync(vmp_pc *pc) {
     int lvl = vmu_irq(&pc->uart);
     if (lvl != pc->uart_irq) {
         vmk_irq_line(&pc->vm, 4, lvl);
         pc->uart_irq = lvl;
+    }
+    vmp_com2_pump(pc);
+    lvl = vmu_irq(&pc->uart2);
+    if (lvl != pc->uart2_irq) {
+        vmk_irq_line(&pc->vm, 3, lvl);
+        pc->uart2_irq = lvl;
     }
     if (pc->out_fd >= 0 && pc->uart.tx_n > 0) {
         static unsigned char vmp_obuf[4096];
@@ -304,6 +355,20 @@ static int vmp_pio(vmp_pc *pc, int port, int out, unsigned char *d, int size) {
         if (out) vmu_write(&pc->uart, port - 0x3f8, (int)(v & 0xff));
         else d[0] = (unsigned char)vmu_read(&pc->uart, port - 0x3f8);
         vmp_uart_sync(pc);
+        return 0;
+    }
+    if (port >= 0x2f8 && port <= 0x2ff) {
+        if (out) vmu_write(&pc->uart2, port - 0x2f8, (int)(v & 0xff));
+        else d[0] = (unsigned char)vmu_read(&pc->uart2, port - 0x2f8);
+        /* refill the receiver once the guest emptied it, drain the transmitter before it fills */
+        if ((!out && port == 0x2f8 && pc->uart2.rx_n == 0) || pc->uart2.tx_n >= 4096) vmp_com2_pump(pc);
+        {
+            int lvl = vmu_irq(&pc->uart2);
+            if (lvl != pc->uart2_irq) {
+                vmk_irq_line(&pc->vm, 3, lvl);
+                pc->uart2_irq = lvl;
+            }
+        }
         return 0;
     }
     if (port == 0x70 && out) {
