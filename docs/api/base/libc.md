@@ -493,7 +493,7 @@ than INT_MAX returns -1.
 int snprintf(char *dst, size_t cap, const char *fmt, ...)
 ```
 
-[source](../../../std/libc/snprintf.cx#L141)
+[source](../../../std/libc/snprintf.cx#L127)
 
 ## libc.sscanf
 
