@@ -21,7 +21,7 @@ the rest of the libc (memory, string, printf, malloc ...) is generated inside cx
 | [`libc.inttypes`](#libcinttypes) | built in | - | - | - |  |
 | [`libc.locale`](#libclocale) | built in | - | - | - |  |
 | [`libc.snprintf`](#libcsnprintf) | built in | - | - | - | Portable L1 snprintf (shared by x86_64 and arm64 backends). |
-| [`libc.sscanf`](#libcsscanf) | built in | - | - | - | Portable L1 sscanf (shared by x86_64 and arm64 backends). |
+| [`libc.sscanf`](#libcsscanf) | built in | - | - | - | Portable L1 sscanf (x86_64 and arm64 backends). |
 | [`libc.string_extra`](#libcstring_extra) | built in | - | - | - |  |
 | [`libc.strpbrk`](#libcstrpbrk) | built in | - | - | - | Portable L1 strpbrk (shared by x86_64 and arm64 backends). |
 | [`libc.strtol`](#libcstrtol) | built in | - | - | - |  |
@@ -447,9 +447,10 @@ Portable L1 snprintf (shared by x86_64 and arm64 backends).
 A real variadic function: arguments are read with va_arg by the conversion's type, so a
 caller compiled for the platform va_list ABI and this body agree on every target.
 Conversions: d i u x X o c s p %; flags - 0 + space #; width and precision (also *); length
-hh h l ll z j t.  %p prints 0x and lower-case hex, (nil) for NULL (as glibc).  Any other
-conversion (f e g a n ...) stops the formatting there: the output ends before it and the
-length so far is returned, so no later argument is read with the wrong type.  Padding and
+hh h l ll z j t.  %p prints 0x and lower-case hex, (nil) for NULL (as glibc).  A floating
+conversion (f F e E g G a A) or n stops the formatting there: the output ends before it and
+the length so far is returned, so no later argument is read with the wrong type.  Any
+other directive (%k) is printed back as glibc does and formatting goes on.  Padding and
 precision zeros are counted, not buffered, so any width and precision work; a result longer
 than INT_MAX returns -1.
 
@@ -461,7 +462,7 @@ int vsnprintf(char *dst, size_t cap, const char *fmt, va_list ap)
 
 vsnprintf -- the formatter over a va_list; snprintf below is its variadic front end.
 
-[source](../../../std/libc/snprintf.cx#L12)
+[source](../../../std/libc/snprintf.cx#L13)
 
 ### snprintf
 
@@ -469,13 +470,18 @@ vsnprintf -- the formatter over a va_list; snprintf below is its variadic front 
 int snprintf(char *dst, size_t cap, const char *fmt, ...)
 ```
 
-[source](../../../std/libc/snprintf.cx#L129)
+[source](../../../std/libc/snprintf.cx#L149)
 
 ## libc.sscanf
 
 Source: [`std/libc/sscanf.cx`](../../../std/libc/sscanf.cx)
 
-Portable L1 sscanf (shared by x86_64 and arm64 backends).
+Portable L1 sscanf (x86_64 and arm64 backends).
+a e f g A E F G read the longest prefix of a strtod subject sequence (decimal, hex,
+inf, infinity, nan, nan(...)) within the width; it must convert whole (C 7.19.6.2p9: "0x"
+and "1e+" are matching failures). Stored via float * (strtod, then float: a
+float tie can round twice) or double * (l); L is not supported. More than 511
+characters are a matching failure.
 
 ### sscanf
 
@@ -483,9 +489,7 @@ Portable L1 sscanf (shared by x86_64 and arm64 backends).
 int sscanf(const char *s, const char *fmt, ...)
 ```
 
-std/libc/sscanf.cx -- Portable L1 sscanf (shared by x86_64 and arm64 backends).
-
-[source](../../../std/libc/sscanf.cx#L2)
+[source](../../../std/libc/sscanf.cx#L39)
 
 ## libc.string_extra
 
