@@ -67,8 +67,9 @@ table cannot express):
 
 The families use only sequences both handle the same way; `check-vt` section 6 tests the
 xterm-only ones by hand. `vt100` ignores IND, NEL, HTS, TBC, CHT, CBT, HPA, HPR, VPR, HVP,
-SCOSC, SCORC, IRM, LNM, DECSTR, DSR, DA, modes 1047 and 1048, and charset designations; it keeps
-up to 18 bytes of combining marks in a cell where `vt.screen` keeps one; it wraps only when the
+SCOSC, SCORC, IRM, LNM, DECSTR, DSR, DA, modes 1047 and 1048, and charset designations; it
+counts no combining mark it drops at the cell cap, where `vt.screen` counts them in
+`vt_screen_dropped`; it wraps only when the
 last cell of the line has contents, erases fill with all current attributes, and inserted,
 scrolled-in and padded cells are default cells (no background colour erase); its tab stops are
 fixed every 8 columns. `vt.screen` follows `vt100` on all of these where both apply.

@@ -9,7 +9,11 @@
  * HVP, SCOSC, SCORC, IRM, LNM, DECSTR, DSR, DA, 1047, 1048, charsets) follow xterm.
  * Anything else is counted by vt_screen_unknown and has no effect.
  *
- * A cell holds one base code point and at most one combining mark (cp2); more marks are dropped.
+ * A cell holds one base code point and its combining marks: a mark is appended while the cell
+ * text is under VT_CELL_APPEND_BELOW bytes (as the reference does), so a cell holds at most
+ * VT_CELL_TEXT_MAX bytes; more marks are dropped and counted. The marks live in a per-screen pool
+ * (equal sequences shared, VT_MARKS_MAX entries) and the cell holds a 16-bit index into it, so a
+ * cell stays 20 bytes (plans/vt.md, M2a).
  * width is 1 for a narrow or empty cell, 2 for the left half of a wide character, 0 for its
  * right half. An empty cell has cp 0. Colours: 0 is the default, 0x01000000 | index for the
  * 256-colour palette, 0x02000000 | 0xRRGGBB for direct colour.
@@ -28,6 +32,10 @@ enum { VT_MAX_DIM = 1000 };
 enum { VT_MAX_SCROLLBACK = 100000 };
 enum { VT_TITLE_MAX = 1024 };
 enum { VT_REPLY_MAX = 256 };
+/* M2a: a mark is appended only while the cell text (base and marks, UTF-8) is shorter than
+   VT_CELL_APPEND_BELOW bytes, so a cell holds at most VT_CELL_TEXT_MAX bytes; both numbers are the
+   reference's observable behaviour. The pool holds at most VT_MARKS_MAX mark sequences. */
+enum { VT_CELL_APPEND_BELOW = 18, VT_CELL_TEXT_MAX = 21, VT_MARKS_MAX = 65535 };
 /* Enum constants, not macros: callers in other modules see them under every compiler. */
 enum { VT_EINVAL = -22, VT_ENOMEM = -12 };
 
@@ -46,12 +54,21 @@ enum {
 };
 
 typedef struct {
-    unsigned cp, cp2;
+    unsigned cp;
     unsigned fg, bg;
     unsigned short attr;
     unsigned char width;
     unsigned char pad;
+    unsigned short mk;        /* mark pool index; 0: no marks */
+    unsigned short pad2;
 } vt_cell;
+
+/* One pool entry: the marks of a cell as UTF-8 (the base takes at least one byte of the text). */
+typedef struct {
+    unsigned char n;
+    unsigned char b[VT_CELL_TEXT_MAX - 1];
+    unsigned short next;      /* hash chain */
+} vt_marks;
 
 typedef struct {
     vt_cell *c;
@@ -83,14 +100,42 @@ typedef struct vt_screen {
     unsigned char *dirty;
     char reply[VT_REPLY_MAX];
     long reply_len, reply_dropped;
+    vt_marks *mk;             /* entries 1..mk_n-1; allocated on the first mark */
+    unsigned short *mk_head;  /* hash buckets, VT_MARKS_MAX + 1 */
+    int mk_n, mk_cap;
+    long mk_dropped, mk_wait;
     vt_parser p;
 } vt_screen;
+
+/* ---- allocation (one place, so tests can make any allocation fail) ---- */
+
+static long vts_alloc_n, vts_fail_at;
+
+/* Tests only: the N-th allocation vt.screen makes from now on fails (0: none fails). Returns the
+ * number of allocations made since the previous call. */
+long vt_test_fail_alloc(long n) {
+    long k = vts_alloc_n;
+    vts_alloc_n = 0;
+    vts_fail_at = n;
+    return k;
+}
+
+static void *vts_alloc(long n, int zero) {
+    if (++vts_alloc_n == vts_fail_at) return 0;
+    return zero ? mm_zalloc(n) : mm_alloc(n);
+}
+
+static void *vts_grow(void *p, long n) {
+    if (++vts_alloc_n == vts_fail_at) return 0;
+    return mm_grow(p, n);
+}
 
 /* ---- cells and rows ---- */
 
 static void vts_cell_clear(vt_cell *c, const vt_cell *pen) {
     c->cp = 0;
-    c->cp2 = 0;
+    c->mk = 0;
+    c->pad2 = 0;
     c->fg = pen ? pen->fg : 0;
     c->bg = pen ? pen->bg : 0;
     c->attr = pen ? pen->attr : 0;
@@ -104,7 +149,7 @@ static void vts_cell_keep_clear(vt_cell *c) {
 }
 
 static vt_cell *vts_row_alloc(int cols) {
-    vt_cell *c = (vt_cell *)mm_alloc((long)cols * (long)sizeof(vt_cell));
+    vt_cell *c = (vt_cell *)vts_alloc((long)cols * (long)sizeof(vt_cell), 0);
     int i;
     if (!c) return 0;
     for (i = 0; i < cols; i++) vts_cell_clear(&c[i], 0);
@@ -340,9 +385,121 @@ static void vts_col_wrap(vt_screen *s, int width, int wrap) {
     }
 }
 
-static void vts_append(vt_cell *c, unsigned cp) {
+static int vts_utf8(unsigned char *b, unsigned cp) {
+    if (cp < 0x80) { b[0] = (unsigned char)cp; return 1; }
+    if (cp < 0x800) { b[0] = (unsigned char)(0xC0 | cp >> 6); b[1] = (unsigned char)(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) {
+        b[0] = (unsigned char)(0xE0 | cp >> 12); b[1] = (unsigned char)(0x80 | (cp >> 6 & 0x3F));
+        b[2] = (unsigned char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    b[0] = (unsigned char)(0xF0 | cp >> 18); b[1] = (unsigned char)(0x80 | (cp >> 12 & 0x3F));
+    b[2] = (unsigned char)(0x80 | (cp >> 6 & 0x3F)); b[3] = (unsigned char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* ---- mark pool (plans/vt.md, M2a) ---- */
+
+static unsigned vts_mark_hash(const unsigned char *b, int n) {
+    unsigned h = 2166136261u;
+    int i;
+    for (i = 0; i < n; i++) h = (h ^ b[i]) * 16777619u;
+    return (h ^ h >> 16) & VT_MARKS_MAX;
+}
+
+static void vts_mark_link(vt_screen *s, int i) {
+    unsigned h = vts_mark_hash(s->mk[i].b, s->mk[i].n);
+    s->mk[i].next = s->mk_head[h];
+    s->mk_head[h] = (unsigned short)i;
+}
+
+/* Call F on every cell of both grids and of the scrollback. */
+static void vts_each_cell(vt_screen *s, void (*f)(vt_cell *, unsigned short *), unsigned short *map) {
+    int k, r, c, i;
+    for (k = 0; k < 2; k++)
+        for (r = 0; r < s->rows; r++)
+            for (c = 0; c < s->cols; c++) f(&s->g[k].rows[r].c[c], map);
+    for (i = 0; i < s->sb_len; i++) {
+        vt_cell *row = s->sb[(s->sb_head + i) % s->sb_cap].c;
+        for (c = 0; c < s->cols; c++) f(&row[c], map);
+    }
+}
+
+static void vts_mark_used(vt_cell *c, unsigned short *map) { if (c->mk) map[c->mk] = 1; }
+static void vts_mark_renumber(vt_cell *c, unsigned short *map) { if (c->mk) c->mk = map[c->mk]; }
+
+/* Keep the entries some cell uses, renumber them 1.. in order and rewrite the cells' indices.
+   Returns the number of entries freed. After a scan that frees little, the next waits for
+   VT_MARKS_MAX / 16 further misses. */
+static int vts_marks_reclaim(vt_screen *s) {
+    unsigned short *map;
+    int i, live = 1, freed;
+    if (s->mk_wait > 0) { s->mk_wait--; return 0; }
+    map = (unsigned short *)vts_alloc((long)(VT_MARKS_MAX + 1) * (long)sizeof(unsigned short), 1);
+    if (!map) return 0;
+    vts_each_cell(s, vts_mark_used, map);
+    mm_fill(s->mk_head, (long)(VT_MARKS_MAX + 1) * (long)sizeof(unsigned short), 0,
+            (long)(VT_MARKS_MAX + 1) * (long)sizeof(unsigned short));
+    for (i = 1; i < s->mk_n; i++) {
+        if (!map[i]) continue;
+        if (live != i) s->mk[live] = s->mk[i];
+        map[i] = (unsigned short)live;
+        vts_mark_link(s, live);
+        live++;
+    }
+    vts_each_cell(s, vts_mark_renumber, map);
+    mm_free(map);
+    freed = s->mk_n - live;
+    s->mk_n = live;
+    if (freed < VT_MARKS_MAX / 16) s->mk_wait = VT_MARKS_MAX / 16;
+    return freed;
+}
+
+/* The pool index of the mark sequence B (N bytes), adding it when new; 0 when the pool is full
+   of entries in use or memory runs out. */
+static unsigned short vts_mark_intern(vt_screen *s, const unsigned char *b, int n) {
+    unsigned h;
+    int i;
+    if (!s->mk_head) {
+        s->mk_head = (unsigned short *)vts_alloc((long)(VT_MARKS_MAX + 1) * (long)sizeof(unsigned short), 1);
+        if (!s->mk_head) return 0;
+        s->mk_n = 1;
+    }
+    h = vts_mark_hash(b, n);
+    for (i = s->mk_head[h]; i; i = s->mk[i].next)
+        if (s->mk[i].n == n && mm_same(s->mk[i].b, b, n)) return (unsigned short)i;
+    if (s->mk_n > VT_MARKS_MAX && vts_marks_reclaim(s) == 0) return 0;
+    if (s->mk_n >= s->mk_cap) {
+        int cap = s->mk_cap ? s->mk_cap * 2 : 64;
+        vt_marks *v;
+        if (cap > VT_MARKS_MAX + 1) cap = VT_MARKS_MAX + 1;
+        v = (vt_marks *)vts_grow(s->mk, (long)cap * (long)sizeof(vt_marks));
+        if (!v) return 0;
+        s->mk = v;
+        s->mk_cap = cap;
+    }
+    i = s->mk_n++;
+    s->mk[i].n = (unsigned char)n;
+    mm_copy(s->mk[i].b, (long)sizeof s->mk[i].b, b, n);
+    vts_mark_link(s, i);
+    return (unsigned short)i;
+}
+
+/* Append the mark CP to cell C: an empty cell first gets a space; a mark that would start at or
+   past VT_CELL_APPEND_BELOW bytes of text, or finds no room in the pool, is dropped and counted. */
+static void vts_append(vt_screen *s, vt_cell *c, unsigned cp) {
+    unsigned char b[VT_CELL_TEXT_MAX], base[4];
+    int n = 0, i;
     if (c->cp == 0) c->cp = ' ';
-    if (c->cp2 == 0) c->cp2 = cp;
+    if (c->mk) {
+        n = s->mk[c->mk].n;
+        mm_copy(b, (long)sizeof b, s->mk[c->mk].b, n);
+    }
+    if (vts_utf8(base, c->cp) + n >= VT_CELL_APPEND_BELOW) { s->mk_dropped++; return; }
+    n += vts_utf8(b + n, cp);
+    i = vts_mark_intern(s, b, n);
+    if (!i) { s->mk_dropped++; return; }
+    c->mk = (unsigned short)i;
 }
 
 static void vts_text(vt_screen *s, unsigned cp) {
@@ -369,11 +526,11 @@ static void vts_text(vt_screen *s, unsigned cp) {
         if (g->cc > 0) {
             vt_cell *c = &row->c[g->cc - 1];
             if (c->width == 0 && g->cc >= 2) c = &row->c[g->cc - 2];
-            vts_append(c, cp);
+            vts_append(s, c, cp);
         } else if (g->cr > 0 && g->rows[g->cr - 1].wrapped) {
             vt_cell *c = &g->rows[g->cr - 1].c[cols - 1];
             if (c->width == 0 && cols >= 2) c = &g->rows[g->cr - 1].c[cols - 2];
-            vts_append(c, cp);
+            vts_append(s, c, cp);
             vts_dirty(s, g->cr - 1);
         }
         return;
@@ -859,11 +1016,13 @@ void vt_screen_free(vt_screen *s) {
     }
     mm_free(s->tabs);
     mm_free(s->dirty);
+    mm_free(s->mk);
+    mm_free(s->mk_head);
     mm_free(s);
 }
 
 static vt_row *vts_rows_alloc(int rows, int cols) {
-    vt_row *v = (vt_row *)mm_zalloc((long)rows * (long)sizeof(vt_row));
+    vt_row *v = (vt_row *)vts_alloc((long)rows * (long)sizeof(vt_row), 1);
     int r;
     if (!v) return 0;
     for (r = 0; r < rows; r++) {
@@ -882,16 +1041,16 @@ vt_screen *vt_screen_new(int rows, int cols, int scrollback) {
     vt_screen *s;
     if (rows < 1 || rows > VT_MAX_DIM || cols < 1 || cols > VT_MAX_DIM || scrollback < 0 ||
         scrollback > VT_MAX_SCROLLBACK) return 0;
-    s = (vt_screen *)mm_zalloc((long)sizeof(vt_screen));
+    s = (vt_screen *)vts_alloc((long)sizeof(vt_screen), 1);
     if (!s) return 0;
     s->rows = rows;
     s->cols = cols;
     s->g[0].rows = vts_rows_alloc(rows, cols);
     s->g[1].rows = vts_rows_alloc(rows, cols);
-    s->tabs = (unsigned char *)mm_zalloc(cols);
-    s->dirty = (unsigned char *)mm_zalloc(rows);
+    s->tabs = (unsigned char *)vts_alloc(cols, 1);
+    s->dirty = (unsigned char *)vts_alloc(rows, 1);
     s->sb_cap = scrollback;
-    if (scrollback) s->sb = (vt_row *)mm_zalloc((long)scrollback * (long)sizeof(vt_row));
+    if (scrollback) s->sb = (vt_row *)vts_alloc((long)scrollback * (long)sizeof(vt_row), 1);
     if (!s->g[0].rows || !s->g[1].rows || !s->tabs || !s->dirty || (scrollback && !s->sb)) {
         vt_screen_free(s);
         return 0;
@@ -905,27 +1064,16 @@ void vt_screen_feed(vt_screen *s, const void *buf, long len) {
     if (s) vt_parse(&s->p, &vts_handler, s, buf, len);
 }
 
-static int vts_resize_rows(vt_row **pv, int old_rows, int old_cols, int rows, int cols) {
-    vt_row *v = (vt_row *)mm_zalloc((long)rows * (long)sizeof(vt_row));
-    int r, i;
-    if (!v) return VT_ENOMEM;
-    for (r = 0; r < rows; r++) {
-        v[r].c = vts_row_alloc(cols);
-        if (!v[r].c) {
-            while (r-- > 0) mm_free(v[r].c);
-            mm_free(v);
-            return VT_ENOMEM;
-        }
-        if (r < old_rows) {
-            int n = old_cols < cols ? old_cols : cols;
-            for (i = 0; i < n; i++) v[r].c[i] = (*pv)[r].c[i];
-            if (cols < old_cols && v[r].c[cols - 1].width == 2) vts_cell_keep_clear(&v[r].c[cols - 1]);
-        }
+/* Move the cells of the OLD_ROWS rows OV (OLD_COLS wide) into the new rows V, cut or padded, and
+   free OV. */
+static void vts_move_rows(vt_row *v, vt_row *ov, int old_rows, int old_cols, int rows, int cols) {
+    int r, i, n = old_cols < cols ? old_cols : cols;
+    for (r = 0; r < rows && r < old_rows; r++) {
+        for (i = 0; i < n; i++) v[r].c[i] = ov[r].c[i];
+        if (cols < old_cols && v[r].c[cols - 1].width == 2) vts_cell_keep_clear(&v[r].c[cols - 1]);
     }
-    for (r = 0; r < old_rows; r++) mm_free((*pv)[r].c);
-    mm_free(*pv);
-    *pv = v;
-    return 0;
+    for (r = 0; r < old_rows; r++) mm_free(ov[r].c);
+    mm_free(ov);
 }
 
 static void vts_resize_grid(vt_grid *g, int old_rows, int rows, int cols) {
@@ -940,29 +1088,46 @@ static void vts_resize_grid(vt_grid *g, int old_rows, int rows, int cols) {
 
 /* Cut or pad rows and columns (no reflow); the cursor and the scroll region are clamped. */
 int vt_screen_resize(vt_screen *s, int rows, int cols) {
-    int k, i, old_rows, old_cols;
+    int k, i, old_rows, old_cols, ok;
     unsigned char *tabs, *dirty;
+    vt_row *nv[2];
+    vt_cell **sbc;
     if (!s || rows < 1 || rows > VT_MAX_DIM || cols < 1 || cols > VT_MAX_DIM) return VT_EINVAL;
+    nv[0] = 0;
+    nv[1] = 0;
     old_rows = s->rows;
     old_cols = s->cols;
-    tabs = (unsigned char *)mm_zalloc(cols);
-    dirty = (unsigned char *)mm_zalloc(rows);
-    if (!tabs || !dirty) { mm_free(tabs); mm_free(dirty); return VT_ENOMEM; }
-    for (k = 0; k < 2; k++)
-        if (vts_resize_rows(&s->g[k].rows, old_rows, old_cols, rows, cols)) {
-            mm_free(tabs);
-            mm_free(dirty);
-            return VT_ENOMEM;  /* grid 0 may already have the new size; keep sizes consistent */
-        }
+    /* Every allocation first: on any failure nothing has changed and VT_ENOMEM is returned. */
+    tabs = (unsigned char *)vts_alloc(cols, 1);
+    dirty = (unsigned char *)vts_alloc(rows, 1);
+    sbc = s->sb_len ? (vt_cell **)vts_alloc((long)s->sb_len * (long)sizeof(vt_cell *), 1) : 0;
+    ok = tabs && dirty && (sbc || !s->sb_len);
+    for (k = 0; ok && k < 2; k++) ok = (nv[k] = vts_rows_alloc(rows, cols)) != 0;
+    for (i = 0; ok && i < s->sb_len; i++) ok = (sbc[i] = vts_row_alloc(cols)) != 0;
+    if (!ok) {
+        for (k = 0; k < 2; k++)
+            if (nv[k]) {
+                for (i = 0; i < rows; i++) mm_free(nv[k][i].c);
+                mm_free(nv[k]);
+            }
+        for (i = 0; sbc && i < s->sb_len; i++) mm_free(sbc[i]);
+        mm_free(sbc);
+        mm_free(tabs);
+        mm_free(dirty);
+        return VT_ENOMEM;
+    }
+    for (k = 0; k < 2; k++) {
+        vts_move_rows(nv[k], s->g[k].rows, old_rows, old_cols, rows, cols);
+        s->g[k].rows = nv[k];
+    }
     for (i = 0; i < s->sb_len; i++) {
         vt_row *r = &s->sb[(s->sb_head + i) % s->sb_cap];
-        vt_cell *c = vts_row_alloc(cols);
         int j, n = old_cols < cols ? old_cols : cols;
-        if (!c) continue;
-        for (j = 0; j < n; j++) c[j] = r->c[j];
+        for (j = 0; j < n; j++) sbc[i][j] = r->c[j];
         mm_free(r->c);
-        r->c = c;
+        r->c = sbc[i];
     }
+    mm_free(sbc);
     for (i = 0; i < cols; i++) tabs[i] = i < old_cols ? s->tabs[i] : (unsigned char)(i % 8 == 0);
     mm_free(s->tabs);
     mm_free(s->dirty);
@@ -994,16 +1159,40 @@ const vt_cell *vt_screen_cell(const vt_screen *s, int row, int col) {
 /* The combining marks of cell C of screen S as code points: at most CAP are stored in OUT;
  * returns how many the cell holds. */
 int vt_cell_marks(const vt_screen *s, const vt_cell *c, unsigned *out, int cap) {
-    (void)s; (void)c; (void)out; (void)cap;
-    return 0;
+    const unsigned char *b;
+    int n, i = 0, k = 0;
+    if (!s || !c || !c->mk) return 0;
+    b = s->mk[c->mk].b;
+    n = s->mk[c->mk].n;
+    while (i < n) {
+        unsigned cp = b[i];
+        int len = cp < 0xE0 ? 2 : cp < 0xF0 ? 3 : 4, j;
+        if (cp < 0x80) len = 1;
+        cp = len == 1 ? cp : len == 2 ? cp & 0x1F : len == 3 ? cp & 0x0F : cp & 0x07;
+        for (j = 1; j < len; j++) cp = cp << 6 | (b[i + j] & 0x3F);
+        if (k < cap && out) out[k] = cp;
+        k++;
+        i += len;
+    }
+    return k;
 }
 
 /* The text of cell C as UTF-8 (the base, then its marks; empty for an empty cell or a wide right
  * half), NUL-terminated. Returns the length, or the length needed (>= cap) when OUT is too small. */
 long vt_cell_text(const vt_screen *s, const vt_cell *c, char *out, long cap) {
-    (void)s; (void)c;
-    if (cap > 0) out[0] = 0;
-    return 0;
+    unsigned char t[VT_CELL_TEXT_MAX + 4];
+    long n = 0, i;
+    if (s && c && c->cp && c->width != 0) {
+        n = vts_utf8(t, c->cp);
+        if (c->mk) {
+            mm_copy(t + n, (long)sizeof t - n, s->mk[c->mk].b, s->mk[c->mk].n);
+            n += s->mk[c->mk].n;
+        }
+    }
+    for (i = 0; i < n && i < cap; i++) out[i] = (char)t[i];
+    if (n < cap) out[n] = 0;
+    else if (cap > 0) out[cap - 1] = 0;
+    return n;
 }
 
 static long vts_put_utf8(char *out, long cap, long at, unsigned cp) {
@@ -1035,8 +1224,14 @@ long vt_screen_row_text(const vt_screen *s, int row, char *out, long cap) {
         const vt_cell *c = vt_screen_cell(s, row, col);
         if (c->width == 0) continue;
         at = vts_put_utf8(out, cap, at, c->cp ? c->cp : ' ');
-        if (c->cp2) at = vts_put_utf8(out, cap, at, c->cp2);
-        if (c->cp && (c->cp != ' ' || c->cp2)) keep = at;
+        if (c->mk) {
+            int i;
+            for (i = 0; i < s->mk[c->mk].n; i++) {
+                if (at + i < cap) out[at + i] = (char)s->mk[c->mk].b[i];
+            }
+            at += s->mk[c->mk].n;
+        }
+        if (c->cp && (c->cp != ' ' || c->mk)) keep = at;
     }
     if (keep < cap) out[keep] = 0;
     else if (cap > 0) out[cap - 1] = 0;
@@ -1078,7 +1273,7 @@ const char *vt_screen_title(const vt_screen *s, long *len) {
 long vt_screen_title_seq(const vt_screen *s) { return s->title_seq; }
 long vt_screen_bell(const vt_screen *s) { return s->bell; }
 long vt_screen_unknown(const vt_screen *s) { return s->unknown; }
-long vt_screen_dropped(const vt_screen *s) { return s->sb_dropped + s->reply_dropped; }
+long vt_screen_dropped(const vt_screen *s) { return s->sb_dropped + s->reply_dropped + s->mk_dropped; }
 
 /* Move queued replies (DSR, DA) into OUT; returns the bytes moved. */
 long vt_screen_take_reply(vt_screen *s, char *out, long cap) {
@@ -1098,11 +1293,4 @@ int vt_screen_dirty(const vt_screen *s, int row) {
 void vt_screen_clear_dirty(vt_screen *s) {
     int r;
     for (r = 0; r < s->rows; r++) s->dirty[r] = 0;
-}
-
-/* Tests only: the N-th allocation vt.screen makes from now on fails (0: none fails). Returns the
- * number of allocations made since the previous call. */
-long vt_test_fail_alloc(long n) {
-    (void)n;
-    return 0;
 }

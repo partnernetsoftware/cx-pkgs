@@ -36,22 +36,29 @@ ignored; CAN and SUB abort a sequence.
 | `vt_screen_cell(s, row, col)` | `vt_cell` at a visible row, or a scrollback row -1 (newest) .. -`vt_screen_scrollback(s)`; 0 when out of range |
 | `vt_screen_row_text(s, row, out, cap)` | the row as UTF-8 (trailing spaces cut), NUL-terminated; the length, or the length needed when `cap` is too small; -1 for a bad row |
 | `vt_screen_cursor(s, &row, &col, &visible)` | the column equals the width while a wrap is pending (autowrap on) |
-| `vt_screen_resize(s, rows, cols)` | cuts or pads, no reflow; `VT_EINVAL` for a bad size, `VT_ENOMEM` |
+| `vt_screen_resize(s, rows, cols)` | cuts or pads, no reflow; `VT_EINVAL` for a bad size, `VT_ENOMEM` (the screen unchanged) |
 | `vt_screen_mode(s, VT_MODE_*)` | autowrap, origin, insert, newline, cursor visible and blink, application cursor and keypad, bracketed paste, alternate screen, mouse mode |
 | `vt_screen_title(s, &len)`, `vt_screen_title_seq(s)` | last OSC 0 or 2 title (cut at 1024 bytes) and the number of updates |
 | `vt_screen_take_reply(s, out, cap)` | queued answers to DSR 5, DSR 6 and DA (256 bytes queued; more are dropped and counted in `vt_screen_dropped`) |
 | `vt_screen_dirty(s, row)`, `vt_screen_clear_dirty(s)` | rows changed since the last clear |
 | `vt_screen_bell(s)`, `vt_screen_unknown(s)` | BEL count; sequences that had no effect |
+| `vt_cell_marks(s, c, out, cap)` | the cell's combining marks as code points (at most `cap` stored); returns how many it has |
+| `vt_cell_text(s, c, out, cap)` | the cell's base and marks as UTF-8, NUL-terminated; empty for an empty cell or a wide right half; the length, or the length needed when `cap` is too small |
+| `vt_screen_dropped(s)` | replies, scrollback lines and combining marks dropped at a cap |
+| `vt_test_fail_alloc(n)` | tests only: the n-th allocation of `vt.screen` from now fails (0: none); returns the allocations made since the previous call |
 
-A `vt_cell` has a base code point `cp` (0 when empty), at most one combining mark `cp2`, `fg`
+A `vt_cell` has a base code point `cp` (0 when empty), `mk` (its combining marks: an index into
+the screen's mark pool, 0 for none; read them with `vt_cell_marks` or `vt_cell_text`), `fg`
 and `bg` (0 default, `VT_COLOR_INDEX | n` palette, `VT_COLOR_RGB | 0xRRGGBB` direct),
 `attr` (`VT_ATTR_*`: bold, dim, italic, underline, blink, inverse, hidden, strike) and `width`
 (1 narrow or empty, 2 left half of a wide character, 0 its right half).
 
 Behaviour follows MiniCon's `vt100` crate where the two overlap (that is what the tests compare
 against, see [fixtures/README.md](fixtures/README.md)); xterm defines the sequences `vt100`
-ignores. Known limits until M2: one combining mark per cell, no VS16 widening, ZWJ sequences
-take one cell per emoji, no reflow on resize.
+ignores. A cell keeps combining marks while its text is under `VT_CELL_APPEND_BELOW` (18) bytes,
+so at most `VT_CELL_TEXT_MAX` (21) bytes, as `vt100` does; a mark past that, or past
+`VT_MARKS_MAX` (65535) distinct mark sequences in use, is dropped and counted. Known limits
+until M2: no VS16 widening, ZWJ sequences take one cell per emoji, no reflow on resize.
 
 ## Tests
 

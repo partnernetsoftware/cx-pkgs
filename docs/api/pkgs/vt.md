@@ -7,7 +7,7 @@ Guide: [`pkgs/vt/README.md`](../../../pkgs/vt/README.md)
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
 | [`vt.parse`](#vtparse) | `#pragma cx use vt.parse` | 0.1.0 | - | - | DEC/ANSI terminal parser with UTF-8 (Williams state machine, vte conventions); no allocation |
-| [`vt.screen`](#vtscreen) | `#pragma cx use vt.screen` | 0.1.0 | vt.parse,textx.width,mem.heap,mem.bytes | - | Terminal screen model: grid, cursor, scroll region, alternate screen, scrollback, SGR, replies |
+| [`vt.screen`](#vtscreen) | `#pragma cx use vt.screen` | 0.2.0 | vt.parse,textx.width,mem.heap,mem.bytes | - | Terminal screen model: grid, cursor, scroll region, alternate screen, scrollback, SGR, replies |
 
 ## vt.parse
 
@@ -88,7 +88,11 @@ cells. Sequences vt100 ignores and xterm defines (IND, NEL, HTS, TBC, CHT, CBT, 
 HVP, SCOSC, SCORC, IRM, LNM, DECSTR, DSR, DA, 1047, 1048, charsets) follow xterm.
 Anything else is counted by vt_screen_unknown and has no effect.
 
-A cell holds one base code point and at most one combining mark (cp2); more marks are dropped.
+A cell holds one base code point and its combining marks: a mark is appended while the cell
+text is under VT_CELL_APPEND_BELOW bytes (as the reference does), so a cell holds at most
+VT_CELL_TEXT_MAX bytes; more marks are dropped and counted. The marks live in a per-screen pool
+(equal sequences shared, VT_MARKS_MAX entries) and the cell holds a 16-bit index into it, so a
+cell stays 20 bytes (plans/vt.md, M2a).
 width is 1 for a narrow or empty cell, 2 for the left half of a wide character, 0 for its
 right half. An empty cell has cp 0. Colours: 0 is the default, 0x01000000 | index for the
 256-colour palette, 0x02000000 | 0xRRGGBB for direct colour.
@@ -97,13 +101,24 @@ Caps: rows and columns 1..VT_MAX_DIM, scrollback 0..VT_MAX_SCROLLBACK lines (a r
 line cannot be allocated it is dropped and counted), title VT_TITLE_MAX bytes (cut there),
 replies VT_REPLY_MAX bytes queued (more are dropped and counted).
 
+### vt_test_fail_alloc
+
+```c
+long vt_test_fail_alloc(long n)
+```
+
+Tests only: the N-th allocation vt.screen makes from now on fails (0: none fails). Returns the
+number of allocations made since the previous call.
+
+[source](../../../pkgs/vt/screen.cx#L116)
+
 ### vt_screen_free
 
 ```c
 void vt_screen_free(vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L851)
+[source](../../../pkgs/vt/screen.cx#L1008)
 
 ### vt_screen_new
 
@@ -113,7 +128,7 @@ vt_screen *vt_screen_new(int rows, int cols, int scrollback)
 
 0 when rows, cols or scrollback is out of range or memory runs out.
 
-[source](../../../pkgs/vt/screen.cx#L881)
+[source](../../../pkgs/vt/screen.cx#L1040)
 
 ### vt_screen_feed
 
@@ -121,7 +136,7 @@ vt_screen *vt_screen_new(int rows, int cols, int scrollback)
 void vt_screen_feed(vt_screen *s, const void *buf, long len)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L904)
+[source](../../../pkgs/vt/screen.cx#L1063)
 
 ### vt_screen_resize
 
@@ -131,7 +146,7 @@ int vt_screen_resize(vt_screen *s, int rows, int cols)
 
 Cut or pad rows and columns (no reflow); the cursor and the scroll region are clamped.
 
-[source](../../../pkgs/vt/screen.cx#L942)
+[source](../../../pkgs/vt/screen.cx#L1090)
 
 ### vt_screen_rows
 
@@ -139,7 +154,7 @@ Cut or pad rows and columns (no reflow); the cursor and the scroll region are cl
 int vt_screen_rows(const vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L981)
+[source](../../../pkgs/vt/screen.cx#L1146)
 
 ### vt_screen_cols
 
@@ -147,7 +162,7 @@ int vt_screen_rows(const vt_screen *s)
 int vt_screen_cols(const vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L982)
+[source](../../../pkgs/vt/screen.cx#L1147)
 
 ### vt_screen_scrollback
 
@@ -155,7 +170,7 @@ int vt_screen_cols(const vt_screen *s)
 int vt_screen_scrollback(const vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L983)
+[source](../../../pkgs/vt/screen.cx#L1148)
 
 ### vt_screen_cell
 
@@ -166,7 +181,7 @@ const vt_cell *vt_screen_cell(const vt_screen *s, int row, int col)
 Row 0..rows-1 of the visible screen, or -1..-scrollback for history (-1 is the newest);
 0 when out of range.
 
-[source](../../../pkgs/vt/screen.cx#L987)
+[source](../../../pkgs/vt/screen.cx#L1152)
 
 ### vt_cell_marks
 
@@ -177,7 +192,7 @@ int vt_cell_marks(const vt_screen *s, const vt_cell *c, unsigned *out, int cap)
 The combining marks of cell C of screen S as code points: at most CAP are stored in OUT;
 returns how many the cell holds.
 
-[source](../../../pkgs/vt/screen.cx#L996)
+[source](../../../pkgs/vt/screen.cx#L1161)
 
 ### vt_cell_text
 
@@ -188,7 +203,7 @@ long vt_cell_text(const vt_screen *s, const vt_cell *c, char *out, long cap)
 The text of cell C as UTF-8 (the base, then its marks; empty for an empty cell or a wide right
 half), NUL-terminated. Returns the length, or the length needed (>= cap) when OUT is too small.
 
-[source](../../../pkgs/vt/screen.cx#L1003)
+[source](../../../pkgs/vt/screen.cx#L1182)
 
 ### vt_screen_row_text
 
@@ -200,7 +215,7 @@ The text of a row as UTF-8 (wide right halves skipped, empty cells as spaces, tr
 cut), NUL-terminated. Returns the length, or the length needed (>= cap) when OUT is too small,
 or -1 for a bad row.
 
-[source](../../../pkgs/vt/screen.cx#L1030)
+[source](../../../pkgs/vt/screen.cx#L1219)
 
 ### vt_screen_cursor
 
@@ -211,7 +226,7 @@ void vt_screen_cursor(const vt_screen *s, int *row, int *col, int *visible)
 Cursor row and column; the column equals the width when a wrap is pending and autowrap is
 on (as vt100 reports it).
 
-[source](../../../pkgs/vt/screen.cx#L1048)
+[source](../../../pkgs/vt/screen.cx#L1243)
 
 ### vt_screen_mode
 
@@ -219,7 +234,7 @@ on (as vt100 reports it).
 int vt_screen_mode(const vt_screen *s, int mode)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L1055)
+[source](../../../pkgs/vt/screen.cx#L1250)
 
 ### vt_screen_title
 
@@ -229,7 +244,7 @@ const char *vt_screen_title(const vt_screen *s, long *len)
 
 The window title (OSC 0 or 2) and its length; title_seq counts updates.
 
-[source](../../../pkgs/vt/screen.cx#L1073)
+[source](../../../pkgs/vt/screen.cx#L1268)
 
 ### vt_screen_title_seq
 
@@ -237,7 +252,7 @@ The window title (OSC 0 or 2) and its length; title_seq counts updates.
 long vt_screen_title_seq(const vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L1078)
+[source](../../../pkgs/vt/screen.cx#L1273)
 
 ### vt_screen_bell
 
@@ -245,7 +260,7 @@ long vt_screen_title_seq(const vt_screen *s)
 long vt_screen_bell(const vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L1079)
+[source](../../../pkgs/vt/screen.cx#L1274)
 
 ### vt_screen_unknown
 
@@ -253,7 +268,7 @@ long vt_screen_bell(const vt_screen *s)
 long vt_screen_unknown(const vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L1080)
+[source](../../../pkgs/vt/screen.cx#L1275)
 
 ### vt_screen_dropped
 
@@ -261,7 +276,7 @@ long vt_screen_unknown(const vt_screen *s)
 long vt_screen_dropped(const vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L1081)
+[source](../../../pkgs/vt/screen.cx#L1276)
 
 ### vt_screen_take_reply
 
@@ -271,7 +286,7 @@ long vt_screen_take_reply(vt_screen *s, char *out, long cap)
 
 Move queued replies (DSR, DA) into OUT; returns the bytes moved.
 
-[source](../../../pkgs/vt/screen.cx#L1084)
+[source](../../../pkgs/vt/screen.cx#L1279)
 
 ### vt_screen_dirty
 
@@ -281,7 +296,7 @@ int vt_screen_dirty(const vt_screen *s, int row)
 
 1 when the row changed since the last vt_screen_clear_dirty.
 
-[source](../../../pkgs/vt/screen.cx#L1094)
+[source](../../../pkgs/vt/screen.cx#L1289)
 
 ### vt_screen_clear_dirty
 
@@ -289,18 +304,7 @@ int vt_screen_dirty(const vt_screen *s, int row)
 void vt_screen_clear_dirty(vt_screen *s)
 ```
 
-[source](../../../pkgs/vt/screen.cx#L1098)
-
-### vt_test_fail_alloc
-
-```c
-long vt_test_fail_alloc(long n)
-```
-
-Tests only: the N-th allocation vt.screen makes from now on fails (0: none fails). Returns the
-number of allocations made since the previous call.
-
-[source](../../../pkgs/vt/screen.cx#L1105)
+[source](../../../pkgs/vt/screen.cx#L1293)
 
 ### Constants and types
 
@@ -312,6 +316,7 @@ number of allocations made since the previous call.
 | `VT_MODE_CURSOR_BLINK` | const | `VT_MODE_CURSOR_BLINK` | vt_screen_mode |
 | `VT_MODE_ALT_SCREEN` | const | `VT_MODE_ALT_SCREEN` | vt_screen_mode |
 | `vt_cell` | type | `typedef struct vt_cell` |  |
+| `vt_marks` | type | `typedef struct vt_marks` | One pool entry: the marks of a cell as UTF-8 (the base takes at least one byte of the text). |
 | `vt_row` | type | `typedef struct vt_row` |  |
 | `vt_grid` | type | `typedef struct vt_grid` |  |
 | `vt_screen` | type | `typedef struct vt_screen` |  |
