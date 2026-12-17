@@ -435,7 +435,7 @@ int px_cfg_add_service(px_cfg_t *cfg, const char *name, const px_url_t *listener
 int px_cfg_load_toml(const char *src, long len, px_cfg_t *cfg)
 ```
 
-[source](../../../pkgs/proxy/config.cx#L764)
+[source](../../../pkgs/proxy/config.cx#L767)
 
 ### Constants and types
 
@@ -1442,7 +1442,7 @@ Security & DoS invariants:
 void px_kcp_salt_replay_init(px_kcp_salt_replay_t *r)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L271)
+[source](../../../pkgs/proxy/kcp.cx#L269)
 
 ### px_kcp_salt_replay_seen
 
@@ -1450,7 +1450,7 @@ void px_kcp_salt_replay_init(px_kcp_salt_replay_t *r)
 int px_kcp_salt_replay_seen(const px_kcp_salt_replay_t *r, const unsigned char salt[PX_KCP_SALT_LEN])
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L275)
+[source](../../../pkgs/proxy/kcp.cx#L273)
 
 ### px_kcp_salt_replay_insert
 
@@ -1458,7 +1458,7 @@ int px_kcp_salt_replay_seen(const px_kcp_salt_replay_t *r, const unsigned char s
 void px_kcp_salt_replay_insert(px_kcp_salt_replay_t *r, const unsigned char salt[PX_KCP_SALT_LEN])
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L284)
+[source](../../../pkgs/proxy/kcp.cx#L282)
 
 ### px_kcp_parse_crypt
 
@@ -1466,7 +1466,7 @@ void px_kcp_salt_replay_insert(px_kcp_salt_replay_t *r, const unsigned char salt
 int px_kcp_parse_crypt(const char *name)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L296)
+[source](../../../pkgs/proxy/kcp.cx#L294)
 
 ### px_kcp_init
 
@@ -1474,7 +1474,7 @@ int px_kcp_parse_crypt(const char *name)
 int px_kcp_init(px_kcp_t *k, unsigned conv, int is_server)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L307)
+[source](../../../pkgs/proxy/kcp.cx#L305)
 
 ### px_kcp_free
 
@@ -1482,7 +1482,7 @@ int px_kcp_init(px_kcp_t *k, unsigned conv, int is_server)
 void px_kcp_free(px_kcp_t *k)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L331)
+[source](../../../pkgs/proxy/kcp.cx#L329)
 
 ### px_kcp_set_mtu
 
@@ -1490,7 +1490,7 @@ void px_kcp_free(px_kcp_t *k)
 int px_kcp_set_mtu(px_kcp_t *k, int mtu)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L345)
+[source](../../../pkgs/proxy/kcp.cx#L343)
 
 ### px_kcp_set_nodelay
 
@@ -1498,7 +1498,7 @@ int px_kcp_set_mtu(px_kcp_t *k, int mtu)
 void px_kcp_set_nodelay(px_kcp_t *k, int nodelay, int interval, int resend, int nc)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L354)
+[source](../../../pkgs/proxy/kcp.cx#L352)
 
 ### px_kcp_set_crypt
 
@@ -1506,7 +1506,7 @@ void px_kcp_set_nodelay(px_kcp_t *k, int nodelay, int interval, int resend, int 
 int px_kcp_set_crypt(px_kcp_t *k, int crypt, const char *psk, long psk_len)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L363)
+[source](../../../pkgs/proxy/kcp.cx#L361)
 
 ### px_kcp_has_tx
 
@@ -1514,7 +1514,7 @@ int px_kcp_set_crypt(px_kcp_t *k, int crypt, const char *psk, long psk_len)
 int px_kcp_has_tx(const px_kcp_t *k)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L469)
+[source](../../../pkgs/proxy/kcp.cx#L467)
 
 ### px_kcp_pop_tx
 
@@ -1522,7 +1522,7 @@ int px_kcp_has_tx(const px_kcp_t *k)
 long px_kcp_pop_tx(px_kcp_t *k, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L473)
+[source](../../../pkgs/proxy/kcp.cx#L471)
 
 ### px_kcp_rx_avail
 
@@ -1530,7 +1530,7 @@ long px_kcp_pop_tx(px_kcp_t *k, unsigned char *out, long cap)
 long px_kcp_rx_avail(const px_kcp_t *k)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L486)
+[source](../../../pkgs/proxy/kcp.cx#L484)
 
 ### px_kcp_can_send
 
@@ -1538,7 +1538,7 @@ long px_kcp_rx_avail(const px_kcp_t *k)
 int px_kcp_can_send(const px_kcp_t *k)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L494)
+[source](../../../pkgs/proxy/kcp.cx#L492)
 
 ### px_kcp_wait_snd
 
@@ -1546,7 +1546,7 @@ int px_kcp_can_send(const px_kcp_t *k)
 int px_kcp_wait_snd(const px_kcp_t *k)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L499)
+[source](../../../pkgs/proxy/kcp.cx#L497)
 
 ### px_kcp_send
 
@@ -1556,7 +1556,7 @@ long px_kcp_send(px_kcp_t *k, const unsigned char *data, long len)
 
 Queue stream bytes for reliable transmission. Returns bytes queued (>=0) or -EAGAIN if queue full.
 
-[source](../../../pkgs/proxy/kcp.cx#L504)
+[source](../../../pkgs/proxy/kcp.cx#L502)
 
 ### px_kcp_recv
 
@@ -1566,7 +1566,7 @@ long px_kcp_recv(px_kcp_t *k, unsigned char *out, long cap)
 
 Read ordered stream bytes from rcv_queue. Returns bytes read (>0) or -EAGAIN if empty.
 
-[source](../../../pkgs/proxy/kcp.cx#L525)
+[source](../../../pkgs/proxy/kcp.cx#L523)
 
 ### px_kcp_input
 
@@ -1576,7 +1576,7 @@ int px_kcp_input(px_kcp_t *k, const unsigned char *pkt, long len, long now_ms)
 
 Feed one incoming UDP datagram. Silently rejects invalid/unauthenticated datagrams (0 reply bytes).
 
-[source](../../../pkgs/proxy/kcp.cx#L672)
+[source](../../../pkgs/proxy/kcp.cx#L670)
 
 ### px_kcp_flush
 
@@ -1584,7 +1584,7 @@ Feed one incoming UDP datagram. Silently rejects invalid/unauthenticated datagra
 void px_kcp_flush(px_kcp_t *k, long now_ms)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L869)
+[source](../../../pkgs/proxy/kcp.cx#L867)
 
 ### px_kcp_update
 
@@ -1592,7 +1592,7 @@ void px_kcp_flush(px_kcp_t *k, long now_ms)
 void px_kcp_update(px_kcp_t *k, long now_ms)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L1003)
+[source](../../../pkgs/proxy/kcp.cx#L1001)
 
 ### px_kcp_check
 
@@ -1600,7 +1600,7 @@ void px_kcp_update(px_kcp_t *k, long now_ms)
 long px_kcp_check(const px_kcp_t *k, long now_ms)
 ```
 
-[source](../../../pkgs/proxy/kcp.cx#L1017)
+[source](../../../pkgs/proxy/kcp.cx#L1015)
 
 ### px_kcp_probe_packet
 
@@ -1613,7 +1613,7 @@ Verifies packet framing (and per-session-salt AEAD tag if crypt != NONE) BEFORE 
 extracts the 32-bit conversation ID into CONV_OUT and 16B session salt into SALT_OUT (optional).
 Returns 0 on valid client-to-server packet, <0 to silent-drop.
 
-[source](../../../pkgs/proxy/kcp.cx#L1041)
+[source](../../../pkgs/proxy/kcp.cx#L1039)
 
 ### Constants and types
 
@@ -2369,7 +2369,7 @@ Invariants:
 void px_router_init(px_router_t *rt)
 ```
 
-[source](../../../pkgs/proxy/router.cx#L119)
+[source](../../../pkgs/proxy/router.cx#L116)
 
 ### px_router_chain_index
 
@@ -2377,7 +2377,7 @@ void px_router_init(px_router_t *rt)
 int px_router_chain_index(const px_router_t *rt, const char *name, long n)
 ```
 
-[source](../../../pkgs/proxy/router.cx#L128)
+[source](../../../pkgs/proxy/router.cx#L125)
 
 ### px_router_add_rule
 
@@ -2385,7 +2385,7 @@ int px_router_chain_index(const px_router_t *rt, const char *name, long n)
 int px_router_add_rule(px_router_t *rt, const char *spec, long n)
 ```
 
-[source](../../../pkgs/proxy/router.cx#L135)
+[source](../../../pkgs/proxy/router.cx#L132)
 
 ### px_router_set_default
 
@@ -2393,7 +2393,7 @@ int px_router_add_rule(px_router_t *rt, const char *spec, long n)
 int px_router_set_default(px_router_t *rt, const char *spec, long n)
 ```
 
-[source](../../../pkgs/proxy/router.cx#L187)
+[source](../../../pkgs/proxy/router.cx#L184)
 
 ### px_router_match_host
 
@@ -2401,7 +2401,7 @@ int px_router_set_default(px_router_t *rt, const char *spec, long n)
 int px_router_match_host(const px_router_t *rt, const char *host, int port, int net, int *chain_idx_out, int *rule_idx_out)
 ```
 
-[source](../../../pkgs/proxy/router.cx#L210)
+[source](../../../pkgs/proxy/router.cx#L207)
 
 ### px_router_post_dns_check
 
@@ -2409,7 +2409,7 @@ int px_router_match_host(const px_router_t *rt, const char *host, int port, int 
 int px_router_post_dns_check(const px_router_t *rt, const sy_addr_t *addr, int port, int net)
 ```
 
-[source](../../../pkgs/proxy/router.cx#L238)
+[source](../../../pkgs/proxy/router.cx#L235)
 
 ### Constants and types
 
@@ -3806,13 +3806,51 @@ Source: [`pkgs/proxy/tlsserver.cx`](../../../pkgs/proxy/tlsserver.cx)
 
 Non-blocking RFC 8446 TLS 1.3 server transport with x25519/secp256r1 key exchange and HelloRetryRequest, RFC 7301 ALPN (single offer or strict list), constant-time Ed25519/P-256 signing, and probe fallback
 
+### tlss_make_keys
+
+```c
+int tlss_make_keys(const unsigned char secret[32], int suite, px_tlss_keys *k)
+```
+
+The record keys and IV of SUITE from a traffic SECRET into *K: 0, or -ENOSYS for an unknown
+suite. Not static: check-tlsserver.cx derives the server handshake keys with it.
+
+[source](../../../pkgs/proxy/tlsserver.cx#L164)
+
+### tlss_finished_mac
+
+```c
+int tlss_finished_mac(const unsigned char base_secret[32], const unsigned char thash[32], unsigned char out[32])
+```
+
+Not static (also tlss_record_seal, tlss_record_open): check-tlsserver.cx drives the record
+layer and the Finished check with them from its own module.
+
+[source](../../../pkgs/proxy/tlsserver.cx#L203)
+
+### tlss_record_seal
+
+```c
+long tlss_record_seal(px_tlss_keys *k, int inner_type, const unsigned char *in, long n, unsigned char *out, long cap)
+```
+
+[source](../../../pkgs/proxy/tlsserver.cx#L221)
+
+### tlss_record_open
+
+```c
+int tlss_record_open(px_tlss_keys *k, const unsigned char *rec, long rlen, unsigned char *out, long cap, long *outlen, int *inner_type)
+```
+
+[source](../../../pkgs/proxy/tlsserver.cx#L250)
+
 ### px_tlss_init
 
 ```c
 void px_tlss_init(px_tls_srv *s, const px_tls_cred *cred)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L819)
+[source](../../../pkgs/proxy/tlsserver.cx#L823)
 
 ### px_tlss_set_groups
 
@@ -3823,7 +3861,7 @@ int px_tlss_set_groups(px_tls_srv *s, const unsigned *groups, int n)
 Key exchange preference: N (1 or 2) of 0x001d (x25519) and 0x0017 (secp256r1), most preferred
 first. A client without a share for any of them but supporting one gets a HelloRetryRequest.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L830)
+[source](../../../pkgs/proxy/tlsserver.cx#L834)
 
 ### px_tlss_set_suite
 
@@ -3834,7 +3872,7 @@ int px_tlss_set_suite(px_tls_srv *s, int suite)
 Cipher suite preference: SUITE (PX_TLSS_SUITE_AES128_GCM or PX_TLSS_SUITE_CHACHA20) is chosen
 whenever the client offers it; 0 restores the client's order (the default).
 
-[source](../../../pkgs/proxy/tlsserver.cx#L844)
+[source](../../../pkgs/proxy/tlsserver.cx#L848)
 
 ### px_tlss_set_alpn_list
 
@@ -3845,7 +3883,7 @@ int px_tlss_set_alpn_list(px_tls_srv *s, const char *const *protos, int n)
 Strict ALPN: N (1..4) protocols, most preferred first, each 1..31 bytes. The first one the client
 offers is selected; a client offering ALPN without any of them gets no_application_protocol.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L853)
+[source](../../../pkgs/proxy/tlsserver.cx#L857)
 
 ### px_tlss_set_hooks
 
@@ -3853,7 +3891,7 @@ offers is selected; a client offering ALPN without any of them gets no_applicati
 void px_tlss_set_hooks(px_tls_srv *s, const unsigned char srv_priv[32], const unsigned char srv_rand[32])
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L869)
+[source](../../../pkgs/proxy/tlsserver.cx#L873)
 
 ### px_tlss_set_test_identity
 
@@ -3866,7 +3904,7 @@ and send the CertificateVerify CV_ALG with the CV_LEN bytes CV instead of signin
 that does not hold the certificate's key. The buffers must outlive the handshake. 0, or -EINVAL
 after the ClientHello was handled or for an empty or oversized certificate or signature.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L880)
+[source](../../../pkgs/proxy/tlsserver.cx#L884)
 
 ### px_tlss_set_alpn
 
@@ -3874,7 +3912,7 @@ after the ClientHello was handled or for an empty or oversized certificate or si
 void px_tlss_set_alpn(px_tls_srv *s, const char *proto)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L889)
+[source](../../../pkgs/proxy/tlsserver.cx#L893)
 
 ### px_tlss_free
 
@@ -3882,7 +3920,7 @@ void px_tlss_set_alpn(px_tls_srv *s, const char *proto)
 void px_tlss_free(px_tls_srv *s)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L901)
+[source](../../../pkgs/proxy/tlsserver.cx#L905)
 
 ### px_tlss_feed_net
 
@@ -3899,7 +3937,7 @@ Feed raw TCP bytes from client.
 - During OPEN: decrypts application_data records into app_out (*app_len); handles close_notify.
 Returns 0 on progress/need-more-data, or negative PX_TLSS_ERR_* / -errno on fatal error.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L914)
+[source](../../../pkgs/proxy/tlsserver.cx#L918)
 
 ### px_tlss_seal_app
 
@@ -3907,7 +3945,7 @@ Returns 0 on progress/need-more-data, or negative PX_TLSS_ERR_* / -errno on fata
 long px_tlss_seal_app(px_tls_srv *s, const unsigned char *plain, long len, unsigned char *out, long out_cap)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L1153)
+[source](../../../pkgs/proxy/tlsserver.cx#L1157)
 
 ### px_tlss_seal_ticket
 
@@ -3920,7 +3958,7 @@ Seal one NewSessionTicket (RFC 8446 sec.4.6.1) MSG of LEN bytes, the whole hands
 client that offers the ticket later gets a full handshake. The record length, or -errno:
 -EINVAL before the handshake completed or for a message that is not one NewSessionTicket.
 
-[source](../../../pkgs/proxy/tlsserver.cx#L1174)
+[source](../../../pkgs/proxy/tlsserver.cx#L1178)
 
 ### px_tlss_seal_close
 
@@ -3928,7 +3966,7 @@ client that offers the ticket later gets a full handshake. The record length, or
 long px_tlss_seal_close(px_tls_srv *s, unsigned char *out, long out_cap)
 ```
 
-[source](../../../pkgs/proxy/tlsserver.cx#L1180)
+[source](../../../pkgs/proxy/tlsserver.cx#L1184)
 
 ### Constants and types
 
@@ -3991,7 +4029,7 @@ Invariants:
 void px_trojan_auth_init(px_trojan_auth_t *a)
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L43)
+[source](../../../pkgs/proxy/trojan.cx#L42)
 
 ### px_trojan_auth_wipe
 
@@ -3999,7 +4037,7 @@ void px_trojan_auth_init(px_trojan_auth_t *a)
 void px_trojan_auth_wipe(px_trojan_auth_t *a)
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L48)
+[source](../../../pkgs/proxy/trojan.cx#L47)
 
 ### px_trojan_pass_hex
 
@@ -4007,7 +4045,7 @@ void px_trojan_auth_wipe(px_trojan_auth_t *a)
 int px_trojan_pass_hex(const char *pass, long plen, char out56[56])
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L53)
+[source](../../../pkgs/proxy/trojan.cx#L52)
 
 ### px_trojan_auth_add
 
@@ -4015,7 +4053,7 @@ int px_trojan_pass_hex(const char *pass, long plen, char out56[56])
 int px_trojan_auth_add(px_trojan_auth_t *a, const char *pass, long plen)
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L62)
+[source](../../../pkgs/proxy/trojan.cx#L61)
 
 ### px_trojan_parse_req
 
@@ -4023,7 +4061,7 @@ int px_trojan_auth_add(px_trojan_auth_t *a, const char *pass, long plen)
 int px_trojan_parse_req(const px_trojan_auth_t *a, const unsigned char *buf, long len, px_trojan_req_t *out, long *consumed)
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L158)
+[source](../../../pkgs/proxy/trojan.cx#L157)
 
 ### px_trojan_build_req
 
@@ -4031,7 +4069,7 @@ int px_trojan_parse_req(const px_trojan_auth_t *a, const unsigned char *buf, lon
 long px_trojan_build_req(const char hex56[56], int cmd, const char *host, int port, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L188)
+[source](../../../pkgs/proxy/trojan.cx#L187)
 
 ### px_trojan_udp_encode
 
@@ -4039,7 +4077,7 @@ long px_trojan_build_req(const char hex56[56], int cmd, const char *host, int po
 long px_trojan_udp_encode(const char *host, int port, const unsigned char *pl, long plen, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L220)
+[source](../../../pkgs/proxy/trojan.cx#L219)
 
 ### px_trojan_udp_encode_addr
 
@@ -4047,7 +4085,7 @@ long px_trojan_udp_encode(const char *host, int port, const unsigned char *pl, l
 long px_trojan_udp_encode_addr(const sy_addr_t *from, const unsigned char *pl, long plen, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L228)
+[source](../../../pkgs/proxy/trojan.cx#L227)
 
 ### px_trojan_udp_decode
 
@@ -4055,7 +4093,7 @@ long px_trojan_udp_encode_addr(const sy_addr_t *from, const unsigned char *pl, l
 int px_trojan_udp_decode(const unsigned char *buf, long len, char *host, long hcap, int *port, const unsigned char **pl, long *plen, long *consumed)
 ```
 
-[source](../../../pkgs/proxy/trojan.cx#L244)
+[source](../../../pkgs/proxy/trojan.cx#L243)
 
 ### Constants and types
 
@@ -4210,7 +4248,7 @@ int px_vless_parse_uuid(const char *s, long n, unsigned char out16[16])
 
 Canonical 8-4-4-4-12 (36 chars) or bare 32 hex digits, case-insensitive.
 
-[source](../../../pkgs/proxy/vless.cx#L64)
+[source](../../../pkgs/proxy/vless.cx#L63)
 
 ### px_vless_auth_init
 
@@ -4218,7 +4256,7 @@ Canonical 8-4-4-4-12 (36 chars) or bare 32 hex digits, case-insensitive.
 void px_vless_auth_init(px_vless_auth_t *a)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L88)
+[source](../../../pkgs/proxy/vless.cx#L87)
 
 ### px_vless_auth_add
 
@@ -4226,7 +4264,7 @@ void px_vless_auth_init(px_vless_auth_t *a)
 int px_vless_auth_add(px_vless_auth_t *a, const char *s, long n)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L93)
+[source](../../../pkgs/proxy/vless.cx#L92)
 
 ### px_vless_auth_wipe
 
@@ -4234,7 +4272,7 @@ int px_vless_auth_add(px_vless_auth_t *a, const char *s, long n)
 void px_vless_auth_wipe(px_vless_auth_t *a)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L104)
+[source](../../../pkgs/proxy/vless.cx#L103)
 
 ### px_vless_parse_req
 
@@ -4242,7 +4280,7 @@ void px_vless_auth_wipe(px_vless_auth_t *a)
 int px_vless_parse_req(const px_vless_auth_t *a, const unsigned char *buf, long len, px_vless_req_t *out, long *consumed)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L155)
+[source](../../../pkgs/proxy/vless.cx#L154)
 
 ### px_vless_build_req
 
@@ -4250,7 +4288,7 @@ int px_vless_parse_req(const px_vless_auth_t *a, const unsigned char *buf, long 
 long px_vless_build_req(const unsigned char id16[16], int cmd, const char *host, int port, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L207)
+[source](../../../pkgs/proxy/vless.cx#L206)
 
 ### px_vless_parse_resp
 
@@ -4258,7 +4296,7 @@ long px_vless_build_req(const unsigned char id16[16], int cmd, const char *host,
 int px_vless_parse_resp(const unsigned char *buf, long len, long *consumed)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L249)
+[source](../../../pkgs/proxy/vless.cx#L248)
 
 ### px_vless_build_resp
 
@@ -4266,7 +4304,7 @@ int px_vless_parse_resp(const unsigned char *buf, long len, long *consumed)
 long px_vless_build_resp(unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L259)
+[source](../../../pkgs/proxy/vless.cx#L258)
 
 ### px_vless_udp_encode
 
@@ -4274,7 +4312,7 @@ long px_vless_build_resp(unsigned char *out, long cap)
 long px_vless_udp_encode(const unsigned char *pl, long plen, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L267)
+[source](../../../pkgs/proxy/vless.cx#L266)
 
 ### px_vless_udp_decode
 
@@ -4282,7 +4320,7 @@ long px_vless_udp_encode(const unsigned char *pl, long plen, unsigned char *out,
 int px_vless_udp_decode(const unsigned char *buf, long len, const unsigned char **pl, long *plen, long *consumed)
 ```
 
-[source](../../../pkgs/proxy/vless.cx#L276)
+[source](../../../pkgs/proxy/vless.cx#L275)
 
 ### Constants and types
 
@@ -4338,7 +4376,7 @@ int px_vmess_kdf(const unsigned char *key, long klen, const unsigned char *const
 
 KDF(KEY, PATH[0..NPATH)) -> 32 bytes.
 
-[source](../../../pkgs/proxy/vmess.cx#L145)
+[source](../../../pkgs/proxy/vmess.cx#L150)
 
 ### px_vmess_user_init
 
@@ -4346,7 +4384,7 @@ KDF(KEY, PATH[0..NPATH)) -> 32 bytes.
 int px_vmess_user_init(px_vmess_user_t *u, const unsigned char uuid[16])
 ```
 
-[source](../../../pkgs/proxy/vmess.cx#L179)
+[source](../../../pkgs/proxy/vmess.cx#L184)
 
 ### px_vmess_auth_init
 
@@ -4354,7 +4392,7 @@ int px_vmess_user_init(px_vmess_user_t *u, const unsigned char uuid[16])
 void px_vmess_auth_init(px_vmess_auth_t *a)
 ```
 
-[source](../../../pkgs/proxy/vmess.cx#L193)
+[source](../../../pkgs/proxy/vmess.cx#L198)
 
 ### px_vmess_auth_add
 
@@ -4364,7 +4402,7 @@ int px_vmess_auth_add(px_vmess_auth_t *a, const char *s, long n)
 
 Add a user by UUID text (8-4-4-4-12 or 32 hex digits).  0, -EINVAL bad text, -ENOSPC full.
 
-[source](../../../pkgs/proxy/vmess.cx#L198)
+[source](../../../pkgs/proxy/vmess.cx#L203)
 
 ### px_vmess_auth_wipe
 
@@ -4372,7 +4410,7 @@ Add a user by UUID text (8-4-4-4-12 or 32 hex digits).  0, -EINVAL bad text, -EN
 void px_vmess_auth_wipe(px_vmess_auth_t *a)
 ```
 
-[source](../../../pkgs/proxy/vmess.cx#L210)
+[source](../../../pkgs/proxy/vmess.cx#L215)
 
 ### px_vmess_eauid
 
@@ -4380,7 +4418,7 @@ void px_vmess_auth_wipe(px_vmess_auth_t *a)
 void px_vmess_eauid(const px_vmess_user_t *u, long long now_s, const unsigned char rand4[4], unsigned char out[16])
 ```
 
-[source](../../../pkgs/proxy/vmess.cx#L237)
+[source](../../../pkgs/proxy/vmess.cx#L242)
 
 ### px_vmess_replay_init
 
@@ -4388,7 +4426,7 @@ void px_vmess_eauid(const px_vmess_user_t *u, long long now_s, const unsigned ch
 void px_vmess_replay_init(px_vmess_replay_t *r)
 ```
 
-[source](../../../pkgs/proxy/vmess.cx#L248)
+[source](../../../pkgs/proxy/vmess.cx#L253)
 
 ### px_vmess_build_req
 
@@ -4399,7 +4437,7 @@ long px_vmess_build_req(const px_vmess_user_t *u, const px_vmess_req_t *r, long 
 Client: the whole request header into OUT.  RND = Rand(4) Nonce(8); the random padding bytes are
 R->pad bytes of PADB.  Bytes written, -EINVAL, -ENOSPC.
 
-[source](../../../pkgs/proxy/vmess.cx#L366)
+[source](../../../pkgs/proxy/vmess.cx#L371)
 
 ### px_vmess_parse_req
 
@@ -4409,7 +4447,7 @@ int px_vmess_parse_req(const px_vmess_auth_t *a, px_vmess_replay_t *rp, long lon
 
 Server: authenticate and decode one request header.  See the invariants above.
 
-[source](../../../pkgs/proxy/vmess.cx#L410)
+[source](../../../pkgs/proxy/vmess.cx#L415)
 
 ### px_vmess_build_resp
 
@@ -4419,7 +4457,7 @@ long px_vmess_build_resp(const px_vmess_req_t *r, unsigned char *out, long cap)
 
 Server: RespV, Opt 0, Cmd 0, M 0 -> 38 bytes.
 
-[source](../../../pkgs/proxy/vmess.cx#L487)
+[source](../../../pkgs/proxy/vmess.cx#L492)
 
 ### px_vmess_parse_resp
 
@@ -4429,7 +4467,7 @@ int px_vmess_parse_resp(const px_vmess_req_t *r, const unsigned char *buf, long 
 
 Client: check the response header.  0 need more, 1 ok (*consumed), -EBADMSG.
 
-[source](../../../pkgs/proxy/vmess.cx#L504)
+[source](../../../pkgs/proxy/vmess.cx#L509)
 
 ### px_vmess_stream_init
 
@@ -4439,7 +4477,7 @@ int px_vmess_stream_init(px_vmess_stream_t *s, const px_vmess_req_t *r, int dir)
 
 DIR 0: client -> server (request key and IV); DIR 1: server -> client (response key and IV).
 
-[source](../../../pkgs/proxy/vmess.cx#L525)
+[source](../../../pkgs/proxy/vmess.cx#L530)
 
 ### px_vmess_stream_wipe
 
@@ -4447,7 +4485,7 @@ DIR 0: client -> server (request key and IV); DIR 1: server -> client (response 
 void px_vmess_stream_wipe(px_vmess_stream_t *s)
 ```
 
-[source](../../../pkgs/proxy/vmess.cx#L550)
+[source](../../../pkgs/proxy/vmess.cx#L555)
 
 ### px_vmess_chunk_seal
 
@@ -4458,7 +4496,7 @@ long px_vmess_chunk_seal(px_vmess_stream_t *s, const unsigned char *pl, long n, 
 Sender: one chunk carrying N payload bytes (N = 0 is the end chunk).  PADB supplies the random
 padding bytes (at least 63 when option P is on).  Bytes written, -EINVAL, -ENOSPC.
 
-[source](../../../pkgs/proxy/vmess.cx#L572)
+[source](../../../pkgs/proxy/vmess.cx#L577)
 
 ### px_vmess_chunk_open
 
@@ -4470,12 +4508,19 @@ Receiver: decode the next chunk from BUF.  0 need more; 1 a chunk (*outn payload
 consumed wire bytes); 2 the end chunk; -EBADMSG on a bad length or tag.  OUT needs
 PX_VMESS_CHUNK_MAX bytes.
 
-[source](../../../pkgs/proxy/vmess.cx#L602)
+[source](../../../pkgs/proxy/vmess.cx#L607)
 
 ### Constants and types
 
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
+| `PX_VMESS_SEC_AES128GCM` | const | `PX_VMESS_SEC_AES128GCM = 0x03` | Security types, options and the command are enum constants, not static ones: proxy.chain, proxy.server and the tests read them from other modules, and a static object is private to this one. |
+| `PX_VMESS_SEC_CHACHA20POLY1305` | const | `PX_VMESS_SEC_CHACHA20POLY1305 = 0x04` | Security types, options and the command are enum constants, not static ones: proxy.chain, proxy.server and the tests read them from other modules, and a static object is private to this one. |
+| `PX_VMESS_SEC_NONE` | const | `PX_VMESS_SEC_NONE = 0x05` | Security types, options and the command are enum constants, not static ones: proxy.chain, proxy.server and the tests read them from other modules, and a static object is private to this one. |
+| `PX_VMESS_OPT_S` | const | `PX_VMESS_OPT_S = 0x01` | Security types, options and the command are enum constants, not static ones: proxy.chain, proxy.server and the tests read them from other modules, and a static object is private to this one. |
+| `PX_VMESS_OPT_M` | const | `PX_VMESS_OPT_M = 0x04` | Security types, options and the command are enum constants, not static ones: proxy.chain, proxy.server and the tests read them from other modules, and a static object is private to this one. |
+| `PX_VMESS_OPT_P` | const | `PX_VMESS_OPT_P = 0x08` | Security types, options and the command are enum constants, not static ones: proxy.chain, proxy.server and the tests read them from other modules, and a static object is private to this one. |
+| `PX_VMESS_CMD_TCP` | const | `PX_VMESS_CMD_TCP = 0x01` | Security types, options and the command are enum constants, not static ones: proxy.chain, proxy.server and the tests read them from other modules, and a static object is private to this one. |
 | `PX_VMESS_CHUNK_MAX` | const | `PX_VMESS_CHUNK_MAX = 16384` | Sizes are enum constants so callers may use them as array extents. |
 | `PX_VMESS_CHUNK_PAYLOAD` | const | `PX_VMESS_CHUNK_PAYLOAD = 16384 - 16 - 63` | Sizes are enum constants so callers may use them as array extents. |
 | `PX_VMESS_REQ_RND` | const | `PX_VMESS_REQ_RND = 12` | Sizes are enum constants so callers may use them as array extents. |
