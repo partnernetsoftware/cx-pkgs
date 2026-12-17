@@ -4,6 +4,10 @@
 
 `partnernetsoftware/cx-pkgs` 是面向 `.cx` 生态的**扩展应用库包注册表与源码托管仓**（与编译器主仓 [`cx`](https://github.com/partnernetsoftware/cx) 解耦，独立版本演进）。
 
+## 编写 cx 代码（agent 从这里开始）
+
+[`docs/AGENT-GUIDE.md`](docs/AGENT-GUIDE.md) 是给 agent 的语言、工具链与 std 指南（英文）；[`skills/write-cx/SKILL.md`](skills/write-cx/SKILL.md) 是简短流程，示例由 CI 以 `cx test skills/write-cx/examples` 运行。
+
 ## 分层定位
 
 - **L0 核心库包**（本仓 `std/`）：作为 `cx.com` 的标准库（`sys.*`、`text.*`、`mem.*`），由 cx 的 `std.lock.tsv` 钉版本。
