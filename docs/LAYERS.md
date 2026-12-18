@@ -8,7 +8,7 @@ Node built-ins/npm, Python stdlib/PyPI, QuickJS core/modules, Bun built-ins).
 
 | Tier | Where | Examples | Promise |
 |------|-------|----------|---------|
-| L0 core | this repo (`std/sys`, `std/mem`, `std/text`, `std/core`, ...) | `sys.*`, `mem.*`, `text.*`, `core.*` | Compiled into `cx.com` via `std.lock.tsv`; six-target stability contract |
+| L0 core | this repo (`std/sys`, `std/mem`, `std/text`, `std/core`, ...) | `sys.*`, `mem.*`, `text.*`, `core.*` | Pinned by cx's `std.lock.tsv`; compiled from source into each program that uses them (`#pragma cx use`), not into `cx.com` (only the `std/libc` runtime is embedded in the compiler); six-target stability contract |
 | L1 official | this repo, `pkgs/<domain>/` and published `ports/` (`port.*`) | `http.*`, `crypto.*`, `net.ws`, `sec.redact`, `fmt.numfmt`, `port.*` | Maintained here, tracks `min_core`, every package has a check |
 | L2 experimental | `pkgs/<domain>/` marked `L2` in `index.tsv` | (none yet) | May change or be removed between minor versions |
 
