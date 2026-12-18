@@ -107,7 +107,7 @@ PR, so this stays a description of the system as it is, not a history.
   `cx-qemu` runs from its own directory ([#53]): one program with everything is over the arm64
   compiler's limit of 2048 functions.
 - `cxq-runner` (`apps/cxq-runner`, main): a fresh VM per GitHub job, JIT runner config, in-VM fork
-  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#68];
+  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#78];
   adoption order in section 6a.
 - `cx-ctr` (`apps/cx-ctr` + `pkgs/ctr`, [#56]): OCI pull, layer store, Linux namespaces and cgroups
   runtime (container track C0/C1); on macOS and Windows it will run inside a small cx-qemu Linux VM.
@@ -255,7 +255,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 `cx-qemu fw --vnc` / `--web` ([#58]) | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
 | Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) · 🟡 soft CPU: snapshot 259 ms, fork 373 ms vs 143 s boot; copy-on-write fork disks ([#55], [SNAPSHOTS.md](SNAPSHOTS.md)) | 🟡 KVM accel: snapshot 246 ms, fork 292 ms, 17/17 nested on M4 ([#54] merged; dispatch run green, nightly on main pending) · 🟡 soft CPU (vm.virtsoft): snapshot 282 ms, fork 284 ms vs 29 s boot, CoW fork disks ([#55]) | ⬜ UEFI PC state (after [#53]) | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]); fork timing not measured yet | 🟡 same VM as macOS arm64 |
 | Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | 🟡 APFS clone of a UTM bundle; `reset_password` makes a per-clone admin (password only in the host-side guest.secret), root agent for exec; image archived on the owner's disk ([#34]) | 🟡 same image as macOS arm64 |
-| One-job GitHub runner | ✅ selftest on main ([cxq-runner][cxqr]) + e2e in a private test repo ([#45]) | 🟡 target profile ([#45]); board on HVF in [#24] | 🟡 runner image ([#75]): Hyper-V self test (cxq-wrinit markers, git, pwsh, fork guard, power-off); no job run yet | 🟡 runner image builds ([#75]); boot unverified | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix; cx-darwin covers checks meanwhile |
+| One-job GitHub runner | ✅ selftest on main ([vm-kvm][cxqr]) + e2e in a private test repo ([#45]) | 🟡 VZ guest selftest green on the M4 Pro (DHCP, Rosetta x86_64, HTTPS, runner binary) + pool mode ([#78]) | 🟡 runner image ([#75]): Hyper-V self test (cxq-wrinit markers, git, pwsh, fork guard, power-off); no job run yet | 🟡 runner image builds ([#75]); boot unverified | 🟡 macOS runner image ([#72]); not registered yet | 🟡 one-job VM runner online on cx from the M4 Pro pool (macOS 26 guest, Rosetta; [#78], image [#72]); no cx job routed to it yet |
 
 Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, and landing the open
 PRs (section 6) so that 🟡 cells can turn ✅.
@@ -340,8 +340,7 @@ even lighter needs are met, and let both evolve together, sharing what they have
 
 ## 6a. CI runner adoption
 
-How cx and cx-pkgs CI cells move onto cxq-runner VMs: `apps/cxq-runner/ADOPTION.md` (branch
-`claude/cxq-runner-ci-fold`, PR after the cx v0.5.137 window). Order agreed with cc (mailbox #9):
+How cx and cx-pkgs CI cells move onto cxq-runner VMs: `apps/cxq-runner/ADOPTION.md` ([#78]). Order agreed with cc (mailbox #9):
 1) cx-pkgs lnx/arm64 on the M4 Pro (VZ arm64 Linux guest); 2) cx Linux x86_64 lanes and cx-pkgs
 lnx/x86_64 on an x86 KVM-accel host (Vultr); 3) osx/x86_64 + osx/arm64 via macOS guests on the
 M4 Pro; 4) cx linux-arm64; 5) cx-pkgs Windows cells. Each move: shadow for 10 pushes, then flip a
@@ -370,10 +369,10 @@ each stage.
 | Windows images | [#40] (merged); runner variant [#75] | Windows image row; runner row |
 | UEFI PC (OVMF, PCI, ACPI, NVMe, display) | [#53] | Win x64 boot |
 | UEFI PC input + MCP (PS/2, USB xHCI tablet, `fw --mcp/--vnc`) | [#58] | Win x64 KVM control, VNC, computer-use |
-| One-job runners | [#45] (merged) | runner row |
+| One-job runners | [#45] (merged), [#78] (M4 VZ arm64 + pool) | runner row |
 
 [vmkvm]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm.yml?query=branch%3Amain
-[cxqr]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/cxq-runner.yml?query=branch%3Amain
+[cxqr]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm.yml?query=branch%3Amain
 [cxdarwin]: https://github.com/partnernetsoftware/cx-pkgs/tree/claude/project-thread-57oa6k/apps/cx-darwin
 [#53]: https://github.com/partnernetsoftware/cx-pkgs/pull/53
 [#54]: https://github.com/partnernetsoftware/cx-pkgs/pull/54
@@ -388,7 +387,6 @@ each stage.
 [#57]: https://github.com/partnernetsoftware/cx-pkgs/pull/57
 [#61]: https://github.com/partnernetsoftware/cx-pkgs/pull/61
 [#64]: https://github.com/partnernetsoftware/cx-pkgs/pull/64
-[#68]: https://github.com/partnernetsoftware/cx-pkgs/pull/68
 [wga]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/win-guest-agent.yml?query=branch%3Amain
 [#15]: https://github.com/partnernetsoftware/cx-pkgs/pull/15
 [#17]: https://github.com/partnernetsoftware/cx-pkgs/pull/17
@@ -407,5 +405,7 @@ each stage.
 [#40]: https://github.com/partnernetsoftware/cx-pkgs/pull/40
 [#45]: https://github.com/partnernetsoftware/cx-pkgs/pull/45
 [#75]: https://github.com/partnernetsoftware/cx-pkgs/pull/75
+[#72]: https://github.com/partnernetsoftware/cx-pkgs/pull/72
+[#78]: https://github.com/partnernetsoftware/cx-pkgs/pull/78
 
 _Last verified against `main` and the open PRs: 2026-12-18._
