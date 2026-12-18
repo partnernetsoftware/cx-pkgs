@@ -72,7 +72,9 @@ input `runner` builds it as `cxq-win11-ltsc-runner-<arch>` (release tag
 - no EMS: COM1 is the runner console; cxqga-win stays on COM2.
 
 The image job boots the x64 runner image once under Hyper-V with a `selftest` job disk and
-requires the markers, a working `https://github.com/` behind a NAT switch and the VM powering itself off.
+requires the markers, git, PowerShell 7, the fork guard and the VM powering itself off. The guest gets
+a static address behind a Hyper-V NAT switch, but names do not resolve there on hosted runners, so
+reaching github.com is only a warning in that job.
 
 ## Where built disks live
 
