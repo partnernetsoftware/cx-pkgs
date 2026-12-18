@@ -54,6 +54,7 @@ openc99.com/docs 搜索用的 `docs/api/index.tsv`。全部由源码生成：函
 | `pkgs/kv` | 单文件写时复制 B+ 树键值库（`kv.kv`）：读快照、游标、溢出页大值、空闲页复用、崩溃一致提交、`kv_check`；格式见 `pkgs/kv/FORMAT.md` | `cx pkgs/kv/check-kv.cx --`、`cx pkgs/kv/check-kv-crash.cx --` |
 | `pkgs/vt` | 终端模拟核心（`vt.parse`、`vt.screen`）：带 UTF-8 的 DEC/ANSI 解析器，格子屏幕含滚动区、备用屏、滚回、SGR 颜色、应答；用生成的用例族和录制语料对照 MiniCon 的 vt100 检查（见 `pkgs/vt/README.md`） | `cx pkgs/vt/check-vt.cx --` |
 | `pkgs/png` | PNG 解码与编码（`png.png`）：全部色彩类型与位深、Adam7 隔行、tRNS、输出 RGBA8/RGBA16、自适应滤波，基于 `textx.inflate`/`textx.deflate`；用独立参考实现生成的 180 个向量检查（见 `pkgs/png/README.md`） | `cx pkgs/png/check-png.cx --` |
+| `pkgs/rfb` | 实时画面的 RFB/VNC 服务器（`rfb.rfb`）：接入帧来源与输入接收端，16x16 脏块、Raw/RRE/Hextile、DesktopSize、VNC 密码认证（`rfb.vncauth`，DES）、经 WebSocket 的浏览器查看器（`rfb.web`）、keysym 转 evdev（`rfb.keymap`）；用于 cx-qemu 画面（见 `pkgs/rfb/README.md`） | `cx pkgs/rfb/check-rfb.cx --`, `cx pkgs/rfb/check-vncauth.cx --` |
 | `pkgs/gui` | 窗口核心（`gui.gui`、`gui.x11`、`gui.ev`）：后端无关的窗口、事件、0xXXRRGGBB 帧缓冲贴图与剪贴板；X11 后端直接走核心线协议（不用 Xlib/xcb），Linux 上在 Xvfb 下实测；Win32/AppKit 后端待接 | `cx pkgs/gui/check-gui.cx --` |
 | `pkgs/font` | 终端字体光栅化（`font.sfnt`、`font.cff`、`font.raster`、`font.glyph`）：TrueType/OpenType 字体及字体集合，glyf 与 CFF（含 CID）轮廓，cmap、hmtx、kern，抗锯齿覆盖率，回退链与字形缓存；对照 ab_glyph 检查（见 `pkgs/font/README.md`） | `cx pkgs/font/check-font.cx --` |
 | `pkgs/textx`（`textx.width`） | 码位的终端格宽（Unicode 17.0，按 unicode-width 0.2 的逐码位规则），由 `tools/gen-textx-width.cx` 从 `facts/textx-width.tsv` 生成 | `cx pkgs/textx/check-textx-width.cx --` |
