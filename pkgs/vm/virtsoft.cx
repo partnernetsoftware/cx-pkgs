@@ -1,0 +1,232 @@
+#pragma cx module virtsoft
+/* pkgs/vm/virtsoft.cx -- software accelerator for the arm64 virt machine (vm.virtsoft).
+ *
+ * Implements the vma_accel interface of vm.virt with the software arm64 CPU (vm.a64) and a GICv3
+ * model (vm.gic3), for hosts without KVM or Hypervisor.framework (any of the six targets). The
+ * generic timer counts host monotonic nanoseconds (CNTFRQ 1 GHz) and drives PPI 27 (virtual) and
+ * PPI 30 (physical); PSCI 0.2 over HVC (one PE: VERSION, FEATURES, MIGRATE_INFO_TYPE, SYSTEM_OFF,
+ * SYSTEM_RESET). MMIO goes straight to the machine (vma_mmio) once vmas_bind tells the accelerator
+ * which machine it serves, so a guest access costs a function call, not an exit. No QEMU code.
+ *
+ *   int  vmas_open(vmas_soft *s, vma_accel *a)    fill A (then vma_create(m, mb, a))
+ *   void vmas_bind(vmas_soft *s, vma_vm *m)       after vma_create, before vma_boot_linux / vma_run */
+#pragma cx use vm.a64
+#pragma cx use vm.gic3
+#pragma cx use vm.virt
+#pragma cx use mem.heap
+#pragma cx use sys.time
+
+enum {
+    VMAS_SLICE = 200000,    /* instructions between host ticks at most */
+    VMAS_TICK_NS = 10000000 /* come back to vma_run (UART, timeouts) at least every 10 ms */
+};
+
+typedef struct vmas_soft {
+    a6_cpu cpu;
+    g3_gic gic;
+    vma_vm *m;
+    vma_accel *a;
+    int64_t t0;
+    int exit_kind;          /* VMA_X_POWEROFF / VMA_X_RESET from PSCI, or 0 */
+    uint64_t *dirty[4];     /* dirty bitmaps per slot (log_dirty) */
+    long dirty_words[4];
+    unsigned char mmio_buf[8];
+} vmas_soft;
+
+static uint64_t vmas_clock(void *ud) {
+    vmas_soft *s = (vmas_soft *)ud;
+    return (uint64_t)(sy_mono_ns() - s->t0);
+}
+
+static void vmas_lines(vmas_soft *s) {
+    int t = a6_timer_lines(&s->cpu), l;
+    g3_set_level(&s->gic, 27, t & 1);
+    g3_set_level(&s->gic, 30, (t >> 1) & 1);
+    l = g3_lines(&s->gic);
+    s->cpu.irq = l & 1;
+    s->cpu.fiq = (l >> 1) & 1;
+}
+
+static int vmas_mmio(void *ud, uint64_t pa, int len, int wr, uint64_t *val) {
+    vmas_soft *s = (vmas_soft *)ud;
+    int k;
+    if (pa >= VMA_GICD && pa < VMA_GICD + 0x10000) {
+        g3_dist(&s->gic, pa - VMA_GICD, len, wr, val);
+    } else if (pa >= VMA_GICR && pa < VMA_GICR + 0x20000) {
+        g3_redist(&s->gic, pa - VMA_GICR, len, wr, val);
+    } else if (s->m) {
+        for (k = 0; k < 8; k++) s->mmio_buf[k] = (unsigned char)(wr ? *val >> (8 * k) : 0);
+        vma_mmio(s->m, pa, s->mmio_buf, len, wr);
+        if (!wr) {
+            uint64_t v = 0;
+            for (k = 0; k < len; k++) v |= (uint64_t)s->mmio_buf[k] << (8 * k);
+            *val = v;
+        }
+    } else if (!wr) {
+        *val = 0;
+    }
+    vmas_lines(s); /* a device or the GIC may have changed an interrupt line */
+    return 0;
+}
+
+static int vmas_sysreg(void *ud, uint32_t enc, int wr, uint64_t *val) {
+    vmas_soft *s = (vmas_soft *)ud;
+    int r = g3_sysreg(&s->gic, enc, wr, val);
+    if (r == 0) {
+        int l = g3_lines(&s->gic);
+        s->cpu.irq = l & 1;
+        s->cpu.fiq = (l >> 1) & 1;
+    }
+    return r;
+}
+
+/* PSCI 0.2 (Arm DEN 0022) for one PE: x0 function id in, result out */
+static int vmas_call(void *ud, int smc, uint64_t *x) {
+    vmas_soft *s = (vmas_soft *)ud;
+    uint32_t fn = (uint32_t)x[0];
+    (void)smc;
+    switch (fn) {
+    case 0x84000000: x[0] = 2; return 0;                            /* PSCI_VERSION: 0.2 */
+    case 0x84000006: x[0] = 2; return 0;                            /* MIGRATE_INFO_TYPE: none */
+    case 0x84000008: s->exit_kind = VMA_X_POWEROFF; return 1;       /* SYSTEM_OFF */
+    case 0x84000009: s->exit_kind = VMA_X_RESET; return 1;          /* SYSTEM_RESET */
+    case 0x8400000a:                                                /* PSCI_FEATURES */
+        x[0] = ((uint32_t)x[1] == 0x84000000 || (uint32_t)x[1] == 0x84000008 || (uint32_t)x[1] == 0x84000009)
+                   ? 0 : (uint64_t)-1;
+        return 0;
+    default: x[0] = (uint64_t)-1; return 0;                         /* NOT_SUPPORTED */
+    }
+}
+
+static int vmas_map(void *ud, int slot, uint64_t gpa, void *host, uint64_t n, int log_dirty) {
+    vmas_soft *s = (vmas_soft *)ud;
+    uint64_t *d = 0;
+    int r;
+    if (slot < 0 || slot >= 4) return -EINVAL;
+    if (log_dirty) {
+        long words = (long)((n >> 12) + 63) / 64;
+        d = (uint64_t *)mm_zalloc((size_t)words * 8);
+        if (!d) return -ENOMEM;
+        s->dirty[slot] = d;
+        s->dirty_words[slot] = words;
+    }
+    r = a6_ram_add(&s->cpu, gpa, (unsigned char *)host, n, d);
+    if (r < 0) snprintf(s->a->why, sizeof s->a->why, "a6_ram_add 0x%llx: %d", (unsigned long long)gpa, r);
+    return r;
+}
+
+static int vmas_dirty(void *ud, int slot, uint64_t *bitmap, long words) {
+    vmas_soft *s = (vmas_soft *)ud;
+    long i;
+    if (slot < 0 || slot >= 4 || !s->dirty[slot]) return -EINVAL;
+    for (i = 0; i < words && i < s->dirty_words[slot]; i++) {
+        bitmap[i] = s->dirty[slot][i];
+        s->dirty[slot][i] = 0;
+    }
+    a6_tlb_flush(&s->cpu); /* write TLB entries skip the bitmap: make the next write per page log again */
+    return 0;
+}
+
+static int vmas_spi(void *ud, int spi, int level) {
+    vmas_soft *s = (vmas_soft *)ud;
+    g3_set_level(&s->gic, 32 + spi, level);
+    {
+        int l = g3_lines(&s->gic);
+        s->cpu.irq = l & 1;
+        s->cpu.fiq = (l >> 1) & 1;
+    }
+    return 0;
+}
+
+static int vmas_set_reg(void *ud, int reg, uint64_t v) {
+    vmas_soft *s = (vmas_soft *)ud;
+    a6_cpu *c = &s->cpu;
+    if (reg >= VMA_R_X0 && reg < VMA_R_X0 + 31) {
+        a6_set_x(c, reg - VMA_R_X0, v);
+    } else if (reg == VMA_R_SP) {
+        a6_set_sp(c, v);
+    } else if (reg == VMA_R_PC) {
+        a6_set_pc(c, v);
+    } else if (reg == VMA_R_PSTATE) {
+        if (((v >> 2) & 3) > 1) return -EINVAL; /* EL0/EL1 only */
+        c->nzcv = (uint32_t)v & 0xf0000000u;
+        c->daif = (uint32_t)v & 0x3c0u;
+        c->el = (int)((v >> 2) & 3);
+        c->spsel = (int)(v & 1);
+        c->pan = (int)((v >> 22) & 1);
+        a6_tlb_flush(c);
+    } else {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static int vmas_run(void *ud, vma_exit *e) {
+    vmas_soft *s = (vmas_soft *)ud;
+    int64_t end = sy_mono_ns() + VMAS_TICK_NS;
+    for (;;) {
+        int r;
+        vmas_lines(s);
+        r = a6_run(&s->cpu, VMAS_SLICE);
+        if (r == A6_RUN_STOP) {
+            if (s->exit_kind) {
+                e->kind = s->exit_kind;
+                e->detail = s->cpu.x[0];
+                s->exit_kind = 0;
+                return 0;
+            }
+            e->kind = VMA_X_ERROR;
+            e->detail = s->cpu.pc;
+            snprintf(s->a->why, sizeof s->a->why, "soft CPU stopped at pc 0x%llx%s%s", (unsigned long long)s->cpu.pc,
+                     s->cpu.why[0] ? ": " : "", s->cpu.why);
+            return 0;
+        }
+        if (r == A6_RUN_WFI) {
+            /* idle: sleep to the next timer deadline, but look at the host every millisecond */
+            int64_t nx;
+            vmas_lines(s);
+            nx = a6_timer_next(&s->cpu);
+            if (!s->cpu.irq && !s->cpu.fiq && (nx < 0 || nx > 200000)) sy_sleep_ms(1);
+        }
+        if (sy_mono_ns() >= end) {
+            e->kind = VMA_X_TICK;
+            return 0;
+        }
+    }
+}
+
+static void vmas_close(void *ud) {
+    vmas_soft *s = (vmas_soft *)ud;
+    int i;
+    for (i = 0; i < 4; i++)
+        if (s->dirty[i]) {
+            mm_free(s->dirty[i]);
+            s->dirty[i] = 0;
+        }
+}
+
+int vmas_open(vmas_soft *s, vma_accel *a) {
+    if (!s || !a) return -EINVAL;
+    memset(s, 0, sizeof *s);
+    memset(a, 0, sizeof *a);
+    a6_init(&s->cpu);
+    g3_init(&s->gic);
+    s->a = a;
+    s->t0 = sy_mono_ns();
+    s->cpu.ud = s;
+    s->cpu.mmio = vmas_mmio;
+    s->cpu.sysreg = vmas_sysreg;
+    s->cpu.call = vmas_call;
+    s->cpu.clock = vmas_clock;
+    a->ud = s;
+    a->name = "soft";
+    a->map = vmas_map;
+    a->dirty = vmas_dirty;
+    a->spi = vmas_spi;
+    a->set_reg = vmas_set_reg;
+    a->run = vmas_run;
+    a->close = vmas_close;
+    return 0;
+}
+
+void vmas_bind(vmas_soft *s, vma_vm *m) { s->m = m; }

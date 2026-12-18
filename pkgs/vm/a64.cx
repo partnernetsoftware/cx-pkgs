@@ -1,0 +1,2828 @@
+#pragma cx module a64
+/* pkgs/vm/a64.cx -- software arm64 CPU for cx-qemu (vm.a64): the fallback when no hardware
+ * accelerator (KVM, HVF) is usable. Pure .cx, no OS calls, runs on all six targets.
+ *
+ * Implements an interpreter for the A64 instruction set as the Arm Architecture Reference Manual
+ * for A-profile (Arm ARM, DDI 0487) defines it, for one PE with EL0 and EL1 (no EL2/EL3, no
+ * AArch32): the base integer instructions, loads and stores (exclusives, acquire/release),
+ * branches, system registers, exceptions through VBAR_EL1, the VMSAv8-64 stage 1 translation
+ * regime of EL1&0 with the 4 KiB granule and a soft TLB, the generic timer, and the FP/AdvSIMD
+ * subset Linux and its user space use. Written from that manual; no QEMU code (cx-qemu plan 7.5).
+ *
+ * The CPU knows nothing about devices. Guest RAM is a list of host buffers (a6_ram_add); every
+ * other physical access goes to the mmio callback. Interrupts: the host sets c->irq / c->fiq
+ * lines (from a GIC model); system registers the CPU does not own (the GIC CPU interface ICC_*)
+ * go to the sysreg callback; HVC/SMC go to the call callback (PSCI).
+ *
+ *   void a6_init(a6_cpu *c)                          reset state at EL1, MMU off
+ *   int  a6_ram_add(a6_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_t *dirty)
+ *   int  a6_run(a6_cpu *c, long budget)              run up to BUDGET instructions: A6_RUN_*
+ *   int  a6_timer_lines(a6_cpu *c) / int64_t a6_timer_next(a6_cpu *c)   timer outputs, next expiry (ns)
+ *   void a6_tlb_flush(a6_cpu *c)
+ *
+ * Time: the generic timer counts host nanoseconds through the clock callback (CNTFRQ = 1 GHz). */
+
+enum {
+    A6_RUN_BUDGET = 0, /* the instruction budget ran out */
+    A6_RUN_WFI = 1,    /* WFI: wait for an interrupt (or the timer) */
+    A6_RUN_STOP = 2,   /* a callback asked to stop (power off, reset), or a fatal error */
+    A6_RUN_MMIO = 3,   /* reserved */
+    A6_RUN_TIMER = 4   /* the guest reprogrammed a timer: recompute the timer interrupt lines */
+};
+
+/* PSTATE bits as SPSR lays them out */
+enum {
+    A6_N = 0x80000000u, A6_Z = 0x40000000u, A6_C = 0x20000000u, A6_V = 0x10000000u,
+    A6_D = 0x200u, A6_A = 0x100u, A6_I = 0x80u, A6_F = 0x40u
+};
+
+/* exception classes (ESR_ELx.EC) */
+enum {
+    A6_EC_UNKNOWN = 0x00, A6_EC_WFX = 0x01, A6_EC_FP = 0x07, A6_EC_SVC = 0x15, A6_EC_HVC = 0x16,
+    A6_EC_SMC = 0x17, A6_EC_SYS = 0x18, A6_EC_IABT_LOW = 0x20, A6_EC_IABT = 0x21, A6_EC_PC_ALIGN = 0x22,
+    A6_EC_DABT_LOW = 0x24, A6_EC_DABT = 0x25, A6_EC_SP_ALIGN = 0x26, A6_EC_BRK = 0x3c
+};
+
+/* system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) */
+enum {
+    A6_SR_SCTLR, A6_SR_TCR, A6_SR_TTBR0, A6_SR_TTBR1, A6_SR_MAIR, A6_SR_AMAIR, A6_SR_VBAR,
+    A6_SR_ELR, A6_SR_SPSR, A6_SR_ESR, A6_SR_FAR, A6_SR_AFSR0, A6_SR_AFSR1, A6_SR_PAR,
+    A6_SR_CONTEXTIDR, A6_SR_TPIDR0, A6_SR_TPIDR1, A6_SR_TPIDRRO0, A6_SR_CPACR, A6_SR_CNTKCTL,
+    A6_SR_CNTV_CTL, A6_SR_CNTV_CVAL, A6_SR_CNTP_CTL, A6_SR_CNTP_CVAL, A6_SR_MDSCR, A6_SR_CSSELR,
+    A6_SR_SPSR_IRQ, A6_SR_SPSR_ABT, A6_SR_SPSR_UND, A6_SR_SPSR_FIQ, A6_SR_OSLSR, A6_SR_PMUSERENR,
+    A6_SR_CNTVOFF, A6_SR_TFSR, A6_SR_GCR, A6_SR_DISR,
+    A6_SR_N
+};
+
+enum { A6_TLB_N = 1024, A6_MAX_RAM = 8 };
+
+/* a non-canonical PC: no PC is ever within 4 KiB above it */
+#define A6_NOFETCH 0xfff0000000000000ULL
+
+/* TLB context of a data access at EL: 1 EL0 (or unprivileged), 0 EL1, 2 EL1 with PSTATE.PAN */
+#define A6_CTX(c, el) ((uint64_t)((el) == 0 ? 2 : (c)->pan ? 4 : 0))
+
+typedef struct a6_ram {
+    uint64_t gpa, n;
+    unsigned char *host;
+    uint64_t *dirty;  /* one bit per 4 KiB page, or 0 */
+} a6_ram;
+
+typedef struct a6_tlbe {
+    uint64_t tag;     /* generation | (va >> 12) << 3 | context << 1 | 1; 0 = empty */
+    unsigned char *host;
+} a6_tlbe;
+
+typedef struct a6_cpu {
+    uint64_t x[32];    /* x[31] reads as zero (XZR); SP is in sp[] */
+    uint64_t sp[2];    /* SP_EL0, SP_EL1 */
+    uint64_t pc;
+    uint32_t nzcv;     /* N Z C V in bits 31..28 */
+    uint32_t daif;     /* D A I F in bits 9..6 */
+    int el;            /* 0 or 1 */
+    int spsel;         /* 1: EL1 uses SP_EL1 */
+    uint64_t v[64];    /* V0..V31: v[2n] low 64 bits, v[2n+1] high 64 bits */
+    uint32_t fpcr, fpsr;
+    uint64_t sr[A6_SR_N];
+    uint64_t excl_addr; /* exclusive monitor: physical address | 1, 0 = open */
+    uint64_t excl_val[2];
+    a6_ram ram[A6_MAX_RAM];
+    int nram;
+    a6_tlbe tlb_r[A6_TLB_N], tlb_w[A6_TLB_N], tlb_x[A6_TLB_N];
+    uint64_t tlb_gen;              /* TLB generation in bits 63:55 of every valid tag */
+    int pan;                       /* PSTATE.PAN (Armv8.1): EL1 data accesses to EL0 pages fault */
+    uint64_t fetch_pcb;            /* PC of the first byte of the cached code page (A6_NOFETCH) */
+    unsigned char *fetch_host;
+    uint32_t insn;                 /* the instruction being executed */
+    int exc;                       /* 1 when the instruction took an exception */
+    int halted;                    /* in WFI */
+    int stop;                      /* a callback asked to stop */
+    int timer_sync;                /* a timer register changed (A6_RUN_TIMER) */
+    volatile int irq, fiq;         /* interrupt lines from the GIC (level) */
+    long icount;
+    /* host callbacks */
+    void *ud;
+    int (*mmio)(void *ud, uint64_t pa, int len, int wr, uint64_t *val);       /* 1 = stop */
+    int (*sysreg)(void *ud, uint32_t enc, int wr, uint64_t *val);            /* 0 ok, -1 undefined */
+    int (*call)(void *ud, int smc, uint64_t *x);    /* HVC/SMC #0: x0..x3 in/out; 1 = stop */
+    uint64_t (*clock)(void *ud);                     /* nanoseconds */
+    char why[96];
+} a6_cpu;
+
+/* ---- physical memory ---- */
+
+/* Add guest RAM [GPA, GPA+N) backed by HOST; DIRTY (optional) gets one bit per 4 KiB page written. */
+int a6_ram_add(a6_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_t *dirty) {
+    if (c->nram >= A6_MAX_RAM || (gpa & 4095) || (n & 4095)) return -EINVAL;
+    c->ram[c->nram].gpa = gpa;
+    c->ram[c->nram].n = n;
+    c->ram[c->nram].host = host;
+    c->ram[c->nram].dirty = dirty;
+    c->nram++;
+    return 0;
+}
+
+static unsigned char *a6_phys(a6_cpu *c, uint64_t pa, uint64_t **dirty, uint64_t *page) {
+    int i;
+    for (i = 0; i < c->nram; i++) {
+        a6_ram *r = &c->ram[i];
+        if (pa - r->gpa < r->n) {
+            if (dirty) {
+                *dirty = r->dirty;
+                *page = (pa - r->gpa) >> 12;
+            }
+            return r->host + (pa - r->gpa);
+        }
+    }
+    return 0;
+}
+
+static uint64_t a6_ld(const unsigned char *p, int n) {
+    if (n == 1) return p[0];
+    if (n == 2) return *(const uint16_t *)p;
+    if (n == 4) return *(const uint32_t *)p;
+    return *(const uint64_t *)p;
+}
+
+static void a6_st(unsigned char *p, int n, uint64_t v) {
+    if (n == 1) p[0] = (unsigned char)v;
+    else if (n == 2) *(uint16_t *)p = (uint16_t)v;
+    else if (n == 4) *(uint32_t *)p = (uint32_t)v;
+    else *(uint64_t *)p = v;
+}
+
+static int a6_phys_rd(a6_cpu *c, uint64_t pa, int n, uint64_t *v) {
+    unsigned char *h = a6_phys(c, pa, 0, 0);
+    if (h) {
+        *v = a6_ld(h, n);
+        return 0;
+    }
+    *v = 0;
+    if (c->mmio && c->mmio(c->ud, pa, n, 0, v)) c->stop = 1;
+    return 0;
+}
+
+static int a6_phys_wr(a6_cpu *c, uint64_t pa, int n, uint64_t v) {
+    uint64_t *dirty = 0, page = 0;
+    unsigned char *h = a6_phys(c, pa, &dirty, &page);
+    if (h) {
+        a6_st(h, n, v);
+        if (dirty) dirty[page >> 6] |= 1ULL << (page & 63);
+        return 0;
+    }
+    if (c->mmio && c->mmio(c->ud, pa, n, 1, &v)) c->stop = 1;
+    return 0;
+}
+
+uint64_t a6_phys_read64(a6_cpu *c, uint64_t pa) {
+    uint64_t v = 0;
+    a6_phys_rd(c, pa, 8, &v);
+    return v;
+}
+
+/* Invalidate every TLB entry: a new generation in tag bits 63:55 (no tag of an older one matches);
+   clear the arrays only when the generation counter wraps. */
+void a6_tlb_flush(a6_cpu *c) {
+    c->tlb_gen += 1ULL << 55;
+    if (c->tlb_gen == 0) {
+        memset(c->tlb_r, 0, sizeof c->tlb_r);
+        memset(c->tlb_w, 0, sizeof c->tlb_w);
+        memset(c->tlb_x, 0, sizeof c->tlb_x);
+    }
+    c->fetch_pcb = A6_NOFETCH;
+}
+
+/* ---- exceptions ---- */
+
+static uint32_t a6_pstate(a6_cpu *c) {
+    return c->nzcv | (c->pan ? 0x400000u : 0) | c->daif | (uint32_t)(c->el << 2) | (uint32_t)(c->el ? c->spsel : 0);
+}
+
+static uint64_t *a6_spp(a6_cpu *c) { return &c->sp[c->el && c->spsel ? 1 : 0]; }
+
+/* Take an exception to EL1: KIND 0 sync, 1 IRQ, 2 FIQ, 3 SError. RET is ELR_EL1. */
+static void a6_take(a6_cpu *c, int kind, uint64_t ret, uint32_t esr, int set_far, uint64_t far) {
+    uint64_t off;
+    if (c->el == 0) off = 0x400;
+    else if (c->spsel) off = 0x200;
+    else off = 0;
+    c->sr[A6_SR_SPSR] = a6_pstate(c);
+    c->sr[A6_SR_ELR] = ret;
+    if (kind == 0) {
+        c->sr[A6_SR_ESR] = esr;
+        if (set_far) c->sr[A6_SR_FAR] = far;
+    }
+    c->el = 1;
+    c->spsel = 1;
+    c->daif = A6_D | A6_A | A6_I | A6_F;
+    if (!((c->sr[A6_SR_SCTLR] >> 23) & 1)) c->pan = 1;
+    c->pc = (c->sr[A6_SR_VBAR] & ~0x7ffULL) + off + (uint64_t)kind * 0x80;
+    c->excl_addr = 0;
+    c->halted = 0;
+}
+
+/* a synchronous exception for the current instruction (PC still at it) */
+static int a6_sync(a6_cpu *c, int ec, uint32_t iss, int set_far, uint64_t far) {
+    a6_take(c, 0, c->pc, ((uint32_t)ec << 26) | (1u << 25) | (iss & 0x1ffffff), set_far, far);
+    c->exc = 1;
+    return 1;
+}
+
+static int a6_undef(a6_cpu *c) { return a6_sync(c, A6_EC_UNKNOWN, 0, 0, 0); }
+
+/* ---- stage 1 translation (VMSAv8-64, EL1&0, 4 KiB granule) ---- */
+
+enum { A6_ACC_R = 0, A6_ACC_W = 1, A6_ACC_X = 2 };
+
+/* fault codes (DFSC/IFSC) */
+enum { A6_FS_ADDR = 0x00, A6_FS_TRANS = 0x04, A6_FS_AF = 0x08, A6_FS_PERM = 0x0c, A6_FS_ALIGN = 0x21 };
+
+/* the translation-fault exception for VA */
+static int a6_fault(a6_cpu *c, uint64_t va, int acc, int fs, int priv_el0) {
+    int lower = c->el == 0;
+    if (acc == A6_ACC_X) return a6_sync(c, lower ? A6_EC_IABT_LOW : A6_EC_IABT, (uint32_t)fs, 1, va);
+    (void)priv_el0;
+    return a6_sync(c, lower ? A6_EC_DABT_LOW : A6_EC_DABT, (uint32_t)fs | (acc == A6_ACC_W ? 0x40u : 0), 1, va);
+}
+
+/* Translate VA for ACC at exception level EL (0/1, for unprivileged loads/stores). 0 = ok with
+   *PA, else the fault code (level in the low 2 bits). *WOK: the page is writable too. */
+static int a6_walk(a6_cpu *c, uint64_t va, int acc, int el, uint64_t *pa, int *wok) {
+    uint64_t tcr = c->sr[A6_SR_TCR], ttbr, desc = 0, addr;
+    int hi = (int)((va >> 55) & 1), tsz, tbi, level, ap_table = 0, xn_table = 0, pxn_table = 0;
+    int inbits, ap, xn, pxn, ok, w;
+    *wok = 0;
+    if (!(c->sr[A6_SR_SCTLR] & 1)) {
+        *pa = va & 0x0000ffffffffffffULL;
+        *wok = 1;
+        if (va >> 48) return A6_FS_ADDR;
+        return 0;
+    }
+    if (hi) {
+        tsz = (int)((tcr >> 16) & 63);
+        tbi = (int)((tcr >> 38) & 1);
+        if (tcr & (1ULL << 23)) return A6_FS_TRANS; /* EPD1 */
+        ttbr = c->sr[A6_SR_TTBR1];
+    } else {
+        tsz = (int)(tcr & 63);
+        tbi = (int)((tcr >> 37) & 1);
+        if (tcr & (1ULL << 7)) return A6_FS_TRANS; /* EPD0 */
+        ttbr = c->sr[A6_SR_TTBR0];
+    }
+    if (tsz < 16) tsz = 16;
+    if (tsz > 39) tsz = 39;
+    inbits = 64 - tsz;
+    {
+        /* the bits above the input range must all equal bit 55 (bits 63:56 too unless TBI) */
+        uint64_t top = tbi && acc != A6_ACC_X ? (va << 8) >> 8 : va;
+        uint64_t ext = hi ? (tbi && acc != A6_ACC_X ? 0x00ffffffffffffffULL : ~0ULL) : 0;
+        uint64_t mask = (tbi && acc != A6_ACC_X ? 0x00ffffffffffffffULL : ~0ULL) & ~((1ULL << inbits) - 1);
+        if ((top & mask) != (ext & mask)) return A6_FS_TRANS;
+    }
+    level = 4 - (inbits - 12 + 8) / 9;
+    addr = ttbr & 0x0000fffffffffffeULL;
+    for (;;) {
+        int shift = 12 + 9 * (3 - level);
+        uint64_t idx = (va >> shift) & (level == 4 - (inbits - 12 + 8) / 9 ? ((1ULL << (inbits - shift)) - 1) : 511);
+        if (a6_phys_rd(c, (addr & ~4095ULL) + idx * 8, 8, &desc)) return A6_FS_TRANS | (level & 3);
+        if (!(desc & 1)) return A6_FS_TRANS | (level & 3);
+        if (level < 3 && (desc & 2)) {
+            /* table */
+            ap_table |= (int)((desc >> 61) & 3);
+            xn_table |= (int)((desc >> 60) & 1);
+            pxn_table |= (int)((desc >> 59) & 1);
+            addr = desc & 0x0000fffffffff000ULL;
+            level++;
+            continue;
+        }
+        if (level == 3 && !(desc & 2)) return A6_FS_TRANS | 3;
+        if (level == 0 || (level < 3 && (desc & 2))) return A6_FS_TRANS | (level & 3);
+        /* block (levels 1, 2) or page (level 3) */
+        {
+            uint64_t bsz = 1ULL << shift;
+            *pa = (desc & 0x0000fffffffff000ULL & ~(bsz - 1)) | (va & (bsz - 1));
+        }
+        break;
+    }
+    if (!(desc & (1ULL << 10))) {
+        if (tcr & (1ULL << 39)) { /* HA: hardware access flag */
+            desc |= 1ULL << 10;
+        } else {
+            return A6_FS_AF | (level & 3);
+        }
+    }
+    ap = (int)((desc >> 6) & 3);
+    xn = (int)((desc >> 54) & 1) | xn_table;
+    pxn = (int)((desc >> 53) & 1) | pxn_table;
+    if (ap_table & 2) ap |= 2;      /* read-only */
+    if (ap_table & 1) ap &= ~1;     /* no EL0 access */
+    if (el == 0) {
+        ok = (ap & 1) != 0;
+        w = ok && !(ap & 2);
+        if (acc == A6_ACC_X) ok = ok && !xn;
+    } else {
+        ok = !(c->pan && (ap & 1) && acc != A6_ACC_X); /* PAN: no EL1 data access to EL0 pages */
+        w = !(ap & 2);
+        if (acc == A6_ACC_X) ok = !pxn && !((ap & 1) && !(ap & 2)) && !(c->sr[A6_SR_SCTLR] & (1ULL << 19) && w);
+    }
+    if (!ok || (acc == A6_ACC_W && !w)) return A6_FS_PERM | (level & 3);
+    *wok = w;
+    return 0;
+}
+
+/* fill the TLB entry for VA; *HP host page or 0 (MMIO), *PA physical address */
+static int a6_tlb_fill(a6_cpu *c, uint64_t va, int acc, int el, unsigned char **hp, uint64_t *pa) {
+    int wok = 0, fs, i;
+    uint64_t *dirty = 0, page = 0, p = 0, tag;
+    unsigned char *h;
+    fs = a6_walk(c, va, acc, el, &p, &wok);
+    if (fs) return a6_fault(c, va, acc, fs, el == 0);
+    *pa = p;
+    h = a6_phys(c, p & ~4095ULL, &dirty, &page);
+    *hp = h;
+    if (!h) return 0;
+    i = (int)((va >> 12) & (A6_TLB_N - 1));
+    tag = ((va >> 12) << 3) | A6_CTX(c, el) | 1 | c->tlb_gen;
+    if (acc == A6_ACC_W) {
+        if (dirty) dirty[page >> 6] |= 1ULL << (page & 63);
+        c->tlb_w[i].tag = tag;
+        c->tlb_w[i].host = h;
+        c->tlb_r[i] = c->tlb_w[i];
+    } else if (acc == A6_ACC_R) {
+        c->tlb_r[i].tag = tag;
+        c->tlb_r[i].host = h;
+        if (wok && !dirty) c->tlb_w[i] = c->tlb_r[i];
+    } else {
+        c->tlb_x[i].tag = tag;
+        c->tlb_x[i].host = h;
+    }
+    return 0;
+}
+
+/* ---- virtual memory access ---- */
+
+static int a6_rd_slow(a6_cpu *c, uint64_t va, int n, uint64_t *v, int el) {
+    unsigned char *h;
+    uint64_t pa;
+    if (((va & 4095) + (uint64_t)n) > 4096) {
+        uint64_t r = 0, b;
+        int k;
+        for (k = 0; k < n; k++) {
+            if (a6_rd_slow(c, va + (uint64_t)k, 1, &b, el)) return 1;
+            r |= b << (8 * k);
+        }
+        *v = r;
+        return 0;
+    }
+    if (a6_tlb_fill(c, va, A6_ACC_R, el, &h, &pa)) return 1;
+    if (h) {
+        *v = a6_ld(h + (va & 4095), n);
+        return 0;
+    }
+    return a6_phys_rd(c, pa, n, v);
+}
+
+/* read N (1, 2, 4, 8) bytes at VA with the privilege of EL */
+static int a6_rd_el(a6_cpu *c, uint64_t va, int n, uint64_t *v, int el) {
+    a6_tlbe *e = &c->tlb_r[(va >> 12) & (A6_TLB_N - 1)];
+    if (e->tag == (((va >> 12) << 3) | A6_CTX(c, el) | 1 | c->tlb_gen) && (va & 4095) <= (uint64_t)(4096 - n)) {
+        *v = a6_ld(e->host + (va & 4095), n);
+        return 0;
+    }
+    return a6_rd_slow(c, va, n, v, el);
+}
+
+static int a6_wr_slow(a6_cpu *c, uint64_t va, int n, uint64_t v, int el) {
+    unsigned char *h;
+    uint64_t pa;
+    if (((va & 4095) + (uint64_t)n) > 4096) {
+        int k;
+        uint64_t dummy;
+        if (a6_tlb_fill(c, va, A6_ACC_W, el, &h, &dummy)) return 1;
+        if (a6_tlb_fill(c, va + (uint64_t)n - 1, A6_ACC_W, el, &h, &dummy)) return 1;
+        for (k = 0; k < n; k++)
+            if (a6_wr_slow(c, va + (uint64_t)k, 1, (v >> (8 * k)) & 0xff, el)) return 1;
+        return 0;
+    }
+    if (a6_tlb_fill(c, va, A6_ACC_W, el, &h, &pa)) return 1;
+    if (h) {
+        a6_st(h + (va & 4095), n, v);
+        return 0;
+    }
+    return a6_phys_wr(c, pa, n, v);
+}
+
+static int a6_wr_el(a6_cpu *c, uint64_t va, int n, uint64_t v, int el) {
+    a6_tlbe *e = &c->tlb_w[(va >> 12) & (A6_TLB_N - 1)];
+    if (e->tag == (((va >> 12) << 3) | A6_CTX(c, el) | 1 | c->tlb_gen) && (va & 4095) <= (uint64_t)(4096 - n)) {
+        a6_st(e->host + (va & 4095), n, v);
+        return 0;
+    }
+    return a6_wr_slow(c, va, n, v, el);
+}
+
+static int a6_rd(a6_cpu *c, uint64_t va, int n, uint64_t *v) { return a6_rd_el(c, va, n, v, c->el); }
+static int a6_wr(a6_cpu *c, uint64_t va, int n, uint64_t v) { return a6_wr_el(c, va, n, v, c->el); }
+
+/* physical address of VA for an exclusive access (the monitor tracks physical addresses) */
+static int a6_va2pa(a6_cpu *c, uint64_t va, int acc, uint64_t *pa) {
+    int wok = 0, fs = a6_walk(c, va, acc, c->el, pa, &wok);
+    if (fs) return a6_fault(c, va, acc, fs, c->el == 0);
+    return 0;
+}
+
+/* fetch the instruction at PC */
+static int a6_fetch(a6_cpu *c, uint32_t *insn) {
+    uint64_t off = c->pc - c->fetch_pcb, pa = 0;
+    unsigned char *h;
+    a6_tlbe *e;
+    if (off < 4096) {
+        *insn = *(const uint32_t *)(c->fetch_host + off);
+        return 0;
+    }
+    if (c->pc & 3) return a6_sync(c, A6_EC_PC_ALIGN, 0, 1, c->pc);
+    e = &c->tlb_x[(c->pc >> 12) & (A6_TLB_N - 1)];
+    if (e->tag == (((c->pc >> 12) << 3) | ((uint64_t)(c->el == 0) << 1) | 1 | c->tlb_gen)) h = e->host;
+    else if (a6_tlb_fill(c, c->pc, A6_ACC_X, c->el, &h, &pa)) return 1;
+    if (!h) {
+        uint64_t v = 0;
+        c->fetch_pcb = A6_NOFETCH;
+        a6_phys_rd(c, pa, 4, &v);
+        *insn = (uint32_t)v;
+        return 0;
+    }
+    c->fetch_pcb = c->pc & ~4095ULL;
+    c->fetch_host = h;
+    *insn = *(const uint32_t *)(h + (c->pc & 4095));
+    return 0;
+}
+
+/* ---- registers and flags ---- */
+
+static uint64_t a6_x(a6_cpu *c, int n) { return n == 31 ? 0 : c->x[n]; }
+static uint64_t a6_xsp(a6_cpu *c, int n) { return n == 31 ? *a6_spp(c) : c->x[n]; }
+
+/* write Xn (SF: 64-bit, else the W form zero-extends); 31 discards */
+static void a6_setx(a6_cpu *c, int n, int sf, uint64_t v) {
+    if (n != 31) c->x[n] = sf ? v : (v & 0xffffffffULL);
+}
+
+static void a6_setxsp(a6_cpu *c, int n, int sf, uint64_t v) {
+    if (!sf) v &= 0xffffffffULL;
+    if (n == 31) *a6_spp(c) = v;
+    else c->x[n] = v;
+}
+
+/* X + Y + CARRY with the NZCV of the result (64-bit when SF, else 32-bit) */
+static uint64_t a6_addc(a6_cpu *c, uint64_t x, uint64_t y, int carry, int sf, int setf) {
+    uint64_t r;
+    if (sf) {
+        r = x + y + (uint64_t)carry;
+        if (setf) {
+            uint32_t f = 0;
+            int co = r < x || (carry && r == x);
+            if (r >> 63) f |= A6_N;
+            if (r == 0) f |= A6_Z;
+            if (co) f |= A6_C;
+            if ((~(x ^ y) & (x ^ r)) >> 63) f |= A6_V;
+            c->nzcv = f;
+        }
+        return r;
+    }
+    x &= 0xffffffffULL;
+    y &= 0xffffffffULL;
+    r = x + y + (uint64_t)carry;
+    if (setf) {
+        uint32_t f = 0;
+        uint32_t r32 = (uint32_t)r;
+        if (r32 >> 31) f |= A6_N;
+        if (r32 == 0) f |= A6_Z;
+        if (r >> 32) f |= A6_C;
+        if (((~(x ^ y) & (x ^ r)) >> 31) & 1) f |= A6_V;
+        c->nzcv = f;
+    }
+    return r & 0xffffffffULL;
+}
+
+static void a6_logic_flags(a6_cpu *c, uint64_t r, int sf) {
+    uint32_t f = 0;
+    if (sf ? (r >> 63) : ((r >> 31) & 1)) f |= A6_N;
+    if ((sf ? r : (r & 0xffffffffULL)) == 0) f |= A6_Z;
+    c->nzcv = f;
+}
+
+static int a6_cond(a6_cpu *c, int cond) {
+    uint32_t f = c->nzcv;
+    int n = (f & A6_N) != 0, z = (f & A6_Z) != 0, cy = (f & A6_C) != 0, v = (f & A6_V) != 0, r;
+    switch (cond >> 1) {
+    case 0: r = z; break;
+    case 1: r = cy; break;
+    case 2: r = n; break;
+    case 3: r = v; break;
+    case 4: r = cy && !z; break;
+    case 5: r = n == v; break;
+    case 6: r = n == v && !z; break;
+    default: r = 1; break;
+    }
+    if ((cond & 1) && cond != 15) r = !r;
+    return r;
+}
+
+static uint64_t a6_ror(uint64_t v, int sh, int sf) {
+    if (sf) return sh ? (v >> sh) | (v << (64 - sh)) : v;
+    v &= 0xffffffffULL;
+    sh &= 31;
+    return sh ? ((v >> sh) | (v << (32 - sh))) & 0xffffffffULL : v;
+}
+
+static uint64_t a6_shift(uint64_t v, int type, int amt, int sf) {
+    if (!sf) v &= 0xffffffffULL;
+    switch (type) {
+    case 0: return sf ? v << amt : (v << amt) & 0xffffffffULL;
+    case 1: return v >> amt;
+    case 2:
+        if (sf) return (uint64_t)((int64_t)v >> amt);
+        return (uint64_t)(uint32_t)((int32_t)(uint32_t)v >> amt);
+    default: return a6_ror(v, amt, sf);
+    }
+}
+
+/* DecodeBitMasks (Arm ARM shared pseudocode): the wmask/tmask of a logical or bitfield immediate */
+static int a6_bitmasks(int n, int imms, int immr, int logical, int sf, uint64_t *wmask, uint64_t *tmask) {
+    int len, esize, levels, s, r, d, i;
+    uint64_t welem, telem, emask;
+    int v = (n << 6) | (~imms & 63);
+    for (len = 6; len >= 0; len--)
+        if (v & (1 << len)) break;
+    if (len < 1) return -1;
+    esize = 1 << len;
+    levels = esize - 1;
+    if (logical && (imms & levels) == levels) return -1;
+    s = imms & levels;
+    r = immr & levels;
+    d = (s - r) & levels;
+    emask = esize == 64 ? ~0ULL : (1ULL << esize) - 1;
+    welem = s + 1 == 64 ? ~0ULL : (1ULL << (s + 1)) - 1;
+    telem = d + 1 == 64 ? ~0ULL : (1ULL << (d + 1)) - 1;
+    /* rotate welem right by r within esize */
+    if (r) welem = ((welem >> r) | (welem << (esize - r))) & emask;
+    *wmask = 0;
+    *tmask = 0;
+    for (i = 0; i < 64; i += esize) {
+        *wmask |= welem << i;
+        *tmask |= telem << i;
+    }
+    if (!sf) {
+        *wmask &= 0xffffffffULL;
+        *tmask &= 0xffffffffULL;
+    }
+    return 0;
+}
+
+/* ---- data processing, immediate ---- */
+
+static int a6_dp_imm(a6_cpu *c, uint32_t in) {
+    int op = (in >> 23) & 7, sf = (int)(in >> 31), rd = in & 31, rn = (in >> 5) & 31;
+    if (op <= 1) { /* ADR / ADRP */
+        int64_t imm = (int64_t)(((in >> 5) & 0x7ffff) << 2 | ((in >> 29) & 3));
+        imm = (imm << 43) >> 43;
+        if (in >> 31) a6_setx(c, rd, 1, (c->pc & ~4095ULL) + (uint64_t)(imm << 12));
+        else a6_setx(c, rd, 1, c->pc + (uint64_t)imm);
+        return 0;
+    }
+    if (op == 2) { /* add/sub immediate */
+        int sub = (in >> 30) & 1, setf = (in >> 29) & 1;
+        uint64_t imm = (in >> 10) & 0xfff, x = a6_xsp(c, rn), r;
+        if (in & (1u << 22)) imm <<= 12;
+        r = sub ? a6_addc(c, x, ~imm, 1, sf, setf) : a6_addc(c, x, imm, 0, sf, setf);
+        if (setf) a6_setx(c, rd, sf, r);
+        else a6_setxsp(c, rd, sf, r);
+        return 0;
+    }
+    if (op == 4) { /* logical immediate */
+        uint64_t wm, tm, x = a6_x(c, rn), r;
+        int opc = (in >> 29) & 3, nbit = (in >> 22) & 1;
+        if (!sf && nbit) return a6_undef(c);
+        if (a6_bitmasks(nbit, (in >> 10) & 63, (in >> 16) & 63, 1, sf, &wm, &tm)) return a6_undef(c);
+        if (opc == 0 || opc == 3) r = x & wm;
+        else if (opc == 1) r = x | wm;
+        else r = x ^ wm;
+        if (!sf) r &= 0xffffffffULL;
+        if (opc == 3) {
+            a6_logic_flags(c, r, sf);
+            a6_setx(c, rd, sf, r);
+        } else {
+            a6_setxsp(c, rd, sf, r);
+        }
+        return 0;
+    }
+    if (op == 5) { /* move wide */
+        int opc = (in >> 29) & 3, hw = (in >> 21) & 3;
+        uint64_t imm = (uint64_t)((in >> 5) & 0xffff) << (16 * hw), r;
+        if (!sf && hw >= 2) return a6_undef(c);
+        if (opc == 0) r = ~imm;
+        else if (opc == 2) r = imm;
+        else if (opc == 3) r = (a6_x(c, rd) & ~(0xffffULL << (16 * hw))) | imm;
+        else return a6_undef(c);
+        a6_setx(c, rd, sf, r);
+        return 0;
+    }
+    if (op == 6) { /* bitfield: SBFM, BFM, UBFM */
+        int opc = (in >> 29) & 3, nbit = (in >> 22) & 1, immr = (in >> 16) & 63, imms = (in >> 10) & 63;
+        uint64_t wm, tm, src = a6_x(c, rn), dst, bot, top, r;
+        int bits = sf ? 64 : 32;
+        if (opc == 3 || nbit != sf) return a6_undef(c);
+        if (a6_bitmasks(nbit, imms, immr, 0, sf, &wm, &tm)) return a6_undef(c);
+        dst = opc == 1 ? a6_x(c, rd) : 0;
+        bot = (dst & ~wm) | (a6_ror(src, immr, sf) & wm);
+        if (opc == 0) { /* SBFM: top = replicate(src<imms>) */
+            top = ((src >> imms) & 1) ? ~0ULL : 0;
+        } else {
+            top = dst;
+        }
+        if (bits == 32) top &= 0xffffffffULL;
+        r = (top & ~tm) | (bot & tm);
+        a6_setx(c, rd, sf, r);
+        return 0;
+    }
+    if (op == 7) { /* EXTR */
+        int rm = (in >> 16) & 31, lsb = (in >> 10) & 63;
+        uint64_t hi = a6_x(c, rn), lo = a6_x(c, rm), r;
+        if (sf) {
+            r = lsb ? (lo >> lsb) | (hi << (64 - lsb)) : lo;
+        } else {
+            uint64_t cat = ((hi & 0xffffffffULL) << 32) | (lo & 0xffffffffULL);
+            if (lsb > 31) return a6_undef(c);
+            r = (cat >> lsb) & 0xffffffffULL;
+        }
+        a6_setx(c, rd, sf, r);
+        return 0;
+    }
+    return a6_undef(c);
+}
+
+/* ---- data processing, register ---- */
+
+static uint64_t a6_extend(uint64_t v, int opt, int sh) {
+    switch (opt) {
+    case 0: v &= 0xff; break;
+    case 1: v &= 0xffff; break;
+    case 2: v &= 0xffffffffULL; break;
+    case 3: break;
+    case 4: v = (uint64_t)(int64_t)(int8_t)v; break;
+    case 5: v = (uint64_t)(int64_t)(int16_t)v; break;
+    case 6: v = (uint64_t)(int64_t)(int32_t)v; break;
+    default: break;
+    }
+    return v << sh;
+}
+
+static uint64_t a6_clz(uint64_t v, int bits) {
+    int n = 0;
+    uint64_t top = 1ULL << (bits - 1);
+    while (n < bits && !(v & top)) {
+        v <<= 1;
+        n++;
+    }
+    return (uint64_t)n;
+}
+
+static uint64_t a6_rbit(uint64_t v, int bits) {
+    uint64_t r = 0;
+    int i;
+    for (i = 0; i < bits; i++)
+        if (v & (1ULL << i)) r |= 1ULL << (bits - 1 - i);
+    return r;
+}
+
+static uint64_t a6_bswap(uint64_t v, int bytes) {
+    uint64_t r = 0;
+    int i;
+    for (i = 0; i < bytes; i++) r |= ((v >> (8 * i)) & 0xff) << (8 * (bytes - 1 - i));
+    return r;
+}
+
+/* reverse the bytes in each CHUNK-byte group of the low TOTAL bytes */
+static uint64_t a6_revn(uint64_t v, int chunk, int total) {
+    uint64_t r = 0;
+    int i;
+    for (i = 0; i < total; i += chunk)
+        r |= a6_bswap((v >> (8 * i)) & (chunk == 8 ? ~0ULL : ((1ULL << (8 * chunk)) - 1)), chunk) << (8 * i);
+    return r;
+}
+
+static uint32_t a6_crc32(uint32_t crc, uint64_t v, int bytes, uint32_t poly) {
+    int i, k;
+    for (i = 0; i < bytes; i++) {
+        crc ^= (uint32_t)((v >> (8 * i)) & 0xff);
+        for (k = 0; k < 8; k++) crc = (crc >> 1) ^ ((crc & 1) ? poly : 0);
+    }
+    return crc;
+}
+
+static void a6_mul128(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
+    uint64_t al = a & 0xffffffffULL, ah = a >> 32, bl = b & 0xffffffffULL, bh = b >> 32;
+    uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+    uint64_t mid = (ll >> 32) + (lh & 0xffffffffULL) + (hl & 0xffffffffULL);
+    *lo = (ll & 0xffffffffULL) | (mid << 32);
+    *hi = hh + (lh >> 32) + (hl >> 32) + (mid >> 32);
+}
+
+static int a6_dp_reg(a6_cpu *c, uint32_t in) {
+    int sf = (int)(in >> 31), rd = in & 31, rn = (in >> 5) & 31, rm = (in >> 16) & 31;
+    int op1 = (in >> 28) & 1, op2 = (in >> 21) & 15;
+    if (!op1) {
+        if (!(op2 & 8)) { /* logical (shifted register) */
+            int opc = (in >> 29) & 3, nbit = (in >> 21) & 1, type = (in >> 22) & 3, amt = (in >> 10) & 63;
+            uint64_t a = a6_x(c, rn), b, r;
+            if (!sf && amt > 31) return a6_undef(c);
+            b = a6_shift(a6_x(c, rm), type, amt, sf);
+            if (nbit) b = ~b;
+            if (opc == 0 || opc == 3) r = a & b;
+            else if (opc == 1) r = a | b;
+            else r = a ^ b;
+            if (!sf) r &= 0xffffffffULL;
+            if (opc == 3) a6_logic_flags(c, r, sf);
+            a6_setx(c, rd, sf, r);
+            return 0;
+        }
+        {
+            int sub = (in >> 30) & 1, setf = (in >> 29) & 1;
+            uint64_t a, b, r;
+            if (!(in & (1u << 21))) { /* add/sub shifted register */
+                int type = (in >> 22) & 3, amt = (in >> 10) & 63;
+                if (type == 3 || (!sf && amt > 31)) return a6_undef(c);
+                a = a6_x(c, rn);
+                b = a6_shift(a6_x(c, rm), type, amt, sf);
+                r = sub ? a6_addc(c, a, ~b, 1, sf, setf) : a6_addc(c, a, b, 0, sf, setf);
+                a6_setx(c, rd, sf, r);
+                return 0;
+            }
+            /* add/sub extended register */
+            {
+                int opt = (in >> 13) & 7, sh = (in >> 10) & 7;
+                if (sh > 4) return a6_undef(c);
+                a = a6_xsp(c, rn);
+                b = a6_extend(a6_x(c, rm), opt, sh);
+                r = sub ? a6_addc(c, a, ~b, 1, sf, setf) : a6_addc(c, a, b, 0, sf, setf);
+                if (setf) a6_setx(c, rd, sf, r);
+                else a6_setxsp(c, rd, sf, r);
+                return 0;
+            }
+        }
+    }
+    if (op2 == 0) { /* add/sub with carry (and flag manipulation forms we do not implement) */
+        int sub = (in >> 30) & 1, setf = (in >> 29) & 1, cy = (c->nzcv & A6_C) != 0;
+        uint64_t a = a6_x(c, rn), b = a6_x(c, rm), r;
+        if ((in >> 10) & 63) return a6_undef(c);
+        r = a6_addc(c, a, sub ? ~b : b, cy, sf, setf);
+        a6_setx(c, rd, sf, r);
+        return 0;
+    }
+    if (op2 == 2) { /* conditional compare (register / immediate) */
+        int sub = (in >> 30) & 1, cond = (in >> 12) & 15, nzcv = in & 15;
+        uint64_t a = a6_x(c, rn), b = (in & (1u << 11)) ? (uint64_t)rm : a6_x(c, rm);
+        if (!((in >> 29) & 1) || (in & (1u << 10)) || (in & (1u << 4))) return a6_undef(c);
+        if (a6_cond(c, cond)) {
+            if (sub) a6_addc(c, a, ~b, 1, sf, 1);
+            else a6_addc(c, a, b, 0, sf, 1);
+        } else {
+            c->nzcv = (uint32_t)nzcv << 28;
+        }
+        return 0;
+    }
+    if (op2 == 4) { /* conditional select */
+        int op = (in >> 30) & 1, o2 = (in >> 10) & 3, cond = (in >> 12) & 15;
+        uint64_t r;
+        if ((in >> 29) & 1 || o2 > 1) return a6_undef(c);
+        if (a6_cond(c, cond)) {
+            r = a6_x(c, rn);
+        } else {
+            r = a6_x(c, rm);
+            if (op) r = ~r;
+            if (o2) r = r + 1;
+        }
+        a6_setx(c, rd, sf, r);
+        return 0;
+    }
+    if (op2 == 6) {
+        if (in & (1u << 30)) { /* data processing, 1 source */
+            int opc = (in >> 10) & 63;
+            uint64_t v = a6_x(c, rn), r;
+            if (((in >> 16) & 31) != 0) {
+                /* PAC (opcode2 = 1): we report no pointer authentication; the XPAC/AUT forms
+                   are not executed by software that checked ID_AA64ISAR1 */
+                return a6_undef(c);
+            }
+            switch (opc) {
+            case 0: r = a6_rbit(v, sf ? 64 : 32); break;
+            case 1: r = a6_revn(v, 2, sf ? 8 : 4); break;
+            case 2: r = a6_revn(v, 4, sf ? 8 : 4); break;
+            case 3:
+                if (!sf) return a6_undef(c);
+                r = a6_bswap(v, 8);
+                break;
+            case 4: r = a6_clz(sf ? v : (v & 0xffffffffULL), sf ? 64 : 32); break;
+            case 5: {
+                uint64_t t = sf ? v : (v & 0xffffffffULL);
+                int bits = sf ? 64 : 32;
+                uint64_t sign = (t >> (bits - 1)) & 1;
+                if (sign) t = ~t & (sf ? ~0ULL : 0xffffffffULL);
+                r = a6_clz(t, bits);
+                r = r ? r - 1 : 0;
+                break;
+            }
+            default: return a6_undef(c);
+            }
+            a6_setx(c, rd, sf, r);
+            return 0;
+        }
+        { /* data processing, 2 source */
+            int opc = (in >> 10) & 63, bits = sf ? 64 : 32;
+            uint64_t a = a6_x(c, rn), b = a6_x(c, rm), r = 0;
+            if (!sf) {
+                a &= 0xffffffffULL;
+                b &= 0xffffffffULL;
+            }
+            if (opc == 2) { /* UDIV */
+                r = b ? a / b : 0;
+            } else if (opc == 3) { /* SDIV */
+                if (b == 0) r = 0;
+                else if (sf) {
+                    if (a == 0x8000000000000000ULL && (int64_t)b == -1) r = a;
+                    else r = (uint64_t)((int64_t)a / (int64_t)b);
+                } else {
+                    int32_t x = (int32_t)(uint32_t)a, y = (int32_t)(uint32_t)b;
+                    if (x == (int32_t)0x80000000u && y == -1) r = (uint32_t)x;
+                    else r = (uint32_t)(x / y);
+                }
+            } else if (opc >= 8 && opc <= 11) {
+                r = a6_shift(a, opc - 8, (int)(b & (uint64_t)(bits - 1)), sf);
+            } else if (opc >= 16 && opc <= 23) {
+                int sz = opc & 3, cpoly = (opc >> 2) & 1;
+                if ((sz == 3) != sf) return a6_undef(c);
+                r = a6_crc32((uint32_t)a, a6_x(c, rm), 1 << sz, cpoly ? 0x82f63b78u : 0xedb88320u);
+                a6_setx(c, rd, 0, r);
+                return 0;
+            } else {
+                return a6_undef(c);
+            }
+            a6_setx(c, rd, sf, r);
+            return 0;
+        }
+    }
+    if (op2 >= 8) { /* data processing, 3 source */
+        int op31 = (in >> 21) & 7, o0 = (in >> 15) & 1, ra = (in >> 10) & 31;
+        uint64_t a = a6_x(c, rn), b = a6_x(c, rm), acc = a6_x(c, ra), r, hi, lo;
+        if (op31 == 0) {
+            r = o0 ? acc - a * b : acc + a * b;
+            a6_setx(c, rd, sf, r);
+            return 0;
+        }
+        if (!sf) return a6_undef(c);
+        if (op31 == 1 || op31 == 5) { /* SMADDL/SMSUBL, UMADDL/UMSUBL */
+            uint64_t p = op31 == 1 ? (uint64_t)((int64_t)(int32_t)(uint32_t)a * (int64_t)(int32_t)(uint32_t)b)
+                                   : (a & 0xffffffffULL) * (b & 0xffffffffULL);
+            a6_setx(c, rd, 1, o0 ? acc - p : acc + p);
+            return 0;
+        }
+        if (op31 == 2 || op31 == 6) { /* SMULH, UMULH */
+            a6_mul128(a, b, &hi, &lo);
+            if (op31 == 2) {
+                if ((int64_t)a < 0) hi -= b;
+                if ((int64_t)b < 0) hi -= a;
+            }
+            a6_setx(c, rd, 1, hi);
+            return 0;
+        }
+        return a6_undef(c);
+    }
+    return a6_undef(c);
+}
+
+/* ---- branches ---- */
+
+static void a6_branch(a6_cpu *c, uint64_t target) { c->pc = target; }
+
+static int a6_branches(a6_cpu *c, uint32_t in, int *jumped);
+
+static int a6_branches(a6_cpu *c, uint32_t in, int *jumped) {
+    if ((in & 0x7c000000u) == 0x14000000u) { /* B, BL */
+        int64_t off = (int64_t)((uint64_t)(in & 0x3ffffff) << 38) >> 36;
+        if (in >> 31) c->x[30] = c->pc + 4;
+        a6_branch(c, c->pc + (uint64_t)off);
+        *jumped = 1;
+        return 0;
+    }
+    if ((in & 0x7e000000u) == 0x34000000u) { /* CBZ, CBNZ */
+        int sf = (int)(in >> 31), op = (in >> 24) & 1;
+        uint64_t v = a6_x(c, in & 31);
+        int64_t off = (int64_t)((uint64_t)((in >> 5) & 0x7ffff) << 45) >> 43;
+        if (!sf) v &= 0xffffffffULL;
+        if ((v == 0) != op) {
+            a6_branch(c, c->pc + (uint64_t)off);
+            *jumped = 1;
+        }
+        return 0;
+    }
+    if ((in & 0x7e000000u) == 0x36000000u) { /* TBZ, TBNZ */
+        int bit = (int)(((in >> 31) << 5) | ((in >> 19) & 31)), op = (in >> 24) & 1;
+        int64_t off = (int64_t)((uint64_t)((in >> 5) & 0x3fff) << 50) >> 48;
+        if ((int)((a6_x(c, in & 31) >> bit) & 1) == op) {
+            a6_branch(c, c->pc + (uint64_t)off);
+            *jumped = 1;
+        }
+        return 0;
+    }
+    if ((in & 0xff000010u) == 0x54000000u) { /* B.cond */
+        int64_t off = (int64_t)((uint64_t)((in >> 5) & 0x7ffff) << 45) >> 43;
+        if (a6_cond(c, in & 15)) {
+            a6_branch(c, c->pc + (uint64_t)off);
+            *jumped = 1;
+        }
+        return 0;
+    }
+    if ((in & 0xfe000000u) == 0xd6000000u) { /* unconditional branch (register) */
+        int opc = (in >> 21) & 15, op2 = (in >> 16) & 31, op3 = (in >> 10) & 63, rn = (in >> 5) & 31, op4 = in & 31;
+        uint64_t t;
+        if (op2 != 31 || op3 != 0) return a6_undef(c); /* PAC-authenticated forms: no PAuth */
+        if (opc == 4) { /* ERET */
+            uint64_t spsr = c->sr[A6_SR_SPSR];
+            int m;
+            if (c->el == 0 || rn != 31 || op4) return a6_undef(c);
+            m = (int)(spsr & 0x1f);
+            c->pc = c->sr[A6_SR_ELR];
+            c->nzcv = (uint32_t)spsr & 0xf0000000u;
+            c->daif = (uint32_t)spsr & 0x3c0u;
+            c->pan = (int)((spsr >> 22) & 1);
+            if (m == 0) {
+                c->el = 0;
+                c->spsel = 0;
+            } else {
+                c->el = 1;
+                c->spsel = m & 1;
+            }
+            c->excl_addr = 0;
+            *jumped = 1;
+            return 0;
+        }
+        if (op4) return a6_undef(c);
+        t = a6_x(c, rn);
+        if (opc == 0 || opc == 2) { /* BR, RET */
+            a6_branch(c, t);
+        } else if (opc == 1) { /* BLR */
+            c->x[30] = c->pc + 4;
+            a6_branch(c, t);
+        } else {
+            return a6_undef(c);
+        }
+        *jumped = 1;
+        return 0;
+    }
+    return a6_undef(c);
+}
+
+/* ---- system registers ---- */
+
+#define A6_ENC(op0, op1, crn, crm, op2) (((op0) << 14) | ((op1) << 11) | ((crn) << 7) | ((crm) << 3) | (op2))
+
+/* counter value (CNTVCT/CNTPCT): host nanoseconds at 1 GHz */
+static uint64_t a6_count(a6_cpu *c) { return c->clock ? c->clock(c->ud) : (uint64_t)c->icount; }
+
+/* Timer outputs at the current time: bit 0 the virtual timer (PPI 27) asserts, bit 1 the physical
+   EL1 timer (PPI 30). */
+int a6_timer_lines(a6_cpu *c) {
+    uint64_t now = a6_count(c);
+    int r = 0;
+    uint64_t vc = c->sr[A6_SR_CNTV_CTL], pc = c->sr[A6_SR_CNTP_CTL];
+    if ((vc & 1) && !(vc & 2) && now - c->sr[A6_SR_CNTVOFF] >= c->sr[A6_SR_CNTV_CVAL]) r |= 1;
+    if ((pc & 1) && !(pc & 2) && now >= c->sr[A6_SR_CNTP_CVAL]) r |= 2;
+    return r;
+}
+
+/* nanoseconds until the next timer expiry (0 = due), or -1 when none is armed and unmasked */
+int64_t a6_timer_next(a6_cpu *c) {
+    uint64_t now = a6_count(c);
+    int64_t best = -1;
+    uint64_t vc = c->sr[A6_SR_CNTV_CTL], pc = c->sr[A6_SR_CNTP_CTL];
+    if ((vc & 1) && !(vc & 2)) {
+        uint64_t v = now - c->sr[A6_SR_CNTVOFF];
+        int64_t d = v >= c->sr[A6_SR_CNTV_CVAL] ? 0 : (int64_t)(c->sr[A6_SR_CNTV_CVAL] - v);
+        best = d;
+    }
+    if ((pc & 1) && !(pc & 2)) {
+        int64_t d = now >= c->sr[A6_SR_CNTP_CVAL] ? 0 : (int64_t)(c->sr[A6_SR_CNTP_CVAL] - now);
+        if (best < 0 || d < best) best = d;
+    }
+    return best;
+}
+
+static int a6_sr_index(uint32_t enc) {
+    switch (enc) {
+    case A6_ENC(3, 0, 1, 0, 0): return A6_SR_SCTLR;
+    case A6_ENC(3, 0, 2, 0, 2): return A6_SR_TCR;
+    case A6_ENC(3, 0, 2, 0, 0): return A6_SR_TTBR0;
+    case A6_ENC(3, 0, 2, 0, 1): return A6_SR_TTBR1;
+    case A6_ENC(3, 0, 10, 2, 0): return A6_SR_MAIR;
+    case A6_ENC(3, 0, 10, 3, 0): return A6_SR_AMAIR;
+    case A6_ENC(3, 0, 12, 0, 0): return A6_SR_VBAR;
+    case A6_ENC(3, 0, 4, 0, 1): return A6_SR_ELR;
+    case A6_ENC(3, 0, 4, 0, 0): return A6_SR_SPSR;
+    case A6_ENC(3, 0, 5, 2, 0): return A6_SR_ESR;
+    case A6_ENC(3, 0, 6, 0, 0): return A6_SR_FAR;
+    case A6_ENC(3, 0, 5, 1, 0): return A6_SR_AFSR0;
+    case A6_ENC(3, 0, 5, 1, 1): return A6_SR_AFSR1;
+    case A6_ENC(3, 0, 7, 4, 0): return A6_SR_PAR;
+    case A6_ENC(3, 0, 13, 0, 1): return A6_SR_CONTEXTIDR;
+    case A6_ENC(3, 3, 13, 0, 2): return A6_SR_TPIDR0;
+    case A6_ENC(3, 0, 13, 0, 4): return A6_SR_TPIDR1;
+    case A6_ENC(3, 3, 13, 0, 3): return A6_SR_TPIDRRO0;
+    case A6_ENC(3, 0, 1, 0, 2): return A6_SR_CPACR;
+    case A6_ENC(3, 0, 14, 1, 0): return A6_SR_CNTKCTL;
+    case A6_ENC(3, 3, 14, 3, 1): return A6_SR_CNTV_CTL;
+    case A6_ENC(3, 3, 14, 3, 2): return A6_SR_CNTV_CVAL;
+    case A6_ENC(3, 3, 14, 2, 1): return A6_SR_CNTP_CTL;
+    case A6_ENC(3, 3, 14, 2, 2): return A6_SR_CNTP_CVAL;
+    case A6_ENC(2, 0, 0, 2, 2): return A6_SR_MDSCR;
+    case A6_ENC(3, 2, 0, 0, 0): return A6_SR_CSSELR;
+    case A6_ENC(3, 4, 4, 3, 0): return A6_SR_SPSR_IRQ;
+    case A6_ENC(3, 0, 12, 1, 1): return A6_SR_DISR;
+    case A6_ENC(3, 3, 9, 14, 0): return A6_SR_PMUSERENR;
+    default: return -1;
+    }
+}
+
+/* the feature ID registers: what this CPU offers (and so what Linux and user space may use) */
+static int a6_id_reg(uint32_t enc, uint64_t *v) {
+    if ((enc >> 7) != (uint32_t)(A6_ENC(3, 0, 0, 0, 0) >> 7) || ((enc >> 3) & 15) > 7) return 0;
+    switch (enc) {
+    case A6_ENC(3, 0, 0, 0, 0): *v = 0x000f0510ULL; break;     /* MIDR: implementer 0 (software), architecture 0xf */
+    case A6_ENC(3, 0, 0, 0, 5): *v = 0x80000000ULL; break;     /* MPIDR: uniprocessor bit clear, Aff 0 */
+    case A6_ENC(3, 0, 0, 0, 6): *v = 0; break;                 /* REVIDR */
+    case A6_ENC(3, 0, 0, 4, 0): *v = 0x1100000001000011ULL; break; /* PFR0: EL0/EL1 AArch64 only, FP+AdvSIMD, GICv3 sysregs, CSV2/CSV3 (no speculation) */
+    case A6_ENC(3, 0, 0, 5, 0): *v = 0x0000000000000006ULL; break; /* DFR0: debug v8, no PMU */
+    case A6_ENC(3, 0, 0, 6, 0): *v = 0x0000000000010000ULL; break; /* ISAR0: CRC32 */
+    case A6_ENC(3, 0, 0, 6, 1): *v = 0; break;                 /* ISAR1: no PAuth, no LRCPC */
+    case A6_ENC(3, 0, 0, 7, 0): *v = 0x000000000f000005ULL; break; /* MMFR0: 48-bit PA, 8-bit ASID, 4K granule only */
+    case A6_ENC(3, 0, 0, 7, 1): *v = 0x100000; break;          /* MMFR1: PAN, no VHE, no HAFDBS */
+    case A6_ENC(3, 0, 0, 7, 2): *v = 0; break;
+    default: *v = 0; break;
+    }
+    return 1;
+}
+
+static int a6_sys_trap(a6_cpu *c, uint32_t in) {
+    /* EC 0x18 with the ISS of the MSR/MRS: Linux emulates ID-register reads from EL0 this way */
+    uint32_t op0 = (in >> 19) & 3, op1 = (in >> 16) & 7, crn = (in >> 12) & 15, crm = (in >> 8) & 15,
+             op2 = (in >> 5) & 7, rt = in & 31, rd = (in >> 21) & 1;
+    return a6_sync(c, A6_EC_SYS, (op0 << 20) | (op2 << 17) | (op1 << 14) | (crn << 10) | (rt << 5) | (crm << 1) | rd, 0, 0);
+}
+
+static int a6_fp_off(a6_cpu *c) {
+    int fpen = (int)((c->sr[A6_SR_CPACR] >> 20) & 3);
+    return fpen == 0 || fpen == 2 || (fpen == 1 && c->el == 0);
+}
+
+/* MRS (rd = 1) / MSR register */
+static int a6_msr_mrs(a6_cpu *c, uint32_t in) {
+    uint32_t enc = (in >> 5) & 0xffff;
+    int rd = (in >> 21) & 1, rt = in & 31, idx;
+    uint64_t v = rd ? 0 : a6_x(c, rt);
+    if (c->el == 0) {
+        /* what EL0 may touch */
+        uint64_t kc = c->sr[A6_SR_CNTKCTL];
+        int ok = 0;
+        if (enc == A6_ENC(3, 3, 4, 2, 0) || enc == A6_ENC(3, 3, 13, 0, 2)) ok = 1;          /* NZCV, TPIDR_EL0 */
+        else if (enc == A6_ENC(3, 3, 13, 0, 3) && rd) ok = 1;                                 /* TPIDRRO_EL0 */
+        else if (enc == A6_ENC(3, 3, 4, 4, 0) || enc == A6_ENC(3, 3, 4, 4, 1)) {             /* FPCR, FPSR */
+            if (a6_fp_off(c)) return a6_sync(c, A6_EC_FP, 0x1e00000, 0, 0);
+            ok = 1;
+        } else if (enc == A6_ENC(3, 3, 4, 2, 1)) ok = (c->sr[A6_SR_SCTLR] >> 9) & 1;         /* DAIF: UMA */
+        else if (enc == A6_ENC(3, 3, 0, 0, 1)) ok = rd && ((c->sr[A6_SR_SCTLR] >> 15) & 1);  /* CTR_EL0: UCT */
+        else if (enc == A6_ENC(3, 3, 0, 0, 7)) ok = rd;                                       /* DCZID_EL0 */
+        else if (enc == A6_ENC(3, 3, 14, 0, 0)) ok = rd && (kc & 3);                          /* CNTFRQ */
+        else if (enc == A6_ENC(3, 3, 14, 0, 2) || enc == A6_ENC(3, 3, 14, 0, 6)) ok = rd && ((kc >> 1) & 1);
+        else if (enc == A6_ENC(3, 3, 14, 0, 1) || enc == A6_ENC(3, 3, 14, 0, 5)) ok = rd && (kc & 1);
+        if (!ok) {
+            if (rd && (enc >> 14) == 3) return a6_sys_trap(c, in);
+            return a6_undef(c);
+        }
+    }
+    if (rd && a6_id_reg(enc, &v)) {
+        a6_setx(c, rt, 1, v);
+        return 0;
+    }
+    switch (enc) {
+    case A6_ENC(3, 3, 4, 2, 0): /* NZCV */
+        if (rd) v = c->nzcv;
+        else c->nzcv = (uint32_t)v & 0xf0000000u;
+        break;
+    case A6_ENC(3, 3, 4, 2, 1): /* DAIF */
+        if (rd) v = c->daif;
+        else c->daif = (uint32_t)v & 0x3c0u;
+        break;
+    case A6_ENC(3, 3, 4, 4, 0): /* FPCR */
+        if (rd) v = c->fpcr;
+        else c->fpcr = (uint32_t)v & 0x07ff9f00u;
+        break;
+    case A6_ENC(3, 3, 4, 4, 1): /* FPSR */
+        if (rd) v = c->fpsr;
+        else c->fpsr = (uint32_t)v & 0xf800009fu;
+        break;
+    case A6_ENC(3, 0, 4, 1, 0): /* SP_EL0 */
+        if (c->el == 1 && c->spsel == 0) return a6_undef(c);
+        if (rd) v = c->sp[0];
+        else c->sp[0] = v;
+        break;
+    case A6_ENC(3, 0, 4, 2, 0): /* SPSel */
+        if (rd) v = (uint64_t)c->spsel;
+        else c->spsel = (int)(v & 1);
+        break;
+    case A6_ENC(3, 0, 4, 2, 3): /* PAN */
+        if (rd) v = c->pan ? 0x400000u : 0;
+        else c->pan = (int)((v >> 22) & 1);
+        break;
+    case A6_ENC(3, 0, 4, 2, 2): /* CurrentEL */
+        if (!rd) return a6_undef(c);
+        v = (uint64_t)c->el << 2;
+        break;
+    case A6_ENC(3, 0, 12, 1, 0): /* ISR_EL1 */
+        if (!rd) return a6_undef(c);
+        v = (c->irq ? 0x80u : 0) | (c->fiq ? 0x40u : 0);
+        break;
+    case A6_ENC(3, 3, 0, 0, 1): /* CTR_EL0: 64-byte lines, PIPT icache, DIC/IDC clear */
+        if (!rd) return a6_undef(c);
+        v = 0x8444c004ULL;
+        break;
+    case A6_ENC(3, 3, 0, 0, 7): /* DCZID_EL0: DC ZVA on 64-byte blocks */
+        if (!rd) return a6_undef(c);
+        v = 4;
+        break;
+    case A6_ENC(3, 1, 0, 0, 0): /* CCSIDR */
+        if (!rd) return a6_undef(c);
+        v = 0x700fe01aULL; /* 64-byte lines, 4 ways, 128 sets: any plausible geometry */
+        break;
+    case A6_ENC(3, 1, 0, 0, 1): /* CLIDR: one level, separate I and D */
+        if (!rd) return a6_undef(c);
+        v = 0x09200003ULL;
+        break;
+    case A6_ENC(3, 3, 14, 0, 0): /* CNTFRQ */
+        if (!rd) return a6_undef(c);
+        v = 1000000000ULL;
+        break;
+    case A6_ENC(3, 3, 14, 0, 1):
+    case A6_ENC(3, 3, 14, 0, 5): /* CNTPCT(SS) */
+        if (!rd) return a6_undef(c);
+        v = a6_count(c);
+        break;
+    case A6_ENC(3, 3, 14, 0, 2):
+    case A6_ENC(3, 3, 14, 0, 6): /* CNTVCT(SS) */
+        if (!rd) return a6_undef(c);
+        v = a6_count(c) - c->sr[A6_SR_CNTVOFF];
+        break;
+    case A6_ENC(3, 3, 14, 3, 0): /* CNTV_TVAL */
+        if (rd) v = (uint64_t)(uint32_t)(c->sr[A6_SR_CNTV_CVAL] - (a6_count(c) - c->sr[A6_SR_CNTVOFF]));
+        else c->sr[A6_SR_CNTV_CVAL] = a6_count(c) - c->sr[A6_SR_CNTVOFF] + (uint64_t)(int64_t)(int32_t)(uint32_t)v;
+        if (!rd) c->timer_sync = 1;
+        break;
+    case A6_ENC(3, 3, 14, 2, 0): /* CNTP_TVAL */
+        if (rd) v = (uint64_t)(uint32_t)(c->sr[A6_SR_CNTP_CVAL] - a6_count(c));
+        else c->sr[A6_SR_CNTP_CVAL] = a6_count(c) + (uint64_t)(int64_t)(int32_t)(uint32_t)v;
+        if (!rd) c->timer_sync = 1;
+        break;
+    case A6_ENC(3, 3, 14, 3, 1):
+    case A6_ENC(3, 3, 14, 2, 1): { /* CNTx_CTL: ISTATUS is read-only */
+        int i = enc == A6_ENC(3, 3, 14, 3, 1) ? A6_SR_CNTV_CTL : A6_SR_CNTP_CTL;
+        if (rd) {
+            int lines;
+            uint64_t ctl = c->sr[i];
+            c->sr[i] = ctl & ~2ULL; /* ISTATUS ignores IMASK */
+            lines = a6_timer_lines(c);
+            c->sr[i] = ctl;
+            v = (ctl & 3) | ((lines & (i == A6_SR_CNTV_CTL ? 1 : 2)) ? 4 : 0);
+        } else {
+            c->sr[i] = v & 3;
+            c->timer_sync = 1;
+        }
+        break;
+    }
+    case A6_ENC(2, 0, 1, 0, 4): /* OSLAR_EL1 */
+        if (rd) return a6_undef(c);
+        c->sr[A6_SR_OSLSR] = (v & 1) ? 0xa : 0x8;
+        break;
+    case A6_ENC(2, 0, 1, 1, 4): /* OSLSR_EL1 */
+        if (!rd) return a6_undef(c);
+        v = c->sr[A6_SR_OSLSR] ? c->sr[A6_SR_OSLSR] : 0x8;
+        break;
+    default:
+        idx = a6_sr_index(enc);
+        if (idx >= 0) {
+            if (rd) {
+                v = c->sr[idx];
+            } else {
+                c->sr[idx] = v;
+                if (idx == A6_SR_CNTV_CVAL || idx == A6_SR_CNTP_CVAL) c->timer_sync = 1;
+                if (idx == A6_SR_SCTLR || idx == A6_SR_TCR || idx == A6_SR_TTBR0 || idx == A6_SR_TTBR1) a6_tlb_flush(c);
+            }
+            break;
+        }
+        /* GIC CPU interface (ICC_*: op0 3, op1 0, CRn 4 CRm 6 / CRn 12 CRm 8..12) and anything else */
+        if (c->sysreg && c->sysreg(c->ud, enc, !rd, &v) == 0) break;
+        /* debug (op0 2) and PMU (CRn 9) registers: RAZ/WI */
+        if ((enc >> 14) == 2 || ((enc >> 7) & 15) == 9) {
+            v = 0;
+            break;
+        }
+        snprintf(c->why, sizeof c->why, "%s s%u_%u_c%u_c%u_%u", rd ? "mrs" : "msr", enc >> 14, (enc >> 11) & 7,
+                 (enc >> 7) & 15, (enc >> 3) & 15, enc & 7);
+        return a6_undef(c);
+    }
+    if (rd) a6_setx(c, rt, 1, v);
+    return 0;
+}
+
+/* SYS instructions: DC, IC, TLBI, AT */
+static int a6_sys(a6_cpu *c, uint32_t in) {
+    int op1 = (in >> 16) & 7, crn = (in >> 12) & 15, crm = (in >> 8) & 15, op2 = (in >> 5) & 7, rt = in & 31;
+    uint64_t v = a6_x(c, rt);
+    if (crn == 7 && crm == 4 && op1 == 3 && op2 == 1) { /* DC ZVA */
+        uint64_t va = v & ~63ULL;
+        int k;
+        if (c->el == 0 && !((c->sr[A6_SR_SCTLR] >> 14) & 1)) return a6_sys_trap(c, in);
+        for (k = 0; k < 64; k += 8)
+            if (a6_wr(c, va + (uint64_t)k, 8, 0)) return 1;
+        return 0;
+    }
+    if (crn == 7 && (crm == 5 || crm == 1)) { /* IC IALLU(IS) / IVAU: code is decoded from memory each time */
+        if (c->el == 0 && !(op1 == 3 && ((c->sr[A6_SR_SCTLR] >> 26) & 1))) return a6_sys_trap(c, in);
+        return 0;
+    }
+    if (crn == 7 && crm == 8 && op1 == 0) { /* AT S1E1R/W, S1E0R/W */
+        uint64_t pa = 0;
+        int wok, fs;
+        if (c->el == 0) return a6_undef(c);
+        fs = a6_walk(c, v, (op2 & 1) ? A6_ACC_W : A6_ACC_R, (op2 & 2) ? 0 : 1, &pa, &wok);
+        c->sr[A6_SR_PAR] = fs ? (1ULL | ((uint64_t)fs << 1)) : ((pa & 0x0000fffffffff000ULL) | (0xffULL << 56));
+        return 0;
+    }
+    if (crn == 7) { /* DC by VA / set-way: no caches to maintain */
+        if (c->el == 0 && !(op1 == 3 && ((c->sr[A6_SR_SCTLR] >> 26) & 1))) return a6_sys_trap(c, in);
+        return 0;
+    }
+    if (crn == 8) { /* TLBI */
+        if (c->el == 0) return a6_undef(c);
+        a6_tlb_flush(c);
+        return 0;
+    }
+    return a6_undef(c);
+}
+
+/* system instruction class: hints, barriers, PSTATE, SYS, MSR/MRS */
+static int a6_system(a6_cpu *c, uint32_t in) {
+    int l = (in >> 21) & 1, op0 = (in >> 19) & 3, op1 = (in >> 16) & 7, crn = (in >> 12) & 15,
+        crm = (in >> 8) & 15, op2 = (in >> 5) & 7, rt = in & 31;
+    if (op0 == 0 && !l) {
+        if (crn == 2 && rt == 31) { /* hints */
+            int h = (crm << 3) | op2;
+            if (h == 3) { /* WFI */
+                if (c->el == 0 && !((c->sr[A6_SR_SCTLR] >> 16) & 1)) return a6_sync(c, A6_EC_WFX, 0x1e00000, 0, 0);
+                c->halted = 1;
+            }
+            /* NOP, YIELD, WFE, SEV(L), PAC and BTI hints (no PAuth/BTI here), CSDB...: no effect */
+            return 0;
+        }
+        if (crn == 3 && rt == 31) { /* barriers */
+            if (op2 == 2) c->excl_addr = 0; /* CLREX */
+            return 0;
+        }
+        if (crn == 4 && rt == 31) { /* MSR (immediate) */
+            if (c->el == 0) {
+                if (op1 == 3 && (op2 == 6 || op2 == 7) && ((c->sr[A6_SR_SCTLR] >> 9) & 1)) {
+                    /* EL0 DAIF access with SCTLR.UMA */
+                } else {
+                    return a6_undef(c);
+                }
+            }
+            if (op1 == 0 && op2 == 5) c->spsel = crm & 1;
+            else if (op1 == 3 && op2 == 6) c->daif |= (uint32_t)crm << 6;
+            else if (op1 == 3 && op2 == 7) c->daif &= ~((uint32_t)crm << 6);
+            else if (op1 == 0 && op2 == 4) { /* PAN */
+                c->pan = crm & 1;
+            } else if (op1 == 0 && op2 == 3) { /* UAO: not implemented (ID_AA64MMFR2 says so) */
+                return a6_undef(c);
+            } else {
+                return a6_undef(c);
+            }
+            return 0;
+        }
+        return a6_undef(c);
+    }
+    if (op0 == 1) {
+        if (l) return a6_undef(c); /* SYSL */
+        return a6_sys(c, in);
+    }
+    if (op0 >= 2) return a6_msr_mrs(c, in);
+    return a6_undef(c);
+}
+
+/* exception generation: SVC, HVC, SMC, BRK */
+static int a6_excgen(a6_cpu *c, uint32_t in, int *jumped) {
+    int opc = (in >> 21) & 7, ll = in & 3;
+    uint32_t imm = (in >> 5) & 0xffff;
+    if (opc == 0 && ll == 1) { /* SVC: preferred return is the next instruction */
+        a6_take(c, 0, c->pc + 4, ((uint32_t)A6_EC_SVC << 26) | (1u << 25) | imm, 0, 0);
+        *jumped = 1;
+        return 0;
+    }
+    if (opc == 0 && (ll == 2 || ll == 3)) { /* HVC, SMC: PSCI through the host */
+        if (c->el == 0 || !c->call) return a6_undef(c);
+        if (c->call(c->ud, ll == 3, c->x)) c->stop = 1;
+        return 0;
+    }
+    if (opc == 1 && ll == 0) { /* BRK */
+        return a6_sync(c, A6_EC_BRK, imm, 0, 0);
+    }
+    return a6_undef(c);
+}
+
+/* ---- loads and stores ---- */
+
+static int a6_fp_ld(a6_cpu *c, int t, uint64_t va, int bytes, int el);
+static int a6_fp_st(a6_cpu *c, int t, uint64_t va, int bytes, int el);
+static int a6_fp_trap(a6_cpu *c);
+static int a6_simd_ldst(a6_cpu *c, uint32_t in);
+
+/* load or store one integer register: SIZE log2 bytes, OPC as encoded (0 store, 1 load, 2/3 signed
+   loads to 64/32 bits) */
+static int a6_ldst_int(a6_cpu *c, int rt, uint64_t va, int size, int opc, int el) {
+    int n = 1 << size;
+    uint64_t v;
+    if (opc == 0) return a6_wr_el(c, va, n, a6_x(c, rt), el);
+    if (a6_rd_el(c, va, n, &v, el)) return 1;
+    if (opc == 1) {
+        a6_setx(c, rt, 1, v);
+    } else {
+        int sh = 64 - 8 * n;
+        v = (uint64_t)((int64_t)(v << sh) >> sh);
+        a6_setx(c, rt, opc == 2, v);
+    }
+    return 0;
+}
+
+static int a6_ldst(a6_cpu *c, uint32_t in) {
+    int size = (int)(in >> 30), vbit = (in >> 26) & 1, rt = in & 31, rn = (in >> 5) & 31;
+    if ((in & 0x3b000000u) == 0x18000000u) { /* load literal */
+        int opc = (int)(in >> 30);
+        int64_t off = (int64_t)((uint64_t)((in >> 5) & 0x7ffff) << 45) >> 43;
+        uint64_t va = c->pc + (uint64_t)off;
+        if (vbit) {
+            if (opc == 3) return a6_undef(c);
+            if (a6_fp_off(c)) return a6_fp_trap(c);
+            return a6_fp_ld(c, rt, va, 4 << opc, c->el);
+        }
+        if (opc == 3) return 0; /* PRFM */
+        if (opc == 2) return a6_ldst_int(c, rt, va, 2, 2, c->el);
+        return a6_ldst_int(c, rt, va, opc ? 3 : 2, 1, c->el);
+    }
+    if ((in & 0x3f000000u) == 0x08000000u) { /* exclusive and ordered */
+        int o2 = (in >> 23) & 1, l = (in >> 22) & 1, o1 = (in >> 21) & 1, rs = (in >> 16) & 31, rt2 = (in >> 10) & 31;
+        int n = 1 << size, tot = o1 ? 2 * n : n;
+        uint64_t va = a6_xsp(c, rn), pa = 0, v, v2;
+        if (vbit) return a6_undef(c);
+        if (o2 && o1) return a6_undef(c); /* CAS: no LSE */
+        if (o1 && size < 2) return a6_undef(c);
+        if (va & (uint64_t)(tot - 1)) return a6_fault(c, va, l ? A6_ACC_R : A6_ACC_W, A6_FS_ALIGN, 0);
+        if (o2) { /* LDAR / STLR (and the LO forms) */
+            if (l) return a6_ldst_int(c, rt, va, size, 1, c->el);
+            return a6_wr(c, va, n, a6_x(c, rt));
+        }
+        if (l) {
+            if (a6_va2pa(c, va, A6_ACC_R, &pa)) return 1;
+            if (a6_rd(c, va, n, &v)) return 1;
+            if (o1) {
+                if (a6_rd(c, va + (uint64_t)n, n, &v2)) return 1;
+                a6_setx(c, rt2, 1, v2);
+            }
+            a6_setx(c, rt, 1, v);
+            c->excl_addr = pa | 1;
+            return 0;
+        }
+        if (a6_va2pa(c, va, A6_ACC_W, &pa)) return 1;
+        if (c->excl_addr == (pa | 1)) {
+            if (o1) {
+                /* store both halves; probe the second first so a fault leaves memory unchanged */
+                if (a6_wr(c, va + (uint64_t)n, n, a6_x(c, rt2))) return 1;
+                if (a6_wr(c, va, n, a6_x(c, rt))) return 1;
+            } else {
+                if (a6_wr(c, va, n, a6_x(c, rt))) return 1;
+            }
+            a6_setx(c, rs, 0, 0);
+        } else {
+            a6_setx(c, rs, 0, 1);
+        }
+        c->excl_addr = 0;
+        return 0;
+    }
+    if ((in & 0x3a000000u) == 0x28000000u) { /* load/store pair */
+        int opc = (int)(in >> 30), l = (in >> 22) & 1, mode = (in >> 23) & 3, sc, n;
+        int64_t imm = (int64_t)((uint64_t)((in >> 15) & 0x7f) << 57) >> 57;
+        int rt2 = (in >> 10) & 31;
+        uint64_t base = a6_xsp(c, rn), va;
+        if (vbit) {
+            if (opc == 3) return a6_undef(c);
+            if (a6_fp_off(c)) return a6_fp_trap(c);
+            sc = 2 + opc;
+        } else {
+            if (opc == 3 || (opc == 1 && !l)) return a6_undef(c); /* STGP: no MTE */
+            sc = opc == 2 ? 3 : 2;
+        }
+        n = 1 << sc;
+        if (mode == 0 && !vbit && opc == 1) return a6_undef(c);
+        va = mode == 1 ? base : base + (uint64_t)(imm << sc);
+        if (vbit) {
+            if (l) {
+                if (a6_fp_ld(c, rt, va, n, c->el) || a6_fp_ld(c, rt2, va + (uint64_t)n, n, c->el)) return 1;
+            } else {
+                if (a6_fp_st(c, rt2, va + (uint64_t)n, n, c->el) || a6_fp_st(c, rt, va, n, c->el)) return 1;
+            }
+        } else if (l) {
+            uint64_t a, b;
+            if (a6_rd(c, va, n, &a) || a6_rd(c, va + (uint64_t)n, n, &b)) return 1;
+            if (opc == 1) {
+                a = (uint64_t)(int64_t)(int32_t)(uint32_t)a;
+                b = (uint64_t)(int64_t)(int32_t)(uint32_t)b;
+            }
+            a6_setx(c, rt, 1, a);
+            a6_setx(c, rt2, 1, b);
+        } else {
+            uint64_t a = a6_x(c, rt), b = a6_x(c, rt2);
+            if (a6_wr(c, va + (uint64_t)n, n, b) || a6_wr(c, va, n, a)) return 1;
+        }
+        if (mode == 1 || mode == 3) {
+            uint64_t nb = base + (uint64_t)(imm << sc);
+            if (rn == 31) *a6_spp(c) = nb;
+            else c->x[rn] = nb;
+        }
+        return 0;
+    }
+    if ((in & 0x3a000000u) == 0x38000000u) { /* load/store register */
+        int opc = (in >> 22) & 3, sc = size, el = c->el;
+        uint64_t base = a6_xsp(c, rn), va, wb = 0;
+        int dowb = 0, prfm = 0;
+        if (vbit) {
+            if (opc & 2) {
+                if (size) return a6_undef(c);
+                sc = 4;
+            }
+            if (a6_fp_off(c)) return a6_fp_trap(c);
+        } else {
+            if (size == 3 && opc == 2) prfm = 1;
+            else if (opc == 3 && size >= 2) return a6_undef(c);
+        }
+        if (in & (1u << 24)) { /* unsigned offset */
+            va = base + ((uint64_t)((in >> 10) & 0xfff) << sc);
+        } else if (in & (1u << 21)) {
+            int op4 = (in >> 10) & 3, opt = (in >> 13) & 7, s = (in >> 12) & 1;
+            if (op4 != 2 || !(opt & 2)) return a6_undef(c); /* atomics (no LSE), PAC loads */
+            va = base + a6_extend(a6_x(c, (in >> 16) & 31), opt, s ? sc : 0);
+        } else {
+            int op4 = (in >> 10) & 3;
+            int64_t imm = (int64_t)((uint64_t)((in >> 12) & 0x1ff) << 55) >> 55;
+            if (op4 == 0) {
+                va = base + (uint64_t)imm;
+            } else if (op4 == 2) { /* LDTR/STTR: EL0 permissions */
+                if (vbit) return a6_undef(c);
+                va = base + (uint64_t)imm;
+                el = 0;
+            } else {
+                if (prfm) return a6_undef(c);
+                va = op4 == 1 ? base : base + (uint64_t)imm;
+                wb = base + (uint64_t)imm;
+                dowb = 1;
+            }
+        }
+        if (prfm) return 0;
+        if (vbit) {
+            if (opc & 1) {
+                if (a6_fp_ld(c, rt, va, 1 << sc, el)) return 1;
+            } else if (a6_fp_st(c, rt, va, 1 << sc, el)) {
+                return 1;
+            }
+        } else if (a6_ldst_int(c, rt, va, sc, opc, el)) {
+            return 1;
+        }
+        if (dowb) {
+            if (rn == 31) *a6_spp(c) = wb;
+            else c->x[rn] = wb;
+        }
+        return 0;
+    }
+    if ((in & 0xbf000000u) == 0x0c000000u || (in & 0xbf000000u) == 0x0d000000u) {
+        /* AdvSIMD load/store multiple / single structures */
+        return a6_simd_ldst(c, in);
+    }
+    return a6_undef(c);
+}
+
+/* ---- floating point and AdvSIMD ---- */
+
+static uint64_t a6_d2u(double d) {
+    uint64_t u;
+    memcpy(&u, &d, 8);
+    return u;
+}
+
+static double a6_u2d(uint64_t u) {
+    double d;
+    memcpy(&d, &u, 8);
+    return d;
+}
+
+static uint64_t a6_f2u(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static float a6_u2f(uint64_t u) {
+    float f;
+    uint32_t w = (uint32_t)u;
+    memcpy(&f, &w, 4);
+    return f;
+}
+
+static int a6_fp_trap(a6_cpu *c) { return a6_sync(c, A6_EC_FP, 0x1e00000, 0, 0); }
+
+/* scalar register write: the low BYTES of Vt, the rest of the 128 bits cleared */
+static void a6_vset(a6_cpu *c, int t, uint64_t lo, uint64_t hi) {
+    c->v[2 * t] = lo;
+    c->v[2 * t + 1] = hi;
+}
+
+static int a6_fp_ld(a6_cpu *c, int t, uint64_t va, int bytes, int el) {
+    uint64_t lo = 0, hi = 0;
+    if (bytes == 16) {
+        if (a6_rd_el(c, va, 8, &lo, el) || a6_rd_el(c, va + 8, 8, &hi, el)) return 1;
+    } else if (a6_rd_el(c, va, bytes, &lo, el)) {
+        return 1;
+    }
+    a6_vset(c, t, lo, hi);
+    return 0;
+}
+
+static int a6_fp_st(a6_cpu *c, int t, uint64_t va, int bytes, int el) {
+    if (bytes == 16) {
+        if (a6_wr_el(c, va + 8, 8, c->v[2 * t + 1], el)) return 1;
+        return a6_wr_el(c, va, 8, c->v[2 * t], el);
+    }
+    return a6_wr_el(c, va, bytes, c->v[2 * t] & (bytes == 8 ? ~0ULL : ((1ULL << (8 * bytes)) - 1)), el);
+}
+
+/* element I of ESZ bytes in the 128-bit value Q[2] */
+static uint64_t a6_ge(const uint64_t *q, int esz, int i) {
+    int bit = i * esz * 8;
+    uint64_t w = q[bit >> 6];
+    if (esz == 8) return w;
+    return (w >> (bit & 63)) & ((1ULL << (esz * 8)) - 1);
+}
+
+static void a6_se(uint64_t *q, int esz, int i, uint64_t v) {
+    int bit = i * esz * 8;
+    uint64_t m;
+    if (esz == 8) {
+        q[bit >> 6] = v;
+        return;
+    }
+    m = ((1ULL << (esz * 8)) - 1) << (bit & 63);
+    q[bit >> 6] = (q[bit >> 6] & ~m) | ((v << (bit & 63)) & m);
+}
+
+static uint64_t a6_sx(uint64_t v, int esz) {
+    int sh = 64 - 8 * esz;
+    return esz == 8 ? v : (uint64_t)((int64_t)(v << sh) >> sh);
+}
+
+static uint64_t a6_emask(int esz) { return esz == 8 ? ~0ULL : (1ULL << (8 * esz)) - 1; }
+
+/* write a vector result: the high half cleared when !Q */
+static void a6_vres(a6_cpu *c, int d, const uint64_t *r, int q) {
+    c->v[2 * d] = r[0];
+    c->v[2 * d + 1] = q ? r[1] : 0;
+}
+
+/* ---- scalar floating point ---- */
+
+static int a6_isnan_d(double d) { return d != d; }
+
+static double a6_fpget(a6_cpu *c, int r, int dbl) {
+    if (dbl) return a6_u2d(c->v[2 * r]);
+    return (double)a6_u2f(c->v[2 * r]);
+}
+
+static void a6_fpset(a6_cpu *c, int r, int dbl, double v) {
+    if (dbl) {
+        a6_vset(c, r, a6_d2u(v), 0);
+    } else {
+        a6_vset(c, r, a6_f2u((float)v), 0);
+    }
+}
+
+static double a6_round(double x, int mode) {
+    /* 0 nearest even, 1 +inf, 2 -inf, 3 zero, 4 nearest away */
+    double f, d;
+    if (a6_isnan_d(x) || x - x != 0) return x; /* NaN, infinity */
+    switch (mode) {
+    case 1: return ceil(x);
+    case 2: return floor(x);
+    case 3: return x < 0 ? ceil(x) : floor(x);
+    case 4:
+        f = floor(x);
+        d = x - f;
+        return d >= 0.5 ? f + 1 : f;
+    default:
+        f = floor(x);
+        d = x - f;
+        if (d > 0.5) return f + 1;
+        if (d < 0.5) return f;
+        return (f / 2 == floor(f / 2)) ? f : f + 1;
+    }
+}
+
+static int a6_fpcr_rmode(a6_cpu *c) {
+    int r = (int)((c->fpcr >> 22) & 3);
+    return r == 0 ? 0 : r == 1 ? 1 : r == 2 ? 2 : 3;
+}
+
+/* FP -> integer with saturation (BITS 32/64, signed or not) */
+static uint64_t a6_fcvt_int(double x, int mode, int bits, int sgn) {
+    double r;
+    if (a6_isnan_d(x)) return 0;
+    r = a6_round(x, mode);
+    if (sgn) {
+        double lim = bits == 64 ? 9223372036854775808.0 : 2147483648.0;
+        if (r >= lim) return bits == 64 ? 0x7fffffffffffffffULL : 0x7fffffffULL;
+        if (r < -lim) return bits == 64 ? 0x8000000000000000ULL : 0x80000000ULL;
+        return bits == 64 ? (uint64_t)(int64_t)r : (uint64_t)(uint32_t)(int32_t)r;
+    }
+    if (r <= 0) return 0;
+    if (bits == 64) {
+        if (r >= 18446744073709551616.0) return ~0ULL;
+        if (r >= 9223372036854775808.0) return (uint64_t)(int64_t)(r - 9223372036854775808.0) + 0x8000000000000000ULL;
+        return (uint64_t)(int64_t)r;
+    }
+    if (r >= 4294967296.0) return 0xffffffffULL;
+    return (uint64_t)(int64_t)r;
+}
+
+static double a6_u64_to_d(uint64_t v) {
+    if ((int64_t)v >= 0) return (double)(int64_t)v;
+    /* halve with sticky bit so the conversion rounds once */
+    return 2.0 * (double)(int64_t)((v >> 1) | (v & 1));
+}
+
+static uint32_t a6_fcmp_flags(double a, double b) {
+    if (a6_isnan_d(a) || a6_isnan_d(b)) return A6_C | A6_V;
+    if (a == b) return A6_Z | A6_C;
+    if (a < b) return A6_N;
+    return A6_C;
+}
+
+static double a6_fmaxmin(double a, double b, int max, int nm) {
+    if (nm) {
+        if (a6_isnan_d(a) && !a6_isnan_d(b)) return b;
+        if (a6_isnan_d(b) && !a6_isnan_d(a)) return a;
+    }
+    if (a6_isnan_d(a)) return a;
+    if (a6_isnan_d(b)) return b;
+    if (a == 0 && b == 0) {
+        int sa = (int)(a6_d2u(a) >> 63), sb = (int)(a6_d2u(b) >> 63);
+        if (max) return sa && sb ? a : (sa ? b : a);
+        return sa ? a : b;
+    }
+    if (max) return a > b ? a : b;
+    return a < b ? a : b;
+}
+
+/* VFPExpandImm for FMOV (immediate) */
+static uint64_t a6_fpimm(int imm8, int dbl) {
+    int sign = imm8 >> 7, b6 = (imm8 >> 6) & 1, exp3 = (imm8 >> 4) & 3, frac = imm8 & 15;
+    if (dbl) {
+        uint64_t e = ((uint64_t)(!b6) << 10) | (b6 ? 0x3fcULL : 0) | (uint64_t)exp3;
+        return ((uint64_t)sign << 63) | (e << 52) | ((uint64_t)frac << 48);
+    } else {
+        uint64_t e = ((uint64_t)(!b6) << 7) | (b6 ? 0x7cULL : 0) | (uint64_t)exp3;
+        return ((uint64_t)sign << 31) | (e << 23) | ((uint64_t)frac << 19);
+    }
+}
+
+static int a6_fp_scalar(a6_cpu *c, uint32_t in) {
+    int type = (in >> 22) & 3, rd = in & 31, rn = (in >> 5) & 31, rm = (in >> 16) & 31, dbl = type == 1;
+    if ((in & 0x5f000000u) == 0x1f000000u) { /* 3 source */
+        int o1 = (in >> 21) & 1, o0 = (in >> 15) & 1, ra = (in >> 10) & 31;
+        double a, n, m, r;
+        if (type > 1) return a6_undef(c);
+        n = a6_fpget(c, rn, dbl);
+        m = a6_fpget(c, rm, dbl);
+        a = a6_fpget(c, ra, dbl);
+        if (o0) n = -n;
+        if (o1) a = -a;
+        r = a + n * m;
+        a6_fpset(c, rd, dbl, r);
+        return 0;
+    }
+    if (!(in & (1u << 21))) { /* conversion between FP and fixed point */
+        int sf = (int)(in >> 31), rmode = (in >> 19) & 3, op = (in >> 16) & 7, fbits = 64 - ((in >> 10) & 63);
+        double scale = 1;
+        int k;
+        if (type > 1) return a6_undef(c);
+        for (k = 0; k < fbits; k++) scale *= 2;
+        if (rmode == 0 && (op == 2 || op == 3)) {
+            uint64_t v = a6_x(c, rn);
+            double x;
+            if (!sf) v &= 0xffffffffULL;
+            if (op == 2) x = sf ? (double)(int64_t)v : (double)(int32_t)(uint32_t)v;
+            else x = a6_u64_to_d(v);
+            a6_fpset(c, rd, dbl, x / scale);
+            return 0;
+        }
+        if (rmode == 3 && (op == 0 || op == 1)) {
+            a6_setx(c, rd, sf, a6_fcvt_int(a6_fpget(c, rn, dbl) * scale, 3, sf ? 64 : 32, op == 0));
+            return 0;
+        }
+        return a6_undef(c);
+    }
+    switch ((in >> 10) & 3) {
+    case 1: { /* FCCMP */
+        int cond = (in >> 12) & 15;
+        if (type > 1) return a6_undef(c);
+        if (a6_cond(c, cond)) c->nzcv = a6_fcmp_flags(a6_fpget(c, rn, dbl), a6_fpget(c, rm, dbl));
+        else c->nzcv = (in & 15) << 28;
+        return 0;
+    }
+    case 2: { /* 2 source */
+        int op = (in >> 12) & 15;
+        double a, b, r;
+        if (type > 1) return a6_undef(c);
+        a = a6_fpget(c, rn, dbl);
+        b = a6_fpget(c, rm, dbl);
+        switch (op) {
+        case 0: r = a * b; break;
+        case 1: r = a / b; break;
+        case 2: r = a + b; break;
+        case 3: r = a - b; break;
+        case 4: r = a6_fmaxmin(a, b, 1, 0); break;
+        case 5: r = a6_fmaxmin(a, b, 0, 0); break;
+        case 6: r = a6_fmaxmin(a, b, 1, 1); break;
+        case 7: r = a6_fmaxmin(a, b, 0, 1); break;
+        case 8: r = -(a * b); break;
+        default: return a6_undef(c);
+        }
+        if (!dbl) r = (double)(float)r;
+        a6_fpset(c, rd, dbl, r);
+        return 0;
+    }
+    case 3: { /* FCSEL */
+        int cond = (in >> 12) & 15;
+        if (type > 1) return a6_undef(c);
+        a6_vset(c, rd, c->v[2 * (a6_cond(c, cond) ? rn : rm)] & (dbl ? ~0ULL : 0xffffffffULL), 0);
+        return 0;
+    }
+    default: break;
+    }
+    if (in & (1u << 12)) { /* FMOV (immediate) */
+        if (type > 1) return a6_undef(c);
+        a6_vset(c, rd, a6_fpimm((in >> 13) & 0xff, dbl), 0);
+        return 0;
+    }
+    if (in & (1u << 13)) { /* FCMP / FCMPE */
+        double a, b;
+        if (type > 1) return a6_undef(c);
+        a = a6_fpget(c, rn, dbl);
+        b = (in & 8) ? 0.0 : a6_fpget(c, rm, dbl);
+        c->nzcv = a6_fcmp_flags(a, b);
+        return 0;
+    }
+    if (in & (1u << 14)) { /* 1 source */
+        int op = (in >> 15) & 63;
+        double a;
+        if (op == 4 || op == 5 || op == 7) { /* FCVT between precisions (half: 7 / type 3) */
+            if (type == 3 || op == 7) return a6_undef(c);
+            a = a6_fpget(c, rn, dbl);
+            a6_fpset(c, rd, op == 5, a);
+            return 0;
+        }
+        if (type > 1) return a6_undef(c);
+        a = a6_fpget(c, rn, dbl);
+        switch (op) {
+        case 0: a6_vset(c, rd, c->v[2 * rn] & (dbl ? ~0ULL : 0xffffffffULL), 0); return 0; /* FMOV */
+        case 1: a6_vset(c, rd, (c->v[2 * rn] & (dbl ? ~0ULL : 0xffffffffULL)) & (dbl ? ~(1ULL << 63) : ~(1ULL << 31)), 0); return 0;
+        case 2: a6_vset(c, rd, (c->v[2 * rn] & (dbl ? ~0ULL : 0xffffffffULL)) ^ (dbl ? 1ULL << 63 : 1ULL << 31), 0); return 0;
+        case 3: a6_fpset(c, rd, dbl, sqrt(a)); return 0;
+        case 8: a6_fpset(c, rd, dbl, a6_round(a, 0)); return 0;  /* FRINTN */
+        case 9: a6_fpset(c, rd, dbl, a6_round(a, 1)); return 0;  /* FRINTP */
+        case 10: a6_fpset(c, rd, dbl, a6_round(a, 2)); return 0; /* FRINTM */
+        case 11: a6_fpset(c, rd, dbl, a6_round(a, 3)); return 0; /* FRINTZ */
+        case 12: a6_fpset(c, rd, dbl, a6_round(a, 4)); return 0; /* FRINTA */
+        case 14:
+        case 15: a6_fpset(c, rd, dbl, a6_round(a, a6_fpcr_rmode(c))); return 0; /* FRINTX/I */
+        default: return a6_undef(c);
+        }
+    }
+    if (((in >> 10) & 63) == 0) { /* conversion between FP and integer */
+        int sf = (int)(in >> 31), rmode = (in >> 19) & 3, op = (in >> 16) & 7;
+        if (op == 6 || op == 7) { /* FMOV between general and FP registers */
+            if (type == 2 && rmode == 1 && sf) { /* top half: V.D[1] */
+                if (op == 6) a6_setx(c, rd, 1, c->v[2 * rn + 1]);
+                else c->v[2 * rd + 1] = a6_x(c, rn);
+                return 0;
+            }
+            if (rmode != 0 || (sf != (type == 1)) || type > 1) return a6_undef(c);
+            if (op == 6) a6_setx(c, rd, sf, c->v[2 * rn]);
+            else a6_vset(c, rd, sf ? a6_x(c, rn) : (a6_x(c, rn) & 0xffffffffULL), 0);
+            return 0;
+        }
+        if (type > 1) return a6_undef(c);
+        if (op == 2 || op == 3) { /* SCVTF / UCVTF */
+            uint64_t v = a6_x(c, rn);
+            double x;
+            if (rmode) return a6_undef(c);
+            if (!sf) v &= 0xffffffffULL;
+            if (op == 2) {
+                if (sf) {
+                    x = (double)(int64_t)v;
+                    if (!dbl) {
+                        /* int64 -> float needs one rounding: go through the unsigned helper path */
+                        float f = (float)(int64_t)v;
+                        a6_vset(c, rd, a6_f2u(f), 0);
+                        return 0;
+                    }
+                } else {
+                    x = (double)(int32_t)(uint32_t)v;
+                }
+            } else {
+                if (!dbl && sf) {
+                    float f = (int64_t)v >= 0 ? (float)(int64_t)v : 2.0f * (float)(int64_t)((v >> 1) | (v & 1));
+                    a6_vset(c, rd, a6_f2u(f), 0);
+                    return 0;
+                }
+                x = a6_u64_to_d(v);
+            }
+            a6_fpset(c, rd, dbl, x);
+            return 0;
+        }
+        { /* FCVT{N,P,M,Z}{S,U}, FCVTA{S,U} */
+            int mode, sgn;
+            if (op == 0 || op == 1) {
+                mode = rmode == 0 ? 0 : rmode == 1 ? 1 : rmode == 2 ? 2 : 3;
+                sgn = op == 0;
+            } else if ((op == 4 || op == 5) && rmode == 0) {
+                mode = 4;
+                sgn = op == 4;
+            } else {
+                return a6_undef(c);
+            }
+            a6_setx(c, rd, sf, a6_fcvt_int(a6_fpget(c, rn, dbl), mode, sf ? 64 : 32, sgn));
+            return 0;
+        }
+    }
+    return a6_undef(c);
+}
+
+/* ---- AdvSIMD ---- */
+
+static int a6_simd_ldst(a6_cpu *c, uint32_t in) {
+    int q = (in >> 30) & 1, l = (in >> 22) & 1, post = (in >> 23) & 1, rm = (in >> 16) & 31, rn = (in >> 5) & 31;
+    int rt = in & 31, single = (in >> 24) & 1;
+    uint64_t base = a6_xsp(c, rn), va = base;
+    int total = 0;
+    if (a6_fp_off(c)) return a6_fp_trap(c);
+    if (!single) {
+        int opc = (in >> 12) & 15, size = (in >> 10) & 3, esz = 1 << size, rpt, selem, nel, r, e, s;
+        switch (opc) {
+        case 0: rpt = 1; selem = 4; break;
+        case 2: rpt = 4; selem = 1; break;
+        case 4: rpt = 1; selem = 3; break;
+        case 6: rpt = 3; selem = 1; break;
+        case 7: rpt = 1; selem = 1; break;
+        case 8: rpt = 1; selem = 2; break;
+        case 10: rpt = 2; selem = 1; break;
+        default: return a6_undef(c);
+        }
+        if (size == 3 && !q && selem > 1) return a6_undef(c);
+        nel = (q ? 16 : 8) / esz;
+        for (r = 0; r < rpt; r++) {
+            uint64_t tmp[4][2];
+            for (s = 0; s < selem; s++) {
+                int t = (rt + r + s) & 31;
+                tmp[s][0] = c->v[2 * t];
+                tmp[s][1] = c->v[2 * t + 1];
+            }
+            for (e = 0; e < nel; e++) {
+                for (s = 0; s < selem; s++) {
+                    uint64_t v;
+                    if (l) {
+                        if (a6_rd(c, va, esz, &v)) return 1;
+                        a6_se(tmp[s], esz, e, v);
+                    } else if (a6_wr(c, va, esz, a6_ge(tmp[s], esz, e))) {
+                        return 1;
+                    }
+                    va += (uint64_t)esz;
+                }
+            }
+            if (l) {
+                for (s = 0; s < selem; s++) {
+                    int t = (rt + r + s) & 31;
+                    a6_vres(c, t, tmp[s], q);
+                }
+            }
+        }
+        total = (int)(va - base);
+    } else {
+        int opc = (in >> 13) & 7, s = (in >> 12) & 1, size = (in >> 10) & 3, selem = (((in >> 13) & 1) << 1 | ((in >> 21) & 1)) + 1;
+        int scale = opc >> 1, idx, k, esz;
+        if (scale == 3) { /* LDnR: load and replicate */
+            int r2;
+            if (!l || s) return a6_undef(c);
+            esz = 1 << size;
+            for (k = 0; k < selem; k++) {
+                uint64_t v, res[2] = {0, 0};
+                int e, t = (rt + k) & 31;
+                if (a6_rd(c, va, esz, &v)) return 1;
+                for (e = 0; e < 16 / esz; e++) a6_se(res, esz, e, v);
+                a6_vres(c, t, res, q);
+                va += (uint64_t)esz;
+            }
+            (void)r2;
+            total = (int)(va - base);
+        } else {
+            if (scale == 0) {
+                idx = (q << 3) | (s << 2) | size;
+            } else if (scale == 1) {
+                if (size & 1) return a6_undef(c);
+                idx = (q << 2) | (s << 1) | (size >> 1);
+            } else {
+                if (size & 2) return a6_undef(c);
+                if (size & 1) {
+                    if (s) return a6_undef(c);
+                    scale = 3;
+                    idx = q;
+                } else {
+                    idx = (q << 1) | s;
+                }
+            }
+            esz = 1 << scale;
+            for (k = 0; k < selem; k++) {
+                int t = (rt + k) & 31;
+                uint64_t v;
+                if (l) {
+                    uint64_t res[2];
+                    if (a6_rd(c, va, esz, &v)) return 1;
+                    res[0] = c->v[2 * t];
+                    res[1] = c->v[2 * t + 1];
+                    a6_se(res, esz, idx, v);
+                    c->v[2 * t] = res[0];
+                    c->v[2 * t + 1] = res[1];
+                } else {
+                    if (a6_wr(c, va, esz, a6_ge(&c->v[2 * t], esz, idx))) return 1;
+                }
+                va += (uint64_t)esz;
+            }
+            total = (int)(va - base);
+        }
+    }
+    if (post) {
+        uint64_t nb = base + (rm == 31 ? (uint64_t)total : c->x[rm]);
+        if (rn == 31) *a6_spp(c) = nb;
+        else c->x[rn] = nb;
+    }
+    return 0;
+}
+
+/* AdvSIMD modified immediate (MOVI, MVNI, ORR, BIC, FMOV vector) */
+static int a6_simd_modimm(a6_cpu *c, uint32_t in) {
+    int q = (in >> 30) & 1, op = (in >> 29) & 1, cmode = (in >> 12) & 15, rd = in & 31;
+    uint64_t imm8 = (((in >> 16) & 7) << 5) | ((in >> 5) & 31), imm = 0, r[2];
+    int i;
+    switch (cmode >> 1) {
+    case 0: imm = imm8 | (imm8 << 32); break;
+    case 1: imm = (imm8 << 8) | (imm8 << 40); break;
+    case 2: imm = (imm8 << 16) | (imm8 << 48); break;
+    case 3: imm = (imm8 << 24) | (imm8 << 56); break;
+    case 4: imm = (imm8 | (imm8 << 16)) * 0x0000000100000001ULL; break;
+    case 5: imm = ((imm8 << 8) | (imm8 << 24)) * 0x0000000100000001ULL; break;
+    case 6:
+        if (cmode & 1) imm = ((imm8 << 16) | 0xffff) * 0x0000000100000001ULL;
+        else imm = ((imm8 << 8) | 0xff) * 0x0000000100000001ULL;
+        break;
+    default:
+        if (!(cmode & 1)) {
+            if (!op) {
+                imm = imm8 * 0x0101010101010101ULL;
+            } else {
+                for (i = 0; i < 8; i++)
+                    if (imm8 & (1u << i)) imm |= 0xffULL << (8 * i);
+            }
+        } else if (!op) { /* FMOV vector, single */
+            imm = a6_fpimm((int)imm8, 0) * 0x0000000100000001ULL;
+        } else { /* FMOV vector, double */
+            if (!q) return a6_undef(c);
+            imm = a6_fpimm((int)imm8, 1);
+        }
+        break;
+    }
+    r[0] = c->v[2 * rd];
+    r[1] = c->v[2 * rd + 1];
+    if (cmode < 12 && (cmode & 1)) { /* ORR / BIC (immediate) */
+        if (op) {
+            r[0] &= ~imm;
+            r[1] &= ~imm;
+        } else {
+            r[0] |= imm;
+            r[1] |= imm;
+        }
+    } else if (cmode == 15 || cmode == 14) {
+        r[0] = imm;
+        r[1] = imm;
+    } else { /* MOVI / MVNI */
+        if (op) imm = ~imm;
+        r[0] = imm;
+        r[1] = imm;
+    }
+    a6_vres(c, rd, r, q);
+    return 0;
+}
+
+static uint64_t a6_sat(int64_t v, int esz, int sgn) {
+    if (sgn) {
+        int64_t mx = esz == 8 ? (int64_t)0x7fffffffffffffffULL : (int64_t)((1ULL << (8 * esz - 1)) - 1), mn = -mx - 1;
+        if (v > mx) v = mx;
+        if (v < mn) v = mn;
+        return (uint64_t)v & a6_emask(esz);
+    }
+    if (v < 0) return 0;
+    if (esz < 8 && (uint64_t)v > a6_emask(esz)) return a6_emask(esz);
+    return (uint64_t)v;
+}
+
+/* one element of a three-same integer operation; *ok = 0 when unimplemented */
+static uint64_t a6_3same_el(int u, int opc, int esz, uint64_t a, uint64_t b, uint64_t d, int *ok) {
+    uint64_t m = a6_emask(esz);
+    int64_t sa = (int64_t)a6_sx(a, esz), sb = (int64_t)a6_sx(b, esz);
+    switch (opc) {
+    case 0x01: return u ? a6_sat((int64_t)(a + b), esz, 0) & m : a6_sat(sa + sb, esz, 1); /* UQADD/SQADD (esz < 8) */
+    case 0x05: return u ? (a >= b ? (a - b) & m : 0) : a6_sat(sa - sb, esz, 1);             /* UQSUB/SQSUB */
+    case 0x06: return (u ? a > b : sa > sb) ? m : 0;            /* CMHI / CMGT */
+    case 0x07: return (u ? a >= b : sa >= sb) ? m : 0;          /* CMHS / CMGE */
+    case 0x08: { /* USHL / SSHL by signed byte */
+        int sh = (int)(int8_t)(uint8_t)b;
+        if (sh >= 0) return sh >= 8 * esz ? 0 : (a << sh) & m;
+        sh = -sh;
+        if (u) return sh >= 8 * esz ? 0 : a >> sh;
+        return (uint64_t)(sa >> (sh >= 8 * esz ? 8 * esz - 1 : sh)) & m;
+    }
+    case 0x0c: return u ? (a > b ? a : b) : (uint64_t)(sa > sb ? sa : sb) & m; /* UMAX/SMAX */
+    case 0x0d: return u ? (a < b ? a : b) : (uint64_t)(sa < sb ? sa : sb) & m; /* UMIN/SMIN */
+    case 0x0e: return u ? (a > b ? a - b : b - a) & m : (uint64_t)(sa > sb ? sa - sb : sb - sa) & m; /* UABD/SABD */
+    case 0x0f: return (d + (u ? (a > b ? a - b : b - a) : (uint64_t)(sa > sb ? sa - sb : sb - sa))) & m; /* UABA/SABA */
+    case 0x10: return u ? (a - b) & m : (a + b) & m;             /* SUB / ADD */
+    case 0x11: return u ? (a == b ? m : 0) : ((a & b) ? m : 0);  /* CMEQ / CMTST */
+    case 0x12: return u ? (d - a * b) & m : (d + a * b) & m;     /* MLS / MLA */
+    case 0x13: {                                                  /* PMUL / MUL */
+        if (!u) return (a * b) & m;
+        {
+            uint64_t r = 0;
+            int i;
+            for (i = 0; i < 8; i++)
+                if (b & (1ULL << i)) r ^= a << i;
+            return r & m;
+        }
+    }
+    default: *ok = 0; return 0;
+    }
+}
+
+static double a6_fel(uint64_t v, int dbl) { return dbl ? a6_u2d(v) : (double)a6_u2f(v); }
+static uint64_t a6_fbits(double d, int dbl) { return dbl ? a6_d2u(d) : a6_f2u((float)d); }
+
+/* AdvSIMD three same: vector (scalar = 0) or scalar */
+static int a6_simd_3same(a6_cpu *c, uint32_t in, int scalar) {
+    int q = scalar ? 0 : (in >> 30) & 1, u = (in >> 29) & 1, size = (in >> 22) & 3, opc = (in >> 11) & 31;
+    int rd = in & 31, rn = (in >> 5) & 31, rm = (in >> 16) & 31, esz = 1 << size, nel, i, ok = 1;
+    uint64_t a[2], b[2], d[2], r[2] = {0, 0};
+    a[0] = c->v[2 * rn]; a[1] = c->v[2 * rn + 1];
+    b[0] = c->v[2 * rm]; b[1] = c->v[2 * rm + 1];
+    d[0] = c->v[2 * rd]; d[1] = c->v[2 * rd + 1];
+    if (opc == 0x03 && !scalar) { /* logical: AND BIC ORR ORN EOR BSL BIT BIF */
+        int k;
+        for (k = 0; k < 2; k++) {
+            uint64_t x = a[k], y = b[k], z = d[k];
+            switch (u << 2 | size) {
+            case 0: r[k] = x & y; break;
+            case 1: r[k] = x & ~y; break;
+            case 2: r[k] = x | y; break;
+            case 3: r[k] = x | ~y; break;
+            case 4: r[k] = x ^ y; break;
+            case 5: r[k] = (z & x) | (~z & y); break;
+            case 6: r[k] = (x & y) | (z & ~y); break;
+            default: r[k] = (z & y) | (x & ~y); break;
+            }
+        }
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    if (opc >= 0x18) { /* floating point three same */
+        int dbl = size & 1, fop = ((size >> 1) << 4) | (u << 3) | (opc & 7), fe = dbl ? 8 : 4;
+        nel = scalar ? 1 : (q ? 16 : 8) / fe;
+        if (dbl && !q && !scalar) return a6_undef(c);
+        for (i = 0; i < nel; i++) {
+            double x = a6_fel(a6_ge(a, fe, i), dbl), y = a6_fel(a6_ge(b, fe, i), dbl), z = a6_fel(a6_ge(d, fe, i), dbl), rr;
+            uint64_t bits;
+            int cmp = -1;
+            switch (fop) {
+            case 0x00: rr = a6_fmaxmin(x, y, 1, 1); break;   /* FMAXNM */
+            case 0x01: rr = z + x * y; break;                 /* FMLA */
+            case 0x02: rr = x + y; break;                     /* FADD */
+            case 0x03: rr = x * y; break;                     /* FMULX ~ FMUL */
+            case 0x04: cmp = x == y; break;                   /* FCMEQ */
+            case 0x06: rr = a6_fmaxmin(x, y, 1, 0); break;   /* FMAX */
+            case 0x0a: rr = 0; break;                         /* FADDP: below */
+            case 0x0b: rr = x * y; break;                     /* FMUL */
+            case 0x0c: cmp = x >= y; break;                   /* FCMGE */
+            case 0x0f: rr = x / y; break;                     /* FDIV */
+            case 0x0e: rr = a6_fmaxmin(x, y, 1, 0); break;   /* FMAXP: below */
+            case 0x10: rr = a6_fmaxmin(x, y, 0, 1); break;   /* FMINNM */
+            case 0x11: rr = z - x * y; break;                 /* FMLS */
+            case 0x12: rr = x - y; break;                     /* FSUB */
+            case 0x16: rr = a6_fmaxmin(x, y, 0, 0); break;   /* FMIN */
+            case 0x1a: rr = (x > y ? x - y : y - x); break;   /* FABD */
+            case 0x1c: cmp = x > y; break;                    /* FCMGT */
+            default: return a6_undef(c);
+            }
+            if (fop == 0x0a || fop == 0x0e) { /* FADDP, FMAXP: pairs of the concatenation n:m */
+                int j = 2 * i;
+                const uint64_t *src = j < nel ? a : b;
+                int jj = j < nel ? j : j - nel;
+                double p0 = a6_fel(a6_ge(src, fe, jj), dbl), p1 = a6_fel(a6_ge(src, fe, jj + 1), dbl);
+                if (scalar) {
+                    p0 = a6_fel(a6_ge(a, fe, 0), dbl);
+                    p1 = a6_fel(a6_ge(a, fe, 1), dbl);
+                }
+                rr = fop == 0x0a ? p0 + p1 : a6_fmaxmin(p0, p1, 1, 0);
+            }
+            if (cmp >= 0) bits = cmp ? a6_emask(fe) : 0;
+            else bits = a6_fbits(rr, dbl);
+            a6_se(r, fe, i, bits);
+        }
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    if (opc == 0x17) { /* ADDP (vector) */
+        nel = (q ? 16 : 8) / esz;
+        if (scalar) return a6_undef(c);
+        for (i = 0; i < nel; i++) {
+            int j = 2 * i;
+            const uint64_t *src = j < nel ? a : b;
+            int jj = j < nel ? j : j - nel;
+            a6_se(r, esz, i, (a6_ge(src, esz, jj) + a6_ge(src, esz, jj + 1)) & a6_emask(esz));
+        }
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    if (opc == 0x14 || opc == 0x15) { /* UMAXP/SMAXP, UMINP/SMINP */
+        nel = (q ? 16 : 8) / esz;
+        if (scalar || esz == 8) return a6_undef(c);
+        for (i = 0; i < nel; i++) {
+            int j = 2 * i;
+            const uint64_t *src = j < nel ? a : b;
+            int jj = j < nel ? j : j - nel;
+            a6_se(r, esz, i, a6_3same_el(u, opc == 0x14 ? 0x0c : 0x0d, esz, a6_ge(src, esz, jj), a6_ge(src, esz, jj + 1), 0, &ok));
+        }
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    if (size == 3 && !q && !scalar) return a6_undef(c);
+    nel = scalar ? 1 : (q ? 16 : 8) / esz;
+    for (i = 0; i < nel; i++) {
+        uint64_t v = a6_3same_el(u, opc, esz, a6_ge(a, esz, i), a6_ge(b, esz, i), a6_ge(d, esz, i), &ok);
+        if (!ok) return a6_undef(c);
+        a6_se(r, esz, i, v);
+    }
+    a6_vres(c, rd, r, scalar ? 0 : q);
+    return 0;
+}
+
+/* AdvSIMD two-register miscellaneous */
+static int a6_simd_2misc(a6_cpu *c, uint32_t in, int scalar) {
+    int q = scalar ? 0 : (in >> 30) & 1, u = (in >> 29) & 1, size = (in >> 22) & 3, opc = (in >> 12) & 31;
+    int rd = in & 31, rn = (in >> 5) & 31, esz = 1 << size, nel, i;
+    uint64_t a[2], r[2] = {0, 0}, m = a6_emask(esz);
+    a[0] = c->v[2 * rn];
+    a[1] = c->v[2 * rn + 1];
+    nel = scalar ? 1 : (q ? 16 : 8) / esz;
+    if (opc == 0x12 || opc == 0x14) { /* XTN/SQXTN/UQXTN(2), SQXTUN: narrow to the low or high half */
+        uint64_t d[2];
+        int dsz = esz, ssz = esz * 2, n2 = 8 / dsz;
+        if (size == 3) return a6_undef(c);
+        d[0] = c->v[2 * rd];
+        d[1] = c->v[2 * rd + 1];
+        if (!q) d[0] = 0, d[1] = 0;
+        for (i = 0; i < n2; i++) {
+            uint64_t v = a6_ge(a, ssz, i), o;
+            if (opc == 0x12 && !u) o = v & a6_emask(dsz);                                           /* XTN */
+            else if (opc == 0x12 && u) o = a6_sat((int64_t)a6_sx(v, ssz), dsz, 0);                  /* SQXTUN */
+            else if (!u) o = a6_sat((int64_t)a6_sx(v, ssz), dsz, 1);                                 /* SQXTN */
+            else o = v > a6_emask(dsz) ? a6_emask(dsz) : v;                                           /* UQXTN */
+            a6_se(d, dsz, i + (q ? n2 : 0), o);
+        }
+        c->v[2 * rd] = d[0];
+        c->v[2 * rd + 1] = q ? d[1] : 0;
+        return 0;
+    }
+    if (!scalar && (opc == 0x02 || opc == 0x06)) { /* (S|U)ADDLP, (S|U)ADALP: pairwise widening add */
+        int wsz = esz * 2, np = (q ? 16 : 8) / wsz;
+        uint64_t d[2];
+        if (size == 3) return a6_undef(c);
+        d[0] = c->v[2 * rd];
+        d[1] = c->v[2 * rd + 1];
+        for (i = 0; i < np; i++) {
+            uint64_t x = a6_ge(a, esz, 2 * i), y = a6_ge(a, esz, 2 * i + 1);
+            uint64_t o = u ? x + y : a6_sx(x, esz) + a6_sx(y, esz);
+            if (opc == 0x06) o += a6_ge(d, wsz, i);
+            a6_se(r, wsz, i, o & a6_emask(wsz));
+        }
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    for (i = 0; i < nel; i++) {
+        uint64_t v = a6_ge(a, esz, i), o;
+        int64_t s = (int64_t)a6_sx(v, esz);
+        switch ((u << 5) | opc) {
+        case 0x00: /* REV64 */
+        case 0x20: /* REV32 */
+        case 0x01: /* REV16 */
+        {
+            int grp = opc == 1 ? 2 : (u ? 4 : 8), per = grp / esz, base = i - i % per;
+            if (esz >= grp) return a6_undef(c);
+            o = a6_ge(a, esz, base + per - 1 - (i - base));
+            break;
+        }
+        case 0x04: /* CLS */
+            {
+                uint64_t t = (s < 0) ? (~v & m) : v;
+                o = a6_clz(t, 8 * esz) - 1;
+            }
+            break;
+        case 0x24: o = a6_clz(v, 8 * esz); break;                                   /* CLZ */
+        case 0x05: {                                                                 /* CNT */
+            int k, n = 0;
+            if (esz != 1) return a6_undef(c);
+            for (k = 0; k < 8; k++) n += (int)((v >> k) & 1);
+            o = (uint64_t)n;
+            break;
+        }
+        case 0x25:
+            if (size == 0) o = ~v & m;                                              /* NOT */
+            else if (size == 1) o = a6_rbit(v, 8);                                  /* RBIT */
+            else return a6_undef(c);
+            break;
+        case 0x08: o = s > 0 ? m : 0; break;                                        /* CMGT #0 */
+        case 0x28: o = s >= 0 ? m : 0; break;                                       /* CMGE #0 */
+        case 0x09: o = v == 0 ? m : 0; break;                                       /* CMEQ #0 */
+        case 0x29: o = s <= 0 ? m : 0; break;                                       /* CMLE #0 */
+        case 0x0a: o = s < 0 ? m : 0; break;                                        /* CMLT #0 */
+        case 0x0b: o = (uint64_t)(s < 0 ? -s : s) & m; break;                       /* ABS */
+        case 0x2b: o = (uint64_t)(-s) & m; break;                                   /* NEG */
+        default: {
+            /* FP two-register misc on 32/64-bit elements */
+            int dbl = size & 1, fe = dbl ? 8 : 4, fop = ((size >> 1) << 6) | (u << 5) | opc, k;
+            int fnel = scalar ? 1 : (q ? 16 : 8) / fe;
+            uint64_t fr[2] = {0, 0};
+            for (k = 0; k < fnel; k++) {
+                uint64_t bits = a6_ge(a, fe, k), ob;
+                double x = a6_fel(bits, dbl);
+                switch (fop) {
+                case 0x1a: ob = a6_fcvt_int(x, 0, 8 * fe, 1); break;            /* FCVTNS */
+                case 0x3a: ob = a6_fcvt_int(x, 0, 8 * fe, 0); break;            /* FCVTNU */
+                case 0x1b: ob = a6_fcvt_int(x, 2, 8 * fe, 1); break;            /* FCVTMS */
+                case 0x3b: ob = a6_fcvt_int(x, 2, 8 * fe, 0); break;            /* FCVTMU */
+                case 0x1c: ob = a6_fcvt_int(x, 4, 8 * fe, 1); break;            /* FCVTAS */
+                case 0x3c: ob = a6_fcvt_int(x, 4, 8 * fe, 0); break;            /* FCVTAU */
+                case 0x5a: ob = a6_fcvt_int(x, 1, 8 * fe, 1); break;            /* FCVTPS */
+                case 0x7a: ob = a6_fcvt_int(x, 1, 8 * fe, 0); break;            /* FCVTPU */
+                case 0x5b: ob = a6_fcvt_int(x, 3, 8 * fe, 1); break;            /* FCVTZS */
+                case 0x7b: ob = a6_fcvt_int(x, 3, 8 * fe, 0); break;            /* FCVTZU */
+                case 0x1d: ob = a6_fbits(dbl ? (double)(int64_t)bits : (double)(int32_t)(uint32_t)bits, dbl); break; /* SCVTF */
+                case 0x3d: ob = a6_fbits(dbl ? a6_u64_to_d(bits) : (double)(uint32_t)bits, dbl); break;              /* UCVTF */
+                case 0x4f: ob = bits & ~(1ULL << (8 * fe - 1)); break;          /* FABS */
+                case 0x6f: ob = bits ^ (1ULL << (8 * fe - 1)); break;           /* FNEG */
+                case 0x7f: ob = a6_fbits(sqrt(x), dbl); break;                  /* FSQRT */
+                case 0x4c: ob = x > 0 ? a6_emask(fe) : 0; break;                /* FCMGT #0 */
+                case 0x6c: ob = x >= 0 ? a6_emask(fe) : 0; break;               /* FCMGE #0 */
+                case 0x4d: ob = x == 0 ? a6_emask(fe) : 0; break;               /* FCMEQ #0 */
+                case 0x6d: ob = x <= 0 ? a6_emask(fe) : 0; break;               /* FCMLE #0 */
+                case 0x4e: ob = x < 0 ? a6_emask(fe) : 0; break;                /* FCMLT #0 */
+                case 0x18: ob = a6_fbits(a6_round(x, 0), dbl); break;           /* FRINTN */
+                case 0x19: ob = a6_fbits(a6_round(x, 2), dbl); break;           /* FRINTM */
+                case 0x58: ob = a6_fbits(a6_round(x, 1), dbl); break;           /* FRINTP */
+                case 0x59: ob = a6_fbits(a6_round(x, 3), dbl); break;           /* FRINTZ */
+                case 0x38: ob = a6_fbits(a6_round(x, 4), dbl); break;           /* FRINTA */
+                default: return a6_undef(c);
+                }
+                a6_se(fr, fe, k, ob);
+            }
+            a6_vres(c, rd, fr, q);
+            if (scalar) c->v[2 * rd + 1] = 0;
+            return 0;
+        }
+        }
+        a6_se(r, esz, i, o & m);
+    }
+    a6_vres(c, rd, r, q);
+    if (scalar) c->v[2 * rd + 1] = 0;
+    return 0;
+}
+
+/* across lanes: ADDV, SMAXV, UMAXV, SMINV, UMINV, SADDLV, UADDLV */
+static int a6_simd_across(a6_cpu *c, uint32_t in) {
+    int q = (in >> 30) & 1, u = (in >> 29) & 1, size = (in >> 22) & 3, opc = (in >> 12) & 31;
+    int rd = in & 31, rn = (in >> 5) & 31, esz = 1 << size, nel = (q ? 16 : 8) / esz, i;
+    uint64_t a[2], acc;
+    int64_t sacc;
+    if (size == 3) return a6_undef(c);
+    a[0] = c->v[2 * rn];
+    a[1] = c->v[2 * rn + 1];
+    acc = a6_ge(a, esz, 0);
+    sacc = (int64_t)a6_sx(acc, esz);
+    for (i = 1; i < nel; i++) {
+        uint64_t v = a6_ge(a, esz, i);
+        int64_t s = (int64_t)a6_sx(v, esz);
+        switch (opc) {
+        case 0x1b: acc += v; break;                                 /* ADDV */
+        case 0x03: if (u) acc += v; else sacc += s; break;          /* UADDLV / SADDLV */
+        case 0x0a: if (u) { if (v > acc) acc = v; } else if (s > sacc) sacc = s; break;
+        case 0x1a: if (u) { if (v < acc) acc = v; } else if (s < sacc) sacc = s; break;
+        default: return a6_undef(c);
+        }
+    }
+    if (nel == 1) return a6_undef(c);
+    if (opc == 0x1b) acc &= a6_emask(esz);
+    else if (opc == 0x03) acc = u ? acc : (uint64_t)sacc & a6_emask(esz * 2);
+    else if (!u) acc = (uint64_t)sacc & a6_emask(esz);
+    a6_vset(c, rd, acc, 0);
+    return 0;
+}
+
+/* copy: DUP (element, general), INS (general, element), UMOV, SMOV */
+static int a6_simd_copy(a6_cpu *c, uint32_t in) {
+    int q = (in >> 30) & 1, op = (in >> 29) & 1, imm5 = (in >> 16) & 31, imm4 = (in >> 11) & 15;
+    int rd = in & 31, rn = (in >> 5) & 31, size, esz, idx, i;
+    uint64_t r[2];
+    for (size = 0; size < 4; size++)
+        if (imm5 & (1 << size)) break;
+    if (size == 4) return a6_undef(c);
+    esz = 1 << size;
+    idx = imm5 >> (size + 1);
+    if (op) { /* INS (element) */
+        int src = imm4 >> size;
+        r[0] = c->v[2 * rd];
+        r[1] = c->v[2 * rd + 1];
+        a6_se(r, esz, idx, a6_ge(&c->v[2 * rn], esz, src));
+        c->v[2 * rd] = r[0];
+        c->v[2 * rd + 1] = r[1];
+        return 0;
+    }
+    switch (imm4) {
+    case 0: { /* DUP (element) */
+        uint64_t v = a6_ge(&c->v[2 * rn], esz, idx);
+        r[0] = r[1] = 0;
+        for (i = 0; i < 16 / esz; i++) a6_se(r, esz, i, v);
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    case 1: { /* DUP (general) */
+        uint64_t v = a6_x(c, rn) & a6_emask(esz);
+        r[0] = r[1] = 0;
+        for (i = 0; i < 16 / esz; i++) a6_se(r, esz, i, v);
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    case 3: /* INS (general) */
+        r[0] = c->v[2 * rd];
+        r[1] = c->v[2 * rd + 1];
+        a6_se(r, esz, idx, a6_x(c, rn));
+        c->v[2 * rd] = r[0];
+        c->v[2 * rd + 1] = r[1];
+        return 0;
+    case 5: /* SMOV */
+        a6_setx(c, rd, q, a6_sx(a6_ge(&c->v[2 * rn], esz, idx), esz));
+        return 0;
+    case 7: /* UMOV */
+        a6_setx(c, rd, q, a6_ge(&c->v[2 * rn], esz, idx));
+        return 0;
+    default: return a6_undef(c);
+    }
+}
+
+/* permute: UZP1/2, TRN1/2, ZIP1/2 */
+static int a6_simd_perm(a6_cpu *c, uint32_t in) {
+    int q = (in >> 30) & 1, size = (in >> 22) & 3, opc = (in >> 12) & 7, rd = in & 31, rn = (in >> 5) & 31, rm = (in >> 16) & 31;
+    int esz = 1 << size, nel = (q ? 16 : 8) / esz, half = nel / 2, part, i;
+    uint64_t a[2], b[2], r[2] = {0, 0};
+    if (size == 3 && !q) return a6_undef(c);
+    a[0] = c->v[2 * rn]; a[1] = c->v[2 * rn + 1];
+    b[0] = c->v[2 * rm]; b[1] = c->v[2 * rm + 1];
+    part = (opc >> 2) & 1;
+    for (i = 0; i < nel; i++) {
+        uint64_t v;
+        switch (opc & 3) {
+        case 1: { /* UZP */
+            int j = 2 * i + part;
+            v = j < nel ? a6_ge(a, esz, j) : a6_ge(b, esz, j - nel);
+            break;
+        }
+        case 2: /* TRN */
+            v = (i & 1) ? a6_ge(b, esz, (i & ~1) + part) : a6_ge(a, esz, (i & ~1) + part);
+            break;
+        case 3: /* ZIP */
+            v = (i & 1) ? a6_ge(b, esz, part * half + i / 2) : a6_ge(a, esz, part * half + i / 2);
+            break;
+        default: return a6_undef(c);
+        }
+        a6_se(r, esz, i, v);
+    }
+    a6_vres(c, rd, r, q);
+    return 0;
+}
+
+/* shift by immediate (vector or scalar) */
+static int a6_simd_shimm(a6_cpu *c, uint32_t in, int scalar) {
+    int q = scalar ? 0 : (in >> 30) & 1, u = (in >> 29) & 1, immh = (in >> 19) & 15, immb = (in >> 16) & 7;
+    int opc = (in >> 11) & 31, rd = in & 31, rn = (in >> 5) & 31, size, esz, nel, i, sh;
+    uint64_t a[2], d[2], r[2] = {0, 0};
+    for (size = 3; size >= 0; size--)
+        if (immh & (1 << size)) break;
+    if (size < 0) return a6_undef(c);
+    esz = 1 << size;
+    a[0] = c->v[2 * rn]; a[1] = c->v[2 * rn + 1];
+    d[0] = c->v[2 * rd]; d[1] = c->v[2 * rd + 1];
+    if (opc == 0x14) { /* SSHLL/USHLL(2): widen */
+        int shl = ((immh << 3) | immb) - 8 * esz, wsz = esz * 2, n2 = 8 / esz;
+        if (size == 3 || scalar) return a6_undef(c);
+        for (i = 0; i < n2; i++) {
+            uint64_t v = a6_ge(a, esz, i + (q ? n2 : 0));
+            if (!u) v = a6_sx(v, esz);
+            a6_se(r, wsz, i, (v << shl) & a6_emask(wsz));
+        }
+        a6_vres(c, rd, r, 1);
+        return 0;
+    }
+    if (opc == 0x10 || opc == 0x11) { /* SHRN/RSHRN(2) (u = 0), SQSHRUN.. (u = 1, unimplemented) */
+        int ssz = esz * 2, n2 = 8 / esz;
+        if (size == 3 || u || scalar) return a6_undef(c);
+        sh = 2 * 8 * esz - ((immh << 3) | immb);
+        if (!q) d[0] = d[1] = 0;
+        for (i = 0; i < n2; i++) {
+            uint64_t v = a6_ge(a, ssz, i);
+            if (opc == 0x11) v += 1ULL << (sh - 1);
+            a6_se(d, esz, i + (q ? n2 : 0), (v >> sh) & a6_emask(esz));
+        }
+        c->v[2 * rd] = d[0];
+        c->v[2 * rd + 1] = q ? d[1] : 0;
+        return 0;
+    }
+    if (size == 3 && !q && !scalar) return a6_undef(c);
+    if (scalar && size != 3) return a6_undef(c);
+    nel = scalar ? 1 : (q ? 16 : 8) / esz;
+    for (i = 0; i < nel; i++) {
+        uint64_t v = a6_ge(a, esz, i), o, m = a6_emask(esz);
+        int bits = 8 * esz;
+        switch (opc) {
+        case 0x00: /* SSHR / USHR */
+        case 0x02: /* SSRA / USRA */
+        case 0x04: /* SRSHR / URSHR */
+        case 0x06: /* SRSRA / URSRA */
+            sh = 2 * bits - ((immh << 3) | immb);
+            if (u) {
+                uint64_t rnd = (opc & 4) && sh ? (v >> (sh - 1)) & 1 : 0;
+                o = (sh >= bits ? 0 : v >> sh) + rnd;
+            } else {
+                int64_t s = (int64_t)a6_sx(v, esz);
+                uint64_t rnd = (opc & 4) && sh ? ((uint64_t)s >> (sh - 1)) & 1 : 0;
+                o = (uint64_t)(s >> (sh >= bits ? bits - 1 : sh)) + rnd;
+            }
+            if (opc & 2) o += a6_ge(d, esz, i);
+            break;
+        case 0x0a: /* SHL (u = 0) / SLI (u = 1) */
+            sh = ((immh << 3) | immb) - bits;
+            if (u) o = (a6_ge(d, esz, i) & ~(m << sh) & m) | ((v << sh) & m);
+            else o = v << sh;
+            break;
+        case 0x08: /* SRI (u = 1) */
+            if (!u) return a6_undef(c);
+            sh = 2 * bits - ((immh << 3) | immb);
+            o = sh >= bits ? a6_ge(d, esz, i) : ((a6_ge(d, esz, i) & ~(m >> sh)) | (v >> sh));
+            break;
+        default: return a6_undef(c);
+        }
+        a6_se(r, esz, i, o & m);
+    }
+    a6_vres(c, rd, r, q);
+    if (scalar) c->v[2 * rd + 1] = 0;
+    return 0;
+}
+
+/* three different (widening): UADDL/SADDL, USUBL, UMULL/SMULL, UMLAL, UABAL, PMULL (8-bit), ... */
+static int a6_simd_3diff(a6_cpu *c, uint32_t in) {
+    int q = (in >> 30) & 1, u = (in >> 29) & 1, size = (in >> 22) & 3, opc = (in >> 12) & 15;
+    int rd = in & 31, rn = (in >> 5) & 31, rm = (in >> 16) & 31, esz = 1 << size, wsz = esz * 2, n2, i;
+    uint64_t a[2], b[2], d[2], r[2] = {0, 0};
+    if (size == 3) return a6_undef(c);
+    n2 = 8 / esz;
+    a[0] = c->v[2 * rn]; a[1] = c->v[2 * rn + 1];
+    b[0] = c->v[2 * rm]; b[1] = c->v[2 * rm + 1];
+    d[0] = c->v[2 * rd]; d[1] = c->v[2 * rd + 1];
+    if (opc == 1 || opc == 3) { /* (U|S)ADDW(2), (U|S)SUBW(2): Vn is already wide */
+        for (i = 0; i < n2; i++) {
+            uint64_t x = a6_ge(a, wsz, i), y = a6_ge(b, esz, i + (q ? n2 : 0));
+            if (!u) y = a6_sx(y, esz);
+            a6_se(r, wsz, i, (opc == 1 ? x + y : x - y) & a6_emask(wsz));
+        }
+        a6_vres(c, rd, r, 1);
+        return 0;
+    }
+    if (opc == 4 || opc == 6) { /* (R)ADDHN(2), (R)SUBHN(2): high half of the wide sum, narrowed */
+        uint64_t lo[2] = {0, 0}, rnd = u ? 1ULL << (8 * esz - 1) : 0;
+        for (i = 0; i < n2; i++) {
+            uint64_t x = a6_ge(a, wsz, i), y = a6_ge(b, wsz, i);
+            uint64_t o = ((opc == 4 ? x + y : x - y) + rnd) & a6_emask(wsz);
+            a6_se(lo, esz, i, (o >> (8 * esz)) & a6_emask(esz));
+        }
+        if (q) {
+            r[0] = d[0];
+            r[1] = lo[0];
+        } else {
+            r[0] = lo[0];
+        }
+        a6_vres(c, rd, r, 1);
+        return 0;
+    }
+    for (i = 0; i < n2; i++) {
+        uint64_t x = a6_ge(a, esz, i + (q ? n2 : 0)), y = a6_ge(b, esz, i + (q ? n2 : 0)), acc = a6_ge(d, wsz, i), o;
+        if (!u) {
+            x = a6_sx(x, esz);
+            y = a6_sx(y, esz);
+        }
+        switch (opc) {
+        case 0x0: o = x + y; break;                                         /* ADDL */
+        case 0x2: o = x - y; break;                                         /* SUBL */
+        case 0x5: o = acc + (u ? (x > y ? x - y : y - x) : (uint64_t)((int64_t)x > (int64_t)y ? (int64_t)x - (int64_t)y : (int64_t)y - (int64_t)x)); break; /* ABAL */
+        case 0x7: o = u ? (x > y ? x - y : y - x) : (uint64_t)((int64_t)x > (int64_t)y ? (int64_t)x - (int64_t)y : (int64_t)y - (int64_t)x); break;           /* ABDL */
+        case 0x8: o = acc + x * y; break;                                   /* MLAL */
+        case 0xa: o = acc - x * y; break;                                   /* MLSL */
+        case 0xc: o = x * y; break;                                         /* MULL */
+        case 0xe: {                                                          /* PMULL (8-bit) */
+            uint64_t p = 0;
+            int k;
+            if (u || size != 0) return a6_undef(c);
+            x &= 0xff;
+            y &= 0xff;
+            for (k = 0; k < 8; k++)
+                if (y & (1ULL << k)) p ^= x << k;
+            o = p;
+            break;
+        }
+        default: return a6_undef(c);
+        }
+        a6_se(r, wsz, i, o & a6_emask(wsz));
+    }
+    a6_vres(c, rd, r, 1);
+    return 0;
+}
+
+/* vector by element: MUL, MLA, MLS, FMUL, FMLA, FMLS, UMULL/SMULL(2) by element */
+static int a6_simd_elem(a6_cpu *c, uint32_t in) {
+    int q = (in >> 30) & 1, u = (in >> 29) & 1, size = (in >> 22) & 3, opc = (in >> 12) & 15;
+    int l = (in >> 21) & 1, mbit = (in >> 20) & 1, h = (in >> 11) & 1, rd = in & 31, rn = (in >> 5) & 31;
+    int rm = (in >> 16) & 15, idx, esz, nel, i;
+    uint64_t a[2], d[2], r[2] = {0, 0}, e;
+    a[0] = c->v[2 * rn]; a[1] = c->v[2 * rn + 1];
+    d[0] = c->v[2 * rd]; d[1] = c->v[2 * rd + 1];
+    if (opc == 0x1 || opc == 0x5 || opc == 0x9) { /* FMLA, FMLS, FMUL (by element) */
+        int dbl = size & 1;
+        if (size < 2) return a6_undef(c);
+        esz = dbl ? 8 : 4;
+        rm |= mbit << 4;
+        idx = dbl ? h : (h << 1) | l;
+        e = a6_ge(&c->v[2 * rm], esz, idx);
+        nel = (q ? 16 : 8) / esz;
+        for (i = 0; i < nel; i++) {
+            double x = a6_fel(a6_ge(a, esz, i), dbl), y = a6_fel(e, dbl), z = a6_fel(a6_ge(d, esz, i), dbl), o;
+            o = opc == 0x9 ? x * y : opc == 0x1 ? z + x * y : z - x * y;
+            a6_se(r, esz, i, a6_fbits(o, dbl));
+        }
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    if (size == 1) {
+        idx = (h << 2) | (l << 1) | mbit;
+        esz = 2;
+    } else if (size == 2) {
+        idx = (h << 1) | l;
+        rm |= mbit << 4;
+        esz = 4;
+    } else {
+        return a6_undef(c);
+    }
+    e = a6_ge(&c->v[2 * rm], esz, idx);
+    if (opc == 0x8 || opc == 0x0 || opc == 0x4) { /* MUL, MLA, MLS (u: 0 / 1 / 1 respectively) */
+        nel = (q ? 16 : 8) / esz;
+        for (i = 0; i < nel; i++) {
+            uint64_t x = a6_ge(a, esz, i), o;
+            if (opc == 0x8 && !u) o = x * e;
+            else if (opc == 0x0 && u) o = a6_ge(d, esz, i) + x * e;
+            else if (opc == 0x4 && u) o = a6_ge(d, esz, i) - x * e;
+            else return a6_undef(c);
+            a6_se(r, esz, i, o & a6_emask(esz));
+        }
+        a6_vres(c, rd, r, q);
+        return 0;
+    }
+    if (opc == 0xa || opc == 0x2 || opc == 0x6) { /* UMULL/SMULL, UMLAL/SMLAL, UMLSL/SMLSL by element */
+        int wsz = esz * 2, n2 = 8 / esz;
+        for (i = 0; i < n2; i++) {
+            uint64_t x = a6_ge(a, esz, i + (q ? n2 : 0)), y = e, o;
+            if (!u) {
+                x = a6_sx(x, esz);
+                y = a6_sx(y, esz);
+            }
+            o = x * y;
+            if (opc == 0x2) o = a6_ge(d, wsz, i) + o;
+            else if (opc == 0x6) o = a6_ge(d, wsz, i) - o;
+            a6_se(r, wsz, i, o & a6_emask(wsz));
+        }
+        a6_vres(c, rd, r, 1);
+        return 0;
+    }
+    return a6_undef(c);
+}
+
+static int a6_simd(a6_cpu *c, uint32_t in) {
+    if (a6_fp_off(c)) return a6_fp_trap(c);
+    if ((in & 0x5f000000u) == 0x1e000000u || (in & 0x5f000000u) == 0x1f000000u) return a6_fp_scalar(c, in);
+    if ((in & 0x9f000000u) == 0x0e000000u) { /* vector, bits 28:24 = 01110 */
+        if ((in & 0x00200400u) == 0x00200400u) return a6_simd_3same(c, in, 0);
+        if ((in & 0x00200c00u) == 0x00200000u) return a6_simd_3diff(c, in);
+        if ((in & 0x003e0c00u) == 0x00200800u) return a6_simd_2misc(c, in, 0);
+        if ((in & 0x003e0c00u) == 0x00300800u) return a6_simd_across(c, in);
+        if ((in & 0x9fe08400u) == 0x0e000400u) return a6_simd_copy(c, in);
+        if ((in & 0xbf208c00u) == 0x0e000800u) return a6_simd_perm(c, in);
+        if ((in & 0xbfe08400u) == 0x2e000000u) { /* EXT */
+            int q = (in >> 30) & 1, imm4 = (in >> 11) & 15, rd = in & 31, rn = (in >> 5) & 31, rm = (in >> 16) & 31, i;
+            unsigned char cat[32], *p;
+            uint64_t r[2] = {0, 0};
+            int nb = q ? 16 : 8;
+            if (!q && imm4 > 7) return a6_undef(c);
+            memcpy(cat, &c->v[2 * rn], 16);
+            memcpy(cat + nb, &c->v[2 * rm], 16);
+            p = (unsigned char *)r;
+            for (i = 0; i < nb; i++) p[i] = cat[imm4 + i];
+            a6_vres(c, rd, r, q);
+            return 0;
+        }
+        if ((in & 0xbf208c00u) == 0x0e000000u) { /* TBL / TBX */
+            int q = (in >> 30) & 1, len = ((in >> 13) & 3) + 1, tbx = (in >> 12) & 1, rd = in & 31, rn = (in >> 5) & 31;
+            int rm = (in >> 16) & 31, i, k;
+            unsigned char tab[64], idx[16], out[16];
+            uint64_t r[2];
+            for (k = 0; k < len; k++) memcpy(tab + 16 * k, &c->v[2 * ((rn + k) & 31)], 16);
+            memcpy(idx, &c->v[2 * rm], 16);
+            memcpy(out, &c->v[2 * rd], 16);
+            for (i = 0; i < (q ? 16 : 8); i++) {
+                if (idx[i] < 16 * len) out[i] = tab[idx[i]];
+                else if (!tbx) out[i] = 0;
+            }
+            memcpy(r, out, 16);
+            a6_vres(c, rd, r, q);
+            return 0;
+        }
+        return a6_undef(c);
+    }
+    if ((in & 0x9f800400u) == 0x0f000400u) { /* modified immediate / shift by immediate */
+        if (((in >> 19) & 15) == 0) return a6_simd_modimm(c, in);
+        return a6_simd_shimm(c, in, 0);
+    }
+    if ((in & 0x9f000400u) == 0x0f000000u) return a6_simd_elem(c, in);
+    if ((in & 0xdf000000u) == 0x5e000000u) { /* scalar: bits 31:30 = 01, 28:24 = 11110 */
+        if ((in & 0x00200400u) == 0x00200400u) return a6_simd_3same(c, in, 1);
+        if ((in & 0x003e0c00u) == 0x00200800u) return a6_simd_2misc(c, in, 1);
+        if ((in & 0xffe0fc00u) == 0x5e000400u) { /* DUP (element), scalar: MOV Vd, Vn.T[i] */
+            int imm5 = (in >> 16) & 31, rd = in & 31, rn = (in >> 5) & 31, size;
+            for (size = 0; size < 4; size++)
+                if (imm5 & (1 << size)) break;
+            if (size == 4) return a6_undef(c);
+            a6_vset(c, rd, a6_ge(&c->v[2 * rn], 1 << size, imm5 >> (size + 1)), 0);
+            return 0;
+        }
+        if ((in & 0x003e0c00u) == 0x00300800u && ((in >> 12) & 31) == 0x1b) { /* ADDP (scalar) */
+            int rd = in & 31, rn = (in >> 5) & 31;
+            if (((in >> 22) & 3) != 3) return a6_undef(c);
+            a6_vset(c, rd, c->v[2 * rn] + c->v[2 * rn + 1], 0);
+            return 0;
+        }
+        return a6_undef(c);
+    }
+    if ((in & 0xdf800400u) == 0x5f000400u) return a6_simd_shimm(c, in, 1);
+    return a6_undef(c);
+}
+
+/* ---- decode and run ---- */
+
+/* Execute one instruction. 0 = done (PC moved on), 1 = it took an exception (PC at the vector). */
+static int a6_step(a6_cpu *c) {
+    uint32_t in;
+    int jumped = 0, r, op0;
+    c->exc = 0;
+    if (a6_fetch(c, &in)) return 1;
+    c->insn = in;
+    op0 = (int)((in >> 25) & 15);
+    if ((op0 & 14) == 8) r = a6_dp_imm(c, in);                      /* 100x */
+    else if ((op0 & 14) == 10) {                                    /* 101x */
+        if ((in & 0xff000000u) == 0xd4000000u) r = a6_excgen(c, in, &jumped);
+        else if ((in & 0xffc00000u) == 0xd5000000u) r = a6_system(c, in);
+        else r = a6_branches(c, in, &jumped);
+    } else if ((op0 & 5) == 4) r = a6_ldst(c, in);                  /* x1x0 */
+    else if ((op0 & 7) == 5) r = a6_dp_reg(c, in);                  /* x101 */
+    else if ((op0 & 7) == 7) r = a6_simd(c, in);                    /* x111 */
+    else r = a6_undef(c);
+    if (r) return 1;
+    if (!jumped) c->pc += 4;
+    return 0;
+}
+
+/* Run up to BUDGET instructions. Interrupts: c->irq / c->fiq are level lines the host drives. */
+int a6_run(a6_cpu *c, long budget) {
+    long n = 0;
+    while (n < budget) {
+        if ((c->fiq && !(c->daif & A6_F)) || (c->irq && !(c->daif & A6_I))) {
+            int fiq = c->fiq && !(c->daif & A6_F);
+            c->halted = 0;
+            a6_take(c, fiq ? 2 : 1, c->pc, 0, 0, 0);
+        }
+        if (c->halted) {
+            if (c->irq || c->fiq) c->halted = 0; /* WFI wakes on a pending interrupt even when masked */
+            else return A6_RUN_WFI;
+        }
+        a6_step(c);
+        n++;
+        c->icount++;
+        if (c->stop) {
+            c->stop = 0;
+            return A6_RUN_STOP;
+        }
+        if (c->timer_sync) {
+            c->timer_sync = 0;
+            return A6_RUN_TIMER;
+        }
+    }
+    return A6_RUN_BUDGET;
+}
+
+/* reset: EL1h, all of DAIF masked, MMU and caches off */
+void a6_init(a6_cpu *c) {
+    int i;
+    for (i = 0; i < 32; i++) c->x[i] = 0;
+    c->sp[0] = c->sp[1] = 0;
+    for (i = 0; i < 64; i++) c->v[i] = 0;
+    for (i = 0; i < A6_SR_N; i++) c->sr[i] = 0;
+    c->pc = 0;
+    c->nzcv = 0;
+    c->daif = A6_D | A6_A | A6_I | A6_F;
+    c->el = 1;
+    c->spsel = 1;
+    c->fpcr = c->fpsr = 0;
+    c->sr[A6_SR_SCTLR] = 0x30d00800ULL;
+    c->sr[A6_SR_OSLSR] = 0x8; /* OSLK clear, OSLM = 0b10 */
+    c->excl_addr = 0;
+    c->exc = c->halted = c->stop = c->timer_sync = 0;
+    c->irq = c->fiq = 0;
+    c->icount = 0;
+    c->nram = 0; /* RAM is added after reset */
+    c->why[0] = 0;
+    memset(c->tlb_r, 0, sizeof c->tlb_r);
+    memset(c->tlb_w, 0, sizeof c->tlb_w);
+    memset(c->tlb_x, 0, sizeof c->tlb_x);
+    c->tlb_gen = 0;
+    c->pan = 0;
+    c->fetch_pcb = A6_NOFETCH;
+}
+
+/* register access for the host (boot setup, gdb-style inspection, tests) */
+uint64_t a6_get_x(a6_cpu *c, int i) { return i >= 0 && i < 31 ? c->x[i] : 0; }
+void a6_set_x(a6_cpu *c, int i, uint64_t v) {
+    if (i >= 0 && i < 31) c->x[i] = v;
+}
+uint64_t a6_get_sp(a6_cpu *c) { return *a6_spp(c); }
+void a6_set_sp(a6_cpu *c, uint64_t v) { *a6_spp(c) = v; }
+uint64_t a6_get_pc(a6_cpu *c) { return c->pc; }
+void a6_set_pc(a6_cpu *c, uint64_t v) { c->pc = v; }
+uint32_t a6_get_pstate(a6_cpu *c) { return a6_pstate(c); }
