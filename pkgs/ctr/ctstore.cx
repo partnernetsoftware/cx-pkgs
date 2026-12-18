@@ -1,0 +1,241 @@
+#pragma cx module ctstore
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use mem.heap
+#pragma cx use crypto.sha256
+#pragma cx use ctr.ctref
+/* ctr.ctstore -- the local content store of cx-ctr.
+ *
+ * Layout under ROOT (an OCI-image-layout-like blob store plus our own records):
+ *   blobs/sha256/<hex>        content-addressed blobs (manifests, configs, layers); written through a
+ *                             temporary and renamed only after the digest checked out
+ *   refs/<key>.tsv            "NAME\tMANIFEST-DIGEST\tCONFIG-DIGEST\n" for each pulled reference;
+ *                             KEY = first 32 hex of sha256(NAME), so no name can escape the directory
+ *   rootfs/<config-hex>/      the image's layers applied in order (one flattened tree per image)
+ *   rootfs/<config-hex>.ok    written last: the tree is complete
+ *   containers/<id>/          per-container overlay upper/work/merged directories
+ *
+ *   int ct_store_open(ct_store_t *st, const char *root)       0 or -errno
+ *   const char *ct_store_default_root(char *buf, long cap)    $CX_CTR_ROOT, /var/lib/cx-ctr for
+ *                                                             root, else ~/.local/share/cx-ctr
+ */
+
+enum { CT_PATH_CAP = 1024 };
+
+typedef struct {
+    char root[CT_PATH_CAP];
+} ct_store_t;
+
+const char *ct_store_default_root(char *buf, long cap) {
+    const char *e = sy_env("CX_CTR_ROOT");
+    const char *xdg, *home;
+    if (e && e[0]) { snprintf(buf, (size_t)cap, "%s", e); return buf; }
+    if (sy_euid() == 0) { snprintf(buf, (size_t)cap, "/var/lib/cx-ctr"); return buf; }
+    xdg = sy_env("XDG_DATA_HOME");
+    if (xdg && xdg[0]) { snprintf(buf, (size_t)cap, "%s/cx-ctr", xdg); return buf; }
+    home = sy_env("HOME");
+    snprintf(buf, (size_t)cap, "%s/.local/share/cx-ctr", home && home[0] ? home : "/tmp");
+    return buf;
+}
+
+static int ctst_join(char *out, long cap, const char *a, const char *b, const char *c) {
+    int n = snprintf(out, (size_t)cap, "%s/%s%s", a, b, c ? c : "");
+    return n < 0 || n >= (int)cap ? -ENAMETOOLONG : 0;
+}
+
+int ct_store_open(ct_store_t *st, const char *root) {
+    static const char *const dirs[] = {"blobs/sha256", "refs", "rootfs", "containers", 0};
+    char p[CT_PATH_CAP];
+    int i, rc;
+    if (snprintf(st->root, sizeof st->root, "%s", root) >= (int)sizeof st->root) return -ENAMETOOLONG;
+    for (i = 0; dirs[i]; i++) {
+        if ((rc = ctst_join(p, sizeof p, root, dirs[i], 0)) != 0) return rc;
+        if ((rc = sy_mkdir_all(p, 0700)) != 0) return rc;
+    }
+    return 0;
+}
+
+int ct_store_blob_path(const ct_store_t *st, const char *digest, char *out, long cap) {
+    if (!ct_digest_ok(digest)) return -EINVAL;
+    return ctst_join(out, cap, st->root, "blobs/sha256/", digest + 7);
+}
+
+int ct_store_has_blob(const ct_store_t *st, const char *digest) {
+    char p[CT_PATH_CAP];
+    sy_stat_t s;
+    if (ct_store_blob_path(st, digest, p, sizeof p) != 0) return 0;
+    return sy_stat(p, &s) == 0 && s.kind == 'f';
+}
+
+void ct_hex32(const unsigned char d[32], char hex[65]) {
+    static const char hx[] = "0123456789abcdef";
+    int i;
+    for (i = 0; i < 32; i++) {
+        hex[2 * i] = hx[d[i] >> 4];
+        hex[2 * i + 1] = hx[d[i] & 15];
+    }
+    hex[64] = 0;
+}
+
+/* "sha256:<hex>" of N bytes. */
+void ct_digest_of(const void *data, long n, char out[CT_REF_DIGEST_CAP]) {
+    unsigned char d[32];
+    char hex[65];
+    cs_sha256(data, n, d);
+    ct_hex32(d, hex);
+    snprintf(out, CT_REF_DIGEST_CAP, "sha256:%s", hex);
+}
+
+/* sha256 of a whole file, streamed. 0 or -errno. */
+int ct_file_digest(const char *path, char out[CT_REF_DIGEST_CAP], long *size) {
+    static unsigned char buf[1 << 16];
+    cs_sha256_t h;
+    unsigned char d[32];
+    char hex[65];
+    long total = 0;
+    int fd = sy_open_read(path);
+    if (fd < 0) return fd;
+    cs_sha256_init(&h);
+    for (;;) {
+        long n = sy_read(fd, buf, sizeof buf);
+        if (n < 0) { sy_close(fd); return (int)n; }
+        if (n == 0) break;
+        cs_sha256_update(&h, buf, n);
+        total += n;
+    }
+    sy_close(fd);
+    cs_sha256_final(&h, d);
+    ct_hex32(d, hex);
+    snprintf(out, CT_REF_DIGEST_CAP, "sha256:%s", hex);
+    if (size) *size = total;
+    return 0;
+}
+
+/* Store N bytes as blob DIGEST after checking that they hash to it. 0, -EBADMSG on a mismatch. */
+int ct_store_put_blob(const ct_store_t *st, const char *digest, const void *data, long n) {
+    char p[CT_PATH_CAP], got[CT_REF_DIGEST_CAP];
+    int rc;
+    if ((rc = ct_store_blob_path(st, digest, p, sizeof p)) != 0) return rc;
+    ct_digest_of(data, n, got);
+    if (strcmp(got, digest) != 0) return -EBADMSG;
+    return sy_write_atomic(p, data, n, 0600);
+}
+
+/* Read blob DIGEST (at most MAX bytes) into a malloc'd buffer the caller frees with free(). */
+int ct_store_read_blob(const ct_store_t *st, const char *digest, char **out, long *n, long max) {
+    char p[CT_PATH_CAP];
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    char *copy;
+    int rc;
+    if ((rc = ct_store_blob_path(st, digest, p, sizeof p)) != 0) return rc;
+    if ((rc = sy_read_file(p, &buf, &len, max)) != 0) return rc;
+    copy = (char *)malloc((size_t)len + 1);
+    if (!copy) { mm_free(buf); return -ENOMEM; }
+    if (len) memcpy(copy, buf, (size_t)len);
+    copy[len] = 0;
+    mm_free(buf);
+    *out = copy;
+    *n = (long)len;
+    return 0;
+}
+
+static int ctst_ref_path(const ct_store_t *st, const char *name, char *out, long cap) {
+    char d[CT_REF_DIGEST_CAP], key[40];
+    ct_digest_of(name, (long)strlen(name), d);
+    memcpy(key, d + 7, 32);
+    memcpy(key + 32, ".tsv", 5);
+    return ctst_join(out, cap, st->root, "refs/", key);
+}
+
+int ct_store_ref_set(const ct_store_t *st, const char *name, const char *manifest, const char *config) {
+    char p[CT_PATH_CAP], line[CT_REF_NAME_CAP + 2 * CT_REF_DIGEST_CAP + 4];
+    int n, rc;
+    if ((rc = ctst_ref_path(st, name, p, sizeof p)) != 0) return rc;
+    n = snprintf(line, sizeof line, "%s\t%s\t%s\n", name, manifest, config);
+    if (n < 0 || n >= (int)sizeof line) return -ENAMETOOLONG;
+    return sy_write_atomic(p, line, n, 0600);
+}
+
+static int ctst_ref_parse(const char *text, long n, char *name, long ncap, char *manifest, char *config) {
+    const char *t1 = memchr(text, '\t', (size_t)n);
+    const char *t2 = t1 ? memchr(t1 + 1, '\t', (size_t)(n - (t1 + 1 - text))) : 0;
+    const char *nl = t2 ? memchr(t2 + 1, '\n', (size_t)(n - (t2 + 1 - text))) : 0;
+    if (!t1 || !t2 || !nl) return -EINVAL;
+    if (t1 - text >= ncap || t2 - t1 - 1 >= CT_REF_DIGEST_CAP || nl - t2 - 1 >= CT_REF_DIGEST_CAP) return -EINVAL;
+    memcpy(name, text, (size_t)(t1 - text)); name[t1 - text] = 0;
+    memcpy(manifest, t1 + 1, (size_t)(t2 - t1 - 1)); manifest[t2 - t1 - 1] = 0;
+    memcpy(config, t2 + 1, (size_t)(nl - t2 - 1)); config[nl - t2 - 1] = 0;
+    if (!ct_digest_ok(manifest) || !ct_digest_ok(config)) return -EINVAL;
+    return 0;
+}
+
+/* The manifest and config digests recorded for NAME; -ENOENT when it was never pulled. */
+int ct_store_ref_get(const ct_store_t *st, const char *name, char *manifest, char *config) {
+    char p[CT_PATH_CAP], got[CT_REF_NAME_CAP];
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    int rc;
+    if ((rc = ctst_ref_path(st, name, p, sizeof p)) != 0) return rc;
+    if ((rc = sy_read_file(p, &buf, &len, 4096)) != 0) return rc;
+    rc = ctst_ref_parse((const char *)buf, (long)len, got, sizeof got, manifest, config);
+    mm_free(buf);
+    if (rc == 0 && strcmp(got, name) != 0) rc = -ENOENT;
+    return rc;
+}
+
+/* Call FN(name, manifest, config, ud) for each recorded reference. */
+int ct_store_ref_each(const ct_store_t *st, int (*fn)(const char *, const char *, const char *, void *), void *ud) {
+    char dir[CT_PATH_CAP], p[CT_PATH_CAP], name[CT_REF_NAME_CAP], man[CT_REF_DIGEST_CAP], cfg[CT_REF_DIGEST_CAP];
+    sy_dir_t d;
+    int rc;
+    if ((rc = ctst_join(dir, sizeof dir, st->root, "refs", 0)) != 0) return rc;
+    if ((rc = sy_dir_open(&d, dir)) != 0) return rc;
+    while ((rc = sy_dir_next(&d)) == 1) {
+        unsigned char *buf = 0;
+        int64_t len = 0;
+        if (d.kind != 'f' || d.name_n < 5 || strcmp(d.name + d.name_n - 4, ".tsv") != 0) continue;
+        if (snprintf(p, sizeof p, "%s/%s", dir, d.name) >= (int)sizeof p) continue;
+        if (sy_read_file(p, &buf, &len, 4096) != 0) continue;
+        if (ctst_ref_parse((const char *)buf, (long)len, name, sizeof name, man, cfg) == 0) {
+            int r2 = fn(name, man, cfg, ud);
+            if (r2 != 0) { mm_free(buf); sy_dir_close(&d); return r2; }
+        }
+        mm_free(buf);
+    }
+    sy_dir_close(&d);
+    return rc < 0 ? rc : 0;
+}
+
+int ct_store_rootfs_path(const ct_store_t *st, const char *config_digest, char *out, long cap) {
+    if (!ct_digest_ok(config_digest)) return -EINVAL;
+    return ctst_join(out, cap, st->root, "rootfs/", config_digest + 7);
+}
+
+/* rm -r that also enters directories without permissions for their owner (overlayfs leaves
+   "work/work" at mode 0 in a container directory). Never follows symlinks. 0 or the first -errno. */
+int ct_remove_tree(const char *path) {
+    sy_stat_t st;
+    sy_dir_t d;
+    int rc, first = 0;
+    long n = (long)strlen(path);
+    char *child;
+    if (sy_lstat(path, &st) != 0) return 0;
+    if (st.kind != 'd') return sy_unlink(path);
+    sy_chmod(path, 0700);
+    if ((rc = sy_dir_open(&d, path)) != 0) return sy_remove_all(path);
+    child = (char *)malloc((size_t)n + 260);
+    if (!child) { sy_dir_close(&d); return -ENOMEM; }
+    while ((rc = sy_dir_next(&d)) == 1) {
+        int r2;
+        snprintf(child, (size_t)n + 260, "%s/%s", path, d.name);
+        r2 = ct_remove_tree(child);
+        if (r2 != 0 && !first) first = r2;
+    }
+    sy_dir_close(&d);
+    free(child);
+    if (rc < 0 && !first) first = rc;
+    rc = sy_rmdir(path);
+    return first ? first : rc;
+}
