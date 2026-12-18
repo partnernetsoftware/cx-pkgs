@@ -6,7 +6,7 @@ Guide: [`pkgs/testx/README.md`](../../../pkgs/testx/README.md)
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`testx.check`](#testxcheck) | `#pragma cx use testx.check` | 0.2.12 | - | - | Minimal assertion and test check helper |
+| [`testx.check`](#testxcheck) | `#pragma cx use testx.check` | 0.2.13 | - | - | Minimal assertion and test check helper |
 
 ## testx.check
 
@@ -46,7 +46,7 @@ cleanup failure.  README.md: the guard should handle Windows itself (to do).
 void tk_begin(const char *prefix)
 ```
 
-[source](../../../pkgs/testx/check.cx#L47)
+[source](../../../pkgs/testx/check.cx#L51)
 
 ### tk_ok
 
@@ -59,7 +59,7 @@ its output, so a failure on a remote runner can be read from the log. Output onl
 is COND's. Verdict and INFO lines go straight to descriptor 1, one write per line, so a log
 shows every case up to the moment a run is killed (a buffered line would die with it).
 
-[source](../../../pkgs/testx/check.cx#L75)
+[source](../../../pkgs/testx/check.cx#L79)
 
 ### tk_failed
 
@@ -67,7 +67,7 @@ shows every case up to the moment a run is killed (a buffered line would die wit
 int tk_failed(void)
 ```
 
-[source](../../../pkgs/testx/check.cx#L90)
+[source](../../../pkgs/testx/check.cx#L94)
 
 ### tk_passed
 
@@ -75,7 +75,7 @@ int tk_failed(void)
 int tk_passed(void)
 ```
 
-[source](../../../pkgs/testx/check.cx#L91)
+[source](../../../pkgs/testx/check.cx#L95)
 
 ### tk_has
 
@@ -83,7 +83,7 @@ int tk_passed(void)
 int tk_has(const char *hay, const char *needle)
 ```
 
-[source](../../../pkgs/testx/check.cx#L93)
+[source](../../../pkgs/testx/check.cx#L97)
 
 ### tk_line
 
@@ -91,7 +91,7 @@ int tk_has(const char *hay, const char *needle)
 int tk_line(const char *hay, const char *line)
 ```
 
-[source](../../../pkgs/testx/check.cx#L98)
+[source](../../../pkgs/testx/check.cx#L102)
 
 ### tk_cmd_init
 
@@ -99,7 +99,7 @@ int tk_line(const char *hay, const char *line)
 void tk_cmd_init(tk_cmd *c)
 ```
 
-[source](../../../pkgs/testx/check.cx#L137)
+[source](../../../pkgs/testx/check.cx#L141)
 
 ### tk_exec
 
@@ -110,7 +110,7 @@ int tk_exec(const tk_cmd *c)
 run C: its exit code (128+sig, 124 past the deadline), or -errno when it could not run;
 stdout and stderr in tk_out() / tk_err() until the next run
 
-[source](../../../pkgs/testx/check.cx#L145)
+[source](../../../pkgs/testx/check.cx#L149)
 
 ### tk_driver
 
@@ -120,7 +120,7 @@ const char *tk_driver(void)
 
 the compiler checks build with: $CX_DRIVER, else "cx"
 
-[source](../../../pkgs/testx/check.cx#L162)
+[source](../../../pkgs/testx/check.cx#L166)
 
 ### tk_build
 
@@ -133,7 +133,7 @@ tk_err()). A driver the system cannot execute directly (-ENOEXEC: an APE cx.com 
 run as "sh DRIVER"; where /usr/bin/codesign exists (macOS) OUT is signed ad hoc, as a built
 binary must be before it runs there.
 
-[source](../../../pkgs/testx/check.cx#L171)
+[source](../../../pkgs/testx/check.cx#L175)
 
 ### tk_run
 
@@ -143,7 +143,7 @@ int tk_run(char **argv, const char *cwd, long deadline_ms)
 
 exit code (128+sig, 124 past the deadline), or -errno when the child could not run
 
-[source](../../../pkgs/testx/check.cx#L192)
+[source](../../../pkgs/testx/check.cx#L196)
 
 ### tk_runm
 
@@ -153,7 +153,7 @@ int tk_runm(char **argv, const char *cwd, long deadline_ms)
 
 the same with stderr merged into tk_out()
 
-[source](../../../pkgs/testx/check.cx#L194)
+[source](../../../pkgs/testx/check.cx#L198)
 
 ### tk_rc
 
@@ -161,7 +161,7 @@ the same with stderr merged into tk_out()
 int tk_rc(void)
 ```
 
-[source](../../../pkgs/testx/check.cx#L196)
+[source](../../../pkgs/testx/check.cx#L200)
 
 ### tk_outn
 
@@ -171,7 +171,7 @@ long tk_outn(void)
 
 the bytes of tk_out(), which may hold NUL bytes of binary output
 
-[source](../../../pkgs/testx/check.cx#L198)
+[source](../../../pkgs/testx/check.cx#L202)
 
 ### tk_out
 
@@ -179,7 +179,7 @@ the bytes of tk_out(), which may hold NUL bytes of binary output
 const char *tk_out(void)
 ```
 
-[source](../../../pkgs/testx/check.cx#L199)
+[source](../../../pkgs/testx/check.cx#L203)
 
 ### tk_err
 
@@ -187,7 +187,7 @@ const char *tk_out(void)
 const char *tk_err(void)
 ```
 
-[source](../../../pkgs/testx/check.cx#L200)
+[source](../../../pkgs/testx/check.cx#L204)
 
 ### tk_timed_out
 
@@ -195,7 +195,7 @@ const char *tk_err(void)
 int tk_timed_out(void)
 ```
 
-[source](../../../pkgs/testx/check.cx#L201)
+[source](../../../pkgs/testx/check.cx#L205)
 
 ### tk_truncated
 
@@ -203,7 +203,7 @@ int tk_timed_out(void)
 int tk_truncated(void)
 ```
 
-[source](../../../pkgs/testx/check.cx#L202)
+[source](../../../pkgs/testx/check.cx#L206)
 
 ### tk_scratch
 
@@ -213,7 +213,7 @@ int tk_scratch(const char *tag, char *dir, long cap)
 
 a new empty directory sy_tmpdir()/TAG-XXXXXX into DIR; 0 or -errno
 
-[source](../../../pkgs/testx/check.cx#L205)
+[source](../../../pkgs/testx/check.cx#L209)
 
 ### tk_write
 
@@ -223,7 +223,7 @@ int tk_write(const char *dir, const char *rel, const char *text)
 
 DIR/REL := TEXT, parent directories made; 0 or -errno
 
-[source](../../../pkgs/testx/check.cx#L235)
+[source](../../../pkgs/testx/check.cx#L239)
 
 ### tk_cases_init
 
@@ -231,7 +231,7 @@ DIR/REL := TEXT, parent directories made; 0 or -errno
 void tk_cases_init(int argc, char **argv)
 ```
 
-[source](../../../pkgs/testx/check.cx#L247)
+[source](../../../pkgs/testx/check.cx#L251)
 
 ### tk_case
 
@@ -239,7 +239,7 @@ void tk_cases_init(int argc, char **argv)
 int tk_case(const char *name)
 ```
 
-[source](../../../pkgs/testx/check.cx#L253)
+[source](../../../pkgs/testx/check.cx#L257)
 
 ### tk_cleanup
 
@@ -252,7 +252,7 @@ A program built into the directory may stay locked for a moment after it exited 
 keeps the image open while a scanner reads it), so the removal is tried up to 20 times,
 100 ms apart, before it counts as failed.
 
-[source](../../../pkgs/testx/check.cx#L290)
+[source](../../../pkgs/testx/check.cx#L294)
 
 ### tk_end
 
@@ -260,7 +260,7 @@ keeps the image open while a scanner reads it), so the removal is tried up to 20
 int tk_end(const char *marker, const char *extra)
 ```
 
-[source](../../../pkgs/testx/check.cx#L311)
+[source](../../../pkgs/testx/check.cx#L315)
 
 ### Constants and types
 
