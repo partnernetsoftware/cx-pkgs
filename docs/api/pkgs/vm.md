@@ -957,7 +957,7 @@ void nv_power_on(nv_dev *n)
 Put the controller in its power-on state (registers, queues, PCI configuration); the image
 stays open and the callbacks are cleared. For a machine that is created anew around the disk.
 
-[source](../../../pkgs/vm/nvme.cx#L503)
+[source](../../../pkgs/vm/nvme.cx#L529)
 
 ### nv_open
 
@@ -967,7 +967,7 @@ int nv_open(nv_dev *n, const char *path, int readonly)
 
 Open the raw image PATH as the controller's namespace 1. 0 or -errno.
 
-[source](../../../pkgs/vm/nvme.cx#L529)
+[source](../../../pkgs/vm/nvme.cx#L555)
 
 ### nv_close
 
@@ -977,13 +977,14 @@ void nv_close(nv_dev *n)
 
 Close the image.
 
-[source](../../../pkgs/vm/nvme.cx#L550)
+[source](../../../pkgs/vm/nvme.cx#L576)
 
 ### Constants and types
 
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `nv_queue` | type | `typedef struct nv_queue` |  |
+| `nv_err` | type | `typedef struct nv_err` |  |
 | `nv_dev` | type | `typedef struct nv_dev` |  |
 | `NV_SC_OK` | const | `NV_SC_OK = 0x00` | status codes (generic command status unless noted) |
 | `NV_SC_INTERNAL` | const | `NV_SC_INTERNAL = 0x06` | status codes (generic command status unless noted) |
