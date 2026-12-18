@@ -4,14 +4,17 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`vm.a64`](#vma64) | `#pragma cx use vm.a64` | 0.1.0 | - | `pkgs/vm/check-a64.cx` | Software arm64 CPU: A64 interpreter, EL0/EL1 exceptions, VMSAv8-64 MMU with soft TLB, generic timer, FP/AdvSIMD (cx-qemu fallback without KVM/HVF) |
+| [`vm.acpi`](#vmacpi) | `#pragma cx use vm.acpi` | 0.1.0 | mem.heap | - | ACPI tables for the firmware-booted PC: AML encoder, DSDT, FADT, MADT, WAET, RSDT/XSDT/RSDP and the firmware table-loader script (cx-qemu) |
 | [`vm.cpio`](#vmcpio) | `#pragma cx use vm.cpio` | 0.1.0 | - | - | newc cpio writer for Linux initramfs images (cx-qemu) |
 | [`vm.fdt`](#vmfdt) | `#pragma cx use vm.fdt` | 0.1.0 | - | - | Flattened device tree (DTB v17) writer and lookup reader (cx-qemu) |
-| [`vm.gic3`](#vmgic3) | `#pragma cx use vm.gic3` | 0.1.0 | - | - | GICv3 interrupt controller model for the software arm64 CPU: distributor, redistributor, ICC_* CPU interface (one PE, no LPIs) (cx-qemu) |
-| [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.2.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
-| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.2.1 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
+| [`vm.fwcfg`](#vmfwcfg) | `#pragma cx use vm.fwcfg` | 0.1.0 | - | - | Firmware-configuration device for UEFI guest firmware: numbered items, named files, data port and DMA interface (cx-qemu) |
+| [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.3.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
+| [`vm.nvme`](#vmnvme) | `#pragma cx use vm.nvme` | 0.1.0 | vm.pci,sys.fs | - | NVMe 1.4 controller with one namespace on a raw image: admin and NVM commands, PRP lists, MSI-X or INTx (cx-qemu) |
+| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.3.0 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, extension hooks for a platform layer (cx-qemu) |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
-| [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.1.0 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer (cx-qemu software CPU) |
+| [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.2.0 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer, I/O APIC (cx-qemu software CPU) |
+| [`vm.pcfw`](#vmpcfw) | `#pragma cx use vm.pcfw` | 0.1.0 | vm.pc,vm.kvm,vm.x86,vm.pci,vm.fwcfg,vm.acpi,sys.fs,sys.time,mem.heap | - | Firmware-booted PC over vm.pc: UEFI firmware image at the reset vector, host and ISA bridges, ACPI PM block and timer, RTC, fw_cfg, display adapter with EDID (cx-qemu) |
+| [`vm.pci`](#vmpci) | `#pragma cx use vm.pci` | 0.1.0 | - | - | PCI bus 0 with configuration mechanism #1: type-0 headers, BAR probe and decode, capability list with MSI-X, port and memory dispatch (cx-qemu) |
 | [`vm.pl011`](#vmpl011) | `#pragma cx use vm.pl011` | 0.1.0 | - | - | ARM PrimeCell PL011 UART model: registers, ids, TX/RX interrupts (cx-qemu) |
 | [`vm.tap`](#vmtap) | `#pragma cx use vm.tap` | 0.1.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux TAP device open (TUNSETIFF IFF_TAP\|IFF_NO_PI, non-blocking) (cx-qemu) |
 | [`vm.uart`](#vmuart) | `#pragma cx use vm.uart` | 0.1.0 | - | - | 16550A UART device model: loopback probe, FIFO id, THR-empty and RX interrupts (cx-qemu) |
@@ -21,168 +24,144 @@
 | [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.1.1 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
 | [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.1.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
-| [`vm.virtsoft`](#vmvirtsoft) | `#pragma cx use vm.virtsoft` | 0.1.0 | vm.a64,vm.gic3,vm.virt,mem.heap,sys.time | - | Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu) |
 | [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
 | [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.1 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
 
-## vm.a64
+## vm.acpi
 
-Source: [`pkgs/vm/a64.cx`](../../../pkgs/vm/a64.cx)
+Source: [`pkgs/vm/acpi.cx`](../../../pkgs/vm/acpi.cx)
 
-Software arm64 CPU: A64 interpreter, EL0/EL1 exceptions, VMSAv8-64 MMU with soft TLB, generic timer, FP/AdvSIMD (cx-qemu fallback without KVM/HVF)
+ACPI tables for the firmware-booted PC: AML encoder, DSDT, FADT, MADT, WAET, RSDT/XSDT/RSDP and the firmware table-loader script (cx-qemu)
 
-### a6_ram_add
-
-```c
-int a6_ram_add(a6_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_t *dirty)
-```
-
-Add guest RAM [GPA, GPA+N) backed by HOST; DIRTY (optional) gets one bit per 4 KiB page written.
-
-[source](../../../pkgs/vm/a64.cx#L115)
-
-### a6_phys_read64
+### ac_byte
 
 ```c
-uint64_t a6_phys_read64(a6_cpu *c, uint64_t pa)
+void ac_byte(ac_buf *b, int v)
 ```
 
-[source](../../../pkgs/vm/a64.cx#L177)
+Append one byte.
 
-### a6_tlb_flush
+[source](../../../pkgs/vm/acpi.cx#L79)
+
+### ac_bytes
 
 ```c
-void a6_tlb_flush(a6_cpu *c)
+void ac_bytes(ac_buf *b, const void *p, long n)
 ```
 
-Invalidate every TLB entry: a new generation in tag bits 63:55 (no tag of an older one matches);
-clear the arrays only when the generation counter wraps.
+Append N bytes.
 
-[source](../../../pkgs/vm/a64.cx#L185)
+[source](../../../pkgs/vm/acpi.cx#L84)
 
-### a6_timer_lines
+### ac_le
 
 ```c
-int a6_timer_lines(a6_cpu *c)
+void ac_le(ac_buf *b, uint64_t v, int sz)
 ```
 
-Timer outputs at the current time: bit 0 the virtual timer (PPI 27) asserts, bit 1 the physical
-EL1 timer (PPI 30).
+Append V as SZ little-endian bytes.
 
-[source](../../../pkgs/vm/a64.cx#L994)
+[source](../../../pkgs/vm/acpi.cx#L92)
 
-### a6_timer_next
+### ac_align
 
 ```c
-int64_t a6_timer_next(a6_cpu *c)
+void ac_align(ac_buf *b, long align)
 ```
 
-nanoseconds until the next timer expiry (0 = due), or -1 when none is armed and unmasked
+Pad with zero bytes to a multiple of ALIGN.
 
-[source](../../../pkgs/vm/a64.cx#L1004)
+[source](../../../pkgs/vm/acpi.cx#L98)
 
-### a6_run
+### ac_name
 
 ```c
-int a6_run(a6_cpu *c, long budget)
+void ac_name(ac_buf *b, const char *path)
 ```
 
-Run up to BUDGET instructions. Interrupts: c->irq / c->fiq are level lines the host drives.
+Append an AML name: PATH is "\\_SB.PCI0", "ISA", "_HID" ... (segments padded with '_').
 
-[source](../../../pkgs/vm/a64.cx#L2763)
+[source](../../../pkgs/vm/acpi.cx#L105)
 
-### a6_init
+### ac_int
 
 ```c
-void a6_init(a6_cpu *c)
+void ac_int(ac_buf *b, uint64_t v)
 ```
 
-reset: EL1h, all of DAIF masked, MMU and caches off
+Append an AML integer constant in its shortest form.
 
-[source](../../../pkgs/vm/a64.cx#L2791)
+[source](../../../pkgs/vm/acpi.cx#L136)
 
-### a6_get_x
+### ac_str
 
 ```c
-uint64_t a6_get_x(a6_cpu *c, int i)
+void ac_str(ac_buf *b, const char *s)
 ```
 
-register access for the host (boot setup, gdb-style inspection, tests)
+Append an AML string.
 
-[source](../../../pkgs/vm/a64.cx#L2820)
+[source](../../../pkgs/vm/acpi.cx#L155)
 
-### a6_set_x
+### ac_eisaid
 
 ```c
-void a6_set_x(a6_cpu *c, int i, uint64_t v)
+void ac_eisaid(ac_buf *b, const char *id)
 ```
 
-[source](../../../pkgs/vm/a64.cx#L2821)
+Append the compressed EISA id of a 7-character PNP id ("PNP0A03") as a DWord constant.
 
-### a6_get_sp
+[source](../../../pkgs/vm/acpi.cx#L161)
+
+### ac_open
 
 ```c
-uint64_t a6_get_sp(a6_cpu *c)
+long ac_open(ac_buf *b, int ext, int op)
 ```
 
-[source](../../../pkgs/vm/a64.cx#L2824)
+Start an object that carries a PkgLength (OP 0x10 Scope, 0x14 Method, 0x11 Buffer, 0x12 Package;
+EXT 1 puts the 0x5b prefix first: 0x82 Device). Returns the mark for ac_close.
 
-### a6_set_sp
+[source](../../../pkgs/vm/acpi.cx#L176)
+
+### ac_close
 
 ```c
-void a6_set_sp(a6_cpu *c, uint64_t v)
+void ac_close(ac_buf *b, long mark)
 ```
 
-[source](../../../pkgs/vm/a64.cx#L2825)
+Close the object opened at MARK: insert its PkgLength in the shortest encoding.
 
-### a6_get_pc
+[source](../../../pkgs/vm/acpi.cx#L183)
+
+### ac_free
 
 ```c
-uint64_t a6_get_pc(a6_cpu *c)
+void ac_free(ac_out *o)
 ```
 
-[source](../../../pkgs/vm/a64.cx#L2826)
+Release what ac_build allocated.
 
-### a6_set_pc
+[source](../../../pkgs/vm/acpi.cx#L480)
+
+### ac_build
 
 ```c
-void a6_set_pc(a6_cpu *c, uint64_t v)
+int ac_build(const ac_cfg *c, ac_out *o)
 ```
 
-[source](../../../pkgs/vm/a64.cx#L2827)
+Build every table for CFG into OUT. Pointers between tables hold offsets into the pointed-to
+blob; the loader script (ADD_POINTER) turns them into addresses, then recomputes checksums.
 
-### a6_get_pstate
-
-```c
-uint32_t a6_get_pstate(a6_cpu *c)
-```
-
-[source](../../../pkgs/vm/a64.cx#L2828)
+[source](../../../pkgs/vm/acpi.cx#L490)
 
 ### Constants and types
 
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
-| `A6_RUN_BUDGET` | const | `A6_RUN_BUDGET = 0` | the instruction budget ran out |
-| `A6_RUN_WFI` | const | `A6_RUN_WFI = 1` | WFI: wait for an interrupt (or the timer) |
-| `A6_RUN_STOP` | const | `A6_RUN_STOP = 2` | a callback asked to stop (power off, reset), or a fatal error |
-| `A6_RUN_MMIO` | const | `A6_RUN_MMIO = 3` | reserved |
-| `A6_RUN_TIMER` | const | `A6_RUN_TIMER = 4` | the guest reprogrammed a timer: recompute the timer interrupt lines |
-| `A6_N` | const | `A6_N = 0x80000000u` | PSTATE bits as SPSR lays them out |
-| `A6_D` | const | `A6_D = 0x200u` | PSTATE bits as SPSR lays them out |
-| `A6_EC_UNKNOWN` | const | `A6_EC_UNKNOWN = 0x00` | exception classes (ESR_ELx.EC) |
-| `A6_EC_SMC` | const | `A6_EC_SMC = 0x17` | exception classes (ESR_ELx.EC) |
-| `A6_EC_DABT_LOW` | const | `A6_EC_DABT_LOW = 0x24` | exception classes (ESR_ELx.EC) |
-| `A6_SR_SCTLR` | const | `A6_SR_SCTLR` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
-| `A6_SR_ELR` | const | `A6_SR_ELR` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
-| `A6_SR_CONTEXTIDR` | const | `A6_SR_CONTEXTIDR` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
-| `A6_SR_CNTV_CTL` | const | `A6_SR_CNTV_CTL` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
-| `A6_SR_SPSR_IRQ` | const | `A6_SR_SPSR_IRQ` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
-| `A6_SR_CNTVOFF` | const | `A6_SR_CNTVOFF` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
-| `A6_SR_N` | const | `A6_SR_N` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
-| `a6_ram` | type | `typedef struct a6_ram` |  |
-| `a6_tlbe` | type | `typedef struct a6_tlbe` |  |
-| `a6_cpu` | type | `typedef struct a6_cpu` |  |
+| `ac_cfg` | type | `typedef struct ac_cfg` |  |
+| `ac_out` | type | `typedef struct ac_out` |  |
+| `ac_buf` | type | `typedef struct ac_buf` |  |
 
 ## vm.cpio
 
@@ -383,65 +362,71 @@ Property PROP of the node at PATH ("/" root, "/chosen", "/cpus/cpu@0"); LEN gets
 | --- | --- | --- | --- |
 | `vfd_tree` | type | `typedef struct vfd_tree` |  |
 
-## vm.gic3
+## vm.fwcfg
 
-Source: [`pkgs/vm/gic3.cx`](../../../pkgs/vm/gic3.cx)
+Source: [`pkgs/vm/fwcfg.cx`](../../../pkgs/vm/fwcfg.cx)
 
-GICv3 interrupt controller model for the software arm64 CPU: distributor, redistributor, ICC_* CPU interface (one PE, no LPIs) (cx-qemu)
+Firmware-configuration device for UEFI guest firmware: numbered items, named files, data port and DMA interface (cx-qemu)
 
-### g3_init
-
-```c
-void g3_init(g3_gic *g)
-```
-
-[source](../../../pkgs/vm/gic3.cx#L36)
-
-### g3_lines
+### fwc_add_item
 
 ```c
-int g3_lines(g3_gic *g)
+int fwc_add_item(fwc_dev *f, int key, const void *data, long n)
 ```
 
-[source](../../../pkgs/vm/gic3.cx#L88)
+Add numbered item KEY backed by DATA (kept by reference: it must outlive the device).
 
-### g3_set_level
+[source](../../../pkgs/vm/fwcfg.cx#L66)
+
+### fwc_init
 
 ```c
-void g3_set_level(g3_gic *g, int intid, int level)
+void fwc_init(fwc_dev *f)
 ```
 
-[source](../../../pkgs/vm/gic3.cx#L90)
+A device that holds the signature, the feature bits and an empty file directory.
 
-### g3_dist
+[source](../../../pkgs/vm/fwcfg.cx#L100)
+
+### fwc_add_file
 
 ```c
-int g3_dist(g3_gic *g, uint64_t off, int len, int wr, uint64_t *val)
+int fwc_add_file(fwc_dev *f, const char *name, const void *data, long n)
 ```
 
-[source](../../../pkgs/vm/gic3.cx#L186)
+Add file NAME (at most 55 characters) backed by DATA; its selector, or -errno.
 
-### g3_redist
+[source](../../../pkgs/vm/fwcfg.cx#L113)
+
+### fwc_set_file
 
 ```c
-int g3_redist(g3_gic *g, uint64_t off, int len, int wr, uint64_t *val)
+int fwc_set_file(fwc_dev *f, const char *name, const void *data, long n)
 ```
 
-[source](../../../pkgs/vm/gic3.cx#L221)
+Replace the contents of file NAME (the directory entry follows the new size).
 
-### g3_sysreg
+[source](../../../pkgs/vm/fwcfg.cx#L127)
+
+### fwc_pio
 
 ```c
-int g3_sysreg(g3_gic *g, uint32_t enc, int wr, uint64_t *val)
+int fwc_pio(fwc_dev *f, int port, int out, unsigned char *d, int size)
 ```
 
-[source](../../../pkgs/vm/gic3.cx#L245)
+One port access at 0x510..0x51b. 1 when the port is ours.
+
+[source](../../../pkgs/vm/fwcfg.cx#L186)
 
 ### Constants and types
 
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
-| `g3_gic` | type | `typedef struct g3_gic` |  |
+| `FWC_SIGNATURE` | const | `FWC_SIGNATURE = 0x00` |  |
+| `FWC_MAX_CPUS` | const | `FWC_MAX_CPUS = 0x0f` |  |
+| `FWC_CMDLINE_DATA` | const | `FWC_CMDLINE_DATA = 0x15` |  |
+| `fwc_item` | type | `typedef struct fwc_item` |  |
+| `fwc_dev` | type | `typedef struct fwc_dev` |  |
 
 ## vm.kvm
 
@@ -457,7 +442,7 @@ int vmk_unmap(void *p, long n)
 
 Unmap N bytes at P that a vmk_* call mapped.
 
-[source](../../../pkgs/vm/kvm.cx#L214)
+[source](../../../pkgs/vm/kvm.cx#L219)
 
 ### vmk_supported
 
@@ -467,7 +452,7 @@ int vmk_supported(void)
 
 1 when this host can attempt the x86 PC machine (Linux x86_64), else 0.
 
-[source](../../../pkgs/vm/kvm.cx#L222)
+[source](../../../pkgs/vm/kvm.cx#L227)
 
 ### vmk_host_arch
 
@@ -477,7 +462,7 @@ const char *vmk_host_arch(void)
 
 The KVM host architecture ("x86_64" or "arm64") when this is Linux on one of them, else 0.
 
-[source](../../../pkgs/vm/kvm.cx#L228)
+[source](../../../pkgs/vm/kvm.cx#L233)
 
 ### vmk_fd_ioctl
 
@@ -487,7 +472,7 @@ long vmk_fd_ioctl(int fd, long req, void *arg)
 
 ioctl(2) on any KVM fd (system, VM, vCPU or device): the result or -errno.
 
-[source](../../../pkgs/vm/kvm.cx#L234)
+[source](../../../pkgs/vm/kvm.cx#L239)
 
 ### vmk_open
 
@@ -498,7 +483,7 @@ int vmk_open(vmk_sys *k)
 Open /dev/kvm into K and check the stable API version (12) and the vCPU mmap size.
 0, -ENODEV (no /dev/kvm), -EACCES, -EPROTO (other API version) or -errno.
 
-[source](../../../pkgs/vm/kvm.cx#L241)
+[source](../../../pkgs/vm/kvm.cx#L246)
 
 ### vmk_check_ext
 
@@ -508,7 +493,7 @@ long vmk_check_ext(vmk_sys *k, long cap)
 
 KVM_CHECK_EXTENSION on the system fd: the capability value (0 = absent) or -errno.
 
-[source](../../../pkgs/vm/kvm.cx#L267)
+[source](../../../pkgs/vm/kvm.cx#L272)
 
 ### vmk_close
 
@@ -518,7 +503,7 @@ void vmk_close(vmk_sys *k)
 
 Close the system fd.
 
-[source](../../../pkgs/vm/kvm.cx#L273)
+[source](../../../pkgs/vm/kvm.cx#L278)
 
 ### vmk_vm_create
 
@@ -526,11 +511,11 @@ Close the system fd.
 int vmk_vm_create(vmk_sys *k, vmk_vm *vm)
 ```
 
-Create a VM with the x86 PC set-up every guest here needs: TSS and identity-map pages just below
-4 GiB (Intel VMX needs them for real mode), in-kernel PIC + IOAPIC + LAPIC, and an in-kernel
+Create a VM with the x86 PC set-up every guest here needs: TSS and identity-map pages at
+0xfeffc000..0xfeffffff (Intel VMX needs them for real mode; VMK_IDMAP_GPA / VMK_IDMAP_SIZE), in-kernel PIC + IOAPIC + LAPIC, and an in-kernel
 PIT (8254) whose speaker port is left to userspace.
 
-[source](../../../pkgs/vm/kvm.cx#L281)
+[source](../../../pkgs/vm/kvm.cx#L286)
 
 ### vmk_vm_close
 
@@ -540,7 +525,7 @@ void vmk_vm_close(vmk_vm *vm)
 
 Close the VM fd (its slots and vCPUs go with it once their fds are closed).
 
-[source](../../../pkgs/vm/kvm.cx#L308)
+[source](../../../pkgs/vm/kvm.cx#L313)
 
 ### vmk_mem_alloc
 
@@ -551,7 +536,7 @@ int vmk_mem_alloc(long n, unsigned char **p)
 Map N bytes (a multiple of 4096) of zeroed anonymous memory for guest RAM into *P.
 MAP_NORESERVE: untouched guest pages cost nothing.
 
-[source](../../../pkgs/vm/kvm.cx#L315)
+[source](../../../pkgs/vm/kvm.cx#L320)
 
 ### vmk_mem_slot
 
@@ -562,7 +547,7 @@ int vmk_mem_slot(vmk_vm *vm, int slot, uint64_t gpa, void *host, uint64_t n, int
 Back guest-physical [GPA, GPA+N) with host memory HOST in slot SLOT (FLAGS: VMK_MEM_*).
 N 0 deletes the slot.
 
-[source](../../../pkgs/vm/kvm.cx#L327)
+[source](../../../pkgs/vm/kvm.cx#L332)
 
 ### vmk_dirty_log
 
@@ -573,7 +558,7 @@ int vmk_dirty_log(vmk_vm *vm, int slot, void *bitmap)
 KVM_GET_DIRTY_LOG for SLOT into BITMAP (one bit per 4 KiB page, 64-bit aligned, cleared by the
 kernel after the read). Needs the slot created with VMK_MEM_LOG_DIRTY_PAGES.
 
-[source](../../../pkgs/vm/kvm.cx#L344)
+[source](../../../pkgs/vm/kvm.cx#L349)
 
 ### vmk_irq_line
 
@@ -583,7 +568,31 @@ int vmk_irq_line(vmk_vm *vm, int irq, int level)
 
 Raise (LEVEL 1) or lower (0) interrupt line IRQ of the in-kernel PIC/IOAPIC.
 
-[source](../../../pkgs/vm/kvm.cx#L357)
+[source](../../../pkgs/vm/kvm.cx#L362)
+
+### vmk_gsi_routing_pc
+
+```c
+int vmk_gsi_routing_pc(vmk_vm *vm)
+```
+
+Route the 24 interrupt lines the way a PC wires them: line N to 8259 input N (N < 16, not 2)
+and to I/O APIC input N, except line 0 (the 8254), which reaches I/O APIC input 2. The default
+KVM routing puts line 0 on I/O APIC input 0; a machine that describes itself with ACPI uses
+this one and an interrupt source override IRQ 0 -> 2 in its MADT.
+
+[source](../../../pkgs/vm/kvm.cx#L374)
+
+### vmk_msi
+
+```c
+int vmk_msi(vmk_vm *vm, uint64_t addr, uint32_t data)
+```
+
+Deliver the message-signalled interrupt a device would write: ADDR is the 64-bit message
+address (0xfeeXXXXX), DATA the message data (vector, delivery mode, trigger).
+
+[source](../../../pkgs/vm/kvm.cx#L402)
 
 ### vmk_vm_create_bare
 
@@ -594,7 +603,7 @@ int vmk_vm_create_bare(vmk_sys *k, vmk_vm *vm, long type)
 Create a VM of machine TYPE (KVM_CREATE_VM argument; arm64: IPA bits, 0 = 40) with no
 architecture set-up: the arm64 machine (vm.virt) adds its own interrupt controller.
 
-[source](../../../pkgs/vm/kvm.cx#L389)
+[source](../../../pkgs/vm/kvm.cx#L436)
 
 ### vmk_vcpu_open
 
@@ -604,7 +613,7 @@ int vmk_vcpu_open(vmk_vm *vm, int id, vmk_vcpu *c)
 
 Create vCPU ID of VM into C: its fd and the mmapped kvm_run block, no per-architecture state.
 
-[source](../../../pkgs/vm/kvm.cx#L401)
+[source](../../../pkgs/vm/kvm.cx#L448)
 
 ### vmk_vcpu_create
 
@@ -614,7 +623,7 @@ int vmk_vcpu_create(vmk_vm *vm, int id, vmk_vcpu *c)
 
 Create vCPU ID of VM into C: its fd, the mmapped kvm_run block and the host-supported CPUID.
 
-[source](../../../pkgs/vm/kvm.cx#L422)
+[source](../../../pkgs/vm/kvm.cx#L469)
 
 ### vmk_vcpu_close
 
@@ -624,7 +633,7 @@ void vmk_vcpu_close(vmk_vcpu *c)
 
 Unmap kvm_run and close the vCPU fd.
 
-[source](../../../pkgs/vm/kvm.cx#L453)
+[source](../../../pkgs/vm/kvm.cx#L500)
 
 ### vmk_run
 
@@ -634,7 +643,7 @@ int vmk_run(vmk_vcpu *c)
 
 KVM_RUN once: 0 with c->run describing the exit, -EINTR when a signal stopped it, or -errno.
 
-[source](../../../pkgs/vm/kvm.cx#L462)
+[source](../../../pkgs/vm/kvm.cx#L509)
 
 ### vmk_get_regs
 
@@ -642,7 +651,7 @@ KVM_RUN once: 0 with c->run describing the exit, -EINTR when a signal stopped it
 int vmk_get_regs(vmk_vcpu *c, vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L467)
+[source](../../../pkgs/vm/kvm.cx#L514)
 
 ### vmk_set_regs
 
@@ -650,7 +659,7 @@ int vmk_get_regs(vmk_vcpu *c, vmk_regs *r)
 int vmk_set_regs(vmk_vcpu *c, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L472)
+[source](../../../pkgs/vm/kvm.cx#L519)
 
 ### vmk_get_sregs
 
@@ -658,7 +667,7 @@ int vmk_set_regs(vmk_vcpu *c, const vmk_regs *r)
 int vmk_get_sregs(vmk_vcpu *c, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L477)
+[source](../../../pkgs/vm/kvm.cx#L524)
 
 ### vmk_set_sregs
 
@@ -666,7 +675,7 @@ int vmk_get_sregs(vmk_vcpu *c, vmk_sregs *s)
 int vmk_set_sregs(vmk_vcpu *c, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L482)
+[source](../../../pkgs/vm/kvm.cx#L529)
 
 ### vmk_vcpu_ioctl
 
@@ -676,7 +685,7 @@ long vmk_vcpu_ioctl(vmk_vcpu *c, long req, void *arg)
 
 Generic vCPU / VM ioctl for state calls this module does not wrap yet (snapshots).
 
-[source](../../../pkgs/vm/kvm.cx#L488)
+[source](../../../pkgs/vm/kvm.cx#L535)
 
 ### vmk_vm_ioctl
 
@@ -684,7 +693,7 @@ Generic vCPU / VM ioctl for state calls this module does not wrap yet (snapshots
 long vmk_vm_ioctl(vmk_vm *vm, long req, void *arg)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L493)
+[source](../../../pkgs/vm/kvm.cx#L540)
 
 ### vmk_exit_reason
 
@@ -692,7 +701,7 @@ long vmk_vm_ioctl(vmk_vm *vm, long req, void *arg)
 int vmk_exit_reason(const vmk_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L507)
+[source](../../../pkgs/vm/kvm.cx#L554)
 
 ### vmk_io_dir
 
@@ -703,7 +712,7 @@ int vmk_io_dir(const vmk_vcpu *c)
 IO exit: direction (0 in, 1 out), access size, port, repeat count, and the data pointer inside
 kvm_run (count * size bytes: read them for out, fill them for in).
 
-[source](../../../pkgs/vm/kvm.cx#L511)
+[source](../../../pkgs/vm/kvm.cx#L558)
 
 ### vmk_io_size
 
@@ -711,7 +720,7 @@ kvm_run (count * size bytes: read them for out, fill them for in).
 int vmk_io_size(const vmk_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L512)
+[source](../../../pkgs/vm/kvm.cx#L559)
 
 ### vmk_io_port
 
@@ -719,7 +728,7 @@ int vmk_io_size(const vmk_vcpu *c)
 int vmk_io_port(const vmk_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L513)
+[source](../../../pkgs/vm/kvm.cx#L560)
 
 ### vmk_io_count
 
@@ -727,7 +736,7 @@ int vmk_io_port(const vmk_vcpu *c)
 int vmk_io_count(const vmk_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L514)
+[source](../../../pkgs/vm/kvm.cx#L561)
 
 ### vmk_io_data
 
@@ -735,7 +744,7 @@ int vmk_io_count(const vmk_vcpu *c)
 unsigned char *vmk_io_data(vmk_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L516)
+[source](../../../pkgs/vm/kvm.cx#L563)
 
 ### vmk_mmio_addr
 
@@ -745,7 +754,7 @@ uint64_t vmk_mmio_addr(const vmk_vcpu *c)
 
 MMIO exit: guest-physical address, length (1..8), 1 for a write; the data bytes at run+40.
 
-[source](../../../pkgs/vm/kvm.cx#L523)
+[source](../../../pkgs/vm/kvm.cx#L570)
 
 ### vmk_mmio_len
 
@@ -753,7 +762,7 @@ MMIO exit: guest-physical address, length (1..8), 1 for a write; the data bytes 
 int vmk_mmio_len(const vmk_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L524)
+[source](../../../pkgs/vm/kvm.cx#L571)
 
 ### vmk_mmio_is_write
 
@@ -761,7 +770,7 @@ int vmk_mmio_len(const vmk_vcpu *c)
 int vmk_mmio_is_write(const vmk_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L525)
+[source](../../../pkgs/vm/kvm.cx#L572)
 
 ### vmk_mmio_data
 
@@ -769,7 +778,7 @@ int vmk_mmio_is_write(const vmk_vcpu *c)
 unsigned char *vmk_mmio_data(vmk_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L526)
+[source](../../../pkgs/vm/kvm.cx#L573)
 
 ### vmk_exit_detail
 
@@ -779,7 +788,7 @@ uint64_t vmk_exit_detail(const vmk_vcpu *c)
 
 Entry failure reason / internal error sub-code / system event type, by exit kind.
 
-[source](../../../pkgs/vm/kvm.cx#L529)
+[source](../../../pkgs/vm/kvm.cx#L576)
 
 ### vmk_ready_for_irq
 
@@ -789,7 +798,7 @@ int vmk_ready_for_irq(const vmk_vcpu *c)
 
 1 when the guest has interrupts enabled and an interrupt can be injected now.
 
-[source](../../../pkgs/vm/kvm.cx#L532)
+[source](../../../pkgs/vm/kvm.cx#L579)
 
 ### vmk_request_irq_window
 
@@ -799,7 +808,7 @@ void vmk_request_irq_window(vmk_vcpu *c, int on)
 
 Ask KVM_RUN to return as soon as the guest can take an interrupt (1) or not (0).
 
-[source](../../../pkgs/vm/kvm.cx#L535)
+[source](../../../pkgs/vm/kvm.cx#L582)
 
 ### vmk_immediate_exit
 
@@ -809,7 +818,7 @@ void vmk_immediate_exit(vmk_vcpu *c, int on)
 
 Make the next KVM_RUN return at once with -EINTR (used to stop a vCPU from a signal handler).
 
-[source](../../../pkgs/vm/kvm.cx#L538)
+[source](../../../pkgs/vm/kvm.cx#L585)
 
 ### vmk_buf_free
 
@@ -817,7 +826,7 @@ Make the next KVM_RUN return at once with -EINTR (used to stop a vCPU from a sig
 void vmk_buf_free(vmk_buf *b)
 ```
 
-[source](../../../pkgs/vm/kvm.cx#L547)
+[source](../../../pkgs/vm/kvm.cx#L594)
 
 ### vmk_rec_put
 
@@ -827,7 +836,7 @@ void vmk_rec_put(vmk_buf *b, uint32_t tag, const void *data, long n)
 
 Append record TAG with N bytes of DATA.
 
-[source](../../../pkgs/vm/kvm.cx#L556)
+[source](../../../pkgs/vm/kvm.cx#L603)
 
 ### vmk_rec_get
 
@@ -837,7 +846,7 @@ int vmk_rec_get(const unsigned char *p, long n, uint32_t tag, const unsigned cha
 
 The bytes of the first record TAG in P[0..N) into *DATA / *DN; 0, or -ENOENT.
 
-[source](../../../pkgs/vm/kvm.cx#L583)
+[source](../../../pkgs/vm/kvm.cx#L630)
 
 ### vmk_rec_copy
 
@@ -847,7 +856,7 @@ int vmk_rec_copy(const unsigned char *p, long n, uint32_t tag, void *dst, long w
 
 Like vmk_rec_get, but the record must be exactly WANT bytes; copied into DST.
 
-[source](../../../pkgs/vm/kvm.cx#L601)
+[source](../../../pkgs/vm/kvm.cx#L648)
 
 ### vmk_cpu_save
 
@@ -858,7 +867,7 @@ int vmk_cpu_save(vmk_vcpu *c, vmk_buf *b)
 Save vCPU C's architectural state (registers, XSAVE, XCRs, MSRs, events, debug registers, LAPIC,
 MP state) as records in B. The vCPU must be stopped (between vmk_run calls).
 
-[source](../../../pkgs/vm/kvm.cx#L673)
+[source](../../../pkgs/vm/kvm.cx#L720)
 
 ### vmk_cpu_load
 
@@ -869,7 +878,7 @@ int vmk_cpu_load(vmk_vcpu *c, const unsigned char *p, long n)
 Load the state vmk_cpu_save wrote (records in P[0..N)) into vCPU C, in the order KVM needs:
 special registers (APIC base) before the LAPIC, MSRs before events.
 
-[source](../../../pkgs/vm/kvm.cx#L716)
+[source](../../../pkgs/vm/kvm.cx#L763)
 
 ### vmk_vm_save
 
@@ -880,7 +889,7 @@ int vmk_vm_save(vmk_vm *vm, vmk_buf *b)
 Save the in-kernel interrupt controllers (PIC master, PIC slave, IOAPIC), the PIT and the
 kvmclock of VM as records in B.
 
-[source](../../../pkgs/vm/kvm.cx#L764)
+[source](../../../pkgs/vm/kvm.cx#L811)
 
 ### vmk_vm_load
 
@@ -890,7 +899,7 @@ int vmk_vm_load(vmk_vm *vm, const unsigned char *p, long n)
 
 Load what vmk_vm_save wrote into VM (created by vmk_vm_create, same irqchip and PIT).
 
-[source](../../../pkgs/vm/kvm.cx#L784)
+[source](../../../pkgs/vm/kvm.cx#L831)
 
 ### vmk_mem_map_file
 
@@ -902,7 +911,7 @@ Replace N bytes of guest RAM at HOST (an earlier vmk_mem_alloc mapping) with a p
 copy-on-write mapping of file FD from offset 0: many VMs restored from one RAM file share its
 pages until they write them (fork). Before the first vmk_run only.
 
-[source](../../../pkgs/vm/kvm.cx#L808)
+[source](../../../pkgs/vm/kvm.cx#L855)
 
 ### Constants and types
 
@@ -933,11 +942,72 @@ pages until they write them (fork). Before the first vmk_run only.
 | `vmk_nr` | type | `typedef struct vmk_nr` |  |
 | `vmk_buf` | type | `typedef struct vmk_buf` |  |
 
+## vm.nvme
+
+Source: [`pkgs/vm/nvme.cx`](../../../pkgs/vm/nvme.cx)
+
+NVMe 1.4 controller with one namespace on a raw image: admin and NVM commands, PRP lists, MSI-X or INTx (cx-qemu)
+
+### nv_power_on
+
+```c
+void nv_power_on(nv_dev *n)
+```
+
+Put the controller in its power-on state (registers, queues, PCI configuration); the image
+stays open and the callbacks are cleared. For a machine that is created anew around the disk.
+
+[source](../../../pkgs/vm/nvme.cx#L529)
+
+### nv_open
+
+```c
+int nv_open(nv_dev *n, const char *path, int readonly)
+```
+
+Open the raw image PATH as the controller's namespace 1. 0 or -errno.
+
+[source](../../../pkgs/vm/nvme.cx#L555)
+
+### nv_close
+
+```c
+void nv_close(nv_dev *n)
+```
+
+Close the image.
+
+[source](../../../pkgs/vm/nvme.cx#L576)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `nv_queue` | type | `typedef struct nv_queue` |  |
+| `nv_err` | type | `typedef struct nv_err` |  |
+| `nv_dev` | type | `typedef struct nv_dev` |  |
+| `NV_SC_OK` | const | `NV_SC_OK = 0x00` | status codes (generic command status unless noted) |
+| `NV_SC_INTERNAL` | const | `NV_SC_INTERNAL = 0x06` | status codes (generic command status unless noted) |
+| `NV_SC_BAD_QID` | const | `NV_SC_BAD_QID = 0x101` | status codes (generic command status unless noted) |
+| `NV_SC_CQ_BUSY` | const | `NV_SC_CQ_BUSY = 0x10c` | status codes (generic command status unless noted) |
+
 ## vm.pc
 
 Source: [`pkgs/vm/pc.cx`](../../../pkgs/vm/pc.cx)
 
-Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu)
+Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, extension hooks for a platform layer (cx-qemu)
+
+### vmp_tick_period
+
+```c
+void vmp_tick_period(vmp_pc *pc, long us)
+```
+
+Set how often devices get their tick while the vCPU runs under KVM (US microseconds, 250 ..
+20000; a device with a fast periodic interrupt, like the RTC at 1024 Hz, asks for less than
+the default 20 ms). The software CPU ticks devices on every slice and ignores this.
+
+[source](../../../pkgs/vm/pc.cx#L150)
 
 ### vmp_create_accel
 
@@ -945,12 +1015,18 @@ Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CM
 int vmp_create_accel(vmp_pc *pc, long mem_mb, int accel)
 ```
 
-Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU, on ACCEL:
-VMP_ACCEL_KVM (fail without /dev/kvm), VMP_ACCEL_SOFT (the software CPU), or VMP_ACCEL_AUTO
-(KVM when /dev/kvm opens, the software CPU when it is missing, not accessible or not
-supported on this host).
+[source](../../../pkgs/vm/pc.cx#L174)
 
-[source](../../../pkgs/vm/pc.cx#L138)
+### vmp_create_low
+
+```c
+int vmp_create_low(vmp_pc *pc, long mem_mb, int accel, long low_max_mb)
+```
+
+vmp_create_accel with at most LOW_MAX_MB MiB of the RAM below 4 GiB (256 .. 3072; the rest
+goes above 4 GiB). A machine with a PCI memory window keeps the low RAM at 2048.
+
+[source](../../../pkgs/vm/pc.cx#L178)
 
 ### vmp_create
 
@@ -960,7 +1036,7 @@ int vmp_create(vmp_pc *pc, long mem_mb)
 
 vmp_create_accel with VMP_ACCEL_AUTO
 
-[source](../../../pkgs/vm/pc.cx#L177)
+[source](../../../pkgs/vm/pc.cx#L219)
 
 ### vmp_accel_name
 
@@ -970,7 +1046,7 @@ const char *vmp_accel_name(const vmp_pc *pc)
 
 "kvm" or "soft"
 
-[source](../../../pkgs/vm/pc.cx#L180)
+[source](../../../pkgs/vm/pc.cx#L222)
 
 ### vmp_destroy
 
@@ -980,7 +1056,7 @@ void vmp_destroy(vmp_pc *pc)
 
 Release the vCPU, VM, RAM and /dev/kvm.
 
-[source](../../../pkgs/vm/pc.cx#L183)
+[source](../../../pkgs/vm/pc.cx#L225)
 
 ### vmp_fb_enable
 
@@ -992,7 +1068,7 @@ Add a W x H 32-bit linear framebuffer at VMP_FB_GPA (its own memory slot, dirty-
 on, so a change can be detected without comparing pixels). Call before vmp_boot_linux, which
 describes it to the kernel as a VESA LFB (simplefb / simpledrm / vesafb take it over).
 
-[source](../../../pkgs/vm/pc.cx#L216)
+[source](../../../pkgs/vm/pc.cx#L258)
 
 ### vmp_fb_rgba
 
@@ -1002,7 +1078,7 @@ int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst)
 
 Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes).
 
-[source](../../../pkgs/vm/pc.cx#L249)
+[source](../../../pkgs/vm/pc.cx#L291)
 
 ### vmp_fb_dirty
 
@@ -1012,7 +1088,51 @@ long vmp_fb_dirty(vmp_pc *pc)
 
 Number of framebuffer pages written since the last call (KVM dirty log; clears it), or -errno.
 
-[source](../../../pkgs/vm/pc.cx#L268)
+[source](../../../pkgs/vm/pc.cx#L310)
+
+### vmp_gpa
+
+```c
+unsigned char *vmp_gpa(vmp_pc *pc, uint64_t gpa, uint64_t n)
+```
+
+Guest-physical [GPA, GPA+N) as a host pointer, or 0 when it is not all inside RAM.
+
+[source](../../../pkgs/vm/pc.cx#L358)
+
+### vmp_gsi
+
+```c
+void vmp_gsi(vmp_pc *pc, int gsi, int level)
+```
+
+Drive interrupt line GSI (0..15: the legacy lines, on the 8259 pair and the I/O APIC; 16..23:
+I/O APIC inputs only) to LEVEL.
+
+[source](../../../pkgs/vm/pc.cx#L362)
+
+### vmp_msi
+
+```c
+void vmp_msi(vmp_pc *pc, uint64_t addr, uint32_t data)
+```
+
+Deliver a message-signalled interrupt (message address ADDR, message data DATA).
+
+[source](../../../pkgs/vm/pc.cx#L373)
+
+### vmp_map
+
+```c
+int vmp_map(vmp_pc *pc, int slot, uint64_t gpa, unsigned char *host, uint64_t n, int flags, uint64_t *dirty)
+```
+
+Map N bytes of HOST memory at guest-physical GPA outside RAM (a firmware image, a device's
+memory BAR). KVM: memory slot SLOT (>= 3; FLAGS VMK_MEM_*, N 0 removes it). Software CPU:
+added once (it has no slots to move; a range that must move is served through MMIO instead:
+-ENOTSUP when SLOT was mapped before).
+
+[source](../../../pkgs/vm/pc.cx#L387)
 
 ### vmp_add_virtio
 
@@ -1024,7 +1144,7 @@ Attach virtio device D (vm.virtio) as the next virtio-mmio slot; before vmp_boot
 lists the slots on the kernel command line (virtio_mmio.device=4K@ADDR:IRQ). Slot index or -E2BIG.
 vmp_run calls D->poll (when set) on every tick.
 
-[source](../../../pkgs/vm/pc.cx#L326)
+[source](../../../pkgs/vm/pc.cx#L407)
 
 ### vmp_get_regs
 
@@ -1034,7 +1154,7 @@ int vmp_get_regs(vmp_pc *pc, vmk_regs *r)
 
 vCPU register state through either backend
 
-[source](../../../pkgs/vm/pc.cx#L337)
+[source](../../../pkgs/vm/pc.cx#L418)
 
 ### vmp_set_regs
 
@@ -1042,7 +1162,7 @@ vCPU register state through either backend
 int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L345)
+[source](../../../pkgs/vm/pc.cx#L426)
 
 ### vmp_get_sregs
 
@@ -1050,7 +1170,7 @@ int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L353)
+[source](../../../pkgs/vm/pc.cx#L434)
 
 ### vmp_set_sregs
 
@@ -1058,7 +1178,7 @@ int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 int vmp_set_sregs(vmp_pc *pc, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L361)
+[source](../../../pkgs/vm/pc.cx#L442)
 
 ### vmp_boot_linux
 
@@ -1068,7 +1188,7 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
 
 Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry.
 
-[source](../../../pkgs/vm/pc.cx#L370)
+[source](../../../pkgs/vm/pc.cx#L451)
 
 ### vmp_boot_real
 
@@ -1078,7 +1198,7 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)
 
 Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off).
 
-[source](../../../pkgs/vm/pc.cx#L410)
+[source](../../../pkgs/vm/pc.cx#L491)
 
 ### vmp_com2_send
 
@@ -1089,7 +1209,18 @@ int vmp_com2_send(vmp_pc *pc, const void *p, long n)
 Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
 0, -ENOMEM, or -E2BIG past 64 MiB queued.
 
-[source](../../../pkgs/vm/pc.cx#L465)
+[source](../../../pkgs/vm/pc.cx#L546)
+
+### vmp_miss_report
+
+```c
+int vmp_miss_report(const vmp_pc *pc, char *buf, int n)
+```
+
+Write the unclaimed accesses as text into BUF ("in 0x61 x3, out 0x80 x120, read 0xfed00000
+x2 ..."); "" when there were none. Returns the length.
+
+[source](../../../pkgs/vm/pc.cx#L625)
 
 ### vmp_soft_note
 
@@ -1099,7 +1230,7 @@ const char *vmp_soft_note(const vmp_pc *pc)
 
 Why the software CPU stopped or the first instruction it could not run ("" when none).
 
-[source](../../../pkgs/vm/pc.cx#L742)
+[source](../../../pkgs/vm/pc.cx#L870)
 
 ### vmp_run
 
@@ -1109,7 +1240,7 @@ int vmp_run(vmp_pc *pc, long ms)
 
 Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/pc.cx#L748)
+[source](../../../pkgs/vm/pc.cx#L876)
 
 ### vmp_snapshot
 
@@ -1120,7 +1251,7 @@ int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
 Save PC (stopped between vmp_run calls) into directory DIR (created), with the caller's APP
 bytes (its own set-up: disk path, options) stored alongside.
 
-[source](../../../pkgs/vm/pc.cx#L872)
+[source](../../../pkgs/vm/pc.cx#L1002)
 
 ### vmp_snap_config
 
@@ -1131,7 +1262,7 @@ int vmp_snap_config(const char *dir, vmp_snapcfg *cfg)
 The CONF record of snapshot DIR: what the caller must set up before vmp_restore (vmp_create
 with mem_mb, vmp_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
 
-[source](../../../pkgs/vm/pc.cx#L947)
+[source](../../../pkgs/vm/pc.cx#L1077)
 
 ### vmp_snap_app
 
@@ -1141,7 +1272,7 @@ long vmp_snap_app(const char *dir, void *dst, long cap)
 
 The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT.
 
-[source](../../../pkgs/vm/pc.cx#L959)
+[source](../../../pkgs/vm/pc.cx#L1089)
 
 ### vmp_restore
 
@@ -1152,7 +1283,7 @@ int vmp_restore(vmp_pc *pc, const char *dir)
 Restore snapshot DIR into PC, which the caller set up as vmp_snap_config describes and has not
 run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 
-[source](../../../pkgs/vm/pc.cx#L977)
+[source](../../../pkgs/vm/pc.cx#L1107)
 
 ### Constants and types
 
@@ -1163,6 +1294,7 @@ run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 | `VMP_STOP_POWEROFF` | const | `VMP_STOP_POWEROFF = 2` | the guest powered off (KVM system event) |
 | `VMP_STOP_HALT` | const | `VMP_STOP_HALT = 3` | HLT exit with interrupts off (real-mode tests) |
 | `VMP_STOP_ERROR` | const | `VMP_STOP_ERROR = 4` | entry failure, internal error or unhandled exit: see pc->why |
+| `vmp_misses` | type | `typedef struct vmp_misses` |  |
 | `vmp_pc` | type | `typedef struct vmp_pc` |  |
 | `vmp_snapcfg` | type | `typedef struct vmp_snapcfg` | The machine set-up a snapshot needs on restore (record CONF). |
 
@@ -1213,7 +1345,7 @@ so fields this function does not own (apic_base, interrupt bitmap) are kept.
 
 Source: [`pkgs/vm/pcdev.cx`](../../../pkgs/vm/pcdev.cx)
 
-PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer (cx-qemu software CPU)
+PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer, I/O APIC (cx-qemu software CPU)
 
 ### pd_set_irq
 
@@ -1223,7 +1355,39 @@ void pd_set_irq(pd_chips *p, int irq, int level)
 
 Drive legacy IRQ line IRQ (0..15) to LEVEL.
 
-[source](../../../pkgs/vm/pcdev.cx#L103)
+[source](../../../pkgs/vm/pcdev.cx#L117)
+
+### pd_ioapic_mmio
+
+```c
+int pd_ioapic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val)
+```
+
+I/O APIC register access at byte offset OFF of its page (IOREGSEL 0x00, IOWIN 0x10, EOI 0x40).
+
+[source](../../../pkgs/vm/pcdev.cx#L394)
+
+### pd_set_gsi
+
+```c
+void pd_set_gsi(pd_chips *p, int gsi, int level)
+```
+
+Drive interrupt line GSI to LEVEL: 0..15 are the legacy lines (8259 input GSI, and I/O APIC
+input GSI except line 0, which a PC wires to input 2), 16..23 reach only the I/O APIC.
+
+[source](../../../pkgs/vm/pcdev.cx#L438)
+
+### pd_msi
+
+```c
+void pd_msi(pd_chips *p, uint64_t addr, uint32_t data)
+```
+
+A message-signalled interrupt: DATA bits 7:0 are the vector (one CPU: the destination in ADDR
+and the delivery mode do not change where it goes).
+
+[source](../../../pkgs/vm/pcdev.cx#L447)
 
 ### pd_pending
 
@@ -1231,7 +1395,7 @@ Drive legacy IRQ line IRQ (0..15) to LEVEL.
 int pd_pending(pd_chips *p)
 ```
 
-[source](../../../pkgs/vm/pcdev.cx#L377)
+[source](../../../pkgs/vm/pcdev.cx#L496)
 
 ### pd_ack
 
@@ -1239,7 +1403,7 @@ int pd_pending(pd_chips *p)
 int pd_ack(pd_chips *p)
 ```
 
-[source](../../../pkgs/vm/pcdev.cx#L379)
+[source](../../../pkgs/vm/pcdev.cx#L498)
 
 ### pd_apic_base
 
@@ -1249,7 +1413,7 @@ void pd_apic_base(pd_chips *p, uint64_t v)
 
 IA32_APIC_BASE written: bit 11 enables the APIC (disabling resets it to power-on state)
 
-[source](../../../pkgs/vm/pcdev.cx#L401)
+[source](../../../pkgs/vm/pcdev.cx#L522)
 
 ### pd_apic_mmio
 
@@ -1259,7 +1423,7 @@ int pd_apic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val, int6
 
 APIC register access at byte offset OFF of the APIC page (32-bit registers on 16-byte slots).
 
-[source](../../../pkgs/vm/pcdev.cx#L415)
+[source](../../../pkgs/vm/pcdev.cx#L536)
 
 ### pd_io
 
@@ -1269,7 +1433,7 @@ int pd_io(pd_chips *p, int port, int size, int out, uint32_t *val, int64_t now)
 
 Port access for the chips here: 1 when PORT belongs to them (VAL read or written), else 0.
 
-[source](../../../pkgs/vm/pcdev.cx#L503)
+[source](../../../pkgs/vm/pcdev.cx#L624)
 
 ### pd_tick
 
@@ -1279,7 +1443,7 @@ void pd_tick(pd_chips *p, int64_t now)
 
 Fire timers due at NOW: PIT channel 0 edges on IRQ 0, the APIC timer into the IRR.
 
-[source](../../../pkgs/vm/pcdev.cx#L537)
+[source](../../../pkgs/vm/pcdev.cx#L658)
 
 ### pd_next_event
 
@@ -1289,7 +1453,7 @@ int64_t pd_next_event(pd_chips *p, int64_t now)
 
 Nanoseconds from NOW to the next timer event (0 = due now), or -1 when none is armed.
 
-[source](../../../pkgs/vm/pcdev.cx#L572)
+[source](../../../pkgs/vm/pcdev.cx#L693)
 
 ### pd_init
 
@@ -1299,7 +1463,7 @@ void pd_init(pd_chips *p, int64_t now)
 
 Power-on state: PICs uninitialized (all masked), PIT idle, APIC enabled with LVTs masked.
 
-[source](../../../pkgs/vm/pcdev.cx#L581)
+[source](../../../pkgs/vm/pcdev.cx#L702)
 
 ### Constants and types
 
@@ -1308,8 +1472,268 @@ Power-on state: PICs uninitialized (all masked), PIT idle, APIC enabled with LVT
 | `pd_pic` | type | `typedef struct pd_pic` |  |
 | `pd_pitch` | type | `typedef struct pd_pitch` |  |
 | `pd_apic` | type | `typedef struct pd_apic` |  |
+| `pd_ioapic` | type | `typedef struct pd_ioapic` | I/O APIC (82093AA register model, 24 inputs) |
 | `pd_chips` | type | `typedef struct pd_chips` |  |
 | `PD_LVT_LINT1` | const | `PD_LVT_LINT1 = 5` |  |
+
+## vm.pcfw
+
+Source: [`pkgs/vm/pcfw.cx`](../../../pkgs/vm/pcfw.cx)
+
+Firmware-booted PC over vm.pc: UEFI firmware image at the reset vector, host and ISA bridges, ACPI PM block and timer, RTC, fw_cfg, display adapter with EDID (cx-qemu)
+
+### vmf_create
+
+```c
+int vmf_create(vmf_fw *fw, vmp_pc *pc, const unsigned char *rom, long rom_n)
+```
+
+Layer the firmware platform on PC with the firmware image ROM (ROM_N bytes: a multiple of
+4096, at most 16 MiB; copied). 0 or -errno.
+
+[source](../../../pkgs/vm/pcfw.cx#L497)
+
+### vmf_add_pci
+
+```c
+int vmf_add_pci(vmf_fw *fw, pci_dev *d, int slot)
+```
+
+Put D at 00:SLOT.0 (SLOT 3..31; 2 is the display's) with its INTA pin wired. Before vmf_start.
+
+[source](../../../pkgs/vm/pcfw.cx#L579)
+
+### vmf_pci_irq
+
+```c
+void vmf_pci_irq(vmf_fw *fw, pci_dev *d, int level)
+```
+
+Drive the INTA line of D (a device added with vmf_add_pci) to LEVEL.
+
+[source](../../../pkgs/vm/pcfw.cx#L586)
+
+### vmf_display
+
+```c
+int vmf_display(vmf_fw *fw, uint32_t w, uint32_t h)
+```
+
+Add the display adapter at 00:02.0: a linear 32-bit framebuffer (16 MiB BAR 0) with the Bochs
+"dispi" mode registers in memory BAR 2 (0x500 + 2 * index: id, xres, yres, bpp, enable, bank,
+virtual size, offsets, memory size) and an EDID block at offset 0 whose preferred timing is
+W x H, which the firmware's GOP driver adopts; the OS then keeps drawing into that mode. The
+machine's screen functions (vmp_fb_rgba, vmp_fb_dirty, the VNC server) read it. Before vmf_start.
+
+[source](../../../pkgs/vm/pcfw.cx#L662)
+
+### vmf_slot
+
+```c
+int vmf_slot(vmf_fw *fw)
+```
+
+A KVM memory slot number for a device that backs a BAR with host memory.
+
+[source](../../../pkgs/vm/pcfw.cx#L736)
+
+### vmf_set_kernel
+
+```c
+int vmf_set_kernel(vmf_fw *fw, const unsigned char *kernel, long kn, const unsigned char *initrd, long in, const char *cmdline)
+```
+
+Have the firmware boot this Linux kernel (a bzImage with the EFI stub) instead of a disk:
+KERNEL / INITRD (may be 0) / CMDLINE are kept by reference until vmf_destroy. Before vmf_start.
+
+[source](../../../pkgs/vm/pcfw.cx#L740)
+
+### vmf_start
+
+```c
+int vmf_start(vmf_fw *fw)
+```
+
+Publish the ACPI tables and put the vCPU at the reset vector (real mode, F000:FFF0 with the
+code segment based at 0xFFFF0000, as after power-on).
+
+[source](../../../pkgs/vm/pcfw.cx#L765)
+
+### vmf_power_button
+
+```c
+void vmf_power_button(vmf_fw *fw)
+```
+
+Press the power button: the guest OS sees an ACPI fixed event and shuts down.
+
+[source](../../../pkgs/vm/pcfw.cx#L793)
+
+### vmf_destroy
+
+```c
+void vmf_destroy(vmf_fw *fw)
+```
+
+Detach from the machine and free the image and tables (before vmp_destroy).
+
+[source](../../../pkgs/vm/pcfw.cx#L800)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `vmf_rtc` | type | `typedef struct vmf_rtc` |  |
+| `vmf_pm` | type | `typedef struct vmf_pm` |  |
+| `vmf_fw` | type | `typedef struct vmf_fw` |  |
+
+## vm.pci
+
+Source: [`pkgs/vm/pci.cx`](../../../pkgs/vm/pci.cx)
+
+PCI bus 0 with configuration mechanism #1: type-0 headers, BAR probe and decode, capability list with MSI-X, port and memory dispatch (cx-qemu)
+
+### pci_bus_init
+
+```c
+void pci_bus_init(pci_bus *b)
+```
+
+An empty bus.
+
+[source](../../../pkgs/vm/pci.cx#L85)
+
+### pci_dev_init
+
+```c
+void pci_dev_init(pci_dev *d, int vendor, int device, uint32_t class24, int revision)
+```
+
+A type-0 function with the given IDs; CLASS24 is class << 16 | subclass << 8 | prog-if.
+
+[source](../../../pkgs/vm/pci.cx#L90)
+
+### pci_dev_bar
+
+```c
+int pci_dev_bar(pci_dev *d, int i, uint64_t size, int flags)
+```
+
+Declare BAR I of SIZE bytes (a power of two; memory >= 4096, I/O >= 4). FLAGS: PCI_BAR_*.
+A PCI_BAR_MEM64 BAR also takes slot I + 1. 0 or -EINVAL.
+
+[source](../../../pkgs/vm/pci.cx#L111)
+
+### pci_dev_cap
+
+```c
+int pci_dev_cap(pci_dev *d, int id, int len)
+```
+
+Append a capability with ID and LEN bytes (>= 2) to the list; its offset, or -ENOSPC.
+
+[source](../../../pkgs/vm/pci.cx#L127)
+
+### pci_dev_msix
+
+```c
+int pci_dev_msix(pci_dev *d, int nvec, int bar, uint32_t table_off, uint32_t pba_off)
+```
+
+Add an MSI-X capability: NVEC vectors, table at TABLE_OFF and pending bits at PBA_OFF in
+memory BAR. The device model keeps the table itself. Capability offset or -errno.
+
+[source](../../../pkgs/vm/pci.cx#L144)
+
+### pci_msix_enabled
+
+```c
+int pci_msix_enabled(const pci_dev *d)
+```
+
+1 when the guest enabled MSI-X on D.
+
+[source](../../../pkgs/vm/pci.cx#L158)
+
+### pci_msix_masked
+
+```c
+int pci_msix_masked(const pci_dev *d)
+```
+
+1 when the MSI-X function mask is set on D.
+
+[source](../../../pkgs/vm/pci.cx#L161)
+
+### pci_intx_off
+
+```c
+int pci_intx_off(const pci_dev *d)
+```
+
+1 when the guest disabled the INTx pin of D (command bit 10).
+
+[source](../../../pkgs/vm/pci.cx#L164)
+
+### pci_bus_add
+
+```c
+int pci_bus_add(pci_bus *b, pci_dev *d, int dev, int fn)
+```
+
+Put D at device DEV (0..31), function FN (0..7) of the bus. 0, -EEXIST or -ENOSPC.
+
+[source](../../../pkgs/vm/pci.cx#L167)
+
+### pci_cfg_read
+
+```c
+uint32_t pci_cfg_read(pci_bus *b, uint32_t addr, int off, int len)
+```
+
+Read LEN (1, 2, 4) configuration bytes at OFF of the function CONFIG_ADDRESS value ADDR names.
+
+[source](../../../pkgs/vm/pci.cx#L210)
+
+### pci_cfg_write
+
+```c
+void pci_cfg_write(pci_bus *b, uint32_t addr, int off, int len, uint32_t v)
+```
+
+Write LEN configuration bytes at OFF (read-only bits keep their value).
+
+[source](../../../pkgs/vm/pci.cx#L222)
+
+### pci_pio
+
+```c
+int pci_pio(pci_bus *b, int port, int out, unsigned char *d, int size)
+```
+
+One port access: the configuration ports and every enabled I/O BAR. 1 when the port is ours.
+
+[source](../../../pkgs/vm/pci.cx#L253)
+
+### pci_mmio
+
+```c
+int pci_mmio(pci_bus *b, uint64_t a, int len, int wr, unsigned char *md)
+```
+
+One memory access of LEN bytes (1..8) at guest-physical A. 1 when an enabled memory BAR holds A.
+
+[source](../../../pkgs/vm/pci.cx#L290)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `PCI_VENDOR` | const | `PCI_VENDOR = 0x00` | configuration header offsets |
+| `PCI_CLASS` | const | `PCI_CLASS = 0x09` | configuration header offsets |
+| `PCI_CAPPTR` | const | `PCI_CAPPTR = 0x34` | configuration header offsets |
+| `pci_dev` | type | `typedef struct pci_dev` |  |
+| `pci_bus` | type | `typedef struct pci_bus` |  |
 
 ## vm.pl011
 
@@ -2067,36 +2491,6 @@ it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENOD
 | --- | --- | --- | --- |
 | `vmak_kvm` | type | `typedef struct vmak_kvm` |  |
 
-## vm.virtsoft
-
-Source: [`pkgs/vm/virtsoft.cx`](../../../pkgs/vm/virtsoft.cx)
-
-Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu)
-
-### vmas_open
-
-```c
-int vmas_open(vmas_soft *s, vma_accel *a)
-```
-
-[source](../../../pkgs/vm/virtsoft.cx#L208)
-
-### vmas_bind
-
-```c
-void vmas_bind(vmas_soft *s, vma_vm *m)
-```
-
-[source](../../../pkgs/vm/virtsoft.cx#L232)
-
-### Constants and types
-
-| Name | Kind | Definition | Note |
-| --- | --- | --- | --- |
-| `VMAS_SLICE` | const | `VMAS_SLICE = 200000` | instructions between host ticks at most |
-| `VMAS_TICK_NS` | const | `VMAS_TICK_NS = 10000000` | come back to vma_run (UART, timeouts) at least every 10 ms |
-| `vmas_soft` | type | `typedef struct vmas_soft` |  |
-
 ## vm.vnet
 
 Source: [`pkgs/vm/vnet.cx`](../../../pkgs/vm/vnet.cx)
@@ -2172,7 +2566,7 @@ int xc_ram_add(xc_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_
 Add guest RAM: guest-physical [GPA, GPA+N) is host memory HOST (page aligned sizes). DIRTY, when
 not 0, gets bit (page index) set on every write to the region. 0, -EINVAL or -E2BIG.
 
-[source](../../../pkgs/vm/x86.cx#L331)
+[source](../../../pkgs/vm/x86.cx#L311)
 
 ### xc_phys_ptr
 
@@ -2182,7 +2576,7 @@ unsigned char *xc_phys_ptr(xc_cpu *c, uint64_t pa, uint64_t n)
 
 host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the host side)
 
-[source](../../../pkgs/vm/x86.cx#L357)
+[source](../../../pkgs/vm/x86.cx#L337)
 
 ### xc_phys_read64
 
@@ -2190,7 +2584,7 @@ host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the ho
 uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L408)
+[source](../../../pkgs/vm/x86.cx#L388)
 
 ### xc_tlb_flush
 
@@ -2198,7 +2592,7 @@ uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
 void xc_tlb_flush(xc_cpu *c)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L416)
+[source](../../../pkgs/vm/x86.cx#L396)
 
 ### xc_init
 
@@ -2208,7 +2602,7 @@ void xc_init(xc_cpu *c)
 
 Power-on reset state (SDM vol. 3 table 9-1): real mode, CS:IP = F000:FFF0 (base FFFF0000).
 
-[source](../../../pkgs/vm/x86.cx#L4476)
+[source](../../../pkgs/vm/x86.cx#L4356)
 
 ### xc_run
 
@@ -2219,7 +2613,7 @@ int xc_run(xc_cpu *c, long budget)
 Run up to BUDGET instructions. Returns XC_RUN_*. External interrupts are taken between
 instructions when c->irq_pending is set and the guest has interrupts enabled.
 
-[source](../../../pkgs/vm/x86.cx#L4554)
+[source](../../../pkgs/vm/x86.cx#L4434)
 
 ### xc_get_regs
 
@@ -2227,7 +2621,7 @@ instructions when c->irq_pending is set and the guest has interrupts enabled.
 void xc_get_regs(xc_cpu *c, vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4577)
+[source](../../../pkgs/vm/x86.cx#L4457)
 
 ### xc_set_regs
 
@@ -2235,7 +2629,7 @@ void xc_get_regs(xc_cpu *c, vmk_regs *r)
 void xc_set_regs(xc_cpu *c, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4586)
+[source](../../../pkgs/vm/x86.cx#L4466)
 
 ### xc_get_sregs
 
@@ -2243,7 +2637,7 @@ void xc_set_regs(xc_cpu *c, const vmk_regs *r)
 void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4622)
+[source](../../../pkgs/vm/x86.cx#L4502)
 
 ### xc_set_sregs
 
@@ -2251,7 +2645,7 @@ void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
 void xc_set_sregs(xc_cpu *c, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4645)
+[source](../../../pkgs/vm/x86.cx#L4525)
 
 ### xc_translate
 
@@ -2261,7 +2655,7 @@ int xc_translate(xc_cpu *c, uint64_t la, uint64_t *pa)
 
 Translate guest-linear LA with the current paging mode (for debuggers): 0 and *PA, or -EFAULT.
 
-[source](../../../pkgs/vm/x86.cx#L4672)
+[source](../../../pkgs/vm/x86.cx#L4552)
 
 ### Constants and types
 
@@ -2282,7 +2676,6 @@ Translate guest-linear LA with the current paging mode (for debuggers): 0 and *P
 | `xc_seg` | type | `typedef struct xc_seg` | segment register cache: attr uses the KVM/VMX layout bits: type 0-3, s 4, dpl 5-6, p 7, avl 12, l 13, db 14, g 15, unusable 16 |
 | `xc_ram` | type | `typedef struct xc_ram` |  |
 | `xc_tlbe` | type | `typedef struct xc_tlbe` | one soft TLB entry: TAG is the virtual page number << 2 \| user << 1 \| 1, HOST the host address of the page (0: not RAM, go the slow way) |
-| `xc_dce` | type | `typedef struct xc_dce` | decode cache entry: the prefixes, opcode and ModRM/SIB/displacement of one instruction, keyed by the host address of its first byte and checked against its bytes on every hit (so writes to code need n... |
 | `xc_dec` | type | `typedef struct xc_dec` | the instruction being decoded |
 | `xc_fpu` | type | `typedef struct xc_fpu` | SSE and x87 state |
 | `XC_MSR_SE_ESP` | const | `XC_MSR_SE_ESP = 5` |  |
