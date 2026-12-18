@@ -23,9 +23,9 @@
 
 ## API 参考
 
-[`docs/api/`](docs/api/README.md) 是 `std/` 与 `pkgs/` 的 API 参考：每个包一页 Markdown，另有
-openc99.com/docs 搜索用的 `docs/api/index.tsv`。全部由源码生成：函数定义正上方的注释块就是它的文档，首句为摘要。
-改了 API 后运行 `cx tools/gen-api-docs.cx -- --write`；CI（tests-wired）跑 `--check`，不一致即失败。
+`std/` 与 `pkgs/` 的 API 参考发布在 openc99.com/docs，全部由源码生成：函数定义正上方的注释块就是它的文档，首句为摘要。
+本地运行 `cx tools/gen-api-docs.cx -- --write` 写入 `docs/api/`（每个包一页 Markdown，另有搜索索引 `docs/api/index.tsv`）。
+`docs/api/` 不入库，PR 不会在它上面冲突；CI 每次都会跑一遍生成器。
 
 ## 事实表与校验
 
