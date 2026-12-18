@@ -8,6 +8,7 @@
 | [`vm.cpio`](#vmcpio) | `#pragma cx use vm.cpio` | 0.1.0 | - | - | newc cpio writer for Linux initramfs images (cx-qemu) |
 | [`vm.fdt`](#vmfdt) | `#pragma cx use vm.fdt` | 0.1.0 | - | - | Flattened device tree (DTB v17) writer and lookup reader (cx-qemu) |
 | [`vm.gic3`](#vmgic3) | `#pragma cx use vm.gic3` | 0.1.0 | - | - | GICv3 interrupt controller model for the software arm64 CPU: distributor, redistributor, ICC_* CPU interface (one PE, no LPIs) (cx-qemu) |
+| [`vm.hvf`](#vmhvf) | `#pragma cx use vm.hvf` | - | - | `pkgs/vm/check-hvf.cx` |  |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.2.1 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
 | [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.2.1 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time,sys.mem | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, snapshots on both (cx-qemu) |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
@@ -19,6 +20,7 @@
 | [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs,mem.heap | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option, copy-on-write fork overlays (cx-qemu) |
 | [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu) |
 | [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.2.0 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
+| [`vm.virthvf`](#vmvirthvf) | `#pragma cx use vm.virthvf` | - | - | - |  |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
 | [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.2.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
 | [`vm.virtsoft`](#vmvirtsoft) | `#pragma cx use vm.virtsoft` | 0.1.0 | vm.a64,vm.gic3,vm.virt,mem.heap,sys.time | - | Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu); snapshot state (CPU, GICv3, guest clock) |
@@ -443,6 +445,370 @@ int g3_sysreg(g3_gic *g, uint32_t enc, int wr, uint64_t *val)
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `g3_gic` | type | `typedef struct g3_gic` |  |
+
+## vm.hvf
+
+Source: [`pkgs/vm/hvf.cx`](../../../pkgs/vm/hvf.cx)
+
+### vmh_supported
+
+```c
+int vmh_supported(void)
+```
+
+1 when this build runs on macOS arm64 (the only Hypervisor.framework target here), else 0.
+
+[source](../../../pkgs/vm/hvf.cx#L173)
+
+### vmh_open
+
+```c
+int vmh_open(vmh_vm *vm)
+```
+
+Create the process's VM (Hypervisor.framework allows one per process) into VM.
+
+[source](../../../pkgs/vm/hvf.cx#L266)
+
+### vmh_mem_alloc
+
+```c
+int vmh_mem_alloc(long n, unsigned char **p)
+```
+
+N bytes of anonymous private RAM, rounded up to 16 KiB (the Apple silicon page), into *P.
+
+[source](../../../pkgs/vm/hvf.cx#L279)
+
+### vmh_mem_free
+
+```c
+int vmh_mem_free(void *p, long n)
+```
+
+Release memory from vmh_mem_alloc (N as passed there).
+
+[source](../../../pkgs/vm/hvf.cx#L294)
+
+### vmh_map
+
+```c
+int vmh_map(vmh_vm *vm, void *host, uint64_t gpa, uint64_t n, int prot)
+```
+
+Map N bytes of host memory HOST at guest-physical GPA with PROT (VMH_MEM_*). 16 KiB aligned.
+
+[source](../../../pkgs/vm/hvf.cx#L303)
+
+### vmh_unmap
+
+```c
+int vmh_unmap(vmh_vm *vm, uint64_t gpa, uint64_t n)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L309)
+
+### vmh_protect
+
+```c
+int vmh_protect(vmh_vm *vm, uint64_t gpa, uint64_t n, int prot)
+```
+
+Change the guest access rights of a mapped range (e.g. drop W to track framebuffer writes).
+
+[source](../../../pkgs/vm/hvf.cx#L315)
+
+### vmh_gic_sizes
+
+```c
+int vmh_gic_sizes(vmh_vm *vm, uint64_t *dist, uint64_t *redist_region, uint64_t *redist_one)
+```
+
+Region sizes the in-kernel GICv3 needs: distributor, whole redistributor region, one vCPU's
+redistributor. -EOPNOTSUPP before macOS 15.
+
+[source](../../../pkgs/vm/hvf.cx#L322)
+
+### vmh_gic_create
+
+```c
+int vmh_gic_create(vmh_vm *vm, uint64_t dist_gpa, uint64_t redist_gpa)
+```
+
+Create the in-kernel GICv3 with its distributor at DIST_GPA and redistributors at REDIST_GPA.
+Call after vmh_open and before the first vmh_vcpu_create.
+
+[source](../../../pkgs/vm/hvf.cx#L339)
+
+### vmh_gic_spi
+
+```c
+int vmh_gic_spi(vmh_vm *vm, uint32_t intid, int level)
+```
+
+Drive shared peripheral interrupt INTID (32..) of the in-kernel GIC to LEVEL.
+
+[source](../../../pkgs/vm/hvf.cx#L359)
+
+### vmh_vcpu_create
+
+```c
+int vmh_vcpu_create(vmh_vm *vm, vmh_vcpu *c)
+```
+
+Create a vCPU of VM into C. The framework binds it to the calling thread: create, run and
+destroy it there. Starts with CPSR = EL1h, interrupts masked.
+
+[source](../../../pkgs/vm/hvf.cx#L366)
+
+### vmh_run
+
+```c
+int vmh_run(vmh_vcpu *c)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L379)
+
+### vmh_get_reg
+
+```c
+int vmh_get_reg(vmh_vcpu *c, int reg, uint64_t *v)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L384)
+
+### vmh_set_reg
+
+```c
+int vmh_set_reg(vmh_vcpu *c, int reg, uint64_t v)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L389)
+
+### vmh_get_sys_reg
+
+```c
+int vmh_get_sys_reg(vmh_vcpu *c, uint16_t reg, uint64_t *v)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L394)
+
+### vmh_set_sys_reg
+
+```c
+int vmh_set_sys_reg(vmh_vcpu *c, uint16_t reg, uint64_t v)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L399)
+
+### vmh_irq
+
+```c
+int vmh_irq(vmh_vcpu *c, int fiq, int pending)
+```
+
+Assert (PENDING 1) or clear the vCPU's IRQ (FIQ 0) or FIQ (FIQ 1) line. Only for machines
+without the in-kernel GIC; the framework clears it on the next exit.
+
+[source](../../../pkgs/vm/hvf.cx#L406)
+
+### vmh_vtimer_mask
+
+```c
+int vmh_vtimer_mask(vmh_vcpu *c, int masked)
+```
+
+After a VMH_EXIT_VTIMER the framework masks the virtual timer; unmask once it is handled.
+
+[source](../../../pkgs/vm/hvf.cx#L412)
+
+### vmh_kick
+
+```c
+int vmh_kick(vmh_vcpu **cs, int n)
+```
+
+Force the N vCPUs in CS out of vmh_run (they exit with VMH_EXIT_CANCELED). Any thread.
+
+[source](../../../pkgs/vm/hvf.cx#L418)
+
+### vmh_vcount
+
+```c
+int vmh_vcount(vmh_vcpu *c, uint64_t *now)
+```
+
+The guest's virtual counter now (CNTVCT_EL0 = mach_absolute_time() - vtimer offset).
+
+[source](../../../pkgs/vm/hvf.cx#L430)
+
+### vmh_ticks_ns
+
+```c
+uint64_t vmh_ticks_ns(uint64_t ticks)
+```
+
+Counter ticks to nanoseconds (the counter runs at the mach_absolute_time rate).
+
+[source](../../../pkgs/vm/hvf.cx#L441)
+
+### vmh_usleep
+
+```c
+void vmh_usleep(uint32_t us)
+```
+
+Sleep US microseconds on the host.
+
+[source](../../../pkgs/vm/hvf.cx#L447)
+
+### vmh_kicker_start
+
+```c
+int vmh_kicker_start(vmh_kicker *k, vmh_vcpu *c, uint32_t period_us)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L470)
+
+### vmh_kicker_stop
+
+```c
+void vmh_kicker_stop(vmh_kicker *k)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L480)
+
+### vmh_vcpu_close
+
+```c
+void vmh_vcpu_close(vmh_vcpu *c)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L487)
+
+### vmh_close
+
+```c
+void vmh_close(vmh_vm *vm)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L494)
+
+### vmh_exit_reason
+
+```c
+int vmh_exit_reason(const vmh_vcpu *c)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L508)
+
+### vmh_exit_syndrome
+
+```c
+uint64_t vmh_exit_syndrome(const vmh_vcpu *c)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L515)
+
+### vmh_exit_va
+
+```c
+uint64_t vmh_exit_va(const vmh_vcpu *c)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L516)
+
+### vmh_exit_pa
+
+```c
+uint64_t vmh_exit_pa(const vmh_vcpu *c)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L517)
+
+### vmh_esr_class
+
+```c
+int vmh_esr_class(uint64_t esr)
+```
+
+[source](../../../pkgs/vm/hvf.cx#L520)
+
+### vmh_esr_imm16
+
+```c
+int vmh_esr_imm16(uint64_t esr)
+```
+
+HVC/SMC/BRK immediate (ISS[15:0]).
+
+[source](../../../pkgs/vm/hvf.cx#L523)
+
+### vmh_mmio_decode
+
+```c
+int vmh_mmio_decode(uint64_t esr, vmh_mmio *m)
+```
+
+Decode a data abort syndrome (EC 0x24) into M. 0, or -EINVAL for another class or no ISV
+(then the guest used an instruction the hardware does not describe, e.g. load pair).
+
+[source](../../../pkgs/vm/hvf.cx#L536)
+
+### vmh_mmio_store_value
+
+```c
+int vmh_mmio_store_value(vmh_vcpu *c, const vmh_mmio *m, uint64_t *v)
+```
+
+Read the value a decoded MMIO store writes (XZR reads 0), truncated to its size.
+
+[source](../../../pkgs/vm/hvf.cx#L551)
+
+### vmh_skip
+
+```c
+int vmh_skip(vmh_vcpu *c)
+```
+
+Step PC over the 4-byte instruction that trapped (data aborts, WFx, MSR/MRS traps). HVC and
+SMC leave PC already past the instruction (ELR_EL2 = next) for HVC; SMC traps on the SMC.
+
+[source](../../../pkgs/vm/hvf.cx#L566)
+
+### vmh_mmio_load_done
+
+```c
+int vmh_mmio_load_done(vmh_vcpu *c, const vmh_mmio *m, uint64_t v)
+```
+
+Complete a decoded MMIO load with V (sign- or zero-extended per M), skip the instruction.
+
+[source](../../../pkgs/vm/hvf.cx#L574)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `VMH_REG_X0` | const | `VMH_REG_X0 = 0` | hv_reg_t |
+| `VMH_REG_FP` | const | `VMH_REG_FP = 29` | hv_reg_t |
+| `VMH_REG_LR` | const | `VMH_REG_LR = 30` | hv_reg_t |
+| `VMH_REG_PC` | const | `VMH_REG_PC = 31` | hv_reg_t |
+| `VMH_REG_FPCR` | const | `VMH_REG_FPCR = 32` | hv_reg_t |
+| `VMH_REG_FPSR` | const | `VMH_REG_FPSR = 33` | hv_reg_t |
+| `VMH_REG_CPSR` | const | `VMH_REG_CPSR = 34` | hv_reg_t |
+| `VMH_EC_WFX` | const | `VMH_EC_WFX = 0x01` | ESR_ELx.EC values the run loop meets |
+| `VMH_EC_HVC64` | const | `VMH_EC_HVC64 = 0x16` | ESR_ELx.EC values the run loop meets |
+| `VMH_EC_SMC64` | const | `VMH_EC_SMC64 = 0x17` | ESR_ELx.EC values the run loop meets |
+| `VMH_EC_SYSREG` | const | `VMH_EC_SYSREG = 0x18` | ESR_ELx.EC values the run loop meets |
+| `VMH_EC_IABT_LOW` | const | `VMH_EC_IABT_LOW = 0x20` | ESR_ELx.EC values the run loop meets |
+| `VMH_EC_DABT_LOW` | const | `VMH_EC_DABT_LOW = 0x24` | ESR_ELx.EC values the run loop meets |
+| `VMH_EC_BRK64` | const | `VMH_EC_BRK64 = 0x3c` | ESR_ELx.EC values the run loop meets |
+| `vmh_api` | type | `typedef struct vmh_api` |  |
+| `vmh_vm` | type | `typedef struct vmh_vm` |  |
+| `vmh_vcpu` | type | `typedef struct vmh_vcpu` |  |
+| `vmh_kicker` | type | `typedef struct vmh_kicker` | vmh_run comes back (VMH_EXIT_CANCELED) even while the guest spins without exits. |
+| `vmh_mmio` | type | `typedef struct vmh_mmio` |  |
 
 ## vm.kvm
 
@@ -1982,6 +2348,28 @@ from one snapshot share its pages until they write them.
 | `vma_accel` | type | `typedef struct vma_accel` |  |
 | `vma_vm` | type | `typedef struct vma_vm` |  |
 | `vma_snapcfg` | type | `typedef struct vma_snapcfg` | The machine set-up a snapshot needs on restore (record CONF). |
+
+## vm.virthvf
+
+Source: [`pkgs/vm/virthvf.cx`](../../../pkgs/vm/virthvf.cx)
+
+### vmhv_open
+
+```c
+int vmhv_open(vmhv_hvf *h, vma_accel *a)
+```
+
+Open Hypervisor.framework with one vCPU and its GICv3 at the machine's addresses; point A at it.
+0, or -errno with the failing step in a->why (-ENOSYS off macOS arm64, -EPERM unsigned,
+-EOPNOTSUPP before macOS 15: no framework GIC). Call on the thread that will run the guest.
+
+[source](../../../pkgs/vm/virthvf.cx#L222)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `vmhv_hvf` | type | `typedef struct vmhv_hvf` |  |
 
 ## vm.virtio
 
