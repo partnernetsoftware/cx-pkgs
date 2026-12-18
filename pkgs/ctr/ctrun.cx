@@ -1,0 +1,424 @@
+#pragma cx module ctrun
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.sysinfo
+#pragma cx use sys.syscall
+#pragma cx use sysx.linuxns
+#pragma cx use mem.heap
+#pragma cx use ctr.ctref
+#pragma cx use ctr.ctstore
+#pragma cx use ctr.ctlayer
+/* ctr.ctrun -- run a process in a Linux container (namespaces + cgroups v2 + pivot_root).
+ *
+ * Written from the Linux man pages (namespaces(7), user_namespaces(7), cgroups(7), pivot_root(2),
+ * mount(2)) and the OCI runtime-spec description of a container's filesystem; no third-party code.
+ *
+ * Process tree:
+ *   caller ── fork ─▶ A: joins the cgroup, unshare(NEWUSER? | NEWNS | NEWUTS | NEWIPC | NEWPID |
+ *                       NEWCGROUP | NEWNET?), maps uid/gid 0 to the caller when rootless
+ *                       └─ fork ─▶ B (pid 1 of the new pid namespace): mounts, pivot_root, exec
+ *   A waits for B and exits with its status (128+signal for a signal); the caller waits for A.
+ *
+ * Root filesystem: an overlay mount (lower = the image tree, upper/work per container, so the image
+ * is never written) on containers/<id>/merged; with ct_run_opts_t.no_overlay the image tree itself
+ * is bind-mounted read-write instead. Then: /proc (new instance), /dev (tmpfs with null, zero,
+ * full, random, urandom, tty bind-mounted from the host; devpts with its own ptmx; shm; fd links),
+ * /sys (sysfs with a private network namespace, else a read-only bind of the host's), /etc/hostname,
+ * /etc/hosts and /etc/resolv.conf written into the container. pivot_root(".", ".") then detaches
+ * the old root.
+ *
+ * Rootless (caller not root): a user namespace maps container uid/gid 0 to the caller only, as
+ * user_namespaces(7) allows an unprivileged process; files of other owners in the image appear
+ * as the caller's. Rootful: no user namespace; the caller's capabilities pass to the container
+ * (seccomp and capability drop are C1 follow-ups).
+ *
+ * cgroups v2: with limits set, a cgroup ROOT/cx-ctr/<id> is made under the unified hierarchy
+ * (/sys/fs/cgroup, or /sys/fs/cgroup/unified on hybrid hosts), the needed controllers are enabled
+ * on the way down, memory.max / pids.max / cpu.max written, and A joins it before unsharing. Where
+ * that is not possible (no write access, controller missing) ct_run refuses rather than running
+ * without the limit. The cgroup is removed after the container exits.
+ *
+ * Networking: CT_NET_HOST shares the host's network namespace; CT_NET_NONE gives a private one
+ * with only loopback up.
+ *
+ *   int ct_run(const ct_run_opts_t *o, int *status, char *err, long errcap)   0 or -1
+ */
+
+enum {
+    CT_NET_HOST = 0,
+    CT_NET_NONE = 1
+};
+
+typedef struct {
+    const char *lower;        /* image root tree (ct_image_rootfs) */
+    const char *cdir;         /* containers/<id> directory: upper, work, merged go here */
+    const char *id;           /* container id (cgroup name, default hostname) */
+    const char *hostname;     /* default: the first 12 characters of ID */
+    char *const *argv;        /* program and arguments (argv[0] searched in PATH of ENV) */
+    char *const *env;         /* "K=V" entries, NULL-terminated */
+    const char *cwd;          /* working directory in the container, default "/" */
+    int net;                  /* CT_NET_* */
+    int no_overlay;           /* run on the image tree directly (writes go to the image) */
+    long mem_max;             /* bytes, 0 = no limit */
+    long pids_max;            /* 0 = no limit */
+    long cpu_quota_us;        /* cpu.max quota per 100000 us period, 0 = no limit */
+    int verbose;
+} ct_run_opts_t;
+
+enum { CTR_P = 1024 };
+
+static void ctr_err(char *err, long cap, const char *msg, const char *arg, int rc) {
+    if (!err || cap <= 0) return;
+    if (rc) snprintf(err, (size_t)cap, "%s%s%s (%s)", msg, arg ? ": " : "", arg ? arg : "", sy_errno_name(rc < 0 ? -rc : rc));
+    else snprintf(err, (size_t)cap, "%s%s%s", msg, arg ? ": " : "", arg ? arg : "");
+}
+
+static int ctr_write(const char *path, const char *text) {
+    int fd = sy_open(path, O_WRONLY, 0);
+    int rc;
+    if (fd < 0) return fd;
+    rc = sy_write_all(fd, text, (long)strlen(text));
+    sy_close(fd);
+    return rc;
+}
+
+static int ctr_writef(const char *dir, const char *name, const char *text) {
+    char p[CTR_P];
+    if (snprintf(p, sizeof p, "%s/%s", dir, name) >= (int)sizeof p) return -ENAMETOOLONG;
+    return ctr_write(p, text);
+}
+
+/* exit_group(2) without atexit handlers or stdio flushes (forked children); Linux only. */
+static void ctr_exit(int code) {
+    const char *a = sy_arch_name();
+    long nr = a && strcmp(a, "arm64") == 0 ? 94 : 231;
+    for (;;) sy_syscall6(nr, (long)code, 0, 0, 0, 0);
+}
+
+/* ---- cgroups v2 ---- */
+
+static char ctr_cg_dir[CTR_P];
+
+static int ctr_cg_base(char *out, long cap) {
+    sy_stat_t s;
+    if (sy_stat("/sys/fs/cgroup/cgroup.controllers", &s) == 0) { snprintf(out, (size_t)cap, "/sys/fs/cgroup"); return 0; }
+    if (sy_stat("/sys/fs/cgroup/unified/cgroup.controllers", &s) == 0) {
+        snprintf(out, (size_t)cap, "/sys/fs/cgroup/unified");
+        return 0;
+    }
+    return -ENOENT;
+}
+
+static int ctr_has_word(const char *list, const char *w) {
+    long wl = (long)strlen(w);
+    const char *p = list;
+    while ((p = strstr(p, w)) != 0) {
+        if ((p == list || p[-1] == ' ') && (p[wl] == 0 || p[wl] == ' ' || p[wl] == '\n')) return 1;
+        p += wl;
+    }
+    return 0;
+}
+
+static int ctr_read_small(const char *path, char *buf, long cap) {
+    int fd = sy_open_read(path);
+    long n;
+    if (fd < 0) return fd;
+    n = sy_read(fd, buf, cap - 1);
+    sy_close(fd);
+    if (n < 0) return (int)n;
+    buf[n] = 0;
+    return 0;
+}
+
+/* Enable CTL in DIR's subtree_control when DIR offers it. */
+static int ctr_cg_enable(const char *dir, const char *ctl) {
+    char p[CTR_P], have[512], word[32];
+    if (snprintf(p, sizeof p, "%s/cgroup.controllers", dir) >= (int)sizeof p) return -ENAMETOOLONG;
+    if (ctr_read_small(p, have, sizeof have) != 0 || !ctr_has_word(have, ctl)) return -ENOTSUP;
+    snprintf(word, sizeof word, "+%s", ctl);
+    return ctr_writef(dir, "cgroup.subtree_control", word);
+}
+
+static int ctr_cg_setup(const ct_run_opts_t *o, char *err, long errcap) {
+    char base[CTR_P], mid[CTR_P], v[64];
+    const char *ctls[3];
+    int n = 0, i, rc;
+    ctr_cg_dir[0] = 0;
+    if (!o->mem_max && !o->pids_max && !o->cpu_quota_us) return 0;
+    if (ctr_cg_base(base, sizeof base) != 0) {
+        ctr_err(err, errcap, "resource limits need a cgroup v2 hierarchy", 0, 0);
+        return -1;
+    }
+    if (o->mem_max) ctls[n++] = "memory";
+    if (o->pids_max) ctls[n++] = "pids";
+    if (o->cpu_quota_us) ctls[n++] = "cpu";
+    snprintf(mid, sizeof mid, "%s/cx-ctr", base);
+    if ((rc = sy_mkdir(mid, 0755)) != 0 && rc != -EEXIST) {
+        ctr_err(err, errcap, "cannot create cgroup (limits need root or a delegated cgroup)", mid, rc);
+        return -1;
+    }
+    for (i = 0; i < n; i++) {
+        if ((rc = ctr_cg_enable(base, ctls[i])) != 0 || (rc = ctr_cg_enable(mid, ctls[i])) != 0) {
+            ctr_err(err, errcap, "cgroup controller not available", ctls[i], rc);
+            return -1;
+        }
+    }
+    snprintf(ctr_cg_dir, sizeof ctr_cg_dir, "%s/%s", mid, o->id);
+    if ((rc = sy_mkdir(ctr_cg_dir, 0755)) != 0 && rc != -EEXIST) {
+        ctr_err(err, errcap, "cannot create cgroup", ctr_cg_dir, rc);
+        ctr_cg_dir[0] = 0;
+        return -1;
+    }
+    if (o->mem_max) {
+        snprintf(v, sizeof v, "%ld", o->mem_max);
+        if ((rc = ctr_writef(ctr_cg_dir, "memory.max", v)) != 0) { ctr_err(err, errcap, "memory.max", v, rc); return -1; }
+        ctr_writef(ctr_cg_dir, "memory.swap.max", "0");
+    }
+    if (o->pids_max) {
+        snprintf(v, sizeof v, "%ld", o->pids_max);
+        if ((rc = ctr_writef(ctr_cg_dir, "pids.max", v)) != 0) { ctr_err(err, errcap, "pids.max", v, rc); return -1; }
+    }
+    if (o->cpu_quota_us) {
+        snprintf(v, sizeof v, "%ld 100000", o->cpu_quota_us);
+        if ((rc = ctr_writef(ctr_cg_dir, "cpu.max", v)) != 0) { ctr_err(err, errcap, "cpu.max", v, rc); return -1; }
+    }
+    return 0;
+}
+
+static void ctr_cg_teardown(void) {
+    if (ctr_cg_dir[0]) sy_rmdir(ctr_cg_dir);
+    ctr_cg_dir[0] = 0;
+}
+
+/* ---- inside the container (process B) ---- */
+
+static void ctr_die(const char *what, const char *arg, int rc) {
+    sy_eprintf("cx-ctr: %s%s%s: %s\n", what, arg ? " " : "", arg ? arg : "", sy_errno_name(rc < 0 ? -rc : rc));
+    ctr_exit(127);
+}
+
+static int ctr_touch(const char *path) {
+    int fd = sy_open(path, O_WRONLY | O_CREAT, 0644);
+    if (fd < 0) return fd;
+    sy_close(fd);
+    return 0;
+}
+
+static int ctr_mkdir_in(const char *root, const char *rel, char *out, long cap) {
+    if (ct_resolve_in_root(root, rel, 1, out, cap) != 0) return -EINVAL;
+    return sy_mkdir_all(out, 0755);
+}
+
+static void ctr_dev(const char *root) {
+    static const char *const nodes[] = {"null", "zero", "full", "random", "urandom", "tty", 0};
+    char dev[CTR_P], p[CTR_P], host[64];
+    int i, rc;
+    if ((rc = ctr_mkdir_in(root, "dev", dev, sizeof dev)) != 0) ctr_die("mkdir", "/dev", rc);
+    if ((rc = sy_mount("tmpfs", dev, "tmpfs", SY_MS_NOSUID | SY_MS_STRICTATIME, "mode=755,size=65536k")) != 0)
+        ctr_die("mount tmpfs on", "/dev", rc);
+    for (i = 0; nodes[i]; i++) {
+        snprintf(p, sizeof p, "%s/%s", dev, nodes[i]);
+        snprintf(host, sizeof host, "/dev/%s", nodes[i]);
+        if (ctr_touch(p) != 0) continue;
+        if (sy_mount(host, p, 0, SY_MS_BIND, 0) != 0) sy_unlink(p);
+    }
+    snprintf(p, sizeof p, "%s/pts", dev);
+    sy_mkdir(p, 0755);
+    if (sy_mount("devpts", p, "devpts", SY_MS_NOSUID | SY_MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") == 0) {
+        snprintf(p, sizeof p, "%s/ptmx", dev);
+        sy_symlink("pts/ptmx", p);
+    }
+    snprintf(p, sizeof p, "%s/shm", dev);
+    sy_mkdir(p, 01777);
+    sy_mount("shm", p, "tmpfs", SY_MS_NOSUID | SY_MS_NODEV | SY_MS_NOEXEC, "mode=1777,size=65536k");
+    snprintf(p, sizeof p, "%s/fd", dev);
+    sy_symlink("/proc/self/fd", p);
+    snprintf(p, sizeof p, "%s/stdin", dev);
+    sy_symlink("/proc/self/fd/0", p);
+    snprintf(p, sizeof p, "%s/stdout", dev);
+    sy_symlink("/proc/self/fd/1", p);
+    snprintf(p, sizeof p, "%s/stderr", dev);
+    sy_symlink("/proc/self/fd/2", p);
+}
+
+static void ctr_etc(const char *root, const ct_run_opts_t *o, const char *hostname) {
+    char etc[CTR_P], p[CTR_P], text[512];
+    unsigned char *buf = 0;
+    int64_t n = 0;
+    if (ctr_mkdir_in(root, "etc", etc, sizeof etc) != 0) return;
+    snprintf(p, sizeof p, "%s/hostname", etc);
+    snprintf(text, sizeof text, "%s\n", hostname);
+    sy_unlink(p);
+    sy_write_file(p, text, (int64_t)strlen(text), 0644);
+    snprintf(p, sizeof p, "%s/hosts", etc);
+    snprintf(text, sizeof text, "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\t%s\n", hostname);
+    sy_unlink(p);
+    sy_write_file(p, text, (int64_t)strlen(text), 0644);
+    if (o->net == CT_NET_HOST && sy_read_file("/etc/resolv.conf", &buf, &n, 65536) == 0) {
+        snprintf(p, sizeof p, "%s/resolv.conf", etc);
+        sy_unlink(p);
+        sy_write_file(p, buf, n, 0644);
+        mm_free(buf);
+    }
+}
+
+static const char *ctr_env_get(char *const *env, const char *name) {
+    long nl = (long)strlen(name);
+    int i;
+    for (i = 0; env && env[i]; i++)
+        if (strncmp(env[i], name, (size_t)nl) == 0 && env[i][nl] == '=') return env[i] + nl + 1;
+    return 0;
+}
+
+static void ctr_exec(const ct_run_opts_t *o) {
+    static char cand[CTR_P];
+    const char *prog = o->argv[0];
+    const char *path;
+    int rc = -ENOENT;
+    if (strchr(prog, '/')) {
+        rc = sy_execve(prog, (char **)o->argv, (char **)o->env);
+        ctr_die("exec", prog, rc);
+    }
+    path = ctr_env_get(o->env, "PATH");
+    if (!path) path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    while (*path) {
+        const char *e = strchr(path, ':');
+        long dl = e ? (long)(e - path) : (long)strlen(path);
+        if (dl > 0 && snprintf(cand, sizeof cand, "%.*s/%s", (int)dl, path, prog) < (int)sizeof cand) {
+            int r = sy_execve(cand, (char **)o->argv, (char **)o->env);
+            if (r != -ENOENT && r != -ENOTDIR) rc = r;
+        }
+        path += dl;
+        if (*path == ':') path++;
+    }
+    ctr_die("exec", prog, rc);
+}
+
+static void ctr_child(const ct_run_opts_t *o, const char *hostname) {
+    char merged[CTR_P], upper[CTR_P], work[CTR_P], opts[3 * CTR_P + 64], p[CTR_P];
+    const char *root;
+    int rc;
+    if ((rc = sy_mount(0, "/", 0, SY_MS_REC | SY_MS_PRIVATE, 0)) != 0) ctr_die("make / private", 0, rc);
+    if (o->no_overlay) {
+        root = o->lower;
+        if ((rc = sy_mount(root, root, 0, SY_MS_BIND | SY_MS_REC, 0)) != 0) ctr_die("bind", root, rc);
+    } else {
+        snprintf(merged, sizeof merged, "%s/merged", o->cdir);
+        snprintf(upper, sizeof upper, "%s/upper", o->cdir);
+        snprintf(work, sizeof work, "%s/work", o->cdir);
+        if (snprintf(opts, sizeof opts, "lowerdir=%s,upperdir=%s,workdir=%s", o->lower, upper, work) >= (int)sizeof opts)
+            ctr_die("overlay options", 0, -ENAMETOOLONG);
+        if ((rc = sy_mount("overlay", merged, "overlay", 0, opts)) != 0)
+            ctr_die("mount overlay on", merged, rc);
+        root = merged;
+    }
+    if ((rc = ctr_mkdir_in(root, "proc", p, sizeof p)) != 0) ctr_die("mkdir", "/proc", rc);
+    if ((rc = sy_mount("proc", p, "proc", SY_MS_NOSUID | SY_MS_NODEV | SY_MS_NOEXEC, 0)) != 0) ctr_die("mount", "/proc", rc);
+    ctr_dev(root);
+    if (ctr_mkdir_in(root, "sys", p, sizeof p) == 0) {
+        /* A fresh sysfs (always for root; in a user namespace only with its own network
+           namespace), else a read-only recursive bind of the host's. */
+        if (sy_mount("sysfs", p, "sysfs", SY_MS_NOSUID | SY_MS_NODEV | SY_MS_NOEXEC | SY_MS_RDONLY, 0) != 0) {
+            if (sy_mount("/sys", p, 0, SY_MS_BIND | SY_MS_REC, 0) == 0)
+                sy_mount(0, p, 0, SY_MS_BIND | SY_MS_REMOUNT | SY_MS_RDONLY, 0);
+        }
+    }
+    /* cgroup2 inside the cgroup namespace: the container sees its own cgroup as the root. The
+       host's hierarchy that a bind of /sys brought along is detached first. */
+    if (ctr_mkdir_in(root, "sys/fs/cgroup", p, sizeof p) == 0) {
+        sy_umount2(p, SY_MNT_DETACH);
+        rc = sy_mount("cgroup2", p, "cgroup2", SY_MS_NOSUID | SY_MS_NODEV | SY_MS_NOEXEC | SY_MS_RELATIME, 0);
+        if (rc != 0 && o->verbose) sy_eprintf("cx-ctr: warning: no cgroup2 at /sys/fs/cgroup: %s\n", sy_errno_name(-rc));
+    }
+    if (ctr_mkdir_in(root, "tmp", p, sizeof p) == 0) sy_chmod(p, 01777);
+    ctr_etc(root, o, hostname);
+    if ((rc = sy_chdir(root)) != 0) ctr_die("chdir", root, rc);
+    if ((rc = sy_pivot_root(".", ".")) != 0) ctr_die("pivot_root", root, rc);
+    if ((rc = sy_umount2(".", SY_MNT_DETACH)) != 0) ctr_die("detach old root", 0, rc);
+    if ((rc = sy_chdir("/")) != 0) ctr_die("chdir", "/", rc);
+    if ((rc = sy_sethostname(hostname, (long)strlen(hostname))) != 0) ctr_die("sethostname", hostname, rc);
+    if (o->net == CT_NET_NONE && (rc = sy_net_lo_up()) != 0) ctr_die("bring up", "lo", rc);
+    if (o->cwd && o->cwd[0]) {
+        sy_mkdir_all(o->cwd, 0755);
+        if ((rc = sy_chdir(o->cwd)) != 0) ctr_die("chdir", o->cwd, rc);
+    }
+    ctr_exec(o);
+}
+
+/* ---- process A ---- */
+
+static int ctr_map_self(long uid, long gid) {
+    char m[64];
+    int rc;
+    if ((rc = ctr_write("/proc/self/setgroups", "deny")) != 0 && rc != -ENOENT) return rc;
+    snprintf(m, sizeof m, "0 %ld 1", uid);
+    if ((rc = ctr_write("/proc/self/uid_map", m)) != 0) return rc;
+    snprintf(m, sizeof m, "0 %ld 1", gid);
+    return ctr_write("/proc/self/gid_map", m);
+}
+
+static int ctr_status(int exited, int code, int sig) {
+    return exited ? code : 128 + sig;
+}
+
+static void ctr_mid(const ct_run_opts_t *o, const char *hostname, long uid, long gid, int rootless) {
+    int flags = SY_CLONE_NEWNS | SY_CLONE_NEWUTS | SY_CLONE_NEWIPC | SY_CLONE_NEWPID | SY_CLONE_NEWCGROUP;
+    int rc, pid, exited = 0, code = 0, sig = 0;
+    char me[32];
+    if (ctr_cg_dir[0]) {
+        snprintf(me, sizeof me, "%d", (int)sy_pid());
+        if ((rc = ctr_writef(ctr_cg_dir, "cgroup.procs", me)) != 0) ctr_die("join cgroup", ctr_cg_dir, rc);
+    }
+    if (rootless) flags |= SY_CLONE_NEWUSER;
+    if (o->net == CT_NET_NONE) flags |= SY_CLONE_NEWNET;
+    if ((rc = sy_unshare(flags)) != 0) ctr_die("unshare namespaces", rootless ? "(rootless)" : 0, rc);
+    if (rootless && (rc = ctr_map_self(uid, gid)) != 0) ctr_die("map uid/gid", 0, rc);
+    pid = sy_fork();
+    if (pid < 0) ctr_die("fork", 0, pid);
+    if (pid == 0) {
+        sy_pdeathsig(9);
+        ctr_child(o, hostname);
+        ctr_exit(127);
+    }
+    if ((rc = sy_wait_status(pid, 0, &exited, &code, &sig)) < 0) ctr_die("wait", 0, rc);
+    ctr_exit(ctr_status(exited, code, sig));
+}
+
+int ct_run(const ct_run_opts_t *o, int *status, char *err, long errcap) {
+    char p[CTR_P], hostname[65];
+    long uid = sy_euid(), gid = sy_egid();
+    int rootless = uid != 0;
+    int pid, rc, exited = 0, code = 0, sig = 0;
+    if (strcmp(sy_os_name(), "linux") != 0) {
+        ctr_err(err, errcap, "containers need a Linux kernel (on macOS and Windows: a cx-qemu Linux VM, track C2)", 0, 0);
+        return -1;
+    }
+    if (!o->argv || !o->argv[0]) { ctr_err(err, errcap, "no command to run", 0, 0); return -1; }
+    snprintf(hostname, sizeof hostname, "%.12s", o->hostname && o->hostname[0] ? o->hostname : o->id);
+    if (!o->no_overlay) {
+        static const char *const subs[] = {"upper", "work", "merged", 0};
+        int i;
+        for (i = 0; subs[i]; i++) {
+            snprintf(p, sizeof p, "%s/%s", o->cdir, subs[i]);
+            if ((rc = sy_mkdir_all(p, 0755)) != 0) { ctr_err(err, errcap, "cannot create", p, rc); return -1; }
+        }
+    }
+    if (ctr_cg_setup(o, err, errcap) != 0) { ctr_cg_teardown(); return -1; }
+    pid = sy_fork();
+    if (pid < 0) { ctr_cg_teardown(); ctr_err(err, errcap, "fork", 0, pid); return -1; }
+    if (pid == 0) {
+        ctr_mid(o, hostname, uid, gid, rootless);
+        ctr_exit(127);
+    }
+    rc = sy_wait_status(pid, 0, &exited, &code, &sig);
+    ctr_cg_teardown();
+    if (rc < 0) { ctr_err(err, errcap, "wait", 0, rc); return -1; }
+    *status = ctr_status(exited, code, sig);
+    return 0;
+}
+
+/* The cgroup directory of the last ct_run while it runs ("" without limits); for tests. */
+const char *ct_run_cgroup(void) { return ctr_cg_dir; }

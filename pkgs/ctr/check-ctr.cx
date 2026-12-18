@@ -1,0 +1,289 @@
+/* pkgs/ctr/check-ctr.cx -- offline checks of the container image modules (no network, no
+ * namespaces): references, OCI documents, the content store, path resolution inside a root, and
+ * layer application (pax/GNU names, whiteouts, opaque directories, symlink escapes, hard links)
+ * through a store-built image. Prints "FAIL ..." lines and exits 1 on a failure. Linux and macOS. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use textx.deflate
+#pragma cx use ctr.ctref
+#pragma cx use ctr.ctoci
+#pragma cx use ctr.ctstore
+#pragma cx use ctr.ctlayer
+#pragma cx use ctr.ctimage
+
+static int ck_fail, ck_total;
+
+static void ck(int cond, const char *what) {
+    ck_total++;
+    if (!cond) {
+        ck_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+/* ---- a tiny tar writer for fixtures (ustar + pax 'x' records) ---- */
+
+static unsigned char ck_tar[1 << 20];
+static long ck_tn;
+
+static void ck_oct(unsigned char *f, int w, long v) {
+    int i;
+    for (i = w - 2; i >= 0; i--) { f[i] = (unsigned char)('0' + (v & 7)); v >>= 3; }
+    f[w - 1] = 0;
+}
+
+static void ck_hdr(const char *name, char type, long mode, long size, const char *link) {
+    unsigned char *h = ck_tar + ck_tn;
+    long sum = 0;
+    int i;
+    memset(h, 0, 512);
+    snprintf((char *)h, 100, "%s", name);
+    ck_oct(h + 100, 8, mode);
+    ck_oct(h + 108, 8, 0);
+    ck_oct(h + 116, 8, 0);
+    ck_oct(h + 124, 12, size);
+    ck_oct(h + 136, 12, 1700000000);
+    h[156] = (unsigned char)type;
+    if (link) snprintf((char *)h + 157, 100, "%s", link);
+    memcpy(h + 257, "ustar\0" "00", 8);
+    memset(h + 148, ' ', 8);
+    for (i = 0; i < 512; i++) sum += h[i];
+    ck_oct(h + 148, 7, sum);
+    h[155] = ' ';
+    ck_tn += 512;
+}
+
+static void ck_data(const void *p, long n) {
+    memcpy(ck_tar + ck_tn, p, (size_t)n);
+    memset(ck_tar + ck_tn + n, 0, (size_t)((512 - n % 512) % 512));
+    ck_tn += (n + 511) / 512 * 512;
+}
+
+static void ck_file(const char *name, const char *text) {
+    long n = (long)strlen(text);
+    ck_hdr(name, '0', 0644, n, 0);
+    ck_data(text, n);
+}
+
+static void ck_pax_path(const char *path) {
+    char rec[600];
+    int len = (int)strlen(path) + 7, n;
+    /* "LEN path=VALUE\n": LEN counts itself */
+    for (;;) {
+        n = snprintf(rec, sizeof rec, "%d path=%s\n", len, path);
+        if (n == len) break;
+        len = n;
+    }
+    ck_hdr("PaxHeaders/x", 'x', 0644, n, 0);
+    ck_data(rec, n);
+}
+
+static void ck_end(void) {
+    memset(ck_tar + ck_tn, 0, 1024);
+    ck_tn += 1024;
+}
+
+static int ck_read(const char *path, char *buf, long cap) {
+    int fd = sy_open_read(path);
+    long n;
+    if (fd < 0) return -1;
+    n = sy_read(fd, buf, cap - 1);
+    sy_close(fd);
+    if (n < 0) return -1;
+    buf[n] = 0;
+    return (int)n;
+}
+
+static int ck_exists(const char *path) {
+    sy_stat_t s;
+    return sy_lstat(path, &s) == 0;
+}
+
+static unsigned char ck_gz[1 << 20];
+static ct_manifest_t ck_man;
+static ct_config_t ck_cfg;
+
+static void check_refs(void) {
+    ct_ref_t r;
+    ck(ct_ref_parse("alpine", &r) == 0 && strcmp(r.name, "docker.io/library/alpine:latest") == 0, "ref alpine");
+    ck(strcmp(ct_ref_api_host(&r), "registry-1.docker.io") == 0 && !r.plain_http, "ref hub host");
+    ck(ct_ref_parse("ghcr.io/o/i:1.2", &r) == 0 && strcmp(r.repo, "o/i") == 0 && strcmp(r.tag, "1.2") == 0, "ref ghcr");
+    ck(ct_ref_parse("127.0.0.1:5000/t/img:v1", &r) == 0 && r.plain_http && strcmp(r.host, "127.0.0.1:5000") == 0, "ref loopback");
+    ck(ct_ref_parse("u/img@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", &r) == 0 &&
+           !r.tag[0] && strcmp(ct_ref_target(&r), r.digest) == 0, "ref digest");
+    ck(ct_ref_parse("Upper", &r) != 0, "ref refuses upper case repo");
+    ck(ct_ref_parse("a/b@sha256:12", &r) != 0, "ref refuses short digest");
+    ck(ct_ref_parse("", &r) != 0, "ref refuses empty");
+}
+
+static void check_docs(void) {
+    char err[256], d[CT_REF_DIGEST_CAP];
+    const char *idx =
+        "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":["
+        "{\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\",\"platform\":{\"os\":\"linux\",\"architecture\":\"arm\",\"variant\":\"v7\"}},"
+        "{\"digest\":\"sha256:2222222222222222222222222222222222222222222222222222222222222222\",\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\",\"variant\":\"v8\"}},"
+        "{\"digest\":\"sha256:3333333333333333333333333333333333333333333333333333333333333333\",\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}}]}";
+    const char *man =
+        "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.docker.distribution.manifest.v2+json\","
+        "\"config\":{\"digest\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"size\":10},"
+        "\"layers\":[{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",\"size\":5,"
+        "\"digest\":\"sha256:5555555555555555555555555555555555555555555555555555555555555555\"},"
+        "{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"size\":6,"
+        "\"digest\":\"sha256:6666666666666666666666666666666666666666666666666666666666666666\"}]}";
+    const char *zst =
+        "{\"schemaVersion\":2,\"config\":{\"digest\":\"sha256:4444444444444444444444444444444444444444444444444444444444444444\",\"size\":10},"
+        "\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+zstd\",\"size\":5,"
+        "\"digest\":\"sha256:5555555555555555555555555555555555555555555555555555555555555555\"}]}";
+    const char *cfg =
+        "{\"os\":\"linux\",\"architecture\":\"amd64\",\"config\":{\"Env\":[\"PATH=/bin\",\"A=1\"],\"Entrypoint\":[\"/e\"],"
+        "\"Cmd\":[\"x\",\"y\"],\"WorkingDir\":\"/w\"},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":["
+        "\"sha256:7777777777777777777777777777777777777777777777777777777777777777\"]}}";
+    ck(ct_oci_kind(idx, (long)strlen(idx), "") == CT_DOC_INDEX, "kind index by mediaType");
+    ck(ct_oci_kind(man, (long)strlen(man), "") == CT_DOC_MANIFEST, "kind manifest by mediaType");
+    ck(ct_oci_kind("{}", 2, "application/vnd.oci.image.index.v1+json") == CT_DOC_INDEX, "kind by content type");
+    ck(ct_oci_pick(idx, (long)strlen(idx), "linux", "arm64", 0, d, err, sizeof err) == 0 && d[7] == '2', "pick arm64");
+    ck(ct_oci_pick(idx, (long)strlen(idx), "linux", "amd64", 0, d, err, sizeof err) == 0 && d[7] == '3', "pick amd64");
+    ck(ct_oci_pick(idx, (long)strlen(idx), "linux", "riscv64", 0, d, err, sizeof err) != 0 && strstr(err, "riscv64"), "pick missing platform");
+    ck(ct_oci_manifest(man, (long)strlen(man), &ck_man, err, sizeof err) == 0 && ck_man.nlayers == 2 &&
+           ck_man.layers[0].comp == CT_LAYER_GZIP && ck_man.layers[1].comp == CT_LAYER_TAR && ck_man.config_size == 10,
+       "manifest layers");
+    ck(ct_oci_manifest(zst, (long)strlen(zst), &ck_man, err, sizeof err) != 0 && strstr(err, "zstd"), "manifest refuses zstd by name");
+    ck(ct_oci_config(cfg, (long)strlen(cfg), &ck_cfg, err, sizeof err) == 0 && ck_cfg.nenv == 2 && ck_cfg.nentry == 1 &&
+           ck_cfg.ncmd == 2 && strcmp(ck_cfg.workdir, "/w") == 0 && ck_cfg.ndiff == 1 && strcmp(ck_cfg.cmd[1], "y") == 0,
+       "config fields");
+    ct_config_free(&ck_cfg);
+}
+
+static void check_resolve(const char *root) {
+    char p[2048], out[4096], want[4096];
+    snprintf(p, sizeof p, "%s/real/sub", root);
+    sy_mkdir_all(p, 0755);
+    snprintf(p, sizeof p, "%s/abs", root);
+    sy_symlink("/real", p);
+    snprintf(p, sizeof p, "%s/up", root);
+    sy_symlink("../../../../..", p);
+    snprintf(p, sizeof p, "%s/loop", root);
+    sy_symlink("loop", p);
+    snprintf(want, sizeof want, "%s/real/sub/f", root);
+    ck(ct_resolve_in_root(root, "abs/sub/f", 0, out, sizeof out) == 0 && strcmp(out, want) == 0, "resolve absolute symlink inside root");
+    snprintf(want, sizeof want, "%s/etc/passwd", root);
+    ck(ct_resolve_in_root(root, "up/etc/passwd", 0, out, sizeof out) == 0 && strcmp(out, want) == 0, "resolve .. symlink stays in root");
+    ck(ct_resolve_in_root(root, "../../etc/passwd", 0, out, sizeof out) == 0 && strcmp(out, want) == 0, "resolve .. path stays in root");
+    snprintf(want, sizeof want, "%s/abs", root);
+    ck(ct_resolve_in_root(root, "abs", 0, out, sizeof out) == 0 && strcmp(out, want) == 0, "resolve keeps last symlink");
+    ck(ct_resolve_in_root(root, "loop/x", 0, out, sizeof out) == -ELOOP, "resolve loop");
+}
+
+/* Two layers built in memory, stored as blobs, applied through ct_image_rootfs. */
+static void check_image(const char *dir) {
+    ct_store_t st;
+    char err[512], l1[CT_REF_DIGEST_CAP], l2[CT_REF_DIGEST_CAP], d1[CT_REF_DIGEST_CAP], d2[CT_REF_DIGEST_CAP];
+    char cfgd[CT_REF_DIGEST_CAP], mand[CT_REF_DIGEST_CAP], json[4096], root[2048], p[4096], buf[256], got[CT_REF_DIGEST_CAP];
+    static char longname[300];
+    long gn;
+    int i;
+    ck(ct_store_open(&st, dir) == 0, "store open");
+
+    /* layer 1: dirs, files, a symlink escaping to /, a long pax name, a hard link */
+    ck_tn = 0;
+    ck_hdr("./", '5', 0755, 0, 0);
+    ck_hdr("etc/", '5', 0755, 0, 0);
+    ck_file("etc/os-release", "ID=fixture\n");
+    ck_hdr("bin/", '5', 0755, 0, 0);
+    ck_file("bin/tool", "#!/bin/sh\n");
+    ck_hdr("opq/", '5', 0755, 0, 0);
+    ck_file("opq/old1", "1");
+    ck_file("opq/old2", "2");
+    ck_file("gone", "x");
+    ck_hdr("escape", '2', 0777, 0, "/");
+    ck_hdr("hl", '1', 0644, 0, "etc/os-release");
+    for (i = 0; i < 26; i++) memcpy(longname + i * 10, "abcdefghi/", 10);
+    memcpy(longname + 260, "deep.txt", 9);
+    ck_pax_path(longname);
+    ck_file("ignored-short-name", "deep");
+    ck_end();
+    ct_digest_of(ck_tar, ck_tn, d1);
+    gn = dz_gzip(ck_tar, ck_tn, ck_gz, sizeof ck_gz);
+    ck(gn > 0, "gzip layer 1");
+    ct_digest_of(ck_gz, gn, l1);
+    ck(ct_store_put_blob(&st, l1, ck_gz, gn) == 0, "store layer 1");
+    ck(ct_store_put_blob(&st, d1, ck_gz, gn) == -EBADMSG, "store refuses wrong digest");
+
+    /* layer 2 (plain tar): whiteout, opaque dir, a write through the escaping symlink */
+    ck_tn = 0;
+    ck_file(".wh.gone", "");
+    ck_hdr("opq/", '5', 0755, 0, 0);
+    ck_file("opq/.wh..wh..opq", "");
+    ck_file("opq/new", "n");
+    ck_file("escape/tmp/cx-ctr-escaped", "bad");
+    ck_end();
+    ct_digest_of(ck_tar, ck_tn, d2);
+    l2[0] = 0;
+    strcpy(l2, d2);
+    ck(ct_store_put_blob(&st, l2, ck_tar, ck_tn) == 0, "store layer 2");
+
+    snprintf(json, sizeof json,
+             "{\"architecture\":\"amd64\",\"os\":\"linux\",\"config\":{\"Cmd\":[\"/bin/tool\"]},"
+             "\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"%s\",\"%s\"]}}", d1, d2);
+    ct_digest_of(json, (long)strlen(json), cfgd);
+    ck(ct_store_put_blob(&st, cfgd, json, (long)strlen(json)) == 0, "store config");
+    snprintf(json, sizeof json,
+             "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\","
+             "\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"%s\",\"size\":1},"
+             "\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"%s\",\"size\":%ld},"
+             "{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"%s\",\"size\":%ld}]}",
+             cfgd, l1, gn, l2, ck_tn);
+    ct_digest_of(json, (long)strlen(json), mand);
+    ck(ct_store_put_blob(&st, mand, json, (long)strlen(json)) == 0, "store manifest");
+    ck(ct_store_ref_set(&st, "example.test/fixture:1", mand, cfgd) == 0, "ref set");
+    ck(ct_store_ref_get(&st, "example.test/fixture:1", got, p) == 0 && strcmp(got, mand) == 0 && strcmp(p, cfgd) == 0, "ref get");
+    ck(ct_store_ref_get(&st, "example.test/other:1", got, p) != 0, "ref get missing");
+    ck(ct_image_load(&st, "example.test/fixture:1", got, &ck_cfg, err, sizeof err) == 0 && ck_cfg.ncmd == 1, "image load");
+    ct_config_free(&ck_cfg);
+
+    err[0] = 0;
+    ck(ct_image_rootfs(&st, mand, root, sizeof root, 0, err, sizeof err) == 0, "image rootfs");
+    if (err[0]) printf("  err: %s\n", err);
+    snprintf(p, sizeof p, "%s/etc/os-release", root);
+    ck(ck_read(p, buf, sizeof buf) > 0 && strcmp(buf, "ID=fixture\n") == 0, "file content");
+    snprintf(p, sizeof p, "%s/hl", root);
+    ck(ck_read(p, buf, sizeof buf) > 0 && strcmp(buf, "ID=fixture\n") == 0, "hard link");
+    snprintf(p, sizeof p, "%s/%s", root, longname);
+    ck(ck_read(p, buf, sizeof buf) > 0 && strcmp(buf, "deep") == 0, "pax long path");
+    snprintf(p, sizeof p, "%s/gone", root);
+    ck(!ck_exists(p), "whiteout removed lower file");
+    snprintf(p, sizeof p, "%s/opq/old1", root);
+    ck(!ck_exists(p), "opaque dir hid lower file");
+    snprintf(p, sizeof p, "%s/opq/new", root);
+    ck(ck_exists(p), "opaque dir kept same-layer file");
+    snprintf(p, sizeof p, "%s/tmp/cx-ctr-escaped", root);
+    ck(ck_exists(p), "symlink write stayed inside root");
+    ck(!ck_exists("/tmp/cx-ctr-escaped"), "nothing written outside root");
+    snprintf(p, sizeof p, "%s/blobs/sha256/%s", dir, l2 + 7);
+    {
+        char rd[CT_REF_DIGEST_CAP];
+        long sz = 0;
+        ck(ct_file_digest(p, rd, &sz) == 0 && strcmp(rd, l2) == 0 && sz == ck_tn, "file digest");
+    }
+    /* a second call reuses the tree */
+    ck(ct_image_rootfs(&st, mand, root, sizeof root, 0, err, sizeof err) == 0, "image rootfs reused");
+}
+
+int main(void) {
+    char dir[1024], sub[1100];
+    if (sy_mkdtemp(sy_tmpdir(), "cx-ctr-check-", dir, sizeof dir) != 0) {
+        printf("FAIL mkdtemp\n");
+        return 1;
+    }
+    check_refs();
+    check_docs();
+    snprintf(sub, sizeof sub, "%s/resolve", dir);
+    sy_mkdir_all(sub, 0755);
+    check_resolve(sub);
+    snprintf(sub, sizeof sub, "%s/store", dir);
+    check_image(sub);
+    sy_remove_all(dir);
+    printf("%s\tctr (%d checks, %d failed)\n", ck_fail ? "FAIL" : "PASS", ck_total, ck_fail);
+    return ck_fail ? 1 : 0;
+}
