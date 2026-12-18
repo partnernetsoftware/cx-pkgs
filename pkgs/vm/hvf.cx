@@ -1,0 +1,588 @@
+#pragma cx module hvf
+/* pkgs/vm/hvf.cx -- macOS Hypervisor.framework accelerator backend for cx-qemu (vm.hvf), pure .cx.
+ *
+ * Implements: the Apple silicon (arm64) Hypervisor.framework C API as documented by Apple
+ * (developer.apple.com/documentation/hypervisor and the SDK headers' declarations): VM create and
+ * destroy, guest memory map/unmap/protect, vCPU create/run/destroy, general and system registers,
+ * pending IRQ/FIQ lines, the virtual timer mask, cancelling running vCPUs, and the in-kernel
+ * GICv3 of macOS 15+ (hv_gic_*). Written from those documents; no QEMU code (cx-qemu plan 7.5).
+ *
+ * The framework is reached at run time: sys.dl sy_dl_addr finds dlopen/dlsym in the dyld shared
+ * cache, dlopen loads /System/Library/Frameworks/Hypervisor.framework, dlsym resolves each entry
+ * point. No link-time import, so the same binary still builds and runs elsewhere and every call
+ * there returns -ENOSYS. The program must be signed with the com.apple.security.hypervisor
+ * entitlement (ad hoc is enough: codesign -s - --entitlements ent.plist prog), otherwise
+ * hv_vm_create answers HV_DENIED (-EPERM here).
+ *
+ * Apple silicon runs arm64 guests only; the machine model (GIC layout, PL011, PSCI, device tree)
+ * lives in the arm64 virt board, this unit is only the accelerator.
+ *
+ *   int  vmh_supported(void)                      1 on macOS arm64, else 0
+ *   int  vmh_open(vmh_vm *vm)                      load the framework, hv_vm_create
+ *   int  vmh_mem_alloc(long n, unsigned char **p)  anonymous RAM (16 KiB aligned) for a mapping
+ *   int  vmh_mem_free(void *p, long n)
+ *   int  vmh_map(vmh_vm *vm, void *host, uint64_t gpa, uint64_t n, int prot)   VMH_MEM_R|W|X
+ *   int  vmh_unmap(vmh_vm *vm, uint64_t gpa, uint64_t n) / vmh_protect(vm, gpa, n, prot)
+ *   int  vmh_gic_create(vmh_vm *vm, uint64_t dist_gpa, uint64_t redist_gpa)   before any vCPU
+ *   int  vmh_gic_sizes(vmh_vm *vm, uint64_t *dist, uint64_t *redist_region, uint64_t *redist_one)
+ *   int  vmh_gic_spi(vmh_vm *vm, uint32_t intid, int level)
+ *   int  vmh_vcpu_create(vmh_vm *vm, vmh_vcpu *c)  on the thread that will run it
+ *   int  vmh_run(vmh_vcpu *c)                      hv_vcpu_run; then the vmh_exit_* helpers
+ *   int  vmh_get_reg / vmh_set_reg (VMH_REG_X0..X30, PC, FPCR, FPSR, CPSR)
+ *   int  vmh_get_sys_reg / vmh_set_sys_reg (VMH_SYSREG(op0, op1, crn, crm, op2))
+ *   int  vmh_irq(vmh_vcpu *c, int fiq, int pending)   IRQ/FIQ line without an in-kernel GIC
+ *   int  vmh_vtimer_mask(vmh_vcpu *c, int masked)
+ *   int  vmh_kick(vmh_vcpu **cs, int n)            make running vCPUs exit (VMH_EXIT_CANCELED)
+ *   void vmh_vcpu_close(vmh_vcpu *c) / void vmh_close(vmh_vm *vm)
+ *
+ * Exit helpers decode the exception syndrome (ESR_EL2 layout, Arm ARM D19.2.37): class, data
+ * abort MMIO fields (ISV, SAS, SSE, SRT, SF, WnR), HVC/SMC immediates.
+ *
+ * Results: 0 on success, -errno on failure: -ENOSYS off macOS arm64 or when the framework is
+ * missing, -EPERM when the entitlement is missing (HV_DENIED), -EBUSY, -EINVAL, -ENOMEM, -ENODEV,
+ * -EOPNOTSUPP (HV_UNSUPPORTED, e.g. hv_gic_* before macOS 15), -EIO for any other HV error. */
+#pragma cx use sys.dl
+#pragma cx use sys.sysinfo
+
+/* ---- constants ---- */
+enum { VMH_MEM_R = 1, VMH_MEM_W = 2, VMH_MEM_X = 4, VMH_MEM_RWX = 7 };
+
+/* hv_reg_t */
+enum {
+    VMH_REG_X0 = 0,
+    VMH_REG_FP = 29,
+    VMH_REG_LR = 30,
+    VMH_REG_PC = 31,
+    VMH_REG_FPCR = 32,
+    VMH_REG_FPSR = 33,
+    VMH_REG_CPSR = 34
+};
+
+/* hv_exit_reason_t */
+enum { VMH_EXIT_CANCELED = 0, VMH_EXIT_EXCEPTION = 1, VMH_EXIT_VTIMER = 2, VMH_EXIT_UNKNOWN = 3 };
+
+/* ESR_ELx.EC values the run loop meets */
+enum {
+    VMH_EC_WFX = 0x01,
+    VMH_EC_HVC64 = 0x16,
+    VMH_EC_SMC64 = 0x17,
+    VMH_EC_SYSREG = 0x18,
+    VMH_EC_IABT_LOW = 0x20,
+    VMH_EC_DABT_LOW = 0x24,
+    VMH_EC_BRK64 = 0x3c
+};
+
+/* hv_sys_reg_t encoding: op0:op1:CRn:CRm:op2 packed as in the MRS/MSR instruction fields. */
+#define VMH_SYSREG(op0, op1, crn, crm, op2) \
+    ((uint16_t)(((op0) << 14) | ((op1) << 11) | ((crn) << 7) | ((crm) << 3) | (op2)))
+#define VMH_SYSREG_MPIDR_EL1 VMH_SYSREG(3, 0, 0, 0, 5)
+#define VMH_SYSREG_SCTLR_EL1 VMH_SYSREG(3, 0, 1, 0, 0)
+#define VMH_SYSREG_SP_EL1 VMH_SYSREG(3, 4, 4, 1, 0)
+#define VMH_SYSREG_VBAR_EL1 VMH_SYSREG(3, 0, 12, 0, 0)
+#define VMH_SYSREG_CNTV_CTL_EL0 VMH_SYSREG(3, 3, 14, 3, 1)
+#define VMH_SYSREG_CNTV_CVAL_EL0 VMH_SYSREG(3, 3, 14, 3, 2)
+
+/* CPSR for a fresh EL1 entry: EL1h, D/A/I/F masked (the arm64 Linux boot protocol state). */
+#define VMH_CPSR_EL1H_MASKED 0x3c5ULL
+
+/* ---- the framework entry points ---- */
+typedef int (*vmh_fn_vm_create)(void *config);
+typedef int (*vmh_fn_vm_destroy)(void);
+typedef int (*vmh_fn_vm_map)(void *addr, uint64_t ipa, size_t size, uint64_t flags);
+typedef int (*vmh_fn_vm_unmap)(uint64_t ipa, size_t size);
+typedef int (*vmh_fn_vm_protect)(uint64_t ipa, size_t size, uint64_t flags);
+typedef int (*vmh_fn_vcpu_create)(uint64_t *vcpu, void **exit, void *config);
+typedef int (*vmh_fn_vcpu_destroy)(uint64_t vcpu);
+typedef int (*vmh_fn_vcpu_run)(uint64_t vcpu);
+typedef int (*vmh_fn_get_reg)(uint64_t vcpu, int reg, uint64_t *value);
+typedef int (*vmh_fn_set_reg)(uint64_t vcpu, int reg, uint64_t value);
+typedef int (*vmh_fn_get_sys_reg)(uint64_t vcpu, uint16_t reg, uint64_t *value);
+typedef int (*vmh_fn_set_sys_reg)(uint64_t vcpu, uint16_t reg, uint64_t value);
+typedef int (*vmh_fn_set_pending)(uint64_t vcpu, int type, int pending);
+typedef int (*vmh_fn_vtimer_mask)(uint64_t vcpu, int masked);
+typedef int (*vmh_fn_vcpus_exit)(uint64_t *vcpus, uint32_t count);
+typedef void *(*vmh_fn_gic_config_create)(void);
+typedef int (*vmh_fn_gic_config_base)(void *config, uint64_t ipa);
+typedef int (*vmh_fn_gic_create)(void *config);
+typedef int (*vmh_fn_gic_set_spi)(uint32_t intid, int level);
+typedef int (*vmh_fn_gic_size)(size_t *size);
+typedef void *(*vmh_fn_mmap)(void *addr, size_t len, int prot, int flags, int fd, long off);
+typedef int (*vmh_fn_munmap)(void *addr, size_t len);
+typedef int (*vmh_fn_get_vtimer_offset)(uint64_t vcpu, uint64_t *off);
+typedef uint64_t (*vmh_fn_mach_time)(void);
+typedef int (*vmh_fn_mach_timebase)(uint32_t *info);
+typedef int (*vmh_fn_pthread_create)(void **thread, const void *attr, void *fn, void *arg); /* fn: void *(*)(void *) */
+typedef int (*vmh_fn_pthread_join)(void *thread, void **ret);
+typedef int (*vmh_fn_usleep)(uint32_t us);
+typedef void *(*vmh_fn_dlopen)(const char *path, int mode);
+typedef void *(*vmh_fn_dlsym)(void *handle, const char *name);
+
+typedef struct vmh_api {
+    int state;   /* 0 not tried, 1 loaded, <0 the -errno of the failed load */
+    void *hv, *libc;
+    vmh_fn_vm_create vm_create;
+    vmh_fn_vm_destroy vm_destroy;
+    vmh_fn_vm_map vm_map;
+    vmh_fn_vm_unmap vm_unmap;
+    vmh_fn_vm_protect vm_protect;
+    vmh_fn_vcpu_create vcpu_create;
+    vmh_fn_vcpu_destroy vcpu_destroy;
+    vmh_fn_vcpu_run vcpu_run;
+    vmh_fn_get_reg get_reg;
+    vmh_fn_set_reg set_reg;
+    vmh_fn_get_sys_reg get_sys_reg;
+    vmh_fn_set_sys_reg set_sys_reg;
+    vmh_fn_set_pending set_pending;
+    vmh_fn_vtimer_mask vtimer_mask;
+    vmh_fn_vcpus_exit vcpus_exit;
+    /* optional (macOS 15+): 0 when absent */
+    vmh_fn_gic_config_create gic_config_create;
+    vmh_fn_gic_config_base gic_config_dist;
+    vmh_fn_gic_config_base gic_config_redist;
+    vmh_fn_gic_create gic_create;
+    vmh_fn_gic_set_spi gic_set_spi;
+    vmh_fn_gic_size gic_dist_size;
+    vmh_fn_gic_size gic_redist_region_size;
+    vmh_fn_gic_size gic_redist_size;
+    vmh_fn_mmap mmap;
+    vmh_fn_munmap munmap;
+    vmh_fn_get_vtimer_offset get_vtimer_offset;
+    vmh_fn_mach_time mach_time;
+    vmh_fn_pthread_create pthread_create;
+    vmh_fn_pthread_join pthread_join;
+    vmh_fn_usleep usleep;
+    uint32_t tb_numer, tb_denom;   /* mach_timebase_info: ns = ticks * numer / denom */
+} vmh_api;
+
+static vmh_api vmh_a;
+
+typedef struct vmh_vm {
+    int open;    /* 1 after hv_vm_create succeeded */
+    int gic;     /* 1 after hv_gic_create succeeded */
+    uint64_t gic_dist, gic_redist;
+} vmh_vm;
+
+typedef struct vmh_vcpu {
+    vmh_vm *vm;
+    uint64_t id;          /* hv_vcpu_t */
+    unsigned char *exit;  /* hv_vcpu_exit_t, owned by the framework */
+    int live;
+} vmh_vcpu;
+
+/* 1 when this build runs on macOS arm64 (the only Hypervisor.framework target here), else 0. */
+int vmh_supported(void) {
+    return strcmp(sy_os_name(), "macos") == 0 && strcmp(sy_arch_name(), "arm64") == 0;
+}
+
+/* hv_return_t -> -errno. Codes are err_common_hypervisor (0xfae94000) | n. */
+static int vmh_err(int hv) {
+    unsigned u = (unsigned)hv;
+    if (u == 0) return 0;
+    if ((u & 0xffffff00u) != 0xfae94000u) return -EIO;
+    switch (u & 0xff) {
+    case 0x02: return -EBUSY;
+    case 0x03: return -EINVAL;
+    case 0x04: return -EFAULT; /* illegal guest state */
+    case 0x05: return -ENOMEM;
+    case 0x06: return -ENODEV;
+    case 0x07: return -EPERM;  /* denied: com.apple.security.hypervisor entitlement missing */
+    case 0x0f: return -EOPNOTSUPP;
+    default: return -EIO;
+    }
+}
+
+#define VMH_SYM(field, type, name) \
+    do { vmh_a.field = (type)sy_dlsym_(vmh_a.hv, name); if (!vmh_a.field) return -ENOSYS; } while (0)
+#define VMH_OPT(field, type, name) vmh_a.field = (type)sy_dlsym_(vmh_a.hv, name)
+
+static vmh_fn_dlsym sy_dlsym_;
+
+static int vmh_load_once(void) {
+    unsigned long long a_open = 0, a_sym = 0;
+    vmh_fn_dlopen dlopen_;
+    int r;
+    if (!vmh_supported()) return -ENOSYS; /* ENOSYS: refuse, Hypervisor.framework is macOS arm64 only */
+    r = sy_dl_addr(0, &a_open);
+    if (r == 0) r = sy_dl_addr(1, &a_sym);
+    if (r != 0 || !a_open || !a_sym) return -ENOSYS;
+    dlopen_ = (vmh_fn_dlopen)(uintptr_t)a_open;
+    sy_dlsym_ = (vmh_fn_dlsym)(uintptr_t)a_sym;
+    vmh_a.hv = dlopen_("/System/Library/Frameworks/Hypervisor.framework/Hypervisor", 2 /* RTLD_NOW */);
+    vmh_a.libc = dlopen_("/usr/lib/libSystem.B.dylib", 2);
+    if (!vmh_a.hv || !vmh_a.libc) return -ENOSYS;
+    VMH_SYM(vm_create, vmh_fn_vm_create, "hv_vm_create");
+    VMH_SYM(vm_destroy, vmh_fn_vm_destroy, "hv_vm_destroy");
+    VMH_SYM(vm_map, vmh_fn_vm_map, "hv_vm_map");
+    VMH_SYM(vm_unmap, vmh_fn_vm_unmap, "hv_vm_unmap");
+    VMH_SYM(vm_protect, vmh_fn_vm_protect, "hv_vm_protect");
+    VMH_SYM(vcpu_create, vmh_fn_vcpu_create, "hv_vcpu_create");
+    VMH_SYM(vcpu_destroy, vmh_fn_vcpu_destroy, "hv_vcpu_destroy");
+    VMH_SYM(vcpu_run, vmh_fn_vcpu_run, "hv_vcpu_run");
+    VMH_SYM(get_reg, vmh_fn_get_reg, "hv_vcpu_get_reg");
+    VMH_SYM(set_reg, vmh_fn_set_reg, "hv_vcpu_set_reg");
+    VMH_SYM(get_sys_reg, vmh_fn_get_sys_reg, "hv_vcpu_get_sys_reg");
+    VMH_SYM(set_sys_reg, vmh_fn_set_sys_reg, "hv_vcpu_set_sys_reg");
+    VMH_SYM(set_pending, vmh_fn_set_pending, "hv_vcpu_set_pending_interrupt");
+    VMH_SYM(vtimer_mask, vmh_fn_vtimer_mask, "hv_vcpu_set_vtimer_mask");
+    VMH_SYM(vcpus_exit, vmh_fn_vcpus_exit, "hv_vcpus_exit");
+    VMH_OPT(gic_config_create, vmh_fn_gic_config_create, "hv_gic_config_create");
+    VMH_OPT(gic_config_dist, vmh_fn_gic_config_base, "hv_gic_config_set_distributor_base");
+    VMH_OPT(gic_config_redist, vmh_fn_gic_config_base, "hv_gic_config_set_redistributor_base");
+    VMH_OPT(gic_create, vmh_fn_gic_create, "hv_gic_create");
+    VMH_OPT(gic_set_spi, vmh_fn_gic_set_spi, "hv_gic_set_spi");
+    VMH_OPT(gic_dist_size, vmh_fn_gic_size, "hv_gic_get_distributor_size");
+    VMH_OPT(gic_redist_region_size, vmh_fn_gic_size, "hv_gic_get_redistributor_region_size");
+    VMH_OPT(gic_redist_size, vmh_fn_gic_size, "hv_gic_get_redistributor_size");
+    vmh_a.mmap = (vmh_fn_mmap)sy_dlsym_(vmh_a.libc, "mmap");
+    vmh_a.munmap = (vmh_fn_munmap)sy_dlsym_(vmh_a.libc, "munmap");
+    VMH_SYM(get_vtimer_offset, vmh_fn_get_vtimer_offset, "hv_vcpu_get_vtimer_offset");
+    vmh_a.mach_time = (vmh_fn_mach_time)sy_dlsym_(vmh_a.libc, "mach_absolute_time");
+    vmh_a.pthread_create = (vmh_fn_pthread_create)sy_dlsym_(vmh_a.libc, "pthread_create");
+    vmh_a.pthread_join = (vmh_fn_pthread_join)sy_dlsym_(vmh_a.libc, "pthread_join");
+    vmh_a.usleep = (vmh_fn_usleep)sy_dlsym_(vmh_a.libc, "usleep");
+    {
+        vmh_fn_mach_timebase tb = (vmh_fn_mach_timebase)sy_dlsym_(vmh_a.libc, "mach_timebase_info");
+        uint32_t info[2] = {0, 0};
+        if (!tb || tb(info) != 0 || !info[0] || !info[1]) return -ENOSYS;
+        vmh_a.tb_numer = info[0];
+        vmh_a.tb_denom = info[1];
+    }
+    if (!vmh_a.mmap || !vmh_a.munmap || !vmh_a.mach_time || !vmh_a.pthread_create || !vmh_a.pthread_join ||
+        !vmh_a.usleep)
+        return -ENOSYS;
+    return 0;
+}
+
+/* Resolve the framework once per process. 0 or the -errno of the (cached) failure. */
+static int vmh_load(void) {
+    if (vmh_a.state == 0) {
+        int r = vmh_load_once();
+        vmh_a.state = r == 0 ? 1 : r;
+    }
+    return vmh_a.state == 1 ? 0 : vmh_a.state;
+}
+
+/* Create the process's VM (Hypervisor.framework allows one per process) into VM. */
+int vmh_open(vmh_vm *vm) {
+    int r;
+    if (!vm) return -EINVAL;
+    memset(vm, 0, sizeof *vm);
+    r = vmh_load();
+    if (r) return r;
+    r = vmh_err(vmh_a.vm_create(0));
+    if (r) return r;
+    vm->open = 1;
+    return 0;
+}
+
+/* N bytes of anonymous private RAM, rounded up to 16 KiB (the Apple silicon page), into *P. */
+int vmh_mem_alloc(long n, unsigned char **p) {
+    void *m;
+    int r;
+    if (!p || n <= 0) return -EINVAL;
+    *p = 0;
+    r = vmh_load();
+    if (r) return r;
+    n = (n + 0x3fff) & ~0x3fffL;
+    m = vmh_a.mmap(0, (size_t)n, 3 /* PROT_READ|PROT_WRITE */, 0x1002 /* MAP_PRIVATE|MAP_ANON */, -1, 0);
+    if (m == (void *)-1L || !m) return -ENOMEM;
+    *p = (unsigned char *)m;
+    return 0;
+}
+
+/* Release memory from vmh_mem_alloc (N as passed there). */
+int vmh_mem_free(void *p, long n) {
+    int r = vmh_load();
+    if (r) return r;
+    if (!p || n <= 0) return -EINVAL;
+    n = (n + 0x3fff) & ~0x3fffL;
+    return vmh_a.munmap(p, (size_t)n) == 0 ? 0 : -EINVAL;
+}
+
+/* Map N bytes of host memory HOST at guest-physical GPA with PROT (VMH_MEM_*). 16 KiB aligned. */
+int vmh_map(vmh_vm *vm, void *host, uint64_t gpa, uint64_t n, int prot) {
+    if (!vm || !vm->open) return -EINVAL;
+    if (!host || !n || ((uintptr_t)host & 0x3fff) || (gpa & 0x3fff) || (n & 0x3fff)) return -EINVAL;
+    return vmh_err(vmh_a.vm_map(host, gpa, (size_t)n, (uint64_t)prot));
+}
+
+int vmh_unmap(vmh_vm *vm, uint64_t gpa, uint64_t n) {
+    if (!vm || !vm->open) return -EINVAL;
+    return vmh_err(vmh_a.vm_unmap(gpa, (size_t)n));
+}
+
+/* Change the guest access rights of a mapped range (e.g. drop W to track framebuffer writes). */
+int vmh_protect(vmh_vm *vm, uint64_t gpa, uint64_t n, int prot) {
+    if (!vm || !vm->open) return -EINVAL;
+    return vmh_err(vmh_a.vm_protect(gpa, (size_t)n, (uint64_t)prot));
+}
+
+/* Region sizes the in-kernel GICv3 needs: distributor, whole redistributor region, one vCPU's
+   redistributor. -EOPNOTSUPP before macOS 15. */
+int vmh_gic_sizes(vmh_vm *vm, uint64_t *dist, uint64_t *redist_region, uint64_t *redist_one) {
+    size_t a = 0, b = 0, c = 0;
+    int r;
+    if (!vm || !vm->open) return -EINVAL;
+    if (!vmh_a.gic_dist_size || !vmh_a.gic_redist_region_size || !vmh_a.gic_redist_size) return -EOPNOTSUPP;
+    r = vmh_err(vmh_a.gic_dist_size(&a));
+    if (!r) r = vmh_err(vmh_a.gic_redist_region_size(&b));
+    if (!r) r = vmh_err(vmh_a.gic_redist_size(&c));
+    if (r) return r;
+    if (dist) *dist = a;
+    if (redist_region) *redist_region = b;
+    if (redist_one) *redist_one = c;
+    return 0;
+}
+
+/* Create the in-kernel GICv3 with its distributor at DIST_GPA and redistributors at REDIST_GPA.
+   Call after vmh_open and before the first vmh_vcpu_create. */
+int vmh_gic_create(vmh_vm *vm, uint64_t dist_gpa, uint64_t redist_gpa) {
+    void *cfg;
+    int r;
+    if (!vm || !vm->open) return -EINVAL;
+    if (vm->gic) return -EEXIST;
+    if (!vmh_a.gic_config_create || !vmh_a.gic_config_dist || !vmh_a.gic_config_redist || !vmh_a.gic_create)
+        return -EOPNOTSUPP;
+    cfg = vmh_a.gic_config_create();
+    if (!cfg) return -ENOMEM;
+    r = vmh_err(vmh_a.gic_config_dist(cfg, dist_gpa));
+    if (!r) r = vmh_err(vmh_a.gic_config_redist(cfg, redist_gpa));
+    if (!r) r = vmh_err(vmh_a.gic_create(cfg));
+    if (r) return r;
+    vm->gic = 1;
+    vm->gic_dist = dist_gpa;
+    vm->gic_redist = redist_gpa;
+    return 0;
+}
+
+/* Drive shared peripheral interrupt INTID (32..) of the in-kernel GIC to LEVEL. */
+int vmh_gic_spi(vmh_vm *vm, uint32_t intid, int level) {
+    if (!vm || !vm->gic || !vmh_a.gic_set_spi) return -EINVAL;
+    return vmh_err(vmh_a.gic_set_spi(intid, level ? 1 : 0));
+}
+
+/* Create a vCPU of VM into C. The framework binds it to the calling thread: create, run and
+   destroy it there. Starts with CPSR = EL1h, interrupts masked. */
+int vmh_vcpu_create(vmh_vm *vm, vmh_vcpu *c) {
+    void *ex = 0;
+    int r;
+    if (!vm || !vm->open || !c) return -EINVAL;
+    memset(c, 0, sizeof *c);
+    r = vmh_err(vmh_a.vcpu_create(&c->id, &ex, 0));
+    if (r) return r;
+    c->vm = vm;
+    c->exit = (unsigned char *)ex;
+    c->live = 1;
+    return vmh_err(vmh_a.set_reg(c->id, VMH_REG_CPSR, VMH_CPSR_EL1H_MASKED));
+}
+
+int vmh_run(vmh_vcpu *c) {
+    if (!c || !c->live) return -EINVAL;
+    return vmh_err(vmh_a.vcpu_run(c->id));
+}
+
+int vmh_get_reg(vmh_vcpu *c, int reg, uint64_t *v) {
+    if (!c || !c->live || !v) return -EINVAL;
+    return vmh_err(vmh_a.get_reg(c->id, reg, v));
+}
+
+int vmh_set_reg(vmh_vcpu *c, int reg, uint64_t v) {
+    if (!c || !c->live) return -EINVAL;
+    return vmh_err(vmh_a.set_reg(c->id, reg, v));
+}
+
+int vmh_get_sys_reg(vmh_vcpu *c, uint16_t reg, uint64_t *v) {
+    if (!c || !c->live || !v) return -EINVAL;
+    return vmh_err(vmh_a.get_sys_reg(c->id, reg, v));
+}
+
+int vmh_set_sys_reg(vmh_vcpu *c, uint16_t reg, uint64_t v) {
+    if (!c || !c->live) return -EINVAL;
+    return vmh_err(vmh_a.set_sys_reg(c->id, reg, v));
+}
+
+/* Assert (PENDING 1) or clear the vCPU's IRQ (FIQ 0) or FIQ (FIQ 1) line. Only for machines
+   without the in-kernel GIC; the framework clears it on the next exit. */
+int vmh_irq(vmh_vcpu *c, int fiq, int pending) {
+    if (!c || !c->live) return -EINVAL;
+    return vmh_err(vmh_a.set_pending(c->id, fiq ? 1 : 0, pending ? 1 : 0));
+}
+
+/* After a VMH_EXIT_VTIMER the framework masks the virtual timer; unmask once it is handled. */
+int vmh_vtimer_mask(vmh_vcpu *c, int masked) {
+    if (!c || !c->live) return -EINVAL;
+    return vmh_err(vmh_a.vtimer_mask(c->id, masked ? 1 : 0));
+}
+
+/* Force the N vCPUs in CS out of vmh_run (they exit with VMH_EXIT_CANCELED). Any thread. */
+int vmh_kick(vmh_vcpu **cs, int n) {
+    uint64_t ids[64];
+    int i;
+    if (!cs || n <= 0 || n > 64) return -EINVAL;
+    for (i = 0; i < n; i++) {
+        if (!cs[i] || !cs[i]->live) return -EINVAL;
+        ids[i] = cs[i]->id;
+    }
+    return vmh_err(vmh_a.vcpus_exit(ids, (uint32_t)n));
+}
+
+/* The guest's virtual counter now (CNTVCT_EL0 = mach_absolute_time() - vtimer offset). */
+int vmh_vcount(vmh_vcpu *c, uint64_t *now) {
+    uint64_t off = 0;
+    int r;
+    if (!c || !c->live || !now) return -EINVAL;
+    r = vmh_err(vmh_a.get_vtimer_offset(c->id, &off));
+    if (r) return r;
+    *now = vmh_a.mach_time() - off;
+    return 0;
+}
+
+/* Counter ticks to nanoseconds (the counter runs at the mach_absolute_time rate). */
+uint64_t vmh_ticks_ns(uint64_t ticks) {
+    if (!vmh_a.tb_denom) return ticks;
+    return ticks / vmh_a.tb_denom * vmh_a.tb_numer + ticks % vmh_a.tb_denom * vmh_a.tb_numer / vmh_a.tb_denom;
+}
+
+/* Sleep US microseconds on the host. */
+void vmh_usleep(uint32_t us) {
+    if (vmh_load() == 0) vmh_a.usleep(us);
+}
+
+/* ---- the kicker: a host thread that calls hv_vcpus_exit on one vCPU every PERIOD_US, so
+   vmh_run comes back (VMH_EXIT_CANCELED) even while the guest spins without exits. ---- */
+typedef struct vmh_kicker {
+    void *thread;
+    volatile int stop;
+    uint64_t id;
+    uint32_t period_us;
+    int on;
+} vmh_kicker;
+
+static void *vmh_kick_main(void *arg) {
+    vmh_kicker *k = (vmh_kicker *)arg;
+    while (!k->stop) {
+        vmh_a.usleep(k->period_us);
+        if (!k->stop) vmh_a.vcpus_exit(&k->id, 1);
+    }
+    return 0;
+}
+
+int vmh_kicker_start(vmh_kicker *k, vmh_vcpu *c, uint32_t period_us) {
+    if (!k || !c || !c->live || !period_us) return -EINVAL;
+    memset(k, 0, sizeof *k);
+    k->id = c->id;
+    k->period_us = period_us;
+    if (vmh_a.pthread_create(&k->thread, 0, (void *)vmh_kick_main, k) != 0) return -EAGAIN;
+    k->on = 1;
+    return 0;
+}
+
+void vmh_kicker_stop(vmh_kicker *k) {
+    if (!k || !k->on) return;
+    k->stop = 1;
+    vmh_a.pthread_join(k->thread, 0);
+    k->on = 0;
+}
+
+void vmh_vcpu_close(vmh_vcpu *c) {
+    if (!c || !c->live) return;
+    vmh_a.vcpu_destroy(c->id);
+    c->live = 0;
+    c->exit = 0;
+}
+
+void vmh_close(vmh_vm *vm) {
+    if (!vm || !vm->open) return;
+    vmh_a.vm_destroy();
+    vm->open = 0;
+    vm->gic = 0;
+}
+
+/* ---- the exit block: hv_vcpu_exit_t {u32 reason; {u64 syndrome, va, pa} exception} ---- */
+static uint64_t vmh_u64(const unsigned char *p) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    return v;
+}
+
+int vmh_exit_reason(const vmh_vcpu *c) {
+    uint32_t r;
+    if (!c || !c->exit) return -EINVAL;
+    memcpy(&r, c->exit, 4);
+    return (int)r;
+}
+
+uint64_t vmh_exit_syndrome(const vmh_vcpu *c) { return c && c->exit ? vmh_u64(c->exit + 8) : 0; }
+uint64_t vmh_exit_va(const vmh_vcpu *c) { return c && c->exit ? vmh_u64(c->exit + 16) : 0; }
+uint64_t vmh_exit_pa(const vmh_vcpu *c) { return c && c->exit ? vmh_u64(c->exit + 24) : 0; }
+
+/* ---- ESR_ELx decoding (pure; usable on any host) ---- */
+int vmh_esr_class(uint64_t esr) { return (int)((esr >> 26) & 0x3f); }
+
+/* HVC/SMC/BRK immediate (ISS[15:0]). */
+int vmh_esr_imm16(uint64_t esr) { return (int)(esr & 0xffff); }
+
+typedef struct vmh_mmio {
+    int valid;   /* ISV: the fields below describe the access */
+    int write;   /* WnR */
+    int size;    /* bytes: 1, 2, 4 or 8 (SAS) */
+    int sext;    /* SSE: sign-extend a narrower load */
+    int reg;     /* SRT: X register 0..30, 31 = XZR */
+    int sf;      /* 64-bit register */
+} vmh_mmio;
+
+/* Decode a data abort syndrome (EC 0x24) into M. 0, or -EINVAL for another class or no ISV
+   (then the guest used an instruction the hardware does not describe, e.g. load pair). */
+int vmh_mmio_decode(uint64_t esr, vmh_mmio *m) {
+    if (!m) return -EINVAL;
+    memset(m, 0, sizeof *m);
+    if (vmh_esr_class(esr) != VMH_EC_DABT_LOW) return -EINVAL;
+    if (!((esr >> 24) & 1)) return -EINVAL;
+    m->valid = 1;
+    m->size = 1 << ((esr >> 22) & 3);
+    m->sext = (int)((esr >> 21) & 1);
+    m->reg = (int)((esr >> 16) & 0x1f);
+    m->sf = (int)((esr >> 15) & 1);
+    m->write = (int)((esr >> 6) & 1);
+    return 0;
+}
+
+/* Read the value a decoded MMIO store writes (XZR reads 0), truncated to its size. */
+int vmh_mmio_store_value(vmh_vcpu *c, const vmh_mmio *m, uint64_t *v) {
+    uint64_t x = 0;
+    int r;
+    if (!c || !m || !v || !m->valid || !m->write) return -EINVAL;
+    if (m->reg != 31) {
+        r = vmh_get_reg(c, VMH_REG_X0 + m->reg, &x);
+        if (r) return r;
+    }
+    if (m->size < 8) x &= (1ULL << (8 * m->size)) - 1;
+    *v = x;
+    return 0;
+}
+
+/* Step PC over the 4-byte instruction that trapped (data aborts, WFx, MSR/MRS traps). HVC and
+   SMC leave PC already past the instruction (ELR_EL2 = next) for HVC; SMC traps on the SMC. */
+int vmh_skip(vmh_vcpu *c) {
+    uint64_t pc;
+    int r = vmh_get_reg(c, VMH_REG_PC, &pc);
+    if (r) return r;
+    return vmh_set_reg(c, VMH_REG_PC, pc + 4);
+}
+
+/* Complete a decoded MMIO load with V (sign- or zero-extended per M), skip the instruction. */
+int vmh_mmio_load_done(vmh_vcpu *c, const vmh_mmio *m, uint64_t v) {
+    int r;
+    if (!c || !m || !m->valid || m->write) return -EINVAL;
+    if (m->size < 8) {
+        int bits = 8 * m->size;
+        v &= (1ULL << bits) - 1;
+        if (m->sext && ((v >> (bits - 1)) & 1)) v |= ~0ULL << bits;
+        if (!m->sf) v &= 0xffffffffULL;
+    }
+    if (m->reg != 31) {
+        r = vmh_set_reg(c, VMH_REG_X0 + m->reg, v);
+        if (r) return r;
+    }
+    return vmh_skip(c);
+}
