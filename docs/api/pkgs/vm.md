@@ -12,7 +12,7 @@
 | [`vm.gic3`](#vmgic3) | `#pragma cx use vm.gic3` | 0.1.0 | - | - | GICv3 interrupt controller model for the software arm64 CPU: distributor, redistributor, ICC_* CPU interface (one PE, no LPIs) (cx-qemu) |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.3.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
 | [`vm.nvme`](#vmnvme) | `#pragma cx use vm.nvme` | 0.1.0 | vm.pci,sys.fs | - | NVMe 1.4 controller with one namespace on a raw image: admin and NVM commands, PRP lists, MSI-X or INTx (cx-qemu) |
-| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.4.0 | vm.kvm,vm.whp,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time,sys.mem | - | Minimal x86_64 PC on KVM, the Windows Hypervisor Platform or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, snapshots on KVM and the softwa... |
+| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.4.1 | vm.kvm,vm.whp,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time,sys.mem | - | Minimal x86_64 PC on KVM, the Windows Hypervisor Platform or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, snapshots on KVM and the softwa... |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
 | [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.2.1 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer, I/O APIC (cx-qemu software CPU) |
 | [`vm.pcfw`](#vmpcfw) | `#pragma cx use vm.pcfw` | 0.1.1 | vm.pc,vm.kvm,vm.x86,vm.pci,vm.fwcfg,vm.acpi,sys.fs,sys.time,mem.heap | - | Firmware-booted PC over vm.pc: UEFI firmware image at the reset vector, host and ISA bridges, ACPI PM block and timer, RTC, fw_cfg, display adapter with EDID (cx-qemu) |
@@ -29,7 +29,7 @@
 | [`vm.virtsoft`](#vmvirtsoft) | `#pragma cx use vm.virtsoft` | 0.1.0 | vm.a64,vm.gic3,vm.virt,mem.heap,sys.time | - | Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu); snapshot state (CPU, GICv3, guest clock) |
 | [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
 | [`vm.vz`](#vmvz) | `#pragma cx use vm.vz` | 0.1.0 | os.objc,crypto.b64,mem.heap | `pkgs/vm/check-vz.cx` | macOS guests on Apple Virtualization.framework: UTM or cx-qemu bundles, start/stop/pause/save/restore, NAT, virtio-fs share, vsock, built-in VNC (cx-qemu) |
-| [`vm.whp`](#vmwhp) | `#pragma cx use vm.whp` | 0.1.0 | sys.sysinfo | `pkgs/vm/check-whp.cx` | Windows Hypervisor Platform accelerator backend: partition, memory map, vCPU run and exits, registers, interrupt injection, MMIO instruction decoder (cx-qemu) |
+| [`vm.whp`](#vmwhp) | `#pragma cx use vm.whp` | 0.1.1 | sys.sysinfo | `pkgs/vm/check-whp.cx` | Windows Hypervisor Platform accelerator backend: partition, memory map, vCPU run and exits, registers, interrupt injection, MMIO instruction decoder (cx-qemu) |
 | [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.2 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
 
 ## vm.a64
@@ -1231,7 +1231,7 @@ Set how often devices get their tick while the vCPU runs under KVM (US microseco
 20000; a device with a fast periodic interrupt, like the RTC at 1024 Hz, asks for less than
 the default 20 ms). The software CPU ticks devices on every slice and ignores this.
 
-[source](../../../pkgs/vm/pc.cx#L192)
+[source](../../../pkgs/vm/pc.cx#L207)
 
 ### vmp_create_accel
 
@@ -1239,7 +1239,7 @@ the default 20 ms). The software CPU ticks devices on every slice and ignores th
 int vmp_create_accel(vmp_pc *pc, long mem_mb, int accel)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L219)
+[source](../../../pkgs/vm/pc.cx#L234)
 
 ### vmp_create_low
 
@@ -1250,7 +1250,7 @@ int vmp_create_low(vmp_pc *pc, long mem_mb, int accel, long low_max_mb)
 vmp_create_accel with at most LOW_MAX_MB MiB of the RAM below 4 GiB (256 .. 3072; the rest
 goes above 4 GiB). A machine with a PCI memory window keeps the low RAM at 2048.
 
-[source](../../../pkgs/vm/pc.cx#L223)
+[source](../../../pkgs/vm/pc.cx#L238)
 
 ### vmp_create
 
@@ -1260,7 +1260,7 @@ int vmp_create(vmp_pc *pc, long mem_mb)
 
 vmp_create_accel with VMP_ACCEL_AUTO
 
-[source](../../../pkgs/vm/pc.cx#L283)
+[source](../../../pkgs/vm/pc.cx#L298)
 
 ### vmp_accel_name
 
@@ -1270,7 +1270,7 @@ const char *vmp_accel_name(const vmp_pc *pc)
 
 "kvm", "whp" or "soft"
 
-[source](../../../pkgs/vm/pc.cx#L286)
+[source](../../../pkgs/vm/pc.cx#L301)
 
 ### vmp_accel_note
 
@@ -1280,7 +1280,7 @@ const char *vmp_accel_note(const vmp_pc *pc)
 
 Why VMP_ACCEL_AUTO ended on the software CPU ("" when it did not).
 
-[source](../../../pkgs/vm/pc.cx#L289)
+[source](../../../pkgs/vm/pc.cx#L304)
 
 ### vmp_host_alloc
 
@@ -1291,7 +1291,7 @@ int vmp_host_alloc(vmp_pc *pc, long n, unsigned char **p)
 N bytes (a multiple of 4096) of zeroed, page-aligned host memory that vmp_map can show to the
 guest of PC on its accelerator, and their release.
 
-[source](../../../pkgs/vm/pc.cx#L293)
+[source](../../../pkgs/vm/pc.cx#L308)
 
 ### vmp_host_free
 
@@ -1299,7 +1299,7 @@ guest of PC on its accelerator, and their release.
 void vmp_host_free(vmp_pc *pc, unsigned char *p, long n)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L303)
+[source](../../../pkgs/vm/pc.cx#L318)
 
 ### vmp_destroy
 
@@ -1309,7 +1309,7 @@ void vmp_destroy(vmp_pc *pc)
 
 Release the vCPU, VM, RAM and /dev/kvm.
 
-[source](../../../pkgs/vm/pc.cx#L311)
+[source](../../../pkgs/vm/pc.cx#L326)
 
 ### vmp_fb_enable
 
@@ -1321,7 +1321,7 @@ Add a W x H 32-bit linear framebuffer at VMP_FB_GPA (its own memory slot, dirty-
 on, so a change can be detected without comparing pixels). Call before vmp_boot_linux, which
 describes it to the kernel as a VESA LFB (simplefb / simpledrm / vesafb take it over).
 
-[source](../../../pkgs/vm/pc.cx#L362)
+[source](../../../pkgs/vm/pc.cx#L377)
 
 ### vmp_fb_rgba
 
@@ -1331,7 +1331,7 @@ int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst)
 
 Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes).
 
-[source](../../../pkgs/vm/pc.cx#L411)
+[source](../../../pkgs/vm/pc.cx#L426)
 
 ### vmp_fb_dirty
 
@@ -1341,7 +1341,7 @@ long vmp_fb_dirty(vmp_pc *pc)
 
 Number of framebuffer pages written since the last call (KVM dirty log; clears it), or -errno.
 
-[source](../../../pkgs/vm/pc.cx#L430)
+[source](../../../pkgs/vm/pc.cx#L445)
 
 ### vmp_gpa
 
@@ -1351,7 +1351,7 @@ unsigned char *vmp_gpa(vmp_pc *pc, uint64_t gpa, uint64_t n)
 
 Guest-physical [GPA, GPA+N) as a host pointer, or 0 when it is not all inside RAM.
 
-[source](../../../pkgs/vm/pc.cx#L482)
+[source](../../../pkgs/vm/pc.cx#L497)
 
 ### vmp_gsi
 
@@ -1362,7 +1362,7 @@ void vmp_gsi(vmp_pc *pc, int gsi, int level)
 Drive interrupt line GSI (0..15: the legacy lines, on the 8259 pair and the I/O APIC; 16..23:
 I/O APIC inputs only) to LEVEL.
 
-[source](../../../pkgs/vm/pc.cx#L486)
+[source](../../../pkgs/vm/pc.cx#L501)
 
 ### vmp_msi
 
@@ -1372,7 +1372,7 @@ void vmp_msi(vmp_pc *pc, uint64_t addr, uint32_t data)
 
 Deliver a message-signalled interrupt (message address ADDR, message data DATA).
 
-[source](../../../pkgs/vm/pc.cx#L497)
+[source](../../../pkgs/vm/pc.cx#L512)
 
 ### vmp_map
 
@@ -1385,7 +1385,7 @@ image, a device's memory BAR). KVM and WHP: memory slot SLOT (>= 2, 2 is the fra
 FLAGS VMK_MEM_*, N 0 removes it). Software CPU: added once (it has no slots to move; a range
 that must move is served through MMIO instead: -ENOTSUP when SLOT was mapped before).
 
-[source](../../../pkgs/vm/pc.cx#L511)
+[source](../../../pkgs/vm/pc.cx#L526)
 
 ### vmp_add_virtio
 
@@ -1397,7 +1397,7 @@ Attach virtio device D (vm.virtio) as the next virtio-mmio slot; before vmp_boot
 lists the slots on the kernel command line (virtio_mmio.device=4K@ADDR:IRQ). Slot index or -E2BIG.
 vmp_run calls D->poll (when set) on every tick.
 
-[source](../../../pkgs/vm/pc.cx#L550)
+[source](../../../pkgs/vm/pc.cx#L565)
 
 ### vmp_get_regs
 
@@ -1407,7 +1407,7 @@ int vmp_get_regs(vmp_pc *pc, vmk_regs *r)
 
 vCPU register state through any backend
 
-[source](../../../pkgs/vm/pc.cx#L662)
+[source](../../../pkgs/vm/pc.cx#L677)
 
 ### vmp_set_regs
 
@@ -1415,7 +1415,7 @@ vCPU register state through any backend
 int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L671)
+[source](../../../pkgs/vm/pc.cx#L686)
 
 ### vmp_get_sregs
 
@@ -1423,7 +1423,7 @@ int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L680)
+[source](../../../pkgs/vm/pc.cx#L695)
 
 ### vmp_set_sregs
 
@@ -1431,7 +1431,7 @@ int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 int vmp_set_sregs(vmp_pc *pc, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L689)
+[source](../../../pkgs/vm/pc.cx#L704)
 
 ### vmp_boot_linux
 
@@ -1441,7 +1441,7 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
 
 Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry.
 
-[source](../../../pkgs/vm/pc.cx#L699)
+[source](../../../pkgs/vm/pc.cx#L714)
 
 ### vmp_boot_real
 
@@ -1451,7 +1451,7 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)
 
 Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off).
 
-[source](../../../pkgs/vm/pc.cx#L739)
+[source](../../../pkgs/vm/pc.cx#L754)
 
 ### vmp_com2_send
 
@@ -1462,7 +1462,7 @@ int vmp_com2_send(vmp_pc *pc, const void *p, long n)
 Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
 0, -ENOMEM, or -E2BIG past 64 MiB queued.
 
-[source](../../../pkgs/vm/pc.cx#L794)
+[source](../../../pkgs/vm/pc.cx#L809)
 
 ### vmp_miss_report
 
@@ -1473,7 +1473,7 @@ int vmp_miss_report(const vmp_pc *pc, char *buf, int n)
 Write the unclaimed accesses as text into BUF ("in 0x61 x3, out 0x80 x120, read 0xfed00000
 x2 ..."); "" when there were none. Returns the length.
 
-[source](../../../pkgs/vm/pc.cx#L873)
+[source](../../../pkgs/vm/pc.cx#L888)
 
 ### vmp_soft_note
 
@@ -1483,7 +1483,15 @@ const char *vmp_soft_note(const vmp_pc *pc)
 
 Why the software CPU stopped or the first instruction it could not run ("" when none).
 
-[source](../../../pkgs/vm/pc.cx#L1145)
+[source](../../../pkgs/vm/pc.cx#L1160)
+
+### vmp_whp_trace
+
+```c
+void vmp_whp_trace(int on)
+```
+
+[source](../../../pkgs/vm/pc.cx#L1182)
 
 ### vmp_whp_report
 
@@ -1495,7 +1503,7 @@ Describe the WHP run for a report: exits by kind, interrupts injected, the CPU's
 the code and stack it is at, and where the kicker found it lately. Lines end in a newline;
 returns the length written to BUF (N bytes). Call while the vCPU is not running.
 
-[source](../../../pkgs/vm/pc.cx#L1346)
+[source](../../../pkgs/vm/pc.cx#L1436)
 
 ### vmp_run
 
@@ -1505,7 +1513,7 @@ int vmp_run(vmp_pc *pc, long ms)
 
 Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/pc.cx#L1608)
+[source](../../../pkgs/vm/pc.cx#L1719)
 
 ### vmp_snapshot
 
@@ -1516,7 +1524,7 @@ int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
 Save PC (stopped between vmp_run calls) into directory DIR (created), with the caller's APP
 bytes (its own set-up: disk path, options) stored alongside.
 
-[source](../../../pkgs/vm/pc.cx#L1735)
+[source](../../../pkgs/vm/pc.cx#L1846)
 
 ### vmp_snap_config
 
@@ -1527,7 +1535,7 @@ int vmp_snap_config(const char *dir, vmp_snapcfg *cfg)
 The CONF record of snapshot DIR: what the caller must set up before vmp_restore (vmp_create
 with mem_mb, vmp_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
 
-[source](../../../pkgs/vm/pc.cx#L1842)
+[source](../../../pkgs/vm/pc.cx#L1953)
 
 ### vmp_snap_app
 
@@ -1537,7 +1545,7 @@ long vmp_snap_app(const char *dir, void *dst, long cap)
 
 The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT.
 
-[source](../../../pkgs/vm/pc.cx#L1854)
+[source](../../../pkgs/vm/pc.cx#L1965)
 
 ### vmp_restore
 
@@ -1548,7 +1556,7 @@ int vmp_restore(vmp_pc *pc, const char *dir)
 Restore snapshot DIR into PC, which the caller set up as vmp_snap_config describes and has not
 run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 
-[source](../../../pkgs/vm/pc.cx#L1872)
+[source](../../../pkgs/vm/pc.cx#L1983)
 
 ### Constants and types
 
@@ -1561,7 +1569,9 @@ run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 | `VMP_STOP_ERROR` | const | `VMP_STOP_ERROR = 4` | entry failure, internal error or unhandled exit: see pc->why |
 | `VMP_WHP_N_IO` | const | `VMP_WHP_N_IO = 0` | WHP: how often the kicker thread brings the vCPU back for timers and host input (ms), and the memory slots vmp_map remembers (a WHP range is unmapped by address and size) |
 | `VMP_WHP_N_WINDOW` | const | `VMP_WHP_N_WINDOW = 5` | WHP: how often the kicker thread brings the vCPU back for timers and host input (ms), and the memory slots vmp_map remembers (a WHP range is unmapped by address and size) |
+| `VMP_WHP_EXC` | const | `VMP_WHP_EXC = 48` | WHP: how often the kicker thread brings the vCPU back for timers and host input (ms), and the memory slots vmp_map remembers (a WHP range is unmapped by address and size) |
 | `vmp_misses` | type | `typedef struct vmp_misses` |  |
+| `vmp_whp_exc` | type | `typedef struct vmp_whp_exc` | one guest exception seen with vmp_whp_trace on |
 | `vmp_whp_diag` | type | `typedef struct vmp_whp_diag` | what the WHP and software-CPU loops note down for vmp_whp_report |
 | `vmp_pc` | type | `typedef struct vmp_pc` |  |
 | `vmp_snapcfg` | type | `typedef struct vmp_snapcfg` | The machine set-up a snapshot needs on restore (record CONF). |
@@ -3100,7 +3110,7 @@ Windows Hypervisor Platform accelerator backend: partition, memory map, vCPU run
 unsigned whp_last_hr(void)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L105)
+[source](../../../pkgs/vm/whp.cx#L108)
 
 ### whp_supported
 
@@ -3108,7 +3118,7 @@ unsigned whp_last_hr(void)
 int whp_supported(void)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L107)
+[source](../../../pkgs/vm/whp.cx#L110)
 
 ### whp_present
 
@@ -3119,7 +3129,7 @@ int whp_present(void)
 1 when the hypervisor is running (WHvCapabilityCodeHypervisorPresent), 0 when not, -ENOSYS
 when WinHvPlatform.dll is missing or this is not Windows x86_64.
 
-[source](../../../pkgs/vm/whp.cx#L337)
+[source](../../../pkgs/vm/whp.cx#L342)
 
 ### whp_open
 
@@ -3127,7 +3137,7 @@ when WinHvPlatform.dll is missing or this is not Windows x86_64.
 int whp_open(whp_vm *vm, int ncpu, int apic)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L345)
+[source](../../../pkgs/vm/whp.cx#L351)
 
 ### whp_open_ex
 
@@ -3138,7 +3148,7 @@ int whp_open_ex(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nlea
 whp_open that also asks for WHP_EXIT_CPUID on the NLEAVES CPUID leaves in LEAVES (<= 32), so the
 VMM can adjust what the guest sees (whp_cpuid_* below).
 
-[source](../../../pkgs/vm/whp.cx#L349)
+[source](../../../pkgs/vm/whp.cx#L355)
 
 ### whp_open_exits
 
@@ -3150,7 +3160,20 @@ whp_open_ex that with MSR 1 also asks for WHP_EXIT_MSR when the guest reads or w
 model-specific register the hypervisor does not implement (whp_msr_* below); without it the
 hypervisor answers those with a general-protection fault in the guest.
 
-[source](../../../pkgs/vm/whp.cx#L356)
+[source](../../../pkgs/vm/whp.cx#L362)
+
+### whp_open_exc
+
+```c
+int whp_open_exc(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nleaves, int msr, uint64_t exc)
+```
+
+whp_open_exits that also asks for WHP_EXIT_EXCEPTION when the guest raises one of the exceptions
+in EXC (bit N: vector N). The exception is not delivered: the VMM looks at it (whp_exc_*) and
+hands it back with whp_exc_reinject. For tracing a guest that stops early; it costs an exit
+per exception.
+
+[source](../../../pkgs/vm/whp.cx#L370)
 
 ### whp_mem_alloc
 
@@ -3160,7 +3183,7 @@ int whp_mem_alloc(long n, unsigned char **p)
 
 N bytes of committed, zeroed RAM (64 KiB aligned by VirtualAlloc) into *P.
 
-[source](../../../pkgs/vm/whp.cx#L364)
+[source](../../../pkgs/vm/whp.cx#L378)
 
 ### whp_mem_free
 
@@ -3168,7 +3191,7 @@ N bytes of committed, zeroed RAM (64 KiB aligned by VirtualAlloc) into *P.
 int whp_mem_free(void *p, long n)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L372)
+[source](../../../pkgs/vm/whp.cx#L386)
 
 ### whp_map
 
@@ -3178,7 +3201,7 @@ int whp_map(whp_vm *vm, void *host, uint64_t gpa, uint64_t n, int flags)
 
 Map N bytes at HOST to guest-physical GPA with FLAGS (WHP_MAP_*). 4 KiB aligned.
 
-[source](../../../pkgs/vm/whp.cx#L380)
+[source](../../../pkgs/vm/whp.cx#L394)
 
 ### whp_unmap
 
@@ -3186,7 +3209,7 @@ Map N bytes at HOST to guest-physical GPA with FLAGS (WHP_MAP_*). 4 KiB aligned.
 int whp_unmap(whp_vm *vm, uint64_t gpa, uint64_t n)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L385)
+[source](../../../pkgs/vm/whp.cx#L399)
 
 ### whp_dirty
 
@@ -3196,7 +3219,7 @@ int whp_dirty(whp_vm *vm, uint64_t gpa, uint64_t n, uint64_t *bits, uint32_t nby
 
 Read and clear the dirty bits of a range mapped with WHP_MAP_DIRTY: one bit per 4 KiB page.
 
-[source](../../../pkgs/vm/whp.cx#L391)
+[source](../../../pkgs/vm/whp.cx#L405)
 
 ### whp_vcpu_create
 
@@ -3204,7 +3227,7 @@ Read and clear the dirty bits of a range mapped with WHP_MAP_DIRTY: one bit per 
 int whp_vcpu_create(whp_vm *vm, int index, whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L396)
+[source](../../../pkgs/vm/whp.cx#L410)
 
 ### whp_run
 
@@ -3212,7 +3235,7 @@ int whp_vcpu_create(whp_vm *vm, int index, whp_vcpu *c)
 int whp_run(whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L409)
+[source](../../../pkgs/vm/whp.cx#L423)
 
 ### whp_cancel
 
@@ -3220,7 +3243,7 @@ int whp_run(whp_vcpu *c)
 int whp_cancel(whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L414)
+[source](../../../pkgs/vm/whp.cx#L428)
 
 ### whp_get_regs
 
@@ -3230,7 +3253,7 @@ int whp_get_regs(whp_vcpu *c, const uint32_t *names, int n, void *values)
 
 Get or set N registers NAMES; VALUES holds N 16-byte WHV_REGISTER_VALUEs.
 
-[source](../../../pkgs/vm/whp.cx#L420)
+[source](../../../pkgs/vm/whp.cx#L434)
 
 ### whp_set_regs
 
@@ -3238,7 +3261,7 @@ Get or set N registers NAMES; VALUES holds N 16-byte WHV_REGISTER_VALUEs.
 int whp_set_regs(whp_vcpu *c, const uint32_t *names, int n, const void *values)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L425)
+[source](../../../pkgs/vm/whp.cx#L439)
 
 ### whp_get_reg64
 
@@ -3246,7 +3269,7 @@ int whp_set_regs(whp_vcpu *c, const uint32_t *names, int n, const void *values)
 int whp_get_reg64(whp_vcpu *c, uint32_t name, uint64_t *v)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L430)
+[source](../../../pkgs/vm/whp.cx#L444)
 
 ### whp_set_reg64
 
@@ -3254,7 +3277,7 @@ int whp_get_reg64(whp_vcpu *c, uint32_t name, uint64_t *v)
 int whp_set_reg64(whp_vcpu *c, uint32_t name, uint64_t v)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L437)
+[source](../../../pkgs/vm/whp.cx#L451)
 
 ### whp_seg_pack
 
@@ -3264,7 +3287,7 @@ void whp_seg_pack(const whp_seg *s, void *value16)
 
 Pack a segment for whp_set_regs (16 bytes: base, limit, selector, attributes).
 
-[source](../../../pkgs/vm/whp.cx#L445)
+[source](../../../pkgs/vm/whp.cx#L459)
 
 ### whp_table_pack
 
@@ -3274,7 +3297,7 @@ void whp_table_pack(uint16_t limit, uint64_t base, void *value16)
 
 Pack a GDTR/IDTR value: Pad[3], Limit (u16 at 6), Base (u64 at 8).
 
-[source](../../../pkgs/vm/whp.cx#L454)
+[source](../../../pkgs/vm/whp.cx#L468)
 
 ### whp_irq
 
@@ -3284,7 +3307,7 @@ int whp_irq(whp_vm *vm, int vector, int apic_id, int level)
 
 Deliver fixed interrupt VECTOR to the xAPIC with id APIC_ID (LEVEL 1 = level triggered).
 
-[source](../../../pkgs/vm/whp.cx#L475)
+[source](../../../pkgs/vm/whp.cx#L489)
 
 ### whp_nmi
 
@@ -3292,7 +3315,7 @@ Deliver fixed interrupt VECTOR to the xAPIC with id APIC_ID (LEVEL 1 = level tri
 int whp_nmi(whp_vm *vm, int apic_id)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L480)
+[source](../../../pkgs/vm/whp.cx#L494)
 
 ### whp_vcpu_close
 
@@ -3300,7 +3323,7 @@ int whp_nmi(whp_vm *vm, int apic_id)
 void whp_vcpu_close(whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L482)
+[source](../../../pkgs/vm/whp.cx#L496)
 
 ### whp_close
 
@@ -3308,7 +3331,7 @@ void whp_vcpu_close(whp_vcpu *c)
 void whp_close(whp_vm *vm)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L488)
+[source](../../../pkgs/vm/whp.cx#L502)
 
 ### whp_exit_reason
 
@@ -3316,7 +3339,7 @@ void whp_close(whp_vm *vm)
 uint32_t whp_exit_reason(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L500)
+[source](../../../pkgs/vm/whp.cx#L514)
 
 ### whp_exit_insn_len
 
@@ -3324,7 +3347,7 @@ uint32_t whp_exit_reason(const whp_vcpu *c)
 int whp_exit_insn_len(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L501)
+[source](../../../pkgs/vm/whp.cx#L515)
 
 ### whp_exit_cr8
 
@@ -3334,7 +3357,7 @@ int whp_exit_cr8(const whp_vcpu *c)
 
 the guest's CR8 at the exit (the high 4 bits of the byte @10)
 
-[source](../../../pkgs/vm/whp.cx#L503)
+[source](../../../pkgs/vm/whp.cx#L517)
 
 ### whp_exit_long
 
@@ -3344,7 +3367,7 @@ int whp_exit_long(const whp_vcpu *c)
 
 1 when the exit happened in long mode (ExecutionState bit 4, EFER.LMA)
 
-[source](../../../pkgs/vm/whp.cx#L505)
+[source](../../../pkgs/vm/whp.cx#L519)
 
 ### whp_exit_rip
 
@@ -3352,7 +3375,7 @@ int whp_exit_long(const whp_vcpu *c)
 uint64_t whp_exit_rip(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L506)
+[source](../../../pkgs/vm/whp.cx#L520)
 
 ### whp_exit_rflags
 
@@ -3360,7 +3383,7 @@ uint64_t whp_exit_rip(const whp_vcpu *c)
 uint64_t whp_exit_rflags(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L507)
+[source](../../../pkgs/vm/whp.cx#L521)
 
 ### whp_io_write
 
@@ -3372,7 +3395,7 @@ I/O port access (WHV_X64_IO_PORT_ACCESS_CONTEXT @48): instruction bytes count @4
 AccessInfo @68 (IsWrite bit 0, AccessSize bits 1-3, StringOp bit 4, Rep bit 5), port @72,
 RAX @80, RCX @88, RSI @96, RDI @104.
 
-[source](../../../pkgs/vm/whp.cx#L512)
+[source](../../../pkgs/vm/whp.cx#L526)
 
 ### whp_io_size
 
@@ -3380,7 +3403,7 @@ RAX @80, RCX @88, RSI @96, RDI @104.
 int whp_io_size(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L513)
+[source](../../../pkgs/vm/whp.cx#L527)
 
 ### whp_io_string
 
@@ -3388,7 +3411,7 @@ int whp_io_size(const whp_vcpu *c)
 int whp_io_string(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L514)
+[source](../../../pkgs/vm/whp.cx#L528)
 
 ### whp_io_port
 
@@ -3396,7 +3419,7 @@ int whp_io_string(const whp_vcpu *c)
 int whp_io_port(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L515)
+[source](../../../pkgs/vm/whp.cx#L529)
 
 ### whp_io_rax
 
@@ -3404,7 +3427,7 @@ int whp_io_port(const whp_vcpu *c)
 uint64_t whp_io_rax(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L516)
+[source](../../../pkgs/vm/whp.cx#L530)
 
 ### whp_mem_access
 
@@ -3416,7 +3439,7 @@ Memory access (WHV_MEMORY_ACCESS_CONTEXT @48): instruction bytes count @48, byte
 AccessInfo @68 (AccessType bits 0-1: read 0, write 1, execute 2; GpaUnmapped bit 2;
 GvaValid bit 3), GPA @72, GVA @80.
 
-[source](../../../pkgs/vm/whp.cx#L521)
+[source](../../../pkgs/vm/whp.cx#L535)
 
 ### whp_mem_gpa
 
@@ -3424,7 +3447,7 @@ GvaValid bit 3), GPA @72, GVA @80.
 uint64_t whp_mem_gpa(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L522)
+[source](../../../pkgs/vm/whp.cx#L536)
 
 ### whp_mem_insn
 
@@ -3432,7 +3455,7 @@ uint64_t whp_mem_gpa(const whp_vcpu *c)
 int whp_mem_insn(const whp_vcpu *c, const unsigned char **bytes)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L523)
+[source](../../../pkgs/vm/whp.cx#L537)
 
 ### whp_io_done
 
@@ -3443,7 +3466,7 @@ int whp_io_done(whp_vcpu *c, uint32_t in_value)
 Finish an OUT/IN (non-string): for IN write the value into AL/AX/EAX (upper RAX bits kept for
 1 and 2 bytes, cleared for 4), then advance RIP past the instruction.
 
-[source](../../../pkgs/vm/whp.cx#L530)
+[source](../../../pkgs/vm/whp.cx#L544)
 
 ### whp_cpuid_in
 
@@ -3454,7 +3477,7 @@ void whp_cpuid_in(const whp_vcpu *c, uint32_t *leaf, uint32_t *sub)
 CPUID exit (WHV_X64_CPUID_ACCESS_CONTEXT @48): RAX, RCX, RDX, RBX inputs, then the
 hypervisor's default results RAX, RCX, RDX, RBX.
 
-[source](../../../pkgs/vm/whp.cx#L546)
+[source](../../../pkgs/vm/whp.cx#L560)
 
 ### whp_cpuid_default
 
@@ -3464,7 +3487,7 @@ void whp_cpuid_default(const whp_vcpu *c, uint32_t out[4])
 
 The default answer as eax, ebx, ecx, edx.
 
-[source](../../../pkgs/vm/whp.cx#L552)
+[source](../../../pkgs/vm/whp.cx#L566)
 
 ### whp_cpuid_done
 
@@ -3474,7 +3497,7 @@ int whp_cpuid_done(whp_vcpu *c, const uint32_t v[4])
 
 Answer the CPUID exit with eax, ebx, ecx, edx in V and step over the instruction.
 
-[source](../../../pkgs/vm/whp.cx#L560)
+[source](../../../pkgs/vm/whp.cx#L574)
 
 ### whp_msr_in
 
@@ -3485,7 +3508,7 @@ void whp_msr_in(const whp_vcpu *c, uint32_t *msr, int *write, uint64_t *value)
 MSR exit (WHV_X64_MSR_ACCESS_CONTEXT @48): AccessInfo @48 (IsWrite bit 0), MSR number @52,
 RAX @56, RDX @64. *VALUE is edx:eax of a write.
 
-[source](../../../pkgs/vm/whp.cx#L572)
+[source](../../../pkgs/vm/whp.cx#L586)
 
 ### whp_msr_done
 
@@ -3495,7 +3518,66 @@ int whp_msr_done(whp_vcpu *c, uint64_t value)
 
 Finish the MSR exit and step over the instruction; a read returns VALUE in edx:eax.
 
-[source](../../../pkgs/vm/whp.cx#L579)
+[source](../../../pkgs/vm/whp.cx#L593)
+
+### whp_exc_vector
+
+```c
+int whp_exc_vector(const whp_vcpu *c)
+```
+
+Exception exit (WHV_VP_EXCEPTION_CONTEXT @48): instruction bytes count @48, bytes @52,
+ExceptionInfo @68 (ErrorCodeValid bit 0, SoftwareException bit 1), vector @72, error code @76,
+parameter @80 (the address of a page fault).
+
+[source](../../../pkgs/vm/whp.cx#L607)
+
+### whp_exc_has_error
+
+```c
+int whp_exc_has_error(const whp_vcpu *c)
+```
+
+[source](../../../pkgs/vm/whp.cx#L608)
+
+### whp_exc_error
+
+```c
+uint32_t whp_exc_error(const whp_vcpu *c)
+```
+
+[source](../../../pkgs/vm/whp.cx#L609)
+
+### whp_exc_param
+
+```c
+uint64_t whp_exc_param(const whp_vcpu *c)
+```
+
+[source](../../../pkgs/vm/whp.cx#L610)
+
+### whp_exc_insn
+
+```c
+int whp_exc_insn(const whp_vcpu *c, const unsigned char **bytes)
+```
+
+[source](../../../pkgs/vm/whp.cx#L611)
+
+### whp_exc_reinject
+
+```c
+int whp_exc_reinject(whp_vcpu *c)
+```
+
+Hand the exception of a WHP_EXIT_EXCEPTION back to the guest, as the fault it was: through
+the pending-event register (WHV_X64_PENDING_EXCEPTION_EVENT: bit 0 pending, bits 1-3 type 0
+exception, bit 8 deliver the error code, bits 16-31 vector, bits 32-63 error code, second
+quadword the parameter, which becomes CR2 for a page fault). Where the hypervisor refuses that
+register, the older pending-interruption register (type 3 hardware exception, bit 4 deliver
+the error code) with CR2 written first. 0 or 1 for the way taken, or -errno.
+
+[source](../../../pkgs/vm/whp.cx#L622)
 
 ### whp_irq_open
 
@@ -3505,7 +3587,7 @@ int whp_irq_open(const whp_vcpu *c)
 
 Interrupts can be injected now: RFLAGS.IF set, no interrupt shadow, nothing pending.
 
-[source](../../../pkgs/vm/whp.cx#L591)
+[source](../../../pkgs/vm/whp.cx#L639)
 
 ### whp_inject
 
@@ -3515,7 +3597,7 @@ int whp_inject(whp_vcpu *c, int vector)
 
 Queue external interrupt VECTOR for the next entry (call only when whp_irq_open).
 
-[source](../../../pkgs/vm/whp.cx#L597)
+[source](../../../pkgs/vm/whp.cx#L645)
 
 ### whp_irq_window
 
@@ -3525,7 +3607,7 @@ int whp_irq_window(whp_vcpu *c, int on)
 
 Ask for (ON 1) or stop (ON 0) a WHP_EXIT_IRQ_WINDOW exit when the guest can take an interrupt.
 
-[source](../../../pkgs/vm/whp.cx#L606)
+[source](../../../pkgs/vm/whp.cx#L654)
 
 ### whp_kicker_start
 
@@ -3533,7 +3615,7 @@ Ask for (ON 1) or stop (ON 0) a WHP_EXIT_IRQ_WINDOW exit when the guest can take
 int whp_kicker_start(whp_kicker *k, whp_vcpu *c, uint32_t period_ms)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L656)
+[source](../../../pkgs/vm/whp.cx#L704)
 
 ### whp_kicker_stop
 
@@ -3541,7 +3623,7 @@ int whp_kicker_start(whp_kicker *k, whp_vcpu *c, uint32_t period_ms)
 void whp_kicker_stop(whp_kicker *k)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L667)
+[source](../../../pkgs/vm/whp.cx#L715)
 
 ### whp_mmio_decode
 
@@ -3549,7 +3631,7 @@ void whp_kicker_stop(whp_kicker *k)
 int whp_mmio_decode(const unsigned char *p, int n, whp_mmio *m)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L710)
+[source](../../../pkgs/vm/whp.cx#L758)
 
 ### whp_mmio_store_value
 
@@ -3559,7 +3641,7 @@ int whp_mmio_store_value(whp_vcpu *c, const whp_mmio *m, uint64_t *v)
 
 The value a decoded store writes, from the vCPU's registers (immediate stores need none).
 
-[source](../../../pkgs/vm/whp.cx#L775)
+[source](../../../pkgs/vm/whp.cx#L823)
 
 ### whp_mmio_merge
 
@@ -3570,7 +3652,7 @@ uint64_t whp_mmio_merge(const whp_mmio *m, uint64_t old, uint64_t v)
 Merge a loaded value V into the old register value OLD per M (x86 rules: 32-bit writes clear
 the upper half, 8/16-bit writes keep the rest). Pure.
 
-[source](../../../pkgs/vm/whp.cx#L793)
+[source](../../../pkgs/vm/whp.cx#L841)
 
 ### whp_mmio_done
 
@@ -3580,7 +3662,7 @@ int whp_mmio_done(whp_vcpu *c, const whp_mmio *m, uint64_t v)
 
 Complete a decoded MMIO access: for a load write V into the register, then skip it.
 
-[source](../../../pkgs/vm/whp.cx#L809)
+[source](../../../pkgs/vm/whp.cx#L857)
 
 ### Constants and types
 
