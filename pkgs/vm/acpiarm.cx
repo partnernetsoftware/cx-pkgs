@@ -1,0 +1,535 @@
+#pragma cx module acpiarm
+/* pkgs/vm/acpiarm.cx -- ACPI tables for the firmware-booted arm64 machine (vm.acpiarm), pure .cx.
+ *
+ * What an ACPI operating system on arm64 (Windows always, Linux with acpi=force or without a
+ * device tree) needs to find the machine of vm.virtfw: a hardware-reduced FADT that names PSCI
+ * over HVC, MADT (one GICC per processor, the GICv3 distributor and redistributor frame), GTDT
+ * (the architected timer interrupts), MCFG (the PCI configuration window), SPCR and DBG2 (the
+ * PL011 console; Windows asks for both), a DSDT and the XSDT/RSDP, as the two blobs and the loader
+ * script of vm.acpi (ac_out: EDK2 reads them through the firmware-configuration device).
+ *
+ * The DSDT describes under \_SB: one processor device per CPU (ACPI0007), the PL011 UARTs
+ * (ARMH0011), the firmware-configuration device (QEMU0002), four interrupt link devices GSI0-3
+ * (PNP0C0F, one fixed GIC interrupt each), the PCI host bridge PCI0 (PNP0A08: _CBA, the bus,
+ * memory and translated I/O windows, _PRT rotating every slot's INTA-D over the four links) and a
+ * PNP0C02 device that reserves the configuration window.
+ *
+ * Written from the ACPI Specification 6.5 (5.2.9 FADT, 5.2.12 MADT, 5.2.25 GTDT, chapters 6, 19,
+ * 20), the PCI Firmware Specification 3.2 (MCFG) and Microsoft's SPCR and DBG2 table
+ * descriptions; no QEMU code (cx-qemu plan 7.5).
+ *
+ *   int aca_build(const aca_cfg *cfg, ac_out *out)    0 or -errno; release with ac_free (vm.acpi) */
+#pragma cx use vm.acpi
+#pragma cx use mem.heap
+
+typedef struct aca_cfg {
+    int ncpu;                    /* processors (>= 1), MPIDR 0..ncpu-1 */
+    uint64_t gicd, gicr;         /* GICv3 distributor and redistributor frames */
+    uint32_t gicr_n;             /* bytes of redistributor frames */
+    uint64_t uart0, uart1;       /* PL011 bases; uart1 0 = absent */
+    int uart0_gsi, uart1_gsi;    /* their interrupt ids (SPI n = 32 + n) */
+    uint64_t fwcfg;              /* firmware-configuration device, 0 = absent */
+    uint64_t ecam;               /* PCI configuration window: 1 MiB per bus */
+    int bus_hi;                  /* last bus number in the window */
+    uint32_t mem32_lo, mem32_hi; /* 32-bit PCI memory window, inclusive */
+    uint64_t pio;                /* CPU address of the 64 KiB PCI I/O window */
+    int pci_gsi;                 /* first of the four interrupt ids INTx pins rotate over */
+    int timer_virt, timer_phys, timer_sec, timer_hyp; /* architected timer interrupt ids */
+} aca_cfg;
+
+static void aca_zero(ac_buf *b, int n) {
+    while (n-- > 0) ac_byte(b, 0);
+}
+
+/* Name (NAME, integer) */
+static void aca_name_int(ac_buf *b, const char *name, uint64_t v) {
+    ac_byte(b, 0x08);
+    ac_name(b, name);
+    ac_int(b, v);
+}
+
+/* Name (_HID, "string") */
+static void aca_hid(ac_buf *b, const char *id) {
+    ac_byte(b, 0x08);
+    ac_name(b, "_HID");
+    ac_str(b, id);
+}
+
+/* Name (NAME, Buffer) from the resource descriptors in R (the end tag is added here). */
+static void aca_res(ac_buf *b, const char *name, const ac_buf *r) {
+    long m;
+    ac_byte(b, 0x08);
+    ac_name(b, name);
+    m = ac_open(b, 0, 0x11);
+    ac_int(b, (uint64_t)r->n + 2);
+    ac_bytes(b, r->p, r->n);
+    ac_byte(b, 0x79);
+    ac_byte(b, 0x00);
+    ac_close(b, m);
+}
+
+/* resource: fixed 32-bit memory range, read/write */
+static void aca_res_fixed32(ac_buf *r, uint32_t base, uint32_t len) {
+    ac_byte(r, 0x86);
+    ac_le(r, 9, 2);
+    ac_byte(r, 1);
+    ac_le(r, base, 4);
+    ac_le(r, len, 4);
+}
+
+/* resource: one extended interrupt, consumer, level, active high, exclusive */
+static void aca_res_irq(ac_buf *r, uint32_t intid) {
+    ac_byte(r, 0x89);
+    ac_le(r, 6, 2);
+    ac_byte(r, 0x01);
+    ac_byte(r, 1);
+    ac_le(r, intid, 4);
+}
+
+/* resource: bus numbers 0..HI */
+static void aca_res_bus(ac_buf *r, uint32_t hi) {
+    ac_byte(r, 0x88);
+    ac_le(r, 0x0d, 2);
+    ac_byte(r, 2);
+    ac_byte(r, 0x0c);
+    ac_byte(r, 0);
+    ac_le(r, 0, 2);
+    ac_le(r, 0, 2);
+    ac_le(r, hi, 2);
+    ac_le(r, 0, 2);
+    ac_le(r, (uint64_t)hi + 1, 2);
+}
+
+/* resource: 32-bit address space window LO..HI: TYPE 0 memory (read/write, not cacheable) or
+   TYPE 1 I/O that the bridge translates from CPU address LO + XLAT (type translation, dense) */
+static void aca_res_dword(ac_buf *r, int type, uint32_t lo, uint32_t hi, uint32_t xlat) {
+    ac_byte(r, 0x87);
+    ac_le(r, 0x17, 2);
+    ac_byte(r, type);
+    ac_byte(r, 0x0c);
+    ac_byte(r, type ? 0x13 : 0x01);
+    ac_le(r, 0, 4);
+    ac_le(r, lo, 4);
+    ac_le(r, hi, 4);
+    ac_le(r, xlat, 4);
+    ac_le(r, (uint64_t)hi - lo + 1, 4);
+}
+
+static void aca_uart(ac_buf *b, const char *name, int uid, uint64_t base, int gsi) {
+    ac_buf r;
+    long m = ac_open(b, 1, 0x82);
+    memset(&r, 0, sizeof r);
+    ac_name(b, name);
+    aca_hid(b, "ARMH0011");
+    aca_name_int(b, "_UID", (uint64_t)uid);
+    aca_res_fixed32(&r, (uint32_t)base, 0x1000);
+    aca_res_irq(&r, (uint32_t)gsi);
+    aca_res(b, "_CRS", &r);
+    if (uid) {
+        /* _DSD device property "SerCx-FriendlyName": Windows' PL011 driver then publishes the COM
+           port device interface, so a user-mode program (the guest agent) can open the port */
+        static const unsigned char dsd_uuid[16] = { 0x14, 0xd8, 0xff, 0xda, 0xba, 0x6e, 0x8c, 0x4d,
+                                                    0x8a, 0x91, 0xbc, 0x9b, 0xbf, 0x4a, 0xa3, 0x01 };
+        long pk, bf, pl, pe;
+        char fn[8];
+        snprintf(fn, sizeof fn, "UART%d", uid);
+        ac_byte(b, 0x08);
+        ac_name(b, "_DSD");
+        pk = ac_open(b, 0, 0x12);
+        ac_byte(b, 2);
+        bf = ac_open(b, 0, 0x11);
+        ac_int(b, 16);
+        ac_bytes(b, dsd_uuid, 16);
+        ac_close(b, bf);
+        pl = ac_open(b, 0, 0x12);
+        ac_byte(b, 1);
+        pe = ac_open(b, 0, 0x12);
+        ac_byte(b, 2);
+        ac_str(b, "SerCx-FriendlyName");
+        ac_str(b, fn);
+        ac_close(b, pe);
+        ac_close(b, pl);
+        ac_close(b, pk);
+    }
+    if (r.err) b->err = r.err;
+    free(r.p);
+    ac_close(b, m);
+}
+
+static void aca_dsdt_body(ac_buf *b, const aca_cfg *c) {
+    ac_buf r;
+    long sb, d, pk, e, mth;
+    char nm[8];
+    int i, pin;
+    sb = ac_open(b, 0, 0x10);
+    ac_name(b, "\\_SB");
+
+    for (i = 0; i < c->ncpu; i++) {
+        d = ac_open(b, 1, 0x82);
+        snprintf(nm, sizeof nm, "C%03X", (unsigned)i);
+        ac_name(b, nm);
+        aca_hid(b, "ACPI0007");
+        aca_name_int(b, "_UID", (uint64_t)i);
+        ac_close(b, d);
+    }
+
+    aca_uart(b, "COM0", 0, c->uart0, c->uart0_gsi);
+    if (c->uart1) aca_uart(b, "COM1", 1, c->uart1, c->uart1_gsi);
+
+    if (c->fwcfg) {
+        d = ac_open(b, 1, 0x82);
+        ac_name(b, "FWCF");
+        aca_hid(b, "QEMU0002");
+        aca_name_int(b, "_STA", 0x0b);
+        aca_name_int(b, "_CCA", 1);
+        memset(&r, 0, sizeof r);
+        aca_res_fixed32(&r, (uint32_t)c->fwcfg, 0x18);
+        aca_res(b, "_CRS", &r);
+        if (r.err) b->err = r.err;
+        free(r.p);
+        ac_close(b, d);
+    }
+
+    /* interrupt links: each has exactly one setting */
+    for (i = 0; i < 4; i++) {
+        d = ac_open(b, 1, 0x82);
+        snprintf(nm, sizeof nm, "GSI%d", i);
+        ac_name(b, nm);
+        ac_byte(b, 0x08);
+        ac_name(b, "_HID");
+        ac_eisaid(b, "PNP0C0F");
+        aca_name_int(b, "_UID", (uint64_t)i);
+        memset(&r, 0, sizeof r);
+        aca_res_irq(&r, (uint32_t)(c->pci_gsi + i));
+        aca_res(b, "_PRS", &r);
+        aca_res(b, "_CRS", &r);
+        if (r.err) b->err = r.err;
+        free(r.p);
+        mth = ac_open(b, 0, 0x14); /* Method (_SRS, 1) { } */
+        ac_name(b, "_SRS");
+        ac_byte(b, 1);
+        ac_close(b, mth);
+        ac_close(b, d);
+    }
+
+    d = ac_open(b, 1, 0x82);
+    ac_name(b, "PCI0");
+    ac_byte(b, 0x08);
+    ac_name(b, "_HID");
+    ac_eisaid(b, "PNP0A08");
+    ac_byte(b, 0x08);
+    ac_name(b, "_CID");
+    ac_eisaid(b, "PNP0A03");
+    aca_name_int(b, "_SEG", 0);
+    aca_name_int(b, "_BBN", 0);
+    aca_name_int(b, "_UID", 0);
+    aca_name_int(b, "_CCA", 1);
+    aca_name_int(b, "_CBA", c->ecam);
+    memset(&r, 0, sizeof r);
+    aca_res_bus(&r, (uint32_t)c->bus_hi);
+    aca_res_dword(&r, 0, c->mem32_lo, c->mem32_hi, 0);
+    aca_res_dword(&r, 1, 0, 0xffff, (uint32_t)c->pio);
+    aca_res(b, "_CRS", &r);
+    if (r.err) b->err = r.err;
+    free(r.p);
+    /* _PRT: device DEV pin PIN -> link (DEV + PIN) mod 4 */
+    ac_byte(b, 0x08);
+    ac_name(b, "_PRT");
+    pk = ac_open(b, 0, 0x12);
+    ac_byte(b, 128);
+    for (i = 0; i < 32; i++) {
+        for (pin = 0; pin < 4; pin++) {
+            e = ac_open(b, 0, 0x12);
+            ac_byte(b, 4);
+            ac_int(b, ((uint64_t)i << 16) | 0xffff);
+            ac_int(b, (uint64_t)pin);
+            snprintf(nm, sizeof nm, "GSI%d", (i + pin) & 3);
+            ac_name(b, nm);
+            ac_int(b, 0);
+            ac_close(b, e);
+        }
+    }
+    ac_close(b, pk);
+    ac_close(b, d);
+
+    /* the configuration window is taken */
+    d = ac_open(b, 1, 0x82);
+    ac_name(b, "RES0");
+    ac_byte(b, 0x08);
+    ac_name(b, "_HID");
+    ac_eisaid(b, "PNP0C02");
+    memset(&r, 0, sizeof r);
+    aca_res_fixed32(&r, (uint32_t)c->ecam, ((uint32_t)c->bus_hi + 1) << 20);
+    aca_res(b, "_CRS", &r);
+    if (r.err) b->err = r.err;
+    free(r.p);
+    ac_close(b, d);
+
+    ac_close(b, sb);
+}
+
+static long aca_table(ac_buf *b, const char *sig, int rev) {
+    long at;
+    ac_align(b, 16);
+    at = b->n;
+    ac_bytes(b, sig, 4);
+    ac_le(b, 0, 4);
+    ac_byte(b, rev);
+    ac_byte(b, 0);
+    ac_bytes(b, "CXQEMU", 6);
+    ac_bytes(b, "CXQVIRT ", 8);
+    ac_le(b, 1, 4);
+    ac_bytes(b, "CXQ ", 4);
+    ac_le(b, 1, 4);
+    return at;
+}
+
+static void aca_put32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void aca_table_end(ac_buf *b, long at) {
+    long i;
+    unsigned char s = 0;
+    if (b->err) return;
+    aca_put32(b->p + at + 4, (uint32_t)(b->n - at));
+    b->p[at + 9] = 0;
+    for (i = at; i < b->n; i++) s = (unsigned char)(s + b->p[i]);
+    b->p[at + 9] = (unsigned char)(0 - s);
+}
+
+/* a Generic Address Structure for a memory-mapped register block read as 32-bit words */
+static void aca_gas_mem(ac_buf *b, uint64_t addr) {
+    ac_byte(b, 0);
+    ac_byte(b, 32);
+    ac_byte(b, 0);
+    ac_byte(b, 3);
+    ac_le(b, addr, 8);
+}
+
+static void aca_cmd_begin(ac_buf *l, int cmd, const char *file) {
+    char name[56];
+    ac_le(l, (uint64_t)cmd, 4);
+    memset(name, 0, sizeof name);
+    snprintf(name, sizeof name, "%s", file);
+    ac_bytes(l, name, 56);
+}
+
+static void aca_cmd_pad(ac_buf *l) {
+    while (l->n % 128) ac_byte(l, 0);
+}
+
+static void aca_cmd_alloc(ac_buf *l, const char *file, int align, int zone) {
+    aca_cmd_begin(l, 1, file);
+    ac_le(l, (uint64_t)align, 4);
+    ac_byte(l, zone);
+    aca_cmd_pad(l);
+}
+
+static void aca_cmd_pointer(ac_buf *l, const char *file, const char *pointee, long off, int size) {
+    char name[56];
+    aca_cmd_begin(l, 2, file);
+    memset(name, 0, sizeof name);
+    snprintf(name, sizeof name, "%s", pointee);
+    ac_bytes(l, name, 56);
+    ac_le(l, (uint64_t)off, 4);
+    ac_byte(l, size);
+    aca_cmd_pad(l);
+}
+
+static void aca_cmd_checksum(ac_buf *l, const char *file, long result, long start, long len) {
+    aca_cmd_begin(l, 3, file);
+    ac_le(l, (uint64_t)result, 4);
+    ac_le(l, (uint64_t)start, 4);
+    ac_le(l, (uint64_t)len, 4);
+    aca_cmd_pad(l);
+}
+
+enum { ACA_NTAB = 6 };
+
+/* Build every table for CFG into OUT (same blobs and loader script as vm.acpi's ac_build). */
+int aca_build(const aca_cfg *c, ac_out *o) {
+    static const char aca_ns[] = "\\_SB.COM0";
+    ac_buf t, l;
+    long dsdt, fadt, madt, gtdt, mcfg, spcr, dbg2, xsdt, i;
+    long tabs[ACA_NTAB];
+    if (!c || !o || c->ncpu < 1 || c->ncpu > 255 || c->bus_hi < 0 || c->bus_hi > 255) return -EINVAL;
+    memset(o, 0, sizeof *o);
+    memset(&t, 0, sizeof t);
+    memset(&l, 0, sizeof l);
+
+    dsdt = aca_table(&t, "DSDT", 2);
+    aca_dsdt_body(&t, c);
+    aca_table_end(&t, dsdt);
+    o->dsdt_at = dsdt;
+    o->dsdt_n = t.n - dsdt;
+
+    /* FADT, revision 6.0 (276 bytes): hardware-reduced, PSCI through HVC; every fixed-hardware
+       block is absent */
+    fadt = aca_table(&t, "FACP", 6);
+    ac_le(&t, 0, 4);                       /* 36 FIRMWARE_CTRL */
+    ac_le(&t, 0, 4);                       /* 40 DSDT: X_DSDT is used */
+    aca_zero(&t, 68);                      /* 44 .. 111: no fixed hardware */
+    ac_le(&t, 1u << 20, 4);                /* 112 flags: HW_REDUCED_ACPI */
+    aca_zero(&t, 12);                      /* 116 RESET_REG */
+    ac_byte(&t, 0);                        /* 128 RESET_VALUE */
+    ac_le(&t, 3, 2);                       /* 129 ARM_BOOT_ARCH: PSCI_COMPLIANT, PSCI_USE_HVC */
+    ac_byte(&t, 0);                        /* 131 FADT minor version */
+    ac_le(&t, 0, 8);                       /* 132 X_FIRMWARE_CTRL */
+    ac_le(&t, (uint64_t)dsdt, 8);          /* 140 X_DSDT */
+    aca_zero(&t, 96);                      /* 148 .. 243: X_ blocks, absent */
+    aca_zero(&t, 12);                      /* 244 SLEEP_CONTROL_REG */
+    aca_zero(&t, 12);                      /* 256 SLEEP_STATUS_REG */
+    ac_le(&t, 0, 8);                       /* 268 hypervisor vendor identity */
+    aca_table_end(&t, fadt);
+
+    madt = aca_table(&t, "APIC", 4);
+    ac_le(&t, 0, 4);
+    ac_le(&t, 0, 4);
+    for (i = 0; i < c->ncpu; i++) { /* GICC, 80 bytes (ACPI 6.0 .. 6.2 layout) */
+        ac_byte(&t, 0x0b);
+        ac_byte(&t, 80);
+        ac_le(&t, 0, 2);
+        ac_le(&t, (uint64_t)i, 4);         /* CPU interface number */
+        ac_le(&t, (uint64_t)i, 4);         /* ACPI processor UID */
+        ac_le(&t, 1, 4);                   /* enabled */
+        ac_le(&t, 0, 4);                   /* parking protocol version */
+        ac_le(&t, 0, 4);                   /* performance interrupt: none */
+        ac_le(&t, 0, 8);                   /* parked address */
+        ac_le(&t, 0, 8);                   /* CPU interface base: system registers */
+        ac_le(&t, 0, 8);                   /* GICV */
+        ac_le(&t, 0, 8);                   /* GICH */
+        ac_le(&t, 0, 4);                   /* VGIC maintenance interrupt */
+        ac_le(&t, 0, 8);                   /* GICR base: the GICR structure below */
+        ac_le(&t, (uint64_t)i, 8);         /* MPIDR */
+        ac_le(&t, 0, 4);                   /* power efficiency class, reserved */
+    }
+    ac_byte(&t, 0x0c); /* GICD */
+    ac_byte(&t, 24);
+    ac_le(&t, 0, 2);
+    ac_le(&t, 0, 4);
+    ac_le(&t, c->gicd, 8);
+    ac_le(&t, 0, 4);
+    ac_byte(&t, 3); /* GICv3 */
+    ac_le(&t, 0, 3);
+    ac_byte(&t, 0x0e); /* GICR */
+    ac_byte(&t, 16);
+    ac_le(&t, 0, 2);
+    ac_le(&t, c->gicr, 8);
+    ac_le(&t, c->gicr_n, 4);
+    aca_table_end(&t, madt);
+
+    /* GTDT, revision 2: level-triggered, active-high timer interrupts, no memory-mapped timer */
+    gtdt = aca_table(&t, "GTDT", 2);
+    ac_le(&t, ~0ULL, 8);
+    ac_le(&t, 0, 4);
+    ac_le(&t, (uint64_t)c->timer_sec, 4);
+    ac_le(&t, 0, 4);
+    ac_le(&t, (uint64_t)c->timer_phys, 4);
+    ac_le(&t, 0, 4);
+    ac_le(&t, (uint64_t)c->timer_virt, 4);
+    ac_le(&t, 0, 4);
+    ac_le(&t, (uint64_t)c->timer_hyp, 4);
+    ac_le(&t, 0, 4);
+    ac_le(&t, ~0ULL, 8);
+    ac_le(&t, 0, 4);
+    ac_le(&t, 0, 4);
+    aca_table_end(&t, gtdt);
+
+    mcfg = aca_table(&t, "MCFG", 1);
+    ac_le(&t, 0, 8);
+    ac_le(&t, c->ecam, 8);
+    ac_le(&t, 0, 2);
+    ac_byte(&t, 0);
+    ac_byte(&t, c->bus_hi);
+    ac_le(&t, 0, 4);
+    aca_table_end(&t, mcfg);
+
+    /* SPCR, revision 2: the PL011 console, 115200 8N1 */
+    spcr = aca_table(&t, "SPCR", 2);
+    ac_byte(&t, 3);                        /* 36 ARM PL011 */
+    ac_le(&t, 0, 3);
+    aca_gas_mem(&t, c->uart0);             /* 40 */
+    ac_byte(&t, 0x08);                     /* 52 interrupt type: ARM GIC */
+    ac_byte(&t, 0);                        /* 53 PC-AT IRQ */
+    ac_le(&t, (uint64_t)c->uart0_gsi, 4);  /* 54 */
+    ac_byte(&t, 7);                        /* 58 115200 */
+    ac_byte(&t, 0);                        /* 59 no parity */
+    ac_byte(&t, 1);                        /* 60 one stop bit */
+    ac_byte(&t, 0);                        /* 61 no flow control */
+    ac_byte(&t, 0);                        /* 62 VT100 */
+    ac_byte(&t, 0);                        /* 63 */
+    ac_le(&t, 0xffff, 2);                  /* 64 not a PCI device */
+    ac_le(&t, 0xffff, 2);
+    ac_le(&t, 0, 3);
+    ac_le(&t, 0, 4);
+    ac_byte(&t, 0);
+    ac_le(&t, 0, 4);
+    aca_table_end(&t, spcr);
+
+    /* DBG2: one debug device, the same PL011 */
+    dbg2 = aca_table(&t, "DBG2", 0);
+    ac_le(&t, 44, 4);
+    ac_le(&t, 1, 4);
+    ac_byte(&t, 0);                        /* +0 revision */
+    ac_le(&t, 38 + sizeof aca_ns, 2);      /* +1 length */
+    ac_byte(&t, 1);                        /* +3 one address */
+    ac_le(&t, sizeof aca_ns, 2);           /* +4 namespace string length */
+    ac_le(&t, 38, 2);                      /* +6 namespace string offset */
+    ac_le(&t, 0, 2);                       /* +8 OEM data */
+    ac_le(&t, 0, 2);
+    ac_le(&t, 0x8000, 2);                  /* +12 serial */
+    ac_le(&t, 0x0003, 2);                  /* +14 ARM PL011 */
+    ac_le(&t, 0, 2);
+    ac_le(&t, 22, 2);                      /* +18 address offset */
+    ac_le(&t, 34, 2);                      /* +20 address size offset */
+    aca_gas_mem(&t, c->uart0);             /* +22 */
+    ac_le(&t, 0x1000, 4);                  /* +34 */
+    ac_bytes(&t, aca_ns, sizeof aca_ns);   /* +38 */
+    aca_table_end(&t, dbg2);
+
+    tabs[0] = fadt;
+    tabs[1] = madt;
+    tabs[2] = gtdt;
+    tabs[3] = mcfg;
+    tabs[4] = spcr;
+    tabs[5] = dbg2;
+    xsdt = aca_table(&t, "XSDT", 1);
+    for (i = 0; i < ACA_NTAB; i++) ac_le(&t, (uint64_t)tabs[i], 8);
+    aca_table_end(&t, xsdt);
+
+    /* the loader computes these checksums over the bytes as they are: the field must hold 0 */
+    if (!t.err) t.p[fadt + 9] = t.p[xsdt + 9] = 0;
+
+    /* RSDP, revision 2, no RSDT */
+    memset(o->rsdp, 0, sizeof o->rsdp);
+    memcpy(o->rsdp, "RSD PTR ", 8);
+    memcpy(o->rsdp + 9, "CXQEMU", 6);
+    o->rsdp[15] = 2;
+    aca_put32(o->rsdp + 20, 36);
+    aca_put32(o->rsdp + 24, (uint32_t)xsdt);
+
+    aca_cmd_alloc(&l, AC_F_TABLES, 64, 1);
+    aca_cmd_alloc(&l, AC_F_RSDP, 16, 2);
+    aca_cmd_pointer(&l, AC_F_TABLES, AC_F_TABLES, fadt + 140, 8);
+    aca_cmd_checksum(&l, AC_F_TABLES, fadt + 9, fadt, 276);
+    for (i = 0; i < ACA_NTAB; i++) aca_cmd_pointer(&l, AC_F_TABLES, AC_F_TABLES, xsdt + 36 + i * 8, 8);
+    aca_cmd_checksum(&l, AC_F_TABLES, xsdt + 9, xsdt, 36 + ACA_NTAB * 8);
+    aca_cmd_pointer(&l, AC_F_RSDP, AC_F_TABLES, 24, 8);
+    aca_cmd_checksum(&l, AC_F_RSDP, 8, 0, 20);
+    aca_cmd_checksum(&l, AC_F_RSDP, 32, 0, 36);
+
+    if (t.err || l.err) {
+        free(t.p);
+        free(l.p);
+        return -ENOMEM;
+    }
+    o->tables = t.p;
+    o->tables_n = t.n;
+    o->loader = l.p;
+    o->loader_n = l.n;
+    return 0;
+}
