@@ -1,0 +1,612 @@
+/* pkgs/http/fixtures/tls12-peer.cx -- the in-tree TLS 1.2-only test peer (the server a bank or a legacy
+ * site runs), for pkgs/http/check-https-tls12.cx on every target.
+ *
+ * A suite starts it (sy_proc_spawn, stdout to a file) with a certificate chain and a TEST-ONLY key from
+ * pkgs/http/fixtures/tls/tls12/ and drives http.httpc at it. It speaks TLS 1.2 only (RFC 5246): ECDHE
+ * (x25519 or secp256r1), ECDSA P-256 or RSA signatures, AES-GCM (RFC 5288), extended master secret
+ * (RFC 7627) when the client offers it. Test side only: the record layer and the PRF come from
+ * crypto.tls12 (the client's module); the independent check of both is the openssl interop suite.
+ *
+ * Usage:
+ *   tls12-peer --cert PEM --key KEY [--host 127.0.0.1] [--naccept N] [--accept-ms MS] [--reply FILE]
+ *              [--suite aes128|aes256] [--groups x25519|p256]
+ *              [--sigalg ecdsa|ecdsa-sha384|pkcs1|pkcs1-sha384|pkcs1-sha512|pss]
+ *              [--ems yes|no] [--sentinel no|v12|v11] [--cert-req yes] [--bad-sig yes] [--bad-finished yes]
+ *   KEY is PKCS#8: a P-256 key (ECDHE-ECDSA suites) or an RSA key (ECDHE-RSA suites).
+ *   --ems no       never echo extended_master_secret (the RFC 5246 master secret)
+ *   --sentinel v12 the server random ends in "DOWNGRD" 01, as a TLS 1.3 server that negotiated 1.2
+ *                  (v11: 00); a client that offered 1.3 must refuse it
+ *   --cert-req yes a CertificateRequest before ServerHelloDone (the client answers with no certificate)
+ *   --bad-sig yes  the ServerKeyExchange signature has one byte flipped
+ *   --bad-finished yes  the server Finished has one byte flipped
+ *
+ * Stdout, one line per event:
+ *   PORT <n>
+ *   HELLO n=<i> sni=<name|(absent)> offered13=<0|1> suite=<hex> group=<x25519|p256> sigalg=<hex>
+ *         ems=<0|1> client_cert=<none|empty>      handshake <i> completed (the client's Finished checked)
+ *   REQUEST n=<i> bytes=<k> host=<Host header|(absent)>
+ *   FAIL n=<i> rc=<code> step=<what>               the connection ended without a completed handshake
+ *   DONE accepted=<k>
+ * Exit status: 0 when every accepted connection completed its handshake, 1 otherwise, 2 for usage.
+ */
+#pragma cx use mem.bytes
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.time
+#pragma cx use sys.syscall
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use crypto.b64
+#pragma cx use crypto.sha256
+#pragma cx use crypto.sha512
+#pragma cx use crypto.x25519
+#pragma cx use crypto.p256ct
+#pragma cx use crypto.bn
+#pragma cx use crypto.tls12
+
+#define TP_BUF (16384 + 2048 + 5)
+#define TP_REQ 8192
+#define TP_REPLY 65536
+
+static unsigned char g_in[4 * TP_BUF], g_out[4 * TP_BUF], g_hs[4 * TP_BUF], g_plain[TP_BUF];
+static char g_req[TP_REQ + 1], g_reply[TP_REPLY];
+static long g_reply_len = -1;
+static int g_aes256, g_p256, g_sigalg, g_no_ems, g_sentinel, g_cert_req, g_bad_sig, g_bad_fin;
+
+/* the credential */
+static unsigned char g_certs[4][4096];
+static long g_cert_len[4];
+static int g_ncerts, g_rsa;
+static unsigned char g_ec_priv[32];
+static cs_bn g_rsa_n, g_rsa_d;
+static long g_rsa_k;
+
+static void say(const char *line) { sy_write_all(1, line, (long)tx_len(line, 1024)); }
+
+/* ---- the credential files ------------------------------------------------------------------- */
+
+/* Base64 body of the K-th PEM block whose label contains LABEL, decoded into OUT. Its length or -1. */
+static long pem_block(const char *pem, const char *label, int k, unsigned char *out, long cap) {
+    static char b64[16384];
+    const char *p = pem;
+    for (;;) {
+        const char *b = strstr(p, "-----BEGIN "), *e, *s;
+        long n = 0;
+        if (!b) return -1;
+        s = strstr(b, "\n");
+        e = strstr(b, "-----END ");
+        if (!s || !e) return -1;
+        p = e + 9;
+        if (!strstr(b, label) || strstr(b, label) > s) continue;
+        if (k-- > 0) continue;
+        for (s++; s < e && n < (long)sizeof b64; s++) if (*s != '\n' && *s != '\r') b64[n++] = *s;
+        n = cs_b64_decode(b64, n, out, cap);
+        return n > 0 ? n : -1;
+    }
+}
+
+/* DER: the TLV at *P (before END) -- its tag, body and length; *P moves past it. 0 or -1. */
+static int der_tlv(const unsigned char **p, const unsigned char *end, int *tag, const unsigned char **body, long *len) {
+    const unsigned char *q = *p;
+    long n;
+    if (end - q < 2) return -1;
+    *tag = *q++;
+    n = *q++;
+    if (n & 0x80) {
+        int k = n & 0x7f;
+        if (k < 1 || k > 3 || end - q < k) return -1;
+        for (n = 0; k > 0; k--) n = (n << 8) | *q++;
+    }
+    if (n > end - q) return -1;
+    *body = q;
+    *len = n;
+    *p = q + n;
+    return 0;
+}
+
+/* A PKCS#8 P-256 or RSA private key. 0 or -1. */
+static int load_key(const char *pem) {
+    static const unsigned char rsa_oid[9] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01};
+    static unsigned char der[4096];
+    const unsigned char *p, *end, *b, *alg, *inner;
+    long n = pem_block(pem, "PRIVATE KEY", 0, der, (long)sizeof der), len, alen, ilen;
+    int tag;
+    if (n <= 0) return -1;
+    p = der; end = der + n;
+    if (der_tlv(&p, end, &tag, &b, &len) || tag != 0x30) return -1;
+    p = b; end = b + len;
+    if (der_tlv(&p, end, &tag, &b, &len) || tag != 0x02) return -1;           /* version */
+    if (der_tlv(&p, end, &tag, &alg, &alen) || tag != 0x30) return -1;        /* AlgorithmIdentifier */
+    if (der_tlv(&p, end, &tag, &inner, &ilen) || tag != 0x04) return -1;      /* privateKey */
+    {
+        const unsigned char *q = alg, *oid;
+        long olen;
+        if (der_tlv(&q, alg + alen, &tag, &oid, &olen) || tag != 0x06) return -1;
+        g_rsa = olen == 9 && !memcmp(oid, rsa_oid, 9);
+    }
+    p = inner; end = inner + ilen;
+    if (der_tlv(&p, end, &tag, &b, &len) || tag != 0x30) return -1;
+    p = b; end = b + len;
+    if (der_tlv(&p, end, &tag, &b, &len) || tag != 0x02) return -1;           /* version */
+    if (g_rsa) {
+        const unsigned char *nb, *eb, *db;
+        long nl, el, dl;
+        if (der_tlv(&p, end, &tag, &nb, &nl) || tag != 0x02 || der_tlv(&p, end, &tag, &eb, &el) || tag != 0x02 ||
+            der_tlv(&p, end, &tag, &db, &dl) || tag != 0x02) return -1;
+        while (nl > 0 && nb[0] == 0) { nb++; nl--; }
+        if (cs_bn_from_bytes(&g_rsa_n, nb, nl) || cs_bn_from_bytes(&g_rsa_d, db, dl)) return -1;
+        g_rsa_k = nl;
+        return 0;
+    }
+    if (der_tlv(&p, end, &tag, &b, &len) || tag != 0x04 || len != 32) return -1;
+    memcpy(g_ec_priv, b, 32);
+    return 0;
+}
+
+static int load_cred(const char *cert, const char *key) {
+    size_t n = 0;
+    char *t = cx_read(cert, &n);
+    if (!t) return -1;
+    for (g_ncerts = 0; g_ncerts < 4; g_ncerts++) {
+        long k = pem_block(t, "CERTIFICATE", g_ncerts, g_certs[g_ncerts], 4096);
+        if (k <= 0) break;
+        g_cert_len[g_ncerts] = k;
+    }
+    free(t);
+    if (!g_ncerts) return -1;
+    t = cx_read(key, &n);
+    if (!t) return -1;
+    int r = load_key(t);
+    free(t);
+    return r;
+}
+
+/* ---- signatures ----------------------------------------------------------------------------- */
+
+static int rsa_raw(const unsigned char *em, unsigned char *sig) {
+    cs_bn m, s;
+    if (cs_bn_from_bytes(&m, em, g_rsa_k) || cs_bn_modexp(&s, &m, &g_rsa_d, &g_rsa_n)) return -1;
+    return cs_bn_to_bytes(&s, sig, g_rsa_k) ? -1 : 0;
+}
+
+static void mgf1(const unsigned char seed[32], unsigned char *out, long len) {
+    unsigned char t[36], h[32];
+    long off = 0;
+    for (unsigned ctr = 0; off < len; ctr++) {
+        memcpy(t, seed, 32);
+        t[32] = (unsigned char)(ctr >> 24); t[33] = (unsigned char)(ctr >> 16);
+        t[34] = (unsigned char)(ctr >> 8); t[35] = (unsigned char)ctr;
+        cs_sha256(t, 36, h);
+        for (int i = 0; i < 32 && off < len; i++) out[off++] = h[i];
+    }
+}
+
+/* The signature of MSG[0..n) with the credential's key under SIGALG into SIG. Its length or -1. */
+static long sign(int sigalg, const unsigned char *msg, long n, unsigned char *sig) {
+    unsigned char dg[64], em[512];
+    int hash = sigalg == 0x0804 ? 4 : sigalg >> 8;
+    long dl;
+    if (hash == 4) { cs_sha256(msg, n, dg); dl = 32; }
+    else if (hash == 5) { cs_sha384(msg, n, dg); dl = 48; }
+    else { cs_sha512(msg, n, dg); dl = 64; }
+    if ((sigalg & 0xff) == 3) {
+        long len = 0;
+        return cs_p256ct_sign_der(g_ec_priv, dg, sig, 80, &len) ? -1 : len;
+    }
+    if (sigalg == 0x0804) {                 /* EMSA-PSS, SHA-256, salt 32, modulus a whole number of bytes */
+        unsigned char mp[72], h[32], mask[512];
+        long emlen = g_rsa_k, dblen = emlen - 33;
+        memset(mp, 0, 8);
+        memcpy(mp + 8, dg, 32);
+        if (sy_random(mp + 40, 32)) return -1;
+        cs_sha256(mp, 72, h);
+        memset(em, 0, dblen);
+        em[dblen - 33] = 0x01;
+        memcpy(em + dblen - 32, mp + 40, 32);
+        mgf1(h, mask, dblen);
+        for (long i = 0; i < dblen; i++) em[i] ^= mask[i];
+        em[0] &= 0x7f;
+        memcpy(em + dblen, h, 32);
+        em[emlen - 1] = 0xbc;
+        return rsa_raw(em, sig) ? -1 : g_rsa_k;
+    } else {                                 /* EMSA-PKCS1-v1_5 */
+        static const unsigned char di256[19] = {0x30,0x31,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x01,0x05,0x00,0x04,0x20};
+        static const unsigned char di384[19] = {0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30};
+        static const unsigned char di512[19] = {0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40};
+        const unsigned char *di = hash == 4 ? di256 : hash == 5 ? di384 : di512;
+        long pad = g_rsa_k - 3 - 19 - dl;
+        em[0] = 0; em[1] = 1;
+        memset(em + 2, 0xff, pad);
+        em[2 + pad] = 0;
+        memcpy(em + 3 + pad, di, 19);
+        memcpy(em + 3 + pad + 19, dg, dl);
+        return rsa_raw(em, sig) ? -1 : g_rsa_k;
+    }
+}
+
+/* ---- one connection ------------------------------------------------------------------------- */
+
+typedef struct {
+    int fd;
+    long have;
+    long deadline;
+    cs_sha256_t h256;
+    cs_sha512_t h384;
+    int s384;
+} Conn;
+
+static void tr_add(Conn *c, const unsigned char *p, long n) {
+    cs_sha256_update(&c->h256, p, n);
+    cs_sha512_update(&c->h384, p, n);
+}
+
+static long tr_hash(Conn *c, unsigned char out[48]) {
+    if (c->s384) { cs_sha512_t h = c->h384; cs_sha384_final(&h, out); return 48; }
+    cs_sha256_t h = c->h256; cs_sha256_final(&h, out); return 32;
+}
+
+/* The next whole record from the client into REC (header included). Its length, or negative. */
+static long next_record(Conn *c, unsigned char *rec) {
+    for (;;) {
+        if (c->have >= 5) {
+            long len = 5 + (((long)g_in[3] << 8) | g_in[4]);
+            if (len > TP_BUF) return -EPROTO;
+            if (c->have >= len) {
+                memcpy(rec, g_in, len);
+                mm_move(g_in, (long)sizeof g_in, g_in + len, c->have - len);
+                c->have -= len;
+                return len;
+            }
+        }
+        sy_pollfd_t p;
+        p.fd = c->fd; p.events = SY_POLLIN; p.revents = 0;
+        long left = c->deadline - sy_now_ms();
+        if (left <= 0) return -ETIMEDOUT;
+        if (sy_poll(&p, 1, left > 200 ? 200 : left) <= 0) continue;
+        long got = sy_recv(c->fd, g_in + c->have, (long)sizeof g_in - c->have);
+        if (got <= 0) return -ECONNRESET;
+        c->have += got;
+    }
+}
+
+static void put16(unsigned char *p, long v) { p[0] = (unsigned char)(v >> 8); p[1] = (unsigned char)v; }
+static void put24(unsigned char *p, long v) { p[0] = (unsigned char)(v >> 16); p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)v; }
+
+typedef struct {
+    unsigned char random[32];
+    char sni[256];
+    int offered13, ems, reneg;
+    int has_suite, has_group, has_sigalg;
+} Hello;
+
+/* The ClientHello message BODY[0..n). 0 or -1. */
+static int parse_hello(const unsigned char *b, long n, int suite, int group, int sigalg, Hello *h) {
+    const unsigned char *p = b, *end = b + n, *e;
+    long l;
+    memset(h, 0, sizeof *h);
+    tx_copy(h->sni, sizeof h->sni, "(absent)", 8);
+    if (n < 38) return -1;
+    memcpy(h->random, b + 2, 32);
+    p += 34;
+    p += 1 + p[0];
+    if (end - p < 2) return -1;
+    l = ((long)p[0] << 8) | p[1];
+    for (long i = 0; i + 1 < l; i += 2) {
+        int cs = ((int)p[2 + i] << 8) | p[3 + i];
+        if (cs == suite) h->has_suite = 1;
+        if (cs == 0x00ff) h->reneg = 1;                    /* TLS_EMPTY_RENEGOTIATION_INFO_SCSV */
+    }
+    p += 2 + l;
+    if (end - p < 1) return -1;
+    p += 1 + p[0];
+    if (end - p < 2) return -1;
+    e = p + 2 + (((long)p[0] << 8) | p[1]);
+    if (e > end) return -1;
+    for (p += 2; p + 4 <= e;) {
+        int t = ((int)p[0] << 8) | p[1];
+        long el = ((long)p[2] << 8) | p[3];
+        const unsigned char *v = p + 4;
+        if (v + el > e) return -1;
+        if (t == 0x0000 && el >= 5 && v[2] == 0) {
+            long nl = ((long)v[3] << 8) | v[4];
+            if (nl > 0 && nl < 256 && 5 + nl <= el) tx_copy(h->sni, sizeof h->sni, (const char *)v + 5, nl);
+        } else if (t == 0x000a && el >= 2) {
+            for (long i = 2; i + 1 < el; i += 2) if ((((int)v[i] << 8) | v[i + 1]) == group) h->has_group = 1;
+        } else if (t == 0x000d && el >= 2) {
+            for (long i = 2; i + 1 < el; i += 2) if ((((int)v[i] << 8) | v[i + 1]) == sigalg) h->has_sigalg = 1;
+        } else if (t == 0x0017) h->ems = 1;
+        else if (t == 0xff01) h->reneg = 1;
+        else if (t == 0x002b && el >= 1) {
+            for (long i = 1; i + 1 < el; i += 2) if (v[i] == 0x03 && v[i + 1] == 0x04) h->offered13 = 1;
+        }
+        p = v + el;
+    }
+    return 0;
+}
+
+static int serve(int fd, int idx, long budget_ms) {
+    static unsigned char rec[TP_BUF];
+    Conn c;
+    Hello h;
+    cs_tls12_keys rd, wr;
+    unsigned char srandom[32], priv[32], pub[65], shared[32], master[48], th[48], kb[80], seeds[64];
+    long publen, n, hs = 0, req = 0, hl;
+    int suite, group = g_p256 ? 0x0017 : 0x001d, rc = 0, client_cert = 0, kl, fin_ok = 0;
+    char line[640];
+    const char *step = "hello";
+    int sigalg = g_sigalg ? g_sigalg : g_rsa ? 0x0401 : 0x0403;
+    suite = g_rsa ? (g_aes256 ? 0xc030 : 0xc02f) : (g_aes256 ? 0xc02c : 0xc02b);
+    memset(&c, 0, sizeof c);
+    c.fd = fd;
+    c.deadline = sy_now_ms() + budget_ms;
+    c.s384 = g_aes256;
+    cs_sha256_init(&c.h256);
+    cs_sha384_init(&c.h384);
+
+    /* ClientHello (one record) */
+    n = next_record(&c, rec);
+    if (n < 0) { rc = (int)n; goto fail; }
+    if (rec[0] != 22 || n < 9 || rec[5] != 1) { rc = -EPROTO; goto fail; }
+    hl = 4 + (((long)rec[6] << 16) | ((long)rec[7] << 8) | rec[8]);
+    if (hl != n - 5) { rc = -EPROTO; goto fail; }
+    if (parse_hello(rec + 9, hl - 4, suite, group, sigalg, &h)) { rc = -EPROTO; goto fail; }
+    step = "negotiate";
+    if (!h.has_suite || !h.has_group || !h.has_sigalg) { rc = -ENOTSUP; goto fail; }
+    tr_add(&c, rec + 5, hl);
+    int ems = h.ems && !g_no_ems;
+
+    /* ServerHello, Certificate, ServerKeyExchange, [CertificateRequest], ServerHelloDone */
+    if (sy_random(srandom, 32) || sy_random(priv, 32)) { rc = -EIO; goto fail; }
+    if (g_sentinel) { memcpy(srandom + 24, "DOWNGRD", 7); srandom[31] = g_sentinel == 12 ? 1 : 0; }
+    if (group == 0x001d) { cs_x25519_base(priv, pub); publen = 32; }
+    else {
+        while (cs_p256ct_pubkey(priv, pub)) if (sy_random(priv, 32)) { rc = -EIO; goto fail; }
+        publen = 65;
+    }
+    long o = 0, m0;
+    m0 = o;
+    g_hs[o++] = 2; o += 3;
+    put16(g_hs + o, 0x0303); o += 2;
+    memcpy(g_hs + o, srandom, 32); o += 32;
+    g_hs[o++] = 32;                                         /* a session id, as a caching server sends */
+    if (sy_random(g_hs + o, 32)) { rc = -EIO; goto fail; }
+    o += 32;
+    put16(g_hs + o, suite); o += 2;
+    g_hs[o++] = 0;
+    long extat = o;
+    o += 2;
+    if (h.reneg) { put16(g_hs + o, 0xff01); put16(g_hs + o + 2, 1); g_hs[o + 4] = 0; o += 5; }
+    if (ems) { put16(g_hs + o, 0x0017); put16(g_hs + o + 2, 0); o += 4; }
+    put16(g_hs + o, 0x000b); put16(g_hs + o + 2, 2); g_hs[o + 4] = 1; g_hs[o + 5] = 0; o += 6;
+    put16(g_hs + extat, o - extat - 2);
+    put24(g_hs + m0 + 1, o - m0 - 4);
+    m0 = o;                                                 /* Certificate */
+    g_hs[o++] = 11; o += 3;
+    long list = o;
+    o += 3;
+    for (int i = 0; i < g_ncerts; i++) {
+        put24(g_hs + o, g_cert_len[i]); o += 3;
+        memcpy(g_hs + o, g_certs[i], g_cert_len[i]); o += g_cert_len[i];
+    }
+    put24(g_hs + list, o - list - 3);
+    put24(g_hs + m0 + 1, o - m0 - 4);
+    m0 = o;                                                 /* ServerKeyExchange */
+    g_hs[o++] = 12; o += 3;
+    {
+        unsigned char signed_data[64 + 4 + 65], sig[600];
+        long params = o, sl;
+        g_hs[o++] = 3;
+        put16(g_hs + o, group); o += 2;
+        g_hs[o++] = (unsigned char)publen;
+        memcpy(g_hs + o, pub, publen); o += publen;
+        memcpy(signed_data, h.random, 32);
+        memcpy(signed_data + 32, srandom, 32);
+        memcpy(signed_data + 64, g_hs + params, o - params);
+        step = "sign";
+        sl = sign(sigalg, signed_data, 64 + (o - params), sig);
+        if (sl <= 0) { rc = -EIO; goto fail; }
+        if (g_bad_sig) sig[sl / 2] ^= 0x01;
+        put16(g_hs + o, sigalg); o += 2;
+        put16(g_hs + o, sl); o += 2;
+        memcpy(g_hs + o, sig, sl); o += sl;
+    }
+    put24(g_hs + m0 + 1, o - m0 - 4);
+    if (g_cert_req) {
+        g_hs[o++] = 13; put24(g_hs + o, 1 + 2 + 2 + 4 + 2); o += 3;
+        g_hs[o++] = 2; g_hs[o++] = 1; g_hs[o++] = 64;     /* rsa_sign, ecdsa_sign */
+        put16(g_hs + o, 4); o += 2;
+        put16(g_hs + o, 0x0403); o += 2;
+        put16(g_hs + o, 0x0804); o += 2;
+        put16(g_hs + o, 0); o += 2;                        /* no CA names */
+    }
+    g_hs[o++] = 14; g_hs[o++] = 0; g_hs[o++] = 0; g_hs[o++] = 0;
+    tr_add(&c, g_hs, o);
+    {
+        long w = 0;
+        for (long off = 0; off < o; off += 16000) {
+            long k = o - off > 16000 ? 16000 : o - off;
+            g_out[w++] = 22; g_out[w++] = 3; g_out[w++] = 3;
+            put16(g_out + w, k); w += 2;
+            memcpy(g_out + w, g_hs + off, k); w += k;
+        }
+        step = "send";
+        if (sy_send_all(fd, g_out, w)) { rc = -EIO; goto fail; }
+    }
+
+    /* [Certificate], ClientKeyExchange, ChangeCipherSpec, Finished */
+    step = "key-exchange";
+    for (;;) {
+        n = next_record(&c, rec);
+        if (n < 0) { rc = (int)n; goto fail; }
+        if (rec[0] == 20) break;
+        if (rec[0] != 22) { rc = rec[0] == 21 ? -ECONNABORTED : -EPROTO; goto fail; }
+        memcpy(g_hs + hs, rec + 5, n - 5);
+        hs += n - 5;
+    }
+    {
+        long off = 0;
+        int cke = 0;
+        while (off + 4 <= hs) {
+            long ml = 4 + (((long)g_hs[off + 1] << 16) | ((long)g_hs[off + 2] << 8) | g_hs[off + 3]);
+            if (off + ml > hs) { rc = -EPROTO; goto fail; }
+            if (g_hs[off] == 11 && g_cert_req && !cke) {
+                if (ml != 7) { rc = -EPROTO; goto fail; }    /* an empty certificate_list only */
+                client_cert = 1;
+            } else if (g_hs[off] == 16 && !cke) {
+                if (ml != 4 + 1 + publen || g_hs[off + 4] != publen) { rc = -EPROTO; goto fail; }
+                int r = group == 0x001d ? cs_x25519(priv, g_hs + off + 5, shared)
+                                        : cs_p256ct_ecdh(priv, g_hs + off + 5, publen, shared);
+                if (r) { rc = r; goto fail; }
+                cke = 1;
+            } else { rc = -EPROTO; goto fail; }
+            tr_add(&c, g_hs + off, ml);
+            off += ml;
+        }
+        if (!cke || off != hs || (g_cert_req && !client_cert)) { rc = -EPROTO; goto fail; }
+    }
+    if (n != 6 || rec[5] != 1) { rc = -EPROTO; goto fail; }
+    if (ems) {
+        hl = tr_hash(&c, th);
+        cs_tls12_prf(c.s384, shared, 32, "extended master secret", th, hl, master, 48);
+    } else {
+        memcpy(seeds, h.random, 32); memcpy(seeds + 32, srandom, 32);
+        cs_tls12_prf(c.s384, shared, 32, "master secret", seeds, 64, master, 48);
+    }
+    memcpy(seeds, srandom, 32); memcpy(seeds + 32, h.random, 32);
+    kl = cs_tls12_keylen(suite);
+    cs_tls12_prf(c.s384, master, 48, "key expansion", seeds, 64, kb, 2 * kl + 8);
+    rd.suite = wr.suite = suite; rd.keylen = wr.keylen = kl; rd.seq = wr.seq = 0;
+    memcpy(rd.key, kb, kl); memcpy(wr.key, kb + kl, kl);
+    memcpy(rd.salt, kb + 2 * kl, 4); memcpy(wr.salt, kb + 2 * kl + 4, 4);
+    step = "client-finished";
+    n = next_record(&c, rec);
+    if (n < 0) { rc = (int)n; goto fail; }
+    {
+        long pn = 0;
+        unsigned char want[12];
+        if (rec[0] != 22 || cs_tls12_record_open(&rd, rec, n, g_plain, (long)sizeof g_plain, &pn) || pn != 16 ||
+            g_plain[0] != 20) { rc = -EBADMSG; goto fail; }
+        hl = tr_hash(&c, th);
+        cs_tls12_prf(c.s384, master, 48, "client finished", th, hl, want, 12);
+        if (memcmp(want, g_plain + 4, 12)) { rc = -EBADMSG; goto fail; }
+        fin_ok = 1;
+        tr_add(&c, g_plain, 16);
+    }
+    {
+        unsigned char fin[16];
+        long w = 0;
+        fin[0] = 20; fin[1] = 0; fin[2] = 0; fin[3] = 12;
+        hl = tr_hash(&c, th);
+        cs_tls12_prf(c.s384, master, 48, "server finished", th, hl, fin + 4, 12);
+        if (g_bad_fin) fin[9] ^= 0x01;
+        g_out[w++] = 20; g_out[w++] = 3; g_out[w++] = 3; g_out[w++] = 0; g_out[w++] = 1; g_out[w++] = 1;
+        long k = cs_tls12_record_seal(&wr, 22, fin, 16, g_out + w, (long)sizeof g_out - w);
+        if (k < 0 || sy_send_all(fd, g_out, w + k)) { rc = -EIO; goto fail; }
+    }
+    cx_fmt(line, sizeof line, "HELLO n=%d sni=%s offered13=%d suite=%04x group=%s sigalg=%04x ems=%d client_cert=%s\n",
+           idx, h.sni, h.offered13, suite, group == 0x001d ? "x25519" : "p256", sigalg, ems,
+           client_cert ? "empty" : "none");
+    say(line);
+
+    /* the request, the reply, close_notify */
+    step = "request";
+    while (g_reply_len >= 0) {
+        long pn = 0;
+        n = next_record(&c, rec);
+        if (n < 0) break;
+        if (rec[0] != 23 || cs_tls12_record_open(&rd, rec, n, g_plain, (long)sizeof g_plain, &pn)) break;
+        if (pn > TP_REQ - req) pn = TP_REQ - req;
+        memcpy(g_req + req, g_plain, pn);
+        req += pn;
+        g_req[req] = 0;
+        if (strstr(g_req, "\r\n\r\n")) {
+            const char *hh = strstr(g_req, "\r\nHost: ");
+            char host[256];
+            long hn = 0;
+            tx_copy(host, sizeof host, "(absent)", 8);
+            if (hh) { hh += 8; while (hh[hn] && hh[hn] != '\r' && hn < 255) hn++; tx_copy(host, sizeof host, hh, hn); }
+            cx_fmt(line, sizeof line, "REQUEST n=%d bytes=%ld host=%s\n", idx, req, host);
+            say(line);
+            long k = cs_tls12_record_seal(&wr, 23, (const unsigned char *)g_reply, g_reply_len, g_out, (long)sizeof g_out);
+            unsigned char alert[2] = {1, 0};
+            if (k > 0) sy_send_all(fd, g_out, k);
+            k = cs_tls12_record_seal(&wr, 21, alert, 2, g_out, (long)sizeof g_out);
+            if (k > 0) sy_send_all(fd, g_out, k);
+            break;
+        }
+    }
+    return 0;
+fail:
+    cx_fmt(line, sizeof line, "FAIL n=%d rc=%d step=%s finished=%d\n", idx, rc ? rc : -EPROTO, step, fin_ok);
+    say(line);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    const char *cert = 0, *key = 0, *host = "127.0.0.1", *reply = 0;
+    int accept_n = 1, fails = 0, done = 0, i, lfd, port;
+    long accept_ms = 5000;
+    sy_addr_t addr;
+    char line[64];
+    for (i = 1; i + 1 < argc; i += 2) {
+        const char *a = argv[i], *v = argv[i + 1];
+        if (tx_eqz(a, "--cert")) cert = v;
+        else if (tx_eqz(a, "--key")) key = v;
+        else if (tx_eqz(a, "--host")) host = v;
+        else if (tx_eqz(a, "--naccept")) accept_n = atoi(v);
+        else if (tx_eqz(a, "--accept-ms")) accept_ms = atol(v);
+        else if (tx_eqz(a, "--reply")) reply = v;
+        else if (tx_eqz(a, "--suite") && (tx_eqz(v, "aes128") || tx_eqz(v, "aes256"))) g_aes256 = tx_eqz(v, "aes256");
+        else if (tx_eqz(a, "--groups") && (tx_eqz(v, "x25519") || tx_eqz(v, "p256"))) g_p256 = tx_eqz(v, "p256");
+        else if (tx_eqz(a, "--sigalg") && tx_eqz(v, "ecdsa")) g_sigalg = 0x0403;
+        else if (tx_eqz(a, "--sigalg") && tx_eqz(v, "ecdsa-sha384")) g_sigalg = 0x0503;
+        else if (tx_eqz(a, "--sigalg") && tx_eqz(v, "pkcs1")) g_sigalg = 0x0401;
+        else if (tx_eqz(a, "--sigalg") && tx_eqz(v, "pkcs1-sha384")) g_sigalg = 0x0501;
+        else if (tx_eqz(a, "--sigalg") && tx_eqz(v, "pkcs1-sha512")) g_sigalg = 0x0601;
+        else if (tx_eqz(a, "--sigalg") && tx_eqz(v, "pss")) g_sigalg = 0x0804;
+        else if (tx_eqz(a, "--ems") && (tx_eqz(v, "yes") || tx_eqz(v, "no"))) g_no_ems = tx_eqz(v, "no");
+        else if (tx_eqz(a, "--sentinel") && tx_eqz(v, "no")) g_sentinel = 0;
+        else if (tx_eqz(a, "--sentinel") && tx_eqz(v, "v12")) g_sentinel = 12;
+        else if (tx_eqz(a, "--sentinel") && tx_eqz(v, "v11")) g_sentinel = 11;
+        else if (tx_eqz(a, "--cert-req") && tx_eqz(v, "yes")) g_cert_req = 1;
+        else if (tx_eqz(a, "--bad-sig") && tx_eqz(v, "yes")) g_bad_sig = 1;
+        else if (tx_eqz(a, "--bad-finished") && tx_eqz(v, "yes")) g_bad_fin = 1;
+        else break;
+    }
+    if (i != argc || !cert || !key || accept_n < 1 || accept_n > 64 || accept_ms < 100 || accept_ms > 30000) {
+        sy_eprintf("usage: tls12-peer --cert PEM --key KEY [--host H] [--naccept N] [--accept-ms MS] [--reply FILE] "
+                   "[--suite aes128|aes256] [--groups x25519|p256] [--sigalg ecdsa|ecdsa-sha384|pkcs1|pkcs1-sha384|"
+                   "pkcs1-sha512|pss] [--ems yes|no] [--sentinel no|v12|v11] [--cert-req yes] [--bad-sig yes] "
+                   "[--bad-finished yes]\n");
+        return 2;
+    }
+    if (reply) {
+        int fd = sy_open(reply, O_RDONLY, 0);
+        if (fd < 0) { sy_eprintf("tls12-peer: cannot read %s\n", reply); return 2; }
+        g_reply_len = sy_read(fd, g_reply, (long)sizeof g_reply);
+        sy_close(fd);
+        if (g_reply_len < 0 || g_reply_len == (long)sizeof g_reply) { sy_eprintf("tls12-peer: bad reply file\n"); return 2; }
+    }
+    if (load_cred(cert, key)) { sy_eprintf("tls12-peer: cannot load %s / %s\n", cert, key); return 2; }
+    if (g_sigalg && ((g_sigalg & 0xff) == 3) == g_rsa) { sy_eprintf("tls12-peer: --sigalg does not fit the key\n"); return 2; }
+    if (sy_addr_parse(&addr, host, 0) != 0 || (lfd = sy_tcp_listen_at(&addr, 8, SY_LISTEN_V6ONLY)) < 0 ||
+        (port = sy_tcp_port(lfd)) <= 0) {
+        sy_eprintf("tls12-peer: cannot listen on %s\n", host);
+        return 2;
+    }
+    cx_fmt(line, sizeof line, "PORT %d\n", port);
+    say(line);
+    for (i = 1; i <= accept_n; i++) {
+        int c = sy_tcp_accept(lfd, accept_ms);
+        if (c < 0) break;
+        done++;
+        fails += serve(c, i, accept_ms);
+        sy_close(c);
+    }
+    sy_close(lfd);
+    cx_fmt(line, sizeof line, "DONE accepted=%d\n", done);
+    say(line);
+    return fails || done < accept_n ? 1 : 0;
+}

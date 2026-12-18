@@ -27,7 +27,8 @@
 | [`crypto.sha256`](#cryptosha256) | `#pragma cx use crypto.sha256` | 0.1.1 | - | - | SHA-256 and HMAC-SHA256 |
 | [`crypto.sha512`](#cryptosha512) | `#pragma cx use crypto.sha512` | 0.1.0 | - | - | SHA-512 and SHA-384 (FIPS 180-4) |
 | [`crypto.shake128`](#cryptoshake128) | `#pragma cx use crypto.shake128` | 0.1.0 | mem.bytes | `pkgs/crypto/check-shake128.cx` | FIPS 202 SHAKE128 extendable-output function with streaming absorb and squeeze |
-| [`crypto.tls13`](#cryptotls13) | `#pragma cx use crypto.tls13` | 0.2.0 | crypto.bn,crypto.ct,crypto.hkdf,crypto.p256,crypto.rsa,crypto.sha256,crypto.x25519,crypto.x509 | - | TLS 1.3 client handshake, x25519 and secp256r1 key exchange |
+| [`crypto.tls12`](#cryptotls12) | `#pragma cx use crypto.tls12` | 0.1.0 | crypto.bn,crypto.ct,crypto.gcm,crypto.p256,crypto.p256ct,crypto.rsa,crypto.sha256,crypto.sha512,crypto.tls13,crypto.x25519,crypto.x509 | - | TLS 1.2 client fallback: ECDHE-ECDSA/RSA with AES-GCM, extended master secret, downgrade sentinel |
+| [`crypto.tls13`](#cryptotls13) | `#pragma cx use crypto.tls13` | 0.3.0 | crypto.bn,crypto.ct,crypto.hkdf,crypto.p256,crypto.rsa,crypto.sha256,crypto.x25519,crypto.x509 | - | TLS 1.3 client handshake, x25519 and secp256r1 key exchange; a hello that also offers TLS 1.2 (crypto.tls12) |
 | [`crypto.x25519`](#cryptox25519) | `#pragma cx use crypto.x25519` | 0.1.0 | - | - | X25519 key exchange |
 | [`crypto.x509`](#cryptox509) | `#pragma cx use crypto.x509` | 0.1.2 | crypto.bn,crypto.der,crypto.p256,crypto.rsa,crypto.sha256,crypto.sha512 | - | X.509 parsing and signature verification (RSA SHA-256/384/512, ECDSA P-256) |
 | [`crypto.xchacha20poly1305`](#cryptoxchacha20poly1305) | `#pragma cx use crypto.xchacha20poly1305` | 0.1.0 | crypto.chacha20poly1305,crypto.ct | `pkgs/crypto/check-xchacha20poly1305.cx` | HChaCha20 and XChaCha20-Poly1305 AEAD (draft-irtf-cfrg-xchacha) |
@@ -1447,11 +1448,180 @@ One-shot: OUTLEN bytes of SHAKE128(DATA).
 | --- | --- | --- | --- |
 | `cs_shake128_t` | type | `typedef struct cs_shake128_t` |  |
 
+## crypto.tls12
+
+Source: [`pkgs/crypto/tls12.cx`](../../../pkgs/crypto/tls12.cx)
+
+TLS 1.2 client fallback: ECDHE-ECDSA/RSA with AES-GCM, extended master secret, downgrade sentinel
+
+### cs_tls12_prf
+
+```c
+int cs_tls12_prf(int sha384, const unsigned char *secret, long slen, const char *label, const unsigned char *seed, long seedlen, unsigned char *out, long n)
+```
+
+PRF(secret, label, seed) = P_hash(secret, label || seed), RFC 5246 sec.5.
+
+[source](../../../pkgs/crypto/tls12.cx#L119)
+
+### cs_tls12_downgrade
+
+```c
+int cs_tls12_downgrade(const unsigned char random[32])
+```
+
+RFC 8446 sec.4.1.3: "DOWNGRD" then 01 (the server negotiated 1.2) or 00 (1.1 or below).
+
+[source](../../../pkgs/crypto/tls12.cx#L141)
+
+### cs_tls12_keylen
+
+```c
+int cs_tls12_keylen(int suite)
+```
+
+[source](../../../pkgs/crypto/tls12.cx#L149)
+
+### cs_tls12_sha384
+
+```c
+int cs_tls12_sha384(int suite)
+```
+
+[source](../../../pkgs/crypto/tls12.cx#L155)
+
+### cs_tls12_record_seal
+
+```c
+long cs_tls12_record_seal(cs_tls12_keys *k, int type, const unsigned char *in, long n, unsigned char *out, long cap)
+```
+
+One record of TYPE (20..23) carrying IN[0..n): header, explicit nonce, ciphertext, tag.  The explicit
+nonce is the sequence number, so a (key, nonce) pair is never repeated.
+
+[source](../../../pkgs/crypto/tls12.cx#L189)
+
+### cs_tls12_record_open
+
+```c
+int cs_tls12_record_open(cs_tls12_keys *k, const unsigned char *rec, long rlen, unsigned char *out, long cap, long *outlen)
+```
+
+0 with the plaintext in OUT, -EBADMSG for a forged record.  Nothing is written before the tag checks.
+
+[source](../../../pkgs/crypto/tls12.cx#L219)
+
+### cs_tls12_cert_begin
+
+```c
+int cs_tls12_cert_begin(cs_tls12_cert_iter *it, const unsigned char *body, long n)
+```
+
+[source](../../../pkgs/crypto/tls12.cx#L252)
+
+### cs_tls12_cert_next
+
+```c
+int cs_tls12_cert_next(cs_tls12_cert_iter *it, const unsigned char **der, long *derlen)
+```
+
+0 with *der set, 1 at the end of the chain, negative for a malformed one.
+
+[source](../../../pkgs/crypto/tls12.cx#L263)
+
+### cs_tls12_client_begin
+
+```c
+int cs_tls12_client_begin(cs_tls12_client *c, const unsigned char *hello, long hellolen, const cs_x509_identity *peer, long now, const unsigned char *alpn, long alpnlen)
+```
+
+[source](../../../pkgs/crypto/tls12.cx#L341)
+
+### cs_tls12_check_ske_sig
+
+```c
+int cs_tls12_check_ske_sig(const cs_x509 *leaf, int sigalg, const unsigned char *crandom, const unsigned char *srandom, const unsigned char *params, long plen, const unsigned char *sig, long siglen)
+```
+
+The ServerKeyExchange signature over client_random || server_random || params (RFC 8422 sec.5.4).
+
+[source](../../../pkgs/crypto/tls12.cx#L449)
+
+### cs_tls12_client_recv
+
+```c
+int cs_tls12_client_recv(cs_tls12_client *c, const unsigned char *msg, long n)
+```
+
+One complete handshake message, header included: 0 accepted, 1 after ServerHelloDone (call
+cs_tls12_client_flight), a negative errno failed (and the client stays failed).
+
+[source](../../../pkgs/crypto/tls12.cx#L550)
+
+### cs_tls12_client_flight
+
+```c
+long cs_tls12_client_flight(cs_tls12_client *c, const unsigned char seed[32], unsigned char *out, long cap)
+```
+
+The client's second flight.  SEED is 32 bytes of fresh entropy: the x25519 private key, or the
+secp256r1 scalar (a seed outside [1, n-1] is refused; the caller draws again).  Writes the handshake
+messages to send in plaintext records to OUT and returns their length; derives the master secret and
+both key sets and leaves the client Finished message in c->fin_msg.
+
+[source](../../../pkgs/crypto/tls12.cx#L567)
+
+### cs_tls12_client_ccs
+
+```c
+int cs_tls12_client_ccs(cs_tls12_client *c)
+```
+
+[source](../../../pkgs/crypto/tls12.cx#L625)
+
+### cs_tls12_client_alpn
+
+```c
+long cs_tls12_client_alpn(const cs_tls12_client *c, const unsigned char **name)
+```
+
+[source](../../../pkgs/crypto/tls12.cx#L632)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `CS_TLS12_ECDHE_ECDSA_AES128_GCM` | const | `CS_TLS12_ECDHE_ECDSA_AES128_GCM = 0xc02b` |  |
+| `CS_TLS12_ECDHE_ECDSA_AES256_GCM` | const | `CS_TLS12_ECDHE_ECDSA_AES256_GCM = 0xc02c` |  |
+| `CS_TLS12_ECDHE_RSA_AES128_GCM` | const | `CS_TLS12_ECDHE_RSA_AES128_GCM = 0xc02f` |  |
+| `CS_TLS12_ECDHE_RSA_AES256_GCM` | const | `CS_TLS12_ECDHE_RSA_AES256_GCM = 0xc030` |  |
+| `CS_TLS12_HS_HELLO_REQUEST` | const | `CS_TLS12_HS_HELLO_REQUEST = 0` |  |
+| `CS_TLS12_HS_SERVER_HELLO` | const | `CS_TLS12_HS_SERVER_HELLO = 2` |  |
+| `CS_TLS12_HS_CERTIFICATE` | const | `CS_TLS12_HS_CERTIFICATE = 11` |  |
+| `CS_TLS12_HS_SERVER_KEY_EXCHANGE` | const | `CS_TLS12_HS_SERVER_KEY_EXCHANGE = 12` |  |
+| `CS_TLS12_HS_CERTIFICATE_REQUEST` | const | `CS_TLS12_HS_CERTIFICATE_REQUEST = 13` |  |
+| `CS_TLS12_HS_SERVER_HELLO_DONE` | const | `CS_TLS12_HS_SERVER_HELLO_DONE = 14` |  |
+| `CS_TLS12_HS_CLIENT_KEY_EXCHANGE` | const | `CS_TLS12_HS_CLIENT_KEY_EXCHANGE = 16` |  |
+| `CS_TLS12_HS_FINISHED` | const | `CS_TLS12_HS_FINISHED = 20` |  |
+| `cs_tls12_keys` | type | `typedef struct cs_tls12_keys` |  |
+| `cs_tls12_cert_iter` | type | `typedef struct cs_tls12_cert_iter` |  |
+| `CS_TLS12_START` | const | `CS_TLS12_START = 0` |  |
+| `CS_TLS12_WAIT_SERVER_HELLO` | const | `CS_TLS12_WAIT_SERVER_HELLO = 1` |  |
+| `CS_TLS12_WAIT_CERTIFICATE` | const | `CS_TLS12_WAIT_CERTIFICATE = 2` |  |
+| `CS_TLS12_WAIT_KEY_EXCHANGE` | const | `CS_TLS12_WAIT_KEY_EXCHANGE = 3` |  |
+| `CS_TLS12_WAIT_HELLO_DONE` | const | `CS_TLS12_WAIT_HELLO_DONE = 4` |  |
+| `CS_TLS12_SEND_FLIGHT` | const | `CS_TLS12_SEND_FLIGHT = 5` |  |
+| `CS_TLS12_WAIT_CCS` | const | `CS_TLS12_WAIT_CCS = 6` |  |
+| `CS_TLS12_WAIT_FINISHED` | const | `CS_TLS12_WAIT_FINISHED = 7` |  |
+| `CS_TLS12_CONNECTED` | const | `CS_TLS12_CONNECTED = 8` |  |
+| `CS_TLS12_FAILED` | const | `CS_TLS12_FAILED = 9` |  |
+| `cs_tls12_client` | type | `typedef struct cs_tls12_client` |  |
+
 ## crypto.tls13
 
 Source: [`pkgs/crypto/tls13.cx`](../../../pkgs/crypto/tls13.cx)
 
-TLS 1.3 client handshake, x25519 and secp256r1 key exchange
+TLS 1.3 client handshake, x25519 and secp256r1 key exchange; a hello that also offers TLS 1.2 (crypto.tls12)
 
 ### cs_tls13_transcript_init
 
@@ -1597,7 +1767,7 @@ length byte and the name.  Its length, or -EINVAL for a bad name, -ENOBUFS past 
 long cs_tls13_client_hello_ks(unsigned char *out, long cap, const unsigned char random[32], int group, const unsigned char *keyshare, long kslen, const char *sni, long snilen)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L356)
+[source](../../../pkgs/crypto/tls13.cx#L381)
 
 ### cs_tls13_client_hello
 
@@ -1607,7 +1777,7 @@ long cs_tls13_client_hello(unsigned char *out, long cap, const unsigned char ran
 
 The x25519-only form kept for callers and fixtures that predate the secp256r1 retry.
 
-[source](../../../pkgs/crypto/tls13.cx#L362)
+[source](../../../pkgs/crypto/tls13.cx#L387)
 
 ### cs_tls13_parse_server_hello
 
@@ -1615,7 +1785,7 @@ The x25519-only form kept for callers and fixtures that predate the secp256r1 re
 int cs_tls13_parse_server_hello(const unsigned char *body, long n, cs_tls13_sh *sh)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L392)
+[source](../../../pkgs/crypto/tls13.cx#L417)
 
 ### cs_tls13_parse_ee
 
@@ -1626,7 +1796,7 @@ int cs_tls13_parse_ee(const unsigned char *body, long n, const unsigned char **a
 EncryptedExtensions: only the extension list is validated; ALPN is surfaced for the caller because a
 client that offers one must check the server chose it.  Any other extension is ignored.
 
-[source](../../../pkgs/crypto/tls13.cx#L457)
+[source](../../../pkgs/crypto/tls13.cx#L509)
 
 ### cs_tls13_cert_begin
 
@@ -1634,7 +1804,7 @@ client that offers one must check the server chose it.  Any other extension is i
 int cs_tls13_cert_begin(cs_tls13_cert_iter *it, const unsigned char *body, long n)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L497)
+[source](../../../pkgs/crypto/tls13.cx#L549)
 
 ### cs_tls13_cert_next
 
@@ -1644,7 +1814,7 @@ int cs_tls13_cert_next(cs_tls13_cert_iter *it, const unsigned char **der, long *
 
 0 with *der pointing at the next certificate, 1 at the end of the chain, negative on a malformed one.
 
-[source](../../../pkgs/crypto/tls13.cx#L516)
+[source](../../../pkgs/crypto/tls13.cx#L568)
 
 ### cs_tls13_parse_cert_verify
 
@@ -1652,7 +1822,7 @@ int cs_tls13_cert_next(cs_tls13_cert_iter *it, const unsigned char **der, long *
 int cs_tls13_parse_cert_verify(const unsigned char *body, long n, cs_tls13_cv *cv)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L542)
+[source](../../../pkgs/crypto/tls13.cx#L594)
 
 ### cs_tls13_check_cert_verify
 
@@ -1660,7 +1830,7 @@ int cs_tls13_parse_cert_verify(const unsigned char *body, long n, cs_tls13_cv *c
 int cs_tls13_check_cert_verify(const cs_x509 *leaf, const cs_tls13_cv *cv, const unsigned char thash[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L573)
+[source](../../../pkgs/crypto/tls13.cx#L625)
 
 ### cs_tls13_client_start_identity
 
@@ -1668,7 +1838,7 @@ int cs_tls13_check_cert_verify(const cs_x509 *leaf, const cs_tls13_cv *cv, const
 int cs_tls13_client_start_identity(cs_tls13_client *c, const unsigned char priv[32], const unsigned char random[32], const cs_x509_identity *peer, long now, unsigned char *out, long cap, long *outlen)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L740)
+[source](../../../pkgs/crypto/tls13.cx#L798)
 
 ### cs_tls13_client_start_alpn
 
@@ -1676,7 +1846,20 @@ int cs_tls13_client_start_identity(cs_tls13_client *c, const unsigned char priv[
 int cs_tls13_client_start_alpn(cs_tls13_client *c, const unsigned char priv[32], const unsigned char random[32], const cs_x509_identity *peer, long now, const unsigned char *alpn, long alpnlen, unsigned char *out, long cap, long *outlen)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L748)
+[source](../../../pkgs/crypto/tls13.cx#L806)
+
+### cs_tls13_client_start_fallback
+
+```c
+int cs_tls13_client_start_fallback(cs_tls13_client *c, const unsigned char priv[32], const unsigned char random[32], const cs_x509_identity *peer, long now, const unsigned char *alpn, long alpnlen, unsigned char *out, long cap, long *outlen)
+```
+
+cs_tls13_client_start_alpn with a hello that also offers TLS 1.2 (crypto.tls12).  A server that
+speaks 1.3 still negotiates 1.3 from it; a 1.2 ServerHello makes cs_tls13_client_recv return
+CS_TLS13_RECV_TLS12 and leaves the client in CS_TLS13_TLS12, and the caller continues with
+cs_tls13_client_start_fallback's hello in cs_tls12_client_begin.
+
+[source](../../../pkgs/crypto/tls13.cx#L819)
 
 ### cs_tls13_client_alpn
 
@@ -1686,7 +1869,7 @@ long cs_tls13_client_alpn(const cs_tls13_client *c, const unsigned char **name)
 
 The negotiated ALPN protocol: its length and *NAME, or 0 when none was negotiated.
 
-[source](../../../pkgs/crypto/tls13.cx#L758)
+[source](../../../pkgs/crypto/tls13.cx#L829)
 
 ### cs_tls13_client_start
 
@@ -1694,7 +1877,7 @@ The negotiated ALPN protocol: its length and *NAME, or 0 when none was negotiate
 int cs_tls13_client_start(cs_tls13_client *c, const unsigned char priv[32], const unsigned char random[32], const char *sni, long snilen, long now, unsigned char *out, long cap, long *outlen)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L765)
+[source](../../../pkgs/crypto/tls13.cx#L836)
 
 ### cs_tls13_client_retry
 
@@ -1706,7 +1889,7 @@ The second ClientHello of a HelloRetryRequest: same random, same SNI, the key sh
 for.  The caller passes a fresh 32-byte seed; it becomes the x25519 private key or, for
 secp256r1, the reduced scalar of the ephemeral key.
 
-[source](../../../pkgs/crypto/tls13.cx#L775)
+[source](../../../pkgs/crypto/tls13.cx#L846)
 
 ### cs_tls13_client_recv
 
@@ -1718,7 +1901,7 @@ Feed one complete handshake message, header included.  0 means it was accepted a
 1 is the HelloRetryRequest case, where the caller must send the ClientHello built by
 cs_tls13_client_retry(); a negative errno means the connection is failed and stays failed.
 
-[source](../../../pkgs/crypto/tls13.cx#L946)
+[source](../../../pkgs/crypto/tls13.cx#L1026)
 
 ### cs_tls13_client_finished
 
@@ -1726,7 +1909,7 @@ cs_tls13_client_retry(); a negative errno means the connection is failed and sta
 int cs_tls13_client_finished(const cs_tls13_client *c, unsigned char out[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L961)
+[source](../../../pkgs/crypto/tls13.cx#L1041)
 
 ### Constants and types
 
@@ -1758,6 +1941,7 @@ int cs_tls13_client_finished(const cs_tls13_client *c, unsigned char out[CS_TLS1
 | `CS_TLS13_WAIT_FINISHED` | const | `CS_TLS13_WAIT_FINISHED = 5` |  |
 | `CS_TLS13_CONNECTED` | const | `CS_TLS13_CONNECTED = 6` |  |
 | `CS_TLS13_FAILED` | const | `CS_TLS13_FAILED = 7` |  |
+| `CS_TLS13_TLS12` | const | `CS_TLS13_TLS12 = 8` | the server chose TLS 1.2: crypto.tls12 continues |
 | `cs_tls13_client` | type | `typedef struct cs_tls13_client` | One connection. |
 
 ## crypto.x25519

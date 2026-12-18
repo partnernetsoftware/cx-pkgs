@@ -1,0 +1,637 @@
+#pragma cx module tls12
+#pragma cx use sha256
+#pragma cx use sha512
+#pragma cx use ct
+#pragma cx use gcm
+#pragma cx use x25519
+#pragma cx use p256
+#pragma cx use p256ct
+#pragma cx use bn
+#pragma cx use rsa
+#pragma cx use x509
+#pragma cx use tls13
+/* crypto/tls12 -- the TLS 1.2 (RFC 5246) client fallback of crypto.tls13: what a client needs when the
+   server it reached answers a TLS 1.3 ClientHello with a TLS 1.2 ServerHello.
+
+   The ClientHello is crypto.tls13's (cs_tls13_client_start_fallback): one hello offers TLS 1.3 first and
+   these TLS 1.2 suites after it, so a server that speaks 1.3 always negotiates 1.3, and this module only
+   runs when the server itself chose 1.2.  There is no second connection and no switch that forces 1.2.
+
+     suites      ECDHE-ECDSA and ECDHE-RSA with AES-128-GCM-SHA256 and AES-256-GCM-SHA384
+                 (0xc02b 0xc02f 0xc02c 0xc030); key exchange x25519 or secp256r1.
+     signatures  the ServerKeyExchange signature: ecdsa_secp256r1 with SHA-256/384/512 (a P-256 key),
+                 rsa_pkcs1 with SHA-256/384/512, rsa_pss_rsae_sha256; anything else is refused.
+     EMS         RFC 7627 extended master secret when the server echoes it; without it the RFC 5246
+                 master secret (this client never resumes or renegotiates, the cases EMS protects).
+     downgrade   a ServerHello random ending in "DOWNGRD" 01 or 00 (RFC 8446 sec.4.1.3) is refused:
+                 the server speaks 1.3 and something in the path removed it from our hello.
+     renegotiation  refused: renegotiation_info must be empty, and a HelloRequest is never answered.
+
+     cs_tls12_prf(sha384, secret, slen, label, seed, seedlen, out, n)   P_SHA256 / P_SHA384 (sec.5)
+     cs_tls12_downgrade(random32)             1 when the server random carries a downgrade sentinel
+     cs_tls12_keylen(suite) / cs_tls12_sha384(suite)
+     cs_tls12_record_seal(&keys, type, in, n, out, cap)
+     cs_tls12_record_open(&keys, rec, rlen, out, cap, &outlen)
+                                              AES-GCM records (RFC 5288): an 8-byte explicit nonce (the
+                                              sequence number) after the header, aad = seq || type ||
+                                              version || length.  The content type is the outer one.
+     cs_tls12_cert_begin(it, body, n) / cs_tls12_cert_next(it, &der, &derlen)
+                                              a strict reader over a TLS 1.2 Certificate message chain
+
+     cs_tls12_client_begin(c, hello, hellolen, peer, now, alpn, alpnlen)
+                                              take over from crypto.tls13 after it reported
+                                              CS_TLS13_RECV_TLS12: HELLO is the ClientHello that was sent
+                                              (message bytes, header included)
+     cs_tls12_client_recv(c, msg, n)          one handshake message: 0 accepted, 1 after
+                                              ServerHelloDone (send the client flight), negative failed
+     cs_tls12_client_flight(c, seed32, out, cap)   [empty Certificate] + ClientKeyExchange, as message
+                                              bytes to send in plaintext records; then the caller sends
+                                              ChangeCipherSpec and seals c->fin_msg with c->wr
+     cs_tls12_client_ccs(c)                   the server's ChangeCipherSpec arrived
+     cs_tls12_client_alpn(c, &name)           the server's ALPN choice (0: none)
+
+   What this is not: no CBC or RSA key transport suites, no ChaCha20 for 1.2, no P-384 keys, no
+   resumption, no client certificate (an empty Certificate answers a CertificateRequest). */
+
+enum {
+    CS_TLS12_ECDHE_ECDSA_AES128_GCM = 0xc02b,
+    CS_TLS12_ECDHE_ECDSA_AES256_GCM = 0xc02c,
+    CS_TLS12_ECDHE_RSA_AES128_GCM = 0xc02f,
+    CS_TLS12_ECDHE_RSA_AES256_GCM = 0xc030
+};
+enum {
+    CS_TLS12_HS_HELLO_REQUEST = 0,
+    CS_TLS12_HS_SERVER_HELLO = 2,
+    CS_TLS12_HS_CERTIFICATE = 11,
+    CS_TLS12_HS_SERVER_KEY_EXCHANGE = 12,
+    CS_TLS12_HS_CERTIFICATE_REQUEST = 13,
+    CS_TLS12_HS_SERVER_HELLO_DONE = 14,
+    CS_TLS12_HS_CLIENT_KEY_EXCHANGE = 16,
+    CS_TLS12_HS_FINISHED = 20
+};
+enum { CS_TLS12_MAX_PLAIN = 16384, CS_TLS12_TAG = 16, CS_TLS12_EXPLICIT = 8 };
+enum { CS_TLS12_MAX_CIPHERTEXT = 16384 + 2048 };
+enum { CS_TLS12_VERIFY = 12 };
+
+/* ---- hashes ------------------------------------------------------------------------------------ */
+
+static int cs_tls12_hmac384(const unsigned char *key, long klen, const unsigned char *a, long alen,
+                            const unsigned char *b, long blen, unsigned char out[48]) {
+    unsigned char k[128], pad[128], inner[48];
+    cs_sha512_t h;
+    long i;
+    for (i = 0; i < 128; i++) k[i] = 0;
+    if (klen > 128) {
+        if (cs_sha384(key, klen, k)) return -EINVAL;
+    } else for (i = 0; i < klen; i++) k[i] = key[i];
+    for (i = 0; i < 128; i++) pad[i] = (unsigned char)(k[i] ^ 0x36);
+    cs_sha384_init(&h);
+    cs_sha512_update(&h, pad, 128);
+    if (alen > 0) cs_sha512_update(&h, a, alen);
+    if (blen > 0) cs_sha512_update(&h, b, blen);
+    cs_sha384_final(&h, inner);
+    for (i = 0; i < 128; i++) pad[i] = (unsigned char)(k[i] ^ 0x5c);
+    cs_sha384_init(&h);
+    cs_sha512_update(&h, pad, 128);
+    cs_sha512_update(&h, inner, 48);
+    cs_sha384_final(&h, out);
+    cs_ct_wipe(k, 128);
+    cs_ct_wipe(pad, 128);
+    cs_ct_wipe(inner, 48);
+    return 0;
+}
+
+/* HMAC over A || B with SHA-256 or SHA-384; OUT holds 32 or 48 bytes. */
+static int cs_tls12_hmac(int sha384, const unsigned char *key, long klen, const unsigned char *a, long alen,
+                         const unsigned char *b, long blen, unsigned char *out) {
+    unsigned char buf[48 + 64 + 128];
+    long i, n = 0;
+    if (sha384) return cs_tls12_hmac384(key, klen, a, alen, b, blen, out);
+    if (alen + blen > (long)sizeof buf) return -EINVAL;
+    for (i = 0; i < alen; i++) buf[n++] = a[i];
+    for (i = 0; i < blen; i++) buf[n++] = b[i];
+    i = cs_hmac_sha256(key, klen, buf, n, out);
+    cs_ct_wipe(buf, n);
+    return (int)i;
+}
+
+/* PRF(secret, label, seed) = P_hash(secret, label || seed), RFC 5246 sec.5. */
+int cs_tls12_prf(int sha384, const unsigned char *secret, long slen, const char *label,
+                 const unsigned char *seed, long seedlen, unsigned char *out, long n) {
+    unsigned char ls[64 + 64 + 32], a[48], blk[48];
+    long ll = 0, lsn = 0, i, off = 0, hl = sha384 ? 48 : 32;
+    int r;
+    if (!secret || slen < 0 || !label || (!seed && seedlen) || seedlen < 0 || !out || n < 0) return -EINVAL;
+    while (label[ll] && ll < 64) ll++;
+    if (ll == 0 || ll >= 64 || seedlen > 96) return -EINVAL;
+    for (i = 0; i < ll; i++) ls[lsn++] = (unsigned char)label[i];
+    for (i = 0; i < seedlen; i++) ls[lsn++] = seed[i];
+    if ((r = cs_tls12_hmac(sha384, secret, slen, ls, lsn, 0, 0, a))) return r;      /* A(1) */
+    while (off < n) {
+        if ((r = cs_tls12_hmac(sha384, secret, slen, a, hl, ls, lsn, blk))) return r;
+        for (i = 0; i < hl && off < n; i++) out[off++] = blk[i];
+        if ((r = cs_tls12_hmac(sha384, secret, slen, a, hl, 0, 0, a))) return r;    /* A(i+1) */
+    }
+    cs_ct_wipe(a, 48);
+    cs_ct_wipe(blk, 48);
+    return 0;
+}
+
+/* RFC 8446 sec.4.1.3: "DOWNGRD" then 01 (the server negotiated 1.2) or 00 (1.1 or below). */
+int cs_tls12_downgrade(const unsigned char random[32]) {
+    static const unsigned char s[7] = {0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44};
+    long i;
+    if (!random) return 0;
+    for (i = 0; i < 7; i++) if (random[24 + i] != s[i]) return 0;
+    return random[31] == 0x01 || random[31] == 0x00;
+}
+
+int cs_tls12_keylen(int suite) {
+    if (suite == CS_TLS12_ECDHE_ECDSA_AES128_GCM || suite == CS_TLS12_ECDHE_RSA_AES128_GCM) return 16;
+    if (suite == CS_TLS12_ECDHE_ECDSA_AES256_GCM || suite == CS_TLS12_ECDHE_RSA_AES256_GCM) return 32;
+    return -ENOSYS; /* ENOSYS: refuse, a TLS 1.2 suite not implemented */
+}
+
+int cs_tls12_sha384(int suite) {
+    return suite == CS_TLS12_ECDHE_ECDSA_AES256_GCM || suite == CS_TLS12_ECDHE_RSA_AES256_GCM;
+}
+
+static int cs_tls12_suite_ecdsa(int suite) {
+    return suite == CS_TLS12_ECDHE_ECDSA_AES128_GCM || suite == CS_TLS12_ECDHE_ECDSA_AES256_GCM;
+}
+
+/* ---- record protection (RFC 5246 sec.6.2.3.3, RFC 5288) ----------------------------------------- */
+
+typedef struct {
+    int suite;
+    long keylen;
+    unsigned char key[32];
+    unsigned char salt[4];
+    unsigned long seq;
+} cs_tls12_keys;
+
+static void cs_tls12_put64(unsigned char *p, unsigned long v) {
+    long i;
+    for (i = 0; i < 8; i++) p[7 - i] = (unsigned char)(v >> (8 * i));
+}
+
+static void cs_tls12_aad(unsigned char aad[13], unsigned long seq, int type, long n) {
+    cs_tls12_put64(aad, seq);
+    aad[8] = (unsigned char)type;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    aad[11] = (unsigned char)(n >> 8);
+    aad[12] = (unsigned char)n;
+}
+
+/* One record of TYPE (20..23) carrying IN[0..n): header, explicit nonce, ciphertext, tag.  The explicit
+   nonce is the sequence number, so a (key, nonce) pair is never repeated. */
+long cs_tls12_record_seal(cs_tls12_keys *k, int type, const unsigned char *in, long n,
+                          unsigned char *out, long cap) {
+    unsigned char nonce[12], aad[13];
+    long i, total, len;
+    int r;
+    if (!k || !out || n < 0 || (n > 0 && !in)) return -EINVAL;
+    if (n > CS_TLS12_MAX_PLAIN) return -EMSGSIZE;
+    if (cs_tls12_keylen(k->suite) != k->keylen) return -EINVAL;
+    if (type < 20 || type > 23) return -EINVAL;
+    if (k->seq == ~0UL) return -EOVERFLOW;
+    len = CS_TLS12_EXPLICIT + n + CS_TLS12_TAG;
+    total = 5 + len;
+    if (total > cap) return -ENOBUFS;
+    out[0] = (unsigned char)type;
+    out[1] = 0x03;
+    out[2] = 0x03;
+    out[3] = (unsigned char)(len >> 8);
+    out[4] = (unsigned char)len;
+    cs_tls12_put64(out + 5, k->seq);
+    for (i = 0; i < 4; i++) nonce[i] = k->salt[i];
+    for (i = 0; i < 8; i++) nonce[4 + i] = out[5 + i];
+    for (i = n - 1; i >= 0; i--) out[5 + CS_TLS12_EXPLICIT + i] = in[i];   /* in may alias out */
+    cs_tls12_aad(aad, k->seq, type, n);
+    r = cs_gcm_seal(k->key, k->keylen, nonce, 12, aad, 13, out + 13, n, out + 13, out + 13 + n);
+    if (r) return r;
+    k->seq++;
+    return total;
+}
+
+/* 0 with the plaintext in OUT, -EBADMSG for a forged record.  Nothing is written before the tag checks. */
+int cs_tls12_record_open(cs_tls12_keys *k, const unsigned char *rec, long rlen, unsigned char *out, long cap,
+                         long *outlen) {
+    unsigned char nonce[12], aad[13];
+    long len, n, i;
+    int r;
+    if (outlen) *outlen = 0;
+    if (!k || !rec || !out) return -EINVAL;
+    if (rlen < 5 + CS_TLS12_EXPLICIT + CS_TLS12_TAG) return -EINVAL;
+    if (rec[0] < 20 || rec[0] > 23 || rec[1] != 0x03 || rec[2] != 0x03) return -EINVAL;
+    len = ((long)rec[3] << 8) | (long)rec[4];
+    if (len != rlen - 5 || len > CS_TLS12_MAX_CIPHERTEXT) return -EINVAL;
+    if (cs_tls12_keylen(k->suite) != k->keylen) return -EINVAL;
+    n = len - CS_TLS12_EXPLICIT - CS_TLS12_TAG;
+    if (n > CS_TLS12_MAX_PLAIN) return -EINVAL;
+    if (cap < n) return -ENOBUFS;
+    if (k->seq == ~0UL) return -EOVERFLOW;
+    for (i = 0; i < 4; i++) nonce[i] = k->salt[i];
+    for (i = 0; i < 8; i++) nonce[4 + i] = rec[5 + i];
+    cs_tls12_aad(aad, k->seq, rec[0], n);
+    r = cs_gcm_open(k->key, k->keylen, nonce, 12, aad, 13, rec + 13, n, out, rec + 13 + n);
+    if (r) return r;
+    k->seq++;
+    if (outlen) *outlen = n;
+    return 0;
+}
+
+/* ---- Certificate (RFC 5246 sec.7.4.2): a 3-byte list of 3-byte-length DER certificates ----------- */
+
+typedef struct {
+    const unsigned char *p;
+    const unsigned char *end;
+} cs_tls12_cert_iter;
+
+int cs_tls12_cert_begin(cs_tls12_cert_iter *it, const unsigned char *body, long n) {
+    long listlen;
+    if (!it || !body || n < 3) return -EINVAL;
+    listlen = ((long)body[0] << 16) | ((long)body[1] << 8) | (long)body[2];
+    if (listlen != n - 3) return -EINVAL;
+    it->p = body + 3;
+    it->end = body + n;
+    return 0;
+}
+
+/* 0 with *der set, 1 at the end of the chain, negative for a malformed one. */
+int cs_tls12_cert_next(cs_tls12_cert_iter *it, const unsigned char **der, long *derlen) {
+    long clen;
+    if (der) *der = 0;
+    if (derlen) *derlen = 0;
+    if (!it || !der || !derlen) return -EINVAL;
+    if (it->p >= it->end) return 1;
+    if (it->end - it->p < 3) return -EINVAL;
+    clen = ((long)it->p[0] << 16) | ((long)it->p[1] << 8) | (long)it->p[2];
+    if (clen <= 0 || clen > it->end - it->p - 3) return -EINVAL;
+    *der = it->p + 3;
+    *derlen = clen;
+    it->p += 3 + clen;
+    return 0;
+}
+
+/* ---- client state machine ------------------------------------------------------------------------ */
+
+enum {
+    CS_TLS12_START = 0,
+    CS_TLS12_WAIT_SERVER_HELLO = 1,
+    CS_TLS12_WAIT_CERTIFICATE = 2,
+    CS_TLS12_WAIT_KEY_EXCHANGE = 3,
+    CS_TLS12_WAIT_HELLO_DONE = 4,
+    CS_TLS12_SEND_FLIGHT = 5,
+    CS_TLS12_WAIT_CCS = 6,
+    CS_TLS12_WAIT_FINISHED = 7,
+    CS_TLS12_CONNECTED = 8,
+    CS_TLS12_FAILED = 9
+};
+
+typedef struct {
+    int state;
+    int suite;
+    int ems;                               /* the server echoed extended_master_secret */
+    int cert_req;                          /* answer with an empty Certificate */
+    long now;
+    cs_x509_identity peer;
+    unsigned char crandom[32], srandom[32];
+    cs_sha256_t h256;                      /* the transcript, both hashes until the suite is known */
+    cs_sha512_t h384;
+    int group;                             /* 0x001d or 0x0017 */
+    unsigned char spub[65];                /* the server's ECDHE share */
+    long spublen;
+    unsigned char leaf[CS_TLS13_MAX_CERT];
+    long leaflen;
+    cs_x509 cert;
+    unsigned char master[48];
+    cs_tls12_keys rd, wr;
+    unsigned char fin_msg[4 + CS_TLS12_VERIFY];   /* the client Finished message, to seal after CCS */
+    unsigned char alpn[CS_TLS13_ALPN_MAX];
+    long alpnlen;
+    unsigned char alpn_sel[255];
+    long alpn_sel_len;
+} cs_tls12_client;
+
+static int cs_tls12_failed(cs_tls12_client *c, int rc) {
+    if (c) c->state = CS_TLS12_FAILED;
+    return rc ? rc : -EPROTO;
+}
+
+static void cs_tls12_add(cs_tls12_client *c, const unsigned char *p, long n) {
+    cs_sha256_update(&c->h256, p, n);
+    cs_sha512_update(&c->h384, p, n);
+}
+
+/* The transcript hash so far, for the negotiated suite; its length. */
+static long cs_tls12_thash(const cs_tls12_client *c, unsigned char out[48]) {
+    if (cs_tls12_sha384(c->suite)) {
+        cs_sha512_t h = c->h384;
+        cs_sha384_final(&h, out);
+        return 48;
+    } else {
+        cs_sha256_t h = c->h256;
+        cs_sha256_final(&h, out);
+        return 32;
+    }
+}
+
+int cs_tls12_client_begin(cs_tls12_client *c, const unsigned char *hello, long hellolen,
+                          const cs_x509_identity *peer, long now, const unsigned char *alpn, long alpnlen) {
+    long i;
+    if (!c || !hello || hellolen < 4 + 2 + 32 || hello[0] != 1 || !cs_x509_identity_valid(peer)) return -EINVAL;
+    if (alpnlen < 0 || alpnlen > CS_TLS13_ALPN_MAX || (alpnlen > 0 && !alpn)) return -EINVAL;
+    c->state = CS_TLS12_WAIT_SERVER_HELLO;
+    c->suite = 0;
+    c->ems = 0;
+    c->cert_req = 0;
+    c->now = now;
+    c->peer = *peer;
+    c->group = 0;
+    c->spublen = 0;
+    c->leaflen = 0;
+    c->alpn_sel_len = 0;
+    for (i = 0; i < alpnlen; i++) c->alpn[i] = alpn[i];
+    c->alpnlen = alpnlen;
+    for (i = 0; i < 32; i++) c->crandom[i] = hello[6 + i];
+    cs_sha256_init(&c->h256);
+    cs_sha384_init(&c->h384);
+    cs_tls12_add(c, hello, hellolen);
+    return 0;
+}
+
+static int cs_tls12_on_server_hello(cs_tls12_client *c, const unsigned char *msg, long n) {
+    const unsigned char *p = msg + 4, *end = msg + n;
+    long sidlen, extlen, i;
+    int seen_reneg = 0, seen_alpn = 0, seen_ems = 0;
+    if (msg[0] != CS_TLS12_HS_SERVER_HELLO || n < 4 + 2 + 32 + 1 + 2 + 1) return cs_tls12_failed(c, -EPROTO);
+    if (p[0] != 0x03 || p[1] != 0x03) return cs_tls12_failed(c, -EPROTO);      /* TLS 1.2 only */
+    for (i = 0; i < 32; i++) c->srandom[i] = p[2 + i];
+    if (cs_tls12_downgrade(c->srandom)) return cs_tls12_failed(c, -EPROTO);    /* a 1.3 server talked down */
+    p += 34;
+    sidlen = *p++;
+    if (sidlen > 32 || sidlen > end - p) return cs_tls12_failed(c, -EPROTO);
+    p += sidlen;
+    if (end - p < 3) return cs_tls12_failed(c, -EPROTO);
+    c->suite = ((int)p[0] << 8) | (int)p[1];
+    p += 2;
+    if (cs_tls12_keylen(c->suite) < 0) return cs_tls12_failed(c, -EPROTO);    /* a suite we did not offer */
+    if (*p++ != 0) return cs_tls12_failed(c, -EPROTO);
+    if (p < end) {
+        if (end - p < 2) return cs_tls12_failed(c, -EPROTO);
+        extlen = ((long)p[0] << 8) | (long)p[1];
+        p += 2;
+        if (extlen != end - p) return cs_tls12_failed(c, -EPROTO);
+        while (p < end) {
+            long type, len;
+            if (end - p < 4) return cs_tls12_failed(c, -EPROTO);
+            type = ((long)p[0] << 8) | (long)p[1];
+            len = ((long)p[2] << 8) | (long)p[3];
+            p += 4;
+            if (len > end - p) return cs_tls12_failed(c, -EPROTO);
+            if (type == 0xff01) {                               /* renegotiation_info: empty */
+                if (seen_reneg || len != 1 || p[0] != 0) return cs_tls12_failed(c, -EPROTO);
+                seen_reneg = 1;
+            } else if (type == 0x0017) {                        /* extended_master_secret */
+                if (seen_ems || len != 0) return cs_tls12_failed(c, -EPROTO);
+                seen_ems = 1;
+            } else if (type == 0x0010) {                        /* ALPN: one name we offered */
+                long nl, k, j;
+                int found = 0;
+                if (seen_alpn || len < 4) return cs_tls12_failed(c, -EPROTO);
+                if ((((long)p[0] << 8) | (long)p[1]) != len - 2 || (long)p[2] != len - 3)
+                    return cs_tls12_failed(c, -EPROTO);
+                seen_alpn = 1;
+                nl = len - 3;
+                for (j = 0; j < c->alpnlen && !found; j += 1 + (long)c->alpn[j]) {
+                    if ((long)c->alpn[j] != nl) continue;
+                    for (k = 0; k < nl && c->alpn[j + 1 + k] == p[3 + k]; k++) {}
+                    found = k == nl;
+                }
+                if (!found) return cs_tls12_failed(c, -EPROTO);
+                for (k = 0; k < nl; k++) c->alpn_sel[k] = p[3 + k];
+                c->alpn_sel_len = nl;
+            } else if (type == 0x002b || type == 0x0033 || type == 0x0029) {
+                return cs_tls12_failed(c, -EPROTO);             /* TLS 1.3 extensions in a 1.2 hello */
+            }
+            p += len;
+        }
+    }
+    c->ems = seen_ems;
+    cs_tls12_add(c, msg, n);
+    c->state = CS_TLS12_WAIT_CERTIFICATE;
+    return 0;
+}
+
+/* The leaf is parsed and its dates and name checked here, as crypto.tls13 does; the chain to a trusted
+   root is the caller's (http.tlsconn runs the same verifier for both versions). */
+static int cs_tls12_on_certificate(cs_tls12_client *c, const unsigned char *msg, long n) {
+    cs_tls12_cert_iter it;
+    const unsigned char *der;
+    long derlen, i;
+    if (msg[0] != CS_TLS12_HS_CERTIFICATE) return cs_tls12_failed(c, -EPROTO);
+    if (cs_tls12_cert_begin(&it, msg + 4, n - 4)) return cs_tls12_failed(c, -EPROTO);
+    if (cs_tls12_cert_next(&it, &der, &derlen) != 0 || derlen > CS_TLS13_MAX_CERT) return cs_tls12_failed(c, -EPROTO);
+    for (i = 0; i < derlen; i++) c->leaf[i] = der[i];
+    c->leaflen = derlen;
+    if (cs_x509_parse(c->leaf, c->leaflen, &c->cert)) return cs_tls12_failed(c, -EPROTO);
+    if (!cs_x509_valid_at(&c->cert, c->now)) return cs_tls12_failed(c, -EPROTO);
+    if (!cs_x509_match_identity(&c->cert, &c->peer)) return cs_tls12_failed(c, -EPROTO);
+    if (cs_tls12_suite_ecdsa(c->suite) ? !c->cert.is_ec256 : !c->cert.is_rsa) return cs_tls12_failed(c, -EPROTO);
+    cs_tls12_add(c, msg, n);
+    c->state = CS_TLS12_WAIT_KEY_EXCHANGE;
+    return 0;
+}
+
+/* The ServerKeyExchange signature over client_random || server_random || params (RFC 8422 sec.5.4). */
+int cs_tls12_check_ske_sig(const cs_x509 *leaf, int sigalg, const unsigned char *crandom,
+                           const unsigned char *srandom, const unsigned char *params, long plen,
+                           const unsigned char *sig, long siglen) {
+    unsigned char digest[64];
+    long dlen;
+    int hash = sigalg >> 8, r;
+    if (!leaf || !crandom || !srandom || !params || !sig || plen <= 0 || plen > 200) return -EINVAL;
+    if (sigalg == 0x0804) hash = 4;
+    if (hash == 4) {
+        cs_sha256_t h;
+        cs_sha256_init(&h);
+        cs_sha256_update(&h, crandom, 32);
+        cs_sha256_update(&h, srandom, 32);
+        cs_sha256_update(&h, params, plen);
+        cs_sha256_final(&h, digest);
+        dlen = 32;
+    } else if (hash == 5 || hash == 6) {
+        cs_sha512_t h;
+        if (hash == 5) cs_sha384_init(&h); else cs_sha512_init(&h);
+        cs_sha512_update(&h, crandom, 32);
+        cs_sha512_update(&h, srandom, 32);
+        cs_sha512_update(&h, params, plen);
+        if (hash == 5) cs_sha384_final(&h, digest); else cs_sha512_final(&h, digest);
+        dlen = hash == 5 ? 48 : 64;
+    } else return -ENOSYS; /* ENOSYS: refuse, a signature hash we did not offer */
+    if (sigalg == 0x0403 || sigalg == 0x0503 || sigalg == 0x0603) {
+        cs_p256_t ec;
+        cs_p256_pt q;
+        if (!leaf->is_ec256 || !leaf->ec_point) return -EINVAL;
+        if (cs_p256_init(&ec)) return -EINVAL;
+        if (cs_p256_point_parse(&ec, leaf->ec_point, leaf->ec_pointlen, &q)) return -EINVAL;
+        /* ECDSA uses the leftmost 256 bits of a longer digest (FIPS 186-4 sec.6.4) */
+        return cs_p256_verify(&ec, &q, digest, sig, siglen);
+    }
+    if (sigalg == 0x0401 || sigalg == 0x0501 || sigalg == 0x0601 || sigalg == 0x0804) {
+        if (!leaf->is_rsa) return -EINVAL;
+        r = sigalg == 0x0804 ?
+            cs_rsa_verify_pss_sha256_limited(&leaf->rsa_n, &leaf->rsa_e, digest, sig, siglen,
+                                             CS_TLS13_CV_RSA_WORK_LIMIT) :
+            cs_rsa_verify_pkcs1_v15_limited(&leaf->rsa_n, &leaf->rsa_e, digest, dlen, sig, siglen,
+                                            CS_TLS13_CV_RSA_WORK_LIMIT);
+        return r == CS_RSA_ERR_WORK_LIMIT ? CS_TLS13_ERR_CV_WORK_LIMIT : r;
+    }
+    return -ENOSYS; /* ENOSYS: refuse, a signature algorithm we did not offer */
+}
+
+static int cs_tls12_on_ske(cs_tls12_client *c, const unsigned char *msg, long n) {
+    const unsigned char *b = msg + 4;
+    long bn = n - 4, kl, plen, siglen, i;
+    int group, sigalg, r;
+    if (msg[0] != CS_TLS12_HS_SERVER_KEY_EXCHANGE) return cs_tls12_failed(c, -EPROTO);
+    if (bn < 4 || b[0] != 3) return cs_tls12_failed(c, -EPROTO);              /* named_curve */
+    group = ((int)b[1] << 8) | (int)b[2];
+    kl = b[3];
+    if (group == 0x001d ? kl != 32 : group == 0x0017 ? kl != 65 || bn < 5 || b[4] != 0x04 : 1)
+        return cs_tls12_failed(c, -EPROTO);                                     /* a group we did not offer */
+    plen = 4 + kl;
+    if (bn < plen + 4) return cs_tls12_failed(c, -EPROTO);
+    sigalg = ((int)b[plen] << 8) | (int)b[plen + 1];
+    siglen = ((long)b[plen + 2] << 8) | (long)b[plen + 3];
+    if (siglen != bn - plen - 4 || siglen <= 0) return cs_tls12_failed(c, -EPROTO);
+    if (cs_tls12_suite_ecdsa(c->suite) ? (sigalg & 0xff) != 0x03 : (sigalg & 0xff) == 0x03)
+        return cs_tls12_failed(c, -EPROTO);                                     /* key type and suite differ */
+    r = cs_tls12_check_ske_sig(&c->cert, sigalg, c->crandom, c->srandom, b, plen, b + plen + 4, siglen);
+    if (r) return cs_tls12_failed(c, r);
+    c->group = group;
+    for (i = 0; i < kl; i++) c->spub[i] = b[4 + i];
+    c->spublen = kl;
+    cs_tls12_add(c, msg, n);
+    c->state = CS_TLS12_WAIT_HELLO_DONE;
+    return 0;
+}
+
+static int cs_tls12_on_hello_done(cs_tls12_client *c, const unsigned char *msg, long n) {
+    if (msg[0] == CS_TLS12_HS_CERTIFICATE_REQUEST && !c->cert_req) {
+        c->cert_req = 1;                                     /* answered with an empty Certificate */
+        cs_tls12_add(c, msg, n);
+        return 0;
+    }
+    if (msg[0] != CS_TLS12_HS_SERVER_HELLO_DONE || n != 4) return cs_tls12_failed(c, -EPROTO);
+    cs_tls12_add(c, msg, n);
+    c->state = CS_TLS12_SEND_FLIGHT;
+    return 1;
+}
+
+static int cs_tls12_on_finished(cs_tls12_client *c, const unsigned char *msg, long n) {
+    unsigned char th[48], want[CS_TLS12_VERIFY];
+    long hl;
+    int r;
+    if (msg[0] != CS_TLS12_HS_FINISHED || n != 4 + CS_TLS12_VERIFY) return cs_tls12_failed(c, -EPROTO);
+    hl = cs_tls12_thash(c, th);
+    r = cs_tls12_prf(cs_tls12_sha384(c->suite), c->master, 48, "server finished", th, hl, want, CS_TLS12_VERIFY);
+    if (r) return cs_tls12_failed(c, r);
+    if (!cs_ct_eq(want, msg + 4, CS_TLS12_VERIFY)) return cs_tls12_failed(c, -EBADMSG);
+    cs_tls12_add(c, msg, n);
+    c->state = CS_TLS12_CONNECTED;
+    return 0;
+}
+
+/* One complete handshake message, header included: 0 accepted, 1 after ServerHelloDone (call
+   cs_tls12_client_flight), a negative errno failed (and the client stays failed). */
+int cs_tls12_client_recv(cs_tls12_client *c, const unsigned char *msg, long n) {
+    long framed;
+    if (!c || !msg || n < 4) return -EINVAL;
+    framed = cs_tls13_message(msg, n);
+    if (framed < 0 || framed != n) return -EINVAL;
+    if (c->state == CS_TLS12_WAIT_SERVER_HELLO) return cs_tls12_on_server_hello(c, msg, n);
+    if (c->state == CS_TLS12_WAIT_CERTIFICATE) return cs_tls12_on_certificate(c, msg, n);
+    if (c->state == CS_TLS12_WAIT_KEY_EXCHANGE) return cs_tls12_on_ske(c, msg, n);
+    if (c->state == CS_TLS12_WAIT_HELLO_DONE) return cs_tls12_on_hello_done(c, msg, n);
+    if (c->state == CS_TLS12_WAIT_FINISHED) return cs_tls12_on_finished(c, msg, n);
+    return cs_tls12_failed(c, -EPROTO);
+}
+
+/* The client's second flight.  SEED is 32 bytes of fresh entropy: the x25519 private key, or the
+   secp256r1 scalar (a seed outside [1, n-1] is refused; the caller draws again).  Writes the handshake
+   messages to send in plaintext records to OUT and returns their length; derives the master secret and
+   both key sets and leaves the client Finished message in c->fin_msg. */
+long cs_tls12_client_flight(cs_tls12_client *c, const unsigned char seed[32], unsigned char *out, long cap) {
+    unsigned char pub[65], shared[32], th[48], seeds[64], kb[2 * 32 + 2 * 4];
+    long publen, n = 0, hl, i, kl;
+    int r, s384;
+    if (!c || !seed || !out) return -EINVAL;
+    if (c->state != CS_TLS12_SEND_FLIGHT) return -EPROTO;
+    if (c->group == 0x001d) {
+        if ((r = cs_x25519_base(seed, pub))) return cs_tls12_failed(c, r);
+        if ((r = cs_x25519(seed, c->spub, shared))) return cs_tls12_failed(c, r);
+        publen = 32;
+    } else {
+        if ((r = cs_p256ct_pubkey(seed, pub))) return r;                     /* not failed: draw again */
+        if ((r = cs_p256ct_ecdh(seed, c->spub, c->spublen, shared))) return cs_tls12_failed(c, r);
+        publen = 65;
+    }
+    if (cap < (c->cert_req ? 7 : 0) + 4 + 1 + publen) return -ENOBUFS;
+    if (c->cert_req) {                                       /* Certificate with an empty list */
+        out[n++] = CS_TLS12_HS_CERTIFICATE;
+        out[n++] = 0; out[n++] = 0; out[n++] = 3;
+        out[n++] = 0; out[n++] = 0; out[n++] = 0;
+    }
+    out[n++] = CS_TLS12_HS_CLIENT_KEY_EXCHANGE;
+    out[n++] = 0;
+    out[n++] = 0;
+    out[n++] = (unsigned char)(1 + publen);
+    out[n++] = (unsigned char)publen;
+    for (i = 0; i < publen; i++) out[n++] = pub[i];
+    cs_tls12_add(c, out, n);
+    s384 = cs_tls12_sha384(c->suite);
+    if (c->ems) {
+        hl = cs_tls12_thash(c, th);                          /* session_hash through ClientKeyExchange */
+        r = cs_tls12_prf(s384, shared, 32, "extended master secret", th, hl, c->master, 48);
+    } else {
+        for (i = 0; i < 32; i++) { seeds[i] = c->crandom[i]; seeds[32 + i] = c->srandom[i]; }
+        r = cs_tls12_prf(s384, shared, 32, "master secret", seeds, 64, c->master, 48);
+    }
+    cs_ct_wipe(shared, 32);
+    if (r) return cs_tls12_failed(c, r);
+    for (i = 0; i < 32; i++) { seeds[i] = c->srandom[i]; seeds[32 + i] = c->crandom[i]; }
+    kl = cs_tls12_keylen(c->suite);
+    if ((r = cs_tls12_prf(s384, c->master, 48, "key expansion", seeds, 64, kb, 2 * kl + 8)))
+        return cs_tls12_failed(c, r);
+    c->wr.suite = c->rd.suite = c->suite;
+    c->wr.keylen = c->rd.keylen = kl;
+    c->wr.seq = c->rd.seq = 0;
+    for (i = 0; i < kl; i++) { c->wr.key[i] = kb[i]; c->rd.key[i] = kb[kl + i]; }
+    for (i = 0; i < 4; i++) { c->wr.salt[i] = kb[2 * kl + i]; c->rd.salt[i] = kb[2 * kl + 4 + i]; }
+    cs_ct_wipe(kb, (long)sizeof kb);
+    hl = cs_tls12_thash(c, th);
+    c->fin_msg[0] = CS_TLS12_HS_FINISHED;
+    c->fin_msg[1] = 0; c->fin_msg[2] = 0; c->fin_msg[3] = CS_TLS12_VERIFY;
+    if ((r = cs_tls12_prf(s384, c->master, 48, "client finished", th, hl, c->fin_msg + 4, CS_TLS12_VERIFY)))
+        return cs_tls12_failed(c, r);
+    cs_tls12_add(c, c->fin_msg, 4 + CS_TLS12_VERIFY);
+    c->state = CS_TLS12_WAIT_CCS;
+    return n;
+}
+
+int cs_tls12_client_ccs(cs_tls12_client *c) {
+    if (!c) return -EINVAL;
+    if (c->state != CS_TLS12_WAIT_CCS) return cs_tls12_failed(c, -EPROTO);
+    c->state = CS_TLS12_WAIT_FINISHED;
+    return 0;
+}
+
+long cs_tls12_client_alpn(const cs_tls12_client *c, const unsigned char **name) {
+    if (name) *name = 0;
+    if (!c || c->alpn_sel_len <= 0) return 0;
+    if (name) *name = c->alpn_sel;
+    return c->alpn_sel_len;
+}

@@ -7,7 +7,7 @@ A function's doc is the comment block directly above its definition; the first s
 its summary. Machine index for search: [`index.tsv`](index.tsv). Searchable online at
 https://openc99.com/docs/.
 
-Totals: 48 packages, 241 modules, 2056 functions, 897 with a doc comment.
+Totals: 48 packages, 242 modules, 2072 functions, 907 with a doc comment.
 
 | Package | Modules | Functions | Documented |
 | --- | --- | --- | --- |
@@ -17,7 +17,7 @@ Totals: 48 packages, 241 modules, 2056 functions, 897 with a doc comment.
 | [pkgs/bits](pkgs/bits.md) | 1 | 12 | 2 |
 | [pkgs/cli](pkgs/cli.md) | 1 | 5 | 4 |
 | [pkgs/col](pkgs/col.md) | 2 | 12 | 0 |
-| [pkgs/crypto](pkgs/crypto.md) | 27 | 179 | 49 |
+| [pkgs/crypto](pkgs/crypto.md) | 28 | 194 | 58 |
 | [pkgs/dbus](pkgs/dbus.md) | 1 | 17 | 8 |
 | [pkgs/fmt](pkgs/fmt.md) | 1 | 2 | 2 |
 | [pkgs/font](pkgs/font.md) | 5 | 34 | 33 |
@@ -25,7 +25,7 @@ Totals: 48 packages, 241 modules, 2056 functions, 897 with a doc comment.
 | [pkgs/fsxplus](pkgs/fsxplus.md) | 1 | 5 | 0 |
 | [pkgs/glob](pkgs/glob.md) | 2 | 10 | 6 |
 | [pkgs/gui](pkgs/gui.md) | 3 | 63 | 57 |
-| [pkgs/http](pkgs/http.md) | 10 | 81 | 40 |
+| [pkgs/http](pkgs/http.md) | 10 | 82 | 41 |
 | [pkgs/ignore](pkgs/ignore.md) | 1 | 8 | 0 |
 | [pkgs/json](pkgs/json.md) | 1 | 34 | 6 |
 | [pkgs/kv](pkgs/kv.md) | 1 | 24 | 3 |

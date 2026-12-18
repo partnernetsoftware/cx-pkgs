@@ -1,0 +1,288 @@
+/* pkgs/http/check-https-tls12.cx -- the TLS 1.2 fallback of http.httpc / http.tlsconn against the in-tree
+ * TLS 1.2-only peer (pkgs/http/fixtures/tls12-peer.cx), and TLS 1.3 still chosen by a 1.3 server (the
+ * in-tree TLS 1.3 peer, pkgs/http/fixtures/tls-peer.cx), on 127.0.0.1, on every target.
+ *
+ * Fixtures: pkgs/http/fixtures/tls/tls12 (ca.pem, ec.pem, rsa.pem, TEST-ONLY keys) and, for the 1.3 peer,
+ * pkgs/http/fixtures/tls/identity (cn-ip.pem).
+ *
+ * Accepted (status 200, the reply body; the peer's HELLO line names what was negotiated):
+ *   rsa-aes128        ECDHE-RSA-AES128-GCM-SHA256, x25519, rsa_pkcs1_sha256, EMS
+ *   rsa-aes256-pss    ECDHE-RSA-AES256-GCM-SHA384 (the SHA-384 PRF), rsa_pss_rsae_sha256
+ *   rsa-sha384        rsa_pkcs1_sha384
+ *   rsa-sha512-noems  rsa_pkcs1_sha512, a server without extended master secret
+ *   ec-aes128         ECDHE-ECDSA-AES128-GCM-SHA256, ecdsa_secp256r1_sha256
+ *   ec-aes256-p256    ECDHE-ECDSA-AES256-GCM-SHA384 over secp256r1
+ *   ec-certreq        ecdsa with SHA-384, and a CertificateRequest answered with no certificate
+ *   pin-only          no CA, the SHA-256 pin of rsa.pem
+ * Refused, and no request reaches the peer:
+ *   downgrade-v12     the server random ends in "DOWNGRD" 01 (RFC 8446 sec.4.1.3): HC_ETLS
+ *   downgrade-v11     ... "DOWNGRD" 00: HC_ETLS
+ *   bad-signature     a ServerKeyExchange signature that does not verify: HC_ETLS
+ *   bad-finished      a server Finished that does not verify: HC_ETLS
+ *   untrusted         a chain to a root the client does not trust (identity/ca.pem): HC_ETLS_CHAIN
+ *   pin-mismatch      the pin of ec.pem against rsa.pem: HC_ETLS_PIN
+ * Version (http.tlsconn directly, hc_tls_version):
+ *   version-12        the 1.2 peer: 0x0303, and the peer saw TLS 1.3 offered first in the same hello
+ *   version-13        the 1.3 peer (cn-ip.pem): 0x0304 -- the fallback hello never talks a 1.3 server down
+ */
+#pragma cx use http.httpc
+#pragma cx use http.tlsconn
+#pragma cx use http.x509chain
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.netnb
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use testx.check
+#pragma cx use crypto.b64
+#pragma cx use crypto.sha256
+#pragma cx use crypto.x509
+
+static const char g_set[] = "pkgs/http/fixtures/tls/tls12";
+static const char body[] = "peer body\n";
+static char peer12[4096], peer13[4096], reply_path[4096], trace_path[4096];
+
+static int pem_pin(const char *path, char hex[65]) {
+    size_t len;
+    char *raw = cx_read(path, &len), b64[4096];
+    unsigned char der[3072], md[32];
+    const char *p = raw ? strstr(raw, "-----BEGIN CERTIFICATE-----") : 0, *e = p ? strstr(p, "-----END") : 0;
+    long n = 0, dn;
+    if (!e) { free(raw); return 0; }
+    for (p += 27; p < e && n < (long)sizeof b64; p++) if (*p != '\n' && *p != '\r') b64[n++] = *p;
+    free(raw);
+    dn = cs_b64_decode(b64, n, der, sizeof der);
+    if (dn <= 0) return 0;
+    cs_sha256(der, dn, md);
+    for (int i = 0; i < 32; i++) { hex[2 * i] = "0123456789ABCDEF"[md[i] >> 4]; hex[2 * i + 1] = "0123456789ABCDEF"[md[i] & 15]; }
+    hex[64] = 0;
+    return 1;
+}
+
+/* Append what the peer wrote to FD to BUF[*N..CAP), until a newline after the first *N bytes (LINE) or,
+   without LINE, until nothing more comes; polls until UNTIL (sy_now_ms). Drops CR. */
+static void peer_read(int fd, char *buf, long cap, long *n, int line, long until) {
+    long from = *n;
+    for (;;) {
+        long got = *n < cap - 1 ? sy_read(fd, buf + *n, cap - 1 - *n) : 0, w = *n;
+        if (got > 0) {
+            for (long i = *n; i < *n + got; i++) if (buf[i] != '\r') buf[w++] = buf[i];
+            *n = w; buf[w] = 0;
+            continue;
+        }
+        if ((line && strchr(buf + from, '\n')) || (!line && got == 0) || *n >= cap - 1 || sy_now_ms() >= until) return;
+        sy_sleep_ms(5);
+    }
+}
+
+static const char *flat(const char *s, char *out, long cap) {
+    long i = 0;
+    for (; s[i] && i < cap - 1; i++) out[i] = s[i] == '\n' ? '|' : s[i];
+    out[i] = 0;
+    return out;
+}
+
+typedef struct { int status, heads; long bytes; int bad; } Capture;
+
+static int on_head(int status, const char *data, long len, void *arg) {
+    Capture *c = arg;
+    c->heads++;
+    c->status = status;
+    return 0;
+}
+
+static int on_body(const char *data, long len, void *arg) {
+    Capture *c = arg;
+    if (len > (long)sizeof body - 1 - c->bytes || memcmp(data, body + c->bytes, len)) { c->bad = 1; return 1; }
+    c->bytes += len;
+    return 0;
+}
+
+typedef struct {
+    int rfd;
+    sy_child_t child;
+    char events[4096];
+    long en;
+    int port;
+} Peer;
+
+/* Start EXE with ARGV (0-terminated, from argv[1]); 0 once it said its PORT. */
+static int peer_start(Peer *p, char **av) {
+    sy_spawn_t sp;
+    memset(p, 0, sizeof *p);
+    p->rfd = -1;
+    sy_spawn_init(&sp);
+    sp.argv = av; sp.flags |= SY_SPAWN_ERR_TO_OUT; sp.deadline_ms = 30000;
+    sp.out_fd = sy_open(trace_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    p->rfd = sy_open(trace_path, O_RDONLY, 0);
+    int src = sp.out_fd < 0 ? sp.out_fd : p->rfd < 0 ? p->rfd : sy_proc_spawn(&sp, &p->child);
+    if (sp.out_fd >= 0) sy_close(sp.out_fd);
+    if (src) {
+        if (p->rfd >= 0) sy_close(p->rfd);
+        p->rfd = -1;
+        return -1;
+    }
+    peer_read(p->rfd, p->events, sizeof p->events, &p->en, 1, sy_now_ms() + 8000);
+    p->port = strncmp(p->events, "PORT ", 5) ? -1 : atoi(p->events + 5);
+    return p->port > 0 ? 0 : -1;
+}
+
+/* Wait for the peer; its exit status (or -1), all its lines in p->events. */
+static int peer_end(Peer *p) {
+    sy_exit_t st;
+    int waited = sy_proc_wait(&p->child, &st);
+    peer_read(p->rfd, p->events, sizeof p->events, &p->en, 0, 0);
+    sy_close(p->rfd);
+    return !waited && st.exited ? st.code : -1;
+}
+
+/* One httpc case against the 1.2 peer: --cert CERT --key KEY plus EXTRA (up to 6 words); fetch
+   https://localhost:PORT/ trusting CA (or pinning PIN); compare rc with WANT. A success needs the body,
+   REQUEST, and every space-separated word of EXPECT in the HELLO line; a refusal no REQUEST. */
+static void run_case(const char *name, const char *cert, const char *key, const char *const *extra,
+                     const char *ca_pem, const char *pin, int want, const char *expect) {
+    char certp[4096], keyp[4096], ca[4096], url[128], err[400] = {0}, one[400];
+    char *av[24];
+    int k = 0, rc = -999;
+    Peer peer;
+    Capture cap = {0};
+    if (!tk_ok(!cx_path_join(certp, sizeof certp, g_set, cert) && !cx_path_join(keyp, sizeof keyp, g_set, key) &&
+               (!ca_pem || !cx_path_join(ca, sizeof ca, ca_pem[0] == '/' || strchr(ca_pem, '/') ? "." : g_set, ca_pem)),
+               "paths")) return;
+    av[k++] = peer12; av[k++] = "--cert"; av[k++] = certp; av[k++] = "--key"; av[k++] = keyp;
+    av[k++] = "--host"; av[k++] = "127.0.0.1"; av[k++] = "--reply"; av[k++] = reply_path;
+    av[k++] = "--accept-ms"; av[k++] = "8000";
+    for (int i = 0; extra && extra[i] && k < 22; i++) av[k++] = (char *)extra[i];
+    av[k] = 0;
+    if (!tk_ok(peer_start(&peer, av) == 0, "peer-start")) {
+        sy_printf("INFO\thttps-tls12.peer-start\t%s said [%s]\n", name, flat(peer.events, one, 200));
+        if (peer.rfd >= 0) peer_end(&peer);
+        return;
+    }
+    if (!cx_fmt(url, sizeof url, "https://localhost:%d/reply", peer.port)) {
+        HcReq req = {0};
+        const char *pins[] = {pin};
+        req.url = url; req.resolved_ip = "127.0.0.1"; req.ca_pem_path = ca_pem ? ca : 0;
+        if (pin) { req.tls_pins = pins; req.npins = 1; }
+        req.conn_ms = req.hdr_ms = req.idle_ms = 8000;
+        rc = hc_stream_ex(&req, 0, on_head, on_body, &cap, err, sizeof err);
+    }
+    int code = peer_end(&peer);
+    int request = strstr(peer.events, "\nREQUEST n=1 ") != 0;
+    int ok = rc == want;
+    if (want == 0) {
+        const char *hello = strstr(peer.events, "\nHELLO n=1 ");
+        const char *eol = hello ? strchr(hello + 1, '\n') : 0;
+        ok = ok && code == 0 && cap.status == 200 && cap.heads == 1 && !cap.bad && cap.bytes == (long)sizeof body - 1 &&
+             request && hello && eol;
+        for (const char *w = expect; ok && w && *w;) {
+            char word[64];
+            long n = 0;
+            while (w[n] && w[n] != ' ' && n < 63) n++;
+            memcpy(word, w, n); word[n] = 0;
+            const char *at = strstr(hello, word);
+            ok = at && at < eol;
+            w += n;
+            while (*w == ' ') w++;
+        }
+    } else ok = ok && code >= 0 && !request && !cap.heads;   /* bad-finished: the peer's own part completed */
+    if (!ok) sy_printf("INFO\thttps-tls12.%s\trc=%d want=%d status=%d bytes=%ld peer_exit=%d err=%s events=[%s]\n", name, rc,
+                       want, cap.status, cap.bytes, code, err, flat(peer.events, one, sizeof one));
+    tk_ok(ok, name);
+}
+
+/* http.tlsconn straight at a peer (EXE with AV): the negotiated version, or a negative rc. */
+static int version_of(char **av, const HcTrustStore *roots, Peer *peer) {
+    sy_addr_t a;
+    char err[300] = {0};
+    int fd = -1, rc = -999;
+    if (peer_start(peer, av)) return -998;
+    if (!sy_addr_loopback(&a, SY_AF_INET4, peer->port)) fd = sy_tcp_connect_until(&a, sy_deadline_in(3000));
+    if (fd >= 0) {
+        HcTlsConn *tc = (HcTlsConn *)malloc(sizeof(HcTlsConn));
+        cs_x509_identity id = {0, a.ip, 4};
+        rc = tc ? hc_tls_handshake_identity(tc, fd, &id, 8000, NULL, 0, roots, err, sizeof err) : -997;
+        if (rc == HC_OK) {
+            rc = hc_tls_version(tc);
+            hc_tls_close(tc);
+        } else sy_printf("INFO\thttps-tls12.version\trc=%d err=%s\n", rc, err);
+        free(tc);
+        sy_close(fd);
+    }
+    peer_end(peer);
+    return rc;
+}
+
+int main(void) {
+    char dir[4096], pin_rsa[65], pin_ec[65], path[4096], one[400];
+    HcTrustSnapshot *snap12 = NULL, *snap13 = NULL;
+    tk_begin("https-tls12.");
+    if (!tk_ok(!tk_scratch("cx-https-tls12", dir, sizeof dir), "scratch")) return tk_end("CHECK_HTTPS_TLS12", 0);
+    if (!tk_ok(!cx_path_join(peer12, sizeof peer12, dir, "tls12-peer.exe") &&
+               !cx_path_join(peer13, sizeof peer13, dir, "tls-peer.exe") &&
+               !cx_path_join(reply_path, sizeof reply_path, dir, "reply") &&
+               !cx_path_join(trace_path, sizeof trace_path, dir, "events"), "scratch-paths"))
+        return tk_end("CHECK_HTTPS_TLS12", 0);
+    if (!tk_ok(tk_build("pkgs/http/fixtures/tls12-peer.cx", peer12) == 0, "peer-build")) {
+        fprintf(stderr, "peer-build: %s\n", tk_err());
+        return tk_end("CHECK_HTTPS_TLS12", 0);
+    }
+    if (!tk_ok(!tk_write(dir, "reply", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\npeer body\n"), "reply-file"))
+        return tk_end("CHECK_HTTPS_TLS12", 0);
+    if (!tk_ok(!cx_path_join(path, sizeof path, g_set, "rsa.pem") && pem_pin(path, pin_rsa) &&
+               !cx_path_join(path, sizeof path, g_set, "ec.pem") && pem_pin(path, pin_ec), "pins"))
+        return tk_end("CHECK_HTTPS_TLS12", 0);
+
+    const char *none[] = {0};
+    const char *aes256_pss[] = {"--suite", "aes256", "--sigalg", "pss", 0};
+    const char *sha384[] = {"--sigalg", "pkcs1-sha384", 0};
+    const char *sha512_noems[] = {"--sigalg", "pkcs1-sha512", "--ems", "no", 0};
+    const char *aes256_p256[] = {"--suite", "aes256", "--groups", "p256", 0};
+    const char *certreq[] = {"--sigalg", "ecdsa-sha384", "--cert-req", "yes", 0};
+    const char *v12[] = {"--sentinel", "v12", 0};
+    const char *v11[] = {"--sentinel", "v11", 0};
+    const char *badsig[] = {"--bad-sig", "yes", 0};
+    const char *badfin[] = {"--bad-finished", "yes", 0};
+    const char *rk = "rsa-TEST-ONLY.key", *ek = "ec-TEST-ONLY.key";
+    run_case("rsa-aes128", "rsa.pem", rk, none, "ca.pem", 0, 0, "sni=localhost offered13=1 suite=c02f group=x25519 sigalg=0401 ems=1");
+    run_case("rsa-aes256-pss", "rsa.pem", rk, aes256_pss, "ca.pem", 0, 0, "suite=c030 sigalg=0804 ems=1");
+    run_case("rsa-sha384", "rsa.pem", rk, sha384, "ca.pem", 0, 0, "suite=c02f sigalg=0501");
+    run_case("rsa-sha512-noems", "rsa.pem", rk, sha512_noems, "ca.pem", 0, 0, "sigalg=0601 ems=0");
+    run_case("ec-aes128", "ec.pem", ek, none, "ca.pem", 0, 0, "suite=c02b group=x25519 sigalg=0403 ems=1");
+    run_case("ec-aes256-p256", "ec.pem", ek, aes256_p256, "ca.pem", 0, 0, "suite=c02c group=p256 sigalg=0403");
+    run_case("ec-certreq", "ec.pem", ek, certreq, "ca.pem", 0, 0, "sigalg=0503 client_cert=empty");
+    run_case("pin-only", "rsa.pem", rk, none, 0, pin_rsa, 0, "suite=c02f");
+    run_case("downgrade-v12", "rsa.pem", rk, v12, "ca.pem", 0, HC_ETLS, 0);
+    run_case("downgrade-v11", "ec.pem", ek, v11, "ca.pem", 0, HC_ETLS, 0);
+    run_case("bad-signature", "rsa.pem", rk, badsig, "ca.pem", 0, HC_ETLS, 0);
+    run_case("bad-finished", "ec.pem", ek, badfin, "ca.pem", 0, HC_ETLS, 0);
+    run_case("untrusted", "rsa.pem", rk, none, "pkgs/http/fixtures/tls/identity/ca.pem", 0, HC_ETLS_CHAIN, 0);
+    run_case("pin-mismatch", "rsa.pem", rk, none, 0, pin_ec, HC_ETLS_PIN, 0);
+
+    /* the negotiated version, through http.tlsconn */
+    if (tk_ok(!cx_path_join(path, sizeof path, g_set, "ca.pem") && !hc_trust_snapshot_load(path, &snap12), "roots-12")) {
+        char certp[4096], keyp[4096];
+        Peer peer;
+        cx_path_join(certp, sizeof certp, g_set, "ec.pem");
+        cx_path_join(keyp, sizeof keyp, g_set, ek);
+        char *av[] = {peer12, "--cert", certp, "--key", keyp, "--host", "127.0.0.1", "--accept-ms", "8000", 0};
+        int v = version_of(av, (const HcTrustStore *)snap12, &peer);
+        int ok = v == 0x0303 && strstr(peer.events, "\nHELLO n=1 sni=(absent) offered13=1 ");
+        if (!ok) sy_printf("INFO\thttps-tls12.version-12\tv=%d events=[%s]\n", v, flat(peer.events, one, sizeof one));
+        tk_ok(ok, "version-12");
+    }
+    if (tk_ok(tk_build("pkgs/http/fixtures/tls-peer.cx", peer13) == 0, "peer13-build") &&
+        tk_ok(!hc_trust_snapshot_load("pkgs/http/fixtures/tls/identity/ca.pem", &snap13), "roots-13")) {
+        Peer peer;
+        char *av[] = {peer13, "--cert", "pkgs/http/fixtures/tls/identity/cn-ip.pem", "--key",
+                      "pkgs/http/fixtures/tls/identity/leaf-TEST-ONLY.key", "--host", "127.0.0.1", "--accept-ms", "8000", 0};
+        int v = version_of(av, (const HcTrustStore *)snap13, &peer);
+        int ok = v == 0x0304 && strstr(peer.events, "\nHELLO n=1 ");
+        if (!ok) sy_printf("INFO\thttps-tls12.version-13\tv=%d events=[%s]\n", v, flat(peer.events, one, sizeof one));
+        tk_ok(ok, "version-13");
+    }
+    if (snap12) hc_trust_snapshot_free(snap12);
+    if (snap13) hc_trust_snapshot_free(snap13);
+    return tk_end("CHECK_HTTPS_TLS12", 0);
+}

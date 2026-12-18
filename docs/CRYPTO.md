@@ -47,6 +47,19 @@ Measured result: an SMTP submission to smtp.qq.com:587 completes the TLS 1.3 han
 the 3-certificate chain against the system bundle (146 roots) and delivers the message. The same
 message through the old path failed at `-16` (HRR) and then `-22` (signature algorithm).
 
+## TLS 1.2 fallback (`tls12`, written here)
+
+`tls12.cx` is not from `unisacc`: it is the TLS 1.2 client that `http.tlsconn` falls back to when a
+server answers our TLS 1.3 ClientHello with a 1.2 ServerHello (banks and older sites). The hello is
+`tls13.cx`'s (`cs_tls13_client_start_fallback`): TLS 1.3 first in `supported_versions` and in the
+suites, then ECDHE-ECDSA/ECDHE-RSA with AES-128/256-GCM, extended master secret, an empty
+renegotiation_info, and only the groups (x25519, secp256r1) and signature algorithms both versions
+can complete. The ServerKeyExchange key exchange uses the constant-time `p256ct` for secp256r1.
+A 1.2 ServerHello carrying the RFC 8446 downgrade sentinel, or one after a HelloRetryRequest, is
+refused. Tests: `check-crypto-tls12.cx` (PRF vectors, GCM records, the hello, the ServerHello
+rules) and `pkgs/http/check-https-tls12.cx` (live, against the in-tree 1.2-only peer); interop
+against openssl `s_server -tls1_2` was checked by hand when it landed.
+
 ## Still open
 
 - **ECDSA P-384 / P-521**: there is no P-384 field implementation, so chains whose intermediates
