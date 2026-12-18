@@ -1,0 +1,553 @@
+#pragma cx module nvme
+/* pkgs/vm/nvme.cx -- NVMe controller with one namespace on a raw disk image (vm.nvme), over
+ * vm.pci. Pure .cx.
+ *
+ * The disk for guests that boot through firmware: UEFI (EDK2 NvmExpressDxe), Windows (stornvme,
+ * in the box) and Linux (nvme) all drive it without an added driver. PCI class 01:08:02; BAR0
+ * (64-bit memory, 16 KiB) holds the controller registers, the doorbells at 0x1000 and the MSI-X
+ * table (0x2000) and pending bits (0x3000). One admin queue pair and up to 16 I/O queue pairs.
+ *
+ * Admin commands: Identify (controller, namespace, active namespace list, namespace descriptors),
+ * Create/Delete I/O submission and completion queue, Set/Get Features (number of queues; the
+ * others are accepted), Get Log Page (error, SMART, firmware slot: empty logs), Abort,
+ * Asynchronous Event Request (kept pending: no events arise). NVM commands: Read, Write, Flush,
+ * Write Zeroes, Dataset Management (accepted, nothing discarded). Data moves through PRP entries
+ * and PRP lists. Commands run synchronously when the guest rings a submission doorbell.
+ * Interrupts: MSI-X when the guest enables it (a masked vector is remembered and sent on
+ * unmask), else the INTx pin, held while any completion queue has entries the guest has not
+ * consumed. 512-byte logical blocks.
+ *
+ * Written from the NVM Express Base Specification 1.4 (sections 2, 3, 4, 5, 6) and the PCI MSI-X
+ * ECN; no QEMU code (cx-qemu plan 7.5).
+ *
+ *   int  nv_open(nv_dev *n, const char *path, int readonly)     raw image; 0 or -errno
+ *   void nv_close(nv_dev *n)
+ *   void nv_power_on(nv_dev *n)                                 reset for a new machine, image kept
+ *   n->pci is the function to put on the bus; set n->ud, n->mem (guest memory), n->intx
+ *   (drive the INTx line) and n->msi (send a message) before the guest runs.
+ */
+#pragma cx use vm.pci
+#pragma cx use sys.fs
+
+enum { NV_NQ = 17, NV_BAR_SIZE = 0x4000, NV_MAX_XFER = 512 * 1024 };
+/* no vendor id is assigned to cx-qemu: 0x1234 is the one emulators without an id use by custom;
+   drivers bind by the class code */
+enum { NV_PCI_VENDOR = 0x1234, NV_PCI_DEVICE = 0x4e56 };
+
+typedef struct nv_queue {
+    uint64_t base;      /* guest-physical address of the ring */
+    uint32_t size;      /* entries, 0 = not created */
+    uint32_t head, tail;
+    int cqid;           /* submission queue: the completion queue it reports to */
+    int vector, ien;    /* completion queue: interrupt vector and enable */
+    int phase;          /* completion queue: current phase bit */
+} nv_queue;
+
+typedef struct nv_dev {
+    pci_dev pci;
+    int fd;
+    int readonly;
+    uint64_t blocks;    /* 512-byte blocks */
+    uint64_t cap;
+    uint32_t cc, csts, aqa, intms;
+    uint64_t asq, acq;
+    nv_queue sq[NV_NQ], cq[NV_NQ];
+    unsigned char msix[NV_NQ * 16];
+    uint32_t msix_pending; /* one bit per vector */
+    int intx_level;
+    long reads, writes, errors;
+    void *ud;
+    unsigned char *(*mem)(void *ud, uint64_t gpa, uint64_t n);
+    void (*intx)(void *ud, int level);
+    void (*msi)(void *ud, uint64_t addr, uint32_t data);
+} nv_dev;
+
+/* status codes (generic command status unless noted) */
+enum {
+    NV_SC_OK = 0x00, NV_SC_BAD_OPCODE = 0x01, NV_SC_BAD_FIELD = 0x02, NV_SC_DATA_XFER = 0x04,
+    NV_SC_INTERNAL = 0x06, NV_SC_BAD_NS = 0x0b, NV_SC_LBA_RANGE = 0x80, NV_SC_NS_RO = 0x82,
+    NV_SC_BAD_QID = 0x101, NV_SC_BAD_QSIZE = 0x102, NV_SC_BAD_VECTOR = 0x108, NV_SC_BAD_LOG = 0x109,
+    NV_SC_CQ_BUSY = 0x10c, NV_SC_WRITE_RO = 0x182, NV_NO_COMPLETION = -1
+};
+
+static uint32_t nv_r32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t nv_r64(const unsigned char *p) { return (uint64_t)nv_r32(p) | ((uint64_t)nv_r32(p + 4) << 32); }
+
+static void nv_w16(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void nv_w32(unsigned char *p, uint32_t v) {
+    nv_w16(p, v);
+    nv_w16(p + 2, v >> 16);
+}
+
+static void nv_w64(unsigned char *p, uint64_t v) {
+    nv_w32(p, (uint32_t)v);
+    nv_w32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint64_t nv_page(const nv_dev *n) { return 4096ULL << ((n->cc >> 7) & 15); }
+
+static int nv_file_io(nv_dev *n, uint64_t off, unsigned char *p, long len, int wr) {
+    long r = sy_lseek(n->fd, (long)off, SEEK_SET);
+    if (r < 0) return (int)r;
+    if (wr) return sy_write_all(n->fd, p, len);
+    r = sy_read_full(n->fd, p, len);
+    return r < 0 ? (int)r : 0;
+}
+
+/* ---- interrupts ---- */
+
+static void nv_irq_update(nv_dev *n) {
+    int level = 0, i;
+    if (pci_msix_enabled(&n->pci)) {
+        for (i = 0; i < NV_NQ; i++) {
+            nv_queue *q = &n->cq[i];
+            if (!q->size || !q->ien || q->head == q->tail) continue;
+            n->msix_pending |= 1u << q->vector;
+        }
+        if (!pci_msix_masked(&n->pci)) {
+            for (i = 0; i < NV_NQ; i++) {
+                unsigned char *e = n->msix + i * 16;
+                if (!(n->msix_pending & (1u << i)) || (e[12] & 1)) continue;
+                n->msix_pending &= ~(1u << i);
+                if (n->msi) n->msi(n->ud, nv_r64(e), nv_r32(e + 8));
+            }
+        }
+    } else if (!pci_intx_off(&n->pci)) {
+        for (i = 0; i < NV_NQ; i++) {
+            nv_queue *q = &n->cq[i];
+            if (q->size && q->ien && q->head != q->tail && !(n->intms & (1u << q->vector))) level = 1;
+        }
+    }
+    if (level != n->intx_level) {
+        n->intx_level = level;
+        if (n->intx) n->intx(n->ud, level);
+    }
+}
+
+/* post one completion for SQ's command CID with status SC and result DW0 */
+static void nv_complete(nv_dev *n, int sqid, int cid, int sc, uint32_t dw0) {
+    nv_queue *s = &n->sq[sqid], *c = &n->cq[s->cqid];
+    unsigned char *e;
+    if (!c->size) return;
+    e = n->mem ? n->mem(n->ud, c->base + (uint64_t)c->tail * 16, 16) : 0;
+    if (!e) {
+        n->csts |= 2; /* controller fatal status: the completion ring is not in guest memory */
+        return;
+    }
+    nv_w32(e, dw0);
+    nv_w32(e + 4, 0);
+    nv_w16(e + 8, s->head);
+    nv_w16(e + 10, (uint32_t)sqid);
+    nv_w16(e + 12, (uint32_t)cid);
+    nv_w16(e + 14, ((uint32_t)sc << 1) | (uint32_t)c->phase);
+    c->tail++;
+    if (c->tail >= c->size) {
+        c->tail = 0;
+        c->phase ^= 1;
+    }
+    if (sc) n->errors++;
+}
+
+/* ---- data transfer through PRPs ---- */
+
+/* Move LEN bytes between the image at byte OFF and the guest pages PRP1/PRP2 name (WR: guest to
+   image). BUF (with OFF < 0): move between BUF and the guest instead (WR: guest to BUF). */
+static int nv_xfer(nv_dev *n, uint64_t prp1, uint64_t prp2, int64_t off, unsigned char *buf, long len, int wr) {
+    uint64_t pg = nv_page(n), cur = prp1, list = 0;
+    long done = 0, idx = 0;
+    int first = 1;
+    while (done < len) {
+        long chunk = (long)(pg - (cur & (pg - 1)));
+        unsigned char *p;
+        if (chunk > len - done) chunk = len - done;
+        p = n->mem ? n->mem(n->ud, cur, (uint64_t)chunk) : 0;
+        if (!p) return NV_SC_DATA_XFER;
+        if (buf) {
+            if (wr) memcpy(buf + done, p, (size_t)chunk);
+            else memcpy(p, buf + done, (size_t)chunk);
+        } else if (nv_file_io(n, (uint64_t)off + (uint64_t)done, p, chunk, wr) < 0) {
+            return NV_SC_INTERNAL;
+        }
+        done += chunk;
+        if (done >= len) break;
+        if (first) {
+            first = 0;
+            if (len - done <= (long)pg) {
+                cur = prp2;
+                continue;
+            }
+            list = prp2;
+            idx = (long)((list & (pg - 1)) / 8);
+            list &= ~(pg - 1);
+        }
+        {
+            long per = (long)(pg / 8);
+            unsigned char *l;
+            /* the last slot of a full list page points to the next list page */
+            if (idx == per - 1 && len - done > (long)pg) {
+                l = n->mem(n->ud, list + (uint64_t)idx * 8, 8);
+                if (!l) return NV_SC_DATA_XFER;
+                list = nv_r64(l) & ~(pg - 1);
+                idx = 0;
+            }
+            l = n->mem(n->ud, list + (uint64_t)idx * 8, 8);
+            if (!l) return NV_SC_DATA_XFER;
+            cur = nv_r64(l);
+            idx++;
+        }
+        if (cur & (pg - 1)) return NV_SC_BAD_FIELD; /* every entry after the first is page aligned */
+    }
+    return NV_SC_OK;
+}
+
+/* ---- admin commands ---- */
+
+static void nv_pad(unsigned char *d, const char *s, int n) {
+    int i, l = (int)strlen(s);
+    for (i = 0; i < n; i++) d[i] = (unsigned char)(i < l ? s[i] : ' ');
+}
+
+/* a locally administered identifier (not from an IEEE-assigned block) */
+static const unsigned char nv_eui[8] = {0x02, 0x43, 0x58, 0x51, 0x4e, 0x56, 0x00, 0x01};
+
+static int nv_identify(nv_dev *n, const unsigned char *c) {
+    static unsigned char nv_id[4096];
+    uint32_t nsid = nv_r32(c + 4);
+    int cns = c[40];
+    memset(nv_id, 0, sizeof nv_id);
+    if (cns == 0x01) {
+        nv_w16(nv_id + 0, NV_PCI_VENDOR);
+        nv_w16(nv_id + 2, NV_PCI_VENDOR);
+        nv_pad(nv_id + 4, "CXQ0000000000001", 20);
+        nv_pad(nv_id + 24, "cx-qemu NVMe disk", 40);
+        nv_pad(nv_id + 64, "1.0", 8);
+        nv_id[72] = 6;                  /* RAB */
+        nv_id[77] = 7;                  /* MDTS: 2^7 pages = 512 KiB at 4 KiB pages */
+        nv_w32(nv_id + 80, 0x00010400); /* version 1.4 */
+        nv_id[258] = 3;                 /* abort command limit (0-based) */
+        nv_id[259] = 3;                 /* asynchronous event request limit (0-based) */
+        nv_id[260] = 0x03;              /* one firmware slot, read-only */
+        nv_id[512] = 0x66;              /* submission queue entry size 64 */
+        nv_id[513] = 0x44;              /* completion queue entry size 16 */
+        nv_w32(nv_id + 516, 1);         /* one namespace */
+        nv_w16(nv_id + 520, 0x000c);    /* optional NVM commands: dataset management, write zeroes */
+        nv_id[525] = 1;                 /* volatile write cache present */
+        snprintf((char *)nv_id + 768, 256, "nqn.2026-12.com.openc99:cx-qemu:nvme:1");
+        nv_w16(nv_id + 2048, 2500);     /* power state 0: 25 W */
+    } else if (cns == 0x00) {
+        if (nsid != 1) return NV_SC_BAD_NS; /* past the one namespace the controller has */
+        nv_w64(nv_id + 0, n->blocks);
+        nv_w64(nv_id + 8, n->blocks);
+        nv_w64(nv_id + 16, n->blocks);
+        nv_id[130] = 9; /* LBA format 0: 512-byte blocks, no metadata */
+        memcpy(nv_id + 120, nv_eui, 8); /* EUI-64 */
+    } else if (cns == 0x02) {
+        if (nsid < 1) nv_w32(nv_id, 1);
+    } else if (cns == 0x03) {
+        if (nsid != 1) return NV_SC_BAD_NS;
+        nv_id[0] = 1; /* EUI-64 */
+        nv_id[1] = 8;
+        memcpy(nv_id + 4, nv_eui, 8);
+    } else {
+        return NV_SC_BAD_FIELD;
+    }
+    return nv_xfer(n, nv_r64(c + 24), nv_r64(c + 32), -1, nv_id, 4096, 0);
+}
+
+static int nv_admin(nv_dev *n, const unsigned char *c, uint32_t *dw0) {
+    uint32_t cdw10 = nv_r32(c + 40), cdw11 = nv_r32(c + 44);
+    int qid = (int)(cdw10 & 0xffff), i;
+    uint32_t qsize = (cdw10 >> 16) + 1;
+    switch (c[0]) {
+    case 0x06: return nv_identify(n, c);
+    case 0x05: /* create I/O completion queue */
+        if (qid < 1 || qid >= NV_NQ || n->cq[qid].size) return NV_SC_BAD_QID;
+        if (qsize < 2 || qsize > 1024) return NV_SC_BAD_QSIZE;
+        if (!(cdw11 & 1)) return NV_SC_BAD_FIELD; /* physically contiguous only */
+        if ((cdw11 >> 16) >= NV_NQ) return NV_SC_BAD_VECTOR;
+        memset(&n->cq[qid], 0, sizeof n->cq[qid]);
+        n->cq[qid].base = nv_r64(c + 24);
+        n->cq[qid].size = qsize;
+        n->cq[qid].ien = (int)((cdw11 >> 1) & 1);
+        n->cq[qid].vector = (int)(cdw11 >> 16);
+        n->cq[qid].phase = 1;
+        return NV_SC_OK;
+    case 0x01: /* create I/O submission queue */
+        if (qid < 1 || qid >= NV_NQ || n->sq[qid].size) return NV_SC_BAD_QID;
+        if (qsize < 2 || qsize > 1024) return NV_SC_BAD_QSIZE;
+        if (!(cdw11 & 1)) return NV_SC_BAD_FIELD;
+        i = (int)(cdw11 >> 16);
+        if (i < 1 || i >= NV_NQ || !n->cq[i].size) return 0x100; /* completion queue invalid */
+        memset(&n->sq[qid], 0, sizeof n->sq[qid]);
+        n->sq[qid].base = nv_r64(c + 24);
+        n->sq[qid].size = qsize;
+        n->sq[qid].cqid = i;
+        return NV_SC_OK;
+    case 0x00: /* delete I/O submission queue */
+        if (qid < 1 || qid >= NV_NQ || !n->sq[qid].size) return NV_SC_BAD_QID;
+        n->sq[qid].size = 0;
+        return NV_SC_OK;
+    case 0x04: /* delete I/O completion queue */
+        if (qid < 1 || qid >= NV_NQ || !n->cq[qid].size) return NV_SC_BAD_QID;
+        for (i = 1; i < NV_NQ; i++)
+            if (n->sq[i].size && n->sq[i].cqid == qid) return NV_SC_CQ_BUSY;
+        n->cq[qid].size = 0;
+        return NV_SC_OK;
+    case 0x09: /* set features */
+    case 0x0a: /* get features */
+        switch (cdw10 & 0xff) {
+        case 0x07: *dw0 = ((uint32_t)(NV_NQ - 2) << 16) | (uint32_t)(NV_NQ - 2); break;
+        case 0x06: *dw0 = 1; break;  /* volatile write cache on */
+        case 0x04: *dw0 = 0x157; break; /* temperature threshold, kelvin */
+        default: *dw0 = 0; break;
+        }
+        return NV_SC_OK;
+    case 0x02: { /* get log page */
+        static unsigned char nv_log[4096];
+        uint32_t numd = ((cdw10 >> 16) & 0xffff) | ((cdw11 & 0xffff) << 16);
+        long len = ((long)numd + 1) * 4;
+        int lid = (int)(cdw10 & 0xff);
+        if (lid < 1 || lid > 3) return NV_SC_BAD_LOG;
+        if (len > (long)sizeof nv_log) len = (long)sizeof nv_log;
+        memset(nv_log, 0, sizeof nv_log);
+        if (lid == 2) {
+            nv_w16(nv_log + 1, 310); /* composite temperature, kelvin */
+            nv_log[3] = 100;         /* available spare, percent */
+            nv_log[4] = 10;          /* spare threshold */
+        }
+        if (lid == 3) nv_log[0] = 1; /* active firmware slot 1 */
+        return nv_xfer(n, nv_r64(c + 24), nv_r64(c + 32), -1, nv_log, len, 0);
+    }
+    case 0x08: /* abort: the command already completed (they run synchronously) */
+        *dw0 = 1;
+        return NV_SC_OK;
+    case 0x0c: /* asynchronous event request: stays outstanding */
+        return NV_NO_COMPLETION;
+    default:
+        return NV_SC_BAD_OPCODE;
+    }
+}
+
+/* ---- NVM commands ---- */
+
+static int nv_io(nv_dev *n, const unsigned char *c) {
+    static unsigned char nv_zero[65536];
+    uint64_t slba = nv_r64(c + 40);
+    uint32_t nlb = (nv_r32(c + 48) & 0xffff) + 1;
+    int op = c[0];
+    if (op == 0x00) { /* flush */
+        if (!n->readonly) sy_fsync(n->fd);
+        return NV_SC_OK;
+    }
+    if (nv_r32(c + 4) != 1) return NV_SC_BAD_NS;
+    if (op == 0x09) return NV_SC_OK; /* dataset management: a hint */
+    if (op != 0x01 && op != 0x02 && op != 0x08) return NV_SC_BAD_OPCODE;
+    if (slba + nlb > n->blocks || slba + nlb < slba) return NV_SC_LBA_RANGE;
+    if (op != 0x02 && n->readonly) return NV_SC_WRITE_RO;
+    if (op == 0x08) {
+        uint64_t off = slba * 512, left = (uint64_t)nlb * 512;
+        while (left) {
+            long k = left > sizeof nv_zero ? (long)sizeof nv_zero : (long)left;
+            if (nv_file_io(n, off, nv_zero, k, 1) < 0) return NV_SC_INTERNAL;
+            off += (uint64_t)k;
+            left -= (uint64_t)k;
+        }
+        n->writes++;
+        return NV_SC_OK;
+    }
+    if ((long)nlb * 512 > NV_MAX_XFER) return NV_SC_BAD_FIELD;
+    if (op == 0x01) n->writes++;
+    else n->reads++;
+    return nv_xfer(n, nv_r64(c + 24), nv_r64(c + 32), (int64_t)(slba * 512), 0, (long)nlb * 512, op == 0x01);
+}
+
+/* run every command the guest queued on submission queue QID */
+static void nv_run(nv_dev *n, int qid) {
+    nv_queue *s = &n->sq[qid];
+    int guard = 0;
+    while (s->size && s->head != s->tail && guard++ < 4096) {
+        unsigned char *c = n->mem ? n->mem(n->ud, s->base + (uint64_t)s->head * 64, 64) : 0;
+        unsigned char cmd[64];
+        uint32_t dw0 = 0;
+        int sc;
+        if (!c) {
+            n->csts |= 2;
+            return;
+        }
+        memcpy(cmd, c, 64);
+        s->head = (s->head + 1) % s->size;
+        sc = qid == 0 ? nv_admin(n, cmd, &dw0) : nv_io(n, cmd);
+        if (sc != NV_NO_COMPLETION) nv_complete(n, qid, (int)cmd[2] | ((int)cmd[3] << 8), sc, dw0);
+    }
+    nv_irq_update(n);
+}
+
+/* ---- registers ---- */
+
+static void nv_reset(nv_dev *n) {
+    memset(n->sq, 0, sizeof n->sq);
+    memset(n->cq, 0, sizeof n->cq);
+    n->csts = 0;
+    n->intms = 0;
+    n->msix_pending = 0;
+    nv_irq_update(n);
+}
+
+static void nv_enable(nv_dev *n) {
+    uint32_t asqs = (n->aqa & 0xfff) + 1, acqs = ((n->aqa >> 16) & 0xfff) + 1;
+    n->sq[0].base = n->asq & ~0xfffULL;
+    n->sq[0].size = asqs;
+    n->sq[0].head = n->sq[0].tail = 0;
+    n->sq[0].cqid = 0;
+    n->cq[0].base = n->acq & ~0xfffULL;
+    n->cq[0].size = acqs;
+    n->cq[0].head = n->cq[0].tail = 0;
+    n->cq[0].vector = 0;
+    n->cq[0].ien = 1;
+    n->cq[0].phase = 1;
+    n->csts = 1; /* ready */
+}
+
+static void nv_bar(void *ud, int bar, uint64_t off, int len, int wr, uint64_t *val) {
+    nv_dev *n = (nv_dev *)ud;
+    uint64_t v = *val, reg = 0;
+    int i;
+    (void)bar;
+    if (off >= 0x2000 && off < 0x2000 + NV_NQ * 16 && off + (uint64_t)len <= 0x2000 + NV_NQ * 16) {
+        unsigned char *e = n->msix + (off - 0x2000);
+        if (wr) {
+            for (i = 0; i < len; i++) e[i] = (unsigned char)(v >> (8 * i));
+            nv_irq_update(n);
+        } else {
+            for (i = 0; i < len; i++) reg |= (uint64_t)e[i] << (8 * i);
+            *val = reg;
+        }
+        return;
+    }
+    if (off >= 0x3000 && off < 0x3008) {
+        if (!wr) *val = (uint64_t)n->msix_pending >> (8 * (off - 0x3000));
+        return;
+    }
+    if (off >= 0x1000 && off < 0x1000 + NV_NQ * 8) {
+        int qid = (int)((off - 0x1000) / 8), is_cq = (int)(((off - 0x1000) / 4) & 1);
+        if (!wr) {
+            *val = 0;
+            return;
+        }
+        if (!(n->csts & 1)) return;
+        if (is_cq) {
+            if (n->cq[qid].size && (uint32_t)v < n->cq[qid].size) n->cq[qid].head = (uint32_t)v;
+            nv_irq_update(n);
+        } else if (n->sq[qid].size && (uint32_t)v < n->sq[qid].size) {
+            n->sq[qid].tail = (uint32_t)v;
+            nv_run(n, qid);
+        }
+        return;
+    }
+    if (!wr) {
+        switch (off & ~7ULL) {
+        case 0x00: reg = n->cap; break;
+        case 0x08: reg = 0x00010400ULL | ((uint64_t)n->intms << 32); break; /* VS, INTMS */
+        case 0x10: reg = (uint64_t)n->intms | ((uint64_t)n->cc << 32); break; /* INTMC, CC */
+        case 0x18: reg = (uint64_t)n->csts << 32; break;                      /* reserved, CSTS */
+        case 0x20: reg = (uint64_t)n->aqa << 32; break;                       /* NSSR, AQA */
+        case 0x28: reg = n->asq; break;
+        case 0x30: reg = n->acq; break;
+        default: reg = 0; break;
+        }
+        *val = reg >> (8 * (off & 7));
+        return;
+    }
+    switch (off) {
+    case 0x0c: n->intms |= (uint32_t)v; nv_irq_update(n); break;
+    case 0x10: n->intms &= ~(uint32_t)v; nv_irq_update(n); break;
+    case 0x14: {
+        uint32_t old = n->cc;
+        n->cc = (uint32_t)v;
+        if ((n->cc & 1) && !(old & 1)) nv_enable(n);
+        if (!(n->cc & 1) && (old & 1)) nv_reset(n);
+        if (n->cc & 0xc000) n->csts = (n->csts & ~0x0cu) | 0x08; /* shutdown complete */
+        else n->csts &= ~0x0cu;
+        break;
+    }
+    case 0x24: n->aqa = (uint32_t)v; break;
+    case 0x28:
+        if (len == 8) n->asq = v;
+        else n->asq = (n->asq & ~0xffffffffULL) | (uint32_t)v;
+        break;
+    case 0x2c: n->asq = (n->asq & 0xffffffffULL) | (v << 32); break;
+    case 0x30:
+        if (len == 8) n->acq = v;
+        else n->acq = (n->acq & ~0xffffffffULL) | (uint32_t)v;
+        break;
+    case 0x34: n->acq = (n->acq & 0xffffffffULL) | (v << 32); break;
+    default: break;
+    }
+}
+
+static void nv_cfg(void *ud, int off, int len) {
+    (void)off;
+    (void)len;
+    nv_irq_update((nv_dev *)ud); /* MSI-X enable or mask, INTx disable may have changed */
+}
+
+/* Put the controller in its power-on state (registers, queues, PCI configuration); the image
+   stays open and the callbacks are cleared. For a machine that is created anew around the disk. */
+void nv_power_on(nv_dev *n) {
+    int i;
+    if (!n) return;
+    n->cc = n->csts = n->aqa = n->intms = 0;
+    n->asq = n->acq = 0;
+    memset(n->sq, 0, sizeof n->sq);
+    memset(n->cq, 0, sizeof n->cq);
+    memset(n->msix, 0, sizeof n->msix);
+    n->msix_pending = 0;
+    n->intx_level = 0;
+    n->mem = 0;
+    n->intx = 0;
+    n->msi = 0;
+    /* CAP: 1024-entry queues, contiguous queues required, 7.5 s ready timeout, 4-byte doorbell
+       stride, NVM command set, memory pages 4 KiB .. 64 KiB */
+    n->cap = 1023ULL | (1ULL << 16) | (15ULL << 24) | (1ULL << 37) | (4ULL << 52);
+    pci_dev_init(&n->pci, NV_PCI_VENDOR, NV_PCI_DEVICE, 0x010802, 2);
+    pci_dev_bar(&n->pci, 0, NV_BAR_SIZE, PCI_BAR_MEM64);
+    pci_dev_msix(&n->pci, NV_NQ, 0, 0x2000, 0x3000);
+    for (i = 0; i < NV_NQ; i++) n->msix[i * 16 + 12] = 1; /* every vector starts masked */
+    n->pci.ud = n;
+    n->pci.io = nv_bar;
+    n->pci.cfg_wr = nv_cfg;
+}
+
+/* Open the raw image PATH as the controller's namespace 1. 0 or -errno. */
+int nv_open(nv_dev *n, const char *path, int readonly) {
+    long size;
+    int fd;
+    if (!n || !path) return -EINVAL;
+    memset(n, 0, sizeof *n);
+    n->fd = -1;
+    fd = sy_open(path, readonly ? 0 : 2, 0);
+    if (fd < 0) return fd;
+    size = sy_lseek(fd, 0, SEEK_END);
+    if (size < 512) {
+        sy_close(fd);
+        return size < 0 ? (int)size : -EINVAL;
+    }
+    n->fd = fd;
+    n->readonly = readonly;
+    n->blocks = (uint64_t)size / 512;
+    nv_power_on(n);
+    return 0;
+}
+
+/* Close the image. */
+void nv_close(nv_dev *n) {
+    if (n && n->fd >= 0) sy_close(n->fd);
+    if (n) n->fd = -1;
+}
