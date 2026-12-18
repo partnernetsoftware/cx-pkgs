@@ -2720,7 +2720,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_spawn(const sy_spawn_t *o, sy_child_t *c)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1486)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1502)
 
 ### sy_proc_kill
 
@@ -2730,7 +2730,7 @@ int sy_proc_kill(sy_child_t *c, int sig)
 
 Signal the child (its whole group when it has one). 0, or -errno (-ESRCH once gone).
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1538)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1554)
 
 ### sy_proc_try_wait
 
@@ -2740,7 +2740,7 @@ int sy_proc_try_wait(sy_child_t *c, sy_exit_t *st)
 
 1 reaped (*ST filled), 0 still running, -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1591)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1607)
 
 ### sy_proc_wait
 
@@ -2751,7 +2751,7 @@ int sy_proc_wait(sy_child_t *c, sy_exit_t *st)
 On expiry, signal the group with SIGKILL and reap the direct child.
 Descendants that leave the group are outside this contract.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1610)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1626)
 
 ### sy_proc_end
 
@@ -2759,7 +2759,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_end(sy_child_t *c, int grace_ms, sy_exit_t *st)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1647)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1663)
 
 ### sy_proc_close
 
@@ -2767,10 +2767,12 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_close(sy_child_t *c)
 ```
 
-Close the parent ends of the pipes; neither kills nor waits.
+Close the parent ends of the pipes and drop the child's handles; neither kills nor waits.
+The child keeps running on every target (Windows: its job stops killing on close);
+killing is always explicit (sy_proc_kill).
 If the child is still LIVE in the ownership table, transfer it to ABANDONED.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1676)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1694)
 
 ### sy_proc_run_capture
 
@@ -2780,7 +2782,7 @@ int sy_proc_run_capture(const sy_spawn_t *o, char *out, int cap, int *cut, sy_ex
 
 spawn + capture merged stdout/stderr (draining pipe continuously to prevent buffer deadlock) + wait + close.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1729)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1747)
 
 ### sy_proc_run
 
@@ -2790,7 +2792,7 @@ int sy_proc_run(const sy_spawn_t *o, sy_exit_t *st)
 
 spawn + wait + close. PIPE stdio is refused (-EINVAL): nothing would drain it.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1735)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1753)
 
 ### sy_ppid
 
@@ -2798,7 +2800,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_ppid(void)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1755)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1773)
 
 ### sy_spawn_pipe
 
@@ -2813,7 +2815,7 @@ ERR_FD instead (ERR_FD required then); SY_SPAWN_STDIN_INHERIT keeps stdin; SY_SP
 execv.  Its pid, or -errno; a failed chdir or exec comes back as its errno (over a close-on-exec
 pipe), with no read end left open and the child reaped.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1763)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1781)
 
 ### sy_wait_status
 
@@ -2825,7 +2827,7 @@ Wait for PID with the status taken apart: *EXITED 1 and *CODE the exit code, or 
 SIG the terminating signal (any pointer may be 0). NOHANG: 0 while it still runs. PID once
 reaped, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1807)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1825)
 
 ### sy_wait_any
 
@@ -2837,7 +2839,7 @@ Reap any direct child and return its PID. In nohang mode, 0 means
 children exist but none is ready. -ECHILD means there are no children.
 Only a positive result writes the optional status outputs.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1815)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1833)
 
 ### sy_wait_job
 
@@ -2845,7 +2847,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_wait_job(int pid, int nohang, int *state, int *value)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1862)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1880)
 
 ### sy_wait_rusage
 
@@ -2856,7 +2858,7 @@ int sy_wait_rusage(int pid, int nohang, sy_rusage_t *out)
 Reap a positive PID with its own usage. Times are truncated to milliseconds,
 high-water RSS is in KiB. Only a positive return writes OUT.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1907)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1925)
 
 ### sy_signal
 
@@ -2866,7 +2868,7 @@ int sy_signal(int pid, int sig)
 
 Send signal SIG to the one process PID (no group). 0, or -errno.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1923)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1941)
 
 ### sy_wait
 
@@ -2876,7 +2878,7 @@ int sy_wait(int pid, int nohang)
 
 Wait for PID. NOHANG: -EAGAIN while it still runs. The exit status, as above.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1945)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1963)
 
 ### sy_kill
 
@@ -2887,7 +2889,7 @@ int sy_kill(int pid)
 Kill PID's process group and PID with SIGKILL, then reap PID. Its status
 (normally 128+9), or -errno when PID was not ours to reap.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1963)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1981)
 
 ### sy_pid
 
@@ -2897,7 +2899,7 @@ int sy_pid(void)
 
 This process's pid.
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1972)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1990)
 
 ### sy_proc_test_reset
 
@@ -2905,7 +2907,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_reset(void)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1974)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1992)
 
 ### sy_proc_test_slot
 
@@ -2913,7 +2915,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_test_slot(int idx, sy_proc_test_slot_t *out)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1984)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2002)
 
 ### sy_proc_test_meta
 
@@ -2921,7 +2923,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_meta(int *owner_pid, int *lost, int *atexit_armed, unsigned *gen_seq)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L1993)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2011)
 
 ### sy_proc_test_events_count
 
@@ -2929,7 +2931,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_test_events_count(void)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2000)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2018)
 
 ### sy_proc_test_event
 
@@ -2937,7 +2939,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 int sy_proc_test_event(int idx, sy_proc_test_ev_t *out)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2001)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2019)
 
 ### sy_proc_test_inject_setup_err
 
@@ -2945,7 +2947,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_inject_setup_err(int step, int err)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2006)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2024)
 
 ### sy_proc_test_inject_handshake_wait_err
 
@@ -2953,7 +2955,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_inject_handshake_wait_err(int err)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2010)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2028)
 
 ### sy_proc_test_inject_syscall
 
@@ -2961,7 +2963,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_inject_syscall(int callsite, int pid, int count, int err)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2013)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2031)
 
 ### sy_proc_test_clock_advance
 
@@ -2969,7 +2971,7 @@ Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.
 void sy_proc_test_clock_advance(long delta_ms)
 ```
 
-Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2026)
+Errors: `returns-neg-errno` · platforms: `all` · test: `tests/check-std-floor.cx` · [source](../../../std/sys/proc.cx#L2044)
 
 ### Constants and types
 
