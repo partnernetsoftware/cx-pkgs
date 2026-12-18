@@ -8,7 +8,10 @@ printf 'CXQEMU-DISK-MARK' > /tmp/disk.img
 dd if=/dev/zero of=/tmp/disk.img bs=1M count=0 seek=8 2>/dev/null
 rc=0
 ./cx-qemu run --kernel ./Image --initrd /tmp/l2.cpio --mem 512 --timeout 180 --disk /tmp/disk.img \
-  --append "console=ttyAMA0 panic=-1" > /tmp/l2-serial.log || rc=$?
+  --trace-mmio 120 --append "earlycon=pl011,mmio32,0x9000000 console=ttyAMA0 ignore_loglevel panic=-1" \
+  > /tmp/l2-serial.log 2> /tmp/l2-err.log || rc=$?
+echo "--- cx-qemu stderr (head)"
+head -n 130 /tmp/l2-err.log
 echo "--- L2 console (tail)"
 tail -n 60 /tmp/l2-serial.log
 echo "L2-RUN-RC=$rc"
