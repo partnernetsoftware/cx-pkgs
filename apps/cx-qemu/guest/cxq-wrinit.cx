@@ -1,0 +1,330 @@
+/* apps/cx-qemu/guest/cxq-wrinit.cx -- the job starter of the ephemeral Windows GitHub Actions
+ * runner VM (win/x86_64 and win/arm64), the Windows counterpart of cxrinit. One VM runs one job,
+ * then it powers off.
+ *
+ * Boot contract (the host side matches it):
+ *   disk 1     per-job copy (or CoW overlay) of the cxq-winimg runner image: actions runner in
+ *              C:\actions-runner (its .env sets CXQ_POLICY=C:\cxq\policy and
+ *              ACTIONS_RUNNER_HOOK_JOB_STARTED=C:\actions-runner\cxq-hook-job-started.ps1, which
+ *              runs C:\actions-runner\cxq-fork-guard.exe), this program in C:\cxq, started at
+ *              boot by the scheduled task cxq-wrinit (account runner, highest run level)
+ *   disk 2     FAT volume labelled CXQJOB: jitconfig (base64 JIT runner config, one line),
+ *              policy (fork-guard allow-list: "repo OWNER/NAME", "event NAME"), optional
+ *              timeout (seconds, default 3600), optional selftest (any content: run the self
+ *              test instead of a job; jitconfig may be absent then), optional net
+ *              ("ip=A.B.C.D/N gw=A.B.C.D dns=A.B.C.D": static IPv4 on the first NIC; else DHCP)
+ *   COM1       console markers (EMS is off in runner images); cxqga-win keeps COM2
+ *
+ * Console markers (one line each on COM1, the same names as cxrinit):
+ *   CXQ-RUNNER-WRINIT version=V
+ *   CXQ-RUNNER-JOBDISK drive=X:
+ *   CXQ-RUNNER-NET ip=A.B.C.D/N gw=A.B.C.D dns=A.B.C.D rc=N   (only with a net file)
+ *   CXQ-RUNNER-START pid=N mode=runner|selftest
+ *   CXQ-RUNNER-EXIT rc=N              (runner mode)
+ *   CXQ-SELFTEST-EXIT rc=N            (selftest mode; its output lines go to COM1 too)
+ *   CXQ-RUNNER-TIMEOUT after=SECONDS  (either mode; no EXIT line follows)
+ *   CXQ-RUNNER-ERROR step=WHAT ...    (setup failed; the VM still powers off)
+ *   CXQ-RUNNER-HALT                   (last line before shutdown /s)
+ * The JIT config goes to run.cmd on its command line only and is never printed; the runner's own
+ * output goes to C:\cxq\runner.log inside the disposable VM.
+ *
+ *   cxq-wrinit [--no-halt] [--job-drive X:]   (--no-halt and --job-drive are for tests) */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use mem.heap
+
+#if !defined(_WIN32)
+#error "cxq-wrinit is win/x86_64 and win/arm64 only"
+#endif
+
+#define WR_VERSION "cxq-wrinit 0.1"
+#define WR_RUNNER "C:\\actions-runner"
+#define WR_POLICY "C:\\cxq\\policy"
+#define WR_LOG "C:\\cxq\\runner.log"
+#define WR_SELFTEST_CMD                                                                                         \
+    "whoami & ver & curl -sS --retry 5 --retry-delay 3 -o NUL -w net%{http_code} "       \
+    "https://github.com/ & echo. & "                                                                   \
+    "C:\\actions-runner\\bin\\Runner.Listener.exe --version & git --version & pwsh -NoProfile -Command "      \
+    "$PSVersionTable.PSVersion.ToString() & type C:\\actions-runner\\.env & set CXQ_POLICY=C:\\cxq\\policy& "    \
+    "C:\\actions-runner\\cxq-fork-guard.exe"
+enum { WR_JIT_MAX = 65536 };
+
+#if defined(__x86_64__)
+#define WR_ABI __attribute__((ms_abi))
+#else
+#define WR_ABI
+#endif
+#define WR_U64 unsigned long long
+typedef WR_U64 (WR_ABI *wr_fn8)(WR_U64, WR_U64, WR_U64, WR_U64, WR_U64, WR_U64, WR_U64, WR_U64);
+#define WR_C8(f, a, b, c, d, e, g, h, i) ((wr_fn8)(f))((WR_U64)(a), (WR_U64)(b), (WR_U64)(c), (WR_U64)(d), (WR_U64)(e), (WR_U64)(g), (WR_U64)(h), (WR_U64)(i))
+
+static void *wr_k32, *wr_f_write;
+static WR_U64 wr_com;
+
+static void *wr_k(const char *name) {
+    if (!wr_k32) wr_k32 = LoadLibraryA("kernel32.dll");
+    return wr_k32 ? GetProcAddress(wr_k32, name) : 0;
+}
+
+/* COM1 for writing, 115200 8N1 binary without flow control (the defaults lost whole 16-byte FIFO
+   loads); markers fall back to stdout when there is no COM1 (tests) */
+static void wr_com_open(void) {
+    void *f_open = wr_k("CreateFileA"), *f_gst = wr_k("GetCommState"), *f_sst = wr_k("SetCommState");
+    unsigned char dcb[28];
+    WR_U64 h;
+    wr_f_write = wr_k("WriteFile");
+    if (!f_open || !wr_f_write) return;
+    h = WR_C8(f_open, (uintptr_t)"\\\\.\\COM1", 0xC0000000u /* GENERIC_READ|WRITE */, 0, 0, 3 /* OPEN_EXISTING */, 0, 0, 0);
+    if (h == (WR_U64)-1LL || h == 0) return;
+    wr_com = h;
+    memset(dcb, 0, sizeof dcb);
+    dcb[0] = 28;
+    if (f_gst && f_sst && WR_C8(f_gst, h, (uintptr_t)dcb, 0, 0, 0, 0, 0, 0)) {
+        unsigned baud = 115200, bits = 1; /* fBinary only: no parity check, no flow control */
+        memcpy(dcb + 4, &baud, 4);
+        memcpy(dcb + 8, &bits, 4);
+        dcb[18] = 8;
+        dcb[19] = 0;
+        dcb[20] = 0;
+        WR_C8(f_sst, h, (uintptr_t)dcb, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+static void wr_put(const char *s, long n) {
+    if (wr_com) {
+        while (n > 0) {
+            unsigned put = 0, chunk = n > 16 ? 16u : (unsigned)n; /* one UART FIFO load per write */
+            if (!WR_C8(wr_f_write, wr_com, (uintptr_t)s, (WR_U64)chunk, (uintptr_t)&put, 0, 0, 0, 0) || put == 0) return;
+            s += put;
+            n -= put;
+        }
+    } else
+        sy_write_all(1, s, n);
+}
+
+static void wr_mark(const char *fmt, ...) {
+    char b[512];
+    va_list ap;
+    int k;
+    va_start(ap, fmt);
+    k = vsnprintf(b, sizeof b - 3, fmt, ap);
+    va_end(ap);
+    if (k < 0) return;
+    if (k > (int)sizeof b - 3) k = (int)sizeof b - 3;
+    b[k++] = '\r';
+    b[k++] = '\n';
+    wr_put(b, k);
+}
+
+/* the drive whose volume label is CXQJOB, waiting up to 120 s for it to appear */
+static int wr_find_job(char *drive) {
+    void *f_vi = wr_k("GetVolumeInformationA");
+    int t;
+    if (!f_vi) return -ENOSYS;
+    for (t = 0; t < 240; t++) {
+        char c;
+        for (c = 'D'; c <= 'Z'; c++) {
+            char root[4] = {c, ':', '\\', 0}, label[64];
+            memset(label, 0, sizeof label);
+            if (WR_C8(f_vi, (uintptr_t)root, (uintptr_t)label, sizeof label, 0, 0, 0, 0, 0) && !strcmp(label, "CXQJOB")) {
+                drive[0] = c;
+                drive[1] = ':';
+                drive[2] = 0;
+                return 0;
+            }
+        }
+        sy_sleep_ms(500);
+    }
+    return -ENOENT;
+}
+
+static void wr_trim(char *s) {
+    long n = (long)strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) s[--n] = 0;
+}
+
+static int wr_read(const char *drive, const char *name, char *out, long cap) {
+    char p[64];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    int r;
+    snprintf(p, sizeof p, "%s\\%s", drive, name);
+    r = sy_read_file(p, &b, &n, (int64_t)cap - 1);
+    if (r < 0) return r;
+    memcpy(out, b, (size_t)n);
+    out[n] = 0;
+    mm_free(b);
+    wr_trim(out);
+    return 0;
+}
+
+/* KEY=value from "ip=.. gw=.. dns=..": digits, dots, slash and commas (dns=A,B) only */
+static int wr_kv(const char *s, const char *key, char *out, int cap) {
+    const char *p = strstr(s, key);
+    int n = 0;
+    if (!p) return -1;
+    p += strlen(key);
+    while (*p && *p != ' ' && *p != '\t' && n < cap - 1) {
+        if (!((*p >= '0' && *p <= '9') || *p == '.' || *p == '/' || *p == ',')) return -1;
+        out[n++] = *p++;
+    }
+    out[n] = 0;
+    return n > 0 ? 0 : -1;
+}
+
+/* static IPv4 on the first physical NIC (waits up to 60 s for it to come up) */
+static int wr_net(const char *spec) {
+    char ip[24], gw[24], dns[24], addr[24], cmd[1200];
+    char *slash;
+    sy_spawn_t o;
+    sy_exit_t st;
+    int r;
+    if (wr_kv(spec, "ip=", ip, sizeof ip) < 0 || wr_kv(spec, "gw=", gw, sizeof gw) < 0 || wr_kv(spec, "dns=", dns, sizeof dns) < 0 ||
+        !(slash = strchr(ip, '/')))
+        return -EINVAL;
+    snprintf(addr, sizeof addr, "%.*s", (int)(slash - ip), ip);
+    snprintf(cmd, sizeof cmd,
+             "$ErrorActionPreference='Stop'; for($i=0;$i -lt 60;$i++){$a=Get-NetAdapter -Physical|Where-Object Status -eq 'Up'|"
+             "Select-Object -First 1; if($a){break}; Start-Sleep 1}; if(-not $a){exit 3}; "
+             "Set-NetIPInterface -InterfaceIndex $a.ifIndex -Dhcp Disabled; "
+             "New-NetIPAddress -InterfaceIndex $a.ifIndex -IPAddress %s -PrefixLength %s -DefaultGateway %s|Out-Null; "
+             "Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses %s",
+             addr, slash + 1, gw, dns);
+    {
+        char *av[] = {"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd, 0};
+        sy_spawn_init(&o);
+        o.argv = av;
+        o.in_fd = o.out_fd = o.err_fd = SY_STDIO_NULL;
+        o.deadline_ms = 120000;
+        memset(&st, 0, sizeof st);
+        r = sy_proc_run(&o, &st);
+    }
+    r = r < 0 ? r : sy_exit_code(&st);
+    wr_mark("CXQ-RUNNER-NET ip=%s gw=%s dns=%s rc=%d", ip, gw, dns, r);
+    return r;
+}
+
+/* runner output (selftest: COM1 too, it holds no secret) */
+static int wr_log_fd(void) {
+    return sy_open(WR_LOG, O_WRONLY | O_CREAT | O_APPEND, 0600);
+}
+
+static void wr_halt(int halt) {
+    wr_mark("CXQ-RUNNER-HALT");
+    if (halt) {
+        char *av[] = {"shutdown.exe", "/s", "/t", "0", "/f", 0};
+        sy_spawn_t o;
+        sy_child_t c;
+        sy_exit_t st;
+        sy_spawn_init(&o);
+        o.argv = av;
+        o.in_fd = o.out_fd = o.err_fd = SY_STDIO_NULL;
+        if (sy_proc_spawn(&o, &c) == 0) sy_proc_wait(&c, &st);
+    }
+}
+
+int main(int argc, char **argv) {
+    static char jit[WR_JIT_MAX], buf[8192];
+    char drive[4] = {0}, cmd[600];
+    sy_spawn_t o;
+    sy_child_t c;
+    sy_exit_t st;
+    long timeout_s = 3600;
+    int i, r, halt = 1, selftest = 0, log = -1;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--no-halt")) halt = 0;
+        else if (!strcmp(argv[i], "--job-drive") && i + 1 < argc) snprintf(drive, sizeof drive, "%.2s", argv[++i]);
+        else {
+            sy_eprintf("usage: cxq-wrinit [--no-halt] [--job-drive X:]\n");
+            return 2;
+        }
+    }
+    wr_com_open();
+    wr_mark("CXQ-RUNNER-WRINIT version=%s com1=%s", WR_VERSION, wr_com ? "yes" : "no");
+    if (!drive[0] && (r = wr_find_job(drive)) < 0) {
+        wr_mark("CXQ-RUNNER-ERROR step=jobdisk %s", strerror(-r));
+        wr_halt(halt);
+        return 1;
+    }
+    wr_mark("CXQ-RUNNER-JOBDISK drive=%s", drive);
+    if (wr_read(drive, "timeout", buf, 32) == 0 && atol(buf) > 0) timeout_s = atol(buf);
+    selftest = wr_read(drive, "selftest", buf, sizeof buf) == 0;
+    if (wr_read(drive, "net", buf, sizeof buf) == 0 && wr_net(buf) != 0) {
+        wr_mark("CXQ-RUNNER-ERROR step=net");
+        wr_halt(halt);
+        return 1;
+    }
+    if (wr_read(drive, "policy", buf, sizeof buf - 1) < 0) {
+        wr_mark("CXQ-RUNNER-ERROR step=policy missing");
+        wr_halt(halt);
+        return 1;
+    }
+    {
+        long bn = (long)strlen(buf);
+        buf[bn] = '\n';
+        buf[bn + 1] = 0;
+    }
+    sy_mkdir_all("C:\\cxq", 0755);
+    if ((r = sy_write_file(WR_POLICY, buf, (int64_t)strlen(buf), 0644)) < 0) {
+        wr_mark("CXQ-RUNNER-ERROR step=policy write %s", strerror(-r));
+        wr_halt(halt);
+        return 1;
+    }
+    if (!selftest) {
+        if ((r = wr_read(drive, "jitconfig", jit, sizeof jit)) < 0 || !jit[0]) {
+            wr_mark("CXQ-RUNNER-ERROR step=jitconfig %s", r < 0 ? strerror(-r) : "empty");
+            wr_halt(halt);
+            return 1;
+        }
+        for (i = 0; jit[i]; i++) {
+            char ch = jit[i];
+            if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '+' || ch == '/' || ch == '=')) {
+                wr_mark("CXQ-RUNNER-ERROR step=jitconfig not base64");
+                wr_halt(halt);
+                return 1;
+            }
+        }
+    }
+    log = wr_log_fd();
+    sy_spawn_init(&o);
+    o.cwd = WR_RUNNER;
+    o.in_fd = SY_STDIO_NULL;
+    o.out_fd = log >= 0 ? log : SY_STDIO_NULL;
+    o.flags = SY_SPAWN_ERR_TO_OUT;
+    o.deadline_ms = timeout_s * 1000;
+    if (selftest) {
+        char *av[] = {"cmd.exe", "/d", "/c", cmd, 0};
+        snprintf(cmd, sizeof cmd, "%s", WR_SELFTEST_CMD);
+        o.argv = av;
+        r = sy_proc_spawn(&o, &c);
+    } else {
+        char *av[] = {"cmd.exe", "/d", "/c", WR_RUNNER "\\run.cmd", "--jitconfig", jit, 0};
+        o.argv = av;
+        r = sy_proc_spawn(&o, &c);
+    }
+    if (r < 0) {
+        wr_mark("CXQ-RUNNER-ERROR step=spawn %s", strerror(-r));
+        wr_halt(halt);
+        return 1;
+    }
+    wr_mark("CXQ-RUNNER-START pid=%d mode=%s", c.pid, selftest ? "selftest" : "runner");
+    memset(jit, 0, sizeof jit);
+    r = sy_proc_wait(&c, &st);
+    if (log >= 0) close(log);
+    if (selftest) {
+        /* the self test's output holds no secret: copy it to the console */
+        unsigned char *b = 0;
+        int64_t n = 0;
+        if (sy_read_file(WR_LOG, &b, &n, 1 << 20) == 0) {
+            wr_put((const char *)b, (long)n);
+            mm_free(b);
+        }
+    }
+    if (r < 0) wr_mark("CXQ-RUNNER-ERROR step=wait %s", strerror(-r));
+    else if (st.timed_out) wr_mark("CXQ-RUNNER-TIMEOUT after=%ld", timeout_s);
+    else wr_mark("%s rc=%d", selftest ? "CXQ-SELFTEST-EXIT" : "CXQ-RUNNER-EXIT", sy_exit_code(&st));
+    wr_halt(halt);
+    return 0;
+}
