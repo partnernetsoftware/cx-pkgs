@@ -99,7 +99,7 @@ PR, so this stays a description of the system as it is, not a history.
 - `cx-qemu` (`apps/cx-qemu/cx-qemu.cx`, `cqvirt.cx`, `cqmac.cx`; `cqfw.cx` in [#53]): run / mcp /
   selftest / macos run|mcp|clone.
 - `cxq-runner` (`apps/cxq-runner`, main): a fresh VM per GitHub job, JIT runner config, in-VM fork
-  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#NEWPR];
+  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#78];
   adoption order in section 6a.
 - `cx-ctr` (`apps/cx-ctr` + `pkgs/ctr`, [#56]): OCI pull, layer store, Linux namespaces and cgroups
   runtime (container track C0/C1); on macOS and Windows it will run inside a small cx-qemu Linux VM.
@@ -238,7 +238,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | ⬜ | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
 | Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) | ⬜ | ⬜ | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]); fork timing not measured yet | 🟡 same VM as macOS arm64 |
 | Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | 🟡 APFS clone of a UTM bundle; `reset_password` makes a per-clone admin (password only in the host-side guest.secret), root agent for exec; image archived on the owner's disk ([#34]) | 🟡 same image as macOS arm64 |
-| One-job GitHub runner | ✅ selftest on main ([vm-kvm][cxqr]) + e2e in a private test repo ([#45]) | 🟡 VZ guest selftest green on the M4 Pro (DHCP, Rosetta x86_64, HTTPS, runner binary) + pool mode ([#NEWPR]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix; cx-darwin covers checks meanwhile |
+| One-job GitHub runner | ✅ selftest on main ([vm-kvm][cxqr]) + e2e in a private test repo ([#45]) | 🟡 VZ guest selftest green on the M4 Pro (DHCP, Rosetta x86_64, HTTPS, runner binary) + pool mode ([#78]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix; cx-darwin covers checks meanwhile |
 
 Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, and landing the open
 PRs (section 6) so that 🟡 cells can turn ✅.
@@ -323,7 +323,7 @@ even lighter needs are met, and let both evolve together, sharing what they have
 
 ## 6a. CI runner adoption
 
-How cx and cx-pkgs CI cells move onto cxq-runner VMs: `apps/cxq-runner/ADOPTION.md` ([#NEWPR]). Order agreed with cc (mailbox #9):
+How cx and cx-pkgs CI cells move onto cxq-runner VMs: `apps/cxq-runner/ADOPTION.md` ([#78]). Order agreed with cc (mailbox #9):
 1) cx-pkgs lnx/arm64 on the M4 Pro (VZ arm64 Linux guest); 2) cx Linux x86_64 lanes and cx-pkgs
 lnx/x86_64 on an x86 KVM-accel host (Vultr); 3) osx/x86_64 + osx/arm64 via macOS guests on the
 M4 Pro; 4) cx linux-arm64; 5) cx-pkgs Windows cells. Each move: shadow for 10 pushes, then flip a
@@ -349,7 +349,7 @@ each stage.
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
 | Windows images | [#40] (merged) | Windows image row |
 | UEFI PC (OVMF, PCI, ACPI, NVMe, display) | [#53] | Win x64 boot |
-| One-job runners | [#45] (merged), [#NEWPR] (M4 VZ arm64 + pool) | runner row |
+| One-job runners | [#45] (merged), [#78] (M4 VZ arm64 + pool) | runner row |
 
 [vmkvm]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm.yml?query=branch%3Amain
 [cxqr]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm.yml?query=branch%3Amain
@@ -382,5 +382,6 @@ each stage.
 [#39]: https://github.com/partnernetsoftware/cx-pkgs/pull/39
 [#40]: https://github.com/partnernetsoftware/cx-pkgs/pull/40
 [#45]: https://github.com/partnernetsoftware/cx-pkgs/pull/45
+[#78]: https://github.com/partnernetsoftware/cx-pkgs/pull/78
 
 _Last verified against `main` and the open PRs: 2026-12-18._
