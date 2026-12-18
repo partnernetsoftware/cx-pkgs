@@ -38,3 +38,30 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    in `facts/apps-case-known-break.tsv` with its exact fail form and CI run ids. Timing checks
    use deadlines that only a hang can meet, except where the deadline itself is what is
    tested; macOS cells share the self-hosted M4 Pro with VM jobs and run slower under load.
+
+## Generated files and merge conflicts
+
+Most open pull requests conflict with each other in the same few files, so they have to be
+merged one at a time and rebuilt after each merge:
+
+| File | Made by | Why it conflicts |
+|---|---|---|
+| `docs/api/**` | `tools/gen-api-docs.cx -- --write` | every API change rewrites the shared `docs/api/index.tsv` |
+| `facts/ci-test-ledger.tsv` | `tools/check-ci-ledger.cx -- --write` | every new test adds a row next to others |
+| `index.tsv` | by hand (sha256 and version per file) | neighbouring rows change together |
+| `facts/test-replacements.tsv`, `facts/apps-case-known-break.tsv` | by hand, appended | every PR appends at the same end |
+
+Today: when a branch conflicts with main, rebuild it on main (cherry-pick your own commits),
+take main's copy of each generated file and run its `--write` again; re-add appended rows
+last, with the new commit SHA where a row names one.
+
+Proposed structural fix (needs one setting from the repository owner): pull requests stop
+committing the derived files (`docs/api/**`, `facts/ci-test-ledger.tsv`, the sha256 column
+of `index.tsv`); their CI still runs the generators in `--check` mode against a fresh copy
+and fails only on a real error, not on drift. A `regen` job on push to main runs the
+generators with `--write` and commits the result as `github-actions[bot]`. The `main-protect`
+ruleset requires `ci-ok` on every push to main and has no bypass actors, so the owner adds
+GitHub Actions (or a dedicated GitHub App) as a bypass actor for that one job. Hand-kept
+tables that only grow get one file per row under a directory (for example
+`facts/test-replacements.d/<sha>-<name>.tsv`), read by the tools in name order, so two pull
+requests never touch the same file.
