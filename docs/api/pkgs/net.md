@@ -6,7 +6,7 @@
 | --- | --- | --- | --- | --- | --- |
 | [`net.h2frame`](#neth2frame) | `#pragma cx use net.h2frame` | 0.1.0 | - | `pkgs/net/check-h2frame.cx` | RFC 9113 frame header, SETTINGS value checks, padding and flood counters shared by proxy.h2 and http.h2client |
 | [`net.hpack`](#nethpack) | `#pragma cx use net.hpack` | 0.1.0 | mem.bytes,mem.heap | `pkgs/net/check-hpack.cx` | RFC 7541 HPACK codec (Huffman, static and dynamic tables, header list cap) shared by proxy.h2 and http.h2client |
-| [`net.httpd`](#nethttpd) | `#pragma cx use net.httpd` | 0.1.1 | sysx.net,textx.chunked | `pkgs/net/check-httpd.cx` | HTTP/1.1 plaintext server core over sysx.net |
+| [`net.httpd`](#nethttpd) | `#pragma cx use net.httpd` | 0.2.0 | sysx.net,textx.chunked | `pkgs/net/check-httpd.cx` | HTTP/1.1 plaintext server core over sysx.net (fork per connection, or an inline poll loop without fork) |
 | [`net.ws`](#netws) | `#pragma cx use net.ws` | 0.3.0 | net.wsframe,crypto.sha1,crypto.b64,sys.poll,sys.time,sysx.net | `pkgs/net/check-ws.cx` | RFC 6455 WebSocket client and server over a connected fd |
 | [`net.wsframe`](#netwsframe) | `#pragma cx use net.wsframe` | 0.2.0 | crypto.sha1,crypto.b64,crypto.ct,mem.bytes,sys.syscall,text.fmt,text.text | - | RFC 6455 handshake and frame codec shared by net.ws and proxy.ws |
 
@@ -282,7 +282,7 @@ long hpk_encode(unsigned char *out, long cap, long pos, const char *name, long n
 
 Source: [`pkgs/net/httpd.cx`](../../../pkgs/net/httpd.cx)
 
-HTTP/1.1 plaintext server core over sysx.net
+HTTP/1.1 plaintext server core over sysx.net (fork per connection, or an inline poll loop without fork)
 
 ### hs_config_init
 
@@ -290,7 +290,7 @@ HTTP/1.1 plaintext server core over sysx.net
 void hs_config_init(hs_config_t *cfg)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L115)
+[source](../../../pkgs/net/httpd.cx#L137)
 
 ### hs_req_init
 
@@ -298,7 +298,7 @@ void hs_config_init(hs_config_t *cfg)
 void hs_req_init(hs_request *req)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L135)
+[source](../../../pkgs/net/httpd.cx#L158)
 
 ### hs_req_free
 
@@ -306,7 +306,7 @@ void hs_req_init(hs_request *req)
 void hs_req_free(hs_request *req)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L157)
+[source](../../../pkgs/net/httpd.cx#L180)
 
 ### hs_req_reset
 
@@ -314,7 +314,7 @@ void hs_req_free(hs_request *req)
 void hs_req_reset(hs_request *req)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L179)
+[source](../../../pkgs/net/httpd.cx#L202)
 
 ### hs_parse_request
 
@@ -322,7 +322,7 @@ void hs_req_reset(hs_request *req)
 int hs_parse_request(hs_request *req, const char *buf, long len, long max_header_bytes, long *hdr_end_out)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L242)
+[source](../../../pkgs/net/httpd.cx#L265)
 
 ### hs_req_method
 
@@ -330,7 +330,7 @@ int hs_parse_request(hs_request *req, const char *buf, long len, long max_header
 const char *hs_req_method(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L423)
+[source](../../../pkgs/net/httpd.cx#L446)
 
 ### hs_req_path
 
@@ -338,7 +338,7 @@ const char *hs_req_method(const void *req_p)
 const char *hs_req_path(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L427)
+[source](../../../pkgs/net/httpd.cx#L450)
 
 ### hs_req_query
 
@@ -346,7 +346,7 @@ const char *hs_req_path(const void *req_p)
 const char *hs_req_query(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L431)
+[source](../../../pkgs/net/httpd.cx#L454)
 
 ### hs_req_target
 
@@ -354,7 +354,7 @@ const char *hs_req_query(const void *req_p)
 const char *hs_req_target(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L435)
+[source](../../../pkgs/net/httpd.cx#L458)
 
 ### hs_req_version
 
@@ -362,7 +362,7 @@ const char *hs_req_target(const void *req_p)
 int hs_req_version(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L439)
+[source](../../../pkgs/net/httpd.cx#L462)
 
 ### hs_req_header
 
@@ -370,7 +370,7 @@ int hs_req_version(const void *req_p)
 int hs_req_header(const void *req_p, const char *name, char *out, long cap)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L443)
+[source](../../../pkgs/net/httpd.cx#L466)
 
 ### hs_req_content_length
 
@@ -378,7 +378,7 @@ int hs_req_header(const void *req_p, const char *name, char *out, long cap)
 long hs_req_content_length(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L466)
+[source](../../../pkgs/net/httpd.cx#L489)
 
 ### hs_req_is_chunked
 
@@ -386,7 +386,7 @@ long hs_req_content_length(const void *req_p)
 int hs_req_is_chunked(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L470)
+[source](../../../pkgs/net/httpd.cx#L493)
 
 ### hs_req_keep_alive
 
@@ -394,7 +394,7 @@ int hs_req_is_chunked(const void *req_p)
 int hs_req_keep_alive(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L474)
+[source](../../../pkgs/net/httpd.cx#L497)
 
 ### hs_req_expect_continue
 
@@ -402,7 +402,7 @@ int hs_req_keep_alive(const void *req_p)
 int hs_req_expect_continue(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L478)
+[source](../../../pkgs/net/httpd.cx#L501)
 
 ### hs_req_err_status
 
@@ -410,7 +410,7 @@ int hs_req_expect_continue(const void *req_p)
 int hs_req_err_status(const void *req_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L521)
+[source](../../../pkgs/net/httpd.cx#L559)
 
 ### hs_res_status
 
@@ -418,7 +418,7 @@ int hs_req_err_status(const void *req_p)
 int hs_res_status(void *res_p, int status_code, const char *reason)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L629)
+[source](../../../pkgs/net/httpd.cx#L667)
 
 ### hs_res_header
 
@@ -426,7 +426,7 @@ int hs_res_status(void *res_p, int status_code, const char *reason)
 int hs_res_header(void *res_p, const char *name, const char *value)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L650)
+[source](../../../pkgs/net/httpd.cx#L688)
 
 ### hs_res_send
 
@@ -434,7 +434,7 @@ int hs_res_header(void *res_p, const char *name, const char *value)
 int hs_res_send(void *res_p, const void *body, long len)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L701)
+[source](../../../pkgs/net/httpd.cx#L739)
 
 ### hs_listen_cfg
 
@@ -442,7 +442,7 @@ int hs_res_send(void *res_p, const void *body, long len)
 int hs_listen_cfg(hs_server **out, const hs_config_t *cfg)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L967)
+[source](../../../pkgs/net/httpd.cx#L1223)
 
 ### hs_listen
 
@@ -450,7 +450,7 @@ int hs_listen_cfg(hs_server **out, const hs_config_t *cfg)
 int hs_listen(hs_server **out, const char *bind, int port, int reuse_port, long idle_ms)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1032)
+[source](../../../pkgs/net/httpd.cx#L1298)
 
 ### hs_port
 
@@ -458,7 +458,7 @@ int hs_listen(hs_server **out, const char *bind, int port, int reuse_port, long 
 int hs_port(const hs_server *srv)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1042)
+[source](../../../pkgs/net/httpd.cx#L1308)
 
 ### hs_listen_fd
 
@@ -466,7 +466,7 @@ int hs_port(const hs_server *srv)
 int hs_listen_fd(const hs_server *srv)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1043)
+[source](../../../pkgs/net/httpd.cx#L1309)
 
 ### hs_active_children
 
@@ -474,7 +474,7 @@ int hs_listen_fd(const hs_server *srv)
 int hs_active_children(const hs_server *srv)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1044)
+[source](../../../pkgs/net/httpd.cx#L1310)
 
 ### hs_crashed_children
 
@@ -482,7 +482,28 @@ int hs_active_children(const hs_server *srv)
 int hs_crashed_children(const hs_server *srv)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1045)
+[source](../../../pkgs/net/httpd.cx#L1311)
+
+### hs_serve_inline
+
+```c
+int hs_serve_inline(const hs_server *srv)
+```
+
+1 when SRV serves without fork (HS_SERVE_INLINE, or AUTO on a platform without fork once the
+first connection came in), else 0.
+
+[source](../../../pkgs/net/httpd.cx#L1315)
+
+### hs_open_conns
+
+```c
+int hs_open_conns(const hs_server *srv)
+```
+
+Connections the inline loop holds open (waiting for a request head or keep-alive idle).
+
+[source](../../../pkgs/net/httpd.cx#L1318)
 
 ### hs_step
 
@@ -490,7 +511,7 @@ int hs_crashed_children(const hs_server *srv)
 int hs_step(hs_server *srv, hs_handler fn, void *ud, long timeout_ms)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1047)
+[source](../../../pkgs/net/httpd.cx#L1320)
 
 ### hs_serve
 
@@ -498,7 +519,7 @@ int hs_step(hs_server *srv, hs_handler fn, void *ud, long timeout_ms)
 int hs_serve(hs_server *srv, hs_handler fn, void *ud)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1166)
+[source](../../../pkgs/net/httpd.cx#L1450)
 
 ### hs_close
 
@@ -506,7 +527,7 @@ int hs_serve(hs_server *srv, hs_handler fn, void *ud)
 int hs_close(hs_server *srv, int drain_ms)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1190)
+[source](../../../pkgs/net/httpd.cx#L1474)
 
 ### hs_req_body
 
@@ -514,7 +535,7 @@ int hs_close(hs_server *srv, int drain_ms)
 int hs_req_body(const void *req_p, char **out, long *outlen, long cap)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1227)
+[source](../../../pkgs/net/httpd.cx#L1515)
 
 ### hs_res_begin_stream
 
@@ -522,7 +543,7 @@ int hs_req_body(const void *req_p, char **out, long *outlen, long cap)
 int hs_res_begin_stream(void *res_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1382)
+[source](../../../pkgs/net/httpd.cx#L1670)
 
 ### hs_res_write_chunk
 
@@ -530,7 +551,7 @@ int hs_res_begin_stream(void *res_p)
 int hs_res_write_chunk(void *res_p, const void *data, long len)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1433)
+[source](../../../pkgs/net/httpd.cx#L1721)
 
 ### hs_res_stream_write
 
@@ -538,7 +559,7 @@ int hs_res_write_chunk(void *res_p, const void *data, long len)
 int hs_res_stream_write(void *res_p, const void *data, long len)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1467)
+[source](../../../pkgs/net/httpd.cx#L1755)
 
 ### hs_res_flush
 
@@ -546,7 +567,7 @@ int hs_res_stream_write(void *res_p, const void *data, long len)
 int hs_res_flush(void *res_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1471)
+[source](../../../pkgs/net/httpd.cx#L1759)
 
 ### hs_res_end_stream
 
@@ -554,7 +575,7 @@ int hs_res_flush(void *res_p)
 int hs_res_end_stream(void *res_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1477)
+[source](../../../pkgs/net/httpd.cx#L1765)
 
 ### hs_res_stream_end
 
@@ -562,7 +583,7 @@ int hs_res_end_stream(void *res_p)
 int hs_res_stream_end(void *res_p)
 ```
 
-[source](../../../pkgs/net/httpd.cx#L1494)
+[source](../../../pkgs/net/httpd.cx#L1782)
 
 ### Constants and types
 
@@ -571,6 +592,9 @@ int hs_res_stream_end(void *res_p)
 | `HS_OK` | const | `HS_OK = 0` |  |
 | `HS_HANDLED` | const | `HS_HANDLED = 1` |  |
 | `HS_DEFAULT_404` | const | `HS_DEFAULT_404 = 0` |  |
+| `HS_SERVE_AUTO` | const | `HS_SERVE_AUTO = 0` |  |
+| `HS_SERVE_FORK` | const | `HS_SERVE_FORK = 1` |  |
+| `HS_SERVE_INLINE` | const | `HS_SERVE_INLINE = 2` |  |
 | `HS_PARSE_NEED_MORE` | const | `HS_PARSE_NEED_MORE = 0` |  |
 | `HS_PARSE_OK` | const | `HS_PARSE_OK = 1` |  |
 | `HS_DEFAULT_BACKLOG` | const | `HS_DEFAULT_BACKLOG = 128` |  |
@@ -589,6 +613,7 @@ int hs_res_stream_end(void *res_p)
 | `hs_header_t` | type | `typedef struct hs_header_t` |  |
 | `hs_conn_state` | type | `typedef struct hs_conn_state` |  |
 | `hs_request` | type | `typedef struct hs_request` |  |
+| `hs_iconn` | type | `typedef struct hs_iconn` | One connection of the inline loop: its fd, unread bytes, how many requests it served and the deadline of what it waits for (header_timeout before the first byte of a request, idle_timeout between keep... |
 | `hs_server` | type | `typedef struct hs_server` |  |
 | `hs_res_hdr` | type | `typedef struct hs_res_hdr` |  |
 | `hs_response` | type | `typedef struct hs_response` |  |
