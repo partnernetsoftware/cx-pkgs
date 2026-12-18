@@ -20,6 +20,7 @@
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
 | [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.2.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
 | [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
+| [`vm.vz`](#vmvz) | `#pragma cx use vm.vz` | 0.1.0 | os.objc,crypto.b64,mem.heap | `pkgs/vm/check-vz.cx` | macOS guests on Apple Virtualization.framework: UTM or cx-qemu bundles, start/stop/pause/save/restore, NAT, virtio-fs share, vsock, built-in VNC (cx-qemu) |
 | [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.0 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
 
 ## vm.cpio
@@ -1951,6 +1952,163 @@ address, whose low bit of the first byte is set).
 | `VNT_Q_RX` | const | `VNT_Q_RX = 0` |  |
 | `VNT_Q_TX` | const | `VNT_Q_TX = 1` |  |
 | `vnt_dev` | type | `typedef struct vnt_dev` |  |
+
+## vm.vz
+
+Source: [`pkgs/vm/vz.cx`](../../../pkgs/vm/vz.cx)
+
+macOS guests on Apple Virtualization.framework: UTM or cx-qemu bundles, start/stop/pause/save/restore, NAT, virtio-fs share, vsock, built-in VNC (cx-qemu)
+
+### vz_supported
+
+```c
+int vz_supported(void)
+```
+
+[source](../../../pkgs/vm/vz.cx#L138)
+
+### vz_init
+
+```c
+void vz_init(vz_opts *o)
+```
+
+[source](../../../pkgs/vm/vz.cx#L223)
+
+### vz_bundle
+
+```c
+int vz_bundle(vz_opts *o, const char *dir, char *err, int cap)
+```
+
+[source](../../../pkgs/vm/vz.cx#L308)
+
+### vz_rosetta
+
+```c
+int vz_rosetta(void)
+```
+
+Rosetta for Linux on this host: 2 installed, 1 not installed (softwareupdate --install-rosetta),
+0 not supported (Intel Mac, macOS < 13), -ENOSYS off macOS.
+
+[source](../../../pkgs/vm/vz.cx#L327)
+
+### vz_open
+
+```c
+int vz_open(vz_vm *v, const vz_opts *o, char *err, int cap)
+```
+
+[source](../../../pkgs/vm/vz.cx#L351)
+
+### vz_start
+
+```c
+int vz_start(vz_vm *v, long timeout_ms, char *err, int cap)
+```
+
+[source](../../../pkgs/vm/vz.cx#L531)
+
+### vz_stop
+
+```c
+int vz_stop(vz_vm *v, long ms)
+```
+
+[source](../../../pkgs/vm/vz.cx#L534)
+
+### vz_pause
+
+```c
+int vz_pause(vz_vm *v, long ms)
+```
+
+[source](../../../pkgs/vm/vz.cx#L535)
+
+### vz_resume
+
+```c
+int vz_resume(vz_vm *v, long ms)
+```
+
+[source](../../../pkgs/vm/vz.cx#L536)
+
+### vz_save
+
+```c
+int vz_save(vz_vm *v, const char *path, long ms)
+```
+
+[source](../../../pkgs/vm/vz.cx#L537)
+
+### vz_restore
+
+```c
+int vz_restore(vz_vm *v, const char *path, long ms)
+```
+
+[source](../../../pkgs/vm/vz.cx#L543)
+
+### vz_state
+
+```c
+int vz_state(vz_vm *v)
+```
+
+[source](../../../pkgs/vm/vz.cx#L552)
+
+### vz_request_stop
+
+```c
+int vz_request_stop(vz_vm *v)
+```
+
+[source](../../../pkgs/vm/vz.cx#L563)
+
+### vz_vnc
+
+```c
+int vz_vnc(vz_vm *v, int port, const char *password)
+```
+
+[source](../../../pkgs/vm/vz.cx#L588)
+
+### vz_vsock
+
+```c
+int vz_vsock(vz_vm *v, unsigned port, long timeout_ms)
+```
+
+Connect to guest vsock PORT, retrying until TIMEOUT_MS (the guest service may not be up yet).
+Returns a file descriptor the caller owns (a dup of the framework's), or -errno.
+
+[source](../../../pkgs/vm/vz.cx#L617)
+
+### vz_close
+
+```c
+void vz_close(vz_vm *v)
+```
+
+[source](../../../pkgs/vm/vz.cx#L646)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `VZ_STOPPED` | const | `VZ_STOPPED = 0` | VZVirtualMachineState |
+| `VZ_RUNNING` | const | `VZ_RUNNING = 1` | VZVirtualMachineState |
+| `VZ_PAUSED` | const | `VZ_PAUSED = 2` | VZVirtualMachineState |
+| `VZ_ERROR` | const | `VZ_ERROR = 3` | VZVirtualMachineState |
+| `VZ_STARTING` | const | `VZ_STARTING = 4` | VZVirtualMachineState |
+| `VZ_PAUSING` | const | `VZ_PAUSING = 5` | VZVirtualMachineState |
+| `VZ_RESUMING` | const | `VZ_RESUMING = 6` | VZVirtualMachineState |
+| `VZ_STOPPING` | const | `VZ_STOPPING = 7` | VZVirtualMachineState |
+| `VZ_SAVING` | const | `VZ_SAVING = 8` | VZVirtualMachineState |
+| `VZ_RESTORING` | const | `VZ_RESTORING = 9` | VZVirtualMachineState |
+| `vz_opts` | type | `typedef struct vz_opts` |  |
+| `vz_vm` | type | `typedef struct vz_vm` |  |
 
 ## vm.x86
 
