@@ -43,7 +43,9 @@
  * MCP tools (same names and shapes as the Linux/Windows guests, cqmcp.cx): screenshot, click,
  * move, scroll, type, key, exec, spawn, read_file, write_file, wait_for (agent | screen),
  * a11y_tree, a11y_find, a11y_at, a11y_act, status; macOS additions: shutdown (graceful: the
- * guest's power button, confirmed), save_state (pause, write the state file, resume). */
+ * guest's power button, confirmed), save_state (pause, write the state file, resume),
+ * reset_password / type_secret (the guest password lives only in DIR/guest.secret, mode 0600),
+ * exec with root:true (the root agent, cxqga-mac --install-root, vsock 7701). */
 #pragma cx use vm.vz
 #pragma cx use rfb.client
 #pragma cx use rfb.keymap
@@ -58,7 +60,7 @@
 #pragma cx use mem.heap
 
 #define CQX_PROTO "2025-06-18"
-enum { CQX_PENDING = 64, CQX_AGENT_PORT = 7700 };
+enum { CQX_PENDING = 64, CQX_AGENT_PORT = 7700, CQX_ROOT_PORT = 7701 };
 
 /* X11 keysyms */
 enum {
@@ -221,6 +223,7 @@ static int cqx_share(vz_opts *o, const char *share) {
 }
 
 /* ---- the running guest ---- */
+static char cqx_secret[1100]; /* host file with the guest account's password (reset_password) */
 static int cqx_console; /* run: the guest's virtio console to standard output (mcp: stdout is MCP) */
 static vz_opts cqx_o;
 static vz_vm cqx_v;
@@ -268,6 +271,12 @@ static int cqx_boot(const cqx_args *a, char *err, int cap) {
                 return -EINVAL;
             }
         }
+    }
+    if (a->dir) snprintf(cqx_secret, sizeof cqx_secret, "%s/guest.secret", a->dir);
+    else {
+        const char *sl = strrchr(a->disk, '/');
+        if (sl) snprintf(cqx_secret, sizeof cqx_secret, "%.*s/guest.secret", (int)(sl - a->disk), a->disk);
+        else snprintf(cqx_secret, sizeof cqx_secret, "guest.secret");
     }
     if (a->cpus > 0) cqx_o.cpus = a->cpus;
     if (a->mem > 0) cqx_o.mem_mb = a->mem;
@@ -497,9 +506,10 @@ static const char cqx_tools_json[] =
     "{\"tools\":["
     "{\"name\":\"screenshot\",\"description\":\"PNG of the macOS guest screen (through the VM's display; works at any boot stage). "
     "path: also save it on the host.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},"
-    "{\"name\":\"exec\",\"description\":\"Run a program in the guest through the guest agent; returns exit code and combined output.\","
+    "{\"name\":\"exec\",\"description\":\"Run a program in the guest through the guest agent; returns exit code and combined output. "
+    "root: through the root agent (cxqga-mac --install-root, vsock 7701) instead of the user's.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
-    "\"timeout_ms\":{\"type\":\"number\"}},\"required\":[\"argv\"]}},"
+    "\"timeout_ms\":{\"type\":\"number\"},\"root\":{\"type\":\"boolean\"}},\"required\":[\"argv\"]}},"
     "{\"name\":\"spawn\",\"description\":\"Start a long-running program in the guest detached (open -a TextEdit); returns its pid at once.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},"
     "\"required\":[\"argv\"]}},"
@@ -547,7 +557,13 @@ static const char cqx_tools_json[] =
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"force\":{\"type\":\"boolean\"}}}},"
     "{\"name\":\"save_state\",\"description\":\"Save the running VM's full state to a host file (pause, save, resume); "
     "start from it later with cx-qemu macos run DIR --restore FILE.\","
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}"
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
+    "{\"name\":\"reset_password\",\"description\":\"Give the guest account (default minicon) a new random password through the "
+    "root agent, also for autologin; the password stays in a host file next to the guest (guest.secret), never in replies.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"user\":{\"type\":\"string\"}}}},"
+    "{\"name\":\"type_secret\",\"description\":\"Type the stored guest password (from reset_password) into the focused "
+    "field, e.g. an admin prompt; enter: press Return after it.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"enter\":{\"type\":\"boolean\"}}}}"
     "]}";
 
 static cqx_pend *cqx_pend_new(const char *rid, int kind, long tmo_ms) {
@@ -624,6 +640,175 @@ static void cqx_tool_screenshot(const char *rid, js_val *args) {
     mm_free(png);
 }
 
+static void cqx_agent_line(char *line, long n);
+static void cqx_lines(cqx_sb *b, void (*fn)(char *, long));
+static cqx_pend *cqx_pend_new(const char *rid, int kind, long tmo_ms);
+
+/* One request to the root agent (cxqga-mac --install-root, a LaunchDaemon on vsock 7701): its own
+   connection, opened, used and closed here; the MCP loop waits for it (TMO_MS bounds it).
+   RID non-NULL: the reply is answered like any agent reply (cqx_agent_line). RID NULL: nothing is
+   sent to the MCP client; the result is the exit code (exec) or -errno. */
+static long cqx_root_id;
+static const char *cqx_root_rid;
+static int cqx_root_kind, cqx_root_done, cqx_root_code, cqx_root_sent;
+static void cqx_root_line(char *line, long n) {
+    char err[64];
+    js_val *m;
+    if (cqx_root_done || n <= 0 || line[0] != '{') return;
+    m = js_parse(line, n, err, sizeof err);
+    if (!m) return;
+    if ((long)js_num(js_get(m, "id")) == cqx_root_id && !js_get(m, "event")) {
+        cqx_root_done = 1;
+        cqx_root_code = js_bool(js_get(m, "ok")) ? (int)js_num(js_get(m, "code")) : -EIO;
+        if (cqx_root_rid) {
+            cqx_pend *p = cqx_pend_new(cqx_root_rid, cqx_root_kind, 1000);
+            if (p) {
+                p->agent_id = cqx_root_id;
+                cqx_agent_line(line, n);
+            }
+        }
+    }
+    js_free(m);
+}
+
+static int cqx_root_call(const char *rid, int kind, cqx_sb *b, long tmo_ms) {
+    static char buf[1 << 16];
+    cqx_sb in;
+    int fd, r = -ETIMEDOUT;
+    int64_t end;
+    if (cqx_s.stopped) {
+        if (rid) cqx_texts(rid, "guest is not running", 1);
+        return -EINVAL;
+    }
+    fd = vz_vsock(&cqx_v, CQX_ROOT_PORT, 2000);
+    if (fd < 0) {
+        if (rid) cqx_texts(rid, "root agent not reachable on vsock 7701 (install it once in the guest: sudo cxqga-mac --install-root)", 1);
+        return fd;
+    }
+    cqx_root_id = ++cqx_s.next_id;
+    cqx_root_rid = rid;
+    cqx_root_kind = kind;
+    cqx_root_done = 0;
+    cqx_root_sent = 0;
+    cqx_put(b, "\n", 1);
+    if (b->oom || sy_write_all(fd, b->p, b->n) < 0) {
+        sy_close(fd);
+        if (rid) cqx_texts(rid, "cannot send the root agent request", 1);
+        return -EIO;
+    }
+    cqx_root_sent = 1;
+    memset(&in, 0, sizeof in);
+    end = sy_mono_ns() + (int64_t)(tmo_ms + 5000) * 1000000;
+    while (!cqx_root_done && sy_mono_ns() < end) {
+        long k;
+        if (sy_readable(fd, 200) <= 0) continue;
+        k = sy_read(fd, buf, sizeof buf);
+        if (k <= 0) {
+            r = -EIO;
+            break;
+        }
+        cqx_put(&in, buf, k);
+        if (in.oom) break;
+        cqx_lines(&in, cqx_root_line);
+    }
+    if (cqx_root_done) r = cqx_root_code;
+    else if (rid) cqx_texts(rid, r == -EIO ? "root agent closed the connection" : "root agent timed out", 1);
+    cqx_free(&in);
+    sy_close(fd);
+    return r;
+}
+
+/* reset_password: a fresh random password for the guest account, set through the root agent
+   (dscl, and the autologin password), kept only in a host file next to the guest
+   (guest.secret, mode 0600) so it never goes through the MCP client; type_secret types it. */
+static int cqx_secret_read(char *user, int ucap, char *pw, int pcap) {
+    unsigned char *d = 0;
+    int64_t n = 0;
+    char *tab, *nl;
+    int r = sy_read_file(cqx_secret, &d, &n, 4096);
+    if (r < 0) return r;
+    tab = strchr((char *)d, '\t');
+    nl = tab ? strchr(tab, '\n') : 0;
+    if (!tab || !nl || tab - (char *)d >= ucap || nl - tab - 1 >= pcap) {
+        free(d);
+        return -EINVAL;
+    }
+    snprintf(user, (size_t)ucap, "%.*s", (int)(tab - (char *)d), (char *)d);
+    snprintf(pw, (size_t)pcap, "%.*s", (int)(nl - tab - 1), tab + 1);
+    free(d);
+    return 0;
+}
+
+static void cqx_tool_passwd(const char *rid, js_val *args) {
+    const char *u = js_str(js_get(args, "user"));
+    char user[64], pw[32], line[128], script[1024], t[1300];
+    unsigned char rnd[20];
+    cqx_sb b;
+    int i, k, r;
+    snprintf(user, sizeof user, "%s", u && u[0] ? u : "minicon");
+    for (i = 0; user[i]; i++)
+        if (!isalnum((unsigned char)user[i]) && user[i] != '_' && user[i] != '-' && user[i] != '.') {
+            cqx_texts(rid, "user: letters, digits, _ - . only", 1);
+            return;
+        }
+    if (sy_random(rnd, sizeof rnd) < 0) {
+        cqx_texts(rid, "no random source", 1);
+        return;
+    }
+    for (i = 0; i < 20; i++) pw[i] = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"[rnd[i] % 56];
+    pw[20] = 0;
+    /* keep the old file until the guest accepted the new password */
+    k = snprintf(line, sizeof line, "%s\t%s\n", user, pw);
+    snprintf(t, sizeof t, "%s.new", cqx_secret);
+    if (sy_write_atomic(t, line, k, 0600) < 0) {
+        cqx_texts(rid, "cannot write the host secret file", 1);
+        return;
+    }
+    /* the login keychain still has the old password: set it aside so login does not ask */
+    snprintf(script, sizeof script,
+             "set -e; dscl . -passwd /Users/%s \"$1\"; sysadminctl -autologin set -userName %s -password \"$1\" 2>/dev/null; "
+             "h=$(dscl . -read /Users/%s NFSHomeDirectory | awk '{print $2}'); k=\"$h/Library/Keychains/login.keychain-db\"; "
+             "if [ -f \"$k\" ]; then mv \"$k\" \"$k.before-reset-$(date +%%s)\"; fi; echo reset",
+             user, user, user);
+    memset(&b, 0, sizeof b);
+    cqx_fmt(&b, "{\"id\":%ld,\"op\":\"exec\",\"timeout_ms\":60000,\"argv\":[\"/bin/sh\",\"-c\",", cqx_s.next_id + 1, 0, 0, 0);
+    cqx_jstr(&b, script, (long)strlen(script));
+    cqx_puts(&b, ",\"cxq-reset\",");
+    cqx_jstr(&b, pw, 20);
+    cqx_puts(&b, "]}");
+    /* answer here instead of with the exec output: the reply must not carry anything secret */
+    r = cqx_root_call(0, 1, &b, 60000);
+    cqx_free(&b);
+    memset(pw, 0, sizeof pw);
+    if (r != 0) {
+        if (!cqx_root_sent) {
+            sy_unlink(t);
+            snprintf(script, sizeof script, "reset_password: the root agent is not reachable (%s); nothing changed", strerror(-r));
+        } else /* the guest may have taken the new password: keep it */
+            snprintf(script, sizeof script, "reset_password failed in the guest (%s %d); the new password may be set: it is in %s",
+                     r > 0 ? "exit" : "error", r, t);
+        cqx_texts(rid, script, 1);
+        return;
+    }
+    sy_rename(t, cqx_secret);
+    snprintf(t, sizeof t, "password of %s reset; it is kept on the host in %s (mode 0600); type it with type_secret", user, cqx_secret);
+    cqx_texts(rid, t, 0);
+}
+
+static void cqx_tool_type_secret(const char *rid, js_val *args) {
+    char user[64], pw[64], t[160];
+    int r = cqx_secret_read(user, sizeof user, pw, sizeof pw);
+    if (r) {
+        cqx_texts(rid, "no stored password (run reset_password first)", 1);
+        return;
+    }
+    r = cqx_type(pw, (long)strlen(pw));
+    if (r == 0 && js_bool(js_get(args, "enter"))) r = cqx_type("\n", 1);
+    memset(pw, 0, sizeof pw);
+    snprintf(t, sizeof t, r ? "typing failed" : "typed the stored password of %s", user);
+    cqx_texts(rid, t, r != 0);
+}
+
 static void cqx_tool_exec(const char *rid, js_val *args, int spawn) {
     js_val *av = js_get(args, "argv");
     long i, tmo = (long)js_num(js_get(args, "timeout_ms"));
@@ -648,7 +833,8 @@ static void cqx_tool_exec(const char *rid, js_val *args, int spawn) {
         cqx_jstr(&b, s, js_str_len(js_at(av, i)));
     }
     cqx_puts(&b, "]}");
-    cqx_agent_call(rid, spawn ? 6 : 1, &b, spawn ? 30000 : tmo);
+    if (js_bool(js_get(args, "root"))) cqx_root_call(rid, spawn ? 6 : 1, &b, spawn ? 30000 : tmo);
+    else cqx_agent_call(rid, spawn ? 6 : 1, &b, spawn ? 30000 : tmo);
     cqx_free(&b);
 }
 
@@ -972,6 +1158,8 @@ static void cqx_call(const char *rid, js_val *params) {
     else if (!strncmp(name, "a11y_", 5)) cqx_tool_a11y(rid, name, args);
     else if (!strcmp(name, "shutdown")) cqx_tool_shutdown(rid, args);
     else if (!strcmp(name, "save_state")) cqx_tool_save(rid, args);
+    else if (!strcmp(name, "reset_password")) cqx_tool_passwd(rid, args);
+    else if (!strcmp(name, "type_secret")) cqx_tool_type_secret(rid, args);
     else cqx_err(rid, -32602, "unknown tool");
 }
 
