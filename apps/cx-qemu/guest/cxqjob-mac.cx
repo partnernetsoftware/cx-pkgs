@@ -1,0 +1,420 @@
+/* apps/cx-qemu/guest/cxqjob-mac.cx -- one-job GitHub Actions runner agent of the macOS runner
+ * image (osx/arm64; a LaunchDaemon, root). The macOS twin of cxrinit.cx: one VM runs one job,
+ * then the VM shuts down, so `cx-qemu macos run` exits and cxq-runner reads the console.
+ *
+ * Boot contract (cxq-runner `macos-vz` rows, apps/cxq-runner/README.md):
+ *   job disk   the second virtio disk (cx-qemu macos run --job-disk IMG): a raw newc archive
+ *              (up to TRAILER!!!) with job/jitconfig (base64 JIT runner config, one line),
+ *              job/policy (fork-guard allow-list) and job/cmdline (cxq.timeout=SECONDS,
+ *              cxq.selftest=1, cxq.x64=1, the cxq.ip/gw/dns of cxq-runner, which VZ's NAT does
+ *              not need: macOS takes its address by DHCP)
+ *   image      user runner (home /Users/runner, not admin), the actions runner for osx-arm64 in
+ *              /opt/actions-runner and for osx-x64 in /opt/actions-runner-x64 (owned by runner),
+ *              /usr/local/bin/cxq-fork-guard (osx/arm64 build) and its .sh wrapper, Rosetta 2
+ *   console    the guest's virtio console /dev/cu.virtio (cx-qemu macos run prints it on stdout)
+ *
+ * Steps: wait up to 60 s for a disk whose first bytes are a newc header (/dev/rdisk0../dev/rdisk15;
+ * none: exit 0 quietly, so the same image also boots for interactive use); copy job/policy to
+ * /var/run/cxq/policy (0640 root:runner); wait up to 60 s for a default route; start the job as
+ * runner in its own session (cwd /opt/actions-runner, or /opt/actions-runner-x64 through
+ * `arch -x86_64` with cxq.x64=1: an x86_64 runner, so universal programs in the job run as
+ * x86_64); wait for it or the timeout; kill its group; shut the VM down.
+ *
+ * Console markers (one line each, as cxrinit):
+ *   CXQ-RUNNER-NET ip=A.B.C.D gw=A.B.C.D dev=IF
+ *   CXQ-RUNNER-START pid=N mode=runner|selftest arch=arm64|x86_64 timeout=SECONDS
+ *   CXQ-RUNNER-EXIT rc=N / CXQ-SELFTEST-EXIT rc=N / CXQ-RUNNER-TIMEOUT after=SECONDS
+ *   CXQ-RUNNER-ERROR step=WHAT ...    (setup failed; the VM shuts down without the job)
+ *   CXQ-RUNNER-HALT                   (last line before shutdown)
+ * The JIT config is passed to run.sh on its command line and is never printed.
+ *
+ *   cxqjob-mac                 the boot agent (run by launchd as root)
+ *   cxqjob-mac --install       (root) copy itself to /Library/Application Support/cx-qemu/ and
+ *                              register the LaunchDaemon com.openc99.cxqjob (RunAtLoad)
+ *   cxqjob-mac --parse ARCHIVE list the files of a newc archive (a check of the reader) */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use os.objc
+#pragma cx use cxqpol
+
+enum { CXJ_JIT_MAX = 65536, CXJ_ARCH_MAX = 1 << 20 };
+
+#define CXJ_LABEL "com.openc99.cxqjob"
+#define CXJ_DIR "/Library/Application Support/cx-qemu"
+#define CXJ_RUN "/var/run/cxq"
+#define CXJ_SELFTEST_CMD                                                                                                   \
+    "id; uname -m; sw_vers -productVersion; arch -x86_64 /usr/bin/uname -m; "                                              \
+    "curl -fsS -o /dev/null -w \"%{http_code}\\n\" https://api.github.com/zen; ./bin/Runner.Listener --version"
+
+static int cxj_con = -1;
+static char cxj_jit[CXJ_JIT_MAX + 1], cxj_policy[65536], cxj_cmdline[4096];
+static long cxj_policy_n;
+
+/* one marker line on the console (and the log) */
+static void cxj_say(const char *line) {
+    long k = (long)strlen(line);
+    if (cxj_con >= 0) sy_write_all(cxj_con, line, k);
+    sy_write_all(2, line, k);
+}
+
+/* "CXQ-RUNNER-ERROR step=STEP what=WHAT WHY\n" */
+static void cxj_err(const char *step, const char *what, const char *why) {
+    char line[512];
+    snprintf(line, sizeof line, "CXQ-RUNNER-ERROR step=%s what=%s%s%s\n", step, what, why ? ": " : "", why ? why : "");
+    cxj_say(line);
+}
+
+/* ---- newc ---- */
+
+static long cxj_hex8(const unsigned char *p) {
+    long v = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        int c = p[i], d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (d < 0) return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+/* Visit the files of newc archive A (N bytes) up to TRAILER!!!: FN(name, data, size, ud).
+   The number of entries, or -EINVAL when the archive is cut or malformed. */
+static int cxj_newc(const unsigned char *a, long n, void (*fn)(const char *, const unsigned char *, long, void *), void *ud) {
+    long off = 0;
+    int count = 0;
+    for (;;) {
+        long ns, fs, dat, nxt;
+        char name[256];
+        if (off + 110 > n || memcmp(a + off, "070701", 6) != 0) return -EINVAL;
+        fs = cxj_hex8(a + off + 54);
+        ns = cxj_hex8(a + off + 94);
+        if (fs < 0 || ns < 1 || ns > (long)sizeof name || off + 110 + ns > n) return -EINVAL;
+        memcpy(name, a + off + 110, (size_t)ns);
+        if (name[ns - 1] != 0) return -EINVAL;
+        dat = (off + 110 + ns + 3) & ~3L;
+        nxt = (dat + fs + 3) & ~3L;
+        if (dat + fs > n) return -EINVAL;
+        if (!strcmp(name, "TRAILER!!!")) return count;
+        if (fn) fn(name, a + dat, fs, ud);
+        count++;
+        off = nxt;
+    }
+}
+
+static void cxj_take(const char *name, const unsigned char *d, long n, void *ud) {
+    int *err = (int *)ud;
+    if (!strcmp(name, "job/jitconfig")) {
+        while (n > 0 && (d[n - 1] == '\n' || d[n - 1] == '\r' || d[n - 1] == ' ')) n--;
+        if (n > CXJ_JIT_MAX || memchr(d, '\n', (size_t)n)) {
+            *err = 1;
+            return;
+        }
+        memcpy(cxj_jit, d, (size_t)n);
+        cxj_jit[n] = 0;
+    } else if (!strcmp(name, "job/policy")) {
+        if (n >= (long)sizeof cxj_policy) n = (long)sizeof cxj_policy - 1;
+        memcpy(cxj_policy, d, (size_t)n);
+        cxj_policy_n = n;
+    } else if (!strcmp(name, "job/cmdline")) {
+        if (n >= (long)sizeof cxj_cmdline) n = (long)sizeof cxj_cmdline - 1;
+        memcpy(cxj_cmdline, d, (size_t)n);
+        cxj_cmdline[n] = 0;
+    }
+}
+
+static void cxj_list(const char *name, const unsigned char *d, long n, void *ud) {
+    (void)d;
+    (void)ud;
+    printf("%s %ld\n", name, n);
+}
+
+/* the job disk: the first /dev/rdiskN that starts with a newc header, read up to TRAILER!!! */
+static unsigned char *cxj_find_disk(long *outn, char *dev, int cap) {
+    static unsigned char buf[CXJ_ARCH_MAX];
+    int i;
+    for (i = 0; i <= 15; i++) { /* the job disk is usually disk0: VZ lists it before the boot disk */
+        long got = 0, r;
+        int fd;
+        snprintf(dev, (size_t)cap, "/dev/rdisk%d", i);
+        fd = sy_open(dev, O_RDONLY, 0);
+        if (fd < 0) continue;
+        r = sy_read(fd, buf, 4096);
+        if (r < 110 || memcmp(buf, "070701", 6) != 0) {
+            sy_close(fd);
+            continue;
+        }
+        got = r;
+        while (got < (long)sizeof buf && cxj_newc(buf, got, 0, 0) < 0) {
+            r = sy_read(fd, buf + got, 65536 < (long)sizeof buf - got ? 65536 : (long)sizeof buf - got);
+            if (r <= 0) break;
+            got += r;
+        }
+        sy_close(fd);
+        *outn = got;
+        return buf;
+    }
+    return 0;
+}
+
+/* ---- network ---- */
+
+static int cxj_route(char *ip, char *gw, char *dev, int cap) {
+    char out[2048], *p;
+    int cut = 0;
+    char *rt[] = {"/sbin/route", "-n", "get", "default", 0};
+    ip[0] = gw[0] = dev[0] = 0;
+    if (sy_run(rt, out, sizeof out, &cut) != 0) return -1;
+    if ((p = strstr(out, "gateway: "))) sscanf(p + 9, "%63s", gw);
+    if ((p = strstr(out, "interface: "))) sscanf(p + 11, "%15s", dev);
+    if (!gw[0] || !dev[0]) return -1;
+    {
+        char *ic[] = {"/usr/sbin/ipconfig", "getifaddr", dev, 0};
+        if (sy_run(ic, out, sizeof out, &cut) == 0) sscanf(out, "%63s", ip);
+    }
+    (void)cap;
+    return ip[0] ? 0 : -1;
+}
+
+/* ---- the job ---- */
+
+typedef int (*cxj_fn_i)(int);
+typedef int (*cxj_fn_v)(void);
+typedef int (*cxj_fn_ii)(int, int);
+typedef int (*cxj_fn_si)(const char *, int);
+
+static int cxj_uid = -1, cxj_gid = -1;
+
+static int cxj_user(void) {
+    char out[256];
+    int cut = 0;
+    char *u[] = {"/usr/bin/id", "-u", "runner", 0}, *g[] = {"/usr/bin/id", "-g", "runner", 0};
+    if (sy_run(u, out, sizeof out, &cut) != 0) return -1;
+    cxj_uid = atoi(out);
+    if (sy_run(g, out, sizeof out, &cut) != 0) return -1;
+    cxj_gid = atoi(out);
+    return cxj_uid > 0 && cxj_gid > 0 ? 0 : -1;
+}
+
+static void cxj_child(int selftest, int x64) {
+    static char *envp[] = {"HOME=/Users/runner",
+                           "USER=runner",
+                           "LOGNAME=runner",
+                           "SHELL=/bin/bash",
+                           "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                           "LANG=en_US.UTF-8",
+                           "ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/bin/cxq-fork-guard.sh",
+                           0};
+    const char *wd = x64 ? "/opt/actions-runner-x64" : "/opt/actions-runner";
+    char *argv[8];
+    int n = 0, fd;
+    cxj_fn_v setsid_ = (cxj_fn_v)oc_sym(0, "setsid");
+    cxj_fn_i setuid_ = (cxj_fn_i)oc_sym(0, "setuid"), setgid_ = (cxj_fn_i)oc_sym(0, "setgid");
+    cxj_fn_si initgroups_ = (cxj_fn_si)oc_sym(0, "initgroups");
+    cxj_fn_ii dup2_ = (cxj_fn_ii)oc_sym(0, "dup2");
+    if (setsid_) setsid_();
+    fd = sy_open("/dev/null", O_RDONLY, 0);
+    if (fd > 0 && dup2_) {
+        dup2_(fd, 0);
+        sy_close(fd);
+    }
+    if (cxj_con >= 0 && dup2_) { /* the job's own output goes to the console too */
+        dup2_(cxj_con, 1);
+        dup2_(cxj_con, 2);
+    }
+    if (!setuid_ || !setgid_ || !initgroups_ || initgroups_("runner", cxj_gid) != 0 || setgid_(cxj_gid) != 0 ||
+        setuid_(cxj_uid) != 0 || sy_uid() != cxj_uid) {
+        cxj_err("child", "drop to user runner", 0);
+        _exit(126);
+    }
+    if (sy_chdir(wd) < 0) {
+        cxj_err("child", "chdir", wd);
+        _exit(126);
+    }
+    if (x64) {
+        argv[n++] = "/usr/bin/arch";
+        argv[n++] = "-x86_64";
+    }
+    if (selftest) {
+        argv[n++] = "/bin/sh";
+        argv[n++] = "-c";
+        argv[n++] = CXJ_SELFTEST_CMD;
+    } else {
+        argv[n++] = "/bin/bash";
+        argv[n++] = "./run.sh";
+        argv[n++] = "--jitconfig";
+        argv[n++] = cxj_jit;
+    }
+    argv[n] = 0;
+    sy_execve(argv[0], argv, envp);
+    cxj_err("child", "exec", argv[0]);
+    _exit(127);
+}
+
+static void cxj_halt(void) {
+    char *sd[] = {"/sbin/shutdown", "-h", "now", 0};
+    char out[256];
+    int cut = 0;
+    cxj_say("CXQ-RUNNER-HALT\n");
+    sy_run(sd, out, sizeof out, &cut);
+}
+
+static int cxj_install(const char *self) {
+    char bin[600], plist[600], body[1600];
+    unsigned char *data = 0;
+    int64_t n = 0;
+    int r, k;
+    char out[1024];
+    int cut = 0;
+    if (sy_uid() != 0) {
+        sy_eprintf("cxqjob-mac: --install needs root\n");
+        return 2;
+    }
+    sy_mkdir(CXJ_DIR, 0755);
+    snprintf(bin, sizeof bin, "%s/cxqjob-mac", CXJ_DIR);
+    r = sy_read_file(self, &data, &n, 64 << 20);
+    if (r == 0) {
+        r = sy_write_atomic(bin, data, n, 0755);
+        free(data);
+    }
+    if (r < 0) {
+        sy_eprintf("cxqjob-mac: copy to %s: %s\n", bin, strerror(-r));
+        return 2;
+    }
+    k = snprintf(body, sizeof body,
+                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                 "<plist version=\"1.0\"><dict>\n"
+                 "<key>Label</key><string>" CXJ_LABEL "</string>\n"
+                 "<key>ProgramArguments</key><array><string>%s</string></array>\n"
+                 "<key>RunAtLoad</key><true/>\n"
+                 "<key>StandardErrorPath</key><string>" CXJ_DIR "/cxqjob-mac.log</string>\n"
+                 "</dict></plist>\n",
+                 bin);
+    snprintf(plist, sizeof plist, "/Library/LaunchDaemons/" CXJ_LABEL ".plist");
+    r = sy_write_atomic(plist, body, k, 0644);
+    if (r < 0) {
+        sy_eprintf("cxqjob-mac: write %s: %s\n", plist, strerror(-r));
+        return 2;
+    }
+    { /* registered for the next boot; enable it so launchd loads it at boot without starting now */
+        char *en[] = {"/bin/launchctl", "enable", "system/" CXJ_LABEL, 0};
+        sy_run(en, out, sizeof out, &cut);
+    }
+    printf("cxqjob-mac: installed %s and LaunchDaemon %s (runs at the next boot)\n", bin, plist);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    unsigned char *arch;
+    long an = 0, tmo;
+    char dev[32], v[16], ip[64], gw[64], ifn[16];
+    int bad = 0, selftest, x64, pid, rc = -1, timed_out = 0, i;
+    int64_t deadline;
+    if (argc == 2 && !strcmp(argv[1], "--install")) return cxj_install(argv[0]);
+    if (argc == 3 && !strcmp(argv[1], "--parse")) {
+        unsigned char *b = 0;
+        int64_t n = 0;
+        int r = sy_read_file(argv[2], &b, &n, CXJ_ARCH_MAX);
+        if (r == 0) r = cxj_newc(b, (long)n, cxj_list, 0);
+        if (r < 0) sy_eprintf("cxqjob-mac: %s: %s\n", argv[2], strerror(-r));
+        return r < 0 ? 1 : 0;
+    }
+    if (argc != 1) {
+        sy_eprintf("usage: cxqjob-mac [--install | --parse ARCHIVE]\n");
+        return 2;
+    }
+    if (oc_load()) {
+        sy_eprintf("cxqjob-mac: needs macOS\n");
+        return 2;
+    }
+    for (i = 0; i < 120 && !(arch = cxj_find_disk(&an, dev, sizeof dev)); i++) sy_sleep_ms(500);
+    if (!arch) return 0; /* no job disk: an interactive boot of the image */
+    cxj_con = sy_open("/dev/cu.virtio", O_WRONLY, 0);
+    if (cxj_newc(arch, an, cxj_take, &bad) < 0 || bad) {
+        cxj_err("job", dev, "not a complete job archive");
+        cxj_halt();
+        return 1;
+    }
+    memset(arch, 0, (size_t)an);
+    selftest = cxqp_cmdline_get(cxj_cmdline, "cxq.selftest", v, (int)sizeof v) > 0 && strcmp(v, "0") != 0;
+    x64 = cxqp_cmdline_get(cxj_cmdline, "cxq.x64", v, (int)sizeof v) > 0 && strcmp(v, "0") != 0;
+    tmo = cxqp_timeout(cxj_cmdline);
+    if (!selftest && !cxj_jit[0]) {
+        cxj_err("job", "job/jitconfig", "missing or not one line");
+        cxj_halt();
+        return 1;
+    }
+    if (cxj_user() != 0) {
+        cxj_err("image", "user runner", "missing");
+        cxj_halt();
+        return 1;
+    }
+    sy_mkdir(CXJ_RUN, 0755);
+    if (sy_write_atomic(CXJ_RUN "/policy", cxj_policy, cxj_policy_n, 0640) < 0 || sy_chown(CXJ_RUN "/policy", 0, cxj_gid) < 0) {
+        cxj_err("job", CXJ_RUN "/policy", "cannot write");
+        cxj_halt();
+        return 1;
+    }
+    for (i = 0; i < 120 && cxj_route(ip, gw, ifn, 64) != 0; i++) sy_sleep_ms(500);
+    if (!ip[0]) {
+        cxj_err("net", "default route", "none after 60 s");
+        cxj_halt();
+        return 1;
+    }
+    {
+        char line[256];
+        snprintf(line, sizeof line, "CXQ-RUNNER-NET ip=%s gw=%s dev=%s\n", ip, gw, ifn);
+        cxj_say(line);
+    }
+    pid = sy_fork();
+    if (pid == 0) cxj_child(selftest, x64);
+    memset(cxj_jit, 0, sizeof cxj_jit);
+    if (pid < 0) {
+        cxj_err("fork", "fork", strerror(-pid));
+        cxj_halt();
+        return 1;
+    }
+    {
+        char line[160];
+        snprintf(line, sizeof line, "CXQ-RUNNER-START pid=%d mode=%s arch=%s timeout=%ld\n", pid, selftest ? "selftest" : "runner",
+                 x64 ? "x86_64" : "arm64", tmo);
+        cxj_say(line);
+    }
+    deadline = sy_mono_ns() + (int64_t)tmo * 1000000000;
+    for (;;) {
+        int ex = 0, cd = 0, sg = 0, w = sy_wait_status(pid, 1, &ex, &cd, &sg);
+        if (w == pid) {
+            rc = ex ? cd : 128 + sg;
+            break;
+        }
+        if (w < 0 && w != -EINTR) {
+            rc = 255;
+            break;
+        }
+        if (sy_mono_ns() >= deadline) {
+            timed_out = 1;
+            break;
+        }
+        sy_sleep_ms(200);
+    }
+    {
+        typedef int (*fn_kill)(int, int);
+        fn_kill kill_ = (fn_kill)oc_sym(0, "kill");
+        char line[96];
+        if (timed_out) snprintf(line, sizeof line, "CXQ-RUNNER-TIMEOUT after=%ld\n", tmo);
+        else snprintf(line, sizeof line, selftest ? "CXQ-SELFTEST-EXIT rc=%d\n" : "CXQ-RUNNER-EXIT rc=%d\n", rc);
+        cxj_say(line);
+        if (kill_) {
+            kill_(-pid, 15);
+            sy_sleep_ms(3000);
+            kill_(-pid, 9);
+        }
+    }
+    sy_unlink(CXJ_RUN "/policy");
+    cxj_halt();
+    return 0;
+}
