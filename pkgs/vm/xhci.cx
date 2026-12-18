@@ -1,0 +1,1443 @@
+#pragma cx module xhci
+/* pkgs/vm/xhci.cx -- USB xHCI host controller with one USB HID absolute tablet (vm.xhci), over
+ * vm.pci. Pure .cx.
+ *
+ * The pointer for guests that boot through firmware: UEFI (EDK2 XhciDxe + UsbMouseAbsolutePointer),
+ * Windows (usbxhci, hidusb, mouhid in the box) and Linux (xhci_hcd, usbhid) drive it without an
+ * added driver, and a host-side click lands on an exact pixel at any resolution. PCI class
+ * 0c:03:30; BAR0 (64-bit memory, 16 KiB): capability registers at 0, operational registers at
+ * 0x40 (port registers at 0x440), extended capabilities at 0x500 (supported protocol USB 2.0 for
+ * ports 1-4, USB 3.0 for ports 5-8), runtime registers at 0x1000, doorbells at 0x2000, the MSI-X
+ * table at 0x3000 and its pending bits at 0x3800. Also the INTx pin.
+ *
+ * Controller: 8 device slots, 1 interrupter (event ring segment table of up to 16 segments,
+ * ERDP with the busy bit, IMAN/IMOD, interrupt pending cleared by the MSI-X write), command ring
+ * (No Op, Enable/Disable Slot, Address Device with BSR, Configure Endpoint with deconfigure,
+ * Evaluate Context, Reset/Stop Endpoint, Set TR Dequeue Pointer, Reset Device, Get Port
+ * Bandwidth; Command Stop/Abort), 32-byte contexts, no scratchpad, port status and change bits
+ * with Port Status Change events, HCRST, MFINDEX from host time. Transfers: control (Setup/Data/
+ * Status stages, IDT, chains, ISP/IOC/BEI, short packets, Event Data TRBs, STALL) on the default
+ * endpoint and interrupt IN on endpoint 1 (DCI 3); commands and transfers run synchronously when
+ * the guest rings a doorbell, interrupt IN completes when a report is queued.
+ * Device: a full-speed USB 2.0 HID device on root port 1, one configuration, one interface
+ * (class 3, no boot protocol), a report of 3 buttons, absolute X/Y (Generic Desktop, logical
+ * 0..32767), wheel and AC Pan (7 bytes, no report id). Standard requests and HID GET_REPORT,
+ * GET/SET_IDLE, GET/SET_PROTOCOL; anything else is STALLed.
+ *
+ * Written from the eXtensible Host Controller Interface for USB 1.2 (sections 3, 4.2-4.11, 4.15,
+ * 4.17-4.19, 4.20, 5, 6, 7.2), USB 2.0 chapter 9, Device Class Definition for HID 1.11 and the
+ * HID Usage Tables, and the PCI MSI-X ECN; no QEMU code (cx-qemu plan 7.5).
+ *
+ *   void xh_init(xh_dev *x)                 set up the controller (calls xh_power_on)
+ *   void xh_power_on(xh_dev *x)             reset for a new machine; callbacks are cleared
+ *   x->pci is the function to put on the bus; set x->ud, x->mem (guest memory), x->intx (drive
+ *   the INTx line), x->msi (send a message) and optionally x->now_ns (clock for MFINDEX, default
+ *   the monotonic clock) before the guest runs.
+ *   int  xh_tablet_sink(void *ud, int type, int code, int value)
+ *        the vm.vinput sink (vin_init(k, 1), k->sink = xh_tablet_sink, k->sink_ud = x): Linux input events in, one
+ *        HID report per EV_SYN out; < 0 when the report queue is full (vin_flush retries)
+ *   void xh_poll(xh_dev *x)                 complete waiting interrupt transfers (once per slice)
+ */
+#pragma cx use vm.pci
+#pragma cx use sys.time
+
+enum {
+    XH_BAR_SIZE = 0x4000, XH_NSLOTS = 8, XH_NPORTS = 8, XH_NPORTS2 = 4, XH_TABLET_PORT = 1,
+    XH_OP = 0x40, XH_PORTS = 0x440, XH_XECP = 0x500, XH_RT = 0x1000, XH_DB = 0x2000,
+    XH_MSIX = 0x3000, XH_PBA = 0x3800, XH_ERST_MAX = 4, XH_RQ = 16, XH_RLEN = 7, XH_CBUF = 256
+};
+/* no USB or PCI id is assigned to cx-qemu: 0x1234 as for vm.nvme; drivers bind by class */
+enum { XH_PCI_VENDOR = 0x1234, XH_PCI_DEVICE = 0x5848, XH_USB_VENDOR = 0x1234, XH_USB_PRODUCT = 0x5854 };
+
+/* TRB types */
+enum {
+    XH_TRB_NORMAL = 1, XH_TRB_SETUP = 2, XH_TRB_DATA = 3, XH_TRB_STATUS = 4, XH_TRB_LINK = 6,
+    XH_TRB_EVDATA = 7, XH_TRB_NOOP = 8, XH_CMD_ENABLE_SLOT = 9, XH_CMD_DISABLE_SLOT = 10,
+    XH_CMD_ADDRESS = 11, XH_CMD_CONFIGURE = 12, XH_CMD_EVALUATE = 13, XH_CMD_RESET_EP = 14,
+    XH_CMD_STOP_EP = 15, XH_CMD_SET_DEQ = 16, XH_CMD_RESET_DEV = 17, XH_CMD_GET_BW = 21,
+    XH_CMD_NOOP = 23, XH_EV_TRANSFER = 32, XH_EV_CMD = 33, XH_EV_PORT = 34, XH_EV_HOST = 37
+};
+
+/* completion codes */
+enum {
+    XH_CC_SUCCESS = 1, XH_CC_DATA_BUFFER = 2, XH_CC_TRANSACTION = 4, XH_CC_TRB = 5, XH_CC_STALL = 6,
+    XH_CC_NO_SLOTS = 9, XH_CC_SLOT_NOT_ENABLED = 11, XH_CC_SHORT = 13, XH_CC_PARAMETER = 17,
+    XH_CC_CONTEXT_STATE = 19, XH_CC_EVENT_RING_FULL = 21, XH_CC_CMD_RING_STOPPED = 24,
+    XH_CC_STOPPED = 26, XH_CC_STOPPED_LEN = 27
+};
+
+/* endpoint and slot states (as in the contexts) */
+enum { XH_EP_DISABLED = 0, XH_EP_RUNNING = 1, XH_EP_HALTED = 2, XH_EP_STOPPED = 3 };
+enum { XH_SLOT_ENABLED = 0, XH_SLOT_DEFAULT = 1, XH_SLOT_ADDRESSED = 2, XH_SLOT_CONFIGURED = 3 };
+
+/* register bits */
+enum {
+    XH_CMD_RS = 1, XH_CMD_HCRST = 2, XH_CMD_INTE = 4,
+    XH_STS_HCH = 1, XH_STS_HSE = 4, XH_STS_EINT = 8, XH_STS_PCD = 0x10, XH_STS_SRE = 0x400
+};
+#define XH_PS_CCS 0x1u
+#define XH_PS_PED 0x2u
+#define XH_PS_PR 0x10u
+#define XH_PS_PLS 0x1e0u
+#define XH_PS_PP 0x200u
+#define XH_PS_SPEED 0x3c00u
+#define XH_PS_PIC 0xc000u
+#define XH_PS_LWS 0x10000u
+#define XH_PS_CSC 0x20000u
+#define XH_PS_PRC 0x200000u
+#define XH_PS_PLC 0x400000u
+#define XH_PS_CHANGE 0xfe0000u
+#define XH_PS_WAKE 0xe000000u
+
+typedef struct xh_ep {
+    int state;          /* XH_EP_* */
+    int type;           /* endpoint type from the context (4 control, 7 interrupt IN) */
+    int mps;
+    uint64_t deq;       /* transfer ring dequeue pointer */
+    int ccs;            /* consumer cycle state */
+    int in_td;          /* inside a TD: chained TRBs follow */
+    int skip;           /* a short packet ended the TD's data: the rest of the TD moves nothing */
+    int short_sent;     /* the short packet already has its event */
+    uint32_t edtla;     /* event data transfer length accumulator */
+    int dlen, dpos;     /* interrupt IN: the report the current TD carries */
+    unsigned char data[8];
+} xh_ep;
+
+typedef struct xh_slot {
+    int enabled;
+    int state;          /* XH_SLOT_* */
+    int port;           /* root hub port (1-based), 0 = none yet */
+    int addr;
+    uint64_t ctx;       /* output device context */
+    xh_ep ep[32];       /* by device context index; [0] unused */
+    int c_stage;        /* control: 0 expects a setup, 1 data or status */
+    int c_in, c_stall, c_len, c_pos;
+    unsigned char c_buf[XH_CBUF];
+} xh_slot;
+
+typedef struct xh_port {
+    uint32_t sc;        /* PORTSC */
+    uint32_t pmsc, hlpmc;
+    int pend;           /* a change arose while halted: Port Status Change event when running */
+} xh_port;
+
+typedef struct xh_dev {
+    pci_dev pci;
+    uint32_t usbcmd, usbsts, dnctrl, config;
+    uint64_t cr_deq;    /* command ring dequeue pointer */
+    int crcs, crr;
+    uint64_t dcbaap;
+    /* interrupter 0 */
+    uint32_t iman, imod, erstsz;
+    uint64_t erstba, erdp;
+    int ev_seg, ev_pcs, ev_full;
+    uint32_t ev_idx, ev_size;
+    uint64_t ev_base;
+    /* MFINDEX */
+    int64_t mf_t0;
+    uint32_t mf_base;
+    xh_port port[XH_NPORTS];
+    xh_slot slot[XH_NSLOTS + 1];
+    /* the tablet (USB device state) */
+    int d_config, d_addr, d_halt, d_idle, d_protocol;
+    int t_x, t_y, t_btn, t_wheel, t_pan;
+    int t_sent_btn;     /* buttons of the last report queued */
+    unsigned char rq[XH_RQ * 8];
+    int rq_head, rq_n;
+    unsigned char msix[16];
+    int msix_pending, intx_level;
+    long events, commands, reports, stalls, dropped;
+    void *ud;
+    unsigned char *(*mem)(void *ud, uint64_t gpa, uint64_t n);
+    void (*intx)(void *ud, int level);
+    void (*msi)(void *ud, uint64_t addr, uint32_t data);
+    int64_t (*now_ns)(void *ud);
+} xh_dev;
+
+static uint32_t xh_r32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t xh_r64(const unsigned char *p) { return (uint64_t)xh_r32(p) | ((uint64_t)xh_r32(p + 4) << 32); }
+
+static void xh_w32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void xh_w64(unsigned char *p, uint64_t v) {
+    xh_w32(p, (uint32_t)v);
+    xh_w32(p + 4, (uint32_t)(v >> 32));
+}
+
+static unsigned char *xh_gp(xh_dev *x, uint64_t gpa, uint64_t n) { return x->mem ? x->mem(x->ud, gpa, n) : 0; }
+
+/* move N bytes between BUF and guest memory at GPA, page by page; 0 or -1 */
+static int xh_dma(xh_dev *x, uint64_t gpa, unsigned char *buf, long n, int to_guest) {
+    while (n > 0) {
+        long k = (long)(4096 - (gpa & 4095));
+        unsigned char *p;
+        if (k > n) k = n;
+        p = xh_gp(x, gpa, (uint64_t)k);
+        if (!p) return -1;
+        if (to_guest) memcpy(p, buf, (size_t)k);
+        else memcpy(buf, p, (size_t)k);
+        gpa += (uint64_t)k;
+        buf += k;
+        n -= k;
+    }
+    return 0;
+}
+
+static int xh_trb(xh_dev *x, uint64_t a, uint32_t *t) {
+    unsigned char *p = xh_gp(x, a, 16);
+    if (!p) return -1;
+    t[0] = xh_r32(p);
+    t[1] = xh_r32(p + 4);
+    t[2] = xh_r32(p + 8);
+    t[3] = xh_r32(p + 12);
+    return 0;
+}
+
+static int xh_running(const xh_dev *x) { return !(x->usbsts & XH_STS_HCH); }
+
+static int64_t xh_now(xh_dev *x) { return x->now_ns ? x->now_ns(x->ud) : sy_mono_ns(); }
+
+static uint32_t xh_mfindex(xh_dev *x) {
+    if (!xh_running(x)) return x->mf_base & 0x3fff;
+    return (uint32_t)(x->mf_base + (uint64_t)((xh_now(x) - x->mf_t0) / 125000)) & 0x3fff;
+}
+
+/* the host memory a ring lives in is gone: Host System Error, the controller halts */
+static void xh_hse(xh_dev *x) {
+    x->usbsts |= XH_STS_HSE | XH_STS_HCH;
+    x->usbcmd &= ~(uint32_t)XH_CMD_RS;
+    x->crr = 0;
+}
+
+/* ---- interrupts ---- */
+
+static void xh_irq_update(xh_dev *x) {
+    int want = (x->usbcmd & XH_CMD_INTE) && (x->iman & 2) && (x->iman & 1), level = 0;
+    if (pci_msix_enabled(&x->pci)) {
+        x->msix_pending = 0;
+        if (want) {
+            if (pci_msix_masked(&x->pci) || (x->msix[12] & 1)) {
+                x->msix_pending = 1;
+            } else {
+                if (x->msi) x->msi(x->ud, xh_r64(x->msix), xh_r32(x->msix + 8));
+                x->iman &= ~1u; /* the message write clears Interrupt Pending */
+            }
+        }
+    } else if (!pci_intx_off(&x->pci)) {
+        level = want;
+    }
+    if (level != x->intx_level) {
+        x->intx_level = level;
+        if (x->intx) x->intx(x->ud, level);
+    }
+}
+
+/* an event asks for an interrupt: IP and the handler-busy bit, unless the handler is busy */
+static void xh_irq_raise(xh_dev *x) {
+    if (x->erdp & 8) return;
+    if (!(x->iman & 1)) x->usbsts |= XH_STS_EINT;
+    x->iman |= 1;
+    x->erdp |= 8;
+    xh_irq_update(x);
+}
+
+/* ---- event ring ---- */
+
+static int xh_ev_load(xh_dev *x) {
+    unsigned char *e = xh_gp(x, x->erstba + (uint64_t)x->ev_seg * 16, 16);
+    if (!e) return -1;
+    x->ev_base = xh_r64(e) & ~63ULL;
+    x->ev_size = xh_r32(e + 8) & 0xffff;
+    return 0;
+}
+
+static void xh_ev_reset(xh_dev *x) {
+    x->ev_seg = 0;
+    x->ev_idx = 0;
+    x->ev_pcs = 1;
+    x->ev_full = 0;
+    x->ev_size = 0;
+    x->ev_base = 0;
+    if (x->erstsz) xh_ev_load(x);
+}
+
+static uint64_t xh_ev_enq(const xh_dev *x) { return x->ev_base + (uint64_t)x->ev_idx * 16; }
+
+/* the address the enqueue pointer moves to after one more event (segment walk, no state change) */
+static uint64_t xh_ev_next(xh_dev *x) {
+    unsigned char *e;
+    int seg;
+    if (x->ev_idx + 1 < x->ev_size) return x->ev_base + (uint64_t)(x->ev_idx + 1) * 16;
+    seg = x->ev_seg + 1;
+    if ((uint32_t)seg >= x->erstsz) seg = 0;
+    e = xh_gp(x, x->erstba + (uint64_t)seg * 16, 16);
+    return e ? xh_r64(e) & ~63ULL : 0;
+}
+
+static void xh_ev_advance(xh_dev *x) {
+    if (++x->ev_idx < x->ev_size) return;
+    x->ev_idx = 0;
+    if ((uint32_t)++x->ev_seg >= x->erstsz) {
+        x->ev_seg = 0;
+        x->ev_pcs ^= 1;
+    }
+    if (xh_ev_load(x) < 0) xh_hse(x);
+}
+
+/* Post one event TRB (D3 without the cycle bit); BEI: no interrupt for it. */
+static void xh_event(xh_dev *x, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3, int bei) {
+    unsigned char *e;
+    if (!xh_running(x) || !x->erstsz || x->ev_full) return;
+    if (!x->ev_size) xh_ev_reset(x); /* ERSTSZ came after ERSTBA: nothing was posted yet */
+    if (!x->ev_size) return;
+    e = xh_gp(x, xh_ev_enq(x), 16);
+    if (!e) {
+        xh_hse(x);
+        return;
+    }
+    if (xh_ev_next(x) == (x->erdp & ~15ULL)) {
+        /* one slot left: it takes the Event Ring Full error, later events are lost */
+        d0 = d1 = 0;
+        d2 = (uint32_t)XH_CC_EVENT_RING_FULL << 24;
+        d3 = (uint32_t)XH_EV_HOST << 10;
+        x->ev_full = 1;
+        bei = 0;
+    }
+    xh_w32(e, d0);
+    xh_w32(e + 4, d1);
+    xh_w32(e + 8, d2);
+    xh_w32(e + 12, (d3 & ~1u) | (uint32_t)x->ev_pcs);
+    xh_ev_advance(x);
+    x->events++;
+    if (!bei) xh_irq_raise(x);
+}
+
+static void xh_cmd_done(xh_dev *x, uint64_t trb, int cc, int sid) {
+    xh_event(x, (uint32_t)trb, (uint32_t)(trb >> 32), (uint32_t)cc << 24,
+             ((uint32_t)sid << 24) | ((uint32_t)XH_EV_CMD << 10), 0);
+}
+
+static void xh_tev(xh_dev *x, int sid, int dci, uint64_t ptr, int cc, uint32_t len, int ed, int bei) {
+    xh_event(x, (uint32_t)ptr, (uint32_t)(ptr >> 32), ((uint32_t)cc << 24) | (len & 0xffffff),
+             ((uint32_t)sid << 24) | ((uint32_t)dci << 16) | ((uint32_t)XH_EV_TRANSFER << 10) | (ed ? 4u : 0u), bei);
+}
+
+/* ---- ports ---- */
+
+static int xh_port_usb3(int i) { return i >= XH_NPORTS2; }
+
+/* port I's change bits rose from none: a Port Status Change event (later if halted) */
+static void xh_port_changed(xh_dev *x, int i, uint32_t old) {
+    if ((old & XH_PS_CHANGE) || !(x->port[i].sc & XH_PS_CHANGE)) return;
+    x->usbsts |= XH_STS_PCD;
+    if (!xh_running(x)) {
+        x->port[i].pend = 1;
+        return;
+    }
+    x->port[i].pend = 0;
+    xh_event(x, (uint32_t)(i + 1) << 24, 0, (uint32_t)XH_CC_SUCCESS << 24, (uint32_t)XH_EV_PORT << 10, 0);
+}
+
+static void xh_dev_reset(xh_dev *x) {
+    x->d_config = 0;
+    x->d_addr = 0;
+    x->d_halt = 0;
+    x->d_idle = 0;
+    x->d_protocol = 1;
+    x->rq_n = 0;
+    x->rq_head = 0;
+    x->t_sent_btn = 0;
+}
+
+/* power-on / HCRST port state: the tablet attached to its port, the others empty */
+static void xh_ports_reset(xh_dev *x) {
+    int i;
+    for (i = 0; i < XH_NPORTS; i++) {
+        xh_port *p = &x->port[i];
+        p->pmsc = p->hlpmc = 0;
+        p->pend = 0;
+        p->sc = XH_PS_PP | (5u << 5); /* powered, RxDetect: nothing attached */
+        if (i + 1 == XH_TABLET_PORT) {
+            /* attached, not enabled (Polling until a port reset), full speed; the connection is a change */
+            p->sc = XH_PS_PP | XH_PS_CCS | XH_PS_CSC | (7u << 5) | (1u << 10);
+            p->pend = 1;
+            x->usbsts |= XH_STS_PCD;
+        }
+    }
+}
+
+static void xh_portsc_write(xh_dev *x, int i, uint32_t v) {
+    xh_port *p = &x->port[i];
+    uint32_t old = p->sc, sc = p->sc;
+    sc &= ~(v & XH_PS_CHANGE);                              /* change bits: write 1 to clear */
+    if ((v & XH_PS_PED) && (sc & XH_PS_PED)) {             /* PED: write 1 disables the port */
+        sc &= ~(XH_PS_PED | XH_PS_PLS);
+        sc |= (xh_port_usb3(i) ? 4u : 7u) << 5;            /* Disabled / Polling */
+    }
+    sc = (sc & ~(XH_PS_WAKE | XH_PS_PIC)) | (v & (XH_PS_WAKE | XH_PS_PIC));
+    if ((v & XH_PS_LWS) && (sc & XH_PS_PED)) {
+        uint32_t want = (v >> 5) & 15, cur = (sc >> 5) & 15;
+        if (want == 3 && cur == 0) {
+            sc = (sc & ~XH_PS_PLS) | (3u << 5);            /* suspend: no change bit */
+        } else if (want == 15 && cur == 3 && !xh_port_usb3(i)) {
+            sc = (sc & ~XH_PS_PLS) | (15u << 5);           /* resume signalling */
+        } else if (want == 0 && (cur == 3 || cur == 15)) {
+            sc = (sc & ~XH_PS_PLS) | XH_PS_PLC;            /* back in U0 */
+        }
+    }
+    if ((v & XH_PS_PR) && (sc & XH_PS_CCS)) {
+        /* the reset completes at once: enabled, U0, Port Reset Change */
+        sc = (sc & ~(XH_PS_PR | XH_PS_PLS)) | XH_PS_PED | XH_PS_PRC;
+        if (i + 1 == XH_TABLET_PORT) xh_dev_reset(x);
+    }
+    p->sc = sc;
+    xh_port_changed(x, i, old);
+}
+
+/* 1 when the tablet answers on the bus: attached, enabled and not suspended */
+static int xh_tablet_up(const xh_dev *x) {
+    uint32_t sc = x->port[XH_TABLET_PORT - 1].sc;
+    return (sc & XH_PS_CCS) && (sc & XH_PS_PED) && ((sc >> 5) & 15) == 0;
+}
+
+/* ---- contexts ---- */
+
+static unsigned char *xh_octx(xh_dev *x, xh_slot *s, int dci) {
+    if (!s->ctx) return 0;
+    return xh_gp(x, s->ctx + (uint64_t)dci * 32, 32);
+}
+
+static void xh_ep_sync(xh_dev *x, xh_slot *s, int dci) {
+    unsigned char *c = xh_octx(x, s, dci);
+    xh_ep *e = &s->ep[dci];
+    if (!c) return;
+    xh_w32(c, (xh_r32(c) & ~7u) | (uint32_t)e->state);
+    xh_w64(c + 8, (e->deq & ~15ULL) | (uint64_t)e->ccs);
+}
+
+static void xh_slot_sync(xh_dev *x, xh_slot *s) {
+    unsigned char *c = xh_octx(x, s, 0);
+    if (c) xh_w32(c + 12, ((uint32_t)s->state << 27) | (uint32_t)s->addr);
+}
+
+static void xh_set_entries(xh_dev *x, xh_slot *s, int n) {
+    unsigned char *c = xh_octx(x, s, 0);
+    if (c) xh_w32(c, (xh_r32(c) & 0x07ffffffu) | ((uint32_t)n << 27));
+}
+
+static void xh_td_reset(xh_ep *e) {
+    e->in_td = 0;
+    e->skip = 0;
+    e->short_sent = 0;
+    e->edtla = 0;
+    e->dlen = e->dpos = 0;
+}
+
+/* endpoint state from a 32-byte endpoint context C: running at its TR dequeue pointer */
+static void xh_ep_load(xh_ep *e, const unsigned char *c) {
+    uint64_t q = xh_r64(c + 8);
+    memset(e, 0, sizeof *e);
+    e->state = XH_EP_RUNNING;
+    e->type = (int)((xh_r32(c + 4) >> 3) & 7);
+    e->mps = (int)(xh_r32(c + 4) >> 16);
+    e->deq = q & ~15ULL;
+    e->ccs = (int)(q & 1);
+}
+
+static void xh_ep_halt(xh_dev *x, xh_slot *s, int dci) {
+    s->ep[dci].state = XH_EP_HALTED;
+    xh_td_reset(&s->ep[dci]);
+    if (dci == 1) s->c_stage = 0;
+    x->stalls++;
+    xh_ep_sync(x, s, dci);
+}
+
+/* ---- the tablet's descriptors ---- */
+
+static const unsigned char xh_rdesc[] = {
+    0x05, 0x01,             /* Usage Page (Generic Desktop) */
+    0x09, 0x02,             /* Usage (Mouse) */
+    0xa1, 0x01,             /* Collection (Application) */
+    0x09, 0x01,             /*   Usage (Pointer) */
+    0xa1, 0x00,             /*   Collection (Physical) */
+    0x05, 0x09,             /*     Usage Page (Button) */
+    0x19, 0x01, 0x29, 0x03, /*     Usage Minimum (1), Usage Maximum (3) */
+    0x15, 0x00, 0x25, 0x01, /*     Logical Minimum (0), Logical Maximum (1) */
+    0x95, 0x03, 0x75, 0x01, /*     Report Count (3), Report Size (1) */
+    0x81, 0x02,             /*     Input (Data, Variable, Absolute) */
+    0x95, 0x01, 0x75, 0x05, /*     Report Count (1), Report Size (5) */
+    0x81, 0x01,             /*     Input (Constant): padding */
+    0x05, 0x01,             /*     Usage Page (Generic Desktop) */
+    0x09, 0x30, 0x09, 0x31, /*     Usage (X), Usage (Y) */
+    0x15, 0x00,             /*     Logical Minimum (0) */
+    0x26, 0xff, 0x7f,       /*     Logical Maximum (32767) */
+    0x75, 0x10, 0x95, 0x02, /*     Report Size (16), Report Count (2) */
+    0x81, 0x02,             /*     Input (Data, Variable, Absolute) */
+    0x09, 0x38,             /*     Usage (Wheel) */
+    0x15, 0x81, 0x25, 0x7f, /*     Logical Minimum (-127), Logical Maximum (127) */
+    0x75, 0x08, 0x95, 0x01, /*     Report Size (8), Report Count (1) */
+    0x81, 0x06,             /*     Input (Data, Variable, Relative) */
+    0x05, 0x0c,             /*     Usage Page (Consumer) */
+    0x0a, 0x38, 0x02,       /*     Usage (AC Pan) */
+    0x81, 0x06,             /*     Input (Data, Variable, Relative) */
+    0xc0,                   /*   End Collection */
+    0xc0                    /* End Collection */
+};
+
+static const unsigned char xh_ddesc[18] = {
+    18, 1, 0x00, 0x02,      /* device, USB 2.0 */
+    0, 0, 0, 64,            /* class in the interface; EP0 64 bytes */
+    XH_USB_VENDOR & 0xff, XH_USB_VENDOR >> 8, XH_USB_PRODUCT & 0xff, XH_USB_PRODUCT >> 8,
+    0x00, 0x01, 1, 2, 3, 1  /* release 1.00, strings 1 2 3, one configuration */
+};
+
+static const char *const xh_strings[3] = {"cx-qemu", "cx-qemu USB tablet", "CXQ-TABLET-0001"};
+
+static int xh_config_desc(unsigned char *b) {
+    static const unsigned char cfg[25] = {
+        9, 2, 34, 0, 1, 1, 0, 0x80, 50,  /* configuration 1: bus powered, 100 mA */
+        9, 4, 0, 0, 1, 3, 0, 0, 0,       /* interface 0: HID, no subclass, no protocol */
+        9, 0x21, 0x11, 0x01, 0, 1, 0x22  /* HID 1.11, one report descriptor of ... */
+    };
+    memcpy(b, cfg, 25);
+    b[25] = (unsigned char)sizeof xh_rdesc;
+    b[26] = (unsigned char)(sizeof xh_rdesc >> 8);
+    b[27] = 7; b[28] = 5; b[29] = 0x81; b[30] = 3; /* endpoint 1 IN, interrupt */
+    b[31] = 8; b[32] = 0; b[33] = 4;              /* 8 bytes, every 4 ms */
+    return 34;
+}
+
+static void xh_report_now(const xh_dev *x, unsigned char *r) {
+    r[0] = (unsigned char)x->t_btn;
+    r[1] = (unsigned char)x->t_x;
+    r[2] = (unsigned char)(x->t_x >> 8);
+    r[3] = (unsigned char)x->t_y;
+    r[4] = (unsigned char)(x->t_y >> 8);
+    r[5] = 0;
+    r[6] = 0;
+}
+
+/* Answer the setup packet (LO, HI) on slot S: data in c_buf/c_len or c_stall. */
+static void xh_request(xh_dev *x, xh_slot *s, uint32_t lo, uint32_t hi) {
+    int rt = (int)(lo & 0xff), rq = (int)((lo >> 8) & 0xff), val = (int)(lo >> 16), idx = (int)(hi & 0xffff);
+    int wlen = (int)(hi >> 16), n = 0, i;
+    unsigned char *b = s->c_buf;
+    s->c_in = (rt & 0x80) != 0;
+    s->c_stall = 0;
+    s->c_len = s->c_pos = 0;
+    if (!s->c_in && wlen) { /* no request of this device takes OUT data */
+        s->c_stall = 1;
+        return;
+    }
+    switch ((rt << 8) | rq) {
+    case 0x8006: { /* GET_DESCRIPTOR */
+        int type = val >> 8, di = val & 0xff;
+        if (type == 1) {
+            memcpy(b, xh_ddesc, 18);
+            n = 18;
+        } else if (type == 2 && di == 0) {
+            n = xh_config_desc(b);
+        } else if (type == 3 && di == 0) {
+            b[0] = 4; b[1] = 3; b[2] = 0x09; b[3] = 0x04; /* US English */
+            n = 4;
+        } else if (type == 3 && di >= 1 && di <= 3) {
+            const char *str = xh_strings[di - 1];
+            int l = (int)strlen(str);
+            b[0] = (unsigned char)(2 + 2 * l);
+            b[1] = 3;
+            for (i = 0; i < l; i++) {
+                b[2 + 2 * i] = (unsigned char)str[i];
+                b[3 + 2 * i] = 0;
+            }
+            n = 2 + 2 * l;
+        } else {
+            s->c_stall = 1; /* device qualifier and other speed: a full-speed-only device */
+        }
+        break;
+    }
+    case 0x8106: /* GET_DESCRIPTOR, interface: HID class descriptors */
+        if (idx != 0) {
+            s->c_stall = 1;
+        } else if ((val >> 8) == 0x22) {
+            memcpy(b, xh_rdesc, sizeof xh_rdesc);
+            n = (int)sizeof xh_rdesc;
+        } else if ((val >> 8) == 0x21) {
+            unsigned char cf[34];
+            xh_config_desc(cf);
+            memcpy(b, cf + 18, 9);
+            n = 9;
+        } else {
+            s->c_stall = 1;
+        }
+        break;
+    case 0x8000: /* GET_STATUS device: not self powered, no remote wakeup */
+    case 0x8100: /* interface */
+        b[0] = b[1] = 0;
+        n = 2;
+        break;
+    case 0x8200: /* GET_STATUS endpoint: halt */
+        if ((idx & 0x7f) == 0) b[0] = 0;
+        else if (idx == 0x81) b[0] = (unsigned char)x->d_halt;
+        else { s->c_stall = 1; break; }
+        b[1] = 0;
+        n = 2;
+        break;
+    case 0x0001: /* CLEAR_FEATURE device */
+    case 0x0003: /* SET_FEATURE device */
+    case 0x0005: /* SET_ADDRESS (the controller's Address Device does it) */
+        if (rq == 5) x->d_addr = val & 0x7f;
+        break;
+    case 0x0201: /* CLEAR_FEATURE endpoint */
+    case 0x0203: /* SET_FEATURE endpoint */
+        if (val != 0 || ((idx & 0x7f) != 0 && idx != 0x81)) s->c_stall = 1;
+        else if (idx == 0x81) x->d_halt = rq == 3;
+        break;
+    case 0x8008: /* GET_CONFIGURATION */
+        b[0] = (unsigned char)x->d_config;
+        n = 1;
+        break;
+    case 0x0009: /* SET_CONFIGURATION */
+        if (val > 1) s->c_stall = 1;
+        else {
+            x->d_config = val;
+            x->d_halt = 0;
+        }
+        break;
+    case 0x810a: /* GET_INTERFACE */
+        if (idx != 0) s->c_stall = 1;
+        b[0] = 0;
+        n = 1;
+        break;
+    case 0x010b: /* SET_INTERFACE */
+        if (idx != 0 || val != 0) s->c_stall = 1;
+        break;
+    case 0xa101: /* HID GET_REPORT: the input report, as it stands */
+        if ((val >> 8) != 1 || (val & 0xff) != 0 || idx != 0) s->c_stall = 1;
+        else {
+            xh_report_now(x, b);
+            n = XH_RLEN;
+        }
+        break;
+    case 0xa102: /* GET_IDLE */
+        b[0] = (unsigned char)x->d_idle;
+        n = 1;
+        break;
+    case 0xa103: /* GET_PROTOCOL */
+        b[0] = (unsigned char)x->d_protocol;
+        n = 1;
+        break;
+    case 0x210a: /* SET_IDLE */
+        x->d_idle = val >> 8;
+        break;
+    case 0x210b: /* SET_PROTOCOL */
+        x->d_protocol = val & 1;
+        break;
+    default:
+        s->c_stall = 1;
+        break;
+    }
+    if (s->c_stall) n = 0;
+    s->c_len = n < wlen ? n : wlen;
+}
+
+/* ---- transfers ---- */
+
+enum { XH_GO = 0, XH_WAIT = 1, XH_HALT = 2 };
+
+/* One Normal or Data Stage TRB at A: move data (IN: from SRC[*POS .. AVAIL)), events, TD end. */
+static int xh_xfer_trb(xh_dev *x, int sid, int dci, xh_ep *e, uint64_t a, const uint32_t *t, int in,
+                       const unsigned char *src, int *pos, int avail) {
+    uint32_t len = t[2] & 0x1ffff, n = 0;
+    int ioc = (t[3] & 0x20) != 0, isp = (t[3] & 4) != 0, ch = (t[3] & 0x10) != 0, bei = (t[3] & 0x200) != 0;
+    e->in_td = 1;
+    if (!e->skip) {
+        if (in) {
+            n = (uint32_t)(avail - *pos);
+            if (n > len) n = len;
+            if (n && xh_dma(x, ((uint64_t)t[1] << 32) | t[0], (unsigned char *)src + *pos, (long)n, 1) < 0) {
+                xh_tev(x, sid, dci, a, XH_CC_DATA_BUFFER, len, 0, 0);
+                return XH_HALT;
+            }
+            *pos += (int)n;
+        } else {
+            n = len; /* OUT data: taken and dropped */
+        }
+        e->edtla += n;
+        if (in && n < len) {
+            e->skip = 1;
+            if (isp || ioc) {
+                xh_tev(x, sid, dci, a, XH_CC_SHORT, len - n, 0, ioc ? bei : 0);
+                e->short_sent = 1;
+            }
+        } else if (ioc) {
+            xh_tev(x, sid, dci, a, XH_CC_SUCCESS, 0, 0, bei);
+        }
+    } else if (!ch && ioc && !e->short_sent) {
+        xh_tev(x, sid, dci, a, XH_CC_SHORT, len, 0, bei);
+        e->short_sent = 1;
+    }
+    if (!ch) xh_td_reset(e);
+    return XH_GO;
+}
+
+static int xh_evdata_trb(xh_dev *x, int sid, int dci, xh_ep *e, const uint32_t *t) {
+    if (t[3] & 0x20)
+        xh_tev(x, sid, dci, ((uint64_t)t[1] << 32) | t[0], e->skip ? XH_CC_SHORT : XH_CC_SUCCESS, e->edtla, 1,
+               (t[3] & 0x200) != 0);
+    e->edtla = 0;
+    if (!(t[3] & 0x10)) xh_td_reset(e);
+    return XH_GO;
+}
+
+static int xh_ctl_trb(xh_dev *x, int sid, xh_slot *s, xh_ep *e, uint64_t a, const uint32_t *t) {
+    int type = (int)((t[3] >> 10) & 63), ioc = (t[3] & 0x20) != 0, bei = (t[3] & 0x200) != 0;
+    if (!xh_tablet_up(x) || s->port != XH_TABLET_PORT) {
+        xh_tev(x, sid, 1, a, XH_CC_TRANSACTION, t[2] & 0x1ffff, 0, 0);
+        xh_ep_halt(x, s, 1);
+        return XH_HALT;
+    }
+    switch (type) {
+    case XH_TRB_SETUP:
+        xh_td_reset(e);
+        if (!(t[3] & 0x40) || (t[2] & 0x1ffff) != 8) {
+            xh_tev(x, sid, 1, a, XH_CC_TRB, 0, 0, 0);
+            s->c_stage = 0;
+            return XH_GO;
+        }
+        xh_request(x, s, t[0], t[1]);
+        s->c_stage = 1;
+        e->in_td = 1;
+        if (ioc) xh_tev(x, sid, 1, a, XH_CC_SUCCESS, 0, 0, bei);
+        return XH_GO;
+    case XH_TRB_DATA:
+    case XH_TRB_NORMAL: {
+        int in = s->c_in;
+        if (s->c_stall) {
+            xh_tev(x, sid, 1, a, XH_CC_STALL, t[2] & 0x1ffff, 0, 0);
+            xh_ep_halt(x, s, 1);
+            return XH_HALT;
+        }
+        if (type == XH_TRB_DATA) in = (t[3] >> 16) & 1;
+        e->in_td = 1;
+        {
+            int r = xh_xfer_trb(x, sid, 1, e, a, t, in, s->c_buf, &s->c_pos, s->c_len);
+            e->in_td = 1; /* the TD goes on to the status stage */
+            if (!(t[3] & 0x10)) e->skip = 0;
+            return r;
+        }
+    }
+    case XH_TRB_STATUS:
+        if (s->c_stall) {
+            xh_tev(x, sid, 1, a, XH_CC_STALL, 0, 0, 0);
+            xh_ep_halt(x, s, 1);
+            return XH_HALT;
+        }
+        if (ioc) xh_tev(x, sid, 1, a, XH_CC_SUCCESS, 0, 0, bei);
+        s->c_stage = 0;
+        if (!(t[3] & 0x10)) xh_td_reset(e);
+        return XH_GO;
+    case XH_TRB_EVDATA:
+        return xh_evdata_trb(x, sid, 1, e, t);
+    case XH_TRB_NOOP:
+        if (ioc) xh_tev(x, sid, 1, a, XH_CC_SUCCESS, 0, 0, bei);
+        return XH_GO;
+    default:
+        xh_tev(x, sid, 1, a, XH_CC_TRB, 0, 0, 0);
+        return XH_GO;
+    }
+}
+
+static int xh_rq_pop(xh_dev *x, unsigned char *r) {
+    if (!x->rq_n) return 0;
+    memcpy(r, x->rq + x->rq_head * 8, 8);
+    x->rq_head = (x->rq_head + 1) % XH_RQ;
+    x->rq_n--;
+    return 1;
+}
+
+static int xh_int_trb(xh_dev *x, int sid, int dci, xh_ep *e, uint64_t a, const uint32_t *t) {
+    int type = (int)((t[3] >> 10) & 63);
+    if (dci != 3 || e->type != 7) {
+        /* the tablet has no such endpoint: nothing answers */
+        xh_tev(x, sid, dci, a, XH_CC_TRANSACTION, t[2] & 0x1ffff, 0, 0);
+        xh_ep_halt(x, &x->slot[sid], dci);
+        return XH_HALT;
+    }
+    switch (type) {
+    case XH_TRB_NORMAL:
+        if (!e->in_td) {
+            if (!xh_tablet_up(x) || !x->d_config || x->slot[sid].port != XH_TABLET_PORT) return XH_WAIT;
+            if (x->d_halt) {
+                xh_tev(x, sid, dci, a, XH_CC_STALL, t[2] & 0x1ffff, 0, 0);
+                xh_ep_halt(x, &x->slot[sid], dci);
+                return XH_HALT;
+            }
+            if (!xh_rq_pop(x, e->data)) return XH_WAIT;
+            e->dlen = XH_RLEN;
+            e->dpos = 0;
+            x->reports++;
+        }
+        return xh_xfer_trb(x, sid, dci, e, a, t, 1, e->data, &e->dpos, e->dlen);
+    case XH_TRB_EVDATA:
+        return xh_evdata_trb(x, sid, dci, e, t);
+    case XH_TRB_NOOP:
+        if (t[3] & 0x20) xh_tev(x, sid, dci, a, XH_CC_SUCCESS, 0, 0, (t[3] & 0x200) != 0);
+        return XH_GO;
+    default:
+        xh_tev(x, sid, dci, a, XH_CC_TRB, 0, 0, 0);
+        return XH_GO;
+    }
+}
+
+/* Follow Link TRBs from the dequeue pointer; 1 with the TRB in T when the controller owns it. */
+static int xh_ep_peek(xh_dev *x, xh_ep *e, uint32_t *t) {
+    int guard;
+    for (guard = 0; guard < 64; guard++) {
+        if (xh_trb(x, e->deq, t) < 0) {
+            xh_hse(x);
+            return 0;
+        }
+        if ((int)(t[3] & 1) != e->ccs) return 0;
+        if (((t[3] >> 10) & 63) != XH_TRB_LINK) return 1;
+        e->deq = (((uint64_t)t[1] << 32) | t[0]) & ~15ULL;
+        if (t[3] & 2) e->ccs ^= 1;
+    }
+    return 0;
+}
+
+static void xh_ep_run(xh_dev *x, int sid, int dci) {
+    xh_slot *s = &x->slot[sid];
+    xh_ep *e = &s->ep[dci];
+    uint32_t t[4];
+    int guard = 0, r;
+    while (xh_running(x) && e->state == XH_EP_RUNNING && guard++ < 4096) {
+        if (!xh_ep_peek(x, e, t)) break;
+        if (dci == 1) r = xh_ctl_trb(x, sid, s, e, e->deq, t);
+        else r = xh_int_trb(x, sid, dci, e, e->deq, t);
+        if (r != XH_GO) break;
+        e->deq += 16;
+    }
+}
+
+/* ---- commands ---- */
+
+static xh_slot *xh_cmd_slot(xh_dev *x, const uint32_t *t, int *sid) {
+    int id = (int)(t[3] >> 24);
+    *sid = id;
+    if (id < 1 || id > XH_NSLOTS || id > (int)(x->config & 0xff) || !x->slot[id].enabled) return 0;
+    return &x->slot[id];
+}
+
+static int xh_cmd_address(xh_dev *x, xh_slot *s, int sid, const uint32_t *t) {
+    unsigned char in[96], *o, *dc;
+    int bsr = (t[3] >> 9) & 1, port;
+    uint32_t add;
+    if (xh_dma(x, (((uint64_t)t[1] << 32) | t[0]) & ~15ULL, in, 96, 0) < 0) return XH_CC_PARAMETER;
+    add = xh_r32(in + 4);
+    if ((add & 3) != 3) return XH_CC_PARAMETER;
+    if (s->state != XH_SLOT_ENABLED && !(s->state == XH_SLOT_DEFAULT && !bsr)) return XH_CC_CONTEXT_STATE;
+    port = (int)((xh_r32(in + 32 + 4) >> 16) & 0xff);
+    if (port < 1 || port > XH_NPORTS) return XH_CC_TRANSACTION;
+    if (!bsr && (port != XH_TABLET_PORT || !xh_tablet_up(x) || (xh_r32(in + 32) & 0xfffff))) return XH_CC_TRANSACTION;
+    dc = xh_gp(x, x->dcbaap + (uint64_t)sid * 8, 8);
+    if (!dc) return XH_CC_PARAMETER;
+    s->ctx = xh_r64(dc) & ~63ULL;
+    o = xh_octx(x, s, 0);
+    if (!o || !xh_octx(x, s, 1)) return XH_CC_PARAMETER;
+    memcpy(o, in + 32, 32);
+    memcpy(xh_octx(x, s, 1), in + 64, 32);
+    s->port = port;
+    if (bsr) {
+        s->state = XH_SLOT_DEFAULT;
+        s->addr = 0;
+    } else {
+        s->state = XH_SLOT_ADDRESSED;
+        s->addr = sid; /* SET_ADDRESS to the device */
+        x->d_addr = sid;
+    }
+    xh_ep_load(&s->ep[1], in + 64);
+    s->c_stage = 0;
+    xh_slot_sync(x, s);
+    xh_ep_sync(x, s, 1);
+    return XH_CC_SUCCESS;
+}
+
+static int xh_cmd_configure(xh_dev *x, xh_slot *s, const uint32_t *t) {
+    static unsigned char xh_in[33 * 32];
+    uint32_t drop, add;
+    int i, last = 1;
+    if (s->state != XH_SLOT_ADDRESSED && s->state != XH_SLOT_CONFIGURED) return XH_CC_CONTEXT_STATE;
+    if (t[3] & 0x200) { /* deconfigure */
+        for (i = 2; i < 32; i++) {
+            if (s->ep[i].state == XH_EP_DISABLED) continue;
+            memset(&s->ep[i], 0, sizeof s->ep[i]);
+            xh_ep_sync(x, s, i);
+        }
+        s->state = XH_SLOT_ADDRESSED;
+        xh_slot_sync(x, s);
+        xh_set_entries(x, s, 1);
+        return XH_CC_SUCCESS;
+    }
+    if (xh_dma(x, (((uint64_t)t[1] << 32) | t[0]) & ~15ULL, xh_in, sizeof xh_in, 0) < 0) return XH_CC_PARAMETER;
+    drop = xh_r32(xh_in);
+    add = xh_r32(xh_in + 4);
+    for (i = 2; i < 32; i++)
+        if ((add >> i) & 1 && !((xh_r32(xh_in + 32 * (i + 1) + 4) >> 3) & 7)) return XH_CC_PARAMETER;
+    for (i = 2; i < 32; i++) {
+        if (!((drop >> i) & 1)) continue;
+        memset(&s->ep[i], 0, sizeof s->ep[i]);
+        xh_ep_sync(x, s, i);
+    }
+    for (i = 2; i < 32; i++) {
+        unsigned char *o;
+        if (!((add >> i) & 1)) continue;
+        o = xh_octx(x, s, i);
+        if (!o) return XH_CC_PARAMETER;
+        memcpy(o, xh_in + 32 * (i + 1), 32);
+        xh_ep_load(&s->ep[i], xh_in + 32 * (i + 1));
+        xh_ep_sync(x, s, i);
+    }
+    for (i = 2; i < 32; i++)
+        if (s->ep[i].state != XH_EP_DISABLED) last = i;
+    s->state = last > 1 ? XH_SLOT_CONFIGURED : XH_SLOT_ADDRESSED;
+    xh_slot_sync(x, s);
+    xh_set_entries(x, s, (add & 1) ? (int)(xh_r32(xh_in + 32) >> 27) : last);
+    return XH_CC_SUCCESS;
+}
+
+static int xh_cmd_evaluate(xh_dev *x, xh_slot *s, const uint32_t *t) {
+    unsigned char in[96], *o;
+    uint32_t add;
+    if (s->state == XH_SLOT_ENABLED) return XH_CC_CONTEXT_STATE;
+    if (xh_dma(x, (((uint64_t)t[1] << 32) | t[0]) & ~15ULL, in, 96, 0) < 0) return XH_CC_PARAMETER;
+    add = xh_r32(in + 4);
+    if ((add & 1) && (o = xh_octx(x, s, 0)) != 0) {
+        xh_w32(o + 4, (xh_r32(o + 4) & 0xffff0000u) | (xh_r32(in + 36) & 0xffff));     /* max exit latency */
+        xh_w32(o + 8, (xh_r32(o + 8) & 0x003fffffu) | (xh_r32(in + 40) & 0xffc00000u)); /* interrupter target */
+    }
+    if ((add & 2) && (o = xh_octx(x, s, 1)) != 0) {
+        uint32_t mps = xh_r32(in + 68) >> 16;
+        xh_w32(o + 4, (xh_r32(o + 4) & 0xffff) | (mps << 16));
+        s->ep[1].mps = (int)mps;
+    }
+    return XH_CC_SUCCESS;
+}
+
+static int xh_cmd_stop(xh_dev *x, xh_slot *s, int sid, int dci) {
+    xh_ep *e = &s->ep[dci];
+    uint32_t t[4];
+    if (e->state != XH_EP_RUNNING) return XH_CC_CONTEXT_STATE;
+    if (xh_ep_peek(x, e, t)) /* a TD was being worked on: it stops at this TRB, nothing moved */
+        xh_tev(x, sid, dci, e->deq, XH_CC_STOPPED_LEN, 0, 0, 0);
+    e->state = XH_EP_STOPPED;
+    xh_td_reset(e);
+    if (dci == 1) s->c_stage = 0;
+    xh_ep_sync(x, s, dci);
+    return XH_CC_SUCCESS;
+}
+
+static void xh_command(xh_dev *x, uint64_t a, const uint32_t *t) {
+    int type = (int)((t[3] >> 10) & 63), sid = 0, dci = (int)((t[3] >> 16) & 31), cc = XH_CC_SUCCESS, i;
+    xh_slot *s = 0;
+    x->commands++;
+    if (type >= XH_CMD_DISABLE_SLOT && type <= XH_CMD_RESET_DEV) {
+        s = xh_cmd_slot(x, t, &sid);
+        if (!s) {
+            xh_cmd_done(x, a, XH_CC_SLOT_NOT_ENABLED, sid);
+            return;
+        }
+        if ((type == XH_CMD_RESET_EP || type == XH_CMD_STOP_EP || type == XH_CMD_SET_DEQ) && dci < 1) {
+            xh_cmd_done(x, a, XH_CC_TRB, sid);
+            return;
+        }
+    }
+    switch (type) {
+    case XH_CMD_NOOP:
+        break;
+    case XH_CMD_ENABLE_SLOT:
+        cc = XH_CC_NO_SLOTS;
+        for (i = 1; i <= XH_NSLOTS && i <= (int)(x->config & 0xff); i++) {
+            if (x->slot[i].enabled) continue;
+            memset(&x->slot[i], 0, sizeof x->slot[i]);
+            x->slot[i].enabled = 1;
+            sid = i;
+            cc = XH_CC_SUCCESS;
+            break;
+        }
+        break;
+    case XH_CMD_DISABLE_SLOT:
+        memset(s, 0, sizeof *s);
+        break;
+    case XH_CMD_ADDRESS:
+        cc = xh_cmd_address(x, s, sid, t);
+        break;
+    case XH_CMD_CONFIGURE:
+        cc = xh_cmd_configure(x, s, t);
+        break;
+    case XH_CMD_EVALUATE:
+        cc = xh_cmd_evaluate(x, s, t);
+        break;
+    case XH_CMD_RESET_EP:
+        if (s->ep[dci].state != XH_EP_HALTED) {
+            cc = XH_CC_CONTEXT_STATE;
+            break;
+        }
+        s->ep[dci].state = XH_EP_STOPPED;
+        xh_td_reset(&s->ep[dci]);
+        xh_ep_sync(x, s, dci);
+        break;
+    case XH_CMD_STOP_EP:
+        cc = xh_cmd_stop(x, s, sid, dci);
+        break;
+    case XH_CMD_SET_DEQ: {
+        xh_ep *e = &s->ep[dci];
+        if (e->state != XH_EP_STOPPED) {
+            cc = XH_CC_CONTEXT_STATE;
+            break;
+        }
+        e->deq = (((uint64_t)t[1] << 32) | t[0]) & ~15ULL;
+        e->ccs = (int)(t[0] & 1);
+        xh_td_reset(e);
+        if (dci == 1) s->c_stage = 0;
+        xh_ep_sync(x, s, dci);
+        break;
+    }
+    case XH_CMD_RESET_DEV:
+        if (s->state == XH_SLOT_ENABLED) {
+            cc = XH_CC_CONTEXT_STATE;
+            break;
+        }
+        for (i = 2; i < 32; i++) {
+            if (s->ep[i].state == XH_EP_DISABLED) continue;
+            memset(&s->ep[i], 0, sizeof s->ep[i]);
+            xh_ep_sync(x, s, i);
+        }
+        s->state = XH_SLOT_DEFAULT;
+        s->addr = 0;
+        xh_slot_sync(x, s);
+        xh_set_entries(x, s, 1);
+        break;
+    case XH_CMD_GET_BW: {
+        unsigned char bw[XH_NPORTS + 1];
+        memset(bw, 0, sizeof bw);
+        for (i = 1; i <= XH_NPORTS; i++) bw[i] = 100; /* percent of the bus free on each root port */
+        if ((t[3] >> 24) != 0) cc = XH_CC_PARAMETER;   /* no hubs below */
+        else if (xh_dma(x, (((uint64_t)t[1] << 32) | t[0]) & ~15ULL, bw, (long)sizeof bw, 1) < 0) cc = XH_CC_PARAMETER;
+        break;
+    }
+    default:
+        cc = XH_CC_TRB;
+        break;
+    }
+    xh_cmd_done(x, a, cc, sid);
+}
+
+static void xh_cmd_run(xh_dev *x) {
+    uint32_t t[4];
+    int guard = 0;
+    x->crr = 1;
+    while (xh_running(x) && guard++ < 4096) {
+        uint64_t a = x->cr_deq;
+        if (xh_trb(x, a, t) < 0) {
+            xh_hse(x);
+            return;
+        }
+        if ((int)(t[3] & 1) != x->crcs) break;
+        if (((t[3] >> 10) & 63) == XH_TRB_LINK) {
+            x->cr_deq = (((uint64_t)t[1] << 32) | t[0]) & ~15ULL;
+            if (t[3] & 2) x->crcs ^= 1;
+            continue;
+        }
+        x->cr_deq = a + 16;
+        xh_command(x, a, t);
+    }
+}
+
+/* Command Stop or Abort: the ring is idle between doorbells, so it stops at the next command */
+static void xh_cmd_ring_stop(xh_dev *x) {
+    uint32_t t[4];
+    uint64_t a = x->cr_deq;
+    x->crr = 0;
+    if (xh_trb(x, a, t) == 0 && ((t[3] >> 10) & 63) == XH_TRB_LINK) a = (((uint64_t)t[1] << 32) | t[0]) & ~15ULL;
+    xh_cmd_done(x, a, XH_CC_CMD_RING_STOPPED, 0);
+}
+
+/* ---- registers ---- */
+
+static void xh_hc_reset(xh_dev *x) {
+    x->usbcmd = 0;
+    x->usbsts = XH_STS_HCH;
+    x->dnctrl = x->config = 0;
+    x->cr_deq = 0;
+    x->crcs = x->crr = 0;
+    x->dcbaap = 0;
+    x->iman = 0;
+    x->imod = 4000;
+    x->erstsz = 0;
+    x->erstba = x->erdp = 0;
+    xh_ev_reset(x);
+    x->mf_base = 0;
+    x->mf_t0 = 0;
+    memset(x->slot, 0, sizeof x->slot);
+    xh_dev_reset(x);
+    xh_ports_reset(x);
+    xh_irq_update(x);
+}
+
+static void xh_usbcmd_write(xh_dev *x, uint32_t v) {
+    uint32_t old = x->usbcmd;
+    int i;
+    if (v & XH_CMD_HCRST) {
+        xh_hc_reset(x);
+        return;
+    }
+    x->usbcmd = v & 0x2c0du; /* R/S, INTE, HSEE, EWE, EU3S, CME; CSS/CRS act at once and read 0 */
+    if ((v & XH_CMD_RS) && !(old & XH_CMD_RS)) {
+        if (x->usbsts & XH_STS_HSE) {
+            x->usbcmd &= ~(uint32_t)XH_CMD_RS;
+        } else {
+            x->usbsts &= ~(uint32_t)XH_STS_HCH;
+            x->mf_t0 = xh_now(x);
+            for (i = 0; i < XH_NPORTS; i++) {
+                if (!x->port[i].pend) continue;
+                x->port[i].pend = 0;
+                if (x->port[i].sc & XH_PS_CHANGE)
+                    xh_event(x, (uint32_t)(i + 1) << 24, 0, (uint32_t)XH_CC_SUCCESS << 24, (uint32_t)XH_EV_PORT << 10, 0);
+            }
+        }
+    } else if (!(v & XH_CMD_RS) && (old & XH_CMD_RS)) {
+        x->mf_base = xh_mfindex(x);
+        x->usbsts |= XH_STS_HCH;
+        x->crr = 0;
+    }
+    xh_irq_update(x);
+}
+
+/* ERDP gets V (pointer and segment index); EHB_CLEAR: the handler wrote 1 to Event Handler Busy */
+static void xh_erdp_set(xh_dev *x, uint64_t v, int ehb_clear) {
+    uint64_t old = x->erdp & ~15ULL;
+    x->erdp = (v & ~15ULL) | (v & 7) | (x->erdp & 8);
+    if ((x->erdp & ~15ULL) != old) x->ev_full = 0; /* the handler made room */
+    if (ehb_clear) {
+        x->erdp &= ~8ULL;
+        /* events the handler has not consumed yet: interrupt again */
+        if (x->ev_size && (x->erdp & ~15ULL) != xh_ev_enq(x)) xh_irq_raise(x);
+    }
+}
+
+static uint32_t xh_rd32(xh_dev *x, uint64_t off) {
+    if (off < XH_OP) {
+        switch (off) {
+        case 0x00: return 0x01000000u | XH_OP; /* HCIVERSION 1.0, CAPLENGTH */
+        case 0x04: return ((uint32_t)XH_NPORTS << 24) | (1u << 8) | XH_NSLOTS;
+        case 0x08: return (uint32_t)XH_ERST_MAX << 4 | 1u; /* ERST Max, IST 1 microframe, no scratchpad */
+        case 0x0c: return 0;
+        case 0x10: return ((uint32_t)(XH_XECP >> 2) << 16) | 0x80u | 1u; /* xECP, NSS, AC64 */
+        case 0x14: return XH_DB;
+        case 0x18: return XH_RT;
+        default: return 0;
+        }
+    }
+    if (off >= XH_PORTS && off < XH_PORTS + 16 * XH_NPORTS) {
+        xh_port *p = &x->port[(off - XH_PORTS) / 16];
+        switch ((off - XH_PORTS) & 15) {
+        case 0: return p->sc;
+        case 4: return p->pmsc;
+        case 12: return p->hlpmc;
+        default: return 0;
+        }
+    }
+    if (off < XH_PORTS) {
+        switch (off - XH_OP) {
+        case 0x00: return x->usbcmd;
+        case 0x04: return x->usbsts;
+        case 0x08: return 1; /* 4 KiB pages */
+        case 0x14: return x->dnctrl;
+        case 0x18: return x->crr ? 8u : 0u;
+        case 0x30: return (uint32_t)x->dcbaap;
+        case 0x34: return (uint32_t)(x->dcbaap >> 32);
+        case 0x38: return x->config;
+        default: return 0;
+        }
+    }
+    if (off >= XH_XECP && off < XH_XECP + 0x20) {
+        static const uint32_t xh_xecp[8] = {
+            0x02000402u, 0x20425355u, (XH_NPORTS2 << 8) | 1u, 0,                               /* USB 2.0 */
+            0x03000002u, 0x20425355u, ((XH_NPORTS - XH_NPORTS2) << 8) | (XH_NPORTS2 + 1u), 0 /* USB 3.0 */
+        };
+        return xh_xecp[(off - XH_XECP) / 4];
+    }
+    if (off >= XH_RT && off < XH_RT + 0x40) {
+        switch (off - XH_RT) {
+        case 0x00: return xh_mfindex(x);
+        case 0x20: return x->iman;
+        case 0x24: return x->imod;
+        case 0x28: return x->erstsz;
+        case 0x30: return (uint32_t)x->erstba;
+        case 0x34: return (uint32_t)(x->erstba >> 32);
+        case 0x38: return (uint32_t)x->erdp;
+        case 0x3c: return (uint32_t)(x->erdp >> 32);
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+static void xh_doorbell(xh_dev *x, int n, uint32_t v) {
+    int target = (int)(v & 0xff);
+    xh_slot *s;
+    if (!xh_running(x)) return;
+    if (n == 0) {
+        if (target == 0) xh_cmd_run(x);
+        return;
+    }
+    s = &x->slot[n];
+    if (!s->enabled || target < 1 || target > 31) return;
+    if (s->ep[target].state == XH_EP_STOPPED) {
+        s->ep[target].state = XH_EP_RUNNING;
+        xh_ep_sync(x, s, target);
+    }
+    if (s->ep[target].state == XH_EP_RUNNING) xh_ep_run(x, n, target);
+}
+
+static void xh_wr32(xh_dev *x, uint64_t off, uint32_t v) {
+    if (off < XH_OP) return;
+    if (off >= XH_PORTS && off < XH_PORTS + 16 * XH_NPORTS) {
+        int i = (int)((off - XH_PORTS) / 16);
+        switch ((off - XH_PORTS) & 15) {
+        case 0: xh_portsc_write(x, i, v); break;
+        case 4: x->port[i].pmsc = v; break;
+        case 12: x->port[i].hlpmc = v; break;
+        default: break;
+        }
+        return;
+    }
+    if (off < XH_PORTS) {
+        switch (off - XH_OP) {
+        case 0x00: xh_usbcmd_write(x, v); break;
+        case 0x04:
+            x->usbsts &= ~(v & (uint32_t)(XH_STS_HSE | XH_STS_EINT | XH_STS_PCD | XH_STS_SRE));
+            break;
+        case 0x14: x->dnctrl = v & 0xffff; break;
+        case 0x18:
+            if (x->crr) {
+                if (v & 6) xh_cmd_ring_stop(x);
+            } else {
+                x->cr_deq = (x->cr_deq & ~0xffffffffULL) | (v & ~63u);
+                x->crcs = (int)(v & 1);
+            }
+            break;
+        case 0x1c:
+            if (!x->crr) x->cr_deq = (x->cr_deq & 0xffffffffULL) | ((uint64_t)v << 32);
+            break;
+        case 0x30: x->dcbaap = (x->dcbaap & ~0xffffffffULL) | (v & ~63u); break;
+        case 0x34: x->dcbaap = (x->dcbaap & 0xffffffffULL) | ((uint64_t)v << 32); break;
+        case 0x38: x->config = v & 0x3ff; break;
+        default: break;
+        }
+        return;
+    }
+    if (off >= XH_RT && off < XH_RT + 0x40) {
+        switch (off - XH_RT) {
+        case 0x20:
+            x->iman = (x->iman & ~2u) | (v & 2);
+            if (v & 1) x->iman &= ~1u;
+            xh_irq_update(x);
+            break;
+        case 0x24: x->imod = v; break;
+        case 0x28: x->erstsz = v & 0xffff; break;
+        case 0x30:
+            x->erstba = (x->erstba & ~0xffffffffULL) | (v & ~63u);
+            xh_ev_reset(x);
+            break;
+        case 0x34:
+            x->erstba = (x->erstba & 0xffffffffULL) | ((uint64_t)v << 32);
+            xh_ev_reset(x);
+            break;
+        case 0x38:
+            xh_erdp_set(x, (x->erdp & ~0xffffffffULL) | v, (v & 8) != 0);
+            break;
+        case 0x3c:
+            xh_erdp_set(x, (x->erdp & 0xffffffffULL) | ((uint64_t)v << 32), 0);
+            break;
+        default: break;
+        }
+        return;
+    }
+    if (off >= XH_DB && off < XH_DB + 4 * (XH_NSLOTS + 1)) xh_doorbell(x, (int)((off - XH_DB) / 4), v);
+}
+
+static void xh_bar(void *ud, int bar, uint64_t off, int len, int wr, uint64_t *val) {
+    xh_dev *x = (xh_dev *)ud;
+    uint64_t v = *val;
+    int i;
+    (void)bar;
+    if (off >= XH_MSIX && off + (uint64_t)len <= XH_MSIX + 16) {
+        unsigned char *e = x->msix + (off - XH_MSIX);
+        if (wr) {
+            for (i = 0; i < len; i++) e[i] = (unsigned char)(v >> (8 * i));
+            xh_irq_update(x);
+        } else {
+            uint64_t r = 0;
+            for (i = 0; i < len; i++) r |= (uint64_t)e[i] << (8 * i);
+            *val = r;
+        }
+        return;
+    }
+    if (off >= XH_PBA && off < XH_PBA + 8) {
+        if (!wr) *val = off == XH_PBA ? (uint64_t)x->msix_pending : 0;
+        return;
+    }
+    if (wr) {
+        if (len == 8 && !(off & 7)) {
+            if (off == XH_OP + 0x18) { /* CRCR as one write: CRR decides before either half lands */
+                if (x->crr) {
+                    if (v & 6) xh_cmd_ring_stop(x);
+                } else {
+                    x->cr_deq = v & ~63ULL;
+                    x->crcs = (int)(v & 1);
+                }
+                return;
+            }
+            if (off == XH_RT + 0x38) { /* ERDP as one write */
+                xh_erdp_set(x, v, (v & 8) != 0);
+                return;
+            }
+            xh_wr32(x, off, (uint32_t)v);
+            xh_wr32(x, off + 4, (uint32_t)(v >> 32));
+            return;
+        }
+        xh_wr32(x, off & ~3ULL, (uint32_t)(v << (8 * (off & 3))));
+        return;
+    }
+    {
+        uint64_t r = xh_rd32(x, off & ~3ULL);
+        if (len == 8) r |= (uint64_t)xh_rd32(x, (off & ~3ULL) + 4) << 32;
+        *val = r >> (8 * (off & 3));
+    }
+}
+
+static void xh_cfg(void *ud, int off, int len) {
+    (void)off;
+    (void)len;
+    xh_irq_update((xh_dev *)ud); /* MSI-X enable or mask, INTx disable may have changed */
+}
+
+/* ---- the tablet's input ---- */
+
+void xh_poll(xh_dev *x);
+
+/* 1 when a host driver set the tablet up for reports (configured, interrupt endpoint enabled) */
+static int xh_tablet_live(xh_dev *x) {
+    int i;
+    if (!x->d_config) return 0;
+    for (i = 1; i <= XH_NSLOTS; i++) {
+        xh_slot *s = &x->slot[i];
+        if (s->enabled && s->port == XH_TABLET_PORT && s->state == XH_SLOT_CONFIGURED && s->ep[3].state != XH_EP_DISABLED)
+            return 1;
+    }
+    return 0;
+}
+
+static int xh_clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* EV_SYN: queue the report for the state now; < 0 when the queue is full. A report that only
+   moves (same buttons as the one before, no wheel) replaces a waiting report that only moves, so
+   a slow reader sees the newest position while every button change keeps its own position. */
+static int xh_report_syn(xh_dev *x) {
+    unsigned char r[8];
+    int w = xh_clamp(x->t_wheel, -127, 127), pn = xh_clamp(x->t_pan, -127, 127);
+    if (!xh_tablet_live(x)) { /* nobody reads reports: keep the state, drop the motion */
+        x->t_wheel = x->t_pan = 0;
+        x->t_sent_btn = x->t_btn;
+        x->dropped++;
+        return 0;
+    }
+    xh_report_now(x, r);
+    r[5] = (unsigned char)(signed char)w;
+    r[6] = (unsigned char)(signed char)pn;
+    r[7] = (unsigned char)(r[0] == x->t_sent_btn && !w && !pn); /* motion only (not sent to the guest) */
+    if (r[7] && x->rq_n > 0) {
+        unsigned char *l = x->rq + ((x->rq_head + x->rq_n - 1) % XH_RQ) * 8;
+        if (l[7]) {
+            memcpy(l, r, 8);
+            xh_poll(x);
+            return 0;
+        }
+    }
+    if (x->rq_n >= XH_RQ) return -1;
+    memcpy(x->rq + ((x->rq_head + x->rq_n) % XH_RQ) * 8, r, 8);
+    x->rq_n++;
+    x->t_wheel -= w;
+    x->t_pan -= pn;
+    x->t_sent_btn = r[0];
+    xh_poll(x);
+    return 0;
+}
+
+/* The vm.vinput sink for the tablet (UD = the xh_dev): EV_ABS ABS_X/ABS_Y 0..32767, EV_KEY
+   BTN_LEFT/RIGHT/MIDDLE, EV_REL REL_WHEEL/REL_HWHEEL accumulate; EV_SYN queues one HID report.
+   0 = taken, -1 = the report queue is full (the event stays with vin_flush). */
+int xh_tablet_sink(void *ud, int type, int code, int value) {
+    xh_dev *x = (xh_dev *)ud;
+    if (!x) return 0;
+    switch (type) {
+    case 0: return xh_report_syn(x);
+    case 1:
+        if (code >= 0x110 && code <= 0x112) {
+            int bit = code == 0x110 ? 1 : code == 0x111 ? 2 : 4;
+            if (value) x->t_btn |= bit;
+            else x->t_btn &= ~bit;
+        }
+        return 0;
+    case 2:
+        if (code == 8) x->t_wheel = xh_clamp(x->t_wheel + value, -100000, 100000);
+        if (code == 6) x->t_pan = xh_clamp(x->t_pan + value, -100000, 100000);
+        return 0;
+    case 3:
+        if (code == 0) x->t_x = xh_clamp(value, 0, 32767);
+        if (code == 1) x->t_y = xh_clamp(value, 0, 32767);
+        return 0;
+    default: return 0;
+    }
+}
+
+/* Complete waiting interrupt-IN transfers with queued reports (call once per host slice). */
+void xh_poll(xh_dev *x) {
+    int i;
+    if (!x || !xh_running(x) || !x->rq_n) return;
+    for (i = 1; i <= XH_NSLOTS && x->rq_n; i++) {
+        xh_slot *s = &x->slot[i];
+        if (s->enabled && s->ep[3].state == XH_EP_RUNNING) xh_ep_run(x, i, 3);
+    }
+}
+
+/* Put the controller in its power-on state (registers, rings, slots, ports, the tablet, PCI
+   configuration); the callbacks are cleared. For a machine that is created anew. */
+void xh_power_on(xh_dev *x) {
+    if (!x) return;
+    memset(x, 0, sizeof *x);
+    pci_dev_init(&x->pci, XH_PCI_VENDOR, XH_PCI_DEVICE, 0x0c0330, 1);
+    pci_dev_bar(&x->pci, 0, XH_BAR_SIZE, PCI_BAR_MEM64);
+    pci_dev_msix(&x->pci, 1, 0, XH_MSIX, XH_PBA);
+    x->pci.cfg[PCI_INTPIN] = 1;
+    x->pci.cfg[0x60] = 0x30; /* SBRN: USB 3.0 */
+    x->pci.cfg[0x61] = 0x20; /* FLADJ: 60000 clocks per frame */
+    x->pci.wmask[0x61] = 0x3f;
+    x->msix[12] = 1;         /* the vector starts masked */
+    x->pci.ud = x;
+    x->pci.io = xh_bar;
+    x->pci.cfg_wr = xh_cfg;
+    xh_hc_reset(x);
+}
+
+/* Set up X as an xHCI controller with the tablet on root port 1 (the same as xh_power_on). */
+void xh_init(xh_dev *x) { xh_power_on(x); }

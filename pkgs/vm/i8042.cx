@@ -1,0 +1,616 @@
+#pragma cx module i8042
+/* pkgs/vm/i8042.cx -- the PC keyboard controller with a PS/2 keyboard and a PS/2 mouse (vm.i8042).
+ * Pure .cx.
+ *
+ * The input devices every PC operating system drives without an added driver: Windows (i8042prt,
+ * kbdclass, mouclass), Linux (i8042, atkbd, psmouse) and UEFI firmware (EDK2 Ps2KeyboardDxe). The
+ * firmware-booted PC (vm.pcfw) has no virtio-input, so the host's keyboard and pointer (MCP tools,
+ * VNC viewers) reach the guest here.
+ *
+ *   - the controller: data port 0x60, status/command port 0x64; the command byte (interrupt
+ *     enables, interface disables, system flag, scan-code translation), controller commands 0x20
+ *     read / 0x60 write command byte, 0xa7/0xa8 aux off/on, 0xa9 aux test, 0xaa self test, 0xab
+ *     keyboard test, 0xad/0xae keyboard off/on, 0xc0 input port, 0xd0/0xd1 output port (bit 0
+ *     clear = reset), 0xd2/0xd3 write keyboard/aux output buffer, 0xd4 write to aux, 0xfe/0xf0..ff
+ *     pulse output lines (bit 0 = reset); one output buffer filled from the two devices' queues,
+ *     status bit 5 marking aux data; IRQ 1 (keyboard) and IRQ 12 (aux)
+ *   - the keyboard: reset (0xaa), identify (0xab 0x83), LEDs, scan-code set 1/2 select and query,
+ *     typematic, enable/disable, defaults, echo, resend; keys from Linux key codes in set 2, or set
+ *     1 when the controller translates (the command byte's bit 6, the state firmware and Windows
+ *     use) or set 1 was selected
+ *   - the mouse: reset (0xaa 0x00), identify, stream/remote/wrap modes, enable/disable, sample
+ *     rate, resolution, scaling, status request, read data, defaults; the IntelliMouse (id 3,
+ *     wheel: rates 200, 100, 80) and Explorer (id 4, wheel + buttons 4/5: rates 200, 200, 80)
+ *     extensions; 3- or 4-byte packets, deltas split into +-255 steps
+ *
+ * Input arrives as Linux input events (vm.vinput: vin_init + sink = i8_kbd_sink / i8_mouse_sink).
+ * The keyboard takes EV_KEY. The mouse takes EV_REL (relative), EV_KEY BTN_* and EV_ABS 0..32767
+ * from an absolute tablet: PS/2 has no absolute mode, so the mouse turns a position into the
+ * relative motion from where it last put the guest pointer (screen size from i8_screen), after
+ * first driving the pointer into the top-left corner (the guest clamps it there). With the guest's
+ * pointer acceleration off (Windows: "Enhance pointer precision" off, speed 10) a pixel of motion
+ * is a pixel on the screen; an absolute USB tablet (vm.xhci) is exact without that condition.
+ *
+ * Written from the IBM PS/2 Hardware Interface Technical Reference (keyboard/auxiliary device
+ * controller, keyboard and pointing device chapters), the Microsoft IntelliMouse PS/2 protocol
+ * notes and what the Linux i8042/atkbd/psmouse and EDK2 Ps2KeyboardDxe drivers send; no QEMU code
+ * (cx-qemu plan 7.5).
+ *
+ *   void i8_power_on(i8_dev *c)        reset for a new machine (set c->irq and c->ud after it)
+ *   int  i8_pio(i8_dev *c, int port, int out, unsigned char *d, int size)
+ *        0 not mine, 1 handled, 2 handled and the guest asked for a reset (vm.pc ext_pio values)
+ *   void i8_screen(i8_dev *c, long w, long h)     guest screen size for absolute positions
+ *   int  i8_kbd_sink(void *ud, int type, int code, int value)     vin sink, ud = the i8_dev
+ *   int  i8_mouse_sink(void *ud, int type, int code, int value)   vin sink, ud = the i8_dev
+ *   c->irq(ud, line, level) drives IRQ 1 / 12; c->kbd_on / c->aux_on tell whether a driver has
+ *   enabled each device (an absolute tablet elsewhere takes over the pointer while aux is idle). */
+
+enum { I8_Q = 1024, I8_KQ_HIGH = 384, I8_MQ_HIGH = 384, I8_HOME_PX = 8192 };
+
+typedef struct i8_q {
+    unsigned char b[I8_Q];
+    int h, n;
+} i8_q;
+
+typedef struct i8_dev {
+    void *ud;
+    void (*irq)(void *ud, int line, int level);
+    unsigned char cmd;         /* controller command byte */
+    unsigned char outp;        /* output port */
+    int pend;                  /* controller command waiting for its data byte, 0 = none */
+    int obf, obf_aux;          /* output buffer full; its byte came from the aux side */
+    unsigned char ob;
+    int last_cmd;              /* status bit 3: the last write went to port 0x64 */
+    int line1, line12;
+    i8_q cq, ca, kq, mq;       /* bytes waiting from the controller (keyboard / aux side: the 0xd2 and
+                                  0xd3 loopbacks) / the keyboard / the mouse */
+    /* keyboard */
+    int k_set, k_scan, k_arg;  /* scan-code set, scanning on, command waiting for its argument */
+    unsigned char k_last;      /* last byte sent (resend) */
+    unsigned char k_down[256]; /* keys held (for the break codes of a reset) */
+    int kbd_on;
+    /* mouse */
+    int m_arg, m_stream, m_on, m_wrap, m_id, m_rate, m_res, m_scale;
+    int m_rh[3];               /* last three sample rates (wheel unlock sequences) */
+    int m_btn;                 /* buttons held: bit 0 left, 1 right, 2 middle, 3 side, 4 extra */
+    int m_btn_sent;            /* buttons as the last packet reported them */
+    long m_dx, m_dy, m_dz;     /* motion not yet sent (screen orientation: y down, z > 0 up) */
+    int m_dirty;
+    int aux_on;
+    /* absolute positions */
+    long scr_w, scr_h;
+    long ax, ay;               /* pending absolute position 0..32767, -1 = none */
+    long px, py;               /* where the guest pointer is believed to be, -1 = unknown */
+    long bytes_in, bytes_out;  /* counters */
+} i8_dev;
+
+/* Linux key code -> scan code set 1 / set 2; 0x100 = E0 prefix */
+static const unsigned short i8_set2[89] = {
+    0, 0x76, 0x16, 0x1e, 0x26, 0x25, 0x2e, 0x36, 0x3d, 0x3e, 0x46, 0x45, 0x4e, 0x55, 0x66, 0x0d,
+    0x15, 0x1d, 0x24, 0x2d, 0x2c, 0x35, 0x3c, 0x43, 0x44, 0x4d, 0x54, 0x5b, 0x5a, 0x14, 0x1c, 0x1b,
+    0x23, 0x2b, 0x34, 0x33, 0x3b, 0x42, 0x4b, 0x4c, 0x52, 0x0e, 0x12, 0x5d, 0x1a, 0x22, 0x21, 0x2a,
+    0x32, 0x31, 0x3a, 0x41, 0x49, 0x4a, 0x59, 0x7c, 0x11, 0x29, 0x58, 0x05, 0x06, 0x04, 0x0c, 0x03,
+    0x0b, 0x83, 0x0a, 0x01, 0x09, 0x77, 0x7e, 0x6c, 0x75, 0x7d, 0x7b, 0x6b, 0x73, 0x74, 0x79, 0x69,
+    0x72, 0x7a, 0x70, 0x71, 0, 0, 0x61, 0x78, 0x07
+};
+
+/* the E0 keys: Linux code, set 1, set 2 */
+static const unsigned short i8_ext[] = {
+    96, 0x1c, 0x5a,  /* keypad Enter */
+    97, 0x1d, 0x14,  /* right Ctrl */
+    98, 0x35, 0x4a,  /* keypad / */
+    99, 0x37, 0x7c,  /* Print Screen (SysRq) */
+    100, 0x38, 0x11, /* right Alt */
+    102, 0x47, 0x6c, /* Home */
+    103, 0x48, 0x75, /* Up */
+    104, 0x49, 0x7d, /* Page Up */
+    105, 0x4b, 0x6b, /* Left */
+    106, 0x4d, 0x74, /* Right */
+    107, 0x4f, 0x69, /* End */
+    108, 0x50, 0x72, /* Down */
+    109, 0x51, 0x7a, /* Page Down */
+    110, 0x52, 0x70, /* Insert */
+    111, 0x53, 0x71, /* Delete */
+    113, 0x20, 0x23, /* Mute */
+    114, 0x2e, 0x21, /* Volume Down */
+    115, 0x30, 0x32, /* Volume Up */
+    125, 0x5b, 0x1f, /* left Windows */
+    126, 0x5c, 0x27, /* right Windows */
+    127, 0x5d, 0x2f, /* Menu */
+    0, 0, 0
+};
+
+static void i8_qput(i8_q *q, int v) {
+    if (q->n >= I8_Q) return;
+    q->b[(q->h + q->n) % I8_Q] = (unsigned char)v;
+    q->n++;
+}
+
+static int i8_qget(i8_q *q) {
+    int v;
+    if (q->n <= 0) return -1;
+    v = q->b[q->h];
+    q->h = (q->h + 1) % I8_Q;
+    q->n--;
+    return v;
+}
+
+static void i8_line(i8_dev *c, int line, int level) {
+    int *cur = line == 1 ? &c->line1 : &c->line12;
+    if (*cur == level) return;
+    *cur = level;
+    if (c->irq) c->irq(c->ud, line, level);
+}
+
+/* Fill the output buffer from the queues when it is empty and drive the two lines. */
+static void i8_update(i8_dev *c) {
+    if (!c->obf) {
+        int v;
+        /* the controller's own answers come first and ignore the interface disables */
+        if ((v = i8_qget(&c->cq)) >= 0) {
+            c->ob = (unsigned char)v;
+            c->obf = 1;
+            c->obf_aux = 0;
+        } else if ((v = i8_qget(&c->ca)) >= 0) {
+            c->ob = (unsigned char)v;
+            c->obf = 1;
+            c->obf_aux = 1;
+        } else if (!(c->cmd & 0x10) && (v = i8_qget(&c->kq)) >= 0) {
+            c->ob = (unsigned char)v;
+            c->obf = 1;
+            c->obf_aux = 0;
+        } else if (!(c->cmd & 0x20) && (v = i8_qget(&c->mq)) >= 0) {
+            c->ob = (unsigned char)v;
+            c->obf = 1;
+            c->obf_aux = 1;
+        }
+    }
+    i8_line(c, 1, c->obf && !c->obf_aux && (c->cmd & 1));
+    i8_line(c, 12, c->obf && c->obf_aux && (c->cmd & 2));
+}
+
+/* a byte the controller itself answers with: ahead of the devices' bytes */
+static void i8_reply(i8_dev *c, int v) { i8_qput(&c->cq, v); }
+
+static void i8_kput(i8_dev *c, int v) {
+    i8_qput(&c->kq, v);
+    c->k_last = (unsigned char)v;
+}
+
+static void i8_mput(i8_dev *c, int v) { i8_qput(&c->mq, v); }
+
+/* ---- keyboard ---- */
+
+static int i8_translating(i8_dev *c) { return c->k_set == 1 || (c->cmd & 0x40); }
+
+static void i8_kbd_defaults(i8_dev *c) {
+    c->k_scan = 1;
+    c->k_arg = 0;
+}
+
+/* the scan code of Linux key CODE: set 1 when the controller translates, else set 2; bit 8 = E0 */
+static int i8_scan(i8_dev *c, int code) {
+    int i, s1 = i8_translating(c);
+    if (code > 0 && code < 89 && i8_set2[code]) return s1 ? code : i8_set2[code];
+    for (i = 0; i8_ext[i]; i += 3)
+        if (i8_ext[i] == code) return 0x100 | (s1 ? i8_ext[i + 1] : i8_ext[i + 2]);
+    return -1;
+}
+
+static void i8_key(i8_dev *c, int code, int down) {
+    int s, s1 = i8_translating(c);
+    if (code == 119) { /* Pause: make only, the same bytes for press; nothing on release */
+        if (!down) return;
+        if (s1) {
+            i8_kput(c, 0xe1); i8_kput(c, 0x1d); i8_kput(c, 0x45);
+            i8_kput(c, 0xe1); i8_kput(c, 0x9d); i8_kput(c, 0xc5);
+        } else {
+            i8_kput(c, 0xe1); i8_kput(c, 0x14); i8_kput(c, 0x77);
+            i8_kput(c, 0xe1); i8_kput(c, 0xf0); i8_kput(c, 0x14); i8_kput(c, 0xf0); i8_kput(c, 0x77);
+        }
+        return;
+    }
+    s = i8_scan(c, code);
+    if (s < 0) return;
+    if (s & 0x100) i8_kput(c, 0xe0);
+    if (s1) i8_kput(c, (s & 0x7f) | (down ? 0 : 0x80));
+    else {
+        if (!down) i8_kput(c, 0xf0);
+        i8_kput(c, s & 0xff);
+    }
+}
+
+static void i8_kbd_write(i8_dev *c, int v) {
+    int a = c->k_arg;
+    if (a) {
+        c->k_arg = 0;
+        if (a == 0xf0) {
+            i8_kput(c, 0xfa);
+            /* the keyboard answers 1/2/3; a translating controller passes on 0x43/0x41/0x3f */
+            if (v == 0) i8_kput(c, (c->cmd & 0x40) ? (c->k_set == 1 ? 0x43 : c->k_set == 3 ? 0x3f : 0x41) : c->k_set);
+            else if (v >= 1 && v <= 3) c->k_set = v;
+            return;
+        }
+        i8_kput(c, 0xfa); /* 0xed LEDs, 0xf3 typematic */
+        return;
+    }
+    switch (v) {
+    case 0xed: case 0xf3: case 0xf0:
+        c->k_arg = v;
+        i8_kput(c, 0xfa);
+        break;
+    case 0xee:
+        i8_kput(c, 0xee);
+        break;
+    case 0xf2:
+        i8_kput(c, 0xfa); i8_kput(c, 0xab); i8_kput(c, 0x83);
+        break;
+    case 0xf4:
+        c->k_scan = 1;
+        c->kbd_on = 1;
+        i8_kput(c, 0xfa);
+        break;
+    case 0xf5:
+        i8_kbd_defaults(c);
+        c->k_scan = 0;
+        i8_kput(c, 0xfa);
+        break;
+    case 0xf6:
+        i8_kbd_defaults(c);
+        i8_kput(c, 0xfa);
+        break;
+    case 0xfe:
+        i8_kput(c, c->k_last);
+        break;
+    case 0xff:
+        c->kq.n = 0;
+        i8_kbd_defaults(c);
+        c->k_set = 2;
+        c->kbd_on = 1;
+        i8_kput(c, 0xfa); i8_kput(c, 0xaa);
+        break;
+    default:
+        i8_kput(c, 0xfa); /* 0xf7..0xfd (set 3 modes) and others: acknowledged */
+        break;
+    }
+}
+
+/* ---- mouse ---- */
+
+static void i8_mouse_defaults(i8_dev *c) {
+    c->m_rate = 100;
+    c->m_res = 2;
+    c->m_scale = 1;
+    c->m_on = 0;
+    c->m_stream = 1;
+    c->m_dx = c->m_dy = c->m_dz = 0;
+    c->m_dirty = 0;
+}
+
+static long i8_clamp(long v, long lo, long hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+/* one packet with at most +-255 of the pending motion; DATA_REQ: send even with nothing pending */
+static void i8_packet(i8_dev *c) {
+    long dx = i8_clamp(c->m_dx, -255, 255), dy = i8_clamp(-c->m_dy, -255, 255), dz = 0;
+    int b0 = 0x08 | (c->m_btn & 7);
+    if (dx < 0) b0 |= 0x10;
+    if (dy < 0) b0 |= 0x20;
+    i8_mput(c, b0);
+    i8_mput(c, (int)(dx & 0xff));
+    i8_mput(c, (int)(dy & 0xff));
+    c->m_dx -= dx;
+    c->m_dy += dy;
+    c->m_btn_sent = c->m_btn;
+    if (c->m_id == 3) {
+        dz = i8_clamp(-c->m_dz, -8, 7);
+        i8_mput(c, (int)(dz & 0xff));
+        c->m_dz += dz;
+    } else if (c->m_id == 4) {
+        dz = i8_clamp(-c->m_dz, -8, 7);
+        i8_mput(c, (int)((dz & 0x0f) | ((c->m_btn & 0x18) << 1)));
+        c->m_dz += dz;
+    } else {
+        c->m_dz = 0;
+    }
+}
+
+static void i8_mouse_flush(i8_dev *c) {
+    int n = 0;
+    if (!c->m_dirty) return;
+    if (!c->m_on || !c->m_stream || c->m_wrap) {
+        if (!c->m_on) c->m_dx = c->m_dy = c->m_dz = 0;
+        c->m_dirty = 0;
+        return;
+    }
+    if (!c->m_dx && !c->m_dy && !c->m_dz && c->m_btn == c->m_btn_sent) {
+        c->m_dirty = 0;
+        return;
+    }
+    do {
+        i8_packet(c);
+    } while ((c->m_dx || c->m_dy || c->m_dz) && ++n < 64);
+    c->m_dirty = 0;
+}
+
+static void i8_mouse_write(i8_dev *c, int v) {
+    int a = c->m_arg;
+    if (c->m_wrap && v != 0xec && v != 0xff) {
+        i8_mput(c, v);
+        return;
+    }
+    if (a) {
+        c->m_arg = 0;
+        i8_mput(c, 0xfa);
+        if (a == 0xf3) {
+            c->m_rate = v;
+            c->m_rh[0] = c->m_rh[1];
+            c->m_rh[1] = c->m_rh[2];
+            c->m_rh[2] = v;
+            if (c->m_rh[0] == 200 && c->m_rh[1] == 100 && c->m_rh[2] == 80 && c->m_id == 0) c->m_id = 3;
+            else if (c->m_rh[0] == 200 && c->m_rh[1] == 200 && c->m_rh[2] == 80 && c->m_id == 3) c->m_id = 4;
+        } else if (a == 0xe8) {
+            c->m_res = v & 3;
+        }
+        return;
+    }
+    switch (v) {
+    case 0xe6: case 0xe7:
+        c->m_scale = v == 0xe7 ? 2 : 1;
+        i8_mput(c, 0xfa);
+        break;
+    case 0xe8: case 0xf3:
+        c->m_arg = v;
+        i8_mput(c, 0xfa);
+        break;
+    case 0xe9:
+        i8_mput(c, 0xfa);
+        i8_mput(c, (c->m_stream ? 0 : 0x40) | (c->m_on ? 0x20 : 0) | (c->m_scale == 2 ? 0x10 : 0) |
+                       ((c->m_btn & 1) ? 4 : 0) | ((c->m_btn & 4) ? 2 : 0) | ((c->m_btn & 2) ? 1 : 0));
+        i8_mput(c, c->m_res);
+        i8_mput(c, c->m_rate);
+        break;
+    case 0xea:
+        c->m_stream = 1;
+        i8_mput(c, 0xfa);
+        break;
+    case 0xeb:
+        i8_mput(c, 0xfa);
+        i8_packet(c);
+        break;
+    case 0xec:
+        c->m_wrap = 0;
+        i8_mput(c, 0xfa);
+        break;
+    case 0xee:
+        c->m_wrap = 1;
+        i8_mput(c, 0xfa);
+        break;
+    case 0xf0:
+        c->m_stream = 0;
+        i8_mput(c, 0xfa);
+        break;
+    case 0xf2:
+        i8_mput(c, 0xfa);
+        i8_mput(c, c->m_id);
+        break;
+    case 0xf4:
+        c->m_on = 1;
+        c->aux_on = 1;
+        c->px = c->py = -1; /* a (re)started driver: find the pointer again */
+        i8_mput(c, 0xfa);
+        break;
+    case 0xf5:
+        c->m_on = 0;
+        i8_mput(c, 0xfa);
+        break;
+    case 0xf6:
+        i8_mouse_defaults(c);
+        i8_mput(c, 0xfa);
+        break;
+    case 0xff:
+        c->mq.n = 0;
+        i8_mouse_defaults(c);
+        c->m_wrap = 0;
+        c->m_id = 0;
+        c->m_rh[0] = c->m_rh[1] = c->m_rh[2] = 0;
+        c->px = c->py = -1;
+        i8_mput(c, 0xfa); i8_mput(c, 0xaa); i8_mput(c, 0x00);
+        break;
+    default:
+        i8_mput(c, 0xfe); /* resend: not a command */
+        break;
+    }
+}
+
+/* ---- controller ---- */
+
+void i8_power_on(i8_dev *c) {
+    memset(c, 0, sizeof *c);
+    c->cmd = 0x45;   /* keyboard interrupt, system flag, translation */
+    c->outp = 0x01;  /* not in reset */
+    c->k_set = 2;
+    c->ax = c->ay = -1;
+    c->px = c->py = -1;
+    i8_kbd_defaults(c);
+    i8_mouse_defaults(c);
+}
+
+void i8_screen(i8_dev *c, long w, long h) {
+    if (w < 2 || h < 2) return;
+    if (w != c->scr_w || h != c->scr_h) c->px = c->py = -1;
+    c->scr_w = w;
+    c->scr_h = h;
+}
+
+static int i8_ctl(i8_dev *c, int v) {
+    if (v >= 0xf0) return (v & 1) ? 0 : 2; /* pulse output lines; bit 0 low = CPU reset */
+    switch (v) {
+    case 0x20:
+        i8_reply(c, c->cmd);
+        break;
+    case 0x60: case 0xd1: case 0xd2: case 0xd3: case 0xd4:
+        c->pend = v;
+        break;
+    case 0xa7:
+        c->cmd |= 0x20;
+        break;
+    case 0xa8:
+        c->cmd &= (unsigned char)~0x20;
+        break;
+    case 0xa9: case 0xab:
+        i8_reply(c, 0x00);
+        break;
+    case 0xaa:
+        c->cmd |= 0x04;
+        i8_reply(c, 0x55);
+        break;
+    case 0xad:
+        c->cmd |= 0x10;
+        break;
+    case 0xae:
+        c->cmd &= (unsigned char)~0x10;
+        break;
+    case 0xc0:
+        i8_reply(c, 0xa0); /* keyboard not inhibited */
+        break;
+    case 0xd0:
+        i8_reply(c, c->outp | (c->obf ? (c->obf_aux ? 0x20 : 0x10) : 0));
+        break;
+    default:
+        if (v >= 0x21 && v <= 0x3f) i8_reply(c, 0); /* internal RAM reads */
+        break;
+    }
+    return 0;
+}
+
+int i8_pio(i8_dev *c, int port, int out, unsigned char *d, int size) {
+    int r = 1;
+    (void)size;
+    if (port != 0x60 && port != 0x64) return 0;
+    if (!out) {
+        if (port == 0x64) {
+            d[0] = (unsigned char)((c->obf ? 1 : 0) | (c->cmd & 4) | (c->last_cmd ? 8 : 0) | 0x10 |
+                                   (c->obf && c->obf_aux ? 0x20 : 0));
+        } else {
+            d[0] = c->ob;
+            c->bytes_out++;
+            c->obf = 0;
+            /* drop the line, so a next byte raises a new edge (ISA interrupts are edge-triggered) */
+            i8_line(c, 1, 0);
+            i8_line(c, 12, 0);
+            i8_update(c);
+        }
+        return 1;
+    }
+    c->bytes_in++;
+    if (port == 0x64) {
+        c->last_cmd = 1;
+        c->pend = 0;
+        r = i8_ctl(c, d[0]) == 2 ? 2 : 1;
+        i8_update(c);
+        return r;
+    }
+    c->last_cmd = 0;
+    switch (c->pend) {
+    case 0x60:
+        c->cmd = d[0];
+        break;
+    case 0xd1:
+        c->outp = d[0];
+        if (!(d[0] & 1)) r = 2;
+        break;
+    case 0xd2:
+        i8_qput(&c->cq, d[0]);
+        break;
+    case 0xd3:
+        i8_qput(&c->ca, d[0]);
+        break;
+    case 0xd4:
+        i8_mouse_write(c, d[0]);
+        break;
+    default:
+        c->cmd &= (unsigned char)~0x10; /* writing to the keyboard enables its interface */
+        i8_kbd_write(c, d[0]);
+        break;
+    }
+    c->pend = 0;
+    i8_update(c);
+    return r;
+}
+
+/* ---- host input (vm.vinput sinks) ---- */
+
+int i8_kbd_sink(void *ud, int type, int code, int value) {
+    i8_dev *c = (i8_dev *)ud;
+    if (c->kq.n > I8_KQ_HIGH) return -1;
+    if (type != 1 || code <= 0 || code >= 256) return 0;
+    if (value == 2) value = 1; /* autorepeat: another make */
+    if (!value && !c->k_down[code]) return 0;
+    c->k_down[code] = (unsigned char)(value != 0);
+    if (!c->k_scan) return 0;
+    i8_key(c, code, value);
+    i8_update(c);
+    return 0;
+}
+
+/* the pending absolute position as relative motion (first into the corner when unknown) */
+static void i8_abs(i8_dev *c) {
+    long tx, ty;
+    if (c->ax < 0 && c->ay < 0) return;
+    if (c->scr_w < 2 || c->scr_h < 2 || !c->m_on || !c->m_stream || c->m_wrap) {
+        c->ax = c->ay = -1;
+        return;
+    }
+    if (c->px < 0 || c->py < 0) {
+        /* into the corner first, in packets of its own (buttons as they are) */
+        long sx = c->m_dx, sy = c->m_dy, sz = c->m_dz;
+        int n = 0;
+        c->m_dx = -I8_HOME_PX;
+        c->m_dy = -I8_HOME_PX;
+        c->m_dz = 0;
+        while ((c->m_dx || c->m_dy) && ++n < 64) i8_packet(c);
+        c->m_dx = sx;
+        c->m_dy = sy;
+        c->m_dz = sz;
+        c->px = c->py = 0;
+    }
+    tx = c->ax >= 0 ? (c->ax * (c->scr_w - 1) + 16383) / 32767 : c->px;
+    ty = c->ay >= 0 ? (c->ay * (c->scr_h - 1) + 16383) / 32767 : c->py;
+    c->m_dx += tx - c->px;
+    c->m_dy += ty - c->py;
+    c->px = tx;
+    c->py = ty;
+    c->ax = c->ay = -1;
+    c->m_dirty = 1;
+}
+
+int i8_mouse_sink(void *ud, int type, int code, int value) {
+    i8_dev *c = (i8_dev *)ud;
+    if (c->mq.n > I8_MQ_HIGH) return -1;
+    if (type == 0) { /* EV_SYN: the event group is complete */
+        i8_abs(c);
+        i8_mouse_flush(c);
+        i8_update(c);
+    } else if (type == 1) {
+        int bit = code == 0x110 ? 1 : code == 0x111 ? 2 : code == 0x112 ? 4 : code == 0x113 ? 8 : code == 0x114 ? 16 : 0;
+        if (bit) {
+            c->m_btn = value ? (c->m_btn | bit) : (c->m_btn & ~bit);
+            c->m_dirty = 1;
+        }
+    } else if (type == 2) {
+        if (code == 0) {
+            c->m_dx += value;
+            if (c->px >= 0) c->px = i8_clamp(c->px + value, 0, c->scr_w - 1);
+        } else if (code == 1) {
+            c->m_dy += value;
+            if (c->py >= 0) c->py = i8_clamp(c->py + value, 0, c->scr_h - 1);
+        } else if (code == 8) {
+            c->m_dz += value;
+        }
+        c->m_dirty = 1;
+    } else if (type == 3) {
+        if (code == 0) c->ax = i8_clamp(value, 0, 32767);
+        else if (code == 1) c->ay = i8_clamp(value, 0, 32767);
+    }
+    return 0;
+}
