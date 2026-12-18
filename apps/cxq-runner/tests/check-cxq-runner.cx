@@ -1,0 +1,740 @@
+/* Offline suite for apps/cxq-runner (run from the package root):
+ *   cx -run apps/cxq-runner/tests/check-cxq-runner.cx
+ *
+ * Builds cxq-runner and tests/fake-cx-qemu.cx (a stand-in VM that prints the guest markers), then:
+ *   jit       request body (given and default labels), a recorded 201 response parsed into a
+ *             0600 config file, a response without runner.id refused, nothing secret printed
+ *   initrd    BASE + zero pad + job archive, parsed back: both newc archives, the second at a
+ *             4-byte boundary, job/jitconfig 0600 with the config, job/policy (default, --policy)
+ *   dry-run   once: cmdline, cx-qemu argv (net, mac, append), policy, DNS from a resolv.conf,
+ *             no token printed, no file created; pool: one once line per slot
+ *   once      with the fake VM: ok / fail / nostart / timeout exit codes, facts rows (fields,
+ *             image sha256), the disk clone byte-equal to the golden image, job files deleted,
+ *             --keep-logs kept the console
+ *   pool      two slots, three jobs: three facts rows, clean stop
+ *   profiles  apps/cxq-runner/targets.tsv parses (seven targets, their argv); malformed rows refused
+ *   kinds     dry-run argv per kind (linux-direct-boot built in, macos-vz and windows templates),
+ *             tap / user networking and the guest cmdline, flags overriding a profile
+ *   run       the fake VM with a job disk (parsed back) and a job directory (files, modes), per-job
+ *             copies 0600 with --no-clone (sparse) and the host's clone (macOS: clonefile)
+ *   plan6     the six-target pool plan with --max-mem: round-robin slots, first wave, refusals
+ *   budget    a two-target pool whose budget fits one VM: never two running, both targets served
+ * No network, no KVM. Prints "CHECK_CXQ_RUNNER failed=N"; exit 0 iff N == 0. */
+#pragma cx use testx.check
+#pragma cx use vm.cpio
+#pragma cx use crypto.sha256
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.sysinfo
+
+#define CK_FIX "apps/cxq-runner/tests/fixtures/"
+#define CK_CFG "RkFLRS1KSVQtQ09ORklHLWZvci10ZXN0cy1vbmx5LW5vdC1hLXJlYWwtcnVubmVyLWNyZWRlbnRpYWw="
+#define CK_TOKEN "ghp_NOTAREALTOKEN_cxqrunnercheck0123"
+#define CK_POLICY "repo octo/cxq-test\nevent push\nevent workflow_dispatch\nevent schedule\n"
+
+static char ck_dir[1024], ck_exe[1100], ck_fake[1100];
+static char ck_p[16][1100];
+static unsigned char ck_mem[65536];
+static char ck_host_target[32];   /* the implicit profile's id: lnx-x64 or lnx-arm64 */
+static int ck_macos;
+
+static const char *ck_path(int k, const char *rel) {
+    snprintf(ck_p[k], sizeof ck_p[k], "%s/%s", ck_dir, rel);
+    return ck_p[k];
+}
+
+static long ck_read(const char *path, unsigned char **out) {
+    int64_t n = 0;
+    *out = 0;
+    if (sy_read_file(path, out, &n, 64L << 20) < 0) return -1;
+    return (long)n;
+}
+
+static int ck_file_is(const char *path, const char *want) {
+    unsigned char *d;
+    long n = ck_read(path, &d);
+    int ok = n == (long)strlen(want) && !memcmp(d, want, (size_t)n);
+    if (d) mm_free(d);
+    return ok;
+}
+
+/* run cxq-runner with ARGS ('|'-separated) and optional environment additions */
+static int ck_run(const char *args, char **env) {
+    static char buf[4096];
+    static char *argv[64];
+    tk_cmd c;
+    int a = 0;
+    char *p = buf;
+    snprintf(buf, sizeof buf, "%s", args);
+    argv[a++] = ck_exe;
+    while (*p && a < 63) {
+        argv[a++] = p;
+        while (*p && *p != '|') p++;
+        if (*p) *p++ = 0;
+    }
+    argv[a] = 0;
+    tk_cmd_init(&c);
+    c.argv = argv;
+    c.env_add = env;
+    c.deadline_ms = 60000;
+    return tk_exec(&c);
+}
+
+/* ---- newc reader ---- */
+
+typedef struct { char name[128]; unsigned mode; long size; long data; } ck_ent;
+
+static unsigned ck_hex8(const unsigned char *p) {
+    unsigned v = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        char c = (char)p[i];
+        v = v * 16 + (unsigned)(c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0');
+    }
+    return v;
+}
+
+/* Parse one newc archive at *OFF (after zero padding); entries into E (max 16). Count, or -1. */
+static int ck_newc(const unsigned char *b, long n, long *off, ck_ent *e, int max) {
+    long at = *off;
+    int k = 0;
+    while (at < n && b[at] == 0) at++;
+    if (at & 3) return -1;
+    *off = at;
+    for (;;) {
+        unsigned ns, fs;
+        if (at + 110 > n || memcmp(b + at, "070701", 6)) return -1;
+        ns = ck_hex8(b + at + 94);
+        fs = ck_hex8(b + at + 54);
+        if (ns < 2 || ns > 127 || at + 110 + ns > n) return -1;
+        if (k < max) {
+            memcpy(e[k].name, b + at + 110, ns);
+            e[k].mode = ck_hex8(b + at + 14);
+            e[k].size = fs;
+            e[k].data = (at + 110 + ns + 3) & ~3L;
+        }
+        if (!strcmp((const char *)b + at + 110, "TRAILER!!!")) { *off = (at + 110 + ns + 3) & ~3L; return k; }
+        k++;
+        at = (((at + 110 + ns + 3) & ~3L) + fs + 3) & ~3L;
+    }
+}
+
+static int ck_make_base(const char *path, int extra) {
+    vmc_buf b;
+    static const char init[] = "#!/bin/sh\necho base\n";
+    vmc_init(&b, ck_mem, sizeof ck_mem);
+    if (vmc_file(&b, "init", 0755, init, (long)sizeof init - 1) || vmc_dir(&b, "dev", 0755) || vmc_finish(&b)) return -1;
+    memset(ck_mem + b.n, 0, (size_t)extra);
+    return sy_write_file(path, ck_mem, b.n + extra, 0644) < 0 ? -1 : (int)(b.n + extra);
+}
+
+/* Check the job initrd at PATH: base archive (init, dev), then job/, job/jitconfig, job/policy. */
+static void ck_check_initrd(const char *path, const char *policy, const char *tag) {
+    unsigned char *d;
+    long n = ck_read(path, &d), off = 0, second;
+    ck_ent e[16];
+    char nm[96];
+    int k;
+    snprintf(nm, sizeof nm, "%s.read", tag);
+    if (!tk_ok(n > 0, nm)) return;
+    k = ck_newc(d, n, &off, e, 16);
+    snprintf(nm, sizeof nm, "%s.base-archive", tag);
+    tk_ok(k == 2 && !strcmp(e[0].name, "init") && !strcmp(e[1].name, "dev"), nm);
+    second = off;
+    k = ck_newc(d, n, &second, e, 16);
+    snprintf(nm, sizeof nm, "%s.second-archive-aligned", tag);
+    tk_ok(k == 3 && (second & 3) == 0 && off <= second, nm);
+    if (k == 3) {
+        snprintf(nm, sizeof nm, "%s.job-dir", tag);
+        tk_ok(!strcmp(e[0].name, "job") && e[0].mode == 040700, nm);
+        snprintf(nm, sizeof nm, "%s.jitconfig", tag);
+        tk_ok(!strcmp(e[1].name, "job/jitconfig") && e[1].mode == 0100600 && e[1].size == (long)strlen(CK_CFG) &&
+                  !memcmp(d + e[1].data, CK_CFG, strlen(CK_CFG)), nm);
+        snprintf(nm, sizeof nm, "%s.policy", tag);
+        tk_ok(!strcmp(e[2].name, "job/policy") && e[2].mode == 0100644 && e[2].size == (long)strlen(policy) &&
+                  !memcmp(d + e[2].data, policy, strlen(policy)), nm);
+    }
+    snprintf(nm, sizeof nm, "%s.ends-at-trailer", tag);
+    tk_ok(second == n, nm);
+    mm_free(d);
+}
+
+static int ck_allzero(const unsigned char *p, long n) {
+    long i;
+    for (i = 0; i < n; i++) if (p[i]) return 0;
+    return 1;
+}
+
+static int ck_count_prefix(const char *dir, const char *prefix) {
+    sy_dir_t d;
+    int n = 0;
+    if (sy_dir_open(&d, dir) < 0) return -1;
+    while (sy_dir_next(&d) > 0) if (!strncmp(d.name, prefix, strlen(prefix))) n++;
+    sy_dir_close(&d);
+    return n;
+}
+
+/* the facts row number ROW (0 = header) split into F (cap 12): field count */
+static int ck_facts_row(const char *path, int row, char f[12][128]) {
+    unsigned char *d;
+    long n = ck_read(path, &d), i = 0, j;
+    int r = 0, k = 0;
+    if (n <= 0) return -1;
+    while (i < n && r < row) { if (d[i] == '\n') r++; i++; }
+    if (i >= n) { mm_free(d); return -1; }
+    for (j = i; j <= n && k < 12; j++) {
+        if (j == n || d[j] == '\t' || d[j] == '\n') {
+            long m = j - i < 127 ? j - i : 127;
+            memcpy(f[k], d + i, (size_t)m);
+            f[k][m] = 0;
+            k++;
+            i = j + 1;
+            if (j == n || d[j] == '\n') break;
+        }
+    }
+    mm_free(d);
+    return k;
+}
+
+static int ck_count_lines(const char *path) {
+    unsigned char *d;
+    long n = ck_read(path, &d), i;
+    int c = 0;
+    if (n < 0) return -1;
+    for (i = 0; i < n; i++) if (d[i] == '\n') c++;
+    mm_free(d);
+    return c;
+}
+
+static int ck_make_golden(const char *path) {
+    int fd = sy_open_new(path, 0644);
+    long w;
+    if (fd < 0) return -1;
+    w = sy_pwrite(fd, "golden-sector", 13, 1L << 20);
+    w += sy_pwrite(fd, "tail", 4, (3L << 20) + 100);
+    sy_truncate(fd, 4L << 20);
+    sy_close(fd);
+    return w == 17 ? 0 : -1;
+}
+
+static void ck_jit(void) {
+    struct { long dummy; } u;
+    sy_stat_t st;
+    char args[2048];
+    (void)u;
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n1|--label|cxq-runner|--label|cxq-linux-x64|--dry-run",
+             ck_p[1]);
+    tk_ok(ck_run(args, 0) == 0 &&
+              tk_line(tk_out(), "jit-body: {\"name\":\"n1\",\"runner_group_id\":1,\"labels\":[\"cxq-runner\",\"cxq-linux-x64\"],\"work_folder\":\"_work\"}") &&
+              tk_line(tk_out(), "jit: POST https://api.github.com/repos/octo/cxq-test/actions/runners/generate-jitconfig"),
+          "jit.body");
+    tk_ok(!tk_has(tk_out(), CK_TOKEN) && !tk_has(tk_err(), CK_TOKEN), "jit.dry-run-no-token");
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n2|--dry-run", ck_p[1]);
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "\"labels\":[\"cxq-runner\",\"cxq-linux-"), "jit.default-labels");
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n3|--label|bad\"label|--dry-run", ck_p[1]);
+    tk_ok(ck_run(args, 0) == 2, "jit.label-refused");
+    tk_ok(ck_run("jit|--repo|not-a-repo|--token-file|x|--name|n|--dry-run", 0) == 2, "jit.repo-refused");
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n1|--jit-response|" CK_FIX "generate-jitconfig-201.txt|--out|%s",
+             ck_p[1], ck_path(2, "cfg"));
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "id=31337"), "jit.parse-201");
+    tk_ok(ck_file_is(ck_p[2], CK_CFG), "jit.config-written");
+    tk_ok(sy_stat(ck_p[2], &st) == 0 && (st.mode & 0777) == 0600, "jit.config-0600");
+    tk_ok(!tk_has(tk_out(), CK_CFG) && !tk_has(tk_err(), CK_CFG), "jit.config-not-printed");
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n1|--jit-response|" CK_FIX "generate-jitconfig-bad.txt|--out|%s",
+             ck_p[1], ck_path(3, "cfg-bad"));
+    tk_ok(ck_run(args, 0) == 3 && tk_has(tk_err(), "runner.id") && sy_exists(ck_p[3]) != 1, "jit.bad-response");
+    tk_ok(ck_run("remove|--repo|octo/cxq-test|--token-file|x|--id|77|--dry-run", 0) == 0 &&
+              tk_line(tk_out(), "remove: DELETE https://api.github.com/repos/octo/cxq-test/actions/runners/77"),
+          "remove.dry-run");
+}
+
+static void ck_initrd(void) {
+    char args[2048];
+    int n0 = ck_make_base(ck_path(4, "base.cpio"), 0);
+    int n1 = ck_make_base(ck_path(5, "base-odd.cpio"), 6);
+    tk_ok(n0 > 0 && (n0 & 3) == 0 && n1 == n0 + 6, "initrd.bases");
+    snprintf(args, sizeof args, "initrd|--initrd|%s|--jitconfig-file|%s|--repo|octo/cxq-test|--out|%s", ck_p[4], ck_p[2],
+             ck_path(6, "job0.cpio"));
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "+ pad 0 +"), "initrd.aligned-run");
+    ck_check_initrd(ck_p[6], CK_POLICY, "initrd.aligned");
+    snprintf(args, sizeof args, "initrd|--initrd|%s|--jitconfig-file|%s|--repo|octo/cxq-test|--out|%s", ck_p[5], ck_p[2],
+             ck_path(7, "job1.cpio"));
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "+ pad 2 +"), "initrd.padded-run");
+    ck_check_initrd(ck_p[7], CK_POLICY, "initrd.padded");
+    tk_write(ck_dir, "policy.txt", "repo octo/other\nevent push\n");
+    snprintf(args, sizeof args, "initrd|--initrd|%s|--jitconfig-file|%s|--repo|octo/cxq-test|--policy|%s|--out|%s", ck_p[4], ck_p[2],
+             ck_path(8, "policy.txt"), ck_path(9, "job2.cpio"));
+    tk_ok(ck_run(args, 0) == 0, "initrd.policy-run");
+    ck_check_initrd(ck_p[9], "repo octo/other\nevent push\n", "initrd.policy");
+    snprintf(args, sizeof args, "initrd|--initrd|%s|--jitconfig-file|%s|--repo|octo/cxq-test|--out|%s", ck_p[4], ck_p[2], ck_p[6]);
+    tk_ok(ck_run(args, 0) == 2, "initrd.no-overwrite");
+}
+
+/* the common once arguments, into OUT */
+static void ck_once_args(char *out, long cap, const char *extra) {
+    snprintf(out, (size_t)cap,
+             "once|--repo|octo/cxq-test|--jitconfig-file|%s|--kernel|%s/bzImage|--initrd|%s|--rootfs|%s/img/golden.img|"
+             "--tap|cxq3|--slot|3|--timeout|900|--mem|1024|--resolv-conf|%s|--cx-qemu|%s|--facts|%s%s",
+             ck_p[2], ck_dir, ck_p[4], ck_dir, ck_p[10], ck_fake, ck_p[11], extra);
+}
+
+static void ck_dry(void) {
+    char args[4096];
+    int before = ck_count_prefix(ck_dir, ""), before_img = ck_count_prefix(ck_p[12], "");
+    snprintf(args, sizeof args,
+             "once|--repo|octo/cxq-test|--token-file|%s|--kernel|%s/bzImage|--initrd|%s|--rootfs|%s/img/golden.img|"
+             "--tap|cxq3|--slot|3|--timeout|900|--mem|1024|--resolv-conf|%s|--facts|%s|--dry-run",
+             ck_p[1], ck_dir, ck_p[4], ck_dir, ck_p[10], ck_p[11]);
+    tk_ok(ck_run(args, 0) == 0, "dry.once-rc");
+    tk_ok(tk_line(tk_out(), "cmdline: console=ttyS0 reboot=k panic=-1 cxq.ip=10.77.3.2/24 cxq.gw=10.77.3.1 cxq.dns=10.9.8.7 cxq.timeout=900"),
+          "dry.cmdline");
+    tk_ok(tk_has(tk_out(), "exec: cx-qemu run --kernel ") && tk_has(tk_out(), " --net tap:cxq3,mac=52:54:00:77:00:03 --mem 1024 --timeout 1020 --append 'console=ttyS0 "),
+          "dry.exec");
+    tk_ok(tk_line(tk_out(), "  repo octo/cxq-test") && tk_line(tk_out(), "  event push") &&
+              tk_line(tk_out(), "  event workflow_dispatch") && tk_line(tk_out(), "  event schedule"),
+          "dry.policy-default");
+    tk_ok(tk_has(tk_out(), "\"labels\":[\"cxq-runner\",\"cxq-linux-") && tk_has(tk_out(), "job/jitconfig 0600"), "dry.plan-lines");
+    tk_ok(!tk_has(tk_out(), CK_TOKEN) && !tk_has(tk_err(), CK_TOKEN), "dry.no-token");
+    tk_ok(ck_count_prefix(ck_dir, "") == before && ck_count_prefix(ck_p[12], "") == before_img && sy_exists(ck_p[11]) != 1,
+          "dry.no-files");
+    snprintf(args, sizeof args,
+             "once|--repo|octo/cxq-test|--token-file|%s|--kernel|k|--initrd|i|--rootfs|r|--tap|cxq3|--slot|10|"
+             "--resolv-conf|%s/nonexistent|--dry-run", ck_p[1], ck_dir);
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "cxq.dns=1.1.1.1 ") && tk_has(tk_out(), "mac=52:54:00:77:00:0a"), "dry.dns-fallback");
+    tk_ok(ck_run("once|--repo|octo/cxq-test|--token-file|t|--kernel|k|--initrd|i|--rootfs|r|--tap|cxq3|--dry-run", 0) == 2,
+          "dry.missing-slot");
+    tk_ok(ck_run("once|--repo|octo/cxq-test|--token-file|t|--kernel|k|--initrd|i|--rootfs|r|--tap|cxq3|--slot|1|--timeout|59|--dry-run", 0) == 2,
+          "dry.timeout-range");
+    snprintf(args, sizeof args,
+             "pool|--slots|2|--tap-prefix|cxq|--repo|octo/cxq-test|--token-file|%s|--kernel|k|--initrd|i|--rootfs|r|--dry-run", ck_p[1]);
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "slot 1: ") && tk_has(tk_out(), " once --repo octo/cxq-test") &&
+              tk_has(tk_out(), "--tap cxq1 --slot 1") && tk_has(tk_out(), "--tap cxq2 --slot 2"),
+          "dry.pool");
+}
+
+static void ck_once(void) {
+    static char e_ok[4][1200], e_mode[4][64];
+    char *env[6];
+    char args[4096], f[12][128], sha[65], nm[64];
+    unsigned char *g = 0, *c = 0;
+    long gn, cn;
+    int i;
+    static const char *modes[4] = {"ok", "fail", "nostart", "timeout"};
+    static const int want_rc[4] = {0, 1, 1, 124};
+    static const char *want_guest[4] = {"0", "7", "", "timeout"};
+    gn = ck_read(ck_p[13], &g);
+    cs_sha256_hex(g, gn, sha);
+    snprintf(e_ok[0], sizeof e_ok[0], "CXQ_FAKE_ARGV=%s/fake-argv", ck_dir);
+    snprintf(e_ok[1], sizeof e_ok[1], "CXQ_FAKE_INITRD=%s/fake-initrd", ck_dir);
+    snprintf(e_ok[2], sizeof e_ok[2], "CXQ_FAKE_DISK=%s/fake-disk", ck_dir);
+    for (i = 0; i < 4; i++) {
+        snprintf(e_mode[i], sizeof e_mode[i], "CXQ_FAKE_MODE=%s", modes[i]);
+        env[0] = e_mode[i]; env[1] = e_ok[0]; env[2] = e_ok[1]; env[3] = e_ok[2]; env[4] = 0;
+        if (i == 2) {   /* nostart: a token-free run that knows its runner id (offline response) */
+            snprintf(args, sizeof args,
+                     "once|--repo|octo/cxq-test|--jit-response|" CK_FIX "generate-jitconfig-201.txt|--kernel|%s/bzImage|"
+                     "--initrd|%s|--rootfs|%s/img/golden.img|--tap|cxq3|--slot|3|--timeout|900|--resolv-conf|%s|"
+                     "--cx-qemu|%s|--facts|%s",
+                     ck_dir, ck_p[4], ck_dir, ck_p[10], ck_fake, ck_p[11]);
+        } else ck_once_args(args, sizeof args, i == 0 ? "|--keep-logs|" : "");
+        if (i == 0) { size_t l = strlen(args); snprintf(args + l, sizeof args - l, "%s/logs", ck_dir); }
+        snprintf(nm, sizeof nm, "once.%s.rc", modes[i]);
+        tk_ok(ck_run(args, env) == want_rc[i], nm);
+        snprintf(nm, sizeof nm, "once.%s.facts-row", modes[i]);
+        tk_ok(ck_facts_row(ck_p[11], i + 1, f) == 10 && atol(f[0]) > 1700000000L && !strcmp(f[1], "octo/cxq-test") &&
+                  !strcmp(f[2], "3") && !strncmp(f[3], "cxq-3-", 6) && f[5][0] && !strcmp(f[6], want_guest[i]) &&
+                  atoi(f[7]) == (i == 2 ? 1 : 0) && !strcmp(f[8], sha) && (i == 2 ? f[4][0] == 0 : f[4][0] != 0) &&
+                  !strcmp(f[9], ck_host_target),
+              nm);
+        snprintf(nm, sizeof nm, "once.%s.cleaned", modes[i]);
+        tk_ok(ck_count_prefix(ck_p[12], ".cxq-job-") == 0 && ck_count_prefix(sy_tmpdir(), "cxq-job-") == 0, nm);
+        if (i == 0) {
+            tk_ok(ck_facts_row(ck_p[11], 0, f) == 10 && !strcmp(f[0], "time") && !strcmp(f[8], "image_sha256") &&
+                      !strcmp(f[9], "target"), "once.facts-header");
+            tk_ok(tk_has(tk_out(), "start=seen") && tk_has(tk_out(), "log kept: "), "once.ok.output");
+            tk_ok(ck_count_prefix(ck_path(14, "logs"), "") == 1, "once.ok.log-kept");
+            ck_check_initrd(ck_path(15, "fake-initrd"), CK_POLICY, "once.ok.initrd");
+            cn = ck_read(ck_path(15, "fake-disk"), &c);
+            tk_ok(cn == gn && c && !memcmp(c, g, (size_t)gn), "once.ok.disk-clone");
+            if (c) mm_free(c);
+            tk_ok(ck_file_is(ck_path(15, "fake-argv"), "") == 0 && tk_has(tk_out(), "--net tap:cxq3,mac=52:54:00:77:00:03"),
+                  "once.ok.argv");
+            {
+                unsigned char *a;
+                long an = ck_read(ck_p[15], &a);
+                tk_ok(an > 0 && tk_line((const char *)a, "console=ttyS0 reboot=k panic=-1 cxq.ip=10.77.3.2/24 cxq.gw=10.77.3.1 cxq.dns=10.9.8.7 cxq.timeout=900") &&
+                          tk_line((const char *)a, "--disk") && tk_line((const char *)a, "--initrd"),
+                      "once.ok.append");
+                if (a) mm_free(a);
+            }
+        }
+        if (i == 2) tk_ok(tk_has(tk_out(), "runner 31337 never started; DELETE skipped"), "once.nostart.cleanup-note");
+        if (i == 2) tk_ok(tk_line(tk_out(), "vm: guest reported CXQ-RUNNER-ERROR step=job what=/job/jitconfig: empty or not one line"), "once.nostart.guest-error");
+        tk_ok(!tk_has(tk_out(), CK_CFG) && !tk_has(tk_err(), CK_CFG), i == 0 ? "once.ok.no-config-printed" : i == 1 ? "once.fail.no-config-printed" : i == 2 ? "once.nostart.no-config-printed" : "once.timeout.no-config-printed");
+    }
+    mm_free(g);
+}
+
+static void ck_pool(void) {
+    static char e_mode[64];
+    char *env[2];
+    char args[4096], f[12][128];
+    int i, ok = 1;
+    sy_unlink(ck_p[11]);
+    snprintf(e_mode, sizeof e_mode, "CXQ_FAKE_MODE=ok");
+    env[0] = e_mode; env[1] = 0;
+    snprintf(args, sizeof args,
+             "pool|--slots|2|--jobs|3|--repo|octo/cxq-test|--jitconfig-file|%s|--kernel|%s/bzImage|--initrd|%s|"
+             "--rootfs|%s/img/golden.img|--resolv-conf|%s|--cx-qemu|%s|--facts|%s",
+             ck_p[2], ck_dir, ck_p[4], ck_dir, ck_p[10], ck_fake, ck_p[11]);
+    tk_ok(ck_run(args, env) == 0 && tk_has(tk_out(), "pool: stopped after 3 jobs"), "pool.run");
+    tk_ok(ck_count_lines(ck_p[11]) == 4, "pool.facts-rows");
+    for (i = 1; i <= 3; i++)
+        ok &= ck_facts_row(ck_p[11], i, f) == 10 && (!strcmp(f[2], "1") || !strcmp(f[2], "2")) && !strcmp(f[6], "0") &&
+              !strcmp(f[9], ck_host_target);
+    tk_ok(ok, "pool.facts-slots");
+    tk_ok(ck_count_prefix(ck_p[12], ".cxq-job-") == 0, "pool.cleaned");
+}
+
+/* ---- target profiles, argv per kind, net, clone, pool budget ---- */
+
+static char ck_tsv[1100], ck_bad[1100], ck_jd[1100], ck_md[1100], ck_av[1100], ck_dk[1100];
+
+/* the scratch profiles (paths in the scratch dir): one per kind */
+static void ck_write_targets(void) {
+    static char t[8192];
+    snprintf(t, sizeof t,
+             "# check profiles\n"
+             "target\tlabels\tkind\taccel\tmem\tcpus\ttimeout\tnet\timages\tdeliver\targv\tappend\n"
+             "lx\t-\tlinux-direct-boot\tkvm\t1536\t2\t900\t-\tkernel=%s/bzImage,initrd=%s,disk=%s/img/golden.img\t-\t-\tconsole=ttyS0 quiet\n"
+             "mv\t-\tmacos-vz\thvf\t2048\t3\t900+300\tuser\tdisk=%s/img/golden.img,rw-aux=%s/img/aux.img,hw=%s/img/hw.bin\tjobdisk\t"
+             "{cxqemu} macos run --accel {accel} --disk {disk} --aux {img:rw-aux} --hw {img:hw} --job-disk {jobdisk} --mem {mem} "
+             "--cpus {cpus} --net {net} --timeout {timeout} --name={name}\t-\n"
+             "\r\n"
+             "wn\tcxq-runner,cxq-win-x64\twindows\tsoft\t1024\t1\t900\ttap:wt\tdisk=%s/img/golden.img\tdir\t"
+             "{cxqemu} windows run --disk {disk} --job-dir {jobdir} --mem {mem} --net {net} --timeout {timeout} --mac {mac} --slot {slot}\t-\n"
+             "la\t-\tlinux-direct-boot\t-\t1024\t-\t900\tuser\tkernel=%s/bzImage,initrd=%s,disk=%s/img/golden.img\t-\t-\n"
+             "lb\t-\tlinux-direct-boot\t-\t1024\t-\t900\tuser\tkernel=%s/bzImage,initrd=%s,disk=%s/img/golden.img\t-\t-\t-\n",
+             ck_dir, ck_p[4], ck_dir, ck_dir, ck_dir, ck_dir, ck_dir, ck_dir, ck_p[4], ck_dir, ck_dir, ck_p[4], ck_dir);
+    snprintf(ck_tsv, sizeof ck_tsv, "%s/targets.tsv", ck_dir);
+    sy_write_file(ck_tsv, t, (long)strlen(t), 0644);
+}
+
+/* one bad profile row (after a header): targets refuses it with WANT in stderr */
+static void ck_bad_row(const char *row, const char *want, const char *nm) {
+    static char t[4096], args[1400];
+    snprintf(t, sizeof t, "target\tlabels\tkind\taccel\tmem\tcpus\ttimeout\tnet\timages\tdeliver\targv\tappend\n%s\n", row);
+    sy_unlink(ck_bad);
+    sy_write_file(ck_bad, t, (long)strlen(t), 0644);
+    snprintf(args, sizeof args, "targets|--targets|%s", ck_bad);
+    tk_ok(ck_run(args, 0) == 2 && tk_has(tk_err(), want), nm);
+}
+
+static void ck_profiles(void) {
+    char args[2048];
+    snprintf(ck_bad, sizeof ck_bad, "%s/bad.tsv", ck_dir);
+    tk_ok(ck_run("targets|--targets|apps/cxq-runner/targets.tsv", 0) == 0 && tk_line(tk_out(), "targets: 7 ok"), "profiles.example-parses");
+    tk_ok(tk_has(tk_out(), "target lnx-arm64 kind=linux-direct-boot accel=hvf mem=4096 cpus=4 timeout=3600+120 net=user deliver=initrd labels=cxq-runner,cxq-lnx-arm64\n") &&
+              tk_has(tk_out(), "target lnx-x64 kind=linux-direct-boot accel=hvf ") &&
+              tk_has(tk_out(), " --rosetta --append ") && tk_has(tk_out(), "target lnx-x64-soft kind=linux-direct-boot accel=soft ") &&
+              tk_has(tk_out(), "target win-x64 kind=windows accel=hvf ") && tk_has(tk_out(), "target win-arm64 kind=windows accel=hvf ") &&
+              tk_has(tk_out(), "target osx-arm64 kind=macos-vz ") && tk_has(tk_out(), "labels=cxq-runner,cxq-osx-x64\n"),
+          "profiles.example-targets");
+    tk_ok(tk_has(tk_out(), "argv(slot 1): cx-qemu run --accel hvf --cpus 4 --kernel /opt/cxq/images/lnx-arm64/Image --initrd ") &&
+              tk_has(tk_out(), " --net user,mac=52:54:00:77:00:01 --mem 4096 --timeout 3720 --append 'console=ttyAMA0 reboot=k panic=-1 cxq.ip=10.0.2.15/24 cxq.gw=10.0.2.2 cxq.dns=10.0.2.3 cxq.timeout=3600'") &&
+              tk_has(tk_out(), "argv(slot 1): cx-qemu run --accel soft --kernel /opt/cxq/images/lnx-x64/bzImage ") &&
+              tk_has(tk_out(), "argv(slot 1): cx-qemu macos run --rosetta --disk /opt/cxq/images/osx/.cxq-job-1-"),
+          "profiles.example-argv");
+    snprintf(args, sizeof args, "targets|--targets|%s", ck_tsv);
+    tk_ok(ck_run(args, 0) == 0 && tk_line(tk_out(), "targets: 5 ok") &&
+              tk_has(tk_out(), "target la kind=linux-direct-boot accel=- mem=1024 cpus=0 timeout=900+120 net=user deliver=initrd labels=cxq-runner,cxq-la\n") &&
+              tk_has(tk_out(), "target wn kind=windows accel=soft mem=1024 cpus=1 timeout=900+120 net=tap:wt deliver=dir labels=cxq-runner,cxq-win-x64\n") &&
+              tk_has(tk_out(), "rw-aux=") && tk_has(tk_out(), "/img/aux.img (per-job copy) hw="),
+          "profiles.scratch-11-and-12-columns");
+#define CK_L "kernel=/k,initrd=/i,disk=/d"
+    ck_bad_row("x\t-\tqemu-tcg\t-\t1024\t-\t900\t-\t" CK_L "\t-\t-\t-", "kind qemu-tcg: want", "profiles.bad-kind");
+    ck_bad_row("x\t-\tlinux-direct-boot\ttcg\t1024\t-\t900\t-\t" CK_L "\t-\t-\t-", "accel tcg: want", "profiles.bad-accel");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t10\t-\t900\t-\t" CK_L "\t-\t-\t-", "mem 10: want", "profiles.bad-mem");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t0\t900\t-\t" CK_L "\t-\t-\t-", "cpus 0: want", "profiles.bad-cpus");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900+x\t-\t" CK_L "\t-\t-\t-", "timeout 900+x: want", "profiles.bad-timeout");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t30\t-\t" CK_L "\t-\t-\t-", "timeout 30: want", "profiles.short-timeout");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\tbridge\t" CK_L "\t-\t-\t-", "net bridge: want", "profiles.bad-net");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\ttap:a-very-long-prefix\t" CK_L "\t-\t-\t-", "net tap:a-very-long-prefix", "profiles.bad-tap-prefix");
+    ck_bad_row("x\tcxq-runner,bad label\tlinux-direct-boot\t-\t1024\t-\t900\t-\t" CK_L "\t-\t-\t-", "bad or too many labels", "profiles.bad-label");
+    ck_bad_row("x/y\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\t" CK_L "\t-\t-\t-", "bad target id", "profiles.bad-id");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\tkernel=/k,initrd=/i\t-\t-\t-", "disk=GOLDEN is required", "profiles.no-disk");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\tinitrd=/i,disk=/d\t-\t-\t-", "kernel=PATH is required", "profiles.no-kernel");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\tkernel=/k,disk=/d\t-\t-\t-", "deliver initrd needs", "profiles.no-initrd");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\tkernel=/k,Disk=/d\t-\t-\t-", "images: bad key Disk", "profiles.bad-image-key");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\tdisk=/k,disk=/d\t-\t-\t-", "images: disk repeated", "profiles.image-repeated");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\t" CK_L "\tnfs\t-\t-", "deliver nfs: want", "profiles.bad-deliver");
+    ck_bad_row("x\t-\tmacos-vz\t-\t1024\t-\t900\t-\tdisk=/d\t-\t-\t-", "kind macos-vz needs an argv template", "profiles.macos-needs-template");
+    ck_bad_row("x\t-\twindows\t-\t1024\t-\t900\t-\tdisk=/d\t-\t{cxqemu} windows run --foo {foo}\t-", "unknown placeholder {foo}", "profiles.unknown-placeholder");
+    ck_bad_row("x\t-\twindows\t-\t1024\t-\t900\t-\tdisk=/d\t-\t{cxqemu} windows run --accel {accel}\t-", "{accel} has no value", "profiles.empty-accel");
+    ck_bad_row("x\t-\twindows\t-\t1024\t-\t900\t-\tdisk=/d\tjobdisk\t{cxqemu} windows run --share {jobdir}\t-", "{jobdir} has no value", "profiles.jobdir-needs-dir");
+    ck_bad_row("x\t-\twindows\t-\t1024\t-\t900\t-\tdisk=/d\tdir\t{cxqemu} windows run --x {img:nokey}\t-", "{img:nokey} has no value", "profiles.unknown-image");
+    ck_bad_row("x\t-\twindows\t-\t1024\t-\t900\t-\tdisk=/d\tdir\t{cxqemu} windows run --x {disk\t-", "bad placeholder", "profiles.open-brace");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\t" CK_L "\t-", "want 11 or 12 tab-separated columns, got 10", "profiles.10-columns");
+    ck_bad_row("x\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\t" CK_L "\t-\t-\t-\nx\t-\tlinux-direct-boot\t-\t1024\t-\t900\t-\t" CK_L "\t-\t-\t-",
+               "line 3: target x repeated", "profiles.repeated-id");
+#undef CK_L
+}
+
+/* dry-run argv per kind, network choice and cmdline */
+static void ck_kinds(void) {
+    char args[4096], want[1400];
+    char base[256];
+    snprintf(base, sizeof base, "once|--repo|octo/cxq-test|--token-file|%%s|--targets|%%s|--target|%%s|--slot|%%s|--resolv-conf|%s|--dry-run%%s",
+             ck_p[10]);
+    snprintf(args, sizeof args, base, ck_p[1], ck_tsv, "lx", "3", "|--tap|cxq3");
+    tk_ok(ck_run(args, 0) == 0, "kinds.lx-rc");
+    snprintf(want, sizeof want, "exec: cx-qemu run --accel kvm --cpus 2 --kernel %s/bzImage --initrd ", ck_dir);
+    tk_ok(tk_has(tk_out(), want) &&
+              tk_has(tk_out(), " --net tap:cxq3,mac=52:54:00:77:00:03 --mem 1536 --timeout 1020 --append 'console=ttyS0 quiet cxq.ip=10.77.3.2/24 cxq.gw=10.77.3.1 cxq.dns=10.9.8.7 cxq.timeout=900'"),
+          "kinds.lx-argv");
+    tk_ok(tk_has(tk_out(), "plan once target=lx kind=linux-direct-boot slot=3 net=tap:cxq3,mac=52:54:00:77:00:03 runner=cxq-lx-3-") &&
+              tk_has(tk_out(), "\"labels\":[\"cxq-runner\",\"cxq-lx\"]") && tk_has(tk_out(), "job/jitconfig 0600"),
+          "kinds.lx-plan");
+    snprintf(args, sizeof args, base, ck_p[1], ck_tsv, "lx", "3", "|--net|user");
+    tk_ok(ck_run(args, 0) == 0 && tk_line(tk_out(), "cmdline: console=ttyS0 quiet cxq.ip=10.0.2.15/24 cxq.gw=10.0.2.2 cxq.dns=10.0.2.3 cxq.timeout=900") &&
+              tk_has(tk_out(), " --net user,mac=52:54:00:77:00:03 --mem 1536 "),
+          "kinds.net-user");
+    snprintf(args, sizeof args, base, ck_p[1], ck_tsv, "lx", "3", "|--net|user|--dns|9.9.9.9|--mem|3000|--timeout|600|--label|cxq-x|--cpus|8|--accel|auto");
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "cxq.dns=9.9.9.9 cxq.timeout=600'") && tk_has(tk_out(), "run --accel auto --cpus 8 --kernel ") &&
+              tk_has(tk_out(), " --mem 3000 --timeout 720 ") && tk_has(tk_out(), "\"labels\":[\"cxq-x\"]"),
+          "kinds.flags-override-profile");
+    snprintf(args, sizeof args, base, ck_p[1], ck_tsv, "lx", "3", "|--tap|cxq3|--net|user");
+    tk_ok(ck_run(args, 0) == 2, "kinds.tap-and-user-refused");
+    snprintf(args, sizeof args, base, ck_p[1], ck_tsv, "mv", "5", "");
+    tk_ok(ck_run(args, 0) == 0, "kinds.mv-rc");
+    snprintf(want, sizeof want, "exec: cx-qemu macos run --accel hvf --disk %s/img/.cxq-job-5-", ck_dir);
+    tk_ok(tk_has(tk_out(), want) && tk_has(tk_out(), "-rw-aux.img --hw ") && tk_has(tk_out(), "/img/hw.bin --job-disk ") &&
+              tk_has(tk_out(), "/job.img --mem 2048 --cpus 3 --net user,mac=52:54:00:77:00:05 --timeout 1200 --name=cxq-mv-5-"),
+          "kinds.mv-argv");
+    tk_ok(tk_line(tk_out(), "cmdline: cxq.ip=10.0.2.15/24 cxq.gw=10.0.2.2 cxq.dns=10.0.2.3 cxq.timeout=900") &&
+              tk_has(tk_out(), "jobdisk: ") && tk_has(tk_out(), "job/cmdline 0644], zero padded to 1048576 bytes") &&
+              tk_has(tk_out(), "image rw-aux: ") && !tk_has(tk_out(), "initrd: "),
+          "kinds.mv-plan");
+    snprintf(args, sizeof args, base, ck_p[1], ck_tsv, "wn", "2", "");
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "exec: cx-qemu windows run --disk ") && tk_has(tk_out(), "/job --mem 1024 --net tap:wt2,mac=52:54:00:77:00:02 --timeout 1020 --mac 52:54:00:77:00:02 --slot 2") &&
+              tk_has(tk_out(), "jobdir: ") && tk_has(tk_out(), "\"labels\":[\"cxq-runner\",\"cxq-win-x64\"]") &&
+              tk_line(tk_out(), "cmdline: cxq.ip=10.77.2.2/24 cxq.gw=10.77.2.1 cxq.dns=10.9.8.7 cxq.timeout=900"),
+          "kinds.wn-argv");
+    /* the host default: user-mode NAT on macOS, a --tap required elsewhere */
+    snprintf(args, sizeof args, "once|--repo|octo/cxq-test|--token-file|%s|--kernel|k|--initrd|i|--rootfs|r|--slot|4|--dry-run", ck_p[1]);
+    if (ck_macos) tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), " --net user,mac=52:54:00:77:00:04 "), "kinds.host-default-net");
+    else tk_ok(ck_run(args, 0) == 2 && tk_has(tk_err(), "needs --tap NAME"), "kinds.host-default-net");
+    snprintf(args, sizeof args, "once|--repo|octo/cxq-test|--token-file|%s|--targets|%s|--slot|1|--dry-run", ck_p[1], ck_tsv);
+    tk_ok(ck_run(args, 0) == 2, "kinds.targets-needs-target");
+    snprintf(args, sizeof args, base, ck_p[1], ck_tsv, "nope", "1", "");
+    tk_ok(ck_run(args, 0) == 2 && tk_has(tk_err(), "no target nope"), "kinds.unknown-target");
+    tk_ok(ck_run("once|--repo|octo/cxq-test|--token-file|t|--target|lx|--slot|1|--dry-run", 0) == 2, "kinds.target-needs-targets");
+}
+
+/* real runs with the fake VM: job disk, job dir, clone and fallback, modes */
+static void ck_kind_runs(void) {
+    static char e[8][1200];
+    char *env[9];
+    char args[4096], f[12][128];
+    unsigned char *d = 0;
+    long n, off = 0;
+    ck_ent ent[16];
+    int k;
+    tk_write(ck_p[12], "aux.img", "aux-storage");
+    tk_write(ck_p[12], "hw.bin", "hw-model");
+    snprintf(ck_dk, sizeof ck_dk, "%s/fake-jobdisk", ck_dir);
+    snprintf(ck_jd, sizeof ck_jd, "%s/fake-jobdir", ck_dir);
+    snprintf(ck_md, sizeof ck_md, "%s/fake-modes", ck_dir);
+    snprintf(ck_av, sizeof ck_av, "%s/fake-argv", ck_dir);
+    snprintf(e[0], sizeof e[0], "CXQ_FAKE_MODE=ok");
+    snprintf(e[1], sizeof e[1], "CXQ_FAKE_JOBDISK=%s", ck_dk);
+    snprintf(e[2], sizeof e[2], "CXQ_FAKE_JOBDIR=%s", ck_jd);
+    snprintf(e[3], sizeof e[3], "CXQ_FAKE_MODES=%s", ck_md);
+    snprintf(e[4], sizeof e[4], "CXQ_FAKE_DISK=%s/fake-disk", ck_dir);
+    snprintf(e[5], sizeof e[5], "CXQ_FAKE_ARGV=%s", ck_av);
+    for (k = 0; k < 6; k++) env[k] = e[k];
+    env[6] = 0;
+    sy_unlink(ck_p[11]);
+    /* macos-vz, job disk */
+    snprintf(args, sizeof args, "once|--repo|octo/cxq-test|--jitconfig-file|%s|--targets|%s|--target|mv|--slot|4|--cx-qemu|%s|--facts|%s",
+             ck_p[2], ck_tsv, ck_fake, ck_p[11]);
+    tk_ok(ck_run(args, env) == 0 && tk_has(tk_out(), "start=seen") && tk_has(tk_out(), "image rw-aux: "), "run.mv.rc");
+    n = ck_read(ck_dk, &d);
+    k = n > 0 ? ck_newc(d, n, &off, ent, 16) : -1;
+    tk_ok(n == 1048576 && k == 4 && !strcmp(ent[0].name, "job") && ent[0].mode == 040700 && !strcmp(ent[1].name, "job/jitconfig") &&
+              ent[1].mode == 0100600 && ent[1].size == (long)strlen(CK_CFG) && !memcmp(d + ent[1].data, CK_CFG, strlen(CK_CFG)) &&
+              !strcmp(ent[2].name, "job/policy") && ent[2].size == (long)strlen(CK_POLICY) && !memcmp(d + ent[2].data, CK_POLICY, strlen(CK_POLICY)) &&
+              !strcmp(ent[3].name, "job/cmdline") && ent[3].mode == 0100644,
+          "run.mv.jobdisk-layout");
+    {
+        static const char want[] = "cxq.ip=10.0.2.15/24 cxq.gw=10.0.2.2 cxq.dns=10.0.2.3 cxq.timeout=900";
+        tk_ok(k == 4 && ent[3].size == (long)strlen(want) && !memcmp(d + ent[3].data, want, strlen(want)) && ck_allzero(d + off, n - off),
+              "run.mv.jobdisk-cmdline-and-padding");
+    }
+    if (d) mm_free(d);
+    tk_ok(ck_file_is(ck_md, "disk 600\njobdisk 600\n"), "run.mv.modes");
+    tk_ok(ck_facts_row(ck_p[11], 1, f) == 10 && !strcmp(f[2], "4") && !strncmp(f[3], "cxq-mv-4-", 9) && !strcmp(f[6], "0") && !strcmp(f[9], "mv"),
+          "run.mv.facts-target");
+    tk_ok(ck_count_prefix(ck_p[12], ".cxq-job-") == 0 && ck_count_prefix(sy_tmpdir(), "cxq-job-") == 0, "run.mv.cleaned");
+    /* windows, job dir */
+    snprintf(args, sizeof args, "once|--repo|octo/cxq-test|--jitconfig-file|%s|--targets|%s|--target|wn|--slot|2|--cx-qemu|%s|--facts|%s|"
+             "--resolv-conf|%s", ck_p[2], ck_tsv, ck_fake, ck_p[11], ck_p[10]);
+    tk_ok(ck_run(args, env) == 0 && tk_has(tk_out(), "jobdir: "), "run.wn.rc");
+    {
+        char a[1200], b[1200], c[1200];
+        snprintf(a, sizeof a, "%s.jitconfig", ck_jd);
+        snprintf(b, sizeof b, "%s.policy", ck_jd);
+        snprintf(c, sizeof c, "%s.cmdline", ck_jd);
+        tk_ok(ck_file_is(a, CK_CFG) && ck_file_is(b, CK_POLICY), "run.wn.jobdir-files");
+        tk_ok(ck_file_is(c, "cxq.ip=10.77.2.2/24 cxq.gw=10.77.2.1 cxq.dns=10.9.8.7 cxq.timeout=900"), "run.wn.cmdline");
+    }
+    tk_ok(ck_file_is(ck_md, "disk 600\ndir 700\ndir/jitconfig 600\ndir/policy 644\ndir/cmdline 644\n"), "run.wn.modes");
+    tk_ok(ck_facts_row(ck_p[11], 2, f) == 10 && !strcmp(f[9], "wn") && ck_count_prefix(sy_tmpdir(), "cxq-job-") == 0, "run.wn.facts-cleaned");
+    /* clone: forced fallback, then the host's copy-on-write path */
+    snprintf(args, sizeof args, "once|--repo|octo/cxq-test|--jitconfig-file|%s|--targets|%s|--target|lx|--slot|6|--net|user|--cx-qemu|%s|--no-clone",
+             ck_p[2], ck_tsv, ck_fake);
+    tk_ok(ck_run(args, env) == 0 && tk_has(tk_out(), ".cxq-job-6-") && tk_has(tk_out(), ".img (sparse-copy)\n"), "clone.no-clone-sparse");
+    tk_ok(ck_file_is(ck_md, "disk 600\n"), "clone.no-clone-0600");
+    {
+        unsigned char *g = 0, *c = 0;
+        long gn = ck_read(ck_p[13], &g), cn;
+        char dk[1200];
+        snprintf(dk, sizeof dk, "%s/fake-disk", ck_dir);
+        cn = ck_read(dk, &c);
+        tk_ok(gn > 0 && cn == gn && !memcmp(c, g, (size_t)gn), "clone.no-clone-bytes");
+        if (c) mm_free(c);
+        args[strlen(args) - strlen("|--no-clone")] = 0;
+        tk_ok(ck_run(args, env) == 0, "clone.default-rc");
+        if (ck_macos) tk_ok(tk_has(tk_out(), ".img (clonefile)\n"), "clone.macos-clonefile");
+        else tk_ok(tk_has(tk_out(), ".img (sparse-copy)\n") || tk_has(tk_out(), ".img (reflink)\n"), "clone.linux-reflink-or-sparse");
+        tk_ok(ck_file_is(ck_md, "disk 600\n"), "clone.default-0600");
+        c = 0;
+        cn = ck_read(dk, &c);
+        tk_ok(cn == gn && c && !memcmp(c, g, (size_t)gn), "clone.default-bytes");
+        if (c) mm_free(c);
+        if (g) mm_free(g);
+    }
+    tk_ok(ck_count_prefix(ck_p[12], ".cxq-job-") == 0, "clone.cleaned");
+}
+
+/* the six-target pool plan from the example profiles, and the budget refusals */
+static void ck_pool_plan(void) {
+    char args[4096];
+    const char *pre = "pool|--repo|octo/cxq-test|--token-file|%s|--targets|apps/cxq-runner/targets.tsv|--dry-run%s";
+    snprintf(args, sizeof args, pre, ck_p[1],
+             "|--slots-per-target|lnx-arm64=2,lnx-x64=1,win-x64=1,win-arm64=1,osx-arm64=1,osx-x64=1|--max-mem|18432");
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "plan pool slots=7 targets=7 "), "plan6.rc");
+    tk_ok(tk_line(tk_out(), "slot 1 target=lnx-arm64 net=user vm-mem=4352 MB") && tk_line(tk_out(), "slot 2 target=lnx-x64 net=user vm-mem=4352 MB") &&
+              tk_line(tk_out(), "slot 3 target=win-x64 net=user vm-mem=6400 MB") && tk_line(tk_out(), "slot 4 target=win-arm64 net=user vm-mem=6400 MB") &&
+              tk_line(tk_out(), "slot 5 target=osx-arm64 net=user vm-mem=6400 MB") && tk_line(tk_out(), "slot 6 target=osx-x64 net=user vm-mem=6400 MB") &&
+              tk_line(tk_out(), "slot 7 target=lnx-arm64 net=user vm-mem=4352 MB"),
+          "plan6.round-robin-slots");
+    tk_ok(tk_has(tk_out(), " once --repo octo/cxq-test --token-file ") &&
+              tk_has(tk_out(), "--targets apps/cxq-runner/targets.tsv --target osx-x64 --net user --slot 6 ") &&
+              !tk_has(tk_out(), "--mem ") && !tk_has(tk_out(), "--timeout "),
+          "plan6.child-argv");
+    tk_ok(tk_line(tk_out(), "target lnx-arm64: kind=linux-direct-boot accel=hvf mem=4096 cpus=4 timeout=3600+120 deliver=initrd slots=2 labels=cxq-runner,cxq-lnx-arm64") &&
+              tk_line(tk_out(), "budget: --max-mem 18432 MB (VM memory + 256 MB overhead each); all slots together need 38656 MB") &&
+              tk_line(tk_out(), "budget: first wave slots 1,2,3 (15104 MB); slots 4,5,6,7 wait until running jobs free memory (oldest idle slot first)"),
+          "plan6.budget");
+    snprintf(args, sizeof args, pre, ck_p[1], "|--target|lnx-arm64:2|--target|osx-arm64|--mem-overhead|0");
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "plan pool slots=3 ") && tk_line(tk_out(), "slot 2 target=osx-arm64 net=user vm-mem=6144 MB") &&
+              tk_line(tk_out(), "budget: no --max-mem: all 3 slots start at once (14336 MB with 0 MB overhead per VM)"),
+          "plan6.target-colon-form");
+    snprintf(args, sizeof args, pre, ck_p[1], "|--slots-per-target|lnx-arm64=1,win-x64=1|--max-mem|4000");
+    tk_ok(ck_run(args, 0) == 2 && tk_has(tk_err(), "needs 4352 MB (mem + overhead) but --max-mem is 4000 MB"), "plan6.vm-larger-than-budget");
+    snprintf(args, sizeof args, pre, ck_p[1], "|--slots-per-target|osx-arm64=2,osx-x64=1");
+    tk_ok(ck_run(args, 0) == 2 && tk_has(tk_err(), "at most 2 macOS guests"), "plan6.macos-guest-limit");
+    snprintf(args, sizeof args, pre, ck_p[1], "|--slots|2");
+    tk_ok(ck_run(args, 0) == 2, "plan6.slots-with-targets-refused");
+    snprintf(args, sizeof args, pre, ck_p[1], "|--slots-per-target|lnx-arm64=2,nope=1");
+    tk_ok(ck_run(args, 0) == 2 && tk_has(tk_err(), "no target nope"), "plan6.unknown-target");
+    snprintf(args, sizeof args, pre, ck_p[1], "|--slots-per-target|lnx-arm64");
+    tk_ok(ck_run(args, 0) == 2, "plan6.count-required");
+    snprintf(args, sizeof args, pre, ck_p[1], "|--slots-per-target|lnx-arm64=40,lnx-x64=40");
+    tk_ok(ck_run(args, 0) == 2 && tk_has(tk_err(), "1..64 slots in all"), "plan6.too-many-slots");
+    snprintf(args, sizeof args, pre, ck_p[1], "");
+    tk_ok(ck_run(args, 0) == 2, "plan6.no-counts-refused");
+    snprintf(args, sizeof args, "pool|--slots|2|--repo|octo/cxq-test|--token-file|%s|--kernel|k|--initrd|i|--rootfs|r|--dry-run", ck_p[1]);
+    tk_ok(ck_run(args, 0) == 0 && (ck_macos ? tk_has(tk_out(), "--net user --slot 2") : tk_has(tk_out(), "--tap cxq2 --slot 2")),
+          "plan6.implicit-host-default-net");
+}
+
+/* most jobs running at once, from the pool's started/ended lines */
+static int ck_peak(const char *out) {
+    char line[512];
+    int run = 0, peak = 0;
+    const char *p = out;
+    while ((p = strstr(p, "pool: slot ")) != 0) {
+        const char *eol = strchr(p, '\n');
+        long n = eol ? eol - p : (long)strlen(p);
+        snprintf(line, sizeof line, "%.*s", (int)(n < 511 ? n : 511), p);
+        if (strstr(line, " job started ")) { run++; if (run > peak) peak = run; }
+        if (strstr(line, " job ended ")) run--;
+        p += n;
+    }
+    return peak;
+}
+
+static void ck_pool_budget(void) {
+    static char e_mode[64];
+    char *env[2];
+    char args[4096], f[12][128];
+    int i, na = 0, nb = 0;
+    snprintf(e_mode, sizeof e_mode, "CXQ_FAKE_MODE=ok");
+    env[0] = e_mode;
+    env[1] = 0;
+    sy_unlink(ck_p[11]);
+    snprintf(args, sizeof args,
+             "pool|--targets|%s|--slots-per-target|la=1,lb=1|--max-mem|1300|--mem-overhead|0|--jobs|4|--repo|octo/cxq-test|"
+             "--jitconfig-file|%s|--cx-qemu|%s|--facts|%s",
+             ck_tsv, ck_p[2], ck_fake, ck_p[11]);
+    tk_ok(ck_run(args, env) == 0 && tk_has(tk_out(), "pool: stopped after 4 jobs (at most 1 at once)"), "budget.serialized");
+    tk_ok(ck_peak(tk_out()) == 1, "budget.never-two-running");
+    tk_ok(ck_count_lines(ck_p[11]) == 5, "budget.facts-rows");
+    for (i = 1; i <= 4; i++)
+        if (ck_facts_row(ck_p[11], i, f) == 10 && !strcmp(f[6], "0")) { na += !strcmp(f[9], "la"); nb += !strcmp(f[9], "lb"); }
+    tk_ok(na == 2 && nb == 2, "budget.both-targets-alternate");
+    snprintf(args, sizeof args,
+             "pool|--targets|%s|--slots-per-target|la=1,lb=1|--max-mem|2048|--mem-overhead|0|--jobs|2|--repo|octo/cxq-test|"
+             "--jitconfig-file|%s|--cx-qemu|%s",
+             ck_tsv, ck_p[2], ck_fake);
+    tk_ok(ck_run(args, env) == 0 && tk_has(tk_out(), "pool: stopped after 2 jobs (at most 2 at once)") && ck_peak(tk_out()) == 2,
+          "budget.fits-two");
+    tk_ok(ck_count_prefix(ck_p[12], ".cxq-job-") == 0 && ck_count_prefix(sy_tmpdir(), "cxq-job-") == 0, "budget.cleaned");
+}
+
+int main(void) {
+    tk_begin("cxq-runner.");
+    ck_macos = !strcmp(sy_os_name(), "macos");
+    snprintf(ck_host_target, sizeof ck_host_target, "lnx-%s", !strcmp(sy_arch_name(), "x86_64") ? "x64" : "arm64");
+    if (!tk_ok(tk_scratch("cxqr", ck_dir, sizeof ck_dir) == 0, "scratch")) return tk_end("CHECK_CXQ_RUNNER", 0);
+    snprintf(ck_exe, sizeof ck_exe, "%s/cxq-runner", ck_dir);
+    snprintf(ck_fake, sizeof ck_fake, "%s/fake-cx-qemu", ck_dir);
+    if (!tk_ok(tk_build("apps/cxq-runner/cxq-runner.cx", ck_exe) == 0, "build")) return tk_end("CHECK_CXQ_RUNNER", 0);
+    if (!tk_ok(tk_build("apps/cxq-runner/tests/fake-cx-qemu.cx", ck_fake) == 0, "build-fake")) return tk_end("CHECK_CXQ_RUNNER", 0);
+    tk_write(ck_dir, "token", CK_TOKEN "\n");
+    ck_path(1, "token");
+    tk_write(ck_dir, "resolv.conf", "# systemd-resolved upstream\nnameserver 127.0.0.53\nnameserver 10.9.8.7\nnameserver 10.9.8.8\n");
+    ck_path(10, "resolv.conf");
+    ck_path(11, "facts.tsv");
+    ck_path(12, "img");
+    sy_mkdir_all(ck_p[12], 0755);
+    ck_path(13, "img/golden.img");
+    tk_ok(ck_make_golden(ck_p[13]) == 0, "golden");
+    ck_jit();
+    ck_initrd();
+    ck_dry();
+    ck_once();
+    ck_pool();
+    ck_write_targets();
+    ck_profiles();
+    ck_kinds();
+    ck_kind_runs();
+    ck_pool_plan();
+    ck_pool_budget();
+    return tk_end("CHECK_CXQ_RUNNER", 0);
+}
