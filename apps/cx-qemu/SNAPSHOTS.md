@@ -64,6 +64,8 @@ the software CPU (`--accel auto` picks it; a mismatch is refused with a message 
 - **NVMe (UEFI PC):** `nv_open_cow` puts the same vm.vblk image layer (`vbk_io`, `vbk_flush`,
   `vbk_open_cow`) under the NVMe controller, so Windows forks share the snapshot's disk too.
   A guest reset in a fork restarts the firmware around the fork's own overlays.
+- **Clock (UEFI PC):** the RTC follows host wall time, while the guest kernel's clock goes on from
+  the snapshot moment; guests resync (Windows time service, NTP) after a restore.
 - **Disk:** `vm.vblk vbk_open_cow` opens a fork disk as a copy-on-write overlay over the read-only
   `DIR/disk.img`: reads come from the base until the guest writes a 4 KiB cluster, which is then
   copied up into the overlay (a sparse file the size of the base) and served from it. Which clusters
@@ -80,8 +82,8 @@ the software CPU (`--accel auto` picks it; a mismatch is refused with a message 
 | arm64 virt, KVM accel | ✅ PR #54 | ✅ PR #54 | `vm-kvm-arm64` nested |
 | arm64 virt, software CPU (vm.virtsoft) | ✅ this PR: `vma_accel.save/load` blob = vm.a64 architectural state + vm.gic3 + guest clock | ✅ RAM CoW (Linux hosts; read copy elsewhere), disk CoW overlay | `vm-kvm` soft-cpu-linux run-snapshot-cow arm64 |
 | arm64 virt, HVF (macOS) | planned: `hv_vcpu_get_reg/sys_reg` + `hv_gic_state` (macOS 15) into `ACCL` | same | M4 job |
-| UEFI PC (Windows guests, OVMF, NVMe), KVM accel | ✅ this PR: `PCFW` + `PCIB` records; I/O APIC and PIT in the KVM accel records | ✅ RAM CoW, NVMe disks as CoW overlays (`nv_open_cow` over vm.vblk) | `check-fw` snap, `vm-kvm` kvm-uefi run-fw-snapshot |
-| UEFI PC, software CPU | ✅ this PR (I/O APIC inside `PDCH`); Linux through OVMF: snapshot 275 ms, fork restored in 38 ms, to power-off in 2 s vs 155 s boot | ✅ same | `vm-kvm` kvm-uefi run-fw-snapshot soft |
+| UEFI PC (Windows guests, OVMF, NVMe), KVM accel | ✅ #86: `PCFW` + `PCIB` records; I/O APIC and PIT in the KVM accel records | ✅ RAM CoW, NVMe disks as CoW overlays (`nv_open_cow` over vm.vblk) | `check-fw` snap, `vm-kvm` kvm-uefi run-fw-snapshot |
+| UEFI PC, software CPU | ✅ #86 (I/O APIC inside `PDCH`); Linux through OVMF: snapshot 275 ms, fork restored in 38 ms, to power-off in 2 s vs 155 s boot | ✅ same | `vm-kvm` kvm-uefi run-fw-snapshot soft |
 | x86_64 PC, WHP (Windows hosts) | planned: `WHvGetVirtualProcessorRegisters` + `WHvGetVirtualProcessorState` (LAPIC, XSAVE) | same | after #29 merges |
 | macOS / Linux guests, VZ (M4) | vm.vz `vz_save` / `vz_restore` (macOS 14+, PR #34) | planned: APFS `clonefile` of disk + state file per fork | see below |
 
