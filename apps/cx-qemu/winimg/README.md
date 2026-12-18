@@ -54,13 +54,15 @@ Build facts go to `C:\cxq\image.tsv` in the image and `OUT.vhdx.facts.tsv` besid
 
 Never in this public repository: here the workflow builds and boots the disk, then the runner
 throws it away. The private repository `partnernetsoftware/cxq-images` calls the workflow with
-`upload: true` and keeps each disk as release assets (zstd, split into 1.9 GiB parts, with the
-facts file and the VHDX SHA-256). To use one:
+`upload: true` and keeps each disk as release assets: the VHDX and a raw image (for cx-qemu,
+which has no VHDX reader yet), each zstd-compressed and split into 1.9 GiB parts, plus the facts
+file with both SHA-256s. To use one:
 
 ```
 gh release download <tag> --repo partnernetsoftware/cxq-images
 cat cxq-win11-ltsc-x64.vhdx.zst.part* > cxq-win11-ltsc-x64.vhdx.zst   # copy /b on Windows
 zstd -d cxq-win11-ltsc-x64.vhdx.zst
+# the same for cxq-win11-ltsc-x64.raw.zst.part* -> cxq-win11-ltsc-x64.raw (64 GiB, sparse-friendly)
 ```
 
 ## Local build
