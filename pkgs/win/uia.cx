@@ -1,0 +1,502 @@
+/* pkgs/win/uia.cx -- Windows UI Automation client over raw COM vtables (no headers, no SDK).
+ *
+ * An element is an IUIAutomationElement pointer held as `void *`: every function that hands one
+ * out gives the caller a reference to drop with wu_release. Coordinates are physical screen
+ * pixels once the process is DPI aware (win.input wi_init does that; wu_init calls it too).
+ *
+ *   wu_init()                     CoInitializeEx (MTA) + CoCreateInstance(CUIAutomation)
+ *   wu_selfcheck(buf, cap)        asks UIA for property/pattern names to prove the vtable slots
+ *   wu_root/wu_focused(&el)       desktop root, focused element
+ *   wu_from_point(x, y, &el), wu_from_hwnd(hwnd, &el)
+ *   wu_child/wu_next/wu_parent(el, &out)   control-view tree walk; *out = 0 at the end
+ *   wu_info(el, &inf)             name, role, value, ids, bounds, states, patterns (wu_info_t)
+ *   wu_act(el, action, value)     invoke | focus | set_value | toggle | expand | collapse |
+ *                                 select | scroll_into_view | close | default_action
+ *   wu_same(a, b)                 1 if the two references are the same element
+ *   wu_role(ctype)                lower-case role name of a UIA control type id
+ *   wu_error()                    text of the last failure (call and HRESULT)
+ *
+ * All return 0 or -errno: -ENOSYS off Windows, -EIO for a failed COM call (see wu_error),
+ * -ENOTSUP when the element lacks the pattern an action needs, -EINVAL for a bad argument.
+ * Clean-room: written from the documented UIAutomationClient interface order and ids. */
+#pragma cx module uia
+#pragma cx use win.wstr
+#pragma cx use win.input
+
+enum {
+    WU_P_INVOKE = 1,
+    WU_P_VALUE = 2,
+    WU_P_TOGGLE = 4,
+    WU_P_EXPAND = 8,
+    WU_P_SELECT = 16,
+    WU_P_SCROLL = 32,
+    WU_P_WINDOW = 64,
+    WU_P_LEGACY = 128
+};
+
+typedef struct {
+    char name[512], aid[256], cls[256], value[1024], rid[128], fw[32];
+    int ctype, x, y, w, h;
+    int enabled, focused, focusable, offscreen, password, pid;
+    long long hwnd;
+    unsigned pats;
+    int toggle;   /* 0 off, 1 on, 2 indeterminate, -1 none */
+    int expand;   /* 0 collapsed, 1 expanded, 2 partial, 3 leaf, -1 none */
+    int selected; /* -1 none */
+    int readonly; /* value read-only, -1 none */
+} wu_info_t;
+
+/* VARIANT: vt u16 @0, value @8, 24 bytes (internal) */
+typedef struct {
+    unsigned short vt, r1, r2, r3;
+    unsigned long long v, v2;
+} wu_var;
+
+static char wu_err[256];
+
+const char *wu_error(void) { return wu_err; }
+
+const char *wu_role(int ct) {
+    static const char *const names[] = {"button", "calendar", "checkbox", "combobox", "edit", "hyperlink", "image",
+        "listitem", "list", "menu", "menubar", "menuitem", "progressbar", "radiobutton", "scrollbar", "slider",
+        "spinner", "statusbar", "tab", "tabitem", "text", "toolbar", "tooltip", "tree", "treeitem", "custom", "group",
+        "thumb", "datagrid", "dataitem", "document", "splitbutton", "window", "pane", "header", "headeritem", "table",
+        "titlebar", "separator", "semanticzoom", "appbar"};
+    if (ct >= 50000 && ct < 50000 + (int)(sizeof names / sizeof names[0])) return names[ct - 50000];
+    return "unknown";
+}
+
+#if defined(_WIN32)
+#if defined(__x86_64__)
+#define WU_ABI __attribute__((ms_abi))
+#else
+#define WU_ABI
+#endif
+#define WU_U64 unsigned long long
+#define wu_fn6 WU_U64 (WU_ABI *)(WU_U64, WU_U64, WU_U64, WU_U64, WU_U64, WU_U64)
+#define WU_C6(f, a, b, c, d, e, g) \
+    ((wu_fn6)(f))((WU_U64)(a), (WU_U64)(b), (WU_U64)(c), (WU_U64)(d), (WU_U64)(e), (WU_U64)(g))
+/* method SLOT of COM object O, called with O as `this` */
+#define WU_SLOT(o, slot) ((*(void ***)(o))[slot])
+#define WU_M(o, slot, a, b, c, d, e) WU_C6(WU_SLOT(o, slot), (uintptr_t)(o), a, b, c, d, e)
+#define WU_HR(x) ((int)(unsigned)(x))
+
+/* IUIAutomation slots */
+#define WU_A_COMPARE 3
+#define WU_A_ROOT 5
+#define WU_A_FROMHWND 6
+#define WU_A_FROMPOINT 7
+#define WU_A_FOCUSED 8
+#define WU_A_CONTROLWALKER 14
+#define WU_A_PROPNAME 49
+#define WU_A_PATNAME 50
+/* IUIAutomationTreeWalker */
+#define WU_W_PARENT 3
+#define WU_W_FIRST 4
+#define WU_W_NEXT 6
+/* IUIAutomationElement */
+#define WU_E_SETFOCUS 3
+#define WU_E_RUNTIMEID 4
+#define WU_E_PROP 10
+#define WU_E_PATTERN 16
+#define WU_E_RECT 43
+
+static void *wu_auto, *wu_walker;
+static void *wu_f_sysalloc, *wu_f_sysfree, *wu_f_varclear, *wu_f_sadestroy;
+static int wu_ready;
+
+static int wu_fail(const char *what, int hr) {
+    snprintf(wu_err, sizeof wu_err, "%s failed: HRESULT 0x%08x", what, (unsigned)hr);
+    return -EIO;
+}
+
+/* "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" -> 16-byte GUID (Data1..3 little-endian) */
+static void wu_guid(const char *s, unsigned char *g) {
+    unsigned char b[16];
+    int i = 0, k;
+    for (k = 0; s[k] && i < 16; k++) {
+        int hi, lo;
+        if (s[k] == '-') continue;
+        hi = isdigit((unsigned char)s[k]) ? s[k] - '0' : (tolower((unsigned char)s[k]) - 'a' + 10);
+        k++;
+        lo = isdigit((unsigned char)s[k]) ? s[k] - '0' : (tolower((unsigned char)s[k]) - 'a' + 10);
+        b[i++] = (unsigned char)(hi << 4 | lo);
+    }
+    g[0] = b[3]; g[1] = b[2]; g[2] = b[1]; g[3] = b[0];
+    g[4] = b[5]; g[5] = b[4];
+    g[6] = b[7]; g[7] = b[6];
+    for (i = 8; i < 16; i++) g[i] = b[i];
+}
+
+static int wu_init_os(void) {
+    void *ole, *oa, *f_init, *f_create;
+    unsigned char clsid[16], iid[16];
+    int hr;
+    if (wu_ready) return 0;
+    wi_init(); /* DPI awareness first, so bounds are physical pixels */
+    ole = LoadLibraryA("ole32.dll");
+    oa = LoadLibraryA("oleaut32.dll");
+    if (!ole || !oa) {
+        snprintf(wu_err, sizeof wu_err, "ole32/oleaut32 not loadable");
+        return -ENOSYS;
+    }
+    f_init = GetProcAddress(ole, "CoInitializeEx");
+    f_create = GetProcAddress(ole, "CoCreateInstance");
+    wu_f_sysalloc = GetProcAddress(oa, "SysAllocString");
+    wu_f_sysfree = GetProcAddress(oa, "SysFreeString");
+    wu_f_varclear = GetProcAddress(oa, "VariantClear");
+    wu_f_sadestroy = GetProcAddress(oa, "SafeArrayDestroy");
+    if (!f_init || !f_create || !wu_f_sysalloc || !wu_f_sysfree || !wu_f_varclear || !wu_f_sadestroy) {
+        snprintf(wu_err, sizeof wu_err, "COM entry points missing");
+        return -ENOSYS;
+    }
+    hr = WU_HR(WU_C6(f_init, 0, 0 /* COINIT_MULTITHREADED */, 0, 0, 0, 0));
+    if (hr < 0 && hr != (int)0x80010106 /* RPC_E_CHANGED_MODE */) return wu_fail("CoInitializeEx", hr);
+    wu_guid("ff48dba4-60ef-4201-aa87-54103eef594e", clsid); /* CUIAutomation */
+    wu_guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee", iid);   /* IUIAutomation */
+    hr = WU_HR(WU_C6(f_create, (uintptr_t)clsid, 0, 1 /* CLSCTX_INPROC_SERVER */, (uintptr_t)iid, (uintptr_t)&wu_auto, 0));
+    if (hr < 0 || !wu_auto) return wu_fail("CoCreateInstance(CUIAutomation)", hr);
+    hr = WU_HR(WU_M(wu_auto, WU_A_CONTROLWALKER, (uintptr_t)&wu_walker, 0, 0, 0, 0));
+    if (hr < 0 || !wu_walker) return wu_fail("IUIAutomation::get_ControlViewWalker", hr);
+    wu_ready = 1;
+    return 0;
+}
+
+static void wu_release_os(void *o) {
+    if (o) WU_M(o, 2, 0, 0, 0, 0, 0);
+}
+
+static void wu_addref_os(void *o) {
+    if (o) WU_M(o, 1, 0, 0, 0, 0, 0);
+}
+
+/* BSTR (UTF-16) -> UTF-8 */
+static void wu_b2u(const unsigned short *b, char *out, long cap) {
+    if (!b) {
+        out[0] = 0;
+        return;
+    }
+    if (ws_to_utf8(b, -1, out, cap) < 0) {
+        /* truncated: keep what fits on a character boundary */
+        long n = ws_len(b, 0x7fffffffL), lo = 0, hi = n;
+        while (lo < hi) {
+            long mid = (lo + hi + 1) / 2;
+            if (ws_to_utf8(b, mid, out, cap) >= 0) lo = mid;
+            else hi = mid - 1;
+        }
+        ws_to_utf8(b, lo, out, cap);
+    }
+}
+
+static int wu_selfcheck_os(char *buf, long cap) {
+    unsigned short *b = 0;
+    char p[64], q[64];
+    int r = wu_init_os(), hr;
+    if (r < 0) return r;
+    hr = WU_HR(WU_M(wu_auto, WU_A_PROPNAME, 30005, (uintptr_t)&b, 0, 0, 0));
+    if (hr < 0) return wu_fail("IUIAutomation::GetPropertyProgrammaticName", hr);
+    wu_b2u(b, p, sizeof p);
+    WU_C6(wu_f_sysfree, (uintptr_t)b, 0, 0, 0, 0, 0);
+    b = 0;
+    hr = WU_HR(WU_M(wu_auto, WU_A_PATNAME, 10000, (uintptr_t)&b, 0, 0, 0));
+    if (hr < 0) return wu_fail("IUIAutomation::GetPatternProgrammaticName", hr);
+    wu_b2u(b, q, sizeof q);
+    WU_C6(wu_f_sysfree, (uintptr_t)b, 0, 0, 0, 0, 0);
+    snprintf(buf, (size_t)cap, "prop30005=%s pattern10000=%s", p, q);
+    if (strcmp(p, "Name") || strncmp(q, "Invoke", 6)) {
+        snprintf(wu_err, sizeof wu_err, "vtable mismatch: %s", buf);
+        return -EIO;
+    }
+    return 0;
+}
+
+static int wu_get(void *src, int slot, const char *what, void **out) {
+    int r = wu_init_os(), hr;
+    if (r < 0) return r;
+    *out = 0;
+    hr = WU_HR(WU_M(src, slot, (uintptr_t)out, 0, 0, 0, 0));
+    if (hr < 0) return wu_fail(what, hr);
+    return 0;
+}
+
+static int wu_root_os(void **el) { return wu_get(wu_auto ? wu_auto : 0, WU_A_ROOT, "IUIAutomation::GetRootElement", el); }
+
+static int wu_focused_os(void **el) {
+    int r = wu_init_os();
+    if (r < 0) return r;
+    return wu_get(wu_auto, WU_A_FOCUSED, "IUIAutomation::GetFocusedElement", el);
+}
+
+static int wu_from_point_os(int x, int y, void **el) {
+    int r = wu_init_os(), hr;
+    WU_U64 pt = (WU_U64)(unsigned)x | ((WU_U64)(unsigned)y << 32); /* POINT by value */
+    if (r < 0) return r;
+    *el = 0;
+    hr = WU_HR(WU_M(wu_auto, WU_A_FROMPOINT, pt, (uintptr_t)el, 0, 0, 0));
+    if (hr < 0) return wu_fail("IUIAutomation::ElementFromPoint", hr);
+    return 0;
+}
+
+static int wu_from_hwnd_os(long long hwnd, void **el) {
+    int r = wu_init_os(), hr;
+    if (r < 0) return r;
+    *el = 0;
+    hr = WU_HR(WU_M(wu_auto, WU_A_FROMHWND, hwnd, (uintptr_t)el, 0, 0, 0));
+    if (hr < 0) return wu_fail("IUIAutomation::ElementFromHandle", hr);
+    return 0;
+}
+
+static int wu_walk(void *el, int slot, const char *what, void **out) {
+    int r = wu_init_os(), hr;
+    if (r < 0) return r;
+    *out = 0;
+    if (!el) return -EINVAL;
+    hr = WU_HR(WU_M(wu_walker, slot, (uintptr_t)el, (uintptr_t)out, 0, 0, 0));
+    if (hr < 0) return wu_fail(what, hr);
+    return 0;
+}
+
+static int wu_same_os(void *a, void *b) {
+    int same = 0, hr;
+    if (wu_init_os() < 0 || !a || !b) return 0;
+    hr = WU_HR(WU_M(wu_auto, WU_A_COMPARE, (uintptr_t)a, (uintptr_t)b, (uintptr_t)&same, 0, 0));
+    return hr >= 0 && same;
+}
+
+
+static int wu_prop(void *el, int pid, wu_var *v) {
+    memset(v, 0, sizeof *v);
+    return WU_HR(WU_M(el, WU_E_PROP, pid, (uintptr_t)v, 0, 0, 0));
+}
+
+static void wu_varfree(wu_var *v) { WU_C6(wu_f_varclear, (uintptr_t)v, 0, 0, 0, 0, 0); }
+
+static int wu_prop_int(void *el, int pid, int dflt) {
+    wu_var v;
+    int r = dflt;
+    if (wu_prop(el, pid, &v) < 0) return dflt;
+    if (v.vt == 3 /* VT_I4 */ || v.vt == 19 /* VT_UI4 */) r = (int)(unsigned)v.v;
+    else if (v.vt == 11 /* VT_BOOL */) r = (short)(unsigned short)v.v != 0;
+    else if (v.vt == 2 /* VT_I2 */) r = (short)(unsigned short)v.v;
+    wu_varfree(&v);
+    return r;
+}
+
+static void wu_prop_str(void *el, int pid, char *out, long cap) {
+    wu_var v;
+    out[0] = 0;
+    if (wu_prop(el, pid, &v) < 0) return;
+    if (v.vt == 8 /* VT_BSTR */) wu_b2u((const unsigned short *)(uintptr_t)v.v, out, cap);
+    wu_varfree(&v);
+}
+
+static int wu_info_os(void *el, wu_info_t *inf) {
+    int r = wu_init_os(), hr;
+    int rect[4] = {0, 0, 0, 0};
+    void *sa = 0;
+    memset(inf, 0, sizeof *inf);
+    if (r < 0) return r;
+    if (!el) return -EINVAL;
+    inf->ctype = wu_prop_int(el, 30003, 0);
+    if (inf->ctype == 0) {
+        /* the element is gone (window closed) or not answering */
+        wu_var v;
+        hr = wu_prop(el, 30003, &v);
+        if (hr < 0) return wu_fail("IUIAutomationElement::GetCurrentPropertyValue(ControlType)", hr);
+        wu_varfree(&v);
+    }
+    wu_prop_str(el, 30005, inf->name, sizeof inf->name);
+    wu_prop_str(el, 30011, inf->aid, sizeof inf->aid);
+    wu_prop_str(el, 30012, inf->cls, sizeof inf->cls);
+    wu_prop_str(el, 30024, inf->fw, sizeof inf->fw);
+    inf->pid = wu_prop_int(el, 30002, 0);
+    inf->hwnd = wu_prop_int(el, 30020, 0);
+    inf->enabled = wu_prop_int(el, 30010, 0);
+    inf->focused = wu_prop_int(el, 30008, 0);
+    inf->focusable = wu_prop_int(el, 30009, 0);
+    inf->offscreen = wu_prop_int(el, 30022, 0);
+    inf->password = wu_prop_int(el, 30019, 0);
+    if (wu_prop_int(el, 30031, 0)) inf->pats |= WU_P_INVOKE;
+    if (wu_prop_int(el, 30043, 0)) inf->pats |= WU_P_VALUE;
+    if (wu_prop_int(el, 30041, 0)) inf->pats |= WU_P_TOGGLE;
+    if (wu_prop_int(el, 30028, 0)) inf->pats |= WU_P_EXPAND;
+    if (wu_prop_int(el, 30036, 0)) inf->pats |= WU_P_SELECT;
+    if (wu_prop_int(el, 30035, 0)) inf->pats |= WU_P_SCROLL;
+    if (wu_prop_int(el, 30044, 0)) inf->pats |= WU_P_WINDOW;
+    if (wu_prop_int(el, 30090, 0)) inf->pats |= WU_P_LEGACY;
+    inf->toggle = inf->pats & WU_P_TOGGLE ? wu_prop_int(el, 30086, -1) : -1;
+    inf->expand = inf->pats & WU_P_EXPAND ? wu_prop_int(el, 30070, -1) : -1;
+    inf->selected = inf->pats & WU_P_SELECT ? wu_prop_int(el, 30079, -1) : -1;
+    inf->readonly = inf->pats & WU_P_VALUE ? wu_prop_int(el, 30046, -1) : -1;
+    if ((inf->pats & WU_P_VALUE) && !inf->password) wu_prop_str(el, 30045, inf->value, sizeof inf->value);
+    hr = WU_HR(WU_M(el, WU_E_RECT, (uintptr_t)rect, 0, 0, 0, 0));
+    if (hr >= 0) {
+        inf->x = rect[0];
+        inf->y = rect[1];
+        inf->w = rect[2] - rect[0];
+        inf->h = rect[3] - rect[1];
+    }
+    /* runtime id: SAFEARRAY of VT_I4; pvData @16, rgsabound[0].cElements @24 */
+    hr = WU_HR(WU_M(el, WU_E_RUNTIMEID, (uintptr_t)&sa, 0, 0, 0, 0));
+    if (hr >= 0 && sa) {
+        const int *d = *(const int **)((char *)sa + 16);
+        unsigned n = *(const unsigned *)((char *)sa + 24), i;
+        long o = 0;
+        for (i = 0; i < n && d && o < (long)sizeof inf->rid - 12; i++)
+            o += snprintf(inf->rid + o, sizeof inf->rid - (size_t)o, i ? ".%x" : "%x", (unsigned)d[i]);
+        WU_C6(wu_f_sadestroy, (uintptr_t)sa, 0, 0, 0, 0, 0);
+    }
+    return 0;
+}
+
+/* pattern PID as interface IID (QueryInterface; falls back to the returned IUnknown) */
+static int wu_pattern(void *el, int pid, const char *iid_s, const char *what, void **out) {
+    void *unk = 0, *p = 0;
+    unsigned char iid[16];
+    int hr = WU_HR(WU_M(el, WU_E_PATTERN, pid, (uintptr_t)&unk, 0, 0, 0));
+    *out = 0;
+    if (hr < 0) return wu_fail("IUIAutomationElement::GetCurrentPattern", hr);
+    if (!unk) {
+        snprintf(wu_err, sizeof wu_err, "element has no %s pattern", what);
+        return -ENOTSUP;
+    }
+    wu_guid(iid_s, iid);
+    hr = WU_HR(WU_M(unk, 0, (uintptr_t)iid, (uintptr_t)&p, 0, 0, 0));
+    if (hr >= 0 && p) {
+        wu_release_os(unk);
+        *out = p;
+    } else {
+        *out = unk;
+    }
+    return 0;
+}
+
+static int wu_call_pattern(void *el, int pid, const char *iid, const char *what, int slot, WU_U64 arg) {
+    void *p = 0;
+    int r = wu_pattern(el, pid, iid, what, &p), hr;
+    char m[96];
+    if (r < 0) return r;
+    hr = WU_HR(WU_M(p, slot, arg, 0, 0, 0, 0));
+    wu_release_os(p);
+    if (hr < 0) {
+        snprintf(m, sizeof m, "%s pattern call", what);
+        return wu_fail(m, hr);
+    }
+    return 0;
+}
+
+static unsigned short wu_wbuf[16384];
+
+static int wu_act_os(void *el, const char *act, const char *val) {
+    int r = wu_init_os(), hr;
+    if (r < 0) return r;
+    if (!el || !act) return -EINVAL;
+    wu_err[0] = 0;
+    if (!strcmp(act, "focus")) {
+        hr = WU_HR(WU_M(el, WU_E_SETFOCUS, 0, 0, 0, 0, 0));
+        return hr < 0 ? wu_fail("IUIAutomationElement::SetFocus", hr) : 0;
+    }
+    if (!strcmp(act, "invoke")) return wu_call_pattern(el, 10000, "fb377fbe-8ea6-46d5-9c73-6499642d3059", "Invoke", 3, 0);
+    if (!strcmp(act, "toggle")) return wu_call_pattern(el, 10015, "94cf8058-9b8d-4ab9-8bfd-4cd0a33c8c70", "Toggle", 3, 0);
+    if (!strcmp(act, "expand")) return wu_call_pattern(el, 10005, "619be086-1f4e-4ee4-bafa-210128738730", "ExpandCollapse", 3, 0);
+    if (!strcmp(act, "collapse")) return wu_call_pattern(el, 10005, "619be086-1f4e-4ee4-bafa-210128738730", "ExpandCollapse", 4, 0);
+    if (!strcmp(act, "select")) return wu_call_pattern(el, 10010, "a8efa66a-0fda-421a-9194-38021f3578ea", "SelectionItem", 3, 0);
+    if (!strcmp(act, "scroll_into_view")) return wu_call_pattern(el, 10017, "b488300f-d015-4f19-9c29-bb595e3645ef", "ScrollItem", 3, 0);
+    if (!strcmp(act, "close")) return wu_call_pattern(el, 10009, "0faef453-9208-43ef-bbb2-3b485177864f", "Window", 3, 0);
+    if (!strcmp(act, "default_action")) return wu_call_pattern(el, 10018, "828055ad-355b-4435-86d5-3b51c14a9b1b", "LegacyIAccessible", 4, 0);
+    if (!strcmp(act, "set_value")) {
+        void *b;
+        long n;
+        if (!val) return -EINVAL;
+        n = ws_from_utf8(val, -1, wu_wbuf, (long)(sizeof wu_wbuf / sizeof wu_wbuf[0]));
+        if (n < 0) return (int)n;
+        b = (void *)(uintptr_t)WU_C6(wu_f_sysalloc, (uintptr_t)wu_wbuf, 0, 0, 0, 0, 0);
+        if (!b) return -ENOMEM;
+        r = wu_call_pattern(el, 10002, "a94cd8b1-0844-4cd6-9d2d-640537ab39e9", "Value", 3, (uintptr_t)b);
+        WU_C6(wu_f_sysfree, (uintptr_t)b, 0, 0, 0, 0, 0);
+        return r;
+    }
+    snprintf(wu_err, sizeof wu_err, "unknown action %.64s", act);
+    return -EINVAL;
+}
+
+#else /* not Windows */
+static int wu_nosys(void) {
+    snprintf(wu_err, sizeof wu_err, "UI Automation needs Windows");
+    return -ENOSYS;
+}
+static int wu_init_os(void) { return wu_nosys(); }
+static int wu_selfcheck_os(char *buf, long cap) {
+    if (cap > 0) buf[0] = 0;
+    return wu_nosys();
+}
+static void wu_release_os(void *o) { (void)o; }
+static void wu_addref_os(void *o) { (void)o; }
+static int wu_root_os(void **el) {
+    *el = 0;
+    return wu_nosys();
+}
+static int wu_focused_os(void **el) {
+    *el = 0;
+    return wu_nosys();
+}
+static int wu_from_point_os(int x, int y, void **el) {
+    (void)x;
+    (void)y;
+    *el = 0;
+    return wu_nosys();
+}
+static int wu_from_hwnd_os(long long h, void **el) {
+    (void)h;
+    *el = 0;
+    return wu_nosys();
+}
+static int wu_walk(void *el, int slot, const char *what, void **out) {
+    (void)el;
+    (void)slot;
+    (void)what;
+    *out = 0;
+    return wu_nosys();
+}
+static int wu_same_os(void *a, void *b) {
+    (void)a;
+    (void)b;
+    return 0;
+}
+static int wu_info_os(void *el, wu_info_t *inf) {
+    (void)el;
+    memset(inf, 0, sizeof *inf);
+    return wu_nosys();
+}
+static int wu_act_os(void *el, const char *act, const char *val) {
+    (void)el;
+    (void)act;
+    (void)val;
+    return wu_nosys();
+}
+#define WU_W_PARENT 3
+#define WU_W_FIRST 4
+#define WU_W_NEXT 6
+#endif
+
+int wu_init(void) { return wu_init_os(); }
+int wu_selfcheck(char *buf, long cap) { return wu_selfcheck_os(buf, cap); }
+void wu_release(void *el) { wu_release_os(el); }
+void wu_addref(void *el) { wu_addref_os(el); }
+int wu_root(void **el) {
+    int r = wu_init_os();
+    if (r < 0) {
+        *el = 0;
+        return r;
+    }
+    return wu_root_os(el);
+}
+int wu_focused(void **el) { return wu_focused_os(el); }
+int wu_from_point(int x, int y, void **el) { return wu_from_point_os(x, y, el); }
+int wu_from_hwnd(long long hwnd, void **el) { return wu_from_hwnd_os(hwnd, el); }
+int wu_child(void *el, void **out) { return wu_walk(el, WU_W_FIRST, "IUIAutomationTreeWalker::GetFirstChildElement", out); }
+int wu_next(void *el, void **out) { return wu_walk(el, WU_W_NEXT, "IUIAutomationTreeWalker::GetNextSiblingElement", out); }
+int wu_parent(void *el, void **out) { return wu_walk(el, WU_W_PARENT, "IUIAutomationTreeWalker::GetParentElement", out); }
+int wu_same(void *a, void *b) { return wu_same_os(a, b); }
+int wu_info(void *el, wu_info_t *inf) { return wu_info_os(el, inf); }
+int wu_act(void *el, const char *action, const char *value) { return wu_act_os(el, action, value); }
