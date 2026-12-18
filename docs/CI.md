@@ -65,7 +65,8 @@ Rules:
 2. A changed or removed CI step or run line is a ledger key change: add a row to
    `facts/ci-ledger-moves.tsv`, then check locally with the base ledger generated from
    `git archive $(git merge-base origin/main HEAD)` (the CI step shows the exact commands).
-3. Feature PRs do not edit shared trackers such as `apps/cx-qemu/PRD.md`; one tracker thread
-   updates them after merges.
+3. `apps/cx-qemu/PRD.md` is a coupled file: each PR updates its own matrix cells there. Keep
+   one cell per line so two PRs touch different lines, and on a rebase take main's copy and
+   redo only your own cells.
 4. Keep workflow step bodies short: put the logic in a `.cx` tool or script under the app, so two
    PRs to one workflow file touch different files.
