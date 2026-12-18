@@ -2,8 +2,8 @@
 
 cx-pkgs is licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
 
-This repository contains no third-party source code. The items below are
-acknowledged.
+This repository contains one third-party source file, the SQLite amalgamation
+(below). The other items are acknowledged.
 
 ## DEFLATE decoder
 
@@ -16,10 +16,17 @@ contrib/puff). The length and distance tables are those of RFC 1951.
 `pkgs/crypto/fixtures/tls/rfc-*.bin` reproduce the example handshake of
 RFC 8448 section 3 (IETF Trust).
 
+## SQLite
+
+`pkgs/sqlite/amalg/sqlite3.c` is the SQLite 3.54.1 amalgamation, unmodified. SQLite
+is in the public domain (https://sqlite.org/copyright.html). Its SHA-256 and origin
+are in `pkgs/sqlite/amalg/MANIFEST.tsv`. `pkgs/sqlite/amalg/sqlite-cx.c` (its cx
+configuration and a stdio VFS) is ours.
+
 ## Libraries loaded at run time
 
-`pkgs/sqlite` calls the host's libsqlite3 through the FFI. No SQLite source or
-binary is included.
+`sqlite.db` (`pkgs/sqlite/db.cx`) calls the host's libsqlite3 at run time. No
+SQLite binary is included.
 
 ## Interface facts
 
