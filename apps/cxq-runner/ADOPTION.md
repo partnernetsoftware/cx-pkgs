@@ -52,8 +52,10 @@ and the guest path (one job per VM, JIT runner, fork hook) is the one proved on 
 - At least 4 vCPU and 8 GiB per job; one day side by side with hosted before any gate switches.
 - No repository secrets in moved jobs. Guest egress limited to GitHub and the seed host (the
   user-mode NAT `vm.unet` enforces an allowlist on the host side).
-- Health (to add): the pool writes `~cxq/cxq/state/health` (online, slots, last job, image digest) each
-  refill; drain = SIGTERM to the pool (no refills, running jobs finish).
+- Health: `cxq-runner pool --health FILE` rewrites one line every 5 s
+  (`state=running|draining|stopped time=UNIX slots=N running=N started=N ended=N failed=N
+  last_end=UNIX`); a file older than about 15 s that is not `stopped` means the pool is gone.
+  Drain = SIGTERM to the pool (state `draining`: no refills, running jobs finish).
 
 ## Bar for each move (shadow, then flip)
 
