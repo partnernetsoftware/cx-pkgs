@@ -44,7 +44,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ⬜ not wired into the arm64 `run` | ⬜ | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
 | Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms ([#28]) | ⬜ | ⬜ | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]) | 🟡 same VM as macOS arm64 |
 | Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | 🟡 builds in CI, first boot under Hyper-V 12/12 ([#40]) | 🟡 builds, cannot boot yet ([#40]) | 🟡 APFS clone of the UTM bundle ([#34]) | 🟡 same image as macOS arm64 |
-| One-job GitHub runner | 🟡 e2e green in a private test repo ([#44]) | 🟡 target profile ([#44]); needs a board on HVF | ⬜ profile only ([#44]) | ⬜ profile only ([#44]) | ⬜ profile only ([#44]) | ⬜ waits on the cx v0.5.137 Mach-O fix |
+| One-job GitHub runner | 🟡 e2e green in a private test repo ([#45]) | 🟡 target profile ([#45]); needs a board on HVF | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix |
 
 Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, the arm64 MCP/VNC path, and
 wiring runners for all six targets on the M4 Pro.
@@ -101,7 +101,7 @@ kernel (as Docker Desktop and `podman machine` do). Not in the plan's V0-V6 yet.
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software arm64 CPU + x86 decode cache | [#39] | soft CPU, arm64 |
 | Windows images | [#40] | Windows image row |
-| One-job runners | [#44] | runner row |
+| One-job runners | [#45] | runner row |
 
 [vmkvm]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm.yml?query=branch%3Amain
 [wga]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/win-guest-agent.yml?query=branch%3Amain
@@ -120,6 +120,6 @@ kernel (as Docker Desktop and `podman machine` do). Not in the plan's V0-V6 yet.
 [#34]: https://github.com/partnernetsoftware/cx-pkgs/pull/34
 [#39]: https://github.com/partnernetsoftware/cx-pkgs/pull/39
 [#40]: https://github.com/partnernetsoftware/cx-pkgs/pull/40
-[#44]: https://github.com/partnernetsoftware/cx-pkgs/pull/44
+[#45]: https://github.com/partnernetsoftware/cx-pkgs/pull/45
 
 _Last verified against `main` and the open PRs: 2026-12-18._
