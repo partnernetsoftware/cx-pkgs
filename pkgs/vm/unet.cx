@@ -1,0 +1,1169 @@
+#pragma cx module unet
+/* pkgs/vm/unet.cx -- user-mode NAT ("user networking") backend for virtio-net (vm.unet).
+ *
+ * Gives a guest IPv4 internet access through ordinary host sockets: no TAP device, no root,
+ * works the same on Linux and macOS. It plugs into vm.vnet as a frame backend:
+ *     vnt_backend(&net, unt_recv, unt_send, &nat);
+ * and acts, on the guest's Ethernet segment, as a router (gateway) and a DNS server.
+ *
+ * Implements, written from the RFCs only (no QEMU, slirp or libslirp code, cx-qemu plan 7.5):
+ *   RFC 826  ARP: replies for the gateway and DNS addresses.
+ *   RFC 791  IPv4: header checksum checked on input; fragments from the guest are dropped;
+ *            UDP datagrams larger than the MTU are fragmented on the way to the guest.
+ *   RFC 792  ICMP: echo requests to the gateway and DNS addresses are answered here;
+ *            "administratively prohibited" (type 3 code 13) for refused unicast UDP.
+ *   RFC 768  UDP: NAT through one host UDP socket per guest source port; DNS to the DNS
+ *            address (port 53) goes to the host's resolver.
+ *   RFC 9293 (793) TCP: the guest's connection ends in a small TCP here (SYN / SYN-ACK / ACK,
+ *            in-order data with cumulative ACKs, advertised window = free buffer, the guest's
+ *            window obeyed, MSS option, retransmission with backoff and a zero-window probe,
+ *            FIN both ways, RST); its bytes go through a non-blocking host socket connect()ed
+ *            to the destination. SYN-ACK is sent once the host connect succeeds; a failed
+ *            connect answers the guest with RST. No window scaling, SACK or timestamps (the
+ *            guest's options other than MSS are ignored), so at most 64 KiB is in flight per
+ *            connection. Out-of-order guest segments are dropped and answered with a duplicate ACK.
+ *   RFC 2131 / 2132 DHCP: DISCOVER -> OFFER, REQUEST -> ACK or NAK, INFORM -> ACK; options
+ *            53, 54, 51, 58, 59, 1, 3, 6, 28. Statically configured guests work as well.
+ *   RFC 1035 DNS framing: queries are forwarded as opaque datagrams (UDP) or byte streams
+ *            (TCP, for truncated answers); nothing is parsed.
+ *
+ * Addresses (defaults, unt_parse_net changes the network): net 10.0.2.0/24, gateway 10.0.2.2,
+ * DNS 10.0.2.3, guest 10.0.2.15. Upstream DNS: the first IPv4 nameserver of /etc/resolv.conf
+ * that is not loopback, else of /run/systemd/resolve/resolv.conf, else 1.1.1.1.
+ *
+ * Security: guest traffic to 0/8, 127/8, multicast and broadcast, and to other addresses of
+ * the guest network is refused; so is 169.254.0.0/16 and 168.63.129.16 (cloud metadata) unless
+ * UNT_F_ALLOW_META. UNT_F_HOSTLOOP maps the gateway address to the host's 127.0.0.1 (off by
+ * default; tests use it). Without it a TCP connection that turns out to reach the host itself
+ * (one of its own non-loopback addresses) is reset too; UDP to such addresses is not detected.
+ * Host-port forwards (host -> guest) are not implemented.
+ *
+ * The backend is polled: unt_recv (vnt's be_recv) services the host sockets with a zero-timeout
+ * poll(2) when its queue of frames for the guest is empty or a guest frame changed state, and
+ * hands out one queued frame per call; unt_send (be_send) handles one guest frame at once.
+ *
+ *   void unt_defaults(unt_cfg *c)
+ *   int  unt_parse_net(const char *s, unt_cfg *c)   "10.0.2.0/24" (prefix 8..24) -> 0 / -EINVAL
+ *   int  unt_init(unt_nat *u, const unt_cfg *c)      0 / -EINVAL
+ *   long unt_recv(void *u, void *buf, long cap)      one frame for the guest: length, 0 none
+ *   long unt_send(void *u, const void *buf, long n)  one frame from the guest: 0
+ *   int  unt_poll(unt_nat *u)                        service sockets and timers; frames queued
+ *   int  unt_tcp_active(const unt_nat *u)            TCP connections not yet closed
+ *   void unt_close(unt_nat *u)                       close every host socket
+ *   uint32_t unt_host_dns(void)                      upstream resolver (host order)
+ * Addresses in unt_cfg are host byte order (10.0.2.2 = 0x0a000202).
+ * unt_nat is large (frame queue): make it static. */
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sys.io
+#pragma cx use mem.heap
+
+enum {
+    UNT_RING = 512,         /* frames queued for the guest */
+    UNT_FRAME = 1536,       /* one Ethernet frame, no FCS */
+    UNT_TCP_MAX = 160,      /* concurrent guest TCP connections */
+    UNT_UDP_MAX = 96,       /* concurrent UDP bindings (guest source ports) */
+    UNT_BUF = 65536,        /* per-connection buffer each way */
+    UNT_MSS = 1460,
+    UNT_RTO_MS = 400,       /* first retransmission timeout */
+    UNT_RTO_MAX = 8000,
+    UNT_RETRIES = 12,       /* retransmissions without progress before giving up */
+    UNT_LINGER_MS = 2000,   /* closed connection kept to re-ACK a retransmitted FIN */
+    UNT_CONNECT_MS = 75000, /* host connect limit */
+    UNT_UDP_IDLE_MS = 60000,
+    UNT_DNS_IDLE_MS = 15000,
+    UNT_UDP_BATCH = 32      /* datagrams taken from one socket per poll */
+};
+enum { UNT_F_HOSTLOOP = 1, UNT_F_ALLOW_META = 2 };
+enum { UNT_T_FREE = 0, UNT_T_CONNECTING, UNT_T_SYNACK, UNT_T_EST, UNT_T_LINGER };
+enum { UNT_FIN = 1, UNT_SYN = 2, UNT_RST = 4, UNT_PSH = 8, UNT_ACK = 16 };
+
+typedef struct unt_cfg {
+    uint32_t net, mask;      /* guest network, host byte order */
+    uint32_t gw, dns, guest; /* gateway (this NAT), DNS proxy, address DHCP hands out */
+    uint32_t dns_up;         /* upstream resolver; 0: unt_host_dns() at unt_init */
+    int dns_port;            /* upstream resolver port (53) */
+    int flags;               /* UNT_F_* */
+    unsigned char guest_mac[6]; /* until the guest's first frame names its own */
+} unt_cfg;
+
+typedef struct unt_tcp {
+    int st, fd;
+    uint32_t gip, dip;       /* guest address, destination as the guest sees it */
+    int gport, dport;
+    uint32_t rcv_nxt;        /* next guest sequence number expected */
+    uint32_t iss, snd_una, snd_nxt, snd_max, wl1, wl2;
+    long snd_wnd;            /* the guest's window */
+    long mss;                /* segment size towards the guest */
+    unsigned char *h2g;      /* host -> guest bytes from snd_una (ring of UNT_BUF) */
+    unsigned char *g2h;      /* guest -> host bytes not yet written (ring of UNT_BUF) */
+    long h2g_head, h2g_len, g2h_head, g2h_len;
+    long adv;                /* window last advertised to the guest */
+    int h_eof, g_fin, g_shut, fin_acked, need_ack, retries;
+    long rto, rto_at, t_at;  /* rto_at 0: no timer; t_at: connect deadline / linger end */
+} unt_tcp;
+
+typedef struct unt_udp {
+    int used, fd, dns;
+    uint32_t gip;
+    int gport;
+    long last;
+} unt_udp;
+
+typedef struct unt_nat {
+    unt_cfg c;
+    unsigned char gmac[6];   /* guest MAC */
+    unsigned char hmac[6];   /* the gateway's MAC */
+    unsigned char ring[UNT_RING][UNT_FRAME];
+    int rlen[UNT_RING];
+    int rhead, rn;
+    unt_tcp tcp[UNT_TCP_MAX];
+    unt_udp udp[UNT_UDP_MAX];
+    int dirty, rr;
+    unsigned ipid;
+    uint32_t isn;
+    long now;
+    /* counters */
+    long frames_in, frames_out, drops, ring_full;
+    long tcp_opened, tcp_refused, tcp_rst, retransmits, udp_out, udp_in, dhcp_acks;
+} unt_nat;
+
+static unsigned char unt_ubuf[65536 + 64];   /* UDP datagram (header + payload) */
+static unsigned char unt_dbuf[576];          /* DHCP reply */
+static sy_pollfd_t unt_pfd[UNT_TCP_MAX + UNT_UDP_MAX];
+static int unt_pix[UNT_TCP_MAX + UNT_UDP_MAX];
+
+static uint32_t unt_g16(const unsigned char *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static uint32_t unt_g32(const unsigned char *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static void unt_p16(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v >> 8);
+    p[1] = (unsigned char)v;
+}
+static void unt_p32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+static int unt_slt(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
+static int unt_sle(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
+
+static long unt_ms(void) { return (long)(sy_mono_ns() / 1000000); }
+
+/* RFC 1071 one's complement sum of N bytes onto S (16-bit big-endian words). */
+static uint32_t unt_sum(const unsigned char *p, long n, uint32_t s) {
+    long i = 0;
+    for (; i + 8 <= n; i += 8)
+        s += ((uint32_t)p[i] << 8 | p[i + 1]) + ((uint32_t)p[i + 2] << 8 | p[i + 3]) +
+             ((uint32_t)p[i + 4] << 8 | p[i + 5]) + ((uint32_t)p[i + 6] << 8 | p[i + 7]);
+    for (; i + 1 < n; i += 2) s += (uint32_t)p[i] << 8 | p[i + 1];
+    if (i < n) s += (uint32_t)p[i] << 8;
+    return s;
+}
+static uint32_t unt_fold(uint32_t s) {
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return ~s & 0xffff;
+}
+/* Checksum of a TCP or UDP segment with the IPv4 pseudo-header. */
+static uint32_t unt_l4sum(uint32_t src, uint32_t dst, int proto, const unsigned char *seg, long n) {
+    uint32_t s = (src >> 16) + (src & 0xffff) + (dst >> 16) + (dst & 0xffff) + (uint32_t)proto + (uint32_t)n;
+    return unt_fold(unt_sum(seg, n, s));
+}
+
+/* ---- frames for the guest ---- */
+
+static unsigned char *unt_slot(unt_nat *u) {
+    if (u->rn >= UNT_RING) {
+        u->ring_full++;
+        return 0;
+    }
+    return u->ring[(u->rhead + u->rn) % UNT_RING];
+}
+
+static void unt_commit(unt_nat *u, long n) {
+    if (n < 60) { /* Ethernet minimum, padding zeroed */
+        memset(u->ring[(u->rhead + u->rn) % UNT_RING] + n, 0, (size_t)(60 - n));
+        n = 60;
+    }
+    u->rlen[(u->rhead + u->rn) % UNT_RING] = (int)n;
+    u->rn++;
+    u->frames_out++;
+}
+
+static void unt_eth(unt_nat *u, unsigned char *f, const unsigned char *dst, uint32_t type) {
+    memcpy(f, dst, 6);
+    memcpy(f + 6, u->hmac, 6);
+    unt_p16(f + 12, type);
+}
+
+static void unt_iphdr(unsigned char *ip, int proto, uint32_t src, uint32_t dst, long tot, uint32_t id, uint32_t frag) {
+    ip[0] = 0x45;
+    ip[1] = 0;
+    unt_p16(ip + 2, (uint32_t)tot);
+    unt_p16(ip + 4, id & 0xffff);
+    unt_p16(ip + 6, frag);
+    ip[8] = 64;
+    ip[9] = (unsigned char)proto;
+    ip[10] = ip[11] = 0;
+    unt_p32(ip + 12, src);
+    unt_p32(ip + 16, dst);
+    unt_p16(ip + 10, unt_fold(unt_sum(ip, 20, 0)));
+}
+
+/* UDP datagram SRC:SPORT -> DST:DPORT carrying N bytes at DATA, to Ethernet DMAC; fragmented
+   when over the MTU. 0, or -1 when the queue has no room (nothing is queued then). */
+static int unt_udp_out(unt_nat *u, const unsigned char *dmac, uint32_t src, int sport, uint32_t dst, int dport,
+                       const unsigned char *data, long n) {
+    long tot = n + 8, off = 0, frags = (tot + 1479) / 1480;
+    uint32_t id = u->ipid++, ck;
+    if (n < 0 || tot > 65515) return -1;
+    if (UNT_RING - u->rn < frags) {
+        u->ring_full++;
+        return -1;
+    }
+    unt_p16(unt_ubuf, (uint32_t)sport);
+    unt_p16(unt_ubuf + 2, (uint32_t)dport);
+    unt_p16(unt_ubuf + 4, (uint32_t)tot);
+    unt_p16(unt_ubuf + 6, 0);
+    if (data != unt_ubuf + 8) memcpy(unt_ubuf + 8, data, (size_t)n);
+    ck = unt_l4sum(src, dst, 17, unt_ubuf, tot);
+    unt_p16(unt_ubuf + 6, ck ? ck : 0xffff);
+    while (off < tot) {
+        long chunk = tot - off;
+        unsigned char *f = unt_slot(u);
+        if (!f) return -1;
+        if (chunk > 1480) chunk = 1480;
+        unt_eth(u, f, dmac, 0x0800);
+        unt_iphdr(f + 14, 17, src, dst, 20 + chunk, id, (uint32_t)(off / 8) | (off + chunk < tot ? 0x2000u : 0));
+        memcpy(f + 34, unt_ubuf + off, (size_t)chunk);
+        unt_commit(u, 34 + chunk);
+        off += chunk;
+    }
+    u->udp_in++;
+    return 0;
+}
+
+/* TCP segment SIP:SPORT -> DIP:DPORT to the guest; N data bytes from T's host->guest ring at
+   OFF (relative to snd_una). A SYN carries the MSS option. 0, or -1 when the queue is full. */
+static int unt_seg(unt_nat *u, uint32_t sip, int sport, uint32_t dip, int dport, uint32_t seq, uint32_t ack,
+                   int flags, long wnd, const unt_tcp *t, long off, long n) {
+    unsigned char *f = unt_slot(u), *tc;
+    long hl = (flags & UNT_SYN) ? 24 : 20;
+    if (!f) return -1;
+    unt_eth(u, f, u->gmac, 0x0800);
+    tc = f + 34;
+    unt_p16(tc, (uint32_t)sport);
+    unt_p16(tc + 2, (uint32_t)dport);
+    unt_p32(tc + 4, seq);
+    unt_p32(tc + 8, ack);
+    tc[12] = (unsigned char)((hl / 4) << 4);
+    tc[13] = (unsigned char)flags;
+    unt_p16(tc + 14, (uint32_t)(wnd > 65535 ? 65535 : wnd < 0 ? 0 : wnd));
+    unt_p16(tc + 16, 0);
+    unt_p16(tc + 18, 0);
+    if (flags & UNT_SYN) {
+        tc[20] = 2;
+        tc[21] = 4;
+        unt_p16(tc + 22, UNT_MSS);
+    }
+    if (n > 0) {
+        long at = (t->h2g_head + off) % UNT_BUF, first = UNT_BUF - at;
+        if (first > n) first = n;
+        memcpy(tc + hl, t->h2g + at, (size_t)first);
+        if (first < n) memcpy(tc + hl + first, t->h2g, (size_t)(n - first));
+    }
+    unt_p16(tc + 16, unt_l4sum(sip, dip, 6, tc, hl + n));
+    unt_iphdr(f + 14, 6, sip, dip, 20 + hl + n, u->ipid++, 0x4000);
+    unt_commit(u, 34 + hl + n);
+    return 0;
+}
+
+/* ICMP type 3 code 13 for the refused datagram at IP (its header and 8 bytes). */
+static void unt_unreach(unt_nat *u, const unsigned char *ip, long ihl) {
+    unsigned char *f = unt_slot(u), *ic;
+    long body = ihl + 8;
+    if (!f) return;
+    unt_eth(u, f, u->gmac, 0x0800);
+    ic = f + 34;
+    ic[0] = 3;
+    ic[1] = 13;
+    memset(ic + 2, 0, 6);
+    memcpy(ic + 8, ip, (size_t)body);
+    unt_p16(ic + 2, unt_fold(unt_sum(ic, 8 + body, 0)));
+    unt_iphdr(f + 14, 1, u->c.gw, unt_g32(ip + 12), 20 + 8 + body, u->ipid++, 0);
+    unt_commit(u, 34 + 8 + body);
+}
+
+/* ---- policy ---- */
+
+/* Where guest traffic to DIP:DPORT goes on the host: 1 to *HIP:*HPORT, 2 the same for the DNS
+   proxy (upstream resolver), 0 refused. */
+static int unt_route(unt_nat *u, uint32_t dip, int dport, uint32_t *hip, int *hport) {
+    *hport = dport;
+    *hip = dip;
+    if (dip == u->c.dns) {
+        if (dport != 53) return 0;
+        *hip = u->c.dns_up;
+        *hport = u->c.dns_port;
+        return 2;
+    }
+    if (dip == u->c.gw) {
+        if (!(u->c.flags & UNT_F_HOSTLOOP)) return 0;
+        *hip = 0x7f000001u;
+        return 1;
+    }
+    if ((dip & u->c.mask) == u->c.net) return 0;
+    if ((dip >> 24) == 127 || (dip >> 24) == 0 || dip >= 0xe0000000u) return 0;
+    if (!(u->c.flags & UNT_F_ALLOW_META) && ((dip >> 16) == 0xa9feu || dip == 0xa83f8110u)) return 0;
+    return 1;
+}
+
+static void unt_addr(sy_addr_t *a, uint32_t ip, int port) {
+    memset(a, 0, sizeof *a);
+    a->family = SY_AF_INET4;
+    a->port = port;
+    a->ip[0] = (unsigned char)(ip >> 24);
+    a->ip[1] = (unsigned char)(ip >> 16);
+    a->ip[2] = (unsigned char)(ip >> 8);
+    a->ip[3] = (unsigned char)ip;
+}
+
+/* ---- TCP ---- */
+
+static long unt_tcp_wnd(const unt_tcp *t) {
+    long w = t->g2h ? UNT_BUF - t->g2h_len : 65535;
+    return w > 65535 ? 65535 : w;
+}
+
+static int unt_tcp_send(unt_nat *u, unt_tcp *t, int flags, uint32_t seq, long off, long n) {
+    long w = unt_tcp_wnd(t);
+    if (unt_seg(u, t->dip, t->dport, t->gip, t->gport, seq, t->rcv_nxt, flags | UNT_ACK, w, t, off, n) < 0) return -1;
+    t->adv = w;
+    t->need_ack = 0;
+    return 0;
+}
+
+static void unt_tcp_free(unt_tcp *t) {
+    if (t->fd >= 0) sy_close(t->fd);
+    if (t->h2g) mm_free(t->h2g);
+    if (t->g2h) mm_free(t->g2h);
+    memset(t, 0, sizeof *t);
+    t->fd = -1;
+    t->st = UNT_T_FREE;
+}
+
+/* Reset the guest's side (RST|ACK) and drop the connection; the host side is closed. */
+static void unt_tcp_abort(unt_nat *u, unt_tcp *t) {
+    uint32_t seq = t->st == UNT_T_CONNECTING ? 0 : t->snd_nxt;
+    unt_seg(u, t->dip, t->dport, t->gip, t->gport, seq, t->rcv_nxt, UNT_RST | UNT_ACK, 0, t, 0, 0);
+    u->tcp_rst++;
+    unt_tcp_free(t);
+}
+
+/* Both directions are finished: close the host socket and keep the entry a little while. */
+static void unt_tcp_linger(unt_nat *u, unt_tcp *t) {
+    if (t->need_ack) unt_tcp_send(u, t, 0, t->snd_nxt, 0, 0); /* the guest's FIN */
+    if (t->fd >= 0) sy_close(t->fd);
+    t->fd = -1;
+    if (t->h2g) mm_free(t->h2g);
+    if (t->g2h) mm_free(t->g2h);
+    t->h2g = t->g2h = 0;
+    t->h2g_len = t->g2h_len = 0;
+    t->st = UNT_T_LINGER;
+    t->rto_at = 0;
+    t->t_at = u->now + UNT_LINGER_MS;
+}
+
+static void unt_tcp_check_done(unt_nat *u, unt_tcp *t) {
+    if (t->st == UNT_T_EST && t->g_shut && t->fin_acked) unt_tcp_linger(u, t);
+}
+
+/* Write buffered guest bytes to the host socket. 0, or -1 when the host side failed. */
+static int unt_tcp_flush(unt_nat *u, unt_tcp *t) {
+    long before = t->g2h_len;
+    while (t->g2h_len > 0) {
+        long cont = UNT_BUF - t->g2h_head, k;
+        if (cont > t->g2h_len) cont = t->g2h_len;
+        k = sy_send(t->fd, t->g2h + t->g2h_head, cont);
+        if (k == -EAGAIN || k == -EWOULDBLOCK || k == -ENOBUFS) break;
+        if (k < 0) return -1;
+        t->g2h_head = (t->g2h_head + k) % UNT_BUF;
+        t->g2h_len -= k;
+        if (k < cont) break;
+    }
+    if (t->g2h_len == 0) t->g2h_head = 0;
+    if (t->g2h_len == 0 && t->g_fin && !t->g_shut) {
+        sy_shutdown(t->fd, SY_SHUT_WR);
+        t->g_shut = 1;
+    }
+    /* the window had closed far enough that the guest may be waiting for an update */
+    if (t->g2h_len < before && t->adv < 4 * UNT_MSS && unt_tcp_wnd(t) >= 4 * UNT_MSS) {
+        t->need_ack = 1;
+        u->dirty = 1;
+    }
+    return 0;
+}
+
+/* Read host bytes, no more than the guest's window leaves room for. 0, or -1 on a host error. */
+static int unt_tcp_read(unt_tcp *t) {
+    long room = UNT_BUF - t->h2g_len, wroom = t->snd_wnd - t->h2g_len;
+    if (wroom < room) room = wroom;
+    while (room > 0 && !t->h_eof) {
+        long tail = (t->h2g_head + t->h2g_len) % UNT_BUF, cont = UNT_BUF - tail, k;
+        if (cont > room) cont = room;
+        k = sy_recv(t->fd, t->h2g + tail, cont);
+        if (k == -EAGAIN || k == -EWOULDBLOCK) break;
+        if (k < 0) return -1;
+        if (k == 0) {
+            t->h_eof = 1;
+            break;
+        }
+        t->h2g_len += k;
+        room -= k;
+        if (k < cont) break;
+    }
+    return 0;
+}
+
+/* Send what the guest's window allows (PROBE: at least one sequence number, for a zero window),
+   the FIN once all data is out, and a pending ACK. */
+static void unt_tcp_output(unt_nat *u, unt_tcp *t, int probe) {
+    long wnd = t->snd_wnd, off;
+    int sent = 0;
+    if (t->st != UNT_T_EST) return;
+    if (probe && wnd == 0) wnd = 1;
+    for (;;) {
+        off = (long)(t->snd_nxt - t->snd_una);
+        if (off < t->h2g_len && off < wnd) {
+            long n = t->h2g_len - off;
+            if (n > t->mss) n = t->mss;
+            if (n > wnd - off) n = wnd - off;
+            if (unt_tcp_send(u, t, UNT_PSH, t->snd_nxt, off, n) < 0) break;
+            t->snd_nxt += (uint32_t)n;
+            sent = 1;
+            continue;
+        }
+        if (t->h_eof && off == t->h2g_len && off < wnd) {
+            if (unt_tcp_send(u, t, UNT_FIN, t->snd_nxt, 0, 0) < 0) break;
+            t->snd_nxt++;
+            sent = 1;
+        }
+        break;
+    }
+    if (unt_slt(t->snd_max, t->snd_nxt)) t->snd_max = t->snd_nxt;
+    off = (long)(t->snd_nxt - t->snd_una);
+    /* data or FIN in flight, or waiting behind a closed window: keep the timer running */
+    if (!t->rto_at && (off > 0 || t->h2g_len > 0 || (t->h_eof && !t->fin_acked))) t->rto_at = u->now + t->rto;
+    if (t->need_ack && !sent) unt_tcp_send(u, t, 0, t->snd_nxt, 0, 0);
+}
+
+/* The host connect is made: SYN-ACK to the guest. A connection that reached this host itself
+   (local and peer address equal: one of the host's own non-loopback addresses) is reset instead
+   unless UNT_F_HOSTLOOP gives the guest the host anyway. */
+static void unt_tcp_synack(unt_nat *u, unt_tcp *t) {
+    sy_addr_t la, pa;
+    memset(&la, 0, sizeof la);
+    memset(&pa, 0, sizeof pa);
+    if (!(u->c.flags & UNT_F_HOSTLOOP) && sy_sock_local(t->fd, &la) == 0 && sy_sock_peer(t->fd, &pa) == 0 &&
+        la.family == pa.family && memcmp(la.ip, pa.ip, 16) == 0) {
+        u->tcp_refused++;
+        unt_tcp_abort(u, t);
+        return;
+    }
+    t->st = UNT_T_SYNACK;
+    t->snd_nxt = t->iss + 1;
+    t->snd_max = t->snd_nxt;
+    t->rto = UNT_RTO_MS;
+    t->retries = 0;
+    t->rto_at = u->now + t->rto;
+    unt_tcp_send(u, t, UNT_SYN, t->iss, 0, 0);
+}
+
+static unt_tcp *unt_tcp_find(unt_nat *u, uint32_t gip, int gport, uint32_t dip, int dport) {
+    int i;
+    for (i = 0; i < UNT_TCP_MAX; i++) {
+        unt_tcp *t = &u->tcp[i];
+        if (t->st != UNT_T_FREE && t->gport == gport && t->dport == dport && t->dip == dip && t->gip == gip) return t;
+    }
+    return 0;
+}
+
+/* A guest SYN for a new connection. */
+static void unt_tcp_open(unt_nat *u, uint32_t gip, int gport, uint32_t dip, int dport, uint32_t seq, long wnd,
+                         long mss) {
+    unt_tcp *t = 0;
+    uint32_t hip;
+    int hport, i, inprog = 0;
+    long one = 1;
+    sy_addr_t a;
+    for (i = 0; i < UNT_TCP_MAX && !t; i++)
+        if (u->tcp[i].st == UNT_T_FREE) t = &u->tcp[i];
+    if (!t || !unt_route(u, dip, dport, &hip, &hport)) {
+        /* refused: RST|ACK acknowledging the SYN */
+        unt_seg(u, dip, dport, gip, gport, 0, seq + 1, UNT_RST | UNT_ACK, 0, 0, 0, 0);
+        u->tcp_refused++;
+        return;
+    }
+    memset(t, 0, sizeof *t);
+    t->fd = -1;
+    t->gip = gip;
+    t->gport = gport;
+    t->dip = dip;
+    t->dport = dport;
+    t->rcv_nxt = seq + 1;
+    t->wl1 = seq;
+    t->snd_wnd = wnd;
+    t->mss = mss > 0 && mss < UNT_MSS ? mss : (mss > 0 ? UNT_MSS : 536);
+    u->isn = u->isn * 1103515245u + 12345u + (uint32_t)sy_mono_ns();
+    t->iss = u->isn;
+    t->snd_una = t->snd_nxt = t->snd_max = t->wl2 = t->iss;
+    t->rto = UNT_RTO_MS;
+    t->st = UNT_T_CONNECTING;
+    t->h2g = (unsigned char *)mm_alloc(UNT_BUF);
+    t->g2h = (unsigned char *)mm_alloc(UNT_BUF);
+    if (t->h2g && t->g2h) {
+        unt_addr(&a, hip, hport);
+        t->fd = sy_tcp_connect_start(&a, &inprog);
+    }
+    if (t->fd < 0) {
+        t->fd = -1;
+        u->tcp_refused++;
+        unt_tcp_abort(u, t);
+        return;
+    }
+    sy_sockopt_set(t->fd, SY_SO_NODELAY, one);
+    u->tcp_opened++;
+    t->t_at = u->now + UNT_CONNECT_MS;
+    if (!inprog) unt_tcp_synack(u, t);
+}
+
+/* One TCP segment from the guest (SEG, N bytes: header and data). */
+static void unt_tcp_in(unt_nat *u, uint32_t src, uint32_t dst, const unsigned char *seg, long n) {
+    int sport, dport, flags, fin;
+    long hl, wnd, mss = 0, dn;
+    uint32_t seq, ack;
+    const unsigned char *d;
+    unt_tcp *t;
+    if (n < 20 || unt_l4sum(src, dst, 6, seg, n) != 0) {
+        u->drops++;
+        return;
+    }
+    sport = (int)unt_g16(seg);
+    dport = (int)unt_g16(seg + 2);
+    seq = unt_g32(seg + 4);
+    ack = unt_g32(seg + 8);
+    hl = (seg[12] >> 4) * 4;
+    flags = seg[13] & 0x3f;
+    wnd = (long)unt_g16(seg + 14);
+    if (hl < 20 || hl > n) {
+        u->drops++;
+        return;
+    }
+    if (flags & UNT_SYN) { /* options: MSS only */
+        long i = 20;
+        while (i < hl) {
+            int k = seg[i];
+            if (k == 0) break;
+            if (k == 1) { i++; continue; }
+            if (i + 1 >= hl || seg[i + 1] < 2 || i + seg[i + 1] > hl) break;
+            if (k == 2 && seg[i + 1] == 4) mss = (long)unt_g16(seg + i + 2);
+            i += seg[i + 1];
+        }
+    }
+    d = seg + hl;
+    dn = n - hl;
+    fin = (flags & UNT_FIN) != 0;
+    t = unt_tcp_find(u, src, sport, dst, dport);
+    if (t && t->st == UNT_T_LINGER) {
+        if (flags & UNT_RST) { unt_tcp_free(t); return; }
+        if ((flags & UNT_SYN) && !(flags & UNT_ACK)) { unt_tcp_free(t); t = 0; }
+        else {
+            if (dn > 0 || fin) unt_seg(u, t->dip, t->dport, t->gip, t->gport, t->snd_nxt, t->rcv_nxt, UNT_ACK, 0, t, 0, 0);
+            return;
+        }
+    }
+    if (!t) {
+        if (flags & UNT_RST) return;
+        if ((flags & UNT_SYN) && !(flags & UNT_ACK)) {
+            unt_tcp_open(u, src, sport, dst, dport, seq, wnd, mss);
+            return;
+        }
+        /* no such connection (RFC 9293 3.10.7.1) */
+        if (flags & UNT_ACK) unt_seg(u, dst, dport, src, sport, ack, 0, UNT_RST, 0, 0, 0, 0);
+        else unt_seg(u, dst, dport, src, sport, 0, seq + (uint32_t)dn + (uint32_t)fin + ((flags & UNT_SYN) ? 1u : 0u),
+                     UNT_RST | UNT_ACK, 0, 0, 0, 0);
+        u->tcp_rst++;
+        return;
+    }
+    if (flags & UNT_RST) {
+        /* in-window reset: abortive close of the host side too */
+        if (t->st == UNT_T_CONNECTING || t->st == UNT_T_SYNACK ||
+            (unt_sle(t->rcv_nxt, seq) && unt_slt(seq, t->rcv_nxt + (uint32_t)unt_tcp_wnd(t) + 1))) {
+            if (t->fd >= 0) sy_sockopt_set(t->fd, SY_SO_LINGER_S, 0);
+            unt_tcp_free(t);
+        }
+        return;
+    }
+    if (t->st == UNT_T_CONNECTING) return; /* a repeated SYN while the host connect runs */
+    if (flags & UNT_SYN) {
+        if (t->st == UNT_T_SYNACK && !(flags & UNT_ACK) && seq + 1 == t->rcv_nxt) unt_tcp_send(u, t, UNT_SYN, t->iss, 0, 0);
+        else if (t->st == UNT_T_EST) { t->need_ack = 1; u->dirty = 1; } /* challenge ACK */
+        return;
+    }
+    if (!(flags & UNT_ACK)) return;
+    if (t->st == UNT_T_SYNACK) {
+        if (ack != t->iss + 1) {
+            unt_seg(u, dst, dport, src, sport, ack, 0, UNT_RST, 0, 0, 0, 0);
+            return;
+        }
+        t->st = UNT_T_EST;
+        t->snd_una = ack;
+        t->snd_wnd = wnd;
+        t->wl1 = seq;
+        t->wl2 = ack;
+        t->rto_at = 0;
+        t->retries = 0;
+        u->dirty = 1;
+    }
+    /* acknowledgement */
+    if (unt_slt(t->snd_max, ack)) {
+        t->need_ack = 1; /* acknowledges something never sent */
+        u->dirty = 1;
+        return;
+    }
+    if (unt_slt(t->snd_una, ack)) {
+        long acked = (long)(ack - t->snd_una), k = acked > t->h2g_len ? t->h2g_len : acked;
+        if (acked > t->h2g_len) t->fin_acked = 1;
+        t->h2g_head = (t->h2g_head + k) % UNT_BUF;
+        t->h2g_len -= k;
+        if (t->h2g_len == 0) t->h2g_head = 0;
+        t->snd_una = ack;
+        if (unt_slt(t->snd_nxt, ack)) t->snd_nxt = ack;
+        t->retries = 0;
+        t->rto = UNT_RTO_MS;
+        t->rto_at = t->snd_nxt != t->snd_una ? u->now + t->rto : 0;
+        u->dirty = 1;
+    }
+    if (unt_slt(t->wl1, seq) || (t->wl1 == seq && unt_sle(t->wl2, ack))) {
+        if (wnd != t->snd_wnd) u->dirty = 1;
+        t->snd_wnd = wnd;
+        t->wl1 = seq;
+        t->wl2 = ack;
+    }
+    /* data and FIN, in order only */
+    if (dn > 0 || fin) {
+        long skip = (long)(int32_t)(t->rcv_nxt - seq);
+        if (skip >= 0 && skip <= dn && !t->g_fin) {
+            long room = UNT_BUF - t->g2h_len, take, tail, first;
+            d += skip;
+            dn -= skip;
+            take = dn < room ? dn : room;
+            tail = (t->g2h_head + t->g2h_len) % UNT_BUF;
+            first = UNT_BUF - tail;
+            if (first > take) first = take;
+            memcpy(t->g2h + tail, d, (size_t)first);
+            if (first < take) memcpy(t->g2h, d + first, (size_t)(take - first));
+            t->g2h_len += take;
+            t->rcv_nxt += (uint32_t)take;
+            if (fin && take == dn) {
+                t->rcv_nxt++;
+                t->g_fin = 1;
+            }
+            if (unt_tcp_flush(u, t) < 0) {
+                unt_tcp_abort(u, t);
+                return;
+            }
+        }
+        t->need_ack = 1; /* in order: ACK it; otherwise a duplicate ACK */
+        u->dirty = 1;
+    }
+    unt_tcp_check_done(u, t);
+}
+
+/* ---- UDP, DHCP, ICMP, ARP ---- */
+
+static void unt_dhcp(unt_nat *u, const unsigned char *b, long n) {
+    long i = 240, o;
+    int type = 0, reply, bcast;
+    uint32_t req = 0, sid = 0, ciaddr, yi;
+    const unsigned char bc[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    if (n < 240 || b[0] != 1 || b[1] != 1 || b[2] != 6 || unt_g32(b + 236) != 0x63825363u) return;
+    while (i < n) {
+        int k = b[i];
+        if (k == 255) break;
+        if (k == 0) { i++; continue; }
+        if (i + 1 >= n || i + 2 + b[i + 1] > n) break;
+        if (k == 53 && b[i + 1] >= 1) type = b[i + 2];
+        if (k == 50 && b[i + 1] == 4) req = unt_g32(b + i + 2);
+        if (k == 54 && b[i + 1] == 4) sid = unt_g32(b + i + 2);
+        i += 2 + b[i + 1];
+    }
+    ciaddr = unt_g32(b + 12);
+    memcpy(u->gmac, b + 28, 6);
+    if (type == 1) reply = 2;                                  /* DISCOVER -> OFFER */
+    else if (type == 3) {                                      /* REQUEST -> ACK / NAK */
+        uint32_t want = req ? req : ciaddr;
+        if (sid && sid != u->c.gw) return;                     /* another server was chosen */
+        reply = want == u->c.guest ? 5 : 6;
+    } else if (type == 8) reply = 5;                           /* INFORM -> ACK */
+    else return;
+    yi = (reply == 6 || type == 8) ? 0 : u->c.guest;
+    memset(unt_dbuf, 0, sizeof unt_dbuf);
+    unt_dbuf[0] = 2;
+    unt_dbuf[1] = 1;
+    unt_dbuf[2] = 6;
+    memcpy(unt_dbuf + 4, b + 4, 4);    /* xid */
+    memcpy(unt_dbuf + 10, b + 10, 2);  /* flags */
+    if (reply != 6) memcpy(unt_dbuf + 12, b + 12, 4); /* ciaddr */
+    unt_p32(unt_dbuf + 16, yi);
+    if (reply != 6) unt_p32(unt_dbuf + 20, u->c.gw);
+    memcpy(unt_dbuf + 24, b + 24, 4);  /* giaddr */
+    memcpy(unt_dbuf + 28, b + 28, 16); /* chaddr */
+    unt_p32(unt_dbuf + 236, 0x63825363u);
+    o = 240;
+    unt_dbuf[o++] = 53; unt_dbuf[o++] = 1; unt_dbuf[o++] = (unsigned char)reply;
+    unt_dbuf[o++] = 54; unt_dbuf[o++] = 4; unt_p32(unt_dbuf + o, u->c.gw); o += 4;
+    if (reply != 6) {
+        if (type != 8) {
+            unt_dbuf[o++] = 51; unt_dbuf[o++] = 4; unt_p32(unt_dbuf + o, 86400); o += 4;
+            unt_dbuf[o++] = 58; unt_dbuf[o++] = 4; unt_p32(unt_dbuf + o, 43200); o += 4;
+            unt_dbuf[o++] = 59; unt_dbuf[o++] = 4; unt_p32(unt_dbuf + o, 75600); o += 4;
+        }
+        unt_dbuf[o++] = 1; unt_dbuf[o++] = 4; unt_p32(unt_dbuf + o, u->c.mask); o += 4;
+        unt_dbuf[o++] = 3; unt_dbuf[o++] = 4; unt_p32(unt_dbuf + o, u->c.gw); o += 4;
+        unt_dbuf[o++] = 6; unt_dbuf[o++] = 4; unt_p32(unt_dbuf + o, u->c.dns); o += 4;
+        unt_dbuf[o++] = 28; unt_dbuf[o++] = 4; unt_p32(unt_dbuf + o, u->c.net | ~u->c.mask); o += 4;
+    }
+    unt_dbuf[o++] = 255;
+    if (o < 300) o = 300; /* BOOTP minimum */
+    /* RFC 2131 4.1: NAK broadcast; ciaddr set: unicast there; broadcast bit: broadcast;
+       otherwise unicast to chaddr / yiaddr */
+    bcast = reply == 6 || (!ciaddr && (b[10] & 0x80));
+    if (bcast) unt_udp_out(u, bc, u->c.gw, 67, 0xffffffffu, 68, unt_dbuf, o);
+    else unt_udp_out(u, b + 28, u->c.gw, 67, ciaddr ? ciaddr : yi, 68, unt_dbuf, o);
+    if (reply == 5) u->dhcp_acks++;
+}
+
+static unt_udp *unt_udp_bind(unt_nat *u, uint32_t gip, int gport, int dns) {
+    int i;
+    unt_udp *b = 0, *old = 0;
+    sy_addr_t a;
+    for (i = 0; i < UNT_UDP_MAX; i++) {
+        unt_udp *x = &u->udp[i];
+        if (x->used && x->gport == gport && x->gip == gip && x->dns == dns) return x;
+        if (!x->used && !b) b = x;
+        if (x->used && (!old || x->last < old->last)) old = x;
+    }
+    if (!b) { /* full: the least recently used binding goes */
+        b = old;
+        sy_close(b->fd);
+        b->used = 0;
+    }
+    memset(&a, 0, sizeof a);
+    sy_addr_any(&a, SY_AF_INET4, 0);
+    b->fd = sy_udp_bind(&a);
+    if (b->fd < 0) return 0;
+    sy_fd_nonblock(b->fd, 1);
+    b->used = 1;
+    b->gip = gip;
+    b->gport = gport;
+    b->dns = dns;
+    b->last = u->now;
+    return b;
+}
+
+static void unt_udp_in(unt_nat *u, const unsigned char *ip, long ihl, const unsigned char *p, long n) {
+    uint32_t src = unt_g32(ip + 12), dst = unt_g32(ip + 16), hip;
+    int sport, dport, hport, r;
+    long ulen;
+    unt_udp *b;
+    sy_addr_t a;
+    if (n < 8) return;
+    sport = (int)unt_g16(p);
+    dport = (int)unt_g16(p + 2);
+    ulen = (long)unt_g16(p + 4);
+    if (ulen < 8 || ulen > n) return;
+    if (unt_g16(p + 6) && unt_l4sum(src, dst, 17, p, ulen) != 0) {
+        u->drops++;
+        return;
+    }
+    if (dport == 67 && (dst == 0xffffffffu || dst == u->c.gw)) {
+        unt_dhcp(u, p + 8, ulen - 8);
+        return;
+    }
+    r = unt_route(u, dst, dport, &hip, &hport);
+    if (!r) {
+        int bc = dst >= 0xe0000000u || ((dst & u->c.mask) == u->c.net && (dst | u->c.mask) == 0xffffffffu);
+        if (!bc) unt_unreach(u, ip, ihl);
+        u->drops++;
+        return;
+    }
+    b = unt_udp_bind(u, src, sport, r == 2);
+    if (!b) {
+        u->drops++;
+        return;
+    }
+    b->last = u->now;
+    unt_addr(&a, hip, hport);
+    if (sy_udp_send_to(b->fd, p + 8, ulen - 8, &a) < 0) u->drops++;
+    else u->udp_out++;
+}
+
+/* Datagrams waiting on binding B go to the guest. */
+static void unt_udp_pump(unt_nat *u, unt_udp *b) {
+    int i;
+    for (i = 0; i < UNT_UDP_BATCH; i++) {
+        sy_addr_t from;
+        uint32_t fip, sip;
+        int sport;
+        long k;
+        if (UNT_RING - u->rn < 48) return; /* room for the largest datagram, fragmented */
+        k = sy_udp_recv_from(b->fd, unt_ubuf + 8, 65535 - 8, &from, 0);
+        if (k == -EMSGSIZE) continue;
+        if (k < 0) return;
+        if (from.family != SY_AF_INET4) continue;
+        fip = (uint32_t)from.ip[0] << 24 | (uint32_t)from.ip[1] << 16 | (uint32_t)from.ip[2] << 8 | from.ip[3];
+        sip = fip;
+        sport = from.port;
+        if (b->dns) {
+            if (fip != u->c.dns_up || from.port != u->c.dns_port) continue;
+            sip = u->c.dns;
+            sport = 53;
+        } else if ((fip >> 24) == 127) {
+            if (!(u->c.flags & UNT_F_HOSTLOOP)) continue;
+            sip = u->c.gw;
+        }
+        b->last = u->now;
+        unt_udp_out(u, u->gmac, sip, sport, b->gip, b->gport, unt_ubuf + 8, k);
+    }
+}
+
+static void unt_icmp_in(unt_nat *u, const unsigned char *ip, const unsigned char *p, long n) {
+    uint32_t src = unt_g32(ip + 12), dst = unt_g32(ip + 16);
+    unsigned char *f;
+    if (n < 8 || p[0] != 8 || unt_fold(unt_sum(p, n, 0)) != 0) return;
+    if (dst != u->c.gw && dst != u->c.dns) return; /* no ICMP to the outside without raw sockets */
+    if (34 + n > UNT_FRAME || !(f = unt_slot(u))) return;
+    unt_eth(u, f, u->gmac, 0x0800);
+    memcpy(f + 34, p, (size_t)n);
+    f[34] = 0;
+    unt_p16(f + 36, 0);
+    unt_p16(f + 36, unt_fold(unt_sum(f + 34, n, 0)));
+    unt_iphdr(f + 14, 1, dst, src, 20 + n, u->ipid++, 0);
+    unt_commit(u, 34 + n);
+}
+
+static void unt_arp_in(unt_nat *u, const unsigned char *a, long n) {
+    uint32_t spa, tpa;
+    unsigned char *f;
+    if (n < 28 || unt_g16(a) != 1 || unt_g16(a + 2) != 0x0800 || a[4] != 6 || a[5] != 4) return;
+    spa = unt_g32(a + 14);
+    tpa = unt_g32(a + 24);
+    if (unt_g16(a + 6) != 1 || (tpa != u->c.gw && tpa != u->c.dns) || spa == tpa) return;
+    if (!(f = unt_slot(u))) return;
+    unt_eth(u, f, a + 8, 0x0806);
+    unt_p16(f + 14, 1);
+    unt_p16(f + 16, 0x0800);
+    f[18] = 6;
+    f[19] = 4;
+    unt_p16(f + 20, 2);
+    memcpy(f + 22, u->hmac, 6);
+    unt_p32(f + 28, tpa);
+    memcpy(f + 32, a + 8, 6);
+    unt_p32(f + 38, spa);
+    unt_commit(u, 42);
+}
+
+static void unt_ip_in(unt_nat *u, const unsigned char *ip, long n) {
+    long ihl, tot;
+    if (n < 20 || (ip[0] >> 4) != 4) return;
+    ihl = (ip[0] & 15) * 4;
+    tot = (long)unt_g16(ip + 2);
+    if (ihl < 20 || tot < ihl || tot > n || unt_fold(unt_sum(ip, ihl, 0)) != 0) {
+        u->drops++;
+        return;
+    }
+    if (unt_g16(ip + 6) & 0x3fff) { /* MF or an offset: no reassembly */
+        u->drops++;
+        return;
+    }
+    if (ip[9] == 6) unt_tcp_in(u, unt_g32(ip + 12), unt_g32(ip + 16), ip + ihl, tot - ihl);
+    else if (ip[9] == 17) unt_udp_in(u, ip, ihl, ip + ihl, tot - ihl);
+    else if (ip[9] == 1) unt_icmp_in(u, ip, ip + ihl, tot - ihl);
+}
+
+/* ---- the backend ---- */
+
+/* One frame from the guest (vnt be_send). Always 0: what is not for us is dropped. */
+long unt_send(void *bud, const void *buf, long n) {
+    unt_nat *u = (unt_nat *)bud;
+    const unsigned char *f = (const unsigned char *)buf;
+    uint32_t type;
+    if (!u || !f) return -EINVAL;
+    u->frames_in++;
+    u->now = unt_ms();
+    if (n < 14) return 0;
+    if (!(f[0] & 1) && memcmp(f, u->hmac, 6) != 0) return 0; /* unicast to someone else */
+    if (!(f[6] & 1)) memcpy(u->gmac, f + 6, 6);
+    type = unt_g16(f + 12);
+    if (type == 0x0806) unt_arp_in(u, f + 14, n - 14);
+    else if (type == 0x0800) unt_ip_in(u, f + 14, n - 14);
+    return 0;
+}
+
+static void unt_tcp_timers(unt_nat *u, unt_tcp *t) {
+    if (t->st == UNT_T_LINGER) {
+        if (u->now >= t->t_at) unt_tcp_free(t);
+        return;
+    }
+    if (t->st == UNT_T_CONNECTING) {
+        if (u->now >= t->t_at) unt_tcp_abort(u, t);
+        return;
+    }
+    if (!t->rto_at || u->now < t->rto_at) {
+        unt_tcp_output(u, t, 0);
+        return;
+    }
+    /* timeout: back off, then resend from the oldest unacknowledged byte (go-back-N) */
+    if (++t->retries > UNT_RETRIES && !(t->st == UNT_T_EST && t->snd_wnd == 0)) {
+        unt_tcp_abort(u, t);
+        return;
+    }
+    t->rto = t->rto * 2 > UNT_RTO_MAX ? UNT_RTO_MAX : t->rto * 2;
+    t->rto_at = u->now + t->rto;
+    u->retransmits++;
+    if (t->st == UNT_T_SYNACK) {
+        unt_tcp_send(u, t, UNT_SYN, t->iss, 0, 0);
+        return;
+    }
+    t->snd_nxt = t->snd_una;
+    unt_tcp_output(u, t, 1);
+}
+
+/* Service host sockets and timers; frames queued for the guest by this call. */
+int unt_poll(unt_nat *u) {
+    int i, k, np = 0, before;
+    if (!u) return 0;
+    before = u->rn;
+    u->now = unt_ms();
+    u->dirty = 0;
+    for (i = 0; i < UNT_TCP_MAX; i++) {
+        unt_tcp *t = &u->tcp[i];
+        short ev = 0;
+        if (t->st == UNT_T_CONNECTING) ev = SY_POLLOUT;
+        else if (t->st == UNT_T_EST && t->fd >= 0) {
+            long room = t->snd_wnd - t->h2g_len;
+            if (!t->h_eof && room > 0 && t->h2g_len < UNT_BUF) ev |= SY_POLLIN;
+            if (t->g2h_len > 0) ev |= SY_POLLOUT;
+        }
+        if (!ev) continue;
+        unt_pfd[np].fd = t->fd;
+        unt_pfd[np].events = ev;
+        unt_pfd[np].revents = 0;
+        unt_pix[np++] = i;
+    }
+    for (i = 0; i < UNT_UDP_MAX; i++) {
+        unt_udp *b = &u->udp[i];
+        if (!b->used) continue;
+        if (u->now - b->last > (b->dns ? UNT_DNS_IDLE_MS : UNT_UDP_IDLE_MS)) {
+            sy_close(b->fd);
+            b->used = 0;
+            continue;
+        }
+        unt_pfd[np].fd = b->fd;
+        unt_pfd[np].events = SY_POLLIN;
+        unt_pfd[np].revents = 0;
+        unt_pix[np++] = -1 - i;
+    }
+    if (np > 0 && sy_poll(unt_pfd, np, 0) > 0) {
+        for (k = 0; k < np; k++) {
+            short rv = unt_pfd[k].revents;
+            if (!rv) continue;
+            if (unt_pix[k] < 0) {
+                unt_udp_pump(u, &u->udp[-1 - unt_pix[k]]);
+                continue;
+            }
+            unt_tcp *t = &u->tcp[unt_pix[k]];
+            if (t->st == UNT_T_CONNECTING) {
+                long err = 0;
+                if (sy_sockopt_get(t->fd, SY_SO_ERROR, &err) < 0 || err) {
+                    u->tcp_refused++;
+                    unt_tcp_abort(u, t);
+                }
+                else unt_tcp_synack(u, t);
+                continue;
+            }
+            if ((rv & SY_POLLOUT) && unt_tcp_flush(u, t) < 0) {
+                unt_tcp_abort(u, t);
+                continue;
+            }
+            if ((rv & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) && (unt_pfd[k].events & SY_POLLIN) && unt_tcp_read(t) < 0) {
+                unt_tcp_abort(u, t);
+                continue;
+            }
+            unt_tcp_check_done(u, t);
+        }
+    }
+    /* send, retransmit, expire; start at a rotating index so no connection starves the queue */
+    u->rr = (u->rr + 1) % UNT_TCP_MAX;
+    for (k = 0; k < UNT_TCP_MAX; k++) {
+        unt_tcp *t = &u->tcp[(u->rr + k) % UNT_TCP_MAX];
+        if (t->st != UNT_T_FREE) unt_tcp_timers(u, t);
+    }
+    return u->rn - before;
+}
+
+/* One frame for the guest (vnt be_recv): its length, 0 when none is waiting. */
+long unt_recv(void *bud, void *buf, long cap) {
+    unt_nat *u = (unt_nat *)bud;
+    long n;
+    if (!u || !buf) return -EINVAL;
+    if (u->rn == 0 || u->dirty) unt_poll(u);
+    if (u->rn == 0) return 0;
+    n = u->rlen[u->rhead];
+    if (n <= cap) memcpy(buf, u->ring[u->rhead], (size_t)n);
+    u->rhead = (u->rhead + 1) % UNT_RING;
+    u->rn--;
+    return n <= cap ? n : -EMSGSIZE;
+}
+
+/* TCP connections of U not yet closed (lingering ones not counted). */
+int unt_tcp_active(const unt_nat *u) {
+    int i, n = 0;
+    for (i = 0; i < UNT_TCP_MAX; i++)
+        if (u->tcp[i].st != UNT_T_FREE && u->tcp[i].st != UNT_T_LINGER) n++;
+    return n;
+}
+
+/* Close every host socket of U and drop its connections and queued frames. */
+void unt_close(unt_nat *u) {
+    int i;
+    if (!u) return;
+    for (i = 0; i < UNT_TCP_MAX; i++)
+        if (u->tcp[i].st != UNT_T_FREE) unt_tcp_free(&u->tcp[i]);
+    for (i = 0; i < UNT_UDP_MAX; i++)
+        if (u->udp[i].used) {
+            sy_close(u->udp[i].fd);
+            u->udp[i].used = 0;
+        }
+    u->rn = 0;
+}
+
+/* ---- configuration ---- */
+
+/* Dotted IPv4 at S (at most N bytes): bytes used, 0 when there is none; *IP host order. */
+static long unt_ip4(const char *s, long n, uint32_t *ip) {
+    long i = 0;
+    int part;
+    uint32_t v = 0;
+    for (part = 0; part < 4; part++) {
+        long d = 0, x = 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9' && d < 4) {
+            x = x * 10 + (s[i] - '0');
+            i++;
+            d++;
+        }
+        if (d == 0 || d > 3 || x > 255) return 0;
+        v = v << 8 | (uint32_t)x;
+        if (part < 3) {
+            if (i >= n || s[i] != '.') return 0;
+            i++;
+        }
+    }
+    if (i < n && (s[i] == '.' || (s[i] >= '0' && s[i] <= '9'))) return 0;
+    *ip = v;
+    return i;
+}
+
+/* First "nameserver A.B.C.D" of PATH that is not loopback (or 0.0.0.0); 0 when none. */
+static uint32_t unt_resolv(const char *path) {
+    unsigned char *buf = 0;
+    int64_t n = 0;
+    long i = 0;
+    uint32_t found = 0;
+    if (sy_read_file(path, &buf, &n, 1 << 16) < 0) return 0;
+    while (i < n && !found) {
+        long e = i, p;
+        while (e < n && buf[e] != '\n') e++;
+        p = i;
+        while (p < e && (buf[p] == ' ' || buf[p] == '\t')) p++;
+        if (e - p > 11 && memcmp(buf + p, "nameserver", 10) == 0 && (buf[p + 10] == ' ' || buf[p + 10] == '\t')) {
+            uint32_t ip = 0;
+            long q = p + 10, used;
+            while (q < e && (buf[q] == ' ' || buf[q] == '\t')) q++;
+            used = unt_ip4((const char *)buf + q, e - q, &ip);
+            if (used && (q + used == e || buf[q + used] == ' ' || buf[q + used] == '\t' || buf[q + used] == '\r' ||
+                         buf[q + used] == '#') &&
+                (ip >> 24) != 127 && ip != 0)
+                found = ip;
+        }
+        i = e + 1;
+    }
+    mm_free(buf);
+    return found;
+}
+
+/* The host's upstream resolver: /etc/resolv.conf, then systemd-resolved's own list, then 1.1.1.1. */
+uint32_t unt_host_dns(void) {
+    uint32_t ip = unt_resolv("/etc/resolv.conf");
+    if (!ip) ip = unt_resolv("/run/systemd/resolve/resolv.conf");
+    return ip ? ip : 0x01010101u;
+}
+
+static void unt_set_net(unt_cfg *c, uint32_t net, int prefix) {
+    c->mask = 0xffffffffu << (32 - prefix);
+    c->net = net & c->mask;
+    c->gw = c->net | 2;
+    c->dns = c->net | 3;
+    c->guest = c->net | 15;
+}
+
+/* C = 10.0.2.0/24 (gateway .2, DNS .3, guest .15), resolver from the host, port 53, no flags. */
+void unt_defaults(unt_cfg *c) {
+    static const unsigned char unt_defmac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+    if (!c) return;
+    memset(c, 0, sizeof *c);
+    unt_set_net(c, 0x0a000200u, 24);
+    c->dns_port = 53;
+    memcpy(c->guest_mac, unt_defmac, 6);
+}
+
+/* "A.B.C.D/P" with P 8..24: network, gateway .2, DNS .3, guest .15. 0 or -EINVAL. */
+int unt_parse_net(const char *s, unt_cfg *c) {
+    uint32_t ip = 0;
+    long n, used, p = 0, i;
+    if (!s || !c) return -EINVAL;
+    n = (long)strlen(s);
+    used = unt_ip4(s, n, &ip);
+    if (!used || used >= n || s[used] != '/') return -EINVAL;
+    for (i = used + 1; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9' || p > 32) return -EINVAL;
+        p = p * 10 + (s[i] - '0');
+    }
+    if (i == used + 1 || p < 8 || p > 24) return -EINVAL;
+    unt_set_net(c, ip, (int)p);
+    return 0;
+}
+
+/* Set up U from C (a copy is kept). The upstream resolver is looked up when C leaves it 0. */
+int unt_init(unt_nat *u, const unt_cfg *c) {
+    int i;
+    if (!u || !c || !c->mask || c->dns_port <= 0 || c->dns_port > 65535) return -EINVAL;
+    if ((c->gw & c->mask) != c->net || (c->dns & c->mask) != c->net || (c->guest & c->mask) != c->net) return -EINVAL;
+    memset(u, 0, sizeof *u);
+    u->c = *c;
+    if (!u->c.dns_up) u->c.dns_up = unt_host_dns();
+    memcpy(u->gmac, c->guest_mac, 6);
+    u->hmac[0] = 0x52;
+    u->hmac[1] = 0x55;
+    unt_p32(u->hmac + 2, c->gw);
+    for (i = 0; i < UNT_TCP_MAX; i++) u->tcp[i].fd = -1;
+    u->isn = (uint32_t)sy_mono_ns() * 2654435761u;
+    u->ipid = (unsigned)(u->isn >> 16);
+    u->now = unt_ms();
+    return 0;
+}
