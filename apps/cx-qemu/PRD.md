@@ -77,7 +77,9 @@ PR, so this stays a description of the system as it is, not a history.
 - **Snapshot / fork** (main #28, arm64 #54): state records + sparse RAM; forks map RAM
   `MAP_PRIVATE` copy-on-write, so N forks share one image (fork answers in ~0.13 s on KVM accel).
   Soft-CPU snapshots (x86_64 PC and arm64 virt via `vmas` save/load) and CoW fork disks in [#55]
-  (x86 fork 0.37 s vs 143 s boot; arm64 0.28 s vs 29 s).
+  (x86 fork 0.37 s vs 143 s boot; arm64 0.28 s vs 29 s). VZ (macOS guests, [#72]):
+  `save_state stop=true` + APFS clone `--same-mac` + `--restore`, about 6 s in all; a VZ state
+  restores only into a guest with the MAC it was saved with.
 - **Cross-OS user mode** `vm.xnu` / `apps/cx-darwin` ([#64]): runs cx-built macOS x86_64 programs on
   Linux x86_64 with no VM, via Linux Syscall User Dispatch and Darwin syscall translation
   (186/193 checks). Cheaper than plan V5 (tape-based xlate) for the macOS CI cells.
@@ -100,7 +102,9 @@ PR, so this stays a description of the system as it is, not a history.
 - `cx-qemu` (`apps/cx-qemu/cx-qemu.cx`, `cqvirt.cx`, `cqmac.cx`; `cqfw.cx` in [#53]): run / mcp /
   selftest / macos run|mcp|clone.
 - `cxq-runner` (`apps/cxq-runner`, main): a fresh VM per GitHub job, JIT runner config, in-VM fork
-  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#68];
+  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#68]; the
+  macOS runner image runs `guest/cxqjob-mac.cx` (job agent: job disk in, CXQ-RUNNER-* markers out,
+  `cxq.x64=1` = the x64 runner under Rosetta) ([#72]);
   adoption order in section 6a.
 - `cx-ctr` (`apps/cx-ctr` + `pkgs/ctr`, [#56]): OCI pull, layer store, Linux namespaces and cgroups
   runtime (container track C0/C1); on macOS and Windows it will run inside a small cx-qemu Linux VM.
@@ -185,6 +189,9 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | VNC / RFB | remote screen protocol (RFB is its wire format); also served to browsers |
 | runner / cxq-runner | GitHub Actions runner in a fresh VM per job |
 | fork guard | in-VM hook that refuses pull_request jobs (untrusted code) |
+| job disk | a raw disk holding the job's newc archive (JIT config, fork-guard policy, cmdline), for guests with no kernel command line (macOS, Windows) |
+| job agent | the in-guest program that takes the job disk, starts the runner and stops the VM: `cxrinit` (Linux), `cxqjob-mac` (macOS) |
+| newc | the cpio archive format ("070701" headers) used for initramfs and the job disk |
 | OCI | Open Container Initiative: container image and runtime formats |
 | cx-ctr | cx container tool (OCI pull, namespaces, cgroups) |
 | sandbox / S0-S3 | isolation tiers of section 5a: process sandbox, container, micro-VM, full VM |
@@ -231,16 +238,16 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 
 | Feature | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022, 10 s ([#29]) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 HVF boots Ubuntu on M4 in 0.12 s ([#24]) · 🟡 VZ ([#34]) | 🟡 Windows 11 kernel reaches Setup on KVM accel via the cx UEFI PC ([#53]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots macOS 26 headless on the M4 Pro, manual run 2026-12-18 ([#34]) | 🟡 Rosetta installed in the macOS arm64 guest ([#34]); no x86_64 job run yet |
+| Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022, 10 s ([#29]) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 HVF boots Ubuntu on M4 in 0.12 s ([#24]) · 🟡 VZ ([#34]) | 🟡 Windows 11 kernel reaches Setup on KVM accel via the cx UEFI PC ([#53]) | ⬜ V4: arm64 UEFI | ✅ VZ boots macOS 26 headless on the M4 Pro ([#34]; manual run 2026-12-18; vm.vz unit checks in [vm-kvm][vmkvm]) | 🟡 Rosetta in the macOS arm64 guest: x86_64 system programs, the x64 actions runner and cx-built osx/x86_64 programs (cx v0.5.137: check-cqcu 63/63, check-vz 21/21) run (manual run 2026-12-18, [#72]) |
 | Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) | ✅ vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel: `run --arch arm64 --accel soft` ([vm-kvm][vmkvm], [#39]); unit checks on 5 host types | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
 | Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | ⬜ cx-darwin arm64 | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 186/193 checks ([branch][cxdarwin]) |
-| KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | ⬜ | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
-| Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent in the VM: tree, find, invoke, set_value/get_value on TextEdit; Accessibility granted with no owner input; schema check covers qax ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
-| Computer-use v2 (Unicode, clipboard, drag, recording) | 🟡 [#30] merged; its KVM-accel desktop e2e passed on the PR, main run pending ([vm-kvm][vmkvm]) | 🟡 v1 tools green on arm64; v2 tools not exercised there yet ([#30], [#43]) | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); no Windows VM yet | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | 🟡 all v2 tools in the VM: Chinese/emoji typing and paste (CGEvent Unicode), clipboard round trip, drag, holds, key_down/up, screen_diff, screen_stable, recording ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
-| VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | ⬜ | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
-| Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) · 🟡 soft CPU: snapshot 259 ms, fork 373 ms vs 143 s boot; copy-on-write fork disks ([#55], [SNAPSHOTS.md](SNAPSHOTS.md)) | 🟡 KVM accel ([#54] merged; nested e2e nightly) · 🟡 soft CPU (vm.virtsoft): snapshot 282 ms, fork 284 ms vs 29 s boot, CoW fork disks ([#55]) | ⬜ UEFI PC state (after [#53]) | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]); fork timing not measured yet | 🟡 same VM as macOS arm64 |
-| Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | 🟡 APFS clone of a UTM bundle; `reset_password` makes a per-clone admin (password only in the host-side guest.secret), root agent for exec; image archived on the owner's disk ([#34]) | 🟡 same image as macOS arm64 |
-| One-job GitHub runner | ✅ selftest on main ([cxq-runner][cxqr]) + e2e in a private test repo ([#45]) | 🟡 target profile ([#45]); board on HVF in [#24] | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix; cx-darwin covers checks meanwhile |
+| KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | ⬜ | ⬜ | ✅ VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]; manual run 2026-12-18; rfb.client checks in [vm-kvm][vmkvm]) | 🟡 same VM as macOS arm64 |
+| Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | ✅ AX agent in the VM: tree, find, invoke, set_value/get_value on TextEdit; Accessibility granted with no owner input ([#34]; manual run 2026-12-18; qax role table in the a11y schema check) | 🟡 same VM as macOS arm64 |
+| Computer-use v2 (Unicode, clipboard, drag, recording) | 🟡 [#30] merged; its KVM-accel desktop e2e passed on the PR, main run pending ([vm-kvm][vmkvm]) | 🟡 v1 tools green on arm64; v2 tools not exercised there yet ([#30], [#43]) | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); no Windows VM yet | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | ✅ all v2 tools in the VM: Chinese/emoji typing and paste (CGEvent Unicode), clipboard round trip, drag, holds, key_down/up, screen_diff, screen_stable, recording ([#34]; manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
+| VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | ⬜ | ⬜ | ✅ Apple VNC + Screen Sharing ([#34]; manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
+| Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) · 🟡 soft CPU: snapshot 259 ms, fork 373 ms vs 143 s boot; copy-on-write fork disks ([#55], [SNAPSHOTS.md](SNAPSHOTS.md)) | 🟡 KVM accel ([#54] merged; nested e2e nightly) · 🟡 soft CPU (vm.virtsoft): snapshot 282 ms, fork 284 ms vs 29 s boot, CoW fork disks ([#55]) | ⬜ UEFI PC state (after [#53]) | ⬜ | 🟡 fork = save_state stop=true (1.9 s) + clone --same-mac (0.7 s) + run --restore (3.0 s), app state intact ([#72]; manual run 2026-12-18 on a 6 GiB guest) | 🟡 same VM as macOS arm64 |
+| Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | ✅ APFS clone of a UTM bundle; `reset_password` makes a per-clone admin (password only in the host-side guest.secret), root agent for exec; image archived on the owner's disk ([#34]; manual run 2026-12-18) | 🟡 same image as macOS arm64 |
+| One-job GitHub runner | ✅ selftest on main ([cxq-runner][cxqr]) + e2e in a private test repo ([#45]) | 🟡 target profile ([#45]); board on HVF in [#24] | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | 🟡 runner image (actions runner 2.339.1, user runner, fork guard, `guest/cxqjob-mac.cx` job agent): selftest job from a job disk, boot to halt in 47 s on the M4 Pro (manual run 2026-12-18, [#72]) | 🟡 same image, `cxq.x64=1`: the x64 actions runner under Rosetta, selftest boot to halt in 35 s (manual run 2026-12-18, [#72]); cx v0.5.137 osx/x86_64 programs run there |
 
 Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, and landing the open
 PRs (section 6) so that 🟡 cells can turn ✅.
@@ -385,6 +392,7 @@ each stage.
 [#30]: https://github.com/partnernetsoftware/cx-pkgs/pull/30
 [#31]: https://github.com/partnernetsoftware/cx-pkgs/pull/31
 [#34]: https://github.com/partnernetsoftware/cx-pkgs/pull/34
+[#72]: https://github.com/partnernetsoftware/cx-pkgs/pull/72
 [#39]: https://github.com/partnernetsoftware/cx-pkgs/pull/39
 [#40]: https://github.com/partnernetsoftware/cx-pkgs/pull/40
 [#45]: https://github.com/partnernetsoftware/cx-pkgs/pull/45
