@@ -4,7 +4,7 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`mail.smtp`](#mailsmtp) | `#pragma cx use mail.smtp` | 0.1.0 | http.tlsconn,http.x509chain,http.httperr,crypto.b64,sysx.net | `pkgs/mail/check-smtp.cx` | SMTP submission client (AUTH LOGIN, plaintext/STARTTLS/implicit TLS, dot-stuffing) |
+| [`mail.smtp`](#mailsmtp) | `#pragma cx use mail.smtp` | 0.1.1 | http.tlsconn,http.x509chain,http.httperr,crypto.b64,sysx.net | `pkgs/mail/check-smtp.cx` | SMTP submission client (AUTH LOGIN, plaintext/STARTTLS/implicit TLS, dot-stuffing) |
 
 ## mail.smtp
 
@@ -51,7 +51,7 @@ base64(s) + CRLF, as AUTH LOGIN challenges expect.  Returns length or HC_ETOO_LA
 int smtp_open(SmtpConn *c, const char *host, int port, int mode, const char *ca_pem_path, long timeout_ms, char *err, long errcap)
 ```
 
-[source](../../../pkgs/mail/smtp.cx#L259)
+[source](../../../pkgs/mail/smtp.cx#L261)
 
 ### smtp_auth_login
 
@@ -59,7 +59,7 @@ int smtp_open(SmtpConn *c, const char *host, int port, int mode, const char *ca_
 int smtp_auth_login(SmtpConn *c, const char *user, const char *pass, char *err, long errcap)
 ```
 
-[source](../../../pkgs/mail/smtp.cx#L300)
+[source](../../../pkgs/mail/smtp.cx#L302)
 
 ### smtp_send_multi
 
@@ -67,7 +67,7 @@ int smtp_auth_login(SmtpConn *c, const char *user, const char *pass, char *err, 
 int smtp_send_multi(SmtpConn *c, const char *from, const char *const *rcpts, int nrcpt, const char *msg, long msglen, char *err, long errcap)
 ```
 
-[source](../../../pkgs/mail/smtp.cx#L316)
+[source](../../../pkgs/mail/smtp.cx#L318)
 
 ### smtp_close
 
@@ -75,7 +75,7 @@ int smtp_send_multi(SmtpConn *c, const char *from, const char *const *rcpts, int
 void smtp_close(SmtpConn *c)
 ```
 
-[source](../../../pkgs/mail/smtp.cx#L358)
+[source](../../../pkgs/mail/smtp.cx#L360)
 
 ### Constants and types
 

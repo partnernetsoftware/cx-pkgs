@@ -4,7 +4,7 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`dbus.dbus`](#dbusdbus) | `#pragma cx use dbus.dbus` | 0.1.0 | sys.net,sys.fs,sys.io,sys.time,sys.env | `pkgs/dbus/check-dbus.cx` | D-Bus client over unix sockets: SASL EXTERNAL, Hello, method calls with basic-type args, marshalled reply reader (cx-qemu AT-SPI) |
+| [`dbus.dbus`](#dbusdbus) | `#pragma cx use dbus.dbus` | 0.1.1 | sys.net,sys.fs,sys.io,sys.time,sys.env | `pkgs/dbus/check-dbus.cx` | D-Bus client over unix sockets: SASL EXTERNAL, Hello, method calls with basic-type args, marshalled reply reader (cx-qemu AT-SPI) |
 
 ## dbus.dbus
 
@@ -155,7 +155,7 @@ int dbu_connect(dbu_conn *c, const char *address)
 Connect to ADDRESS ("unix:path=..."; the first unix:path entry of a ';' list), authenticate
 with EXTERNAL as the caller's uid, and say Hello.
 
-[source](../../../pkgs/dbus/dbus.cx#L549)
+[source](../../../pkgs/dbus/dbus.cx#L551)
 
 ### dbu_close
 
@@ -163,7 +163,7 @@ with EXTERNAL as the caller's uid, and say Hello.
 void dbu_close(dbu_conn *c)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L595)
+[source](../../../pkgs/dbus/dbus.cx#L597)
 
 ### Constants and types
 
