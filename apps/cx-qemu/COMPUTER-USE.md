@@ -118,4 +118,7 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
   low-latency binary stream for agents (dirty rectangles out, input in) on a socket.
 - Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
 - macOS guests (`cx-qemu macos mcp`, AX accessibility in `guest/qax.cx`) follow the same schema;
-  their MCP server has the v1 tools so far (no clipboard, drag or recording yet).
+  their MCP server (`cqmac.cx`) has the same v2 tools. Differences: shortcuts use `cmd`
+  (`cmd+v`, `cmd+space`); `type` method unicode posts CGEvent Unicode key events from the agent
+  (`guest/qmin.cx`, needs the Accessibility grant), paste uses the general pasteboard then cmd+v;
+  there is no `serial_log`, `wait_for` has no `serial`, and `snapshot` is `save_state` (VZ).
