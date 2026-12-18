@@ -27,11 +27,11 @@ its examples run in CI with `cx test skills/write-cx/examples`.
 
 ## API reference
 
-[`docs/api/`](docs/api/README.md) is the API reference for `std/` and `pkgs/`: one Markdown page per
-package plus `docs/api/index.tsv`, the index openc99.com/docs searches. It is generated from the
-sources: a function's doc is the comment block directly above its definition, its first sentence
-the summary. After changing an API run `cx tools/gen-api-docs.cx -- --write`; CI (tests-wired)
-runs `--check` and fails on drift.
+The API reference for `std/` and `pkgs/` is published at openc99.com/docs. It is generated from
+the sources: a function's doc is the comment block directly above its definition, its first
+sentence the summary. `cx tools/gen-api-docs.cx -- --write` writes it locally into `docs/api/`
+(one Markdown page per package plus `docs/api/index.tsv`, the search index). `docs/api/` is not
+committed, so pull requests never conflict on it; CI runs the generator on every change.
 
 ## Fact table and verification
 
