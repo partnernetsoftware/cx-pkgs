@@ -4,7 +4,7 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
-| [`dbus.dbus`](#dbusdbus) | `#pragma cx use dbus.dbus` | 0.1.1 | sys.net,sys.fs,sys.io,sys.time,sys.env | `pkgs/dbus/check-dbus.cx` | D-Bus client over unix sockets: SASL EXTERNAL, Hello, method calls with basic-type args, marshalled reply reader (cx-qemu AT-SPI) |
+| [`dbus.dbus`](#dbusdbus) | `#pragma cx use dbus.dbus` | 0.1.2 | sys.net,sys.fs,sys.io,sys.time,sys.env | `pkgs/dbus/check-dbus.cx` | D-Bus client over unix sockets: SASL EXTERNAL, Hello, method calls with basic-type args, marshalled reply reader (cx-qemu AT-SPI) |
 
 ## dbus.dbus
 
@@ -20,7 +20,7 @@ void dbu_msg_free(dbu_msg *m)
 
 Free a received message.
 
-[source](../../../pkgs/dbus/dbus.cx#L202)
+[source](../../../pkgs/dbus/dbus.cx#L206)
 
 ### dbu_r_init
 
@@ -28,7 +28,7 @@ Free a received message.
 void dbu_r_init(const dbu_msg *m, dbu_rd *r)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L208)
+[source](../../../pkgs/dbus/dbus.cx#L212)
 
 ### dbu_r_ok
 
@@ -36,7 +36,7 @@ void dbu_r_init(const dbu_msg *m, dbu_rd *r)
 int dbu_r_ok(const dbu_rd *r)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L216)
+[source](../../../pkgs/dbus/dbus.cx#L220)
 
 ### dbu_r_u8
 
@@ -44,7 +44,7 @@ int dbu_r_ok(const dbu_rd *r)
 int dbu_r_u8(dbu_rd *r)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L239)
+[source](../../../pkgs/dbus/dbus.cx#L243)
 
 ### dbu_r_u32
 
@@ -52,7 +52,7 @@ int dbu_r_u8(dbu_rd *r)
 uint32_t dbu_r_u32(dbu_rd *r)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L244)
+[source](../../../pkgs/dbus/dbus.cx#L248)
 
 ### dbu_r_i32
 
@@ -60,7 +60,7 @@ uint32_t dbu_r_u32(dbu_rd *r)
 int32_t dbu_r_i32(dbu_rd *r)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L249)
+[source](../../../pkgs/dbus/dbus.cx#L253)
 
 ### dbu_r_u64
 
@@ -68,7 +68,7 @@ int32_t dbu_r_i32(dbu_rd *r)
 uint64_t dbu_r_u64(dbu_rd *r)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L251)
+[source](../../../pkgs/dbus/dbus.cx#L255)
 
 ### dbu_r_str
 
@@ -78,7 +78,7 @@ const char *dbu_r_str(dbu_rd *r, long *n)
 
 A string (s, o): pointer into the message (NUL-terminated), length in *N; "" when malformed.
 
-[source](../../../pkgs/dbus/dbus.cx#L257)
+[source](../../../pkgs/dbus/dbus.cx#L261)
 
 ### dbu_r_sig
 
@@ -88,7 +88,7 @@ const char *dbu_r_sig(dbu_rd *r)
 
 A signature (g): pointer into the message.
 
-[source](../../../pkgs/dbus/dbus.cx#L270)
+[source](../../../pkgs/dbus/dbus.cx#L274)
 
 ### dbu_r_array
 
@@ -98,7 +98,7 @@ void dbu_r_array(dbu_rd *r, int elem, long *end)
 
 Start an array whose elements have signature starting with ELEM: *END gets the end offset.
 
-[source](../../../pkgs/dbus/dbus.cx#L291)
+[source](../../../pkgs/dbus/dbus.cx#L295)
 
 ### dbu_r_more
 
@@ -106,7 +106,7 @@ Start an array whose elements have signature starting with ELEM: *END gets the e
 int dbu_r_more(const dbu_rd *r, long end)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L301)
+[source](../../../pkgs/dbus/dbus.cx#L305)
 
 ### dbu_r_struct
 
@@ -114,7 +114,7 @@ int dbu_r_more(const dbu_rd *r, long end)
 void dbu_r_struct(dbu_rd *r)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L303)
+[source](../../../pkgs/dbus/dbus.cx#L307)
 
 ### dbu_r_variant
 
@@ -124,7 +124,7 @@ const char *dbu_r_variant(dbu_rd *r)
 
 A variant: its signature (pointer into the message); the value follows.
 
-[source](../../../pkgs/dbus/dbus.cx#L306)
+[source](../../../pkgs/dbus/dbus.cx#L310)
 
 ### dbu_r_skip
 
@@ -134,7 +134,7 @@ void dbu_r_skip(dbu_rd *r, const char *sig)
 
 Skip one value of each complete type in SIG.
 
-[source](../../../pkgs/dbus/dbus.cx#L328)
+[source](../../../pkgs/dbus/dbus.cx#L332)
 
 ### dbu_call
 
@@ -144,7 +144,7 @@ int dbu_call(dbu_conn *c, dbu_msg *reply, const char *dest, const char *path, co
 
 Call METHOD and wait for its reply (see the header).
 
-[source](../../../pkgs/dbus/dbus.cx#L537)
+[source](../../../pkgs/dbus/dbus.cx#L541)
 
 ### dbu_connect
 
@@ -155,7 +155,7 @@ int dbu_connect(dbu_conn *c, const char *address)
 Connect to ADDRESS ("unix:path=..."; the first unix:path entry of a ';' list), authenticate
 with EXTERNAL as the caller's uid, and say Hello.
 
-[source](../../../pkgs/dbus/dbus.cx#L551)
+[source](../../../pkgs/dbus/dbus.cx#L555)
 
 ### dbu_close
 
@@ -163,7 +163,7 @@ with EXTERNAL as the caller's uid, and say Hello.
 void dbu_close(dbu_conn *c)
 ```
 
-[source](../../../pkgs/dbus/dbus.cx#L597)
+[source](../../../pkgs/dbus/dbus.cx#L601)
 
 ### Constants and types
 
