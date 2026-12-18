@@ -1,0 +1,254 @@
+#pragma cx module virthvf
+/* pkgs/vm/virthvf.cx -- Hypervisor.framework accelerator for the arm64 virt machine (vm.virthvf).
+ *
+ * Implements the vma_accel interface of vm.virt over vm.hvf on Apple silicon: one vCPU, the
+ * framework's GICv3 (macOS 15+) at VMA_GICD / VMA_GICR, guest RAM mapped as given, MMIO data
+ * aborts decoded from the syndrome (loads completed on the next run), PSCI 0.2/1.0 over HVC
+ * (VERSION, FEATURES, AFFINITY_INFO, MIGRATE_INFO_TYPE, SYSTEM_OFF -> VMA_X_POWEROFF,
+ * SYSTEM_RESET -> VMA_X_RESET; anything else NOT_SUPPORTED), trapped system registers (reads
+ * as zero, writes ignored), WFI (the host sleeps until the virtual timer deadline, at most one
+ * tick) and a kicker thread that makes hv_vcpu_run return every VMHV_TICK_MS. Written from the
+ * Hypervisor.framework headers, the Arm ARM (ESR_EL2 ISS encodings) and Arm DEN0022 (PSCI).
+ * No QEMU code (cx-qemu plan 7.5). Guest dirty tracking is not offered by the framework: dirty()
+ * reports every page dirty.
+ *
+ *   int  vmhv_open(vmhv_hvf *h, vma_accel *a)   VM, GICv3, vCPU (on this thread); fills A
+ * A failure leaves the step and errno in a->why; vmhv_open closes what it opened. The program
+ * needs the com.apple.security.hypervisor entitlement (-EPERM without). */
+#pragma cx use vm.hvf
+#pragma cx use vm.virt
+
+enum { VMHV_TICK_MS = 20, VMHV_MAX_SLOTS = 8 };
+
+typedef struct vmhv_hvf {
+    vmh_vm vm;
+    vmh_vcpu cpu;
+    vmh_kicker kick;
+    vma_accel *a;
+    uint64_t slot_n[VMHV_MAX_SLOTS];
+    vmh_mmio ld;          /* MMIO load waiting for the machine's data */
+    int ld_pending;
+    unsigned char data[8];
+    long wfi, vtimer, sysreg;
+} vmhv_hvf;
+
+static int vmhv_fail(vmhv_hvf *h, const char *step, int r) {
+    snprintf(h->a->why, sizeof h->a->why, "%s: %s", step, strerror(-r));
+    return r;
+}
+
+static int vmhv_map(void *ud, int slot, uint64_t gpa, void *host, uint64_t n, int log_dirty) {
+    vmhv_hvf *h = (vmhv_hvf *)ud;
+    int r;
+    (void)log_dirty;
+    if (slot < 0 || slot >= VMHV_MAX_SLOTS) return -EINVAL;
+    r = vmh_map(&h->vm, host, gpa, (n + 0x3fff) & ~0x3fffULL, VMH_MEM_RWX);
+    if (r < 0) return vmhv_fail(h, "hv_vm_map", r);
+    h->slot_n[slot] = n;
+    return 0;
+}
+
+static int vmhv_dirty(void *ud, int slot, uint64_t *bitmap, long words) {
+    vmhv_hvf *h = (vmhv_hvf *)ud;
+    long pages, i;
+    if (slot < 0 || slot >= VMHV_MAX_SLOTS || !bitmap) return -EINVAL;
+    pages = (long)(h->slot_n[slot] >> 12);
+    for (i = 0; i < words; i++) {
+        long left = pages - i * 64;
+        bitmap[i] = left >= 64 ? ~0ULL : left > 0 ? (1ULL << left) - 1 : 0;
+    }
+    return 0;
+}
+
+static int vmhv_spi(void *ud, int spi, int level) {
+    vmhv_hvf *h = (vmhv_hvf *)ud;
+    return vmh_gic_spi(&h->vm, (uint32_t)(32 + spi), level);
+}
+
+static int vmhv_set_reg(void *ud, int reg, uint64_t v) {
+    vmhv_hvf *h = (vmhv_hvf *)ud;
+    if (reg >= VMA_R_X0 && reg <= 30) return vmh_set_reg(&h->cpu, VMH_REG_X0 + reg, v);
+    if (reg == VMA_R_SP) return vmh_set_sys_reg(&h->cpu, VMH_SYSREG_SP_EL1, v);
+    if (reg == VMA_R_PC) return vmh_set_reg(&h->cpu, VMH_REG_PC, v);
+    if (reg == VMA_R_PSTATE) return vmh_set_reg(&h->cpu, VMH_REG_CPSR, v);
+    return -EINVAL;
+}
+
+/* PSCI over HVC: function id in x0, result in x0. 1 when the guest asked to stop (E filled). */
+static int vmhv_psci(vmhv_hvf *h, vma_exit *e) {
+    uint64_t fn = 0, a1 = 0, ret;
+    vmh_get_reg(&h->cpu, VMH_REG_X0, &fn);
+    vmh_get_reg(&h->cpu, VMH_REG_X0 + 1, &a1);
+    fn &= 0xffffffffULL;
+    switch (fn) {
+    case 0x84000000: ret = 0x00010000; break;                          /* PSCI_VERSION: 1.0 */
+    case 0x84000008: e->kind = VMA_X_POWEROFF; e->detail = fn; return 1; /* SYSTEM_OFF */
+    case 0x84000009: e->kind = VMA_X_RESET; e->detail = fn; return 1;    /* SYSTEM_RESET */
+    case 0x84000004: case 0xc4000004:                                   /* AFFINITY_INFO */
+        ret = (a1 & 0xffffff) == 0 ? 0 /* ON */ : (uint64_t)-2;
+        break;
+    case 0x84000006: ret = 2; break;                                    /* MIGRATE_INFO_TYPE: none */
+    case 0x8400000a:                                                    /* PSCI_FEATURES */
+        a1 &= 0xffffffffULL;
+        ret = (a1 == 0x84000000 || a1 == 0x84000008 || a1 == 0x84000009 || a1 == 0x84000004 ||
+               a1 == 0xc4000004 || a1 == 0x84000006 || a1 == 0x8400000a) ? 0 : (uint64_t)-1;
+        break;
+    default: ret = (uint64_t)-1; break;                                 /* NOT_SUPPORTED */
+    }
+    vmh_set_reg(&h->cpu, VMH_REG_X0, ret);
+    return 0;
+}
+
+/* WFI/WFE: sleep until the virtual timer deadline, at most one tick. */
+static void vmhv_wait(vmhv_hvf *h) {
+    uint64_t ctl = 0, cval = 0, now = 0, ns = (uint64_t)VMHV_TICK_MS * 1000000ULL;
+    if (vmh_get_sys_reg(&h->cpu, VMH_SYSREG_CNTV_CTL_EL0, &ctl) == 0 && (ctl & 3) == 1 &&
+        vmh_get_sys_reg(&h->cpu, VMH_SYSREG_CNTV_CVAL_EL0, &cval) == 0 && vmh_vcount(&h->cpu, &now) == 0) {
+        if (cval <= now) return;
+        if (vmh_ticks_ns(cval - now) < ns) ns = vmh_ticks_ns(cval - now);
+    }
+    if (ns >= 1000) vmh_usleep((uint32_t)(ns / 1000));
+}
+
+static int vmhv_run(void *ud, vma_exit *e) {
+    vmhv_hvf *h = (vmhv_hvf *)ud;
+    uint64_t esr, v;
+    int r, reason, ec;
+    if (h->ld_pending) {
+        uint64_t x = 0;
+        memcpy(&x, h->data, (size_t)h->ld.size);
+        h->ld_pending = 0;
+        r = vmh_mmio_load_done(&h->cpu, &h->ld, x);
+        if (r < 0) return vmhv_fail(h, "mmio load", r);
+    }
+    if (!h->kick.on) {
+        r = vmh_kicker_start(&h->kick, &h->cpu, VMHV_TICK_MS * 1000);
+        if (r < 0) return vmhv_fail(h, "kicker thread", r);
+    }
+    r = vmh_run(&h->cpu);
+    if (r < 0) return vmhv_fail(h, "hv_vcpu_run", r);
+    reason = vmh_exit_reason(&h->cpu);
+    memset(e, 0, sizeof *e);
+    if (reason == VMH_EXIT_CANCELED) {
+        e->kind = VMA_X_TICK;
+        return 0;
+    }
+    if (reason == VMH_EXIT_VTIMER) {
+        /* With the framework GIC the timer PPI is delivered by the GIC; unmask and go on. */
+        h->vtimer++;
+        vmh_vtimer_mask(&h->cpu, 0);
+        e->kind = VMA_X_TICK;
+        return 0;
+    }
+    if (reason != VMH_EXIT_EXCEPTION) {
+        e->kind = VMA_X_ERROR;
+        snprintf(h->a->why, sizeof h->a->why, "hv exit reason %d", reason);
+        return 0;
+    }
+    esr = vmh_exit_syndrome(&h->cpu);
+    ec = vmh_esr_class(esr);
+    e->detail = esr;
+    if (ec == VMH_EC_DABT_LOW) {
+        vmh_mmio m;
+        if (vmh_mmio_decode(esr, &m) < 0) {
+            e->kind = VMA_X_ERROR;
+            snprintf(h->a->why, sizeof h->a->why, "data abort without ISV at 0x%llx (esr 0x%llx)",
+                     (unsigned long long)vmh_exit_pa(&h->cpu), (unsigned long long)esr);
+            return 0;
+        }
+        e->kind = VMA_X_MMIO;
+        e->addr = vmh_exit_pa(&h->cpu);
+        e->len = m.size;
+        e->wr = m.write;
+        e->data = h->data;
+        memset(h->data, 0, sizeof h->data);
+        if (m.write) {
+            r = vmh_mmio_store_value(&h->cpu, &m, &v);
+            if (r == 0) r = vmh_skip(&h->cpu);
+            if (r < 0) return vmhv_fail(h, "mmio store", r);
+            memcpy(h->data, &v, 8);
+        } else {
+            h->ld = m;
+            h->ld_pending = 1;
+        }
+        return 0;
+    }
+    if (ec == VMH_EC_HVC64) {
+        if (vmhv_psci(h, e)) return 0;
+        e->kind = VMA_X_TICK;
+        return 0;
+    }
+    if (ec == VMH_EC_SMC64) {
+        vmh_skip(&h->cpu);
+        if (vmhv_psci(h, e)) return 0;
+        e->kind = VMA_X_TICK;
+        return 0;
+    }
+    if (ec == VMH_EC_SYSREG) {
+        int rt = (int)((esr >> 5) & 0x1f);
+        h->sysreg++;
+        if ((esr & 1) && rt != 31) vmh_set_reg(&h->cpu, VMH_REG_X0 + rt, 0); /* read: RAZ */
+        vmh_skip(&h->cpu);
+        e->kind = VMA_X_TICK;
+        return 0;
+    }
+    if (ec == VMH_EC_WFX) {
+        h->wfi++;
+        vmh_skip(&h->cpu);
+        if (!(esr & 1)) vmhv_wait(h); /* WFI; WFE just yields */
+        e->kind = VMA_X_TICK;
+        return 0;
+    }
+    e->kind = VMA_X_ERROR;
+    {
+        uint64_t pc = 0;
+        vmh_get_reg(&h->cpu, VMH_REG_PC, &pc);
+        snprintf(h->a->why, sizeof h->a->why, "unhandled exception class 0x%x (esr 0x%llx, pc 0x%llx)", ec,
+                 (unsigned long long)esr, (unsigned long long)pc);
+    }
+    return 0;
+}
+
+static void vmhv_close(void *ud) {
+    vmhv_hvf *h = (vmhv_hvf *)ud;
+    vmh_kicker_stop(&h->kick);
+    vmh_vcpu_close(&h->cpu);
+    vmh_close(&h->vm);
+}
+
+/* Open Hypervisor.framework with one vCPU and its GICv3 at the machine's addresses; point A at it.
+   0, or -errno with the failing step in a->why (-ENOSYS off macOS arm64, -EPERM unsigned,
+   -EOPNOTSUPP before macOS 15: no framework GIC). Call on the thread that will run the guest. */
+int vmhv_open(vmhv_hvf *h, vma_accel *a) {
+    int r;
+    memset(h, 0, sizeof *h);
+    memset(a, 0, sizeof *a);
+    h->a = a;
+    a->ud = h;
+    a->name = "hvf";
+    a->map = vmhv_map;
+    a->dirty = vmhv_dirty;
+    a->spi = vmhv_spi;
+    a->set_reg = vmhv_set_reg;
+    a->run = vmhv_run;
+    a->close = vmhv_close;
+    r = vmh_open(&h->vm);
+    if (r < 0) {
+        vmhv_fail(h, r == -EPERM ? "hv_vm_create (sign with com.apple.security.hypervisor)" : "hv_vm_create", r);
+        return r;
+    }
+    r = vmh_gic_create(&h->vm, VMA_GICD, VMA_GICR);
+    if (r < 0) {
+        vmhv_fail(h, "hv_gic_create", r);
+        vmh_close(&h->vm);
+        return r;
+    }
+    r = vmh_vcpu_create(&h->vm, &h->cpu);
+    if (r == 0) r = vmh_set_sys_reg(&h->cpu, VMH_SYSREG_MPIDR_EL1, 0x80000000ULL); /* Aff0 0, RES1 */
+    if (r < 0) {
+        vmhv_fail(h, "hv_vcpu_create", r);
+        vmhv_close(h);
+        return r;
+    }
+    return 0;
+}
