@@ -155,6 +155,15 @@ cxq-runner pool --repo OWNER/NAME --token-file ~/.config/cxq-runner/token \
   Idle slots start longest-idle first, and when the first one does not fit, the ones behind it
   wait too, so a large VM is not starved by small ones. A target whose VM alone exceeds the budget
   is refused at start. On the 24 GiB M4 Pro: `--max-mem 18432` leaves about 6 GiB for macOS.
+- Host first (the pool shares the Mac with the host runners, which come first):
+  `--yield-to PATTERN [--yield-max N]` starts no new slot while `pgrep -f PATTERN` finds another
+  process (e.g. `Runner.Worker` of a host runner) and N (default 1) cxq slots are already running;
+  `--min-free-mb MB` holds new slots while the image volume or `$HOME` has less free space;
+  `--pause-file F` holds new slots while F exists (an operator or a host-runner hook can create it).
+  The pool prints `pool: holding new jobs: REASON` / `pool: resuming new jobs` when this changes.
+- A slot whose job fails within 60 s (API, host or VM start error, e.g. the Mac's 2-VM limit) waits
+  1, 2, 4, 8, then 16 minutes before it registers another runner; a longer job resets the wait.
+- A runner interrupted by SIGTERM/SIGINT after it started is removed from GitHub (404 = already gone).
 - At most 2 `macos-vz` slots in all: Virtualization.framework runs at most two macOS guests at once
   (the macOS licence allows two extra instances per Mac); more is refused at start.
 - The image SHA-256 for the facts is computed once per golden image at pool start (a macOS image
@@ -209,6 +218,8 @@ pool stops refilling and waits for the running jobs, so give it `ExitTimeOut`):
     <string>--targets</string><string>/Users/cxq/cxq/targets.tsv</string>
     <string>--slots-per-target</string><string>lnx-arm64=2,lnx-x64=1,win-x64=1,win-arm64=1,osx-arm64=1,osx-x64=1</string>
     <string>--max-mem</string><string>18432</string>
+    <string>--yield-to</string><string>Runner.Worker</string>
+    <string>--min-free-mb</string><string>61440</string>
     <string>--cx-qemu</string><string>/usr/local/bin/cx-qemu</string>
     <string>--facts</string><string>/Users/cxq/cxq/facts.tsv</string>
     <string>--keep-logs</string><string>/Users/cxq/cxq/logs</string>

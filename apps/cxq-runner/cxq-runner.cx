@@ -14,6 +14,7 @@
  *              [--policy FILE] [--facts FILE] [--keep-logs DIR] [--cx-qemu PATH] [--no-clone] [--dry-run]
  *   cxq-runner pool (--slots N | --targets FILE (--slots-per-target T=N,... | --target T[:N]...))
  *              [--max-mem MB] [--mem-overhead MB] [--tap-prefix P] [--jobs M] [--health FILE]
+ *              [--yield-to PATTERN] [--yield-max N] [--min-free-mb MB] [--pause-file F]
  *              ...once options without --slot/--tap...
  *   cxq-runner targets --targets FILE          (parse, check and print the target profiles)
  *   cxq-runner initrd --initrd BASE.cpio --jitconfig-file F --repo R [--policy FILE] --out FILE
@@ -76,12 +77,13 @@ typedef struct {
     int nlabels;
     const char *kernel, *initrd, *rootfs, *tap, *policy, *facts, *keep_logs, *cxqemu, *dns;
     const char *image_sha, *tap_prefix, *id, *resolv, *health;
+    const char *pause_file, *yield_to;         /* pool: host-first rules */
     const char *targets, *net, *accel, *spt;   /* --targets FILE, --net, --accel, --slots-per-target */
     const char *tspec[CQR_MAXTGT];             /* --target T (once) or T[:N] (pool), repeatable */
     int ntspec;
     int slot, slots, jobs, dry_run, no_clone;
     int mem_set, timeout_set, tap_prefix_set;  /* given on the command line (they override profiles) */
-    long mem, timeout, cpus, max_mem, mem_overhead;
+    long mem, timeout, cpus, max_mem, mem_overhead, min_free_mb, yield_max;
 } cqr_opts;
 
 static cqr_opts cqr_o;
@@ -112,7 +114,8 @@ static int cqr_usage(void) {
         "                  [--tap NAME | --net user|tap] [--label L]... [--mem MB] [--cpus N] [--accel kvm|hvf|vz|soft|auto]\n"
         "                  [--timeout SEC] [--policy FILE] [--facts FILE] [--keep-logs DIR] [--cx-qemu PATH] [--no-clone] [--dry-run]\n"
         "       cxq-runner pool (--slots N | --targets FILE (--slots-per-target T=N,... | --target T[:N]...))\n"
-        "                  [--max-mem MB] [--mem-overhead MB] [--tap-prefix P] [--jobs M] [--health FILE] [once options without --slot/--tap]\n"
+        "                  [--max-mem MB] [--mem-overhead MB] [--tap-prefix P] [--jobs M] [--health FILE]\n"
+        "                  [--yield-to PATTERN] [--yield-max N] [--min-free-mb MB] [--pause-file F] [once options without --slot/--tap]\n"
         "       cxq-runner targets --targets FILE\n"
         "       cxq-runner initrd --initrd BASE.cpio --jitconfig-file F --repo R [--policy FILE] --out FILE\n"
         "options: --ca-file PEM, --jit-response FILE (offline), --name N, --dns IP, --resolv-conf FILE\n");
@@ -352,6 +355,7 @@ static int cqr_delete_runner(long id) {
     if (!cqr_token[0] && cqr_load_token() < 0) return 2;
     snprintf(url, sizeof url, CQR_API "/repos/%s/actions/runners/%ld", cqr_o.repo, id);
     if (cqr_api("DELETE", url, 0, 0, &status, &rlen) < 0) return 3;
+    if (status == 404) { printf("runner %ld is already gone from %s\n", id, cqr_o.repo); return 0; }
     if (status != 204) { cqr_api_fail("remove runner", status, rlen); return 3; }
     printf("removed runner %ld from %s\n", id, cqr_o.repo);
     return 0;
@@ -1418,6 +1422,12 @@ static int cqr_once(void) {
     printf("vm: cx-qemu rc=%d guest=%s start=%s\n", vr.qemu_rc, grc[0] ? grc : "none",
            vr.start_ms >= 0 ? "seen" : "not-seen");
     if (vr.error[0]) printf("vm: guest reported %s\n", vr.error);
+    if (vr.start_ms >= 0 && vr.interrupted && id > 0 && !cqr_o.jit_response) {
+        /* stopped while the runner listened (or mid-job): an ephemeral runner only deregisters
+           itself after a job, so remove it; GitHub refuses (422) a runner that is still busy */
+        printf("cleanup: interrupted; removing runner %ld\n", id);
+        cqr_delete_runner(id);
+    }
     if (vr.start_ms < 0 && id > 0) {
         if (cqr_o.jit_response) printf("cleanup: runner %ld never started; DELETE skipped (offline --jit-response)\n", id);
         else { printf("cleanup: runner %ld never started; removing it\n", id); cqr_delete_runner(id); }
@@ -1655,11 +1665,64 @@ static void cqr_health(const char *state, int nlive, int launched, int ended, in
     if (sy_write_file(tmp, line, n, 0644) == 0) sy_rename(tmp, cqr_o.health);
 }
 
+/* Host-first rules: the pool shares its host with other CI runners, which come first.
+   0 = a new slot may start now, else a short reason (printed when it changes). */
+static int cqr_host_busy(void) {
+    sy_spawn_t o;
+    sy_exit_t st;
+    char out[256];
+    const char *argv[5];
+    int cut = 0;
+    if (!cqr_o.yield_to) return 0;
+    argv[0] = "/usr/bin/pgrep"; argv[1] = "-f"; argv[2] = cqr_o.yield_to; argv[3] = 0;
+    sy_spawn_init(&o);
+    o.argv = (char **)argv;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_NULL;
+    if (sy_proc_run_capture(&o, out, (int)sizeof out, &cut, &st) < 0 || sy_exit_code(&st) != 0) return 0;
+    {   /* pgrep -f also matches this pool's own command line (it holds PATTERN): skip our pid */
+        long me = (long)sy_pid();
+        char *q = out, *e;
+        out[sizeof out - 1] = 0;
+        for (;;) {
+            long pid = strtol(q, &e, 10);
+            if (e == q) break;
+            if (pid > 0 && pid != me) return 1;
+            q = e;
+        }
+    }
+    return cut != 0;
+}
+
+static long cqr_free_mb(const char *path) {
+    static char dir[CQR_PATH];
+    sy_statvfs_t v;
+    char *sl;
+    snprintf(dir, sizeof dir, "%s", path);
+    if ((sl = strrchr(dir, '/')) != 0 && sl != dir) *sl = 0;
+    if (sy_statvfs(dir, &v) < 0) return -1;
+    return (long)(v.bavail * v.frsize / 1048576ULL);
+}
+
+static const char *cqr_hold_reason(int slot, int nlive) {
+    const char *home = getenv("HOME");
+    if (cqr_o.pause_file && sy_exists(cqr_o.pause_file) == 1) return "paused (--pause-file exists)";
+    if (cqr_o.min_free_mb) {
+        long f = cqr_free_mb(cqr_img(&cqr_tg[cqr_sl[slot].tg], "disk"));
+        if (f >= 0 && f < cqr_o.min_free_mb) return "low disk space on the image volume (--min-free-mb)";
+        if (home && (f = cqr_free_mb(home)) >= 0 && f < cqr_o.min_free_mb) return "low disk space in $HOME (--min-free-mb)";
+    }
+    if (cqr_o.yield_to && nlive >= cqr_o.yield_max && cqr_host_busy()) return "host runner busy (--yield-to)";
+    return 0;
+}
+
 static int cqr_pool(void) {
     static char self[CQR_PATH];
     static sy_child_t kid[CQR_MAXSLOTS];
     static int live[CQR_MAXSLOTS];
     static long started[CQR_MAXSLOTS], hold[CQR_MAXSLOTS], idle[CQR_MAXSLOTS];
+    static int fails[CQR_MAXSLOTS];
+    const char *why_last = 0;
     int s, k, nlive = 0, stopping = 0, launched = 0, rc, peak = 0, ended = 0, failed = 0;
     long running = 0, last_end = 0, last_health = 0;
     if (cqr_o.slot >= 0 || cqr_o.tap) { sy_eprintf("cxq-runner pool: --slot/--tap are per slot; use --slots/--tap-prefix\n"); return 2; }
@@ -1719,9 +1782,13 @@ static int cqr_pool(void) {
             printf("pool: slot %d job ended rc=%d after %ld s\n", s + 1, rc, (now - started[s]) / 1000);
             fflush(stdout);
             sy_proc_close(&kid[s]);
-            /* a job that failed fast (API or host error) holds its slot back so a broken setup
-               does not hammer the API */
-            hold[s] = (rc == 2 || rc == 3) && now - started[s] < 30000 ? now + 60000 : 0;
+            /* a job that failed fast (API, host or VM start error, e.g. the Mac's 2-VM limit)
+               holds its slot back so a broken setup does not hammer the API: 1, 2, 4, 8, 16 min */
+            if (rc != 0 && now - started[s] < 60000) {
+                if (fails[s] < 4) fails[s]++;
+                hold[s] = now + (60000L << (fails[s] - 1));
+                printf("pool: slot %d failed fast; retry in %ld s\n", s + 1, (hold[s] - now) / 1000);
+            } else { fails[s] = 0; hold[s] = 0; }
         }
         /* refill idle slots, the longest idle first; the first one that does not fit the memory
            budget waits, and so do the ones behind it (no overtaking: a big VM is not starved) */
@@ -1733,6 +1800,15 @@ static int cqr_pool(void) {
                 if (!live[s] && !tried[s] && now >= hold[s] && (b < 0 || idle[s] < idle[b])) b = s;
             if (b < 0) break;
             tried[b] = 1;
+            {
+                const char *why = cqr_hold_reason(b, nlive);
+                if (why != why_last) {
+                    printf("pool: %s%s\n", why ? "holding new jobs: " : "resuming new jobs", why ? why : "");
+                    fflush(stdout);
+                    why_last = why;
+                }
+                if (why) break;
+            }
             if (cqr_o.max_mem && running + cqr_sl[b].need > cqr_o.max_mem) break;
             cqr_child_argv(self, b, cqr_pargv[b], cqr_pstore[b]);
             sy_spawn_init(&o);
@@ -1868,6 +1944,7 @@ static int cqr_parse(int argc, char **argv) {
     cqr_o.tap_prefix = "cxq";
     cqr_o.resolv = "/run/systemd/resolve/resolv.conf";
     cqr_o.mem_overhead = 256;
+    cqr_o.yield_max = 1;
     cqr_o.cmd = argv[1];
     for (i = 2; i < argc; i++) {
         const char *a = argv[i], *val = i + 1 < argc ? argv[i + 1] : 0;
@@ -1902,6 +1979,10 @@ static int cqr_parse(int argc, char **argv) {
             cqr_o.accel = val;
         } else if (!strcmp(a, "--cpus")) { if (cqr_numarg(val, 1, 256, &v)) goto bad; cqr_o.cpus = v; }
         else if (!strcmp(a, "--max-mem")) { if (cqr_numarg(val, 0, 1048576 * 16, &v)) goto bad; cqr_o.max_mem = v; }
+        else if (!strcmp(a, "--pause-file")) cqr_o.pause_file = val;
+        else if (!strcmp(a, "--yield-to")) { if (!*val) goto bad; cqr_o.yield_to = val; }
+        else if (!strcmp(a, "--yield-max")) { if (cqr_numarg(val, 0, 64, &v)) goto bad; cqr_o.yield_max = v; }
+        else if (!strcmp(a, "--min-free-mb")) { if (cqr_numarg(val, 0, 1048576 * 64, &v)) goto bad; cqr_o.min_free_mb = v; }
         else if (!strcmp(a, "--mem-overhead")) { if (cqr_numarg(val, 0, 65536, &v)) goto bad; cqr_o.mem_overhead = v; }
         else if (!strcmp(a, "--policy")) cqr_o.policy = val;
         else if (!strcmp(a, "--facts")) cqr_o.facts = val;
