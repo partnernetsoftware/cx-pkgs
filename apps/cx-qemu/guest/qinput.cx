@@ -1,0 +1,283 @@
+#pragma cx module qinput
+/* apps/cx-qemu/guest/qinput.cx -- the X11 side of the Linux guest agent (cxqga): the clipboard both
+ * ways and typing any Unicode text, over pkgs/gui/x11 (core protocol, no Xlib).
+ *
+ * Typing: each character becomes a key press injected with XTEST. A character the keyboard map
+ * has (unshifted or with Shift) uses its key; any other (中文, emoji, accents) gets a free keycode
+ * rebound to its Unicode keysym (0x01000000 + code point) first. Rebinding is batched: up to 64
+ * free keycodes are bound, the agent waits for clients to reload the map (MappingNotify), then
+ * presses them, and waits again before a keycode is rebound. Core X clients look the map up when
+ * they read MappingNotify, so an app that does not read its events for longer than that wait
+ * (QI_SETTLE_MS) can see a later binding: text with more distinct new characters than free
+ * keycodes is the only case that rebinds, and "paste" avoids it.
+ * Text goes in as committed characters, so an input method (fcitx, ibus) does not compose it.
+ * "paste" puts the text on the clipboard and presses ctrl+v instead (apps that ignore synthetic
+ * Unicode keysyms still paste).
+ *
+ * Clipboard: the agent owns CLIPBOARD from a hidden window and answers requests while it runs
+ * (cxqga polls qi_fd and calls qi_pump); reading asks the current owner for UTF8_STRING.
+ *
+ *   int  qi_open(char *why, long cap)       connect to $DISPLAY (default :0); 0 or -errno + why
+ *   int  qi_fd(void)                        the X connection, -1 when closed
+ *   void qi_pump(void)                      serve pending X events (selection requests)
+ *   int  qi_clip_set(text, n)               own the clipboard with TEXT
+ *   int  qi_clip_get(const char **text, long *n)   current clipboard text (empty when none)
+ *   long qi_type(text, n, paste)            characters typed, or -errno
+ *   void qi_scratch_limit(n)                use at most N free keycodes (tests: force rebinding)
+ */
+#pragma cx use gui.x11
+#pragma cx use gui.ev
+#pragma cx use sys.env
+#pragma cx use sys.time
+
+enum { QI_SCRATCH = 64, QI_SETTLE_MS = 40 };
+
+static x11_conn *qi_c;
+static unsigned qi_win;
+static int qi_scratch[QI_SCRATCH], qi_nscratch;
+static int qi_xtest; /* 1 present, -1 absent, 0 not asked */
+
+static int qi_is_scratch(int kc) {
+    int i;
+    for (i = 0; i < qi_nscratch; i++)
+        if (qi_scratch[i] == kc) return 1;
+    return 0;
+}
+
+int qi_fd(void) { return qi_c ? x11_fd(qi_c) : -1; }
+
+static int qi_limit = QI_SCRATCH;
+
+void qi_scratch_limit(int n) {
+    qi_limit = n < 1 ? 1 : n > QI_SCRATCH ? QI_SCRATCH : n;
+    if (qi_nscratch > qi_limit) qi_nscratch = qi_limit;
+}
+
+static void qi_close(void) {
+    if (qi_c) x11_close(qi_c);
+    qi_c = 0;
+    qi_win = 0;
+    qi_nscratch = 0;
+    qi_xtest = 0;
+}
+
+/* close the connection (tests: reopen with another scratch limit) */
+void qi_close_for_test(void) { qi_close(); }
+
+int qi_open(char *why, long cap) {
+    const char *d = getenv("DISPLAY");
+    long w;
+    int r;
+    if (qi_c) return 0;
+    if (!d || !d[0]) d = ":0";
+    r = x11_open(d, &qi_c);
+    if (r < 0) {
+        snprintf(why, (size_t)cap, "no X display %s (%s)%s%s", d, strerror(-r), x11_refusal() ? ": " : "",
+                 x11_refusal() ? x11_refusal() : "");
+        qi_c = 0;
+        return r;
+    }
+    w = x11_create_window(qi_c, 0, 0, 1, 1);
+    if (w <= 0) {
+        snprintf(why, (size_t)cap, "X: cannot create the agent window");
+        qi_close();
+        return w < 0 ? (int)w : -EIO;
+    }
+    qi_win = (unsigned)w;
+    qi_nscratch = x11_free_keycodes(qi_c, qi_scratch, qi_limit);
+    return 0;
+}
+
+void qi_pump(void) {
+    gu_event e;
+    int r;
+    if (!qi_c) return;
+    while ((r = x11_next_event(qi_c, &e, 0)) > 0) {
+    }
+    if (r < 0) qi_close(); /* the X server went away */
+}
+
+int qi_clip_set(const char *text, long n) {
+    int r;
+    if (!qi_c) return -ENOTCONN;
+    r = x11_clip_set(qi_c, qi_win, X11_SEL_CLIPBOARD, text, n);
+    if (r == 0) r = x11_sync(qi_c);
+    return r;
+}
+
+int qi_clip_get(const char **text, long *n) {
+    gu_event e;
+    int64_t end;
+    int r;
+    *text = "";
+    *n = 0;
+    if (!qi_c) return -ENOTCONN;
+    r = x11_clip_request(qi_c, qi_win, X11_SEL_CLIPBOARD);
+    if (r < 0) return r;
+    end = sy_mono_ns() + 3000000000LL;
+    while (sy_mono_ns() < end) {
+        r = x11_next_event(qi_c, &e, 100);
+        if (r < 0) return r;
+        if (r > 0 && e.type == GU_EV_CLIP_TEXT) {
+            *text = x11_clip_text(qi_c, n);
+            return 0;
+        }
+    }
+    return -ETIMEDOUT;
+}
+
+/* next code point of S (N bytes left) and its length; U+FFFD for a bad byte */
+static unsigned qi_utf8(const unsigned char *s, long n, long *used) {
+    unsigned c = s[0], cp;
+    long k, i;
+    if (c < 0x80) {
+        *used = 1;
+        return c;
+    }
+    if (c >= 0xC2 && c <= 0xDF) { k = 1; cp = c & 0x1F; }
+    else if (c >= 0xE0 && c <= 0xEF) { k = 2; cp = c & 0x0F; }
+    else if (c >= 0xF0 && c <= 0xF4) { k = 3; cp = c & 0x07; }
+    else {
+        *used = 1;
+        return 0xFFFD;
+    }
+    if (n <= k) {
+        *used = n;
+        return 0xFFFD;
+    }
+    for (i = 1; i <= k; i++) {
+        if ((s[i] & 0xC0) != 0x80) {
+            *used = i;
+            return 0xFFFD;
+        }
+        cp = (cp << 6) | (s[i] & 0x3F);
+    }
+    *used = k + 1;
+    return cp;
+}
+
+/* keysym for code point CP */
+static unsigned qi_keysym(unsigned cp) {
+    if (cp == '\n' || cp == '\r') return 0xff0d;
+    if (cp == '\t') return 0xff09;
+    if (cp == '\b') return 0xff08;
+    if (cp == 27) return 0xff1b;
+    if ((cp >= 0x20 && cp <= 0x7e) || (cp >= 0xa0 && cp <= 0xff)) return cp;
+    return 0x01000000u | cp;
+}
+
+typedef struct qi_press {
+    int kc, shift;
+} qi_press;
+
+static void qi_tap(int kc, int shift, int kc_shift) {
+    if (shift && kc_shift) x11_fake_input(qi_c, 2, kc_shift, 0, 0);
+    x11_fake_input(qi_c, 2, kc, 0, 0);
+    x11_fake_input(qi_c, 3, kc, 0, 0);
+    if (shift && kc_shift) x11_fake_input(qi_c, 3, kc_shift, 0, 0);
+}
+
+/* press the batch; when keycodes were rebound first let the clients reload the map */
+static int qi_flush(qi_press *b, int nb, int rebound, int kc_shift) {
+    int i, r;
+    if (nb == 0) return 0;
+    if (rebound) {
+        r = x11_sync(qi_c);
+        if (r < 0) return r;
+        sy_sleep_ms(QI_SETTLE_MS);
+    }
+    for (i = 0; i < nb; i++) qi_tap(b[i].kc, b[i].shift, kc_shift);
+    r = x11_sync(qi_c);
+    if (r < 0) return r;
+    if (rebound) sy_sleep_ms(QI_SETTLE_MS); /* the presses are handled before the keycodes change again */
+    qi_pump();
+    return 0;
+}
+
+long qi_type(const char *text, long n, int paste) {
+    qi_press batch[64];
+    unsigned bound[QI_SCRATCH];
+    int nb = 0, used = 0, rebound = 0, kc_shift, r, i;
+    long at = 0, chars = 0;
+    if (!qi_c) return -ENOTCONN;
+    if (!qi_xtest) qi_xtest = x11_query_extension(qi_c, "XTEST") > 0 ? 1 : -1;
+    if (qi_xtest < 0) return -EOPNOTSUPP;
+    kc_shift = x11_keycode_of(qi_c, 0xffe1);
+    if (paste) {
+        int kc_ctrl = x11_keycode_of(qi_c, 0xffe3), kc_v = x11_keycode_of(qi_c, 'v');
+        if (!kc_ctrl || !kc_v) return -ENOENT;
+        r = qi_clip_set(text, n);
+        if (r < 0) return r;
+        x11_fake_input(qi_c, 2, kc_ctrl, 0, 0);
+        x11_fake_input(qi_c, 2, kc_v, 0, 0);
+        x11_fake_input(qi_c, 3, kc_v, 0, 0);
+        x11_fake_input(qi_c, 3, kc_ctrl, 0, 0);
+        r = x11_sync(qi_c);
+        if (r < 0) return r;
+        /* keep serving the paste request: the target asks the owner (us) right after ctrl+v */
+        {
+            int64_t end = sy_mono_ns() + 300000000LL;
+            while (sy_mono_ns() < end) {
+                gu_event e;
+                if (x11_next_event(qi_c, &e, 20) < 0) break;
+            }
+        }
+        for (at = 0; at < n; chars++) {
+            long u;
+            qi_utf8((const unsigned char *)text + at, n - at, &u);
+            at += u;
+        }
+        return chars;
+    }
+    memset(bound, 0, sizeof bound);
+    while (at < n) {
+        long u;
+        unsigned cp = qi_utf8((const unsigned char *)text + at, n - at, &u), ks = qi_keysym(cp);
+        int kc = 0, shift = 0;
+        if (nb == 64) {
+            r = qi_flush(batch, nb, rebound, kc_shift);
+            if (r < 0) return r;
+            nb = 0;
+            used = 0;
+            rebound = 0;
+            memset(bound, 0, sizeof bound);
+        }
+        if (cp == '\r' && at + u < n && text[at + u] == '\n') { /* CR LF: one Return */
+            at += u;
+            continue;
+        }
+        for (i = 0; i < used; i++)
+            if (bound[i] == ks) kc = qi_scratch[i];
+        /* the layout's own keys; a scratch keycode left bound by an earlier call does not count */
+        if (!kc) kc = x11_keycode_of(qi_c, ks);
+        if (kc && qi_is_scratch(kc)) kc = 0;
+        if (!kc && kc_shift) {
+            kc = x11_keycode_shifted(qi_c, ks);
+            if (kc && qi_is_scratch(kc)) kc = 0;
+            if (kc) shift = 1;
+        }
+        if (!kc) {
+            if (qi_nscratch == 0) return -ENOENT;
+            if (used == qi_nscratch) {
+                r = qi_flush(batch, nb, rebound, kc_shift);
+                if (r < 0) return r;
+                nb = 0;
+                used = 0;
+                rebound = 0;
+                memset(bound, 0, sizeof bound);
+            }
+            r = x11_set_keysym(qi_c, qi_scratch[used], ks);
+            if (r < 0) return r;
+            bound[used] = ks;
+            kc = qi_scratch[used++];
+            rebound = 1;
+        }
+        batch[nb].kc = kc;
+        batch[nb].shift = shift;
+        nb++;
+        at += u;
+        chars++;
+    }
+    r = qi_flush(batch, nb, rebound, kc_shift);
+    return r < 0 ? r : chars;
+}

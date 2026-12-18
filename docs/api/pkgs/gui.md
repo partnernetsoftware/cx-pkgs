@@ -6,7 +6,7 @@
 | --- | --- | --- | --- | --- | --- |
 | [`gui.ev`](#guiev) | `#pragma cx use gui.ev` | 0.1.0 | - | - | Backend-neutral window events (gu_event), key codes and modifier bits for pkgs/gui backends |
 | [`gui.gui`](#guigui) | `#pragma cx use gui.gui` | 0.1.0 | gui.ev,gui.x11,sys.sysinfo | `pkgs/gui/check-gui.cx` | Backend-neutral top-level window: open, events, 0xXXRRGGBB framebuffer blit, title, size hints, clipboard (X11 today; Win32/AppKit later) |
-| [`gui.x11`](#guix11) | `#pragma cx use gui.x11` | 0.1.0 | gui.ev,sys.net,sys.poll,sys.time,sys.env,sys.fs,sys.proc | - | X11 client over the core wire protocol (no Xlib/xcb): MIT-MAGIC-COOKIE-1 auth, windows, ICCCM/EWMH hints, keysym mapping, PutImage blits, CLIPBOARD/PRIMARY selections, XTEST |
+| [`gui.x11`](#guix11) | `#pragma cx use gui.x11` | 0.1.0 | gui.ev,sys.net,sys.poll,sys.time,sys.env,sys.fs,sys.proc | - | X11 client over the core wire protocol (no Xlib/xcb): MIT-MAGIC-COOKIE-1 auth, windows, ICCCM/EWMH hints, keysym mapping, PutImage blits, CLIPBOARD/PRIMARY selections, XTEST with keysym rebinding (any... |
 
 ## gui.ev
 
@@ -272,7 +272,7 @@ int gu_bell(gu_window *w)
 
 Source: [`pkgs/gui/x11.cx`](../../../pkgs/gui/x11.cx)
 
-X11 client over the core wire protocol (no Xlib/xcb): MIT-MAGIC-COOKIE-1 auth, windows, ICCCM/EWMH hints, keysym mapping, PutImage blits, CLIPBOARD/PRIMARY selections, XTEST
+X11 client over the core wire protocol (no Xlib/xcb): MIT-MAGIC-COOKIE-1 auth, windows, ICCCM/EWMH hints, keysym mapping, PutImage blits, CLIPBOARD/PRIMARY selections, XTEST with keysym rebinding (any Unicode character)
 
 gui.x11: X11 client speaking the core wire protocol directly (no Xlib, no xcb).
 
@@ -769,6 +769,39 @@ A keycode that produces KEYSYM without modifiers (column 0), 0 if none.
 
 [source](../../../pkgs/gui/x11.cx#L1386)
 
+### x11_set_keysym
+
+```c
+int x11_set_keysym(x11_conn *c, int kc, unsigned keysym)
+```
+
+Bind keycode KC to KEYSYM, unshifted and shifted (ChangeKeyboardMapping, two keysyms per
+keycode), on the server and in this connection's copy. With x11_fake_input this types
+characters the layout has no key for (any Unicode keysym 0x01000000 + code point). Every
+client gets MappingNotify and reloads; let it do so before pressing KC.
+
+[source](../../../pkgs/gui/x11.cx#L1398)
+
+### x11_free_keycodes
+
+```c
+int x11_free_keycodes(const x11_conn *c, int *out, int max)
+```
+
+Keycodes that have no keysym at all (free for x11_set_keysym), highest first, into OUT; count.
+
+[source](../../../pkgs/gui/x11.cx#L1411)
+
+### x11_keycode_shifted
+
+```c
+int x11_keycode_shifted(const x11_conn *c, unsigned keysym)
+```
+
+A keycode whose shifted column (1) is KEYSYM, 0 if none.
+
+[source](../../../pkgs/gui/x11.cx#L1425)
+
 ### x11_screen_info
 
 ```c
@@ -777,7 +810,7 @@ int x11_screen_info(const x11_conn *c, int *w, int *h, int *depth, const char **
 
 Server facts for diagnostics: screen size, depth and vendor.
 
-[source](../../../pkgs/gui/x11.cx#L1395)
+[source](../../../pkgs/gui/x11.cx#L1434)
 
 ### Constants and types
 

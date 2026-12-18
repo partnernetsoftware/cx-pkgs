@@ -4,9 +4,43 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
+| [`win.clip`](#winclip) | `#pragma cx use win.clip` | 0.1.0 | win.wstr | - | Windows clipboard as UTF-8 text (CF_UNICODETEXT through user32/kernel32, owned by a message-only window, busy retry) |
 | [`win.input`](#wininput) | `#pragma cx use win.input` | 0.1.0 | win.wstr | - | Windows desktop input through user32 SendInput: pointer move/click/scroll, Unicode typing, key combos; physical pixels (per-monitor DPI aware) |
 | [`win.uia`](#winuia) | `#pragma cx use win.uia` | 0.1.0 | win.wstr,win.input | - | Windows UI Automation client over raw COM vtables (no SDK): root/focus/point, tree walk, element info (role, name, value, bounds, states, patterns), actions (invoke, set_value, toggle, expand, select,... |
 | [`win.wstr`](#winwstr) | `#pragma cx use win.wstr` | 0.1.0 | - | - | UTF-8 <-> UTF-16 for Win32 wide strings (surrogates, U+FFFD on malformed input, explicit caps); pure, all targets |
+
+## win.clip
+
+Source: [`pkgs/win/clip.cx`](../../../pkgs/win/clip.cx)
+
+Windows clipboard as UTF-8 text (CF_UNICODETEXT through user32/kernel32, owned by a message-only window, busy retry)
+
+the Windows clipboard as UTF-8 text (user32 + kernel32, CF_UNICODETEXT).
+
+  wc_get_text(&text, &n)   the clipboard text as a new NUL-terminated UTF-8 string (free() it);
+                           "" with n 0 when the clipboard has no text
+  wc_set_text(s, n)        replace the clipboard with UTF-8 text S (n bytes, or n < 0: NUL-ended)
+
+The clipboard is opened with a message-only window as its owner (OpenClipboard(NULL) would leave
+the owner empty, and SetClipboardData may then fail); a busy clipboard (another process has it
+open) is retried for about a second. Returns 0 or -errno: -EBUSY (still busy), -ENOMEM,
+-EIO (Windows refused), -ENOSYS (not Windows).
+
+### wc_get_text
+
+```c
+int wc_get_text(char **out, long *n)
+```
+
+[source](../../../pkgs/win/clip.cx#L163)
+
+### wc_set_text
+
+```c
+int wc_set_text(const char *s, long n)
+```
+
+[source](../../../pkgs/win/clip.cx#L164)
 
 ## win.input
 
