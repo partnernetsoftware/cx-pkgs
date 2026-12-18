@@ -21,6 +21,11 @@ touches cx-qemu (or the merging thread) turns its 🟡 into ✅ if the main-bran
 Never mark a cell ✅ from a local run alone: ✅ needs the code on `main` and a check that runs it
 (CI job, or a named manual run on a real host with its date when CI cannot reach the hardware).
 
+CI rules for cx-qemu PRs (cx-pkgs `docs/CI.md`, PR #46): add no new workflows (extend the
+existing ones); cx-qemu workflows carry `paths` filters; heavy end-to-end runs go on
+`workflow_dispatch` or nightly, not on every push; no push-to-test loops (run checks locally,
+push once). A matrix cell may cite a dispatch or nightly run as its check.
+
 ## 2. Legend
 
 | Mark | Meaning |
