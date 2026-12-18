@@ -10,7 +10,8 @@ package in this repository, or a project that uses cx. Full reference: `docs/AGE
    a module; generic and app-neutral -> `pkgs/<domain>/` with an `index.tsv` row
    (`docs/LAYERS.md`). Library change needed by cx -> here first, then cx moves its pin.
 2. Find the API before writing it: `grep -P '\t<name>\t' std/api.tsv`, `index.tsv`, the module's
-   header comment, `docs/api/`. Copy the exact signature; note the error model column.
+   header comment, openc99.com/docs (or docs/api/ after `cx tools/gen-api-docs.cx -- --write`).
+   Copy the exact signature; note the error model column.
 3. Set up resolution. Inside this repo the root `cxroot.tsv` already maps std and pkgs. Elsewhere
    add a `cxroot.tsv` (`CXROOT1`, then `P<TAB>sys<TAB>std/sys` per prefix you use) and point
    `CX_PKGS` at a cx-pkgs checkout.
