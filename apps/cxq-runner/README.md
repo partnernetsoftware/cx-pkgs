@@ -36,7 +36,7 @@ the VM either from a profile, `--targets FILE --target T`, or from the v1 flags 
 architecture, id `lnx-x64` or `lnx-arm64`, labels `cxq-runner`, `cxq-linux-<x64|arm64>` and
 `cxq-lnx-<x64|arm64>`). Network: `--tap NAME` or `--net user|tap` (see "Networking"). Values that
 override the profile: `--label L` (repeat), `--mem MB` (implicit: 2048), `--cpus N`,
-`--accel kvm|hvf|soft|auto` (passed to cx-qemu as `--accel`), `--timeout SEC` (job timeout,
+`--accel kvm|hvf|vz|soft|auto` (passed to cx-qemu as `--accel`), `--timeout SEC` (job timeout,
 60..86400, implicit: 3600), `--kernel/--initrd/--rootfs` (replace the profile's images). Others:
 `--policy FILE`, `--facts FILE`, `--keep-logs DIR`, `--cx-qemu PATH` (default `cx-qemu` on PATH),
 `--name N`, `--dns IP`, `--resolv-conf FILE`, `--ca-file PEM`, `--no-clone`, `--dry-run`.
@@ -62,7 +62,7 @@ are placeholders, see below).
 | 1 | `target` | id, `[A-Za-z0-9._-]`, < 32 chars: `lnx-x64`, `lnx-arm64`, `win-x64`, `win-arm64`, `osx-arm64`, `osx-x64` |
 | 2 | `labels` | comma list of runner labels; `-` = `cxq-runner,cxq-<target>` |
 | 3 | `kind` | `linux-direct-boot` (kernel + initrd + disk + cmdline), `macos-vz`, `windows` |
-| 4 | `accel` | `kvm`, `hvf`, `soft`, `auto` (cx-qemu `--accel`); `-` = not passed |
+| 4 | `accel` | `kvm`, `hvf`, `vz`, `soft`, `auto` (cx-qemu `--accel`); `-` = not passed |
 | 5 | `mem` | MB of guest memory (64..1048576) |
 | 6 | `cpus` | 1..256 (cx-qemu `--cpus`); `-` = not passed |
 | 7 | `timeout` | job timeout `SEC` or `SEC+MARGIN`; cx-qemu `--timeout` = SEC+MARGIN, the host kills the VM at SEC+2*MARGIN; default margin 120 s. Slow boots (soft CPU, Windows) need a bigger margin, because the guest's own timer starts after boot |
@@ -88,9 +88,10 @@ others, where the guest agent has to read it.
 **For the macOS and Windows threads (requirements, not implemented here):** the `macos-vz` and
 `windows` rows of `targets.tsv` use guessed flags (`cx-qemu macos run --disk --aux --hw-model
 --job-disk --rosetta ...`, `cx-qemu windows run ... --job-disk`). Replace them when those command
-lines are final; nothing in cxq-runner depends on the flag names. The `lnx-x64` row needs `cx-qemu run --rosetta`
-(the VZ Rosetta share; HVF/VZ thread) and a guest init that, on `cxq.rosetta=1`, mounts the share
-and registers it with binfmt_misc for x86_64 ELF before the runner starts. Their guest images must contain
+lines are final (the `macos-vz` rows now use the tested `cx-qemu macos run` line); nothing in cxq-runner depends on the flag names. The `lnx-x64` row runs `cx-qemu run --accel vz ... --rosetta` (Linux on
+Virtualization.framework, console `hvc0`, uncompressed arm64 `Image`); `cxrinit` (built for
+lnx/arm64) mounts the virtio-fs tag `rosetta` and registers it with binfmt_misc when the command
+line has `cxq.rosetta=1`, so the initrd needs `virtiofs` and `binfmt_misc` modules. Their guest images must contain
 the equivalent of `apps/cx-qemu/guest/`: an agent that reads `job/jitconfig`, `job/policy` and
 `job/cmdline` (from the job disk, a raw newc archive up to `TRAILER!!!`, or the shared folder),
 configures the network, prints `CXQ-RUNNER-START` / `CXQ-RUNNER-EXIT rc=N` /
