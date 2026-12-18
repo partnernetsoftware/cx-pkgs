@@ -1006,7 +1006,7 @@ Set how often devices get their tick while the vCPU runs under KVM (US microseco
 20000; a device with a fast periodic interrupt, like the RTC at 1024 Hz, asks for less than
 the default 20 ms). The software CPU ticks devices on every slice and ignores this.
 
-[source](../../../pkgs/vm/pc.cx#L138)
+[source](../../../pkgs/vm/pc.cx#L150)
 
 ### vmp_create_accel
 
@@ -1014,7 +1014,7 @@ the default 20 ms). The software CPU ticks devices on every slice and ignores th
 int vmp_create_accel(vmp_pc *pc, long mem_mb, int accel)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L162)
+[source](../../../pkgs/vm/pc.cx#L174)
 
 ### vmp_create_low
 
@@ -1025,7 +1025,7 @@ int vmp_create_low(vmp_pc *pc, long mem_mb, int accel, long low_max_mb)
 vmp_create_accel with at most LOW_MAX_MB MiB of the RAM below 4 GiB (256 .. 3072; the rest
 goes above 4 GiB). A machine with a PCI memory window keeps the low RAM at 2048.
 
-[source](../../../pkgs/vm/pc.cx#L166)
+[source](../../../pkgs/vm/pc.cx#L178)
 
 ### vmp_create
 
@@ -1035,7 +1035,7 @@ int vmp_create(vmp_pc *pc, long mem_mb)
 
 vmp_create_accel with VMP_ACCEL_AUTO
 
-[source](../../../pkgs/vm/pc.cx#L207)
+[source](../../../pkgs/vm/pc.cx#L219)
 
 ### vmp_accel_name
 
@@ -1045,7 +1045,7 @@ const char *vmp_accel_name(const vmp_pc *pc)
 
 "kvm" or "soft"
 
-[source](../../../pkgs/vm/pc.cx#L210)
+[source](../../../pkgs/vm/pc.cx#L222)
 
 ### vmp_destroy
 
@@ -1055,7 +1055,7 @@ void vmp_destroy(vmp_pc *pc)
 
 Release the vCPU, VM, RAM and /dev/kvm.
 
-[source](../../../pkgs/vm/pc.cx#L213)
+[source](../../../pkgs/vm/pc.cx#L225)
 
 ### vmp_fb_enable
 
@@ -1067,7 +1067,7 @@ Add a W x H 32-bit linear framebuffer at VMP_FB_GPA (its own memory slot, dirty-
 on, so a change can be detected without comparing pixels). Call before vmp_boot_linux, which
 describes it to the kernel as a VESA LFB (simplefb / simpledrm / vesafb take it over).
 
-[source](../../../pkgs/vm/pc.cx#L246)
+[source](../../../pkgs/vm/pc.cx#L258)
 
 ### vmp_fb_rgba
 
@@ -1077,7 +1077,7 @@ int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst)
 
 Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes).
 
-[source](../../../pkgs/vm/pc.cx#L279)
+[source](../../../pkgs/vm/pc.cx#L291)
 
 ### vmp_fb_dirty
 
@@ -1087,7 +1087,7 @@ long vmp_fb_dirty(vmp_pc *pc)
 
 Number of framebuffer pages written since the last call (KVM dirty log; clears it), or -errno.
 
-[source](../../../pkgs/vm/pc.cx#L298)
+[source](../../../pkgs/vm/pc.cx#L310)
 
 ### vmp_gpa
 
@@ -1097,7 +1097,7 @@ unsigned char *vmp_gpa(vmp_pc *pc, uint64_t gpa, uint64_t n)
 
 Guest-physical [GPA, GPA+N) as a host pointer, or 0 when it is not all inside RAM.
 
-[source](../../../pkgs/vm/pc.cx#L346)
+[source](../../../pkgs/vm/pc.cx#L358)
 
 ### vmp_gsi
 
@@ -1108,7 +1108,7 @@ void vmp_gsi(vmp_pc *pc, int gsi, int level)
 Drive interrupt line GSI (0..15: the legacy lines, on the 8259 pair and the I/O APIC; 16..23:
 I/O APIC inputs only) to LEVEL.
 
-[source](../../../pkgs/vm/pc.cx#L350)
+[source](../../../pkgs/vm/pc.cx#L362)
 
 ### vmp_msi
 
@@ -1118,7 +1118,7 @@ void vmp_msi(vmp_pc *pc, uint64_t addr, uint32_t data)
 
 Deliver a message-signalled interrupt (message address ADDR, message data DATA).
 
-[source](../../../pkgs/vm/pc.cx#L361)
+[source](../../../pkgs/vm/pc.cx#L373)
 
 ### vmp_map
 
@@ -1131,7 +1131,7 @@ memory BAR). KVM: memory slot SLOT (>= 3; FLAGS VMK_MEM_*, N 0 removes it). Soft
 added once (it has no slots to move; a range that must move is served through MMIO instead:
 -ENOTSUP when SLOT was mapped before).
 
-[source](../../../pkgs/vm/pc.cx#L375)
+[source](../../../pkgs/vm/pc.cx#L387)
 
 ### vmp_add_virtio
 
@@ -1143,7 +1143,7 @@ Attach virtio device D (vm.virtio) as the next virtio-mmio slot; before vmp_boot
 lists the slots on the kernel command line (virtio_mmio.device=4K@ADDR:IRQ). Slot index or -E2BIG.
 vmp_run calls D->poll (when set) on every tick.
 
-[source](../../../pkgs/vm/pc.cx#L395)
+[source](../../../pkgs/vm/pc.cx#L407)
 
 ### vmp_get_regs
 
@@ -1153,7 +1153,7 @@ int vmp_get_regs(vmp_pc *pc, vmk_regs *r)
 
 vCPU register state through either backend
 
-[source](../../../pkgs/vm/pc.cx#L406)
+[source](../../../pkgs/vm/pc.cx#L418)
 
 ### vmp_set_regs
 
@@ -1161,7 +1161,7 @@ vCPU register state through either backend
 int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L414)
+[source](../../../pkgs/vm/pc.cx#L426)
 
 ### vmp_get_sregs
 
@@ -1169,7 +1169,7 @@ int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L422)
+[source](../../../pkgs/vm/pc.cx#L434)
 
 ### vmp_set_sregs
 
@@ -1177,7 +1177,7 @@ int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 int vmp_set_sregs(vmp_pc *pc, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L430)
+[source](../../../pkgs/vm/pc.cx#L442)
 
 ### vmp_boot_linux
 
@@ -1187,7 +1187,7 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
 
 Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry.
 
-[source](../../../pkgs/vm/pc.cx#L439)
+[source](../../../pkgs/vm/pc.cx#L451)
 
 ### vmp_boot_real
 
@@ -1197,7 +1197,7 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)
 
 Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off).
 
-[source](../../../pkgs/vm/pc.cx#L479)
+[source](../../../pkgs/vm/pc.cx#L491)
 
 ### vmp_com2_send
 
@@ -1208,7 +1208,18 @@ int vmp_com2_send(vmp_pc *pc, const void *p, long n)
 Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
 0, -ENOMEM, or -E2BIG past 64 MiB queued.
 
-[source](../../../pkgs/vm/pc.cx#L534)
+[source](../../../pkgs/vm/pc.cx#L546)
+
+### vmp_miss_report
+
+```c
+int vmp_miss_report(const vmp_pc *pc, char *buf, int n)
+```
+
+Write the unclaimed accesses as text into BUF ("in 0x61 x3, out 0x80 x120, read 0xfed00000
+x2 ..."); "" when there were none. Returns the length.
+
+[source](../../../pkgs/vm/pc.cx#L625)
 
 ### vmp_soft_note
 
@@ -1218,7 +1229,7 @@ const char *vmp_soft_note(const vmp_pc *pc)
 
 Why the software CPU stopped or the first instruction it could not run ("" when none).
 
-[source](../../../pkgs/vm/pc.cx#L823)
+[source](../../../pkgs/vm/pc.cx#L870)
 
 ### vmp_run
 
@@ -1228,7 +1239,7 @@ int vmp_run(vmp_pc *pc, long ms)
 
 Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/pc.cx#L829)
+[source](../../../pkgs/vm/pc.cx#L876)
 
 ### vmp_snapshot
 
@@ -1239,7 +1250,7 @@ int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
 Save PC (stopped between vmp_run calls) into directory DIR (created), with the caller's APP
 bytes (its own set-up: disk path, options) stored alongside.
 
-[source](../../../pkgs/vm/pc.cx#L955)
+[source](../../../pkgs/vm/pc.cx#L1002)
 
 ### vmp_snap_config
 
@@ -1250,7 +1261,7 @@ int vmp_snap_config(const char *dir, vmp_snapcfg *cfg)
 The CONF record of snapshot DIR: what the caller must set up before vmp_restore (vmp_create
 with mem_mb, vmp_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
 
-[source](../../../pkgs/vm/pc.cx#L1030)
+[source](../../../pkgs/vm/pc.cx#L1077)
 
 ### vmp_snap_app
 
@@ -1260,7 +1271,7 @@ long vmp_snap_app(const char *dir, void *dst, long cap)
 
 The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT.
 
-[source](../../../pkgs/vm/pc.cx#L1042)
+[source](../../../pkgs/vm/pc.cx#L1089)
 
 ### vmp_restore
 
@@ -1271,7 +1282,7 @@ int vmp_restore(vmp_pc *pc, const char *dir)
 Restore snapshot DIR into PC, which the caller set up as vmp_snap_config describes and has not
 run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 
-[source](../../../pkgs/vm/pc.cx#L1060)
+[source](../../../pkgs/vm/pc.cx#L1107)
 
 ### Constants and types
 
@@ -1282,6 +1293,7 @@ run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 | `VMP_STOP_POWEROFF` | const | `VMP_STOP_POWEROFF = 2` | the guest powered off (KVM system event) |
 | `VMP_STOP_HALT` | const | `VMP_STOP_HALT = 3` | HLT exit with interrupts off (real-mode tests) |
 | `VMP_STOP_ERROR` | const | `VMP_STOP_ERROR = 4` | entry failure, internal error or unhandled exit: see pc->why |
+| `vmp_misses` | type | `typedef struct vmp_misses` |  |
 | `vmp_pc` | type | `typedef struct vmp_pc` |  |
 | `vmp_snapcfg` | type | `typedef struct vmp_snapcfg` | The machine set-up a snapshot needs on restore (record CONF). |
 
