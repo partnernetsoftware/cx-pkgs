@@ -14,6 +14,12 @@
  * 5. snapshots: vm.kvm tagged records round-trip (padding, lookup, size check, a truncated buffer),
  *    and a virtio-input device's state (transport, queue, pending events) saved with vio_snap
  *    loads into a fresh device, which then delivers the same events; another device type is refused.
+ * 6. vm.vnet + vm.tap: virtio-net id, MAC config and feature bits; a transmitted frame (header
+ *    stripped, split over descriptors) reaches the backend; a backend frame lands in a receive
+ *    buffer behind a 12-byte header with num_buffers 1; a frame waits as pending while no
+ *    receive buffer is posted and is delivered when one is; an oversize frame is dropped without
+ *    consuming the buffer; reset clears the pending frame; the fd backend over a socketpair;
+ *    MAC parsing; vtp_open refuses bad names.
  * The KVM paths run in .github/workflows/vm-kvm.yml on a runner with /dev/kvm. */
 #pragma cx use vm.uart
 #pragma cx use vm.cpio
@@ -22,6 +28,9 @@
 #pragma cx use vm.virtio
 #pragma cx use vm.vblk
 #pragma cx use vm.vinput
+#pragma cx use vm.vnet
+#pragma cx use vm.tap
+#pragma cx use sys.io
 #pragma cx use mem.heap
 #pragma cx use sys.fs
 #pragma cx use sys.env
@@ -418,6 +427,180 @@ static void cv_virtio(void) {
           "vinput US layout");
 }
 
+/* ---- virtio-net over an in-memory backend ---- */
+static vnt_dev cv_net;
+static unsigned char cv_be_in[4][256];
+static long cv_be_in_n[4];
+static int cv_be_in_at, cv_be_in_cnt;
+static unsigned char cv_be_out[256];
+static long cv_be_out_n, cv_be_sends;
+
+static long cv_be_recv(void *bud, void *buf, long cap) {
+    long n;
+    (void)bud;
+    if (cv_be_in_at >= cv_be_in_cnt) return 0;
+    n = cv_be_in_n[cv_be_in_at];
+    if (n > cap) n = cap;
+    memcpy(buf, cv_be_in[cv_be_in_at], (size_t)n);
+    cv_be_in_at++;
+    return n;
+}
+
+static long cv_be_send(void *bud, const void *buf, long n) {
+    (void)bud;
+    cv_be_sends++;
+    cv_be_out_n = n > (long)sizeof cv_be_out ? (long)sizeof cv_be_out : n;
+    memcpy(cv_be_out, buf, (size_t)cv_be_out_n);
+    return 0;
+}
+
+static void cv_be_frame(long n, int seed) {
+    long i;
+    for (i = 0; i < n; i++) cv_be_in[cv_be_in_cnt][i] = (unsigned char)(seed + i);
+    cv_be_in_n[cv_be_in_cnt] = n;
+    cv_be_in_cnt++;
+}
+
+enum { CV_TXD = 0x9000, CV_TXA = 0xa000, CV_TXU = 0xb000 };
+
+/* queue 1 (transmitq) rings at CV_TXD / CV_TXA / CV_TXU, after cv_setup did queue 0 */
+static void cv_net_txq(vio_dev *d) {
+    memset(cv_gm + CV_TXD, 0, 0x3000);
+    vio_mmio_write(d, 0x030, 1, 4);
+    vio_mmio_write(d, 0x038, CV_QN, 4);
+    vio_mmio_write(d, 0x080, CV_TXD, 4);
+    vio_mmio_write(d, 0x090, CV_TXA, 4);
+    vio_mmio_write(d, 0x0a0, CV_TXU, 4);
+    vio_mmio_write(d, 0x044, 1, 4);
+}
+
+static void cv_txdesc(int i, uint64_t addr, uint32_t len, int flags, int next) {
+    unsigned char *e = cv_gm + CV_TXD + 16 * i;
+    cv_wr32(e, (uint32_t)addr);
+    cv_wr32(e + 4, 0);
+    cv_wr32(e + 8, len);
+    cv_wr16(e + 12, (uint32_t)flags);
+    cv_wr16(e + 14, (uint32_t)next);
+}
+
+static uint16_t cv_tx_idx;
+
+static void cv_txkick(vio_dev *d, int head) {
+    cv_wr16(cv_gm + CV_TXA + 4 + 2 * (cv_tx_idx % CV_QN), (uint32_t)head);
+    cv_tx_idx++;
+    cv_wr16(cv_gm + CV_TXA + 2, cv_tx_idx);
+    vio_mmio_write(d, 0x050, 1, 4);
+}
+
+static int cv_zero(const unsigned char *p, long n) {
+    long i;
+    for (i = 0; i < n; i++)
+        if (p[i]) return 0;
+    return 1;
+}
+
+static void cv_vnet(void) {
+    static const unsigned char mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+    unsigned char m[6];
+    int i, ok, sv[2];
+    long k;
+    cv_be_in_at = cv_be_in_cnt = 0;
+    cv_be_sends = cv_be_out_n = 0;
+    cv_ok(vnt_init(&cv_net, mac, -1) == 0, "vnet init");
+    vnt_backend(&cv_net, cv_be_recv, cv_be_send, 0);
+    cv_ok(vio_mmio_read(&cv_net.vio, 8, 4) == 1, "vnet device id 1");
+    ok = 1;
+    for (i = 0; i < 6; i++) ok &= vio_mmio_read(&cv_net.vio, 0x100 + (uint32_t)i, 1) == mac[i];
+    cv_ok(ok && vio_mmio_read(&cv_net.vio, 0x100, 4) == 0x12005452u, "vnet mac config");
+    vio_mmio_write(&cv_net.vio, 0x014, 0, 4);
+    cv_ok(vio_mmio_read(&cv_net.vio, 0x010, 4) == (1u << 5), "vnet features word 0: MAC only");
+    vio_mmio_write(&cv_net.vio, 0x014, 1, 4);
+    cv_ok(vio_mmio_read(&cv_net.vio, 0x010, 4) == 1, "vnet features word 1: VERSION_1");
+    cv_ok(cv_net.vio.poll != 0, "vnet poll hook");
+    /* before DRIVER_OK the backend is not read */
+    cv_be_frame(60, 1);
+    cv_ok(vnt_poll(&cv_net) == 0 && cv_be_in_at == 0, "vnet no rx before DRIVER_OK");
+    cv_ok(cv_setup(&cv_net.vio, 0), "vnet driver setup rxq");
+    cv_net_txq(&cv_net.vio);
+    cv_tx_idx = 0;
+    /* no receive buffer yet: the frame is taken from the backend and kept pending */
+    cv_ok(vnt_poll(&cv_net) == 0 && cv_be_in_at == 1 && cv_net.pend_n == 60 && cv_used_idx() == 0, "vnet rx pending");
+    cv_ok(vnt_poll(&cv_net) == 0 && cv_net.pend_n == 60, "vnet rx pending kept");
+    /* the driver posts a 2048-byte buffer: posting (notify rxq) delivers it */
+    memset(cv_gm + 0x5000, 0xee, 2048);
+    cv_desc(0, 0x5000, 2048, 2, 0);
+    cv_irq_level = 0;
+    cv_kick(&cv_net.vio, 0);
+    cv_ok(cv_used_idx() == 1 && cv_used_len(0) == 12 + 60 && cv_net.pend_n == 0, "vnet rx delivered");
+    cv_ok(cv_zero(cv_gm + 0x5000, 10) && cv_gm[0x500a] == 1 && cv_gm[0x500b] == 0, "vnet rx header num_buffers=1");
+    cv_ok(cv_gm[0x500c] == 1 && cv_gm[0x500c + 59] == 60 && cv_gm[0x500c + 60] == 0xee, "vnet rx frame bytes");
+    cv_ok(cv_irq_level == 1 && cv_net.rx_frames == 1 && cv_net.rx_bytes == 60, "vnet rx irq and counters");
+    /* a frame bigger than the posted buffer: dropped, the buffer stays available */
+    cv_desc(1, 0x5800, 12 + 40, 2, 0);
+    cv_w16(CV_AVAIL + 4 + 2 * (cv_avail_idx % CV_QN), 1);
+    cv_avail_idx++;
+    cv_w16(CV_AVAIL + 2, cv_avail_idx);
+    cv_be_frame(100, 7);
+    cv_ok(vnt_poll(&cv_net) == 0 && cv_net.rx_drops == 1 && cv_used_idx() == 1, "vnet rx oversize dropped");
+    cv_be_frame(40, 9);
+    cv_ok(vnt_poll(&cv_net) == 1 && cv_used_idx() == 2 && cv_used_len(1) == 52 && cv_gm[0x580c] == 9, "vnet rx buffer reused");
+    cv_ok(vnt_poll(&cv_net) == 0, "vnet rx idle");
+    /* transmit: header + frame split over two descriptors */
+    memset(cv_gm + 0xc000, 0x55, 12);
+    for (i = 0; i < 60; i++) cv_gm[0xc100 + i] = (unsigned char)(0x80 + i);
+    cv_txdesc(0, 0xc000, 12 + 20, 1, 1);
+    for (i = 0; i < 20; i++) cv_gm[0xc000 + 12 + i] = (unsigned char)(0x80 + i);
+    cv_txdesc(1, 0xc100 + 20, 40, 0, 0);
+    cv_txkick(&cv_net.vio, 0);
+    ok = cv_be_sends == 1 && cv_be_out_n == 60;
+    for (i = 0; ok && i < 60; i++) ok = cv_be_out[i] == (unsigned char)(0x80 + i);
+    cv_ok(ok, "vnet tx frame reached the backend");
+    cv_ok((cv_gm[CV_TXU + 2] | (cv_gm[CV_TXU + 3] << 8)) == 1 && cv_rd32(cv_gm + CV_TXU + 8) == 0 && cv_net.tx_frames == 1,
+          "vnet tx used");
+    /* a chain shorter than the header */
+    cv_txdesc(0, 0xc000, 8, 0, 0);
+    cv_txkick(&cv_net.vio, 0);
+    cv_ok(cv_be_sends == 1 && cv_net.tx_drops == 1 && (cv_gm[CV_TXU + 2] | (cv_gm[CV_TXU + 3] << 8)) == 2, "vnet tx short dropped");
+    /* reset drops the pending frame */
+    cv_be_frame(30, 3);
+    cv_ok(vnt_poll(&cv_net) == 0 && cv_net.pend_n == 30, "vnet pending before reset");
+    vio_mmio_write(&cv_net.vio, 0x070, 0, 4);
+    cv_ok(cv_net.pend_n == 0 && vnt_poll(&cv_net) == 0, "vnet reset clears pending");
+
+    /* the fd backend over a non-blocking socketpair */
+    if (sy_socketpair(sv) == 0) {
+        unsigned char f[64], got[128];
+        cv_ok(sy_fd_nonblock(sv[0], 1) == 0, "vnet fd nonblock");
+        cv_ok(vnt_init(&cv_net, mac, sv[0]) == 0, "vnet init fd");
+        cv_ok(cv_setup(&cv_net.vio, 0), "vnet fd driver setup");
+        cv_net_txq(&cv_net.vio);
+        cv_tx_idx = 0;
+        cv_ok(vnt_poll(&cv_net) == 0 && cv_net.rx_drops == 0, "vnet fd idle is not an error");
+        for (i = 0; i < 64; i++) f[i] = (unsigned char)(0x40 + i);
+        cv_ok(sy_write_all(sv[1], f, 64) == 0, "vnet fd peer write");
+        cv_desc(0, 0x5000, 2048, 2, 0);
+        cv_kick(&cv_net.vio, 0);
+        cv_ok(cv_used_idx() == 1 && cv_used_len(0) == 76 && memcmp(cv_gm + 0x500c, f, 64) == 0, "vnet fd rx");
+        cv_txdesc(0, 0xc000, 12 + 20, 1, 1);
+        cv_txdesc(1, 0xc100 + 20, 40, 0, 0);
+        cv_txkick(&cv_net.vio, 0);
+        k = sy_read(sv[1], got, sizeof got);
+        cv_ok(k == 60 && got[0] == 0x80 && got[59] == 0x80 + 59, "vnet fd tx");
+        sy_close(sv[0]);
+        sy_close(sv[1]);
+    } else {
+        cv_ok(0, "vnet socketpair");
+    }
+
+    cv_ok(vnt_parse_mac("52:54:00:ab:CD:ef", m) == 0 && m[0] == 0x52 && m[3] == 0xab && m[4] == 0xcd && m[5] == 0xef,
+          "vnet parse mac");
+    cv_ok(vnt_parse_mac("52:54:00:ab:cd", m) == -EINVAL && vnt_parse_mac("52:54:00:ab:cd:ef:01", m) == -EINVAL &&
+              vnt_parse_mac("53:54:00:ab:cd:ef", m) == -EINVAL && vnt_parse_mac("52:54:00:ab:cd:eg", m) == -EINVAL,
+          "vnet parse mac refusals");
+    cv_ok(vtp_open("") == -EINVAL && vtp_open("abcdefghijklmnop") == -EINVAL && vtp_open("a/b") == -EINVAL,
+          "tap bad names");
+}
+
 static vin_dev cv_in2;
 
 static void cv_snap(void) {
@@ -485,6 +668,7 @@ int main(void) {
     cv_cpio();
     cv_boot();
     cv_virtio();
+    cv_vnet();
     cv_snap();
     printf("CHECK_VM pass=%d fail=%d\n", cv_pass, cv_fail);
     return cv_fail ? 1 : 0;

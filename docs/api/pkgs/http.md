@@ -9,7 +9,7 @@ Guide: [`pkgs/http/README.md`](../../../pkgs/http/README.md)
 | [`http.h2client`](#httph2client) | `#pragma cx use http.h2client` | 0.1.0 | mem.bytes,mem.heap,net.hpack,net.h2frame,http.httperr | `pkgs/http/check-h2client.cx` | RFC 9113 HTTP/2 client connection: streams, flow control, GOAWAY, DoS caps (no I/O) |
 | [`http.hcclock`](#httphcclock) | `#pragma cx use http.hcclock` | 0.1.2 | - | `pkgs/http/check-hcclock.cx` | The http package's one entry to time and blocking waits (fixture clock seam) |
 | [`http.httpc`](#httphttpc) | `#pragma cx use http.httpc` | 0.11.1 | http.hcclock,http.httperr,http.httpurl,http.x509chain,http.tlsconn,crypto.x509,crypto.sha256,http.h2client | `pkgs/http/check-httpc.cx` | HTTP/1.1 + HTTPS client (chunked, streaming, timeouts); pool speaks HTTP/2 |
-| [`http.httperr`](#httphttperr) | `#pragma cx use http.httperr` | 0.1.7 | - | - | Unified HTTP/TLS error codes and strerror |
+| [`http.httperr`](#httphttperr) | `#pragma cx use http.httperr` | 0.1.8 | - | - | Unified HTTP/TLS error codes and strerror |
 | [`http.https`](#httphttps) | `#pragma cx use http.https` | 0.2.1 | http.httpc,crypto.sha256 | `pkgs/http/check-https.cx` | Pinned one-shot HTTPS GET over http.httpc |
 | [`http.httpsse`](#httphttpsse) | `#pragma cx use http.httpsse` | 0.1.0 | http.httperr | `pkgs/http/check-httpsse.cx` | Incremental Server-Sent Events (SSE) parser |
 | [`http.httpurl`](#httphttpurl) | `#pragma cx use http.httpurl` | 0.1.0 | http.httperr | `pkgs/http/check-httpurl.cx` | Strict HTTP/HTTPS URL parser |
@@ -529,7 +529,7 @@ Unified HTTP/TLS error codes and strerror
 const char *hc_strerror(int code)
 ```
 
-[source](../../../pkgs/http/httperr.cx#L46)
+[source](../../../pkgs/http/httperr.cx#L47)
 
 ### Constants and types
 

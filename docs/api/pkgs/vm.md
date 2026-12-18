@@ -7,16 +7,19 @@
 | [`vm.cpio`](#vmcpio) | `#pragma cx use vm.cpio` | 0.1.0 | - | - | newc cpio writer for Linux initramfs images (cx-qemu) |
 | [`vm.fdt`](#vmfdt) | `#pragma cx use vm.fdt` | 0.1.0 | - | - | Flattened device tree (DTB v17) writer and lookup reader (cx-qemu) |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.2.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
-| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.2.0 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
+| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.2.1 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
 | [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.1.0 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer (cx-qemu software CPU) |
 | [`vm.pl011`](#vmpl011) | `#pragma cx use vm.pl011` | 0.1.0 | - | - | ARM PrimeCell PL011 UART model: registers, ids, TX/RX interrupts (cx-qemu) |
+| [`vm.tap`](#vmtap) | `#pragma cx use vm.tap` | 0.1.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux TAP device open (TUNSETIFF IFF_TAP\|IFF_NO_PI, non-blocking) (cx-qemu) |
 | [`vm.uart`](#vmuart) | `#pragma cx use vm.uart` | 0.1.0 | - | - | 16550A UART device model: loopback probe, FIFO id, THR-empty and RX interrupts (cx-qemu) |
+| [`vm.unet`](#vmunet) | `#pragma cx use vm.unet` | 0.1.0 | sys.net,sys.poll,sys.fs,sys.time,sys.io,mem.heap | `pkgs/vm/check-unet.cx` | User-mode NAT backend for virtio-net: ARP, DHCP server, ICMP echo, UDP/DNS NAT, TCP terminated and bridged to host sockets; no TAP or root (cx-qemu) |
 | [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option (cx-qemu) |
 | [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu) |
-| [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.1.0 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
-| [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.0 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
+| [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.1.1 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
+| [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
 | [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.1.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
+| [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
 | [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.0 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
 
 ## vm.cpio
@@ -797,8 +800,9 @@ int vmp_add_virtio(vmp_pc *pc, vio_dev *d)
 
 Attach virtio device D (vm.virtio) as the next virtio-mmio slot; before vmp_boot_linux, which
 lists the slots on the kernel command line (virtio_mmio.device=4K@ADDR:IRQ). Slot index or -E2BIG.
+vmp_run calls D->poll (when set) on every tick.
 
-[source](../../../pkgs/vm/pc.cx#L325)
+[source](../../../pkgs/vm/pc.cx#L326)
 
 ### vmp_get_regs
 
@@ -808,7 +812,7 @@ int vmp_get_regs(vmp_pc *pc, vmk_regs *r)
 
 vCPU register state through either backend
 
-[source](../../../pkgs/vm/pc.cx#L336)
+[source](../../../pkgs/vm/pc.cx#L337)
 
 ### vmp_set_regs
 
@@ -816,7 +820,7 @@ vCPU register state through either backend
 int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L344)
+[source](../../../pkgs/vm/pc.cx#L345)
 
 ### vmp_get_sregs
 
@@ -824,7 +828,7 @@ int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L352)
+[source](../../../pkgs/vm/pc.cx#L353)
 
 ### vmp_set_sregs
 
@@ -832,7 +836,7 @@ int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 int vmp_set_sregs(vmp_pc *pc, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L360)
+[source](../../../pkgs/vm/pc.cx#L361)
 
 ### vmp_boot_linux
 
@@ -842,7 +846,7 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
 
 Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry.
 
-[source](../../../pkgs/vm/pc.cx#L369)
+[source](../../../pkgs/vm/pc.cx#L370)
 
 ### vmp_boot_real
 
@@ -852,7 +856,7 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)
 
 Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off).
 
-[source](../../../pkgs/vm/pc.cx#L409)
+[source](../../../pkgs/vm/pc.cx#L410)
 
 ### vmp_com2_send
 
@@ -863,7 +867,7 @@ int vmp_com2_send(vmp_pc *pc, const void *p, long n)
 Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
 0, -ENOMEM, or -E2BIG past 64 MiB queued.
 
-[source](../../../pkgs/vm/pc.cx#L464)
+[source](../../../pkgs/vm/pc.cx#L465)
 
 ### vmp_soft_note
 
@@ -873,7 +877,7 @@ const char *vmp_soft_note(const vmp_pc *pc)
 
 Why the software CPU stopped or the first instruction it could not run ("" when none).
 
-[source](../../../pkgs/vm/pc.cx#L733)
+[source](../../../pkgs/vm/pc.cx#L742)
 
 ### vmp_run
 
@@ -883,7 +887,7 @@ int vmp_run(vmp_pc *pc, long ms)
 
 Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/pc.cx#L739)
+[source](../../../pkgs/vm/pc.cx#L748)
 
 ### vmp_snapshot
 
@@ -894,7 +898,7 @@ int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
 Save PC (stopped between vmp_run calls) into directory DIR (created), with the caller's APP
 bytes (its own set-up: disk path, options) stored alongside.
 
-[source](../../../pkgs/vm/pc.cx#L861)
+[source](../../../pkgs/vm/pc.cx#L872)
 
 ### vmp_snap_config
 
@@ -905,7 +909,7 @@ int vmp_snap_config(const char *dir, vmp_snapcfg *cfg)
 The CONF record of snapshot DIR: what the caller must set up before vmp_restore (vmp_create
 with mem_mb, vmp_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
 
-[source](../../../pkgs/vm/pc.cx#L936)
+[source](../../../pkgs/vm/pc.cx#L947)
 
 ### vmp_snap_app
 
@@ -915,7 +919,7 @@ long vmp_snap_app(const char *dir, void *dst, long cap)
 
 The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT.
 
-[source](../../../pkgs/vm/pc.cx#L948)
+[source](../../../pkgs/vm/pc.cx#L959)
 
 ### vmp_restore
 
@@ -926,7 +930,7 @@ int vmp_restore(vmp_pc *pc, const char *dir)
 Restore snapshot DIR into PC, which the caller set up as vmp_snap_config describes and has not
 run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 
-[source](../../../pkgs/vm/pc.cx#L966)
+[source](../../../pkgs/vm/pc.cx#L977)
 
 ### Constants and types
 
@@ -1155,6 +1159,23 @@ void vpl_write(vpl_uart *u, uint32_t off, uint32_t v)
 | `VPL_CR_LBE` | const | `VPL_CR_LBE = 0x80` |  |
 | `vpl_uart` | type | `typedef struct vpl_uart` |  |
 
+## vm.tap
+
+Source: [`pkgs/vm/tap.cx`](../../../pkgs/vm/tap.cx)
+
+Linux TAP device open (TUNSETIFF IFF_TAP|IFF_NO_PI, non-blocking) (cx-qemu)
+
+### vtp_open
+
+```c
+int vtp_open(const char *name)
+```
+
+Attach to the TAP interface NAME (created when the caller may, else it must exist and be
+owned by this user). The non-blocking fd, or -errno.
+
+[source](../../../pkgs/vm/tap.cx#L37)
+
 ## vm.uart
 
 Source: [`pkgs/vm/uart.cx`](../../../pkgs/vm/uart.cx)
@@ -1227,6 +1248,125 @@ Guest OUT of V to register REG (0..7).
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `vmu_uart` | type | `typedef struct vmu_uart` |  |
+
+## vm.unet
+
+Source: [`pkgs/vm/unet.cx`](../../../pkgs/vm/unet.cx)
+
+User-mode NAT backend for virtio-net: ARP, DHCP server, ICMP echo, UDP/DNS NAT, TCP terminated and bridged to host sockets; no TAP or root (cx-qemu)
+
+### unt_send
+
+```c
+long unt_send(void *bud, const void *buf, long n)
+```
+
+One frame from the guest (vnt be_send). Always 0: what is not for us is dropped.
+
+[source](../../../pkgs/vm/unet.cx#L902)
+
+### unt_poll
+
+```c
+int unt_poll(unt_nat *u)
+```
+
+Service host sockets and timers; frames queued for the guest by this call.
+
+[source](../../../pkgs/vm/unet.cx#L948)
+
+### unt_recv
+
+```c
+long unt_recv(void *bud, void *buf, long cap)
+```
+
+One frame for the guest (vnt be_recv): its length, 0 when none is waiting.
+
+[source](../../../pkgs/vm/unet.cx#L1021)
+
+### unt_tcp_active
+
+```c
+int unt_tcp_active(const unt_nat *u)
+```
+
+TCP connections of U not yet closed (lingering ones not counted).
+
+[source](../../../pkgs/vm/unet.cx#L1035)
+
+### unt_close
+
+```c
+void unt_close(unt_nat *u)
+```
+
+Close every host socket of U and drop its connections and queued frames.
+
+[source](../../../pkgs/vm/unet.cx#L1043)
+
+### unt_host_dns
+
+```c
+uint32_t unt_host_dns(void)
+```
+
+The host's upstream resolver: /etc/resolv.conf, then systemd-resolved's own list, then 1.1.1.1.
+
+[source](../../../pkgs/vm/unet.cx#L1111)
+
+### unt_defaults
+
+```c
+void unt_defaults(unt_cfg *c)
+```
+
+C = 10.0.2.0/24 (gateway .2, DNS .3, guest .15), resolver from the host, port 53, no flags.
+
+[source](../../../pkgs/vm/unet.cx#L1126)
+
+### unt_parse_net
+
+```c
+int unt_parse_net(const char *s, unt_cfg *c)
+```
+
+"A.B.C.D/P" with P 8..24: network, gateway .2, DNS .3, guest .15. 0 or -EINVAL.
+
+[source](../../../pkgs/vm/unet.cx#L1136)
+
+### unt_init
+
+```c
+int unt_init(unt_nat *u, const unt_cfg *c)
+```
+
+Set up U from C (a copy is kept). The upstream resolver is looked up when C leaves it 0.
+
+[source](../../../pkgs/vm/unet.cx#L1153)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `UNT_RING` | const | `UNT_RING = 512` | frames queued for the guest |
+| `UNT_FRAME` | const | `UNT_FRAME = 1536` | one Ethernet frame, no FCS |
+| `UNT_TCP_MAX` | const | `UNT_TCP_MAX = 160` | concurrent guest TCP connections |
+| `UNT_UDP_MAX` | const | `UNT_UDP_MAX = 96` | concurrent UDP bindings (guest source ports) |
+| `UNT_BUF` | const | `UNT_BUF = 65536` | per-connection buffer each way |
+| `UNT_MSS` | const | `UNT_MSS = 1460` |  |
+| `UNT_RTO_MS` | const | `UNT_RTO_MS = 400` | first retransmission timeout |
+| `UNT_RTO_MAX` | const | `UNT_RTO_MAX = 8000` |  |
+| `UNT_RETRIES` | const | `UNT_RETRIES = 12` | retransmissions without progress before giving up |
+| `UNT_LINGER_MS` | const | `UNT_LINGER_MS = 2000` | closed connection kept to re-ACK a retransmitted FIN |
+| `UNT_CONNECT_MS` | const | `UNT_CONNECT_MS = 75000` | host connect limit |
+| `UNT_UDP_IDLE_MS` | const | `UNT_UDP_IDLE_MS = 60000` |  |
+| `UNT_DNS_IDLE_MS` | const | `UNT_DNS_IDLE_MS = 15000` |  |
+| `UNT_UDP_BATCH` | const | `UNT_UDP_BATCH = 32` | datagrams taken from one socket per poll |
+| `unt_cfg` | type | `typedef struct unt_cfg` |  |
+| `unt_tcp` | type | `typedef struct unt_tcp` |  |
+| `unt_udp` | type | `typedef struct unt_udp` |  |
+| `unt_nat` | type | `typedef struct unt_nat` |  |
 
 ## vm.vblk
 
@@ -1516,7 +1656,7 @@ void vma_mmio(vma_vm *m, uint64_t a, unsigned char *d, int len, int wr)
 
 One MMIO access of LEN bytes at A; D holds the data (write) or receives it (read).
 
-[source](../../../pkgs/vm/virt.cx#L570)
+[source](../../../pkgs/vm/virt.cx#L573)
 
 ### vma_run
 
@@ -1526,7 +1666,7 @@ int vma_run(vma_vm *m, long ms)
 
 Run until the guest powers off, resets or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/virt.cx#L606)
+[source](../../../pkgs/vm/virt.cx#L609)
 
 ### Constants and types
 
@@ -1559,7 +1699,7 @@ void vio_init(vio_dev *d, uint32_t id, int nq, uint64_t features)
 
 Prepare D as device ID with NQ queues and FEATURES; config bytes go in d->cfg[0..cfg_n).
 
-[source](../../../pkgs/vm/virtio.cx#L77)
+[source](../../../pkgs/vm/virtio.cx#L79)
 
 ### vio_config_changed
 
@@ -1569,7 +1709,7 @@ void vio_config_changed(vio_dev *d)
 
 Set the config-change interrupt (after the model changed d->cfg).
 
-[source](../../../pkgs/vm/virtio.cx#L100)
+[source](../../../pkgs/vm/virtio.cx#L102)
 
 ### vio_mmio_read
 
@@ -1577,7 +1717,7 @@ Set the config-change interrupt (after the model changed d->cfg).
 uint32_t vio_mmio_read(vio_dev *d, uint32_t off, int size)
 ```
 
-[source](../../../pkgs/vm/virtio.cx#L106)
+[source](../../../pkgs/vm/virtio.cx#L108)
 
 ### vio_mmio_write
 
@@ -1585,7 +1725,7 @@ uint32_t vio_mmio_read(vio_dev *d, uint32_t off, int size)
 void vio_mmio_write(vio_dev *d, uint32_t off, uint32_t v, int size)
 ```
 
-[source](../../../pkgs/vm/virtio.cx#L131)
+[source](../../../pkgs/vm/virtio.cx#L133)
 
 ### vio_pop
 
@@ -1597,7 +1737,7 @@ Take the next available descriptor chain of queue QI into C.
 1 when there was one, 0 when the ring is empty, -EINVAL on a malformed chain (the device is
 then flagged NEEDS_RESET as the spec asks).
 
-[source](../../../pkgs/vm/virtio.cx#L198)
+[source](../../../pkgs/vm/virtio.cx#L200)
 
 ### vio_push
 
@@ -1607,7 +1747,7 @@ void vio_push(vio_dev *d, int qi, const vio_chain *c, uint32_t written)
 
 Return chain C to the driver with WRITTEN bytes written, and raise the used-buffer interrupt.
 
-[source](../../../pkgs/vm/virtio.cx#L252)
+[source](../../../pkgs/vm/virtio.cx#L254)
 
 ### vio_chain_read
 
@@ -1617,7 +1757,7 @@ long vio_chain_read(const vio_chain *c, long off, void *dst, long n)
 
 Copy N bytes at byte offset OFF of the driver-readable segments of C into DST; bytes copied.
 
-[source](../../../pkgs/vm/virtio.cx#L271)
+[source](../../../pkgs/vm/virtio.cx#L273)
 
 ### vio_chain_write
 
@@ -1627,7 +1767,7 @@ long vio_chain_write(const vio_chain *c, long off, const void *src, long n)
 
 Copy N bytes from SRC to byte offset OFF of the device-writable segments of C; bytes copied.
 
-[source](../../../pkgs/vm/virtio.cx#L290)
+[source](../../../pkgs/vm/virtio.cx#L292)
 
 ### vio_snap
 
@@ -1638,7 +1778,7 @@ long vio_snap(vio_dev *d, unsigned char *dst, long cap)
 Write D's state (transport registers, queues, config, then the device model's) into DST:
 the byte count, or the size needed when CAP is too small.
 
-[source](../../../pkgs/vm/virtio.cx#L313)
+[source](../../../pkgs/vm/virtio.cx#L315)
 
 ### vio_unsnap
 
@@ -1648,7 +1788,7 @@ int vio_unsnap(vio_dev *d, const unsigned char *p, long n)
 
 Load what vio_snap wrote into D (set up the same way: same device, same callbacks).
 
-[source](../../../pkgs/vm/virtio.cx#L324)
+[source](../../../pkgs/vm/virtio.cx#L326)
 
 ### Constants and types
 
@@ -1689,6 +1829,66 @@ it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENOD
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `vmak_kvm` | type | `typedef struct vmak_kvm` |  |
+
+## vm.vnet
+
+Source: [`pkgs/vm/vnet.cx`](../../../pkgs/vm/vnet.cx)
+
+virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu)
+
+### vnt_poll
+
+```c
+int vnt_poll(vnt_dev *n)
+```
+
+Move frames from the backend into the driver's receive buffers; frames delivered.
+
+[source](../../../pkgs/vm/vnet.cx#L92)
+
+### vnt_init
+
+```c
+int vnt_init(vnt_dev *n, const unsigned char mac[6], int backend_fd)
+```
+
+Set up N as a virtio-net device with MAC whose frames go to and come from BACKEND_FD
+(non-blocking, one frame per read/write: a TAP fd), or -1 to install callbacks later.
+
+[source](../../../pkgs/vm/vnet.cx#L145)
+
+### vnt_backend
+
+```c
+void vnt_backend(vnt_dev *n, long (*recv)(void *bud, void *buf, long cap), long (*send)(void *bud, const void *buf, long len), void *bud)
+```
+
+Replace the backend with RECV (one frame into BUF: its length, 0 when none, -errno) and
+SEND (one frame: 0 or -errno), both called with BUD.
+
+[source](../../../pkgs/vm/vnet.cx#L168)
+
+### vnt_parse_mac
+
+```c
+int vnt_parse_mac(const char *s, unsigned char mac[6])
+```
+
+Parse "xx:xx:xx:xx:xx:xx" (hex, ':' or '-') into MAC; 0 or -EINVAL (also for a multicast
+address, whose low bit of the first byte is set).
+
+[source](../../../pkgs/vm/vnet.cx#L185)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `VNT_HDR` | const | `VNT_HDR = 12` | virtio_net_hdr with num_buffers (VERSION_1) |
+| `VNT_FMAX` | const | `VNT_FMAX = 65550` | largest frame accepted from either side |
+| `VNT_POLL_MAX` | const | `VNT_POLL_MAX = 256` | frames moved per vnt_poll call at most |
+| `VNT_Q_RX` | const | `VNT_Q_RX = 0` |  |
+| `VNT_Q_TX` | const | `VNT_Q_TX = 1` |  |
+| `vnt_dev` | type | `typedef struct vnt_dev` |  |
 
 ## vm.x86
 
