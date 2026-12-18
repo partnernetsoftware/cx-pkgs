@@ -7,10 +7,100 @@ own repository `cx-qemu`.
 
 - Plan (why, architecture, phases V0-V6, constraints, decisions):
   [company-dev-hub `docs/products/cx-qemu-agent-workstation-and-ci-plan.md`](https://github.com/partnernetsoftware/company-dev-hub/blob/main/docs/products/cx-qemu-agent-workstation-and-ci-plan.md).
-  This file does not repeat the plan; it tracks **where each target stands now**.
+  This file does not repeat the plan; it holds **how the system is built now** (section 0) and
+  **where each target stands now** (sections 3-4).
 - Agent contract for computer use: [COMPUTER-USE.md](COMPUTER-USE.md).
 
-## 1. The rule: one PR, one matrix update
+## 0. Architecture (living: upsert in the PR that changes it)
+
+Five layers, all pure cx, written from public specifications and vendor documentation, no QEMU
+code. Each item says where it lives: **main**, an open **PR**, or a **branch**. When a PR changes
+a layer (new module, new interface, a design choice reversed), it edits this section in the same
+PR, so this stays a description of the system as it is, not a history.
+
+```
+ 5 apps        cx-qemu (CLI + MCP)   cxq-runner   cx-ctr   winimg   cx-darwin
+ 4 control     KVM control (screen, keys, pointer, displays, VNC/web, stream) + guest agents (a11y) -> MCP
+ 3 host svc    network (TAP / user NAT)   snapshot / CoW fork   cross-OS user mode
+ 2 machines    x86 PC (direct boot | UEFI)   arm64 virt (DT | UEFI)   devices (virtio, NVMe, PS/2, xHCI)
+ 1 CPU         accel interface: KVM accel | WHP | HVF | VZ | soft (interpreter + block translator)
+```
+
+### Layer 1: CPU execution (swappable accelerators)
+
+- **One accel interface per architecture.** The machine model never calls a hypervisor directly:
+  x86 `vm.pc` picks KVM accel / soft on main, + WHP in [#29]/[#53] (`vmp_create_accel`, `--accel auto|kvm|whp|soft`,
+  auto = fastest that opens); arm64 `vm.virt` talks to `vma_accel` (map / dirty / spi / set_reg /
+  run / close), filled by `vm.virtkvm` (KVM accel), `vm.virthvf` (HVF) or `vm.virtsoft` (soft).
+  Owner rule: use hardware acceleration when present, always keep the soft path.
+- **KVM accel** `pkgs/vm/kvm.cx` (main): x86 and arm64 hosts, in-kernel irqchip / vGICv3.
+- **WHP** `pkgs/vm/whp.cx` ([#29], [#53]): WinHvPlatform.dll loaded at run time; WHP has no
+  irqchip, so the PIC/PIT/I/O APIC/LAPIC of `vm.pcdev` run in user space and MMIO exits are
+  decoded (x86 MOV decoder), rare instructions finished by `vm.x86`.
+- **HVF** `pkgs/vm/hvf.cx` + `virthvf.cx` ([#24]): Hypervisor.framework via `sys.dl` from the dyld
+  cache (no linking), in-kernel GICv3 (macOS 15+), needs the `com.apple.security.hypervisor`
+  entitlement (ad-hoc sign).
+- **VZ** `pkgs/vm/vz.cx` + `pkgs/os/objc.cx` (main, #34): Virtualization.framework through the ObjC
+  runtime from cx. The only route to macOS guests (Apple silicon, max 2 per Mac), and Linux arm64
+  guests with **Rosetta for Linux**, which is how the M4 Pro runs x86_64 Linux user code fast.
+- **Soft CPUs**: `vm.x86` (main: interpreter, MMU + soft TLB, long mode; decode cache + iTLB in
+  [#39]); `vm.x86bt` block translator, guest blocks re-encoded as host x86_64 code with inline
+  soft-TLB lookups, interpreter as fallback and oracle (branch `claude/project-thread-tvckh1`:
+  Ubuntu kernel boot 145 s -> 6.2 s); `vm.a64` arm64 CPU (EL0/EL1, VMSAv8-64) + `vm.gic3` ([#39]);
+  both guests on arm64 Linux and Windows hosts ([#61]). arm64 translator: not started.
+
+### Layer 2: machines and devices
+
+- **x86 PC, direct Linux boot** `vm.pc` + `vm.pcboot` + `vm.pcdev` (main): bzImage + initrd, 8259,
+  8254, xAPIC, UART (`vm.uart`).
+- **x86 PC, UEFI** `vm.pcfw` + `vm.pci` + `vm.acpi` + `vm.fwcfg` + `vm.nvme` ([#53]): stock OVMF,
+  PCI host/ISA/PM bridges, ACPI tables via the fw_cfg loader, user-space I/O APIC, NVMe with
+  MSI-X, display with EDID. Runs on KVM accel, WHP and soft; reaches Windows 11 Setup on KVM accel.
+- **arm64 virt** `vm.virt` + `vm.fdt` + `vm.pl011` (main): GICv3 layout, PL011 console and agent
+  UART, PL031 RTC, PSCI, simple-framebuffer; SMP `--smp N` ([#57]). arm64 UEFI (AAVMF): V4, not
+  started.
+- **Devices**: virtio-mmio `vm.virtio`, `vm.vblk` (CoW overlay in [#55]), `vm.vnet`,
+  `vm.vinput` (main); `vm.vgpu` virtio-gpu with hot-plug monitors ([#52]); `vm.i8042` PS/2 and
+  `vm.xhci` USB tablet for firmware guests ([#58]).
+
+### Layer 3: host services
+
+- **Network** `vm.tap` and `vm.unet` (main): user-mode NAT (ARP, DHCP, DNS, UDP NAT, TCP
+  termination) needs no root and works on macOS hosts.
+- **Snapshot / fork** (main #28, arm64 #54): state records + sparse RAM; forks map RAM
+  `MAP_PRIVATE` copy-on-write, so N forks share one image (fork answers in ~0.13 s on KVM accel).
+  Soft-CPU snapshots and CoW fork disks in [#55] (fork 0.37 s vs 143 s boot).
+- **Cross-OS user mode** `vm.xnu` / `apps/cx-darwin` ([#64]): runs cx-built macOS x86_64 programs on
+  Linux x86_64 with no VM, via Linux Syscall User Dispatch and Darwin syscall translation
+  (186/193 checks). Cheaper than plan V5 (tape-based xlate) for the macOS CI cells.
+
+### Layer 4: agent control (computer use)
+
+- **KVM control** (keyboard/video/mouse, host side, works over every accelerator and the soft
+  CPU): framebuffer capture, virtio/PS/2/xHCI input injection, timed input scripts `cqcu.cx`
+  (main); live screen `pkgs/rfb` VNC server + browser viewer, `cqscreen.cx` (main); RFB client for
+  Apple's VZ VNC `rfb.client` (main); multi-monitor + low-latency binary stream `cqstream.cx` ([#52]).
+- **Guest agents** (same JSON-lines protocol): `cxqga` Linux (AT-SPI over `pkgs/dbus`, XTEST
+  Unicode typing `qinput.cx`), `cxqga-win` (UIA over raw COM, `pkgs/win`), `cxqga-mac` (AX,
+  `qax.cx`, `qmin.cx`) (main). **One accessibility schema** for all three:
+  `a11y-schema.tsv` (UIA control types canonical), enforced by `check-a11y-schema.cx`.
+- **MCP**: `cqmcp.cx` (x86 and arm64 machines, main) and `cqmac.cx` (VZ, main) expose the same tool
+  names; contract in [COMPUTER-USE.md](COMPUTER-USE.md) (computer-use v2).
+
+### Layer 5: applications
+
+- `cx-qemu` (`apps/cx-qemu/cx-qemu.cx`, `cqvirt.cx`, `cqmac.cx`; `cqfw.cx` in [#53]): run / mcp /
+  selftest / macos run|mcp|clone.
+- `cxq-runner` (`apps/cxq-runner`, main): a fresh VM per GitHub job, JIT runner config, in-VM fork
+  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#68];
+  adoption order in section 6a.
+- `cx-ctr` (`apps/cx-ctr` + `pkgs/ctr`, [#56]): OCI pull, layer store, Linux namespaces and cgroups
+  runtime (container track C0/C1); on macOS and Windows it will run inside a small cx-qemu Linux VM.
+- `winimg` (`apps/cx-qemu/winimg`, main): offline-built minimal Windows images from evaluation ISOs;
+  disks published privately in `cxq-images`.
+- `cx-darwin` (layer 3, [#64]).
+
+## 1. The rule: one PR, one matrix (and architecture) update
 
 This file is coupled to the code. **Any PR that changes the state of a cell below updates that
 cell in the same PR**, with a link to the PR, workflow or check that proves it. A PR that lands
@@ -152,6 +242,15 @@ each stage.
 [#53]: https://github.com/partnernetsoftware/cx-pkgs/pull/53
 [cxqimg]: https://github.com/partnernetsoftware/cxq-images/releases
 [vka]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm-arm64.yml
+[#52]: https://github.com/partnernetsoftware/cx-pkgs/pull/52
+[#54]: https://github.com/partnernetsoftware/cx-pkgs/pull/54
+[#55]: https://github.com/partnernetsoftware/cx-pkgs/pull/55
+[#56]: https://github.com/partnernetsoftware/cx-pkgs/pull/56
+[#57]: https://github.com/partnernetsoftware/cx-pkgs/pull/57
+[#58]: https://github.com/partnernetsoftware/cx-pkgs/pull/58
+[#61]: https://github.com/partnernetsoftware/cx-pkgs/pull/61
+[#64]: https://github.com/partnernetsoftware/cx-pkgs/pull/64
+[#68]: https://github.com/partnernetsoftware/cx-pkgs/pull/68
 [wga]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/win-guest-agent.yml?query=branch%3Amain
 [#15]: https://github.com/partnernetsoftware/cx-pkgs/pull/15
 [#17]: https://github.com/partnernetsoftware/cx-pkgs/pull/17
