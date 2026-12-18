@@ -1,6 +1,13 @@
 # http
 
-HTTP/1.1, HTTP/2 and TLS 1.3 client modules (`http.httpc`, `http.tlsconn`, `http.h2client`, ...).
+HTTP/1.1, HTTP/2 and TLS client modules (`http.httpc`, `http.tlsconn`, `http.h2client`, ...).
+
+TLS is 1.3 first, with a TLS 1.2 fallback (http.tlsconn 0.3.0, crypto.tls12): one ClientHello offers
+1.3 and, after it, ECDHE-ECDSA and ECDHE-RSA with AES-128/256-GCM, extended master secret and SNI. A
+server that speaks 1.3 always negotiates 1.3; only a server that answers with a TLS 1.2 ServerHello
+gets 1.2, with the same certificate chain verification. A 1.2 ServerHello carrying the RFC 8446
+downgrade sentinel is refused, so a 1.3 server cannot be talked down. There is no switch that forces
+1.2. `hc_tls_version` reports what was negotiated.
 The API reference is generated in `docs/api/pkgs/http.md`.
 
 ## Known issues, fixed
