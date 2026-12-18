@@ -38,6 +38,12 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    in `facts/apps-case-known-break.tsv` with its exact fail form and CI run ids. Timing checks
    use deadlines that only a hang can meet, except where the deadline itself is what is
    tested; macOS cells share the self-hosted M4 Pro with VM jobs and run slower under load.
+7. Never cancel, rerun or delete a run you did not start. Superseded runs of your own pull
+   request are cancelled by its `concurrency` group; nothing else cancels runs by hand or by
+   script. A cancelled `ci-ok` is red on that pull request, so sweeping other runs to free
+   runners stalls every other thread (12-18: open pull requests' CI and VM runs were
+   cancelled in sweeps at 10:30, 10:37 and 10:44Z, while main's run was left alone). If
+   runners are short, ask in the project chat instead.
 
 ## Generated files and merge conflicts
 

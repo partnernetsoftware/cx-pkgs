@@ -1,0 +1,409 @@
+#pragma cx module client
+/* pkgs/rfb/client.cx -- RFB (VNC) client: read a remote screen and send keys and pointer events
+ * (rfb.client). cx-qemu uses it on the VNC server that Apple's Virtualization.framework runs for
+ * a macOS guest; it works with any RFB 3.8 server (cx's own rfb.rfb, QEMU, macOS Screen Sharing
+ * with VNC password).
+ *
+ * Implements RFC 6143 from the client side: ProtocolVersion 3.8 (3.3/3.7 servers too), security
+ * None (1) and VNC Authentication (2, rfb.vncauth), ClientInit (shared), ServerInit,
+ * SetPixelFormat (32 bpp little-endian true colour, red 16 green 8 blue 0: B,G,R,X bytes in
+ * memory), SetEncodings, FramebufferUpdateRequest, KeyEvent, PointerEvent, ClientCutText; server
+ * messages FramebufferUpdate with Raw (0) rectangles and the pseudo-encodings DesktopSize (-223),
+ * ExtendedDesktopSize (-308), Cursor (-239, consumed) and LastRect (-224), SetColourMapEntries
+ * (consumed), Bell, ServerCutText (kept, see rfc_cut). Written from the specification; no
+ * third-party code. Raw only, because the peers are on the same host: no decoding cost.
+ *
+ *   int  rfc_open(rfc_client *c, int port, const char *password, long ms, char *err, int cap)
+ *            connect to 127.0.0.1:PORT and complete the handshake; 0 or -errno
+ *   int  rfc_update(rfc_client *c, int incremental, long ms)
+ *            ask for the screen (whole or changes since the last update; after a size change
+ *            always whole) and apply the reply;
+ *            the number of pixels updated, 0 when nothing came within MS, or -errno
+ *   int  rfc_pointer(rfc_client *c, int x, int y, int buttons)    RFB mask: 1 left 2 middle 4 right
+ *                                                                  8/16 wheel up/down, 32/64 left/right;
+ *                                                                  x, y are clamped to the screen
+ *   int  rfc_key(rfc_client *c, unsigned keysym, int down)        X11 keysym
+ *   int  rfc_send_cut(rfc_client *c, const char *latin1, long n)  ClientCutText
+ *   long rfc_cut(rfc_client *c, char *dst, long cap)              last ServerCutText, its length
+ *   void rfc_close(rfc_client *c)
+ *
+ * c->fb holds c->w * c->h pixels of 4 bytes (B, G, R, unused); c->serial counts updates applied. */
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.heap
+#pragma cx use rfb.vncauth
+
+enum { RFC_MAX_DIM = 8192, RFC_CUT_MAX = 1 << 20 };
+
+typedef struct rfc_client {
+    int fd;
+    int w, h;
+    unsigned char *fb;
+    char name[256];
+    long serial;   /* FramebufferUpdates applied */
+    long bells;
+    char *cut;     /* last server clipboard text (Latin-1), NUL terminated */
+    long cut_n;
+    int need_full; /* the size changed: the next update asks for the whole screen */
+} rfc_client;
+
+static int rfc_wait_in(int fd, long ms) {
+    sy_pollfd_t p;
+    int r;
+    p.fd = fd;
+    p.events = SY_POLLIN;
+    p.revents = 0;
+    r = sy_poll(&p, 1, ms);
+    if (r < 0) return r;
+    return r > 0 ? 1 : 0;
+}
+
+/* Read exactly N bytes, each wait bounded by MS. */
+static int rfc_read(rfc_client *c, void *buf, long n, long ms) {
+    unsigned char *b = (unsigned char *)buf;
+    long got = 0;
+    while (got < n) {
+        int w = rfc_wait_in(c->fd, ms);
+        long k;
+        if (w < 0) return w;
+        if (w == 0) return -ETIMEDOUT;
+        k = sy_recv(c->fd, b + got, n - got);
+        if (k < 0) return (int)k;
+        if (k == 0) return -ECONNRESET;
+        got += k;
+    }
+    return 0;
+}
+
+static int rfc_skip(rfc_client *c, long n, long ms) {
+    unsigned char t[4096];
+    while (n > 0) {
+        long k = n < (long)sizeof t ? n : (long)sizeof t;
+        int r = rfc_read(c, t, k, ms);
+        if (r) return r;
+        n -= k;
+    }
+    return 0;
+}
+
+static unsigned rfc_u16(const unsigned char *p) { return ((unsigned)p[0] << 8) | p[1]; }
+static unsigned rfc_u32(const unsigned char *p) {
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3];
+}
+static void rfc_p16(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v >> 8);
+    p[1] = (unsigned char)v;
+}
+static void rfc_p32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static int rfc_resize(rfc_client *c, int w, int h) {
+    unsigned char *n;
+    if (w <= 0 || h <= 0 || w > RFC_MAX_DIM || h > RFC_MAX_DIM) return -EPROTO;
+    if (w == c->w && h == c->h && c->fb) return 0;
+    n = (unsigned char *)mm_zalloc((long)w * h * 4);
+    if (!n) return -ENOMEM;
+    mm_free(c->fb);
+    c->fb = n;
+    c->w = w;
+    c->h = h;
+    c->need_full = 1;
+    return 0;
+}
+
+static void rfc_msg(char *err, int cap, const char *s) {
+    if (err && cap > 0) snprintf(err, (size_t)cap, "%s", s);
+}
+
+int rfc_open(rfc_client *c, int port, const char *password, long ms, char *err, int cap) {
+    unsigned char b[64], ver[12];
+    int r, minor, chosen = 0;
+    unsigned n;
+    if (!c) return -EINVAL;
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+    if (port <= 0 || port > 65535) {
+        rfc_msg(err, cap, "port out of range");
+        return -EINVAL;
+    }
+    c->fd = sy_tcp_connect(port);
+    if (c->fd < 0) {
+        r = c->fd;
+        c->fd = -1;
+        rfc_msg(err, cap, "connect failed");
+        return r;
+    }
+    if ((r = rfc_read(c, ver, 12, ms)) != 0) goto fail;
+    if (memcmp(ver, "RFB 003.", 8) != 0) {
+        rfc_msg(err, cap, "not an RFB server");
+        r = -EPROTO;
+        goto fail;
+    }
+    minor = (ver[8] - '0') * 100 + (ver[9] - '0') * 10 + (ver[10] - '0');
+    if (minor >= 8) minor = 8;
+    else if (minor >= 7) minor = 7;
+    else minor = 3;
+    snprintf((char *)b, sizeof b, "RFB 003.00%d\n", minor);
+    if ((r = sy_send_all(c->fd, b, 12)) < 0) goto fail;
+    if (minor == 3) {
+        if ((r = rfc_read(c, b, 4, ms)) != 0) goto fail;
+        chosen = (int)rfc_u32(b);
+    } else {
+        unsigned char types[255];
+        int i, k;
+        if ((r = rfc_read(c, b, 1, ms)) != 0) goto fail;
+        k = b[0];
+        if (k == 0) {
+            rfc_msg(err, cap, "server refused the connection");
+            r = -ECONNREFUSED;
+            goto fail;
+        }
+        if ((r = rfc_read(c, types, k, ms)) != 0) goto fail;
+        for (i = 0; i < k; i++)
+            if (types[i] == 2 && password && password[0]) chosen = 2;
+        if (!chosen)
+            for (i = 0; i < k; i++)
+                if (types[i] == 1) chosen = 1;
+        if (!chosen) {
+            rfc_msg(err, cap, password && password[0] ? "no usable security type" : "server wants a password");
+            r = -EACCES;
+            goto fail;
+        }
+        b[0] = (unsigned char)chosen;
+        if ((r = sy_send_all(c->fd, b, 1)) < 0) goto fail;
+    }
+    if (chosen == 2) {
+        unsigned char ch[16], resp[16];
+        if (!password || !password[0]) {
+            rfc_msg(err, cap, "server wants a password");
+            r = -EACCES;
+            goto fail;
+        }
+        if ((r = rfc_read(c, ch, 16, ms)) != 0) goto fail;
+        rfbva_response(password, ch, resp);
+        if ((r = sy_send_all(c->fd, resp, 16)) < 0) goto fail;
+    } else if (chosen != 1) {
+        rfc_msg(err, cap, "unsupported security type");
+        r = -EPROTO;
+        goto fail;
+    }
+    if (chosen == 2 || minor == 8) {
+        if ((r = rfc_read(c, b, 4, ms)) != 0) goto fail;
+        if (rfc_u32(b) != 0) {
+            rfc_msg(err, cap, chosen == 2 ? "authentication failed" : "security handshake failed");
+            r = -EACCES;
+            goto fail;
+        }
+    }
+    b[0] = 1; /* ClientInit: shared */
+    if ((r = sy_send_all(c->fd, b, 1)) < 0) goto fail;
+    if ((r = rfc_read(c, b, 24, ms)) != 0) goto fail;
+    n = rfc_u32(b + 20);
+    {
+        unsigned keep = n < sizeof c->name - 1 ? n : (unsigned)sizeof c->name - 1;
+        if ((r = rfc_read(c, c->name, keep, ms)) != 0) goto fail;
+        c->name[keep] = 0;
+        if (n > keep && (r = rfc_skip(c, n - keep, ms)) != 0) goto fail;
+    }
+    if ((r = rfc_resize(c, (int)rfc_u16(b), (int)rfc_u16(b + 2))) != 0) goto fail;
+    /* SetPixelFormat: 32 bpp, depth 24, little-endian, true colour, 255/255/255, shifts 16/8/0 */
+    memset(b, 0, 20);
+    b[0] = 0;
+    b[4] = 32;
+    b[5] = 24;
+    b[6] = 0;
+    b[7] = 1;
+    rfc_p16(b + 8, 255);
+    rfc_p16(b + 10, 255);
+    rfc_p16(b + 12, 255);
+    b[14] = 16;
+    b[15] = 8;
+    b[16] = 0;
+    if ((r = sy_send_all(c->fd, b, 20)) < 0) goto fail;
+    {
+        static const int rfc_encs[] = {0, -223, -308, -239, -224};
+        int i, ne = (int)(sizeof rfc_encs / sizeof rfc_encs[0]);
+        b[0] = 2;
+        b[1] = 0;
+        rfc_p16(b + 2, (unsigned)ne);
+        for (i = 0; i < ne; i++) rfc_p32(b + 4 + 4 * i, (unsigned)rfc_encs[i]);
+        if ((r = sy_send_all(c->fd, b, 4 + 4 * ne)) < 0) goto fail;
+    }
+    return 0;
+fail:
+    if (err && cap > 0 && !err[0]) snprintf(err, (size_t)cap, "handshake: %s", strerror(-r));
+    sy_close(c->fd);
+    c->fd = -1;
+    mm_free(c->fb);
+    c->fb = 0;
+    return r < 0 ? r : -EPROTO;
+}
+
+static int rfc_request(rfc_client *c, int incremental) {
+    unsigned char b[10];
+    if (c->need_full) incremental = 0;
+    c->need_full = 0;
+    b[0] = 3;
+    b[1] = (unsigned char)(incremental ? 1 : 0);
+    rfc_p16(b + 2, 0);
+    rfc_p16(b + 4, 0);
+    rfc_p16(b + 6, (unsigned)c->w);
+    rfc_p16(b + 8, (unsigned)c->h);
+    return sy_send_all(c->fd, b, 10) < 0 ? -EIO : 0;
+}
+
+/* One server message (its type byte already read). Returns pixels updated (FramebufferUpdate),
+   0 for other messages, or -errno. */
+static int rfc_message(rfc_client *c, int type, long ms) {
+    unsigned char b[16];
+    int r;
+    if (type == 0) {
+        unsigned nr, i;
+        long px = 0;
+        if ((r = rfc_read(c, b, 3, ms)) != 0) return r;
+        nr = rfc_u16(b + 1);
+        for (i = 0; i < nr; i++) {
+            int x, y, w, h, enc;
+            if ((r = rfc_read(c, b, 12, ms)) != 0) return r;
+            x = (int)rfc_u16(b);
+            y = (int)rfc_u16(b + 2);
+            w = (int)rfc_u16(b + 4);
+            h = (int)rfc_u16(b + 6);
+            enc = (int)rfc_u32(b + 8);
+            if (enc == 0) {
+                int row;
+                if (x + w > c->w || y + h > c->h) return -EPROTO;
+                for (row = 0; row < h; row++) {
+                    r = rfc_read(c, c->fb + ((long)(y + row) * c->w + x) * 4, (long)w * 4, ms);
+                    if (r) return r;
+                }
+                px += (long)w * h;
+            } else if (enc == -223) {
+                if ((r = rfc_resize(c, w, h)) != 0) return r;
+            } else if (enc == -308) {
+                if ((r = rfc_read(c, b, 4, ms)) != 0) return r;
+                if ((r = rfc_skip(c, (long)b[0] * 16, ms)) != 0) return r;
+                if (w > 0 && h > 0 && (r = rfc_resize(c, w, h)) != 0) return r;
+            } else if (enc == -239) {
+                if ((r = rfc_skip(c, (long)w * h * 4 + (long)((w + 7) / 8) * h, ms)) != 0) return r;
+            } else if (enc == -224) {
+                break;
+            } else
+                return -EPROTO; /* an encoding we never asked for */
+        }
+        c->serial++;
+        return (int)(px > 0x7fffffff ? 0x7fffffff : px);
+    }
+    if (type == 1) {
+        if ((r = rfc_read(c, b, 5, ms)) != 0) return r;
+        return rfc_skip(c, (long)rfc_u16(b + 3) * 6, ms);
+    }
+    if (type == 2) {
+        c->bells++;
+        return 0;
+    }
+    if (type == 3) {
+        unsigned n;
+        if ((r = rfc_read(c, b, 7, ms)) != 0) return r;
+        n = rfc_u32(b + 3);
+        if (n > RFC_CUT_MAX) return rfc_skip(c, n, ms);
+        {
+            char *t = (char *)mm_alloc((long)n + 1);
+            if (!t) return -ENOMEM;
+            if ((r = rfc_read(c, t, n, ms)) != 0) {
+                mm_free(t);
+                return r;
+            }
+            t[n] = 0;
+            mm_free(c->cut);
+            c->cut = t;
+            c->cut_n = n;
+        }
+        return 0;
+    }
+    return -EPROTO;
+}
+
+int rfc_update(rfc_client *c, int incremental, long ms) {
+    int64_t end;
+    if (!c || c->fd < 0) return -EINVAL;
+    if (rfc_request(c, incremental)) return -EIO;
+    end = sy_mono_ns() + (int64_t)ms * 1000000;
+    for (;;) {
+        long left = (long)((end - sy_mono_ns()) / 1000000);
+        unsigned char t;
+        int r;
+        if (left < 0) left = 0;
+        r = rfc_wait_in(c->fd, left);
+        if (r < 0) return r;
+        if (r == 0) return 0;
+        if ((r = rfc_read(c, &t, 1, 10000)) != 0) return r;
+        r = rfc_message(c, t, 10000); /* once a message starts, read all of it */
+        if (r < 0) return r;
+        if (t == 0 && c->need_full) { /* the size changed: fetch the whole new screen now */
+            if (rfc_request(c, 0)) return -EIO;
+            if (end - sy_mono_ns() < 2000000000LL) end = sy_mono_ns() + 2000000000LL;
+            continue;
+        }
+        if (t == 0) return r;
+    }
+}
+
+int rfc_pointer(rfc_client *c, int x, int y, int buttons) {
+    unsigned char b[6];
+    if (!c || c->fd < 0) return -EINVAL;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= c->w) x = c->w - 1;
+    if (y >= c->h) y = c->h - 1;
+    b[0] = 5;
+    b[1] = (unsigned char)buttons;
+    rfc_p16(b + 2, (unsigned)x);
+    rfc_p16(b + 4, (unsigned)y);
+    return sy_send_all(c->fd, b, 6) < 0 ? -EIO : 0;
+}
+
+int rfc_key(rfc_client *c, unsigned keysym, int down) {
+    unsigned char b[8];
+    if (!c || c->fd < 0) return -EINVAL;
+    b[0] = 4;
+    b[1] = (unsigned char)(down ? 1 : 0);
+    b[2] = b[3] = 0;
+    rfc_p32(b + 4, keysym);
+    return sy_send_all(c->fd, b, 8) < 0 ? -EIO : 0;
+}
+
+int rfc_send_cut(rfc_client *c, const char *text, long n) {
+    unsigned char b[8];
+    if (!c || c->fd < 0 || n < 0 || n > RFC_CUT_MAX) return -EINVAL;
+    b[0] = 6;
+    b[1] = b[2] = b[3] = 0;
+    rfc_p32(b + 4, (unsigned)n);
+    if (sy_send_all(c->fd, b, 8) < 0) return -EIO;
+    return n && sy_send_all(c->fd, text, n) < 0 ? -EIO : 0;
+}
+
+long rfc_cut(rfc_client *c, char *dst, long cap) {
+    long n;
+    if (!c || !dst || cap <= 0) return 0;
+    n = c->cut_n < cap - 1 ? c->cut_n : cap - 1;
+    if (n > 0) memcpy(dst, c->cut, (size_t)n);
+    dst[n > 0 ? n : 0] = 0;
+    return n > 0 ? n : 0;
+}
+
+void rfc_close(rfc_client *c) {
+    if (!c) return;
+    if (c->fd >= 0) sy_close(c->fd);
+    c->fd = -1;
+    mm_free(c->fb);
+    c->fb = 0;
+    mm_free(c->cut);
+    c->cut = 0;
+}

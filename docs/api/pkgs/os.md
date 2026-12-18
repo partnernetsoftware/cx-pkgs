@@ -4,8 +4,319 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
+| [`os.objc`](#osobjc) | `#pragma cx use os.objc` | 0.1.0 | sys.dl,sys.sysinfo | - | Objective-C runtime and libdispatch from .cx on macOS (dyld-cache dlopen, objc_msgSend casts, blocks, queues, NSString/NSURL/NSData/NSArray helpers); -ENOSYS elsewhere |
 | [`os.osx`](#ososx) | `#pragma cx use os.osx` | 0.1.0 | - | - | OS and environment helpers |
 | [`os.utc`](#osutc) | `#pragma cx use os.utc` | 0.1.0 | - | - | UTC timestamp helpers |
+
+## os.objc
+
+Source: [`pkgs/os/objc.cx`](../../../pkgs/os/objc.cx)
+
+Objective-C runtime and libdispatch from .cx on macOS (dyld-cache dlopen, objc_msgSend casts, blocks, queues, NSString/NSURL/NSData/NSArray helpers); -ENOSYS elsewhere
+
+### oc_load
+
+```c
+int oc_load(void)
+```
+
+[source](../../../pkgs/os/objc.cx#L139)
+
+### oc_lib
+
+```c
+void *oc_lib(const char *path)
+```
+
+[source](../../../pkgs/os/objc.cx#L147)
+
+### oc_framework
+
+```c
+void *oc_framework(const char *name)
+```
+
+[source](../../../pkgs/os/objc.cx#L152)
+
+### oc_sym
+
+```c
+void *oc_sym(void *h, const char *name)
+```
+
+[source](../../../pkgs/os/objc.cx#L161)
+
+### oc_cls
+
+```c
+void *oc_cls(const char *name)
+```
+
+[source](../../../pkgs/os/objc.cx#L166)
+
+### oc_sel
+
+```c
+void *oc_sel(const char *name)
+```
+
+[source](../../../pkgs/os/objc.cx#L167)
+
+### oc_msg
+
+```c
+void *oc_msg(void)
+```
+
+[source](../../../pkgs/os/objc.cx#L168)
+
+### oc_send
+
+```c
+void *oc_send(void *o, const char *sel)
+```
+
+[source](../../../pkgs/os/objc.cx#L170)
+
+### oc_send1
+
+```c
+void *oc_send1(void *o, const char *sel, void *a)
+```
+
+[source](../../../pkgs/os/objc.cx#L174)
+
+### oc_send2
+
+```c
+void *oc_send2(void *o, const char *sel, void *a, void *b)
+```
+
+[source](../../../pkgs/os/objc.cx#L178)
+
+### oc_send3
+
+```c
+void *oc_send3(void *o, const char *sel, void *a, void *b, void *c)
+```
+
+[source](../../../pkgs/os/objc.cx#L182)
+
+### oc_sendl
+
+```c
+void *oc_sendl(void *o, const char *sel, long a)
+```
+
+[source](../../../pkgs/os/objc.cx#L186)
+
+### oc_sendll
+
+```c
+void *oc_sendll(void *o, const char *sel, long a, long b)
+```
+
+[source](../../../pkgs/os/objc.cx#L190)
+
+### oc_sendlll
+
+```c
+void *oc_sendlll(void *o, const char *sel, long a, long b, long c)
+```
+
+[source](../../../pkgs/os/objc.cx#L194)
+
+### oc_sendpl
+
+```c
+void *oc_sendpl(void *o, const char *sel, void *a, long b)
+```
+
+[source](../../../pkgs/os/objc.cx#L198)
+
+### oc_sendplp
+
+```c
+void *oc_sendplp(void *o, const char *sel, void *a, long b, void *c)
+```
+
+[source](../../../pkgs/os/objc.cx#L202)
+
+### oc_long
+
+```c
+long oc_long(void *o, const char *sel)
+```
+
+[source](../../../pkgs/os/objc.cx#L206)
+
+### oc_double
+
+```c
+double oc_double(void *o, const char *sel)
+```
+
+[source](../../../pkgs/os/objc.cx#L210)
+
+### oc_new
+
+```c
+void *oc_new(const char *cls)
+```
+
+[source](../../../pkgs/os/objc.cx#L215)
+
+### oc_alloc
+
+```c
+void *oc_alloc(const char *cls)
+```
+
+[source](../../../pkgs/os/objc.cx#L216)
+
+### oc_release
+
+```c
+void oc_release(void *o)
+```
+
+[source](../../../pkgs/os/objc.cx#L217)
+
+### oc_retain
+
+```c
+void *oc_retain(void *o)
+```
+
+[source](../../../pkgs/os/objc.cx#L220)
+
+### oc_str
+
+```c
+void *oc_str(const char *utf8)
+```
+
+[source](../../../pkgs/os/objc.cx#L222)
+
+### oc_utf8
+
+```c
+const char *oc_utf8(void *s)
+```
+
+[source](../../../pkgs/os/objc.cx#L223)
+
+### oc_url
+
+```c
+void *oc_url(const char *path)
+```
+
+[source](../../../pkgs/os/objc.cx#L227)
+
+### oc_data
+
+```c
+void *oc_data(const void *p, long n)
+```
+
+[source](../../../pkgs/os/objc.cx#L228)
+
+### oc_array
+
+```c
+void *oc_array(void **objs, long n)
+```
+
+[source](../../../pkgs/os/objc.cx#L229)
+
+### oc_at
+
+```c
+void *oc_at(void *arr, long i)
+```
+
+[source](../../../pkgs/os/objc.cx#L230)
+
+### oc_count
+
+```c
+long oc_count(void *arr)
+```
+
+[source](../../../pkgs/os/objc.cx#L231)
+
+### oc_err
+
+```c
+int oc_err(void *err, char *dst, int cap)
+```
+
+[source](../../../pkgs/os/objc.cx#L233)
+
+### oc_class_name
+
+```c
+const char *oc_class_name(void *o)
+```
+
+[source](../../../pkgs/os/objc.cx#L242)
+
+### oc_pool_push
+
+```c
+void *oc_pool_push(void)
+```
+
+[source](../../../pkgs/os/objc.cx#L244)
+
+### oc_pool_pop
+
+```c
+void oc_pool_pop(void *p)
+```
+
+[source](../../../pkgs/os/objc.cx#L245)
+
+### oc_block
+
+```c
+void oc_block(oc_blk *b, void *fn, const char *sig)
+```
+
+[source](../../../pkgs/os/objc.cx#L249)
+
+### oc_queue
+
+```c
+void *oc_queue(const char *label)
+```
+
+[source](../../../pkgs/os/objc.cx#L262)
+
+### oc_sync
+
+```c
+void oc_sync(void *q, void (*fn)(void *), void *ctx)
+```
+
+[source](../../../pkgs/os/objc.cx#L263)
+
+### oc_async
+
+```c
+void oc_async(void *q, void (*fn)(void *), void *ctx)
+```
+
+[source](../../../pkgs/os/objc.cx#L266)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `oc_blk_desc` | type | `typedef struct oc_blk_desc` | Block literal and descriptor (Block ABI, flags BLOCK_IS_GLOBAL \| BLOCK_HAS_SIGNATURE). |
+| `oc_blk` | type | `typedef struct oc_blk` |  |
+| `oc_api` | type | `typedef struct oc_api` |  |
 
 ## os.osx
 
