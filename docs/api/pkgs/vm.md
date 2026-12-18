@@ -18,9 +18,9 @@
 | [`vm.unet`](#vmunet) | `#pragma cx use vm.unet` | 0.1.0 | sys.net,sys.poll,sys.fs,sys.time,sys.io,mem.heap | `pkgs/vm/check-unet.cx` | User-mode NAT backend for virtio-net: ARP, DHCP server, ICMP echo, UDP/DNS NAT, TCP terminated and bridged to host sockets; no TAP or root (cx-qemu) |
 | [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs,mem.heap | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option, copy-on-write fork overlays (cx-qemu) |
 | [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu) |
-| [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.2.0 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
+| [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.3.0 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
-| [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.2.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
+| [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.3.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: SMP vCPUs (time-sliced) with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
 | [`vm.virtsoft`](#vmvirtsoft) | `#pragma cx use vm.virtsoft` | 0.1.0 | vm.a64,vm.gic3,vm.virt,mem.heap,sys.time | - | Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu); snapshot state (CPU, GICv3, guest clock) |
 | [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
 | [`vm.vz`](#vmvz) | `#pragma cx use vm.vz` | 0.1.0 | os.objc,crypto.b64,mem.heap | `pkgs/vm/check-vz.cx` | macOS guests on Apple Virtualization.framework: UTM or cx-qemu bundles, start/stop/pause/save/restore, NAT, virtio-fs share, vsock, built-in VNC (cx-qemu) |
@@ -1810,7 +1810,7 @@ int vma_create(vma_vm *m, long mem_mb, vma_accel *ax)
 Build the machine on accelerator AX (opened, with its GIC) with MEM_MB MiB of RAM at 0x4000_0000
 (64 .. 65536). On failure m->why says what failed.
 
-[source](../../../pkgs/vm/virt.cx#L136)
+[source](../../../pkgs/vm/virt.cx#L139)
 
 ### vma_destroy
 
@@ -1820,7 +1820,7 @@ void vma_destroy(vma_vm *m)
 
 Release RAM, framebuffer and buffers, then the accelerator (its close()).
 
-[source](../../../pkgs/vm/virt.cx#L165)
+[source](../../../pkgs/vm/virt.cx#L168)
 
 ### vma_add_virtio
 
@@ -1830,7 +1830,7 @@ int vma_add_virtio(vma_vm *m, vio_dev *d)
 
 Attach virtio device D as the next virtio-mmio slot (listed in the device tree). Slot or -E2BIG.
 
-[source](../../../pkgs/vm/virt.cx#L194)
+[source](../../../pkgs/vm/virt.cx#L197)
 
 ### vma_fb_enable
 
@@ -1841,7 +1841,7 @@ int vma_fb_enable(vma_vm *m, uint32_t w, uint32_t h)
 A W x H XRGB8888 framebuffer at 0x1000_0000 (own slot, dirty logging), described to the guest
 as a simple-framebuffer node (simpledrm / simplefb). Before vma_boot_linux.
 
-[source](../../../pkgs/vm/virt.cx#L206)
+[source](../../../pkgs/vm/virt.cx#L209)
 
 ### vma_fb_rgba
 
@@ -1849,7 +1849,7 @@ as a simple-framebuffer node (simpledrm / simplefb). Before vma_boot_linux.
 int vma_fb_rgba(const vma_vm *m, unsigned char *dst)
 ```
 
-[source](../../../pkgs/vm/virt.cx#L235)
+[source](../../../pkgs/vm/virt.cx#L238)
 
 ### vma_fb_dirty
 
@@ -1857,7 +1857,7 @@ int vma_fb_rgba(const vma_vm *m, unsigned char *dst)
 long vma_fb_dirty(vma_vm *m)
 ```
 
-[source](../../../pkgs/vm/virt.cx#L253)
+[source](../../../pkgs/vm/virt.cx#L256)
 
 ### vma_image_info
 
@@ -1868,7 +1868,7 @@ int vma_image_info(const unsigned char *k, long kn, uint64_t *text_offset, uint6
 arm64 Image header (booting.rst): 0 for a raw Image, with its text_offset and image_size
 (image_size 0 = a pre-3.17 kernel: text_offset 0x80000 assumed by the protocol).
 
-[source](../../../pkgs/vm/virt.cx#L287)
+[source](../../../pkgs/vm/virt.cx#L290)
 
 ### vma_dtb
 
@@ -1878,7 +1878,7 @@ long vma_dtb(vma_vm *m, unsigned char *out, long cap)
 
 The device tree for this machine (kernel command line and initrd from the last boot call).
 
-[source](../../../pkgs/vm/virt.cx#L303)
+[source](../../../pkgs/vm/virt.cx#L306)
 
 ### vma_boot_linux
 
@@ -1889,7 +1889,7 @@ int vma_boot_linux(vma_vm *m, const unsigned char *kernel, long kn, const unsign
 Load a Linux arm64 Image (raw, gzip or EFI zboot+gzip), INITRD and CMDLINE, build the device tree
 and point the vCPU at the kernel entry. 0 or -errno (-ENOEXEC: not an arm64 Image).
 
-[source](../../../pkgs/vm/virt.cx#L463)
+[source](../../../pkgs/vm/virt.cx#L469)
 
 ### vma_agent_send
 
@@ -1897,7 +1897,7 @@ and point the vCPU at the kernel entry. 0 or -errno (-ENOEXEC: not an arm64 Imag
 int vma_agent_send(vma_vm *m, const void *p, long n)
 ```
 
-[source](../../../pkgs/vm/virt.cx#L532)
+[source](../../../pkgs/vm/virt.cx#L538)
 
 ### vma_mmio
 
@@ -1907,7 +1907,7 @@ void vma_mmio(vma_vm *m, uint64_t a, unsigned char *d, int len, int wr)
 
 One MMIO access of LEN bytes at A; D holds the data (write) or receives it (read).
 
-[source](../../../pkgs/vm/virt.cx#L580)
+[source](../../../pkgs/vm/virt.cx#L586)
 
 ### vma_run
 
@@ -1917,7 +1917,7 @@ int vma_run(vma_vm *m, long ms)
 
 Run until the guest powers off, resets or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/virt.cx#L616)
+[source](../../../pkgs/vm/virt.cx#L622)
 
 ### vma_snapshot
 
@@ -1929,7 +1929,7 @@ Save M (stopped between vma_run calls) into directory DIR (created): "state" (ta
 set-up, accelerator vCPU + GIC state, UARTs, RTC, virtio devices, framebuffer, the caller's APP
 bytes) and "ram" (sparse). -ENOTSUP when the accelerator has no save.
 
-[source](../../../pkgs/vm/virt.cx#L716)
+[source](../../../pkgs/vm/virt.cx#L722)
 
 ### vma_snap_config
 
@@ -1937,11 +1937,11 @@ bytes) and "ram" (sparse). -ENOTSUP when the accelerator has no save.
 int vma_snap_config(const char *dir, vma_snapcfg *cfg)
 ```
 
-The CONF record of snapshot DIR: what the caller sets up before vma_restore (vma_create with
-mem_mb, vma_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
+The CONF record of snapshot DIR: what the caller sets up before vma_restore (an accelerator
+with ncpu vCPUs, vma_create with mem_mb, vma_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
 -EBADMSG when DIR is no arm64 machine snapshot.
 
-[source](../../../pkgs/vm/virt.cx#L799)
+[source](../../../pkgs/vm/virt.cx#L806)
 
 ### vma_snap_app
 
@@ -1951,7 +1951,7 @@ long vma_snap_app(const char *dir, void *dst, long cap)
 
 The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT.
 
-[source](../../../pkgs/vm/virt.cx#L811)
+[source](../../../pkgs/vm/virt.cx#L818)
 
 ### vma_restore
 
@@ -1963,7 +1963,7 @@ Restore snapshot DIR into M, set up as vma_snap_config describes and not run or 
 (no vma_boot_linux). Guest RAM becomes a copy-on-write mapping of DIR/ram, so forks restored
 from one snapshot share its pages until they write them.
 
-[source](../../../pkgs/vm/virt.cx#L830)
+[source](../../../pkgs/vm/virt.cx#L837)
 
 ### Constants and types
 
@@ -2109,7 +2109,18 @@ Load what vio_snap wrote into D (set up the same way: same device, same callback
 
 Source: [`pkgs/vm/virtkvm.cx`](../../../pkgs/vm/virtkvm.cx)
 
-KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu)
+KVM/arm64 accelerator for vm.virt: SMP vCPUs (time-sliced) with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu)
+
+### vmak_open_smp
+
+```c
+int vmak_open_smp(vmak_kvm *k, vma_accel *a, int ncpu)
+```
+
+Open KVM with NCPU vCPUs (PSCI 0.2; vCPU i has MPIDR Aff0 = i; all but vCPU 0 start powered off)
+and an in-kernel GICv3 at the machine's addresses; point A at it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENODEV no /dev/kvm).
+
+[source](../../../pkgs/vm/virtkvm.cx#L416)
 
 ### vmak_open
 
@@ -2117,10 +2128,9 @@ KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SP
 int vmak_open(vmak_kvm *k, vma_accel *a)
 ```
 
-Open KVM with one vCPU (PSCI 0.2) and an in-kernel GICv3 at the machine's addresses; point A at
-it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENODEV no /dev/kvm).
+One vCPU (see vmak_open_smp).
 
-[source](../../../pkgs/vm/virtkvm.cx#L373)
+[source](../../../pkgs/vm/virtkvm.cx#L509)
 
 ### Constants and types
 
