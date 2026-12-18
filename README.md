@@ -374,8 +374,15 @@ HTTP/2 in the pool, `http.httpc` 0.11.0 over `http.h2client` (RFC 9113):
   a request is in flight is `HC_EIO` and is never retried: the server may have processed it.
 - Protocol errors from the server are `HC_EH2PROTO`, flow-control errors `HC_EH2FLOW`.
 
+`net.httpd` serves in one of three modes (`hs_config_t.serve_mode`): `HS_SERVE_AUTO` (default:
+a forked worker per connection where the platform has fork, inline where it has not, so Windows
+serves with the same handler), `HS_SERVE_FORK`, and `HS_SERVE_INLINE`, a single-threaded
+`sy_poll` loop over the listen socket and every open connection: request heads are read without
+blocking, keep-alive connections wait in the loop, and the handler runs in the calling process.
+
 Checks (shard `net` of the apps gate): `pkgs/net/check-ws.cx`, `check-ws-rfc.cx`,
-`check-ws-role.cx`, `check-httpd.cx`, `pkgs/http/check-httpc-pool.cx`, `pkgs/http/check-h2client.cx`,
+`check-ws-role.cx`, `check-httpd.cx`, `check-httpd-inline.cx` (inline mode on all six targets,
+server and clients in one process), `pkgs/http/check-httpc-pool.cx`, `pkgs/http/check-h2client.cx`,
 `pkgs/http/check-httpc-h2.cx`, and `pkgs/http/check-https.cx`. The last one runs a local
 `openssl s_server` and proves that existing callers see the same status and body for each response
 form.
