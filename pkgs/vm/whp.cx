@@ -1,0 +1,870 @@
+#pragma cx module whp
+/* pkgs/vm/whp.cx -- Windows Hypervisor Platform accelerator backend for cx-qemu (vm.whp), pure .cx.
+ *
+ * Implements: the Windows Hypervisor Platform API (learn.microsoft.com/virtualization/api/
+ * hypervisor-platform, "Windows Hypervisor Platform API Reference": WHvGetCapability, partition
+ * create/setup/properties/delete, GPA range map/unmap and dirty bitmap, virtual processor
+ * create/run/cancel/delete, register get/set, WHvRequestInterrupt) for x86_64 hosts, plus the
+ * exit context layouts (WHV_RUN_VP_EXIT_CONTEXT, I/O port and memory access contexts) and a
+ * decoder for the x86 instructions a guest uses on MMIO (WHP reports the instruction bytes, not
+ * the operand), written from the Intel SDM vol. 2 opcode tables. No QEMU code (cx-qemu plan 7.5).
+ *
+ * WinHvPlatform.dll is loaded at run time (LoadLibraryA/GetProcAddress, ms_abi calls), so the
+ * unit builds everywhere; off Windows x86_64, or when the "Windows Hypervisor Platform" optional
+ * feature is off (the DLL or WHvCapabilityCodeHypervisorPresent missing), calls return -ENOSYS.
+ *
+ *   int  whp_supported(void)                         1 on Windows x86_64, else 0
+ *   int  whp_present(void)                           1 when the hypervisor is running, 0, -errno
+ *   int  whp_open(whp_vm *vm, int ncpu, int apic)    partition with NCPU vCPUs; APIC 1 = xAPIC
+ *                                                    emulated by the hypervisor (0 = none)
+ *   int  whp_open_exits(vm, ncpu, apic, leaves, nleaves, msr)   also exits for CPUID leaves and,
+ *                                                    with MSR 1, for MSRs the hypervisor lacks
+ *   int  whp_open_exc(..., msr, exc)                 and for the guest's exceptions in bitmap EXC
+ *                                                    (whp_exc_* read one, whp_exc_reinject returns it)
+ *   int  whp_mem_alloc(long n, unsigned char **p) / whp_mem_free(p, n)   VirtualAlloc'd RAM
+ *   int  whp_map(whp_vm *vm, void *host, uint64_t gpa, uint64_t n, int flags)  WHP_MAP_R|W|X|DIRTY
+ *   int  whp_unmap(whp_vm *vm, uint64_t gpa, uint64_t n)
+ *   int  whp_dirty(whp_vm *vm, uint64_t gpa, uint64_t n, uint64_t *bits, uint32_t nbytes)
+ *   int  whp_vcpu_create(whp_vm *vm, int index, whp_vcpu *c)
+ *   int  whp_run(whp_vcpu *c)                        then whp_exit_* helpers on c->exit
+ *   int  whp_cancel(whp_vcpu *c)                     any thread: make a running vCPU exit
+ *   int  whp_get_regs / whp_set_regs (names[], n, values as 16-byte WHV_REGISTER_VALUEs)
+ *   int  whp_get_reg64 / whp_set_reg64 (one 64-bit register)
+ *   int  whp_irq(whp_vm *vm, int vector, int apic_id, int level)   fixed interrupt via the APIC
+ *   int  whp_nmi(whp_vm *vm, int apic_id)
+ *   void whp_vcpu_close(whp_vcpu *c) / void whp_close(whp_vm *vm)
+ *
+ * Results: 0 on success, -errno on failure: -ENOSYS (no WHP here), -EINVAL (E_INVALIDARG and WHV
+ * argument errors), -ENOMEM, -EACCES, -EEXIST (vCPU exists), -ENOENT (GPA range not found),
+ * -EIO for any other HRESULT; whp_last_hr() keeps the last failing HRESULT. */
+#pragma cx use sys.sysinfo
+
+/* ---- constants ---- */
+enum { WHP_MAP_R = 1, WHP_MAP_W = 2, WHP_MAP_X = 4, WHP_MAP_DIRTY = 8, WHP_MAP_RWX = 7 };
+
+/* WHV_RUN_VP_EXIT_REASON */
+enum {
+    WHP_EXIT_NONE = 0x0,
+    WHP_EXIT_MEMORY = 0x1,
+    WHP_EXIT_IO = 0x2,
+    WHP_EXIT_UNRECOVERABLE = 0x4,
+    WHP_EXIT_INVALID_REG = 0x5,
+    WHP_EXIT_UNSUPPORTED = 0x6,
+    WHP_EXIT_IRQ_WINDOW = 0x7,
+    WHP_EXIT_HALT = 0x8,
+    WHP_EXIT_APIC_EOI = 0x9,
+    WHP_EXIT_MSR = 0x1000,
+    WHP_EXIT_CPUID = 0x1001,
+    WHP_EXIT_EXCEPTION = 0x1002,
+    WHP_EXIT_RDTSC = 0x1003,
+    WHP_EXIT_CANCELED = 0x2001
+};
+
+/* WHV_REGISTER_NAME (x64) */
+enum {
+    WHP_RAX = 0x00, WHP_RCX, WHP_RDX, WHP_RBX, WHP_RSP, WHP_RBP, WHP_RSI, WHP_RDI,
+    WHP_R8, WHP_R9, WHP_R10, WHP_R11, WHP_R12, WHP_R13, WHP_R14, WHP_R15,
+    WHP_RIP = 0x10, WHP_RFLAGS = 0x11,
+    WHP_ES = 0x12, WHP_CS, WHP_SS, WHP_DS, WHP_FS, WHP_GS, WHP_LDTR, WHP_TR,
+    WHP_IDTR = 0x1a, WHP_GDTR = 0x1b,
+    WHP_CR0 = 0x1c, WHP_CR2, WHP_CR3, WHP_CR4, WHP_CR8 = 0x20,
+    WHP_TSC = 0x2000, WHP_EFER = 0x2001, WHP_KERNEL_GS_BASE = 0x2002, WHP_APIC_BASE = 0x2003, WHP_PAT = 0x2004
+};
+
+/* interrupt delivery registers (no hypervisor APIC: the VMM injects vectors itself) */
+#define WHP_PENDING_EVENT 0x80000002u        /* WHV_X64_PENDING_EXCEPTION_EVENT, see whp_exc_reinject */
+#define WHP_PENDING_INTERRUPTION 0x80000000u /* bit 0 pending, bits 1-3 type (0 ext), 16-31 vector */
+#define WHP_INTERRUPT_STATE 0x80000001u      /* bit 0 interrupt shadow, bit 1 NMI masked */
+#define WHP_DELIVERABILITY 0x80000004u       /* bit 1: exit (WHP_EXIT_IRQ_WINDOW) when interrupts open */
+
+/* the exit context buffer: sizeof(WHV_RUN_VP_EXIT_CONTEXT) is 224; keep slack */
+enum { WHP_EXIT_SIZE = 256 };
+
+typedef struct whp_vm {
+    void *h;        /* WHV_PARTITION_HANDLE */
+    int ncpu;
+    int apic;
+} whp_vm;
+
+typedef struct whp_vcpu {
+    whp_vm *vm;
+    int index;
+    int live;
+    uint64_t exit_buf[WHP_EXIT_SIZE / 8 + 2]; /* room to align WHV_RUN_VP_EXIT_CONTEXT to 16 */
+    unsigned char *exit;                      /* exit_buf rounded up to 16 bytes */
+} whp_vcpu;
+
+/* WHV_X64_SEGMENT_REGISTER as a plain struct (Attributes bits: Type 0-3, S 4, DPL 5-6, P 7,
+   AVL 12, L 13, D/B 14, G 15). WHV_X64_TABLE_REGISTER uses limit and base only. */
+typedef struct whp_seg {
+    uint64_t base;
+    uint32_t limit;
+    uint16_t selector;
+    uint16_t attr;
+} whp_seg;
+
+static unsigned whp_hr_last;
+
+unsigned whp_last_hr(void) { return whp_hr_last; }
+
+int whp_supported(void) {
+    return strcmp(sy_os_name(), "windows") == 0 && strcmp(sy_arch_name(), "x86_64") == 0;
+}
+
+/* HRESULT -> 0 / -errno */
+static int whp_err(unsigned hr) {
+    if ((int)hr >= 0) return 0;
+    whp_hr_last = hr;
+    switch (hr) {
+    case 0x80070057u: return -EINVAL;  /* E_INVALIDARG */
+    case 0x8007000eu: return -ENOMEM;  /* E_OUTOFMEMORY */
+    case 0x80070005u: return -EACCES;  /* E_ACCESSDENIED */
+    case 0x80004001u: return -ENOSYS;  /* E_NOTIMPL */
+    case 0x80370300u: return -EINVAL;  /* WHV_E_UNKNOWN_CAPABILITY */
+    case 0x80370301u: return -ENOSPC;  /* WHV_E_INSUFFICIENT_BUFFER */
+    case 0x80370302u: return -EINVAL;  /* WHV_E_UNKNOWN_PROPERTY */
+    case 0x80370303u: return -ENOTSUP; /* WHV_E_UNSUPPORTED_HYPERVISOR_CONFIG */
+    case 0x80370304u: return -EINVAL;  /* WHV_E_INVALID_PARTITION_CONFIG */
+    case 0x80370305u: return -ENOENT;  /* WHV_E_GPA_RANGE_NOT_FOUND */
+    case 0x80370306u: return -EEXIST;  /* WHV_E_VP_ALREADY_EXISTS */
+    case 0x80370307u: return -ENOENT;  /* WHV_E_VP_DOES_NOT_EXIST */
+    case 0x80370308u: return -EINVAL;  /* WHV_E_INVALID_VP_STATE */
+    case 0x80370309u: return -EINVAL;  /* WHV_E_INVALID_VP_REGISTER_NAME */
+    default: return -EIO;
+    }
+}
+
+/* WHP_C(f, a..g): call the WinHvPlatform/kernel32 entry F (ms_abi on x86_64 Windows) with six
+   integer arguments; the HRESULT (or BOOL) comes back as unsigned. */
+#define WHP_C(f, a, b, c, d, e, g) \
+    (unsigned)whp_call6((f), (unsigned long long)(a), (unsigned long long)(b), (unsigned long long)(c), \
+                        (unsigned long long)(d), (unsigned long long)(e), (unsigned long long)(g))
+
+#if defined(_WIN32) && defined(__x86_64__)
+static unsigned long long whp_call6(void *f, unsigned long long a, unsigned long long b, unsigned long long c,
+                                    unsigned long long d, unsigned long long e, unsigned long long g) {
+    typedef unsigned long long (__attribute__((ms_abi)) *fn6)(unsigned long long, unsigned long long,
+        unsigned long long, unsigned long long, unsigned long long, unsigned long long);
+    return ((fn6)f)(a, b, c, d, e, g);
+}
+
+static struct {
+    int state; /* 0 not tried, 1 loaded, <0 -errno */
+    void *get_cap, *create, *setup, *del, *set_prop, *map, *unmap, *dirty;
+    void *vp_create, *vp_del, *vp_run, *vp_cancel, *vp_get, *vp_set, *irq;
+    void *valloc, *vfree;
+    void *create_thread, *sleep, *wait_one, *close_handle;
+    void *time_begin; /* winmm timeBeginPeriod, optional */
+} whp_a;
+
+static int whp_load_once(void) {
+    void *dll = LoadLibraryA("WinHvPlatform.dll");
+    void *k32 = LoadLibraryA("kernel32.dll");
+    if (!dll || !k32) return -ENOSYS; /* ENOSYS: refuse, the Windows Hypervisor Platform feature is off */
+    whp_a.get_cap = GetProcAddress(dll, "WHvGetCapability");
+    whp_a.create = GetProcAddress(dll, "WHvCreatePartition");
+    whp_a.setup = GetProcAddress(dll, "WHvSetupPartition");
+    whp_a.del = GetProcAddress(dll, "WHvDeletePartition");
+    whp_a.set_prop = GetProcAddress(dll, "WHvSetPartitionProperty");
+    whp_a.map = GetProcAddress(dll, "WHvMapGpaRange");
+    whp_a.unmap = GetProcAddress(dll, "WHvUnmapGpaRange");
+    whp_a.dirty = GetProcAddress(dll, "WHvQueryGpaRangeDirtyBitmap");
+    whp_a.vp_create = GetProcAddress(dll, "WHvCreateVirtualProcessor");
+    whp_a.vp_del = GetProcAddress(dll, "WHvDeleteVirtualProcessor");
+    whp_a.vp_run = GetProcAddress(dll, "WHvRunVirtualProcessor");
+    whp_a.vp_cancel = GetProcAddress(dll, "WHvCancelRunVirtualProcessor");
+    whp_a.vp_get = GetProcAddress(dll, "WHvGetVirtualProcessorRegisters");
+    whp_a.vp_set = GetProcAddress(dll, "WHvSetVirtualProcessorRegisters");
+    whp_a.irq = GetProcAddress(dll, "WHvRequestInterrupt");
+    whp_a.valloc = GetProcAddress(k32, "VirtualAlloc");
+    whp_a.vfree = GetProcAddress(k32, "VirtualFree");
+    whp_a.create_thread = GetProcAddress(k32, "CreateThread");
+    whp_a.sleep = GetProcAddress(k32, "Sleep");
+    whp_a.wait_one = GetProcAddress(k32, "WaitForSingleObject");
+    whp_a.close_handle = GetProcAddress(k32, "CloseHandle");
+    {
+        void *mm = LoadLibraryA("winmm.dll");
+        if (mm) whp_a.time_begin = GetProcAddress(mm, "timeBeginPeriod");
+    }
+    if (!whp_a.get_cap || !whp_a.create || !whp_a.setup || !whp_a.del || !whp_a.set_prop || !whp_a.map ||
+        !whp_a.unmap || !whp_a.vp_create || !whp_a.vp_del || !whp_a.vp_run || !whp_a.vp_cancel ||
+        !whp_a.vp_get || !whp_a.vp_set || !whp_a.valloc || !whp_a.vfree)
+        return -ENOSYS;
+    return 0;
+}
+
+static int whp_load(void) {
+    if (!whp_a.state) {
+        int r = whp_load_once();
+        whp_a.state = r ? r : 1;
+    }
+    return whp_a.state == 1 ? 0 : whp_a.state;
+}
+
+static int whp_present_os(void) {
+    uint32_t present = 0, got = 0;
+    int r = whp_load();
+    if (r) return r;
+    r = whp_err(WHP_C(whp_a.get_cap, 0 /* HypervisorPresent */, (uintptr_t)&present, 4, (uintptr_t)&got, 0, 0));
+    if (r) return r;
+    return present ? 1 : 0;
+}
+
+static int whp_prop(void *h, unsigned code, const void *v, unsigned n) {
+    return whp_err(WHP_C(whp_a.set_prop, (uintptr_t)h, code, (uintptr_t)v, n, 0, 0));
+}
+
+static int whp_open_os(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nleaves, int msr, uint64_t exc) {
+    void *h = 0;
+    uint32_t n = (uint32_t)ncpu, mode = apic ? 1u /* xAPIC */ : 0u;
+    int r = whp_present_os();
+    if (r < 0) return r;
+    if (r == 0) return -ENOSYS; /* ENOSYS: refuse, no hypervisor running (feature off or no VT-x) */
+    r = whp_err(WHP_C(whp_a.create, (uintptr_t)&h, 0, 0, 0, 0, 0));
+    if (r) return r;
+    r = whp_prop(h, 0x1fff /* ProcessorCount */, &n, 4);
+    if (!r && apic) r = whp_prop(h, 0x1005 /* LocalApicEmulationMode */, &mode, 4);
+    if (!r && (nleaves > 0 || msr || exc)) {
+        /* ExtendedVmExits: X64CpuidExit, X64MsrExit, ExceptionExit */
+        uint64_t ext = (nleaves > 0 ? 1u : 0u) | (msr ? 2u : 0u) | (exc ? 4u : 0u);
+        r = whp_prop(h, 0x1 /* ExtendedVmExits */, &ext, 8);
+        if (!r && nleaves > 0) r = whp_prop(h, 0x1003 /* CpuidExitList */, leaves, (unsigned)(4 * nleaves));
+        if (!r && exc) r = whp_prop(h, 0x2 /* ExceptionExitBitmap */, &exc, 8);
+    }
+    if (!r) r = whp_err(WHP_C(whp_a.setup, (uintptr_t)h, 0, 0, 0, 0, 0));
+    if (r) {
+        WHP_C(whp_a.del, (uintptr_t)h, 0, 0, 0, 0, 0);
+        return r;
+    }
+    vm->h = h;
+    vm->ncpu = ncpu;
+    vm->apic = apic ? 1 : 0;
+    return 0;
+}
+
+static int whp_mem_alloc_os(long n, unsigned char **p) {
+    void *m;
+    int r = whp_load();
+    if (r) return r;
+    m = (void *)(uintptr_t)whp_call6(whp_a.valloc, 0, (unsigned long long)n, 0x3000 /* MEM_COMMIT|MEM_RESERVE */,
+                                     4 /* PAGE_READWRITE */, 0, 0);
+    if (!m) return -ENOMEM;
+    *p = (unsigned char *)m;
+    return 0;
+}
+
+static int whp_mem_free_os(void *p) {
+    int r = whp_load();
+    if (r) return r;
+    return WHP_C(whp_a.vfree, (uintptr_t)p, 0, 0x8000 /* MEM_RELEASE */, 0, 0, 0) ? 0 : -EINVAL;
+}
+
+static int whp_map_os(whp_vm *vm, void *host, uint64_t gpa, uint64_t n, int flags) {
+    return whp_err(WHP_C(whp_a.map, (uintptr_t)vm->h, (uintptr_t)host, gpa, n, (unsigned)flags, 0));
+}
+
+static int whp_unmap_os(whp_vm *vm, uint64_t gpa, uint64_t n) {
+    return whp_err(WHP_C(whp_a.unmap, (uintptr_t)vm->h, gpa, n, 0, 0, 0));
+}
+
+static int whp_dirty_os(whp_vm *vm, uint64_t gpa, uint64_t n, uint64_t *bits, uint32_t nbytes) {
+    if (!whp_a.dirty) return -ENOSYS; /* ENOSYS: refuse, this Windows build has no dirty tracking */
+    return whp_err(WHP_C(whp_a.dirty, (uintptr_t)vm->h, gpa, n, (uintptr_t)bits, nbytes, 0));
+}
+
+static int whp_vcpu_create_os(whp_vm *vm, int index) {
+    return whp_err(WHP_C(whp_a.vp_create, (uintptr_t)vm->h, (unsigned)index, 0, 0, 0, 0));
+}
+
+static int whp_run_os(whp_vcpu *c) {
+    return whp_err(WHP_C(whp_a.vp_run, (uintptr_t)c->vm->h, (unsigned)c->index, (uintptr_t)c->exit,
+                         WHP_EXIT_SIZE, 0, 0));
+}
+
+static int whp_cancel_os(whp_vcpu *c) {
+    return whp_err(WHP_C(whp_a.vp_cancel, (uintptr_t)c->vm->h, (unsigned)c->index, 0, 0, 0, 0));
+}
+
+/* WHV_REGISTER_VALUE arrays must be 16-byte aligned (the hypervisor stub uses aligned SSE moves):
+   go through an aligned bounce buffer, so callers may pass any uint64_t array. */
+static int whp_regs_os(whp_vcpu *c, int set, const uint32_t *names, int n, void *values) {
+    uint64_t raw[2 * 64 + 2];
+    unsigned char *al = (unsigned char *)(((uintptr_t)raw + 15) & ~(uintptr_t)15);
+    int r;
+    if (n > 64) return -E2BIG;
+    if (set) memcpy(al, values, (size_t)n * 16);
+    r = whp_err(WHP_C(set ? whp_a.vp_set : whp_a.vp_get, (uintptr_t)c->vm->h, (unsigned)c->index,
+                      (uintptr_t)names, (unsigned)n, (uintptr_t)al, 0));
+    if (!set && !r) memcpy(values, al, (size_t)n * 16);
+    return r;
+}
+
+static int whp_irq_os(whp_vm *vm, const void *ctl) {
+    if (!whp_a.irq) return -ENOSYS; /* ENOSYS: refuse, WHvRequestInterrupt missing */
+    return whp_err(WHP_C(whp_a.irq, (uintptr_t)vm->h, (uintptr_t)ctl, 16, 0, 0, 0));
+}
+
+static void whp_vcpu_close_os(whp_vcpu *c) { WHP_C(whp_a.vp_del, (uintptr_t)c->vm->h, (unsigned)c->index, 0, 0, 0, 0); }
+
+static void whp_close_os(whp_vm *vm) { WHP_C(whp_a.del, (uintptr_t)vm->h, 0, 0, 0, 0, 0); }
+#else
+/* Not Windows x86_64: every entry point refuses. */
+static int whp_present_os(void) { return -ENOSYS; }
+static int whp_open_os(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nleaves, int msr, uint64_t exc) {
+    (void)vm; (void)ncpu; (void)apic; (void)leaves; (void)nleaves; (void)msr; (void)exc;
+    return -ENOSYS;
+}
+static int whp_mem_alloc_os(long n, unsigned char **p) { (void)n; (void)p; return -ENOSYS; }
+static int whp_mem_free_os(void *p) { (void)p; return -ENOSYS; }
+static int whp_map_os(whp_vm *vm, void *host, uint64_t gpa, uint64_t n, int flags) {
+    (void)vm; (void)host; (void)gpa; (void)n; (void)flags;
+    return -ENOSYS;
+}
+static int whp_unmap_os(whp_vm *vm, uint64_t gpa, uint64_t n) { (void)vm; (void)gpa; (void)n; return -ENOSYS; }
+static int whp_dirty_os(whp_vm *vm, uint64_t gpa, uint64_t n, uint64_t *bits, uint32_t nbytes) {
+    (void)vm; (void)gpa; (void)n; (void)bits; (void)nbytes;
+    return -ENOSYS;
+}
+static int whp_vcpu_create_os(whp_vm *vm, int index) { (void)vm; (void)index; return -ENOSYS; }
+static int whp_run_os(whp_vcpu *c) { (void)c; return -ENOSYS; }
+static int whp_cancel_os(whp_vcpu *c) { (void)c; return -ENOSYS; }
+static int whp_regs_os(whp_vcpu *c, int set, const uint32_t *names, int n, void *values) {
+    (void)c; (void)set; (void)names; (void)n; (void)values;
+    return -ENOSYS;
+}
+static int whp_irq_os(whp_vm *vm, const void *ctl) { (void)vm; (void)ctl; return -ENOSYS; }
+static void whp_vcpu_close_os(whp_vcpu *c) { (void)c; }
+static void whp_close_os(whp_vm *vm) { (void)vm; }
+#endif
+
+/* 1 when the hypervisor is running (WHvCapabilityCodeHypervisorPresent), 0 when not, -ENOSYS
+   when WinHvPlatform.dll is missing or this is not Windows x86_64. */
+int whp_present(void) {
+    if (!whp_supported()) return -ENOSYS; /* ENOSYS: refuse, WHP is Windows x86_64 only here */
+    return whp_present_os();
+}
+
+/* Create and set up a partition of NCPU (1..64) vCPUs into VM; APIC 1 asks the hypervisor to
+   emulate an xAPIC per vCPU (needed for whp_irq). */
+int whp_open_exits(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nleaves, int msr);
+int whp_open_exc(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nleaves, int msr, uint64_t exc);
+int whp_open(whp_vm *vm, int ncpu, int apic) { return whp_open_exits(vm, ncpu, apic, 0, 0, 0); }
+
+/* whp_open that also asks for WHP_EXIT_CPUID on the NLEAVES CPUID leaves in LEAVES (<= 32), so the
+   VMM can adjust what the guest sees (whp_cpuid_* below). */
+int whp_open_ex(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nleaves) {
+    return whp_open_exits(vm, ncpu, apic, leaves, nleaves, 0);
+}
+
+/* whp_open_ex that with MSR 1 also asks for WHP_EXIT_MSR when the guest reads or writes a
+   model-specific register the hypervisor does not implement (whp_msr_* below); without it the
+   hypervisor answers those with a general-protection fault in the guest. */
+int whp_open_exits(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nleaves, int msr) {
+    return whp_open_exc(vm, ncpu, apic, leaves, nleaves, msr, 0);
+}
+
+/* whp_open_exits that also asks for WHP_EXIT_EXCEPTION when the guest raises one of the exceptions
+   in EXC (bit N: vector N). The exception is not delivered: the VMM looks at it (whp_exc_*) and
+   hands it back with whp_exc_reinject. For tracing a guest that stops early; it costs an exit
+   per exception. */
+int whp_open_exc(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nleaves, int msr, uint64_t exc) {
+    if (!vm || ncpu < 1 || ncpu > 64 || nleaves < 0 || nleaves > 32 || (nleaves && !leaves)) return -EINVAL;
+    memset(vm, 0, sizeof *vm);
+    if (!whp_supported()) return -ENOSYS; /* ENOSYS: refuse, WHP is Windows x86_64 only here */
+    return whp_open_os(vm, ncpu, apic, leaves, nleaves, msr, exc);
+}
+
+/* N bytes of committed, zeroed RAM (64 KiB aligned by VirtualAlloc) into *P. */
+int whp_mem_alloc(long n, unsigned char **p) {
+    if (!p || n <= 0) return -EINVAL;
+    *p = 0;
+    if (!whp_supported()) return -ENOSYS; /* ENOSYS: refuse, Windows only */
+    n = (n + 0xfff) & ~0xfffL;
+    return whp_mem_alloc_os(n, p);
+}
+
+int whp_mem_free(void *p, long n) {
+    (void)n;
+    if (!p) return -EINVAL;
+    if (!whp_supported()) return -ENOSYS; /* ENOSYS: refuse, Windows only */
+    return whp_mem_free_os(p);
+}
+
+/* Map N bytes at HOST to guest-physical GPA with FLAGS (WHP_MAP_*). 4 KiB aligned. */
+int whp_map(whp_vm *vm, void *host, uint64_t gpa, uint64_t n, int flags) {
+    if (!vm || !vm->h || !host || !n || ((uintptr_t)host & 0xfff) || (gpa & 0xfff) || (n & 0xfff)) return -EINVAL;
+    return whp_map_os(vm, host, gpa, n, flags);
+}
+
+int whp_unmap(whp_vm *vm, uint64_t gpa, uint64_t n) {
+    if (!vm || !vm->h) return -EINVAL;
+    return whp_unmap_os(vm, gpa, n);
+}
+
+/* Read and clear the dirty bits of a range mapped with WHP_MAP_DIRTY: one bit per 4 KiB page. */
+int whp_dirty(whp_vm *vm, uint64_t gpa, uint64_t n, uint64_t *bits, uint32_t nbytes) {
+    if (!vm || !vm->h || !bits) return -EINVAL;
+    return whp_dirty_os(vm, gpa, n, bits, nbytes);
+}
+
+int whp_vcpu_create(whp_vm *vm, int index, whp_vcpu *c) {
+    int r;
+    if (!vm || !vm->h || !c || index < 0 || index >= vm->ncpu) return -EINVAL;
+    memset(c, 0, sizeof *c);
+    r = whp_vcpu_create_os(vm, index);
+    if (r) return r;
+    c->vm = vm;
+    c->index = index;
+    c->exit = (unsigned char *)(((uintptr_t)c->exit_buf + 15) & ~(uintptr_t)15);
+    c->live = 1;
+    return 0;
+}
+
+int whp_run(whp_vcpu *c) {
+    if (!c || !c->live) return -EINVAL;
+    return whp_run_os(c);
+}
+
+int whp_cancel(whp_vcpu *c) {
+    if (!c || !c->live) return -EINVAL;
+    return whp_cancel_os(c);
+}
+
+/* Get or set N registers NAMES; VALUES holds N 16-byte WHV_REGISTER_VALUEs. */
+int whp_get_regs(whp_vcpu *c, const uint32_t *names, int n, void *values) {
+    if (!c || !c->live || !names || !values || n <= 0) return -EINVAL;
+    return whp_regs_os(c, 0, names, n, values);
+}
+
+int whp_set_regs(whp_vcpu *c, const uint32_t *names, int n, const void *values) {
+    if (!c || !c->live || !names || !values || n <= 0) return -EINVAL;
+    return whp_regs_os(c, 1, names, n, (void *)values);
+}
+
+int whp_get_reg64(whp_vcpu *c, uint32_t name, uint64_t *v) {
+    uint64_t val[2] = {0, 0};
+    int r = whp_get_regs(c, &name, 1, val);
+    if (!r && v) *v = val[0];
+    return r;
+}
+
+int whp_set_reg64(whp_vcpu *c, uint32_t name, uint64_t v) {
+    uint64_t val[2];
+    val[0] = v;
+    val[1] = 0;
+    return whp_set_regs(c, &name, 1, val);
+}
+
+/* Pack a segment for whp_set_regs (16 bytes: base, limit, selector, attributes). */
+void whp_seg_pack(const whp_seg *s, void *value16) {
+    unsigned char *p = (unsigned char *)value16;
+    memcpy(p, &s->base, 8);
+    memcpy(p + 8, &s->limit, 4);
+    memcpy(p + 12, &s->selector, 2);
+    memcpy(p + 14, &s->attr, 2);
+}
+
+/* Pack a GDTR/IDTR value: Pad[3], Limit (u16 at 6), Base (u64 at 8). */
+void whp_table_pack(uint16_t limit, uint64_t base, void *value16) {
+    unsigned char *p = (unsigned char *)value16;
+    memset(p, 0, 16);
+    memcpy(p + 6, &limit, 2);
+    memcpy(p + 8, &base, 8);
+}
+
+static int whp_irq_ctl(whp_vm *vm, int type, int vector, int apic_id, int level) {
+    unsigned char ctl[16];
+    uint64_t w0;
+    uint32_t dest = (uint32_t)apic_id, vec = (uint32_t)vector;
+    if (!vm || !vm->h || !vm->apic) return -EINVAL;
+    /* Type:8, DestinationMode:4 (physical 0), TriggerMode:4 (edge 0, level 1) */
+    w0 = (uint64_t)(type & 0xff) | ((uint64_t)(level ? 1 : 0) << 12);
+    memcpy(ctl, &w0, 8);
+    memcpy(ctl + 8, &dest, 4);
+    memcpy(ctl + 12, &vec, 4);
+    return whp_irq_os(vm, ctl);
+}
+
+/* Deliver fixed interrupt VECTOR to the xAPIC with id APIC_ID (LEVEL 1 = level triggered). */
+int whp_irq(whp_vm *vm, int vector, int apic_id, int level) {
+    if (vector < 16 || vector > 255) return -EINVAL;
+    return whp_irq_ctl(vm, 0 /* Fixed */, vector, apic_id, level);
+}
+
+int whp_nmi(whp_vm *vm, int apic_id) { return whp_irq_ctl(vm, 4 /* Nmi */, 2, apic_id, 0); }
+
+void whp_vcpu_close(whp_vcpu *c) {
+    if (!c || !c->live) return;
+    whp_vcpu_close_os(c);
+    c->live = 0;
+}
+
+void whp_close(whp_vm *vm) {
+    if (!vm || !vm->h) return;
+    whp_close_os(vm);
+    vm->h = 0;
+}
+
+/* ---- exit context (WHV_RUN_VP_EXIT_CONTEXT): reason u32 @0; VpContext @8: execution state u16,
+   instruction length (low 4 bits of the byte @10), CS @16, RIP @32, RFLAGS @40; union @48 ---- */
+static uint64_t whp_u64(const unsigned char *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static uint32_t whp_u32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint16_t whp_u16(const unsigned char *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+uint32_t whp_exit_reason(const whp_vcpu *c) { return whp_u32(c->exit); }
+int whp_exit_insn_len(const whp_vcpu *c) { return c->exit[10] & 0xf; }
+/* the guest's CR8 at the exit (the high 4 bits of the byte @10) */
+int whp_exit_cr8(const whp_vcpu *c) { return (c->exit[10] >> 4) & 0xf; }
+/* 1 when the exit happened in long mode (ExecutionState bit 4, EFER.LMA) */
+int whp_exit_long(const whp_vcpu *c) { return (c->exit[8] >> 4) & 1; }
+uint64_t whp_exit_rip(const whp_vcpu *c) { return whp_u64(c->exit + 32); }
+uint64_t whp_exit_rflags(const whp_vcpu *c) { return whp_u64(c->exit + 40); }
+
+/* I/O port access (WHV_X64_IO_PORT_ACCESS_CONTEXT @48): instruction bytes count @48, bytes @52,
+   AccessInfo @68 (IsWrite bit 0, AccessSize bits 1-3, StringOp bit 4, Rep bit 5), port @72,
+   RAX @80, RCX @88, RSI @96, RDI @104. */
+int whp_io_write(const whp_vcpu *c) { return (int)(whp_u32(c->exit + 68) & 1); }
+int whp_io_size(const whp_vcpu *c) { return (int)((whp_u32(c->exit + 68) >> 1) & 7); }
+int whp_io_string(const whp_vcpu *c) { return (int)((whp_u32(c->exit + 68) >> 4) & 1); }
+int whp_io_port(const whp_vcpu *c) { return whp_u16(c->exit + 72); }
+uint64_t whp_io_rax(const whp_vcpu *c) { return whp_u64(c->exit + 80); }
+
+/* Memory access (WHV_MEMORY_ACCESS_CONTEXT @48): instruction bytes count @48, bytes @52,
+   AccessInfo @68 (AccessType bits 0-1: read 0, write 1, execute 2; GpaUnmapped bit 2;
+   GvaValid bit 3), GPA @72, GVA @80. */
+int whp_mem_access(const whp_vcpu *c) { return (int)(whp_u32(c->exit + 68) & 3); }
+uint64_t whp_mem_gpa(const whp_vcpu *c) { return whp_u64(c->exit + 72); }
+int whp_mem_insn(const whp_vcpu *c, const unsigned char **bytes) {
+    *bytes = c->exit + 52;
+    return c->exit[48] > 16 ? 16 : c->exit[48];
+}
+
+/* Finish an OUT/IN (non-string): for IN write the value into AL/AX/EAX (upper RAX bits kept for
+   1 and 2 bytes, cleared for 4), then advance RIP past the instruction. */
+int whp_io_done(whp_vcpu *c, uint32_t in_value) {
+    uint32_t names[2] = {WHP_RIP, WHP_RAX};
+    uint64_t v[4];
+    int size = whp_io_size(c);
+    memset(v, 0, sizeof v);
+    v[0] = whp_exit_rip(c) + (uint64_t)whp_exit_insn_len(c);
+    if (whp_io_write(c)) return whp_set_regs(c, names, 1, v);
+    v[2] = whp_io_rax(c);
+    if (size == 1) v[2] = (v[2] & ~0xffULL) | (in_value & 0xff);
+    else if (size == 2) v[2] = (v[2] & ~0xffffULL) | (in_value & 0xffff);
+    else v[2] = in_value;
+    return whp_set_regs(c, names, 2, v);
+}
+
+/* CPUID exit (WHV_X64_CPUID_ACCESS_CONTEXT @48): RAX, RCX, RDX, RBX inputs, then the
+   hypervisor's default results RAX, RCX, RDX, RBX. */
+void whp_cpuid_in(const whp_vcpu *c, uint32_t *leaf, uint32_t *sub) {
+    *leaf = (uint32_t)whp_u64(c->exit + 48);
+    *sub = (uint32_t)whp_u64(c->exit + 56);
+}
+
+/* The default answer as eax, ebx, ecx, edx. */
+void whp_cpuid_default(const whp_vcpu *c, uint32_t out[4]) {
+    out[0] = (uint32_t)whp_u64(c->exit + 80);
+    out[1] = (uint32_t)whp_u64(c->exit + 104);
+    out[2] = (uint32_t)whp_u64(c->exit + 88);
+    out[3] = (uint32_t)whp_u64(c->exit + 96);
+}
+
+/* Answer the CPUID exit with eax, ebx, ecx, edx in V and step over the instruction. */
+int whp_cpuid_done(whp_vcpu *c, const uint32_t v[4]) {
+    uint32_t names[5] = {WHP_RIP, WHP_RAX, WHP_RBX, WHP_RCX, WHP_RDX};
+    uint64_t val[10];
+    int i;
+    memset(val, 0, sizeof val);
+    val[0] = whp_exit_rip(c) + (uint64_t)(whp_exit_insn_len(c) ? whp_exit_insn_len(c) : 2);
+    for (i = 0; i < 4; i++) val[2 * (i + 1)] = v[i];
+    return whp_set_regs(c, names, 5, val);
+}
+
+/* MSR exit (WHV_X64_MSR_ACCESS_CONTEXT @48): AccessInfo @48 (IsWrite bit 0), MSR number @52,
+   RAX @56, RDX @64. *VALUE is edx:eax of a write. */
+void whp_msr_in(const whp_vcpu *c, uint32_t *msr, int *write, uint64_t *value) {
+    *write = (int)(whp_u32(c->exit + 48) & 1);
+    *msr = whp_u32(c->exit + 52);
+    *value = (whp_u64(c->exit + 56) & 0xffffffffULL) | (whp_u64(c->exit + 64) << 32);
+}
+
+/* Finish the MSR exit and step over the instruction; a read returns VALUE in edx:eax. */
+int whp_msr_done(whp_vcpu *c, uint64_t value) {
+    uint32_t names[3] = {WHP_RIP, WHP_RAX, WHP_RDX};
+    uint64_t val[6];
+    memset(val, 0, sizeof val);
+    val[0] = whp_exit_rip(c) + (uint64_t)(whp_exit_insn_len(c) ? whp_exit_insn_len(c) : 2);
+    if (whp_u32(c->exit + 48) & 1) return whp_set_regs(c, names, 1, val);
+    val[2] = value & 0xffffffffULL;
+    val[4] = value >> 32;
+    return whp_set_regs(c, names, 3, val);
+}
+
+/* Exception exit (WHV_VP_EXCEPTION_CONTEXT @48): instruction bytes count @48, bytes @52,
+   ExceptionInfo @68 (ErrorCodeValid bit 0, SoftwareException bit 1), vector @72, error code @76,
+   parameter @80 (the address of a page fault). */
+int whp_exc_vector(const whp_vcpu *c) { return c->exit[72]; }
+int whp_exc_has_error(const whp_vcpu *c) { return (int)(whp_u32(c->exit + 68) & 1); }
+uint32_t whp_exc_error(const whp_vcpu *c) { return whp_u32(c->exit + 76); }
+uint64_t whp_exc_param(const whp_vcpu *c) { return whp_u64(c->exit + 80); }
+int whp_exc_insn(const whp_vcpu *c, const unsigned char **bytes) {
+    *bytes = c->exit + 52;
+    return c->exit[48] > 16 ? 16 : c->exit[48];
+}
+
+/* Hand the exception of a WHP_EXIT_EXCEPTION back to the guest, as the fault it was: through
+   the pending-event register (WHV_X64_PENDING_EXCEPTION_EVENT: bit 0 pending, bits 1-3 type 0
+   exception, bit 8 deliver the error code, bits 16-31 vector, bits 32-63 error code, second
+   quadword the parameter, which becomes CR2 for a page fault). Where the hypervisor refuses that
+   register, the older pending-interruption register (type 3 hardware exception, bit 4 deliver
+   the error code) with CR2 written first. 0 or 1 for the way taken, or -errno. */
+int whp_exc_reinject(whp_vcpu *c) {
+    uint32_t name = WHP_PENDING_EVENT, names[2] = {WHP_CR2, WHP_PENDING_INTERRUPTION};
+    int vec = whp_exc_vector(c), he = whp_exc_has_error(c), r, k = 0;
+    uint64_t v[4];
+    v[0] = 1ULL | ((uint64_t)(he ? 1 : 0) << 8) | ((uint64_t)vec << 16) | ((uint64_t)whp_exc_error(c) << 32);
+    v[1] = whp_exc_param(c);
+    r = whp_set_regs(c, &name, 1, v);
+    if (!r) return 0;
+    memset(v, 0, sizeof v);
+    v[0] = whp_exc_param(c);
+    v[2] = 1ULL | (3ULL << 1) | ((uint64_t)(he ? 1 : 0) << 4) | ((uint64_t)vec << 16) | ((uint64_t)whp_exc_error(c) << 32);
+    if (vec != 14) k = 1; /* only a page fault has an address to put into CR2 */
+    r = whp_set_regs(c, names + k, 2 - k, v + 2 * k);
+    return r ? r : 1;
+}
+
+/* Interrupts can be injected now: RFLAGS.IF set, no interrupt shadow, nothing pending. */
+int whp_irq_open(const whp_vcpu *c) {
+    uint16_t st = whp_u16(c->exit + 8); /* ExecutionState: bit 6 InterruptionPending, bit 12 InterruptShadow */
+    return ((whp_exit_rflags(c) >> 9) & 1) && !((st >> 6) & 1) && !((st >> 12) & 1);
+}
+
+/* Queue external interrupt VECTOR for the next entry (call only when whp_irq_open). */
+int whp_inject(whp_vcpu *c, int vector) {
+    uint32_t name = WHP_PENDING_INTERRUPTION;
+    uint64_t v[2];
+    v[0] = 1ULL | ((uint64_t)(vector & 0xff) << 16);
+    v[1] = 0;
+    return whp_set_regs(c, &name, 1, v);
+}
+
+/* Ask for (ON 1) or stop (ON 0) a WHP_EXIT_IRQ_WINDOW exit when the guest can take an interrupt. */
+int whp_irq_window(whp_vcpu *c, int on) {
+    uint32_t name = WHP_DELIVERABILITY;
+    uint64_t v[2];
+    v[0] = on ? 2ULL : 0ULL;
+    v[1] = 0;
+    return whp_set_regs(c, &name, 1, v);
+}
+
+/* ---- kicker: a host thread that cancels the vCPU's run every PERIOD_MS, so whp_run comes back
+   (WHP_EXIT_CANCELED) for host work even while the guest computes without exits ---- */
+typedef struct whp_kicker {
+    whp_vcpu *c;
+    volatile int stop;
+    uint32_t period_ms;
+    void *thread;
+    int on;
+} whp_kicker;
+
+#if defined(_WIN32) && defined(__x86_64__)
+static uint32_t __attribute__((ms_abi)) whp_kick_main(void *arg) {
+    whp_kicker *k = (whp_kicker *)arg;
+    while (!k->stop) {
+        whp_call6(whp_a.sleep, k->period_ms, 0, 0, 0, 0, 0);
+        if (!k->stop) whp_cancel_os(k->c);
+    }
+    return 0;
+}
+
+static int whp_kicker_start_os(whp_kicker *k) {
+    static int fine;
+    if (!whp_a.create_thread || !whp_a.sleep) return -ENOSYS;
+    if (!fine && whp_a.time_begin) {
+        /* Sleep(1) is 15.6 ms at the default timer resolution: ask for 1 ms, once, for the
+           life of the process (the system drops the request when the process ends) */
+        whp_call6(whp_a.time_begin, 1, 0, 0, 0, 0, 0);
+        fine = 1;
+    }
+    k->thread = (void *)(uintptr_t)whp_call6(whp_a.create_thread, 0, 0, (uintptr_t)whp_kick_main, (uintptr_t)k, 0, 0);
+    return k->thread ? 0 : -EAGAIN;
+}
+
+static void whp_kicker_stop_os(whp_kicker *k) {
+    if (whp_a.wait_one) whp_call6(whp_a.wait_one, (uintptr_t)k->thread, 5000, 0, 0, 0, 0);
+    if (whp_a.close_handle) whp_call6(whp_a.close_handle, (uintptr_t)k->thread, 0, 0, 0, 0, 0);
+}
+#else
+static int whp_kicker_start_os(whp_kicker *k) { (void)k; return -ENOSYS; }
+static void whp_kicker_stop_os(whp_kicker *k) { (void)k; }
+#endif
+
+int whp_kicker_start(whp_kicker *k, whp_vcpu *c, uint32_t period_ms) {
+    int r;
+    if (!k || !c || !c->live || !period_ms) return -EINVAL;
+    memset(k, 0, sizeof *k);
+    k->c = c;
+    k->period_ms = period_ms;
+    r = whp_kicker_start_os(k);
+    if (!r) k->on = 1;
+    return r;
+}
+
+void whp_kicker_stop(whp_kicker *k) {
+    if (!k || !k->on) return;
+    k->stop = 1;
+    whp_kicker_stop_os(k);
+    k->on = 0;
+}
+
+/* ---- x86 MMIO instruction decoding (pure; any host) ----
+   Covers what compilers emit for readb/w/l/q and writeb/w/l/q: MOV r/m,r (88/89), MOV r,r/m
+   (8A/8B), MOV r/m,imm (C6/C7), MOVZX (0F B6/B7), MOVSX (0F BE/BF), with 66/67/segment prefixes and
+   REX. Addressing is skipped (the hypervisor reports the GPA); only the size, direction, register
+   or immediate and the length matter. */
+typedef struct whp_mmio {
+    int write;     /* 1 store, 0 load */
+    int size;      /* bytes accessed: 1, 2, 4, 8 */
+    int reg;       /* GPR number (WHP_RAX..WHP_R15), -1 for an immediate store */
+    int high8;     /* AH/CH/DH/BH (legacy 8-bit high byte, no REX) */
+    int ext;       /* load: 0 zero-extend to 32/64 per dst_size, 1 sign-extend */
+    int dst_size;  /* load: destination register width (2, 4 or 8) */
+    uint64_t imm;  /* store immediate */
+    int len;       /* instruction length */
+} whp_mmio;
+
+/* bytes of the ModRM addressing after the ModRM byte (SIB + displacement), 64-bit addressing */
+static int whp_modrm_tail(const unsigned char *p, int n, int at, int *len) {
+    int modrm, mod, rm, k = 0;
+    if (at >= n) return -EINVAL;
+    modrm = p[at];
+    mod = modrm >> 6;
+    rm = modrm & 7;
+    if (mod == 3) return -EINVAL; /* register operand: not a memory access */
+    if (rm == 4) {
+        if (at + 1 >= n) return -EINVAL;
+        k = 1;
+        if (mod == 0 && (p[at + 1] & 7) == 5) k += 4; /* SIB base none: disp32 */
+    }
+    if (mod == 0 && rm == 5) k += 4;   /* RIP-relative disp32 */
+    else if (mod == 1) k += 1;
+    else if (mod == 2) k += 4;
+    *len = 1 + k;
+    return 0;
+}
+
+int whp_mmio_decode(const unsigned char *p, int n, whp_mmio *m) {
+    int i = 0, opsz16 = 0, rex = 0, op, modrm_at, tail, reg, w;
+    if (!p || !m || n <= 0) return -EINVAL;
+    memset(m, 0, sizeof *m);
+    while (i < n) {
+        int b = p[i];
+        if (b == 0x66) opsz16 = 1;
+        else if (b == 0x67 || b == 0x2e || b == 0x3e || b == 0x26 || b == 0x36 || b == 0x64 || b == 0x65 ||
+                 b == 0xf0) { /* address size, segments, lock */ }
+        else break;
+        i++;
+    }
+    if (i < n && (p[i] & 0xf0) == 0x40) rex = p[i++];
+    if (i >= n) return -EINVAL;
+    w = (rex >> 3) & 1;
+    op = p[i++];
+    if (op == 0x0f) {
+        if (i >= n) return -EINVAL;
+        op = 0x0f00 | p[i++];
+    }
+    modrm_at = i;
+    if (whp_modrm_tail(p, n, modrm_at, &tail)) return -EINVAL;
+    reg = ((p[modrm_at] >> 3) & 7) | ((rex & 4) ? 8 : 0);
+    i = modrm_at + tail;
+    m->reg = reg;
+    switch (op) {
+    case 0x88: case 0x8a:
+        m->size = 1;
+        m->write = op == 0x88;
+        m->dst_size = 1;
+        if (!rex && reg >= 4 && reg < 8) { m->high8 = 1; m->reg = reg - 4; }
+        break;
+    case 0x89: case 0x8b:
+        m->size = w ? 8 : opsz16 ? 2 : 4;
+        m->write = op == 0x89;
+        m->dst_size = m->size;
+        break;
+    case 0xc6: case 0xc7: {
+        int k;
+        if (((p[modrm_at] >> 3) & 7) != 0) return -EINVAL;
+        m->write = 1;
+        m->reg = -1;
+        m->size = op == 0xc6 ? 1 : w ? 8 : opsz16 ? 2 : 4;
+        k = m->size == 8 ? 4 : m->size; /* imm32 sign-extended for 64-bit */
+        if (i + k > n) return -EINVAL;
+        m->imm = 0;
+        memcpy(&m->imm, p + i, (size_t)k);
+        if (m->size == 8 && (m->imm & 0x80000000ULL)) m->imm |= 0xffffffff00000000ULL;
+        i += k;
+        break;
+    }
+    case 0x0fb6: case 0x0fb7: case 0x0fbe: case 0x0fbf:
+        m->write = 0;
+        m->size = (op & 1) ? 2 : 1;
+        m->ext = op >= 0x0fbe;
+        m->dst_size = w ? 8 : opsz16 ? 2 : 4;
+        break;
+    default:
+        return -EINVAL;
+    }
+    m->len = i;
+    return 0;
+}
+
+/* The value a decoded store writes, from the vCPU's registers (immediate stores need none). */
+int whp_mmio_store_value(whp_vcpu *c, const whp_mmio *m, uint64_t *v) {
+    uint64_t x;
+    int r;
+    if (!m || !v || !m->write) return -EINVAL;
+    if (m->reg < 0) {
+        x = m->imm;
+    } else {
+        r = whp_get_reg64(c, (uint32_t)m->reg, &x);
+        if (r) return r;
+        if (m->high8) x >>= 8;
+    }
+    if (m->size < 8) x &= (1ULL << (8 * m->size)) - 1;
+    *v = x;
+    return 0;
+}
+
+/* Merge a loaded value V into the old register value OLD per M (x86 rules: 32-bit writes clear
+   the upper half, 8/16-bit writes keep the rest). Pure. */
+uint64_t whp_mmio_merge(const whp_mmio *m, uint64_t old, uint64_t v) {
+    int bits = 8 * m->size;
+    if (bits < 64) {
+        v &= (1ULL << bits) - 1;
+        if (m->ext && ((v >> (bits - 1)) & 1)) v |= ~0ULL << bits;
+    }
+    if (m->dst_size == 1) {
+        if (m->high8) return (old & ~0xff00ULL) | ((v & 0xff) << 8);
+        return (old & ~0xffULL) | (v & 0xff);
+    }
+    if (m->dst_size == 2) return (old & ~0xffffULL) | (v & 0xffff);
+    if (m->dst_size == 4) return v & 0xffffffffULL;
+    return v;
+}
+
+/* Complete a decoded MMIO access: for a load write V into the register, then skip it. */
+int whp_mmio_done(whp_vcpu *c, const whp_mmio *m, uint64_t v) {
+    uint32_t names[2] = {WHP_RIP, 0};
+    uint64_t val[4];
+    uint64_t old = 0;
+    int r;
+    memset(val, 0, sizeof val);
+    val[0] = whp_exit_rip(c) + (uint64_t)m->len;
+    if (m->write) return whp_set_regs(c, names, 1, val);
+    r = whp_get_reg64(c, (uint32_t)m->reg, &old);
+    if (r) return r;
+    names[1] = (uint32_t)m->reg;
+    val[2] = whp_mmio_merge(m, old, v);
+    return whp_set_regs(c, names, 2, val);
+}

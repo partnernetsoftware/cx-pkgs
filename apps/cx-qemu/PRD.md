@@ -36,14 +36,17 @@ PR, so this stays a description of the system as it is, not a history.
 ### Layer 1: CPU execution (swappable accelerators)
 
 - **One accel interface per architecture.** The machine model never calls a hypervisor directly:
-  x86 `vm.pc` picks KVM accel / soft on main, + WHP in [#29]/[#53] (`vmp_create_accel`, `--accel auto|kvm|whp|soft`,
+  x86 `vm.pc` picks KVM accel / soft on main, + WHP in [#53] (`vmp_create_accel`, `--accel auto|kvm|whp|soft`,
   auto = fastest that opens); arm64 `vm.virt` talks to `vma_accel` (map / dirty / spi / set_reg /
   run / close), filled by `vm.virtkvm` (KVM accel), `vm.virthvf` (HVF) or `vm.virtsoft` (soft).
   Owner rule: use hardware acceleration when present, always keep the soft path.
 - **KVM accel** `pkgs/vm/kvm.cx` (main): x86 and arm64 hosts, in-kernel irqchip / vGICv3.
-- **WHP** `pkgs/vm/whp.cx` ([#29], [#53]): WinHvPlatform.dll loaded at run time; WHP has no
-  irqchip, so the PIC/PIT/I/O APIC/LAPIC of `vm.pcdev` run in user space and MMIO exits are
-  decoded (x86 MOV decoder), rare instructions finished by `vm.x86`.
+- **WHP** `pkgs/vm/whp.cx` ([#53], backend first written in [#29]): WinHvPlatform.dll loaded at run
+  time. WHP is used without its irqchip, so on WHP the machine is the soft machine with another
+  CPU: the PIC/PIT/I/O APIC/LAPIC of `vm.pcdev` run in user space, the loop injects their vectors
+  and mirrors CR8 into the LAPIC priority, MMIO exits in long mode are decoded (x86 MOV decoder),
+  and everything else (string port I/O, 16/32-bit code) is finished by one `vm.x86` step on the
+  vCPU's registers. A kicker thread cancels the vCPU every millisecond for timers and host I/O.
 - **HVF** `pkgs/vm/hvf.cx` + `virthvf.cx` ([#24]): Hypervisor.framework via `sys.dl` from the dyld
   cache (no linking), in-kernel GICv3 (macOS 15+), needs the `com.apple.security.hypervisor`
   entitlement (ad-hoc sign).
@@ -62,7 +65,8 @@ PR, so this stays a description of the system as it is, not a history.
   8254, xAPIC, UART (`vm.uart`).
 - **x86 PC, UEFI** `vm.pcfw` + `vm.pci` + `vm.acpi` + `vm.fwcfg` + `vm.nvme` ([#53]): stock OVMF,
   PCI host/ISA/PM bridges, ACPI tables via the fw_cfg loader, user-space I/O APIC, NVMe with
-  MSI-X, display with EDID. Runs on KVM accel, WHP and soft; reaches Windows 11 Setup on KVM accel.
+  MSI-X, display with EDID. Runs on KVM accel, WHP and soft (Linux through OVMF on all three);
+  boots the minimal Windows 11 image to the desktop on KVM accel, Windows on WHP in progress.
 - **arm64 virt** `vm.virt` + `vm.fdt` + `vm.pl011` (main): GICv3 layout, PL011 console and agent
   UART, PL031 RTC, PSCI, simple-framebuffer; SMP `--smp N` ([#57]). arm64 UEFI (AAVMF): V4, not
   started.
@@ -97,8 +101,10 @@ PR, so this stays a description of the system as it is, not a history.
 
 ### Layer 5: applications
 
-- `cx-qemu` (`apps/cx-qemu/cx-qemu.cx`, `cqvirt.cx`, `cqmac.cx`; `cqfw.cx` in [#53]): run / mcp /
-  selftest / macos run|mcp|clone.
+- `cx-qemu` (`apps/cx-qemu/cx-qemu.cx`, `cqvirt.cx`, `cqmac.cx`): run / mcp / selftest / macos
+  run|mcp|clone. `fw` and `fw-disk` (the UEFI PC, `cqfw.cx`) are the program `cx-qemu-fw`, which
+  `cx-qemu` runs from its own directory ([#53]): one program with everything is over the arm64
+  compiler's limit of 2048 functions.
 - `cxq-runner` (`apps/cxq-runner`, main): a fresh VM per GitHub job, JIT runner config, in-VM fork
   guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#68];
   adoption order in section 6a.
@@ -138,6 +144,9 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | EL0 / EL1 | arm64 exception levels: user / kernel |
 | SMP | several vCPUs in one guest (`--smp N`) |
 | vCPU | a guest CPU as the accelerator runs it |
+| irqchip | the interrupt controllers of a machine as the hypervisor emulates them itself; without one, cx-qemu runs them in user space (`vm.pcdev`) |
+| CR8 | x86_64 control register holding the task priority: interrupts at or below it wait; the same value as the LAPIC's priority register |
+| kicker | host thread that stops a WHP vCPU every millisecond so the run loop can serve timers and host I/O |
 
 **Machines, firmware, devices**
 | Term | Meaning |
@@ -231,7 +240,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 
 | Feature | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022, 10 s ([#29]) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 HVF boots Ubuntu on M4 in 0.12 s ([#24]) · 🟡 VZ ([#34]) | 🟡 Windows 11 kernel reaches Setup on KVM accel via the cx UEFI PC ([#53]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots macOS 26 headless on the M4 Pro, manual run 2026-12-18 ([#34]) | 🟡 Rosetta installed in the macOS arm64 guest ([#34]); no x86_64 job run yet |
+| Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022 (backend from [#29], machine rebuilt on the UEFI PC in [#53]; job `whp` in [vm-kvm][vmkvm]) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 HVF boots Ubuntu on M4 in 0.12 s ([#24]) · 🟡 VZ ([#34]) | 🟡 minimal Windows 11 image boots to the desktop on KVM accel via the cx UEFI PC (OVMF, ACPI, NVMe), guest agent ready on COM2 after 352 s; Linux through the same UEFI PC runs on every PR ([#53]; Windows jobs by dispatch in [vm-kvm][vmkvm]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots macOS 26 headless on the M4 Pro, manual run 2026-12-18 ([#34]) | 🟡 Rosetta installed in the macOS arm64 guest ([#34]); no x86_64 job run yet |
 | Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) | ✅ vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel: `run --arch arm64 --accel soft` ([vm-kvm][vmkvm], [#39]); unit checks on 5 host types | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
 | Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | ⬜ cx-darwin arm64 | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 186/193 checks ([branch][cxdarwin]) |
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | ⬜ | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
@@ -258,9 +267,9 @@ Owner rule: use the accelerator when present, always keep the soft path.
 
 | Host \ Guest | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| **Linux x64** | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | ✅ soft, boots Ubuntu arm64 ([vm-kvm][vmkvm], [#39]) | 🟡 KVM accel, UEFI PC reaches Windows Setup ([#53]) · ⬜ soft | ⬜ soft | ✖ Apple hardware only | ✖ full OS · 🟡 cx-darwin user mode, 186/193 ([branch][cxdarwin]) |
+| **Linux x64** | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | ✅ soft, boots Ubuntu arm64 ([vm-kvm][vmkvm], [#39]) | 🟡 KVM accel, UEFI PC boots the Windows image to the desktop ([#53]; dispatch jobs in [vm-kvm][vmkvm]) · ⬜ soft (UEFI PC boots Linux on soft; Windows not tried) | ⬜ soft | ✖ Apple hardware only | ✖ full OS · 🟡 cx-darwin user mode, 186/193 ([branch][cxdarwin]) |
 | **Linux arm64** | 🟡 soft (unit checks on ubuntu-24.04-arm; no boot run here) · ⬜ xlate | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka]) · 🟡 soft ([#39]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ KVM accel · ⬜ soft | ✖ | ✖ full OS · ⬜ cx-darwin needs vm.a64 user mode |
-| **Win x64** | 🟡 WHP + user-space PIC/PIT/APIC, boots Linux in 10 s ([#29]) · ✅ soft, boots Linux on windows-2022 ([vm-kvm][vmkvm]) | 🟡 soft (unit checks on windows-2022, [#39]; no boot run here) | ⬜ WHP · ⬜ soft | ⬜ soft | ✖ | ✖ |
+| **Win x64** | 🟡 WHP + user-space PIC/PIT/APIC/I-O APIC (backend from [#29], machine in [#53]; job `whp`) · ✅ soft, boots Linux on windows-2022 ([vm-kvm][vmkvm]) | 🟡 soft (unit checks on windows-2022, [#39]; no boot run here) | ⬜ WHP · ⬜ soft | ⬜ soft | ✖ | ✖ |
 | **Win arm64** | 🟡 soft (unit checks on windows-11-arm) · ⬜ xlate | ⬜ WHP arm64 · 🟡 soft ([#39]; unit checks only here) | ⬜ in-guest x64 · ⬜ soft | ⬜ WHP arm64 · ⬜ soft | ✖ | ✖ |
 | **macOS arm64** (M4 Pro) | 🟡 VZ+Rosetta ([#34]) · ✅ soft, boots Linux on macos-15 ([vm-kvm][vmkvm]) | 🟡 HVF boots Ubuntu ([#24]) · 🟡 VZ ([#34]) · 🟡 soft (unit checks on macos-15, [#39]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ HVF (V4: arm64 UEFI) | 🟡 VZ ([#34]); max 2 per Mac | 🟡 in-guest x64: Rosetta in the macOS arm64 guest (pinned at macOS 27) |
 | **macOS x64** (Intel Mac, none in fleet) | ⬜ HVF x86 · ⬜ soft | ⬜ soft | ⬜ HVF x86 · ⬜ soft | ⬜ soft | ✖ VZ macOS guests need Apple silicon | ⬜ not planned |
@@ -310,8 +319,8 @@ even lighter needs are met, and let both evolve together, sharing what they have
 1. **Land the open PRs before new features.** Several cx-qemu PRs are open and several touch the
    same files (`pc.cx`, `cqvirt.cx`, `cqmcp.cx`). Merge order ([#30], [#43], [#40] done): [#39] soft CPUs → [#24] HVF board → [#29] WHP machine → [#34] VZ/macOS → [#53]
    UEFI PC. Each merge turns its 🟡 cells ✅ in the same PR (section 1).
-2. **Windows x64 boot is the critical path.** [#53] reaches Windows Setup on KVM accel; next boot the [#40] image on
-   KVM accel first (V2: UEFI firmware image, ACPI tables, AHCI or NVMe, USB tablet), then on WHP, which
+2. **Windows x64 boot is the critical path.** [#53] boots the [#40] image to the desktop on KVM accel
+   (UEFI firmware image, ACPI tables, NVMe); next input devices ([#58]), then the same boot on WHP, which
    [#29] already gives a PC machine. Then UIA computer-use in that VM.
 3. **Windows arm64 (V4) can start before HVF work is free:** develop arm64 UEFI boot on the soft
    arm64 CPU ([#39]) in hosted CI, then move it to HVF on the M4 Pro.
@@ -346,7 +355,7 @@ each stage.
 | arm64 virt machine | [#26] (merged) | Linux arm64 |
 | arm64 MCP + VNC, nightly nested e2e | [#43] (merged) | Linux arm64 screen rows |
 | cx-darwin (macOS programs on Linux) | [branch][cxdarwin] | cross-target user mode |
-| WHP accelerator + x86 PC on WHP | [#29] | Windows host |
+| WHP accelerator + x86 PC and UEFI PC on WHP | [#53] (takes over [#29]) | Windows host |
 | Computer-use v2 | [#30] (merged) | computer-use row |
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
@@ -360,6 +369,7 @@ each stage.
 [#53]: https://github.com/partnernetsoftware/cx-pkgs/pull/53
 [#54]: https://github.com/partnernetsoftware/cx-pkgs/pull/54
 [#55]: https://github.com/partnernetsoftware/cx-pkgs/pull/55
+[#58]: https://github.com/partnernetsoftware/cx-pkgs/pull/58
 [cxqimg]: https://github.com/partnernetsoftware/cxq-images/releases
 [vka]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm-arm64.yml
 [#52]: https://github.com/partnernetsoftware/cx-pkgs/pull/52
