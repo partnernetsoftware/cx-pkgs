@@ -8,16 +8,65 @@ Node built-ins/npm, Python stdlib/PyPI, QuickJS core/modules, Bun built-ins).
 
 | Tier | Where | Examples | Promise |
 |------|-------|----------|---------|
-| L0 core | this repo (`std/sys`, `std/mem`, `std/text`, `std/core`, ...) | `sys.*`, `mem.*`, `text.*`, `core.*` | Pinned by cx's `std.lock.tsv`; compiled from source into each program that uses them (`#pragma cx use`), not into `cx.com` (only the `std/libc` runtime is embedded in the compiler); six-target stability contract |
-| L1 official | this repo, `pkgs/<domain>/` and published `ports/` (`port.*`) | `http.*`, `crypto.*`, `net.ws`, `sec.redact`, `fmt.numfmt`, `port.*` | Maintained here, tracks `min_core`, every package has a check |
-| L2 experimental | `pkgs/<domain>/` marked `L2` in `index.tsv` | (none yet) | May change or be removed between minor versions |
+| L0 std (system library) | this repo (`std/sys`, `std/mem`, `std/text`, `std/core`, ...) | `sys.*`, `mem.*`, `text.*`, `core.*` | Pinned by `cx` `std.lock.tsv` and compiled from source on `#pragma cx use`; the only library layer that may use compiler built-ins; `stable` symbols in `std/api.tsv` freeze from `v0.5.140` (`cx-freeze-spec.md` F5) |
+| L1 official | this repo, `pkgs/<domain>/` and published `ports/` (`port.*`) | `http.*`, `crypto.*`, `net.ws`, `sec.redact`, `fmt.numfmt`, `port.*` | Maintained here, tracks `min_core`, every package has a check (`cx-freeze-spec.md` F6) |
+| L2 experimental | `pkgs/<domain>/` marked `L2` in `index.tsv` | (none yet) | May change or be removed between minor versions (`cx-freeze-spec.md` F6x) |
 
-Reserved namespace prefixes (L0, never published under `pkgs/`): `sys`, `mem`, `text`, `ext`. (`testx` is an L1 package prefix under `pkgs/testx/`.)
+All library sources (`std/` and `pkgs/`) live in `cx-pkgs`, never in `cx`. Inside `cx.com`, only
+the compiler runtime and `std/libc/*` (embedded by `cx` `tools/gen-libc-embed.cx` from the
+`std.lock.tsv`-pinned `cx-pkgs` checkout) are embedded; all other `std/` modules and `pkgs/` are
+compiled from source into programs that `#pragma cx use` them. A module carried alongside `cx.com`
+stays in its own layer and follows that layer's rules.
+
+What each layer may use (`cx-freeze-spec.md` F3/F4/F5/F6): `std/` may use the whole base surface
+(compiler built-ins, `std/libc`, implicit prelude). `pkgs/`, `ports/` and user code use only libc,
+the implicit prelude and standard C; no raw system calls, no compiler built-ins, and no `__cx_*`
+runtime symbols. A `pkgs/` file that needs a built-in moves into `std/sys`.
+
+### Reserved names
+
+This table is the single source for the reserved names (`company-dev-hub/docs/products/cx-freeze-spec.md` F11, sealed from `v0.5.137`).
+
+| Kind | Reserved | Notes |
+|------|----------|-------|
+| Module prefix | `std.` `sys.` `mem.` `text.` `cx.` | L0 and compiler names; never published under `pkgs/` |
+| Module prefix | `port.` | only for published CLI ports registered in `index.tsv` |
+| Symbol prefix | `__cx_` | compiler runtime, internal; full-prefix refusal in user code is scheduled for `v0.5.139` (after scanning `cx-pkgs`) |
+| Symbol prefix | `sy_` | std system layer |
+
+`testx` is an L1 package prefix under `pkgs/testx/`, not a reserved one.
+
+## Freeze status
+
+The layer freeze is specified in `company-dev-hub/docs/products/cx-freeze-spec.md`. The parts
+that live in this repository:
+
+| Layer | Frozen object | State | From |
+|-------|---------------|-------|------|
+| F5 std | `stable` symbols of `std/api.tsv` (signature, error model, platform set); the std domain list | symbols stable; domain list sealed (after F3/F4 base freeze) | `v0.5.140` |
+| F6 pkgs L1 | exported surface of `index.tsv` modules with `status=stable` | stable | version check `v0.5.135`; compatibility `v0.5.140` |
+| F6x pkgs L2 | experimental packages | internal | - |
+| F8 formats | `index.tsv` header (columns only appended at the end), `std.lock.tsv` | append-only | `v0.5.140` |
+| F11 names | the reserved names above | sealed (`__cx_` full-prefix user refusal in `v0.5.139`) | `v0.5.137` |
+
+`std` admission from `v0.5.140` (`cx-freeze-spec.md` F5): a module uses a built-in, or a `std`
+module that uses one depends on it; it depends only on `std` and the base; every export is
+`stable`, implemented or explicitly refused on all six targets, and its tests are wired. The `std`
+domain list is sealed: `fs io proc thread sync mem time net poll sig env tty dl sysinfo random`,
+plus minimal `mem` and `text`. A capability of one OS gets no new `std` domain; it goes to an
+`os.*` package in `pkgs/`, built on `sys.syscall`, `sys.winbridge` or `sys.dl`. `std` may not
+freeze before the base (F3/F4) does.
+
+Before `v0.5.140` renames, moves and removals in `std`, `pkgs`, file formats and the CLI are made
+directly, without aliases or a deprecation period. From `v0.5.140` a `stable` entry is removed
+only after it was marked deprecated with a replacement, 30 `std` releases (10 `pkgs` releases)
+passed, and the registered consumer roots no longer use it; its name is never reused.
 
 ## Admission rules for a package
 
 1. Generic and application-neutral: no private paths, accounts, hosts or product names.
-2. Depends only on L0 or on other packages already listed in `index.tsv` (no cycles).
+2. Depends only on L0 or on other packages already listed in `index.tsv` (no cycles), and uses
+   no built-in, raw system call or `__cx_*` symbol (see "What each layer may use").
 3. Ships `check-<name>.cx` beside the source, deterministic, no network unless the check says so.
 4. `index.tsv` row complete: `pkg ver tier min_core sha256 path deps desc`.
 5. `cx tools/verify-index.cx --` passes (presence, sha256, header).

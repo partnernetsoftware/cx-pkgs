@@ -65,7 +65,9 @@ enum { VMP_ACCEL_AUTO = 0, VMP_ACCEL_KVM = 1, VMP_ACCEL_SOFT = 2, VMP_ACCEL_WHP 
 
 /* WHP: how often the kicker thread brings the vCPU back for timers and host input (ms), and the
    memory slots vmp_map remembers (a WHP range is unmapped by address and size) */
-enum { VMP_WHP_KICK_MS = 1, VMP_WHP_SLOTS = 16 };
+enum { VMP_WHP_KICK_MS = 1, VMP_WHP_SLOTS = 16, VMP_WHP_AT = 12,
+       VMP_WHP_N_IO = 0, VMP_WHP_N_MMIO = 1, VMP_WHP_N_KICK = 2, VMP_WHP_N_HALT = 3, VMP_WHP_N_CPUID = 4,
+       VMP_WHP_N_WINDOW = 5, VMP_WHP_N_INJECT = 6 };
 
 /* instructions the software CPU runs between device checks */
 enum { VMP_SOFT_SLICE = 20000 };
@@ -123,6 +125,13 @@ typedef struct vmp_pc {
     int whp_window;        /* an interrupt-window exit is requested */
     int whp_cr8;           /* the guest's CR8 at the last exit (task priority of the user-space APIC) */
     long whp_emulated;     /* exits finished by the instruction emulator */
+    long whp_n[8];         /* exits by kind (VMP_WHP_N_*) */
+    long whp_vec[256];     /* interrupts injected, by vector */
+    /* where the CPU was each time the kicker stopped it: the most frequent addresses of the
+       current two-minute window and of the one before (a guest that spins shows up here) */
+    uint64_t whp_at[2][VMP_WHP_AT];
+    long whp_at_n[2][VMP_WHP_AT];
+    int64_t whp_at_t0;
     uint64_t whp_slot_gpa[VMP_WHP_SLOTS], whp_slot_n[VMP_WHP_SLOTS];
     char accel_note[96];   /* why VMP_ACCEL_AUTO did not use a hardware accelerator */
     /* A platform layered on this machine (vm.pcfw: firmware boot, PCI, ACPI) sees every port and
@@ -1107,7 +1116,7 @@ const char *vmp_soft_note(const vmp_pc *pc) {
 
 /* CPUID leaves the loop adjusts: 1 (APIC present; no x2APIC or TSC-deadline, which vm.pcdev does not
    model) and 0x40000000 (no hypervisor interface: the partition has no synthetic MSRs set up) */
-static const uint32_t vmp_whp_leaves[2] = {1, 0x40000000};
+static const uint32_t vmp_whp_leaves[8] = {1, 0x40000000, 0x40000001, 0x40000002, 0x40000003, 0x40000004, 0x40000005, 0x40000006};
 
 static int vmp_whp_create(vmp_pc *pc, long mem_mb) {
     int r;
@@ -1128,7 +1137,7 @@ static int vmp_whp_create(vmp_pc *pc, long mem_mb) {
     pc->xc->tsc = vmp_soft_tsc;
     pc->xc->apic_base_wr = vmp_soft_apic_base;
     pd_init(pc->pd, 0);
-    r = whp_open_ex(&pc->wv, 1, 0, vmp_whp_leaves, 2);
+    r = whp_open_ex(&pc->wv, 1, 0, vmp_whp_leaves, 8);
     if (r < 0) goto fail;
     r = whp_mem_alloc(pc->ram_n, &pc->ram);
     if (r < 0) goto fail;
@@ -1232,10 +1241,129 @@ static int vmp_whp_cpuid(vmp_pc *pc) {
     if (leaf == 1) {
         v[2] &= ~((1u << 21) | (1u << 24)); /* ecx: x2APIC, TSC-deadline */
         v[3] |= 1u << 9;                    /* edx: APIC */
-    } else if (leaf == 0x40000000) {
+    } else if (leaf >= 0x40000000 && leaf <= 0x40000006) {
+        /* the whole hypervisor range reads as empty: a guest that looked past the first leaf
+           would find Hyper-V's interface there and use synthetic devices this machine lacks */
         v[0] = v[1] = v[2] = v[3] = 0;
     }
     return whp_cpuid_done(c, v);
+}
+
+/* Count one kick that found the CPU at RIP (the most frequent addresses of a window stay). */
+static void vmp_whp_sample(vmp_pc *pc, uint64_t rip, int64_t now) {
+    int i, low = 0;
+    if (now - pc->whp_at_t0 > 120000000000LL) {
+        memcpy(pc->whp_at[1], pc->whp_at[0], sizeof pc->whp_at[0]);
+        memcpy(pc->whp_at_n[1], pc->whp_at_n[0], sizeof pc->whp_at_n[0]);
+        memset(pc->whp_at_n[0], 0, sizeof pc->whp_at_n[0]);
+        pc->whp_at_t0 = now;
+    }
+    for (i = 0; i < VMP_WHP_AT; i++) {
+        if (pc->whp_at_n[0][i] && pc->whp_at[0][i] == rip) {
+            pc->whp_at_n[0][i]++;
+            return;
+        }
+        if (pc->whp_at_n[0][i] < pc->whp_at_n[0][low]) low = i;
+    }
+    /* a new address takes the least used place and inherits its count, so an address that
+       comes often cannot be kept out by many that come once */
+    pc->whp_at[0][low] = rip;
+    pc->whp_at_n[0][low]++;
+}
+
+/* Guest-virtual VA through the guest's 4-level page tables at CR3: the host pointer to N bytes
+   inside one page, or 0. */
+static unsigned char *vmp_whp_va(vmp_pc *pc, uint64_t cr3, uint64_t va, uint64_t n) {
+    uint64_t t = cr3 & 0x000ffffffffff000ULL, e = 0;
+    int lvl;
+    for (lvl = 3; lvl >= 0; lvl--) {
+        unsigned char *p = vmp_mem(pc, t + 8 * ((va >> (12 + 9 * lvl)) & 0x1ff), 8);
+        uint64_t span = 1ULL << (12 + 9 * lvl);
+        if (!p) return 0;
+        memcpy(&e, p, 8);
+        if (!(e & 1)) return 0;
+        t = e & 0x000ffffffffff000ULL;
+        if (lvl == 0 || (lvl < 3 && (e & 0x80))) {
+            uint64_t off = va & (span - 1);
+            if ((off & 0xfff) + n > 0x1000) return 0;
+            return vmp_mem(pc, (t & ~(span - 1)) + off, n);
+        }
+    }
+    return 0;
+}
+
+static long vmp_whp_hex(char *buf, long n, long at, const unsigned char *p, int count) {
+    int i;
+    for (i = 0; i < count && at < n - 3; i++) at += snprintf(buf + at, (size_t)(n - at), "%02x", p[i]);
+    return at;
+}
+
+/* Describe the WHP run for a report: exits by kind, interrupts injected, the CPU's registers,
+   the code and stack it is at, and where the kicker found it lately. Lines end in a newline;
+   returns the length written to BUF (N bytes). Call while the vCPU is not running. */
+long vmp_whp_report(vmp_pc *pc, char *buf, long n) {
+    long at = 0;
+    vmk_regs r;
+    vmk_sregs s;
+    int i, w, k;
+    if (!pc || !pc->whp || n < 2) return 0;
+    buf[0] = 0;
+    at += snprintf(buf + at, (size_t)(n - at), "whp: %ld exits finished by the instruction emulator\n", pc->whp_emulated);
+    at += snprintf(buf + at, (size_t)(n - at),
+                   "whp: exits: port %ld, memory %ld, kick %ld, hlt %ld, cpuid %ld, interrupt window %ld; %ld interrupts injected\n",
+                   pc->whp_n[VMP_WHP_N_IO], pc->whp_n[VMP_WHP_N_MMIO], pc->whp_n[VMP_WHP_N_KICK], pc->whp_n[VMP_WHP_N_HALT],
+                   pc->whp_n[VMP_WHP_N_CPUID], pc->whp_n[VMP_WHP_N_WINDOW], pc->whp_n[VMP_WHP_N_INJECT]);
+    if (at < n - 80) {
+        at += snprintf(buf + at, (size_t)(n - at), "whp: vectors:");
+        for (i = 0, k = 0; i < 256 && k < 12 && at < n - 40; i++)
+            if (pc->whp_vec[i]) {
+                at += snprintf(buf + at, (size_t)(n - at), " 0x%02x x%ld", i, pc->whp_vec[i]);
+                k++;
+            }
+        at += snprintf(buf + at, (size_t)(n - at), "%s\n", k ? "" : " none");
+    }
+    if (at < n - 200) at += pd_note(pc->pd, buf + at, n - at, sy_mono_ns() - pc->t0);
+    if (at < n - 400 && vmp_whp_get_regs(pc, &r) == 0 && vmp_whp_get_sregs(pc, &s) == 0) {
+        unsigned char *p;
+        at += snprintf(buf + at, (size_t)(n - at),
+                       "whp: cpu: rip %llx cs %x rflags %llx rsp %llx cr0 %llx cr3 %llx cr4 %llx cr8 %llx efer %llx%s\n",
+                       (unsigned long long)r.rip, (unsigned)s.cs.selector, (unsigned long long)r.rflags, (unsigned long long)r.rsp,
+                       (unsigned long long)s.cr0, (unsigned long long)s.cr3, (unsigned long long)s.cr4, (unsigned long long)s.cr8,
+                       (unsigned long long)s.efer, pc->whp_halted ? ", in hlt" : "");
+        at += snprintf(buf + at, (size_t)(n - at), "whp: cpu: rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx r8 %llx r9 %llx\n",
+                       (unsigned long long)r.rax, (unsigned long long)r.rbx, (unsigned long long)r.rcx, (unsigned long long)r.rdx,
+                       (unsigned long long)r.rsi, (unsigned long long)r.rdi, (unsigned long long)r.r8, (unsigned long long)r.r9);
+        if ((s.efer & 0x400) && at < n - 300) {
+            for (w = -1; w <= 1 && at < n - 120; w++) {
+                uint64_t va = (r.rip & ~31ULL) + (uint64_t)(32 * w);
+                p = vmp_whp_va(pc, s.cr3, va, 32);
+                if (!p) continue;
+                at += snprintf(buf + at, (size_t)(n - at), "whp: code %llx: ", (unsigned long long)va);
+                at = vmp_whp_hex(buf, n, at, p, 32);
+                at += snprintf(buf + at, (size_t)(n - at), "\n");
+            }
+            p = vmp_whp_va(pc, s.cr3, r.rsp & ~7ULL, 96);
+            if (p && at < n - 300) {
+                at += snprintf(buf + at, (size_t)(n - at), "whp: stack:");
+                for (i = 0; i < 12; i++) {
+                    uint64_t q;
+                    memcpy(&q, p + 8 * i, 8);
+                    at += snprintf(buf + at, (size_t)(n - at), " %llx", (unsigned long long)q);
+                }
+                at += snprintf(buf + at, (size_t)(n - at), "\n");
+            }
+        }
+    }
+    for (w = 0; w < 2 && at < n - 100; w++) {
+        at += snprintf(buf + at, (size_t)(n - at), "whp: kicks found the cpu at (%s):", w ? "two minutes before" : "last two minutes");
+        for (i = 0, k = 0; i < VMP_WHP_AT && at < n - 40; i++)
+            if (pc->whp_at_n[w][i]) {
+                at += snprintf(buf + at, (size_t)(n - at), " %llx x%ld", (unsigned long long)pc->whp_at[w][i], pc->whp_at_n[w][i]);
+                k++;
+            }
+        at += snprintf(buf + at, (size_t)(n - at), "%s\n", k ? "" : " nowhere");
+    }
+    return at;
 }
 
 /* Inject the highest pending interrupt when the guest can take it, else ask to hear when it can. */
@@ -1244,7 +1372,11 @@ static void vmp_whp_deliver(vmp_pc *pc) {
     if (!pd_pending(pc->pd)) return;
     if (whp_irq_open(c)) {
         int v = pd_ack(pc->pd);
-        if (v >= 0) whp_inject(c, v);
+        if (v >= 0) {
+            whp_inject(c, v);
+            pc->whp_n[VMP_WHP_N_INJECT]++;
+            pc->whp_vec[v & 0xff]++;
+        }
         return;
     }
     if (!pc->whp_window && whp_irq_window(c, 1) == 0) pc->whp_window = 1;
@@ -1283,12 +1415,13 @@ static int vmp_run_whp(vmp_pc *pc, long ms) {
         }
         pc->exits++;
         reason = whp_exit_reason(c);
-        r = whp_exit_cr8(c);
-        if (r != pc->whp_cr8) { /* 64-bit guests set the task priority through CR8, which does not exit */
-            pc->whp_cr8 = r;
-            pd_apic_tpr(pc->pd, (uint32_t)r << 4);
-        }
+        /* CR8 and the APIC's task priority register are one register on real hardware. Writing
+           CR8 does not exit, so the user-space APIC takes its priority class from the CR8 of
+           every exit; a write through the APIC page goes back into CR8 after the exit is handled */
+        pc->whp_cr8 = whp_exit_cr8(c);
+        if ((int)(pc->pd->apic.tpr >> 4) != pc->whp_cr8) pd_apic_tpr(pc->pd, (uint32_t)pc->whp_cr8 << 4);
         if (reason == WHP_EXIT_IO) {
+            pc->whp_n[VMP_WHP_N_IO]++;
             r = whp_io_string(c) ? vmp_whp_emulate(pc, "string port i/o") : vmp_whp_io(pc);
             if (r > 0) {
                 rc = r;
@@ -1302,7 +1435,15 @@ static int vmp_run_whp(vmp_pc *pc, long ms) {
             continue;
         }
         if (reason == WHP_EXIT_MEMORY) {
+            pc->whp_n[VMP_WHP_N_MMIO]++;
             r = vmp_whp_mmio(pc);
+            if (r == 0 && (int)(pc->pd->apic.tpr >> 4) != pc->whp_cr8) {
+                uint32_t name = WHP_CR8;
+                uint64_t v[2];
+                v[0] = pc->pd->apic.tpr >> 4;
+                v[1] = 0;
+                whp_set_regs(c, &name, 1, v);
+            }
             if (r > 0) {
                 rc = r;
                 break;
@@ -1313,8 +1454,13 @@ static int vmp_run_whp(vmp_pc *pc, long ms) {
             }
             continue;
         }
-        if (reason == WHP_EXIT_CANCELED) continue;
+        if (reason == WHP_EXIT_CANCELED) {
+            pc->whp_n[VMP_WHP_N_KICK]++;
+            vmp_whp_sample(pc, whp_exit_rip(c), now);
+            continue;
+        }
         if (reason == WHP_EXIT_IRQ_WINDOW) {
+            pc->whp_n[VMP_WHP_N_WINDOW]++;
             pc->whp_window = 0;
             continue;
         }
@@ -1323,10 +1469,12 @@ static int vmp_run_whp(vmp_pc *pc, long ms) {
                 rc = vmp_stop(pc, VMP_STOP_HALT, "hlt", 0);
                 break;
             }
+            pc->whp_n[VMP_WHP_N_HALT]++;
             pc->whp_halted = 1;
             continue;
         }
         if (reason == WHP_EXIT_CPUID) {
+            pc->whp_n[VMP_WHP_N_CPUID]++;
             if (vmp_whp_cpuid(pc) < 0) {
                 rc = vmp_stop(pc, VMP_STOP_ERROR, "cpuid completion failed", 0);
                 break;

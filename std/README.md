@@ -1,10 +1,10 @@
 # `std/` -- Core Library Packages Upstream
 
-`std/` is the upstream source of the core library packages (`sys`, `mem`, `text`, `core`, `stream`) that make up the standard library of `cx.com`. [cx](https://github.com/partnernetsoftware/cx) pins one commit of this repository in `std.lock.tsv`. (The old `unisacc/cx/` mirror was archived with `unisacc`, which cx replaced.)
+`std/` is the L0 system library (`sys`, `mem`, `text`, `core`, `stream`) owned by `cx-pkgs` (never copied into `cx`). [cx](https://github.com/partnernetsoftware/cx) pins one commit of this repository in `std.lock.tsv`: `tools/gen-libc-embed.cx` embeds `std/libc/*` into `cx.com`, while other `std/` modules are compiled from source into programs that `#pragma cx use` them. `std/` is the only library layer that may use compiler built-ins. Layer rules, reserved names and the freeze schedule (`company-dev-hub/docs/products/cx-freeze-spec.md` F5/F11; `std/api.tsv` `stable` symbols freeze from `v0.5.140`): `docs/LAYERS.md`.
 
 ## `std/` vs `pkgs/`
 
-- **`std/`**: Core runtime and compiler-closure packages (`sys`, `mem`, `text`, `core`, `stream`). cx pins them by commit in `std.lock.tsv`.
+- **`std/`**: L0 system library packages (`sys`, `mem`, `text`, `core`, `stream`), owned by `cx-pkgs` and pinned by `cx` `std.lock.tsv`. A `pkgs/` file that needs a built-in moves here.
 - **`pkgs/`**: Peripheral packages consumed on demand via `cxroot.tsv`, outside the standard library.
 
 ## Change Workflow
