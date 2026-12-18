@@ -1,0 +1,473 @@
+#pragma cx module vgpu
+/* pkgs/vm/vgpu.cx -- virtio-gpu 2D display device (vm.vgpu), over vm.virtio: several outputs, mode
+ * changes from the host, the guest's hardware cursor.
+ *
+ * Implements: OASIS VIRTIO 1.2 section 5.7 (GPU Device), 2D commands only: GET_DISPLAY_INFO,
+ * RESOURCE_CREATE_2D, RESOURCE_UNREF, SET_SCANOUT, RESOURCE_FLUSH, TRANSFER_TO_HOST_2D,
+ * RESOURCE_ATTACH_BACKING, RESOURCE_DETACH_BACKING on the control queue, UPDATE_CURSOR and
+ * MOVE_CURSOR on the cursor queue; the config space (events_read, events_clear, num_scanouts,
+ * num_capsets 0) and VIRTIO_GPU_EVENT_DISPLAY. No 3D (virgl), no EDID, no blob resources: the
+ * driver then takes the display-info sizes as the preferred modes. Written from the
+ * specification; no QEMU code (cx-qemu plan 7.5).
+ *
+ * The host keeps each resource's pixels (copied from the guest backing on TRANSFER_TO_HOST_2D),
+ * so a screenshot of an output never reads guest memory and costs no exit.
+ *
+ *   void vgp_init(vgpu_dev *g, int outputs, uint32_t w, uint32_t h)   output 0 enabled at w x h,
+ *                                                  the others disabled; hook g->vio into the machine
+ *   int  vgp_set_output(g, i, w, h, enabled)      the host plugs, unplugs or resizes output I (the
+ *                                                  guest gets a display-change event); 0 or -EINVAL
+ *   int  vgp_output(g, i, &w, &h)                  1 when the guest shows something on output I
+ *                                                  (its size in *w, *h), 0 when blank, -EINVAL
+ *   int  vgp_rgba(g, i, dst)                       output I as 8-bit RGBA (w * h * 4 bytes)
+ *   int  vgp_rect(g, i, rect[6])                   1 when output I shows something: x, y, w, h of
+ *                                                  the shown part of its resource, then the
+ *                                                  resource's w, h (one big X screen: the output's
+ *                                                  place on it); 0 blank, -EINVAL
+ *   int  vgp_res_rgba(g, i, dst)                   output I's whole resource as RGBA (rect[4] x rect[5])
+ *   long vgp_changes(g)                            flushes on all outputs (grows when anything changed)
+ *   int  vgp_offered(g, i, &w, &h)                 the mode the host offers on output I; 1 enabled
+ *   long vgp_flushes(g, i)                         flushes seen on output I (changes the guest drew)
+ *   int  vgp_cursor(g, &i, &x, &y)                 the guest's hardware cursor: 1 shown (output,
+ *                                                  hot-spot position), 0 hidden
+ *   void vgp_free(g)
+ */
+#pragma cx use vm.virtio
+#pragma cx use mem.heap
+
+enum {
+    VGP_MAX_OUT = 16,
+    VGP_MAX_RES = 4096,
+    VGP_MAX_PIXELS = 64 << 20,       /* all resources together, in pixels (256 MiB) */
+    VGP_EVENT_DISPLAY = 1,
+    /* commands */
+    VGP_CMD_GET_DISPLAY_INFO = 0x0100, VGP_CMD_RESOURCE_CREATE_2D, VGP_CMD_RESOURCE_UNREF, VGP_CMD_SET_SCANOUT,
+    VGP_CMD_RESOURCE_FLUSH, VGP_CMD_TRANSFER_TO_HOST_2D, VGP_CMD_RESOURCE_ATTACH_BACKING, VGP_CMD_RESOURCE_DETACH_BACKING,
+    VGP_CMD_UPDATE_CURSOR = 0x0300, VGP_CMD_MOVE_CURSOR,
+    /* responses */
+    VGP_RESP_OK_NODATA = 0x1100, VGP_RESP_OK_DISPLAY_INFO = 0x1101,
+    VGP_RESP_ERR_UNSPEC = 0x1200, VGP_RESP_ERR_OUT_OF_MEMORY, VGP_RESP_ERR_INVALID_SCANOUT_ID,
+    VGP_RESP_ERR_INVALID_RESOURCE_ID, VGP_RESP_ERR_INVALID_CONTEXT_ID, VGP_RESP_ERR_INVALID_PARAMETER,
+    VGP_FLAG_FENCE = 1,
+    VGP_HDR = 24
+};
+
+typedef struct vgp_res {
+    uint32_t id, fmt, w, h;
+    unsigned char *px;        /* w * h * 4, the resource's own byte layout */
+    int niov;
+    uint64_t *iov_addr;
+    uint32_t *iov_len;
+} vgp_res;
+
+typedef struct vgp_out {
+    uint32_t w, h, enabled;   /* what the host offers */
+    uint32_t res;             /* scanned-out resource, 0 = blank */
+    uint32_t rx, ry, rw, rh;  /* the shown rectangle of the resource */
+    long flushes;
+} vgp_out;
+
+typedef struct vgpu_dev {
+    vio_dev vio;
+    int nout;
+    vgp_out out[VGP_MAX_OUT];
+    vgp_res *res;
+    int nres, capres;
+    long pixels;
+    int cursor_on, cursor_out;
+    uint32_t cursor_x, cursor_y, cursor_res, cursor_hx, cursor_hy;
+    long cmds, errors;
+} vgpu_dev;
+
+static uint32_t vgp_r32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t vgp_r64(const unsigned char *p) { return (uint64_t)vgp_r32(p) | ((uint64_t)vgp_r32(p + 4) << 32); }
+
+static void vgp_w32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void vgp_cfg_sync(vgpu_dev *g, uint32_t events) {
+    unsigned char *c = g->vio.cfg;
+    vgp_w32(c, events);           /* events_read */
+    vgp_w32(c + 4, 0);            /* events_clear (write only) */
+    vgp_w32(c + 8, (uint32_t)g->nout);
+    vgp_w32(c + 12, 0);           /* num_capsets */
+    g->vio.cfg_n = 16;
+}
+
+static void vgp_cfg_write(vio_dev *d, uint32_t off, uint32_t v, int size) {
+    vgpu_dev *g = (vgpu_dev *)d->state;
+    (void)size;
+    if (off == 4) vgp_w32(d->cfg, vgp_r32(d->cfg) & ~v); /* events_clear */
+    (void)g;
+}
+
+static vgp_res *vgp_find(vgpu_dev *g, uint32_t id) {
+    int i;
+    if (id == 0) return 0;
+    for (i = 0; i < g->nres; i++)
+        if (g->res[i].id == id) return &g->res[i];
+    return 0;
+}
+
+static void vgp_detach(vgp_res *r) {
+    free(r->iov_addr);
+    free(r->iov_len);
+    r->iov_addr = 0;
+    r->iov_len = 0;
+    r->niov = 0;
+}
+
+static void vgp_unref(vgpu_dev *g, vgp_res *r) {
+    int i;
+    for (i = 0; i < g->nout; i++)
+        if (g->out[i].res == r->id) g->out[i].res = 0;
+    if (g->cursor_res == r->id) g->cursor_res = 0;
+    vgp_detach(r);
+    g->pixels -= (long)r->w * r->h;
+    mm_free(r->px);
+    *r = g->res[--g->nres];
+}
+
+static int vgp_fmt_ok(uint32_t f) {
+    return f == 1 || f == 2 || f == 3 || f == 4 || f == 67 || f == 68 || f == 121 || f == 134;
+}
+
+/* one command in REQ (N bytes) into RESP; returns the response length */
+static long vgp_cmd(vgpu_dev *g, const unsigned char *req, long n, unsigned char *resp, int cursorq) {
+    uint32_t type = n >= VGP_HDR ? vgp_r32(req) : 0, code = VGP_RESP_OK_NODATA;
+    long rl = VGP_HDR;
+    g->cmds++;
+    memset(resp, 0, VGP_HDR);
+    if (n < VGP_HDR) code = VGP_RESP_ERR_UNSPEC;
+    else if (type == VGP_CMD_GET_DISPLAY_INFO && !cursorq) {
+        int i;
+        code = VGP_RESP_OK_DISPLAY_INFO;
+        memset(resp + VGP_HDR, 0, 16 * 24);
+        for (i = 0; i < g->nout; i++) {
+            unsigned char *e = resp + VGP_HDR + 24 * i;
+            vgp_w32(e + 8, g->out[i].enabled ? g->out[i].w : 0);
+            vgp_w32(e + 12, g->out[i].enabled ? g->out[i].h : 0);
+            vgp_w32(e + 16, g->out[i].enabled);
+        }
+        rl = VGP_HDR + 16 * 24;
+    } else if (type == VGP_CMD_RESOURCE_CREATE_2D && n >= VGP_HDR + 16) {
+        uint32_t id = vgp_r32(req + 24), fmt = vgp_r32(req + 28), w = vgp_r32(req + 32), h = vgp_r32(req + 36);
+        if (!id || vgp_find(g, id)) code = VGP_RESP_ERR_INVALID_RESOURCE_ID;
+        else if (!vgp_fmt_ok(fmt) || !w || !h || w > 16384 || h > 16384) code = VGP_RESP_ERR_INVALID_PARAMETER;
+        else if (g->nres >= VGP_MAX_RES || g->pixels + (long)w * h > VGP_MAX_PIXELS) code = VGP_RESP_ERR_OUT_OF_MEMORY;
+        else {
+            vgp_res *r;
+            if (g->nres == g->capres) {
+                int nc = g->capres ? g->capres * 2 : 16;
+                vgp_res *q = (vgp_res *)realloc(g->res, sizeof *q * (size_t)nc);
+                if (!q) {
+                    code = VGP_RESP_ERR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                g->res = q;
+                g->capres = nc;
+            }
+            r = &g->res[g->nres];
+            memset(r, 0, sizeof *r);
+            r->px = (unsigned char *)mm_alloc((long)w * h * 4);
+            if (!r->px) code = VGP_RESP_ERR_OUT_OF_MEMORY;
+            else {
+                memset(r->px, 0, (size_t)w * h * 4);
+                r->id = id;
+                r->fmt = fmt;
+                r->w = w;
+                r->h = h;
+                g->nres++;
+                g->pixels += (long)w * h;
+            }
+        }
+    } else if (type == VGP_CMD_RESOURCE_UNREF && n >= VGP_HDR + 8) {
+        vgp_res *r = vgp_find(g, vgp_r32(req + 24));
+        if (!r) code = VGP_RESP_ERR_INVALID_RESOURCE_ID;
+        else vgp_unref(g, r);
+    } else if (type == VGP_CMD_SET_SCANOUT && n >= VGP_HDR + 24) {
+        uint32_t x = vgp_r32(req + 24), y = vgp_r32(req + 28), w = vgp_r32(req + 32), h = vgp_r32(req + 36);
+        uint32_t sid = vgp_r32(req + 40), rid = vgp_r32(req + 44);
+        vgp_res *r = vgp_find(g, rid);
+        if (sid >= (uint32_t)g->nout) code = VGP_RESP_ERR_INVALID_SCANOUT_ID;
+        else if (rid == 0) g->out[sid].res = 0; /* disable */
+        else if (!r) code = VGP_RESP_ERR_INVALID_RESOURCE_ID;
+        else if (!w || !h || x + w > r->w || y + h > r->h || x + w < x || y + h < y) code = VGP_RESP_ERR_INVALID_PARAMETER;
+        else {
+            vgp_out *o = &g->out[sid];
+            o->res = rid;
+            o->rx = x;
+            o->ry = y;
+            o->rw = w;
+            o->rh = h;
+            o->flushes++;
+        }
+    } else if (type == VGP_CMD_RESOURCE_FLUSH && n >= VGP_HDR + 24) {
+        uint32_t rid = vgp_r32(req + 40);
+        int i;
+        if (!vgp_find(g, rid)) code = VGP_RESP_ERR_INVALID_RESOURCE_ID;
+        else
+            for (i = 0; i < g->nout; i++)
+                if (g->out[i].res == rid) g->out[i].flushes++;
+    } else if (type == VGP_CMD_TRANSFER_TO_HOST_2D && n >= VGP_HDR + 32) {
+        uint32_t x = vgp_r32(req + 24), y = vgp_r32(req + 28), w = vgp_r32(req + 32), h = vgp_r32(req + 36);
+        uint64_t off = vgp_r64(req + 40);
+        vgp_res *r = vgp_find(g, vgp_r32(req + 48));
+        if (!r) code = VGP_RESP_ERR_INVALID_RESOURCE_ID;
+        else if (!r->niov || x + w > r->w || y + h > r->h || x + w < x || y + h < y) code = VGP_RESP_ERR_INVALID_PARAMETER;
+        else {
+            /* row j of the rectangle: OFF + j * stride in the backing, x..x+w in the resource; rows
+               only move forward, so the entry search resumes where the last row was (k, base) */
+            uint32_t j, stride = r->w * 4;
+            uint64_t base = 0;
+            int k = 0;
+            for (j = 0; j < h && code == VGP_RESP_OK_NODATA; j++) {
+                uint64_t src = off + (uint64_t)j * stride, done = 0, want = (uint64_t)w * 4;
+                unsigned char *dst = r->px + ((long)(y + j) * r->w + x) * 4;
+                if (src < base) {
+                    k = 0;
+                    base = 0;
+                }
+                while (k < r->niov && done < want) {
+                    uint64_t len = r->iov_len[k];
+                    if (src + done < base + len) {
+                        uint64_t in = src + done - base, take = len - in;
+                        unsigned char *p;
+                        if (take > want - done) take = want - done;
+                        p = g->vio.mem(g->vio.ud, r->iov_addr[k] + in, take);
+                        if (!p) {
+                            code = VGP_RESP_ERR_INVALID_PARAMETER;
+                            break;
+                        }
+                        memcpy(dst + done, p, (size_t)take);
+                        done += take;
+                        if (in + take < len) break; /* the row ended inside this entry */
+                    }
+                    base += len;
+                    k++;
+                }
+                if (done < want && code == VGP_RESP_OK_NODATA) code = VGP_RESP_ERR_INVALID_PARAMETER;
+            }
+        }
+    } else if (type == VGP_CMD_RESOURCE_ATTACH_BACKING && n >= VGP_HDR + 8) {
+        vgp_res *r = vgp_find(g, vgp_r32(req + 24));
+        uint32_t ne = vgp_r32(req + 28), i;
+        if (!r) code = VGP_RESP_ERR_INVALID_RESOURCE_ID;
+        else if (ne == 0 || ne > 1 << 20 || n < VGP_HDR + 8 + (long)ne * 16) code = VGP_RESP_ERR_INVALID_PARAMETER;
+        else {
+            vgp_detach(r);
+            r->iov_addr = (uint64_t *)malloc(sizeof(uint64_t) * ne);
+            r->iov_len = (uint32_t *)malloc(sizeof(uint32_t) * ne);
+            if (!r->iov_addr || !r->iov_len) {
+                vgp_detach(r);
+                code = VGP_RESP_ERR_OUT_OF_MEMORY;
+            } else {
+                for (i = 0; i < ne; i++) {
+                    r->iov_addr[i] = vgp_r64(req + VGP_HDR + 8 + 16 * i);
+                    r->iov_len[i] = vgp_r32(req + VGP_HDR + 8 + 16 * i + 8);
+                }
+                r->niov = (int)ne;
+            }
+        }
+    } else if (type == VGP_CMD_RESOURCE_DETACH_BACKING && n >= VGP_HDR + 8) {
+        vgp_res *r = vgp_find(g, vgp_r32(req + 24));
+        if (!r) code = VGP_RESP_ERR_INVALID_RESOURCE_ID;
+        else vgp_detach(r);
+    } else if ((type == VGP_CMD_UPDATE_CURSOR || type == VGP_CMD_MOVE_CURSOR) && n >= VGP_HDR + 32) {
+        uint32_t sid = vgp_r32(req + 24), x = vgp_r32(req + 28), y = vgp_r32(req + 32), rid = vgp_r32(req + 40);
+        if (sid < (uint32_t)g->nout) {
+            g->cursor_out = (int)sid;
+            g->cursor_x = x;
+            g->cursor_y = y;
+            if (type == VGP_CMD_UPDATE_CURSOR) {
+                g->cursor_res = rid;
+                g->cursor_hx = vgp_r32(req + 44);
+                g->cursor_hy = vgp_r32(req + 48);
+                g->cursor_on = rid != 0;
+            }
+        }
+        rl = 0; /* the cursor queue: no response is read */
+    } else {
+        code = VGP_RESP_ERR_UNSPEC;
+    }
+done:
+    if (code >= VGP_RESP_ERR_UNSPEC) g->errors++;
+    if (rl == 0) return 0;
+    vgp_w32(resp, code);
+    if (n >= VGP_HDR && (vgp_r32(req + 4) & VGP_FLAG_FENCE)) {
+        vgp_w32(resp + 4, VGP_FLAG_FENCE);
+        memcpy(resp + 8, req + 8, 16); /* fence_id, ctx_id, ring_idx: as asked */
+    }
+    return rl;
+}
+
+static unsigned char vgp_req[VGP_HDR + 8 + 16 * 65536]; /* attach: up to 64K entries (256 MiB of pages) */
+static unsigned char vgp_resp[VGP_HDR + 16 * 24];
+
+static void vgp_notify(vio_dev *d, int q) {
+    vgpu_dev *g = (vgpu_dev *)d->state;
+    vio_chain c;
+    while (vio_pop(d, q, &c) > 0) {
+        long n = c.rd_len, rl;
+        uint32_t written = 0;
+        if (n > (long)sizeof vgp_req) n = (long)sizeof vgp_req; /* an over-long attach: refused below */
+        vio_chain_read(&c, 0, vgp_req, n);
+        if (c.rd_len > (long)sizeof vgp_req) {
+            memset(vgp_req, 0, 8); /* type 0: unspec */
+        }
+        rl = vgp_cmd(g, vgp_req, n, vgp_resp, q == 1);
+        if (rl > 0 && c.wr_len > 0) written = (uint32_t)vio_chain_write(&c, 0, vgp_resp, rl < c.wr_len ? rl : c.wr_len);
+        vio_push(d, q, &c, written);
+    }
+}
+
+static void vgp_reset(vio_dev *d) {
+    vgpu_dev *g = (vgpu_dev *)d->state;
+    int i;
+    while (g->nres > 0) vgp_unref(g, &g->res[0]);
+    for (i = 0; i < g->nout; i++) {
+        g->out[i].res = 0;
+        g->out[i].flushes++;
+    }
+    g->cursor_on = 0;
+}
+
+void vgp_init(vgpu_dev *g, int outputs, uint32_t w, uint32_t h) {
+    int i;
+    memset(g, 0, sizeof *g);
+    vio_init(&g->vio, 16, 2, 0);
+    g->vio.state = g;
+    g->vio.notify = vgp_notify;
+    g->vio.cfg_write = vgp_cfg_write;
+    g->vio.on_reset = vgp_reset;
+    g->nout = outputs < 1 ? 1 : outputs > VGP_MAX_OUT ? VGP_MAX_OUT : outputs;
+    for (i = 0; i < g->nout; i++) {
+        g->out[i].w = w;
+        g->out[i].h = h;
+        g->out[i].enabled = i == 0;
+    }
+    vgp_cfg_sync(g, 0);
+}
+
+int vgp_set_output(vgpu_dev *g, int i, uint32_t w, uint32_t h, int enabled) {
+    if (!g || i < 0 || i >= g->nout || (enabled && (w < 64 || h < 64 || w > 16384 || h > 16384))) return -EINVAL;
+    if (enabled) {
+        g->out[i].w = w;
+        g->out[i].h = h;
+    }
+    g->out[i].enabled = enabled ? 1 : 0;
+    vgp_w32(g->vio.cfg, vgp_r32(g->vio.cfg) | VGP_EVENT_DISPLAY);
+    if (g->vio.status & 4) vio_config_changed(&g->vio); /* DRIVER_OK: tell it now */
+    return 0;
+}
+
+int vgp_output(vgpu_dev *g, int i, int *w, int *h) {
+    if (!g || i < 0 || i >= g->nout) return -EINVAL;
+    if (!g->out[i].res || !vgp_find(g, g->out[i].res)) {
+        if (w) *w = 0;
+        if (h) *h = 0;
+        return 0;
+    }
+    if (w) *w = (int)g->out[i].rw;
+    if (h) *h = (int)g->out[i].rh;
+    return 1;
+}
+
+/* COUNT pixels in virtio-gpu format FMT at SRC, converted to RGBA at DST */
+static void vgp_conv(uint32_t fmt, const unsigned char *src, unsigned char *dst, uint32_t count) {
+    const unsigned char *s = src;
+    unsigned char *d = dst;
+    uint32_t x;
+    for (x = 0; x < count; x++, s += 4, d += 4) {
+        if (fmt == 1 || fmt == 2) {           /* B8G8R8A8 / B8G8R8X8: bytes B G R A */
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
+        } else if (fmt == 3 || fmt == 4) {    /* A8R8G8B8 / X8R8G8B8: bytes A R G B */
+            d[0] = s[1]; d[1] = s[2]; d[2] = s[3];
+        } else if (fmt == 121 || fmt == 68) { /* A8B8G8R8 / X8B8G8R8: bytes A B G R */
+            d[0] = s[3]; d[1] = s[2]; d[2] = s[1];
+        } else {                              /* R8G8B8A8 / R8G8B8X8: bytes R G B A */
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+        }
+        d[3] = 255;
+    }
+}
+
+int vgp_rgba(vgpu_dev *g, int i, unsigned char *dst) {
+    vgp_res *r;
+    vgp_out *o;
+    uint32_t y;
+    if (!g || i < 0 || i >= g->nout || !dst) return -EINVAL;
+    o = &g->out[i];
+    r = vgp_find(g, o->res);
+    if (!r) return -ENODATA;
+    for (y = 0; y < o->rh; y++) {
+        const unsigned char *s = r->px + ((long)(o->ry + y) * r->w + o->rx) * 4;
+        unsigned char *d = dst + (long)y * o->rw * 4;
+        vgp_conv(r->fmt, s, d, o->rw);
+    }
+    return 0;
+}
+
+int vgp_rect(vgpu_dev *g, int i, int *rect) {
+    vgp_res *r;
+    vgp_out *o;
+    if (!g || i < 0 || i >= g->nout || !rect) return -EINVAL;
+    o = &g->out[i];
+    r = vgp_find(g, o->res);
+    if (!r) return 0;
+    rect[0] = (int)o->rx;
+    rect[1] = (int)o->ry;
+    rect[2] = (int)o->rw;
+    rect[3] = (int)o->rh;
+    rect[4] = (int)r->w;
+    rect[5] = (int)r->h;
+    return 1;
+}
+
+int vgp_res_rgba(vgpu_dev *g, int i, unsigned char *dst) {
+    vgp_res *r;
+    if (!g || i < 0 || i >= g->nout || !dst) return -EINVAL;
+    r = vgp_find(g, g->out[i].res);
+    if (!r) return -ENODATA;
+    vgp_conv(r->fmt, r->px, dst, r->w * r->h);
+    return 0;
+}
+
+long vgp_changes(vgpu_dev *g) {
+    long n = 0;
+    int i;
+    if (!g) return 0;
+    for (i = 0; i < g->nout; i++) n += g->out[i].flushes;
+    return n;
+}
+
+int vgp_offered(vgpu_dev *g, int i, int *w, int *h) {
+    if (!g || i < 0 || i >= g->nout) return -EINVAL;
+    if (w) *w = (int)g->out[i].w;
+    if (h) *h = (int)g->out[i].h;
+    return (int)g->out[i].enabled;
+}
+
+long vgp_flushes(vgpu_dev *g, int i) { return g && i >= 0 && i < g->nout ? g->out[i].flushes : -EINVAL; }
+
+int vgp_cursor(vgpu_dev *g, int *i, long *x, long *y) {
+    if (!g || !g->cursor_on) return 0;
+    if (i) *i = g->cursor_out;
+    if (x) *x = (long)g->cursor_x;
+    if (y) *y = (long)g->cursor_y;
+    return 1;
+}
+
+void vgp_free(vgpu_dev *g) {
+    while (g->nres > 0) vgp_unref(g, &g->res[0]);
+    free(g->res);
+    g->res = 0;
+    g->capres = 0;
+}
