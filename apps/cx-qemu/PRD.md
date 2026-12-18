@@ -76,7 +76,9 @@ PR, so this stays a description of the system as it is, not a history.
   termination) needs no root and works on macOS hosts.
 - **Snapshot / fork** (main #28, arm64 #54): state records + sparse RAM; forks map RAM
   `MAP_PRIVATE` copy-on-write, so N forks share one image (fork answers in ~0.13 s on KVM accel).
-  Soft-CPU snapshots and CoW fork disks in [#55] (fork 0.37 s vs 143 s boot).
+  Soft-CPU snapshots and CoW fork disks in [#55] (fork 0.37 s vs 143 s boot). VZ (macOS guests,
+  [#72]): `save_state stop=true` + APFS clone `--same-mac` + `--restore`, about 6 s in all; a VZ
+  state restores only into a guest with the MAC it was saved with.
 - **Cross-OS user mode** `vm.xnu` / `apps/cx-darwin` ([#64]): runs cx-built macOS x86_64 programs on
   Linux x86_64 with no VM, via Linux Syscall User Dispatch and Darwin syscall translation
   (186/193 checks). Cheaper than plan V5 (tape-based xlate) for the macOS CI cells.
@@ -99,7 +101,9 @@ PR, so this stays a description of the system as it is, not a history.
 - `cx-qemu` (`apps/cx-qemu/cx-qemu.cx`, `cqvirt.cx`, `cqmac.cx`; `cqfw.cx` in [#53]): run / mcp /
   selftest / macos run|mcp|clone.
 - `cxq-runner` (`apps/cxq-runner`, main): a fresh VM per GitHub job, JIT runner config, in-VM fork
-  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#68];
+  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#68]; the
+  macOS runner image runs `guest/cxqjob-mac.cx` (job agent: job disk in, CXQ-RUNNER-* markers out,
+  `cxq.x64=1` = the x64 runner under Rosetta) ([#72]);
   adoption order in section 6a.
 - `cx-ctr` (`apps/cx-ctr` + `pkgs/ctr`, [#56]): OCI pull, layer store, Linux namespaces and cgroups
   runtime (container track C0/C1); on macOS and Windows it will run inside a small cx-qemu Linux VM.
@@ -183,6 +187,9 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | VNC / RFB | remote screen protocol (RFB is its wire format); also served to browsers |
 | runner / cxq-runner | GitHub Actions runner in a fresh VM per job |
 | fork guard | in-VM hook that refuses pull_request jobs (untrusted code) |
+| job disk | a raw disk holding the job's newc archive (JIT config, fork-guard policy, cmdline), for guests with no kernel command line (macOS, Windows) |
+| job agent | the in-guest program that takes the job disk, starts the runner and stops the VM: `cxrinit` (Linux), `cxqjob-mac` (macOS) |
+| newc | the cpio archive format ("070701" headers) used for initramfs and the job disk |
 | OCI | Open Container Initiative: container image and runtime formats |
 | cx-ctr | cx container tool (OCI pull, namespaces, cgroups) |
 | sandbox / S0-S3 | isolation tiers of section 5a: process sandbox, container, micro-VM, full VM |
@@ -381,6 +388,7 @@ each stage.
 [#30]: https://github.com/partnernetsoftware/cx-pkgs/pull/30
 [#31]: https://github.com/partnernetsoftware/cx-pkgs/pull/31
 [#34]: https://github.com/partnernetsoftware/cx-pkgs/pull/34
+[#72]: https://github.com/partnernetsoftware/cx-pkgs/pull/72
 [#39]: https://github.com/partnernetsoftware/cx-pkgs/pull/39
 [#40]: https://github.com/partnernetsoftware/cx-pkgs/pull/40
 [#45]: https://github.com/partnernetsoftware/cx-pkgs/pull/45
