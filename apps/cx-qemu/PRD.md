@@ -46,7 +46,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 
 | Feature | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022, 10 s ([#29]) · 🟡 VZ+Rosetta on M4 ([#34]) | 🟡 KVM accel nested on M4 ([#26] merged; nightly e2e [#43]) · 🟡 HVF boots Ubuntu on M4 in 0.12 s ([#24]) · 🟡 VZ ([#34]) | ⬜ no Windows boot in cx-qemu yet (image [#40]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots ([#34]) | 🟡 Rosetta inside the macOS arm64 guest; no x86_64 job run yet |
+| Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022, 10 s ([#29]) · 🟡 VZ+Rosetta on M4 ([#34]) | 🟡 KVM accel nested on M4 ([#26] merged; nightly e2e [#43]) · 🟡 HVF boots Ubuntu on M4 in 0.12 s ([#24]) · 🟡 VZ ([#34]) | 🟡 Windows 11 kernel reaches Setup on KVM accel via the cx UEFI PC ([#53]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots ([#34]) | 🟡 Rosetta inside the macOS arm64 guest; no x86_64 job run yet |
 | Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) | 🟡 vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel ([#39]) | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
 | Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | ⬜ cx-darwin arm64 | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 186/193 checks ([branch][cxdarwin]) |
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | 🟡 MCP on arm64, smoke 22/22 nested ([#43]) | ⬜ | ⬜ | 🟡 VZ screen + input via Apple VNC ([#34]) | 🟡 same VM as macOS arm64 |
@@ -54,10 +54,10 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | Computer-use v2 (Unicode, clipboard, drag, recording) | 🟡 [#30] merged; its KVM-accel desktop e2e passed on the PR, main run pending ([vm-kvm][vmkvm]) | ⬜ follows [#30] + [#43] | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); no Windows VM yet | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | ⬜ v1 tools only ([#34]) | ⬜ same VM as macOS arm64 |
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | 🟡 `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43]) | ⬜ | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
 | Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) | ⬜ | ⬜ | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]) | 🟡 same VM as macOS arm64 |
-| Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | 🟡 builds in CI, first boot under Hyper-V 12/12 ([#40]) | 🟡 builds, cannot boot yet ([#40]) | 🟡 APFS clone of the UTM bundle ([#34]) | 🟡 same image as macOS arm64 |
+| Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | 🟡 APFS clone of the UTM bundle ([#34]) | 🟡 same image as macOS arm64 |
 | One-job GitHub runner | ✅ selftest on main ([cxq-runner][cxqr]) + e2e in a private test repo ([#45]) | 🟡 target profile ([#45]); board on HVF in [#24] | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix; cx-darwin covers checks meanwhile |
 
-Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, and landing the seven open
+Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, and landing the open
 PRs (section 6) so that 🟡 cells can turn ✅.
 
 ## 4. Cross support: host × guest
@@ -73,7 +73,7 @@ Owner rule: use the accelerator when present, always keep the soft path.
 
 | Host \ Guest | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| **Linux x64** | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | 🟡 soft, boots Ubuntu arm64 ([#39]) | ⬜ KVM accel (V2) · ⬜ soft | ⬜ soft | ✖ Apple hardware only | ✖ full OS · 🟡 cx-darwin user mode, 186/193 ([branch][cxdarwin]) |
+| **Linux x64** | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | 🟡 soft, boots Ubuntu arm64 ([#39]) | 🟡 KVM accel, UEFI PC reaches Windows Setup ([#53]) · ⬜ soft | ⬜ soft | ✖ Apple hardware only | ✖ full OS · 🟡 cx-darwin user mode, 186/193 ([branch][cxdarwin]) |
 | **Linux arm64** | 🟡 soft (unit checks on ubuntu-24.04-arm; no boot run here) · ⬜ xlate | 🟡 KVM accel ([#26] merged, nested on M4; MCP + VNC [#43]) · 🟡 soft ([#39]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ KVM accel · ⬜ soft | ✖ | ✖ full OS · ⬜ cx-darwin needs vm.a64 user mode |
 | **Win x64** | 🟡 WHP + user-space PIC/PIT/APIC, boots Linux in 10 s ([#29]) · ✅ soft, boots Linux on windows-2022 ([vm-kvm][vmkvm]) | 🟡 soft ([#39]; not run on this host) | ⬜ WHP · ⬜ soft | ⬜ soft | ✖ | ✖ |
 | **Win arm64** | 🟡 soft (unit checks on windows-11-arm) · ⬜ xlate | ⬜ WHP arm64 · 🟡 soft ([#39]; unit checks only here) | ⬜ in-guest x64 · ⬜ soft | ⬜ WHP arm64 · ⬜ soft | ✖ | ✖ |
@@ -99,11 +99,11 @@ kernel (as Docker Desktop and `podman machine` do). Not in the plan's V0-V6 yet.
 
 ## 6. Priorities (reviewed 2026-12-18)
 
-1. **Land the open PRs before new features.** Seven cx-qemu PRs are open and several touch the
+1. **Land the open PRs before new features.** Several cx-qemu PRs are open and several touch the
    same files (`pc.cx`, `cqvirt.cx`, `cqmcp.cx`). Merge order ([#30] done): [#43] arm64
-   MCP/VNC → [#39] soft CPUs → [#24] HVF board → [#29] WHP machine → [#34] VZ/macOS → [#40]
-   Windows images. Each merge turns its 🟡 cells ✅ in the same PR (section 1).
-2. **Windows x64 boot is the critical path** (two columns are all ⬜). Boot the [#40] image on
+   MCP/VNC → [#39] soft CPUs → [#24] HVF board → [#29] WHP machine → [#34] VZ/macOS → [#53]
+   UEFI PC ([#40] done). Each merge turns its 🟡 cells ✅ in the same PR (section 1).
+2. **Windows x64 boot is the critical path.** [#53] reaches Windows Setup on KVM accel; next boot the [#40] image on
    KVM accel first (V2: UEFI firmware image, ACPI tables, AHCI or NVMe, USB tablet), then on WHP, which
    [#29] already gives a PC machine. Then UIA computer-use in that VM.
 3. **Windows arm64 (V4) can start before HVF work is free:** develop arm64 UEFI boot on the soft
@@ -143,12 +143,15 @@ each stage.
 | Computer-use v2 | [#30] (merged) | computer-use row |
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
-| Windows images | [#40] | Windows image row |
+| Windows images | [#40] (merged) | Windows image row |
+| UEFI PC (OVMF, PCI, ACPI, NVMe, display) | [#53] | Win x64 boot |
 | One-job runners | [#45] (merged) | runner row |
 
 [vmkvm]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm.yml?query=branch%3Amain
 [cxqr]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/cxq-runner.yml?query=branch%3Amain
 [cxdarwin]: https://github.com/partnernetsoftware/cx-pkgs/tree/claude/project-thread-57oa6k/apps/cx-darwin
+[#53]: https://github.com/partnernetsoftware/cx-pkgs/pull/53
+[cxqimg]: https://github.com/partnernetsoftware/cxq-images/releases
 [wga]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/win-guest-agent.yml?query=branch%3Amain
 [#15]: https://github.com/partnernetsoftware/cx-pkgs/pull/15
 [#17]: https://github.com/partnernetsoftware/cx-pkgs/pull/17
