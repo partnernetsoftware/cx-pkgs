@@ -32,7 +32,7 @@ Never mark a cell ✅ from a local run alone: ✅ needs the code on `main` and a
 
 ## 3. Completion by guest target
 
-Columns are the **guest** the job or the agent runs in. Host accelerators are in section 4.
+Columns are the **guest** the job or the agent runs in. Which host runs which guest, and how, is section 4.
 
 | Feature | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
@@ -49,19 +49,27 @@ Columns are the **guest** the job or the agent runs in. Host accelerators are in
 Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, the arm64 MCP/VNC path, and
 wiring runners for all six targets on the M4 Pro.
 
-## 4. Host accelerators
+## 4. Cross support: host × guest
 
-The same guest runs on whichever host has an accelerator; without one it falls back to the
-software CPU (owner rule: use KVM/WHP/HVF when present, always keep a pure-cx fallback).
+Rows are the machine cx-qemu runs on, columns the guest it boots. Each cell names the path and
+its state. Paths: **KVM** (Linux), **WHP** (Windows Hypervisor Platform), **HVF**
+(Hypervisor.framework), **VZ** (Virtualization.framework), **VZ+Rosetta** (arm64 Linux guest
+running x86_64 programs through Rosetta for Linux: user mode only), **in-guest x64** (Windows on
+arm64's own x64 emulation, or Rosetta inside a macOS guest: user mode only), **soft** (pure-cx
+software CPU: `vm.x86`, `vm.a64`), **xlate** (plan V5, guest user mode to tape), **✖** impossible.
+Owner rule: use the accelerator when present, always keep the soft path.
 
-| Host | Accelerator | Software CPU (x86_64 guest) | Software CPU (arm64 guest) |
-|---|---|---|---|
-| Linux x86_64 | ✅ KVM ([vm-kvm][vmkvm]) | ✅ boots Linux ([vm-kvm][vmkvm]) | 🟡 [#39] |
-| Linux arm64 | 🟡 KVM ([#26] merged, nested on M4; main check after [#43]; hosted arm64 runners have no `/dev/kvm`) | ✅ unit checks ([vm-kvm][vmkvm]) | 🟡 [#39] |
-| macOS arm64 | 🟡 HVF ([#24]), 🟡 VZ ([#34]) | ✅ boots Linux on macos-15 ([vm-kvm][vmkvm]) | 🟡 [#39] |
-| Windows x64 | 🟡 WHP ([#29], accelerator only; needs user-space PIC/PIT/IOAPIC) | ✅ boots Linux on windows-2022 ([vm-kvm][vmkvm]) | 🟡 [#39] |
-| Windows arm64 | ⬜ WHP arm64 | ✅ unit checks on windows-11-arm ([vm-kvm][vmkvm]) | 🟡 [#39] |
-| Vultr x86_64 (extra lanes) | ⬜ KVM on rented hosts | — | — |
+| Host \ Guest | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
+|---|---|---|---|---|---|---|
+| **Linux x64** | ✅ KVM ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | 🟡 soft, CPU only ([#39]) | ⬜ KVM (V2) · ⬜ soft | ⬜ soft | ✖ Apple hardware only | ✖ Apple hardware only |
+| **Linux arm64** | 🟡 soft (unit checks on ubuntu-24.04-arm; no boot run on this host) · ⬜ xlate | 🟡 KVM ([#26] merged, nested on M4; main check after [#43]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ KVM | ✖ | ✖ |
+| **Win x64** | 🟡 WHP, accelerator only ([#29]) · ✅ soft, boots Linux on windows-2022 ([vm-kvm][vmkvm]) | 🟡 soft, CPU only ([#39]) | ⬜ WHP (needs user-space PIC/PIT/IOAPIC) · ⬜ soft | ⬜ soft | ✖ | ✖ |
+| **Win arm64** | 🟡 soft (unit checks on windows-11-arm) · ⬜ xlate | ⬜ WHP arm64 · 🟡 soft, CPU only ([#39]) | ⬜ in-guest x64 · ⬜ soft | ⬜ WHP arm64 · ⬜ soft | ✖ | ✖ |
+| **macOS arm64** (M4 Pro) | 🟡 VZ+Rosetta ([#34]) · ✅ soft, boots Linux on macos-15 ([vm-kvm][vmkvm]) | 🟡 VZ ([#34]) · 🟡 HVF, no board yet ([#24]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ HVF (V4: arm64 UEFI, GICv3) | 🟡 VZ ([#34]); max 2 per Mac | 🟡 in-guest x64: Rosetta in the macOS arm64 guest (pinned at macOS 27) |
+| **macOS x64** (Intel Mac, none in fleet) | ⬜ HVF x86 · ⬜ soft | ⬜ soft | ⬜ HVF x86 · ⬜ soft | ⬜ soft | ✖ VZ macOS guests need Apple silicon | ⬜ not planned |
+
+Reading it: every non-✖ cell should end with at least one ✅ path; the fleet needs the fastest
+path per guest (M4 Pro: VZ / HVF; x86 Linux: KVM), and soft keeps the rest reachable.
 
 ## 5. Container track (long term)
 
