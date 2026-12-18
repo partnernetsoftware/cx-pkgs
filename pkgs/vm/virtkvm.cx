@@ -9,6 +9,13 @@
  * every 20 ms by SIGALRM (setitimer), which vma_run sees as a tick. No QEMU code (plan 7.5).
  *
  *   int  vmak_open(vmak_kvm *k, vma_accel *a)    /dev/kvm, VM, vCPU, GICv3; fills A (vma_create)
+ *   int  vmak_open_smp(vmak_kvm *k, vma_accel *a, int ncpu)   NCPU vCPUs (1..VMAK_MAX_CPUS)
+ *
+ * SMP: vCPU 0 boots; the others start powered off (KVM_ARM_VCPU_POWER_OFF) until the guest's PSCI
+ * CPU_ON, which KVM handles. cx has no threads yet (floor 0.5.134), so the vCPUs share this one
+ * thread: run() enters one vCPU, and each timer tick (SIGALRM, VMAK_SMP_TICK_MS with more than one
+ * vCPU) moves on to the next runnable one (powered-off vCPUs are skipped). Correct, not parallel:
+ * a guest with N vCPUs gets one host core. One thread per vCPU replaces this once cx has threads.
  *
  * Snapshots (a->save / a->load): every vCPU register KVM lists (KVM_GET_REG_LIST, GET/SET_ONE_REG:
  * core, FP/SIMD, system and timer registers, firmware pseudo-registers), the multiprocessing state,
@@ -39,7 +46,8 @@
 /* KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | (offset in struct kvm_regs / 4) */
 #define VMAK_REG_CORE(idx) (0x6030000000100000ULL | (uint64_t)(idx))
 enum { VMAK_DEV_VGIC_V3 = 7, VMAK_GRP_ADDR = 0, VMAK_GRP_NR_IRQS = 3, VMAK_GRP_CTRL = 4 };
-enum { VMAK_ADDR_DIST = 2, VMAK_ADDR_REDIST = 3, VMAK_PSCI_0_2 = 2, VMAK_TICK_MS = 20 };
+enum { VMAK_ADDR_DIST = 2, VMAK_ADDR_REDIST = 3, VMAK_PSCI_0_2 = 2, VMAK_POWER_OFF = 0, VMAK_TICK_MS = 20 };
+enum { VMAK_MAX_CPUS = 8, VMAK_SMP_TICK_MS = 4, VMAK_MP_STOPPED = 5 };
 enum { VMAK_NR_SETITIMER = 103 }; /* arm64; KVM/arm64 runs on arm64 hosts only */
 /* vgic-v3 attribute groups for state (devices/arm-vgic-v3.rst) */
 enum { VMAK_GRP_DIST_REGS = 1, VMAK_GRP_REDIST_REGS = 5, VMAK_GRP_CPU_SYSREGS = 6 };
@@ -49,7 +57,8 @@ enum { VMAK_S_REG = 1, VMAK_S_MP = 2, VMAK_S_DIST = 3, VMAK_S_REDIST = 4, VMAK_S
 typedef struct vmak_kvm {
     vmk_sys sys;
     vmk_vm vm;
-    vmk_vcpu cpu;
+    vmk_vcpu cpus[VMAK_MAX_CPUS];
+    int ncpu, cur;       /* vCPUs made; the one run() enters */
     int gic_fd;
     int timer_on;
     vma_accel *a;
@@ -107,16 +116,16 @@ static int vmak_set_reg(void *ud, int reg, uint64_t v) {
     else return -EINVAL;
     r[0] = id;
     r[1] = (uint64_t)(long)&v;
-    return (int)vmk_fd_ioctl(k->cpu.fd, VMAK_SET_ONE_REG, r);
+    return (int)vmk_fd_ioctl(k->cpus[0].fd, VMAK_SET_ONE_REG, r); /* the boot vCPU */
 }
 
-static int vmak_timer(int on) {
+static int vmak_timer(int on, int ms) {
     long itv[4];
     memset(itv, 0, sizeof itv);
     if (on) {
         int r = sy_sig_handle(14 /* SIGALRM */, vmak_on_alarm);
         if (r < 0) return r;
-        itv[1] = VMAK_TICK_MS * 1000;
+        itv[1] = ms * 1000;
         itv[3] = itv[1];
     }
     return (int)sy_syscall6(VMAK_NR_SETITIMER, 0 /* ITIMER_REAL */, (long)itv, 0, 0, 0);
@@ -124,32 +133,43 @@ static int vmak_timer(int on) {
 
 static int vmak_run(void *ud, vma_exit *e) {
     vmak_kvm *k = (vmak_kvm *)ud;
+    vmk_vcpu *c;
     int r, reason;
     if (!k->timer_on) {
-        r = vmak_timer(1);
+        r = vmak_timer(1, k->ncpu > 1 ? VMAK_SMP_TICK_MS : VMAK_TICK_MS);
         if (r < 0) return vmak_fail(k, "setitimer", r);
         k->timer_on = 1;
     }
-    r = vmk_run(&k->cpu);
+    if (k->ncpu > 1) { /* skip powered-off vCPUs (vCPU 0 runs until the system is off) */
+        int tries;
+        for (tries = 0; tries < k->ncpu; tries++) {
+            uint32_t mp = 0;
+            if (vmk_fd_ioctl(k->cpus[k->cur].fd, VMAK_GET_MP_STATE, &mp) < 0 || mp != VMAK_MP_STOPPED) break;
+            k->cur = (k->cur + 1) % k->ncpu;
+        }
+    }
+    c = &k->cpus[k->cur];
+    r = vmk_run(c);
     if (r == -EINTR || r == -EAGAIN) {
+        if (k->ncpu > 1) k->cur = (k->cur + 1) % k->ncpu; /* time slice over: next vCPU */
         e->kind = VMA_X_TICK;
         return 0;
     }
     if (r < 0) return vmak_fail(k, "KVM_RUN", r);
-    reason = vmk_exit_reason(&k->cpu);
+    reason = vmk_exit_reason(c);
     if (reason == VMK_EXIT_MMIO) {
         e->kind = VMA_X_MMIO;
-        e->addr = vmk_mmio_addr(&k->cpu);
-        e->len = vmk_mmio_len(&k->cpu);
-        e->wr = vmk_mmio_is_write(&k->cpu);
-        e->data = vmk_mmio_data(&k->cpu);
+        e->addr = vmk_mmio_addr(c);
+        e->len = vmk_mmio_len(c);
+        e->wr = vmk_mmio_is_write(c);
+        e->data = vmk_mmio_data(c);
         return 0;
     }
     if (reason == VMK_EXIT_INTR) {
         e->kind = VMA_X_TICK;
         return 0;
     }
-    e->detail = vmk_exit_detail(&k->cpu);
+    e->detail = vmk_exit_detail(c);
     if (reason == VMK_EXIT_SYSTEM_EVENT) {
         uint64_t t = e->detail & 0xffffffffu;
         if (t == 1) e->kind = VMA_X_POWEROFF;
@@ -228,20 +248,18 @@ static int vmak_dist_offs(uint32_t *o, int cap) {
 static const uint32_t vmak_redist[] = {0x10080, 0x10100, 0x10200, 0x10300, 0x10400, 0x10404, 0x10408, 0x1040c,
                                        0x10410, 0x10414, 0x10418, 0x1041c, 0x10c00, 0x10c04};
 
-static int vmak_build(vmak_kvm *k) {
+/* every register KVM lists for vCPU CPU, and its MP state */
+static int vmak_build_cpu(vmak_kvm *k, int cpu) {
     vmk_buf *b = &k->snap;
     uint64_t *list = 0, n = 0, i;
-    uint32_t offs[512], v32;
-    int r, no, j;
-    vmk_buf_free(b);
-    memset(b, 0, sizeof *b);
-    /* every register KVM lists for the vCPU */
-    r = (int)vmk_fd_ioctl(k->cpu.fd, VMAK_GET_REG_LIST, &n);
+    uint32_t v32;
+    int r;
+    r = (int)vmk_fd_ioctl(k->cpus[cpu].fd, VMAK_GET_REG_LIST, &n);
     if (r < 0 && r != -E2BIG) return vmak_fail(k, "KVM_GET_REG_LIST", r);
     list = (uint64_t *)malloc((size_t)(n + 1) * 8);
     if (!list) return -ENOMEM;
     list[0] = n;
-    r = (int)vmk_fd_ioctl(k->cpu.fd, VMAK_GET_REG_LIST, list);
+    r = (int)vmk_fd_ioctl(k->cpus[cpu].fd, VMAK_GET_REG_LIST, list);
     if (r < 0) {
         free(list);
         return vmak_fail(k, "KVM_GET_REG_LIST", r);
@@ -253,19 +271,33 @@ static int vmak_build(vmak_kvm *k) {
         if (sz > 256) continue; /* no register is larger (2048-bit SVE vectors are 256 bytes) */
         one[0] = id;
         one[1] = (uint64_t)(long)val;
-        r = (int)vmk_fd_ioctl(k->cpu.fd, VMAK_GET_ONE_REG, one);
+        r = (int)vmk_fd_ioctl(k->cpus[cpu].fd, VMAK_GET_ONE_REG, one);
         if (r < 0) {
             free(list);
             snprintf(k->a->why, sizeof k->a->why, "KVM_GET_ONE_REG 0x%llx: %s", (unsigned long long)id, strerror(-r));
             return r;
         }
-        vmak_put(b, VMAK_S_REG, id, val, sz);
+        vmak_put(b, VMAK_S_REG | ((uint32_t)cpu << 8), id, val, sz);
     }
     free(list);
-    r = (int)vmk_fd_ioctl(k->cpu.fd, VMAK_GET_MP_STATE, &v32);
+    r = (int)vmk_fd_ioctl(k->cpus[cpu].fd, VMAK_GET_MP_STATE, &v32);
     if (r < 0) return vmak_fail(k, "KVM_GET_MP_STATE", r);
-    vmak_put(b, VMAK_S_MP, 0, &v32, 4);
-    /* GICv3: distributor, redistributor of vCPU 0 (MPIDR affinity 0), CPU interface */
+    vmak_put(b, VMAK_S_MP | ((uint32_t)cpu << 8), 0, &v32, 4);
+    return 0;
+}
+
+static int vmak_build(vmak_kvm *k) {
+    vmk_buf *b = &k->snap;
+    uint32_t offs[512], v32;
+    int r, no, j, cpu;
+    vmk_buf_free(b);
+    memset(b, 0, sizeof *b);
+    for (cpu = 0; cpu < k->ncpu; cpu++) {
+        r = vmak_build_cpu(k, cpu);
+        if (r < 0) return r;
+    }
+    /* GICv3: distributor, then per vCPU (attr bits 32..: MPIDR affinity, Aff0 = vCPU index) its
+       redistributor and CPU interface */
     no = vmak_dist_offs(offs, 512);
     if (no < 0) return no;
     for (j = 0; j < no; j++) {
@@ -276,22 +308,24 @@ static int vmak_build(vmak_kvm *k) {
         }
         vmak_put(b, VMAK_S_DIST, offs[j], &v32, 4);
     }
+    for (cpu = 0; cpu < k->ncpu; cpu++)
     for (j = 0; j < (int)(sizeof vmak_redist / sizeof vmak_redist[0]); j++) {
-        r = vmak_attr_get(k->gic_fd, VMAK_GRP_REDIST_REGS, vmak_redist[j], &v32);
+        r = vmak_attr_get(k->gic_fd, VMAK_GRP_REDIST_REGS, ((uint64_t)cpu << 32) | vmak_redist[j], &v32);
         if (r < 0) {
             snprintf(k->a->why, sizeof k->a->why, "vgic redistributor 0x%x: %s", vmak_redist[j], strerror(-r));
             return r;
         }
-        vmak_put(b, VMAK_S_REDIST, vmak_redist[j], &v32, 4);
+        vmak_put(b, VMAK_S_REDIST, ((uint64_t)cpu << 32) | vmak_redist[j], &v32, 4);
     }
+    for (cpu = 0; cpu < k->ncpu; cpu++)
     for (j = 0; j < (int)(sizeof vmak_icc / sizeof vmak_icc[0]); j++) {
         uint64_t v64 = 0;
-        r = vmak_attr_get(k->gic_fd, VMAK_GRP_CPU_SYSREGS, vmak_icc[j], &v64);
+        r = vmak_attr_get(k->gic_fd, VMAK_GRP_CPU_SYSREGS, ((uint64_t)cpu << 32) | vmak_icc[j], &v64);
         if (r < 0) {
             snprintf(k->a->why, sizeof k->a->why, "vgic CPU sysreg 0x%x: %s", vmak_icc[j], strerror(-r));
             return r;
         }
-        vmak_put(b, VMAK_S_ICC, vmak_icc[j], &v64, 8);
+        vmak_put(b, VMAK_S_ICC, ((uint64_t)cpu << 32) | vmak_icc[j], &v64, 8);
     }
     return b->oom ? -ENOMEM : 0;
 }
@@ -315,7 +349,7 @@ static long vmak_save(void *ud, unsigned char *dst, long cap) {
 /* Load what vmak_save wrote, before the first run: registers, MP state, then the GIC. */
 static int vmak_load(void *ud, const unsigned char *p, long n) {
     vmak_kvm *k = (vmak_kvm *)ud;
-    int pass, r;
+    int pass, r, cpu;
     for (pass = 0; pass < 2; pass++) { /* vCPU first, then the GIC */
         long at = 0;
         while (at + 8 <= n) {
@@ -329,18 +363,24 @@ static int vmak_load(void *ud, const unsigned char *p, long n) {
             v = p + at + 16;
             at += 8 + (((long)len + 7) & ~7L);
             r = 0;
+            cpu = (int)(kind >> 8);
+            kind &= 0xff;
+            if (cpu >= k->ncpu) {
+                snprintf(k->a->why, sizeof k->a->why, "snapshot has vCPU %d, this machine %d vCPUs", cpu, k->ncpu);
+                return -EINVAL;
+            }
             if (pass == 0 && kind == VMAK_S_REG) {
                 uint64_t one[2];
                 if ((long)len - 8 != (1L << ((id >> 52) & 0xf))) return -EBADMSG;
                 one[0] = id;
                 one[1] = (uint64_t)(long)v;
-                r = (int)vmk_fd_ioctl(k->cpu.fd, VMAK_SET_ONE_REG, one);
+                r = (int)vmk_fd_ioctl(k->cpus[cpu].fd, VMAK_SET_ONE_REG, one);
                 if (r < 0) {
                     snprintf(k->a->why, sizeof k->a->why, "KVM_SET_ONE_REG 0x%llx: %s", (unsigned long long)id, strerror(-r));
                     return r;
                 }
             } else if (pass == 0 && kind == VMAK_S_MP) {
-                r = (int)vmk_fd_ioctl(k->cpu.fd, VMAK_SET_MP_STATE, (void *)v);
+                r = (int)vmk_fd_ioctl(k->cpus[cpu].fd, VMAK_SET_MP_STATE, (void *)v);
                 if (r < 0) return vmak_fail(k, "KVM_SET_MP_STATE", r);
             } else if (pass == 1 && (kind == VMAK_S_DIST || kind == VMAK_S_REDIST || kind == VMAK_S_ICC)) {
                 uint32_t g = kind == VMAK_S_DIST ? VMAK_GRP_DIST_REGS : kind == VMAK_S_REDIST ? VMAK_GRP_REDIST_REGS : VMAK_GRP_CPU_SYSREGS;
@@ -358,9 +398,12 @@ static int vmak_load(void *ud, const unsigned char *p, long n) {
 
 static void vmak_close(void *ud) {
     vmak_kvm *k = (vmak_kvm *)ud;
-    if (k->timer_on) vmak_timer(0);
+    if (k->timer_on) vmak_timer(0, 0);
     k->timer_on = 0;
-    vmk_vcpu_close(&k->cpu);
+    {
+        int i;
+        for (i = 0; i < k->ncpu; i++) vmk_vcpu_close(&k->cpus[i]);
+    }
     if (k->gic_fd >= 0) sy_close(k->gic_fd);
     k->gic_fd = -1;
     vmk_vm_close(&k->vm);
@@ -368,18 +411,18 @@ static void vmak_close(void *ud) {
     vmk_buf_free(&k->snap);
 }
 
-/* Open KVM with one vCPU (PSCI 0.2) and an in-kernel GICv3 at the machine's addresses; point A at
-   it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENODEV no /dev/kvm). */
-int vmak_open(vmak_kvm *k, vma_accel *a) {
+/* Open KVM with NCPU vCPUs (PSCI 0.2; vCPU i has MPIDR Aff0 = i; all but vCPU 0 start powered off)
+   and an in-kernel GICv3 at the machine's addresses; point A at it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENODEV no /dev/kvm). */
+int vmak_open_smp(vmak_kvm *k, vma_accel *a, int ncpu) {
     uint32_t init[8], cd[3], nr = VMA_NR_IRQS;
     uint64_t addr;
     const char *ha = vmk_host_arch();
-    int r;
+    int r, i;
     memset(k, 0, sizeof *k);
     memset(a, 0, sizeof *a);
     k->sys.fd = -1;
     k->vm.fd = -1;
-    k->cpu.fd = -1;
+    for (i = 0; i < VMAK_MAX_CPUS; i++) k->cpus[i].fd = -1;
     k->gic_fd = -1;
     k->a = a;
     a->ud = k;
@@ -392,6 +435,7 @@ int vmak_open(vmak_kvm *k, vma_accel *a) {
     a->close = vmak_close;
     a->save = vmak_save;
     a->load = vmak_load;
+    if (ncpu < 1 || ncpu > VMAK_MAX_CPUS) return vmak_fail(k, "vCPU count", -EINVAL);
     if (!ha || strcmp(ha, "arm64") != 0) return vmak_fail(k, "host", -ENOSYS); /* ENOSYS: refuse, arm64 guests need an arm64 Linux host */
     r = vmk_open(&k->sys);
     if (r < 0) return vmak_fail(k, "/dev/kvm", r);
@@ -400,23 +444,29 @@ int vmak_open(vmak_kvm *k, vma_accel *a) {
         vmak_fail(k, "KVM_CREATE_VM", r);
         goto fail;
     }
-    r = vmk_vcpu_open(&k->vm, 0, &k->cpu);
-    if (r < 0) {
-        vmak_fail(k, "KVM_CREATE_VCPU", r);
-        goto fail;
+    for (i = 0; i < ncpu; i++) {
+        r = vmk_vcpu_open(&k->vm, i, &k->cpus[i]);
+        if (r < 0) {
+            vmak_fail(k, "KVM_CREATE_VCPU", r);
+            goto fail;
+        }
+        k->ncpu = i + 1;
     }
+    a->ncpu = ncpu;
     memset(init, 0, sizeof init);
     r = (int)vmk_fd_ioctl(k->vm.fd, VMAK_ARM_PREFERRED_TARGET, init);
     if (r < 0) {
         vmak_fail(k, "KVM_ARM_PREFERRED_TARGET", r);
         goto fail;
     }
-    memset(init + 1, 0, 7 * sizeof init[0]);
-    init[1] = 1u << VMAK_PSCI_0_2;
-    r = (int)vmk_fd_ioctl(k->cpu.fd, VMAK_ARM_VCPU_INIT, init);
-    if (r < 0) {
-        vmak_fail(k, "KVM_ARM_VCPU_INIT", r);
-        goto fail;
+    for (i = 0; i < ncpu; i++) { /* secondaries wait powered off for PSCI CPU_ON */
+        memset(init + 1, 0, 7 * sizeof init[0]);
+        init[1] = (1u << VMAK_PSCI_0_2) | (i ? 1u << VMAK_POWER_OFF : 0);
+        r = (int)vmk_fd_ioctl(k->cpus[i].fd, VMAK_ARM_VCPU_INIT, init);
+        if (r < 0) {
+            vmak_fail(k, "KVM_ARM_VCPU_INIT", r);
+            goto fail;
+        }
     }
     cd[0] = VMAK_DEV_VGIC_V3;
     cd[1] = 0;
@@ -454,3 +504,6 @@ fail:
     vmak_close(k);
     return r;
 }
+
+/* One vCPU (see vmak_open_smp). */
+int vmak_open(vmak_kvm *k, vma_accel *a) { return vmak_open_smp(k, a, 1); }
