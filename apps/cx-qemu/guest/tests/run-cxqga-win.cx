@@ -1,0 +1,405 @@
+/* apps/cx-qemu/guest/tests/run-cxqga-win.cx -- end-to-end test of cxqga-win on a Windows desktop.
+ *
+ *   run-cxqga-win AGENT.exe FIXTURE.exe WORKDIR
+ *
+ * Starts the UIA fixture window (pkgs/win/tests/uia-fixture.cx) and the agent with --stdio, then
+ * drives the agent's wire protocol the way the cx-qemu host does: status, a11y_find/tree/at,
+ * every a11y action the fixture has a control for (set_value, invoke, toggle, close), the pixel
+ * path (click by element, type, key), exec/read/write. Each effect is checked independently in
+ * the fixture's state file, read back through the agent. Prints one CASE line per check and
+ * CXQGA_WIN pass=N fail=M; exits 0 only when every case passed. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use json.json
+#pragma cx use crypto.b64
+
+static sy_child_t rq_agent;
+static char rq_line[1 << 22];
+static long rq_have;
+static int rq_pass, rq_fail, rq_seq;
+static char rq_state_path[512];
+
+static void rq_case(int ok, const char *name, const char *detail) {
+    if (ok) rq_pass++;
+    else rq_fail++;
+    printf("CASE %s %s%s%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? " " : "", detail ? detail : "");
+    fflush(stdout);
+}
+
+/* send one request (BODY without id and braces), return the parsed reply with that id */
+static js_val *rq_call(const char *body) {
+    char req[8192], err[128];
+    int id = ++rq_seq, n = snprintf(req, sizeof req, "{\"id\":%d,%s}\n", id, body);
+    if (sy_write_all(rq_agent.in_fd, req, n) < 0) return 0;
+    for (;;) {
+        long i;
+        for (i = 0; i < rq_have; i++) {
+            if (rq_line[i] == '\n') {
+                js_val *v = js_parse(rq_line, i, err, sizeof err);
+                memmove(rq_line, rq_line + i + 1, (size_t)(rq_have - i - 1));
+                rq_have -= i + 1;
+                if (v && js_kind(v) == JS_OBJ && (int)js_num(js_get(v, "id")) == id) return v;
+                if (v) js_free(v);
+                i = -1;
+            }
+        }
+        if (rq_have >= (long)sizeof rq_line - 1) return 0;
+        {
+            long k = sy_read(rq_agent.out_fd, rq_line + rq_have, (long)sizeof rq_line - 1 - rq_have);
+            if (k == -EINTR) continue;
+            if (k <= 0) return 0;
+            rq_have += k;
+        }
+    }
+}
+
+static int rq_ok(js_val *v) { return v && js_bool(js_get(v, "ok")); }
+
+static const char *rq_errtext(js_val *v) {
+    const char *e = v ? js_str(js_get(v, "error")) : "no reply";
+    return e ? e : "";
+}
+
+/* the fixture state file through the agent's read op */
+static int rq_state(char *out, long cap) {
+    char body[700];
+    js_val *v;
+    const char *d;
+    long n;
+    snprintf(body, sizeof body, "\"op\":\"read\",\"path\":\"%s\"", rq_state_path);
+    v = rq_call(body);
+    out[0] = 0;
+    if (!rq_ok(v) || !(d = js_str(js_get(v, "data")))) {
+        if (v) js_free(v);
+        return -1;
+    }
+    n = cs_b64_decode(d, (long)strlen(d), (unsigned char *)out, cap - 1);
+    js_free(v);
+    if (n < 0) return -1;
+    out[n] = 0;
+    return 0;
+}
+
+/* wait up to MS for the state file to contain NEEDLE */
+static int rq_wait_state(const char *needle, long ms, char *st, long cap) {
+    long t0 = sy_now_ms();
+    for (;;) {
+        if (rq_state(st, cap) == 0 && strstr(st, needle)) return 1;
+        if (sy_now_ms() - t0 > ms) return 0;
+        sy_sleep_ms(100);
+    }
+}
+
+/* the id of the first node in V's "nodes" with ROLE (and NAME substring when given) */
+static int rq_pick(js_val *v, const char *role, const char *name, char *id, long cap) {
+    js_val *ns = js_get(v, "nodes");
+    long i;
+    for (i = 0; i < js_len(ns); i++) {
+        js_val *n = js_at(ns, i);
+        const char *r = js_str(js_get(n, "role")), *nm = js_str(js_get(n, "name"));
+        if (r && !strcmp(r, role) && (!name || (nm && strstr(nm, name)))) {
+            snprintf(id, (size_t)cap, "%s", js_str(js_get(n, "id")));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static js_val *rq_node(js_val *v, const char *id) {
+    js_val *ns = js_get(v, "nodes");
+    long i;
+    for (i = 0; i < js_len(ns); i++) {
+        const char *x = js_str(js_get(js_at(ns, i), "id"));
+        if (x && !strcmp(x, id)) return js_at(ns, i);
+    }
+    return 0;
+}
+
+static int rq_has_str(js_val *arr, const char *s) {
+    long i;
+    for (i = 0; i < js_len(arr); i++) {
+        const char *x = js_str(js_at(arr, i));
+        if (x && !strcmp(x, s)) return 1;
+    }
+    return 0;
+}
+
+static int rq_act(const char *el, const char *action, const char *value) {
+    char body[512];
+    js_val *v;
+    int ok;
+    if (value) snprintf(body, sizeof body, "\"op\":\"a11y_act\",\"el\":\"%s\",\"action\":\"%s\",\"value\":\"%s\"", el, action, value);
+    else snprintf(body, sizeof body, "\"op\":\"a11y_act\",\"el\":\"%s\",\"action\":\"%s\"", el, action);
+    v = rq_call(body);
+    ok = rq_ok(v);
+    if (!ok) printf("  a11y_act %s: %s\n", action, rq_errtext(v));
+    if (v) js_free(v);
+    return ok;
+}
+
+/* the windows-11-arm image leaves the desktop on the out-of-box "Choose privacy settings" page,
+   a system window above every app: answer it the way an agent would, through UIA only (the
+   accept button first pages through the settings, then reads "Accept") */
+static void rq_dismiss_oobe(void) {
+    int i;
+    for (i = 0; i < 8; i++) {
+        js_val *v = rq_call("\"op\":\"a11y_find\",\"aid\":\"OobeSettingsAcceptButton\",\"depth\":8");
+        js_val *n = v ? js_at(js_get(v, "nodes"), 0) : 0;
+        const char *id = n ? js_str(js_get(n, "id")) : 0;
+        if (!id) {
+            if (v) js_free(v);
+            if (i) printf("  stage: privacy page gone after %d presses\n", i);
+            return;
+        }
+        printf("  stage: OOBE button %s \"%s\": invoke\n", id, js_str(js_get(n, "name")) ? js_str(js_get(n, "name")) : "");
+        fflush(stdout);
+        rq_act(id, "invoke", 0);
+        js_free(v);
+        sy_sleep_ms(1500);
+    }
+}
+
+/* make sure element EL of window WIN is what a click at its centre hits: if not, list the
+   top-level windows (never close them: on windows-11-arm a topmost "Windows Setup" window
+   belongs to the image, and closing it shuts the runner down) and raise WIN */
+static void rq_clear_stage(const char *win, const char *el) {
+    char body[256];
+    js_val *t, *b, *bb, *a, *an;
+    int x, y, round;
+    for (round = 0; round < 6; round++) {
+        long i;
+        snprintf(body, sizeof body, "\"op\":\"a11y_tree\",\"root\":\"%s\",\"depth\":0", el);
+        b = rq_call(body);
+        bb = js_get(js_at(js_get(b, "nodes"), 0), "bounds");
+        x = (int)(js_num(js_at(bb, 0)) + js_num(js_at(bb, 2)) / 2);
+        y = (int)(js_num(js_at(bb, 1)) + js_num(js_at(bb, 3)) / 2);
+        if (b) js_free(b);
+        snprintf(body, sizeof body, "\"op\":\"a11y_at\",\"x\":%d,\"y\":%d", x, y);
+        a = rq_call(body);
+        an = js_get(a, "node");
+        if (js_str(js_get(an, "id")) && !strcmp(js_str(js_get(an, "id")), el)) {
+            if (a) js_free(a);
+            return;
+        }
+        fflush(stdout);
+        printf("  stage: %d,%d is covered by %s \"%s\"\n", x, y, js_str(js_get(an, "role")) ? js_str(js_get(an, "role")) : "?",
+               js_str(js_get(an, "name")) ? js_str(js_get(an, "name")) : "?");
+        if (a) js_free(a);
+        t = rq_call("\"op\":\"a11y_tree\",\"depth\":1,\"all\":true");
+        for (i = 1; i < js_len(js_get(t, "nodes")); i++) {
+            js_val *n = js_at(js_get(t, "nodes"), i), *nb = js_get(n, "bounds");
+            const char *id = js_str(js_get(n, "id"));
+            int covers = js_num(js_at(nb, 0)) <= x && js_num(js_at(nb, 1)) <= y && js_num(js_at(nb, 0)) + js_num(js_at(nb, 2)) > x &&
+                         js_num(js_at(nb, 1)) + js_num(js_at(nb, 3)) > y;
+            printf("  top-level %s %s \"%s\" cls=%s bounds=%ld,%ld %ldx%ld%s\n", id, js_str(js_get(n, "role")),
+                   js_str(js_get(n, "name")) ? js_str(js_get(n, "name")) : "", js_str(js_get(n, "cls")) ? js_str(js_get(n, "cls")) : "-",
+                   (long)js_num(js_at(nb, 0)), (long)js_num(js_at(nb, 1)), (long)js_num(js_at(nb, 2)), (long)js_num(js_at(nb, 3)),
+                   covers ? " covers" : "");
+        }
+        if (t) js_free(t);
+        fflush(stdout);
+        rq_dismiss_oobe();
+        {
+            /* a shell flyout (the Start menu opens once setup is done) closes on Escape */
+            js_val *k = rq_call("\"op\":\"input\",\"kind\":\"key\",\"combo\":\"esc\"");
+            if (k) js_free(k);
+        }
+        rq_act(win, "focus", 0);
+        sy_sleep_ms(1000);
+    }
+}
+
+static char rq_st[65536];
+
+int main(int argc, char **argv) {
+    sy_spawn_t o;
+    sy_child_t fx;
+    js_val *v;
+    char win[32] = "", edit[32] = "", btn[32] = "", chk[32] = "", body[1024];
+    char *fav[3], *aav[3];
+    int pin[2], pout[2];
+    int r;
+    if (argc < 4) {
+        fprintf(stderr, "usage: run-cxqga-win AGENT FIXTURE WORKDIR\n");
+        return 2;
+    }
+    snprintf(rq_state_path, sizeof rq_state_path, "%s/fixture-state.txt", argv[3]);
+    for (r = 0; rq_state_path[r]; r++)
+        if (rq_state_path[r] == '\\') rq_state_path[r] = '/';
+    sy_unlink(rq_state_path);
+
+    fav[0] = argv[2];
+    fav[1] = rq_state_path;
+    fav[2] = 0;
+    sy_spawn_init(&o);
+    o.argv = fav;
+    r = sy_proc_spawn(&o, &fx);
+    rq_case(r == 0, "fixture.start", r ? strerror(-r) : "");
+    if (r) return 1;
+
+    /* two plain pipes: std's Windows spawn has no PIPE stdio, it takes descriptors */
+    aav[0] = argv[1];
+    aav[1] = "--stdio";
+    aav[2] = 0;
+    r = sy_pipe(pin);
+    if (r == 0) r = sy_pipe(pout);
+    if (r == 0) {
+        sy_spawn_init(&o);
+        o.argv = aav;
+        o.in_fd = pin[0];
+        o.out_fd = pout[1];
+        r = sy_proc_spawn(&o, &rq_agent);
+        sy_close(pin[0]);
+        sy_close(pout[1]);
+        rq_agent.in_fd = pin[1];
+        rq_agent.out_fd = pout[0];
+    }
+    rq_case(r == 0, "agent.start", r ? strerror(-r) : "");
+    if (r) return 1;
+
+    v = rq_call("\"op\":\"ping\"");
+    rq_case(rq_ok(v), "agent.ping", rq_errtext(v));
+    if (v) js_free(v);
+
+    v = rq_call("\"op\":\"status\"");
+    {
+        printf("  status: session=%ld input_desktop=%s\n", (long)js_num(js_get(v, "session")),
+               js_str(js_get(v, "input_desktop")) ? js_str(js_get(v, "input_desktop")) : "null");
+    }
+    {
+        js_val *u = v ? js_get(v, "uia") : 0;
+        int ok = rq_ok(v) && js_kind(u) == JS_BOOL && js_bool(u) && js_len(js_get(v, "screen")) == 2;
+        char d[300];
+        snprintf(d, sizeof d, "uia=%s screen=%ldx%ld", js_kind(u) == JS_STR ? js_str(u) : (js_bool(u) ? "true" : "?"),
+                 (long)js_num(js_at(js_get(v, "screen"), 0)), (long)js_num(js_at(js_get(v, "screen"), 1)));
+        rq_case(ok, "status.uia_vtable_selfcheck", d);
+    }
+    if (v) js_free(v);
+
+    rq_case(rq_wait_state("closed=0", 20000, rq_st, sizeof rq_st), "fixture.up", "");
+
+    /* find the window from the desktop: depth 1 lists the top-level windows */
+    {
+        long t0 = sy_now_ms();
+        for (;;) {
+            v = rq_call("\"op\":\"a11y_find\",\"role\":\"window\",\"name\":\"cx UIA fixture\",\"depth\":1");
+            if (rq_ok(v) && rq_pick(v, "window", "cx UIA fixture", win, sizeof win)) break;
+            if (v) js_free(v);
+            v = 0;
+            if (sy_now_ms() - t0 > 15000) break;
+            sy_sleep_ms(300);
+        }
+        rq_case(win[0] != 0, "a11y_find.window", win[0] ? win : rq_errtext(v));
+        if (v) js_free(v);
+    }
+    if (!win[0]) goto done;
+
+    snprintf(body, sizeof body, "\"op\":\"a11y_tree\",\"root\":\"%s\",\"depth\":3", win);
+    v = rq_call(body);
+    {
+        int ok = rq_ok(v) && rq_pick(v, "edit", 0, edit, sizeof edit) && rq_pick(v, "button", "Press me", btn, sizeof btn) &&
+                 rq_pick(v, "checkbox", "Check me", chk, sizeof chk);
+        char d[160];
+        js_val *bn = ok ? rq_node(v, btn) : 0;
+        snprintf(d, sizeof d, "edit=%s button=%s checkbox=%s nodes=%ld", edit, btn, chk, js_len(js_get(v, "nodes")));
+        rq_case(ok, "a11y_tree.controls", ok ? d : rq_errtext(v));
+        rq_case(bn && rq_has_str(js_get(bn, "actions"), "invoke") && js_len(js_get(bn, "bounds")) == 4 &&
+                    js_num(js_at(js_get(bn, "bounds"), 2)) > 0,
+                "a11y_tree.button_invoke_and_bounds", "");
+    }
+    if (v) js_free(v);
+    if (!edit[0] || !btn[0] || !chk[0]) goto done;
+
+    rq_case(rq_act(edit, "set_value", "h\\u00e9llo cx") && rq_wait_state("edit=h\xc3\xa9llo cx\n", 5000, rq_st, sizeof rq_st),
+            "a11y_act.set_value", "");
+    rq_case(rq_act(btn, "invoke", 0) && rq_wait_state("clicks=1\n", 5000, rq_st, sizeof rq_st), "a11y_act.invoke", "");
+    rq_case(rq_act(chk, "toggle", 0) && rq_wait_state("checked=1\n", 5000, rq_st, sizeof rq_st), "a11y_act.toggle", "");
+
+    snprintf(body, sizeof body, "\"op\":\"a11y_tree\",\"root\":\"%s\",\"depth\":3", win);
+    v = rq_call(body);
+    {
+        js_val *c = rq_node(v, chk), *e = rq_node(v, edit);
+        const char *ev = e ? js_str(js_get(e, "value")) : 0;
+        rq_case(c && rq_has_str(js_get(c, "states"), "checked"), "a11y_tree.checked_state_and_stable_ids", "");
+        rq_case(ev && !strcmp(ev, "h\xc3\xa9llo cx"), "a11y_tree.edit_value_utf8", ev ? ev : "missing");
+    }
+    if (v) js_free(v);
+
+    /* the pixel path needs the fixture on top (it is WS_EX_TOPMOST; this checks it) */
+    rq_clear_stage(win, btn);
+    /* pixel path: SendInput at the element's centre, then keys */
+    rq_case(rq_act(btn, "click", 0) && rq_wait_state("clicks=2\n", 5000, rq_st, sizeof rq_st), "input.click_by_element", "");
+    rq_case(rq_act(edit, "set_value", "") && rq_wait_state("edit=\n", 5000, rq_st, sizeof rq_st) && rq_act(edit, "focus", 0),
+            "a11y_act.clear_and_focus", "");
+    v = rq_call("\"op\":\"input\",\"kind\":\"type\",\"text\":\"typed \\u4e2dX\"");
+    rq_case(rq_ok(v) && rq_wait_state("edit=typed \xe4\xb8\xadX\n", 5000, rq_st, sizeof rq_st), "input.type_unicode", rq_errtext(v));
+    if (v) js_free(v);
+    v = rq_call("\"op\":\"input\",\"kind\":\"key\",\"combo\":\"backspace\"");
+    rq_case(rq_ok(v) && rq_wait_state("edit=typed \xe4\xb8\xad\n", 5000, rq_st, sizeof rq_st), "input.key_backspace", rq_errtext(v));
+    if (v) js_free(v);
+
+    /* a11y_at: the element under the button's centre is the button */
+    snprintf(body, sizeof body, "\"op\":\"a11y_tree\",\"root\":\"%s\",\"depth\":0", btn);
+    v = rq_call(body);
+    {
+        js_val *b = v ? js_at(js_get(v, "nodes"), 0) : 0, *bb = js_get(b, "bounds");
+        js_val *a;
+        int x = (int)(js_num(js_at(bb, 0)) + js_num(js_at(bb, 2)) / 2), y = (int)(js_num(js_at(bb, 1)) + js_num(js_at(bb, 3)) / 2);
+        snprintf(body, sizeof body, "\"op\":\"a11y_at\",\"x\":%d,\"y\":%d", x, y);
+        a = rq_call(body);
+        {
+            js_val *an = js_get(a, "node");
+            printf("  a11y_at %d,%d -> id=%s role=%s name=%s\n", x, y, js_str(js_get(an, "id")) ? js_str(js_get(an, "id")) : "-",
+                   js_str(js_get(an, "role")) ? js_str(js_get(an, "role")) : "-", js_str(js_get(an, "name")) ? js_str(js_get(an, "name")) : "-");
+        }
+        rq_case(rq_ok(a) && !strcmp(js_str(js_get(js_get(a, "node"), "id")) ? js_str(js_get(js_get(a, "node"), "id")) : "", btn),
+                "a11y_at.button_centre", rq_errtext(a));
+        if (a) js_free(a);
+    }
+    if (v) js_free(v);
+
+done:
+    /* exec, write, read */
+    v = rq_call("\"op\":\"exec\",\"argv\":[\"cmd.exe\",\"/c\",\"echo cxqga\"],\"timeout_ms\":20000");
+    {
+        char out[256] = "";
+        const char *o64 = v ? js_str(js_get(v, "out")) : 0;
+        long n = o64 ? cs_b64_decode(o64, (long)strlen(o64), (unsigned char *)out, (long)sizeof out - 1) : -1;
+        if (n >= 0) out[n] = 0;
+        rq_case(rq_ok(v) && (int)js_num(js_get(v, "code")) == 0 && strstr(out, "cxqga"), "exec.cmd_echo", rq_errtext(v));
+    }
+    if (v) js_free(v);
+    snprintf(body, sizeof body, "\"op\":\"write\",\"path\":\"%s.w\",\"data\":\"Y3gtcWVtdQ==\"", rq_state_path);
+    v = rq_call(body);
+    rq_case(rq_ok(v) && (int)js_num(js_get(v, "bytes")) == 7, "write", rq_errtext(v));
+    if (v) js_free(v);
+    snprintf(body, sizeof body, "\"op\":\"read\",\"path\":\"%s.w\"", rq_state_path);
+    v = rq_call(body);
+    rq_case(rq_ok(v) && js_str(js_get(v, "data")) && !strcmp(js_str(js_get(v, "data")), "Y3gtcWVtdQ=="), "read", rq_errtext(v));
+    if (v) js_free(v);
+    v = rq_call("\"op\":\"a11y_act\",\"el\":\"e999999\",\"action\":\"invoke\"");
+    rq_case(v && !rq_ok(v) && strstr(rq_errtext(v), "unknown element"), "a11y_act.stale_id_refused", "");
+    if (v) js_free(v);
+
+    if (win[0]) rq_case(rq_act(win, "close", 0) && rq_wait_state("closed=1\n", 8000, rq_st, sizeof rq_st), "a11y_act.close_window", "");
+    {
+        sy_exit_t ex;
+        memset(&ex, 0, sizeof ex);
+        sy_proc_kill(&fx, 9);
+        sy_proc_wait(&fx, &ex);
+        sy_proc_close(&fx);
+        sy_close(rq_agent.in_fd); /* the agent exits when its stdin closes */
+        rq_agent.in_fd = -1;
+        memset(&ex, 0, sizeof ex);
+        sy_proc_wait(&rq_agent, &ex);
+        sy_close(rq_agent.out_fd);
+        rq_agent.out_fd = -1;
+        sy_proc_close(&rq_agent);
+        rq_case(ex.exited && ex.code == 0, "agent.exit_on_eof", "");
+    }
+    printf("CXQGA_WIN pass=%d fail=%d\n", rq_pass, rq_fail);
+    printf("state: %s\n", rq_st);
+    return rq_fail ? 1 : 0;
+}
