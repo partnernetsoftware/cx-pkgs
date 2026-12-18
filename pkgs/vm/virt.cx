@@ -1,0 +1,659 @@
+#pragma cx module virt
+/* pkgs/vm/virt.cx -- arm64 "virt"-style machine on Linux KVM (vm.virt), pure .cx over vm.kvm.
+ *
+ * Implements, for a Linux guest booted directly (no firmware):
+ *  - accelerator-neutral: the vCPU, GICv3 and timer come from a vma_accel (KVM: vm.virtkvm;
+ *    Hypervisor.framework: the HVF backend), so the same machine runs on Linux and macOS hosts;
+ *  - the arm64 boot protocol (Documentation/arch/arm64/booting.rst): Image header (text_offset,
+ *    image_size, "ARM\x64" magic), kernel at a 2 MiB aligned base + text_offset, x0 = DTB address,
+ *    x1..x3 = 0, EL1h with D/A/I/F masked; gzip Image and EFI zboot (gzip payload) are unpacked;
+ *  - a generated device tree (vm.fdt; bindings: arm,gic-v3, arm,armv8-timer, arm,psci-0.2,
+ *    arm,pl011, arm,pl031, virtio,mmio, simple-framebuffer, fixed-clock);
+ *  - devices: PL011 UART0 (console, ttyAMA0) and UART1 (guest agent channel, ttyAMA1) (vm.pl011),
+ *    PL031 real-time clock (ARM DDI 0224), virtio-mmio slots (vm.virtio), optional framebuffer.
+ * PSCI (SYSTEM_OFF, SYSTEM_RESET) is answered by the accelerator and reported as exits; the
+ * architected timer lives in the accelerator. No QEMU code (cx-qemu plan 7.5).
+ *
+ * Guest-physical map:
+ *   0x0800_0000 GICv3 distributor (64 KiB)    0x080a_0000 redistributors (128 KiB per vCPU)
+ *   0x0900_0000 UART0 (SPI 1)   0x0901_0000 RTC (SPI 2)   0x0903_0000 UART1 (SPI 3)
+ *   0x0a00_0000 virtio-mmio slot i at + i * 4 KiB (SPI 16 + i)
+ *   0x1000_0000 framebuffer (XRGB8888, optional)   0x4000_0000 RAM
+ *
+ *   int  vma_create(vma_vm *m, long mem_mb, vma_accel *ax)   ax: e.g. vmak_open (vm.virtkvm)
+ *   int  vma_add_virtio(m, vio_dev *d) / int vma_fb_enable(m, w, h)        before booting
+ *   int  vma_boot_linux(m, kernel, kn, initrd, in, cmdline)
+ *   int  vma_run(m, long ms)          VMA_STOP_* (>= 0) or -errno; UART0 output -> m->out_fd
+ *   int  vma_agent_send(m, p, n)      host bytes for UART1; m->agent_sink gets the guest's bytes
+ *   int  vma_fb_rgba(m, dst) / long vma_fb_dirty(m)
+ *   void vma_destroy(vma_vm *m)
+ *   long vma_dtb(m, out, cap)         the device tree the guest gets (also for checks)
+ *   int  vma_image_info(kernel, kn, &text_offset, &image_size)   0 for an arm64 Image */
+#pragma cx use vm.fdt
+#pragma cx use vm.pl011
+#pragma cx use vm.virtio
+#pragma cx use textx.inflate
+#pragma cx use sys.mem
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sys.io
+
+enum {
+    VMA_STOP_TIMEOUT = 0,
+    VMA_STOP_RESET = 1,
+    VMA_STOP_POWEROFF = 2,
+    VMA_STOP_ERROR = 4
+};
+
+enum { VMA_MAX_VIO = 8, VMA_NR_IRQS = 128, VMA_RAM_SLOT = 0, VMA_FB_SLOT = 2 };
+
+#define VMA_GICD 0x08000000ULL
+#define VMA_GICR 0x080a0000ULL
+#define VMA_UART0 0x09000000ULL
+#define VMA_RTC 0x09010000ULL
+#define VMA_UART1 0x09030000ULL
+#define VMA_VIO 0x0a000000ULL
+#define VMA_FB 0x10000000ULL
+#define VMA_RAM 0x40000000ULL
+
+enum { VMA_SPI_UART0 = 1, VMA_SPI_RTC = 2, VMA_SPI_UART1 = 3, VMA_SPI_VIO = 16 };
+
+/* ---- the accelerator interface (KVM: vm.virtkvm; Hypervisor.framework: the HVF backend) ----
+   The machine owns guest RAM, devices, the device tree and the boot state; an accelerator owns the
+   vCPU and the in-kernel / framework GICv3 (distributor VMA_GICD, redistributors VMA_GICR, with
+   VMA_NR_IRQS interrupt ids, created by the accelerator before vma_create) and the architected timer.
+   Registers for set_reg: VMA_R_X0 + n (x0..x30), VMA_R_SP, VMA_R_PC, VMA_R_PSTATE.
+   run() enters the guest once and must come back at least every ~20 ms (host ticks: serial output,
+   timeouts), then fills E. For an MMIO read the machine fills e->data[0..len) and the accelerator
+   completes the load into the guest register when run() is next called. */
+enum { VMA_R_X0 = 0, VMA_R_SP = 31, VMA_R_PC = 32, VMA_R_PSTATE = 33 };
+enum {
+    VMA_X_MMIO = 1,     /* addr, len (1..8), wr, data (8 bytes) */
+    VMA_X_TICK = 2,     /* came back without a guest event (signal, timer, host kick) */
+    VMA_X_POWEROFF = 3, /* PSCI SYSTEM_OFF */
+    VMA_X_RESET = 4,    /* PSCI SYSTEM_RESET */
+    VMA_X_ERROR = 5     /* anything else: detail + the accelerator's why */
+};
+
+typedef struct vma_exit {
+    int kind;
+    uint64_t addr;
+    int len, wr;
+    unsigned char *data;
+    uint64_t detail;
+} vma_exit;
+
+typedef struct vma_accel {
+    void *ud;
+    const char *name;                                                  /* "kvm", "hvf" */
+    int (*map)(void *ud, int slot, uint64_t gpa, void *host, uint64_t n, int log_dirty);
+    int (*dirty)(void *ud, int slot, uint64_t *bitmap, long words);    /* clears as it reads */
+    int (*spi)(void *ud, int spi, int level);                          /* SPI n = INTID 32 + n */
+    int (*set_reg)(void *ud, int reg, uint64_t v);
+    int (*run)(void *ud, vma_exit *e);                                 /* 0, -EINTR, or -errno */
+    void (*close)(void *ud);
+    char why[160];                                                     /* last failure, for messages */
+} vma_accel;
+
+typedef struct vma_vm {
+    vma_accel *ax;
+    unsigned char *ram;
+    long ram_n;
+    vpl_uart uart0, uart1;
+    int uart0_irq, uart1_irq;
+    unsigned char *a_in;   /* host -> guest bytes not yet in UART1's receiver */
+    long a_in_n, a_in_at, a_in_cap;
+    void (*agent_sink)(void *ud, const unsigned char *p, long n);
+    void *agent_ud;
+    int64_t rtc_off;       /* PL031: guest seconds = host wall seconds + rtc_off */
+    uint32_t rtc_mr, rtc_imsc, rtc_ris;
+    unsigned char *fb;
+    uint32_t fb_w, fb_h, fb_stride;
+    long fb_n;
+    vio_dev *vio[VMA_MAX_VIO];
+    int nvio;
+    uint64_t dtb_gpa, initrd_gpa, initrd_n, kernel_gpa;
+    char cmdline[2048];
+    int out_fd;
+    long trace;            /* > 0: log that many MMIO exits to standard error (debugging) */
+    long exits;
+    char why[160];
+} vma_vm;
+
+static unsigned char vma_dtb_buf[65536];
+
+static int vma_spi(vma_vm *m, int spi, int level) { return m->ax ? m->ax->spi(m->ax->ud, spi, level) : 0; }
+
+/* Build the machine on accelerator AX (opened, with its GIC) with MEM_MB MiB of RAM at 0x4000_0000
+   (64 .. 65536). On failure m->why says what failed. */
+int vma_create(vma_vm *m, long mem_mb, vma_accel *ax) {
+    int r;
+    void *p = 0;
+    if (!m || !ax || mem_mb < 64 || mem_mb > 65536) return -EINVAL;
+    memset(m, 0, sizeof *m);
+    m->out_fd = -1;
+    vpl_init(&m->uart0);
+    vpl_init(&m->uart1);
+    m->ram_n = mem_mb << 20;
+    r = sy_map_none(&p, m->ram_n);
+    if (r == 0) r = sy_protect_rw(p, m->ram_n);
+    if (r < 0) {
+        if (p) sy_unmap(p, m->ram_n);
+        snprintf(m->why, sizeof m->why, "guest RAM: %s", strerror(-r));
+        return r;
+    }
+    m->ram = (unsigned char *)p;
+    r = ax->map(ax->ud, VMA_RAM_SLOT, VMA_RAM, m->ram, (uint64_t)m->ram_n, 0);
+    if (r < 0) {
+        snprintf(m->why, sizeof m->why, "map RAM: %s", ax->why);
+        sy_unmap(m->ram, m->ram_n);
+        m->ram = 0;
+        return r;
+    }
+    m->ax = ax;
+    return 0;
+}
+
+/* Release RAM, framebuffer and buffers, then the accelerator (its close()). */
+void vma_destroy(vma_vm *m) {
+    if (!m) return;
+    if (m->ax && m->ax->close) m->ax->close(m->ax->ud);
+    m->ax = 0;
+    if (m->ram) sy_unmap(m->ram, m->ram_n);
+    m->ram = 0;
+    if (m->fb) sy_unmap(m->fb, m->fb_n);
+    m->fb = 0;
+    if (m->a_in) free(m->a_in);
+    m->a_in = 0;
+    m->a_in_n = m->a_in_at = m->a_in_cap = 0;
+}
+
+/* guest-physical [GPA, GPA+N) as a host pointer, or 0 when it is not all inside RAM */
+static unsigned char *vma_mem(void *ud, uint64_t gpa, uint64_t n) {
+    vma_vm *m = (vma_vm *)ud;
+    if (gpa < VMA_RAM || gpa + n < gpa) return 0;
+    if (gpa - VMA_RAM + n > (uint64_t)m->ram_n) return 0;
+    return m->ram + (gpa - VMA_RAM);
+}
+
+static void vma_vio_irq(void *ud, vio_dev *d, int level) {
+    vma_vm *m = (vma_vm *)ud;
+    int i;
+    for (i = 0; i < m->nvio; i++)
+        if (m->vio[i] == d) vma_spi(m, VMA_SPI_VIO + i, level);
+}
+
+/* Attach virtio device D as the next virtio-mmio slot (listed in the device tree). Slot or -E2BIG. */
+int vma_add_virtio(vma_vm *m, vio_dev *d) {
+    if (!m || !d) return -EINVAL;
+    if (m->nvio >= VMA_MAX_VIO) return -E2BIG;
+    d->ud = m;
+    d->mem = vma_mem;
+    d->irq = vma_vio_irq;
+    m->vio[m->nvio] = d;
+    return m->nvio++;
+}
+
+/* A W x H XRGB8888 framebuffer at 0x1000_0000 (own slot, dirty logging), described to the guest
+   as a simple-framebuffer node (simpledrm / simplefb). Before vma_boot_linux. */
+int vma_fb_enable(vma_vm *m, uint32_t w, uint32_t h) {
+    long n;
+    int r;
+    if (!m || m->fb || w < 64 || h < 64 || w > 8192 || h > 8192) return -EINVAL;
+    n = ((long)w * 4 * (long)h + 0xffff) & ~0xffffL;
+    if (n > 0x30000000L) return -E2BIG; /* must stay below RAM */
+    {
+        void *p = 0;
+        r = sy_map_none(&p, n);
+        if (r == 0) r = sy_protect_rw(p, n);
+        if (r < 0) {
+            if (p) sy_unmap(p, n);
+            return r;
+        }
+        m->fb = (unsigned char *)p;
+    }
+    r = m->ax->map(m->ax->ud, VMA_FB_SLOT, VMA_FB, m->fb, (uint64_t)n, 1);
+    if (r < 0) {
+        sy_unmap(m->fb, n);
+        m->fb = 0;
+        return r;
+    }
+    m->fb_w = w;
+    m->fb_h = h;
+    m->fb_stride = w * 4;
+    m->fb_n = n;
+    return 0;
+}
+
+int vma_fb_rgba(const vma_vm *m, unsigned char *dst) {
+    uint32_t x, y;
+    if (!m || !m->fb || !dst) return -EINVAL;
+    for (y = 0; y < m->fb_h; y++) {
+        const unsigned char *s = m->fb + (long)y * m->fb_stride;
+        unsigned char *d = dst + (long)y * m->fb_w * 4;
+        for (x = 0; x < m->fb_w; x++) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+            s += 4;
+            d += 4;
+        }
+    }
+    return 0;
+}
+
+long vma_fb_dirty(vma_vm *m) {
+    static uint64_t vma_bits[8192];
+    long pages, words, i, n = 0;
+    int r;
+    if (!m || !m->fb) return -EINVAL;
+    pages = m->fb_n / 4096;
+    words = (pages + 63) / 64;
+    if (words > 8192) return -E2BIG;
+    memset(vma_bits, 0, (size_t)words * 8);
+    r = m->ax->dirty(m->ax->ud, VMA_FB_SLOT, vma_bits, words);
+    if (r < 0) return r;
+    for (i = 0; i < words; i++) {
+        uint64_t v = vma_bits[i];
+        while (v) {
+            v &= v - 1;
+            n++;
+        }
+    }
+    return n;
+}
+
+static uint64_t vma_le64(const unsigned char *p) {
+    uint64_t v = 0;
+    int i;
+    for (i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+static uint32_t vma_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* arm64 Image header (booting.rst): 0 for a raw Image, with its text_offset and image_size
+   (image_size 0 = a pre-3.17 kernel: text_offset 0x80000 assumed by the protocol). */
+int vma_image_info(const unsigned char *k, long kn, uint64_t *text_offset, uint64_t *image_size) {
+    if (!k || kn < 64) return -EINVAL;
+    if (memcmp(k + 0x38, "ARM\x64", 4) != 0) return -ENOEXEC;
+    *image_size = vma_le64(k + 16);
+    *text_offset = *image_size ? vma_le64(k + 8) : 0x80000;
+    return 0;
+}
+
+static void vma_cells64(uint32_t *c, uint64_t a, uint64_t n) {
+    c[0] = (uint32_t)(a >> 32);
+    c[1] = (uint32_t)a;
+    c[2] = (uint32_t)(n >> 32);
+    c[3] = (uint32_t)n;
+}
+
+/* The device tree for this machine (kernel command line and initrd from the last boot call). */
+long vma_dtb(vma_vm *m, unsigned char *out, long cap) {
+    static vfd_tree t;
+    uint32_t c[16];
+    char nm[64];
+    int i;
+    vfd_init(&t);
+    vfd_begin(&t, "");
+    vfd_prop_u32(&t, "#address-cells", 2);
+    vfd_prop_u32(&t, "#size-cells", 2);
+    vfd_prop_str(&t, "compatible", "linux,dummy-virt");
+    vfd_prop_str(&t, "model", "cx-qemu arm64 virt");
+    vfd_prop_u32(&t, "interrupt-parent", 1);
+
+    vfd_begin(&t, "chosen");
+    vfd_prop_str(&t, "bootargs", m->cmdline);
+    vfd_prop_str(&t, "stdout-path", "/pl011@9000000");
+    if (m->initrd_n) {
+        vfd_prop_u64(&t, "linux,initrd-start", m->initrd_gpa);
+        vfd_prop_u64(&t, "linux,initrd-end", m->initrd_gpa + m->initrd_n);
+    }
+    vfd_end(&t);
+
+    vfd_begin(&t, "aliases");
+    vfd_prop_str(&t, "serial0", "/pl011@9000000");
+    vfd_prop_str(&t, "serial1", "/pl011@9030000");
+    vfd_end(&t);
+
+    vfd_begin(&t, "memory@40000000");
+    vfd_prop_str(&t, "device_type", "memory");
+    vma_cells64(c, VMA_RAM, (uint64_t)m->ram_n);
+    vfd_prop_cells(&t, "reg", c, 4);
+    vfd_end(&t);
+
+    vfd_begin(&t, "cpus");
+    vfd_prop_u32(&t, "#address-cells", 1);
+    vfd_prop_u32(&t, "#size-cells", 0);
+    vfd_begin(&t, "cpu@0");
+    vfd_prop_str(&t, "device_type", "cpu");
+    vfd_prop_str(&t, "compatible", "arm,arm-v8");
+    vfd_prop_u32(&t, "reg", 0);
+    vfd_prop_str(&t, "enable-method", "psci");
+    vfd_end(&t);
+    vfd_end(&t);
+
+    vfd_begin(&t, "psci");
+    vfd_prop_strs(&t, "compatible", "arm,psci-1.0\0arm,psci-0.2", 26);
+    vfd_prop_str(&t, "method", "hvc");
+    vfd_end(&t);
+
+    vfd_begin(&t, "intc@8000000");
+    vfd_prop_str(&t, "compatible", "arm,gic-v3");
+    vfd_prop_u32(&t, "#interrupt-cells", 3);
+    vfd_prop_empty(&t, "interrupt-controller");
+    vma_cells64(c, VMA_GICD, 0x10000);
+    vma_cells64(c + 4, VMA_GICR, 0x20000);
+    vfd_prop_cells(&t, "reg", c, 8);
+    vfd_prop_u32(&t, "phandle", 1);
+    vfd_end(&t);
+
+    vfd_begin(&t, "timer");
+    vfd_prop_str(&t, "compatible", "arm,armv8-timer");
+    /* secure phys, non-secure phys, virtual, hypervisor: PPIs 13 14 11 10, level high */
+    c[0] = 1; c[1] = 13; c[2] = 4;
+    c[3] = 1; c[4] = 14; c[5] = 4;
+    c[6] = 1; c[7] = 11; c[8] = 4;
+    c[9] = 1; c[10] = 10; c[11] = 4;
+    vfd_prop_cells(&t, "interrupts", c, 12);
+    vfd_prop_empty(&t, "always-on");
+    vfd_end(&t);
+
+    vfd_begin(&t, "apb-pclk");
+    vfd_prop_str(&t, "compatible", "fixed-clock");
+    vfd_prop_u32(&t, "#clock-cells", 0);
+    vfd_prop_u32(&t, "clock-frequency", 24000000);
+    vfd_prop_str(&t, "clock-output-names", "clk24mhz");
+    vfd_prop_u32(&t, "phandle", 2);
+    vfd_end(&t);
+
+    for (i = 0; i < 2; i++) {
+        uint64_t a = i ? VMA_UART1 : VMA_UART0;
+        snprintf(nm, sizeof nm, "pl011@%llx", (unsigned long long)a);
+        vfd_begin(&t, nm);
+        vfd_prop_strs(&t, "compatible", "arm,pl011\0arm,primecell", 24);
+        vma_cells64(c, a, 0x1000);
+        vfd_prop_cells(&t, "reg", c, 4);
+        c[0] = 0; c[1] = (uint32_t)(i ? VMA_SPI_UART1 : VMA_SPI_UART0); c[2] = 4;
+        vfd_prop_cells(&t, "interrupts", c, 3);
+        c[0] = 2; c[1] = 2;
+        vfd_prop_cells(&t, "clocks", c, 2);
+        vfd_prop_strs(&t, "clock-names", "uartclk\0apb_pclk", 17);
+        vfd_end(&t);
+    }
+
+    vfd_begin(&t, "pl031@9010000");
+    vfd_prop_strs(&t, "compatible", "arm,pl031\0arm,primecell", 24);
+    vma_cells64(c, VMA_RTC, 0x1000);
+    vfd_prop_cells(&t, "reg", c, 4);
+    c[0] = 0; c[1] = VMA_SPI_RTC; c[2] = 4;
+    vfd_prop_cells(&t, "interrupts", c, 3);
+    c[0] = 2;
+    vfd_prop_cells(&t, "clocks", c, 1);
+    vfd_prop_str(&t, "clock-names", "apb_pclk");
+    vfd_end(&t);
+
+    for (i = 0; i < m->nvio; i++) {
+        uint64_t a = VMA_VIO + (uint64_t)i * 0x1000;
+        snprintf(nm, sizeof nm, "virtio_mmio@%llx", (unsigned long long)a);
+        vfd_begin(&t, nm);
+        vfd_prop_str(&t, "compatible", "virtio,mmio");
+        vma_cells64(c, a, 0x200);
+        vfd_prop_cells(&t, "reg", c, 4);
+        c[0] = 0; c[1] = (uint32_t)(VMA_SPI_VIO + i); c[2] = 4;
+        vfd_prop_cells(&t, "interrupts", c, 3);
+        vfd_prop_empty(&t, "dma-coherent");
+        vfd_end(&t);
+    }
+
+    if (m->fb) {
+        vfd_begin(&t, "framebuffer@10000000");
+        vfd_prop_str(&t, "compatible", "simple-framebuffer");
+        vma_cells64(c, VMA_FB, (uint64_t)m->fb_n);
+        vfd_prop_cells(&t, "reg", c, 4);
+        vfd_prop_u32(&t, "width", m->fb_w);
+        vfd_prop_u32(&t, "height", m->fb_h);
+        vfd_prop_u32(&t, "stride", m->fb_stride);
+        vfd_prop_str(&t, "format", "x8r8g8b8");
+        vfd_end(&t);
+    }
+    vfd_end(&t);
+    return vfd_finish(&t, out, cap);
+}
+
+/* Unpack KERNEL into RAM at OFF: a raw Image is copied; a gzip Image or an EFI zboot image with a
+   gzip payload is inflated. The Image bytes now in RAM: their length, or -errno. */
+static long vma_place_image(vma_vm *m, const unsigned char *k, long kn, uint64_t off) {
+    long out = 0, rc;
+    unsigned char *dst = m->ram + off;
+    long cap = m->ram_n - (long)off;
+    if (kn >= 64 && !memcmp(k + 0x38, "ARM\x64", 4)) {
+        if (kn > cap) return -E2BIG;
+        memcpy(dst, k, (size_t)kn);
+        return kn;
+    }
+    if (kn >= 64 && k[0] == 'M' && k[1] == 'Z' && !memcmp(k + 4, "zimg", 4)) {
+        /* EFI zboot: payload offset and size at 8 and 12, compression name at 24 */
+        long po = (long)vma_le32(k + 8), ps = (long)vma_le32(k + 12);
+        if (po < 0 || ps <= 0 || po + ps > kn) return -ENOEXEC;
+        if (memcmp(k + 24, "gzip", 4) != 0) return -EPROTONOSUPPORT; /* EPROTONOSUPPORT: refuse, zstd/lzma zboot payloads not unpacked yet: pass the raw Image */
+        k = k + po;
+        kn = ps;
+    }
+    if (kn >= 10 && k[0] == 0x1f && k[1] == 0x8b) {
+        rc = zl_gunzip(dst, cap, &out, k, kn);
+        return rc < 0 ? rc : out;
+    }
+    return -ENOEXEC;
+}
+
+/* Load a Linux arm64 Image (raw, gzip or EFI zboot+gzip), INITRD and CMDLINE, build the device tree
+   and point the vCPU at the kernel entry. 0 or -errno (-ENOEXEC: not an arm64 Image). */
+int vma_boot_linux(vma_vm *m, const unsigned char *kernel, long kn, const unsigned char *initrd, long in,
+                   const char *cmdline) {
+    uint64_t text_off, isize, kend, dtb_off, initrd_off;
+    long placed, dn;
+    int i, at, r;
+    if (!m || !m->ax || !kernel || kn <= 0 || in < 0 || (in && !initrd)) return -EINVAL;
+    /* the Image goes at RAM base (2 MiB aligned) + text_offset: unpack at text_offset, check after */
+    placed = vma_place_image(m, kernel, kn, 0);
+    if (placed < 0) return (int)placed;
+    r = vma_image_info(m->ram, placed, &text_off, &isize);
+    if (r < 0) return r;
+    if (text_off) {
+        if (text_off + (uint64_t)placed > (uint64_t)m->ram_n) return -E2BIG;
+        memmove(m->ram + text_off, m->ram, (size_t)placed);
+        memset(m->ram, 0, (size_t)(text_off < (uint64_t)placed ? text_off : (uint64_t)placed));
+    }
+    if (!isize) isize = (uint64_t)placed;
+    kend = (text_off + isize + 0x1fffff) & ~0x1fffffULL;
+    m->kernel_gpa = VMA_RAM + text_off;
+    /* DTB: the last 2 MiB of RAM; initrd: just below it, 4 KiB aligned */
+    dtb_off = ((uint64_t)m->ram_n - 0x200000) & ~0x1fffffULL;
+    initrd_off = (dtb_off - (uint64_t)in) & ~0xfffULL;
+    if (dtb_off <= kend || (in && (initrd_off < kend || (uint64_t)in > dtb_off))) return -E2BIG;
+    if (in) memcpy(m->ram + initrd_off, initrd, (size_t)in);
+    m->initrd_gpa = in ? VMA_RAM + initrd_off : 0;
+    m->initrd_n = (uint64_t)in;
+    at = snprintf(m->cmdline, sizeof m->cmdline, "%s", cmdline ? cmdline : "");
+    if (at >= (int)sizeof m->cmdline) return -E2BIG;
+    (void)i;
+    dn = vma_dtb(m, vma_dtb_buf, sizeof vma_dtb_buf);
+    if (dn < 0) return (int)dn;
+    if (dn > 0x200000) return -E2BIG;
+    memcpy(m->ram + dtb_off, vma_dtb_buf, (size_t)dn);
+    m->dtb_gpa = VMA_RAM + dtb_off;
+    r = m->ax->set_reg(m->ax->ud, VMA_R_PSTATE, 0x3c5); /* EL1h, D A I F masked */
+    if (r == 0) r = m->ax->set_reg(m->ax->ud, VMA_R_X0, m->dtb_gpa);
+    for (i = 1; r == 0 && i < 4; i++) r = m->ax->set_reg(m->ax->ud, VMA_R_X0 + i, 0);
+    if (r == 0) r = m->ax->set_reg(m->ax->ud, VMA_R_PC, m->kernel_gpa);
+    return r;
+}
+
+/* ---- PL031 real-time clock ---- */
+static uint32_t vma_rtc_read(vma_vm *m, uint32_t off) {
+    switch (off) {
+    case 0x000: return (uint32_t)(sy_wall_s() + m->rtc_off);
+    case 0x004: return m->rtc_mr;
+    case 0x00c: return 1;
+    case 0x010: return m->rtc_imsc;
+    case 0x014: return m->rtc_ris;
+    case 0x018: return m->rtc_ris & m->rtc_imsc;
+    case 0xfe0: return 0x31;
+    case 0xfe4: return 0x10;
+    case 0xfe8: return 0x14;
+    case 0xff0: return 0x0d;
+    case 0xff4: return 0xf0;
+    case 0xff8: return 0x05;
+    case 0xffc: return 0xb1;
+    default: return 0;
+    }
+}
+
+static void vma_rtc_write(vma_vm *m, uint32_t off, uint32_t v) {
+    if (off == 0x004) m->rtc_mr = v;
+    else if (off == 0x008) m->rtc_off = (int64_t)v - (int64_t)sy_wall_s();
+    else if (off == 0x010) m->rtc_imsc = v & 1;
+    else if (off == 0x01c) m->rtc_ris &= ~v;
+}
+
+/* ---- UART1: guest agent channel ---- */
+int vma_agent_send(vma_vm *m, const void *p, long n) {
+    long left;
+    if (!m || (!p && n) || n < 0) return -EINVAL;
+    if (m->a_in_at > 0 && m->a_in_at == m->a_in_n) m->a_in_at = m->a_in_n = 0;
+    left = m->a_in_n + n;
+    if (left > (64L << 20)) return -E2BIG;
+    if (left > m->a_in_cap) {
+        long cap = m->a_in_cap ? m->a_in_cap : 65536;
+        unsigned char *q;
+        while (cap < left) cap *= 2;
+        q = (unsigned char *)realloc(m->a_in, (size_t)cap);
+        if (!q) return -ENOMEM;
+        m->a_in = q;
+        m->a_in_cap = cap;
+    }
+    memcpy(m->a_in + m->a_in_n, p, (size_t)n);
+    m->a_in_n += n;
+    return 0;
+}
+
+static void vma_uart_sync(vma_vm *m) {
+    static unsigned char vma_obuf[4096];
+    long n;
+    int lvl;
+    if (m->a_in_at < m->a_in_n) {
+        long want = m->a_in_n - m->a_in_at;
+        m->a_in_at += vpl_rx_push(&m->uart1, m->a_in + m->a_in_at, (int)(want > 65536 ? 65536 : want));
+    }
+    while ((n = vpl_tx_take(&m->uart1, vma_obuf, sizeof vma_obuf)) > 0)
+        if (m->agent_sink) m->agent_sink(m->agent_ud, vma_obuf, n);
+    if (m->out_fd >= 0)
+        while ((n = vpl_tx_take(&m->uart0, vma_obuf, sizeof vma_obuf)) > 0) sy_write_all(m->out_fd, vma_obuf, n);
+    lvl = vpl_irq(&m->uart0);
+    if (lvl != m->uart0_irq) {
+        vma_spi(m, VMA_SPI_UART0, lvl);
+        m->uart0_irq = lvl;
+    }
+    lvl = vpl_irq(&m->uart1);
+    if (lvl != m->uart1_irq) {
+        vma_spi(m, VMA_SPI_UART1, lvl);
+        m->uart1_irq = lvl;
+    }
+}
+
+/* One MMIO access of LEN bytes at A; D holds the data (write) or receives it (read). */
+void vma_mmio(vma_vm *m, uint64_t a, unsigned char *d, int len, int wr) {
+    uint32_t v = 0;
+    int k;
+    if (wr)
+        for (k = 0; k < len && k < 4; k++) v |= (uint32_t)d[k] << (8 * k);
+    if (a >= VMA_UART0 && a < VMA_UART0 + 0x1000) {
+        if (wr) vpl_write(&m->uart0, (uint32_t)(a - VMA_UART0), v);
+        else v = vpl_read(&m->uart0, (uint32_t)(a - VMA_UART0));
+        vma_uart_sync(m);
+    } else if (a >= VMA_UART1 && a < VMA_UART1 + 0x1000) {
+        if (wr) vpl_write(&m->uart1, (uint32_t)(a - VMA_UART1), v);
+        else v = vpl_read(&m->uart1, (uint32_t)(a - VMA_UART1));
+        vma_uart_sync(m);
+    } else if (a >= VMA_RTC && a < VMA_RTC + 0x1000) {
+        if (wr) vma_rtc_write(m, (uint32_t)(a - VMA_RTC), v);
+        else v = vma_rtc_read(m, (uint32_t)(a - VMA_RTC));
+    } else if (a >= VMA_VIO && a < VMA_VIO + (uint64_t)m->nvio * 0x1000 && len <= 4) {
+        vio_dev *vd = m->vio[(a - VMA_VIO) / 0x1000];
+        uint32_t off = (uint32_t)((a - VMA_VIO) % 0x1000);
+        if (wr) vio_mmio_write(vd, off, v, len);
+        else v = vio_mmio_read(vd, off, len);
+    } else if (!wr) {
+        memset(d, 0, (size_t)len); /* unassigned: reads as zero */
+        return;
+    }
+    if (!wr)
+        for (k = 0; k < len; k++) d[k] = (unsigned char)(k < 4 ? v >> (8 * k) : 0);
+}
+
+static int vma_stop(vma_vm *m, int code, const char *what, uint64_t detail) {
+    snprintf(m->why, sizeof m->why, "%s (detail 0x%llx)%s%s", what, (unsigned long long)detail,
+             m->ax->why[0] ? ": " : "", m->ax->why);
+    return code;
+}
+
+/* Run until the guest powers off, resets or fails, or MS milliseconds pass (0: no limit). */
+int vma_run(vma_vm *m, long ms) {
+    int64_t end = ms > 0 ? sy_mono_ns() + (int64_t)ms * 1000000 : 0;
+    int r, rc = VMA_STOP_TIMEOUT;
+    vma_exit e;
+    if (!m || !m->ax) return -EINVAL;
+    m->why[0] = 0;
+    m->ax->why[0] = 0;
+    for (;;) {
+        if (end && sy_mono_ns() >= end) {
+            rc = VMA_STOP_TIMEOUT;
+            break;
+        }
+        memset(&e, 0, sizeof e);
+        r = m->ax->run(m->ax->ud, &e);
+        if (r == -EINTR || r == -EAGAIN) {
+            vma_uart_sync(m);
+            continue;
+        }
+        if (r < 0) {
+            rc = r;
+            break;
+        }
+        m->exits++;
+        if (e.kind == VMA_X_MMIO) {
+            if (e.len < 1 || e.len > 8 || !e.data) {
+                rc = vma_stop(m, VMA_STOP_ERROR, "bad mmio exit", (uint64_t)e.len);
+                break;
+            }
+            vma_mmio(m, e.addr, e.data, e.len, e.wr);
+            if (m->trace > 0 && !(e.addr == VMA_UART0 || e.addr == VMA_UART0 + 0x18)) {
+                m->trace--;
+                sy_eprintf("mmio %s 0x%llx len %d data %02x%02x%02x%02x\n", e.wr ? "w" : "r", (unsigned long long)e.addr,
+                           e.len, e.data[3], e.data[2], e.data[1], e.data[0]);
+            }
+            continue;
+        }
+        if (e.kind == VMA_X_TICK) {
+            vma_uart_sync(m);
+            continue;
+        }
+        if (e.kind == VMA_X_POWEROFF) {
+            rc = vma_stop(m, VMA_STOP_POWEROFF, "psci system off", e.detail);
+            break;
+        }
+        if (e.kind == VMA_X_RESET) {
+            rc = vma_stop(m, VMA_STOP_RESET, "psci system reset", e.detail);
+            break;
+        }
+        rc = vma_stop(m, VMA_STOP_ERROR, "guest stopped", e.detail);
+        break;
+    }
+    vma_uart_sync(m);
+    return rc;
+}

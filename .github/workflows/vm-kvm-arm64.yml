@@ -1,0 +1,410 @@
+name: VM (KVM arm64)
+run-name: VM (KVM arm64) ${{ github.ref_name }}
+
+# arm64 KVM for cx-qemu tests. Hosted ubuntu-24.04-arm runners have no /dev/kvm (no EL2), so:
+#   prep   (ubuntu-24.04-arm): Ubuntu generic arm64 kernel -> raw Image, busybox, L1 initramfs
+#          with out/payload/ packed in as /payload (add payload files in "Assemble the payload").
+#   nested (self-hosted M4 Pro): Virtualization.framework launcher (tests/arm64-host/vzboot.cx)
+#          boots that L1 with nested virtualization, so the L1 runs at EL2 and has /dev/kvm;
+#          /init runs /payload/run.sh and the job checks L1-KVM=yes and L1-PAYLOAD-RC=0.
+# The self-hosted job runs for push and workflow_dispatch only (never for pull_request).
+
+on:
+  push:
+    branches: ['claude/project-thread-ya7obg', 'lane/**']
+    paths:
+      - 'pkgs/vm/**'
+      - 'apps/cx-qemu/**'
+      - '.github/workflows/vm-kvm-arm64.yml'
+  pull_request:
+    paths:
+      - 'pkgs/vm/**'
+      - 'apps/cx-qemu/**'
+      - '.github/workflows/vm-kvm-arm64.yml'
+  workflow_dispatch:
+    inputs:
+      l1_kver:
+        description: 'Ubuntu kernel version for the L1 (e.g. 6.8.0-90); empty = noble HWE generic'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vm-kvm-arm64-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prep:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Write the test scripts (L1 fetch/pack, L1 /init, L2 /init and check)
+        timeout-minutes: 2
+        # Kept inline: cx-pkgs holds .cx-only code outside workflows (tools/check-purity.cx).
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/a64"
+          cat > "$RUNNER_TEMP/a64/fetch-l1.sh" <<'CXQ_EOF'
+          #!/usr/bin/env bash
+          # Fetch the L1 guest kernel (Ubuntu generic arm64) and busybox-static into <out>, on an arm64
+          # Ubuntu runner. Produces <out>/Image (raw arm64 Image, "ARM\x64" at 0x38), <out>/config,
+          # <out>/kver, <out>/busybox, and <out>/l1-modules/ (+ order) for any needed driver built =m;
+          # <out>/l2-modules/ (+ order): =m drivers of the cx-qemu arm64 machine (PL031 RTC, virtio-input).
+          #   fetch-l1.sh <out>        env L1_KVER=<ver> pins the kernel (e.g. 6.17.0-8), default: noble HWE
+          set -euo pipefail
+          out=$(mkdir -p "$1" && cd "$1" && pwd)
+          work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/l1fetch.XXXXXX")
+          cd "$work"
+
+          sudo apt-get update -qq >/dev/null
+          kver=${L1_KVER:-}
+          if [ -z "$kver" ]; then
+            for meta in linux-image-generic-hwe-24.04 linux-image-generic; do
+              kver=$(apt-cache depends "$meta" 2>/dev/null | sed -n 's/.*Depends: linux-image-\([0-9][^ ]*\)-generic$/\1/p' | head -n 1)
+              [ -n "$kver" ] && break
+            done
+          fi
+          [ -n "$kver" ] || { echo "no generic kernel version found" >&2; exit 1; }
+          echo "L1 kernel version: $kver-generic"
+          echo "$kver-generic" > "$out/kver"
+
+          apt-get download "linux-modules-$kver-generic" busybox-static
+          apt-get download "linux-image-unsigned-$kver-generic" || apt-get download "linux-image-$kver-generic"
+          mkdir x
+          for d in *.deb; do dpkg-deb -x "$d" x; done
+
+          cfg=$(ls x/boot/config-* | head -n 1)
+          cp "$cfg" "$out/config"
+          vmlinuz=$(ls x/boot/vmlinuz-* | head -n 1)
+          file "$vmlinuz" || true
+
+          # vmlinuz -> raw Image: gzip, EFI zboot (MZ + "zimg" at 4), or already raw
+          magic_raw() { [ "$(dd if="$1" bs=1 skip=56 count=4 2>/dev/null)" = "$(printf 'ARM\x64')" ]; }
+          decomp() { # <type> <in> <out>
+            case "$1" in
+              gzip) gzip -dc "$2" > "$3" ;;
+              zstd) zstd -dc "$2" > "$3" ;;
+              xz|lzma) xz -dc "$2" > "$3" ;;
+              lz4) lz4 -dc "$2" > "$3" ;;
+              bzip2) bzip2 -dc "$2" > "$3" ;;
+              *) echo "unknown compression $1" >&2; return 1 ;;
+            esac
+          }
+          le32() { od -An -tu4 -j "$2" -N4 "$1" | tr -d ' '; }
+          if magic_raw "$vmlinuz"; then
+            cp "$vmlinuz" "$out/Image"
+          elif [ "$(head -c 2 "$vmlinuz" | od -An -tx1 | tr -d ' ')" = "1f8b" ]; then
+            gzip -dc "$vmlinuz" > "$out/Image"
+          elif [ "$(dd if="$vmlinuz" bs=1 skip=4 count=4 2>/dev/null)" = "zimg" ]; then
+            off=$(le32 "$vmlinuz" 8); size=$(le32 "$vmlinuz" 12)
+            ctype=$(dd if="$vmlinuz" bs=1 skip=24 count=32 2>/dev/null | tr -d '\0')
+            echo "EFI zboot: payload offset=$off size=$size type=$ctype"
+            tail -c +"$((off + 1))" "$vmlinuz" | head -c "$size" > payload.bin
+            decomp "$ctype" payload.bin "$out/Image"
+          else
+            echo "unrecognised vmlinuz format" >&2; exit 1
+          fi
+          magic_raw "$out/Image" || { echo "Image lacks ARM\\x64 magic at 0x38" >&2; exit 1; }
+          ls -l "$out/Image"
+
+          grep -E '^CONFIG_(KVM|VIRTIO|VIRTIO_PCI|VIRTIO_CONSOLE|VIRTIO_BLK|VIRTIO_MMIO|VIRTIO_INPUT|SERIAL_AMBA_PL011|ARM_GIC_V3|HW_RANDOM_VIRTIO|ARM64_VHE|PCI_HOST_GENERIC)=' "$out/config" || true
+          grep -q '^CONFIG_KVM=y' "$out/config" || { echo "L1 kernel has no built-in KVM" >&2; exit 1; }
+
+          # drivers the L1 boot needs under VZ; any built as a module goes into the initramfs with its deps
+          moddir=$(ls -d x/lib/modules/*/ 2>/dev/null | head -n 1 || true)
+          [ -n "$moddir" ] || moddir=$(ls -d x/usr/lib/modules/*/ | head -n 1)
+          mkdir -p "$out/l1-modules"; : > "$out/l1-modules/order"
+          need=()
+          for c in VIRTIO VIRTIO_RING VIRTIO_PCI VIRTIO_CONSOLE VIRTIO_BLK; do
+            if grep -q "^CONFIG_$c=m" "$out/config"; then need+=("$(echo "$c" | tr A-Z a-z)"); fi
+          done
+          add_mod() { # <relative .ko path in modules.dep>
+            local rel=$1 base
+            base=$(basename "$rel"); base=${base%.zst}; base=${base%.xz}
+            grep -qx "$base" "$out/l1-modules/order" && return 0
+            local deps; deps=$(grep "^$rel:" "$moddir/modules.dep" | cut -d: -f2)
+            for d in $deps; do add_mod "$d"; done
+            case "$rel" in
+              *.zst) zstd -dc "$moddir/$rel" > "$out/l1-modules/$base" ;;
+              *.xz) xz -dc "$moddir/$rel" > "$out/l1-modules/$base" ;;
+              *) cp "$moddir/$rel" "$out/l1-modules/$base" ;;
+            esac
+            echo "$base" >> "$out/l1-modules/order"
+          }
+          for m in "${need[@]}"; do
+            rel=$(grep -E "(^|/)$m\.ko(\.zst|\.xz)?:" "$moddir/modules.dep" | head -n 1 | cut -d: -f1)
+            [ -n "$rel" ] || { echo "module $m not found" >&2; exit 1; }
+            add_mod "$rel"
+          done
+          echo "L1 modules to insmod: $(tr '\n' ' ' < "$out/l1-modules/order")"
+
+          # drivers the L2 guest (cx-qemu arm64 virt machine) needs and this kernel builds =m: <out>/l2-modules
+          mkdir -p "$out/l2-modules"; : > "$out/l2-modules/order"
+          for pair in RTC_DRV_PL031:rtc-pl031 VIRTIO_INPUT:virtio_input; do
+            c=${pair%%:*}; m=${pair#*:}
+            grep -q "^CONFIG_$c=m" "$out/config" || continue
+            # no modules.dep in the package (depmod runs at install): find the file itself
+            ko=$(find "$moddir" -name "$m.ko" -o -name "$m.ko.zst" -o -name "$m.ko.xz" | head -n 1)
+            [ -n "$ko" ] || { echo "L2 module $m not found" >&2; exit 1; }
+            case "$ko" in
+              *.zst) zstd -dc "$ko" > "$out/l2-modules/$m.ko" ;;
+              *.xz) xz -dc "$ko" > "$out/l2-modules/$m.ko" ;;
+              *) cp "$ko" "$out/l2-modules/$m.ko" ;;
+            esac
+            echo "$m.ko" >> "$out/l2-modules/order"
+          done
+          echo "L2 modules: $(tr '\n' ' ' < "$out/l2-modules/order")"
+
+          cp "$(find x -path "*bin/busybox" -type f | head -n 1)" "$out/busybox"
+          file "$out/busybox" || true
+          rm -rf "$work"
+          CXQ_EOF
+          cat > "$RUNNER_TEMP/a64/pack-l1.sh" <<'CXQ_EOF'
+          #!/usr/bin/env bash
+          # Pack the L1 initramfs (newc cpio, gzip): busybox, init (l1-init.sh), l1-modules, and the
+          # whole payload dir as /payload.   pack-l1.sh <fetch-out> <payload-dir> <initrd-out>
+          set -euo pipefail
+          here="$RUNNER_TEMP/a64"
+          src=$(cd "$1" && pwd); payload=$(cd "$2" && pwd); dst=$3
+          root=$(mktemp -d "${RUNNER_TEMP:-/tmp}/l1root.XXXXXX")
+          mkdir -p "$root"/{bin,sbin,usr/bin,usr/sbin,proc,sys,dev,tmp,lib/l1-modules,payload}
+          install -m 755 "$src/busybox" "$root/bin/busybox"
+          install -m 755 "$here/l1-init.sh" "$root/init"
+          cp "$src"/l1-modules/* "$root/lib/l1-modules/" 2>/dev/null || true
+          cp -a "$payload"/. "$root/payload/"
+          [ -f "$root/payload/run.sh" ] && chmod 755 "$root/payload/run.sh"
+          (cd "$root" && find . | LC_ALL=C sort | cpio -o -H newc --owner 0:0 --quiet) | gzip -6 > "$dst"
+          ls -l "$dst"
+          echo "payload:"; (cd "$root/payload" && ls -lR)
+          rm -rf "$root"
+          CXQ_EOF
+          cat > "$RUNNER_TEMP/a64/l1-init.sh" <<'CXQ_EOF'
+          #!/bin/busybox sh
+          # /init of the L1 initramfs (busybox). Prints L1-KVM=yes|no, runs /payload/run.sh if present
+          # and prints L1-PAYLOAD-RC=<n>, then powers off. Payload timeout: /payload/timeout (seconds).
+          /bin/busybox mkdir -p /proc /sys /dev /tmp /bin /sbin /usr/bin /usr/sbin
+          /bin/busybox mount -t proc proc /proc
+          /bin/busybox mount -t sysfs sysfs /sys
+          /bin/busybox mount -t devtmpfs devtmpfs /dev
+          /bin/busybox --install -s
+          export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+          exec </dev/console >/dev/console 2>&1
+          echo "L1-INIT-START"
+          if [ -f /lib/l1-modules/order ]; then
+            while read -r m; do insmod "/lib/l1-modules/$m" || echo "L1-INSMOD-FAIL $m"; done </lib/l1-modules/order
+          fi
+          if [ -c /dev/kvm ]; then echo "L1-KVM=yes"; else echo "L1-KVM=no"; fi
+          uname -a
+          echo "--- L1 dmesg (kvm/gic/hyp)"
+          dmesg | grep -i -E 'kvm|gic|hyp|el2|nested'
+          echo "--- L1 dmesg end"
+          if [ -f /payload/run.sh ]; then
+            t=900
+            [ -f /payload/timeout ] && t=$(cat /payload/timeout)
+            cd /payload
+            timeout "$t" sh /payload/run.sh
+            rc=$?
+            cd /
+            echo "L1-PAYLOAD-RC=$rc"
+          fi
+          echo "L1-INIT-DONE"
+          sync
+          poweroff -f
+          CXQ_EOF
+          cat > "$RUNNER_TEMP/a64/l2-init.sh" <<'CXQ_EOF'
+          #!/bin/busybox sh
+          # /init of the L2 guest that cx-qemu boots inside the L1 (arm64 virt machine, vm.virt).
+          # Prints the marker line, the clock year and the first bytes of the virtio disk on the console
+          # (and the kernel log), then powers off (PSCI SYSTEM_OFF).
+          /bin/busybox mount -t proc proc /proc
+          /bin/busybox mount -t sysfs sysfs /sys
+          /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+          if [ -f /lib/l2/order ]; then
+            for m in $(/bin/busybox cat /lib/l2/order); do /bin/busybox insmod "/lib/l2/$m" || echo "insmod $m failed"; done
+          fi
+          say() {
+            echo "$*"
+            echo "$*" > /dev/kmsg
+          }
+          say "CXQEMU-A64-GUEST-OK arch=$(/bin/busybox uname -m) kernel=$(/bin/busybox uname -r) uptime=$(/bin/busybox cut -d' ' -f1 /proc/uptime)"
+          say "CXQEMU-A64-RTC $(/bin/busybox cat /sys/class/rtc/rtc0/date 2>&1)"
+          if [ -b /dev/vda ]; then
+            say "CXQEMU-A64-DISK $(/bin/busybox dd if=/dev/vda bs=16 count=1 2>/dev/null)"
+          fi
+          say "CXQEMU-A64-TTY $(/bin/busybox ls /dev | /bin/busybox grep ttyAMA | /bin/busybox tr '\n' ' ')"
+          /bin/busybox poweroff -f
+          CXQ_EOF
+          cat > "$RUNNER_TEMP/a64/l2-run.sh" <<'CXQ_EOF'
+          #!/bin/sh
+          # /payload/run.sh in the L1 (which has /dev/kvm): boot an L2 arm64 guest with cx-qemu and check it.
+          # Payload: cx-qemu (lnx/arm64), Image (the L1 kernel, reused for the L2), l2-init.sh.
+          set -u
+          # the L1 (VZ) has no RTC and starts at 1970: take the build time so the L2 PL031 reads a real date
+          [ -f ./now ] && date -u -s "@$(cat ./now)" >/dev/null
+          ./cx-qemu probe || exit 10
+          mods=""
+          if [ -f l2-modules/order ]; then
+            for m in $(cat l2-modules/order); do mods="$mods --add l2-modules/$m:/lib/l2/$m"; done
+            cp l2-modules/order /tmp/l2-order
+            mods="$mods --add /tmp/l2-order:/lib/l2/order"
+          fi
+          # shellcheck disable=SC2086
+          ./cx-qemu mkinitrd /tmp/l2.cpio --init ./l2-init.sh --add /bin/busybox:/bin/busybox $mods || exit 11
+          printf 'CXQEMU-DISK-MARK' > /tmp/disk.img
+          dd if=/dev/zero of=/tmp/disk.img bs=1M count=0 seek=8 2>/dev/null
+          rc=0
+          ./cx-qemu run --kernel ./Image --initrd /tmp/l2.cpio --mem 512 --timeout 180 --disk /tmp/disk.img \
+            --append "console=ttyAMA0 panic=-1" \
+            > /tmp/l2-serial.log 2> /tmp/l2-err.log || rc=$?
+          echo "--- cx-qemu stderr (head)"
+          grep -v "^mmio [rw] 0xa00" /tmp/l2-err.log | head -n 100
+          echo "--- L2 console (devices)"
+          grep -i -E 'ttyAMA|pl0|rtc|virtio|vda|gic|arch_timer|psci|error|fail' /tmp/l2-serial.log | head -n 60
+          echo "--- L2 markers"
+          grep CXQEMU-A64 /tmp/l2-serial.log
+          echo "--- L2 console (tail)"
+          tail -n 25 /tmp/l2-serial.log
+          echo "L2-RUN-RC=$rc"
+          grep -q '^CXQEMU-A64-GUEST-OK arch=aarch64' /tmp/l2-serial.log || { echo "L2-FAIL no guest marker"; exit 1; }
+          grep -q 'CXQEMU-A64-DISK CXQEMU-DISK-MARK' /tmp/l2-serial.log || { echo "L2-FAIL no disk marker"; exit 2; }
+          grep -q 'CXQEMU-A64-RTC 20[2-9][0-9]' /tmp/l2-serial.log || { echo "L2-FAIL rtc"; exit 3; }
+          test "$rc" = 0 || exit 4
+          echo "--- x86_64 PC selftest on the software CPU (arm64 host)"
+          ./cx-qemu selftest 2>&1 | tee /tmp/soft.log
+          grep -q '^selftest ok accel=soft' /tmp/soft.log || { echo "L2-FAIL soft selftest"; exit 5; }
+          echo "L2-OK"
+          CXQ_EOF
+          chmod 755 "$RUNNER_TEMP"/a64/*.sh
+      - name: Fetch the L1 kernel and busybox
+        timeout-minutes: 10
+        shell: bash
+        env:
+          L1_KVER: ${{ inputs.l1_kver }}
+        run: |
+          command -v cpio >/dev/null || sudo apt-get install -y -qq cpio
+          "$RUNNER_TEMP/a64/fetch-l1.sh" out/l1
+      - name: Fetch the floor cx (compat.tsv)
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 2p compat.tsv | cut -f1)
+          sum=$(sed -n 2p compat.tsv | cut -f2)
+          mkdir -p ci-tools
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 --retry-all-errors "https://github.com/partnernetsoftware/cx/releases/download/v$ver/cx.com" -o ci-tools/cx.com
+          echo "$sum  ci-tools/cx.com" | sha256sum -c -
+      - name: Unit checks (pkgs/vm, arm64 host)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 88s sh ci-tools/cx.com -run pkgs/vm/check-virt.cx
+          timeout 88s sh ci-tools/cx.com -run pkgs/vm/check-vm.cx
+      - name: Build cx-qemu (lnx/arm64) and the L2 payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out/payload
+          timeout 120s sh ci-tools/cx.com build apps/cx-qemu/cx-qemu.cx -o out/payload/cx-qemu -b lnx/arm64
+          cp "$RUNNER_TEMP/a64/l2-init.sh" out/payload/l2-init.sh
+          cp "$RUNNER_TEMP/a64/l2-run.sh" out/payload/run.sh
+          echo 600 > out/payload/timeout
+          date -u +%s > out/payload/now
+          mkdir -p out/payload/l2-modules
+          cp out/l1/l2-modules/* out/payload/l2-modules/
+          ls -l out/payload
+      - name: Assemble the payload
+        # Everything in out/payload/ becomes /payload in the L1; /init runs /payload/run.sh
+        # (cwd /payload, timeout /payload/timeout seconds, default 900) and prints L1-PAYLOAD-RC.
+        # Steps that build cx-qemu for lnx/arm64 go before this one and copy into out/payload/.
+        shell: bash
+        run: |
+          mkdir -p out/payload
+          cp out/l1/Image out/payload/Image
+          if [ ! -f out/payload/run.sh ]; then
+            printf '%s\n' '#!/bin/sh' 'ls -l /dev/kvm' 'exit 0' > out/payload/run.sh
+          fi
+          chmod 755 out/payload/run.sh
+      - name: Pack the L1 initramfs
+        shell: bash
+        run: '"$RUNNER_TEMP/a64/pack-l1.sh" out/l1 out/payload out/l1-initrd.gz'
+      - name: Upload the L1
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: l1-arm64
+          path: |
+            out/l1/Image
+            out/l1/config
+            out/l1/kver
+            out/l1-initrd.gz
+          retention-days: 7
+          compression-level: 1
+
+  nested:
+    needs: prep
+    if: github.event_name != 'pull_request'
+    runs-on: ["self-hosted", "m4pro-pkgs"]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: l1-arm64
+          path: ${{ runner.temp }}/l1
+      - name: Build the vzboot launcher
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers || true
+          ver=$(sed -n 2p compat.tsv | cut -f1)
+          sum=$(sed -n 2p compat.tsv | cut -f2)
+          mkdir -p "$RUNNER_TEMP/cxt"
+          curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 --retry-all-errors "https://github.com/partnernetsoftware/cx/releases/download/v$ver/cx.com" -o "$RUNNER_TEMP/cxt/cx.com"
+          echo "$sum  $RUNNER_TEMP/cxt/cx.com" | shasum -a 256 -c -
+          sh "$RUNNER_TEMP/cxt/cx.com" build apps/cx-qemu/tests/arm64-host/vzboot.cx -o "$RUNNER_TEMP/vzboot"
+          cat > "$RUNNER_TEMP/cxt/vzboot.entitlements" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.virtualization</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+          codesign -s - -f --entitlements "$RUNNER_TEMP/cxt/vzboot.entitlements" "$RUNNER_TEMP/vzboot"
+          codesign -d --entitlements - "$RUNNER_TEMP/vzboot" || true
+      - name: Boot the L1 with nested virtualization
+        shell: bash
+        run: |
+          l1="$RUNNER_TEMP/l1"
+          # the artifact keeps paths relative to out/: l1/Image, l1/config, l1/kver, l1-initrd.gz
+          echo "L1 kernel: $(cat "$l1/l1/kver")"
+          img="$l1/l1/Image"
+          log="$RUNNER_TEMP/l1-console.log"
+          rc=0
+          "$RUNNER_TEMP/vzboot" "$img" "$l1/l1-initrd.gz" "console=hvc0 rdinit=/init panic=-1" 4 4096 1200 > "$log" || rc=$?
+          echo "vzboot rc=$rc"
+          echo "--- L1 console tail"
+          tail -n 400 "$log" | tr -d "\r"
+          grep -a -q 'L1-KVM=yes' "$log" || { echo "::error::L1 has no /dev/kvm"; exit 1; }
+          grep -a -q 'L1-PAYLOAD-RC=0' "$log" || { echo "::error::L1 payload did not return 0"; exit 1; }
+          grep -a -q 'CXQEMU-A64-GUEST-OK' "$log" || { echo "::error::cx-qemu arm64 guest marker missing"; exit 1; }
+          echo "VM_KVM_ARM64 L2 boot ok"
+          test "$rc" = 0
+      - name: Keep the L1 console log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: l1-arm64-console
+          path: ${{ runner.temp }}/l1-console.log
+          if-no-files-found: ignore
+          retention-days: 7

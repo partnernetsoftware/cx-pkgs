@@ -1,0 +1,269 @@
+/* apps/cx-qemu/tests/arm64-host/vzboot.cx -- boot an arm64 Linux Image + initrd under Apple
+ * Virtualization.framework with nested virtualization enabled, guest console (virtio console,
+ * hvc0) on stdout. Test harness only: it gives the L1 guest EL2 so /dev/kvm exists there for
+ * cx-qemu arm64 tests (.github/workflows/vm-kvm-arm64.yml, job nested).
+ *
+ *   vzboot <Image> <initrd> <cmdline> [cpus=4] [mem_mib=4096] [timeout_s=1200]
+ *
+ * Exit: 0 guest stopped by itself, 1 guest error, 2 usage/config, 3 nested virt unsupported,
+ * 124 timeout. Build for the host (osx/arm64): cx build vzboot.cx -o vzboot, then
+ * codesign -s - --entitlements ENT vzboot, ENT a plist with com.apple.security.virtualization.
+ *
+ * No link-time imports: sys.dl sy_dl_addr finds dlopen/dlsym in the dyld shared cache, dlopen
+ * loads libobjc, Foundation, Virtualization and libSystem (libdispatch, blocks), and the
+ * Objective-C API is driven through objc_msgSend cast to a typed function pointer per call
+ * shape (arm64 objc_msgSend uses the plain C ABI of the given argument types). The VM runs on a
+ * private serial dispatch queue; this thread polls its state through dispatch_sync_f every
+ * 100 ms instead of a delegate. startWithCompletionHandler: gets a global block literal. */
+#pragma cx use sys.dl
+#pragma cx use sys.time
+
+typedef void *(*vzb_fn_dlopen)(const char *path, int mode);
+typedef void *(*vzb_fn_dlsym)(void *handle, const char *name);
+typedef void *(*vzb_fn_getclass)(const char *name);
+typedef void *(*vzb_fn_selreg)(const char *name);
+typedef void *(*vzb_fn_poolpush)(void);
+typedef void *(*vzb_fn_qcreate)(const char *label, void *attr);
+typedef void (*vzb_fn_qcall)(void *queue, void *ctx, void (*fn)(void *));
+
+/* objc_msgSend shapes */
+typedef void *(*vzb_msg0)(void *self, void *sel);
+typedef void *(*vzb_msg_p)(void *self, void *sel, void *a);
+typedef void *(*vzb_msg_pp)(void *self, void *sel, void *a, void *b);
+typedef void *(*vzb_msg_s)(void *self, void *sel, const char *s);
+typedef void (*vzb_msg_setb)(void *self, void *sel, unsigned char b);
+typedef void (*vzb_msg_setu)(void *self, void *sel, unsigned long long u);
+typedef unsigned char (*vzb_msg_getb)(void *self, void *sel);
+typedef unsigned long long (*vzb_msg_getu)(void *self, void *sel);
+typedef long (*vzb_msg_getl)(void *self, void *sel);
+typedef unsigned char (*vzb_msg_errp)(void *self, void *sel, void **err);
+
+/* Block ABI (clang Block-ABI-Apple): global literal with a signature. */
+typedef struct vzb_block_desc {
+    unsigned long reserved;
+    unsigned long size;
+    const char *signature;
+} vzb_block_desc;
+
+typedef struct vzb_block {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *blk, void *err);
+    vzb_block_desc *desc;
+} vzb_block;
+
+static vzb_fn_dlsym vzb_dlsym;
+static vzb_fn_getclass vzb_getclass;
+static vzb_fn_selreg vzb_sel;
+static void *vzb_send;
+static vzb_fn_qcall vzb_sync;
+static void *vzb_queue;
+static void *vzb_vm;
+static void *vzb_vmcfg;
+static vzb_block vzb_blk;
+static vzb_block_desc vzb_blkdesc;
+static volatile long vzb_state = -1;
+static volatile int vzb_start_done;
+static void *volatile vzb_start_err;
+
+static void *vzb_cls(const char *name) {
+    void *c = vzb_getclass(name);
+    if (!c) {
+        fprintf(stderr, "vzboot: class %s not found\n", name);
+        exit(1);
+    }
+    return c;
+}
+
+static void *vzb_m0(void *o, const char *sel) { return ((vzb_msg0)vzb_send)(o, vzb_sel(sel)); }
+static void *vzb_mp(void *o, const char *sel, void *a) { return ((vzb_msg_p)vzb_send)(o, vzb_sel(sel), a); }
+static void *vzb_ms(void *o, const char *sel, const char *s) { return ((vzb_msg_s)vzb_send)(o, vzb_sel(sel), s); }
+static void *vzb_new(const char *cls) { return vzb_m0(vzb_m0(vzb_cls(cls), "alloc"), "init"); }
+static void *vzb_str(const char *s) { return vzb_ms(vzb_cls("NSString"), "stringWithUTF8String:", s); }
+static void *vzb_url(const char *path) { return vzb_mp(vzb_cls("NSURL"), "fileURLWithPath:", vzb_str(path)); }
+static void *vzb_arr1(void *o) { return vzb_mp(vzb_cls("NSArray"), "arrayWithObject:", o); }
+
+static const char *vzb_desc(void *err) {
+    void *d;
+    const char *s;
+    if (!err) return "(no NSError)";
+    d = vzb_m0(err, "description");
+    s = d ? (const char *)vzb_m0(d, "UTF8String") : 0;
+    return s ? s : "(no description)";
+}
+
+/* runs on the VM queue */
+static void vzb_q_start_cb(void *blk, void *err) {
+    (void)blk;
+    vzb_start_err = err;
+    vzb_start_done = 1;
+}
+
+static void vzb_q_create(void *ctx) {
+    void *vm;
+    (void)ctx;
+    vm = vzb_m0(vzb_cls("VZVirtualMachine"), "alloc");
+    vzb_vm = ((vzb_msg_pp)vzb_send)(vm, vzb_sel("initWithConfiguration:queue:"), vzb_vmcfg, vzb_queue);
+}
+
+static void vzb_q_start(void *ctx) {
+    (void)ctx;
+    vzb_mp(vzb_vm, "startWithCompletionHandler:", &vzb_blk);
+}
+
+static void vzb_q_state(void *ctx) {
+    (void)ctx;
+    vzb_state = ((vzb_msg_getl)vzb_send)(vzb_vm, vzb_sel("state"));
+}
+
+static unsigned long long vzb_num(const char *s, unsigned long long dflt) {
+    unsigned long long v = 0;
+    int any = 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10 + (unsigned long long)(*s - '0');
+        s++;
+        any = 1;
+    }
+    return any ? v : dflt;
+}
+
+static void *vzb_need(void *h, const char *name) {
+    void *p = vzb_dlsym(h, name);
+    if (!p) {
+        fprintf(stderr, "vzboot: symbol %s not found\n", name);
+        exit(1);
+    }
+    return p;
+}
+
+int main(int argc, char **argv) {
+    unsigned long long a_open = 0, a_sym = 0, cpus, mem, maxc, tmo;
+    vzb_fn_dlopen dlopen_;
+    void *objc, *found, *virt, *sys, *plat, *boot, *cfg, *att, *con, *out, *err;
+    vzb_fn_qcreate qcreate;
+    long deadline, last = -1;
+
+    if (argc < 4) {
+        fprintf(stderr, "usage: vzboot <Image> <initrd> <cmdline> [cpus] [mem_mib] [timeout_s]\n");
+        return 2;
+    }
+    cpus = argc > 4 ? vzb_num(argv[4], 4) : 4;
+    mem = (argc > 5 ? vzb_num(argv[5], 4096) : 4096) * 1024ULL * 1024ULL;
+    tmo = argc > 6 ? vzb_num(argv[6], 1200) : 1200;
+
+    if (sy_dl_addr(0, &a_open) != 0 || sy_dl_addr(1, &a_sym) != 0 || !a_open || !a_sym) {
+        fprintf(stderr, "vzboot: dlopen/dlsym not found (macOS only)\n");
+        return 1;
+    }
+    dlopen_ = (vzb_fn_dlopen)(uintptr_t)a_open;
+    vzb_dlsym = (vzb_fn_dlsym)(uintptr_t)a_sym;
+    objc = dlopen_("/usr/lib/libobjc.A.dylib", 2);
+    found = dlopen_("/System/Library/Frameworks/Foundation.framework/Foundation", 2);
+    virt = dlopen_("/System/Library/Frameworks/Virtualization.framework/Virtualization", 2);
+    sys = dlopen_("/usr/lib/libSystem.B.dylib", 2);
+    if (!objc || !found || !virt || !sys) {
+        fprintf(stderr, "vzboot: dlopen failed: objc=%p Foundation=%p Virtualization=%p libSystem=%p\n", objc,
+                found, virt, sys);
+        return 1;
+    }
+    vzb_getclass = (vzb_fn_getclass)vzb_need(objc, "objc_getClass");
+    vzb_sel = (vzb_fn_selreg)vzb_need(objc, "sel_registerName");
+    vzb_send = vzb_need(objc, "objc_msgSend");
+    ((vzb_fn_poolpush)vzb_need(objc, "objc_autoreleasePoolPush"))();
+    qcreate = (vzb_fn_qcreate)vzb_need(sys, "dispatch_queue_create");
+    vzb_sync = (vzb_fn_qcall)vzb_need(sys, "dispatch_sync_f");
+    vzb_blkdesc.reserved = 0;
+    vzb_blkdesc.size = sizeof(vzb_block);
+    vzb_blkdesc.signature = "v16@?0@8";
+    vzb_blk.isa = vzb_need(sys, "_NSConcreteGlobalBlock");
+    vzb_blk.flags = (1 << 28) | (1 << 30); /* BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE */
+    vzb_blk.reserved = 0;
+    vzb_blk.invoke = vzb_q_start_cb;
+    vzb_blk.desc = &vzb_blkdesc;
+
+    if (!((vzb_msg_getb)vzb_send)(vzb_cls("VZGenericPlatformConfiguration"),
+                                  vzb_sel("isNestedVirtualizationSupported"))) {
+        fprintf(stderr, "vzboot: VZGenericPlatformConfiguration.isNestedVirtualizationSupported = NO "
+                        "(needs M3 or later and macOS 15 or later)\n");
+        return 3;
+    }
+    plat = vzb_new("VZGenericPlatformConfiguration");
+    ((vzb_msg_setb)vzb_send)(plat, vzb_sel("setNestedVirtualizationEnabled:"), 1);
+    fprintf(stderr, "vzboot: nested virtualization supported, enabled=%d\n",
+            (int)((vzb_msg_getb)vzb_send)(plat, vzb_sel("isNestedVirtualizationEnabled")));
+
+    boot = vzb_mp(vzb_m0(vzb_cls("VZLinuxBootLoader"), "alloc"), "initWithKernelURL:", vzb_url(argv[1]));
+    vzb_mp(boot, "setInitialRamdiskURL:", vzb_url(argv[2]));
+    vzb_mp(boot, "setCommandLine:", vzb_str(argv[3]));
+
+    cfg = vzb_new("VZVirtualMachineConfiguration");
+    vzb_mp(cfg, "setPlatform:", plat);
+    vzb_mp(cfg, "setBootLoader:", boot);
+    maxc = ((vzb_msg_getu)vzb_send)(vzb_cls("VZVirtualMachineConfiguration"), vzb_sel("maximumAllowedCPUCount"));
+    if (cpus < 1) cpus = 1;
+    if (cpus > maxc) cpus = maxc;
+    ((vzb_msg_setu)vzb_send)(cfg, vzb_sel("setCPUCount:"), cpus);
+    ((vzb_msg_setu)vzb_send)(cfg, vzb_sel("setMemorySize:"), mem);
+
+    out = vzb_m0(vzb_cls("NSFileHandle"), "fileHandleWithStandardOutput");
+    att = vzb_m0(vzb_cls("VZFileHandleSerialPortAttachment"), "alloc");
+    att = ((vzb_msg_pp)vzb_send)(att, vzb_sel("initWithFileHandleForReading:fileHandleForWriting:"), 0, out);
+    con = vzb_new("VZVirtioConsoleDeviceSerialPortConfiguration");
+    vzb_mp(con, "setAttachment:", att);
+    vzb_mp(cfg, "setSerialPorts:", vzb_arr1(con));
+    vzb_mp(cfg, "setEntropyDevices:", vzb_arr1(vzb_new("VZVirtioEntropyDeviceConfiguration")));
+
+    err = 0;
+    if (!((vzb_msg_errp)vzb_send)(cfg, vzb_sel("validateWithError:"), &err)) {
+        fprintf(stderr, "vzboot: invalid configuration: %s\n", vzb_desc(err));
+        return 2;
+    }
+    fprintf(stderr, "vzboot: cpus=%llu mem=%llu MiB timeout=%llus cmdline=%s\n",
+            ((vzb_msg_getu)vzb_send)(cfg, vzb_sel("CPUCount")), mem >> 20, tmo, argv[3]);
+
+    vzb_vmcfg = cfg;
+    vzb_queue = qcreate("vzboot.vm", 0); /* DISPATCH_QUEUE_SERIAL */
+    if (!vzb_queue) {
+        fprintf(stderr, "vzboot: dispatch_queue_create failed\n");
+        return 1;
+    }
+    vzb_sync(vzb_queue, 0, vzb_q_create);
+    if (!vzb_vm) {
+        fprintf(stderr, "vzboot: VZVirtualMachine init failed\n");
+        return 1;
+    }
+    vzb_sync(vzb_queue, 0, vzb_q_start);
+
+    deadline = sy_now_ms() + (long)tmo * 1000;
+    for (;;) {
+        if (sy_now_ms() >= deadline) {
+            fprintf(stderr, "vzboot: timeout after %llus, stopping guest\n", tmo);
+            exit(124);
+        }
+        sy_sleep_ms(100);
+        if (vzb_start_done == 1) {
+            vzb_start_done = 2;
+            if (vzb_start_err) {
+                fprintf(stderr, "vzboot: start failed: %s\n", vzb_desc(vzb_start_err));
+                exit(1);
+            }
+            fprintf(stderr, "vzboot: guest started\n");
+        }
+        vzb_sync(vzb_queue, 0, vzb_q_state);
+        if (vzb_state != last) {
+            fprintf(stderr, "vzboot: state=%ld\n", vzb_state);
+            last = vzb_state;
+        }
+        if (vzb_start_done != 2) continue;
+        if (vzb_state == 0) {
+            fprintf(stderr, "vzboot: guest stopped\n");
+            exit(0);
+        }
+        if (vzb_state == 3) {
+            fprintf(stderr, "vzboot: guest error (VZVirtualMachineStateError)\n");
+            exit(1);
+        }
+    }
+    return 0;
+}
