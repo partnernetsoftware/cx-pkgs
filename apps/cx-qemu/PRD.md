@@ -8,7 +8,7 @@ own repository `cx-qemu`.
 - Plan (why, architecture, phases V0-V6, constraints, decisions):
   [company-dev-hub `docs/products/cx-qemu-agent-workstation-and-ci-plan.md`](https://github.com/partnernetsoftware/company-dev-hub/blob/main/docs/products/cx-qemu-agent-workstation-and-ci-plan.md).
   This file does not repeat the plan; it tracks **where each target stands now**.
-- Agent contract for computer use: `apps/cx-qemu/COMPUTER-USE.md` (lands with PR #30).
+- Agent contract for computer use: [COMPUTER-USE.md](COMPUTER-USE.md).
 
 ## 1. The rule: one PR, one matrix update
 
@@ -51,13 +51,13 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | ⬜ cx-darwin arm64 | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 186/193 checks ([branch][cxdarwin]) |
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | 🟡 MCP on arm64, smoke 22/22 nested ([#43]) | ⬜ | ⬜ | 🟡 VZ screen + input via Apple VNC ([#34]) | 🟡 same VM as macOS arm64 |
 | Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent ([#34]); in-guest tree waits on Accessibility approval | 🟡 same VM as macOS arm64 |
-| Computer-use v2 (Unicode, clipboard, drag, recording) | 🟡 e2e on a KVM-accel guest in CI ([#30]) | ⬜ follows [#30] + [#43] | 🟡 agent: clipboard, Unicode type, paste ([#30]) | 🟡 agent, same as Win x64 ([#30]) | ⬜ v1 tools only ([#34]) | ⬜ same VM as macOS arm64 |
+| Computer-use v2 (Unicode, clipboard, drag, recording) | 🟡 [#30] merged; its KVM-accel desktop e2e passed on the PR, main run pending ([vm-kvm][vmkvm]) | ⬜ follows [#30] + [#43] | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); no Windows VM yet | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | ⬜ v1 tools only ([#34]) | ⬜ same VM as macOS arm64 |
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | 🟡 `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43]) | ⬜ | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
 | Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) | ⬜ | ⬜ | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]) | 🟡 same VM as macOS arm64 |
 | Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | 🟡 builds in CI, first boot under Hyper-V 12/12 ([#40]) | 🟡 builds, cannot boot yet ([#40]) | 🟡 APFS clone of the UTM bundle ([#34]) | 🟡 same image as macOS arm64 |
 | One-job GitHub runner | ✅ selftest on main ([cxq-runner][cxqr]) + e2e in a private test repo ([#45]) | 🟡 target profile ([#45]); board on HVF in [#24] | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix; cx-darwin covers checks meanwhile |
 
-Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, and landing the eight open
+Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, and landing the seven open
 PRs (section 6) so that 🟡 cells can turn ✅.
 
 ## 4. Cross support: host × guest
@@ -99,8 +99,8 @@ kernel (as Docker Desktop and `podman machine` do). Not in the plan's V0-V6 yet.
 
 ## 6. Priorities (reviewed 2026-12-18)
 
-1. **Land the open PRs before new features.** Eight cx-qemu PRs are open and several touch the
-   same files (`pc.cx`, `cqvirt.cx`, `cqmcp.cx`). Merge order: [#30] computer-use → [#43] arm64
+1. **Land the open PRs before new features.** Seven cx-qemu PRs are open and several touch the
+   same files (`pc.cx`, `cqvirt.cx`, `cqmcp.cx`). Merge order ([#30] done): [#43] arm64
    MCP/VNC → [#39] soft CPUs → [#24] HVF board → [#29] WHP machine → [#34] VZ/macOS → [#40]
    Windows images. Each merge turns its 🟡 cells ✅ in the same PR (section 1).
 2. **Windows x64 boot is the critical path** (two columns are all ⬜). Boot the [#40] image on
@@ -140,7 +140,7 @@ each stage.
 | arm64 MCP + VNC, nightly nested e2e | [#43] | Linux arm64 screen rows |
 | cx-darwin (macOS programs on Linux) | [branch][cxdarwin] | cross-target user mode |
 | WHP accelerator + x86 PC on WHP | [#29] | Windows host |
-| Computer-use v2 | [#30] | computer-use row |
+| Computer-use v2 | [#30] (merged) | computer-use row |
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
 | Windows images | [#40] | Windows image row |
