@@ -1,0 +1,405 @@
+/* Offline suite for apps/cxq-runner (run from the package root):
+ *   cx -run apps/cxq-runner/tests/check-cxq-runner.cx
+ *
+ * Builds cxq-runner and tests/fake-cx-qemu.cx (a stand-in VM that prints the guest markers), then:
+ *   jit       request body (given and default labels), a recorded 201 response parsed into a
+ *             0600 config file, a response without runner.id refused, nothing secret printed
+ *   initrd    BASE + zero pad + job archive, parsed back: both newc archives, the second at a
+ *             4-byte boundary, job/jitconfig 0600 with the config, job/policy (default, --policy)
+ *   dry-run   once: cmdline, cx-qemu argv (net, mac, append), policy, DNS from a resolv.conf,
+ *             no token printed, no file created; pool: one once line per slot
+ *   once      with the fake VM: ok / fail / nostart / timeout exit codes, facts rows (fields,
+ *             image sha256), the disk clone byte-equal to the golden image, job files deleted,
+ *             --keep-logs kept the console
+ *   pool      two slots, three jobs: three facts rows, clean stop
+ * No network, no KVM. Prints "CHECK_CXQ_RUNNER failed=N"; exit 0 iff N == 0. */
+#pragma cx use testx.check
+#pragma cx use vm.cpio
+#pragma cx use crypto.sha256
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.posix
+
+#define CK_FIX "apps/cxq-runner/tests/fixtures/"
+#define CK_CFG "RkFLRS1KSVQtQ09ORklHLWZvci10ZXN0cy1vbmx5LW5vdC1hLXJlYWwtcnVubmVyLWNyZWRlbnRpYWw="
+#define CK_TOKEN "ghp_NOTAREALTOKEN_cxqrunnercheck0123"
+#define CK_POLICY "repo octo/cxq-test\nevent push\nevent workflow_dispatch\nevent schedule\n"
+
+static char ck_dir[1024], ck_exe[1100], ck_fake[1100];
+static char ck_p[16][1100];
+static unsigned char ck_mem[65536];
+
+static const char *ck_path(int k, const char *rel) {
+    snprintf(ck_p[k], sizeof ck_p[k], "%s/%s", ck_dir, rel);
+    return ck_p[k];
+}
+
+static long ck_read(const char *path, unsigned char **out) {
+    int64_t n = 0;
+    *out = 0;
+    if (sy_read_file(path, out, &n, 64L << 20) < 0) return -1;
+    return (long)n;
+}
+
+static int ck_file_is(const char *path, const char *want) {
+    unsigned char *d;
+    long n = ck_read(path, &d);
+    int ok = n == (long)strlen(want) && !memcmp(d, want, (size_t)n);
+    if (d) mm_free(d);
+    return ok;
+}
+
+/* run cxq-runner with ARGS ('|'-separated) and optional environment additions */
+static int ck_run(const char *args, char **env) {
+    static char buf[4096];
+    static char *argv[64];
+    tk_cmd c;
+    int a = 0;
+    char *p = buf;
+    snprintf(buf, sizeof buf, "%s", args);
+    argv[a++] = ck_exe;
+    while (*p && a < 63) {
+        argv[a++] = p;
+        while (*p && *p != '|') p++;
+        if (*p) *p++ = 0;
+    }
+    argv[a] = 0;
+    tk_cmd_init(&c);
+    c.argv = argv;
+    c.env_add = env;
+    c.deadline_ms = 60000;
+    return tk_exec(&c);
+}
+
+/* ---- newc reader ---- */
+
+typedef struct { char name[128]; unsigned mode; long size; long data; } ck_ent;
+
+static unsigned ck_hex8(const unsigned char *p) {
+    unsigned v = 0;
+    int i;
+    for (i = 0; i < 8; i++) {
+        char c = (char)p[i];
+        v = v * 16 + (unsigned)(c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0');
+    }
+    return v;
+}
+
+/* Parse one newc archive at *OFF (after zero padding); entries into E (max 16). Count, or -1. */
+static int ck_newc(const unsigned char *b, long n, long *off, ck_ent *e, int max) {
+    long at = *off;
+    int k = 0;
+    while (at < n && b[at] == 0) at++;
+    if (at & 3) return -1;
+    *off = at;
+    for (;;) {
+        unsigned ns, fs;
+        if (at + 110 > n || memcmp(b + at, "070701", 6)) return -1;
+        ns = ck_hex8(b + at + 94);
+        fs = ck_hex8(b + at + 54);
+        if (ns < 2 || ns > 127 || at + 110 + ns > n) return -1;
+        if (k < max) {
+            memcpy(e[k].name, b + at + 110, ns);
+            e[k].mode = ck_hex8(b + at + 14);
+            e[k].size = fs;
+            e[k].data = (at + 110 + ns + 3) & ~3L;
+        }
+        if (!strcmp((const char *)b + at + 110, "TRAILER!!!")) { *off = (at + 110 + ns + 3) & ~3L; return k; }
+        k++;
+        at = (((at + 110 + ns + 3) & ~3L) + fs + 3) & ~3L;
+    }
+}
+
+static int ck_make_base(const char *path, int extra) {
+    vmc_buf b;
+    static const char init[] = "#!/bin/sh\necho base\n";
+    vmc_init(&b, ck_mem, sizeof ck_mem);
+    if (vmc_file(&b, "init", 0755, init, (long)sizeof init - 1) || vmc_dir(&b, "dev", 0755) || vmc_finish(&b)) return -1;
+    memset(ck_mem + b.n, 0, (size_t)extra);
+    return sy_write_file(path, ck_mem, b.n + extra, 0644) < 0 ? -1 : (int)(b.n + extra);
+}
+
+/* Check the job initrd at PATH: base archive (init, dev), then job/, job/jitconfig, job/policy. */
+static void ck_check_initrd(const char *path, const char *policy, const char *tag) {
+    unsigned char *d;
+    long n = ck_read(path, &d), off = 0, second;
+    ck_ent e[16];
+    char nm[96];
+    int k;
+    snprintf(nm, sizeof nm, "%s.read", tag);
+    if (!tk_ok(n > 0, nm)) return;
+    k = ck_newc(d, n, &off, e, 16);
+    snprintf(nm, sizeof nm, "%s.base-archive", tag);
+    tk_ok(k == 2 && !strcmp(e[0].name, "init") && !strcmp(e[1].name, "dev"), nm);
+    second = off;
+    k = ck_newc(d, n, &second, e, 16);
+    snprintf(nm, sizeof nm, "%s.second-archive-aligned", tag);
+    tk_ok(k == 3 && (second & 3) == 0 && off <= second, nm);
+    if (k == 3) {
+        snprintf(nm, sizeof nm, "%s.job-dir", tag);
+        tk_ok(!strcmp(e[0].name, "job") && e[0].mode == 040700, nm);
+        snprintf(nm, sizeof nm, "%s.jitconfig", tag);
+        tk_ok(!strcmp(e[1].name, "job/jitconfig") && e[1].mode == 0100600 && e[1].size == (long)strlen(CK_CFG) &&
+                  !memcmp(d + e[1].data, CK_CFG, strlen(CK_CFG)), nm);
+        snprintf(nm, sizeof nm, "%s.policy", tag);
+        tk_ok(!strcmp(e[2].name, "job/policy") && e[2].mode == 0100644 && e[2].size == (long)strlen(policy) &&
+                  !memcmp(d + e[2].data, policy, strlen(policy)), nm);
+    }
+    snprintf(nm, sizeof nm, "%s.ends-at-trailer", tag);
+    tk_ok(second == n, nm);
+    mm_free(d);
+}
+
+static int ck_count_prefix(const char *dir, const char *prefix) {
+    sy_dir_t d;
+    int n = 0;
+    if (sy_dir_open(&d, dir) < 0) return -1;
+    while (sy_dir_next(&d) > 0) if (!strncmp(d.name, prefix, strlen(prefix))) n++;
+    sy_dir_close(&d);
+    return n;
+}
+
+/* the facts row number ROW (0 = header) split into F (cap 12): field count */
+static int ck_facts_row(const char *path, int row, char f[12][128]) {
+    unsigned char *d;
+    long n = ck_read(path, &d), i = 0, j;
+    int r = 0, k = 0;
+    if (n <= 0) return -1;
+    while (i < n && r < row) { if (d[i] == '\n') r++; i++; }
+    if (i >= n) { mm_free(d); return -1; }
+    for (j = i; j <= n && k < 12; j++) {
+        if (j == n || d[j] == '\t' || d[j] == '\n') {
+            long m = j - i < 127 ? j - i : 127;
+            memcpy(f[k], d + i, (size_t)m);
+            f[k][m] = 0;
+            k++;
+            i = j + 1;
+            if (j == n || d[j] == '\n') break;
+        }
+    }
+    mm_free(d);
+    return k;
+}
+
+static int ck_count_lines(const char *path) {
+    unsigned char *d;
+    long n = ck_read(path, &d), i;
+    int c = 0;
+    if (n < 0) return -1;
+    for (i = 0; i < n; i++) if (d[i] == '\n') c++;
+    mm_free(d);
+    return c;
+}
+
+static int ck_make_golden(const char *path) {
+    int fd = sy_open_new(path, 0644);
+    long w;
+    if (fd < 0) return -1;
+    w = sy_pwrite(fd, "golden-sector", 13, 1L << 20);
+    w += sy_pwrite(fd, "tail", 4, (3L << 20) + 100);
+    sy_truncate(fd, 4L << 20);
+    sy_close(fd);
+    return w == 17 ? 0 : -1;
+}
+
+static void ck_jit(void) {
+    struct { long dummy; } u;
+    sy_stat_t st;
+    char args[2048];
+    (void)u;
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n1|--label|cxq-runner|--label|cxq-linux-x64|--dry-run",
+             ck_p[1]);
+    tk_ok(ck_run(args, 0) == 0 &&
+              tk_line(tk_out(), "jit-body: {\"name\":\"n1\",\"runner_group_id\":1,\"labels\":[\"cxq-runner\",\"cxq-linux-x64\"],\"work_folder\":\"_work\"}") &&
+              tk_line(tk_out(), "jit: POST https://api.github.com/repos/octo/cxq-test/actions/runners/generate-jitconfig"),
+          "jit.body");
+    tk_ok(!tk_has(tk_out(), CK_TOKEN) && !tk_has(tk_err(), CK_TOKEN), "jit.dry-run-no-token");
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n2|--dry-run", ck_p[1]);
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "\"labels\":[\"cxq-runner\",\"cxq-linux-"), "jit.default-labels");
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n3|--label|bad\"label|--dry-run", ck_p[1]);
+    tk_ok(ck_run(args, 0) == 2, "jit.label-refused");
+    tk_ok(ck_run("jit|--repo|not-a-repo|--token-file|x|--name|n|--dry-run", 0) == 2, "jit.repo-refused");
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n1|--jit-response|" CK_FIX "generate-jitconfig-201.txt|--out|%s",
+             ck_p[1], ck_path(2, "cfg"));
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "id=31337"), "jit.parse-201");
+    tk_ok(ck_file_is(ck_p[2], CK_CFG), "jit.config-written");
+    tk_ok(sy_stat(ck_p[2], &st) == 0 && (st.mode & 0777) == 0600, "jit.config-0600");
+    tk_ok(!tk_has(tk_out(), CK_CFG) && !tk_has(tk_err(), CK_CFG), "jit.config-not-printed");
+    snprintf(args, sizeof args, "jit|--repo|octo/cxq-test|--token-file|%s|--name|n1|--jit-response|" CK_FIX "generate-jitconfig-bad.txt|--out|%s",
+             ck_p[1], ck_path(3, "cfg-bad"));
+    tk_ok(ck_run(args, 0) == 3 && tk_has(tk_err(), "runner.id") && sy_exists(ck_p[3]) != 1, "jit.bad-response");
+    tk_ok(ck_run("remove|--repo|octo/cxq-test|--token-file|x|--id|77|--dry-run", 0) == 0 &&
+              tk_line(tk_out(), "remove: DELETE https://api.github.com/repos/octo/cxq-test/actions/runners/77"),
+          "remove.dry-run");
+}
+
+static void ck_initrd(void) {
+    char args[2048];
+    int n0 = ck_make_base(ck_path(4, "base.cpio"), 0);
+    int n1 = ck_make_base(ck_path(5, "base-odd.cpio"), 6);
+    tk_ok(n0 > 0 && (n0 & 3) == 0 && n1 == n0 + 6, "initrd.bases");
+    snprintf(args, sizeof args, "initrd|--initrd|%s|--jitconfig-file|%s|--repo|octo/cxq-test|--out|%s", ck_p[4], ck_p[2],
+             ck_path(6, "job0.cpio"));
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "+ pad 0 +"), "initrd.aligned-run");
+    ck_check_initrd(ck_p[6], CK_POLICY, "initrd.aligned");
+    snprintf(args, sizeof args, "initrd|--initrd|%s|--jitconfig-file|%s|--repo|octo/cxq-test|--out|%s", ck_p[5], ck_p[2],
+             ck_path(7, "job1.cpio"));
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "+ pad 2 +"), "initrd.padded-run");
+    ck_check_initrd(ck_p[7], CK_POLICY, "initrd.padded");
+    tk_write(ck_dir, "policy.txt", "repo octo/other\nevent push\n");
+    snprintf(args, sizeof args, "initrd|--initrd|%s|--jitconfig-file|%s|--repo|octo/cxq-test|--policy|%s|--out|%s", ck_p[4], ck_p[2],
+             ck_path(8, "policy.txt"), ck_path(9, "job2.cpio"));
+    tk_ok(ck_run(args, 0) == 0, "initrd.policy-run");
+    ck_check_initrd(ck_p[9], "repo octo/other\nevent push\n", "initrd.policy");
+    snprintf(args, sizeof args, "initrd|--initrd|%s|--jitconfig-file|%s|--repo|octo/cxq-test|--out|%s", ck_p[4], ck_p[2], ck_p[6]);
+    tk_ok(ck_run(args, 0) == 2, "initrd.no-overwrite");
+}
+
+/* the common once arguments, into OUT */
+static void ck_once_args(char *out, long cap, const char *extra) {
+    snprintf(out, (size_t)cap,
+             "once|--repo|octo/cxq-test|--jitconfig-file|%s|--kernel|%s/bzImage|--initrd|%s|--rootfs|%s/img/golden.img|"
+             "--tap|cxq3|--slot|3|--timeout|900|--mem|1024|--resolv-conf|%s|--cx-qemu|%s|--facts|%s%s",
+             ck_p[2], ck_dir, ck_p[4], ck_dir, ck_p[10], ck_fake, ck_p[11], extra);
+}
+
+static void ck_dry(void) {
+    char args[4096];
+    int before = ck_count_prefix(ck_dir, ""), before_img = ck_count_prefix(ck_p[12], "");
+    snprintf(args, sizeof args,
+             "once|--repo|octo/cxq-test|--token-file|%s|--kernel|%s/bzImage|--initrd|%s|--rootfs|%s/img/golden.img|"
+             "--tap|cxq3|--slot|3|--timeout|900|--mem|1024|--resolv-conf|%s|--facts|%s|--dry-run",
+             ck_p[1], ck_dir, ck_p[4], ck_dir, ck_p[10], ck_p[11]);
+    tk_ok(ck_run(args, 0) == 0, "dry.once-rc");
+    tk_ok(tk_line(tk_out(), "cmdline: console=ttyS0 reboot=k panic=-1 cxq.ip=10.77.3.2/24 cxq.gw=10.77.3.1 cxq.dns=10.9.8.7 cxq.timeout=900"),
+          "dry.cmdline");
+    tk_ok(tk_has(tk_out(), "exec: cx-qemu run --kernel ") && tk_has(tk_out(), " --net tap:cxq3,mac=52:54:00:77:00:03 --mem 1024 --timeout 1020 --append 'console=ttyS0 "),
+          "dry.exec");
+    tk_ok(tk_line(tk_out(), "  repo octo/cxq-test") && tk_line(tk_out(), "  event push") &&
+              tk_line(tk_out(), "  event workflow_dispatch") && tk_line(tk_out(), "  event schedule"),
+          "dry.policy-default");
+    tk_ok(tk_has(tk_out(), "\"labels\":[\"cxq-runner\",\"cxq-linux-") && tk_has(tk_out(), "job/jitconfig 0600"), "dry.plan-lines");
+    tk_ok(!tk_has(tk_out(), CK_TOKEN) && !tk_has(tk_err(), CK_TOKEN), "dry.no-token");
+    tk_ok(ck_count_prefix(ck_dir, "") == before && ck_count_prefix(ck_p[12], "") == before_img && sy_exists(ck_p[11]) != 1,
+          "dry.no-files");
+    snprintf(args, sizeof args,
+             "once|--repo|octo/cxq-test|--token-file|%s|--kernel|k|--initrd|i|--rootfs|r|--tap|cxq3|--slot|10|"
+             "--resolv-conf|%s/nonexistent|--dry-run", ck_p[1], ck_dir);
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "cxq.dns=1.1.1.1 ") && tk_has(tk_out(), "mac=52:54:00:77:00:0a"), "dry.dns-fallback");
+    tk_ok(ck_run("once|--repo|octo/cxq-test|--token-file|t|--kernel|k|--initrd|i|--rootfs|r|--tap|cxq3|--dry-run", 0) == 2,
+          "dry.missing-slot");
+    tk_ok(ck_run("once|--repo|octo/cxq-test|--token-file|t|--kernel|k|--initrd|i|--rootfs|r|--tap|cxq3|--slot|1|--timeout|59|--dry-run", 0) == 2,
+          "dry.timeout-range");
+    snprintf(args, sizeof args,
+             "pool|--slots|2|--repo|octo/cxq-test|--token-file|%s|--kernel|k|--initrd|i|--rootfs|r|--dry-run", ck_p[1]);
+    tk_ok(ck_run(args, 0) == 0 && tk_has(tk_out(), "slot 1: ") && tk_has(tk_out(), " once --repo octo/cxq-test") &&
+              tk_has(tk_out(), "--tap cxq1 --slot 1") && tk_has(tk_out(), "--tap cxq2 --slot 2"),
+          "dry.pool");
+}
+
+static void ck_once(void) {
+    static char e_ok[4][1200], e_mode[4][64];
+    char *env[6];
+    char args[4096], f[12][128], sha[65], nm[64];
+    unsigned char *g = 0, *c = 0;
+    long gn, cn;
+    int i;
+    static const char *modes[4] = {"ok", "fail", "nostart", "timeout"};
+    static const int want_rc[4] = {0, 1, 1, 124};
+    static const char *want_guest[4] = {"0", "7", "", "timeout"};
+    gn = ck_read(ck_p[13], &g);
+    cs_sha256_hex(g, gn, sha);
+    snprintf(e_ok[0], sizeof e_ok[0], "CXQ_FAKE_ARGV=%s/fake-argv", ck_dir);
+    snprintf(e_ok[1], sizeof e_ok[1], "CXQ_FAKE_INITRD=%s/fake-initrd", ck_dir);
+    snprintf(e_ok[2], sizeof e_ok[2], "CXQ_FAKE_DISK=%s/fake-disk", ck_dir);
+    for (i = 0; i < 4; i++) {
+        snprintf(e_mode[i], sizeof e_mode[i], "CXQ_FAKE_MODE=%s", modes[i]);
+        env[0] = e_mode[i]; env[1] = e_ok[0]; env[2] = e_ok[1]; env[3] = e_ok[2]; env[4] = 0;
+        if (i == 2) {   /* nostart: a token-free run that knows its runner id (offline response) */
+            snprintf(args, sizeof args,
+                     "once|--repo|octo/cxq-test|--jit-response|" CK_FIX "generate-jitconfig-201.txt|--kernel|%s/bzImage|"
+                     "--initrd|%s|--rootfs|%s/img/golden.img|--tap|cxq3|--slot|3|--timeout|900|--resolv-conf|%s|"
+                     "--cx-qemu|%s|--facts|%s",
+                     ck_dir, ck_p[4], ck_dir, ck_p[10], ck_fake, ck_p[11]);
+        } else ck_once_args(args, sizeof args, i == 0 ? "|--keep-logs|" : "");
+        if (i == 0) { size_t l = strlen(args); snprintf(args + l, sizeof args - l, "%s/logs", ck_dir); }
+        snprintf(nm, sizeof nm, "once.%s.rc", modes[i]);
+        tk_ok(ck_run(args, env) == want_rc[i], nm);
+        snprintf(nm, sizeof nm, "once.%s.facts-row", modes[i]);
+        tk_ok(ck_facts_row(ck_p[11], i + 1, f) == 9 && atol(f[0]) > 1700000000L && !strcmp(f[1], "octo/cxq-test") &&
+                  !strcmp(f[2], "3") && !strncmp(f[3], "cxq-3-", 6) && f[5][0] && !strcmp(f[6], want_guest[i]) &&
+                  atoi(f[7]) == (i == 2 ? 1 : 0) && !strcmp(f[8], sha) && (i == 2 ? f[4][0] == 0 : f[4][0] != 0),
+              nm);
+        snprintf(nm, sizeof nm, "once.%s.cleaned", modes[i]);
+        tk_ok(ck_count_prefix(ck_p[12], ".cxq-job-") == 0 && ck_count_prefix(sy_tmpdir(), "cxq-job-") == 0, nm);
+        if (i == 0) {
+            tk_ok(ck_facts_row(ck_p[11], 0, f) == 9 && !strcmp(f[0], "time") && !strcmp(f[8], "image_sha256"), "once.facts-header");
+            tk_ok(tk_has(tk_out(), "start=seen") && tk_has(tk_out(), "log kept: "), "once.ok.output");
+            tk_ok(ck_count_prefix(ck_path(14, "logs"), "") == 1, "once.ok.log-kept");
+            ck_check_initrd(ck_path(15, "fake-initrd"), CK_POLICY, "once.ok.initrd");
+            cn = ck_read(ck_path(15, "fake-disk"), &c);
+            tk_ok(cn == gn && c && !memcmp(c, g, (size_t)gn), "once.ok.disk-clone");
+            if (c) mm_free(c);
+            tk_ok(ck_file_is(ck_path(15, "fake-argv"), "") == 0 && tk_has(tk_out(), "--net tap:cxq3,mac=52:54:00:77:00:03"),
+                  "once.ok.argv");
+            {
+                unsigned char *a;
+                long an = ck_read(ck_p[15], &a);
+                tk_ok(an > 0 && tk_line((const char *)a, "console=ttyS0 reboot=k panic=-1 cxq.ip=10.77.3.2/24 cxq.gw=10.77.3.1 cxq.dns=10.9.8.7 cxq.timeout=900") &&
+                          tk_line((const char *)a, "--disk") && tk_line((const char *)a, "--initrd"),
+                      "once.ok.append");
+                if (a) mm_free(a);
+            }
+        }
+        if (i == 2) tk_ok(tk_has(tk_out(), "runner 31337 never started; DELETE skipped"), "once.nostart.cleanup-note");
+        if (i == 2) tk_ok(tk_line(tk_out(), "vm: guest reported CXQ-RUNNER-ERROR step=job what=/job/jitconfig: empty or not one line"), "once.nostart.guest-error");
+        tk_ok(!tk_has(tk_out(), CK_CFG) && !tk_has(tk_err(), CK_CFG), i == 0 ? "once.ok.no-config-printed" : i == 1 ? "once.fail.no-config-printed" : i == 2 ? "once.nostart.no-config-printed" : "once.timeout.no-config-printed");
+    }
+    mm_free(g);
+}
+
+static void ck_pool(void) {
+    static char e_mode[64];
+    char *env[2];
+    char args[4096], f[12][128];
+    int i, ok = 1;
+    sy_unlink(ck_p[11]);
+    snprintf(e_mode, sizeof e_mode, "CXQ_FAKE_MODE=ok");
+    env[0] = e_mode; env[1] = 0;
+    snprintf(args, sizeof args,
+             "pool|--slots|2|--jobs|3|--repo|octo/cxq-test|--jitconfig-file|%s|--kernel|%s/bzImage|--initrd|%s|"
+             "--rootfs|%s/img/golden.img|--resolv-conf|%s|--cx-qemu|%s|--facts|%s",
+             ck_p[2], ck_dir, ck_p[4], ck_dir, ck_p[10], ck_fake, ck_p[11]);
+    tk_ok(ck_run(args, env) == 0 && tk_has(tk_out(), "pool: stopped after 3 jobs"), "pool.run");
+    tk_ok(ck_count_lines(ck_p[11]) == 4, "pool.facts-rows");
+    for (i = 1; i <= 3; i++)
+        ok &= ck_facts_row(ck_p[11], i, f) == 9 && (!strcmp(f[2], "1") || !strcmp(f[2], "2")) && !strcmp(f[6], "0");
+    tk_ok(ok, "pool.facts-slots");
+    tk_ok(ck_count_prefix(ck_p[12], ".cxq-job-") == 0, "pool.cleaned");
+}
+
+int main(void) {
+    tk_begin("cxq-runner.");
+    if (!tk_ok(tk_scratch("cxqr", ck_dir, sizeof ck_dir) == 0, "scratch")) return tk_end("CHECK_CXQ_RUNNER", 0);
+    snprintf(ck_exe, sizeof ck_exe, "%s/cxq-runner", ck_dir);
+    snprintf(ck_fake, sizeof ck_fake, "%s/fake-cx-qemu", ck_dir);
+    if (!tk_ok(tk_build("apps/cxq-runner/cxq-runner.cx", ck_exe) == 0, "build")) return tk_end("CHECK_CXQ_RUNNER", 0);
+    if (!tk_ok(tk_build("apps/cxq-runner/tests/fake-cx-qemu.cx", ck_fake) == 0, "build-fake")) return tk_end("CHECK_CXQ_RUNNER", 0);
+    tk_write(ck_dir, "token", CK_TOKEN "\n");
+    ck_path(1, "token");
+    tk_write(ck_dir, "resolv.conf", "# systemd-resolved upstream\nnameserver 127.0.0.53\nnameserver 10.9.8.7\nnameserver 10.9.8.8\n");
+    ck_path(10, "resolv.conf");
+    ck_path(11, "facts.tsv");
+    ck_path(12, "img");
+    sy_mkdir_all(ck_p[12], 0755);
+    ck_path(13, "img/golden.img");
+    tk_ok(ck_make_golden(ck_p[13]) == 0, "golden");
+    ck_jit();
+    ck_initrd();
+    ck_dry();
+    ck_once();
+    ck_pool();
+    return tk_end("CHECK_CXQ_RUNNER", 0);
+}

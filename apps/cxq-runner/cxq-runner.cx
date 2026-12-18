@@ -1,0 +1,1090 @@
+/* apps/cxq-runner/cxq-runner.cx -- host orchestrator for ephemeral GitHub Actions runners in cx-qemu VMs.
+ *
+ * One VM per job: the host asks GitHub for a one-job JIT runner config, clones the golden disk,
+ * appends the config and a fork-guard policy to the guest initramfs, boots the VM with cx-qemu,
+ * waits for the guest's exit marker, deletes the per-job files and appends one facts row.
+ * The host credential never enters the VM; only the one-job JIT config does.
+ *
+ *   cxq-runner jit --repo OWNER/NAME --token-file F --name N --label L [--label L]... [--out FILE]
+ *   cxq-runner remove --repo OWNER/NAME --token-file F --id ID
+ *   cxq-runner once (--repo R --token-file F | --jitconfig-file F) [--label L]... --kernel BZIMAGE
+ *              --initrd BASE.cpio --rootfs GOLDEN.img --tap NAME --slot K [--mem MB] [--timeout SEC]
+ *              [--policy FILE] [--facts FILE] [--keep-logs DIR] [--cx-qemu PATH] [--dry-run]
+ *   cxq-runner pool --slots N [--tap-prefix P] [--jobs M] ...once options without --slot/--tap...
+ *   cxq-runner initrd --initrd BASE.cpio --jitconfig-file F --repo R [--policy FILE] --out FILE
+ *
+ * Common options: --ca-file PEM (trust roots; default: the system bundle from sys.roots),
+ * --jit-response FILE (offline: take FILE as the 201 body of generate-jitconfig; no network),
+ * --name N, --dns IP (guest resolver; default: the first non-loopback nameserver of --resolv-conf
+ * FILE, default /run/systemd/resolve/resolv.conf, else 1.1.1.1).
+ *
+ * Exit status: 0 done (once: the guest reported rc=0); 1 the guest reported a failure or no exit
+ * marker; 2 usage or host error; 3 GitHub API error; 124 the guest or the VM timed out;
+ * 130 once was stopped by SIGINT/SIGTERM (the VM is killed, the job files are still deleted).
+ * The token and the JIT config are never printed. README.md beside this file has the details. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.sysinfo
+#pragma cx use sys.syscall
+#pragma cx use sys.sigwatch
+#pragma cx use sys.roots
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use json.json
+#pragma cx use crypto.sha256
+#pragma cx use http.httpc
+#pragma cx use http.httperr
+#pragma cx use vm.cpio
+
+enum {
+    CQR_MAXLAB = 16,
+    CQR_PATH = 1024,
+    CQR_CFG_CAP = 64 * 1024,     /* encoded JIT config: a few KiB in practice */
+    CQR_POLICY_CAP = 16 * 1024,
+    CQR_RESP_CAP = 256 * 1024,
+    CQR_CPIO_CAP = 128 * 1024,
+    CQR_COPY_BUF = 1024 * 1024,
+    CQR_ZERO_BLK = 64 * 1024,
+    CQR_MAXSLOTS = 64,
+    CQR_VM_MARGIN = 120          /* cx-qemu --timeout = job timeout + this: boot, and the guest's own
+                                    CXQ-RUNNER-TIMEOUT report and halt come first */
+};
+
+#define CQR_API "https://api.github.com"
+#define CQR_FACTS_HEADER "time\trepo\tslot\trunner\tboot_to_start_s\ttotal_s\tguest_rc\tcxqemu_rc\timage_sha256\n"
+
+typedef struct {
+    const char *cmd;
+    const char *repo, *token_file, *jit_file, *jit_response, *name, *out, *ca_file;
+    const char *labels[CQR_MAXLAB];
+    int nlabels;
+    const char *kernel, *initrd, *rootfs, *tap, *policy, *facts, *keep_logs, *cxqemu, *dns;
+    const char *image_sha, *tap_prefix, *id, *resolv;
+    int slot, slots, jobs, dry_run;
+    long mem, timeout;
+} cqr_opts;
+
+static cqr_opts cqr_o;
+static char cqr_cfg[CQR_CFG_CAP];          /* the JIT config: secret, wiped before exit */
+static long cqr_cfg_n;
+static char cqr_token[4096];               /* the host credential: secret, wiped before exit */
+static char cqr_resp[CQR_RESP_CAP];
+static char cqr_auth[4200];
+static unsigned char cqr_copybuf[CQR_COPY_BUF];
+static unsigned char cqr_cpio[CQR_CPIO_CAP];
+static char cqr_policy_buf[CQR_POLICY_CAP];
+static char cqr_lab_default[2][32];
+
+static void cqr_wipe(void) {
+    memset(cqr_cfg, 0, sizeof cqr_cfg);
+    memset(cqr_token, 0, sizeof cqr_token);
+    memset(cqr_auth, 0, sizeof cqr_auth);
+    memset(cqr_resp, 0, sizeof cqr_resp);
+    cqr_cfg_n = 0;
+}
+
+static int cqr_usage(void) {
+    sy_eprintf(
+        "usage: cxq-runner jit --repo OWNER/NAME --token-file F --name N --label L [--label L]... [--out FILE]\n"
+        "       cxq-runner remove --repo OWNER/NAME --token-file F --id ID\n"
+        "       cxq-runner once (--repo R --token-file F | --jitconfig-file F) [--label L]... --kernel BZIMAGE\n"
+        "                  --initrd BASE.cpio --rootfs GOLDEN.img --tap NAME --slot K [--mem MB] [--timeout SEC]\n"
+        "                  [--policy FILE] [--facts FILE] [--keep-logs DIR] [--cx-qemu PATH] [--dry-run]\n"
+        "       cxq-runner pool --slots N [--tap-prefix P] [--jobs M] [once options without --slot/--tap]\n"
+        "       cxq-runner initrd --initrd BASE.cpio --jitconfig-file F --repo R [--policy FILE] --out FILE\n"
+        "options: --ca-file PEM, --jit-response FILE (offline), --name N, --dns IP, --resolv-conf FILE\n");
+    return 2;
+}
+
+/* ---- small text helpers ---- */
+
+static int cqr_ident_ok(const char *s, int slash) {
+    long i, n = s ? (long)strlen(s) : 0, slashes = 0;
+    if (n < 1 || n > 200) return 0;
+    for (i = 0; i < n; i++) {
+        char c = s[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.') continue;
+        if (c == '/' && slash && i > 0 && i < n - 1) { slashes++; continue; }
+        return 0;
+    }
+    return slash ? slashes == 1 : 1;
+}
+
+static int cqr_numarg(const char *s, long lo, long hi, long *out) {
+    char *e = 0;
+    long v;
+    if (!s || !*s) return -1;
+    v = strtol(s, &e, 10);
+    if (!e || *e || v < lo || v > hi) return -1;
+    *out = v;
+    return 0;
+}
+
+/* Append S to OUT (cap), quoted for a shell reader when it holds anything unusual. */
+static void cqr_qcat(char *out, long cap, const char *s) {
+    long n = (long)strlen(out), i;
+    int plain = s[0] != 0;
+    for (i = 0; s[i]; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              strchr("-_./:=,@+%", c))) plain = 0;
+    }
+    if (n && n < cap - 1) out[n++] = ' ';
+    if (!plain && n < cap - 1) out[n++] = '\'';
+    for (i = 0; s[i] && n < cap - 4; i++) {
+        if (s[i] == '\'' && !plain) { memcpy(out + n, "'\\''", 4); n += 4; continue; }
+        out[n++] = s[i];
+    }
+    if (!plain && n < cap - 1) out[n++] = '\'';
+    out[n < cap ? n : cap - 1] = 0;
+}
+
+static void cqr_print_argv(const char *tag, char **argv) {
+    static char line[8192];
+    int i;
+    line[0] = 0;
+    for (i = 0; argv[i]; i++) cqr_qcat(line, sizeof line, argv[i]);
+    printf("%s%s\n", tag, line);
+}
+
+/* Read a small file into BUF (NUL-terminated); its length, or -errno / -E2BIG. */
+static long cqr_slurp(const char *path, char *buf, long cap) {
+    unsigned char *d = 0;
+    int64_t n = 0;
+    int rc = sy_read_file(path, &d, &n, cap - 1);
+    if (rc < 0) return rc;
+    if (n >= cap) { mm_free(d); return -E2BIG; }
+    memcpy(buf, d, (size_t)n);
+    buf[n] = 0;
+    memset(d, 0, (size_t)n);
+    mm_free(d);
+    return (long)n;
+}
+
+static long cqr_trim(char *s, long n) {
+    long a = 0;
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    while (a < n && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
+    if (a) memmove(s, s + a, (size_t)(n - a));
+    s[n - a] = 0;
+    return n - a;
+}
+
+/* ---- GitHub API ---- */
+
+static int cqr_load_token(void) {
+    long n = cqr_slurp(cqr_o.token_file, cqr_token, sizeof cqr_token);
+    long i;
+    if (n < 0) { sy_eprintf("cxq-runner: --token-file: %s\n", strerror((int)-n)); return -1; }
+    n = cqr_trim(cqr_token, n);
+    if (n < 8) { sy_eprintf("cxq-runner: --token-file: no token in the file\n"); return -1; }
+    for (i = 0; i < n; i++)
+        if (cqr_token[i] <= ' ' || cqr_token[i] > '~') { sy_eprintf("cxq-runner: --token-file: token holds a space or control byte\n"); return -1; }
+    return 0;
+}
+
+/* The generate-jitconfig request body. Length, or -1. */
+long cqr_jit_body(const char *name, const char *const *labels, int nlabels, char *out, long cap) {
+    js_val *o = js_mk_obj(), *a = js_mk_arr();
+    long n = -1;
+    int i, bad = !o || !a;
+    if (!bad) bad |= js_obj_set(o, "name", js_mk_str(name, -1)) != 0;
+    if (!bad) bad |= js_obj_set(o, "runner_group_id", js_mk_num(1)) != 0;
+    for (i = 0; !bad && i < nlabels; i++) bad |= js_arr_push(a, js_mk_str(labels[i], -1)) != 0;
+    if (!bad) { bad |= js_obj_set(o, "labels", a) != 0; if (!bad) a = 0; }
+    if (!bad) bad |= js_obj_set(o, "work_folder", js_mk_str("_work", -1)) != 0;
+    if (!bad) n = js_emit(o, (unsigned char *)out, cap - 1);
+    if (n >= 0 && n < cap) out[n] = 0; else n = -1;
+    if (a) js_free(a);
+    if (o) js_free(o);
+    return n;
+}
+
+/* A generate-jitconfig 201 body: the encoded config into CFG (cap), the runner id into *ID.
+   Length of the config, or -1 (MSG says why, never quoting the config). */
+long cqr_jit_parse(const char *body, long n, char *cfg, long cap, long *id, char *msg, long mcap) {
+    char perr[128];
+    js_val *root = js_parse(body, n, perr, sizeof perr);
+    js_val *enc, *rid;
+    long len;
+    double d;
+    if (!root) { snprintf(msg, (size_t)mcap, "response is not JSON (%s)", perr); return -1; }
+    enc = js_get(root, "encoded_jit_config");
+    rid = js_path(root, "runner.id");
+    if (js_kind(enc) != JS_STR || js_str_len(enc) < 1 || js_str_len(enc) >= cap) {
+        snprintf(msg, (size_t)mcap, "response has no usable encoded_jit_config");
+        js_free(root);
+        return -1;
+    }
+    d = js_num(rid);
+    if (js_kind(rid) != JS_NUM || d < 1 || d > 9.0e15 || d != (double)(long)d) {
+        snprintf(msg, (size_t)mcap, "response has no runner.id");
+        js_free(root);
+        return -1;
+    }
+    len = js_str_len(enc);
+    memcpy(cfg, js_str(enc), (size_t)len);
+    cfg[len] = 0;
+    *id = (long)d;
+    memset((char *)js_str(enc), 0, (size_t)len);   /* the tree's copy of the secret */
+    js_free(root);
+    return len;
+}
+
+/* One API call. *STATUS gets the HTTP status, the body goes to cqr_resp (NUL-terminated).
+   0, or -1 after a message (transport and TLS errors; never the token). */
+static int cqr_api(const char *method, const char *url, const char *body, long blen, int *status, long *rlen) {
+    HcReq q;
+    HcResp r;
+    char err[256];
+    const char *hdrs[5];
+    int rc, nh = 0;
+    const char *ca = cqr_o.ca_file ? cqr_o.ca_file : sy_sys_roots_bundle();
+    if (!ca) {
+        sy_eprintf("cxq-runner: no system CA bundle found (sys.roots); pass --ca-file PEM\n");
+        return -1;
+    }
+    if (snprintf(cqr_auth, sizeof cqr_auth, "Authorization: Bearer %s", cqr_token) >= (int)sizeof cqr_auth) return -1;
+    hdrs[nh++] = cqr_auth;
+    hdrs[nh++] = "Accept: application/vnd.github+json";
+    hdrs[nh++] = "X-GitHub-Api-Version: 2022-11-28";
+    hdrs[nh++] = "User-Agent: cxq-runner";
+    if (body) hdrs[nh++] = "Content-Type: application/json";
+    memset(&q, 0, sizeof q);
+    q.method = method;
+    q.url = url;
+    q.hdrs = hdrs;
+    q.nhdrs = nh;
+    q.body = body;
+    q.body_len = body ? blen : 0;
+    q.conn_ms = 10000;
+    q.hdr_ms = 30000;
+    q.max_body = CQR_RESP_CAP - 1;
+    q.ca_pem_path = ca;
+    rc = hc_do(&q, &r, err, sizeof err);
+    memset(cqr_auth, 0, sizeof cqr_auth);
+    if (rc != 0) {
+        sy_eprintf("cxq-runner: %s %s: %s (%d)\n", method, url, err[0] ? err : hc_strerror(rc), rc);
+        return -1;
+    }
+    *status = r.status;
+    *rlen = r.body_len < CQR_RESP_CAP ? r.body_len : CQR_RESP_CAP - 1;
+    if (*rlen > 0) memcpy(cqr_resp, r.body, (size_t)*rlen);
+    cqr_resp[*rlen] = 0;
+    if (r.body) memset(r.body, 0, (size_t)r.body_len);
+    hc_resp_free(&r);
+    return 0;
+}
+
+/* The "message" field of an error body, for the operator (GitHub error bodies hold no secret). */
+static void cqr_api_fail(const char *what, int status, long rlen) {
+    js_val *root = js_parse(cqr_resp, rlen, 0, 0);
+    const char *m = js_str(js_get(root, "message"));
+    sy_eprintf("cxq-runner: %s: HTTP %d%s%s\n", what, status, m ? ": " : "", m ? m : "");
+    if (root) js_free(root);
+}
+
+static void cqr_jit_url(char *url, long cap) {
+    snprintf(url, (size_t)cap, CQR_API "/repos/%s/actions/runners/generate-jitconfig", cqr_o.repo);
+}
+
+/* Get a JIT config into cqr_cfg: from --jitconfig-file, --jit-response or the API. 0, 2 or 3. */
+static int cqr_get_jit(const char *name, long *id) {
+    static char body[4096], url[512], msg[160];
+    long blen, rlen = 0;
+    int status = 0;
+    *id = 0;
+    if (cqr_o.jit_file) {
+        long n = cqr_slurp(cqr_o.jit_file, cqr_cfg, sizeof cqr_cfg);
+        if (n < 0) { sy_eprintf("cxq-runner: --jitconfig-file: %s\n", strerror((int)-n)); return 2; }
+        cqr_cfg_n = cqr_trim(cqr_cfg, n);
+        if (cqr_cfg_n < 1) { sy_eprintf("cxq-runner: --jitconfig-file is empty\n"); return 2; }
+        return 0;
+    }
+    blen = cqr_jit_body(name, cqr_o.labels, cqr_o.nlabels, body, sizeof body);
+    if (blen < 0) { sy_eprintf("cxq-runner: cannot build the request body\n"); return 2; }
+    if (cqr_o.jit_response) {
+        long n = cqr_slurp(cqr_o.jit_response, cqr_resp, sizeof cqr_resp);
+        if (n < 0) { sy_eprintf("cxq-runner: --jit-response: %s\n", strerror((int)-n)); return 2; }
+        rlen = n;
+        status = 201;
+    } else {
+        if (cqr_load_token() < 0) return 2;
+        cqr_jit_url(url, sizeof url);
+        if (cqr_api("POST", url, body, blen, &status, &rlen) < 0) return 3;
+    }
+    if (status != 201) { cqr_api_fail("generate-jitconfig", status, rlen); return 3; }
+    cqr_cfg_n = cqr_jit_parse(cqr_resp, rlen, cqr_cfg, sizeof cqr_cfg, id, msg, sizeof msg);
+    memset(cqr_resp, 0, (size_t)rlen);
+    if (cqr_cfg_n < 0) { sy_eprintf("cxq-runner: generate-jitconfig: %s\n", msg); cqr_cfg_n = 0; return 3; }
+    return 0;
+}
+
+/* DELETE /repos/R/actions/runners/ID. 0 or 3. */
+static int cqr_delete_runner(long id) {
+    char url[512];
+    long rlen = 0;
+    int status = 0;
+    if (!cqr_token[0] && cqr_load_token() < 0) return 2;
+    snprintf(url, sizeof url, CQR_API "/repos/%s/actions/runners/%ld", cqr_o.repo, id);
+    if (cqr_api("DELETE", url, 0, 0, &status, &rlen) < 0) return 3;
+    if (status != 204) { cqr_api_fail("remove runner", status, rlen); return 3; }
+    printf("removed runner %ld from %s\n", id, cqr_o.repo);
+    return 0;
+}
+
+static void cqr_default_labels(void) {
+    const char *a = sy_arch_name();
+    if (cqr_o.nlabels) return;
+    snprintf(cqr_lab_default[0], sizeof cqr_lab_default[0], "cxq-runner");
+    snprintf(cqr_lab_default[1], sizeof cqr_lab_default[1], "cxq-linux-%s",
+             a && !strcmp(a, "x86_64") ? "x64" : a && !strcmp(a, "aarch64") ? "arm64" : a ? a : "unknown");
+    cqr_o.labels[0] = cqr_lab_default[0];
+    cqr_o.labels[1] = cqr_lab_default[1];
+    cqr_o.nlabels = 2;
+}
+
+/* ---- guest configuration ---- */
+
+/* The fork-guard policy the guest hook enforces: --policy FILE, else repo R + the three events. */
+long cqr_policy(const char *repo, const char *file, char *out, long cap) {
+    if (file) {
+        long n = cqr_slurp(file, out, cap);
+        if (n < 0) sy_eprintf("cxq-runner: --policy: %s\n", strerror((int)-n));
+        return n;
+    }
+    return (long)snprintf(out, (size_t)cap, "repo %s\nevent push\nevent workflow_dispatch\nevent schedule\n", repo);
+}
+
+/* The first nameserver of the host's systemd-resolved upstream list, else 1.1.1.1. */
+void cqr_dns(const char *resolv, char *out, long cap) {
+    static char txt[16384];
+    long n = cqr_slurp(resolv, txt, sizeof txt), i = 0;
+    snprintf(out, (size_t)cap, "1.1.1.1");
+    while (n > 0 && i < n) {
+        long j = i;
+        while (j < n && txt[j] != '\n') j++;
+        txt[j] = 0;
+        if (!strncmp(txt + i, "nameserver", 10) && (txt[i + 10] == ' ' || txt[i + 10] == '\t')) {
+            char *p = txt + i + 10, *e;
+            while (*p == ' ' || *p == '\t') p++;
+            e = p;
+            while ((*e >= '0' && *e <= '9') || *e == '.') e++;
+            if (e > p && e - p < cap && (*e == 0 || *e == ' ' || *e == '\t' || *e == '\r') &&
+                strncmp(p, "127.", 4)) {
+                memcpy(out, p, (size_t)(e - p));
+                out[e - p] = 0;
+                return;
+            }
+        }
+        i = j + 1;
+    }
+}
+
+long cqr_cmdline(int slot, const char *dns, long timeout, char *out, long cap) {
+    return (long)snprintf(out, (size_t)cap,
+                          "console=ttyS0 reboot=k panic=-1 cxq.ip=10.77.%d.2/24 cxq.gw=10.77.%d.1 cxq.dns=%s cxq.timeout=%ld",
+                          slot, slot, dns, timeout);
+}
+
+void cqr_netarg(const char *tap, int slot, char *out, long cap) {
+    snprintf(out, (size_t)cap, "tap:%s,mac=52:54:00:77:00:%02x", tap, slot);
+}
+
+/* One facts row (with the newline). An unknown value is an empty field. */
+long cqr_facts_row(long t, const char *repo, int slot, const char *name, double boot_s, double total_s,
+                   const char *guest_rc, int qemu_rc, const char *sha, char *out, long cap) {
+    char boot[32];
+    if (boot_s >= 0) snprintf(boot, sizeof boot, "%.1f", boot_s); else boot[0] = 0;
+    return (long)snprintf(out, (size_t)cap, "%ld\t%s\t%d\t%s\t%s\t%.1f\t%s\t%d\t%s\n", t, repo, slot, name, boot,
+                          total_s, guest_rc, qemu_rc, sha);
+}
+
+static void cqr_facts_append(const char *path, const char *row) {
+    sy_stat_t st;
+    int rc;
+    if (sy_stat(path, &st) < 0 || st.size == 0) sy_append_file(path, CQR_FACTS_HEADER, (int64_t)strlen(CQR_FACTS_HEADER), 0644);
+    rc = sy_append_file(path, row, (int64_t)strlen(row), 0644);
+    if (rc < 0) sy_eprintf("cxq-runner: --facts %s: %s\n", path, strerror(-rc));
+}
+
+/* ---- files ---- */
+
+static int cqr_sha256_file(const char *path, char hex[65]) {
+    cs_sha256_t s;
+    unsigned char d[32];
+    int fd = sy_open_read(path), i;
+    long n;
+    if (fd < 0) return fd;
+    cs_sha256_init(&s);
+    while ((n = sy_read(fd, cqr_copybuf, CQR_COPY_BUF)) > 0) cs_sha256_update(&s, cqr_copybuf, n);
+    sy_close(fd);
+    if (n < 0) return (int)n;
+    cs_sha256_final(&s, d);
+    for (i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", d[i]);
+    return 0;
+}
+
+/* FICLONE (_IOW(0x94, 9, int)) on Linux: share the extents of SRC. 0, or -errno. */
+static long cqr_ficlone(int dst, int src) {
+    const char *os = sy_os_name(), *ar = sy_arch_name();
+    long nr;
+    if (!os || strcmp(os, "linux") || !ar) return -ENOSYS;
+    if (!strcmp(ar, "x86_64")) nr = 16;
+    else if (!strcmp(ar, "arm64") || !strcmp(ar, "aarch64")) nr = 29;
+    else return -ENOSYS;
+    return sy_syscall6(nr, (long)dst, 0x40049409L, (long)src, 0, 0);
+}
+
+static int cqr_allzero(const unsigned char *p, long n) {
+    long i;
+    for (i = 0; i < n; i++) if (p[i]) return 0;
+    return 1;
+}
+
+/* Copy SRC to the new file DST (mode 0600): reflink when the filesystem can, else a copy that
+   leaves all-zero 64 KiB blocks as holes. *HOW gets "reflink" or "sparse-copy". 0, or -errno. */
+int cqr_clone_disk(const char *src, const char *dst, const char **how) {
+    int in = sy_open_read(src), out;
+    long off = 0, n, total;
+    int rc = 0;
+    sy_stat_t st;
+    if (in < 0) return in;
+    if (sy_fstat(in, &st) < 0 || st.kind != 'f') { sy_close(in); return -EINVAL; }
+    total = (long)st.size;
+    out = sy_open_new(dst, 0600);
+    if (out < 0) { sy_close(in); return out; }
+    if (cqr_ficlone(out, in) == 0) {
+        *how = "reflink";
+        sy_close(in);
+        rc = sy_close(out);
+        return rc < 0 ? rc : 0;
+    }
+    *how = "sparse-copy";
+    while (off < total) {
+        long k;
+        n = sy_pread(in, cqr_copybuf, CQR_COPY_BUF, off);
+        if (n <= 0) { rc = n < 0 ? (int)n : -EIO; break; }
+        for (k = 0; k < n; k += CQR_ZERO_BLK) {
+            long m = n - k < CQR_ZERO_BLK ? n - k : CQR_ZERO_BLK, w;
+            if (cqr_allzero(cqr_copybuf + k, m)) continue;
+            w = sy_pwrite(out, cqr_copybuf + k, m, off + k);
+            if (w != m) { rc = w < 0 ? (int)w : -EIO; break; }
+        }
+        if (rc) break;
+        off += n;
+    }
+    if (!rc) rc = sy_truncate(out, total);
+    sy_close(in);
+    if (sy_close(out) < 0 && !rc) rc = -EIO;
+    if (rc) sy_unlink(dst);
+    return rc;
+}
+
+/* The job archive: job/ (0700), job/jitconfig (0600), job/policy (0644). Its size, or -errno. */
+long cqr_job_archive(const char *cfg, long cfgn, const char *policy, long poln, unsigned char *mem, long cap) {
+    vmc_buf b;
+    int rc;
+    vmc_init(&b, mem, cap);
+    rc = vmc_dir(&b, "job", 0700);
+    if (!rc) rc = vmc_file(&b, "job/jitconfig", 0600, cfg, cfgn);
+    if (!rc) rc = vmc_file(&b, "job/policy", 0644, policy, poln);
+    if (!rc) rc = vmc_finish(&b);
+    return rc ? rc : b.n;
+}
+
+/* Write OUT (0600) = BASE bytes, zero padding to a 4-byte boundary, then the job archive.
+   *BASEN and *PAD get the layout. 0, or -errno. */
+int cqr_job_initrd(const char *base, const char *out, const char *cfg, long cfgn, const char *policy,
+                   long poln, long *basen, long *pad) {
+    static const unsigned char zeros[4] = {0, 0, 0, 0};
+    long an = cqr_job_archive(cfg, cfgn, policy, poln, cqr_cpio, sizeof cqr_cpio), n, tot = 0;
+    int in, fd, rc = 0;
+    if (an < 0) return (int)an;
+    in = sy_open_read(base);
+    if (in < 0) { memset(cqr_cpio, 0, sizeof cqr_cpio); return in; }
+    fd = sy_open_new(out, 0600);
+    if (fd < 0) { sy_close(in); memset(cqr_cpio, 0, sizeof cqr_cpio); return fd; }
+    while ((n = sy_read(in, cqr_copybuf, CQR_COPY_BUF)) > 0) {
+        rc = sy_write_all(fd, cqr_copybuf, n);
+        if (rc < 0) break;
+        tot += n;
+    }
+    if (n < 0) rc = (int)n;
+    sy_close(in);
+    *basen = tot;
+    *pad = (4 - (tot & 3)) & 3;
+    if (!rc && tot == 0) rc = -EINVAL;
+    if (!rc && *pad) rc = sy_write_all(fd, zeros, *pad);
+    if (!rc) rc = sy_write_all(fd, cqr_cpio, an);
+    memset(cqr_cpio, 0, sizeof cqr_cpio);
+    if (sy_close(fd) < 0 && !rc) rc = -EIO;
+    if (rc) sy_unlink(out);
+    return rc;
+}
+
+/* The base looks like a newc archive that ends with TRAILER!!! (else compressed or foreign:
+   the kernel still takes it, but the operator should know). */
+static const char *cqr_base_kind(const char *base) {
+    static unsigned char tail[512];
+    int fd = sy_open_read(base);
+    long size, n, i;
+    sy_stat_t st;
+    if (fd < 0) return "unreadable";
+    if (sy_fstat(fd, &st) < 0) { sy_close(fd); return "unreadable"; }
+    size = (long)st.size;
+    n = sy_pread(fd, tail, 6, 0);
+    if (n == 6 && !memcmp(tail, "\x1f\x8b", 2)) { sy_close(fd); return "gzip"; }
+    if (n != 6 || memcmp(tail, "070701", 6)) { sy_close(fd); return "unknown"; }
+    n = sy_pread(fd, tail, size < 512 ? size : 512, size < 512 ? 0 : size - 512);
+    sy_close(fd);
+    for (i = 0; i + 10 <= n; i++) if (!memcmp(tail + i, "TRAILER!!!", 10)) return "newc";
+    return "newc-without-trailer";
+}
+
+/* ---- the VM ---- */
+
+typedef struct {
+    long start_ms;        /* CXQ-RUNNER-START seen (ms since spawn), -1 not seen */
+    int guest_rc;         /* CXQ-RUNNER-EXIT rc=N, -1 none */
+    int guest_timeout;    /* CXQ-RUNNER-TIMEOUT seen */
+    int qemu_rc;          /* cx-qemu exit code, 128+sig, or -errno when it could not run */
+    int interrupted;
+    char error[160];      /* the first CXQ-RUNNER-ERROR line (setup failed in the guest), "" none */
+} cqr_vmres;
+
+static char cqr_line[1024];
+static long cqr_linen;
+
+/* One console line; markers anywhere in it (the guest may prefix them). The last exit marker wins. */
+void cqr_scan_line(const char *s, long n, long now_ms, cqr_vmres *r) {
+    long i;
+    for (i = 0; i < n; i++) {
+        if (n - i >= 16 && !memcmp(s + i, "CXQ-RUNNER-START", 16) && r->start_ms < 0) r->start_ms = now_ms;
+        if (n - i >= 18 && !memcmp(s + i, "CXQ-RUNNER-TIMEOUT", 18)) r->guest_timeout = 1;
+        if (n - i >= 16 && !memcmp(s + i, "CXQ-RUNNER-ERROR", 16) && !r->error[0])
+            snprintf(r->error, sizeof r->error, "%.*s", (int)(n - i < 159 ? n - i : 159), s + i);
+        if (n - i >= 19 && !memcmp(s + i, "CXQ-RUNNER-EXIT rc=", 19)) {
+            long j = i + 19, v = 0;
+            int dig = 0;
+            while (j < n && s[j] >= '0' && s[j] <= '9' && v < 100000) { v = v * 10 + (s[j] - '0'); j++; dig = 1; }
+            if (dig) r->guest_rc = (int)v;
+        }
+    }
+}
+
+static void cqr_feed(const char *p, long n, long now_ms, cqr_vmres *r) {
+    long i;
+    for (i = 0; i < n; i++) {
+        char c = p[i];
+        if (c == '\r') continue;
+        if (c == '\n' || cqr_linen == (long)sizeof cqr_line - 1) {
+            cqr_scan_line(cqr_line, cqr_linen, now_ms, r);
+            cqr_linen = 0;
+            if (c == '\n') continue;
+        }
+        cqr_line[cqr_linen++] = c;
+    }
+}
+
+/* Run ARGV with stdout+stderr streamed into LOG (0600); stop at DEADLINE_MS after spawn. */
+static void cqr_run_vm(char **argv, const char *log, long deadline_ms, cqr_vmres *r) {
+    static char buf[65536];
+    sy_spawn_t o;
+    sy_child_t c;
+    sy_exit_t st;
+    long t0 = sy_now_ms();
+    int lf, rc, killed = 0, eof = 0;
+    r->start_ms = -1; r->guest_rc = -1; r->guest_timeout = 0; r->qemu_rc = -1; r->interrupted = 0; r->error[0] = 0;
+    cqr_linen = 0;
+    lf = sy_open_new(log, 0600);
+    if (lf < 0) { sy_eprintf("cxq-runner: console log %s: %s\n", log, strerror(-lf)); r->qemu_rc = lf; return; }
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_NULL;
+    o.out_fd = SY_STDIO_PIPE;
+    o.flags = SY_SPAWN_ERR_TO_OUT | (strchr(argv[0], '/') ? SY_SPAWN_NO_PATH : 0);
+    o.pgroup = -1;
+    rc = sy_proc_spawn(&o, &c);
+    if (rc < 0) {
+        sy_eprintf("cxq-runner: cannot run %s: %s\n", argv[0], strerror(-rc));
+        sy_close(lf);
+        r->qemu_rc = rc;
+        return;
+    }
+    while (!eof) {
+        long now = sy_now_ms() - t0, n;
+        int rd;
+        if ((sy_sig_taken(2) > 0 || sy_sig_taken(15) > 0) && !killed) {
+            sy_eprintf("cxq-runner: interrupted: stopping the VM\n");
+            sy_proc_kill(&c, 15);
+            r->interrupted = 1;
+            killed = 1;
+        }
+        if (deadline_ms > 0 && now > deadline_ms && killed < 2) {
+            sy_eprintf("cxq-runner: VM passed the host deadline (%ld s): killing it\n", deadline_ms / 1000);
+            sy_proc_kill(&c, 9);
+            killed = 2;
+        }
+        rd = sy_readable(c.out_fd, 250);
+        if (rd == 0) continue;
+        n = sy_read_once(c.out_fd, buf, sizeof buf);
+        if (n <= 0) { eof = 1; break; }
+        sy_write_all(lf, buf, n);
+        cqr_feed(buf, n, sy_now_ms() - t0, r);
+    }
+    if (cqr_linen) cqr_scan_line(cqr_line, cqr_linen, sy_now_ms() - t0, r);
+    sy_close(lf);
+    rc = sy_proc_wait(&c, &st);
+    r->qemu_rc = rc < 0 ? rc : sy_exit_code(&st);
+    if (killed == 2) r->qemu_rc = 124;
+    sy_proc_close(&c);
+}
+
+/* ---- once ---- */
+
+typedef struct {
+    char dir[CQR_PATH];        /* private temp dir: initrd + console log */
+    char disk[CQR_PATH], initrd[CQR_PATH], log[CQR_PATH];
+    char name[128], dns[64], cmdline[512], net[160], memv[24], tmov[24];
+    char *argv[24];
+} cqr_job;
+
+static cqr_job cqr_j;
+
+static void cqr_dirname(const char *p, char *out, long cap) {
+    const char *s = strrchr(p, '/');
+    if (!s) snprintf(out, (size_t)cap, ".");
+    else if (s == p) snprintf(out, (size_t)cap, "/");
+    else snprintf(out, (size_t)cap, "%.*s", (int)(s - p), p);
+}
+
+static void cqr_job_plan(cqr_job *j, int dry) {
+    char gdir[CQR_PATH];
+    int a = 0;
+    long now = sy_wall_s();
+    if (cqr_o.name) snprintf(j->name, sizeof j->name, "%s", cqr_o.name);
+    else snprintf(j->name, sizeof j->name, "cxq-%d-%ld-%d", cqr_o.slot, now, sy_pid());
+    if (cqr_o.dns) snprintf(j->dns, sizeof j->dns, "%s", cqr_o.dns);
+    else cqr_dns(cqr_o.resolv, j->dns, sizeof j->dns);
+    cqr_cmdline(cqr_o.slot, j->dns, cqr_o.timeout, j->cmdline, sizeof j->cmdline);
+    cqr_netarg(cqr_o.tap, cqr_o.slot, j->net, sizeof j->net);
+    snprintf(j->memv, sizeof j->memv, "%ld", cqr_o.mem);
+    snprintf(j->tmov, sizeof j->tmov, "%ld", cqr_o.timeout + CQR_VM_MARGIN);
+    cqr_dirname(cqr_o.rootfs, gdir, sizeof gdir);
+    snprintf(j->disk, sizeof j->disk, "%s/.cxq-job-%d-%d.img", gdir, cqr_o.slot, sy_pid());
+    if (dry) snprintf(j->dir, sizeof j->dir, "%s/cxq-job-XXXXXX", sy_tmpdir());
+    snprintf(j->initrd, sizeof j->initrd, "%s/job.cpio", j->dir);
+    snprintf(j->log, sizeof j->log, "%s/console.log", j->dir);
+    j->argv[a++] = (char *)cqr_o.cxqemu;
+    j->argv[a++] = "run";
+    j->argv[a++] = "--kernel"; j->argv[a++] = (char *)cqr_o.kernel;
+    j->argv[a++] = "--initrd"; j->argv[a++] = j->initrd;
+    j->argv[a++] = "--disk"; j->argv[a++] = j->disk;
+    j->argv[a++] = "--net"; j->argv[a++] = j->net;
+    j->argv[a++] = "--mem"; j->argv[a++] = j->memv;
+    j->argv[a++] = "--timeout"; j->argv[a++] = j->tmov;
+    j->argv[a++] = "--append"; j->argv[a++] = j->cmdline;
+    j->argv[a] = 0;
+}
+
+static int cqr_once_check(void) {
+    if (!cqr_o.kernel || !cqr_o.initrd || !cqr_o.rootfs || !cqr_o.tap || cqr_o.slot < 0) {
+        sy_eprintf("cxq-runner once: --kernel, --initrd, --rootfs, --tap and --slot are required\n");
+        return 2;
+    }
+    if (!cqr_o.repo || !cqr_ident_ok(cqr_o.repo, 1)) { sy_eprintf("cxq-runner once: --repo OWNER/NAME is required\n"); return 2; }
+    if (!cqr_o.jit_file && !cqr_o.token_file && !cqr_o.jit_response) {
+        sy_eprintf("cxq-runner once: --token-file or --jitconfig-file is required\n");
+        return 2;
+    }
+    if (!cqr_ident_ok(cqr_o.tap, 0) || strlen(cqr_o.tap) > 15) { sy_eprintf("cxq-runner once: bad --tap name\n"); return 2; }
+    return 0;
+}
+
+static int cqr_once_dry(void) {
+    static char body[4096], url[512];
+    sy_stat_t st;
+    long pn = cqr_policy(cqr_o.repo, cqr_o.policy, cqr_policy_buf, sizeof cqr_policy_buf), i;
+    if (pn < 0) return 2;
+    cqr_job_plan(&cqr_j, 1);
+    printf("plan once slot=%d tap=%s runner=%s (dry run: no network, no VM, no files)\n", cqr_o.slot, cqr_o.tap, cqr_j.name);
+    if (cqr_o.jit_file) printf("jit: read %s (one-job JIT config)\n", cqr_o.jit_file);
+    else {
+        cqr_jit_body(cqr_j.name, cqr_o.labels, cqr_o.nlabels, body, sizeof body);
+        cqr_jit_url(url, sizeof url);
+        printf("jit: POST %s%s\n", url, cqr_o.jit_response ? " (offline: --jit-response)" : "");
+        printf("jit-headers: Authorization: Bearer <token from %s>; Accept: application/vnd.github+json; "
+               "X-GitHub-Api-Version: 2022-11-28; User-Agent: cxq-runner\n", cqr_o.token_file ? cqr_o.token_file : "-");
+        printf("jit-body: %s\n", body);
+    }
+    printf("image: sha256 of %s%s%s\n", cqr_o.rootfs, cqr_o.image_sha ? " = " : " (computed at run)",
+           cqr_o.image_sha ? cqr_o.image_sha : "");
+    printf("disk: %s -> %s (0600; FICLONE reflink, else sparse copy; unlinked after the job)\n", cqr_o.rootfs, cqr_j.disk);
+    printf("dir: %s (0700, private temp dir)\n", cqr_j.dir);
+    printf("initrd: %s (%s, %ld bytes) + zero pad to 4 + newc[job/ 0700, job/jitconfig 0600, job/policy 0644 %ld bytes] -> %s (0600)\n",
+           cqr_o.initrd, cqr_base_kind(cqr_o.initrd), sy_stat(cqr_o.initrd, &st) == 0 ? (long)st.size : -1L, pn, cqr_j.initrd);
+    printf("policy:\n");
+    for (i = 0; i < pn;) {
+        long j = i;
+        while (j < pn && cqr_policy_buf[j] != '\n') j++;
+        printf("  %.*s\n", (int)(j - i), cqr_policy_buf + i);
+        i = j + 1;
+    }
+    printf("cmdline: %s\n", cqr_j.cmdline);
+    cqr_print_argv("exec: ", cqr_j.argv);
+    printf("log: %s -> %s\n", cqr_j.log, cqr_o.keep_logs ? cqr_o.keep_logs : "deleted");
+    if (cqr_o.facts) printf("facts: %s <- %s", cqr_o.facts, CQR_FACTS_HEADER);
+    else printf("facts: none\n");
+    return 0;
+}
+
+static int cqr_keep_log(const char *log, const char *dir, const char *name) {
+    char dst[CQR_PATH];
+    int rc;
+    snprintf(dst, sizeof dst, "%s/%ld-%s.log", dir, sy_wall_s(), name);
+    sy_mkdir_all(dir, 0700);
+    rc = sy_rename(log, dst);
+    if (rc < 0) { rc = sy_copy(log, dst, 0600); if (rc == 0) sy_unlink(log); }
+    if (rc < 0) sy_eprintf("cxq-runner: --keep-logs %s: %s\n", dst, strerror(-rc));
+    else printf("log kept: %s\n", dst);
+    return rc;
+}
+
+static int cqr_once(void) {
+    char sha[65] = "";
+    const char *how = "";
+    long t0, id = 0, pn, basen = 0, pad = 0;
+    int rc, ret;
+    cqr_vmres vr;
+    char grc[16] = "", row[1024];
+    if ((rc = cqr_once_check()) != 0) return rc;
+    cqr_default_labels();
+    if (cqr_o.dry_run) return cqr_once_dry();
+    sy_sig_watch(2);
+    sy_sig_watch(15);
+    t0 = sy_now_ms();
+    if (cqr_o.image_sha) snprintf(sha, sizeof sha, "%s", cqr_o.image_sha);
+    else if ((rc = cqr_sha256_file(cqr_o.rootfs, sha)) < 0) { sy_eprintf("cxq-runner: --rootfs: %s\n", strerror(-rc)); return 2; }
+    pn = cqr_policy(cqr_o.repo, cqr_o.policy, cqr_policy_buf, sizeof cqr_policy_buf);
+    if (pn < 0) return 2;
+    rc = sy_mkdtemp(sy_tmpdir(), "cxq-job-", cqr_j.dir, sizeof cqr_j.dir);
+    if (rc < 0) { sy_eprintf("cxq-runner: temp dir: %s\n", strerror(-rc)); return 2; }
+    cqr_job_plan(&cqr_j, 0);
+    rc = cqr_get_jit(cqr_j.name, &id);
+    if (rc) { sy_remove_all(cqr_j.dir); cqr_wipe(); return rc; }
+    printf("job %s: runner %s id=%ld slot=%d tap=%s\n", cqr_j.name, cqr_o.repo, id, cqr_o.slot, cqr_o.tap);
+    rc = cqr_clone_disk(cqr_o.rootfs, cqr_j.disk, &how);
+    if (rc < 0) { sy_eprintf("cxq-runner: job disk %s: %s\n", cqr_j.disk, strerror(-rc)); ret = 2; goto cleanup; }
+    printf("disk: %s (%s)\n", cqr_j.disk, how);
+    rc = cqr_job_initrd(cqr_o.initrd, cqr_j.initrd, cqr_cfg, cqr_cfg_n, cqr_policy_buf, pn, &basen, &pad);
+    memset(cqr_cfg, 0, sizeof cqr_cfg);
+    if (rc < 0) { sy_eprintf("cxq-runner: job initrd: %s\n", strerror(-rc)); ret = 2; goto cleanup; }
+    printf("initrd: %s (base %ld + pad %ld + job archive)\n", cqr_j.initrd, basen, pad);
+    cqr_print_argv("exec: ", cqr_j.argv);
+    fflush(stdout);
+    cqr_run_vm(cqr_j.argv, cqr_j.log, (cqr_o.timeout + 2 * CQR_VM_MARGIN) * 1000, &vr);
+    if (vr.guest_timeout) snprintf(grc, sizeof grc, "timeout");
+    else if (vr.guest_rc >= 0) snprintf(grc, sizeof grc, "%d", vr.guest_rc);
+    printf("vm: cx-qemu rc=%d guest=%s start=%s\n", vr.qemu_rc, grc[0] ? grc : "none",
+           vr.start_ms >= 0 ? "seen" : "not-seen");
+    if (vr.error[0]) printf("vm: guest reported %s\n", vr.error);
+    if (vr.start_ms < 0 && id > 0) {
+        if (cqr_o.jit_response) printf("cleanup: runner %ld never started; DELETE skipped (offline --jit-response)\n", id);
+        else { printf("cleanup: runner %ld never started; removing it\n", id); cqr_delete_runner(id); }
+    }
+    if (cqr_o.keep_logs) cqr_keep_log(cqr_j.log, cqr_o.keep_logs, cqr_j.name);
+    if (cqr_o.facts) {
+        cqr_facts_row(sy_wall_s(), cqr_o.repo, cqr_o.slot, cqr_j.name, vr.start_ms >= 0 ? vr.start_ms / 1000.0 : -1,
+                      (sy_now_ms() - t0) / 1000.0, grc, vr.qemu_rc, sha, row, sizeof row);
+        cqr_facts_append(cqr_o.facts, row);
+    }
+    if (vr.interrupted) ret = 130;
+    else if (vr.guest_timeout || vr.qemu_rc == 124) ret = 124;
+    else if (vr.qemu_rc < 0) ret = 2;
+    else ret = vr.guest_rc == 0 ? 0 : 1;
+cleanup:
+    sy_unlink(cqr_j.disk);
+    sy_unlink(cqr_j.initrd);
+    sy_remove_all(cqr_j.dir);
+    if (ret == 2 && id > 0 && !cqr_o.jit_response) cqr_delete_runner(id);
+    cqr_wipe();
+    return ret;
+}
+
+/* ---- pool ---- */
+
+/* The argv of "once" for SLOT (into ARGV, strings in STORE). */
+static void cqr_child_argv(const char *self, int slot, char **argv, char store[4][64]) {
+    int a = 0, i;
+    argv[a++] = (char *)self;
+    argv[a++] = "once";
+#define CQR_ADD(flag, v) do { if (v) { argv[a++] = flag; argv[a++] = (char *)(v); } } while (0)
+    CQR_ADD("--repo", cqr_o.repo);
+    CQR_ADD("--token-file", cqr_o.token_file);
+    CQR_ADD("--jitconfig-file", cqr_o.jit_file);
+    CQR_ADD("--jit-response", cqr_o.jit_response);
+    CQR_ADD("--ca-file", cqr_o.ca_file);
+    for (i = 0; i < cqr_o.nlabels; i++) CQR_ADD("--label", cqr_o.labels[i]);
+    CQR_ADD("--kernel", cqr_o.kernel);
+    CQR_ADD("--initrd", cqr_o.initrd);
+    CQR_ADD("--rootfs", cqr_o.rootfs);
+    snprintf(store[0], 64, "%s%d", cqr_o.tap_prefix, slot);
+    snprintf(store[1], 64, "%d", slot);
+    snprintf(store[2], 64, "%ld", cqr_o.mem);
+    snprintf(store[3], 64, "%ld", cqr_o.timeout);
+    CQR_ADD("--tap", store[0]);
+    CQR_ADD("--slot", store[1]);
+    CQR_ADD("--mem", store[2]);
+    CQR_ADD("--timeout", store[3]);
+    CQR_ADD("--policy", cqr_o.policy);
+    CQR_ADD("--facts", cqr_o.facts);
+    CQR_ADD("--keep-logs", cqr_o.keep_logs);
+    CQR_ADD("--cx-qemu", cqr_o.cxqemu);
+    CQR_ADD("--dns", cqr_o.dns);
+    CQR_ADD("--resolv-conf", cqr_o.resolv);
+    CQR_ADD("--image-sha256", cqr_o.image_sha);
+#undef CQR_ADD
+    argv[a] = 0;
+}
+
+static int cqr_pool(void) {
+    static char self[CQR_PATH], sha[65];
+    static char store[CQR_MAXSLOTS][4][64];
+    static char *argv[CQR_MAXSLOTS][64];
+    static sy_child_t kid[CQR_MAXSLOTS];
+    static int live[CQR_MAXSLOTS];
+    static long started[CQR_MAXSLOTS], hold[CQR_MAXSLOTS];
+    int s, nlive = 0, stopping = 0, launched = 0, rc;
+    if (cqr_o.slots < 1 || cqr_o.slots > CQR_MAXSLOTS) { sy_eprintf("cxq-runner pool: --slots 1..%d\n", CQR_MAXSLOTS); return 2; }
+    if (cqr_o.slot >= 0 || cqr_o.tap) { sy_eprintf("cxq-runner pool: --slot/--tap are per slot; use --slots/--tap-prefix\n"); return 2; }
+    cqr_o.slot = 1;
+    cqr_o.tap = "cxq0";
+    if ((rc = cqr_once_check()) != 0) return rc;
+    cqr_o.slot = -1;
+    cqr_o.tap = 0;
+    if (strlen(cqr_o.tap_prefix) > 12 || !cqr_ident_ok(cqr_o.tap_prefix, 0)) { sy_eprintf("cxq-runner pool: bad --tap-prefix\n"); return 2; }
+    if (cqr_o.jit_file) sy_eprintf("cxq-runner pool: warning: --jitconfig-file reuses one config for every job (testing only)\n");
+    if (sy_self_path(self, sizeof self) <= 0) { sy_eprintf("cxq-runner pool: cannot find my own path\n"); return 2; }
+    if (cqr_o.dry_run) {
+        printf("plan pool slots=%d tap-prefix=%s jobs=%s (dry run: nothing started)\n", cqr_o.slots, cqr_o.tap_prefix,
+               cqr_o.jobs ? "limited" : "until SIGTERM/SIGINT");
+        if (cqr_o.facts) printf("facts: %s <- %s", cqr_o.facts, CQR_FACTS_HEADER);
+        for (s = 0; s < cqr_o.slots; s++) {
+            char tag[32];
+            cqr_child_argv(self, s + 1, argv[s], store[s]);
+            snprintf(tag, sizeof tag, "slot %d: ", s + 1);
+            cqr_print_argv(tag, argv[s]);
+        }
+        return 0;
+    }
+    if (!cqr_o.image_sha) {
+        printf("pool: hashing %s\n", cqr_o.rootfs);
+        fflush(stdout);
+        if ((rc = cqr_sha256_file(cqr_o.rootfs, sha)) < 0) { sy_eprintf("cxq-runner: --rootfs: %s\n", strerror(-rc)); return 2; }
+        cqr_o.image_sha = sha;
+    }
+    if (cqr_o.facts) {
+        sy_stat_t st;
+        if (sy_stat(cqr_o.facts, &st) < 0 || st.size == 0)
+            sy_append_file(cqr_o.facts, CQR_FACTS_HEADER, (int64_t)strlen(CQR_FACTS_HEADER), 0644);
+    }
+    sy_sig_watch(2);
+    sy_sig_watch(15);
+    for (;;) {
+        long now = sy_now_ms();
+        int sigs = sy_sig_taken(2) + sy_sig_taken(15);
+        if (sigs > 0) {
+            if (stopping) {
+                printf("pool: second signal: stopping running jobs\n");
+                for (s = 0; s < cqr_o.slots; s++) if (live[s]) sy_proc_kill(&kid[s], 15);
+            } else printf("pool: stopping after the current jobs (%d running)\n", nlive);
+            fflush(stdout);
+            stopping = 1;
+        }
+        for (s = 0; s < cqr_o.slots; s++) {
+            if (live[s]) {
+                sy_exit_t st;
+                int r = sy_proc_try_wait(&kid[s], &st);
+                if (r == 0) continue;
+                live[s] = 0;
+                nlive--;
+                rc = r < 0 ? r : sy_exit_code(&st);
+                printf("pool: slot %d job ended rc=%d after %ld s\n", s + 1, rc, (now - started[s]) / 1000);
+                fflush(stdout);
+                sy_proc_close(&kid[s]);
+                /* a job that failed fast (API or host error) holds its slot back so a broken setup
+                   does not hammer the API */
+                hold[s] = (rc == 2 || rc == 3) && now - started[s] < 30000 ? now + 60000 : 0;
+            }
+            if (stopping || (cqr_o.jobs && launched >= cqr_o.jobs) || now < hold[s]) continue;
+            {
+                sy_spawn_t o;
+                cqr_child_argv(self, s + 1, argv[s], store[s]);
+                sy_spawn_init(&o);
+                o.argv = argv[s];
+                o.flags = SY_SPAWN_NO_PATH;
+                o.in_fd = SY_STDIO_NULL;
+                o.pgroup = -1;   /* own group: a terminal ^C reaches the pool only */
+                rc = sy_proc_spawn(&o, &kid[s]);
+                if (rc < 0) {
+                    sy_eprintf("cxq-runner pool: slot %d: spawn: %s\n", s + 1, strerror(-rc));
+                    hold[s] = now + 60000;
+                    continue;
+                }
+                live[s] = 1;
+                nlive++;
+                launched++;
+                started[s] = now;
+                printf("pool: slot %d job started pid=%d\n", s + 1, kid[s].pid);
+                fflush(stdout);
+            }
+        }
+        if (nlive == 0 && (stopping || (cqr_o.jobs && launched >= cqr_o.jobs))) break;
+        sy_sleep_ms(200);
+    }
+    printf("pool: stopped after %d jobs\n", launched);
+    return 0;
+}
+
+/* ---- jit / remove / initrd ---- */
+
+static int cqr_jit_cmd(void) {
+    long id = 0;
+    int rc;
+    if (!cqr_o.repo || !cqr_ident_ok(cqr_o.repo, 1) || !cqr_o.name || !cqr_ident_ok(cqr_o.name, 0) ||
+        (!cqr_o.token_file && !cqr_o.jit_response)) {
+        sy_eprintf("cxq-runner jit: --repo OWNER/NAME, --token-file and --name are required\n");
+        return 2;
+    }
+    cqr_default_labels();
+    if (cqr_o.dry_run) {
+        static char body[4096], url[512];
+        cqr_jit_body(cqr_o.name, cqr_o.labels, cqr_o.nlabels, body, sizeof body);
+        cqr_jit_url(url, sizeof url);
+        printf("jit: POST %s\njit-body: %s\n", url, body);
+        printf("out: %s\n", cqr_o.out ? cqr_o.out : "(memory only)");
+        return 0;
+    }
+    rc = cqr_get_jit(cqr_o.name, &id);
+    if (rc) { cqr_wipe(); return rc; }
+    if (cqr_o.out) {
+        rc = sy_write_atomic(cqr_o.out, cqr_cfg, cqr_cfg_n, 0600);
+        if (rc < 0) { sy_eprintf("cxq-runner jit: --out %s: %s\n", cqr_o.out, strerror(-rc)); cqr_wipe(); return 2; }
+        sy_chmod(cqr_o.out, 0600);
+    }
+    printf("runner %s id=%ld config=%ld bytes%s%s\n", cqr_o.name, id, cqr_cfg_n, cqr_o.out ? " -> " : " (not written)",
+           cqr_o.out ? cqr_o.out : "");
+    cqr_wipe();
+    return 0;
+}
+
+static int cqr_remove_cmd(void) {
+    long id;
+    int rc;
+    if (!cqr_o.repo || !cqr_ident_ok(cqr_o.repo, 1) || !cqr_o.token_file || cqr_numarg(cqr_o.id, 1, 0x7fffffffffffL, &id)) {
+        sy_eprintf("cxq-runner remove: --repo OWNER/NAME, --token-file and --id are required\n");
+        return 2;
+    }
+    if (cqr_o.dry_run) { printf("remove: DELETE " CQR_API "/repos/%s/actions/runners/%ld\n", cqr_o.repo, id); return 0; }
+    rc = cqr_delete_runner(id);
+    cqr_wipe();
+    return rc;
+}
+
+static int cqr_initrd_cmd(void) {
+    long pn, basen = 0, pad = 0;
+    int rc;
+    if (!cqr_o.initrd || !cqr_o.jit_file || !cqr_o.repo || !cqr_ident_ok(cqr_o.repo, 1) || !cqr_o.out) {
+        sy_eprintf("cxq-runner initrd: --initrd, --jitconfig-file, --repo and --out are required\n");
+        return 2;
+    }
+    pn = cqr_policy(cqr_o.repo, cqr_o.policy, cqr_policy_buf, sizeof cqr_policy_buf);
+    if (pn < 0) return 2;
+    long idd = 0;
+    if ((rc = cqr_get_jit("-", &idd)) != 0) return rc;
+    rc = cqr_job_initrd(cqr_o.initrd, cqr_o.out, cqr_cfg, cqr_cfg_n, cqr_policy_buf, pn, &basen, &pad);
+    cqr_wipe();
+    if (rc < 0) { sy_eprintf("cxq-runner initrd: %s\n", strerror(-rc)); return 2; }
+    printf("initrd %s: base %ld (%s) + pad %ld + job archive\n", cqr_o.out, basen, cqr_base_kind(cqr_o.initrd), pad);
+    return 0;
+}
+
+/* ---- main ---- */
+
+static int cqr_parse(int argc, char **argv) {
+    int i;
+    long v;
+    cqr_o.slot = -1;
+    cqr_o.mem = 2048;
+    cqr_o.timeout = 3600;
+    cqr_o.cxqemu = "cx-qemu";
+    cqr_o.tap_prefix = "cxq";
+    cqr_o.resolv = "/run/systemd/resolve/resolv.conf";
+    cqr_o.cmd = argv[1];
+    for (i = 2; i < argc; i++) {
+        const char *a = argv[i], *val = i + 1 < argc ? argv[i + 1] : 0;
+        if (!strcmp(a, "--dry-run")) { cqr_o.dry_run = 1; continue; }
+        if (!val) { sy_eprintf("cxq-runner: %s needs a value\n", a); return -1; }
+        i++;
+        if (!strcmp(a, "--repo")) cqr_o.repo = val;
+        else if (!strcmp(a, "--token-file")) cqr_o.token_file = val;
+        else if (!strcmp(a, "--jitconfig-file")) cqr_o.jit_file = val;
+        else if (!strcmp(a, "--jit-response")) cqr_o.jit_response = val;
+        else if (!strcmp(a, "--name")) cqr_o.name = val;
+        else if (!strcmp(a, "--out")) cqr_o.out = val;
+        else if (!strcmp(a, "--ca-file")) cqr_o.ca_file = val;
+        else if (!strcmp(a, "--id")) cqr_o.id = val;
+        else if (!strcmp(a, "--label")) {
+            if (cqr_o.nlabels >= CQR_MAXLAB || !cqr_ident_ok(val, 0)) { sy_eprintf("cxq-runner: bad or too many --label\n"); return -1; }
+            cqr_o.labels[cqr_o.nlabels++] = val;
+        } else if (!strcmp(a, "--kernel")) cqr_o.kernel = val;
+        else if (!strcmp(a, "--initrd")) cqr_o.initrd = val;
+        else if (!strcmp(a, "--rootfs")) cqr_o.rootfs = val;
+        else if (!strcmp(a, "--tap")) cqr_o.tap = val;
+        else if (!strcmp(a, "--tap-prefix")) cqr_o.tap_prefix = val;
+        else if (!strcmp(a, "--policy")) cqr_o.policy = val;
+        else if (!strcmp(a, "--facts")) cqr_o.facts = val;
+        else if (!strcmp(a, "--keep-logs")) cqr_o.keep_logs = val;
+        else if (!strcmp(a, "--cx-qemu")) cqr_o.cxqemu = val;
+        else if (!strcmp(a, "--dns")) cqr_o.dns = val;
+        else if (!strcmp(a, "--resolv-conf")) cqr_o.resolv = val;
+        else if (!strcmp(a, "--image-sha256")) cqr_o.image_sha = val;
+        else if (!strcmp(a, "--slot")) { if (cqr_numarg(val, 0, 254, &v)) goto bad; cqr_o.slot = (int)v; }
+        else if (!strcmp(a, "--slots")) { if (cqr_numarg(val, 1, CQR_MAXSLOTS, &v)) goto bad; cqr_o.slots = (int)v; }
+        else if (!strcmp(a, "--jobs")) { if (cqr_numarg(val, 0, 1000000000L, &v)) goto bad; cqr_o.jobs = (int)v; }
+        else if (!strcmp(a, "--mem")) { if (cqr_numarg(val, 64, 1048576, &v)) goto bad; cqr_o.mem = v; }
+        else if (!strcmp(a, "--timeout")) { if (cqr_numarg(val, 60, 86400, &v)) goto bad; cqr_o.timeout = v; }
+        else { sy_eprintf("cxq-runner: unknown option %s\n", a); return -1; }
+        continue;
+    bad:
+        sy_eprintf("cxq-runner: bad value for %s: %s\n", a, val);
+        return -1;
+    }
+    if (cqr_o.dns) {
+        const char *p = cqr_o.dns;
+        while (*p && ((*p >= '0' && *p <= '9') || *p == '.')) p++;
+        if (*p || strlen(cqr_o.dns) > 15) { sy_eprintf("cxq-runner: --dns takes an IPv4 address\n"); return -1; }
+    }
+    if (cqr_o.image_sha && strlen(cqr_o.image_sha) != 64) { sy_eprintf("cxq-runner: --image-sha256 takes 64 hex digits\n"); return -1; }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int rc;
+    if (argc < 2 || cqr_parse(argc, argv) < 0) return cqr_usage();
+    if (!strcmp(cqr_o.cmd, "jit")) rc = cqr_jit_cmd();
+    else if (!strcmp(cqr_o.cmd, "remove")) rc = cqr_remove_cmd();
+    else if (!strcmp(cqr_o.cmd, "once")) rc = cqr_once();
+    else if (!strcmp(cqr_o.cmd, "pool")) rc = cqr_pool();
+    else if (!strcmp(cqr_o.cmd, "initrd")) rc = cqr_initrd_cmd();
+    else rc = cqr_usage();
+    cqr_wipe();
+    fflush(stdout);
+    return rc;
+}

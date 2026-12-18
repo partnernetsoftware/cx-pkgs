@@ -19,6 +19,7 @@
 | [`crypto.md5`](#cryptomd5) | `#pragma cx use crypto.md5` | 0.1.1 | - | `pkgs/crypto/check-md5.cx` | RFC 1321 MD5 digest quarantined solely for wire formats that fix it: Shadowsocks SIP004 EVP_BytesToKey and VMess AEAD key derivation |
 | [`crypto.p256`](#cryptop256) | `#pragma cx use crypto.p256` | 0.1.1 | crypto.bn,crypto.der,crypto.sha256 | - | ECDSA P-256 verification, ECDH and point encoding |
 | [`crypto.p256ct`](#cryptop256ct) | `#pragma cx use crypto.p256ct` | 0.2.0 | crypto.ct,crypto.sha256 | `pkgs/crypto/check-p256ct.cx` | Constant-time NIST P-256 ECDSA deterministic signing (RFC 6979) and ECDH with peer validation (zero crypto.bn/p256) |
+| [`crypto.p384`](#cryptop384) | `#pragma cx use crypto.p384` | 0.1.0 | crypto.bn,crypto.der | - | ECDSA P-384 signature verification and point decoding (FIPS 186-5, SEC 1) |
 | [`crypto.record`](#cryptorecord) | `#pragma cx use crypto.record` | 0.1.0 | crypto.chacha20poly1305,crypto.ct,crypto.gcm,crypto.tls13 | - | TLS 1.3 record protection helpers |
 | [`crypto.rsa`](#cryptorsa) | `#pragma cx use crypto.rsa` | 0.1.1 | crypto.bn,crypto.ct,crypto.sha256 | - | RSA PKCS#1 v1.5 (SHA-1/256/384/512) and RSA-PSS SHA-256 verification |
 | [`crypto.scrypt`](#cryptoscrypt) | `#pragma cx use crypto.scrypt` | 0.1.0 | crypto.ct,crypto.sha256,mem.bytes,mem.heap | `pkgs/crypto/check-scrypt.cx` | scrypt (RFC 7914) with a memory cap checked before allocation, PBKDF2-HMAC-SHA-256 and the Salsa20/8 core |
@@ -27,9 +28,9 @@
 | [`crypto.sha256`](#cryptosha256) | `#pragma cx use crypto.sha256` | 0.1.1 | - | - | SHA-256 and HMAC-SHA256 |
 | [`crypto.sha512`](#cryptosha512) | `#pragma cx use crypto.sha512` | 0.1.0 | - | - | SHA-512 and SHA-384 (FIPS 180-4) |
 | [`crypto.shake128`](#cryptoshake128) | `#pragma cx use crypto.shake128` | 0.1.0 | mem.bytes | `pkgs/crypto/check-shake128.cx` | FIPS 202 SHAKE128 extendable-output function with streaming absorb and squeeze |
-| [`crypto.tls13`](#cryptotls13) | `#pragma cx use crypto.tls13` | 0.2.0 | crypto.bn,crypto.ct,crypto.hkdf,crypto.p256,crypto.rsa,crypto.sha256,crypto.x25519,crypto.x509 | - | TLS 1.3 client handshake, x25519 and secp256r1 key exchange |
+| [`crypto.tls13`](#cryptotls13) | `#pragma cx use crypto.tls13` | 0.2.1 | crypto.bn,crypto.ct,crypto.hkdf,crypto.p256,crypto.p384,crypto.rsa,crypto.sha256,crypto.sha512,crypto.x25519,crypto.x509 | - | TLS 1.3 client handshake, x25519 and secp256r1 key exchange |
 | [`crypto.x25519`](#cryptox25519) | `#pragma cx use crypto.x25519` | 0.1.0 | - | - | X25519 key exchange |
-| [`crypto.x509`](#cryptox509) | `#pragma cx use crypto.x509` | 0.1.2 | crypto.bn,crypto.der,crypto.p256,crypto.rsa,crypto.sha256,crypto.sha512 | - | X.509 parsing and signature verification (RSA SHA-256/384/512, ECDSA P-256) |
+| [`crypto.x509`](#cryptox509) | `#pragma cx use crypto.x509` | 0.1.3 | crypto.bn,crypto.der,crypto.p256,crypto.p384,crypto.rsa,crypto.sha256,crypto.sha512 | - | X.509 parsing and signature verification (RSA SHA-256/384/512, ECDSA P-256/P-384 with SHA-256/384/512) |
 | [`crypto.xchacha20poly1305`](#cryptoxchacha20poly1305) | `#pragma cx use crypto.xchacha20poly1305` | 0.1.0 | crypto.chacha20poly1305,crypto.ct | `pkgs/crypto/check-xchacha20poly1305.cx` | HChaCha20 and XChaCha20-Poly1305 AEAD (draft-irtf-cfrg-xchacha) |
 
 ## crypto.aes
@@ -980,6 +981,114 @@ int cs_p256ct_sign_der(const unsigned char priv32[32], const unsigned char hash3
 | `p256_fe` | type | `typedef struct { unsigned v[8]; } p256_fe` |  |
 | `p256_pt` | type | `typedef struct { p256_fe x, y, z; } p256_pt` |  |
 
+## crypto.p384
+
+Source: [`pkgs/crypto/p384.cx`](../../../pkgs/crypto/p384.cx)
+
+ECDSA P-384 signature verification and point decoding (FIPS 186-5, SEC 1)
+
+### cs_p384_init
+
+```c
+int cs_p384_init(cs_p384_t *c)
+```
+
+[source](../../../pkgs/crypto/p384.cx#L253)
+
+### cs_p384_base
+
+```c
+int cs_p384_base(cs_p384_t *c, cs_p384_pt *g)
+```
+
+The base point G (Z = 1).
+
+[source](../../../pkgs/crypto/p384.cx#L278)
+
+### cs_p384_point_mul
+
+```c
+int cs_p384_point_mul(cs_p384_t *c, const cs_bn *k, const cs_p384_pt *p, cs_p384_pt *out)
+```
+
+[source](../../../pkgs/crypto/p384.cx#L285)
+
+### cs_p384_point_add
+
+```c
+int cs_p384_point_add(cs_p384_t *c, const cs_p384_pt *a, const cs_p384_pt *b, cs_p384_pt *out)
+```
+
+[source](../../../pkgs/crypto/p384.cx#L296)
+
+### cs_p384_point_is_inf
+
+```c
+int cs_p384_point_is_inf(const cs_p384_pt *p)
+```
+
+[source](../../../pkgs/crypto/p384.cx#L303)
+
+### cs_p384_point_xy
+
+```c
+int cs_p384_point_xy(cs_p384_t *c, unsigned char out[96], const cs_p384_pt *p)
+```
+
+Affine X || Y, 48 bytes each, big-endian.  -EINVAL for the point at infinity.
+
+[source](../../../pkgs/crypto/p384.cx#L306)
+
+### cs_p384_point_parse
+
+```c
+int cs_p384_point_parse(cs_p384_t *c, const unsigned char *buf, long len, cs_p384_pt *pt)
+```
+
+SEC1 sec.2.3.4: 0x04 || X || Y (97 bytes) or 0x02/0x03 || X (49 bytes).  The single byte 0x00 (the
+encoding of infinity) and the hybrid forms 0x06/0x07 are refused.
+
+[source](../../../pkgs/crypto/p384.cx#L319)
+
+### cs_p384_sig_parse
+
+```c
+int cs_p384_sig_parse(const unsigned char *der, long len, cs_bn *r, cs_bn *s)
+```
+
+ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }, nothing before or after.
+
+[source](../../../pkgs/crypto/p384.cx#L358)
+
+### cs_p384_verify_digest
+
+```c
+int cs_p384_verify_digest(cs_p384_t *c, const cs_p384_pt *q, const cs_bn *e, const cs_bn *r, const cs_bn *s)
+```
+
+FIPS 186-5 sec.6.4.2 steps 1 and 4-10: w = s^-1, u1 = e w, u2 = r w, R = u1 G + u2 Q, accept when
+R is not infinity and x(R) mod n == r.  e is the already truncated digest integer; it may be >= n
+(e < 2^384 < 2n), so it is reduced once.  0 when valid, -EINVAL otherwise.
+
+[source](../../../pkgs/crypto/p384.cx#L373)
+
+### cs_p384_verify
+
+```c
+int cs_p384_verify(cs_p384_t *c, const cs_p384_pt *q, const unsigned char *hash, long hashlen, const unsigned char *der, long len)
+```
+
+Parse the DER signature, take the leftmost min(48, hashlen) bytes of the digest as e, verify.
+
+[source](../../../pkgs/crypto/p384.cx#L398)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `cs_p384_t` | type | `typedef struct cs_p384_t` |  |
+| `cs_p384_pt` | type | `typedef struct cs_p384_pt` | A point in Jacobian coordinates (x = X/Z^2, y = Y/Z^3); Z == 0 encodes infinity. |
+
 ## crypto.record
 
 Source: [`pkgs/crypto/record.cx`](../../../pkgs/crypto/record.cx)
@@ -1459,7 +1568,7 @@ TLS 1.3 client handshake, x25519 and secp256r1 key exchange
 void cs_tls13_transcript_init(cs_tls13_transcript *t)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L96)
+[source](../../../pkgs/crypto/tls13.cx#L99)
 
 ### cs_tls13_transcript_add
 
@@ -1467,7 +1576,7 @@ void cs_tls13_transcript_init(cs_tls13_transcript *t)
 int cs_tls13_transcript_add(cs_tls13_transcript *t, const unsigned char *p, long n)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L98)
+[source](../../../pkgs/crypto/tls13.cx#L101)
 
 ### cs_tls13_transcript_hash
 
@@ -1478,7 +1587,7 @@ int cs_tls13_transcript_hash(const cs_tls13_transcript *t, unsigned char out[CS_
 The hash does not consume the state: cs_sha256_final() is applied to a copy, so the transcript keeps
 absorbing messages after a hash was taken.
 
-[source](../../../pkgs/crypto/tls13.cx#L104)
+[source](../../../pkgs/crypto/tls13.cx#L107)
 
 ### cs_tls13_early_secret
 
@@ -1486,7 +1595,7 @@ absorbing messages after a hash was taken.
 int cs_tls13_early_secret(const unsigned char psk[CS_TLS13_HASH], unsigned char out[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L111)
+[source](../../../pkgs/crypto/tls13.cx#L114)
 
 ### cs_tls13_derived
 
@@ -1496,7 +1605,7 @@ int cs_tls13_derived(const unsigned char secret[CS_TLS13_HASH], unsigned char ou
 
 Derive-Secret(secret, "derived", "") -- the context is Hash(""), not the empty context.
 
-[source](../../../pkgs/crypto/tls13.cx#L118)
+[source](../../../pkgs/crypto/tls13.cx#L121)
 
 ### cs_tls13_handshake_secret
 
@@ -1504,7 +1613,7 @@ Derive-Secret(secret, "derived", "") -- the context is Hash(""), not the empty c
 int cs_tls13_handshake_secret(const unsigned char derived[CS_TLS13_HASH], const unsigned char shared[CS_TLS13_HASH], unsigned char out[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L127)
+[source](../../../pkgs/crypto/tls13.cx#L130)
 
 ### cs_tls13_master_secret
 
@@ -1512,7 +1621,7 @@ int cs_tls13_handshake_secret(const unsigned char derived[CS_TLS13_HASH], const 
 int cs_tls13_master_secret(const unsigned char derived[CS_TLS13_HASH], unsigned char out[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L134)
+[source](../../../pkgs/crypto/tls13.cx#L137)
 
 ### cs_tls13_traffic_secret
 
@@ -1520,7 +1629,7 @@ int cs_tls13_master_secret(const unsigned char derived[CS_TLS13_HASH], unsigned 
 int cs_tls13_traffic_secret(const unsigned char secret[CS_TLS13_HASH], const char *label, const unsigned char thash[CS_TLS13_HASH], unsigned char out[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L140)
+[source](../../../pkgs/crypto/tls13.cx#L143)
 
 ### cs_tls13_finished_key
 
@@ -1528,7 +1637,7 @@ int cs_tls13_traffic_secret(const unsigned char secret[CS_TLS13_HASH], const cha
 int cs_tls13_finished_key(const unsigned char secret[CS_TLS13_HASH], unsigned char out[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L150)
+[source](../../../pkgs/crypto/tls13.cx#L153)
 
 ### cs_tls13_finished_value
 
@@ -1536,7 +1645,7 @@ int cs_tls13_finished_key(const unsigned char secret[CS_TLS13_HASH], unsigned ch
 int cs_tls13_finished_value(const unsigned char finished_key[CS_TLS13_HASH], const unsigned char thash[CS_TLS13_HASH], unsigned char out[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L156)
+[source](../../../pkgs/crypto/tls13.cx#L159)
 
 ### cs_tls13_finished_check
 
@@ -1544,7 +1653,7 @@ int cs_tls13_finished_value(const unsigned char finished_key[CS_TLS13_HASH], con
 int cs_tls13_finished_check(const unsigned char secret[CS_TLS13_HASH], const unsigned char thash[CS_TLS13_HASH], const unsigned char *value, long n)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L163)
+[source](../../../pkgs/crypto/tls13.cx#L166)
 
 ### cs_tls13_keylen
 
@@ -1552,7 +1661,7 @@ int cs_tls13_finished_check(const unsigned char secret[CS_TLS13_HASH], const uns
 int cs_tls13_keylen(int suite)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L185)
+[source](../../../pkgs/crypto/tls13.cx#L188)
 
 ### cs_tls13_traffic_keys
 
@@ -1560,7 +1669,7 @@ int cs_tls13_keylen(int suite)
 int cs_tls13_traffic_keys(const unsigned char secret[CS_TLS13_HASH], int suite, cs_tls13_keys *k)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L192)
+[source](../../../pkgs/crypto/tls13.cx#L195)
 
 ### cs_tls13_traffic_secret_update
 
@@ -1568,7 +1677,7 @@ int cs_tls13_traffic_keys(const unsigned char secret[CS_TLS13_HASH], int suite, 
 int cs_tls13_traffic_secret_update(const unsigned char secret[CS_TLS13_HASH], unsigned char next[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L210)
+[source](../../../pkgs/crypto/tls13.cx#L213)
 
 ### cs_tls13_message
 
@@ -1578,7 +1687,7 @@ long cs_tls13_message(const unsigned char *p, long avail)
 
 The declared length of the message at p, header included, or -EAGAIN while it is still incomplete.
 
-[source](../../../pkgs/crypto/tls13.cx#L220)
+[source](../../../pkgs/crypto/tls13.cx#L223)
 
 ### cs_tls13_alpn_list
 
@@ -1589,7 +1698,7 @@ long cs_tls13_alpn_list(const char *const *names, int n, unsigned char *out, lon
 The ProtocolNameList body (RFC 7301 sec.3.1) for NAMES[0..N): each name is 1..255 bytes, as a
 length byte and the name.  Its length, or -EINVAL for a bad name, -ENOBUFS past CAP.
 
-[source](../../../pkgs/crypto/tls13.cx#L274)
+[source](../../../pkgs/crypto/tls13.cx#L277)
 
 ### cs_tls13_client_hello_ks
 
@@ -1597,7 +1706,7 @@ length byte and the name.  Its length, or -EINVAL for a bad name, -ENOBUFS past 
 long cs_tls13_client_hello_ks(unsigned char *out, long cap, const unsigned char random[32], int group, const unsigned char *keyshare, long kslen, const char *sni, long snilen)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L356)
+[source](../../../pkgs/crypto/tls13.cx#L359)
 
 ### cs_tls13_client_hello
 
@@ -1607,7 +1716,7 @@ long cs_tls13_client_hello(unsigned char *out, long cap, const unsigned char ran
 
 The x25519-only form kept for callers and fixtures that predate the secp256r1 retry.
 
-[source](../../../pkgs/crypto/tls13.cx#L362)
+[source](../../../pkgs/crypto/tls13.cx#L365)
 
 ### cs_tls13_parse_server_hello
 
@@ -1615,7 +1724,7 @@ The x25519-only form kept for callers and fixtures that predate the secp256r1 re
 int cs_tls13_parse_server_hello(const unsigned char *body, long n, cs_tls13_sh *sh)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L392)
+[source](../../../pkgs/crypto/tls13.cx#L395)
 
 ### cs_tls13_parse_ee
 
@@ -1626,7 +1735,7 @@ int cs_tls13_parse_ee(const unsigned char *body, long n, const unsigned char **a
 EncryptedExtensions: only the extension list is validated; ALPN is surfaced for the caller because a
 client that offers one must check the server chose it.  Any other extension is ignored.
 
-[source](../../../pkgs/crypto/tls13.cx#L457)
+[source](../../../pkgs/crypto/tls13.cx#L460)
 
 ### cs_tls13_cert_begin
 
@@ -1634,7 +1743,7 @@ client that offers one must check the server chose it.  Any other extension is i
 int cs_tls13_cert_begin(cs_tls13_cert_iter *it, const unsigned char *body, long n)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L497)
+[source](../../../pkgs/crypto/tls13.cx#L500)
 
 ### cs_tls13_cert_next
 
@@ -1644,7 +1753,7 @@ int cs_tls13_cert_next(cs_tls13_cert_iter *it, const unsigned char **der, long *
 
 0 with *der pointing at the next certificate, 1 at the end of the chain, negative on a malformed one.
 
-[source](../../../pkgs/crypto/tls13.cx#L516)
+[source](../../../pkgs/crypto/tls13.cx#L519)
 
 ### cs_tls13_parse_cert_verify
 
@@ -1652,7 +1761,7 @@ int cs_tls13_cert_next(cs_tls13_cert_iter *it, const unsigned char **der, long *
 int cs_tls13_parse_cert_verify(const unsigned char *body, long n, cs_tls13_cv *cv)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L542)
+[source](../../../pkgs/crypto/tls13.cx#L545)
 
 ### cs_tls13_check_cert_verify
 
@@ -1660,7 +1769,7 @@ int cs_tls13_parse_cert_verify(const unsigned char *body, long n, cs_tls13_cv *c
 int cs_tls13_check_cert_verify(const cs_x509 *leaf, const cs_tls13_cv *cv, const unsigned char thash[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L573)
+[source](../../../pkgs/crypto/tls13.cx#L584)
 
 ### cs_tls13_client_start_identity
 
@@ -1668,7 +1777,7 @@ int cs_tls13_check_cert_verify(const cs_x509 *leaf, const cs_tls13_cv *cv, const
 int cs_tls13_client_start_identity(cs_tls13_client *c, const unsigned char priv[32], const unsigned char random[32], const cs_x509_identity *peer, long now, unsigned char *out, long cap, long *outlen)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L740)
+[source](../../../pkgs/crypto/tls13.cx#L763)
 
 ### cs_tls13_client_start_alpn
 
@@ -1676,7 +1785,7 @@ int cs_tls13_client_start_identity(cs_tls13_client *c, const unsigned char priv[
 int cs_tls13_client_start_alpn(cs_tls13_client *c, const unsigned char priv[32], const unsigned char random[32], const cs_x509_identity *peer, long now, const unsigned char *alpn, long alpnlen, unsigned char *out, long cap, long *outlen)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L748)
+[source](../../../pkgs/crypto/tls13.cx#L771)
 
 ### cs_tls13_client_alpn
 
@@ -1686,7 +1795,7 @@ long cs_tls13_client_alpn(const cs_tls13_client *c, const unsigned char **name)
 
 The negotiated ALPN protocol: its length and *NAME, or 0 when none was negotiated.
 
-[source](../../../pkgs/crypto/tls13.cx#L758)
+[source](../../../pkgs/crypto/tls13.cx#L781)
 
 ### cs_tls13_client_start
 
@@ -1694,7 +1803,7 @@ The negotiated ALPN protocol: its length and *NAME, or 0 when none was negotiate
 int cs_tls13_client_start(cs_tls13_client *c, const unsigned char priv[32], const unsigned char random[32], const char *sni, long snilen, long now, unsigned char *out, long cap, long *outlen)
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L765)
+[source](../../../pkgs/crypto/tls13.cx#L788)
 
 ### cs_tls13_client_retry
 
@@ -1706,7 +1815,7 @@ The second ClientHello of a HelloRetryRequest: same random, same SNI, the key sh
 for.  The caller passes a fresh 32-byte seed; it becomes the x25519 private key or, for
 secp256r1, the reduced scalar of the ephemeral key.
 
-[source](../../../pkgs/crypto/tls13.cx#L775)
+[source](../../../pkgs/crypto/tls13.cx#L798)
 
 ### cs_tls13_client_recv
 
@@ -1718,7 +1827,7 @@ Feed one complete handshake message, header included.  0 means it was accepted a
 1 is the HelloRetryRequest case, where the caller must send the ClientHello built by
 cs_tls13_client_retry(); a negative errno means the connection is failed and stays failed.
 
-[source](../../../pkgs/crypto/tls13.cx#L946)
+[source](../../../pkgs/crypto/tls13.cx#L969)
 
 ### cs_tls13_client_finished
 
@@ -1726,7 +1835,7 @@ cs_tls13_client_retry(); a negative errno means the connection is failed and sta
 int cs_tls13_client_finished(const cs_tls13_client *c, unsigned char out[CS_TLS13_HASH])
 ```
 
-[source](../../../pkgs/crypto/tls13.cx#L961)
+[source](../../../pkgs/crypto/tls13.cx#L984)
 
 ### Constants and types
 
@@ -1796,7 +1905,7 @@ int cs_x25519_base(const unsigned char scalar[32], unsigned char out[32])
 
 Source: [`pkgs/crypto/x509.cx`](../../../pkgs/crypto/x509.cx)
 
-X.509 parsing and signature verification (RSA SHA-256/384/512, ECDSA P-256)
+X.509 parsing and signature verification (RSA SHA-256/384/512, ECDSA P-256/P-384 with SHA-256/384/512)
 
 ### cs_x509_parse
 
@@ -1804,7 +1913,7 @@ X.509 parsing and signature verification (RSA SHA-256/384/512, ECDSA P-256)
 int cs_x509_parse(const unsigned char *der, long len, cs_x509 *c)
 ```
 
-[source](../../../pkgs/crypto/x509.cx#L401)
+[source](../../../pkgs/crypto/x509.cx#L412)
 
 ### cs_x509_valid_at
 
@@ -1812,7 +1921,7 @@ int cs_x509_parse(const unsigned char *der, long len, cs_x509 *c)
 int cs_x509_valid_at(const cs_x509 *c, long now)
 ```
 
-[source](../../../pkgs/crypto/x509.cx#L468)
+[source](../../../pkgs/crypto/x509.cx#L479)
 
 ### cs_x509_ca
 
@@ -1820,7 +1929,7 @@ int cs_x509_valid_at(const cs_x509 *c, long now)
 int cs_x509_ca(const cs_x509 *c)
 ```
 
-[source](../../../pkgs/crypto/x509.cx#L473)
+[source](../../../pkgs/crypto/x509.cx#L484)
 
 ### cs_x509_sig_units
 
@@ -1828,7 +1937,7 @@ int cs_x509_ca(const cs_x509 *c)
 unsigned cs_x509_sig_units(const cs_x509 *child, const cs_x509 *issuer)
 ```
 
-[source](../../../pkgs/crypto/x509.cx#L487)
+[source](../../../pkgs/crypto/x509.cx#L501)
 
 ### cs_x509_verify_sig
 
@@ -1836,7 +1945,7 @@ unsigned cs_x509_sig_units(const cs_x509 *child, const cs_x509 *issuer)
 int cs_x509_verify_sig(const cs_x509 *child, const cs_x509 *issuer)
 ```
 
-[source](../../../pkgs/crypto/x509.cx#L494)
+[source](../../../pkgs/crypto/x509.cx#L511)
 
 ### cs_x509_cn
 
@@ -1847,7 +1956,7 @@ int cs_x509_cn(const cs_x509 *c, const unsigned char **out, long *n)
 Walk the subject's RDNSequence for the first CN.  An RDN is SET OF { OID, value }; the value of a CN is
 a PrintableString or UTF8String, so its raw bytes are handed back rather than decoded.
 
-[source](../../../pkgs/crypto/x509.cx#L532)
+[source](../../../pkgs/crypto/x509.cx#L562)
 
 ### cs_x509_san_dns
 
@@ -1857,7 +1966,7 @@ int cs_x509_san_dns(const cs_x509 *c, int index, const unsigned char **out, long
 
 subjectAltName ::= SEQUENCE OF GeneralName, dNSName = [2] IA5String = tag 0x82.
 
-[source](../../../pkgs/crypto/x509.cx#L558)
+[source](../../../pkgs/crypto/x509.cx#L588)
 
 ### cs_x509_check_names
 
@@ -1867,7 +1976,7 @@ int cs_x509_check_names(const cs_x509 *issuer, const cs_x509 *child, int dns_cn_
 
 Apply one parsed issuer's policy to one descendant, not just the SAN that matched the URL.
 
-[source](../../../pkgs/crypto/x509.cx#L614)
+[source](../../../pkgs/crypto/x509.cx#L644)
 
 ### cs_x509_match_dns
 
@@ -1875,7 +1984,7 @@ Apply one parsed issuer's policy to one descendant, not just the SAN that matche
 int cs_x509_match_dns(const cs_x509 *c, const char *host)
 ```
 
-[source](../../../pkgs/crypto/x509.cx#L656)
+[source](../../../pkgs/crypto/x509.cx#L686)
 
 ### cs_x509_identity_valid
 
@@ -1883,7 +1992,7 @@ int cs_x509_match_dns(const cs_x509 *c, const char *host)
 int cs_x509_identity_valid(const cs_x509_identity *id)
 ```
 
-[source](../../../pkgs/crypto/x509.cx#L680)
+[source](../../../pkgs/crypto/x509.cx#L710)
 
 ### cs_x509_match_identity
 
@@ -1891,13 +2000,14 @@ int cs_x509_identity_valid(const cs_x509_identity *id)
 int cs_x509_match_identity(const cs_x509 *c, const cs_x509_identity *id)
 ```
 
-[source](../../../pkgs/crypto/x509.cx#L685)
+[source](../../../pkgs/crypto/x509.cx#L715)
 
 ### Constants and types
 
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `cs_x509` | type | `typedef struct cs_x509` |  |
+| `CS_X509_SIG_EC384` | const | `CS_X509_SIG_EC384` |  |
 | `cs_x509_identity` | type | `typedef struct cs_x509_identity` | DNS keeps the legacy SAN/CN policy. |
 
 ## crypto.xchacha20poly1305
