@@ -109,7 +109,8 @@ already maps every std and pkgs prefix with `R` rows.
 1. `std/api.tsv`: one row per std function: `module symbol signature error_model platforms test`.
    `grep -P '\ttx_len\t' std/api.tsv` gives `long tx_len(const char *s, long cap)`.
 2. `index.tsv`: one row per package: `pkg ver tier min_core sha256 path deps desc`.
-3. `docs/api/` (generated, searchable at openc99.com/docs) and the header comment of the module
+3. The API reference (searchable at openc99.com/docs; `cx tools/gen-api-docs.cx -- --write`
+   writes it locally into `docs/api/`, which is not committed) and the header comment of the module
    source, which states ownership and limits.
 
 Read the signature before calling: many std text functions take an explicit length or capacity
