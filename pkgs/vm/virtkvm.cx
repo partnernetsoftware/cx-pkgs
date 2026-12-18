@@ -1,0 +1,248 @@
+#pragma cx module virtkvm
+/* pkgs/vm/virtkvm.cx -- Linux KVM accelerator for the arm64 virt machine (vm.virtkvm).
+ *
+ * Implements the vma_accel interface of vm.virt on KVM/arm64, from the KVM API document
+ * (Documentation/virt/kvm/api.rst: KVM_ARM_PREFERRED_TARGET, KVM_ARM_VCPU_INIT with the PSCI 0.2
+ * feature, KVM_SET_ONE_REG core registers, KVM_IRQ_LINE with the SPI type, KVM_EXIT_MMIO,
+ * KVM_EXIT_SYSTEM_EVENT) and devices/arm-vgic-v3.rst (in-kernel GICv3: distributor and
+ * redistributor addresses, number of interrupts, CTRL_INIT). One vCPU. KVM_RUN is broken out of
+ * every 20 ms by SIGALRM (setitimer), which vma_run sees as a tick. No QEMU code (plan 7.5).
+ *
+ *   int  vmak_open(vmak_kvm *k, vma_accel *a)    /dev/kvm, VM, vCPU, GICv3; fills A (vma_create)
+ * A failure leaves the step and errno in a->why; vmak_open closes what it opened. */
+#pragma cx use vm.kvm
+#pragma cx use vm.virt
+#pragma cx use sys.syscall
+#pragma cx use sys.sig
+#pragma cx use sys.fs
+
+/* _IOR/_IOW/_IOWR(KVMIO = 0xAE, nr, size) */
+#define VMAK_IOW(nr, sz) ((1L << 30) | ((long)(sz) << 16) | 0xAE00L | (nr))
+#define VMAK_IOR(nr, sz) ((2L << 30) | ((long)(sz) << 16) | 0xAE00L | (nr))
+#define VMAK_IOWR(nr, sz) ((3L << 30) | ((long)(sz) << 16) | 0xAE00L | (nr))
+#define VMAK_ARM_VCPU_INIT VMAK_IOW(0xae, 32)
+#define VMAK_ARM_PREFERRED_TARGET VMAK_IOR(0xaf, 32)
+#define VMAK_SET_ONE_REG VMAK_IOW(0xac, 16)
+#define VMAK_CREATE_DEVICE VMAK_IOWR(0xe0, 12)
+#define VMAK_SET_DEVICE_ATTR VMAK_IOW(0xe1, 24)
+/* KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | (offset in struct kvm_regs / 4) */
+#define VMAK_REG_CORE(idx) (0x6030000000100000ULL | (uint64_t)(idx))
+enum { VMAK_DEV_VGIC_V3 = 7, VMAK_GRP_ADDR = 0, VMAK_GRP_NR_IRQS = 3, VMAK_GRP_CTRL = 4 };
+enum { VMAK_ADDR_DIST = 2, VMAK_ADDR_REDIST = 3, VMAK_PSCI_0_2 = 2, VMAK_TICK_MS = 20 };
+enum { VMAK_NR_SETITIMER = 103 }; /* arm64; KVM/arm64 runs on arm64 hosts only */
+
+typedef struct vmak_kvm {
+    vmk_sys sys;
+    vmk_vm vm;
+    vmk_vcpu cpu;
+    int gic_fd;
+    int timer_on;
+    vma_accel *a;
+} vmak_kvm;
+
+static volatile int vmak_ticks;
+
+static void vmak_on_alarm(int sig) {
+    (void)sig;
+    vmak_ticks++;
+}
+
+static int vmak_fail(vmak_kvm *k, const char *step, long r) {
+    snprintf(k->a->why, sizeof k->a->why, "%s: %s", step, strerror((int)-r));
+    return (int)r;
+}
+
+static int vmak_attr(int fd, uint32_t group, uint64_t attr, void *val) {
+    struct {
+        uint32_t flags, group;
+        uint64_t attr, addr;
+    } a;
+    a.flags = 0;
+    a.group = group;
+    a.attr = attr;
+    a.addr = (uint64_t)(long)val;
+    return (int)vmk_fd_ioctl(fd, VMAK_SET_DEVICE_ATTR, &a);
+}
+
+static int vmak_map(void *ud, int slot, uint64_t gpa, void *host, uint64_t n, int log_dirty) {
+    vmak_kvm *k = (vmak_kvm *)ud;
+    int r = vmk_mem_slot(&k->vm, slot, gpa, host, n, log_dirty ? VMK_MEM_LOG_DIRTY_PAGES : 0);
+    return r < 0 ? vmak_fail(k, "KVM_SET_USER_MEMORY_REGION", r) : 0;
+}
+
+static int vmak_dirty(void *ud, int slot, uint64_t *bitmap, long words) {
+    vmak_kvm *k = (vmak_kvm *)ud;
+    (void)words;
+    return vmk_dirty_log(&k->vm, slot, bitmap);
+}
+
+static int vmak_spi(void *ud, int spi, int level) {
+    vmak_kvm *k = (vmak_kvm *)ud;
+    return vmk_irq_line(&k->vm, (1 << 24) /* KVM_ARM_IRQ_TYPE_SPI */ | (32 + spi), level);
+}
+
+static int vmak_set_reg(void *ud, int reg, uint64_t v) {
+    vmak_kvm *k = (vmak_kvm *)ud;
+    uint64_t r[2], id;
+    if (reg >= VMA_R_X0 && reg <= 30) id = VMAK_REG_CORE(2 * reg);
+    else if (reg == VMA_R_SP) id = VMAK_REG_CORE(62);
+    else if (reg == VMA_R_PC) id = VMAK_REG_CORE(64);
+    else if (reg == VMA_R_PSTATE) id = VMAK_REG_CORE(66);
+    else return -EINVAL;
+    r[0] = id;
+    r[1] = (uint64_t)(long)&v;
+    return (int)vmk_fd_ioctl(k->cpu.fd, VMAK_SET_ONE_REG, r);
+}
+
+static int vmak_timer(int on) {
+    long itv[4];
+    memset(itv, 0, sizeof itv);
+    if (on) {
+        int r = sy_sig_handle(14 /* SIGALRM */, vmak_on_alarm);
+        if (r < 0) return r;
+        itv[1] = VMAK_TICK_MS * 1000;
+        itv[3] = itv[1];
+    }
+    return (int)sy_syscall6(VMAK_NR_SETITIMER, 0 /* ITIMER_REAL */, (long)itv, 0, 0, 0);
+}
+
+static int vmak_run(void *ud, vma_exit *e) {
+    vmak_kvm *k = (vmak_kvm *)ud;
+    int r, reason;
+    if (!k->timer_on) {
+        r = vmak_timer(1);
+        if (r < 0) return vmak_fail(k, "setitimer", r);
+        k->timer_on = 1;
+    }
+    r = vmk_run(&k->cpu);
+    if (r == -EINTR || r == -EAGAIN) {
+        e->kind = VMA_X_TICK;
+        return 0;
+    }
+    if (r < 0) return vmak_fail(k, "KVM_RUN", r);
+    reason = vmk_exit_reason(&k->cpu);
+    if (reason == VMK_EXIT_MMIO) {
+        e->kind = VMA_X_MMIO;
+        e->addr = vmk_mmio_addr(&k->cpu);
+        e->len = vmk_mmio_len(&k->cpu);
+        e->wr = vmk_mmio_is_write(&k->cpu);
+        e->data = vmk_mmio_data(&k->cpu);
+        return 0;
+    }
+    if (reason == VMK_EXIT_INTR) {
+        e->kind = VMA_X_TICK;
+        return 0;
+    }
+    e->detail = vmk_exit_detail(&k->cpu);
+    if (reason == VMK_EXIT_SYSTEM_EVENT) {
+        uint64_t t = e->detail & 0xffffffffu;
+        if (t == 1) e->kind = VMA_X_POWEROFF;
+        else if (t == 2) e->kind = VMA_X_RESET;
+        else {
+            e->kind = VMA_X_ERROR;
+            snprintf(k->a->why, sizeof k->a->why, "KVM system event %llu (3 = guest crash)", (unsigned long long)t);
+        }
+        return 0;
+    }
+    e->kind = VMA_X_ERROR;
+    snprintf(k->a->why, sizeof k->a->why, "KVM exit %d%s", reason,
+             reason == VMK_EXIT_FAIL_ENTRY ? " (entry failed)" : reason == VMK_EXIT_INTERNAL_ERROR ? " (internal error)"
+             : reason == 28 ? " (ARM NISV: MMIO access KVM cannot decode)" : "");
+    return 0;
+}
+
+static void vmak_close(void *ud) {
+    vmak_kvm *k = (vmak_kvm *)ud;
+    if (k->timer_on) vmak_timer(0);
+    k->timer_on = 0;
+    vmk_vcpu_close(&k->cpu);
+    if (k->gic_fd >= 0) sy_close(k->gic_fd);
+    k->gic_fd = -1;
+    vmk_vm_close(&k->vm);
+    vmk_close(&k->sys);
+}
+
+/* Open KVM with one vCPU (PSCI 0.2) and an in-kernel GICv3 at the machine's addresses; point A at
+   it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENODEV no /dev/kvm). */
+int vmak_open(vmak_kvm *k, vma_accel *a) {
+    uint32_t init[8], cd[3], nr = VMA_NR_IRQS;
+    uint64_t addr;
+    const char *ha = vmk_host_arch();
+    int r;
+    memset(k, 0, sizeof *k);
+    memset(a, 0, sizeof *a);
+    k->sys.fd = -1;
+    k->vm.fd = -1;
+    k->cpu.fd = -1;
+    k->gic_fd = -1;
+    k->a = a;
+    a->ud = k;
+    a->name = "kvm";
+    a->map = vmak_map;
+    a->dirty = vmak_dirty;
+    a->spi = vmak_spi;
+    a->set_reg = vmak_set_reg;
+    a->run = vmak_run;
+    a->close = vmak_close;
+    if (!ha || strcmp(ha, "arm64") != 0) return vmak_fail(k, "host", -ENOSYS); /* ENOSYS: refuse, arm64 guests need an arm64 Linux host */
+    r = vmk_open(&k->sys);
+    if (r < 0) return vmak_fail(k, "/dev/kvm", r);
+    r = vmk_vm_create_bare(&k->sys, &k->vm, 0); /* type 0: 40-bit IPA */
+    if (r < 0) {
+        vmak_fail(k, "KVM_CREATE_VM", r);
+        goto fail;
+    }
+    r = vmk_vcpu_open(&k->vm, 0, &k->cpu);
+    if (r < 0) {
+        vmak_fail(k, "KVM_CREATE_VCPU", r);
+        goto fail;
+    }
+    memset(init, 0, sizeof init);
+    r = (int)vmk_fd_ioctl(k->vm.fd, VMAK_ARM_PREFERRED_TARGET, init);
+    if (r < 0) {
+        vmak_fail(k, "KVM_ARM_PREFERRED_TARGET", r);
+        goto fail;
+    }
+    memset(init + 1, 0, 7 * sizeof init[0]);
+    init[1] = 1u << VMAK_PSCI_0_2;
+    r = (int)vmk_fd_ioctl(k->cpu.fd, VMAK_ARM_VCPU_INIT, init);
+    if (r < 0) {
+        vmak_fail(k, "KVM_ARM_VCPU_INIT", r);
+        goto fail;
+    }
+    cd[0] = VMAK_DEV_VGIC_V3;
+    cd[1] = 0;
+    cd[2] = 0;
+    r = (int)vmk_fd_ioctl(k->vm.fd, VMAK_CREATE_DEVICE, cd);
+    if (r < 0) {
+        vmak_fail(k, "KVM_CREATE_DEVICE vgic-v3", r);
+        goto fail;
+    }
+    k->gic_fd = (int)cd[1];
+    addr = VMA_GICD;
+    r = vmak_attr(k->gic_fd, VMAK_GRP_ADDR, VMAK_ADDR_DIST, &addr);
+    if (r < 0) {
+        vmak_fail(k, "vgic distributor address", r);
+        goto fail;
+    }
+    addr = VMA_GICR;
+    r = vmak_attr(k->gic_fd, VMAK_GRP_ADDR, VMAK_ADDR_REDIST, &addr);
+    if (r < 0) {
+        vmak_fail(k, "vgic redistributor address", r);
+        goto fail;
+    }
+    r = vmak_attr(k->gic_fd, VMAK_GRP_NR_IRQS, 0, &nr);
+    if (r < 0) {
+        vmak_fail(k, "vgic nr_irqs", r);
+        goto fail;
+    }
+    r = vmak_attr(k->gic_fd, VMAK_GRP_CTRL, 0 /* KVM_DEV_ARM_VGIC_CTRL_INIT */, 0);
+    if (r < 0) {
+        vmak_fail(k, "vgic init", r);
+        goto fail;
+    }
+    return 0;
+fail:
+    vmak_close(k);
+    return r;
+}
