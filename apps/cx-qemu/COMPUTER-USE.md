@@ -78,7 +78,7 @@ sources by `apps/cx-qemu/check-a11y-schema.cx`.
   dataitem headeritem text image hyperlink scrollbar slider spinner progressbar toolbar
   statusbar tooltip document group separator ...`), plus `application` and `unknown`. The TSV
   lists for each role the UIA control type id, the AT-SPI roles mapped onto it and the macOS AX
-  roles the future macOS agent maps onto it.
+  roles the macOS agent (`guest/qax.cx`) maps onto it.
 - **States**: `enabled focusable focused offscreen password checked mixed expanded collapsed
   selected readonly`.
 - **Actions**: `invoke focus set_value toggle expand collapse select scroll_into_view
@@ -117,4 +117,5 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
 - The live picture for people is VNC / the browser viewer (`--vnc`, `--web`). Next: a
   low-latency binary stream for agents (dirty rectangles out, input in) on a socket.
 - Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
-- macOS guests (AX accessibility) follow the same schema when their agent lands.
+- macOS guests (`cx-qemu macos mcp`, AX accessibility in `guest/qax.cx`) follow the same schema;
+  their MCP server has the v1 tools so far (no clipboard, drag or recording yet).
