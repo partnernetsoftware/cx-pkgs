@@ -90,6 +90,6 @@ for m in "${need[@]}"; do
 done
 echo "L1 modules to insmod: $(tr '\n' ' ' < "$out/l1-modules/order")"
 
-cp x/bin/busybox "$out/busybox"
+cp "$(find x -path "*bin/busybox" -type f | head -n 1)" "$out/busybox"
 file "$out/busybox" || true
 rm -rf "$work"
