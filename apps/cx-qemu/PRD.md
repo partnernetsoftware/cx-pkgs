@@ -100,6 +100,89 @@ PR, so this stays a description of the system as it is, not a history.
   disks published privately in `cxq-images`.
 - `cx-darwin` (layer 3, [#64]).
 
+## Terms (living: a PR that introduces a term adds it here)
+
+One line each, for every acronym and project term used in this file. Plain words win: when a term
+here is ambiguous, write the qualified form (for example never a bare "KVM").
+
+**Two different "KVM"**
+| Term | Meaning |
+|---|---|
+| KVM accel | Linux Kernel-based Virtual Machine (`/dev/kvm`): the Linux hypervisor, one of the CPU accelerators next to WHP, HVF and VZ |
+| KVM control | keyboard / video / mouse: host-side screen capture and key/pointer injection that computer use drives, with the guest's accessibility tree; works the same over every accelerator and the soft CPU |
+
+**CPU execution**
+| Term | Meaning |
+|---|---|
+| accel | the swappable CPU executor under a machine: KVM accel, WHP, HVF, VZ or soft (`--accel`) |
+| WHP | Windows Hypervisor Platform: Windows' user-mode hypervisor API (WinHvPlatform.dll) |
+| HVF | Hypervisor.framework: Apple's low-level hypervisor API on macOS (we drive arm64 vCPUs with it) |
+| VZ | Virtualization.framework: Apple's high-level VM API; the only route to macOS guests |
+| Rosetta / VZ+Rosetta | Apple's x86_64-to-arm64 translator; inside a macOS guest, or shared into an arm64 Linux guest by VZ (user mode only) |
+| in-guest x64 | x86_64 programs run by the guest OS's own emulation (Windows on arm64, Rosetta in macOS) |
+| soft | pure-cx software CPU (`vm.x86`, `vm.a64`): runs when no accelerator is available |
+| BT / block translator | the soft CPU turns a guest basic block into host machine code once, then reruns it (`vm.x86bt`); a kind of JIT |
+| JIT | just-in-time compilation; also GitHub's "JIT runner config", a one-job runner registration token |
+| xlate | plan phase V5: guest user-mode code translated to cx tape |
+| TLB / iTLB | translation lookaside buffer: cache of guest virtual-to-physical page lookups (i = instruction fetch) |
+| MMU | memory management unit: page tables and permissions |
+| MIPS | million guest instructions per second (soft CPU speed) |
+| EL0 / EL1 | arm64 exception levels: user / kernel |
+| SMP | several vCPUs in one guest (`--smp N`) |
+| vCPU | a guest CPU as the accelerator runs it |
+
+**Machines, firmware, devices**
+| Term | Meaning |
+|---|---|
+| PC | the x86 machine model (`vm.pc`): chips and buses of a standard PC |
+| virt | the arm64 machine model (`vm.virt`), shaped after the common arm64 "virt" board |
+| UEFI | Unified Extensible Firmware Interface: the firmware standard Windows and modern OSes boot from |
+| OVMF / AAVMF | open-source UEFI firmware builds (EDK2) for x86_64 / arm64 VMs; we ship them in images, not in cx.com |
+| ACPI | Advanced Configuration and Power Interface: tables describing hardware, plus power-off (S5) |
+| fw_cfg | firmware configuration device: how the VMM hands files and ACPI tables to OVMF |
+| PCI | the device bus (config space, BARs); MSI / MSI-X = interrupts sent as memory writes |
+| NVMe | NVM Express: the PCI disk controller standard Windows boots from |
+| AHCI | SATA disk controller standard (alternative to NVMe) |
+| virtio | standard paravirtual devices (blk disk, net, input, gpu), here over MMIO |
+| MMIO | memory-mapped I/O: device registers at guest physical addresses |
+| PIC / PIT / APIC / LAPIC / I/O APIC | x86 interrupt controller (8259), timer (8254), advanced interrupt controllers (local per CPU, I/O for devices) |
+| GIC / GICv3 | Arm Generic Interrupt Controller, version 3 |
+| PSCI | Arm Power State Coordination Interface: CPU on/off, power off |
+| DT / FDT | devicetree (flattened): arm64 hardware description passed to the kernel |
+| PL011 / PL031 | Arm PrimeCell UART / real-time clock |
+| UART / RTC | serial port / real-time clock |
+| PS/2 / i8042 | legacy keyboard and mouse controller |
+| xHCI | USB 3 host controller; we attach a USB tablet (absolute pointer) to it |
+| EDID | display identification data (monitor resolutions) |
+| CoW | copy-on-write: forks share RAM / disk until they write |
+| APFS clone | macOS file-system copy-on-write clone (instant VM copies) |
+
+**Host services, control, apps**
+| Term | Meaning |
+|---|---|
+| TAP | Linux virtual network interface the VM attaches to (needs root) |
+| user NAT | `vm.unet`: network address translation in user space (ARP, DHCP, DNS, TCP/UDP), no root |
+| snapshot / fork | save a running VM's state; start many VMs from it at once |
+| SUD | Linux Syscall User Dispatch: makes a program's syscalls trap to a handler; how cx-darwin runs macOS programs |
+| cx-darwin | cross-OS user mode: cx-built macOS programs on Linux, no VM (`vm.xnu`) |
+| a11y | accessibility: the UI element tree agents read and act on |
+| AT-SPI | Linux accessibility API (over D-Bus) |
+| UIA | Windows UI Automation (accessibility API, COM) |
+| AX | macOS Accessibility API |
+| XTEST | X11 extension for synthetic input (Unicode typing in Linux guests) |
+| guest agent / cxqga | program inside the guest that runs commands, files, a11y, clipboard (JSON lines over a serial port or vsock) |
+| MCP | Model Context Protocol: how agents call cx-qemu's tools |
+| computer use v2 | the MCP tool set in [COMPUTER-USE.md](COMPUTER-USE.md) |
+| VNC / RFB | remote screen protocol (RFB is its wire format); also served to browsers |
+| runner / cxq-runner | GitHub Actions runner in a fresh VM per job |
+| fork guard | in-VM hook that refuses pull_request jobs (untrusted code) |
+| OCI | Open Container Initiative: container image and runtime formats |
+| cx-ctr | cx container tool (OCI pull, namespaces, cgroups) |
+| namespaces / cgroups | Linux process isolation / resource limits (containers) |
+| winimg | builder of minimal Windows guest disks |
+| V0-V6, W, X | plan phases (company-dev-hub plan section 6); C0-C4 = container track steps |
+| ✅ 🟡 ⬜ ✖ | done and tested on main / PR or partial / not started / impossible (section 2) |
+
 ## 1. The rule: one PR, one matrix (and architecture) update
 
 This file is coupled to the code. **Any PR that changes the state of a cell below updates that
@@ -116,10 +199,7 @@ existing ones); cx-qemu workflows carry `paths` filters; heavy end-to-end runs g
 `workflow_dispatch` or nightly, not on every push; no push-to-test loops (run checks locally,
 push once). A matrix cell may cite a dispatch or nightly run as its check.
 
-**Glossary: two different "KVM".** *KVM accel* = Linux's hypervisor (`/dev/kvm`), one of the
-CPU accelerators next to WHP, HVF and VZ. *KVM control* = keyboard/video/mouse: the host-side
-screen capture and key/pointer injection that computer-use drives, together with the guest's
-accessibility tree (a11y). KVM control works the same over every accelerator and the soft CPU.
+Terms, including the two meanings of "KVM": see **Terms** above.
 
 ## 2. Legend
 
