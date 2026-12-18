@@ -99,7 +99,7 @@ PR, so this stays a description of the system as it is, not a history.
   `screen_diff`, `wait_for`, recorder: an idle screen costs no pixel read); `cqfpng.cx` is the
   screenshot encoder (the general PNG encoder stalled the vCPU 0.2 s a shot); `vmp_kick` ends the
   vCPU's turn the moment a request or an agent reply arrives. The Linux guest agent talks over a
-  virtio console port (`vm.vcon`, `/dev/vport0p0`: whole buffers per exit) and falls back to
+  virtio console port (`vm.vcon`, `/dev/vport<N>p0`: whole buffers per exit) and falls back to
   COM2. Exact and on by default on KVM
   accel; other accelerators and the soft CPU use the same code with full reads until their
   write logs are proven exact. `tests/bench-control.cx` measures every tool from the agent side.
@@ -167,7 +167,7 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | mirror | the server's RGBA copy of the screen, kept current by re-reading only written rows |
 | kick | ending the vCPU's turn early so the host can act (`vmp_kick`; SIGIO + `kvm_run.immediate_exit` on KVM accel) |
 | turn | one stretch of guest execution between two looks at host work (requests, input, waits) |
-| agent port | the virtio console port (`vm.vcon`, multiport, not a console) that carries the guest agent protocol; `/dev/vport0p0` in a Linux guest |
+| agent port | the virtio console port (`vm.vcon`, multiport, not a console) that carries the guest agent protocol; `/dev/vport<N>p0` in a Linux guest |
 | VMI | virtual machine introspection: reading guest OS structures from guest memory, without an agent |
 
 **Machines, firmware, devices**
