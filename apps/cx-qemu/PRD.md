@@ -36,7 +36,7 @@ Columns are the **guest** the job or the agent runs in. Host accelerators are in
 
 | Feature | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| Hardware-accelerated boot | ✅ KVM ([vm-kvm][vmkvm]) · 🟡 VZ + Rosetta on M4 ([#34]) | 🟡 KVM, nested on M4 ([#26]); HVF accelerator only, no board on it yet ([#24]) | ⬜ no Windows boot in cx-qemu yet (WHP accelerator [#29]; image [#40]) | ⬜ (V4: arm64 UEFI + GICv3) | 🟡 VZ boots ([#34]) | 🟡 Rosetta inside the macOS arm64 guest; no x86_64 job run yet |
+| Hardware-accelerated boot | ✅ KVM ([vm-kvm][vmkvm]) · 🟡 VZ + Rosetta on M4 ([#34]) | 🟡 KVM nested on M4 ([#26] merged; main check after [#43]); HVF accelerator only, no board on it yet ([#24]) | ⬜ no Windows boot in cx-qemu yet (WHP accelerator [#29]; image [#40]) | ⬜ (V4: arm64 UEFI + GICv3) | 🟡 VZ boots ([#34]) | 🟡 Rosetta inside the macOS arm64 guest; no x86_64 job run yet |
 | Software CPU fallback | ✅ boots Linux ([vm-kvm][vmkvm] soft jobs, [#31]) | 🟡 CPU only, 28/28 unit checks; GICv3 + virt wiring and Linux boot not yet ([#39]) | ⬜ | ⬜ | — (macOS needs Apple hardware) | — |
 | KVM: screen + keyboard/mouse | ✅ framebuffer, virtio input ([#15], [#19]) | 🟡 `--fb` framebuffer + virtio keyboard/tablet; no MCP on arm64 yet ([#26]) | ⬜ | ⬜ | 🟡 VZ screen + input via Apple VNC ([#34]) | 🟡 same VM as macOS arm64 |
 | Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 same agent, untested on arm64 | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); inside a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent ([#34]); in-guest tree waits on Accessibility approval | 🟡 same VM as macOS arm64 |
@@ -57,7 +57,7 @@ software CPU (owner rule: use KVM/WHP/HVF when present, always keep a pure-cx fa
 | Host | Accelerator | Software CPU (x86_64 guest) | Software CPU (arm64 guest) |
 |---|---|---|---|
 | Linux x86_64 | ✅ KVM ([vm-kvm][vmkvm]) | ✅ boots Linux ([vm-kvm][vmkvm]) | 🟡 [#39] |
-| Linux arm64 | 🟡 KVM ([#26], nested on M4; hosted arm64 runners have no `/dev/kvm`) | ✅ unit checks ([vm-kvm][vmkvm]) | 🟡 [#39] |
+| Linux arm64 | 🟡 KVM ([#26] merged, nested on M4; main check after [#43]; hosted arm64 runners have no `/dev/kvm`) | ✅ unit checks ([vm-kvm][vmkvm]) | 🟡 [#39] |
 | macOS arm64 | 🟡 HVF ([#24]), 🟡 VZ ([#34]) | ✅ boots Linux on macos-15 ([vm-kvm][vmkvm]) | 🟡 [#39] |
 | Windows x64 | 🟡 WHP ([#29], accelerator only; needs user-space PIC/PIT/IOAPIC) | ✅ boots Linux on windows-2022 ([vm-kvm][vmkvm]) | 🟡 [#39] |
 | Windows arm64 | ⬜ WHP arm64 | ✅ unit checks on windows-11-arm ([vm-kvm][vmkvm]) | 🟡 [#39] |
@@ -87,7 +87,7 @@ kernel (as Docker Desktop and `podman machine` do). Not in the plan's V0-V6 yet.
 | Snapshot / fork | [#28] | snapshot row |
 | Software x86_64 CPU | [#31] | soft CPU, x86 |
 | HVF accelerator | [#24] | macOS host |
-| arm64 virt machine | [#26] | Linux arm64 |
+| arm64 virt machine | [#26] (merged), [#43] nested job on main | Linux arm64 |
 | WHP accelerator | [#29] | Windows host |
 | Computer-use v2 | [#30] | computer-use row |
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
@@ -104,6 +104,7 @@ kernel (as Docker Desktop and `podman machine` do). Not in the plan's V0-V6 yet.
 [#20]: https://github.com/partnernetsoftware/cx-pkgs/pull/20
 [#24]: https://github.com/partnernetsoftware/cx-pkgs/pull/24
 [#26]: https://github.com/partnernetsoftware/cx-pkgs/pull/26
+[#43]: https://github.com/partnernetsoftware/cx-pkgs/pull/43
 [#28]: https://github.com/partnernetsoftware/cx-pkgs/pull/28
 [#29]: https://github.com/partnernetsoftware/cx-pkgs/pull/29
 [#30]: https://github.com/partnernetsoftware/cx-pkgs/pull/30
