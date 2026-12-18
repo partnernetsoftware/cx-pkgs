@@ -9,7 +9,20 @@
 #define SQLITE_OMIT_WAL 1
 #define SQLITE_DISABLE_INTRINSIC 1
 #define HAVE_STDINT_H 1
+/* macOS: cx serves no <malloc/malloc.h>, so SQLite uses its portable allocator, not the zone one. */
+#define SQLITE_WITHOUT_ZONEMALLOC 1
+/* macOS: this build uses none of SQLite's Apple paths (the stdio VFS stands in for os_unix, the
+   portable allocator for zone malloc), so the amalgamation is read as a plain POSIX unit and
+   <TargetConditionals.h> and <sys/sysctl.h> are not needed either. The #undef takes effect from
+   cx 0.5.139 (C99 #undef of predefined target macros); cx's own headers keep the real target. */
+#ifdef __APPLE__
+#define CX_SQLITE_APPLE 1
+#undef __APPLE__
+#endif
 #include "sqlite3.c"
+#ifdef CX_SQLITE_APPLE
+#define __APPLE__ 1
+#endif
 
 /* A portable SQLite VFS over C stdio, for SQLITE_OS_OTHER=1 builds.
  * One process owns each database: locks are no-ops, sync is fflush. */
