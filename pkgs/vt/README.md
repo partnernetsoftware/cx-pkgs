@@ -37,7 +37,7 @@ ignored; CAN and SUB abort a sequence.
 | `vt_screen_row_text(s, row, out, cap)` | the row as UTF-8 (trailing spaces cut), NUL-terminated; the length, or the length needed when `cap` is too small; -1 for a bad row |
 | `vt_screen_cursor(s, &row, &col, &visible)` | the column equals the width while a wrap is pending (autowrap on) |
 | `vt_screen_resize(s, rows, cols)` | cuts or pads, no reflow; `VT_EINVAL` for a bad size, `VT_ENOMEM` (the screen unchanged) |
-| `vt_screen_mode(s, VT_MODE_*)` | autowrap, origin, insert, newline, cursor visible and blink, application cursor and keypad, bracketed paste, alternate screen, mouse mode |
+| `vt_screen_mode(s, VT_MODE_*)` | autowrap, origin, insert, newline, cursor visible and blink, application cursor and keypad, bracketed paste, alternate screen, mouse mode (9/1000/1002/1003), mouse encoding (`VT_MODE_MOUSE_ENCODING`: 0, 1005 UTF-8, 1006 SGR; 1015 is not handled), cursor style (`VT_MODE_CURSOR_STYLE`: DECSCUSR Ps 1..6, 0 and out of range give 1) |
 | `vt_screen_title(s, &len)`, `vt_screen_title_seq(s)` | last OSC 0 or 2 title (cut at 1024 bytes) and the number of updates |
 | `vt_screen_take_reply(s, out, cap)` | queued answers to DSR 5, DSR 6 and DA (256 bytes queued; more are dropped and counted in `vt_screen_dropped`) |
 | `vt_screen_dirty(s, row)`, `vt_screen_clear_dirty(s)` | rows changed since the last clear |
