@@ -24,6 +24,9 @@
  *   int  vmp_add_virtio(vmp_pc *pc, vio_dev *d)   virtio-mmio slot (blk, input, ...) before booting
  *   int  vmp_fb_enable(vmp_pc *pc, w, h)   32-bit framebuffer at 0xd0000000 (before booting)
  *   int  vmp_fb_rgba(pc, dst) / long vmp_fb_dirty(pc)   screenshot pixels / pages changed
+ *   int  vmp_fb_rgba_rows(pc, dst, y0, y1)    only rows [y0, y1) of the screenshot
+ *   long vmp_fb_dirty_bits(pc, bits, words)   which pages were written (bitmap; takes the log)
+ *   void vmp_kick(void) / int vmp_kick_on_fd(pc, fd)   end vmp_run early / when FD gets data
  *   int  vmp_run(vmp_pc *pc, long ms)       run until a stop or MS elapsed (0 = no limit)
  *   void vmp_destroy(vmp_pc *pc)
  *   int  vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
@@ -122,6 +125,58 @@ static int vmp_timer(long ms) {
     itv[2] = itv[0];
     itv[3] = itv[1];
     return (int)sy_syscall6(38 /* setitimer, x86_64 */, 0 /* ITIMER_REAL */, (long)itv, 0, 0, 0);
+}
+
+/* ---- waking the run loop from outside the guest ----
+   vmp_run gives the host a turn every tick at the latest. A caller that must not wait that long
+   (a request arrived on a pipe, the guest agent finished a reply) asks for the turn now: the flag
+   ends the current vmp_run with VMP_STOP_TIMEOUT, and kvm_run.immediate_exit closes the window
+   between the check and entering the guest (KVM API, "immediate_exit"). */
+static volatile int vmp_kicked;
+static unsigned char *volatile vmp_kick_run; /* kvm_run of the vCPU inside vmp_run, or 0 */
+
+/* End the current (or the next) vmp_run early. Safe in a signal handler. */
+void vmp_kick(void) {
+    unsigned char *run = vmp_kick_run;
+    vmp_kicked = 1;
+    if (run) run[1] = 1; /* kvm_run.immediate_exit */
+}
+
+static void vmp_on_io(int sig) {
+    (void)sig;
+    vmp_kick();
+}
+
+static int vmp_io_armed; /* vmp_kick_on_fd is in use: SIGIO is blocked except inside vmp_run */
+
+/* Block (ON) or unblock SIGIO for this thread. Outside vmp_run it stays blocked and pending, so
+   the host's own reads, writes and socket calls are never cut short by it; unblocking at the
+   start of a run delivers a pending one at once. */
+static void vmp_io_block(int on) {
+    uint64_t set = 1ULL << (29 - 1);
+    sy_syscall6(14 /* rt_sigprocmask, x86_64 */, on ? 0 /* SIG_BLOCK */ : 1 /* SIG_UNBLOCK */, (long)&set, 0, 8, 0);
+}
+
+/* Kick vmp_run whenever FD (a pipe or socket) gets data: SIGIO to this process, delivered only
+   while vmp_run runs. Data that is already there does not signal: read FD until it is empty
+   after each vmp_run. Linux x86_64 with KVM only (the software CPU looks at the host between
+   slices already); 0 or -errno. */
+int vmp_kick_on_fd(vmp_pc *pc, int fd) {
+    long fl, pid;
+    int r;
+    if (!pc || fd < 0) return -EINVAL;
+    if (pc->soft) return -ENOSYS;
+    r = sy_sig_handle(29 /* SIGIO */, vmp_on_io);
+    if (r < 0) return r;
+    pid = sy_syscall6(39 /* getpid, x86_64 */, 0, 0, 0, 0, 0);
+    r = (int)sy_syscall6(72 /* fcntl */, fd, 8 /* F_SETOWN */, pid, 0, 0);
+    if (r < 0) return r;
+    fl = sy_syscall6(72, fd, 3 /* F_GETFL */, 0, 0, 0);
+    if (fl < 0) return (int)fl;
+    vmp_io_block(1);
+    vmp_io_armed = 1;
+    r = (int)sy_syscall6(72, fd, 4 /* F_SETFL */, fl | 020000 /* O_ASYNC */, 0, 0);
+    return r < 0 ? r : 0;
 }
 
 static void vmp_timer_off(void) {
@@ -249,11 +304,12 @@ int vmp_fb_enable(vmp_pc *pc, uint32_t w, uint32_t h) {
     return 0;
 }
 
-/* Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes). */
-int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst) {
+/* Copy rows [Y0, Y1) of the framebuffer as 8-bit RGBA (alpha 255) into their place in DST (a
+   whole-screen buffer of fb_w * fb_h * 4 bytes); the other rows of DST are left alone. */
+int vmp_fb_rgba_rows(const vmp_pc *pc, unsigned char *dst, int y0, int y1) {
     uint32_t x, y;
-    if (!pc || !pc->fb || !dst) return -EINVAL;
-    for (y = 0; y < pc->fb_h; y++) {
+    if (!pc || !pc->fb || !dst || y0 < 0 || y1 > (int)pc->fb_h || y0 > y1) return -EINVAL;
+    for (y = (uint32_t)y0; y < (uint32_t)y1; y++) {
         const unsigned char *s = pc->fb + (long)y * pc->fb_stride;
         unsigned char *d = dst + (long)y * pc->fb_w * 4;
         for (x = 0; x < pc->fb_w; x++) {
@@ -268,33 +324,50 @@ int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst) {
     return 0;
 }
 
-/* Number of framebuffer pages written since the last call (KVM dirty log; clears it), or -errno. */
-long vmp_fb_dirty(vmp_pc *pc) {
-    static uint64_t vmp_bits[8192];
-    long pages, words, i, n = 0;
+/* Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes). */
+int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst) {
+    if (!pc || !pc->fb || !dst) return -EINVAL;
+    return vmp_fb_rgba_rows(pc, dst, 0, (int)pc->fb_h);
+}
+
+/* The framebuffer pages written since the last call, as a bitmap (bit i = page i of 4 KiB;
+   WORDS 64-bit words, at least (fb_n / 4096 + 63) / 64) into BITS, which is cleared first. Takes
+   and clears the hypervisor's log (KVM dirty log, or the software CPU's own bitmap), so there is
+   one caller per machine; share the result (apps/cx-qemu/cqdirty.cx). Returns the page count,
+   -E2BIG when BITS is too short, or -errno. */
+long vmp_fb_dirty_bits(vmp_pc *pc, uint64_t *bits, long words) {
+    long pages, need, i, n = 0;
     int r;
-    if (!pc || !pc->fb) return -EINVAL;
+    if (!pc || !pc->fb || !bits) return -EINVAL;
     pages = pc->fb_n / 4096;
-    words = (pages + 63) / 64;
-    if (words > 8192) return -E2BIG;
-    memset(vmp_bits, 0, (size_t)words * 8);
+    need = (pages + 63) / 64;
+    if (words < need) return -E2BIG;
+    memset(bits, 0, (size_t)words * 8);
     if (pc->soft) {
-        memcpy(vmp_bits, pc->fb_bits, (size_t)words * 8);
-        memset(pc->fb_bits, 0, (size_t)words * 8);
+        memcpy(bits, pc->fb_bits, (size_t)need * 8);
+        memset(pc->fb_bits, 0, (size_t)need * 8);
         xc_tlb_flush(pc->xc); /* the next write to each page marks it again */
         r = 0;
     } else {
-        r = vmk_dirty_log(&pc->vm, VMP_FB_SLOT, vmp_bits);
+        r = vmk_dirty_log(&pc->vm, VMP_FB_SLOT, bits);
     }
     if (r < 0) return r;
-    for (i = 0; i < words; i++) {
-        uint64_t v = vmp_bits[i];
+    for (i = 0; i < need; i++) {
+        uint64_t v = bits[i];
         while (v) {
             v &= v - 1;
             n++;
         }
     }
     return n;
+}
+
+/* Number of framebuffer pages written since the last call (takes the log as vmp_fb_dirty_bits
+   does), or -errno. */
+long vmp_fb_dirty(vmp_pc *pc) {
+    static uint64_t vmp_bits[8192];
+    if (!pc || !pc->fb) return -EINVAL;
+    return vmp_fb_dirty_bits(pc, vmp_bits, 8192);
 }
 
 /* Drive legacy interrupt line IRQ to LEVEL on the in-kernel or the soft interrupt controller. */
@@ -719,7 +792,10 @@ static int vmp_run_soft(vmp_pc *pc, long ms) {
     for (;;) {
         int64_t now = sy_mono_ns();
         int r;
-        if (end && now >= end) return VMP_STOP_TIMEOUT;
+        if (vmp_kicked || (end && now >= end)) {
+            vmp_kicked = 0;
+            return VMP_STOP_TIMEOUT;
+        }
         pd_tick(pc->pd, now - pc->t0);
         c->irq_pending = pd_pending(pc->pd);
         pc->soft_stop = -1;
@@ -753,13 +829,16 @@ int vmp_run(vmp_pc *pc, long ms) {
     int64_t end = ms > 0 ? sy_mono_ns() + (int64_t)ms * 1000000 : 0;
     int r, rc = VMP_STOP_TIMEOUT;
     if (pc->soft) return vmp_run_soft(pc, ms);
-    r = vmp_timer(VMP_TICK_MS);
+    r = vmp_timer(ms > 0 && ms < VMP_TICK_MS ? ms : VMP_TICK_MS);
     if (r < 0) return r;
     pc->why[0] = 0;
+    vmp_kick_run = pc->cpu.run;
+    if (vmp_io_armed) vmp_io_block(0); /* a pending SIGIO lands here and kicks this run */
+    if (vmp_kicked) pc->cpu.run[1] = 1; /* a kick that came before this run */
     for (;;) {
         int reason, i, n, size, dir, port;
         unsigned char *d;
-        if (end && sy_mono_ns() >= end) {
+        if (vmp_kicked || (end && sy_mono_ns() >= end)) {
             rc = VMP_STOP_TIMEOUT;
             break;
         }
@@ -824,6 +903,10 @@ int vmp_run(vmp_pc *pc, long ms) {
         break;
     }
     vmp_timer_off();
+    if (vmp_io_armed) vmp_io_block(1);
+    vmp_kick_run = 0;
+    vmp_kicked = 0;
+    pc->cpu.run[1] = 0;
     vmp_uart_sync(pc);
     vmp_vio_poll(pc);
     return rc;
