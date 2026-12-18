@@ -74,8 +74,19 @@ Source: the "Control latency bench" step of the kvm desktop job, which runs
 29.5 kB with the fast encoder against 16.7 kB with the general one. The same job ran the
 computer-use e2e with `CXQ_CHECK_MIRROR=1`: 958 partial grabs, 0 mismatches.
 
-What is left is the guest side: the agent channel is a 16550 serial port (61 kB/s, about 40 ms
-per call) and the accessibility tree is walked over D-Bus on every call. F4 and F6 remove those.
+With F4 (the guest agent on the virtio console port), same job, a later run on another runner
+(base = F1-F3 on the serial port, measured in the run before it on the same runner type):
+
+| Tool | F1-F3, agent on COM2 | With F4 | Gain |
+|---|---|---|---|
+| `exec true` (agent round trip) | 40.25 ms | 6.61 ms | 6.1x |
+| `read_file` 256 KiB | 7062 ms (36 kB/s) | 10.7 ms (25.9 MB/s) | 660x |
+| `a11y_tree` (desktop + one app) | 140.8 ms | 21.3 ms | 6.6x |
+| `a11y_find` one edit field | 60.6 ms | 21.1 ms | 2.9x |
+
+The screen and input rows do not change with F4. What is left on the agent side is the guest's
+own work: starting a process for `exec`, and walking the accessibility tree over D-Bus on every
+call (F6). CI fails when the agent falls back to the serial port.
 
 ## 4. Rules for this lane
 
