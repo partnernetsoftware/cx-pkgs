@@ -1,0 +1,1822 @@
+#pragma cx module x86bt
+/* pkgs/vm/x86bt.cx -- block translator for the software x86_64 CPU (vm.x86bt): guest basic blocks
+ * become host machine code, the interpreter (vm.x86) stays the fallback and the oracle.
+ * Pure .cx; written from the Intel SDM and the AMD64 manuals, no QEMU code (cx-qemu plan 7.5).
+ *
+ *   xb  *xb_attach(xc_cpu *c)          0 when this host has no translator (use xc_run)
+ *   int  xb_run(xb *b, long budget)    as xc_run: about BUDGET instructions, returns XC_RUN_*
+ *   void xb_detach(xb *b)
+ *   int  xb_note(xb *b, char *out, int cap)   counters, one line
+ *
+ * What is translated: 64-bit mode code (CS.L) on x86_64 hosts. Everything else, and every
+ * instruction the translator does not know, runs on the interpreter one instruction at a time,
+ * from inside the block when the instruction cannot change control flow or system state.
+ *
+ * How a block works
+ * - Guest registers stay in xc_cpu (host rbx); a block is the guest instructions re-encoded with
+ *   their operands replaced by [rbx+..] slots or host temporaries, so the host computes results
+ *   and flags itself. Arithmetic flags are kept as XC_CC_PACK (LAHF/SETO form in cc_res) and
+ *   only written when a later reader or a block exit can see them.
+ * - A memory operand looks the page up in the interpreter's soft TLB inline. A miss (or MMIO, a
+ *   page crossing, a fault) runs that one instruction on the interpreter and comes back, so
+ *   translated code never raises an exception itself and no state has to be rolled back.
+ * - Blocks never cross a guest page. A jump inside the page goes through a chain slot (a data
+ *   word patched to the target block: code pages are never written after they are made
+ *   executable). Other jumps look the target RIP up in a small jump cache.
+ * - A block is keyed by the host address of its first guest byte and its RIP. Pages with blocks
+ *   are kept out of the write TLB (xc_cpu.bt_page); a write there drops the page's blocks. The
+ *   bytes of a page's blocks are compared again after every TLB flush, which catches pages the
+ *   host side rewrote (disk reads into reused pages).
+ * - Precision: an exception pushes the arithmetic flags of the last flag write that was not
+ *   elided; elided ones are those overwritten later in the block before any reader. */
+#pragma cx use vm.x86
+#pragma cx use sys.mem
+#pragma cx use mem.heap
+
+enum {
+    XB_JC_N = 4096,          /* jump cache entries per context */
+    XB_MAX_INS = 48,         /* guest instructions per block */
+    XB_EMIT_CAP = 24576,     /* host bytes per block */
+    XB_HASH_N = 65536,
+    XB_PHASH_N = 16384,
+    XB_MAX_BLK = 160000,
+    XB_MAX_PAGE = 60000,
+    XB_NSLOT = 262144,
+    XB_SLOT_BYTES = 2097152, /* XB_NSLOT * 8 */
+    XB_REGION = 100663296,   /* 96 MiB: chain slots, then code */
+    XB_ARENA = 12582912,     /* guest byte copies */
+    XB_PROT = 16384          /* protection changes are made in multiples of this */
+};
+
+/* block exit codes (eax at the epilogue) */
+enum { XB_X_NEXT = 0, XB_X_INTERP = 1, XB_X_LOOP = 2, XB_X_STOP = 3 };
+
+/* host registers */
+enum { XH_RAX = 0, XH_RCX = 1, XH_RDX = 2, XH_RBX = 3, XH_RSP = 4, XH_RBP = 5, XH_RSI = 6, XH_RDI = 7,
+       XH_R8 = 8, XH_R9 = 9, XH_R10 = 10, XH_R11 = 11 };
+
+/* decode attributes */
+enum { XA_M = 1, XA_I8 = 2, XA_IZ = 4, XA_I16 = 8, XA_IV = 16, XA_MOFFS = 32, XA_BAD = 64, XA_END = 128,
+       XA_I8X = 256, XA_I32 = 512 };
+
+/* instruction kinds */
+enum {
+    XK_END = 0,      /* the block ends before it: the dispatcher interprets it */
+    XK_INTERP,       /* interpreted from inside the block */
+    XK_ALU_MR, XK_ALU_RM, XK_ALU_MI, XK_TEST_MR, XK_TEST_MI,
+    XK_MOV_MR, XK_MOV_RM, XK_MOV_RI, XK_MOV_MI, XK_LEA, XK_MOVX, XK_MOVSXD,
+    XK_INCDEC, XK_NOT, XK_NEG, XK_SHIFT_I, XK_SHIFT_CL, XK_IMUL_RM, XK_IMUL_RMI,
+    XK_PUSH_R, XK_POP_R, XK_PUSH_I, XK_LEAVE,
+    XK_JCC, XK_JMP, XK_CALL, XK_RET, XK_JMP_IND, XK_CALL_IND,
+    XK_CMOV, XK_SETCC, XK_NOP, XK_CDQE, XK_CQO, XK_XCHG_RR, XK_BT_RR, XK_BT_RI, XK_BSWAP,
+    XK_N
+};
+
+typedef struct xb_jce {
+    uint64_t rip;
+    unsigned char *code;
+} xb_jce;
+
+/* what translated code reaches through host rbp; one per privilege (kernel, user) */
+typedef struct xb_ctx {
+    int left;        /* instructions left in this run */
+    int last_slot;   /* the chain slot an unlinked exit came through, or -1 */
+    uint64_t user2;  /* the user bit of TLB tags: 2 at CPL 3 */
+    xb_jce jc[XB_JC_N];
+} xb_ctx;
+
+typedef struct xb_blk {
+    const unsigned char *host;  /* host address of the first guest byte */
+    uint64_t rip;
+    unsigned char *code;
+    const unsigned char *copy;  /* the guest bytes the block was made from */
+    int glen;
+    int dead;
+    struct xb_blk *hnext, *pnext;
+} xb_blk;
+
+typedef struct xb_page {
+    unsigned char *host;
+    xb_blk *blks;
+    uint64_t checked;   /* tlb_gen + 1 at the last byte comparison */
+    int ninval;         /* blocks dropped for writes in run-count window EPOCH */
+    uint64_t epoch;
+    struct xb_page *next;
+} xb_page;
+
+typedef struct xb_ins {
+    uint64_t rip;
+    int len, opsz, rex, seg, rep, lock, a67;
+    int map, op;
+    int mod, reg, rm, base, idx, scale, riprel;
+    int64_t disp, imm;
+    int k, sz, sub;
+    int fr, fw;      /* reads the flags; writes them: 1 all, 2 some (the rest pass through) */
+    int live;        /* flags live after this instruction */
+} xb_ins;
+
+typedef struct xb_stub {
+    int ins;         /* instruction index */
+    int fix[3];      /* rel32 fields to point at the stub */
+    int nfix;
+    int resume;      /* emit offset of the next instruction */
+    int ck, hf;      /* flag state the fast path leaves */
+} xb_stub;
+
+enum { XB_ST_BLOCKS = 0, XB_ST_INTERP = 1, XB_ST_INBLOCK = 2, XB_ST_FLUSH = 3, XB_ST_SMC = 4,
+       XB_ST_STALE = 5, XB_ST_ENTER = 6, XB_ST_JCFLUSH = 7, XB_ST_LINK = 8, XB_ST_GINS = 9,
+       XB_ST_HBYTES = 10, XB_ST_HOSTAF = 11, XB_ST_N = 12 };
+
+typedef struct xb {
+    xc_cpu *c;
+    unsigned char *region;
+    uint64_t *slots;
+    unsigned char *code;
+    long code_n, pos, pos0;
+    unsigned char *a_exit, *a_step, *a_pack;
+    int (*enter)(xc_cpu *c, xb_ctx *x, unsigned char *code);
+    int abi;                 /* 0 System V, 1 Windows x64 */
+    xb_ctx *ctx;             /* [2] */
+    xb_blk *blk;
+    int nblk;
+    xb_blk **hash;
+    xb_page *page;
+    int npage;
+    xb_page **phash;
+    unsigned char *arena;
+    long arena_n;
+    xb_blk **jcb;            /* the blocks of the jump cache entries, [2 * XB_JC_N] */
+    xb_blk **slot_tgt;
+    unsigned char **slot_stub;
+    unsigned char **slot_page;
+    int nslot;
+    uint64_t gen;            /* tlb_gen + 1 the jump caches belong to */
+    int smc, shut;
+    uint64_t runs, epoch;    /* xb_run calls, and their count / 1024 */
+    int pend_slot;           /* the chain slot the last block left through, for linking */
+    uint64_t pend_rip;
+    /* emitter state for the block being made */
+    unsigned char *eb;
+    int en, eovf;
+    uint64_t ebase;          /* address the block will run at */
+    int ck, hf;              /* flags known to be XC_CC_PACK in xc_cpu; host flags are the guest's */
+    xb_stub stub[XB_MAX_INS];
+    int nstub, cur_stub;
+    uint64_t blk_rip;
+    unsigned char *blk_page;
+    xb_ins ins[XB_MAX_INS];
+    /* offsets into xc_cpu and xb_ctx */
+    int o_rip, o_ccop, o_ccres, o_tlbr, o_tlbw, o_fs, o_gs, o_jc;
+    uint64_t st[XB_ST_N];
+    uint64_t opst[512];      /* interpreted in-block instructions by opcode (map 0 and 0F) */
+} xb;
+
+static int xb_a1[256], xb_a2[256];
+static int xb_tab_ready;
+
+/* ---- decode ---- */
+
+static void xb_tab_init(void) {
+    int op;
+    for (op = 0; op < 256; op++) {
+        int a = XA_BAD, lo = op & 7;
+        if (op < 0x40) {
+            if (lo < 4) a = XA_M;
+            else if (lo == 4) a = XA_I8;
+            else if (lo == 5) a = XA_IZ;
+        } else if (op >= 0x50 && op <= 0x5f) a = 0;
+        else if (op == 0x63) a = XA_M;
+        else if (op == 0x68) a = XA_IZ;
+        else if (op == 0x69) a = XA_M | XA_IZ;
+        else if (op == 0x6a) a = XA_I8;
+        else if (op == 0x6b) a = XA_M | XA_I8;
+        else if (op >= 0x6c && op <= 0x6f) a = XA_END;
+        else if (op >= 0x70 && op <= 0x7f) a = XA_I8;
+        else if (op == 0x80 || op == 0x83) a = XA_M | XA_I8;
+        else if (op == 0x81) a = XA_M | XA_IZ;
+        else if (op >= 0x84 && op <= 0x8f) a = op == 0x8e ? (XA_M | XA_END) : XA_M;
+        else if (op >= 0x90 && op <= 0x99) a = 0;
+        else if (op == 0x9b || op == 0x9c || op == 0x9e || op == 0x9f) a = 0;
+        else if (op == 0x9d) a = XA_END;
+        else if (op >= 0xa0 && op <= 0xa3) a = XA_MOFFS;
+        else if (op >= 0xa4 && op <= 0xa7) a = 0;
+        else if (op == 0xa8) a = XA_I8;
+        else if (op == 0xa9) a = XA_IZ;
+        else if (op >= 0xaa && op <= 0xaf) a = 0;
+        else if (op >= 0xb0 && op <= 0xb7) a = XA_I8;
+        else if (op >= 0xb8 && op <= 0xbf) a = XA_IV;
+        else if (op == 0xc0 || op == 0xc1 || op == 0xc6) a = XA_M | XA_I8;
+        else if (op == 0xc2) a = XA_I16;
+        else if (op == 0xc3 || op == 0xc9) a = 0;
+        else if (op == 0xc7) a = XA_M | XA_IZ;
+        else if (op == 0xc8) a = XA_I16 | XA_I8X;
+        else if (op == 0xca) a = XA_I16 | XA_END;
+        else if (op == 0xcb || op == 0xcc || op == 0xcf) a = XA_END;
+        else if (op == 0xcd) a = XA_I8 | XA_END;
+        else if (op >= 0xd0 && op <= 0xd3) a = XA_M;
+        else if (op == 0xd7) a = 0;
+        else if (op >= 0xd8 && op <= 0xdf) a = XA_M;
+        else if (op >= 0xe0 && op <= 0xe7) a = XA_I8 | XA_END;
+        else if (op == 0xe8 || op == 0xe9) a = XA_I32;
+        else if (op == 0xeb) a = XA_I8;
+        else if (op >= 0xec && op <= 0xef) a = XA_END;
+        else if (op == 0xf1 || op == 0xf4 || op == 0xfa || op == 0xfb) a = XA_END;
+        else if (op == 0xf5 || op == 0xf8 || op == 0xf9 || op == 0xfc || op == 0xfd) a = 0;
+        else if (op == 0xf6 || op == 0xf7 || op == 0xfe || op == 0xff) a = XA_M;
+        xb_a1[op] = a;
+        /* 0F map */
+        a = XA_M;
+        if (op == 0x00 || op == 0x01) a = XA_M | XA_END;
+        else if (op >= 0x05 && op <= 0x09) a = XA_END;
+        else if (op == 0x0b) a = XA_END;
+        else if (op == 0x04 || op == 0x0a || op == 0x0c || op == 0x0e || op == 0x0f) a = XA_BAD;
+        else if (op >= 0x20 && op <= 0x23) a = XA_M | XA_END;
+        else if (op >= 0x24 && op <= 0x27) a = XA_BAD;
+        else if (op == 0x31) a = 0;
+        else if (op >= 0x30 && op <= 0x35) a = XA_END;
+        else if (op >= 0x36 && op <= 0x3f) a = XA_BAD;
+        else if (op >= 0x70 && op <= 0x73) a = XA_M | XA_I8;
+        else if (op == 0x77) a = 0;
+        else if (op >= 0x80 && op <= 0x8f) a = XA_I32;
+        else if (op == 0xa0 || op == 0xa8 || op == 0xa2) a = 0;
+        else if (op == 0xa1 || op == 0xa9 || op == 0xaa) a = XA_END;
+        else if (op == 0xa4 || op == 0xac || op == 0xba) a = XA_M | XA_I8;
+        else if (op == 0xb9) a = XA_M | XA_END;
+        else if (op == 0xc2 || op == 0xc4 || op == 0xc5 || op == 0xc6) a = XA_M | XA_I8;
+        else if (op >= 0xc8 && op <= 0xcf) a = 0;
+        else if (op == 0xff) a = XA_BAD;
+        xb_a2[op] = a;
+    }
+    xb_tab_ready = 1;
+}
+
+static int64_t xb_le(const unsigned char *p, int n) {
+    uint64_t v = 0;
+    int k;
+    for (k = 0; k < n; k++) v |= (uint64_t)p[k] << (8 * k);
+    if (n < 8) v = (uint64_t)((int64_t)(v << (64 - 8 * n)) >> (64 - 8 * n));
+    return (int64_t)v;
+}
+
+/* Decode the 64-bit mode instruction at H (AVAIL bytes left in its page). 0 with d->len set, or -1
+   when it is not known, invalid or runs off the page. */
+static int xb_decode(const unsigned char *h, int avail, uint64_t rip, xb_ins *d) {
+    int i = 0, b = 0, a, pfx66 = 0;
+    memset(d, 0, sizeof *d);
+    d->rip = rip;
+    d->seg = -1;
+    d->base = -1;
+    d->idx = -1;
+    d->k = XK_END;
+    for (;;) {
+        if (i >= avail || i > 10) return -1;
+        b = h[i];
+        if (b == 0x66) pfx66 = 1;
+        else if (b == 0x67) d->a67 = 1;
+        else if (b == 0xf0) d->lock = 1;
+        else if (b == 0xf2 || b == 0xf3) d->rep = b;
+        else if (b == 0x64) d->seg = XC_FS;
+        else if (b == 0x65) d->seg = XC_GS;
+        else if (b != 0x26 && b != 0x2e && b != 0x36 && b != 0x3e) break;
+        i++;
+    }
+    if ((b & 0xf0) == 0x40) {
+        d->rex = b;
+        i++;
+        if (i >= avail) return -1;
+        b = h[i];
+    }
+    d->opsz = (d->rex & 8) ? 8 : (pfx66 ? 2 : 4);
+    i++;
+    if (b == 0x0f) {
+        if (i >= avail) return -1;
+        b = h[i++];
+        d->map = 1;
+        if (b == 0x38 || b == 0x3a) {
+            d->map = b == 0x38 ? 2 : 3;
+            if (i >= avail) return -1;
+            a = XA_M | (d->map == 3 ? XA_I8 : 0);
+            b = h[i++];
+        } else {
+            a = xb_a2[b];
+        }
+    } else {
+        a = xb_a1[b];
+    }
+    d->op = b;
+    if (a & XA_BAD) return -1;
+    if (a & XA_M) {
+        int m;
+        if (i >= avail) return -1;
+        m = h[i++];
+        d->mod = m >> 6;
+        d->reg = ((m >> 3) & 7) | ((d->rex & 4) << 1);
+        d->rm = m & 7;
+        if (d->mod == 3) {
+            d->rm |= (d->rex & 1) << 3;
+        } else {
+            if (d->rm == 4) {
+                int sib, sb;
+                if (i >= avail) return -1;
+                sib = h[i++];
+                d->scale = sib >> 6;
+                d->idx = ((sib >> 3) & 7) | ((d->rex & 2) << 2);
+                if (d->idx == 4) d->idx = -1;
+                sb = sib & 7;
+                if (sb == 5 && d->mod == 0) {
+                    if (i + 4 > avail) return -1;
+                    d->disp = xb_le(h + i, 4);
+                    i += 4;
+                } else {
+                    d->base = sb | ((d->rex & 1) << 3);
+                }
+            } else if (d->rm == 5 && d->mod == 0) {
+                if (i + 4 > avail) return -1;
+                d->disp = xb_le(h + i, 4);
+                i += 4;
+                d->riprel = 1;
+            } else {
+                d->base = d->rm | ((d->rex & 1) << 3);
+            }
+            if (d->mod == 1) {
+                if (i >= avail) return -1;
+                d->disp += xb_le(h + i, 1);
+                i++;
+            } else if (d->mod == 2) {
+                if (i + 4 > avail) return -1;
+                d->disp += xb_le(h + i, 4);
+                i += 4;
+            }
+        }
+        if (d->map == 0 && (b == 0xf6 || b == 0xf7) && (d->reg & 7) < 2) a |= b == 0xf6 ? XA_I8 : XA_IZ;
+    }
+    if (a & XA_I16) {
+        if (i + 2 > avail) return -1;
+        d->imm = xb_le(h + i, 2) & 0xffff;
+        i += 2;
+    }
+    if (a & (XA_I8 | XA_I8X)) {
+        if (i >= avail) return -1;
+        if (a & XA_I8) d->imm = xb_le(h + i, 1);
+        i++;
+    }
+    if (a & XA_IZ) {
+        int n = d->opsz == 2 ? 2 : 4;
+        if (i + n > avail) return -1;
+        d->imm = xb_le(h + i, n);
+        i += n;
+    }
+    if (a & XA_I32) {
+        if (i + 4 > avail || pfx66) return -1;
+        d->imm = xb_le(h + i, 4);
+        i += 4;
+    }
+    if (a & XA_IV) {
+        if (i + d->opsz > avail) return -1;
+        d->imm = xb_le(h + i, d->opsz);
+        i += d->opsz;
+    }
+    if (a & XA_MOFFS) {
+        int n = d->a67 ? 4 : 8;
+        if (i + n > avail) return -1;
+        i += n;
+    }
+    if (i > 15) return -1;
+    d->len = i;
+    d->k = (a & XA_END) ? XK_END : XK_INTERP;
+    return 0;
+}
+
+/* Pick the translation template of a decoded instruction (d->k stays XK_INTERP or XK_END when
+   there is none) and its flag behaviour. */
+static void xb_classify(xb_ins *d) {
+    int op = d->op, bsz = d->opsz, k = XK_INTERP, mem = d->mod != 3;
+    d->sz = bsz;
+    d->fr = 1;       /* interpreted instructions may read anything */
+    d->fw = 0;
+    if (d->k == XK_END) return;
+    if (d->a67) return;
+    if (d->map == 0) {
+        if (d->rep && !(d->rep == 0xf3 && (op == 0x90 || op == 0xc3))) return;
+        if (op < 0x40 && (op & 7) < 6) {
+            d->sub = op >> 3;
+            if ((op & 7) < 4) {
+                k = (op & 2) ? XK_ALU_RM : XK_ALU_MR;
+                d->sz = (op & 1) ? bsz : 1;
+            } else {
+                k = XK_ALU_MI;
+                d->sz = (op & 1) ? bsz : 1;
+                d->mod = 3;
+                d->rm = 0;
+                mem = 0;
+            }
+        } else if (op >= 0x50 && op <= 0x57) {
+            if (bsz != 2) { k = XK_PUSH_R; d->rm = (op & 7) | ((d->rex & 1) << 3); }
+        } else if (op >= 0x58 && op <= 0x5f) {
+            if (bsz != 2) { k = XK_POP_R; d->rm = (op & 7) | ((d->rex & 1) << 3); }
+        } else if (op == 0x63) {
+            if (bsz != 2) k = XK_MOVSXD;
+        } else if (op == 0x68 || op == 0x6a) {
+            if (bsz != 2) k = XK_PUSH_I;
+        } else if (op == 0x69 || op == 0x6b) {
+            k = XK_IMUL_RMI;
+        } else if (op >= 0x70 && op <= 0x7f) {
+            k = XK_JCC;
+            d->sub = op & 15;
+        } else if (op == 0x80 || op == 0x81 || op == 0x83) {
+            k = XK_ALU_MI;
+            d->sub = d->reg & 7;
+            d->sz = op == 0x80 ? 1 : bsz;
+        } else if (op == 0x84 || op == 0x85) {
+            k = XK_TEST_MR;
+            d->sz = op == 0x84 ? 1 : bsz;
+        } else if (op == 0x86 || op == 0x87) {
+            if (!mem && op == 0x87 && bsz >= 4) k = XK_XCHG_RR;
+        } else if (op == 0x88 || op == 0x89) {
+            k = XK_MOV_MR;
+            d->sz = op == 0x88 ? 1 : bsz;
+        } else if (op == 0x8a || op == 0x8b) {
+            k = XK_MOV_RM;
+            d->sz = op == 0x8a ? 1 : bsz;
+        } else if (op == 0x8d) {
+            if (mem) k = XK_LEA;
+        } else if (op == 0x90) {
+            if (!(d->rex & 1)) k = XK_NOP;
+        } else if (op == 0x98) {
+            if (bsz != 2) k = XK_CDQE;
+        } else if (op == 0x99) {
+            if (bsz != 2) k = XK_CQO;
+        } else if (op == 0xa8 || op == 0xa9) {
+            k = XK_TEST_MI;
+            d->sz = op == 0xa8 ? 1 : bsz;
+            d->mod = 3;
+            d->rm = 0;
+            mem = 0;
+        } else if (op >= 0xb0 && op <= 0xbf) {
+            k = XK_MOV_RI;
+            d->sz = op < 0xb8 ? 1 : bsz;
+            d->rm = (op & 7) | ((d->rex & 1) << 3);
+        } else if (op == 0xc0 || op == 0xc1 || op == 0xd0 || op == 0xd1) {
+            int cnt = (op & 0x10) ? 1 : (int)(d->imm & (bsz == 8 && (op & 1) ? 63 : 31));
+            d->sz = (op & 1) ? bsz : 1;
+            d->sub = d->reg & 7;
+            d->imm = cnt;
+            if (cnt != 0) k = XK_SHIFT_I;
+        } else if (op == 0xd2 || op == 0xd3) {
+            d->sz = (op & 1) ? bsz : 1;
+            d->sub = d->reg & 7;
+            k = XK_SHIFT_CL;
+        } else if (op == 0xc2 || op == 0xc3) {
+            if (bsz != 2) k = XK_RET;
+        } else if (op == 0xc6 || op == 0xc7) {
+            if ((d->reg & 7) == 0) {
+                k = XK_MOV_MI;
+                d->sz = op == 0xc6 ? 1 : bsz;
+            }
+        } else if (op == 0xc9) {
+            if (bsz != 2) k = XK_LEAVE;
+        } else if (op == 0xe8) {
+            k = XK_CALL;
+        } else if (op == 0xe9 || op == 0xeb) {
+            k = XK_JMP;
+        } else if (op == 0xf6 || op == 0xf7) {
+            int r = d->reg & 7;
+            d->sz = op == 0xf6 ? 1 : bsz;
+            if (r == 0 || r == 1) k = XK_TEST_MI;
+            else if (r == 2) k = XK_NOT;
+            else if (r == 3) k = XK_NEG;
+        } else if (op == 0xfe || op == 0xff) {
+            int r = d->reg & 7;
+            d->sz = op == 0xfe ? 1 : bsz;
+            if (r == 0 || r == 1) {
+                k = XK_INCDEC;
+                d->sub = r;
+            } else if (op == 0xff && r == 2 && bsz != 2) {
+                k = XK_CALL_IND;
+            } else if (op == 0xff && r == 4 && bsz != 2) {
+                k = XK_JMP_IND;
+            } else if (op == 0xff && r == 6 && bsz != 2 && !mem) {
+                k = XK_PUSH_R;
+            }
+        }
+    } else if (d->map == 1) {
+        if (op == 0x1e && d->rep == 0xf3 && d->mod == 3) {
+            k = XK_NOP;      /* ENDBR64/ENDBR32, RDSSP: no-ops without CET */
+        } else if (d->rep) {
+            return;
+        } else if (op >= 0x40 && op <= 0x4f) {
+            k = XK_CMOV;
+            d->sub = op & 15;
+        } else if (op >= 0x80 && op <= 0x8f) {
+            k = XK_JCC;
+            d->sub = op & 15;
+        } else if (op >= 0x90 && op <= 0x9f) {
+            k = XK_SETCC;
+            d->sub = op & 15;
+            d->sz = 1;
+        } else if (op == 0x1f || op == 0x0d || op == 0x18) {
+            k = XK_NOP;
+        } else if (op == 0xae && d->mod == 3 && (d->reg & 7) >= 5) {
+            k = XK_NOP;      /* LFENCE/MFENCE/SFENCE: ordering only */
+        } else if (op == 0xaf) {
+            k = XK_IMUL_RM;
+        } else if (op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf) {
+            k = XK_MOVX;
+        } else if (op == 0xa3 || op == 0xab || op == 0xb3 || op == 0xbb) {
+            if (!mem) k = XK_BT_RR;
+        } else if (op == 0xba) {
+            if (!mem && (d->reg & 7) >= 4) k = XK_BT_RI;
+        } else if (op >= 0xc8 && op <= 0xcf) {
+            if (bsz != 2) { k = XK_BSWAP; d->rm = (op & 7) | ((d->rex & 1) << 3); }
+        }
+    }
+    if (k == XK_INTERP) return;
+    /* LOCK is fine on the read-modify-write templates (one vCPU); anything else: interpreter */
+    if (d->lock && !(mem && (k == XK_ALU_MR || k == XK_ALU_MI || k == XK_INCDEC || k == XK_NOT || k == XK_NEG))) return;
+    d->k = k;
+    d->fr = 0;
+    switch (k) {
+    case XK_ALU_MR: case XK_ALU_RM: case XK_ALU_MI:
+        d->fw = 1;
+        if (d->sub == 2 || d->sub == 3) d->fr = 1;
+        break;
+    case XK_TEST_MR: case XK_TEST_MI: case XK_NEG: case XK_IMUL_RM: case XK_IMUL_RMI:
+        d->fw = 1;
+        break;
+    case XK_INCDEC: case XK_SHIFT_CL: case XK_BT_RR: case XK_BT_RI:
+        d->fw = 2;
+        break;
+    case XK_SHIFT_I:
+        d->fw = (d->sub >= 4) ? 1 : 2;
+        if (d->sub == 2 || d->sub == 3) d->fr = 1;
+        break;
+    case XK_JCC: case XK_CMOV: case XK_SETCC:
+        d->fr = 1;
+        break;
+    default:
+        break;
+    }
+    if (k == XK_SHIFT_CL && (d->sub == 2 || d->sub == 3)) d->fr = 1;
+}
+
+/* ---- host x86-64 emitter ---- */
+
+static void xe_b(xb *b, int v) {
+    if (b->en < XB_EMIT_CAP) b->eb[b->en++] = (unsigned char)v;
+    else b->eovf = 1;
+}
+
+static void xe_d(xb *b, uint32_t v) {
+    xe_b(b, (int)(v & 0xff));
+    xe_b(b, (int)((v >> 8) & 0xff));
+    xe_b(b, (int)((v >> 16) & 0xff));
+    xe_b(b, (int)(v >> 24));
+}
+
+static void xe_q(xb *b, uint64_t v) {
+    xe_d(b, (uint32_t)v);
+    xe_d(b, (uint32_t)(v >> 32));
+}
+
+static void xe_patch32(xb *b, int at, uint32_t v) {
+    if (at < 0 || at + 4 > XB_EMIT_CAP) return;
+    b->eb[at] = (unsigned char)v;
+    b->eb[at + 1] = (unsigned char)(v >> 8);
+    b->eb[at + 2] = (unsigned char)(v >> 16);
+    b->eb[at + 3] = (unsigned char)(v >> 24);
+}
+
+/* prefixes and opcode: OPC is the opcode byte, | 0x100 for the 0F map; SZ 1 2 4 8 is the operand
+   size (the caller passes the byte form of the opcode for 1) */
+static void xe_head(xb *b, int sz, int opc, int reg, int idx, int base) {
+    int rex = 0x40 | (sz == 8 ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((idx >= 0 && (idx & 8)) ? 2 : 0) |
+              ((base >= 0 && (base & 8)) ? 1 : 0);
+    if (sz == 2) xe_b(b, 0x66);
+    if (rex != 0x40) xe_b(b, rex);
+    if (opc & 0x100) xe_b(b, 0x0f);
+    xe_b(b, opc & 0xff);
+}
+
+/* OPC REG, HOSTREG */
+static void xe_rr(xb *b, int sz, int opc, int reg, int rm) {
+    xe_head(b, sz, opc, reg, -1, rm);
+    xe_b(b, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+/* OPC REG, [BASE + IDX * 2^SCALE + DISP]; BASE or IDX may be -1 */
+static void xe_mx(xb *b, int sz, int opc, int reg, int base, int idx, int scale, int64_t disp) {
+    int r3 = (reg & 7) << 3;
+    xe_head(b, sz, opc, reg, idx, base);
+    if (idx < 0 && base >= 0 && (base & 7) != 4) {
+        if (disp == 0 && (base & 7) != 5) {
+            xe_b(b, r3 | (base & 7));
+        } else if (disp >= -128 && disp <= 127) {
+            xe_b(b, 0x40 | r3 | (base & 7));
+            xe_b(b, (int)(disp & 0xff));
+        } else {
+            xe_b(b, 0x80 | r3 | (base & 7));
+            xe_d(b, (uint32_t)disp);
+        }
+        return;
+    }
+    if (base < 0) {
+        xe_b(b, r3 | 4);
+        xe_b(b, (scale << 6) | ((idx < 0 ? 4 : (idx & 7)) << 3) | 5);
+        xe_d(b, (uint32_t)disp);
+        return;
+    }
+    if (disp == 0 && (base & 7) != 5) {
+        xe_b(b, r3 | 4);
+        xe_b(b, (scale << 6) | ((idx < 0 ? 4 : (idx & 7)) << 3) | (base & 7));
+    } else if (disp >= -128 && disp <= 127) {
+        xe_b(b, 0x40 | r3 | 4);
+        xe_b(b, (scale << 6) | ((idx < 0 ? 4 : (idx & 7)) << 3) | (base & 7));
+        xe_b(b, (int)(disp & 0xff));
+    } else {
+        xe_b(b, 0x80 | r3 | 4);
+        xe_b(b, (scale << 6) | ((idx < 0 ? 4 : (idx & 7)) << 3) | (base & 7));
+        xe_d(b, (uint32_t)disp);
+    }
+}
+
+static void xe_m(xb *b, int sz, int opc, int reg, int base, int64_t disp) {
+    xe_mx(b, sz, opc, reg, base, -1, 0, disp);
+}
+
+/* mov REG, [BASE+DISP] and mov [BASE+DISP], REG of SZ bytes */
+static void xe_ld(xb *b, int sz, int reg, int base, int64_t disp) { xe_m(b, sz, sz == 1 ? 0x8a : 0x8b, reg, base, disp); }
+static void xe_st(xb *b, int sz, int reg, int base, int64_t disp) { xe_m(b, sz, sz == 1 ? 0x88 : 0x89, reg, base, disp); }
+
+/* mov REG, V without touching the flags */
+static void xe_movi(xb *b, int reg, uint64_t v) {
+    if (v <= 0xffffffffULL) {
+        if (reg & 8) xe_b(b, 0x41);
+        xe_b(b, 0xb8 | (reg & 7));
+        xe_d(b, (uint32_t)v);
+    } else if ((int64_t)v == (int64_t)(int32_t)(uint32_t)v) {
+        xe_b(b, 0x48 | ((reg & 8) ? 1 : 0));
+        xe_b(b, 0xc7);
+        xe_b(b, 0xc0 | (reg & 7));
+        xe_d(b, (uint32_t)v);
+    } else {
+        xe_b(b, 0x48 | ((reg & 8) ? 1 : 0));
+        xe_b(b, 0xb8 | (reg & 7));
+        xe_q(b, v);
+    }
+}
+
+/* an immediate of an operand-size-SZ instruction (8: sign-extended 32 bits) */
+static void xe_imm(xb *b, int sz, int64_t v) {
+    if (sz == 1) xe_b(b, (int)(v & 0xff));
+    else if (sz == 2) { xe_b(b, (int)(v & 0xff)); xe_b(b, (int)((v >> 8) & 0xff)); }
+    else xe_d(b, (uint32_t)v);
+}
+
+static uint64_t xe_here(xb *b) { return b->ebase + (uint64_t)b->en; }
+
+static void xe_jmp_abs(xb *b, const unsigned char *to) {
+    xe_b(b, 0xe9);
+    xe_d(b, (uint32_t)((uint64_t)(uintptr_t)to - (xe_here(b) + 4)));
+}
+
+static void xe_call_abs(xb *b, const unsigned char *to) {
+    xe_b(b, 0xe8);
+    xe_d(b, (uint32_t)((uint64_t)(uintptr_t)to - (xe_here(b) + 4)));
+}
+
+/* ---- translation templates ---- */
+
+static int xt_roff(const xb_ins *d, int r, int sz) {
+    if (sz == 1 && !d->rex && r >= 4 && r < 8) return (r - 4) * 8 + 1;
+    return r * 8;
+}
+
+/* the guest's flags into the host's */
+static void xt_need_flags(xb *b) {
+    if (b->hf) return;
+    if (!b->ck) {
+        xe_m(b, 4, 0x83, 7, XH_RBX, b->o_ccop);     /* cmp dword [cc_op], PACK */
+        xe_b(b, XC_CC_PACK);
+        xe_b(b, 0x74);                              /* je over the call */
+        xe_b(b, 5);
+        xe_call_abs(b, b->a_pack);
+        b->ck = 1;
+    }
+    xe_m(b, 4, 0x1b7, XH_RAX, XH_RBX, b->o_ccres);  /* movzx eax, word [cc_res] */
+    xe_b(b, 0x04);                                  /* add al, 0x7f: OF */
+    xe_b(b, 0x7f);
+    xe_b(b, 0x9e);                                  /* sahf */
+    b->hf = 1;
+}
+
+/* the host's flags are the guest's new flags: store them when someone can see them */
+static void xt_save_flags(xb *b, const xb_ins *d) {
+    b->hf = 1;
+    if (!d->live) return;
+    xe_b(b, 0x0f); xe_b(b, 0x90); xe_b(b, 0xc0);    /* seto al */
+    xe_b(b, 0x9f);                                  /* lahf */
+    xe_m(b, 2, 0x89, XH_RAX, XH_RBX, b->o_ccres);   /* mov [cc_res], ax */
+    if (!b->ck) {
+        xe_m(b, 4, 0xc7, 0, XH_RBX, b->o_ccop);     /* mov dword [cc_op], PACK */
+        xe_d(b, XC_CC_PACK);
+        b->ck = 1;
+    }
+}
+
+static xb_stub *xt_stub(xb *b, int ins) {
+    xb_stub *s;
+    if (b->cur_stub >= 0) return &b->stub[b->cur_stub];
+    b->cur_stub = b->nstub;
+    s = &b->stub[b->nstub++];
+    s->ins = ins;
+    s->nfix = 0;
+    return s;
+}
+
+/* linear address of the memory operand into rdx; flags untouched, rcx used */
+static void xt_ea(xb *b, const xb_ins *d, int noseg) {
+    if (d->riprel) {
+        xe_movi(b, XH_RDX, d->rip + (uint64_t)d->len + (uint64_t)d->disp);
+    } else if (d->base < 0 && d->idx < 0) {
+        xe_movi(b, XH_RDX, (uint64_t)d->disp);
+    } else if (d->idx < 0) {
+        xe_ld(b, 8, XH_RDX, XH_RBX, d->base * 8);
+        if (d->disp) xe_m(b, 8, 0x8d, XH_RDX, XH_RDX, d->disp);
+    } else {
+        xe_ld(b, 8, XH_RCX, XH_RBX, d->idx * 8);
+        if (d->base >= 0) {
+            xe_ld(b, 8, XH_RDX, XH_RBX, d->base * 8);
+            xe_mx(b, 8, 0x8d, XH_RDX, XH_RDX, XH_RCX, d->scale, d->disp);
+        } else {
+            xe_mx(b, 8, 0x8d, XH_RDX, -1, XH_RCX, d->scale, d->disp);
+        }
+    }
+    if (!noseg && d->seg >= 0) {
+        xe_ld(b, 8, XH_RCX, XH_RBX, d->seg == XC_FS ? b->o_fs : b->o_gs);
+        xe_mx(b, 8, 0x8d, XH_RDX, XH_RDX, XH_RCX, 0, 0);
+    }
+}
+
+/* TLB lookup of the N bytes at rdx for a read or write: r8 = host address; a miss leaves for the
+   instruction's stub. rdx is kept, rcx and the flags are not. */
+static void xt_tlb(xb *b, int ins, int n, int wr) {
+    xb_stub *s = xt_stub(b, ins);
+    int off = wr ? b->o_tlbw : b->o_tlbr;
+    if (n > 1) xe_m(b, 8, 0x8d, XH_RCX, XH_RDX, n - 1);     /* lea rcx, [rdx+n-1] */
+    else xe_rr(b, 8, 0x8b, XH_RCX, XH_RDX);
+    xe_rr(b, 8, 0xc1, 5, XH_RCX); xe_b(b, 12);              /* shr rcx, 12 */
+    xe_mx(b, 8, 0x8d, XH_RCX, -1, XH_RCX, 2, 1);            /* lea rcx, [rcx*4+1] */
+    xe_m(b, 8, 0x0b, XH_RCX, XH_RBP, 8);                    /* or rcx, [rbp+user2] */
+    xe_rr(b, 8, 0x8b, XH_R8, XH_RDX);                       /* mov r8, rdx */
+    xe_rr(b, 8, 0xc1, 5, XH_R8); xe_b(b, 8);                /* shr r8, 8 */
+    xe_rr(b, 4, 0x81, 4, XH_R8); xe_d(b, (XC_TLB_N - 1) << 4); /* and r8d, mask */
+    xe_mx(b, 8, 0x3b, XH_RCX, XH_RBX, XH_R8, 0, off);       /* cmp rcx, [rbx+r8+tlb] */
+    xe_b(b, 0x0f); xe_b(b, 0x85);                           /* jne stub */
+    if (s->nfix < 3) s->fix[s->nfix++] = b->en;
+    else b->eovf = 1;
+    xe_d(b, 0);
+    xe_mx(b, 8, 0x8b, XH_R8, XH_RBX, XH_R8, 0, off + 8);    /* mov r8, [rbx+r8+tlb+8] */
+    xe_rr(b, 4, 0x8b, XH_RCX, XH_RDX);                      /* mov ecx, edx */
+    xe_rr(b, 4, 0x81, 4, XH_RCX); xe_d(b, 0xfff);           /* and ecx, 0xfff */
+    xe_mx(b, 8, 0x8d, XH_R8, XH_R8, XH_RCX, 0, 0);          /* lea r8, [r8+rcx] */
+    b->hf = 0;
+}
+
+/* The r/m operand of SZ bytes as a host memory operand [*MB + *MD]: a register slot, or guest
+   memory looked up for a read (WR 0) or a write (1). Returns 1 for guest memory. */
+static int xt_rm(xb *b, int ins, const xb_ins *d, int sz, int wr, int *mb, int *md) {
+    if (d->mod == 3) {
+        *mb = XH_RBX;
+        *md = xt_roff(d, d->rm, sz);
+        return 0;
+    }
+    xt_ea(b, d, 0);
+    xt_tlb(b, ins, sz, wr);
+    *mb = XH_R8;
+    *md = 0;
+    return 1;
+}
+
+/* store host register H (zero-extended when SZ is 4) into guest register R */
+static void xt_streg(xb *b, const xb_ins *d, int r, int sz, int h) {
+    if (sz == 4) xe_st(b, 8, h, XH_RBX, r * 8);
+    else xe_st(b, sz, h, XH_RBX, xt_roff(d, r, sz));
+}
+
+/* run instruction INS on the interpreter (rip and length to the step thunk) */
+static void xt_interp_call(xb *b, const xb_ins *d, int want_pack) {
+    xe_movi(b, XH_RAX, d->rip);
+    xe_b(b, 0xb9);                                  /* mov ecx, len | flags */
+    xe_d(b, (uint32_t)(d->len | (want_pack ? 0x100 : 0) | (((d->map ? 256 : 0) | (d->map > 1 ? 0x38 : d->op)) << 16)));
+    xe_call_abs(b, b->a_step);
+}
+
+static int xb_jc_index(uint64_t rip) { return (int)(((rip >> 12) ^ rip) & (XB_JC_N - 1)); }
+
+/* leave the block for guest address T, known now */
+static void xt_exit_direct(xb *b, uint64_t t) {
+    if (((t ^ b->blk_rip) >> 12) == 0 && b->nslot < XB_NSLOT) {
+        int k = b->nslot++;
+        uint64_t slot = (uint64_t)(uintptr_t)&b->slots[k];
+        xe_b(b, 0xff); xe_b(b, 0x25);               /* jmp [rip+slot] */
+        xe_d(b, (uint32_t)(slot - (xe_here(b) + 4)));
+        b->slot_stub[k] = (unsigned char *)(uintptr_t)xe_here(b);
+        b->slot_tgt[k] = 0;
+        b->slot_page[k] = b->blk_page;
+        b->slots[k] = xe_here(b);
+        xe_movi(b, XH_RAX, t);
+        xe_st(b, 8, XH_RAX, XH_RBX, b->o_rip);
+        xe_m(b, 4, 0xc7, 0, XH_RBP, 4);             /* mov dword [rbp+last_slot], k */
+        xe_d(b, (uint32_t)k);
+        xe_b(b, 0x31); xe_b(b, 0xc0);               /* xor eax, eax */
+        xe_jmp_abs(b, b->a_exit);
+    } else {
+        int off = b->o_jc + xb_jc_index(t) * 16;
+        xe_movi(b, XH_RAX, t);
+        xe_m(b, 8, 0x3b, XH_RAX, XH_RBP, off);      /* cmp rax, [rbp+jc.rip] */
+        xe_b(b, 0x75); xe_b(b, 6);                  /* jne miss */
+        xe_b(b, 0xff); xe_b(b, 0xa5);               /* jmp [rbp+jc.code] */
+        xe_d(b, (uint32_t)(off + 8));
+        xe_st(b, 8, XH_RAX, XH_RBX, b->o_rip);
+        xe_b(b, 0x31); xe_b(b, 0xc0);
+        xe_jmp_abs(b, b->a_exit);
+    }
+}
+
+/* leave the block for the guest address in r9 */
+static void xt_exit_indirect(xb *b) {
+    int j;
+    xe_rr(b, 8, 0x8b, XH_RCX, XH_R9);               /* mov rcx, r9 */
+    xe_rr(b, 8, 0xc1, 5, XH_RCX); xe_b(b, 12);      /* shr rcx, 12 */
+    xe_rr(b, 8, 0x33, XH_RCX, XH_R9);               /* xor rcx, r9 */
+    xe_rr(b, 4, 0x81, 4, XH_RCX); xe_d(b, XB_JC_N - 1); /* and ecx, mask */
+    xe_rr(b, 4, 0xc1, 4, XH_RCX); xe_b(b, 4);       /* shl ecx, 4 */
+    xe_mx(b, 8, 0x3b, XH_R9, XH_RBP, XH_RCX, 0, b->o_jc); /* cmp r9, [rbp+rcx+jc] */
+    xe_b(b, 0x75); xe_b(b, 0);
+    j = b->en;
+    xe_mx(b, 4, 0xff, 4, XH_RBP, XH_RCX, 0, b->o_jc + 8); /* jmp [rbp+rcx+jc+8] */
+    if (j <= XB_EMIT_CAP) b->eb[j - 1] = (unsigned char)(b->en - j);
+    xe_st(b, 8, XH_R9, XH_RBX, b->o_rip);
+    xe_b(b, 0x31); xe_b(b, 0xc0);
+    xe_jmp_abs(b, b->a_exit);
+}
+
+/* leave the block: the dispatcher interprets the instruction at RIP */
+static void xt_exit_interp(xb *b, uint64_t rip) {
+    xe_movi(b, XH_RAX, rip);
+    xe_st(b, 8, XH_RAX, XH_RBX, b->o_rip);
+    xe_b(b, 0xb8); xe_d(b, XB_X_INTERP);
+    xe_jmp_abs(b, b->a_exit);
+}
+
+/* push the 8 bytes in host register H (not rcx, rdx, r8) */
+static void xt_push(xb *b, int ins, int h) {
+    xe_ld(b, 8, XH_RDX, XH_RBX, 4 * 8);
+    xe_m(b, 8, 0x8d, XH_RDX, XH_RDX, -8);
+    xt_tlb(b, ins, 8, 1);
+    xe_st(b, 8, h, XH_R8, 0);
+    xe_st(b, 8, XH_RDX, XH_RBX, 4 * 8);
+}
+
+/* Emit instruction I of the block. Returns 1 when the block ends with it. */
+static int xt_ins(xb *b, int i) {
+    xb_ins *d = &b->ins[i];
+    int sz = d->sz, mb = 0, md = 0, mem, fin;
+    uint64_t next = d->rip + (uint64_t)d->len;
+    switch (d->k) {
+    case XK_END:
+        xt_exit_interp(b, d->rip);
+        return 1;
+    case XK_INTERP:
+        xt_interp_call(b, d, 0);
+        b->ck = 0;
+        b->hf = 0;
+        return 0;
+    case XK_NOP:
+        return 0;
+    case XK_ALU_MR:
+        fin = d->sub == 2 || d->sub == 3;
+        mem = xt_rm(b, i, d, sz, d->sub != 7, &mb, &md);
+        if (!mem && sz == 4) {
+            xe_ld(b, 4, XH_RCX, XH_RBX, d->rm * 8);
+            if (fin) xt_need_flags(b);
+            xe_m(b, 4, d->sub * 8 + 3, XH_RCX, XH_RBX, d->reg * 8);
+            if (d->sub != 7) xe_st(b, 8, XH_RCX, XH_RBX, d->rm * 8);
+        } else {
+            xe_ld(b, sz, XH_RCX, XH_RBX, xt_roff(d, d->reg, sz));
+            if (fin) xt_need_flags(b);
+            xe_m(b, sz, d->sub * 8 + (sz == 1 ? 0 : 1), XH_RCX, mb, md);
+        }
+        xt_save_flags(b, d);
+        return 0;
+    case XK_ALU_RM:
+        fin = d->sub == 2 || d->sub == 3;
+        xt_rm(b, i, d, sz, 0, &mb, &md);
+        if (sz == 4 || d->sub == 7) {
+            xe_ld(b, sz, XH_RCX, XH_RBX, xt_roff(d, d->reg, sz));
+            if (fin) xt_need_flags(b);
+            xe_m(b, sz, d->sub * 8 + (sz == 1 ? 2 : 3), XH_RCX, mb, md);
+            if (d->sub != 7) xe_st(b, 8, XH_RCX, XH_RBX, d->reg * 8);
+        } else {
+            xe_ld(b, sz, XH_RCX, mb, md);
+            if (fin) xt_need_flags(b);
+            xe_m(b, sz, d->sub * 8 + (sz == 1 ? 0 : 1), XH_RCX, XH_RBX, xt_roff(d, d->reg, sz));
+        }
+        xt_save_flags(b, d);
+        return 0;
+    case XK_ALU_MI: {
+        int short8 = sz != 1 && d->imm >= -128 && d->imm <= 127;
+        int opc = sz == 1 ? 0x80 : (short8 ? 0x83 : 0x81);
+        fin = d->sub == 2 || d->sub == 3;
+        mem = xt_rm(b, i, d, sz, d->sub != 7, &mb, &md);
+        if (!mem && sz == 4 && d->sub != 7) {
+            xe_ld(b, 4, XH_RCX, XH_RBX, d->rm * 8);
+            if (fin) xt_need_flags(b);
+            xe_rr(b, 4, opc, d->sub, XH_RCX);
+            xe_imm(b, short8 ? 1 : 4, d->imm);
+            xe_st(b, 8, XH_RCX, XH_RBX, d->rm * 8);
+        } else {
+            if (fin) xt_need_flags(b);
+            xe_m(b, sz, opc, d->sub, mb, md);
+            xe_imm(b, short8 ? 1 : sz, d->imm);
+        }
+        xt_save_flags(b, d);
+        return 0;
+    }
+    case XK_TEST_MR:
+        xt_rm(b, i, d, sz, 0, &mb, &md);
+        xe_ld(b, sz, XH_RCX, XH_RBX, xt_roff(d, d->reg, sz));
+        xe_m(b, sz, sz == 1 ? 0x84 : 0x85, XH_RCX, mb, md);
+        xt_save_flags(b, d);
+        return 0;
+    case XK_TEST_MI:
+        xt_rm(b, i, d, sz, 0, &mb, &md);
+        xe_m(b, sz, sz == 1 ? 0xf6 : 0xf7, 0, mb, md);
+        xe_imm(b, sz, d->imm);
+        xt_save_flags(b, d);
+        return 0;
+    case XK_MOV_MR:
+        mem = xt_rm(b, i, d, sz, 1, &mb, &md);
+        xe_ld(b, sz, XH_RCX, XH_RBX, xt_roff(d, d->reg, sz));
+        if (!mem && sz == 4) xe_st(b, 8, XH_RCX, XH_RBX, d->rm * 8);
+        else xe_st(b, sz, XH_RCX, mb, md);
+        return 0;
+    case XK_MOV_RM:
+        xt_rm(b, i, d, sz, 0, &mb, &md);
+        xe_ld(b, sz, XH_RCX, mb, md);
+        xt_streg(b, d, d->reg, sz, XH_RCX);
+        return 0;
+    case XK_MOV_RI:
+    case XK_MOV_MI:
+        if (d->k == XK_MOV_MI) mem = xt_rm(b, i, d, sz, 1, &mb, &md);
+        else { mem = 0; mb = XH_RBX; md = xt_roff(d, d->rm, sz); }
+        if (!mem && sz >= 4) {
+            uint64_t v = sz == 4 ? ((uint64_t)d->imm & 0xffffffffULL) : (uint64_t)d->imm;
+            if ((int64_t)v == (int64_t)(int32_t)(uint32_t)v) {
+                xe_m(b, 8, 0xc7, 0, XH_RBX, d->rm * 8);
+                xe_d(b, (uint32_t)v);
+            } else {
+                xe_movi(b, XH_RCX, v);
+                xe_st(b, 8, XH_RCX, XH_RBX, d->rm * 8);
+            }
+        } else {
+            xe_m(b, sz, sz == 1 ? 0xc6 : 0xc7, 0, mb, md);
+            xe_imm(b, sz, d->imm);
+        }
+        return 0;
+    case XK_LEA:
+        xt_ea(b, d, 1);
+        if (sz == 4) xe_rr(b, 4, 0x8b, XH_RDX, XH_RDX);
+        xt_streg(b, d, d->reg, sz, XH_RDX);
+        return 0;
+    case XK_MOVX: {
+        int ssz = (d->op & 1) ? 2 : 1;
+        xt_rm(b, i, d, ssz, 0, &mb, &md);
+        xe_m(b, sz, 0x100 | d->op, XH_RCX, mb, md);
+        xt_streg(b, d, d->reg, sz, XH_RCX);
+        return 0;
+    }
+    case XK_MOVSXD:
+        xt_rm(b, i, d, 4, 0, &mb, &md);
+        if (sz == 8) xe_m(b, 8, 0x63, XH_RCX, mb, md);
+        else xe_ld(b, 4, XH_RCX, mb, md);
+        xe_st(b, 8, XH_RCX, XH_RBX, d->reg * 8);
+        return 0;
+    case XK_INCDEC:
+    case XK_NOT:
+    case XK_NEG: {
+        int opc, ext;
+        if (d->k == XK_INCDEC) { opc = sz == 1 ? 0xfe : 0xff; ext = d->sub; }
+        else { opc = sz == 1 ? 0xf6 : 0xf7; ext = d->k == XK_NOT ? 2 : 3; }
+        mem = xt_rm(b, i, d, sz, 1, &mb, &md);
+        if (d->k == XK_INCDEC && d->live) xt_need_flags(b);
+        if (!mem && sz == 4) {
+            xe_ld(b, 4, XH_RCX, XH_RBX, d->rm * 8);
+            xe_rr(b, 4, opc, ext, XH_RCX);
+            xe_st(b, 8, XH_RCX, XH_RBX, d->rm * 8);
+        } else {
+            xe_m(b, sz, opc, ext, mb, md);
+        }
+        if (d->k == XK_NEG) xt_save_flags(b, d);
+        else if (d->k == XK_INCDEC && d->live) xt_save_flags(b, d);
+        return 0;
+    }
+    case XK_SHIFT_I:
+        mem = xt_rm(b, i, d, sz, 1, &mb, &md);
+        if (d->fr || (d->fw == 2 && d->live)) xt_need_flags(b);
+        if (!mem && sz == 4) {
+            xe_ld(b, 4, XH_RCX, XH_RBX, d->rm * 8);
+            xe_rr(b, 4, 0xc1, d->sub, XH_RCX);
+            xe_b(b, (int)d->imm);
+            xe_st(b, 8, XH_RCX, XH_RBX, d->rm * 8);
+        } else {
+            xe_m(b, sz, sz == 1 ? 0xc0 : 0xc1, d->sub, mb, md);
+            xe_b(b, (int)d->imm);
+        }
+        if (d->fw == 1 || d->live) xt_save_flags(b, d);
+        return 0;
+    case XK_SHIFT_CL:
+        mem = xt_rm(b, i, d, sz, 1, &mb, &md);
+        if (!mem && sz == 4) xe_ld(b, 4, XH_R9, XH_RBX, d->rm * 8);
+        xe_ld(b, 4, XH_RCX, XH_RBX, 8);
+        if (d->fr || d->live) xt_need_flags(b);
+        if (!mem && sz == 4) {
+            xe_rr(b, 4, 0xd3, d->sub, XH_R9);
+            xe_st(b, 8, XH_R9, XH_RBX, d->rm * 8);
+        } else {
+            xe_m(b, sz, sz == 1 ? 0xd2 : 0xd3, d->sub, mb, md);
+        }
+        if (d->live) xt_save_flags(b, d);
+        else b->hf = 0;
+        return 0;
+    case XK_IMUL_RM:
+        xt_rm(b, i, d, sz, 0, &mb, &md);
+        xe_ld(b, sz, XH_RCX, XH_RBX, d->reg * 8);
+        xe_m(b, sz, 0x1af, XH_RCX, mb, md);
+        xt_streg(b, d, d->reg, sz, XH_RCX);
+        xt_save_flags(b, d);
+        return 0;
+    case XK_IMUL_RMI: {
+        int short8 = d->op == 0x6b;
+        xt_rm(b, i, d, sz, 0, &mb, &md);
+        xe_m(b, sz, short8 ? 0x6b : 0x69, XH_RCX, mb, md);
+        xe_imm(b, short8 ? 1 : sz, d->imm);
+        xt_streg(b, d, d->reg, sz, XH_RCX);
+        xt_save_flags(b, d);
+        return 0;
+    }
+    case XK_PUSH_R:
+        xe_ld(b, 8, XH_R9, XH_RBX, d->rm * 8);
+        xt_push(b, i, XH_R9);
+        return 0;
+    case XK_PUSH_I:
+        xe_movi(b, XH_R9, (uint64_t)d->imm);
+        xt_push(b, i, XH_R9);
+        return 0;
+    case XK_POP_R:
+        xe_ld(b, 8, XH_RDX, XH_RBX, 4 * 8);
+        xt_tlb(b, i, 8, 0);
+        xe_ld(b, 8, XH_RCX, XH_R8, 0);
+        xe_m(b, 8, 0x8d, XH_RDX, XH_RDX, 8);
+        xe_st(b, 8, XH_RDX, XH_RBX, 4 * 8);
+        xe_st(b, 8, XH_RCX, XH_RBX, d->rm * 8);
+        return 0;
+    case XK_LEAVE:
+        xe_ld(b, 8, XH_RDX, XH_RBX, 5 * 8);
+        xt_tlb(b, i, 8, 0);
+        xe_ld(b, 8, XH_RCX, XH_R8, 0);
+        xe_m(b, 8, 0x8d, XH_RDX, XH_RDX, 8);
+        xe_st(b, 8, XH_RDX, XH_RBX, 4 * 8);
+        xe_st(b, 8, XH_RCX, XH_RBX, 5 * 8);
+        return 0;
+    case XK_JCC: {
+        int j;
+        xt_need_flags(b);
+        xe_b(b, 0x0f); xe_b(b, 0x80 | d->sub);
+        j = b->en;
+        xe_d(b, 0);
+        xt_exit_direct(b, next);
+        xe_patch32(b, j, (uint32_t)(b->en - (j + 4)));
+        xt_exit_direct(b, next + (uint64_t)d->imm);
+        return 1;
+    }
+    case XK_JMP:
+        xt_exit_direct(b, next + (uint64_t)d->imm);
+        return 1;
+    case XK_CALL:
+        xe_movi(b, XH_R9, next);
+        xt_push(b, i, XH_R9);
+        xt_exit_direct(b, next + (uint64_t)d->imm);
+        return 1;
+    case XK_RET:
+        xe_ld(b, 8, XH_RDX, XH_RBX, 4 * 8);
+        xt_tlb(b, i, 8, 0);
+        xe_ld(b, 8, XH_R9, XH_R8, 0);
+        xe_m(b, 8, 0x8d, XH_RDX, XH_RDX, 8 + (d->op == 0xc2 ? d->imm : 0));
+        xe_st(b, 8, XH_RDX, XH_RBX, 4 * 8);
+        xt_exit_indirect(b);
+        return 1;
+    case XK_JMP_IND:
+    case XK_CALL_IND:
+        xt_rm(b, i, d, 8, 0, &mb, &md);
+        xe_ld(b, 8, XH_R9, mb, md);
+        if (d->k == XK_CALL_IND) {
+            xe_movi(b, XH_R10, next);
+            xt_push(b, i, XH_R10);
+        }
+        xt_exit_indirect(b);
+        return 1;
+    case XK_CMOV:
+        xt_rm(b, i, d, sz, 0, &mb, &md);
+        xe_ld(b, sz, XH_R9, XH_RBX, d->reg * 8);
+        xt_need_flags(b);
+        xe_m(b, sz, 0x140 | d->sub, XH_R9, mb, md);
+        xt_streg(b, d, d->reg, sz, XH_R9);
+        return 0;
+    case XK_SETCC:
+        xt_rm(b, i, d, 1, 1, &mb, &md);
+        xt_need_flags(b);
+        xe_m(b, 1, 0x190 | d->sub, 0, mb, md);
+        return 0;
+    case XK_CDQE:
+        if (sz == 8) xe_m(b, 8, 0x63, XH_RCX, XH_RBX, 0);
+        else xe_m(b, 4, 0x1bf, XH_RCX, XH_RBX, 0);
+        xe_st(b, 8, XH_RCX, XH_RBX, 0);
+        return 0;
+    case XK_CQO:
+        xe_ld(b, sz, XH_RCX, XH_RBX, 0);
+        xe_rr(b, sz, 0xc1, 7, XH_RCX);
+        xe_b(b, sz == 8 ? 63 : 31);
+        xe_st(b, 8, XH_RCX, XH_RBX, 2 * 8);
+        b->hf = 0;
+        return 0;
+    case XK_XCHG_RR:
+        xe_ld(b, sz, XH_RCX, XH_RBX, d->rm * 8);
+        xe_ld(b, sz, XH_R9, XH_RBX, d->reg * 8);
+        xe_st(b, 8, XH_RCX, XH_RBX, d->reg * 8);
+        xe_st(b, 8, XH_R9, XH_RBX, d->rm * 8);
+        return 0;
+    case XK_BT_RR:
+    case XK_BT_RI: {
+        /* register forms: bt/bts/btr/btc r/m, r and r/m, imm8; CF changes, the rest is kept */
+        int wr = d->k == XK_BT_RR ? d->op != 0xa3 : (d->reg & 7) != 4;
+        xe_ld(b, sz == 2 ? 2 : 8, XH_R9, XH_RBX, d->rm * 8);
+        if (sz == 4) xe_rr(b, 4, 0x8b, XH_R9, XH_R9);
+        if (d->k == XK_BT_RR) xe_ld(b, 8, XH_RCX, XH_RBX, d->reg * 8);
+        if (d->live) xt_need_flags(b);
+        if (d->k == XK_BT_RR) {
+            xe_rr(b, sz, 0x100 | d->op, XH_RCX, XH_R9);
+        } else {
+            xe_rr(b, sz, 0x1ba, d->reg & 7, XH_R9);
+            xe_b(b, (int)(d->imm & 0xff));
+        }
+        if (wr) xt_streg(b, d, d->rm, sz, XH_R9);
+        if (d->live) xt_save_flags(b, d);
+        else b->hf = 0;
+        return 0;
+    }
+    case XK_BSWAP:
+        xe_ld(b, sz, XH_RCX, XH_RBX, d->rm * 8);
+        xe_head(b, sz, 0x1c8 | (XH_RCX & 7), 0, -1, XH_RCX);
+        xe_st(b, 8, XH_RCX, XH_RBX, d->rm * 8);
+        return 0;
+    default:
+        break;
+    }
+    xt_exit_interp(b, d->rip);
+    return 1;
+}
+
+/* ---- pages, blocks, the cache ---- */
+
+static unsigned xb_phash_of(const unsigned char *pg) {
+    uint64_t v = (uint64_t)(uintptr_t)pg >> 12;
+    return (unsigned)((v ^ (v >> 14)) & (XB_PHASH_N - 1));
+}
+
+static unsigned xb_hash_of(const unsigned char *host, uint64_t rip) {
+    uint64_t v = (uint64_t)(uintptr_t)host * 0x9e3779b97f4a7c15ULL ^ rip;
+    return (unsigned)((v ^ (v >> 29)) & (XB_HASH_N - 1));
+}
+
+static xb_page *xb_page_find(xb *b, const unsigned char *pg) {
+    xb_page *p = b->phash[xb_phash_of(pg)];
+    while (p && p->host != pg) p = p->next;
+    return p;
+}
+
+static void xb_jc_flush(xb *b) {
+    memset(b->ctx[0].jc, 0, sizeof b->ctx[0].jc);
+    memset(b->ctx[1].jc, 0, sizeof b->ctx[1].jc);
+    b->st[XB_ST_JCFLUSH]++;
+}
+
+/* Drop every block of page P. */
+static void xb_page_kill(xb *b, xb_page *p) {
+    xb_blk *k = p->blks;
+    int i, any = 0;
+    while (k) {
+        xb_blk **pp = &b->hash[xb_hash_of(k->host, k->rip)];
+        while (*pp && *pp != k) pp = &(*pp)->hnext;
+        if (*pp) *pp = k->hnext;
+        k->dead = 1;
+        any = 1;
+        k = k->pnext;
+    }
+    p->blks = 0;
+    if (!any) return;
+    for (i = 0; i < b->nslot; i++) {
+        if (b->slot_tgt[i] && b->slot_tgt[i]->dead) {
+            b->slot_tgt[i] = 0;
+            b->slots[i] = (uint64_t)(uintptr_t)b->slot_stub[i];
+        }
+    }
+    xb_jc_flush(b);
+}
+
+/* xc_cpu.bt_page: the interpreter fills a TLB entry for RAM page HOST */
+static int xb_page_hook(void *bt, unsigned char *host, int wr) {
+    xb *b = (xb *)bt;
+    xb_page *p = xb_page_find(b, host);
+    if (!p || !p->blks) return 0;
+    if (!wr) return 1;
+    xb_page_kill(b, p);
+    p->ninval++;
+    b->smc = 1;
+    b->st[XB_ST_SMC]++;
+    return 0;
+}
+
+static void xb_flush(xb *b) {
+    b->pos = b->pos0;
+    b->nblk = 0;
+    b->npage = 0;
+    b->nslot = 0;
+    b->arena_n = 0;
+    b->pend_slot = -1;
+    memset(b->hash, 0, sizeof(xb_blk *) * XB_HASH_N);
+    memset(b->phash, 0, sizeof(xb_page *) * XB_PHASH_N);
+    xb_jc_flush(b);
+    b->st[XB_ST_FLUSH]++;
+}
+
+/* Copy the block from the emit buffer to the code area. 0 or -errno. */
+static int xb_commit(xb *b, unsigned char *dst, int n) {
+    unsigned char *lo = b->code + ((dst - b->code) / XB_PROT) * XB_PROT;
+    long len = ((dst + n - lo) + XB_PROT - 1) / XB_PROT * XB_PROT;
+    int r = sy_protect_rw(lo, len);
+    if (r < 0) return r;
+    memcpy(dst, b->eb, (size_t)n);
+    return sy_protect_rx(lo, len);
+}
+
+/* Translate the block at RIP (guest bytes at HOST, in page P). 0 when it cannot be made. */
+static xb_blk *xb_translate(xb *b, uint64_t rip, const unsigned char *host, xb_page *p) {
+    xc_cpu *c = b->c;
+    xb_blk *k;
+    const unsigned char *hp = host;
+    uint64_t pc = rip;
+    int avail = 4096 - (int)(rip & 4095), n = 0, i, live, ended = 0, glen = 0;
+    while (n < XB_MAX_INS) {
+        xb_ins *d = &b->ins[n];
+        if (avail <= 0) break;      /* the page ends: go on in the next page's block */
+        if (xb_decode(hp, avail, pc, d) < 0) {
+            d->rip = pc;
+            d->len = 0;
+            d->k = XK_END;
+            d->fr = 1;
+            d->fw = 0;
+            n++;
+            ended = 1;
+            break;
+        }
+        xb_classify(d);
+        n++;
+        if (d->k == XK_END) {
+            ended = 1;
+            break;
+        }
+        pc += (uint64_t)d->len;
+        hp += d->len;
+        avail -= d->len;
+        glen += d->len;
+        if (d->k == XK_JCC || d->k == XK_JMP || d->k == XK_CALL || d->k == XK_RET || d->k == XK_JMP_IND ||
+            d->k == XK_CALL_IND) {
+            ended = 1;
+            break;
+        }
+    }
+    live = 1;
+    for (i = n - 1; i >= 0; i--) {
+        xb_ins *d = &b->ins[i];
+        d->live = live;
+        if (d->fr) live = 1;
+        else if (d->fw == 1) live = 0;
+    }
+    b->en = 0;
+    b->eovf = 0;
+    b->ebase = (uint64_t)(uintptr_t)(b->code + b->pos);
+    b->ck = 0;
+    b->hf = 0;
+    b->nstub = 0;
+    b->blk_rip = rip;
+    b->blk_page = p->host;
+    /* head: count the block's instructions against the budget */
+    {
+        int j;
+        xe_m(b, 4, 0x83, 5, XH_RBP, 0);             /* sub dword [rbp+left], n */
+        xe_b(b, n);
+        xe_b(b, 0x7d); xe_b(b, 0);                  /* jge over the budget exit */
+        j = b->en;
+        xe_movi(b, XH_RAX, rip);
+        xe_st(b, 8, XH_RAX, XH_RBX, b->o_rip);
+        xe_b(b, 0xb8); xe_d(b, XB_X_LOOP);
+        xe_jmp_abs(b, b->a_exit);
+        b->eb[j - 1] = (unsigned char)(b->en - j);
+    }
+    for (i = 0; i < n; i++) {
+        int end;
+        b->cur_stub = -1;
+        end = xt_ins(b, i);
+        if (b->cur_stub >= 0) {
+            xb_stub *s = &b->stub[b->cur_stub];
+            s->resume = b->en;
+            s->ck = b->ck;
+            s->hf = b->hf;
+        }
+        if (end) {
+            ended = 2;
+            break;
+        }
+    }
+    if (ended != 2) xt_exit_direct(b, pc);
+    for (i = 0; i < b->nstub; i++) {
+        xb_stub *s = &b->stub[i];
+        xb_ins *d = &b->ins[s->ins];
+        int f;
+        for (f = 0; f < s->nfix; f++) xe_patch32(b, s->fix[f], (uint32_t)(b->en - (s->fix[f] + 4)));
+        xt_interp_call(b, d, s->ck);
+        if (s->hf && s->ck) {
+            xe_m(b, 4, 0x1b7, XH_RAX, XH_RBX, b->o_ccres);
+            xe_b(b, 0x04);
+            xe_b(b, 0x7f);
+            xe_b(b, 0x9e);
+        }
+        if (d->k == XK_JCC || d->k == XK_JMP || d->k == XK_CALL || d->k == XK_RET || d->k == XK_JMP_IND ||
+            d->k == XK_CALL_IND) {
+            /* the interpreter ran a control transfer that went to the next instruction */
+            xe_b(b, 0x31); xe_b(b, 0xc0);
+            xe_jmp_abs(b, b->a_exit);
+        } else {
+            xe_b(b, 0xe9);
+            xe_d(b, (uint32_t)(s->resume - (b->en + 4)));
+        }
+    }
+    if (b->eovf) return 0;
+    k = &b->blk[b->nblk];
+    k->host = host;
+    k->rip = rip;
+    k->code = b->code + b->pos;
+    k->glen = glen;
+    k->dead = 0;
+    k->copy = b->arena + b->arena_n;
+    if (glen > 0) memcpy(b->arena + b->arena_n, host, (size_t)glen);
+    if (xb_commit(b, k->code, b->en) < 0) return 0;
+    b->arena_n += glen;
+    b->nblk++;
+    b->pos += (b->en + 15) & ~15;
+    if (!p->blks) {
+        /* the page becomes a code page: take it out of the write TLB */
+        for (i = 0; i < XC_TLB_N; i++)
+            if (c->tlb_w[i].host == p->host) c->tlb_w[i].tag = 0;
+    }
+    k->pnext = p->blks;
+    p->blks = k;
+    i = (int)xb_hash_of(host, rip);
+    k->hnext = b->hash[i];
+    b->hash[i] = k;
+    b->st[XB_ST_BLOCKS]++;
+    b->st[XB_ST_GINS] += (uint64_t)n;
+    b->st[XB_ST_HBYTES] += (uint64_t)b->en;
+    return k;
+}
+
+/* The block for c->rip, made when needed. 0 with *WHAT 0: interpret one instruction; 1: a fetch
+   fault was delivered, look again; 2: triple fault. */
+static xb_blk *xb_find(xb *b, int *what) {
+    xc_cpu *c = b->c;
+    const unsigned char *host;
+    unsigned char *pg;
+    xb_page *p;
+    xb_blk *k;
+    int fault = 0;
+    *what = 0;
+    if (b->nblk >= XB_MAX_BLK - 1 || b->npage >= XB_MAX_PAGE - 1 || b->nslot >= XB_NSLOT - 4 * XB_MAX_INS ||
+        b->pos + XB_EMIT_CAP + XB_PROT > b->code_n || b->arena_n + 16 * XB_MAX_INS > XB_ARENA)
+        xb_flush(b);
+    host = xc_bt_code(c, c->rip, &fault);
+    if (!host) {
+        *what = fault;
+        return 0;
+    }
+    pg = (unsigned char *)host - (c->rip & 4095);
+    p = xb_page_find(b, pg);
+    if (!p) {
+        unsigned h = xb_phash_of(pg);
+        p = &b->page[b->npage++];
+        p->host = pg;
+        p->blks = 0;
+        p->checked = 0;
+        p->ninval = 0;
+        p->epoch = b->epoch;
+        p->next = b->phash[h];
+        b->phash[h] = p;
+    }
+    /* code and often-written data share the page: leave it to the interpreter for a while */
+    if (p->epoch != b->epoch) {
+        p->epoch = b->epoch;
+        p->ninval = 0;
+    }
+    if (p->ninval > 48) return 0;
+    if (p->checked != c->tlb_gen + 1) {
+        for (k = p->blks; k; k = k->pnext) {
+            if (k->glen > 0 && memcmp(k->host, k->copy, (size_t)k->glen) != 0) {
+                xb_page_kill(b, p);
+                b->st[XB_ST_STALE]++;
+                break;
+            }
+        }
+        p->checked = c->tlb_gen + 1;
+    }
+    for (k = b->hash[xb_hash_of(host, c->rip)]; k; k = k->hnext)
+        if (k->host == host && k->rip == c->rip) return k;
+    return xb_translate(b, c->rip, host, p);
+}
+
+/* ---- helpers called from translated code ---- */
+
+static void xb_pack(xc_cpu *c) {
+    uint32_t f;
+    if (c->cc_op == XC_CC_PACK) return;
+    f = xc_bt_cc(c);
+    c->cc_res = (uint64_t)((((f & 0xd5) | 2) << 8) | ((f >> 11) & 1));
+    c->cc_op = XC_CC_PACK;
+}
+
+static int xb_h_pack(xc_cpu *c) {
+    xb_pack(c);
+    return 0;
+}
+
+/* Interpret the instruction at c->rip (ARG: its length, | 0x100 to leave the flags packed).
+   0 to go on in the block, or an exit code. */
+static int xb_h_step(xc_cpu *c, int arg) {
+    xb *b = (xb *)c->bt;
+    uint64_t next = c->rip + (uint64_t)(arg & 0xff), gen = c->tlb_gen, fl = c->fl;
+    b->st[XB_ST_INBLOCK]++;
+    b->opst[(arg >> 16) & 511]++;
+    if (xc_bt_step(c)) {
+        b->shut = 1;
+        return XB_X_STOP;
+    }
+    c->icount++;
+    if (c->rip != next || c->stop || c->halted || c->shadow || b->smc || c->tlb_gen != gen || !c->code64 ||
+        ((c->fl ^ fl) & (XC_IF | XC_TF)) || (c->irq_pending && (c->fl & XC_IF)))
+        return XB_X_LOOP;
+    if (arg & 0x100) xb_pack(c);
+    return 0;
+}
+
+/* ---- set-up ---- */
+
+static int xb_host_ok(void) {
+#if defined(__x86_64__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+typedef uint64_t (*xb_probe_fn)(uint64_t a, uint64_t b2, uint64_t c3);
+typedef int (*xb_enter_fn)(xc_cpu *c, xb_ctx *x, unsigned char *code);
+
+/* The fixed code at the start of the code area: ABI probes, entry and exit, the two thunks. */
+static int xb_make_fixed(xb *b) {
+    xc_cpu *c = b->c;
+    unsigned char *enter;
+    int o_probe2, o_probe3, o_enter, o_exit, o_step, o_pack, j, r;
+    xb_probe_fn p1, p2, p3;
+    b->en = 0;
+    b->eovf = 0;
+    b->ebase = (uint64_t)(uintptr_t)b->code;
+    /* probe 1: mov rax, rdi; ret   probe 2: mov rax, rcx; ret */
+    xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xf8); xe_b(b, 0xc3);
+    o_probe2 = b->en;
+    xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xc8); xe_b(b, 0xc3);
+    /* probe 3: does the host keep AF like a real CPU? x64 emulators on arm64 hosts do not.
+     * Returns AF after TEST (0 on real CPUs), after SBB 0,0 (0) and after SBB 0x10,1 (1),
+     * in bits 0, 1 and 2;
+     * bit 3 when AF survives ADD then TEST/OR/AND (real CPUs clear it). */
+    o_probe3 = b->en;
+    xe_b(b, 0xb8); xe_b(b, 0x00); xe_b(b, 0x10); xe_b(b, 0x00); xe_b(b, 0x00);   /* mov eax, 0x1000 */
+    xe_b(b, 0x9e); xe_b(b, 0x85); xe_b(b, 0xc0); xe_b(b, 0x9f);                  /* sahf; test eax,eax; lahf */
+    xe_b(b, 0x0f); xe_b(b, 0xb6); xe_b(b, 0xd4);                                 /* movzx edx, ah */
+    xe_b(b, 0xc1); xe_b(b, 0xea); xe_b(b, 0x04); xe_b(b, 0x83); xe_b(b, 0xe2); xe_b(b, 0x01); /* shr edx,4; and edx,1 */
+    xe_b(b, 0xb8); xe_b(b, 0x00); xe_b(b, 0x10); xe_b(b, 0x00); xe_b(b, 0x00);   /* mov eax, 0x1000 */
+    xe_b(b, 0xb1); xe_b(b, 0x00);                                                /* mov cl, 0 */
+    xe_b(b, 0x9e); xe_b(b, 0x18); xe_b(b, 0xc8); xe_b(b, 0x9f);                  /* sahf; sbb al,cl; lahf */
+    xe_b(b, 0xf6); xe_b(b, 0xc4); xe_b(b, 0x10);                                 /* test ah, 0x10 */
+    xe_b(b, 0x74); xe_b(b, 0x03); xe_b(b, 0x83); xe_b(b, 0xca); xe_b(b, 0x02);   /* jz +3; or edx, 2 */
+    xe_b(b, 0xb8); xe_b(b, 0x10); xe_b(b, 0x00); xe_b(b, 0x00); xe_b(b, 0x00);   /* mov eax, 0x10 */
+    xe_b(b, 0xb1); xe_b(b, 0x01);                                                /* mov cl, 1 */
+    xe_b(b, 0x9e); xe_b(b, 0x18); xe_b(b, 0xc8); xe_b(b, 0x9f);                  /* sahf; sbb al,cl; lahf */
+    xe_b(b, 0xf6); xe_b(b, 0xc4); xe_b(b, 0x10);                                 /* test ah, 0x10 */
+    xe_b(b, 0x74); xe_b(b, 0x03); xe_b(b, 0x83); xe_b(b, 0xca); xe_b(b, 0x04);   /* jz +3; or edx, 4 */
+    xe_b(b, 0xb8); xe_b(b, 0x0f); xe_b(b, 0x00); xe_b(b, 0x00); xe_b(b, 0x00);   /* mov eax, 0x0f */
+    xe_b(b, 0x83); xe_b(b, 0xc0); xe_b(b, 0x01); xe_b(b, 0x85); xe_b(b, 0xc0); xe_b(b, 0x9f); /* add eax,1; test eax,eax; lahf */
+    xe_b(b, 0xf6); xe_b(b, 0xc4); xe_b(b, 0x10);                                 /* test ah, 0x10 */
+    xe_b(b, 0x74); xe_b(b, 0x03); xe_b(b, 0x83); xe_b(b, 0xca); xe_b(b, 0x08);   /* jz +3; or edx, 8 */
+    xe_b(b, 0xb8); xe_b(b, 0x0f); xe_b(b, 0x00); xe_b(b, 0x00); xe_b(b, 0x00);   /* mov eax, 0x0f */
+    xe_b(b, 0x83); xe_b(b, 0xc0); xe_b(b, 0x01); xe_b(b, 0x09); xe_b(b, 0xc0); xe_b(b, 0x9f); /* add eax,1; or eax,eax; lahf */
+    xe_b(b, 0xf6); xe_b(b, 0xc4); xe_b(b, 0x10);                                 /* test ah, 0x10 */
+    xe_b(b, 0x74); xe_b(b, 0x03); xe_b(b, 0x83); xe_b(b, 0xca); xe_b(b, 0x08);   /* jz +3; or edx, 8 */
+    xe_b(b, 0xb8); xe_b(b, 0x0f); xe_b(b, 0x00); xe_b(b, 0x00); xe_b(b, 0x00);   /* mov eax, 0x0f */
+    xe_b(b, 0x83); xe_b(b, 0xc0); xe_b(b, 0x01); xe_b(b, 0x21); xe_b(b, 0xc0); xe_b(b, 0x9f); /* add eax,1; and eax,eax; lahf */
+    xe_b(b, 0xf6); xe_b(b, 0xc4); xe_b(b, 0x10);                                 /* test ah, 0x10 */
+    xe_b(b, 0x74); xe_b(b, 0x03); xe_b(b, 0x83); xe_b(b, 0xca); xe_b(b, 0x08);   /* jz +3; or edx, 8 */
+    xe_b(b, 0x89); xe_b(b, 0xd0); xe_b(b, 0xc3);                                 /* mov eax, edx; ret */
+    r = xb_commit(b, b->code, b->en);
+    if (r < 0) return r;
+    p1 = (xb_probe_fn)(void *)b->code;
+    p2 = (xb_probe_fn)(void *)(b->code + o_probe2);
+    if (p1(0x1234567, 2, 3) == 0x1234567) b->abi = 0;
+    else if (p2(0x1234567, 2, 3) == 0x1234567) b->abi = 1;
+    else return -ENOSYS;
+    p3 = (xb_probe_fn)(void *)(b->code + o_probe3);
+    b->st[XB_ST_HOSTAF] = (p3(0, 0, 0) & 15) != 4;   /* 1: host AF is not exact (emulated host) */
+    b->en = 16;
+    o_enter = b->en;
+    xe_b(b, 0x53); xe_b(b, 0x55);                                   /* push rbx; push rbp */
+    xe_b(b, 0x48); xe_b(b, 0x83); xe_b(b, 0xec); xe_b(b, 0x28);     /* sub rsp, 40 */
+    if (b->abi == 0) {
+        xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xfb);                /* mov rbx, rdi */
+        xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xf5);                /* mov rbp, rsi */
+        xe_b(b, 0xff); xe_b(b, 0xe2);                               /* jmp rdx */
+    } else {
+        xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xcb);                /* mov rbx, rcx */
+        xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xd5);                /* mov rbp, rdx */
+        xe_b(b, 0x41); xe_b(b, 0xff); xe_b(b, 0xe0);                /* jmp r8 */
+    }
+    o_exit = b->en;
+    xe_b(b, 0x48); xe_b(b, 0x83); xe_b(b, 0xc4); xe_b(b, 0x28);     /* add rsp, 40 */
+    xe_b(b, 0x5d); xe_b(b, 0x5b); xe_b(b, 0xc3);                    /* pop rbp; pop rbx; ret */
+    b->a_exit = b->code + o_exit;
+    /* step thunk: rax = rip, ecx = argument */
+    o_step = b->en;
+    xe_st(b, 8, XH_RAX, XH_RBX, b->o_rip);
+    xe_b(b, 0x48); xe_b(b, 0x83); xe_b(b, 0xec); xe_b(b, 0x38);     /* sub rsp, 56 */
+    xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0x5c); xe_b(b, 0x24); xe_b(b, 0x20); /* mov [rsp+32], rbx */
+    xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0x6c); xe_b(b, 0x24); xe_b(b, 0x28); /* mov [rsp+40], rbp */
+    if (b->abi == 0) {
+        xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xdf);                /* mov rdi, rbx */
+        xe_b(b, 0x89); xe_b(b, 0xce);                               /* mov esi, ecx */
+    } else {
+        xe_b(b, 0x89); xe_b(b, 0xca);                               /* mov edx, ecx */
+        xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xd9);                /* mov rcx, rbx */
+    }
+    xe_b(b, 0x48); xe_b(b, 0xb8); xe_q(b, (uint64_t)(uintptr_t)(void *)xb_h_step);
+    xe_b(b, 0xff); xe_b(b, 0xd0);                                   /* call rax */
+    xe_b(b, 0x48); xe_b(b, 0x8b); xe_b(b, 0x5c); xe_b(b, 0x24); xe_b(b, 0x20); /* mov rbx, [rsp+32] */
+    xe_b(b, 0x48); xe_b(b, 0x8b); xe_b(b, 0x6c); xe_b(b, 0x24); xe_b(b, 0x28); /* mov rbp, [rsp+40] */
+    xe_b(b, 0x48); xe_b(b, 0x83); xe_b(b, 0xc4); xe_b(b, 0x38);     /* add rsp, 56 */
+    xe_b(b, 0x85); xe_b(b, 0xc0);                                   /* test eax, eax */
+    xe_b(b, 0x75); xe_b(b, 0x01);                                   /* jnz out */
+    xe_b(b, 0xc3);
+    xe_b(b, 0x48); xe_b(b, 0x83); xe_b(b, 0xc4); xe_b(b, 0x08);     /* out: add rsp, 8 */
+    xe_jmp_abs(b, b->a_exit);
+    /* pack thunk: keeps every register but rax */
+    o_pack = b->en;
+    xe_b(b, 0x51); xe_b(b, 0x52);
+    xe_b(b, 0x41); xe_b(b, 0x50); xe_b(b, 0x41); xe_b(b, 0x51);
+    xe_b(b, 0x41); xe_b(b, 0x52); xe_b(b, 0x41); xe_b(b, 0x53);
+    xe_b(b, 0x48); xe_b(b, 0x83); xe_b(b, 0xec); xe_b(b, 0x38);
+    xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0x5c); xe_b(b, 0x24); xe_b(b, 0x20);
+    xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0x6c); xe_b(b, 0x24); xe_b(b, 0x28);
+    if (b->abi == 0) { xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xdf); }
+    else { xe_b(b, 0x48); xe_b(b, 0x89); xe_b(b, 0xd9); }
+    xe_b(b, 0x48); xe_b(b, 0xb8); xe_q(b, (uint64_t)(uintptr_t)(void *)xb_h_pack);
+    xe_b(b, 0xff); xe_b(b, 0xd0);
+    xe_b(b, 0x48); xe_b(b, 0x8b); xe_b(b, 0x5c); xe_b(b, 0x24); xe_b(b, 0x20);
+    xe_b(b, 0x48); xe_b(b, 0x8b); xe_b(b, 0x6c); xe_b(b, 0x24); xe_b(b, 0x28);
+    xe_b(b, 0x48); xe_b(b, 0x83); xe_b(b, 0xc4); xe_b(b, 0x38);
+    xe_b(b, 0x41); xe_b(b, 0x5b); xe_b(b, 0x41); xe_b(b, 0x5a);
+    xe_b(b, 0x41); xe_b(b, 0x59); xe_b(b, 0x41); xe_b(b, 0x58);
+    xe_b(b, 0x5a); xe_b(b, 0x59);
+    xe_b(b, 0xc3);
+    /* a first "block" to try the entry path: mov eax, 0x55; jmp exit */
+    j = b->en;
+    xe_b(b, 0xb8); xe_d(b, 0x55);
+    xe_jmp_abs(b, b->a_exit);
+    if (b->eovf) return -ENOSYS;
+    r = xb_commit(b, b->code, b->en);
+    if (r < 0) return r;
+    enter = b->code + o_enter;
+    b->enter = (xb_enter_fn)(void *)enter;
+    b->a_step = b->code + o_step;
+    b->a_pack = b->code + o_pack;
+    if (b->enter(c, &b->ctx[0], b->code + j) != 0x55) return -ENOSYS;
+    b->pos0 = (b->en + 63) & ~63;
+    b->pos = b->pos0;
+    return 0;
+}
+
+void xb_detach(xb *b) {
+    if (!b) return;
+    if (b->c && b->c->bt == b) {
+        b->c->bt = 0;
+        b->c->bt_page = 0;
+    }
+    if (b->region) sy_unmap(b->region, XB_REGION);
+    mm_free(b->ctx);
+    mm_free(b->blk);
+    mm_free(b->hash);
+    mm_free(b->page);
+    mm_free(b->phash);
+    mm_free(b->arena);
+    mm_free(b->jcb);
+    mm_free(b->slot_tgt);
+    mm_free(b->slot_stub);
+    mm_free(b->slot_page);
+    mm_free(b->eb);
+    mm_free(b);
+}
+
+/* Attach a block translator to C. 0 when this host has none or memory is short: use xc_run. */
+xb *xb_attach(xc_cpu *c) {
+    xb *b;
+    void *reg = 0;
+    if (!c || !xb_host_ok() || sizeof(xc_tlbe) != 16 || sizeof(xb_jce) != 16) return 0;
+    if (!xb_tab_ready) xb_tab_init();
+    b = (xb *)mm_zalloc((long)sizeof(xb));
+    if (!b) return 0;
+    b->c = c;
+    b->ctx = (xb_ctx *)mm_zalloc((long)sizeof(xb_ctx) * 2);
+    b->blk = (xb_blk *)mm_zalloc((long)sizeof(xb_blk) * XB_MAX_BLK);
+    b->hash = (xb_blk **)mm_zalloc((long)sizeof(xb_blk *) * XB_HASH_N);
+    b->page = (xb_page *)mm_zalloc((long)sizeof(xb_page) * XB_MAX_PAGE);
+    b->phash = (xb_page **)mm_zalloc((long)sizeof(xb_page *) * XB_PHASH_N);
+    b->arena = (unsigned char *)mm_zalloc(XB_ARENA);
+    b->jcb = (xb_blk **)mm_zalloc((long)sizeof(xb_blk *) * 2 * XB_JC_N);
+    b->slot_tgt = (xb_blk **)mm_zalloc((long)sizeof(xb_blk *) * XB_NSLOT);
+    b->slot_stub = (unsigned char **)mm_zalloc((long)sizeof(unsigned char *) * XB_NSLOT);
+    b->slot_page = (unsigned char **)mm_zalloc((long)sizeof(unsigned char *) * XB_NSLOT);
+    b->eb = (unsigned char *)mm_zalloc(XB_EMIT_CAP + 64);
+    if (!b->jcb || !b->ctx || !b->blk || !b->hash || !b->page || !b->phash || !b->arena || !b->slot_tgt || !b->slot_stub ||
+        !b->slot_page || !b->eb || sy_map_none(&reg, XB_REGION) != 0 || !reg) {
+        xb_detach(b);
+        return 0;
+    }
+    b->region = (unsigned char *)reg;
+    b->slots = (uint64_t *)reg;
+    b->code = b->region + XB_SLOT_BYTES;
+    b->code_n = XB_REGION - XB_SLOT_BYTES;
+    b->o_rip = (int)((unsigned char *)&c->rip - (unsigned char *)c);
+    b->o_ccop = (int)((unsigned char *)&c->cc_op - (unsigned char *)c);
+    b->o_ccres = (int)((unsigned char *)&c->cc_res - (unsigned char *)c);
+    b->o_tlbr = (int)((unsigned char *)&c->tlb_r[0] - (unsigned char *)c);
+    b->o_tlbw = (int)((unsigned char *)&c->tlb_w[0] - (unsigned char *)c);
+    b->o_fs = (int)((unsigned char *)&c->seg[XC_FS].base - (unsigned char *)c);
+    b->o_gs = (int)((unsigned char *)&c->seg[XC_GS].base - (unsigned char *)c);
+    b->o_jc = (int)((unsigned char *)&b->ctx[0].jc[0] - (unsigned char *)&b->ctx[0]);
+    if (sy_protect_rw(b->region, XB_SLOT_BYTES) != 0 || xb_make_fixed(b) != 0) {
+        xb_detach(b);
+        return 0;
+    }
+    c->bt = b;
+    c->bt_page = xb_page_hook;
+    return b;
+}
+
+/* ---- the run loop ---- */
+
+/* Run about BUDGET instructions; the same contract as xc_run. */
+int xb_run(xb *b, long budget) {
+    xc_cpu *c = b->c;
+    long left = budget;
+    c->stop = 0;
+    b->shut = 0;
+    b->pend_slot = -1;
+    b->epoch = ++b->runs >> 10;
+    while (left > 0) {
+        xb_ctx *x;
+        xb_jce *e;
+        unsigned char *code;
+        xb_blk *k;
+        int r, slot = -1;
+        if (c->irq_pending && c->intr && (c->fl & XC_IF) && !c->shadow) {
+            int vec = c->intr(c->ud);
+            if (vec >= 0) {
+                c->halted = 0;
+                if (xc_bt_intr(c, vec)) return XC_RUN_SHUTDOWN;
+            }
+        }
+        if (c->halted) return (c->fl & XC_IF) ? XC_RUN_HLT : XC_RUN_HLT_OFF;
+        if (!c->code64 || c->shadow || (c->fl & XC_TF)) goto interp;
+        if (b->gen != c->tlb_gen + 1) {
+            xb_jc_flush(b);
+            b->gen = c->tlb_gen + 1;
+        }
+        x = &b->ctx[c->cpl == 3];
+        x->last_slot = -1;
+        e = &x->jc[xb_jc_index(c->rip)];
+        if (e->rip == c->rip && e->code) {
+            k = b->jcb[(c->cpl == 3 ? XB_JC_N : 0) + xb_jc_index(c->rip)];
+        } else {
+            int what = 0;
+            k = xb_find(b, &what);
+            if (!k) {
+                if (what == 2) return XC_RUN_SHUTDOWN;
+                if (what == 1) continue;
+                goto interp;
+            }
+            e = &x->jc[xb_jc_index(c->rip)];
+            e->rip = c->rip;
+            e->code = k->code;
+            b->jcb[(c->cpl == 3 ? XB_JC_N : 0) + xb_jc_index(c->rip)] = k;
+        }
+        code = k->code;
+        slot = b->pend_slot;
+        {
+            if (slot >= 0 && slot < b->nslot && c->rip == b->pend_rip && !b->slot_tgt[slot] &&
+                b->slot_page[slot] == (unsigned char *)k->host - (k->rip & 4095)) {
+                b->slot_tgt[slot] = k;
+                b->slots[slot] = (uint64_t)(uintptr_t)k->code;
+                b->st[XB_ST_LINK]++;
+            }
+        }
+        /* a block runs when the count covers it: the bias lets the first one always run */
+        x->left = (left > 1000000 ? 1000000 : (int)left) + XB_MAX_INS - 1;
+        x->user2 = c->cpl == 3 ? 2 : 0;
+        b->smc = 0;
+        b->pend_slot = -1;
+        r = b->enter(c, x, code);
+        b->pend_slot = x->last_slot;
+        b->pend_rip = c->rip;
+        b->st[XB_ST_ENTER]++;
+        {
+            long used = (left > 1000000 ? 1000000 : left) + XB_MAX_INS - 1 - (long)x->left;
+            if (used < 1) used = 1;
+            c->icount += used;
+            left -= used;
+        }
+        if (r == XB_X_STOP || b->shut) return XC_RUN_SHUTDOWN;
+        if (c->stop) return c->stop == 2 ? XC_RUN_SHUTDOWN : XC_RUN_STOP;
+        if (c->halted) return (c->fl & XC_IF) ? XC_RUN_HLT : XC_RUN_HLT_OFF;
+        if (r != XB_X_INTERP || left <= 0) continue;
+    interp:
+        if (c->shadow) c->shadow--;
+        b->st[XB_ST_INTERP]++;
+        if (xc_bt_step(c)) return XC_RUN_SHUTDOWN;
+        c->icount++;
+        left--;
+        if (c->stop) return c->stop == 2 ? XC_RUN_SHUTDOWN : XC_RUN_STOP;
+        if (c->halted) return (c->fl & XC_IF) ? XC_RUN_HLT : XC_RUN_HLT_OFF;
+    }
+    return XC_RUN_BUDGET;
+}
+
+/* Counter WHICH (XB_ST_*), 0 when out of range. */
+uint64_t xb_stat(xb *b, int which) { return b && which >= 0 && which < XB_ST_N ? b->st[which] : 0; }
+
+/* Counters as one line of text into OUT; returns its length. */
+int xb_note(xb *b, char *out, int cap) {
+    if (!b || !out || cap <= 0) return 0;
+    return snprintf(out, (size_t)cap,
+                    "bt: blocks=%llu guest-ins=%llu host-bytes=%llu enters=%llu interp=%llu in-block-interp=%llu "
+                    "links=%llu jc-flush=%llu smc=%llu stale=%llu cache-flush=%llu",
+                    (unsigned long long)b->st[XB_ST_BLOCKS], (unsigned long long)b->st[XB_ST_GINS],
+                    (unsigned long long)b->st[XB_ST_HBYTES], (unsigned long long)b->st[XB_ST_ENTER],
+                    (unsigned long long)b->st[XB_ST_INTERP], (unsigned long long)b->st[XB_ST_INBLOCK],
+                    (unsigned long long)b->st[XB_ST_LINK], (unsigned long long)b->st[XB_ST_JCFLUSH],
+                    (unsigned long long)b->st[XB_ST_SMC], (unsigned long long)b->st[XB_ST_STALE],
+                    (unsigned long long)b->st[XB_ST_FLUSH]);
+}
+
+/* The in-block interpreted opcodes with the highest counts ("0f:b6=123 a4=45 ..."), for picking
+   the next templates; returns the length. */
+int xb_note_ops(xb *b, char *out, int cap, int top) {
+    int n = 0, t, i;
+    if (!b || !out || cap <= 0) return 0;
+    out[0] = 0;
+    for (t = 0; t < top && n < cap - 24; t++) {
+        int best = -1;
+        for (i = 0; i < 512; i++)
+            if (b->opst[i] && (best < 0 || b->opst[i] > b->opst[best]))
+                best = i;
+        if (best < 0) break;
+        n += snprintf(out + n, (size_t)(cap - n), "%s%02x=%llu ", best >= 256 ? "0f:" : "", best & 255,
+                      (unsigned long long)b->opst[best]);
+        b->opst[best] = 0;
+    }
+    return n;
+}

@@ -55,7 +55,8 @@ enum {
 
 /* lazy flag kinds */
 enum { XC_CC_EAGER = 0, XC_CC_ADD = 1, XC_CC_ADC = 2, XC_CC_SUB = 3, XC_CC_SBB = 4, XC_CC_LOGIC = 5,
-       XC_CC_INC = 6, XC_CC_DEC = 7 };
+       XC_CC_INC = 6, XC_CC_DEC = 7,
+       XC_CC_PACK = 8 /* cc_res: OF in bit 0, SF ZF AF PF CF in bits 15-8 (host LAHF/SETO form; vm.x86bt) */ };
 
 enum { XC_TLB_N = 1024, XC_MAX_RAM = 8 };
 
@@ -180,6 +181,12 @@ typedef struct xc_cpu {
     uint64_t (*tsc)(void *ud);     /* nanoseconds */
     uint64_t (*apic_base_wr)(void *ud, uint64_t v); /* optional: APIC base MSR written */
     char why[96];                  /* first unimplemented instruction or reason for a stop */
+    /* block translator (vm.x86bt), all 0 when it is not attached */
+    uint64_t tlb_gen;              /* counts TLB flushes (whole or one page) */
+    void *bt;
+    int (*bt_page)(void *bt, unsigned char *host, int wr); /* TLB fill of RAM page HOST for a read
+                                      (WR 0) or write (WR 1): 1 = the page holds translated code
+                                      and must stay out of the write TLB */
 } xc_cpu;
 
 static unsigned char xc_par[256];
@@ -219,6 +226,7 @@ static uint32_t xc_cc(const xc_cpu *c) {
     uint32_t f = 0;
     int sz = c->cc_sz;
     if (c->cc_op == XC_CC_EAGER) return (uint32_t)(c->fl & XC_ARITH);
+    if (c->cc_op == XC_CC_PACK) return (uint32_t)(((c->cc_res >> 8) & 0xd5) | ((c->cc_res & 1) << 11));
     m = XC_MASK(sz);
     sb = xc_sbit(sz);
     a = c->cc_a & m;
@@ -421,6 +429,7 @@ void xc_tlb_flush(xc_cpu *c) {
     memset(c->tlb_x, 0, sizeof c->tlb_x);
     c->fetch_ipb = XC_NOFETCH;
     c->fetch_host = 0;
+    c->tlb_gen++;
 }
 
 static void xc_tlb_flush_page(xc_cpu *c, uint64_t la) {
@@ -430,6 +439,7 @@ static void xc_tlb_flush_page(xc_cpu *c, uint64_t la) {
     c->tlb_x[i].tag = 0;
     c->fetch_ipb = XC_NOFETCH;
     c->fetch_host = 0;
+    c->tlb_gen++;
 }
 
 enum { XC_ACC_R = 0, XC_ACC_W = 1, XC_ACC_X = 2 };
@@ -557,6 +567,14 @@ static int xc_tlb_fill(xc_cpu *c, uint64_t la, int acc, unsigned char **hp, uint
     *hp = h;
     if (!h) return 0;
     i = (int)((la >> 12) & (XC_TLB_N - 1));
+    if (c->bt_page && acc != XC_ACC_X && c->bt_page(c->bt, h, acc == XC_ACC_W)) {
+        /* a page with translated code: reads fill the read TLB only, writes stay on this path */
+        if (acc == XC_ACC_W) {
+            xc_mark_dirty(dirty, page);
+            return 0;
+        }
+        wok = 0;
+    }
     if (acc == XC_ACC_W) {
         xc_mark_dirty(dirty, page);
         c->tlb_w[i].tag = ((la >> 12) << 2) | ((uint64_t)user << 1) | 1;
@@ -4474,6 +4492,45 @@ fault:
     }
     return 0;
 }
+
+/* ---- hooks for the block translator (vm.x86bt) ---- */
+
+/* One instruction on the interpreter, faults delivered: 1 on a triple fault. */
+int xc_bt_step(xc_cpu *c) { return xc_step(c); }
+
+/* Host address of the code byte at RIP (its page is RAM), or 0: *FAULT is then 0 for code outside
+   RAM, 1 for a fetch fault that was delivered, 2 for a triple fault. */
+unsigned char *xc_bt_code(xc_cpu *c, uint64_t rip, int *fault) {
+    uint64_t la = xc_cs_lin(c, rip), pa = 0;
+    unsigned char *h;
+    xc_tlbe *e = &c->tlb_x[(la >> 12) & (XC_TLB_N - 1)];
+    *fault = 0;
+    if (e->tag == (((la >> 12) << 2) | ((uint64_t)(c->cpl == 3) << 1) | 1)) return e->host + (la & 4095);
+    c->exc = -1;
+    if (xc_tlb_fill(c, la, XC_ACC_X, &h, &pa)) {
+        int vec = c->exc < 0 ? XC_V_GP : c->exc;
+        *fault = xc_deliver(c, vec, c->exc_has_err, c->exc_err, 0, c->rip) ? 2 : 1;
+        return 0;
+    }
+    return h ? h + (la & 4095) : 0;
+}
+
+/* Read or write N bytes at linear LA the slow way (TLB fill, MMIO): 1 with the exception recorded
+   but not delivered (xc_bt_fault). */
+int xc_bt_rd(xc_cpu *c, uint64_t la, int n, uint64_t *v) { return xc_rd_slow(c, la, n, v, XC_ACC_R); }
+int xc_bt_wr(xc_cpu *c, uint64_t la, int n, uint64_t v) { return xc_wr_slow(c, la, n, v); }
+
+/* Deliver the recorded exception for the instruction at c->rip: 1 on a triple fault. */
+int xc_bt_fault(xc_cpu *c) {
+    int vec = c->exc < 0 ? XC_V_GP : c->exc;
+    return xc_deliver(c, vec, c->exc_has_err, c->exc_err, 0, c->rip);
+}
+
+/* Deliver external interrupt VEC at the current instruction boundary: 1 on a triple fault. */
+int xc_bt_intr(xc_cpu *c, int vec) { return xc_deliver(c, vec, 0, 0, 0, c->rip); }
+
+/* The arithmetic flags (XC_ARITH bits) whatever the lazy state. */
+uint32_t xc_bt_cc(xc_cpu *c) { return xc_cc(c); }
 
 /* ---- public API ---- */
 
