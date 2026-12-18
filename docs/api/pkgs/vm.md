@@ -10,9 +10,9 @@
 | [`vm.fwcfg`](#vmfwcfg) | `#pragma cx use vm.fwcfg` | 0.1.0 | - | - | Firmware-configuration device for UEFI guest firmware: numbered items, named files, data port and DMA interface (cx-qemu) |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.3.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
 | [`vm.nvme`](#vmnvme) | `#pragma cx use vm.nvme` | 0.1.0 | vm.pci,sys.fs | - | NVMe 1.4 controller with one namespace on a raw image: admin and NVM commands, PRP lists, MSI-X or INTx (cx-qemu) |
-| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.3.0 | vm.kvm,vm.whp,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, extension hooks for a platform layer (cx-qemu) |
+| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.4.0 | vm.kvm,vm.whp,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM, the Windows Hypervisor Platform or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, extension hooks for a platform ... |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
-| [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.2.0 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer, I/O APIC (cx-qemu software CPU) |
+| [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.2.1 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer, I/O APIC (cx-qemu software CPU) |
 | [`vm.pcfw`](#vmpcfw) | `#pragma cx use vm.pcfw` | 0.1.1 | vm.pc,vm.kvm,vm.x86,vm.pci,vm.fwcfg,vm.acpi,sys.fs,sys.time,mem.heap | - | Firmware-booted PC over vm.pc: UEFI firmware image at the reset vector, host and ISA bridges, ACPI PM block and timer, RTC, fw_cfg, display adapter with EDID (cx-qemu) |
 | [`vm.pci`](#vmpci) | `#pragma cx use vm.pci` | 0.1.0 | - | - | PCI bus 0 with configuration mechanism #1: type-0 headers, BAR probe and decode, capability list with MSI-X, port and memory dispatch (cx-qemu) |
 | [`vm.pl011`](#vmpl011) | `#pragma cx use vm.pl011` | 0.1.0 | - | - | ARM PrimeCell PL011 UART model: registers, ids, TX/RX interrupts (cx-qemu) |
@@ -997,7 +997,7 @@ Close the image.
 
 Source: [`pkgs/vm/pc.cx`](../../../pkgs/vm/pc.cx)
 
-Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, extension hooks for a platform layer (cx-qemu)
+Minimal x86_64 PC on KVM, the Windows Hypervisor Platform or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, extension hooks for a platform layer (cx-qemu)
 
 ### vmp_tick_period
 
