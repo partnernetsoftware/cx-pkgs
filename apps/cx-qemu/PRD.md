@@ -162,6 +162,7 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | xHCI | USB 3 host controller; we attach a USB tablet (absolute pointer) to it |
 | EDID | display identification data (monitor resolutions) |
 | CoW | copy-on-write: forks share RAM / disk until they write |
+| CoW fork disk (overlay) | a fork's disk as an overlay file over the snapshot's read-only `disk.img`: 4 KiB clusters copied up on first write, map in `OVERLAY.map` (`vm.vblk` `vbk_open_cow`) |
 | APFS clone | macOS file-system copy-on-write clone (instant VM copies) |
 
 **Host services, control, apps**

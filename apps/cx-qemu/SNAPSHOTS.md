@@ -30,8 +30,8 @@ Records of the x86_64 PC (vm.pc `vmp_snapshot`):
 | Tag | Content |
 |---|---|
 | `CONF` | machine set-up a restore must match: memory, framebuffer size, virtio device ids, `soft` (taken on the software CPU) |
-| `REGS` `SREG` `XSAV` `XCRS` `LAPC` `MSRS` `MPST` `EVNT` `DBGR` | KVM vCPU state (KVM accel) |
-| `IRQ0` `IRQ1` `IRQ2` `PIT2` `CLOK` | KVM in-kernel PIC / I/O APIC / PIT / clock (KVM accel) |
+| `REGS` `SREG` `XSAV` `XCRS` `LAPC` `MSRS` `MPST` `EVNT` `DBGR` | vCPU state (KVM accel) |
+| `IRQ0` `IRQ1` `IRQ2` `PIT2` `CLOK` | in-kernel PIC / I/O APIC / PIT / clock (KVM accel) |
 | `SOFT` | software CPU: guest time at the snapshot (ns); the restored clock goes on from it |
 | `XCPU` | software CPU: architectural state (vm.x86 `xc_save`: GPRs, RIP, RFLAGS, segments, descriptor tables, control/debug registers, MSRs, SSE/x87, interrupt shadow, halted) |
 | `PDCH` | software CPU: 8259 pair, 8254, local APIC (vm.pcdev `pd_chips`) |
@@ -42,16 +42,16 @@ Records of the x86_64 PC (vm.pc `vmp_snapshot`):
 
 The arm64 virt machine (vm.virt `vma_snapshot`, PR #54) uses the same directory layout and
 records `CONF ACCL UAR0 UAR1 RTC1 AGIN VIOn FBUF APPX`; `ACCL` is an opaque blob from the
-accelerator (`vma_accel.save/load`): KVM fills it with every vCPU register (`KVM_GET_REG_LIST`),
+accelerator (`vma_accel.save/load`): KVM accel fills it with every vCPU register (`KVM_GET_REG_LIST`),
 MP state and the vGICv3 distributor / redistributor / CPU interface.
 
-A snapshot restores on the CPU kind it was taken on: KVM state into KVM, software CPU state into
+A snapshot restores on the CPU kind it was taken on: KVM accel state into KVM accel, software CPU state into
 the software CPU (`--accel auto` picks it; a mismatch is refused with a message saying which).
 
 ## Memory and disk sharing
 
 - **RAM:** a restore maps `DIR/ram` `MAP_PRIVATE` (copy-on-write), so N forks share every page
-  none of them wrote. KVM: mapped over the slot memory. Software CPU: `sy_map_file` where the host
+  none of them wrote. KVM accel: mapped over the slot memory. Software CPU: `sy_map_file` where the host
   can map files (Linux, macOS); on Windows hosts the file is read into the fork's own RAM.
 - **Disk:** `vm.vblk vbk_open_cow` opens a fork disk as a copy-on-write overlay over the read-only
   `DIR/disk.img`: reads come from the base until the guest writes a 4 KiB cluster, which is then
@@ -64,9 +64,9 @@ the software CPU (`--accel auto` picks it; a mismatch is refused with a message 
 
 | Guest / accelerator | Snapshot + restore | Fast fork | Check |
 |---|---|---|---|
-| x86_64 PC, KVM | ✅ | ✅ RAM CoW; disk copy or CoW overlay | `vm-kvm` run-snapshot-fork, run-snapshot-cow |
+| x86_64 PC, KVM accel | ✅ | ✅ RAM CoW; disk copy or CoW overlay | `vm-kvm` run-snapshot-fork, run-snapshot-cow |
 | x86_64 PC, software CPU (`--accel soft`) | ✅ this PR | ✅ RAM CoW (Linux/macOS hosts), disk CoW overlay | `check-vm` 8, `vm-kvm` soft-cpu-linux run-snapshot-cow |
-| arm64 virt, KVM | PR #54 | PR #54 | `vm-kvm-arm64` nested |
+| arm64 virt, KVM accel | ✅ PR #54 | ✅ PR #54 | `vm-kvm-arm64` nested |
 | arm64 virt, software CPU (vm.virtsoft) | next: fill `vma_accel.save/load` with vm.a64 + vm.gic3 state | same | after #39 and #54 merge |
 | arm64 virt, HVF (macOS) | planned: `hv_vcpu_get_reg/sys_reg` + `hv_gic_state` (macOS 15) into `ACCL` | same | M4 job |
 | UEFI PC (Windows guests, OVMF, NVMe) | next: PCI config, fw_cfg, ACPI PM, NVMe queues, I/O APIC records | NVMe namespace as CoW overlay | after #53 merges |
