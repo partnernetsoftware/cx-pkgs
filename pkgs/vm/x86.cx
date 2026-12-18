@@ -1,0 +1,4568 @@
+#pragma cx module x86
+/* pkgs/vm/x86.cx -- software x86_64 CPU for cx-qemu (vm.x86): the fallback when no hardware
+ * accelerator (KVM, WHP, HVF) is usable. Pure .cx, no OS calls, runs on all six targets.
+ *
+ * Implements: an instruction interpreter for the x86_64 architecture as the Intel 64 and IA-32
+ * Architectures Software Developer's Manual (SDM) vols. 1-3 and the AMD64 Architecture
+ * Programmer's Manual vols. 2-3 define it: real mode, 16/32-bit protected mode and 64-bit long
+ * mode; 2-level, PAE and 4-level paging (4 KiB, 2 MiB, 1 GiB pages, NX, A/D bits) with a soft TLB;
+ * exceptions and interrupts through the IVT or a 64-bit IDT (IST, TSS stack switch), SYSCALL/
+ * SYSRET, SWAPGS, MSRs, CPUID, the integer instruction set, x87 control instructions, FXSAVE/
+ * FXRSTOR and the SSE/SSE2 subset Linux and its user space use. Written from those manuals; no
+ * QEMU code (cx-qemu plan 7.5).
+ *
+ * The CPU knows nothing about devices. Guest RAM is a list of host buffers (xc_ram_add); every
+ * other physical access goes to the mmio callback, port I/O to the io callback, and external
+ * interrupts come from the intr callback when c->irq_pending is set. Results use the same
+ * register structures as the KVM backend (vm.kvm vmk_regs / vmk_sregs), so loaders and
+ * snapshots work with either backend.
+ *
+ *   void xc_init(xc_cpu *c)                         power-on state (real mode at F000:FFF0)
+ *   int  xc_ram_add(xc_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_t *dirty)
+ *   int  xc_run(xc_cpu *c, long budget)             run up to BUDGET instructions: XC_RUN_*
+ *   void xc_get_regs / xc_set_regs / xc_get_sregs / xc_set_sregs
+ *   void xc_tlb_flush(xc_cpu *c)                    after the host changed guest page tables or
+ *                                                   cleared a dirty bitmap
+ *
+ * Time: the TSC counts host nanoseconds through the tsc callback (1 GHz, CPUID leaf 0x15). */
+#pragma cx use vm.kvm
+
+enum {
+    XC_RUN_BUDGET = 0,   /* the instruction budget ran out */
+    XC_RUN_HLT = 1,      /* HLT with interrupts enabled: wait for an interrupt */
+    XC_RUN_HLT_OFF = 2,  /* HLT with interrupts disabled: the CPU is stopped */
+    XC_RUN_SHUTDOWN = 3, /* triple fault */
+    XC_RUN_STOP = 4      /* a device callback asked to stop (reset, power off) */
+};
+
+enum { XC_ES = 0, XC_CS = 1, XC_SS = 2, XC_DS = 3, XC_FS = 4, XC_GS = 5, XC_LDTR = 6, XC_TR = 7 };
+
+enum {
+    XC_CF = 0x1, XC_PF = 0x4, XC_AF = 0x10, XC_ZF = 0x40, XC_SF = 0x80, XC_TF = 0x100,
+    XC_IF = 0x200, XC_DF = 0x400, XC_OF = 0x800, XC_IOPL = 0x3000, XC_NT = 0x4000,
+    XC_RF = 0x10000, XC_VM = 0x20000, XC_AC = 0x40000, XC_ID = 0x200000
+};
+#define XC_ARITH 0x8d5
+
+/* exception vectors */
+enum {
+    XC_V_DE = 0, XC_V_DB = 1, XC_V_BP = 3, XC_V_OF = 4, XC_V_BR = 5, XC_V_UD = 6, XC_V_NM = 7, XC_V_DF = 8,
+    XC_V_TS = 10, XC_V_NP = 11, XC_V_SS = 12, XC_V_GP = 13, XC_V_PF = 14, XC_V_MF = 16, XC_V_AC = 17,
+    XC_V_XM = 19
+};
+
+/* lazy flag kinds */
+enum { XC_CC_EAGER = 0, XC_CC_ADD = 1, XC_CC_ADC = 2, XC_CC_SUB = 3, XC_CC_SBB = 4, XC_CC_LOGIC = 5,
+       XC_CC_INC = 6, XC_CC_DEC = 7 };
+
+enum { XC_TLB_N = 1024, XC_MAX_RAM = 8 };
+
+/* a non-canonical instruction pointer: no IP is ever within 4 KiB above it */
+#define XC_NOFETCH 0xfff0000000000000ULL
+
+#define XC_MASK(sz) ((sz) == 8 ? 0xffffffffffffffffULL : ((1ULL << ((sz) * 8)) - 1))
+#define XC_SEXT(v, sz) ((uint64_t)((int64_t)((uint64_t)(v) << (64 - 8 * (sz))) >> (64 - 8 * (sz))))
+
+/* fetch one byte (or N bytes) at c->ip into V; the slow path is xc_f8 / xc_fn (1 on a fault) */
+#define XC_F8(c, v) ((c)->ip - (c)->fetch_ipb < 4096 ? ((v) = (c)->fetch_host[(c)->ip - (c)->fetch_ipb], (c)->ip++, 0) : xc_f8((c), &(v)))
+
+/* segment register cache: attr uses the KVM/VMX layout bits:
+   type 0-3, s 4, dpl 5-6, p 7, avl 12, l 13, db 14, g 15, unusable 16 */
+typedef struct xc_seg {
+    uint64_t base;
+    uint32_t limit;
+    uint32_t attr;
+    uint16_t sel;
+} xc_seg;
+
+typedef struct xc_ram {
+    uint64_t gpa, n;
+    unsigned char *host;
+    uint64_t *dirty; /* one bit per 4 KiB page written, 0 = not tracked */
+} xc_ram;
+
+/* one soft TLB entry: TAG is the virtual page number << 2 | user << 1 | 1, HOST the host address of
+   the page (0: not RAM, go the slow way) */
+typedef struct xc_tlbe {
+    uint64_t tag;
+    unsigned char *host;
+} xc_tlbe;
+
+/* the instruction being decoded */
+typedef struct xc_dec {
+    int opsz, adsz;   /* operand / address size in bytes */
+    int rex;          /* REX byte, 0 = none */
+    int seg;          /* segment override or -1 */
+    int rep;          /* 0, 0xf2 or 0xf3 */
+    int pfx66;        /* the 0x66 prefix was present */
+    int mod, reg, rm; /* ModRM fields, reg and rm extended by REX */
+    int riprel;
+    int defseg;
+    uint64_t ea;      /* effective address without segment base (and without next-RIP) */
+} xc_dec;
+
+/* SSE and x87 state */
+typedef struct xc_fpu {
+    uint64_t xmm[16][2];
+    uint32_t mxcsr;
+    uint16_t fcw, fsw, ftw;
+    unsigned char regs[8][16]; /* physical x87 registers, 80-bit values in the low 10 bytes */
+} xc_fpu;
+
+enum { XC_MSR_CSTAR = 0, XC_MSR_TSC_AUX = 1, XC_MSR_PAT = 2, XC_MSR_MISC = 3, XC_MSR_SE_CS = 4,
+       XC_MSR_SE_ESP = 5, XC_MSR_SE_EIP = 6 };
+
+typedef struct xc_cpu {
+    uint64_t r[16];
+    uint64_t rip;
+    uint64_t ip;       /* fetch pointer of the instruction being executed */
+    uint64_t fl;       /* RFLAGS; the arithmetic bits are valid only when cc_op is XC_CC_EAGER */
+    int cc_op, cc_sz;
+    uint64_t cc_a, cc_b, cc_res;
+    xc_seg seg[8];
+    uint64_t gdt_base, idt_base;
+    uint32_t gdt_lim, idt_lim;
+    uint64_t cr0, cr2, cr3, cr4, cr8, efer;
+    uint64_t dr[8];
+    int cpl;
+    int lma;           /* long mode active */
+    int code64;        /* CS.L with long mode active */
+    int code32;        /* CS.D (when not 64-bit) */
+    /* MSRs (the rarely used ones in msr[], indexed by XC_MSR_*) */
+    uint64_t star, lstar, sfmask, kgsbase, apic_base, tsc_off;
+    uint64_t msr[8];
+    /* SSE and x87 */
+    xc_fpu fp;
+    /* memory */
+    xc_ram ram[XC_MAX_RAM];
+    int nram;
+    xc_tlbe tlb_r[XC_TLB_N], tlb_w[XC_TLB_N], tlb_x[XC_TLB_N];
+    uint64_t fetch_ipb;            /* instruction pointer of the first byte of the cached code page
+                                      (XC_NOFETCH: none); its bytes are at fetch_host */
+    unsigned char *fetch_host;
+    /* exception state of the instruction being executed */
+    int exc;                       /* vector, -1 = none */
+    uint32_t exc_err;
+    int exc_has_err;
+    int shadow;                    /* interrupts inhibited for one instruction (STI, MOV SS) */
+    int halted;
+    int stop;                      /* a callback asked to stop */
+    volatile int irq_pending;      /* set by the device model: call intr at the next boundary */
+    long icount;                   /* instructions retired */
+    xc_dec d;
+    /* host callbacks */
+    void *ud;
+    int (*io)(void *ud, int port, int size, int out, uint32_t *val);        /* 1 = stop */
+    int (*mmio)(void *ud, uint64_t pa, int len, int wr, uint64_t *val);    /* 1 = stop */
+    int (*intr)(void *ud);         /* acknowledge: the vector to deliver, or -1 */
+    uint64_t (*tsc)(void *ud);     /* nanoseconds */
+    uint64_t (*apic_base_wr)(void *ud, uint64_t v); /* optional: APIC base MSR written */
+    char why[96];                  /* first unimplemented instruction or reason for a stop */
+} xc_cpu;
+
+static unsigned char xc_par[256];
+/* prefix bytes: 1 operand size, 2 address size, 3 REP, 4 LOCK, 8 + segment register */
+static unsigned char xc_pfx[256];
+static int xc_par_ready;
+
+static uint64_t xc_sbit(int sz) { return 1ULL << (sz * 8 - 1); }
+
+static uint64_t xc_sext(uint64_t v, int sz) {
+    if (sz == 1) return (uint64_t)(int64_t)(int8_t)v;
+    if (sz == 2) return (uint64_t)(int64_t)(int16_t)v;
+    if (sz == 4) return (uint64_t)(int64_t)(int32_t)v;
+    return v;
+}
+
+/* ---- exceptions ---- */
+
+/* Record exception VEC (error code ERR when HAS) for the current instruction; returns 1 so a
+   handler can `return xc_raise(...)`. */
+static int xc_raise(xc_cpu *c, int vec, uint32_t err, int has) {
+    if (c->exc < 0) {
+        c->exc = vec;
+        c->exc_err = err;
+        c->exc_has_err = has;
+    }
+    return 1;
+}
+
+static int xc_gp(xc_cpu *c, uint32_t err) { return xc_raise(c, XC_V_GP, err, 1); }
+static int xc_ud(xc_cpu *c) { return xc_raise(c, XC_V_UD, 0, 0); }
+
+/* Note an instruction this CPU does not implement (first one only) and raise #UD. */
+static int xc_unimpl(xc_cpu *c, const char *what, int op) {
+    if (!c->why[0]) snprintf(c->why, sizeof c->why, "unimplemented %s 0x%x at rip 0x%llx", what, op, (unsigned long long)c->rip);
+    return xc_ud(c);
+}
+
+/* ---- lazy flags ---- */
+
+static uint32_t xc_cc(const xc_cpu *c) {
+    uint64_t m, sb, a, b, r;
+    uint32_t f = 0;
+    int sz = c->cc_sz;
+    if (c->cc_op == XC_CC_EAGER) return (uint32_t)(c->fl & XC_ARITH);
+    m = XC_MASK(sz);
+    sb = xc_sbit(sz);
+    a = c->cc_a & m;
+    b = c->cc_b & m;
+    r = c->cc_res & m;
+    if (r == 0) f |= XC_ZF;
+    if (r & sb) f |= XC_SF;
+    if (xc_par[r & 0xff]) f |= XC_PF;
+    f |= (uint32_t)((a ^ b ^ r) & 0x10);
+    switch (c->cc_op) {
+    case XC_CC_ADD:
+        if (r < a) f |= XC_CF;
+        if ((a ^ r) & (b ^ r) & sb) f |= XC_OF;
+        break;
+    case XC_CC_ADC:
+        if (r < a || (c->fl & XC_CF && r == a)) f |= XC_CF;
+        if ((a ^ r) & (b ^ r) & sb) f |= XC_OF;
+        break;
+    case XC_CC_SUB:
+        if (a < b) f |= XC_CF;
+        if ((a ^ b) & (a ^ r) & sb) f |= XC_OF;
+        break;
+    case XC_CC_SBB:
+        if (a < b || (c->fl & XC_CF && a == b)) f |= XC_CF;
+        if ((a ^ b) & (a ^ r) & sb) f |= XC_OF;
+        break;
+    case XC_CC_LOGIC:
+        f &= ~(uint32_t)XC_AF;
+        break;
+    case XC_CC_INC:
+        f |= (uint32_t)(c->fl & XC_CF);
+        if (r == sb) f |= XC_OF;
+        break;
+    case XC_CC_DEC:
+        f |= (uint32_t)(c->fl & XC_CF);
+        if (r == sb - 1) f |= XC_OF;
+        break;
+    }
+    return f;
+}
+
+/* Fold the lazy flags into c->fl. */
+static void xc_flags_eager(xc_cpu *c) {
+    if (c->cc_op == XC_CC_EAGER) return;
+    c->fl = (c->fl & ~(uint64_t)XC_ARITH) | xc_cc(c);
+    c->cc_op = XC_CC_EAGER;
+}
+
+/* RFLAGS as the guest sees it */
+static uint64_t xc_rflags(xc_cpu *c) {
+    xc_flags_eager(c);
+    return c->fl | 2;
+}
+
+/* Set the arithmetic flags in F (XC_ARITH bits) eagerly. */
+static void xc_set_arith(xc_cpu *c, uint32_t f) {
+    xc_flags_eager(c);
+    c->fl = (c->fl & ~(uint64_t)XC_ARITH) | (f & XC_ARITH);
+}
+
+static void xc_lazy(xc_cpu *c, int op, int sz, uint64_t a, uint64_t b, uint64_t r) {
+    /* ADC/SBB/INC/DEC read the incoming CF from c->fl: make it current first */
+    if (op == XC_CC_ADC || op == XC_CC_SBB || op == XC_CC_INC || op == XC_CC_DEC) {
+        if (c->cc_op != XC_CC_EAGER) xc_flags_eager(c);
+    }
+    c->cc_op = op;
+    c->cc_sz = sz;
+    c->cc_a = a;
+    c->cc_b = b;
+    c->cc_res = r;
+}
+
+/* Condition code CC (0..15, the low nibble of Jcc/SETcc/CMOVcc) */
+static int xc_cond(xc_cpu *c, int cc) {
+    uint32_t f;
+    int v;
+    if (c->cc_op == XC_CC_SUB && (cc & 0xe) != 0 && (cc & 0xe) != 0xa) {
+        uint64_t m = XC_MASK(c->cc_sz), a = c->cc_a & m, b = c->cc_b & m;
+        int64_t sa = (int64_t)xc_sext(a, c->cc_sz), sbv = (int64_t)xc_sext(b, c->cc_sz);
+        switch (cc >> 1) {
+        case 1: v = a < b; break;
+        case 2: v = a == b; break;
+        case 3: v = a <= b; break;
+        case 4: v = (int64_t)xc_sext(c->cc_res & m, c->cc_sz) < 0; break;
+        case 6: v = sa < sbv; break;
+        default: v = sa <= sbv; break;
+        }
+        return (cc & 1) ? !v : v;
+    }
+    if (c->cc_op == XC_CC_LOGIC && (cc >> 1) == 2) {
+        v = (c->cc_res & XC_MASK(c->cc_sz)) == 0;
+        return (cc & 1) ? !v : v;
+    }
+    f = xc_cc(c);
+    switch (cc >> 1) {
+    case 0: v = (f & XC_OF) != 0; break;
+    case 1: v = (f & XC_CF) != 0; break;
+    case 2: v = (f & XC_ZF) != 0; break;
+    case 3: v = (f & (XC_CF | XC_ZF)) != 0; break;
+    case 4: v = (f & XC_SF) != 0; break;
+    case 5: v = (f & XC_PF) != 0; break;
+    case 6: v = ((f & XC_SF) != 0) != ((f & XC_OF) != 0); break;
+    default: v = (f & XC_ZF) || (((f & XC_SF) != 0) != ((f & XC_OF) != 0)); break;
+    }
+    return (cc & 1) ? !v : v;
+}
+
+/* ---- physical memory ---- */
+
+/* Add guest RAM: guest-physical [GPA, GPA+N) is host memory HOST (page aligned sizes). DIRTY, when
+   not 0, gets bit (page index) set on every write to the region. 0, -EINVAL or -E2BIG. */
+int xc_ram_add(xc_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_t *dirty) {
+    if (!c || !host || !n || (gpa & 4095) || (n & 4095)) return -EINVAL;
+    if (c->nram >= XC_MAX_RAM) return -E2BIG;
+    c->ram[c->nram].gpa = gpa;
+    c->ram[c->nram].n = n;
+    c->ram[c->nram].host = host;
+    c->ram[c->nram].dirty = dirty;
+    c->nram++;
+    return 0;
+}
+
+/* host address of guest-physical PA, 0 when not RAM; *DIRTY gets the region's dirty bitmap slot */
+static unsigned char *xc_phys(xc_cpu *c, uint64_t pa, uint64_t **dirty, uint64_t *page) {
+    int i;
+    for (i = 0; i < c->nram; i++) {
+        xc_ram *m = &c->ram[i];
+        if (pa >= m->gpa && pa - m->gpa < m->n) {
+            if (dirty) *dirty = m->dirty;
+            if (page) *page = (pa - m->gpa) >> 12;
+            return m->host + (pa - m->gpa);
+        }
+    }
+    return 0;
+}
+
+/* host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the host side) */
+unsigned char *xc_phys_ptr(xc_cpu *c, uint64_t pa, uint64_t n) {
+    unsigned char *p = xc_phys(c, pa, 0, 0);
+    unsigned char *q;
+    if (!p || n == 0) return p;
+    q = xc_phys(c, pa + n - 1, 0, 0);
+    return q == p + n - 1 ? p : 0;
+}
+
+static void xc_mark_dirty(uint64_t *dirty, uint64_t page) {
+    if (dirty) dirty[page >> 6] |= 1ULL << (page & 63);
+}
+
+static uint64_t xc_ld(const unsigned char *p, int n) {
+    if (n == 1) return p[0];
+    if (n == 2) return *(const uint16_t *)p;
+    if (n == 4) return *(const uint32_t *)p;
+    return *(const uint64_t *)p;
+}
+
+static void xc_st(unsigned char *p, int n, uint64_t v) {
+    if (n == 1) p[0] = (unsigned char)v;
+    else if (n == 2) *(uint16_t *)p = (uint16_t)v;
+    else if (n == 4) *(uint32_t *)p = (uint32_t)v;
+    else *(uint64_t *)p = v;
+}
+
+/* physical read/write of N (1,2,4,8) bytes not crossing a page; returns 0 or 1 (stop) */
+static int xc_phys_rd(xc_cpu *c, uint64_t pa, int n, uint64_t *v) {
+    unsigned char *p = xc_phys(c, pa, 0, 0);
+    if (p) {
+        *v = xc_ld(p, n);
+        return 0;
+    }
+    *v = XC_MASK(n);
+    if (c->mmio && c->mmio(c->ud, pa, n, 0, v)) c->stop = 1;
+    *v &= XC_MASK(n);
+    return 0;
+}
+
+static int xc_phys_wr(xc_cpu *c, uint64_t pa, int n, uint64_t v) {
+    uint64_t *dirty = 0, page = 0;
+    unsigned char *p = xc_phys(c, pa, &dirty, &page);
+    if (p) {
+        xc_st(p, n, v);
+        xc_mark_dirty(dirty, page);
+        return 0;
+    }
+    if (c->mmio && c->mmio(c->ud, pa, n, 1, &v)) c->stop = 1;
+    return 0;
+}
+
+uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa) {
+    uint64_t v = 0;
+    xc_phys_rd(c, pa, 8, &v);
+    return v;
+}
+
+/* ---- paging ---- */
+
+void xc_tlb_flush(xc_cpu *c) {
+    memset(c->tlb_r, 0, sizeof c->tlb_r);
+    memset(c->tlb_w, 0, sizeof c->tlb_w);
+    memset(c->tlb_x, 0, sizeof c->tlb_x);
+    c->fetch_ipb = XC_NOFETCH;
+    c->fetch_host = 0;
+}
+
+static void xc_tlb_flush_page(xc_cpu *c, uint64_t la) {
+    int i = (int)((la >> 12) & (XC_TLB_N - 1));
+    c->tlb_r[i].tag = 0;
+    c->tlb_w[i].tag = 0;
+    c->tlb_x[i].tag = 0;
+    c->fetch_ipb = XC_NOFETCH;
+    c->fetch_host = 0;
+}
+
+enum { XC_ACC_R = 0, XC_ACC_W = 1, XC_ACC_X = 2 };
+
+static int xc_pf(xc_cpu *c, uint64_t la, uint32_t err) {
+    c->cr2 = la;
+    return xc_raise(c, XC_V_PF, err, 1);
+}
+
+/* Translate linear LA for access ACC by privilege USER (CPL 3). 0 and *PA, or 1 with #PF raised.
+   Sets accessed / dirty bits in the paging structures. *WOK gets 1 when a later write to the
+   same page needs no walk (writable and dirty already). */
+static int xc_walk(xc_cpu *c, uint64_t la, int acc, int user, uint64_t *pa, int *wok) {
+    uint64_t e, ea, base, pte_addr[5];
+    int lvl, nlev, i, rw = 1, us = 1, nx = 0, big = 0;
+    uint64_t psize = 4096;
+    uint32_t err;
+    int pae = (c->cr4 & 0x20) != 0;
+    int nxe = (c->efer & 0x800) != 0;
+    if (!(c->cr0 & 0x80000000ULL)) {
+        *pa = c->lma ? la : (la & 0xffffffffULL);
+        *wok = 1;
+        return 0;
+    }
+    err = (uint32_t)((acc == XC_ACC_W ? 2 : 0) | (user ? 4 : 0) | (acc == XC_ACC_X && nxe ? 0x10 : 0));
+    if (!pae) {
+        /* 32-bit 2-level paging (4 KiB or 4 MiB with PSE) */
+        uint64_t pde_a = (c->cr3 & 0xfffff000ULL) + ((la >> 22) & 0x3ff) * 4, pte_a, pde, pte;
+        xc_phys_rd(c, pde_a, 4, &pde);
+        if (!(pde & 1)) return xc_pf(c, la, err);
+        rw &= (int)(pde >> 1) & 1;
+        us &= (int)(pde >> 2) & 1;
+        if ((pde & 0x80) && (c->cr4 & 0x10)) {
+            *pa = (pde & 0xffc00000ULL) | (la & 0x3fffff);
+            pte_addr[0] = pde_a;
+            nlev = 1;
+            e = pde;
+            big = 1;
+        } else {
+            pte_a = (pde & 0xfffff000ULL) + ((la >> 12) & 0x3ff) * 4;
+            xc_phys_rd(c, pte_a, 4, &pte);
+            if (!(pte & 1)) return xc_pf(c, la, err);
+            rw &= (int)(pte >> 1) & 1;
+            us &= (int)(pte >> 2) & 1;
+            if (!(pde & 0x20)) xc_phys_wr(c, pde_a, 4, pde | 0x20);
+            *pa = (pte & 0xfffff000ULL) | (la & 0xfff);
+            pte_addr[0] = pte_a;
+            nlev = 1;
+            e = pte;
+        }
+        (void)big;
+        goto check32;
+    }
+    if (c->lma) {
+        nlev = 4;
+        base = c->cr3 & 0x000ffffffffff000ULL;
+        /* canonical check */
+        if ((uint64_t)((int64_t)(la << 16) >> 16) != la) {
+            return xc_raise(c, XC_V_GP, 0, 1);
+        }
+    } else {
+        uint64_t pdpte;
+        nlev = 2;
+        xc_phys_rd(c, (c->cr3 & 0xffffffe0ULL) + ((la >> 30) & 3) * 8, 8, &pdpte);
+        if (!(pdpte & 1)) return xc_pf(c, la, err);
+        base = pdpte & 0x000ffffffffff000ULL;
+    }
+    e = 0;
+    for (lvl = nlev; lvl >= 1; lvl--) {
+        int shift = 12 + 9 * (lvl - 1);
+        ea = base + ((la >> shift) & 0x1ff) * 8;
+        xc_phys_rd(c, ea, 8, &e);
+        pte_addr[lvl] = ea;
+        if (!(e & 1)) return xc_pf(c, la, err);
+        if (e & (0x7ffULL << 52) & ~(1ULL << 63) & 0) return xc_pf(c, la, err | 8);
+        rw &= (int)(e >> 1) & 1;
+        us &= (int)(e >> 2) & 1;
+        if (nxe && (e >> 63)) nx = 1;
+        if (lvl > 1 && (e & 0x80)) {
+            if (lvl == 3 || lvl == 2) {
+                psize = 1ULL << shift;
+                break;
+            }
+            return xc_pf(c, la, err | 8);
+        }
+        base = e & 0x000ffffffffff000ULL;
+        psize = 4096;
+    }
+    if (lvl < 1) lvl = 1;
+    /* accessed bits on the upper levels */
+    for (i = nlev; i > lvl; i--) {
+        uint64_t u;
+        xc_phys_rd(c, pte_addr[i], 8, &u);
+        if (!(u & 0x20)) xc_phys_wr(c, pte_addr[i], 8, u | 0x20);
+    }
+    *pa = (e & 0x000ffffffffff000ULL & ~(psize - 1)) | (la & (psize - 1));
+    pte_addr[0] = pte_addr[lvl];
+    if (acc == XC_ACC_X && nx) return xc_pf(c, la, err | 1);
+    goto check;
+check32:
+    nx = 0;
+check:
+    if (user && !us) return xc_pf(c, la, err | 1);
+    if (acc == XC_ACC_W && !rw && (user || (c->cr0 & 0x10000))) return xc_pf(c, la, err | 1);
+    if (!c->lma && !pae) {
+        uint64_t want = e | 0x20 | (acc == XC_ACC_W ? 0x40 : 0);
+        if (want != e) xc_phys_wr(c, pte_addr[0], 4, want);
+    } else {
+        uint64_t want = e | 0x20 | (acc == XC_ACC_W ? 0x40 : 0);
+        if (want != e) xc_phys_wr(c, pte_addr[0], 8, want);
+    }
+    *wok = (rw || (!user && !(c->cr0 & 0x10000))) && (acc == XC_ACC_W || (e & 0x40));
+    return 0;
+}
+
+/* host pointer for the page of linear LA via the TLB, or walk and fill. 0 with *HP set (maybe 0 for
+   non-RAM, *PA then holds the physical address), or 1 with an exception raised. */
+static int xc_tlb_fill(xc_cpu *c, uint64_t la, int acc, unsigned char **hp, uint64_t *pa) {
+    int user = c->cpl == 3, wok = 0, i;
+    uint64_t p, *dirty = 0, page = 0;
+    unsigned char *h;
+    if (xc_walk(c, la, acc, user, &p, &wok)) return 1;
+    *pa = p;
+    h = xc_phys(c, p & ~4095ULL, &dirty, &page);
+    *hp = h;
+    if (!h) return 0;
+    i = (int)((la >> 12) & (XC_TLB_N - 1));
+    if (acc == XC_ACC_W) {
+        xc_mark_dirty(dirty, page);
+        c->tlb_w[i].tag = ((la >> 12) << 2) | ((uint64_t)user << 1) | 1;
+        c->tlb_w[i].host = h;
+        c->tlb_r[i] = c->tlb_w[i];
+    } else if (acc == XC_ACC_R) {
+        c->tlb_r[i].tag = ((la >> 12) << 2) | ((uint64_t)user << 1) | 1;
+        c->tlb_r[i].host = h;
+        if (wok && !dirty) c->tlb_w[i] = c->tlb_r[i];
+    } else {
+        c->tlb_x[i].tag = ((la >> 12) << 2) | ((uint64_t)user << 1) | 1;
+        c->tlb_x[i].host = h;
+    }
+    return 0;
+}
+
+/* read N (1,2,4,8) bytes at linear LA */
+static int xc_rd_slow(xc_cpu *c, uint64_t la, int n, uint64_t *v, int acc) {
+    unsigned char *h;
+    uint64_t pa;
+    if (((la & 4095) + (uint64_t)n) > 4096) {
+        uint64_t r = 0, b;
+        int k;
+        for (k = 0; k < n; k++) {
+            if (xc_rd_slow(c, la + (uint64_t)k, 1, &b, acc)) return 1;
+            r |= b << (8 * k);
+        }
+        *v = r;
+        return 0;
+    }
+    if (xc_tlb_fill(c, la, acc, &h, &pa)) return 1;
+    if (h) {
+        *v = xc_ld(h + (la & 4095), n);
+        return 0;
+    }
+    return xc_phys_rd(c, pa, n, v);
+}
+
+static int xc_rd(xc_cpu *c, uint64_t la, int n, uint64_t *v) {
+    xc_tlbe *e = &c->tlb_r[(la >> 12) & (XC_TLB_N - 1)];
+    if (e->tag == (((la >> 12) << 2) | ((uint64_t)(c->cpl == 3) << 1) | 1) && (la & 4095) <= (uint64_t)(4096 - n)) {
+        *v = xc_ld(e->host + (la & 4095), n);
+        return 0;
+    }
+    return xc_rd_slow(c, la, n, v, XC_ACC_R);
+}
+
+static int xc_wr_slow(xc_cpu *c, uint64_t la, int n, uint64_t v) {
+    unsigned char *h;
+    uint64_t pa;
+    if (((la & 4095) + (uint64_t)n) > 4096) {
+        int k;
+        uint64_t dummy;
+        /* probe both pages first so a fault leaves memory unchanged */
+        if (xc_tlb_fill(c, la, XC_ACC_W, &h, &dummy)) return 1;
+        if (xc_tlb_fill(c, (la + (uint64_t)n - 1), XC_ACC_W, &h, &dummy)) return 1;
+        for (k = 0; k < n; k++)
+            if (xc_wr_slow(c, la + (uint64_t)k, 1, (v >> (8 * k)) & 0xff)) return 1;
+        return 0;
+    }
+    if (xc_tlb_fill(c, la, XC_ACC_W, &h, &pa)) return 1;
+    if (h) {
+        xc_st(h + (la & 4095), n, v);
+        return 0;
+    }
+    return xc_phys_wr(c, pa, n, v);
+}
+
+static int xc_wr(xc_cpu *c, uint64_t la, int n, uint64_t v) {
+    xc_tlbe *e = &c->tlb_w[(la >> 12) & (XC_TLB_N - 1)];
+    if (e->tag == (((la >> 12) << 2) | ((uint64_t)(c->cpl == 3) << 1) | 1) && (la & 4095) <= (uint64_t)(4096 - n)) {
+        xc_st(e->host + (la & 4095), n, v);
+        return 0;
+    }
+    return xc_wr_slow(c, la, n, v);
+}
+
+/* Probe that [LA, LA+N) is writable (for read-modify-write before the read). */
+static int xc_wprobe(xc_cpu *c, uint64_t la, int n) {
+    unsigned char *h;
+    uint64_t pa;
+    if (xc_tlb_fill(c, la, XC_ACC_W, &h, &pa)) return 1;
+    if (((la & 4095) + (uint64_t)n) > 4096 && xc_tlb_fill(c, la + (uint64_t)n - 1, XC_ACC_W, &h, &pa)) return 1;
+    return 0;
+}
+
+/* system-structure reads (descriptor tables, IDT, TSS) are supervisor accesses */
+static int xc_rd_sys(xc_cpu *c, uint64_t la, int n, uint64_t *v) {
+    int cpl = c->cpl, r;
+    c->cpl = 0;
+    r = xc_rd(c, la, n, v);
+    c->cpl = cpl;
+    return r;
+}
+
+static int xc_wr_sys(xc_cpu *c, uint64_t la, int n, uint64_t v) {
+    int cpl = c->cpl, r;
+    c->cpl = 0;
+    r = xc_wr(c, la, n, v);
+    c->cpl = cpl;
+    return r;
+}
+
+/* ---- instruction fetch ---- */
+
+static uint64_t xc_cs_lin(xc_cpu *c, uint64_t ip) {
+    if (c->code64) return ip;
+    return (c->seg[XC_CS].base + ip) & 0xffffffffULL;
+}
+
+/* the byte at IP through the TLB; caches its code page (fetch_ipb / fetch_host) when it is RAM */
+static int xc_f8(xc_cpu *c, uint64_t *v) {
+    uint64_t la = xc_cs_lin(c, c->ip), pa;
+    unsigned char *h;
+    if (xc_tlb_fill(c, la, XC_ACC_X, &h, &pa)) return 1;
+    if (!h) {
+        /* executing from MMIO (option ROMs): one byte at a time through the callback */
+        c->fetch_ipb = XC_NOFETCH;
+        if (xc_phys_rd(c, pa, 1, v)) return 1;
+    } else {
+        *v = h[la & 4095];
+        /* a 16-bit IP wraps at 64 KiB: cache only pages that do not cross the wrap */
+        if (c->code64 || c->code32 || (c->ip & ~0xfffULL) + 4096 <= 0x10000) {
+            c->fetch_ipb = c->ip - (la & 4095);
+            c->fetch_host = h;
+        }
+    }
+    c->ip++;
+    if (!c->code64 && !c->code32) c->ip &= 0xffff;
+    return 0;
+}
+
+static int xc_fn(xc_cpu *c, int n, uint64_t *v) {
+    uint64_t b, r = 0, off = c->ip - c->fetch_ipb;
+    int k;
+    if (off <= (uint64_t)(4096 - n)) {
+        *v = xc_ld(c->fetch_host + off, n);
+        c->ip += (uint64_t)n;
+        return 0;
+    }
+    for (k = 0; k < n; k++) {
+        if (XC_F8(c, b)) return 1;
+        r |= b << (8 * k);
+    }
+    *v = r;
+    return 0;
+}
+
+/* immediate of operand size SZ (8-byte operands take a sign-extended 4-byte immediate) */
+static int xc_imm(xc_cpu *c, int sz, uint64_t *v) {
+    if (sz == 8) {
+        if (xc_fn(c, 4, v)) return 1;
+        *v = xc_sext(*v, 4);
+        return 0;
+    }
+    return xc_fn(c, sz, v);
+}
+
+/* ---- registers ---- */
+
+static uint64_t xc_getr(xc_cpu *c, int r, int sz) {
+    if (sz == 1) {
+        if (!c->d.rex && r >= 4 && r < 8) return (c->r[r - 4] >> 8) & 0xff;
+        return c->r[r] & 0xff;
+    }
+    if (sz == 2) return c->r[r] & 0xffff;
+    if (sz == 4) return c->r[r] & 0xffffffffULL;
+    return c->r[r];
+}
+
+static void xc_setr(xc_cpu *c, int r, int sz, uint64_t v) {
+    if (sz == 1) {
+        if (!c->d.rex && r >= 4 && r < 8) c->r[r - 4] = (c->r[r - 4] & ~0xff00ULL) | ((v & 0xff) << 8);
+        else c->r[r] = (c->r[r] & ~0xffULL) | (v & 0xff);
+    } else if (sz == 2) {
+        c->r[r] = (c->r[r] & ~0xffffULL) | (v & 0xffff);
+    } else if (sz == 4) {
+        c->r[r] = v & 0xffffffffULL;
+    } else {
+        c->r[r] = v;
+    }
+}
+
+/* ---- segments ---- */
+
+static int xc_mode64(xc_cpu *c) { return c->code64; }
+
+/* linear address of offset OFF in segment SEG for an access of the current address size */
+static uint64_t xc_lin(xc_cpu *c, int seg, uint64_t off) {
+    if (c->code64) {
+        if (seg == XC_FS || seg == XC_GS) return c->seg[seg].base + off;
+        return off;
+    }
+    return (c->seg[seg].base + off) & 0xffffffffULL;
+}
+
+static uint64_t xc_admask(xc_cpu *c) { return XC_MASK(c->d.adsz); }
+
+/* linear address of the decoded memory operand */
+static uint64_t xc_ea_lin(xc_cpu *c) {
+    xc_dec *d = &c->d;
+    uint64_t off = d->ea + (d->riprel ? c->ip : 0);
+    int seg = d->seg >= 0 ? d->seg : d->defseg;
+    off &= xc_admask(c);
+    return xc_lin(c, seg, off);
+}
+
+/* Decode a ModRM byte (and SIB, displacement). */
+static int xc_modrm(xc_cpu *c) {
+    xc_dec *d = &c->d;
+    uint64_t b, sib, disp = 0;
+    int base, idx, scale;
+    if (XC_F8(c, b)) return 1;
+    d->mod = (int)(b >> 6);
+    d->reg = (int)((b >> 3) & 7) | ((d->rex & 4) << 1);
+    d->rm = (int)(b & 7);
+    d->riprel = 0;
+    d->defseg = XC_DS;
+    d->ea = 0;
+    if (d->mod == 3) {
+        d->rm |= (d->rex & 1) << 3;
+        return 0;
+    }
+    if (d->adsz == 2) {
+        /* 16-bit addressing */
+        static const int xc_b16[8] = {3, 3, 5, 5, 6, 7, 5, 3};
+        static const int xc_i16[8] = {6, 7, 6, 7, -1, -1, -1, -1};
+        int rm = d->rm;
+        uint64_t ea = 0;
+        if (d->mod == 0 && rm == 6) {
+            if (xc_fn(c, 2, &disp)) return 1;
+            d->ea = disp & 0xffff;
+            return 0;
+        }
+        if (rm < 4) ea = c->r[xc_b16[rm]] + c->r[xc_i16[rm]];
+        else if (rm == 4) ea = c->r[6];
+        else if (rm == 5) ea = c->r[7];
+        else if (rm == 6) ea = c->r[5];
+        else ea = c->r[3];
+        if (rm == 2 || rm == 3 || rm == 6) d->defseg = XC_SS;
+        if (d->mod == 1) {
+            if (XC_F8(c, disp)) return 1;
+            ea += xc_sext(disp, 1);
+        } else if (d->mod == 2) {
+            if (xc_fn(c, 2, &disp)) return 1;
+            ea += disp;
+        }
+        d->ea = ea & 0xffff;
+        return 0;
+    }
+    if (d->rm == 4) {
+        if (XC_F8(c, sib)) return 1;
+        scale = (int)(sib >> 6);
+        idx = (int)((sib >> 3) & 7) | ((d->rex & 2) << 2);
+        base = (int)(sib & 7);
+        if (base == 5 && d->mod == 0) {
+            if (xc_fn(c, 4, &disp)) return 1;
+            d->ea = xc_sext(disp, 4);
+        } else {
+            base |= (d->rex & 1) << 3;
+            d->ea = c->r[base];
+            if (base == 4 || base == 5) d->defseg = XC_SS;
+        }
+        if (idx != 4) d->ea += c->r[idx] << scale;
+    } else if (d->rm == 5 && d->mod == 0) {
+        if (xc_fn(c, 4, &disp)) return 1;
+        d->ea = xc_sext(disp, 4);
+        if (c->code64) d->riprel = 1;
+        return 0;
+    } else {
+        base = d->rm | ((d->rex & 1) << 3);
+        d->ea = c->r[base];
+        if (base == 5) d->defseg = XC_SS;
+    }
+    if (d->mod == 1) {
+        if (XC_F8(c, disp)) return 1;
+        d->ea += xc_sext(disp, 1);
+    } else if (d->mod == 2) {
+        if (xc_fn(c, 4, &disp)) return 1;
+        d->ea += xc_sext(disp, 4);
+    }
+    return 0;
+}
+
+/* r/m operand of size SZ */
+static int xc_rm_rd(xc_cpu *c, int sz, uint64_t *v) {
+    if (c->d.mod == 3) {
+        *v = xc_getr(c, c->d.rm, sz);
+        return 0;
+    }
+    return xc_rd(c, xc_ea_lin(c), sz, v);
+}
+
+static int xc_rm_wr(xc_cpu *c, int sz, uint64_t v) {
+    if (c->d.mod == 3) {
+        xc_setr(c, c->d.rm, sz, v);
+        return 0;
+    }
+    return xc_wr(c, xc_ea_lin(c), sz, v);
+}
+
+/* ---- stack ---- */
+
+static int xc_stsz(xc_cpu *c) {
+    if (c->code64) return 8;
+    return (c->seg[XC_SS].attr & 0x4000) ? 4 : 2;
+}
+
+static uint64_t xc_sp(xc_cpu *c) { return c->r[4] & XC_MASK(xc_stsz(c)); }
+
+static void xc_set_sp(xc_cpu *c, uint64_t v) {
+    int s = xc_stsz(c);
+    if (s == 8) c->r[4] = v;
+    else if (s == 4) c->r[4] = v & 0xffffffffULL;
+    else c->r[4] = (c->r[4] & ~0xffffULL) | (v & 0xffff);
+}
+
+static int xc_push(xc_cpu *c, int sz, uint64_t v) {
+    uint64_t sp = (xc_sp(c) - (uint64_t)sz) & XC_MASK(xc_stsz(c));
+    if (xc_wr(c, xc_lin(c, XC_SS, sp), sz, v)) return 1;
+    xc_set_sp(c, sp);
+    return 0;
+}
+
+/* read the top of the stack at byte offset OFF without popping */
+static int xc_peek(xc_cpu *c, int sz, uint64_t off, uint64_t *v) {
+    uint64_t sp = (xc_sp(c) + off) & XC_MASK(xc_stsz(c));
+    return xc_rd(c, xc_lin(c, XC_SS, sp), sz, v);
+}
+
+static int xc_pop(xc_cpu *c, int sz, uint64_t *v) {
+    if (xc_peek(c, sz, 0, v)) return 1;
+    xc_set_sp(c, xc_sp(c) + (uint64_t)sz);
+    return 0;
+}
+
+/* stack operand size for push/pop: 64-bit mode defaults to 8 (16 with 0x66) */
+static int xc_stack_opsz(xc_cpu *c) {
+    if (c->code64) return c->d.pfx66 ? 2 : 8;
+    return c->d.opsz;
+}
+
+/* ---- ALU ---- */
+
+/* ALU op OP (0 add, 1 or, 2 adc, 3 sbb, 4 and, 5 sub, 6 xor, 7 cmp) on A, B of size SZ */
+static uint64_t xc_alu(xc_cpu *c, int op, uint64_t a, uint64_t b, int sz) {
+    uint64_t m = XC_MASK(sz), r = 0, cin;
+    a &= m;
+    b &= m;
+    switch (op) {
+    case 0:
+        r = (a + b) & m;
+        xc_lazy(c, XC_CC_ADD, sz, a, b, r);
+        break;
+    case 1:
+        r = a | b;
+        xc_lazy(c, XC_CC_LOGIC, sz, a, b, r);
+        break;
+    case 2:
+        xc_flags_eager(c);
+        cin = c->fl & XC_CF;
+        r = (a + b + cin) & m;
+        xc_lazy(c, XC_CC_ADC, sz, a, b, r);
+        break;
+    case 3:
+        xc_flags_eager(c);
+        cin = c->fl & XC_CF;
+        r = (a - b - cin) & m;
+        xc_lazy(c, XC_CC_SBB, sz, a, b, r);
+        break;
+    case 4:
+        r = a & b;
+        xc_lazy(c, XC_CC_LOGIC, sz, a, b, r);
+        break;
+    case 5:
+    case 7:
+        r = (a - b) & m;
+        xc_lazy(c, XC_CC_SUB, sz, a, b, r);
+        break;
+    default:
+        r = a ^ b;
+        xc_lazy(c, XC_CC_LOGIC, sz, a, b, r);
+        break;
+    }
+    return r;
+}
+
+/* flags of an 8-bit-or-wider result R (ZF, SF, PF) */
+static uint32_t xc_szp(uint64_t r, int sz) {
+    uint32_t f = 0;
+    r &= XC_MASK(sz);
+    if (r == 0) f |= XC_ZF;
+    if (r & xc_sbit(sz)) f |= XC_SF;
+    if (xc_par[r & 0xff]) f |= XC_PF;
+    return f;
+}
+
+/* group 2: OP (0 rol 1 ror 2 rcl 3 rcr 4 shl 5 shr 6 sal 7 sar) of V (size SZ) by count N */
+static uint64_t xc_shift(xc_cpu *c, int op, uint64_t v, int n, int sz) {
+    uint64_t m = XC_MASK(sz), r, sb = xc_sbit(sz);
+    int bits = sz * 8;
+    uint32_t f, cf;
+    n &= (sz == 8) ? 63 : 31;
+    v &= m;
+    if (n == 0) return v;
+    xc_flags_eager(c);
+    f = (uint32_t)(c->fl & XC_ARITH);
+    switch (op) {
+    case 0: {
+        int k = n % bits;
+        r = k ? ((v << k) | (v >> (bits - k))) & m : v;
+        cf = (uint32_t)(r & 1);
+        f = (f & ~(uint32_t)(XC_CF | XC_OF)) | cf;
+        if (((r & sb) != 0) ^ cf) f |= XC_OF;
+        break;
+    }
+    case 1: {
+        int k = n % bits;
+        r = k ? ((v >> k) | (v << (bits - k))) & m : v;
+        cf = (r & sb) != 0;
+        f = (f & ~(uint32_t)(XC_CF | XC_OF)) | cf;
+        if (((r & sb) != 0) ^ ((r & (sb >> 1)) != 0)) f |= XC_OF;
+        break;
+    }
+    case 2: {
+        int k = n % (bits + 1), i;
+        uint64_t cfv = f & XC_CF;
+        r = v;
+        for (i = 0; i < k; i++) {
+            uint64_t out = (r & sb) != 0;
+            r = ((r << 1) | cfv) & m;
+            cfv = out;
+        }
+        f = (f & ~(uint32_t)(XC_CF | XC_OF)) | (uint32_t)cfv;
+        if (((r & sb) != 0) ^ (uint32_t)cfv) f |= XC_OF;
+        break;
+    }
+    case 3: {
+        int k = n % (bits + 1), i;
+        uint64_t cfv = f & XC_CF;
+        r = v;
+        f &= ~(uint32_t)XC_OF;
+        if (((r & sb) != 0) ^ (uint32_t)cfv) f |= XC_OF;
+        for (i = 0; i < k; i++) {
+            uint64_t out = r & 1;
+            r = (r >> 1) | (cfv ? sb : 0);
+            cfv = out;
+        }
+        f = (f & ~(uint32_t)XC_CF) | (uint32_t)cfv;
+        break;
+    }
+    case 4:
+    case 6:
+        r = n < 64 ? (v << n) & m : 0;
+        cf = n <= bits ? (uint32_t)((v >> (bits - n)) & 1) : 0;
+        f = xc_szp(r, sz) | cf;
+        if (((r & sb) != 0) ^ cf) f |= XC_OF;
+        break;
+    case 5:
+        r = v >> n;
+        cf = (uint32_t)((v >> (n - 1)) & 1);
+        f = xc_szp(r, sz) | cf;
+        if (v & sb) f |= XC_OF;
+        break;
+    default: {
+        int64_t s = (int64_t)xc_sext(v, sz);
+        r = (uint64_t)(s >> (n >= bits ? bits - 1 : n)) & m;
+        cf = (uint32_t)(((uint64_t)s >> (n >= bits ? bits - 1 : n - 1)) & 1);
+        f = xc_szp(r, sz) | cf;
+        break;
+    }
+    }
+    xc_set_arith(c, f);
+    return r;
+}
+
+/* 64x64 -> 128 unsigned multiply */
+static void xc_mul128(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi) {
+    uint64_t al = a & 0xffffffffULL, ah = a >> 32, bl = b & 0xffffffffULL, bh = b >> 32;
+    uint64_t p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;
+    uint64_t mid = (p0 >> 32) + (p1 & 0xffffffffULL) + (p2 & 0xffffffffULL);
+    *lo = (p0 & 0xffffffffULL) | (mid << 32);
+    *hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+}
+
+/* 128 / 64 unsigned divide; 1 when the quotient does not fit 64 bits */
+static int xc_div128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t *q, uint64_t *r) {
+    int i;
+    uint64_t qq = 0;
+    if (d == 0 || hi >= d) return 1;
+    if (hi == 0) {
+        *q = lo / d;
+        *r = lo % d;
+        return 0;
+    }
+    for (i = 0; i < 64; i++) {
+        uint64_t top = hi >> 63;
+        hi = (hi << 1) | (lo >> 63);
+        lo <<= 1;
+        qq <<= 1;
+        if (top || hi >= d) {
+            hi -= d;
+            qq |= 1;
+        }
+    }
+    *q = qq;
+    *r = hi;
+    return 0;
+}
+
+/* ---- descriptors ---- */
+
+/* attribute word (KVM layout) from the high dword of a descriptor */
+static uint32_t xc_desc_attr(uint64_t desc) {
+    uint32_t hi = (uint32_t)(desc >> 32);
+    return ((hi >> 8) & 0xff) | (((hi >> 20) & 0xf) << 12);
+}
+
+static void xc_desc_load(xc_seg *s, uint16_t sel, uint64_t desc) {
+    uint32_t lim = (uint32_t)((desc & 0xffff) | ((desc >> 32) & 0xf0000));
+    s->sel = sel;
+    s->base = ((desc >> 16) & 0xffffff) | (((desc >> 56) & 0xff) << 24);
+    s->attr = xc_desc_attr(desc);
+    if (s->attr & 0x8000) lim = (lim << 12) | 0xfff;
+    s->limit = lim;
+}
+
+/* read the 8-byte descriptor for selector SEL (GDT or LDT); 1 with #GP(sel) on a bad selector */
+static int xc_desc_read(xc_cpu *c, uint16_t sel, uint64_t *desc, uint64_t *addr) {
+    uint64_t base;
+    uint32_t lim;
+    if (sel & 4) {
+        base = c->seg[XC_LDTR].base;
+        lim = c->seg[XC_LDTR].limit;
+    } else {
+        base = c->gdt_base;
+        lim = c->gdt_lim;
+    }
+    if ((uint32_t)(sel & ~7) + 7 > lim) return xc_gp(c, sel & 0xfffc);
+    *addr = base + (sel & ~7);
+    return xc_rd_sys(c, *addr, 8, desc);
+}
+
+static void xc_update_mode(xc_cpu *c) {
+    c->code64 = c->lma && (c->seg[XC_CS].attr & 0x2000);
+    c->code32 = !c->code64 && (c->seg[XC_CS].attr & 0x4000);
+    c->fetch_ipb = XC_NOFETCH;
+}
+
+/* real mode / VM86 style segment load */
+static void xc_seg_real(xc_cpu *c, int s, uint16_t sel) {
+    c->seg[s].sel = sel;
+    c->seg[s].base = (uint64_t)sel << 4;
+    if (s == XC_CS) xc_update_mode(c);
+}
+
+/* MOV/POP to a data or stack segment register in protected mode */
+static int xc_load_seg(xc_cpu *c, int s, uint16_t sel) {
+    uint64_t desc, addr;
+    if (!(c->cr0 & 1) || (c->fl & XC_VM)) {
+        xc_seg_real(c, s, sel);
+        return 0;
+    }
+    if ((sel & ~3) == 0) {
+        if (s == XC_SS && !(c->code64 && c->cpl != 3)) return xc_gp(c, 0);
+        c->seg[s].sel = sel;
+        c->seg[s].base = c->code64 && (s == XC_FS || s == XC_GS) ? c->seg[s].base : 0;
+        if (s == XC_FS || s == XC_GS) c->seg[s].base = 0;
+        c->seg[s].attr = 0x10000;
+        c->seg[s].limit = 0;
+        return 0;
+    }
+    if (xc_desc_read(c, sel, &desc, &addr)) return 1;
+    if (!((desc >> 47) & 1)) return xc_raise(c, s == XC_SS ? XC_V_SS : XC_V_NP, sel & 0xfffc, 1);
+    /* set the accessed bit */
+    if (!((desc >> 40) & 1)) xc_wr_sys(c, addr + 5, 1, ((desc >> 40) & 0xff) | 1);
+    xc_desc_load(&c->seg[s], sel, desc | (1ULL << 40));
+    return 0;
+}
+
+/* load CS from selector SEL (far jump/call/return, IRET): code descriptor, CPL from RPL or DPL */
+static int xc_load_cs(xc_cpu *c, uint16_t sel, int cpl) {
+    uint64_t desc, addr;
+    if (!(c->cr0 & 1) || (c->fl & XC_VM)) {
+        xc_seg_real(c, XC_CS, sel);
+        return 0;
+    }
+    if ((sel & ~3) == 0) return xc_gp(c, 0);
+    if (xc_desc_read(c, sel, &desc, &addr)) return 1;
+    if (!((desc >> 44) & 1) || !((desc >> 43) & 1)) return xc_gp(c, sel & 0xfffc);
+    if (!((desc >> 47) & 1)) return xc_raise(c, XC_V_NP, sel & 0xfffc, 1);
+    xc_desc_load(&c->seg[XC_CS], (uint16_t)((sel & ~3) | cpl), desc | (1ULL << 40));
+    c->cpl = cpl;
+    xc_update_mode(c);
+    return 0;
+}
+
+/* ---- exceptions and interrupts ---- */
+
+/* Deliver vector VEC with return address RET. SOFT: INT n/INT3/INTO (gate DPL checked).
+   0, or 1 when a fault happened during delivery (c->exc holds it). */
+static int xc_deliver1(xc_cpu *c, int vec, int has_err, uint32_t err, int soft, uint64_t ret) {
+    uint64_t lo, hi, desc, daddr, off, rsp, oflags, osel_ss, orsp, ocs;
+    uint16_t sel;
+    int type, dpl, ist, ncpl, ocpl = c->cpl;
+    oflags = xc_rflags(c);
+    if (!(c->cr0 & 1)) {
+        /* real mode: IVT entry of 4 bytes, 16-bit frame */
+        uint64_t ent;
+        if ((uint32_t)vec * 4 + 3 > c->idt_lim) return xc_gp(c, 0);
+        if (xc_rd_sys(c, c->idt_base + (uint64_t)vec * 4, 4, &ent)) return 1;
+        if (xc_push(c, 2, oflags)) return 1;
+        if (xc_push(c, 2, c->seg[XC_CS].sel)) return 1;
+        if (xc_push(c, 2, ret)) return 1;
+        c->fl &= ~(uint64_t)(XC_IF | XC_TF | XC_AC);
+        xc_seg_real(c, XC_CS, (uint16_t)(ent >> 16));
+        c->rip = c->ip = ent & 0xffff;
+        return 0;
+    }
+    if (!c->lma) {
+        if (!c->why[0]) snprintf(c->why, sizeof c->why, "32-bit protected-mode interrupt %d not implemented", vec);
+        return xc_gp(c, 0);
+    }
+    if ((uint32_t)vec * 16 + 15 > c->idt_lim) return xc_gp(c, (uint32_t)vec * 8 + 2);
+    if (xc_rd_sys(c, c->idt_base + (uint64_t)vec * 16, 8, &lo)) return 1;
+    if (xc_rd_sys(c, c->idt_base + (uint64_t)vec * 16 + 8, 8, &hi)) return 1;
+    type = (int)((lo >> 40) & 0x1f);
+    dpl = (int)((lo >> 45) & 3);
+    if (type != 0xe && type != 0xf) return xc_gp(c, (uint32_t)vec * 8 + 2);
+    if (soft && dpl < c->cpl) return xc_gp(c, (uint32_t)vec * 8 + 2);
+    if (!((lo >> 47) & 1)) return xc_raise(c, XC_V_NP, (uint32_t)vec * 8 + 2, 1);
+    sel = (uint16_t)(lo >> 16);
+    off = (lo & 0xffff) | (((lo >> 48) & 0xffff) << 16) | ((hi & 0xffffffffULL) << 32);
+    ist = (int)((lo >> 32) & 7);
+    if (xc_desc_read(c, sel, &desc, &daddr)) return 1;
+    if (!((desc >> 44) & 1) || !((desc >> 43) & 1) || !((desc >> 53) & 1)) return xc_gp(c, sel & 0xfffc);
+    ncpl = (desc >> 42) & 1 ? c->cpl : (int)((desc >> 45) & 3);
+    orsp = c->r[4];
+    osel_ss = c->seg[XC_SS].sel;
+    ocs = c->seg[XC_CS].sel;
+    rsp = c->r[4];
+    if (ncpl < c->cpl || ist) {
+        uint64_t trb = c->seg[XC_TR].base, slot = ist ? 0x24 + 8 * (uint64_t)(ist - 1) : 4 + 8 * (uint64_t)ncpl;
+        if (xc_rd_sys(c, trb + slot, 8, &rsp)) return 1;
+    }
+    rsp &= ~15ULL;
+    c->cpl = ncpl;
+    if (xc_wr(c, rsp - 8, 8, osel_ss) || xc_wr(c, rsp - 16, 8, orsp) || xc_wr(c, rsp - 24, 8, oflags) ||
+        xc_wr(c, rsp - 32, 8, ocs) || xc_wr(c, rsp - 40, 8, ret)) {
+        c->cpl = ocpl;
+        return 1;
+    }
+    rsp -= 40;
+    if (has_err) {
+        if (xc_wr(c, rsp - 8, 8, err)) {
+            c->cpl = ocpl;
+            return 1;
+        }
+        rsp -= 8;
+    }
+    c->r[4] = rsp;
+    if (ncpl != ocpl) {
+        c->seg[XC_SS].sel = (uint16_t)ncpl;
+        c->seg[XC_SS].base = 0;
+        c->seg[XC_SS].limit = 0xffffffffu;
+        c->seg[XC_SS].attr = 0x10000 | ((uint32_t)ncpl << 5);
+    }
+    xc_desc_load(&c->seg[XC_CS], (uint16_t)((sel & ~3) | ncpl), desc);
+    c->cpl = ncpl;
+    xc_update_mode(c);
+    c->fl &= ~(uint64_t)(XC_TF | XC_NT | XC_RF | XC_VM);
+    if (type == 0xe) c->fl &= ~(uint64_t)XC_IF;
+    c->rip = c->ip = off;
+    return 0;
+}
+
+/* Deliver an exception or interrupt, escalating to #DF and shutdown. 0, or 1 on triple fault. */
+static int xc_deliver(xc_cpu *c, int vec, int has_err, uint32_t err, int soft, uint64_t ret) {
+    int tries;
+    xc_flags_eager(c);
+    for (tries = 0; tries < 3; tries++) {
+        c->exc = -1;
+        if (xc_deliver1(c, vec, has_err, err, soft, ret) == 0) return 0;
+        if (vec == XC_V_DF || tries == 2) break;
+        /* a fault while delivering: double fault */
+        if (!c->why[0] && 0) snprintf(c->why, sizeof c->why, "fault %d while delivering %d", c->exc, vec);
+        vec = XC_V_DF;
+        has_err = 1;
+        err = 0;
+        soft = 0;
+    }
+    if (!c->why[0]) snprintf(c->why, sizeof c->why, "triple fault (vector %d, rip 0x%llx)", vec, (unsigned long long)ret);
+    return 1;
+}
+
+/* ---- CPUID and MSRs ---- */
+
+static void xc_str4(const char *s, uint32_t *a, uint32_t *b, uint32_t *c4, uint32_t *d) {
+    uint32_t w[4];
+    int i;
+    for (i = 0; i < 4; i++)
+        w[i] = (uint32_t)(unsigned char)s[i * 4] | ((uint32_t)(unsigned char)s[i * 4 + 1] << 8) |
+               ((uint32_t)(unsigned char)s[i * 4 + 2] << 16) | ((uint32_t)(unsigned char)s[i * 4 + 3] << 24);
+    *a = w[0];
+    *b = w[1];
+    *c4 = w[2];
+    *d = w[3];
+}
+
+static void xc_cpuid(xc_cpu *c, uint32_t leaf, uint32_t sub, uint32_t *a, uint32_t *b, uint32_t *cc, uint32_t *d) {
+    static const char xc_brand[49] = "cx-qemu software x86_64 CPU                     ";
+    *a = *b = *cc = *d = 0;
+    (void)sub;
+    switch (leaf) {
+    case 0:
+        *a = 0x16;
+        *b = 0x756e6547; /* "Genu" */
+        *d = 0x49656e69; /* "ineI" */
+        *cc = 0x6c65746e; /* "ntel" */
+        break;
+    case 1:
+        *a = 0x000806f8; /* family 6, model 0x8f, stepping 8 */
+        *b = 0x00010800; /* CLFLUSH 64 bytes, 1 logical CPU, APIC id 0 */
+        *cc = (1u << 13) | (1u << 23) | (1u << 31); /* CX16, POPCNT, hypervisor */
+        *d = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8) |
+             (1u << 13) | (1u << 15) | (1u << 16) | (1u << 19) | (1u << 23) | (1u << 24) | (1u << 25) |
+             (1u << 26); /* FPU DE PSE TSC MSR PAE CX8 PGE CMOV PAT CLFSH MMX FXSR SSE SSE2 */
+        if (c->apic_base & 0x800) *d |= 1u << 9; /* APIC */
+        break;
+    case 7:
+        if (sub == 0) {
+            *b = 1u << 9;                  /* ERMS */
+            *d = (1u << 4) | (1u << 29);   /* FSRM, ARCH_CAPABILITIES */
+        }
+        break;
+    case 0x15:
+        *a = 1;
+        *b = 1;
+        *cc = 1000000000; /* 1 GHz crystal = TSC = APIC timer clock */
+        break;
+    case 0x16:
+        *a = 1000;
+        *b = 1000;
+        *cc = 1000;
+        break;
+    case 0x80000000:
+        *a = 0x80000008;
+        break;
+    case 0x80000001:
+        *cc = 1u << 0;                                     /* LAHF/SAHF in 64-bit mode */
+        *d = (1u << 11) | (1u << 20) | (1u << 26) | (1u << 29); /* SYSCALL NX 1GB-pages LM */
+        break;
+    case 0x80000002:
+    case 0x80000003:
+    case 0x80000004:
+        xc_str4(xc_brand + (leaf - 0x80000002) * 16, a, b, cc, d);
+        break;
+    case 0x80000007:
+        *d = 1u << 8; /* invariant TSC */
+        break;
+    case 0x80000008:
+        *a = 0x3028; /* 40-bit physical, 48-bit linear */
+        break;
+    default:
+        break;
+    }
+}
+
+static uint64_t xc_tsc(xc_cpu *c) {
+    uint64_t t = c->tsc ? c->tsc(c->ud) : (uint64_t)c->icount;
+    return t + c->tsc_off;
+}
+
+/* RDMSR: 0 and *V, or 1 with #GP */
+static int xc_rdmsr(xc_cpu *c, uint32_t m, uint64_t *v) {
+    switch (m) {
+    case 0x10: *v = xc_tsc(c); return 0;
+    case 0x17: *v = 0; return 0;                  /* platform id */
+    case 0x1b: *v = c->apic_base; return 0;
+    case 0x3a: *v = 1; return 0;                  /* feature control: locked, no VMX */
+    case 0x8b: *v = 0; return 0;                  /* microcode revision */
+    case 0x10a: *v = 0x0d07c179ULL; return 0;     /* arch capabilities: not affected by the CPU bugs */
+    case 0x174: *v = c->msr[XC_MSR_SE_CS]; return 0;
+    case 0x175: *v = c->msr[XC_MSR_SE_ESP]; return 0;
+    case 0x176: *v = c->msr[XC_MSR_SE_EIP]; return 0;
+    case 0x1a0: *v = c->msr[XC_MSR_MISC]; return 0;
+    case 0x277: *v = c->msr[XC_MSR_PAT]; return 0;
+    case 0xc0000080: *v = c->efer; return 0;
+    case 0xc0000081: *v = c->star; return 0;
+    case 0xc0000082: *v = c->lstar; return 0;
+    case 0xc0000083: *v = c->msr[XC_MSR_CSTAR]; return 0;
+    case 0xc0000084: *v = c->sfmask; return 0;
+    case 0xc0000100: *v = c->seg[XC_FS].base; return 0;
+    case 0xc0000101: *v = c->seg[XC_GS].base; return 0;
+    case 0xc0000102: *v = c->kgsbase; return 0;
+    case 0xc0000103: *v = c->msr[XC_MSR_TSC_AUX]; return 0;
+    default: return xc_gp(c, 0);
+    }
+}
+
+static int xc_wrmsr(xc_cpu *c, uint32_t m, uint64_t v) {
+    switch (m) {
+    case 0x10: c->tsc_off = v - (xc_tsc(c) - c->tsc_off); return 0;
+    case 0x1b:
+        c->apic_base = (v & 0xfffff0d00ULL) | 0x100;
+        if (c->apic_base_wr) c->apic_base_wr(c->ud, c->apic_base);
+        return 0;
+    case 0x3a: case 0x8b: case 0x17: return 0;
+    case 0x174: c->msr[XC_MSR_SE_CS] = v; return 0;
+    case 0x175: c->msr[XC_MSR_SE_ESP] = v; return 0;
+    case 0x176: c->msr[XC_MSR_SE_EIP] = v; return 0;
+    case 0x1a0: c->msr[XC_MSR_MISC] = v; return 0;
+    case 0x277: c->msr[XC_MSR_PAT] = v; return 0;
+    case 0xc0000080:
+        if (v & ~0xd01ULL) return xc_gp(c, 0);
+        c->efer = (v & ~0x400ULL) | (c->efer & 0x400);
+        xc_tlb_flush(c);
+        return 0;
+    case 0xc0000081: c->star = v; return 0;
+    case 0xc0000082: c->lstar = v; return 0;
+    case 0xc0000083: c->msr[XC_MSR_CSTAR] = v; return 0;
+    case 0xc0000084: c->sfmask = v; return 0;
+    case 0xc0000100: c->seg[XC_FS].base = v; return 0;
+    case 0xc0000101: c->seg[XC_GS].base = v; return 0;
+    case 0xc0000102: c->kgsbase = v; return 0;
+    case 0xc0000103: c->msr[XC_MSR_TSC_AUX] = v & 0xffffffffULL; return 0;
+    default: return xc_gp(c, 0);
+    }
+}
+
+/* ---- control registers ---- */
+
+static int xc_set_cr(xc_cpu *c, int n, uint64_t v) {
+    switch (n) {
+    case 0: {
+        uint64_t old = c->cr0;
+        v |= 0x10; /* ET */
+        if ((v & 0x80000000ULL) && !(v & 1)) return xc_gp(c, 0);
+        if ((v & 0x80000000ULL) && !(old & 0x80000000ULL) && (c->efer & 0x100)) {
+            if (!(c->cr4 & 0x20)) return xc_gp(c, 0);
+            c->efer |= 0x400;
+            c->lma = 1;
+        }
+        if (!(v & 0x80000000ULL) && (old & 0x80000000ULL) && c->lma) {
+            c->efer &= ~0x400ULL;
+            c->lma = 0;
+        }
+        c->cr0 = v;
+        xc_update_mode(c);
+        if ((old ^ v) & 0x80010001ULL) xc_tlb_flush(c);
+        return 0;
+    }
+    case 2: c->cr2 = v; return 0;
+    case 3:
+        c->cr3 = v;
+        xc_tlb_flush(c);
+        return 0;
+    case 4:
+        if (v & ~0x0000000000a3bfULL & ~0x600ULL) return xc_gp(c, 0);
+        if (c->lma && !(v & 0x20)) return xc_gp(c, 0);
+        c->cr4 = v;
+        xc_tlb_flush(c);
+        return 0;
+    case 8: c->cr8 = v & 15; return 0;
+    default: return xc_ud(c);
+    }
+}
+
+static int xc_get_cr(xc_cpu *c, int n, uint64_t *v) {
+    switch (n) {
+    case 0: *v = c->cr0; return 0;
+    case 2: *v = c->cr2; return 0;
+    case 3: *v = c->cr3; return 0;
+    case 4: *v = c->cr4; return 0;
+    case 8: *v = c->cr8; return 0;
+    default: return xc_ud(c);
+    }
+}
+
+/* ---- port I/O ---- */
+
+static int xc_io_ok(xc_cpu *c) {
+    if ((c->cr0 & 1) && c->cpl > (int)((c->fl >> 12) & 3)) return xc_gp(c, 0) ? 0 : 0;
+    return 1;
+}
+
+static uint32_t xc_in(xc_cpu *c, int port, int sz) {
+    uint32_t v = (uint32_t)XC_MASK(sz);
+    if (c->io && c->io(c->ud, port & 0xffff, sz, 0, &v)) c->stop = 1;
+    return v & (uint32_t)XC_MASK(sz);
+}
+
+static void xc_out(xc_cpu *c, int port, int sz, uint32_t v) {
+    if (c->io && c->io(c->ud, port & 0xffff, sz, 1, &v)) c->stop = 1;
+}
+
+/* ---- string instructions ---- */
+
+/* count register by address size */
+static uint64_t xc_cnt(xc_cpu *c) { return c->r[1] & xc_admask(c); }
+
+static void xc_set_cnt(xc_cpu *c, uint64_t v) {
+    if (c->d.adsz == 8) c->r[1] = v;
+    else if (c->d.adsz == 4) c->r[1] = v & 0xffffffffULL;
+    else c->r[1] = (c->r[1] & ~0xffffULL) | (v & 0xffff);
+}
+
+static void xc_adv(xc_cpu *c, int r, int sz) {
+    uint64_t v = c->r[r] + ((c->fl & XC_DF) ? (uint64_t)-(int64_t)sz : (uint64_t)sz);
+    if (c->d.adsz == 8) c->r[r] = v;
+    else if (c->d.adsz == 4) c->r[r] = v & 0xffffffffULL;
+    else c->r[r] = (c->r[r] & ~0xffffULL) | (v & 0xffff);
+}
+
+/* fast forward copy/fill for REP MOVS / REP STOS with DF=0 inside RAM pages: bytes done */
+static int xc_rep_fast(xc_cpu *c, int op, int sz) {
+    uint64_t n = xc_cnt(c), dl, sl = 0, room, k;
+    unsigned char *dh, *sh = 0;
+    uint64_t pa;
+    if (c->fl & XC_DF) return 0;
+    while (n > 0) {
+        dl = xc_lin(c, XC_ES, c->r[7] & xc_admask(c));
+        room = 4096 - (dl & 4095);
+        if (op == 0xa4 || op == 0xa5) {
+            int seg = c->d.seg >= 0 ? c->d.seg : XC_DS;
+            sl = xc_lin(c, seg, c->r[6] & xc_admask(c));
+            if (4096 - (sl & 4095) < room) room = 4096 - (sl & 4095);
+        }
+        k = room / (uint64_t)sz;
+        if (k == 0) return 0;
+        if (k > n) k = n;
+        if (op == 0xa4 || op == 0xa5) {
+            if (xc_tlb_fill(c, sl, XC_ACC_R, &sh, &pa)) return 1;
+            if (!sh) return 0;
+        }
+        if (xc_tlb_fill(c, dl, XC_ACC_W, &dh, &pa)) return 1;
+        if (!dh) return 0;
+        if (op == 0xa4 || op == 0xa5) {
+            unsigned char *s = sh + (sl & 4095), *dd = dh + (dl & 4095);
+            /* overlapping forward copies must replicate like the byte loop does */
+            if (s < dd && s + k * (uint64_t)sz > dd) {
+                uint64_t i;
+                for (i = 0; i < k * (uint64_t)sz; i++) dd[i] = s[i];
+            } else {
+                memmove(dd, s, (size_t)(k * (uint64_t)sz));
+            }
+        } else {
+            unsigned char *dd = dh + (dl & 4095);
+            uint64_t i, v = c->r[0];
+            if (sz == 1) memset(dd, (int)(v & 0xff), (size_t)k);
+            else for (i = 0; i < k; i++) xc_st(dd + i * (uint64_t)sz, sz, v);
+        }
+        c->r[7] = (c->r[7] & ~xc_admask(c)) | ((c->r[7] + k * (uint64_t)sz) & xc_admask(c));
+        if (op == 0xa4 || op == 0xa5) c->r[6] = (c->r[6] & ~xc_admask(c)) | ((c->r[6] + k * (uint64_t)sz) & xc_admask(c));
+        n -= k;
+        xc_set_cnt(c, n);
+    }
+    return 0;
+}
+
+static int xc_string(xc_cpu *c, int op) {
+    int sz = (op & 1) ? c->d.opsz : 1;
+    int rep = c->d.rep, seg = c->d.seg >= 0 ? c->d.seg : XC_DS;
+    uint64_t v, w;
+    long guard = 0;
+    if (rep && (op == 0xa4 || op == 0xa5 || op == 0xaa || op == 0xab)) {
+        if (xc_rep_fast(c, op, sz)) return 1;
+    }
+    for (;;) {
+        if (rep && xc_cnt(c) == 0) break;
+        switch (op) {
+        case 0xa4: case 0xa5:
+            if (xc_rd(c, xc_lin(c, seg, c->r[6] & xc_admask(c)), sz, &v)) return 1;
+            if (xc_wr(c, xc_lin(c, XC_ES, c->r[7] & xc_admask(c)), sz, v)) return 1;
+            xc_adv(c, 6, sz);
+            xc_adv(c, 7, sz);
+            break;
+        case 0xaa: case 0xab:
+            if (xc_wr(c, xc_lin(c, XC_ES, c->r[7] & xc_admask(c)), sz, c->r[0])) return 1;
+            xc_adv(c, 7, sz);
+            break;
+        case 0xac: case 0xad:
+            if (xc_rd(c, xc_lin(c, seg, c->r[6] & xc_admask(c)), sz, &v)) return 1;
+            xc_setr(c, 0, sz, v);
+            xc_adv(c, 6, sz);
+            break;
+        case 0xa6: case 0xa7:
+            if (xc_rd(c, xc_lin(c, seg, c->r[6] & xc_admask(c)), sz, &v)) return 1;
+            if (xc_rd(c, xc_lin(c, XC_ES, c->r[7] & xc_admask(c)), sz, &w)) return 1;
+            xc_alu(c, 7, v, w, sz);
+            xc_adv(c, 6, sz);
+            xc_adv(c, 7, sz);
+            break;
+        case 0xae: case 0xaf:
+            if (xc_rd(c, xc_lin(c, XC_ES, c->r[7] & xc_admask(c)), sz, &w)) return 1;
+            xc_alu(c, 7, c->r[0], w, sz);
+            xc_adv(c, 7, sz);
+            break;
+        case 0x6c: case 0x6d:
+            if (!xc_io_ok(c)) return 1;
+            v = xc_in(c, (int)(c->r[2] & 0xffff), sz);
+            if (xc_wr(c, xc_lin(c, XC_ES, c->r[7] & xc_admask(c)), sz, v)) return 1;
+            xc_adv(c, 7, sz);
+            break;
+        default: /* 0x6e, 0x6f */
+            if (!xc_io_ok(c)) return 1;
+            if (xc_rd(c, xc_lin(c, seg, c->r[6] & xc_admask(c)), sz, &v)) return 1;
+            xc_out(c, (int)(c->r[2] & 0xffff), sz, (uint32_t)v);
+            xc_adv(c, 6, sz);
+            break;
+        }
+        if (!rep) break;
+        xc_set_cnt(c, xc_cnt(c) - 1);
+        if (op == 0xa6 || op == 0xa7 || op == 0xae || op == 0xaf) {
+            int z = xc_cond(c, 4);
+            if (rep == 0xf3 && !z) break;
+            if (rep == 0xf2 && z) break;
+        }
+        if (c->stop) break;
+        /* let long port-string loops be interrupted: resume the instruction later */
+        if (++guard >= 65536 && xc_cnt(c)) {
+            c->ip = c->rip;
+            break;
+        }
+    }
+    return 0;
+}
+
+/* ---- control transfer helpers ---- */
+
+static void xc_jump(xc_cpu *c, uint64_t target, int sz) {
+    if (c->code64) c->ip = sz == 2 ? target & 0xffff : target;
+    else c->ip = target & XC_MASK(sz);
+}
+
+/* IRET of operand size SZ */
+static int xc_iret(xc_cpu *c, int sz) {
+    uint64_t nip, ncs, nfl, nsp = 0, nss = 0, keep;
+    int ncpl, ocpl = c->cpl, was64 = c->code64;
+    if (!(c->cr0 & 1)) {
+        if (xc_peek(c, sz, 0, &nip) || xc_peek(c, sz, (uint64_t)sz, &ncs) || xc_peek(c, sz, 2 * (uint64_t)sz, &nfl)) return 1;
+        xc_set_sp(c, xc_sp(c) + 3 * (uint64_t)sz);
+        xc_flags_eager(c);
+        xc_seg_real(c, XC_CS, (uint16_t)ncs);
+        c->ip = nip & XC_MASK(sz);
+        keep = 0x257fd5ULL & XC_MASK(sz);
+        c->fl = (c->fl & ~keep) | (nfl & keep);
+        return 0;
+    }
+    if (!c->lma) {
+        if (!c->why[0]) snprintf(c->why, sizeof c->why, "32-bit protected-mode IRET not implemented");
+        return xc_gp(c, 0);
+    }
+    if (xc_peek(c, sz, 0, &nip) || xc_peek(c, sz, (uint64_t)sz, &ncs) || xc_peek(c, sz, 2 * (uint64_t)sz, &nfl)) return 1;
+    ncpl = (int)(ncs & 3);
+    if (ncpl < ocpl) return xc_gp(c, (uint32_t)ncs & 0xfffc);
+    if (was64 || ncpl != ocpl) {
+        if (xc_peek(c, sz, 3 * (uint64_t)sz, &nsp) || xc_peek(c, sz, 4 * (uint64_t)sz, &nss)) return 1;
+    }
+    xc_flags_eager(c);
+    if (xc_load_cs(c, (uint16_t)ncs, ncpl)) return 1;
+    keep = 0x257fd5ULL; /* CF PF AF ZF SF TF IF DF OF IOPL NT RF AC ID */
+    if (ocpl > 0) keep &= ~(uint64_t)XC_IOPL;
+    if (ocpl > (int)((c->fl >> 12) & 3)) keep &= ~(uint64_t)XC_IF;
+    keep &= XC_MASK(sz);
+    c->fl = (c->fl & ~keep) | (nfl & keep);
+    if (was64 || ncpl != ocpl) {
+        if ((nss & ~3ULL) == 0) {
+            c->seg[XC_SS].sel = (uint16_t)nss;
+            c->seg[XC_SS].base = 0;
+            c->seg[XC_SS].limit = 0xffffffffu;
+            c->seg[XC_SS].attr = 0x10000 | ((uint32_t)ncpl << 5);
+        } else if (xc_load_seg(c, XC_SS, (uint16_t)nss)) {
+            return 1;
+        }
+        c->r[4] = c->code64 ? nsp : (nsp & 0xffffffffULL);
+    } else {
+        xc_set_sp(c, xc_sp(c) + 3 * (uint64_t)sz);
+    }
+    if (ncpl != ocpl) {
+        /* data segments the new privilege may not use become null */
+        int s;
+        for (s = 0; s < 6; s++) {
+            if (s == XC_CS || s == XC_SS) continue;
+            if (((c->seg[s].attr >> 5) & 3) < (uint32_t)ncpl && (c->seg[s].attr & 0x10) && !((c->seg[s].attr & 0xc) == 0xc)) {
+                c->seg[s].sel = 0;
+                c->seg[s].attr = 0x10000;
+            }
+        }
+    }
+    c->ip = c->code64 ? nip : (nip & 0xffffffffULL);
+    return 0;
+}
+
+/* far return (RETF) of operand size SZ, popping N extra bytes */
+static int xc_retf(xc_cpu *c, int sz, uint64_t n) {
+    uint64_t nip, ncs, nsp, nss;
+    int ncpl;
+    if (xc_peek(c, sz, 0, &nip) || xc_peek(c, sz, (uint64_t)sz, &ncs)) return 1;
+    if (!(c->cr0 & 1)) {
+        xc_set_sp(c, xc_sp(c) + 2 * (uint64_t)sz + n);
+        xc_seg_real(c, XC_CS, (uint16_t)ncs);
+        c->ip = nip & XC_MASK(sz);
+        return 0;
+    }
+    ncpl = (int)(ncs & 3);
+    if (ncpl < c->cpl) return xc_gp(c, (uint32_t)ncs & 0xfffc);
+    if (ncpl != c->cpl) {
+        if (xc_peek(c, sz, 2 * (uint64_t)sz + n, &nsp) || xc_peek(c, sz, 3 * (uint64_t)sz + n, &nss)) return 1;
+        if (xc_load_cs(c, (uint16_t)ncs, ncpl)) return 1;
+        if (xc_load_seg(c, XC_SS, (uint16_t)nss)) return 1;
+        c->r[4] = nsp + n;
+    } else {
+        if (xc_load_cs(c, (uint16_t)ncs, ncpl)) return 1;
+        xc_set_sp(c, xc_sp(c) + 2 * (uint64_t)sz + n);
+    }
+    c->ip = c->code64 ? nip : (nip & XC_MASK(sz));
+    return 0;
+}
+
+/* far JMP/CALL to SEL:OFF (code segments only; no call gates or task switches) */
+static int xc_far(xc_cpu *c, uint16_t sel, uint64_t off, int call, int sz) {
+    uint64_t ocs = c->seg[XC_CS].sel, oip = c->ip;
+    if (!(c->cr0 & 1) || (c->fl & XC_VM)) {
+        if (call && (xc_push(c, sz, ocs) || xc_push(c, sz, oip))) return 1;
+        xc_seg_real(c, XC_CS, sel);
+        c->ip = off & XC_MASK(sz);
+        return 0;
+    }
+    if (call) {
+        uint64_t sp = xc_sp(c);
+        if (xc_push(c, sz, ocs) || xc_push(c, sz, oip)) {
+            xc_set_sp(c, sp);
+            return 1;
+        }
+    }
+    if (xc_load_cs(c, sel, c->cpl)) return 1;
+    c->ip = c->code64 ? off : (off & XC_MASK(sz));
+    return 0;
+}
+
+static int xc_need_cpl0(xc_cpu *c) {
+    if ((c->cr0 & 1) && c->cpl != 0) return xc_gp(c, 0);
+    return 0;
+}
+
+/* SYSCALL / SYSRET (AMD64 vol. 2 section 6.1.1) */
+static int xc_syscall(xc_cpu *c) {
+    uint16_t cs = (uint16_t)((c->star >> 32) & 0xfffc);
+    if (!(c->efer & 1) || !c->lma) return xc_ud(c);
+    xc_flags_eager(c);
+    c->r[1] = c->ip;
+    c->r[11] = c->fl | 2;
+    c->fl &= ~c->sfmask;
+    c->fl &= ~(uint64_t)XC_RF;
+    c->seg[XC_CS].sel = cs;
+    c->seg[XC_CS].base = 0;
+    c->seg[XC_CS].limit = 0xffffffffu;
+    c->seg[XC_CS].attr = 0xa09b;  /* 64-bit code, DPL 0, present, accessed */
+    c->seg[XC_SS].sel = (uint16_t)(cs + 8);
+    c->seg[XC_SS].base = 0;
+    c->seg[XC_SS].limit = 0xffffffffu;
+    c->seg[XC_SS].attr = 0xc093;
+    c->cpl = 0;
+    xc_update_mode(c);
+    c->ip = c->lstar;
+    return 0;
+}
+
+static int xc_sysret(xc_cpu *c) {
+    uint16_t base = (uint16_t)((c->star >> 48) & 0xffff);
+    if (!(c->efer & 1) || !c->lma) return xc_ud(c);
+    if (c->cpl != 0) return xc_gp(c, 0);
+    if (c->d.rex & 8) {
+        if ((uint64_t)((int64_t)(c->r[1] << 16) >> 16) != c->r[1]) return xc_gp(c, 0);
+        c->seg[XC_CS].sel = (uint16_t)((base + 16) | 3);
+        c->seg[XC_CS].attr = 0xa0fb;
+        c->ip = c->r[1];
+    } else {
+        c->seg[XC_CS].sel = (uint16_t)(base | 3);
+        c->seg[XC_CS].attr = 0xc0fb;
+        c->ip = c->r[1] & 0xffffffffULL;
+    }
+    c->seg[XC_CS].base = 0;
+    c->seg[XC_CS].limit = 0xffffffffu;
+    c->seg[XC_SS].sel = (uint16_t)((base + 8) | 3);
+    c->seg[XC_SS].base = 0;
+    c->seg[XC_SS].limit = 0xffffffffu;
+    c->seg[XC_SS].attr = 0xc0f3;
+    c->fl = (c->r[11] & 0x3c7fd7ULL) | 2;
+    c->cc_op = XC_CC_EAGER;
+    c->cpl = 3;
+    xc_update_mode(c);
+    return 0;
+}
+
+/* ---- group instructions ---- */
+
+/* F6/F7 group 3 */
+static int xc_grp3(xc_cpu *c, int sz) {
+    uint64_t v, imm, lo, hi, m = XC_MASK(sz), q, rr;
+    int op = c->d.reg & 7, bits = sz * 8;
+    if (op == 0 || op == 1) {
+        if (xc_imm(c, sz, &imm)) return 1;
+        if (xc_rm_rd(c, sz, &v)) return 1;
+        xc_alu(c, 4, v, imm, sz);
+        return 0;
+    }
+    if (xc_rm_rd(c, sz, &v)) return 1;
+    switch (op) {
+    case 2:
+        return xc_rm_wr(c, sz, ~v & m);
+    case 3:
+        if (xc_rm_wr(c, sz, (0 - v) & m)) return 1;
+        xc_lazy(c, XC_CC_SUB, sz, 0, v, (0 - v) & m);
+        return 0;
+    case 4: { /* MUL */
+        uint64_t a = xc_getr(c, 0, sz);
+        uint32_t f;
+        if (sz == 8) {
+            xc_mul128(a, v, &lo, &hi);
+        } else {
+            uint64_t p = a * v;
+            lo = p & m;
+            hi = (p >> bits) & m;
+        }
+        if (sz == 1) xc_setr(c, 0, 2, (hi << 8) | lo);
+        else {
+            xc_setr(c, 0, sz, lo);
+            xc_setr(c, 2, sz, hi);
+        }
+        f = xc_szp(lo, sz) & ~(uint32_t)XC_ZF;
+        if (hi) f |= XC_CF | XC_OF;
+        xc_set_arith(c, f);
+        return 0;
+    }
+    case 5: { /* IMUL */
+        int64_t a = (int64_t)xc_sext(xc_getr(c, 0, sz), sz), b = (int64_t)xc_sext(v, sz);
+        uint32_t f;
+        int over;
+        if (sz == 8) {
+            uint64_t ua = (uint64_t)a, ub = (uint64_t)b;
+            xc_mul128(ua, ub, &lo, &hi);
+            if (a < 0) hi -= ub;
+            if (b < 0) hi -= ua;
+            over = hi != (uint64_t)((int64_t)lo >> 63);
+        } else {
+            int64_t p = a * b;
+            lo = (uint64_t)p & m;
+            hi = ((uint64_t)p >> bits) & m;
+            over = (int64_t)xc_sext(lo, sz) != p;
+        }
+        if (sz == 1) xc_setr(c, 0, 2, ((hi & 0xff) << 8) | lo);
+        else {
+            xc_setr(c, 0, sz, lo);
+            xc_setr(c, 2, sz, hi);
+        }
+        f = xc_szp(lo, sz) & ~(uint32_t)XC_ZF;
+        if (over) f |= XC_CF | XC_OF;
+        xc_set_arith(c, f);
+        return 0;
+    }
+    case 6: { /* DIV */
+        if (v == 0) return xc_raise(c, XC_V_DE, 0, 0);
+        if (sz == 8) {
+            if (xc_div128(c->r[2], c->r[0], v, &q, &rr)) return xc_raise(c, XC_V_DE, 0, 0);
+        } else {
+            uint64_t n = sz == 1 ? (c->r[0] & 0xffff) : (xc_getr(c, 2, sz) << bits) | xc_getr(c, 0, sz);
+            q = n / v;
+            rr = n % v;
+            if (q > m) return xc_raise(c, XC_V_DE, 0, 0);
+        }
+        if (sz == 1) xc_setr(c, 0, 2, (rr << 8) | q);
+        else {
+            xc_setr(c, 0, sz, q);
+            xc_setr(c, 2, sz, rr);
+        }
+        return 0;
+    }
+    default: { /* IDIV */
+        int64_t dv = (int64_t)xc_sext(v, sz), qq, rem;
+        if (dv == 0) return xc_raise(c, XC_V_DE, 0, 0);
+        if (sz == 8) {
+            uint64_t nh = c->r[2], nl = c->r[0], ad = dv < 0 ? (uint64_t)-dv : (uint64_t)dv, uq, ur;
+            int neg = (int64_t)nh < 0;
+            if (neg) {
+                nl = ~nl + 1;
+                nh = ~nh + (nl == 0);
+            }
+            if (xc_div128(nh, nl, ad, &uq, &ur)) return xc_raise(c, XC_V_DE, 0, 0);
+            if (neg != (dv < 0)) {
+                if (uq > 0x8000000000000000ULL) return xc_raise(c, XC_V_DE, 0, 0);
+                qq = (int64_t)(0 - uq);
+            } else {
+                if (uq > 0x7fffffffffffffffULL) return xc_raise(c, XC_V_DE, 0, 0);
+                qq = (int64_t)uq;
+            }
+            rem = neg ? -(int64_t)ur : (int64_t)ur;
+        } else {
+            int64_t n = sz == 1 ? (int64_t)(int16_t)(c->r[0] & 0xffff)
+                                : (int64_t)xc_sext((xc_getr(c, 2, sz) << bits) | xc_getr(c, 0, sz), sz * 2);
+            int64_t lim = (int64_t)1 << (bits - 1);
+            if (dv == -1 && n == -(int64_t)0x7fffffffffffffffLL - 1) return xc_raise(c, XC_V_DE, 0, 0);
+            qq = n / dv;
+            rem = n % dv;
+            if (qq >= lim || qq < -lim) return xc_raise(c, XC_V_DE, 0, 0);
+        }
+        if (sz == 1) xc_setr(c, 0, 2, (((uint64_t)rem & 0xff) << 8) | ((uint64_t)qq & 0xff));
+        else {
+            xc_setr(c, 0, sz, (uint64_t)qq);
+            xc_setr(c, 2, sz, (uint64_t)rem);
+        }
+        return 0;
+    }
+    }
+}
+
+/* FE/FF groups 4 and 5 */
+static int xc_grp5(xc_cpu *c, int op) {
+    int sz = op == 0xfe ? 1 : c->d.opsz, k = c->d.reg & 7;
+    uint64_t v, r, m;
+    if (k <= 1) {
+        if (xc_rm_rd(c, sz, &v)) return 1;
+        m = XC_MASK(sz);
+        r = k == 0 ? (v + 1) & m : (v - 1) & m;
+        if (xc_rm_wr(c, sz, r)) return 1;
+        xc_lazy(c, k == 0 ? XC_CC_INC : XC_CC_DEC, sz, v, 1, r);
+        return 0;
+    }
+    if (op == 0xfe) return xc_ud(c);
+    switch (k) {
+    case 2: case 4: {
+        int s = c->code64 ? 8 : sz;
+        if (c->code64 && c->d.pfx66) s = 2;
+        if (xc_rm_rd(c, s, &v)) return 1;
+        if (k == 2 && xc_push(c, s, c->ip)) return 1;
+        xc_jump(c, v, s);
+        return 0;
+    }
+    case 3: case 5: {
+        uint64_t sel, la;
+        if (c->d.mod == 3) return xc_ud(c);
+        la = xc_ea_lin(c);
+        if (xc_rd(c, la, sz, &v) || xc_rd(c, la + (uint64_t)sz, 2, &sel)) return 1;
+        return xc_far(c, (uint16_t)sel, v, k == 3, sz);
+    }
+    case 6: {
+        int s = xc_stack_opsz(c);
+        if (xc_rm_rd(c, s, &v)) return 1;
+        return xc_push(c, s, v);
+    }
+    default:
+        return xc_ud(c);
+    }
+}
+
+/* BT/BTS/BTR/BTC: OP 0..3, bit offset from a register (IMM -1) or an immediate */
+static int xc_bt(xc_cpu *c, int op, int sz, int64_t off) {
+    uint64_t v, bit, la;
+    int bits = sz * 8;
+    uint32_t f;
+    if (c->d.mod == 3) {
+        v = xc_getr(c, c->d.rm, sz);
+        bit = (uint64_t)off & (uint64_t)(bits - 1);
+        la = 0;
+    } else {
+        int64_t byteoff = 0;
+        if (off >= 0 || off < 0) {
+            byteoff = (off >> (sz == 8 ? 6 : sz == 4 ? 5 : 4)) * sz;
+        }
+        bit = (uint64_t)off & (uint64_t)(bits - 1);
+        la = xc_ea_lin(c) + (uint64_t)byteoff;
+        if (!c->code64) la &= 0xffffffffULL;
+        if (xc_rd(c, la, sz, &v)) return 1;
+    }
+    xc_flags_eager(c);
+    f = (uint32_t)(c->fl & XC_ARITH & ~(uint64_t)XC_CF);
+    f |= (uint32_t)((v >> bit) & 1);
+    if (op != 0) {
+        if (op == 1) v |= 1ULL << bit;
+        else if (op == 2) v &= ~(1ULL << bit);
+        else v ^= 1ULL << bit;
+        if (c->d.mod == 3) xc_setr(c, c->d.rm, sz, v);
+        else if (xc_wr(c, la, sz, v)) return 1;
+    }
+    xc_set_arith(c, f);
+    return 0;
+}
+
+/* SHLD (DIR 0) / SHRD (DIR 1) */
+static int xc_shd(xc_cpu *c, int dir, int sz, int n) {
+    uint64_t d, s, r, m = XC_MASK(sz);
+    int bits = sz * 8;
+    uint32_t f, cf;
+    n &= sz == 8 ? 63 : 31;
+    if (xc_rm_rd(c, sz, &d)) return 1;
+    if (n == 0) return 0;
+    s = xc_getr(c, c->d.reg, sz);
+    if (sz == 2) {
+        /* 16-bit counts up to 31 shift through the 48-bit value dest:src:dest, as hardware does */
+        uint64_t t = dir == 0 ? (d << 32) | (s << 16) | d : d | (s << 16) | (d << 32);
+        if (dir == 0) {
+            r = (t >> (32 - n)) & m;
+            cf = (uint32_t)((t >> (48 - n)) & 1);
+        } else {
+            r = (t >> n) & m;
+            cf = (uint32_t)((t >> (n - 1)) & 1);
+        }
+    } else if (dir == 0) {
+        r = ((d << n) | (n < bits ? s >> (bits - n) : 0)) & m;
+        cf = (uint32_t)((d >> (bits - n)) & 1);
+    } else {
+        r = ((d >> n) | (n < bits ? s << (bits - n) : 0)) & m;
+        cf = (uint32_t)((d >> (n - 1)) & 1);
+    }
+    if (xc_rm_wr(c, sz, r)) return 1;
+    f = xc_szp(r, sz) | cf;
+    if (((r ^ d) & xc_sbit(sz)) != 0) f |= XC_OF;
+    xc_set_arith(c, f);
+    return 0;
+}
+
+/* load a 64-bit-mode descriptor table register operand (LGDT/LIDT) */
+static int xc_ld_dtr(xc_cpu *c, uint64_t *base, uint32_t *lim) {
+    uint64_t la = xc_ea_lin(c), l, b;
+    if (xc_rd(c, la, 2, &l)) return 1;
+    if (xc_rd(c, la + 2, c->code64 ? 8 : 4, &b)) return 1;
+    if (!c->code64 && c->d.opsz == 2) b &= 0xffffff;
+    *lim = (uint32_t)l;
+    *base = b;
+    return 0;
+}
+
+static int xc_st_dtr(xc_cpu *c, uint64_t base, uint32_t lim) {
+    uint64_t la = xc_ea_lin(c);
+    if (xc_wprobe(c, la, c->code64 ? 10 : 6)) return 1;
+    if (xc_wr(c, la, 2, lim)) return 1;
+    return xc_wr(c, la + 2, c->code64 ? 8 : 4, base);
+}
+
+/* 0F 00: SLDT STR LLDT LTR VERR VERW */
+static int xc_grp6(xc_cpu *c) {
+    int k = c->d.reg & 7;
+    uint64_t v, desc, addr, hi;
+    if (!(c->cr0 & 1) || (c->fl & XC_VM)) return xc_ud(c);
+    switch (k) {
+    case 0: return xc_rm_wr(c, c->d.mod == 3 ? c->d.opsz : 2, c->seg[XC_LDTR].sel);
+    case 1: return xc_rm_wr(c, c->d.mod == 3 ? c->d.opsz : 2, c->seg[XC_TR].sel);
+    case 2: case 3:
+        if (xc_need_cpl0(c)) return 1;
+        if (xc_rm_rd(c, 2, &v)) return 1;
+        if ((v & ~3ULL) == 0) {
+            if (k == 3) return xc_gp(c, 0);
+            c->seg[XC_LDTR].sel = 0;
+            c->seg[XC_LDTR].attr = 0x10000;
+            return 0;
+        }
+        if (v & 4) return xc_gp(c, (uint32_t)v & 0xfffc);
+        if (xc_desc_read(c, (uint16_t)v, &desc, &addr)) return 1;
+        if (!((desc >> 47) & 1)) return xc_raise(c, XC_V_NP, (uint32_t)v & 0xfffc, 1);
+        hi = 0;
+        if (c->lma && xc_rd_sys(c, addr + 8, 8, &hi)) return 1;
+        if (k == 2) {
+            xc_desc_load(&c->seg[XC_LDTR], (uint16_t)v, desc);
+        } else {
+            int type = (int)((desc >> 40) & 0xf);
+            if (type != 9 && type != 1) return xc_gp(c, (uint32_t)v & 0xfffc);
+            desc |= 2ULL << 40; /* busy */
+            if (xc_wr_sys(c, addr, 8, desc)) return 1;
+            xc_desc_load(&c->seg[XC_TR], (uint16_t)v, desc);
+        }
+        if (c->lma) c->seg[k == 2 ? XC_LDTR : XC_TR].base |= (hi & 0xffffffffULL) << 32;
+        return 0;
+    case 4: case 5:
+        if (xc_rm_rd(c, 2, &v)) return 1;
+        xc_flags_eager(c);
+        c->fl &= ~(uint64_t)XC_ZF; /* not readable/writable at this level: keep it simple */
+        if ((v & ~3ULL) != 0 && xc_desc_read(c, (uint16_t)v, &desc, &addr) == 0) {
+            int code = (int)((desc >> 43) & 1), rw = (int)((desc >> 41) & 1);
+            if (((desc >> 44) & 1) && (k == 4 ? (!code || rw) : (!code && rw))) c->fl |= XC_ZF;
+        }
+        c->exc = -1;
+        return 0;
+    default:
+        return xc_ud(c);
+    }
+}
+
+/* 0F 01 */
+static int xc_grp7(xc_cpu *c) {
+    int k = c->d.reg & 7;
+    uint64_t v;
+    if (c->d.mod == 3) {
+        int b = 0xc0 | ((k & 7) << 3) | (c->d.rm & 7);
+        switch (b) {
+        case 0xf8: /* SWAPGS */
+            if (!c->code64) return xc_ud(c);
+            if (xc_need_cpl0(c)) return 1;
+            v = c->seg[XC_GS].base;
+            c->seg[XC_GS].base = c->kgsbase;
+            c->kgsbase = v;
+            return 0;
+        case 0xd0: case 0xd1: case 0xc8: case 0xc9: case 0xca: case 0xcb: case 0xf9: case 0xee: case 0xef:
+            return xc_ud(c);
+        default:
+            if (k == 4) return xc_rm_wr(c, c->d.opsz, c->cr0 & XC_MASK(c->d.opsz));
+            if (k == 6) {
+                if (xc_need_cpl0(c)) return 1;
+                v = xc_getr(c, c->d.rm, 2);
+                return xc_set_cr(c, 0, (c->cr0 & ~0xeULL) | (v & 0xf) | (c->cr0 & 1));
+            }
+            return xc_ud(c);
+        }
+    }
+    switch (k) {
+    case 0: return xc_st_dtr(c, c->gdt_base, c->gdt_lim);
+    case 1: return xc_st_dtr(c, c->idt_base, c->idt_lim);
+    case 2: if (xc_need_cpl0(c)) return 1; return xc_ld_dtr(c, &c->gdt_base, &c->gdt_lim);
+    case 3: if (xc_need_cpl0(c)) return 1; return xc_ld_dtr(c, &c->idt_base, &c->idt_lim);
+    case 4: return xc_rm_wr(c, 2, c->cr0 & 0xffff);
+    case 6:
+        if (xc_need_cpl0(c)) return 1;
+        if (xc_rm_rd(c, 2, &v)) return 1;
+        return xc_set_cr(c, 0, (c->cr0 & ~0xeULL) | (v & 0xf) | (c->cr0 & 1));
+    case 7:
+        if (xc_need_cpl0(c)) return 1;
+        xc_tlb_flush_page(c, xc_ea_lin(c));
+        return 0;
+    default:
+        return xc_ud(c);
+    }
+}
+
+/* CMPXCHG8B / CMPXCHG16B (0F C7 /1) */
+static int xc_cmpxchg8(xc_cpu *c) {
+    uint64_t la, lo, hi;
+    uint32_t f;
+    int sz = (c->d.rex & 8) ? 8 : 4;
+    if (c->d.mod == 3) return xc_ud(c);
+    la = xc_ea_lin(c);
+    if (sz == 8 && (la & 15)) return xc_gp(c, 0);
+    if (xc_wprobe(c, la, sz * 2)) return 1;
+    if (xc_rd(c, la, sz, &lo) || xc_rd(c, la + (uint64_t)sz, sz, &hi)) return 1;
+    xc_flags_eager(c);
+    f = (uint32_t)(c->fl & XC_ARITH & ~(uint64_t)XC_ZF);
+    if (lo == xc_getr(c, 0, sz) && hi == xc_getr(c, 2, sz)) {
+        if (xc_wr(c, la, sz, xc_getr(c, 3, sz)) || xc_wr(c, la + (uint64_t)sz, sz, xc_getr(c, 1, sz))) return 1;
+        f |= XC_ZF;
+    } else {
+        if (xc_wr(c, la, sz, lo) || xc_wr(c, la + (uint64_t)sz, sz, hi)) return 1;
+        xc_setr(c, 0, sz, lo);
+        xc_setr(c, 2, sz, hi);
+    }
+    xc_set_arith(c, f);
+    return 0;
+}
+
+/* BSF/BSR/TZCNT/LZCNT/POPCNT */
+static int xc_bitscan(xc_cpu *c, int op) {
+    uint64_t v;
+    int sz = c->d.opsz, bits = sz * 8, i, n = 0;
+    uint32_t f;
+    if (xc_rm_rd(c, sz, &v)) return 1;
+    xc_flags_eager(c);
+    if (op == 0xb8) {
+        for (i = 0; i < bits; i++) n += (int)((v >> i) & 1);
+        xc_setr(c, c->d.reg, sz, (uint64_t)n);
+        xc_set_arith(c, v ? 0 : XC_ZF);
+        return 0;
+    }
+    f = (uint32_t)(c->fl & XC_ARITH & ~(uint64_t)XC_ZF);
+    if (v == 0) {
+        xc_set_arith(c, f | XC_ZF);
+        return 0;
+    }
+    if (op == 0xbc) {
+        for (i = 0; !((v >> i) & 1); i++) {
+        }
+    } else {
+        for (i = bits - 1; !((v >> i) & 1); i--) {
+        }
+    }
+    xc_setr(c, c->d.reg, sz, (uint64_t)i);
+    xc_set_arith(c, f);
+    return 0;
+}
+
+/* ---- x87 (control and the few data moves compilers emit for integer <-> double) ---- */
+
+/* 80-bit extended <-> double */
+static void xc_f80_from_double(unsigned char *p, double x) {
+    uint64_t bits, mant;
+    int exp, sign, e;
+    memcpy(&bits, &x, 8);
+    sign = (int)(bits >> 63);
+    exp = (int)((bits >> 52) & 0x7ff);
+    mant = bits & 0xfffffffffffffULL;
+    memset(p, 0, 10);
+    if (exp == 0 && mant == 0) {
+        p[9] = (unsigned char)(sign << 7);
+        return;
+    }
+    if (exp == 0x7ff) {
+        e = 0x7fff;
+        mant = (mant << 11) | 0x8000000000000000ULL;
+    } else if (exp == 0) {
+        /* subnormal: normalize */
+        e = 1 - 1023 + 16383;
+        while (!(mant & 0x10000000000000ULL)) {
+            mant <<= 1;
+            e--;
+        }
+        mant <<= 11;
+    } else {
+        e = exp - 1023 + 16383;
+        mant = (mant << 11) | 0x8000000000000000ULL;
+    }
+    xc_st(p, 8, mant);
+    p[8] = (unsigned char)e;
+    p[9] = (unsigned char)((e >> 8) | (sign << 7));
+}
+
+static double xc_f80_to_double(const unsigned char *p) {
+    uint64_t mant = xc_ld(p, 8), bits;
+    int e = p[8] | ((p[9] & 0x7f) << 8), sign = p[9] >> 7, exp;
+    double x;
+    if (e == 0 && mant == 0) {
+        bits = (uint64_t)sign << 63;
+    } else if (e == 0x7fff) {
+        bits = ((uint64_t)sign << 63) | (0x7ffULL << 52) | ((mant << 1) >> 12);
+    } else {
+        exp = e - 16383 + 1023;
+        if (exp >= 0x7ff) bits = ((uint64_t)sign << 63) | (0x7ffULL << 52);
+        else if (exp <= 0) bits = (uint64_t)sign << 63;
+        else bits = ((uint64_t)sign << 63) | ((uint64_t)exp << 52) | ((mant << 1) >> 12);
+    }
+    memcpy(&x, &bits, 8);
+    return x;
+}
+
+static int xc_ftop(xc_cpu *c) { return (c->fp.fsw >> 11) & 7; }
+
+static void xc_fpush(xc_cpu *c, double x) {
+    int top = (xc_ftop(c) - 1) & 7;
+    c->fp.fsw = (uint16_t)((c->fp.fsw & ~0x3800) | (top << 11));
+    xc_f80_from_double(c->fp.regs[top], x);
+    c->fp.ftw = (uint16_t)(c->fp.ftw & ~(3 << (2 * top)));
+}
+
+static double xc_fst(xc_cpu *c, int i) { return xc_f80_to_double(c->fp.regs[(xc_ftop(c) + i) & 7]); }
+
+static void xc_fset(xc_cpu *c, int i, double x) { xc_f80_from_double(c->fp.regs[(xc_ftop(c) + i) & 7], x); }
+
+static void xc_fpop(xc_cpu *c) {
+    int top = xc_ftop(c);
+    c->fp.ftw = (uint16_t)(c->fp.ftw | (3 << (2 * top)));
+    c->fp.fsw = (uint16_t)((c->fp.fsw & ~0x3800) | (((top + 1) & 7) << 11));
+}
+
+static void xc_fninit(xc_cpu *c) {
+    c->fp.fcw = 0x37f;
+    c->fp.fsw = 0;
+    c->fp.ftw = 0xffff;
+}
+
+static int xc_x87(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v, la = 0;
+    int k;
+    double x;
+    if (c->cr0 & 0xc) return xc_raise(c, XC_V_NM, 0, 0); /* EM or TS */
+    if (xc_modrm(c)) return 1;
+    k = d->reg & 7;
+    if (d->mod != 3) la = xc_ea_lin(c);
+    if (d->mod == 3) {
+        int st = d->rm & 7, b = 0xc0 | (k << 3) | st;
+        if (op == 0xdb && b == 0xe3) { xc_fninit(c); return 0; }
+        if (op == 0xdb && b == 0xe2) { c->fp.fsw &= 0x7f00; return 0; }
+        if (op == 0xdf && b == 0xe0) { xc_setr(c, 0, 2, c->fp.fsw); return 0; }
+        if (op == 0xd9 && b == 0xd0) return 0; /* FNOP */
+        if (op == 0xd9 && k == 0) { xc_fpush(c, xc_fst(c, st)); return 0; }      /* FLD st(i) */
+        if (op == 0xdd && k == 3) { xc_fset(c, st, xc_fst(c, 0)); xc_fpop(c); return 0; } /* FSTP st(i) */
+        if (op == 0xdd && k == 2) { xc_fset(c, st, xc_fst(c, 0)); return 0; }   /* FST st(i) */
+        if (op == 0xde && k == 0) { xc_fset(c, st, xc_fst(c, st) + xc_fst(c, 0)); xc_fpop(c); return 0; } /* FADDP */
+        if (op == 0xd8 && k == 0) { xc_fset(c, 0, xc_fst(c, 0) + xc_fst(c, st)); return 0; }
+        if (op == 0xd9 && b == 0xe8) { xc_fpush(c, 1.0); return 0; }
+        if (op == 0xd9 && b == 0xee) { xc_fpush(c, 0.0); return 0; }
+        if (op == 0xd9 && b == 0xe0) { xc_fset(c, 0, -xc_fst(c, 0)); return 0; }
+        if (op == 0xd9 && b == 0xc9) { x = xc_fst(c, 0); xc_fset(c, 0, xc_fst(c, 1)); xc_fset(c, 1, x); return 0; }
+        return xc_unimpl(c, "x87 register form", (op << 8) | b);
+    }
+    switch ((op << 4) | k) {
+    case 0xd95: /* FLDCW */
+        if (xc_rd(c, la, 2, &v)) return 1;
+        c->fp.fcw = (uint16_t)v;
+        return 0;
+    case 0xd97: /* FNSTCW */
+        return xc_wr(c, la, 2, c->fp.fcw);
+    case 0xdd7: /* FNSTSW m16 */
+        return xc_wr(c, la, 2, c->fp.fsw);
+    case 0xd96: /* FNSTENV: 28 bytes, control/status/tag then zeroed pointers */
+        if (xc_wprobe(c, la, 28)) return 1;
+        xc_wr(c, la, 4, c->fp.fcw);
+        xc_wr(c, la + 4, 4, c->fp.fsw);
+        xc_wr(c, la + 8, 4, c->fp.ftw);
+        for (k = 12; k < 28; k += 4) xc_wr(c, la + (uint64_t)k, 4, 0);
+        c->fp.fcw |= 0x3f;
+        return 0;
+    case 0xd94: /* FLDENV */
+        if (xc_rd(c, la, 2, &v)) return 1;
+        c->fp.fcw = (uint16_t)v;
+        if (xc_rd(c, la + 4, 2, &v)) return 1;
+        c->fp.fsw = (uint16_t)v;
+        if (xc_rd(c, la + 8, 2, &v)) return 1;
+        c->fp.ftw = (uint16_t)v;
+        return 0;
+    case 0xdd0: /* FLD m64 */
+        if (xc_rd(c, la, 8, &v)) return 1;
+        memcpy(&x, &v, 8);
+        xc_fpush(c, x);
+        return 0;
+    case 0xd90: { /* FLD m32 */
+        float f;
+        uint32_t w;
+        if (xc_rd(c, la, 4, &v)) return 1;
+        w = (uint32_t)v;
+        memcpy(&f, &w, 4);
+        xc_fpush(c, (double)f);
+        return 0;
+    }
+    case 0xdd2: case 0xdd3: /* FST/FSTP m64 */
+        x = xc_fst(c, 0);
+        memcpy(&v, &x, 8);
+        if (xc_wr(c, la, 8, v)) return 1;
+        if (k == 3) xc_fpop(c);
+        return 0;
+    case 0xd92: case 0xd93: { /* FST/FSTP m32 */
+        float f = (float)xc_fst(c, 0);
+        uint32_t w;
+        memcpy(&w, &f, 4);
+        if (xc_wr(c, la, 4, w)) return 1;
+        if (k == 3) xc_fpop(c);
+        return 0;
+    }
+    case 0xdf5: /* FILD m64 */
+        if (xc_rd(c, la, 8, &v)) return 1;
+        xc_fpush(c, (double)(int64_t)v);
+        return 0;
+    case 0xdb0: /* FILD m32 */
+        if (xc_rd(c, la, 4, &v)) return 1;
+        xc_fpush(c, (double)(int32_t)v);
+        return 0;
+    case 0xdf7: case 0xdb3: case 0xdd1: { /* FISTP m64 / m32, FISTTP m64 */
+        double y = xc_fst(c, 0);
+        int64_t iv = (int64_t)y;
+        if (op == 0xdf) {
+            if (xc_wr(c, la, 8, (uint64_t)iv)) return 1;
+        } else if (op == 0xdb) {
+            if (xc_wr(c, la, 4, (uint64_t)iv)) return 1;
+        } else {
+            if (xc_wr(c, la, 8, (uint64_t)iv)) return 1;
+        }
+        xc_fpop(c);
+        return 0;
+    }
+    case 0xdb5: /* FLD m80 */ {
+        unsigned char t[10];
+        uint64_t lo, hi;
+        if (xc_rd(c, la, 8, &lo) || xc_rd(c, la + 8, 2, &hi)) return 1;
+        xc_st(t, 8, lo);
+        t[8] = (unsigned char)hi;
+        t[9] = (unsigned char)(hi >> 8);
+        xc_fpush(c, xc_f80_to_double(t));
+        return 0;
+    }
+    case 0xdb7: { /* FSTP m80 */
+        unsigned char *t = c->fp.regs[xc_ftop(c)];
+        if (xc_wr(c, la, 8, xc_ld(t, 8)) || xc_wr(c, la + 8, 2, (uint64_t)t[8] | ((uint64_t)t[9] << 8))) return 1;
+        xc_fpop(c);
+        return 0;
+    }
+    case 0xd80: case 0xdc0: /* FADD m32 / m64 */
+        if (xc_rd(c, la, op == 0xdc ? 8 : 4, &v)) return 1;
+        if (op == 0xdc) memcpy(&x, &v, 8);
+        else {
+            float f;
+            uint32_t w = (uint32_t)v;
+            memcpy(&f, &w, 4);
+            x = f;
+        }
+        xc_fset(c, 0, xc_fst(c, 0) + x);
+        return 0;
+    default:
+        return xc_unimpl(c, "x87 memory form", (op << 4) | k);
+    }
+}
+
+/* FXSAVE / FXRSTOR image (512 bytes) */
+static int xc_fxsave(xc_cpu *c, uint64_t la) {
+    int i;
+    uint32_t abr = 0;
+    if (la & 15) return xc_gp(c, 0);
+    if (xc_wprobe(c, la, 512)) return 1;
+    for (i = 0; i < 8; i++)
+        if (((c->fp.ftw >> (2 * i)) & 3) != 3) abr |= 1u << i;
+    xc_wr(c, la, 2, c->fp.fcw);
+    xc_wr(c, la + 2, 2, c->fp.fsw);
+    xc_wr(c, la + 4, 2, abr);
+    xc_wr(c, la + 6, 2, 0);
+    xc_wr(c, la + 8, 8, 0);
+    xc_wr(c, la + 16, 8, 0);
+    xc_wr(c, la + 24, 4, c->fp.mxcsr);
+    xc_wr(c, la + 28, 4, 0xffff);
+    for (i = 0; i < 8; i++) {
+        int phys = (xc_ftop(c) + i) & 7;
+        xc_wr(c, la + 32 + 16 * (uint64_t)i, 8, xc_ld(c->fp.regs[phys], 8));
+        xc_wr(c, la + 40 + 16 * (uint64_t)i, 8, (uint64_t)c->fp.regs[phys][8] | ((uint64_t)c->fp.regs[phys][9] << 8));
+    }
+    for (i = 0; i < 16; i++) {
+        if (i >= 8 && !c->code64) break;
+        xc_wr(c, la + 160 + 16 * (uint64_t)i, 8, c->fp.xmm[i][0]);
+        xc_wr(c, la + 168 + 16 * (uint64_t)i, 8, c->fp.xmm[i][1]);
+    }
+    return 0;
+}
+
+static int xc_fxrstor(xc_cpu *c, uint64_t la) {
+    int i;
+    uint64_t v, w;
+    if (la & 15) return xc_gp(c, 0);
+    if (xc_rd(c, la + 24, 4, &v)) return 1;
+    if (v & 0xffff0000ULL) return xc_gp(c, 0);
+    c->fp.mxcsr = (uint32_t)v;
+    if (xc_rd(c, la, 2, &v)) return 1;
+    c->fp.fcw = (uint16_t)v;
+    if (xc_rd(c, la + 2, 2, &v)) return 1;
+    c->fp.fsw = (uint16_t)v;
+    if (xc_rd(c, la + 4, 1, &v)) return 1;
+    c->fp.ftw = 0;
+    for (i = 0; i < 8; i++)
+        if (!((v >> i) & 1)) c->fp.ftw = (uint16_t)(c->fp.ftw | (3 << (2 * i)));
+    for (i = 0; i < 8; i++) {
+        int phys = (xc_ftop(c) + i) & 7;
+        if (xc_rd(c, la + 32 + 16 * (uint64_t)i, 8, &v) || xc_rd(c, la + 40 + 16 * (uint64_t)i, 2, &w)) return 1;
+        xc_st(c->fp.regs[phys], 8, v);
+        c->fp.regs[phys][8] = (unsigned char)w;
+        c->fp.regs[phys][9] = (unsigned char)(w >> 8);
+    }
+    for (i = 0; i < 16; i++) {
+        if (i >= 8 && !c->code64) break;
+        if (xc_rd(c, la + 160 + 16 * (uint64_t)i, 8, &c->fp.xmm[i][0])) return 1;
+        if (xc_rd(c, la + 168 + 16 * (uint64_t)i, 8, &c->fp.xmm[i][1])) return 1;
+    }
+    return 0;
+}
+
+/* 0F AE group 15 */
+static int xc_grp15(xc_cpu *c) {
+    xc_dec *d = &c->d;
+    int k = d->reg & 7;
+    uint64_t v;
+    if (d->mod == 3) return 0; /* LFENCE / MFENCE / SFENCE */
+    switch (k) {
+    case 0: return xc_fxsave(c, xc_ea_lin(c));
+    case 1: return xc_fxrstor(c, xc_ea_lin(c));
+    case 2:
+        if (xc_rd(c, xc_ea_lin(c), 4, &v)) return 1;
+        if (v & 0xffff0000ULL) return xc_gp(c, 0);
+        c->fp.mxcsr = (uint32_t)v;
+        return 0;
+    case 3: return xc_wr(c, xc_ea_lin(c), 4, c->fp.mxcsr);
+    case 7: /* CLFLUSH */
+        {
+            uint64_t t;
+            return xc_rd(c, xc_ea_lin(c), 1, &t);
+        }
+    default:
+        return xc_unimpl(c, "0f ae", 0xae00 | (k << 3));
+    }
+}
+
+/* ---- SSE / SSE2 ---- */
+
+/* 128-bit operand from xmm r/m: 16 bytes into V[2]; ALIGN 1 checks 16-byte alignment */
+static int xc_xrm_rd(xc_cpu *c, uint64_t *v, int n) {
+    xc_dec *d = &c->d;
+    uint64_t la;
+    if (d->mod == 3) {
+        v[0] = c->fp.xmm[d->rm][0];
+        v[1] = c->fp.xmm[d->rm][1];
+        return 0;
+    }
+    la = xc_ea_lin(c);
+    v[1] = 0;
+    if (n <= 8) return xc_rd(c, la, n, &v[0]);
+    if (xc_rd(c, la, 8, &v[0])) return 1;
+    return xc_rd(c, la + 8, 8, &v[1]);
+}
+
+static int xc_xrm_wr(xc_cpu *c, const uint64_t *v, int n) {
+    xc_dec *d = &c->d;
+    uint64_t la;
+    if (d->mod == 3) {
+        c->fp.xmm[d->rm][0] = v[0];
+        if (n == 16) c->fp.xmm[d->rm][1] = v[1];
+        else if (n == 4) c->fp.xmm[d->rm][0] = (c->fp.xmm[d->rm][0] & ~0xffffffffULL) | (v[0] & 0xffffffffULL);
+        return 0;
+    }
+    la = xc_ea_lin(c);
+    if (n <= 8) return xc_wr(c, la, n, v[0]);
+    if (xc_wprobe(c, la, 16)) return 1;
+    if (xc_wr(c, la, 8, v[0])) return 1;
+    return xc_wr(c, la + 8, 8, v[1]);
+}
+
+static double xc_d(uint64_t v) {
+    double x;
+    memcpy(&x, &v, 8);
+    return x;
+}
+
+static uint64_t xc_du(double x) {
+    uint64_t v;
+    memcpy(&v, &x, 8);
+    return v;
+}
+
+static float xc_f(uint64_t v) {
+    float x;
+    uint32_t w = (uint32_t)v;
+    memcpy(&x, &w, 4);
+    return x;
+}
+
+static uint64_t xc_fu(float x) {
+    uint32_t w;
+    memcpy(&w, &x, 4);
+    return w;
+}
+
+/* scalar/packed float arithmetic: K 0 add 1 mul 4 sub 5 min 6 div 7 max 3 sqrt(handled outside) */
+static double xc_farith(int k, double a, double b) {
+    switch (k) {
+    case 0: return a + b;
+    case 1: return a * b;
+    case 4: return a - b;
+    case 5: return a < b ? a : b;
+    case 6: return a / b;
+    default: return a > b ? a : b;
+    }
+}
+
+static unsigned char *xc_xb(xc_cpu *c, int r) { return (unsigned char *)c->fp.xmm[r]; }
+
+/* packed integer element op: element size ES (1,2,4,8), K selects the op */
+static uint64_t xc_pel(int k, uint64_t a, uint64_t b, int es) {
+    uint64_t m = XC_MASK(es);
+    int64_t sa = (int64_t)xc_sext(a, es), sb = (int64_t)xc_sext(b, es), t;
+    switch (k) {
+    case 0: return (a + b) & m;                 /* padd */
+    case 1: return (a - b) & m;                 /* psub */
+    case 2: return a == b ? m : 0;              /* pcmpeq */
+    case 3: return sa > sb ? m : 0;             /* pcmpgt */
+    case 4: return a < b ? a : b;               /* pminu */
+    case 5: return a > b ? a : b;               /* pmaxu */
+    case 6: return (uint64_t)(sa < sb ? sa : sb) & m; /* pmins */
+    case 7: return (uint64_t)(sa > sb ? sa : sb) & m; /* pmaxs */
+    case 8: t = (int64_t)(a + b); return (uint64_t)t > m ? m : (uint64_t)t; /* paddus */
+    case 9: return a > b ? a - b : 0;           /* psubus */
+    case 10: t = sa + sb; if (t > (int64_t)(m >> 1)) t = (int64_t)(m >> 1); if (t < -(int64_t)(m >> 1) - 1) t = -(int64_t)(m >> 1) - 1; return (uint64_t)t & m; /* padds */
+    case 11: t = sa - sb; if (t > (int64_t)(m >> 1)) t = (int64_t)(m >> 1); if (t < -(int64_t)(m >> 1) - 1) t = -(int64_t)(m >> 1) - 1; return (uint64_t)t & m; /* psubs */
+    case 12: return (a + b + 1) >> 1;           /* pavg */
+    case 13: return ((uint64_t)(sa * sb) >> (es * 8)) & m; /* pmulhw */
+    case 14: return ((a * b) >> (es * 8)) & m;  /* pmulhuw */
+    default: return (uint64_t)(sa * sb) & m;    /* pmullw */
+    }
+}
+
+static void xc_pmap(xc_cpu *c, int dst, const uint64_t *src, int k, int es) {
+    unsigned char *a = xc_xb(c, dst);
+    const unsigned char *b = (const unsigned char *)src;
+    int i;
+    for (i = 0; i < 16; i += es) xc_st(a + i, es, xc_pel(k, xc_ld(a + i, es), xc_ld(b + i, es), es));
+}
+
+/* PSRL/PSRA/PSLL by N for element size ES: K 2 srl, 4 sra, 6 sll */
+static void xc_pshift(xc_cpu *c, int r, int k, uint64_t n, int es) {
+    unsigned char *a = xc_xb(c, r);
+    int i, bits = es * 8;
+    for (i = 0; i < 16; i += es) {
+        uint64_t v = xc_ld(a + i, es);
+        if (k == 2) v = n >= (uint64_t)bits ? 0 : v >> n;
+        else if (k == 6) v = n >= (uint64_t)bits ? 0 : (v << n) & XC_MASK(es);
+        else v = (uint64_t)((int64_t)xc_sext(v, es) >> (n >= (uint64_t)bits ? bits - 1 : (int)n)) & XC_MASK(es);
+        xc_st(a + i, es, v);
+    }
+}
+
+/* pack with saturation: K 0 packsswb, 1 packuswb, 2 packssdw */
+static void xc_pack(xc_cpu *c, int dst, const uint64_t *src, int k) {
+    unsigned char out[16];
+    const unsigned char *a = xc_xb(c, dst), *b = (const unsigned char *)src;
+    int i, es = k == 2 ? 4 : 2, n = 16 / es;
+    for (i = 0; i < 2 * n; i++) {
+        int64_t v = (int64_t)xc_sext(xc_ld(i < n ? a + i * es : b + (i - n) * es, es), es);
+        if (k == 0) { if (v > 127) v = 127; if (v < -128) v = -128; out[i] = (unsigned char)v; }
+        else if (k == 1) { if (v > 255) v = 255; if (v < 0) v = 0; out[i] = (unsigned char)v; }
+        else { if (v > 32767) v = 32767; if (v < -32768) v = -32768; xc_st(out + 2 * i, 2, (uint64_t)v); }
+    }
+    memcpy(xc_xb(c, dst), out, 16);
+}
+
+/* unpack low (HI 0) or high (HI 1) elements of size ES interleaved */
+static void xc_unpack(xc_cpu *c, int dst, const uint64_t *src, int es, int hi) {
+    unsigned char out[16];
+    const unsigned char *a = xc_xb(c, dst), *b = (const unsigned char *)src;
+    int i, n = 8 / es, off = hi ? 8 : 0;
+    for (i = 0; i < n; i++) {
+        memcpy(out + 2 * i * es, a + off + i * es, (size_t)es);
+        memcpy(out + (2 * i + 1) * es, b + off + i * es, (size_t)es);
+    }
+    memcpy(xc_xb(c, dst), out, 16);
+}
+
+static int xc_comis(xc_cpu *c, double a, double b) {
+    uint32_t f;
+    if (a != a || b != b) f = XC_ZF | XC_PF | XC_CF;
+    else if (a < b) f = XC_CF;
+    else if (a > b) f = 0;
+    else f = XC_ZF;
+    xc_set_arith(c, f);
+    return 0;
+}
+
+static int64_t xc_cvt_i(xc_cpu *c, double x, int sz, int trunc) {
+    double lim = sz == 8 ? 9223372036854775808.0 : 2147483648.0;
+    double r;
+    if (x != x || x >= lim || x < -lim) return sz == 8 ? (int64_t)0x8000000000000000ULL : (int64_t)(int32_t)0x80000000;
+    if (trunc) return (int64_t)x;
+    /* round to nearest even (MXCSR.RC 00) or by the mode */
+    switch ((c->fp.mxcsr >> 13) & 3) {
+    case 1: r = floor(x); break;
+    case 2: r = ceil(x); break;
+    case 3: r = x < 0 ? ceil(x) : floor(x); break;
+    default:
+        r = floor(x + 0.5);
+        if (r - x == 0.5 && ((int64_t)r & 1)) r -= 1.0;
+        break;
+    }
+    return (int64_t)r;
+}
+
+static int xc_sse(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    int pfx = d->rep ? d->rep : (d->pfx66 ? 0x66 : 0), dst, i, k;
+    uint64_t s[2], t[2], imm, v;
+    if (c->cr0 & 4) return xc_ud(c);  /* EM */
+    if (c->cr0 & 8) return xc_raise(c, XC_V_NM, 0, 0); /* TS */
+    if (xc_modrm(c)) return 1;
+    dst = d->reg;
+    switch (op) {
+    case 0x10: /* movups/movupd/movss/movsd load */
+        if (pfx == 0xf3) {
+            if (xc_xrm_rd(c, s, 4)) return 1;
+            if (d->mod == 3) c->fp.xmm[dst][0] = (c->fp.xmm[dst][0] & ~0xffffffffULL) | (s[0] & 0xffffffffULL);
+            else { c->fp.xmm[dst][0] = s[0] & 0xffffffffULL; c->fp.xmm[dst][1] = 0; }
+            return 0;
+        }
+        if (pfx == 0xf2) {
+            if (xc_xrm_rd(c, s, 8)) return 1;
+            c->fp.xmm[dst][0] = s[0];
+            if (d->mod != 3) c->fp.xmm[dst][1] = 0;
+            return 0;
+        }
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        c->fp.xmm[dst][0] = s[0];
+        c->fp.xmm[dst][1] = s[1];
+        return 0;
+    case 0x11:
+        if (pfx == 0xf3) return xc_xrm_wr(c, c->fp.xmm[dst], 4);
+        if (pfx == 0xf2) return xc_xrm_wr(c, c->fp.xmm[dst], 8);
+        return xc_xrm_wr(c, c->fp.xmm[dst], 16);
+    case 0x12: case 0x13: /* movlps/movlpd, movhlps */
+        if (op == 0x13) return xc_xrm_wr(c, c->fp.xmm[dst], 8);
+        if (d->mod == 3) c->fp.xmm[dst][0] = c->fp.xmm[d->rm][1];
+        else {
+            if (xc_xrm_rd(c, s, 8)) return 1;
+            c->fp.xmm[dst][0] = s[0];
+        }
+        return 0;
+    case 0x16: case 0x17: /* movhps/movhpd, movlhps */
+        if (op == 0x17) {
+            t[0] = c->fp.xmm[dst][1];
+            return xc_xrm_wr(c, t, 8);
+        }
+        if (d->mod == 3) c->fp.xmm[dst][1] = c->fp.xmm[d->rm][0];
+        else {
+            if (xc_xrm_rd(c, s, 8)) return 1;
+            c->fp.xmm[dst][1] = s[0];
+        }
+        return 0;
+    case 0x14: case 0x15:
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        xc_unpack(c, dst, s, pfx == 0x66 ? 8 : 4, op == 0x15);
+        return 0;
+    case 0x28: case 0x6f: case 0x7f: case 0x29:
+        if (op == 0x6f && pfx == 0) return xc_unimpl(c, "mmx", op);
+        if (op == 0x7f && pfx == 0) return xc_unimpl(c, "mmx", op);
+        if (op == 0x28 || op == 0x6f) {
+            if (xc_xrm_rd(c, s, 16)) return 1;
+            c->fp.xmm[dst][0] = s[0];
+            c->fp.xmm[dst][1] = s[1];
+            return 0;
+        }
+        return xc_xrm_wr(c, c->fp.xmm[dst], 16);
+    case 0x2b: case 0xe7: /* movntps / movntdq */
+        if (d->mod == 3) return xc_ud(c);
+        return xc_xrm_wr(c, c->fp.xmm[dst], 16);
+    case 0x2a: { /* cvtsi2ss / cvtsi2sd */
+        int sz = (d->rex & 8) ? 8 : 4;
+        if (pfx != 0xf3 && pfx != 0xf2) return xc_unimpl(c, "cvtpi2ps", op);
+        if (xc_rm_rd(c, sz, &v)) return 1;
+        if (pfx == 0xf2) c->fp.xmm[dst][0] = xc_du((double)(int64_t)xc_sext(v, sz));
+        else c->fp.xmm[dst][0] = (c->fp.xmm[dst][0] & ~0xffffffffULL) | xc_fu((float)(int64_t)xc_sext(v, sz));
+        return 0;
+    }
+    case 0x2c: case 0x2d: { /* cvtt / cvt ss|sd to si */
+        int sz = (d->rex & 8) ? 8 : 4;
+        double x;
+        if (pfx != 0xf3 && pfx != 0xf2) return xc_unimpl(c, "cvtps2pi", op);
+        if (xc_xrm_rd(c, s, pfx == 0xf2 ? 8 : 4)) return 1;
+        x = pfx == 0xf2 ? xc_d(s[0]) : (double)xc_f(s[0]);
+        xc_setr(c, dst, sz, (uint64_t)xc_cvt_i(c, x, sz, op == 0x2c));
+        return 0;
+    }
+    case 0x2e: case 0x2f:
+        if (pfx == 0x66) {
+            if (xc_xrm_rd(c, s, 8)) return 1;
+            return xc_comis(c, xc_d(c->fp.xmm[dst][0]), xc_d(s[0]));
+        }
+        if (xc_xrm_rd(c, s, 4)) return 1;
+        return xc_comis(c, (double)xc_f(c->fp.xmm[dst][0]), (double)xc_f(s[0]));
+    case 0x50: { /* movmskps/pd */
+        uint64_t m = 0;
+        if (d->mod != 3) return xc_ud(c);
+        if (pfx == 0x66) m = (c->fp.xmm[d->rm][0] >> 63) | ((c->fp.xmm[d->rm][1] >> 63) << 1);
+        else
+            for (i = 0; i < 4; i++) m |= ((xc_ld(xc_xb(c, d->rm) + 4 * i, 4) >> 31) & 1) << i;
+        xc_setr(c, dst, 4, m);
+        return 0;
+    }
+    case 0x51: case 0x58: case 0x59: case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
+        k = op - 0x58;
+        if (pfx == 0xf2 || pfx == 0xf3) {
+            if (xc_xrm_rd(c, s, pfx == 0xf2 ? 8 : 4)) return 1;
+            if (pfx == 0xf2) {
+                double a = xc_d(c->fp.xmm[dst][0]), b = xc_d(s[0]);
+                c->fp.xmm[dst][0] = xc_du(op == 0x51 ? sqrt(b) : xc_farith(k, a, b));
+            } else {
+                float a = xc_f(c->fp.xmm[dst][0]), b = xc_f(s[0]);
+                float rr = op == 0x51 ? (float)sqrt((double)b) : (float)xc_farith(k, (double)a, (double)b);
+                c->fp.xmm[dst][0] = (c->fp.xmm[dst][0] & ~0xffffffffULL) | xc_fu(rr);
+            }
+            return 0;
+        }
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        if (pfx == 0x66) {
+            for (i = 0; i < 2; i++)
+                c->fp.xmm[dst][i] = xc_du(op == 0x51 ? sqrt(xc_d(s[i])) : xc_farith(k, xc_d(c->fp.xmm[dst][i]), xc_d(s[i])));
+        } else {
+            unsigned char *a = xc_xb(c, dst), *b = (unsigned char *)s;
+            for (i = 0; i < 16; i += 4) {
+                float x = xc_f(xc_ld(a + i, 4)), y = xc_f(xc_ld(b + i, 4));
+                float rr = op == 0x51 ? (float)sqrt((double)y) : (float)xc_farith(k, (double)x, (double)y);
+                xc_st(a + i, 4, xc_fu(rr));
+            }
+        }
+        return 0;
+    }
+    case 0x54: case 0x55: case 0x56: case 0x57: case 0xdb: case 0xdf: case 0xeb: case 0xef:
+        if (pfx == 0 && op >= 0xd0) return xc_unimpl(c, "mmx", op);
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        for (i = 0; i < 2; i++) {
+            uint64_t a = c->fp.xmm[dst][i];
+            if (op == 0x54 || op == 0xdb) a &= s[i];
+            else if (op == 0x55 || op == 0xdf) a = ~a & s[i];
+            else if (op == 0x56 || op == 0xeb) a |= s[i];
+            else a ^= s[i];
+            c->fp.xmm[dst][i] = a;
+        }
+        return 0;
+    case 0x5a: /* cvtss2sd / cvtsd2ss / cvtps2pd / cvtpd2ps */
+        if (pfx == 0xf3) {
+            if (xc_xrm_rd(c, s, 4)) return 1;
+            c->fp.xmm[dst][0] = xc_du((double)xc_f(s[0]));
+            return 0;
+        }
+        if (pfx == 0xf2) {
+            if (xc_xrm_rd(c, s, 8)) return 1;
+            c->fp.xmm[dst][0] = (c->fp.xmm[dst][0] & ~0xffffffffULL) | xc_fu((float)xc_d(s[0]));
+            return 0;
+        }
+        if (pfx == 0x66) {
+            if (xc_xrm_rd(c, s, 16)) return 1;
+            c->fp.xmm[dst][0] = xc_fu((float)xc_d(s[0])) | (xc_fu((float)xc_d(s[1])) << 32);
+            c->fp.xmm[dst][1] = 0;
+            return 0;
+        }
+        if (xc_xrm_rd(c, s, 8)) return 1;
+        c->fp.xmm[dst][0] = xc_du((double)xc_f(s[0]));
+        c->fp.xmm[dst][1] = xc_du((double)xc_f(s[0] >> 32));
+        return 0;
+    case 0xe6: /* cvttpd2dq (66) / cvtdq2pd (F3) / cvtpd2dq (F2) */
+        if (xc_xrm_rd(c, s, pfx == 0xf3 ? 8 : 16)) return 1;
+        if (pfx == 0xf3) {
+            c->fp.xmm[dst][0] = xc_du((double)(int32_t)s[0]);
+            c->fp.xmm[dst][1] = xc_du((double)(int32_t)(s[0] >> 32));
+        } else if (pfx == 0x66 || pfx == 0xf2) {
+            c->fp.xmm[dst][0] = ((uint64_t)xc_cvt_i(c, xc_d(s[0]), 4, pfx == 0x66) & 0xffffffffULL) |
+                             ((uint64_t)xc_cvt_i(c, xc_d(s[1]), 4, pfx == 0x66) << 32);
+            c->fp.xmm[dst][1] = 0;
+        } else {
+            return xc_ud(c);
+        }
+        return 0;
+    case 0x5b: /* cvtdq2ps (none) / cvtps2dq (66) / cvttps2dq (F3) */
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        for (i = 0; i < 4; i++) {
+            uint64_t e = xc_ld((unsigned char *)s + 4 * i, 4);
+            if (pfx == 0) e = xc_fu((float)(int32_t)e);
+            else e = (uint64_t)xc_cvt_i(c, (double)xc_f(e), 4, pfx == 0xf3) & 0xffffffffULL;
+            xc_st(xc_xb(c, dst) + 4 * i, 4, e);
+        }
+        return 0;
+    case 0x6e: /* movd/movq xmm, r/m */
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        if (xc_rm_rd(c, (d->rex & 8) ? 8 : 4, &v)) return 1;
+        c->fp.xmm[dst][0] = v;
+        c->fp.xmm[dst][1] = 0;
+        return 0;
+    case 0x7e:
+        if (pfx == 0xf3) { /* movq xmm, xmm/m64 */
+            if (xc_xrm_rd(c, s, 8)) return 1;
+            c->fp.xmm[dst][0] = s[0];
+            c->fp.xmm[dst][1] = 0;
+            return 0;
+        }
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        return xc_rm_wr(c, (d->rex & 8) ? 8 : 4, c->fp.xmm[dst][0]);
+    case 0xd6: /* movq xmm/m64, xmm */
+        if (pfx != 0x66) return xc_unimpl(c, "movq2dq", op);
+        if (d->mod == 3) {
+            c->fp.xmm[d->rm][0] = c->fp.xmm[dst][0];
+            c->fp.xmm[d->rm][1] = 0;
+            return 0;
+        }
+        return xc_xrm_wr(c, c->fp.xmm[dst], 8);
+    case 0x70: /* pshufd / pshuflw / pshufhw */
+        if (pfx == 0) return xc_unimpl(c, "mmx", op);
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        if (XC_F8(c, imm)) return 1;
+        {
+            unsigned char out[16], *b = (unsigned char *)s;
+            memcpy(out, b, 16);
+            if (pfx == 0x66)
+                for (i = 0; i < 4; i++) memcpy(out + 4 * i, b + 4 * ((imm >> (2 * i)) & 3), 4);
+            else if (pfx == 0xf2)
+                for (i = 0; i < 4; i++) memcpy(out + 2 * i, b + 2 * ((imm >> (2 * i)) & 3), 2);
+            else
+                for (i = 0; i < 4; i++) memcpy(out + 8 + 2 * i, b + 8 + 2 * ((imm >> (2 * i)) & 3), 2);
+            memcpy(xc_xb(c, dst), out, 16);
+        }
+        return 0;
+    case 0x71: case 0x72: case 0x73: {
+        int es = op == 0x71 ? 2 : op == 0x72 ? 4 : 8;
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        if (XC_F8(c, imm)) return 1;
+        k = d->reg & 7;
+        if (op == 0x73 && (k == 3 || k == 7)) {
+            unsigned char out[16], *a = xc_xb(c, d->rm);
+            int n = imm > 16 ? 16 : (int)imm;
+            memset(out, 0, 16);
+            if (k == 3) memcpy(out, a + n, (size_t)(16 - n));
+            else memcpy(out + n, a, (size_t)(16 - n));
+            memcpy(a, out, 16);
+            return 0;
+        }
+        if (k != 2 && k != 4 && k != 6) return xc_ud(c);
+        xc_pshift(c, d->rm, k, imm, es);
+        return 0;
+    }
+    case 0xc2: { /* cmpps/pd/ss/sd */
+        int n, es = (pfx == 0x66 || pfx == 0xf2) ? 8 : 4;
+        n = (pfx == 0xf2 || pfx == 0xf3) ? 1 : 16 / es;
+        if (xc_xrm_rd(c, s, pfx == 0xf2 ? 8 : pfx == 0xf3 ? 4 : 16)) return 1;
+        if (XC_F8(c, imm)) return 1;
+        for (i = 0; i < n; i++) {
+            double a = es == 8 ? xc_d(c->fp.xmm[dst][i]) : (double)xc_f(xc_ld(xc_xb(c, dst) + 4 * i, 4));
+            double b = es == 8 ? xc_d(s[i]) : (double)xc_f(xc_ld((unsigned char *)s + 4 * i, 4));
+            int un = a != a || b != b, res;
+            switch (imm & 7) {
+            case 0: res = !un && a == b; break;
+            case 1: res = !un && a < b; break;
+            case 2: res = !un && a <= b; break;
+            case 3: res = un; break;
+            case 4: res = un || a != b; break;
+            case 5: res = un || !(a < b); break;
+            case 6: res = un || !(a <= b); break;
+            default: res = !un; break;
+            }
+            xc_st(xc_xb(c, dst) + es * i, es, res ? XC_MASK(es) : 0);
+        }
+        return 0;
+    }
+    case 0xc6: /* shufps / shufpd */
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        if (XC_F8(c, imm)) return 1;
+        if (pfx == 0x66) {
+            t[0] = c->fp.xmm[dst][imm & 1];
+            t[1] = s[(imm >> 1) & 1];
+        } else {
+            unsigned char *a = xc_xb(c, dst), *b = (unsigned char *)s, out[16];
+            memcpy(out, a + 4 * (imm & 3), 4);
+            memcpy(out + 4, a + 4 * ((imm >> 2) & 3), 4);
+            memcpy(out + 8, b + 4 * ((imm >> 4) & 3), 4);
+            memcpy(out + 12, b + 4 * ((imm >> 6) & 3), 4);
+            memcpy(t, out, 16);
+        }
+        c->fp.xmm[dst][0] = t[0];
+        c->fp.xmm[dst][1] = t[1];
+        return 0;
+    case 0xc4: /* pinsrw */
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        if (xc_rm_rd(c, 2, &v)) return 1;
+        if (XC_F8(c, imm)) return 1;
+        xc_st(xc_xb(c, dst) + 2 * (imm & 7), 2, v);
+        return 0;
+    case 0xc5: /* pextrw */
+        if (pfx != 0x66 || d->mod != 3) return xc_unimpl(c, "mmx", op);
+        if (XC_F8(c, imm)) return 1;
+        xc_setr(c, dst, 4, xc_ld(xc_xb(c, d->rm) + 2 * (imm & 7), 2));
+        return 0;
+    case 0xd7: { /* pmovmskb */
+        uint64_t m = 0;
+        if (pfx != 0x66 || d->mod != 3) return xc_unimpl(c, "mmx", op);
+        for (i = 0; i < 16; i++) m |= (uint64_t)(xc_xb(c, d->rm)[i] >> 7) << i;
+        xc_setr(c, dst, 4, m);
+        return 0;
+    }
+    case 0xf4: /* pmuludq */
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        c->fp.xmm[dst][0] = (c->fp.xmm[dst][0] & 0xffffffffULL) * (s[0] & 0xffffffffULL);
+        c->fp.xmm[dst][1] = (c->fp.xmm[dst][1] & 0xffffffffULL) * (s[1] & 0xffffffffULL);
+        return 0;
+    case 0xf5: /* pmaddwd */
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        {
+            unsigned char *a = xc_xb(c, dst), *b = (unsigned char *)s;
+            for (i = 0; i < 4; i++) {
+                int64_t p = (int64_t)(int16_t)xc_ld(a + 4 * i, 2) * (int16_t)xc_ld(b + 4 * i, 2) +
+                            (int64_t)(int16_t)xc_ld(a + 4 * i + 2, 2) * (int16_t)xc_ld(b + 4 * i + 2, 2);
+                xc_st(a + 4 * i, 4, (uint64_t)p);
+            }
+        }
+        return 0;
+    case 0xf6: /* psadbw */
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        {
+            unsigned char *a = xc_xb(c, dst), *b = (unsigned char *)s;
+            uint64_t sum[2] = {0, 0};
+            for (i = 0; i < 16; i++) sum[i >> 3] += (uint64_t)(a[i] > b[i] ? a[i] - b[i] : b[i] - a[i]);
+            c->fp.xmm[dst][0] = sum[0];
+            c->fp.xmm[dst][1] = sum[1];
+        }
+        return 0;
+    case 0xd1: case 0xd2: case 0xd3: case 0xe1: case 0xe2: case 0xf1: case 0xf2: case 0xf3: {
+        int es = 2 << ((op & 3) - 1);
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        xc_pshift(c, dst, op >= 0xf0 ? 6 : op >= 0xe0 ? 4 : 2, s[0], es);
+        return 0;
+    }
+    default:
+        break;
+    }
+    /* table-driven packed integer ops (66 prefix) */
+    {
+        int es = 0;
+        k = -1;
+        switch (op) {
+        case 0x60: case 0x61: case 0x62: case 0x6c: case 0x68: case 0x69: case 0x6a: case 0x6d:
+        case 0x63: case 0x67: case 0x6b:
+            if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+            if (xc_xrm_rd(c, s, 16)) return 1;
+            if (op == 0x63) xc_pack(c, dst, s, 0);
+            else if (op == 0x67) xc_pack(c, dst, s, 1);
+            else if (op == 0x6b) xc_pack(c, dst, s, 2);
+            else if (op <= 0x62) xc_unpack(c, dst, s, 1 << (op - 0x60), 0);
+            else if (op == 0x6c) xc_unpack(c, dst, s, 8, 0);
+            else if (op == 0x6d) xc_unpack(c, dst, s, 8, 1);
+            else xc_unpack(c, dst, s, 1 << (op - 0x68), 1);
+            return 0;
+        case 0x64: k = 3; es = 1; break;
+        case 0x65: k = 3; es = 2; break;
+        case 0x66: k = 3; es = 4; break;
+        case 0x74: k = 2; es = 1; break;
+        case 0x75: k = 2; es = 2; break;
+        case 0x76: k = 2; es = 4; break;
+        case 0xd4: k = 0; es = 8; break;
+        case 0xd5: k = 15; es = 2; break;
+        case 0xd8: k = 9; es = 1; break;
+        case 0xd9: k = 9; es = 2; break;
+        case 0xda: k = 4; es = 1; break;
+        case 0xdc: k = 8; es = 1; break;
+        case 0xdd: k = 8; es = 2; break;
+        case 0xde: k = 5; es = 1; break;
+        case 0xe0: k = 12; es = 1; break;
+        case 0xe3: k = 12; es = 2; break;
+        case 0xe4: k = 14; es = 2; break;
+        case 0xe5: k = 13; es = 2; break;
+        case 0xe8: k = 11; es = 1; break;
+        case 0xe9: k = 11; es = 2; break;
+        case 0xea: k = 6; es = 2; break;
+        case 0xec: k = 10; es = 1; break;
+        case 0xed: k = 10; es = 2; break;
+        case 0xee: k = 7; es = 2; break;
+        case 0xf8: k = 1; es = 1; break;
+        case 0xf9: k = 1; es = 2; break;
+        case 0xfa: k = 1; es = 4; break;
+        case 0xfb: k = 1; es = 8; break;
+        case 0xfc: k = 0; es = 1; break;
+        case 0xfd: k = 0; es = 2; break;
+        case 0xfe: k = 0; es = 4; break;
+        default: break;
+        }
+        if (k < 0) return xc_unimpl(c, "sse 0f", op);
+        if (pfx != 0x66) return xc_unimpl(c, "mmx", op);
+        if (xc_xrm_rd(c, s, 16)) return 1;
+        xc_pmap(c, dst, s, k, es);
+        return 0;
+    }
+}
+
+/* ---- one-byte opcodes ---- */
+
+typedef int (*xc_op_fn)(xc_cpu *c, int op);
+static xc_op_fn xc_tab1[256], xc_tab2[256];
+
+static int xc_o_alu(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t a, b, r, imm;
+    int sz, alu = op >> 3, form = op & 7;
+    sz = (form & 1) ? d->opsz : 1;
+    if (form < 4) {
+        if (xc_modrm(c)) return 1;
+        if (form < 2) {
+            if (d->mod != 3) {
+                uint64_t la = xc_ea_lin(c);
+                if (xc_rd(c, la, sz, &a)) return 1;
+                r = xc_alu(c, alu, a, xc_getr(c, d->reg, sz), sz);
+                if (alu != 7) return xc_wr(c, la, sz, r);
+                return 0;
+            }
+            a = xc_getr(c, d->rm, sz);
+            r = xc_alu(c, alu, a, xc_getr(c, d->reg, sz), sz);
+            if (alu != 7) xc_setr(c, d->rm, sz, r);
+            return 0;
+        }
+        if (xc_rm_rd(c, sz, &b)) return 1;
+        r = xc_alu(c, alu, xc_getr(c, d->reg, sz), b, sz);
+        if (alu != 7) xc_setr(c, d->reg, sz, r);
+        return 0;
+    }
+    if (xc_imm(c, sz, &imm)) return 1;
+    r = xc_alu(c, alu, xc_getr(c, 0, sz), imm, sz);
+    if (alu != 7) xc_setr(c, 0, sz, r);
+    return 0;
+}
+
+static int xc_o_push(xc_cpu *c, int op) {
+    int s = xc_stack_opsz(c);
+    return xc_push(c, s, xc_getr(c, (op & 7) | ((c->d.rex & 1) << 3), s));
+}
+
+static int xc_o_pop(xc_cpu *c, int op) {
+    uint64_t v;
+    int s = xc_stack_opsz(c);
+    if (xc_pop(c, s, &v)) return 1;
+    xc_setr(c, (op & 7) | ((c->d.rex & 1) << 3), s, v);
+    return 0;
+}
+
+static int xc_o_jcc(xc_cpu *c, int op) {
+    uint64_t imm;
+    if (XC_F8(c, imm)) return 1;
+    if (xc_cond(c, op & 15)) xc_jump(c, c->ip + XC_SEXT(imm, 1), c->d.opsz);
+    return 0;
+}
+
+static int xc_o_movb(xc_cpu *c, int op) {
+    uint64_t imm;
+    if (XC_F8(c, imm)) return 1;
+    xc_setr(c, (op & 7) | ((c->d.rex & 1) << 3), 1, imm);
+    return 0;
+}
+
+static int xc_o_movv(xc_cpu *c, int op) {
+    uint64_t imm;
+    int sz = c->d.opsz;
+    if (xc_fn(c, sz, &imm)) return 1;
+    xc_setr(c, (op & 7) | ((c->d.rex & 1) << 3), sz, imm);
+    return 0;
+}
+
+static int xc_o_xchg(xc_cpu *c, int op) {
+    int k = (op & 7) | ((c->d.rex & 1) << 3), sz = c->d.opsz;
+    uint64_t a = xc_getr(c, 0, sz);
+    xc_setr(c, 0, sz, xc_getr(c, k, sz));
+    xc_setr(c, k, sz, a);
+    return 0;
+}
+
+static int xc_o_incdec(xc_cpu *c, int op) {
+    /* INC/DEC r (not in 64-bit mode, where 0x40-0x4f are REX prefixes) */
+    int k = op & 7, sz = c->d.opsz;
+    uint64_t a = xc_getr(c, k, sz), r = (op < 0x48 ? a + 1 : a - 1) & XC_MASK(sz);
+    xc_setr(c, k, sz, r);
+    xc_lazy(c, op < 0x48 ? XC_CC_INC : XC_CC_DEC, sz, a, 1, r);
+    return 0;
+}
+
+static int xc_o_63(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    (void)op;
+    /* MOVSXD (64-bit) / ARPL */
+    if (!c->code64) return xc_ud(c);
+    if (xc_modrm(c)) return 1;
+    if (xc_rm_rd(c, 4, &v)) return 1;
+    xc_setr(c, d->reg, d->opsz, d->opsz == 8 ? xc_sext(v, 4) : v);
+    return 0;
+}
+
+static int xc_o_68(xc_cpu *c, int op) {
+    uint64_t imm;
+    int s;
+    s = xc_stack_opsz(c);
+    if (op == 0x68) {
+        if (xc_imm(c, s == 8 ? 8 : s, &imm)) return 1;
+    } else {
+        if (XC_F8(c, imm)) return 1;
+        imm = xc_sext(imm, 1);
+    }
+    return xc_push(c, s, imm & XC_MASK(s));
+}
+
+static int xc_o_69(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v, r, imm;
+    int sz;
+    {
+    int64_t x, y, p;
+    uint64_t lo, hi;
+    int over;
+    sz = d->opsz;
+    if (xc_modrm(c)) return 1;
+    if (op == 0x69) {
+        if (xc_imm(c, sz, &imm)) return 1;
+    } else {
+        if (XC_F8(c, imm)) return 1;
+        imm = xc_sext(imm, 1);
+    }
+    if (xc_rm_rd(c, sz, &v)) return 1;
+    x = (int64_t)xc_sext(v, sz);
+    y = (int64_t)xc_sext(imm & XC_MASK(sz), sz);
+    if (sz == 8) {
+        xc_mul128((uint64_t)x, (uint64_t)y, &lo, &hi);
+        if (x < 0) hi -= (uint64_t)y;
+        if (y < 0) hi -= (uint64_t)x;
+        over = hi != (uint64_t)((int64_t)lo >> 63);
+        r = lo;
+    } else {
+        p = x * y;
+        r = (uint64_t)p & XC_MASK(sz);
+        over = (int64_t)xc_sext(r, sz) != p;
+    }
+    xc_setr(c, d->reg, sz, r);
+    xc_set_arith(c, (xc_szp(r, sz) & ~(uint32_t)XC_ZF) | (over ? XC_CF | XC_OF : 0));
+    return 0;
+}
+}
+
+static int xc_o_6c(xc_cpu *c, int op) {
+    return xc_string(c, op);
+}
+
+static int xc_o_80(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t a, r, imm;
+    int sz, k;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_modrm(c)) return 1;
+    if (op == 0x81) {
+        if (xc_imm(c, sz, &imm)) return 1;
+    } else {
+        if (XC_F8(c, imm)) return 1;
+        imm = xc_sext(imm, 1);
+    }
+    k = d->reg & 7;
+    if (d->mod != 3) {
+        uint64_t la = xc_ea_lin(c);
+        if (xc_rd(c, la, sz, &a)) return 1;
+        r = xc_alu(c, k, a, imm, sz);
+        if (k != 7) return xc_wr(c, la, sz, r);
+        return 0;
+    }
+    a = xc_getr(c, d->rm, sz);
+    r = xc_alu(c, k, a, imm, sz);
+    if (k != 7) xc_setr(c, d->rm, sz, r);
+    return 0;
+}
+
+static int xc_o_84(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t a;
+    int sz;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_modrm(c)) return 1;
+    if (xc_rm_rd(c, sz, &a)) return 1;
+    xc_alu(c, 4, a, xc_getr(c, d->reg, sz), sz);
+    return 0;
+}
+
+static int xc_o_86(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t a;
+    int sz;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_modrm(c)) return 1;
+    if (d->mod != 3) {
+        uint64_t la = xc_ea_lin(c);
+        if (xc_wprobe(c, la, sz)) return 1;
+        if (xc_rd(c, la, sz, &a)) return 1;
+        if (xc_wr(c, la, sz, xc_getr(c, d->reg, sz))) return 1;
+    } else {
+        a = xc_getr(c, d->rm, sz);
+        xc_setr(c, d->rm, sz, xc_getr(c, d->reg, sz));
+    }
+    xc_setr(c, d->reg, sz, a);
+    return 0;
+}
+
+static int xc_o_88(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    int sz;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_modrm(c)) return 1;
+    return xc_rm_wr(c, sz, xc_getr(c, d->reg, sz));
+}
+
+static int xc_o_8a(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    int sz;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_modrm(c)) return 1;
+    if (xc_rm_rd(c, sz, &v)) return 1;
+    xc_setr(c, d->reg, sz, v);
+    return 0;
+}
+
+static int xc_o_8c(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    if ((d->reg & 7) > 5) return xc_ud(c);
+    return xc_rm_wr(c, d->mod == 3 ? d->opsz : 2, c->seg[d->reg & 7].sel);
+}
+
+static int xc_o_8d(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    if (d->mod == 3) return xc_ud(c);
+    v = d->ea + (d->riprel ? c->ip : 0);
+    xc_setr(c, d->reg, d->opsz, v & xc_admask(c));
+    return 0;
+}
+
+static int xc_o_8e(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    int k;
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    k = d->reg & 7;
+    if (k == XC_CS || k > 5) return xc_ud(c);
+    if (xc_rm_rd(c, 2, &v)) return 1;
+    if (xc_load_seg(c, k, (uint16_t)v)) return 1;
+    if (k == XC_SS) c->shadow = 1;
+    return 0;
+}
+
+static int xc_o_8f(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    int s;
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    s = xc_stack_opsz(c);
+    if (xc_peek(c, s, 0, &v)) return 1;
+    if (d->mod == 3) {
+        xc_set_sp(c, xc_sp(c) + (uint64_t)s);
+        xc_setr(c, d->rm, s, v);
+        return 0;
+    }
+    {
+        /* the address is computed with the incremented stack pointer */
+        uint64_t osp = c->r[4];
+        xc_set_sp(c, xc_sp(c) + (uint64_t)s);
+        if (xc_wr(c, xc_ea_lin(c), s, v)) {
+            c->r[4] = osp;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int xc_o_90(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t a;
+    int sz;
+    (void)op;
+    if (d->rex & 1) {
+        sz = d->opsz;
+        a = xc_getr(c, 0, sz);
+        xc_setr(c, 0, sz, xc_getr(c, 8, sz));
+        xc_setr(c, 8, sz, a);
+    }
+    return 0;
+}
+
+static int xc_o_98(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    (void)op;
+    if (d->opsz == 8) c->r[0] = xc_sext(c->r[0], 4);
+    else if (d->opsz == 4) xc_setr(c, 0, 4, xc_sext(c->r[0], 2));
+    else xc_setr(c, 0, 2, xc_sext(c->r[0], 1));
+    return 0;
+}
+
+static int xc_o_99(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    int sz;
+    (void)op;
+    sz = d->opsz;
+    xc_setr(c, 2, sz, (xc_getr(c, 0, sz) & xc_sbit(sz)) ? XC_MASK(sz) : 0);
+    return 0;
+}
+
+static int xc_o_9b(xc_cpu *c, int op) {
+    (void)op;
+    return 0;
+}
+
+static int xc_o_9c(xc_cpu *c, int op) {
+    int s;
+    (void)op;
+    if ((c->fl & XC_VM) && ((c->fl >> 12) & 3) != 3) return xc_gp(c, 0);
+    s = xc_stack_opsz(c);
+    return xc_push(c, s, xc_rflags(c) & 0xfcffffULL & XC_MASK(s));
+}
+
+static int xc_o_9d(xc_cpu *c, int op) {
+    uint64_t v;
+    int s;
+    (void)op;
+    {
+    uint64_t keep = 0x254dd5ULL; /* CF PF AF ZF SF TF DF OF NT AC ID */
+    s = xc_stack_opsz(c);
+    if (xc_pop(c, s, &v)) return 1;
+    xc_flags_eager(c);
+    if (!(c->cr0 & 1) || c->cpl == 0) keep |= XC_IOPL | XC_IF;
+    else if (c->cpl <= (int)((c->fl >> 12) & 3)) keep |= XC_IF;
+    keep &= XC_MASK(s);
+    c->fl = (c->fl & ~keep) | (v & keep);
+    return 0;
+}
+}
+
+static int xc_o_9e(xc_cpu *c, int op) {
+    (void)op;
+    xc_flags_eager(c);
+    c->fl = (c->fl & ~0xd5ULL) | ((c->r[0] >> 8) & 0xd5);
+    return 0;
+}
+
+static int xc_o_9f(xc_cpu *c, int op) {
+    (void)op;
+    c->r[0] = (c->r[0] & ~0xff00ULL) | (((xc_rflags(c) & 0xd7) | 2) << 8);
+    return 0;
+}
+
+static int xc_o_a0(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    int sz;
+    {
+    uint64_t off;
+    int seg = d->seg >= 0 ? d->seg : XC_DS;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_fn(c, d->adsz, &off)) return 1;
+    if (op < 0xa2) {
+        if (xc_rd(c, xc_lin(c, seg, off), sz, &v)) return 1;
+        xc_setr(c, 0, sz, v);
+        return 0;
+    }
+    return xc_wr(c, xc_lin(c, seg, off), sz, xc_getr(c, 0, sz));
+}
+}
+
+static int xc_o_a8(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    int sz;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_imm(c, sz, &imm)) return 1;
+    xc_alu(c, 4, xc_getr(c, 0, sz), imm, sz);
+    return 0;
+}
+
+static int xc_o_c0(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t a, r, imm;
+    int sz;
+    {
+    int n;
+    uint64_t la = 0;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_modrm(c)) return 1;
+    if (op <= 0xc1) {
+        if (XC_F8(c, imm)) return 1;
+        n = (int)imm;
+    } else if (op <= 0xd1) {
+        n = 1;
+    } else {
+        n = (int)(c->r[1] & 0xff);
+    }
+    if (d->mod != 3) {
+        la = xc_ea_lin(c);
+        if (xc_rd(c, la, sz, &a)) return 1;
+    } else {
+        a = xc_getr(c, d->rm, sz);
+    }
+    r = xc_shift(c, d->reg & 7, a, n, sz);
+    if (d->mod != 3) return xc_wr(c, la, sz, r);
+    xc_setr(c, d->rm, sz, r);
+    return 0;
+}
+}
+
+static int xc_o_c2(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v, imm;
+    int s;
+    s = c->code64 ? (d->pfx66 ? 2 : 8) : d->opsz;
+    imm = 0;
+    if (op == 0xc2 && xc_fn(c, 2, &imm)) return 1;
+    if (xc_pop(c, s, &v)) return 1;
+    xc_set_sp(c, xc_sp(c) + imm);
+    xc_jump(c, v, s);
+    return 0;
+}
+
+static int xc_o_c6(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    int sz;
+    sz = (op & 1) ? d->opsz : 1;
+    if (xc_modrm(c)) return 1;
+    if ((d->reg & 7) != 0) return xc_ud(c);
+    if (xc_imm(c, sz, &imm)) return 1;
+    return xc_rm_wr(c, sz, imm);
+}
+
+static int xc_o_c8(xc_cpu *c, int op) {
+    int s;
+    (void)op;
+    { /* ENTER */
+    uint64_t sz16, lvl, fp;
+    s = xc_stack_opsz(c);
+    if (xc_fn(c, 2, &sz16) || XC_F8(c, lvl)) return 1;
+    lvl &= 31;
+    if (xc_push(c, s, xc_getr(c, 5, s))) return 1;
+    fp = xc_sp(c);
+    if (lvl > 0) {
+        uint64_t i, t;
+        for (i = 1; i < lvl; i++) {
+            xc_setr(c, 5, s, xc_getr(c, 5, s) - (uint64_t)s);
+            if (xc_rd(c, xc_lin(c, XC_SS, xc_getr(c, 5, s)), s, &t)) return 1;
+            if (xc_push(c, s, t)) return 1;
+        }
+        if (xc_push(c, s, fp)) return 1;
+    }
+    xc_setr(c, 5, s, fp);
+    xc_set_sp(c, xc_sp(c) - sz16);
+    return 0;
+}
+}
+
+static int xc_o_c9(xc_cpu *c, int op) {
+    uint64_t v;
+    int s;
+    (void)op;
+    s = xc_stack_opsz(c);
+    xc_set_sp(c, c->r[5]);
+    if (xc_pop(c, s, &v)) return 1;
+    xc_setr(c, 5, s, v);
+    return 0;
+}
+
+static int xc_o_ca(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    imm = 0;
+    if (op == 0xca && xc_fn(c, 2, &imm)) return 1;
+    return xc_retf(c, d->opsz, imm);
+}
+
+static int xc_o_cc(xc_cpu *c, int op) {
+    (void)op;
+    if (xc_deliver(c, XC_V_BP, 0, 0, 1, c->ip)) c->stop = 2;
+    return 0;
+}
+
+static int xc_o_cd(xc_cpu *c, int op) {
+    uint64_t imm;
+    (void)op;
+    if (XC_F8(c, imm)) return 1;
+    if ((c->fl & XC_VM) && ((c->fl >> 12) & 3) != 3) return xc_gp(c, 0);
+    if (xc_deliver(c, (int)imm, 0, 0, 1, c->ip)) c->stop = 2;
+    return 0;
+}
+
+static int xc_o_cf(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    (void)op;
+    return xc_iret(c, d->opsz);
+}
+
+static int xc_o_d8(xc_cpu *c, int op) {
+    return xc_x87(c, op);
+}
+
+static int xc_o_e0(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    {
+    uint64_t cnt;
+    int take;
+    if (XC_F8(c, imm)) return 1;
+    if (op == 0xe3) {
+        take = xc_cnt(c) == 0;
+    } else {
+        cnt = (xc_cnt(c) - 1) & xc_admask(c);
+        xc_set_cnt(c, cnt);
+        take = cnt != 0;
+        if (op == 0xe0) take = take && !xc_cond(c, 4);
+        if (op == 0xe1) take = take && xc_cond(c, 4);
+    }
+    if (take) xc_jump(c, c->ip + xc_sext(imm, 1), d->opsz);
+    return 0;
+}
+}
+
+static int xc_o_e4(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    int sz;
+    {
+    int port;
+    sz = (op & 1) ? (d->opsz == 2 ? 2 : 4) : 1;
+    if (op < 0xe8) {
+        if (XC_F8(c, imm)) return 1;
+        port = (int)imm;
+    } else {
+        port = (int)(c->r[2] & 0xffff);
+    }
+    if (!xc_io_ok(c)) return 1;
+    if (op & 2) xc_out(c, port, sz, (uint32_t)xc_getr(c, 0, sz));
+    else xc_setr(c, 0, sz, xc_in(c, port, sz));
+    return 0;
+}
+}
+
+static int xc_o_e8(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    int s;
+    (void)op;
+    s = c->code64 ? 8 : d->opsz;
+    if (d->opsz == 2 && !c->code64) {
+        if (xc_fn(c, 2, &imm)) return 1;
+        imm = xc_sext(imm, 2);
+    } else {
+        if (xc_fn(c, 4, &imm)) return 1;
+        imm = xc_sext(imm, 4);
+    }
+    if (xc_push(c, s, c->ip)) return 1;
+    xc_jump(c, c->ip + imm, s);
+    return 0;
+}
+
+static int xc_o_e9(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    (void)op;
+    if (d->opsz == 2 && !c->code64) {
+        if (xc_fn(c, 2, &imm)) return 1;
+        imm = xc_sext(imm, 2);
+    } else {
+        if (xc_fn(c, 4, &imm)) return 1;
+        imm = xc_sext(imm, 4);
+    }
+    xc_jump(c, c->ip + imm, c->code64 ? 8 : d->opsz);
+    return 0;
+}
+
+static int xc_o_ea(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    (void)op;
+    {
+    uint64_t off, sel;
+    if (c->code64) return xc_ud(c);
+    if (xc_fn(c, d->opsz, &off) || xc_fn(c, 2, &sel)) return 1;
+    return xc_far(c, (uint16_t)sel, off, 0, d->opsz);
+}
+}
+
+static int xc_o_9a(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    (void)op;
+    {
+    uint64_t off, sel;
+    if (c->code64) return xc_ud(c);
+    if (xc_fn(c, d->opsz, &off) || xc_fn(c, 2, &sel)) return 1;
+    return xc_far(c, (uint16_t)sel, off, 1, d->opsz);
+}
+}
+
+static int xc_o_eb(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    (void)op;
+    if (XC_F8(c, imm)) return 1;
+    xc_jump(c, c->ip + xc_sext(imm, 1), c->code64 ? 8 : d->opsz);
+    return 0;
+}
+
+static int xc_o_f4(xc_cpu *c, int op) {
+    (void)op;
+    if (xc_need_cpl0(c)) return 1;
+    c->halted = 1;
+    return 0;
+}
+
+static int xc_o_f5(xc_cpu *c, int op) {
+    (void)op;
+    xc_flags_eager(c);
+    c->fl ^= XC_CF;
+    return 0;
+}
+
+static int xc_o_f6(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    if (xc_modrm(c)) return 1;
+    return xc_grp3(c, (op & 1) ? d->opsz : 1);
+}
+
+static int xc_o_f8(xc_cpu *c, int op) {
+    xc_flags_eager(c);
+    c->fl = (c->fl & ~(uint64_t)XC_CF) | (uint64_t)(op & 1);
+    return 0;
+}
+
+static int xc_o_fa(xc_cpu *c, int op) {
+    if ((c->cr0 & 1) && c->cpl > (int)((c->fl >> 12) & 3)) return xc_gp(c, 0);
+    if (op == 0xfa) c->fl &= ~(uint64_t)XC_IF;
+    else {
+        if (!(c->fl & XC_IF)) c->shadow = 1;
+        c->fl |= XC_IF;
+    }
+    return 0;
+}
+
+static int xc_o_fc(xc_cpu *c, int op) {
+    (void)op;
+    c->fl &= ~(uint64_t)XC_DF; return 0;
+}
+
+static int xc_o_fd(xc_cpu *c, int op) {
+    (void)op;
+    c->fl |= XC_DF; return 0;
+}
+
+static int xc_o_fe(xc_cpu *c, int op) {
+    if (xc_modrm(c)) return 1;
+    return xc_grp5(c, op);
+/* legacy-only one-byte opcodes */
+}
+
+static int xc_o_06(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    if (c->code64) return xc_ud(c);
+    return xc_push(c, d->opsz, c->seg[op >> 3].sel);
+}
+
+static int xc_o_07(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    if (c->code64) return xc_ud(c);
+    if (xc_peek(c, d->opsz, 0, &v)) return 1;
+    if (xc_load_seg(c, op >> 3, (uint16_t)v)) return 1;
+    xc_set_sp(c, xc_sp(c) + (uint64_t)d->opsz);
+    if (op == 0x17) c->shadow = 1;
+    return 0;
+}
+
+static int xc_o_60(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    int sz;
+    {
+    int i;
+    if (c->code64) return xc_ud(c);
+    sz = d->opsz;
+    if (op == 0x60) {
+        uint64_t sp0 = xc_getr(c, 4, sz);
+        for (i = 0; i < 8; i++)
+            if (xc_push(c, sz, i == 4 ? sp0 : xc_getr(c, i, sz))) return 1;
+    } else {
+        for (i = 7; i >= 0; i--) {
+            if (xc_pop(c, sz, &v)) return 1;
+            if (i != 4) xc_setr(c, i, sz, v);
+        }
+    }
+    return 0;
+}
+}
+
+static int xc_o_27(xc_cpu *c, int op) {
+    if (c->code64) return xc_ud(c);
+    return xc_unimpl(c, "BCD opcode", op);
+}
+
+static int xc_o_ce(xc_cpu *c, int op) {
+    (void)op;
+    if (c->code64) return xc_ud(c);
+    if (xc_cond(c, 0)) xc_deliver(c, XC_V_OF, 0, 0, 1, c->ip);
+    return 0;
+}
+
+static int xc_o_def(xc_cpu *c, int op) {
+    return xc_unimpl(c, "opcode", op);
+}
+
+static void xc_tab1_init(void) {
+    int i;
+    for (i = 0; i < 256; i++) xc_tab1[i] = xc_o_def;
+    for (i = 0; i < 0x40; i++) if ((i & 7) < 6) xc_tab1[i] = xc_o_alu;
+    for (i = 0x40; i < 0x50; i++) xc_tab1[i] = xc_o_incdec;
+    for (i = 0x50; i < 0x58; i++) xc_tab1[i] = xc_o_push;
+    for (i = 0x58; i < 0x60; i++) xc_tab1[i] = xc_o_pop;
+    for (i = 0x70; i < 0x80; i++) xc_tab1[i] = xc_o_jcc;
+    for (i = 0x91; i < 0x98; i++) xc_tab1[i] = xc_o_xchg;
+    for (i = 0xb0; i < 0xb8; i++) xc_tab1[i] = xc_o_movb;
+    for (i = 0xb8; i < 0xc0; i++) xc_tab1[i] = xc_o_movv;
+    xc_tab1[0x63] = xc_o_63;
+    xc_tab1[0x68] = xc_o_68;
+    xc_tab1[0x6a] = xc_o_68;
+    xc_tab1[0x69] = xc_o_69;
+    xc_tab1[0x6b] = xc_o_69;
+    xc_tab1[0x6c] = xc_o_6c;
+    xc_tab1[0x6d] = xc_o_6c;
+    xc_tab1[0x6e] = xc_o_6c;
+    xc_tab1[0x6f] = xc_o_6c;
+    xc_tab1[0xa4] = xc_o_6c;
+    xc_tab1[0xa5] = xc_o_6c;
+    xc_tab1[0xa6] = xc_o_6c;
+    xc_tab1[0xa7] = xc_o_6c;
+    xc_tab1[0xaa] = xc_o_6c;
+    xc_tab1[0xab] = xc_o_6c;
+    xc_tab1[0xac] = xc_o_6c;
+    xc_tab1[0xad] = xc_o_6c;
+    xc_tab1[0xae] = xc_o_6c;
+    xc_tab1[0xaf] = xc_o_6c;
+    xc_tab1[0x80] = xc_o_80;
+    xc_tab1[0x81] = xc_o_80;
+    xc_tab1[0x82] = xc_o_80;
+    xc_tab1[0x83] = xc_o_80;
+    xc_tab1[0x84] = xc_o_84;
+    xc_tab1[0x85] = xc_o_84;
+    xc_tab1[0x86] = xc_o_86;
+    xc_tab1[0x87] = xc_o_86;
+    xc_tab1[0x88] = xc_o_88;
+    xc_tab1[0x89] = xc_o_88;
+    xc_tab1[0x8a] = xc_o_8a;
+    xc_tab1[0x8b] = xc_o_8a;
+    xc_tab1[0x8c] = xc_o_8c;
+    xc_tab1[0x8d] = xc_o_8d;
+    xc_tab1[0x8e] = xc_o_8e;
+    xc_tab1[0x8f] = xc_o_8f;
+    xc_tab1[0x90] = xc_o_90;
+    xc_tab1[0x98] = xc_o_98;
+    xc_tab1[0x99] = xc_o_99;
+    xc_tab1[0x9b] = xc_o_9b;
+    xc_tab1[0x9c] = xc_o_9c;
+    xc_tab1[0x9d] = xc_o_9d;
+    xc_tab1[0x9e] = xc_o_9e;
+    xc_tab1[0x9f] = xc_o_9f;
+    xc_tab1[0xa0] = xc_o_a0;
+    xc_tab1[0xa1] = xc_o_a0;
+    xc_tab1[0xa2] = xc_o_a0;
+    xc_tab1[0xa3] = xc_o_a0;
+    xc_tab1[0xa8] = xc_o_a8;
+    xc_tab1[0xa9] = xc_o_a8;
+    xc_tab1[0xc0] = xc_o_c0;
+    xc_tab1[0xc1] = xc_o_c0;
+    xc_tab1[0xd0] = xc_o_c0;
+    xc_tab1[0xd1] = xc_o_c0;
+    xc_tab1[0xd2] = xc_o_c0;
+    xc_tab1[0xd3] = xc_o_c0;
+    xc_tab1[0xc2] = xc_o_c2;
+    xc_tab1[0xc3] = xc_o_c2;
+    xc_tab1[0xc6] = xc_o_c6;
+    xc_tab1[0xc7] = xc_o_c6;
+    xc_tab1[0xc8] = xc_o_c8;
+    xc_tab1[0xc9] = xc_o_c9;
+    xc_tab1[0xca] = xc_o_ca;
+    xc_tab1[0xcb] = xc_o_ca;
+    xc_tab1[0xcc] = xc_o_cc;
+    xc_tab1[0xcd] = xc_o_cd;
+    xc_tab1[0xcf] = xc_o_cf;
+    xc_tab1[0xd8] = xc_o_d8;
+    xc_tab1[0xd9] = xc_o_d8;
+    xc_tab1[0xda] = xc_o_d8;
+    xc_tab1[0xdb] = xc_o_d8;
+    xc_tab1[0xdc] = xc_o_d8;
+    xc_tab1[0xdd] = xc_o_d8;
+    xc_tab1[0xde] = xc_o_d8;
+    xc_tab1[0xdf] = xc_o_d8;
+    xc_tab1[0xe0] = xc_o_e0;
+    xc_tab1[0xe1] = xc_o_e0;
+    xc_tab1[0xe2] = xc_o_e0;
+    xc_tab1[0xe3] = xc_o_e0;
+    xc_tab1[0xe4] = xc_o_e4;
+    xc_tab1[0xe5] = xc_o_e4;
+    xc_tab1[0xe6] = xc_o_e4;
+    xc_tab1[0xe7] = xc_o_e4;
+    xc_tab1[0xec] = xc_o_e4;
+    xc_tab1[0xed] = xc_o_e4;
+    xc_tab1[0xee] = xc_o_e4;
+    xc_tab1[0xef] = xc_o_e4;
+    xc_tab1[0xe8] = xc_o_e8;
+    xc_tab1[0xe9] = xc_o_e9;
+    xc_tab1[0xea] = xc_o_ea;
+    xc_tab1[0x9a] = xc_o_9a;
+    xc_tab1[0xeb] = xc_o_eb;
+    xc_tab1[0xf4] = xc_o_f4;
+    xc_tab1[0xf5] = xc_o_f5;
+    xc_tab1[0xf6] = xc_o_f6;
+    xc_tab1[0xf7] = xc_o_f6;
+    xc_tab1[0xf8] = xc_o_f8;
+    xc_tab1[0xf9] = xc_o_f8;
+    xc_tab1[0xfa] = xc_o_fa;
+    xc_tab1[0xfb] = xc_o_fa;
+    xc_tab1[0xfc] = xc_o_fc;
+    xc_tab1[0xfd] = xc_o_fd;
+    xc_tab1[0xfe] = xc_o_fe;
+    xc_tab1[0xff] = xc_o_fe;
+    xc_tab1[0x06] = xc_o_06;
+    xc_tab1[0x0e] = xc_o_06;
+    xc_tab1[0x16] = xc_o_06;
+    xc_tab1[0x1e] = xc_o_06;
+    xc_tab1[0x07] = xc_o_07;
+    xc_tab1[0x17] = xc_o_07;
+    xc_tab1[0x1f] = xc_o_07;
+    xc_tab1[0x60] = xc_o_60;
+    xc_tab1[0x61] = xc_o_60;
+    xc_tab1[0x27] = xc_o_27;
+    xc_tab1[0x2f] = xc_o_27;
+    xc_tab1[0x37] = xc_o_27;
+    xc_tab1[0x3f] = xc_o_27;
+    xc_tab1[0xd4] = xc_o_27;
+    xc_tab1[0xd5] = xc_o_27;
+    xc_tab1[0xd6] = xc_o_27;
+    xc_tab1[0xce] = xc_o_ce;
+}
+
+static int xc_exec1(xc_cpu *c, int op) { return xc_tab1[op](c, op); }
+
+
+/* ---- two-byte opcodes ---- */
+
+static int xc_t_jcc(xc_cpu *c, int op) {
+    uint64_t imm;
+    if (c->d.opsz == 2 && !c->code64) {
+        if (xc_fn(c, 2, &imm)) return 1;
+        imm = XC_SEXT(imm, 2);
+    } else {
+        if (xc_fn(c, 4, &imm)) return 1;
+        imm = XC_SEXT(imm, 4);
+    }
+    if (xc_cond(c, op & 15)) xc_jump(c, c->ip + imm, c->code64 ? 8 : c->d.opsz);
+    return 0;
+}
+
+static int xc_t_cmov(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    int sz = d->opsz;
+    if (xc_modrm(c)) return 1;
+    if (xc_rm_rd(c, sz, &v)) return 1;
+    if (xc_cond(c, op & 15)) xc_setr(c, d->reg, sz, v);
+    else if (sz == 4) xc_setr(c, d->reg, 4, xc_getr(c, d->reg, 4));
+    return 0;
+}
+
+static int xc_t_setcc(xc_cpu *c, int op) {
+    if (xc_modrm(c)) return 1;
+    return xc_rm_wr(c, 1, (uint64_t)xc_cond(c, op & 15));
+}
+
+static int xc_t_bswap(xc_cpu *c, int op) {
+    int rr = (op & 7) | ((c->d.rex & 1) << 3), sz = c->d.opsz, i;
+    uint64_t x = c->r[rr], y = 0;
+    if (sz == 2) {
+        xc_setr(c, rr, 2, 0);
+        return 0;
+    }
+    for (i = 0; i < sz; i++) y |= ((x >> (8 * i)) & 0xff) << (8 * (sz - 1 - i));
+    xc_setr(c, rr, sz, y);
+    return 0;
+}
+
+static int xc_t_00(xc_cpu *c, int op) {
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    return xc_grp6(c);
+}
+
+static int xc_t_01(xc_cpu *c, int op) {
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    return xc_grp7(c);
+}
+
+static int xc_t_05(xc_cpu *c, int op) {
+    (void)op;
+    return xc_syscall(c);
+}
+
+static int xc_t_06(xc_cpu *c, int op) {
+    (void)op;
+    if (xc_need_cpl0(c)) return 1;
+    c->cr0 &= ~8ULL;
+    return 0;
+}
+
+static int xc_t_07(xc_cpu *c, int op) {
+    (void)op;
+    return xc_sysret(c);
+}
+
+static int xc_t_08(xc_cpu *c, int op) {
+    (void)op;
+    return xc_need_cpl0(c);
+}
+
+static int xc_t_0b(xc_cpu *c, int op) {
+    (void)op;
+    return xc_ud(c);
+}
+
+static int xc_t_0d(xc_cpu *c, int op) {
+    (void)op;
+    /* prefetch hints, multi-byte NOP, ENDBR */
+    return xc_modrm(c);
+}
+
+static int xc_t_20(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    int k;
+    if (xc_modrm(c)) return 1;
+    if (xc_need_cpl0(c)) return 1;
+    k = d->reg;
+    if (op == 0x20) {
+        if (xc_get_cr(c, k, &v)) return 1;
+        xc_setr(c, d->rm, c->code64 ? 8 : 4, v);
+        return 0;
+    }
+    v = c->code64 ? c->r[d->rm] : (c->r[d->rm] & 0xffffffffULL);
+    return xc_set_cr(c, k, v);
+}
+
+static int xc_t_21(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    int k;
+    if (xc_modrm(c)) return 1;
+    if (xc_need_cpl0(c)) return 1;
+    k = d->reg & 7;
+    if (op == 0x21) {
+        v = k == 6 ? (c->dr[6] | 0xffff0ff0ULL) : k == 7 ? (c->dr[7] | 0x400) : c->dr[k];
+        xc_setr(c, d->rm, c->code64 ? 8 : 4, v);
+    } else {
+        c->dr[k] = c->r[d->rm];
+    }
+    return 0;
+}
+
+static int xc_t_30(xc_cpu *c, int op) {
+    (void)op;
+    {
+    if (xc_need_cpl0(c)) return 1;
+    return xc_wrmsr(c, (uint32_t)c->r[1], (c->r[0] & 0xffffffffULL) | (c->r[2] << 32));
+}
+}
+
+static int xc_t_31(xc_cpu *c, int op) {
+    uint64_t v;
+    (void)op;
+    if ((c->cr4 & 4) && c->cpl != 0 && (c->cr0 & 1)) return xc_gp(c, 0);
+    v = xc_tsc(c);
+    c->r[0] = v & 0xffffffffULL;
+    c->r[2] = v >> 32;
+    return 0;
+}
+
+static int xc_t_32(xc_cpu *c, int op) {
+    uint64_t v;
+    (void)op;
+    if (xc_need_cpl0(c)) return 1;
+    if (xc_rdmsr(c, (uint32_t)c->r[1], &v)) return 1;
+    c->r[0] = v & 0xffffffffULL;
+    c->r[2] = v >> 32;
+    return 0;
+}
+
+static int xc_t_33(xc_cpu *c, int op) {
+    (void)op;
+    return xc_gp(c, 0);
+}
+
+static int xc_t_a2(xc_cpu *c, int op) {
+    (void)op;
+    {
+    uint32_t ea, eb, ec, ed;
+    xc_cpuid(c, (uint32_t)c->r[0], (uint32_t)c->r[1], &ea, &eb, &ec, &ed);
+    c->r[0] = ea;
+    c->r[3] = eb;
+    c->r[1] = ec;
+    c->r[2] = ed;
+    return 0;
+}
+}
+
+static int xc_t_a0(xc_cpu *c, int op) {
+    int k;
+    k = op == 0xa0 ? XC_FS : XC_GS;
+    return xc_push(c, xc_stack_opsz(c), c->seg[k].sel);
+}
+
+static int xc_t_a1(xc_cpu *c, int op) {
+    uint64_t v;
+    int s, k;
+    {
+    int s = xc_stack_opsz(c);
+    k = op == 0xa1 ? XC_FS : XC_GS;
+    if (xc_peek(c, s, 0, &v)) return 1;
+    if (xc_load_seg(c, k, (uint16_t)v)) return 1;
+    xc_set_sp(c, xc_sp(c) + (uint64_t)s);
+    return 0;
+}
+}
+
+static int xc_t_a3(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    int sz;
+    sz = d->opsz;
+    if (xc_modrm(c)) return 1;
+    return xc_bt(c, op == 0xa3 ? 0 : op == 0xab ? 1 : op == 0xb3 ? 2 : 3, sz, (int64_t)xc_sext(xc_getr(c, d->reg, sz), sz));
+}
+
+static int xc_t_ba(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    int sz, k;
+    (void)op;
+    sz = d->opsz;
+    if (xc_modrm(c)) return 1;
+    if (XC_F8(c, imm)) return 1;
+    k = d->reg & 7;
+    if (k < 4) return xc_ud(c);
+    return xc_bt(c, k - 4, sz, (int64_t)(imm & (uint64_t)(sz * 8 - 1)));
+}
+
+static int xc_t_a4(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t imm;
+    int sz;
+    sz = d->opsz;
+    if (xc_modrm(c)) return 1;
+    if (op & 1) imm = c->r[1] & 0xff;
+    else if (XC_F8(c, imm)) return 1;
+    return xc_shd(c, op >= 0xac, sz, (int)imm);
+}
+
+static int xc_t_ae(xc_cpu *c, int op) {
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    return xc_grp15(c);
+}
+
+static int xc_t_af(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v, r;
+    int sz;
+    (void)op;
+    {
+    int64_t x, y;
+    uint64_t lo, hi, r;
+    int over;
+    sz = d->opsz;
+    if (xc_modrm(c)) return 1;
+    if (xc_rm_rd(c, sz, &v)) return 1;
+    x = (int64_t)xc_sext(xc_getr(c, d->reg, sz), sz);
+    y = (int64_t)xc_sext(v, sz);
+    if (sz == 8) {
+        xc_mul128((uint64_t)x, (uint64_t)y, &lo, &hi);
+        if (x < 0) hi -= (uint64_t)y;
+        if (y < 0) hi -= (uint64_t)x;
+        over = hi != (uint64_t)((int64_t)lo >> 63);
+        r = lo;
+    } else {
+        int64_t p = x * y;
+        r = (uint64_t)p & XC_MASK(sz);
+        over = (int64_t)xc_sext(r, sz) != p;
+    }
+    xc_setr(c, d->reg, sz, r);
+    xc_set_arith(c, (xc_szp(r, sz) & ~(uint32_t)XC_ZF) | (over ? XC_CF | XC_OF : 0));
+    return 0;
+}
+}
+
+static int xc_t_b0(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t a, v;
+    int sz;
+    {
+    uint64_t la = 0;
+    sz = op == 0xb0 ? 1 : d->opsz;
+    if (xc_modrm(c)) return 1;
+    if (d->mod != 3) {
+        la = xc_ea_lin(c);
+        if (xc_wprobe(c, la, sz)) return 1;
+        if (xc_rd(c, la, sz, &v)) return 1;
+    } else {
+        v = xc_getr(c, d->rm, sz);
+    }
+    a = xc_getr(c, 0, sz);
+    xc_alu(c, 7, a, v, sz);
+    if (a == v) {
+        if (d->mod != 3) return xc_wr(c, la, sz, xc_getr(c, d->reg, sz));
+        xc_setr(c, d->rm, sz, xc_getr(c, d->reg, sz));
+    } else {
+        if (d->mod != 3 && xc_wr(c, la, sz, v)) return 1;
+        xc_setr(c, 0, sz, v);
+    }
+    return 0;
+}
+}
+
+static int xc_t_c0(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t a, v, r;
+    int sz;
+    {
+    uint64_t la = 0, r;
+    sz = op == 0xc0 ? 1 : d->opsz;
+    if (xc_modrm(c)) return 1;
+    if (d->mod != 3) {
+        la = xc_ea_lin(c);
+        if (xc_wprobe(c, la, sz)) return 1;
+        if (xc_rd(c, la, sz, &v)) return 1;
+    } else {
+        v = xc_getr(c, d->rm, sz);
+    }
+    a = xc_getr(c, d->reg, sz);
+    r = xc_alu(c, 0, v, a, sz);
+    if (d->mod != 3) {
+        if (xc_wr(c, la, sz, r)) return 1;
+    }
+    xc_setr(c, d->reg, sz, v);
+    if (d->mod == 3) xc_setr(c, d->rm, sz, r);
+    return 0;
+}
+}
+
+static int xc_t_b6(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    uint64_t v;
+    {
+    int ssz = (op & 1) ? 2 : 1;
+    if (xc_modrm(c)) return 1;
+    if (xc_rm_rd(c, ssz, &v)) return 1;
+    if (op >= 0xbe) v = xc_sext(v, ssz);
+    xc_setr(c, d->reg, d->opsz, v & XC_MASK(d->opsz));
+    return 0;
+}
+}
+
+static int xc_t_b8(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    (void)op;
+    if (d->rep != 0xf3) return xc_ud(c);
+    if (xc_modrm(c)) return 1;
+    return xc_bitscan(c, 0xb8);
+}
+
+static int xc_t_bc(xc_cpu *c, int op) {
+    if (xc_modrm(c)) return 1;
+    return xc_bitscan(c, op);
+}
+
+static int xc_t_c3(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    if (d->mod == 3) return xc_ud(c);
+    return xc_rm_wr(c, d->opsz == 8 ? 8 : 4, xc_getr(c, d->reg, d->opsz == 8 ? 8 : 4));
+}
+
+static int xc_t_c7(xc_cpu *c, int op) {
+    xc_dec *d = &c->d;
+    (void)op;
+    if (xc_modrm(c)) return 1;
+    if ((d->reg & 7) == 1) return xc_cmpxchg8(c);
+    return xc_ud(c);
+}
+
+static int xc_t_ff(xc_cpu *c, int op) {
+    (void)op;
+    return xc_ud(c);
+}
+
+static int xc_t_10(xc_cpu *c, int op) {
+    return xc_sse(c, op);
+}
+
+static int xc_t_def(xc_cpu *c, int op) {
+    if ((op >= 0x50 && op <= 0x7f && op != 0x77 && op != 0x78 && op != 0x79 && op != 0x7a && op != 0x7b &&
+         op != 0x7c && op != 0x7d) ||
+        op == 0xc2 || op == 0xc4 || op == 0xc5 || op == 0xc6 || (op >= 0xd1 && op <= 0xfe))
+        return xc_sse(c, op);
+    return xc_unimpl(c, "opcode 0f", op);
+}
+
+static void xc_tab2_init(void) {
+    int i;
+    for (i = 0; i < 256; i++) xc_tab2[i] = xc_t_def;
+    for (i = 0x40; i < 0x50; i++) xc_tab2[i] = xc_t_cmov;
+    for (i = 0x80; i < 0x90; i++) xc_tab2[i] = xc_t_jcc;
+    for (i = 0x90; i < 0xa0; i++) xc_tab2[i] = xc_t_setcc;
+    for (i = 0xc8; i < 0xd0; i++) xc_tab2[i] = xc_t_bswap;
+    xc_tab2[0x00] = xc_t_00;
+    xc_tab2[0x01] = xc_t_01;
+    xc_tab2[0x05] = xc_t_05;
+    xc_tab2[0x06] = xc_t_06;
+    xc_tab2[0x07] = xc_t_07;
+    xc_tab2[0x08] = xc_t_08;
+    xc_tab2[0x09] = xc_t_08;
+    xc_tab2[0x0b] = xc_t_0b;
+    xc_tab2[0x0d] = xc_t_0d;
+    xc_tab2[0x18] = xc_t_0d;
+    xc_tab2[0x19] = xc_t_0d;
+    xc_tab2[0x1a] = xc_t_0d;
+    xc_tab2[0x1b] = xc_t_0d;
+    xc_tab2[0x1c] = xc_t_0d;
+    xc_tab2[0x1d] = xc_t_0d;
+    xc_tab2[0x1e] = xc_t_0d;
+    xc_tab2[0x1f] = xc_t_0d;
+    xc_tab2[0x20] = xc_t_20;
+    xc_tab2[0x22] = xc_t_20;
+    xc_tab2[0x21] = xc_t_21;
+    xc_tab2[0x23] = xc_t_21;
+    xc_tab2[0x30] = xc_t_30;
+    xc_tab2[0x31] = xc_t_31;
+    xc_tab2[0x32] = xc_t_32;
+    xc_tab2[0x33] = xc_t_33;
+    xc_tab2[0xa2] = xc_t_a2;
+    xc_tab2[0xa0] = xc_t_a0;
+    xc_tab2[0xa8] = xc_t_a0;
+    xc_tab2[0xa1] = xc_t_a1;
+    xc_tab2[0xa9] = xc_t_a1;
+    xc_tab2[0xa3] = xc_t_a3;
+    xc_tab2[0xab] = xc_t_a3;
+    xc_tab2[0xb3] = xc_t_a3;
+    xc_tab2[0xbb] = xc_t_a3;
+    xc_tab2[0xba] = xc_t_ba;
+    xc_tab2[0xa4] = xc_t_a4;
+    xc_tab2[0xa5] = xc_t_a4;
+    xc_tab2[0xac] = xc_t_a4;
+    xc_tab2[0xad] = xc_t_a4;
+    xc_tab2[0xae] = xc_t_ae;
+    xc_tab2[0xaf] = xc_t_af;
+    xc_tab2[0xb0] = xc_t_b0;
+    xc_tab2[0xb1] = xc_t_b0;
+    xc_tab2[0xc0] = xc_t_c0;
+    xc_tab2[0xc1] = xc_t_c0;
+    xc_tab2[0xb6] = xc_t_b6;
+    xc_tab2[0xb7] = xc_t_b6;
+    xc_tab2[0xbe] = xc_t_b6;
+    xc_tab2[0xbf] = xc_t_b6;
+    xc_tab2[0xb8] = xc_t_b8;
+    xc_tab2[0xbc] = xc_t_bc;
+    xc_tab2[0xbd] = xc_t_bc;
+    xc_tab2[0xc3] = xc_t_c3;
+    xc_tab2[0xc7] = xc_t_c7;
+    xc_tab2[0xff] = xc_t_ff;
+    xc_tab2[0x10] = xc_t_10;
+    xc_tab2[0x11] = xc_t_10;
+    xc_tab2[0x12] = xc_t_10;
+    xc_tab2[0x13] = xc_t_10;
+    xc_tab2[0x14] = xc_t_10;
+    xc_tab2[0x15] = xc_t_10;
+    xc_tab2[0x16] = xc_t_10;
+    xc_tab2[0x17] = xc_t_10;
+    xc_tab2[0x28] = xc_t_10;
+    xc_tab2[0x29] = xc_t_10;
+    xc_tab2[0x2a] = xc_t_10;
+    xc_tab2[0x2b] = xc_t_10;
+    xc_tab2[0x2c] = xc_t_10;
+    xc_tab2[0x2d] = xc_t_10;
+    xc_tab2[0x2e] = xc_t_10;
+    xc_tab2[0x2f] = xc_t_10;
+}
+
+static int xc_exec0f(xc_cpu *c, int op) { return xc_tab2[op](c, op); }
+
+
+/* ---- one instruction ---- */
+
+static int xc_step(xc_cpu *c) {
+    xc_dec *d = &c->d;
+    uint64_t b;
+    int r;
+    c->exc = -1;
+    c->ip = c->rip;
+    d->opsz = (c->code64 || c->code32) ? 4 : 2;
+    d->adsz = c->code64 ? 8 : (c->code32 ? 4 : 2);
+    d->rex = 0;
+    d->seg = -1;
+    d->rep = 0;
+    d->pfx66 = 0;
+    for (;;) {
+        int pk;
+        if (XC_F8(c, b)) goto fault;
+        pk = xc_pfx[b];
+        if (!pk) break;
+        if (pk == 1) {
+            d->pfx66 = 1;
+            d->opsz = (c->code64 || c->code32) ? 2 : 4;
+        } else if (pk == 2) {
+            d->adsz = c->code64 ? 4 : (c->code32 ? 2 : 4);
+        } else if (pk == 3) {
+            d->rep = (int)b;
+        } else if (pk >= 8) {
+            d->seg = pk - 8;
+        }
+    }
+    if (c->code64 && (b & 0xf0) == 0x40) {
+        d->rex = (int)b;
+        if (b & 8) d->opsz = 8;
+        if (XC_F8(c, b)) goto fault;
+        while ((b & 0xf0) == 0x40) {
+            d->rex = (int)b;
+            d->opsz = (b & 8) ? 8 : (d->pfx66 ? 2 : 4);
+            if (XC_F8(c, b)) goto fault;
+        }
+    }
+    if (b == 0x0f) {
+        if (XC_F8(c, b)) goto fault;
+        r = xc_exec0f(c, (int)b);
+    } else {
+        r = xc_exec1(c, (int)b);
+    }
+    if (c->exc >= 0) goto fault;
+    (void)r;
+    c->rip = c->ip;
+    return 0;
+fault:
+    if (c->exc < 0) c->exc = XC_V_GP;
+    {
+        int vec = c->exc, has = c->exc_has_err;
+        uint32_t err = c->exc_err;
+        if (xc_deliver(c, vec, has, err, 0, c->rip)) return 1;
+    }
+    return 0;
+}
+
+/* ---- public API ---- */
+
+/* Power-on reset state (SDM vol. 3 table 9-1): real mode, CS:IP = F000:FFF0 (base FFFF0000). */
+void xc_init(xc_cpu *c) {
+    int i;
+    void *ud = c->ud;
+    if (!xc_par_ready) {
+        for (i = 0; i < 256; i++) {
+            int n = 0, k;
+            for (k = 0; k < 8; k++) n += (i >> k) & 1;
+            xc_par[i] = (unsigned char)((n & 1) == 0);
+        }
+        memset(xc_pfx, 0, sizeof xc_pfx);
+        xc_pfx[0x66] = 1;
+        xc_pfx[0x67] = 2;
+        xc_pfx[0xf2] = 3;
+        xc_pfx[0xf3] = 3;
+        xc_pfx[0xf0] = 4;
+        xc_pfx[0x26] = 8 + XC_ES;
+        xc_pfx[0x2e] = 8 + XC_CS;
+        xc_pfx[0x36] = 8 + XC_SS;
+        xc_pfx[0x3e] = 8 + XC_DS;
+        xc_pfx[0x64] = 8 + XC_FS;
+        xc_pfx[0x65] = 8 + XC_GS;
+        xc_tab1_init();
+        xc_tab2_init();
+        xc_par_ready = 1;
+    }
+    c->nram = 0;
+    memset(c->r, 0, sizeof c->r);
+    c->r[2] = 0x000806f8; /* EDX: processor signature */
+    c->rip = 0xfff0;
+    c->fl = 2;
+    c->cc_op = XC_CC_EAGER;
+    memset(c->seg, 0, sizeof c->seg);
+    for (i = 0; i < 6; i++) {
+        c->seg[i].limit = 0xffff;
+        c->seg[i].attr = 0x93;
+    }
+    c->seg[XC_CS].sel = 0xf000;
+    c->seg[XC_CS].base = 0xffff0000ULL;
+    c->seg[XC_CS].attr = 0x9b;
+    c->seg[XC_LDTR].limit = 0xffff;
+    c->seg[XC_LDTR].attr = 0x82;
+    c->seg[XC_TR].limit = 0xffff;
+    c->seg[XC_TR].attr = 0x8b;
+    c->gdt_base = c->idt_base = 0;
+    c->gdt_lim = c->idt_lim = 0xffff;
+    c->cr0 = 0x60000010ULL;
+    c->cr2 = c->cr3 = c->cr4 = c->cr8 = 0;
+    c->efer = 0;
+    memset(c->dr, 0, sizeof c->dr);
+    c->dr[6] = 0xffff0ff0ULL;
+    c->dr[7] = 0x400;
+    c->cpl = 0;
+    c->lma = 0;
+    c->star = c->lstar = c->sfmask = c->kgsbase = 0;
+    memset(c->msr, 0, sizeof c->msr);
+    c->apic_base = 0xfee00900ULL;
+    c->msr[XC_MSR_PAT] = 0x0007040600070406ULL;
+    c->msr[XC_MSR_MISC] = 1;
+    c->tsc_off = 0;
+    memset(c->fp.xmm, 0, sizeof c->fp.xmm);
+    c->fp.mxcsr = 0x1f80;
+    xc_fninit(c);
+    c->fp.fcw = 0x40;
+    memset(c->fp.regs, 0, sizeof c->fp.regs);
+    xc_tlb_flush(c);
+    c->exc = -1;
+    c->shadow = 0;
+    c->halted = 0;
+    c->stop = 0;
+    c->irq_pending = 0;
+    c->icount = 0;
+    c->why[0] = 0;
+    c->ud = ud;
+    xc_update_mode(c);
+}
+
+/* Run up to BUDGET instructions. Returns XC_RUN_*. External interrupts are taken between
+   instructions when c->irq_pending is set and the guest has interrupts enabled. */
+int xc_run(xc_cpu *c, long budget) {
+    long n;
+    c->stop = 0;
+    for (n = 0; n < budget; n++) {
+        if (c->irq_pending && c->intr && (c->fl & XC_IF) && !c->shadow) {
+            int vec = c->intr(c->ud);
+            if (vec >= 0) {
+                c->halted = 0;
+                if (xc_deliver(c, vec, 0, 0, 0, c->rip)) return XC_RUN_SHUTDOWN;
+            }
+        }
+        if (c->shadow) c->shadow--;
+        if (c->halted) return (c->fl & XC_IF) ? XC_RUN_HLT : XC_RUN_HLT_OFF;
+        if (xc_step(c)) return XC_RUN_SHUTDOWN;
+        c->icount++;
+        if (c->stop) return c->stop == 2 ? XC_RUN_SHUTDOWN : XC_RUN_STOP;
+        if (c->halted) return (c->fl & XC_IF) ? XC_RUN_HLT : XC_RUN_HLT_OFF;
+    }
+    return XC_RUN_BUDGET;
+}
+
+/* ---- register state in the KVM structures ---- */
+
+void xc_get_regs(xc_cpu *c, vmk_regs *r) {
+    r->rax = c->r[0]; r->rcx = c->r[1]; r->rdx = c->r[2]; r->rbx = c->r[3];
+    r->rsp = c->r[4]; r->rbp = c->r[5]; r->rsi = c->r[6]; r->rdi = c->r[7];
+    r->r8 = c->r[8]; r->r9 = c->r[9]; r->r10 = c->r[10]; r->r11 = c->r[11];
+    r->r12 = c->r[12]; r->r13 = c->r[13]; r->r14 = c->r[14]; r->r15 = c->r[15];
+    r->rip = c->rip;
+    r->rflags = xc_rflags(c);
+}
+
+void xc_set_regs(xc_cpu *c, const vmk_regs *r) {
+    c->r[0] = r->rax; c->r[1] = r->rcx; c->r[2] = r->rdx; c->r[3] = r->rbx;
+    c->r[4] = r->rsp; c->r[5] = r->rbp; c->r[6] = r->rsi; c->r[7] = r->rdi;
+    c->r[8] = r->r8; c->r[9] = r->r9; c->r[10] = r->r10; c->r[11] = r->r11;
+    c->r[12] = r->r12; c->r[13] = r->r13; c->r[14] = r->r14; c->r[15] = r->r15;
+    c->rip = r->rip;
+    c->fl = r->rflags | 2;
+    c->cc_op = XC_CC_EAGER;
+    c->halted = 0;
+}
+
+static void xc_seg_to_kvm(const xc_seg *s, vmk_seg *k) {
+    memset(k, 0, sizeof *k);
+    k->base = s->base;
+    k->limit = s->limit;
+    k->selector = s->sel;
+    k->type = (uint8_t)(s->attr & 15);
+    k->s = (uint8_t)((s->attr >> 4) & 1);
+    k->dpl = (uint8_t)((s->attr >> 5) & 3);
+    k->present = (uint8_t)((s->attr >> 7) & 1);
+    k->avl = (uint8_t)((s->attr >> 12) & 1);
+    k->l = (uint8_t)((s->attr >> 13) & 1);
+    k->db = (uint8_t)((s->attr >> 14) & 1);
+    k->g = (uint8_t)((s->attr >> 15) & 1);
+    k->unusable = (uint8_t)((s->attr >> 16) & 1);
+}
+
+static void xc_seg_from_kvm(xc_seg *s, const vmk_seg *k) {
+    s->base = k->base;
+    s->limit = k->limit;
+    s->sel = k->selector;
+    s->attr = (uint32_t)(k->type & 15) | ((uint32_t)(k->s & 1) << 4) | ((uint32_t)(k->dpl & 3) << 5) |
+              ((uint32_t)(k->present & 1) << 7) | ((uint32_t)(k->avl & 1) << 12) | ((uint32_t)(k->l & 1) << 13) |
+              ((uint32_t)(k->db & 1) << 14) | ((uint32_t)(k->g & 1) << 15) | ((uint32_t)(k->unusable & 1) << 16);
+}
+
+void xc_get_sregs(xc_cpu *c, vmk_sregs *s) {
+    memset(s, 0, sizeof *s);
+    xc_seg_to_kvm(&c->seg[XC_CS], &s->cs);
+    xc_seg_to_kvm(&c->seg[XC_DS], &s->ds);
+    xc_seg_to_kvm(&c->seg[XC_ES], &s->es);
+    xc_seg_to_kvm(&c->seg[XC_FS], &s->fs);
+    xc_seg_to_kvm(&c->seg[XC_GS], &s->gs);
+    xc_seg_to_kvm(&c->seg[XC_SS], &s->ss);
+    xc_seg_to_kvm(&c->seg[XC_TR], &s->tr);
+    xc_seg_to_kvm(&c->seg[XC_LDTR], &s->ldt);
+    s->gdt.base = c->gdt_base;
+    s->gdt.limit = (uint16_t)c->gdt_lim;
+    s->idt.base = c->idt_base;
+    s->idt.limit = (uint16_t)c->idt_lim;
+    s->cr0 = c->cr0;
+    s->cr2 = c->cr2;
+    s->cr3 = c->cr3;
+    s->cr4 = c->cr4;
+    s->cr8 = c->cr8;
+    s->efer = c->efer;
+    s->apic_base = c->apic_base;
+}
+
+void xc_set_sregs(xc_cpu *c, const vmk_sregs *s) {
+    xc_seg_from_kvm(&c->seg[XC_CS], &s->cs);
+    xc_seg_from_kvm(&c->seg[XC_DS], &s->ds);
+    xc_seg_from_kvm(&c->seg[XC_ES], &s->es);
+    xc_seg_from_kvm(&c->seg[XC_FS], &s->fs);
+    xc_seg_from_kvm(&c->seg[XC_GS], &s->gs);
+    xc_seg_from_kvm(&c->seg[XC_SS], &s->ss);
+    xc_seg_from_kvm(&c->seg[XC_TR], &s->tr);
+    xc_seg_from_kvm(&c->seg[XC_LDTR], &s->ldt);
+    c->gdt_base = s->gdt.base;
+    c->gdt_lim = s->gdt.limit;
+    c->idt_base = s->idt.base;
+    c->idt_lim = s->idt.limit;
+    c->cr0 = s->cr0 | 0x10;
+    c->cr2 = s->cr2;
+    c->cr3 = s->cr3;
+    c->cr4 = s->cr4;
+    c->cr8 = s->cr8;
+    c->efer = s->efer;
+    c->lma = (s->efer & 0x400) != 0;
+    if (s->apic_base) c->apic_base = s->apic_base;
+    c->cpl = (c->cr0 & 1) ? (int)((c->seg[XC_SS].attr >> 5) & 3) : 0;
+    xc_update_mode(c);
+    xc_tlb_flush(c);
+}
+
+/* Translate guest-linear LA with the current paging mode (for debuggers): 0 and *PA, or -EFAULT. */
+int xc_translate(xc_cpu *c, uint64_t la, uint64_t *pa) {
+    int wok, r;
+    int exc = c->exc;
+    uint64_t cr2 = c->cr2;
+    c->exc = -1;
+    r = xc_walk(c, la, XC_ACC_R, 0, pa, &wok);
+    c->exc = exc;
+    c->cr2 = cr2;
+    return r ? -EFAULT : 0;
+}

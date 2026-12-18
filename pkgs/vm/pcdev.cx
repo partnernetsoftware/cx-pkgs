@@ -1,0 +1,598 @@
+#pragma cx module pcdev
+/* pkgs/vm/pcdev.cx -- PC interrupt and timer chips for the software CPU (vm.pcdev), pure .cx.
+ *
+ * Implements, in user space, what the KVM backend gets from the kernel's in-kernel irqchip:
+ * the two cascaded 8259A programmable interrupt controllers (ports 0x20/0x21, 0xa0/0xa1, edge/
+ * level control 0x4d0/0x4d1), the 8254 programmable interval timer (ports 0x40-0x43, channel 2
+ * gate and output through port 0x61) and the local APIC of one CPU in xAPIC mode (MMIO page at
+ * the APIC base, timer one-shot/periodic, fixed self-IPIs, ExtINT from the 8259 through LINT0).
+ * Written from the Intel 8259A and 8254 data sheets and the Intel SDM vol. 3 chapter 11 (APIC);
+ * no QEMU code (cx-qemu plan 7.5).
+ *
+ * Time is host nanoseconds (the caller passes it in): the PIT counts at 1.193182 MHz, the APIC
+ * timer at 1 GHz divided by its divide configuration (CPUID leaf 0x15 of vm.x86 says the same).
+ *
+ *   void pd_init(pd_chips *p, int64_t now)
+ *   int  pd_io(pd_chips *p, int port, int size, int out, uint32_t *val, int64_t now) 1 = handled
+ *   int  pd_apic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val, int64_t now)
+ *   void pd_set_irq(pd_chips *p, int irq, int level)       legacy IRQ line 0..15
+ *   void pd_tick(pd_chips *p, int64_t now)                 fire due timers
+ *   int64_t pd_next_event(pd_chips *p, int64_t now)        nanoseconds until the next timer event
+ *   int  pd_pending(pd_chips *p)                           1 when the CPU should take an interrupt
+ *   int  pd_ack(pd_chips *p)                               vector to deliver now, or -1 */
+
+typedef struct pd_pic {
+    uint8_t irr, isr, imr, elcr;
+    uint8_t lines;      /* current input levels */
+    uint8_t base;       /* vector base (ICW2) */
+    uint8_t init;       /* 0 = ready, 1..3 = expecting ICW2..ICW4 */
+    uint8_t icw4, single, aeoi;
+    uint8_t read_isr;   /* OCW3: command port reads ISR (1) or IRR (0) */
+    uint8_t poll;
+} pd_pic;
+
+typedef struct pd_pitch {
+    uint32_t reload;    /* 1..65536 */
+    int mode;           /* 0..5 */
+    int rw;             /* 1 lsb, 2 msb, 3 lsb then msb */
+    int wflip, rflip;   /* next byte is the msb */
+    int latched, latch, lflip;
+    int64_t start;      /* time the count was loaded (ns) */
+    int armed;          /* a count was written (mode 0 one-shot pending) */
+    int gate;
+    int64_t next_irq;   /* channel 0: time of the next IRQ 0 edge, 0 = none */
+    uint32_t wbuf;
+} pd_pitch;
+
+typedef struct pd_apic {
+    uint32_t id, tpr, svr, ldr, dfr, esr;
+    uint32_t lvt[7];    /* CMCI(0x2f0) timer(0x320) thermal perf lint0 lint1 error */
+    uint32_t icr_lo, icr_hi;
+    uint32_t tmr_init, tmr_div;
+    int64_t tmr_start;  /* time the current period started */
+    int64_t tmr_next;   /* next expiry, 0 = stopped */
+    uint32_t irr[8], isr[8], tmr[8];
+    int hw_enabled;     /* IA32_APIC_BASE bit 11 */
+} pd_apic;
+
+typedef struct pd_chips {
+    pd_pic pic[2];
+    pd_pitch pit[3];
+    pd_apic apic;
+    int port61;         /* bit 0 gate 2, bit 1 speaker */
+    int refresh;
+    int64_t now;
+} pd_chips;
+
+enum { PD_LVT_CMCI = 0, PD_LVT_TIMER = 1, PD_LVT_THERM = 2, PD_LVT_PERF = 3, PD_LVT_LINT0 = 4,
+       PD_LVT_LINT1 = 5, PD_LVT_ERROR = 6 };
+
+#define PD_PIT_HZ 1193182LL
+
+/* ---- 8259A ---- */
+
+static int pd_pic_prio(uint8_t bits) {
+    int i;
+    for (i = 0; i < 8; i++)
+        if (bits & (1 << i)) return i;
+    return 8;
+}
+
+/* highest-priority request that outranks everything in service, or -1 */
+static int pd_pic_get(pd_pic *c) {
+    int req = pd_pic_prio((uint8_t)(c->irr & ~c->imr)), svc = pd_pic_prio(c->isr);
+    if (req == 8 || req >= svc) return -1;
+    return req;
+}
+
+static void pd_pic_line(pd_pic *c, int bit, int level) {
+    uint8_t m = (uint8_t)(1 << bit);
+    if (c->elcr & m) {
+        if (level) c->irr |= m;
+        else c->irr &= (uint8_t)~m;
+    } else if (level && !(c->lines & m)) {
+        c->irr |= m;
+    }
+    if (level) c->lines |= m;
+    else c->lines &= (uint8_t)~m;
+}
+
+static void pd_cascade(pd_chips *p) { pd_pic_line(&p->pic[0], 2, pd_pic_get(&p->pic[1]) >= 0); }
+
+/* Drive legacy IRQ line IRQ (0..15) to LEVEL. */
+void pd_set_irq(pd_chips *p, int irq, int level) {
+    if (irq < 0 || irq > 15) return;
+    if (irq < 8) pd_pic_line(&p->pic[0], irq, level);
+    else pd_pic_line(&p->pic[1], irq - 8, level);
+    pd_cascade(p);
+}
+
+/* acknowledge: the vector, with ISR set (an 8259 interrupt acknowledge cycle) */
+static int pd_pic_ack(pd_chips *p) {
+    int irq = pd_pic_get(&p->pic[0]), vec;
+    pd_pic *c = &p->pic[0];
+    if (irq < 0) return c->base | 7; /* spurious IRQ 7 */
+    if (!c->aeoi) c->isr |= (uint8_t)(1 << irq);
+    if (!(c->elcr & (1 << irq))) c->irr &= (uint8_t)~(1 << irq);
+    if (irq == 2) {
+        pd_pic *s = &p->pic[1];
+        int sirq = pd_pic_get(s);
+        if (sirq < 0) {
+            vec = s->base | 7;
+        } else {
+            if (!s->aeoi) s->isr |= (uint8_t)(1 << sirq);
+            if (!(s->elcr & (1 << sirq))) s->irr &= (uint8_t)~(1 << sirq);
+            vec = s->base + sirq;
+        }
+        pd_cascade(p);
+        return vec;
+    }
+    return c->base + irq;
+}
+
+static void pd_pic_write(pd_chips *p, int which, int port1, uint8_t v) {
+    pd_pic *c = &p->pic[which];
+    if (!port1) {
+        if (v & 0x10) { /* ICW1 */
+            c->init = 1;
+            c->icw4 = v & 1;
+            c->single = (v >> 1) & 1;
+            c->imr = 0;
+            c->isr = 0;
+            c->irr = 0;
+            c->read_isr = 0;
+            c->aeoi = 0;
+            c->lines = 0;
+        } else if (v & 0x08) { /* OCW3 */
+            if (v & 2) c->read_isr = v & 1;
+            c->poll = (v >> 2) & 1;
+        } else { /* OCW2 */
+            int cmd = v >> 5;
+            if (cmd == 1) { /* non-specific EOI */
+                int i = pd_pic_prio(c->isr);
+                if (i < 8) c->isr &= (uint8_t)~(1 << i);
+            } else if (cmd == 3) { /* specific EOI */
+                c->isr &= (uint8_t)~(1 << (v & 7));
+            }
+            /* level-triggered lines still asserted request again */
+            c->irr |= (uint8_t)(c->lines & c->elcr);
+        }
+    } else {
+        switch (c->init) {
+        case 1:
+            c->base = v & 0xf8;
+            c->init = c->single ? (c->icw4 ? 3 : 0) : 2;
+            break;
+        case 2:
+            c->init = c->icw4 ? 3 : 0;
+            break;
+        case 3:
+            c->aeoi = (v >> 1) & 1;
+            c->init = 0;
+            break;
+        default:
+            c->imr = v;
+            break;
+        }
+    }
+    pd_cascade(p);
+}
+
+static uint8_t pd_pic_read(pd_chips *p, int which, int port1) {
+    pd_pic *c = &p->pic[which];
+    if (c->poll) {
+        int irq = pd_pic_get(c);
+        c->poll = 0;
+        if (irq < 0) return 0;
+        c->isr |= (uint8_t)(1 << irq);
+        c->irr &= (uint8_t)~(1 << irq);
+        return (uint8_t)(0x80 | irq);
+    }
+    if (port1) return c->imr;
+    return c->read_isr ? c->isr : c->irr;
+}
+
+/* ---- 8254 ---- */
+
+static int64_t pd_ticks(int64_t ns) { return ns <= 0 ? 0 : (int64_t)((ns / 1000000000LL) * PD_PIT_HZ + ((ns % 1000000000LL) * PD_PIT_HZ) / 1000000000LL); }
+
+static int64_t pd_ns(int64_t ticks) { return (ticks / PD_PIT_HZ) * 1000000000LL + ((ticks % PD_PIT_HZ) * 1000000000LL) / PD_PIT_HZ; }
+
+static uint32_t pd_pit_count(pd_pitch *t, int64_t now) {
+    int64_t el;
+    if (!t->armed) return 0;
+    el = pd_ticks(now - t->start);
+    if (t->mode == 0 || t->mode == 1 || t->mode == 4 || t->mode == 5) {
+        if (el < (int64_t)t->reload) return (uint32_t)((int64_t)t->reload - el) & 0xffff;
+        return (uint32_t)(0x10000 - ((el - (int64_t)t->reload) & 0xffff)) & 0xffff;
+    }
+    if (t->mode == 3) return (uint32_t)(((int64_t)t->reload - (2 * el) % (int64_t)t->reload) & 0xfffe);
+    return (uint32_t)((int64_t)t->reload - el % (int64_t)t->reload) & 0xffff;
+}
+
+static int pd_pit_out(pd_pitch *t, int64_t now) {
+    int64_t el;
+    if (!t->armed) return t->mode == 0 ? 0 : 1;
+    el = pd_ticks(now - t->start);
+    switch (t->mode) {
+    case 0: return el >= (int64_t)t->reload;
+    case 2: return (el % (int64_t)t->reload) != (int64_t)t->reload - 1;
+    case 3: return (el % (int64_t)t->reload) < ((int64_t)t->reload + 1) / 2;
+    default: return el != (int64_t)t->reload;
+    }
+}
+
+static void pd_pit_load(pd_chips *p, int ch, uint32_t v) {
+    pd_pitch *t = &p->pit[ch];
+    t->reload = v == 0 ? 0x10000 : v;
+    t->start = p->now;
+    t->armed = 1;
+    if (ch == 0) {
+        if (t->mode == 2 || t->mode == 3) t->next_irq = p->now + pd_ns(t->reload);
+        else if (t->mode == 0 || t->mode == 4) t->next_irq = p->now + pd_ns(t->reload);
+        else t->next_irq = 0;
+        if (t->next_irq <= p->now) t->next_irq = p->now + 1;
+        pd_set_irq(p, 0, 0);
+    }
+}
+
+static void pd_pit_write(pd_chips *p, int port, uint8_t v) {
+    if (port == 3) {
+        int ch = v >> 6, rw = (v >> 4) & 3;
+        pd_pitch *t;
+        if (ch == 3) { /* read-back: latch counts of the selected channels */
+            int i;
+            for (i = 0; i < 3; i++) {
+                if ((v & (2 << i)) && !(v & 0x20)) {
+                    p->pit[i].latched = 1;
+                    p->pit[i].latch = (int)pd_pit_count(&p->pit[i], p->now);
+                    p->pit[i].lflip = 0;
+                }
+            }
+            return;
+        }
+        t = &p->pit[ch];
+        if (rw == 0) {
+            t->latched = 1;
+            t->latch = (int)pd_pit_count(t, p->now);
+            t->lflip = 0;
+            return;
+        }
+        t->rw = rw;
+        t->mode = (v >> 1) & 7;
+        if (t->mode > 5) t->mode -= 4;
+        t->wflip = 0;
+        t->rflip = 0;
+        t->armed = 0;
+        if (ch == 0) {
+            t->next_irq = 0;
+            pd_set_irq(p, 0, 0);
+        }
+        return;
+    }
+    {
+        pd_pitch *t = &p->pit[port];
+        if (t->rw == 1) pd_pit_load(p, port, v);
+        else if (t->rw == 2) pd_pit_load(p, port, (uint32_t)v << 8);
+        else if (!t->wflip) {
+            t->wbuf = v;
+            t->wflip = 1;
+            if (t->mode == 0) t->armed = 0; /* writing the first byte stops the count in mode 0 */
+        } else {
+            t->wflip = 0;
+            pd_pit_load(p, port, t->wbuf | ((uint32_t)v << 8));
+        }
+    }
+}
+
+static uint8_t pd_pit_read(pd_chips *p, int port) {
+    pd_pitch *t = &p->pit[port];
+    int v;
+    if (t->latched) {
+        if (t->rw == 3 && !t->lflip) {
+            t->lflip = 1;
+            return (uint8_t)(t->latch & 0xff);
+        }
+        v = t->rw == 2 ? (t->latch >> 8) : (t->rw == 3 ? t->latch >> 8 : t->latch);
+        t->latched = 0;
+        t->lflip = 0;
+        return (uint8_t)v;
+    }
+    v = (int)pd_pit_count(t, p->now);
+    if (t->rw == 1) return (uint8_t)v;
+    if (t->rw == 2) return (uint8_t)(v >> 8);
+    t->rflip ^= 1;
+    return (uint8_t)(t->rflip ? v : v >> 8);
+}
+
+/* ---- local APIC ---- */
+
+static void pd_bit_set(uint32_t *v, int n) { v[n >> 5] |= 1u << (n & 31); }
+static void pd_bit_clr(uint32_t *v, int n) { v[n >> 5] &= ~(1u << (n & 31)); }
+
+static int pd_bit_top(const uint32_t *v) {
+    int i, b;
+    for (i = 7; i >= 0; i--)
+        if (v[i])
+            for (b = 31; b >= 0; b--)
+                if (v[i] & (1u << b)) return i * 32 + b;
+    return -1;
+}
+
+static int pd_apic_on(pd_apic *a) { return a->hw_enabled && (a->svr & 0x100); }
+
+static uint32_t pd_apic_divisor(pd_apic *a) {
+    uint32_t v = (a->tmr_div & 3) | ((a->tmr_div & 8) >> 1);
+    return v == 7 ? 1 : 2u << v;
+}
+
+static void pd_apic_irq(pd_apic *a, int vec) {
+    if (vec < 16 || !pd_apic_on(a)) return;
+    pd_bit_set(a->irr, vec);
+}
+
+static void pd_apic_timer_start(pd_apic *a, int64_t now) {
+    if (a->tmr_init == 0) {
+        a->tmr_next = 0;
+        return;
+    }
+    a->tmr_start = now;
+    a->tmr_next = now + (int64_t)a->tmr_init * (int64_t)pd_apic_divisor(a);
+}
+
+static uint32_t pd_apic_cur(pd_apic *a, int64_t now) {
+    int64_t el, per;
+    if (!a->tmr_next || a->tmr_init == 0) return 0;
+    per = (int64_t)a->tmr_init * (int64_t)pd_apic_divisor(a);
+    el = now - a->tmr_start;
+    if (el >= per) return 0;
+    return (uint32_t)((per - el) / (int64_t)pd_apic_divisor(a));
+}
+
+static int pd_ppr(pd_apic *a) {
+    int isrv = pd_bit_top(a->isr);
+    int tp = (int)(a->tpr & 0xf0);
+    int ip = isrv < 0 ? 0 : (isrv & 0xf0);
+    return tp >= ip ? (int)a->tpr : ip;
+}
+
+/* highest IRR vector the CPU may take now, or -1 */
+static int pd_apic_deliverable(pd_apic *a) {
+    int v = pd_bit_top(a->irr);
+    if (v < 0) return -1;
+    if ((v & 0xf0) <= (pd_ppr(a) & 0xf0)) return -1;
+    return v;
+}
+
+/* the 8259 output reaches the CPU: directly with the APIC off, else through LINT0 as ExtINT */
+static int pd_extint(pd_chips *p) {
+    pd_apic *a = &p->apic;
+    if (pd_pic_get(&p->pic[0]) < 0) return 0;
+    if (!a->hw_enabled) return 1;
+    if (!(a->svr & 0x100)) return 1; /* software-disabled APIC passes LINT0 through: virtual wire */
+    if (a->lvt[PD_LVT_LINT0] & 0x10000) return 0;
+    return ((a->lvt[PD_LVT_LINT0] >> 8) & 7) == 7;
+}
+
+int pd_pending(pd_chips *p) { return pd_extint(p) || pd_apic_deliverable(&p->apic) >= 0; }
+
+int pd_ack(pd_chips *p) {
+    pd_apic *a = &p->apic;
+    int v = pd_apic_deliverable(a);
+    if (v >= 0) {
+        pd_bit_clr(a->irr, v);
+        pd_bit_set(a->isr, v);
+        return v;
+    }
+    if (pd_extint(p)) return pd_pic_ack(p);
+    return -1;
+}
+
+static void pd_apic_eoi(pd_chips *p) {
+    pd_apic *a = &p->apic;
+    int v = pd_bit_top(a->isr);
+    if (v >= 0) {
+        pd_bit_clr(a->isr, v);
+        pd_bit_clr(a->tmr, v);
+    }
+}
+
+/* IA32_APIC_BASE written: bit 11 enables the APIC (disabling resets it to power-on state) */
+void pd_apic_base(pd_chips *p, uint64_t v) {
+    pd_apic *a = &p->apic;
+    int on = (int)((v >> 11) & 1), i;
+    if (!on && a->hw_enabled) {
+        memset(a->irr, 0, sizeof a->irr);
+        memset(a->isr, 0, sizeof a->isr);
+        for (i = 0; i < 7; i++) a->lvt[i] = 0x10000;
+        a->svr = 0xff;
+        a->tmr_next = 0;
+    }
+    a->hw_enabled = on;
+}
+
+/* APIC register access at byte offset OFF of the APIC page (32-bit registers on 16-byte slots). */
+int pd_apic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val, int64_t now) {
+    pd_apic *a = &p->apic;
+    int reg = (int)((off >> 4) & 0xff);
+    uint32_t v = (uint32_t)*val;
+    p->now = now;
+    if (!wr) {
+        uint32_t r = 0;
+        switch (reg) {
+        case 0x02: r = a->id; break;
+        case 0x03: r = 0x00050014; break; /* version 0x14, 6 LVT entries */
+        case 0x08: r = a->tpr; break;
+        case 0x0a: r = (uint32_t)pd_ppr(a); break;
+        case 0x0d: r = a->ldr; break;
+        case 0x0e: r = a->dfr | 0x0fffffff; break;
+        case 0x0f: r = a->svr; break;
+        case 0x28: r = a->esr; break;
+        case 0x2f: r = a->lvt[PD_LVT_CMCI]; break;
+        case 0x30: r = a->icr_lo & ~0x1000u; break;
+        case 0x31: r = a->icr_hi; break;
+        case 0x32: r = a->lvt[PD_LVT_TIMER]; break;
+        case 0x33: r = a->lvt[PD_LVT_THERM]; break;
+        case 0x34: r = a->lvt[PD_LVT_PERF]; break;
+        case 0x35: r = a->lvt[PD_LVT_LINT0]; break;
+        case 0x36: r = a->lvt[PD_LVT_LINT1]; break;
+        case 0x37: r = a->lvt[PD_LVT_ERROR]; break;
+        case 0x38: r = a->tmr_init; break;
+        case 0x39: r = pd_apic_cur(a, now); break;
+        case 0x3e: r = a->tmr_div; break;
+        default:
+            if (reg >= 0x10 && reg < 0x18) r = a->isr[reg - 0x10];
+            else if (reg >= 0x18 && reg < 0x20) r = a->tmr[reg - 0x18];
+            else if (reg >= 0x20 && reg < 0x28) r = a->irr[reg - 0x20];
+            break;
+        }
+        *val = (uint64_t)r >> (8 * (off & 3));
+        (void)len;
+        return 0;
+    }
+    switch (reg) {
+    case 0x02: a->id = v & 0xff000000u; break;
+    case 0x08: a->tpr = v & 0xff; break;
+    case 0x0b: pd_apic_eoi(p); break;
+    case 0x0d: a->ldr = v & 0xff000000u; break;
+    case 0x0e: a->dfr = v | 0x0fffffffu; break;
+    case 0x0f:
+        a->svr = v & 0x13ff;
+        if (!(a->svr & 0x100)) {
+            int i;
+            for (i = 0; i < 7; i++) a->lvt[i] |= 0x10000;
+        }
+        break;
+    case 0x28: a->esr = 0; break;
+    case 0x2f: a->lvt[PD_LVT_CMCI] = v & 0x117ff; break;
+    case 0x30: {
+        int vec = (int)(v & 0xff), mode = (int)((v >> 8) & 7), sh = (int)((v >> 18) & 3);
+        a->icr_lo = v & ~0x1000u;
+        if (mode == 0 && (sh == 1 || sh == 2 || (sh == 0 && (a->icr_hi >> 24) == (a->id >> 24))))
+            pd_apic_irq(a, vec);
+        break;
+    }
+    case 0x31: a->icr_hi = v & 0xff000000u; break;
+    case 0x32:
+        if (!(a->svr & 0x100)) v |= 0x10000;
+        a->lvt[PD_LVT_TIMER] = v & 0x700ff;
+        break;
+    case 0x33: a->lvt[PD_LVT_THERM] = v & 0x117ff; break;
+    case 0x34: a->lvt[PD_LVT_PERF] = v & 0x117ff; break;
+    case 0x35: a->lvt[PD_LVT_LINT0] = (a->svr & 0x100 ? v : v | 0x10000) & 0x1a7ff; break;
+    case 0x36: a->lvt[PD_LVT_LINT1] = (a->svr & 0x100 ? v : v | 0x10000) & 0x1a7ff; break;
+    case 0x37: a->lvt[PD_LVT_ERROR] = v & 0x110ff; break;
+    case 0x38:
+        a->tmr_init = v;
+        pd_apic_timer_start(a, now);
+        break;
+    case 0x3e:
+        a->tmr_div = v & 0xb;
+        break;
+    case 0x3f: /* self IPI (x2APIC only; ignore in xAPIC) */
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+/* ---- ports and time ---- */
+
+/* Port access for the chips here: 1 when PORT belongs to them (VAL read or written), else 0. */
+int pd_io(pd_chips *p, int port, int size, int out, uint32_t *val, int64_t now) {
+    uint8_t v = (uint8_t)*val;
+    p->now = now;
+    (void)size;
+    switch (port) {
+    case 0x20: case 0x21: case 0xa0: case 0xa1:
+        if (out) pd_pic_write(p, port >= 0xa0, port & 1, v);
+        else *val = pd_pic_read(p, port >= 0xa0, port & 1);
+        return 1;
+    case 0x4d0: case 0x4d1:
+        if (out) p->pic[port & 1].elcr = (uint8_t)(v & (port == 0x4d0 ? 0xf8 : 0xde));
+        else *val = p->pic[port & 1].elcr;
+        return 1;
+    case 0x40: case 0x41: case 0x42: case 0x43:
+        if (out) pd_pit_write(p, port - 0x40, v);
+        else *val = port == 0x43 ? 0xff : pd_pit_read(p, port - 0x40);
+        return 1;
+    case 0x61:
+        if (out) {
+            int gate = v & 1;
+            if (gate && !(p->port61 & 1) && p->pit[2].armed) p->pit[2].start = now; /* rising gate restarts */
+            p->port61 = v & 0x0f;
+        } else {
+            p->refresh ^= 1;
+            *val = (uint32_t)(p->port61 & 0x0f) | (uint32_t)(p->refresh << 4) |
+                   (uint32_t)(pd_pit_out(&p->pit[2], now) << 5);
+        }
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Fire timers due at NOW: PIT channel 0 edges on IRQ 0, the APIC timer into the IRR. */
+void pd_tick(pd_chips *p, int64_t now) {
+    pd_pitch *t = &p->pit[0];
+    pd_apic *a = &p->apic;
+    p->now = now;
+    if (t->next_irq && now >= t->next_irq) {
+        pd_set_irq(p, 0, 1);
+        pd_set_irq(p, 0, 0);
+        if (t->mode == 2 || t->mode == 3) {
+            int64_t per = pd_ns(t->reload);
+            if (per < 1000) per = 1000;
+            t->next_irq += per;
+            if (t->next_irq <= now) t->next_irq = now + per; /* skip missed ticks */
+        } else {
+            t->next_irq = 0; /* mode 0 / 4: one terminal count */
+        }
+    }
+    if (a->tmr_next && now >= a->tmr_next) {
+        uint32_t lvt = a->lvt[PD_LVT_TIMER];
+        if (!(lvt & 0x10000)) pd_apic_irq(a, (int)(lvt & 0xff));
+        if (((lvt >> 17) & 3) == 1) {
+            int64_t per = (int64_t)a->tmr_init * (int64_t)pd_apic_divisor(a);
+            if (per < 1000) per = 1000;
+            a->tmr_start = a->tmr_next;
+            a->tmr_next += per;
+            if (a->tmr_next <= now) {
+                a->tmr_start = now;
+                a->tmr_next = now + per;
+            }
+        } else {
+            a->tmr_next = 0;
+        }
+    }
+}
+
+/* Nanoseconds from NOW to the next timer event (0 = due now), or -1 when none is armed. */
+int64_t pd_next_event(pd_chips *p, int64_t now) {
+    int64_t n = -1;
+    if (p->pit[0].next_irq) n = p->pit[0].next_irq - now;
+    if (p->apic.tmr_next && (n < 0 || p->apic.tmr_next - now < n)) n = p->apic.tmr_next - now;
+    if (n < -1) n = 0;
+    return n;
+}
+
+/* Power-on state: PICs uninitialized (all masked), PIT idle, APIC enabled with LVTs masked. */
+void pd_init(pd_chips *p, int64_t now) {
+    int i;
+    memset(p, 0, sizeof *p);
+    p->now = now;
+    for (i = 0; i < 2; i++) {
+        p->pic[i].imr = 0xff;
+        p->pic[i].base = (uint8_t)(i ? 0x70 : 0x08);
+    }
+    for (i = 0; i < 3; i++) {
+        p->pit[i].reload = 0x10000;
+        p->pit[i].rw = 3;
+        p->pit[i].gate = 1;
+    }
+    p->apic.hw_enabled = 1;
+    p->apic.svr = 0xff;
+    p->apic.dfr = 0xffffffffu;
+    for (i = 0; i < 7; i++) p->apic.lvt[i] = 0x10000;
+}

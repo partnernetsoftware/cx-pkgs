@@ -1,19 +1,24 @@
 #pragma cx module pc
-/* pkgs/vm/pc.cx -- minimal x86_64 PC machine on KVM (vm.pc): RAM, COM1, CMOS clock, reset paths,
- * and the single-vCPU run loop. Pure .cx over vm.kvm.
+/* pkgs/vm/pc.cx -- minimal x86_64 PC machine (vm.pc): RAM, COM1, CMOS clock, reset paths, and the
+ * single-vCPU run loop, on KVM when the host has it and on the software CPU (vm.x86 + vm.pcdev)
+ * otherwise. Pure .cx.
  *
  * Implements: the PC/AT I/O map a Linux guest touches when booted directly (no firmware):
  * COM1 16550 at 0x3f8 / IRQ 4 (vm.uart; console), COM2 at 0x2f8 / IRQ 3 (guest agent channel:
  * vmp_com2_send queues host bytes, pc->c2_sink receives guest bytes), MC146818 CMOS RTC at 0x70/0x71 (time and date in BCD,
  * status registers A-D), the 8042 reset line (0xfe to port 0x64) and the PCI reset control register
  * 0xcf9, PCI configuration mechanism #1 at 0xcf8/0xcfc answering "no device" (all ones), and the
- * POST port 0x80. The PIC, IOAPIC, LAPIC and PIT live in the kernel (vm.kvm). Written from the
+ * POST port 0x80. With KVM the PIC, LAPIC and PIT live in the kernel; on the software CPU vm.pcdev
+ * models them (8259 pair, 8254, local APIC; no IOAPIC, which a guest without ACPI/MP tables
+ * does not look for). Written from the
  * MC146818 and 8042 data sheets, the PCI Local Bus spec 3.0 section 3.2.2.3.2 and the KVM API
  * document; no QEMU code (cx-qemu plan 7.5).
  *
  * Memory: RAM at guest-physical 0 up to 3 GiB, the rest at 4 GiB; optional framebuffer slot.
  *
- *   int  vmp_create(vmp_pc *pc, long mem_mb)
+ *   int  vmp_create(vmp_pc *pc, long mem_mb)          KVM when usable, else the software CPU
+ *   int  vmp_create_accel(vmp_pc *pc, long mem_mb, int accel)   VMP_ACCEL_AUTO / _KVM / _SOFT
+ *   const char *vmp_accel_name(const vmp_pc *pc)     "kvm" or "soft"
  *   int  vmp_boot_linux(vmp_pc *pc, kernel, kn, initrd, in, cmdline)
  *   int  vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)   real-mode code at 0x1000
  *   int  vmp_add_virtio(vmp_pc *pc, vio_dev *d)   virtio-mmio slot (blk, input, ...) before booting
@@ -32,6 +37,8 @@
  * vmp_run returns a VMP_STOP_* value (>= 0) or -errno; serial output collects in pc->uart.tx
  * (vmu_tx_take) and goes to pc->out_fd as it arrives when that is >= 0. */
 #pragma cx use vm.kvm
+#pragma cx use vm.x86
+#pragma cx use vm.pcdev
 #pragma cx use vm.uart
 #pragma cx use vm.pcboot
 #pragma cx use vm.virtio
@@ -50,6 +57,12 @@ enum {
 };
 
 enum { VMP_LOW_MAX_MB = 3072, VMP_TICK_MS = 20, VMP_FB_SLOT = 2, VMP_MAX_VIO = 8 };
+
+/* which accelerator runs the vCPU */
+enum { VMP_ACCEL_AUTO = 0, VMP_ACCEL_KVM = 1, VMP_ACCEL_SOFT = 2 };
+
+/* instructions the software CPU runs between device checks */
+enum { VMP_SOFT_SLICE = 20000 };
 #define VMP_VIO_BASE 0xd8000000ULL
 #define VMP_FB_GPA 0xd0000000ULL
 
@@ -79,6 +92,12 @@ typedef struct vmp_pc {
     int nvio;
     long exits;
     char why[160];
+    int soft;              /* 1: the software CPU (vm.x86) runs the guest */
+    xc_cpu *xc;            /* software CPU state (soft only) */
+    pd_chips *pd;          /* PIC / PIT / local APIC (soft only) */
+    uint64_t *fb_bits;     /* framebuffer dirty bitmap (soft only) */
+    int64_t t0;            /* host time of power-on (soft clock origin) */
+    int soft_stop;         /* VMP_STOP_* a device asked for during the current slice */
 } vmp_pc;
 
 /* legacy PIC lines with nothing on them in this machine */
@@ -109,8 +128,14 @@ static void vmp_timer_off(void) {
     sy_syscall6(38, 0, (long)itv, 0, 0, 0);
 }
 
-/* Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU. */
-int vmp_create(vmp_pc *pc, long mem_mb) {
+static int vmp_soft_create(vmp_pc *pc, long mem_mb);
+static char vmp_note[96]; /* the software CPU's note, kept past vmp_destroy */
+
+/* Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU, on ACCEL:
+   VMP_ACCEL_KVM (fail without /dev/kvm), VMP_ACCEL_SOFT (the software CPU), or VMP_ACCEL_AUTO
+   (KVM when /dev/kvm opens, the software CPU when it is missing, not accessible or not
+   supported on this host). */
+int vmp_create_accel(vmp_pc *pc, long mem_mb, int accel) {
     int r;
     if (!pc || mem_mb < 64 || mem_mb > (1L << 20)) return -EINVAL;
     memset(pc, 0, sizeof *pc);
@@ -120,7 +145,10 @@ int vmp_create(vmp_pc *pc, long mem_mb) {
     pc->out_fd = -1;
     vmu_init(&pc->uart);
     vmu_init(&pc->uart2);
+    if (accel == VMP_ACCEL_SOFT) return vmp_soft_create(pc, mem_mb);
     r = vmk_open(&pc->sys);
+    if (r < 0 && accel == VMP_ACCEL_AUTO && (r == -ENODEV || r == -EACCES || r == -ENOSYS || r == -EPERM || r == -ENOENT))
+        return vmp_soft_create(pc, mem_mb);
     if (r < 0) return r;
     r = vmk_vm_create(&pc->sys, &pc->vm);
     if (r < 0) goto fail;
@@ -143,9 +171,31 @@ fail:
     return r;
 }
 
+/* vmp_create_accel with VMP_ACCEL_AUTO */
+int vmp_create(vmp_pc *pc, long mem_mb) { return vmp_create_accel(pc, mem_mb, VMP_ACCEL_AUTO); }
+
+/* "kvm" or "soft" */
+const char *vmp_accel_name(const vmp_pc *pc) { return pc && pc->soft ? "soft" : "kvm"; }
+
 /* Release the vCPU, VM, RAM and /dev/kvm. */
 void vmp_destroy(vmp_pc *pc) {
     if (!pc) return;
+    if (pc->soft) {
+        if (pc->xc) snprintf(vmp_note, sizeof vmp_note, "%s", pc->xc->why);
+        if (pc->ram) mm_free(pc->ram);
+        if (pc->fb) mm_free(pc->fb);
+        if (pc->fb_bits) mm_free(pc->fb_bits);
+        if (pc->xc) mm_free(pc->xc);
+        if (pc->pd) mm_free(pc->pd);
+        if (pc->c2_in) free(pc->c2_in);
+        pc->ram = pc->fb = 0;
+        pc->fb_bits = 0;
+        pc->xc = 0;
+        pc->pd = 0;
+        pc->c2_in = 0;
+        pc->c2_in_n = pc->c2_in_at = pc->c2_in_cap = 0;
+        return;
+    }
     vmk_vcpu_close(&pc->cpu);
     vmk_vm_close(&pc->vm);
     if (pc->ram) vmk_unmap(pc->ram, pc->ram_n);
@@ -166,6 +216,18 @@ int vmp_fb_enable(vmp_pc *pc, uint32_t w, uint32_t h) {
     long n;
     if (!pc || pc->fb || w < 64 || h < 64 || w > 8192 || h > 8192) return -EINVAL;
     n = ((long)w * 4 * (long)h + 0xffff) & ~0xffffL;
+    if (pc->soft) {
+        pc->fb = (unsigned char *)mm_zalloc(n);
+        pc->fb_bits = (uint64_t *)mm_zalloc((n / 4096 + 63) / 64 * 8);
+        if (!pc->fb || !pc->fb_bits) return -ENOMEM;
+        r = xc_ram_add(pc->xc, VMP_FB_GPA, pc->fb, (uint64_t)n, pc->fb_bits);
+        if (r < 0) return r;
+        pc->fb_w = w;
+        pc->fb_h = h;
+        pc->fb_stride = w * 4;
+        pc->fb_n = n;
+        return 0;
+    }
     r = vmk_mem_alloc(n, &pc->fb);
     if (r < 0) return r;
     r = vmk_mem_slot(&pc->vm, VMP_FB_SLOT, VMP_FB_GPA, pc->fb, (uint64_t)n, VMK_MEM_LOG_DIRTY_PAGES);
@@ -210,7 +272,14 @@ long vmp_fb_dirty(vmp_pc *pc) {
     words = (pages + 63) / 64;
     if (words > 8192) return -E2BIG;
     memset(vmp_bits, 0, (size_t)words * 8);
-    r = vmk_dirty_log(&pc->vm, VMP_FB_SLOT, vmp_bits);
+    if (pc->soft) {
+        memcpy(vmp_bits, pc->fb_bits, (size_t)words * 8);
+        memset(pc->fb_bits, 0, (size_t)words * 8);
+        xc_tlb_flush(pc->xc); /* the next write to each page marks it again */
+        r = 0;
+    } else {
+        r = vmk_dirty_log(&pc->vm, VMP_FB_SLOT, vmp_bits);
+    }
     if (r < 0) return r;
     for (i = 0; i < words; i++) {
         uint64_t v = vmp_bits[i];
@@ -220,6 +289,16 @@ long vmp_fb_dirty(vmp_pc *pc) {
         }
     }
     return n;
+}
+
+/* Drive legacy interrupt line IRQ to LEVEL on the in-kernel or the soft interrupt controller. */
+static void vmp_irq(vmp_pc *pc, int irq, int level) {
+    if (pc->soft) {
+        pd_set_irq(pc->pd, irq, level);
+        pc->xc->irq_pending = pd_pending(pc->pd);
+        return;
+    }
+    vmk_irq_line(&pc->vm, irq, level);
 }
 
 /* guest-physical [GPA, GPA+N) as a host pointer, or 0 when it is not all inside RAM */
@@ -235,7 +314,7 @@ static void vmp_vio_irq(void *ud, vio_dev *d, int level) {
     vmp_pc *pc = (vmp_pc *)ud;
     int i;
     for (i = 0; i < pc->nvio; i++) {
-        if (pc->vio[i] == d) vmk_irq_line(&pc->vm, vmp_vio_irqs[i], level);
+        if (pc->vio[i] == d) vmp_irq(pc, vmp_vio_irqs[i], level);
     }
 }
 
@@ -249,6 +328,39 @@ int vmp_add_virtio(vmp_pc *pc, vio_dev *d) {
     d->irq = vmp_vio_irq;
     pc->vio[pc->nvio] = d;
     return pc->nvio++;
+}
+
+/* vCPU register state through either backend */
+int vmp_get_regs(vmp_pc *pc, vmk_regs *r) {
+    if (pc->soft) {
+        xc_get_regs(pc->xc, r);
+        return 0;
+    }
+    return vmk_get_regs(&pc->cpu, r);
+}
+
+int vmp_set_regs(vmp_pc *pc, const vmk_regs *r) {
+    if (pc->soft) {
+        xc_set_regs(pc->xc, r);
+        return 0;
+    }
+    return vmk_set_regs(&pc->cpu, r);
+}
+
+int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s) {
+    if (pc->soft) {
+        xc_get_sregs(pc->xc, s);
+        return 0;
+    }
+    return vmk_get_sregs(&pc->cpu, s);
+}
+
+int vmp_set_sregs(vmp_pc *pc, const vmk_sregs *s) {
+    if (pc->soft) {
+        xc_set_sregs(pc->xc, s);
+        return 0;
+    }
+    return vmk_set_sregs(&pc->cpu, s);
 }
 
 /* Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry. */
@@ -283,13 +395,12 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
         s.fb.height = pc->fb_h;
         s.fb.stride = pc->fb_stride;
     }
-    r = vmk_get_sregs(&pc->cpu, &sregs);
-    if (r < 0) return r;
+    vmp_get_sregs(pc, &sregs);
     r = vmb_load_linux(&s, &regs, &sregs);
     if (r < 0) return r;
-    r = vmk_set_sregs(&pc->cpu, &sregs);
+    r = vmp_set_sregs(pc, &sregs);
     if (r < 0) return r;
-    return vmk_set_regs(&pc->cpu, &regs);
+    return vmp_set_regs(pc, &regs);
 }
 
 /* Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off). */
@@ -299,17 +410,17 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n) {
     int r;
     if (!code || n <= 0 || n > 0x7000) return -EINVAL;
     memcpy(pc->ram + 0x1000, code, (size_t)n);
-    r = vmk_get_sregs(&pc->cpu, &sregs);
+    r = vmp_get_sregs(pc, &sregs);
     if (r < 0) return r;
     sregs.cs.base = 0;
     sregs.cs.selector = 0;
-    r = vmk_set_sregs(&pc->cpu, &sregs);
+    r = vmp_set_sregs(pc, &sregs);
     if (r < 0) return r;
     memset(&regs, 0, sizeof regs);
     regs.rip = 0x1000;
     regs.rsp = 0x8000;
     regs.rflags = 2;
-    return vmk_set_regs(&pc->cpu, &regs);
+    return vmp_set_regs(pc, &regs);
 }
 
 static int vmp_bcd(int v) { return ((v / 10) << 4) | (v % 10); }
@@ -383,13 +494,13 @@ static void vmp_com2_pump(vmp_pc *pc) {
 static void vmp_uart_sync(vmp_pc *pc) {
     int lvl = vmu_irq(&pc->uart);
     if (lvl != pc->uart_irq) {
-        vmk_irq_line(&pc->vm, 4, lvl);
+        vmp_irq(pc, 4, lvl);
         pc->uart_irq = lvl;
     }
     vmp_com2_pump(pc);
     lvl = vmu_irq(&pc->uart2);
     if (lvl != pc->uart2_irq) {
-        vmk_irq_line(&pc->vm, 3, lvl);
+        vmp_irq(pc, 3, lvl);
         pc->uart2_irq = lvl;
     }
     if (pc->out_fd >= 0 && pc->uart.tx_n > 0) {
@@ -420,7 +531,7 @@ static int vmp_pio(vmp_pc *pc, int port, int out, unsigned char *d, int size) {
         {
             int lvl = vmu_irq(&pc->uart2);
             if (lvl != pc->uart2_irq) {
-                vmk_irq_line(&pc->vm, 3, lvl);
+                vmp_irq(pc, 3, lvl);
                 pc->uart2_irq = lvl;
             }
         }
@@ -461,16 +572,172 @@ static int vmp_pio(vmp_pc *pc, int port, int out, unsigned char *d, int size) {
     return 0;
 }
 
+/* One MMIO access of LEN bytes at guest-physical A outside RAM; MD holds the bytes. */
+static void vmp_mmio(vmp_pc *pc, uint64_t a, int len, int wr, unsigned char *md) {
+    uint64_t slot = (a - VMP_VIO_BASE) / 4096;
+    int k;
+    if (a >= VMP_VIO_BASE && slot < (uint64_t)pc->nvio && len >= 1 && len <= 4) {
+        vio_dev *vd = pc->vio[slot];
+        uint32_t off = (uint32_t)((a - VMP_VIO_BASE) % 4096), v = 0;
+        if (wr) {
+            for (k = 0; k < len; k++) v |= (uint32_t)md[k] << (8 * k);
+            vio_mmio_write(vd, off, v, len);
+        } else {
+            v = vio_mmio_read(vd, off, len);
+            for (k = 0; k < len; k++) md[k] = (unsigned char)(v >> (8 * k));
+        }
+    } else if (!wr) {
+        memset(md, 0xff, (size_t)(len > 8 ? 8 : len)); /* nothing there: open bus */
+    }
+}
+
 static int vmp_stop(vmp_pc *pc, int code, const char *what, uint64_t detail) {
+    if (pc->soft) {
+        snprintf(pc->why, sizeof pc->why, "%s (soft, detail 0x%llx)", what, (unsigned long long)detail);
+        return code;
+    }
     snprintf(pc->why, sizeof pc->why, "%s (exit %d, detail 0x%llx)", what, vmk_exit_reason(&pc->cpu),
              (unsigned long long)detail);
     return code;
+}
+
+/* ---- software CPU backend ---- */
+
+static int64_t vmp_soft_now(vmp_pc *pc) { return sy_mono_ns() - pc->t0; }
+
+static int vmp_soft_io(void *ud, int port, int size, int out, uint32_t *val) {
+    vmp_pc *pc = (vmp_pc *)ud;
+    unsigned char d[4];
+    int i;
+    if (pd_io(pc->pd, port, size, out, val, vmp_soft_now(pc))) {
+        pc->xc->irq_pending = pd_pending(pc->pd);
+        return 0;
+    }
+    for (i = 0; i < 4; i++) d[i] = (unsigned char)(*val >> (8 * i));
+    if (vmp_pio(pc, port, out, d, size)) {
+        pc->soft_stop = VMP_STOP_RESET;
+        snprintf(pc->why, sizeof pc->why, "guest reset (soft, port 0x%x)", port);
+        return 1;
+    }
+    if (!out) {
+        uint32_t v = 0;
+        for (i = 0; i < size; i++) v |= (uint32_t)d[i] << (8 * i);
+        *val = v;
+    }
+    return 0;
+}
+
+static int vmp_soft_mmio(void *ud, uint64_t pa, int len, int wr, uint64_t *val) {
+    vmp_pc *pc = (vmp_pc *)ud;
+    uint64_t apic = pc->xc->apic_base & ~0xfffULL;
+    unsigned char d[8];
+    int i;
+    if ((pc->xc->apic_base & 0x800) && pa >= apic && pa < apic + 4096) {
+        pd_apic_mmio(pc->pd, pa - apic, len, wr, val, vmp_soft_now(pc));
+        pc->xc->irq_pending = pd_pending(pc->pd);
+        return 0;
+    }
+    for (i = 0; i < 8; i++) d[i] = (unsigned char)(*val >> (8 * i));
+    vmp_mmio(pc, pa, len, wr, d);
+    if (!wr) {
+        uint64_t v = 0;
+        for (i = 0; i < len && i < 8; i++) v |= (uint64_t)d[i] << (8 * i);
+        *val = v;
+    }
+    return 0;
+}
+
+static int vmp_soft_intr(void *ud) {
+    vmp_pc *pc = (vmp_pc *)ud;
+    int v = pd_ack(pc->pd);
+    pc->xc->irq_pending = pd_pending(pc->pd);
+    return v;
+}
+
+static uint64_t vmp_soft_tsc(void *ud) { return (uint64_t)vmp_soft_now((vmp_pc *)ud); }
+
+static uint64_t vmp_soft_apic_base(void *ud, uint64_t v) {
+    vmp_pc *pc = (vmp_pc *)ud;
+    pd_apic_base(pc->pd, v);
+    pc->xc->irq_pending = pd_pending(pc->pd);
+    return v;
+}
+
+/* the machine on the software CPU: RAM from the heap, no slots, chips in vm.pcdev */
+static int vmp_soft_create(vmp_pc *pc, long mem_mb) {
+    int r;
+    pc->soft = 1;
+    pc->t0 = sy_mono_ns();
+    pc->xc = (xc_cpu *)mm_zalloc((long)sizeof(xc_cpu));
+    pc->pd = (pd_chips *)mm_zalloc((long)sizeof(pd_chips));
+    pc->ram_n = mem_mb << 20;
+    pc->ram = (unsigned char *)mm_zalloc(pc->ram_n);
+    if (!pc->xc || !pc->pd || !pc->ram) {
+        vmp_destroy(pc);
+        return -ENOMEM;
+    }
+    pc->ram_low = mem_mb > VMP_LOW_MAX_MB ? ((uint64_t)VMP_LOW_MAX_MB << 20) : (uint64_t)pc->ram_n;
+    pc->ram_high = (uint64_t)pc->ram_n - pc->ram_low;
+    xc_init(pc->xc);
+    pc->xc->ud = pc;
+    pc->xc->io = vmp_soft_io;
+    pc->xc->mmio = vmp_soft_mmio;
+    pc->xc->intr = vmp_soft_intr;
+    pc->xc->tsc = vmp_soft_tsc;
+    pc->xc->apic_base_wr = vmp_soft_apic_base;
+    pd_init(pc->pd, 0);
+    r = xc_ram_add(pc->xc, 0, pc->ram, pc->ram_low, 0);
+    if (r == 0 && pc->ram_high) r = xc_ram_add(pc->xc, 1ULL << 32, pc->ram + pc->ram_low, pc->ram_high, 0);
+    if (r < 0) {
+        vmp_destroy(pc);
+        return r;
+    }
+    pc->cmos[0x0a] = 0x26;
+    pc->cmos[0x0b] = 0x02;
+    pc->cmos[0x0d] = 0x80;
+    return 0;
+}
+
+static int vmp_run_soft(vmp_pc *pc, long ms) {
+    int64_t end = ms > 0 ? sy_mono_ns() + (int64_t)ms * 1000000 : 0;
+    xc_cpu *c = pc->xc;
+    pc->why[0] = 0;
+    for (;;) {
+        int64_t now = sy_mono_ns();
+        int r;
+        if (end && now >= end) return VMP_STOP_TIMEOUT;
+        pd_tick(pc->pd, now - pc->t0);
+        c->irq_pending = pd_pending(pc->pd);
+        pc->soft_stop = -1;
+        r = xc_run(c, VMP_SOFT_SLICE);
+        pc->exits++;
+        vmp_uart_sync(pc);
+        if (r == XC_RUN_BUDGET) continue;
+        if (r == XC_RUN_STOP) {
+            if (pc->soft_stop >= 0) return pc->soft_stop;
+            continue;
+        }
+        if (r == XC_RUN_SHUTDOWN) return vmp_stop(pc, VMP_STOP_RESET, c->why[0] ? c->why : "triple fault (shutdown)", c->rip);
+        if (r == XC_RUN_HLT_OFF) return vmp_stop(pc, VMP_STOP_HALT, "hlt", c->rip);
+        if (r == XC_RUN_HLT) {
+            /* idle: wait for the next timer event, but look at host input at least every ms */
+            int64_t nx = pd_next_event(pc->pd, sy_mono_ns() - pc->t0);
+            if (!pd_pending(pc->pd) && (nx < 0 || nx > 200000)) sy_sleep_ms(1);
+        }
+    }
+}
+
+/* Why the software CPU stopped or the first instruction it could not run ("" when none). */
+const char *vmp_soft_note(const vmp_pc *pc) {
+    if (!pc || !pc->soft) return "";
+    return pc->xc ? pc->xc->why : vmp_note;
 }
 
 /* Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit). */
 int vmp_run(vmp_pc *pc, long ms) {
     int64_t end = ms > 0 ? sy_mono_ns() + (int64_t)ms * 1000000 : 0;
     int r, rc = VMP_STOP_TIMEOUT;
+    if (pc->soft) return vmp_run_soft(pc, ms);
     r = vmp_timer(VMP_TICK_MS);
     if (r < 0) return r;
     pc->why[0] = 0;
@@ -511,23 +778,8 @@ int vmp_run(vmp_pc *pc, long ms) {
             continue;
         }
         if (reason == VMK_EXIT_MMIO) {
-            uint64_t a = vmk_mmio_addr(&pc->cpu);
-            int len = vmk_mmio_len(&pc->cpu), wr = vmk_mmio_is_write(&pc->cpu), k;
-            unsigned char *md = vmk_mmio_data(&pc->cpu);
-            uint64_t slot = (a - VMP_VIO_BASE) / 4096;
-            if (a >= VMP_VIO_BASE && slot < (uint64_t)pc->nvio && len >= 1 && len <= 4) {
-                vio_dev *vd = pc->vio[slot];
-                uint32_t off = (uint32_t)((a - VMP_VIO_BASE) % 4096), v = 0;
-                if (wr) {
-                    for (k = 0; k < len; k++) v |= (uint32_t)md[k] << (8 * k);
-                    vio_mmio_write(vd, off, v, len);
-                } else {
-                    v = vio_mmio_read(vd, off, len);
-                    for (k = 0; k < len; k++) md[k] = (unsigned char)(v >> (8 * k));
-                }
-            } else if (!wr) {
-                memset(md, 0xff, 8); /* nothing there: open bus */
-            }
+            vmp_mmio(pc, vmk_mmio_addr(&pc->cpu), vmk_mmio_len(&pc->cpu), vmk_mmio_is_write(&pc->cpu),
+                     vmk_mmio_data(&pc->cpu));
             continue;
         }
         if (reason == VMK_EXIT_INTR || reason == VMK_EXIT_IRQ_WINDOW_OPEN) continue;
@@ -609,6 +861,10 @@ int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an) {
     vmp_snapcfg cfg;
     char path[1024];
     int r, i;
+    if (pc && pc->soft) {
+        snprintf(pc->why, sizeof pc->why, "snapshots need KVM (not yet on the software CPU)");
+        return -ENOTSUP;
+    }
     if (!pc || !dir || pc->cpu.fd < 0) return -EINVAL;
     if ((r = sy_mkdir_all(dir, 0755)) < 0) return r;
     memset(&b, 0, sizeof b);
@@ -713,6 +969,10 @@ int vmp_restore(vmp_pc *pc, const char *dir) {
     vmp_snapcfg cfg;
     char path[1024];
     int r, i, fd;
+    if (pc && pc->soft) {
+        snprintf(pc->why, sizeof pc->why, "snapshots need KVM (not yet on the software CPU)");
+        return -ENOTSUP;
+    }
     if (!pc || !dir || pc->cpu.fd < 0) return -EINVAL;
     if ((r = vmp_read_state(dir, &p, &n64)) < 0) return r;
     n = (long)n64;
