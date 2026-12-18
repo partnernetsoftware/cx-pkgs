@@ -122,10 +122,14 @@ typedef struct vmp_whp_diag {
     vmp_whp_exc exc[VMP_WHP_EXC], exc_off[VMP_WHP_EXC_OFF];
 } vmp_whp_diag;
 
+enum { VMP_MAX_CPUS = 8 };
+
 typedef struct vmp_pc {
     vmk_sys sys;
     vmk_vm vm;
     vmk_vcpu cpu;
+    vmk_vcpu aps[VMP_MAX_CPUS - 1]; /* vCPUs 1.. (vmp_cpus; KVM accel only) */
+    int ncpu, cur;                  /* vCPUs made; the one vmp_run enters next */
     unsigned char *ram;
     long ram_n;
     uint64_t ram_low, ram_high;
@@ -184,6 +188,7 @@ static const int vmp_vio_irqs[VMP_MAX_VIO] = {5, 6, 7, 9, 10, 11, 14, 15};
 
 static volatile int vmp_ticks;
 static long vmp_tick_us = VMP_TICK_MS * 1000L; /* period of the device tick under KVM */
+static long vmp_tick_cap = VMP_TICK_MS * 1000L; /* longest tick; 1 ms once the machine has more than one vCPU */
 static int vmp_running;                        /* 1 while vmp_run owns the interval timer */
 
 static void vmp_on_alarm(int sig) {
@@ -208,7 +213,7 @@ static int vmp_timer(long us) {
    the default 20 ms). The software CPU ticks devices on every slice and ignores this. */
 void vmp_tick_period(vmp_pc *pc, long us) {
     if (us < 250) us = 250;
-    if (us > VMP_TICK_MS * 1000L) us = VMP_TICK_MS * 1000L;
+    if (us > vmp_tick_cap) us = vmp_tick_cap;
     if (us == vmp_tick_us) return;
     vmp_tick_us = us;
     if (pc && !pc->soft && vmp_running) vmp_timer(us);
@@ -287,6 +292,7 @@ int vmp_create_low(vmp_pc *pc, long mem_mb, int accel, long low_max_mb) {
     if (r < 0) goto fail;
     r = vmk_vcpu_create(&pc->vm, 0, &pc->cpu);
     if (r < 0) goto fail;
+    pc->ncpu = 1;
     pc->cmos[0x0a] = 0x26; /* 32.768 kHz base, 1024 Hz rate */
     pc->cmos[0x0b] = 0x02; /* 24-hour, BCD */
     pc->cmos[0x0d] = 0x80; /* valid RAM and time */
@@ -361,6 +367,7 @@ void vmp_destroy(vmp_pc *pc) {
         pc->c2_in_n = pc->c2_in_at = pc->c2_in_cap = 0;
         return;
     }
+    while (pc->ncpu > 1) vmk_vcpu_close(&pc->aps[--pc->ncpu - 1]);
     vmk_vcpu_close(&pc->cpu);
     vmk_vm_close(&pc->vm);
     if (pc->ram) vmk_unmap(pc->ram, pc->ram_n);
@@ -998,7 +1005,7 @@ static int vmp_stop(vmp_pc *pc, int code, const char *what, uint64_t detail) {
                  whp_exit_reason(&pc->wc), (unsigned long long)whp_exit_rip(&pc->wc), (unsigned long long)detail);
         return code;
     }
-    snprintf(pc->why, sizeof pc->why, "%s (exit %d, detail 0x%llx)", what, vmk_exit_reason(&pc->cpu),
+    snprintf(pc->why, sizeof pc->why, "%s (exit %d, detail 0x%llx)", what, vmk_exit_reason(pc->cur ? &pc->aps[pc->cur - 1] : &pc->cpu),
              (unsigned long long)detail);
     return code;
 }
@@ -1772,10 +1779,44 @@ static int vmp_run_whp(vmp_pc *pc, long ms) {
     return rc;
 }
 
+#define VMP_GET_MP_STATE 0x8004ae98L
+#define VMP_SET_SIGNAL_MASK 0x4004ae8bL
+
+/* Give the machine N vCPUs in all (1 .. VMP_MAX_CPUS; call once, after vmp_create and before the
+   first vmp_run). KVM accel only: vCPUs 1.. get APIC ids 1.. and wait for the guest's start-up
+   IPIs in the kernel's interrupt controller. All of them run on the calling thread, in turns
+   (see vmp_run). -ENOTSUP on the software CPU and on WHP, which run one vCPU. */
+int vmp_cpus(vmp_pc *pc, int n) {
+    long usr1 = 1L << 9;
+    unsigned char km[12];
+    int i, r;
+    if (!pc || n < 1 || n > VMP_MAX_CPUS) return -EINVAL;
+    if (n == 1) return 0;
+    if (pc->soft || pc->whp) return -ENOTSUP;
+    if (pc->ncpu != 1) return -EBUSY;
+    /* a turn is one tick: a vCPU that waits for another one's answer to an IPI spins that long */
+    vmp_tick_cap = 1000;
+    if (vmp_tick_us > vmp_tick_cap) vmp_tick_us = vmp_tick_cap;
+    /* SIGUSR1 stays blocked on this thread and is open only inside KVM_RUN (the probe of vmp_run) */
+    r = (int)sy_syscall6(14 /* rt_sigprocmask */, 0 /* SIG_BLOCK */, (long)&usr1, 0, 8, 0);
+    if (r < 0) return r;
+    memset(km, 0, sizeof km);
+    km[0] = 8; /* kvm_signal_mask: len 8, then an empty set */
+    r = (int)vmk_vcpu_ioctl(&pc->cpu, VMP_SET_SIGNAL_MASK, km);
+    for (i = 1; i < n && r >= 0; i++) {
+        r = vmk_vcpu_create(&pc->vm, i, &pc->aps[i - 1]);
+        if (r < 0) break;
+        pc->ncpu = i + 1;
+        r = (int)vmk_vcpu_ioctl(&pc->aps[i - 1], VMP_SET_SIGNAL_MASK, km);
+    }
+    return r < 0 ? r : 0;
+}
+
 /* Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit). */
 int vmp_run(vmp_pc *pc, long ms) {
     int64_t end = ms > 0 ? sy_mono_ns() + (int64_t)ms * 1000000 : 0;
-    int r, rc = VMP_STOP_TIMEOUT;
+    int r, rc = VMP_STOP_TIMEOUT, idle = 0;
+    long usr1 = 1L << 9; /* SIGUSR1, as a signal-set word */
     if (pc->soft) return vmp_run_soft(pc, ms);
     if (pc->whp) return vmp_run_whp(pc, ms);
     r = vmp_timer(vmp_tick_us);
@@ -1789,10 +1830,47 @@ int vmp_run(vmp_pc *pc, long ms) {
             rc = VMP_STOP_TIMEOUT;
             break;
         }
-        r = vmk_run(&pc->cpu);
+        vmk_vcpu *c = pc->cur ? &pc->aps[pc->cur - 1] : &pc->cpu;
+        int probe = 0;
+        if (pc->ncpu > 1) {
+            /* More than one vCPU: they take turns on this thread, one device tick each. A vCPU
+               that waits for its start-up IPI is passed over. One that sits in HLT is only
+               probed: with SIGUSR1 pending (blocked here, open inside KVM_RUN) the kernel looks
+               whether an interrupt woke it and comes straight back, so an idle vCPU does not
+               cost the busy ones a whole turn. When every vCPU is idle, the next one blocks in
+               KVM_RUN until its interrupt or the tick. */
+            uint32_t mp = 0;
+            vmk_vcpu_ioctl(c, VMP_GET_MP_STATE, &mp);
+            if (mp == 1 || mp == 2) { /* uninitialized, or INIT taken and no SIPI yet */
+                idle++;
+                pc->cur = (pc->cur + 1) % pc->ncpu;
+                continue;
+            }
+            if (mp == 3 && idle < pc->ncpu) {
+                sy_syscall6(62 /* kill */, sy_syscall6(39 /* getpid */, 0, 0, 0, 0, 0), 10, 0, 0, 0);
+                probe = 1;
+            }
+        }
+        r = vmk_run(c);
+        if (probe) {
+            long zero[2] = {0, 0};
+            uint32_t mp = 0;
+            sy_syscall6(128 /* rt_sigtimedwait */, (long)&usr1, 0, (long)zero, 8, 0);
+            if (r == -EINTR || r == -EAGAIN) {
+                vmk_vcpu_ioctl(c, VMP_GET_MP_STATE, &mp);
+                if (mp == 3) { /* still asleep */
+                    idle++;
+                    pc->cur = (pc->cur + 1) % pc->ncpu;
+                } else
+                    idle = 0;
+                continue;
+            }
+        }
+        idle = 0;
         if (r == -EINTR || r == -EAGAIN) {
             vmp_uart_sync(pc);
             vmp_vio_poll(pc);
+            if (pc->ncpu > 1) pc->cur = (pc->cur + 1) % pc->ncpu;
             continue;
         }
         if (r < 0) {
@@ -1800,14 +1878,14 @@ int vmp_run(vmp_pc *pc, long ms) {
             break;
         }
         pc->exits++;
-        reason = vmk_exit_reason(&pc->cpu);
+        reason = vmk_exit_reason(c);
         if (reason == VMK_EXIT_IO) {
             int reset = 0;
-            dir = vmk_io_dir(&pc->cpu);
-            size = vmk_io_size(&pc->cpu);
-            port = vmk_io_port(&pc->cpu);
-            n = vmk_io_count(&pc->cpu);
-            d = vmk_io_data(&pc->cpu);
+            dir = vmk_io_dir(c);
+            size = vmk_io_size(c);
+            port = vmk_io_port(c);
+            n = vmk_io_count(c);
+            d = vmk_io_data(c);
             if (!d) {
                 rc = vmp_stop(pc, VMP_STOP_ERROR, "io data offset outside kvm_run", 0);
                 break;
@@ -1820,8 +1898,8 @@ int vmp_run(vmp_pc *pc, long ms) {
             continue;
         }
         if (reason == VMK_EXIT_MMIO) {
-            vmp_mmio(pc, vmk_mmio_addr(&pc->cpu), vmk_mmio_len(&pc->cpu), vmk_mmio_is_write(&pc->cpu),
-                     vmk_mmio_data(&pc->cpu));
+            vmp_mmio(pc, vmk_mmio_addr(c), vmk_mmio_len(c), vmk_mmio_is_write(c),
+                     vmk_mmio_data(c));
             continue;
         }
         if (reason == VMK_EXIT_INTR || reason == VMK_EXIT_IRQ_WINDOW_OPEN) continue;
@@ -1834,19 +1912,19 @@ int vmp_run(vmp_pc *pc, long ms) {
             break;
         }
         if (reason == VMK_EXIT_SYSTEM_EVENT) {
-            uint64_t t = vmk_exit_detail(&pc->cpu) & 0xffffffffu;
+            uint64_t t = vmk_exit_detail(c) & 0xffffffffu;
             rc = vmp_stop(pc, t == 2 ? VMP_STOP_RESET : VMP_STOP_POWEROFF, "system event", t);
             break;
         }
         if (reason == VMK_EXIT_FAIL_ENTRY) {
-            rc = vmp_stop(pc, VMP_STOP_ERROR, "vm entry failed", vmk_exit_detail(&pc->cpu));
+            rc = vmp_stop(pc, VMP_STOP_ERROR, "vm entry failed", vmk_exit_detail(c));
             break;
         }
         if (reason == VMK_EXIT_INTERNAL_ERROR) {
-            rc = vmp_stop(pc, VMP_STOP_ERROR, "kvm internal error", vmk_exit_detail(&pc->cpu));
+            rc = vmp_stop(pc, VMP_STOP_ERROR, "kvm internal error", vmk_exit_detail(c));
             break;
         }
-        rc = vmp_stop(pc, VMP_STOP_ERROR, "unhandled exit", vmk_exit_detail(&pc->cpu));
+        rc = vmp_stop(pc, VMP_STOP_ERROR, "unhandled exit", vmk_exit_detail(c));
         break;
     }
     vmp_running = 0;
