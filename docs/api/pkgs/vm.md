@@ -1422,9 +1422,13 @@ virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-q
 void vin_flush(vin_dev *k)
 ```
 
-Deliver queued events into the eventq buffers the driver posted, at most 32 at a time.
+Deliver queued events into the eventq buffers the driver posted: a new turn of at most
+VIN_TURN events. The host calls it once per run slice; buffers the driver posts in between
+(vin_notify) take what is left of the turn, so a burst (a long typed text) reaches the guest
+at most VIN_TURN events per slice and the guest's evdev readers (64-event buffers in Linux;
+an overflow drops everything queued, SYN_DROPPED) keep up.
 
-[source](../../../pkgs/vm/vinput.cx#L109)
+[source](../../../pkgs/vm/vinput.cx#L116)
 
 ### vin_init
 
@@ -1434,7 +1438,7 @@ void vin_init(vin_dev *k, int tablet)
 
 Set up K as a keyboard (TABLET 0) or an absolute tablet (1).
 
-[source](../../../pkgs/vm/vinput.cx#L146)
+[source](../../../pkgs/vm/vinput.cx#L157)
 
 ### vin_event
 
@@ -1444,7 +1448,7 @@ int vin_event(vin_dev *k, int type, int code, int value)
 
 Queue one input event; -ENOSPC when the queue is full (the event is dropped and counted).
 
-[source](../../../pkgs/vm/vinput.cx#L160)
+[source](../../../pkgs/vm/vinput.cx#L172)
 
 ### vin_key
 
@@ -1452,7 +1456,7 @@ Queue one input event; -ENOSPC when the queue is full (the event is dropped and 
 int vin_key(vin_dev *k, int code, int down)
 ```
 
-[source](../../../pkgs/vm/vinput.cx#L176)
+[source](../../../pkgs/vm/vinput.cx#L188)
 
 ### vin_move
 
@@ -1462,7 +1466,7 @@ int vin_move(vin_dev *k, long x, long y, long w, long h)
 
 Pointer to pixel (X, Y) of a W x H screen (tablet).
 
-[source](../../../pkgs/vm/vinput.cx#L183)
+[source](../../../pkgs/vm/vinput.cx#L195)
 
 ### vin_button
 
@@ -1470,7 +1474,7 @@ Pointer to pixel (X, Y) of a W x H screen (tablet).
 int vin_button(vin_dev *k, int btn, int down)
 ```
 
-[source](../../../pkgs/vm/vinput.cx#L195)
+[source](../../../pkgs/vm/vinput.cx#L207)
 
 ### vin_wheel
 
@@ -1478,7 +1482,17 @@ int vin_button(vin_dev *k, int btn, int down)
 int vin_wheel(vin_dev *k, int clicks)
 ```
 
-[source](../../../pkgs/vm/vinput.cx#L197)
+[source](../../../pkgs/vm/vinput.cx#L209)
+
+### vin_hwheel
+
+```c
+int vin_hwheel(vin_dev *k, int clicks)
+```
+
+Horizontal wheel: CLICKS > 0 scrolls right.
+
+[source](../../../pkgs/vm/vinput.cx#L216)
 
 ### vin_ascii_code
 
@@ -1488,7 +1502,7 @@ int vin_ascii_code(int ch)
 
 Key code for ASCII CH (US layout) with 0x100 set when shift is held; 0 when there is none.
 
-[source](../../../pkgs/vm/vinput.cx#L214)
+[source](../../../pkgs/vm/vinput.cx#L233)
 
 ### vin_type_char
 
@@ -1498,7 +1512,7 @@ int vin_type_char(vin_dev *k, int ch)
 
 Press and release the key(s) for one ASCII character; -EINVAL when it has no key.
 
-[source](../../../pkgs/vm/vinput.cx#L236)
+[source](../../../pkgs/vm/vinput.cx#L255)
 
 ### vin_key_code
 
@@ -1509,7 +1523,7 @@ int vin_key_code(const char *name, long n)
 Key code for a key name (case-insensitive: "ctrl", "Return", "F4", "Page_Down", or one
 unshifted US-layout character such as "s" or "/"), or 0.
 
-[source](../../../pkgs/vm/vinput.cx#L262)
+[source](../../../pkgs/vm/vinput.cx#L281)
 
 ### vin_combo
 
@@ -1520,7 +1534,7 @@ int vin_combo(vin_dev *k, const char *combo)
 Press a combination such as "ctrl+shift+t" or "alt+F4": every key down in order, then up in
 reverse. -EINVAL when a part is not a key name (nothing is queued then).
 
-[source](../../../pkgs/vm/vinput.cx#L279)
+[source](../../../pkgs/vm/vinput.cx#L298)
 
 ### vin_flush_some
 
@@ -1530,7 +1544,7 @@ void vin_flush_some(vin_dev *k, int max)
 
 Deliver at most MAX queued events (pacing for the guest's input readers).
 
-[source](../../../pkgs/vm/vinput.cx#L300)
+[source](../../../pkgs/vm/vinput.cx#L319)
 
 ### Constants and types
 
@@ -1538,9 +1552,10 @@ Deliver at most MAX queued events (pacing for the guest's input readers).
 | --- | --- | --- | --- |
 | `VIN_EV_SYN` | const | `VIN_EV_SYN = 0` |  |
 | `VIN_BTN_LEFT` | const | `VIN_BTN_LEFT = 0x110` |  |
-| `VIN_REL_WHEEL` | const | `VIN_REL_WHEEL = 8` |  |
+| `VIN_REL_HWHEEL` | const | `VIN_REL_HWHEEL = 6` |  |
 | `VIN_KEY_LEFTSHIFT` | const | `VIN_KEY_LEFTSHIFT = 42` |  |
 | `VIN_QCAP` | const | `VIN_QCAP = 4096` |  |
+| `VIN_TURN` | const | `VIN_TURN = 32` |  |
 | `vin_dev` | type | `typedef struct vin_dev` |  |
 | `vin_name` | type | `typedef struct vin_name` |  |
 

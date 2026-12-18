@@ -1,0 +1,120 @@
+# cx-qemu computer use: the agent-facing contract
+
+cx-qemu is a headless virtual machine that an AI agent drives as its own work computer. This file
+is the contract between the agent (an MCP client) and cx-qemu: the tools, what their arguments
+mean, what comes back, and what holds on every guest. The server is `apps/cx-qemu/cqmcp.cx`
+(`cx-qemu mcp ...`, MCP over stdio, protocol 2025-06-18); the guest agents are
+`apps/cx-qemu/guest/cxqga.cx` (Linux) and `apps/cx-qemu/guest/cxqga-win.cx` (Windows).
+
+## 1. Ground rules
+
+- **Coordinates are screen pixels** of the guest framebuffer, origin at the top left, on every
+  tool: `screenshot`, `click`, `drag`, `a11y_*` bounds. A scaled or cropped screenshot says how to
+  map back (`screen x = region x + image x / scale`).
+- **Two input paths.** The host injects keys and pointer events through virtio devices (works
+  from the first boot message, with no guest agent: login screens, installers, hung desktops).
+  The guest agent commits Unicode text, reads the clipboard and the accessibility tree.
+- **Prefer elements over pixels.** `a11y_find` + `a11y_act` hit the right control whatever the
+  theme, scale or window position. Use pixels when the app has no accessibility (games, canvas,
+  remote desktops) or to check what a person would see.
+- **Do not poll with screenshots.** After an action call `screen_diff` (what changed, cheap) or
+  `wait_for` `screen_stable` (the app finished drawing) or `screen` (anything changed).
+- Every input tool returns once its events reached the guest's input queue, not before; a tool
+  error is a result with `isError: true` and a sentence saying why.
+
+## 2. Tools
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `screenshot` | `x y w h` region (all four), `scale` 0.1..1 or `max_width`, `cursor` (default true) | PNG + a line with size, mapping and pointer position; sets the `screen_diff` baseline |
+| `screen_diff` | `image` (PNG of the changed area), `keep` (leave the baseline), `tile` | `no change` or `changed: N of M tiles (p%) in K areas` + `[x,y wxh]` lines |
+| `wait_for` | `condition` agent / screen / screen_stable / serial; `x y w h` region; `stable_ms` (600); `text` (serial); `timeout_ms` | `condition met` or a timeout error |
+| `click` | `x y`, `button` left/right/middle, `count` 1..3, `modifiers`, `hold_ms` | `click at (x,y)` |
+| `move` | `x y`, `duration_ms` (glide in steps) | `pointer at (x,y)` |
+| `mouse_down` / `mouse_up` | `button`, optional `x y` | the button state |
+| `drag` | `x y` start, `to_x to_y` or `path` [[x,y],...], `button`, `modifiers`, `duration_ms` (400), `steps`, `hold_ms` (120) | `dragged from ... to ...` |
+| `scroll` | `clicks` (vertical, + is up), `dx` (horizontal, + is right), optional `x y`, `modifiers` | `scrolled ...` |
+| `type` | `text` (any Unicode), `method` auto / keys / unicode / paste, `delay_ms` | `typed N characters (...)` |
+| `key` | `combo` (`Return`, `ctrl+s`, `alt+F4`, `ctrl+shift+t`, `super`), `hold_ms`, `repeat`, `delay_ms` | `pressed ...` |
+| `key_down` / `key_up` | `key` (one key name) | held / released |
+| `release_all` | | every held key and button released |
+| `cursor_position` | | pointer, buttons held, key codes held |
+| `clipboard_get` / `clipboard_set` | `text` | the guest clipboard text / `clipboard set (N bytes)` |
+| `a11y_tree` / `a11y_find` / `a11y_at` / `a11y_act` | see section 4 | element lines |
+| `exec` / `spawn` / `read_file` / `write_file` | `argv`, `path`, `text` or `base64` | output, pid, data |
+| `record_start` / `record_stop` | `dir` (host), `fps` (5), `frames` (true) | where, and counts |
+| `serial_log` / `status` | | console tail / machine state |
+
+`modifiers` is a list (`["ctrl","shift"]`) or a combo string (`"ctrl+shift"`). Key names:
+`ctrl shift alt super altgr return escape tab backspace delete insert home end page_up page_down
+up down left right space capslock menu print f1..f12`, or one unshifted US-layout character.
+
+## 3. Text, input methods and keyboard layouts
+
+- `type` with `method` `auto`: ASCII goes as US-layout key presses from the host (the guest's
+  keyboard layout must be US for these); anything else goes to the guest agent as committed
+  characters. The agent's way is per guest: Linux binds a free keycode to the character's
+  Unicode keysym and presses it through XTEST (`apps/cx-qemu/guest/qinput.cx`); Windows sends
+  `KEYEVENTF_UNICODE` input (`pkgs/win/input.cx`).
+- Committed characters bypass the input method: 中文, 日本語, emoji and accents arrive as typed,
+  with no candidate window. To drive an input method itself (pinyin composition), send its keys
+  with `key` / `type` method `keys` and read the candidates from the screen or the a11y tree.
+- `method` `paste` puts the text on the guest clipboard and presses ctrl+v: for apps that ignore
+  synthetic Unicode keys. It leaves the text on the clipboard.
+- Text typed through the agent needs it up (`wait_for` `agent`); before that only ASCII works.
+
+## 4. The accessibility schema (every guest)
+
+One schema for all guests, kept in `apps/cx-qemu/a11y-schema.tsv` and enforced on the agents'
+sources by `apps/cx-qemu/check-a11y-schema.cx`.
+
+- **Element**: `{"id":"e12","parent":"e3","depth":2,"role":"button","name":"Save","value":"...",
+  "bounds":[x,y,w,h],"pid":123,"states":[...],"actions":[...]}` plus the platform's raw facts
+  (`atspi_role` on Linux; `aid` AutomationId and `cls` class name on Windows; `ax_role` on
+  macOS). Ids are stable for the element's life within one agent run; a gone element answers
+  `unknown element` / `element is gone`.
+- **Roles**: the lower-case UI Automation control type names (`button edit window pane checkbox
+  radiobutton combobox list listitem menu menubar menuitem tab tabitem tree treeitem table
+  dataitem headeritem text image hyperlink scrollbar slider spinner progressbar toolbar
+  statusbar tooltip document group separator ...`), plus `application` and `unknown`. The TSV
+  lists for each role the UIA control type id, the AT-SPI roles mapped onto it and the macOS AX
+  roles the future macOS agent maps onto it.
+- **States**: `enabled focusable focused offscreen password checked mixed expanded collapsed
+  selected readonly`.
+- **Actions**: `invoke focus set_value toggle expand collapse select scroll_into_view
+  default_action get_value close`, and through host pixels at the element's centre `click
+  double_click right_click`, and `type` (focus, then the text: Unicode included).
+- **Tree text** (MCP side): one element a line, `eN role "name" ="value" [x,y wxh] {states}
+  actions=...`, indented by depth; `a11y_find` lists matches flat.
+
+## 5. Recording
+
+`record_start` `dir` writes on the host: `frame-NNNNNN.png` whenever the screen changed (at most
+`fps` a second) and `events.jsonl`, one JSON object a line:
+
+```
+{"t":0,"start":"cx-qemu recording","fps":5,"frames":true}
+{"t":120,"frame":"frame-000001.png","w":1024,"h":768}
+{"t":980,"input":"click","args":{"x":10,"y":20}}
+{"t":5021,"stop":true}
+```
+
+`t` is milliseconds since the start. Input lines carry the tool's arguments as given, typed text
+included: do not record sessions that type secrets.
+
+## 6. Guest agent wire ops (host to agent, one JSON object a line)
+
+Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `write`,
+`a11y_tree`, `a11y_find`, `a11y_at`, `a11y_act`, `clipboard_get` (-> `text`), `clipboard_set`
+(`text` -> `done`), `type_text` (`text`, `method` unicode / paste -> `done`). Windows also has
+`input` (the agent's own SendInput, for guests without virtio input).
+
+## 7. Limits now, and what comes next
+
+- One display, fixed size (`--fb WxH`, a linear framebuffer). Next: a virtio-gpu display with
+  several outputs and resolution changes from the host (`displays`, `set_resolution`), with
+  `screenshot` and input taking a `display`.
+- The live picture for people is VNC / the browser viewer (`--vnc`, `--web`). Next: a
+  low-latency binary stream for agents (dirty rectangles out, input in) on a socket.
+- Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
+- macOS guests (AX accessibility) follow the same schema when their agent lands.

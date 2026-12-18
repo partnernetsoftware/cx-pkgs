@@ -25,6 +25,10 @@
  *                virtio tablet and keyboard at the element.
  *   snapshot     save the whole machine (CPU, devices, RAM, screen, disk) into a directory; the VM
  *                keeps running; `cx-qemu mcp --restore DIR` starts any number of forks from it
+ *   screen_diff, screenshot region/scale/cursor, wait_for screen_stable, mouse_down / mouse_up /
+ *   drag / key_down / key_up / release_all / cursor_position (timed input scripts, apps/cx-qemu/
+ *   cqcu.cx), type with any Unicode and clipboard_get / clipboard_set (guest agent), record_start /
+ *   record_stop (frames + input log on the host). The agent-facing contract: COMPUTER-USE.md.
  *
  *   int cqm_serve(vmp_pc *pc, int serial_fd, vin_dev *kbd, vin_dev *tab)
  *                until standard input closes; 0 or -errno (KBD/TAB may be 0: no input tools)
@@ -41,6 +45,7 @@
 #pragma cx use png.png
 #pragma cx use mem.heap
 #pragma cx use cqscreen
+#pragma cx use cqcu
 
 #define CQM_PROTO "2025-06-18"
 enum { CQM_PENDING = 64, CQM_SERIAL_KEEP = 1 << 20 };
@@ -118,13 +123,20 @@ static void cqm_sb_free(cqm_sb *b) {
 /* ---- server state ---- */
 typedef struct cqm_pend {
     int used;
-    int kind;            /* 1 exec, 2 read, 3 write, 4 wait_for, 5 a11y, 6 spawn */
+    int kind;            /* 1 exec, 2 read, 3 write, 4 wait_for, 5 a11y, 6 spawn, 7 input script,
+                            8 agent value (clipboard_get), 9 agent done (clipboard_set, type_text) */
     int a11y_find;       /* a11y_find: render matches flat */
     long agent_id;       /* exec/read/write: the agent request id */
     char rid[96];        /* the JSON-RPC id, as JSON text */
     int64_t deadline;    /* mono ns */
-    int wkind;           /* wait_for: 1 agent, 2 screen, 3 serial */
-    char wtext[256];
+    int wkind;           /* wait_for: 1 agent, 2 screen, 3 serial, 4 screen_stable */
+    char wtext[256];     /* wait_for serial text; input script: the reply */
+    long seq;            /* input script: the last step */
+    int rx, ry, rw, rh;  /* wait_for screen / screen_stable: region (rw 0: by the dirty log) */
+    unsigned long hash;  /* region hash at the last sample */
+    int64_t changed_at;  /* screen_stable: when the region last changed */
+    int64_t next_sample;
+    long stable_ms;
 } cqm_pend;
 
 typedef struct cqm_state {
@@ -140,6 +152,8 @@ typedef struct cqm_state {
     long serial_total;
     long screen_pages;   /* dirty pages seen since the last wait_for(screen) started */
     vin_dev *kbd, *tab;
+    unsigned char *base; /* screen_diff baseline (RGBA of the whole screen), 0 = none */
+    unsigned char *grab; /* scratch screen copy */
     cqm_pend pend[CQM_PENDING];
 } cqm_state;
 
@@ -183,8 +197,17 @@ static void cqm_reply_text(const char *rid, const char *text, long n, int err) {
 
 static const char cqm_tools_json[] =
     "{\"tools\":["
-    "{\"name\":\"screenshot\",\"description\":\"PNG of the guest screen (host framebuffer copy; works at any boot stage).\","
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"screenshot\",\"description\":\"PNG of the guest screen (host framebuffer copy; works at any boot stage) "
+    "with the pointer drawn in (cursor=false: without). Optional region x,y,w,h and scale (0.1..1) or max_width shrink it; "
+    "coordinates for click etc. stay screen pixels: screen = region origin + image pixel / scale. Sets the screen_diff baseline.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},"
+    "\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"},\"scale\":{\"type\":\"number\"},\"max_width\":{\"type\":\"number\"},"
+    "\"cursor\":{\"type\":\"boolean\"}}}},"
+    "{\"name\":\"screen_diff\",\"description\":\"What changed on screen since the last screenshot or screen_diff: changed "
+    "rectangles (screen pixels) and the share of changed 16x16 tiles; image=true adds a PNG of the changed area. Cheap: use it "
+    "instead of a full screenshot to see whether an action did something. keep=true leaves the baseline as it was.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"image\":{\"type\":\"boolean\"},\"keep\":{\"type\":\"boolean\"},"
+    "\"tile\":{\"type\":\"number\"}}}},"
     "{\"name\":\"exec\",\"description\":\"Run a program in the guest through the guest agent; returns exit code and combined output.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
     "\"timeout_ms\":{\"type\":\"number\"}},\"required\":[\"argv\"]}},"
@@ -197,22 +220,63 @@ static const char cqm_tools_json[] =
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},"
     "\"base64\":{\"type\":\"string\"},\"mode\":{\"type\":\"number\"}},\"required\":[\"path\"]}},"
     "{\"name\":\"wait_for\",\"description\":\"Block until a condition holds or timeout_ms passes: agent (guest agent ready), "
-    "screen (framebuffer changed), serial (text appeared on the console).\","
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"condition\":{\"type\":\"string\",\"enum\":[\"agent\",\"screen\",\"serial\"]},"
-    "\"text\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"number\"}},\"required\":[\"condition\"]}},"
+    "screen (the screen, or region x,y,w,h, changed), screen_stable (no change for stable_ms, default 600: the app finished "
+    "drawing), serial (text appeared on the console).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"condition\":{\"type\":\"string\",\"enum\":[\"agent\",\"screen\","
+    "\"screen_stable\",\"serial\"]},\"text\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"number\"},\"stable_ms\":{\"type\":\"number\"},"
+    "\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"}},"
+    "\"required\":[\"condition\"]}},"
     "{\"name\":\"serial_log\",\"description\":\"Tail of the guest serial console.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"bytes\":{\"type\":\"number\"}}}},"
-    "{\"name\":\"click\",\"description\":\"Move the pointer to pixel (x, y) and click (button left|right|middle, count 1 or 2).\","
+    "{\"name\":\"click\",\"description\":\"Move the pointer to pixel (x, y) and click: button left|right|middle, count 1..3, "
+    "modifiers held during the click (e.g. [\\\"ctrl\\\"] or \\\"ctrl+shift\\\"), hold_ms the press length. Returns after the events reached the guest.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},"
-    "\"button\":{\"type\":\"string\"},\"count\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}},"
-    "{\"name\":\"move\",\"description\":\"Move the pointer to pixel (x, y).\","
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}},"
-    "{\"name\":\"scroll\",\"description\":\"Scroll the wheel by clicks (positive up), optionally after moving to (x, y).\","
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clicks\":{\"type\":\"number\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"clicks\"]}},"
-    "{\"name\":\"type\",\"description\":\"Type ASCII text on the US-layout keyboard (newline = Return).\","
+    "\"button\":{\"type\":\"string\"},\"count\":{\"type\":\"number\"},\"modifiers\":{},\"hold_ms\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}},"
+    "{\"name\":\"move\",\"description\":\"Move the pointer to pixel (x, y); duration_ms > 0 glides there in steps (hover effects, drag targets).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"duration_ms\":{\"type\":\"number\"}},"
+    "\"required\":[\"x\",\"y\"]}},"
+    "{\"name\":\"mouse_down\",\"description\":\"Press a mouse button (left default) and keep it down, optionally after moving to (x, y).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"button\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}}}},"
+    "{\"name\":\"mouse_up\",\"description\":\"Release a mouse button, optionally after moving to (x, y).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"button\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}}}},"
+    "{\"name\":\"drag\",\"description\":\"Press at (x, y), move to (to_x, to_y) in steps over duration_ms (default 400), release. "
+    "path [[x,y],...] instead of to_x/to_y follows waypoints. button, modifiers (e.g. ctrl to copy), hold_ms before moving (default 120).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"to_x\":{\"type\":\"number\"},"
+    "\"to_y\":{\"type\":\"number\"},\"path\":{\"type\":\"array\"},\"button\":{\"type\":\"string\"},\"modifiers\":{},\"duration_ms\":{\"type\":\"number\"},"
+    "\"steps\":{\"type\":\"number\"},\"hold_ms\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}},"
+    "{\"name\":\"scroll\",\"description\":\"Scroll the wheel: clicks vertical (positive up), dx horizontal (positive right), optionally "
+    "at (x, y) and with modifiers (ctrl+wheel zooms in many apps).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clicks\":{\"type\":\"number\"},\"dx\":{\"type\":\"number\"},\"x\":{\"type\":\"number\"},"
+    "\"y\":{\"type\":\"number\"},\"modifiers\":{}}}},"
+    "{\"name\":\"type\",\"description\":\"Type text. Any Unicode (中文, emoji, accents) works: ASCII goes as US-layout key presses "
+    "from the host (works before the agent is up); other text is committed by the guest agent (method unicode; it bypasses "
+    "the input method). method: auto (default), keys (ASCII only), unicode, paste (through the clipboard, then ctrl+v). "
+    "delay_ms between characters for keys.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"method\":{\"type\":\"string\","
+    "\"enum\":[\"auto\",\"keys\",\"unicode\",\"paste\"]},\"delay_ms\":{\"type\":\"number\"}},\"required\":[\"text\"]}},"
+    "{\"name\":\"key\",\"description\":\"Press a key or combination: Return, Escape, ctrl+s, alt+F4, ctrl+shift+t, super. "
+    "hold_ms keeps it down (key repeat, long press); repeat presses it again (delay_ms apart).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"combo\":{\"type\":\"string\"},\"hold_ms\":{\"type\":\"number\"},"
+    "\"repeat\":{\"type\":\"number\"},\"delay_ms\":{\"type\":\"number\"}},\"required\":[\"combo\"]}},"
+    "{\"name\":\"key_down\",\"description\":\"Press and keep down one key (shift, ctrl, a letter...) until key_up or release_all: "
+    "for shift+click selections and held modifiers across several tools.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}},"
+    "{\"name\":\"key_up\",\"description\":\"Release one key pressed with key_down.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}},"
+    "{\"name\":\"release_all\",\"description\":\"Release every held key and mouse button.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"cursor_position\",\"description\":\"Where the pointer is, which buttons and keys are held.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"clipboard_get\",\"description\":\"The guest clipboard text (through the guest agent).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"clipboard_set\",\"description\":\"Put text on the guest clipboard (through the guest agent); paste with key ctrl+v.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},"
-    "{\"name\":\"key\",\"description\":\"Press a key or combination: Return, Escape, ctrl+s, alt+F4, ctrl+shift+t.\","
-    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"combo\":{\"type\":\"string\"}},\"required\":[\"combo\"]}},"
+    "{\"name\":\"record_start\",\"description\":\"Record the session on the host: changed frames as PNG (at most fps a second, default 5; "
+    "frames=false: input log only) and every input tool call in DIR/events.jsonl. Note: typed text is logged as given.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"fps\":{\"type\":\"number\"},"
+    "\"frames\":{\"type\":\"boolean\"}},\"required\":[\"dir\"]}},"
+    "{\"name\":\"record_stop\",\"description\":\"Stop recording; frame and input counts.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
     "{\"name\":\"a11y_tree\",\"description\":\"Accessibility tree of the guest desktop: one element a line, "
     "eN role \\\"name\\\" =\\\"value\\\" [x,y wxh] {states} actions=...; bounds are screen pixels, as in screenshot. "
     "root: desktop (default), focus, or an element id; depth (default 6); max nodes (default 1500); all: include offscreen.\","
@@ -281,26 +345,55 @@ static cqm_pend *cqm_agent_call(const char *rid, int kind, cqm_sb *b, long tmo_m
     return p;
 }
 
-static void cqm_tool_screenshot(const char *rid) {
+/* Copy the screen into cqm_s.grab (allocated once): 0 or -errno. */
+static int cqm_grab(void) {
     vmp_pc *pc = cqm_s.pc;
-    long n, outn = 0;
-    unsigned char *px, *out = 0;
+    if (!pc->fb) return -ENODEV;
+    if (!cqm_s.grab) cqm_s.grab = (unsigned char *)mm_alloc((long)pc->fb_w * pc->fb_h * 4);
+    if (!cqm_s.grab) return -ENOMEM;
+    return vmp_fb_rgba(pc, cqm_s.grab);
+}
+
+static void cqm_set_base(void) {
+    long n = (long)cqm_s.pc->fb_w * cqm_s.pc->fb_h * 4;
+    if (!cqm_s.base) cqm_s.base = (unsigned char *)mm_alloc(n);
+    if (cqm_s.base && cqm_s.grab) memcpy(cqm_s.base, cqm_s.grab, (size_t)n);
+}
+
+/* Optional region x,y,w,h of ARGS (all four, inside the screen); default the whole screen.
+   0, or -EINVAL when only some are given or it leaves the screen. */
+static int cqm_region(js_val *args, int *x, int *y, int *w, int *h) {
+    vmp_pc *pc = cqm_s.pc;
+    int have = 0, i;
+    const char *k[] = {"x", "y", "w", "h"};
+    long v[4];
+    for (i = 0; i < 4; i++) {
+        js_val *e = js_get(args, k[i]);
+        v[i] = (long)js_num(e);
+        if (js_kind(e) == JS_NUM) have++;
+    }
+    if (have == 0) {
+        *x = 0;
+        *y = 0;
+        *w = (int)pc->fb_w;
+        *h = (int)pc->fb_h;
+        return 0;
+    }
+    if (have != 4 || v[0] < 0 || v[1] < 0 || v[2] < 1 || v[3] < 1 || v[0] + v[2] > (long)pc->fb_w || v[1] + v[3] > (long)pc->fb_h)
+        return -EINVAL;
+    *x = (int)v[0];
+    *y = (int)v[1];
+    *w = (int)v[2];
+    *h = (int)v[3];
+    return 0;
+}
+
+/* tools/call result: one PNG image of RGBA (w x h) and a text line */
+static void cqm_reply_png(const char *rid, const unsigned char *rgba, int w, int h, const char *text) {
+    unsigned char *out = 0;
+    long outn = 0;
     cqm_sb b;
-    int r;
-    if (!pc->fb) {
-        cqm_reply_text(rid, "no framebuffer (start cx-qemu with --fb WxH)", 44, 1);
-        return;
-    }
-    n = (long)pc->fb_w * pc->fb_h * 4;
-    px = (unsigned char *)mm_alloc(n);
-    if (!px) {
-        cqm_reply_text(rid, "out of memory", 13, 1);
-        return;
-    }
-    r = vmp_fb_rgba(pc, px);
-    if (r == 0) r = (int)png_encode_rgba8(px, pc->fb_w, pc->fb_h, (long)pc->fb_w * 4, &out, &outn);
-    mm_free(px);
-    if (r < 0) {
+    if (png_encode_rgba8(rgba, w, h, (long)w * 4, &out, &outn) < 0) {
         cqm_reply_text(rid, "png encode failed", 17, 1);
         return;
     }
@@ -309,11 +402,131 @@ static void cqm_tool_screenshot(const char *rid) {
     cqm_puts(&b, rid);
     cqm_puts(&b, ",\"result\":{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"");
     cqm_b64(&b, out, outn);
-    cqm_printf(&b, "\"},{\"type\":\"text\",\"text\":\"%ldx%ld screen, pixel coordinates from the top left\"}],\"isError\":false}}",
-               (long)pc->fb_w, (long)pc->fb_h);
+    cqm_puts(&b, "\"},{\"type\":\"text\",\"text\":");
+    cqm_jstr(&b, text, (long)strlen(text));
+    cqm_puts(&b, "}],\"isError\":false}}");
     cqm_send(&b);
     cqm_sb_free(&b);
     mm_free(out);
+}
+
+static void cqm_tool_screenshot(const char *rid, js_val *args) {
+    vmp_pc *pc = cqm_s.pc;
+    int x, y, w, h, ow, oh, r, cur = 1;
+    double sc = 1.0;
+    long px, py;
+    char t[256];
+    unsigned char *img;
+    if (!pc->fb) {
+        cqm_reply_text(rid, "no framebuffer (start cx-qemu with --fb WxH)", 44, 1);
+        return;
+    }
+    if (cqm_region(args, &x, &y, &w, &h) < 0) {
+        cqm_reply_text(rid, "region: give all of x, y, w, h, inside the screen", 49, 1);
+        return;
+    }
+    if (js_kind(js_get(args, "scale")) == JS_NUM) sc = js_num(js_get(args, "scale"));
+    if (js_kind(js_get(args, "max_width")) == JS_NUM) {
+        double mw = js_num(js_get(args, "max_width"));
+        if (mw >= 16 && mw < w * sc) sc = mw / w;
+    }
+    if (sc < 0.1 || sc > 1.0) {
+        cqm_reply_text(rid, "scale must be between 0.1 and 1", 31, 1);
+        return;
+    }
+    if (js_kind(js_get(args, "cursor")) == JS_BOOL) cur = js_bool(js_get(args, "cursor"));
+    r = cqm_grab();
+    if (r < 0) {
+        cqm_reply_text(rid, "cannot read the framebuffer", 27, 1);
+        return;
+    }
+    cqm_set_base();
+    cqu_pointer(&px, &py, 0);
+    if (cur && px >= 0) cqu_cursor(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, (int)px, (int)py);
+    ow = (int)(w * sc + 0.5);
+    oh = (int)(h * sc + 0.5);
+    if (ow < 1) ow = 1;
+    if (oh < 1) oh = 1;
+    if (ow > w) ow = w;
+    if (oh > h) oh = h;
+    img = cqm_s.grab;
+    if (x != 0 || y != 0 || w != (int)pc->fb_w || h != (int)pc->fb_h || ow != w || oh != h) {
+        img = (unsigned char *)mm_alloc((long)ow * oh * 4);
+        if (!img || cqu_crop_scale(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, x, y, w, h, ow, oh, img) < 0) {
+            if (img) mm_free(img);
+            cqm_reply_text(rid, "out of memory", 13, 1);
+            return;
+        }
+    }
+    if (img == cqm_s.grab)
+        snprintf(t, sizeof t, "%ux%u screen, pixel coordinates from the top left; pointer at (%ld,%ld)", pc->fb_w, pc->fb_h, px, py);
+    else
+        snprintf(t, sizeof t, "%dx%d image of the region [%d,%d %dx%d] of the %ux%u screen, scale %.3f: screen x = %d + image x / %.3f, "
+                 "screen y = %d + image y / %.3f; pointer at (%ld,%ld)", ow, oh, x, y, w, h, pc->fb_w, pc->fb_h, (double)ow / w, x,
+                 (double)ow / w, y, (double)oh / h, px, py);
+    cqm_reply_png(rid, img, ow, oh, t);
+    if (img != cqm_s.grab) mm_free(img);
+}
+
+static void cqm_tool_diff(const char *rid, js_val *args) {
+    vmp_pc *pc = cqm_s.pc;
+    cqu_rect rr[16];
+    long tiles = 0, total;
+    int n, i, tile = 16, keep = js_bool(js_get(args, "keep")), had;
+    cqm_sb b;
+    if (!pc->fb) {
+        cqm_reply_text(rid, "no framebuffer (start cx-qemu with --fb WxH)", 44, 1);
+        return;
+    }
+    if (js_kind(js_get(args, "tile")) == JS_NUM) tile = (int)js_num(js_get(args, "tile"));
+    if (tile < 4 || tile > 256) tile = 16;
+    if (cqm_grab() < 0) {
+        cqm_reply_text(rid, "cannot read the framebuffer", 27, 1);
+        return;
+    }
+    had = cqm_s.base != 0;
+    if (!had) {
+        cqm_set_base();
+        cqm_reply_text(rid, "no baseline yet: this screen is now the baseline (take a screenshot or call screen_diff again after acting)", 106, 0);
+        return;
+    }
+    n = cqu_diff(cqm_s.base, cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, tile, rr, 16, &tiles);
+    total = (long)((pc->fb_w + tile - 1) / tile) * ((pc->fb_h + tile - 1) / tile);
+    memset(&b, 0, sizeof b);
+    if (n <= 0) cqm_puts(&b, "no change");
+    else {
+        char t[160];
+        snprintf(t, sizeof t, "changed: %ld of %ld tiles (%.1f%%) in %d area%s", tiles, total, 100.0 * tiles / total, n, n == 1 ? "" : "s");
+        cqm_puts(&b, t);
+        for (i = 0; i < n; i++) cqm_printf2(&b, "\n[%ld,%ld %ldx%ld]", rr[i].x, rr[i].y, rr[i].w, rr[i].h);
+    }
+    if (n > 0 && js_bool(js_get(args, "image"))) {
+        int x0 = rr[0].x, y0 = rr[0].y, x1 = rr[0].x + rr[0].w, y1 = rr[0].y + rr[0].h, w, h;
+        unsigned char *img;
+        for (i = 1; i < n; i++) {
+            if (rr[i].x < x0) x0 = rr[i].x;
+            if (rr[i].y < y0) y0 = rr[i].y;
+            if (rr[i].x + rr[i].w > x1) x1 = rr[i].x + rr[i].w;
+            if (rr[i].y + rr[i].h > y1) y1 = rr[i].y + rr[i].h;
+        }
+        w = x1 - x0;
+        h = y1 - y0;
+        img = (unsigned char *)mm_alloc((long)w * h * 4);
+        if (img && cqu_crop_scale(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, x0, y0, w, h, w, h, img) == 0) {
+            char t[96];
+            snprintf(t, sizeof t, "\nimage: the changed area [%d,%d %dx%d]", x0, y0, w, h);
+            cqm_puts(&b, t);
+            if (!keep) cqm_set_base();
+            cqm_reply_png(rid, img, w, h, b.p ? b.p : "");
+            mm_free(img);
+            cqm_sb_free(&b);
+            return;
+        }
+        if (img) mm_free(img);
+    }
+    if (!keep) cqm_set_base();
+    cqm_reply_text(rid, b.p ? b.p : "", b.n, b.oom);
+    cqm_sb_free(&b);
 }
 
 static void cqm_tool_exec(const char *rid, js_val *args, int spawn) {
@@ -383,12 +596,32 @@ static void cqm_tool_write(const char *rid, js_val *args) {
     cqm_sb_free(&b);
 }
 
+/* region hash of the current screen for P (0 when the screen cannot be read) */
+static unsigned long cqm_region_hash(cqm_pend *p) {
+    if (cqm_grab() < 0) return 0;
+    return cqu_hash(cqm_s.grab, (int)cqm_s.pc->fb_w, (int)cqm_s.pc->fb_h, p->rx, p->ry, p->rw, p->rh);
+}
+
 static int cqm_wait_met(cqm_pend *p) {
     if (p->wkind == 1) return cqm_s.agent_ready;
-    if (p->wkind == 2) {
+    if (p->wkind == 2 && p->rw == 0) {
         long d = cqm_s.pc->fb ? vmp_fb_dirty(cqm_s.pc) : 0;
         if (d > 0) cqm_s.screen_pages += d;
         return cqm_s.screen_pages > 0;
+    }
+    if (p->wkind == 2 || p->wkind == 4) {
+        int64_t now = sy_mono_ns();
+        unsigned long hsh;
+        if (now < p->next_sample) return 0;
+        p->next_sample = now + 60000000; /* sample every 60 ms */
+        hsh = cqm_region_hash(p);
+        if (p->wkind == 2) return hsh != p->hash;
+        if (hsh != p->hash) {
+            p->hash = hsh;
+            p->changed_at = now;
+            return 0;
+        }
+        return now - p->changed_at >= (int64_t)p->stable_ms * 1000000;
     }
     if (p->wkind == 3) return cqm_s.serial.p && strstr(cqm_s.serial.p, p->wtext) != 0;
     return 0;
@@ -399,16 +632,21 @@ static void cqm_tool_wait(const char *rid, js_val *args) {
     const char *t = js_str(js_get(args, "text"));
     long tmo = (long)js_num(js_get(args, "timeout_ms"));
     cqm_pend *p;
-    int k = 0;
+    int k = 0, x = 0, y = 0, w = 0, h = 0, region = js_kind(js_get(args, "x")) == JS_NUM;
     if (c && !strcmp(c, "agent")) k = 1;
     if (c && !strcmp(c, "screen")) k = 2;
     if (c && !strcmp(c, "serial")) k = 3;
+    if (c && !strcmp(c, "screen_stable")) k = 4;
     if (!k || (k == 3 && (!t || !t[0] || strlen(t) >= 256))) {
-        cqm_reply_text(rid, "condition must be agent, screen or serial (serial needs text, under 256 bytes)", 79, 1);
+        cqm_reply_text(rid, "condition must be agent, screen, screen_stable or serial (serial needs text, under 256 bytes)", 93, 1);
         return;
     }
-    if (k == 2 && !cqm_s.pc->fb) {
+    if ((k == 2 || k == 4) && !cqm_s.pc->fb) {
         cqm_reply_text(rid, "no framebuffer", 14, 1);
+        return;
+    }
+    if ((k == 2 || k == 4) && cqm_region(args, &x, &y, &w, &h) < 0) {
+        cqm_reply_text(rid, "region: give all of x, y, w, h, inside the screen", 49, 1);
         return;
     }
     p = cqm_pend_new(rid, 4, tmo > 0 ? tmo : 30000);
@@ -418,9 +656,19 @@ static void cqm_tool_wait(const char *rid, js_val *args) {
     }
     p->wkind = k;
     if (t) snprintf(p->wtext, sizeof p->wtext, "%s", t);
-    if (k == 2) {
+    if (k == 2 && !region) {
         vmp_fb_dirty(cqm_s.pc); /* start from now */
         cqm_s.screen_pages = 0;
+    } else if (k == 2 || k == 4) {
+        p->rx = x;
+        p->ry = y;
+        p->rw = w;
+        p->rh = h;
+        p->stable_ms = (long)js_num(js_get(args, "stable_ms"));
+        if (p->stable_ms <= 0) p->stable_ms = 600;
+        p->hash = cqm_region_hash(p);
+        p->changed_at = sy_mono_ns();
+        p->next_sample = p->changed_at + 60000000;
     }
 }
 
@@ -443,87 +691,391 @@ static void cqm_tool_status(const char *rid) {
     cqm_reply_text(rid, t, k, 0);
 }
 
-static int cqm_xy(js_val *args, long *x, long *y) {
+/* ---- input tools: timed scripts (cqcu) delivered to the virtio keyboard and tablet ---- */
+
+static int cqm_xy2(js_val *args, const char *kx, const char *ky, long *x, long *y) {
     vmp_pc *pc = cqm_s.pc;
-    if (js_kind(js_get(args, "x")) != JS_NUM || js_kind(js_get(args, "y")) != JS_NUM) return -EINVAL;
-    *x = (long)js_num(js_get(args, "x"));
-    *y = (long)js_num(js_get(args, "y"));
+    if (js_kind(js_get(args, kx)) != JS_NUM || js_kind(js_get(args, ky)) != JS_NUM) return -EINVAL;
+    *x = (long)js_num(js_get(args, kx));
+    *y = (long)js_num(js_get(args, ky));
     if (!pc->fb || *x < 0 || *y < 0 || *x >= (long)pc->fb_w || *y >= (long)pc->fb_h) return -ERANGE;
     return 0;
 }
 
-static void cqm_input_done(const char *rid, int r, const char *what) {
-    char t[160];
+static int cqm_xy(js_val *args, long *x, long *y) { return cqm_xy2(args, "x", "y", x, y); }
+
+static void cqm_input_err(const char *rid, int r, const char *what) {
+    char t[200];
     int k;
-    if (r == 0) k = snprintf(t, sizeof t, "%s queued", what);
-    else if (r == -ERANGE) k = snprintf(t, sizeof t, "%s: x, y outside the %ux%u screen", what, cqm_s.pc->fb_w, cqm_s.pc->fb_h);
+    if (r == -ERANGE) k = snprintf(t, sizeof t, "%s: x, y outside the %ux%u screen", what, cqm_s.pc->fb_w, cqm_s.pc->fb_h);
     else if (r == -ENOSPC) k = snprintf(t, sizeof t, "%s: input queue full, retry after a moment", what);
-    else k = snprintf(t, sizeof t, "%s: bad arguments", what);
-    cqm_reply_text(rid, t, k, r != 0);
+    else if (r == -ENODEV) k = snprintf(t, sizeof t, "%s: no virtio keyboard/tablet (start cx-qemu with --fb)", what);
+    else k = snprintf(t, sizeof t, "%s: bad arguments (see tools/list for the schema)", what);
+    cqm_reply_text(rid, t, k, 1);
 }
 
-static void cqm_tool_pointer(const char *rid, const char *name, js_val *args) {
-    vin_dev *t = cqm_s.tab;
-    long x = 0, y = 0;
-    int r = 0, btn = VIN_BTN_LEFT, count = 1, i;
-    if (!t) {
-        cqm_reply_text(rid, "no tablet device (start cx-qemu with --fb)", 42, 1);
+/* Mouse button from args "button" (default left); 0 when it is not a button name. */
+static int cqm_button(js_val *args) {
+    const char *b = js_str(js_get(args, "button"));
+    if (!b || !strcmp(b, "left")) return VIN_BTN_LEFT;
+    if (!strcmp(b, "right")) return VIN_BTN_RIGHT;
+    if (!strcmp(b, "middle")) return VIN_BTN_MIDDLE;
+    return 0;
+}
+
+/* Key codes of a "ctrl+shift+t" combination into CODES; count, or -EINVAL. */
+static int cqm_combo_codes(const char *combo, int *codes, int max) {
+    int n = 0;
+    const char *p = combo, *q;
+    if (!combo || !*combo) return -EINVAL;
+    for (;;) {
+        q = strchr(p, '+');
+        if (q == p && *(p + 1) == 0) q = 0; /* "ctrl++": the last part is "+" */
+        if (n >= max) return -EINVAL;
+        codes[n] = vin_key_code(p, q ? (long)(q - p) : (long)strlen(p));
+        if (!codes[n]) return -EINVAL;
+        n++;
+        if (!q) break;
+        p = q + 1;
+    }
+    return n;
+}
+
+/* "modifiers": ["ctrl","shift"] or "ctrl+shift" (absent: none); count or -EINVAL */
+static int cqm_mods(js_val *args, int *codes, int max) {
+    js_val *m = js_get(args, "modifiers");
+    long i, n;
+    if (!m || js_kind(m) == JS_NULL) return 0;
+    if (js_str(m)) return js_str_len(m) ? cqm_combo_codes(js_str(m), codes, max) : 0;
+    if (js_kind(m) != JS_ARR) return -EINVAL;
+    n = js_len(m);
+    if (n > max) return -EINVAL;
+    for (i = 0; i < n; i++) {
+        const char *s = js_str(js_at(m, i));
+        if (!s || !(codes[i] = vin_key_code(s, js_str_len(js_at(m, i))))) return -EINVAL;
+    }
+    return (int)n;
+}
+
+static long cqm_ms_arg(js_val *args, const char *k, long dflt, long max) {
+    long v;
+    if (js_kind(js_get(args, k)) != JS_NUM) return dflt;
+    v = (long)js_num(js_get(args, k));
+    return v < 0 ? 0 : v > max ? max : v;
+}
+
+/* Reply MSG once the steps queued so far have reached the guest's input queue. */
+static void cqm_script_reply(const char *rid, const char *msg, long total_ms) {
+    cqm_pend *p = cqm_pend_new(rid, 7, total_ms + 15000);
+    if (!p) {
+        cqm_reply_error(rid, -32000, "too many requests in flight");
         return;
     }
-    if (!strcmp(name, "scroll")) {
-        long clicks = (long)js_num(js_get(args, "clicks"));
-        if (js_get(args, "x")) r = cqm_xy(args, &x, &y);
-        if (r == 0 && js_get(args, "x")) r = vin_move(t, x, y, cqm_s.pc->fb_w, cqm_s.pc->fb_h);
-        if (r == 0) r = (clicks == 0 || clicks > 100 || clicks < -100) ? -EINVAL : vin_wheel(t, (int)clicks);
-        cqm_input_done(rid, r, "scroll");
-        return;
-    }
+    p->seq = cqu_in_last();
+    snprintf(p->wtext, sizeof p->wtext, "%s", msg);
+}
+
+static int cqm_have_input(const char *rid, int tab, const char *what) {
+    if (tab ? cqm_s.tab != 0 : cqm_s.kbd != 0) return 1;
+    cqm_input_err(rid, -ENODEV, what);
+    return 0;
+}
+
+static void cqm_tool_click(const char *rid, js_val *args) {
+    long x = 0, y = 0, hold = cqm_ms_arg(args, "hold_ms", 0, 10000);
+    int mods[8], nm, btn = cqm_button(args), count = 1, i, r;
+    char t[96];
+    if (!cqm_have_input(rid, 1, "click")) return;
     r = cqm_xy(args, &x, &y);
-    if (r == 0) r = vin_move(t, x, y, cqm_s.pc->fb_w, cqm_s.pc->fb_h);
-    if (r == 0 && !strcmp(name, "click")) {
-        const char *b = js_str(js_get(args, "button"));
-        if (b && !strcmp(b, "right")) btn = VIN_BTN_RIGHT;
-        else if (b && !strcmp(b, "middle")) btn = VIN_BTN_MIDDLE;
-        else if (b && strcmp(b, "left")) r = -EINVAL;
-        if (js_kind(js_get(args, "count")) == JS_NUM) count = (int)js_num(js_get(args, "count"));
-        if (count < 1 || count > 3) r = -EINVAL;
-        for (i = 0; r == 0 && i < count; i++) {
-            r = vin_button(t, btn, 1);
-            if (r == 0) r = vin_button(t, btn, 0);
-        }
+    nm = cqm_mods(args, mods, 8);
+    if (js_kind(js_get(args, "count")) == JS_NUM) count = (int)js_num(js_get(args, "count"));
+    if (r == 0 && (nm < 0 || !btn || count < 1 || count > 3)) r = -EINVAL;
+    if (r == 0 && cqu_in_space() < 2 * nm + 2 + 2 * count) r = -ENOSPC;
+    if (r != 0) {
+        cqm_input_err(rid, r, "click");
+        return;
     }
-    cqm_input_done(rid, r, name);
+    for (i = 0; i < nm; i++) cqu_in_key(0, mods[i], 1);
+    cqu_in_move(nm ? 20 : 0, x, y);
+    for (i = 0; i < count; i++) {
+        cqu_in_btn(i ? 40 : 15, btn, 1);
+        cqu_in_btn(hold, btn, 0);
+    }
+    for (i = nm - 1; i >= 0; i--) cqu_in_key(i == nm - 1 ? 20 : 0, mods[i], 0);
+    snprintf(t, sizeof t, "%s%s at (%ld,%ld)", count == 2 ? "double " : count == 3 ? "triple " : "",
+             btn == VIN_BTN_RIGHT ? "right click" : btn == VIN_BTN_MIDDLE ? "middle click" : "click", x, y);
+    cqm_script_reply(rid, t, hold * count + 200);
 }
 
-static void cqm_tool_keys(const char *rid, const char *name, js_val *args) {
-    vin_dev *k = cqm_s.kbd;
-    int r = 0;
-    if (!k) {
-        cqm_reply_text(rid, "no keyboard device (start cx-qemu with --fb)", 44, 1);
+/* glide from the current pointer to (X, Y) over MS (in steps of ~16 ms); returns steps queued */
+static int cqm_glide(long x, long y, long ms, long first_delay) {
+    long px, py, steps, i;
+    cqu_pointer(&px, &py, 0);
+    if (ms <= 0 || px < 0) {
+        cqu_in_move(first_delay, x, y);
+        return 1;
+    }
+    steps = ms / 16;
+    if (steps < 2) steps = 2;
+    if (steps > 200) steps = 200;
+    for (i = 1; i <= steps; i++) cqu_in_move(i == 1 ? first_delay : ms / steps, px + (x - px) * i / steps, py + (y - py) * i / steps);
+    return (int)steps;
+}
+
+static void cqm_tool_move(const char *rid, js_val *args) {
+    long x = 0, y = 0, ms = cqm_ms_arg(args, "duration_ms", 0, 10000);
+    int r;
+    char t[64];
+    if (!cqm_have_input(rid, 1, "move")) return;
+    r = cqm_xy(args, &x, &y);
+    if (r == 0 && cqu_in_space() < 210) r = -ENOSPC;
+    if (r != 0) {
+        cqm_input_err(rid, r, "move");
         return;
     }
-    if (!strcmp(name, "type")) {
-        js_val *tv = js_get(args, "text");
-        const char *s = js_str(tv);
-        long n = js_str_len(tv), i;
-        if (!s) r = -EINVAL;
-        else if (k->qn + 4 * n > VIN_QCAP) r = -ENOSPC;
-        for (i = 0; r == 0 && i < n; i++)
-            if (!vin_ascii_code((unsigned char)s[i])) r = -EINVAL;
-        for (i = 0; r == 0 && i < n; i++) r = vin_type_char(k, (unsigned char)s[i]);
-        if (r == -EINVAL && s) {
-            cqm_reply_text(rid, "type: ASCII text only (US layout); use key for special keys", 59, 1);
-            return;
+    cqm_glide(x, y, ms, 0);
+    snprintf(t, sizeof t, "pointer at (%ld,%ld)", x, y);
+    cqm_script_reply(rid, t, ms + 100);
+}
+
+static void cqm_tool_button(const char *rid, js_val *args, int down) {
+    long x = 0, y = 0;
+    int btn = cqm_button(args), r = 0, has = js_get(args, "x") != 0;
+    char t[64];
+    if (!cqm_have_input(rid, 1, down ? "mouse_down" : "mouse_up")) return;
+    if (has) r = cqm_xy(args, &x, &y);
+    if (r == 0 && !btn) r = -EINVAL;
+    if (r == 0 && cqu_in_space() < 2) r = -ENOSPC;
+    if (r != 0) {
+        cqm_input_err(rid, r, down ? "mouse_down" : "mouse_up");
+        return;
+    }
+    if (has) cqu_in_move(0, x, y);
+    cqu_in_btn(has ? 15 : 0, btn, down);
+    cqu_pointer(&x, &y, 0);
+    snprintf(t, sizeof t, "%s %s", btn == VIN_BTN_RIGHT ? "right" : btn == VIN_BTN_MIDDLE ? "middle" : "left", down ? "down" : "up");
+    cqm_script_reply(rid, t, 100);
+}
+
+static void cqm_tool_drag(const char *rid, js_val *args) {
+    long px[65], py[65], ms = cqm_ms_arg(args, "duration_ms", 400, 20000), hold = cqm_ms_arg(args, "hold_ms", 120, 5000);
+    long steps = cqm_ms_arg(args, "steps", 0, 400);
+    int np = 1, mods[8], nm, btn = cqm_button(args), r, i;
+    js_val *path = js_get(args, "path");
+    char t[128];
+    if (!cqm_have_input(rid, 1, "drag")) return;
+    r = cqm_xy(args, &px[0], &py[0]);
+    if (r == 0 && path && js_kind(path) == JS_ARR) {
+        long n = js_len(path), k;
+        if (n < 1 || n > 64) r = -EINVAL;
+        for (k = 0; r == 0 && k < n; k++) {
+            js_val *e = js_at(path, k);
+            if (js_len(e) != 2 || js_kind(js_at(e, 0)) != JS_NUM || js_kind(js_at(e, 1)) != JS_NUM) {
+                r = -EINVAL;
+                break;
+            }
+            px[np] = (long)js_num(js_at(e, 0));
+            py[np] = (long)js_num(js_at(e, 1));
+            if (px[np] < 0 || py[np] < 0 || px[np] >= (long)cqm_s.pc->fb_w || py[np] >= (long)cqm_s.pc->fb_h) r = -ERANGE;
+            np++;
         }
-        cqm_input_done(rid, r, "type");
+    } else if (r == 0) {
+        r = cqm_xy2(args, "to_x", "to_y", &px[1], &py[1]);
+        np = 2;
+    }
+    nm = cqm_mods(args, mods, 8);
+    if (r == 0 && (nm < 0 || !btn)) r = -EINVAL;
+    if (steps <= 0) steps = ms / 16 > 8 ? ms / 16 : 8;
+    if (steps > 400) steps = 400;
+    if (r == 0 && cqu_in_space() < steps + np + 2 * nm + 8) r = -ENOSPC;
+    if (r != 0) {
+        cqm_input_err(rid, r, "drag");
         return;
     }
-    r = vin_combo(k, js_str(js_get(args, "combo")));
-    if (r == -EINVAL) {
-        cqm_reply_text(rid, "key: unknown key name (try Return, Escape, ctrl+s, alt+F4, F5, Page_Down)", 74, 1);
+    cqu_in_move(0, px[0], py[0]);
+    for (i = 0; i < nm; i++) cqu_in_key(i ? 0 : 20, mods[i], 1);
+    cqu_in_btn(20, btn, 1);
+    {
+        /* STEPS moves spread over the segments in proportion to their length */
+        long seglen[64], total = 0, done = 0, k;
+        for (k = 1; k < np; k++) {
+            long dx = px[k] - px[k - 1], dy = py[k] - py[k - 1];
+            seglen[k - 1] = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy) + 1;
+            total += seglen[k - 1];
+        }
+        for (k = 1; k < np; k++) {
+            long ns = steps * seglen[k - 1] / total, j;
+            if (ns < 1) ns = 1;
+            for (j = 1; j <= ns; j++) {
+                cqu_in_move(done == 0 ? hold : ms / steps, px[k - 1] + (px[k] - px[k - 1]) * j / ns, py[k - 1] + (py[k] - py[k - 1]) * j / ns);
+                done++;
+            }
+        }
+    }
+    cqu_in_btn(60, btn, 0);
+    for (i = nm - 1; i >= 0; i--) cqu_in_key(i == nm - 1 ? 20 : 0, mods[i], 0);
+    snprintf(t, sizeof t, "dragged from (%ld,%ld) to (%ld,%ld)", px[0], py[0], px[np - 1], py[np - 1]);
+    cqm_script_reply(rid, t, ms + hold + 500);
+}
+
+static void cqm_tool_scroll(const char *rid, js_val *args) {
+    long x = 0, y = 0, dy = (long)js_num(js_get(args, "clicks")), dx = (long)js_num(js_get(args, "dx"));
+    int mods[8], nm, r = 0, i, has = js_get(args, "x") != 0;
+    char t[96];
+    if (!cqm_have_input(rid, 1, "scroll")) return;
+    if (has) r = cqm_xy(args, &x, &y);
+    nm = cqm_mods(args, mods, 8);
+    if (r == 0 && (nm < 0 || (dy == 0 && dx == 0) || dy > 100 || dy < -100 || dx > 100 || dx < -100)) r = -EINVAL;
+    if (r == 0 && cqu_in_space() < 2 * nm + 4) r = -ENOSPC;
+    if (r != 0) {
+        cqm_input_err(rid, r, "scroll");
         return;
     }
-    cqm_input_done(rid, r, "key");
+    if (has) cqu_in_move(0, x, y);
+    for (i = 0; i < nm; i++) cqu_in_key(i ? 0 : 15, mods[i], 1);
+    cqu_in_wheel(15, (int)dy, (int)dx);
+    for (i = nm - 1; i >= 0; i--) cqu_in_key(i == nm - 1 ? 20 : 0, mods[i], 0);
+    snprintf(t, sizeof t, "scrolled %ld up, %ld right", dy, dx);
+    cqm_script_reply(rid, t, 200);
+}
+
+static void cqm_tool_key(const char *rid, js_val *args) {
+    int codes[8], n, rep = 1, i, j;
+    long hold = cqm_ms_arg(args, "hold_ms", 0, 30000), gap = cqm_ms_arg(args, "delay_ms", 30, 5000);
+    const char *combo = js_str(js_get(args, "combo"));
+    char t[160];
+    if (!cqm_have_input(rid, 0, "key")) return;
+    n = cqm_combo_codes(combo, codes, 8);
+    if (n < 0) {
+        cqm_reply_text(rid, "key: unknown key name (try Return, Escape, ctrl+s, alt+F4, F5, Page_Down, super)", 81, 1);
+        return;
+    }
+    if (js_kind(js_get(args, "repeat")) == JS_NUM) rep = (int)js_num(js_get(args, "repeat"));
+    if (rep < 1 || rep > 200) {
+        cqm_input_err(rid, -EINVAL, "key");
+        return;
+    }
+    if (cqu_in_space() < 2 * n * rep) {
+        cqm_input_err(rid, -ENOSPC, "key");
+        return;
+    }
+    for (j = 0; j < rep; j++) {
+        for (i = 0; i < n; i++) cqu_in_key(i == 0 && j ? gap : 0, codes[i], 1);
+        for (i = n - 1; i >= 0; i--) cqu_in_key(i == n - 1 ? hold : 0, codes[i], 0);
+    }
+    snprintf(t, sizeof t, "pressed %s%s", combo, rep > 1 ? " (repeated)" : "");
+    cqm_script_reply(rid, t, (hold + gap) * rep + 200);
+}
+
+static void cqm_tool_keyhold(const char *rid, js_val *args, int down) {
+    js_val *kv = js_get(args, "key");
+    int code = js_str(kv) ? vin_key_code(js_str(kv), js_str_len(kv)) : 0;
+    char t[96];
+    if (!cqm_have_input(rid, 0, down ? "key_down" : "key_up")) return;
+    if (!code) {
+        cqm_reply_text(rid, "key: one key name (shift, ctrl, alt, super, a, F5, Return ...)", 63, 1);
+        return;
+    }
+    if (cqu_in_key(0, code, down) < 0) {
+        cqm_input_err(rid, -ENOSPC, "key");
+        return;
+    }
+    snprintf(t, sizeof t, "%s %s", js_str(kv), down ? "down (release with key_up or release_all)" : "up");
+    cqm_script_reply(rid, t, 100);
+}
+
+static void cqm_tool_release(const char *rid) {
+    cqu_in_release_all(0); /* buttons pressed by mouse_down / drag are held keys too */
+    cqm_script_reply(rid, "released every key and button", 100);
+}
+
+static void cqm_tool_cursor(const char *rid) {
+    long x, y;
+    int b, held[16], n, i, k;
+    char t[400];
+    cqu_pointer(&x, &y, &b);
+    n = cqu_held_keys(held, 16);
+    k = snprintf(t, sizeof t, "pointer (%ld,%ld)%s buttons:%s%s%s%s keys held:", x, y, x < 0 ? " (not moved yet)" : "",
+                 b & 1 ? " left" : "", b & 2 ? " right" : "", b & 4 ? " middle" : "", b ? "" : " none");
+    for (i = 0; i < n && k < (int)sizeof t - 16; i++) k += snprintf(t + k, sizeof t - (size_t)k, " %d", held[i]);
+    if (n == 0) k += snprintf(t + k, sizeof t - (size_t)k, " none");
+    cqm_reply_text(rid, t, k, 0);
+}
+
+/* Forward a tool to the guest agent as OP with the string keys of ARGS (KEYS) copied over. */
+static void cqm_agent_fwd(const char *rid, const char *op, js_val *args, const char *const *keys, int kind) {
+    cqm_sb b;
+    char head[96];
+    int i;
+    memset(&b, 0, sizeof b);
+    snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"%s\"", cqm_s.next_agent_id + 1, op);
+    cqm_puts(&b, head);
+    for (i = 0; keys && keys[i]; i++) {
+        js_val *v = js_get(args, keys[i]);
+        if (!js_str(v)) continue;
+        cqm_puts(&b, ",\"");
+        cqm_puts(&b, keys[i]);
+        cqm_puts(&b, "\":");
+        cqm_jstr(&b, js_str(v), js_str_len(v));
+    }
+    cqm_puts(&b, "}");
+    cqm_agent_call(rid, kind, &b, 30000);
+    cqm_sb_free(&b);
+}
+
+static void cqm_tool_type(const char *rid, js_val *args) {
+    js_val *tv = js_get(args, "text");
+    const char *s = js_str(tv), *method = js_str(js_get(args, "method"));
+    long n = js_str_len(tv), i, gap = cqm_ms_arg(args, "delay_ms", 0, 2000);
+    int ascii = 1;
+    char t[96];
+    static const char *const keys[] = {"text", "method", 0};
+    if (!s) {
+        cqm_reply_text(rid, "type: text is required", 22, 1);
+        return;
+    }
+    if (!method) method = "auto";
+    for (i = 0; i < n && ascii; i++)
+        if (!vin_ascii_code((unsigned char)s[i])) ascii = 0;
+    if (!strcmp(method, "unicode") || !strcmp(method, "paste") || (!strcmp(method, "auto") && (!ascii || !cqm_s.kbd))) {
+        if (!strcmp(method, "auto")) {
+            /* the agent sees method unicode */
+            cqm_sb b;
+            char head[64];
+            memset(&b, 0, sizeof b);
+            snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"type_text\",\"method\":\"unicode\",\"text\":", cqm_s.next_agent_id + 1);
+            cqm_puts(&b, head);
+            cqm_jstr(&b, s, n);
+            cqm_puts(&b, "}");
+            cqm_agent_call(rid, 9, &b, 30000 + n * 20);
+            cqm_sb_free(&b);
+        } else {
+            cqm_agent_fwd(rid, "type_text", args, keys, 9);
+        }
+        return;
+    }
+    if (strcmp(method, "keys") && strcmp(method, "auto")) {
+        cqm_reply_text(rid, "type: method is auto, keys, unicode or paste", 44, 1);
+        return;
+    }
+    if (!cqm_have_input(rid, 0, "type")) return;
+    if (!ascii) {
+        cqm_reply_text(rid, "type: method keys takes ASCII only (US layout); use method unicode or paste for other text", 89, 1);
+        return;
+    }
+    if (cqu_in_space() < 4 * n + 4) {
+        cqm_input_err(rid, -ENOSPC, "type");
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        int c = vin_ascii_code((unsigned char)s[i]);
+        if (c & 0x100) cqu_in_key(i ? gap : 0, VIN_KEY_LEFTSHIFT, 1);
+        cqu_in_key((c & 0x100) || !i ? 0 : gap, c & 0xff, 1);
+        cqu_in_key(0, c & 0xff, 0);
+        if (c & 0x100) cqu_in_key(0, VIN_KEY_LEFTSHIFT, 0);
+    }
+    snprintf(t, sizeof t, "typed %ld characters (keys)", n);
+    cqm_script_reply(rid, t, gap * n + 500);
 }
 
 static void cqm_tool_a11y(const char *rid, const char *name, js_val *args) {
@@ -634,6 +1186,7 @@ static void cqm_a11y_reply(cqm_pend *p, js_val *m) {
             vin_dev *t = cqm_s.tab;
             int btn = !strcmp(ptr, "right_click") ? VIN_BTN_RIGHT : VIN_BTN_LEFT, cnt = !strcmp(ptr, "double_click") ? 2 : 1, k;
             r = !t ? -ENODEV : js_len(bv) == 4 ? vin_move(t, x, y, cqm_s.pc->fb_w, cqm_s.pc->fb_h) : -EINVAL;
+            if (r == 0) cqu_pointer_note(x, y);
             for (k = 0; r == 0 && k < cnt; k++) {
                 r = vin_button(t, btn, 1);
                 if (r == 0) r = vin_button(t, btn, 0);
@@ -645,7 +1198,25 @@ static void cqm_a11y_reply(cqm_pend *p, js_val *m) {
         } else {
             vin_dev *k = cqm_s.kbd;
             long kn = (long)strlen(keys), j;
-            r = !k ? -ENODEV : k->qn + 4 * kn > VIN_QCAP ? -ENOSPC : 0;
+            int ascii = 1;
+            for (j = 0; j < kn; j++)
+                if (!vin_ascii_code((unsigned char)keys[j])) ascii = 0;
+            if (!ascii || !k) {
+                /* text the US-layout keyboard cannot type (or no keyboard): the agent commits it */
+                cqm_sb rq;
+                char head[96], rid[96];
+                snprintf(rid, sizeof rid, "%s", p->rid); /* P is free now: the new request may reuse its slot */
+                memset(&rq, 0, sizeof rq);
+                snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"type_text\",\"method\":\"unicode\",\"text\":", cqm_s.next_agent_id + 1);
+                cqm_puts(&rq, head);
+                cqm_jstr(&rq, keys, kn);
+                cqm_puts(&rq, "}");
+                cqm_agent_call(rid, 9, &rq, 30000 + kn * 20);
+                cqm_sb_free(&rq);
+                cqm_sb_free(&b);
+                return;
+            }
+            r = k->qn + 4 * kn > VIN_QCAP ? -ENOSPC : 0;
             for (j = 0; r == 0 && j < kn; j++)
                 if (!vin_ascii_code((unsigned char)keys[j])) r = -EINVAL;
             for (j = 0; r == 0 && j < kn; j++) r = vin_type_char(k, (unsigned char)keys[j]);
@@ -706,6 +1277,34 @@ static void cqm_tool_snapshot(const char *rid, js_val *args) {
     cqm_reply_text(rid, t, (long)strlen(t), r < 0);
 }
 
+static void cqm_tool_rec(const char *rid, js_val *args, int start) {
+    char t[700];
+    int k, r;
+    if (start) {
+        const char *dir = js_str(js_get(args, "dir"));
+        int fps = js_kind(js_get(args, "fps")) == JS_NUM ? (int)js_num(js_get(args, "fps")) : 5;
+        int frames = js_kind(js_get(args, "frames")) == JS_BOOL ? js_bool(js_get(args, "frames")) : 1;
+        r = dir ? cqu_rec_start(dir, fps, frames && cqm_s.pc->fb) : -EINVAL;
+        if (r < 0) {
+            k = snprintf(t, sizeof t, "record_start: %s", r == -EBUSY ? "already recording (record_stop first)"
+                                                       : r == -EINVAL ? "dir (a host directory) is required"
+                                                                      : strerror(-r));
+            cqm_reply_text(rid, t, k, 1);
+            return;
+        }
+        k = snprintf(t, sizeof t, "recording to %s (events.jsonl%s)", dir, frames && cqm_s.pc->fb ? ", frame-NNNNNN.png" : "");
+        cqm_reply_text(rid, t, k, 0);
+    } else {
+        long fr = 0, in = 0, ms = 0;
+        if (cqu_rec_stop(&fr, &in, &ms) < 0) {
+            cqm_reply_text(rid, "record_stop: not recording", 26, 1);
+            return;
+        }
+        k = snprintf(t, sizeof t, "recording stopped: %ld frames, %ld input calls, %ld ms in %s", fr, in, ms, cqu_rec_path());
+        cqm_reply_text(rid, t, k, 0);
+    }
+}
+
 static void cqm_call(const char *rid, js_val *params) {
     const char *name = js_str(js_get(params, "name"));
     js_val *args = js_get(params, "arguments");
@@ -713,7 +1312,24 @@ static void cqm_call(const char *rid, js_val *params) {
         cqm_reply_error(rid, -32602, "tools/call needs a name");
         return;
     }
-    if (!strcmp(name, "screenshot")) cqm_tool_screenshot(rid);
+    static const char *const logged[] = {"click", "move", "mouse_down", "mouse_up", "drag", "scroll", "type", "key", "key_down",
+                                         "key_up", "release_all", "clipboard_set", "a11y_act", 0};
+    static const char *const clip_keys[] = {"text", 0};
+    int i;
+    if (cqu_rec_on()) {
+        for (i = 0; logged[i]; i++) {
+            if (!strcmp(name, logged[i])) {
+                static unsigned char aj[8192];
+                long an = args ? js_emit(args, aj, sizeof aj - 1) : 0;
+                if (an < 0 || an >= (long)sizeof aj) an = 0;
+                aj[an] = 0;
+                cqu_rec_input(name, an ? (const char *)aj : "{\"cut\":true}");
+                break;
+            }
+        }
+    }
+    if (!strcmp(name, "screenshot")) cqm_tool_screenshot(rid, args);
+    else if (!strcmp(name, "screen_diff")) cqm_tool_diff(rid, args);
     else if (!strcmp(name, "exec")) cqm_tool_exec(rid, args, 0);
     else if (!strcmp(name, "spawn")) cqm_tool_exec(rid, args, 1);
     else if (!strcmp(name, "read_file")) cqm_tool_read(rid, args);
@@ -722,8 +1338,22 @@ static void cqm_call(const char *rid, js_val *params) {
     else if (!strcmp(name, "serial_log")) cqm_tool_serial(rid, args);
     else if (!strcmp(name, "status")) cqm_tool_status(rid);
     else if (!strcmp(name, "snapshot")) cqm_tool_snapshot(rid, args);
-    else if (!strcmp(name, "click") || !strcmp(name, "move") || !strcmp(name, "scroll")) cqm_tool_pointer(rid, name, args);
-    else if (!strcmp(name, "type") || !strcmp(name, "key")) cqm_tool_keys(rid, name, args);
+    else if (!strcmp(name, "click")) cqm_tool_click(rid, args);
+    else if (!strcmp(name, "move")) cqm_tool_move(rid, args);
+    else if (!strcmp(name, "mouse_down") || !strcmp(name, "mouse_up")) cqm_tool_button(rid, args, name[6] == 'd');
+    else if (!strcmp(name, "drag")) cqm_tool_drag(rid, args);
+    else if (!strcmp(name, "scroll")) cqm_tool_scroll(rid, args);
+    else if (!strcmp(name, "type")) cqm_tool_type(rid, args);
+    else if (!strcmp(name, "key")) cqm_tool_key(rid, args);
+    else if (!strcmp(name, "key_down") || !strcmp(name, "key_up")) cqm_tool_keyhold(rid, args, name[4] == 'd');
+    else if (!strcmp(name, "release_all")) cqm_tool_release(rid);
+    else if (!strcmp(name, "cursor_position")) cqm_tool_cursor(rid);
+    else if (!strcmp(name, "clipboard_get")) cqm_agent_fwd(rid, "clipboard_get", args, 0, 8);
+    else if (!strcmp(name, "clipboard_set")) {
+        if (!js_str(js_get(args, "text"))) cqm_reply_text(rid, "clipboard_set: text is required", 31, 1);
+        else cqm_agent_fwd(rid, "clipboard_set", args, clip_keys, 9);
+    } else if (!strcmp(name, "record_start")) cqm_tool_rec(rid, args, 1);
+    else if (!strcmp(name, "record_stop")) cqm_tool_rec(rid, args, 0);
     else if (!strcmp(name, "a11y_tree") || !strcmp(name, "a11y_find") || !strcmp(name, "a11y_at") || !strcmp(name, "a11y_act"))
         cqm_tool_a11y(rid, name, args);
     else cqm_reply_error(rid, -32602, "unknown tool");
@@ -761,7 +1391,10 @@ static void cqm_message(char *line, long n) {
         cqm_puts(&b, ",\"result\":{\"protocolVersion\":\"" CQM_PROTO "\",\"capabilities\":{\"tools\":{}},"
                      "\"serverInfo\":{\"name\":\"cx-qemu\",\"version\":\"0.1.0\"},"
                      "\"instructions\":\"A headless virtual machine (cx-qemu). Wait for the guest agent with wait_for "
-                     "condition=agent, then use exec/read_file/write_file; screenshot shows the screen at any time.\"}}");
+                     "condition=agent, then use exec/read_file/write_file; screenshot shows the screen at any time. For GUI work prefer "
+                     "a11y_find/a11y_act (element ids, exact) over pixels; after an action use screen_diff or wait_for "
+                     "condition=screen_stable instead of repeated screenshots. Coordinates are always screen pixels. type takes any "
+                     "Unicode text; clipboard_get/clipboard_set reach the guest clipboard.\"}}");
         cqm_send(&b);
         cqm_sb_free(&b);
     } else if (!strcmp(method, "ping")) {
@@ -806,7 +1439,7 @@ static void cqm_agent_line(char *line, long n) {
     id = (long)js_num(js_get(m, "id"));
     for (i = 0; i < CQM_PENDING; i++) {
         cqm_pend *p = &cqm_s.pend[i];
-        if (!p->used || p->kind == 4 || p->agent_id != id) continue;
+        if (!p->used || p->kind == 4 || p->kind == 7 || p->agent_id != id) continue;
         p->used = 0;
         if (p->kind == 5 && js_bool(js_get(m, "ok"))) {
             cqm_a11y_reply(p, m);
@@ -842,6 +1475,12 @@ static void cqm_agent_line(char *line, long n) {
             cqm_reply_text(p->rid, b.p ? b.p : "", b.n, b.oom);
             cqm_sb_free(&b);
             free(d);
+        } else if (p->kind == 8) {
+            js_val *vv = js_get(m, "text");
+            cqm_reply_text(p->rid, js_str(vv) ? js_str(vv) : "", js_str_len(vv), 0);
+        } else if (p->kind == 9) {
+            const char *d = js_str(js_get(m, "done"));
+            cqm_reply_text(p->rid, d ? d : "done", d ? (long)strlen(d) : 4, 0);
         } else if (p->kind == 6) {
             char t[64];
             int tl = snprintf(t, sizeof t, "pid %ld", (long)js_num(js_get(m, "pid")));
@@ -908,11 +1547,17 @@ static void cqm_timeouts(void) {
         if (p->kind == 4 && cqm_wait_met(p)) {
             p->used = 0;
             cqm_reply_text(p->rid, "condition met", 13, 0);
+        } else if (p->kind == 7 && cqu_in_done() >= p->seq) {
+            p->used = 0;
+            cqm_reply_text(p->rid, p->wtext, (long)strlen(p->wtext), 0);
+        } else if (p->kind == 7 && now >= p->deadline) {
+            p->used = 0;
+            cqm_reply_text(p->rid, "timeout: the guest did not take the input events (is its input driver loaded?)", 79, 1);
         } else if (now >= p->deadline) {
             p->used = 0;
             cqm_reply_text(p->rid, p->kind == 4 ? "timeout: condition not met" : "timeout: no answer from the guest agent",
                            p->kind == 4 ? 26 : 39, 1);
-        } else if (cqm_s.stopped && p->kind != 4) {
+        } else if (cqm_s.stopped && p->kind != 4 && p->kind != 7) {
             p->used = 0;
             cqm_reply_text(p->rid, "guest stopped", 13, 1);
         }
@@ -948,6 +1593,8 @@ int cqm_serve(vmp_pc *pc, int serial_fd, vin_dev *kbd, vin_dev *tab) {
         }
         cqm_serial_drain();
         cqs_step(0);   /* live screen viewers (cqscreen), when --vnc / --web is on */
+        cqu_in_tick(kbd, tab, pc->fb_w, pc->fb_h);
+        if (cqu_rec_due() && cqm_grab() == 0) cqu_rec_frame(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h);
         if (kbd) vin_flush(kbd);
         if (tab) vin_flush(tab);
         cqm_lines(&cqm_s.agent, cqm_agent_line);
