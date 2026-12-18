@@ -26,7 +26,7 @@ mean, what comes back, and what holds on every guest. The server is `apps/cx-qem
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `screenshot` | `x y w h` region (all four), `scale` 0.1..1 or `max_width`, `cursor` (default true) | PNG + a line with size, mapping and pointer position; sets the `screen_diff` baseline |
+| `screenshot` | `x y w h` region (all four), `display` (one monitor), `scale` 0.1..1 or `max_width`, `cursor` (default true) | PNG + a line with size, mapping and pointer position; sets the `screen_diff` baseline |
 | `screen_diff` | `image` (PNG of the changed area), `keep` (leave the baseline), `tile` | `no change` or `changed: N of M tiles (p%) in K areas` + `[x,y wxh]` lines |
 | `wait_for` | `condition` agent / screen / screen_stable / serial; `x y w h` region; `stable_ms` (600); `text` (serial); `timeout_ms` | `condition met` or a timeout error |
 | `click` | `x y`, `button` left/right/middle, `count` 1..3, `modifiers`, `hold_ms` | `click at (x,y)` |
@@ -43,6 +43,8 @@ mean, what comes back, and what holds on every guest. The server is `apps/cx-qem
 | `a11y_tree` / `a11y_find` / `a11y_at` / `a11y_act` | see section 4 | element lines |
 | `exec` / `spawn` / `read_file` / `write_file` | `argv`, `path`, `text` or `base64` | output, pid, data |
 | `record_start` / `record_stop` | `dir` (host), `fps` (5), `frames` (true) | where, and counts |
+| `displays` | | the screen size, then `display N: WxH at X,Y; host offers WxH` per monitor |
+| `set_display` | `display`, `width`, `height`, `enabled` (true) | the guest's new layout (xrandr lines) |
 | `serial_log` / `status` | | console tail / machine state |
 
 `modifiers` is a list (`["ctrl","shift"]`) or a combo string (`"ctrl+shift"`). Key names:
@@ -106,19 +108,53 @@ included: do not record sessions that type secrets.
 
 Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `write`,
 `a11y_tree`, `a11y_find`, `a11y_at`, `a11y_act`, `clipboard_get` (-> `text`), `clipboard_set`
-(`text` -> `done`), `type_text` (`text`, `method` unicode / paste -> `done`). Windows also has
+(`text` -> `done`), `type_text` (`text`, `method` unicode / paste -> `done`), `display_sync`
+(Linux: connected outputs at their preferred mode, left to right, others off -> `text`). Windows also has
 `input` (the agent's own SendInput, for guests without virtio input).
 
 ## 7. Limits now, and what comes next
 
-- One display, fixed size (`--fb WxH`, a linear framebuffer). Next: a virtio-gpu display with
-  several outputs and resolution changes from the host (`displays`, `set_resolution`), with
-  `screenshot` and input taking a `display`.
-- The live picture for people is VNC / the browser viewer (`--vnc`, `--web`). Next: a
-  low-latency binary stream for agents (dirty rectangles out, input in) on a socket.
+- Monitors: with `cx-qemu --gpu N` (and `--fb WxH`) the guest gets a virtio-gpu with N outputs,
+  the first at the `--fb` size, the others unplugged. All monitors form one screen (X puts them on
+  one root window, left to right): every `x,y` stays a screen pixel, `displays` tells where each
+  monitor sits, `screenshot display=N` crops one, and `set_display` plugs, unplugs or resizes one
+  (the agent then runs xrandr; the screen size changes, so take a new screenshot). Without
+  `--gpu` there is one fixed-size display (the linear framebuffer). The VNC / browser viewer still
+  shows the linear framebuffer only. Windows guests need a virtio-gpu driver (not yet). `snapshot`
+  refuses a VM started with `--gpu` (the virtio-gpu state is not saved yet).
+- The live picture for people is VNC / the browser viewer (`--vnc`, `--web`). Programs that
+  want every change as it happens use the agent stream (section 8).
 - Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
 - macOS guests (`cx-qemu macos mcp`, AX accessibility in `guest/qax.cx`) follow the same schema;
   their MCP server (`cqmac.cx`) has the same v2 tools. Differences: shortcuts use `cmd`
   (`cmd+v`, `cmd+space`); `type` method unicode posts CGEvent Unicode key events from the agent
   (`guest/qmin.cx`, needs the Accessibility grant), paste uses the general pasteboard then cmd+v;
   there is no `serial_log`, `wait_for` has no `serial`, and `snapshot` is `save_state` (VZ).
+
+## 8. The agent stream (`cx-qemu mcp ... --stream unix:PATH|tcp:PORT`)
+
+A binary push protocol next to the MCP tools, for harnesses that watch the screen continuously
+or drive input at a high rate. The server pushes the rectangles that changed (16x16 tiles merged)
+at up to `fps` a second, each frame ended by a FRAME message with the pointer; input sent on the
+socket goes into the same timed input queue as the tools, so held keys and the pointer stay one
+state. A client that does not read is skipped, never waited for. Up to 4 clients.
+
+Every message, both ways: `u32 LEN` (little-endian), then `u8 TYPE` and LEN-1 payload bytes.
+
+| Type | Direction | Payload |
+|---|---|---|
+| 1 HELLO | server | `u32 0x53515843` ("CXQS"), `u16 version` (1), `u16 0` |
+| 2 SIZE | server | `u32 w, h`: the screen size; a full frame follows |
+| 3 RECT | server | `u32 seq, u16 x, y, w, h, u8 enc, 3 x u8`, then RGBA rows (enc 0) or their raw deflate (enc 1) |
+| 4 FRAME | server | `u32 seq, u64 t_us, u16 rects, u16 0, i32 px, py` (pointer) |
+| 5 PONG | server | `u32 token, u64 t_us` |
+| 0x81 KEY | client | `u16 evdev code, u8 down, u8 0` |
+| 0x82 MOVE | client | `i32 x, y` (screen pixels) |
+| 0x83 BUTTON | client | `u16 BTN_LEFT 0x110 / RIGHT 0x111 / MIDDLE 0x112, u8 down, u8 0` |
+| 0x84 WHEEL | client | `i16 dy (+ up), i16 dx (+ right)` |
+| 0x85 CONFIG | client | `u16 fps (1..60, default 30), u8 enc (0 raw, 1 deflate), u8 full (1: resend everything)` |
+| 0x86 PING | client | `u32 token` (answered with PONG as soon as it is read: the socket round trip) |
+
+Unknown types are ignored, so later versions can add messages. The reference client is
+`apps/cx-qemu/check-cqstream.cx`; the KVM run in `tests/run-desktop-gpu.cx` prints the measured
+input-to-frame and PING latencies.
