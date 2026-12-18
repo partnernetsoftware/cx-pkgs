@@ -133,7 +133,7 @@ Common calls (all targets):
 | memory | `mm_alloc`, `mm_zalloc`, `mm_free`, `mem.grow`, `mem.map`, `mem.arena` |
 | JSON | `json.json`: `js_parse` (or `js_parse_ex` for caps and exact number text), `js_get`, `js_at`, `js_str`, `js_num`, `js_emit`, `js_free` |
 | argv options | `argx.args` (`ax_parse`, `ax_usage`) |
-| HTTP(S) | `http.httpc` (HTTP/1.1, TLS 1.3, pool, HTTP/2) |
+| HTTP(S) | `http.httpc` (HTTP/1.1, TLS 1.3 with a 1.2 fallback, pool, HTTP/2) |
 | tests in this repo | `testx.check` (`tk_ok`, `tk_end`, `tk_run`, `tk_scratch`) |
 
 ## 6. Writing code that works first time
