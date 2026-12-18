@@ -1,0 +1,462 @@
+/* apps/cx-qemu/guest/cxqga.cx -- cx-qemu guest agent (Linux guests, static lnx/x86_64 build).
+ *
+ * Serves the host on a serial line (default /dev/ttyS1 = the VM's COM2, raw mode) with one JSON
+ * object per line in each direction. Every request carries an "id" and gets exactly one reply with
+ * the same id and "ok" true or false (with "error"): no silent failure, no size cap below 48 MiB.
+ *
+ *   {"id":1,"op":"ping"}                                -> "agent", "pid", "uptime"
+ *   {"id":2,"op":"status"}                              -> "os", "arch", "screen" [w,h], "a11y"
+ *                                                          ("atspi", or why it is unavailable)
+ *   {"id":3,"op":"exec","argv":["uname","-a"],"timeout_ms":30000}
+ *                                                       -> "code" (exit status, or 128+signal),
+ *                                                          "out" (stdout+stderr, base64), "cut"
+ *   {"id":4,"op":"spawn","argv":["mousepad"]}           -> "pid" (detached, reaped by the agent)
+ *   {"id":5,"op":"read","path":"/etc/hostname"}         -> "data" (base64)
+ *   {"id":6,"op":"write","path":"/tmp/x","data":"aGk=","mode":420}
+ *   {"id":7,"op":"a11y_tree","root":"desktop|focus|e12","depth":6,"max":1500,"all":false}
+ *                                                       -> "nodes", "cut", "seen"
+ *   {"id":8,"op":"a11y_find","role":"button","name":"save", + the tree keys}  -> "nodes" (matches)
+ *   {"id":9,"op":"a11y_at","x":400,"y":300}             -> "node"
+ *   {"id":10,"op":"a11y_act","el":"e12","action":"invoke","value":"..."}
+ *                                                       -> "done", or for the host to carry out
+ *                                                          "pointer" (click...) / "keys"; "bounds"
+ * The a11y verbs and node shape are shared with the Windows agent (cxqga-win); see qa11y.cx.
+ *
+ * On start it prints {"event":"ready",...}. Run as PID 1 (from an initramfs) it first mounts
+ * /proc, /sys and /dev, loads every kernel module in /lib/cxq-modules (finit_module, compressed
+ * modules decompressed by the kernel), and reaps orphaned children.
+ *
+ *   cxqga [--port DEV]
+ *
+ * The host side is apps/cx-qemu (mcp mode). The a11y ops read AT-SPI2 (apps/cx-qemu/guest/qa11y.cx)
+ * on the session bus of the user the agent runs as (DBUS_SESSION_BUS_ADDRESS, else
+ * /run/user/UID/bus). */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.tty
+#pragma cx use sys.syscall
+#pragma cx use sys.time
+#pragma cx use json.json
+#pragma cx use crypto.b64
+#pragma cx use qa11y
+
+#define QGA_VERSION "cxqga 0.3"
+enum { QGA_LINE_MAX = 64 << 20, QGA_DATA_MAX = 48 << 20, QGA_OUT_MAX = 8 << 20 };
+
+static int qga_fd = -1;
+static char *qga_line;
+static long qga_line_n;
+
+static void qga_send(const char *s, long n) {
+    if (sy_write_all(qga_fd, s, n) < 0) sy_eprintf("cxqga: write failed\n");
+}
+
+/* {"id":ID,"ok":false,"error":"WHAT"} */
+static void qga_err(double id, const char *what) {
+    char buf[1024], esc[600];
+    long el = 0;
+    int n;
+    js_esc(esc, sizeof esc, what, (long)strlen(what), &el);
+    esc[el < (long)sizeof esc ? el : (long)sizeof esc - 1] = 0;
+    n = snprintf(buf, sizeof buf, "{\"id\":%.0f,\"ok\":false,\"error\":\"%s\"}\n", id, esc);
+    qga_send(buf, n);
+}
+
+/* Send PREFIX + base64(DATA) + "\"}\n": PREFIX opens the reply up to the opening quote of a field. */
+static int qga_send_b64(const char *prefix, const unsigned char *data, long n) {
+    long cap = 4 * ((n + 2) / 3) + 8, k;
+    char *b = (char *)malloc((size_t)cap);
+    if (!b) return -ENOMEM;
+    k = cs_b64_encode(data, n, b, cap);
+    if (k < 0) {
+        free(b);
+        return (int)k;
+    }
+    qga_send(prefix, (long)strlen(prefix));
+    qga_send(b, k);
+    qga_send("\"}\n", 3);
+    free(b);
+    return 0;
+}
+
+static void qga_ping(double id) {
+    char buf[512];
+    unsigned char *up = 0;
+    int64_t n = 0;
+    int k;
+    if (sy_read_file("/proc/uptime", &up, &n, 4096) == 0 && n > 0) {
+        char *sp = strchr((char *)up, ' ');
+        if (sp) *sp = 0;
+        else up[n - 1] = 0;
+    }
+    k = snprintf(buf, sizeof buf, "{\"id\":%.0f,\"ok\":true,\"agent\":\"%s\",\"pid\":%d,\"uptime\":\"%s\"}\n", id, QGA_VERSION,
+                 sy_pid(), up ? (char *)up : "?");
+    if (up) free(up);
+    qga_send(buf, k);
+}
+
+static char qga_out[QGA_OUT_MAX + 1];
+
+static void qga_exec(double id, js_val *req) {
+    js_val *av = js_get(req, "argv");
+    char *argv[65];
+    long i, na = js_len(av), tmo = (long)js_num(js_get(req, "timeout_ms"));
+    sy_spawn_t o;
+    sy_exit_t st;
+    int cut = 0, r, code;
+    char pre[160];
+    if (js_kind(av) != JS_ARR || na < 1 || na > 64) {
+        qga_err(id, "exec: argv must be an array of 1..64 strings");
+        return;
+    }
+    for (i = 0; i < na; i++) {
+        argv[i] = (char *)js_str(js_at(av, i));
+        if (!argv[i]) {
+            qga_err(id, "exec: argv must be strings");
+            return;
+        }
+    }
+    argv[na] = 0;
+    if (tmo <= 0) tmo = 30000;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_NULL;
+    o.flags = SY_SPAWN_ERR_TO_OUT;
+    o.deadline_ms = tmo;
+    o.pgroup = -1;
+    o.out_fd = SY_STDIO_PIPE;
+    memset(&st, 0, sizeof st);
+    {
+        sy_child_t c;
+        long got = 0;
+        r = sy_proc_spawn(&o, &c);
+        if (r == 0) {
+            for (;;) {
+                long k = got < QGA_OUT_MAX ? sy_read(c.out_fd, qga_out + got, QGA_OUT_MAX - got) : -1;
+                if (k == -EINTR) continue;
+                if (k < 0 && got >= QGA_OUT_MAX) {
+                    char sink[4096];
+                    cut = 1;
+                    k = sy_read(c.out_fd, sink, sizeof sink);
+                    if (k > 0) continue;
+                }
+                if (k <= 0) break;
+                got += k;
+            }
+            r = sy_proc_wait(&c, &st);
+            sy_proc_close(&c);
+        }
+        if (r >= 0) r = (int)got;
+    }
+    if (r < 0) {
+        char m[160];
+        snprintf(m, sizeof m, "exec %s: %s", argv[0], strerror(-r));
+        qga_err(id, m);
+        return;
+    }
+    code = sy_exit_code(&st);
+    snprintf(pre, sizeof pre, "{\"id\":%.0f,\"ok\":true,\"code\":%d,\"cut\":%d,\"out\":\"", id, code, cut);
+    if (qga_send_b64(pre, (unsigned char *)qga_out, r) < 0) qga_err(id, "exec: out of memory");
+}
+
+/* Start ARGV detached (own process group, stdin /dev/null) and answer at once with its pid;
+   for programs that keep running (an app, a recorder). The agent reaps it when it exits. */
+static void qga_spawn(double id, js_val *req) {
+    js_val *av = js_get(req, "argv");
+    char *argv[65];
+    char m[96];
+    long i, na = js_len(av);
+    int pid;
+    if (js_kind(av) != JS_ARR || na < 1 || na > 64) {
+        qga_err(id, "spawn: argv must be an array of 1..64 strings");
+        return;
+    }
+    for (i = 0; i < na; i++) {
+        argv[i] = (char *)js_str(js_at(av, i));
+        if (!argv[i]) {
+            qga_err(id, "spawn: argv must be strings");
+            return;
+        }
+    }
+    argv[na] = 0;
+    pid = sy_spawn(argv);
+    if (pid < 0) {
+        snprintf(m, sizeof m, "spawn %s: %s", argv[0], strerror(-pid));
+        qga_err(id, m);
+        return;
+    }
+    snprintf(m, sizeof m, "{\"id\":%.0f,\"ok\":true,\"pid\":%d}\n", id, pid);
+    qga_send(m, (long)strlen(m));
+}
+
+static void qga_read(double id, js_val *req) {
+    const char *path = js_str(js_get(req, "path"));
+    unsigned char *data = 0;
+    int64_t n = 0;
+    int r;
+    char pre[64];
+    if (!path) {
+        qga_err(id, "read: path missing");
+        return;
+    }
+    r = sy_read_file(path, &data, &n, QGA_DATA_MAX);
+    if (r < 0) {
+        char m[600];
+        snprintf(m, sizeof m, "read %.500s: %s", path, strerror(-r));
+        qga_err(id, m);
+        return;
+    }
+    snprintf(pre, sizeof pre, "{\"id\":%.0f,\"ok\":true,\"data\":\"", id);
+    if (qga_send_b64(pre, data, (long)n) < 0) qga_err(id, "read: out of memory");
+    free(data);
+}
+
+static void qga_write(double id, js_val *req) {
+    const char *path = js_str(js_get(req, "path"));
+    js_val *dv = js_get(req, "data");
+    const char *d64 = js_str(dv);
+    long dl = js_str_len(dv), n;
+    int mode = js_kind(js_get(req, "mode")) == JS_NUM ? (int)js_num(js_get(req, "mode")) : 0644, r;
+    unsigned char *buf;
+    char m[600];
+    if (!path || !d64) {
+        qga_err(id, "write: path and data (base64) required");
+        return;
+    }
+    buf = (unsigned char *)malloc((size_t)(dl / 4 * 3 + 4));
+    if (!buf) {
+        qga_err(id, "write: out of memory");
+        return;
+    }
+    n = cs_b64_decode(d64, dl, buf, dl / 4 * 3 + 4);
+    if (n < 0) {
+        free(buf);
+        qga_err(id, "write: data is not base64");
+        return;
+    }
+    r = sy_write_atomic(path, buf, n, mode & 07777);
+    free(buf);
+    if (r < 0) {
+        snprintf(m, sizeof m, "write %.500s: %s", path, strerror(-r));
+        qga_err(id, m);
+        return;
+    }
+    snprintf(m, sizeof m, "{\"id\":%.0f,\"ok\":true,\"bytes\":%ld}\n", id, n);
+    qga_send(m, (long)strlen(m));
+}
+
+/* {"id":ID,"ok":true,MEMBERS} or {"id":ID,"ok":false,"error":"REASON (errno text)"} */
+static void qga_members_reply(double id, int rc, qa_out *o) {
+    char pre[64];
+    int k;
+    if (rc != 0) {
+        char m[512];
+        snprintf(m, sizeof m, "%s (%s)", o->p && o->n ? o->p : "a11y failed", strerror(-rc));
+        qga_err(id, m);
+        return;
+    }
+    if (o->oom) {
+        qga_err(id, "out of memory");
+        return;
+    }
+    k = snprintf(pre, sizeof pre, "{\"id\":%.0f,\"ok\":true%s", id, o->n ? "," : "");
+    qga_send(pre, k);
+    if (o->n) qga_send(o->p, o->n);
+    qga_send("}\n", 2);
+}
+
+static int qga_jbool(js_val *req, const char *key, int dflt) {
+    js_val *v = js_get(req, key);
+    return v && js_kind(v) == JS_BOOL ? js_bool(v) : dflt;
+}
+
+static void qga_a11y(double id, const char *op, js_val *req) {
+    qa_out o;
+    int rc;
+    memset(&o, 0, sizeof o);
+    if (!strcmp(op, "a11y_tree")) {
+        rc = qa_tree(&o, js_str(js_get(req, "root")), (int)js_num(js_get(req, "depth")), (int)js_num(js_get(req, "max")),
+                     qga_jbool(req, "all", 0), js_str(js_get(req, "app")));
+    } else if (!strcmp(op, "a11y_find")) {
+        qa_filter f;
+        f.role = js_str(js_get(req, "role"));
+        f.name = js_str(js_get(req, "name"));
+        rc = qa_find(&o, &f, js_str(js_get(req, "root")), (int)js_num(js_get(req, "depth")), (int)js_num(js_get(req, "max")),
+                     qga_jbool(req, "all", 0));
+    } else if (!strcmp(op, "a11y_at")) {
+        rc = qa_at(&o, (int)js_num(js_get(req, "x")), (int)js_num(js_get(req, "y")));
+    } else if (!strcmp(op, "a11y_act")) {
+        rc = qa_act(&o, js_str(js_get(req, "el")), js_str(js_get(req, "action")), js_str(js_get(req, "value")));
+    } else {
+        qga_err(id, "unknown a11y op");
+        return;
+    }
+    qga_members_reply(id, rc, &o);
+    free(o.p);
+}
+
+/* {"os":"linux","arch":...,"screen":[w,h] or null,"a11y":"atspi" or the reason it is unavailable} */
+static void qga_status(double id) {
+    char m[768], arch[64], scr[64], why[320];
+    qa_out o;
+    long k;
+    int fd, rc;
+    unsigned char ub[390 * 2];
+    memset(&o, 0, sizeof o);
+    snprintf(arch, sizeof arch, "unknown");
+    memset(ub, 0, sizeof ub);
+    if (sy_syscall6(63 /* uname */, (long)ub, 0, 0, 0, 0) == 0) snprintf(arch, sizeof arch, "%s", (const char *)ub + 65 * 4);
+    snprintf(scr, sizeof scr, "null");
+    fd = sy_open("/sys/class/graphics/fb0/virtual_size", O_RDONLY, 0);
+    if (fd >= 0) {
+        char b[48];
+        long w = 0, h = 0;
+        k = sy_read(fd, b, sizeof b - 1);
+        sy_close(fd);
+        if (k > 0) {
+            b[k] = 0;
+            w = strtol(b, 0, 10);
+            if (strchr(b, ',')) h = strtol(strchr(b, ',') + 1, 0, 10);
+            if (w > 0 && h > 0) snprintf(scr, sizeof scr, "[%ld,%ld]", w, h);
+        }
+    }
+    rc = qa_status(&o);
+    why[0] = 0;
+    if (rc != 0) {
+        long el = 0;
+        js_esc(why, sizeof why, o.p ? o.p : "unavailable", o.p ? o.n : 11, &el);
+        why[el < (long)sizeof why ? el : (long)sizeof why - 1] = 0;
+    }
+    k = snprintf(m, sizeof m, "{\"id\":%.0f,\"ok\":true,\"agent\":\"%s\",\"os\":\"linux\",\"arch\":\"%s\",\"screen\":%s,\"a11y\":\"%s\"}\n",
+                 id, QGA_VERSION, arch, scr, rc == 0 ? "atspi" : why);
+    qga_send(m, k);
+    free(o.p);
+}
+
+static void qga_handle(char *line, long n) {
+    char err[128];
+    js_val *req = js_parse(line, n, err, sizeof err);
+    const char *op;
+    double id;
+    if (!req || js_kind(req) != JS_OBJ) {
+        qga_err(-1, "bad request: not a JSON object");
+        if (req) js_free(req);
+        return;
+    }
+    id = js_num(js_get(req, "id"));
+    op = js_str(js_get(req, "op"));
+    if (!op) qga_err(id, "op missing");
+    else if (!strcmp(op, "ping")) qga_ping(id);
+    else if (!strcmp(op, "exec")) qga_exec(id, req);
+    else if (!strcmp(op, "spawn")) qga_spawn(id, req);
+    else if (!strcmp(op, "status")) qga_status(id);
+    else if (!strcmp(op, "read")) qga_read(id, req);
+    else if (!strcmp(op, "write")) qga_write(id, req);
+    else if (!strncmp(op, "a11y_", 5)) qga_a11y(id, op, req);
+    else qga_err(id, "unknown op");
+    js_free(req);
+}
+
+static void qga_as_init(void) {
+    sy_mkdir("/proc", 0755);
+    sy_mkdir("/sys", 0755);
+    sy_mkdir("/dev", 0755);
+    sy_syscall6(165 /* mount */, (long)"proc", (long)"/proc", (long)"proc", 0, 0);
+    sy_syscall6(165, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0);
+    sy_syscall6(165, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs", 0, 0);
+    setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
+    {
+        void *d = 0;
+        struct dirent *de;
+        char path[512];
+        int pass;
+        /* two passes: a module whose dependency loads later in the first pass gets a second try */
+        for (pass = 0; pass < 2; pass++) {
+            d = opendir("/lib/cxq-modules");
+            if (!d) break;
+            while ((de = readdir(d)) != 0) {
+                int fd, comp;
+                long r;
+                const char *nm = de->d_name;
+                long nl = (long)strlen(nm);
+                if (nm[0] == '.') continue;
+                comp = (nl > 4 && (!strcmp(nm + nl - 4, ".zst") || !strcmp(nm + nl - 3, ".xz") || !strcmp(nm + nl - 3, ".gz")));
+                snprintf(path, sizeof path, "/lib/cxq-modules/%s", nm);
+                fd = sy_open(path, O_RDONLY, 0);
+                if (fd < 0) continue;
+                r = sy_syscall6(313 /* finit_module */, fd, (long)"", comp ? 4 /* MODULE_INIT_COMPRESSED_FILE */ : 0, 0, 0);
+                sy_close(fd);
+                if (pass == 1 && r < 0 && r != -17 /* EEXIST */) sy_eprintf("cxqga: module %s: %s\n", nm, strerror((int)-r));
+            }
+            closedir(d);
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *port = "/dev/ttyS1";
+    sy_tty_t t;
+    long cap = 1 << 16;
+    int i;
+    for (i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--port")) port = argv[i + 1];
+    }
+    if (sy_pid() == 1) qga_as_init();
+    qga_fd = sy_open(port, O_RDWR | 0400 | 02000000 /* O_NOCTTY | O_CLOEXEC (Linux) */, 0);
+    if (qga_fd < 0) {
+        sy_eprintf("cxqga: %s: %s\n", port, strerror(-qga_fd));
+        return 2;
+    }
+    if (sy_tty_get(qga_fd, &t) == 0) {
+        sy_tty_raw(&t);
+        sy_tty_set(qga_fd, &t, 1);
+    }
+    qga_line = (char *)malloc((size_t)cap);
+    if (!qga_line) return 2;
+    {
+        char hello[160];
+        int k = snprintf(hello, sizeof hello, "\n{\"event\":\"ready\",\"agent\":\"%s\",\"pid\":%d}\n", QGA_VERSION, sy_pid());
+        qga_send(hello, k);
+    }
+    for (;;) {
+        long got, j, start = 0;
+        if (qga_line_n == cap) {
+            char *q;
+            if (cap >= QGA_LINE_MAX) {
+                qga_err(-1, "request line over 64 MiB, dropped");
+                qga_line_n = 0;
+                continue;
+            }
+            q = (char *)realloc(qga_line, (size_t)cap * 2);
+            if (!q) return 2;
+            qga_line = q;
+            cap *= 2;
+        }
+        got = sy_read(qga_fd, qga_line + qga_line_n, cap - qga_line_n);
+        if (got == -EINTR || got == -EAGAIN) continue;
+        if (got <= 0) {
+            sy_sleep_ms(50);
+            continue;
+        }
+        for (j = qga_line_n; j < qga_line_n + got; j++) {
+            if (qga_line[j] == '\n') {
+                if (j > start) qga_handle(qga_line + start, j - start);
+                start = j + 1;
+            }
+        }
+        qga_line_n += got;
+        if (start > 0) {
+            memmove(qga_line, qga_line + start, (size_t)(qga_line_n - start));
+            qga_line_n -= start;
+        }
+        {
+            /* reap spawned programs (and, as PID 1, every orphan); exec waits for its own child */
+            int ex = 0, cd = 0, sg = 0;
+            while (sy_wait_any(1, &ex, &cd, &sg) > 0) {
+            }
+        }
+    }
+    return 0;
+}

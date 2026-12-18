@@ -1,0 +1,602 @@
+#pragma cx module dbus
+/* pkgs/dbus/dbus.cx -- D-Bus client over a Unix socket (dbus.dbus), pure .cx.
+ *
+ * Implements: the D-Bus Specification 0.43 wire protocol: SASL EXTERNAL authentication, message
+ * header (little-endian, version 1, header fields PATH, INTERFACE, MEMBER, ERROR_NAME,
+ * REPLY_SERIAL, DESTINATION, SENDER, SIGNATURE), type marshalling with natural alignment for the
+ * basic types y b n q i u x t d s o g, containers a ( ) { } v, and the Hello handshake. Method
+ * calls are synchronous: dbu_call sends and waits for the METHOD_RETURN or ERROR with the
+ * matching reply serial, skipping signals and other traffic. No unix fd passing.
+ *
+ *   int  dbu_connect(dbu_conn *c, const char *address)   "unix:path=/run/user/1000/bus[,guid=..]"
+ *   void dbu_close(dbu_conn *c)
+ *   int  dbu_call(dbu_conn *c, dbu_msg *reply, const char *dest, const char *path, const char *iface,
+ *                 const char *member, const char *sig, ...)
+ *        SIG holds basic types only (s o g: const char *, y b n q i u: int, x t: long, d: double);
+ *        0 with *REPLY holding the reply body (read it with dbu_r_*), -EREMOTEIO when the peer
+ *        answered with an error (reply->err names it), -ETIMEDOUT, or -errno.
+ *   reading a body:  dbu_r_init(reply, &rd) then dbu_r_u32 / dbu_r_i32 / dbu_r_str / dbu_r_array /
+ *        dbu_r_struct / dbu_r_variant / dbu_r_skip (by signature), checking dbu_r_ok(&rd).
+ */
+#pragma cx use sys.net
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use sys.env
+
+enum { DBU_MAX_MSG = 16 << 20, DBU_TIMEOUT_MS = 5000 };
+
+typedef struct dbu_conn {
+    int fd;
+    uint32_t serial;
+    unsigned char *rx;
+    long rx_n, rx_cap;
+    char unique[128];
+    long timeout_ms;
+} dbu_conn;
+
+typedef struct dbu_msg {
+    unsigned char *buf;   /* the whole message (owned) */
+    long n;
+    long body;            /* offset of the body */
+    long body_n;
+    int type;
+    uint32_t serial, reply_serial;
+    char sig[256];        /* body signature */
+    char err[256];        /* ERROR_NAME, for type 3 */
+    char errmsg[512];     /* the first string of an error body */
+} dbu_msg;
+
+typedef struct dbu_rd {
+    const unsigned char *b;
+    long base;            /* alignment is relative to the message start */
+    long at, end;
+    int bad;
+} dbu_rd;
+
+/* ---- writer ---- */
+typedef struct dbu_w {
+    unsigned char *p;
+    long n, cap;
+    int oom;
+} dbu_w;
+
+static void dbu_need(dbu_w *w, long more) {
+    long cap;
+    unsigned char *q;
+    if (w->oom || w->n + more <= w->cap) return;
+    cap = w->cap ? w->cap : 512;
+    while (cap < w->n + more) cap *= 2;
+    q = (unsigned char *)realloc(w->p, (size_t)cap);
+    if (!q) {
+        w->oom = 1;
+        return;
+    }
+    w->p = q;
+    w->cap = cap;
+}
+
+static void dbu_pad(dbu_w *w, int a) {
+    while (!w->oom && (w->n % a)) {
+        dbu_need(w, 1);
+        if (!w->oom) w->p[w->n++] = 0;
+    }
+}
+
+static void dbu_put(dbu_w *w, const void *s, long n) {
+    dbu_need(w, n);
+    if (w->oom) return;
+    memcpy(w->p + w->n, s, (size_t)n);
+    w->n += n;
+}
+
+static void dbu_w8(dbu_w *w, int v) {
+    unsigned char b = (unsigned char)v;
+    dbu_put(w, &b, 1);
+}
+
+static void dbu_w16(dbu_w *w, uint32_t v) {
+    unsigned char b[2];
+    dbu_pad(w, 2);
+    b[0] = (unsigned char)v;
+    b[1] = (unsigned char)(v >> 8);
+    dbu_put(w, b, 2);
+}
+
+static void dbu_w32(dbu_w *w, uint32_t v) {
+    unsigned char b[4];
+    dbu_pad(w, 4);
+    b[0] = (unsigned char)v;
+    b[1] = (unsigned char)(v >> 8);
+    b[2] = (unsigned char)(v >> 16);
+    b[3] = (unsigned char)(v >> 24);
+    dbu_put(w, b, 4);
+}
+
+static void dbu_w64(dbu_w *w, uint64_t v) {
+    dbu_pad(w, 8);
+    dbu_w32(w, (uint32_t)v);
+    dbu_w32(w, (uint32_t)(v >> 32));
+}
+
+static void dbu_wstr(dbu_w *w, const char *s) {
+    long n = s ? (long)strlen(s) : 0;
+    dbu_w32(w, (uint32_t)n);
+    dbu_put(w, s ? s : "", n);
+    dbu_w8(w, 0);
+}
+
+static void dbu_wsig(dbu_w *w, const char *s) {
+    long n = (long)strlen(s);
+    dbu_w8(w, (int)n);
+    dbu_put(w, s, n);
+    dbu_w8(w, 0);
+}
+
+/* header field CODE of type 's'/'o' (or 'g' when SIGT) */
+static void dbu_wfield_s(dbu_w *w, int code, int t, const char *v) {
+    char sig[2];
+    dbu_pad(w, 8);
+    dbu_w8(w, code);
+    sig[0] = (char)t;
+    sig[1] = 0;
+    dbu_wsig(w, sig);
+    if (t == 'g') dbu_wsig(w, v);
+    else dbu_wstr(w, v);
+}
+
+/* ---- connection ---- */
+static int dbu_send_all(dbu_conn *c, const void *p, long n) { return sy_write_all(c->fd, p, n); }
+
+/* read until RX holds at least WANT bytes */
+static int dbu_fill(dbu_conn *c, long want, int64_t end) {
+    while (c->rx_n < want) {
+        long k, left;
+        if (want > c->rx_cap) {
+            long cap = c->rx_cap ? c->rx_cap : 4096;
+            unsigned char *q;
+            while (cap < want) cap *= 2;
+            q = (unsigned char *)realloc(c->rx, (size_t)cap);
+            if (!q) return -ENOMEM;
+            c->rx = q;
+            c->rx_cap = cap;
+        }
+        left = (long)((end - sy_mono_ns()) / 1000000);
+        if (left <= 0) return -ETIMEDOUT;
+        if (sy_readable(c->fd, left) <= 0) return -ETIMEDOUT;
+        k = sy_read(c->fd, c->rx + c->rx_n, c->rx_cap - c->rx_n);
+        if (k == -EINTR || k == -EAGAIN) continue;
+        if (k == 0) return -ECONNRESET;
+        if (k < 0) return (int)k;
+        c->rx_n += k;
+    }
+    return 0;
+}
+
+static int dbu_auth_line(dbu_conn *c, char *line, long cap, int64_t end) {
+    long i;
+    for (;;) {
+        for (i = 0; i + 1 < c->rx_n; i++) {
+            if (c->rx[i] == '\r' && c->rx[i + 1] == '\n') {
+                long n = i < cap - 1 ? i : cap - 1;
+                memcpy(line, c->rx, (size_t)n);
+                line[n] = 0;
+                memmove(c->rx, c->rx + i + 2, (size_t)(c->rx_n - i - 2));
+                c->rx_n -= i + 2;
+                return 0;
+            }
+        }
+        if (c->rx_n > 4096) return -EPROTO;
+        {
+            int r = dbu_fill(c, c->rx_n + 1, end);
+            if (r < 0) return r;
+        }
+    }
+}
+
+static uint32_t dbu_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Free a received message. */
+void dbu_msg_free(dbu_msg *m) {
+    if (m && m->buf) free(m->buf);
+    if (m) m->buf = 0;
+}
+
+/* ---- reader ---- */
+void dbu_r_init(const dbu_msg *m, dbu_rd *r) {
+    r->b = m->buf;
+    r->base = 0;
+    r->at = m->body;
+    r->end = m->body + m->body_n;
+    r->bad = 0;
+}
+
+int dbu_r_ok(const dbu_rd *r) { return !r->bad; }
+
+static int dbu_r_align(dbu_rd *r, int a) {
+    long at = (r->at + a - 1) / a * a;
+    if (at > r->end) {
+        r->bad = 1;
+        return -1;
+    }
+    r->at = at;
+    return 0;
+}
+
+static const unsigned char *dbu_r_take(dbu_rd *r, int a, long n) {
+    const unsigned char *p;
+    if (r->bad || dbu_r_align(r, a) < 0 || r->at + n > r->end) {
+        r->bad = 1;
+        return 0;
+    }
+    p = r->b + r->at;
+    r->at += n;
+    return p;
+}
+
+int dbu_r_u8(dbu_rd *r) {
+    const unsigned char *p = dbu_r_take(r, 1, 1);
+    return p ? p[0] : 0;
+}
+
+uint32_t dbu_r_u32(dbu_rd *r) {
+    const unsigned char *p = dbu_r_take(r, 4, 4);
+    return p ? dbu_rd32(p) : 0;
+}
+
+int32_t dbu_r_i32(dbu_rd *r) { return (int32_t)dbu_r_u32(r); }
+
+uint64_t dbu_r_u64(dbu_rd *r) {
+    const unsigned char *p = dbu_r_take(r, 8, 8);
+    return p ? (uint64_t)dbu_rd32(p) | ((uint64_t)dbu_rd32(p + 4) << 32) : 0;
+}
+
+/* A string (s, o): pointer into the message (NUL-terminated), length in *N; "" when malformed. */
+const char *dbu_r_str(dbu_rd *r, long *n) {
+    uint32_t len = dbu_r_u32(r);
+    const unsigned char *p = r->bad ? 0 : dbu_r_take(r, 1, (long)len + 1);
+    if (!p || p[len] != 0) {
+        r->bad = 1;
+        if (n) *n = 0;
+        return "";
+    }
+    if (n) *n = (long)len;
+    return (const char *)p;
+}
+
+/* A signature (g): pointer into the message. */
+const char *dbu_r_sig(dbu_rd *r) {
+    const unsigned char *p = dbu_r_take(r, 1, 1);
+    long len = p ? p[0] : 0;
+    const unsigned char *s = p ? dbu_r_take(r, 1, len + 1) : 0;
+    if (!s || s[len] != 0) {
+        r->bad = 1;
+        return "";
+    }
+    return (const char *)s;
+}
+
+static int dbu_align_of(int t) {
+    switch (t) {
+    case 'n': case 'q': return 2;
+    case 'b': case 'i': case 'u': case 's': case 'o': case 'a': case 'h': return 4;
+    case 'x': case 't': case 'd': case '(': case '{': return 8;
+    default: return 1;
+    }
+}
+
+/* Start an array whose elements have signature starting with ELEM: *END gets the end offset. */
+void dbu_r_array(dbu_rd *r, int elem, long *end) {
+    uint32_t len = dbu_r_u32(r);
+    if (r->bad || dbu_r_align(r, dbu_align_of(elem)) < 0 || r->at + (long)len > r->end || len > DBU_MAX_MSG) {
+        r->bad = 1;
+        *end = r->at;
+        return;
+    }
+    *end = r->at + (long)len;
+}
+
+int dbu_r_more(const dbu_rd *r, long end) { return !r->bad && r->at < end; }
+
+void dbu_r_struct(dbu_rd *r) { dbu_r_align(r, 8); }
+
+/* A variant: its signature (pointer into the message); the value follows. */
+const char *dbu_r_variant(dbu_rd *r) { return dbu_r_sig(r); }
+
+/* length of the single complete type at S (0 when malformed) */
+static long dbu_one_type(const char *s) {
+    long n = 0, depth = 0;
+    if (!s || !*s) return 0;
+    if (s[0] == 'a') {
+        long k = dbu_one_type(s + 1);
+        return k ? k + 1 : 0;
+    }
+    if (s[0] != '(' && s[0] != '{') return 1;
+    for (;;) {
+        char ch = s[n];
+        if (!ch) return 0;
+        if (ch == '(' || ch == '{') depth++;
+        if (ch == ')' || ch == '}') depth--;
+        n++;
+        if (depth == 0) return n;
+    }
+}
+
+/* Skip one value of each complete type in SIG. */
+void dbu_r_skip(dbu_rd *r, const char *sig) {
+    while (!r->bad && sig && *sig) {
+        long k = dbu_one_type(sig);
+        char t = sig[0];
+        if (!k) {
+            r->bad = 1;
+            return;
+        }
+        switch (t) {
+        case 'y': case 'g': if (t == 'y') dbu_r_take(r, 1, 1); else dbu_r_sig(r); break;
+        case 'n': case 'q': dbu_r_take(r, 2, 2); break;
+        case 'b': case 'i': case 'u': case 'h': dbu_r_take(r, 4, 4); break;
+        case 'x': case 't': case 'd': dbu_r_take(r, 8, 8); break;
+        case 's': case 'o': dbu_r_str(r, 0); break;
+        case 'v': {
+            const char *vs = dbu_r_sig(r);
+            char tmp[256];
+            snprintf(tmp, sizeof tmp, "%s", vs);
+            dbu_r_skip(r, tmp);
+            break;
+        }
+        case 'a': {
+            long end;
+            char tmp[256];
+            dbu_r_array(r, sig[1], &end);
+            if (r->bad) return;
+            if (k - 1 >= (long)sizeof tmp) {
+                r->bad = 1;
+                return;
+            }
+            memcpy(tmp, sig + 1, (size_t)(k - 1));
+            tmp[k - 1] = 0;
+            while (dbu_r_more(r, end)) dbu_r_skip(r, tmp);
+            r->at = end;
+            break;
+        }
+        case '(': case '{': {
+            char tmp[256];
+            if (k - 2 >= (long)sizeof tmp) {
+                r->bad = 1;
+                return;
+            }
+            dbu_r_align(r, 8);
+            memcpy(tmp, sig + 1, (size_t)(k - 2));
+            tmp[k - 2] = 0;
+            dbu_r_skip(r, tmp);
+            break;
+        }
+        default:
+            r->bad = 1;
+            return;
+        }
+        sig += k;
+    }
+}
+
+/* Parse the header of the message in BUF[0..N) into M (M takes BUF). */
+static int dbu_parse(unsigned char *buf, long n, dbu_msg *m) {
+    dbu_rd r;
+    long fend;
+    memset(m, 0, sizeof *m);
+    m->buf = buf;
+    m->n = n;
+    m->type = buf[1];
+    m->serial = dbu_rd32(buf + 8);
+    r.b = buf;
+    r.base = 0;
+    r.at = 12;
+    r.end = n;
+    r.bad = 0;
+    dbu_r_array(&r, '(', &fend);
+    while (dbu_r_more(&r, fend)) {
+        int code;
+        const char *vs;
+        dbu_r_struct(&r);
+        code = dbu_r_u8(&r);
+        vs = dbu_r_variant(&r);
+        if (code == 5 && vs[0] == 'u') m->reply_serial = dbu_r_u32(&r);
+        else if (code == 8 && vs[0] == 'g') snprintf(m->sig, sizeof m->sig, "%s", dbu_r_sig(&r));
+        else if (code == 4 && vs[0] == 's') snprintf(m->err, sizeof m->err, "%s", dbu_r_str(&r, 0));
+        else {
+            char tmp[16];
+            snprintf(tmp, sizeof tmp, "%s", vs);
+            dbu_r_skip(&r, tmp);
+        }
+    }
+    if (r.bad) return -EPROTO;
+    m->body = (fend + 7) / 8 * 8;
+    m->body_n = n - m->body;
+    if (m->body_n < 0) return -EPROTO;
+    return 0;
+}
+
+/* Receive one whole message into M (caller frees with dbu_msg_free). */
+static int dbu_recv(dbu_conn *c, dbu_msg *m, int64_t end) {
+    long hlen, blen, flen, total;
+    unsigned char *buf;
+    int r = dbu_fill(c, 16, end);
+    if (r < 0) return r;
+    if (c->rx[0] != 'l' || c->rx[3] != 1) return -EPROTO; /* big-endian peers are not supported */
+    blen = dbu_rd32(c->rx + 4);
+    flen = dbu_rd32(c->rx + 12);
+    hlen = (16 + flen + 7) / 8 * 8;
+    total = hlen + blen;
+    if (blen > DBU_MAX_MSG || flen > DBU_MAX_MSG) return -EPROTO;
+    r = dbu_fill(c, total, end);
+    if (r < 0) return r;
+    buf = (unsigned char *)malloc((size_t)total);
+    if (!buf) return -ENOMEM;
+    memcpy(buf, c->rx, (size_t)total);
+    memmove(c->rx, c->rx + total, (size_t)(c->rx_n - total));
+    c->rx_n -= total;
+    r = dbu_parse(buf, total, m);
+    if (r < 0) {
+        free(buf);
+        m->buf = 0;
+    }
+    return r;
+}
+
+/* Marshal the basic-typed arguments of SIG from AP into W (body only). */
+static int dbu_args(dbu_w *w, const char *sig, va_list ap) {
+    const char *s;
+    for (s = sig; s && *s; s++) {
+        switch (*s) {
+        case 'y': dbu_w8(w, va_arg(ap, int)); break;
+        case 'b': case 'i': case 'u': dbu_w32(w, (uint32_t)va_arg(ap, int)); break;
+        case 'n': case 'q': dbu_w16(w, (uint32_t)va_arg(ap, int)); break;
+        case 'x': case 't': dbu_w64(w, (uint64_t)va_arg(ap, long)); break;
+        case 'd': {
+            double d = va_arg(ap, double);
+            uint64_t u;
+            memcpy(&u, &d, 8);
+            dbu_w64(w, u);
+            break;
+        }
+        case 's': case 'o': dbu_wstr(w, va_arg(ap, const char *)); break;
+        case 'g': dbu_wsig(w, va_arg(ap, const char *)); break;
+        default: return -EINVAL;
+        }
+    }
+    return w->oom ? -ENOMEM : 0;
+}
+
+static int dbu_vcall(dbu_conn *c, dbu_msg *reply, const char *dest, const char *path, const char *iface,
+                     const char *member, const char *sig, va_list ap) {
+    dbu_w body, h;
+    int r;
+    uint32_t serial;
+    int64_t end;
+    memset(&body, 0, sizeof body);
+    memset(&h, 0, sizeof h);
+    memset(reply, 0, sizeof *reply);
+    if (!c || c->fd < 0 || !path || !member) return -EINVAL;
+    r = dbu_args(&body, sig, ap);
+    if (r < 0) {
+        free(body.p);
+        return r;
+    }
+    serial = ++c->serial;
+    dbu_w8(&h, 'l');
+    dbu_w8(&h, 1);  /* METHOD_CALL */
+    dbu_w8(&h, 0);  /* flags */
+    dbu_w8(&h, 1);  /* version */
+    dbu_w32(&h, (uint32_t)body.n);
+    dbu_w32(&h, serial);
+    dbu_w32(&h, 0); /* fields length, patched below */
+    dbu_wfield_s(&h, 1, 'o', path);
+    if (iface) dbu_wfield_s(&h, 2, 's', iface);
+    dbu_wfield_s(&h, 3, 's', member);
+    if (dest) dbu_wfield_s(&h, 6, 's', dest);
+    if (sig && *sig) dbu_wfield_s(&h, 8, 'g', sig);
+    if (!h.oom) {
+        uint32_t fl = (uint32_t)(h.n - 16);
+        h.p[12] = (unsigned char)fl;
+        h.p[13] = (unsigned char)(fl >> 8);
+        h.p[14] = (unsigned char)(fl >> 16);
+        h.p[15] = (unsigned char)(fl >> 24);
+    }
+    dbu_pad(&h, 8);
+    if (body.n) dbu_put(&h, body.p, body.n);
+    free(body.p);
+    if (h.oom) {
+        free(h.p);
+        return -ENOMEM;
+    }
+    r = dbu_send_all(c, h.p, h.n);
+    free(h.p);
+    if (r < 0) return r;
+    end = sy_mono_ns() + (int64_t)c->timeout_ms * 1000000;
+    for (;;) {
+        dbu_msg m;
+        r = dbu_recv(c, &m, end);
+        if (r < 0) return r;
+        if ((m.type == 2 || m.type == 3) && m.reply_serial == serial) {
+            *reply = m;
+            if (m.type == 3) {
+                dbu_rd rd;
+                dbu_r_init(reply, &rd);
+                if (reply->sig[0] == 's') snprintf(reply->errmsg, sizeof reply->errmsg, "%s", dbu_r_str(&rd, 0));
+                return -EREMOTEIO;
+            }
+            return 0;
+        }
+        dbu_msg_free(&m);
+    }
+}
+
+/* Call METHOD and wait for its reply (see the header). */
+int dbu_call(dbu_conn *c, dbu_msg *reply, const char *dest, const char *path, const char *iface, const char *member,
+             const char *sig, ...) {
+    va_list ap;
+    int r;
+    va_start(ap, sig);
+    r = dbu_vcall(c, reply, dest, path, iface, member, sig, ap);
+    va_end(ap);
+    return r;
+}
+
+/* Connect to ADDRESS ("unix:path=..."; the first unix:path entry of a ';' list), authenticate
+   with EXTERNAL as the caller's uid, and say Hello. */
+int dbu_connect(dbu_conn *c, const char *address) {
+    char path[512], line[256], cmd[64];
+    const char *p;
+    long i = 0;
+    int r, uid;
+    int64_t end;
+    dbu_msg m;
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+    c->timeout_ms = DBU_TIMEOUT_MS;
+    if (!address) return -EINVAL;
+    p = strstr(address, "unix:path=");
+    if (!p) return -EAFNOSUPPORT; /* EAFNOSUPPORT: refuse, only unix:path addresses */
+    p += 10;
+    while (p[i] && p[i] != ',' && p[i] != ';' && i < (long)sizeof path - 1) {
+        path[i] = p[i];
+        i++;
+    }
+    path[i] = 0;
+    r = sy_unix_connect(path, DBU_TIMEOUT_MS);
+    if (r < 0) return r;
+    c->fd = r;
+    uid = sy_uid();
+    {
+        char hex[32], dec[16];
+        int k, n = snprintf(dec, sizeof dec, "%d", uid);
+        for (k = 0; k < n; k++) snprintf(hex + 2 * k, 3, "%02x", (unsigned char)dec[k]);
+        snprintf(cmd, sizeof cmd, "AUTH EXTERNAL %s\r\n", hex);
+    }
+    r = dbu_send_all(c, "", 1);
+    if (r == 0) r = dbu_send_all(c, cmd, (long)strlen(cmd));
+    end = sy_mono_ns() + (int64_t)DBU_TIMEOUT_MS * 1000000;
+    if (r == 0) r = dbu_auth_line(c, line, sizeof line, end);
+    if (r == 0 && strncmp(line, "OK ", 3) != 0) r = -EACCES;
+    if (r == 0) r = dbu_send_all(c, "BEGIN\r\n", 7);
+    if (r == 0) r = dbu_call(c, &m, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "");
+    if (r == 0) {
+        dbu_rd rd;
+        dbu_r_init(&m, &rd);
+        snprintf(c->unique, sizeof c->unique, "%s", dbu_r_str(&rd, 0));
+        dbu_msg_free(&m);
+    }
+    if (r < 0) dbu_close(c);
+    return r;
+}
+
+void dbu_close(dbu_conn *c) {
+    if (!c) return;
+    if (c->fd >= 0) sy_close(c->fd);
+    c->fd = -1;
+    free(c->rx);
+    c->rx = 0;
+    c->rx_n = c->rx_cap = 0;
+}

@@ -1,0 +1,164 @@
+#pragma cx module uart
+/* pkgs/vm/uart.cx -- 16550A UART device model (vm.uart), pure .cx, no OS calls.
+ *
+ * Implements: the register interface of the National Semiconductor PC16550D data sheet (RBR/THR,
+ * IER, IIR/FCR, LCR, MCR, LSR, MSR, SCR, divisor latch), as the PC serial port COM1 at 0x3f8,
+ * IRQ 4. Written from the data sheet; no QEMU code (cx-qemu plan 7.5).
+ *
+ * Transmission is instant: a byte written to THR goes to the TX sink at once, so THR and the shift
+ * register are always empty (LSR THRE and TEMT set). Received bytes wait in a 4 KiB ring (the
+ * 16-byte FIFO's trigger levels are not modelled: data-ready raises the interrupt as soon as one
+ * byte is there). Loopback (MCR bit 4) feeds THR back into the receiver and mirrors MCR into MSR,
+ * which the Linux 8250 driver uses to probe the port.
+ *
+ *   void vmu_init(vmu_uart *u)
+ *   int  vmu_read(vmu_uart *u, int reg)           guest IN from base+REG (0..7)
+ *   void vmu_write(vmu_uart *u, int reg, int v)   guest OUT to base+REG
+ *   int  vmu_rx_push(vmu_uart *u, const unsigned char *p, int n)   host -> guest bytes, count taken
+ *   int  vmu_irq(const vmu_uart *u)               1 while an enabled interrupt is pending
+ *   long vmu_tx_take(vmu_uart *u, unsigned char *dst, long cap)    guest -> host bytes
+ */
+
+enum { VMU_RX_CAP = 4096, VMU_TX_CAP = 65536 };
+
+typedef struct vmu_uart {
+    unsigned char ier, lcr, mcr, scr, fcr, dll, dlm;
+    unsigned char thri;      /* THR-empty interrupt pending (cleared by an IIR read or THR write) */
+    unsigned char rx[VMU_RX_CAP];
+    int rx_head, rx_n;
+    unsigned char tx[VMU_TX_CAP];
+    long tx_n;
+    long tx_dropped;
+} vmu_uart;
+
+/* Power-on state. */
+void vmu_init(vmu_uart *u) {
+    memset(u, 0, sizeof *u);
+    u->dll = 12; /* 9600 baud */
+}
+
+static void vmu_rx_put(vmu_uart *u, unsigned char b) {
+    if (u->rx_n >= VMU_RX_CAP) return;
+    u->rx[(u->rx_head + u->rx_n) % VMU_RX_CAP] = b;
+    u->rx_n++;
+}
+
+static void vmu_tx_put(vmu_uart *u, unsigned char b) {
+    if (u->tx_n >= VMU_TX_CAP) {
+        u->tx_dropped++;
+        return;
+    }
+    u->tx[u->tx_n++] = b;
+}
+
+/* Host side: queue up to N bytes for the guest to read; returns how many fit. */
+int vmu_rx_push(vmu_uart *u, const unsigned char *p, int n) {
+    int i;
+    for (i = 0; i < n && u->rx_n < VMU_RX_CAP; i++) vmu_rx_put(u, p[i]);
+    return i;
+}
+
+/* Host side: move up to CAP transmitted bytes into DST; returns the count. */
+long vmu_tx_take(vmu_uart *u, unsigned char *dst, long cap) {
+    long n = u->tx_n < cap ? u->tx_n : cap;
+    if (n <= 0) return 0;
+    memcpy(dst, u->tx, (size_t)n);
+    if (n < u->tx_n) memmove(u->tx, u->tx + n, (size_t)(u->tx_n - n));
+    u->tx_n -= n;
+    return n;
+}
+
+/* Highest-priority pending interrupt as an IIR id (0x04 RX data, 0x02 THR empty), or 0x01 none. */
+static int vmu_pending(const vmu_uart *u) {
+    if ((u->ier & 0x01) && u->rx_n > 0) return 0x04;
+    if ((u->ier & 0x02) && u->thri) return 0x02;
+    return 0x01;
+}
+
+/* 1 while an enabled interrupt is pending. The PC wires OUT2 (MCR bit 3) as the IRQ gate, but
+   Linux and firmware both set it, so the gate is not modelled. */
+int vmu_irq(const vmu_uart *u) {
+    return vmu_pending(u) != 0x01;
+}
+
+static int vmu_msr(const vmu_uart *u) {
+    if (u->mcr & 0x10) {
+        /* loopback: RTS->CTS, DTR->DSR, OUT1->RI, OUT2->DCD */
+        return ((u->mcr & 0x02) << 3) | ((u->mcr & 0x01) << 5) | ((u->mcr & 0x04) << 4) | ((u->mcr & 0x08) << 4);
+    }
+    return 0xb0; /* DCD, DSR, CTS asserted */
+}
+
+/* Guest IN from register REG (0..7). */
+int vmu_read(vmu_uart *u, int reg) {
+    int v;
+    switch (reg & 7) {
+    case 0:
+        if (u->lcr & 0x80) return u->dll;
+        if (u->rx_n == 0) return 0;
+        v = u->rx[u->rx_head];
+        u->rx_head = (u->rx_head + 1) % VMU_RX_CAP;
+        u->rx_n--;
+        return v;
+    case 1:
+        if (u->lcr & 0x80) return u->dlm;
+        return u->ier;
+    case 2:
+        v = vmu_pending(u);
+        if (v == 0x02) u->thri = 0;
+        if (u->fcr & 0x01) v |= 0xc0;
+        return v;
+    case 3:
+        return u->lcr;
+    case 4:
+        return u->mcr;
+    case 5:
+        return 0x60 | (u->rx_n > 0 ? 0x01 : 0); /* THRE | TEMT | DR */
+    case 6:
+        return vmu_msr(u);
+    default:
+        return u->scr;
+    }
+}
+
+/* Guest OUT of V to register REG (0..7). */
+void vmu_write(vmu_uart *u, int reg, int v) {
+    unsigned char b = (unsigned char)v;
+    switch (reg & 7) {
+    case 0:
+        if (u->lcr & 0x80) {
+            u->dll = b;
+            return;
+        }
+        if (u->mcr & 0x10) vmu_rx_put(u, b);
+        else vmu_tx_put(u, b);
+        u->thri = 1;
+        return;
+    case 1:
+        if (u->lcr & 0x80) {
+            u->dlm = b;
+            return;
+        }
+        if ((b & 0x02) && !(u->ier & 0x02)) u->thri = 1;
+        u->ier = b & 0x0f;
+        return;
+    case 2:
+        if (b & 0x02) {
+            u->rx_n = 0;
+            u->rx_head = 0;
+        }
+        u->fcr = b & 0xc9;
+        return;
+    case 3:
+        u->lcr = b;
+        return;
+    case 4:
+        u->mcr = b & 0x1f;
+        return;
+    case 7:
+        u->scr = b;
+        return;
+    default:
+        return; /* LSR and MSR are read-only */
+    }
+}

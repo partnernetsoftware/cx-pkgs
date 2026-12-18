@@ -1,0 +1,302 @@
+#pragma cx module virtio
+/* pkgs/vm/virtio.cx -- virtio 1.x over MMIO: transport registers and split virtqueues (vm.virtio).
+ *
+ * Implements: OASIS "Virtual I/O Device (VIRTIO) Version 1.2", section 4.2 (Virtio Over MMIO,
+ * register layout version 2), section 2.7 (split virtqueues: descriptor table, available and used
+ * rings, NEXT / WRITE descriptor flags) and 2.1 (device status). Indirect descriptors, packed
+ * queues and event-index notification are not offered, so a driver never uses them. Written from
+ * the specification; no QEMU code (cx-qemu plan 7.5).
+ *
+ * A device model fills a vio_dev (id, features, config space, queue count, callbacks) and the
+ * machine routes guest MMIO reads and writes of its 0x200-byte window to vio_mmio_read/write.
+ * Guest memory is reached through dev->mem (guest-physical -> host pointer, 0 when outside RAM);
+ * the interrupt line through dev->irq (level, one line per device).
+ *
+ *   uint32_t vio_mmio_read(vio_dev *d, uint32_t off, int size)
+ *   void     vio_mmio_write(vio_dev *d, uint32_t off, uint32_t v, int size)
+ *   int      vio_pop(vio_dev *d, int q, vio_chain *c)      next available chain, 1 / 0 none / -errno
+ *   void     vio_push(vio_dev *d, int q, const vio_chain *c, uint32_t written)   used + interrupt
+ *   long     vio_chain_read(d, c, off, dst, n) / vio_chain_write(d, c, off, src, n)
+ */
+
+enum {
+    VIO_MAXQ = 4,
+    VIO_QMAX = 256,
+    VIO_MAXSEG = 64,
+    VIO_CFG_MAX = 256,
+    VIO_DESC_NEXT = 1,
+    VIO_DESC_WRITE = 2,
+    VIO_STATUS_FAILED = 128,
+    VIO_STATUS_NEEDS_RESET = 64
+};
+
+#define VIO_F_VERSION_1 (1ULL << 32)
+
+typedef struct vio_queue {
+    uint32_t num, ready;
+    uint64_t desc, avail, used;
+    uint16_t last_avail, used_idx;
+} vio_queue;
+
+typedef struct vio_seg {
+    unsigned char *p;
+    uint32_t len;
+    int write;     /* device writes this segment */
+} vio_seg;
+
+typedef struct vio_chain {
+    uint16_t head;
+    int n;
+    vio_seg s[VIO_MAXSEG];
+    long rd_len, wr_len; /* bytes the driver offers to read from / to be written */
+} vio_chain;
+
+typedef struct vio_dev {
+    uint32_t device_id;
+    uint64_t features;          /* offered (VIO_F_VERSION_1 is added by vio_init) */
+    uint64_t driver_features;
+    uint32_t dev_sel, drv_sel, qsel, status, isr, cfg_gen;
+    int nq;
+    vio_queue q[VIO_MAXQ];
+    unsigned char cfg[VIO_CFG_MAX];
+    int cfg_n;
+    void *ud;                                               /* machine */
+    unsigned char *(*mem)(void *ud, uint64_t gpa, uint64_t n);
+    void (*irq)(void *ud, struct vio_dev *d, int level);
+    void (*notify)(struct vio_dev *d, int q);               /* the driver kicked queue Q */
+    void (*cfg_write)(struct vio_dev *d, uint32_t off, uint32_t v, int size);
+    void (*on_reset)(struct vio_dev *d);
+    void *state;                                            /* device model */
+} vio_dev;
+
+/* Prepare D as device ID with NQ queues and FEATURES; config bytes go in d->cfg[0..cfg_n). */
+void vio_init(vio_dev *d, uint32_t id, int nq, uint64_t features) {
+    memset(d, 0, sizeof *d);
+    d->device_id = id;
+    d->nq = nq > VIO_MAXQ ? VIO_MAXQ : nq;
+    d->features = features | VIO_F_VERSION_1;
+}
+
+static void vio_irq_update(vio_dev *d) {
+    if (d->irq) d->irq(d->ud, d, d->isr ? 1 : 0);
+}
+
+static void vio_reset(vio_dev *d) {
+    int i;
+    d->status = 0;
+    d->isr = 0;
+    d->driver_features = 0;
+    d->qsel = 0;
+    for (i = 0; i < VIO_MAXQ; i++) memset(&d->q[i], 0, sizeof d->q[i]);
+    if (d->on_reset) d->on_reset(d);
+    vio_irq_update(d);
+}
+
+/* Set the config-change interrupt (after the model changed d->cfg). */
+void vio_config_changed(vio_dev *d) {
+    d->cfg_gen++;
+    d->isr |= 2;
+    vio_irq_update(d);
+}
+
+uint32_t vio_mmio_read(vio_dev *d, uint32_t off, int size) {
+    vio_queue *q = d->qsel < (uint32_t)d->nq ? &d->q[d->qsel] : 0;
+    if (off >= 0x100) {
+        uint32_t v = 0, o = off - 0x100;
+        int i;
+        for (i = 0; i < size && i < 4; i++)
+            if (o + i < (uint32_t)d->cfg_n) v |= (uint32_t)d->cfg[o + i] << (8 * i);
+        return v;
+    }
+    if (size != 4) return 0;
+    switch (off) {
+    case 0x000: return 0x74726976; /* "virt" */
+    case 0x004: return 2;
+    case 0x008: return d->device_id;
+    case 0x00c: return 0x4358514d; /* vendor: "MQXC" */
+    case 0x010: return d->dev_sel == 0 ? (uint32_t)d->features : d->dev_sel == 1 ? (uint32_t)(d->features >> 32) : 0;
+    case 0x034: return q ? VIO_QMAX : 0;
+    case 0x044: return q ? q->ready : 0;
+    case 0x060: return d->isr;
+    case 0x070: return d->status;
+    case 0x0fc: return d->cfg_gen;
+    default: return 0;
+    }
+}
+
+void vio_mmio_write(vio_dev *d, uint32_t off, uint32_t v, int size) {
+    vio_queue *q = d->qsel < (uint32_t)d->nq ? &d->q[d->qsel] : 0;
+    if (off >= 0x100) {
+        if (d->cfg_write) d->cfg_write(d, off - 0x100, v, size);
+        return;
+    }
+    if (size != 4) return;
+    switch (off) {
+    case 0x014: d->dev_sel = v; return;
+    case 0x020:
+        if (d->drv_sel == 0) d->driver_features = (d->driver_features & ~0xffffffffULL) | v;
+        else if (d->drv_sel == 1) d->driver_features = (d->driver_features & 0xffffffffULL) | ((uint64_t)v << 32);
+        d->driver_features &= d->features;
+        return;
+    case 0x024: d->drv_sel = v; return;
+    case 0x030: d->qsel = v; return;
+    case 0x038: if (q && v >= 1 && v <= VIO_QMAX && !(v & (v - 1))) q->num = v; return;
+    case 0x044:
+        if (q) {
+            q->ready = v & 1;
+            if (q->ready) {
+                q->last_avail = 0;
+                q->used_idx = 0;
+            }
+        }
+        return;
+    case 0x050:
+        if (v < (uint32_t)d->nq && d->q[v].ready && d->notify) d->notify(d, (int)v);
+        return;
+    case 0x064:
+        d->isr &= ~v;
+        vio_irq_update(d);
+        return;
+    case 0x070:
+        if (v == 0) vio_reset(d);
+        else d->status = v;
+        return;
+    case 0x080: if (q) q->desc = (q->desc & ~0xffffffffULL) | v; return;
+    case 0x084: if (q) q->desc = (q->desc & 0xffffffffULL) | ((uint64_t)v << 32); return;
+    case 0x090: if (q) q->avail = (q->avail & ~0xffffffffULL) | v; return;
+    case 0x094: if (q) q->avail = (q->avail & 0xffffffffULL) | ((uint64_t)v << 32); return;
+    case 0x0a0: if (q) q->used = (q->used & ~0xffffffffULL) | v; return;
+    case 0x0a4: if (q) q->used = (q->used & 0xffffffffULL) | ((uint64_t)v << 32); return;
+    default: return;
+    }
+}
+
+static uint16_t vio_rd16(const unsigned char *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+
+static void vio_wr16(unsigned char *p, uint16_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void vio_wr32(unsigned char *p, uint32_t v) {
+    vio_wr16(p, (uint16_t)v);
+    vio_wr16(p + 2, (uint16_t)(v >> 16));
+}
+
+static void vio_fail(vio_dev *d) {
+    d->status |= VIO_STATUS_NEEDS_RESET;
+    vio_config_changed(d);
+}
+
+/* Take the next available descriptor chain of queue QI into C.
+   1 when there was one, 0 when the ring is empty, -EINVAL on a malformed chain (the device is
+   then flagged NEEDS_RESET as the spec asks). */
+int vio_pop(vio_dev *d, int qi, vio_chain *c) {
+    vio_queue *q;
+    unsigned char *avail, *desc;
+    uint16_t idx, head, i;
+    int hops = 0;
+    if (qi < 0 || qi >= d->nq) return -EINVAL;
+    q = &d->q[qi];
+    if (!q->ready || !q->num) return 0;
+    avail = d->mem(d->ud, q->avail, 4 + 2 * (uint64_t)q->num);
+    desc = d->mem(d->ud, q->desc, 16 * (uint64_t)q->num);
+    if (!avail || !desc) {
+        vio_fail(d);
+        return -EINVAL;
+    }
+    idx = vio_rd16(avail + 2);
+    if (idx == q->last_avail) return 0;
+    head = vio_rd16(avail + 4 + 2 * (q->last_avail % q->num));
+    q->last_avail++;
+    if (head >= q->num) {
+        vio_fail(d);
+        return -EINVAL;
+    }
+    c->head = head;
+    c->n = 0;
+    c->rd_len = c->wr_len = 0;
+    i = head;
+    for (;;) {
+        const unsigned char *e = desc + 16 * (uint64_t)i;
+        uint64_t a = (uint64_t)vio_rd16(e) | ((uint64_t)vio_rd16(e + 2) << 16) | ((uint64_t)vio_rd16(e + 4) << 32) |
+                     ((uint64_t)vio_rd16(e + 6) << 48);
+        uint32_t len = (uint32_t)vio_rd16(e + 8) | ((uint32_t)vio_rd16(e + 10) << 16);
+        uint16_t fl = vio_rd16(e + 12), nx = vio_rd16(e + 14);
+        unsigned char *p = d->mem(d->ud, a, len);
+        if ((!p && len) || c->n >= VIO_MAXSEG || ++hops > (int)q->num) {
+            vio_fail(d);
+            return -EINVAL;
+        }
+        c->s[c->n].p = p;
+        c->s[c->n].len = len;
+        c->s[c->n].write = (fl & VIO_DESC_WRITE) ? 1 : 0;
+        if (fl & VIO_DESC_WRITE) c->wr_len += len;
+        else c->rd_len += len;
+        c->n++;
+        if (!(fl & VIO_DESC_NEXT)) break;
+        if (nx >= q->num) {
+            vio_fail(d);
+            return -EINVAL;
+        }
+        i = nx;
+    }
+    return 1;
+}
+
+/* Return chain C to the driver with WRITTEN bytes written, and raise the used-buffer interrupt. */
+void vio_push(vio_dev *d, int qi, const vio_chain *c, uint32_t written) {
+    vio_queue *q = &d->q[qi];
+    unsigned char *used = d->mem(d->ud, q->used, 4 + 8 * (uint64_t)q->num);
+    unsigned char *e;
+    if (!used) {
+        vio_fail(d);
+        return;
+    }
+    e = used + 4 + 8 * (q->used_idx % q->num);
+    vio_wr32(e, c->head);
+    vio_wr32(e + 4, written);
+    q->used_idx++;
+    __sync_synchronize();
+    vio_wr16(used + 2, q->used_idx);
+    d->isr |= 1;
+    vio_irq_update(d);
+}
+
+/* Copy N bytes at byte offset OFF of the driver-readable segments of C into DST; bytes copied. */
+long vio_chain_read(const vio_chain *c, long off, void *dst, long n) {
+    long done = 0;
+    int i;
+    for (i = 0; i < c->n && done < n; i++) {
+        long len = c->s[i].len, take;
+        if (c->s[i].write) continue;
+        if (off >= len) {
+            off -= len;
+            continue;
+        }
+        take = len - off < n - done ? len - off : n - done;
+        memcpy((unsigned char *)dst + done, c->s[i].p + off, (size_t)take);
+        done += take;
+        off = 0;
+    }
+    return done;
+}
+
+/* Copy N bytes from SRC to byte offset OFF of the device-writable segments of C; bytes copied. */
+long vio_chain_write(const vio_chain *c, long off, const void *src, long n) {
+    long done = 0;
+    int i;
+    for (i = 0; i < c->n && done < n; i++) {
+        long len = c->s[i].len, take;
+        if (!c->s[i].write) continue;
+        if (off >= len) {
+            off -= len;
+            continue;
+        }
+        take = len - off < n - done ? len - off : n - done;
+        memcpy(c->s[i].p + off, (const unsigned char *)src + done, (size_t)take);
+        done += take;
+        off = 0;
+    }
+    return done;
+}

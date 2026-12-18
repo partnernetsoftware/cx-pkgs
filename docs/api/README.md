@@ -7,7 +7,7 @@ A function's doc is the comment block directly above its definition; the first s
 its summary. Machine index for search: [`index.tsv`](index.tsv). Searchable online at
 https://openc99.com/docs/.
 
-Totals: 44 packages, 225 modules, 1917 functions, 829 with a doc comment.
+Totals: 46 packages, 234 modules, 2013 functions, 897 with a doc comment.
 
 | Package | Modules | Functions | Documented |
 | --- | --- | --- | --- |
@@ -18,6 +18,7 @@ Totals: 44 packages, 225 modules, 1917 functions, 829 with a doc comment.
 | [pkgs/cli](pkgs/cli.md) | 1 | 5 | 4 |
 | [pkgs/col](pkgs/col.md) | 2 | 12 | 0 |
 | [pkgs/crypto](pkgs/crypto.md) | 27 | 179 | 49 |
+| [pkgs/dbus](pkgs/dbus.md) | 1 | 17 | 8 |
 | [pkgs/fmt](pkgs/fmt.md) | 1 | 2 | 2 |
 | [pkgs/font](pkgs/font.md) | 5 | 34 | 33 |
 | [pkgs/fsx](pkgs/fsx.md) | 1 | 20 | 4 |
@@ -47,6 +48,7 @@ Totals: 44 packages, 225 modules, 1917 functions, 829 with a doc comment.
 | [pkgs/toml](pkgs/toml.md) | 2 | 13 | 0 |
 | [pkgs/tsvx](pkgs/tsvx.md) | 3 | 25 | 9 |
 | [pkgs/url](pkgs/url.md) | 1 | 7 | 0 |
+| [pkgs/vm](pkgs/vm.md) | 8 | 79 | 60 |
 | [pkgs/vt](pkgs/vt.md) | 2 | 25 | 12 |
 | [pkgs/workspace](pkgs/workspace.md) | 2 | 2 | 1 |
 | [std/core](std/core.md) | 10 | 56 | 15 |

@@ -1,0 +1,296 @@
+#pragma cx module vinput
+/* pkgs/vm/vinput.cx -- virtio-input keyboard and absolute tablet (vm.vinput), over vm.virtio.
+ *
+ * Implements: OASIS VIRTIO 1.2 section 5.8 (Input Device: config select/subsel, ID_NAME,
+ * ID_DEVIDS, PROP_BITS, EV_BITS, ABS_INFO; eventq of 8-byte events, statusq) with event types and
+ * codes from the Linux input ABI (include/uapi/linux/input-event-codes.h numbers). Two models:
+ * a keyboard (EV_KEY 1..255, EV_REP) and an absolute tablet (ABS_X/ABS_Y 0..32767, left/right/
+ * middle buttons, wheel), so a host-side click lands on an exact pixel at any resolution. Written
+ * from the specification; no QEMU code (cx-qemu plan 7.5).
+ *
+ *   void vin_init(vin_dev *k, int tablet)          then hook k->vio into the machine
+ *   int  vin_event(vin_dev *k, int type, int code, int value)   queue one event (0 or -ENOSPC)
+ *   int  vin_key(vin_dev *k, int code, int down)   key + SYN
+ *   int  vin_move(vin_dev *k, long x, long y, long w, long h)   pointer to pixel (x, y) of w x h
+ *   int  vin_button(vin_dev *k, int btn, int down)               BTN_LEFT/RIGHT/MIDDLE + SYN
+ *   int  vin_wheel(vin_dev *k, int clicks)
+ *   void vin_flush(vin_dev *k)                     deliver queued events into driver buffers
+ *   int  vin_type_char(vin_dev *k, int ch)         US layout: one ASCII character, with shift
+ *   int  vin_combo(vin_dev *k, const char *combo)  "ctrl+s", "alt+F4", "Return"
+ */
+#pragma cx use vm.virtio
+
+enum {
+    VIN_EV_SYN = 0, VIN_EV_KEY = 1, VIN_EV_REL = 2, VIN_EV_ABS = 3, VIN_EV_REP = 0x14,
+    VIN_BTN_LEFT = 0x110, VIN_BTN_RIGHT = 0x111, VIN_BTN_MIDDLE = 0x112,
+    VIN_REL_WHEEL = 8, VIN_ABS_MAX = 32767,
+    VIN_KEY_LEFTSHIFT = 42,
+    VIN_QCAP = 4096
+};
+
+typedef struct vin_dev {
+    vio_dev vio;
+    int tablet;
+    uint16_t qt[VIN_QCAP], qc[VIN_QCAP];
+    uint32_t qv[VIN_QCAP];
+    int qhead, qn;
+    long dropped, delivered;
+} vin_dev;
+
+static void vin_bit(unsigned char *bm, int b) { bm[b / 8] |= (unsigned char)(1 << (b % 8)); }
+
+static void vin_wr32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+/* Fill the config union for the current select/subsel (spec 5.8.4). */
+static void vin_cfg_select(vin_dev *k) {
+    unsigned char *c = k->vio.cfg;
+    int sel = c[0], sub = c[1], n = 0, i;
+    memset(c + 2, 0, VIO_CFG_MAX - 2);
+    if (sel == 1) { /* ID_NAME */
+        const char *nm = k->tablet ? "cx-qemu tablet" : "cx-qemu keyboard";
+        n = (int)strlen(nm);
+        memcpy(c + 8, nm, (size_t)n);
+    } else if (sel == 2) { /* ID_SERIAL */
+        memcpy(c + 8, k->tablet ? "cxq-tab0" : "cxq-kbd0", 8);
+        n = 8;
+    } else if (sel == 3) { /* ID_DEVIDS: bustype BUS_VIRTUAL 6, vendor, product, version */
+        c[8] = 6;
+        c[10] = 0x4d; c[11] = 0x51;
+        c[12] = (unsigned char)(k->tablet ? 2 : 1);
+        c[14] = 1;
+        n = 8;
+    } else if (sel == 0x11) { /* EV_BITS for event type SUB */
+        unsigned char *bm = c + 8;
+        if (!k->tablet && sub == VIN_EV_KEY) {
+            for (i = 1; i < 256; i++) vin_bit(bm, i);
+            n = 32;
+        } else if (!k->tablet && sub == VIN_EV_REP) {
+            n = 0; /* type supported, no codes */
+            c[2] = 1;
+            return;
+        } else if (k->tablet && sub == VIN_EV_KEY) {
+            vin_bit(bm, VIN_BTN_LEFT);
+            vin_bit(bm, VIN_BTN_RIGHT);
+            vin_bit(bm, VIN_BTN_MIDDLE);
+            n = VIN_BTN_MIDDLE / 8 + 1;
+        } else if (k->tablet && sub == VIN_EV_ABS) {
+            vin_bit(bm, 0);
+            vin_bit(bm, 1);
+            n = 1;
+        } else if (k->tablet && sub == VIN_EV_REL) {
+            vin_bit(bm, VIN_REL_WHEEL);
+            n = 2;
+        }
+    } else if (sel == 0x12 && k->tablet && (sub == 0 || sub == 1)) { /* ABS_INFO: min max fuzz flat res */
+        vin_wr32(c + 8, 0);
+        vin_wr32(c + 12, VIN_ABS_MAX);
+        n = 20;
+    }
+    c[2] = (unsigned char)n;
+}
+
+static void vin_cfg_write(vio_dev *d, uint32_t off, uint32_t v, int size) {
+    vin_dev *k = (vin_dev *)d->state;
+    int i;
+    for (i = 0; i < size; i++) {
+        if (off + (uint32_t)i < 2) d->cfg[off + i] = (unsigned char)(v >> (8 * i));
+    }
+    if (off < 2) vin_cfg_select(k);
+}
+
+void vin_flush_some(vin_dev *k, int max);
+
+/* Deliver queued events into the eventq buffers the driver posted, at most 32 at a time. */
+void vin_flush(vin_dev *k) { vin_flush_some(k, 32); }
+
+static void vin_notify(vio_dev *d, int q) {
+    vin_dev *k = (vin_dev *)d->state;
+    vio_chain c;
+    if (q == 0) {
+        vin_flush(k);
+        return;
+    }
+    while (vio_pop(d, q, &c) > 0) vio_push(d, q, &c, 0); /* statusq: LEDs, accepted and ignored */
+}
+
+static void vin_reset(vio_dev *d) {
+    vin_dev *k = (vin_dev *)d->state;
+    k->qn = 0;
+    k->qhead = 0;
+}
+
+/* Set up K as a keyboard (TABLET 0) or an absolute tablet (1). */
+void vin_init(vin_dev *k, int tablet) {
+    memset(k, 0, sizeof *k);
+    vio_init(&k->vio, 18, 2, 0);
+    k->tablet = tablet;
+    k->vio.cfg_n = 136;
+    k->vio.state = k;
+    k->vio.notify = vin_notify;
+    k->vio.cfg_write = vin_cfg_write;
+    k->vio.on_reset = vin_reset;
+}
+
+/* Queue one input event; -ENOSPC when the queue is full (the event is dropped and counted). */
+int vin_event(vin_dev *k, int type, int code, int value) {
+    int at;
+    if (k->qn >= VIN_QCAP) {
+        k->dropped++;
+        return -ENOSPC;
+    }
+    at = (k->qhead + k->qn) % VIN_QCAP;
+    k->qt[at] = (uint16_t)type;
+    k->qc[at] = (uint16_t)code;
+    k->qv[at] = (uint32_t)value;
+    k->qn++;
+    return 0;
+}
+
+static int vin_syn(vin_dev *k) { return vin_event(k, VIN_EV_SYN, 0, 0); }
+
+int vin_key(vin_dev *k, int code, int down) {
+    int r = vin_event(k, VIN_EV_KEY, code, down ? 1 : 0);
+    if (r == 0) r = vin_syn(k);
+    return r;
+}
+
+/* Pointer to pixel (X, Y) of a W x H screen (tablet). */
+int vin_move(vin_dev *k, long x, long y, long w, long h) {
+    long ax, ay;
+    int r;
+    if (w < 2 || h < 2 || x < 0 || y < 0 || x >= w || y >= h) return -EINVAL;
+    ax = (x * VIN_ABS_MAX + (w - 1) / 2) / (w - 1);
+    ay = (y * VIN_ABS_MAX + (h - 1) / 2) / (h - 1);
+    r = vin_event(k, VIN_EV_ABS, 0, (int)ax);
+    if (r == 0) r = vin_event(k, VIN_EV_ABS, 1, (int)ay);
+    if (r == 0) r = vin_syn(k);
+    return r;
+}
+
+int vin_button(vin_dev *k, int btn, int down) { return vin_key(k, btn, down); }
+
+int vin_wheel(vin_dev *k, int clicks) {
+    int r = vin_event(k, VIN_EV_REL, VIN_REL_WHEEL, clicks);
+    if (r == 0) r = vin_syn(k);
+    return r;
+}
+
+/* Linux key codes for US-layout ASCII: code | 0x100 when shift is needed; 0 = no key. */
+static const char vin_row1[] = "1234567890-=";
+static const char vin_row1s[] = "!@#$%^&*()_+";
+static const char vin_rowq[] = "qwertyuiop[]";
+static const char vin_rowqs[] = "QWERTYUIOP{}";
+static const char vin_rowa[] = "asdfghjkl;'`";
+static const char vin_rowas[] = "ASDFGHJKL:\"~";
+static const char vin_rowz[] = "zxcvbnm,./";
+static const char vin_rowzs[] = "ZXCVBNM<>?";
+
+/* Key code for ASCII CH (US layout) with 0x100 set when shift is held; 0 when there is none. */
+int vin_ascii_code(int ch) {
+    const char *p;
+    if (ch == ' ') return 57;
+    if (ch == '\n') return 28;
+    if (ch == '\t') return 15;
+    if (ch == '\b') return 14;
+    if (ch == 27) return 1;
+    if (ch == '\\') return 43;
+    if (ch == '|') return 43 | 0x100;
+    if (ch <= 0 || ch > 126) return 0;
+    if ((p = strchr(vin_row1, ch)) != 0) return 2 + (int)(p - vin_row1);
+    if ((p = strchr(vin_row1s, ch)) != 0) return (2 + (int)(p - vin_row1s)) | 0x100;
+    if ((p = strchr(vin_rowq, ch)) != 0) return 16 + (int)(p - vin_rowq);
+    if ((p = strchr(vin_rowqs, ch)) != 0) return (16 + (int)(p - vin_rowqs)) | 0x100;
+    if ((p = strchr(vin_rowa, ch)) != 0) return 30 + (int)(p - vin_rowa);
+    if ((p = strchr(vin_rowas, ch)) != 0) return (30 + (int)(p - vin_rowas)) | 0x100;
+    if ((p = strchr(vin_rowz, ch)) != 0) return 44 + (int)(p - vin_rowz);
+    if ((p = strchr(vin_rowzs, ch)) != 0) return (44 + (int)(p - vin_rowzs)) | 0x100;
+    return 0;
+}
+
+/* Press and release the key(s) for one ASCII character; -EINVAL when it has no key. */
+int vin_type_char(vin_dev *k, int ch) {
+    int c = vin_ascii_code(ch), r = 0;
+    if (!c) return -EINVAL;
+    if (c & 0x100) r = vin_key(k, VIN_KEY_LEFTSHIFT, 1);
+    if (r == 0) r = vin_key(k, c & 0xff, 1);
+    if (r == 0) r = vin_key(k, c & 0xff, 0);
+    if (r == 0 && (c & 0x100)) r = vin_key(k, VIN_KEY_LEFTSHIFT, 0);
+    return r;
+}
+
+typedef struct vin_name {
+    const char *name;
+    int code;
+} vin_name;
+
+static const vin_name vin_names[] = {
+    {"ctrl", 29}, {"control", 29}, {"shift", 42}, {"alt", 56}, {"super", 125}, {"meta", 125}, {"win", 125},
+    {"cmd", 125}, {"altgr", 100}, {"return", 28}, {"enter", 28}, {"escape", 1}, {"esc", 1}, {"tab", 15},
+    {"backspace", 14}, {"delete", 111}, {"del", 111}, {"insert", 110}, {"home", 102}, {"end", 107},
+    {"page_up", 104}, {"pageup", 104}, {"page_down", 109}, {"pagedown", 109}, {"up", 103}, {"down", 108},
+    {"left", 105}, {"right", 106}, {"space", 57}, {"capslock", 58}, {"menu", 139}, {"print", 99},
+    {"f1", 59}, {"f2", 60}, {"f3", 61}, {"f4", 62}, {"f5", 63}, {"f6", 64}, {"f7", 65}, {"f8", 66},
+    {"f9", 67}, {"f10", 68}, {"f11", 87}, {"f12", 88}, {0, 0}};
+
+/* Key code for a key name (case-insensitive: "ctrl", "Return", "F4", "Page_Down", or one
+   unshifted US-layout character such as "s" or "/"), or 0. */
+int vin_key_code(const char *name, long n) {
+    char low[24];
+    long i;
+    if (!name || n <= 0 || n >= (long)sizeof low) return 0;
+    for (i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)name[i]);
+    low[n] = 0;
+    if (n == 1) {
+        int c = vin_ascii_code(low[0]);
+        return c & 0xff;
+    }
+    for (i = 0; vin_names[i].name; i++)
+        if (!strcmp(vin_names[i].name, low)) return vin_names[i].code;
+    return 0;
+}
+
+/* Press a combination such as "ctrl+shift+t" or "alt+F4": every key down in order, then up in
+   reverse. -EINVAL when a part is not a key name (nothing is queued then). */
+int vin_combo(vin_dev *k, const char *combo) {
+    int codes[8], n = 0, i, r = 0;
+    const char *p = combo, *q;
+    if (!combo || !*combo) return -EINVAL;
+    for (;;) {
+        q = strchr(p, '+');
+        if (q == p && *(p + 1) == 0) q = 0; /* "ctrl++" style: the last part is "+" */
+        if (n >= 8) return -EINVAL;
+        codes[n] = vin_key_code(p, q ? (long)(q - p) : (long)strlen(p));
+        if (!codes[n]) return -EINVAL;
+        n++;
+        if (!q) break;
+        p = q + 1;
+    }
+    if (k->qn + 4 * n > VIN_QCAP) return -ENOSPC;
+    for (i = 0; i < n && r == 0; i++) r = vin_key(k, codes[i], 1);
+    for (i = n - 1; i >= 0 && r == 0; i--) r = vin_key(k, codes[i], 0);
+    return r;
+}
+
+/* Deliver at most MAX queued events (pacing for the guest's input readers). */
+void vin_flush_some(vin_dev *k, int max) {
+    vio_chain c;
+    while (k->qn > 0 && max-- > 0) {
+        unsigned char ev[8];
+        int r = vio_pop(&k->vio, 0, &c);
+        if (r <= 0) break;
+        ev[0] = (unsigned char)k->qt[k->qhead];
+        ev[1] = (unsigned char)(k->qt[k->qhead] >> 8);
+        ev[2] = (unsigned char)k->qc[k->qhead];
+        ev[3] = (unsigned char)(k->qc[k->qhead] >> 8);
+        vin_wr32(ev + 4, k->qv[k->qhead]);
+        vio_push(&k->vio, 0, &c, (uint32_t)vio_chain_write(&c, 0, ev, 8));
+        k->qhead = (k->qhead + 1) % VIN_QCAP;
+        k->qn--;
+        k->delivered++;
+    }
+}
