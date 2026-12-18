@@ -39,6 +39,8 @@
  *   void cqm_set_restored(void)    the next cqm_serve starts from a snapshot: the agent is already up */
 #pragma cx use vm.pc
 #pragma cx use vm.uart
+#pragma cx use cqfpng
+#pragma cx use cqdirty
 #pragma cx use vm.vinput
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -66,6 +68,11 @@ typedef struct cqm_mach {
     void (*set_agent_sink)(struct cqm_mach *mc, void (*fn)(void *ud, const unsigned char *p, long n));
     int (*fb_rgba)(struct cqm_mach *mc, unsigned char *dst);
     long (*fb_dirty)(struct cqm_mach *mc);
+    /* optional fast paths (0: the server falls back to the calls above) */
+    long (*fb_dirty_bits)(struct cqm_mach *mc, uint64_t *bits, long words); /* written pages as a bitmap */
+    int (*fb_rgba_rows)(struct cqm_mach *mc, unsigned char *dst, int y0, int y1); /* rows [y0,y1) into a full-size DST */
+    void (*kick)(struct cqm_mach *mc);              /* end the current run() now */
+    int (*kick_on_fd)(struct cqm_mach *mc, int fd); /* ... whenever FD gets data */
 } cqm_mach;
 
 #define CQM_PROTO "2025-06-18"
@@ -154,6 +161,7 @@ typedef struct cqm_pend {
     char wtext[256];     /* wait_for serial text; input script: the reply */
     long seq;            /* input script: the last step */
     int rx, ry, rw, rh;  /* wait_for screen / screen_stable: region (rw 0: by the dirty log) */
+    unsigned long since; /* wait_for screen*: tracker generation this wait has looked at */
     unsigned long hash;  /* region hash at the last sample */
     int64_t changed_at;  /* screen_stable: when the region last changed */
     int64_t next_sample;
@@ -171,7 +179,17 @@ typedef struct cqm_state {
     cqm_sb agent;        /* COM2, partial line */
     cqm_sb serial;       /* COM1 tail */
     long serial_total;
-    long screen_pages;   /* dirty pages seen since the last wait_for(screen) started */
+    int cqd_w, cqd_h;    /* screen size the write tracker (cqdirty) was set up for */
+    unsigned long grab_since; /* tracker generation cqm_s.grab is current for (0: not at all) */
+    unsigned long base_since; /* tracker generation the screen_diff baseline was taken at */
+    int touch_y0, touch_y1; /* rows of cqm_s.grab the host drew over (the pointer) */
+    unsigned long rec_since; /* tracker generation of the last frame offered to the recorder */
+    int screen_waits;    /* pending wait_for screen / screen_stable (counted by cqm_timeouts) */
+    int64_t in_at;       /* when input last went to the guest (cqm_input_turn) */
+    int no_bits;         /* the machine's page log failed once: never trust it again */
+    int grab_full;       /* the last cqm_grab read every row (no exact write log): compare every row */
+    uint64_t *bits;      /* scratch page bitmap for fb_dirty_bits */
+    long bits_words;
     vin_dev *kbd, *tab;
     unsigned char *base; /* screen_diff baseline (RGBA of the whole screen), 0 = none */
     unsigned char *grab; /* scratch screen copy */
@@ -366,19 +384,139 @@ static cqm_pend *cqm_agent_call(const char *rid, int kind, cqm_sb *b, long tmo_m
     return p;
 }
 
-/* Copy the screen into cqm_s.grab (allocated once): 0 or -errno. */
-static int cqm_grab(void) {
+/* 1 when the machine's write log of the screen is exact (page bits): rows nobody wrote may be
+   skipped. Not on machines without the hooks. */
+static int cqm_exact(void) { return !cqm_s.no_bits && cqm_s.pc->fb_dirty_bits != 0 && cqm_s.pc->fb_rgba_rows != 0; }
+
+static int cqm_check_mirror;
+static long cqm_mirror_grabs, cqm_mirror_bad;
+
+/* Take what the hypervisor knows about writes to the screen since the last call into the shared
+   tracker (cqdirty), and return its generation (0: no screen). This is the one place that reads
+   the dirty log, so every reader (the screenshot mirror, screen_diff, each wait_for, the recorder)
+   sees every write. With page bits (KVM accel) readers learn which rows; otherwise (a machine
+   without the hook) any change marks all rows. */
+static unsigned long cqm_pull(void) {
     cqm_mach *pc = cqm_s.pc;
-    if (!pc->fb) return -ENODEV;
-    if (!cqm_s.grab) cqm_s.grab = (unsigned char *)mm_alloc((long)pc->fb_w * pc->fb_h * 4);
-    if (!cqm_s.grab) return -ENOMEM;
-    return pc->fb_rgba(pc, cqm_s.grab);
+    if (!pc->fb) return 0;
+    if (cqm_s.cqd_w != (int)pc->fb_w || cqm_s.cqd_h != (int)pc->fb_h) {
+        if (cqd_init((int)pc->fb_w, (int)pc->fb_h, (long)pc->fb_w * 4) < 0) return 0;
+        cqm_s.cqd_w = (int)pc->fb_w;
+        cqm_s.cqd_h = (int)pc->fb_h;
+        cqm_s.grab_since = 0;
+        cqm_s.base_since = 0;
+    }
+    if (cqm_exact()) {
+        long words = cqd_words() + 1; /* the machine rounds its framebuffer up (to 64 KiB): room for those pages */
+        if (words > cqm_s.bits_words) {
+            if (cqm_s.bits) mm_free(cqm_s.bits);
+            cqm_s.bits = (uint64_t *)mm_alloc(words * 8);
+            cqm_s.bits_words = cqm_s.bits ? words : 0;
+        }
+        if (cqm_s.bits) {
+            long d = pc->fb_dirty_bits(pc, cqm_s.bits, cqm_s.bits_words);
+            if (d >= 0) {
+                if (d > 0) cqd_feed(cqm_s.bits, cqm_s.bits_words);
+                return cqd_gen();
+            }
+        }
+        /* the log cannot be read: from now on every grab is a full read (the slow, safe way) */
+        cqm_s.no_bits = 1;
+        cqm_s.grab_since = 0;
+        cqm_s.base_since = 0;
+        cqd_feed_all();
+        return cqd_gen();
+    }
+    if (pc->fb_dirty(pc) != 0) cqd_feed_all();
+    return cqd_gen();
 }
 
+/* Bring cqm_s.grab (allocated once) up to date with the screen: 0 or -errno. cqm_s.grab is a
+   mirror: with an exact write log only the rows written since the last call are read again, and
+   nothing is read when nothing was written. Code that draws into it (the pointer) says so with
+   cqm_grab_touched. */
+static int cqm_grab(void) {
+    cqm_mach *pc = cqm_s.pc;
+    long n;
+    unsigned long g;
+    int r, y0, y1;
+    if (!pc->fb) return -ENODEV;
+    n = (long)pc->fb_w * pc->fb_h * 4;
+    g = cqm_pull();
+    if (!cqm_s.grab) {
+        cqm_s.grab = (unsigned char *)mm_alloc(n);
+        cqm_s.grab_since = 0;
+    }
+    if (!cqm_s.grab) return -ENOMEM;
+    /* only an exact log (page bits) lets rows be skipped; a change counter is a hint for waits,
+       not a promise that nothing else was written */
+    if (g == 0 || cqm_s.grab_since == 0 || !cqm_exact()) {
+        r = pc->fb_rgba(pc, cqm_s.grab);
+        cqm_s.grab_since = r == 0 ? g : 0;
+        cqm_s.grab_full = 1;
+        cqm_s.touch_y0 = cqm_s.touch_y1 = 0;
+        return r;
+    }
+    cqm_s.grab_full = 0;
+    r = 0;
+    if (cqm_s.touch_y1 > cqm_s.touch_y0) r = pc->fb_rgba_rows(pc, cqm_s.grab, cqm_s.touch_y0, cqm_s.touch_y1);
+    cqm_s.touch_y0 = cqm_s.touch_y1 = 0;
+    /* nothing written: the mirror is current */
+    if (r == 0 && cqd_rows_since(cqm_s.grab_since, &y0, &y1)) r = pc->fb_rgba_rows(pc, cqm_s.grab, y0, y1);
+    cqm_s.grab_since = r == 0 ? g : 0;
+    if (r == 0 && cqm_check_mirror) {
+        /* CXQ_CHECK_MIRROR=1: prove the mirror against a full read (CI runs the desktop e2e this way) */
+        unsigned char *full = (unsigned char *)mm_alloc(n);
+        cqm_mirror_grabs++;
+        if (full && pc->fb_rgba(pc, full) == 0 && memcmp(full, cqm_s.grab, (size_t)n) != 0) {
+            cqm_mirror_bad++;
+            memcpy(cqm_s.grab, full, (size_t)n);
+        }
+        if (full) mm_free(full);
+    }
+    return r;
+}
+
+/* The host drew over rows [y0, y1) of cqm_s.grab (the pointer): read them again next time. */
+static void cqm_grab_touched(int y0, int y1) {
+    if (y0 < 0) y0 = 0;
+    if (y1 > (int)cqm_s.pc->fb_h) y1 = (int)cqm_s.pc->fb_h;
+    if (y0 >= y1) return;
+    if (cqm_s.touch_y1 > cqm_s.touch_y0) {
+        if (cqm_s.touch_y0 < y0) y0 = cqm_s.touch_y0;
+        if (cqm_s.touch_y1 > y1) y1 = cqm_s.touch_y1;
+    }
+    cqm_s.touch_y0 = y0;
+    cqm_s.touch_y1 = y1;
+}
+
+/* Make the current cqm_s.grab the screen_diff baseline. With an exact write log only the rows
+   written since the last baseline are copied: the others are equal already. */
 static void cqm_set_base(void) {
-    long n = (long)cqm_s.pc->fb_w * cqm_s.pc->fb_h * 4;
-    if (!cqm_s.base) cqm_s.base = (unsigned char *)mm_alloc(n);
-    if (cqm_s.base && cqm_s.grab) memcpy(cqm_s.base, cqm_s.grab, (size_t)n);
+    long n = (long)cqm_s.pc->fb_w * cqm_s.pc->fb_h * 4, row = (long)cqm_s.pc->fb_w * 4;
+    int fresh = 0, y0 = 0, y1 = 0;
+    if (!cqm_s.base) {
+        cqm_s.base = (unsigned char *)mm_alloc(n);
+        fresh = 1;
+    }
+    if (!cqm_s.base || !cqm_s.grab) return;
+    if (fresh || cqm_s.grab_full || cqm_s.base_since == 0 || cqm_s.grab_since == 0) memcpy(cqm_s.base, cqm_s.grab, (size_t)n);
+    else if (cqd_rows_since(cqm_s.base_since, &y0, &y1)) memcpy(cqm_s.base + y0 * row, cqm_s.grab + y0 * row, (size_t)((y1 - y0) * row));
+    cqm_s.base_since = cqm_s.grab_since;
+}
+
+/* cqu_diff of the baseline against cqm_s.grab; with an exact write log only the tile rows written
+   since the baseline are compared (the others are equal: see cqm_set_base). */
+static int cqm_diff_base(int tile, cqu_rect *rr, int max, long *tiles) {
+    static unsigned char rows[2100]; /* 8192 / 4 tile rows at most */
+    int w = (int)cqm_s.pc->fb_w, h = (int)cqm_s.pc->fb_h, gh = (h + tile - 1) / tile, ty;
+    if (cqm_s.grab_full || cqm_s.base_since == 0 || cqm_s.grab_since == 0 || gh > (int)sizeof rows)
+        return cqu_diff(cqm_s.base, cqm_s.grab, w, h, tile, rr, max, tiles);
+    for (ty = 0; ty < gh; ty++) {
+        int y = ty * tile, th = y + tile > h ? h - y : tile;
+        rows[ty] = (unsigned char)cqd_rect_since(cqm_s.base_since, 0, y, w, th);
+    }
+    return cqu_diff_rows(cqm_s.base, cqm_s.grab, w, h, tile, rr, max, tiles, rows);
 }
 
 /* Optional region x,y,w,h of ARGS (all four, inside the screen); default the whole screen.
@@ -414,7 +552,8 @@ static void cqm_reply_png(const char *rid, const unsigned char *rgba, int w, int
     unsigned char *out = 0;
     long outn = 0;
     cqm_sb b;
-    if (png_encode_rgba8(rgba, w, h, (long)w * 4, &out, &outn) < 0) {
+    /* the fast encoder first: this runs on the vCPU's thread, the guest waits for it */
+    if (cqf_png(rgba, w, h, &out, &outn) < 0 && png_encode_rgba8(rgba, w, h, (long)w * 4, &out, &outn) < 0) {
         cqm_reply_text(rid, "png encode failed", 17, 1);
         return;
     }
@@ -463,7 +602,10 @@ static void cqm_tool_screenshot(const char *rid, js_val *args) {
     }
     cqm_set_base();
     cqu_pointer(&px, &py, 0);
-    if (cur && px >= 0) cqu_cursor(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, (int)px, (int)py);
+    if (cur && px >= 0) {
+        cqu_cursor(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, (int)px, (int)py);
+        cqm_grab_touched((int)py, (int)py + 32);
+    }
     ow = (int)(w * sc + 0.5);
     oh = (int)(h * sc + 0.5);
     if (ow < 1) ow = 1;
@@ -511,7 +653,7 @@ static void cqm_tool_diff(const char *rid, js_val *args) {
         cqm_reply_text(rid, "no baseline yet: this screen is now the baseline (take a screenshot or call screen_diff again after acting)", 106, 0);
         return;
     }
-    n = cqu_diff(cqm_s.base, cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, tile, rr, 16, &tiles);
+    n = cqm_diff_base(tile, rr, 16, &tiles);
     total = (long)((pc->fb_w + tile - 1) / tile) * ((pc->fb_h + tile - 1) / tile);
     memset(&b, 0, sizeof b);
     if (n <= 0) cqm_puts(&b, "no change");
@@ -626,16 +768,19 @@ static unsigned long cqm_region_hash(cqm_pend *p) {
 static int cqm_wait_met(cqm_pend *p) {
     if (p->wkind == 1) return cqm_s.agent_ready;
     if (p->wkind == 2 && p->rw == 0) {
-        long d = cqm_s.pc->fb ? cqm_s.pc->fb_dirty(cqm_s.pc) : 0;
-        if (d > 0) cqm_s.screen_pages += d;
-        return cqm_s.screen_pages > 0;
+        if (cqm_pull() == 0) return 0;
+        return cqd_pages_since(p->since) > 0;
     }
     if (p->wkind == 2 || p->wkind == 4) {
         int64_t now = sy_mono_ns();
-        unsigned long hsh;
+        unsigned long hsh, g;
         if (now < p->next_sample) return 0;
         p->next_sample = now + 60000000; /* sample every 60 ms */
-        hsh = cqm_region_hash(p);
+        /* pixels are hashed only when the region was written since the last sample */
+        g = cqm_pull();
+        if (g != 0 && p->since != 0 && cqm_exact() && !cqd_rect_since(p->since, p->rx, p->ry, p->rw, p->rh)) hsh = p->hash;
+        else hsh = cqm_region_hash(p);
+        p->since = cqm_s.cqd_w ? cqd_gen() : 0;
         if (p->wkind == 2) return hsh != p->hash;
         if (hsh != p->hash) {
             p->hash = hsh;
@@ -678,8 +823,7 @@ static void cqm_tool_wait(const char *rid, js_val *args) {
     p->wkind = k;
     if (t) snprintf(p->wtext, sizeof p->wtext, "%s", t);
     if (k == 2 && !region) {
-        cqm_s.pc->fb_dirty(cqm_s.pc); /* start from now */
-        cqm_s.screen_pages = 0;
+        p->since = cqm_pull(); /* start from now */
     } else if (k == 2 || k == 4) {
         p->rx = x;
         p->ry = y;
@@ -688,6 +832,7 @@ static void cqm_tool_wait(const char *rid, js_val *args) {
         p->stable_ms = (long)js_num(js_get(args, "stable_ms"));
         if (p->stable_ms <= 0) p->stable_ms = 600;
         p->hash = cqm_region_hash(p);
+        p->since = cqm_s.cqd_w ? cqd_gen() : 0;
         p->changed_at = sy_mono_ns();
         p->next_sample = p->changed_at + 60000000;
     }
@@ -1306,6 +1451,7 @@ static void cqm_tool_rec(const char *rid, js_val *args, int start) {
         int fps = js_kind(js_get(args, "fps")) == JS_NUM ? (int)js_num(js_get(args, "fps")) : 5;
         int frames = js_kind(js_get(args, "frames")) == JS_BOOL ? js_bool(js_get(args, "frames")) : 1;
         r = dir ? cqu_rec_start(dir, fps, frames && cqm_s.pc->fb) : -EINVAL;
+        cqm_s.rec_since = 0; /* a new recording starts with a frame, changed or not */
         if (r < 0) {
             k = snprintf(t, sizeof t, "record_start: %s", r == -EBUSY ? "already recording (record_stop first)"
                                                        : r == -EINVAL ? "dir (a host directory) is required"
@@ -1541,6 +1687,8 @@ static void cqm_lines(cqm_sb *b, void (*fn)(char *, long)) {
 static void cqm_on_com2(void *ud, const unsigned char *p, long n) {
     (void)ud;
     cqm_put(&cqm_s.agent, (const char *)p, n);
+    /* a whole line from the agent is a reply (or an event): take the host's turn now */
+    if (cqm_s.pc->kick && n > 0 && memchr(p, '\n', (size_t)n)) cqm_s.pc->kick(cqm_s.pc);
 }
 
 static void cqm_serial_drain(void) {
@@ -1561,7 +1709,12 @@ static void cqm_serial_drain(void) {
 
 static void cqm_timeouts(void) {
     int64_t now = sy_mono_ns();
-    int i;
+    int i, waits = 0;
+    for (i = 0; i < CQM_PENDING; i++) {
+        cqm_pend *p = &cqm_s.pend[i];
+        if (p->used && p->kind == 4 && (p->wkind == 2 || p->wkind == 4)) waits++;
+    }
+    cqm_s.screen_waits = waits; /* one that is answered below costs a single short turn */
     for (i = 0; i < CQM_PENDING; i++) {
         cqm_pend *p = &cqm_s.pend[i];
         if (!p->used) continue;
@@ -1603,6 +1756,28 @@ static void cqm_pc_sink(cqm_mach *mc, void (*fn)(void *ud, const unsigned char *
 }
 static int cqm_pc_rgba(cqm_mach *mc, unsigned char *dst) { return vmp_fb_rgba((vmp_pc *)mc->m, dst); }
 static long cqm_pc_dirty(cqm_mach *mc) { return vmp_fb_dirty((vmp_pc *)mc->m); }
+static long cqm_pc_dirty_bits(cqm_mach *mc, uint64_t *bits, long words) { return vmp_fb_dirty_bits((vmp_pc *)mc->m, bits, words); }
+static int cqm_pc_rgba_rows(cqm_mach *mc, unsigned char *dst, int y0, int y1) { return vmp_fb_rgba_rows((vmp_pc *)mc->m, dst, y0, y1); }
+static void cqm_pc_kick(cqm_mach *mc) {
+    (void)mc;
+    vmp_kick();
+}
+static int cqm_pc_kick_on_fd(cqm_mach *mc, int fd) { return vmp_kick_on_fd((vmp_pc *)mc->m, fd); }
+
+/* Hand due input steps to the guest. The first event after a pause goes at once; a burst keeps
+   the pace the guest was tuned for (one batch per 20 ms: its evdev clients buffer 64 events and
+   drop the rest), however short the turns are. */
+static void cqm_input_turn(vin_dev *kbd, vin_dev *tab) {
+    int64_t now = sy_mono_ns();
+    long before = cqu_in_done();
+    int had;
+    if (cqm_s.in_at && now - cqm_s.in_at < 20000000) return;
+    had = (kbd && kbd->qn > 0) || (tab && tab->qn > 0);
+    cqu_in_tick(kbd, tab, cqm_s.pc->fb_w, cqm_s.pc->fb_h);
+    if (kbd) vin_flush(kbd);
+    if (tab) vin_flush(tab);
+    if (had || cqu_in_done() != before) cqm_s.in_at = now;
+}
 
 /* Serve MCP on standard input/output while running the machine MC; the guest console goes to
    SERIAL_FD (or nowhere). Returns when standard input closes. */
@@ -1618,33 +1793,51 @@ int cqm_serve_mach(cqm_mach *mc, int serial_fd, vin_dev *kbd, vin_dev *tab) {
     cqm_s.agent_ready = cqm_restored;
     cqm_restored = 0;
     mc->set_agent_sink(mc, cqm_on_com2);
+    {
+        const char *e = getenv("CXQ_CHECK_MIRROR");
+        cqm_check_mirror = e && e[0] == '1';
+    }
+    if (mc->kick_on_fd) mc->kick_on_fd(mc, 0); /* a request on stdin ends the guest's turn at once */
     for (;;) {
-        long got;
-        int r;
+        long got, turn = 20;
+        int r, acted = 0;
+        /* a wait on the screen, or input steps not yet due: look again soon (a turn that finds
+           nothing to do costs one KVM_RUN exit) */
+        if (cqm_s.screen_waits > 0 || cqu_in_last() != cqu_in_done()) turn = 2;
         if (!cqm_s.stopped) {
-            r = mc->run(mc, 20);
+            r = mc->run(mc, turn);
             if (r < 0) return r;
             if (r != 0) {
                 cqm_s.stopped = 1;
                 cqm_s.stop_code = r;
             }
         } else {
-            sy_readable(0, 20);
+            sy_readable(0, (int)turn);
         }
         cqm_serial_drain();
         cqs_step(0);   /* live screen viewers (cqscreen), when --vnc / --web is on */
-        cqu_in_tick(kbd, tab, mc->fb_w, mc->fb_h);
-        if (cqu_rec_due() && cqm_grab() == 0) cqu_rec_frame(cqm_s.grab, (int)mc->fb_w, (int)mc->fb_h);
-        if (kbd) vin_flush(kbd);
-        if (tab) vin_flush(tab);
+        cqm_input_turn(kbd, tab);
+        if (cqu_rec_due() && cqm_grab() == 0) {
+            /* with an exact write log an untouched screen is not even hashed */
+            if (cqm_s.grab_full || cqm_s.rec_since == 0 || cqd_pages_since(cqm_s.rec_since) > 0)
+                cqu_rec_frame(cqm_s.grab, (int)mc->fb_w, (int)mc->fb_h);
+            cqm_s.rec_since = cqm_s.grab_since;
+        }
         cqm_lines(&cqm_s.agent, cqm_agent_line);
         while (sy_readable(0, 0) > 0) {
             got = sy_read(0, inbuf, sizeof inbuf);
             if (got == -EINTR) continue;
-            if (got <= 0) return 0;
+            if (got <= 0) {
+                if (cqm_check_mirror)
+                    fprintf(stderr, "cx-qemu: mirror check: %ld partial grabs, %ld mismatches\n", cqm_mirror_grabs, cqm_mirror_bad);
+                return 0;
+            }
             cqm_put(&cqm_s.in, inbuf, got);
             cqm_lines(&cqm_s.in, cqm_message);
+            acted = 1;
         }
+        /* input a request just queued goes to the guest before its next turn, not after it */
+        if (acted) cqm_input_turn(kbd, tab);
         cqm_timeouts();
     }
 }
@@ -1665,6 +1858,13 @@ int cqm_serve(vmp_pc *pc, int serial_fd, vin_dev *kbd, vin_dev *tab) {
     cqm_pcm.set_agent_sink = cqm_pc_sink;
     cqm_pcm.fb_rgba = cqm_pc_rgba;
     cqm_pcm.fb_dirty = cqm_pc_dirty;
+    if (!pc->soft && !pc->whp) {
+        /* KVM accel: the kernel's dirty log is exact, and SIGIO can interrupt KVM_RUN */
+        cqm_pcm.fb_dirty_bits = cqm_pc_dirty_bits;
+        cqm_pcm.fb_rgba_rows = cqm_pc_rgba_rows;
+        cqm_pcm.kick_on_fd = cqm_pc_kick_on_fd;
+    }
+    cqm_pcm.kick = cqm_pc_kick;
     pc->out_fd = -1;
     return cqm_serve_mach(&cqm_pcm, serial_fd, kbd, tab);
 }
