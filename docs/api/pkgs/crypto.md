@@ -1462,7 +1462,7 @@ int cs_tls12_prf(int sha384, const unsigned char *secret, long slen, const char 
 
 PRF(secret, label, seed) = P_hash(secret, label || seed), RFC 5246 sec.5.
 
-[source](../../../pkgs/crypto/tls12.cx#L119)
+[source](../../../pkgs/crypto/tls12.cx#L126)
 
 ### cs_tls12_downgrade
 
@@ -1472,7 +1472,7 @@ int cs_tls12_downgrade(const unsigned char random[32])
 
 RFC 8446 sec.4.1.3: "DOWNGRD" then 01 (the server negotiated 1.2) or 00 (1.1 or below).
 
-[source](../../../pkgs/crypto/tls12.cx#L141)
+[source](../../../pkgs/crypto/tls12.cx#L148)
 
 ### cs_tls12_keylen
 
@@ -1480,7 +1480,7 @@ RFC 8446 sec.4.1.3: "DOWNGRD" then 01 (the server negotiated 1.2) or 00 (1.1 or 
 int cs_tls12_keylen(int suite)
 ```
 
-[source](../../../pkgs/crypto/tls12.cx#L149)
+[source](../../../pkgs/crypto/tls12.cx#L156)
 
 ### cs_tls12_sha384
 
@@ -1488,7 +1488,7 @@ int cs_tls12_keylen(int suite)
 int cs_tls12_sha384(int suite)
 ```
 
-[source](../../../pkgs/crypto/tls12.cx#L155)
+[source](../../../pkgs/crypto/tls12.cx#L162)
 
 ### cs_tls12_record_seal
 
@@ -1499,7 +1499,7 @@ long cs_tls12_record_seal(cs_tls12_keys *k, int type, const unsigned char *in, l
 One record of TYPE (20..23) carrying IN[0..n): header, explicit nonce, ciphertext, tag.  The explicit
 nonce is the sequence number, so a (key, nonce) pair is never repeated.
 
-[source](../../../pkgs/crypto/tls12.cx#L189)
+[source](../../../pkgs/crypto/tls12.cx#L196)
 
 ### cs_tls12_record_open
 
@@ -1509,7 +1509,7 @@ int cs_tls12_record_open(cs_tls12_keys *k, const unsigned char *rec, long rlen, 
 
 0 with the plaintext in OUT, -EBADMSG for a forged record.  Nothing is written before the tag checks.
 
-[source](../../../pkgs/crypto/tls12.cx#L219)
+[source](../../../pkgs/crypto/tls12.cx#L226)
 
 ### cs_tls12_cert_begin
 
@@ -1517,7 +1517,7 @@ int cs_tls12_record_open(cs_tls12_keys *k, const unsigned char *rec, long rlen, 
 int cs_tls12_cert_begin(cs_tls12_cert_iter *it, const unsigned char *body, long n)
 ```
 
-[source](../../../pkgs/crypto/tls12.cx#L252)
+[source](../../../pkgs/crypto/tls12.cx#L259)
 
 ### cs_tls12_cert_next
 
@@ -1527,7 +1527,7 @@ int cs_tls12_cert_next(cs_tls12_cert_iter *it, const unsigned char **der, long *
 
 0 with *der set, 1 at the end of the chain, negative for a malformed one.
 
-[source](../../../pkgs/crypto/tls12.cx#L263)
+[source](../../../pkgs/crypto/tls12.cx#L270)
 
 ### cs_tls12_client_begin
 
@@ -1535,7 +1535,7 @@ int cs_tls12_cert_next(cs_tls12_cert_iter *it, const unsigned char **der, long *
 int cs_tls12_client_begin(cs_tls12_client *c, const unsigned char *hello, long hellolen, const cs_x509_identity *peer, long now, const unsigned char *alpn, long alpnlen)
 ```
 
-[source](../../../pkgs/crypto/tls12.cx#L341)
+[source](../../../pkgs/crypto/tls12.cx#L348)
 
 ### cs_tls12_check_ske_sig
 
@@ -1545,7 +1545,7 @@ int cs_tls12_check_ske_sig(const cs_x509 *leaf, int sigalg, const unsigned char 
 
 The ServerKeyExchange signature over client_random || server_random || params (RFC 8422 sec.5.4).
 
-[source](../../../pkgs/crypto/tls12.cx#L449)
+[source](../../../pkgs/crypto/tls12.cx#L458)
 
 ### cs_tls12_client_recv
 
@@ -1556,7 +1556,7 @@ int cs_tls12_client_recv(cs_tls12_client *c, const unsigned char *msg, long n)
 One complete handshake message, header included: 0 accepted, 1 after ServerHelloDone (call
 cs_tls12_client_flight), a negative errno failed (and the client stays failed).
 
-[source](../../../pkgs/crypto/tls12.cx#L550)
+[source](../../../pkgs/crypto/tls12.cx#L559)
 
 ### cs_tls12_client_flight
 
@@ -1569,7 +1569,7 @@ secp256r1 scalar (a seed outside [1, n-1] is refused; the caller draws again).  
 messages to send in plaintext records to OUT and returns their length; derives the master secret and
 both key sets and leaves the client Finished message in c->fin_msg.
 
-[source](../../../pkgs/crypto/tls12.cx#L567)
+[source](../../../pkgs/crypto/tls12.cx#L576)
 
 ### cs_tls12_client_ccs
 
@@ -1577,7 +1577,18 @@ both key sets and leaves the client Finished message in c->fin_msg.
 int cs_tls12_client_ccs(cs_tls12_client *c)
 ```
 
-[source](../../../pkgs/crypto/tls12.cx#L625)
+[source](../../../pkgs/crypto/tls12.cx#L634)
+
+### cs_tls12_client_post_handshake
+
+```c
+int cs_tls12_client_post_handshake(const unsigned char *msg, long n)
+```
+
+MSG (N bytes) is a handshake message that arrived after both Finished messages.  This client
+never renegotiates and never takes tickets, so every one of them ends the connection.
+
+[source](../../../pkgs/crypto/tls12.cx#L643)
 
 ### cs_tls12_client_alpn
 
@@ -1585,7 +1596,7 @@ int cs_tls12_client_ccs(cs_tls12_client *c)
 long cs_tls12_client_alpn(const cs_tls12_client *c, const unsigned char **name)
 ```
 
-[source](../../../pkgs/crypto/tls12.cx#L632)
+[source](../../../pkgs/crypto/tls12.cx#L648)
 
 ### Constants and types
 

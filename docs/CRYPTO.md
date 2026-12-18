@@ -56,9 +56,17 @@ suites, then ECDHE-ECDSA/ECDHE-RSA with AES-128/256-GCM, extended master secret,
 renegotiation_info, and only the groups (x25519, secp256r1) and signature algorithms both versions
 can complete. The ServerKeyExchange key exchange uses the constant-time `p256ct` for secp256r1.
 A 1.2 ServerHello carrying the RFC 8446 downgrade sentinel, or one after a HelloRetryRequest, is
-refused. Tests: `check-crypto-tls12.cx` (PRF vectors, GCM records, the hello, the ServerHello
-rules) and `pkgs/http/check-https-tls12.cx` (live, against the in-tree 1.2-only peer); interop
-against openssl `s_server -tls1_2` was checked by hand when it landed.
+refused. The 1.2 path is narrow on purpose:
+- no resumption: the session id is empty, no ticket is offered, and an unsolicited session_ticket is refused;
+- no renegotiation: any handshake message after Finished is `CS_TLS12_ERR_RENEGOTIATION`, `HC_ETLS_RENEG` in httpc;
+- EMS is offered and preferred, but not required;
+- ServerKeyExchange signatures must use SHA-256 or better (no SHA-1, MD5 or SHA-224);
+- the server's share must be a P-256 point on the curve, and an x25519 share whose secret is all zero is refused;
+- only the four ECDHE AES-GCM suites are accepted (no CBC, static RSA, 3DES, RC4 or ChaCha20).
+
+Tests: `check-crypto-tls12.cx` (PRF vectors, GCM records, the hello, the ServerHello rules and the
+rules above) and `pkgs/http/check-https-tls12.cx` (live, against the in-tree 1.2-only peer).
+`pkgs/http/interop/check-tls-interop-openssl.cx` checks interop against openssl `s_server -tls1_2`.
 
 ## Still open
 

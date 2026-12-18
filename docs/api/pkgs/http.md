@@ -9,7 +9,7 @@ Guide: [`pkgs/http/README.md`](../../../pkgs/http/README.md)
 | [`http.h2client`](#httph2client) | `#pragma cx use http.h2client` | 0.1.0 | mem.bytes,mem.heap,net.hpack,net.h2frame,http.httperr | `pkgs/http/check-h2client.cx` | RFC 9113 HTTP/2 client connection: streams, flow control, GOAWAY, DoS caps (no I/O) |
 | [`http.hcclock`](#httphcclock) | `#pragma cx use http.hcclock` | 0.1.2 | - | `pkgs/http/check-hcclock.cx` | The http package's one entry to time and blocking waits (fixture clock seam) |
 | [`http.httpc`](#httphttpc) | `#pragma cx use http.httpc` | 0.11.1 | http.hcclock,http.httperr,http.httpurl,http.x509chain,http.tlsconn,crypto.x509,crypto.sha256,http.h2client | `pkgs/http/check-httpc.cx` | HTTP/1.1 + HTTPS client (chunked, streaming, timeouts); pool speaks HTTP/2 |
-| [`http.httperr`](#httphttperr) | `#pragma cx use http.httperr` | 0.1.6 | - | - | Unified HTTP/TLS error codes and strerror |
+| [`http.httperr`](#httphttperr) | `#pragma cx use http.httperr` | 0.1.7 | - | - | Unified HTTP/TLS error codes and strerror |
 | [`http.https`](#httphttps) | `#pragma cx use http.https` | 0.2.1 | http.httpc,crypto.sha256 | `pkgs/http/check-https.cx` | Pinned one-shot HTTPS GET over http.httpc |
 | [`http.httpsse`](#httphttpsse) | `#pragma cx use http.httpsse` | 0.1.0 | http.httperr | `pkgs/http/check-httpsse.cx` | Incremental Server-Sent Events (SSE) parser |
 | [`http.httpurl`](#httphttpurl) | `#pragma cx use http.httpurl` | 0.1.0 | http.httperr | `pkgs/http/check-httpurl.cx` | Strict HTTP/HTTPS URL parser |
@@ -529,7 +529,7 @@ Unified HTTP/TLS error codes and strerror
 const char *hc_strerror(int code)
 ```
 
-[source](../../../pkgs/http/httperr.cx#L43)
+[source](../../../pkgs/http/httperr.cx#L46)
 
 ### Constants and types
 
@@ -565,6 +565,7 @@ const char *hc_strerror(int code)
 | `HC_EH2FLOW` | const | `HC_EH2FLOW = -29` |  |
 | `HC_EH2REFUSED` | const | `HC_EH2REFUSED = -30` |  |
 | `HC_ETRUST_SYSTEM` | const | `HC_ETRUST_SYSTEM = -31` |  |
+| `HC_ETLS_RENEG` | const | `HC_ETLS_RENEG = -32` |  |
 
 ## http.https
 
@@ -854,7 +855,7 @@ Returns >0 bytes read, 0 on clean close_notify/EOF, or negative HC_* error.
 void hc_tls_close(HcTlsConn *tc)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L716)
+[source](../../../pkgs/http/tlsconn.cx#L723)
 
 ### hc_io_budget_phase
 
@@ -862,7 +863,7 @@ void hc_tls_close(HcTlsConn *tc)
 int hc_io_budget_phase(HcIoBudget *b, long phase_ms, int phase_timeout)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L763)
+[source](../../../pkgs/http/tlsconn.cx#L770)
 
 ### hc_io_budget_tick
 
@@ -870,7 +871,7 @@ int hc_io_budget_phase(HcIoBudget *b, long phase_ms, int phase_timeout)
 int hc_io_budget_tick(HcIoBudget *b, int progressed)
 ```
 
-[source](../../../pkgs/http/tlsconn.cx#L785)
+[source](../../../pkgs/http/tlsconn.cx#L792)
 
 ### hc_tls_idle
 
@@ -880,7 +881,7 @@ int hc_tls_idle(const HcTlsConn *tc)
 
 1 when the connection is open and holds no unread plaintext: safe to idle in a pool.
 
-[source](../../../pkgs/http/tlsconn.cx#L790)
+[source](../../../pkgs/http/tlsconn.cx#L797)
 
 ### hc_tls_discard
 
@@ -890,7 +891,7 @@ void hc_tls_discard(HcTlsConn *tc)
 
 Destroy local state without touching the borrowed descriptor or the wire.
 
-[source](../../../pkgs/http/tlsconn.cx#L795)
+[source](../../../pkgs/http/tlsconn.cx#L802)
 
 ### hc_tls_write_until
 
@@ -901,7 +902,7 @@ int hc_tls_write_until(HcTlsConn *tc, const void *buf, long n, HcIoBudget *b)
 Send application data on a borrowed nonblocking, authenticated connection.
 A transport/record failure discards the context, not the caller's FD.
 
-[source](../../../pkgs/http/tlsconn.cx#L825)
+[source](../../../pkgs/http/tlsconn.cx#L832)
 
 ### hc_tls_read_until
 
@@ -911,7 +912,7 @@ long hc_tls_read_until(HcTlsConn *tc, void *buf, long cap, HcIoBudget *b)
 
 Cached plaintext and control records do not renew the receive gate.
 
-[source](../../../pkgs/http/tlsconn.cx#L874)
+[source](../../../pkgs/http/tlsconn.cx#L881)
 
 ### Constants and types
 
