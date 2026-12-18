@@ -8,7 +8,8 @@ server that speaks 1.3 always negotiates 1.3; only a server that answers with a 
 gets 1.2, with the same certificate chain verification. A 1.2 ServerHello carrying the RFC 8446
 downgrade sentinel is refused, so a 1.3 server cannot be talked down. There is no switch that forces
 1.2. `hc_tls_version` reports what was negotiated.
-The API reference is generated in `docs/api/pkgs/http.md`.
+The API reference is published at openc99.com/docs (`cx tools/gen-api-docs.cx -- --write` writes
+it locally to `docs/api/pkgs/http.md`).
 
 ## Known issues, fixed
 
