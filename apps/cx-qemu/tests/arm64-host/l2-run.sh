@@ -11,9 +11,9 @@ rc=0
   --trace-mmio 200 --append "earlycon=pl011,mmio32,0x9000000 console=ttyAMA0 ignore_loglevel panic=-1" \
   > /tmp/l2-serial.log 2> /tmp/l2-err.log || rc=$?
 echo "--- cx-qemu stderr (head)"
-head -n 130 /tmp/l2-err.log
+grep -v "^mmio [rw] 0xa00" /tmp/l2-err.log | head -n 100
 echo "--- L2 console (devices)"
-grep -i -E 'amba|pl011|pl031|ttyAMA|serial|uart|console|virtio|vda|rtc|gic|arch_timer|psci|defer|clk|error|fail' /tmp/l2-serial.log | head -n 80
+grep -i -E 'amba|pl0|primecell|9000000|9010000|resource|ttyAMA|serial|uart|console|virtio|vda|rtc|defer|clk|error|fail|OF:' /tmp/l2-serial.log | head -n 80
 echo "--- L2 markers"
 grep CXQEMU-A64 /tmp/l2-serial.log
 echo "--- L2 console (tail)"
