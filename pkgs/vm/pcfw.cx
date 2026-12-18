@@ -1,0 +1,811 @@
+#pragma cx module pcfw
+/* pkgs/vm/pcfw.cx -- the firmware-booted PC (vm.pcfw): what a UEFI firmware and an ACPI operating
+ * system need on top of the bare machine of vm.pc. Pure .cx.
+ *
+ * vm.pc boots a Linux kernel directly and gives it a serial port and a clock. An operating
+ * system that boots through firmware (Windows always, Linux optionally) expects a PC: a firmware
+ * image under 4 GiB that runs from the reset vector, a PCI bus to find devices on, ACPI tables
+ * that describe the fixed hardware, and the timers ACPI names. This module layers that on a
+ * vmp_pc through its ext_pio / ext_mmio / ext_tick hooks:
+ *
+ *   - the firmware image (EDK2 OVMF, guest data, never part of cx-qemu itself: plan decision D2)
+ *     mapped read-only so that it ends at 4 GiB; the vCPU starts at the reset vector
+ *   - a PCI bus (vm.pci) with the three functions OVMF's platform code looks for: the host
+ *     bridge at 00:00.0 (8086:1237), the ISA bridge at 00:01.0 (8086:7000) and the power
+ *     management function at 00:01.3 (8086:7113) whose PMBA register (0x40) places the ACPI
+ *     block and whose PMREGMISC bit 0 (0x80) enables it; other devices are added by the caller
+ *   - the ACPI PM block: PM1 status/enable (+0), PM1 control (+4: SLP_TYP 5 with SLP_EN powers
+ *     off), the 3.579545 MHz PM timer (+8, 32 bits) and the SCI on interrupt line 9
+ *   - the MC146818 real-time clock with a settable date, the periodic interrupt (IRQ 8, rates
+ *     2 Hz .. 8192 Hz, ticks the guest did not acknowledge in time are replayed) and the
+ *     update-ended interrupt; CMOS bytes for the memory size
+ *   - the firmware-configuration device (vm.fwcfg) with the memory map ("etc/e820"), the CPU
+ *     count, the ACPI tables and their loader script (vm.acpi), and optionally a Linux kernel,
+ *     initrd and command line for the firmware to boot without a disk
+ *   - port 0x402: the firmware's debug console (reads 0xe9, writes go to dbg_fd), port 0x92
+ *     (fast A20, always on)
+ *
+ * The 82441FX/PIIX register subset comes from the Intel 82371AB (PIIX4) and 82441FX data sheets,
+ * the RTC from the MC146818A data sheet, the PM block from ACPI 6.5 section 4.8; what OVMF reads
+ * was checked against the EDK2 sources (BSD-2-Clause-Patent). No QEMU code (cx-qemu plan 7.5).
+ *
+ *   int  vmf_create(vmf_fw *fw, vmp_pc *pc, const unsigned char *rom, long rom_n)
+ *        PC must come from vmp_create_low(.., VMF_LOW_MAX_MB): the PCI window starts at 2 GiB.
+ *   int  vmf_add_pci(vmf_fw *fw, pci_dev *d, int slot)       a device at 00:SLOT.0 (slot >= 3)
+ *   void vmf_pci_irq(vmf_fw *fw, pci_dev *d, int level)      drive the device's INTA line
+ *   int  vmf_display(vmf_fw *fw, uint32_t w, uint32_t h)     display adapter at 00:02.0
+ *   int  vmf_set_kernel(vmf_fw *fw, kernel, kn, initrd, in, cmdline)   firmware boots this kernel
+ *   int  vmf_start(vmf_fw *fw)                               publish tables, reset the vCPU
+ *   void vmf_power_button(vmf_fw *fw)                        ask the guest OS to shut down
+ *   void vmf_destroy(vmf_fw *fw)
+ * Then run the machine with vmp_run (vm.pc). */
+#pragma cx use vm.pc
+#pragma cx use vm.kvm
+#pragma cx use vm.x86
+#pragma cx use vm.pci
+#pragma cx use vm.fwcfg
+#pragma cx use vm.acpi
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.heap
+
+enum { VMF_LOW_MAX_MB = 2048, VMF_ROM_SLOT = 3, VMF_SLOT_FIRST = 4 };
+#define VMF_PCI32_LO 0x80000000u
+#define VMF_PCI32_HI 0xfbffffffu
+#define VMF_PM_HZ 3579545LL
+
+typedef struct vmf_rtc {
+    unsigned char idx;
+    unsigned char ram[128];
+    int64_t offset_s;     /* guest clock = host UTC + offset_s */
+    int64_t pf_next;      /* host time (ns) of the next periodic tick, 0 = off */
+    int64_t pf_period;    /* ns */
+    long pf_missed;       /* periodic ticks waiting for the guest to read register C */
+    int64_t uf_last;      /* guest second the update-ended flag was last raised for */
+    unsigned char c;      /* register C flags */
+    int irq;              /* level on IRQ 8 */
+} vmf_rtc;
+
+typedef struct vmf_pm {
+    uint32_t base;        /* I/O base from PMBA, 0 = disabled */
+    uint32_t sts, en, cnt;
+    int64_t t0;           /* host time (ns) the PM timer counts from */
+    int msb;              /* last seen bit 31 of the timer */
+    int sci;              /* level on the SCI line */
+} vmf_pm;
+
+typedef struct vmf_fw {
+    vmp_pc *pc;
+    pci_bus bus;
+    pci_dev host, isa, pmf;
+    fwc_dev cfg;
+    vmf_rtc rtc;
+    vmf_pm pm;
+    unsigned char *rom;   /* host copy of the firmware image */
+    long rom_n;
+    int dbg_fd;           /* firmware debug console output, -1 = dropped */
+    int ncpu;
+    ac_out acpi;
+    unsigned char e820[20 * 8];
+    long e820_n;
+    unsigned char cpus[2];
+    unsigned char k_setup_n[4], k_kernel_n[4], k_initrd_n[4], k_cmd_n[4];
+    char k_cmd[2048];
+    int next_slot;        /* next free KVM memory slot for device BARs */
+    int started;
+    pci_dev vga;          /* the display adapter (vmf_display) */
+    uint16_t dispi[16];   /* its mode registers */
+    unsigned char edid[128];
+    uint64_t vga_at;      /* where the framebuffer BAR is mapped now, 0 = nowhere */
+    int vga_soft_fixed;   /* software CPU: the framebuffer is mapped and cannot move */
+} vmf_fw;
+
+enum { VMF_VGA_VRAM = 16 << 20 };
+
+/* ---- the clock ---- */
+
+static int vmf_bcd(vmf_rtc *r, int v) { return (r->ram[0x0b] & 4) ? v : ((v / 10) << 4) | (v % 10); }
+
+static int vmf_unbcd(vmf_rtc *r, int v) { return (r->ram[0x0b] & 4) ? v : ((v >> 4) & 15) * 10 + (v & 15); }
+
+/* seconds since 1970 -> f[0..6] = second, minute, hour, weekday (1 = Sunday), day, month, year */
+static void vmf_civil(int64_t t, int *f) {
+    int64_t days = t / 86400, sod = t % 86400, y, era, doe, yoe, doy, mp, d, m;
+    if (sod < 0) {
+        sod += 86400;
+        days--;
+    }
+    f[0] = (int)(sod % 60);
+    f[1] = (int)(sod / 60 % 60);
+    f[2] = (int)(sod / 3600);
+    f[3] = (int)(((days % 7) + 11) % 7) + 1;
+    days += 719468;
+    era = days / 146097;
+    doe = days - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = yoe + era * 400;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) y++;
+    f[4] = (int)d;
+    f[5] = (int)m;
+    f[6] = (int)y;
+}
+
+/* the inverse of vmf_civil (the weekday is ignored) */
+static int64_t vmf_epoch(const int *f) {
+    int64_t y = f[6], m = f[5], d = f[4], era, yoe, doy, doe;
+    if (m <= 2) y--;
+    era = y / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (era * 146097 + doe - 719468) * 86400 + (int64_t)f[2] * 3600 + (int64_t)f[1] * 60 + f[0];
+}
+
+static int64_t vmf_rtc_now(vmf_rtc *r) { return (int64_t)sy_wall_s() + r->offset_s; }
+
+static void vmf_rtc_line(vmf_fw *fw) {
+    vmf_rtc *r = &fw->rtc;
+    int lvl = (r->c & 0x80) != 0;
+    if (lvl != r->irq) {
+        r->irq = lvl;
+        vmp_gsi(fw->pc, 8, lvl);
+    }
+}
+
+/* register A or B changed: recompute the periodic rate and the tick the machine needs */
+static void vmf_rtc_rate(vmf_fw *fw) {
+    vmf_rtc *r = &fw->rtc;
+    int rs = r->ram[0x0a] & 15;
+    int64_t period = 0;
+    if (rs) {
+        if (rs <= 2) rs += 7;
+        period = 1000000000LL / (32768 >> (rs - 1));
+    }
+    if (period != r->pf_period) {
+        r->pf_period = period;
+        r->pf_next = period ? sy_mono_ns() + period : 0;
+        r->pf_missed = 0;
+    }
+    if (period && (r->ram[0x0b] & 0x40)) vmp_tick_period(fw->pc, (long)(period / 1000));
+    else vmp_tick_period(fw->pc, 20000);
+}
+
+static void vmf_rtc_tick(vmf_fw *fw, int64_t now) {
+    vmf_rtc *r = &fw->rtc;
+    if (r->pf_period && now >= r->pf_next) {
+        int64_t late = (now - r->pf_next) / r->pf_period;
+        r->pf_next += (late + 1) * r->pf_period;
+        if (r->ram[0x0b] & 0x40) {
+            /* ticks the guest could not see yet are delivered after it acknowledges this one */
+            if (r->c & 0x40) r->pf_missed += late + 1;
+            else r->pf_missed += late;
+            if (r->pf_missed > 1000) r->pf_missed = 1000;
+            r->c |= 0xc0;
+        } else {
+            r->c |= 0x40;
+        }
+    }
+    if (r->ram[0x0b] & 0x10) {
+        int64_t s = vmf_rtc_now(r);
+        if (s != r->uf_last) {
+            r->uf_last = s;
+            r->c |= 0x90;
+        }
+    }
+    vmf_rtc_line(fw);
+}
+
+static int vmf_rtc_read(vmf_fw *fw) {
+    vmf_rtc *r = &fw->rtc;
+    int f[7], idx = r->idx, v;
+    if (idx <= 9 || idx == 0x32) {
+        vmf_civil(vmf_rtc_now(r), f);
+        switch (idx) {
+        case 0x00: return vmf_bcd(r, f[0]);
+        case 0x02: return vmf_bcd(r, f[1]);
+        case 0x04: return vmf_bcd(r, f[2]);
+        case 0x06: return vmf_bcd(r, f[3]);
+        case 0x07: return vmf_bcd(r, f[4]);
+        case 0x08: return vmf_bcd(r, f[5]);
+        case 0x09: return vmf_bcd(r, f[6] % 100);
+        case 0x32: return vmf_bcd(r, f[6] / 100);
+        default: return r->ram[idx]; /* alarm bytes */
+        }
+    }
+    if (idx == 0x0a) return r->ram[0x0a] & 0x7f; /* an update is never in progress */
+    if (idx == 0x0c) {
+        v = r->c;
+        r->c = 0;
+        if (r->pf_missed > 0 && (r->ram[0x0b] & 0x40)) {
+            r->pf_missed--;
+            r->c = 0xc0;
+        }
+        /* the line drops and, for a replayed tick, rises again: an edge for the controller */
+        if (r->irq) {
+            r->irq = 0;
+            vmp_gsi(fw->pc, 8, 0);
+        }
+        vmf_rtc_line(fw);
+        return v;
+    }
+    if (idx == 0x0d) return 0x80;
+    return r->ram[idx];
+}
+
+static void vmf_rtc_write(vmf_fw *fw, int v) {
+    vmf_rtc *r = &fw->rtc;
+    int f[7], idx = r->idx;
+    if ((idx <= 9 && !(idx & 1)) || idx == 7 || idx == 8 || idx == 9 || idx == 0x32) {
+        int64_t now = vmf_rtc_now(r);
+        vmf_civil(now, f);
+        switch (idx) {
+        case 0x00: f[0] = vmf_unbcd(r, v); break;
+        case 0x02: f[1] = vmf_unbcd(r, v); break;
+        case 0x04: f[2] = vmf_unbcd(r, v & 0x7f); break;
+        case 0x07: f[4] = vmf_unbcd(r, v); break;
+        case 0x08: f[5] = vmf_unbcd(r, v); break;
+        case 0x09: f[6] = f[6] / 100 * 100 + vmf_unbcd(r, v); break;
+        case 0x32: f[6] = vmf_unbcd(r, v) * 100 + f[6] % 100; break;
+        default: return; /* weekday follows the date */
+        }
+        if (f[0] > 59 || f[1] > 59 || f[2] > 23 || f[4] < 1 || f[4] > 31 || f[5] < 1 || f[5] > 12) return;
+        r->offset_s += vmf_epoch(f) - now;
+        return;
+    }
+    if (idx == 0x0c || idx == 0x0d) return;
+    r->ram[idx] = (unsigned char)v;
+    if (idx == 0x0a || idx == 0x0b) vmf_rtc_rate(fw);
+}
+
+/* ---- ACPI power management block ---- */
+
+static uint32_t vmf_pm_timer(vmf_fw *fw, int64_t now) {
+    int64_t ns = now - fw->pm.t0;
+    return (uint32_t)((ns / 1000000000LL) * VMF_PM_HZ + ((ns % 1000000000LL) * VMF_PM_HZ) / 1000000000LL);
+}
+
+static void vmf_pm_line(vmf_fw *fw) {
+    vmf_pm *p = &fw->pm;
+    int lvl = (p->sts & p->en & 0x0521) != 0; /* timer, global, power button, RTC */
+    if (lvl != p->sci) {
+        p->sci = lvl;
+        vmp_gsi(fw->pc, 9, lvl);
+    }
+}
+
+static void vmf_pm_tick(vmf_fw *fw, int64_t now) {
+    int msb = (int)(vmf_pm_timer(fw, now) >> 31);
+    if (msb != fw->pm.msb) {
+        fw->pm.msb = msb;
+        fw->pm.sts |= 1; /* TMR_STS: the top bit of the timer changed */
+        vmf_pm_line(fw);
+    }
+}
+
+/* one access to the PM block; 1 handled, 3 handled and the guest powered off */
+static int vmf_pm_io(vmf_fw *fw, int off, int out, unsigned char *d, int size) {
+    vmf_pm *p = &fw->pm;
+    uint32_t v = 0;
+    int i;
+    if (out)
+        for (i = 0; i < size; i++) v |= (uint32_t)d[i] << (8 * i);
+    if (off < 4) {
+        /* PM1 status (bytes 0-1, write 1 to clear) and enable (bytes 2-3) */
+        uint32_t reg = p->sts | (p->en << 16);
+        if (!out) {
+            reg >>= 8 * off;
+            for (i = 0; i < size; i++) d[i] = (unsigned char)(reg >> (8 * i));
+            return 1;
+        }
+        for (i = 0; i < size; i++) {
+            int b = off + i;
+            uint32_t byte = (v >> (8 * i)) & 0xff;
+            if (b < 2) p->sts &= ~(byte << (8 * b));
+            else if (b < 4) p->en = (p->en & ~(0xffu << (8 * (b - 2)))) | (byte << (8 * (b - 2)));
+        }
+        vmf_pm_line(fw);
+        return 1;
+    }
+    if (off >= 4 && off < 6) {
+        if (!out) {
+            uint32_t reg = (p->cnt | 1) >> (8 * (off - 4)); /* SCI_EN reads 1: ACPI mode */
+            for (i = 0; i < size && off - 4 + i < 2; i++) d[i] = (unsigned char)(reg >> (8 * i));
+            return 1;
+        }
+        for (i = 0; i < size && off - 4 + i < 2; i++) {
+            int b = off - 4 + i;
+            p->cnt = (p->cnt & ~(0xffu << (8 * b))) | (((v >> (8 * i)) & 0xff) << (8 * b));
+        }
+        if (p->cnt & 0x2000) { /* SLP_EN */
+            int typ = (int)((p->cnt >> 10) & 7);
+            p->cnt &= ~0x2000u;
+            if (typ == 5) return 3;
+        }
+        return 1;
+    }
+    if (off >= 8 && off < 12) {
+        if (!out) {
+            uint32_t t = vmf_pm_timer(fw, sy_mono_ns()) >> (8 * (off - 8));
+            for (i = 0; i < size; i++) d[i] = (unsigned char)(t >> (8 * i));
+        }
+        return 1;
+    }
+    if (!out) memset(d, 0, (size_t)size);
+    return 1;
+}
+
+/* the power-management function's configuration changed: PMBA (0x40) and PMREGMISC (0x80) */
+static void vmf_pmf_cfg(void *ud, int off, int len) {
+    vmf_fw *fw = (vmf_fw *)ud;
+    uint32_t base = ((uint32_t)fw->pmf.cfg[0x40] | ((uint32_t)fw->pmf.cfg[0x41] << 8)) & 0xffc0u;
+    (void)off;
+    (void)len;
+    fw->pm.base = (fw->pmf.cfg[0x80] & 1) ? base : 0;
+}
+
+/* ---- hooks ---- */
+
+static int vmf_pio(void *ud, int port, int out, unsigned char *d, int size) {
+    vmf_fw *fw = (vmf_fw *)ud;
+    if (port == 0x402) {
+        if (out) {
+            if (fw->dbg_fd >= 0) sy_write_all(fw->dbg_fd, d, 1);
+        } else {
+            d[0] = 0xe9;
+        }
+        return 1;
+    }
+    if (port >= 0x510 && port < 0x51c) return fwc_pio(&fw->cfg, port, out, d, size);
+    if (port == 0x70) {
+        if (out) fw->rtc.idx = (unsigned char)(d[0] & 0x7f);
+        else d[0] = 0xff;
+        return 1;
+    }
+    if (port == 0x71) {
+        if (out) vmf_rtc_write(fw, d[0]);
+        else d[0] = (unsigned char)vmf_rtc_read(fw);
+        return 1;
+    }
+    if (port == 0x92) {
+        if (!out) d[0] = 0x02;
+        return 1;
+    }
+    if (port == 0xb2 || port == 0xb3) { /* APM control/status: no system-management mode here */
+        if (!out) d[0] = 0;
+        return 1;
+    }
+    if (fw->pm.base && (uint32_t)port >= fw->pm.base && (uint32_t)port < fw->pm.base + 0x40)
+        return vmf_pm_io(fw, port - (int)fw->pm.base, out, d, size);
+    if (pci_pio(&fw->bus, port, out, d, size)) return 1;
+    return 0;
+}
+
+static int vmf_mmio(void *ud, uint64_t a, int len, int wr, unsigned char *md) {
+    vmf_fw *fw = (vmf_fw *)ud;
+    if (pci_mmio(&fw->bus, a, len, wr, md)) return 1;
+    /* writes to the read-only firmware image are dropped (it then reads as ROM, not flash) */
+    if (a >= 0x100000000ULL - (uint64_t)fw->rom_n && a < 0x100000000ULL) {
+        if (!wr) memcpy(md, fw->rom + (a - (0x100000000ULL - (uint64_t)fw->rom_n)), (size_t)(len > 8 ? 8 : len));
+        return 1;
+    }
+    return 0;
+}
+
+static void vmf_tick(void *ud) {
+    vmf_fw *fw = (vmf_fw *)ud;
+    int64_t now = sy_mono_ns();
+    vmf_rtc_tick(fw, now);
+    vmf_pm_tick(fw, now);
+}
+
+static unsigned char *vmf_cfg_mem(void *ud, uint64_t gpa, uint64_t n) { return vmp_gpa(((vmf_fw *)ud)->pc, gpa, n); }
+
+static void vmf_le32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void vmf_le64(unsigned char *p, uint64_t v) {
+    vmf_le32(p, (uint32_t)v);
+    vmf_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void vmf_e820_add(vmf_fw *fw, uint64_t addr, uint64_t n, uint32_t type) {
+    unsigned char *e = fw->e820 + fw->e820_n;
+    if (fw->e820_n + 20 > (long)sizeof fw->e820) return;
+    vmf_le64(e, addr);
+    vmf_le64(e + 8, n);
+    vmf_le32(e + 16, type);
+    fw->e820_n += 20;
+}
+
+/* (Re)build the ACPI tables: called when the firmware selects the loader script, by which time
+   it has assigned every BAR, so a 64-bit window can cover the BARs it put above 4 GiB. */
+static int vmf_acpi(vmf_fw *fw) {
+    ac_cfg c;
+    ac_out o;
+    uint64_t lo = ~0ULL, hi = 0, top;
+    int i, k, r;
+    memset(&c, 0, sizeof c);
+    c.ncpu = fw->ncpu;
+    c.pm_base = fw->pm.base ? fw->pm.base : 0xb000;
+    c.sci_irq = 9;
+    c.io_lo = 0xc000;
+    c.io_hi = 0xffff;
+    c.mem32_lo = VMF_PCI32_LO;
+    c.mem32_hi = VMF_PCI32_HI;
+    for (i = 0; i < fw->bus.nfn; i++) {
+        pci_dev *d = fw->bus.fn[i];
+        for (k = 0; k < PCI_NBAR; k++) {
+            if (d->bar_at[k] < 0x100000000ULL) continue;
+            if (d->bar_at[k] < lo) lo = d->bar_at[k];
+            if (d->bar_at[k] + d->bar_size[k] > hi) hi = d->bar_at[k] + d->bar_size[k];
+        }
+    }
+    /* always present, so the table size does not depend on where the BARs went: the BARs found
+       above 4 GiB rounded out to whole GiB, or 32 GiB above the RAM when there are none */
+    top = (0x100000000ULL + fw->pc->ram_high + 0x3fffffffULL) & ~0x3fffffffULL;
+    if (hi > lo) {
+        c.mem64_lo = lo & ~0x3fffffffULL;
+        c.mem64_hi = ((hi + 0x3fffffffULL) & ~0x3fffffffULL) - 1;
+    } else {
+        c.mem64_lo = top;
+        c.mem64_hi = top + (32ULL << 30) - 1;
+    }
+    c.com1 = 1;
+    c.com2 = 1;
+    c.ps2 = 0;
+    c.pci_gsi = 16;
+    c.ioapic_addr = 0xfec00000u;
+    c.lapic_addr = 0xfee00000u;
+    c.irq0_gsi = 2;
+    r = ac_build(&c, &o);
+    if (r < 0) return r;
+    ac_free(&fw->acpi);
+    fw->acpi = o;
+    return 0;
+}
+
+static void vmf_on_select(void *ud, int key) {
+    vmf_fw *fw = (vmf_fw *)ud;
+    int i;
+    for (i = 0; i < fw->cfg.nit; i++) {
+        if (fw->cfg.it[i].key != key || strcmp(fw->cfg.it[i].name, AC_F_LOADER)) continue;
+        if (vmf_acpi(fw) == 0) {
+            fwc_set_file(&fw->cfg, AC_F_TABLES, fw->acpi.tables, fw->acpi.tables_n);
+            fwc_set_file(&fw->cfg, AC_F_RSDP, fw->acpi.rsdp, 36);
+            fwc_set_file(&fw->cfg, AC_F_LOADER, fw->acpi.loader, fw->acpi.loader_n);
+        }
+    }
+}
+
+static void vmf_rom_free(vmf_fw *fw) {
+    if (!fw->rom) return;
+    if (fw->pc && fw->pc->soft) mm_free(fw->rom);
+    else vmk_unmap(fw->rom, fw->rom_n);
+    fw->rom = 0;
+}
+
+/* Layer the firmware platform on PC with the firmware image ROM (ROM_N bytes: a multiple of
+   4096, at most 16 MiB; copied). 0 or -errno. */
+int vmf_create(vmf_fw *fw, vmp_pc *pc, const unsigned char *rom, long rom_n) {
+    int r;
+    if (!fw || !pc || !rom || rom_n < 4096 || rom_n > (16L << 20) || (rom_n & 4095)) return -EINVAL;
+    if (pc->ram_low > ((uint64_t)VMF_LOW_MAX_MB << 20)) return -EINVAL;
+    memset(fw, 0, sizeof *fw);
+    fw->pc = pc;
+    fw->dbg_fd = -1;
+    fw->ncpu = 1;
+    fw->next_slot = VMF_SLOT_FIRST;
+    if (pc->soft) {
+        fw->rom = (unsigned char *)mm_zalloc(rom_n);
+        r = fw->rom ? 0 : -ENOMEM;
+    } else {
+        r = vmk_mem_alloc(rom_n, &fw->rom);
+    }
+    if (r < 0) return r;
+    fw->rom_n = rom_n;
+    memcpy(fw->rom, rom, (size_t)rom_n);
+    r = vmp_map(pc, VMF_ROM_SLOT, 0x100000000ULL - (uint64_t)rom_n, fw->rom, (uint64_t)rom_n, VMK_MEM_READONLY, 0);
+    if (r < 0) goto fail;
+    if (!pc->soft) {
+        r = vmk_gsi_routing_pc(&pc->vm);
+        if (r < 0) goto fail;
+    }
+
+    pci_bus_init(&fw->bus);
+    pci_dev_init(&fw->host, 0x8086, 0x1237, 0x060000, 2);
+    memset(fw->host.wmask + 0x40, 0xff, 0xc0);
+    pci_dev_init(&fw->isa, 0x8086, 0x7000, 0x060100, 0);
+    fw->isa.cfg[PCI_HEADER] = 0x80; /* multi-function */
+    memset(fw->isa.wmask + 0x40, 0xff, 0xc0);
+    memset(fw->isa.cfg + 0x60, 0x80, 4); /* PIRQ routing: disabled */
+    pci_dev_init(&fw->pmf, 0x8086, 0x7113, 0x068000, 3);
+    fw->pmf.cfg[PCI_HEADER] = 0x80;
+    fw->pmf.cfg[0x40] = 0x01; /* PMBA: an I/O range */
+    fw->pmf.wmask[0x40] = 0xc0;
+    fw->pmf.wmask[0x41] = 0xff;
+    fw->pmf.wmask[0x80] = 0x01;
+    fw->pmf.ud = fw;
+    fw->pmf.cfg_wr = vmf_pmf_cfg;
+    pci_bus_add(&fw->bus, &fw->host, 0, 0);
+    pci_bus_add(&fw->bus, &fw->isa, 1, 0);
+    pci_bus_add(&fw->bus, &fw->pmf, 1, 3);
+
+    fw->pm.t0 = sy_mono_ns();
+    fw->rtc.ram[0x0a] = 0x26;
+    fw->rtc.ram[0x0b] = 0x02;
+    {
+        uint64_t ext = pc->ram_low > (16ULL << 20) ? (pc->ram_low - (16ULL << 20)) >> 16 : 0;
+        uint64_t high = pc->ram_high >> 16;
+        fw->rtc.ram[0x34] = (unsigned char)ext;
+        fw->rtc.ram[0x35] = (unsigned char)(ext >> 8);
+        fw->rtc.ram[0x5b] = (unsigned char)high;
+        fw->rtc.ram[0x5c] = (unsigned char)(high >> 8);
+        fw->rtc.ram[0x5d] = (unsigned char)(high >> 16);
+    }
+    vmf_rtc_rate(fw);
+
+    fwc_init(&fw->cfg);
+    fw->cfg.ud = fw;
+    fw->cfg.mem = vmf_cfg_mem;
+    fw->cfg.on_select = vmf_on_select;
+    vmf_e820_add(fw, 0, pc->ram_low, 1);
+    if (pc->ram_high) vmf_e820_add(fw, 0x100000000ULL, pc->ram_high, 1);
+    if (!pc->soft) vmf_e820_add(fw, VMK_IDMAP_GPA, VMK_IDMAP_SIZE, 2);
+    fw->cpus[0] = (unsigned char)fw->ncpu;
+    fwc_add_item(&fw->cfg, FWC_NB_CPUS, fw->cpus, 2);
+    fwc_add_item(&fw->cfg, FWC_MAX_CPUS, fw->cpus, 2);
+    r = fwc_add_file(&fw->cfg, "etc/e820", fw->e820, fw->e820_n);
+    if (r < 0) goto fail;
+
+    pc->ext_ud = fw;
+    pc->ext_pio = vmf_pio;
+    pc->ext_mmio = vmf_mmio;
+    pc->ext_tick = vmf_tick;
+    return 0;
+fail:
+    vmf_rom_free(fw);
+    return r;
+}
+
+/* Put D at 00:SLOT.0 (SLOT 3..31; 2 is the display's) with its INTA pin wired. Before vmf_start. */
+int vmf_add_pci(vmf_fw *fw, pci_dev *d, int slot) {
+    if (!fw || !d || slot < 3 || slot > 31 || fw->started) return -EINVAL;
+    d->cfg[PCI_INTPIN] = 1;
+    return pci_bus_add(&fw->bus, d, slot, 0);
+}
+
+/* Drive the INTA line of D (a device added with vmf_add_pci) to LEVEL. */
+void vmf_pci_irq(vmf_fw *fw, pci_dev *d, int level) {
+    if (!fw || !d) return;
+    vmp_gsi(fw->pc, 16 + ((d->devfn >> 3) & 3), level);
+}
+
+/* ---- display ---- */
+
+/* the guest changed the mode registers: publish the visible geometry to the screen readers */
+static void vmf_vga_mode(vmf_fw *fw) {
+    vmp_pc *pc = fw->pc;
+    uint32_t w = fw->dispi[1], h = fw->dispi[2], vw = fw->dispi[6] ? fw->dispi[6] : w;
+    if (!(fw->dispi[4] & 1) || fw->dispi[3] != 32 || w < 64 || h < 64) return;
+    if ((uint64_t)vw * 4 * h > VMF_VGA_VRAM || vw < w) return;
+    pc->fb_w = w;
+    pc->fb_h = h;
+    pc->fb_stride = vw * 4;
+}
+
+static void vmf_vga_io(void *ud, int bar, uint64_t off, int len, int wr, uint64_t *val) {
+    vmf_fw *fw = (vmf_fw *)ud;
+    int i;
+    if (bar != 2) {
+        if (!wr) *val = ~0ULL;
+        return;
+    }
+    if (off < 0x400) { /* EDID, repeated */
+        uint64_t v = 0;
+        for (i = 0; i < len; i++) v |= (uint64_t)fw->edid[(off + (uint64_t)i) & 127] << (8 * i);
+        if (!wr) *val = v;
+        return;
+    }
+    if (off >= 0x500 && off < 0x520) {
+        int reg = (int)((off - 0x500) >> 1);
+        if (!wr) {
+            if (reg == 0) *val = 0xb0c5;                      /* interface version 5 */
+            else if (reg == 0x0a) *val = VMF_VGA_VRAM >> 16;  /* video memory in 64 KiB units */
+            else if (reg == 4 && (fw->dispi[4] & 2)) *val = fw->dispi[4];
+            else if ((fw->dispi[4] & 2) && reg == 1) *val = 2560; /* GETCAPS: maximum mode */
+            else if ((fw->dispi[4] & 2) && reg == 2) *val = 1600;
+            else if ((fw->dispi[4] & 2) && reg == 3) *val = 32;
+            else *val = fw->dispi[reg];
+            return;
+        }
+        if (reg == 0 || reg == 0x0a) return;
+        fw->dispi[reg] = (uint16_t)*val;
+        vmf_vga_mode(fw);
+        return;
+    }
+    if (!wr) *val = 0; /* the VGA register window at 0x400: nothing to read back */
+}
+
+/* the framebuffer BAR moved: map the pixels at the new address */
+static void vmf_vga_remap(void *ud, int bar) {
+    vmf_fw *fw = (vmf_fw *)ud;
+    vmp_pc *pc = fw->pc;
+    uint64_t at = fw->vga.bar_at[0];
+    if (bar != 0 || at == fw->vga_at) return;
+    if (pc->soft) {
+        /* the software CPU cannot unmap: map at the first address, which firmware and
+           operating systems keep */
+        if (at && !fw->vga_soft_fixed && vmp_map(pc, VMP_FB_SLOT + 1, at, pc->fb, VMF_VGA_VRAM, 0, pc->fb_bits) == 0) {
+            fw->vga_soft_fixed = 1;
+            fw->vga_at = at;
+        }
+        return;
+    }
+    if (fw->vga_at) vmk_mem_slot(&pc->vm, VMP_FB_SLOT, fw->vga_at, pc->fb, 0, 0);
+    fw->vga_at = 0;
+    if (at && vmk_mem_slot(&pc->vm, VMP_FB_SLOT, at, pc->fb, VMF_VGA_VRAM, VMK_MEM_LOG_DIRTY_PAGES) == 0) fw->vga_at = at;
+}
+
+/* Add the display adapter at 00:02.0: a linear 32-bit framebuffer (16 MiB BAR 0) with the Bochs
+   "dispi" mode registers in memory BAR 2 (0x500 + 2 * index: id, xres, yres, bpp, enable, bank,
+   virtual size, offsets, memory size) and an EDID block at offset 0 whose preferred timing is
+   W x H, which the firmware's GOP driver adopts; the OS then keeps drawing into that mode. The
+   machine's screen functions (vmp_fb_rgba, vmp_fb_dirty, the VNC server) read it. Before vmf_start. */
+int vmf_display(vmf_fw *fw, uint32_t w, uint32_t h) {
+    vmp_pc *pc;
+    unsigned char *e, sum = 0;
+    int i, r;
+    if (!fw || fw->started || fw->vga.ud || w < 640 || h < 480 || w > 2560 || h > 1600) return -EINVAL;
+    pc = fw->pc;
+    if (pc->fb) return -EEXIST;
+    if (pc->soft) {
+        pc->fb = (unsigned char *)mm_zalloc(VMF_VGA_VRAM);
+        pc->fb_bits = (uint64_t *)mm_zalloc((VMF_VGA_VRAM / 4096 + 63) / 64 * 8);
+        if (!pc->fb || !pc->fb_bits) return -ENOMEM;
+    } else {
+        r = vmk_mem_alloc(VMF_VGA_VRAM, &pc->fb);
+        if (r < 0) return r;
+    }
+    pc->fb_n = VMF_VGA_VRAM;
+    pc->fb_w = w;
+    pc->fb_h = h;
+    pc->fb_stride = w * 4;
+
+    /* EDID 1.4: a digital display whose first detailed timing is W x H at about 60 Hz */
+    e = fw->edid;
+    memset(e, 0, 128);
+    memset(e + 1, 0xff, 6);
+    e[8] = 0x0f; /* manufacturer "CXQ" */
+    e[9] = 0x11;
+    e[10] = 1;
+    e[16] = 1;
+    e[17] = 36;  /* 2026 */
+    e[18] = 1;
+    e[19] = 4;
+    e[20] = 0xa5; /* digital, 8 bits per colour, DisplayPort */
+    e[21] = (unsigned char)(w * 254 / 960 / 10 > 255 ? 255 : w * 254 / 960 / 10); /* cm at 96 dpi */
+    e[22] = (unsigned char)(h * 254 / 960 / 10 > 255 ? 255 : h * 254 / 960 / 10);
+    e[23] = 0x78; /* gamma 2.2 */
+    e[24] = 0x06; /* RGB, preferred timing is native */
+    {
+        static const unsigned char vmf_chroma[10] = {0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54};
+        memcpy(e + 25, vmf_chroma, 10);
+    }
+    for (i = 38; i < 54; i++) e[i] = 0x01; /* no standard timings */
+    {
+        uint32_t hb = 160, vb = 35, clk = (w + hb) * (h + vb) * 60 / 10000;
+        e[54] = (unsigned char)clk;
+        e[55] = (unsigned char)(clk >> 8);
+        e[56] = (unsigned char)w;
+        e[57] = (unsigned char)hb;
+        e[58] = (unsigned char)(((w >> 8) << 4) | (hb >> 8));
+        e[59] = (unsigned char)h;
+        e[60] = (unsigned char)vb;
+        e[61] = (unsigned char)(((h >> 8) << 4) | (vb >> 8));
+        e[62] = 48; /* horizontal sync offset */
+        e[63] = 32; /* horizontal sync width */
+        e[64] = 0x35; /* vertical sync offset 3, width 5 */
+        e[71] = 0x1e; /* digital separate sync, positive */
+    }
+    e[72 + 3] = 0xfc; /* display name */
+    memcpy(e + 72 + 5, "cx-qemu\n     ", 13);
+    e[90 + 3] = 0x10; /* unused descriptors */
+    e[108 + 3] = 0x10;
+    for (i = 0; i < 127; i++) sum = (unsigned char)(sum + e[i]);
+    e[127] = (unsigned char)(0 - sum);
+
+    pci_dev_init(&fw->vga, 0x1234, 0x1111, 0x030000, 2);
+    pci_dev_bar(&fw->vga, 0, VMF_VGA_VRAM, PCI_BAR_PREFETCH);
+    pci_dev_bar(&fw->vga, 2, 4096, PCI_BAR_MEM32);
+    fw->vga.bar_direct[0] = 1;
+    fw->vga.ud = fw;
+    fw->vga.io = vmf_vga_io;
+    fw->vga.remap = vmf_vga_remap;
+    return pci_bus_add(&fw->bus, &fw->vga, 2, 0);
+}
+
+/* A KVM memory slot number for a device that backs a BAR with host memory. */
+int vmf_slot(vmf_fw *fw) { return fw ? fw->next_slot++ : -EINVAL; }
+
+/* Have the firmware boot this Linux kernel (a bzImage with the EFI stub) instead of a disk:
+   KERNEL / INITRD (may be 0) / CMDLINE are kept by reference until vmf_destroy. Before vmf_start. */
+int vmf_set_kernel(vmf_fw *fw, const unsigned char *kernel, long kn, const unsigned char *initrd, long in,
+                   const char *cmdline) {
+    long setup;
+    int r;
+    if (!fw || !kernel || kn < 1024 || fw->started) return -EINVAL;
+    setup = ((long)(kernel[0x1f1] ? kernel[0x1f1] : 4) + 1) * 512;
+    if (setup >= kn) return -EINVAL;
+    snprintf(fw->k_cmd, sizeof fw->k_cmd, "%s", cmdline ? cmdline : "");
+    vmf_le32(fw->k_setup_n, (uint32_t)setup);
+    vmf_le32(fw->k_kernel_n, (uint32_t)(kn - setup));
+    vmf_le32(fw->k_initrd_n, (uint32_t)(initrd ? in : 0));
+    vmf_le32(fw->k_cmd_n, (uint32_t)strlen(fw->k_cmd) + 1);
+    r = fwc_add_item(&fw->cfg, FWC_SETUP_SIZE, fw->k_setup_n, 4);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_SETUP_DATA, kernel, setup);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_KERNEL_SIZE, fw->k_kernel_n, 4);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_KERNEL_DATA, kernel + setup, kn - setup);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_INITRD_SIZE, fw->k_initrd_n, 4);
+    if (r == 0 && initrd && in > 0) r = fwc_add_item(&fw->cfg, FWC_INITRD_DATA, initrd, in);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_CMDLINE_SIZE, fw->k_cmd_n, 4);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_CMDLINE_DATA, fw->k_cmd, (long)strlen(fw->k_cmd) + 1);
+    return r;
+}
+
+/* Publish the ACPI tables and put the vCPU at the reset vector (real mode, F000:FFF0 with the
+   code segment based at 0xFFFF0000, as after power-on). */
+int vmf_start(vmf_fw *fw) {
+    vmk_regs regs;
+    vmk_sregs s;
+    int r;
+    if (!fw || fw->started) return -EINVAL;
+    r = vmf_acpi(fw);
+    if (r < 0) return r;
+    r = fwc_add_file(&fw->cfg, AC_F_TABLES, fw->acpi.tables, fw->acpi.tables_n);
+    if (r >= 0) r = fwc_add_file(&fw->cfg, AC_F_RSDP, fw->acpi.rsdp, 36);
+    if (r >= 0) r = fwc_add_file(&fw->cfg, AC_F_LOADER, fw->acpi.loader, fw->acpi.loader_n);
+    if (r < 0) return r;
+    r = vmp_get_sregs(fw->pc, &s);
+    if (r < 0) return r;
+    s.cs.base = 0xffff0000ULL;
+    s.cs.selector = 0xf000;
+    r = vmp_set_sregs(fw->pc, &s);
+    if (r < 0) return r;
+    memset(&regs, 0, sizeof regs);
+    regs.rip = 0xfff0;
+    regs.rflags = 2;
+    regs.rdx = 0x600; /* processor signature placeholder, as after reset */
+    r = vmp_set_regs(fw->pc, &regs);
+    if (r < 0) return r;
+    fw->started = 1;
+    return 0;
+}
+
+/* Press the power button: the guest OS sees an ACPI fixed event and shuts down. */
+void vmf_power_button(vmf_fw *fw) {
+    if (!fw) return;
+    fw->pm.sts |= 0x100;
+    vmf_pm_line(fw);
+}
+
+/* Detach from the machine and free the image and tables (before vmp_destroy). */
+void vmf_destroy(vmf_fw *fw) {
+    if (!fw) return;
+    if (fw->pc) {
+        fw->pc->ext_pio = 0;
+        fw->pc->ext_mmio = 0;
+        fw->pc->ext_tick = 0;
+        fw->pc->ext_ud = 0;
+        if (!fw->pc->soft && fw->rom) vmp_map(fw->pc, VMF_ROM_SLOT, 0x100000000ULL - (uint64_t)fw->rom_n, fw->rom, 0, 0, 0);
+    }
+    vmf_rom_free(fw);
+    ac_free(&fw->acpi);
+}
