@@ -7,7 +7,7 @@ Guide: [`pkgs/rfb/README.md`](../../../pkgs/rfb/README.md)
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
 | [`rfb.keymap`](#rfbkeymap) | `#pragma cx use rfb.keymap` | 0.1.0 | - | - | X11 keysyms to Linux evdev key codes (US layout) with shift flags, for virtio-input sinks |
-| [`rfb.rfb`](#rfbrfb) | `#pragma cx use rfb.rfb` | 0.1.0 | rfb.vncauth,rfb.web,crypto.sha1,crypto.b64,mem.heap | `pkgs/rfb/check-rfb.cx` | RFB/VNC server for a live screen: frame-source + input-sink interface, dirty tiles, Raw/RRE/Hextile, DesktopSize, VNC auth, browser viewer over WebSocket; no third-party code |
+| [`rfb.rfb`](#rfbrfb) | `#pragma cx use rfb.rfb` | 0.1.1 | rfb.vncauth,rfb.web,crypto.sha1,crypto.b64,mem.heap | `pkgs/rfb/check-rfb.cx` | RFB/VNC server for a live screen: frame-source + input-sink interface, dirty tiles, Raw/RRE/Hextile, DesktopSize, VNC auth, browser viewer over WebSocket; no third-party code |
 | [`rfb.vncauth`](#rfbvncauth) | `#pragma cx use rfb.vncauth` | 0.1.0 | sys.syscall | `pkgs/rfb/check-vncauth.cx` | DES (FIPS 46-3) and RFB VNC Authentication challenge/response; loopback or LAN only; no third-party code |
 | [`rfb.web`](#rfbweb) | `#pragma cx use rfb.web` | 0.1.0 | - | - | Browser RFB viewer page (RFC 6143 client over WebSocket: Hextile/RRE/CopyRect/Raw, DesktopSize, VNC auth, keyboard/pointer/clipboard) |
 
@@ -58,7 +58,7 @@ void rfb_damage(rfb_server *s, int x, int y, int w, int h)
 int rfb_open(rfb_server **out, const rfb_opts *o, const rfb_ops *ops)
 ```
 
-[source](../../../pkgs/rfb/rfb.cx#L1079)
+[source](../../../pkgs/rfb/rfb.cx#L1081)
 
 ### rfb_port
 
@@ -66,7 +66,7 @@ int rfb_open(rfb_server **out, const rfb_opts *o, const rfb_ops *ops)
 int rfb_port(const rfb_server *s, int web)
 ```
 
-[source](../../../pkgs/rfb/rfb.cx#L1108)
+[source](../../../pkgs/rfb/rfb.cx#L1110)
 
 ### rfb_clients
 
@@ -74,7 +74,7 @@ int rfb_port(const rfb_server *s, int web)
 int rfb_clients(const rfb_server *s)
 ```
 
-[source](../../../pkgs/rfb/rfb.cx#L1114)
+[source](../../../pkgs/rfb/rfb.cx#L1116)
 
 ### rfb_stats
 
@@ -82,7 +82,7 @@ int rfb_clients(const rfb_server *s)
 void rfb_stats(const rfb_server *s, rfb_stat *st)
 ```
 
-[source](../../../pkgs/rfb/rfb.cx#L1121)
+[source](../../../pkgs/rfb/rfb.cx#L1123)
 
 ### rfb_bell
 
@@ -90,7 +90,7 @@ void rfb_stats(const rfb_server *s, rfb_stat *st)
 int rfb_bell(rfb_server *s)
 ```
 
-[source](../../../pkgs/rfb/rfb.cx#L1125)
+[source](../../../pkgs/rfb/rfb.cx#L1127)
 
 ### rfb_cut_text
 
@@ -98,7 +98,7 @@ int rfb_bell(rfb_server *s)
 int rfb_cut_text(rfb_server *s, const char *text, long n)
 ```
 
-[source](../../../pkgs/rfb/rfb.cx#L1136)
+[source](../../../pkgs/rfb/rfb.cx#L1138)
 
 ### rfb_step
 
@@ -106,7 +106,7 @@ int rfb_cut_text(rfb_server *s, const char *text, long n)
 int rfb_step(rfb_server *s, long timeout_ms)
 ```
 
-[source](../../../pkgs/rfb/rfb.cx#L1152)
+[source](../../../pkgs/rfb/rfb.cx#L1154)
 
 ### rfb_close
 
@@ -114,7 +114,7 @@ int rfb_step(rfb_server *s, long timeout_ms)
 void rfb_close(rfb_server *s)
 ```
 
-[source](../../../pkgs/rfb/rfb.cx#L1218)
+[source](../../../pkgs/rfb/rfb.cx#L1220)
 
 ### Constants and types
 

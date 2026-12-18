@@ -27,7 +27,7 @@
 | [`proxy.socks4`](#proxysocks4) | `#pragma cx use proxy.socks4` | 0.2.1 | mem.bytes,sysx.net,text.fmt,text.text | `pkgs/proxy/check-socks4.cx` | SOCKS4 and SOCKS4a streaming server/client codecs |
 | [`proxy.socks5`](#proxysocks5) | `#pragma cx use proxy.socks5` | 0.2.1 | crypto.ct,mem.bytes,sysx.net,text.fmt,text.text | `pkgs/proxy/check-socks5.cx` | RFC 1928/1929 SOCKS5 streaming server/client codecs (CONNECT, BIND, UDP) |
 | [`proxy.ss`](#proxyss) | `#pragma cx use proxy.ss` | 0.4.0 | crypto.aes,crypto.b64,crypto.blake3,crypto.chacha20poly1305,crypto.ct,crypto.gcm,crypto.md5,crypto.sha1,crypto.xchacha20poly1305,mem.bytes,mem.heap,sys.syscall,sysx.net,text.text | `pkgs/proxy/check-ss.cx` | Shadowsocks AEAD (SIP004/007) and Shadowsocks 2022 (SIP022) TCP/UDP codecs with replay filters and strict clock-skew checks |
-| [`proxy.ssh`](#proxyssh) | `#pragma cx use proxy.ssh` | 0.4.2 | crypto.b64,crypto.chacha20poly1305,crypto.ct,crypto.ed25519sign,crypto.gcm,crypto.sha256,crypto.x25519,mem.bytes,mem.heap,proxy.pemkey,sys.fs,sys.posix,sys.syscall,text.fmt,text.text | `pkgs/proxy/check-ssh.cx` | Clean-room hardened SSHv2 tunnel-only transport (strict kex, 2^31 seq cap, curve25519-sha256, Ed25519, ChaCha20/AES-GCM, direct-tcpip, opt-in tcpip-forward) |
+| [`proxy.ssh`](#proxyssh) | `#pragma cx use proxy.ssh` | 0.4.3 | crypto.b64,crypto.chacha20poly1305,crypto.ct,crypto.ed25519sign,crypto.gcm,crypto.sha256,crypto.x25519,mem.bytes,mem.heap,proxy.pemkey,sys.fs,sys.posix,sys.syscall,text.fmt,text.text | `pkgs/proxy/check-ssh.cx` | Clean-room hardened SSHv2 tunnel-only transport (strict kex, 2^31 seq cap, curve25519-sha256, Ed25519, ChaCha20/AES-GCM, direct-tcpip, opt-in tcpip-forward) |
 | [`proxy.tlsclient`](#proxytlsclient) | `#pragma cx use proxy.tlsclient` | 0.3.2 | crypto.b64,crypto.ct,crypto.record,crypto.sha256,crypto.tls13,crypto.x509,http.httperr,http.x509chain,mem.bytes,mem.heap,sys.env,sys.syscall,sys.time,sysx.net,text.fmt,text.text | `pkgs/proxy/check-tlsclient.cx` | Non-blocking streaming TLS 1.3 client transport with RFC 7301 ALPN and fail-closed X.509/pin verification |
 | [`proxy.tlsserver`](#proxytlsserver) | `#pragma cx use proxy.tlsserver` | 0.4.0 | crypto.chacha20poly1305,crypto.ct,crypto.ed25519sign,crypto.gcm,crypto.hkdf,crypto.p256ct,crypto.sha256,crypto.x25519,mem.bytes,mem.heap,proxy.pemkey,sys.syscall,text.text | `pkgs/proxy/check-tlsserver.cx` | Non-blocking RFC 8446 TLS 1.3 server transport with x25519/secp256r1 key exchange and HelloRetryRequest, RFC 7301 ALPN (single offer or strict list), constant-time Ed25519/P-256 signing, and probe fal... |
 | [`proxy.trojan`](#proxytrojan) | `#pragma cx use proxy.trojan` | 0.1.0 | crypto.ct,crypto.sha224,mem.bytes,sysx.net,text.text | `pkgs/proxy/check-trojan.cx` | Clean-room Trojan request and UDP frame codec with constant-time multi-user SHA-224 auth |
@@ -3518,7 +3518,7 @@ void px_ssh_cfg_init(px_ssh_cfg_t *cfg)
 int px_ssh_init(px_ssh_t *s, const px_ssh_cfg_t *cfg)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L918)
+[source](../../../pkgs/proxy/ssh.cx#L920)
 
 ### px_ssh_free
 
@@ -3526,7 +3526,7 @@ int px_ssh_init(px_ssh_t *s, const px_ssh_cfg_t *cfg)
 void px_ssh_free(px_ssh_t *s)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L953)
+[source](../../../pkgs/proxy/ssh.cx#L955)
 
 ### px_ssh_can_read_wire
 
@@ -3534,7 +3534,7 @@ void px_ssh_free(px_ssh_t *s)
 int px_ssh_can_read_wire(const px_ssh_t *s)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L974)
+[source](../../../pkgs/proxy/ssh.cx#L976)
 
 ### px_ssh_feed
 
@@ -3544,7 +3544,7 @@ int px_ssh_feed(px_ssh_t *s, const unsigned char *wire, long len)
 
 Feed raw TCP/carrier bytes into the SSHv2 state machine.
 
-[source](../../../pkgs/proxy/ssh.cx#L1702)
+[source](../../../pkgs/proxy/ssh.cx#L1704)
 
 ### px_ssh_tx_avail
 
@@ -3552,7 +3552,7 @@ Feed raw TCP/carrier bytes into the SSHv2 state machine.
 long px_ssh_tx_avail(const px_ssh_t *s)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1862)
+[source](../../../pkgs/proxy/ssh.cx#L1864)
 
 ### px_ssh_take_tx
 
@@ -3560,7 +3560,7 @@ long px_ssh_tx_avail(const px_ssh_t *s)
 long px_ssh_take_tx(px_ssh_t *s, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1866)
+[source](../../../pkgs/proxy/ssh.cx#L1868)
 
 ### px_ssh_open_direct_tcpip
 
@@ -3568,7 +3568,7 @@ long px_ssh_take_tx(px_ssh_t *s, unsigned char *out, long cap)
 long px_ssh_open_direct_tcpip(px_ssh_t *s, const char *dst_host, int dst_port, const char *orig_host, int orig_port)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1881)
+[source](../../../pkgs/proxy/ssh.cx#L1883)
 
 ### px_ssh_request_tcpip_forward
 
@@ -3576,7 +3576,7 @@ long px_ssh_open_direct_tcpip(px_ssh_t *s, const char *dst_host, int dst_port, c
 int px_ssh_request_tcpip_forward(px_ssh_t *s, const char *bind_addr, int bind_port)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1912)
+[source](../../../pkgs/proxy/ssh.cx#L1914)
 
 ### px_ssh_reply_tcpip_forward
 
@@ -3584,7 +3584,7 @@ int px_ssh_request_tcpip_forward(px_ssh_t *s, const char *bind_addr, int bind_po
 int px_ssh_reply_tcpip_forward(px_ssh_t *s, int ok, int bound_port)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1926)
+[source](../../../pkgs/proxy/ssh.cx#L1928)
 
 ### px_ssh_open_forwarded_tcpip
 
@@ -3592,7 +3592,7 @@ int px_ssh_reply_tcpip_forward(px_ssh_t *s, int ok, int bound_port)
 long px_ssh_open_forwarded_tcpip(px_ssh_t *s, const char *bind_addr, int bind_port, const char *orig_addr, int orig_port)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1943)
+[source](../../../pkgs/proxy/ssh.cx#L1945)
 
 ### px_ssh_accept_channel
 
@@ -3600,7 +3600,7 @@ long px_ssh_open_forwarded_tcpip(px_ssh_t *s, const char *bind_addr, int bind_po
 px_ssh_chan_t *px_ssh_accept_channel(px_ssh_t *s)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1970)
+[source](../../../pkgs/proxy/ssh.cx#L1972)
 
 ### px_ssh_get_channel
 
@@ -3608,7 +3608,7 @@ px_ssh_chan_t *px_ssh_accept_channel(px_ssh_t *s)
 px_ssh_chan_t *px_ssh_get_channel(px_ssh_t *s, unsigned local_id)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1982)
+[source](../../../pkgs/proxy/ssh.cx#L1984)
 
 ### px_ssh_chan_write
 
@@ -3616,7 +3616,7 @@ px_ssh_chan_t *px_ssh_get_channel(px_ssh_t *s, unsigned local_id)
 long px_ssh_chan_write(px_ssh_t *s, unsigned local_id, const unsigned char *data, long len)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L1986)
+[source](../../../pkgs/proxy/ssh.cx#L1988)
 
 ### px_ssh_chan_read
 
@@ -3624,7 +3624,7 @@ long px_ssh_chan_write(px_ssh_t *s, unsigned local_id, const unsigned char *data
 long px_ssh_chan_read(px_ssh_t *s, unsigned local_id, unsigned char *out, long cap)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L2018)
+[source](../../../pkgs/proxy/ssh.cx#L2020)
 
 ### px_ssh_chan_eof
 
@@ -3632,7 +3632,7 @@ long px_ssh_chan_read(px_ssh_t *s, unsigned local_id, unsigned char *out, long c
 int px_ssh_chan_eof(px_ssh_t *s, unsigned local_id)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L2055)
+[source](../../../pkgs/proxy/ssh.cx#L2057)
 
 ### px_ssh_chan_close
 
@@ -3640,7 +3640,7 @@ int px_ssh_chan_eof(px_ssh_t *s, unsigned local_id)
 int px_ssh_chan_close(px_ssh_t *s, unsigned local_id)
 ```
 
-[source](../../../pkgs/proxy/ssh.cx#L2065)
+[source](../../../pkgs/proxy/ssh.cx#L2067)
 
 ### px_ssh_send_raw_msg
 
@@ -3650,7 +3650,7 @@ int px_ssh_send_raw_msg(px_ssh_t *s, const unsigned char *pl, long plen)
 
 Helper for negative tests: inject an arbitrary SSHv2 packet directly through the active cipher.
 
-[source](../../../pkgs/proxy/ssh.cx#L2080)
+[source](../../../pkgs/proxy/ssh.cx#L2082)
 
 ### Constants and types
 
