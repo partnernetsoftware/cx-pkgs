@@ -50,6 +50,32 @@ minutes after the ISO download:
 
 Build facts go to `C:\cxq\image.tsv` in the image and `OUT.vhdx.facts.tsv` beside it.
 
+## Runner variant (`--runner DIR`)
+
+The GitHub Actions runner image for cxq-runner (one job per VM, then power-off). The workflow
+input `runner` builds it as `cxq-win11-ltsc-runner-<arch>` (release tag
+`winimg-runner-<arch>-<date>-<run>`). On top of the plain image it has:
+
+- the latest actions runner for the arch in `C:\actions-runner` (`.env` sets `CXQ_POLICY` and
+  `ACTIONS_RUNNER_HOOK_JOB_STARTED`; the generated hook `cxq-hook-job-started.ps1` runs
+  `cxq-fork-guard.exe`, which refuses `pull_request*` and anything the policy does not allow);
+- MinGit in `C:\Program Files\MinGit` (not `...\Git`: MinGit's system gitconfig includes
+  `C:/Program Files/Git/etc/gitconfig`, which would then include itself) and PowerShell 7 in `C:\Program Files\PowerShell\7`, both on
+  the machine PATH; Windows' own `curl` and `tar`;
+- the account `runner` (administrator, like `runneradmin` on hosted runners) instead of `cxq`;
+- `C:\cxq\cxq-wrinit.exe` (apps/cx-qemu/guest/cxq-wrinit.cx), started at boot by the scheduled
+  task `cxq-wrinit`. It reads the FAT volume labelled `CXQJOB` (`jitconfig`, `policy`, optional
+  `timeout`, optional `selftest`, optional `net` = `ip=A.B.C.D/N gw=A.B.C.D dns=A.B.C.D`
+  for a static address where there is no DHCP), runs `run.cmd --jitconfig ...` (the config is never printed),
+  prints `CXQ-RUNNER-START`, `CXQ-RUNNER-EXIT rc=N` (or `CXQ-SELFTEST-EXIT`, `CXQ-RUNNER-TIMEOUT`,
+  `CXQ-RUNNER-ERROR`) and `CXQ-RUNNER-HALT` on COM1, then shuts the VM down;
+- no EMS: COM1 is the runner console; cxqga-win stays on COM2.
+
+The image job boots the x64 runner image once under Hyper-V with a `selftest` job disk and
+requires the markers, git, PowerShell 7, the fork guard and the VM powering itself off. The guest gets
+a static address behind a Hyper-V NAT switch, but names do not resolve there on hosted runners, so
+reaching github.com is only a warning in that job.
+
 ## Where built disks live
 
 Never in this public repository: here the workflow builds and boots the disk, then the runner

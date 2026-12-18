@@ -198,6 +198,8 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | cx-qemu-fw | the UEFI PC (`fw`, `fw-disk`) as its own program, run by `cx-qemu` from its directory (arm64 function limit) |
 | runner / cxq-runner | GitHub Actions runner in a fresh VM per job |
 | fork guard | in-VM hook that refuses pull_request jobs (untrusted code) |
+| cxq-wrinit | Windows runner VM's boot task (counterpart of cxrinit): reads the CXQJOB disk, runs one job, COM1 markers, powers off |
+| CXQJOB | FAT-formatted second disk labelled CXQJOB that carries a Windows runner VM's job files (jitconfig, policy, timeout, net) |
 | OCI | Open Container Initiative: container image and runtime formats |
 | cx-ctr | cx container tool (OCI pull, namespaces, cgroups) |
 | sandbox / S0-S3 | isolation tiers of section 5a: process sandbox, container, micro-VM, full VM |
@@ -253,7 +255,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 `cx-qemu fw --vnc` / `--web` ([#58]) | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
 | Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) · 🟡 soft CPU: snapshot 259 ms, fork 373 ms vs 143 s boot; copy-on-write fork disks ([#55], [SNAPSHOTS.md](SNAPSHOTS.md)) | 🟡 KVM accel: snapshot 246 ms, fork 292 ms, 17/17 nested on M4 ([#54] merged; dispatch run green, nightly on main pending) · 🟡 soft CPU (vm.virtsoft): snapshot 282 ms, fork 284 ms vs 29 s boot, CoW fork disks ([#55]) | ⬜ UEFI PC state (after [#53]) | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]); fork timing not measured yet | 🟡 same VM as macOS arm64 |
 | Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | 🟡 APFS clone of a UTM bundle; `reset_password` makes a per-clone admin (password only in the host-side guest.secret), root agent for exec; image archived on the owner's disk ([#34]) | 🟡 same image as macOS arm64 |
-| One-job GitHub runner | ✅ selftest on main ([cxq-runner][cxqr]) + e2e in a private test repo ([#45]) | 🟡 target profile ([#45]); board on HVF in [#24] | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix; cx-darwin covers checks meanwhile |
+| One-job GitHub runner | ✅ selftest on main ([cxq-runner][cxqr]) + e2e in a private test repo ([#45]) | 🟡 target profile ([#45]); board on HVF in [#24] | 🟡 runner image ([#75]): Hyper-V self test (cxq-wrinit markers, git, pwsh, fork guard, power-off); no job run yet | 🟡 runner image builds ([#75]); boot unverified | ⬜ profile only ([#45]) | ⬜ waits on the cx v0.5.137 Mach-O fix; cx-darwin covers checks meanwhile |
 
 Biggest gaps now: booting Windows (x64 then arm64) inside cx-qemu, and landing the open
 PRs (section 6) so that 🟡 cells can turn ✅.
@@ -365,7 +367,7 @@ each stage.
 | Computer-use v2 | [#30] (merged) | computer-use row |
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
-| Windows images | [#40] (merged) | Windows image row |
+| Windows images | [#40] (merged); runner variant [#75] | Windows image row; runner row |
 | UEFI PC (OVMF, PCI, ACPI, NVMe, display) | [#53] | Win x64 boot |
 | UEFI PC input + MCP (PS/2, USB xHCI tablet, `fw --mcp/--vnc`) | [#58] | Win x64 KVM control, VNC, computer-use |
 | One-job runners | [#45] (merged) | runner row |
@@ -404,5 +406,6 @@ each stage.
 [#39]: https://github.com/partnernetsoftware/cx-pkgs/pull/39
 [#40]: https://github.com/partnernetsoftware/cx-pkgs/pull/40
 [#45]: https://github.com/partnernetsoftware/cx-pkgs/pull/45
+[#75]: https://github.com/partnernetsoftware/cx-pkgs/pull/75
 
 _Last verified against `main` and the open PRs: 2026-12-18._
