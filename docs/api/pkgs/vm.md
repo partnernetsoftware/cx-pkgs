@@ -8,24 +8,26 @@
 | [`vm.cpio`](#vmcpio) | `#pragma cx use vm.cpio` | 0.1.0 | - | - | newc cpio writer for Linux initramfs images (cx-qemu) |
 | [`vm.fdt`](#vmfdt) | `#pragma cx use vm.fdt` | 0.1.0 | - | - | Flattened device tree (DTB v17) writer and lookup reader (cx-qemu) |
 | [`vm.fwcfg`](#vmfwcfg) | `#pragma cx use vm.fwcfg` | 0.1.0 | - | - | Firmware-configuration device for UEFI guest firmware: numbered items, named files, data port and DMA interface (cx-qemu) |
+| [`vm.i8042`](#vmi8042) | `#pragma cx use vm.i8042` | 0.1.0 | - | `pkgs/vm/check-i8042.cx` | PC keyboard controller with a PS/2 keyboard (set 1/2) and an IntelliMouse/Explorer PS/2 mouse; host input via vm.vinput sinks (cx-qemu) |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.3.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
 | [`vm.nvme`](#vmnvme) | `#pragma cx use vm.nvme` | 0.1.0 | vm.pci,sys.fs | - | NVMe 1.4 controller with one namespace on a raw image: admin and NVM commands, PRP lists, MSI-X or INTx (cx-qemu) |
 | [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.3.0 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, extension hooks for a platform layer (cx-qemu) |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
 | [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.2.0 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer, I/O APIC (cx-qemu software CPU) |
-| [`vm.pcfw`](#vmpcfw) | `#pragma cx use vm.pcfw` | 0.1.0 | vm.pc,vm.kvm,vm.x86,vm.pci,vm.fwcfg,vm.acpi,sys.fs,sys.time,mem.heap | - | Firmware-booted PC over vm.pc: UEFI firmware image at the reset vector, host and ISA bridges, ACPI PM block and timer, RTC, fw_cfg, display adapter with EDID (cx-qemu) |
+| [`vm.pcfw`](#vmpcfw) | `#pragma cx use vm.pcfw` | 0.1.0 | vm.pc,vm.kvm,vm.x86,vm.pci,vm.fwcfg,vm.acpi,vm.i8042,sys.fs,sys.time,mem.heap | - | Firmware-booted PC over vm.pc: UEFI firmware image at the reset vector, host and ISA bridges, ACPI PM block and timer, RTC, fw_cfg, display adapter with EDID (cx-qemu) |
 | [`vm.pci`](#vmpci) | `#pragma cx use vm.pci` | 0.1.0 | - | - | PCI bus 0 with configuration mechanism #1: type-0 headers, BAR probe and decode, capability list with MSI-X, port and memory dispatch (cx-qemu) |
 | [`vm.pl011`](#vmpl011) | `#pragma cx use vm.pl011` | 0.1.0 | - | - | ARM PrimeCell PL011 UART model: registers, ids, TX/RX interrupts (cx-qemu) |
 | [`vm.tap`](#vmtap) | `#pragma cx use vm.tap` | 0.1.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux TAP device open (TUNSETIFF IFF_TAP\|IFF_NO_PI, non-blocking) (cx-qemu) |
 | [`vm.uart`](#vmuart) | `#pragma cx use vm.uart` | 0.1.0 | - | - | 16550A UART device model: loopback probe, FIFO id, THR-empty and RX interrupts (cx-qemu) |
 | [`vm.unet`](#vmunet) | `#pragma cx use vm.unet` | 0.1.0 | sys.net,sys.poll,sys.fs,sys.time,sys.io,mem.heap | `pkgs/vm/check-unet.cx` | User-mode NAT backend for virtio-net: ARP, DHCP server, ICMP echo, UDP/DNS NAT, TCP terminated and bridged to host sockets; no TAP or root (cx-qemu) |
 | [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option (cx-qemu) |
-| [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu) |
+| [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos; sink mode for non-virtio input devices (cx-qemu) |
 | [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.1.1 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
 | [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.1.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
 | [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
 | [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.1 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
+| [`vm.xhci`](#vmxhci) | `#pragma cx use vm.xhci` | 0.1.0 | vm.pci,sys.time | `pkgs/vm/check-xhci.cx` | USB xHCI 1.2 host controller with one HID absolute tablet: command/event rings, ports, control and interrupt transfers, MSI-X or INTx (cx-qemu) |
 
 ## vm.acpi
 
@@ -427,6 +429,59 @@ One port access at 0x510..0x51b. 1 when the port is ours.
 | `FWC_CMDLINE_DATA` | const | `FWC_CMDLINE_DATA = 0x15` |  |
 | `fwc_item` | type | `typedef struct fwc_item` |  |
 | `fwc_dev` | type | `typedef struct fwc_dev` |  |
+
+## vm.i8042
+
+Source: [`pkgs/vm/i8042.cx`](../../../pkgs/vm/i8042.cx)
+
+PC keyboard controller with a PS/2 keyboard (set 1/2) and an IntelliMouse/Explorer PS/2 mouse; host input via vm.vinput sinks (cx-qemu)
+
+### i8_power_on
+
+```c
+void i8_power_on(i8_dev *c)
+```
+
+[source](../../../pkgs/vm/i8042.cx#L427)
+
+### i8_screen
+
+```c
+void i8_screen(i8_dev *c, long w, long h)
+```
+
+[source](../../../pkgs/vm/i8042.cx#L438)
+
+### i8_pio
+
+```c
+int i8_pio(i8_dev *c, int port, int out, unsigned char *d, int size)
+```
+
+[source](../../../pkgs/vm/i8042.cx#L486)
+
+### i8_kbd_sink
+
+```c
+int i8_kbd_sink(void *ud, int type, int code, int value)
+```
+
+[source](../../../pkgs/vm/i8042.cx#L543)
+
+### i8_mouse_sink
+
+```c
+int i8_mouse_sink(void *ud, int type, int code, int value)
+```
+
+[source](../../../pkgs/vm/i8042.cx#L587)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `i8_q` | type | `typedef struct i8_q` |  |
+| `i8_dev` | type | `typedef struct i8_dev` |  |
 
 ## vm.kvm
 
@@ -1491,7 +1546,7 @@ int vmf_create(vmf_fw *fw, vmp_pc *pc, const unsigned char *rom, long rom_n)
 Layer the firmware platform on PC with the firmware image ROM (ROM_N bytes: a multiple of
 4096, at most 16 MiB; copied). 0 or -errno.
 
-[source](../../../pkgs/vm/pcfw.cx#L497)
+[source](../../../pkgs/vm/pcfw.cx#L505)
 
 ### vmf_add_pci
 
@@ -1501,7 +1556,7 @@ int vmf_add_pci(vmf_fw *fw, pci_dev *d, int slot)
 
 Put D at 00:SLOT.0 (SLOT 3..31; 2 is the display's) with its INTA pin wired. Before vmf_start.
 
-[source](../../../pkgs/vm/pcfw.cx#L579)
+[source](../../../pkgs/vm/pcfw.cx#L591)
 
 ### vmf_pci_irq
 
@@ -1511,7 +1566,7 @@ void vmf_pci_irq(vmf_fw *fw, pci_dev *d, int level)
 
 Drive the INTA line of D (a device added with vmf_add_pci) to LEVEL.
 
-[source](../../../pkgs/vm/pcfw.cx#L586)
+[source](../../../pkgs/vm/pcfw.cx#L598)
 
 ### vmf_display
 
@@ -1525,7 +1580,7 @@ virtual size, offsets, memory size) and an EDID block at offset 0 whose preferre
 W x H, which the firmware's GOP driver adopts; the OS then keeps drawing into that mode. The
 machine's screen functions (vmp_fb_rgba, vmp_fb_dirty, the VNC server) read it. Before vmf_start.
 
-[source](../../../pkgs/vm/pcfw.cx#L662)
+[source](../../../pkgs/vm/pcfw.cx#L674)
 
 ### vmf_slot
 
@@ -1535,7 +1590,7 @@ int vmf_slot(vmf_fw *fw)
 
 A KVM memory slot number for a device that backs a BAR with host memory.
 
-[source](../../../pkgs/vm/pcfw.cx#L736)
+[source](../../../pkgs/vm/pcfw.cx#L748)
 
 ### vmf_set_kernel
 
@@ -1546,7 +1601,7 @@ int vmf_set_kernel(vmf_fw *fw, const unsigned char *kernel, long kn, const unsig
 Have the firmware boot this Linux kernel (a bzImage with the EFI stub) instead of a disk:
 KERNEL / INITRD (may be 0) / CMDLINE are kept by reference until vmf_destroy. Before vmf_start.
 
-[source](../../../pkgs/vm/pcfw.cx#L740)
+[source](../../../pkgs/vm/pcfw.cx#L752)
 
 ### vmf_start
 
@@ -1557,7 +1612,7 @@ int vmf_start(vmf_fw *fw)
 Publish the ACPI tables and put the vCPU at the reset vector (real mode, F000:FFF0 with the
 code segment based at 0xFFFF0000, as after power-on).
 
-[source](../../../pkgs/vm/pcfw.cx#L765)
+[source](../../../pkgs/vm/pcfw.cx#L777)
 
 ### vmf_power_button
 
@@ -1567,7 +1622,7 @@ void vmf_power_button(vmf_fw *fw)
 
 Press the power button: the guest OS sees an ACPI fixed event and shuts down.
 
-[source](../../../pkgs/vm/pcfw.cx#L793)
+[source](../../../pkgs/vm/pcfw.cx#L805)
 
 ### vmf_destroy
 
@@ -1577,7 +1632,7 @@ void vmf_destroy(vmf_fw *fw)
 
 Detach from the machine and free the image and tables (before vmp_destroy).
 
-[source](../../../pkgs/vm/pcfw.cx#L800)
+[source](../../../pkgs/vm/pcfw.cx#L812)
 
 ### Constants and types
 
@@ -2060,7 +2115,7 @@ vmp_run calls); requests are synchronous, so nothing is in flight.
 
 Source: [`pkgs/vm/vinput.cx`](../../../pkgs/vm/vinput.cx)
 
-virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu)
+virtio-input keyboard and absolute tablet, US-layout typing and key combos; sink mode for non-virtio input devices (cx-qemu)
 
 ### vin_flush
 
@@ -2074,7 +2129,7 @@ VIN_TURN events. The host calls it once per run slice; buffers the driver posts 
 at most VIN_TURN events per slice and the guest's evdev readers (64-event buffers in Linux;
 an overflow drops everything queued, SYN_DROPPED) keep up.
 
-[source](../../../pkgs/vm/vinput.cx#L116)
+[source](../../../pkgs/vm/vinput.cx#L123)
 
 ### vin_init
 
@@ -2084,7 +2139,17 @@ void vin_init(vin_dev *k, int tablet)
 
 Set up K as a keyboard (TABLET 0) or an absolute tablet (1).
 
-[source](../../../pkgs/vm/vinput.cx#L157)
+[source](../../../pkgs/vm/vinput.cx#L164)
+
+### vin_init_sink
+
+```c
+void vin_init_sink(vin_dev *k, int tablet, int (*sink)(void *ud, int type, int code, int value), void *ud)
+```
+
+Set up K as a keyboard or tablet whose events go to SINK instead of a virtio queue.
+
+[source](../../../pkgs/vm/vinput.cx#L179)
 
 ### vin_event
 
@@ -2094,7 +2159,7 @@ int vin_event(vin_dev *k, int type, int code, int value)
 
 Queue one input event; -ENOSPC when the queue is full (the event is dropped and counted).
 
-[source](../../../pkgs/vm/vinput.cx#L172)
+[source](../../../pkgs/vm/vinput.cx#L186)
 
 ### vin_key
 
@@ -2102,7 +2167,7 @@ Queue one input event; -ENOSPC when the queue is full (the event is dropped and 
 int vin_key(vin_dev *k, int code, int down)
 ```
 
-[source](../../../pkgs/vm/vinput.cx#L188)
+[source](../../../pkgs/vm/vinput.cx#L202)
 
 ### vin_move
 
@@ -2112,7 +2177,7 @@ int vin_move(vin_dev *k, long x, long y, long w, long h)
 
 Pointer to pixel (X, Y) of a W x H screen (tablet).
 
-[source](../../../pkgs/vm/vinput.cx#L195)
+[source](../../../pkgs/vm/vinput.cx#L209)
 
 ### vin_button
 
@@ -2120,7 +2185,7 @@ Pointer to pixel (X, Y) of a W x H screen (tablet).
 int vin_button(vin_dev *k, int btn, int down)
 ```
 
-[source](../../../pkgs/vm/vinput.cx#L207)
+[source](../../../pkgs/vm/vinput.cx#L221)
 
 ### vin_wheel
 
@@ -2128,7 +2193,7 @@ int vin_button(vin_dev *k, int btn, int down)
 int vin_wheel(vin_dev *k, int clicks)
 ```
 
-[source](../../../pkgs/vm/vinput.cx#L209)
+[source](../../../pkgs/vm/vinput.cx#L223)
 
 ### vin_hwheel
 
@@ -2138,7 +2203,7 @@ int vin_hwheel(vin_dev *k, int clicks)
 
 Horizontal wheel: CLICKS > 0 scrolls right.
 
-[source](../../../pkgs/vm/vinput.cx#L216)
+[source](../../../pkgs/vm/vinput.cx#L230)
 
 ### vin_ascii_code
 
@@ -2148,7 +2213,7 @@ int vin_ascii_code(int ch)
 
 Key code for ASCII CH (US layout) with 0x100 set when shift is held; 0 when there is none.
 
-[source](../../../pkgs/vm/vinput.cx#L233)
+[source](../../../pkgs/vm/vinput.cx#L247)
 
 ### vin_type_char
 
@@ -2158,7 +2223,7 @@ int vin_type_char(vin_dev *k, int ch)
 
 Press and release the key(s) for one ASCII character; -EINVAL when it has no key.
 
-[source](../../../pkgs/vm/vinput.cx#L255)
+[source](../../../pkgs/vm/vinput.cx#L269)
 
 ### vin_key_code
 
@@ -2169,7 +2234,7 @@ int vin_key_code(const char *name, long n)
 Key code for a key name (case-insensitive: "ctrl", "Return", "F4", "Page_Down", or one
 unshifted US-layout character such as "s" or "/"), or 0.
 
-[source](../../../pkgs/vm/vinput.cx#L281)
+[source](../../../pkgs/vm/vinput.cx#L295)
 
 ### vin_combo
 
@@ -2180,7 +2245,7 @@ int vin_combo(vin_dev *k, const char *combo)
 Press a combination such as "ctrl+shift+t" or "alt+F4": every key down in order, then up in
 reverse. -EINVAL when a part is not a key name (nothing is queued then).
 
-[source](../../../pkgs/vm/vinput.cx#L298)
+[source](../../../pkgs/vm/vinput.cx#L312)
 
 ### vin_flush_some
 
@@ -2190,7 +2255,7 @@ void vin_flush_some(vin_dev *k, int max)
 
 Deliver at most MAX queued events (pacing for the guest's input readers).
 
-[source](../../../pkgs/vm/vinput.cx#L319)
+[source](../../../pkgs/vm/vinput.cx#L333)
 
 ### Constants and types
 
@@ -2680,3 +2745,75 @@ Translate guest-linear LA with the current paging mode (for debuggers): 0 and *P
 | `xc_fpu` | type | `typedef struct xc_fpu` | SSE and x87 state |
 | `XC_MSR_SE_ESP` | const | `XC_MSR_SE_ESP = 5` |  |
 | `xc_cpu` | type | `typedef struct xc_cpu` |  |
+
+## vm.xhci
+
+Source: [`pkgs/vm/xhci.cx`](../../../pkgs/vm/xhci.cx)
+
+USB xHCI 1.2 host controller with one HID absolute tablet: command/event rings, ports, control and interrupt transfers, MSI-X or INTx (cx-qemu)
+
+### xh_tablet_sink
+
+```c
+int xh_tablet_sink(void *ud, int type, int code, int value)
+```
+
+The vm.vinput sink for the tablet (UD = the xh_dev): EV_ABS ABS_X/ABS_Y 0..32767, EV_KEY
+BTN_LEFT/RIGHT/MIDDLE, EV_REL REL_WHEEL/REL_HWHEEL accumulate; EV_SYN queues one HID report.
+0 = taken, -1 = the report queue is full (the event stays with vin_flush).
+
+[source](../../../pkgs/vm/xhci.cx#L1389)
+
+### xh_poll
+
+```c
+void xh_poll(xh_dev *x)
+```
+
+Complete waiting interrupt-IN transfers with queued reports (call once per host slice).
+
+[source](../../../pkgs/vm/xhci.cx#L1414)
+
+### xh_power_on
+
+```c
+void xh_power_on(xh_dev *x)
+```
+
+Put the controller in its power-on state (registers, rings, slots, ports, the tablet, PCI
+configuration); the callbacks are cleared. For a machine that is created anew.
+
+[source](../../../pkgs/vm/xhci.cx#L1425)
+
+### xh_init
+
+```c
+void xh_init(xh_dev *x)
+```
+
+Set up X as an xHCI controller with the tablet on root port 1 (the same as xh_power_on).
+
+[source](../../../pkgs/vm/xhci.cx#L1443)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `XH_BAR_SIZE` | const | `XH_BAR_SIZE = 0x4000` |  |
+| `XH_OP` | const | `XH_OP = 0x40` |  |
+| `XH_MSIX` | const | `XH_MSIX = 0x3000` |  |
+| `XH_TRB_NORMAL` | const | `XH_TRB_NORMAL = 1` | TRB types |
+| `XH_TRB_EVDATA` | const | `XH_TRB_EVDATA = 7` | TRB types |
+| `XH_CMD_ADDRESS` | const | `XH_CMD_ADDRESS = 11` | TRB types |
+| `XH_CMD_STOP_EP` | const | `XH_CMD_STOP_EP = 15` | TRB types |
+| `XH_CMD_NOOP` | const | `XH_CMD_NOOP = 23` | TRB types |
+| `XH_CC_SUCCESS` | const | `XH_CC_SUCCESS = 1` | completion codes |
+| `XH_CC_NO_SLOTS` | const | `XH_CC_NO_SLOTS = 9` | completion codes |
+| `XH_CC_CONTEXT_STATE` | const | `XH_CC_CONTEXT_STATE = 19` | completion codes |
+| `XH_CC_STOPPED` | const | `XH_CC_STOPPED = 26` | completion codes |
+| `XH_CMD_RS` | const | `XH_CMD_RS = 1` | register bits |
+| `XH_STS_HCH` | const | `XH_STS_HCH = 1` | register bits |
+| `xh_ep` | type | `typedef struct xh_ep` |  |
+| `xh_slot` | type | `typedef struct xh_slot` |  |
+| `xh_port` | type | `typedef struct xh_port` |  |
+| `xh_dev` | type | `typedef struct xh_dev` |  |

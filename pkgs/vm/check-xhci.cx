@@ -1,0 +1,798 @@
+/* Self-test for vm.xhci, the USB xHCI controller with the HID tablet (no /dev/kvm, no firmware).
+ * From the repository root:
+ *   cx run pkgs/vm/check-xhci.cx     prints FAIL lines and a CHECK_XHCI summary, exit 0 when green
+ * A driver written here (registers through vm.pci, rings and contexts in a fake guest memory)
+ * does what a host driver does: PCI identity, capability and extended-capability registers,
+ * HCRST, the command ring, a two-segment event ring, interrupts (INTx, then MSI-X with a masked
+ * vector), port status and change bits (connect, reset, disable by PED, suspend and resume) with
+ * Port Status Change events; Enable Slot, Address Device (BSR and not), Evaluate Context,
+ * descriptors over the default endpoint (device, configuration, strings, HID report; short
+ * packets; STALL, Reset Endpoint, Set TR Dequeue Pointer), SET_CONFIGURATION and the HID
+ * requests, Configure Endpoint, interrupt-IN reports from input events fed through vm.vinput's
+ * sink (move, buttons, wheel, AC Pan, coalescing, a full report queue), Event Data TRBs, BEI,
+ * Link TRBs with toggle cycle on every ring, Stop Endpoint, Command Abort, Disable Slot, slot
+ * exhaustion, Reset Device, deconfigure, Get Port Bandwidth, MFINDEX, halt and power-on. */
+#pragma cx use vm.pci
+#pragma cx use vm.xhci
+#pragma cx use vm.vinput
+
+static int cx_pass, cx_fail;
+
+static void cx_ok(int cond, const char *what) {
+    if (cond) {
+        cx_pass++;
+    } else {
+        cx_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+enum { CX_GM = 256 * 1024 };
+static unsigned char cx_gm[CX_GM];
+
+static unsigned char *cx_mem(void *ud, uint64_t gpa, uint64_t n) {
+    (void)ud;
+    if (gpa >= CX_GM || n > CX_GM - gpa) return 0;
+    return cx_gm + gpa;
+}
+
+static uint32_t cx_r16(const unsigned char *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+static uint32_t cx_r32(const unsigned char *p) { return cx_r16(p) | (cx_r16(p + 2) << 16); }
+static uint64_t cx_r64(const unsigned char *p) { return (uint64_t)cx_r32(p) | ((uint64_t)cx_r32(p + 4) << 32); }
+
+static void cx_w32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void cx_w64(unsigned char *p, uint64_t v) {
+    cx_w32(p, (uint32_t)v);
+    cx_w32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* guest memory layout */
+enum {
+    CX_BAR = 0x40000000, CX_DCBAA = 0x1000, CX_CMD = 0x2000, CX_ERST = 0x3000, CX_EV0 = 0x4000,
+    CX_EV1 = 0x5000, CX_OUT = 0x6000, CX_IN = 0x7000, CX_EP0 = 0x8000, CX_EP1 = 0x9000, CX_BUF = 0xa000,
+    CX_RBUF = 0xb000, CX_BW = 0xc000, CX_OUT2 = 0xd000,
+    CX_NCMD = 16, CX_NEV = 16, CX_NEP0 = 32, CX_NEP1 = 8
+};
+
+static xh_dev cx_x;
+static pci_bus cx_bus;
+static vin_dev cx_k;
+static int cx_intx, cx_intx_n, cx_msi_n;
+static uint64_t cx_msi_addr;
+static uint32_t cx_msi_data;
+static int64_t cx_clock;
+
+static void cx_intx_cb(void *ud, int level) {
+    (void)ud;
+    cx_intx = level;
+    cx_intx_n++;
+}
+
+static void cx_msi_cb(void *ud, uint64_t addr, uint32_t data) {
+    (void)ud;
+    cx_msi_addr = addr;
+    cx_msi_data = data;
+    cx_msi_n++;
+}
+
+static int64_t cx_now(void *ud) {
+    (void)ud;
+    return cx_clock;
+}
+
+static uint64_t cx_rd(uint64_t off, int len) {
+    unsigned char d[8];
+    memset(d, 0, 8);
+    pci_mmio(&cx_bus, CX_BAR + off, len, 0, d);
+    return cx_r64(d);
+}
+
+static void cx_wr(uint64_t off, int len, uint64_t v) {
+    unsigned char d[8];
+    cx_w64(d, v);
+    pci_mmio(&cx_bus, CX_BAR + off, len, 1, d);
+}
+
+static uint32_t cx_cfg_rd(int off, int len) {
+    unsigned char d[4];
+    cx_w32(d, 0x80000000u | (5u << 11) | ((uint32_t)off & 0xfc));
+    pci_pio(&cx_bus, 0xcf8, 1, d, 4);
+    memset(d, 0, 4);
+    pci_pio(&cx_bus, 0xcfc + (off & 3), 0, d, len);
+    return cx_r32(d);
+}
+
+static void cx_cfg_wr(int off, int len, uint32_t v) {
+    unsigned char d[4];
+    cx_w32(d, 0x80000000u | (5u << 11) | ((uint32_t)off & 0xfc));
+    pci_pio(&cx_bus, 0xcf8, 1, d, 4);
+    cx_w32(d, v);
+    pci_pio(&cx_bus, 0xcfc + (off & 3), 1, d, len);
+}
+
+/* register offsets */
+enum {
+    CX_USBCMD = 0x40, CX_USBSTS = 0x44, CX_CRCR = 0x58, CX_DCBAAP = 0x70, CX_CONFIG = 0x78,
+    CX_PORTSC = 0x440, CX_MFINDEX = 0x1000, CX_IMAN = 0x1020, CX_IMOD = 0x1024, CX_ERSTSZ = 0x1028,
+    CX_ERSTBA = 0x1030, CX_ERDP = 0x1038, CX_DB = 0x2000
+};
+
+static uint32_t cx_portsc(int port) { return (uint32_t)cx_rd(CX_PORTSC + 16 * (uint64_t)(port - 1), 4); }
+static void cx_portsc_wr(int port, uint32_t v) { cx_wr(CX_PORTSC + 16 * (uint64_t)(port - 1), 4, v); }
+
+/* ---- rings, as a driver keeps them ---- */
+
+typedef struct cx_ring {
+    uint64_t base;
+    int n, idx, pcs;
+} cx_ring;
+
+static cx_ring cx_cmdr, cx_ep0r, cx_ep1r;
+static int cx_ev_seg, cx_ev_idx, cx_ev_ccs, cx_ev_wraps;
+
+static void cx_ring_init(cx_ring *r, uint64_t base, int n) {
+    r->base = base;
+    r->n = n;
+    r->idx = 0;
+    r->pcs = 1;
+    memset(cx_gm + base, 0, (size_t)n * 16);
+    /* the last TRB links back to the start and toggles the cycle */
+    cx_w64(cx_gm + base + (uint64_t)(n - 1) * 16, base);
+    cx_w32(cx_gm + base + (uint64_t)(n - 1) * 16 + 12, (6u << 10) | 2u);
+}
+
+/* write one TRB (D3 without cycle) at the enqueue pointer; its address */
+static uint64_t cx_push(cx_ring *r, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+    uint64_t a = r->base + (uint64_t)r->idx * 16;
+    unsigned char *p = cx_gm + a;
+    cx_w32(p, d0);
+    cx_w32(p + 4, d1);
+    cx_w32(p + 8, d2);
+    cx_w32(p + 12, (d3 & ~1u) | (uint32_t)r->pcs);
+    if (++r->idx == r->n - 1) {
+        unsigned char *l = cx_gm + r->base + (uint64_t)(r->n - 1) * 16;
+        cx_w32(l + 12, (cx_r32(l + 12) & ~1u) | (uint32_t)r->pcs);
+        r->pcs ^= 1;
+        r->idx = 0;
+    }
+    return a;
+}
+
+/* take the next event; 1 with it in E, 0 when the ring has none. Writes ERDP (clearing EHB). */
+static int cx_ev(uint32_t *e) {
+    uint64_t a = (cx_ev_seg ? CX_EV1 : CX_EV0) + (uint64_t)cx_ev_idx * 16;
+    unsigned char *p = cx_gm + a;
+    if ((int)(cx_r32(p + 12) & 1) != cx_ev_ccs) return 0;
+    e[0] = cx_r32(p);
+    e[1] = cx_r32(p + 4);
+    e[2] = cx_r32(p + 8);
+    e[3] = cx_r32(p + 12);
+    if (++cx_ev_idx == CX_NEV) {
+        cx_ev_idx = 0;
+        if (++cx_ev_seg == 2) {
+            cx_ev_seg = 0;
+            cx_ev_ccs ^= 1;
+            cx_ev_wraps++;
+        }
+    }
+    cx_wr(CX_ERDP, 8, ((cx_ev_seg ? CX_EV1 : CX_EV0) + (uint64_t)cx_ev_idx * 16) | (uint64_t)cx_ev_seg | 8);
+    return 1;
+}
+
+static int cx_ev_type(const uint32_t *e) { return (int)((e[3] >> 10) & 63); }
+static int cx_ev_cc(const uint32_t *e) { return (int)(e[2] >> 24); }
+static uint64_t cx_ev_ptr(const uint32_t *e) { return ((uint64_t)e[1] << 32) | e[0]; }
+
+static uint32_t cx_last[4];
+static int cx_cmd_slot;
+
+/* run one command; its completion code (-1 no event, -2 wrong event) */
+static int cx_cmd(uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+    uint64_t a = cx_push(&cx_cmdr, d0, d1, d2, d3);
+    uint32_t e[4];
+    cx_wr(CX_DB, 4, 0);
+    while (cx_ev(e)) {
+        memcpy(cx_last, e, sizeof e);
+        if (cx_ev_type(e) == 33) {
+            if (cx_ev_ptr(e) != a) return -2;
+            cx_cmd_slot = (int)(e[3] >> 24);
+            return cx_ev_cc(e);
+        }
+    }
+    return -1;
+}
+
+/* ---- control transfers on slot SID's default endpoint ---- */
+
+static int cx_got, cx_nev;
+
+/* returns the completion code of the last transfer event; cx_got = bytes received */
+static int cx_ctl(int sid, int rt, int req, int val, int idx, int len) {
+    uint32_t e[4];
+    int cc = -1, in = (rt & 0x80) != 0;
+    cx_push(&cx_ep0r, (uint32_t)rt | ((uint32_t)req << 8) | ((uint32_t)val << 16), (uint32_t)idx | ((uint32_t)len << 16), 8,
+            (2u << 10) | 0x40u | ((len ? (in ? 3u : 2u) : 0u) << 16));
+    if (len) cx_push(&cx_ep0r, CX_BUF, 0, (uint32_t)len, (3u << 10) | 4u | ((uint32_t)in << 16));
+    cx_push(&cx_ep0r, 0, 0, 0, (4u << 10) | 0x20u | ((len && in) ? 0u : 1u << 16));
+    cx_got = len;
+    cx_nev = 0;
+    cx_wr(CX_DB + 4 * (uint64_t)sid, 4, 1);
+    while (cx_ev(e)) {
+        memcpy(cx_last, e, sizeof e);
+        if (cx_ev_type(e) != 32 || (int)(e[3] >> 24) != sid || ((e[3] >> 16) & 31) != 1) continue;
+        cx_nev++;
+        cc = cx_ev_cc(e);
+        if (cc == 13) cx_got = len - (int)(e[2] & 0xffffff);
+    }
+    return cc;
+}
+
+/* ---- contexts ---- */
+
+static unsigned char *cx_in_ctx(void) { return cx_gm + CX_IN; }
+
+static void cx_in_reset(uint32_t drop, uint32_t add) {
+    memset(cx_gm + CX_IN, 0, 33 * 32);
+    cx_w32(cx_gm + CX_IN, drop);
+    cx_w32(cx_gm + CX_IN + 4, add);
+}
+
+/* slot context and EP0 context for the tablet port */
+static void cx_in_addr(int port, int mps) {
+    unsigned char *s = cx_in_ctx() + 32, *e = cx_in_ctx() + 64;
+    cx_in_reset(0, 3);
+    cx_w32(s, (1u << 27) | (1u << 20));          /* 1 context entry, full speed */
+    cx_w32(s + 4, (uint32_t)port << 16);
+    cx_w32(e + 4, (3u << 1) | (4u << 3) | ((uint32_t)mps << 16)); /* CErr 3, control */
+    cx_w64(e + 8, CX_EP0 | 1);
+    cx_w32(e + 16, 8);
+}
+
+static uint32_t cx_out32(uint64_t ctx, int dci, int dw) { return cx_r32(cx_gm + ctx + (uint64_t)dci * 32 + (uint64_t)dw * 4); }
+
+static int cx_ep_state(int dci) { return (int)(cx_out32(CX_OUT, dci, 0) & 7); }
+
+/* one interrupt-IN TRB of LEN bytes into report buffer N; its address */
+static uint64_t cx_int_trb(int n, int len, uint32_t flags) {
+    return cx_push(&cx_ep1r, CX_RBUF + (uint32_t)n * 64, 0, (uint32_t)len, (1u << 10) | flags);
+}
+
+/* collect interrupt-endpoint transfer events into the arrays; their count */
+static uint32_t cx_iev[64][4];
+
+static int cx_int_events(void) {
+    uint32_t e[4];
+    int n = 0;
+    while (cx_ev(e)) {
+        if (cx_ev_type(e) == 32 && ((e[3] >> 16) & 31) == 3 && n < 64) memcpy(cx_iev[n++], e, sizeof e);
+    }
+    return n;
+}
+
+static int cx_report_is(int n, int btn, int x, int y, int w, int p) {
+    const unsigned char *r = cx_gm + CX_RBUF + n * 64;
+    return r[0] == btn && (int)cx_r16(r + 1) == x && (int)cx_r16(r + 3) == y && (signed char)r[5] == w && (signed char)r[6] == p;
+}
+
+static int cx_abs(long v, long n) { return (int)((v * 32767 + (n - 1) / 2) / (n - 1)); }
+
+static int cx_find_str(int idx, const char *want) {
+    char s[64];
+    int i, n;
+    if (cx_ctl(1, 0x80, 6, 0x0300 | idx, 0x0409, 255) != 1 || cx_got < 2) return 0;
+    n = (cx_gm[CX_BUF] - 2) / 2;
+    if (n >= (int)sizeof s || n < 0) return 0;
+    for (i = 0; i < n; i++) s[i] = (char)cx_gm[CX_BUF + 2 + 2 * i];
+    s[n] = 0;
+    return !strcmp(s, want);
+}
+
+/* ---- the checks ---- */
+
+static void cx_pci_caps(void) {
+    uint32_t cap, x;
+    int i, ext, ports2 = 0, ports3 = 0, first2 = 0, first3 = 0;
+    cx_ok(cx_cfg_rd(8, 4) >> 8 == 0x0c0330, "class code 0c:03:30 (xHCI)");
+    cx_ok(cx_cfg_rd(0, 2) == XH_PCI_VENDOR && cx_cfg_rd(2, 2) == XH_PCI_DEVICE, "pci ids");
+    cx_cfg_wr(0x10, 4, 0xffffffffu);
+    cx_cfg_wr(0x14, 4, 0xffffffffu);
+    cx_ok(cx_cfg_rd(0x10, 4) == 0xffffc004u && cx_cfg_rd(0x14, 4) == 0xffffffffu, "bar0 64-bit memory, 16 KiB");
+    cx_cfg_wr(0x10, 4, CX_BAR);
+    cx_cfg_wr(0x14, 4, 0);
+    cx_cfg_wr(PCI_COMMAND, 2, 6);
+    cx_ok(cx_cfg_rd(0x60, 1) == 0x30 && cx_cfg_rd(0x3d, 1) == 1, "SBRN usb 3.0 and INTA pin");
+    cap = cx_cfg_rd(PCI_CAPPTR, 1);
+    cx_ok(cx_cfg_rd(cap, 1) == 0x11 && (cx_cfg_rd(cap + 2, 2) & 0x7ff) == 0 && cx_cfg_rd(cap + 4, 4) == 0x3000 &&
+              cx_cfg_rd(cap + 8, 4) == 0x3800,
+          "msi-x capability: one vector, table and pba in bar0");
+    cx_ok(cx_rd(0, 1) == 0x40 && cx_rd(2, 2) == 0x0100, "CAPLENGTH 0x40, HCIVERSION 1.0");
+    x = (uint32_t)cx_rd(4, 4);
+    cx_ok((x & 0xff) == 8 && ((x >> 8) & 0x7ff) == 1 && (x >> 24) == 8, "HCSPARAMS1: 8 slots, 1 interrupter, 8 ports");
+    x = (uint32_t)cx_rd(8, 4);
+    cx_ok(((x >> 4) & 15) == 4 && ((x >> 27) & 31) == 0 && ((x >> 21) & 31) == 0, "HCSPARAMS2: ERST max 16, no scratchpad");
+    x = (uint32_t)cx_rd(0x10, 4);
+    cx_ok((x & 1) && !(x & 4) && (x >> 16) == 0x140, "HCCPARAMS1: 64-bit, 32-byte contexts, no port power control, xECP");
+    cx_ok(cx_rd(0x14, 4) == 0x2000 && cx_rd(0x18, 4) == 0x1000 && cx_rd(0x48, 4) == 1, "DBOFF, RTSOFF, PAGESIZE 4K");
+    /* walk the extended capabilities */
+    ext = (int)((x >> 16) << 2);
+    for (i = 0; i < 8 && ext; i++) {
+        uint32_t d0 = (uint32_t)cx_rd((uint64_t)ext, 4), d2 = (uint32_t)cx_rd((uint64_t)ext + 8, 4);
+        if ((d0 & 0xff) == 2 && cx_rd((uint64_t)ext + 4, 4) == 0x20425355u) {
+            if ((d0 >> 24) == 2) {
+                first2 = (int)(d2 & 0xff);
+                ports2 = (int)((d2 >> 8) & 0xff);
+            }
+            if ((d0 >> 24) == 3) {
+                first3 = (int)(d2 & 0xff);
+                ports3 = (int)((d2 >> 8) & 0xff);
+            }
+        }
+        ext = (int)((d0 >> 8) & 0xff) ? ext + (int)(((d0 >> 8) & 0xff) << 2) : 0;
+    }
+    cx_ok(first2 == 1 && ports2 == 4 && first3 == 5 && ports3 == 4, "supported protocols: usb2 ports 1-4, usb3 ports 5-8");
+}
+
+static void cx_start(void) {
+    uint32_t sc;
+    cx_wr(CX_DCBAAP, 8, 0x12340000ULL);
+    cx_wr(CX_USBCMD, 4, 2); /* HCRST */
+    cx_ok(cx_rd(CX_USBCMD, 4) == 0 && (cx_rd(CX_USBSTS, 4) & 0x801) == 1, "HCRST done: halted, controller ready");
+    cx_ok(cx_rd(CX_DCBAAP, 8) == 0 && cx_rd(CX_CRCR, 8) == 0 && cx_rd(CX_IMOD, 4) == 4000, "HCRST clears registers");
+    sc = cx_portsc(1);
+    cx_ok((sc & 0x203) == 0x201 && (sc & 0x20000) && ((sc >> 10) & 15) == 1 && !(sc & 0x10),
+          "port 1: connected, powered, not enabled, full speed, connect change");
+    cx_ok((cx_portsc(2) & 0x20203) == 0x200 && ((cx_portsc(2) >> 5) & 15) == 5, "port 2 (usb2): powered, empty");
+    cx_ok((cx_portsc(5) & 0x20203) == 0x200 && ((cx_portsc(5) >> 5) & 15) == 5, "port 5 (usb3): powered, RxDetect");
+    cx_ok(cx_rd(CX_USBSTS, 4) & 0x10, "USBSTS port change detect after reset");
+
+    /* the driver's setup */
+    memset(cx_gm, 0, CX_GM);
+    cx_wr(CX_CONFIG, 4, 8);
+    cx_wr(CX_DCBAAP, 8, CX_DCBAA);
+    cx_ring_init(&cx_cmdr, CX_CMD, CX_NCMD);
+    cx_wr(CX_CRCR, 8, CX_CMD | 1);
+    cx_w64(cx_gm + CX_ERST, CX_EV0);
+    cx_w32(cx_gm + CX_ERST + 8, CX_NEV);
+    cx_w64(cx_gm + CX_ERST + 16, CX_EV1);
+    cx_w32(cx_gm + CX_ERST + 24, CX_NEV);
+    cx_ev_seg = cx_ev_idx = 0;
+    cx_ev_ccs = 1;
+    cx_wr(CX_ERSTSZ, 4, 2);
+    cx_wr(CX_ERDP, 8, CX_EV0);
+    cx_wr(CX_ERSTBA, 4, CX_ERST); /* two 32-bit halves, as some drivers write */
+    cx_wr(CX_ERSTBA + 4, 4, 0);
+    cx_wr(CX_IMAN, 4, 2);
+    cx_ok(cx_rd(CX_CONFIG, 4) == 8 && cx_rd(CX_DCBAAP, 8) == CX_DCBAA && cx_rd(CX_ERSTBA, 8) == CX_ERST,
+          "operational and runtime registers hold their values");
+    cx_ok((cx_rd(CX_CRCR, 8) & ~0xfULL) == 0, "CRCR reads no pointer");
+    cx_clock = 1000000000;
+    cx_wr(CX_USBCMD, 4, 5); /* R/S, INTE */
+    cx_ok(!(cx_rd(CX_USBSTS, 4) & 1), "running: HCH clear");
+}
+
+static void cx_ports(void) {
+    uint32_t e[4], sc;
+    int n = 0;
+    /* the connection seen before R/S arrives as a Port Status Change event once running */
+    cx_ok(cx_intx == 1 && (cx_rd(CX_IMAN, 4) & 3) == 3 && (cx_rd(CX_USBSTS, 4) & 8), "interrupt raised: IP, EINT, INTx");
+    cx_ok((cx_rd(CX_ERDP, 4) & 8) == 8, "ERDP event handler busy while pending");
+    cx_wr(CX_USBSTS, 4, 0x18);
+    cx_wr(CX_IMAN, 4, 3);
+    cx_ok(cx_intx == 0 && (cx_rd(CX_IMAN, 4) & 3) == 2 && !(cx_rd(CX_USBSTS, 4) & 0x18), "IP and EINT/PCD write-1-to-clear");
+    cx_ok(cx_ev(e) && cx_ev_type(e) == 34 && (e[0] >> 24) == 1 && cx_ev_cc(e) == 1 && (e[3] & 1) == 1,
+          "port status change event for port 1 (cycle 1)");
+    cx_ok((cx_rd(CX_ERDP, 4) & 8) == 0 && !cx_ev(e), "ERDP write clears EHB; no more events");
+    /* clear CSC by writing it back: the port stays connected */
+    sc = cx_portsc(1);
+    cx_portsc_wr(1, (sc & 0x0e00c3e0u) | 0x20000u);
+    sc = cx_portsc(1);
+    cx_ok((sc & 1) && !(sc & 0xfe0000), "CSC cleared, CCS stays");
+    /* port reset */
+    cx_portsc_wr(1, (sc & 0x0e00c3e0u) | 0x10u);
+    sc = cx_portsc(1);
+    cx_ok((sc & 0x13) == 0x03 && (sc & 0x200000) && ((sc >> 5) & 15) == 0, "port reset: enabled, U0, PRC, PR clear");
+    cx_ok(cx_ev(e) && cx_ev_type(e) == 34 && (e[0] >> 24) == 1, "port status change event after reset");
+    cx_portsc_wr(1, 0x200000u | 0x200u);
+    cx_ok(!(cx_portsc(1) & 0xfe0000) && (cx_portsc(1) & 2), "PRC cleared, port still enabled");
+    /* writing PED as 1 disables the port (a read-back write is the classic mistake) */
+    cx_portsc_wr(1, cx_portsc(1));
+    sc = cx_portsc(1);
+    cx_ok(!(sc & 2) && (sc & 1) && !(sc & 0xfe0000) && ((sc >> 5) & 15) == 7, "PED write 1 disables: Polling, no change bit");
+    cx_ok(!cx_ev(e), "disable by software makes no event");
+    /* a reset on an empty port does nothing */
+    cx_portsc_wr(2, 0x10);
+    cx_ok((cx_portsc(2) & 0x200013) == 0, "reset on an empty port ignored");
+    cx_portsc_wr(1, 0x10);
+    cx_ok((cx_portsc(1) & 3) == 3 && cx_ev(e) && cx_ev_type(e) == 34, "port enabled again by reset");
+    cx_portsc_wr(1, 0x200000u);
+    while (cx_ev(e)) n++;
+    cx_ok(n == 0, "no stray events");
+}
+
+static void cx_enumerate(void) {
+    int cc;
+    unsigned char *b = cx_gm + CX_BUF;
+    cx_ok(cx_cmd(0, 0, 0, 23u << 10) == 1 && cx_cmd_slot == 0, "No Op command completes");
+    cx_ok(cx_cmd(0, 0, 0, 0x7fu << 10) == 5, "unknown command: TRB error");
+    cx_ok(cx_cmd(CX_IN, 0, 0, (11u << 10) | (1u << 24)) == 11, "Address Device on a slot not enabled");
+    cc = cx_cmd(0, 0, 0, 9u << 10);
+    cx_ok(cc == 1 && cx_cmd_slot == 1, "Enable Slot gives slot 1");
+    cx_w64(cx_gm + CX_DCBAA + 8, CX_OUT);
+    cx_ring_init(&cx_ep0r, CX_EP0, CX_NEP0);
+    /* BSR=1: default state, no SET_ADDRESS */
+    cx_in_addr(1, 8);
+    cx_ok(cx_cmd(CX_IN, 0, 0, (11u << 10) | (1u << 9) | (1u << 24)) == 1, "Address Device BSR=1");
+    cx_ok((cx_out32(CX_OUT, 0, 3) >> 27) == 1 && (cx_out32(CX_OUT, 0, 3) & 0xff) == 0 && cx_ep_state(1) == 1,
+          "slot Default, address 0, EP0 running");
+    cc = cx_ctl(1, 0x80, 6, 0x0100, 0, 8);
+    cx_ok(cc == 1 && cx_got == 8 && b[0] == 18 && b[1] == 1 && b[7] == 64, "first 8 bytes of the device descriptor");
+    cx_ok(cx_nev == 1, "one event per control transfer (status IOC)");
+    /* BSR=0 from Default: the address */
+    cx_ok(cx_cmd(CX_IN, 0, 0, (11u << 10) | (1u << 24)) == 1, "Address Device BSR=0");
+    cx_ok((cx_out32(CX_OUT, 0, 3) >> 27) == 2 && (cx_out32(CX_OUT, 0, 3) & 0xff) == 1, "slot Addressed with address 1");
+    cx_ok(cx_cmd(CX_IN, 0, 0, (11u << 10) | (1u << 24)) == 19, "Address Device when Addressed: context state error");
+    /* the EP0 ring restarts at its base after Address Device */
+    cx_ring_init(&cx_ep0r, CX_EP0, CX_NEP0);
+    /* EP0 max packet 64 by Evaluate Context */
+    cx_in_reset(0, 2);
+    cx_w32(cx_in_ctx() + 64 + 4, 64u << 16);
+    cx_ok(cx_cmd(CX_IN, 0, 0, (13u << 10) | (1u << 24)) == 1 && (cx_out32(CX_OUT, 1, 1) >> 16) == 64, "Evaluate Context: EP0 max packet 64");
+    cc = cx_ctl(1, 0x80, 6, 0x0100, 0, 18);
+    cx_ok(cc == 1 && cx_got == 18 && cx_r16(b + 2) == 0x0200 && cx_r16(b + 8) == XH_USB_VENDOR && cx_r16(b + 10) == XH_USB_PRODUCT &&
+              b[17] == 1,
+          "device descriptor: usb 2.0, ids, one configuration");
+    cc = cx_ctl(1, 0x80, 6, 0x0200, 0, 9);
+    cx_ok(cc == 1 && cx_got == 9 && cx_r16(b + 2) == 34 && b[4] == 1 && b[5] == 1, "configuration descriptor head: 34 bytes");
+    memset(b, 0, 256);
+    cc = cx_ctl(1, 0x80, 6, 0x0200, 0, 255);
+    cx_ok(cc == 1 && cx_got == 34 && cx_nev == 2, "short packet on a long request: short event then status");
+    cx_ok(b[9 + 5] == 3 && b[9 + 6] == 0 && b[9 + 7] == 0 && b[18 + 1] == 0x21 && b[18 + 6] == 0x22 && b[27 + 2] == 0x81 &&
+              b[27 + 3] == 3 && cx_r16(b + 27 + 4) == 8,
+          "interface HID (no boot), HID descriptor, endpoint 0x81 interrupt 8 bytes");
+    cx_ok(cx_r16(b + 18 + 7) == 70, "HID descriptor names a 70-byte report descriptor");
+    cc = cx_ctl(1, 0x81, 6, 0x2200, 0, 70);
+    cx_ok(cc == 1 && cx_got == 70 && b[0] == 0x05 && b[1] == 0x01 && b[2] == 0x09 && b[3] == 0x02 && b[69] == 0xc0 && b[68] == 0xc0,
+          "report descriptor: generic desktop mouse");
+    {
+        int i, absxy = 0, pan = 0;
+        for (i = 0; i + 2 < 70; i++) {
+            if (b[i] == 0x26 && b[i + 1] == 0xff && b[i + 2] == 0x7f) absxy = 1;
+            if (b[i] == 0x0a && b[i + 1] == 0x38 && b[i + 2] == 0x02) pan = 1;
+        }
+        cx_ok(absxy && pan, "report descriptor: X/Y logical max 32767, AC Pan");
+    }
+    cc = cx_ctl(1, 0x80, 6, 0x0300, 0, 255);
+    cx_ok(cc == 1 && cx_got == 4 && cx_r16(b + 2) == 0x0409, "string 0: US English");
+    cx_ok(cx_find_str(1, "cx-qemu") && cx_find_str(2, "cx-qemu USB tablet") && cx_find_str(3, "CXQ-TABLET-0001"), "strings 1-3");
+    cc = cx_ctl(1, 0x80, 0, 0, 0, 2);
+    cx_ok(cc == 1 && cx_got == 2 && b[0] == 0 && b[1] == 0, "GET_STATUS device");
+}
+
+static void cx_stall(void) {
+    uint32_t e[4];
+    uint64_t a;
+    int cc;
+    /* device qualifier: a full-speed-only device stalls */
+    cc = cx_ctl(1, 0x80, 6, 0x0600, 0, 10);
+    cx_ok(cc == 6 && cx_ep_state(1) == 2, "device qualifier: STALL, EP0 halted");
+    cx_ok((cx_last[2] & 0xffffff) == 10 && cx_ev_ptr(cx_last) == CX_EP0 + (uint64_t)(cx_ep0r.idx - 2) * 16,
+          "stall event on the data stage TRB with the full residual");
+    cx_ok((cx_out32(CX_OUT, 1, 2) & ~15u) == (uint32_t)cx_ev_ptr(cx_last), "halted EP0 dequeue at the stalled TRB");
+    cx_wr(CX_DB + 4, 4, 1);
+    cx_ok(!cx_ev(e), "doorbell on a halted endpoint does nothing");
+    cx_ok(cx_cmd(0, 0, 0, (15u << 10) | (1u << 16) | (1u << 24)) == 19, "Stop Endpoint on a halted endpoint: context state");
+    cx_ok(cx_cmd(0, 0, 0, (14u << 10) | (1u << 16) | (1u << 24)) == 1 && cx_ep_state(1) == 3, "Reset Endpoint: stopped");
+    cx_ok(cx_cmd(0, 0, 0, (14u << 10) | (1u << 16) | (1u << 24)) == 19, "Reset Endpoint when not halted: context state");
+    a = CX_EP0 + (uint64_t)cx_ep0r.idx * 16;
+    cx_ok(cx_cmd((uint32_t)a | (uint32_t)cx_ep0r.pcs, 0, 0, (16u << 10) | (1u << 16) | (1u << 24)) == 1 &&
+              (cx_out32(CX_OUT, 1, 2) & ~15u) == (uint32_t)a && (cx_out32(CX_OUT, 1, 2) & 1) == (uint32_t)cx_ep0r.pcs,
+          "Set TR Dequeue Pointer past the stalled TD");
+    /* unknown request without data: stall on the status stage */
+    cc = cx_ctl(1, 0x40, 0x99, 0, 0, 0);
+    cx_ok(cc == 6 && cx_ev_ptr(cx_last) == CX_EP0 + (uint64_t)(cx_ep0r.idx - 1) * 16, "vendor request: STALL on the status stage");
+    cx_cmd(0, 0, 0, (14u << 10) | (1u << 16) | (1u << 24));
+    a = CX_EP0 + (uint64_t)cx_ep0r.idx * 16;
+    cx_cmd((uint32_t)a | (uint32_t)cx_ep0r.pcs, 0, 0, (16u << 10) | (1u << 16) | (1u << 24));
+    cc = cx_ctl(1, 0x80, 6, 0x0100, 0, 18);
+    cx_ok(cc == 1 && cx_got == 18 && cx_ep_state(1) == 1, "doorbell restarts the stopped endpoint; transfers work again");
+    /* a setup TRB without immediate data is a TRB error */
+    cx_push(&cx_ep0r, 0, 0, 8, (2u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 1);
+    cx_ok(cx_ev(e) && cx_ev_type(e) == 32 && cx_ev_cc(e) == 5, "setup without IDT: TRB error");
+}
+
+static void cx_configure(void) {
+    unsigned char *b = cx_gm + CX_BUF, *ep;
+    int cc;
+    cc = cx_ctl(1, 0x00, 9, 1, 0, 0);
+    cx_ok(cc == 1 && cx_x.d_config == 1, "SET_CONFIGURATION 1");
+    cc = cx_ctl(1, 0x80, 8, 0, 0, 1);
+    cx_ok(cc == 1 && b[0] == 1, "GET_CONFIGURATION");
+    cx_ok(cx_ctl(1, 0x21, 0x0a, 0, 0, 0) == 1 && cx_ctl(1, 0xa1, 0x02, 0, 0, 1) == 1 && b[0] == 0, "SET_IDLE 0 and GET_IDLE");
+    cx_ok(cx_ctl(1, 0x21, 0x0b, 1, 0, 0) == 1 && cx_ctl(1, 0xa1, 0x03, 0, 0, 1) == 1 && b[0] == 1, "SET_PROTOCOL report, GET_PROTOCOL");
+    cx_ok(cx_ctl(1, 0x21, 0x09, 0x0200, 0, 1) == 6, "SET_REPORT (no output report): STALL");
+    cx_cmd(0, 0, 0, (14u << 10) | (1u << 16) | (1u << 24));
+    cx_cmd((uint32_t)(CX_EP0 + (uint64_t)cx_ep0r.idx * 16) | (uint32_t)cx_ep0r.pcs, 0, 0, (16u << 10) | (1u << 16) | (1u << 24));
+    cx_ok(cx_ctl(1, 0x80, 0, 0, 0, 2) == 1, "default endpoint recovered");
+    /* Configure Endpoint: EP1 IN interrupt, DCI 3 */
+    cx_ring_init(&cx_ep1r, CX_EP1, CX_NEP1);
+    cx_in_reset(0, 1u | (1u << 3));
+    cx_w32(cx_in_ctx() + 32, (3u << 27) | (1u << 20));
+    cx_w32(cx_in_ctx() + 32 + 4, 1u << 16);
+    ep = cx_in_ctx() + 32 * 4;
+    cx_w32(ep, 6u << 16);                                      /* interval 2^6 * 125 us */
+    cx_w32(ep + 4, (3u << 1) | (7u << 3) | (8u << 16));        /* interrupt IN, 8 bytes */
+    cx_w64(ep + 8, CX_EP1 | 1);
+    cx_w32(ep + 16, 8 | (8u << 16));
+    cx_ok(cx_cmd(CX_IN, 0, 0, (12u << 10) | (1u << 24)) == 1, "Configure Endpoint");
+    cx_ok((cx_out32(CX_OUT, 0, 3) >> 27) == 3 && (cx_out32(CX_OUT, 0, 0) >> 27) == 3 && cx_ep_state(3) == 1 &&
+              ((cx_out32(CX_OUT, 3, 1) >> 3) & 7) == 7,
+          "slot Configured, 3 context entries, EP 1 IN running");
+    cc = cx_ctl(1, 0xa1, 0x01, 0x0100, 0, 7);
+    cx_ok(cc == 1 && cx_got == 7 && b[0] == 0 && cx_r16(b + 1) == 0, "GET_REPORT before any input");
+}
+
+static void cx_reports(void) {
+    uint32_t e[4];
+    int n, i;
+    uint64_t a0, a1;
+    vin_init_sink(&cx_k, 1, xh_tablet_sink, &cx_x);
+    a0 = cx_int_trb(0, 8, 0x24u);
+    a1 = cx_int_trb(1, 8, 0x24u);
+    cx_wr(CX_DB + 4, 4, 3);
+    cx_ok(!cx_ev(e), "interrupt TRBs wait while there is no input");
+    vin_move(&cx_k, 100, 50, 1024, 768);
+    vin_flush(&cx_k);
+    n = cx_int_events();
+    cx_ok(n == 1 && cx_ev_cc(cx_iev[0]) == 13 && (cx_iev[0][2] & 0xffffff) == 1 && cx_ev_ptr(cx_iev[0]) == a0,
+          "a move completes the first TRB: short packet, 7 of 8 bytes");
+    cx_ok(cx_report_is(0, 0, cx_abs(100, 1024), cx_abs(50, 768), 0, 0), "report: no buttons, absolute X/Y of pixel (100, 50)");
+    vin_button(&cx_k, VIN_BTN_LEFT, 1);
+    vin_flush(&cx_k);
+    n = cx_int_events();
+    cx_ok(n == 1 && cx_ev_ptr(cx_iev[0]) == a1 && cx_report_is(1, 1, cx_abs(100, 1024), cx_abs(50, 768), 0, 0), "left button down at the same spot");
+    /* no TRB posted: the release keeps its position, the moves after it coalesce */
+    vin_button(&cx_k, VIN_BTN_LEFT, 0);
+    vin_move(&cx_k, 10, 10, 100, 100);
+    vin_move(&cx_k, 20, 20, 100, 100);
+    vin_move(&cx_k, 99, 99, 100, 100);
+    vin_flush(&cx_k);
+    cx_ok(cx_x.rq_n == 2 && cx_k.qn == 0, "release kept apart, the moves after it coalesce");
+    for (i = 0; i < 2; i++) cx_int_trb(2 + i, 8, 0x24u);
+    cx_wr(CX_DB + 4, 4, 3);
+    n = cx_int_events();
+    cx_ok(n == 2 && cx_report_is(2, 0, cx_abs(100, 1024), cx_abs(50, 768), 0, 0) && cx_report_is(3, 0, 32767, 32767, 0, 0),
+          "release at the click position, then the last position (bottom right)");
+    /* wheel and AC Pan */
+    vin_wheel(&cx_k, 2);
+    vin_hwheel(&cx_k, -1);
+    vin_flush(&cx_k);
+    cx_int_trb(4, 8, 0x24u);
+    cx_int_trb(5, 8, 0x24u);
+    cx_wr(CX_DB + 4, 4, 3);
+    n = cx_int_events();
+    cx_ok(n == 2 && cx_report_is(4, 0, 32767, 32767, 2, 0) && cx_report_is(5, 0, 32767, 32767, 0, -1), "wheel +2 and AC Pan -1 reports");
+    vin_button(&cx_k, VIN_BTN_RIGHT, 1);
+    vin_button(&cx_k, VIN_BTN_MIDDLE, 1);
+    vin_flush(&cx_k);
+    cx_ok(cx_x.rq_n == 2, "right and middle presses wait for TRBs");
+    /* the report queue fills: the sink refuses, vinput keeps the events */
+    for (i = 0; i < 24; i++) vin_button(&cx_k, VIN_BTN_LEFT, !(i & 1));
+    vin_flush(&cx_k);
+    cx_ok(cx_x.rq_n == XH_RQ && cx_k.qn > 0, "full report queue: events stay queued in vinput");
+    {
+        int pending = 0, round, got = 0;
+        for (round = 0; round < 20 && (cx_k.qn || cx_x.rq_n); round++) {
+            while (pending < 6) {
+                cx_int_trb(pending, 8, 0x24u);
+                pending++;
+            }
+            cx_wr(CX_DB + 4, 4, 3);
+            n = cx_int_events();
+            vin_flush(&cx_k);
+            xh_poll(&cx_x);
+            n += cx_int_events();
+            pending -= n;
+            got += n;
+        }
+        cx_ok(cx_k.qn == 0 && cx_x.rq_n == 0 && got == 26, "queue drains once TRBs are posted");
+    }
+    cx_ok(cx_x.reports == 32 && cx_x.dropped == 0, "every report delivered, none dropped");
+    cx_ok(cx_ev_wraps >= 1, "event ring wrapped (two segments, cycle toggled)");
+    cx_ok(cx_ctl(1, 0xa1, 0x01, 0x0100, 0, 7) == 1 && cx_gm[CX_BUF] == 6 && cx_r16(cx_gm + CX_BUF + 1) == 32767, "GET_REPORT: current state");
+    /* clear the buttons and drain the remaining TRBs for later tests */
+    vin_button(&cx_k, VIN_BTN_RIGHT, 0);
+    vin_button(&cx_k, VIN_BTN_MIDDLE, 0);
+    vin_flush(&cx_k);
+    cx_int_events();
+}
+
+static void cx_trb_features(void) {
+    uint32_t e[4];
+    uint64_t a, pend;
+    int n, ints;
+    /* drain TRBs still posted: stop, then move the dequeue pointer to the enqueue pointer */
+    cx_ok(cx_cmd(0, 0, 0, (15u << 10) | (3u << 16) | (1u << 24)) == 1 && cx_ep_state(3) == 3, "Stop Endpoint on EP 1 IN");
+    cx_ok(cx_cmd(0, 0, 0, (15u << 10) | (3u << 16) | (1u << 24)) == 19, "Stop Endpoint again: context state error");
+    a = CX_EP1 + (uint64_t)cx_ep1r.idx * 16;
+    cx_ok(cx_cmd((uint32_t)a | (uint32_t)cx_ep1r.pcs, 0, 0, (16u << 10) | (3u << 16) | (1u << 24)) == 1, "Set TR Dequeue on EP 1 IN");
+    /* a waiting TRB, then Stop Endpoint: a Stopped transfer event before the command completion */
+    pend = cx_int_trb(0, 8, 0x24u);
+    cx_wr(CX_DB + 4, 4, 3);
+    cx_ok(!cx_ev(e), "waiting TRB, no event");
+    cx_push(&cx_cmdr, 0, 0, 0, (15u << 10) | (3u << 16) | (1u << 24));
+    cx_wr(CX_DB, 4, 0);
+    cx_ok(cx_ev(e) && cx_ev_type(e) == 32 && cx_ev_cc(e) == 27 && cx_ev_ptr(e) == pend && ((e[3] >> 16) & 31) == 3,
+          "stopped-length-invalid event for the waiting TRB");
+    cx_ok(cx_ev(e) && cx_ev_type(e) == 33 && cx_ev_cc(e) == 1, "then the Stop Endpoint completion");
+    cx_ok(cx_ep_state(3) == 3 && (cx_out32(CX_OUT, 3, 2) & ~15u) == (uint32_t)pend, "stopped EP dequeue at the waiting TRB");
+    /* restart by doorbell: the TRB is still there */
+    cx_wr(CX_DB + 4, 4, 3);
+    vin_move(&cx_k, 0, 0, 10, 10);
+    vin_flush(&cx_k);
+    n = cx_int_events();
+    cx_ok(n == 1 && cx_ev_ptr(cx_iev[0]) == pend && cx_report_is(0, 0, 0, 0, 0, 0), "restarted endpoint completes the same TRB");
+    /* Event Data: Normal (chain, no ISP) + Event Data (IOC) */
+    cx_int_trb(1, 8, 0x10u);
+    cx_push(&cx_ep1r, 0xabcd0001u, 0x12345678u, 0, (7u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 3);
+    vin_move(&cx_k, 5, 5, 10, 10);
+    vin_flush(&cx_k);
+    n = cx_int_events();
+    cx_ok(n == 1 && (cx_iev[0][3] & 4) && cx_ev_ptr(cx_iev[0]) == 0x12345678abcd0001ULL && (cx_iev[0][2] & 0xffffff) == 7 &&
+              cx_ev_cc(cx_iev[0]) == 13,
+          "event data event: ED flag, its value, 7 bytes, short packet code");
+    /* BEI: the event is written, no interrupt */
+    cx_wr(CX_IMAN, 4, 3);
+    ints = cx_intx_n;
+    cx_int_trb(2, 8, 0x24u | 0x200u);
+    cx_wr(CX_DB + 4, 4, 3);
+    vin_move(&cx_k, 1, 1, 10, 10);
+    vin_flush(&cx_k);
+    cx_ok(cx_intx_n == ints && !(cx_rd(CX_IMAN, 4) & 1), "BEI: no interrupt");
+    cx_ok(cx_int_events() == 1, "BEI: the event is on the ring");
+    /* interrupt again for a normal TRB */
+    cx_int_trb(3, 8, 0x24u);
+    cx_wr(CX_DB + 4, 4, 3);
+    vin_move(&cx_k, 2, 2, 10, 10);
+    vin_flush(&cx_k);
+    cx_ok(cx_intx == 1, "interrupt for the next report");
+    cx_wr(CX_IMAN, 4, 3);
+    cx_int_events();
+    cx_ok(cx_intx == 0, "INTx follows IP");
+}
+
+static void cx_msix(void) {
+    int cap = (int)cx_cfg_rd(PCI_CAPPTR, 1);
+    uint32_t e[4];
+    cx_cfg_wr(cap + 2, 2, 0x8000);
+    cx_ok(cx_intx == 0, "msi-x enabled: INTx stays low");
+    cx_wr(0x3000, 8, 0xfee00000u);
+    cx_wr(0x3008, 4, 0x4031);
+    /* the vector is masked: the message waits in the PBA, IP stays */
+    cx_ok(cx_cmd(0, 0, 0, 23u << 10) == 1 && cx_msi_n == 0, "masked vector: no message");
+    cx_ok((cx_rd(0x3800, 4) & 1) && (cx_rd(CX_IMAN, 4) & 1), "pending bit set, IP stays");
+    cx_wr(0x300c, 4, 0);
+    cx_ok(cx_msi_n == 1 && cx_msi_addr == 0xfee00000u && cx_msi_data == 0x4031 && !(cx_rd(0x3800, 4) & 1), "unmask sends the message");
+    cx_ok(!(cx_rd(CX_IMAN, 4) & 1), "message write clears IP");
+    cx_ok(cx_cmd(0, 0, 0, 23u << 10) == 1 && cx_msi_n == 2, "next event: next message");
+    cx_ok(!cx_ev(e), "no stray events");
+}
+
+static void cx_commands(void) {
+    int i, ok = 1;
+    unsigned char *bw = cx_gm + CX_BW;
+    /* command abort: the ring is idle, it stops at the next command */
+    cx_ok((cx_rd(CX_CRCR, 4) & 8) == 8, "CRR set while the command ring runs");
+    cx_wr(CX_CRCR, 4, 4);
+    {
+        uint32_t e[4];
+        cx_ok(cx_ev(e) && cx_ev_type(e) == 33 && cx_ev_cc(e) == 24 && cx_ev_ptr(e) == CX_CMD + (uint64_t)cx_cmdr.idx * 16,
+              "Command Abort: Command Ring Stopped event at the next command");
+    }
+    cx_ok((cx_rd(CX_CRCR, 4) & 8) == 0, "CRR clear after the abort");
+    cx_ok(cx_cmd(0, 0, 0, 23u << 10) == 1, "doorbell restarts the command ring");
+    /* Get Port Bandwidth */
+    memset(bw, 0xee, 16);
+    cx_ok(cx_cmd(CX_BW, 0, 0, (21u << 10) | (3u << 16)) == 1 && bw[1] == 100 && bw[8] == 100 && bw[9] == 0xee,
+          "Get Port Bandwidth: 100% free on every root port");
+    /* slots up to MaxSlotsEn, then none */
+    for (i = 2; i <= 8; i++) ok &= cx_cmd(0, 0, 0, 9u << 10) == 1 && cx_cmd_slot == i;
+    cx_ok(ok, "Enable Slot gives slots 2..8");
+    cx_ok(cx_cmd(0, 0, 0, 9u << 10) == 9, "no slots available");
+    cx_ok(cx_cmd(0, 0, 0, (10u << 10) | (5u << 24)) == 1 && cx_cmd(0, 0, 0, 9u << 10) == 1 && cx_cmd_slot == 5, "Disable Slot frees it");
+    /* address device on an empty port: transaction error; BSR=1 succeeds */
+    cx_w64(cx_gm + CX_DCBAA + 16, CX_OUT2);
+    cx_in_addr(2, 8);
+    cx_ok(cx_cmd(CX_IN, 0, 0, (11u << 10) | (2u << 24)) == 4, "Address Device for an empty port: USB transaction error");
+    cx_ok(cx_cmd(CX_IN, 0, 0, (11u << 10) | (1u << 9) | (2u << 24)) == 1 && (cx_out32(CX_OUT2, 0, 3) >> 27) == 1, "BSR=1 on an empty port");
+    cx_ok(cx_cmd(0, 0, 0, (13u << 10) | (3u << 24)) == 19, "Evaluate Context on an Enabled slot: context state");
+    /* deconfigure, reset device */
+    cx_ok(cx_cmd(0, 0, 0, (12u << 10) | (1u << 9) | (1u << 24)) == 1 && (cx_out32(CX_OUT, 0, 3) >> 27) == 2 && cx_ep_state(3) == 0,
+          "Configure Endpoint DC=1: Addressed, EP 1 IN disabled");
+    cx_ok(xh_tablet_sink(&cx_x, 0, 0, 0) == 0 && cx_x.rq_n == 0, "no reports queued while nothing reads them");
+    cx_ok(cx_cmd(0, 0, 0, (17u << 10) | (1u << 24)) == 1 && (cx_out32(CX_OUT, 0, 3) >> 27) == 1 && (cx_out32(CX_OUT, 0, 3) & 0xff) == 0,
+          "Reset Device: Default, address 0");
+    cx_ok(cx_cmd(0, 0, 0, (17u << 10) | (4u << 24)) == 19, "Reset Device on an Enabled slot: context state");
+    cx_ok(cx_cmd(0, 0, 0, (10u << 10) | (1u << 24)) == 1 && cx_cmd(0, 0, 0, (14u << 10) | (1u << 16) | (1u << 24)) == 11,
+          "commands for a disabled slot: slot not enabled");
+}
+
+static void cx_suspend_mfindex(void) {
+    uint32_t e[4], sc, m0, m1;
+    /* suspend (U3) and resume (Resume, then U0): link state change on the way back */
+    cx_portsc_wr(1, 0x10000u | (3u << 5));
+    sc = cx_portsc(1);
+    cx_ok(((sc >> 5) & 15) == 3 && !(sc & 0x400000), "port suspended (U3), no change bit");
+    cx_portsc_wr(1, 0x10000u | (15u << 5));
+    cx_ok(((cx_portsc(1) >> 5) & 15) == 15, "resume signalling");
+    cx_portsc_wr(1, 0x10000u | (0u << 5));
+    sc = cx_portsc(1);
+    cx_ok(((sc >> 5) & 15) == 0 && (sc & 0x400000) && cx_ev(e) && cx_ev_type(e) == 34, "U0 again: PLC and a port event");
+    cx_portsc_wr(1, 0x400000u);
+    /* MFINDEX: 125 us microframes of the controller's clock */
+    m0 = (uint32_t)cx_rd(CX_MFINDEX, 4);
+    cx_clock += 1000000; /* 1 ms */
+    m1 = (uint32_t)cx_rd(CX_MFINDEX, 4);
+    cx_ok(((m1 - m0) & 0x3fff) == 8, "MFINDEX advances 8 microframes per ms");
+    /* halt: doorbells do nothing, MFINDEX stops */
+    cx_wr(CX_USBCMD, 4, 4);
+    cx_ok(cx_rd(CX_USBSTS, 4) & 1, "R/S cleared: halted");
+    m0 = (uint32_t)cx_rd(CX_MFINDEX, 4);
+    cx_clock += 1000000;
+    cx_ok((uint32_t)cx_rd(CX_MFINDEX, 4) == m0, "MFINDEX stops while halted");
+    cx_push(&cx_cmdr, 0, 0, 0, 23u << 10);
+    cx_wr(CX_DB, 4, 0);
+    cx_ok(!cx_ev(e), "halted: doorbell ignored");
+    /* power on: everything back to the start */
+    xh_power_on(&cx_x);
+    cx_ok(cx_x.mem == 0 && cx_x.msi == 0 && cx_x.slot[1].enabled == 0 && cx_x.rq_n == 0, "power on clears the callbacks and slots");
+    pci_bus_init(&cx_bus);
+    pci_bus_add(&cx_bus, &cx_x.pci, 5, 0);
+    cx_cfg_wr(0x10, 4, CX_BAR);
+    cx_cfg_wr(PCI_COMMAND, 2, 6);
+    cx_ok((cx_rd(CX_USBSTS, 4) & 1) == 1 && cx_rd(CX_DCBAAP, 8) == 0 && cx_cfg_rd(8, 4) >> 8 == 0x0c0330, "power on: halted, registers reset");
+    cx_ok((cx_portsc(1) & 0x20003) == 0x20001, "power on: tablet connected again, not enabled");
+    /* a driver that writes ERSTBA before ERSTSZ still gets its events */
+    {
+        uint32_t e[4];
+        cx_x.mem = cx_mem;
+        memset(cx_gm + CX_EV0, 0, 0x2000);
+        cx_ev_seg = cx_ev_idx = 0;
+        cx_ev_ccs = 1;
+        cx_wr(CX_ERDP, 8, CX_EV0);
+        cx_wr(CX_ERSTBA, 8, CX_ERST);
+        cx_wr(CX_ERSTSZ, 4, 2);
+        cx_wr(CX_USBCMD, 4, 1);
+        cx_ok(cx_ev(e) && cx_ev_type(e) == 34 && (e[0] >> 24) == 1, "ERSTSZ after ERSTBA: the port event arrives");
+    }
+}
+
+int main(void) {
+    xh_init(&cx_x);
+    cx_x.mem = cx_mem;
+    cx_x.intx = cx_intx_cb;
+    cx_x.msi = cx_msi_cb;
+    cx_x.now_ns = cx_now;
+    pci_bus_init(&cx_bus);
+    pci_bus_add(&cx_bus, &cx_x.pci, 5, 0);
+    cx_pci_caps();
+    cx_start();
+    cx_ports();
+    cx_enumerate();
+    cx_stall();
+    cx_configure();
+    cx_reports();
+    cx_trb_features();
+    cx_msix();
+    cx_commands();
+    cx_suspend_mfindex();
+    printf("CHECK_XHCI pass=%d fail=%d\n", cx_pass, cx_fail);
+    return cx_fail ? 1 : 0;
+}

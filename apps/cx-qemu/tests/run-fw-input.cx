@@ -1,0 +1,280 @@
+/* apps/cx-qemu/tests/run-fw-input.cx -- host input into a firmware-booted guest, end to end:
+ * `cx-qemu fw --mcp` boots a Linux kernel through UEFI (OVMF) with guest/fwinit as /init and
+ * "cxqemu.input=SEC", then as an MCP client: click, move, scroll, type and key reach the guest's
+ * evdev devices through the PS/2 keyboard (vm.i8042) and the USB tablet (vm.xhci), or with
+ * --no-usb the PS/2 mouse. fwinit prints each event as "CXQFW ev DEV TYPE CODE VALUE" on the
+ * console, which the test reads back through the serial_log tool.
+ * (A runner, not a check-*: it needs OVMF, a kernel and modules, so it runs only in
+ * .github/workflows/vm-kvm.yml; locally it also runs on the software CPU in a few minutes.)
+ *
+ *   cx run apps/cx-qemu/tests/run-fw-input.cx -- CX-QEMU OVMF KERNEL INITRD DISK MODS [--no-usb] [--accel A]
+ *
+ * MODS is the comma list for cxqemu.mods (nvme, psmouse, xhci-pci, hid, usbhid, hid-generic and
+ * their dependencies, as files in the initramfs's /mod). Prints "ok STEP" / "FAIL STEP: why" and
+ * FW_INPUT pass=N fail=N; exit 0 when green. */
+#pragma cx use sys.proc
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use json.json
+
+static int fi_pass, fi_fail;
+static sy_child_t fi_c;
+static char fi_buf[8 << 20];
+static long fi_n;
+static long fi_id = 10;
+
+static int fi_ok(int cond, const char *step, const char *why) {
+    if (cond) {
+        fi_pass++;
+        printf("ok %s\n", step);
+    } else {
+        fi_fail++;
+        printf("FAIL %s: %s\n", step, why ? why : "");
+    }
+    fflush(stdout);
+    return cond;
+}
+
+static void fi_send(const char *s) {
+    sy_write_all(fi_c.in_fd, s, (long)strlen(s));
+    sy_write_all(fi_c.in_fd, "\n", 1);
+}
+
+static js_val *fi_wait(long id, long ms) {
+    int64_t end = sy_mono_ns() + (int64_t)ms * 1000000;
+    for (;;) {
+        long j, start = 0;
+        js_val *hit = 0;
+        for (j = 0; j < fi_n; j++) {
+            if (fi_buf[j] != '\n') continue;
+            if (!hit) {
+                char err[64];
+                js_val *v = js_parse(fi_buf + start, j - start, err, sizeof err);
+                if (v && js_get(v, "id") && (long)js_num(js_get(v, "id")) == id) hit = v;
+                else if (v) js_free(v);
+            }
+            start = j + 1;
+            if (hit) break;
+        }
+        if (start > 0) {
+            memmove(fi_buf, fi_buf + start, (size_t)(fi_n - start));
+            fi_n -= start;
+        }
+        if (hit) return hit;
+        if (sy_mono_ns() >= end) return 0;
+        if (sy_readable(fi_c.out_fd, 100) > 0) {
+            long k;
+            if (fi_n >= (long)sizeof fi_buf) return 0;
+            k = sy_read(fi_c.out_fd, fi_buf + fi_n, (long)sizeof fi_buf - fi_n);
+            if (k <= 0) return 0;
+            fi_n += k;
+        }
+    }
+}
+
+/* call tool NAME with the JSON object ARGS; the result text (static copy) or 0; *ERR = isError */
+static const char *fi_call(const char *name, const char *args, long ms, int *err) {
+    static char msg[4096];
+    static char text[1 << 20];
+    long id = ++fi_id;
+    js_val *v, *r;
+    const char *t;
+    snprintf(msg, sizeof msg, "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":\"tools/call\",\"params\":{\"name\":\"%s\",\"arguments\":%s}}",
+             id, name, args);
+    fi_send(msg);
+    v = fi_wait(id, ms);
+    *err = 1;
+    if (!v) return 0;
+    r = js_get(v, "result");
+    *err = js_bool(js_get(r, "isError"));
+    t = js_str(js_get(js_at(js_get(r, "content"), 0), "text"));
+    snprintf(text, sizeof text, "%s", t ? t : "");
+    js_free(v);
+    return text;
+}
+
+/* count "CXQFW ev DEV TYPE CODE VALUE" lines in LOG matching (VALUE < -1000000 = any) */
+static int fi_count(const char *log, const char *dev, int type, int code, long value) {
+    const char *p = log;
+    int n = 0;
+    while ((p = strstr(p, "CXQFW ev ")) != 0) {
+        char d[32];
+        int t, c;
+        long v;
+        p += 9;
+        if (sscanf(p, "%31s %d %d %ld", d, &t, &c, &v) != 4) continue;
+        if (strcmp(d, dev) || t != type || c != code) continue;
+        if (value > -1000000 && v != value) continue;
+        n++;
+    }
+    return n;
+}
+
+/* the last value of DEV TYPE CODE, or -1 */
+static long fi_last(const char *log, const char *dev, int type, int code) {
+    const char *p = log;
+    long last = -1;
+    while ((p = strstr(p, "CXQFW ev ")) != 0) {
+        char d[32];
+        int t, c;
+        long v;
+        p += 9;
+        if (sscanf(p, "%31s %d %d %ld", d, &t, &c, &v) != 4) continue;
+        if (!strcmp(d, dev) && t == type && c == code) last = v;
+    }
+    return last;
+}
+
+/* the sum of DEV relative CODE values */
+static long fi_sum(const char *log, const char *dev, int code) {
+    const char *p = log;
+    long s = 0;
+    while ((p = strstr(p, "CXQFW ev ")) != 0) {
+        char d[32];
+        int t, c;
+        long v;
+        p += 9;
+        if (sscanf(p, "%31s %d %d %ld", d, &t, &c, &v) != 4) continue;
+        if (!strcmp(d, dev) && t == 2 && c == code) s += v;
+    }
+    return s;
+}
+
+int main(int argc, char **argv) {
+    char *av[40], app[512];
+    sy_spawn_t o;
+    js_val *v;
+    const char *t;
+    int err = 0, i = 0, k, usb = 1;
+    const char *accel = "auto";
+    static char log[1 << 20];
+    if (argc < 7) {
+        printf("usage: run-fw-input CX-QEMU OVMF KERNEL INITRD DISK MODS [--no-usb] [--accel A]\n");
+        return 2;
+    }
+    for (k = 7; k < argc; k++) {
+        if (!strcmp(argv[k], "--no-usb")) usb = 0;
+        else if (!strcmp(argv[k], "--accel") && k + 1 < argc) accel = argv[++k];
+    }
+    snprintf(app, sizeof app, "console=ttyS0 panic=-1 cxqemu.input=120 cxqemu.mods=%s", argv[6]);
+    av[i++] = argv[1];
+    av[i++] = "fw";
+    av[i++] = "--mcp";
+    av[i++] = "--accel";
+    av[i++] = (char *)accel;
+    av[i++] = "--firmware";
+    av[i++] = argv[2];
+    av[i++] = "--kernel";
+    av[i++] = argv[3];
+    av[i++] = "--initrd";
+    av[i++] = argv[4];
+    av[i++] = "--nvme";
+    av[i++] = argv[5];
+    av[i++] = "--mem";
+    av[i++] = "512";
+    av[i++] = "--fb";
+    av[i++] = "1024x768";
+    av[i++] = "--serial-log";
+    av[i++] = usb ? "out/fw-input-usb.log" : "out/fw-input-ps2.log";
+    if (!usb) av[i++] = "--no-usb";
+    av[i++] = "--append";
+    av[i++] = app;
+    av[i] = 0;
+    sy_spawn_init(&o);
+    o.argv = av;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_PIPE;
+    o.out_fd = SY_STDIO_PIPE;
+    if (sy_proc_spawn(&o, &fi_c) < 0) {
+        printf("FAIL spawn\n");
+        return 1;
+    }
+    fi_send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\","
+            "\"capabilities\":{},\"clientInfo\":{\"name\":\"run-fw-input\",\"version\":\"0\"}}}");
+    v = fi_wait(1, 10000);
+    fi_ok(v != 0, "initialize", "no answer");
+    if (v) js_free(v);
+    fi_send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+
+    t = fi_call("wait_for", "{\"condition\":\"serial\",\"text\":\"CXQFW input-ready\",\"timeout_ms\":1500000}", 1600000, &err);
+    if (!fi_ok(t && !err, "guest input ready", t)) goto end;
+    t = fi_call("serial_log", "{\"bytes\":65536}", 30000, &err);
+    {
+        const char *l = t ? strstr(t, "CXQFW input kbd=") : 0;
+        char want[64];
+        snprintf(want, sizeof want, "CXQFW input kbd=1 ps2mouse=%d usbtablet=%d", usb ? 0 : 1, usb ? 1 : 0);
+        /* with the tablet, the PS/2 mouse may or may not have bound by then; only kbd and tablet count */
+        if (usb) fi_ok(l && !strncmp(l, "CXQFW input kbd=1", 17) && strstr(l, "usbtablet=1"), "devices: keyboard + usb tablet", l);
+        else fi_ok(l && !strncmp(l, want, strlen(want)), "devices: keyboard + ps2 mouse", l);
+    }
+
+    t = fi_call("click", "{\"x\":100,\"y\":50}", 30000, &err);
+    fi_ok(t && !err, "click 100,50", t);
+    sy_sleep_ms(500);
+    t = fi_call("move", "{\"x\":600,\"y\":400}", 30000, &err);
+    fi_ok(t && !err, "move 600,400", t);
+    sy_sleep_ms(300);
+    t = fi_call("scroll", "{\"clicks\":2}", 30000, &err);
+    fi_ok(t && !err, "scroll up 2", t);
+    sy_sleep_ms(300);
+    t = fi_call("type", "{\"text\":\"Hi\",\"method\":\"keys\"}", 30000, &err);
+    fi_ok(t && !err, "type Hi", t);
+    t = fi_call("key", "{\"combo\":\"ctrl+Left\"}", 30000, &err);
+    fi_ok(t && !err, "key ctrl+Left", t);
+    sy_sleep_ms(500);
+    t = fi_call("key", "{\"combo\":\"Escape\"}", 30000, &err);
+    fi_ok(t && !err, "key Escape", t);
+    t = fi_call("wait_for", "{\"condition\":\"serial\",\"text\":\"CXQFW input-end\",\"timeout_ms\":120000}", 130000, &err);
+    fi_ok(t && !err, "guest saw Escape", t);
+    t = fi_call("serial_log", "{\"bytes\":65536}", 30000, &err);
+    snprintf(log, sizeof log, "%s", t ? t : "");
+    {
+        const char *a = strstr(log, "CXQFW input-ready");
+        if (a) memmove(log, a, strlen(a) + 1);
+    }
+    printf("--- guest events ---\n");
+    {
+        const char *p = log;
+        int shown = 0;
+        while ((p = strstr(p, "CXQFW ev ")) != 0 && shown < 120) {
+            const char *e = strchr(p, '\n');
+            printf("%.*s\n", e ? (int)(e - p) : (int)strlen(p), p);
+            p += 9;
+            shown++;
+        }
+    }
+    /* keyboard: H = shift(42) + h(35), i(23), ctrl(29) + Left(105), Escape(1) */
+    fi_ok(fi_count(log, "kbd", 1, 42, 1) == 1 && fi_count(log, "kbd", 1, 35, 1) == 1 && fi_count(log, "kbd", 1, 35, 0) == 1,
+          "keyboard: shift+h", 0);
+    fi_ok(fi_count(log, "kbd", 1, 23, 1) == 1 && fi_count(log, "kbd", 1, 23, 0) == 1, "keyboard: i", 0);
+    fi_ok(fi_count(log, "kbd", 1, 29, 1) == 1 && fi_count(log, "kbd", 1, 105, 1) == 1 && fi_count(log, "kbd", 1, 105, 0) == 1,
+          "keyboard: ctrl+Left (E0 key)", 0);
+    fi_ok(fi_count(log, "kbd", 1, 1, 0) == 1, "keyboard: Escape", 0);
+    if (usb) {
+        long x = fi_last(log, "usbtablet", 3, 0), y = fi_last(log, "usbtablet", 3, 1);
+        char why[128];
+        fi_ok(fi_count(log, "usbtablet", 1, 0x110, 1) == 1 && fi_count(log, "usbtablet", 1, 0x110, 0) == 1, "tablet: left click", 0);
+        fi_ok(fi_count(log, "usbtablet", 3, 0, (100L * 32767 + 511) / 1023) == 1, "tablet: click at x=100 exactly",
+              "no ABS_X for pixel 100");
+        snprintf(why, sizeof why, "last abs %ld,%ld", x, y);
+        fi_ok(x == (600L * 32767 + 511) / 1023 && y == (400L * 32767 + 383) / 767, "tablet: moved to 600,400", why);
+        fi_ok(fi_sum(log, "usbtablet", 8) == 2, "tablet: wheel +2", 0);
+    } else {
+        long sx = fi_sum(log, "ps2mouse", 0), sy = fi_sum(log, "ps2mouse", 1);
+        char why[128];
+        fi_ok(fi_count(log, "ps2mouse", 1, 0x110, 1) == 1 && fi_count(log, "ps2mouse", 1, 0x110, 0) == 1, "ps2 mouse: left click", 0);
+        snprintf(why, sizeof why, "relative sum %ld,%ld", sx, sy);
+        /* corner first (-8192 each way), then to 100,50, then to 600,400 */
+        fi_ok(sx == 600 - 8192 && sy == 400 - 8192, "ps2 mouse: corner then 600,400", why);
+        fi_ok(fi_sum(log, "ps2mouse", 8) == 2, "ps2 mouse: wheel +2", 0);
+    }
+end:
+    sy_close(fi_c.in_fd);
+    {
+        int st = 0;
+        sy_proc_wait(&fi_c, &st);
+    }
+    printf("FW_INPUT pass=%d fail=%d\n", fi_pass, fi_fail);
+    return fi_fail ? 1 : 0;
+}

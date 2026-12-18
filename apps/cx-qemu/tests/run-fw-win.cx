@@ -1,0 +1,286 @@
+/* apps/cx-qemu/tests/run-fw-win.cx -- drive a Windows guest of `cx-qemu fw --mcp` end to end: the
+ * prebuilt minimal Windows disk (apps/cx-qemu/winimg) boots through OVMF, its agent cxqga-win
+ * answers on COM2, and the host works the desktop the way a computer-use agent does:
+ *   wait_for agent, status, screenshot, a11y_tree, spawn notepad, a11y_find its text area,
+ *   click into it (USB tablet: exact pixels), type text (PS/2 keyboard), read the text back from
+ *   the accessibility tree (UI Automation value), key ctrl+a + Delete, screenshot again.
+ * (A runner, not a check-*: it needs /dev/kvm, OVMF and the Windows disk from the private
+ * cxq-images release, so it runs only in .github/workflows/vm-kvm.yml, job win-input.)
+ *
+ *   cx run apps/cx-qemu/tests/run-fw-win.cx -- CX-QEMU OVMF WIN-RAW OUTDIR [--no-usb]
+ *
+ * Prints "ok STEP" / "FAIL STEP: why" and FW_WIN pass=N fail=N; exit 0 when green. Screens go to
+ * OUTDIR/win-*.png. */
+#pragma cx use sys.proc
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use json.json
+#pragma cx use crypto.b64
+
+static int fw_pass, fw_fail;
+static sy_child_t fw_c;
+static char fw_buf[16 << 20];
+static long fw_n;
+static long fw_id = 10;
+static const char *fw_out = "out";
+
+static int fw_ok(int cond, const char *step, const char *why) {
+    if (cond) {
+        fw_pass++;
+        printf("ok %s\n", step);
+    } else {
+        fw_fail++;
+        printf("FAIL %s: %s\n", step, why ? why : "");
+    }
+    fflush(stdout);
+    return cond;
+}
+
+static void fw_send(const char *s) {
+    sy_write_all(fw_c.in_fd, s, (long)strlen(s));
+    sy_write_all(fw_c.in_fd, "\n", 1);
+}
+
+static js_val *fw_wait(long id, long ms) {
+    int64_t end = sy_mono_ns() + (int64_t)ms * 1000000;
+    for (;;) {
+        long j, start = 0;
+        js_val *hit = 0;
+        for (j = 0; j < fw_n; j++) {
+            if (fw_buf[j] != '\n') continue;
+            if (!hit) {
+                char err[64];
+                js_val *v = js_parse(fw_buf + start, j - start, err, sizeof err);
+                if (v && js_get(v, "id") && (long)js_num(js_get(v, "id")) == id) hit = v;
+                else if (v) js_free(v);
+            }
+            start = j + 1;
+            if (hit) break;
+        }
+        if (start > 0) {
+            memmove(fw_buf, fw_buf + start, (size_t)(fw_n - start));
+            fw_n -= start;
+        }
+        if (hit) return hit;
+        if (sy_mono_ns() >= end) return 0;
+        if (sy_readable(fw_c.out_fd, 100) > 0) {
+            long k;
+            if (fw_n >= (long)sizeof fw_buf) return 0;
+            k = sy_read(fw_c.out_fd, fw_buf + fw_n, (long)sizeof fw_buf - fw_n);
+            if (k <= 0) return 0;
+            fw_n += k;
+        }
+    }
+}
+
+/* call tool NAME with ARGS (a JSON object); the first content item's text (static) or 0 */
+static const char *fw_call(const char *name, const char *args, long ms, int *err) {
+    static char msg[8192];
+    static char text[1 << 20];
+    long id = ++fw_id;
+    js_val *v, *r;
+    const char *t;
+    snprintf(msg, sizeof msg, "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":\"tools/call\",\"params\":{\"name\":\"%s\",\"arguments\":%s}}",
+             id, name, args);
+    fw_send(msg);
+    v = fw_wait(id, ms);
+    *err = 1;
+    if (!v) return 0;
+    r = js_get(v, "result");
+    *err = js_bool(js_get(r, "isError"));
+    t = js_str(js_get(js_at(js_get(r, "content"), 0), "text"));
+    snprintf(text, sizeof text, "%s", t ? t : "");
+    js_free(v);
+    return text;
+}
+
+/* screenshot into OUTDIR/win-NAME.png; 0 or -1 */
+static int fw_shot(const char *name) {
+    static char msg[256];
+    static unsigned char png[8 << 20];
+    char path[512];
+    long id = ++fw_id, n;
+    js_val *v;
+    const char *d;
+    int fd;
+    snprintf(msg, sizeof msg, "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{}}}", id);
+    fw_send(msg);
+    v = fw_wait(id, 60000);
+    d = v ? js_str(js_get(js_at(js_path(v, "result.content"), 0), "data")) : 0;
+    n = d ? cs_b64_decode(d, (long)strlen(d), png, sizeof png) : -1;
+    if (v) js_free(v);
+    if (n < 8) return -1;
+    snprintf(path, sizeof path, "%s/win-%s.png", fw_out, name);
+    fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return -1;
+    sy_write_all(fd, png, n);
+    sy_close(fd);
+    printf("  screenshot %s (%ld bytes)\n", path, n);
+    return 0;
+}
+
+/* the first element line of an a11y_find / a11y_tree result: id into ID, bounds into X Y W H */
+static int fw_elem(const char *t, char *id, int idcap, long *x, long *y, long *w, long *h) {
+    const char *p = t, *b;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        long len = e ? (long)(e - p) : (long)strlen(p);
+        if (p[0] == 'e' && p[1] >= '0' && p[1] <= '9') {
+            int k = 0;
+            while (k < idcap - 1 && p[k] && p[k] != ' ') {
+                id[k] = p[k];
+                k++;
+            }
+            id[k] = 0;
+            b = strchr(p, '[');
+            if (b && b < p + len && sscanf(b, "[%ld,%ld %ldx%ld]", x, y, w, h) == 4 && *w > 0 && *h > 0) return 0;
+        }
+        p = e ? e + 1 : 0;
+    }
+    return -1;
+}
+
+int main(int argc, char **argv) {
+    char *av[40];
+    sy_spawn_t o;
+    js_val *v;
+    const char *t;
+    int err = 0, i = 0, usb = 1, k;
+    char args[1024], win[32], ed[32];
+    long x = 0, y = 0, w = 0, h = 0;
+    int64_t t0;
+    if (argc < 5) {
+        printf("usage: run-fw-win CX-QEMU OVMF WIN-RAW OUTDIR [--no-usb]\n");
+        return 2;
+    }
+    fw_out = argv[4];
+    for (k = 5; k < argc; k++)
+        if (!strcmp(argv[k], "--no-usb")) usb = 0;
+    av[i++] = argv[1];
+    av[i++] = "fw";
+    av[i++] = "--mcp";
+    av[i++] = "--accel";
+    av[i++] = "kvm";
+    av[i++] = "--firmware";
+    av[i++] = argv[2];
+    av[i++] = "--nvme";
+    av[i++] = argv[3];
+    av[i++] = "--mem";
+    av[i++] = "6144";
+    av[i++] = "--fb";
+    av[i++] = "1024x768";
+    av[i++] = "--resets";
+    av[i++] = "6";
+    av[i++] = "--vnc";
+    av[i++] = "5901";
+    if (!usb) av[i++] = "--no-usb";
+    av[i] = 0;
+    sy_spawn_init(&o);
+    o.argv = av;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_PIPE;
+    o.out_fd = SY_STDIO_PIPE;
+    if (sy_proc_spawn(&o, &fw_c) < 0) {
+        printf("FAIL spawn\n");
+        return 1;
+    }
+    fw_send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\","
+            "\"capabilities\":{},\"clientInfo\":{\"name\":\"run-fw-win\",\"version\":\"0\"}}}");
+    v = fw_wait(1, 10000);
+    fw_ok(v != 0, "initialize", "no answer");
+    if (v) js_free(v);
+    fw_send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+
+    t0 = sy_mono_ns();
+    for (k = 0; k < 80; k++) { /* 40 minutes in 30 s steps, a screen every 5 minutes */
+        t = fw_call("wait_for", "{\"condition\":\"agent\",\"timeout_ms\":30000}", 40000, &err);
+        if (t && !err) break;
+        if (k % 10 == 9) {
+            char nm[32];
+            snprintf(nm, sizeof nm, "boot-%02d", k / 10);
+            fw_shot(nm);
+        }
+    }
+    printf("  agent after %ld s\n", (long)((sy_mono_ns() - t0) / 1000000000LL));
+    if (!fw_ok(t && !err, "wait_for agent", t)) {
+        fw_shot("noagent");
+        goto end;
+    }
+    t = fw_call("status", "{}", 30000, &err);
+    printf("  status: %.400s\n", t ? t : "-");
+    fw_ok(t && !err && strstr(t, "agent"), "status", t);
+    fw_ok(fw_shot("desktop") == 0, "screenshot desktop", 0);
+    t = fw_call("a11y_tree", "{\"depth\":2,\"max\":60}", 60000, &err);
+    printf("  desktop tree:\n%.3000s\n", t ? t : "-");
+    fw_ok(t && !err && strstr(t, "e1 "), "a11y_tree desktop", t);
+
+    /* first a click and keys with no app: Escape closes whatever the first logon left open */
+    t = fw_call("key", "{\"combo\":\"Escape\"}", 30000, &err);
+    t = fw_call("spawn", "{\"argv\":[\"notepad.exe\"]}", 30000, &err);
+    fw_ok(t && !err, "spawn notepad", t);
+    win[0] = 0;
+    for (k = 0; k < 30; k++) {
+        sy_sleep_ms(1000);
+        t = fw_call("a11y_find", "{\"role\":\"window\",\"name\":\"Notepad\",\"depth\":2}", 30000, &err);
+        if (t && !err && fw_elem(t, win, sizeof win, &x, &y, &w, &h) == 0) break;
+        win[0] = 0;
+    }
+    printf("  notepad window: %s [%ld,%ld %ldx%ld]\n", win[0] ? win : "-", x, y, w, h);
+    if (!fw_ok(win[0] != 0, "notepad window in the a11y tree", t)) goto end;
+    ed[0] = 0;
+    {
+        static const char *roles[3] = {"edit", "document", "text"};
+        int r;
+        for (r = 0; r < 3 && !ed[0]; r++) {
+            snprintf(args, sizeof args, "{\"role\":\"%s\",\"root\":\"%s\"}", roles[r], win);
+            t = fw_call("a11y_find", args, 30000, &err);
+            if (!(t && !err && fw_elem(t, ed, sizeof ed, &x, &y, &w, &h) == 0)) ed[0] = 0;
+        }
+    }
+    printf("  text area: %s [%ld,%ld %ldx%ld]\n", ed[0] ? ed : "-", x, y, w, h);
+    if (!fw_ok(ed[0] != 0, "notepad text area", t)) {
+        snprintf(args, sizeof args, "{\"root\":\"%s\",\"depth\":8}", win);
+        t = fw_call("a11y_tree", args, 60000, &err);
+        printf("%.4000s\n", t ? t : "-");
+        goto end;
+    }
+    snprintf(args, sizeof args, "{\"x\":%ld,\"y\":%ld}", x + w / 2, y + h / 2);
+    t = fw_call("click", args, 30000, &err);
+    fw_ok(t && !err, "click into the text area", t);
+    sy_sleep_ms(500);
+    t = fw_call("a11y_at", args, 30000, &err);
+    printf("  at the click: %.300s\n", t ? t : "-");
+    t = fw_call("type", "{\"text\":\"cx-qemu typed 42\",\"method\":\"keys\"}", 60000, &err);
+    fw_ok(t && !err, "type through the PS/2 keyboard", t);
+    sy_sleep_ms(1000);
+    for (k = 0; k < 10; k++) {
+        snprintf(args, sizeof args, "{\"root\":\"%s\",\"depth\":8}", win);
+        t = fw_call("a11y_tree", args, 60000, &err);
+        if (t && strstr(t, "cx-qemu typed 42")) break;
+        sy_sleep_ms(1000);
+    }
+    if (!fw_ok(t && strstr(t, "cx-qemu typed 42"), "typed text read back from UI Automation", t)) printf("%.3000s\n", t ? t : "-");
+    fw_shot("typed");
+    t = fw_call("key", "{\"combo\":\"ctrl+a\"}", 30000, &err);
+    t = fw_call("key", "{\"combo\":\"Delete\"}", 30000, &err);
+    sy_sleep_ms(1000);
+    snprintf(args, sizeof args, "{\"root\":\"%s\",\"depth\":8}", win);
+    t = fw_call("a11y_tree", args, 60000, &err);
+    fw_ok(t && !strstr(t, "cx-qemu typed 42"), "ctrl+a, Delete cleared it", t);
+    /* the pointer lands where it was sent: the element at a pixel of the title bar is the window's */
+    snprintf(args, sizeof args, "{\"x\":%ld,\"y\":%ld}", x + w / 2, y - 12 > 0 ? y - 12 : y);
+    t = fw_call("move", args, 30000, &err);
+    sy_sleep_ms(300);
+    t = fw_call("cursor_position", "{}", 30000, &err);
+    printf("  cursor_position: %.200s\n", t ? t : "-");
+    fw_shot("end");
+end:
+    sy_close(fw_c.in_fd);
+    {
+        int st = 0;
+        sy_proc_wait(&fw_c, &st);
+    }
+    printf("FW_WIN pass=%d fail=%d\n", fw_pass, fw_fail);
+    return fw_fail ? 1 : 0;
+}
