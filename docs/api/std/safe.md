@@ -6,6 +6,7 @@
 | --- | --- | --- | --- | --- | --- |
 | [`safe.handle`](#safehandle) | `#pragma cx use safe.handle` | - | - | - |  |
 | [`safe.opt`](#safeopt) | `#pragma cx use safe.opt` | - | - | - |  |
+| [`safe.own`](#safeown) | `#pragma cx use safe.own` | - | - | `std/safe/tests/check-own.cx` |  |
 | [`safe.slice`](#safeslice) | `#pragma cx use safe.slice` | - | - | - |  |
 | [`safe.vec`](#safevec) | `#pragma cx use safe.vec` | - | - | - |  |
 
@@ -126,6 +127,63 @@ Errors: `P7 safe sf_opt_unwrap_or` · platforms: `all` · test: `std/check-safe.
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `CxOptI64` | type | `typedef struct CxOptI64` |  |
+
+## safe.own
+
+Source: [`std/safe/own.cx`](../../../std/safe/own.cx)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `sf_own_void` | type | `typedef void *sf_own_void` |  |
+| `sf_ref_void` | type | `typedef const void *sf_ref_void` |  |
+| `sf_mut_void` | type | `typedef void *sf_mut_void` |  |
+| `sf_own_char` | type | `typedef char *sf_own_char` |  |
+| `sf_ref_char` | type | `typedef const char *sf_ref_char` |  |
+| `sf_mut_char` | type | `typedef char *sf_mut_char` |  |
+| `sf_own_short` | type | `typedef short *sf_own_short` |  |
+| `sf_ref_short` | type | `typedef const short *sf_ref_short` |  |
+| `sf_mut_short` | type | `typedef short *sf_mut_short` |  |
+| `sf_own_int` | type | `typedef int *sf_own_int` |  |
+| `sf_ref_int` | type | `typedef const int *sf_ref_int` |  |
+| `sf_mut_int` | type | `typedef int *sf_mut_int` |  |
+| `sf_own_long` | type | `typedef long *sf_own_long` |  |
+| `sf_ref_long` | type | `typedef const long *sf_ref_long` |  |
+| `sf_mut_long` | type | `typedef long *sf_mut_long` |  |
+| `sf_own_float` | type | `typedef float *sf_own_float` |  |
+| `sf_ref_float` | type | `typedef const float *sf_ref_float` |  |
+| `sf_mut_float` | type | `typedef float *sf_mut_float` |  |
+| `sf_own_double` | type | `typedef double *sf_own_double` |  |
+| `sf_ref_double` | type | `typedef const double *sf_ref_double` |  |
+| `sf_mut_double` | type | `typedef double *sf_mut_double` |  |
+| `sf_own_size_t` | type | `typedef size_t *sf_own_size_t` |  |
+| `sf_ref_size_t` | type | `typedef const size_t *sf_ref_size_t` |  |
+| `sf_mut_size_t` | type | `typedef size_t *sf_mut_size_t` |  |
+| `sf_own_int8_t` | type | `typedef int8_t *sf_own_int8_t` |  |
+| `sf_ref_int8_t` | type | `typedef const int8_t *sf_ref_int8_t` |  |
+| `sf_mut_int8_t` | type | `typedef int8_t *sf_mut_int8_t` |  |
+| `sf_own_int16_t` | type | `typedef int16_t *sf_own_int16_t` |  |
+| `sf_ref_int16_t` | type | `typedef const int16_t *sf_ref_int16_t` |  |
+| `sf_mut_int16_t` | type | `typedef int16_t *sf_mut_int16_t` |  |
+| `sf_own_int32_t` | type | `typedef int32_t *sf_own_int32_t` |  |
+| `sf_ref_int32_t` | type | `typedef const int32_t *sf_ref_int32_t` |  |
+| `sf_mut_int32_t` | type | `typedef int32_t *sf_mut_int32_t` |  |
+| `sf_own_int64_t` | type | `typedef int64_t *sf_own_int64_t` |  |
+| `sf_ref_int64_t` | type | `typedef const int64_t *sf_ref_int64_t` |  |
+| `sf_mut_int64_t` | type | `typedef int64_t *sf_mut_int64_t` |  |
+| `sf_own_uint8_t` | type | `typedef uint8_t *sf_own_uint8_t` |  |
+| `sf_ref_uint8_t` | type | `typedef const uint8_t *sf_ref_uint8_t` |  |
+| `sf_mut_uint8_t` | type | `typedef uint8_t *sf_mut_uint8_t` |  |
+| `sf_own_uint16_t` | type | `typedef uint16_t *sf_own_uint16_t` |  |
+| `sf_ref_uint16_t` | type | `typedef const uint16_t *sf_ref_uint16_t` |  |
+| `sf_mut_uint16_t` | type | `typedef uint16_t *sf_mut_uint16_t` |  |
+| `sf_own_uint32_t` | type | `typedef uint32_t *sf_own_uint32_t` |  |
+| `sf_ref_uint32_t` | type | `typedef const uint32_t *sf_ref_uint32_t` |  |
+| `sf_mut_uint32_t` | type | `typedef uint32_t *sf_mut_uint32_t` |  |
+| `sf_own_uint64_t` | type | `typedef uint64_t *sf_own_uint64_t` |  |
+| `sf_ref_uint64_t` | type | `typedef const uint64_t *sf_ref_uint64_t` |  |
+| `sf_mut_uint64_t` | type | `typedef uint64_t *sf_mut_uint64_t` |  |
 
 ## safe.slice
 
