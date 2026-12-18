@@ -15,6 +15,9 @@ Virtualization.framework (`osx-x64` through Rosetta in the guest); `lnx-x64-soft
 software x86_64 CPU is only for kernel/firmware-level x86 jobs, about 100x slower),
 described by target profiles (`--targets FILE`, example [`targets.tsv`](targets.tsv)).
 
+Which cx and cx-pkgs CI jobs move onto these runners, in what order, the bar for each move and
+the way back to hosted runners: [`ADOPTION.md`](ADOPTION.md).
+
 ```sh
 cx build apps/cxq-runner/cxq-runner.cx -o cxq-runner
 ```
@@ -26,7 +29,7 @@ cx build apps/cxq-runner/cxq-runner.cx -o cxq-runner
 | `jit --repo OWNER/NAME --token-file F --name N --label L... [--out FILE]` | `POST /repos/OWNER/NAME/actions/runners/generate-jitconfig`; writes `encoded_jit_config` to FILE (mode 0600) or keeps it in memory; prints the runner id |
 | `remove --repo OWNER/NAME --token-file F --id ID` | `DELETE /repos/OWNER/NAME/actions/runners/ID` (a runner whose VM died before taking a job) |
 | `once ...` | one job lifecycle (below) |
-| `pool --slots N ...` or `pool --targets FILE --slots-per-target T=N,...` | runs `once` per slot as child processes, refills a slot when its job ends; SIGTERM/SIGINT: no refills, wait for the running jobs, exit 0; a second signal stops the running jobs. `--jobs M` stops after M jobs (0 = forever). Details: "Pool across targets" |
+| `pool --slots N ...` or `pool --targets FILE --slots-per-target T=N,...` | runs `once` per slot as child processes, refills a slot when its job ends; SIGTERM/SIGINT: no refills, wait for the running jobs, exit 0; a second signal stops the running jobs. `--jobs M` stops after M jobs (0 = forever). `--health FILE`: one status line rewritten every 5 s (`state=running|draining|stopped time=... slots=... running=... started=... ended=... failed=... last_end=...`) for monitoring and drain scripts. Details: "Pool across targets" |
 | `targets --targets FILE` | parses and checks every profile of FILE and prints it with its cx-qemu argv for slot 1 (no VM, no files) |
 | `initrd --initrd BASE --jitconfig-file F --repo R [--policy F] --out FILE` | only build a per-job initramfs (debugging) |
 
