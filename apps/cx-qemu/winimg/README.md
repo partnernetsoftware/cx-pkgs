@@ -9,7 +9,7 @@ agents' computer-use desktop driven through `cxqga-win` (UI Automation + input o
 | `cxq-winboot.cx` | host-side first-boot test over the VM's COM2 pipe |
 | `trim.tsv` | Store apps kept, capabilities removed/kept, optional features disabled |
 | `tweaks.tsv` | offline registry values (telemetry, Windows Update, first-run noise, Defender switch) |
-| `../../../.github/workflows/win-image.yml` | build + Hyper-V first boot, x64 on `windows-2025`, arm64 on `windows-11-arm` |
+| `../../../.github/workflows/win-guest-agent.yml` job `image` | build + Hyper-V first boot, x64 on `windows-2025`, arm64 on `windows-11-arm`; runs on `workflow_dispatch` with `images: true` or when called, never on pushes or PRs |
 
 ## Media
 
