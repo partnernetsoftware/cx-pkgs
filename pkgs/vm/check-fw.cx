@@ -1,0 +1,837 @@
+/* Self-test for the firmware-booted PC's portable parts (no /dev/kvm, no firmware image needed).
+ * From the repository root:
+ *   cx run pkgs/vm/check-fw.cx       prints FAIL lines and a CHECK_FW summary, exit 0 when green
+ * 1. vm.pci: configuration mechanism #1 through ports 0xcf8/0xcfc, an absent function reads all
+ *    ones, read-only bits stay, BAR size probes (32-bit, 64-bit, I/O), decode follows the command
+ *    register and the remap callback, memory and port accesses reach the device with the BAR
+ *    number and offset, the capability list and MSI-X enable/mask bits, argument refusals.
+ * 2. vm.fwcfg: signature and id through the data port, the file directory and file contents
+ *    through DMA control blocks in a fake guest memory (select, read, skip), an unknown key reads
+ *    zeros, a write is refused with the error bit, a replaced file shows its new size, the
+ *    selection callback.
+ * 3. vm.acpi: the AML encoder (integers, names, EISA ids, PkgLength in 1 and 2 bytes); then the
+ *    loader script of a built table set is run the way firmware runs it (allocate at a base, add
+ *    pointers, recompute checksums) and the result is walked from the RSDP: every checksum is 0,
+ *    RSDT and XSDT name FADT, MADT and WAET, the FADT names FACS and DSDT and the PM block, the
+ *    MADT lists the processors, the I/O APIC and the two interrupt overrides, the DSDT holds the
+ *    host bridge, its routing table, the UARTs and \_S5, and the 8042 devices only when asked.
+ * 4. vm.nvme: a driver written here (registers through vm.pci, queues in the fake guest memory)
+ *    enables the controller, identifies controller and namespace, sets the queue count, creates
+ *    an I/O queue pair, reads one block, reads 16 KiB through a PRP list, writes and reads back,
+ *    gets LBA-out-of-range past the end and invalid-opcode for an unknown command; the INTx line
+ *    follows the completion queue, MSI-X messages are sent once enabled and unmasked, a
+ *    read-only image refuses writes, and a controller reset clears the queues.
+ * The firmware boot itself runs in .github/workflows/vm-kvm.yml. */
+#pragma cx use vm.pci
+#pragma cx use vm.fwcfg
+#pragma cx use vm.acpi
+#pragma cx use vm.nvme
+#pragma cx use sys.io
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.env
+
+static int cf_pass, cf_fail;
+
+static void cf_ok(int cond, const char *what) {
+    if (cond) {
+        cf_pass++;
+    } else {
+        cf_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+enum { CF_GM = 1024 * 1024 };
+static unsigned char cf_gm[CF_GM];
+
+static unsigned char *cf_mem(void *ud, uint64_t gpa, uint64_t n) {
+    (void)ud;
+    if (gpa >= CF_GM || n > CF_GM - gpa) return 0;
+    return cf_gm + gpa;
+}
+
+static uint32_t cf_r16(const unsigned char *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+
+static uint32_t cf_r32(const unsigned char *p) { return cf_r16(p) | (cf_r16(p + 2) << 16); }
+
+static uint64_t cf_r64(const unsigned char *p) { return (uint64_t)cf_r32(p) | ((uint64_t)cf_r32(p + 4) << 32); }
+
+static void cf_w32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void cf_w64(unsigned char *p, uint64_t v) {
+    cf_w32(p, (uint32_t)v);
+    cf_w32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void cf_be32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static uint32_t cf_rbe32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* ---- 1. PCI ---- */
+
+static pci_bus cf_bus;
+static pci_dev cf_dev;
+static int cf_io_bar, cf_io_len, cf_io_wr, cf_io_n, cf_remap_n, cf_cfgwr_n;
+static uint64_t cf_io_off, cf_io_val;
+
+static void cf_dev_io(void *ud, int bar, uint64_t off, int len, int wr, uint64_t *val) {
+    (void)ud;
+    cf_io_bar = bar;
+    cf_io_off = off;
+    cf_io_len = len;
+    cf_io_wr = wr;
+    cf_io_n++;
+    if (wr) cf_io_val = *val;
+    else *val = 0x1122334455667788ULL;
+}
+
+static void cf_dev_remap(void *ud, int bar) {
+    (void)ud;
+    (void)bar;
+    cf_remap_n++;
+}
+
+static void cf_dev_cfgwr(void *ud, int off, int len) {
+    (void)ud;
+    (void)off;
+    (void)len;
+    cf_cfgwr_n++;
+}
+
+/* configuration access through the two ports, as a guest does it */
+static uint32_t cf_cfg_rd(pci_bus *b, int dev, int off, int len) {
+    unsigned char d[4];
+    cf_w32(d, 0x80000000u | ((uint32_t)dev << 11) | ((uint32_t)off & 0xfc));
+    pci_pio(b, 0xcf8, 1, d, 4);
+    memset(d, 0, 4);
+    pci_pio(b, 0xcfc + (off & 3), 0, d, len);
+    return cf_r32(d);
+}
+
+static void cf_cfg_wr(pci_bus *b, int dev, int off, int len, uint32_t v) {
+    unsigned char d[4];
+    cf_w32(d, 0x80000000u | ((uint32_t)dev << 11) | ((uint32_t)off & 0xfc));
+    pci_pio(b, 0xcf8, 1, d, 4);
+    cf_w32(d, v);
+    pci_pio(b, 0xcfc + (off & 3), 1, d, len);
+}
+
+static void cf_pci(void) {
+    unsigned char d[8];
+    pci_dev other;
+    int cap;
+    pci_bus_init(&cf_bus);
+    pci_dev_init(&cf_dev, 0x1234, 0x0042, 0x010802, 7);
+    cf_ok(pci_dev_bar(&cf_dev, 0, 0x4000, PCI_BAR_MEM64) == 0 && pci_dev_bar(&cf_dev, 2, 16, PCI_BAR_IO) == 0 &&
+              pci_dev_bar(&cf_dev, 3, 0x10000, PCI_BAR_MEM32 | PCI_BAR_PREFETCH) == 0,
+          "pci bars declared");
+    cf_ok(pci_dev_bar(&cf_dev, 4, 0x3000, 0) == -EINVAL && pci_dev_bar(&cf_dev, 5, 0x1000, PCI_BAR_MEM64) == -EINVAL &&
+              pci_dev_bar(&cf_dev, 4, 2, PCI_BAR_IO) == -EINVAL && pci_dev_bar(&cf_dev, 6, 0x1000, 0) == -EINVAL,
+          "pci bad bars refused");
+    cap = pci_dev_msix(&cf_dev, 4, 0, 0x2000, 0x3000);
+    cf_ok(cap >= 0x40, "pci msix capability placed");
+    cf_dev.io = cf_dev_io;
+    cf_dev.remap = cf_dev_remap;
+    cf_dev.cfg_wr = cf_dev_cfgwr;
+    cf_ok(pci_bus_add(&cf_bus, &cf_dev, 3, 0) == 0, "pci add");
+    pci_dev_init(&other, 0x1234, 0x0043, 0x060000, 0);
+    cf_ok(pci_bus_add(&cf_bus, &other, 3, 0) == -EEXIST && pci_bus_add(&cf_bus, &other, 32, 0) == -EINVAL &&
+              pci_bus_add(&cf_bus, &other, 0, 0) == 0,
+          "pci add refusals");
+
+    cf_ok(cf_cfg_rd(&cf_bus, 3, 0, 4) == 0x00421234 && cf_cfg_rd(&cf_bus, 3, 2, 2) == 0x0042, "pci ids");
+    cf_ok(cf_cfg_rd(&cf_bus, 3, 8, 4) == 0x01080207, "pci class and revision");
+    cf_ok(cf_cfg_rd(&cf_bus, 0, 0, 4) == 0x00431234, "pci second function");
+    cf_ok(cf_cfg_rd(&cf_bus, 5, 0, 4) == 0xffffffffu && cf_cfg_rd(&cf_bus, 5, 0, 2) == 0xffff, "pci absent reads ones");
+    /* bus 1 does not exist */
+    cf_w32(d, 0x80010000u | (3u << 11));
+    pci_pio(&cf_bus, 0xcf8, 1, d, 4);
+    pci_pio(&cf_bus, 0xcfc, 0, d, 4);
+    cf_ok(cf_r32(d) == 0xffffffffu, "pci other bus reads ones");
+    /* the enable bit of CONFIG_ADDRESS */
+    cf_w32(d, 3u << 11);
+    pci_pio(&cf_bus, 0xcf8, 1, d, 4);
+    pci_pio(&cf_bus, 0xcfc, 0, d, 4);
+    cf_ok(cf_r32(d) == 0xffffffffu, "pci disabled address reads ones");
+    memset(d, 0, 4);
+    pci_pio(&cf_bus, 0xcf8, 0, d, 4);
+    cf_ok(cf_r32(d) == (3u << 11), "pci address reads back");
+
+    cf_cfg_wr(&cf_bus, 3, 0, 4, 0xdeadbeef);
+    cf_ok(cf_cfg_rd(&cf_bus, 3, 0, 4) == 0x00421234, "pci ids read-only");
+    cf_cfg_wr(&cf_bus, 3, PCI_INTLINE, 1, 0x0b);
+    cf_ok(cf_cfg_rd(&cf_bus, 3, PCI_INTLINE, 1) == 0x0b && cf_cfgwr_n >= 2, "pci interrupt line writable");
+
+    /* size probes */
+    cf_cfg_wr(&cf_bus, 3, 0x10, 4, 0xffffffffu);
+    cf_cfg_wr(&cf_bus, 3, 0x14, 4, 0xffffffffu);
+    cf_ok(cf_cfg_rd(&cf_bus, 3, 0x10, 4) == 0xffffc004u && cf_cfg_rd(&cf_bus, 3, 0x14, 4) == 0xffffffffu, "pci 64-bit bar probe");
+    cf_cfg_wr(&cf_bus, 3, 0x18, 4, 0xffffffffu);
+    cf_ok(cf_cfg_rd(&cf_bus, 3, 0x18, 4) == 0xfffffff1u, "pci io bar probe");
+    cf_cfg_wr(&cf_bus, 3, 0x1c, 4, 0xffffffffu);
+    cf_ok(cf_cfg_rd(&cf_bus, 3, 0x1c, 4) == 0xffff0008u, "pci prefetch bar probe");
+    cf_cfg_wr(&cf_bus, 3, 0x20, 4, 0xffffffffu);
+    cf_ok(cf_cfg_rd(&cf_bus, 3, 0x20, 4) == 0, "pci unimplemented bar reads 0");
+
+    /* nothing decodes before the command register says so, nor at the probe value */
+    cf_cfg_wr(&cf_bus, 3, PCI_COMMAND, 2, 3);
+    cf_ok(cf_dev.bar_at[0] == 0 && cf_dev.bar_at[2] == 0, "pci probe value decodes nothing");
+    cf_cfg_wr(&cf_bus, 3, PCI_COMMAND, 2, 0);
+    cf_cfg_wr(&cf_bus, 3, 0x10, 4, 0xc0000000u);
+    cf_cfg_wr(&cf_bus, 3, 0x14, 4, 0x00000001u);
+    cf_cfg_wr(&cf_bus, 3, 0x18, 4, 0x0000c000u);
+    cf_cfg_wr(&cf_bus, 3, 0x1c, 4, 0xe0000000u);
+    memset(d, 0, 8);
+    cf_ok(!pci_mmio(&cf_bus, 0x1c0000000ULL, 4, 0, d) && cf_remap_n == 0, "pci decode off");
+    cf_cfg_wr(&cf_bus, 3, PCI_COMMAND, 2, 3);
+    cf_ok(cf_dev.bar_at[0] == 0x1c0000000ULL && cf_dev.bar_at[2] == 0xc000 && cf_dev.bar_at[3] == 0xe0000000u && cf_remap_n == 3,
+          "pci decode on, remap told");
+    cf_io_n = 0;
+    cf_ok(pci_mmio(&cf_bus, 0x1c0000010ULL, 8, 0, d) && cf_io_bar == 0 && cf_io_off == 0x10 && cf_io_len == 8 && !cf_io_wr &&
+              cf_r64(d) == 0x1122334455667788ULL,
+          "pci mmio read");
+    cf_w32(d, 0xcafe0001u);
+    cf_ok(pci_mmio(&cf_bus, 0xe000fffcu, 4, 1, d) && cf_io_bar == 3 && cf_io_off == 0xfffc && cf_io_wr && cf_io_val == 0xcafe0001u,
+          "pci mmio write");
+    cf_ok(!pci_mmio(&cf_bus, 0x1c0004000ULL, 4, 0, d) && !pci_mmio(&cf_bus, 0xe0010000u, 1, 0, d), "pci mmio past the bar");
+    d[0] = 0x5a;
+    cf_ok(pci_pio(&cf_bus, 0xc004, 1, d, 1) && cf_io_bar == 2 && cf_io_off == 4 && cf_io_len == 1 && cf_io_val == 0x5a, "pci io bar write");
+    cf_ok(pci_pio(&cf_bus, 0xc00e, 0, d, 2) && cf_r16(d) == 0x7788 && !pci_pio(&cf_bus, 0xc010, 0, d, 1), "pci io bar read and end");
+    cf_ok(cf_io_n == 4, "pci access count");
+    /* memory decode off again: only the I/O BAR stays */
+    cf_cfg_wr(&cf_bus, 3, PCI_COMMAND, 2, 1);
+    cf_ok(!pci_mmio(&cf_bus, 0x1c0000000ULL, 4, 0, d) && pci_pio(&cf_bus, 0xc000, 0, d, 1) && cf_remap_n == 5, "pci memory decode off");
+
+    /* capabilities */
+    cf_ok((cf_cfg_rd(&cf_bus, 3, PCI_STATUS, 2) & 0x10) && (int)cf_cfg_rd(&cf_bus, 3, PCI_CAPPTR, 1) == cap, "pci capability list");
+    cf_ok(cf_cfg_rd(&cf_bus, 3, cap, 1) == 0x11 && cf_cfg_rd(&cf_bus, 3, cap + 1, 1) == 0 && (cf_cfg_rd(&cf_bus, 3, cap + 2, 2) & 0x7ff) == 3,
+          "pci msix id and table size");
+    cf_ok(cf_cfg_rd(&cf_bus, 3, cap + 4, 4) == 0x2000 && cf_cfg_rd(&cf_bus, 3, cap + 8, 4) == 0x3000, "pci msix table and pba");
+    cf_ok(!pci_msix_enabled(&cf_dev) && !pci_msix_masked(&cf_dev) && !pci_intx_off(&cf_dev), "pci msix off at reset");
+    cf_cfg_wr(&cf_bus, 3, cap + 2, 2, 0xc7ff);
+    cf_ok(pci_msix_enabled(&cf_dev) && pci_msix_masked(&cf_dev) && (cf_cfg_rd(&cf_bus, 3, cap + 2, 2) & 0x7ff) == 3, "pci msix enable and mask");
+    cf_cfg_wr(&cf_bus, 3, cap + 2, 2, 0x8000);
+    cf_ok(pci_msix_enabled(&cf_dev) && !pci_msix_masked(&cf_dev), "pci msix unmask");
+    cf_cfg_wr(&cf_bus, 3, PCI_COMMAND, 2, 0x0400);
+    cf_ok(pci_intx_off(&cf_dev), "pci intx disable");
+    cf_ok(pci_dev_cap(&cf_dev, 0x09, 300) < 0 && pci_dev_cap(&cf_dev, 0x09, 1) == -EINVAL, "pci capability refusals");
+}
+
+/* ---- 2. fw_cfg ---- */
+
+static fwc_dev cf_fwc;
+static int cf_sel_n, cf_sel_last;
+
+static void cf_on_select(void *ud, int key) {
+    (void)ud;
+    cf_sel_n++;
+    cf_sel_last = key;
+}
+
+/* one DMA operation; returns the control word afterwards */
+static uint32_t cf_dma(uint32_t ctl, uint32_t len, uint64_t addr) {
+    unsigned char d[4];
+    unsigned char *cb = cf_gm + 0x1000;
+    cf_be32(cb, ctl);
+    cf_be32(cb + 4, len);
+    cf_be32(cb + 8, (uint32_t)(addr >> 32));
+    cf_be32(cb + 12, (uint32_t)addr);
+    cf_be32(d, 0);
+    fwc_pio(&cf_fwc, 0x514, 1, d, 4);
+    cf_be32(d, 0x1000);
+    fwc_pio(&cf_fwc, 0x518, 1, d, 4);
+    return cf_rbe32(cb);
+}
+
+static void cf_select(int key) {
+    unsigned char d[2];
+    d[0] = (unsigned char)key;
+    d[1] = (unsigned char)(key >> 8);
+    fwc_pio(&cf_fwc, 0x510, 1, d, 2);
+}
+
+static void cf_fwcfg(void) {
+    static const char a[] = "0123456789abcdef";
+    static const char b2[] = "second file";
+    static unsigned char big[3000];
+    unsigned char d[8], *g = cf_gm + 0x2000;
+    int ka, kb, i, n, found_a = 0, found_b = 0;
+    fwc_init(&cf_fwc);
+    cf_fwc.mem = cf_mem;
+    cf_fwc.on_select = cf_on_select;
+    cf_ok(fwc_pio(&cf_fwc, 0x50f, 0, d, 1) == 0 && fwc_pio(&cf_fwc, 0x51c, 0, d, 1) == 0, "fwcfg foreign ports");
+    cf_select(FWC_SIGNATURE);
+    fwc_pio(&cf_fwc, 0x511, 0, d, 1);
+    fwc_pio(&cf_fwc, 0x511, 0, d + 1, 1);
+    fwc_pio(&cf_fwc, 0x511, 0, d + 2, 1);
+    fwc_pio(&cf_fwc, 0x511, 0, d + 3, 1);
+    fwc_pio(&cf_fwc, 0x511, 0, d + 4, 1);
+    cf_ok(!memcmp(d, "QEMU", 4) && d[4] == 0, "fwcfg signature, zeros past the end");
+    cf_select(FWC_ID);
+    fwc_pio(&cf_fwc, 0x511, 0, d, 1);
+    cf_ok((d[0] & 3) == 3 && cf_sel_n == 2 && cf_sel_last == FWC_ID, "fwcfg id says DMA, select callback");
+    fwc_pio(&cf_fwc, 0x514, 0, d, 4);
+    fwc_pio(&cf_fwc, 0x518, 0, d + 4, 4);
+    cf_ok(!memcmp(d, "QEMU CFG", 8), "fwcfg dma signature");
+
+    ka = fwc_add_file(&cf_fwc, "etc/first", a, 16);
+    kb = fwc_add_file(&cf_fwc, "etc/second", b2, (long)sizeof b2);
+    cf_ok(ka == FWC_FILE_FIRST && kb == FWC_FILE_FIRST + 1, "fwcfg file selectors");
+    cf_ok(fwc_add_file(&cf_fwc, "", a, 1) == -EINVAL &&
+              fwc_add_file(&cf_fwc, "a-name-that-is-much-longer-than-the-fifty-five-characters-allowed", a, 1) == -EINVAL,
+          "fwcfg bad names refused");
+    cf_ok(fwc_add_item(&cf_fwc, FWC_NB_CPUS, "\x02\x00", 2) == 0, "fwcfg numbered item");
+
+    /* directory through DMA: select + read */
+    memset(g, 0xee, 4096);
+    cf_ok(cf_dma(((uint32_t)FWC_FILE_DIR << 16) | 8 | 2, 4 + 64 * 2, 0x2000) == 0, "fwcfg dma dir read");
+    n = (int)cf_rbe32(g);
+    cf_ok(n == 2, "fwcfg dir count");
+    for (i = 0; i < 2; i++) {
+        unsigned char *e = g + 4 + i * 64;
+        int key = ((int)e[4] << 8) | e[5];
+        if (!strcmp((const char *)e + 8, "etc/first") && cf_rbe32(e) == 16 && key == ka) found_a = 1;
+        if (!strcmp((const char *)e + 8, "etc/second") && cf_rbe32(e) == sizeof b2 && key == kb) found_b = 1;
+    }
+    cf_ok(found_a && found_b, "fwcfg dir entries");
+    /* select, skip 3, read 4, then read on without a select */
+    cf_ok(cf_dma(((uint32_t)ka << 16) | 8 | 4, 3, 0) == 0 && cf_dma(2, 4, 0x2000) == 0 && !memcmp(g, "3456", 4), "fwcfg dma skip and read");
+    cf_ok(cf_dma(2, 12, 0x2000) == 0 && !memcmp(g, "789abcdef\0\0\0", 12), "fwcfg dma read to the end and past it");
+    /* the data port continues where the selection stands */
+    cf_select(kb);
+    fwc_pio(&cf_fwc, 0x511, 0, d, 4);
+    cf_ok(!memcmp(d, "seco", 4), "fwcfg data port 4 bytes");
+    cf_select(FWC_NB_CPUS);
+    fwc_pio(&cf_fwc, 0x511, 0, d, 2);
+    cf_ok(d[0] == 2 && d[1] == 0, "fwcfg numbered item read");
+    /* unknown key */
+    memset(g, 0xee, 8);
+    cf_ok(cf_dma((0x7777u << 16) | 8 | 2, 8, 0x2000) == 0 && g[0] == 0 && g[7] == 0, "fwcfg unknown key reads zeros");
+    /* refusals */
+    cf_ok(cf_dma(((uint32_t)ka << 16) | 8 | 16, 4, 0x2000) == 1, "fwcfg write refused");
+    cf_ok(cf_dma(((uint32_t)ka << 16) | 8 | 2, 16, 0x7fffffff0ULL) == 1, "fwcfg dma outside memory refused");
+    /* replace */
+    for (i = 0; i < (int)sizeof big; i++) big[i] = (unsigned char)(i * 7);
+    cf_ok(fwc_set_file(&cf_fwc, "etc/first", big, (long)sizeof big) == 0 && fwc_set_file(&cf_fwc, "etc/none", big, 1) == -ENOENT,
+          "fwcfg set file");
+    cf_dma(((uint32_t)FWC_FILE_DIR << 16) | 8 | 2, 4 + 64 * 2, 0x2000);
+    found_a = 0;
+    for (i = 0; i < 2; i++)
+        if (!strcmp((const char *)g + 4 + i * 64 + 8, "etc/first") && cf_rbe32(g + 4 + i * 64) == sizeof big) found_a = 1;
+    cf_ok(found_a, "fwcfg dir follows the new size");
+    cf_ok(cf_dma(((uint32_t)ka << 16) | 8 | 2, (uint32_t)sizeof big, 0x3000) == 0 && !memcmp(cf_gm + 0x3000, big, sizeof big),
+          "fwcfg replaced contents");
+}
+
+/* ---- 3. ACPI ---- */
+
+enum { CF_TB = 0x7f000000, CF_RB = 0x000f5000 };
+
+static int cf_sum(const unsigned char *p, long n) {
+    int s = 0;
+    long i;
+    for (i = 0; i < n; i++) s += p[i];
+    return s & 0xff;
+}
+
+static int cf_has(const unsigned char *p, long n, const char *s) {
+    long i, k = (long)strlen(s);
+    for (i = 0; i + k <= n; i++)
+        if (!memcmp(p + i, s, (size_t)k)) return 1;
+    return 0;
+}
+
+/* run the loader script over OUT as firmware does; 0 when every record made sense */
+static int cf_load(ac_out *o) {
+    long i;
+    int nalloc = 0;
+    if (o->loader_n % 128) return -1;
+    for (i = 0; i < o->loader_n; i += 128) {
+        unsigned char *r = o->loader + i, *file;
+        uint32_t cmd = cf_r32(r);
+        long file_n;
+        if (!strcmp((const char *)r + 4, AC_F_TABLES)) {
+            file = o->tables;
+            file_n = o->tables_n;
+        } else if (!strcmp((const char *)r + 4, AC_F_RSDP)) {
+            file = o->rsdp;
+            file_n = 36;
+        } else {
+            return -2;
+        }
+        if (cmd == 1) {
+            nalloc++;
+        } else if (cmd == 2) {
+            uint32_t off = cf_r32(r + 116);
+            int size = r[120];
+            uint64_t base;
+            if (!strcmp((const char *)r + 60, AC_F_TABLES)) base = CF_TB;
+            else return -3;
+            if ((long)off + size > file_n || nalloc < 2) return -4;
+            if (size == 4) cf_w32(file + off, cf_r32(file + off) + (uint32_t)base);
+            else if (size == 8) cf_w64(file + off, cf_r64(file + off) + base);
+            else return -5;
+        } else if (cmd == 3) {
+            uint32_t res = cf_r32(r + 60), start = cf_r32(r + 64), len = cf_r32(r + 68);
+            if ((long)start + (long)len > file_n || (long)res >= file_n) return -6;
+            /* as EDK2 does it: the sum of the range as it stands, negated, stored at RESULT */
+            file[res] = (unsigned char)(0 - cf_sum(file + start, (long)len));
+        } else {
+            return -7;
+        }
+    }
+    return nalloc == 2 ? 0 : -8;
+}
+
+/* the table at loaded address A, or 0 */
+static unsigned char *cf_tab(ac_out *o, uint64_t a, const char *sig) {
+    unsigned char *t;
+    if (a < CF_TB || a - CF_TB + 36 > (uint64_t)o->tables_n) return 0;
+    t = o->tables + (a - CF_TB);
+    if (memcmp(t, sig, 4)) return 0;
+    if (a - CF_TB + cf_r32(t + 4) > (uint64_t)o->tables_n) return 0;
+    return t;
+}
+
+static void cf_acpi(void) {
+    ac_buf b;
+    ac_cfg c;
+    ac_out o, o2;
+    unsigned char *rsdt, *xsdt, *fadt, *madt, *waet, *dsdt, *facs;
+    long mark, i;
+    int ncpu = 0, nio = 0, novr = 0, nnmi = 0, ok;
+
+    /* encoder */
+    memset(&b, 0, sizeof b);
+    ac_int(&b, 0);
+    ac_int(&b, 1);
+    ac_int(&b, 0x42);
+    ac_int(&b, 0x1234);
+    ac_int(&b, 0x12345678);
+    ac_int(&b, 0x123456789aULL);
+    cf_ok(b.n == 21 && !memcmp(b.p, "\x00\x01\x0a\x42\x0b\x34\x12\x0c\x78\x56\x34\x12\x0e\x9a\x78\x56\x34\x12\x00\x00\x00", 21), "aml integers");
+    b.n = 0;
+    ac_eisaid(&b, "PNP0A03");
+    cf_ok(b.n == 5 && !memcmp(b.p, "\x0c\x41\xd0\x0a\x03", 5), "aml eisa id");
+    b.n = 0;
+    ac_name(&b, "\\_SB.PCI0");
+    ac_name(&b, "ISA");
+    ac_name(&b, "\\_SB.PCI0.ISA");
+    ac_name(&b, "\\");
+    cf_ok(b.n == 10 + 4 + 15 + 2 && !memcmp(b.p, "\\\x2e_SB_PCI0ISA_\\\x2f\x03_SB_PCI0ISA_\\\x00", 31), "aml names");
+    b.n = 0;
+    mark = ac_open(&b, 0, 0x10);
+    ac_name(&b, "ABCD");
+    ac_close(&b, mark);
+    cf_ok(b.n == 6 && b.p[0] == 0x10 && b.p[1] == 5, "aml 1-byte pkglength");
+    b.n = 0;
+    mark = ac_open(&b, 1, 0x82);
+    for (i = 0; i < 100; i++) ac_byte(&b, 0);
+    ac_close(&b, mark);
+    /* 100 bytes + 2 length bytes = 102 = 0x66: low nibble 6 with the count bits, then 0x06 */
+    cf_ok(b.n == 104 && b.p[0] == 0x5b && b.p[1] == 0x82 && b.p[2] == 0x46 && b.p[3] == 0x06, "aml 2-byte pkglength");
+    b.n = 0;
+    mark = ac_open(&b, 0, 0x11);
+    for (i = 0; i < 62; i++) ac_byte(&b, 0);
+    ac_close(&b, mark);
+    cf_ok(b.n == 64 && b.p[1] == 0x3f, "aml largest 1-byte pkglength");
+    b.n = 0;
+    mark = ac_open(&b, 0, 0x11);
+    for (i = 0; i < 63; i++) ac_byte(&b, 0);
+    ac_close(&b, mark);
+    cf_ok(b.n == 66 && b.p[1] == 0x41 && b.p[2] == 0x04, "aml smallest 2-byte pkglength");
+    b.n = 0;
+    ac_str(&b, "ACPI0007");
+    cf_ok(b.n == 10 && b.p[0] == 0x0d && b.p[9] == 0 && !b.err, "aml string");
+    free(b.p);
+
+    /* tables */
+    memset(&c, 0, sizeof c);
+    cf_ok(ac_build(&c, &o) == -EINVAL, "acpi no cpu refused");
+    c.ncpu = 2;
+    c.pm_base = 0xb000;
+    c.sci_irq = 9;
+    c.io_lo = 0xc000;
+    c.io_hi = 0xffff;
+    c.mem32_lo = 0x80000000u;
+    c.mem32_hi = 0xfbffffffu;
+    c.mem64_lo = 0x800000000ULL;
+    c.mem64_hi = 0xfffffffffULL;
+    c.com1 = c.com2 = 1;
+    c.ps2 = 0;
+    c.pci_gsi = 16;
+    c.ioapic_addr = 0xfec00000u;
+    c.lapic_addr = 0xfee00000u;
+    c.irq0_gsi = 2;
+    cf_ok(ac_build(&c, &o) == 0 && o.tables && o.loader && o.loader_n > 0, "acpi build");
+    if (!o.tables || !o.loader) return;
+    cf_ok(cf_r32(o.tables + o.dsdt_at + 40 - 4) != 0 && cf_r32(o.rsdp + 16) < (uint32_t)o.tables_n, "acpi pointers are offsets before loading");
+    ok = cf_load(&o);
+    cf_ok(ok == 0, "acpi loader script runs");
+    cf_ok(!memcmp(o.rsdp, "RSD PTR ", 8) && o.rsdp[15] == 2 && cf_sum(o.rsdp, 20) == 0 && cf_sum(o.rsdp, 36) == 0 && cf_r32(o.rsdp + 20) == 36,
+          "acpi rsdp checksums");
+    rsdt = cf_tab(&o, cf_r32(o.rsdp + 16), "RSDT");
+    xsdt = cf_tab(&o, cf_r64(o.rsdp + 24), "XSDT");
+    cf_ok(rsdt && xsdt, "acpi rsdp names rsdt and xsdt");
+    if (!rsdt || !xsdt) return;
+    cf_ok(cf_r32(rsdt + 4) == 36 + 12 && cf_r32(xsdt + 4) == 36 + 24 && cf_sum(rsdt, 48) == 0 && cf_sum(xsdt, 60) == 0, "acpi root table checksums");
+    fadt = cf_tab(&o, cf_r64(xsdt + 36), "FACP");
+    madt = cf_tab(&o, cf_r64(xsdt + 44), "APIC");
+    waet = cf_tab(&o, cf_r64(xsdt + 52), "WAET");
+    cf_ok(fadt && madt && waet, "acpi xsdt entries");
+    cf_ok(cf_r32(rsdt + 36) == cf_r64(xsdt + 36) && cf_r32(rsdt + 40) == cf_r64(xsdt + 44) && cf_r32(rsdt + 44) == cf_r64(xsdt + 52),
+          "acpi rsdt matches xsdt");
+    if (!fadt || !madt || !waet) return;
+    cf_ok(cf_r32(fadt + 4) == 244 && fadt[8] == 3 && cf_sum(fadt, 244) == 0, "acpi fadt checksum");
+    cf_ok(cf_sum(madt, (long)cf_r32(madt + 4)) == 0 && cf_sum(waet, (long)cf_r32(waet + 4)) == 0 && cf_r32(waet + 36) == 2, "acpi madt and waet");
+    facs = (cf_r32(fadt + 36) >= CF_TB && cf_r32(fadt + 36) - CF_TB + 64 <= (uint64_t)o.tables_n) ? o.tables + (cf_r32(fadt + 36) - CF_TB) : 0;
+    dsdt = cf_tab(&o, cf_r32(fadt + 40), "DSDT");
+    cf_ok(facs && !memcmp(facs, "FACS", 4) && cf_r32(facs + 4) == 64 && (cf_r32(fadt + 36) & 63) == 0, "acpi facs");
+    cf_ok(dsdt && cf_r64(fadt + 140) == cf_r32(fadt + 40) && dsdt == o.tables + o.dsdt_at, "acpi fadt names dsdt");
+    cf_ok(cf_r16(fadt + 46) == 9 && cf_r32(fadt + 56) == 0xb000 && cf_r32(fadt + 64) == 0xb004 && cf_r32(fadt + 76) == 0xb008 && fadt[88] == 4 &&
+              fadt[89] == 2 && fadt[91] == 4,
+          "acpi fadt pm block");
+    /* fixed power button present (bit 4 clear), 32-bit timer, reset register 0xcf9 <- 6 */
+    cf_ok(!(cf_r32(fadt + 112) & 0x10) && (cf_r32(fadt + 112) & 0x500) == 0x500 && fadt[116] == 1 && cf_r64(fadt + 120) == 0xcf9 && fadt[128] == 6,
+          "acpi fadt flags and reset register");
+    cf_ok(fadt[148] == 1 && fadt[149] == 32 && cf_r64(fadt + 152) == 0xb000 && cf_r64(fadt + 212) == 0xb008, "acpi fadt extended addresses");
+    /* MADT */
+    cf_ok(cf_r32(madt + 36) == 0xfee00000u && (cf_r32(madt + 40) & 1), "acpi madt header");
+    ok = 1;
+    for (i = 44; i + 2 <= (long)cf_r32(madt + 4);) {
+        unsigned char *e = madt + i;
+        if (e[1] < 2) {
+            ok = 0;
+            break;
+        }
+        if (e[0] == 0 && e[1] == 8 && e[3] == ncpu && (cf_r32(e + 4) & 1)) ncpu++;
+        if (e[0] == 1 && e[1] == 12 && cf_r32(e + 4) == 0xfec00000u && cf_r32(e + 8) == 0 && e[2] == 2) nio++;
+        if (e[0] == 2 && e[1] == 10 && e[3] == 0 && cf_r32(e + 4) == 2) novr++;
+        if (e[0] == 2 && e[1] == 10 && e[3] == 9 && cf_r32(e + 4) == 9 && cf_r16(e + 8) == 0x000d) novr++;
+        if (e[0] == 4 && e[1] == 6 && e[2] == 0xff && e[5] == 1) nnmi++;
+        i += e[1];
+    }
+    cf_ok(ok && i == (long)cf_r32(madt + 4) && ncpu == 2 && nio == 1 && novr == 2 && nnmi == 1, "acpi madt entries");
+    /* DSDT */
+    if (!dsdt) return;
+    cf_ok((long)cf_r32(dsdt + 4) == o.dsdt_n && dsdt[8] == 2 && cf_sum(dsdt, o.dsdt_n) == 0, "acpi dsdt header and checksum");
+    cf_ok(dsdt[36] == 0x10 && cf_has(dsdt, o.dsdt_n, "PCI0") && cf_has(dsdt, o.dsdt_n, "_PRT") && cf_has(dsdt, o.dsdt_n, "_CRS") &&
+              cf_has(dsdt, o.dsdt_n, "_S5_") && cf_has(dsdt, o.dsdt_n, "COM1") && cf_has(dsdt, o.dsdt_n, "COM2") &&
+              cf_has(dsdt, o.dsdt_n, "ACPI0007") && cf_has(dsdt, o.dsdt_n, "\x0c\x41\xd0\x0a\x03") && !cf_has(dsdt, o.dsdt_n, "KBD_"),
+          "acpi dsdt contents");
+    /* the 64-bit window's bounds appear as a QWord address descriptor */
+    {
+        unsigned char w[16];
+        cf_w64(w, 0x800000000ULL);
+        cf_w64(w + 8, 0xfffffffffULL);
+        cf_ok(cf_has(dsdt, o.dsdt_n, "\x8a\x2b") , "acpi dsdt has a qword descriptor");
+        ok = 0;
+        for (i = 0; i + 16 <= o.dsdt_n; i++)
+            if (!memcmp(dsdt + i, w, 16)) ok = 1;
+        cf_ok(ok, "acpi dsdt 64-bit window bounds");
+    }
+    /* variants */
+    c.ps2 = 1;
+    c.com2 = 0;
+    c.mem64_lo = c.mem64_hi = 0;
+    c.ncpu = 1;
+    cf_ok(ac_build(&c, &o2) == 0, "acpi build variant");
+    if (o2.tables) {
+        unsigned char *d2 = o2.tables + o2.dsdt_at;
+        cf_ok(cf_has(d2, o2.dsdt_n, "KBD_") && cf_has(d2, o2.dsdt_n, "MOU_") && !cf_has(d2, o2.dsdt_n, "COM2") && !cf_has(d2, o2.dsdt_n, "\x8a\x2b"),
+              "acpi dsdt variant contents");
+        cf_ok(cf_load(&o2) == 0 && cf_sum(o2.rsdp, 36) == 0, "acpi variant loads");
+    }
+    ac_free(&o);
+    ac_free(&o2);
+    cf_ok(o.tables == 0 && o.loader == 0, "acpi free");
+}
+
+/* ---- 4. NVMe ---- */
+
+enum { CF_NV_BAR = 0x40000000, CF_ASQ = 0x10000, CF_ACQ = 0x11000, CF_IOSQ = 0x12000, CF_IOCQ = 0x13000, CF_DATA = 0x20000, CF_PRPL = 0x1f000 };
+
+static nv_dev cf_nv;
+static pci_bus cf_nbus;
+static int cf_intx, cf_intx_n, cf_msi_n;
+static uint64_t cf_msi_addr;
+static uint32_t cf_msi_data;
+static uint32_t cf_sqt[2], cf_cqh[2], cf_phase[2] = {1, 1};
+static int cf_cid;
+
+static void cf_nv_intx(void *ud, int level) {
+    (void)ud;
+    cf_intx = level;
+    cf_intx_n++;
+}
+
+static void cf_nv_msi(void *ud, uint64_t addr, uint32_t data) {
+    (void)ud;
+    cf_msi_addr = addr;
+    cf_msi_data = data;
+    cf_msi_n++;
+}
+
+static uint64_t cf_nrd(uint64_t off, int len) {
+    unsigned char d[8];
+    memset(d, 0, 8);
+    pci_mmio(&cf_nbus, CF_NV_BAR + off, len, 0, d);
+    return cf_r64(d);
+}
+
+static void cf_nwr(uint64_t off, int len, uint64_t v) {
+    unsigned char d[8];
+    cf_w64(d, v);
+    pci_mmio(&cf_nbus, CF_NV_BAR + off, len, 1, d);
+}
+
+/* Queue one command on queue Q (0 admin, 1 I/O), ring the doorbell, consume the completion.
+   Returns the status code (bits 15:1 of the status word), -1 when no completion arrived, -2 when
+   the completion does not match. *DW0 gets the result. */
+static int cf_cmd(int q, int op, uint32_t nsid, uint64_t prp1, uint64_t prp2, uint32_t cdw10, uint32_t cdw11, uint32_t cdw12, uint32_t *dw0) {
+    unsigned char *c = cf_gm + (q ? CF_IOSQ : CF_ASQ) + cf_sqt[q] * 64, *e;
+    uint32_t st;
+    int cid = ++cf_cid;
+    memset(c, 0, 64);
+    c[0] = (unsigned char)op;
+    c[2] = (unsigned char)cid;
+    c[3] = (unsigned char)(cid >> 8);
+    cf_w32(c + 4, nsid);
+    cf_w64(c + 24, prp1);
+    cf_w64(c + 32, prp2);
+    cf_w32(c + 40, cdw10);
+    cf_w32(c + 44, cdw11);
+    cf_w32(c + 48, cdw12);
+    cf_sqt[q] = (cf_sqt[q] + 1) % 8;
+    cf_nwr(0x1000 + (uint64_t)q * 8, 4, cf_sqt[q]);
+    e = cf_gm + (q ? CF_IOCQ : CF_ACQ) + cf_cqh[q] * 16;
+    st = cf_r16(e + 14);
+    /* the phase bit of a new entry: 1 on the first pass over the ring, flipping on each wrap */
+    if ((st & 1) != cf_phase[q]) return -1;
+    if ((int)cf_r16(e + 12) != cid || (int)cf_r16(e + 10) != q || cf_r16(e + 8) != cf_sqt[q]) return -2;
+    if (dw0) *dw0 = cf_r32(e);
+    cf_cqh[q] = cf_cqh[q] + 1;
+    if (cf_cqh[q] == 8) {
+        cf_cqh[q] = 0;
+        cf_phase[q] ^= 1;
+    }
+    cf_nwr(0x1000 + (uint64_t)q * 8 + 4, 4, cf_cqh[q]);
+    return (int)(st >> 1);
+}
+
+/* block N of the test image starts with a tag and N */
+static int cf_blk_ok(const unsigned char *p, uint64_t n) {
+    return !memcmp(p, "CXQBLK\0\0", 8) && cf_r64(p + 8) == n && p[511] == (unsigned char)(n * 3 + 1);
+}
+
+static void cf_nvme(void) {
+    static unsigned char img[128 * 512];
+    char dir[256], path[300];
+    unsigned char *id = cf_gm + CF_DATA, d[8];
+    uint32_t dw0 = 0;
+    int i, cap, sc, ok;
+    cf_ok(sy_mkdtemp(sy_tmpdir(), "cxfw-", dir, sizeof dir) == 0, "nvme tmpdir");
+    snprintf(path, sizeof path, "%s/nvme.img", dir);
+    for (i = 0; i < 128; i++) {
+        memcpy(img + i * 512, "CXQBLK\0\0", 8);
+        cf_w64(img + i * 512 + 8, (uint64_t)i);
+        img[i * 512 + 511] = (unsigned char)(i * 3 + 1);
+    }
+    cf_ok(sy_write_file(path, img, sizeof img, 0644) == 0, "nvme image");
+    cf_ok(nv_open(&cf_nv, "/nonexistent/cx/nvme.img", 0) < 0, "nvme missing image refused");
+    cf_ok(nv_open(&cf_nv, path, 0) == 0 && cf_nv.blocks == 128, "nvme open");
+    cf_nv.mem = cf_mem;
+    cf_nv.intx = cf_nv_intx;
+    cf_nv.msi = cf_nv_msi;
+    pci_bus_init(&cf_nbus);
+    cf_ok(pci_bus_add(&cf_nbus, &cf_nv.pci, 4, 0) == 0, "nvme on the bus");
+    cf_ok(cf_cfg_rd(&cf_nbus, 4, 8, 4) >> 8 == 0x010802, "nvme class code");
+    cf_cfg_wr(&cf_nbus, 4, 0x10, 4, 0xffffffffu);
+    cf_ok(cf_cfg_rd(&cf_nbus, 4, 0x10, 4) == 0xffffc004u, "nvme bar size 16 KiB, 64-bit");
+    cf_cfg_wr(&cf_nbus, 4, 0x10, 4, CF_NV_BAR);
+    cf_cfg_wr(&cf_nbus, 4, 0x14, 4, 0);
+    cf_cfg_wr(&cf_nbus, 4, PCI_COMMAND, 2, 6);
+    cap = (int)cf_cfg_rd(&cf_nbus, 4, PCI_CAPPTR, 1);
+    cf_ok(cf_cfg_rd(&cf_nbus, 4, cap, 1) == 0x11 && (cf_cfg_rd(&cf_nbus, 4, cap + 2, 2) & 0x7ff) == NV_NQ - 1, "nvme msix capability");
+
+    /* registers */
+    cf_ok((cf_nrd(0, 8) & 0xffff) == 1023 && ((cf_nrd(0, 8) >> 37) & 1) && cf_nrd(8, 4) == 0x00010400, "nvme cap and version");
+    cf_ok(cf_nrd(0x1c, 4) == 0, "nvme not ready before enable");
+    cf_nwr(0x24, 4, 0x00070007); /* 8-entry admin queues */
+    cf_nwr(0x28, 8, CF_ASQ);
+    cf_nwr(0x30, 4, CF_ACQ);
+    cf_nwr(0x34, 4, 0);
+    cf_ok(cf_nrd(0x28, 8) == CF_ASQ && cf_nrd(0x30, 4) == CF_ACQ && cf_nrd(0x24, 4) == 0x00070007, "nvme admin queue registers");
+    cf_nwr(0x14, 4, 0x00460001); /* enable, 4 KiB pages, 64-byte SQ entries, 16-byte CQ entries */
+    cf_ok((cf_nrd(0x1c, 4) & 3) == 1 && cf_nrd(0x14, 4) == 0x00460001, "nvme ready");
+
+    /* identify controller */
+    memset(id, 0xee, 4096);
+    sc = cf_cmd(0, 0x06, 0, CF_DATA, 0, 1, 0, 0, &dw0);
+    cf_ok(sc == 0, "nvme identify controller");
+    cf_ok(cf_r16(id) == NV_PCI_VENDOR && id[77] == 7 && id[512] == 0x66 && id[513] == 0x44 && cf_r32(id + 516) == 1, "nvme controller data");
+    /* the line rose with the completion and dropped when cf_cmd moved the head doorbell */
+    cf_ok(cf_intx == 0 && cf_intx_n == 2, "nvme intx follows the completion queue");
+    /* masked through INTMS the line stays low; INTMC lets the pending completion through */
+    cf_nwr(0x0c, 4, 1);
+    cf_nwr(0x1004, 4, 0);
+    cf_ok(cf_intx == 0 && cf_nrd(0x0c, 4) == 1, "nvme intms masks the line");
+    cf_nwr(0x10, 4, 1);
+    cf_ok(cf_intx == 1, "nvme intmc unmasks the line");
+    cf_nwr(0x1004, 4, cf_cqh[0]);
+    cf_ok(cf_intx == 0, "nvme intx lowered by the head doorbell");
+    /* identify namespace */
+    memset(id, 0xee, 4096);
+    sc = cf_cmd(0, 0x06, 1, CF_DATA, 0, 0, 0, 0, &dw0);
+    cf_ok(sc == 0 && cf_r64(id) == 128 && cf_r64(id + 8) == 128 && id[128 + 2] == 9, "nvme identify namespace: 128 blocks of 512");
+    sc = cf_cmd(0, 0x06, 0, CF_DATA, 0, 2, 0, 0, &dw0);
+    cf_ok(sc == 0 && cf_r32(id) == 1 && cf_r32(id + 4) == 0, "nvme active namespace list");
+    sc = cf_cmd(0, 0x06, 7, CF_DATA, 0, 0, 0, 0, &dw0);
+    cf_ok(sc == NV_SC_BAD_NS, "nvme identify of an absent namespace");
+    /* features and queues */
+    sc = cf_cmd(0, 0x09, 0, 0, 0, 7, 0x00030003, 0, &dw0);
+    cf_ok(sc == 0 && (dw0 & 0xffff) == NV_NQ - 2 && (dw0 >> 16) == NV_NQ - 2, "nvme number of queues");
+    sc = cf_cmd(0, 0x01, 0, CF_IOSQ, 0, 0x00070001, 0x00010001, 0, &dw0);
+    cf_ok(sc == 0x100, "nvme sq before its cq refused");
+    sc = cf_cmd(0, 0x05, 0, CF_IOCQ, 0, 0x00070001, 0x00010003, 0, &dw0);
+    cf_ok(sc == 0, "nvme create io cq");
+    sc = cf_cmd(0, 0x05, 0, CF_IOCQ, 0, 0x00070001, 0x00010003, 0, &dw0);
+    cf_ok(sc == NV_SC_BAD_QID, "nvme duplicate cq refused");
+    sc = cf_cmd(0, 0x01, 0, CF_IOSQ, 0, 0x00070001, 0x00010001, 0, &dw0);
+    cf_ok(sc == 0, "nvme create io sq");
+    sc = cf_cmd(0, 0xc5, 0, 0, 0, 0, 0, 0, &dw0);
+    cf_ok(sc == NV_SC_BAD_OPCODE, "nvme unknown admin opcode");
+    sc = cf_cmd(0, 0x02, 0xffffffffu, CF_DATA, 0, 0x007f0002, 0, 0, &dw0);
+    cf_ok(sc == 0 && id[3] == 100, "nvme smart log");
+
+    /* read block 5 */
+    memset(id, 0xee, 512);
+    sc = cf_cmd(1, 0x02, 1, CF_DATA, 0, 5, 0, 0, &dw0);
+    cf_ok(sc == 0 && cf_blk_ok(id, 5), "nvme read one block");
+    /* read 32 blocks (16 KiB) from block 64: PRP1 + a list of three pages, out of order */
+    memset(cf_gm + CF_DATA, 0xee, 0x8000);
+    cf_w64(cf_gm + CF_PRPL, CF_DATA + 0x3000);
+    cf_w64(cf_gm + CF_PRPL + 8, CF_DATA + 0x1000);
+    cf_w64(cf_gm + CF_PRPL + 16, CF_DATA + 0x2000);
+    sc = cf_cmd(1, 0x02, 1, CF_DATA, CF_PRPL, 64, 0, 31, &dw0);
+    ok = sc == 0;
+    for (i = 0; i < 8; i++) {
+        ok = ok && cf_blk_ok(cf_gm + CF_DATA + i * 512, (uint64_t)(64 + i));
+        ok = ok && cf_blk_ok(cf_gm + CF_DATA + 0x3000 + i * 512, (uint64_t)(72 + i));
+        ok = ok && cf_blk_ok(cf_gm + CF_DATA + 0x1000 + i * 512, (uint64_t)(80 + i));
+        ok = ok && cf_blk_ok(cf_gm + CF_DATA + 0x2000 + i * 512, (uint64_t)(88 + i));
+    }
+    cf_ok(ok, "nvme read through a prp list");
+    /* two pages: PRP2 is the second page itself; PRP1 with an offset */
+    memset(cf_gm + CF_DATA, 0xee, 0x3000);
+    sc = cf_cmd(1, 0x02, 1, CF_DATA + 0xe00, CF_DATA + 0x2000, 10, 0, 2, &dw0);
+    cf_ok(sc == 0 && cf_blk_ok(cf_gm + CF_DATA + 0xe00, 10) && cf_blk_ok(cf_gm + CF_DATA + 0x2000, 11) && cf_blk_ok(cf_gm + CF_DATA + 0x2200, 12) &&
+              cf_gm[CF_DATA + 0x1000] == 0xee,
+          "nvme read with a page offset and a second page");
+    /* write blocks 100..101, read back through the file and the controller */
+    memset(cf_gm + CF_DATA, 0xa7, 1024);
+    sc = cf_cmd(1, 0x01, 1, CF_DATA, 0, 100, 0, 1, &dw0);
+    cf_ok(sc == 0, "nvme write");
+    sc = cf_cmd(1, 0x00, 1, 0, 0, 0, 0, 0, &dw0);
+    cf_ok(sc == 0, "nvme flush");
+    memset(cf_gm + CF_DATA, 0, 4096);
+    sc = cf_cmd(1, 0x02, 1, CF_DATA, 0, 99, 0, 3, &dw0);
+    cf_ok(sc == 0 && cf_blk_ok(id, 99) && id[512] == 0xa7 && id[1535] == 0xa7 && cf_blk_ok(id + 1536, 102), "nvme read back");
+    {
+        int fd = sy_open(path, 0, 0);
+        static unsigned char fb[512];
+        ok = fd >= 0 && sy_lseek(fd, 100 * 512, SEEK_SET) == 100 * 512 && sy_read(fd, fb, 512) == 512 && fb[0] == 0xa7 && fb[511] == 0xa7;
+        if (fd >= 0) sy_close(fd);
+        cf_ok(ok, "nvme write reached the image");
+    }
+    /* write zeroes */
+    sc = cf_cmd(1, 0x08, 1, 0, 0, 100, 0, 0, &dw0);
+    memset(id, 0xee, 512);
+    cf_ok(sc == 0 && cf_cmd(1, 0x02, 1, CF_DATA, 0, 100, 0, 0, &dw0) == 0 && id[0] == 0 && id[511] == 0, "nvme write zeroes");
+    /* refusals; each leaves an error status and the count follows */
+    sc = cf_cmd(1, 0x02, 1, CF_DATA, 0, 127, 0, 1, &dw0);
+    cf_ok(sc == NV_SC_LBA_RANGE, "nvme read past the end");
+    sc = cf_cmd(1, 0x02, 2, CF_DATA, 0, 0, 0, 0, &dw0);
+    cf_ok(sc == NV_SC_BAD_NS, "nvme io on an absent namespace");
+    cf_ok(cf_nv.errors >= 5 && cf_nv.reads >= 5 && cf_nv.writes == 2, "nvme counters");
+
+    /* MSI-X: program vector 1, enable; the next I/O completion sends its message, not INTx */
+    cf_nwr(0x2000 + 16, 8, 0xfee00000u);
+    cf_nwr(0x2000 + 16 + 8, 4, 0x4041);
+    cf_nwr(0x2000 + 16 + 12, 4, 0);
+    cf_ok(cf_nrd(0x2000 + 16 + 8, 4) == 0x4041 && (cf_nrd(0x2000 + 12, 4) & 1), "nvme msix table");
+    cf_cfg_wr(&cf_nbus, 4, cap + 2, 2, 0x8000);
+    i = cf_intx_n;
+    cf_msi_n = 0;
+    sc = cf_cmd(1, 0x02, 1, CF_DATA, 0, 0, 0, 0, &dw0);
+    cf_ok(sc == 0 && cf_msi_n == 1 && cf_msi_addr == 0xfee00000u && cf_msi_data == 0x4041 && cf_intx == 0, "nvme msix message");
+    /* admin completions use vector 0, which is still masked: pending, then sent on unmask */
+    sc = cf_cmd(0, 0x0a, 0, 0, 0, 7, 0, 0, &dw0);
+    cf_ok(sc == 0 && cf_msi_n == 1 && (cf_nrd(0x3000, 4) & 1), "nvme masked vector stays pending");
+    cf_nwr(0x2000, 8, 0xfee00000u);
+    cf_nwr(0x2000 + 8, 4, 0x4040);
+    cf_nwr(0x2000 + 12, 4, 0);
+    cf_ok(cf_msi_n == 2 && cf_msi_data == 0x4040 && !(cf_nrd(0x3000, 4) & 1), "nvme pending vector sent on unmask");
+    (void)i;
+
+    /* controller reset: queues gone, ready drops; enable again works */
+    cf_nwr(0x14, 4, 0x00460000);
+    cf_ok((cf_nrd(0x1c, 4) & 1) == 0 && cf_nv.sq[1].size == 0 && cf_nv.cq[1].size == 0, "nvme disable resets queues");
+    cf_nwr(0x14, 4, 0x00464001); /* enabled with a shutdown request */
+    cf_ok((cf_nrd(0x1c, 4) & 0x0d) == 0x09, "nvme shutdown complete");
+    nv_close(&cf_nv);
+
+    /* read-only image */
+    cf_ok(nv_open(&cf_nv, path, 1) == 0, "nvme open read-only");
+    cf_nv.mem = cf_mem;
+    pci_bus_init(&cf_nbus);
+    pci_bus_add(&cf_nbus, &cf_nv.pci, 4, 0);
+    cf_cfg_wr(&cf_nbus, 4, 0x10, 4, CF_NV_BAR);
+    cf_cfg_wr(&cf_nbus, 4, PCI_COMMAND, 2, 6);
+    memset(cf_gm + CF_ASQ, 0, 0x4000);
+    cf_sqt[0] = cf_sqt[1] = cf_cqh[0] = cf_cqh[1] = 0;
+    cf_phase[0] = cf_phase[1] = 1;
+    cf_nwr(0x24, 4, 0x00070007);
+    cf_nwr(0x28, 8, CF_ASQ);
+    cf_nwr(0x30, 8, CF_ACQ);
+    cf_nwr(0x14, 4, 0x00460001);
+    cf_ok(cf_cmd(0, 0x05, 0, CF_IOCQ, 0, 0x00070001, 0x00000001, 0, &dw0) == 0 &&
+              cf_cmd(0, 0x01, 0, CF_IOSQ, 0, 0x00070001, 0x00010001, 0, &dw0) == 0,
+          "nvme read-only queues");
+    memset(id, 0xee, 512);
+    cf_ok(cf_cmd(1, 0x02, 1, CF_DATA, 0, 7, 0, 0, &dw0) == 0 && cf_blk_ok(id, 7), "nvme read-only read");
+    cf_ok(cf_cmd(1, 0x01, 1, CF_DATA, 0, 7, 0, 0, &dw0) == NV_SC_WRITE_RO && cf_cmd(1, 0x08, 1, 0, 0, 7, 0, 0, &dw0) == NV_SC_WRITE_RO,
+          "nvme read-only refuses writes");
+    /* a ring outside guest memory is a fatal controller status, not a crash */
+    cf_nwr(0x14, 4, 0x00460000);
+    cf_nwr(0x28, 8, 0x7ff000000ULL);
+    cf_nwr(0x14, 4, 0x00460001);
+    cf_nwr(0x1000, 4, 1);
+    cf_ok((cf_nrd(0x1c, 4) & 2) == 2, "nvme queue outside memory sets fatal status");
+    nv_close(&cf_nv);
+    (void)d;
+    sy_unlink(path);
+    sy_rmdir(dir);
+}
+
+int main(void) {
+    cf_pci();
+    cf_fwcfg();
+    cf_acpi();
+    cf_nvme();
+    printf("CHECK_FW pass=%d fail=%d\n", cf_pass, cf_fail);
+    return cf_fail ? 1 : 0;
+}
