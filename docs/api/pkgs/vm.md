@@ -6,12 +6,14 @@
 | --- | --- | --- | --- | --- | --- |
 | [`vm.cpio`](#vmcpio) | `#pragma cx use vm.cpio` | 0.1.0 | - | - | newc cpio writer for Linux initramfs images (cx-qemu) |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.1.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu) |
-| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.1.0 | vm.kvm,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM: RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
+| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.2.0 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
+| [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.1.0 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer (cx-qemu software CPU) |
 | [`vm.uart`](#vmuart) | `#pragma cx use vm.uart` | 0.1.0 | - | - | 16550A UART device model: loopback probe, FIFO id, THR-empty and RX interrupts (cx-qemu) |
 | [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option (cx-qemu) |
 | [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu) |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.0 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
+| [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.0 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
 
 ## vm.cpio
 
@@ -528,7 +530,20 @@ pages until they write them (fork). Before the first vmk_run only.
 
 Source: [`pkgs/vm/pc.cx`](../../../pkgs/vm/pc.cx)
 
-Minimal x86_64 PC on KVM: RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu)
+Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu)
+
+### vmp_create_accel
+
+```c
+int vmp_create_accel(vmp_pc *pc, long mem_mb, int accel)
+```
+
+Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU, on ACCEL:
+VMP_ACCEL_KVM (fail without /dev/kvm), VMP_ACCEL_SOFT (the software CPU), or VMP_ACCEL_AUTO
+(KVM when /dev/kvm opens, the software CPU when it is missing, not accessible or not
+supported on this host).
+
+[source](../../../pkgs/vm/pc.cx#L138)
 
 ### vmp_create
 
@@ -536,9 +551,19 @@ Minimal x86_64 PC on KVM: RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, si
 int vmp_create(vmp_pc *pc, long mem_mb)
 ```
 
-Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU.
+vmp_create_accel with VMP_ACCEL_AUTO
 
-[source](../../../pkgs/vm/pc.cx#L113)
+[source](../../../pkgs/vm/pc.cx#L175)
+
+### vmp_accel_name
+
+```c
+const char *vmp_accel_name(const vmp_pc *pc)
+```
+
+"kvm" or "soft"
+
+[source](../../../pkgs/vm/pc.cx#L178)
 
 ### vmp_destroy
 
@@ -548,7 +573,7 @@ void vmp_destroy(vmp_pc *pc)
 
 Release the vCPU, VM, RAM and /dev/kvm.
 
-[source](../../../pkgs/vm/pc.cx#L147)
+[source](../../../pkgs/vm/pc.cx#L181)
 
 ### vmp_fb_enable
 
@@ -560,7 +585,7 @@ Add a W x H 32-bit linear framebuffer at VMP_FB_GPA (its own memory slot, dirty-
 on, so a change can be detected without comparing pixels). Call before vmp_boot_linux, which
 describes it to the kernel as a VESA LFB (simplefb / simpledrm / vesafb take it over).
 
-[source](../../../pkgs/vm/pc.cx#L164)
+[source](../../../pkgs/vm/pc.cx#L214)
 
 ### vmp_fb_rgba
 
@@ -570,7 +595,7 @@ int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst)
 
 Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes).
 
-[source](../../../pkgs/vm/pc.cx#L185)
+[source](../../../pkgs/vm/pc.cx#L247)
 
 ### vmp_fb_dirty
 
@@ -580,7 +605,7 @@ long vmp_fb_dirty(vmp_pc *pc)
 
 Number of framebuffer pages written since the last call (KVM dirty log; clears it), or -errno.
 
-[source](../../../pkgs/vm/pc.cx#L204)
+[source](../../../pkgs/vm/pc.cx#L266)
 
 ### vmp_add_virtio
 
@@ -591,7 +616,41 @@ int vmp_add_virtio(vmp_pc *pc, vio_dev *d)
 Attach virtio device D (vm.virtio) as the next virtio-mmio slot; before vmp_boot_linux, which
 lists the slots on the kernel command line (virtio_mmio.device=4K@ADDR:IRQ). Slot index or -E2BIG.
 
-[source](../../../pkgs/vm/pc.cx#L244)
+[source](../../../pkgs/vm/pc.cx#L323)
+
+### vmp_get_regs
+
+```c
+int vmp_get_regs(vmp_pc *pc, vmk_regs *r)
+```
+
+vCPU register state through either backend
+
+[source](../../../pkgs/vm/pc.cx#L334)
+
+### vmp_set_regs
+
+```c
+int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
+```
+
+[source](../../../pkgs/vm/pc.cx#L342)
+
+### vmp_get_sregs
+
+```c
+int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
+```
+
+[source](../../../pkgs/vm/pc.cx#L350)
+
+### vmp_set_sregs
+
+```c
+int vmp_set_sregs(vmp_pc *pc, const vmk_sregs *s)
+```
+
+[source](../../../pkgs/vm/pc.cx#L358)
 
 ### vmp_boot_linux
 
@@ -601,7 +660,7 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
 
 Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry.
 
-[source](../../../pkgs/vm/pc.cx#L255)
+[source](../../../pkgs/vm/pc.cx#L367)
 
 ### vmp_boot_real
 
@@ -611,7 +670,7 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)
 
 Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off).
 
-[source](../../../pkgs/vm/pc.cx#L296)
+[source](../../../pkgs/vm/pc.cx#L407)
 
 ### vmp_com2_send
 
@@ -622,7 +681,17 @@ int vmp_com2_send(vmp_pc *pc, const void *p, long n)
 Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
 0, -ENOMEM, or -E2BIG past 64 MiB queued.
 
-[source](../../../pkgs/vm/pc.cx#L351)
+[source](../../../pkgs/vm/pc.cx#L462)
+
+### vmp_soft_note
+
+```c
+const char *vmp_soft_note(const vmp_pc *pc)
+```
+
+Why the software CPU stopped or the first instruction it could not run ("" when none).
+
+[source](../../../pkgs/vm/pc.cx#L731)
 
 ### vmp_run
 
@@ -632,7 +701,7 @@ int vmp_run(vmp_pc *pc, long ms)
 
 Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/pc.cx#L471)
+[source](../../../pkgs/vm/pc.cx#L737)
 
 ### vmp_snapshot
 
@@ -643,7 +712,7 @@ int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
 Save PC (stopped between vmp_run calls) into directory DIR (created), with the caller's APP
 bytes (its own set-up: disk path, options) stored alongside.
 
-[source](../../../pkgs/vm/pc.cx#L607)
+[source](../../../pkgs/vm/pc.cx#L859)
 
 ### vmp_snap_config
 
@@ -654,7 +723,7 @@ int vmp_snap_config(const char *dir, vmp_snapcfg *cfg)
 The CONF record of snapshot DIR: what the caller must set up before vmp_restore (vmp_create
 with mem_mb, vmp_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
 
-[source](../../../pkgs/vm/pc.cx#L678)
+[source](../../../pkgs/vm/pc.cx#L934)
 
 ### vmp_snap_app
 
@@ -664,7 +733,7 @@ long vmp_snap_app(const char *dir, void *dst, long cap)
 
 The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT.
 
-[source](../../../pkgs/vm/pc.cx#L690)
+[source](../../../pkgs/vm/pc.cx#L946)
 
 ### vmp_restore
 
@@ -675,7 +744,7 @@ int vmp_restore(vmp_pc *pc, const char *dir)
 Restore snapshot DIR into PC, which the caller set up as vmp_snap_config describes and has not
 run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 
-[source](../../../pkgs/vm/pc.cx#L708)
+[source](../../../pkgs/vm/pc.cx#L964)
 
 ### Constants and types
 
@@ -731,6 +800,108 @@ so fields this function does not own (apic_base, interrupt bitmap) are kept.
 | `VMB_KERNEL` | const | `VMB_KERNEL = 0x100000` |  |
 | `vmb_fb` | type | `typedef struct vmb_fb` |  |
 | `vmb_setup` | type | `typedef struct vmb_setup` |  |
+
+## vm.pcdev
+
+Source: [`pkgs/vm/pcdev.cx`](../../../pkgs/vm/pcdev.cx)
+
+PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer (cx-qemu software CPU)
+
+### pd_set_irq
+
+```c
+void pd_set_irq(pd_chips *p, int irq, int level)
+```
+
+Drive legacy IRQ line IRQ (0..15) to LEVEL.
+
+[source](../../../pkgs/vm/pcdev.cx#L103)
+
+### pd_pending
+
+```c
+int pd_pending(pd_chips *p)
+```
+
+[source](../../../pkgs/vm/pcdev.cx#L377)
+
+### pd_ack
+
+```c
+int pd_ack(pd_chips *p)
+```
+
+[source](../../../pkgs/vm/pcdev.cx#L379)
+
+### pd_apic_base
+
+```c
+void pd_apic_base(pd_chips *p, uint64_t v)
+```
+
+IA32_APIC_BASE written: bit 11 enables the APIC (disabling resets it to power-on state)
+
+[source](../../../pkgs/vm/pcdev.cx#L401)
+
+### pd_apic_mmio
+
+```c
+int pd_apic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val, int64_t now)
+```
+
+APIC register access at byte offset OFF of the APIC page (32-bit registers on 16-byte slots).
+
+[source](../../../pkgs/vm/pcdev.cx#L415)
+
+### pd_io
+
+```c
+int pd_io(pd_chips *p, int port, int size, int out, uint32_t *val, int64_t now)
+```
+
+Port access for the chips here: 1 when PORT belongs to them (VAL read or written), else 0.
+
+[source](../../../pkgs/vm/pcdev.cx#L503)
+
+### pd_tick
+
+```c
+void pd_tick(pd_chips *p, int64_t now)
+```
+
+Fire timers due at NOW: PIT channel 0 edges on IRQ 0, the APIC timer into the IRR.
+
+[source](../../../pkgs/vm/pcdev.cx#L537)
+
+### pd_next_event
+
+```c
+int64_t pd_next_event(pd_chips *p, int64_t now)
+```
+
+Nanoseconds from NOW to the next timer event (0 = due now), or -1 when none is armed.
+
+[source](../../../pkgs/vm/pcdev.cx#L572)
+
+### pd_init
+
+```c
+void pd_init(pd_chips *p, int64_t now)
+```
+
+Power-on state: PICs uninitialized (all masked), PIT idle, APIC enabled with LVTs masked.
+
+[source](../../../pkgs/vm/pcdev.cx#L581)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `pd_pic` | type | `typedef struct pd_pic` |  |
+| `pd_pitch` | type | `typedef struct pd_pitch` |  |
+| `pd_apic` | type | `typedef struct pd_apic` |  |
+| `pd_chips` | type | `typedef struct pd_chips` |  |
+| `PD_LVT_LINT1` | const | `PD_LVT_LINT1 = 5` |  |
 
 ## vm.uart
 
@@ -1102,3 +1273,133 @@ Load what vio_snap wrote into D (set up the same way: same device, same callback
 | `vio_seg` | type | `typedef struct vio_seg` |  |
 | `vio_chain` | type | `typedef struct vio_chain` |  |
 | `vio_dev` | type | `typedef struct vio_dev` |  |
+
+## vm.x86
+
+Source: [`pkgs/vm/x86.cx`](../../../pkgs/vm/x86.cx)
+
+Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF)
+
+### xc_ram_add
+
+```c
+int xc_ram_add(xc_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_t *dirty)
+```
+
+Add guest RAM: guest-physical [GPA, GPA+N) is host memory HOST (page aligned sizes). DIRTY, when
+not 0, gets bit (page index) set on every write to the region. 0, -EINVAL or -E2BIG.
+
+[source](../../../pkgs/vm/x86.cx#L311)
+
+### xc_phys_ptr
+
+```c
+unsigned char *xc_phys_ptr(xc_cpu *c, uint64_t pa, uint64_t n)
+```
+
+host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the host side)
+
+[source](../../../pkgs/vm/x86.cx#L337)
+
+### xc_phys_read64
+
+```c
+uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
+```
+
+[source](../../../pkgs/vm/x86.cx#L388)
+
+### xc_tlb_flush
+
+```c
+void xc_tlb_flush(xc_cpu *c)
+```
+
+[source](../../../pkgs/vm/x86.cx#L396)
+
+### xc_init
+
+```c
+void xc_init(xc_cpu *c)
+```
+
+Power-on reset state (SDM vol. 3 table 9-1): real mode, CS:IP = F000:FFF0 (base FFFF0000).
+
+[source](../../../pkgs/vm/x86.cx#L4356)
+
+### xc_run
+
+```c
+int xc_run(xc_cpu *c, long budget)
+```
+
+Run up to BUDGET instructions. Returns XC_RUN_*. External interrupts are taken between
+instructions when c->irq_pending is set and the guest has interrupts enabled.
+
+[source](../../../pkgs/vm/x86.cx#L4434)
+
+### xc_get_regs
+
+```c
+void xc_get_regs(xc_cpu *c, vmk_regs *r)
+```
+
+[source](../../../pkgs/vm/x86.cx#L4457)
+
+### xc_set_regs
+
+```c
+void xc_set_regs(xc_cpu *c, const vmk_regs *r)
+```
+
+[source](../../../pkgs/vm/x86.cx#L4466)
+
+### xc_get_sregs
+
+```c
+void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
+```
+
+[source](../../../pkgs/vm/x86.cx#L4502)
+
+### xc_set_sregs
+
+```c
+void xc_set_sregs(xc_cpu *c, const vmk_sregs *s)
+```
+
+[source](../../../pkgs/vm/x86.cx#L4525)
+
+### xc_translate
+
+```c
+int xc_translate(xc_cpu *c, uint64_t la, uint64_t *pa)
+```
+
+Translate guest-linear LA with the current paging mode (for debuggers): 0 and *PA, or -EFAULT.
+
+[source](../../../pkgs/vm/x86.cx#L4552)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `XC_RUN_BUDGET` | const | `XC_RUN_BUDGET = 0` | the instruction budget ran out |
+| `XC_RUN_HLT` | const | `XC_RUN_HLT = 1` | HLT with interrupts enabled: wait for an interrupt |
+| `XC_RUN_HLT_OFF` | const | `XC_RUN_HLT_OFF = 2` | HLT with interrupts disabled: the CPU is stopped |
+| `XC_RUN_SHUTDOWN` | const | `XC_RUN_SHUTDOWN = 3` | triple fault |
+| `XC_RUN_STOP` | const | `XC_RUN_STOP = 4` | a device callback asked to stop (reset, power off) |
+| `XC_CF` | const | `XC_CF = 0x1` |  |
+| `XC_IF` | const | `XC_IF = 0x200` |  |
+| `XC_RF` | const | `XC_RF = 0x10000` |  |
+| `XC_V_DE` | const | `XC_V_DE = 0` | exception vectors |
+| `XC_V_TS` | const | `XC_V_TS = 10` | exception vectors |
+| `XC_V_XM` | const | `XC_V_XM = 19` | exception vectors |
+| `XC_CC_INC` | const | `XC_CC_INC = 6` | lazy flag kinds |
+| `xc_seg` | type | `typedef struct xc_seg` | segment register cache: attr uses the KVM/VMX layout bits: type 0-3, s 4, dpl 5-6, p 7, avl 12, l 13, db 14, g 15, unusable 16 |
+| `xc_ram` | type | `typedef struct xc_ram` |  |
+| `xc_tlbe` | type | `typedef struct xc_tlbe` | one soft TLB entry: TAG is the virtual page number << 2 \| user << 1 \| 1, HOST the host address of the page (0: not RAM, go the slow way) |
+| `xc_dec` | type | `typedef struct xc_dec` | the instruction being decoded |
+| `xc_fpu` | type | `typedef struct xc_fpu` | SSE and x87 state |
+| `XC_MSR_SE_ESP` | const | `XC_MSR_SE_ESP = 5` |  |
+| `xc_cpu` | type | `typedef struct xc_cpu` |  |
