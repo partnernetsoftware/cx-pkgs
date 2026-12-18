@@ -18,4 +18,9 @@ say "CXQEMU-A64-AMBA $(/bin/busybox ls /sys/bus/amba/devices 2>&1 | /bin/busybox
 say "CXQEMU-A64-TTY $(/bin/busybox ls /dev | /bin/busybox grep -E 'tty(AMA|S)[0-9]' | /bin/busybox tr '\n' ' ')"
 /bin/busybox mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
 say "CXQEMU-A64-DEFERRED $(/bin/busybox cat /sys/kernel/debug/devices_deferred 2>&1 | /bin/busybox tr '\n' ' ')"
+say "CXQEMU-A64-PLAT $(/bin/busybox ls /sys/bus/platform/devices | /bin/busybox tr '\n' ' ')"
+say "CXQEMU-A64-DT $(/bin/busybox ls /sys/firmware/devicetree/base | /bin/busybox tr '\n' ' ')"
+for n in /sys/firmware/devicetree/base/pl0*; do
+  say "CXQEMU-A64-DTNODE $n compat=$(/bin/busybox od -A n -c $n/compatible | /bin/busybox tr -s ' \n' ' ')"
+done
 /bin/busybox poweroff -f
