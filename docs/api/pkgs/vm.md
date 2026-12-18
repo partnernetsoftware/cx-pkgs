@@ -4,8 +4,10 @@
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
+| [`vm.a64`](#vma64) | `#pragma cx use vm.a64` | 0.1.0 | - | `pkgs/vm/check-a64.cx` | Software arm64 CPU: A64 interpreter, EL0/EL1 exceptions, VMSAv8-64 MMU with soft TLB, generic timer, FP/AdvSIMD (cx-qemu fallback without KVM/HVF) |
 | [`vm.cpio`](#vmcpio) | `#pragma cx use vm.cpio` | 0.1.0 | - | - | newc cpio writer for Linux initramfs images (cx-qemu) |
 | [`vm.fdt`](#vmfdt) | `#pragma cx use vm.fdt` | 0.1.0 | - | - | Flattened device tree (DTB v17) writer and lookup reader (cx-qemu) |
+| [`vm.gic3`](#vmgic3) | `#pragma cx use vm.gic3` | 0.1.0 | - | - | GICv3 interrupt controller model for the software arm64 CPU: distributor, redistributor, ICC_* CPU interface (one PE, no LPIs) (cx-qemu) |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.2.1 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
 | [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.2.1 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
@@ -19,9 +21,169 @@
 | [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.2.0 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
 | [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.2.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
+| [`vm.virtsoft`](#vmvirtsoft) | `#pragma cx use vm.virtsoft` | 0.1.0 | vm.a64,vm.gic3,vm.virt,mem.heap,sys.time | - | Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu) |
 | [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
 | [`vm.vz`](#vmvz) | `#pragma cx use vm.vz` | 0.1.0 | os.objc,crypto.b64,mem.heap | `pkgs/vm/check-vz.cx` | macOS guests on Apple Virtualization.framework: UTM or cx-qemu bundles, start/stop/pause/save/restore, NAT, virtio-fs share, vsock, built-in VNC (cx-qemu) |
-| [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.0 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
+| [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.1 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
+
+## vm.a64
+
+Source: [`pkgs/vm/a64.cx`](../../../pkgs/vm/a64.cx)
+
+Software arm64 CPU: A64 interpreter, EL0/EL1 exceptions, VMSAv8-64 MMU with soft TLB, generic timer, FP/AdvSIMD (cx-qemu fallback without KVM/HVF)
+
+### a6_ram_add
+
+```c
+int a6_ram_add(a6_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_t *dirty)
+```
+
+Add guest RAM [GPA, GPA+N) backed by HOST; DIRTY (optional) gets one bit per 4 KiB page written.
+
+[source](../../../pkgs/vm/a64.cx#L115)
+
+### a6_phys_read64
+
+```c
+uint64_t a6_phys_read64(a6_cpu *c, uint64_t pa)
+```
+
+[source](../../../pkgs/vm/a64.cx#L177)
+
+### a6_tlb_flush
+
+```c
+void a6_tlb_flush(a6_cpu *c)
+```
+
+Invalidate every TLB entry: a new generation in tag bits 63:55 (no tag of an older one matches);
+clear the arrays only when the generation counter wraps.
+
+[source](../../../pkgs/vm/a64.cx#L185)
+
+### a6_timer_lines
+
+```c
+int a6_timer_lines(a6_cpu *c)
+```
+
+Timer outputs at the current time: bit 0 the virtual timer (PPI 27) asserts, bit 1 the physical
+EL1 timer (PPI 30).
+
+[source](../../../pkgs/vm/a64.cx#L994)
+
+### a6_timer_next
+
+```c
+int64_t a6_timer_next(a6_cpu *c)
+```
+
+nanoseconds until the next timer expiry (0 = due), or -1 when none is armed and unmasked
+
+[source](../../../pkgs/vm/a64.cx#L1004)
+
+### a6_run
+
+```c
+int a6_run(a6_cpu *c, long budget)
+```
+
+Run up to BUDGET instructions. Interrupts: c->irq / c->fiq are level lines the host drives.
+
+[source](../../../pkgs/vm/a64.cx#L2763)
+
+### a6_init
+
+```c
+void a6_init(a6_cpu *c)
+```
+
+reset: EL1h, all of DAIF masked, MMU and caches off
+
+[source](../../../pkgs/vm/a64.cx#L2791)
+
+### a6_get_x
+
+```c
+uint64_t a6_get_x(a6_cpu *c, int i)
+```
+
+register access for the host (boot setup, gdb-style inspection, tests)
+
+[source](../../../pkgs/vm/a64.cx#L2820)
+
+### a6_set_x
+
+```c
+void a6_set_x(a6_cpu *c, int i, uint64_t v)
+```
+
+[source](../../../pkgs/vm/a64.cx#L2821)
+
+### a6_get_sp
+
+```c
+uint64_t a6_get_sp(a6_cpu *c)
+```
+
+[source](../../../pkgs/vm/a64.cx#L2824)
+
+### a6_set_sp
+
+```c
+void a6_set_sp(a6_cpu *c, uint64_t v)
+```
+
+[source](../../../pkgs/vm/a64.cx#L2825)
+
+### a6_get_pc
+
+```c
+uint64_t a6_get_pc(a6_cpu *c)
+```
+
+[source](../../../pkgs/vm/a64.cx#L2826)
+
+### a6_set_pc
+
+```c
+void a6_set_pc(a6_cpu *c, uint64_t v)
+```
+
+[source](../../../pkgs/vm/a64.cx#L2827)
+
+### a6_get_pstate
+
+```c
+uint32_t a6_get_pstate(a6_cpu *c)
+```
+
+[source](../../../pkgs/vm/a64.cx#L2828)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `A6_RUN_BUDGET` | const | `A6_RUN_BUDGET = 0` | the instruction budget ran out |
+| `A6_RUN_WFI` | const | `A6_RUN_WFI = 1` | WFI: wait for an interrupt (or the timer) |
+| `A6_RUN_STOP` | const | `A6_RUN_STOP = 2` | a callback asked to stop (power off, reset), or a fatal error |
+| `A6_RUN_MMIO` | const | `A6_RUN_MMIO = 3` | reserved |
+| `A6_RUN_TIMER` | const | `A6_RUN_TIMER = 4` | the guest reprogrammed a timer: recompute the timer interrupt lines |
+| `A6_N` | const | `A6_N = 0x80000000u` | PSTATE bits as SPSR lays them out |
+| `A6_D` | const | `A6_D = 0x200u` | PSTATE bits as SPSR lays them out |
+| `A6_EC_UNKNOWN` | const | `A6_EC_UNKNOWN = 0x00` | exception classes (ESR_ELx.EC) |
+| `A6_EC_SMC` | const | `A6_EC_SMC = 0x17` | exception classes (ESR_ELx.EC) |
+| `A6_EC_DABT_LOW` | const | `A6_EC_DABT_LOW = 0x24` | exception classes (ESR_ELx.EC) |
+| `A6_SR_SCTLR` | const | `A6_SR_SCTLR` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
+| `A6_SR_ELR` | const | `A6_SR_ELR` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
+| `A6_SR_CONTEXTIDR` | const | `A6_SR_CONTEXTIDR` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
+| `A6_SR_CNTV_CTL` | const | `A6_SR_CNTV_CTL` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
+| `A6_SR_SPSR_IRQ` | const | `A6_SR_SPSR_IRQ` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
+| `A6_SR_CNTVOFF` | const | `A6_SR_CNTVOFF` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
+| `A6_SR_N` | const | `A6_SR_N` | system registers the CPU owns, indexed by A6_SR_* (encodings in a6_sr_index) |
+| `a6_ram` | type | `typedef struct a6_ram` |  |
+| `a6_tlbe` | type | `typedef struct a6_tlbe` |  |
+| `a6_cpu` | type | `typedef struct a6_cpu` |  |
 
 ## vm.cpio
 
@@ -221,6 +383,66 @@ Property PROP of the node at PATH ("/" root, "/chosen", "/cpus/cpu@0"); LEN gets
 | Name | Kind | Definition | Note |
 | --- | --- | --- | --- |
 | `vfd_tree` | type | `typedef struct vfd_tree` |  |
+
+## vm.gic3
+
+Source: [`pkgs/vm/gic3.cx`](../../../pkgs/vm/gic3.cx)
+
+GICv3 interrupt controller model for the software arm64 CPU: distributor, redistributor, ICC_* CPU interface (one PE, no LPIs) (cx-qemu)
+
+### g3_init
+
+```c
+void g3_init(g3_gic *g)
+```
+
+[source](../../../pkgs/vm/gic3.cx#L36)
+
+### g3_lines
+
+```c
+int g3_lines(g3_gic *g)
+```
+
+[source](../../../pkgs/vm/gic3.cx#L88)
+
+### g3_set_level
+
+```c
+void g3_set_level(g3_gic *g, int intid, int level)
+```
+
+[source](../../../pkgs/vm/gic3.cx#L90)
+
+### g3_dist
+
+```c
+int g3_dist(g3_gic *g, uint64_t off, int len, int wr, uint64_t *val)
+```
+
+[source](../../../pkgs/vm/gic3.cx#L186)
+
+### g3_redist
+
+```c
+int g3_redist(g3_gic *g, uint64_t off, int len, int wr, uint64_t *val)
+```
+
+[source](../../../pkgs/vm/gic3.cx#L221)
+
+### g3_sysreg
+
+```c
+int g3_sysreg(g3_gic *g, uint32_t enc, int wr, uint64_t *val)
+```
+
+[source](../../../pkgs/vm/gic3.cx#L245)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `g3_gic` | type | `typedef struct g3_gic` |  |
 
 ## vm.kvm
 
@@ -1893,6 +2115,36 @@ it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENOD
 | --- | --- | --- | --- |
 | `vmak_kvm` | type | `typedef struct vmak_kvm` |  |
 
+## vm.virtsoft
+
+Source: [`pkgs/vm/virtsoft.cx`](../../../pkgs/vm/virtsoft.cx)
+
+Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu)
+
+### vmas_open
+
+```c
+int vmas_open(vmas_soft *s, vma_accel *a)
+```
+
+[source](../../../pkgs/vm/virtsoft.cx#L208)
+
+### vmas_bind
+
+```c
+void vmas_bind(vmas_soft *s, vma_vm *m)
+```
+
+[source](../../../pkgs/vm/virtsoft.cx#L232)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `VMAS_SLICE` | const | `VMAS_SLICE = 200000` | instructions between host ticks at most |
+| `VMAS_TICK_NS` | const | `VMAS_TICK_NS = 10000000` | come back to vma_run (UART, timeouts) at least every 10 ms |
+| `vmas_soft` | type | `typedef struct vmas_soft` |  |
+
 ## vm.vnet
 
 Source: [`pkgs/vm/vnet.cx`](../../../pkgs/vm/vnet.cx)
@@ -2125,7 +2377,7 @@ int xc_ram_add(xc_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_
 Add guest RAM: guest-physical [GPA, GPA+N) is host memory HOST (page aligned sizes). DIRTY, when
 not 0, gets bit (page index) set on every write to the region. 0, -EINVAL or -E2BIG.
 
-[source](../../../pkgs/vm/x86.cx#L311)
+[source](../../../pkgs/vm/x86.cx#L331)
 
 ### xc_phys_ptr
 
@@ -2135,7 +2387,7 @@ unsigned char *xc_phys_ptr(xc_cpu *c, uint64_t pa, uint64_t n)
 
 host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the host side)
 
-[source](../../../pkgs/vm/x86.cx#L337)
+[source](../../../pkgs/vm/x86.cx#L357)
 
 ### xc_phys_read64
 
@@ -2143,7 +2395,7 @@ host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the ho
 uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L388)
+[source](../../../pkgs/vm/x86.cx#L408)
 
 ### xc_tlb_flush
 
@@ -2151,7 +2403,7 @@ uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
 void xc_tlb_flush(xc_cpu *c)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L396)
+[source](../../../pkgs/vm/x86.cx#L416)
 
 ### xc_init
 
@@ -2161,7 +2413,7 @@ void xc_init(xc_cpu *c)
 
 Power-on reset state (SDM vol. 3 table 9-1): real mode, CS:IP = F000:FFF0 (base FFFF0000).
 
-[source](../../../pkgs/vm/x86.cx#L4356)
+[source](../../../pkgs/vm/x86.cx#L4476)
 
 ### xc_run
 
@@ -2172,7 +2424,7 @@ int xc_run(xc_cpu *c, long budget)
 Run up to BUDGET instructions. Returns XC_RUN_*. External interrupts are taken between
 instructions when c->irq_pending is set and the guest has interrupts enabled.
 
-[source](../../../pkgs/vm/x86.cx#L4434)
+[source](../../../pkgs/vm/x86.cx#L4554)
 
 ### xc_get_regs
 
@@ -2180,7 +2432,7 @@ instructions when c->irq_pending is set and the guest has interrupts enabled.
 void xc_get_regs(xc_cpu *c, vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4457)
+[source](../../../pkgs/vm/x86.cx#L4577)
 
 ### xc_set_regs
 
@@ -2188,7 +2440,7 @@ void xc_get_regs(xc_cpu *c, vmk_regs *r)
 void xc_set_regs(xc_cpu *c, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4466)
+[source](../../../pkgs/vm/x86.cx#L4586)
 
 ### xc_get_sregs
 
@@ -2196,7 +2448,7 @@ void xc_set_regs(xc_cpu *c, const vmk_regs *r)
 void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4502)
+[source](../../../pkgs/vm/x86.cx#L4622)
 
 ### xc_set_sregs
 
@@ -2204,7 +2456,7 @@ void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
 void xc_set_sregs(xc_cpu *c, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4525)
+[source](../../../pkgs/vm/x86.cx#L4645)
 
 ### xc_translate
 
@@ -2214,7 +2466,7 @@ int xc_translate(xc_cpu *c, uint64_t la, uint64_t *pa)
 
 Translate guest-linear LA with the current paging mode (for debuggers): 0 and *PA, or -EFAULT.
 
-[source](../../../pkgs/vm/x86.cx#L4552)
+[source](../../../pkgs/vm/x86.cx#L4672)
 
 ### Constants and types
 
@@ -2235,6 +2487,7 @@ Translate guest-linear LA with the current paging mode (for debuggers): 0 and *P
 | `xc_seg` | type | `typedef struct xc_seg` | segment register cache: attr uses the KVM/VMX layout bits: type 0-3, s 4, dpl 5-6, p 7, avl 12, l 13, db 14, g 15, unusable 16 |
 | `xc_ram` | type | `typedef struct xc_ram` |  |
 | `xc_tlbe` | type | `typedef struct xc_tlbe` | one soft TLB entry: TAG is the virtual page number << 2 \| user << 1 \| 1, HOST the host address of the page (0: not RAM, go the slow way) |
+| `xc_dce` | type | `typedef struct xc_dce` | decode cache entry: the prefixes, opcode and ModRM/SIB/displacement of one instruction, keyed by the host address of its first byte and checked against its bytes on every hit (so writes to code need n... |
 | `xc_dec` | type | `typedef struct xc_dec` | the instruction being decoded |
 | `xc_fpu` | type | `typedef struct xc_fpu` | SSE and x87 state |
 | `XC_MSR_SE_ESP` | const | `XC_MSR_SE_ESP = 5` |  |
