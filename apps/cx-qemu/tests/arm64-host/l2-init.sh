@@ -5,12 +5,15 @@
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null
+if [ -f /lib/l2/order ]; then
+  for m in $(/bin/busybox cat /lib/l2/order); do /bin/busybox insmod "/lib/l2/$m" || echo "insmod $m failed"; done
+fi
 say() {
   echo "$*"
   echo "$*" > /dev/kmsg
 }
 say "CXQEMU-A64-GUEST-OK arch=$(/bin/busybox uname -m) kernel=$(/bin/busybox uname -r) uptime=$(/bin/busybox cut -d' ' -f1 /proc/uptime)"
-say "CXQEMU-A64-RTC $(/bin/busybox date -u +%Y)"
+say "CXQEMU-A64-RTC $(/bin/busybox cat /sys/class/rtc/rtc0/date 2>&1)"
 if [ -b /dev/vda ]; then
   say "CXQEMU-A64-DISK $(/bin/busybox dd if=/dev/vda bs=16 count=1 2>/dev/null)"
 fi

@@ -3,7 +3,14 @@
 # Payload: cx-qemu (lnx/arm64), Image (the L1 kernel, reused for the L2), l2-init.sh.
 set -u
 ./cx-qemu probe || exit 10
-./cx-qemu mkinitrd /tmp/l2.cpio --init ./l2-init.sh --add /bin/busybox:/bin/busybox || exit 11
+mods=""
+if [ -f l2-modules/order ]; then
+  for m in $(cat l2-modules/order); do mods="$mods --add l2-modules/$m:/lib/l2/$m"; done
+  cp l2-modules/order /tmp/l2-order
+  mods="$mods --add /tmp/l2-order:/lib/l2/order"
+fi
+# shellcheck disable=SC2086
+./cx-qemu mkinitrd /tmp/l2.cpio --init ./l2-init.sh --add /bin/busybox:/bin/busybox $mods || exit 11
 printf 'CXQEMU-DISK-MARK' > /tmp/disk.img
 dd if=/dev/zero of=/tmp/disk.img bs=1M count=0 seek=8 2>/dev/null
 rc=0

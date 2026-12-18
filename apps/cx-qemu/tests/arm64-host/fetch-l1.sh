@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fetch the L1 guest kernel (Ubuntu generic arm64) and busybox-static into <out>, on an arm64
 # Ubuntu runner. Produces <out>/Image (raw arm64 Image, "ARM\x64" at 0x38), <out>/config,
-# <out>/kver, <out>/busybox, and <out>/l1-modules/ (+ order) for any needed driver built =m.
+# <out>/kver, <out>/busybox, and <out>/l1-modules/ (+ order) for any needed driver built =m;
+# <out>/l2-modules/ (+ order): =m drivers of the cx-qemu arm64 machine (PL031 RTC, virtio-input).
 #   fetch-l1.sh <out>        env L1_KVER=<ver> pins the kernel (e.g. 6.17.0-8), default: noble HWE
 set -euo pipefail
 out=$(mkdir -p "$1" && cd "$1" && pwd)
@@ -89,6 +90,22 @@ for m in "${need[@]}"; do
   add_mod "$rel"
 done
 echo "L1 modules to insmod: $(tr '\n' ' ' < "$out/l1-modules/order")"
+
+# drivers the L2 guest (cx-qemu arm64 virt machine) needs and this kernel builds =m: <out>/l2-modules
+mkdir -p "$out/l2-modules"; : > "$out/l2-modules/order"
+for pair in RTC_DRV_PL031:rtc-pl031 VIRTIO_INPUT:virtio_input; do
+  c=${pair%%:*}; m=${pair#*:}
+  grep -q "^CONFIG_$c=m" "$out/config" || continue
+  rel=$(grep -E "(^|/)$m\.ko(\.zst|\.xz)?:" "$moddir/modules.dep" | head -n 1 | cut -d: -f1)
+  [ -n "$rel" ] || { echo "L2 module $m not found" >&2; exit 1; }
+  case "$rel" in
+    *.zst) zstd -dc "$moddir/$rel" > "$out/l2-modules/$m.ko" ;;
+    *.xz) xz -dc "$moddir/$rel" > "$out/l2-modules/$m.ko" ;;
+    *) cp "$moddir/$rel" "$out/l2-modules/$m.ko" ;;
+  esac
+  echo "$m.ko" >> "$out/l2-modules/order"
+done
+echo "L2 modules: $(tr '\n' ' ' < "$out/l2-modules/order")"
 
 cp "$(find x -path "*bin/busybox" -type f | head -n 1)" "$out/busybox"
 file "$out/busybox" || true
