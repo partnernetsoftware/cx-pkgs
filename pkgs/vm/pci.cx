@@ -1,0 +1,302 @@
+#pragma cx module pci
+/* pkgs/vm/pci.cx -- one PCI bus with configuration mechanism #1 (vm.pci), pure .cx.
+ *
+ * Implements bus 0 of a conventional PCI host: the CONFIG_ADDRESS / CONFIG_DATA ports
+ * 0xcf8 / 0xcfc, type-0 configuration headers with writable-bit masks, base address registers
+ * (I/O, 32-bit and 64-bit memory) with the size probe, command-register decode enables, a
+ * capability list (MSI-X helper), and the dispatch of port and memory accesses to the device
+ * whose enabled BAR holds the address. Firmware (or the OS) assigns the BARs; a device is told
+ * when one of its ranges moves (remap), so a model that backs a BAR with host memory can follow.
+ * Written from the PCI Local Bus Specification 3.0 (chapter 6) and the PCI-to-PCI/MSI-X ECNs; no
+ * QEMU code (cx-qemu plan 7.5).
+ *
+ *   void pci_bus_init(pci_bus *b)
+ *   void pci_dev_init(pci_dev *d, vendor, device, class24, revision)   class24 = class<<16|sub<<8|progif
+ *   int  pci_dev_bar(pci_dev *d, int i, uint64_t size, int flags)      PCI_BAR_* flags
+ *   int  pci_dev_cap(pci_dev *d, int id, int len)                      offset of the new capability
+ *   int  pci_dev_msix(pci_dev *d, int nvec, int bar, uint32_t table_off, uint32_t pba_off)
+ *   int  pci_bus_add(pci_bus *b, pci_dev *d, int dev, int fn)
+ *   uint32_t pci_cfg_read(pci_bus *b, uint32_t addr, int off, int len)
+ *   void pci_cfg_write(pci_bus *b, uint32_t addr, int off, int len, uint32_t v)
+ *   int  pci_pio(pci_bus *b, int port, int out, unsigned char *d, int size)     1 = handled
+ *   int  pci_mmio(pci_bus *b, uint64_t a, int len, int wr, unsigned char *md)   1 = handled
+ *   int  pci_msix_enabled(const pci_dev *d) / pci_msix_masked(const pci_dev *d)
+ *   int  pci_intx_off(const pci_dev *d)        command bit 10: INTx disabled
+ */
+
+enum { PCI_MAX_FN = 64, PCI_NBAR = 6 };
+
+/* pci_dev_bar flags */
+enum { PCI_BAR_MEM32 = 0, PCI_BAR_IO = 1, PCI_BAR_MEM64 = 4, PCI_BAR_PREFETCH = 8 };
+
+/* configuration header offsets */
+enum {
+    PCI_VENDOR = 0x00, PCI_DEVICE = 0x02, PCI_COMMAND = 0x04, PCI_STATUS = 0x06, PCI_REVISION = 0x08,
+    PCI_CLASS = 0x09, PCI_HEADER = 0x0e, PCI_BAR0 = 0x10, PCI_SUBVENDOR = 0x2c, PCI_SUBDEVICE = 0x2e,
+    PCI_CAPPTR = 0x34, PCI_INTLINE = 0x3c, PCI_INTPIN = 0x3d
+};
+
+typedef struct pci_dev {
+    unsigned char cfg[256];
+    unsigned char wmask[256];        /* 1 bits: writable by the guest */
+    uint64_t bar_size[PCI_NBAR];     /* 0 = not implemented; a 64-bit BAR uses slot i and i+1 */
+    int bar_flags[PCI_NBAR];
+    uint64_t bar_at[PCI_NBAR];       /* decoded base now, 0 = not decoded */
+    int devfn;                       /* dev << 3 | fn */
+    int cap_next;                    /* next free capability offset */
+    int cap_last;                    /* offset of the last capability's "next" byte, 0 = none */
+    int msix_cap;                    /* offset of the MSI-X capability, 0 = none */
+    void *ud;
+    /* one access to BAR at byte offset OFF (LEN 1, 2, 4 or 8) */
+    void (*io)(void *ud, int bar, uint64_t off, int len, int wr, uint64_t *val);
+    /* after the guest wrote configuration bytes [OFF, OFF+LEN) */
+    void (*cfg_wr)(void *ud, int off, int len);
+    /* BAR's decoded base changed: bar_at[BAR] is the new base (0 = decode off) */
+    void (*remap)(void *ud, int bar);
+    /* 1 when the device backs BAR with host memory itself (accesses never reach io) */
+    int bar_direct[PCI_NBAR];
+} pci_dev;
+
+typedef struct pci_bus {
+    pci_dev *fn[PCI_MAX_FN];
+    int nfn;
+    uint32_t addr;                   /* CONFIG_ADDRESS */
+} pci_bus;
+
+static void pci_w16(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void pci_w32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static uint32_t pci_r16(const unsigned char *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+
+static uint32_t pci_r32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* An empty bus. */
+void pci_bus_init(pci_bus *b) {
+    if (b) memset(b, 0, sizeof *b);
+}
+
+/* A type-0 function with the given IDs; CLASS24 is class << 16 | subclass << 8 | prog-if. */
+void pci_dev_init(pci_dev *d, int vendor, int device, uint32_t class24, int revision) {
+    if (!d) return;
+    memset(d, 0, sizeof *d);
+    pci_w16(d->cfg + PCI_VENDOR, (uint32_t)vendor);
+    pci_w16(d->cfg + PCI_DEVICE, (uint32_t)device);
+    d->cfg[PCI_REVISION] = (unsigned char)revision;
+    d->cfg[PCI_CLASS] = (unsigned char)class24;
+    d->cfg[PCI_CLASS + 1] = (unsigned char)(class24 >> 8);
+    d->cfg[PCI_CLASS + 2] = (unsigned char)(class24 >> 16);
+    pci_w16(d->cfg + PCI_SUBVENDOR, (uint32_t)vendor);
+    pci_w16(d->cfg + PCI_SUBDEVICE, (uint32_t)device);
+    /* command: I/O, memory, bus master, SERR, INTx disable */
+    pci_w16(d->wmask + PCI_COMMAND, 0x0547);
+    d->wmask[PCI_INTLINE] = 0xff;
+    d->wmask[0x0c] = 0xff; /* cache line size */
+    d->wmask[0x0d] = 0xff; /* latency timer */
+    d->cap_next = 0x40;
+}
+
+/* Declare BAR I of SIZE bytes (a power of two; memory >= 4096, I/O >= 4). FLAGS: PCI_BAR_*.
+   A PCI_BAR_MEM64 BAR also takes slot I + 1. 0 or -EINVAL. */
+int pci_dev_bar(pci_dev *d, int i, uint64_t size, int flags) {
+    uint32_t lo;
+    if (!d || i < 0 || i >= PCI_NBAR || !size || (size & (size - 1))) return -EINVAL;
+    if ((flags & PCI_BAR_MEM64) && i + 1 >= PCI_NBAR) return -EINVAL;
+    if ((flags & PCI_BAR_IO) ? size < 4 : size < 4096) return -EINVAL;
+    d->bar_size[i] = size;
+    d->bar_flags[i] = flags;
+    if (flags & PCI_BAR_IO) lo = 1;
+    else lo = (uint32_t)(((flags & PCI_BAR_MEM64) ? 4 : 0) | ((flags & PCI_BAR_PREFETCH) ? 8 : 0));
+    pci_w32(d->cfg + PCI_BAR0 + i * 4, lo);
+    pci_w32(d->wmask + PCI_BAR0 + i * 4, (uint32_t)~(size - 1));
+    if (flags & PCI_BAR_MEM64) pci_w32(d->wmask + PCI_BAR0 + (i + 1) * 4, (uint32_t)(~(size - 1) >> 32));
+    return 0;
+}
+
+/* Append a capability with ID and LEN bytes (>= 2) to the list; its offset, or -ENOSPC. */
+int pci_dev_cap(pci_dev *d, int id, int len) {
+    int at;
+    if (!d || len < 2) return -EINVAL;
+    at = d->cap_next;
+    if (at + len > 256) return -ENOSPC;
+    d->cfg[at] = (unsigned char)id;
+    d->cfg[at + 1] = 0;
+    if (d->cap_last) d->cfg[d->cap_last] = (unsigned char)at;
+    else d->cfg[PCI_CAPPTR] = (unsigned char)at;
+    d->cap_last = at + 1;
+    d->cfg[PCI_STATUS] |= 0x10; /* capabilities list */
+    d->cap_next = (at + len + 3) & ~3;
+    return at;
+}
+
+/* Add an MSI-X capability: NVEC vectors, table at TABLE_OFF and pending bits at PBA_OFF in
+   memory BAR. The device model keeps the table itself. Capability offset or -errno. */
+int pci_dev_msix(pci_dev *d, int nvec, int bar, uint32_t table_off, uint32_t pba_off) {
+    int at;
+    if (!d || nvec < 1 || nvec > 2048 || bar < 0 || bar >= PCI_NBAR) return -EINVAL;
+    at = pci_dev_cap(d, 0x11, 12);
+    if (at < 0) return at;
+    pci_w16(d->cfg + at + 2, (uint32_t)(nvec - 1));
+    pci_w16(d->wmask + at + 2, 0xc000); /* enable, function mask */
+    pci_w32(d->cfg + at + 4, table_off | (uint32_t)bar);
+    pci_w32(d->cfg + at + 8, pba_off | (uint32_t)bar);
+    d->msix_cap = at;
+    return at;
+}
+
+/* 1 when the guest enabled MSI-X on D. */
+int pci_msix_enabled(const pci_dev *d) { return d && d->msix_cap && (d->cfg[d->msix_cap + 3] & 0x80) != 0; }
+
+/* 1 when the MSI-X function mask is set on D. */
+int pci_msix_masked(const pci_dev *d) { return d && d->msix_cap && (d->cfg[d->msix_cap + 3] & 0x40) != 0; }
+
+/* 1 when the guest disabled the INTx pin of D (command bit 10). */
+int pci_intx_off(const pci_dev *d) { return d && (d->cfg[PCI_COMMAND + 1] & 0x04) != 0; }
+
+/* Put D at device DEV (0..31), function FN (0..7) of the bus. 0, -EEXIST or -ENOSPC. */
+int pci_bus_add(pci_bus *b, pci_dev *d, int dev, int fn) {
+    int i, devfn = (dev << 3) | fn;
+    if (!b || !d || dev < 0 || dev > 31 || fn < 0 || fn > 7) return -EINVAL;
+    if (b->nfn >= PCI_MAX_FN) return -ENOSPC;
+    for (i = 0; i < b->nfn; i++)
+        if (b->fn[i]->devfn == devfn) return -EEXIST;
+    d->devfn = devfn;
+    b->fn[b->nfn++] = d;
+    return 0;
+}
+
+static pci_dev *pci_find(pci_bus *b, uint32_t addr) {
+    int i, devfn = (int)((addr >> 8) & 0xff);
+    if ((addr >> 16) & 0xff) return 0; /* only bus 0 exists */
+    for (i = 0; i < b->nfn; i++)
+        if (b->fn[i]->devfn == devfn) return b->fn[i];
+    return 0;
+}
+
+/* Recompute which ranges D decodes and tell the model about every change. */
+static void pci_decode(pci_dev *d) {
+    uint32_t cmd = pci_r16(d->cfg + PCI_COMMAND);
+    int i;
+    for (i = 0; i < PCI_NBAR; i++) {
+        uint64_t at = 0, full;
+        if (!d->bar_size[i]) continue;
+        if (d->bar_flags[i] & PCI_BAR_IO) {
+            if (cmd & 1) at = pci_r32(d->cfg + PCI_BAR0 + i * 4) & ~3u & 0xffffu;
+        } else if (cmd & 2) {
+            at = pci_r32(d->cfg + PCI_BAR0 + i * 4) & ~15u;
+            if (d->bar_flags[i] & PCI_BAR_MEM64) at |= (uint64_t)pci_r32(d->cfg + PCI_BAR0 + (i + 1) * 4) << 32;
+        }
+        /* a BAR left at the size-probe value or at 0 decodes nothing */
+        full = (d->bar_flags[i] & PCI_BAR_IO) ? 0xffffULL : (d->bar_flags[i] & PCI_BAR_MEM64) ? ~0ULL : 0xffffffffULL;
+        if (at + d->bar_size[i] < at || at == (~(d->bar_size[i] - 1) & full)) at = 0;
+        if (at != d->bar_at[i]) {
+            d->bar_at[i] = at;
+            if (d->remap) d->remap(d->ud, i);
+        }
+    }
+}
+
+/* Read LEN (1, 2, 4) configuration bytes at OFF of the function CONFIG_ADDRESS value ADDR names. */
+uint32_t pci_cfg_read(pci_bus *b, uint32_t addr, int off, int len) {
+    pci_dev *d;
+    uint32_t v = 0;
+    int i;
+    if (!b || off < 0 || len < 1 || len > 4 || off + len > 256) return 0xffffffffu;
+    d = pci_find(b, addr);
+    if (!d) return 0xffffffffu >> (8 * (4 - len));
+    for (i = 0; i < len; i++) v |= (uint32_t)d->cfg[off + i] << (8 * i);
+    return v;
+}
+
+/* Write LEN configuration bytes at OFF (read-only bits keep their value). */
+void pci_cfg_write(pci_bus *b, uint32_t addr, int off, int len, uint32_t v) {
+    pci_dev *d;
+    int i;
+    if (!b || off < 0 || len < 1 || len > 4 || off + len > 256) return;
+    d = pci_find(b, addr);
+    if (!d) return;
+    for (i = 0; i < len; i++) {
+        unsigned char m = d->wmask[off + i], nv = (unsigned char)(v >> (8 * i));
+        d->cfg[off + i] = (unsigned char)((d->cfg[off + i] & ~m) | (nv & m));
+    }
+    if (off < PCI_BAR0 + PCI_NBAR * 4 && off + len > PCI_COMMAND) pci_decode(d);
+    if (d->cfg_wr) d->cfg_wr(d->ud, off, len);
+}
+
+static int pci_bar_hit(pci_bus *b, uint64_t a, int io, pci_dev **dp, int *bar) {
+    int i, k;
+    for (i = 0; i < b->nfn; i++) {
+        pci_dev *d = b->fn[i];
+        for (k = 0; k < PCI_NBAR; k++) {
+            if (!d->bar_at[k] || ((d->bar_flags[k] & PCI_BAR_IO) != 0) != (io != 0)) continue;
+            if (a >= d->bar_at[k] && a - d->bar_at[k] < d->bar_size[k]) {
+                *dp = d;
+                *bar = k;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* One port access: the configuration ports and every enabled I/O BAR. 1 when the port is ours. */
+int pci_pio(pci_bus *b, int port, int out, unsigned char *d, int size) {
+    pci_dev *dev;
+    uint32_t v = 0;
+    uint64_t v64;
+    int i, bar;
+    if (!b || size < 1 || size > 4) return 0;
+    if (out)
+        for (i = 0; i < size; i++) v |= (uint32_t)d[i] << (8 * i);
+    if (port == 0xcf8 && size == 4) {
+        if (out) b->addr = v;
+        else pci_w32(d, b->addr);
+        return 1;
+    }
+    if (port >= 0xcfc && port + size <= 0xd00) {
+        int off = (int)(b->addr & 0xfc) + (port - 0xcfc);
+        if (!(b->addr & 0x80000000u)) {
+            if (!out) memset(d, 0xff, (size_t)size);
+            return 1;
+        }
+        if (out) {
+            pci_cfg_write(b, b->addr, off, size, v);
+        } else {
+            v = pci_cfg_read(b, b->addr, off, size);
+            for (i = 0; i < size; i++) d[i] = (unsigned char)(v >> (8 * i));
+        }
+        return 1;
+    }
+    if (port < 0x1000 || !pci_bar_hit(b, (uint64_t)port, 1, &dev, &bar)) return 0;
+    v64 = v;
+    if (dev->io) dev->io(dev->ud, bar, (uint64_t)port - dev->bar_at[bar], size, out, &v64);
+    else if (!out) v64 = 0xffffffffu;
+    if (!out)
+        for (i = 0; i < size; i++) d[i] = (unsigned char)(v64 >> (8 * i));
+    return 1;
+}
+
+/* One memory access of LEN bytes (1..8) at guest-physical A. 1 when an enabled memory BAR holds A. */
+int pci_mmio(pci_bus *b, uint64_t a, int len, int wr, unsigned char *md) {
+    pci_dev *dev;
+    uint64_t v = 0;
+    int i, bar;
+    if (!b || len < 1 || len > 8 || !pci_bar_hit(b, a, 0, &dev, &bar)) return 0;
+    if (wr)
+        for (i = 0; i < len; i++) v |= (uint64_t)md[i] << (8 * i);
+    if (dev->io) dev->io(dev->ud, bar, a - dev->bar_at[bar], len, wr, &v);
+    else if (!wr) v = ~0ULL;
+    if (!wr)
+        for (i = 0; i < len; i++) md[i] = (unsigned char)(v >> (8 * i));
+    return 1;
+}

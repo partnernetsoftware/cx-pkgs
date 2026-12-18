@@ -4,7 +4,8 @@
  * Implements, in user space, what the KVM backend gets from the kernel's in-kernel irqchip:
  * the two cascaded 8259A programmable interrupt controllers (ports 0x20/0x21, 0xa0/0xa1, edge/
  * level control 0x4d0/0x4d1), the 8254 programmable interval timer (ports 0x40-0x43, channel 2
- * gate and output through port 0x61) and the local APIC of one CPU in xAPIC mode (MMIO page at
+ * gate and output through port 0x61), an I/O APIC with 24 inputs (82093AA register model, MMIO
+ * page at 0xfec00000, level inputs with remote IRR) and the local APIC of one CPU in xAPIC mode (MMIO page at
  * the APIC base, timer one-shot/periodic, fixed self-IPIs, ExtINT from the 8259 through LINT0).
  * Written from the Intel 8259A and 8254 data sheets and the Intel SDM vol. 3 chapter 11 (APIC);
  * no QEMU code (cx-qemu plan 7.5).
@@ -15,7 +16,10 @@
  *   void pd_init(pd_chips *p, int64_t now)
  *   int  pd_io(pd_chips *p, int port, int size, int out, uint32_t *val, int64_t now) 1 = handled
  *   int  pd_apic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val, int64_t now)
- *   void pd_set_irq(pd_chips *p, int irq, int level)       legacy IRQ line 0..15
+ *   void pd_set_irq(pd_chips *p, int irq, int level)       8259 input 0..15 only
+ *   void pd_set_gsi(pd_chips *p, int gsi, int level)       interrupt line 0..23 (8259 + I/O APIC)
+ *   void pd_msi(pd_chips *p, uint64_t addr, uint32_t data) message-signalled interrupt
+ *   int  pd_ioapic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val)
  *   void pd_tick(pd_chips *p, int64_t now)                 fire due timers
  *   int64_t pd_next_event(pd_chips *p, int64_t now)        nanoseconds until the next timer event
  *   int  pd_pending(pd_chips *p)                           1 when the CPU should take an interrupt
@@ -55,10 +59,18 @@ typedef struct pd_apic {
     int hw_enabled;     /* IA32_APIC_BASE bit 11 */
 } pd_apic;
 
+/* I/O APIC (82093AA register model, 24 inputs) */
+typedef struct pd_ioapic {
+    uint32_t id, sel;
+    uint64_t rte[24];   /* redirection entries; bit 14 (remote IRR) is kept here */
+    uint32_t lines;     /* current input levels */
+} pd_ioapic;
+
 typedef struct pd_chips {
     pd_pic pic[2];
     pd_pitch pit[3];
     pd_apic apic;
+    pd_ioapic io;
     int port61;         /* bit 0 gate 2, bit 1 speaker */
     int refresh;
     int64_t now;
@@ -68,6 +80,8 @@ enum { PD_LVT_CMCI = 0, PD_LVT_TIMER = 1, PD_LVT_THERM = 2, PD_LVT_PERF = 3, PD_
        PD_LVT_LINT1 = 5, PD_LVT_ERROR = 6 };
 
 #define PD_PIT_HZ 1193182LL
+
+void pd_set_gsi(pd_chips *p, int gsi, int level);
 
 /* ---- 8259A ---- */
 
@@ -232,7 +246,7 @@ static void pd_pit_load(pd_chips *p, int ch, uint32_t v) {
         else if (t->mode == 0 || t->mode == 4) t->next_irq = p->now + pd_ns(t->reload);
         else t->next_irq = 0;
         if (t->next_irq <= p->now) t->next_irq = p->now + 1;
-        pd_set_irq(p, 0, 0);
+        pd_set_gsi(p, 0, 0);
     }
 }
 
@@ -266,7 +280,7 @@ static void pd_pit_write(pd_chips *p, int port, uint8_t v) {
         t->armed = 0;
         if (ch == 0) {
             t->next_irq = 0;
-            pd_set_irq(p, 0, 0);
+            pd_set_gsi(p, 0, 0);
         }
         return;
     }
@@ -331,6 +345,111 @@ static void pd_apic_irq(pd_apic *a, int vec) {
     pd_bit_set(a->irr, vec);
 }
 
+/* ---- I/O APIC ---- */
+
+/* input PIN wants service: send its vector to the local APIC unless masked (level inputs once
+   per assertion, until the handler's EOI clears remote IRR) */
+static void pd_ioapic_service(pd_chips *p, int pin) {
+    pd_ioapic *o = &p->io;
+    uint64_t e = o->rte[pin];
+    int vec = (int)(e & 0xff), mode = (int)((e >> 8) & 7);
+    if (e & 0x10000) return;                 /* masked */
+    if ((e & 0x8000) && (e & 0x4000)) return; /* level, already being serviced */
+    if (mode == 7) return;                   /* ExtINT: the 8259 path delivers it */
+    if (mode != 0 && mode != 1) return;      /* fixed and lowest priority only */
+    if (vec < 16 || !pd_apic_on(&p->apic)) return;
+    pd_bit_set(p->apic.irr, vec);
+    if (e & 0x8000) {
+        pd_bit_set(p->apic.tmr, vec);
+        o->rte[pin] |= 0x4000;
+    } else {
+        pd_bit_clr(p->apic.tmr, vec);
+    }
+}
+
+static void pd_ioapic_line(pd_chips *p, int pin, int level) {
+    pd_ioapic *o = &p->io;
+    uint32_t m = 1u << pin;
+    int was = (o->lines & m) != 0;
+    if (level) o->lines |= m;
+    else o->lines &= ~m;
+    if (!level) return;
+    if (o->rte[pin] & 0x8000) pd_ioapic_service(p, pin); /* level */
+    else if (!was) pd_ioapic_service(p, pin);            /* edge: rising only */
+}
+
+/* the local APIC finished vector VEC: level inputs using it may interrupt again */
+static void pd_ioapic_eoi(pd_chips *p, int vec) {
+    pd_ioapic *o = &p->io;
+    int pin;
+    for (pin = 0; pin < 24; pin++) {
+        uint64_t e = o->rte[pin];
+        if (!(e & 0x8000) || (int)(e & 0xff) != vec || !(e & 0x4000)) continue;
+        o->rte[pin] &= ~0x4000ULL;
+        if (o->lines & (1u << pin)) pd_ioapic_service(p, pin);
+    }
+}
+
+/* I/O APIC register access at byte offset OFF of its page (IOREGSEL 0x00, IOWIN 0x10, EOI 0x40). */
+int pd_ioapic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val) {
+    pd_ioapic *o = &p->io;
+    uint32_t v = (uint32_t)*val;
+    (void)len;
+    if (off == 0x00) {
+        if (wr) o->sel = v & 0xff;
+        else *val = o->sel;
+        return 1;
+    }
+    if (off == 0x40 && wr) {
+        pd_ioapic_eoi(p, (int)(v & 0xff));
+        return 1;
+    }
+    if (off != 0x10) {
+        if (!wr) *val = 0;
+        return 1;
+    }
+    if (o->sel >= 0x10 && o->sel < 0x10 + 48) {
+        int pin = (int)(o->sel - 0x10) >> 1, hi = (int)(o->sel & 1);
+        if (!wr) {
+            *val = hi ? (uint32_t)(o->rte[pin] >> 32) : (uint32_t)o->rte[pin];
+        } else if (hi) {
+            o->rte[pin] = (o->rte[pin] & 0xffffffffULL) | ((uint64_t)v << 32);
+        } else {
+            /* delivery status and remote IRR are read-only */
+            o->rte[pin] = (o->rte[pin] & 0xffffffff00005000ULL) | (v & 0x0001afffu);
+            if (!(v & 0x8000)) o->rte[pin] &= ~0x4000ULL;
+            if ((o->lines & (1u << pin)) && (o->rte[pin] & 0x8000)) pd_ioapic_service(p, pin);
+        }
+        return 1;
+    }
+    if (!wr) {
+        if (o->sel == 0) *val = o->id << 24;
+        else if (o->sel == 1) *val = 0x00170020; /* 24 inputs, version 0x20 (has the EOI register) */
+        else if (o->sel == 2) *val = o->id << 24;
+        else *val = 0;
+    } else if (o->sel == 0) {
+        o->id = (v >> 24) & 0x0f;
+    }
+    return 1;
+}
+
+/* Drive interrupt line GSI to LEVEL: 0..15 are the legacy lines (8259 input GSI, and I/O APIC
+   input GSI except line 0, which a PC wires to input 2), 16..23 reach only the I/O APIC. */
+void pd_set_gsi(pd_chips *p, int gsi, int level) {
+    if (gsi < 0 || gsi > 23) return;
+    if (gsi < 16) pd_set_irq(p, gsi, level);
+    if (gsi == 2) return;
+    pd_ioapic_line(p, gsi == 0 ? 2 : gsi, level);
+}
+
+/* A message-signalled interrupt: DATA bits 7:0 are the vector (one CPU: the destination in ADDR
+   and the delivery mode do not change where it goes). */
+void pd_msi(pd_chips *p, uint64_t addr, uint32_t data) {
+    (void)addr;
+    pd_bit_clr(p->apic.tmr, (int)(data & 0xff));
+    pd_apic_irq(&p->apic, (int)(data & 0xff));
+}
+
 static void pd_apic_timer_start(pd_apic *a, int64_t now) {
     if (a->tmr_init == 0) {
         a->tmr_next = 0;
@@ -374,6 +493,10 @@ static int pd_extint(pd_chips *p) {
     return ((a->lvt[PD_LVT_LINT0] >> 8) & 7) == 7;
 }
 
+/* Set the local APIC's task priority (for a CPU run by a hypervisor whose CR8 writes do not
+   reach pd_apic_mmio). */
+void pd_apic_tpr(pd_chips *p, uint32_t tpr) { p->apic.tpr = tpr & 0xff; }
+
 int pd_pending(pd_chips *p) { return pd_extint(p) || pd_apic_deliverable(&p->apic) >= 0; }
 
 int pd_ack(pd_chips *p) {
@@ -392,8 +515,10 @@ static void pd_apic_eoi(pd_chips *p) {
     pd_apic *a = &p->apic;
     int v = pd_bit_top(a->isr);
     if (v >= 0) {
+        int level = (a->tmr[v >> 5] >> (v & 31)) & 1;
         pd_bit_clr(a->isr, v);
         pd_bit_clr(a->tmr, v);
+        if (level) pd_ioapic_eoi(p, v);
     }
 }
 
@@ -539,8 +664,8 @@ void pd_tick(pd_chips *p, int64_t now) {
     pd_apic *a = &p->apic;
     p->now = now;
     if (t->next_irq && now >= t->next_irq) {
-        pd_set_irq(p, 0, 1);
-        pd_set_irq(p, 0, 0);
+        pd_set_gsi(p, 0, 1);
+        pd_set_gsi(p, 0, 0);
         if (t->mode == 2 || t->mode == 3) {
             int64_t per = pd_ns(t->reload);
             if (per < 1000) per = 1000;
@@ -595,4 +720,5 @@ void pd_init(pd_chips *p, int64_t now) {
     p->apic.svr = 0xff;
     p->apic.dfr = 0xffffffffu;
     for (i = 0; i < 7; i++) p->apic.lvt[i] = 0x10000;
+    for (i = 0; i < 24; i++) p->io.rte[i] = 0x10000;
 }
