@@ -24,6 +24,8 @@
  *   {"id":11,"op":"clipboard_get"}                      -> "text" (UTF-8; "" when the clipboard is empty)
  *   {"id":12,"op":"clipboard_set","text":"..."}         -> "done"
  *   {"id":13,"op":"type_text","text":"中文","method":"unicode|paste"}  -> "done" (typed N characters)
+ *   {"id":14,"op":"display_sync"}                       -> "text" (xrandr: connected outputs at their
+ *                                                          preferred mode, left to right, others off)
  * The a11y verbs and node shape are shared with the Windows agent (cxqga-win); see qa11y.cx. The
  * clipboard and typing go through X11 ($DISPLAY, default :0; apps/cx-qemu/guest/qinput.cx); the
  * agent keeps the connection and serves clipboard requests between host requests.
@@ -52,7 +54,7 @@
 #pragma cx use qinput
 #pragma cx use sys.poll
 
-#define QGA_VERSION "cxqga 0.4"
+#define QGA_VERSION "cxqga 0.5"
 enum { QGA_LINE_MAX = 64 << 20, QGA_DATA_MAX = 48 << 20, QGA_OUT_MAX = 8 << 20 };
 
 static int qga_fd = -1;
@@ -415,6 +417,100 @@ static void qga_input(double id, const char *op, js_val *req) {
     qga_ok_str(id, "done", t, (long)strlen(t));
 }
 
+/* xrandr ARGV (0-terminated) into OUT (cap bytes, NUL-terminated); exit code, or -errno */
+static int qga_xrandr(char **argv, char *out, int cap) {
+    sy_spawn_t o;
+    sy_exit_t st;
+    int cut = 0, r;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_NULL;
+    o.flags = SY_SPAWN_ERR_TO_OUT;
+    o.deadline_ms = 10000;
+    memset(&st, 0, sizeof st);
+    r = sy_proc_run_capture(&o, out, cap, &cut, &st); /* NUL-terminates OUT */
+    if (r < 0) {
+        out[0] = 0;
+        return r;
+    }
+    return st.code;
+}
+
+/* display_sync: after the host plugged, unplugged or resized a virtio-gpu monitor, make X follow:
+   every connected output at its preferred mode, left to right in connector order, the others off.
+   A query probes the connectors again (no udev in the guest to tell Xorg). */
+static void qga_display_sync(double id) {
+    static char q[16384], res[16384];
+    char *argv[3 + 16 * 6 + 1], names[16][32], *line, *nx;
+    int n = 0, conn[16], i, a = 0, r, tries, prev = -1;
+    long k;
+    sy_sleep_ms(300); /* the driver re-reads the display info after the config interrupt */
+    for (tries = 0; tries < 3; tries++) {
+        char *qa[3] = {"xrandr", "-q", 0};
+        r = qga_xrandr(qa, q, sizeof q);
+        if (r == 0) break;
+        sy_sleep_ms(300);
+    }
+    if (r != 0) {
+        qga_err(id, r < 0 ? "display_sync: cannot run xrandr (install x11-xserver-utils)" : "display_sync: xrandr -q failed");
+        return;
+    }
+    for (line = q; line && *line && n < 16; line = nx) {
+        char *sp;
+        nx = strchr(line, '\n');
+        if (nx) *nx++ = 0;
+        if (line[0] == ' ' || !strncmp(line, "Screen ", 7)) continue;
+        sp = strchr(line, ' ');
+        if (!sp || sp - line >= 32) continue;
+        memcpy(names[n], line, (size_t)(sp - line));
+        names[n][sp - line] = 0;
+        conn[n] = !strncmp(sp + 1, "connected", 9);
+        n++;
+    }
+    argv[a++] = "xrandr";
+    for (i = 0; i < n; i++) {
+        argv[a++] = "--output";
+        argv[a++] = names[i];
+        if (!conn[i]) {
+            argv[a++] = "--off";
+            continue;
+        }
+        argv[a++] = "--auto";
+        if (prev >= 0) {
+            argv[a++] = "--right-of";
+            argv[a++] = names[prev]; /* the previous connected output */
+        } else {
+            argv[a++] = "--pos";
+            argv[a++] = "0x0";
+        }
+        prev = i;
+    }
+    argv[a] = 0;
+    if (n == 0) {
+        qga_err(id, "display_sync: xrandr lists no outputs");
+        return;
+    }
+    r = qga_xrandr(argv, res, sizeof res);
+    if (r != 0) {
+        k = (long)strlen(res);
+        qga_ok_str(id, "text", res, k); /* the reason, for the agent */
+        return;
+    }
+    {
+        char *qa[3] = {"xrandr", "-q", 0};
+        qga_xrandr(qa, q, sizeof q);
+    }
+    /* reply: the screen line and the connected outputs */
+    k = 0;
+    for (line = q; line && *line; line = nx) {
+        nx = strchr(line, '\n');
+        if (nx) *nx++ = 0;
+        if (!strncmp(line, "Screen ", 7) || strstr(line, " connected")) k += snprintf(res + k, sizeof res - (size_t)k, "%s\n", line);
+        if (k >= (long)sizeof res - 1) break;
+    }
+    qga_ok_str(id, "text", res, k);
+}
+
 static void qga_handle(char *line, long n) {
     char err[128];
     js_val *req = js_parse(line, n, err, sizeof err);
@@ -436,6 +532,7 @@ static void qga_handle(char *line, long n) {
     else if (!strcmp(op, "write")) qga_write(id, req);
     else if (!strncmp(op, "a11y_", 5)) qga_a11y(id, op, req);
     else if (!strcmp(op, "clipboard_get") || !strcmp(op, "clipboard_set") || !strcmp(op, "type_text")) qga_input(id, op, req);
+    else if (!strcmp(op, "display_sync")) qga_display_sync(id);
     else qga_err(id, "unknown op");
     js_free(req);
 }
@@ -452,9 +549,11 @@ static void qga_as_init(void) {
         void *d = 0;
         struct dirent *de;
         char path[512];
-        int pass;
-        /* two passes: a module whose dependency loads later in the first pass gets a second try */
-        for (pass = 0; pass < 2; pass++) {
+        int pass, loaded = 1, last = 0;
+        /* passes until one loads nothing new: a module whose dependency loads later in a pass gets
+           another try (virtio_gpu sits on a chain of drm helpers) */
+        for (pass = 0; pass < 8 && loaded; pass++) {
+            loaded = 0;
             d = opendir("/lib/cxq-modules");
             if (!d) break;
             while ((de = readdir(d)) != 0) {
@@ -469,9 +568,14 @@ static void qga_as_init(void) {
                 if (fd < 0) continue;
                 r = sy_syscall6(qga_nr(QGA_NR_FINIT_MODULE), fd, (long)"", comp ? 4 /* MODULE_INIT_COMPRESSED_FILE */ : 0, 0, 0);
                 sy_close(fd);
-                if (pass == 1 && r < 0 && r != -17 /* EEXIST */) sy_eprintf("cxqga: module %s: %s\n", nm, strerror((int)-r));
+                if (r == 0) loaded++;
+                if (last && r < 0 && r != -17 /* EEXIST */) sy_eprintf("cxqga: module %s: %s\n", nm, strerror((int)-r));
             }
             closedir(d);
+            if (!loaded && !last) {
+                last = 1; /* one more pass that reports what still fails */
+                loaded = 1;
+            }
         }
     }
 }
@@ -542,13 +646,61 @@ static int qga_find_input(const char *what, char *dst, long cap) {
     return 0;
 }
 
+/* 1 when the machine has a virtio GPU device (virtio device id 16), driver bound or not */
+static int qga_has_virtio_gpu(void) {
+    char path[96], b[16];
+    int i;
+    for (i = 0; i < 16; i++) {
+        long n;
+        int fd;
+        snprintf(path, sizeof path, "/sys/bus/virtio/devices/virtio%d/device", i);
+        fd = sy_open(path, O_RDONLY, 0);
+        if (fd < 0) continue;
+        n = sy_read(fd, b, sizeof b - 1);
+        sy_close(fd);
+        if (n >= 6 && !strncmp(b, "0x0010", 6)) return 1;
+    }
+    return 0;
+}
+
+/* The DRM card Xorg drives: a virtio-gpu when there is one (cx-qemu --gpu; monitors and mode
+   changes), else card0 (simpledrm on the linear framebuffer). */
+static void qga_find_card(char *out, int cap) {
+    char path[96], b[64];
+    int i, t;
+    for (t = 0; t < 100; t++) {
+        for (i = 0; i < 8; i++) {
+            long n;
+            int fd;
+            snprintf(path, sizeof path, "/sys/class/drm/card%d/device/modalias", i);
+            fd = sy_open(path, O_RDONLY, 0);
+            if (fd < 0) continue;
+            n = sy_read(fd, b, sizeof b - 1);
+            sy_close(fd);
+            /* the DRM device of virtio-gpu is the transport's device: virtio-mmio (platform) or
+               virtio-pci (vendor 1af4), or the virtio device itself on other transports */
+            b[n > 0 ? n : 0] = 0;
+            if (!strncmp(b, "virtio:", 7) || !strncmp(b, "platform:virtio-mmio", 20) || !strncmp(b, "pci:v00001AF4", 13)) {
+                snprintf(out, (size_t)cap, "/dev/dri/card%d", i);
+                if (qga_wait_path(out, 2000)) return;
+            }
+        }
+        /* the virtio-gpu driver can take seconds to probe (display info, then the card): wait
+           while the machine has a virtio GPU device (id 16) and the driver is loaded */
+        if (t == 99 || sy_exists("/sys/module/virtio_gpu") != 1 || !qga_has_virtio_gpu()) break;
+        sy_sleep_ms(100);
+    }
+    if (qga_has_virtio_gpu()) sy_eprintf("cxqga: desktop: a virtio GPU device but no DRM card for it; using card0\n");
+    snprintf(out, (size_t)cap, "/dev/dri/card0");
+}
+
 /* Desktop guest (kernel command line cxqga.desktop=1, root file system with Xorg, D-Bus and
    at-spi2-core): start a session D-Bus at /run/user/0/bus, Xorg :0 on the simpledrm framebuffer
    with the virtio keyboard and tablet (evdev driver, no udev needed), and the AT-SPI bus, then
    export DISPLAY / DBUS_SESSION_BUS_ADDRESS so spawned apps and the a11y ops share the session.
    Apps are started through the agent (spawn). */
 static void qga_desktop(void) {
-    char kbd[64], tab[64], conf[2048];
+    char kbd[64], tab[64], card[64], conf[2048];
     int fd, k;
     sy_mkdir("/run", 0755);
     sy_mkdir("/tmp", 01777);
@@ -568,17 +720,18 @@ static void qga_desktop(void) {
     setenv("LANG", "C.UTF-8", 1);
     if (!qga_find_input("keyboard", kbd, sizeof kbd)) snprintf(kbd, sizeof kbd, "/dev/input/event0");
     if (!qga_find_input("tablet", tab, sizeof tab)) snprintf(tab, sizeof tab, "/dev/input/event1");
+    qga_find_card(card, sizeof card);
     k = snprintf(conf, sizeof conf,
                  "Section \"ServerFlags\"\n Option \"AutoAddDevices\" \"false\"\n Option \"AutoAddGPU\" \"false\"\n"
                  "EndSection\n"
-                 "Section \"Device\"\n Identifier \"cxq-fb\"\n Driver \"modesetting\"\n Option \"kmsdev\" \"/dev/dri/card0\"\n"
+                 "Section \"Device\"\n Identifier \"cxq-fb\"\n Driver \"modesetting\"\n Option \"kmsdev\" \"%s\"\n"
                  " Option \"AccelMethod\" \"none\"\nEndSection\n"
                  "Section \"Screen\"\n Identifier \"cxq-screen\"\n Device \"cxq-fb\"\nEndSection\n"
                  "Section \"InputDevice\"\n Identifier \"cxq-kbd\"\n Driver \"evdev\"\n Option \"Device\" \"%s\"\nEndSection\n"
                  "Section \"InputDevice\"\n Identifier \"cxq-tab\"\n Driver \"evdev\"\n Option \"Device\" \"%s\"\nEndSection\n"
                  "Section \"ServerLayout\"\n Identifier \"cxq\"\n Screen \"cxq-screen\"\n"
                  " InputDevice \"cxq-kbd\" \"CoreKeyboard\"\n InputDevice \"cxq-tab\" \"CorePointer\"\nEndSection\n",
-                 kbd, tab);
+                 card, kbd, tab);
     fd = sy_open("/run/cxq-xorg.conf", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) {
         sy_write_all(fd, conf, k);
@@ -596,7 +749,7 @@ static void qga_desktop(void) {
     if (!qga_wait_path("/run/user/0/bus", 5000)) sy_eprintf("cxqga: desktop: session bus did not come up\n");
     if (!qga_wait_path("/tmp/.X11-unix/X0", 20000)) sy_eprintf("cxqga: desktop: Xorg :0 did not come up (see /var/log/Xorg.0.log)\n");
     qga_spawn_bg("/usr/libexec/at-spi-bus-launcher", "--launch-immediately", 0, 0, 0, 0, 0, 0);
-    sy_eprintf("cxqga: desktop: session bus, Xorg :0 (%s, %s), AT-SPI started\n", kbd, tab);
+    sy_eprintf("cxqga: desktop: session bus, Xorg :0 (%s, %s, %s), AT-SPI started\n", card, kbd, tab);
 }
 
 int main(int argc, char **argv) {

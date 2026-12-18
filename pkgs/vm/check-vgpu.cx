@@ -1,0 +1,359 @@
+/* Self-test for vm.vgpu (virtio-gpu 2D), no /dev/kvm needed. From the repository root:
+ *   cx run pkgs/vm/check-vgpu.cx     prints FAIL lines and a CHECK_VGPU summary, exit 0 when green
+ * A driver written here (MMIO registers, both queues in a fake guest memory) does what the Linux
+ * virtio_gpu driver does at boot: reads the config, GET_DISPLAY_INFO, creates a resource, attaches
+ * backing split over two guest ranges, transfers, sets the scanout, flushes; then the host plugs a
+ * second output and resizes the first (config-change interrupt, events_read, events_clear), the
+ * cursor queue moves the cursor, bad commands get error responses, and a reset drops everything. */
+#pragma cx use vm.virtio
+#pragma cx use vm.vgpu
+#pragma cx use mem.heap
+
+static int cg_pass, cg_fail;
+
+static void cg_ok(int cond, const char *what) {
+    if (cond) {
+        cg_pass++;
+    } else {
+        cg_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+static unsigned char cg_gm[4 << 20];
+static int cg_irq_level;
+
+static void cg_w16(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+static void cg_w32(unsigned char *p, uint32_t v) {
+    cg_w16(p, v);
+    cg_w16(p + 2, v >> 16);
+}
+
+static void cg_w64(unsigned char *p, uint64_t v) {
+    cg_w32(p, (uint32_t)v);
+    cg_w32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t cg_r32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static unsigned char *cg_mem(void *ud, uint64_t gpa, uint64_t n) {
+    (void)ud;
+    if (gpa + n > sizeof cg_gm || gpa + n < gpa) return 0;
+    return cg_gm + gpa;
+}
+
+static void cg_irq(void *ud, vio_dev *d, int level) {
+    (void)ud;
+    (void)d;
+    cg_irq_level = level;
+}
+
+/* queue Q's rings live at 0x1000 + Q * 0x4000: desc +0, avail +0x1000, used +0x2000 */
+enum { CG_QN = 8, CG_REQ = 0x10000, CG_RESP = 0x18000 };
+static uint16_t cg_avail[2];
+
+static uint64_t cg_qbase(int q) { return 0x1000 + (uint64_t)q * 0x4000; }
+
+static void cg_desc(int q, int i, uint64_t addr, uint32_t len, int flags, int next) {
+    unsigned char *e = cg_gm + cg_qbase(q) + 16 * i;
+    cg_w64(e, addr);
+    cg_w32(e + 8, len);
+    cg_w16(e + 12, (uint32_t)flags);
+    cg_w16(e + 14, (uint32_t)next);
+}
+
+static uint32_t cg_used_idx(int q) {
+    unsigned char *u = cg_gm + cg_qbase(q) + 0x2000;
+    return u[2] | (u[3] << 8);
+}
+
+static uint32_t cg_used_len(int q, int k) { return cg_r32(cg_gm + cg_qbase(q) + 0x2000 + 4 + 8 * (k % CG_QN) + 4); }
+
+static int cg_setup(vio_dev *d) {
+    int q;
+    memset(cg_gm, 0, 0x20000);
+    cg_avail[0] = cg_avail[1] = 0;
+    d->ud = 0;
+    d->mem = cg_mem;
+    d->irq = cg_irq;
+    if (vio_mmio_read(d, 0, 4) != 0x74726976 || vio_mmio_read(d, 8, 4) != 16) return 0;
+    vio_mmio_write(d, 0x070, 0, 4);
+    vio_mmio_write(d, 0x070, 1 | 2, 4);
+    vio_mmio_write(d, 0x024, 1, 4);
+    vio_mmio_write(d, 0x020, 1, 4);
+    vio_mmio_write(d, 0x070, 1 | 2 | 8, 4);
+    if (!(vio_mmio_read(d, 0x070, 4) & 8)) return 0;
+    for (q = 0; q < 2; q++) {
+        uint64_t b = cg_qbase(q);
+        vio_mmio_write(d, 0x030, (uint32_t)q, 4);
+        if (vio_mmio_read(d, 0x034, 4) < CG_QN) return 0;
+        vio_mmio_write(d, 0x038, CG_QN, 4);
+        vio_mmio_write(d, 0x080, (uint32_t)b, 4);
+        vio_mmio_write(d, 0x090, (uint32_t)(b + 0x1000), 4);
+        vio_mmio_write(d, 0x0a0, (uint32_t)(b + 0x2000), 4);
+        vio_mmio_write(d, 0x044, 1, 4);
+    }
+    vio_mmio_write(d, 0x070, 1 | 2 | 8 | 4, 4);
+    return 1;
+}
+
+/* send N request bytes (already at CG_REQ) on queue Q; the response lands at CG_RESP.
+ * Returns the used length, -1 when the device did not answer. */
+static long cg_send(vio_dev *d, int q, uint32_t n, uint32_t rmax) {
+    uint32_t before = cg_used_idx(q);
+    unsigned char *av = cg_gm + cg_qbase(q) + 0x1000;
+    memset(cg_gm + CG_RESP, 0xee, 512);
+    if (rmax) {
+        cg_desc(q, 0, CG_REQ, n, 1, 1);
+        cg_desc(q, 1, CG_RESP, rmax, 2, 0);
+    } else {
+        cg_desc(q, 0, CG_REQ, n, 0, 0);
+    }
+    cg_w16(av + 4 + 2 * (cg_avail[q] % CG_QN), 0);
+    cg_avail[q]++;
+    cg_w16(av + 2, cg_avail[q]);
+    vio_mmio_write(d, 0x050, (uint32_t)q, 4);
+    if (cg_used_idx(q) == before) return -1;
+    return cg_used_len(q, (int)before);
+}
+
+static unsigned char *cg_hdr(uint32_t type, uint32_t len) {
+    unsigned char *r = cg_gm + CG_REQ;
+    memset(r, 0, len);
+    cg_w32(r, type);
+    return r;
+}
+
+static uint32_t cg_resp(void) { return cg_r32(cg_gm + CG_RESP); }
+
+static uint32_t cg_simple(vio_dev *d, uint32_t len) {
+    long n = cg_send(d, 0, len, 24);
+    return n == 24 ? cg_resp() : 0;
+}
+
+static vgpu_dev cg_g;
+
+int main(void) {
+    vgpu_dev *g = &cg_g;
+    vio_dev *d = &g->vio;
+    unsigned char *r, *px;
+    static unsigned char rgba[64 * 48 * 4];
+    uint32_t i, x, y;
+    long n, cx, cy;
+    int w, h, ci, bad;
+
+    vgp_init(g, 2, 64, 48);
+    cg_ok(cg_setup(d), "driver setup (device id 16, two queues)");
+    cg_ok(vio_mmio_read(d, 0x100 + 8, 4) == 2, "config num_scanouts 2");
+    cg_ok(vio_mmio_read(d, 0x0b0, 4) == 0xffffffffu && vio_mmio_read(d, 0x0b4, 4) == 0xffffffffu,
+          "no host-visible shared memory region (SHMLen all ones)");
+    cg_ok(vio_mmio_read(d, 0x100, 4) == 0, "config events_read 0 at boot");
+    cg_ok(vgp_output(g, 0, &w, &h) == 0 && w == 0, "output 0 blank before scanout");
+
+    /* GET_DISPLAY_INFO */
+    cg_hdr(0x0100, 24);
+    n = cg_send(d, 0, 24, 24 + 16 * 24);
+    r = cg_gm + CG_RESP;
+    cg_ok(n == 24 + 16 * 24, "display info length");
+    cg_ok(cg_resp() == 0x1101, "display info response type");
+    cg_ok(cg_r32(r + 24 + 8) == 64 && cg_r32(r + 24 + 12) == 48 && cg_r32(r + 24 + 16) == 1, "output 0 64x48 enabled");
+    cg_ok(cg_r32(r + 48 + 16) == 0, "output 1 disabled");
+
+    /* fence echo */
+    r = cg_hdr(0x0100, 24);
+    cg_w32(r + 4, 1);
+    cg_w64(r + 8, 0x1234567890ULL);
+    cg_send(d, 0, 24, 24 + 16 * 24);
+    cg_ok(cg_r32(cg_gm + CG_RESP + 4) == 1 && cg_r32(cg_gm + CG_RESP + 8) == 0x34567890, "fence flag and id echoed");
+
+    /* RESOURCE_CREATE_2D id 7, B8G8R8X8 64x48 */
+    r = cg_hdr(0x0101, 40);
+    cg_w32(r + 24, 7);
+    cg_w32(r + 28, 2);
+    cg_w32(r + 32, 64);
+    cg_w32(r + 36, 48);
+    cg_ok(cg_simple(d, 40) == 0x1100, "create 2D ok");
+    cg_ok(cg_simple(d, 40) == 0x1203, "duplicate resource id refused");
+    cg_w32(r + 24, 8);
+    cg_w32(r + 28, 99);
+    cg_ok(cg_simple(d, 40) == 0x1205, "bad format refused");
+
+    /* backing: two ranges, 0x100000 (5000 bytes) and 0x200000 (rest) */
+    px = cg_gm + 0x100000;
+    for (y = 0; y < 48; y++)
+        for (x = 0; x < 64; x++) {
+            uint64_t off = ((uint64_t)y * 64 + x) * 4;
+            unsigned char *p = off < 5000 ? cg_gm + 0x100000 + off : cg_gm + 0x200000 + (off - 5000);
+            p[0] = (unsigned char)x;       /* B */
+            p[1] = (unsigned char)y;       /* G */
+            p[2] = (unsigned char)(x + y); /* R */
+            p[3] = 0;
+        }
+    (void)px;
+    r = cg_hdr(0x0106, 24 + 8 + 32);
+    cg_w32(r + 24, 7);
+    cg_w32(r + 28, 2);
+    cg_w64(r + 32, 0x100000);
+    cg_w32(r + 40, 5000);
+    cg_w64(r + 48, 0x200000);
+    cg_w32(r + 56, 64 * 48 * 4 - 5000);
+    cg_ok(cg_simple(d, 64) == 0x1100, "attach backing (2 entries)");
+
+    /* TRANSFER_TO_HOST_2D whole resource */
+    r = cg_hdr(0x0105, 56);
+    cg_w32(r + 32, 64);
+    cg_w32(r + 36, 48);
+    cg_w32(r + 48, 7);
+    cg_ok(cg_simple(d, 56) == 0x1100, "transfer to host");
+    cg_w32(r + 32, 65);
+    cg_ok(cg_simple(d, 56) == 0x1205, "transfer outside resource refused");
+
+    /* SET_SCANOUT output 0 = resource 7 */
+    r = cg_hdr(0x0103, 48);
+    cg_w32(r + 32, 64);
+    cg_w32(r + 36, 48);
+    cg_w32(r + 40, 0);
+    cg_w32(r + 44, 7);
+    cg_ok(cg_simple(d, 48) == 0x1100, "set scanout");
+    cg_w32(r + 40, 5);
+    cg_ok(cg_simple(d, 48) == 0x1202, "scanout id out of range refused");
+    cg_ok(vgp_output(g, 0, &w, &h) == 1 && w == 64 && h == 48, "output 0 shows 64x48");
+    cg_ok(vgp_rgba(g, 0, rgba) == 0, "rgba read");
+    bad = 0;
+    for (y = 0; y < 48; y++)
+        for (x = 0; x < 64; x++) {
+            unsigned char *q = rgba + ((long)y * 64 + x) * 4;
+            if (q[0] != (unsigned char)(x + y) || q[1] != (unsigned char)y || q[2] != (unsigned char)x || q[3] != 255) bad++;
+        }
+    cg_ok(bad == 0, "pixels across the backing split, BGRX converted to RGBA");
+
+    /* partial transfer: change one pixel row 30 col 10 */
+    {
+        uint64_t off = ((uint64_t)30 * 64 + 10) * 4;
+        unsigned char *p = cg_gm + 0x200000 + (off - 5000);
+        p[2] = 200;
+        r = cg_hdr(0x0105, 56);
+        cg_w32(r + 24, 10);
+        cg_w32(r + 28, 30);
+        cg_w32(r + 32, 1);
+        cg_w32(r + 36, 1);
+        cg_w64(r + 40, off);
+        cg_w32(r + 48, 7);
+        cg_ok(cg_simple(d, 56) == 0x1100, "partial transfer");
+    }
+    n = vgp_flushes(g, 0);
+    r = cg_hdr(0x0104, 48);
+    cg_w32(r + 32, 64);
+    cg_w32(r + 36, 48);
+    cg_w32(r + 40, 7);
+    cg_ok(cg_simple(d, 48) == 0x1100, "resource flush");
+    cg_ok(vgp_flushes(g, 0) == n + 1, "flush counted on output 0");
+    vgp_rgba(g, 0, rgba);
+    cg_ok(rgba[((30 * 64) + 10) * 4] == 200, "partial transfer visible");
+
+    /* a second output scanning the right half of the same resource (one big X screen) */
+    {
+        int rect[6];
+        static unsigned char whole[64 * 48 * 4], half[32 * 48 * 4];
+        long ch = vgp_changes(g);
+        r = cg_hdr(0x0103, 48);
+        cg_w32(r + 24, 32);
+        cg_w32(r + 32, 32);
+        cg_w32(r + 36, 48);
+        cg_w32(r + 40, 1);
+        cg_w32(r + 44, 7);
+        cg_ok(cg_simple(d, 48) == 0x1100, "scanout 1 at x=32");
+        cg_ok(vgp_changes(g) > ch, "changes grow on scanout");
+        cg_ok(vgp_rect(g, 1, rect) == 1 && rect[0] == 32 && rect[1] == 0 && rect[2] == 32 && rect[3] == 48 && rect[4] == 64 && rect[5] == 48,
+              "rect of output 1: 32,0 32x48 of 64x48");
+        cg_ok(vgp_res_rgba(g, 1, whole) == 0 && vgp_rgba(g, 1, half) == 0, "whole resource and output 1 read");
+        cg_ok(memcmp(whole + (5 * 64 + 40) * 4, half + (5 * 32 + 8) * 4, 4) == 0, "output 1 pixel = resource pixel at +32");
+        cg_ok(vgp_offered(g, 1, &w, &h) == 0 && w == 64, "output 1 not offered by the host yet");
+        r = cg_hdr(0x0103, 48);
+        cg_w32(r + 40, 1);
+        cg_ok(cg_simple(d, 48) == 0x1100 && vgp_rect(g, 1, rect) == 0, "scanout 1 disabled with resource 0");
+    }
+
+    /* host plugs output 1 and resizes output 0 */
+    cg_irq_level = 0;
+    cg_ok(vgp_set_output(g, 1, 800, 600, 1) == 0, "plug output 1");
+    cg_ok(cg_irq_level == 1 && (vio_mmio_read(d, 0x060, 4) & 2), "config-change interrupt");
+    cg_ok(vio_mmio_read(d, 0x100, 4) == 1, "events_read DISPLAY");
+    vio_mmio_write(d, 0x100 + 4, 1, 4);
+    cg_ok(vio_mmio_read(d, 0x100, 4) == 0, "events_clear clears it");
+    cg_ok(vgp_set_output(g, 0, 1024, 768, 1) == 0, "resize output 0");
+    cg_ok(vgp_offered(g, 0, &w, &h) == 1 && w == 1024 && h == 768, "offered mode of output 0");
+    cg_ok(vgp_set_output(g, 0, 10, 10, 1) == -EINVAL, "tiny mode refused");
+    cg_ok(vgp_set_output(g, 3, 800, 600, 1) == -EINVAL, "missing output refused");
+    cg_hdr(0x0100, 24);
+    cg_send(d, 0, 24, 24 + 16 * 24);
+    r = cg_gm + CG_RESP;
+    cg_ok(cg_r32(r + 24 + 8) == 1024 && cg_r32(r + 24 + 12) == 768, "display info shows the new size");
+    cg_ok(cg_r32(r + 48 + 8) == 800 && cg_r32(r + 48 + 16) == 1, "display info shows output 1");
+
+    /* cursor queue: update then move, no response */
+    r = cg_hdr(0x0300, 56);
+    cg_w32(r + 24, 0);
+    cg_w32(r + 28, 33);
+    cg_w32(r + 32, 44);
+    cg_w32(r + 40, 7);
+    n = cg_send(d, 1, 56, 0);
+    cg_ok(n == 0, "cursor update consumed, nothing written");
+    cg_ok(vgp_cursor(g, &ci, &cx, &cy) == 1 && ci == 0 && cx == 33 && cy == 44, "cursor shown at 33,44");
+    r = cg_hdr(0x0301, 56);
+    cg_w32(r + 28, 50);
+    cg_w32(r + 32, 60);
+    cg_send(d, 1, 56, 0);
+    cg_ok(vgp_cursor(g, &ci, &cx, &cy) == 1 && cx == 50 && cy == 60, "cursor moved");
+
+    /* errors */
+    cg_hdr(0x0999, 24);
+    cg_ok(cg_simple(d, 24) == 0x1200, "unknown command unspec");
+    cg_hdr(0x0100, 24);
+    cg_ok(cg_send(d, 0, 10, 24) == 24 && cg_resp() == 0x1200, "short header unspec");
+    r = cg_hdr(0x0102, 32);
+    cg_w32(r + 24, 77);
+    cg_ok(cg_simple(d, 32) == 0x1203, "unref unknown id refused");
+    r = cg_hdr(0x0106, 32);
+    cg_w32(r + 24, 7);
+    cg_w32(r + 28, 1000);
+    cg_ok(cg_simple(d, 32) == 0x1205, "attach with entries past the request refused");
+    r = cg_hdr(0x0106, 48);
+    cg_w32(r + 24, 7);
+    cg_w32(r + 28, 1);
+    cg_w64(r + 32, 0x7fffffff0ULL);
+    cg_w32(r + 40, 64 * 48 * 4);
+    cg_ok(cg_simple(d, 48) == 0x1100, "attach to unmapped memory accepted");
+    r = cg_hdr(0x0105, 56);
+    cg_w32(r + 32, 64);
+    cg_w32(r + 36, 48);
+    cg_w32(r + 48, 7);
+    cg_ok(cg_simple(d, 56) == 0x1205, "transfer from unmapped memory refused");
+
+    /* unref clears the scanout */
+    r = cg_hdr(0x0102, 32);
+    cg_w32(r + 24, 7);
+    cg_ok(cg_simple(d, 32) == 0x1100, "unref ok");
+    cg_ok(vgp_output(g, 0, &w, &h) == 0, "output blank after unref");
+    cg_ok(vgp_rgba(g, 0, rgba) == -ENODATA, "rgba of blank output -ENODATA");
+
+    /* reset drops resources and cursor */
+    r = cg_hdr(0x0101, 40);
+    cg_w32(r + 24, 9);
+    cg_w32(r + 28, 67);
+    cg_w32(r + 32, 16);
+    cg_w32(r + 36, 16);
+    cg_ok(cg_simple(d, 40) == 0x1100, "create R8G8B8A8");
+    vio_mmio_write(d, 0x070, 0, 4);
+    cg_ok(g->nres == 0 && vgp_cursor(g, 0, 0, 0) == 0, "reset frees resources and hides cursor");
+    for (i = 0; i < 2; i++) cg_ok(vgp_output(g, (int)i, 0, 0) == 0, "outputs blank after reset");
+    vgp_free(g);
+    printf("CHECK_VGPU pass=%d fail=%d\n", cg_pass, cg_fail);
+    return cg_fail ? 1 : 0;
+}

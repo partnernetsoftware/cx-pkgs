@@ -17,6 +17,7 @@
 | [`vm.uart`](#vmuart) | `#pragma cx use vm.uart` | 0.1.0 | - | - | 16550A UART device model: loopback probe, FIFO id, THR-empty and RX interrupts (cx-qemu) |
 | [`vm.unet`](#vmunet) | `#pragma cx use vm.unet` | 0.1.0 | sys.net,sys.poll,sys.fs,sys.time,sys.io,mem.heap | `pkgs/vm/check-unet.cx` | User-mode NAT backend for virtio-net: ARP, DHCP server, ICMP echo, UDP/DNS NAT, TCP terminated and bridged to host sockets; no TAP or root (cx-qemu) |
 | [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs,mem.heap | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option, copy-on-write fork overlays (cx-qemu) |
+| [`vm.vgpu`](#vmvgpu) | `#pragma cx use vm.vgpu` | 0.1.0 | vm.virtio,mem.heap | `pkgs/vm/check-vgpu.cx` | virtio-gpu 2D device (cx-qemu): N monitors (scanouts), host-side mode changes and hotplug, resource/scanout/flush/cursor, framebuffer readback for screenshots |
 | [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu) |
 | [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.2.0 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
@@ -1646,6 +1647,120 @@ vmp_run calls); requests are synchronous, so nothing is in flight.
 | --- | --- | --- | --- |
 | `vbk_dev` | type | `typedef struct vbk_dev` |  |
 
+## vm.vgpu
+
+Source: [`pkgs/vm/vgpu.cx`](../../../pkgs/vm/vgpu.cx)
+
+virtio-gpu 2D device (cx-qemu): N monitors (scanouts), host-side mode changes and hotplug, resource/scanout/flush/cursor, framebuffer readback for screenshots
+
+### vgp_init
+
+```c
+void vgp_init(vgpu_dev *g, int outputs, uint32_t w, uint32_t h)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L342)
+
+### vgp_set_output
+
+```c
+int vgp_set_output(vgpu_dev *g, int i, uint32_t w, uint32_t h, int enabled)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L359)
+
+### vgp_output
+
+```c
+int vgp_output(vgpu_dev *g, int i, int *w, int *h)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L371)
+
+### vgp_rgba
+
+```c
+int vgp_rgba(vgpu_dev *g, int i, unsigned char *dst)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L402)
+
+### vgp_rect
+
+```c
+int vgp_rect(vgpu_dev *g, int i, int *rect)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L418)
+
+### vgp_res_rgba
+
+```c
+int vgp_res_rgba(vgpu_dev *g, int i, unsigned char *dst)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L434)
+
+### vgp_changes
+
+```c
+long vgp_changes(vgpu_dev *g)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L443)
+
+### vgp_offered
+
+```c
+int vgp_offered(vgpu_dev *g, int i, int *w, int *h)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L451)
+
+### vgp_flushes
+
+```c
+long vgp_flushes(vgpu_dev *g, int i)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L458)
+
+### vgp_cursor
+
+```c
+int vgp_cursor(vgpu_dev *g, int *i, long *x, long *y)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L460)
+
+### vgp_free
+
+```c
+void vgp_free(vgpu_dev *g)
+```
+
+[source](../../../pkgs/vm/vgpu.cx#L468)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `VGP_MAX_OUT` | const | `VGP_MAX_OUT = 16` |  |
+| `VGP_MAX_RES` | const | `VGP_MAX_RES = 4096` |  |
+| `VGP_MAX_PIXELS` | const | `VGP_MAX_PIXELS = 64 << 20` | all resources together, in pixels (256 MiB) |
+| `VGP_EVENT_DISPLAY` | const | `VGP_EVENT_DISPLAY = 1` |  |
+| `VGP_CMD_GET_DISPLAY_INFO` | const | `VGP_CMD_GET_DISPLAY_INFO = 0x0100` |  |
+| `VGP_CMD_RESOURCE_FLUSH` | const | `VGP_CMD_RESOURCE_FLUSH` |  |
+| `VGP_CMD_UPDATE_CURSOR` | const | `VGP_CMD_UPDATE_CURSOR = 0x0300` |  |
+| `VGP_RESP_OK_NODATA` | const | `VGP_RESP_OK_NODATA = 0x1100` |  |
+| `VGP_RESP_ERR_UNSPEC` | const | `VGP_RESP_ERR_UNSPEC = 0x1200` |  |
+| `VGP_RESP_ERR_INVALID_RESOURCE_ID` | const | `VGP_RESP_ERR_INVALID_RESOURCE_ID` |  |
+| `VGP_FLAG_FENCE` | const | `VGP_FLAG_FENCE = 1` |  |
+| `VGP_HDR` | const | `VGP_HDR = 24` |  |
+| `vgp_res` | type | `typedef struct vgp_res` |  |
+| `vgp_out` | type | `typedef struct vgp_out` |  |
+| `vgpu_dev` | type | `typedef struct vgpu_dev` |  |
+
 ## vm.vinput
 
 Source: [`pkgs/vm/vinput.cx`](../../../pkgs/vm/vinput.cx)
@@ -2023,7 +2138,7 @@ uint32_t vio_mmio_read(vio_dev *d, uint32_t off, int size)
 void vio_mmio_write(vio_dev *d, uint32_t off, uint32_t v, int size)
 ```
 
-[source](../../../pkgs/vm/virtio.cx#L133)
+[source](../../../pkgs/vm/virtio.cx#L136)
 
 ### vio_pop
 
@@ -2035,7 +2150,7 @@ Take the next available descriptor chain of queue QI into C.
 1 when there was one, 0 when the ring is empty, -EINVAL on a malformed chain (the device is
 then flagged NEEDS_RESET as the spec asks).
 
-[source](../../../pkgs/vm/virtio.cx#L200)
+[source](../../../pkgs/vm/virtio.cx#L203)
 
 ### vio_push
 
@@ -2045,7 +2160,7 @@ void vio_push(vio_dev *d, int qi, const vio_chain *c, uint32_t written)
 
 Return chain C to the driver with WRITTEN bytes written, and raise the used-buffer interrupt.
 
-[source](../../../pkgs/vm/virtio.cx#L254)
+[source](../../../pkgs/vm/virtio.cx#L257)
 
 ### vio_chain_read
 
@@ -2055,7 +2170,7 @@ long vio_chain_read(const vio_chain *c, long off, void *dst, long n)
 
 Copy N bytes at byte offset OFF of the driver-readable segments of C into DST; bytes copied.
 
-[source](../../../pkgs/vm/virtio.cx#L273)
+[source](../../../pkgs/vm/virtio.cx#L276)
 
 ### vio_chain_write
 
@@ -2065,7 +2180,7 @@ long vio_chain_write(const vio_chain *c, long off, const void *src, long n)
 
 Copy N bytes from SRC to byte offset OFF of the device-writable segments of C; bytes copied.
 
-[source](../../../pkgs/vm/virtio.cx#L292)
+[source](../../../pkgs/vm/virtio.cx#L295)
 
 ### vio_snap
 
@@ -2076,7 +2191,7 @@ long vio_snap(vio_dev *d, unsigned char *dst, long cap)
 Write D's state (transport registers, queues, config, then the device model's) into DST:
 the byte count, or the size needed when CAP is too small.
 
-[source](../../../pkgs/vm/virtio.cx#L315)
+[source](../../../pkgs/vm/virtio.cx#L318)
 
 ### vio_unsnap
 
@@ -2086,7 +2201,7 @@ int vio_unsnap(vio_dev *d, const unsigned char *p, long n)
 
 Load what vio_snap wrote into D (set up the same way: same device, same callbacks).
 
-[source](../../../pkgs/vm/virtio.cx#L326)
+[source](../../../pkgs/vm/virtio.cx#L329)
 
 ### Constants and types
 
