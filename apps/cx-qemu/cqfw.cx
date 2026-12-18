@@ -1,0 +1,360 @@
+#pragma cx module cqfw
+/* apps/cx-qemu/cqfw.cx -- `cx-qemu fw`: run a guest that boots through UEFI firmware.
+ *
+ *   cx-qemu fw --firmware OVMF.fd [--nvme IMG | --nvme-ro IMG]... [--mem MB] [--timeout SEC]
+ *              [--fb WxH] [--screenshot PNG] [--shots PREFIX --shot-every SEC]
+ *              [--accel auto|kvm|whp|soft]
+ *              [--kernel BZIMAGE [--initrd FILE] [--append CMDLINE]]
+ *              [--debug-log FILE] [--com2-log FILE] [--com2-expect TEXT] [--resets N]
+ *   cx-qemu fw-disk OUT MIB        write a tagged test image (block N: "CXQBLK", N as 8 LE bytes)
+ *
+ * The machine is vm.pcfw on vm.pc: the firmware image at the top of 4 GiB, PCI, ACPI, NVMe
+ * disks (Windows and UEFI need no added driver for them; up to 4, at 00:03.0 onwards in the
+ * order given, and the firmware tries them in that order) and, with --fb, a
+ * display adapter whose framebuffer --screenshot saves. The firmware is guest data (EDK2 OVMF
+ * built without Secure Boot / SMM, for example the distribution's OVMF.fd): cx-qemu ships none.
+ * --kernel hands the firmware a Linux kernel (EFI stub) to boot instead of the disk.
+ * --shots saves the screen every SEC seconds as PREFIX-001.png, PREFIX-002.png ... At the end
+ * the ports and memory pages the guest touched that no device claimed are listed on stderr.
+ *
+ * COM1 is the console (stdout). COM2 is the guest agent's channel: --com2-log saves what the
+ * guest sends, --com2-expect ends the run with status 0 as soon as TEXT appears there (a
+ * Windows image's agent prints {"event":"ready"} when the desktop is up). A guest reset (Windows
+ * setup reboots between passes) restarts the machine, at most N times (default 8); the disk
+ * keeps its contents, firmware variables do not persist. Exit status: 0 the guest powered off
+ * (or TEXT was seen), 124 timeout, 1 failure. */
+#pragma cx use vm.pc
+#pragma cx use vm.pcfw
+#pragma cx use vm.pci
+#pragma cx use vm.nvme
+#pragma cx use vm.kvm
+#pragma cx use vm.x86
+#pragma cx use png.png
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use mem.heap
+
+static vmp_pc cqf_pc; /* large: static */
+static vmf_fw cqf_fw;
+enum { CQF_MAX_NVME = 4 };
+static nv_dev cqf_nv[CQF_MAX_NVME];
+static int cqf_nnv;
+static int cqf_c2_fd = -1;
+static const char *cqf_expect;
+static int cqf_expect_at, cqf_expect_hit;
+
+static unsigned char *cqf_mem(void *ud, uint64_t gpa, uint64_t n) {
+    (void)ud;
+    return vmp_gpa(&cqf_pc, gpa, n);
+}
+
+static void cqf_intx(void *ud, int level) {
+    nv_dev *n = (nv_dev *)ud;
+    vmf_pci_irq(&cqf_fw, &n->pci, level);
+}
+
+static void cqf_msi(void *ud, uint64_t addr, uint32_t data) {
+    (void)ud;
+    vmp_msi(&cqf_pc, addr, data);
+}
+
+/* guest -> host bytes on COM2 */
+static void cqf_c2(void *ud, const unsigned char *p, long n) {
+    long i;
+    (void)ud;
+    if (cqf_c2_fd >= 0) sy_write_all(cqf_c2_fd, p, n);
+    if (!cqf_expect || cqf_expect_hit) return;
+    for (i = 0; i < n; i++) {
+        if (p[i] == (unsigned char)cqf_expect[cqf_expect_at]) {
+            cqf_expect_at++;
+            if (!cqf_expect[cqf_expect_at]) {
+                cqf_expect_hit = 1;
+                return;
+            }
+        } else {
+            cqf_expect_at = p[i] == (unsigned char)cqf_expect[0] ? 1 : 0;
+        }
+    }
+}
+
+static int cqf_slurp(const char *path, unsigned char **out, long *n, long cap) {
+    int fd = sy_open(path, 0, 0);
+    long size, got = 0, k;
+    unsigned char *p;
+    if (fd < 0) return fd;
+    size = sy_lseek(fd, 0, SEEK_END);
+    if (size < 0 || size > cap || sy_lseek(fd, 0, SEEK_SET) < 0) {
+        sy_close(fd);
+        return size < 0 ? (int)size : -EFBIG;
+    }
+    p = (unsigned char *)mm_zalloc(size ? size : 1);
+    if (!p) {
+        sy_close(fd);
+        return -ENOMEM;
+    }
+    while (got < size && (k = sy_read(fd, p + got, size - got)) > 0) got += k;
+    sy_close(fd);
+    if (got != size) {
+        mm_free(p);
+        return -EIO;
+    }
+    *out = p;
+    *n = size;
+    return 0;
+}
+
+static int cqf_screenshot(const char *path) {
+    unsigned char *px, *out = 0;
+    long outn = 0, lit = 0, i, npx = (long)cqf_pc.fb_w * cqf_pc.fb_h;
+    int r, fd;
+    px = (unsigned char *)mm_zalloc(npx * 4);
+    if (!px) return -ENOMEM;
+    r = vmp_fb_rgba(&cqf_pc, px);
+    for (i = 0; r == 0 && i < npx; i++)
+        if (px[i * 4] | px[i * 4 + 1] | px[i * 4 + 2]) lit++;
+    if (r == 0) r = (int)png_encode_rgba8(px, cqf_pc.fb_w, cqf_pc.fb_h, (long)cqf_pc.fb_w * 4, &out, &outn);
+    mm_free(px);
+    if (r < 0) return r;
+    fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return fd;
+    r = sy_write_all(fd, out, outn);
+    sy_close(fd);
+    free(out);
+    if (r == 0) sy_eprintf("cx-qemu: screenshot %s %ux%u lit=%ld png=%ld bytes\n", path, cqf_pc.fb_w, cqf_pc.fb_h, lit, outn);
+    return r;
+}
+
+static int cqf_usage(void) {
+    sy_eprintf("usage: cx-qemu fw --firmware OVMF.fd [--nvme IMG | --nvme-ro IMG]... [--mem MB] [--timeout SEC]\n"
+               "              [--fb WxH] [--screenshot PNG] [--shots PREFIX --shot-every SEC]\n"
+               "              [--accel auto|kvm|whp|soft]\n"
+               "              [--kernel BZIMAGE [--initrd FILE] [--append CMDLINE]]\n"
+               "              [--debug-log FILE] [--com2-log FILE] [--com2-expect TEXT] [--resets N]\n"
+               "       cx-qemu fw-disk OUT MIB\n");
+    return 2;
+}
+
+/* `cx-qemu fw-disk OUT MIB`: a raw image whose every 512-byte block names itself. */
+int cqf_disk(int argc, char **argv) {
+    static unsigned char cqf_blk[512 * 128];
+    long mib, blocks, at;
+    int fd, i, r = 0;
+    if (argc != 2) return cqf_usage();
+    mib = strtol(argv[1], 0, 10);
+    if (mib < 1 || mib > 65536) return cqf_usage();
+    blocks = mib * 2048;
+    fd = sy_open(argv[0], O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        sy_eprintf("cx-qemu: %s: %s\n", argv[0], strerror(-fd));
+        return 1;
+    }
+    for (at = 0; at < blocks && r == 0; at += 128) {
+        memset(cqf_blk, 0, sizeof cqf_blk);
+        for (i = 0; i < 128; i++) {
+            unsigned char *b = cqf_blk + i * 512;
+            uint64_t lba = (uint64_t)(at + i);
+            int k;
+            memcpy(b, "CXQBLK", 6);
+            for (k = 0; k < 8; k++) b[8 + k] = (unsigned char)(lba >> (8 * k));
+        }
+        r = sy_write_all(fd, cqf_blk, sizeof cqf_blk);
+    }
+    sy_close(fd);
+    if (r < 0) {
+        sy_eprintf("cx-qemu: %s: %s\n", argv[0], strerror(-r));
+        return 1;
+    }
+    return 0;
+}
+
+/* `cx-qemu fw ...` */
+int cqf_run(int argc, char **argv) {
+    const char *fwpath = 0, *nvme[CQF_MAX_NVME], *shot = 0, *kpath = 0, *ipath = 0, *append = "console=ttyS0", *dbg = 0, *c2log = 0;
+    const char *shots = 0;
+    long shot_every = 0, nshot = 0;
+    int64_t next_shot = 0;
+    unsigned char *rom = 0, *kern = 0, *initrd = 0;
+    long rom_n = 0, kn = 0, in = 0, mem = 2048, tmo = 0, fbw = 0, fbh = 0, resets = 8, nreset = 0;
+    int nvme_ro[CQF_MAX_NVME], nnvme = 0, k, accel = VMP_ACCEL_AUTO, dbg_fd = -1, i, r, rc = 1, stop = VMP_STOP_ERROR;
+    int64_t end;
+    for (i = 0; i < argc; i++) {
+        if (i + 1 >= argc) return cqf_usage();
+        if (!strcmp(argv[i], "--firmware")) fwpath = argv[++i];
+        else if (!strcmp(argv[i], "--nvme") || !strcmp(argv[i], "--nvme-ro")) {
+            if (nnvme >= CQF_MAX_NVME) return cqf_usage();
+            nvme_ro[nnvme] = argv[i][6] != 0;
+            nvme[nnvme++] = argv[++i];
+        } else if (!strcmp(argv[i], "--mem")) mem = strtol(argv[++i], 0, 10);
+        else if (!strcmp(argv[i], "--timeout")) tmo = strtol(argv[++i], 0, 10);
+        else if (!strcmp(argv[i], "--screenshot")) shot = argv[++i];
+        else if (!strcmp(argv[i], "--shots")) shots = argv[++i];
+        else if (!strcmp(argv[i], "--shot-every")) shot_every = strtol(argv[++i], 0, 10);
+        else if (!strcmp(argv[i], "--kernel")) kpath = argv[++i];
+        else if (!strcmp(argv[i], "--initrd")) ipath = argv[++i];
+        else if (!strcmp(argv[i], "--append")) append = argv[++i];
+        else if (!strcmp(argv[i], "--debug-log")) dbg = argv[++i];
+        else if (!strcmp(argv[i], "--com2-log")) c2log = argv[++i];
+        else if (!strcmp(argv[i], "--com2-expect")) cqf_expect = argv[++i];
+        else if (!strcmp(argv[i], "--resets")) resets = strtol(argv[++i], 0, 10);
+        else if (!strcmp(argv[i], "--accel")) {
+            const char *a = argv[++i];
+            if (!strcmp(a, "auto")) accel = VMP_ACCEL_AUTO;
+            else if (!strcmp(a, "kvm")) accel = VMP_ACCEL_KVM;
+            else if (!strcmp(a, "soft")) accel = VMP_ACCEL_SOFT;
+            else if (!strcmp(a, "whp")) accel = VMP_ACCEL_WHP;
+            else return cqf_usage();
+        } else if (!strcmp(argv[i], "--fb")) {
+            char *x;
+            fbw = strtol(argv[++i], &x, 10);
+            if (*x != 'x') return cqf_usage();
+            fbh = strtol(x + 1, 0, 10);
+        } else return cqf_usage();
+    }
+    if (!fwpath || mem < 256 || tmo < 0 || resets < 0 || (shot && !fbw) || (ipath && !kpath)) return cqf_usage();
+    if ((shots != 0) != (shot_every > 0) || (shots && !fbw) || (shots && strlen(shots) > 200)) return cqf_usage();
+    if (cqf_expect && !cqf_expect[0]) return cqf_usage();
+    r = cqf_slurp(fwpath, &rom, &rom_n, 16L << 20);
+    if (r < 0) {
+        sy_eprintf("cx-qemu: firmware %s: %s\n", fwpath, strerror(-r));
+        return 2;
+    }
+    if (kpath && (r = cqf_slurp(kpath, &kern, &kn, 256L << 20)) < 0) {
+        sy_eprintf("cx-qemu: kernel %s: %s\n", kpath, strerror(-r));
+        return 2;
+    }
+    if (ipath && (r = cqf_slurp(ipath, &initrd, &in, 1024L << 20)) < 0) {
+        sy_eprintf("cx-qemu: initrd %s: %s\n", ipath, strerror(-r));
+        return 2;
+    }
+    for (k = 0; k < nnvme; k++) {
+        r = nv_open(&cqf_nv[k], nvme[k], nvme_ro[k]);
+        if (r < 0) {
+            sy_eprintf("cx-qemu: nvme %s: %s\n", nvme[k], strerror(-r));
+            while (k-- > 0) nv_close(&cqf_nv[k]);
+            return 2;
+        }
+        cqf_nv[k].unit = k;
+        cqf_nnv = k + 1;
+    }
+    if (dbg) dbg_fd = sy_open(dbg, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (c2log) cqf_c2_fd = sy_open(c2log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    end = tmo ? sy_mono_ns() + (int64_t)tmo * 1000000000LL : 0;
+    if (shots) next_shot = sy_mono_ns() + (int64_t)shot_every * 1000000000LL;
+
+    for (;;) {
+        /* one power cycle: a fresh machine around the same disk */
+        r = vmp_create_low(&cqf_pc, mem, accel, VMF_LOW_MAX_MB);
+        if (r < 0) {
+            sy_eprintf("cx-qemu: create machine: %s\n", strerror(-r));
+            break;
+        }
+        if (!nreset) {
+            sy_eprintf("cx-qemu: fw machine, accel %s, %ld MiB, firmware %ld KiB, %d nvme disk%s\n", vmp_accel_name(&cqf_pc), mem,
+                       rom_n / 1024, cqf_nnv, cqf_nnv == 1 ? "" : "s");
+            for (k = 0; k < cqf_nnv; k++)
+                sy_eprintf("cx-qemu: nvme%d %llu MiB\n", k, (unsigned long long)(cqf_nv[k].blocks >> 11));
+        }
+        cqf_pc.out_fd = 1;
+        cqf_pc.c2_sink = cqf_c2;
+        r = vmf_create(&cqf_fw, &cqf_pc, rom, rom_n);
+        if (r < 0) {
+            sy_eprintf("cx-qemu: firmware platform: %s\n", strerror(-r));
+            vmp_destroy(&cqf_pc);
+            break;
+        }
+        cqf_fw.dbg_fd = dbg_fd;
+        if (fbw) r = vmf_display(&cqf_fw, (uint32_t)fbw, (uint32_t)fbh);
+        for (k = 0; r >= 0 && k < cqf_nnv; k++) {
+            nv_power_on(&cqf_nv[k]);
+            cqf_nv[k].ud = &cqf_nv[k];
+            cqf_nv[k].mem = cqf_mem;
+            cqf_nv[k].intx = cqf_intx;
+            cqf_nv[k].msi = cqf_msi;
+            r = vmf_add_pci(&cqf_fw, &cqf_nv[k].pci, 3 + k);
+        }
+        if (r >= 0 && kern) r = vmf_set_kernel(&cqf_fw, kern, kn, initrd, in, append);
+        if (r >= 0) r = vmf_start(&cqf_fw);
+        if (r < 0) {
+            sy_eprintf("cx-qemu: set up: %s\n", strerror(-r));
+            vmf_destroy(&cqf_fw);
+            vmp_destroy(&cqf_pc);
+            break;
+        }
+        for (;;) {
+            int64_t now = sy_mono_ns();
+            long left = end ? (long)((end - now) / 1000000) : 250;
+            if (end && left <= 0) {
+                stop = VMP_STOP_TIMEOUT;
+                break;
+            }
+            stop = vmp_run(&cqf_pc, left < 250 ? left : 250);
+            if (stop != VMP_STOP_TIMEOUT || cqf_expect_hit) break;
+            if (shots && sy_mono_ns() >= next_shot) {
+                char name[256];
+                snprintf(name, sizeof name, "%s-%03ld.png", shots, ++nshot);
+                cqf_screenshot(name);
+                next_shot += (int64_t)shot_every * 1000000000LL;
+            }
+        }
+        if (shot && (stop != VMP_STOP_RESET || nreset >= resets)) {
+            int sr = cqf_screenshot(shot);
+            if (sr < 0) sy_eprintf("cx-qemu: screenshot %s: %s\n", shot, strerror(-sr));
+        }
+        if (cqf_expect_hit) {
+            sy_eprintf("\ncx-qemu: COM2 said \"%s\" (%ld exits, %ld resets)\n", cqf_expect, cqf_pc.exits, nreset);
+            rc = 0;
+        } else if (stop < 0) {
+            sy_eprintf("\ncx-qemu: run: %s\n", strerror(-stop));
+        } else if (stop == VMP_STOP_TIMEOUT) {
+            sy_eprintf("\ncx-qemu: timeout after %ld s (%ld exits, %ld resets)\n", tmo, cqf_pc.exits, nreset);
+            rc = 124;
+        } else if (stop == VMP_STOP_POWEROFF) {
+            sy_eprintf("\ncx-qemu: guest powered off: %s, %ld exits, %ld resets\n", cqf_pc.why, cqf_pc.exits, nreset);
+            rc = cqf_expect ? 1 : 0;
+        } else if (stop == VMP_STOP_RESET) {
+            sy_eprintf("\ncx-qemu: guest reset: %s, %ld exits\n", cqf_pc.why, cqf_pc.exits);
+        } else {
+            sy_eprintf("\ncx-qemu: guest stopped (%d): %s%s%s\n", stop, cqf_pc.why, cqf_pc.soft ? "; " : "",
+                       cqf_pc.soft ? vmp_soft_note(&cqf_pc) : "");
+        }
+        if (cqf_pc.whp || cqf_pc.soft) {
+            /* the full account when the guest did not get where it should, else its first line */
+            static char note[24576];
+            long nn = vmp_whp_report(&cqf_pc, note, (long)sizeof note), a = 0, b;
+            for (b = 0; b < nn; b++)
+                if (note[b] == '\n') {
+                    note[b] = 0;
+                    if (a == 0 || rc != 0) sy_eprintf("cx-qemu: %s\n", note + a);
+                    a = b + 1;
+                }
+        }
+        for (k = 0; k < cqf_nnv; k++) {
+            int e;
+            sy_eprintf("cx-qemu: nvme%d reads=%ld writes=%ld errors=%ld\n", k, cqf_nv[k].reads, cqf_nv[k].writes, cqf_nv[k].errors);
+            for (e = 0; e < cqf_nv[k].nerr; e++)
+                sy_eprintf("cx-qemu: nvme%d refused %s opcode 0x%02x nsid 0x%x cdw10 0x%x cdw11 0x%x: status 0x%x\n", k,
+                           cqf_nv[k].err[e].sqid ? "io" : "admin", cqf_nv[k].err[e].opcode, cqf_nv[k].err[e].nsid,
+                           cqf_nv[k].err[e].cdw10, cqf_nv[k].err[e].cdw11, cqf_nv[k].err[e].status);
+        }
+        {
+            static char miss[4096];
+            if (vmp_miss_report(&cqf_pc, miss, (int)sizeof miss) > 0) sy_eprintf("cx-qemu: unclaimed accesses: %s\n", miss);
+        }
+        vmf_destroy(&cqf_fw);
+        vmp_destroy(&cqf_pc);
+        if (stop != VMP_STOP_RESET || cqf_expect_hit) break;
+        if (++nreset > resets) {
+            sy_eprintf("cx-qemu: more than %ld guest resets\n", resets);
+            rc = 1;
+            break;
+        }
+    }
+    for (k = 0; k < cqf_nnv; k++) nv_close(&cqf_nv[k]);
+    if (dbg_fd >= 0) sy_close(dbg_fd);
+    if (cqf_c2_fd >= 0) sy_close(cqf_c2_fd);
+    mm_free(rom);
+    if (kern) mm_free(kern);
+    if (initrd) mm_free(initrd);
+    return rc;
+}

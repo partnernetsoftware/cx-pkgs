@@ -26,6 +26,7 @@
  *   int  vmp_fb_rgba(pc, dst) / long vmp_fb_dirty(pc)   screenshot pixels / pages changed
  *   int  vmp_run(vmp_pc *pc, long ms)       run until a stop or MS elapsed (0 = no limit)
  *   void vmp_destroy(vmp_pc *pc)
+ *   int  vmp_miss_report(const vmp_pc *pc, char *buf, int n)   ports and pages no device claimed
  *   int  vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
  *   int  vmp_snap_config(const char *dir, vmp_snapcfg *cfg)   what a restore must set up
  *   int  vmp_restore(vmp_pc *pc, const char *dir)   into a machine set up like the saved one
@@ -37,6 +38,7 @@
  * vmp_run returns a VMP_STOP_* value (>= 0) or -errno; serial output collects in pc->uart.tx
  * (vmu_tx_take) and goes to pc->out_fd as it arrives when that is >= 0. */
 #pragma cx use vm.kvm
+#pragma cx use vm.whp
 #pragma cx use vm.x86
 #pragma cx use vm.pcdev
 #pragma cx use vm.uart
@@ -60,12 +62,49 @@ enum {
 enum { VMP_LOW_MAX_MB = 3072, VMP_TICK_MS = 20, VMP_FB_SLOT = 2, VMP_MAX_VIO = 8 };
 
 /* which accelerator runs the vCPU */
-enum { VMP_ACCEL_AUTO = 0, VMP_ACCEL_KVM = 1, VMP_ACCEL_SOFT = 2 };
+enum { VMP_ACCEL_AUTO = 0, VMP_ACCEL_KVM = 1, VMP_ACCEL_SOFT = 2, VMP_ACCEL_WHP = 3 };
+
+/* WHP: how often the kicker thread brings the vCPU back for timers and host input (ms), and the
+   memory slots vmp_map remembers (a WHP range is unmapped by address and size) */
+enum { VMP_WHP_KICK_MS = 1, VMP_WHP_SLOTS = 16, VMP_WHP_AT = 12, VMP_WHP_ACC = 96,
+       VMP_WHP_N_IO = 0, VMP_WHP_N_MMIO = 1, VMP_WHP_N_KICK = 2, VMP_WHP_N_HALT = 3, VMP_WHP_N_CPUID = 4,
+       VMP_WHP_N_WINDOW = 5, VMP_WHP_N_INJECT = 6, VMP_WHP_N_MSR = 7, VMP_WHP_MSRS = 40 };
 
 /* instructions the software CPU runs between device checks */
 enum { VMP_SOFT_SLICE = 20000 };
 #define VMP_VIO_BASE 0xd8000000ULL
 #define VMP_FB_GPA 0xd0000000ULL
+
+/* Accesses that reached no device, counted per port (or per 4 KiB page for memory) and
+   direction: what a guest probed that the machine does not have. */
+enum { VMP_MISS_MAX = 48 };
+typedef struct vmp_misses {
+    uint64_t key[VMP_MISS_MAX]; /* bit 63 memory, bit 62 write, low bits port or page address */
+    uint32_t count[VMP_MISS_MAX];
+    int n;
+    long more; /* accesses not recorded because the table was full */
+} vmp_misses;
+
+/* what the WHP and software-CPU loops note down for vmp_whp_report */
+typedef struct vmp_whp_diag {
+    long whp_n[8];         /* exits by kind (VMP_WHP_N_*) */
+    long whp_vec[256];     /* interrupts injected, by vector */
+    /* where the CPU was each time the kicker stopped it: the most frequent addresses of the
+       current two-minute window and of the one before (a guest that spins shows up here) */
+    uint64_t whp_at[2][VMP_WHP_AT];
+    long whp_at_n[2][VMP_WHP_AT];
+    int64_t whp_at_t0;
+    /* the last device accesses, oldest overwritten: address, value, and how
+       (bit 0 memory not port, bit 1 write, bits 4-7 size) */
+    uint64_t whp_acc_at[VMP_WHP_ACC];
+    uint32_t whp_acc_v[VMP_WHP_ACC];
+    unsigned char whp_acc_how[VMP_WHP_ACC];
+    long whp_acc_n;
+    /* model-specific registers the hypervisor does not implement and the guest used: number,
+       reads, writes (reads give 0, writes are dropped) */
+    uint32_t whp_msr[VMP_WHP_MSRS];
+    long whp_msr_r[VMP_WHP_MSRS], whp_msr_w[VMP_WHP_MSRS];
+} vmp_whp_diag;
 
 typedef struct vmp_pc {
     vmk_sys sys;
@@ -100,28 +139,62 @@ typedef struct vmp_pc {
     int64_t t0;            /* host time of power-on (soft clock origin) */
     int soft_stop;         /* VMP_STOP_* a device asked for during the current slice */
     int ram_mapped;        /* soft: RAM is a copy-on-write file mapping (a restored snapshot) */
+    int whp;               /* 1: the Windows Hypervisor Platform runs the guest; xc is then only the
+                              instruction emulator for exits the fast MMIO decoder cannot take */
+    whp_vm wv;
+    whp_vcpu wc;
+    whp_kicker wk;
+    int whp_halted;        /* the guest is in HLT with interrupts on, waiting for one */
+    int whp_window;        /* an interrupt-window exit is requested */
+    int whp_cr8;           /* the guest's CR8 at the last exit (task priority of the user-space APIC) */
+    long whp_emulated;     /* exits finished by the instruction emulator */
+    vmp_whp_diag dg;       /* counters and traces for vmp_whp_report */
+    uint64_t whp_slot_gpa[VMP_WHP_SLOTS], whp_slot_n[VMP_WHP_SLOTS];
+    char accel_note[96];   /* why VMP_ACCEL_AUTO did not use a hardware accelerator */
+    /* A platform layered on this machine (vm.pcfw: firmware boot, PCI, ACPI) sees every port and
+       MMIO access first. ext_pio: 0 not mine, 1 handled, 2 handled and the guest asked for a
+       reset, 3 handled and the guest powered off. ext_mmio: 0 not mine, 1 handled. ext_tick runs
+       on every device tick. */
+    vmp_misses miss; /* accesses no device claimed (vmp_miss_report) */
+    int (*ext_pio)(void *ud, int port, int out, unsigned char *d, int size);
+    int (*ext_mmio)(void *ud, uint64_t a, int len, int wr, unsigned char *md);
+    void (*ext_tick)(void *ud);
+    void *ext_ud;
 } vmp_pc;
 
 /* legacy PIC lines with nothing on them in this machine */
 static const int vmp_vio_irqs[VMP_MAX_VIO] = {5, 6, 7, 9, 10, 11, 14, 15};
 
 static volatile int vmp_ticks;
+static long vmp_tick_us = VMP_TICK_MS * 1000L; /* period of the device tick under KVM */
+static int vmp_running;                        /* 1 while vmp_run owns the interval timer */
 
 static void vmp_on_alarm(int sig) {
     (void)sig;
     vmp_ticks++;
 }
 
-/* Arm a periodic SIGALRM so KVM_RUN returns (-EINTR) at least every MS milliseconds. */
-static int vmp_timer(long ms) {
+/* Arm a periodic SIGALRM so KVM_RUN returns (-EINTR) at least every US microseconds. */
+static int vmp_timer(long us) {
     long itv[4];
     int r = sy_sig_handle(14 /* SIGALRM */, vmp_on_alarm);
     if (r < 0) return r;
-    itv[0] = ms / 1000;
-    itv[1] = (ms % 1000) * 1000;
+    itv[0] = us / 1000000;
+    itv[1] = us % 1000000;
     itv[2] = itv[0];
     itv[3] = itv[1];
     return (int)sy_syscall6(38 /* setitimer, x86_64 */, 0 /* ITIMER_REAL */, (long)itv, 0, 0, 0);
+}
+
+/* Set how often devices get their tick while the vCPU runs under KVM (US microseconds, 250 ..
+   20000; a device with a fast periodic interrupt, like the RTC at 1024 Hz, asks for less than
+   the default 20 ms). The software CPU ticks devices on every slice and ignores this. */
+void vmp_tick_period(vmp_pc *pc, long us) {
+    if (us < 250) us = 250;
+    if (us > VMP_TICK_MS * 1000L) us = VMP_TICK_MS * 1000L;
+    if (us == vmp_tick_us) return;
+    vmp_tick_us = us;
+    if (pc && !pc->soft && vmp_running) vmp_timer(us);
 }
 
 static void vmp_timer_off(void) {
@@ -131,14 +204,26 @@ static void vmp_timer_off(void) {
 }
 
 static int vmp_soft_create(vmp_pc *pc, long mem_mb);
+static int vmp_whp_create(vmp_pc *pc, long mem_mb);
+void vmp_destroy(vmp_pc *pc);
+int vmp_map(vmp_pc *pc, int slot, uint64_t gpa, unsigned char *host, uint64_t n, int flags, uint64_t *dirty);
 static char vmp_note[96]; /* the software CPU's note, kept past vmp_destroy */
+static long vmp_low_max = VMP_LOW_MAX_MB; /* low-RAM cap of the machine being created */
 
 /* Create the machine with MEM_MB MiB of RAM (64 .. 1048576) and one vCPU, on ACCEL:
-   VMP_ACCEL_KVM (fail without /dev/kvm), VMP_ACCEL_SOFT (the software CPU), or VMP_ACCEL_AUTO
-   (KVM when /dev/kvm opens, the software CPU when it is missing, not accessible or not
-   supported on this host). */
-int vmp_create_accel(vmp_pc *pc, long mem_mb, int accel) {
+   VMP_ACCEL_KVM (fail without /dev/kvm), VMP_ACCEL_WHP (fail without the Windows Hypervisor
+   Platform), VMP_ACCEL_SOFT (the software CPU), or VMP_ACCEL_AUTO (KVM when /dev/kvm opens, else
+   WHP on Windows when the hypervisor runs, else the software CPU; vmp_accel_note says why). */
+int vmp_create_low(vmp_pc *pc, long mem_mb, int accel, long low_max_mb);
+
+int vmp_create_accel(vmp_pc *pc, long mem_mb, int accel) { return vmp_create_low(pc, mem_mb, accel, VMP_LOW_MAX_MB); }
+
+/* vmp_create_accel with at most LOW_MAX_MB MiB of the RAM below 4 GiB (256 .. 3072; the rest
+   goes above 4 GiB). A machine with a PCI memory window keeps the low RAM at 2048. */
+int vmp_create_low(vmp_pc *pc, long mem_mb, int accel, long low_max_mb) {
     int r;
+    if (low_max_mb < 256 || low_max_mb > VMP_LOW_MAX_MB) return -EINVAL;
+    vmp_low_max = low_max_mb;
     if (!pc || mem_mb < 64 || mem_mb > (1L << 20)) return -EINVAL;
     memset(pc, 0, sizeof *pc);
     pc->sys.fd = -1;
@@ -148,18 +233,37 @@ int vmp_create_accel(vmp_pc *pc, long mem_mb, int accel) {
     vmu_init(&pc->uart);
     vmu_init(&pc->uart2);
     if (accel == VMP_ACCEL_SOFT) return vmp_soft_create(pc, mem_mb);
+    if (accel == VMP_ACCEL_WHP) return vmp_whp_create(pc, mem_mb);
     if (!vmk_host_arch() || strcmp(vmk_host_arch(), "x86_64")) /* KVM runs only same-arch guests */
-        return accel == VMP_ACCEL_AUTO ? vmp_soft_create(pc, mem_mb) : -ENOSYS;
-    r = vmk_open(&pc->sys);
-    if (r < 0 && accel == VMP_ACCEL_AUTO && (r == -ENODEV || r == -EACCES || r == -ENOSYS || r == -EPERM || r == -ENOENT))
-        return vmp_soft_create(pc, mem_mb);
+        r = -ENOSYS;
+    else
+        r = vmk_open(&pc->sys);
+    if (r < 0 && accel == VMP_ACCEL_AUTO && (r == -ENODEV || r == -EACCES || r == -ENOSYS || r == -EPERM || r == -ENOENT)) {
+        char note[96];
+        snprintf(note, sizeof note, "no usable /dev/kvm");
+        if (whp_supported()) {
+            int w = vmp_whp_create(pc, mem_mb);
+            if (w == 0) return 0;
+            memset(pc, 0, sizeof *pc);
+            pc->sys.fd = pc->vm.fd = pc->cpu.fd = pc->out_fd = -1;
+            vmu_init(&pc->uart);
+            vmu_init(&pc->uart2);
+            if (w == -ENOSYS)
+                snprintf(note, sizeof note, "no usable Windows Hypervisor Platform: feature off or no hypervisor");
+            else
+                snprintf(note, sizeof note, "Windows Hypervisor Platform failed: %s (HRESULT 0x%08x)", strerror(-w), whp_last_hr());
+        }
+        r = vmp_soft_create(pc, mem_mb);
+        memcpy(pc->accel_note, note, sizeof note);
+        return r;
+    }
     if (r < 0) return r;
     r = vmk_vm_create(&pc->sys, &pc->vm);
     if (r < 0) goto fail;
     pc->ram_n = mem_mb << 20;
     r = vmk_mem_alloc(pc->ram_n, &pc->ram);
     if (r < 0) goto fail;
-    pc->ram_low = mem_mb > VMP_LOW_MAX_MB ? ((uint64_t)VMP_LOW_MAX_MB << 20) : (uint64_t)pc->ram_n;
+    pc->ram_low = mem_mb > vmp_low_max ? ((uint64_t)vmp_low_max << 20) : (uint64_t)pc->ram_n;
     pc->ram_high = (uint64_t)pc->ram_n - pc->ram_low;
     r = vmk_mem_slot(&pc->vm, 0, 0, pc->ram, pc->ram_low, 0);
     if (r == 0 && pc->ram_high) r = vmk_mem_slot(&pc->vm, 1, 1ULL << 32, pc->ram + pc->ram_low, pc->ram_high, 0);
@@ -178,8 +282,30 @@ fail:
 /* vmp_create_accel with VMP_ACCEL_AUTO */
 int vmp_create(vmp_pc *pc, long mem_mb) { return vmp_create_accel(pc, mem_mb, VMP_ACCEL_AUTO); }
 
-/* "kvm" or "soft" */
-const char *vmp_accel_name(const vmp_pc *pc) { return pc && pc->soft ? "soft" : "kvm"; }
+/* "kvm", "whp" or "soft" */
+const char *vmp_accel_name(const vmp_pc *pc) { return pc && pc->soft ? "soft" : pc && pc->whp ? "whp" : "kvm"; }
+
+/* Why VMP_ACCEL_AUTO ended on the software CPU ("" when it did not). */
+const char *vmp_accel_note(const vmp_pc *pc) { return pc ? pc->accel_note : ""; }
+
+/* N bytes (a multiple of 4096) of zeroed, page-aligned host memory that vmp_map can show to the
+   guest of PC on its accelerator, and their release. */
+int vmp_host_alloc(vmp_pc *pc, long n, unsigned char **p) {
+    if (!pc || !p || n <= 0) return -EINVAL;
+    if (pc->soft) {
+        *p = (unsigned char *)mm_zalloc(n);
+        return *p ? 0 : -ENOMEM;
+    }
+    if (pc->whp) return whp_mem_alloc(n, p);
+    return vmk_mem_alloc(n, p);
+}
+
+void vmp_host_free(vmp_pc *pc, unsigned char *p, long n) {
+    if (!pc || !p) return;
+    if (pc->soft) mm_free(p);
+    else if (pc->whp) whp_mem_free(p, n);
+    else vmk_unmap(p, n);
+}
 
 /* Release the vCPU, VM, RAM and /dev/kvm. */
 void vmp_destroy(vmp_pc *pc) {
@@ -196,6 +322,22 @@ void vmp_destroy(vmp_pc *pc) {
         if (pc->c2_in) free(pc->c2_in);
         pc->ram = pc->fb = 0;
         pc->fb_bits = 0;
+        pc->xc = 0;
+        pc->pd = 0;
+        pc->c2_in = 0;
+        pc->c2_in_n = pc->c2_in_at = pc->c2_in_cap = 0;
+        return;
+    }
+    if (pc->whp) {
+        whp_kicker_stop(&pc->wk);
+        whp_vcpu_close(&pc->wc);
+        whp_close(&pc->wv);
+        if (pc->ram) whp_mem_free(pc->ram, pc->ram_n);
+        if (pc->fb) whp_mem_free(pc->fb, pc->fb_n);
+        if (pc->xc) mm_free(pc->xc);
+        if (pc->pd) mm_free(pc->pd);
+        if (pc->c2_in) free(pc->c2_in);
+        pc->ram = pc->fb = 0;
         pc->xc = 0;
         pc->pd = 0;
         pc->c2_in = 0;
@@ -228,6 +370,22 @@ int vmp_fb_enable(vmp_pc *pc, uint32_t w, uint32_t h) {
         if (!pc->fb || !pc->fb_bits) return -ENOMEM;
         r = xc_ram_add(pc->xc, VMP_FB_GPA, pc->fb, (uint64_t)n, pc->fb_bits);
         if (r < 0) return r;
+        pc->fb_w = w;
+        pc->fb_h = h;
+        pc->fb_stride = w * 4;
+        pc->fb_n = n;
+        return 0;
+    }
+    if (pc->whp) {
+        r = whp_mem_alloc(n, &pc->fb);
+        if (r < 0) return r;
+        r = vmp_map(pc, VMP_FB_SLOT, VMP_FB_GPA, pc->fb, (uint64_t)n, VMK_MEM_LOG_DIRTY_PAGES, 0);
+        if (r < 0) {
+            whp_mem_free(pc->fb, n);
+            pc->fb = 0;
+            return r;
+        }
+        xc_ram_add(pc->xc, VMP_FB_GPA, pc->fb, (uint64_t)n, 0);
         pc->fb_w = w;
         pc->fb_h = h;
         pc->fb_stride = w * 4;
@@ -283,6 +441,10 @@ long vmp_fb_dirty(vmp_pc *pc) {
         memset(pc->fb_bits, 0, (size_t)words * 8);
         xc_tlb_flush(pc->xc); /* the next write to each page marks it again */
         r = 0;
+    } else if (pc->whp) {
+        r = pc->whp_slot_n[VMP_FB_SLOT]
+                ? whp_dirty(&pc->wv, pc->whp_slot_gpa[VMP_FB_SLOT], (uint64_t)pc->fb_n, vmp_bits, (uint32_t)(words * 8))
+                : 0;
     } else {
         r = vmk_dirty_log(&pc->vm, VMP_FB_SLOT, vmp_bits);
     }
@@ -299,8 +461,8 @@ long vmp_fb_dirty(vmp_pc *pc) {
 
 /* Drive legacy interrupt line IRQ to LEVEL on the in-kernel or the soft interrupt controller. */
 static void vmp_irq(vmp_pc *pc, int irq, int level) {
-    if (pc->soft) {
-        pd_set_irq(pc->pd, irq, level);
+    if (pc->soft || pc->whp) {
+        pd_set_gsi(pc->pd, irq, level);
         pc->xc->irq_pending = pd_pending(pc->pd);
         return;
     }
@@ -314,6 +476,64 @@ static unsigned char *vmp_mem(void *ud, uint64_t gpa, uint64_t n) {
     if (gpa + n <= pc->ram_low) return pc->ram + gpa;
     if (gpa >= (1ULL << 32) && gpa - (1ULL << 32) + n <= pc->ram_high) return pc->ram + pc->ram_low + (gpa - (1ULL << 32));
     return 0;
+}
+
+/* Guest-physical [GPA, GPA+N) as a host pointer, or 0 when it is not all inside RAM. */
+unsigned char *vmp_gpa(vmp_pc *pc, uint64_t gpa, uint64_t n) { return pc ? vmp_mem(pc, gpa, n) : 0; }
+
+/* Drive interrupt line GSI (0..15: the legacy lines, on the 8259 pair and the I/O APIC; 16..23:
+   I/O APIC inputs only) to LEVEL. */
+void vmp_gsi(vmp_pc *pc, int gsi, int level) {
+    if (!pc || gsi < 0 || gsi > 23) return;
+    if (pc->soft || pc->whp) {
+        pd_set_gsi(pc->pd, gsi, level);
+        pc->xc->irq_pending = pd_pending(pc->pd);
+        return;
+    }
+    vmk_irq_line(&pc->vm, gsi, level);
+}
+
+/* Deliver a message-signalled interrupt (message address ADDR, message data DATA). */
+void vmp_msi(vmp_pc *pc, uint64_t addr, uint32_t data) {
+    if (!pc) return;
+    if (pc->soft || pc->whp) {
+        pd_msi(pc->pd, addr, data);
+        pc->xc->irq_pending = pd_pending(pc->pd);
+        return;
+    }
+    vmk_msi(&pc->vm, addr, data);
+}
+
+/* Map N bytes of HOST memory (from vmp_host_alloc) at guest-physical GPA outside RAM (a firmware
+   image, a device's memory BAR). KVM and WHP: memory slot SLOT (>= 2, 2 is the framebuffer's;
+   FLAGS VMK_MEM_*, N 0 removes it). Software CPU: added once (it has no slots to move; a range
+   that must move is served through MMIO instead: -ENOTSUP when SLOT was mapped before). */
+int vmp_map(vmp_pc *pc, int slot, uint64_t gpa, unsigned char *host, uint64_t n, int flags, uint64_t *dirty) {
+    if (!pc || slot < VMP_FB_SLOT) return -EINVAL;
+    if (pc->soft) {
+        if (!n) return -ENOTSUP;
+        return xc_ram_add(pc->xc, gpa, host, n, dirty);
+    }
+    if (pc->whp) {
+        int r = 0;
+        if (slot >= VMP_WHP_SLOTS) return -EINVAL;
+        if (pc->whp_slot_n[slot]) {
+            r = whp_unmap(&pc->wv, pc->whp_slot_gpa[slot], pc->whp_slot_n[slot]);
+            pc->whp_slot_n[slot] = 0;
+        }
+        if (!n || r < 0) return r;
+        r = whp_map(&pc->wv, host, gpa, n,
+                    ((flags & VMK_MEM_READONLY) ? (WHP_MAP_R | WHP_MAP_X) : WHP_MAP_RWX) |
+                        ((flags & VMK_MEM_LOG_DIRTY_PAGES) ? WHP_MAP_DIRTY : 0));
+        if (r < 0) return r;
+        pc->whp_slot_gpa[slot] = gpa;
+        pc->whp_slot_n[slot] = n;
+        /* the instruction emulator reads the same memory, except the framebuffer, which can move:
+           an emulated instruction reaches that through the platform's MMIO path */
+        if (slot != VMP_FB_SLOT) xc_ram_add(pc->xc, gpa, host, n, 0);
+        return 0;
+    }
+    return vmk_mem_slot(&pc->vm, slot, gpa, host, n, flags);
 }
 
 static void vmp_vio_irq(void *ud, vio_dev *d, int level) {
@@ -337,12 +557,114 @@ int vmp_add_virtio(vmp_pc *pc, vio_dev *d) {
     return pc->nvio++;
 }
 
-/* vCPU register state through either backend */
+/* ---- vmk_regs / vmk_sregs <-> WHP registers ---- */
+
+/* WHP names in vmk_regs field order */
+static const uint32_t vmp_whp_gpr[18] = {WHP_RAX, WHP_RBX, WHP_RCX, WHP_RDX, WHP_RSI, WHP_RDI, WHP_RSP, WHP_RBP,
+                                         WHP_R8,  WHP_R9,  WHP_R10, WHP_R11, WHP_R12, WHP_R13, WHP_R14, WHP_R15,
+                                         WHP_RIP, WHP_RFLAGS};
+
+/* segments in vmk_sregs order (cs ds es fs gs ss tr ldt), then gdt idt cr0 cr2 cr3 cr4 cr8 efer */
+static const uint32_t vmp_whp_sreg[16] = {WHP_CS, WHP_DS, WHP_ES, WHP_FS, WHP_GS, WHP_SS, WHP_TR, WHP_LDTR,
+                                          WHP_GDTR, WHP_IDTR, WHP_CR0, WHP_CR2, WHP_CR3, WHP_CR4, WHP_CR8, WHP_EFER};
+
+static int vmp_whp_get_regs(vmp_pc *pc, vmk_regs *r) {
+    uint64_t v[36];
+    uint64_t *d = (uint64_t *)r;
+    int i, e = whp_get_regs(&pc->wc, vmp_whp_gpr, 18, v);
+    if (e) return e;
+    for (i = 0; i < 18; i++) d[i] = v[2 * i];
+    return 0;
+}
+
+static int vmp_whp_set_regs(vmp_pc *pc, const vmk_regs *r) {
+    uint64_t v[36];
+    const uint64_t *s = (const uint64_t *)r;
+    int i;
+    memset(v, 0, sizeof v);
+    for (i = 0; i < 18; i++) v[2 * i] = s[i];
+    return whp_set_regs(&pc->wc, vmp_whp_gpr, 18, v);
+}
+
+static void vmp_whp_seg_in(vmk_seg *d, const unsigned char *p) {
+    uint16_t a;
+    memset(d, 0, sizeof *d);
+    memcpy(&d->base, p, 8);
+    memcpy(&d->limit, p + 8, 4);
+    memcpy(&d->selector, p + 12, 2);
+    memcpy(&a, p + 14, 2);
+    d->type = (uint8_t)(a & 15);
+    d->s = (uint8_t)((a >> 4) & 1);
+    d->dpl = (uint8_t)((a >> 5) & 3);
+    d->present = (uint8_t)((a >> 7) & 1);
+    d->avl = (uint8_t)((a >> 12) & 1);
+    d->l = (uint8_t)((a >> 13) & 1);
+    d->db = (uint8_t)((a >> 14) & 1);
+    d->g = (uint8_t)((a >> 15) & 1);
+    d->unusable = (uint8_t)!d->present;
+}
+
+static void vmp_whp_seg_out(const vmk_seg *s, unsigned char *p) {
+    whp_seg w;
+    w.base = s->base;
+    w.limit = s->limit;
+    w.selector = s->selector;
+    w.attr = (uint16_t)((s->type & 15) | ((s->s & 1) << 4) | ((s->dpl & 3) << 5) | ((s->present & 1) << 7) |
+                        ((s->avl & 1) << 12) | ((s->l & 1) << 13) | ((s->db & 1) << 14) | ((s->g & 1) << 15));
+    if (s->unusable) w.attr = 0;
+    whp_seg_pack(&w, p);
+}
+
+static int vmp_whp_get_sregs(vmp_pc *pc, vmk_sregs *s) {
+    uint64_t v[32];
+    unsigned char *b = (unsigned char *)v;
+    vmk_seg *seg = &s->cs;
+    uint16_t lim;
+    int i, e = whp_get_regs(&pc->wc, vmp_whp_sreg, 16, v);
+    if (e) return e;
+    memset(s, 0, sizeof *s);
+    for (i = 0; i < 8; i++) vmp_whp_seg_in(&seg[i], b + 16 * i);
+    memcpy(&lim, b + 16 * 8 + 6, 2);
+    s->gdt.limit = lim;
+    memcpy(&s->gdt.base, b + 16 * 8 + 8, 8);
+    memcpy(&lim, b + 16 * 9 + 6, 2);
+    s->idt.limit = lim;
+    memcpy(&s->idt.base, b + 16 * 9 + 8, 8);
+    s->cr0 = v[20];
+    s->cr2 = v[22];
+    s->cr3 = v[24];
+    s->cr4 = v[26];
+    s->cr8 = v[28];
+    s->efer = v[30];
+    s->apic_base = 0xfee00900ULL; /* the APIC is vm.pcdev's, at its power-on base */
+    return 0;
+}
+
+static int vmp_whp_set_sregs(vmp_pc *pc, const vmk_sregs *s) {
+    uint64_t v[32];
+    unsigned char *b = (unsigned char *)v;
+    const vmk_seg *seg = &s->cs;
+    int i;
+    memset(v, 0, sizeof v);
+    for (i = 0; i < 8; i++) vmp_whp_seg_out(&seg[i], b + 16 * i);
+    whp_table_pack(s->gdt.limit, s->gdt.base, b + 16 * 8);
+    whp_table_pack(s->idt.limit, s->idt.base, b + 16 * 9);
+    v[20] = s->cr0;
+    v[22] = s->cr2;
+    v[24] = s->cr3;
+    v[26] = s->cr4;
+    v[28] = s->cr8;
+    v[30] = s->efer;
+    return whp_set_regs(&pc->wc, vmp_whp_sreg, 16, v);
+}
+
+/* vCPU register state through any backend */
 int vmp_get_regs(vmp_pc *pc, vmk_regs *r) {
     if (pc->soft) {
         xc_get_regs(pc->xc, r);
         return 0;
     }
+    if (pc->whp) return vmp_whp_get_regs(pc, r);
     return vmk_get_regs(&pc->cpu, r);
 }
 
@@ -351,6 +673,7 @@ int vmp_set_regs(vmp_pc *pc, const vmk_regs *r) {
         xc_set_regs(pc->xc, r);
         return 0;
     }
+    if (pc->whp) return vmp_whp_set_regs(pc, r);
     return vmk_set_regs(&pc->cpu, r);
 }
 
@@ -359,6 +682,7 @@ int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s) {
         xc_get_sregs(pc->xc, s);
         return 0;
     }
+    if (pc->whp) return vmp_whp_get_sregs(pc, s);
     return vmk_get_sregs(&pc->cpu, s);
 }
 
@@ -367,6 +691,7 @@ int vmp_set_sregs(vmp_pc *pc, const vmk_sregs *s) {
         xc_set_sregs(pc->xc, s);
         return 0;
     }
+    if (pc->whp) return vmp_whp_set_sregs(pc, s);
     return vmk_set_sregs(&pc->cpu, s);
 }
 
@@ -522,12 +847,50 @@ static void vmp_vio_poll(vmp_pc *pc) {
     int i;
     for (i = 0; i < pc->nvio; i++)
         if (pc->vio[i]->poll) pc->vio[i]->poll(pc->vio[i]);
+    if (pc->ext_tick) pc->ext_tick(pc->ext_ud);
 }
 
-/* One port access of SIZE bytes. Returns 1 when the guest asked for a reset. */
+/* One port access of SIZE bytes. Returns 1 when the guest asked for a reset, 2 for power off. */
+static void vmp_miss(vmp_pc *pc, uint64_t key) {
+    vmp_misses *m = &pc->miss;
+    int i;
+    for (i = 0; i < m->n; i++) {
+        if (m->key[i] == key) {
+            m->count[i]++;
+            return;
+        }
+    }
+    if (m->n >= VMP_MISS_MAX) {
+        m->more++;
+        return;
+    }
+    m->key[m->n] = key;
+    m->count[m->n++] = 1;
+}
+
+/* Write the unclaimed accesses as text into BUF ("in 0x61 x3, out 0x80 x120, read 0xfed00000
+   x2 ..."); "" when there were none. Returns the length. */
+int vmp_miss_report(const vmp_pc *pc, char *buf, int n) {
+    int i, k = 0;
+    if (!pc || !buf || n < 1) return 0;
+    buf[0] = 0;
+    for (i = 0; i < pc->miss.n && k < n - 48; i++) {
+        uint64_t key = pc->miss.key[i];
+        const char *what = (key >> 63) ? ((key >> 62) & 1 ? "write" : "read") : ((key >> 62) & 1 ? "out" : "in");
+        k += snprintf(buf + k, (size_t)(n - k), "%s%s 0x%llx x%u", i ? ", " : "", what,
+                      (unsigned long long)(key & 0x3fffffffffffffffULL), pc->miss.count[i]);
+    }
+    if (pc->miss.more && k < n - 32) k += snprintf(buf + k, (size_t)(n - k), ", and %ld more", pc->miss.more);
+    return k;
+}
+
 static int vmp_pio(vmp_pc *pc, int port, int out, unsigned char *d, int size) {
     uint32_t v = 0;
     int i;
+    if (pc->ext_pio) {
+        int e = pc->ext_pio(pc->ext_ud, port, out, d, size);
+        if (e) return e - 1;
+    }
     if (out) {
         for (i = 0; i < size; i++) v |= (uint32_t)d[i] << (8 * i);
     }
@@ -582,6 +945,7 @@ static int vmp_pio(vmp_pc *pc, int port, int out, unsigned char *d, int size) {
         else for (i = 0; i < 4; i++) d[i] = (unsigned char)(pc->pci_addr >> (8 * i));
         return 0;
     }
+    vmp_miss(pc, (uint64_t)port | (out ? 1ULL << 62 : 0));
     if (!out) memset(d, 0xff, (size_t)size); /* nothing there: open bus */
     return 0;
 }
@@ -590,6 +954,7 @@ static int vmp_pio(vmp_pc *pc, int port, int out, unsigned char *d, int size) {
 static void vmp_mmio(vmp_pc *pc, uint64_t a, int len, int wr, unsigned char *md) {
     uint64_t slot = (a - VMP_VIO_BASE) / 4096;
     int k;
+    if (pc->ext_mmio && pc->ext_mmio(pc->ext_ud, a, len, wr, md)) return;
     if (a >= VMP_VIO_BASE && slot < (uint64_t)pc->nvio && len >= 1 && len <= 4) {
         vio_dev *vd = pc->vio[slot];
         uint32_t off = (uint32_t)((a - VMP_VIO_BASE) % 4096), v = 0;
@@ -600,14 +965,20 @@ static void vmp_mmio(vmp_pc *pc, uint64_t a, int len, int wr, unsigned char *md)
             v = vio_mmio_read(vd, off, len);
             for (k = 0; k < len; k++) md[k] = (unsigned char)(v >> (8 * k));
         }
-    } else if (!wr) {
-        memset(md, 0xff, (size_t)(len > 8 ? 8 : len)); /* nothing there: open bus */
+    } else {
+        vmp_miss(pc, (a & ~0xfffULL & 0x3fffffffffffffffULL) | (1ULL << 63) | (wr ? 1ULL << 62 : 0));
+        if (!wr) memset(md, 0xff, (size_t)(len > 8 ? 8 : len)); /* nothing there: open bus */
     }
 }
 
 static int vmp_stop(vmp_pc *pc, int code, const char *what, uint64_t detail) {
     if (pc->soft) {
         snprintf(pc->why, sizeof pc->why, "%s (soft, detail 0x%llx)", what, (unsigned long long)detail);
+        return code;
+    }
+    if (pc->whp) {
+        snprintf(pc->why, sizeof pc->why, "%s (whp exit 0x%x, rip 0x%llx, detail 0x%llx)", what,
+                 whp_exit_reason(&pc->wc), (unsigned long long)whp_exit_rip(&pc->wc), (unsigned long long)detail);
         return code;
     }
     snprintf(pc->why, sizeof pc->why, "%s (exit %d, detail 0x%llx)", what, vmk_exit_reason(&pc->cpu),
@@ -619,7 +990,15 @@ static int vmp_stop(vmp_pc *pc, int code, const char *what, uint64_t detail) {
 
 static int64_t vmp_soft_now(vmp_pc *pc) { return sy_mono_ns() - pc->t0; }
 
-static int vmp_soft_io(void *ud, int port, int size, int out, uint32_t *val) {
+/* Remember one device access for the report. */
+static void vmp_acc_note(vmp_pc *pc, uint64_t at, uint32_t v, int how) {
+    long i = pc->dg.whp_acc_n++ % VMP_WHP_ACC;
+    pc->dg.whp_acc_at[i] = at;
+    pc->dg.whp_acc_v[i] = v;
+    pc->dg.whp_acc_how[i] = (unsigned char)how;
+}
+
+static int vmp_soft_io0(void *ud, int port, int size, int out, uint32_t *val) {
     vmp_pc *pc = (vmp_pc *)ud;
     unsigned char d[4];
     int i;
@@ -628,9 +1007,10 @@ static int vmp_soft_io(void *ud, int port, int size, int out, uint32_t *val) {
         return 0;
     }
     for (i = 0; i < 4; i++) d[i] = (unsigned char)(*val >> (8 * i));
-    if (vmp_pio(pc, port, out, d, size)) {
-        pc->soft_stop = VMP_STOP_RESET;
-        snprintf(pc->why, sizeof pc->why, "guest reset (soft, port 0x%x)", port);
+    i = vmp_pio(pc, port, out, d, size);
+    if (i) {
+        pc->soft_stop = i == 2 ? VMP_STOP_POWEROFF : VMP_STOP_RESET;
+        snprintf(pc->why, sizeof pc->why, "guest %s (%s, port 0x%x)", i == 2 ? "power off" : "reset", vmp_accel_name(pc), port);
         return 1;
     }
     if (!out) {
@@ -641,13 +1021,32 @@ static int vmp_soft_io(void *ud, int port, int size, int out, uint32_t *val) {
     return 0;
 }
 
+/* the port access of the software CPU and of WHP, remembered for the report */
+static int vmp_soft_io(void *ud, int port, int size, int out, uint32_t *val) {
+    int r = vmp_soft_io0(ud, port, size, out, val);
+    vmp_acc_note((vmp_pc *)ud, (uint64_t)port, *val, (out ? 2 : 0) | (size << 4));
+    return r;
+}
+
+static int vmp_soft_mmio0(void *ud, uint64_t pa, int len, int wr, uint64_t *val);
 static int vmp_soft_mmio(void *ud, uint64_t pa, int len, int wr, uint64_t *val) {
+    int r = vmp_soft_mmio0(ud, pa, len, wr, val);
+    vmp_acc_note((vmp_pc *)ud, pa, (uint32_t)*val, 1 | (wr ? 2 : 0) | (len << 4));
+    return r;
+}
+
+static int vmp_soft_mmio0(void *ud, uint64_t pa, int len, int wr, uint64_t *val) {
     vmp_pc *pc = (vmp_pc *)ud;
     uint64_t apic = pc->xc->apic_base & ~0xfffULL;
     unsigned char d[8];
     int i;
     if ((pc->xc->apic_base & 0x800) && pa >= apic && pa < apic + 4096) {
         pd_apic_mmio(pc->pd, pa - apic, len, wr, val, vmp_soft_now(pc));
+        pc->xc->irq_pending = pd_pending(pc->pd);
+        return 0;
+    }
+    if (pa >= 0xfec00000ULL && pa < 0xfec01000ULL) {
+        pd_ioapic_mmio(pc->pd, pa - 0xfec00000ULL, len, wr, val);
         pc->xc->irq_pending = pd_pending(pc->pd);
         return 0;
     }
@@ -690,7 +1089,7 @@ static int vmp_soft_create(vmp_pc *pc, long mem_mb) {
         vmp_destroy(pc);
         return -ENOMEM;
     }
-    pc->ram_low = mem_mb > VMP_LOW_MAX_MB ? ((uint64_t)VMP_LOW_MAX_MB << 20) : (uint64_t)pc->ram_n;
+    pc->ram_low = mem_mb > vmp_low_max ? ((uint64_t)vmp_low_max << 20) : (uint64_t)pc->ram_n;
     pc->ram_high = (uint64_t)pc->ram_n - pc->ram_low;
     xc_init(pc->xc);
     pc->xc->ud = pc;
@@ -748,13 +1147,472 @@ const char *vmp_soft_note(const vmp_pc *pc) {
     return pc->xc ? pc->xc->why : vmp_note;
 }
 
+/* ---- Windows Hypervisor Platform backend: the CPU in hardware; the PIC, PIT, I/O APIC and local
+   APIC are vm.pcdev's in user space (the partition has no hypervisor APIC), interrupts are
+   injected by the run loop, and a kicker thread brings the vCPU back every VMP_WHP_KICK_MS for
+   timers and host input. Device access goes through the same callbacks as on the software CPU
+   (vmp_soft_io, vmp_soft_mmio). An exit the fast MMIO decoder cannot finish (string port I/O,
+   an instruction other than a plain move, anything outside long mode) is finished by vm.x86:
+   the vCPU's registers go into pc->xc, it runs that one instruction against the same memory and
+   devices, and the registers go back. ---- */
+
+/* CPUID leaves the loop adjusts: 1 (APIC present; no x2APIC or TSC-deadline, which vm.pcdev does not
+   model) and 0x40000000 (no hypervisor interface: the partition has no synthetic MSRs set up) */
+static const uint32_t vmp_whp_leaves[8] = {1, 0x40000000, 0x40000001, 0x40000002, 0x40000003, 0x40000004, 0x40000005, 0x40000006};
+
+static int vmp_whp_create(vmp_pc *pc, long mem_mb) {
+    int r;
+    pc->whp = 1;
+    pc->t0 = sy_mono_ns();
+    pc->ram_n = mem_mb << 20;
+    pc->xc = (xc_cpu *)mm_zalloc((long)sizeof(xc_cpu));
+    pc->pd = (pd_chips *)mm_zalloc((long)sizeof(pd_chips));
+    if (!pc->xc || !pc->pd) {
+        vmp_destroy(pc);
+        return -ENOMEM;
+    }
+    xc_init(pc->xc);
+    pc->xc->ud = pc;
+    pc->xc->io = vmp_soft_io;
+    pc->xc->mmio = vmp_soft_mmio;
+    pc->xc->intr = vmp_soft_intr;
+    pc->xc->tsc = vmp_soft_tsc;
+    pc->xc->apic_base_wr = vmp_soft_apic_base;
+    pd_init(pc->pd, 0);
+    r = whp_open_exits(&pc->wv, 1, 0, vmp_whp_leaves, 8, 1);
+    if (r < 0) goto fail;
+    r = whp_mem_alloc(pc->ram_n, &pc->ram);
+    if (r < 0) goto fail;
+    pc->ram_low = mem_mb > vmp_low_max ? ((uint64_t)vmp_low_max << 20) : (uint64_t)pc->ram_n;
+    pc->ram_high = (uint64_t)pc->ram_n - pc->ram_low;
+    r = whp_map(&pc->wv, pc->ram, 0, pc->ram_low, WHP_MAP_RWX);
+    if (r == 0 && pc->ram_high) r = whp_map(&pc->wv, pc->ram + pc->ram_low, 1ULL << 32, pc->ram_high, WHP_MAP_RWX);
+    if (r == 0) r = xc_ram_add(pc->xc, 0, pc->ram, pc->ram_low, 0);
+    if (r == 0 && pc->ram_high) r = xc_ram_add(pc->xc, 1ULL << 32, pc->ram + pc->ram_low, pc->ram_high, 0);
+    if (r < 0) goto fail;
+    r = whp_vcpu_create(&pc->wv, 0, &pc->wc);
+    if (r < 0) goto fail;
+    pc->cmos[0x0a] = 0x26;
+    pc->cmos[0x0b] = 0x02;
+    pc->cmos[0x0d] = 0x80;
+    return 0;
+fail:
+    vmp_destroy(pc);
+    return r;
+}
+
+/* Finish the instruction at the exit with vm.x86. 0, or a VMP_STOP_* value (> 0) to stop with,
+   or -1 with pc->why set. */
+static int vmp_whp_emulate(vmp_pc *pc, const char *what) {
+    xc_cpu *x = pc->xc;
+    vmk_regs r;
+    vmk_sregs s;
+    int e;
+    if (vmp_whp_get_regs(pc, &r) < 0 || vmp_whp_get_sregs(pc, &s) < 0) {
+        snprintf(pc->why, sizeof pc->why, "%s: cannot read the vCPU registers (HRESULT 0x%08x)", what, whp_last_hr());
+        return -1;
+    }
+    xc_set_sregs(x, &s);
+    xc_set_regs(x, &r);
+    xc_tlb_flush(x); /* the guest's page tables changed behind the emulator */
+    x->irq_pending = 0;
+    x->shadow = 0;
+    x->why[0] = 0;
+    pc->soft_stop = -1;
+    e = xc_run(x, 1);
+    pc->whp_emulated++;
+    if (e == XC_RUN_STOP && pc->soft_stop >= 0) return pc->soft_stop ? pc->soft_stop : VMP_STOP_ERROR;
+    if (e == XC_RUN_SHUTDOWN) {
+        snprintf(pc->why, sizeof pc->why, "%s at rip 0x%llx: the emulator stopped: %s", what, (unsigned long long)r.rip,
+                 x->why[0] ? x->why : "triple fault");
+        return -1;
+    }
+    if (x->cr2 != s.cr2 || x->seg[XC_CS].sel != s.cs.selector) {
+        /* it raised an exception (a page that is not present, say): only the general registers
+           go back to the vCPU, so that cannot be carried over */
+        snprintf(pc->why, sizeof pc->why, "%s at rip 0x%llx: the emulated instruction faulted (cr2 0x%llx)", what,
+                 (unsigned long long)r.rip, (unsigned long long)x->cr2);
+        return -1;
+    }
+    xc_get_regs(x, &r);
+    if (vmp_whp_set_regs(pc, &r) < 0) {
+        snprintf(pc->why, sizeof pc->why, "%s: cannot write the vCPU registers (HRESULT 0x%08x)", what, whp_last_hr());
+        return -1;
+    }
+    return 0;
+}
+
+/* Port exit (not a string instruction): 0, a VMP_STOP_* value, or -1. */
+static int vmp_whp_io(vmp_pc *pc) {
+    whp_vcpu *c = &pc->wc;
+    int port = whp_io_port(c), size = whp_io_size(c), out = whp_io_write(c);
+    uint32_t val = out ? (uint32_t)whp_io_rax(c) : 0;
+    if (size != 1 && size != 2 && size != 4) size = 1;
+    pc->soft_stop = -1;
+    if (vmp_soft_io(pc, port, size, out, &val)) return pc->soft_stop > 0 ? pc->soft_stop : VMP_STOP_RESET;
+    if (whp_io_done(c, val) < 0) {
+        snprintf(pc->why, sizeof pc->why, "port 0x%x: cannot finish the access (HRESULT 0x%08x)", port, whp_last_hr());
+        return -1;
+    }
+    return 0;
+}
+
+/* Memory exit outside RAM: a plain move in long mode is decoded here, anything else emulated. */
+static int vmp_whp_mmio(vmp_pc *pc) {
+    whp_vcpu *c = &pc->wc;
+    const unsigned char *insn;
+    int n = whp_mem_insn(c, &insn);
+    uint64_t v = 0;
+    whp_mmio m;
+    if (!whp_exit_long(c) || n <= 0 || whp_mmio_decode(insn, n, &m) < 0) return vmp_whp_emulate(pc, "mmio");
+    if (m.write && whp_mmio_store_value(c, &m, &v) < 0) return vmp_whp_emulate(pc, "mmio");
+    vmp_soft_mmio(pc, whp_mem_gpa(c), m.size, m.write, &v);
+    if (whp_mmio_done(c, &m, v) < 0) {
+        snprintf(pc->why, sizeof pc->why, "mmio at 0x%llx: cannot finish the access (HRESULT 0x%08x)",
+                 (unsigned long long)whp_mem_gpa(c), whp_last_hr());
+        return -1;
+    }
+    return 0;
+}
+
+static int vmp_whp_cpuid(vmp_pc *pc) {
+    whp_vcpu *c = &pc->wc;
+    uint32_t leaf, sub, v[4];
+    whp_cpuid_in(c, &leaf, &sub);
+    whp_cpuid_default(c, v);
+    if (leaf == 1) {
+        v[2] &= ~((1u << 21) | (1u << 24)); /* ecx: x2APIC, TSC-deadline */
+        v[3] |= 1u << 9;                    /* edx: APIC */
+    } else if (leaf >= 0x40000000 && leaf <= 0x40000006) {
+        /* the whole hypervisor range reads as empty: a guest that looked past the first leaf
+           would find Hyper-V's interface there and use synthetic devices this machine lacks */
+        v[0] = v[1] = v[2] = v[3] = 0;
+    }
+    return whp_cpuid_done(c, v);
+}
+
+/* Count one kick that found the CPU at RIP (the most frequent addresses of a window stay). */
+static void vmp_whp_sample(vmp_pc *pc, uint64_t rip, int64_t now) {
+    int i, low = 0;
+    if (now - pc->dg.whp_at_t0 > 120000000000LL) {
+        memcpy(pc->dg.whp_at[1], pc->dg.whp_at[0], sizeof pc->dg.whp_at[0]);
+        memcpy(pc->dg.whp_at_n[1], pc->dg.whp_at_n[0], sizeof pc->dg.whp_at_n[0]);
+        memset(pc->dg.whp_at_n[0], 0, sizeof pc->dg.whp_at_n[0]);
+        pc->dg.whp_at_t0 = now;
+    }
+    for (i = 0; i < VMP_WHP_AT; i++) {
+        if (pc->dg.whp_at_n[0][i] && pc->dg.whp_at[0][i] == rip) {
+            pc->dg.whp_at_n[0][i]++;
+            return;
+        }
+        if (pc->dg.whp_at_n[0][i] < pc->dg.whp_at_n[0][low]) low = i;
+    }
+    /* a new address takes the least used place and inherits its count, so an address that
+       comes often cannot be kept out by many that come once */
+    pc->dg.whp_at[0][low] = rip;
+    pc->dg.whp_at_n[0][low]++;
+}
+
+/* Guest-virtual VA through the guest's 4-level page tables at CR3: the host pointer to N bytes
+   inside one page, or 0. */
+static unsigned char *vmp_whp_va(vmp_pc *pc, uint64_t cr3, uint64_t va, uint64_t n) {
+    uint64_t t = cr3 & 0x000ffffffffff000ULL, e = 0;
+    int lvl;
+    for (lvl = 3; lvl >= 0; lvl--) {
+        unsigned char *p = vmp_mem(pc, t + 8 * ((va >> (12 + 9 * lvl)) & 0x1ff), 8);
+        uint64_t span = 1ULL << (12 + 9 * lvl);
+        if (!p) return 0;
+        memcpy(&e, p, 8);
+        if (!(e & 1)) return 0;
+        t = e & 0x000ffffffffff000ULL;
+        if (lvl == 0 || (lvl < 3 && (e & 0x80))) {
+            uint64_t off = va & (span - 1);
+            if ((off & 0xfff) + n > 0x1000) return 0;
+            return vmp_mem(pc, (t & ~(span - 1)) + off, n);
+        }
+    }
+    return 0;
+}
+
+static long vmp_whp_hex(char *buf, long n, long at, const unsigned char *p, int count) {
+    int i;
+    for (i = 0; i < count && at < n - 3; i++) at += snprintf(buf + at, (size_t)(n - at), "%02x", p[i]);
+    return at;
+}
+
+/* Describe the WHP run for a report: exits by kind, interrupts injected, the CPU's registers,
+   the code and stack it is at, and where the kicker found it lately. Lines end in a newline;
+   returns the length written to BUF (N bytes). Call while the vCPU is not running. */
+long vmp_whp_report(vmp_pc *pc, char *buf, long n) {
+    long at = 0;
+    vmk_regs r;
+    vmk_sregs s;
+    int i, w, k, have = 0;
+    if (!pc || (!pc->whp && !pc->soft) || n < 2) return 0;
+    buf[0] = 0;
+    if (pc->soft) at += snprintf(buf + at, (size_t)(n - at), "soft: %ld instructions\n", pc->xc->icount);
+    if (pc->whp) at += snprintf(buf + at, (size_t)(n - at), "whp: %ld exits finished by the instruction emulator\n", pc->whp_emulated);
+    if (pc->whp) at += snprintf(buf + at, (size_t)(n - at),
+                   "whp: exits: port %ld, memory %ld, kick %ld, hlt %ld, cpuid %ld, msr %ld, interrupt window %ld; %ld interrupts injected\n",
+                   pc->dg.whp_n[VMP_WHP_N_IO], pc->dg.whp_n[VMP_WHP_N_MMIO], pc->dg.whp_n[VMP_WHP_N_KICK], pc->dg.whp_n[VMP_WHP_N_HALT],
+                   pc->dg.whp_n[VMP_WHP_N_CPUID], pc->dg.whp_n[VMP_WHP_N_MSR], pc->dg.whp_n[VMP_WHP_N_WINDOW], pc->dg.whp_n[VMP_WHP_N_INJECT]);
+    if (pc->whp && pc->dg.whp_n[VMP_WHP_N_MSR] && at < n - 80) {
+        at += snprintf(buf + at, (size_t)(n - at), "whp: msrs the hypervisor lacks (reads give 0, writes dropped):");
+        for (i = 0; i < VMP_WHP_MSRS && at < n - 60; i++)
+            if (pc->dg.whp_msr_r[i] || pc->dg.whp_msr_w[i])
+                at += snprintf(buf + at, (size_t)(n - at), " %x r%ld w%ld", pc->dg.whp_msr[i], pc->dg.whp_msr_r[i], pc->dg.whp_msr_w[i]);
+        at += snprintf(buf + at, (size_t)(n - at), "\n");
+    }
+    if (pc->whp && at < n - 80) {
+        at += snprintf(buf + at, (size_t)(n - at), "whp: vectors:");
+        for (i = 0, k = 0; i < 256 && k < 12 && at < n - 40; i++)
+            if (pc->dg.whp_vec[i]) {
+                at += snprintf(buf + at, (size_t)(n - at), " 0x%02x x%ld", i, pc->dg.whp_vec[i]);
+                k++;
+            }
+        at += snprintf(buf + at, (size_t)(n - at), "%s\n", k ? "" : " none");
+    }
+    if (at < n - 200) at += pd_note(pc->pd, buf + at, n - at, sy_mono_ns() - pc->t0);
+    if (pc->soft) {
+        xc_get_regs(pc->xc, &r);
+        xc_get_sregs(pc->xc, &s);
+        have = 1;
+    } else {
+        have = vmp_whp_get_regs(pc, &r) == 0 && vmp_whp_get_sregs(pc, &s) == 0;
+    }
+    if (at < n - 400 && have) {
+        unsigned char *p;
+        at += snprintf(buf + at, (size_t)(n - at),
+                       "cpu: rip %llx cs %x rflags %llx rsp %llx cr0 %llx cr3 %llx cr4 %llx cr8 %llx efer %llx%s\n",
+                       (unsigned long long)r.rip, (unsigned)s.cs.selector, (unsigned long long)r.rflags, (unsigned long long)r.rsp,
+                       (unsigned long long)s.cr0, (unsigned long long)s.cr3, (unsigned long long)s.cr4, (unsigned long long)s.cr8,
+                       (unsigned long long)s.efer, pc->whp_halted ? ", in hlt" : "");
+        at += snprintf(buf + at, (size_t)(n - at), "cpu: rax %llx rbx %llx rcx %llx rdx %llx rsi %llx rdi %llx r8 %llx r9 %llx\n",
+                       (unsigned long long)r.rax, (unsigned long long)r.rbx, (unsigned long long)r.rcx, (unsigned long long)r.rdx,
+                       (unsigned long long)r.rsi, (unsigned long long)r.rdi, (unsigned long long)r.r8, (unsigned long long)r.r9);
+        at += snprintf(buf + at, (size_t)(n - at), "cpu: r10 %llx r11 %llx r12 %llx r13 %llx r14 %llx r15 %llx rbp %llx\n",
+                       (unsigned long long)r.r10, (unsigned long long)r.r11, (unsigned long long)r.r12, (unsigned long long)r.r13,
+                       (unsigned long long)r.r14, (unsigned long long)r.r15, (unsigned long long)r.rbp);
+        if ((s.efer & 0x400) && at < n - 300) {
+            for (w = -1; w <= 1 && at < n - 120; w++) {
+                uint64_t va = (r.rip & ~31ULL) + (uint64_t)(32 * w);
+                p = vmp_whp_va(pc, s.cr3, va, 32);
+                if (!p) continue;
+                at += snprintf(buf + at, (size_t)(n - at), "cpu: code %llx: ", (unsigned long long)va);
+                at = vmp_whp_hex(buf, n, at, p, 32);
+                at += snprintf(buf + at, (size_t)(n - at), "\n");
+            }
+            /* the stack, and the code before each word of it that points near the code being
+               run: the callers, with the arguments they loaded just before their calls */
+            k = 0;
+            for (w = 0; w < 10 && at < n - 400; w++) {
+                uint64_t sp = (r.rsp & ~7ULL) + (uint64_t)(128 * w);
+                p = (sp & 0xfff) + 128 <= 0x1000 ? vmp_whp_va(pc, s.cr3, sp, 128) : 0;
+                if (!p) break;
+                at += snprintf(buf + at, (size_t)(n - at), "cpu: stack %llx:", (unsigned long long)sp);
+                for (i = 0; i < 16; i++) {
+                    uint64_t q;
+                    memcpy(&q, p + 8 * i, 8);
+                    at += snprintf(buf + at, (size_t)(n - at), " %llx", (unsigned long long)q);
+                }
+                at += snprintf(buf + at, (size_t)(n - at), "\n");
+            }
+            for (w = 0; w < 10 && k < 12 && at < n - 200; w++) {
+                uint64_t sp = (r.rsp & ~7ULL) + (uint64_t)(128 * w);
+                p = (sp & 0xfff) + 128 <= 0x1000 ? vmp_whp_va(pc, s.cr3, sp, 128) : 0;
+                if (!p) break;
+                for (i = 0; i < 16 && k < 12 && at < n - 200; i++) {
+                    uint64_t q;
+                    unsigned char *c;
+                    memcpy(&q, p + 8 * i, 8);
+                    if ((q >> 28) != (r.rip >> 28) || (q & 0xfff) < 40 || (q & 0xfff) > 0xff0) continue;
+                    c = vmp_whp_va(pc, s.cr3, q - 40, 48);
+                    if (!c || (c[35] != 0xe8 && !(c[34] == 0xff && c[35] == 0x15))) continue; /* a return address follows a call */
+                    at += snprintf(buf + at, (size_t)(n - at), "cpu: caller %llx, code from %llx: ", (unsigned long long)q,
+                                   (unsigned long long)(q - 40));
+                    at = vmp_whp_hex(buf, n, at, c, 48);
+                    at += snprintf(buf + at, (size_t)(n - at), "\n");
+                    k++;
+                }
+            }
+        }
+    }
+    if (pc->dg.whp_acc_n && at < n - 200) {
+        long first = pc->dg.whp_acc_n > VMP_WHP_ACC ? pc->dg.whp_acc_n - VMP_WHP_ACC : 0, j;
+        at += snprintf(buf + at, (size_t)(n - at), "last device accesses (i/o port in/out, r/w memory):");
+        for (j = first; j < pc->dg.whp_acc_n && at < n - 40; j++) {
+            int how = pc->dg.whp_acc_how[j % VMP_WHP_ACC];
+            at += snprintf(buf + at, (size_t)(n - at), " %c%llx=%x", (how & 1) ? ((how & 2) ? 'w' : 'r') : ((how & 2) ? 'o' : 'i'),
+                           (unsigned long long)pc->dg.whp_acc_at[j % VMP_WHP_ACC], pc->dg.whp_acc_v[j % VMP_WHP_ACC]);
+        }
+        at += snprintf(buf + at, (size_t)(n - at), "\n");
+    }
+    for (w = 0; w < 2 && pc->whp && at < n - 100; w++) {
+        at += snprintf(buf + at, (size_t)(n - at), "whp: kicks found the cpu at (%s):", w ? "two minutes before" : "last two minutes");
+        for (i = 0, k = 0; i < VMP_WHP_AT && at < n - 40; i++)
+            if (pc->dg.whp_at_n[w][i]) {
+                at += snprintf(buf + at, (size_t)(n - at), " %llx x%ld", (unsigned long long)pc->dg.whp_at[w][i], pc->dg.whp_at_n[w][i]);
+                k++;
+            }
+        at += snprintf(buf + at, (size_t)(n - at), "%s\n", k ? "" : " nowhere");
+    }
+    return at;
+}
+
+/* Inject the highest pending interrupt when the guest can take it, else ask to hear when it can. */
+static void vmp_whp_deliver(vmp_pc *pc) {
+    whp_vcpu *c = &pc->wc;
+    if (!pd_pending(pc->pd)) return;
+    if (whp_irq_open(c)) {
+        int v = pd_ack(pc->pd);
+        if (v >= 0) {
+            whp_inject(c, v);
+            pc->dg.whp_n[VMP_WHP_N_INJECT]++;
+            pc->dg.whp_vec[v & 0xff]++;
+        }
+        return;
+    }
+    if (!pc->whp_window && whp_irq_window(c, 1) == 0) pc->whp_window = 1;
+}
+
+static int vmp_run_whp(vmp_pc *pc, long ms) {
+    int64_t end = ms > 0 ? sy_mono_ns() + (int64_t)ms * 1000000 : 0, polled = 0;
+    whp_vcpu *c = &pc->wc;
+    int rc = VMP_STOP_TIMEOUT, r;
+    pc->why[0] = 0;
+    r = whp_kicker_start(&pc->wk, c, VMP_WHP_KICK_MS);
+    if (r < 0) return r;
+    for (;;) {
+        int64_t now = sy_mono_ns();
+        uint32_t reason;
+        if (end && now >= end) break;
+        pd_tick(pc->pd, now - pc->t0);
+        if (now - polled >= 1000000) { /* host side of the devices, once a millisecond */
+            polled = now;
+            vmp_uart_sync(pc);
+            vmp_vio_poll(pc);
+        }
+        if (pc->whp_halted) {
+            if (!pd_pending(pc->pd)) {
+                int64_t nx = pd_next_event(pc->pd, now - pc->t0);
+                if (nx < 0 || nx > 200000) sy_sleep_ms(1);
+                continue;
+            }
+            pc->whp_halted = 0;
+        }
+        vmp_whp_deliver(pc);
+        r = whp_run(c);
+        if (r < 0) {
+            rc = vmp_stop(pc, VMP_STOP_ERROR, "WHvRunVirtualProcessor failed", (uint64_t)whp_last_hr());
+            break;
+        }
+        pc->exits++;
+        reason = whp_exit_reason(c);
+        /* CR8 and the APIC's task priority register are one register on real hardware. Writing
+           CR8 does not exit, so the user-space APIC takes its priority class from the CR8 of
+           every exit; a write through the APIC page goes back into CR8 after the exit is handled */
+        pc->whp_cr8 = whp_exit_cr8(c);
+        if ((int)(pc->pd->apic.tpr >> 4) != pc->whp_cr8) pd_apic_tpr(pc->pd, (uint32_t)pc->whp_cr8 << 4);
+        if (reason == WHP_EXIT_IO) {
+            pc->dg.whp_n[VMP_WHP_N_IO]++;
+            r = whp_io_string(c) ? vmp_whp_emulate(pc, "string port i/o") : vmp_whp_io(pc);
+            if (r > 0) {
+                rc = r;
+                if (!pc->why[0]) vmp_stop(pc, r, r == VMP_STOP_POWEROFF ? "guest power off" : "guest reset", (uint64_t)whp_io_port(c));
+                break;
+            }
+            if (r < 0) {
+                rc = VMP_STOP_ERROR;
+                break;
+            }
+            continue;
+        }
+        if (reason == WHP_EXIT_MEMORY) {
+            pc->dg.whp_n[VMP_WHP_N_MMIO]++;
+            r = vmp_whp_mmio(pc);
+            if (r == 0 && (int)(pc->pd->apic.tpr >> 4) != pc->whp_cr8) {
+                uint32_t name = WHP_CR8;
+                uint64_t v[2];
+                v[0] = pc->pd->apic.tpr >> 4;
+                v[1] = 0;
+                whp_set_regs(c, &name, 1, v);
+            }
+            if (r > 0) {
+                rc = r;
+                break;
+            }
+            if (r < 0) {
+                rc = VMP_STOP_ERROR;
+                break;
+            }
+            continue;
+        }
+        if (reason == WHP_EXIT_CANCELED) {
+            pc->dg.whp_n[VMP_WHP_N_KICK]++;
+            vmp_whp_sample(pc, whp_exit_rip(c), now);
+            continue;
+        }
+        if (reason == WHP_EXIT_IRQ_WINDOW) {
+            pc->dg.whp_n[VMP_WHP_N_WINDOW]++;
+            pc->whp_window = 0;
+            continue;
+        }
+        if (reason == WHP_EXIT_HALT) {
+            if (!((whp_exit_rflags(c) >> 9) & 1)) {
+                rc = vmp_stop(pc, VMP_STOP_HALT, "hlt", 0);
+                break;
+            }
+            pc->dg.whp_n[VMP_WHP_N_HALT]++;
+            pc->whp_halted = 1;
+            continue;
+        }
+        if (reason == WHP_EXIT_CPUID) {
+            pc->dg.whp_n[VMP_WHP_N_CPUID]++;
+            if (vmp_whp_cpuid(pc) < 0) {
+                rc = vmp_stop(pc, VMP_STOP_ERROR, "cpuid completion failed", 0);
+                break;
+            }
+            continue;
+        }
+        if (reason == WHP_EXIT_MSR) {
+            /* a register neither the hypervisor nor this machine has: reads as 0 and takes any
+               write, which is what guests survive best (a fault here stops Windows early) */
+            uint32_t msr;
+            uint64_t v;
+            int wr, i;
+            whp_msr_in(c, &msr, &wr, &v);
+            pc->dg.whp_n[VMP_WHP_N_MSR]++;
+            for (i = 0; i < VMP_WHP_MSRS - 1 && pc->dg.whp_msr[i] != msr && (pc->dg.whp_msr_r[i] || pc->dg.whp_msr_w[i]); i++) {}
+            pc->dg.whp_msr[i] = msr;
+            if (wr) pc->dg.whp_msr_w[i]++;
+            else pc->dg.whp_msr_r[i]++;
+            if (whp_msr_done(c, 0) < 0) {
+                rc = vmp_stop(pc, VMP_STOP_ERROR, "msr completion failed", msr);
+                break;
+            }
+            continue;
+        }
+        if (reason == WHP_EXIT_UNRECOVERABLE) {
+            rc = vmp_stop(pc, VMP_STOP_RESET, "triple fault (unrecoverable exception)", 0);
+            break;
+        }
+        rc = vmp_stop(pc, VMP_STOP_ERROR, "unhandled exit", reason);
+        break;
+    }
+    whp_kicker_stop(&pc->wk);
+    vmp_uart_sync(pc);
+    return rc;
+}
+
 /* Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit). */
 int vmp_run(vmp_pc *pc, long ms) {
     int64_t end = ms > 0 ? sy_mono_ns() + (int64_t)ms * 1000000 : 0;
     int r, rc = VMP_STOP_TIMEOUT;
     if (pc->soft) return vmp_run_soft(pc, ms);
-    r = vmp_timer(VMP_TICK_MS);
+    if (pc->whp) return vmp_run_whp(pc, ms);
+    r = vmp_timer(vmp_tick_us);
     if (r < 0) return r;
+    vmp_running = 1;
     pc->why[0] = 0;
     for (;;) {
         int reason, i, n, size, dir, port;
@@ -788,7 +1646,7 @@ int vmp_run(vmp_pc *pc, long ms) {
             }
             for (i = 0; i < n; i++) reset |= vmp_pio(pc, port, dir, d + i * size, size);
             if (reset) {
-                rc = vmp_stop(pc, VMP_STOP_RESET, "guest reset", (uint64_t)port);
+                rc = vmp_stop(pc, (reset & 2) ? VMP_STOP_POWEROFF : VMP_STOP_RESET, (reset & 2) ? "guest power off" : "guest reset", (uint64_t)port);
                 break;
             }
             continue;
@@ -823,6 +1681,7 @@ int vmp_run(vmp_pc *pc, long ms) {
         rc = vmp_stop(pc, VMP_STOP_ERROR, "unhandled exit", vmk_exit_detail(&pc->cpu));
         break;
     }
+    vmp_running = 0;
     vmp_timer_off();
     vmp_uart_sync(pc);
     vmp_vio_poll(pc);
@@ -878,6 +1737,10 @@ int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an) {
     vmp_snapcfg cfg;
     char path[1024];
     int r, i;
+    if (pc && pc->whp) {
+        snprintf(pc->why, sizeof pc->why, "snapshots are not on WHP yet");
+        return -ENOTSUP;
+    }
     if (!pc || !dir || (!pc->soft && pc->cpu.fd < 0)) return -EINVAL;
     if ((r = sy_mkdir_all(dir, 0755)) < 0) return r;
     memset(&b, 0, sizeof b);
@@ -1014,6 +1877,10 @@ int vmp_restore(vmp_pc *pc, const char *dir) {
     vmp_snapcfg cfg;
     char path[1024];
     int r, i, fd;
+    if (pc && pc->whp) {
+        snprintf(pc->why, sizeof pc->why, "snapshots are not on WHP yet");
+        return -ENOTSUP;
+    }
     if (!pc || !dir || (!pc->soft && pc->cpu.fd < 0)) return -EINVAL;
     if ((r = vmp_read_state(dir, &p, &n64)) < 0) return r;
     n = (long)n64;
