@@ -1,0 +1,482 @@
+/* apps/cx-qemu/winimg/cxq-winboot.cx -- first-boot test of a cxq-winimg disk, from the host side.
+ *
+ *   cxq-winboot --pipe NAME [--arch x64|arm64] [--timeout-s 2400]
+ *
+ * The VM (Hyper-V here; cx-qemu later) has its COM2 on the named pipe \\.\pipe\NAME. The test
+ * waits until cxqga-win answers there (setup ran unattended, OOBE skipped, auto logon happened,
+ * the logon task started the agent), then checks the image over the agent's wire protocol:
+ * status (UIA, desktop, architecture), the agent's integrity level (High: elevated task),
+ * telemetry and Windows Update off, the build facts file, a file round trip, and the A2
+ * computer-use task: start Notepad, find its text area through UI Automation, type into it and
+ * read the value back. One CASE line per check, then CXQ_WINBOOT pass=N fail=M ready_s=S.
+ * Exit 0 only when every case passed; 3 the agent never answered before the timeout. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use json.json
+#pragma cx use crypto.b64
+
+static int wb_pass, wb_fail, wb_seq;
+static char wb_line[1 << 22];
+static long wb_have;
+static long wb_t0;
+
+static void wb_case(int ok, const char *name, const char *detail) {
+    if (ok) wb_pass++;
+    else wb_fail++;
+    printf("CASE %s %s%s%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? " " : "", detail ? detail : "");
+    fflush(stdout);
+}
+
+#if defined(_WIN32)
+#if defined(__x86_64__)
+#define WB_ABI __attribute__((ms_abi))
+#else
+#define WB_ABI
+#endif
+#define WB_U64 unsigned long long
+#define wb_fn6 WB_U64 (WB_ABI *)(WB_U64, WB_U64, WB_U64, WB_U64, WB_U64, WB_U64)
+#define WB_C6(f, a, b, c, d, e, g) ((wb_fn6)(f))((WB_U64)(a), (WB_U64)(b), (WB_U64)(c), (WB_U64)(d), (WB_U64)(e), (WB_U64)(g))
+typedef WB_U64 (WB_ABI *wb_fn8)(WB_U64, WB_U64, WB_U64, WB_U64, WB_U64, WB_U64, WB_U64, WB_U64);
+static void *wb_h, *wb_f_open, *wb_f_read, *wb_f_write, *wb_f_peek, *wb_f_close;
+
+static int wb_open(const char *pipe) {
+    char path[300];
+    WB_U64 h;
+    if (!wb_f_open) {
+        void *k = LoadLibraryA("kernel32.dll");
+        if (!k) return -ENOSYS;
+        wb_f_open = GetProcAddress(k, "CreateFileA");
+        wb_f_read = GetProcAddress(k, "ReadFile");
+        wb_f_write = GetProcAddress(k, "WriteFile");
+        wb_f_peek = GetProcAddress(k, "PeekNamedPipe");
+        wb_f_close = GetProcAddress(k, "CloseHandle");
+        if (!wb_f_open || !wb_f_read || !wb_f_write || !wb_f_peek || !wb_f_close) return -ENOSYS;
+    }
+    snprintf(path, sizeof path, "\\\\.\\pipe\\%s", pipe);
+    {
+        wb_fn8 op = (wb_fn8)wb_f_open;
+        h = op((WB_U64)(uintptr_t)path, 0xC0000000u, 0, 0, 3 /* OPEN_EXISTING */, 0, 0, 0);
+    }
+    if (h == (WB_U64)-1LL || h == 0) return -ENOENT;
+    wb_h = (void *)(uintptr_t)h;
+    return 0;
+}
+
+/* bytes waiting in the pipe, or -EIO when the pipe broke (VM off) */
+static long wb_avail(void) {
+    unsigned av = 0;
+    if (!WB_C6(wb_f_peek, (uintptr_t)wb_h, 0, 0, 0, (uintptr_t)&av, 0)) return -EIO;
+    return (long)av;
+}
+
+static long wb_read(void *buf, long n) {
+    unsigned got = 0;
+    if (!WB_C6(wb_f_read, (uintptr_t)wb_h, (uintptr_t)buf, (WB_U64)n, (uintptr_t)&got, 0, 0)) return -EIO;
+    return (long)got;
+}
+
+static int wb_write(const char *s, long n) {
+    while (n > 0) {
+        unsigned put = 0;
+        if (!WB_C6(wb_f_write, (uintptr_t)wb_h, (uintptr_t)s, (WB_U64)n, (uintptr_t)&put, 0, 0) || put == 0) return -EIO;
+        s += put;
+        n -= put;
+    }
+    return 0;
+}
+
+static void wb_close(void) {
+    if (wb_h) WB_C6(wb_f_close, (uintptr_t)wb_h, 0, 0, 0, 0, 0);
+    wb_h = 0;
+}
+#else
+static int wb_open(const char *pipe) {
+    (void)pipe;
+    return -ENOSYS;
+}
+static long wb_avail(void) { return -ENOSYS; }
+static long wb_read(void *buf, long n) {
+    (void)buf;
+    (void)n;
+    return -ENOSYS;
+}
+static int wb_write(const char *s, long n) {
+    (void)s;
+    (void)n;
+    return -ENOSYS;
+}
+static void wb_close(void) {}
+#endif
+
+/* the next complete line within MS (NUL-terminated in OUT, '\r' dropped): 1, 0 timeout, -1 broken */
+static int wb_next_line(char *out, long cap, long ms) {
+    long t0 = sy_now_ms();
+    for (;;) {
+        long i;
+        for (i = 0; i < wb_have; i++) {
+            if (wb_line[i] == '\n') {
+                long n = i < cap - 1 ? i : cap - 1;
+                memcpy(out, wb_line, (size_t)n);
+                out[n] = 0;
+                if (n > 0 && out[n - 1] == '\r') out[n - 1] = 0;
+                memmove(wb_line, wb_line + i + 1, (size_t)(wb_have - i - 1));
+                wb_have -= i + 1;
+                return 1;
+            }
+        }
+        if (wb_have >= (long)sizeof wb_line - 1) wb_have = 0; /* garbage without newline: drop */
+        {
+            long av = wb_avail();
+            if (av < 0) return -1;
+            if (av > 0) {
+                long room = (long)sizeof wb_line - 1 - wb_have, k;
+                k = wb_read(wb_line + wb_have, av < room ? av : room);
+                if (k < 0) return -1;
+                wb_have += k;
+                continue;
+            }
+        }
+        if (sy_now_ms() - t0 >= ms) return 0;
+        sy_sleep_ms(50);
+    }
+}
+
+static char wb_rx[1 << 22];
+
+/* send BODY (without id and braces), return the reply with that id within MS */
+static js_val *wb_call_ms(const char *body, long ms) {
+    char req[8192], err[128];
+    int id = ++wb_seq, n = snprintf(req, sizeof req, "{\"id\":%d,%s}\n", id, body);
+    long t0 = sy_now_ms();
+    if (wb_write(req, n) < 0) return 0;
+    for (;;) {
+        long left = ms - (sy_now_ms() - t0);
+        int r;
+        js_val *v;
+        if (left <= 0) return 0;
+        r = wb_next_line(wb_rx, sizeof wb_rx, left);
+        if (r <= 0) return 0;
+        if (wb_rx[0] != '{') continue;
+        v = js_parse(wb_rx, (long)strlen(wb_rx), err, sizeof err);
+        if (v && js_kind(v) == JS_OBJ && js_get(v, "id") && (int)js_num(js_get(v, "id")) == id) return v;
+        if (v) js_free(v);
+    }
+}
+
+static js_val *wb_call(const char *body) { return wb_call_ms(body, 120000); }
+
+static int wb_ok(js_val *v) { return v && js_bool(js_get(v, "ok")); }
+
+static const char *wb_errtext(js_val *v) {
+    const char *e = v ? js_str(js_get(v, "error")) : "no reply";
+    return e ? e : "";
+}
+
+/* exec ARGV_JSON (a JSON array), decoded output into OUT; the exit code, or -1 */
+static int wb_exec(const char *argv_json, char *out, long cap) {
+    char body[2048];
+    js_val *v;
+    const char *d;
+    int code;
+    long n;
+    snprintf(body, sizeof body, "\"op\":\"exec\",\"argv\":%s,\"timeout_ms\":60000", argv_json);
+    out[0] = 0;
+    v = wb_call(body);
+    if (!wb_ok(v)) {
+        snprintf(out, (size_t)cap, "%s", wb_errtext(v));
+        if (v) js_free(v);
+        return -1;
+    }
+    code = (int)js_num(js_get(v, "code"));
+    d = js_str(js_get(v, "out"));
+    n = d ? cs_b64_decode(d, (long)strlen(d), (unsigned char *)out, cap - 1) : 0;
+    out[n < 0 ? 0 : n] = 0;
+    js_free(v);
+    return code;
+}
+
+static void wb_one_line(char *s) {
+    char *p;
+    for (p = s; *p; p++)
+        if (*p == '\r' || *p == '\n') *p = ' ';
+}
+
+/* the first node of V's "nodes" whose role is one of ROLES (space separated) */
+static js_val *wb_pick(js_val *v, const char *roles) {
+    js_val *ns = js_get(v, "nodes");
+    long i;
+    for (i = 0; i < js_len(ns); i++) {
+        js_val *n = js_at(ns, i);
+        const char *r = js_str(js_get(n, "role"));
+        char pad[64];
+        if (!r) continue;
+        snprintf(pad, sizeof pad, " %s ", r);
+        {
+            char rs[128];
+            snprintf(rs, sizeof rs, " %s ", roles);
+            if (strstr(rs, pad)) return n;
+        }
+    }
+    return 0;
+}
+
+static void wb_notepad(void) {
+    char body[600], el[32], win[32], out[4096];
+    js_val *v, *n;
+    long t0;
+    int found = 0;
+    v = wb_call("\"op\":\"spawn\",\"argv\":[\"notepad.exe\"]");
+    wb_case(wb_ok(v), "notepad-spawn", wb_errtext(v));
+    if (v) js_free(v);
+    /* the Notepad top-level window, by class */
+    win[0] = 0;
+    for (t0 = sy_now_ms(); sy_now_ms() - t0 < 60000;) {
+        v = wb_call("\"op\":\"a11y_find\",\"cls\":\"Notepad\",\"depth\":1");
+        if (wb_ok(v) && js_len(js_get(v, "nodes")) > 0) {
+            snprintf(win, sizeof win, "%s", js_str(js_get(js_at(js_get(v, "nodes"), 0), "id")));
+            js_free(v);
+            break;
+        }
+        if (v) js_free(v);
+        sy_sleep_ms(1000);
+    }
+    wb_case(win[0] != 0, "notepad-window", win);
+    if (!win[0]) {
+        /* what is on the desktop instead, and is Notepad running at all */
+        v = wb_call("\"op\":\"a11y_tree\",\"depth\":1,\"max\":60");
+        if (wb_ok(v)) {
+            js_val *ns = js_get(v, "nodes");
+            long i;
+            for (i = 0; i < js_len(ns); i++) {
+                js_val *x = js_at(ns, i);
+                const char *r = js_str(js_get(x, "role")), *nm = js_str(js_get(x, "name")), *c = js_str(js_get(x, "cls"));
+                printf("  top: role=%s cls=%s name=%.80s\n", r ? r : "", c ? c : "", nm ? nm : "");
+            }
+        }
+        if (v) js_free(v);
+        wb_exec("[\"tasklist\",\"/fi\",\"imagename eq notepad.exe\"]", out, sizeof out);
+        printf("%s", out);
+        wb_exec("[\"cmd\",\"/c\",\"where notepad & dir C:\\\\Windows\\\\notepad.exe C:\\\\Windows\\\\System32\\\\notepad.exe\"]", out, sizeof out);
+        printf("%s", out);
+        return;
+    }
+    /* its text area: an edit (classic Notepad) or a document (Store Notepad) */
+    el[0] = 0;
+    for (t0 = sy_now_ms(); sy_now_ms() - t0 < 30000 && !found;) {
+        snprintf(body, sizeof body, "\"op\":\"a11y_tree\",\"root\":\"%s\",\"depth\":6,\"max\":400", win);
+        v = wb_call(body);
+        if (wb_ok(v) && (n = wb_pick(v, "edit document"))) {
+            snprintf(el, sizeof el, "%s", js_str(js_get(n, "id")));
+            found = 1;
+        }
+        if (v) js_free(v);
+        if (!found) sy_sleep_ms(1000);
+    }
+    wb_case(found, "notepad-text-area", el);
+    if (!found) return;
+    /* first logon leaves the Start menu open above everything: close it, bring Notepad forward */
+    v = wb_call("\"op\":\"input\",\"kind\":\"key\",\"combo\":\"escape\"");
+    if (v) js_free(v);
+    /* a real click activates the window (UIA focus alone cannot take the foreground) */
+    snprintf(body, sizeof body, "\"op\":\"a11y_act\",\"el\":\"%s\",\"action\":\"click\"", el);
+    v = wb_call(body);
+    if (!wb_ok(v)) printf("  click text area: %s\n", wb_errtext(v));
+    if (v) js_free(v);
+    sy_sleep_ms(500);
+    snprintf(body, sizeof body, "\"op\":\"a11y_act\",\"el\":\"%s\",\"action\":\"type\",\"value\":\"cxq image ok\"", el);
+    v = wb_call(body);
+    wb_case(wb_ok(v), "notepad-type", wb_errtext(v));
+    if (v) js_free(v);
+    found = 0;
+    for (t0 = sy_now_ms(); sy_now_ms() - t0 < 15000 && !found;) {
+        /* the focused element (where the keys went) and the whole window tree */
+        v = wb_call("\"op\":\"a11y_tree\",\"root\":\"focus\",\"depth\":0,\"max\":5");
+        if (wb_ok(v) && js_len(js_get(v, "nodes")) > 0) {
+            const char *val = js_str(js_get(js_at(js_get(v, "nodes"), 0), "value"));
+            if (val && strstr(val, "cxq image ok")) found = 1;
+        }
+        if (v) js_free(v);
+        if (found) break;
+        snprintf(body, sizeof body, "\"op\":\"a11y_tree\",\"root\":\"%s\",\"depth\":12,\"max\":800,\"all\":true", win);
+        v = wb_call(body);
+        if (wb_ok(v)) {
+            /* any text element of the window (Notepad nests a RichEditBox in a "Text Editor" document) */
+            js_val *ns = js_get(v, "nodes");
+            long i;
+            for (i = 0; i < js_len(ns) && !found; i++) {
+                const char *val = js_str(js_get(js_at(ns, i), "value"));
+                if (val && strstr(val, "cxq image ok")) found = 1;
+            }
+        }
+        if (v) js_free(v);
+        if (!found) sy_sleep_ms(500);
+    }
+    wb_case(found, "notepad-value-read-back", "");
+    if (!found) {
+        snprintf(body, sizeof body, "\"op\":\"a11y_tree\",\"root\":\"focus\",\"depth\":0,\"max\":5");
+        v = wb_call(body);
+        if (v) {
+            js_val *ns = js_get(v, "nodes");
+            js_val *x = js_len(ns) > 0 ? js_at(ns, 0) : 0;
+            const char *r = x ? js_str(js_get(x, "role")) : 0, *c = x ? js_str(js_get(x, "cls")) : 0, *val = x ? js_str(js_get(x, "value")) : 0;
+            printf("  focus: role=%s cls=%s value=%.80s\n", r ? r : "", c ? c : "", val ? val : "");
+            js_free(v);
+        }
+        snprintf(body, sizeof body, "\"op\":\"a11y_tree\",\"root\":\"%s\",\"depth\":6,\"max\":400", win);
+        v = wb_call(body);
+        if (wb_ok(v) && (n = wb_pick(v, "edit document"))) {
+            const char *val = js_str(js_get(n, "value")), *nm = js_str(js_get(n, "name"));
+            printf("  text area: value=%.80s name=%.80s\n", val ? val : "(none)", nm ? nm : "");
+        }
+        if (v) js_free(v);
+        /* the pattern path, independent of keyboard focus */
+        snprintf(body, sizeof body, "\"op\":\"a11y_act\",\"el\":\"%s\",\"action\":\"set_value\",\"value\":\"cxq set ok\"", el);
+        v = wb_call(body);
+        printf("  set_value: %s\n", wb_ok(v) ? "ok" : wb_errtext(v));
+        if (v) js_free(v);
+    }
+    wb_exec("[\"taskkill\",\"/f\",\"/im\",\"notepad.exe\"]", out, sizeof out);
+}
+
+/* the VM's COM port drops the pipe whenever the guest resets (setup reboots between passes):
+   connect again for up to 5 minutes */
+static int wb_reopen(const char *pipe) {
+    long t0 = sy_now_ms();
+    wb_close();
+    wb_have = 0;
+    printf("  pipe dropped at %lds (guest reset?), reconnecting\n", (t0 - wb_t0) / 1000);
+    fflush(stdout);
+    while (wb_open(pipe) < 0) {
+        if (sy_now_ms() - t0 > 300000) {
+            printf("CXQ_WINBOOT pipe gone for 5 minutes after %lds (VM stopped?)\n", (sy_now_ms() - wb_t0) / 1000);
+            return -1;
+        }
+        sy_sleep_ms(500);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *pipe = 0, *arch = "x64";
+    long timeout_s = 2400, ready_s = -1, last_ping = 0;
+    int i;
+    char out[1 << 16], d[256];
+    js_val *v;
+    for (i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--pipe")) pipe = argv[i + 1];
+        else if (!strcmp(argv[i], "--arch")) arch = argv[i + 1];
+        else if (!strcmp(argv[i], "--timeout-s")) timeout_s = atol(argv[i + 1]);
+        else break;
+    }
+    if (!pipe || i != argc) {
+        sy_eprintf("usage: cxq-winboot --pipe NAME [--arch x64|arm64] [--timeout-s N]\n");
+        return 2;
+    }
+    wb_t0 = sy_now_ms();
+    /* 1. the pipe exists once the VM is configured; the agent answers after setup and logon */
+    while (wb_open(pipe) < 0) {
+        if (sy_now_ms() - wb_t0 > 120000) {
+            printf("CXQ_WINBOOT no pipe \\\\.\\pipe\\%s\n", pipe);
+            return 3;
+        }
+        sy_sleep_ms(1000);
+    }
+    printf("pipe open after %lds; waiting for cxqga-win\n", (sy_now_ms() - wb_t0) / 1000);
+    fflush(stdout);
+    for (;;) {
+        long now = sy_now_ms();
+        int r;
+        if (now - wb_t0 > timeout_s * 1000) {
+            printf("CXQ_WINBOOT agent never answered within %lds\n", timeout_s);
+            return 3;
+        }
+        if (now - last_ping > 15000) {
+            char ping[64];
+            int k = snprintf(ping, sizeof ping, "{\"id\":%d,\"op\":\"ping\"}\n", ++wb_seq);
+            last_ping = now;
+            if (wb_write(ping, k) < 0 && wb_reopen(pipe) < 0) return 3;
+            if (((now - wb_t0) / 1000) % 120 < 15) {
+                printf("  ... %lds\n", (now - wb_t0) / 1000);
+                fflush(stdout);
+            }
+        }
+        r = wb_next_line(wb_rx, sizeof wb_rx, 1000);
+        if (r < 0) {
+            if (wb_reopen(pipe) < 0) return 3;
+            continue;
+        }
+        if (r == 0) continue;
+        if (strstr(wb_rx, "\"event\":\"ready\"") || (strstr(wb_rx, "\"ok\":true") && strstr(wb_rx, "\"agent\""))) {
+            ready_s = (sy_now_ms() - wb_t0) / 1000;
+            printf("agent: %.300s\n", wb_rx);
+            break;
+        }
+        if (wb_rx[0]) printf("serial: %.200s\n", wb_rx);
+    }
+    printf("READY after %lds\n", ready_s);
+    fflush(stdout);
+    sy_sleep_ms(2000);
+    wb_have = 0;
+
+    v = wb_call("\"op\":\"ping\"");
+    wb_case(wb_ok(v), "ping", wb_errtext(v));
+    if (v) js_free(v);
+
+    v = wb_call("\"op\":\"status\"");
+    if (wb_ok(v)) {
+        const char *a = js_str(js_get(v, "arch")), *os = js_str(js_get(v, "os")), *desk = js_str(js_get(v, "input_desktop"));
+        js_val *scr = js_get(v, "screen");
+        const char *want = !strcmp(arch, "arm64") ? "arm64" : "x86_64";
+        snprintf(d, sizeof d, "os=%s arch=%s desktop=%s screen=%.0fx%.0f", os ? os : "?", a ? a : "?", desk ? desk : "null",
+                 js_num(js_at(scr, 0)), js_num(js_at(scr, 1)));
+        wb_case(os && !strcmp(os, "windows") && a && !strcmp(a, want), "status-os-arch", d);
+        wb_case(js_bool(js_get(v, "uia")), "status-uia", "");
+        wb_case(desk && !strcmp(desk, "Default"), "status-desktop", desk ? desk : "null");
+    } else
+        wb_case(0, "status", wb_errtext(v));
+    if (v) js_free(v);
+
+    {
+        int c = wb_exec("[\"whoami\",\"/groups\"]", out, sizeof out);
+        wb_case(c == 0 && strstr(out, "S-1-16-12288"), "agent-elevated", c == 0 ? (strstr(out, "S-1-16-8192") ? "medium" : "") : out);
+    }
+    {
+        int c = wb_exec("[\"reg\",\"query\",\"HKLM\\\\SOFTWARE\\\\Policies\\\\Microsoft\\\\Windows\\\\DataCollection\",\"/v\",\"AllowTelemetry\"]", out, sizeof out);
+        wb_one_line(out);
+        wb_case(c == 0 && strstr(out, "0x0"), "telemetry-off", "");
+    }
+    {
+        int c = wb_exec("[\"sc\",\"qc\",\"wuauserv\"]", out, sizeof out);
+        wb_case(c == 0 && strstr(out, "DISABLED"), "windows-update-disabled", "");
+    }
+    {
+        int c = wb_exec("[\"cmd\",\"/c\",\"ver\"]", out, sizeof out);
+        wb_one_line(out);
+        wb_case(c == 0 && strstr(out, "Windows"), "ver", out);
+    }
+    v = wb_call("\"op\":\"read\",\"path\":\"C:/cxq/image.tsv\"");
+    {
+        const char *dd = wb_ok(v) ? js_str(js_get(v, "data")) : 0;
+        long n = dd ? cs_b64_decode(dd, (long)strlen(dd), (unsigned char *)out, (long)sizeof out - 1) : -1;
+        if (n >= 0) out[n] = 0;
+        wb_case(n > 0 && strstr(out, "builder\tcxq-winimg"), "image-facts", "");
+        if (n > 0) printf("%s", out);
+    }
+    if (v) js_free(v);
+    v = wb_call("\"op\":\"write\",\"path\":\"C:/cxq/roundtrip.txt\",\"data\":\"Y3hx\"");
+    wb_case(wb_ok(v), "write", wb_errtext(v));
+    if (v) js_free(v);
+    v = wb_call("\"op\":\"read\",\"path\":\"C:/cxq/roundtrip.txt\"");
+    wb_case(wb_ok(v) && js_str(js_get(v, "data")) && !strcmp(js_str(js_get(v, "data")), "Y3hx"), "read-back", "");
+    if (v) js_free(v);
+    {
+        int c = wb_exec("[\"fsutil\",\"volume\",\"diskfree\",\"C:\"]", out, sizeof out);
+        if (c == 0) printf("%s", out);
+    }
+    wb_notepad();
+
+    printf("CXQ_WINBOOT pass=%d fail=%d ready_s=%ld\n", wb_pass, wb_fail, ready_s);
+    wb_close();
+    return wb_fail ? 1 : 0;
+}
