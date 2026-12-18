@@ -25,6 +25,8 @@
 | [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
 | [`vm.vz`](#vmvz) | `#pragma cx use vm.vz` | 0.1.0 | os.objc,crypto.b64,mem.heap | `pkgs/vm/check-vz.cx` | macOS guests on Apple Virtualization.framework: UTM or cx-qemu bundles, start/stop/pause/save/restore, NAT, virtio-fs share, vsock, built-in VNC (cx-qemu) |
 | [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.1 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
+| [`vm.xnu`](#vmxnu) | `#pragma cx use vm.xnu` | - | - | `pkgs/vm/check-xnu.cx` |  |
+| [`vm.xnuemu`](#vmxnuemu) | `#pragma cx use vm.xnuemu` | - | - | - |  |
 
 ## vm.a64
 
@@ -2528,3 +2530,212 @@ or -EBADMSG for a record from another layout. The host side (RAM, callbacks) sta
 | `XC_MSR_SE_ESP` | const | `XC_MSR_SE_ESP = 5` |  |
 | `xc_cpu` | type | `typedef struct xc_cpu` |  |
 | `xc_snap` | type | `typedef struct xc_snap` | The architectural state of the CPU in a snapshot (record XCPU): everything a resumed guest can see, nothing the host owns (RAM list, TLB, decode state, callbacks). |
+
+## vm.xnu
+
+Source: [`pkgs/vm/xnu.cx`](../../../pkgs/vm/xnu.cx)
+
+### xn_errno_l2d
+
+```c
+long xn_errno_l2d(long e)
+```
+
+[source](../../../pkgs/vm/xnu.cx#L186)
+
+### xn_sig_d2l
+
+```c
+int xn_sig_d2l(int s)
+```
+
+[source](../../../pkgs/vm/xnu.cx#L208)
+
+### xn_sig_l2d
+
+```c
+int xn_sig_l2d(int s)
+```
+
+[source](../../../pkgs/vm/xnu.cx#L209)
+
+### xn_oflags_d2l
+
+```c
+long xn_oflags_d2l(long f)
+```
+
+[source](../../../pkgs/vm/xnu.cx#L214)
+
+### xn_stat_l2d
+
+```c
+void xn_stat_l2d(const unsigned char *l, unsigned char *d)
+```
+
+Linux struct stat (144 bytes) -> Darwin struct stat64 (144 bytes)
+
+[source](../../../pkgs/vm/xnu.cx#L245)
+
+### xn_dents_l2d
+
+```c
+long xn_dents_l2d(const unsigned char *in, long n, unsigned char *out, long cap, long *used)
+```
+
+Linux dirent64 records -> Darwin struct direntry (getdirentries64). Converts whole records
+while they fit in CAP; *USED = input bytes consumed. Returns output bytes.
+
+[source](../../../pkgs/vm/xnu.cx#L268)
+
+### __attribute__
+
+```c
+__attribute__((section(".text"))) static const unsigned char xn_restorer[] =
+```
+
+rt_sigreturn trampoline inside the loader image (allowed by the dispatch range)
+
+[source](../../../pkgs/vm/xnu.cx#L372)
+
+### xn_is_macho
+
+```c
+int xn_is_macho(const char *path)
+```
+
+[source](../../../pkgs/vm/xnu.cx#L417)
+
+### xn_sig
+
+```c
+void xn_sig(int ls, void *info, void *ucv)
+```
+
+Linux handler for every signal the program catches
+
+[source](../../../pkgs/vm/xnu.cx#L1068)
+
+### xn_sys
+
+```c
+void xn_sys(int sig, void *info, void *ucv)
+```
+
+x86_64: SIGSYS from Syscall User Dispatch; %eax = class << 24 | number
+
+[source](../../../pkgs/vm/xnu.cx#L1134)
+
+### xn_trap
+
+```c
+void xn_trap(int sig, void *info, void *ucv)
+```
+
+arm64: SIGTRAP from a patched `svc #0x80`; x16 = number (negative: Mach trap), x0..x5 the
+arguments; result in x0 (and x1), carry (PSTATE.C) set on error with x0 = errno
+
+[source](../../../pkgs/vm/xnu.cx#L1153)
+
+### xn_load_stage
+
+```c
+const char *xn_load_stage(void)
+```
+
+the loader step that failed last ("segment map", "bind", ...), for error messages
+
+[source](../../../pkgs/vm/xnu.cx#L1328)
+
+### xn_run
+
+```c
+int xn_run(int argc, char **argv, char **envp)
+```
+
+[source](../../../pkgs/vm/xnu.cx#L1330)
+
+### xn_probe
+
+```c
+int xn_probe(void)
+```
+
+0 when this host can run them: Linux x86_64 with Syscall User Dispatch (turned on and off
+again here), or Linux arm64 (svc patching needs nothing from the kernel); otherwise -ENOSYS.
+
+[source](../../../pkgs/vm/xnu.cx#L1527)
+
+### xn_set_emu
+
+```c
+void xn_set_emu(int (*start)(unsigned long pc, unsigned long sp, long argc, char **argv, char **envp, char **apple))
+```
+
+[source](../../../pkgs/vm/xnu.cx#L1541)
+
+### xn_emu_syscall
+
+```c
+long xn_emu_syscall(long nr, long *x, long *x1, long *uc)
+```
+
+Darwin system call NR with arguments X[0..5]; UC: a ucontext whose signal mask
+(sigprocmask) the emulator keeps. Linux result (-errno on failure); *X1 = second result.
+
+[source](../../../pkgs/vm/xnu.cx#L1547)
+
+### xn_emu_import
+
+```c
+long xn_emu_import(long k, long *x)
+```
+
+import stub K with arguments X: the result (Darwin conventions: -1 and ___error)
+
+[source](../../../pkgs/vm/xnu.cx#L1557)
+
+### xn_emu_signal_pending
+
+```c
+int xn_emu_signal_pending(void)
+```
+
+[source](../../../pkgs/vm/xnu.cx#L1570)
+
+### xn_emu_stub_page
+
+```c
+unsigned long xn_emu_stub_page(void)
+```
+
+[source](../../../pkgs/vm/xnu.cx#L1572)
+
+### xn_emu_next_signal
+
+```c
+int xn_emu_next_signal(long *uc, unsigned long *h)
+```
+
+the next caught Darwin signal not blocked by the mask in UC (0: none); its handler, trampoline,
+sa_mask and flags in H[0..3]. Blocks the signal (and sa_mask) in UC unless SA_NODEFER.
+
+[source](../../../pkgs/vm/xnu.cx#L1576)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `G_RDX` | const | `G_RDX` | gregs index in the Linux x86_64 ucontext (uc_mcontext starts at byte 40) |
+
+## vm.xnuemu
+
+Source: [`pkgs/vm/xnuemu.cx`](../../../pkgs/vm/xnuemu.cx)
+
+### xne_install
+
+```c
+int xne_install(void)
+```
+
+[source](../../../pkgs/vm/xnuemu.cx#L220)
