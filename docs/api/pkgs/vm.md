@@ -1289,7 +1289,7 @@ int xc_ram_add(xc_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_
 Add guest RAM: guest-physical [GPA, GPA+N) is host memory HOST (page aligned sizes). DIRTY, when
 not 0, gets bit (page index) set on every write to the region. 0, -EINVAL or -E2BIG.
 
-[source](../../../pkgs/vm/x86.cx#L317)
+[source](../../../pkgs/vm/x86.cx#L311)
 
 ### xc_phys_ptr
 
@@ -1299,7 +1299,7 @@ unsigned char *xc_phys_ptr(xc_cpu *c, uint64_t pa, uint64_t n)
 
 host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the host side)
 
-[source](../../../pkgs/vm/x86.cx#L343)
+[source](../../../pkgs/vm/x86.cx#L337)
 
 ### xc_phys_read64
 
@@ -1307,7 +1307,7 @@ host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the ho
 uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L394)
+[source](../../../pkgs/vm/x86.cx#L388)
 
 ### xc_tlb_flush
 
@@ -1315,7 +1315,7 @@ uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
 void xc_tlb_flush(xc_cpu *c)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L402)
+[source](../../../pkgs/vm/x86.cx#L396)
 
 ### xc_init
 
@@ -1325,7 +1325,7 @@ void xc_init(xc_cpu *c)
 
 Power-on reset state (SDM vol. 3 table 9-1): real mode, CS:IP = F000:FFF0 (base FFFF0000).
 
-[source](../../../pkgs/vm/x86.cx#L4363)
+[source](../../../pkgs/vm/x86.cx#L4356)
 
 ### xc_run
 
@@ -1336,7 +1336,7 @@ int xc_run(xc_cpu *c, long budget)
 Run up to BUDGET instructions. Returns XC_RUN_*. External interrupts are taken between
 instructions when c->irq_pending is set and the guest has interrupts enabled.
 
-[source](../../../pkgs/vm/x86.cx#L4441)
+[source](../../../pkgs/vm/x86.cx#L4434)
 
 ### xc_get_regs
 
@@ -1344,7 +1344,7 @@ instructions when c->irq_pending is set and the guest has interrupts enabled.
 void xc_get_regs(xc_cpu *c, vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4464)
+[source](../../../pkgs/vm/x86.cx#L4457)
 
 ### xc_set_regs
 
@@ -1352,7 +1352,7 @@ void xc_get_regs(xc_cpu *c, vmk_regs *r)
 void xc_set_regs(xc_cpu *c, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4473)
+[source](../../../pkgs/vm/x86.cx#L4466)
 
 ### xc_get_sregs
 
@@ -1360,7 +1360,7 @@ void xc_set_regs(xc_cpu *c, const vmk_regs *r)
 void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4509)
+[source](../../../pkgs/vm/x86.cx#L4502)
 
 ### xc_set_sregs
 
@@ -1368,7 +1368,7 @@ void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
 void xc_set_sregs(xc_cpu *c, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4532)
+[source](../../../pkgs/vm/x86.cx#L4525)
 
 ### xc_translate
 
@@ -1378,7 +1378,7 @@ int xc_translate(xc_cpu *c, uint64_t la, uint64_t *pa)
 
 Translate guest-linear LA with the current paging mode (for debuggers): 0 and *PA, or -EFAULT.
 
-[source](../../../pkgs/vm/x86.cx#L4559)
+[source](../../../pkgs/vm/x86.cx#L4552)
 
 ### Constants and types
 
