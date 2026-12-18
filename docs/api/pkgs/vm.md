@@ -9,14 +9,14 @@
 | [`vm.fdt`](#vmfdt) | `#pragma cx use vm.fdt` | 0.1.0 | - | - | Flattened device tree (DTB v17) writer and lookup reader (cx-qemu) |
 | [`vm.gic3`](#vmgic3) | `#pragma cx use vm.gic3` | 0.1.0 | - | - | GICv3 interrupt controller model for the software arm64 CPU: distributor, redistributor, ICC_* CPU interface (one PE, no LPIs) (cx-qemu) |
 | [`vm.kvm`](#vmkvm) | `#pragma cx use vm.kvm` | 0.2.1 | sys.syscall,sys.sysinfo,sys.fs | - | Linux KVM accelerator: /dev/kvm system, VM and vCPU ioctls, kvm_run exits, memory slots, irqchip, PIT, CPUID, dirty log (cx-qemu); arm64 host helpers (vmk_host_arch, vmk_fd_ioctl, bare VM/vCPU) |
-| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.2.1 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu) |
+| [`vm.pc`](#vmpc) | `#pragma cx use vm.pc` | 0.2.1 | vm.kvm,mem.heap,vm.pcdev,vm.x86,vm.uart,vm.pcboot,vm.virtio,sys.syscall,sys.sig,sys.fs,sys.time,sys.mem | - | Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, snapshots on both (cx-qemu) |
 | [`vm.pcboot`](#vmpcboot) | `#pragma cx use vm.pcboot` | 0.1.0 | vm.kvm | - | x86_64 Linux direct boot: bzImage 64-bit entry, zero page, E820, initrd, LFB screen_info, identity paging (cx-qemu) |
 | [`vm.pcdev`](#vmpcdev) | `#pragma cx use vm.pcdev` | 0.1.0 | - | - | PC interrupt and timer chips in user space: 8259A pair, 8254 PIT with port 0x61, xAPIC with timer (cx-qemu software CPU) |
 | [`vm.pl011`](#vmpl011) | `#pragma cx use vm.pl011` | 0.1.0 | - | - | ARM PrimeCell PL011 UART model: registers, ids, TX/RX interrupts (cx-qemu) |
 | [`vm.tap`](#vmtap) | `#pragma cx use vm.tap` | 0.1.0 | sys.syscall,sys.sysinfo,sys.fs | - | Linux TAP device open (TUNSETIFF IFF_TAP\|IFF_NO_PI, non-blocking) (cx-qemu) |
 | [`vm.uart`](#vmuart) | `#pragma cx use vm.uart` | 0.1.0 | - | - | 16550A UART device model: loopback probe, FIFO id, THR-empty and RX interrupts (cx-qemu) |
 | [`vm.unet`](#vmunet) | `#pragma cx use vm.unet` | 0.1.0 | sys.net,sys.poll,sys.fs,sys.time,sys.io,mem.heap | `pkgs/vm/check-unet.cx` | User-mode NAT backend for virtio-net: ARP, DHCP server, ICMP echo, UDP/DNS NAT, TCP terminated and bridged to host sockets; no TAP or root (cx-qemu) |
-| [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option (cx-qemu) |
+| [`vm.vblk`](#vmvblk) | `#pragma cx use vm.vblk` | 0.1.0 | vm.virtio,sys.fs,mem.heap | - | virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option, copy-on-write fork overlays (cx-qemu) |
 | [`vm.vinput`](#vmvinput) | `#pragma cx use vm.vinput` | 0.1.0 | vm.virtio | - | virtio-input keyboard and absolute tablet, US-layout typing and key combos (cx-qemu) |
 | [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.2.0 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
@@ -938,7 +938,7 @@ pages until they write them (fork). Before the first vmk_run only.
 
 Source: [`pkgs/vm/pc.cx`](../../../pkgs/vm/pc.cx)
 
-Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop (cx-qemu)
+Minimal x86_64 PC on KVM or the software CPU (auto fallback): RAM, COM1/COM2, CMOS RTC, reset paths, framebuffer, single-vCPU run loop, snapshots on both (cx-qemu)
 
 ### vmp_create_accel
 
@@ -951,7 +951,7 @@ VMP_ACCEL_KVM (fail without /dev/kvm), VMP_ACCEL_SOFT (the software CPU), or VMP
 (KVM when /dev/kvm opens, the software CPU when it is missing, not accessible or not
 supported on this host).
 
-[source](../../../pkgs/vm/pc.cx#L138)
+[source](../../../pkgs/vm/pc.cx#L140)
 
 ### vmp_create
 
@@ -961,7 +961,7 @@ int vmp_create(vmp_pc *pc, long mem_mb)
 
 vmp_create_accel with VMP_ACCEL_AUTO
 
-[source](../../../pkgs/vm/pc.cx#L177)
+[source](../../../pkgs/vm/pc.cx#L179)
 
 ### vmp_accel_name
 
@@ -971,7 +971,7 @@ const char *vmp_accel_name(const vmp_pc *pc)
 
 "kvm" or "soft"
 
-[source](../../../pkgs/vm/pc.cx#L180)
+[source](../../../pkgs/vm/pc.cx#L182)
 
 ### vmp_destroy
 
@@ -981,7 +981,7 @@ void vmp_destroy(vmp_pc *pc)
 
 Release the vCPU, VM, RAM and /dev/kvm.
 
-[source](../../../pkgs/vm/pc.cx#L183)
+[source](../../../pkgs/vm/pc.cx#L185)
 
 ### vmp_fb_enable
 
@@ -993,7 +993,7 @@ Add a W x H 32-bit linear framebuffer at VMP_FB_GPA (its own memory slot, dirty-
 on, so a change can be detected without comparing pixels). Call before vmp_boot_linux, which
 describes it to the kernel as a VESA LFB (simplefb / simpledrm / vesafb take it over).
 
-[source](../../../pkgs/vm/pc.cx#L216)
+[source](../../../pkgs/vm/pc.cx#L220)
 
 ### vmp_fb_rgba
 
@@ -1003,7 +1003,7 @@ int vmp_fb_rgba(const vmp_pc *pc, unsigned char *dst)
 
 Copy the framebuffer as 8-bit RGBA (alpha 255) into DST (fb_w * fb_h * 4 bytes).
 
-[source](../../../pkgs/vm/pc.cx#L249)
+[source](../../../pkgs/vm/pc.cx#L253)
 
 ### vmp_fb_dirty
 
@@ -1013,7 +1013,7 @@ long vmp_fb_dirty(vmp_pc *pc)
 
 Number of framebuffer pages written since the last call (KVM dirty log; clears it), or -errno.
 
-[source](../../../pkgs/vm/pc.cx#L268)
+[source](../../../pkgs/vm/pc.cx#L272)
 
 ### vmp_add_virtio
 
@@ -1025,7 +1025,7 @@ Attach virtio device D (vm.virtio) as the next virtio-mmio slot; before vmp_boot
 lists the slots on the kernel command line (virtio_mmio.device=4K@ADDR:IRQ). Slot index or -E2BIG.
 vmp_run calls D->poll (when set) on every tick.
 
-[source](../../../pkgs/vm/pc.cx#L326)
+[source](../../../pkgs/vm/pc.cx#L330)
 
 ### vmp_get_regs
 
@@ -1035,7 +1035,7 @@ int vmp_get_regs(vmp_pc *pc, vmk_regs *r)
 
 vCPU register state through either backend
 
-[source](../../../pkgs/vm/pc.cx#L337)
+[source](../../../pkgs/vm/pc.cx#L341)
 
 ### vmp_set_regs
 
@@ -1043,7 +1043,7 @@ vCPU register state through either backend
 int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L345)
+[source](../../../pkgs/vm/pc.cx#L349)
 
 ### vmp_get_sregs
 
@@ -1051,7 +1051,7 @@ int vmp_set_regs(vmp_pc *pc, const vmk_regs *r)
 int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L353)
+[source](../../../pkgs/vm/pc.cx#L357)
 
 ### vmp_set_sregs
 
@@ -1059,7 +1059,7 @@ int vmp_get_sregs(vmp_pc *pc, vmk_sregs *s)
 int vmp_set_sregs(vmp_pc *pc, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/pc.cx#L361)
+[source](../../../pkgs/vm/pc.cx#L365)
 
 ### vmp_boot_linux
 
@@ -1069,7 +1069,7 @@ int vmp_boot_linux(vmp_pc *pc, const unsigned char *kernel, long kn, const unsig
 
 Put a Linux bzImage (and initrd, command line) in RAM and point the vCPU at its 64-bit entry.
 
-[source](../../../pkgs/vm/pc.cx#L370)
+[source](../../../pkgs/vm/pc.cx#L374)
 
 ### vmp_boot_real
 
@@ -1079,7 +1079,7 @@ int vmp_boot_real(vmp_pc *pc, const unsigned char *code, long n)
 
 Copy real-mode CODE to 0x1000 and start the vCPU there (CS=0, IP=0x1000, interrupts off).
 
-[source](../../../pkgs/vm/pc.cx#L410)
+[source](../../../pkgs/vm/pc.cx#L414)
 
 ### vmp_com2_send
 
@@ -1090,7 +1090,7 @@ int vmp_com2_send(vmp_pc *pc, const void *p, long n)
 Queue N bytes for the guest on COM2; they enter the receiver as the guest drains it.
 0, -ENOMEM, or -E2BIG past 64 MiB queued.
 
-[source](../../../pkgs/vm/pc.cx#L465)
+[source](../../../pkgs/vm/pc.cx#L469)
 
 ### vmp_soft_note
 
@@ -1100,7 +1100,7 @@ const char *vmp_soft_note(const vmp_pc *pc)
 
 Why the software CPU stopped or the first instruction it could not run ("" when none).
 
-[source](../../../pkgs/vm/pc.cx#L742)
+[source](../../../pkgs/vm/pc.cx#L746)
 
 ### vmp_run
 
@@ -1110,7 +1110,7 @@ int vmp_run(vmp_pc *pc, long ms)
 
 Run the vCPU until the guest resets, powers off or fails, or MS milliseconds pass (0: no limit).
 
-[source](../../../pkgs/vm/pc.cx#L748)
+[source](../../../pkgs/vm/pc.cx#L752)
 
 ### vmp_snapshot
 
@@ -1121,7 +1121,7 @@ int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
 Save PC (stopped between vmp_run calls) into directory DIR (created), with the caller's APP
 bytes (its own set-up: disk path, options) stored alongside.
 
-[source](../../../pkgs/vm/pc.cx#L872)
+[source](../../../pkgs/vm/pc.cx#L876)
 
 ### vmp_snap_config
 
@@ -1132,7 +1132,7 @@ int vmp_snap_config(const char *dir, vmp_snapcfg *cfg)
 The CONF record of snapshot DIR: what the caller must set up before vmp_restore (vmp_create
 with mem_mb, vmp_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
 
-[source](../../../pkgs/vm/pc.cx#L947)
+[source](../../../pkgs/vm/pc.cx#L979)
 
 ### vmp_snap_app
 
@@ -1142,7 +1142,7 @@ long vmp_snap_app(const char *dir, void *dst, long cap)
 
 The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT.
 
-[source](../../../pkgs/vm/pc.cx#L959)
+[source](../../../pkgs/vm/pc.cx#L991)
 
 ### vmp_restore
 
@@ -1153,7 +1153,7 @@ int vmp_restore(vmp_pc *pc, const char *dir)
 Restore snapshot DIR into PC, which the caller set up as vmp_snap_config describes and has not
 run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram.
 
-[source](../../../pkgs/vm/pc.cx#L977)
+[source](../../../pkgs/vm/pc.cx#L1009)
 
 ### Constants and types
 
@@ -1595,7 +1595,7 @@ Set up U from C (a copy is kept). The upstream resolver is looked up when C leav
 
 Source: [`pkgs/vm/vblk.cx`](../../../pkgs/vm/vblk.cx)
 
-virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option (cx-qemu)
+virtio-blk on a raw image: IN/OUT/FLUSH/GET_ID, read-only option, copy-on-write fork overlays (cx-qemu)
 
 ### vbk_open
 
@@ -1605,7 +1605,20 @@ int vbk_open(vbk_dev *b, const char *path, int readonly)
 
 Open the raw image PATH (size a multiple of 512) as a virtio-blk device.
 
-[source](../../../pkgs/vm/vblk.cx#L113)
+[source](../../../pkgs/vm/vblk.cx#L171)
+
+### vbk_open_cow
+
+```c
+int vbk_open_cow(vbk_dev *b, const char *base, const char *overlay)
+```
+
+Open a copy-on-write fork disk: reads come from the raw image BASE (never written) until the
+guest writes, writes go to OVERLAY. A missing OVERLAY is created (sparse, BASE's size, with an
+empty OVERLAY.map); an existing one is opened with its map, so the fork's disk survives a
+restart. Cost up front: none, whatever the size of BASE.
+
+[source](../../../pkgs/vm/vblk.cx#L199)
 
 ### vbk_close
 
@@ -1613,7 +1626,7 @@ Open the raw image PATH (size a multiple of 512) as a virtio-blk device.
 void vbk_close(vbk_dev *b)
 ```
 
-[source](../../../pkgs/vm/vblk.cx#L136)
+[source](../../../pkgs/vm/vblk.cx#L257)
 
 ### vbk_save
 
@@ -1625,7 +1638,7 @@ Copy the image of B to PATH (created or truncated) for a snapshot: all-zero 64 K
 become holes, so a mostly empty image costs little. The guest must be stopped (between
 vmp_run calls); requests are synchronous, so nothing is in flight.
 
-[source](../../../pkgs/vm/vblk.cx#L144)
+[source](../../../pkgs/vm/vblk.cx#L271)
 
 ### Constants and types
 
@@ -2377,7 +2390,7 @@ int xc_ram_add(xc_cpu *c, uint64_t gpa, unsigned char *host, uint64_t n, uint64_
 Add guest RAM: guest-physical [GPA, GPA+N) is host memory HOST (page aligned sizes). DIRTY, when
 not 0, gets bit (page index) set on every write to the region. 0, -EINVAL or -E2BIG.
 
-[source](../../../pkgs/vm/x86.cx#L331)
+[source](../../../pkgs/vm/x86.cx#L333)
 
 ### xc_phys_ptr
 
@@ -2387,7 +2400,7 @@ unsigned char *xc_phys_ptr(xc_cpu *c, uint64_t pa, uint64_t n)
 
 host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the host side)
 
-[source](../../../pkgs/vm/x86.cx#L357)
+[source](../../../pkgs/vm/x86.cx#L359)
 
 ### xc_phys_read64
 
@@ -2395,7 +2408,7 @@ host address of guest-physical [PA, PA+N) when it is all RAM, else 0 (for the ho
 uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L408)
+[source](../../../pkgs/vm/x86.cx#L410)
 
 ### xc_tlb_flush
 
@@ -2403,7 +2416,7 @@ uint64_t xc_phys_read64(xc_cpu *c, uint64_t pa)
 void xc_tlb_flush(xc_cpu *c)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L416)
+[source](../../../pkgs/vm/x86.cx#L418)
 
 ### xc_init
 
@@ -2413,7 +2426,7 @@ void xc_init(xc_cpu *c)
 
 Power-on reset state (SDM vol. 3 table 9-1): real mode, CS:IP = F000:FFF0 (base FFFF0000).
 
-[source](../../../pkgs/vm/x86.cx#L4476)
+[source](../../../pkgs/vm/x86.cx#L4478)
 
 ### xc_run
 
@@ -2424,7 +2437,7 @@ int xc_run(xc_cpu *c, long budget)
 Run up to BUDGET instructions. Returns XC_RUN_*. External interrupts are taken between
 instructions when c->irq_pending is set and the guest has interrupts enabled.
 
-[source](../../../pkgs/vm/x86.cx#L4554)
+[source](../../../pkgs/vm/x86.cx#L4556)
 
 ### xc_get_regs
 
@@ -2432,7 +2445,7 @@ instructions when c->irq_pending is set and the guest has interrupts enabled.
 void xc_get_regs(xc_cpu *c, vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4577)
+[source](../../../pkgs/vm/x86.cx#L4579)
 
 ### xc_set_regs
 
@@ -2440,7 +2453,7 @@ void xc_get_regs(xc_cpu *c, vmk_regs *r)
 void xc_set_regs(xc_cpu *c, const vmk_regs *r)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4586)
+[source](../../../pkgs/vm/x86.cx#L4588)
 
 ### xc_get_sregs
 
@@ -2448,7 +2461,7 @@ void xc_set_regs(xc_cpu *c, const vmk_regs *r)
 void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4622)
+[source](../../../pkgs/vm/x86.cx#L4624)
 
 ### xc_set_sregs
 
@@ -2456,7 +2469,7 @@ void xc_get_sregs(xc_cpu *c, vmk_sregs *s)
 void xc_set_sregs(xc_cpu *c, const vmk_sregs *s)
 ```
 
-[source](../../../pkgs/vm/x86.cx#L4645)
+[source](../../../pkgs/vm/x86.cx#L4647)
 
 ### xc_translate
 
@@ -2466,7 +2479,28 @@ int xc_translate(xc_cpu *c, uint64_t la, uint64_t *pa)
 
 Translate guest-linear LA with the current paging mode (for debuggers): 0 and *PA, or -EFAULT.
 
-[source](../../../pkgs/vm/x86.cx#L4672)
+[source](../../../pkgs/vm/x86.cx#L4674)
+
+### xc_save
+
+```c
+void xc_save(xc_cpu *c, vmk_buf *b)
+```
+
+Append the CPU state of C (stopped between xc_run calls) to B as record XCPU.
+
+[source](../../../pkgs/vm/x86.cx#L4708)
+
+### xc_load
+
+```c
+int xc_load(xc_cpu *c, const unsigned char *p, long n)
+```
+
+Load record XCPU of the records P[0..N) into C (set up with xc_init and its RAM): 0, -ENOENT,
+or -EBADMSG for a record from another layout. The host side (RAM, callbacks) stays as it is.
+
+[source](../../../pkgs/vm/x86.cx#L4745)
 
 ### Constants and types
 
@@ -2492,3 +2526,4 @@ Translate guest-linear LA with the current paging mode (for debuggers): 0 and *P
 | `xc_fpu` | type | `typedef struct xc_fpu` | SSE and x87 state |
 | `XC_MSR_SE_ESP` | const | `XC_MSR_SE_ESP = 5` |  |
 | `xc_cpu` | type | `typedef struct xc_cpu` |  |
+| `xc_snap` | type | `typedef struct xc_snap` | The architectural state of the CPU in a snapshot (record XCPU): everything a resumed guest can see, nothing the host owns (RAM list, TLB, decode state, callbacks). |

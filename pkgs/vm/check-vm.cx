@@ -20,6 +20,12 @@
  *    receive buffer is posted and is delivered when one is; an oversize frame is dropped without
  *    consuming the buffer; reset clears the pending frame; the fd backend over a socketpair;
  *    MAC parsing; vtp_open refuses bad names.
+ * 7. copy-on-write fork disks (vbk_open_cow): reads come from the base until a cluster is written,
+ *    a partial write copies its cluster up, the base never changes, two forks of one base do not
+ *    see each other's writes, an overlay reopens with its map, vbk_save reads through the overlay.
+ * 8. software CPU snapshots: a real-mode guest (vm.pc on vm.x86) counting in RAM and in ECX is
+ *    snapshotted mid-run; a second machine restored from it starts at the same count and registers,
+ *    the first one's later writes do not reach it, and both finish the loop consistently.
  * The KVM paths run in .github/workflows/vm-kvm.yml on a runner with /dev/kvm. */
 #pragma cx use vm.uart
 #pragma cx use vm.cpio
@@ -27,6 +33,7 @@
 #pragma cx use vm.kvm
 #pragma cx use vm.virtio
 #pragma cx use vm.vblk
+#pragma cx use vm.pc
 #pragma cx use vm.vinput
 #pragma cx use vm.vnet
 #pragma cx use vm.tap
@@ -674,6 +681,121 @@ static void cv_snap(void) {
     }
 }
 
+/* vbk_open_cow: a sector read through the device's virtio queue (cv_setup done) */
+static int cv_cow_rw(vbk_dev *b, uint32_t type, uint32_t sector, uint32_t len) {
+    uint16_t before = cv_used_idx();
+    cv_wr32(cv_gm + 0x5000, type);
+    cv_wr32(cv_gm + 0x5004, 0);
+    cv_wr32(cv_gm + 0x5008, sector);
+    cv_wr32(cv_gm + 0x500c, 0);
+    cv_desc(0, 0x5000, 16, 1, 1);
+    cv_desc(1, 0x6000, len, type == 0 ? (1 | 2) : 1, 2);
+    cv_desc(2, 0x5100, 1, 2, 0);
+    cv_gm[0x5100] = 0xee;
+    cv_kick(&b->vio, 0);
+    return cv_used_idx() == (uint16_t)(before + 1) && cv_gm[0x5100] == 0;
+}
+
+static vbk_dev cv_cow_a, cv_cow_b;
+
+static void cv_cow(void) {
+    static unsigned char base[64 * 1024];
+    char dir[256], bp[300], ap[300], bq[300], cp[300];
+    unsigned char *rd = 0;
+    int64_t rn = 0;
+    int i;
+    for (i = 0; i < (int)sizeof base; i++) base[i] = (unsigned char)(i / 512 + 1);
+    cv_ok(sy_mkdtemp(sy_tmpdir(), "cxcow-", dir, sizeof dir) == 0, "cow tmpdir");
+    snprintf(bp, sizeof bp, "%s/base.img", dir);
+    snprintf(ap, sizeof ap, "%s/a.ovl", dir);
+    snprintf(bq, sizeof bq, "%s/b.ovl", dir);
+    snprintf(cp, sizeof cp, "%s/copy.img", dir);
+    cv_ok(sy_write_file(bp, base, sizeof base, 0644) == 0, "cow base image");
+    cv_ok(vbk_open_cow(&cv_cow_a, bp, ap) == 0 && cv_cow_a.sectors == 128, "cow open fork a");
+    cv_ok(!(cv_cow_a.vio.features & VBK_F_RO), "cow fork is writable");
+    cv_ok(cv_setup(&cv_cow_a.vio, 0), "cow driver setup a");
+    cv_ok(cv_cow_rw(&cv_cow_a, 0, 9, 512) && cv_gm[0x6000] == 10 && cv_gm[0x61ff] == 10, "cow read from base");
+    /* one sector in the middle of cluster 1 (sectors 8..15): the rest of the cluster comes along */
+    memset(cv_gm + 0x6000, 0xa1, 512);
+    cv_ok(cv_cow_rw(&cv_cow_a, 1, 10, 512), "cow partial write");
+    cv_ok(cv_cow_a.cow_copies == 1, "cow copied one cluster up");
+    cv_ok(cv_cow_rw(&cv_cow_a, 0, 9, 512) && cv_gm[0x6000] == 10, "cow neighbour sector kept base data");
+    cv_ok(cv_cow_rw(&cv_cow_a, 0, 10, 512) && cv_gm[0x6000] == 0xa1 && cv_gm[0x61ff] == 0xa1, "cow reads its write");
+    /* a read across a held and a base cluster */
+    cv_ok(cv_cow_rw(&cv_cow_a, 0, 15, 1024) && cv_gm[0x6000] == 16 && cv_gm[0x6200] == 17, "cow read spans clusters");
+    /* fork b of the same base does not see a's write */
+    cv_ok(vbk_open_cow(&cv_cow_b, bp, bq) == 0, "cow open fork b");
+    cv_ok(cv_setup(&cv_cow_b.vio, 0), "cow driver setup b");
+    cv_ok(cv_cow_rw(&cv_cow_b, 0, 10, 512) && cv_gm[0x6000] == 11, "cow forks are separate");
+    vbk_close(&cv_cow_b);
+    /* the snapshot copy of a fork reads through it */
+    cv_ok(vbk_save(&cv_cow_a, cp) == 0, "cow vbk_save");
+    vbk_close(&cv_cow_a);
+    cv_ok(sy_read_file(cp, &rd, &rn, 1L << 20) == 0 && rn == (int64_t)sizeof base && rd[10 * 512] == 0xa1 &&
+              rd[9 * 512] == 10 && rd[11 * 512] == 12,
+          "cow save merges overlay and base");
+    if (rd) mm_free(rd);
+    rd = 0;
+    cv_ok(sy_read_file(bp, &rd, &rn, 1L << 20) == 0 && !memcmp(rd, base, sizeof base), "cow base never written");
+    if (rd) mm_free(rd);
+    /* reopen a: the map says cluster 1 is in the overlay */
+    cv_ok(vbk_open_cow(&cv_cow_a, bp, ap) == 0 && cv_setup(&cv_cow_a.vio, 0), "cow reopen overlay");
+    cv_ok(cv_cow_rw(&cv_cow_a, 0, 10, 512) && cv_gm[0x6000] == 0xa1, "cow reopened overlay keeps writes");
+    vbk_close(&cv_cow_a);
+    cv_ok(vbk_open_cow(&cv_cow_a, bp, cp) == -EINVAL, "cow refuses a file without its map");
+    sy_remove_all(dir);
+}
+
+/* inc dword [0x500]; inc ecx; cmp dword [0x500], N; jne 0; mov dx,0x3f8;
+   cmp ecx,[0x500]; mov al,'D'; je +2; mov al,'X'; out dx,al; mov al,0xfe; out 0x64,al; jmp $ */
+#define CV_SOFT_N 3000000
+static const unsigned char cv_soft_code[] = {
+    0x66, 0xff, 0x06, 0x00, 0x05, 0x66, 0x41, 0x66, 0x81, 0x3e, 0x00, 0x05,
+    0xc0, 0xc6, 0x2d, 0x00, /* CV_SOFT_N, little-endian */
+    0x75, 0xee, 0xba, 0xf8, 0x03, 0x66, 0x3b, 0x0e, 0x00, 0x05, 0xb0, 'D', 0x74, 0x02, 0xb0, 'X',
+    0xee, 0xb0, 0xfe, 0xe6, 0x64, 0xeb, 0xfe};
+
+static vmp_pc cv_pa, cv_pb;
+
+static uint32_t cv_rd_ram(vmp_pc *pc) { return cv_rd32(pc->ram + 0x500); }
+
+static void cv_softsnap(void) {
+    char dir[256];
+    vmk_regs ra, rb;
+    vmp_snapcfg cfg;
+    unsigned char out[8];
+    uint32_t at_snap;
+    long n;
+    int r;
+    cv_ok(sy_mkdtemp(sy_tmpdir(), "cxsnap-", dir, sizeof dir) == 0, "softsnap tmpdir");
+    cv_ok(vmp_create_accel(&cv_pa, 64, VMP_ACCEL_SOFT) == 0 && cv_pa.soft, "softsnap create");
+    cv_ok(vmp_boot_real(&cv_pa, cv_soft_code, sizeof cv_soft_code) == 0, "softsnap boot");
+    r = vmp_run(&cv_pa, 30);
+    at_snap = cv_rd_ram(&cv_pa);
+    cv_ok(r == VMP_STOP_TIMEOUT && at_snap > 0 && at_snap < CV_SOFT_N, "softsnap guest mid-loop");
+    cv_ok(vmp_snapshot(&cv_pa, dir, "app", 3) == 0, "softsnap snapshot on the software CPU");
+    vmp_get_regs(&cv_pa, &ra);
+    cv_ok(vmp_snap_config(dir, &cfg) == 0 && cfg.soft == 1 && cfg.mem_mb == 64, "softsnap config says soft");
+    /* the parent runs to the end: its writes after the snapshot must not reach the fork */
+    r = vmp_run(&cv_pa, 20000);
+    n = vmu_tx_take(&cv_pa.uart, out, sizeof out);
+    cv_ok(r == VMP_STOP_RESET && n == 1 && out[0] == 'D' && cv_rd_ram(&cv_pa) == CV_SOFT_N, "softsnap parent finishes");
+    vmp_destroy(&cv_pa);
+    cv_ok(vmp_create_accel(&cv_pb, 64, VMP_ACCEL_SOFT) == 0, "softsnap fork create");
+    cv_ok(vmp_restore(&cv_pb, dir) == 0, "softsnap restore");
+    vmp_get_regs(&cv_pb, &rb);
+    cv_ok(cv_rd_ram(&cv_pb) == at_snap, "softsnap fork RAM is the snapshot's");
+    cv_ok(rb.rip == ra.rip && rb.rcx == ra.rcx && (uint32_t)rb.rcx == at_snap && rb.rflags == ra.rflags,
+          "softsnap fork registers are the snapshot's");
+    r = vmp_run(&cv_pb, 20000);
+    n = vmu_tx_take(&cv_pb.uart, out, sizeof out);
+    cv_ok(r == VMP_STOP_RESET && n == 1 && out[0] == 'D' && cv_rd_ram(&cv_pb) == CV_SOFT_N, "softsnap fork finishes the loop");
+    vmp_destroy(&cv_pb);
+    cv_ok(vmp_create_accel(&cv_pb, 128, VMP_ACCEL_SOFT) == 0 && vmp_restore(&cv_pb, dir) == -EINVAL, "softsnap other memory size refused");
+    vmp_destroy(&cv_pb);
+    sy_remove_all(dir);
+}
+
 int main(void) {
     cv_ok(sizeof(vmk_regs) == 144 && sizeof(vmk_sregs) == 312 && sizeof(vmk_seg) == 24 && sizeof(vmk_cpuid_entry) == 40,
           "kvm struct sizes");
@@ -683,6 +805,8 @@ int main(void) {
     cv_virtio();
     cv_vnet();
     cv_snap();
+    cv_cow();
+    cv_softsnap();
     printf("CHECK_VM pass=%d fail=%d\n", cv_pass, cv_fail);
     return cv_fail ? 1 : 0;
 }
