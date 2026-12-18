@@ -1,0 +1,619 @@
+/* apps/cx-qemu/guest/cxqga-mac.cx -- cx-qemu guest agent for macOS guests (osx/arm64; osx/x86_64
+ * runs too, under Rosetta 2 in an arm64 guest).
+ *
+ * Same wire protocol as cxqga (Linux) and cxqga-win (Windows): one JSON object per line each way;
+ * every request carries an "id" and gets exactly one reply with that id and "ok" true or false
+ * (with "error"). No silent failure, no size cap below 48 MiB.
+ *
+ *   {"id":1,"op":"ping"}                         -> "agent", "pid", "uptime"
+ *   {"id":2,"op":"status"}                       -> "os":"macos", "version", "arch", "translated"
+ *                                                   (Rosetta), "screen":[w,h], "scale", "a11y":"ax"
+ *                                                   or why it is unavailable
+ *   {"id":3,"op":"exec","argv":["sw_vers"],"timeout_ms":30000}  -> "code", "out" (base64), "cut"
+ *   {"id":4,"op":"spawn","argv":["open","-a","TextEdit"]}       -> "pid"
+ *   {"id":5,"op":"read","path":"/etc/hosts"}     -> "data" (base64)
+ *   {"id":6,"op":"write","path":"/tmp/x","data":"aGk=","mode":420}  -> "bytes"
+ *   {"id":7,"op":"a11y_tree","root":"desktop|focus|e12","depth":6,"max":1500,"app":"TextEdit"}
+ *   {"id":8,"op":"a11y_find","role":"button","name":"save"}
+ *   {"id":9,"op":"a11y_at","x":400,"y":300}
+ *   {"id":10,"op":"a11y_act","el":"e12","action":"invoke","value":"..."}
+ *   {"id":11,"op":"clipboard_get"}                      -> "text" (UTF-8; "" when the clipboard is empty)
+ *   {"id":12,"op":"clipboard_set","text":"..."}         -> "done"
+ *   {"id":13,"op":"type_text","text":"中文","method":"unicode|paste"}  -> "done" (typed N characters)
+ * The a11y verbs read the macOS Accessibility API (qax.cx); node shape as on Linux/Windows. The
+ * input verbs (qmin.cx) use the general pasteboard and CGEvent Unicode key events.
+ *
+ * Transport: virtio-vsock (AF_VSOCK, the VM's socket device): the agent listens on PORT (default
+ * 7700) and serves one host connection at a time, printing {"event":"ready",...} to each; or
+ * --stdio for tests and relays.
+ *
+ *   cxqga-mac [--port N | --stdio]
+ *   cxqga-mac --install [--port N]   copy itself to ~/Library/Application Support/cx-qemu/ and
+ *                                    start it at login as a LaunchAgent (com.openc99.cxqga), now
+ *   cxqga-mac --install-root [--port N]   (with sudo, once) the same agent as root, a LaunchDaemon
+ *                                    (com.openc99.cxqga-root) on vsock 7701: the host's
+ *                                    administration channel (cx-qemu macos mcp: exec "root",
+ *                                    reset_password); no Accessibility there
+ *   cxqga-mac --prompt               ask macOS to list the agent under Accessibility (then switch
+ *                                    it on in System Settings); prints whether it is trusted
+ *
+ * The agent runs as the logged-in user in the GUI session (a LaunchAgent), which is what the
+ * Accessibility API and `open` need. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.env
+#pragma cx use sys.sysinfo
+#pragma cx use json.json
+#pragma cx use crypto.b64
+#pragma cx use os.objc
+#pragma cx use qax
+#pragma cx use qmin
+
+#define QM_VERSION "cxqga-mac 0.1"
+enum { QM_LINE_MAX = 64 << 20, QM_DATA_MAX = 48 << 20, QM_OUT_MAX = 8 << 20, QM_PORT = 7700, QM_ROOT_PORT = 7701 };
+
+static int qm_in = 0, qm_out = 1;
+static char *qm_line;
+static long qm_line_n;
+static int64_t qm_t0;
+
+static void qm_send(const char *s, long n) {
+    if (sy_write_all(qm_out, s, n) < 0) sy_eprintf("cxqga-mac: write failed\n");
+}
+
+static void qm_err(double id, const char *what) {
+    char buf[1024], esc[600];
+    long el = 0;
+    int n;
+    js_esc(esc, sizeof esc, what, (long)strlen(what), &el);
+    esc[el < (long)sizeof esc ? el : (long)sizeof esc - 1] = 0;
+    n = snprintf(buf, sizeof buf, "{\"id\":%.0f,\"ok\":false,\"error\":\"%s\"}\n", id, esc);
+    qm_send(buf, n);
+}
+
+static int qm_send_b64(const char *prefix, const unsigned char *data, long n) {
+    long cap = 4 * ((n + 2) / 3) + 8, k;
+    char *b = (char *)malloc((size_t)cap);
+    if (!b) return -ENOMEM;
+    k = cs_b64_encode(data, n, b, cap);
+    if (k < 0) {
+        free(b);
+        return (int)k;
+    }
+    qm_send(prefix, (long)strlen(prefix));
+    qm_send(b, k);
+    qm_send("\"}\n", 3);
+    free(b);
+    return 0;
+}
+
+/* sysctlbyname string value into DST; 0 or -1 */
+typedef int (*qm_fn_sysctl)(const char *name, void *old, size_t *oldlen, void *nw, size_t nwlen);
+static int qm_sysctl_str(const char *name, char *dst, long cap) {
+    qm_fn_sysctl f = (qm_fn_sysctl)oc_sym(0, "sysctlbyname");
+    size_t n = (size_t)cap - 1;
+    if (!f || f(name, dst, &n, 0, 0) != 0) {
+        dst[0] = 0;
+        return -1;
+    }
+    dst[n < (size_t)cap ? n : (size_t)cap - 1] = 0;
+    return 0;
+}
+static int qm_sysctl_int(const char *name) {
+    qm_fn_sysctl f = (qm_fn_sysctl)oc_sym(0, "sysctlbyname");
+    int v = 0;
+    size_t n = sizeof v;
+    if (!f || f(name, &v, &n, 0, 0) != 0) return -1;
+    return v;
+}
+
+static void qm_ping(double id) {
+    char buf[256];
+    int k = snprintf(buf, sizeof buf, "{\"id\":%.0f,\"ok\":true,\"agent\":\"%s\",\"pid\":%d,\"uptime\":\"%ld\"}\n", id, QM_VERSION,
+                     sy_pid(), (long)((sy_mono_ns() - qm_t0) / 1000000000LL));
+    qm_send(buf, k);
+}
+
+static void qm_status(double id) {
+    char m[1024], ver[64], why[400], scr[64];
+    qx_out o;
+    int rc, w = 0, h = 0;
+    double scale = 1;
+    long el = 0;
+    memset(&o, 0, sizeof o);
+    qm_sysctl_str("kern.osproductversion", ver, sizeof ver);
+    snprintf(scr, sizeof scr, "null");
+    if (qx_screen(&w, &h, &scale) == 0) snprintf(scr, sizeof scr, "[%d,%d]", w, h);
+    rc = qx_status(&o);
+    why[0] = 0;
+    if (rc) {
+        js_esc(why, sizeof why, o.p ? o.p : "unavailable", o.p ? o.n : 11, &el);
+        why[el < (long)sizeof why ? el : (long)sizeof why - 1] = 0;
+    }
+    rc = snprintf(m, sizeof m,
+                  "{\"id\":%.0f,\"ok\":true,\"agent\":\"%s\",\"os\":\"macos\",\"version\":\"%s\",\"arch\":\"%s\",\"translated\":%s,"
+                  "\"screen\":%s,\"scale\":%g,\"a11y\":\"%s\"}\n",
+                  id, QM_VERSION, ver, sy_arch_name(), qm_sysctl_int("sysctl.proc_translated") == 1 ? "true" : "false", scr, scale,
+                  why[0] ? why : "ax");
+    qm_send(m, rc);
+    free(o.p);
+}
+
+static char qm_outbuf[QM_OUT_MAX + 1];
+
+static int qm_argv(double id, js_val *req, char **argv, const char *what) {
+    js_val *av = js_get(req, "argv");
+    long i, na = js_len(av);
+    char m[96];
+    if (js_kind(av) != JS_ARR || na < 1 || na > 64) {
+        snprintf(m, sizeof m, "%s: argv must be an array of 1..64 strings", what);
+        qm_err(id, m);
+        return -1;
+    }
+    for (i = 0; i < na; i++) {
+        argv[i] = (char *)js_str(js_at(av, i));
+        if (!argv[i]) {
+            snprintf(m, sizeof m, "%s: argv must be strings", what);
+            qm_err(id, m);
+            return -1;
+        }
+    }
+    argv[na] = 0;
+    return 0;
+}
+
+static void qm_exec(double id, js_val *req) {
+    char *argv[65];
+    long tmo = (long)js_num(js_get(req, "timeout_ms")), got = 0;
+    sy_spawn_t o;
+    sy_exit_t st;
+    sy_child_t c;
+    int cut = 0, r;
+    char pre[160];
+    if (qm_argv(id, req, argv, "exec")) return;
+    if (tmo <= 0) tmo = 30000;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_NULL;
+    o.flags = SY_SPAWN_ERR_TO_OUT;
+    o.deadline_ms = tmo;
+    o.pgroup = -1;
+    o.out_fd = SY_STDIO_PIPE;
+    memset(&st, 0, sizeof st);
+    r = sy_proc_spawn(&o, &c);
+    if (r == 0) {
+        for (;;) {
+            long k = got < QM_OUT_MAX ? sy_read(c.out_fd, qm_outbuf + got, QM_OUT_MAX - got) : -1;
+            if (k == -EINTR) continue;
+            if (k < 0 && got >= QM_OUT_MAX) {
+                char sink[4096];
+                cut = 1;
+                k = sy_read(c.out_fd, sink, sizeof sink);
+                if (k > 0) continue;
+            }
+            if (k <= 0) break;
+            got += k;
+        }
+        r = sy_proc_wait(&c, &st);
+        sy_proc_close(&c);
+    }
+    if (r < 0) {
+        char m[160];
+        snprintf(m, sizeof m, "exec %s: %s", argv[0], strerror(-r));
+        qm_err(id, m);
+        return;
+    }
+    snprintf(pre, sizeof pre, "{\"id\":%.0f,\"ok\":true,\"code\":%d,\"cut\":%d,\"out\":\"", id, sy_exit_code(&st), cut);
+    if (qm_send_b64(pre, (unsigned char *)qm_outbuf, got) < 0) qm_err(id, "exec: out of memory");
+}
+
+static void qm_spawn(double id, js_val *req) {
+    char *argv[65];
+    char m[96];
+    int pid;
+    if (qm_argv(id, req, argv, "spawn")) return;
+    pid = sy_spawn(argv);
+    if (pid < 0) {
+        snprintf(m, sizeof m, "spawn %s: %s", argv[0], strerror(-pid));
+        qm_err(id, m);
+        return;
+    }
+    snprintf(m, sizeof m, "{\"id\":%.0f,\"ok\":true,\"pid\":%d}\n", id, pid);
+    qm_send(m, (long)strlen(m));
+}
+
+static void qm_read(double id, js_val *req) {
+    const char *path = js_str(js_get(req, "path"));
+    unsigned char *data = 0;
+    int64_t n = 0;
+    int r;
+    char pre[64];
+    if (!path) {
+        qm_err(id, "read: path missing");
+        return;
+    }
+    r = sy_read_file(path, &data, &n, QM_DATA_MAX);
+    if (r < 0) {
+        char m[600];
+        snprintf(m, sizeof m, "read %.500s: %s", path, strerror(-r));
+        qm_err(id, m);
+        return;
+    }
+    snprintf(pre, sizeof pre, "{\"id\":%.0f,\"ok\":true,\"data\":\"", id);
+    if (qm_send_b64(pre, data, (long)n) < 0) qm_err(id, "read: out of memory");
+    free(data);
+}
+
+static void qm_write(double id, js_val *req) {
+    const char *path = js_str(js_get(req, "path"));
+    js_val *dv = js_get(req, "data");
+    const char *d64 = js_str(dv);
+    long dl = js_str_len(dv), n;
+    int mode = js_kind(js_get(req, "mode")) == JS_NUM ? (int)js_num(js_get(req, "mode")) : 0644, r;
+    unsigned char *buf;
+    char m[600];
+    if (!path || !d64) {
+        qm_err(id, "write: path and data (base64) required");
+        return;
+    }
+    buf = (unsigned char *)malloc((size_t)(dl / 4 * 3 + 4));
+    if (!buf) {
+        qm_err(id, "write: out of memory");
+        return;
+    }
+    n = cs_b64_decode(d64, dl, buf, dl / 4 * 3 + 4);
+    if (n < 0) {
+        free(buf);
+        qm_err(id, "write: data is not base64");
+        return;
+    }
+    r = sy_write_atomic(path, buf, n, mode & 07777);
+    free(buf);
+    if (r < 0) {
+        snprintf(m, sizeof m, "write %.500s: %s", path, strerror(-r));
+        qm_err(id, m);
+        return;
+    }
+    snprintf(m, sizeof m, "{\"id\":%.0f,\"ok\":true,\"bytes\":%ld}\n", id, n);
+    qm_send(m, (long)strlen(m));
+}
+
+static int qm_jbool(js_val *req, const char *key, int dflt) {
+    js_val *v = js_get(req, key);
+    return v && js_kind(v) == JS_BOOL ? js_bool(v) : dflt;
+}
+
+static void qm_a11y(double id, const char *op, js_val *req) {
+    qx_out o;
+    int rc;
+    char pre[64];
+    memset(&o, 0, sizeof o);
+    if (!strcmp(op, "a11y_tree"))
+        rc = qx_tree(&o, js_str(js_get(req, "root")), (int)js_num(js_get(req, "depth")), (int)js_num(js_get(req, "max")),
+                     qm_jbool(req, "all", 0), js_str(js_get(req, "app")));
+    else if (!strcmp(op, "a11y_find"))
+        rc = qx_find(&o, js_str(js_get(req, "role")), js_str(js_get(req, "name")), js_str(js_get(req, "root")),
+                     (int)js_num(js_get(req, "depth")), (int)js_num(js_get(req, "max")));
+    else if (!strcmp(op, "a11y_at"))
+        rc = qx_at(&o, (int)js_num(js_get(req, "x")), (int)js_num(js_get(req, "y")));
+    else if (!strcmp(op, "a11y_act"))
+        rc = qx_act(&o, js_str(js_get(req, "el")), js_str(js_get(req, "action")), js_str(js_get(req, "value")));
+    else {
+        qm_err(id, "unknown a11y op");
+        return;
+    }
+    if (rc != 0) {
+        char m[600];
+        snprintf(m, sizeof m, "%.500s", o.p && o.n ? o.p : "a11y failed");
+        qm_err(id, m);
+    } else if (o.oom)
+        qm_err(id, "out of memory");
+    else {
+        int k = snprintf(pre, sizeof pre, "{\"id\":%.0f,\"ok\":true%s", id, o.n ? "," : "");
+        qm_send(pre, k);
+        if (o.n) qm_send(o.p, o.n);
+        qm_send("}\n", 2);
+    }
+    free(o.p);
+}
+
+static void qm_ok_str(double id, const char *key, const char *s, long n) {
+    long cap = n * 6 + 96, el = 0;
+    char *b = (char *)malloc((size_t)cap);
+    int k;
+    if (!b) {
+        qm_err(id, "out of memory");
+        return;
+    }
+    k = snprintf(b, (size_t)cap, "{\"id\":%.0f,\"ok\":true,\"%s\":\"", id, key);
+    js_esc(b + k, cap - k - 4, s, n, &el);
+    k += (int)el;
+    memcpy(b + k, "\"}\n", 3);
+    qm_send(b, k + 3);
+    free(b);
+}
+
+static void qm_input(double id, const char *op, js_val *req) {
+    js_val *tv = js_get(req, "text");
+    const char *method = js_str(js_get(req, "method"));
+    char t[96];
+    long r;
+    if (!strcmp(op, "clipboard_get")) {
+        char *txt = 0;
+        long n = 0;
+        r = qmi_clip_get(&txt, &n);
+        if (r < 0) qm_err(id, strerror((int)-r));
+        else qm_ok_str(id, "text", txt, n);
+        free(txt);
+        return;
+    }
+    if (!js_str(tv)) {
+        qm_err(id, "text is required");
+        return;
+    }
+    if (!strcmp(op, "clipboard_set")) {
+        r = qmi_clip_set(js_str(tv), js_str_len(tv));
+        if (r < 0) qm_err(id, r == -EINVAL ? "clipboard: text over 1 MiB" : strerror((int)-r));
+        else {
+            snprintf(t, sizeof t, "clipboard set (%ld bytes)", js_str_len(tv));
+            qm_ok_str(id, "done", t, (long)strlen(t));
+        }
+        return;
+    }
+    r = qmi_type(js_str(tv), js_str_len(tv), method && !strcmp(method, "paste"));
+    if (r < 0) {
+        qm_err(id, r == -EACCES ? "type_text: not trusted for Accessibility (allow cxqga-mac in System Settings)" : strerror((int)-r));
+        return;
+    }
+    snprintf(t, sizeof t, "typed %ld characters (%s)", r, method && !strcmp(method, "paste") ? "paste" : "unicode");
+    qm_ok_str(id, "done", t, (long)strlen(t));
+}
+
+static void qm_handle(char *line, long n) {
+    char err[128];
+    js_val *req = js_parse(line, n, err, sizeof err);
+    const char *op;
+    double id;
+    if (!req || js_kind(req) != JS_OBJ) {
+        qm_err(-1, "bad request: not a JSON object");
+        if (req) js_free(req);
+        return;
+    }
+    id = js_num(js_get(req, "id"));
+    op = js_str(js_get(req, "op"));
+    if (!op) qm_err(id, "op missing");
+    else if (!strcmp(op, "ping")) qm_ping(id);
+    else if (!strcmp(op, "status")) qm_status(id);
+    else if (!strcmp(op, "exec")) qm_exec(id, req);
+    else if (!strcmp(op, "spawn")) qm_spawn(id, req);
+    else if (!strcmp(op, "read")) qm_read(id, req);
+    else if (!strcmp(op, "write")) qm_write(id, req);
+    else if (!strncmp(op, "a11y_", 5)) qm_a11y(id, op, req);
+    else if (!strcmp(op, "clipboard_get") || !strcmp(op, "clipboard_set") || !strcmp(op, "type_text")) qm_input(id, op, req);
+    else qm_err(id, "unknown op");
+    js_free(req);
+}
+
+static void qm_ready(void) {
+    char buf[256];
+    int k = snprintf(buf, sizeof buf, "{\"event\":\"ready\",\"agent\":\"%s\",\"os\":\"macos\",\"arch\":\"%s\",\"pid\":%d}\n", QM_VERSION,
+                     sy_arch_name(), sy_pid());
+    qm_send(buf, k);
+}
+
+/* Serve requests from qm_in until end of stream. */
+static void qm_serve(void) {
+    static char chunk[65536];
+    qm_line_n = 0;
+    for (;;) {
+        long k = sy_read(qm_in, chunk, sizeof chunk), i, start = 0;
+        if (k == -EINTR) continue;
+        if (k <= 0) return;
+        for (i = 0; i < k; i++) {
+            if (chunk[i] != '\n') continue;
+            if (qm_line_n + (i - start) < QM_LINE_MAX) {
+                memcpy(qm_line + qm_line_n, chunk + start, (size_t)(i - start));
+                qm_line_n += i - start;
+                if (qm_line_n > 0 && qm_line[qm_line_n - 1] == '\r') qm_line_n--;
+                qm_line[qm_line_n] = 0;
+                if (qm_line_n > 0) qm_handle(qm_line, qm_line_n);
+            } else
+                qm_err(-1, "request line too long");
+            qm_line_n = 0;
+            start = i + 1;
+        }
+        if (start < k) {
+            long rest = k - start;
+            if (qm_line_n + rest < QM_LINE_MAX) {
+                memcpy(qm_line + qm_line_n, chunk + start, (size_t)rest);
+                qm_line_n += rest;
+            } else
+                qm_line_n = QM_LINE_MAX; /* poisoned until the newline */
+        }
+    }
+}
+
+/* ---- vsock (Darwin <sys/vsock.h>: AF_VSOCK 40, struct sockaddr_vm) ---- */
+typedef struct qm_sockaddr_vm {
+    unsigned char len, family;
+    unsigned short reserved1;
+    unsigned port, cid;
+} qm_sockaddr_vm;
+typedef int (*qm_fn_socket)(int, int, int);
+typedef int (*qm_fn_bind)(int, const void *, unsigned);
+typedef int (*qm_fn_listen)(int, int);
+typedef int (*qm_fn_accept)(int, void *, unsigned *);
+
+static int qm_vsock_listen(unsigned port) {
+    qm_fn_socket so = (qm_fn_socket)oc_sym(0, "socket");
+    qm_fn_bind bi = (qm_fn_bind)oc_sym(0, "bind");
+    qm_fn_listen li = (qm_fn_listen)oc_sym(0, "listen");
+    qm_sockaddr_vm a;
+    int fd;
+    if (!so || !bi || !li) return -ENOSYS;
+    fd = so(40 /* AF_VSOCK */, 1 /* SOCK_STREAM */, 0);
+    if (fd < 0) return -errno ? -errno : -EIO;
+    memset(&a, 0, sizeof a);
+    a.len = sizeof a;
+    a.family = 40;
+    a.port = port;
+    a.cid = 0xffffffffu; /* VMADDR_CID_ANY */
+    if (bi(fd, &a, sizeof a) != 0 || li(fd, 4) != 0) {
+        int e = errno;
+        sy_close(fd);
+        return e ? -e : -EIO;
+    }
+    return fd;
+}
+
+static int qm_vsock_serve(unsigned port) {
+    qm_fn_accept ac = (qm_fn_accept)oc_sym(0, "accept");
+    int lfd = qm_vsock_listen(port);
+    if (lfd < 0) {
+        sy_eprintf("cxqga-mac: vsock port %u: %s\n", port, strerror(-lfd));
+        return 1;
+    }
+    sy_eprintf("cxqga-mac: listening on vsock port %u\n", port);
+    for (;;) {
+        int c = ac(lfd, 0, 0);
+        if (c < 0) {
+            if (errno == EINTR) continue;
+            sy_sleep_ms(200);
+            continue;
+        }
+        qm_in = qm_out = c;
+        qm_ready();
+        qm_serve();
+        sy_close(c);
+    }
+}
+
+/* ---- install as a LaunchAgent ---- */
+static int qm_run(char **argv, int quiet) {
+    char out[2048];
+    int cut = 0, r = sy_run(argv, out, sizeof out, &cut);
+    if (r != 0 && out[0] && !quiet) sy_eprintf("%s", out);
+    return r;
+}
+
+/* ROOT 0: a LaunchAgent in the user's GUI session (com.openc99.cxqga, vsock PORT; Accessibility).
+   ROOT 1: a LaunchDaemon running as root (com.openc99.cxqga-root, vsock PORT, default 7701) for
+   administration from the host (accounts, passwords, installs); run with sudo once. */
+static int qm_install(const char *self, unsigned port, int root) {
+    char dir[512], bin[600], plist[600], la[512], body[2048], uid[32], target[64], ps[16];
+    const char *home = getenv("HOME");
+    const char *label = root ? "com.openc99.cxqga-root" : "com.openc99.cxqga";
+    unsigned char *data = 0;
+    int64_t n = 0;
+    int r, k;
+    if (root) {
+        if (sy_uid() != 0) {
+            sy_eprintf("cxqga-mac: --install-root needs root: sudo %s --install-root\n", self);
+            return 2;
+        }
+        snprintf(dir, sizeof dir, "/Library/Application Support/cx-qemu");
+        snprintf(la, sizeof la, "/Library/LaunchDaemons");
+    } else {
+        if (!home || !home[0]) {
+            sy_eprintf("cxqga-mac: HOME is not set\n");
+            return 2;
+        }
+        snprintf(dir, sizeof dir, "%s/Library/Application Support/cx-qemu", home);
+        snprintf(la, sizeof la, "%s/Library/LaunchAgents", home);
+    }
+    sy_mkdir(dir, 0755);
+    sy_mkdir(la, 0755);
+    snprintf(bin, sizeof bin, "%s/cxqga-mac%s", dir, root ? "-root" : "");
+    r = sy_read_file(self, &data, &n, 64 << 20);
+    if (r < 0) {
+        sy_eprintf("cxqga-mac: read %s: %s\n", self, strerror(-r));
+        return 2;
+    }
+    r = sy_write_atomic(bin, data, n, 0755);
+    free(data);
+    if (r < 0) {
+        sy_eprintf("cxqga-mac: write %s: %s\n", bin, strerror(-r));
+        return 2;
+    }
+    { /* cx's linker signature carries no requirement, so TCC cannot keep a grant for it. Sign the
+         copy ad hoc with a stable identifier and a designated requirement on that identifier alone,
+         so the Accessibility grant survives agent updates (an ad hoc default would pin the cdhash).
+         The guest is a disposable VM; this trusts any binary signed with that identifier there. */
+        char req[160];
+        char *cs[] = {"/usr/bin/codesign", "-s", "-", "-f", "-i", (char *)label, "-r", req, bin, 0};
+        snprintf(req, sizeof req, "=designated => identifier \"%s\"", label);
+        if (qm_run(cs, 0) != 0) sy_eprintf("cxqga-mac: codesign failed; Accessibility may not stick\n");
+    }
+    snprintf(ps, sizeof ps, "%u", port);
+    k = snprintf(body, sizeof body,
+                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                 "<plist version=\"1.0\"><dict>\n"
+                 "<key>Label</key><string>%s</string>\n"
+                 "<key>ProgramArguments</key><array><string>%s</string><string>--port</string><string>%s</string></array>\n"
+                 "<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n"
+                 "<key>ProcessType</key><string>Interactive</string>\n"
+                 "<key>StandardErrorPath</key><string>%s/cxqga-mac%s.log</string>\n"
+                 "</dict></plist>\n",
+                 label, bin, ps, dir, root ? "-root" : "");
+    snprintf(plist, sizeof plist, "%s/%s.plist", la, label);
+    r = sy_write_atomic(plist, body, k, 0644);
+    if (r < 0) {
+        sy_eprintf("cxqga-mac: write %s: %s\n", plist, strerror(-r));
+        return 2;
+    }
+    snprintf(uid, sizeof uid, "%d", sy_uid());
+    if (root) snprintf(target, sizeof target, "system");
+    else snprintf(target, sizeof target, "gui/%s", uid);
+    {
+        char *bo[] = {"/bin/launchctl", "bootout", target, plist, 0};
+        char *bs[] = {"/bin/launchctl", "bootstrap", target, plist, 0};
+        qm_run(bo, 1); /* not loaded yet is fine */
+        r = qm_run(bs, 0);
+    }
+    printf("cxqga-mac: installed %s, %s %s (%s), vsock port %u\n", bin, root ? "LaunchDaemon" : "LaunchAgent", plist,
+           r == 0 ? "running" : "load failed", port);
+    if (root) return r == 0 ? 0 : 1;
+    /* the running agent asks for Accessibility itself, so the dialog and the
+       Settings entry name cxqga-mac rather than this Terminal */
+    printf("cxqga-mac: if asked, allow cxqga-mac in System Settings > Privacy & Security > Accessibility\n");
+    return r == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    unsigned port = QM_PORT;
+    int stdio = 0, install = 0, prompt = 0, root = 0, i;
+    qm_t0 = sy_mono_ns();
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--stdio")) stdio = 1;
+        else if (!strcmp(argv[i], "--install")) install = 1;
+        else if (!strcmp(argv[i], "--install-root")) {
+            install = 1;
+            root = 1;
+            if (port == QM_PORT) port = QM_ROOT_PORT;
+        }
+        else if (!strcmp(argv[i], "--prompt")) prompt = 1;
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = (unsigned)atoi(argv[++i]);
+        else {
+            sy_eprintf("usage: cxqga-mac [--port N | --stdio] | --install [--port N] | --install-root [--port N] | --prompt\n");
+            return 2;
+        }
+    }
+    if (install) return qm_install(argv[0], port, root);
+    if (prompt) {
+        int t = qx_prompt();
+        printf("accessibility: %s\n", t == 1 ? "trusted" : t == 0 ? "not trusted (listed in System Settings > Privacy & Security > Accessibility)" : "unavailable");
+        return t == 1 ? 0 : 1;
+    }
+    qm_line = (char *)malloc(QM_LINE_MAX + 1);
+    if (!qm_line) return 1;
+    if (stdio) {
+        qm_ready();
+        qm_serve();
+        return 0;
+    }
+    if (sy_uid() != 0 && qx_prompt() == 0) sy_eprintf("cxqga-mac: not trusted for Accessibility yet; asked the user\n");
+    return qm_vsock_serve(port);
+}

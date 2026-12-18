@@ -6,10 +6,79 @@ Guide: [`pkgs/rfb/README.md`](../../../pkgs/rfb/README.md)
 
 | Module | Use | Version | Deps | Checks | Summary |
 | --- | --- | --- | --- | --- | --- |
+| [`rfb.client`](#rfbclient) | `#pragma cx use rfb.client` | 0.1.0 | rfb.vncauth,mem.heap | `pkgs/rfb/check-client.cx` | RFB/VNC client: 3.3/3.7/3.8 handshake, None and VNC auth, Raw updates, DesktopSize/ExtendedDesktopSize, keys, pointer, clipboard (cx-qemu macOS screens) |
 | [`rfb.keymap`](#rfbkeymap) | `#pragma cx use rfb.keymap` | 0.1.0 | - | - | X11 keysyms to Linux evdev key codes (US layout) with shift flags, for virtio-input sinks |
 | [`rfb.rfb`](#rfbrfb) | `#pragma cx use rfb.rfb` | 0.1.1 | rfb.vncauth,rfb.web,crypto.sha1,crypto.b64,mem.heap | `pkgs/rfb/check-rfb.cx` | RFB/VNC server for a live screen: frame-source + input-sink interface, dirty tiles, Raw/RRE/Hextile, DesktopSize, VNC auth, browser viewer over WebSocket; no third-party code |
 | [`rfb.vncauth`](#rfbvncauth) | `#pragma cx use rfb.vncauth` | 0.1.0 | sys.syscall | `pkgs/rfb/check-vncauth.cx` | DES (FIPS 46-3) and RFB VNC Authentication challenge/response; loopback or LAN only; no third-party code |
 | [`rfb.web`](#rfbweb) | `#pragma cx use rfb.web` | 0.1.0 | - | - | Browser RFB viewer page (RFC 6143 client over WebSocket: Hextile/RRE/CopyRect/Raw, DesktopSize, VNC auth, keyboard/pointer/clipboard) |
+
+## rfb.client
+
+Source: [`pkgs/rfb/client.cx`](../../../pkgs/rfb/client.cx)
+
+RFB/VNC client: 3.3/3.7/3.8 handshake, None and VNC auth, Raw updates, DesktopSize/ExtendedDesktopSize, keys, pointer, clipboard (cx-qemu macOS screens)
+
+### rfc_open
+
+```c
+int rfc_open(rfc_client *c, int port, const char *password, long ms, char *err, int cap)
+```
+
+[source](../../../pkgs/rfb/client.cx#L124)
+
+### rfc_update
+
+```c
+int rfc_update(rfc_client *c, int incremental, long ms)
+```
+
+[source](../../../pkgs/rfb/client.cx#L333)
+
+### rfc_pointer
+
+```c
+int rfc_pointer(rfc_client *c, int x, int y, int buttons)
+```
+
+[source](../../../pkgs/rfb/client.cx#L358)
+
+### rfc_key
+
+```c
+int rfc_key(rfc_client *c, unsigned keysym, int down)
+```
+
+[source](../../../pkgs/rfb/client.cx#L372)
+
+### rfc_send_cut
+
+```c
+int rfc_send_cut(rfc_client *c, const char *text, long n)
+```
+
+[source](../../../pkgs/rfb/client.cx#L382)
+
+### rfc_cut
+
+```c
+long rfc_cut(rfc_client *c, char *dst, long cap)
+```
+
+[source](../../../pkgs/rfb/client.cx#L392)
+
+### rfc_close
+
+```c
+void rfc_close(rfc_client *c)
+```
+
+[source](../../../pkgs/rfb/client.cx#L401)
+
+### Constants and types
+
+| Name | Kind | Definition | Note |
+| --- | --- | --- | --- |
+| `rfc_client` | type | `typedef struct rfc_client` |  |
 
 ## rfb.keymap
 

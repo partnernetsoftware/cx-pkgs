@@ -1,0 +1,651 @@
+#pragma cx module vz
+/* pkgs/vm/vz.cx -- macOS guests through Apple's Virtualization.framework (vm.vz), pure .cx.
+ *
+ * Implements: a macOS (arm64) virtual machine from the public Virtualization.framework classes as
+ * Apple documents them (VZVirtualMachineConfiguration, VZMacPlatformConfiguration, VZMacOSBootLoader,
+ * VZVirtioBlockDeviceConfiguration, VZNATNetworkDeviceAttachment, VZMacGraphicsDeviceConfiguration,
+ * VZUSBKeyboardConfiguration, VZUSBScreenCoordinatePointingDeviceConfiguration,
+ * VZVirtioSocketDeviceConfiguration, VZVirtioFileSystemDeviceConfiguration, VZVirtualMachine and its
+ * start/stop/pause/resume/save/restore calls), driven through os.objc (no linking, no Swift).
+ * The screen goes out through the framework's built-in VNC server (_VZVNCServer, a private class
+ * that ships in the framework since macOS 13; password protected here); pkgs/rfb/client.cx reads
+ * it back for screenshots and input. Apple silicon runs macOS arm64 guests (at most two at once
+ * per Mac, an Apple licence limit the framework enforces); macOS x86_64 programs run in such a
+ * guest under Rosetta 2.
+ *
+ * The program must be signed with the com.apple.security.virtualization entitlement (ad hoc is
+ * enough: codesign -s - --entitlements ent.plist prog); without it creating the VM fails.
+ *
+ * Linux guests (o.linux): direct boot of an uncompressed arm64 Image (VZLinuxBootLoader) with an
+ * optional initrd, disks, NAT, a virtio console on standard output (hvc0), virtio-fs shares, and
+ * Rosetta for Linux as the virtio-fs tag "rosetta" (the guest mounts it and registers it with
+ * binfmt_misc to run x86_64 ELF binaries).
+ *
+ * A macOS guest is a directory: either a UTM bundle (NAME.utm: config.plist + Data/<disk>.img +
+ * Data/AuxiliaryStorage, Apple backend) or a cx-qemu bundle (disk.img, aux.img, hw.bin, mid.bin
+ * and an optional vm.tsv of KEY<TAB>VALUE lines: cpus, mem_mb, width, height, ppi, mac).
+ *
+ *   int  vz_supported(void)                                1 on macOS with the framework
+ *   void vz_init(vz_opts *o)                               defaults (4 CPUs, 4 GiB, 1920x1200, NAT)
+ *   int  vz_bundle(vz_opts *o, const char *dir, char *err, int cap)    fill O from a guest dir
+ *   int  vz_rosetta(void)                                  Rosetta for Linux: 2 installed, 1 not, 0 n/a
+ *   int  vz_open(vz_vm *v, const vz_opts *o, char *err, int cap)       configure, validate, create
+ *   int  vz_start(vz_vm *v, long timeout_ms, char *err, int cap)
+ *   int  vz_state(vz_vm *v)                                VZ_STOPPED, VZ_RUNNING, ...
+ *   int  vz_request_stop(vz_vm *v)                         the guest's power button (shut down)
+ *   int  vz_stop(vz_vm *v, long timeout_ms)                pull the plug
+ *   int  vz_pause(vz_vm *v, long ms) / vz_resume(vz_vm *v, long ms)
+ *   int  vz_save(vz_vm *v, const char *path, long ms)      macOS 14+: state file of a paused VM
+ *   int  vz_restore(vz_vm *v, const char *path, long ms)   into a stopped VM of the same config
+ *   int  vz_vnc(vz_vm *v, int port, const char *password)  start the VNC server; its port
+ *   int  vz_vsock(vz_vm *v, unsigned port, long timeout_ms)  connect to a guest vsock port; an fd
+ *   void vz_close(vz_vm *v)
+ *
+ * All framework calls run on the VM's own serial dispatch queue (dispatch_sync_f); completion
+ * handlers set a flag the caller polls with a deadline. Results: 0 (or a value) on success,
+ * -errno on failure: -ENOSYS off macOS, -EPERM no entitlement / framework refusal, -EINVAL bad
+ * bundle, -ETIMEDOUT, -EIO with the framework's message in ERR. */
+#pragma cx use os.objc
+#pragma cx use sys.fs
+#pragma cx use sys.fd
+#pragma cx use sys.time
+#pragma cx use sys.sysinfo
+#pragma cx use mem.heap
+#pragma cx use crypto.b64
+
+/* VZVirtualMachineState */
+enum {
+    VZ_STOPPED = 0,
+    VZ_RUNNING = 1,
+    VZ_PAUSED = 2,
+    VZ_ERROR = 3,
+    VZ_STARTING = 4,
+    VZ_PAUSING = 5,
+    VZ_RESUMING = 6,
+    VZ_STOPPING = 7,
+    VZ_SAVING = 8,
+    VZ_RESTORING = 9
+};
+
+enum { VZ_PATH = 1024, VZ_BLOB = 1024 };
+
+typedef struct vz_opts {
+    char disk[VZ_PATH], aux[VZ_PATH];
+    unsigned char hw[VZ_BLOB], mid[VZ_BLOB];
+    int hw_n, mid_n;
+    int cpus;       /* default 4 */
+    long mem_mb;    /* default 4096 */
+    int width, height, ppi; /* default 1920x1200 @ 80 (1 point = 1 pixel) */
+    char mac[32];   /* "" = random */
+    int disk_ro;
+    char share[VZ_PATH]; /* host directory shared with the guest, "" none: macOS automounts it as
+                            "My Shared Files"; Linux mounts it with mount -t virtiofs TAG */
+    int share_ro;
+    char share_tag[64];  /* Linux: virtio-fs tag of SHARE, "" = "cxq" */
+    char job_disk[VZ_PATH]; /* a second virtio-blk disk (the job's files), "" none */
+    int no_net;     /* 1: no network device (default: NAT, the "user" network) */
+    int console;    /* 1: a virtio console whose output goes to standard output (Linux hvc0;
+                       macOS /dev/cu.virtio), input none */
+    /* Linux guests (linux = 1): direct boot of an arm64 Image; no graphics */
+    int linux;
+    char kernel[VZ_PATH], initrd[VZ_PATH]; /* uncompressed arm64 Image; initrd "" none */
+    char cmdline[4096];
+    int rosetta;    /* Linux: share Rosetta for Linux under the tag "rosetta" (x86_64 binaries) */
+} vz_opts;
+
+typedef struct vz_vm {
+    void *cfg, *vm, *q, *vnc, *sockdev;
+    int open;
+} vz_vm;
+
+/* ---- completion plumbing: one VM per process uses these at a time ---- */
+static oc_blk vz_b_err, vz_b_conn;
+static volatile int vz_done;
+static void *vz_cb_err;
+static void *vz_cb_obj;
+static void vz_on_err(oc_blk *b, void *err) {
+    vz_cb_err = err ? oc_retain(err) : 0;
+    vz_done = 1;
+}
+static void vz_on_conn(oc_blk *b, void *conn, void *err) {
+    vz_cb_obj = conn ? oc_retain(conn) : 0;
+    vz_cb_err = err ? oc_retain(err) : 0;
+    vz_done = 1;
+}
+static void vz_blocks(void) {
+    if (!vz_b_err.invoke) oc_block(&vz_b_err, (void *)vz_on_err, "v@?@");
+    if (!vz_b_conn.invoke) oc_block(&vz_b_conn, (void *)vz_on_conn, "v@?@@");
+}
+static int vz_wait(long ms) {
+    int64_t end = sy_mono_ns() + (int64_t)ms * 1000000;
+    while (!vz_done) {
+        if (sy_mono_ns() > end) return -ETIMEDOUT;
+        sy_sleep_ms(5);
+    }
+    return 0;
+}
+
+static void vz_msg(char *err, int cap, const char *what, void *nserr) {
+    char t[512];
+    if (!err || cap <= 0) return;
+    if (nserr) {
+        oc_err(nserr, t, sizeof t);
+        snprintf(err, (size_t)cap, "%s: %s", what, t);
+    } else
+        snprintf(err, (size_t)cap, "%s", what);
+}
+
+int vz_supported(void) {
+    return oc_load() == 0 && oc_framework("Virtualization") != 0 && oc_cls("VZVirtualMachine") != 0;
+}
+
+/* ---- guest bundles ---- */
+static int vz_join(char *dst, int cap, const char *a, const char *b) {
+    int n = snprintf(dst, (size_t)cap, "%s/%s", a, b);
+    return n > 0 && n < cap ? 0 : -ENAMETOOLONG;
+}
+
+static int vz_exists(const char *p) {
+    sy_stat_t st;
+    return sy_stat(p, &st) == 0;
+}
+
+static int vz_read_blob(const char *path, unsigned char *dst, int cap) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    int r = sy_read_file(path, &b, &n, cap);
+    if (r < 0) return r;
+    if (n <= 0 || n > cap) {
+        mm_free(b);
+        return -EINVAL;
+    }
+    memcpy(dst, b, (size_t)n);
+    mm_free(b);
+    return (int)n;
+}
+
+/* The value of the first "<key>KEY</key>" in a property list when that value is a <TAG>...</TAG>
+   element (only white space between the two). 0 and the value span, or -ENOENT. X is NUL
+   terminated at N. */
+static int vz_plist_val(const char *x, long n, const char *key, const char *tag, const char **v, long *vn) {
+    char k[128], open[32], close[32];
+    const char *p, *e;
+    size_t ol;
+    snprintf(k, sizeof k, "<key>%s</key>", key);
+    snprintf(open, sizeof open, "<%s>", tag);
+    snprintf(close, sizeof close, "</%s>", tag);
+    p = strstr(x, k);
+    if (!p) return -ENOENT;
+    p += strlen(k);
+    while (*p && isspace((unsigned char)*p)) p++;
+    ol = strlen(open);
+    if (strncmp(p, open, ol) != 0) return -ENOENT;
+    p += ol;
+    e = strstr(p, close);
+    if (!e || e > x + n) return -ENOENT;
+    *v = p;
+    *vn = (long)(e - p);
+    return 0;
+}
+
+static long vz_plist_int(const char *x, long n, const char *key, long dflt) {
+    const char *v;
+    long vn;
+    if (vz_plist_val(x, n, key, "integer", &v, &vn) != 0) return dflt;
+    return strtol(v, 0, 10);
+}
+
+static int vz_plist_data(const char *x, long n, const char *key, unsigned char *dst, int cap) {
+    const char *v;
+    long vn, i, k = 0;
+    char *t;
+    int r;
+    if (vz_plist_val(x, n, key, "data", &v, &vn) != 0) return -ENOENT;
+    t = (char *)mm_alloc(vn + 1);
+    if (!t) return -ENOMEM;
+    for (i = 0; i < vn; i++)
+        if (!isspace((unsigned char)v[i])) t[k++] = v[i];
+    r = cs_b64_decode(t, k, dst, cap);
+    mm_free(t);
+    return r;
+}
+
+static int vz_plist_str(const char *x, long n, const char *key, char *dst, int cap) {
+    const char *v;
+    long vn;
+    if (vz_plist_val(x, n, key, "string", &v, &vn) != 0) return -ENOENT;
+    if (vn >= cap) return -ENAMETOOLONG;
+    memcpy(dst, v, (size_t)vn);
+    dst[vn] = 0;
+    return 0;
+}
+
+void vz_init(vz_opts *o) {
+    memset(o, 0, sizeof *o);
+    o->cpus = 4;
+    o->mem_mb = 4096;
+    o->width = 1920;
+    o->height = 1200;
+    o->ppi = 80;
+}
+
+static int vz_bundle_utm(vz_opts *o, const char *dir, char *err, int cap) {
+    char p[VZ_PATH], img[256];
+    unsigned char *x = 0;
+    int64_t n = 0;
+    int r;
+    if (vz_join(p, sizeof p, dir, "config.plist")) return -ENAMETOOLONG;
+    r = sy_read_file(p, &x, &n, 1 << 20);
+    if (r < 0) {
+        vz_msg(err, cap, "config.plist unreadable", 0);
+        return r;
+    }
+    {
+        const char *s = (const char *)x;
+        if (!strstr(s, "<string>Apple</string>") || !strstr(s, "<key>MacPlatform</key>")) {
+            vz_msg(err, cap, "not an Apple-backend macOS UTM bundle", 0);
+            mm_free(x);
+            return -EINVAL;
+        }
+        o->hw_n = vz_plist_data(s, (long)n, "HardwareModel", o->hw, VZ_BLOB);
+        o->mid_n = vz_plist_data(s, (long)n, "MachineIdentifier", o->mid, VZ_BLOB);
+        o->cpus = (int)vz_plist_int(s, (long)n, "CPUCount", o->cpus);
+        o->mem_mb = vz_plist_int(s, (long)n, "MemorySize", o->mem_mb);
+        o->width = (int)vz_plist_int(s, (long)n, "WidthPixels", o->width);
+        o->height = (int)vz_plist_int(s, (long)n, "HeightPixels", o->height);
+        o->ppi = (int)vz_plist_int(s, (long)n, "PixelsPerInch", o->ppi);
+        vz_plist_str(s, (long)n, "MacAddress", o->mac, sizeof o->mac);
+        r = vz_plist_str(s, (long)n, "ImageName", img, sizeof img);
+    }
+    mm_free(x);
+    if (o->hw_n <= 0 || o->mid_n <= 0 || r != 0) {
+        vz_msg(err, cap, "config.plist lacks HardwareModel, MachineIdentifier or a drive", 0);
+        return -EINVAL;
+    }
+    snprintf(p, sizeof p, "%s/Data/%s", dir, img);
+    snprintf(o->disk, sizeof o->disk, "%s", p);
+    snprintf(o->aux, sizeof o->aux, "%s/Data/AuxiliaryStorage", dir);
+    return 0;
+}
+
+static int vz_bundle_plain(vz_opts *o, const char *dir, char *err, int cap) {
+    char p[VZ_PATH];
+    unsigned char *x = 0;
+    int64_t n = 0;
+    vz_join(p, sizeof p, dir, "hw.bin");
+    o->hw_n = vz_read_blob(p, o->hw, VZ_BLOB);
+    vz_join(p, sizeof p, dir, "mid.bin");
+    o->mid_n = vz_read_blob(p, o->mid, VZ_BLOB);
+    if (o->hw_n <= 0 || o->mid_n <= 0) {
+        vz_msg(err, cap, "hw.bin / mid.bin missing (hardware model and machine identifier)", 0);
+        return -EINVAL;
+    }
+    vz_join(o->disk, sizeof o->disk, dir, "disk.img");
+    vz_join(o->aux, sizeof o->aux, dir, "aux.img");
+    vz_join(p, sizeof p, dir, "vm.tsv");
+    if (sy_read_file(p, &x, &n, 1 << 16) >= 0) {
+        char *s = (char *)x, *line = s, *nl, *tab;
+        while (line && *line) {
+            nl = strchr(line, '\n');
+            if (nl) *nl = 0;
+            tab = strchr(line, '\t');
+            if (tab) {
+                *tab = 0;
+                if (!strcmp(line, "cpus")) o->cpus = atoi(tab + 1);
+                else if (!strcmp(line, "mem_mb")) o->mem_mb = atol(tab + 1);
+                else if (!strcmp(line, "width")) o->width = atoi(tab + 1);
+                else if (!strcmp(line, "height")) o->height = atoi(tab + 1);
+                else if (!strcmp(line, "ppi")) o->ppi = atoi(tab + 1);
+                else if (!strcmp(line, "mac")) snprintf(o->mac, sizeof o->mac, "%s", tab + 1);
+            }
+            line = nl ? nl + 1 : 0;
+        }
+        mm_free(x);
+    }
+    return 0;
+}
+
+int vz_bundle(vz_opts *o, const char *dir, char *err, int cap) {
+    char p[VZ_PATH];
+    int r;
+    if (!o || !dir) return -EINVAL;
+    vz_init(o);
+    if (vz_join(p, sizeof p, dir, "config.plist") == 0 && vz_exists(p))
+        r = vz_bundle_utm(o, dir, err, cap);
+    else
+        r = vz_bundle_plain(o, dir, err, cap);
+    if (r) return r;
+    if (!vz_exists(o->disk) || !vz_exists(o->aux)) {
+        vz_msg(err, cap, "disk image or auxiliary storage missing", 0);
+        return -ENOENT;
+    }
+    return 0;
+}
+
+/* Rosetta for Linux on this host: 2 installed, 1 not installed (softwareupdate --install-rosetta),
+   0 not supported (Intel Mac, macOS < 13), -ENOSYS off macOS. */
+int vz_rosetta(void) {
+    void *cls;
+    if (!vz_supported()) return -ENOSYS;
+    cls = oc_cls("VZLinuxRosettaDirectoryShare");
+    return cls ? (int)oc_long(cls, "availability") : 0;
+}
+
+/* ---- the machine ---- */
+static vz_vm *vz_cur;
+static const vz_opts *vz_cur_o;
+static int vz_cur_r;
+static char vz_cur_err[512];
+
+static void *vz_arr1(void *o) { return oc_array(&o, 1); }
+
+static void vz_q_create(void *ctx) {
+    vz_vm *v = vz_cur;
+    v->vm = oc_send2(oc_alloc("VZVirtualMachine"), "initWithConfiguration:queue:", v->cfg, v->q);
+    if (v->vm) {
+        void *socks = oc_send(v->vm, "socketDevices");
+        v->sockdev = oc_count(socks) > 0 ? oc_at(socks, 0) : 0;
+    }
+}
+
+int vz_open(vz_vm *v, const vz_opts *o, char *err, int cap) {
+    void *pool, *plat, *hw, *mid, *aux, *att, *net, *g, *nerr = 0;
+    void *disp;
+    int r = 0;
+    if (!v || !o) return -EINVAL;
+    memset(v, 0, sizeof *v);
+    if (!vz_supported()) {
+        vz_msg(err, cap, "Virtualization.framework is not available (macOS 12+ only)", 0);
+        return -ENOSYS;
+    }
+    vz_blocks();
+    pool = oc_pool_push();
+    v->cfg = oc_new("VZVirtualMachineConfiguration");
+    if (o->linux) {
+        void *bl;
+        if (!o->kernel[0] || !vz_exists(o->kernel) || (o->initrd[0] && !vz_exists(o->initrd))) {
+            vz_msg(err, cap, "kernel or initrd missing", 0);
+            r = -ENOENT;
+            goto out;
+        }
+        bl = oc_send1(oc_alloc("VZLinuxBootLoader"), "initWithKernelURL:", oc_url(o->kernel));
+        if (o->initrd[0]) oc_send1(bl, "setInitialRamdiskURL:", oc_url(o->initrd));
+        oc_send1(bl, "setCommandLine:", oc_str(o->cmdline[0] ? o->cmdline : "console=hvc0"));
+        oc_send1(v->cfg, "setBootLoader:", bl);
+        if (oc_cls("VZGenericPlatformConfiguration")) oc_send1(v->cfg, "setPlatform:", oc_new("VZGenericPlatformConfiguration"));
+    } else {
+        plat = oc_new("VZMacPlatformConfiguration");
+        hw = oc_send1(oc_alloc("VZMacHardwareModel"), "initWithDataRepresentation:", oc_data(o->hw, o->hw_n));
+        mid = o->mid_n > 0 ? oc_send1(oc_alloc("VZMacMachineIdentifier"), "initWithDataRepresentation:", oc_data(o->mid, o->mid_n))
+                           : oc_new("VZMacMachineIdentifier");
+        aux = oc_send1(oc_alloc("VZMacAuxiliaryStorage"), "initWithURL:", oc_url(o->aux));
+        if (!hw || !mid || !aux || !oc_long(hw, "isSupported")) {
+            vz_msg(err, cap, "hardware model unsupported on this host, or bad machine identifier", 0);
+            r = -EINVAL;
+            goto out;
+        }
+        oc_send1(plat, "setHardwareModel:", hw);
+        oc_send1(plat, "setMachineIdentifier:", mid);
+        oc_send1(plat, "setAuxiliaryStorage:", aux);
+        oc_send1(v->cfg, "setPlatform:", plat);
+        oc_send1(v->cfg, "setBootLoader:", oc_new("VZMacOSBootLoader"));
+        g = oc_new("VZMacGraphicsDeviceConfiguration");
+        disp = oc_sendlll(oc_alloc("VZMacGraphicsDisplayConfiguration"), "initWithWidthInPixels:heightInPixels:pixelsPerInch:",
+                          o->width > 0 ? o->width : 1920, o->height > 0 ? o->height : 1200, o->ppi > 0 ? o->ppi : 80);
+        oc_send1(g, "setDisplays:", vz_arr1(disp));
+        oc_send1(v->cfg, "setGraphicsDevices:", vz_arr1(g));
+        oc_send1(v->cfg, "setKeyboards:", vz_arr1(oc_new("VZUSBKeyboardConfiguration")));
+        oc_send1(v->cfg, "setPointingDevices:", vz_arr1(oc_new("VZUSBScreenCoordinatePointingDeviceConfiguration")));
+    }
+    oc_sendl(v->cfg, "setCPUCount:", o->cpus > 0 ? o->cpus : 4);
+    oc_sendl(v->cfg, "setMemorySize:", (o->mem_mb > 0 ? o->mem_mb : 4096) << 20);
+
+    {
+        void *blks[2];
+        int nb = 0, i;
+        const char *paths[2];
+        int ro[2];
+        paths[0] = o->disk;
+        ro[0] = o->disk_ro;
+        paths[1] = o->job_disk;
+        ro[1] = 0;
+        for (i = 0; i < 2; i++) {
+            if (!paths[i][0]) continue;
+            nerr = 0;
+            att = oc_sendplp(oc_alloc("VZDiskImageStorageDeviceAttachment"), "initWithURL:readOnly:error:", oc_url(paths[i]),
+                             ro[i] ? 1 : 0, &nerr);
+            if (!att) {
+                vz_msg(err, cap, i ? "job disk" : "disk image", nerr);
+                r = -EIO;
+                goto out;
+            }
+            blks[nb++] = oc_send1(oc_alloc("VZVirtioBlockDeviceConfiguration"), "initWithAttachment:", att);
+        }
+        if (nb) oc_send1(v->cfg, "setStorageDevices:", oc_array(blks, nb));
+    }
+
+    if (!o->no_net) {
+        net = oc_new("VZVirtioNetworkDeviceConfiguration");
+        oc_send1(net, "setAttachment:", oc_new("VZNATNetworkDeviceAttachment"));
+        if (o->mac[0]) {
+            void *m = oc_send1(oc_alloc("VZMACAddress"), "initWithString:", oc_str(o->mac));
+            if (m) oc_send1(net, "setMACAddress:", m);
+        }
+        oc_send1(v->cfg, "setNetworkDevices:", vz_arr1(net));
+    }
+    if (o->console) {
+        void *out = oc_sendl(oc_alloc("NSFileHandle"), "initWithFileDescriptor:", 1);
+        void *sat = oc_send2(oc_alloc("VZFileHandleSerialPortAttachment"), "initWithFileHandleForReading:fileHandleForWriting:", 0, out); /* no input */
+        void *port = oc_new("VZVirtioConsoleDeviceSerialPortConfiguration");
+        oc_send1(port, "setAttachment:", sat);
+        oc_send1(v->cfg, "setSerialPorts:", vz_arr1(port));
+    }
+    oc_send1(v->cfg, "setSocketDevices:", vz_arr1(oc_new("VZVirtioSocketDeviceConfiguration")));
+    oc_send1(v->cfg, "setEntropyDevices:", vz_arr1(oc_new("VZVirtioEntropyDeviceConfiguration")));
+    {
+        void *fss[2];
+        int nf = 0;
+        if (o->share[0]) {
+            void *tag = o->linux ? oc_str(o->share_tag[0] ? o->share_tag : "cxq")
+                                 : oc_send(oc_cls("VZVirtioFileSystemDeviceConfiguration"), "macOSGuestAutomountTag");
+            void *fs = oc_send1(oc_alloc("VZVirtioFileSystemDeviceConfiguration"), "initWithTag:", tag);
+            void *dir = oc_sendpl(oc_alloc("VZSharedDirectory"), "initWithURL:readOnly:", oc_url(o->share), o->share_ro ? 1 : 0);
+            oc_send1(fs, "setShare:", oc_send1(oc_alloc("VZSingleDirectoryShare"), "initWithDirectory:", dir));
+            fss[nf++] = fs;
+        }
+        if (o->linux && o->rosetta) {
+            void *rs, *fs;
+            int av = vz_rosetta();
+            if (av != 2) {
+                vz_msg(err, cap, av == 1 ? "Rosetta is not installed on this Mac (softwareupdate --install-rosetta)"
+                                         : "Rosetta for Linux is not supported on this host", 0);
+                r = -EOPNOTSUPP;
+                goto out;
+            }
+            nerr = 0;
+            rs = oc_send1(oc_alloc("VZLinuxRosettaDirectoryShare"), "initWithError:", &nerr);
+            if (!rs) {
+                vz_msg(err, cap, "Rosetta share", nerr);
+                r = -EIO;
+                goto out;
+            }
+            fs = oc_send1(oc_alloc("VZVirtioFileSystemDeviceConfiguration"), "initWithTag:", oc_str("rosetta"));
+            oc_send1(fs, "setShare:", rs);
+            fss[nf++] = fs;
+        }
+        if (nf) oc_send1(v->cfg, "setDirectorySharingDevices:", oc_array(fss, nf));
+    }
+    nerr = 0;
+    if (!oc_send1(v->cfg, "validateWithError:", &nerr)) {
+        vz_msg(err, cap, "configuration", nerr);
+        r = -EINVAL;
+        goto out;
+    }
+    v->q = oc_queue("cx.vm.vz");
+    vz_cur = v;
+    oc_sync(v->q, vz_q_create, 0);
+    if (!v->vm) {
+        vz_msg(err, cap, "VZVirtualMachine refused the configuration (entitlement com.apple.security.virtualization?)", 0);
+        r = -EPERM;
+        goto out;
+    }
+    oc_retain(v->cfg);
+    v->open = 1;
+out:
+    oc_pool_pop(pool);
+    return r;
+}
+
+/* Run the completion-handler call SEL (one block argument, "v@?@") on the queue and wait. */
+static const char *vz_sel_now;
+static void *vz_arg_now;
+static void vz_q_call(void *ctx) {
+    if (vz_arg_now)
+        oc_send2(vz_cur->vm, vz_sel_now, vz_arg_now, &vz_b_err);
+    else
+        oc_send1(vz_cur->vm, vz_sel_now, &vz_b_err);
+}
+static int vz_call(vz_vm *v, const char *sel, void *arg, long ms, char *err, int cap) {
+    int r;
+    if (!v || !v->open) return -EINVAL;
+    vz_cur = v;
+    vz_done = 0;
+    vz_cb_err = 0;
+    vz_sel_now = sel;
+    vz_arg_now = arg;
+    oc_sync(v->q, vz_q_call, 0);
+    r = vz_wait(ms);
+    if (r) {
+        vz_msg(err, cap, "timed out", 0);
+        return r;
+    }
+    if (vz_cb_err) {
+        vz_msg(err, cap, sel, vz_cb_err);
+        oc_release(vz_cb_err);
+        vz_cb_err = 0;
+        return -EIO;
+    }
+    return 0;
+}
+
+int vz_start(vz_vm *v, long timeout_ms, char *err, int cap) {
+    return vz_call(v, "startWithCompletionHandler:", 0, timeout_ms, err, cap);
+}
+int vz_stop(vz_vm *v, long ms) { return vz_call(v, "stopWithCompletionHandler:", 0, ms, 0, 0); }
+int vz_pause(vz_vm *v, long ms) { return vz_call(v, "pauseWithCompletionHandler:", 0, ms, 0, 0); }
+int vz_resume(vz_vm *v, long ms) { return vz_call(v, "resumeWithCompletionHandler:", 0, ms, 0, 0); }
+int vz_save(vz_vm *v, const char *path, long ms) {
+    void *pool = oc_pool_push();
+    int r = vz_call(v, "saveMachineStateToURL:completionHandler:", oc_url(path), ms, 0, 0);
+    oc_pool_pop(pool);
+    return r;
+}
+int vz_restore(vz_vm *v, const char *path, long ms) {
+    void *pool = oc_pool_push();
+    int r = vz_call(v, "restoreMachineStateFromURL:completionHandler:", oc_url(path), ms, 0, 0);
+    oc_pool_pop(pool);
+    return r;
+}
+
+static long vz_long_now;
+static void vz_q_state(void *ctx) { vz_long_now = oc_long(vz_cur->vm, "state"); }
+int vz_state(vz_vm *v) {
+    if (!v || !v->open) return -EINVAL;
+    vz_cur = v;
+    oc_sync(v->q, vz_q_state, 0);
+    return (int)vz_long_now;
+}
+
+static void vz_q_reqstop(void *ctx) {
+    void *e = 0;
+    vz_long_now = oc_long(vz_cur->vm, "canRequestStop") ? (long)oc_send1(vz_cur->vm, "requestStopWithError:", &e) : 0;
+}
+int vz_request_stop(vz_vm *v) {
+    if (!v || !v->open) return -EINVAL;
+    vz_cur = v;
+    oc_sync(v->q, vz_q_reqstop, 0);
+    return vz_long_now ? 0 : -EIO;
+}
+
+/* VNC: the framework's own server, bound to every interface by the framework, so always with a
+   password (VNC authentication, at most 8 characters are used by the protocol). */
+typedef void *(*vz_fn_vnc_init)(void *, void *, unsigned short, void *, void *);
+static int vz_vnc_port_arg;
+static const char *vz_vnc_pw;
+static void vz_q_vnc(void *ctx) {
+    vz_vm *v = vz_cur;
+    void *sec = oc_send1(oc_alloc("_VZVNCAuthenticationSecurityConfiguration"), "initWithPassword:", oc_str(vz_vnc_pw));
+    void *cls = oc_cls("_VZVNCServer");
+    if (!sec || !cls) return;
+    v->vnc = ((vz_fn_vnc_init)oc_msg())(oc_send(cls, "alloc"), oc_sel("initWithPort:queue:securityConfiguration:"),
+                                       (unsigned short)vz_vnc_port_arg, v->q, sec);
+    if (!v->vnc) return;
+    oc_send1(v->vnc, "setVirtualMachine:", v->vm);
+    oc_send(v->vnc, "start");
+}
+static void vz_q_vnc_port(void *ctx) { vz_long_now = vz_cur->vnc ? oc_long(vz_cur->vnc, "port") : 0; }
+
+int vz_vnc(vz_vm *v, int port, const char *password) {
+    int64_t end;
+    void *pool;
+    if (!v || !v->open || !password || !password[0] || port < 0 || port > 65535) return -EINVAL;
+    if (!oc_cls("_VZVNCServer")) return -EOPNOTSUPP;
+    pool = oc_pool_push();
+    vz_cur = v;
+    vz_vnc_port_arg = port;
+    vz_vnc_pw = password;
+    oc_sync(v->q, vz_q_vnc, 0);
+    oc_pool_pop(pool);
+    if (!v->vnc) return -EIO;
+    end = sy_mono_ns() + 5000000000LL; /* the listening port is known once the server is up */
+    for (;;) {
+        oc_sync(v->q, vz_q_vnc_port, 0);
+        if (vz_long_now > 0 || sy_mono_ns() > end) break;
+        sy_sleep_ms(10);
+    }
+    return vz_long_now > 0 ? (int)vz_long_now : -EIO;
+}
+
+static unsigned vz_vs_port;
+static void vz_q_vsock(void *ctx) {
+    typedef void (*vz_fn_connect)(void *, void *, unsigned, void *);
+    ((vz_fn_connect)oc_msg())(vz_cur->sockdev, oc_sel("connectToPort:completionHandler:"), vz_vs_port, &vz_b_conn);
+}
+
+/* Connect to guest vsock PORT, retrying until TIMEOUT_MS (the guest service may not be up yet).
+   Returns a file descriptor the caller owns (a dup of the framework's), or -errno. */
+int vz_vsock(vz_vm *v, unsigned port, long timeout_ms) {
+    int64_t end = sy_mono_ns() + (int64_t)timeout_ms * 1000000;
+    if (!v || !v->open || !v->sockdev) return -EINVAL;
+    for (;;) {
+        int r;
+        vz_cur = v;
+        vz_done = 0;
+        vz_cb_obj = vz_cb_err = 0;
+        vz_vs_port = port;
+        oc_sync(v->q, vz_q_vsock, 0);
+        r = vz_wait(timeout_ms > 0 ? timeout_ms : 1);
+        if (r == 0 && vz_cb_obj) {
+            int fd = (int)oc_long(vz_cb_obj, "fileDescriptor");
+            int d = fd >= 0 ? sy_dup(fd) : -1;
+            oc_send(vz_cb_obj, "close");
+            oc_release(vz_cb_obj);
+            vz_cb_obj = 0;
+            return d >= 0 ? d : -EIO;
+        }
+        if (vz_cb_err) oc_release(vz_cb_err);
+        vz_cb_err = 0;
+        if (sy_mono_ns() > end) return -ETIMEDOUT;
+        sy_sleep_ms(250);
+    }
+}
+
+static void vz_q_close(void *ctx) {
+    if (vz_cur->vnc) oc_send(vz_cur->vnc, "stop");
+}
+void vz_close(vz_vm *v) {
+    if (!v || !v->open) return;
+    vz_cur = v;
+    oc_sync(v->q, vz_q_close, 0);
+    v->open = 0;
+}

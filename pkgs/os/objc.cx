@@ -1,0 +1,268 @@
+#pragma cx module objc
+/* pkgs/os/objc.cx -- the Objective-C runtime, Foundation and libdispatch from cx on macOS (os.objc).
+ *
+ * Implements: calls into Apple frameworks through the public Objective-C runtime C API
+ * (objc_getClass, sel_registerName, objc_msgSend, objc_autoreleasePoolPush/Pop), the documented
+ * block ABI (clang "Block Implementation Specification": a global block literal with a signature),
+ * and libdispatch's function variants (dispatch_queue_create, dispatch_sync_f, dispatch_async_f).
+ *
+ * Nothing is linked: sys.dl sy_dl_addr finds dlopen/dlsym in the dyld shared cache, then the
+ * runtime, libSystem and any framework (oc_framework) are opened at run time. Off macOS every
+ * entry point returns -ENOSYS or 0, so the unit builds for all six targets.
+ *
+ * objc_msgSend is one entry point with no prototype of its own: a caller casts it to the method's
+ * C type. On arm64 that is the plain AAPCS64 call; a CGPoint/CGSize argument (two doubles) is
+ * passed as two double arguments, which is the same register assignment (v0/v1, HFA rule). The
+ * helpers below cover the shapes the cx users need; oc_msg() returns the raw entry for any other.
+ *
+ *   int   oc_load(void)                       0, or -ENOSYS off macOS / runtime missing
+ *   void *oc_framework(const char *name)      dlopen /System/Library/Frameworks/NAME.framework/NAME
+ *   void *oc_lib(const char *path)            dlopen PATH (RTLD_NOW)
+ *   void *oc_sym(void *h, const char *name)   dlsym; h 0 = libSystem
+ *   void *oc_cls(const char *name)            class or 0
+ *   void *oc_sel(const char *name)            selector
+ *   void *oc_msg(void)                        objc_msgSend, to cast
+ *   void *oc_send(void *o, const char *sel)                       id result, no argument
+ *   void *oc_send1(void *o, const char *sel, void *a)             one id/pointer argument
+ *   void *oc_send2(void *o, const char *sel, void *a, void *b)
+ *   void *oc_send3(void *o, const char *sel, void *a, void *b, void *c)
+ *   void *oc_sendl(void *o, const char *sel, long a)              one integer argument
+ *   void *oc_sendll(void *o, const char *sel, long a, long b)
+ *   void *oc_sendlll(void *o, const char *sel, long a, long b, long c)
+ *   void *oc_sendpl(void *o, const char *sel, void *a, long b)
+ *   void *oc_sendplp(void *o, const char *sel, void *a, long b, void *c)
+ *   long  oc_long(void *o, const char *sel)                       integer/BOOL result
+ *   double oc_double(void *o, const char *sel)                    double result
+ *   void *oc_new(const char *cls) / oc_alloc(const char *cls)     [C new] / [C alloc]
+ *   void  oc_release(void *o) / void *oc_retain(void *o)
+ *   void *oc_str(const char *utf8)            autoreleased NSString
+ *   const char *oc_utf8(void *nsstring)       its UTF-8 bytes (valid while the string lives), "" for nil
+ *   void *oc_url(const char *path)            file NSURL
+ *   void *oc_data(const void *p, long n)      NSData copy
+ *   void *oc_array(void **objs, long n)       NSArray
+ *   void *oc_at(void *nsarray, long i) / long oc_count(void *nsarray)
+ *   int   oc_err(void *nserror, char *dst, int cap)   localizedDescription into DST; its length
+ *   const char *oc_class_name(void *o)
+ *   void *oc_pool_push(void) / void oc_pool_pop(void *p)
+ *   void  oc_block(oc_blk *b, void *fn, const char *sig)   a global block calling FN(b, args...)
+ *   void *oc_queue(const char *label)         serial dispatch queue
+ *   void  oc_sync(void *q, void (*fn)(void *), void *ctx)   dispatch_sync_f
+ *   void  oc_async(void *q, void (*fn)(void *), void *ctx)  dispatch_async_f
+ *
+ * Blocks: FN runs on whatever thread the framework calls it on (often a dispatch worker); keep it
+ * to storing results into memory the caller polls. A block made by oc_block is never copied to the
+ * heap (BLOCK_IS_GLOBAL), so it must outlive every call: put it in static storage. */
+#pragma cx use sys.dl
+#pragma cx use sys.sysinfo
+
+typedef void *(*oc_fn_dlopen)(const char *path, int mode);
+typedef void *(*oc_fn_dlsym)(void *h, const char *name);
+typedef void *(*oc_fn_name)(const char *name);
+typedef const char *(*oc_fn_cname)(void *o);
+typedef void *(*oc_fn_void)(void);
+typedef void (*oc_fn_ptr)(void *p);
+typedef void *(*oc_fn_qcreate)(const char *label, void *attr);
+typedef void (*oc_fn_dispatch)(void *q, void *ctx, void *fn); /* fn: void (*)(void *) */
+
+typedef void *(*oc_m_0)(void *, void *);
+typedef void *(*oc_m_1)(void *, void *, void *);
+typedef void *(*oc_m_2)(void *, void *, void *, void *);
+typedef void *(*oc_m_3)(void *, void *, void *, void *, void *);
+typedef void *(*oc_m_l)(void *, void *, long);
+typedef void *(*oc_m_ll)(void *, void *, long, long);
+typedef void *(*oc_m_lll)(void *, void *, long, long, long);
+typedef void *(*oc_m_pl)(void *, void *, void *, long);
+typedef void *(*oc_m_plp)(void *, void *, void *, long, void *);
+typedef long (*oc_m_rl)(void *, void *);
+typedef double (*oc_m_rd)(void *, void *);
+
+/* Block literal and descriptor (Block ABI, flags BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE). */
+typedef struct oc_blk_desc {
+    unsigned long reserved, size;
+    const char *sig;
+} oc_blk_desc;
+typedef struct oc_blk {
+    void *isa;
+    int flags, reserved;
+    void *invoke;
+    oc_blk_desc *desc;
+    oc_blk_desc d; /* the descriptor lives in the block's own storage */
+} oc_blk;
+
+typedef struct oc_api {
+    int state; /* 0 not tried, 1 loaded, <0 -errno */
+    oc_fn_dlopen dlopen_;
+    oc_fn_dlsym dlsym_;
+    void *objc, *sys;
+    void *msg;
+    oc_fn_name get_class, sel_reg;
+    oc_fn_cname class_name;
+    oc_fn_void pool_push;
+    oc_fn_ptr pool_pop, release;
+    oc_fn_name retain; /* id objc_retain(id): same C shape as one pointer in, one out */
+    oc_fn_qcreate q_create;
+    oc_fn_dispatch q_sync, q_async;
+    void *gblock_isa;
+} oc_api;
+
+static oc_api oc_a;
+
+static int oc_load_once(void) {
+    unsigned long long a_open = 0, a_sym = 0;
+    if (strcmp(sy_os_name(), "macos") != 0) return -ENOSYS;
+    if (sy_dl_addr(0, &a_open) != 0 || sy_dl_addr(1, &a_sym) != 0 || !a_open || !a_sym) return -ENOSYS;
+    oc_a.dlopen_ = (oc_fn_dlopen)(uintptr_t)a_open;
+    oc_a.dlsym_ = (oc_fn_dlsym)(uintptr_t)a_sym;
+    oc_a.objc = oc_a.dlopen_("/usr/lib/libobjc.A.dylib", 2);
+    oc_a.sys = oc_a.dlopen_("/usr/lib/libSystem.B.dylib", 2);
+    if (!oc_a.objc || !oc_a.sys) return -ENOSYS;
+    if (!oc_a.dlopen_("/System/Library/Frameworks/Foundation.framework/Foundation", 2)) return -ENOSYS;
+    oc_a.msg = oc_a.dlsym_(oc_a.objc, "objc_msgSend");
+    oc_a.get_class = (oc_fn_name)oc_a.dlsym_(oc_a.objc, "objc_getClass");
+    oc_a.sel_reg = (oc_fn_name)oc_a.dlsym_(oc_a.objc, "sel_registerName");
+    oc_a.class_name = (oc_fn_cname)oc_a.dlsym_(oc_a.objc, "object_getClassName");
+    oc_a.pool_push = (oc_fn_void)oc_a.dlsym_(oc_a.objc, "objc_autoreleasePoolPush");
+    oc_a.pool_pop = (oc_fn_ptr)oc_a.dlsym_(oc_a.objc, "objc_autoreleasePoolPop");
+    oc_a.release = (oc_fn_ptr)oc_a.dlsym_(oc_a.objc, "objc_release");
+    oc_a.retain = (oc_fn_name)oc_a.dlsym_(oc_a.objc, "objc_retain");
+    oc_a.q_create = (oc_fn_qcreate)oc_a.dlsym_(oc_a.sys, "dispatch_queue_create");
+    oc_a.q_sync = (oc_fn_dispatch)oc_a.dlsym_(oc_a.sys, "dispatch_sync_f");
+    oc_a.q_async = (oc_fn_dispatch)oc_a.dlsym_(oc_a.sys, "dispatch_async_f");
+    oc_a.gblock_isa = oc_a.dlsym_(oc_a.sys, "_NSConcreteGlobalBlock");
+    if (!oc_a.msg || !oc_a.get_class || !oc_a.sel_reg || !oc_a.class_name || !oc_a.pool_push ||
+        !oc_a.pool_pop || !oc_a.release || !oc_a.retain || !oc_a.q_create || !oc_a.q_sync ||
+        !oc_a.q_async || !oc_a.gblock_isa)
+        return -ENOSYS;
+    return 0;
+}
+
+int oc_load(void) {
+    if (oc_a.state == 0) {
+        int r = oc_load_once();
+        oc_a.state = r == 0 ? 1 : r;
+    }
+    return oc_a.state == 1 ? 0 : oc_a.state;
+}
+
+void *oc_lib(const char *path) {
+    if (oc_load() || !path) return 0;
+    return oc_a.dlopen_(path, 2);
+}
+
+void *oc_framework(const char *name) {
+    char p[512];
+    int n;
+    if (!name) return 0;
+    n = snprintf(p, sizeof p, "/System/Library/Frameworks/%s.framework/%s", name, name);
+    if (n <= 0 || n >= (int)sizeof p) return 0;
+    return oc_lib(p);
+}
+
+void *oc_sym(void *h, const char *name) {
+    if (oc_load() || !name) return 0;
+    return oc_a.dlsym_(h ? h : oc_a.sys, name);
+}
+
+void *oc_cls(const char *name) { return oc_load() || !name ? 0 : oc_a.get_class(name); }
+void *oc_sel(const char *name) { return oc_load() || !name ? 0 : oc_a.sel_reg(name); }
+void *oc_msg(void) { return oc_load() ? 0 : oc_a.msg; }
+
+void *oc_send(void *o, const char *sel) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_0)oc_a.msg)(o, oc_a.sel_reg(sel));
+}
+void *oc_send1(void *o, const char *sel, void *a) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_1)oc_a.msg)(o, oc_a.sel_reg(sel), a);
+}
+void *oc_send2(void *o, const char *sel, void *a, void *b) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_2)oc_a.msg)(o, oc_a.sel_reg(sel), a, b);
+}
+void *oc_send3(void *o, const char *sel, void *a, void *b, void *c) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_3)oc_a.msg)(o, oc_a.sel_reg(sel), a, b, c);
+}
+void *oc_sendl(void *o, const char *sel, long a) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_l)oc_a.msg)(o, oc_a.sel_reg(sel), a);
+}
+void *oc_sendll(void *o, const char *sel, long a, long b) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_ll)oc_a.msg)(o, oc_a.sel_reg(sel), a, b);
+}
+void *oc_sendlll(void *o, const char *sel, long a, long b, long c) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_lll)oc_a.msg)(o, oc_a.sel_reg(sel), a, b, c);
+}
+void *oc_sendpl(void *o, const char *sel, void *a, long b) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_pl)oc_a.msg)(o, oc_a.sel_reg(sel), a, b);
+}
+void *oc_sendplp(void *o, const char *sel, void *a, long b, void *c) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_plp)oc_a.msg)(o, oc_a.sel_reg(sel), a, b, c);
+}
+long oc_long(void *o, const char *sel) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_rl)oc_a.msg)(o, oc_a.sel_reg(sel));
+}
+double oc_double(void *o, const char *sel) {
+    if (!o || oc_load()) return 0;
+    return ((oc_m_rd)oc_a.msg)(o, oc_a.sel_reg(sel));
+}
+
+void *oc_new(const char *cls) { return oc_send(oc_cls(cls), "new"); }
+void *oc_alloc(const char *cls) { return oc_send(oc_cls(cls), "alloc"); }
+void oc_release(void *o) {
+    if (o && oc_load() == 0) oc_a.release(o);
+}
+void *oc_retain(void *o) { return o && oc_load() == 0 ? oc_a.retain((const char *)o) : 0; }
+
+void *oc_str(const char *utf8) { return oc_send1(oc_cls("NSString"), "stringWithUTF8String:", (void *)(utf8 ? utf8 : "")); }
+const char *oc_utf8(void *s) {
+    const char *p = s ? (const char *)oc_send(s, "UTF8String") : 0;
+    return p ? p : "";
+}
+void *oc_url(const char *path) { return oc_send1(oc_cls("NSURL"), "fileURLWithPath:", oc_str(path)); }
+void *oc_data(const void *p, long n) { return oc_sendpl(oc_cls("NSData"), "dataWithBytes:length:", (void *)p, n); }
+void *oc_array(void **objs, long n) { return oc_sendpl(oc_cls("NSArray"), "arrayWithObjects:count:", objs, n); }
+void *oc_at(void *arr, long i) { return oc_sendl(arr, "objectAtIndex:", i); }
+long oc_count(void *arr) { return oc_long(arr, "count"); }
+
+int oc_err(void *err, char *dst, int cap) {
+    const char *s;
+    int n;
+    if (!dst || cap <= 0) return 0;
+    s = err ? oc_utf8(oc_send(err, "localizedDescription")) : "no error object";
+    n = snprintf(dst, (size_t)cap, "%s", s);
+    return n < cap ? n : cap - 1;
+}
+
+const char *oc_class_name(void *o) { return o && oc_load() == 0 ? oc_a.class_name(o) : ""; }
+
+void *oc_pool_push(void) { return oc_load() ? 0 : oc_a.pool_push(); }
+void oc_pool_pop(void *p) {
+    if (p && oc_load() == 0) oc_a.pool_pop(p);
+}
+
+void oc_block(oc_blk *b, void *fn, const char *sig) {
+    if (!b) return;
+    memset(b, 0, sizeof *b);
+    if (oc_load()) return;
+    b->d.reserved = 0;
+    b->d.size = sizeof(oc_blk) - sizeof(oc_blk_desc);
+    b->d.sig = sig;
+    b->isa = oc_a.gblock_isa;
+    b->flags = (1 << 28) | (1 << 30); /* BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE */
+    b->invoke = fn;
+    b->desc = &b->d;
+}
+
+void *oc_queue(const char *label) { return oc_load() ? 0 : oc_a.q_create(label, 0); }
+void oc_sync(void *q, void (*fn)(void *), void *ctx) {
+    if (q && fn && oc_load() == 0) oc_a.q_sync(q, ctx, (void *)fn);
+}
+void oc_async(void *q, void (*fn)(void *), void *ctx) {
+    if (q && fn && oc_load() == 0) oc_a.q_async(q, ctx, (void *)fn);
+}
