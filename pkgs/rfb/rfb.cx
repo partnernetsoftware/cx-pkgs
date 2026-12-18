@@ -1,0 +1,1227 @@
+#pragma cx module rfb
+#pragma cx use sys.net
+#pragma cx use sys.netnb
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.heap
+#pragma cx use crypto.sha1
+#pragma cx use crypto.b64
+#pragma cx use rfb.vncauth
+#pragma cx use rfb.web
+/* pkgs/rfb/rfb.cx -- RFB (VNC) server for a live screen: watch and drive a headless machine
+ * (cx-qemu's framebuffer, or any program that has pixels) from a VNC viewer or a browser.
+ *
+ * Implements RFC 6143 (The Remote Framebuffer Protocol, version 3.8; 3.3 and 3.7 clients too):
+ * handshake, security None (1) and VNC Authentication (2, rfb.vncauth), ServerInit, the client
+ * messages SetPixelFormat (true colour, 8/16/32 bpp, either byte order), SetEncodings,
+ * FramebufferUpdateRequest, KeyEvent, PointerEvent, ClientCutText, and the server messages
+ * FramebufferUpdate (encodings Raw 0, RRE 2, Hextile 5; pseudo-encoding DesktopSize -223),
+ * Bell and ServerCutText. A second, optional port serves an HTTP page (rfb.web, the browser
+ * viewer) at "/" and RFB over WebSocket (RFC 6455, binary frames) at "/rfb". Written from the
+ * specifications; no third-party code.
+ *
+ * The machine plugs in through two narrow interfaces (rfb_ops):
+ *   frame source  ops.frame(ctx, &f) fills an rfb_frame view of the current screen: 32-bit
+ *                 little-endian pixels with the bit position of each 8-bit channel (RGBA bytes:
+ *                 r 0, g 8, b 16; a BGRX framebuffer such as a VESA/EFI LFB: r 16, g 8, b 0).
+ *                 The server copies what it needs during the call, so the view only has to stay
+ *                 valid until ops.frame returns. A size change is followed (DesktopSize).
+ *   input sink    ops.key(ctx, keysym, down), ops.pointer(ctx, x, y, buttons) with X11 keysyms
+ *                 and the RFB button mask (bit 0 left, 1 middle, 2 right, 3/4 wheel up/down,
+ *                 5/6 wheel left/right); rfb.keymap turns keysyms into Linux evdev codes.
+ *                 ops.cut_text gets clipboard text a viewer sends. Each is optional (NULL).
+ *
+ * Change detection is the server's job: the screen is compared with a shadow copy in 16x16
+ * tiles at most every opts.min_interval_ms while a viewer waits for an update, and only changed
+ * tiles are sent, merged into rectangles. rfb_damage() marks a region changed without waiting
+ * for the scan (a source that knows its dirty pages). Each viewer gets the encoding it asked
+ * for first among Hextile, RRE and Raw; per rectangle the server falls back to Raw when that is
+ * smaller. Updates are sent only after the previous one left the socket (flow control by
+ * output backlog), so a slow viewer gets fewer, larger updates and never stalls the machine.
+ *
+ * Single-threaded, poll driven: call rfb_step(s, timeout_ms) from the machine's loop (0 for a
+ * non-blocking turn). Sockets are put in non-blocking mode where the target allows it; writes are
+ * sent in chunks only when poll reports the socket writable.
+ *
+ *   int  rfb_open(rfb_server **out, const rfb_opts *o, const rfb_ops *ops)    0 or -errno
+ *   int  rfb_port(const rfb_server *s, int web)                               bound port
+ *   int  rfb_step(rfb_server *s, long timeout_ms)                             clients or -errno
+ *   void rfb_damage(rfb_server *s, int x, int y, int w, int h)
+ *   int  rfb_bell(rfb_server *s)                                              clients reached
+ *   int  rfb_cut_text(rfb_server *s, const char *text, long n)                clients reached
+ *   int  rfb_clients(const rfb_server *s)
+ *   void rfb_stats(const rfb_server *s, rfb_stat *st)
+ *   void rfb_close(rfb_server *s)
+ *
+ * Security: VNC Authentication is DES with an 8-byte password and no transport protection. The
+ * default bind address is 127.0.0.1; bind elsewhere only on a trusted network or behind a tunnel.
+ * Without a password the WebSocket port refuses a browser Origin that does not match its Host
+ * (a page on another site cannot drive the machine through the viewer's port).
+ */
+
+enum {
+    RFB_TILE = 16,
+    RFB_MAXCL = 32,
+    RFB_ENC_RAW = 0, RFB_ENC_COPYRECT = 1, RFB_ENC_RRE = 2, RFB_ENC_HEXTILE = 5,
+    RFB_ENC_DESKTOPSIZE = -223,
+    RFB_IN_CAP = 1 << 20,           /* one client message (ClientCutText) at most */
+    RFB_HTTP_CAP = 8192,
+    RFB_SEND_CHUNK = 256 * 1024,
+    RFB_SEND_CHUNK_BLOCKING = 8192, /* a blocking socket takes this much once poll says writable */
+    RFB_MAX_DIM = 16384,
+    /* client states */
+    RFB_ST_HTTP = 1, RFB_ST_VERSION, RFB_ST_SECTYPE, RFB_ST_AUTH, RFB_ST_INIT, RFB_ST_NORMAL,
+    RFB_ST_DRAIN,                   /* send what is queued, then close */
+    RFB_ST_DEAD
+};
+
+typedef struct rfb_frame {
+    const unsigned char *px;   /* first pixel of row 0 */
+    int w, h;                  /* pixels */
+    long stride;               /* bytes from one row to the next (>= 4 * w) */
+    int rshift, gshift, bshift;/* bit position of each 8-bit channel in the 32-bit LE pixel */
+} rfb_frame;
+
+typedef struct rfb_ops {
+    void *ctx;
+    int (*frame)(void *ctx, rfb_frame *f);
+    void (*key)(void *ctx, unsigned keysym, int down);
+    void (*pointer)(void *ctx, int x, int y, int buttons);
+    void (*cut_text)(void *ctx, const char *text, long n);
+} rfb_ops;
+
+typedef struct rfb_opts {
+    const char *bind;          /* address text; NULL = "127.0.0.1" */
+    int port;                  /* RFB port: 0 = any free port, -1 = no RFB listener */
+    int web_port;              /* HTTP + WebSocket viewer port: 0 = any, -1 = none */
+    const char *password;      /* NULL or "" = security None */
+    const char *name;          /* desktop name; NULL = "cx" */
+    int view_only;             /* 1: input from viewers is dropped */
+    int max_clients;           /* 0 = 8, at most 32 */
+    int min_interval_ms;       /* screen scan period while a viewer waits; 0 = 15 */
+} rfb_opts;
+
+typedef struct rfb_stat {
+    long updates, rects, bytes_out, bytes_in, scans, tiles_changed, keys, pointers, accepted, refused;
+} rfb_stat;
+
+typedef struct rfb_cl {
+    int fd, web, state, minor, nb;
+    unsigned char *in;  long in_n, in_cap;     /* RFB bytes from the client */
+    unsigned char *raw; long raw_n, raw_cap;   /* web: socket bytes before WebSocket decoding */
+    unsigned char *out; long out_n, out_off, out_cap;
+    unsigned char *st;  long st_n, st_cap;     /* web: one message, framed at commit */
+    /* client pixel format */
+    int bpp, big, rmax, gmax, bmax, rsh, gsh, bsh, fast32;
+    int enc;                                   /* chosen rectangle encoding */
+    int desk_ok;                               /* DesktopSize understood */
+    int want, incr, rx, ry, rw, rh;            /* outstanding FramebufferUpdateRequest */
+    unsigned seen;                             /* tile serial already sent */
+    int cw, chh;                               /* size the client knows */
+    unsigned char chal[16];
+    int lastbtn;
+} rfb_cl;
+
+typedef struct rfb_server {
+    int lfd, wfd, port, wport;
+    rfb_ops ops;
+    char name[256];
+    char pass[16];
+    int has_pass, view_only, maxcl, interval;
+    int w, h;                                  /* shadow size */
+    unsigned *shadow;                          /* 0x00RRGGBB per pixel */
+    unsigned *tstamp;                          /* per tile: serial of its last change */
+    int tw, th;                                /* tiles across, down */
+    unsigned serial;
+    int have_frame;
+    long next_scan;
+    rfb_cl cl[RFB_MAXCL];
+    int ncl;
+    rfb_stat stat;
+} rfb_server;
+
+/* ── buffers ─────────────────────────────────────────────────────────────── */
+
+static int rfb_reserve(unsigned char **b, long *cap, long need) {
+    long nc;
+    unsigned char *nb;
+    if (need <= *cap) return 0;
+    nc = *cap ? *cap : 4096;
+    while (nc < need) nc *= 2;
+    nb = (unsigned char *)mm_grow(*b, nc);
+    if (!nb) return -ENOMEM;
+    *b = nb;
+    *cap = nc;
+    return 0;
+}
+
+/* Where the RFB bytes of the message being built go: straight to out, or to st (web). */
+static int rfb_put(rfb_cl *c, const void *p, long n) {
+    if (c->state == RFB_ST_DEAD) return -EPIPE;
+    if (c->web) {
+        if (rfb_reserve(&c->st, &c->st_cap, c->st_n + n) < 0) { c->state = RFB_ST_DEAD; return -ENOMEM; }
+        memcpy(c->st + c->st_n, p, (size_t)n);
+        c->st_n += n;
+    } else {
+        if (rfb_reserve(&c->out, &c->out_cap, c->out_n + n) < 0) { c->state = RFB_ST_DEAD; return -ENOMEM; }
+        memcpy(c->out + c->out_n, p, (size_t)n);
+        c->out_n += n;
+    }
+    return 0;
+}
+
+static unsigned char *rfb_room(rfb_cl *c, long n) {
+    unsigned char *p;
+    if (c->state == RFB_ST_DEAD) return 0;
+    if (c->web) {
+        if (rfb_reserve(&c->st, &c->st_cap, c->st_n + n) < 0) { c->state = RFB_ST_DEAD; return 0; }
+        p = c->st + c->st_n;
+        c->st_n += n;
+    } else {
+        if (rfb_reserve(&c->out, &c->out_cap, c->out_n + n) < 0) { c->state = RFB_ST_DEAD; return 0; }
+        p = c->out + c->out_n;
+        c->out_n += n;
+    }
+    return p;
+}
+
+static void rfb_u8(rfb_cl *c, int v) { unsigned char b = (unsigned char)v; rfb_put(c, &b, 1); }
+static void rfb_u16(rfb_cl *c, int v) {
+    unsigned char b[2];
+    b[0] = (unsigned char)(v >> 8); b[1] = (unsigned char)v;
+    rfb_put(c, b, 2);
+}
+static void rfb_u32(rfb_cl *c, unsigned v) {
+    unsigned char b[4];
+    b[0] = (unsigned char)(v >> 24); b[1] = (unsigned char)(v >> 16);
+    b[2] = (unsigned char)(v >> 8); b[3] = (unsigned char)v;
+    rfb_put(c, b, 4);
+}
+
+/* Raw socket bytes (HTTP answers, WebSocket frames) go to out as they are. */
+static int rfb_put_out(rfb_cl *c, const void *p, long n) {
+    if (rfb_reserve(&c->out, &c->out_cap, c->out_n + n) < 0) { c->state = RFB_ST_DEAD; return -ENOMEM; }
+    memcpy(c->out + c->out_n, p, (size_t)n);
+    c->out_n += n;
+    return 0;
+}
+
+static void rfb_ws_frame(rfb_cl *c, int op, const unsigned char *p, long n) {
+    unsigned char h[10];
+    int hn = 2, i;
+    h[0] = (unsigned char)(0x80 | op);
+    if (n < 126) h[1] = (unsigned char)n;
+    else if (n < 65536) { h[1] = 126; h[2] = (unsigned char)(n >> 8); h[3] = (unsigned char)n; hn = 4; }
+    else {
+        h[1] = 127;
+        for (i = 0; i < 8; i++) h[2 + i] = (unsigned char)((unsigned long)n >> (56 - 8 * i));
+        hn = 10;
+    }
+    rfb_put_out(c, h, hn);
+    if (n) rfb_put_out(c, p, n);
+}
+
+/* End of one server message (or batch): a web client gets it as one binary frame. */
+static void rfb_commit(rfb_cl *c) {
+    long at, k;
+    if (!c->web || c->st_n == 0 || c->state == RFB_ST_DEAD) return;
+    /* the RFB stream has no message boundaries over WebSocket: frames of at most 16 KiB let
+     * the viewer decode while a large update is still arriving */
+    for (at = 0; at < c->st_n; at += k) {
+        k = c->st_n - at < 16384 ? c->st_n - at : 16384;
+        rfb_ws_frame(c, 2, c->st + at, k);
+    }
+    c->st_n = 0;
+}
+
+/* ── pixels ──────────────────────────────────────────────────────────────── */
+
+static unsigned rfb_cpix(const rfb_cl *c, unsigned v) {
+    unsigned r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+    if (c->fast32) return (r << c->rsh) | (g << c->gsh) | (b << c->bsh);
+    r = (r * (unsigned)c->rmax + 127) / 255;
+    g = (g * (unsigned)c->gmax + 127) / 255;
+    b = (b * (unsigned)c->bmax + 127) / 255;
+    return (r << c->rsh) | (g << c->gsh) | (b << c->bsh);
+}
+
+static unsigned char *rfb_wpix(const rfb_cl *c, unsigned char *p, unsigned v) {
+    unsigned x = rfb_cpix(c, v);
+    if (c->bpp == 32) {
+        if (c->big) { p[0] = (unsigned char)(x >> 24); p[1] = (unsigned char)(x >> 16); p[2] = (unsigned char)(x >> 8); p[3] = (unsigned char)x; }
+        else { p[0] = (unsigned char)x; p[1] = (unsigned char)(x >> 8); p[2] = (unsigned char)(x >> 16); p[3] = (unsigned char)(x >> 24); }
+        return p + 4;
+    }
+    if (c->bpp == 16) {
+        if (c->big) { p[0] = (unsigned char)(x >> 8); p[1] = (unsigned char)x; }
+        else { p[0] = (unsigned char)x; p[1] = (unsigned char)(x >> 8); }
+        return p + 2;
+    }
+    p[0] = (unsigned char)x;
+    return p + 1;
+}
+
+static void rfb_pix(rfb_cl *c, unsigned v) {
+    unsigned char b[4];
+    long n = rfb_wpix(c, b, v) - b;
+    rfb_put(c, b, n);
+}
+
+static void rfb_set_format(rfb_cl *c, const unsigned char *pf) {
+    c->bpp = pf[0];
+    c->big = pf[2] != 0;
+    c->rmax = (pf[4] << 8) | pf[5];
+    c->gmax = (pf[6] << 8) | pf[7];
+    c->bmax = (pf[8] << 8) | pf[9];
+    c->rsh = pf[10]; c->gsh = pf[11]; c->bsh = pf[12];
+    c->fast32 = c->rmax == 255 && c->gmax == 255 && c->bmax == 255;
+}
+
+/* ── shadow framebuffer and change detection ─────────────────────────────── */
+
+static int rfb_resize(rfb_server *s, int w, int h) {
+    unsigned *nsh, *nts;
+    int tw = (w + RFB_TILE - 1) / RFB_TILE, th = (h + RFB_TILE - 1) / RFB_TILE, i;
+    nsh = (unsigned *)mm_zalloc((long)w * h * 4 + 4);
+    nts = (unsigned *)mm_zalloc((long)tw * th * 4 + 4);
+    if (!nsh || !nts) { mm_free(nsh); mm_free(nts); return -ENOMEM; }
+    mm_free(s->shadow);
+    mm_free(s->tstamp);
+    s->shadow = nsh;
+    s->tstamp = nts;
+    s->w = w; s->h = h; s->tw = tw; s->th = th;
+    s->serial++;
+    for (i = 0; i < tw * th; i++) nts[i] = s->serial;
+    return 1;
+}
+
+static unsigned rfb_rowbuf[RFB_MAX_DIM];
+
+/* Copy the source into the shadow, stamping the tiles that changed. 0, 1 (resized) or -errno. */
+static int rfb_scan(rfb_server *s) {
+    rfb_frame f;
+    int r, y, tx, ty, x0, x1, resized = 0, any = 0;
+    memset(&f, 0, sizeof f);
+    if (!s->ops.frame) return -ENOSYS;
+    r = s->ops.frame(s->ops.ctx, &f);
+    if (r < 0) return r;
+    if (!f.px || f.w <= 0 || f.h <= 0 || f.w > RFB_MAX_DIM || f.h > RFB_MAX_DIM || f.stride < 4L * f.w) return -EINVAL;
+    if (f.rshift < 0 || f.rshift > 24 || f.gshift < 0 || f.gshift > 24 || f.bshift < 0 || f.bshift > 24) return -EINVAL;
+    s->stat.scans++;
+    if (f.w != s->w || f.h != s->h || !s->shadow) {
+        r = rfb_resize(s, f.w, f.h);
+        if (r < 0) return r;
+        resized = 1;
+    }
+    s->serial++;
+    for (ty = 0; ty < s->th; ty++) {
+        int y0 = ty * RFB_TILE, y1 = y0 + RFB_TILE > s->h ? s->h : y0 + RFB_TILE;
+        unsigned char rowdirty[RFB_MAX_DIM / RFB_TILE + 1];
+        memset(rowdirty, 0, (size_t)s->tw);
+        for (y = y0; y < y1; y++) {
+            const unsigned char *sp = f.px + (long)y * f.stride;
+            unsigned *dp = s->shadow + (long)y * s->w;
+            int x;
+            if (f.rshift == 16 && f.gshift == 8 && f.bshift == 0) {
+                for (x = 0; x < s->w; x++) {
+                    const unsigned char *q = sp + 4 * x;
+                    rfb_rowbuf[x] = ((unsigned)q[2] << 16) | ((unsigned)q[1] << 8) | q[0];
+                }
+            } else {
+                for (x = 0; x < s->w; x++) {
+                    const unsigned char *q = sp + 4 * x;
+                    unsigned v = (unsigned)q[0] | ((unsigned)q[1] << 8) | ((unsigned)q[2] << 16) | ((unsigned)q[3] << 24);
+                    rfb_rowbuf[x] = (((v >> f.rshift) & 255) << 16) | (((v >> f.gshift) & 255) << 8) | ((v >> f.bshift) & 255);
+                }
+            }
+            for (tx = 0; tx < s->tw; tx++) {
+                x0 = tx * RFB_TILE;
+                x1 = x0 + RFB_TILE > s->w ? s->w : x0 + RFB_TILE;
+                if (memcmp(dp + x0, rfb_rowbuf + x0, (size_t)(x1 - x0) * 4) != 0) {
+                    memcpy(dp + x0, rfb_rowbuf + x0, (size_t)(x1 - x0) * 4);
+                    rowdirty[tx] = 1;
+                }
+            }
+        }
+        for (tx = 0; tx < s->tw; tx++) if (rowdirty[tx]) {
+            s->tstamp[ty * s->tw + tx] = s->serial;
+            s->stat.tiles_changed++;
+            any = 1;
+        }
+    }
+    s->have_frame = 1;
+    (void)any;
+    return resized;
+}
+
+void rfb_damage(rfb_server *s, int x, int y, int w, int h) {
+    int tx, ty, tx0, ty0, tx1, ty1;
+    if (!s || !s->tstamp || w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x >= s->w || y >= s->h || w <= 0 || h <= 0) return;
+    if (x + w > s->w) w = s->w - x;
+    if (y + h > s->h) h = s->h - y;
+    tx0 = x / RFB_TILE; ty0 = y / RFB_TILE;
+    tx1 = (x + w - 1) / RFB_TILE; ty1 = (y + h - 1) / RFB_TILE;
+    s->serial++;
+    for (ty = ty0; ty <= ty1; ty++)
+        for (tx = tx0; tx <= tx1; tx++) s->tstamp[ty * s->tw + tx] = s->serial;
+    s->next_scan = 0; /* re-read the source at the next turn: the shadow catches up before sending */
+}
+
+/* ── encodings ───────────────────────────────────────────────────────────── */
+
+static void rfb_rect_head(rfb_cl *c, int x, int y, int w, int h, int enc) {
+    rfb_u16(c, x); rfb_u16(c, y); rfb_u16(c, w); rfb_u16(c, h);
+    rfb_u32(c, (unsigned)enc);
+}
+
+static void rfb_enc_raw(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
+    int yy, xx, pb = c->bpp / 8;
+    unsigned char *p;
+    rfb_rect_head(c, x, y, w, h, RFB_ENC_RAW);
+    p = rfb_room(c, (long)w * h * pb);
+    if (!p) return;
+    for (yy = y; yy < y + h; yy++) {
+        const unsigned *sp = s->shadow + (long)yy * s->w + x;
+        for (xx = 0; xx < w; xx++) p = rfb_wpix(c, p, sp[xx]);
+    }
+}
+
+/* Most frequent of the (up to 256) pixels: the background of RRE / Hextile. */
+static unsigned rfb_bg_of(const rfb_server *s, int x, int y, int w, int h) {
+    unsigned cand[8];
+    int cnt[8], nc = 0, i, xx, yy, step, best = 0;
+    long n = (long)w * h;
+    step = n > 1024 ? (int)(n / 1024) : 1;
+    for (i = 0; i < n; i += step) {
+        unsigned v;
+        int k;
+        xx = (int)(i % w); yy = (int)(i / w);
+        v = s->shadow[(long)(y + yy) * s->w + x + xx];
+        for (k = 0; k < nc; k++) if (cand[k] == v) { cnt[k]++; break; }
+        if (k == nc && nc < 8) { cand[nc] = v; cnt[nc] = 1; nc++; }
+    }
+    for (i = 1; i < nc; i++) if (cnt[i] > cnt[best]) best = i;
+    return nc ? cand[best] : 0;
+}
+
+/* Greedy subrectangles of one colour over the non-background pixels of a region, with a
+ * visited mask. Calls out with (x, y, w, h, colour) relative to the region; stops (returns -1)
+ * once more than LIMIT are produced. */
+static unsigned char rfb_mask[RFB_TILE * RFB_TILE];
+
+typedef struct rfb_sub { unsigned short x, y, w, h; unsigned v; } rfb_sub;
+
+static rfb_sub rfb_subs[RFB_TILE * RFB_TILE];
+
+static int rfb_subrects_tile(const rfb_server *s, int x, int y, int w, int h, unsigned bg, int limit) {
+    int n = 0, yy, xx, ww, hh, k;
+    memset(rfb_mask, 0, (size_t)(w * h));
+    for (yy = 0; yy < h; yy++) {
+        const unsigned *row = s->shadow + (long)(y + yy) * s->w + x;
+        for (xx = 0; xx < w; xx++) {
+            unsigned v = row[xx];
+            if (v == bg || rfb_mask[yy * w + xx]) continue;
+            ww = 1;
+            while (xx + ww < w && row[xx + ww] == v && !rfb_mask[yy * w + xx + ww]) ww++;
+            hh = 1;
+            while (yy + hh < h) {
+                const unsigned *r2 = s->shadow + (long)(y + yy + hh) * s->w + x;
+                int ok = 1;
+                for (k = 0; k < ww; k++) if (r2[xx + k] != v || rfb_mask[(yy + hh) * w + xx + k]) { ok = 0; break; }
+                if (!ok) break;
+                hh++;
+            }
+            if (n >= limit) return -1;
+            rfb_subs[n].x = (unsigned short)xx; rfb_subs[n].y = (unsigned short)yy;
+            rfb_subs[n].w = (unsigned short)ww; rfb_subs[n].h = (unsigned short)hh;
+            rfb_subs[n].v = v;
+            n++;
+            for (k = 0; k < hh; k++) memset(rfb_mask + (yy + k) * w + xx, 1, (size_t)ww);
+        }
+    }
+    return n;
+}
+
+/* Hextile (RFC 6143 7.7.4). */
+static void rfb_enc_hextile(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
+    int tx, ty, pb = c->bpp / 8, bg_valid = 0, fg_valid = 0;
+    unsigned bg = 0, fg = 0;
+    rfb_rect_head(c, x, y, w, h, RFB_ENC_HEXTILE);
+    for (ty = y; ty < y + h; ty += 16) {
+        int th = y + h - ty < 16 ? y + h - ty : 16;
+        for (tx = x; tx < x + w; tx += 16) {
+            int tw = x + w - tx < 16 ? x + w - tx : 16;
+            unsigned tbg = rfb_bg_of(s, tx, ty, tw, th);
+            int n, i, mono = 1, flags = 0;
+            long cost, rawcost = (long)tw * th * pb;
+            unsigned col = 0;
+            n = rfb_subrects_tile(s, tx, ty, tw, th, tbg, 255);
+            if (n > 0) {
+                col = rfb_subs[0].v;
+                for (i = 1; i < n; i++) if (rfb_subs[i].v != col) { mono = 0; break; }
+            }
+            if (n < 0) cost = rawcost + 1;
+            else cost = (bg_valid && tbg == bg ? 0 : pb) + (n ? 1 + (mono ? (fg_valid && col == fg ? 0 : pb) + 2L * n : (long)(pb + 2) * n) : 0);
+            if (n < 0 || cost >= rawcost) {
+                unsigned char *p;
+                int yy, xx;
+                rfb_u8(c, 1);
+                p = rfb_room(c, rawcost);
+                if (!p) return;
+                for (yy = ty; yy < ty + th; yy++) {
+                    const unsigned *sp = s->shadow + (long)yy * s->w + tx;
+                    for (xx = 0; xx < tw; xx++) p = rfb_wpix(c, p, sp[xx]);
+                }
+                bg_valid = fg_valid = 0;   /* undefined after a raw tile */
+                continue;
+            }
+            if (!(bg_valid && tbg == bg)) flags |= 2;
+            if (n) {
+                flags |= 8;
+                if (mono) { if (!(fg_valid && col == fg)) flags |= 4; }
+                else flags |= 16;
+            }
+            rfb_u8(c, flags);
+            if (flags & 2) { rfb_pix(c, tbg); bg = tbg; bg_valid = 1; }
+            if (flags & 4) { rfb_pix(c, col); fg = col; fg_valid = 1; }
+            if (flags & 16) fg_valid = 0;  /* foreground undefined after coloured subrects */
+            if (n) {
+                rfb_u8(c, n);
+                for (i = 0; i < n; i++) {
+                    if (flags & 16) rfb_pix(c, rfb_subs[i].v);
+                    rfb_u8(c, (rfb_subs[i].x << 4) | rfb_subs[i].y);
+                    rfb_u8(c, ((rfb_subs[i].w - 1) << 4) | (rfb_subs[i].h - 1));
+                }
+            }
+        }
+    }
+}
+
+/* RRE (RFC 6143 7.7.3) over 16-row bands' worth of subrects; Raw when that is smaller. */
+static rfb_sub rfb_rsubs[4096];
+
+static void rfb_enc_rre(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
+    int pb = c->bpp / 8, n = 0, yy, xx, ww, i;
+    unsigned bg = rfb_bg_of(s, x, y, w, h);
+    long rawcost = (long)w * h * pb;
+    /* horizontal runs merged downwards with the run above when identical */
+    for (yy = 0; yy < h && n >= 0; yy++) {
+        const unsigned *row = s->shadow + (long)(y + yy) * s->w + x;
+        for (xx = 0; xx < w;) {
+            unsigned v = row[xx];
+            if (v == bg) { xx++; continue; }
+            ww = 1;
+            while (xx + ww < w && row[xx + ww] == v) ww++;
+            for (i = n - 1; i >= 0; i--) {
+                if (rfb_rsubs[i].y + rfb_rsubs[i].h < yy) { i = -1; break; }
+                if (rfb_rsubs[i].y + rfb_rsubs[i].h == yy && rfb_rsubs[i].x == xx && rfb_rsubs[i].w == ww && rfb_rsubs[i].v == v) break;
+            }
+            if (i >= 0) rfb_rsubs[i].h++;
+            else {
+                if (n >= 4096 || (long)(n + 1) * (pb + 8) + 4 + pb >= rawcost) { n = -1; break; }
+                rfb_rsubs[n].x = (unsigned short)xx; rfb_rsubs[n].y = (unsigned short)yy;
+                rfb_rsubs[n].w = (unsigned short)ww; rfb_rsubs[n].h = 1; rfb_rsubs[n].v = v;
+                n++;
+            }
+            xx += ww;
+        }
+    }
+    if (n < 0) { rfb_enc_raw(s, c, x, y, w, h); return; }
+    rfb_rect_head(c, x, y, w, h, RFB_ENC_RRE);
+    rfb_u32(c, (unsigned)n);
+    rfb_pix(c, bg);
+    for (i = 0; i < n; i++) {
+        rfb_pix(c, rfb_rsubs[i].v);
+        rfb_u16(c, rfb_rsubs[i].x); rfb_u16(c, rfb_rsubs[i].y);
+        rfb_u16(c, rfb_rsubs[i].w); rfb_u16(c, rfb_rsubs[i].h);
+    }
+}
+
+static void rfb_enc_rect(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
+    s->stat.rects++;
+    if (c->enc == RFB_ENC_HEXTILE) rfb_enc_hextile(s, c, x, y, w, h);
+    else if (c->enc == RFB_ENC_RRE) rfb_enc_rre(s, c, x, y, w, h);
+    else rfb_enc_raw(s, c, x, y, w, h);
+}
+
+/* ── framebuffer updates ─────────────────────────────────────────────────── */
+
+typedef struct rfb_rect { int x, y, w, h; } rfb_rect;
+static rfb_rect rfb_rects[8192];
+
+/* Dirty tiles of the region newer than SEEN, as rectangles: runs along each tile row, a run
+ * joined with the identical run of the row above. The count, or -1 when there are too many
+ * (then BB, the bounding box, is sent instead). */
+static int rfb_open_prev[RFB_MAX_DIM / RFB_TILE + 1], rfb_open_cur[RFB_MAX_DIM / RFB_TILE + 1];
+
+static int rfb_collect(const rfb_server *s, unsigned seen, int rx, int ry, int rw, int rh, rfb_rect *bb) {
+    int tx0 = rx / RFB_TILE, ty0 = ry / RFB_TILE;
+    int tx1 = (rx + rw - 1) / RFB_TILE, ty1 = (ry + rh - 1) / RFB_TILE;
+    int tx, ty, n = 0, np = 0, nc, i, minx = 1 << 30, miny = 1 << 30, maxx = -1, maxy = -1, over = 0;
+    for (ty = ty0; ty <= ty1; ty++) {
+        nc = 0;
+        for (tx = tx0; tx <= tx1;) {
+            int a = tx, x0, y0, x1, y1;
+            if (s->tstamp[ty * s->tw + tx] <= seen) { tx++; continue; }
+            while (tx <= tx1 && s->tstamp[ty * s->tw + tx] > seen) tx++;
+            x0 = a * RFB_TILE; x1 = tx * RFB_TILE;
+            y0 = ty * RFB_TILE; y1 = y0 + RFB_TILE;
+            if (x0 < rx) x0 = rx;
+            if (y0 < ry) y0 = ry;
+            if (x1 > rx + rw) x1 = rx + rw;
+            if (y1 > ry + rh) y1 = ry + rh;
+            if (x0 < minx) minx = x0;
+            if (y0 < miny) miny = y0;
+            if (x1 > maxx) maxx = x1;
+            if (y1 > maxy) maxy = y1;
+            if (over) continue;
+            for (i = 0; i < np; i++) {
+                rfb_rect *q = &rfb_rects[rfb_open_prev[i]];
+                if (q->x == x0 && q->w == x1 - x0 && q->y + q->h == y0) break;
+            }
+            if (i < np) {
+                rfb_rects[rfb_open_prev[i]].h += y1 - y0;
+                rfb_open_cur[nc++] = rfb_open_prev[i];
+                continue;
+            }
+            if (n >= 8192) { over = 1; continue; }
+            rfb_rects[n].x = x0; rfb_rects[n].y = y0; rfb_rects[n].w = x1 - x0; rfb_rects[n].h = y1 - y0;
+            rfb_open_cur[nc++] = n++;
+        }
+        for (i = 0; i < nc; i++) rfb_open_prev[i] = rfb_open_cur[i];
+        np = nc;
+    }
+    bb->x = minx; bb->y = miny; bb->w = maxx - minx; bb->h = maxy - miny;
+    if (n == 0 && maxx < 0) return 0;
+    return over ? -1 : n;
+}
+
+/* Send one update if the client has a request and there is something to send. 1 sent, 0 not. */
+static int rfb_update(rfb_server *s, rfb_cl *c) {
+    int n, i, rx = c->rx, ry = c->ry, rw = c->rw, rh = c->rh, resize;
+    rfb_rect bb;
+    if (!c->want || !s->shadow || c->state != RFB_ST_NORMAL) return 0;
+    resize = c->desk_ok && (c->cw != s->w || c->chh != s->h);
+    if (resize) {
+        rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, 2);
+        rfb_rect_head(c, 0, 0, s->w, s->h, RFB_ENC_DESKTOPSIZE);
+        c->cw = s->w; c->chh = s->h;
+        rfb_enc_rect(s, c, 0, 0, s->w, s->h);
+        rfb_commit(c);
+        c->seen = s->serial;
+        c->want = 0;
+        s->stat.updates++;
+        return 1;
+    }
+    /* clip the request to what both sides know */
+    if (rx + rw > s->w) rw = s->w - rx;
+    if (ry + rh > s->h) rh = s->h - ry;
+    if (rx + rw > c->cw) rw = c->cw - rx;
+    if (ry + rh > c->chh) rh = c->chh - ry;
+    if (rw <= 0 || rh <= 0) { if (!c->incr) { rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, 0); rfb_commit(c); c->want = 0; } return 0; }
+    if (!c->incr) {
+        rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, 1);
+        rfb_enc_rect(s, c, rx, ry, rw, rh);
+    } else {
+        n = rfb_collect(s, c->seen, rx, ry, rw, rh, &bb);
+        if (n == 0) { c->seen = s->serial; return 0; }
+        if (n < 0 || n > 65535) {
+            rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, 1);
+            rfb_enc_rect(s, c, bb.x, bb.y, bb.w, bb.h);
+        } else {
+            rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, n);
+            for (i = 0; i < n; i++) rfb_enc_rect(s, c, rfb_rects[i].x, rfb_rects[i].y, rfb_rects[i].w, rfb_rects[i].h);
+        }
+    }
+    rfb_commit(c);
+    c->seen = s->serial;
+    c->want = 0;
+    s->stat.updates++;
+    return 1;
+}
+
+/* ── handshake and client messages ───────────────────────────────────────── */
+
+static void rfb_fail(rfb_cl *c, const char *why) {
+    long n = (long)strlen(why);
+    rfb_u32(c, (unsigned)n);
+    rfb_put(c, why, n);
+    rfb_commit(c);
+    c->state = RFB_ST_DRAIN;
+}
+
+static void rfb_server_init(rfb_server *s, rfb_cl *c) {
+    unsigned char pf[16];
+    long n = (long)strlen(s->name);
+    memset(pf, 0, sizeof pf);
+    pf[0] = 32; pf[1] = 24; pf[2] = 0; pf[3] = 1;
+    pf[4] = 0; pf[5] = 255; pf[6] = 0; pf[7] = 255; pf[8] = 0; pf[9] = 255;
+    pf[10] = 16; pf[11] = 8; pf[12] = 0;
+    rfb_set_format(c, pf);
+    c->cw = s->w; c->chh = s->h;
+    rfb_u16(c, s->w); rfb_u16(c, s->h);
+    rfb_put(c, pf, 16);
+    rfb_u32(c, (unsigned)n);
+    rfb_put(c, s->name, n);
+    rfb_commit(c);
+    c->seen = 0;
+}
+
+static void rfb_consume(rfb_cl *c, long n) {
+    if (n >= c->in_n) { c->in_n = 0; return; }
+    memmove(c->in, c->in + n, (size_t)(c->in_n - n));
+    c->in_n -= n;
+}
+
+static void rfb_sec_ok(rfb_cl *c) {
+    if (c->minor >= 8) { rfb_u32(c, 0); rfb_commit(c); }
+    c->state = RFB_ST_INIT;
+}
+
+/* Parse what is buffered. 0, or -1 to drop the client. */
+static int rfb_parse(rfb_server *s, rfb_cl *c) {
+    for (;;) {
+        unsigned char *p = c->in;
+        long n = c->in_n;
+        if (c->state == RFB_ST_VERSION) {
+            int maj, min;
+            if (n < 12) return 0;
+            if (memcmp(p, "RFB ", 4) != 0 || p[7] != '.' || p[11] != '\n') return -1;
+            maj = (p[4] - '0') * 100 + (p[5] - '0') * 10 + (p[6] - '0');
+            min = (p[8] - '0') * 100 + (p[9] - '0') * 10 + (p[10] - '0');
+            if (maj != 3) return -1;
+            c->minor = min >= 8 ? 8 : min == 7 ? 7 : 3;
+            rfb_consume(c, 12);
+            if (c->minor == 3) {
+                rfb_u32(c, s->has_pass ? 2 : 1);
+                if (s->has_pass) {
+                    if (rfbva_challenge(c->chal) < 0) return -1;
+                    rfb_put(c, c->chal, 16);
+                    c->state = RFB_ST_AUTH;
+                } else c->state = RFB_ST_INIT;
+                rfb_commit(c);
+            } else {
+                rfb_u8(c, 1);
+                rfb_u8(c, s->has_pass ? 2 : 1);
+                rfb_commit(c);
+                c->state = RFB_ST_SECTYPE;
+            }
+            continue;
+        }
+        if (c->state == RFB_ST_SECTYPE) {
+            int t;
+            if (n < 1) return 0;
+            t = p[0];
+            rfb_consume(c, 1);
+            if (t != (s->has_pass ? 2 : 1)) {
+                if (c->minor >= 8) { rfb_u32(c, 1); rfb_fail(c, "security type not offered"); }
+                else c->state = RFB_ST_DRAIN;
+                return 0;
+            }
+            if (t == 2) {
+                if (rfbva_challenge(c->chal) < 0) return -1;
+                rfb_put(c, c->chal, 16);
+                rfb_commit(c);
+                c->state = RFB_ST_AUTH;
+            } else if (c->minor >= 8) rfb_sec_ok(c);
+            else c->state = RFB_ST_INIT;
+            continue;
+        }
+        if (c->state == RFB_ST_AUTH) {
+            if (n < 16) return 0;
+            if (!rfbva_check(s->pass, c->chal, p)) {
+                rfb_consume(c, 16);
+                s->stat.refused++;
+                rfb_u32(c, 1);
+                if (c->minor >= 8) rfb_fail(c, "authentication failed");
+                else { rfb_commit(c); c->state = RFB_ST_DRAIN; }
+                return 0;
+            }
+            rfb_consume(c, 16);
+            rfb_u32(c, 0);
+            rfb_commit(c);
+            c->state = RFB_ST_INIT;
+            continue;
+        }
+        if (c->state == RFB_ST_INIT) {
+            if (n < 1) return 0;
+            rfb_consume(c, 1);  /* shared flag: every client shares the screen */
+            if (rfb_scan(s) < 0 && !s->shadow && rfb_resize(s, 640, 480) < 0) return -1;
+            rfb_server_init(s, c);
+            c->state = RFB_ST_NORMAL;
+            continue;
+        }
+        if (c->state != RFB_ST_NORMAL) return 0;
+        if (n < 1) return 0;
+        switch (p[0]) {
+        case 0: /* SetPixelFormat */
+            if (n < 20) return 0;
+            if (!p[7] || (p[4] != 8 && p[4] != 16 && p[4] != 32)) {
+                /* colour maps are not supported */
+                return -1;
+            }
+            rfb_set_format(c, p + 4);
+            rfb_consume(c, 20);
+            break;
+        case 2: { /* SetEncodings */
+            long cnt, i;
+            if (n < 4) return 0;
+            cnt = (p[2] << 8) | p[3];
+            if (n < 4 + 4 * cnt) return 0;
+            c->enc = RFB_ENC_RAW;
+            c->desk_ok = 0;
+            for (i = 0; i < cnt; i++) {
+                const unsigned char *q = p + 4 + 4 * i;
+                int e = (int)(((unsigned)q[0] << 24) | ((unsigned)q[1] << 16) | ((unsigned)q[2] << 8) | q[3]);
+                if (e == RFB_ENC_DESKTOPSIZE) c->desk_ok = 1;
+                else if (c->enc == RFB_ENC_RAW && (e == RFB_ENC_HEXTILE || e == RFB_ENC_RRE)) {
+                    /* first supported in the client's order wins; Raw is the floor */
+                    int k, raw_before = 0;
+                    for (k = 0; k < i; k++) {
+                        const unsigned char *q2 = p + 4 + 4 * k;
+                        if (!q2[0] && !q2[1] && !q2[2] && !q2[3]) raw_before = 1;
+                    }
+                    if (!raw_before) c->enc = e;
+                }
+            }
+            rfb_consume(c, 4 + 4 * cnt);
+            break;
+        }
+        case 3: /* FramebufferUpdateRequest */
+            if (n < 10) return 0;
+            c->incr = p[1];
+            c->rx = (p[2] << 8) | p[3]; c->ry = (p[4] << 8) | p[5];
+            c->rw = (p[6] << 8) | p[7]; c->rh = (p[8] << 8) | p[9];
+            c->want = 1;
+            rfb_consume(c, 10);
+            break;
+        case 4: { /* KeyEvent */
+            unsigned k;
+            if (n < 8) return 0;
+            k = ((unsigned)p[4] << 24) | ((unsigned)p[5] << 16) | ((unsigned)p[6] << 8) | p[7];
+            if (!s->view_only && s->ops.key) s->ops.key(s->ops.ctx, k, p[1] != 0);
+            s->stat.keys++;
+            rfb_consume(c, 8);
+            break;
+        }
+        case 5: { /* PointerEvent */
+            int b, x, y;
+            if (n < 6) return 0;
+            b = p[1]; x = (p[2] << 8) | p[3]; y = (p[4] << 8) | p[5];
+            if (s->w > 0 && x >= s->w) x = s->w - 1;
+            if (s->h > 0 && y >= s->h) y = s->h - 1;
+            if (!s->view_only && s->ops.pointer) s->ops.pointer(s->ops.ctx, x, y, b);
+            s->stat.pointers++;
+            c->lastbtn = b;
+            rfb_consume(c, 6);
+            break;
+        }
+        case 6: { /* ClientCutText */
+            unsigned long len;
+            if (n < 8) return 0;
+            len = ((unsigned long)p[4] << 24) | ((unsigned long)p[5] << 16) | ((unsigned long)p[6] << 8) | p[7];
+            if (len > RFB_IN_CAP - 8) return -1;
+            if ((unsigned long)n < 8 + len) return 0;
+            if (!s->view_only && s->ops.cut_text) s->ops.cut_text(s->ops.ctx, (const char *)p + 8, (long)len);
+            rfb_consume(c, 8 + (long)len);
+            break;
+        }
+        default:
+            return -1;
+        }
+    }
+}
+
+/* ── HTTP and WebSocket front ────────────────────────────────────────────── */
+
+static int rfb_hdr(const char *h, long hn, const char *name, char *val, long cap) {
+    long nl = (long)strlen(name), i, j;
+    for (i = 0; i + nl + 1 < hn; i++) {
+        if (i > 0 && h[i - 1] != '\n') continue;
+        for (j = 0; j < nl; j++) {
+            char a = h[i + j], b = name[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) break;
+        }
+        if (j < nl || h[i + nl] != ':') continue;
+        i += nl + 1;
+        while (i < hn && (h[i] == ' ' || h[i] == '\t')) i++;
+        for (j = 0; i < hn && h[i] != '\r' && h[i] != '\n' && j < cap - 1; i++) val[j++] = h[i];
+        while (j > 0 && (val[j - 1] == ' ' || val[j - 1] == '\t')) j--;
+        val[j] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static int rfb_has_token(const char *v, const char *tok) {
+    long tl = (long)strlen(tok), i, j;
+    for (i = 0; v[i]; i++) {
+        for (j = 0; j < tl; j++) {
+            char a = v[i + j], b = tok[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (a != b) break;
+        }
+        if (j == tl) return 1;
+    }
+    return 0;
+}
+
+static void rfb_http_reply(rfb_cl *c, const char *status, const char *ctype, const char *body, long n) {
+    char h[512];
+    int k = snprintf(h, sizeof h,
+                     "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %ld\r\nCache-Control: no-store\r\n"
+                     "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", status, ctype, n);
+    rfb_put_out(c, h, k);
+    if (n) rfb_put_out(c, body, n);
+    c->state = RFB_ST_DRAIN;
+}
+
+/* Origin "scheme://host[:port]" against the Host header. */
+static int rfb_origin_ok(const char *origin, const char *host) {
+    const char *o = strstr(origin, "://");
+    if (!o) return 0;
+    return strcmp(o + 3, host) == 0;
+}
+
+static int rfb_http(rfb_server *s, rfb_cl *c) {
+    char *h = (char *)c->raw, path[256], val[256], host[256], acc[64];
+    long n = c->raw_n, end = -1, i;
+    unsigned char dg[20];
+    for (i = 3; i < n; i++) if (h[i - 3] == '\r' && h[i - 2] == '\n' && h[i - 1] == '\r' && h[i] == '\n') { end = i + 1; break; }
+    if (end < 0) {
+        if (n >= RFB_HTTP_CAP) return -1;
+        return 0;
+    }
+    if (n < 5 || memcmp(h, "GET ", 4) != 0) { rfb_http_reply(c, "405 Method Not Allowed", "text/plain", "GET only\n", 9); c->raw_n = 0; return 0; }
+    for (i = 4; i < end && h[i] != ' ' && h[i] != '?' && i - 4 < (long)sizeof path - 1; i++) path[i - 4] = h[i];
+    path[i - 4] = 0;
+    if (!strcmp(path, "/") || !strcmp(path, "/index.html")) {
+        long pn;
+        const char *pg = rfbw_page(&pn);
+        rfb_http_reply(c, "200 OK", "text/html; charset=utf-8", pg, pn);
+        c->raw_n = 0;
+        return 0;
+    }
+    if (strcmp(path, "/rfb") != 0) { rfb_http_reply(c, "404 Not Found", "text/plain", "not found\n", 10); c->raw_n = 0; return 0; }
+    if (!rfb_hdr(h, end, "Upgrade", val, sizeof val) || !rfb_has_token(val, "websocket") ||
+        !rfb_hdr(h, end, "Sec-WebSocket-Key", val, sizeof val) || strlen(val) > 40) {
+        rfb_http_reply(c, "400 Bad Request", "text/plain", "websocket upgrade expected\n", 27);
+        c->raw_n = 0;
+        return 0;
+    }
+    if (!s->has_pass) {
+        char origin[256];
+        if (rfb_hdr(h, end, "Origin", origin, sizeof origin)) {
+            if (!rfb_hdr(h, end, "Host", host, sizeof host) || !rfb_origin_ok(origin, host)) {
+                s->stat.refused++;
+                rfb_http_reply(c, "403 Forbidden", "text/plain", "cross-origin viewer refused\n", 28);
+                c->raw_n = 0;
+                return 0;
+            }
+        }
+    }
+    {
+        cs_sha1_t st;
+        char resp[256];
+        int k;
+        cs_sha1_init(&st);
+        cs_sha1_update(&st, val, (long)strlen(val));
+        cs_sha1_update(&st, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", 36);
+        cs_sha1_final(&st, dg);
+        if (cs_b64_encode(dg, 20, acc, sizeof acc) < 0) return -1;
+        k = snprintf(resp, sizeof resp, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Accept: %s\r\n\r\n", acc);
+        rfb_put_out(c, resp, k);
+    }
+    memmove(c->raw, c->raw + end, (size_t)(n - end));
+    c->raw_n = n - end;
+    c->state = RFB_ST_VERSION;
+    rfb_put(c, "RFB 003.008\n", 12);
+    rfb_commit(c);
+    return 1;
+}
+
+/* Decode whole WebSocket frames from raw into in. 0, or -1 to drop. */
+static int rfb_ws_decode(rfb_cl *c) {
+    long at = 0;
+    while (c->raw_n - at >= 2) {
+        unsigned char *p = c->raw + at;
+        int op = p[0] & 15, masked = p[1] & 0x80, hn = 2, i;
+        unsigned long len = p[1] & 127;
+        if (p[0] & 0x70) return -1;
+        if (!masked) return -1;
+        if (len == 126) {
+            if (c->raw_n - at < 4) break;
+            len = ((unsigned long)p[2] << 8) | p[3];
+            hn = 4;
+        } else if (len == 127) {
+            if (c->raw_n - at < 10) break;
+            len = 0;
+            for (i = 0; i < 8; i++) len = (len << 8) | p[2 + i];
+            hn = 10;
+        }
+        if (len > RFB_IN_CAP) return -1;
+        if ((unsigned long)(c->raw_n - at) < (unsigned long)hn + 4 + len) break;
+        {
+            unsigned char *mk = p + hn, *pl = p + hn + 4;
+            unsigned long k;
+            for (k = 0; k < len; k++) pl[k] ^= mk[k & 3];
+            if (op == 0 || op == 1 || op == 2) {
+                if (rfb_reserve(&c->in, &c->in_cap, c->in_n + (long)len) < 0) return -1;
+                memcpy(c->in + c->in_n, pl, (size_t)len);
+                c->in_n += (long)len;
+            } else if (op == 8) {
+                rfb_ws_frame(c, 8, pl, len >= 2 ? 2 : 0);
+                c->state = RFB_ST_DRAIN;
+                c->raw_n = 0;
+                return 0;
+            } else if (op == 9) {
+                if (len > 125) return -1;
+                rfb_ws_frame(c, 10, pl, (long)len);
+            } else if (op != 10) return -1;
+            at += hn + 4 + (long)len;
+        }
+    }
+    if (at) {
+        memmove(c->raw, c->raw + at, (size_t)(c->raw_n - at));
+        c->raw_n -= at;
+    }
+    return 0;
+}
+
+/* ── connections ─────────────────────────────────────────────────────────── */
+
+static void rfb_drop(rfb_server *s, rfb_cl *c) {
+    if (c->fd >= 0) sy_close(c->fd);
+    mm_free(c->in); mm_free(c->raw); mm_free(c->out); mm_free(c->st);
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+    c->state = 0;
+    (void)s;
+}
+
+static void rfb_accept(rfb_server *s, int lfd, int web) {
+    int fd = sy_tcp_accept(lfd, 0), i;
+    rfb_cl *c = 0;
+    if (fd < 0) return;
+    for (i = 0; i < s->maxcl; i++) if (s->cl[i].state == 0) { c = &s->cl[i]; break; }
+    if (!c) { sy_close(fd); s->stat.refused++; return; }
+    memset(c, 0, sizeof *c);
+    c->fd = fd;
+    c->web = web;
+    c->nb = sy_snb_set_nonblock(fd, 1) == 0;   /* not on Windows: small sends after poll instead */
+    sy_sockopt_set(fd, SY_SO_NODELAY, 1);
+    s->stat.accepted++;
+    s->ncl++;
+    if (web) c->state = RFB_ST_HTTP;
+    else {
+        c->state = RFB_ST_VERSION;
+        rfb_put(c, "RFB 003.008\n", 12);
+    }
+}
+
+static unsigned char rfb_rbuf[65536];
+
+static void rfb_read(rfb_server *s, rfb_cl *c) {
+    unsigned char *buf = rfb_rbuf;
+    long k = sy_recv(c->fd, buf, sizeof rfb_rbuf);
+    if (k == -EAGAIN || k == -EWOULDBLOCK || k == -EINTR) return;
+    if (k <= 0) { c->state = RFB_ST_DEAD; return; }
+    s->stat.bytes_in += k;
+    if (c->state == RFB_ST_DRAIN) return;
+    if (c->web) {
+        if (rfb_reserve(&c->raw, &c->raw_cap, c->raw_n + k) < 0) { c->state = RFB_ST_DEAD; return; }
+        memcpy(c->raw + c->raw_n, buf, (size_t)k);
+        c->raw_n += k;
+        if (c->state == RFB_ST_HTTP) {
+            int r = rfb_http(s, c);
+            if (r < 0) { c->state = RFB_ST_DEAD; return; }
+            if (r == 0) return;
+        }
+        if (rfb_ws_decode(c) < 0) { c->state = RFB_ST_DEAD; return; }
+    } else {
+        if (c->in_n + k > RFB_IN_CAP + 64 || rfb_reserve(&c->in, &c->in_cap, c->in_n + k) < 0) { c->state = RFB_ST_DEAD; return; }
+        memcpy(c->in + c->in_n, buf, (size_t)k);
+        c->in_n += k;
+    }
+    if (c->state != RFB_ST_DRAIN && rfb_parse(s, c) < 0) c->state = RFB_ST_DEAD;
+}
+
+static void rfb_write(rfb_server *s, rfb_cl *c) {
+    long n = c->out_n - c->out_off, k;
+    if (n <= 0) return;
+    if (n > (c->nb ? RFB_SEND_CHUNK : RFB_SEND_CHUNK_BLOCKING)) n = c->nb ? RFB_SEND_CHUNK : RFB_SEND_CHUNK_BLOCKING;
+    k = sy_send(c->fd, c->out + c->out_off, n);
+    if (k == -EAGAIN || k == -EWOULDBLOCK || k == -EINTR) return;
+    if (k < 0) { c->state = RFB_ST_DEAD; return; }
+    c->out_off += k;
+    s->stat.bytes_out += k;
+    if (c->out_off >= c->out_n) c->out_off = c->out_n = 0;
+}
+
+static int rfb_listen(const char *bind, int port, int *fd_out, int *port_out) {
+    sy_addr_t a;
+    int r = sy_addr_parse(&a, bind, port), fd;
+    if (r < 0) return r;
+    fd = sy_tcp_listen_at(&a, 16, SY_LISTEN_REUSEADDR);
+    if (fd < 0) return fd;
+    *fd_out = fd;
+    *port_out = sy_tcp_port(fd);
+    return 0;
+}
+
+int rfb_open(rfb_server **out, const rfb_opts *o, const rfb_ops *ops) {
+    rfb_server *s;
+    const char *bind;
+    int r, i;
+    if (!out || !o || !ops || !ops->frame) return -EINVAL;
+    *out = 0;
+    if (o->port < -1 || o->port > 65535 || o->web_port < -1 || o->web_port > 65535) return -EINVAL;
+    if (o->port < 0 && o->web_port < 0) return -EINVAL;
+    if (o->max_clients < 0 || o->max_clients > RFB_MAXCL || o->min_interval_ms < 0) return -EINVAL;
+    s = (rfb_server *)mm_zalloc(sizeof *s);
+    if (!s) return -ENOMEM;
+    s->lfd = s->wfd = -1;
+    for (i = 0; i < RFB_MAXCL; i++) s->cl[i].fd = -1;
+    s->ops = *ops;
+    snprintf(s->name, sizeof s->name, "%s", o->name ? o->name : "cx");
+    if (o->password && o->password[0]) {
+        s->has_pass = 1;
+        snprintf(s->pass, sizeof s->pass, "%.8s", o->password);
+    }
+    s->view_only = o->view_only;
+    s->maxcl = o->max_clients ? o->max_clients : 8;
+    s->interval = o->min_interval_ms ? o->min_interval_ms : 15;
+    bind = o->bind ? o->bind : "127.0.0.1";
+    if (o->port >= 0 && (r = rfb_listen(bind, o->port, &s->lfd, &s->port)) < 0) { rfb_close(s); return r; }
+    if (o->web_port >= 0 && (r = rfb_listen(bind, o->web_port, &s->wfd, &s->wport)) < 0) { rfb_close(s); return r; }
+    *out = s;
+    return 0;
+}
+
+int rfb_port(const rfb_server *s, int web) {
+    if (!s) return -EINVAL;
+    if (web) return s->wfd >= 0 ? s->wport : -ENOENT;
+    return s->lfd >= 0 ? s->port : -ENOENT;
+}
+
+int rfb_clients(const rfb_server *s) {
+    int i, n = 0;
+    if (!s) return 0;
+    for (i = 0; i < s->maxcl; i++) if (s->cl[i].state == RFB_ST_NORMAL) n++;
+    return n;
+}
+
+void rfb_stats(const rfb_server *s, rfb_stat *st) {
+    if (s && st) *st = s->stat;
+}
+
+int rfb_bell(rfb_server *s) {
+    int i, n = 0;
+    if (!s) return 0;
+    for (i = 0; i < s->maxcl; i++) if (s->cl[i].state == RFB_ST_NORMAL) {
+        rfb_u8(&s->cl[i], 2);
+        rfb_commit(&s->cl[i]);
+        n++;
+    }
+    return n;
+}
+
+int rfb_cut_text(rfb_server *s, const char *text, long n) {
+    int i, k = 0;
+    if (!s || n < 0 || (n && !text) || n > RFB_IN_CAP) return -EINVAL;
+    for (i = 0; i < s->maxcl; i++) if (s->cl[i].state == RFB_ST_NORMAL) {
+        rfb_cl *c = &s->cl[i];
+        rfb_u8(c, 3); rfb_u8(c, 0); rfb_u16(c, 0);
+        rfb_u32(c, (unsigned)n);
+        if (n) rfb_put(c, text, n);
+        rfb_commit(c);
+        k++;
+    }
+    return k;
+}
+
+static sy_pollfd_t rfb_pfd[RFB_MAXCL + 2];
+
+int rfb_step(rfb_server *s, long timeout_ms) {
+    int i, n = 0, waiting = 0, r, idx[RFB_MAXCL];
+    long now, wait = timeout_ms;
+    if (!s) return -EINVAL;
+    now = sy_now_ms();
+    for (i = 0; i < s->maxcl; i++) {
+        rfb_cl *c = &s->cl[i];
+        if (c->state == RFB_ST_NORMAL && c->want && c->out_n == c->out_off) waiting = 1;
+    }
+    if (waiting) {
+        long left = s->next_scan - now;
+        if (left < 0) left = 0;
+        if (wait < 0 || left < wait) wait = left;
+    }
+    if (s->lfd >= 0) { rfb_pfd[n].fd = s->lfd; rfb_pfd[n].events = SY_POLLIN; n++; }
+    if (s->wfd >= 0) { rfb_pfd[n].fd = s->wfd; rfb_pfd[n].events = SY_POLLIN; n++; }
+    for (i = 0; i < s->maxcl; i++) {
+        rfb_cl *c = &s->cl[i];
+        idx[i] = -1;
+        if (c->state == 0) continue;
+        if (c->state == RFB_ST_DEAD || (c->state == RFB_ST_DRAIN && c->out_n == c->out_off)) { rfb_drop(s, c); s->ncl--; continue; }
+        idx[i] = n;
+        rfb_pfd[n].fd = c->fd;
+        rfb_pfd[n].events = (short)(SY_POLLIN | (c->out_n > c->out_off ? SY_POLLOUT : 0));
+        n++;
+    }
+    r = sy_poll(rfb_pfd, n, wait);
+    if (r < 0) return r;
+    n = 0;
+    if (s->lfd >= 0) { if (rfb_pfd[n].revents & SY_POLLIN) rfb_accept(s, s->lfd, 0); n++; }
+    if (s->wfd >= 0) { if (rfb_pfd[n].revents & SY_POLLIN) rfb_accept(s, s->wfd, 1); n++; }
+    for (i = 0; i < s->maxcl; i++) {
+        rfb_cl *c = &s->cl[i];
+        short ev;
+        if (idx[i] < 0 || c->state == 0) continue;
+        ev = rfb_pfd[idx[i]].revents;
+        if (ev & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) rfb_read(s, c);
+        if ((ev & SY_POLLOUT) && c->state != RFB_ST_DEAD) rfb_write(s, c);
+        if ((ev & SY_POLLNVAL)) c->state = RFB_ST_DEAD;
+    }
+    /* updates: rescan the screen when somebody waits and the period has passed */
+    now = sy_now_ms();
+    waiting = 0;
+    for (i = 0; i < s->maxcl; i++) {
+        rfb_cl *c = &s->cl[i];
+        if (c->state == RFB_ST_NORMAL && c->want && c->out_n == c->out_off) waiting = 1;
+    }
+    if (waiting && now >= s->next_scan) {
+        rfb_scan(s);
+        s->next_scan = now + s->interval;
+        for (i = 0; i < s->maxcl; i++) {
+            rfb_cl *c = &s->cl[i];
+            if (c->state == RFB_ST_NORMAL && c->want && c->out_n == c->out_off) {
+                rfb_update(s, c);
+                if (c->out_n > c->out_off) rfb_write(s, c);
+            }
+        }
+    }
+    /* first bytes of new connections and handshake answers go out without waiting a turn */
+    for (i = 0; i < s->maxcl; i++) {
+        rfb_cl *c = &s->cl[i];
+        if (c->state != 0 && c->state != RFB_ST_DEAD && c->out_n > c->out_off) rfb_write(s, c);
+    }
+    return rfb_clients(s);
+}
+
+void rfb_close(rfb_server *s) {
+    int i;
+    if (!s) return;
+    for (i = 0; i < RFB_MAXCL; i++) if (s->cl[i].state != 0 || s->cl[i].fd >= 0) rfb_drop(s, &s->cl[i]);
+    if (s->lfd >= 0) sy_close(s->lfd);
+    if (s->wfd >= 0) sy_close(s->wfd);
+    mm_free(s->shadow);
+    mm_free(s->tstamp);
+    mm_free(s);
+}
