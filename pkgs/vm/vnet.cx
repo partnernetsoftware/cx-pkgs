@@ -1,0 +1,201 @@
+#pragma cx module vnet
+/* pkgs/vm/vnet.cx -- virtio-net device over a frame backend (vm.vnet), over vm.virtio.
+ *
+ * Implements: OASIS VIRTIO 1.2 section 5.1 (Network Device): device id 1, queues receiveq1 (0)
+ * and transmitq1 (1), config field mac (5.1.4), and the struct virtio_net_hdr of 5.1.6 in its
+ * VIRTIO_F_VERSION_1 form (12 bytes, num_buffers included). Features offered: VIRTIO_NET_F_MAC
+ * and VIRTIO_F_VERSION_1 only -- no checksum or segmentation offload, no mergeable receive
+ * buffers, no control queue -- so every frame is a plain Ethernet frame. On transmit the header
+ * is stripped and the frame goes to the backend; on receive a zeroed header (num_buffers = 1)
+ * is put before the frame in one receive chain. Written from the specification; no QEMU code
+ * (cx-qemu plan 7.5).
+ *
+ * The backend moves whole frames: by default read(2)/write(2) on a non-blocking fd (a TAP
+ * device, vm.tap), or any pair of callbacks (vnt_backend) for tests and other transports.
+ * Receive is polled: vnt_poll moves frames from the backend into the driver's receive buffers
+ * and keeps one frame pending while the driver has posted none. The machine calls it on its
+ * periodic tick (vio_dev.poll); it also runs when the driver posts receive buffers or transmits.
+ *
+ *   int  vnt_init(vnt_dev *n, const unsigned char mac[6], int backend_fd)   0 / -EINVAL
+ *   void vnt_backend(vnt_dev *n, recv, send, void *bud)   replace the fd backend
+ *   int  vnt_poll(vnt_dev *n)            frames delivered to the guest this call (>= 0)
+ *   int  vnt_parse_mac(const char *s, unsigned char mac[6])   "52:54:00:12:34:56" -> 0 / -EINVAL
+ *
+ * Counters: rx_frames/rx_bytes (to the guest), tx_frames/tx_bytes (to the backend), rx_drops
+ * (frame larger than the posted buffer, or backend error), tx_drops (short chain, oversize
+ * frame, backend refused the write). */
+#pragma cx use vm.virtio
+#pragma cx use sys.fs
+
+enum {
+    VNT_HDR = 12,             /* virtio_net_hdr with num_buffers (VERSION_1) */
+    VNT_FMAX = 65550,         /* largest frame accepted from either side */
+    VNT_POLL_MAX = 256,       /* frames moved per vnt_poll call at most */
+    VNT_Q_RX = 0,
+    VNT_Q_TX = 1
+};
+#define VNT_F_MAC (1ULL << 5)
+
+typedef struct vnt_dev {
+    vio_dev vio;
+    int fd;                                                  /* backend fd, -1 with callbacks */
+    long (*be_recv)(void *bud, void *buf, long cap);         /* one frame: length, 0 none, -errno */
+    long (*be_send)(void *bud, const void *buf, long n);     /* one frame: 0 or -errno */
+    void *bud;
+    unsigned char mac[6];
+    unsigned char pend[VNT_FMAX];                            /* backend frame awaiting a buffer */
+    long pend_n;
+    long rx_frames, rx_bytes, rx_drops;
+    long tx_frames, tx_bytes, tx_drops;
+} vnt_dev;
+
+static unsigned char vnt_txbuf[VNT_FMAX];
+
+static long vnt_fd_recv(void *bud, void *buf, long cap) {
+    vnt_dev *n = (vnt_dev *)bud;
+    long r = sy_read(n->fd, buf, cap);
+    if (r == -EAGAIN || r == -EWOULDBLOCK) return 0;
+    return r;
+}
+
+static long vnt_fd_send(void *bud, const void *buf, long len) {
+    vnt_dev *n = (vnt_dev *)bud;
+    return sy_write_all(n->fd, buf, len);
+}
+
+/* Put the pending frame (n->pend) into the next receive chain. 1 delivered or dropped,
+   0 when the driver has no buffer posted (the frame stays pending). */
+static int vnt_rx_one(vnt_dev *n) {
+    vio_chain c;
+    unsigned char hdr[VNT_HDR];
+    int r = vio_pop(&n->vio, VNT_Q_RX, &c);
+    if (r <= 0) return 0;
+    if (c.wr_len < VNT_HDR + n->pend_n) {
+        /* too small for this frame: give the chain back untouched and drop the frame */
+        n->vio.q[VNT_Q_RX].last_avail--;
+        n->rx_drops++;
+        n->pend_n = 0;
+        return 1;
+    }
+    memset(hdr, 0, sizeof hdr);
+    hdr[10] = 1; /* num_buffers = 1 (little endian) */
+    vio_chain_write(&c, 0, hdr, VNT_HDR);
+    vio_chain_write(&c, VNT_HDR, n->pend, n->pend_n);
+    vio_push(&n->vio, VNT_Q_RX, &c, (uint32_t)(VNT_HDR + n->pend_n));
+    n->rx_frames++;
+    n->rx_bytes += n->pend_n;
+    n->pend_n = 0;
+    return 1;
+}
+
+/* Move frames from the backend into the driver's receive buffers; frames delivered. */
+int vnt_poll(vnt_dev *n) {
+    int moved = 0, i;
+    if (!n || !n->be_recv) return 0;
+    if (!(n->vio.status & 4)) return 0; /* DRIVER_OK not set yet: leave frames in the backend */
+    for (i = 0; i < VNT_POLL_MAX; i++) {
+        long got;
+        long before = n->rx_frames;
+        if (n->pend_n == 0) {
+            got = n->be_recv(n->bud, n->pend, VNT_FMAX);
+            if (got == 0) break;
+            if (got < 0) {
+                n->rx_drops++;
+                break;
+            }
+            n->pend_n = got;
+        }
+        if (!vnt_rx_one(n)) break;
+        if (n->rx_frames != before) moved++;
+    }
+    return moved;
+}
+
+static void vnt_tx(vnt_dev *n) {
+    vio_chain c;
+    while (vio_pop(&n->vio, VNT_Q_TX, &c) > 0) {
+        long len = c.rd_len - VNT_HDR;
+        if (len <= 0 || len > VNT_FMAX || vio_chain_read(&c, VNT_HDR, vnt_txbuf, len) != len) {
+            n->tx_drops++;
+        } else if (!n->be_send || n->be_send(n->bud, vnt_txbuf, len) < 0) {
+            n->tx_drops++;
+        } else {
+            n->tx_frames++;
+            n->tx_bytes += len;
+        }
+        vio_push(&n->vio, VNT_Q_TX, &c, 0);
+    }
+}
+
+static void vnt_notify(vio_dev *d, int q) {
+    vnt_dev *n = (vnt_dev *)d->state;
+    if (q == VNT_Q_TX) vnt_tx(n);
+    vnt_poll(n); /* new receive buffers, or a reply may already be waiting */
+}
+
+static void vnt_vio_poll(vio_dev *d) { vnt_poll((vnt_dev *)d->state); }
+
+static void vnt_reset(vio_dev *d) {
+    vnt_dev *n = (vnt_dev *)d->state;
+    n->pend_n = 0;
+}
+
+/* Set up N as a virtio-net device with MAC whose frames go to and come from BACKEND_FD
+   (non-blocking, one frame per read/write: a TAP fd), or -1 to install callbacks later. */
+int vnt_init(vnt_dev *n, const unsigned char mac[6], int backend_fd) {
+    if (!n || !mac) return -EINVAL;
+    memset(n, 0, sizeof *n);
+    vio_init(&n->vio, 1, 2, VNT_F_MAC);
+    memcpy(n->mac, mac, 6);
+    memcpy(n->vio.cfg, mac, 6);
+    n->vio.cfg[6] = 1; /* status: VIRTIO_NET_S_LINK_UP (read only with F_STATUS, not offered) */
+    n->vio.cfg_n = 8;
+    n->vio.state = n;
+    n->vio.notify = vnt_notify;
+    n->vio.on_reset = vnt_reset;
+    n->vio.poll = vnt_vio_poll;
+    n->fd = backend_fd;
+    if (backend_fd >= 0) {
+        n->be_recv = vnt_fd_recv;
+        n->be_send = vnt_fd_send;
+        n->bud = n;
+    }
+    return 0;
+}
+
+/* Replace the backend with RECV (one frame into BUF: its length, 0 when none, -errno) and
+   SEND (one frame: 0 or -errno), both called with BUD. */
+void vnt_backend(vnt_dev *n, long (*recv)(void *bud, void *buf, long cap),
+                 long (*send)(void *bud, const void *buf, long len), void *bud) {
+    n->be_recv = recv;
+    n->be_send = send;
+    n->bud = bud;
+    n->fd = -1;
+}
+
+static int vnt_hexv(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Parse "xx:xx:xx:xx:xx:xx" (hex, ':' or '-') into MAC; 0 or -EINVAL (also for a multicast
+   address, whose low bit of the first byte is set). */
+int vnt_parse_mac(const char *s, unsigned char mac[6]) {
+    int i;
+    if (!s || !mac) return -EINVAL;
+    for (i = 0; i < 6; i++) {
+        int hi = vnt_hexv(s[0]), lo = hi < 0 ? -1 : vnt_hexv(s[1]);
+        if (hi < 0 || lo < 0) return -EINVAL;
+        mac[i] = (unsigned char)(hi * 16 + lo);
+        s += 2;
+        if (i < 5) {
+            if (*s != ':' && *s != '-') return -EINVAL;
+            s++;
+        }
+    }
+    if (*s) return -EINVAL;
+    if (mac[0] & 1) return -EINVAL;
+    return 0;
+}
