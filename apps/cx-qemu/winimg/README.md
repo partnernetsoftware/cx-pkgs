@@ -59,12 +59,14 @@ input `runner` builds it as `cxq-win11-ltsc-runner-<arch>` (release tag
 - the latest actions runner for the arch in `C:\actions-runner` (`.env` sets `CXQ_POLICY` and
   `ACTIONS_RUNNER_HOOK_JOB_STARTED`; the generated hook `cxq-hook-job-started.ps1` runs
   `cxq-fork-guard.exe`, which refuses `pull_request*` and anything the policy does not allow);
-- MinGit in `C:\Program Files\Git` and PowerShell 7 in `C:\Program Files\PowerShell\7`, both on
+- MinGit in `C:\Program Files\MinGit` (not `...\Git`: MinGit's system gitconfig includes
+  `C:/Program Files/Git/etc/gitconfig`, which would then include itself) and PowerShell 7 in `C:\Program Files\PowerShell\7`, both on
   the machine PATH; Windows' own `curl` and `tar`;
 - the account `runner` (administrator, like `runneradmin` on hosted runners) instead of `cxq`;
 - `C:\cxq\cxq-wrinit.exe` (apps/cx-qemu/guest/cxq-wrinit.cx), started at boot by the scheduled
   task `cxq-wrinit`. It reads the FAT volume labelled `CXQJOB` (`jitconfig`, `policy`, optional
-  `timeout`, optional `selftest`), runs `run.cmd --jitconfig ...` (the config is never printed),
+  `timeout`, optional `selftest`, optional `net` = `ip=A.B.C.D/N gw=A.B.C.D dns=A.B.C.D`
+  for a static address where there is no DHCP), runs `run.cmd --jitconfig ...` (the config is never printed),
   prints `CXQ-RUNNER-START`, `CXQ-RUNNER-EXIT rc=N` (or `CXQ-SELFTEST-EXIT`, `CXQ-RUNNER-TIMEOUT`,
   `CXQ-RUNNER-ERROR`) and `CXQ-RUNNER-HALT` on COM1, then shuts the VM down;
 - no EMS: COM1 is the runner console; cxqga-win stays on COM2.
