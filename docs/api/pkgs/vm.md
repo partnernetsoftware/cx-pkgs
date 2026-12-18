@@ -1314,7 +1314,7 @@ int whp_present(void)
 1 when the hypervisor is running (WHvCapabilityCodeHypervisorPresent), 0 when not, -ENOSYS
 when WinHvPlatform.dll is missing or this is not Windows x86_64.
 
-[source](../../../pkgs/vm/whp.cx#L321)
+[source](../../../pkgs/vm/whp.cx#L330)
 
 ### whp_open
 
@@ -1325,7 +1325,7 @@ int whp_open(whp_vm *vm, int ncpu, int apic)
 Create and set up a partition of NCPU (1..64) vCPUs into VM; APIC 1 asks the hypervisor to
 emulate an xAPIC per vCPU (needed for whp_irq).
 
-[source](../../../pkgs/vm/whp.cx#L328)
+[source](../../../pkgs/vm/whp.cx#L337)
 
 ### whp_open_ex
 
@@ -1336,7 +1336,7 @@ int whp_open_ex(whp_vm *vm, int ncpu, int apic, const uint32_t *leaves, int nlea
 whp_open that also asks for WHP_EXIT_CPUID on the NLEAVES CPUID leaves in LEAVES (<= 32), so the
 VMM can adjust what the guest sees (whp_cpuid_* below).
 
-[source](../../../pkgs/vm/whp.cx#L332)
+[source](../../../pkgs/vm/whp.cx#L341)
 
 ### whp_mem_alloc
 
@@ -1346,7 +1346,7 @@ int whp_mem_alloc(long n, unsigned char **p)
 
 N bytes of committed, zeroed RAM (64 KiB aligned by VirtualAlloc) into *P.
 
-[source](../../../pkgs/vm/whp.cx#L340)
+[source](../../../pkgs/vm/whp.cx#L349)
 
 ### whp_mem_free
 
@@ -1354,7 +1354,7 @@ N bytes of committed, zeroed RAM (64 KiB aligned by VirtualAlloc) into *P.
 int whp_mem_free(void *p, long n)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L348)
+[source](../../../pkgs/vm/whp.cx#L357)
 
 ### whp_map
 
@@ -1364,7 +1364,7 @@ int whp_map(whp_vm *vm, void *host, uint64_t gpa, uint64_t n, int flags)
 
 Map N bytes at HOST to guest-physical GPA with FLAGS (WHP_MAP_*). 4 KiB aligned.
 
-[source](../../../pkgs/vm/whp.cx#L356)
+[source](../../../pkgs/vm/whp.cx#L365)
 
 ### whp_unmap
 
@@ -1372,7 +1372,7 @@ Map N bytes at HOST to guest-physical GPA with FLAGS (WHP_MAP_*). 4 KiB aligned.
 int whp_unmap(whp_vm *vm, uint64_t gpa, uint64_t n)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L361)
+[source](../../../pkgs/vm/whp.cx#L370)
 
 ### whp_dirty
 
@@ -1382,7 +1382,7 @@ int whp_dirty(whp_vm *vm, uint64_t gpa, uint64_t n, uint64_t *bits, uint32_t nby
 
 Read and clear the dirty bits of a range mapped with WHP_MAP_DIRTY: one bit per 4 KiB page.
 
-[source](../../../pkgs/vm/whp.cx#L367)
+[source](../../../pkgs/vm/whp.cx#L376)
 
 ### whp_vcpu_create
 
@@ -1390,7 +1390,7 @@ Read and clear the dirty bits of a range mapped with WHP_MAP_DIRTY: one bit per 
 int whp_vcpu_create(whp_vm *vm, int index, whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L372)
+[source](../../../pkgs/vm/whp.cx#L381)
 
 ### whp_run
 
@@ -1398,7 +1398,7 @@ int whp_vcpu_create(whp_vm *vm, int index, whp_vcpu *c)
 int whp_run(whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L385)
+[source](../../../pkgs/vm/whp.cx#L394)
 
 ### whp_cancel
 
@@ -1406,7 +1406,7 @@ int whp_run(whp_vcpu *c)
 int whp_cancel(whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L390)
+[source](../../../pkgs/vm/whp.cx#L399)
 
 ### whp_get_regs
 
@@ -1416,7 +1416,7 @@ int whp_get_regs(whp_vcpu *c, const uint32_t *names, int n, void *values)
 
 Get or set N registers NAMES; VALUES holds N 16-byte WHV_REGISTER_VALUEs.
 
-[source](../../../pkgs/vm/whp.cx#L396)
+[source](../../../pkgs/vm/whp.cx#L405)
 
 ### whp_set_regs
 
@@ -1424,7 +1424,7 @@ Get or set N registers NAMES; VALUES holds N 16-byte WHV_REGISTER_VALUEs.
 int whp_set_regs(whp_vcpu *c, const uint32_t *names, int n, const void *values)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L401)
+[source](../../../pkgs/vm/whp.cx#L410)
 
 ### whp_get_reg64
 
@@ -1432,7 +1432,7 @@ int whp_set_regs(whp_vcpu *c, const uint32_t *names, int n, const void *values)
 int whp_get_reg64(whp_vcpu *c, uint32_t name, uint64_t *v)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L406)
+[source](../../../pkgs/vm/whp.cx#L415)
 
 ### whp_set_reg64
 
@@ -1440,7 +1440,7 @@ int whp_get_reg64(whp_vcpu *c, uint32_t name, uint64_t *v)
 int whp_set_reg64(whp_vcpu *c, uint32_t name, uint64_t v)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L413)
+[source](../../../pkgs/vm/whp.cx#L422)
 
 ### whp_seg_pack
 
@@ -1450,7 +1450,7 @@ void whp_seg_pack(const whp_seg *s, void *value16)
 
 Pack a segment for whp_set_regs (16 bytes: base, limit, selector, attributes).
 
-[source](../../../pkgs/vm/whp.cx#L421)
+[source](../../../pkgs/vm/whp.cx#L430)
 
 ### whp_table_pack
 
@@ -1460,7 +1460,7 @@ void whp_table_pack(uint16_t limit, uint64_t base, void *value16)
 
 Pack a GDTR/IDTR value: Pad[3], Limit (u16 at 6), Base (u64 at 8).
 
-[source](../../../pkgs/vm/whp.cx#L430)
+[source](../../../pkgs/vm/whp.cx#L439)
 
 ### whp_irq
 
@@ -1470,7 +1470,7 @@ int whp_irq(whp_vm *vm, int vector, int apic_id, int level)
 
 Deliver fixed interrupt VECTOR to the xAPIC with id APIC_ID (LEVEL 1 = level triggered).
 
-[source](../../../pkgs/vm/whp.cx#L451)
+[source](../../../pkgs/vm/whp.cx#L460)
 
 ### whp_nmi
 
@@ -1478,7 +1478,7 @@ Deliver fixed interrupt VECTOR to the xAPIC with id APIC_ID (LEVEL 1 = level tri
 int whp_nmi(whp_vm *vm, int apic_id)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L456)
+[source](../../../pkgs/vm/whp.cx#L465)
 
 ### whp_vcpu_close
 
@@ -1486,7 +1486,7 @@ int whp_nmi(whp_vm *vm, int apic_id)
 void whp_vcpu_close(whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L458)
+[source](../../../pkgs/vm/whp.cx#L467)
 
 ### whp_close
 
@@ -1494,7 +1494,7 @@ void whp_vcpu_close(whp_vcpu *c)
 void whp_close(whp_vm *vm)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L464)
+[source](../../../pkgs/vm/whp.cx#L473)
 
 ### whp_exit_reason
 
@@ -1502,7 +1502,7 @@ void whp_close(whp_vm *vm)
 uint32_t whp_exit_reason(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L476)
+[source](../../../pkgs/vm/whp.cx#L485)
 
 ### whp_exit_insn_len
 
@@ -1510,7 +1510,7 @@ uint32_t whp_exit_reason(const whp_vcpu *c)
 int whp_exit_insn_len(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L477)
+[source](../../../pkgs/vm/whp.cx#L486)
 
 ### whp_exit_rip
 
@@ -1518,7 +1518,7 @@ int whp_exit_insn_len(const whp_vcpu *c)
 uint64_t whp_exit_rip(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L478)
+[source](../../../pkgs/vm/whp.cx#L487)
 
 ### whp_exit_rflags
 
@@ -1526,7 +1526,7 @@ uint64_t whp_exit_rip(const whp_vcpu *c)
 uint64_t whp_exit_rflags(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L479)
+[source](../../../pkgs/vm/whp.cx#L488)
 
 ### whp_io_write
 
@@ -1538,7 +1538,7 @@ I/O port access (WHV_X64_IO_PORT_ACCESS_CONTEXT @48): instruction bytes count @4
 AccessInfo @68 (IsWrite bit 0, AccessSize bits 1-3, StringOp bit 4, Rep bit 5), port @72,
 RAX @80, RCX @88, RSI @96, RDI @104.
 
-[source](../../../pkgs/vm/whp.cx#L484)
+[source](../../../pkgs/vm/whp.cx#L493)
 
 ### whp_io_size
 
@@ -1546,7 +1546,7 @@ RAX @80, RCX @88, RSI @96, RDI @104.
 int whp_io_size(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L485)
+[source](../../../pkgs/vm/whp.cx#L494)
 
 ### whp_io_string
 
@@ -1554,7 +1554,7 @@ int whp_io_size(const whp_vcpu *c)
 int whp_io_string(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L486)
+[source](../../../pkgs/vm/whp.cx#L495)
 
 ### whp_io_port
 
@@ -1562,7 +1562,7 @@ int whp_io_string(const whp_vcpu *c)
 int whp_io_port(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L487)
+[source](../../../pkgs/vm/whp.cx#L496)
 
 ### whp_io_rax
 
@@ -1570,7 +1570,7 @@ int whp_io_port(const whp_vcpu *c)
 uint64_t whp_io_rax(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L488)
+[source](../../../pkgs/vm/whp.cx#L497)
 
 ### whp_mem_access
 
@@ -1582,7 +1582,7 @@ Memory access (WHV_MEMORY_ACCESS_CONTEXT @48): instruction bytes count @48, byte
 AccessInfo @68 (AccessType bits 0-1: read 0, write 1, execute 2; GpaUnmapped bit 2;
 GvaValid bit 3), GPA @72, GVA @80.
 
-[source](../../../pkgs/vm/whp.cx#L493)
+[source](../../../pkgs/vm/whp.cx#L502)
 
 ### whp_mem_gpa
 
@@ -1590,7 +1590,7 @@ GvaValid bit 3), GPA @72, GVA @80.
 uint64_t whp_mem_gpa(const whp_vcpu *c)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L494)
+[source](../../../pkgs/vm/whp.cx#L503)
 
 ### whp_mem_insn
 
@@ -1598,7 +1598,7 @@ uint64_t whp_mem_gpa(const whp_vcpu *c)
 int whp_mem_insn(const whp_vcpu *c, const unsigned char **bytes)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L495)
+[source](../../../pkgs/vm/whp.cx#L504)
 
 ### whp_io_done
 
@@ -1609,7 +1609,7 @@ int whp_io_done(whp_vcpu *c, uint32_t in_value)
 Finish an OUT/IN (non-string): for IN write the value into AL/AX/EAX (upper RAX bits kept for
 1 and 2 bytes, cleared for 4), then advance RIP past the instruction.
 
-[source](../../../pkgs/vm/whp.cx#L502)
+[source](../../../pkgs/vm/whp.cx#L511)
 
 ### whp_cpuid_in
 
@@ -1620,7 +1620,7 @@ void whp_cpuid_in(const whp_vcpu *c, uint32_t *leaf, uint32_t *sub)
 CPUID exit (WHV_X64_CPUID_ACCESS_CONTEXT @48): RAX, RCX, RDX, RBX inputs, then the
 hypervisor's default results RAX, RCX, RDX, RBX.
 
-[source](../../../pkgs/vm/whp.cx#L518)
+[source](../../../pkgs/vm/whp.cx#L527)
 
 ### whp_cpuid_default
 
@@ -1630,7 +1630,7 @@ void whp_cpuid_default(const whp_vcpu *c, uint32_t out[4])
 
 The default answer as eax, ebx, ecx, edx.
 
-[source](../../../pkgs/vm/whp.cx#L524)
+[source](../../../pkgs/vm/whp.cx#L533)
 
 ### whp_cpuid_done
 
@@ -1640,7 +1640,7 @@ int whp_cpuid_done(whp_vcpu *c, const uint32_t v[4])
 
 Answer the CPUID exit with eax, ebx, ecx, edx in V and step over the instruction.
 
-[source](../../../pkgs/vm/whp.cx#L532)
+[source](../../../pkgs/vm/whp.cx#L541)
 
 ### whp_irq_open
 
@@ -1650,7 +1650,7 @@ int whp_irq_open(const whp_vcpu *c)
 
 Interrupts can be injected now: RFLAGS.IF set, no interrupt shadow, nothing pending.
 
-[source](../../../pkgs/vm/whp.cx#L543)
+[source](../../../pkgs/vm/whp.cx#L552)
 
 ### whp_inject
 
@@ -1660,7 +1660,7 @@ int whp_inject(whp_vcpu *c, int vector)
 
 Queue external interrupt VECTOR for the next entry (call only when whp_irq_open).
 
-[source](../../../pkgs/vm/whp.cx#L549)
+[source](../../../pkgs/vm/whp.cx#L558)
 
 ### whp_irq_window
 
@@ -1670,7 +1670,7 @@ int whp_irq_window(whp_vcpu *c, int on)
 
 Ask for (ON 1) or stop (ON 0) a WHP_EXIT_IRQ_WINDOW exit when the guest can take an interrupt.
 
-[source](../../../pkgs/vm/whp.cx#L558)
+[source](../../../pkgs/vm/whp.cx#L567)
 
 ### whp_kicker_start
 
@@ -1678,7 +1678,7 @@ Ask for (ON 1) or stop (ON 0) a WHP_EXIT_IRQ_WINDOW exit when the guest can take
 int whp_kicker_start(whp_kicker *k, whp_vcpu *c, uint32_t period_ms)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L601)
+[source](../../../pkgs/vm/whp.cx#L610)
 
 ### whp_kicker_stop
 
@@ -1686,7 +1686,7 @@ int whp_kicker_start(whp_kicker *k, whp_vcpu *c, uint32_t period_ms)
 void whp_kicker_stop(whp_kicker *k)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L612)
+[source](../../../pkgs/vm/whp.cx#L621)
 
 ### whp_mmio_decode
 
@@ -1694,7 +1694,7 @@ void whp_kicker_stop(whp_kicker *k)
 int whp_mmio_decode(const unsigned char *p, int n, whp_mmio *m)
 ```
 
-[source](../../../pkgs/vm/whp.cx#L655)
+[source](../../../pkgs/vm/whp.cx#L664)
 
 ### whp_mmio_store_value
 
@@ -1704,7 +1704,7 @@ int whp_mmio_store_value(whp_vcpu *c, const whp_mmio *m, uint64_t *v)
 
 The value a decoded store writes, from the vCPU's registers (immediate stores need none).
 
-[source](../../../pkgs/vm/whp.cx#L720)
+[source](../../../pkgs/vm/whp.cx#L729)
 
 ### whp_mmio_merge
 
@@ -1715,7 +1715,7 @@ uint64_t whp_mmio_merge(const whp_mmio *m, uint64_t old, uint64_t v)
 Merge a loaded value V into the old register value OLD per M (x86 rules: 32-bit writes clear
 the upper half, 8/16-bit writes keep the rest). Pure.
 
-[source](../../../pkgs/vm/whp.cx#L738)
+[source](../../../pkgs/vm/whp.cx#L747)
 
 ### whp_mmio_done
 
@@ -1725,7 +1725,7 @@ int whp_mmio_done(whp_vcpu *c, const whp_mmio *m, uint64_t v)
 
 Complete a decoded MMIO access: for a load write V into the register, then skip it.
 
-[source](../../../pkgs/vm/whp.cx#L754)
+[source](../../../pkgs/vm/whp.cx#L763)
 
 ### Constants and types
 
