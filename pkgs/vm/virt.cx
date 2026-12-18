@@ -28,7 +28,9 @@
  *   int  vma_fb_rgba(m, dst) / long vma_fb_dirty(m)
  *   void vma_destroy(vma_vm *m)
  *   long vma_dtb(m, out, cap)         the device tree the guest gets (also for checks)
- *   int  vma_image_info(kernel, kn, &text_offset, &image_size)   0 for an arm64 Image */
+ *   int  vma_image_info(kernel, kn, &text_offset, &image_size)   0 for an arm64 Image
+ *   int  vma_snapshot(m, dir, app, an) / vma_snap_config(dir, &cfg) / long vma_snap_app(dir, dst, cap)
+ *   int  vma_restore(m, dir)          snapshots (accelerator save/load; RAM copy-on-write on restore) */
 #pragma cx use vm.fdt
 #pragma cx use vm.pl011
 #pragma cx use vm.virtio
@@ -37,6 +39,8 @@
 #pragma cx use sys.fs
 #pragma cx use sys.time
 #pragma cx use sys.io
+#pragma cx use vm.kvm
+#pragma cx use mem.heap
 
 enum {
     VMA_STOP_TIMEOUT = 0,
@@ -92,6 +96,9 @@ typedef struct vma_accel {
     int (*set_reg)(void *ud, int reg, uint64_t v);
     int (*run)(void *ud, vma_exit *e);                                 /* 0, -EINTR, or -errno */
     void (*close)(void *ud);
+    /* snapshots (optional; 0: the accelerator cannot): vCPU + interrupt controller state */
+    long (*save)(void *ud, unsigned char *dst, long cap);              /* bytes; DST 0: size needed */
+    int (*load)(void *ud, const unsigned char *p, long n);             /* before the first run */
     char why[160];                                                     /* last failure, for messages */
 } vma_accel;
 
@@ -659,4 +666,236 @@ int vma_run(vma_vm *m, long ms) {
     }
     vma_uart_sync(m);
     return rc;
+}
+
+/* ---- snapshots ---- */
+
+/* The machine set-up a snapshot needs on restore (record CONF). */
+typedef struct vma_snapcfg {
+    uint32_t magic, version;
+    int64_t mem_mb;
+    uint32_t fb_w, fb_h;
+    int32_t nvio;
+    uint32_t vio_id[VMA_MAX_VIO];
+    uint32_t pad;
+} vma_snapcfg;
+
+#define VMA_SNAP_MAGIC 0x50534d41u /* "AMSP": arm64 machine snapshot */
+
+static int vma_path(char *dst, long cap, const char *dir, const char *name) {
+    int k = snprintf(dst, (size_t)cap, "%s/%s", dir, name);
+    return k > 0 && k < cap ? 0 : -ENAMETOOLONG;
+}
+
+/* RAM to PATH; all-zero 4 KiB pages become holes. */
+static int vma_write_ram(const char *path, const unsigned char *ram, long n) {
+    static const unsigned char zero[4096];
+    int fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600), r = 0;
+    long at = 0;
+    if (fd < 0) return fd;
+    while (at < n && r >= 0) {
+        long run = 0;
+        while (at + run < n && run < (1L << 20) && memcmp(ram + at + run, zero, 4096) != 0) run += 4096;
+        if (run) {
+            r = sy_write_all(fd, ram + at, run);
+            at += run;
+            continue;
+        }
+        while (at + run < n && memcmp(ram + at + run, zero, 4096) == 0) run += 4096;
+        if (sy_lseek(fd, run, SEEK_CUR) < 0) r = -EIO;
+        at += run;
+    }
+    if (r >= 0) r = sy_truncate(fd, n);
+    sy_close(fd);
+    return r < 0 ? r : 0;
+}
+
+/* Save M (stopped between vma_run calls) into directory DIR (created): "state" (tagged records:
+   set-up, accelerator vCPU + GIC state, UARTs, RTC, virtio devices, framebuffer, the caller's APP
+   bytes) and "ram" (sparse). -ENOTSUP when the accelerator has no save. */
+int vma_snapshot(vma_vm *m, const char *dir, const void *app, long an) {
+    vmk_buf b;
+    vma_snapcfg cfg;
+    char path[1024];
+    unsigned char *ax = 0;
+    long axn;
+    int r, i;
+    if (!m || !dir || !m->ax) return -EINVAL;
+    if (!m->ax->save) {
+        snprintf(m->why, sizeof m->why, "snapshots need an accelerator that can save its state (%s cannot yet)", m->ax->name);
+        return -ENOTSUP;
+    }
+    vma_uart_sync(m);
+    if ((r = sy_mkdir_all(dir, 0755)) < 0) return r;
+    memset(&b, 0, sizeof b);
+    memset(&cfg, 0, sizeof cfg);
+    cfg.magic = VMA_SNAP_MAGIC;
+    cfg.version = 1;
+    cfg.mem_mb = m->ram_n >> 20;
+    cfg.fb_w = m->fb_w;
+    cfg.fb_h = m->fb_h;
+    cfg.nvio = m->nvio;
+    for (i = 0; i < m->nvio; i++) cfg.vio_id[i] = m->vio[i]->device_id;
+    vmk_rec_put(&b, VMK_TAG('C', 'O', 'N', 'F'), &cfg, sizeof cfg);
+    axn = m->ax->save(m->ax->ud, 0, 0);
+    if (axn < 0) {
+        r = (int)axn;
+        snprintf(m->why, sizeof m->why, "%s save: %s", m->ax->name, m->ax->why);
+        goto out;
+    }
+    ax = (unsigned char *)malloc((size_t)(axn ? axn : 1));
+    if (!ax || m->ax->save(m->ax->ud, ax, axn) != axn) {
+        r = ax ? -EIO : -ENOMEM;
+        goto out;
+    }
+    vmk_rec_put(&b, VMK_TAG('A', 'C', 'C', 'L'), ax, axn);
+    vmk_rec_put(&b, VMK_TAG('U', 'A', 'R', '0'), &m->uart0, sizeof m->uart0);
+    vmk_rec_put(&b, VMK_TAG('U', 'A', 'R', '1'), &m->uart1, sizeof m->uart1);
+    {
+        int64_t rtc[3];
+        rtc[0] = m->rtc_off;
+        rtc[1] = (int64_t)m->rtc_mr | ((int64_t)m->rtc_imsc << 32);
+        rtc[2] = m->rtc_ris;
+        vmk_rec_put(&b, VMK_TAG('R', 'T', 'C', '1'), rtc, sizeof rtc);
+    }
+    vmk_rec_put(&b, VMK_TAG('A', 'G', 'I', 'N'), m->a_in ? m->a_in + m->a_in_at : (const unsigned char *)"", m->a_in_n - m->a_in_at);
+    for (i = 0; i < m->nvio; i++) {
+        long need = vio_snap(m->vio[i], 0, 0);
+        unsigned char *d = need > 0 ? (unsigned char *)malloc((size_t)need) : 0;
+        if (!d || vio_snap(m->vio[i], d, need) != need) {
+            free(d);
+            r = need < 0 ? (int)need : -ENOMEM;
+            goto out;
+        }
+        vmk_rec_put(&b, VMK_TAG('V', 'I', 'O', (unsigned char)('0' + i)), d, need);
+        free(d);
+    }
+    if (m->fb) vmk_rec_put(&b, VMK_TAG('F', 'B', 'U', 'F'), m->fb, m->fb_n);
+    if (app && an > 0) vmk_rec_put(&b, VMK_TAG('A', 'P', 'P', 'X'), app, an);
+    if (b.oom) {
+        r = -ENOMEM;
+        goto out;
+    }
+    if ((r = vma_path(path, sizeof path, dir, "ram")) < 0) goto out;
+    if ((r = vma_write_ram(path, m->ram, m->ram_n)) < 0) goto out;
+    if ((r = vma_path(path, sizeof path, dir, "state")) < 0) goto out;
+    r = sy_write_file(path, b.p, b.n, 0600);
+out:
+    free(ax);
+    vmk_buf_free(&b);
+    return r;
+}
+
+static int vma_read_state(const char *dir, unsigned char **p, int64_t *n) {
+    char path[1024];
+    int r = vma_path(path, sizeof path, dir, "state");
+    if (r < 0) return r;
+    return sy_read_file(path, p, n, 1L << 30);
+}
+
+/* The CONF record of snapshot DIR: what the caller sets up before vma_restore (vma_create with
+   mem_mb, vma_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order).
+   -EBADMSG when DIR is no arm64 machine snapshot. */
+int vma_snap_config(const char *dir, vma_snapcfg *cfg) {
+    unsigned char *p = 0;
+    int64_t n = 0;
+    int r = vma_read_state(dir, &p, &n);
+    if (r < 0) return r;
+    r = vmk_rec_copy(p, (long)n, VMK_TAG('C', 'O', 'N', 'F'), cfg, sizeof *cfg);
+    mm_free(p);
+    if (r == 0 && (cfg->magic != VMA_SNAP_MAGIC || cfg->version != 1)) r = -EBADMSG;
+    return r;
+}
+
+/* The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT. */
+long vma_snap_app(const char *dir, void *dst, long cap) {
+    unsigned char *p = 0;
+    const unsigned char *d;
+    int64_t n = 0;
+    long dn;
+    int r = vma_read_state(dir, &p, &n);
+    if (r < 0) return r;
+    r = vmk_rec_get(p, (long)n, VMK_TAG('A', 'P', 'P', 'X'), &d, &dn);
+    if (r == 0) {
+        if (dn > cap) dn = cap;
+        memcpy(dst, d, (size_t)dn);
+    }
+    mm_free(p);
+    return r < 0 ? r : dn;
+}
+
+/* Restore snapshot DIR into M, set up as vma_snap_config describes and not run or booted yet
+   (no vma_boot_linux). Guest RAM becomes a copy-on-write mapping of DIR/ram, so forks restored
+   from one snapshot share its pages until they write them. */
+int vma_restore(vma_vm *m, const char *dir) {
+    unsigned char *p = 0;
+    const unsigned char *d;
+    int64_t n64 = 0;
+    long n, dn;
+    vma_snapcfg cfg;
+    char path[1024];
+    int r, i, fd;
+    if (!m || !dir || !m->ax) return -EINVAL;
+    if (!m->ax->load) {
+        snprintf(m->why, sizeof m->why, "snapshots need an accelerator that can load state (%s cannot yet)", m->ax->name);
+        return -ENOTSUP;
+    }
+    if ((r = vma_read_state(dir, &p, &n64)) < 0) return r;
+    n = (long)n64;
+    if ((r = vmk_rec_copy(p, n, VMK_TAG('C', 'O', 'N', 'F'), &cfg, sizeof cfg)) < 0) goto out;
+    if (cfg.magic != VMA_SNAP_MAGIC || cfg.version != 1 || cfg.mem_mb != (m->ram_n >> 20) || cfg.fb_w != m->fb_w ||
+        cfg.fb_h != m->fb_h || cfg.nvio != m->nvio) {
+        snprintf(m->why, sizeof m->why, "snapshot machine set-up differs (memory, screen or devices)");
+        r = -EINVAL;
+        goto out;
+    }
+    if ((r = vma_path(path, sizeof path, dir, "ram")) < 0) goto out;
+    fd = sy_open(path, O_RDONLY, 0);
+    if (fd < 0) {
+        r = fd;
+        goto out;
+    }
+    r = vmk_mem_map_file(m->ram, m->ram_n, fd);
+    sy_close(fd);
+    if (r < 0) {
+        snprintf(m->why, sizeof m->why, "map the snapshot RAM: %s", strerror(-r));
+        goto out;
+    }
+    if ((r = vmk_rec_get(p, n, VMK_TAG('A', 'C', 'C', 'L'), &d, &dn)) < 0) goto out;
+    if ((r = m->ax->load(m->ax->ud, d, dn)) < 0) {
+        snprintf(m->why, sizeof m->why, "%s load: %s", m->ax->name, m->ax->why);
+        goto out;
+    }
+    if ((r = vmk_rec_copy(p, n, VMK_TAG('U', 'A', 'R', '0'), &m->uart0, sizeof m->uart0)) < 0) goto out;
+    if ((r = vmk_rec_copy(p, n, VMK_TAG('U', 'A', 'R', '1'), &m->uart1, sizeof m->uart1)) < 0) goto out;
+    {
+        int64_t rtc[3];
+        if ((r = vmk_rec_copy(p, n, VMK_TAG('R', 'T', 'C', '1'), rtc, sizeof rtc)) < 0) goto out;
+        m->rtc_off = rtc[0];
+        m->rtc_mr = (uint32_t)rtc[1];
+        m->rtc_imsc = (uint32_t)(rtc[1] >> 32);
+        m->rtc_ris = (uint32_t)rtc[2];
+    }
+    if (vmk_rec_get(p, n, VMK_TAG('A', 'G', 'I', 'N'), &d, &dn) == 0 && dn > 0 && (r = vma_agent_send(m, d, dn)) < 0) goto out;
+    for (i = 0; i < m->nvio; i++) {
+        if (m->vio[i]->device_id != cfg.vio_id[i]) {
+            r = -EINVAL;
+            goto out;
+        }
+        if ((r = vmk_rec_get(p, n, VMK_TAG('V', 'I', 'O', (unsigned char)('0' + i)), &d, &dn)) < 0) goto out;
+        if ((r = vio_unsnap(m->vio[i], d, dn)) < 0) goto out;
+    }
+    if (m->fb && vmk_rec_get(p, n, VMK_TAG('F', 'B', 'U', 'F'), &d, &dn) == 0) memcpy(m->fb, d, (size_t)(dn < m->fb_n ? dn : m->fb_n));
+    /* line levels: the GIC came back with every line low; raise the ones our devices hold high */
+    m->uart0_irq = vpl_irq(&m->uart0);
+    m->uart1_irq = vpl_irq(&m->uart1);
+    if (m->uart0_irq) vma_spi(m, VMA_SPI_UART0, 1);
+    if (m->uart1_irq) vma_spi(m, VMA_SPI_UART1, 1);
+    if (m->rtc_ris & m->rtc_imsc) vma_spi(m, VMA_SPI_RTC, 1);
+    for (i = 0; i < m->nvio; i++)
+        if (m->vio[i]->isr) vma_spi(m, VMA_SPI_VIO + i, 1);
+    r = 0;
+out:
+    mm_free(p);
+    return r;
 }
