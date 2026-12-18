@@ -67,7 +67,7 @@ the software CPU (`--accel auto` picks it; a mismatch is refused with a message 
 | x86_64 PC, KVM accel | ✅ | ✅ RAM CoW; disk copy or CoW overlay | `vm-kvm` run-snapshot-fork, run-snapshot-cow |
 | x86_64 PC, software CPU (`--accel soft`) | ✅ this PR | ✅ RAM CoW (Linux/macOS hosts), disk CoW overlay | `check-vm` 8, `vm-kvm` soft-cpu-linux run-snapshot-cow |
 | arm64 virt, KVM accel | ✅ PR #54 | ✅ PR #54 | `vm-kvm-arm64` nested |
-| arm64 virt, software CPU (vm.virtsoft) | next: fill `vma_accel.save/load` with vm.a64 + vm.gic3 state | same | after #39 and #54 merge |
+| arm64 virt, software CPU (vm.virtsoft) | ✅ this PR: `vma_accel.save/load` blob = vm.a64 architectural state + vm.gic3 + guest clock | ✅ RAM CoW (Linux hosts; read copy elsewhere), disk CoW overlay | `vm-kvm` soft-cpu-linux run-snapshot-cow arm64 |
 | arm64 virt, HVF (macOS) | planned: `hv_vcpu_get_reg/sys_reg` + `hv_gic_state` (macOS 15) into `ACCL` | same | M4 job |
 | UEFI PC (Windows guests, OVMF, NVMe) | next: PCI config, fw_cfg, ACPI PM, NVMe queues, I/O APIC records | NVMe namespace as CoW overlay | after #53 merges |
 | x86_64 PC, WHP (Windows hosts) | planned: `WHvGetVirtualProcessorRegisters` + `WHvGetVirtualProcessorState` (LAPIC, XSAVE) | same | after #29 merges |

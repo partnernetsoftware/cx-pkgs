@@ -21,7 +21,7 @@
 | [`vm.virt`](#vmvirt) | `#pragma cx use vm.virt` | 0.2.0 | vm.fdt,vm.pl011,vm.virtio,textx.inflate,sys.mem,sys.fs,sys.time,sys.io | `pkgs/vm/check-virt.cx` | arm64 virt machine, accelerator-neutral: GICv3 layout, PL011 x2, PL031, virtio-mmio, framebuffer, DTB, Image boot (cx-qemu) |
 | [`vm.virtio`](#vmvirtio) | `#pragma cx use vm.virtio` | 0.1.1 | - | - | virtio 1.2 over MMIO: transport registers v2, split virtqueues, chain read/write helpers (cx-qemu) |
 | [`vm.virtkvm`](#vmvirtkvm) | `#pragma cx use vm.virtkvm` | 0.2.0 | vm.kvm,vm.virt,sys.syscall,sys.sig,sys.fs | - | KVM/arm64 accelerator for vm.virt: vCPU with PSCI, in-kernel vGICv3, ONE_REG, SPI lines (cx-qemu) |
-| [`vm.virtsoft`](#vmvirtsoft) | `#pragma cx use vm.virtsoft` | 0.1.0 | vm.a64,vm.gic3,vm.virt,mem.heap,sys.time | - | Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu) |
+| [`vm.virtsoft`](#vmvirtsoft) | `#pragma cx use vm.virtsoft` | 0.1.0 | vm.a64,vm.gic3,vm.virt,mem.heap,sys.time | - | Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu); snapshot state (CPU, GICv3, guest clock) |
 | [`vm.vnet`](#vmvnet) | `#pragma cx use vm.vnet` | 0.1.0 | vm.virtio,sys.fs | - | virtio-net 1.2 device over MMIO with fd or callback backend (cx-qemu) |
 | [`vm.vz`](#vmvz) | `#pragma cx use vm.vz` | 0.1.0 | os.objc,crypto.b64,mem.heap | `pkgs/vm/check-vz.cx` | macOS guests on Apple Virtualization.framework: UTM or cx-qemu bundles, start/stop/pause/save/restore, NAT, virtio-fs share, vsock, built-in VNC (cx-qemu) |
 | [`vm.x86`](#vmx86) | `#pragma cx use vm.x86` | 0.1.1 | vm.kvm | `pkgs/vm/check-x86.cx` | Software x86_64 CPU: interpreter, paging with soft TLB, long mode, IDT/IST, SYSCALL, SSE2 subset, FXSAVE (cx-qemu fallback without KVM/WHP/HVF) |
@@ -2132,7 +2132,7 @@ it. 0, or -errno with the failing step in a->why (-ENOSYS off Linux arm64, -ENOD
 
 Source: [`pkgs/vm/virtsoft.cx`](../../../pkgs/vm/virtsoft.cx)
 
-Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu)
+Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic timer, PSCI 0.2; arm64 guests on any host (cx-qemu); snapshot state (CPU, GICv3, guest clock)
 
 ### vmas_open
 
@@ -2140,7 +2140,7 @@ Software accelerator for the arm64 virt machine: vm.a64 CPU + vm.gic3, generic t
 int vmas_open(vmas_soft *s, vma_accel *a)
 ```
 
-[source](../../../pkgs/vm/virtsoft.cx#L208)
+[source](../../../pkgs/vm/virtsoft.cx#L307)
 
 ### vmas_bind
 
@@ -2148,7 +2148,7 @@ int vmas_open(vmas_soft *s, vma_accel *a)
 void vmas_bind(vmas_soft *s, vma_vm *m)
 ```
 
-[source](../../../pkgs/vm/virtsoft.cx#L232)
+[source](../../../pkgs/vm/virtsoft.cx#L333)
 
 ### Constants and types
 
@@ -2157,6 +2157,7 @@ void vmas_bind(vmas_soft *s, vma_vm *m)
 | `VMAS_SLICE` | const | `VMAS_SLICE = 200000` | instructions between host ticks at most |
 | `VMAS_TICK_NS` | const | `VMAS_TICK_NS = 10000000` | come back to vma_run (UART, timeouts) at least every 10 ms |
 | `vmas_soft` | type | `typedef struct vmas_soft` |  |
+| `vmas_snap` | type | `typedef struct vmas_snap` | the accelerator blob of a snapshot |
 
 ## vm.vnet
 
