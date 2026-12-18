@@ -15,6 +15,9 @@ Virtualization.framework (`osx-x64` through Rosetta in the guest); `lnx-x64-soft
 software x86_64 CPU is only for kernel/firmware-level x86 jobs, about 100x slower),
 described by target profiles (`--targets FILE`, example [`targets.tsv`](targets.tsv)).
 
+Which cx and cx-pkgs CI jobs move onto these runners, in what order, the bar for each move and
+the way back to hosted runners: [`ADOPTION.md`](ADOPTION.md).
+
 ```sh
 cx build apps/cxq-runner/cxq-runner.cx -o cxq-runner
 ```
