@@ -1,0 +1,1256 @@
+#pragma cx module cqmac
+/* apps/cx-qemu/cqmac.cx -- macOS guests for cx-qemu: `cx-qemu macos ...` (Apple silicon hosts).
+ *
+ * A macOS guest runs in Apple's Virtualization.framework (pkgs/vm/vz.cx), the only way a macOS
+ * arm64 guest can run on Apple silicon. Screen and input go through the framework's VNC server,
+ * read back by rfb.client on 127.0.0.1 with a per-run random password; the guest agent
+ * (apps/cx-qemu/guest/cxqga-mac.cx) is reached over virtio-vsock, port 7700 by default, and
+ * speaks the same JSON-lines protocol as the Linux and Windows agents (cxqga, cxqga-win). macOS
+ * x86_64 programs run inside the guest under Rosetta 2.
+ *
+ *   cx-qemu macos run DIR [options]       boot DIR headless until the guest stops (or --timeout)
+ *   cx-qemu macos mcp DIR [options]       boot, then serve the computer-use MCP tools on stdio
+ *   cx-qemu macos clone SRC DST           copy a guest (UTM .utm bundle or cx-qemu dir) into a new
+ *                                         cx-qemu guest dir DST with APFS clones (instant, no
+ *                                         extra space until written; the source is never touched)
+ *   cx-qemu macos info DIR                print what the bundle describes
+ *
+ * DIR: a cx-qemu guest dir (disk.img, aux.img, hw.bin, mid.bin, vm.tsv) or a UTM bundle.
+ * Options: --cpus N  --mem MB  --share HOSTDIR[:ro] (guest: /Volumes/My Shared Files)
+ *          --vnc-password PW (default random; at most 8 characters count) --vnc-port N (default 0:
+ *          a free port; the framework listens on every interface, hence always a password)
+ *          --screenshot PNG [--after SEC]  (run: save the screen SEC seconds after start, default 60)
+ *          --timeout SEC  --agent-port N (default 7700)  --restore STATE (resume a saved state)
+ *          --disk-ro
+ *
+ * The program must carry the com.apple.security.virtualization entitlement (ad hoc signing is
+ * enough): codesign -s - -f --entitlements vz.plist cx-qemu. Exit status: 0 the guest stopped,
+ * 1 the VM failed, 2 usage or host error, 3 Virtualization.framework unavailable, 124 timeout.
+ *
+ * MCP tools (same names and shapes as the Linux/Windows guests, cqmcp.cx): screenshot, click,
+ * move, scroll, type, key, exec, spawn, read_file, write_file, wait_for (agent | screen),
+ * a11y_tree, a11y_find, a11y_at, a11y_act, status; macOS additions: shutdown (graceful: the
+ * guest's power button, confirmed), save_state (pause, write the state file, resume). */
+#pragma cx use vm.vz
+#pragma cx use rfb.client
+#pragma cx use rfb.keymap
+#pragma cx use os.objc
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use sys.syscall
+#pragma cx use json.json
+#pragma cx use crypto.b64
+#pragma cx use png.png
+#pragma cx use mem.heap
+
+#define CQX_PROTO "2025-06-18"
+enum { CQX_PENDING = 64, CQX_AGENT_PORT = 7700 };
+
+/* X11 keysyms */
+enum {
+    CQX_KS_RETURN = 0xff0d, CQX_KS_SHIFT = 0xffe1, CQX_KS_CTRL = 0xffe3,
+    CQX_KS_CMD = 0xffe9, /* Alt_L: Apple's VNC server (like Screen Sharing) maps it to Command */
+    CQX_KS_ALT = 0xffe7  /* Meta_L: Option */
+};
+
+typedef struct cqx_sb {
+    char *p;
+    long n, cap;
+    int oom;
+} cqx_sb;
+
+static void cqx_put(cqx_sb *b, const char *s, long n) {
+    if (b->oom || n <= 0) return;
+    if (b->n + n + 1 > b->cap) {
+        long cap = b->cap ? b->cap : 4096;
+        char *q;
+        while (cap < b->n + n + 1) cap *= 2;
+        q = (char *)realloc(b->p, (size_t)cap);
+        if (!q) {
+            b->oom = 1;
+            return;
+        }
+        b->p = q;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, (size_t)n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+static void cqx_puts(cqx_sb *b, const char *s) { cqx_put(b, s, (long)strlen(s)); }
+static void cqx_fmt(cqx_sb *b, const char *fmt, long a, long c, long d, long e) {
+    char t[512];
+    int k = snprintf(t, sizeof t, fmt, a, c, d, e);
+    if (k > 0) cqx_put(b, t, k < (int)sizeof t ? k : (int)sizeof t - 1);
+}
+static void cqx_jstr(cqx_sb *b, const char *s, long n) {
+    char t[1024];
+    long i = 0;
+    cqx_put(b, "\"", 1);
+    while (i < n) {
+        long el = 0, chunk = n - i > 200 ? 200 : n - i;
+        js_esc(t, sizeof t, s + i, chunk, &el);
+        cqx_put(b, t, el < (long)sizeof t ? el : (long)sizeof t - 1);
+        i += chunk;
+    }
+    cqx_put(b, "\"", 1);
+}
+static void cqx_b64(cqx_sb *b, const unsigned char *d, long n) {
+    long cap = 4 * ((n + 2) / 3) + 8;
+    char *t = (char *)malloc((size_t)cap);
+    long k;
+    if (!t) {
+        b->oom = 1;
+        return;
+    }
+    k = cs_b64_encode(d, n, t, cap);
+    if (k > 0) cqx_put(b, t, k);
+    free(t);
+}
+static void cqx_free(cqx_sb *b) {
+    free(b->p);
+    memset(b, 0, sizeof *b);
+}
+
+/* ---- options ---- */
+typedef struct cqx_args {
+    const char *dir, *share, *screenshot, *restore, *pw;
+    int cpus, share_ro, disk_ro, after, timeout, agent_port, vnc_port;
+    long mem;
+} cqx_args;
+
+static int cqx_usage(void) {
+    sy_eprintf("usage: cx-qemu macos run DIR [--cpus N] [--mem MB] [--share DIR[:ro]] [--vnc-password PW] [--vnc-port N]\n"
+               "                            [--screenshot PNG [--after SEC]] [--timeout SEC] [--restore STATE] [--disk-ro]\n"
+               "       cx-qemu macos mcp DIR [run options] [--agent-port N]\n"
+               "       cx-qemu macos clone SRC DST\n"
+               "       cx-qemu macos info DIR\n");
+    return 2;
+}
+
+static int cqx_parse(int argc, char **argv, cqx_args *a) {
+    int i;
+    memset(a, 0, sizeof *a);
+    a->after = 60;
+    a->agent_port = CQX_AGENT_PORT;
+    if (argc < 1 || argv[0][0] == '-') return -EINVAL;
+    a->dir = argv[0];
+    for (i = 1; i < argc; i++) {
+        const char *o = argv[i], *v = i + 1 < argc ? argv[i + 1] : 0;
+        if (!strcmp(o, "--disk-ro")) {
+            a->disk_ro = 1;
+            continue;
+        }
+        if (!v) return -EINVAL;
+        i++;
+        if (!strcmp(o, "--cpus")) a->cpus = atoi(v);
+        else if (!strcmp(o, "--mem")) a->mem = atol(v);
+        else if (!strcmp(o, "--share")) a->share = v;
+        else if (!strcmp(o, "--vnc-password")) a->pw = v;
+        else if (!strcmp(o, "--vnc-port")) a->vnc_port = atoi(v);
+        else if (!strcmp(o, "--screenshot")) a->screenshot = v;
+        else if (!strcmp(o, "--after")) a->after = atoi(v);
+        else if (!strcmp(o, "--timeout")) a->timeout = atoi(v);
+        else if (!strcmp(o, "--agent-port")) a->agent_port = atoi(v);
+        else if (!strcmp(o, "--restore")) a->restore = v;
+        else return -EINVAL;
+    }
+    return 0;
+}
+
+/* ---- the running guest ---- */
+static vz_opts cqx_o;
+static vz_vm cqx_v;
+static rfc_client cqx_c;
+static char cqx_pw[16];
+static int cqx_vnc_port;
+
+typedef struct cqx_pend {
+    int used, kind; /* 1 exec, 2 read, 3 write, 4 wait_for, 5 a11y, 6 spawn */
+    int a11y_find, wkind;
+    long agent_id;
+    char rid[96];
+    int64_t deadline;
+} cqx_pend;
+
+typedef struct cqx_state {
+    int agent_fd, agent_port, agent_ready, stopped;
+    long next_id, agent_connects;
+    int64_t next_try;
+    cqx_sb in, agent;
+    long screen_px;
+    cqx_pend pend[CQX_PENDING];
+} cqx_state;
+static cqx_state cqx_s;
+
+static int cqx_boot(const cqx_args *a, char *err, int cap) {
+    int r, i;
+    unsigned char rnd[8];
+    r = vz_bundle(&cqx_o, a->dir, err, cap);
+    if (r) return r;
+    if (a->cpus > 0) cqx_o.cpus = a->cpus;
+    if (a->mem > 0) cqx_o.mem_mb = a->mem;
+    cqx_o.disk_ro = a->disk_ro;
+    if (a->share) {
+        const char *c = strrchr(a->share, ':');
+        long n = c && !strcmp(c, ":ro") ? (long)(c - a->share) : (long)strlen(a->share);
+        if (n >= (long)sizeof cqx_o.share) return -ENAMETOOLONG;
+        memcpy(cqx_o.share, a->share, (size_t)n);
+        cqx_o.share[n] = 0;
+        cqx_o.share_ro = c && !strcmp(c, ":ro");
+    }
+    r = vz_open(&cqx_v, &cqx_o, err, cap);
+    if (r) return r;
+    if (a->restore) {
+        r = vz_restore(&cqx_v, a->restore, 120000);
+        if (r == 0) r = vz_resume(&cqx_v, 30000);
+        if (r) snprintf(err, (size_t)cap, "restore %s failed", a->restore);
+    } else
+        r = vz_start(&cqx_v, 60000, err, cap);
+    if (r) return r;
+    if (a->pw) snprintf(cqx_pw, sizeof cqx_pw, "%.8s", a->pw);
+    else {
+        sy_random(rnd, sizeof rnd);
+        for (i = 0; i < 8; i++) cqx_pw[i] = "abcdefghijkmnpqrstuvwxyz23456789"[rnd[i] & 31];
+        cqx_pw[8] = 0;
+    }
+    cqx_vnc_port = vz_vnc(&cqx_v, a->vnc_port, cqx_pw);
+    if (cqx_vnc_port <= 0) {
+        snprintf(err, (size_t)cap, "the framework's VNC server did not start (%s)", strerror(-cqx_vnc_port));
+        return cqx_vnc_port < 0 ? cqx_vnc_port : -EIO;
+    }
+    r = rfc_open(&cqx_c, cqx_vnc_port, cqx_pw, 10000, err, cap);
+    if (r) return r;
+    rfc_update(&cqx_c, 0, 3000);
+    return 0;
+}
+
+static int cqx_png(unsigned char **out, long *outn) {
+    long n = (long)cqx_c.w * cqx_c.h, i;
+    unsigned char *rgba;
+    int r;
+    if (n <= 0) return -ENODATA;
+    rgba = (unsigned char *)mm_alloc(n * 4);
+    if (!rgba) return -ENOMEM;
+    for (i = 0; i < n; i++) {
+        rgba[i * 4] = cqx_c.fb[i * 4 + 2];
+        rgba[i * 4 + 1] = cqx_c.fb[i * 4 + 1];
+        rgba[i * 4 + 2] = cqx_c.fb[i * 4];
+        rgba[i * 4 + 3] = 255;
+    }
+    r = (int)png_encode_rgba8(rgba, cqx_c.w, cqx_c.h, (long)cqx_c.w * 4, out, outn);
+    mm_free(rgba);
+    return r < 0 ? r : 0;
+}
+
+/* Bring the local copy of the screen up to date: everything that changed within MS. */
+static long cqx_refresh(long ms) {
+    long total = 0;
+    int64_t end = sy_mono_ns() + (int64_t)ms * 1000000;
+    for (;;) {
+        long left = (long)((end - sy_mono_ns()) / 1000000);
+        int r = rfc_update(&cqx_c, 1, left > 0 ? (left < 50 ? left : 50) : 0);
+        if (r < 0) return r;
+        if (r == 0) break;
+        total += r;
+        if (left <= 0) break;
+    }
+    return total;
+}
+
+static int cqx_save_png(const char *path) {
+    unsigned char *png = 0;
+    long pn = 0;
+    int r;
+    rfc_update(&cqx_c, 0, 3000);
+    r = cqx_png(&png, &pn);
+    if (r == 0) r = sy_write_atomic(path, png, pn, 0644);
+    mm_free(png);
+    return r;
+}
+
+/* ---- input through the VNC server ---- */
+static void cqx_pace(void) { sy_sleep_ms(8); }
+
+static int cqx_key_tap(unsigned ks) {
+    int r = rfc_key(&cqx_c, ks, 1);
+    cqx_pace();
+    if (r == 0) r = rfc_key(&cqx_c, ks, 0);
+    cqx_pace();
+    return r;
+}
+
+typedef struct cqx_kname {
+    const char *name;
+    unsigned ks;
+} cqx_kname;
+static const cqx_kname cqx_knames[] = {
+    {"ctrl", CQX_KS_CTRL}, {"control", CQX_KS_CTRL}, {"shift", CQX_KS_SHIFT}, {"alt", CQX_KS_ALT},
+    {"option", CQX_KS_ALT}, {"opt", CQX_KS_ALT}, {"cmd", CQX_KS_CMD}, {"command", CQX_KS_CMD},
+    {"super", CQX_KS_CMD}, {"meta", CQX_KS_CMD}, {"win", CQX_KS_CMD}, {"return", 0xff0d}, {"enter", 0xff0d},
+    {"escape", 0xff1b}, {"esc", 0xff1b}, {"tab", 0xff09}, {"backspace", 0xff08}, {"delete", 0xffff},
+    {"del", 0xffff}, {"insert", 0xff63}, {"home", 0xff50}, {"end", 0xff57}, {"page_up", 0xff55},
+    {"pageup", 0xff55}, {"page_down", 0xff56}, {"pagedown", 0xff56}, {"up", 0xff52}, {"down", 0xff54},
+    {"left", 0xff51}, {"right", 0xff53}, {"space", 0x20}, {"capslock", 0xffe5}, {"f1", 0xffbe},
+    {"f2", 0xffbf}, {"f3", 0xffc0}, {"f4", 0xffc1}, {"f5", 0xffc2}, {"f6", 0xffc3}, {"f7", 0xffc4},
+    {"f8", 0xffc5}, {"f9", 0xffc6}, {"f10", 0xffc7}, {"f11", 0xffc8}, {"f12", 0xffc9}, {0, 0}};
+
+static unsigned cqx_keysym(const char *name, long n) {
+    char low[24];
+    long i;
+    if (!name || n <= 0 || n >= (long)sizeof low) return 0;
+    for (i = 0; i < n; i++) low[i] = (char)tolower((unsigned char)name[i]);
+    low[n] = 0;
+    if (n == 1 && low[0] > 32 && low[0] < 127) return (unsigned char)low[0];
+    if (n > 2 && low[0] == '0' && low[1] == 'x') return (unsigned)strtoul(low + 2, 0, 16); /* a raw X11 keysym */
+    for (i = 0; cqx_knames[i].name; i++)
+        if (!strcmp(cqx_knames[i].name, low)) return cqx_knames[i].ks;
+    return 0;
+}
+
+/* "cmd+space", "ctrl+shift+t", "Return": all down in order, up in reverse. */
+static int cqx_combo(const char *combo) {
+    unsigned ks[8];
+    int n = 0, i, r = 0;
+    const char *p = combo, *q;
+    if (!combo || !*combo) return -EINVAL;
+    for (;;) {
+        q = strchr(p, '+');
+        if (q == p && *(p + 1) == 0) q = 0;
+        if (n >= 8) return -EINVAL;
+        ks[n] = cqx_keysym(p, q ? (long)(q - p) : (long)strlen(p));
+        if (!ks[n]) return -EINVAL;
+        n++;
+        if (!q) break;
+        p = q + 1;
+    }
+    for (i = 0; i < n && r == 0; i++) {
+        r = rfc_key(&cqx_c, ks[i], 1);
+        cqx_pace();
+    }
+    for (i = n - 1; i >= 0; i--) {
+        int k = rfc_key(&cqx_c, ks[i], 0);
+        if (r == 0) r = k;
+        cqx_pace();
+    }
+    return r;
+}
+
+/* Type ASCII text (US layout; newline = Return, tab = Tab). */
+static int cqx_type(const char *s, long n) {
+    long i;
+    int r = 0;
+    for (i = 0; i < n; i++)
+        if (!(s[i] == '\n' || s[i] == '\t' || (s[i] >= 32 && s[i] < 127))) return -EINVAL;
+    for (i = 0; i < n && r == 0; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        int shift = 0;
+        if (ch == '\n') r = cqx_key_tap(CQX_KS_RETURN);
+        else if (ch == '\t') r = cqx_key_tap(0xff09);
+        else {
+            rfbk_evdev(ch, &shift);
+            if (shift) {
+                r = rfc_key(&cqx_c, CQX_KS_SHIFT, 1);
+                cqx_pace();
+            }
+            if (r == 0) r = cqx_key_tap(ch);
+            if (shift) {
+                rfc_key(&cqx_c, CQX_KS_SHIFT, 0);
+                cqx_pace();
+            }
+        }
+    }
+    return r;
+}
+
+static int cqx_click(long x, long y, int mask, int count) {
+    int r = rfc_pointer(&cqx_c, (int)x, (int)y, 0), i;
+    cqx_pace();
+    for (i = 0; r == 0 && i < count; i++) {
+        r = rfc_pointer(&cqx_c, (int)x, (int)y, mask);
+        sy_sleep_ms(30);
+        if (r == 0) r = rfc_pointer(&cqx_c, (int)x, (int)y, 0);
+        sy_sleep_ms(count > 1 ? 60 : 30);
+    }
+    return r;
+}
+
+static int cqx_scroll(long x, long y, int clicks) {
+    int mask = clicks > 0 ? 8 : 16, n = clicks > 0 ? clicks : -clicks, i, r = 0;
+    for (i = 0; r == 0 && i < n; i++) {
+        r = rfc_pointer(&cqx_c, (int)x, (int)y, mask);
+        cqx_pace();
+        if (r == 0) r = rfc_pointer(&cqx_c, (int)x, (int)y, 0);
+        cqx_pace();
+    }
+    return r;
+}
+
+/* ---- MCP replies ---- */
+static void cqx_send(cqx_sb *b) {
+    if (b->oom) return;
+    cqx_put(b, "\n", 1);
+    sy_write_all(1, b->p, b->n);
+}
+static void cqx_err(const char *rid, int code, const char *msg) {
+    cqx_sb b;
+    memset(&b, 0, sizeof b);
+    cqx_puts(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+    cqx_puts(&b, rid);
+    cqx_fmt(&b, ",\"error\":{\"code\":%ld,\"message\":", code, 0, 0, 0);
+    cqx_jstr(&b, msg, (long)strlen(msg));
+    cqx_puts(&b, "}}");
+    cqx_send(&b);
+    cqx_free(&b);
+}
+static void cqx_text(const char *rid, const char *text, long n, int err) {
+    cqx_sb b;
+    memset(&b, 0, sizeof b);
+    cqx_puts(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+    cqx_puts(&b, rid);
+    cqx_puts(&b, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
+    cqx_jstr(&b, text, n);
+    cqx_puts(&b, err ? "}],\"isError\":true}}" : "}],\"isError\":false}}");
+    cqx_send(&b);
+    cqx_free(&b);
+}
+static void cqx_texts(const char *rid, const char *text, int err) { cqx_text(rid, text, (long)strlen(text), err); }
+
+static const char cqx_tools_json[] =
+    "{\"tools\":["
+    "{\"name\":\"screenshot\",\"description\":\"PNG of the macOS guest screen (through the VM's display; works at any boot stage). "
+    "path: also save it on the host.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},"
+    "{\"name\":\"exec\",\"description\":\"Run a program in the guest through the guest agent; returns exit code and combined output.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
+    "\"timeout_ms\":{\"type\":\"number\"}},\"required\":[\"argv\"]}},"
+    "{\"name\":\"spawn\",\"description\":\"Start a long-running program in the guest detached (open -a TextEdit); returns its pid at once.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},"
+    "\"required\":[\"argv\"]}},"
+    "{\"name\":\"read_file\",\"description\":\"Read a guest file; returns text, or base64 when it is not UTF-8 text.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
+    "{\"name\":\"write_file\",\"description\":\"Write a guest file from text or base64.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},"
+    "\"base64\":{\"type\":\"string\"},\"mode\":{\"type\":\"number\"}},\"required\":[\"path\"]}},"
+    "{\"name\":\"wait_for\",\"description\":\"Block until a condition holds or timeout_ms passes: agent (guest agent ready), "
+    "screen (the screen changed).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"condition\":{\"type\":\"string\",\"enum\":[\"agent\",\"screen\"]},"
+    "\"timeout_ms\":{\"type\":\"number\"}},\"required\":[\"condition\"]}},"
+    "{\"name\":\"click\",\"description\":\"Move the pointer to pixel (x, y) and click (button left|right|middle, count 1..3).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},"
+    "\"button\":{\"type\":\"string\"},\"count\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}},"
+    "{\"name\":\"move\",\"description\":\"Move the pointer to pixel (x, y).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\"]}},"
+    "{\"name\":\"scroll\",\"description\":\"Scroll the wheel by clicks (positive up) at (x, y) (default: the screen centre).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"clicks\":{\"type\":\"number\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"clicks\"]}},"
+    "{\"name\":\"type\",\"description\":\"Type ASCII text on the US-layout keyboard (newline = Return).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},"
+    "{\"name\":\"key\",\"description\":\"Press a key or combination: Return, Escape, cmd+space, cmd+q, cmd+shift+4, ctrl+c, alt+tab.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"combo\":{\"type\":\"string\"}},\"required\":[\"combo\"]}},"
+    "{\"name\":\"a11y_tree\",\"description\":\"Accessibility tree of the guest desktop (macOS AX API): one element a line, "
+    "eN role \\\"name\\\" =\\\"value\\\" [x,y wxh] {states} actions=...; bounds are screen pixels, as in screenshot. "
+    "root: desktop (default: running apps and their windows), focus, or an element id; app: only that app (name substring); "
+    "depth (default 6); max nodes (default 1500).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"},\"depth\":{\"type\":\"number\"},"
+    "\"max\":{\"type\":\"number\"},\"all\":{\"type\":\"boolean\"},\"app\":{\"type\":\"string\"}}}},"
+    "{\"name\":\"a11y_find\",\"description\":\"Find elements: role exact (button, edit, window, menuitem, checkbox, "
+    "listitem, ...), name substring (case-insensitive); searches 40 levels below root by default.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"role\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},"
+    "\"root\":{\"type\":\"string\"},\"depth\":{\"type\":\"number\"},\"max\":{\"type\":\"number\"},\"all\":{\"type\":\"boolean\"}}}},"
+    "{\"name\":\"a11y_at\",\"description\":\"The element at screen pixel x,y.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},"
+    "\"required\":[\"x\",\"y\"]}},"
+    "{\"name\":\"a11y_act\",\"description\":\"Act on element el (e.g. e12): invoke (default), focus, set_value (value), "
+    "toggle, expand, collapse, select, scroll_into_view, close, default_action, get_value, click, double_click, right_click, "
+    "type (value: focus, then keys).\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"el\":{\"type\":\"string\"},\"action\":{\"type\":\"string\"},"
+    "\"value\":{\"type\":\"string\"}},\"required\":[\"el\"]}},"
+    "{\"name\":\"status\",\"description\":\"VM state, agent, screen size, VNC port for a live viewer.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"shutdown\",\"description\":\"Shut the guest down: graceful (default: the power button, then confirm) or force.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"force\":{\"type\":\"boolean\"}}}},"
+    "{\"name\":\"save_state\",\"description\":\"Save the running VM's full state to a host file (pause, save, resume); "
+    "start from it later with cx-qemu macos run DIR --restore FILE.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}"
+    "]}";
+
+static cqx_pend *cqx_pend_new(const char *rid, int kind, long tmo_ms) {
+    int i;
+    for (i = 0; i < CQX_PENDING; i++) {
+        cqx_pend *p = &cqx_s.pend[i];
+        if (!p->used) {
+            memset(p, 0, sizeof *p);
+            p->used = 1;
+            p->kind = kind;
+            snprintf(p->rid, sizeof p->rid, "%s", rid);
+            p->deadline = sy_mono_ns() + (int64_t)(tmo_ms > 0 ? tmo_ms : 30000) * 1000000;
+            return p;
+        }
+    }
+    return 0;
+}
+
+static cqx_pend *cqx_agent_call(const char *rid, int kind, cqx_sb *b, long tmo_ms) {
+    cqx_pend *p;
+    if (cqx_s.stopped) {
+        cqx_texts(rid, "guest is not running", 1);
+        return 0;
+    }
+    if (!cqx_s.agent_ready) {
+        cqx_texts(rid, "guest agent not connected (use wait_for condition=agent; install it with cxqga-mac --install in the guest)", 1);
+        return 0;
+    }
+    p = cqx_pend_new(rid, kind, tmo_ms + 5000);
+    if (!p) {
+        cqx_err(rid, -32000, "too many requests in flight");
+        return 0;
+    }
+    p->agent_id = ++cqx_s.next_id;
+    cqx_put(b, "\n", 1);
+    if (b->oom || sy_write_all(cqx_s.agent_fd, b->p, b->n) < 0) {
+        p->used = 0;
+        cqx_texts(rid, "cannot send the agent request", 1);
+        return 0;
+    }
+    return p;
+}
+
+static void cqx_tool_screenshot(const char *rid, js_val *args) {
+    unsigned char *png = 0;
+    long pn = 0;
+    const char *path = js_str(js_get(args, "path"));
+    cqx_sb b;
+    int r;
+    cqx_refresh(200);
+    r = cqx_png(&png, &pn);
+    if (r) {
+        cqx_texts(rid, "no screen yet", 1);
+        return;
+    }
+    if (path && sy_write_atomic(path, png, pn, 0644) < 0) {
+        mm_free(png);
+        cqx_texts(rid, "cannot write path", 1);
+        return;
+    }
+    memset(&b, 0, sizeof b);
+    cqx_puts(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+    cqx_puts(&b, rid);
+    cqx_puts(&b, ",\"result\":{\"content\":[");
+    if (!path) {
+        cqx_puts(&b, "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"");
+        cqx_b64(&b, png, pn);
+        cqx_puts(&b, "\"},");
+    }
+    cqx_fmt(&b, "{\"type\":\"text\",\"text\":\"%ldx%ld screen, pixel coordinates from the top left%s\"}],\"isError\":false}}",
+            (long)cqx_c.w, (long)cqx_c.h, (long)(path ? "; saved on the host" : ""), 0);
+    cqx_send(&b);
+    cqx_free(&b);
+    mm_free(png);
+}
+
+static void cqx_tool_exec(const char *rid, js_val *args, int spawn) {
+    js_val *av = js_get(args, "argv");
+    long i, tmo = (long)js_num(js_get(args, "timeout_ms"));
+    cqx_sb b;
+    char head[128];
+    if (js_kind(av) != JS_ARR || js_len(av) < 1) {
+        cqx_texts(rid, "argv must be a non-empty array of strings", 1);
+        return;
+    }
+    if (tmo <= 0) tmo = 30000;
+    memset(&b, 0, sizeof b);
+    snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"%s\",\"timeout_ms\":%ld,\"argv\":[", cqx_s.next_id + 1, spawn ? "spawn" : "exec", tmo);
+    cqx_puts(&b, head);
+    for (i = 0; i < js_len(av); i++) {
+        const char *s = js_str(js_at(av, i));
+        if (!s) {
+            cqx_free(&b);
+            cqx_texts(rid, "argv items must be strings", 1);
+            return;
+        }
+        if (i) cqx_put(&b, ",", 1);
+        cqx_jstr(&b, s, js_str_len(js_at(av, i)));
+    }
+    cqx_puts(&b, "]}");
+    cqx_agent_call(rid, spawn ? 6 : 1, &b, spawn ? 30000 : tmo);
+    cqx_free(&b);
+}
+
+static void cqx_tool_read(const char *rid, js_val *args) {
+    js_val *pv = js_get(args, "path");
+    cqx_sb b;
+    char head[64];
+    if (!js_str(pv)) {
+        cqx_texts(rid, "path is required", 1);
+        return;
+    }
+    memset(&b, 0, sizeof b);
+    snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"read\",\"path\":", cqx_s.next_id + 1);
+    cqx_puts(&b, head);
+    cqx_jstr(&b, js_str(pv), js_str_len(pv));
+    cqx_puts(&b, "}");
+    cqx_agent_call(rid, 2, &b, 30000);
+    cqx_free(&b);
+}
+
+static void cqx_tool_write(const char *rid, js_val *args) {
+    js_val *pv = js_get(args, "path"), *tv = js_get(args, "text"), *bv = js_get(args, "base64");
+    long mode = js_kind(js_get(args, "mode")) == JS_NUM ? (long)js_num(js_get(args, "mode")) : 0644;
+    cqx_sb b;
+    char head[96];
+    if (!js_str(pv) || (!js_str(tv) && !js_str(bv))) {
+        cqx_texts(rid, "path and text or base64 are required", 1);
+        return;
+    }
+    memset(&b, 0, sizeof b);
+    snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"write\",\"mode\":%ld,\"path\":", cqx_s.next_id + 1, mode);
+    cqx_puts(&b, head);
+    cqx_jstr(&b, js_str(pv), js_str_len(pv));
+    cqx_puts(&b, ",\"data\":\"");
+    if (js_str(bv)) cqx_put(&b, js_str(bv), js_str_len(bv));
+    else cqx_b64(&b, (const unsigned char *)js_str(tv), js_str_len(tv));
+    cqx_puts(&b, "\"}");
+    cqx_agent_call(rid, 3, &b, 30000);
+    cqx_free(&b);
+}
+
+static void cqx_tool_wait(const char *rid, js_val *args) {
+    const char *c = js_str(js_get(args, "condition"));
+    long tmo = (long)js_num(js_get(args, "timeout_ms"));
+    cqx_pend *p;
+    int k = c && !strcmp(c, "agent") ? 1 : c && !strcmp(c, "screen") ? 2 : 0;
+    if (!k) {
+        cqx_texts(rid, "condition must be agent or screen", 1);
+        return;
+    }
+    p = cqx_pend_new(rid, 4, tmo > 0 ? tmo : 30000);
+    if (!p) {
+        cqx_err(rid, -32000, "too many requests in flight");
+        return;
+    }
+    p->wkind = k;
+    if (k == 2) {
+        cqx_refresh(0);
+        cqx_s.screen_px = 0;
+    }
+}
+
+static const char *cqx_state_name(int s) {
+    static const char *n[] = {"stopped", "running", "paused", "error", "starting", "pausing", "resuming", "stopping", "saving", "restoring"};
+    return s >= 0 && s <= 9 ? n[s] : "unknown";
+}
+
+static void cqx_tool_status(const char *rid) {
+    char t[512];
+    int k = snprintf(t, sizeof t, "state=%s agent=%s (connects %ld) screen=%dx%d updates=%ld vnc=%d password=%s cpus=%d mem_mb=%ld",
+                     cqx_state_name(vz_state(&cqx_v)), cqx_s.agent_ready ? "ready" : "not-ready", cqx_s.agent_connects, cqx_c.w,
+                     cqx_c.h, cqx_c.serial, cqx_vnc_port, cqx_pw, cqx_o.cpus, cqx_o.mem_mb);
+    cqx_text(rid, t, k, 0);
+}
+
+static int cqx_xy(js_val *args, long *x, long *y) {
+    if (js_kind(js_get(args, "x")) != JS_NUM || js_kind(js_get(args, "y")) != JS_NUM) return -EINVAL;
+    *x = (long)js_num(js_get(args, "x"));
+    *y = (long)js_num(js_get(args, "y"));
+    if (*x < 0 || *y < 0 || *x >= cqx_c.w || *y >= cqx_c.h) return -ERANGE;
+    return 0;
+}
+
+static void cqx_input_done(const char *rid, int r, const char *what) {
+    char t[160];
+    int k;
+    if (r == 0) k = snprintf(t, sizeof t, "%s sent", what);
+    else if (r == -ERANGE) k = snprintf(t, sizeof t, "%s: x, y outside the %dx%d screen", what, cqx_c.w, cqx_c.h);
+    else if (r == -EINVAL) k = snprintf(t, sizeof t, "%s: bad arguments", what);
+    else k = snprintf(t, sizeof t, "%s: %s", what, strerror(-r));
+    cqx_text(rid, t, k, r != 0);
+}
+
+static void cqx_tool_pointer(const char *rid, const char *name, js_val *args) {
+    long x = cqx_c.w / 2, y = cqx_c.h / 2;
+    int r = 0;
+    if (!strcmp(name, "scroll")) {
+        long clicks = (long)js_num(js_get(args, "clicks"));
+        if (js_get(args, "x")) r = cqx_xy(args, &x, &y);
+        if (r == 0) r = (clicks == 0 || clicks > 100 || clicks < -100) ? -EINVAL : cqx_scroll(x, y, (int)clicks);
+        cqx_input_done(rid, r, "scroll");
+        return;
+    }
+    r = cqx_xy(args, &x, &y);
+    if (r == 0 && !strcmp(name, "move")) r = rfc_pointer(&cqx_c, (int)x, (int)y, 0);
+    if (r == 0 && !strcmp(name, "click")) {
+        const char *b = js_str(js_get(args, "button"));
+        int mask = 1, count = 1;
+        if (b && !strcmp(b, "right")) mask = 4;
+        else if (b && !strcmp(b, "middle")) mask = 2;
+        else if (b && strcmp(b, "left")) r = -EINVAL;
+        if (js_kind(js_get(args, "count")) == JS_NUM) count = (int)js_num(js_get(args, "count"));
+        if (count < 1 || count > 3) r = -EINVAL;
+        if (r == 0) r = cqx_click(x, y, mask, count);
+    }
+    cqx_input_done(rid, r, name);
+}
+
+static void cqx_tool_keys(const char *rid, const char *name, js_val *args) {
+    int r;
+    if (!strcmp(name, "type")) {
+        js_val *tv = js_get(args, "text");
+        if (!js_str(tv)) r = -EINVAL;
+        else r = cqx_type(js_str(tv), js_str_len(tv));
+        if (r == -EINVAL) {
+            cqx_texts(rid, "type: ASCII text only (US layout); use key for special keys", 1);
+            return;
+        }
+        cqx_input_done(rid, r, "type");
+        return;
+    }
+    r = cqx_combo(js_str(js_get(args, "combo")));
+    if (r == -EINVAL) {
+        cqx_texts(rid, "key: unknown key name (try Return, Escape, cmd+space, cmd+q, F5, Page_Down)", 1);
+        return;
+    }
+    cqx_input_done(rid, r, "key");
+}
+
+static void cqx_tool_a11y(const char *rid, const char *name, js_val *args) {
+    cqx_sb b;
+    char head[96];
+    const char *keys[] = {"root", "app", "role", "name", "el", "action", "value", 0};
+    const char *nums[] = {"depth", "max", "x", "y", 0};
+    cqx_pend *p;
+    int i;
+    if (!strcmp(name, "a11y_act") && !js_str(js_get(args, "el"))) {
+        cqx_texts(rid, "el (an element id like e12 from a11y_tree or a11y_find) is required", 1);
+        return;
+    }
+    memset(&b, 0, sizeof b);
+    snprintf(head, sizeof head, "{\"id\":%ld,\"op\":\"%s\"", cqx_s.next_id + 1, name);
+    cqx_puts(&b, head);
+    for (i = 0; keys[i]; i++) {
+        js_val *v = js_get(args, keys[i]);
+        if (!js_str(v)) continue;
+        cqx_puts(&b, ",\"");
+        cqx_puts(&b, keys[i]);
+        cqx_puts(&b, "\":");
+        cqx_jstr(&b, js_str(v), js_str_len(v));
+    }
+    for (i = 0; nums[i]; i++) {
+        js_val *v = js_get(args, nums[i]);
+        if (js_kind(v) == JS_NUM) {
+            cqx_puts(&b, ",\"");
+            cqx_puts(&b, nums[i]);
+            cqx_fmt(&b, "\":%ld", (long)js_num(v), 0, 0, 0);
+        }
+    }
+    if (js_kind(js_get(args, "all")) == JS_BOOL) cqx_puts(&b, js_bool(js_get(args, "all")) ? ",\"all\":true" : ",\"all\":false");
+    cqx_puts(&b, "}");
+    p = cqx_agent_call(rid, 5, &b, 60000);
+    if (p) p->a11y_find = !strcmp(name, "a11y_find");
+    cqx_free(&b);
+}
+
+static void cqx_tool_shutdown(const char *rid, js_val *args) {
+    int r, i;
+    if (js_kind(js_get(args, "force")) == JS_BOOL && js_bool(js_get(args, "force"))) {
+        r = vz_stop(&cqx_v, 30000);
+        cqx_texts(rid, r == 0 ? "stopped (forced)" : "stop failed", r != 0);
+        return;
+    }
+    r = vz_request_stop(&cqx_v);
+    if (r) {
+        cqx_texts(rid, "the guest cannot take a stop request now", 1);
+        return;
+    }
+    /* macOS answers the power button with a dialog whose default button is Shut Down */
+    for (i = 0; i < 6 && vz_state(&cqx_v) == VZ_RUNNING; i++) {
+        sy_sleep_ms(1500);
+        cqx_key_tap(CQX_KS_RETURN);
+    }
+    cqx_texts(rid, "shutdown requested (power button, confirmed); wait for status state=stopped", 0);
+}
+
+static void cqx_tool_save(const char *rid, js_val *args) {
+    const char *path = js_str(js_get(args, "path"));
+    int r;
+    char t[256];
+    if (!path) {
+        cqx_texts(rid, "path is required", 1);
+        return;
+    }
+    r = vz_pause(&cqx_v, 30000);
+    if (r == 0) r = vz_save(&cqx_v, path, 300000);
+    vz_resume(&cqx_v, 30000);
+    snprintf(t, sizeof t, r == 0 ? "saved %s" : "save failed (%s; macOS 14+ host, and a guest without a shared directory)", r == 0 ? path : strerror(-r));
+    cqx_texts(rid, t, r != 0);
+}
+
+/* One element as a line: eN role "name" ="value" [x,y wxh] {states} actions=a,b */
+static void cqx_a11y_line(cqx_sb *b, js_val *n, int indent) {
+    js_val *bv = js_get(n, "bounds"), *v;
+    long i;
+    for (i = 0; i < indent && i < 40; i++) cqx_puts(b, "  ");
+    v = js_get(n, "id");
+    cqx_puts(b, js_str(v) ? js_str(v) : "?");
+    cqx_puts(b, " ");
+    v = js_get(n, "role");
+    cqx_puts(b, js_str(v) ? js_str(v) : "?");
+    v = js_get(n, "name");
+    if (js_str(v) && js_str_len(v)) {
+        cqx_puts(b, " ");
+        cqx_jstr(b, js_str(v), js_str_len(v));
+    }
+    v = js_get(n, "value");
+    if (js_str(v) && js_str_len(v)) {
+        cqx_puts(b, " =");
+        cqx_jstr(b, js_str(v), js_str_len(v) > 120 ? 120 : js_str_len(v));
+    }
+    if (js_len(bv) == 4)
+        cqx_fmt(b, " [%ld,%ld %ldx%ld]", (long)js_num(js_at(bv, 0)), (long)js_num(js_at(bv, 1)), (long)js_num(js_at(bv, 2)),
+                (long)js_num(js_at(bv, 3)));
+    for (i = 0; i < 2; i++) {
+        js_val *lv = js_get(n, i ? "actions" : "states");
+        long j, len = js_len(lv);
+        if (len <= 0) continue;
+        cqx_puts(b, i ? " actions=" : " {");
+        for (j = 0; j < len; j++) {
+            const char *t = js_str(js_at(lv, j));
+            if (j) cqx_puts(b, ",");
+            cqx_puts(b, t ? t : "?");
+        }
+        if (!i) cqx_puts(b, "}");
+    }
+    cqx_puts(b, "\n");
+}
+
+static void cqx_a11y_reply(cqx_pend *p, js_val *m) {
+    js_val *nodes = js_get(m, "nodes"), *node = js_get(m, "node"), *bv = js_get(m, "bounds");
+    const char *ptr = js_str(js_get(m, "pointer")), *keys = js_str(js_get(m, "keys")), *done = js_str(js_get(m, "done"));
+    cqx_sb b;
+    long i, n, base = 0;
+    memset(&b, 0, sizeof b);
+    if (js_kind(nodes) == JS_ARR) {
+        n = js_len(nodes);
+        for (i = 0; i < n; i++) {
+            long d = (long)js_num(js_get(js_at(nodes, i), "depth"));
+            if (i == 0 || d < base) base = d;
+        }
+        for (i = 0; i < n; i++) {
+            js_val *e = js_at(nodes, i);
+            cqx_a11y_line(&b, e, p->a11y_find ? 0 : (int)((long)js_num(js_get(e, "depth")) - base));
+        }
+        if (n == 0) cqx_puts(&b, p->a11y_find ? "(no match)\n" : "(no accessible elements)\n");
+        if (js_bool(js_get(m, "cut"))) cqx_puts(&b, "(cut: node limit reached; narrow root or raise max)\n");
+    } else if (js_kind(node) == JS_OBJ) {
+        cqx_a11y_line(&b, node, 0);
+    } else if (ptr || keys) {
+        long x = 0, y = 0;
+        int r = -EINVAL;
+        if (js_len(bv) == 4) {
+            x = (long)js_num(js_at(bv, 0)) + (long)js_num(js_at(bv, 2)) / 2;
+            y = (long)js_num(js_at(bv, 1)) + (long)js_num(js_at(bv, 3)) / 2;
+        }
+        if (ptr) {
+            int mask = !strcmp(ptr, "right_click") ? 4 : 1, cnt = !strcmp(ptr, "double_click") ? 2 : 1;
+            r = js_len(bv) == 4 ? cqx_click(x, y, mask, cnt) : -EINVAL;
+            if (r == 0) {
+                cqx_puts(&b, ptr);
+                cqx_fmt(&b, " at (%ld,%ld)", x, y, 0, 0);
+            }
+        } else {
+            r = cqx_type(keys, (long)strlen(keys));
+            if (r == 0) cqx_fmt(&b, "typed %ld characters", (long)strlen(keys), 0, 0, 0);
+        }
+        if (r != 0) {
+            cqx_texts(p->rid, r == -EINVAL ? "type: ASCII text only (US layout); use key for special keys" : "input failed", 1);
+            cqx_free(&b);
+            return;
+        }
+    } else {
+        js_val *vv = js_get(m, "value");
+        cqx_puts(&b, done ? done : "done");
+        if (js_str(vv)) {
+            cqx_puts(&b, "\n");
+            cqx_put(&b, js_str(vv), js_str_len(vv));
+        }
+    }
+    cqx_text(p->rid, b.p ? b.p : "", b.n, b.oom);
+    cqx_free(&b);
+}
+
+static void cqx_call(const char *rid, js_val *params) {
+    const char *name = js_str(js_get(params, "name"));
+    js_val *args = js_get(params, "arguments");
+    if (!name) {
+        cqx_err(rid, -32602, "tools/call needs a name");
+        return;
+    }
+    if (!strcmp(name, "screenshot")) cqx_tool_screenshot(rid, args);
+    else if (!strcmp(name, "exec")) cqx_tool_exec(rid, args, 0);
+    else if (!strcmp(name, "spawn")) cqx_tool_exec(rid, args, 1);
+    else if (!strcmp(name, "read_file")) cqx_tool_read(rid, args);
+    else if (!strcmp(name, "write_file")) cqx_tool_write(rid, args);
+    else if (!strcmp(name, "wait_for")) cqx_tool_wait(rid, args);
+    else if (!strcmp(name, "status")) cqx_tool_status(rid);
+    else if (!strcmp(name, "click") || !strcmp(name, "move") || !strcmp(name, "scroll")) cqx_tool_pointer(rid, name, args);
+    else if (!strcmp(name, "type") || !strcmp(name, "key")) cqx_tool_keys(rid, name, args);
+    else if (!strncmp(name, "a11y_", 5)) cqx_tool_a11y(rid, name, args);
+    else if (!strcmp(name, "shutdown")) cqx_tool_shutdown(rid, args);
+    else if (!strcmp(name, "save_state")) cqx_tool_save(rid, args);
+    else cqx_err(rid, -32602, "unknown tool");
+}
+
+static void cqx_message(char *line, long n) {
+    char err[128], rid[96];
+    js_val *m = js_parse(line, n, err, sizeof err), *idv;
+    const char *method;
+    long rl;
+    cqx_sb b;
+    if (!m || js_kind(m) != JS_OBJ) {
+        cqx_err("null", -32700, "parse error");
+        if (m) js_free(m);
+        return;
+    }
+    method = js_str(js_get(m, "method"));
+    idv = js_get(m, "id");
+    if (!idv) {
+        js_free(m);
+        return;
+    }
+    rl = js_emit(idv, (unsigned char *)rid, sizeof rid - 1);
+    if (rl <= 0 || rl >= (long)sizeof rid) {
+        js_free(m);
+        cqx_err("null", -32600, "id too long");
+        return;
+    }
+    rid[rl] = 0;
+    memset(&b, 0, sizeof b);
+    if (!method) cqx_err(rid, -32600, "method missing");
+    else if (!strcmp(method, "initialize")) {
+        cqx_puts(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+        cqx_puts(&b, rid);
+        cqx_puts(&b, ",\"result\":{\"protocolVersion\":\"" CQX_PROTO "\",\"capabilities\":{\"tools\":{}},"
+                     "\"serverInfo\":{\"name\":\"cx-qemu-macos\",\"version\":\"0.1.0\"},"
+                     "\"instructions\":\"A headless macOS virtual machine (cx-qemu, Apple Virtualization.framework). "
+                     "screenshot and the input tools work at any time; wait_for condition=agent before exec/read_file/"
+                     "write_file/a11y_*. Shortcuts use cmd (cmd+space opens Spotlight).\"}}");
+        cqx_send(&b);
+    } else if (!strcmp(method, "ping")) {
+        cqx_puts(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+        cqx_puts(&b, rid);
+        cqx_puts(&b, ",\"result\":{}}");
+        cqx_send(&b);
+    } else if (!strcmp(method, "tools/list")) {
+        cqx_puts(&b, "{\"jsonrpc\":\"2.0\",\"id\":");
+        cqx_puts(&b, rid);
+        cqx_puts(&b, ",\"result\":");
+        cqx_puts(&b, cqx_tools_json);
+        cqx_puts(&b, "}");
+        cqx_send(&b);
+    } else if (!strcmp(method, "tools/call")) {
+        cqx_call(rid, js_get(m, "params"));
+    } else
+        cqx_err(rid, -32601, "method not found");
+    cqx_free(&b);
+    js_free(m);
+}
+
+static void cqx_agent_line(char *line, long n) {
+    char err[64];
+    js_val *m;
+    long id, i;
+    if (n <= 0 || line[0] != '{') return;
+    m = js_parse(line, n, err, sizeof err);
+    if (!m) return;
+    if (js_str(js_get(m, "event")) && !strcmp(js_str(js_get(m, "event")), "ready")) {
+        cqx_s.agent_ready = 1;
+        js_free(m);
+        return;
+    }
+    id = (long)js_num(js_get(m, "id"));
+    for (i = 0; i < CQX_PENDING; i++) {
+        cqx_pend *p = &cqx_s.pend[i];
+        if (!p->used || p->kind == 4 || p->agent_id != id) continue;
+        p->used = 0;
+        if (p->kind == 5 && js_bool(js_get(m, "ok"))) {
+            cqx_a11y_reply(p, m);
+            break;
+        }
+        if (!js_bool(js_get(m, "ok"))) {
+            const char *e = js_str(js_get(m, "error"));
+            cqx_texts(p->rid, e ? e : "agent error", 1);
+        } else if (p->kind == 1 || p->kind == 2) {
+            js_val *dv = js_get(m, p->kind == 1 ? "out" : "data");
+            long dl = js_str_len(dv), k, j;
+            unsigned char *d = (unsigned char *)malloc((size_t)(dl / 4 * 3 + 4));
+            int text = 1;
+            cqx_sb b;
+            k = d ? cs_b64_decode(js_str(dv) ? js_str(dv) : "", dl, d, dl / 4 * 3 + 4) : -1;
+            if (k < 0) k = 0;
+            for (j = 0; j < k; j++)
+                if (d[j] == 0 || (d[j] < 32 && d[j] != '\n' && d[j] != '\r' && d[j] != '\t')) {
+                    text = 0;
+                    break;
+                }
+            memset(&b, 0, sizeof b);
+            if (p->kind == 1) {
+                cqx_fmt(&b, "exit %ld\n", (long)js_num(js_get(m, "code")), 0, 0, 0);
+                if (js_num(js_get(m, "cut"))) cqx_puts(&b, "(output cut at 8 MiB)\n");
+            }
+            if (text) cqx_put(&b, (const char *)d, k);
+            else {
+                cqx_fmt(&b, "(binary, %ld bytes, base64)\n", k, 0, 0, 0);
+                cqx_put(&b, js_str(dv), dl);
+            }
+            cqx_text(p->rid, b.p ? b.p : "", b.n, b.oom);
+            cqx_free(&b);
+            free(d);
+        } else if (p->kind == 6) {
+            char t[64];
+            snprintf(t, sizeof t, "pid %ld", (long)js_num(js_get(m, "pid")));
+            cqx_texts(p->rid, t, 0);
+        } else {
+            char t[64];
+            snprintf(t, sizeof t, "wrote %ld bytes", (long)js_num(js_get(m, "bytes")));
+            cqx_texts(p->rid, t, 0);
+        }
+        break;
+    }
+    js_free(m);
+}
+
+static void cqx_lines(cqx_sb *b, void (*fn)(char *, long)) {
+    long start = 0, j;
+    for (j = 0; j < b->n; j++) {
+        if (b->p[j] == '\n') {
+            long e = j;
+            if (e > start && b->p[e - 1] == '\r') e--;
+            if (e > start) {
+                char keep = b->p[e];
+                b->p[e] = 0;
+                fn(b->p + start, e - start);
+                b->p[e] = keep;
+            }
+            start = j + 1;
+        }
+    }
+    if (start > 0) {
+        memmove(b->p, b->p + start, (size_t)(b->n - start));
+        b->n -= start;
+        if (b->p) b->p[b->n] = 0;
+    }
+}
+
+static void cqx_agent_drop(void) {
+    int i;
+    if (cqx_s.agent_fd >= 0) sy_close(cqx_s.agent_fd);
+    cqx_s.agent_fd = -1;
+    cqx_s.agent_ready = 0;
+    cqx_s.agent.n = 0;
+    for (i = 0; i < CQX_PENDING; i++) {
+        cqx_pend *p = &cqx_s.pend[i];
+        if (p->used && p->kind != 4) {
+            p->used = 0;
+            cqx_texts(p->rid, "guest agent connection lost", 1);
+        }
+    }
+}
+
+/* Keep a connection to the guest agent: try once a second while there is none. */
+static void cqx_agent_poll(void) {
+    static char buf[65536];
+    if (cqx_s.agent_fd < 0) {
+        int fd;
+        if (cqx_s.stopped || sy_mono_ns() < cqx_s.next_try) return;
+        cqx_s.next_try = sy_mono_ns() + 1000000000LL;
+        fd = vz_vsock(&cqx_v, (unsigned)cqx_s.agent_port, 300);
+        if (fd >= 0) {
+            cqx_s.agent_fd = fd;
+            cqx_s.agent_connects++;
+        }
+        return;
+    }
+    while (sy_readable(cqx_s.agent_fd, 0) > 0) {
+        long k = sy_read(cqx_s.agent_fd, buf, sizeof buf);
+        if (k == -EINTR) continue;
+        if (k <= 0) {
+            cqx_agent_drop();
+            return;
+        }
+        cqx_put(&cqx_s.agent, buf, k);
+    }
+    cqx_lines(&cqx_s.agent, cqx_agent_line);
+}
+
+static void cqx_timeouts(void) {
+    int64_t now = sy_mono_ns();
+    int i, wscreen = 0;
+    for (i = 0; i < CQX_PENDING; i++)
+        if (cqx_s.pend[i].used && cqx_s.pend[i].kind == 4 && cqx_s.pend[i].wkind == 2) wscreen = 1;
+    if (wscreen) {
+        long px = cqx_refresh(0);
+        if (px > 0) cqx_s.screen_px += px;
+    }
+    for (i = 0; i < CQX_PENDING; i++) {
+        cqx_pend *p = &cqx_s.pend[i];
+        int met;
+        if (!p->used) continue;
+        met = p->kind == 4 && (p->wkind == 1 ? cqx_s.agent_ready : cqx_s.screen_px > 0);
+        if (met) {
+            p->used = 0;
+            cqx_texts(p->rid, "condition met", 0);
+        } else if (now >= p->deadline) {
+            p->used = 0;
+            cqx_texts(p->rid, p->kind == 4 ? "timeout: condition not met" : "timeout: no answer from the guest agent", 1);
+        } else if (cqx_s.stopped && p->kind != 4) {
+            p->used = 0;
+            cqx_texts(p->rid, "guest stopped", 1);
+        }
+    }
+}
+
+static int cqx_serve(int agent_port) {
+    static char inbuf[65536];
+    memset(&cqx_s, 0, sizeof cqx_s);
+    cqx_s.agent_fd = -1;
+    cqx_s.agent_port = agent_port;
+    for (;;) {
+        long got;
+        int st;
+        sy_readable(0, 20);
+        st = vz_state(&cqx_v);
+        if (st == VZ_STOPPED || st == VZ_ERROR) {
+            if (!cqx_s.stopped && cqx_s.agent_fd >= 0) cqx_agent_drop();
+            cqx_s.stopped = 1;
+        }
+        cqx_agent_poll();
+        while (sy_readable(0, 0) > 0) {
+            got = sy_read(0, inbuf, sizeof inbuf);
+            if (got == -EINTR) continue;
+            if (got <= 0) return 0;
+            cqx_put(&cqx_s.in, inbuf, got);
+            cqx_lines(&cqx_s.in, cqx_message);
+        }
+        cqx_timeouts();
+    }
+}
+
+/* ---- clone ---- */
+typedef int (*cqx_fn_clonefile)(const char *src, const char *dst, unsigned flags);
+
+static int cqx_clone_file(const char *src, const char *dst) {
+    cqx_fn_clonefile cf = (cqx_fn_clonefile)oc_sym(0, "clonefile");
+    if (!cf) return -ENOSYS;
+    if (cf(src, dst, 0) != 0) return -errno ? -errno : -EIO;
+    return 0;
+}
+
+static int cqx_clone(const char *src, const char *dst) {
+    char err[512] = "", p[1100];
+    char t[256];
+    int r, k;
+    r = vz_bundle(&cqx_o, src, err, sizeof err);
+    if (r) {
+        sy_eprintf("cx-qemu: %s: %s\n", src, err[0] ? err : strerror(-r));
+        return 2;
+    }
+    if (oc_load()) {
+        sy_eprintf("cx-qemu: clone needs macOS (APFS clonefile)\n");
+        return 2;
+    }
+    r = sy_mkdir(dst, 0755);
+    if (r < 0) {
+        sy_eprintf("cx-qemu: mkdir %s: %s\n", dst, strerror(-r));
+        return 2;
+    }
+    snprintf(p, sizeof p, "%s/disk.img", dst);
+    r = cqx_clone_file(cqx_o.disk, p);
+    if (r == 0) {
+        snprintf(p, sizeof p, "%s/aux.img", dst);
+        r = cqx_clone_file(cqx_o.aux, p);
+    }
+    if (r) {
+        sy_eprintf("cx-qemu: clone %s: %s (source and destination must be on one APFS volume)\n", src, strerror(-r));
+        return 2;
+    }
+    snprintf(p, sizeof p, "%s/hw.bin", dst);
+    if (sy_write_atomic(p, cqx_o.hw, cqx_o.hw_n, 0644) < 0) return 2;
+    snprintf(p, sizeof p, "%s/mid.bin", dst);
+    if (sy_write_atomic(p, cqx_o.mid, cqx_o.mid_n, 0644) < 0) return 2;
+    k = snprintf(t, sizeof t, "cpus\t%d\nmem_mb\t%ld\nwidth\t%d\nheight\t%d\nppi\t%d\n%s%s%s", cqx_o.cpus, cqx_o.mem_mb, cqx_o.width,
+                 cqx_o.height, cqx_o.ppi, cqx_o.mac[0] ? "mac\t" : "", cqx_o.mac, cqx_o.mac[0] ? "\n" : "");
+    snprintf(p, sizeof p, "%s/vm.tsv", dst);
+    if (sy_write_atomic(p, t, k, 0644) < 0) return 2;
+    printf("cloned %s -> %s (APFS clones: disk.img, aux.img)\n", src, dst);
+    return 0;
+}
+
+static int cqx_info(const char *dir) {
+    char err[512] = "";
+    int r = vz_bundle(&cqx_o, dir, err, sizeof err);
+    if (r) {
+        sy_eprintf("cx-qemu: %s: %s\n", dir, err[0] ? err : strerror(-r));
+        return 2;
+    }
+    printf("disk %s\naux %s\nhardware_model %d bytes\nmachine_id %d bytes\ncpus %d\nmem_mb %ld\ndisplay %dx%d@%d\nmac %s\nhost_supported %d\n",
+           cqx_o.disk, cqx_o.aux, cqx_o.hw_n, cqx_o.mid_n, cqx_o.cpus, cqx_o.mem_mb, cqx_o.width, cqx_o.height, cqx_o.ppi,
+           cqx_o.mac[0] ? cqx_o.mac : "(random)", vz_supported());
+    return 0;
+}
+
+/* ---- run ---- */
+static int cqx_run(const cqx_args *a, int mcp) {
+    char err[512] = "";
+    int r;
+    int64_t start, shot_at, end;
+    int shot_done = 0;
+    if (!vz_supported()) {
+        sy_eprintf("cx-qemu: Virtualization.framework is not available here (macOS hosts only)\n");
+        return 3;
+    }
+    r = cqx_boot(a, err, sizeof err);
+    if (r) {
+        sy_eprintf("cx-qemu: %s: %s\n", a->dir, err[0] ? err : strerror(-r));
+        return r == -EPERM ? 3 : 1;
+    }
+    sy_eprintf("cx-qemu: macOS guest running; live screen: vnc://127.0.0.1:%d password %s\n", cqx_vnc_port, cqx_pw);
+    if (mcp) {
+        r = cqx_serve(a->agent_port);
+        if (vz_state(&cqx_v) == VZ_RUNNING) vz_stop(&cqx_v, 30000);
+        vz_close(&cqx_v);
+        return r < 0 ? 1 : 0;
+    }
+    start = sy_mono_ns();
+    shot_at = start + (int64_t)a->after * 1000000000LL;
+    end = a->timeout > 0 ? start + (int64_t)a->timeout * 1000000000LL : 0;
+    for (;;) {
+        int st = vz_state(&cqx_v);
+        if (st == VZ_STOPPED || st == VZ_ERROR) {
+            if (a->screenshot && !shot_done) sy_eprintf("cx-qemu: the guest stopped before the screenshot\n");
+            vz_close(&cqx_v);
+            return st == VZ_STOPPED ? 0 : 1;
+        }
+        if (a->screenshot && !shot_done && sy_mono_ns() >= shot_at) {
+            r = cqx_save_png(a->screenshot);
+            shot_done = 1;
+            if (r) sy_eprintf("cx-qemu: screenshot %s: %s\n", a->screenshot, strerror(-r));
+            else printf("screenshot %s (%dx%d)\n", a->screenshot, cqx_c.w, cqx_c.h);
+        }
+        if (end && sy_mono_ns() >= end) {
+            vz_stop(&cqx_v, 30000);
+            vz_close(&cqx_v);
+            return 124;
+        }
+        cqx_refresh(200); /* keep the VNC stream drained */
+        sy_sleep_ms(200);
+    }
+}
+
+int cqx_main(int argc, char **argv) {
+    cqx_args a;
+    if (argc < 1) return cqx_usage();
+    if (!strcmp(argv[0], "clone")) return argc == 3 ? cqx_clone(argv[1], argv[2]) : cqx_usage();
+    if (!strcmp(argv[0], "info")) return argc == 2 ? cqx_info(argv[1]) : cqx_usage();
+    if (strcmp(argv[0], "run") && strcmp(argv[0], "mcp")) return cqx_usage();
+    if (cqx_parse(argc - 1, argv + 1, &a)) return cqx_usage();
+    return cqx_run(&a, !strcmp(argv[0], "mcp"));
+}
