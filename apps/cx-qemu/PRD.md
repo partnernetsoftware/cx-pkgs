@@ -185,6 +185,12 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | fork guard | in-VM hook that refuses pull_request jobs (untrusted code) |
 | OCI | Open Container Initiative: container image and runtime formats |
 | cx-ctr | cx container tool (OCI pull, namespaces, cgroups) |
+| sandbox / S0-S3 | isolation tiers of section 5a: process sandbox, container, micro-VM, full VM |
+| micro-VM | a minimal VM booted straight into a kernel (no firmware), started in seconds |
+| seccomp | Linux system-call filter for a process |
+| Landlock | Linux file-system and network access control a process sets on itself |
+| AppContainer / job object | Windows process isolation boundary / process group with limits |
+| macOS sandbox profile | Seatbelt rules that confine a macOS process |
 | namespaces / cgroups | Linux process isolation / resource limits (containers) |
 | winimg | builder of minimal Windows guest disks |
 | V0-V6, W, X | plan phases (company-dev-hub plan section 6); C0-C4 = container track steps |
@@ -273,6 +279,29 @@ kernel (as Docker Desktop and `podman machine` do). Not in the plan's V0-V6 yet.
 | C2 machine | a cx-qemu Linux guest that runs C1 for macOS/Windows hosts; virtio-fs shares, port forward over `vm.unet` | — | ⬜ | ⬜ |
 | C3 CLI | `run/ps/exec/logs/pull/build` compatible enough for existing scripts; rootless by default | ⬜ | ⬜ | ⬜ |
 | C4 compose + agents | multi-container stacks, and containers as cheap agent sandboxes next to full VMs | ⬜ | ⬜ | ⬜ |
+
+## 5a. Lightweight sandbox track (after the VMs are stable)
+
+Owner idea (2026-12-18): once lightweight virtualization is stable, add lightweight sandboxes so
+even lighter needs are met, and let both evolve together, sharing what they have.
+
+- **Goal:** one isolation spectrum, picked per job by the lightest tier that is safe enough:
+  S0 process sandbox → S1 container (cx-ctr) → S2 micro-VM (cx-qemu direct boot, seconds) → S3
+  full VM (firmware boot, Windows / macOS guests).
+- **S0 per host:** Linux seccomp + Landlock + namespaces; macOS sandbox profiles; Windows
+  AppContainer + job objects. Pure cx, no helper binaries.
+- **Shared parts:** syscall interception and translation (the SUD path of cx-darwin), snapshot
+  and CoW (forks of a sandbox as of a VM), the same MCP control and one policy model (files,
+  network, time, resources), one CLI that chooses the tier (`--isolate auto|process|ctr|vm`).
+- **Entry criteria:** Linux x64 and the M4 Pro runner cells ✅ for a week; cx-ctr C1 merged; a
+  written policy model reviewed. Then S0 on Linux first.
+
+| Tier | Linux | macOS | Windows |
+|---|---|---|---|
+| S0 process sandbox | ⬜ | ⬜ | ⬜ |
+| S1 container | 🟡 cx-ctr ([#56]) | ⬜ via S2 | ⬜ via S2 |
+| S2 micro-VM | ✅ (section 3) | 🟡 | 🟡 |
+| S3 full VM | 🟡 | 🟡 | 🟡 |
 
 ## 6. Priorities (reviewed 2026-12-18)
 
