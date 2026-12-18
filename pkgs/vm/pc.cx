@@ -21,6 +21,13 @@
  *   int  vmp_fb_rgba(pc, dst) / long vmp_fb_dirty(pc)   screenshot pixels / pages changed
  *   int  vmp_run(vmp_pc *pc, long ms)       run until a stop or MS elapsed (0 = no limit)
  *   void vmp_destroy(vmp_pc *pc)
+ *   int  vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an)
+ *   int  vmp_snap_config(const char *dir, vmp_snapcfg *cfg)   what a restore must set up
+ *   int  vmp_restore(vmp_pc *pc, const char *dir)   into a machine set up like the saved one
+ *        A snapshot is a directory: "state" (tagged records: machine set-up, vCPU, interrupt
+ *        controllers, PIT, clock, devices, framebuffer, the caller's APP bytes) and "ram" (guest
+ *        RAM, sparse). vmp_restore maps "ram" copy-on-write, so any number of VMs restored from
+ *        one snapshot (forks) share its pages until they write them.
  *
  * vmp_run returns a VMP_STOP_* value (>= 0) or -errno; serial output collects in pc->uart.tx
  * (vmu_tx_take) and goes to pc->out_fd as it arrives when that is >= 0. */
@@ -32,6 +39,7 @@
 #pragma cx use sys.sig
 #pragma cx use sys.fs
 #pragma cx use sys.time
+#pragma cx use mem.heap
 
 enum {
     VMP_STOP_TIMEOUT = 0,  /* the time limit passed, the guest is still runnable */
@@ -551,3 +559,209 @@ int vmp_run(vmp_pc *pc, long ms) {
     vmp_uart_sync(pc);
     return rc;
 }
+
+/* ---- snapshots ---- */
+
+/* The machine set-up a snapshot needs on restore (record CONF). */
+typedef struct vmp_snapcfg {
+    uint32_t magic, version;
+    int64_t mem_mb;
+    uint32_t fb_w, fb_h;
+    int32_t nvio;
+    uint32_t vio_id[VMP_MAX_VIO];
+    uint32_t pad;
+} vmp_snapcfg;
+
+#define VMP_SNAP_MAGIC 0x50414e53u /* "SNAP" */
+
+static int vmp_path(char *dst, long cap, const char *dir, const char *name) {
+    int k = snprintf(dst, (size_t)cap, "%s/%s", dir, name);
+    return k > 0 && k < cap ? 0 : -ENAMETOOLONG;
+}
+
+/* RAM to PATH; all-zero 4 KiB pages become holes. */
+static int vmp_write_ram(const char *path, const unsigned char *ram, long n) {
+    static const unsigned char zero[4096];
+    int fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600), r = 0;
+    long at = 0;
+    if (fd < 0) return fd;
+    while (at < n && r >= 0) {
+        long run = 0;
+        while (at + run < n && run < (1L << 20) && memcmp(ram + at + run, zero, 4096) != 0) run += 4096;
+        if (run) {
+            r = sy_write_all(fd, ram + at, run);
+            at += run;
+            continue;
+        }
+        while (at + run < n && memcmp(ram + at + run, zero, 4096) == 0) run += 4096;
+        if (sy_lseek(fd, run, SEEK_CUR) < 0) r = -EIO;
+        at += run;
+    }
+    if (r >= 0) r = sy_truncate(fd, n);
+    sy_close(fd);
+    return r < 0 ? r : 0;
+}
+
+/* Save PC (stopped between vmp_run calls) into directory DIR (created), with the caller's APP
+   bytes (its own set-up: disk path, options) stored alongside. */
+int vmp_snapshot(vmp_pc *pc, const char *dir, const void *app, long an) {
+    vmk_buf b;
+    vmp_snapcfg cfg;
+    char path[1024];
+    int r, i;
+    if (!pc || !dir || pc->cpu.fd < 0) return -EINVAL;
+    if ((r = sy_mkdir_all(dir, 0755)) < 0) return r;
+    memset(&b, 0, sizeof b);
+    memset(&cfg, 0, sizeof cfg);
+    cfg.magic = VMP_SNAP_MAGIC;
+    cfg.version = 1;
+    cfg.mem_mb = pc->ram_n >> 20;
+    cfg.fb_w = pc->fb_w;
+    cfg.fb_h = pc->fb_h;
+    cfg.nvio = pc->nvio;
+    for (i = 0; i < pc->nvio; i++) cfg.vio_id[i] = pc->vio[i]->device_id;
+    vmk_rec_put(&b, VMK_TAG('C', 'O', 'N', 'F'), &cfg, sizeof cfg);
+    if ((r = vmk_vm_save(&pc->vm, &b)) < 0) goto out;
+    if ((r = vmk_cpu_save(&pc->cpu, &b)) < 0) goto out;
+    vmk_rec_put(&b, VMK_TAG('U', 'A', 'R', '1'), &pc->uart, sizeof pc->uart);
+    vmk_rec_put(&b, VMK_TAG('U', 'A', 'R', '2'), &pc->uart2, sizeof pc->uart2);
+    {
+        int32_t lv[2];
+        lv[0] = pc->uart_irq;
+        lv[1] = pc->uart2_irq;
+        vmk_rec_put(&b, VMK_TAG('U', 'I', 'R', 'Q'), lv, sizeof lv);
+    }
+    vmk_rec_put(&b, VMK_TAG('C', '2', 'I', 'N'), pc->c2_in ? pc->c2_in + pc->c2_in_at : (const unsigned char *)"", pc->c2_in_n - pc->c2_in_at);
+    {
+        unsigned char cm[136];
+        memset(cm, 0, sizeof cm);
+        cm[0] = pc->cmos_idx;
+        memcpy(cm + 4, &pc->pci_addr, 4);
+        memcpy(cm + 8, pc->cmos, 128);
+        vmk_rec_put(&b, VMK_TAG('C', 'M', 'O', 'S'), cm, sizeof cm);
+    }
+    for (i = 0; i < pc->nvio; i++) {
+        long need = vio_snap(pc->vio[i], 0, 0);
+        unsigned char *d = need > 0 ? (unsigned char *)malloc((size_t)need) : 0;
+        if (!d || vio_snap(pc->vio[i], d, need) != need) {
+            free(d);
+            r = need < 0 ? (int)need : -ENOMEM;
+            goto out;
+        }
+        vmk_rec_put(&b, VMK_TAG('V', 'I', 'O', (unsigned char)('0' + i)), d, need);
+        free(d);
+    }
+    if (pc->fb) vmk_rec_put(&b, VMK_TAG('F', 'B', 'U', 'F'), pc->fb, pc->fb_n);
+    if (app && an > 0) vmk_rec_put(&b, VMK_TAG('A', 'P', 'P', 'X'), app, an);
+    if (b.oom) {
+        r = -ENOMEM;
+        goto out;
+    }
+    if ((r = vmp_path(path, sizeof path, dir, "ram")) < 0) goto out;
+    if ((r = vmp_write_ram(path, pc->ram, pc->ram_n)) < 0) goto out;
+    if ((r = vmp_path(path, sizeof path, dir, "state")) < 0) goto out;
+    r = sy_write_file(path, b.p, b.n, 0600);
+out:
+    vmk_buf_free(&b);
+    return r;
+}
+
+static int vmp_read_state(const char *dir, unsigned char **p, int64_t *n) {
+    char path[1024];
+    int r = vmp_path(path, sizeof path, dir, "state");
+    if (r < 0) return r;
+    return sy_read_file(path, p, n, 1L << 30);
+}
+
+/* The CONF record of snapshot DIR: what the caller must set up before vmp_restore (vmp_create
+   with mem_mb, vmp_fb_enable with fb_w x fb_h when fb_w, the same virtio devices in order). */
+int vmp_snap_config(const char *dir, vmp_snapcfg *cfg) {
+    unsigned char *p = 0;
+    int64_t n = 0;
+    int r = vmp_read_state(dir, &p, &n);
+    if (r < 0) return r;
+    r = vmk_rec_copy(p, (long)n, VMK_TAG('C', 'O', 'N', 'F'), cfg, sizeof *cfg);
+    mm_free(p);
+    if (r == 0 && (cfg->magic != VMP_SNAP_MAGIC || cfg->version != 1)) r = -EBADMSG;
+    return r;
+}
+
+/* The caller's APP bytes of snapshot DIR into DST (at most CAP): the byte count, or -ENOENT. */
+long vmp_snap_app(const char *dir, void *dst, long cap) {
+    unsigned char *p = 0;
+    const unsigned char *d;
+    int64_t n = 0;
+    long dn;
+    int r = vmp_read_state(dir, &p, &n);
+    if (r < 0) return r;
+    r = vmk_rec_get(p, (long)n, VMK_TAG('A', 'P', 'P', 'X'), &d, &dn);
+    if (r == 0) {
+        if (dn > cap) dn = cap;
+        memcpy(dst, d, (size_t)dn);
+    }
+    mm_free(p);
+    return r < 0 ? r : dn;
+}
+
+/* Restore snapshot DIR into PC, which the caller set up as vmp_snap_config describes and has not
+   run yet. Guest RAM becomes a copy-on-write mapping of DIR/ram. */
+int vmp_restore(vmp_pc *pc, const char *dir) {
+    unsigned char *p = 0;
+    const unsigned char *d;
+    int64_t n64 = 0;
+    long n, dn;
+    vmp_snapcfg cfg;
+    char path[1024];
+    int r, i, fd;
+    if (!pc || !dir || pc->cpu.fd < 0) return -EINVAL;
+    if ((r = vmp_read_state(dir, &p, &n64)) < 0) return r;
+    n = (long)n64;
+    if ((r = vmk_rec_copy(p, n, VMK_TAG('C', 'O', 'N', 'F'), &cfg, sizeof cfg)) < 0) goto out;
+    if (cfg.magic != VMP_SNAP_MAGIC || cfg.version != 1 || cfg.mem_mb != (pc->ram_n >> 20) || cfg.fb_w != pc->fb_w ||
+        cfg.fb_h != pc->fb_h || cfg.nvio != pc->nvio) {
+        snprintf(pc->why, sizeof pc->why, "snapshot machine set-up differs (memory, screen or devices)");
+        r = -EINVAL;
+        goto out;
+    }
+    if ((r = vmp_path(path, sizeof path, dir, "ram")) < 0) goto out;
+    fd = sy_open(path, O_RDONLY, 0);
+    if (fd < 0) {
+        r = fd;
+        goto out;
+    }
+    r = vmk_mem_map_file(pc->ram, pc->ram_n, fd);
+    sy_close(fd);
+    if (r < 0) goto out;
+    if ((r = vmk_vm_load(&pc->vm, p, n)) < 0) goto out;
+    if ((r = vmk_cpu_load(&pc->cpu, p, n)) < 0) goto out;
+    if ((r = vmk_rec_copy(p, n, VMK_TAG('U', 'A', 'R', '1'), &pc->uart, sizeof pc->uart)) < 0) goto out;
+    if ((r = vmk_rec_copy(p, n, VMK_TAG('U', 'A', 'R', '2'), &pc->uart2, sizeof pc->uart2)) < 0) goto out;
+    {
+        int32_t lv[2];
+        if ((r = vmk_rec_copy(p, n, VMK_TAG('U', 'I', 'R', 'Q'), lv, sizeof lv)) < 0) goto out;
+        pc->uart_irq = lv[0];
+        pc->uart2_irq = lv[1];
+    }
+    if (vmk_rec_get(p, n, VMK_TAG('C', '2', 'I', 'N'), &d, &dn) == 0 && dn > 0 && (r = vmp_com2_send(pc, d, dn)) < 0) goto out;
+    {
+        unsigned char cm[136];
+        if ((r = vmk_rec_copy(p, n, VMK_TAG('C', 'M', 'O', 'S'), cm, sizeof cm)) < 0) goto out;
+        pc->cmos_idx = cm[0];
+        memcpy(&pc->pci_addr, cm + 4, 4);
+        memcpy(pc->cmos, cm + 8, 128);
+    }
+    for (i = 0; i < pc->nvio; i++) {
+        if (pc->vio[i]->device_id != cfg.vio_id[i]) {
+            r = -EINVAL;
+            goto out;
+        }
+        if ((r = vmk_rec_get(p, n, VMK_TAG('V', 'I', 'O', (unsigned char)('0' + i)), &d, &dn)) < 0) goto out;
+        if ((r = vio_unsnap(pc->vio[i], d, dn)) < 0) goto out;
+    }
+    if (pc->fb && vmk_rec_get(p, n, VMK_TAG('F', 'B', 'U', 'F'), &d, &dn) == 0) memcpy(pc->fb, d, (size_t)(dn < pc->fb_n ? dn : pc->fb_n));
+    r = 0;
+out:
+    mm_free(p);
+    return r;
+}
+
