@@ -1,0 +1,756 @@
+/* Self-test for vm.unet, the user-mode NAT backend (no /dev/kvm, no TAP, no root). From the
+ * repository root:
+ *   cx run pkgs/vm/check-unet.cx      prints FAIL lines and a CHECK_UNET summary, exit 0 when green
+ * The test plays the guest: it hands unet hand-built Ethernet frames (unt_send) and reads what
+ * unet sends back (unt_recv). Local servers on 127.0.0.1 stand in for the internet (the gateway
+ * address maps to them with UNT_F_HOSTLOOP; the DNS upstream is set to a local UDP server).
+ *  1. configuration: unt_parse_net, the upstream resolver lookup.
+ *  2. ARP replies for the gateway and DNS addresses, none for other addresses.
+ *  3. DHCP: DISCOVER -> OFFER (broadcast, yiaddr, server id, mask, router, DNS, lease),
+ *     REQUEST -> ACK (unicast to the client), REQUEST for another address -> NAK.
+ *  4. ICMP echo to the gateway is answered; echo to an outside address is not.
+ *  5. UDP: a DNS query to 10.0.2.3:53 reaches the local resolver and its answer comes back from
+ *     10.0.2.3:53; a 3000-byte answer arrives as IPv4 fragments that reassemble; datagrams to
+ *     127.0.0.1 and 169.254.169.254 are refused with ICMP 3/13 and never leave.
+ *  6. TCP to a local server: handshake (SYN-ACK only after the host connect, MSS option),
+ *     40000 bytes guest -> host, 20000 bytes host -> guest never exceeding the guest's 8192-byte
+ *     window, a dropped segment retransmitted after the timeout, host close -> FIN, guest FIN ->
+ *     ACK; a guest-first close; RST for a refused host connect, for 127.0.0.1, 169.254.169.254,
+ *     168.63.129.16, the gateway without UNT_F_HOSTLOOP, and for a segment of no connection;
+ *     without UNT_F_HOSTLOOP, RST for a connection that reached one of the host's own addresses
+ *     (Linux: the address comes from /proc/net/fib_trie; skipped where there is none).
+ *  7. Every frame unet emitted has a valid IPv4 header checksum and a valid TCP / UDP (with the
+ *     pseudo-header) / ICMP checksum. */
+#pragma cx use vm.unet
+#pragma cx use sys.net
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use mem.heap
+
+static unt_nat cu_n; /* large: static */
+static int cu_pass, cu_fail;
+static long cu_checked, cu_bad;
+
+static const unsigned char cu_gmac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+static const unsigned char cu_bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+static unsigned char cu_hmac[6];
+
+#define CU_GUEST 0x0a00020fu
+#define CU_GW 0x0a000202u
+#define CU_DNS 0x0a000203u
+
+enum { CU_RXMAX = 512 };
+static unsigned char cu_rx[CU_RXMAX][1600];
+static long cu_rxn[CU_RXMAX];
+static int cu_nrx;
+static unsigned char cu_tx[2048];
+static unsigned char cu_big[65536];
+
+static void cu_ok(int cond, const char *what) {
+    if (cond) {
+        cu_pass++;
+    } else {
+        cu_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+static uint32_t cu_g16(const unsigned char *p) { return (uint32_t)p[0] << 8 | p[1]; }
+static uint32_t cu_g32(const unsigned char *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+static void cu_p16(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v >> 8);
+    p[1] = (unsigned char)v;
+}
+static void cu_p32(unsigned char *p, uint32_t v) {
+    cu_p16(p, v >> 16);
+    cu_p16(p + 2, v);
+}
+
+/* the test's own RFC 1071 checksum, byte by byte */
+static uint32_t cu_sum(const unsigned char *p, long n, uint32_t s) {
+    long i;
+    for (i = 0; i + 1 < n; i += 2) s += cu_g16(p + i);
+    if (n & 1) s += (uint32_t)p[n - 1] << 8;
+    return s;
+}
+static uint32_t cu_fold(uint32_t s) {
+    while (s >> 16) s = (s & 0xffff) + (s >> 16);
+    return ~s & 0xffff;
+}
+static uint32_t cu_pseudo(uint32_t src, uint32_t dst, int proto, long n) {
+    return (src >> 16) + (src & 0xffff) + (dst >> 16) + (dst & 0xffff) + (uint32_t)proto + (uint32_t)n;
+}
+
+/* 1 when every checksum of frame F is right (fragments: the IP header only). */
+static int cu_valid(const unsigned char *f, long n) {
+    long ihl, tot;
+    const unsigned char *ip = f + 14, *l4;
+    if (n < 14) return 0;
+    if (cu_g16(f + 12) == 0x0806) return n >= 42;
+    if (cu_g16(f + 12) != 0x0800 || n < 34) return 0;
+    ihl = (ip[0] & 15) * 4;
+    tot = (long)cu_g16(ip + 2);
+    if (ip[0] >> 4 != 4 || ihl != 20 || tot > n - 14 || cu_fold(cu_sum(ip, 20, 0)) != 0) return 0;
+    if (cu_g16(ip + 6) & 0x3fff) return 1;
+    l4 = ip + 20;
+    if (ip[9] == 1) return cu_fold(cu_sum(l4, tot - 20, 0)) == 0;
+    if (ip[9] == 6 || (ip[9] == 17 && cu_g16(l4 + 6) != 0))
+        return cu_fold(cu_sum(l4, tot - 20, cu_pseudo(cu_g32(ip + 12), cu_g32(ip + 16), ip[9], tot - 20))) == 0;
+    return ip[9] == 17;
+}
+
+static void cu_reset(void) { cu_nrx = 0; }
+
+/* Take every frame unet has for the guest (appended), checking each. */
+static int cu_pull(void) {
+    int got = 0;
+    for (;;) {
+        long k;
+        if (cu_nrx >= CU_RXMAX) break;
+        k = unt_recv(&cu_n, cu_rx[cu_nrx], 1600);
+        if (k <= 0) break;
+        cu_rxn[cu_nrx] = k;
+        cu_checked++;
+        if (!cu_valid(cu_rx[cu_nrx], k)) {
+            cu_bad++;
+            printf("FAIL checksum of emitted frame %ld (len %ld)\n", cu_checked, k);
+        }
+        cu_nrx++;
+        got++;
+    }
+    return got;
+}
+
+/* Pull until at least WANT frames are held or MS pass. */
+static int cu_wait(int want, long ms) {
+    long end = sy_now_ms() + ms;
+    for (;;) {
+        cu_pull();
+        if (cu_nrx >= want || sy_now_ms() >= end) return cu_nrx;
+        sy_sleep_ms(2);
+    }
+}
+
+/* Send an IPv4 frame from the guest: L4 (N bytes) is copied after the header. */
+static void cu_send_ip(int proto, uint32_t src, uint32_t dst, const unsigned char *l4, long n) {
+    unsigned char *ip = cu_tx + 14;
+    memcpy(cu_tx, cu_hmac, 6);
+    memcpy(cu_tx + 6, cu_gmac, 6);
+    cu_p16(cu_tx + 12, 0x0800);
+    ip[0] = 0x45;
+    ip[1] = 0;
+    cu_p16(ip + 2, (uint32_t)(20 + n));
+    cu_p16(ip + 4, 0x1111);
+    cu_p16(ip + 6, 0x4000);
+    ip[8] = 64;
+    ip[9] = (unsigned char)proto;
+    cu_p16(ip + 10, 0);
+    cu_p32(ip + 12, src);
+    cu_p32(ip + 16, dst);
+    cu_p16(ip + 10, cu_fold(cu_sum(ip, 20, 0)));
+    memcpy(ip + 20, l4, (size_t)n);
+    unt_send(&cu_n, cu_tx, 34 + n);
+}
+
+static void cu_send_udp(uint32_t src, int sport, uint32_t dst, int dport, const void *data, long n) {
+    unsigned char u[1600];
+    cu_p16(u, (uint32_t)sport);
+    cu_p16(u + 2, (uint32_t)dport);
+    cu_p16(u + 4, (uint32_t)(8 + n));
+    cu_p16(u + 6, 0);
+    memcpy(u + 8, data, (size_t)n);
+    cu_p16(u + 6, cu_fold(cu_sum(u, 8 + n, cu_pseudo(src, dst, 17, 8 + n))));
+    cu_send_ip(17, src, dst, u, 8 + n);
+}
+
+static void cu_send_tcp(int sport, uint32_t dst, int dport, uint32_t seq, uint32_t ack, int flags, long wnd,
+                        const void *data, long n) {
+    unsigned char t[1600];
+    long hl = (flags & 2) ? 24 : 20;
+    cu_p16(t, (uint32_t)sport);
+    cu_p16(t + 2, (uint32_t)dport);
+    cu_p32(t + 4, seq);
+    cu_p32(t + 8, ack);
+    t[12] = (unsigned char)((hl / 4) << 4);
+    t[13] = (unsigned char)flags;
+    cu_p16(t + 14, (uint32_t)wnd);
+    cu_p16(t + 16, 0);
+    cu_p16(t + 18, 0);
+    if (hl == 24) {
+        t[20] = 2;
+        t[21] = 4;
+        cu_p16(t + 22, 1400);
+    }
+    if (n) memcpy(t + hl, data, (size_t)n);
+    cu_p16(t + 16, cu_fold(cu_sum(t, hl + n, cu_pseudo(CU_GUEST, dst, 6, hl + n))));
+    cu_send_ip(6, CU_GUEST, dst, t, hl + n);
+}
+
+typedef struct {
+    uint32_t src, dst, seq, ack;
+    int sport, dport, flags;
+    long wnd, hl, dn;
+    const unsigned char *d;
+} cu_seg;
+
+/* Frame I as a TCP segment: 1, or 0 when it is not one. */
+static int cu_tcp_of(int i, cu_seg *s) {
+    const unsigned char *f = cu_rx[i], *ip = f + 14, *t = f + 34;
+    if (cu_g16(f + 12) != 0x0800 || ip[9] != 6) return 0;
+    s->src = cu_g32(ip + 12);
+    s->dst = cu_g32(ip + 16);
+    s->sport = (int)cu_g16(t);
+    s->dport = (int)cu_g16(t + 2);
+    s->seq = cu_g32(t + 4);
+    s->ack = cu_g32(t + 8);
+    s->hl = (t[12] >> 4) * 4;
+    s->flags = t[13];
+    s->wnd = (long)cu_g16(t + 14);
+    s->dn = (long)cu_g16(ip + 2) - 20 - s->hl;
+    s->d = t + s->hl;
+    return 1;
+}
+
+/* First held segment to guest port GPORT with all of FLAGS set: its index, or -1. */
+static int cu_find_tcp(int gport, int flags, cu_seg *s) {
+    int i;
+    for (i = 0; i < cu_nrx; i++)
+        if (cu_tcp_of(i, s) && s->dport == gport && (s->flags & flags) == flags) return i;
+    return -1;
+}
+
+/* Bytes from host socket FD until WANT arrived or MS pass. */
+static long cu_srv_read(int fd, unsigned char *buf, long want, long ms) {
+    long got = 0, end = sy_now_ms() + ms;
+    while (got < want) {
+        long left = end - sy_now_ms(), k;
+        if (left <= 0 || sy_readable(fd, left) <= 0) break;
+        k = sy_recv(fd, buf + got, want - got);
+        if (k <= 0) break;
+        got += k;
+    }
+    return got;
+}
+
+static void cu_config(void) {
+    unt_cfg c;
+    uint32_t d;
+    unt_defaults(&c);
+    cu_ok(c.net == 0x0a000200u && c.mask == 0xffffff00u && c.gw == CU_GW && c.dns == CU_DNS && c.guest == CU_GUEST,
+          "defaults 10.0.2.0/24");
+    cu_ok(unt_parse_net("192.168.7.0/24", &c) == 0 && c.gw == 0xc0a80702u && c.dns == 0xc0a80703u &&
+              c.guest == 0xc0a8070fu && c.mask == 0xffffff00u,
+          "parse net 192.168.7.0/24");
+    cu_ok(unt_parse_net("10.9.0.0/16", &c) == 0 && c.gw == 0x0a090002u && c.mask == 0xffff0000u, "parse net /16");
+    cu_ok(unt_parse_net("10.0.2.0/30", &c) == -EINVAL && unt_parse_net("10.0.2/24", &c) == -EINVAL &&
+              unt_parse_net("10.0.2.0", &c) == -EINVAL && unt_parse_net("10.0.2.256/24", &c) == -EINVAL &&
+              unt_parse_net("10.0.2.0/", &c) == -EINVAL && unt_parse_net("10.0.2.0/24x", &c) == -EINVAL,
+          "parse net refusals");
+    d = unt_host_dns();
+    cu_ok(d != 0 && (d >> 24) != 127, "host dns is not loopback");
+}
+
+static void cu_arp_req(uint32_t tpa) {
+    unsigned char *a = cu_tx + 14;
+    memcpy(cu_tx, cu_bcast, 6);
+    memcpy(cu_tx + 6, cu_gmac, 6);
+    cu_p16(cu_tx + 12, 0x0806);
+    cu_p16(a, 1);
+    cu_p16(a + 2, 0x0800);
+    a[4] = 6;
+    a[5] = 4;
+    cu_p16(a + 6, 1);
+    memcpy(a + 8, cu_gmac, 6);
+    cu_p32(a + 14, CU_GUEST);
+    memset(a + 18, 0, 6);
+    cu_p32(a + 24, tpa);
+    unt_send(&cu_n, cu_tx, 42);
+}
+
+static void cu_arp(void) {
+    const unsigned char *a;
+    cu_reset();
+    cu_arp_req(CU_GW);
+    cu_wait(1, 200);
+    a = cu_rx[0] + 14;
+    cu_ok(cu_nrx == 1 && cu_g16(cu_rx[0] + 12) == 0x0806 && cu_g16(a + 6) == 2 && cu_g32(a + 14) == CU_GW &&
+              memcmp(a + 18, cu_gmac, 6) == 0 && cu_g32(a + 24) == CU_GUEST && memcmp(cu_rx[0], cu_gmac, 6) == 0 &&
+              memcmp(cu_rx[0] + 6, a + 8, 6) == 0,
+          "arp reply for the gateway");
+    memcpy(cu_hmac, a + 8, 6);
+    cu_reset();
+    cu_arp_req(CU_DNS);
+    cu_wait(1, 200);
+    cu_ok(cu_nrx == 1 && cu_g32(cu_rx[0] + 14 + 14) == CU_DNS && cu_g16(cu_rx[0] + 14 + 6) == 2, "arp reply for dns");
+    cu_reset();
+    cu_arp_req(0x0a000263u);
+    cu_wait(1, 30);
+    cu_ok(cu_nrx == 0, "no arp reply for 10.0.2.99");
+}
+
+/* A DHCP message of TYPE from the guest; REQ / SID options when nonzero, broadcast flag BC. */
+static void cu_dhcp_send(int type, uint32_t req, uint32_t sid, int bc) {
+    unsigned char b[300];
+    long o = 240;
+    memset(b, 0, sizeof b);
+    b[0] = 1;
+    b[1] = 1;
+    b[2] = 6;
+    cu_p32(b + 4, 0x1234abcdu);
+    if (bc) b[10] = 0x80;
+    memcpy(b + 28, cu_gmac, 6);
+    cu_p32(b + 236, 0x63825363u);
+    b[o++] = 53; b[o++] = 1; b[o++] = (unsigned char)type;
+    if (req) { b[o++] = 50; b[o++] = 4; cu_p32(b + o, req); o += 4; }
+    if (sid) { b[o++] = 54; b[o++] = 4; cu_p32(b + o, sid); o += 4; }
+    b[o++] = 55; b[o++] = 3; b[o++] = 1; b[o++] = 3; b[o++] = 6;
+    b[o++] = 255;
+    cu_send_udp(0, 68, 0xffffffffu, 67, b, 300);
+}
+
+/* Option CODE of the BOOTP reply in frame 0 (4-byte value, or the 1-byte value for 53). */
+static long cu_dhcp_opt(int code) {
+    const unsigned char *u = cu_rx[0] + 34, *b = u + 8;
+    long n = (long)cu_g16(u + 4) - 8, i = 240;
+    while (i + 1 < n) {
+        int k = b[i];
+        if (k == 255) break;
+        if (k == 0) { i++; continue; }
+        if (k == code) return b[i + 1] == 1 ? (long)b[i + 2] : b[i + 1] == 4 ? (long)cu_g32(b + i + 2) : -2;
+        i += 2 + b[i + 1];
+    }
+    return -1;
+}
+
+static void cu_dhcp(void) {
+    const unsigned char *ip, *b;
+    cu_reset();
+    cu_dhcp_send(1, 0, 0, 1);
+    cu_wait(1, 200);
+    ip = cu_rx[0] + 14;
+    b = cu_rx[0] + 42;
+    cu_ok(cu_nrx == 1 && ip[9] == 17 && cu_g16(ip + 20) == 67 && cu_g16(ip + 22) == 68, "dhcp offer is udp 67->68");
+    cu_ok(memcmp(cu_rx[0], cu_bcast, 6) == 0 && cu_g32(ip + 16) == 0xffffffffu && cu_g32(ip + 12) == CU_GW,
+          "dhcp offer broadcast (flag set)");
+    cu_ok(b[0] == 2 && cu_g32(b + 4) == 0x1234abcdu && cu_g32(b + 16) == CU_GUEST && memcmp(b + 28, cu_gmac, 6) == 0 &&
+              cu_g32(b + 236) == 0x63825363u,
+          "dhcp offer bootp fields");
+    cu_ok(cu_dhcp_opt(53) == 2 && cu_dhcp_opt(54) == CU_GW && cu_dhcp_opt(1) == 0xffffff00L && cu_dhcp_opt(3) == CU_GW &&
+              cu_dhcp_opt(6) == CU_DNS && cu_dhcp_opt(51) > 0,
+          "dhcp offer options");
+    cu_ok((long)cu_g16(ip + 24) - 8 >= 300, "dhcp reply at least 300 bytes");
+
+    cu_reset();
+    cu_dhcp_send(3, CU_GUEST, CU_GW, 0);
+    cu_wait(1, 200);
+    ip = cu_rx[0] + 14;
+    b = cu_rx[0] + 42;
+    cu_ok(cu_nrx == 1 && cu_dhcp_opt(53) == 5 && cu_g32(b + 16) == CU_GUEST && cu_dhcp_opt(51) == 86400 &&
+              cu_dhcp_opt(6) == CU_DNS && cu_dhcp_opt(3) == CU_GW,
+          "dhcp request -> ack");
+    cu_ok(memcmp(cu_rx[0], cu_gmac, 6) == 0 && cu_g32(ip + 16) == CU_GUEST, "dhcp ack unicast to the client");
+
+    cu_reset();
+    cu_dhcp_send(3, 0x0a000263u, CU_GW, 0);
+    cu_wait(1, 200);
+    cu_ok(cu_nrx == 1 && cu_dhcp_opt(53) == 6 && cu_g32(cu_rx[0] + 42 + 16) == 0 && memcmp(cu_rx[0], cu_bcast, 6) == 0,
+          "dhcp request for another address -> nak (broadcast)");
+    cu_reset();
+    cu_dhcp_send(3, CU_GUEST, 0x0a000209u, 0);
+    cu_wait(1, 30);
+    cu_ok(cu_nrx == 0, "dhcp request to another server ignored");
+}
+
+static void cu_icmp(void) {
+    unsigned char e[24];
+    const unsigned char *ip, *ic;
+    memset(e, 0, sizeof e);
+    e[0] = 8;
+    cu_p16(e + 4, 0x77);
+    cu_p16(e + 6, 3);
+    memcpy(e + 8, "ping-data-0123ab", 16);
+    cu_p16(e + 2, cu_fold(cu_sum(e, 24, 0)));
+    cu_reset();
+    cu_send_ip(1, CU_GUEST, CU_GW, e, 24);
+    cu_wait(1, 200);
+    ip = cu_rx[0] + 14;
+    ic = cu_rx[0] + 34;
+    cu_ok(cu_nrx == 1 && ip[9] == 1 && ic[0] == 0 && cu_g32(ip + 12) == CU_GW && cu_g32(ip + 16) == CU_GUEST &&
+              cu_g16(ic + 4) == 0x77 && cu_g16(ic + 6) == 3 && memcmp(ic + 8, "ping-data-0123ab", 16) == 0 &&
+              cu_g16(ip + 2) == 44,
+          "icmp echo reply from the gateway");
+    cu_reset();
+    cu_send_ip(1, CU_GUEST, 0x08080808u, e, 24);
+    cu_wait(1, 30);
+    cu_ok(cu_nrx == 0, "icmp echo to the outside not answered");
+}
+
+/* Index of the held UDP frame to guest port GPORT (first fragment or whole), or -1. */
+static int cu_find_udp(int gport) {
+    int i;
+    for (i = 0; i < cu_nrx; i++) {
+        const unsigned char *ip = cu_rx[i] + 14;
+        if (cu_g16(cu_rx[i] + 12) == 0x0800 && ip[9] == 17 && (cu_g16(ip + 6) & 0x1fff) == 0 &&
+            cu_g16(ip + 22) == (uint32_t)gport)
+            return i;
+    }
+    return -1;
+}
+
+/* Is the held frame an ICMP 3/13 about a datagram to DST? */
+static int cu_unreach_for(uint32_t dst) {
+    int i;
+    for (i = 0; i < cu_nrx; i++) {
+        const unsigned char *ip = cu_rx[i] + 14, *ic = cu_rx[i] + 34;
+        if (cu_g16(cu_rx[i] + 12) == 0x0800 && ip[9] == 1 && ic[0] == 3 && ic[1] == 13 && cu_g32(ic + 8 + 16) == dst)
+            return 1;
+    }
+    return 0;
+}
+
+static void cu_udp(int sfd, int sport) {
+    unsigned char buf[4096];
+    sy_addr_t from, to;
+    long k, i, got = 0;
+    int j, ok = 1;
+    const unsigned char *ip, *u;
+    cu_reset();
+    cu_send_udp(CU_GUEST, 40000, CU_DNS, 53, "QUERY-1", 7);
+    k = sy_udp_recv_from(sfd, buf, sizeof buf, &from, 2000);
+    cu_ok(k == 7 && memcmp(buf, "QUERY-1", 7) == 0, "dns query reaches the upstream resolver");
+    if (k > 0) sy_udp_send_to(sfd, "ANSWER-1", 8, &from);
+    cu_wait(1, 1000);
+    j = cu_find_udp(40000);
+    ip = cu_rx[j < 0 ? 0 : j] + 14;
+    u = ip + 20;
+    cu_ok(j >= 0 && cu_g32(ip + 12) == CU_DNS && cu_g16(u) == 53 && cu_g32(ip + 16) == CU_GUEST && cu_g16(u + 4) == 16 &&
+              memcmp(u + 8, "ANSWER-1", 8) == 0,
+          "dns answer comes back from 10.0.2.3:53");
+
+    /* a large answer: fragmented on the way to the guest */
+    cu_reset();
+    cu_send_udp(CU_GUEST, 40000, CU_DNS, 53, "QUERY-2", 7);
+    k = sy_udp_recv_from(sfd, buf, sizeof buf, &from, 2000);
+    for (i = 0; i < 3000; i++) buf[i] = (unsigned char)(i * 7 + 1);
+    if (k > 0) sy_udp_send_to(sfd, buf, 3000, &from);
+    cu_wait(3, 1000);
+    memset(cu_big, 0, 3008);
+    for (j = 0; j < cu_nrx; j++) {
+        const unsigned char *fp = cu_rx[j] + 14;
+        long off = (long)(cu_g16(fp + 6) & 0x1fff) * 8, len = (long)cu_g16(fp + 2) - 20;
+        if (fp[9] != 17 || cu_g16(fp + 4) != cu_g16(cu_rx[0] + 14 + 4) || off + len > 3008) {
+            ok = 0;
+            continue;
+        }
+        if (j < 2 && !(cu_g16(fp + 6) & 0x2000)) ok = 0;
+        if (j == 2 && (cu_g16(fp + 6) & 0x2000)) ok = 0;
+        memcpy(cu_big + off, fp + 20, (size_t)len);
+        got += len;
+    }
+    cu_ok(cu_nrx == 3 && ok && got == 3008, "3000-byte answer arrives as 3 fragments");
+    cu_ok(cu_g16(cu_big + 4) == 3008 && cu_g16(cu_big) == 53 && memcmp(cu_big + 8, buf, 3000) == 0 &&
+              cu_fold(cu_sum(cu_big, 3008, cu_pseudo(CU_DNS, CU_GUEST, 17, 3008))) == 0,
+          "fragments reassemble with a valid udp checksum");
+
+    /* refused destinations: ICMP administratively prohibited, nothing sent */
+    cu_reset();
+    cu_send_udp(CU_GUEST, 40001, 0x7f000001u, sport, "LOOP", 4);
+    cu_send_udp(CU_GUEST, 40001, 0xa9fea9feu, 80, "META", 4);
+    cu_send_udp(CU_GUEST, 40001, 0xa83f8110u, 80, "META", 4);
+    cu_wait(3, 300);
+    cu_ok(cu_unreach_for(0x7f000001u) && cu_unreach_for(0xa9fea9feu) && cu_unreach_for(0xa83f8110u),
+          "udp to loopback / metadata refused with icmp 3/13");
+    k = sy_udp_recv_from(sfd, buf, sizeof buf, &from, 100);
+    cu_ok(k == -ETIMEDOUT, "udp to 127.0.0.1 never left");
+    memset(&to, 0, sizeof to);
+}
+
+/* Open a guest connection from GPORT to DST:DPORT; the server's ISS, or 0 with *OK 0. */
+static uint32_t cu_tcp_open(int gport, uint32_t dst, int dport, uint32_t isn, long wnd, int *ok) {
+    cu_seg s;
+    int i;
+    cu_reset();
+    cu_send_tcp(gport, dst, dport, isn, 0, 2, wnd, 0, 0);
+    cu_wait(1, 2000);
+    i = cu_find_tcp(gport, 0x12, &s);
+    *ok = i >= 0 && s.ack == isn + 1 && s.hl == 24 && cu_rx[i][34 + 20] == 2 && cu_rx[i][34 + 21] == 4 &&
+          cu_g16(cu_rx[i] + 34 + 22) == 1460 && s.src == dst && s.sport == dport && s.dst == CU_GUEST;
+    if (!*ok) return 0;
+    cu_send_tcp(gport, dst, dport, isn + 1, s.seq + 1, 0x10, wnd, 0, 0);
+    return s.seq;
+}
+
+static void cu_tcp(void) {
+    int lfd = sy_tcp_listen(0, 8), port = lfd >= 0 ? sy_tcp_port(lfd) : -1, cfd, ok, i, j, dropped = 0, overflow = 0;
+    uint32_t siss, gseq, exp, base, drop_seq = 0, lastack;
+    long k, got, retx_seen = 0, deadline;
+    unsigned char rbuf[2048];
+    static unsigned char pat[40000], srv[40000];
+    cu_seg s;
+    sy_addr_t a;
+    cu_ok(lfd >= 0 && port > 0, "local tcp server");
+    if (lfd < 0) return;
+
+    /* handshake */
+    siss = cu_tcp_open(41000, CU_GW, port, 1000, 8192, &ok);
+    cu_ok(ok, "syn -> syn-ack with mss 1460 after the host connect");
+    cfd = sy_tcp_accept(lfd, 2000);
+    cu_ok(cfd >= 0, "host side accepted");
+    if (!ok || cfd < 0) return;
+    cu_ok(unt_tcp_active(&cu_n) == 1, "one active connection");
+    gseq = 1001;
+
+    /* guest -> host: a short message, then 40000 bytes */
+    cu_reset();
+    cu_send_tcp(41000, CU_GW, port, gseq, siss + 1, 0x18, 8192, "hello unet", 10);
+    gseq += 10;
+    cu_wait(1, 500);
+    i = cu_find_tcp(41000, 0x10, &s);
+    cu_ok(i >= 0 && s.ack == gseq && s.dn == 0 && s.wnd > 8192, "data acked");
+    k = cu_srv_read(cfd, rbuf, 10, 2000);
+    cu_ok(k == 10 && memcmp(rbuf, "hello unet", 10) == 0, "host received hello");
+    for (k = 0; k < 40000; k++) pat[k] = (unsigned char)(k * 13 + (k >> 8));
+    for (k = 0; k < 40000; k += 1000) {
+        cu_send_tcp(41000, CU_GW, port, gseq, siss + 1, 0x10, 8192, pat + k, 1000);
+        gseq += 1000;
+    }
+    cu_reset();
+    cu_wait(1, 500);
+    i = cu_nrx - 1;
+    cu_ok(i >= 0 && cu_tcp_of(i, &s) && s.ack == gseq, "40000 bytes acked");
+    k = cu_srv_read(cfd, srv, 40000, 3000);
+    cu_ok(k == 40000 && memcmp(srv, pat, 40000) == 0, "host received 40000 bytes in order");
+    /* an old (retransmitted) segment: duplicate ACK, nothing delivered twice */
+    cu_reset();
+    cu_send_tcp(41000, CU_GW, port, gseq - 1000, siss + 1, 0x10, 8192, pat + 39000, 1000);
+    cu_wait(1, 300);
+    cu_ok(cu_find_tcp(41000, 0x10, &s) >= 0 && s.ack == gseq, "duplicate segment re-acked");
+    /* out of order (a gap): dropped, duplicate ACK */
+    cu_reset();
+    cu_send_tcp(41000, CU_GW, port, gseq + 500, siss + 1, 0x10, 8192, pat, 100);
+    cu_wait(1, 300);
+    cu_ok(cu_find_tcp(41000, 0x10, &s) >= 0 && s.ack == gseq, "out-of-order segment answered with dup ack");
+    cu_ok(sy_readable(cfd, 100) == 0, "nothing extra reached the host");
+
+    /* host -> guest: 20000 bytes into an 8192-byte window, one segment lost */
+    for (k = 0; k < 20000; k++) pat[k] = (unsigned char)(k * 31 + 5);
+    cu_ok(sy_send_all(cfd, pat, 20000) == 0, "host sends 20000 bytes");
+    base = siss + 1;
+    exp = base;
+    lastack = base;
+    got = 0;
+    deadline = sy_now_ms() + 8000;
+    while (got < 20000 && sy_now_ms() < deadline) {
+        int any = 0;
+        cu_reset();
+        cu_wait(1, 50);
+        for (j = 0; j < cu_nrx; j++) {
+            if (!cu_tcp_of(j, &s) || s.dport != 41000 || s.dn <= 0) continue;
+            any = 1;
+            if ((long)(int32_t)(s.seq + (uint32_t)s.dn - lastack) > 8192) overflow++;
+            if (!dropped && s.seq != base) { /* lose the second segment */
+                dropped = 1;
+                drop_seq = s.seq;
+                continue;
+            }
+            if (s.seq == exp) {
+                if (got + s.dn > 20000 || memcmp(s.d, pat + got, (size_t)s.dn) != 0) overflow += 1000;
+                got += s.dn;
+                exp += (uint32_t)s.dn;
+            } else if ((int32_t)(s.seq - exp) < 0) {
+                retx_seen++;
+            }
+        }
+        if (any) {
+            cu_send_tcp(41000, CU_GW, port, gseq, exp, 0x10, 8192, 0, 0);
+            lastack = exp;
+        }
+    }
+    cu_ok(got == 20000, "guest received 20000 bytes in order");
+    cu_ok(overflow == 0, "never more than the guest window in flight, data intact");
+    cu_ok(dropped && cu_n.retransmits > 0 && (int32_t)(exp - drop_seq) > 0, "lost segment retransmitted after timeout");
+
+    /* host closes: FIN after the data; the guest acks it, then closes its side */
+    sy_close(cfd);
+    cu_reset();
+    cu_wait(1, 1000);
+    i = cu_find_tcp(41000, 0x11, &s);
+    cu_ok(i >= 0 && s.seq == exp, "host close -> fin to the guest");
+    cu_send_tcp(41000, CU_GW, port, gseq, exp + 1, 0x10, 8192, 0, 0);
+    cu_reset();
+    cu_send_tcp(41000, CU_GW, port, gseq, exp + 1, 0x11, 8192, 0, 0);
+    cu_wait(1, 300);
+    i = cu_find_tcp(41000, 0x10, &s);
+    cu_ok(i >= 0 && s.ack == gseq + 1, "guest fin acked");
+    cu_ok(unt_tcp_active(&cu_n) == 0, "connection closed");
+    /* the guest's FIN again (its ACK was "lost"): re-acked while lingering */
+    cu_reset();
+    cu_send_tcp(41000, CU_GW, port, gseq, exp + 1, 0x11, 8192, 0, 0);
+    cu_wait(1, 300);
+    cu_ok(cu_find_tcp(41000, 0x10, &s) >= 0 && s.ack == gseq + 1 && !(s.flags & 4), "retransmitted fin re-acked");
+
+    /* guest closes first */
+    siss = cu_tcp_open(41001, CU_GW, port, 5000, 65535, &ok);
+    cfd = sy_tcp_accept(lfd, 2000);
+    cu_ok(ok && cfd >= 0, "second connection");
+    if (ok && cfd >= 0) {
+        cu_reset();
+        cu_send_tcp(41001, CU_GW, port, 5001, siss + 1, 0x19, 65535, "bye", 3);
+        cu_wait(1, 300);
+        cu_ok(cu_find_tcp(41001, 0x10, &s) >= 0 && s.ack == 5005, "data + fin acked");
+        k = cu_srv_read(cfd, rbuf, 10, 2000);
+        cu_ok(k == 3 && memcmp(rbuf, "bye", 3) == 0, "host read bye then end of stream");
+        cu_ok(sy_send_all(cfd, "late", 4) == 0, "host still sends after the guest's fin");
+        sy_close(cfd);
+        cu_reset();
+        cu_wait(2, 1000);
+        i = cu_find_tcp(41001, 0x11, &s);
+        j = cu_find_tcp(41001, 0x18, &s);
+        cu_ok(j >= 0 && s.dn == 4 && memcmp(s.d, "late", 4) == 0, "late data to the half-closed guest");
+        cu_ok(i >= 0, "host fin follows");
+        if (i >= 0) {
+            cu_tcp_of(i, &s);
+            cu_send_tcp(41001, CU_GW, port, 5005, s.seq + 1, 0x10, 65535, 0, 0);
+        }
+        cu_pull();
+        cu_ok(unt_tcp_active(&cu_n) == 0, "second connection closed");
+    }
+
+    /* a guest RST tears the host side down */
+    siss = cu_tcp_open(41002, CU_GW, port, 7000, 65535, &ok);
+    cfd = sy_tcp_accept(lfd, 2000);
+    cu_ok(ok && cfd >= 0, "third connection");
+    if (ok && cfd >= 0) {
+        cu_send_tcp(41002, CU_GW, port, 7001, siss + 1, 0x04, 0, 0, 0);
+        cu_ok(unt_tcp_active(&cu_n) == 0, "guest rst frees the connection");
+        k = cu_srv_read(cfd, rbuf, 10, 1000);
+        cu_ok(k == 0, "host side sees the connection end");
+        sy_close(cfd);
+    }
+
+    /* refused host connect: RST|ACK */
+    memset(&a, 0, sizeof a);
+    sy_addr_loopback(&a, SY_AF_INET4, 0);
+    j = sy_tcp_bind(&a);
+    k = j >= 0 ? sy_tcp_port(j) : -1;
+    cu_reset();
+    if (k > 0) cu_send_tcp(41003, CU_GW, (int)k, 9000, 0, 2, 65535, 0, 0);
+    cu_wait(1, 2000);
+    i = cu_find_tcp(41003, 0x14, &s);
+    cu_ok(k > 0 && i >= 0 && s.ack == 9001, "refused host connect -> rst");
+    if (j >= 0) sy_close(j);
+
+    /* refused destinations */
+    cu_reset();
+    cu_send_tcp(41004, 0x7f000001u, port, 1, 0, 2, 65535, 0, 0);
+    cu_send_tcp(41005, 0xa9fea9feu, 80, 1, 0, 2, 65535, 0, 0);
+    cu_send_tcp(41006, 0xa83f8110u, 80, 1, 0, 2, 65535, 0, 0);
+    cu_send_tcp(41007, 0x0a000263u, 80, 1, 0, 2, 65535, 0, 0);
+    cu_n.c.flags &= ~UNT_F_HOSTLOOP;
+    cu_send_tcp(41008, CU_GW, port, 1, 0, 2, 65535, 0, 0);
+    cu_n.c.flags |= UNT_F_HOSTLOOP;
+    cu_send_tcp(41009, 0x08080808u, 443, 77, 1234, 0x10, 65535, 0, 0);
+    cu_wait(6, 300);
+    cu_ok(cu_find_tcp(41004, 0x14, &s) >= 0 && cu_find_tcp(41005, 0x14, &s) >= 0 && cu_find_tcp(41006, 0x14, &s) >= 0 &&
+              cu_find_tcp(41007, 0x14, &s) >= 0 && cu_find_tcp(41008, 0x14, &s) >= 0,
+          "syn to loopback / link-local / metadata / guest net / gateway (no hostloop) -> rst");
+    cu_ok(cu_find_tcp(41009, 0x04, &s) >= 0 && s.seq == 1234, "segment of no connection -> rst");
+    cu_ok(sy_tcp_accept(lfd, 100) == -ETIMEDOUT, "refused syns never reached the host");
+    cu_ok(unt_tcp_active(&cu_n) == 0, "no connection left");
+    sy_close(lfd);
+}
+
+/* A non-loopback IPv4 address of this host from /proc/net/fib_trie (Linux), or 0. */
+static uint32_t cu_own_ip(void) {
+    unsigned char *buf = 0;
+    int64_t n = 0;
+    long i;
+    uint32_t last = 0, found = 0;
+    if (sy_read_file("/proc/net/fib_trie", &buf, &n, 1 << 20) < 0) return 0;
+    for (i = 0; i + 4 < n && !found; i++) {
+        if (buf[i] == '|' && buf[i + 1] == '-' && buf[i + 2] == '-' && buf[i + 3] == ' ') {
+            uint32_t v = 0, part = 0;
+            int parts = 1;
+            long j = i + 4;
+            while (j < n && ((buf[j] >= '0' && buf[j] <= '9') || buf[j] == '.')) {
+                if (buf[j] == '.') {
+                    v = v << 8 | part;
+                    part = 0;
+                    parts++;
+                } else {
+                    part = part * 10 + (uint32_t)(buf[j] - '0');
+                }
+                j++;
+            }
+            last = parts == 4 ? (v << 8 | part) : 0;
+        } else if (last && i + 15 < n && !memcmp(buf + i, "/32 host LOCAL", 14)) {
+            if ((last >> 24) != 127) found = last;
+            last = 0;
+        }
+    }
+    mm_free(buf);
+    return found;
+}
+
+/* Without UNT_F_HOSTLOOP a connection that reaches the host itself is reset after the connect. */
+static void cu_self(void) {
+    uint32_t own = cu_own_ip();
+    sy_addr_t a;
+    cu_seg s;
+    int lfd, port, ok;
+    if (!own) {
+        printf("SKIP self-connection check: no /proc/net/fib_trie address\n");
+        return;
+    }
+    memset(&a, 0, sizeof a);
+    sy_addr_any(&a, SY_AF_INET4, 0);
+    lfd = sy_tcp_listen_at(&a, 8, SY_LISTEN_REUSEADDR);
+    port = lfd >= 0 ? sy_tcp_port(lfd) : -1;
+    cu_ok(lfd >= 0 && port > 0, "listener on 0.0.0.0");
+    if (lfd < 0) return;
+    cu_n.c.flags &= ~UNT_F_HOSTLOOP;
+    cu_reset();
+    cu_send_tcp(41100, own, port, 3000, 0, 2, 65535, 0, 0);
+    cu_wait(1, 2000);
+    cu_ok(cu_find_tcp(41100, 0x14, &s) >= 0 && s.ack == 3001 && cu_find_tcp(41100, 0x12, &s) < 0,
+          "syn to the host's own address -> rst");
+    cu_n.c.flags |= UNT_F_HOSTLOOP;
+    cu_tcp_open(41101, own, port, 3000, 65535, &ok);
+    cu_ok(ok, "the same with UNT_F_HOSTLOOP -> syn-ack");
+    cu_send_tcp(41101, own, port, 3001, 0, 0x04, 0, 0, 0);
+    cu_ok(unt_tcp_active(&cu_n) == 0, "self connections gone");
+    sy_close(lfd);
+}
+
+int main(void) {
+    unt_cfg c;
+    sy_addr_t a;
+    int sfd, sport;
+    cu_config();
+    memset(&a, 0, sizeof a);
+    sy_addr_loopback(&a, SY_AF_INET4, 0);
+    sfd = sy_udp_bind(&a);
+    memset(&a, 0, sizeof a);
+    sport = sfd >= 0 && sy_sock_local(sfd, &a) == 0 ? a.port : -1;
+    cu_ok(sfd >= 0 && sport > 0, "local udp resolver");
+    unt_defaults(&c);
+    c.flags = UNT_F_HOSTLOOP;
+    c.dns_up = 0x7f000001u;
+    c.dns_port = sport > 0 ? sport : 53;
+    cu_ok(unt_init(&cu_n, &c) == 0, "unt_init");
+    memset(cu_hmac, 0xff, 6);
+    cu_arp();
+    cu_dhcp();
+    cu_icmp();
+    if (sfd >= 0) cu_udp(sfd, sport);
+    cu_tcp();
+    cu_self();
+    cu_ok(cu_checked > 50 && cu_bad == 0, "every emitted frame has valid checksums");
+    printf("CHECK_UNET pass=%d fail=%d frames=%ld retransmits=%ld\n", cu_pass, cu_fail, cu_checked, cu_n.retransmits);
+    unt_close(&cu_n);
+    if (sfd >= 0) sy_close(sfd);
+    return cu_fail ? 1 : 0;
+}
