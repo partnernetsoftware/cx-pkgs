@@ -6,7 +6,9 @@
  *              [--accel auto|kvm|whp|soft]
  *              [--kernel BZIMAGE [--initrd FILE] [--append CMDLINE]]
  *              [--debug-log FILE] [--com2-log FILE] [--com2-expect TEXT] [--resets N]
- *              [--trace-faults]
+ *              [--trace-faults] [--snapshot DIR]
+ *   cx-qemu fw --restore DIR --firmware OVMF.fd [--overlay PREFIX] [--accel ...] [--timeout SEC]
+ *              [--screenshot PNG] [--shots ...] [--debug-log FILE] [--com2-log FILE] [--com2-expect TEXT]
  *   cx-qemu fw-disk OUT MIB        write a tagged test image (block N: "CXQBLK", N as 8 LE bytes)
  *
  * The machine is vm.pcfw on vm.pc: the firmware image at the top of 4 GiB, PCI, ACPI, NVMe
@@ -26,6 +28,15 @@
  * CPU exceptions in the end report of a run that failed: for finding out why a guest stops
  * early. Not for whole boots yet: a Linux guest that reached user space did not finish its boot
  * in 6 minutes with the trace on (14 s without).
+ *
+ * Snapshots: with --snapshot DIR the machine is saved to DIR when --com2-expect's TEXT appears
+ * (a Windows image's agent says it is ready), then the run ends with status 0: DIR holds the
+ * machine (vm.pc "state" and sparse "ram", with the platform: PCI, NVMe controllers, clock,
+ * display) and a sparse copy of each disk (nvme0.img ...). --restore DIR starts a fork from it in
+ * a fraction of a second: memory, screen and disks come from the snapshot (--mem, --fb and --nvme
+ * are not given), --firmware must be the same image. Each disk is a copy-on-write overlay over
+ * DIR/nvmeK.img: PREFIX-K.ovl (+ .map, kept) with --overlay, else a temporary file removed at
+ * the end. A snapshot taken on the software CPU restores on it (--accel auto picks it).
  * Exit status: 0 the guest powered off
  * (or TEXT was seen), 124 timeout, 1 failure. */
 #pragma cx use vm.pc
@@ -38,6 +49,8 @@
 #pragma cx use sys.fs
 #pragma cx use sys.io
 #pragma cx use sys.time
+#pragma cx use sys.env
+#pragma cx use sys.proc
 #pragma cx use mem.heap
 
 static vmp_pc cqf_pc; /* large: static */
@@ -48,6 +61,14 @@ static int cqf_nnv;
 static int cqf_c2_fd = -1;
 static const char *cqf_expect;
 static int cqf_expect_at, cqf_expect_hit;
+
+/* what `fw --restore` needs to build the machine again (snapshot record APPX) */
+typedef struct cqf_app {
+    uint32_t magic, nnv;
+    int64_t mem, fbw, fbh;
+    int32_t ro[CQF_MAX_NVME];
+} cqf_app;
+#define CQF_APP_MAGIC 0x31574651u /* "QFW1" */
 
 static unsigned char *cqf_mem(void *ud, uint64_t gpa, uint64_t n) {
     (void)ud;
@@ -136,7 +157,9 @@ static int cqf_usage(void) {
                "              [--accel auto|kvm|whp|soft]\n"
                "              [--kernel BZIMAGE [--initrd FILE] [--append CMDLINE]]\n"
                "              [--debug-log FILE] [--com2-log FILE] [--com2-expect TEXT] [--resets N]\n"
-               "              [--trace-faults]\n"
+               "              [--trace-faults] [--snapshot DIR]\n"
+               "       cx-qemu fw --restore DIR --firmware OVMF.fd [--overlay PREFIX] [--accel auto|kvm|soft] [--timeout SEC]\n"
+               "              [--screenshot PNG] [--shots PREFIX --shot-every SEC] [--com2-log FILE] [--com2-expect TEXT]\n"
                "       cx-qemu fw-disk OUT MIB\n");
     return 2;
 }
@@ -174,10 +197,44 @@ int cqf_disk(int argc, char **argv) {
     return 0;
 }
 
+/* Save the stopped machine to DIR: the machine and platform (vm.pc) and a copy of every disk. */
+static int cqf_snapshot(const char *dir, long mem, long fbw, long fbh, const int *ro) {
+    cqf_app app;
+    char path[1024];
+    int64_t t0 = sy_mono_ns(), t1;
+    int k, r;
+    memset(&app, 0, sizeof app);
+    app.magic = CQF_APP_MAGIC;
+    app.nnv = (uint32_t)cqf_nnv;
+    app.mem = mem;
+    app.fbw = fbw;
+    app.fbh = fbh;
+    for (k = 0; k < cqf_nnv; k++) app.ro[k] = ro[k];
+    r = vmp_snapshot(&cqf_pc, dir, &app, sizeof app);
+    if (r < 0) {
+        sy_eprintf("cx-qemu: snapshot %s: %s%s%s\n", dir, strerror(-r), cqf_pc.why[0] ? ": " : "", cqf_pc.why);
+        return r;
+    }
+    t1 = sy_mono_ns();
+    for (k = 0; k < cqf_nnv; k++) {
+        snprintf(path, sizeof path, "%s/nvme%d.img", dir, k);
+        if ((r = nv_save(&cqf_nv[k], path)) < 0) {
+            sy_eprintf("cx-qemu: snapshot disk %s: %s\n", path, strerror(-r));
+            return r;
+        }
+    }
+    sy_eprintf("cx-qemu: snapshot %s: machine %lld ms, disks %lld ms\n", dir, (long long)((t1 - t0) / 1000000),
+               (long long)((sy_mono_ns() - t1) / 1000000));
+    return 0;
+}
+
 /* `cx-qemu fw ...` */
 int cqf_run(int argc, char **argv) {
     const char *fwpath = 0, *nvme[CQF_MAX_NVME], *shot = 0, *kpath = 0, *ipath = 0, *append = "console=ttyS0", *dbg = 0, *c2log = 0;
-    const char *shots = 0;
+    const char *shots = 0, *snapdir = 0, *restore = 0, *overlay = 0;
+    char ovl[CQF_MAX_NVME][1024];
+    int ovl_tmp = 0, restored = 0;
+    int64_t t_start = sy_mono_ns();
     long shot_every = 0, nshot = 0;
     int64_t next_shot = 0;
     unsigned char *rom = 0, *kern = 0, *initrd = 0;
@@ -204,6 +261,9 @@ int cqf_run(int argc, char **argv) {
         else if (!strcmp(argv[i], "--com2-expect")) cqf_expect = argv[++i];
         else if (!strcmp(argv[i], "--resets")) resets = strtol(argv[++i], 0, 10);
         else if (!strcmp(argv[i], "--trace-faults")) vmp_whp_trace(1);
+        else if (!strcmp(argv[i], "--snapshot")) snapdir = argv[++i];
+        else if (!strcmp(argv[i], "--restore")) restore = argv[++i];
+        else if (!strcmp(argv[i], "--overlay")) overlay = argv[++i];
         else if (!strcmp(argv[i], "--accel")) {
             const char *a = argv[++i];
             if (!strcmp(a, "auto")) accel = VMP_ACCEL_AUTO;
@@ -217,6 +277,30 @@ int cqf_run(int argc, char **argv) {
             if (*x != 'x') return cqf_usage();
             fbh = strtol(x + 1, 0, 10);
         } else return cqf_usage();
+    }
+    if (snapdir && (!cqf_expect || restore)) return cqf_usage();
+    if (overlay && !restore) return cqf_usage();
+    if (restore) {
+        /* the machine's set-up comes from the snapshot */
+        cqf_app app;
+        vmp_snapcfg sc;
+        if (nnvme || fbw || kpath || mem != 2048) return cqf_usage();
+        if (vmp_snap_config(restore, &sc) < 0 || vmp_snap_app(restore, &app, sizeof app) != (long)sizeof app ||
+            app.magic != CQF_APP_MAGIC || app.nnv > CQF_MAX_NVME) {
+            sy_eprintf("cx-qemu: %s: not a `cx-qemu fw` snapshot\n", restore);
+            return 2;
+        }
+        if (accel == VMP_ACCEL_AUTO && sc.soft) accel = VMP_ACCEL_SOFT;
+        mem = (long)app.mem;
+        fbw = (long)app.fbw;
+        fbh = (long)app.fbh;
+        nnvme = (int)app.nnv;
+        for (k = 0; k < nnvme; k++) {
+            nvme_ro[k] = app.ro[k];
+            if (overlay) snprintf(ovl[k], sizeof ovl[k], "%s-%d.ovl", overlay, k);
+            else snprintf(ovl[k], sizeof ovl[k], "%s/cxq-fw-%d-%d.ovl", sy_env_or("TMPDIR", "/tmp"), sy_pid(), k);
+        }
+        ovl_tmp = !overlay;
     }
     if (!fwpath || mem < 256 || tmo < 0 || resets < 0 || (shot && !fbw) || (ipath && !kpath)) return cqf_usage();
     if ((shots != 0) != (shot_every > 0) || (shots && !fbw) || (shots && strlen(shots) > 200)) return cqf_usage();
@@ -235,9 +319,16 @@ int cqf_run(int argc, char **argv) {
         return 2;
     }
     for (k = 0; k < nnvme; k++) {
-        r = nv_open(&cqf_nv[k], nvme[k], nvme_ro[k]);
+        char base[1024];
+        if (restore) {
+            snprintf(base, sizeof base, "%s/nvme%d.img", restore, k);
+            r = nvme_ro[k] ? nv_open(&cqf_nv[k], base, 1) : nv_open_cow(&cqf_nv[k], base, ovl[k]);
+        } else {
+            snprintf(base, sizeof base, "%s", nvme[k]);
+            r = nv_open(&cqf_nv[k], nvme[k], nvme_ro[k]);
+        }
         if (r < 0) {
-            sy_eprintf("cx-qemu: nvme %s: %s\n", nvme[k], strerror(-r));
+            sy_eprintf("cx-qemu: nvme %s: %s\n", base, strerror(-r));
             while (k-- > 0) nv_close(&cqf_nv[k]);
             return 2;
         }
@@ -288,6 +379,19 @@ int cqf_run(int argc, char **argv) {
             vmp_destroy(&cqf_pc);
             break;
         }
+        if (restore && !restored) {
+            /* a fork: the saved machine goes on (a later guest reset boots the firmware again) */
+            restored = 1;
+            r = vmp_restore(&cqf_pc, restore);
+            if (r < 0) {
+                sy_eprintf("cx-qemu: restore %s: %s%s%s\n", restore, strerror(-r), cqf_pc.why[0] ? ": " : "", cqf_pc.why);
+                vmf_destroy(&cqf_fw);
+                vmp_destroy(&cqf_pc);
+                break;
+            }
+            sy_eprintf("cx-qemu: restored %s in %lld ms (accel %s)\n", restore, (long long)((sy_mono_ns() - t_start) / 1000000),
+                       vmp_accel_name(&cqf_pc));
+        }
         for (;;) {
             int64_t now = sy_mono_ns();
             long left = end ? (long)((end - now) / 1000000) : 250;
@@ -309,8 +413,9 @@ int cqf_run(int argc, char **argv) {
             if (sr < 0) sy_eprintf("cx-qemu: screenshot %s: %s\n", shot, strerror(-sr));
         }
         if (cqf_expect_hit) {
-            sy_eprintf("\ncx-qemu: COM2 said \"%s\" (%ld exits, %ld resets)\n", cqf_expect, cqf_pc.exits, nreset);
-            rc = 0;
+            sy_eprintf("\ncx-qemu: COM2 said \"%s\" (%ld exits, %ld resets, %lld ms)\n", cqf_expect, cqf_pc.exits, nreset,
+                       (long long)((sy_mono_ns() - t_start) / 1000000));
+            rc = snapdir && cqf_snapshot(snapdir, mem, fbw, fbh, nvme_ro) < 0 ? 1 : 0;
         } else if (stop < 0) {
             sy_eprintf("\ncx-qemu: run: %s\n", strerror(-stop));
         } else if (stop == VMP_STOP_TIMEOUT) {
@@ -359,6 +464,12 @@ int cqf_run(int argc, char **argv) {
         }
     }
     for (k = 0; k < cqf_nnv; k++) nv_close(&cqf_nv[k]);
+    for (k = 0; ovl_tmp && k < cqf_nnv; k++) {
+        char m[1100];
+        snprintf(m, sizeof m, "%s.map", ovl[k]);
+        sy_unlink(ovl[k]);
+        sy_unlink(m);
+    }
     if (dbg_fd >= 0) sy_close(dbg_fd);
     if (cqf_c2_fd >= 0) sy_close(cqf_c2_fd);
     mm_free(rom);
