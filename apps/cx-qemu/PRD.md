@@ -51,7 +51,9 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | ⬜ cx-darwin arm64 | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 186/193 checks ([branch][cxdarwin]) |
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | ⬜ | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
 | Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent in the VM: tree, find, invoke, set_value/get_value on TextEdit; Accessibility granted with no owner input; schema check covers qax ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
-| Computer-use v2 (Unicode, clipboard, drag, recording) | 🟡 [#30] merged; its KVM-accel desktop e2e passed on the PR, main run pending ([vm-kvm][vmkvm]) | 🟡 v1 tools green on arm64; v2 tools not exercised there yet ([#30], [#43]) | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); no Windows VM yet | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | 🟡 all v2 tools in the VM: Chinese/emoji typing and paste (CGEvent Unicode), clipboard round trip, drag, holds, key_down/up, screen_diff, screen_stable, recording ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
+| Computer-use v2 (Unicode, clipboard, drag, recording) | ✅ desktop e2e on KVM accel ([#30]; kvm desktop A1 in [vm-kvm][vmkvm]) | 🟡 v1 tools green on arm64; v2 tools not exercised there yet ([#30], [#43]) | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); no Windows VM yet | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | 🟡 all v2 tools in the VM: Chinese/emoji typing and paste (CGEvent Unicode), clipboard round trip, drag, holds, key_down/up, screen_diff, screen_stable, recording ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
+| Monitors: plug, unplug, resize (virtio-gpu) | 🟡 `--gpu N`, `displays` / `set_display`, e2e on KVM accel ([#52]) | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
+| Low-latency agent stream (CXQS push) | 🟡 `mcp --stream`, frames + input over unix/tcp ([#52]) | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | ⬜ | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
 | Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) | ⬜ | ⬜ | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]); fork timing not measured yet | 🟡 same VM as macOS arm64 |
 | Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | 🟡 APFS clone of a UTM bundle; `reset_password` makes a per-clone admin (password only in the host-side guest.secret), root agent for exec; image archived on the owner's disk ([#34]) | 🟡 same image as macOS arm64 |
@@ -140,6 +142,7 @@ each stage.
 | cx-darwin (macOS programs on Linux) | [branch][cxdarwin] | cross-target user mode |
 | WHP accelerator + x86 PC on WHP | [#29] | Windows host |
 | Computer-use v2 | [#30] (merged) | computer-use row |
+| Monitors (virtio-gpu) + agent stream | [#52] | monitors, agent stream rows |
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
 | Windows images | [#40] (merged) | Windows image row |
@@ -169,5 +172,6 @@ each stage.
 [#39]: https://github.com/partnernetsoftware/cx-pkgs/pull/39
 [#40]: https://github.com/partnernetsoftware/cx-pkgs/pull/40
 [#45]: https://github.com/partnernetsoftware/cx-pkgs/pull/45
+[#52]: https://github.com/partnernetsoftware/cx-pkgs/pull/52
 
 _Last verified against `main` and the open PRs: 2026-12-18._
