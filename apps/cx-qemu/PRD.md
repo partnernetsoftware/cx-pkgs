@@ -68,7 +68,9 @@ PR, so this stays a description of the system as it is, not a history.
   PCI host/ISA/PM bridges, ACPI tables via the fw_cfg loader, user-space I/O APIC, NVMe with
   MSI-X, display with EDID. Runs on KVM accel, WHP and soft (Linux through OVMF on all three);
   boots the minimal Windows 11 image to the desktop on KVM accel and on WHP ([#84]). On WHP the
-  guest is told the APIC timer always runs (CPUID leaf 6), which the Windows HAL needs.
+  guest is told the APIC timer always runs (CPUID leaf 6), which the Windows HAL needs. `--smp N`
+  (1..8, KVM accel, [#84]): vCPUs take turns on one host thread, one 1 ms tick each; MADT, DSDT and
+  fw_cfg carry the count; soft CPU and WHP keep one vCPU.
 - **arm64 virt** `vm.virt` + `vm.fdt` + `vm.pl011` (main): GICv3 layout, PL011 console and agent
   UART, PL031 RTC, PSCI, simple-framebuffer; SMP `--smp N` ([#57]). arm64 UEFI (AAVMF): V4, not
   started.
@@ -248,7 +250,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 
 | Feature | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ WHP on windows-2022 (backend from [#29], machine rebuilt on the UEFI PC in [#53]; job `whp` in [vm-kvm][vmkvm]) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 SMP `--smp 4` brings up 4 CPUs, vCPUs time-sliced on one host thread until cx has threads ([#57]; nested run by dispatch, nightly after merge) · ✅ HVF boots Ubuntu on M4 in 0.12 s ([#24]; [vm-kvm-arm64][vka] M4 job) · 🟡 VZ ([#34]) | 🟡 minimal Windows 11 image boots to the desktop on KVM accel via the cx UEFI PC (OVMF, ACPI, NVMe), guest agent ready on COM2 after 352 s; the same image on WHP (windows-2022 host), agent ready after 289 s ([#84]); Linux through the same UEFI PC runs on every PR ([#53]; Windows jobs by dispatch in [vm-kvm][vmkvm]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots macOS 26 headless on the M4 Pro, manual run 2026-12-18 ([#34]) | 🟡 Rosetta installed in the macOS arm64 guest ([#34]); no x86_64 job run yet |
+| Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ WHP on windows-2022 (backend from [#29], machine rebuilt on the UEFI PC in [#53]; job `whp` in [vm-kvm][vmkvm]) · 🟡 UEFI PC with `--smp 4`: Linux brings up 4 CPUs on KVM accel, vCPUs time-sliced on one host thread ([#84]; step in job `kvm-uefi`) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 SMP `--smp 4` brings up 4 CPUs, vCPUs time-sliced on one host thread until cx has threads ([#57]; nested run by dispatch, nightly after merge) · ✅ HVF boots Ubuntu on M4 in 0.12 s ([#24]; [vm-kvm-arm64][vka] M4 job) · 🟡 VZ ([#34]) | 🟡 minimal Windows 11 image boots to the desktop on KVM accel via the cx UEFI PC (OVMF, ACPI, NVMe), guest agent ready on COM2 after 352 s; the same image on WHP (windows-2022 host), agent ready after 289 s ([#84]); Linux through the same UEFI PC runs on every PR ([#53]; Windows jobs by dispatch in [vm-kvm][vmkvm]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots macOS 26 headless on the M4 Pro, manual run 2026-12-18 ([#34]) | 🟡 Rosetta installed in the macOS arm64 guest ([#34]); no x86_64 job run yet |
 | Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) · 🟡 block translator `vm.x86bt` on x86-64 hosts: Ubuntu kernel boot 145 s → 5.5 s, 26x ([#73], soft-cpu jobs in [vm-kvm][vmkvm]; arm64 hosts and arm64 guests still interpret) | ✅ vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel: `run --arch arm64 --accel soft` ([vm-kvm][vmkvm], [#39]); unit checks on 5 host types | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
 | Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | ⬜ cx-darwin arm64 | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 186/193 checks ([branch][cxdarwin]) |
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 UEFI PC: PS/2 keyboard + mouse, USB xHCI absolute tablet, `cx-qemu fw --mcp`; Linux-through-OVMF input e2e 18/18 + PS/2-only 17/17 on KVM accel and soft CPU (job kvm-fw-input); Windows 11 image on KVM accel driven end to end 12/12 (agent 307 s, notepad found via UIA, click by USB tablet, typing by PS/2 read back; dispatch job win-input, run 50316118285) ([#58]) | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
@@ -364,6 +366,7 @@ each stage.
 | arm64 MCP + VNC, nightly nested e2e | [#43] (merged) | Linux arm64 screen rows |
 | arm64 snapshot / fork (KVM accel) | [#54] (merged) | Linux arm64 snapshot |
 | arm64 SMP vCPUs | [#57] | Linux arm64 boot |
+| x86 SMP vCPUs on KVM accel (`fw --smp N`) | [#84] | Linux x64 boot |
 | cx-darwin (macOS programs on Linux) | [branch][cxdarwin] | cross-target user mode |
 | WHP accelerator + x86 PC and UEFI PC on WHP | [#53] (takes over [#29]) | Windows host |
 | Computer-use v2 | [#30] (merged) | computer-use row |
