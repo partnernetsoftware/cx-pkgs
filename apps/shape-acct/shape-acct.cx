@@ -1,0 +1,286 @@
+#pragma cx use net.httpd
+#pragma cx use sqlite.amalg
+#pragma cx use json.json
+#pragma cx use http.httpc
+#pragma cx use sysx.net
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+/* shape-acct.cx -- a consumer-shaped program: the module set of a small bookkeeping web app in ONE
+   executable (HTTP server, SQLite, JSON, TLS client, files), the shape of the acctbook project.
+   It exists so that a gap between what the modules need and what a cx backend or target provides
+   shows up in CI, not in a consumer's project: every module here passes its own test, and the
+   question this program answers is whether they still build and run together.
+   Build (SQLite is C, so the engine file is named on the command line):
+       cx build --via-tape apps/shape-acct/shape-acct.cx pkgs/sqlite/amalg/sqlite-cx.c -o shape-acct
+   Run: shape-acct DIR   (DIR: an existing scratch directory; a database and a report are written
+   there). One process, one thread, loopback only: the server is stepped by the same loop that
+   plays the browser. Prints one line per case and a last line
+       SHAPE_ACCT PASS pass=N fail=0
+   Cases: schema, POST JSON -> insert, UTF-8 memo round trip, GET -> SUM query -> JSON, 404,
+   bad JSON -> 400, constraint -> 409, report file written and read back, persistence across
+   reopen, TLS client against a closed port fails cleanly (the handshake itself is covered by
+   pkgs/http/check-https.cx; here the client only has to link and report an error). */
+
+static int sa_fail_n, sa_pass_n;
+static void sa_ok(int cond, const char *name) {
+    printf("%s shape_acct.%s\n", cond ? "ok" : "FAIL", name);
+    if (cond) sa_pass_n = sa_pass_n + 1; else sa_fail_n = sa_fail_n + 1;
+}
+static int sa_done(void) {
+    printf("SHAPE_ACCT %s pass=%d fail=%d\n", sa_fail_n ? "FAIL" : "PASS", sa_pass_n, sa_fail_n);
+    return sa_fail_n ? 1 : 0;
+}
+
+typedef struct { sq_db *db; int calls; } sa_app_t;
+
+static int sa_sql(sq_db *db, const char *sql) {
+    sq_stmt *st = 0;
+    long rc;
+    if (sq_prepare(db, sql, &st) != 0) return -1;
+    rc = sq_run(st);
+    sq_finalize(st);
+    return rc < 0 ? (int)rc : 0;
+}
+
+static int sa_reply(void *res, int status, js_val *v) {
+    static unsigned char out[4096];
+    long n = js_emit(v, out, sizeof out);
+    js_free(v);
+    if (n < 0) return -1;
+    (void)hs_res_status(res, status, 0);
+    (void)hs_res_header(res, "Content-Type", "application/json");
+    return hs_res_send(res, out, n) < 0 ? -1 : HS_HANDLED;
+}
+
+static int sa_error(void *res, int status, const char *why) {
+    js_val *o = js_mk_obj();
+    if (!o) return -1;
+    (void)js_obj_set(o, "error", js_mk_str(why, tx_len(why, 256)));
+    return sa_reply(res, status, o);
+}
+
+/* POST /entry {"acct": "...", "amount": N, "memo": "..."} -> {"id": rowid} */
+static int sa_post_entry(sa_app_t *a, void *req, void *res) {
+    char *body = 0, err[128];
+    long bl = 0;
+    js_val *doc, *acct, *amount, *memo, *o;
+    sq_stmt *st = 0;
+    long changed;
+    if (hs_req_body(req, &body, &bl, 4096) < 0) return sa_error(res, 400, "body");
+    doc = js_parse(body, bl, err, sizeof err);
+    if (body) mm_free(body);
+    if (!doc) return sa_error(res, 400, "json");
+    acct = js_get(doc, "acct"); amount = js_get(doc, "amount"); memo = js_get(doc, "memo");
+    if (js_kind(acct) != JS_STR || js_kind(amount) != JS_NUM || js_kind(memo) != JS_STR) {
+        js_free(doc);
+        return sa_error(res, 400, "fields");
+    }
+    if (sq_prepare(a->db, "INSERT INTO entry(acct, amount, memo) VALUES (?, ?, ?);", &st) != 0) {
+        js_free(doc);
+        return sa_error(res, 500, "prepare");
+    }
+    sq_bind_text(st, 1, js_str(acct), js_str_len(acct));
+    sq_bind_i64(st, 2, (long)js_num(amount));
+    sq_bind_text(st, 3, js_str(memo), js_str_len(memo));
+    changed = sq_run(st);
+    sq_finalize(st);
+    js_free(doc);
+    if (changed == SQ_E_CONSTRAINT) return sa_error(res, 409, "constraint");
+    if (changed != 1) return sa_error(res, 500, "insert");
+    o = js_mk_obj();
+    if (!o) return -1;
+    (void)js_obj_set(o, "id", js_mk_num((double)sq_last_rowid(a->db)));
+    return sa_reply(res, 201, o);
+}
+
+/* GET /balance/ACCT -> {"acct": "...", "balance": SUM, "entries": COUNT, "last_memo": "..."} */
+static int sa_get_balance(sa_app_t *a, const char *acct, void *res) {
+    sq_stmt *st = 0;
+    js_val *o;
+    long sum = 0, cnt = 0;
+    char memo[128];
+    memo[0] = 0;
+    if (sq_prepare(a->db, "SELECT coalesce(sum(amount), 0), count(*), "
+                          "(SELECT memo FROM entry WHERE acct = ?1 ORDER BY id DESC LIMIT 1) "
+                          "FROM entry WHERE acct = ?1;", &st) != 0) return sa_error(res, 500, "prepare");
+    sq_bind_text(st, 1, acct, tx_len(acct, 128));
+    if (sq_step(st) == 1) {
+        const char *m = sq_col_text(st, 2);
+        sum = sq_col_i64(st, 0);
+        cnt = sq_col_i64(st, 1);
+        if (m) (void)tx_snprintf(memo, sizeof memo, "%s", m);
+    }
+    sq_finalize(st);
+    o = js_mk_obj();
+    if (!o) return -1;
+    (void)js_obj_set(o, "acct", js_mk_str(acct, tx_len(acct, 128)));
+    (void)js_obj_set(o, "balance", js_mk_num((double)sum));
+    (void)js_obj_set(o, "entries", js_mk_num((double)cnt));
+    (void)js_obj_set(o, "last_memo", js_mk_str(memo, tx_len(memo, sizeof memo)));
+    return sa_reply(res, 200, o);
+}
+
+static int sa_handler(void *ud, void *req, void *res) {
+    sa_app_t *a = (sa_app_t *)ud;
+    const char *path = hs_req_path(req);
+    const char *method = hs_req_method(req);
+    a->calls = a->calls + 1;
+    if (tx_eqz(method, "POST") && tx_eqz(path, "/entry")) return sa_post_entry(a, req, res);
+    if (tx_eqz(method, "GET") && tx_find(path, tx_len(path, 512), "/balance/", 9) == 0)
+        return sa_get_balance(a, path + 9, res);
+    return HS_DEFAULT_404;
+}
+
+/* Length of one whole response at the start of BUF (headers + Content-Length body), or 0. */
+static long sa_resp_len(const char *buf, long n) {
+    long he = tx_find(buf, n, "\r\n\r\n", 4);
+    long cl = 0, p;
+    if (he < 0) return 0;
+    p = tx_find(buf, he, "Content-Length: ", 16);
+    if (p >= 0) {
+        long i = p + 16;
+        while (i < he && buf[i] >= '0' && buf[i] <= '9') { cl = cl * 10 + (buf[i] - '0'); i = i + 1; }
+    }
+    if (n < he + 4 + cl) return 0;
+    return he + 4 + cl;
+}
+
+/* One request on a fresh connection; the server is stepped here. Status code, or -1. The body is
+   copied to BODY (NUL-terminated). */
+static int sa_http(hs_server *srv, sa_app_t *a, const char *method, const char *path,
+                   const char *json, char *body, long cap) {
+    static char req[2048], buf[8192];
+    long n = 0, jl = json ? tx_len(json, 1024) : 0, end, he;
+    int fd, status = 0, i;
+    body[0] = 0;
+    if (tx_snprintf(req, sizeof req, "%s %s HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
+                    "Content-Type: application/json\r\nContent-Length: %ld\r\n\r\n%s",
+                    method, path, jl, json ? json : "") < 0) return -1;
+    fd = sy_tcp_connect(hs_port(srv));
+    if (fd < 0) return -1;
+    (void)sy_fd_nonblock(fd, 1);
+    if (sy_send_all(fd, req, tx_len(req, sizeof req)) < 0) { (void)sy_close(fd); return -1; }
+    end = sy_now_ms() + 5000;
+    buf[0] = 0;
+    while (sa_resp_len(buf, n) == 0) {
+        long r;
+        if (sy_now_ms() > end) { (void)sy_close(fd); return -1; }
+        (void)hs_step(srv, sa_handler, a, 10);
+        r = sy_recv(fd, buf + n, (long)sizeof buf - 1 - n);
+        if (r > 0) { n = n + r; buf[n] = 0; }
+        else if (r == 0 && sa_resp_len(buf, n) == 0) { (void)sy_close(fd); return -1; }
+    }
+    (void)sy_close(fd);
+    (void)hs_step(srv, sa_handler, a, 10);
+    if (n < 12) return -1;
+    for (i = 9; i < 12; i = i + 1) status = status * 10 + (buf[i] - '0');
+    he = tx_find(buf, n, "\r\n\r\n", 4);
+    (void)tx_snprintf(body, (size_t)cap, "%s", buf + he + 4);
+    return status;
+}
+
+int main(int argc, char **argv) {
+    const char *dir = argc > 1 ? argv[1] : ".";
+    const char *utf8 = "h\xc3\xa9llo \xe4\xb8\x96\xe7\x95\x8c";   /* 13 bytes */
+    static char dbpath[1024], report[1024], body[4096], post[512], why[256];
+    hs_server *srv = 0;
+    hs_config_t cfg;
+    sa_app_t app;
+    js_val *doc;
+    sq_stmt *st = 0;
+    unsigned char *file = 0;
+    HcReq treq;
+    HcResp tresp;
+    int64_t flen = 0;
+    int status, rc, fd, port;
+
+    if (tx_snprintf(dbpath, sizeof dbpath, "%s/shape-acct.db", dir) < 0 ||
+        tx_snprintf(report, sizeof report, "%s/shape-acct-report.json", dir) < 0) return 2;
+    remove(dbpath);
+    remove(report);
+    app.db = 0; app.calls = 0;
+
+    rc = sq_open(dbpath, SQ_READWRITE | SQ_CREATE, &app.db);
+    sa_ok(rc == 0 && app.db != 0, "db_open");
+    if (rc != 0 || !app.db) return sa_done();
+    sa_ok(sa_sql(app.db, "CREATE TABLE entry(id INTEGER PRIMARY KEY, acct TEXT NOT NULL, "
+                         "amount INTEGER NOT NULL CHECK (amount <> 0), memo TEXT NOT NULL);") == 0, "schema");
+
+    hs_config_init(&cfg);
+    cfg.serve_mode = HS_SERVE_INLINE;
+    rc = hs_listen_cfg(&srv, &cfg);
+    sa_ok(rc == 0 && srv != 0, "listen");
+    if (rc != 0 || !srv) return sa_done();
+
+    status = sa_http(srv, &app, "POST", "/entry", "{\"acct\":\"cash\",\"amount\":125,\"memo\":\"opening\"}", body, sizeof body);
+    doc = js_parse(body, tx_len(body, sizeof body), why, sizeof why);
+    sa_ok(status == 201 && doc && js_num(js_get(doc, "id")) == 1.0, "post_insert");
+    if (doc) js_free(doc);
+
+    (void)tx_snprintf(post, sizeof post, "{\"acct\":\"cash\",\"amount\":-25,\"memo\":\"%s\"}", utf8);
+    status = sa_http(srv, &app, "POST", "/entry", post, body, sizeof body);
+    sa_ok(status == 201, "post_utf8");
+    status = sa_http(srv, &app, "POST", "/entry", "{\"acct\":\"bank\",\"amount\":900,\"memo\":\"x\"}", body, sizeof body);
+    sa_ok(status == 201, "post_other_account");
+
+    status = sa_http(srv, &app, "GET", "/balance/cash", 0, body, sizeof body);
+    doc = js_parse(body, tx_len(body, sizeof body), why, sizeof why);
+    sa_ok(status == 200 && doc && js_num(js_get(doc, "balance")) == 100.0 &&
+          js_num(js_get(doc, "entries")) == 2.0, "get_balance_sum");
+    sa_ok(doc && js_kind(js_get(doc, "last_memo")) == JS_STR && js_str_len(js_get(doc, "last_memo")) == 13 &&
+          tx_eqz(js_str(js_get(doc, "last_memo")), utf8), "utf8_round_trip");
+    /* files: the reply goes to a report file and is read back */
+    rc = sy_write_file(report, body, (int64_t)tx_len(body, sizeof body), 0644);
+    sa_ok(rc >= 0, "report_write");
+    rc = sy_read_file(report, &file, &flen, 65536);
+    sa_ok(rc >= 0 && file && flen == (int64_t)tx_len(body, sizeof body) && memcmp(file, body, (size_t)flen) == 0, "report_read_back");
+    if (file) mm_free(file);
+    if (doc) js_free(doc);
+
+    status = sa_http(srv, &app, "GET", "/nothing", 0, body, sizeof body);
+    sa_ok(status == 404, "not_found");
+    status = sa_http(srv, &app, "POST", "/entry", "{\"acct\":", body, sizeof body);
+    sa_ok(status == 400, "bad_json_400");
+    status = sa_http(srv, &app, "POST", "/entry", "{\"acct\":\"cash\",\"amount\":0,\"memo\":\"zero\"}", body, sizeof body);
+    sa_ok(status == 409, "check_constraint_409");
+    sa_ok(app.calls == 7, "handler_calls");
+    sa_ok(hs_close(srv, 0) == 0, "server_close");
+
+    /* persistence: close, reopen read-only, count */
+    sa_ok(sq_close(app.db) == 0, "db_close");
+    app.db = 0;
+    rc = sq_open(dbpath, SQ_READONLY, &app.db);
+    sa_ok(rc == 0 && app.db != 0, "db_reopen_readonly");
+    if (rc == 0 && app.db) {
+        long rows = -1;
+        if (sq_prepare(app.db, "SELECT count(*) FROM entry;", &st) == 0) {
+            if (sq_step(st) == 1) rows = sq_col_i64(st, 0);
+            sq_finalize(st);
+        }
+        sa_ok(rows == 3, "persisted_rows");
+        sa_ok(sa_sql(app.db, "DELETE FROM entry;") < 0, "readonly_refuses_write");
+        (void)sq_close(app.db);
+    }
+
+    /* TLS client: a port nobody listens on; the call must return an error, not crash or hang */
+    fd = sy_tcp_listen(0, 1);
+    port = fd >= 0 ? sy_tcp_port(fd) : -1;
+    if (fd >= 0) (void)sy_close(fd);
+    sa_ok(port > 0, "free_port");
+    (void)tx_snprintf(post, sizeof post, "https://localhost:%d/rates", port);
+    why[0] = 0;
+    memset(&treq, 0, sizeof treq);
+    memset(&tresp, 0, sizeof tresp);
+    treq.method = "GET"; treq.url = post; treq.conn_ms = 2000; treq.hdr_ms = 2000;
+    rc = hc_do(&treq, &tresp, why, sizeof why);
+    sa_ok(rc != 0 && why[0] != 0, "tls_client_clean_failure");
+    hc_resp_free(&tresp);
+
+    remove(dbpath);
+    remove(report);
+    return sa_done();
+}
