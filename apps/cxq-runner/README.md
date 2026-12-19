@@ -164,6 +164,7 @@ cxq-runner pool --repo OWNER/NAME --token-file ~/.config/cxq-runner/token \
 - A slot whose job fails within 60 s (API, host or VM start error, e.g. the Mac's 2-VM limit) waits
   1, 2, 4, 8, then 16 minutes before it registers another runner; a longer job resets the wait.
 - A runner interrupted by SIGTERM/SIGINT after it started is removed from GitHub (404 = already gone).
+- A guest that hits its timeout is followed by a GET of its runner: not busy = it never took a job, an idle recycle (exit 0, not counted as failed in --health); busy or unknown = exit 124. Either way the runner is removed from GitHub, so no offline leftovers build up.
 - At most 2 `macos-vz` slots in all: Virtualization.framework runs at most two macOS guests at once
   (the macOS licence allows two extra instances per Mac); more is refused at start.
 - The image SHA-256 for the facts is computed once per golden image at pool start (a macOS image

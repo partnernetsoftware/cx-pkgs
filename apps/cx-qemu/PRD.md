@@ -59,7 +59,9 @@ PR, so this stays a description of the system as it is, not a history.
   soft-TLB lookups, block chaining, interpreter as fallback per instruction and as oracle; runs on
   x86_64 hosts (SysV and Win64 ABI probed at run time), other hosts interpret ([#73]: Ubuntu kernel
   boot 145 s -> 5.5 s); `vm.a64` arm64 CPU (EL0/EL1, VMSAv8-64) + `vm.gic3` ([#39]);
-  both guests on arm64 Linux and Windows hosts ([#61]). arm64 translator: not started.
+  both guests on arm64 Linux and Windows hosts ([#61]); `vm.a64bt` is the same kind of translator
+  for arm64 guests on x86_64 hosts, one block cache per mode (EL0, EL1 with SP_EL0 or SP_EL1,
+  with and without PAN) ([#94]: Ubuntu arm64 boot 40 s -> 7 s, guest uptime 18.6 s -> 1.7 s).
 
 ### Layer 2: machines and devices
 
@@ -90,8 +92,8 @@ PR, so this stays a description of the system as it is, not a history.
   programs on Linux with no VM: Mach-O loader + Darwin syscall/signal translation. osx/x86_64 on
   x86_64 hosts traps syscalls with SUD (222/231 checks in CI); osx/arm64 on arm64 hosts patches
   `svc #0x80` to `brk`; osx/arm64 on x86_64 hosts runs on the `vm.a64` soft CPU in user mode
-  (flat guest = host addresses, svc to a VBAR stub, 151/184 checks in CI, the rest mostly timeouts at
-  ~30 MIPS until the a64 block translator lands). Cheaper than plan V5 (tape-based xlate).
+  (flat guest = host addresses, svc to a VBAR stub, on the `vm.a64bt` block translator ([#94]): 179/184 checks
+  locally and a 30M-iteration loop in 0.5 s instead of 118 s; set `XNU_NOBT=1` for the interpreter). Cheaper than plan V5 (tape-based xlate).
 
 ### Layer 4: agent control (computer use)
 
@@ -104,7 +106,9 @@ PR, so this stays a description of the system as it is, not a history.
   the framebuffer into generations that every screen reader shares (screenshot mirror,
   `screen_diff`, `wait_for`, recorder: an idle screen costs no pixel read); `cqfpng.cx` is the
   screenshot encoder (the general PNG encoder stalled the vCPU 0.2 s a shot); `vmp_kick` ends the
-  vCPU's turn the moment a request or an agent reply arrives. Exact and on by default on KVM
+  vCPU's turn the moment a request or an agent reply arrives. The Linux guest agent talks over a
+  virtio console port (`vm.vcon`, `/dev/vport<N>p0`: whole buffers per exit) and falls back to
+  COM2. Exact and on by default on KVM
   accel; other accelerators and the soft CPU use the same code with full reads until their
   write logs are proven exact. `tests/bench-control.cx` measures every tool from the agent side.
 - **Guest agents** (same JSON-lines protocol): `cxqga` Linux (AT-SPI over `pkgs/dbus`, XTEST
@@ -153,7 +157,7 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | Rosetta / VZ+Rosetta | Apple's x86_64-to-arm64 translator; inside a macOS guest, or shared into an arm64 Linux guest by VZ (user mode only) |
 | in-guest x64 | x86_64 programs run by the guest OS's own emulation (Windows on arm64, Rosetta in macOS) |
 | soft | pure-cx software CPU (`vm.x86`, `vm.a64`): runs when no accelerator is available |
-| BT / block translator | the soft CPU turns a guest basic block into host machine code once, then reruns it (`vm.x86bt`); a kind of JIT |
+| BT / block translator | the soft CPU turns a guest basic block into host machine code once, then reruns it (`vm.x86bt`, `vm.a64bt`); a kind of JIT |
 | JIT | just-in-time compilation; also GitHub's "JIT runner config", a one-job runner registration token |
 | xlate | plan phase V5: guest user-mode code translated to cx tape |
 | TLB / iTLB | translation lookaside buffer: cache of guest virtual-to-physical page lookups (i = instruction fetch) |
@@ -174,6 +178,7 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | mirror | the server's RGBA copy of the screen, kept current by re-reading only written rows |
 | kick | ending the vCPU's turn early so the host can act (`vmp_kick`; SIGIO + `kvm_run.immediate_exit` on KVM accel) |
 | turn | one stretch of guest execution between two looks at host work (requests, input, waits) |
+| agent port | the virtio console port (`vm.vcon`, multiport, not a console) that carries the guest agent protocol; `/dev/vport<N>p0` in a Linux guest |
 | VMI | virtual machine introspection: reading guest OS structures from guest memory, without an agent |
 
 **Machines, firmware, devices**
@@ -282,16 +287,16 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | Feature | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
 | Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022 (backend from [#29], machine rebuilt on the UEFI PC in [#53]; job `whp` in [vm-kvm][vmkvm]) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 SMP `--smp 4` brings up 4 CPUs, vCPUs time-sliced on one host thread until cx has threads ([#57]; nested run by dispatch, nightly after merge) · ✅ HVF boots Ubuntu on M4 in 0.12 s ([#24]; [vm-kvm-arm64][vka] M4 job) · 🟡 VZ ([#34]) | 🟡 minimal Windows 11 image boots to the desktop on KVM accel via the cx UEFI PC (OVMF, ACPI, NVMe), guest agent ready on COM2 after 352 s; Linux through the same UEFI PC runs on every PR ([#53]; Windows jobs by dispatch in [vm-kvm][vmkvm]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots macOS 26 headless on the M4 Pro, manual run 2026-12-18 ([#34]) | 🟡 Rosetta installed in the macOS arm64 guest ([#34]); no x86_64 job run yet |
-| Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) · 🟡 block translator `vm.x86bt` on x86-64 hosts: Ubuntu kernel boot 145 s → 5.5 s, 26x ([#73], soft-cpu jobs in [vm-kvm][vmkvm]; arm64 hosts and arm64 guests still interpret) | ✅ vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel: `run --arch arm64 --accel soft` ([vm-kvm][vmkvm], [#39]); unit checks on 5 host types | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
-| Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | 🟡 cx-darwin: on Linux arm64 by svc patching, 219/229 checks (CI); on Linux x86_64 on the vm.a64 soft CPU, 151/184 checks (CI) ([#64]) | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 222/231 checks (CI) ([#64]) |
+| Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) · 🟡 block translator `vm.x86bt` on x86-64 hosts: Ubuntu kernel boot 145 s → 5.5 s, 26x ([#73], soft-cpu jobs in [vm-kvm][vmkvm]; arm64 hosts and arm64 guests still interpret) | ✅ vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel: `run --arch arm64 --accel soft` ([vm-kvm][vmkvm], [#39]); unit checks on 5 host types · 🟡 block translator `vm.a64bt` on x86-64 hosts: Ubuntu arm64 boot 40 s → 7 s ([#94]; other hosts interpret) | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
+| Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | 🟡 cx-darwin: on Linux arm64 by svc patching, 219/229 checks (CI); on Linux x86_64 on the vm.a64 soft CPU with the `vm.a64bt` translator, 179/184 checks (local; CI pending) ([#64]) | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 222/231 checks (CI) ([#64]) |
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 UEFI PC: PS/2 keyboard + mouse, USB xHCI absolute tablet, `cx-qemu fw --mcp`; Linux-through-OVMF input e2e 18/18 + PS/2-only 17/17 on KVM accel and soft CPU (job kvm-fw-input); Windows 11 image on KVM accel driven end to end 12/12 (agent 307 s, notepad found via UIA, click by USB tablet, typing by PS/2 read back; dispatch job win-input, run 50316118285) ([#58]) | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
 | Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent in the VM: tree, find, invoke, set_value/get_value on TextEdit; Accessibility granted with no owner input; schema check covers qax ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
 | Computer-use v2 (Unicode, clipboard, drag, recording) | ✅ desktop e2e on KVM accel ([#30]; kvm desktop A1 in [vm-kvm][vmkvm]) | 🟡 v1 tools green on arm64; v2 tools not exercised there yet ([#30], [#43]) | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); MCP tools in a Windows VM on the UEFI PC (`cx-qemu fw --mcp`): status, screenshot, a11y_tree/find, spawn, click, type green on KVM accel (win-input, [#58]); v2 extras not yet run in the VM | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | 🟡 all v2 tools in the VM: Chinese/emoji typing and paste (CGEvent Unicode), clipboard round trip, drag, holds, key_down/up, screen_diff, screen_stable, recording ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
-| Control fast path (below the guest OS) | 🟡 F1-F3 on KVM accel: fast screenshot encoder, dirty-page log for screenshot / `screen_diff` / `wait_for`, event-driven turns; mirror check and `bench-control` in the kvm desktop job ([FASTPATH.md](FASTPATH.md)) | ⬜ encoder only (shared code); dirty log and kicks not wired to `vm.virt` | ⬜ | ⬜ | ⬜ | ⬜ |
+| Control fast path (below the guest OS) | 🟡 F1-F3 on KVM accel: fast screenshot encoder, dirty-page log for screenshot / `screen_diff` / `wait_for`, event-driven turns; F4 guest agent over a virtio console port (`vm.vcon`, any accelerator); mirror check and `bench-control` in the kvm desktop job ([FASTPATH.md](FASTPATH.md)) | ⬜ encoder only (shared code); dirty log and kicks not wired to `vm.virt` | ⬜ | ⬜ | ⬜ | ⬜ |
 | Monitors: plug, unplug, resize (virtio-gpu) | 🟡 `--gpu N`, `displays` / `set_display`, e2e on KVM accel ([#52]) | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
 | Low-latency agent stream (CXQS push) | 🟡 `mcp --stream`, frames + input over unix/tcp ([#52]) | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 `cx-qemu fw --vnc` / `--web` ([#58]) | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
-| Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) · 🟡 soft CPU: snapshot 259 ms, fork 373 ms vs 143 s boot; copy-on-write fork disks ([#55], [SNAPSHOTS.md](SNAPSHOTS.md)) | 🟡 KVM accel: snapshot 246 ms, fork 292 ms, 17/17 nested on M4 ([#54] merged; dispatch run green, nightly on main pending) · 🟡 soft CPU (vm.virtsoft): snapshot 282 ms, fork 284 ms vs 29 s boot, CoW fork disks ([#55]) | 🟡 UEFI PC: `fw --snapshot/--restore`, NVMe CoW fork disks; Linux through OVMF on soft CPU: fork restored in 39 ms vs 155 s boot ([#86]); Windows image fork not measured yet | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]); fork timing not measured yet | 🟡 same VM as macOS arm64 |
+| Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) · 🟡 soft CPU: snapshot 259 ms, fork 373 ms vs 143 s boot; copy-on-write fork disks ([#55], [SNAPSHOTS.md](SNAPSHOTS.md)) | 🟡 KVM accel: snapshot 246 ms, fork 292 ms, 17/17 nested on M4 ([#54] merged; dispatch run green, nightly on main pending) · 🟡 soft CPU (vm.virtsoft): snapshot 282 ms, fork 284 ms vs 29 s boot, CoW fork disks ([#55]) | 🟡 UEFI PC: `fw --snapshot/--restore`, NVMe CoW fork disks; Linux through OVMF on soft CPU: fork restored in 39 ms vs 155 s boot ([#86]); PS/2 and the USB tablet (vm.xhci snap, check-xhci 146) are part of the snapshot ([#58] follow-up); Windows image fork not measured yet | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]); fork timing not measured yet | 🟡 same VM as macOS arm64 |
 | Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | 🟡 APFS clone of a UTM bundle; `reset_password` makes a per-clone admin (password only in the host-side guest.secret), root agent for exec; image archived on the owner's disk ([#34]) | 🟡 same image as macOS arm64 |
 | One-job GitHub runner | ✅ selftest on main ([vm-kvm][cxqr]) + e2e in a private test repo ([#45]) | 🟡 VZ guest selftest green on the M4 Pro (DHCP, Rosetta x86_64, HTTPS, runner binary) + pool mode ([#78]); HVF board merged ([#24]) | 🟡 runner image ([#75]): Hyper-V self test (cxq-wrinit markers, git, pwsh, fork guard, power-off); no job run yet | 🟡 runner image builds ([#75]); boot unverified | 🟡 macOS runner image ([#72]); not registered yet | 🟡 one-job VM runner online on cx from the M4 Pro pool (macOS 26 guest, Rosetta; [#78], image [#72]); no cx job routed to it yet |
 
@@ -311,7 +316,7 @@ Owner rule: use the accelerator when present, always keep the soft path.
 
 | Host \ Guest | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| **Linux x64** | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | ✅ soft, boots Ubuntu arm64 ([vm-kvm][vmkvm], [#39]) | 🟡 KVM accel, UEFI PC boots the Windows image to the desktop ([#53]; dispatch jobs in [vm-kvm][vmkvm]) · ⬜ soft (UEFI PC boots Linux on soft; Windows not tried) | ⬜ soft | ✖ full OS · 🟡 cx-darwin user mode on the vm.a64 soft CPU, 151/184 (CI) ([#64]) | ✖ full OS · 🟡 cx-darwin user mode, 222/231 (CI) ([#64]) |
+| **Linux x64** | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | ✅ soft, boots Ubuntu arm64 ([vm-kvm][vmkvm], [#39]) | 🟡 KVM accel, UEFI PC boots the Windows image to the desktop ([#53]; dispatch jobs in [vm-kvm][vmkvm]) · ⬜ soft (UEFI PC boots Linux on soft; Windows not tried) | ⬜ soft | ✖ full OS · 🟡 cx-darwin user mode on the vm.a64 soft CPU, 179/184 (local; CI pending) ([#64]) | ✖ full OS · 🟡 cx-darwin user mode, 222/231 (CI) ([#64]) |
 | **Linux arm64** | 🟡 soft (unit checks on ubuntu-24.04-arm; no boot run here) · ⬜ xlate | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka]) · 🟡 soft ([#39]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ KVM accel · ⬜ soft | ✖ full OS · 🟡 cx-darwin user mode, svc patching, 219/229 (CI) ([#64]) | ✖ full OS · ⬜ cx-darwin needs vm.x86 user mode |
 | **Win x64** | 🟡 WHP + user-space PIC/PIT/APIC/I-O APIC (backend from [#29], machine in [#53]; job `whp`) · ✅ soft, boots Linux on windows-2022 ([vm-kvm][vmkvm]) | 🟡 soft (unit checks on windows-2022, [#39]; no boot run here) | ⬜ WHP · ⬜ soft | ⬜ soft | ✖ | ✖ |
 | **Win arm64** | 🟡 soft (unit checks on windows-11-arm) · ⬜ xlate | ⬜ WHP arm64 · 🟡 soft ([#39]; unit checks only here) | ⬜ in-guest x64 · ⬜ soft | ⬜ WHP arm64 · ⬜ soft | ✖ | ✖ |
@@ -409,6 +414,7 @@ each stage.
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
 | Software CPU block translator (x86-64 guest on x86-64 hosts) | [#73] | soft CPU row, speed |
+| Software CPU block translator (arm64 guest on x86-64 hosts) | [#94] | soft CPU row, speed |
 | Windows images | [#40] (merged); runner variant [#75] | Windows image row; runner row |
 | UEFI PC (OVMF, PCI, ACPI, NVMe, display) | [#53] | Win x64 boot |
 | UEFI PC input + MCP (PS/2, USB xHCI tablet, `fw --mcp/--vnc`) | [#58] | Win x64 KVM control, VNC, computer-use |
@@ -431,6 +437,7 @@ each stage.
 [#57]: https://github.com/partnernetsoftware/cx-pkgs/pull/57
 [#61]: https://github.com/partnernetsoftware/cx-pkgs/pull/61
 [#73]: https://github.com/partnernetsoftware/cx-pkgs/pull/73
+[#94]: https://github.com/partnernetsoftware/cx-pkgs/pull/94
 [#64]: https://github.com/partnernetsoftware/cx-pkgs/pull/64
 [wga]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/win-guest-agent.yml?query=branch%3Amain
 [#15]: https://github.com/partnernetsoftware/cx-pkgs/pull/15

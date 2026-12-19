@@ -14,7 +14,7 @@ cx-qemu mcp --restore DIR --disk F.img       # fork: disk = a private full copy 
 cx-qemu run --restore DIR ...                # the same without MCP
 
 # the UEFI PC (Windows guests): saved when the guest agent says it is ready on COM2
-cx-qemu fw --firmware OVMF.fd --nvme win.img --no-usb ... --com2-expect '{"event":"ready"}' --snapshot DIR
+cx-qemu fw --firmware OVMF.fd --nvme win.img ... --com2-expect '{"event":"ready"}' --snapshot DIR
 cx-qemu fw --restore DIR --firmware OVMF.fd                  # fork: NVMe disks = temporary CoW overlays
 cx-qemu fw --restore DIR --firmware OVMF.fd --overlay F      # overlays kept as F-0.ovl, F-1.ovl ...
 ```
@@ -47,7 +47,7 @@ Records of the x86_64 PC (vm.pc `vmp_snapshot`):
 | `APPX` | the app's own set-up (cx-qemu: disk present, read-only; `cx-qemu fw`: memory, screen, NVMe disks) |
 | `PCFW` | UEFI PC platform (vm.pcfw, through the machine's `ext_save`/`ext_load`): RTC registers, periodic-interrupt and PM-timer phase (host times kept relative), ACPI PM block, display mode registers, fw_cfg cursor, firmware image checksum |
 | `PS2K` | the i8042 keyboard controller with its PS/2 keyboard and mouse (vm.i8042 `i8_dev`) |
-| `PCIB` | the PCI bus (vm.pci `pci_bus_snap`): CONFIG_ADDRESS, each function's 256 configuration bytes and its device model's own state (`pci_dev.snap`; NVMe: controller registers, queue pointers, MSI-X table and pending bits). A function with a register model but no `snap` makes the snapshot fail rather than lose state (today the xHCI tablet: snapshot with `--no-usb`) |
+| `PCIB` | the PCI bus (vm.pci `pci_bus_snap`): CONFIG_ADDRESS, each function's 256 configuration bytes and its device model's own state (`pci_dev.snap`; NVMe: controller registers, queue pointers, MSI-X table and pending bits; xHCI: registers, ring cursors, slots and endpoints, tablet state, report queue, MFINDEX age. A function with a register model but no `snap` makes the snapshot fail rather than lose state) |
 
 The arm64 virt machine (vm.virt `vma_snapshot`, PR #54) uses the same directory layout and
 records `CONF ACCL UAR0 UAR1 RTC1 AGIN VIOn FBUF APPX`; `ACCL` is an opaque blob from the
