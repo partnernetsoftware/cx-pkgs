@@ -17,6 +17,7 @@ cross-target testing. Features earn their place by serving those scenarios.
   This file does not repeat the plan; it holds **how the system is built now** (section 0) and
   **where each target stands now** (sections 3-4).
 - Agent contract for computer use: [COMPUTER-USE.md](COMPUTER-USE.md).
+- Control fast path (measured costs, techniques F1-F9, targets): [FASTPATH.md](FASTPATH.md).
 
 ## 0. Architecture (living: upsert in the PR that changes it)
 
@@ -93,6 +94,14 @@ PR, so this stays a description of the system as it is, not a history.
   CPU): framebuffer capture, virtio/PS/2/xHCI input injection, timed input scripts `cqcu.cx`
   (main); live screen `pkgs/rfb` VNC server + browser viewer, `cqscreen.cx` (main); RFB client for
   Apple's VZ VNC `rfb.client` (main); multi-monitor + low-latency binary stream `cqstream.cx` ([#52]).
+- **Control fast path** ([FASTPATH.md](FASTPATH.md)): the control layer takes from the hypervisor
+  what it already knows instead of asking the guest OS. `cqdirty.cx` turns the dirty-page log of
+  the framebuffer into generations that every screen reader shares (screenshot mirror,
+  `screen_diff`, `wait_for`, recorder: an idle screen costs no pixel read); `cqfpng.cx` is the
+  screenshot encoder (the general PNG encoder stalled the vCPU 0.2 s a shot); `vmp_kick` ends the
+  vCPU's turn the moment a request or an agent reply arrives. Exact and on by default on KVM
+  accel; other accelerators and the soft CPU use the same code with full reads until their
+  write logs are proven exact. `tests/bench-control.cx` measures every tool from the agent side.
 - **Guest agents** (same JSON-lines protocol): `cxqga` Linux (AT-SPI over `pkgs/dbus`, XTEST
   Unicode typing `qinput.cx`), `cxqga-win` (UIA over raw COM, `pkgs/win`), `cxqga-mac` (AX,
   `qax.cx`, `qmin.cx`) (main). **One accessibility schema** for all three:
@@ -149,6 +158,16 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | irqchip | the interrupt controllers of a machine as the hypervisor emulates them itself; without one, cx-qemu runs them in user space (`vm.pcdev`) |
 | CR8 | x86_64 control register holding the task priority: interrupts at or below it wait; the same value as the LAPIC's priority register |
 | kicker | host thread that stops a WHP vCPU every millisecond so the run loop can serve timers and host I/O |
+
+**Control fast path**
+| Term | Meaning |
+|---|---|
+| dirty-page log | the hypervisor's record of which guest memory pages were written since it was last read (KVM accel: `KVM_GET_DIRTY_LOG`); read-and-clear |
+| generation (cqdirty) | a counter stamped on each framebuffer page when it is written, so several readers can each ask "what changed since I last looked" |
+| mirror | the server's RGBA copy of the screen, kept current by re-reading only written rows |
+| kick | ending the vCPU's turn early so the host can act (`vmp_kick`; SIGIO + `kvm_run.immediate_exit` on KVM accel) |
+| turn | one stretch of guest execution between two looks at host work (requests, input, waits) |
+| VMI | virtual machine introspection: reading guest OS structures from guest memory, without an agent |
 
 **Machines, firmware, devices**
 | Term | Meaning |
@@ -253,6 +272,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 UEFI PC: PS/2 keyboard + mouse, USB xHCI absolute tablet, `cx-qemu fw --mcp`; Linux-through-OVMF input e2e 18/18 + PS/2-only 17/17 on KVM accel and soft CPU (job kvm-fw-input); Windows 11 image on KVM accel driven end to end 12/12 (agent 307 s, notepad found via UIA, click by USB tablet, typing by PS/2 read back; dispatch job win-input, run 50316118285) ([#58]) | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
 | Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent in the VM: tree, find, invoke, set_value/get_value on TextEdit; Accessibility granted with no owner input; schema check covers qax ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
 | Computer-use v2 (Unicode, clipboard, drag, recording) | 🟡 [#30] merged; its KVM-accel desktop e2e passed on the PR, main run pending ([vm-kvm][vmkvm]) | 🟡 v1 tools green on arm64; v2 tools not exercised there yet ([#30], [#43]) | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); MCP tools in a Windows VM on the UEFI PC (`cx-qemu fw --mcp`): status, screenshot, a11y_tree/find, spawn, click, type green on KVM accel (win-input, [#58]); v2 extras not yet run in the VM | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | 🟡 all v2 tools in the VM: Chinese/emoji typing and paste (CGEvent Unicode), clipboard round trip, drag, holds, key_down/up, screen_diff, screen_stable, recording ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
+| Control fast path (below the guest OS) | 🟡 F1-F3 on KVM accel: fast screenshot encoder, dirty-page log for screenshot / `screen_diff` / `wait_for`, event-driven turns; mirror check and `bench-control` in the kvm desktop job ([FASTPATH.md](FASTPATH.md)) | ⬜ encoder only (shared code); dirty log and kicks not wired to `vm.virt` | ⬜ | ⬜ | ⬜ | ⬜ |
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 `cx-qemu fw --vnc` / `--web` ([#58]) | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
 | Snapshot / fast fork | ✅ snapshot 259 ms, fork 129 ms on KVM accel ([#28]) · 🟡 soft CPU: snapshot 259 ms, fork 373 ms vs 143 s boot; copy-on-write fork disks ([#55], [SNAPSHOTS.md](SNAPSHOTS.md)) | 🟡 KVM accel: snapshot 246 ms, fork 292 ms, 17/17 nested on M4 ([#54] merged; dispatch run green, nightly on main pending) · 🟡 soft CPU (vm.virtsoft): snapshot 282 ms, fork 284 ms vs 29 s boot, CoW fork disks ([#55]) | ⬜ UEFI PC state (after [#53]) | ⬜ | 🟡 VZ save/restore, APFS clone ([#34]); fork timing not measured yet | 🟡 same VM as macOS arm64 |
 | Reusable image | ✅ cached noble rootfs ([#19]) | 🟡 CI-built kernel + initramfs ([#26]) | ✅ [#40] merged; Hyper-V first boot 16/16 (dispatch job, release `winimg-x64-20261218-50251831946` in [cxq-images][cxqimg]) | 🟡 builds ([#40]); boot unverified | 🟡 APFS clone of a UTM bundle; `reset_password` makes a per-clone admin (password only in the host-side guest.secret), root agent for exec; image archived on the owner's disk ([#34]) | 🟡 same image as macOS arm64 |
@@ -366,6 +386,7 @@ each stage.
 | cx-darwin (macOS programs on Linux) | [branch][cxdarwin] | cross-target user mode |
 | WHP accelerator + x86 PC and UEFI PC on WHP | [#53] (takes over [#29]) | Windows host |
 | Computer-use v2 | [#30] (merged) | computer-use row |
+| Control fast path | branch `claude/project-thread-5yyxpt` | control fast path row, [FASTPATH.md](FASTPATH.md) |
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
 | Software CPU block translator (x86-64 guest on x86-64 hosts) | [#73] | soft CPU row, speed |
