@@ -54,7 +54,8 @@ at a time and rebuilt after each merge. The two generated ones are no longer com
 |---|---|---|
 | `docs/api/**` | `tools/gen-api-docs.cx -- --write` | not committed (`.gitignore`). CI runs `--write` on every change to prove the generator works; openc99 `docs-sync.yml` generates the published copy from cx-pkgs main |
 | `facts/ci-test-ledger.tsv` | `tools/check-ci-ledger.cx -- --write` | not committed. CI writes it for the PR tree and for the base tree, then runs `--base` on the two, so a lost test still fails |
-| `index.tsv` | by hand (sha256 and version per file) | still committed; rebase by taking main's copy and redoing your own rows |
+| `apps/cx-qemu/PRD.md` | `tools/gen-prd.cx -- --write` from `apps/cx-qemu/prd/` (one file per section, one file per matrix cell) | not committed (`.gitignore`). CI runs `--write` on every change, so a malformed fragment fails; edit the fragments, never PRD.md |
+| `index.tsv` | version, tier, deps, desc by hand; sha256 column by `tools/gen-index.cx -- --write` | still committed (it is the registry). After a rebase conflict take either side, then run `gen-index.cx -- --write`: the sha256 of every row is recomputed from the files, nothing to redo by hand |
 | `facts/test-replacements.tsv`, `facts/apps-case-known-break.tsv`, `facts/ci-ledger-moves.tsv` | by hand, appended | still committed; append-only, re-add your rows last on rebase |
 
 Rules:
@@ -65,8 +66,9 @@ Rules:
 2. A changed or removed CI step or run line is a ledger key change: add a row to
    `facts/ci-ledger-moves.tsv`, then check locally with the base ledger generated from
    `git archive $(git merge-base origin/main HEAD)` (the CI step shows the exact commands).
-3. `apps/cx-qemu/PRD.md` is a coupled file: each PR updates its own matrix cells there. Keep
-   one cell per line so two PRs touch different lines, and on a rebase take main's copy and
-   redo only your own cells.
+3. `apps/cx-qemu/PRD.md` is generated from `apps/cx-qemu/prd/`: each PR edits only the fragment
+   files of its own sections and matrix cells (`prd/NNN-table/RRR-row/<column>.md`), so two PRs
+   conflict only on the very same cell. Preview with `cx tools/gen-prd.cx -- --write`; the layout
+   is in the header of `tools/gen-prd.cx`.
 4. Keep workflow step bodies short: put the logic in a `.cx` tool or script under the app, so two
    PRs to one workflow file touch different files.

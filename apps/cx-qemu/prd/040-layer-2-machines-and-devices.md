@@ -1,0 +1,17 @@
+### Layer 2: machines and devices
+
+- **x86 PC, direct Linux boot** `vm.pc` + `vm.pcboot` + `vm.pcdev` (main): bzImage + initrd, 8259,
+  8254, xAPIC, UART (`vm.uart`).
+- **x86 PC, UEFI** `vm.pcfw` + `vm.pci` + `vm.acpi` + `vm.fwcfg` + `vm.nvme` ([#53]): stock OVMF,
+  PCI host/ISA/PM bridges, ACPI tables via the fw_cfg loader, user-space I/O APIC, NVMe with
+  MSI-X, display with EDID. Runs on KVM accel, WHP and soft (Linux through OVMF on all three);
+  boots the minimal Windows 11 image to the desktop on KVM accel and on WHP ([#84]). On WHP the
+  guest is told the APIC timer always runs (CPUID leaf 6), which the Windows HAL needs. `--smp N`
+  (1..8, KVM accel, [#84]): vCPUs take turns on one host thread, one 1 ms tick each; MADT, DSDT and
+  fw_cfg carry the count; soft CPU and WHP keep one vCPU; snapshots refuse more than one.
+- **arm64 virt** `vm.virt` + `vm.fdt` + `vm.pl011` (main): GICv3 layout, PL011 console and agent
+  UART, PL031 RTC, PSCI, simple-framebuffer; SMP `--smp N` ([#57]). arm64 UEFI (AAVMF): V4, not
+  started.
+- **Devices**: virtio-mmio `vm.virtio`, `vm.vblk` (CoW overlay in [#55]), `vm.vnet`,
+  `vm.vinput` (main); `vm.vgpu` virtio-gpu with hot-plug monitors ([#52]); `vm.i8042` PS/2 and
+  `vm.xhci` USB tablet for firmware guests ([#58]).
