@@ -29,7 +29,11 @@
  *   drag / key_down / key_up / release_all / cursor_position (timed input scripts, apps/cx-qemu/
  *   cqcu.cx), type with any Unicode and clipboard_get / clipboard_set (guest agent), record_start /
  *   record_stop (frames + input log on the host). The agent-facing contract: COMPUTER-USE.md.
+ *   displays / set_display and screenshot display=N: monitors on a virtio-gpu (cx-qemu --gpu N,
+ *   pkgs/vm/vgpu.cx); the screen is then the guest's scanout resource (all monitors).
+ *   With cx-qemu --stream, the agent stream (apps/cx-qemu/cqstream.cx) is served from this loop.
  *
+ *   void cqm_set_gpu(vgpu_dev *g)  before cqm_serve: the virtio-gpu whose outputs are the screen
  *   int cqm_serve(vmp_pc *pc, int serial_fd, vin_dev *kbd, vin_dev *tab)
  *                until standard input closes; 0 or -errno (KBD/TAB may be 0: no input tools)
  *   int cqm_serve_mach(cqm_mach *mc, int serial_fd, vin_dev *kbd, vin_dev *tab)
@@ -42,6 +46,7 @@
 #pragma cx use cqfpng
 #pragma cx use cqdirty
 #pragma cx use vm.vinput
+#pragma cx use vm.vgpu
 #pragma cx use sys.fs
 #pragma cx use sys.io
 #pragma cx use sys.time
@@ -51,6 +56,7 @@
 #pragma cx use mem.heap
 #pragma cx use cqscreen
 #pragma cx use cqcu
+#pragma cx use cqstream
 
 /* The machine the server drives. The adapter fills fb/fb_w/fb_h once and keeps exits/why current
    (run updates them); RUN returns 0 when MS passed with the guest still runnable, > 0 when the
@@ -193,6 +199,12 @@ typedef struct cqm_state {
     vin_dev *kbd, *tab;
     unsigned char *base; /* screen_diff baseline (RGBA of the whole screen), 0 = none */
     unsigned char *grab; /* scratch screen copy */
+    long grab_cap;
+    uint32_t base_w, base_h;
+    vgpu_dev *gpu;       /* --gpu: virtio-gpu outputs, 0 = linear framebuffer only */
+    long gpu_seen;
+    int on_gpu;          /* the screen is the virtio-gpu scanout (cqm_screen) */
+    uint32_t sw, sh;     /* screen size (cqm_screen) */
     cqm_pend pend[CQM_PENDING];
 } cqm_state;
 
@@ -238,10 +250,11 @@ static const char cqm_tools_json[] =
     "{\"tools\":["
     "{\"name\":\"screenshot\",\"description\":\"PNG of the guest screen (host framebuffer copy; works at any boot stage) "
     "with the pointer drawn in (cursor=false: without). Optional region x,y,w,h and scale (0.1..1) or max_width shrink it; "
-    "coordinates for click etc. stay screen pixels: screen = region origin + image pixel / scale. Sets the screen_diff baseline.\","
+    "coordinates for click etc. stay screen pixels: screen = region origin + image pixel / scale. display=N: only monitor N "
+    "(see displays; its region of the screen). Sets the screen_diff baseline.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},"
     "\"w\":{\"type\":\"number\"},\"h\":{\"type\":\"number\"},\"scale\":{\"type\":\"number\"},\"max_width\":{\"type\":\"number\"},"
-    "\"cursor\":{\"type\":\"boolean\"}}}},"
+    "\"cursor\":{\"type\":\"boolean\"},\"display\":{\"type\":\"number\"}}}},"
     "{\"name\":\"screen_diff\",\"description\":\"What changed on screen since the last screenshot or screen_diff: changed "
     "rectangles (screen pixels) and the share of changed 16x16 tiles; image=true adds a PNG of the changed area. Cheap: use it "
     "instead of a full screenshot to see whether an action did something. keep=true leaves the baseline as it was.\","
@@ -336,6 +349,13 @@ static const char cqm_tools_json[] =
     "{\"name\":\"snapshot\",\"description\":\"Save the whole machine (CPU, devices, memory, screen, disk) into directory path; "
     "the VM keeps running. Start forks from it with cx-qemu mcp --restore path.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},"
+    "{\"name\":\"displays\",\"description\":\"Monitors: each one's size and place on the screen (all monitors form one "
+    "screen; every x,y is a screen pixel), and the mode the host offers. Needs cx-qemu --gpu N for more than one.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+    "{\"name\":\"set_display\",\"description\":\"Plug, unplug or resize monitor display (0..N-1 of --gpu N): width x height, "
+    "enabled (default true). The guest agent then applies it (xrandr: monitors left to right); call displays afterwards.\","
+    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"display\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},"
+    "\"height\":{\"type\":\"number\"},\"enabled\":{\"type\":\"boolean\"}},\"required\":[\"display\"]}},"
     "{\"name\":\"status\",\"description\":\"VM state: running or stopped, exits, agent, screen size.\","
     "\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}"
     "]}";
@@ -384,9 +404,26 @@ static cqm_pend *cqm_agent_call(const char *rid, int kind, cqm_sb *b, long tmo_m
     return p;
 }
 
+/* The screen the tools see: with --gpu and the guest showing something on output 0, the whole
+   virtio-gpu scanout resource (X puts every monitor on one big screen); otherwise the linear
+   framebuffer. Sets cqm_s.sw/sh/on_gpu; 0 or -ENODEV. The pointer (tablet) spans this screen too. */
+static int cqm_screen(void) {
+    int rect[6];
+    if (cqm_s.gpu && vgp_rect(cqm_s.gpu, 0, rect) == 1) {
+        cqm_s.sw = (uint32_t)rect[4];
+        cqm_s.sh = (uint32_t)rect[5];
+        cqm_s.on_gpu = 1;
+        return 0;
+    }
+    cqm_s.on_gpu = 0;
+    cqm_s.sw = cqm_s.pc->fb ? cqm_s.pc->fb_w : 0;
+    cqm_s.sh = cqm_s.pc->fb ? cqm_s.pc->fb_h : 0;
+    return cqm_s.pc->fb ? 0 : -ENODEV;
+}
+
 /* 1 when the machine's write log of the screen is exact (page bits): rows nobody wrote may be
    skipped. Not on machines without the hooks. */
-static int cqm_exact(void) { return !cqm_s.no_bits && cqm_s.pc->fb_dirty_bits != 0 && cqm_s.pc->fb_rgba_rows != 0; }
+static int cqm_exact(void) { return !cqm_s.on_gpu && !cqm_s.no_bits && cqm_s.pc->fb_dirty_bits != 0 && cqm_s.pc->fb_rgba_rows != 0; }
 
 static int cqm_check_mirror;
 static long cqm_mirror_grabs, cqm_mirror_bad;
@@ -398,13 +435,19 @@ static long cqm_mirror_grabs, cqm_mirror_bad;
    without the hook) any change marks all rows. */
 static unsigned long cqm_pull(void) {
     cqm_mach *pc = cqm_s.pc;
-    if (!pc->fb) return 0;
-    if (cqm_s.cqd_w != (int)pc->fb_w || cqm_s.cqd_h != (int)pc->fb_h) {
-        if (cqd_init((int)pc->fb_w, (int)pc->fb_h, (long)pc->fb_w * 4) < 0) return 0;
-        cqm_s.cqd_w = (int)pc->fb_w;
-        cqm_s.cqd_h = (int)pc->fb_h;
+    if (cqm_screen() < 0) return 0;
+    if (cqm_s.cqd_w != (int)cqm_s.sw || cqm_s.cqd_h != (int)cqm_s.sh) {
+        if (cqd_init((int)cqm_s.sw, (int)cqm_s.sh, (long)cqm_s.sw * 4) < 0) return 0;
+        cqm_s.cqd_w = (int)cqm_s.sw;
+        cqm_s.cqd_h = (int)cqm_s.sh;
         cqm_s.grab_since = 0;
         cqm_s.base_since = 0;
+    }
+    if (cqm_s.on_gpu) { /* the virtio-gpu counts flushes and mode changes, not pages: any change marks every row */
+        long c = vgp_changes(cqm_s.gpu);
+        if (c != cqm_s.gpu_seen) cqd_feed_all();
+        cqm_s.gpu_seen = c;
+        return cqd_gen();
     }
     if (cqm_exact()) {
         long words = cqd_words() + 1; /* the machine rounds its framebuffer up (to 64 KiB): room for those pages */
@@ -440,18 +483,20 @@ static int cqm_grab(void) {
     long n;
     unsigned long g;
     int r, y0, y1;
-    if (!pc->fb) return -ENODEV;
-    n = (long)pc->fb_w * pc->fb_h * 4;
+    if (cqm_screen() < 0) return -ENODEV;
+    n = (long)cqm_s.sw * cqm_s.sh * 4;
     g = cqm_pull();
-    if (!cqm_s.grab) {
+    if (n > cqm_s.grab_cap) { /* the first grab, or the screen grew */
+        if (cqm_s.grab) mm_free(cqm_s.grab);
         cqm_s.grab = (unsigned char *)mm_alloc(n);
+        cqm_s.grab_cap = cqm_s.grab ? n : 0;
         cqm_s.grab_since = 0;
     }
     if (!cqm_s.grab) return -ENOMEM;
     /* only an exact log (page bits) lets rows be skipped; a change counter is a hint for waits,
        not a promise that nothing else was written */
     if (g == 0 || cqm_s.grab_since == 0 || !cqm_exact()) {
-        r = pc->fb_rgba(pc, cqm_s.grab);
+        r = cqm_s.on_gpu ? vgp_res_rgba(cqm_s.gpu, 0, cqm_s.grab) : pc->fb_rgba(pc, cqm_s.grab);
         cqm_s.grab_since = r == 0 ? g : 0;
         cqm_s.grab_full = 1;
         cqm_s.touch_y0 = cqm_s.touch_y1 = 0;
@@ -480,7 +525,7 @@ static int cqm_grab(void) {
 /* The host drew over rows [y0, y1) of cqm_s.grab (the pointer): read them again next time. */
 static void cqm_grab_touched(int y0, int y1) {
     if (y0 < 0) y0 = 0;
-    if (y1 > (int)cqm_s.pc->fb_h) y1 = (int)cqm_s.pc->fb_h;
+    if (y1 > (int)cqm_s.sh) y1 = (int)cqm_s.sh;
     if (y0 >= y1) return;
     if (cqm_s.touch_y1 > cqm_s.touch_y0) {
         if (cqm_s.touch_y0 < y0) y0 = cqm_s.touch_y0;
@@ -493,10 +538,16 @@ static void cqm_grab_touched(int y0, int y1) {
 /* Make the current cqm_s.grab the screen_diff baseline. With an exact write log only the rows
    written since the last baseline are copied: the others are equal already. */
 static void cqm_set_base(void) {
-    long n = (long)cqm_s.pc->fb_w * cqm_s.pc->fb_h * 4, row = (long)cqm_s.pc->fb_w * 4;
+    long n = (long)cqm_s.sw * cqm_s.sh * 4, row = (long)cqm_s.sw * 4;
     int fresh = 0, y0 = 0, y1 = 0;
+    if (cqm_s.base && (cqm_s.base_w != cqm_s.sw || cqm_s.base_h != cqm_s.sh)) {
+        mm_free(cqm_s.base); /* the screen changed size: the old baseline means nothing */
+        cqm_s.base = 0;
+    }
     if (!cqm_s.base) {
         cqm_s.base = (unsigned char *)mm_alloc(n);
+        cqm_s.base_w = cqm_s.sw;
+        cqm_s.base_h = cqm_s.sh;
         fresh = 1;
     }
     if (!cqm_s.base || !cqm_s.grab) return;
@@ -509,7 +560,7 @@ static void cqm_set_base(void) {
    since the baseline are compared (the others are equal: see cqm_set_base). */
 static int cqm_diff_base(int tile, cqu_rect *rr, int max, long *tiles) {
     static unsigned char rows[2100]; /* 8192 / 4 tile rows at most */
-    int w = (int)cqm_s.pc->fb_w, h = (int)cqm_s.pc->fb_h, gh = (h + tile - 1) / tile, ty;
+    int w = (int)cqm_s.sw, h = (int)cqm_s.sh, gh = (h + tile - 1) / tile, ty;
     if (cqm_s.grab_full || cqm_s.base_since == 0 || cqm_s.grab_since == 0 || gh > (int)sizeof rows)
         return cqu_diff(cqm_s.base, cqm_s.grab, w, h, tile, rr, max, tiles);
     for (ty = 0; ty < gh; ty++) {
@@ -534,11 +585,11 @@ static int cqm_region(js_val *args, int *x, int *y, int *w, int *h) {
     if (have == 0) {
         *x = 0;
         *y = 0;
-        *w = (int)pc->fb_w;
-        *h = (int)pc->fb_h;
+        *w = (int)cqm_s.sw;
+        *h = (int)cqm_s.sh;
         return 0;
     }
-    if (have != 4 || v[0] < 0 || v[1] < 0 || v[2] < 1 || v[3] < 1 || v[0] + v[2] > (long)pc->fb_w || v[1] + v[3] > (long)pc->fb_h)
+    if (have != 4 || v[0] < 0 || v[1] < 0 || v[2] < 1 || v[3] < 1 || v[0] + v[2] > (long)cqm_s.sw || v[1] + v[3] > (long)cqm_s.sh)
         return -EINVAL;
     *x = (int)v[0];
     *y = (int)v[1];
@@ -577,13 +628,25 @@ static void cqm_tool_screenshot(const char *rid, js_val *args) {
     long px, py;
     char t[256];
     unsigned char *img;
-    if (!pc->fb) {
+    if (cqm_screen() < 0) {
         cqm_reply_text(rid, "no framebuffer (start cx-qemu with --fb WxH)", 44, 1);
         return;
     }
     if (cqm_region(args, &x, &y, &w, &h) < 0) {
         cqm_reply_text(rid, "region: give all of x, y, w, h, inside the screen", 49, 1);
         return;
+    }
+    if (js_kind(js_get(args, "display")) == JS_NUM && js_kind(js_get(args, "x")) != JS_NUM) {
+        int di = (int)js_num(js_get(args, "display")), rect[6];
+        if (cqm_s.on_gpu && vgp_rect(cqm_s.gpu, di, rect) == 1 && rect[0] + rect[2] <= (int)cqm_s.sw && rect[1] + rect[3] <= (int)cqm_s.sh) {
+            x = rect[0];
+            y = rect[1];
+            w = rect[2];
+            h = rect[3];
+        } else if (di != 0) {
+            cqm_reply_text(rid, "display: no such monitor showing (see displays)", 47, 1);
+            return;
+        }
     }
     if (js_kind(js_get(args, "scale")) == JS_NUM) sc = js_num(js_get(args, "scale"));
     if (js_kind(js_get(args, "max_width")) == JS_NUM) {
@@ -603,7 +666,7 @@ static void cqm_tool_screenshot(const char *rid, js_val *args) {
     cqm_set_base();
     cqu_pointer(&px, &py, 0);
     if (cur && px >= 0) {
-        cqu_cursor(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, (int)px, (int)py);
+        cqu_cursor(cqm_s.grab, (int)cqm_s.sw, (int)cqm_s.sh, (int)px, (int)py);
         cqm_grab_touched((int)py, (int)py + 32);
     }
     ow = (int)(w * sc + 0.5);
@@ -613,19 +676,19 @@ static void cqm_tool_screenshot(const char *rid, js_val *args) {
     if (ow > w) ow = w;
     if (oh > h) oh = h;
     img = cqm_s.grab;
-    if (x != 0 || y != 0 || w != (int)pc->fb_w || h != (int)pc->fb_h || ow != w || oh != h) {
+    if (x != 0 || y != 0 || w != (int)cqm_s.sw || h != (int)cqm_s.sh || ow != w || oh != h) {
         img = (unsigned char *)mm_alloc((long)ow * oh * 4);
-        if (!img || cqu_crop_scale(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, x, y, w, h, ow, oh, img) < 0) {
+        if (!img || cqu_crop_scale(cqm_s.grab, (int)cqm_s.sw, (int)cqm_s.sh, x, y, w, h, ow, oh, img) < 0) {
             if (img) mm_free(img);
             cqm_reply_text(rid, "out of memory", 13, 1);
             return;
         }
     }
     if (img == cqm_s.grab)
-        snprintf(t, sizeof t, "%ux%u screen, pixel coordinates from the top left; pointer at (%ld,%ld)", pc->fb_w, pc->fb_h, px, py);
+        snprintf(t, sizeof t, "%ux%u screen, pixel coordinates from the top left; pointer at (%ld,%ld)", cqm_s.sw, cqm_s.sh, px, py);
     else
         snprintf(t, sizeof t, "%dx%d image of the region [%d,%d %dx%d] of the %ux%u screen, scale %.3f: screen x = %d + image x / %.3f, "
-                 "screen y = %d + image y / %.3f; pointer at (%ld,%ld)", ow, oh, x, y, w, h, pc->fb_w, pc->fb_h, (double)ow / w, x,
+                 "screen y = %d + image y / %.3f; pointer at (%ld,%ld)", ow, oh, x, y, w, h, cqm_s.sw, cqm_s.sh, (double)ow / w, x,
                  (double)ow / w, y, (double)oh / h, px, py);
     cqm_reply_png(rid, img, ow, oh, t);
     if (img != cqm_s.grab) mm_free(img);
@@ -637,7 +700,7 @@ static void cqm_tool_diff(const char *rid, js_val *args) {
     long tiles = 0, total;
     int n, i, tile = 16, keep = js_bool(js_get(args, "keep")), had;
     cqm_sb b;
-    if (!pc->fb) {
+    if (cqm_screen() < 0) {
         cqm_reply_text(rid, "no framebuffer (start cx-qemu with --fb WxH)", 44, 1);
         return;
     }
@@ -654,7 +717,7 @@ static void cqm_tool_diff(const char *rid, js_val *args) {
         return;
     }
     n = cqm_diff_base(tile, rr, 16, &tiles);
-    total = (long)((pc->fb_w + tile - 1) / tile) * ((pc->fb_h + tile - 1) / tile);
+    total = (long)((cqm_s.sw + tile - 1) / tile) * ((cqm_s.sh + tile - 1) / tile);
     memset(&b, 0, sizeof b);
     if (n <= 0) cqm_puts(&b, "no change");
     else {
@@ -675,7 +738,7 @@ static void cqm_tool_diff(const char *rid, js_val *args) {
         w = x1 - x0;
         h = y1 - y0;
         img = (unsigned char *)mm_alloc((long)w * h * 4);
-        if (img && cqu_crop_scale(cqm_s.grab, (int)pc->fb_w, (int)pc->fb_h, x0, y0, w, h, w, h, img) == 0) {
+        if (img && cqu_crop_scale(cqm_s.grab, (int)cqm_s.sw, (int)cqm_s.sh, x0, y0, w, h, w, h, img) == 0) {
             char t[96];
             snprintf(t, sizeof t, "\nimage: the changed area [%d,%d %dx%d]", x0, y0, w, h);
             cqm_puts(&b, t);
@@ -762,13 +825,15 @@ static void cqm_tool_write(const char *rid, js_val *args) {
 /* region hash of the current screen for P (0 when the screen cannot be read) */
 static unsigned long cqm_region_hash(cqm_pend *p) {
     if (cqm_grab() < 0) return 0;
-    return cqu_hash(cqm_s.grab, (int)cqm_s.pc->fb_w, (int)cqm_s.pc->fb_h, p->rx, p->ry, p->rw, p->rh);
+    return cqu_hash(cqm_s.grab, (int)cqm_s.sw, (int)cqm_s.sh, p->rx, p->ry, p->rw, p->rh);
 }
 
 static int cqm_wait_met(cqm_pend *p) {
     if (p->wkind == 1) return cqm_s.agent_ready;
     if (p->wkind == 2 && p->rw == 0) {
-        if (cqm_pull() == 0) return 0;
+        unsigned long g = cqm_pull();
+        if (g == 0) return 0;
+        if (g < p->since) return 1; /* the screen changed size (set_display): the tracker restarted */
         return cqd_pages_since(p->since) > 0;
     }
     if (p->wkind == 2 || p->wkind == 4) {
@@ -807,7 +872,7 @@ static void cqm_tool_wait(const char *rid, js_val *args) {
         cqm_reply_text(rid, "condition must be agent, screen, screen_stable or serial (serial needs text, under 256 bytes)", 93, 1);
         return;
     }
-    if ((k == 2 || k == 4) && !cqm_s.pc->fb) {
+    if ((k == 2 || k == 4) && cqm_screen() < 0) {
         cqm_reply_text(rid, "no framebuffer", 14, 1);
         return;
     }
@@ -851,7 +916,7 @@ static void cqm_tool_status(const char *rid) {
     cqm_mach *pc = cqm_s.pc;
     int k = snprintf(t, sizeof t, "state=%s%s exits=%ld agent=%s screen=%ux%u serial_bytes=%ld input_delivered=%ld/%ld queued=%d/%d",
                      cqm_s.stopped ? "stopped:" : "running", cqm_s.stopped ? pc->why : "", pc->exits,
-                     cqm_s.agent_ready ? "ready" : "not-ready", pc->fb ? pc->fb_w : 0, pc->fb ? pc->fb_h : 0, cqm_s.serial_total,
+                     cqm_s.agent_ready ? "ready" : "not-ready", cqm_s.sw, cqm_s.sh, cqm_s.serial_total,
                      cqm_s.kbd ? cqm_s.kbd->delivered : 0, cqm_s.tab ? cqm_s.tab->delivered : 0,
                      cqm_s.kbd ? cqm_s.kbd->qn : 0, cqm_s.tab ? cqm_s.tab->qn : 0);
     cqm_reply_text(rid, t, k, 0);
@@ -864,7 +929,7 @@ static int cqm_xy2(js_val *args, const char *kx, const char *ky, long *x, long *
     if (js_kind(js_get(args, kx)) != JS_NUM || js_kind(js_get(args, ky)) != JS_NUM) return -EINVAL;
     *x = (long)js_num(js_get(args, kx));
     *y = (long)js_num(js_get(args, ky));
-    if (!pc->fb || *x < 0 || *y < 0 || *x >= (long)pc->fb_w || *y >= (long)pc->fb_h) return -ERANGE;
+    if (cqm_screen() < 0 || *x < 0 || *y < 0 || *x >= (long)cqm_s.sw || *y >= (long)cqm_s.sh) return -ERANGE;
     return 0;
 }
 
@@ -873,7 +938,7 @@ static int cqm_xy(js_val *args, long *x, long *y) { return cqm_xy2(args, "x", "y
 static void cqm_input_err(const char *rid, int r, const char *what) {
     char t[200];
     int k;
-    if (r == -ERANGE) k = snprintf(t, sizeof t, "%s: x, y outside the %ux%u screen", what, cqm_s.pc->fb_w, cqm_s.pc->fb_h);
+    if (r == -ERANGE) k = snprintf(t, sizeof t, "%s: x, y outside the %ux%u screen", what, cqm_s.sw, cqm_s.sh);
     else if (r == -ENOSPC) k = snprintf(t, sizeof t, "%s: input queue full, retry after a moment", what);
     else if (r == -ENODEV) k = snprintf(t, sizeof t, "%s: no virtio keyboard/tablet (start cx-qemu with --fb)", what);
     else k = snprintf(t, sizeof t, "%s: bad arguments (see tools/list for the schema)", what);
@@ -1042,7 +1107,7 @@ static void cqm_tool_drag(const char *rid, js_val *args) {
             }
             px[np] = (long)js_num(js_at(e, 0));
             py[np] = (long)js_num(js_at(e, 1));
-            if (px[np] < 0 || py[np] < 0 || px[np] >= (long)cqm_s.pc->fb_w || py[np] >= (long)cqm_s.pc->fb_h) r = -ERANGE;
+            if (px[np] < 0 || py[np] < 0 || px[np] >= (long)cqm_s.sw || py[np] >= (long)cqm_s.sh) r = -ERANGE;
             np++;
         }
     } else if (r == 0) {
@@ -1166,6 +1231,55 @@ static void cqm_tool_cursor(const char *rid) {
     for (i = 0; i < n && k < (int)sizeof t - 16; i++) k += snprintf(t + k, sizeof t - (size_t)k, " %d", held[i]);
     if (n == 0) k += snprintf(t + k, sizeof t - (size_t)k, " none");
     cqm_reply_text(rid, t, k, 0);
+}
+
+static void cqm_tool_displays(const char *rid) {
+    cqm_sb b;
+    char t[200];
+    int i, rect[6], ow, oh, on;
+    memset(&b, 0, sizeof b);
+    if (cqm_screen() < 0) {
+        cqm_reply_text(rid, "no screen (start cx-qemu with --fb WxH, and --gpu N for monitors)", 65, 1);
+        return;
+    }
+    snprintf(t, sizeof t, "screen %ux%u (%s); every x,y is a screen pixel", cqm_s.sw, cqm_s.sh,
+             cqm_s.on_gpu ? "virtio-gpu, all monitors" : "linear framebuffer, fixed size");
+    cqm_puts(&b, t);
+    for (i = 0; cqm_s.gpu && i < cqm_s.gpu->nout; i++) {
+        on = vgp_offered(cqm_s.gpu, i, &ow, &oh);
+        if (vgp_rect(cqm_s.gpu, i, rect) == 1)
+            snprintf(t, sizeof t, "\ndisplay %d: %dx%d at %d,%d; host offers %dx%d%s", i, rect[2], rect[3], rect[0], rect[1], ow, oh,
+                     on ? "" : " (unplugged)");
+        else
+            snprintf(t, sizeof t, "\ndisplay %d: off; host offers %dx%d%s", i, ow, oh, on ? "" : " (unplugged)");
+        cqm_puts(&b, t);
+    }
+    if (!cqm_s.gpu) {
+        snprintf(t, sizeof t, "\ndisplay 0: %ux%u at 0,0", cqm_s.sw, cqm_s.sh);
+        cqm_puts(&b, t);
+    }
+    cqm_reply_text(rid, b.p ? b.p : "", b.n, b.oom);
+    cqm_sb_free(&b);
+}
+
+static void cqm_agent_fwd(const char *rid, const char *op, js_val *args, const char *const *keys, int kind);
+
+static void cqm_tool_set_display(const char *rid, js_val *args) {
+    int i = (int)js_num(js_get(args, "display")), en = 1, w, h, r;
+    if (js_kind(js_get(args, "enabled")) == JS_BOOL) en = js_bool(js_get(args, "enabled"));
+    if (!cqm_s.gpu) {
+        cqm_reply_text(rid, "set_display needs cx-qemu --gpu N", 33, 1);
+        return;
+    }
+    vgp_offered(cqm_s.gpu, i, &w, &h);
+    if (js_kind(js_get(args, "width")) == JS_NUM) w = (int)js_num(js_get(args, "width"));
+    if (js_kind(js_get(args, "height")) == JS_NUM) h = (int)js_num(js_get(args, "height"));
+    r = js_kind(js_get(args, "display")) == JS_NUM ? vgp_set_output(cqm_s.gpu, i, (uint32_t)w, (uint32_t)h, en) : -EINVAL;
+    if (r < 0) {
+        cqm_reply_text(rid, "set_display: display must be 0..N-1, width/height 64..16384", 59, 1);
+        return;
+    }
+    cqm_agent_fwd(rid, "display_sync", args, 0, 8); /* the agent answers with what it applied */
 }
 
 /* Forward a tool to the guest agent as OP with the string keys of ARGS (KEYS) copied over. */
@@ -1351,7 +1465,7 @@ static void cqm_a11y_reply(cqm_pend *p, js_val *m) {
         if (ptr) {
             vin_dev *t = cqm_s.tab;
             int btn = !strcmp(ptr, "right_click") ? VIN_BTN_RIGHT : VIN_BTN_LEFT, cnt = !strcmp(ptr, "double_click") ? 2 : 1, k;
-            r = !t ? -ENODEV : js_len(bv) == 4 ? vin_move(t, x, y, cqm_s.pc->fb_w, cqm_s.pc->fb_h) : -EINVAL;
+            r = !t ? -ENODEV : js_len(bv) == 4 ? vin_move(t, x, y, cqm_s.sw, cqm_s.sh) : -EINVAL;
             if (r == 0) cqu_pointer_note(x, y);
             for (k = 0; r == 0 && k < cnt; k++) {
                 r = vin_button(t, btn, 1);
@@ -1505,6 +1619,8 @@ static void cqm_call(const char *rid, js_val *params) {
     else if (!strcmp(name, "serial_log")) cqm_tool_serial(rid, args);
     else if (!strcmp(name, "status")) cqm_tool_status(rid);
     else if (!strcmp(name, "snapshot")) cqm_tool_snapshot(rid, args);
+    else if (!strcmp(name, "displays")) cqm_tool_displays(rid);
+    else if (!strcmp(name, "set_display")) cqm_tool_set_display(rid, args);
     else if (!strcmp(name, "click")) cqm_tool_click(rid, args);
     else if (!strcmp(name, "move")) cqm_tool_move(rid, args);
     else if (!strcmp(name, "mouse_down") || !strcmp(name, "mouse_up")) cqm_tool_button(rid, args, name[6] == 'd');
@@ -1738,6 +1854,32 @@ static void cqm_timeouts(void) {
     }
 }
 
+/* the agent stream (cqstream.cx, cx-qemu --stream): its input goes through the same timed input
+   queue as the tools (so held keys and the pointer stay one state), and due clients get the
+   changed part of the screen */
+static void cqm_stream(void) {
+    cqst_ev ev[64];
+    int n = cqst_service(ev, 64), i;
+    long px, py;
+    for (i = 0; i < n; i++) {
+        cqst_ev *e = &ev[i];
+        if (e->kind == CQST_EV_KEY) cqu_in_key(0, e->a, e->b);
+        else if (e->kind == CQST_EV_BUTTON) cqu_in_btn(0, e->a, e->b);
+        else if (e->kind == CQST_EV_WHEEL) cqu_in_wheel(0, e->a, e->b);
+        else if (e->kind == CQST_EV_MOVE && cqm_s.sw > 0) {
+            int x = e->a < 0 ? 0 : e->a >= (int)cqm_s.sw ? (int)cqm_s.sw - 1 : e->a;
+            int y = e->b < 0 ? 0 : e->b >= (int)cqm_s.sh ? (int)cqm_s.sh - 1 : e->b;
+            cqu_in_move(0, x, y);
+        }
+    }
+    if (cqst_due() && cqm_grab() == 0) {
+        cqu_pointer(&px, &py, 0);
+        cqst_frame(cqm_s.grab, (int)cqm_s.sw, (int)cqm_s.sh, px, py);
+    }
+}
+
+void cqm_set_gpu(vgpu_dev *g) { cqm_s.gpu = g; }
+
 /* ---- the x86_64 PC adapter ---- */
 static cqm_mach cqm_pcm;
 
@@ -1764,6 +1906,30 @@ static void cqm_pc_kick(cqm_mach *mc) {
 }
 static int cqm_pc_kick_on_fd(cqm_mach *mc, int fd) { return vmp_kick_on_fd((vmp_pc *)mc->m, fd); }
 
+/* the agent stream (cqstream.cx, cx-qemu --stream): its input goes through the same timed input
+   queue as the tools (so held keys and the pointer stay one state), and due clients get the
+   changed part of the screen */
+static void cqm_stream(void) {
+    cqst_ev ev[64];
+    int n = cqst_service(ev, 64), i;
+    long px, py;
+    for (i = 0; i < n; i++) {
+        cqst_ev *e = &ev[i];
+        if (e->kind == CQST_EV_KEY) cqu_in_key(0, e->a, e->b);
+        else if (e->kind == CQST_EV_BUTTON) cqu_in_btn(0, e->a, e->b);
+        else if (e->kind == CQST_EV_WHEEL) cqu_in_wheel(0, e->a, e->b);
+        else if (e->kind == CQST_EV_MOVE && cqm_s.sw > 0) {
+            int x = e->a < 0 ? 0 : e->a >= (int)cqm_s.sw ? (int)cqm_s.sw - 1 : e->a;
+            int y = e->b < 0 ? 0 : e->b >= (int)cqm_s.sh ? (int)cqm_s.sh - 1 : e->b;
+            cqu_in_move(0, x, y);
+        }
+    }
+    if (cqst_due() && cqm_grab() == 0) {
+        cqu_pointer(&px, &py, 0);
+        cqst_frame(cqm_s.grab, (int)cqm_s.sw, (int)cqm_s.sh, px, py);
+    }
+}
+
 /* Hand due input steps to the guest. The first event after a pause goes at once; a burst keeps
    the pace the guest was tuned for (one batch per 20 ms: its evdev clients buffer 64 events and
    drop the rest), however short the turns are. */
@@ -1773,7 +1939,8 @@ static void cqm_input_turn(vin_dev *kbd, vin_dev *tab) {
     int had;
     if (cqm_s.in_at && now - cqm_s.in_at < 20000000) return;
     had = (kbd && kbd->qn > 0) || (tab && tab->qn > 0);
-    cqu_in_tick(kbd, tab, cqm_s.pc->fb_w, cqm_s.pc->fb_h);
+    cqm_screen(); /* the pointer spans the screen the tools see (virtio-gpu: its scanout) */
+    cqu_in_tick(kbd, tab, cqm_s.sw, cqm_s.sh);
     if (kbd) vin_flush(kbd);
     if (tab) vin_flush(tab);
     if (had || cqu_in_done() != before) cqm_s.in_at = now;
@@ -1785,7 +1952,9 @@ int cqm_serve_mach(cqm_mach *mc, int serial_fd, vin_dev *kbd, vin_dev *tab) {
     static char inbuf[65536];
     if (!mc || !mc->run || !mc->serial_take || !mc->agent_send || !mc->set_agent_sink || !mc->fb_rgba || !mc->fb_dirty)
         return -EINVAL;
+    vgpu_dev *gpu = cqm_s.gpu; /* cqm_set_gpu comes first */
     memset(&cqm_s, 0, sizeof cqm_s);
+    cqm_s.gpu = gpu;
     cqm_s.pc = mc;
     cqm_s.kbd = kbd;
     cqm_s.tab = tab;
@@ -1804,6 +1973,7 @@ int cqm_serve_mach(cqm_mach *mc, int serial_fd, vin_dev *kbd, vin_dev *tab) {
         /* a wait on the screen, or input steps not yet due: look again soon (a turn that finds
            nothing to do costs one KVM_RUN exit) */
         if (cqm_s.screen_waits > 0 || cqu_in_last() != cqu_in_done()) turn = 2;
+        if (turn > 5 && cqst_clients() > 0) turn = 5; /* shorter turns while a stream client watches */
         if (!cqm_s.stopped) {
             r = mc->run(mc, turn);
             if (r < 0) return r;
@@ -1817,10 +1987,11 @@ int cqm_serve_mach(cqm_mach *mc, int serial_fd, vin_dev *kbd, vin_dev *tab) {
         cqm_serial_drain();
         cqs_step(0);   /* live screen viewers (cqscreen), when --vnc / --web is on */
         cqm_input_turn(kbd, tab);
+        if (cqst_on()) cqm_stream();
         if (cqu_rec_due() && cqm_grab() == 0) {
             /* with an exact write log an untouched screen is not even hashed */
             if (cqm_s.grab_full || cqm_s.rec_since == 0 || cqd_pages_since(cqm_s.rec_since) > 0)
-                cqu_rec_frame(cqm_s.grab, (int)mc->fb_w, (int)mc->fb_h);
+                cqu_rec_frame(cqm_s.grab, (int)cqm_s.sw, (int)cqm_s.sh);
             cqm_s.rec_since = cqm_s.grab_since;
         }
         cqm_lines(&cqm_s.agent, cqm_agent_line);
