@@ -34,10 +34,11 @@ Store: `--root DIR`, else `$CX_CTR_ROOT`, else `/var/lib/cx-ctr` (root) or
 | Layers | gzip and plain tar; ustar, pax (`path`, `linkpath`, `size`, ids, `mtime`), GNU long names, base-256 sizes; whiteouts and opaque directories (applied before the layer's own entries); hard links, symlinks; devices and FIFOs as root; owners as root; uncompressed `diff_id` checked; zstd layers refused by name |
 | Path safety | every archive path and link is resolved inside the image root (`..` and absolute symlinks cannot leave it) |
 | Runtime | user (rootless: container uid 0 = the caller), mount, pid, uts, ipc, cgroup namespaces; network namespace with `--net none` (loopback up); overlay root (image tree never written, writes go to `containers/<id>/upper`); `/proc`, `/dev` (tmpfs + host null/zero/full/random/urandom/tty, devpts, shm), `/sys` (sysfs or read-only bind), cgroup2 at `/sys/fs/cgroup` (own cgroup as root); `/etc/hostname`, `/etc/hosts`, `/etc/resolv.conf`; `pivot_root`; entrypoint/cmd/env/workdir from the image config with overrides; exit status passed through (128+N for signal N) |
+| Hardening | just before exec: capability bounding set cut to the container default (CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, SETGID, SETUID, SETPCAP, NET_BIND_SERVICE, NET_RAW, SYS_CHROOT, MKNOD, AUDIT_WRITE, SETFCAP), `no_new_privs`, and a seccomp denylist (`ctr.ctsec`; x86_64 and arm64): module loading, kexec, reboot, swap, mount family, setns/unshare, clone with namespace flags (clone3 answers ENOSYS), bpf, perf_event_open, userfaultfd, keyctl, clock setting, ptrace-adjacent `process_vm_*`, and more answer EPERM; `--privileged` turns all of it off |
 | cgroups v2 | `--memory`, `--pids`, `--cpus` in `cx-ctr/<id>` under the unified hierarchy; refused (not ignored) when the hierarchy is not writable or a controller is missing |
 | Hosts | builds for all six targets; pull and the store are portable; `run` needs a Linux kernel and says so elsewhere |
 
-Not yet (next C1/C3 steps): seccomp and capability drop for rootful containers; `--user`;
+Not yet (next C1/C3 steps): `--user`;
 subordinate uid ranges for rootless (`/etc/subuid`); `-p` port publishing and a bridge/user-mode
 network (cx-qemu's `vm.unet` is the candidate); `-v` bind mounts; `exec`, `logs`, detached runs;
 `build`; image push; zstd.

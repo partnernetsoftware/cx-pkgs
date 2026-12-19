@@ -1,0 +1,191 @@
+#pragma cx module ctsec
+#pragma cx use sys.syscall
+#pragma cx use sys.sysinfo
+/* ctr.ctsec -- what a container's process may do once it is inside: a capability bounding set
+ * cut to the usual container default, no_new_privs, and a seccomp filter that refuses the
+ * calls a workload has no business making (module loading, mounting, namespace creation,
+ * clock setting, bpf, kernel keyrings, ...). Written from capabilities(7), prctl(2),
+ * seccomp(2) and the classic BPF description in the kernel's seccomp documentation; no
+ * third-party code.
+ *
+ * The filter is a denylist over seccomp_data: an architecture check (a mismatch kills the
+ * process), then one comparison per refused call number, each answering EPERM; clone() with any
+ * namespace flag answers EPERM, clone3() answers ENOSYS (its flags sit behind a pointer, so
+ * libc falls back to clone). On x86_64 the x32 call range answers ENOSYS (otherwise it would
+ * bypass the list). Everything else is allowed.
+ *
+ *   int ct_sec_caps_drop(void)      cut the bounding set to CT_SEC_KEEP_CAPS      0 or -errno
+ *   int ct_sec_filter_load(void)    no_new_privs + the seccomp filter             0 or -errno
+ *   long ct_sec_build(arch, insns, cap)   the filter program for ARCH, its length; for tests
+ *   int ct_sec_apply(void)          both, caps first                              0 or -errno
+ *
+ * Linux x86_64 and arm64 only; -ENOSYS elsewhere. */
+
+enum {
+    CT_SEC_PRCTL_X86_64 = 157,
+    CT_SEC_PRCTL_ARM64 = 167,
+    CT_SEC_PR_CAPBSET_READ = 23,
+    CT_SEC_PR_CAPBSET_DROP = 24,
+    CT_SEC_PR_SET_NO_NEW_PRIVS = 38,
+    CT_SEC_PR_SET_SECCOMP = 22,
+    CT_SEC_MODE_FILTER = 2,
+    CT_SEC_MAX_INSNS = 256,
+    CT_SEC_AUDIT_X86_64 = 0xC000003E,
+    CT_SEC_AUDIT_ARM64 = 0xC00000B7,
+    CT_SEC_RET_ALLOW = 0x7fff0000,
+    CT_SEC_RET_KILL = 0x80000000,
+    CT_SEC_RET_EPERM = 0x00050001,
+    CT_SEC_RET_ENOSYS = 0x00050026,
+    /* CLONE_NEWNS | NEWCGROUP | NEWUTS | NEWIPC | NEWUSER | NEWPID | NEWNET | NEWTIME(low half is 0) */
+    CT_SEC_CLONE_NS = 0x7E020000
+};
+
+typedef struct {
+    unsigned short code;
+    unsigned char jt, jf;
+    unsigned int k;
+} ct_sec_insn_t;
+
+typedef struct {
+    unsigned short len;
+    unsigned short pad[3];
+    ct_sec_insn_t *filter;
+} ct_sec_prog_t;
+
+/* The default set that container engines keep for root in a container (Docker's list):
+ * CHOWN 0, DAC_OVERRIDE 1, FOWNER 3, FSETID 4, KILL 5, SETGID 6, SETUID 7, SETPCAP 8,
+ * NET_BIND_SERVICE 10, NET_RAW 13, SYS_CHROOT 18, MKNOD 27, AUDIT_WRITE 29, SETFCAP 31. */
+static const unsigned int ct_sec_keep_lo =
+    (1u << 0) | (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8) |
+    (1u << 10) | (1u << 13) | (1u << 18) | (1u << 27) | (1u << 29) | (1u << 31);
+
+/* Calls answered EPERM, per architecture; -1 = the architecture has no such call. */
+typedef struct {
+    const char *name;
+    int x86_64;
+    int arm64;
+} ct_sec_call_t;
+
+static const ct_sec_call_t ct_sec_deny[] = {
+    {"kexec_load", 246, 104}, {"kexec_file_load", 320, 294}, {"reboot", 169, 142},
+    {"swapon", 167, 224}, {"swapoff", 168, 225},
+    {"init_module", 175, 105}, {"finit_module", 313, 273}, {"delete_module", 176, 106},
+    {"create_module", 174, -1}, {"query_module", 178, -1}, {"get_kernel_syms", 177, -1},
+    {"acct", 163, 89}, {"settimeofday", 164, 170}, {"clock_settime", 227, 112},
+    {"clock_adjtime", 305, 266}, {"adjtimex", 159, 171},
+    {"mount", 165, 40}, {"umount2", 166, 39}, {"pivot_root", 155, 41},
+    {"setns", 308, 268}, {"unshare", 272, 97},
+    {"mount_setattr", 442, 442}, {"move_mount", 429, 429}, {"fsopen", 430, 430},
+    {"fsconfig", 431, 431}, {"fsmount", 432, 432}, {"fspick", 433, 433}, {"open_tree", 428, 428},
+    {"bpf", 321, 280}, {"perf_event_open", 298, 241}, {"userfaultfd", 323, 282},
+    {"keyctl", 250, 219}, {"add_key", 248, 217}, {"request_key", 249, 218},
+    {"kcmp", 312, 272}, {"open_by_handle_at", 304, 265},
+    {"iopl", 172, -1}, {"ioperm", 173, -1}, {"modify_ldt", 154, -1},
+    {"lookup_dcookie", 212, 18}, {"quotactl", 179, 60}, {"syslog", 103, 116},
+    {"vhangup", 153, 58}, {"nfsservctl", 180, 42},
+    {"move_pages", 279, 239}, {"migrate_pages", 256, 238}, {"mbind", 237, 235},
+    {"set_mempolicy", 238, 237}, {"get_mempolicy", 239, 236},
+    {"process_vm_readv", 310, 270}, {"process_vm_writev", 311, 271},
+    {"fanotify_init", 300, 262}, {"sysfs", 139, -1}, {"uselib", 134, -1}, {"ustat", 136, -1},
+    {"_sysctl", 156, -1}
+};
+#define CT_SEC_NDENY ((int)(sizeof ct_sec_deny / sizeof ct_sec_deny[0]))
+
+static long ct_sec_prctl_nr(void) {
+    const char *a = sy_arch_name();
+    if (strcmp(sy_os_name(), "linux") != 0) return 0;
+    if (strcmp(a, "x86_64") == 0) return CT_SEC_PRCTL_X86_64;
+    if (strcmp(a, "arm64") == 0) return CT_SEC_PRCTL_ARM64;
+    return 0;
+}
+
+static ct_sec_insn_t ct_sec_i(int code, int jt, int jf, unsigned int k) {
+    ct_sec_insn_t i;
+    i.code = (unsigned short)code;
+    i.jt = (unsigned char)jt;
+    i.jf = (unsigned char)jf;
+    i.k = k;
+    return i;
+}
+
+enum { CT_BPF_LD_W_ABS = 0x20, CT_BPF_JEQ_K = 0x15, CT_BPF_JSET_K = 0x45, CT_BPF_RET_K = 0x06 };
+
+/* Build the program for ARCH ("x86_64" or "arm64") into OUT (CAP instructions). The number of
+ * instructions, or -EINVAL for an unknown architecture / -ENOSPC. */
+long ct_sec_build(const char *arch, ct_sec_insn_t *out, long cap) {
+    int x64 = strcmp(arch, "x86_64") == 0, n = 0, i, ndeny = 0, nenosys = 0;
+    unsigned int audit = x64 ? CT_SEC_AUDIT_X86_64 : CT_SEC_AUDIT_ARM64;
+    int deny[CT_SEC_NDENY + 4], nr_clone = x64 ? 56 : 220, nr_clone3 = 435;
+    int a_idx, e_idx, s_idx, first_cmp;
+    if (!x64 && strcmp(arch, "arm64") != 0) return -EINVAL;
+    for (i = 0; i < CT_SEC_NDENY; i++) {
+        int nr = x64 ? ct_sec_deny[i].x86_64 : ct_sec_deny[i].arm64;
+        if (nr >= 0) deny[ndeny++] = nr;
+    }
+    nenosys = 1 + (x64 ? 1 : 0);   /* clone3 (+ the x32 range test) */
+    /* layout: arch check (3), load nr, [x32 test], denied calls, clone block (4), ALLOW, EPERM, ENOSYS */
+    if (cap < 4 + (x64 ? 1 : 0) + ndeny + 1 + 4 + 3 + nenosys) return -ENOSPC;
+    out[n++] = ct_sec_i(CT_BPF_LD_W_ABS, 0, 0, 4);                          /* arch */
+    out[n++] = ct_sec_i(CT_BPF_JEQ_K, 1, 0, audit);
+    out[n++] = ct_sec_i(CT_BPF_RET_K, 0, 0, CT_SEC_RET_KILL);
+    out[n++] = ct_sec_i(CT_BPF_LD_W_ABS, 0, 0, 0);                          /* nr */
+    first_cmp = n;
+    /* index plan: ALLOW, EPERM, ENOSYS follow the comparisons */
+    {
+        int ncmp = (x64 ? 1 : 0) + ndeny + 1 /* clone3 */ + 1 /* clone */ + 2 /* ld arg0, jset */;
+        a_idx = first_cmp + ncmp;
+        e_idx = a_idx + 1;
+        s_idx = a_idx + 2;
+    }
+    if (x64) { out[n] = ct_sec_i(CT_BPF_JSET_K, s_idx - n - 1, 0, 0x40000000u); n++; }
+    for (i = 0; i < ndeny; i++) { out[n] = ct_sec_i(CT_BPF_JEQ_K, e_idx - n - 1, 0, (unsigned int)deny[i]); n++; }
+    out[n] = ct_sec_i(CT_BPF_JEQ_K, s_idx - n - 1, 0, (unsigned int)nr_clone3); n++;
+    out[n] = ct_sec_i(CT_BPF_JEQ_K, 0, 2, (unsigned int)nr_clone); n++;     /* not clone: skip to ALLOW */
+    out[n++] = ct_sec_i(CT_BPF_LD_W_ABS, 0, 0, 16);                         /* arg0 (flags), low word */
+    out[n] = ct_sec_i(CT_BPF_JSET_K, e_idx - n - 1, a_idx - n - 1, CT_SEC_CLONE_NS); n++;
+    out[n++] = ct_sec_i(CT_BPF_RET_K, 0, 0, CT_SEC_RET_ALLOW);
+    out[n++] = ct_sec_i(CT_BPF_RET_K, 0, 0, CT_SEC_RET_EPERM);
+    out[n++] = ct_sec_i(CT_BPF_RET_K, 0, 0, CT_SEC_RET_ENOSYS);
+    return n;
+}
+
+int ct_sec_caps_drop(void) {
+    long nr = ct_sec_prctl_nr();
+    int cap, last = -1;
+    if (!nr) return -ENOSYS;
+    for (cap = 0; cap < 64; cap++) {
+        long r = sy_syscall6(nr, CT_SEC_PR_CAPBSET_READ, cap, 0, 0, 0);
+        if (r < 0) break;                       /* EINVAL: past the last capability */
+        last = cap;
+    }
+    for (cap = 0; cap <= last; cap++) {
+        long r;
+        if (cap < 32 && (ct_sec_keep_lo & (1u << cap))) continue;
+        r = sy_syscall6(nr, CT_SEC_PR_CAPBSET_DROP, cap, 0, 0, 0);
+        if (r < 0) return (int)r;
+    }
+    return 0;
+}
+
+int ct_sec_filter_load(void) {
+    long nr = ct_sec_prctl_nr();
+    static ct_sec_insn_t prog[CT_SEC_MAX_INSNS];
+    ct_sec_prog_t fp;
+    long n, r;
+    if (!nr) return -ENOSYS;
+    n = ct_sec_build(sy_arch_name(), prog, CT_SEC_MAX_INSNS);
+    if (n < 0) return (int)n;
+    r = sy_syscall6(nr, CT_SEC_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (r < 0) return (int)r;
+    memset(&fp, 0, sizeof fp);
+    fp.len = (unsigned short)n;
+    fp.filter = prog;
+    r = sy_syscall6(nr, CT_SEC_PR_SET_SECCOMP, CT_SEC_MODE_FILTER, (long)&fp, 0, 0);
+    return r < 0 ? (int)r : 0;
+}
+
+int ct_sec_apply(void) {
+    int rc = ct_sec_caps_drop();
+    if (rc != 0) return rc;
+    return ct_sec_filter_load();
+}
