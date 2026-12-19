@@ -33,6 +33,10 @@
  *   int  whp_irq(whp_vm *vm, int vector, int apic_id, int level)   fixed interrupt via the APIC
  *   int  whp_nmi(whp_vm *vm, int apic_id)
  *   void whp_vcpu_close(whp_vcpu *c) / void whp_close(whp_vm *vm)
+ *   whp_kicker_start / whp_kicker_start_all(k, cs, n, period_ms) / whp_kicker_stop   cancels the vCPUs every period
+ *   int  whp_threads(void)                           1 when whp_thread / whp_lock work here
+ *   whp_lock_init / whp_lock_enter / whp_lock_leave  a critical section
+ *   int  whp_thread_start(t, fn, arg) / whp_thread_join(t) / whp_thread_wait(t, ms) / whp_sleep(ms)
  *
  * Results: 0 on success, -errno on failure: -ENOSYS (no WHP here), -EINVAL (E_INVALIDARG and WHV
  * argument errors), -ENOMEM, -EACCES, -EEXIST (vCPU exists), -ENOENT (GPA range not found),
@@ -155,12 +159,22 @@ static struct {
     void *valloc, *vfree;
     void *create_thread, *sleep, *wait_one, *close_handle;
     void *time_begin; /* winmm timeBeginPeriod, optional */
+    void *cs_init, *cs_enter, *cs_leave; /* critical sections, optional (whp_lock) */
 } whp_a;
 
 static int whp_load_once(void) {
     void *dll = LoadLibraryA("WinHvPlatform.dll");
     void *k32 = LoadLibraryA("kernel32.dll");
-    if (!dll || !k32) return -ENOSYS; /* ENOSYS: refuse, the Windows Hypervisor Platform feature is off */
+    if (!k32) return -ENOSYS;
+    /* host threads and locks do not need the hypervisor */
+    whp_a.create_thread = GetProcAddress(k32, "CreateThread");
+    whp_a.sleep = GetProcAddress(k32, "Sleep");
+    whp_a.wait_one = GetProcAddress(k32, "WaitForSingleObject");
+    whp_a.close_handle = GetProcAddress(k32, "CloseHandle");
+    whp_a.cs_init = GetProcAddress(k32, "InitializeCriticalSection");
+    whp_a.cs_enter = GetProcAddress(k32, "EnterCriticalSection");
+    whp_a.cs_leave = GetProcAddress(k32, "LeaveCriticalSection");
+    if (!dll) return -ENOSYS; /* ENOSYS: refuse, the Windows Hypervisor Platform feature is off */
     whp_a.get_cap = GetProcAddress(dll, "WHvGetCapability");
     whp_a.create = GetProcAddress(dll, "WHvCreatePartition");
     whp_a.setup = GetProcAddress(dll, "WHvSetupPartition");
@@ -178,10 +192,6 @@ static int whp_load_once(void) {
     whp_a.irq = GetProcAddress(dll, "WHvRequestInterrupt");
     whp_a.valloc = GetProcAddress(k32, "VirtualAlloc");
     whp_a.vfree = GetProcAddress(k32, "VirtualFree");
-    whp_a.create_thread = GetProcAddress(k32, "CreateThread");
-    whp_a.sleep = GetProcAddress(k32, "Sleep");
-    whp_a.wait_one = GetProcAddress(k32, "WaitForSingleObject");
-    whp_a.close_handle = GetProcAddress(k32, "CloseHandle");
     {
         void *mm = LoadLibraryA("winmm.dll");
         if (mm) whp_a.time_begin = GetProcAddress(mm, "timeBeginPeriod");
@@ -657,10 +667,84 @@ int whp_irq_window(whp_vcpu *c, int on) {
     return whp_set_regs(c, &name, 1, v);
 }
 
+/* ---- host threads and a lock (one thread per vCPU; the device model runs under one lock) ---- */
+typedef struct whp_lock {
+    unsigned long long cs[8]; /* CRITICAL_SECTION is 40 bytes */
+} whp_lock;
+
+typedef struct whp_thread {
+    void *h;
+    void (*fn)(void *);
+    void *arg;
+} whp_thread;
+
+#if defined(_WIN32) && defined(__x86_64__)
+static uint32_t __attribute__((ms_abi)) whp_thread_main(void *arg) {
+    whp_thread *t = (whp_thread *)arg;
+    t->fn(t->arg);
+    return 0;
+}
+
+static int whp_threads_os(void) {
+    whp_load(); /* loads kernel32's entries first, whatever the hypervisor DLL says */
+    return whp_a.create_thread && whp_a.wait_one && whp_a.sleep && whp_a.cs_init && whp_a.cs_enter && whp_a.cs_leave;
+}
+static void whp_lock_init_os(whp_lock *l) { whp_call6(whp_a.cs_init, (uintptr_t)l, 0, 0, 0, 0, 0); }
+static void whp_lock_enter_os(whp_lock *l) { whp_call6(whp_a.cs_enter, (uintptr_t)l, 0, 0, 0, 0, 0); }
+static void whp_lock_leave_os(whp_lock *l) { whp_call6(whp_a.cs_leave, (uintptr_t)l, 0, 0, 0, 0, 0); }
+static int whp_thread_start_os(whp_thread *t) {
+    t->h = (void *)(uintptr_t)whp_call6(whp_a.create_thread, 0, 0, (uintptr_t)whp_thread_main, (uintptr_t)t, 0, 0);
+    return t->h ? 0 : -EAGAIN;
+}
+static void whp_thread_join_os(whp_thread *t) {
+    whp_call6(whp_a.wait_one, (uintptr_t)t->h, 0xffffffffULL, 0, 0, 0, 0);
+    if (whp_a.close_handle) whp_call6(whp_a.close_handle, (uintptr_t)t->h, 0, 0, 0, 0, 0);
+    t->h = 0;
+}
+/* 1 when the thread has ended (handle closed), 0 when MS milliseconds passed first */
+static int whp_thread_wait_os(whp_thread *t, uint32_t ms) {
+    if (whp_call6(whp_a.wait_one, (uintptr_t)t->h, ms, 0, 0, 0, 0) != 0) return 0;
+    if (whp_a.close_handle) whp_call6(whp_a.close_handle, (uintptr_t)t->h, 0, 0, 0, 0, 0);
+    t->h = 0;
+    return 1;
+}
+static void whp_sleep_os(uint32_t ms) { whp_call6(whp_a.sleep, ms, 0, 0, 0, 0, 0); }
+#else
+static int whp_threads_os(void) { return 0; }
+static void whp_lock_init_os(whp_lock *l) { (void)l; }
+static void whp_lock_enter_os(whp_lock *l) { (void)l; }
+static void whp_lock_leave_os(whp_lock *l) { (void)l; }
+static int whp_thread_start_os(whp_thread *t) { (void)t; return -ENOSYS; }
+static void whp_thread_join_os(whp_thread *t) { (void)t; }
+static int whp_thread_wait_os(whp_thread *t, uint32_t ms) { (void)t; (void)ms; return 1; }
+static void whp_sleep_os(uint32_t ms) { (void)ms; }
+#endif
+
+/* 1 when host threads and locks are available (Windows x86_64 with kernel32), else 0 */
+int whp_threads(void) { return whp_supported() && whp_threads_os() ? 1 : 0; }
+void whp_lock_init(whp_lock *l) { memset(l, 0, sizeof *l); if (whp_threads()) whp_lock_init_os(l); }
+void whp_lock_enter(whp_lock *l) { if (whp_threads()) whp_lock_enter_os(l); }
+void whp_lock_leave(whp_lock *l) { if (whp_threads()) whp_lock_leave_os(l); }
+/* Run FN(ARG) on a new host thread; T must stay where it is until whp_thread_join. */
+int whp_thread_start(whp_thread *t, void (*fn)(void *), void *arg) {
+    if (!t || !fn) return -EINVAL;
+    if (!whp_threads()) return -ENOSYS;
+    t->fn = fn;
+    t->arg = arg;
+    return whp_thread_start_os(t);
+}
+void whp_thread_join(whp_thread *t) { if (t && t->h) whp_thread_join_os(t); }
+/* Wait up to MS milliseconds for the thread to end: 1 when it has (T is then joined), else 0. */
+int whp_thread_wait(whp_thread *t, uint32_t ms) { return !t || !t->h || whp_thread_wait_os(t, ms); }
+/* Sleep MS milliseconds; 0 gives the rest of the time slice away. */
+void whp_sleep(uint32_t ms) { if (whp_threads()) whp_sleep_os(ms); }
+
 /* ---- kicker: a host thread that cancels the vCPU's run every PERIOD_MS, so whp_run comes back
    (WHP_EXIT_CANCELED) for host work even while the guest computes without exits ---- */
 typedef struct whp_kicker {
     whp_vcpu *c;
+    whp_vcpu *cs[8]; /* every vCPU it cancels (whp_kicker_start_all) */
+    int ncs;
     volatile int stop;
     uint32_t period_ms;
     void *thread;
@@ -672,7 +756,10 @@ static uint32_t __attribute__((ms_abi)) whp_kick_main(void *arg) {
     whp_kicker *k = (whp_kicker *)arg;
     while (!k->stop) {
         whp_call6(whp_a.sleep, k->period_ms, 0, 0, 0, 0, 0);
-        if (!k->stop) whp_cancel_os(k->c);
+        if (!k->stop) {
+            int i;
+            for (i = 0; i < k->ncs; i++) whp_cancel_os(k->cs[i]);
+        }
     }
     return 0;
 }
@@ -699,15 +786,26 @@ static int whp_kicker_start_os(whp_kicker *k) { (void)k; return -ENOSYS; }
 static void whp_kicker_stop_os(whp_kicker *k) { (void)k; }
 #endif
 
-int whp_kicker_start(whp_kicker *k, whp_vcpu *c, uint32_t period_ms) {
-    int r;
-    if (!k || !c || !c->live || !period_ms) return -EINVAL;
+/* The same for N vCPUs (1..8): every period the thread cancels the run of each of them. */
+int whp_kicker_start_all(whp_kicker *k, whp_vcpu **cs, int n, uint32_t period_ms) {
+    int r, i;
+    if (!k || !cs || n < 1 || n > 8 || !period_ms) return -EINVAL;
+    for (i = 0; i < n; i++)
+        if (!cs[i] || !cs[i]->live) return -EINVAL;
     memset(k, 0, sizeof *k);
-    k->c = c;
+    k->c = cs[0];
+    for (i = 0; i < n; i++) k->cs[i] = cs[i];
+    k->ncs = n;
     k->period_ms = period_ms;
     r = whp_kicker_start_os(k);
     if (!r) k->on = 1;
     return r;
+}
+
+int whp_kicker_start(whp_kicker *k, whp_vcpu *c, uint32_t period_ms) {
+    whp_vcpu *cs[1];
+    cs[0] = c;
+    return whp_kicker_start_all(k, cs, 1, period_ms);
 }
 
 void whp_kicker_stop(whp_kicker *k) {

@@ -23,7 +23,16 @@
  *   void pd_tick(pd_chips *p, int64_t now)                 fire due timers
  *   int64_t pd_next_event(pd_chips *p, int64_t now)        nanoseconds until the next timer event
  *   int  pd_pending(pd_chips *p)                           1 when the CPU should take an interrupt
- *   int  pd_ack(pd_chips *p)                               vector to deliver now, or -1 */
+ *   int  pd_ack(pd_chips *p)                               vector to deliver now, or -1
+ *
+ * More than one CPU (pd_cpus): each has its own local APIC page (ids 0.., ICR interrupt
+ * messages, I/O APIC redirection and MSIs routed by destination), the calls above act for the
+ * CPU `cur` (the one the caller is running; set it with pd_select), the 8259 reaches CPU 0 only,
+ * and INIT / start-up IPIs are left for the machine to act on:
+ *   void pd_cpus(pd_chips *p, int n)                       1 .. PD_MAX_CPUS CPUs (call after pd_init)
+ *   void pd_select(pd_chips *p, int cpu)                   the CPU the calls above are for
+ *   pd_apic *pd_cur(pd_chips *p)                           that CPU's local APIC
+ *   int  pd_cpu_event(pd_chips *p, int cpu)                PD_EV_INIT, a start-up vector 0..255, or -1 */
 
 typedef struct pd_pic {
     uint8_t irr, isr, imr, elcr;
@@ -48,6 +57,8 @@ typedef struct pd_pitch {
     uint32_t wbuf;
 } pd_pitch;
 
+enum { PD_MAX_CPUS = 8, PD_EV_INIT = 0x100 };
+
 typedef struct pd_apic {
     uint32_t id, tpr, svr, ldr, dfr, esr;
     uint32_t lvt[7];    /* CMCI(0x2f0) timer(0x320) thermal perf lint0 lint1 error */
@@ -59,6 +70,7 @@ typedef struct pd_apic {
     int hw_enabled;     /* IA32_APIC_BASE bit 11 */
     long ipi_n, ipi_miss; /* interrupt messages sent through the ICR; of those, to other CPUs */
     uint32_t ipi_miss_lo, ipi_miss_hi; /* the last one that went to another CPU */
+    int init_req, init_wait, sipi_req, sipi_vec; /* INIT seen / waiting for start-up / start-up seen */
 } pd_apic;
 
 /* I/O APIC (82093AA register model, 24 inputs) */
@@ -71,7 +83,8 @@ typedef struct pd_ioapic {
 typedef struct pd_chips {
     pd_pic pic[2];
     pd_pitch pit[3];
-    pd_apic apic;
+    pd_apic lapic[PD_MAX_CPUS];
+    int ncpu, cur;
     pd_ioapic io;
     int port61;         /* bit 0 gate 2, bit 1 speaker */
     int refresh;
@@ -335,6 +348,9 @@ static int pd_bit_top(const uint32_t *v) {
     return -1;
 }
 
+static int pd_apic_dest(pd_apic *a, uint32_t dest, int logical);
+static int pd_ppr(pd_apic *a);
+
 static int pd_apic_on(pd_apic *a) { return a->hw_enabled && (a->svr & 0x100); }
 
 static uint32_t pd_apic_divisor(pd_apic *a) {
@@ -349,6 +365,37 @@ static void pd_apic_irq(pd_apic *a, int vec) {
 
 /* ---- I/O APIC ---- */
 
+/* An interrupt message with vector VEC for destination DEST (an APIC id, or in LOGICAL mode a
+   logical destination) reaches the local APICs it names (all of them, or with LOWEST the one with
+   the lowest priority); LEVEL marks it level-triggered. With one CPU the destination is ignored.
+   Returns how many took it. */
+static int pd_route(pd_chips *p, int vec, uint32_t dest, int logical, int lowest, int level) {
+    int i, n = 0, best = -1, bp = 0x100;
+    for (i = 0; i < p->ncpu; i++) {
+        pd_apic *a = &p->lapic[i];
+        if (!pd_apic_on(a)) continue;
+        if (p->ncpu > 1 && !pd_apic_dest(a, dest, logical)) continue;
+        if (lowest && p->ncpu > 1) {
+            if (pd_ppr(a) < bp) {
+                bp = pd_ppr(a);
+                best = i;
+            }
+            continue;
+        }
+        pd_bit_set(a->irr, vec);
+        if (level) pd_bit_set(a->tmr, vec);
+        else pd_bit_clr(a->tmr, vec);
+        n++;
+    }
+    if (best >= 0) {
+        pd_bit_set(p->lapic[best].irr, vec);
+        if (level) pd_bit_set(p->lapic[best].tmr, vec);
+        else pd_bit_clr(p->lapic[best].tmr, vec);
+        n++;
+    }
+    return n;
+}
+
 /* input PIN wants service: send its vector to the local APIC unless masked (level inputs once
    per assertion, until the handler's EOI clears remote IRR) */
 static void pd_ioapic_service(pd_chips *p, int pin) {
@@ -359,14 +406,9 @@ static void pd_ioapic_service(pd_chips *p, int pin) {
     if ((e & 0x8000) && (e & 0x4000)) return; /* level, already being serviced */
     if (mode == 7) return;                   /* ExtINT: the 8259 path delivers it */
     if (mode != 0 && mode != 1) return;      /* fixed and lowest priority only */
-    if (vec < 16 || !pd_apic_on(&p->apic)) return;
-    pd_bit_set(p->apic.irr, vec);
-    if (e & 0x8000) {
-        pd_bit_set(p->apic.tmr, vec);
-        o->rte[pin] |= 0x4000;
-    } else {
-        pd_bit_clr(p->apic.tmr, vec);
-    }
+    if (vec < 16) return;
+    if (!pd_route(p, vec, (uint32_t)(e >> 56), (int)((e >> 11) & 1), mode == 1, (e & 0x8000) != 0)) return;
+    if (e & 0x8000) o->rte[pin] |= 0x4000;
 }
 
 static void pd_ioapic_line(pd_chips *p, int pin, int level) {
@@ -444,12 +486,12 @@ void pd_set_gsi(pd_chips *p, int gsi, int level) {
     pd_ioapic_line(p, gsi == 0 ? 2 : gsi, level);
 }
 
-/* A message-signalled interrupt: DATA bits 7:0 are the vector (one CPU: the destination in ADDR
-   and the delivery mode do not change where it goes). */
+/* A message-signalled interrupt: DATA bits 7:0 are the vector, ADDR bits 19:12 the destination
+   (bit 2 logical mode, bit 3 redirection hint = lowest priority). One CPU: the destination and
+   the delivery mode do not change where it goes. */
 void pd_msi(pd_chips *p, uint64_t addr, uint32_t data) {
-    (void)addr;
-    pd_bit_clr(p->apic.tmr, (int)(data & 0xff));
-    pd_apic_irq(&p->apic, (int)(data & 0xff));
+    if ((int)(data & 0xff) < 16) return;
+    pd_route(p, (int)(data & 0xff), (uint32_t)(addr >> 12), (int)((addr >> 2) & 1), (int)((addr >> 3) & 1), 0);
 }
 
 static void pd_apic_timer_start(pd_apic *a, int64_t now) {
@@ -487,7 +529,8 @@ static int pd_apic_deliverable(pd_apic *a) {
 
 /* the 8259 output reaches the CPU: directly with the APIC off, else through LINT0 as ExtINT */
 static int pd_extint(pd_chips *p) {
-    pd_apic *a = &p->apic;
+    pd_apic *a = &p->lapic[0];
+    if (p->cur != 0) return 0; /* the 8259 is wired to CPU 0 */
     if (pd_pic_get(&p->pic[0]) < 0) return 0;
     if (!a->hw_enabled) return 1;
     if (!(a->svr & 0x100)) return 1; /* software-disabled APIC passes LINT0 through: virtual wire */
@@ -497,12 +540,12 @@ static int pd_extint(pd_chips *p) {
 
 /* Set the local APIC's task priority (for a CPU run by a hypervisor whose CR8 writes do not
    reach pd_apic_mmio). */
-void pd_apic_tpr(pd_chips *p, uint32_t tpr) { p->apic.tpr = tpr & 0xff; }
+void pd_apic_tpr(pd_chips *p, uint32_t tpr) { p->lapic[p->cur].tpr = tpr & 0xff; }
 
-int pd_pending(pd_chips *p) { return pd_extint(p) || pd_apic_deliverable(&p->apic) >= 0; }
+int pd_pending(pd_chips *p) { return pd_extint(p) || pd_apic_deliverable(&p->lapic[p->cur]) >= 0; }
 
 int pd_ack(pd_chips *p) {
-    pd_apic *a = &p->apic;
+    pd_apic *a = &p->lapic[p->cur];
     int v = pd_apic_deliverable(a);
     if (v >= 0) {
         pd_bit_clr(a->irr, v);
@@ -514,7 +557,7 @@ int pd_ack(pd_chips *p) {
 }
 
 static void pd_apic_eoi(pd_chips *p) {
-    pd_apic *a = &p->apic;
+    pd_apic *a = &p->lapic[p->cur];
     int v = pd_bit_top(a->isr);
     if (v >= 0) {
         int level = (a->tmr[v >> 5] >> (v & 31)) & 1;
@@ -538,7 +581,7 @@ static int pd_apic_dest(pd_apic *a, uint32_t dest, int logical) {
 
 /* IA32_APIC_BASE written: bit 11 enables the APIC (disabling resets it to power-on state) */
 void pd_apic_base(pd_chips *p, uint64_t v) {
-    pd_apic *a = &p->apic;
+    pd_apic *a = &p->lapic[p->cur];
     int on = (int)((v >> 11) & 1), i;
     if (!on && a->hw_enabled) {
         memset(a->irr, 0, sizeof a->irr);
@@ -552,7 +595,7 @@ void pd_apic_base(pd_chips *p, uint64_t v) {
 
 /* APIC register access at byte offset OFF of the APIC page (32-bit registers on 16-byte slots). */
 int pd_apic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val, int64_t now) {
-    pd_apic *a = &p->apic;
+    pd_apic *a = &p->lapic[p->cur];
     int reg = (int)((off >> 4) & 0xff);
     uint32_t v = (uint32_t)*val;
     p->now = now;
@@ -605,14 +648,45 @@ int pd_apic_mmio(pd_chips *p, uint64_t off, int len, int wr, uint64_t *val, int6
     case 0x28: a->esr = 0; break;
     case 0x2f: a->lvt[PD_LVT_CMCI] = v & 0x117ff; break;
     case 0x30: {
-        int vec = (int)(v & 0xff), mode = (int)((v >> 8) & 7), sh = (int)((v >> 18) & 3);
+        int vec = (int)(v & 0xff), mode = (int)((v >> 8) & 7), sh = (int)((v >> 18) & 3), logical = (int)((v >> 11) & 1);
+        int i, hit = 0, lowest = -1, bp = 0x100;
         a->icr_lo = v & ~0x1000u;
-        /* fixed and lowest priority reach this CPU when it is among the targets (the only CPU:
-           every other mode, INIT and start-up included, has nobody to go to) */
         a->ipi_n++;
-        if ((mode == 0 || mode == 1) && (sh == 1 || sh == 2 || (sh == 0 && pd_apic_dest(a, a->icr_hi >> 24, (int)((v >> 11) & 1))))) {
-            pd_apic_irq(a, vec);
-        } else {
+        /* who the message names: a shorthand (1 self, 2 all, 3 all but self) or the destination */
+        for (i = 0; i < p->ncpu; i++) {
+            pd_apic *t = &p->lapic[i];
+            if (sh == 1 ? i != p->cur : sh == 3 ? i == p->cur : sh == 0 ? !pd_apic_dest(t, a->icr_hi >> 24, logical) : 0) continue;
+            if (mode == 0 || mode == 1) {
+                if (mode == 1 && sh == 0 && p->ncpu > 1) {
+                    if (pd_apic_on(t) && pd_ppr(t) < bp) {
+                        bp = pd_ppr(t);
+                        lowest = i;
+                    }
+                    continue;
+                }
+                if (!pd_apic_on(t)) continue;
+                pd_apic_irq(t, vec);
+                hit++;
+            } else if (mode == 5) { /* INIT (the level de-assert message does nothing) */
+                if ((v & 0x8000) && !(v & 0x4000)) { hit++; continue; }
+                t->init_req = 1;
+                t->init_wait = 1;
+                t->sipi_req = 0;
+                hit++;
+            } else if (mode == 6) { /* start-up: only a CPU that was sent INIT takes it */
+                if (t->init_wait) {
+                    t->init_wait = 0;
+                    t->sipi_req = 1;
+                    t->sipi_vec = vec;
+                }
+                hit++;
+            }
+        }
+        if (lowest >= 0) {
+            pd_apic_irq(&p->lapic[lowest], vec);
+            hit++;
+        }
+        if (!hit) {
             a->ipi_miss++;
             a->ipi_miss_lo = v;
             a->ipi_miss_hi = a->icr_hi;
@@ -683,7 +757,7 @@ int pd_io(pd_chips *p, int port, int size, int out, uint32_t *val, int64_t now) 
 /* Fire timers due at NOW: PIT channel 0 edges on IRQ 0, the APIC timer into the IRR. */
 void pd_tick(pd_chips *p, int64_t now) {
     pd_pitch *t = &p->pit[0];
-    pd_apic *a = &p->apic;
+    int cpu;
     p->now = now;
     if (t->next_irq && now >= t->next_irq) {
         pd_set_gsi(p, 0, 1);
@@ -697,20 +771,23 @@ void pd_tick(pd_chips *p, int64_t now) {
             t->next_irq = 0; /* mode 0 / 4: one terminal count */
         }
     }
-    if (a->tmr_next && now >= a->tmr_next) {
-        uint32_t lvt = a->lvt[PD_LVT_TIMER];
-        if (!(lvt & 0x10000)) pd_apic_irq(a, (int)(lvt & 0xff));
-        if (((lvt >> 17) & 3) == 1) {
-            int64_t per = (int64_t)a->tmr_init * (int64_t)pd_apic_divisor(a);
-            if (per < 1000) per = 1000;
-            a->tmr_start = a->tmr_next;
-            a->tmr_next += per;
-            if (a->tmr_next <= now) {
-                a->tmr_start = now;
-                a->tmr_next = now + per;
+    for (cpu = 0; cpu < p->ncpu; cpu++) {
+        pd_apic *a = &p->lapic[cpu];
+        if (a->tmr_next && now >= a->tmr_next) {
+            uint32_t lvt = a->lvt[PD_LVT_TIMER];
+            if (!(lvt & 0x10000)) pd_apic_irq(a, (int)(lvt & 0xff));
+            if (((lvt >> 17) & 3) == 1) {
+                int64_t per = (int64_t)a->tmr_init * (int64_t)pd_apic_divisor(a);
+                if (per < 1000) per = 1000;
+                a->tmr_start = a->tmr_next;
+                a->tmr_next += per;
+                if (a->tmr_next <= now) {
+                    a->tmr_start = now;
+                    a->tmr_next = now + per;
+                }
+            } else {
+                a->tmr_next = 0;
             }
-        } else {
-            a->tmr_next = 0;
         }
     }
 }
@@ -718,15 +795,19 @@ void pd_tick(pd_chips *p, int64_t now) {
 /* Nanoseconds from NOW to the next timer event (0 = due now), or -1 when none is armed. */
 int64_t pd_next_event(pd_chips *p, int64_t now) {
     int64_t n = -1;
+    int i;
     if (p->pit[0].next_irq) n = p->pit[0].next_irq - now;
-    if (p->apic.tmr_next && (n < 0 || p->apic.tmr_next - now < n)) n = p->apic.tmr_next - now;
+    for (i = 0; i < p->ncpu; i++) {
+        pd_apic *a = &p->lapic[i];
+        if (a->tmr_next && (n < 0 || a->tmr_next - now < n)) n = a->tmr_next - now;
+    }
     if (n < -1) n = 0;
     return n;
 }
 
 /* One line on the interrupt chips for a report (BUF, N bytes; returns the length written). */
 long pd_note(pd_chips *p, char *buf, long n, int64_t now) {
-    pd_apic *a = &p->apic;
+    pd_apic *a = &p->lapic[p->cur];
     long long tn = a->tmr_next ? (long long)((a->tmr_next - now) / 1000) : -1LL;
     long long pn = p->pit[0].next_irq ? (long long)((p->pit[0].next_irq - now) / 1000) : -1LL;
     long at = 0;
@@ -759,9 +840,44 @@ void pd_init(pd_chips *p, int64_t now) {
         p->pit[i].rw = 3;
         p->pit[i].gate = 1;
     }
-    p->apic.hw_enabled = 1;
-    p->apic.svr = 0xff;
-    p->apic.dfr = 0xffffffffu;
-    for (i = 0; i < 7; i++) p->apic.lvt[i] = 0x10000;
+    p->ncpu = 1;
+    for (i = 0; i < PD_MAX_CPUS; i++) {
+        int j;
+        p->lapic[i].id = (uint32_t)i << 24;
+        p->lapic[i].hw_enabled = 1;
+        p->lapic[i].svr = 0xff;
+        p->lapic[i].dfr = 0xffffffffu;
+        p->lapic[i].sipi_vec = -1;
+        for (j = 0; j < 7; j++) p->lapic[i].lvt[j] = 0x10000;
+    }
     for (i = 0; i < 24; i++) p->io.rte[i] = 0x10000;
+}
+
+/* N CPUs (1 .. PD_MAX_CPUS), local APIC ids 0 .. N-1; call once after pd_init. */
+void pd_cpus(pd_chips *p, int n) {
+    if (n >= 1 && n <= PD_MAX_CPUS) p->ncpu = n;
+}
+
+/* The calls above act for CPU CPU from now on. */
+void pd_select(pd_chips *p, int cpu) {
+    if (cpu >= 0 && cpu < p->ncpu) p->cur = cpu;
+}
+
+pd_apic *pd_cur(pd_chips *p) { return &p->lapic[p->cur]; }
+
+/* The next INIT (PD_EV_INIT) or start-up (vector 0..255) message CPU received, or -1 when none:
+   the machine resets that CPU, or starts it at 0xVV000. */
+int pd_cpu_event(pd_chips *p, int cpu) {
+    pd_apic *a;
+    if (cpu < 0 || cpu >= p->ncpu) return -1;
+    a = &p->lapic[cpu];
+    if (a->init_req) {
+        a->init_req = 0;
+        return PD_EV_INIT;
+    }
+    if (a->sipi_req) {
+        a->sipi_req = 0;
+        return a->sipi_vec & 0xff;
+    }
+    return -1;
 }
