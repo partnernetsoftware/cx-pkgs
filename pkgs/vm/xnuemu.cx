@@ -1,0 +1,223 @@
+#pragma cx module xnuemu
+/* pkgs/vm/xnuemu.cx -- osx/arm64 programs on x86_64 Linux hosts (vm.xnuemu), pure .cx.
+ *
+ * vm.xnu loads a cx-built Mach-O and translates its system calls; on an x86_64 host an arm64
+ * program cannot run natively, so this module runs it on the vm.a64 software CPU (user mode):
+ *
+ *   - Memory: one flat RAM window maps guest physical = host virtual, with the MMU off. The
+ *     loader mapped the segments at their link addresses, so guest pointers are host pointers
+ *     and every system call works on them unchanged.
+ *   - The CPU runs at EL1h. `svc` takes the synchronous exception to VBAR+0x200, where a stub
+ *     page holds `hvc #0; eret`: the HVC callback translates the call through vm.xnu (x16 =
+ *     number, x0..x5 arguments; result in x0/x1, carry in the saved PSTATE on error), and ERET
+ *     returns to the instruction after the svc. Other exceptions (undefined instruction, BRK)
+ *     end the program as the matching signal would.
+ *   - libSystem imports bind to stubs `movz x16, #k; hvc #0; ret` (vm.xnu), returning to the
+ *     program like a call. main returns into an exit stub.
+ *   - Signals: vm.xnu's handler only marks a caught signal pending; between instruction batches
+ *     the emulator pushes a Darwin siginfo/ucontext/mcontext (arm64 layout) on the program
+ *     stack and enters its trampoline; sigreturn (184) restores registers, FP/SIMD and mask.
+ *
+ *   int xne_install(void)    make vm.xnu's xn_run accept osx/arm64 programs on this host
+ *
+ * Clean room: written from the Arm ARM and Darwin's public headers; no Darling, xnulinux or
+ * Apple code. Speed is the soft CPU's (tens of MIPS): enough for check suites and CLI tests.
+ */
+
+#pragma cx use vm.a64
+#pragma cx use vm.xnu
+#pragma cx use sys.syscall
+
+#define XE(n, a, b, c, d, e) sy_syscall6((long)(n), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e))
+
+static a6_cpu g_cpu;
+static unsigned int *g_vec;                 /* vector page: 0x200 hvc #0; eret, 0x400 exit stub */
+static unsigned long g_stubs;               /* vm.xnu import stub page */
+static long g_uc[128];                      /* signal mask holder for vm.xnu (Linux ucontext shape) */
+
+static int g_sig_check;                     /* a system call left a caught signal pending */
+static int g_ring_on;                       /* XNU_A64RING: keep the last PCs for a fault report */
+static unsigned long g_ring[256];
+static unsigned int g_ring_i;
+
+static long xe_len(const char *s) { long n = 0; while (s[n]) n++; return n; }
+static void xe_say(const char *s) { XE(1, 2, s, xe_len(s), 0, 0); }
+static void xe_hex(unsigned long v) {
+    char b[20]; int n = 0;
+    b[n++] = '0'; b[n++] = 'x';
+    for (int i = 60; i >= 0; i -= 4) { int d = (int)((v >> i) & 15); if (d || n > 2 || i == 0) b[n++] = (char)(d < 10 ? 48 + d : 87 + d); }
+    XE(1, 2, b, n, 0, 0);
+}
+
+static uint64_t xe_clock(void *ud) {
+    long ts[2];
+    (void)ud;
+    XE(228, 1, ts, 0, 0, 0);                                       /* clock_gettime(MONOTONIC) */
+    return (uint64_t)ts[0] * 1000000000ULL + (uint64_t)ts[1];
+}
+
+/* the program faulted: report and die by the signal Darwin would send */
+static void xe_fatal(int lsig, const char *what) {
+    xe_say("cx-darwin: arm64 program stopped: ");
+    xe_say(what);
+    xe_say(" at pc ");
+    xe_hex(g_cpu.sr[A6_SR_ELR]);
+    xe_say(", esr ");
+    xe_hex(g_cpu.sr[A6_SR_ESR]);
+    xe_say("\n");
+    if (g_ring_on) {
+        for (unsigned int i = 0; i < 256; i++) { xe_hex(g_ring[(g_ring_i + i) & 255]); xe_say(i % 8 == 7 ? "\n" : " "); }
+        for (int i = 0; i < 31; i++) { xe_say("x"); xe_hex((unsigned long)i); xe_say("="); xe_hex(g_cpu.x[i]); xe_say(i % 4 == 3 ? "\n" : " "); }
+        xe_say("\n");
+    }
+    struct { unsigned long h, fl, r, m; } dfl;
+    dfl.h = 0; dfl.fl = 0; dfl.r = 0; dfl.m = 0;
+    XE(13, lsig, &dfl, 0, 8, 0);
+    XE(62, XE(39, 0, 0, 0, 0, 0), lsig, 0, 0, 0);
+    XE(231, 128 + lsig, 0, 0, 0, 0);
+}
+
+/* Darwin arm64 signal frame: siginfo (104), ucontext (56), mcontext64 = es (16) + ss (272:
+   x0..x28 fp lr sp pc cpsr pad) + ns (528: v0..v31, fpsr, fpcr); plus the Linux mask it saved */
+enum { XF_INFO = 0, XF_UC = 112, XF_MC = 176, XF_SS = 176 + 16, XF_NS = 176 + 16 + 272, XF_MASK = 176 + 816, XF_SIZE = 176 + 816 + 16 };
+
+static void xe_sigreturn(unsigned long ucp) {
+    unsigned char *uc = (unsigned char *)ucp;
+    unsigned char *mc = *(unsigned char **)(uc + 48);
+    if (!mc) return;
+    unsigned long *ss = (unsigned long *)(mc + 16);
+    for (int i = 0; i < 31; i++) g_cpu.x[i] = ss[i];
+    g_cpu.sp[1] = ss[31];
+    g_cpu.sr[A6_SR_ELR] = ss[32];
+    g_cpu.sr[A6_SR_SPSR] = (g_cpu.sr[A6_SR_SPSR] & 0x0fffffffULL) | (*(unsigned int *)(ss + 33) & 0xf0000000u);
+    unsigned long *ns = (unsigned long *)(mc + 16 + 272);
+    for (int i = 0; i < 64; i++) g_cpu.v[i] = ns[i];
+    g_cpu.fpsr = *(unsigned int *)(ns + 64);
+    g_cpu.fpcr = *(unsigned int *)((unsigned char *)(ns + 64) + 4);
+    /* our own frames carry the Linux mask in front of nothing else: restore it when present */
+    if (uc - XF_UC + XF_MC == mc) g_uc[37] = *(long *)(uc - XF_UC + XF_MASK);
+}
+
+/* push a frame for Darwin signal DS and enter the trampoline (between instructions, not in
+   the vector page) */
+static void xe_deliver(int ds, unsigned long *h) {
+    unsigned long sp = (g_cpu.sp[1] - 128 - XF_SIZE) & ~15UL;      /* below the red zone */
+    unsigned char *f = (unsigned char *)sp;
+    for (long i = 0; i < XF_SIZE; i++) f[i] = 0;
+    *(int *)(f + XF_INFO) = ds;
+    *(long *)(f + XF_MASK) = g_uc[37];
+    unsigned char *uc = f + XF_UC;
+    *(unsigned long *)(uc + 40) = 816;
+    *(unsigned long *)(uc + 48) = (unsigned long)(f + XF_MC);
+    unsigned long *ss = (unsigned long *)(f + XF_SS);
+    for (int i = 0; i < 31; i++) ss[i] = g_cpu.x[i];
+    ss[31] = g_cpu.sp[1];
+    ss[32] = g_cpu.pc;
+    *(unsigned int *)(ss + 33) = g_cpu.nzcv;
+    unsigned long *ns = (unsigned long *)(f + XF_NS);
+    for (int i = 0; i < 64; i++) ns[i] = g_cpu.v[i];
+    *(unsigned int *)(ns + 64) = g_cpu.fpsr;
+    *(unsigned int *)((unsigned char *)(ns + 64) + 4) = g_cpu.fpcr;
+    g_cpu.sp[1] = sp;
+    if (h[1]) {                                                    /* tramp(handler, 1, sig, info, uc) */
+        g_cpu.x[0] = h[0]; g_cpu.x[1] = 1; g_cpu.x[2] = (uint64_t)ds;
+        g_cpu.x[3] = (uint64_t)(f + XF_INFO); g_cpu.x[4] = (uint64_t)uc;
+        g_cpu.pc = h[1];
+    } else {                                                       /* no trampoline: handler(sig, info, uc) */
+        g_cpu.x[0] = (uint64_t)ds; g_cpu.x[1] = (uint64_t)(f + XF_INFO); g_cpu.x[2] = (uint64_t)uc;
+        g_cpu.x[30] = (unsigned long)g_vec + 0x400;
+        g_cpu.pc = h[0];
+    }
+    g_cpu.fetch_pcb = A6_NOFETCH;
+}
+
+/* HVC #0 from the vector page (a trapped svc or other exception) or from an import stub */
+static int xe_call(void *ud, int smc, uint64_t *x) {
+    (void)ud; (void)smc;
+    unsigned long pc = g_cpu.pc, vec = (unsigned long)g_vec;
+    if (pc == vec + 0x200) {
+        unsigned int ec = (unsigned int)(g_cpu.sr[A6_SR_ESR] >> 26) & 0x3f;
+        if (ec != A6_EC_SVC) {
+            if (ec == A6_EC_BRK) xe_fatal(5, "brk");
+            if (ec == A6_EC_UNKNOWN) xe_fatal(4, "undefined instruction");
+            if (ec == A6_EC_PC_ALIGN || ec == A6_EC_SP_ALIGN) xe_fatal(10, "alignment fault");
+            xe_fatal(11, "exception");
+        }
+        long nr = (long)x[16];
+        if (nr == 184) { xe_sigreturn(x[0]); return 0; }
+        long x1 = 0;
+        long r = xn_emu_syscall(nr, (long *)x, &x1, g_uc);
+        if (xn_emu_signal_pending()) { g_sig_check = 1; g_cpu.stop = 1; }
+        if (r < 0 && r > -4096) {
+            x[0] = (uint64_t)xn_errno_l2d(-r);
+            g_cpu.sr[A6_SR_SPSR] |= A6_C;
+        } else {
+            x[0] = (uint64_t)r;
+            x[1] = (uint64_t)x1;
+            g_cpu.sr[A6_SR_SPSR] &= ~(uint64_t)A6_C;
+        }
+        return 0;
+    }
+    if (pc == vec + 0x404 && g_ring_on) { xe_say("cx-darwin: instructions "); xe_hex((unsigned long)g_cpu.icount); xe_say("\n"); }
+    if (pc == vec + 0x404) XE(231, (long)(int)x[0], 0, 0, 0, 0);   /* main returned: exit */
+    if (pc - g_stubs < 4096) {
+        long k = (long)x[16] - 0x7100;
+        x[0] = (uint64_t)xn_emu_import(k, (long *)x);
+        return 0;
+    }
+    xe_fatal(4, "hvc");
+    return 1;
+}
+
+static int xe_start(unsigned long pc, unsigned long sp, long argc, char **argv, char **envp, char **apple) {
+    a6_cpu *c = &g_cpu;
+    a6_init(c);
+#if defined(_WIN32)
+    return -38;
+#else
+    g_vec = (unsigned int *)(long)__mmap(0, 4096, 3, 0x22, -1, 0);   /* offset 0: not sy_syscall6 */
+#endif
+    if ((long)g_vec < 0) return (int)(long)g_vec;
+    g_vec[0x200 / 4] = 0xd4000002u;                                /* hvc #0 */
+    g_vec[0x204 / 4] = 0xd69f03e0u;                                /* eret */
+    g_vec[0x400 / 4] = 0xd4000002u;                                /* exit stub: hvc #0 at +0x404 */
+    g_vec[0x400 / 4] = 0xd503201fu;                                /* nop */
+    g_vec[0x404 / 4] = 0xd4000002u;
+    g_stubs = xn_emu_stub_page();
+    /* one RAM window over the whole user address space, host = guest address */
+    if (a6_ram_add(c, 0, (unsigned char *)0, 1UL << 47, 0) < 0) return -12;
+    c->sr[A6_SR_VBAR] = (unsigned long)g_vec;
+    c->sr[A6_SR_SCTLR] |= 1UL << 23;                               /* SPAN: no PAN on exceptions */
+    c->sr[A6_SR_CPACR] = 3UL << 20;                                /* FP/SIMD on */
+    c->call = xe_call;
+    c->clock = xe_clock;
+    c->daif = 0;
+    c->x[0] = (uint64_t)argc; c->x[1] = (uint64_t)argv; c->x[2] = (uint64_t)envp; c->x[3] = (uint64_t)apple;
+    c->x[30] = (unsigned long)g_vec + 0x400;
+    c->sp[1] = sp;
+    c->pc = pc;
+    for (int i = 0; envp && envp[i]; i++) {
+        const char *e = envp[i];
+        if (e[0] == 'X' && e[1] == 'N' && e[2] == 'U' && e[3] == '_' && e[4] == 'A' && e[5] == '6' && e[6] == '4') g_ring_on = e[7] == 'S' ? 2 : 1;
+    }
+    for (;;) {
+        if (g_ring_on) g_ring[g_ring_i++ & 255] = c->pc;
+        int r = a6_run(c, g_ring_on == 1 ? 1 : 20000);
+        if (r == A6_RUN_STOP && !g_sig_check) xe_fatal(4, c->why[0] ? c->why : "cpu stop");
+        /* a signal caught during a system call is delivered right after it returns: finish
+           the ERET in the vector page first */
+        if (c->pc - (unsigned long)g_vec < 4096 && g_sig_check) { g_sig_check = 0; r = a6_run(c, 1); }
+        if (c->pc - (unsigned long)g_vec >= 4096) {
+            unsigned long h[4];
+            g_sig_check = 0;
+            int ds = xn_emu_next_signal(g_uc, h);
+            if (ds) xe_deliver(ds, h);
+        }
+    }
+    return 0;
+}
+
+int xne_install(void) {
+    xn_set_emu(xe_start);
+    return 0;
+}
