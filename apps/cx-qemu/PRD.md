@@ -83,9 +83,12 @@ PR, so this stays a description of the system as it is, not a history.
   `MAP_PRIVATE` copy-on-write, so N forks share one image (fork answers in ~0.13 s on KVM accel).
   Soft-CPU snapshots (x86_64 PC and arm64 virt via `vmas` save/load) and CoW fork disks in [#55]
   (x86 fork 0.37 s vs 143 s boot; arm64 0.28 s vs 29 s).
-- **Cross-OS user mode** `vm.xnu` / `apps/cx-darwin` ([#64]): runs cx-built macOS x86_64 programs on
-  Linux x86_64 with no VM, via Linux Syscall User Dispatch and Darwin syscall translation
-  (186/193 checks). Cheaper than plan V5 (tape-based xlate) for the macOS CI cells.
+- **Cross-OS user mode** `vm.xnu` / `vm.xnuemu` / `apps/cx-darwin` ([#64]): runs cx-built macOS
+  programs on Linux with no VM: Mach-O loader + Darwin syscall/signal translation. osx/x86_64 on
+  x86_64 hosts traps syscalls with SUD (190/193 checks); osx/arm64 on arm64 hosts patches
+  `svc #0x80` to `brk`; osx/arm64 on x86_64 hosts runs on the `vm.a64` soft CPU in user mode
+  (flat guest = host addresses, svc to a VBAR stub, 151/191 checks, the rest mostly timeouts at
+  ~30 MIPS until the a64 block translator lands). Cheaper than plan V5 (tape-based xlate).
 
 ### Layer 4: agent control (computer use)
 
@@ -188,7 +191,8 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | user NAT | `vm.unet`: network address translation in user space (ARP, DHCP, DNS, TCP/UDP), no root |
 | snapshot / fork | save a running VM's state; start many VMs from it at once |
 | SUD | Linux Syscall User Dispatch: makes a program's syscalls trap to a handler; how cx-darwin runs macOS programs |
-| cx-darwin | cross-OS user mode: cx-built macOS programs on Linux, no VM (`vm.xnu`) |
+| cx-darwin | cross-OS user mode: cx-built macOS programs on Linux, no VM (`vm.xnu`; `vm.xnuemu` runs osx/arm64 on x86_64 hosts on the vm.a64 soft CPU) |
+| svc patching | on arm64 Linux hosts cx-darwin rewrites each `svc #0x80` to `brk`, so SIGTRAP hands the Darwin syscall to the translator |
 | a11y | accessibility: the UI element tree agents read and act on |
 | AT-SPI | Linux accessibility API (over D-Bus) |
 | UIA | Windows UI Automation (accessibility API, COM) |
@@ -256,7 +260,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 |---|---|---|---|---|---|---|
 | Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022 (backend from [#29], machine rebuilt on the UEFI PC in [#53]; job `whp` in [vm-kvm][vmkvm]) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 SMP `--smp 4` brings up 4 CPUs, vCPUs time-sliced on one host thread until cx has threads ([#57]; nested run by dispatch, nightly after merge) · ✅ HVF boots Ubuntu on M4 in 0.12 s ([#24]; [vm-kvm-arm64][vka] M4 job) · 🟡 VZ ([#34]) | 🟡 minimal Windows 11 image boots to the desktop on KVM accel via the cx UEFI PC (OVMF, ACPI, NVMe), guest agent ready on COM2 after 352 s; Linux through the same UEFI PC runs on every PR ([#53]; Windows jobs by dispatch in [vm-kvm][vmkvm]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots macOS 26 headless on the M4 Pro, manual run 2026-12-18 ([#34]) | 🟡 Rosetta installed in the macOS arm64 guest ([#34]); no x86_64 job run yet |
 | Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) · 🟡 block translator `vm.x86bt` on x86-64 hosts: Ubuntu kernel boot 145 s → 5.5 s, 26x ([#73], soft-cpu jobs in [vm-kvm][vmkvm]; arm64 hosts and arm64 guests still interpret) | ✅ vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel: `run --arch arm64 --accel soft` ([vm-kvm][vmkvm], [#39]); unit checks on 5 host types | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
-| Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | ⬜ cx-darwin arm64 | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 186/193 checks ([branch][cxdarwin]) |
+| Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | 🟡 cx-darwin: on Linux arm64 by svc patching (CI leg ubuntu-24.04-arm); on Linux x86_64 on the vm.a64 soft CPU, 151/191 checks ([#64]) | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 190/193 checks ([#64]) |
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 UEFI PC: PS/2 keyboard + mouse, USB xHCI absolute tablet, `cx-qemu fw --mcp`; Linux-through-OVMF input e2e 18/18 + PS/2-only 17/17 on KVM accel and soft CPU (job kvm-fw-input); Windows 11 image on KVM accel driven end to end 12/12 (agent 307 s, notepad found via UIA, click by USB tablet, typing by PS/2 read back; dispatch job win-input, run 50316118285) ([#58]) | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
 | Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent in the VM: tree, find, invoke, set_value/get_value on TextEdit; Accessibility granted with no owner input; schema check covers qax ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
 | Computer-use v2 (Unicode, clipboard, drag, recording) | 🟡 [#30] merged; its KVM-accel desktop e2e passed on the PR, main run pending ([vm-kvm][vmkvm]) | 🟡 v1 tools green on arm64; v2 tools not exercised there yet ([#30], [#43]) | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); MCP tools in a Windows VM on the UEFI PC (`cx-qemu fw --mcp`): status, screenshot, a11y_tree/find, spawn, click, type green on KVM accel (win-input, [#58]); v2 extras not yet run in the VM | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | 🟡 all v2 tools in the VM: Chinese/emoji typing and paste (CGEvent Unicode), clipboard round trip, drag, holds, key_down/up, screen_diff, screen_stable, recording ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
@@ -281,8 +285,8 @@ Owner rule: use the accelerator when present, always keep the soft path.
 
 | Host \ Guest | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
-| **Linux x64** | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | ✅ soft, boots Ubuntu arm64 ([vm-kvm][vmkvm], [#39]) | 🟡 KVM accel, UEFI PC boots the Windows image to the desktop ([#53]; dispatch jobs in [vm-kvm][vmkvm]) · ⬜ soft (UEFI PC boots Linux on soft; Windows not tried) | ⬜ soft | ✖ Apple hardware only | ✖ full OS · 🟡 cx-darwin user mode, 186/193 ([branch][cxdarwin]) |
-| **Linux arm64** | 🟡 soft (unit checks on ubuntu-24.04-arm; no boot run here) · ⬜ xlate | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka]) · 🟡 soft ([#39]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ KVM accel · ⬜ soft | ✖ | ✖ full OS · ⬜ cx-darwin needs vm.a64 user mode |
+| **Linux x64** | ✅ KVM accel ([vm-kvm][vmkvm]) · ✅ soft ([vm-kvm][vmkvm]) | ✅ soft, boots Ubuntu arm64 ([vm-kvm][vmkvm], [#39]) | 🟡 KVM accel, UEFI PC boots the Windows image to the desktop ([#53]; dispatch jobs in [vm-kvm][vmkvm]) · ⬜ soft (UEFI PC boots Linux on soft; Windows not tried) | ⬜ soft | ✖ full OS · 🟡 cx-darwin user mode on the vm.a64 soft CPU, 151/191 ([#64]) | ✖ full OS · 🟡 cx-darwin user mode, 190/193 ([#64]) |
+| **Linux arm64** | 🟡 soft (unit checks on ubuntu-24.04-arm; no boot run here) · ⬜ xlate | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka]) · 🟡 soft ([#39]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ KVM accel · ⬜ soft | ✖ full OS · 🟡 cx-darwin user mode, svc patching ([#64]) | ✖ full OS · ⬜ cx-darwin needs vm.x86 user mode |
 | **Win x64** | 🟡 WHP + user-space PIC/PIT/APIC/I-O APIC (backend from [#29], machine in [#53]; job `whp`) · ✅ soft, boots Linux on windows-2022 ([vm-kvm][vmkvm]) | 🟡 soft (unit checks on windows-2022, [#39]; no boot run here) | ⬜ WHP · ⬜ soft | ⬜ soft | ✖ | ✖ |
 | **Win arm64** | 🟡 soft (unit checks on windows-11-arm) · ⬜ xlate | ⬜ WHP arm64 · 🟡 soft ([#39]; unit checks only here) | ⬜ in-guest x64 · ⬜ soft | ⬜ WHP arm64 · ⬜ soft | ✖ | ✖ |
 | **macOS arm64** (M4 Pro) | 🟡 VZ+Rosetta ([#34]) · ✅ soft, boots Linux on macos-15 ([vm-kvm][vmkvm]) | ✅ HVF boots Ubuntu in 0.12 s ([#24]; [vm-kvm-arm64][vka] M4 job) · 🟡 VZ ([#34]) · 🟡 soft (unit checks on macos-15, [#39]) | ⬜ in-guest x64 (in a Win arm64 guest) · ⬜ soft | ⬜ HVF (V4: arm64 UEFI) | 🟡 VZ ([#34]); max 2 per Mac | 🟡 in-guest x64: Rosetta in the macOS arm64 guest (pinned at macOS 27) |
@@ -338,8 +342,8 @@ even lighter needs are met, and let both evolve together, sharing what they have
    [#29] already gives a PC machine. Then UIA computer-use in that VM.
 3. **Windows arm64 (V4) can start before HVF work is free:** develop arm64 UEFI boot on the soft
    arm64 CPU ([#39]) in hosted CI, then move it to HVF on the M4 Pro.
-4. **Cross-target user mode is cheaper than V5.** cx-darwin already runs 96% of osx/x86_64 checks
-   on Linux. Extend it to osx/arm64 (Linux arm64 kernel, and vm.a64 user mode on x86_64) before
+4. **Cross-target user mode is cheaper than V5.** cx-darwin already runs 98% of osx/x86_64 checks
+   on Linux ([#64]). Extend it to osx/arm64 (Linux arm64 kernel, and vm.a64 user mode on x86_64) before
    the full tape-based xlate; it covers the macOS cells while Mac capacity is 2 VMs.
 5. **Runners next:** Linux arm64 (HVF board from [#24]) and macOS guests ([#34]) are the
    cheapest runner cells to turn green after Linux x64.
@@ -372,7 +376,7 @@ each stage.
 | arm64 MCP + VNC, nightly nested e2e | [#43] (merged) | Linux arm64 screen rows |
 | arm64 snapshot / fork (KVM accel) | [#54] (merged) | Linux arm64 snapshot |
 | arm64 SMP vCPUs | [#57] | Linux arm64 boot |
-| cx-darwin (macOS programs on Linux) | [branch][cxdarwin] | cross-target user mode |
+| cx-darwin (macOS programs on Linux) | [#64] | cross-target user mode |
 | WHP accelerator + x86 PC and UEFI PC on WHP | [#53] (takes over [#29]) | Windows host |
 | Computer-use v2 | [#30] (merged) | computer-use row |
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
@@ -386,7 +390,6 @@ each stage.
 
 [vmkvm]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm.yml?query=branch%3Amain
 [cxqr]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/cxq-runner.yml?query=branch%3Amain
-[cxdarwin]: https://github.com/partnernetsoftware/cx-pkgs/tree/claude/project-thread-57oa6k/apps/cx-darwin
 [#53]: https://github.com/partnernetsoftware/cx-pkgs/pull/53
 [#54]: https://github.com/partnernetsoftware/cx-pkgs/pull/54
 [#55]: https://github.com/partnernetsoftware/cx-pkgs/pull/55
