@@ -1,0 +1,251 @@
+/* apps/cxq-check/cxq-check.cx -- native pre-push check: run a command of your working tree inside
+ * a Windows guest of cx-qemu (win/x86_64 today), before pushing, and get its output and exit status.
+ *
+ *   cxq-check prepare --cx-qemu BIN --firmware OVMF.fd --disk WIN.raw --snapshot DIR [--mem MB] [--smp N]
+ *       boot the Windows disk once (a throwaway copy is NOT made: give a copy), wait for the guest
+ *       agent, save the machine to DIR (cx-qemu fw --snapshot): later runs fork it in ~a second.
+ *   cxq-check run --cx-qemu BIN --firmware OVMF.fd (--restore DIR | --disk WIN.raw [--mem MB])
+ *                 [--repo DIR | --tar FILE.tgz] [--cx CX.COM] [--timeout SEC] [--keep DIR] -- COMMAND...
+ *       fork the snapshot (or cold-boot a disk), send the tree (git ls-files -co of --repo, as a
+ *       .tgz) and --cx through the guest agent, unpack in C:\work, run COMMAND with cmd.exe there,
+ *       print the output, exit with the command's status. Exit: 0 command passed, N its status,
+ *       124 timeout, 2 usage, 1 harness failure.
+ *
+ * Example (cx-pkgs, from the repo root):
+ *   cxq-check run --cx-qemu ~/cxq/bin/cx-qemu --firmware ~/cxq/OVMF.fd --restore ~/cxq/win-snap \
+ *       --repo . --cx cx.com -- cx.com -run tools/verify-index.cx
+ *
+ * One guest, one command, then the fork is discarded: nothing a check does is kept. */
+#pragma cx use sys.proc
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sys.env
+#pragma cx use json.json
+#pragma cx use crypto.b64
+#pragma cx use mem.heap
+
+static sy_child_t qc_c;
+static char qc_buf[16 << 20];
+static long qc_n, qc_id = 10;
+
+static void qc_send(const char *s) {
+    sy_write_all(qc_c.in_fd, s, (long)strlen(s));
+    sy_write_all(qc_c.in_fd, "\n", 1);
+}
+
+static js_val *qc_wait(long id, long ms) {
+    int64_t end = sy_mono_ns() + (int64_t)ms * 1000000;
+    for (;;) {
+        long j, start = 0;
+        js_val *hit = 0;
+        for (j = 0; j < qc_n; j++) {
+            if (qc_buf[j] != '\n') continue;
+            if (!hit) {
+                char err[64];
+                js_val *v = js_parse(qc_buf + start, j - start, err, sizeof err);
+                if (v && js_get(v, "id") && (long)js_num(js_get(v, "id")) == id) hit = v;
+                else if (v) js_free(v);
+            }
+            start = j + 1;
+            if (hit) break;
+        }
+        if (start > 0) {
+            memmove(qc_buf, qc_buf + start, (size_t)(qc_n - start));
+            qc_n -= start;
+        }
+        if (hit) return hit;
+        if (sy_mono_ns() >= end) return 0;
+        if (sy_readable(qc_c.out_fd, 100) > 0) {
+            long k;
+            if (qc_n >= (long)sizeof qc_buf) return 0;
+            k = sy_read(qc_c.out_fd, qc_buf + qc_n, (long)sizeof qc_buf - qc_n);
+            if (k <= 0) return 0;
+            qc_n += k;
+        }
+    }
+}
+
+/* call tool NAME with ARGS (JSON text of at most BIG bytes); the first content text (malloc'd) or 0 */
+static char *qc_call(const char *name, const char *args, long ms, int *err) {
+    long id = ++qc_id, n = (long)strlen(args) + 256;
+    char *msg = (char *)malloc((size_t)n), *out;
+    js_val *v, *r;
+    const char *t;
+    snprintf(msg, (size_t)n, "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":\"tools/call\",\"params\":{\"name\":\"%s\",\"arguments\":%s}}", id, name, args);
+    qc_send(msg);
+    free(msg);
+    v = qc_wait(id, ms);
+    *err = 1;
+    if (!v) return 0;
+    r = js_get(v, "result");
+    *err = js_bool(js_get(r, "isError"));
+    t = js_str(js_get(js_at(js_get(r, "content"), 0), "text"));
+    out = strdup(t ? t : "");
+    js_free(v);
+    return out;
+}
+
+static int qc_sh(const char *line) {
+    char *av[] = {"sh", "-c", (char *)line, 0};
+    sy_spawn_t o;
+    sy_exit_t st;
+    sy_spawn_init(&o);
+    o.argv = av;
+    o.deadline_ms = 600000;
+    memset(&st, 0, sizeof st);
+    if (sy_proc_run(&o, &st) < 0) return -1;
+    return sy_exit_code(&st);
+}
+
+static int qc_usage(void) {
+    printf("usage: cxq-check prepare|run --cx-qemu BIN --firmware OVMF.fd ... (see the file header)\n");
+    return 2;
+}
+
+/* send FILE to GUESTPATH in 192 KiB pieces, joined with copy /b */
+static int qc_put(const char *file, const char *guest) {
+    unsigned char *b = 0;
+    int64_t n = 0, off = 0;
+    int err = 0, part = 0;
+    char *args, *t, join[1024];
+    const long chunk = 192 << 10;
+    if (sy_read_file(file, &b, &n, (int64_t)1 << 30) != 0) { printf("cxq-check: cannot read %s\n", file); return -1; }
+    args = (char *)malloc((size_t)(chunk * 4 / 3 + 512));
+    snprintf(join, sizeof join, "copy /b");
+    while (off < n || (n == 0 && part == 0)) {
+        long c = (long)(n - off < chunk ? n - off : chunk), k;
+        char path[96], *p = args;
+        snprintf(path, sizeof path, "%s.part%03d", guest, part);
+        p += sprintf(p, "{\"path\":\"%s\",\"base64\":\"", path);
+        k = cs_b64_encode(b + off, c, p, chunk * 2);
+        p += k;
+        p += sprintf(p, "\"}");
+        t = qc_call("write_file", args, 120000, &err);
+        if (!t || err) { printf("cxq-check: write_file %s failed: %s\n", path, t ? t : "no answer"); free(t); free(args); mm_free(b); return -1; }
+        free(t);
+        snprintf(join + strlen(join), sizeof join - strlen(join), "%s%s.part%03d", part ? "+" : " ", guest, part);
+        part++;
+        off += c;
+        if (n == 0) break;
+    }
+    free(args);
+    mm_free(b);
+    snprintf(join + strlen(join), sizeof join - strlen(join), " %s", guest);
+    {
+        char a[1400];
+        snprintf(a, sizeof a, "{\"argv\":[\"cmd.exe\",\"/d\",\"/c\",\"%s\"],\"timeout_ms\":120000}", join);
+        t = qc_call("exec", a, 130000, &err);
+        if (!t || err || strncmp(t, "exit 0", 6)) { printf("cxq-check: join failed: %s\n", t ? t : "no answer"); free(t); return -1; }
+        free(t);
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *qemu = 0, *fw = 0, *disk = 0, *snap = 0, *restore = 0, *repo = 0, *tar = 0, *cx = 0, *keep = 0, *mem = "3072", *smp = "2";
+    int i, cmd0 = -1, prepare, timeout = 900, err = 0, rc;
+    char *av[40], tarpath[512], line[2048];
+    int n = 0;
+    sy_spawn_t o;
+    if (argc < 2) return qc_usage();
+    prepare = !strcmp(argv[1], "prepare");
+    if (!prepare && strcmp(argv[1], "run")) return qc_usage();
+    for (i = 2; i < argc; i++) {
+        int has = i + 1 < argc;
+        if (!strcmp(argv[i], "--")) { cmd0 = i + 1; break; }
+        else if (has && !strcmp(argv[i], "--cx-qemu")) qemu = argv[++i];
+        else if (has && !strcmp(argv[i], "--firmware")) fw = argv[++i];
+        else if (has && !strcmp(argv[i], "--disk")) disk = argv[++i];
+        else if (has && !strcmp(argv[i], "--snapshot")) snap = argv[++i];
+        else if (has && !strcmp(argv[i], "--restore")) restore = argv[++i];
+        else if (has && !strcmp(argv[i], "--repo")) repo = argv[++i];
+        else if (has && !strcmp(argv[i], "--tar")) tar = argv[++i];
+        else if (has && !strcmp(argv[i], "--cx")) cx = argv[++i];
+        else if (has && !strcmp(argv[i], "--keep")) keep = argv[++i];
+        else if (has && !strcmp(argv[i], "--mem")) mem = argv[++i];
+        else if (has && !strcmp(argv[i], "--smp")) smp = argv[++i];
+        else if (has && !strcmp(argv[i], "--timeout")) timeout = atoi(argv[++i]);
+        else return qc_usage();
+    }
+    if (!qemu || !fw) return qc_usage();
+    if (prepare) {
+        if (!disk || !snap) return qc_usage();
+        av[n++] = (char *)qemu; av[n++] = "fw"; av[n++] = "--accel"; av[n++] = "kvm"; av[n++] = "--firmware"; av[n++] = (char *)fw;
+        av[n++] = "--nvme"; av[n++] = (char *)disk; av[n++] = "--mem"; av[n++] = (char *)mem; av[n++] = "--smp"; av[n++] = (char *)smp;
+        av[n++] = "--fb"; av[n++] = "1024x768"; av[n++] = "--resets"; av[n++] = "6"; av[n++] = "--timeout"; av[n++] = "1500";
+        av[n++] = "--com2-expect"; av[n++] = "{\"event\":\"ready\"}"; av[n++] = "--snapshot"; av[n++] = (char *)snap; av[n] = 0;
+        {
+            sy_exit_t st;
+            sy_spawn_init(&o);
+            o.argv = av;
+            o.flags = SY_SPAWN_NO_PATH;
+            memset(&st, 0, sizeof st);
+            if (sy_proc_run(&o, &st) < 0) return 1;
+            printf("cxq-check: prepare %s (cx-qemu status %d)\n", sy_exit_code(&st) == 0 ? "done" : "FAILED", sy_exit_code(&st));
+            return sy_exit_code(&st) == 0 ? 0 : 1;
+        }
+    }
+    if (cmd0 < 0 || cmd0 >= argc || (!restore && !disk)) return qc_usage();
+    if (repo) {
+        snprintf(tarpath, sizeof tarpath, "%s/cxq-check-%d.tgz", sy_tmpdir(), (int)sy_pid());
+        snprintf(line, sizeof line, "git -C '%s' ls-files -co --exclude-standard -z | tar -czf '%s' -C '%s' --null -T -", repo, tarpath, repo);
+        if (qc_sh(line) != 0) { printf("cxq-check: cannot pack %s\n", repo); return 1; }
+        tar = tarpath;
+    }
+    av[n++] = (char *)qemu; av[n++] = "fw"; av[n++] = "--mcp"; av[n++] = "--accel"; av[n++] = "kvm"; av[n++] = "--firmware"; av[n++] = (char *)fw;
+    if (restore) { av[n++] = "--restore"; av[n++] = (char *)restore; }
+    else { av[n++] = "--nvme"; av[n++] = (char *)disk; av[n++] = "--mem"; av[n++] = (char *)mem; av[n++] = "--smp"; av[n++] = (char *)smp; av[n++] = "--fb"; av[n++] = "1024x768"; av[n++] = "--resets"; av[n++] = "6"; }
+    av[n] = 0;
+    sy_spawn_init(&o);
+    o.argv = av;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_PIPE;
+    o.out_fd = SY_STDIO_PIPE;
+    if (sy_proc_spawn(&o, &qc_c) < 0) { printf("cxq-check: cannot start cx-qemu\n"); return 1; }
+    qc_send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cxq-check\",\"version\":\"0\"}}}");
+    if (!qc_wait(1, 30000)) { printf("cxq-check: cx-qemu did not answer\n"); return 1; }
+    qc_send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    {
+        int64_t t0 = sy_mono_ns();
+        char *t = 0;
+        for (i = 0; i < 80; i++) {
+            t = qc_call("wait_for", "{\"condition\":\"agent\",\"timeout_ms\":30000}", 40000, &err);
+            if (t && !err) break;
+            free(t);
+            t = 0;
+        }
+        if (!t) { printf("cxq-check: the guest agent never came up\n"); sy_proc_kill(&qc_c, 9); return 1; }
+        free(t);
+        printf("cxq-check: agent up after %.1f s\n", (double)(sy_mono_ns() - t0) / 1e9);
+    }
+    if (tar && qc_put(tar, "C:\\cxq-in.tgz") != 0) { sy_proc_kill(&qc_c, 9); return 1; }
+    if (cx && qc_put(cx, "C:\\cx.com") != 0) { sy_proc_kill(&qc_c, 9); return 1; }
+    {
+        char *t, a[4096], cmd[2048];
+        int k;
+        snprintf(cmd, sizeof cmd, "rmdir /s /q C:\\work 2>nul & mkdir C:\\work");
+        if (tar) strcat(cmd, " & tar -xzf C:\\cxq-in.tgz -C C:\\work");
+        if (cx) strcat(cmd, " & copy /y C:\\cx.com C:\\work\\cx.com >nul");
+        strcat(cmd, " & cd /d C:\\work &");
+        for (k = cmd0; k < argc; k++) { strcat(cmd, " "); strcat(cmd, argv[k]); }
+        {
+            char esc[4096];
+            int e = 0, j;
+            for (j = 0; cmd[j] && e < (int)sizeof esc - 2; j++) {
+                if (cmd[j] == '\\' || cmd[j] == '"') esc[e++] = '\\';
+                esc[e++] = cmd[j];
+            }
+            esc[e] = 0;
+            snprintf(a, sizeof a, "{\"argv\":[\"cmd.exe\",\"/d\",\"/c\",\"%s\"],\"timeout_ms\":%d}", esc, timeout * 1000);
+        }
+        t = qc_call("exec", a, (long)timeout * 1000 + 30000, &err);
+        if (!t) { printf("cxq-check: TIMEOUT after %d s\n", timeout); sy_proc_kill(&qc_c, 9); return 124; }
+        printf("%s", t);
+        rc = strncmp(t, "exit ", 5) == 0 ? atoi(t + 5) : 1;
+        free(t);
+    }
+    (void)keep;
+    sy_proc_kill(&qc_c, 9);
+    return rc;
+}
