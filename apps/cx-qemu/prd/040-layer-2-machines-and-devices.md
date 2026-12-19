@@ -8,7 +8,9 @@
   boots the minimal Windows 11 image to the desktop on KVM accel and on WHP ([#84]). On WHP the
   guest is told the APIC timer always runs (CPUID leaf 6), which the Windows HAL needs. `--smp N`
   (1..8, KVM accel, [#84]): vCPUs take turns on one host thread, one 1 ms tick each; MADT, DSDT and
-  fw_cfg carry the count; soft CPU and WHP keep one vCPU; snapshots refuse more than one.
+  fw_cfg carry the count; the soft CPU keeps one vCPU; snapshots refuse more than one. On WHP
+  ([#98]) the same flag makes one WHP vCPU per CPU, each with its own user-space local APIC; the
+  APs stay parked until the guest sends INIT and start-up IPIs; vCPUs take turns on one thread.
 - **arm64 virt** `vm.virt` + `vm.fdt` + `vm.pl011` (main): GICv3 layout, PL011 console and agent
   UART, PL031 RTC, PSCI, simple-framebuffer; SMP `--smp N` ([#57]).
 - **arm64 virt, UEFI** `vm.virtfw` + `vm.acpiarm` over `vm.virt` ([#85]; `cx-qemu fw --arch arm64`,
