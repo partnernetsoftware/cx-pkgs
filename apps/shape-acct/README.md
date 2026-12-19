@@ -12,7 +12,9 @@ project hits a gap, the fix adds that project's shape here.
     ./shape-acct DIR        # DIR: an existing scratch directory
 
 The last line is `SHAPE_ACCT PASS pass=21 fail=0`. `tests/check-shape-acct.cx` builds and runs it.
-SQLite needs `--via-tape`: the default backends refuse sqlite3.c. The rows for macOS and Windows
-in `facts/apps-tests-manifest.tsv` are `known-break` until Tape builds the network stack there.
+SQLite needs `--via-tape`: the default backends refuse sqlite3.c (root `sqlite3-legacy`; they are
+frozen, so there is no default-backend check for this program). The rows for macOS and Windows
+in `facts/apps-tests-manifest.tsv` are `known-break`, each naming its root (`syscall6-darwin`,
+`winbridge`) and the version it expires at; a row goes when its root closes.
 
 Rules and background: company-dev-hub `docs/products/cx-freeze-spec.md`, section 3.2k.
