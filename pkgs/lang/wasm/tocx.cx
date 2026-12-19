@@ -1,0 +1,2015 @@
+#pragma cx module tocx
+/* pkgs/lang/wasm/tocx.cx -- WebAssembly binary to .cx source translator (prototype), pure .cx.
+ *
+ * Reads one WebAssembly 1.0 binary module and writes one .cx module with the same behaviour: every
+ * wasm function becomes a C function, the operand stack becomes local variables, structured control
+ * flow becomes labels and gotos, linear memory becomes one bounds-checked heap block. The output
+ * needs nothing but the C99 names of the prelude; cx.com is not changed and knows nothing of wasm.
+ *
+ *   long wx_translate(const unsigned char *in, long n, const wx_opts *o,
+ *                     char **out, long *outlen, char *err, long errcap)
+ *
+ * Result: 0 and *OUT (NUL-terminated, *OUTLEN bytes, free with free()) or -EINVAL with a message in
+ * ERR that starts with a stable code:
+ *   CXL-wasm-magic        not a version 1 wasm binary
+ *   CXL-wasm-truncated    the binary ends inside an item, or a size field points past the end
+ *   CXL-wasm-malformed    bad LEB128, section order, section size, index or constant expression
+ *   CXL-wasm-type         the code does not type-check (operand stack, branch or call mismatch)
+ *   CXL-wasm-unsupported  valid wasm this prototype does not translate (list below)
+ *   CXL-wasm-limit        over a cap of this translator or of cx (list below)
+ * -ENOMEM when the output cannot be allocated. Same input and options give byte-identical output.
+ *
+ * Translated: the whole MVP instruction set (control, call, call_indirect, locals, globals, every
+ * load and store, memory.size/grow, i32/i64/f32/f64 arithmetic, comparisons and conversions), the
+ * sign-extension operators, saturating float-to-int conversions, memory.copy and memory.fill,
+ * typed select, blocks with parameters; active data and element segments with constant offsets;
+ * function, memory and global exports; function imports; the start function.
+ * Not translated (CXL-wasm-unsupported): multi-value results, imported memories, tables and
+ * globals, exported tables, passive segments with memory.init/data.drop, table.* instructions,
+ * reference types, SIMD, threads, exceptions, tail calls, 64-bit memories.
+ * Caps (CXL-wasm-limit): 23 parameters per function, 50000 locals per function, operand stack
+ * depth 256, block nesting 256, names of 80 bytes, 65536 table slots, 240 data segments.
+ * cx allows 512 local variables per function on arm64, so a function with more than 300 wasm
+ * locals keeps them in four arrays (one per type) instead of one C variable each.
+ *
+ * Shape of the output for module M (option `module`):
+ *   - exported function NAME  ->  M_NAME, with int32_t / int64_t / float / double parameters;
+ *     characters outside [A-Za-z0-9_] in NAME become '_'
+ *   - exported memory         ->  unsigned char *M_memory(void), long M_memory_bytes(void); the
+ *     pointer is valid until the next call that may grow the memory
+ *   - exported global NAME    ->  a getter M_global_NAME(void)
+ *   - imported function env.NAME -> a call to the C function NAME; from another import module X,
+ *     X_NAME. With `uses` the output gets one `#pragma cx use` line per listed module and no
+ *     prototypes (the used modules declare the imports); without it, prototypes are emitted.
+ *   - everything else is static and named M_w_*.
+ * The instance is created on the first call of any export (memory, globals, data, start function).
+ * One instance per module, not thread safe.
+ *
+ * Safety of the output: every memory access is bounds-checked against the current memory size,
+ * indirect calls go through a per-signature switch (no function pointers), integer division and
+ * float-to-int conversion trap as the specification says, call depth is capped. A trap prints
+ * `wasm trap: REASON` on stderr and exits with status 70.
+ *
+ * Validation is the type check needed to translate. Code after an unconditional branch is skipped,
+ * not checked, so this is not a complete wasm validator.
+ * Not reentrant: one translation at a time. No third-party code. */
+
+enum { WX_I32 = 0x7f, WX_I64 = 0x7e, WX_F32 = 0x7d, WX_F64 = 0x7c };
+enum {
+    WX_MAXP = 23,
+    WX_MAXVARS = 400,
+    WX_SCALARS = 300,
+    WX_MAXLOCALS = 50000,
+    WX_MAXSTACK = 256,
+    WX_MAXCTL = 256,
+    WX_MAXNAME = 80,
+    WX_MAXTABLE = 65536,
+    WX_DEPTH_DEFAULT = 4096
+};
+
+typedef struct {
+    const char *module;  /* output module name, a C identifier; required */
+    const char *uses;    /* comma-separated modules that provide the imports, or 0 */
+    long depth_limit;    /* call depth cap of the output; 0 means 4096 */
+} wx_opts;
+
+typedef struct {
+    int np, nr;
+    unsigned char p[WX_MAXP + 1];
+    unsigned char r;
+    int canon;
+    int ci;
+} wx_type_t;
+
+typedef struct {
+    long type;
+    const unsigned char *body;
+    long blen;
+    char cname[2 * WX_MAXNAME + 8];
+} wx_func_t;
+
+typedef struct {
+    unsigned char type, mut;
+    unsigned long bits;
+} wx_glob_t;
+
+typedef struct {
+    char name[WX_MAXNAME + 8];
+    int kind;
+    long idx;
+} wx_exp_t;
+
+typedef struct {
+    unsigned long off;
+    const unsigned char *p;
+    long n;
+} wx_data_t;
+
+typedef struct {
+    int kind; /* 0 function, 1 block, 2 loop, 3 if */
+    long label;
+    int height;
+    int np, nr;
+    unsigned char pt[WX_MAXP + 1];
+    unsigned char rt;
+    int dead, used, has_else, then_live;
+} wx_ctl_t;
+
+/* ---- state ---- */
+
+static const unsigned char *wx_c, *wx_end;
+static int wx_bad;
+static char wx_msg[240];
+
+static wx_type_t *wx_types;
+static long wx_ntypes;
+static wx_func_t *wx_funcs;
+static long wx_nfuncs, wx_nimp;
+static wx_glob_t *wx_globs;
+static long wx_nglobs;
+static wx_exp_t *wx_exps;
+static long wx_nexps;
+static wx_data_t *wx_datas;
+static long wx_ndatas;
+static long *wx_tab;
+static long wx_ntab;
+static int wx_has_tab, wx_has_mem;
+static unsigned long wx_mem_min, wx_mem_max;
+static long wx_start;
+static long wx_ncode;
+
+static char wx_pfx[WX_MAXNAME + 8];
+static char wx_mod[WX_MAXNAME + 8];
+static long wx_depth_limit;
+
+static char *wx_ob[3];
+static long wx_on[3], wx_ocap[3];
+static int wx_cur;
+static int wx_oom;
+
+static char wx_ring[16][160];
+static int wx_ringi;
+
+static unsigned char wx_st[WX_MAXSTACK];
+static int wx_sp;
+static unsigned char wx_usedv[4][WX_MAXSTACK];
+static wx_ctl_t wx_ctl[WX_MAXCTL];
+static int wx_nc;
+static unsigned char wx_lt[WX_MAXLOCALS];
+static int wx_lix[WX_MAXLOCALS];
+static long wx_nl, wx_np;
+static int wx_larr;
+static long wx_label;
+static long wx_curfn;
+
+/* ---- errors and input ---- */
+
+static void wx_fail(const char *code, const char *what) {
+    if (wx_bad) return;
+    wx_bad = 1;
+    if (wx_curfn >= 0) snprintf(wx_msg, sizeof wx_msg, "CXL-wasm-%s: %s (function %ld)", code, what, wx_curfn);
+    else snprintf(wx_msg, sizeof wx_msg, "CXL-wasm-%s: %s", code, what);
+}
+
+static unsigned wx_u8(void) {
+    if (wx_bad) return 0;
+    if (wx_c >= wx_end) {
+        wx_fail("truncated", "unexpected end of input");
+        return 0;
+    }
+    return *wx_c++;
+}
+
+static unsigned long wx_uleb(int bits) {
+    unsigned long v = 0;
+    int sh = 0;
+    unsigned b;
+    for (;;) {
+        b = wx_u8();
+        if (wx_bad) return 0;
+        if (sh >= bits) {
+            wx_fail("malformed", "LEB128 too long");
+            return 0;
+        }
+        v |= (unsigned long)(b & 0x7f) << sh;
+        sh += 7;
+        if (!(b & 0x80)) break;
+    }
+    if (bits == 32 && v > 0xfffffffful) {
+        wx_fail("malformed", "LEB128 over 32 bits");
+        return 0;
+    }
+    return v;
+}
+
+static unsigned long wx_sleb(int bits) {
+    unsigned long v = 0;
+    int sh = 0;
+    unsigned b;
+    do {
+        b = wx_u8();
+        if (wx_bad) return 0;
+        if (sh >= bits + 6) {
+            wx_fail("malformed", "LEB128 too long");
+            return 0;
+        }
+        if (sh < 64) v |= (unsigned long)(b & 0x7f) << sh;
+        sh += 7;
+    } while (b & 0x80);
+    if (sh < 64 && (b & 0x40)) v |= ~0ul << sh;
+    return v;
+}
+
+static long wx_count(long cap, const char *what) {
+    unsigned long v = wx_uleb(32);
+    if (wx_bad) return 0;
+    if ((long)v > wx_end - wx_c) {
+        wx_fail("truncated", what);
+        return 0;
+    }
+    if ((long)v > cap) {
+        wx_fail("limit", what);
+        return 0;
+    }
+    return (long)v;
+}
+
+static int wx_valtype(unsigned t) {
+    return t == WX_I32 || t == WX_I64 || t == WX_F32 || t == WX_F64;
+}
+
+/* ---- output ---- */
+
+static void wx_put(const char *s, long n) {
+    int k = wx_cur;
+    if (wx_oom) return;
+    if (wx_on[k] + n + 1 > wx_ocap[k]) {
+        long cap = wx_ocap[k] ? wx_ocap[k] : 65536;
+        char *nb;
+        while (cap < wx_on[k] + n + 1) cap *= 2;
+        nb = (char *)realloc(wx_ob[k], (size_t)cap);
+        if (!nb) {
+            wx_oom = 1;
+            return;
+        }
+        wx_ob[k] = nb;
+        wx_ocap[k] = cap;
+    }
+    memcpy(wx_ob[k] + wx_on[k], s, (size_t)n);
+    wx_on[k] += n;
+    wx_ob[k][wx_on[k]] = 0;
+}
+
+static void wx_s(const char *s) {
+    wx_put(s, (long)strlen(s));
+}
+
+static char *wx_slot(void) {
+    wx_ringi = (wx_ringi + 1) & 15;
+    return wx_ring[wx_ringi];
+}
+
+static const char *wx_n(unsigned long v) {
+    char *r = wx_slot();
+    snprintf(r, 40, "%lu", v);
+    return r;
+}
+
+static int wx_tix(unsigned t) {
+    return t == WX_I32 ? 0 : t == WX_I64 ? 1 : t == WX_F32 ? 2 : 3;
+}
+
+static const char *wx_ctype(unsigned t) {
+    return t == WX_I32 ? "uint32_t" : t == WX_I64 ? "uint64_t" : t == WX_F32 ? "float" : "double";
+}
+
+static const char *wx_xtype(unsigned t) {
+    return t == WX_I32 ? "int32_t" : t == WX_I64 ? "int64_t" : t == WX_F32 ? "float" : "double";
+}
+
+static const char *wx_sv(unsigned t, int d) {
+    char *r = wx_slot();
+    snprintf(r, 40, "s%c%d", "ijfd"[wx_tix(t)], d);
+    return r;
+}
+
+static const char *wx_lv(long i) {
+    char *r = wx_slot();
+    if (wx_larr && i >= wx_np) snprintf(r, 40, "l%c[%d]", "ijfd"[wx_tix(wx_lt[i])], wx_lix[i]);
+    else snprintf(r, 40, "l%ld", i);
+    return r;
+}
+
+static const char *wx_fn(long i) {
+    char *r;
+    if (i < wx_nimp) return wx_funcs[i].cname;
+    r = wx_slot();
+    snprintf(r, 160, "%sf%ld", wx_pfx, i);
+    return r;
+}
+
+/* template: $1 $2 $3 are arguments, $P the private prefix */
+static void wx_t(const char *tpl, const char *a, const char *b, const char *c) {
+    const char *p = tpl, *q;
+    for (;;) {
+        q = p;
+        while (*q && *q != '$') q++;
+        if (q > p) wx_put(p, (long)(q - p));
+        if (!*q) return;
+        if (q[1] == '1') wx_s(a);
+        else if (q[1] == '2') wx_s(b);
+        else if (q[1] == '3') wx_s(c);
+        else if (q[1] == 'P') wx_s(wx_pfx);
+        p = q + 2;
+    }
+}
+
+/* ---- operand stack ---- */
+
+static const char *wx_push(unsigned t) {
+    if (wx_bad) return "si0";
+    if (wx_sp >= WX_MAXSTACK) {
+        wx_fail("limit", "operand stack too deep");
+        return "si0";
+    }
+    wx_st[wx_sp] = (unsigned char)t;
+    wx_usedv[wx_tix(t)][wx_sp] = 1;
+    wx_sp++;
+    return wx_sv(t, wx_sp - 1);
+}
+
+static int wx_floor(void) {
+    wx_ctl_t *f = &wx_ctl[wx_nc - 1];
+    return f->height + (f->kind == 0 ? 0 : 0);
+}
+
+static const char *wx_pop(unsigned t) {
+    if (wx_bad) return "si0";
+    if (wx_sp <= wx_floor()) {
+        wx_fail("type", "operand stack underflow");
+        return "si0";
+    }
+    if (wx_st[wx_sp - 1] != t) {
+        wx_fail("type", "operand type mismatch");
+        return "si0";
+    }
+    wx_sp--;
+    return wx_sv(t, wx_sp);
+}
+
+static unsigned wx_top(void) {
+    if (wx_bad) return WX_I32;
+    if (wx_sp <= wx_floor()) {
+        wx_fail("type", "operand stack underflow");
+        return WX_I32;
+    }
+    return wx_st[wx_sp - 1];
+}
+
+/* ---- numeric operators ---- */
+
+typedef struct {
+    unsigned char op, in, nin, out;
+    const char *tpl;
+} wx_op_t;
+
+#define WX_CMP(base, T, S)                                                                            \
+    {base + 0, T, 1, WX_I32, "($1 == 0)"},                                                            \
+        {base + 1, T, 2, WX_I32, "($1 == $2)"},                                                       \
+        {base + 2, T, 2, WX_I32, "($1 != $2)"},                                                       \
+        {base + 3, T, 2, WX_I32, "((" S ")$1 < (" S ")$2)"},                                          \
+        {base + 4, T, 2, WX_I32, "($1 < $2)"},                                                        \
+        {base + 5, T, 2, WX_I32, "((" S ")$1 > (" S ")$2)"},                                          \
+        {base + 6, T, 2, WX_I32, "($1 > $2)"},                                                        \
+        {base + 7, T, 2, WX_I32, "((" S ")$1 <= (" S ")$2)"},                                         \
+        {base + 8, T, 2, WX_I32, "($1 <= $2)"},                                                       \
+        {base + 9, T, 2, WX_I32, "((" S ")$1 >= (" S ")$2)"},                                         \
+        {base + 10, T, 2, WX_I32, "($1 >= $2)"}
+
+#define WX_FCMP(base, T)                                                                              \
+    {base + 0, T, 2, WX_I32, "($1 == $2)"},                                                           \
+        {base + 1, T, 2, WX_I32, "($1 != $2)"},                                                       \
+        {base + 2, T, 2, WX_I32, "($1 < $2)"},                                                        \
+        {base + 3, T, 2, WX_I32, "($1 > $2)"},                                                        \
+        {base + 4, T, 2, WX_I32, "($1 <= $2)"},                                                       \
+        {base + 5, T, 2, WX_I32, "($1 >= $2)"}
+
+#define WX_INT(base, T, W, M)                                                                         \
+    {base + 0, T, 1, T, "$Pclz" W "($1)"},                                                            \
+        {base + 1, T, 1, T, "$Pctz" W "($1)"},                                                        \
+        {base + 2, T, 1, T, "$Ppop" W "($1)"},                                                        \
+        {base + 3, T, 2, T, "$1 + $2"},                                                               \
+        {base + 4, T, 2, T, "$1 - $2"},                                                               \
+        {base + 5, T, 2, T, "$1 * $2"},                                                               \
+        {base + 6, T, 2, T, "$Pdivs" W "($1, $2)"},                                                   \
+        {base + 7, T, 2, T, "$Pdivu" W "($1, $2)"},                                                   \
+        {base + 8, T, 2, T, "$Prems" W "($1, $2)"},                                                   \
+        {base + 9, T, 2, T, "$Premu" W "($1, $2)"},                                                   \
+        {base + 10, T, 2, T, "$1 & $2"},                                                              \
+        {base + 11, T, 2, T, "$1 | $2"},                                                              \
+        {base + 12, T, 2, T, "$1 ^ $2"},                                                              \
+        {base + 13, T, 2, T, "$1 << ($2 & " M ")"},                                                   \
+        {base + 14, T, 2, T, "$Pshrs" W "($1, $2)"},                                                  \
+        {base + 15, T, 2, T, "$1 >> ($2 & " M ")"},                                                   \
+        {base + 16, T, 2, T, "$Protl" W "($1, $2)"},                                                  \
+        {base + 17, T, 2, T, "$Protr" W "($1, $2)"}
+
+#define WX_FLT(base, T, C)                                                                            \
+    {base + 0, T, 1, T, "(" C ")$Pfabs((double)$1)"},                                                 \
+        {base + 1, T, 1, T, "(" C ")$Pfneg((double)$1)"},                                             \
+        {base + 2, T, 1, T, "(" C ")$Pfceil((double)$1)"},                                            \
+        {base + 3, T, 1, T, "(" C ")$Pffloor((double)$1)"},                                           \
+        {base + 4, T, 1, T, "(" C ")$Pftrunc((double)$1)"},                                           \
+        {base + 5, T, 1, T, "(" C ")$Pfnear((double)$1)"},                                            \
+        {base + 6, T, 1, T, "(" C ")$Pfsqrt((double)$1)"},                                               \
+        {base + 7, T, 2, T, "$1 + $2"},                                                               \
+        {base + 8, T, 2, T, "$1 - $2"},                                                               \
+        {base + 9, T, 2, T, "$1 * $2"},                                                               \
+        {base + 10, T, 2, T, "$1 / $2"},                                                              \
+        {base + 11, T, 2, T, "(" C ")$Pfmin((double)$1, (double)$2)"},                                \
+        {base + 12, T, 2, T, "(" C ")$Pfmax((double)$1, (double)$2)"},                                \
+        {base + 13, T, 2, T, "(" C ")$Pfcopysign((double)$1, (double)$2)"}
+
+static const wx_op_t wx_ops[] = {
+    WX_CMP(0x45, WX_I32, "int32_t"),
+    WX_CMP(0x50, WX_I64, "int64_t"),
+    WX_FCMP(0x5b, WX_F32),
+    WX_FCMP(0x61, WX_F64),
+    WX_INT(0x67, WX_I32, "32", "31"),
+    WX_INT(0x79, WX_I64, "64", "63"),
+    WX_FLT(0x8b, WX_F32, "float"),
+    WX_FLT(0x99, WX_F64, "double"),
+    {0xa7, WX_I64, 1, WX_I32, "(uint32_t)$1"},
+    {0xa8, WX_F32, 1, WX_I32, "$Ptis32((double)$1)"},
+    {0xa9, WX_F32, 1, WX_I32, "$Ptiu32((double)$1)"},
+    {0xaa, WX_F64, 1, WX_I32, "$Ptis32($1)"},
+    {0xab, WX_F64, 1, WX_I32, "$Ptiu32($1)"},
+    {0xac, WX_I32, 1, WX_I64, "(uint64_t)(int64_t)(int32_t)$1"},
+    {0xad, WX_I32, 1, WX_I64, "(uint64_t)$1"},
+    {0xae, WX_F32, 1, WX_I64, "$Ptis64((double)$1)"},
+    {0xaf, WX_F32, 1, WX_I64, "$Ptiu64((double)$1)"},
+    {0xb0, WX_F64, 1, WX_I64, "$Ptis64($1)"},
+    {0xb1, WX_F64, 1, WX_I64, "$Ptiu64($1)"},
+    {0xb2, WX_I32, 1, WX_F32, "(float)(int32_t)$1"},
+    {0xb3, WX_I32, 1, WX_F32, "(float)$1"},
+    {0xb4, WX_I64, 1, WX_F32, "$Pcvs64f($1)"},
+    {0xb5, WX_I64, 1, WX_F32, "$Pcvu64f($1)"},
+    {0xb6, WX_F64, 1, WX_F32, "(float)$1"},
+    {0xb7, WX_I32, 1, WX_F64, "(double)(int32_t)$1"},
+    {0xb8, WX_I32, 1, WX_F64, "(double)$1"},
+    {0xb9, WX_I64, 1, WX_F64, "(double)(int64_t)$1"},
+    {0xba, WX_I64, 1, WX_F64, "$Pcvu64d($1)"},
+    {0xbb, WX_F32, 1, WX_F64, "(double)$1"},
+    {0xbc, WX_F32, 1, WX_I32, "$Pu32($1)"},
+    {0xbd, WX_F64, 1, WX_I64, "$Pu64($1)"},
+    {0xbe, WX_I32, 1, WX_F32, "$Pf32($1)"},
+    {0xbf, WX_I64, 1, WX_F64, "$Pf64($1)"},
+    {0xc0, WX_I32, 1, WX_I32, "(uint32_t)(int32_t)(int8_t)$1"},
+    {0xc1, WX_I32, 1, WX_I32, "(uint32_t)(int32_t)(int16_t)$1"},
+    {0xc2, WX_I64, 1, WX_I64, "(uint64_t)(int64_t)(int8_t)$1"},
+    {0xc3, WX_I64, 1, WX_I64, "(uint64_t)(int64_t)(int16_t)$1"},
+    {0xc4, WX_I64, 1, WX_I64, "(uint64_t)(int64_t)(int32_t)$1"},
+};
+
+/* saturating conversions, 0xfc 0..7 */
+static const wx_op_t wx_sat[] = {
+    {0, WX_F32, 1, WX_I32, "$Psis32((double)$1)"}, {1, WX_F32, 1, WX_I32, "$Psiu32((double)$1)"},
+    {2, WX_F64, 1, WX_I32, "$Psis32($1)"},         {3, WX_F64, 1, WX_I32, "$Psiu32($1)"},
+    {4, WX_F32, 1, WX_I64, "$Psis64((double)$1)"}, {5, WX_F32, 1, WX_I64, "$Psiu64((double)$1)"},
+    {6, WX_F64, 1, WX_I64, "$Psis64($1)"},         {7, WX_F64, 1, WX_I64, "$Psiu64($1)"},
+};
+
+static void wx_numeric(const wx_op_t *o) {
+    char a[40], b[40];
+    const char *r;
+    b[0] = 0;
+    if (o->nin == 2) snprintf(b, sizeof b, "%s", wx_pop(o->in));
+    snprintf(a, sizeof a, "%s", wx_pop(o->in));
+    r = wx_push(o->out);
+    if (wx_bad) return;
+    wx_t("    $1 = ", r, "", "");
+    wx_t(o->tpl, a, b, "");
+    wx_s(";\n");
+}
+
+/* ---- memory access ---- */
+
+typedef struct {
+    unsigned char op, type;
+    const char *tpl; /* load: expression of $1 address, $2 offset; store: statement with $3 value */
+} wx_mop_t;
+
+static const wx_mop_t wx_mops[] = {
+    {0x28, WX_I32, "$Pld32($1, $2)"},
+    {0x29, WX_I64, "$Pld64($1, $2)"},
+    {0x2a, WX_F32, "$Pf32($Pld32($1, $2))"},
+    {0x2b, WX_F64, "$Pf64($Pld64($1, $2))"},
+    {0x2c, WX_I32, "(uint32_t)(int32_t)(int8_t)$Pld8($1, $2)"},
+    {0x2d, WX_I32, "(uint32_t)$Pld8($1, $2)"},
+    {0x2e, WX_I32, "(uint32_t)(int32_t)(int16_t)$Pld16($1, $2)"},
+    {0x2f, WX_I32, "(uint32_t)$Pld16($1, $2)"},
+    {0x30, WX_I64, "(uint64_t)(int64_t)(int8_t)$Pld8($1, $2)"},
+    {0x31, WX_I64, "(uint64_t)$Pld8($1, $2)"},
+    {0x32, WX_I64, "(uint64_t)(int64_t)(int16_t)$Pld16($1, $2)"},
+    {0x33, WX_I64, "(uint64_t)$Pld16($1, $2)"},
+    {0x34, WX_I64, "(uint64_t)(int64_t)(int32_t)$Pld32($1, $2)"},
+    {0x35, WX_I64, "(uint64_t)$Pld32($1, $2)"},
+    {0x36, WX_I32, "$Pst32($1, $2, $3)"},
+    {0x37, WX_I64, "$Pst64($1, $2, $3)"},
+    {0x38, WX_F32, "$Pst32($1, $2, $Pu32($3))"},
+    {0x39, WX_F64, "$Pst64($1, $2, $Pu64($3))"},
+    {0x3a, WX_I32, "$Pst8($1, $2, (unsigned char)$3)"},
+    {0x3b, WX_I32, "$Pst16($1, $2, (uint16_t)$3)"},
+    {0x3c, WX_I64, "$Pst8($1, $2, (unsigned char)$3)"},
+    {0x3d, WX_I64, "$Pst16($1, $2, (uint16_t)$3)"},
+    {0x3e, WX_I64, "$Pst32($1, $2, (uint32_t)$3)"},
+};
+
+static void wx_memop(unsigned op) {
+    const wx_mop_t *m = &wx_mops[op - 0x28];
+    char a[40], v[40], off[40];
+    const char *r;
+    if (!wx_has_mem) {
+        wx_fail("type", "memory instruction without a memory");
+        return;
+    }
+    wx_uleb(32); /* alignment hint */
+    snprintf(off, sizeof off, "%luul", wx_uleb(32));
+    if (op >= 0x36) {
+        snprintf(v, sizeof v, "%s", wx_pop(m->type));
+        snprintf(a, sizeof a, "%s", wx_pop(WX_I32));
+        if (wx_bad) return;
+        wx_s("    ");
+        wx_t(m->tpl, a, off, v);
+        wx_s(";\n");
+    } else {
+        snprintf(a, sizeof a, "%s", wx_pop(WX_I32));
+        r = wx_push(m->type);
+        if (wx_bad) return;
+        wx_t("    $1 = ", r, "", "");
+        wx_t(m->tpl, a, off, "");
+        wx_s(";\n");
+    }
+}
+
+/* ---- control ---- */
+
+static void wx_blocktype(wx_ctl_t *f) {
+    unsigned long bt;
+    int i;
+    f->np = 0;
+    f->nr = 0;
+    if (wx_c < wx_end && *wx_c == 0x40) {
+        wx_c++;
+        return;
+    }
+    if (wx_c < wx_end && wx_valtype(*wx_c)) {
+        f->nr = 1;
+        f->rt = *wx_c++;
+        return;
+    }
+    bt = wx_sleb(33);
+    if (wx_bad) return;
+    if (bt >= (unsigned long)wx_ntypes) {
+        wx_fail("malformed", "block type index out of range");
+        return;
+    }
+    f->np = wx_types[bt].np;
+    f->nr = wx_types[bt].nr;
+    f->rt = wx_types[bt].r;
+    for (i = 0; i < f->np; i++) f->pt[i] = wx_types[bt].p[i];
+}
+
+static wx_ctl_t *wx_enter(int kind) {
+    wx_ctl_t *f;
+    int i;
+    if (wx_nc >= WX_MAXCTL) {
+        wx_fail("limit", "blocks nested too deep");
+        return &wx_ctl[0];
+    }
+    f = &wx_ctl[wx_nc];
+    memset(f, 0, sizeof *f);
+    f->kind = kind;
+    wx_blocktype(f);
+    if (wx_bad) return f;
+    if (wx_sp - wx_floor() < f->np) {
+        wx_fail("type", "block parameters missing");
+        return f;
+    }
+    for (i = 0; i < f->np; i++) {
+        if (wx_st[wx_sp - f->np + i] != f->pt[i]) {
+            wx_fail("type", "block parameter type mismatch");
+            return f;
+        }
+    }
+    f->height = wx_sp - f->np;
+    f->label = ++wx_label;
+    wx_nc++;
+    return f;
+}
+
+/* move the top values into the label's slots and jump */
+static void wx_branch(unsigned long depth, const char *indent) {
+    wx_ctl_t *f;
+    int ar, i, src, dst;
+    unsigned t;
+    if (wx_bad) return;
+    if (depth >= (unsigned long)wx_nc) {
+        wx_fail("malformed", "branch depth out of range");
+        return;
+    }
+    f = &wx_ctl[wx_nc - 1 - (int)depth];
+    ar = f->kind == 2 ? f->np : f->nr;
+    if (wx_sp - wx_floor() < ar) {
+        wx_fail("type", "branch operands missing");
+        return;
+    }
+    for (i = 0; i < ar; i++) {
+        t = f->kind == 2 ? f->pt[i] : f->rt;
+        src = wx_sp - ar + i;
+        dst = f->height + i;
+        if (wx_st[src] != t) {
+            wx_fail("type", "branch operand type mismatch");
+            return;
+        }
+        if (src != dst) {
+            wx_usedv[wx_tix(t)][dst] = 1;
+            wx_s(indent);
+            wx_t("$1 = $2;\n", wx_sv(t, dst), wx_sv(t, src), "");
+        }
+    }
+    f->used = 1;
+    wx_s(indent);
+    wx_t("goto L$1;\n", wx_n((unsigned long)f->label), "", "");
+}
+
+static void wx_setstack(wx_ctl_t *f, int results) {
+    int i;
+    wx_sp = f->height;
+    if (results) {
+        if (f->nr) wx_push(f->rt);
+    } else {
+        for (i = 0; i < f->np; i++) wx_push(f->pt[i]);
+    }
+}
+
+static void wx_check_end(wx_ctl_t *f) {
+    if (wx_sp != f->height + f->nr || (f->nr && wx_st[wx_sp - 1] != f->rt)) wx_fail("type", "block result mismatch");
+}
+
+/* skip the immediates of an instruction in unreachable code; block openers are counted by the caller */
+static void wx_skip(unsigned op) {
+    unsigned long n, sub;
+    if (op == 0x02 || op == 0x03 || op == 0x04) {
+        wx_ctl_t tmp;
+        wx_blocktype(&tmp);
+    } else if (op == 0x0c || op == 0x0d || op == 0x10 || (op >= 0x20 && op <= 0x24)) {
+        wx_uleb(32);
+    } else if (op == 0x0e) {
+        n = wx_uleb(32);
+        while (!wx_bad && n--) wx_uleb(32);
+        wx_uleb(32);
+    } else if (op == 0x11) {
+        wx_uleb(32);
+        wx_uleb(32);
+    } else if (op == 0x1c) {
+        n = wx_uleb(32);
+        while (!wx_bad && n--) wx_u8();
+    } else if (op >= 0x28 && op <= 0x3e) {
+        wx_uleb(32);
+        wx_uleb(32);
+    } else if (op == 0x3f || op == 0x40) {
+        wx_u8();
+    } else if (op == 0x41) {
+        wx_sleb(32);
+    } else if (op == 0x42) {
+        wx_sleb(64);
+    } else if (op == 0x43) {
+        for (n = 0; n < 4; n++) wx_u8();
+    } else if (op == 0x44) {
+        for (n = 0; n < 8; n++) wx_u8();
+    } else if (op == 0xfc) {
+        sub = wx_uleb(32);
+        if (sub <= 7) {
+        } else if (sub == 10) {
+            wx_u8();
+            wx_u8();
+        } else if (sub == 11) {
+            wx_u8();
+        } else {
+            wx_fail("unsupported", "0xfc instruction (passive segments or table instructions)");
+        }
+    } else if (op <= 0x01 || op == 0x0f || op == 0x1a || op == 0x1b || (op >= 0x45 && op <= 0xc4)) {
+    } else {
+        wx_fail("unsupported", "instruction outside the translated set");
+    }
+}
+
+static void wx_call(long fi, int indirect) {
+    wx_type_t *ty;
+    char args[WX_MAXP + 1][24];
+    char idx[40];
+    const char *r;
+    int i;
+    idx[0] = 0;
+    if (indirect) {
+        unsigned long ti = wx_uleb(32);
+        unsigned tbl = wx_u8();
+        if (wx_bad) return;
+        if (ti >= (unsigned long)wx_ntypes || tbl != 0 || !wx_has_tab) {
+            wx_fail("malformed", "call_indirect type or table");
+            return;
+        }
+        ty = &wx_types[wx_types[ti].canon];
+        ty->ci = 1;
+        snprintf(idx, sizeof idx, "%s", wx_pop(WX_I32));
+    } else {
+        if (fi < 0 || fi >= wx_nfuncs) {
+            wx_fail("malformed", "call target out of range");
+            return;
+        }
+        ty = &wx_types[wx_funcs[fi].type];
+    }
+    for (i = ty->np - 1; i >= 0; i--) snprintf(args[i], 24, "%s", wx_pop(ty->p[i]));
+    if (wx_bad) return;
+    wx_s("    ");
+    if (ty->nr) {
+        r = wx_push(ty->r);
+        wx_t("$1 = ", r, "", "");
+    }
+    if (indirect) {
+        wx_t("$Pci$1($2", wx_n((unsigned long)ty->canon), idx, "");
+        if (ty->np) wx_s(", ");
+    } else {
+        wx_s(wx_fn(fi));
+        wx_s("(");
+    }
+    for (i = 0; i < ty->np; i++) {
+        if (i) wx_s(", ");
+        wx_s(args[i]);
+    }
+    wx_s(");\n");
+}
+
+static void wx_end_frame(void) {
+    wx_ctl_t *f = &wx_ctl[wx_nc - 1];
+    int live = !f->dead, after;
+    if (live) wx_check_end(f);
+    if (wx_bad) return;
+    if (f->kind == 3) {
+        if (!f->has_else) {
+            if (f->np != f->nr || (f->nr && f->pt[0] != f->rt)) {
+                wx_fail("type", "if without else changes the stack");
+                return;
+            }
+            after = 1;
+        } else {
+            after = live || f->then_live || f->used;
+        }
+        wx_s("    }\n");
+    } else if (f->kind == 2) {
+        after = live;
+    } else {
+        after = live || f->used;
+    }
+    if (f->kind != 2 && f->used) wx_t("L$1:;\n", wx_n((unsigned long)f->label), "", "");
+    wx_setstack(f, 1);
+    wx_nc--;
+    if (wx_nc > 0) wx_ctl[wx_nc - 1].dead = !after;
+}
+
+static void wx_local_check(unsigned long i) {
+    if (i >= (unsigned long)wx_nl) wx_fail("malformed", "local index out of range");
+}
+
+static void wx_code(void) {
+    int deadn = 0;
+    while (!wx_bad && wx_nc > 0) {
+        wx_ctl_t *f = &wx_ctl[wx_nc - 1];
+        unsigned op = wx_u8();
+        unsigned long u;
+        const char *a, *r;
+        char x[40], y[40];
+        if (wx_bad) return;
+
+        if (f->dead) {
+            if (op == 0x02 || op == 0x03 || op == 0x04) {
+                deadn++;
+                wx_skip(op);
+                continue;
+            }
+            if (op == 0x0b && deadn > 0) {
+                deadn--;
+                continue;
+            }
+            if (!(op == 0x0b || (op == 0x05 && deadn == 0))) {
+                wx_skip(op);
+                continue;
+            }
+        }
+
+        if (op == 0x00) {
+            wx_t("    $Ptrap(0);\n", "", "", "");
+            f->dead = 1;
+        } else if (op == 0x01) {
+        } else if (op == 0x02) {
+            wx_enter(1);
+        } else if (op == 0x03) {
+            f = wx_enter(2);
+            if (!wx_bad) wx_t("L$1:;\n", wx_n((unsigned long)f->label), "", "");
+        } else if (op == 0x04) {
+            snprintf(x, sizeof x, "%s", wx_pop(WX_I32));
+            wx_enter(3);
+            if (!wx_bad) wx_t("    if ($1) {\n", x, "", "");
+        } else if (op == 0x05) {
+            if (f->kind != 3 || f->has_else) {
+                wx_fail("malformed", "else without if");
+                return;
+            }
+            if (!f->dead) wx_check_end(f);
+            f->then_live = !f->dead;
+            f->has_else = 1;
+            f->dead = 0;
+            wx_setstack(f, 0);
+            wx_s("    } else {\n");
+        } else if (op == 0x0b) {
+            if (wx_nc == 1) {
+                if (!f->dead) wx_check_end(f);
+                wx_nc = 0;
+            } else {
+                wx_end_frame();
+            }
+        } else if (op == 0x0c) {
+            wx_branch(wx_uleb(32), "    ");
+            f->dead = 1;
+        } else if (op == 0x0d) {
+            u = wx_uleb(32);
+            snprintf(x, sizeof x, "%s", wx_pop(WX_I32));
+            if (wx_bad) return;
+            wx_t("    if ($1) {\n", x, "", "");
+            wx_branch(u, "        ");
+            wx_s("    }\n");
+        } else if (op == 0x0e) {
+            unsigned long n = wx_uleb(32), k;
+            if ((long)n > wx_end - wx_c) {
+                wx_fail("truncated", "br_table");
+                return;
+            }
+            snprintf(x, sizeof x, "%s", wx_pop(WX_I32));
+            if (wx_bad) return;
+            wx_t("    switch ($1) {\n", x, "", "");
+            for (k = 0; k < n && !wx_bad; k++) {
+                u = wx_uleb(32);
+                wx_t("    case $1: {\n", wx_n(k), "", "");
+                wx_branch(u, "        ");
+                wx_s("    }\n");
+            }
+            u = wx_uleb(32);
+            wx_s("    default: {\n");
+            wx_branch(u, "        ");
+            wx_s("    }\n    }\n");
+            f->dead = 1;
+        } else if (op == 0x0f) {
+            wx_branch((unsigned long)(wx_nc - 1), "    ");
+            f->dead = 1;
+        } else if (op == 0x10) {
+            wx_call((long)wx_uleb(32), 0);
+        } else if (op == 0x11) {
+            wx_call(0, 1);
+        } else if (op == 0x1a) {
+            wx_pop(wx_top());
+        } else if (op == 0x1b || op == 0x1c) {
+            unsigned t;
+            if (op == 0x1c) {
+                u = wx_uleb(32);
+                if (u != 1) {
+                    wx_fail("unsupported", "select with more than one type");
+                    return;
+                }
+                wx_u8();
+            }
+            snprintf(x, sizeof x, "%s", wx_pop(WX_I32));
+            t = wx_top();
+            snprintf(y, sizeof y, "%s", wx_pop(t));
+            a = wx_pop(t);
+            r = wx_push(t);
+            if (wx_bad) return;
+            wx_t("    if (!$1) $2 = $3;\n", x, r, y);
+            (void)a;
+        } else if (op == 0x20) {
+            u = wx_uleb(32);
+            wx_local_check(u);
+            if (wx_bad) return;
+            r = wx_push(wx_lt[u]);
+            wx_t("    $1 = $2;\n", r, wx_lv((long)u), "");
+        } else if (op == 0x21 || op == 0x22) {
+            u = wx_uleb(32);
+            wx_local_check(u);
+            if (wx_bad) return;
+            a = wx_pop(wx_lt[u]);
+            if (op == 0x22) wx_push(wx_lt[u]);
+            wx_t("    $1 = $2;\n", wx_lv((long)u), a, "");
+        } else if (op == 0x23 || op == 0x24) {
+            u = wx_uleb(32);
+            if (u >= (unsigned long)wx_nglobs) {
+                wx_fail("malformed", "global index out of range");
+                return;
+            }
+            if (op == 0x23) {
+                r = wx_push(wx_globs[u].type);
+                wx_t("    $1 = $Pg$2;\n", r, wx_n(u), "");
+            } else {
+                if (!wx_globs[u].mut) {
+                    wx_fail("type", "global.set of an immutable global");
+                    return;
+                }
+                a = wx_pop(wx_globs[u].type);
+                wx_t("    $Pg$1 = $2;\n", wx_n(u), a, "");
+            }
+        } else if (op >= 0x28 && op <= 0x3e) {
+            wx_memop(op);
+        } else if (op == 0x3f || op == 0x40) {
+            if (wx_u8() != 0 || !wx_has_mem) {
+                wx_fail("malformed", "memory index");
+                return;
+            }
+            if (op == 0x3f) {
+                r = wx_push(WX_I32);
+                wx_t("    $1 = (uint32_t)($Pmsize >> 16);\n", r, "", "");
+            } else {
+                snprintf(x, sizeof x, "%s", wx_pop(WX_I32));
+                r = wx_push(WX_I32);
+                wx_t("    $1 = $Pgrow($2);\n", r, x, "");
+            }
+        } else if (op == 0x41) {
+            u = wx_sleb(32) & 0xfffffffful;
+            r = wx_push(WX_I32);
+            wx_t("    $1 = $2u;\n", r, wx_n(u), "");
+        } else if (op == 0x42) {
+            u = wx_sleb(64);
+            r = wx_push(WX_I64);
+            wx_t("    $1 = $2ul;\n", r, wx_n(u), "");
+        } else if (op == 0x43 || op == 0x44) {
+            int nb = op == 0x43 ? 4 : 8, i;
+            u = 0;
+            for (i = 0; i < nb; i++) u |= (unsigned long)wx_u8() << (8 * i);
+            r = wx_push(op == 0x43 ? WX_F32 : WX_F64);
+            wx_t(op == 0x43 ? "    $1 = $Pf32($2u);\n" : "    $1 = $Pf64($2ul);\n", r, wx_n(u), "");
+        } else if (op >= 0x45 && op <= 0xc4) {
+            wx_numeric(&wx_ops[op - 0x45]);
+        } else if (op == 0xfc) {
+            u = wx_uleb(32);
+            if (u <= 7) {
+                wx_numeric(&wx_sat[u]);
+            } else if (u == 10 || u == 11) {
+                char z[40];
+                if (wx_u8() != 0 || (u == 10 && wx_u8() != 0) || !wx_has_mem) {
+                    wx_fail("malformed", "memory index");
+                    return;
+                }
+                snprintf(z, sizeof z, "%s", wx_pop(WX_I32));
+                snprintf(y, sizeof y, "%s", wx_pop(WX_I32));
+                snprintf(x, sizeof x, "%s", wx_pop(WX_I32));
+                if (wx_bad) return;
+                wx_t(u == 10 ? "    $Pmcopy($1, $2, $3);\n" : "    $Pmfill($1, $2, $3);\n", x, y, z);
+            } else {
+                wx_fail("unsupported", "0xfc instruction (passive segments or table instructions)");
+            }
+        } else {
+            wx_fail("unsupported", "instruction outside the translated set");
+        }
+    }
+}
+
+static void wx_sig(const wx_type_t *ty, const char *name, int names, int extra_index) {
+    int i;
+    wx_s(ty->nr ? wx_ctype(ty->r) : "void");
+    wx_s(" ");
+    wx_s(name);
+    wx_s("(");
+    if (extra_index) wx_s(names ? "uint32_t ix" : "uint32_t");
+    for (i = 0; i < ty->np; i++) {
+        if (i || extra_index) wx_s(", ");
+        wx_s(wx_ctype(ty->p[i]));
+        if (names) {
+            wx_s(" ");
+            wx_s(wx_lv(i));
+        }
+    }
+    if (!ty->np && !extra_index) wx_s("void");
+    wx_s(")");
+}
+
+static void wx_function(long fi) {
+    wx_func_t *fn = &wx_funcs[fi];
+    wx_type_t *ty = &wx_types[fn->type];
+    const unsigned char *save_end = wx_end;
+    unsigned long groups, n;
+    int i, k, d, nvars, cnt[4];
+    unsigned t;
+    static const unsigned char kt[4] = {WX_I32, WX_I64, WX_F32, WX_F64};
+
+    wx_curfn = fi;
+    wx_larr = 0;
+    wx_np = ty->np;
+    wx_c = fn->body;
+    wx_end = fn->body + fn->blen;
+    wx_nl = 0;
+    for (i = 0; i < ty->np; i++) wx_lt[wx_nl++] = ty->p[i];
+    groups = wx_uleb(32);
+    while (!wx_bad && groups--) {
+        n = wx_uleb(32);
+        t = wx_u8();
+        if (wx_bad) break;
+        if (!wx_valtype(t)) {
+            wx_fail("unsupported", "local of a type outside i32 i64 f32 f64");
+            break;
+        }
+        if (n > (unsigned long)(WX_MAXLOCALS - wx_nl)) {
+            wx_fail("limit", "too many locals");
+            break;
+        }
+        while (n--) wx_lt[wx_nl++] = (unsigned char)t;
+    }
+    wx_larr = wx_nl - wx_np > WX_SCALARS;
+    cnt[0] = cnt[1] = cnt[2] = cnt[3] = 0;
+    for (i = ty->np; i < wx_nl; i++) wx_lix[i] = cnt[wx_tix(wx_lt[i])]++;
+    memset(wx_usedv, 0, sizeof wx_usedv);
+    wx_sp = 0;
+    wx_label = 0;
+    wx_nc = 1;
+    memset(&wx_ctl[0], 0, sizeof wx_ctl[0]);
+    wx_ctl[0].nr = ty->nr;
+    wx_ctl[0].rt = ty->r;
+
+    wx_cur = 1;
+    wx_on[1] = 0;
+    wx_code();
+    if (!wx_bad && wx_c != wx_end) wx_fail("malformed", "function body size");
+    wx_cur = 2;
+    wx_end = save_end;
+    if (wx_bad) return;
+    if (ty->nr) wx_usedv[wx_tix(ty->r)][0] = 1;
+
+    nvars = wx_larr ? ty->np + 4 : (int)wx_nl;
+    for (k = 0; k < 4; k++)
+        for (d = 0; d < WX_MAXSTACK; d++) nvars += wx_usedv[k][d];
+    if (nvars > WX_MAXVARS) {
+        wx_fail("limit", "too many locals and stack slots");
+        return;
+    }
+
+    wx_s("static ");
+    wx_sig(ty, wx_fn(fi), 1, 0);
+    wx_s(" {\n");
+    if (wx_larr) {
+        for (k = 0; k < 4; k++) {
+            char an[8];
+            snprintf(an, sizeof an, "l%c", "ijfd"[k]);
+            if (cnt[k]) wx_t("    $1 $2[$3] = {0};\n", wx_ctype(kt[k]), an, wx_n((unsigned long)cnt[k]));
+        }
+    } else {
+        for (i = ty->np; i < wx_nl; i++) wx_t("    $1 $2 = 0;\n", wx_ctype(wx_lt[i]), wx_lv(i), "");
+    }
+    for (k = 0; k < 4; k++) {
+        for (d = 0; d < WX_MAXSTACK; d++)
+            if (wx_usedv[k][d]) wx_t("    $1 $2 = 0;\n", wx_ctype(kt[k]), wx_sv(kt[k], d), "");
+    }
+    wx_t("    if (++$Pdepth > $1) $Ptrap(7);\n", wx_n((unsigned long)wx_depth_limit), "", "");
+    if (wx_on[1]) wx_put(wx_ob[1], wx_on[1]);
+    wx_s("L0:;\n");
+    wx_t("    $Pdepth--;\n", "", "", "");
+    if (ty->nr) wx_t("    return $1;\n", wx_sv(ty->r, 0), "", "");
+    wx_s("}\n\n");
+}
+
+/* ---- sections ---- */
+
+static void wx_name(char *dst, long cap, const char *pre) {
+    long n = wx_count(WX_MAXNAME, "name too long"), i, k;
+    if (wx_bad) return;
+    k = (long)strlen(pre);
+    if (k + n + 2 > cap) {
+        wx_fail("limit", "name too long");
+        return;
+    }
+    memcpy(dst, pre, (size_t)k);
+    for (i = 0; i < n; i++) {
+        unsigned c = wx_c[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        dst[k++] = ok ? (char)c : '_';
+    }
+    dst[k] = 0;
+    wx_c += n;
+}
+
+static unsigned long wx_constexpr(unsigned want) {
+    unsigned op = wx_u8();
+    unsigned long v = 0;
+    int i;
+    if (wx_bad) return 0;
+    if (op == 0x41 && want == WX_I32) v = wx_sleb(32) & 0xfffffffful;
+    else if (op == 0x42 && want == WX_I64) v = wx_sleb(64);
+    else if (op == 0x43 && want == WX_F32)
+        for (i = 0; i < 4; i++) v |= (unsigned long)wx_u8() << (8 * i);
+    else if (op == 0x44 && want == WX_F64)
+        for (i = 0; i < 8; i++) v |= (unsigned long)wx_u8() << (8 * i);
+    else if (op == 0x23) wx_fail("unsupported", "constant expression that reads an imported global");
+    else wx_fail("malformed", "constant expression");
+    if (!wx_bad && wx_u8() != 0x0b) wx_fail("malformed", "constant expression end");
+    return v;
+}
+
+static void wx_limits(unsigned long *mn, unsigned long *mx, int *has_max) {
+    unsigned fl = wx_u8();
+    if (fl > 1) {
+        wx_fail("unsupported", "shared or 64-bit limits");
+        return;
+    }
+    *mn = wx_uleb(32);
+    *has_max = (int)fl;
+    *mx = fl ? wx_uleb(32) : 0;
+}
+
+static void wx_sec_type(void) {
+    long n = wx_count(1 << 20, "type count"), i, j;
+    int k;
+    if (wx_bad) return;
+    wx_types = (wx_type_t *)calloc((size_t)n + 1, sizeof *wx_types);
+    if (!wx_types) {
+        wx_oom = 1;
+        return;
+    }
+    for (i = 0; i < n && !wx_bad; i++) {
+        wx_type_t *ty = &wx_types[i];
+        unsigned long np, nr;
+        if (wx_u8() != 0x60) {
+            wx_fail("unsupported", "type that is not a function type");
+            return;
+        }
+        np = wx_uleb(32);
+        if (np > WX_MAXP) {
+            wx_fail("limit", "function type with more than 23 parameters");
+            return;
+        }
+        ty->np = (int)np;
+        for (k = 0; k < ty->np; k++) {
+            ty->p[k] = (unsigned char)wx_u8();
+            if (!wx_bad && !wx_valtype(ty->p[k])) wx_fail("unsupported", "parameter type outside i32 i64 f32 f64");
+        }
+        nr = wx_uleb(32);
+        if (nr > 1) {
+            wx_fail("unsupported", "multi-value result");
+            return;
+        }
+        ty->nr = (int)nr;
+        if (nr) {
+            ty->r = (unsigned char)wx_u8();
+            if (!wx_bad && !wx_valtype(ty->r)) wx_fail("unsupported", "result type outside i32 i64 f32 f64");
+        }
+        ty->canon = (int)i;
+        for (j = 0; j < i; j++) {
+            wx_type_t *o = &wx_types[j];
+            if (o->np == ty->np && o->nr == ty->nr && (!o->nr || o->r == ty->r) && memcmp(o->p, ty->p, (size_t)ty->np) == 0) {
+                ty->canon = (int)j;
+                break;
+            }
+        }
+    }
+    wx_ntypes = n;
+}
+
+static int wx_addfunc(unsigned long type) {
+    if (type >= (unsigned long)wx_ntypes) {
+        wx_fail("malformed", "function type index out of range");
+        return -1;
+    }
+    wx_funcs[wx_nfuncs].type = (long)type;
+    wx_nfuncs++;
+    return 0;
+}
+
+/* imports and the function section are read in one pass over two sections, so the function array is
+   sized by a first scan of both counts */
+static void wx_sec_import(long total) {
+    long n = wx_count(1 << 20, "import count"), i;
+    if (wx_bad) return;
+    wx_funcs = (wx_func_t *)calloc((size_t)(n + total) + 1, sizeof *wx_funcs);
+    if (!wx_funcs) {
+        wx_oom = 1;
+        return;
+    }
+    for (i = 0; i < n && !wx_bad; i++) {
+        char modn[WX_MAXNAME + 8], pre[WX_MAXNAME + 8];
+        unsigned kind;
+        wx_name(modn, sizeof modn, "");
+        if (wx_bad) return;
+        if (strcmp(modn, "env") == 0) pre[0] = 0;
+        else snprintf(pre, sizeof pre, "%s_", modn);
+        wx_name(wx_funcs[wx_nfuncs].cname, sizeof wx_funcs[0].cname, pre);
+        kind = wx_u8();
+        if (wx_bad) return;
+        if (kind != 0) {
+            wx_fail("unsupported", "import of a table, memory or global");
+            return;
+        }
+        if (wx_addfunc(wx_uleb(32)) != 0) return;
+    }
+    wx_nimp = wx_nfuncs;
+}
+
+static void wx_sec_func(void) {
+    long n = wx_count(1 << 20, "function count"), i;
+    if (wx_bad) return;
+    if (!wx_funcs) {
+        wx_funcs = (wx_func_t *)calloc((size_t)n + 1, sizeof *wx_funcs);
+        if (!wx_funcs) {
+            wx_oom = 1;
+            return;
+        }
+    }
+    for (i = 0; i < n && !wx_bad; i++) wx_addfunc(wx_uleb(32));
+}
+
+static void wx_sec_table(void) {
+    long n = wx_count(2, "more than one table");
+    unsigned long mn = 0, mx = 0;
+    int hm = 0;
+    long i;
+    if (wx_bad || n == 0) return;
+    if (n > 1) {
+        wx_fail("unsupported", "more than one table");
+        return;
+    }
+    if (wx_u8() != 0x70) {
+        wx_fail("unsupported", "table of a type other than funcref");
+        return;
+    }
+    wx_limits(&mn, &mx, &hm);
+    if (wx_bad) return;
+    if (mn > WX_MAXTABLE) {
+        wx_fail("limit", "table larger than 65536 slots");
+        return;
+    }
+    wx_has_tab = 1;
+    wx_ntab = (long)mn;
+    wx_tab = (long *)malloc(((size_t)mn + 1) * sizeof *wx_tab);
+    if (!wx_tab) {
+        wx_oom = 1;
+        return;
+    }
+    for (i = 0; i < wx_ntab; i++) wx_tab[i] = -1;
+}
+
+static void wx_sec_memory(void) {
+    long n = wx_count(2, "more than one memory");
+    int hm = 0;
+    if (wx_bad || n == 0) return;
+    if (n > 1) {
+        wx_fail("unsupported", "more than one memory");
+        return;
+    }
+    wx_limits(&wx_mem_min, &wx_mem_max, &hm);
+    if (wx_bad) return;
+    if (!hm || wx_mem_max > 65536) wx_mem_max = 65536;
+    if (wx_mem_min > wx_mem_max) {
+        wx_fail("malformed", "memory minimum above maximum");
+        return;
+    }
+    wx_has_mem = 1;
+}
+
+static void wx_sec_global(void) {
+    long n = wx_count(4096, "more than 4096 globals"), i;
+    if (wx_bad) return;
+    wx_globs = (wx_glob_t *)calloc((size_t)n + 1, sizeof *wx_globs);
+    if (!wx_globs) {
+        wx_oom = 1;
+        return;
+    }
+    for (i = 0; i < n && !wx_bad; i++) {
+        wx_globs[i].type = (unsigned char)wx_u8();
+        wx_globs[i].mut = (unsigned char)wx_u8();
+        if (wx_bad) return;
+        if (!wx_valtype(wx_globs[i].type) || wx_globs[i].mut > 1) {
+            wx_fail("unsupported", "global type");
+            return;
+        }
+        wx_globs[i].bits = wx_constexpr(wx_globs[i].type);
+    }
+    wx_nglobs = n;
+}
+
+static void wx_sec_export(void) {
+    long n = wx_count(1 << 16, "more than 65536 exports"), i, j;
+    char pre[WX_MAXNAME + 16];
+    if (wx_bad) return;
+    wx_exps = (wx_exp_t *)calloc((size_t)n + 1, sizeof *wx_exps);
+    if (!wx_exps) {
+        wx_oom = 1;
+        return;
+    }
+    for (i = 0; i < n && !wx_bad; i++) {
+        wx_exp_t *e = &wx_exps[i];
+        const unsigned char *at = wx_c;
+        unsigned long len = wx_uleb(32);
+        if (wx_bad) return;
+        if ((long)len >= wx_end - wx_c) {
+            wx_fail("truncated", "export name");
+            return;
+        }
+        e->kind = wx_c[len];
+        wx_c = at;
+        snprintf(pre, sizeof pre, e->kind == 3 ? "global_" : "");
+        wx_name(e->name, sizeof e->name, pre);
+        e->kind = (int)wx_u8();
+        e->idx = (long)wx_uleb(32);
+        if (wx_bad) return;
+        if (e->kind == 1) {
+            wx_fail("unsupported", "exported table");
+            return;
+        }
+        if ((e->kind == 0 && e->idx >= wx_nfuncs) || (e->kind == 2 && (e->idx != 0 || !wx_has_mem)) ||
+            (e->kind == 3 && e->idx >= wx_nglobs) || e->kind > 3) {
+            wx_fail("malformed", "export index out of range");
+            return;
+        }
+        if (strncmp(e->name, "w_", 2) == 0 || strcmp(e->name, "memory_bytes") == 0 || (e->kind != 2 && strcmp(e->name, "memory") == 0)) {
+            wx_fail("unsupported", "export name that collides with a generated name");
+            return;
+        }
+        for (j = 0; j < i; j++) {
+            if (e->kind != 2 && wx_exps[j].kind != 2 && strcmp(wx_exps[j].name, e->name) == 0) {
+                wx_fail("unsupported", "two exports with the same C name");
+                return;
+            }
+        }
+    }
+    wx_nexps = n;
+}
+
+static void wx_sec_elem(void) {
+    long n = wx_count(1 << 20, "element segment count"), i;
+    for (i = 0; i < n && !wx_bad; i++) {
+        unsigned long flag = wx_uleb(32), off, cnt, k;
+        if (flag == 2) {
+            if (wx_uleb(32) != 0) wx_fail("unsupported", "element segment for a second table");
+        } else if (flag != 0) {
+            wx_fail("unsupported", "passive, declarative or expression element segment");
+        }
+        if (wx_bad) return;
+        off = wx_constexpr(WX_I32);
+        if (flag == 2 && wx_u8() != 0) wx_fail("unsupported", "element kind");
+        cnt = wx_uleb(32);
+        if (wx_bad) return;
+        if (!wx_has_tab || off + cnt > (unsigned long)wx_ntab) {
+            wx_fail("malformed", "element segment outside the table");
+            return;
+        }
+        for (k = 0; k < cnt && !wx_bad; k++) {
+            unsigned long fi = wx_uleb(32);
+            if (fi >= (unsigned long)wx_nfuncs) {
+                wx_fail("malformed", "element function index out of range");
+                return;
+            }
+            wx_tab[off + k] = (long)fi;
+        }
+    }
+}
+
+static void wx_sec_code(void) {
+    long n = wx_count(1 << 20, "code count"), i;
+    if (wx_bad) return;
+    if (n != wx_nfuncs - wx_nimp) {
+        wx_fail("malformed", "function and code section counts differ");
+        return;
+    }
+    for (i = 0; i < n && !wx_bad; i++) {
+        unsigned long sz = wx_uleb(32);
+        if (wx_bad) return;
+        if ((long)sz > wx_end - wx_c) {
+            wx_fail("truncated", "function body");
+            return;
+        }
+        wx_funcs[wx_nimp + i].body = wx_c;
+        wx_funcs[wx_nimp + i].blen = (long)sz;
+        wx_c += sz;
+    }
+    wx_ncode = n;
+}
+
+static void wx_sec_data(void) {
+    long n = wx_count(240, "more than 240 data segments"), i;
+    if (wx_bad) return;
+    wx_datas = (wx_data_t *)calloc((size_t)n + 1, sizeof *wx_datas);
+    if (!wx_datas) {
+        wx_oom = 1;
+        return;
+    }
+    for (i = 0; i < n && !wx_bad; i++) {
+        unsigned long flag = wx_uleb(32), sz;
+        if (flag == 2) {
+            if (wx_uleb(32) != 0) wx_fail("unsupported", "data segment for a second memory");
+        } else if (flag != 0) {
+            wx_fail("unsupported", "passive data segment");
+        }
+        if (wx_bad) return;
+        wx_datas[i].off = wx_constexpr(WX_I32);
+        sz = wx_uleb(32);
+        if (wx_bad) return;
+        if ((long)sz > wx_end - wx_c) {
+            wx_fail("truncated", "data segment");
+            return;
+        }
+        if (!wx_has_mem || wx_datas[i].off + sz > (wx_mem_min << 16)) {
+            wx_fail("malformed", "data segment outside the initial memory");
+            return;
+        }
+        wx_datas[i].p = wx_c;
+        wx_datas[i].n = (long)sz;
+        wx_c += sz;
+    }
+    wx_ndatas = n;
+}
+
+/* count of the function section, read ahead so imports and functions share one array */
+static long wx_peek_funcs(const unsigned char *p, const unsigned char *end) {
+    const unsigned char *sc = wx_c, *se = wx_end;
+    long r = 0;
+    wx_c = p;
+    wx_end = end;
+    while (!wx_bad && wx_c < wx_end) {
+        unsigned id = wx_u8();
+        unsigned long sz = wx_uleb(32);
+        if (wx_bad || (long)sz > wx_end - wx_c) break;
+        if (id == 3) {
+            const unsigned char *e2 = wx_end;
+            wx_end = wx_c + sz;
+            r = (long)wx_uleb(32);
+            wx_end = e2;
+            break;
+        }
+        wx_c += sz;
+    }
+    wx_bad = 0;
+    wx_msg[0] = 0;
+    wx_c = sc;
+    wx_end = se;
+    if (r < 0 || r > (1 << 20)) r = 0;
+    return r;
+}
+
+static void wx_sections(const unsigned char *in, long n) {
+    static const signed char rank[13] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 10};
+    int last = 0;
+    long peek;
+    wx_c = in;
+    wx_end = in + n;
+    if (n < 8 || memcmp(in, "\0asm\1\0\0\0", 8) != 0) {
+        wx_fail("magic", "not a WebAssembly version 1 binary");
+        return;
+    }
+    wx_c += 8;
+    peek = wx_peek_funcs(wx_c, wx_end);
+    while (!wx_bad && !wx_oom && wx_c < wx_end) {
+        unsigned id = wx_u8();
+        unsigned long sz = wx_uleb(32);
+        const unsigned char *stop, *all = wx_end;
+        if (wx_bad) return;
+        if ((long)sz > wx_end - wx_c) {
+            wx_fail("truncated", "section size past the end");
+            return;
+        }
+        stop = wx_c + sz;
+        if (id == 0) {
+            wx_c = stop;
+            continue;
+        }
+        if (id > 12) {
+            wx_fail("unsupported", "section id above 12");
+            return;
+        }
+        if (rank[id] <= last) {
+            wx_fail("malformed", "section out of order or repeated");
+            return;
+        }
+        last = rank[id];
+        wx_end = stop;
+        if (id == 1) wx_sec_type();
+        else if (id == 2) wx_sec_import(peek);
+        else if (id == 3) wx_sec_func();
+        else if (id == 4) wx_sec_table();
+        else if (id == 5) wx_sec_memory();
+        else if (id == 6) wx_sec_global();
+        else if (id == 7) wx_sec_export();
+        else if (id == 8) {
+            wx_start = (long)wx_uleb(32);
+            if (!wx_bad && (wx_start >= wx_nfuncs || wx_types[wx_funcs[wx_start].type].np || wx_types[wx_funcs[wx_start].type].nr))
+                wx_fail("malformed", "start function");
+        } else if (id == 9) wx_sec_elem();
+        else if (id == 10) wx_sec_code();
+        else if (id == 11) wx_sec_data();
+        else if (id == 12) wx_uleb(32);
+        if (!wx_bad && !wx_oom && wx_c != stop) wx_fail("malformed", "section size does not match its content");
+        wx_end = all;
+    }
+    if (!wx_bad && wx_ncode != wx_nfuncs - wx_nimp) wx_fail("malformed", "function and code section counts differ");
+}
+
+/* ---- fixed runtime text of the output ---- */
+
+static const char *const wx_rt[] = {
+    "static unsigned char *$Pmem;\n",
+    "static uint64_t $Pmsize;\n",
+    "static uint32_t $Pdepth;\n",
+    "static int $Pready;\n\n",
+    "static const char *const $Ptrapmsg[] = {\"unreachable\", \"out of bounds memory access\", \"integer divide by zero\",\n",
+    "    \"integer overflow\", \"invalid conversion to integer\", \"indirect call\", \"out of memory\", \"call stack exhausted\"};\n\n",
+    "static void $Ptrap(int code) {\n",
+    "    fprintf(stderr, \"wasm trap: %s\\n\", $Ptrapmsg[code]);\n",
+    "    exit(70);\n",
+    "}\n\n",
+    "static uint32_t $Pu32(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }\n",
+    "static uint64_t $Pu64(double f) { uint64_t v; memcpy(&v, &f, 8); return v; }\n",
+    "static float $Pf32(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }\n",
+    "static double $Pf64(uint64_t v) { double f; memcpy(&f, &v, 8); return f; }\n\n",
+    "static unsigned char $Pld8(uint32_t a, uint64_t off) {\n",
+    "    uint64_t e = (uint64_t)a + off;\n",
+    "    if (e + 1 > $Pmsize) $Ptrap(1);\n",
+    "    return $Pmem[e];\n",
+    "}\n",
+    "static uint16_t $Pld16(uint32_t a, uint64_t off) {\n",
+    "    uint64_t e = (uint64_t)a + off; uint16_t v;\n",
+    "    if (e + 2 > $Pmsize) $Ptrap(1);\n",
+    "    memcpy(&v, $Pmem + e, 2); return v;\n",
+    "}\n",
+    "static uint32_t $Pld32(uint32_t a, uint64_t off) {\n",
+    "    uint64_t e = (uint64_t)a + off; uint32_t v;\n",
+    "    if (e + 4 > $Pmsize) $Ptrap(1);\n",
+    "    memcpy(&v, $Pmem + e, 4); return v;\n",
+    "}\n",
+    "static uint64_t $Pld64(uint32_t a, uint64_t off) {\n",
+    "    uint64_t e = (uint64_t)a + off; uint64_t v;\n",
+    "    if (e + 8 > $Pmsize) $Ptrap(1);\n",
+    "    memcpy(&v, $Pmem + e, 8); return v;\n",
+    "}\n",
+    "static void $Pst8(uint32_t a, uint64_t off, unsigned char v) {\n",
+    "    uint64_t e = (uint64_t)a + off;\n",
+    "    if (e + 1 > $Pmsize) $Ptrap(1);\n",
+    "    $Pmem[e] = v;\n",
+    "}\n",
+    "static void $Pst16(uint32_t a, uint64_t off, uint16_t v) {\n",
+    "    uint64_t e = (uint64_t)a + off;\n",
+    "    if (e + 2 > $Pmsize) $Ptrap(1);\n",
+    "    memcpy($Pmem + e, &v, 2);\n",
+    "}\n",
+    "static void $Pst32(uint32_t a, uint64_t off, uint32_t v) {\n",
+    "    uint64_t e = (uint64_t)a + off;\n",
+    "    if (e + 4 > $Pmsize) $Ptrap(1);\n",
+    "    memcpy($Pmem + e, &v, 4);\n",
+    "}\n",
+    "static void $Pst64(uint32_t a, uint64_t off, uint64_t v) {\n",
+    "    uint64_t e = (uint64_t)a + off;\n",
+    "    if (e + 8 > $Pmsize) $Ptrap(1);\n",
+    "    memcpy($Pmem + e, &v, 8);\n",
+    "}\n",
+    "static void $Pmcopy(uint32_t d, uint32_t s, uint32_t n) {\n",
+    "    if ((uint64_t)d + n > $Pmsize || (uint64_t)s + n > $Pmsize) $Ptrap(1);\n",
+    "    if (n) memmove($Pmem + d, $Pmem + s, n);\n",
+    "}\n",
+    "static void $Pmfill(uint32_t d, uint32_t v, uint32_t n) {\n",
+    "    if ((uint64_t)d + n > $Pmsize) $Ptrap(1);\n",
+    "    if (n) memset($Pmem + d, (int)(v & 255), n);\n",
+    "}\n",
+    "static uint32_t $Pgrow(uint32_t pages) {\n",
+    "    uint64_t old = $Pmsize >> 16, want = old + pages;\n",
+    "    unsigned char *nm;\n",
+    "    if (want > $PMAXPAGES) return 0xffffffffu;\n",
+    "    if (pages == 0) return (uint32_t)old;\n",
+    "    nm = (unsigned char *)realloc($Pmem, (size_t)(want << 16));\n",
+    "    if (!nm) return 0xffffffffu;\n",
+    "    memset(nm + $Pmsize, 0, (size_t)((uint64_t)pages << 16));\n",
+    "    $Pmem = nm;\n",
+    "    $Pmsize = want << 16;\n",
+    "    return (uint32_t)old;\n",
+    "}\n\n",
+    "static uint32_t $Pclz32(uint32_t x) { uint32_t n = 0; if (!x) return 32; while (!(x & 0x80000000u)) { x <<= 1; n++; } return n; }\n",
+    "static uint32_t $Pctz32(uint32_t x) { uint32_t n = 0; if (!x) return 32; while (!(x & 1u)) { x >>= 1; n++; } return n; }\n",
+    "static uint32_t $Ppop32(uint32_t x) { uint32_t n = 0; while (x) { x &= x - 1; n++; } return n; }\n",
+    "static uint64_t $Pclz64(uint64_t x) { uint64_t n = 0; if (!x) return 64; while (!(x >> 63)) { x <<= 1; n++; } return n; }\n",
+    "static uint64_t $Pctz64(uint64_t x) { uint64_t n = 0; if (!x) return 64; while (!(x & 1ul)) { x >>= 1; n++; } return n; }\n",
+    "static uint64_t $Ppop64(uint64_t x) { uint64_t n = 0; while (x) { x &= x - 1; n++; } return n; }\n",
+    "static uint32_t $Protl32(uint32_t x, uint32_t n) { n &= 31; return n ? (x << n) | (x >> (32 - n)) : x; }\n",
+    "static uint32_t $Protr32(uint32_t x, uint32_t n) { n &= 31; return n ? (x >> n) | (x << (32 - n)) : x; }\n",
+    "static uint64_t $Protl64(uint64_t x, uint64_t n) { n &= 63; return n ? (x << n) | (x >> (64 - n)) : x; }\n",
+    "static uint64_t $Protr64(uint64_t x, uint64_t n) { n &= 63; return n ? (x >> n) | (x << (64 - n)) : x; }\n",
+    "static uint32_t $Pshrs32(uint32_t x, uint32_t n) { n &= 31; return (x & 0x80000000u) ? ~(~x >> n) : x >> n; }\n",
+    "static uint64_t $Pshrs64(uint64_t x, uint64_t n) { n &= 63; return (x >> 63) ? ~(~x >> n) : x >> n; }\n",
+    "static uint32_t $Pdivu32(uint32_t a, uint32_t b) { if (!b) $Ptrap(2); return a / b; }\n",
+    "static uint32_t $Premu32(uint32_t a, uint32_t b) { if (!b) $Ptrap(2); return a % b; }\n",
+    "static uint64_t $Pdivu64(uint64_t a, uint64_t b) { if (!b) $Ptrap(2); return a / b; }\n",
+    "static uint64_t $Premu64(uint64_t a, uint64_t b) { if (!b) $Ptrap(2); return a % b; }\n",
+    "static uint32_t $Pdivs32(uint32_t a, uint32_t b) {\n",
+    "    if (!b) $Ptrap(2);\n",
+    "    if (a == 0x80000000u && b == 0xffffffffu) $Ptrap(3);\n",
+    "    return (uint32_t)((int32_t)a / (int32_t)b);\n",
+    "}\n",
+    "static uint32_t $Prems32(uint32_t a, uint32_t b) {\n",
+    "    if (!b) $Ptrap(2);\n",
+    "    if (b == 0xffffffffu) return 0;\n",
+    "    return (uint32_t)((int32_t)a % (int32_t)b);\n",
+    "}\n",
+    "static uint64_t $Pdivs64(uint64_t a, uint64_t b) {\n",
+    "    if (!b) $Ptrap(2);\n",
+    "    if (a == 0x8000000000000000ul && b == 0xfffffffffffffffful) $Ptrap(3);\n",
+    "    return (uint64_t)((int64_t)a / (int64_t)b);\n",
+    "}\n",
+    "static uint64_t $Prems64(uint64_t a, uint64_t b) {\n",
+    "    if (!b) $Ptrap(2);\n",
+    "    if (b == 0xfffffffffffffffful) return 0;\n",
+    "    return (uint64_t)((int64_t)a % (int64_t)b);\n",
+    "}\n\n",
+    "static double $Pfabs(double x) { return $Pf64($Pu64(x) & 0x7ffffffffffffffful); }\n",
+    "static double $Pfneg(double x) { return $Pf64($Pu64(x) ^ 0x8000000000000000ul); }\n",
+    "static double $Pfcopysign(double x, double y) {\n",
+    "    return $Pf64(($Pu64(x) & 0x7ffffffffffffffful) | ($Pu64(y) & 0x8000000000000000ul));\n",
+    "}\n",
+    "static int $Pfwhole(double x) { return !($Pfabs(x) < 4503599627370496.0); }\n",
+    "static double $Pffloor(double x) {\n",
+    "    double r;\n",
+    "    if ($Pfwhole(x)) return x;\n",
+    "    r = (double)(int64_t)x;\n",
+    "    if (r > x) r -= 1.0;\n",
+    "    return $Pfcopysign(r, x);\n",
+    "}\n",
+    "static double $Pfceil(double x) {\n",
+    "    double r;\n",
+    "    if ($Pfwhole(x)) return x;\n",
+    "    r = (double)(int64_t)x;\n",
+    "    if (r < x) r += 1.0;\n",
+    "    return $Pfcopysign(r, x);\n",
+    "}\n",
+    "static double $Pftrunc(double x) {\n",
+    "    if ($Pfwhole(x)) return x;\n",
+    "    return $Pfcopysign((double)(int64_t)x, x);\n",
+    "}\n",
+    "static double $Pfnear(double x) {\n",
+    "    double r, d;\n",
+    "    if ($Pfwhole(x)) return x;\n",
+    "    r = $Pffloor(x);\n",
+    "    d = x - r;\n",
+    "    if (d > 0.5 || (d == 0.5 && (r / 2.0) != $Pffloor(r / 2.0))) r += 1.0;\n",
+    "    return $Pfcopysign(r, x);\n",
+    "}\n",
+    "static double $Pfmin(double a, double b) {\n",
+    "    if (a != a) return a;\n",
+    "    if (b != b) return b;\n",
+    "    if (a < b) return a;\n",
+    "    if (b < a) return b;\n",
+    "    return $Pf64($Pu64(a) | $Pu64(b));\n",
+    "}\n",
+    "static double $Pfmax(double a, double b) {\n",
+    "    if (a != a) return a;\n",
+    "    if (b != b) return b;\n",
+    "    if (a > b) return a;\n",
+    "    if (b > a) return b;\n",
+    "    return $Pf64($Pu64(a) & $Pu64(b));\n",
+    "}\n",
+    "/* correctly rounded square root, whatever the platform's sqrt returns: the estimate is only a\n",
+    "   starting point, the integer square root of the 106-bit scaled significand decides */\n",
+    "static int $Psqle(uint64_t s, uint64_t nhi, uint64_t nlo) {\n",
+    "    uint64_t a = s >> 32, b = s & 0xfffffffful, mid = 2 * a * b, lo = b * b, hi = a * a + (mid >> 32);\n",
+    "    uint64_t add = mid << 32;\n",
+    "    lo += add;\n",
+    "    if (lo < add) hi++;\n",
+    "    return hi < nhi || (hi == nhi && lo <= nlo);\n",
+    "}\n",
+    "static double $Pfsqrt(double x) {\n",
+    "    uint64_t u = $Pu64(x), m = u & 0xffffffffffffful, s, nhi, nlo, lo;\n",
+    "    int64_t e = (int64_t)((u >> 52) & 0x7ff);\n",
+    "    if (x != x || x == 0.0) return x;\n",
+    "    if (u >> 63) return $Pf64(0x7ff8000000000000ul);\n",
+    "    if (e == 0x7ff) return x;\n",
+    "    if (e == 0) {\n",
+    "        e = 1;\n",
+    "        while (!(m >> 52)) { m <<= 1; e--; }\n",
+    "    } else {\n",
+    "        m |= 1ul << 52;\n",
+    "    }\n",
+    "    e -= 1023;\n",
+    "    if (e & 1) { m <<= 1; e--; }\n",
+    "    nhi = m >> 12;\n",
+    "    nlo = m << 52;\n",
+    "    s = (uint64_t)(int64_t)(sqrt((double)(int64_t)m / 4503599627370496.0) * 4503599627370496.0);\n",
+    "    if (s < (1ul << 52)) s = 1ul << 52;\n",
+    "    if (s > (1ul << 53)) s = 1ul << 53;\n",
+    "    while (!$Psqle(s, nhi, nlo)) s--;\n",
+    "    while ($Psqle(s + 1, nhi, nlo)) s++;\n",
+    "    lo = nlo - s * s;\n",
+    "    if (lo > s) s++;\n",
+    "    e = e / 2 + 1023;\n",
+    "    if (s >> 53) { s >>= 1; e++; }\n",
+    "    return $Pf64(((uint64_t)e << 52) | (s & 0xffffffffffffful));\n",
+    "}\n",
+    "static uint64_t $Pd2u(double x) {\n",
+    "    if (x < 9223372036854775808.0) return (uint64_t)(int64_t)x;\n",
+    "    return (uint64_t)(int64_t)(x - 9223372036854775808.0) + 0x8000000000000000ul;\n",
+    "}\n",
+    "static double $Pcvu64d(uint64_t v) {\n",
+    "    double h;\n",
+    "    if (!(v >> 63)) return (double)(int64_t)v;\n",
+    "    h = (double)(int64_t)((v >> 1) | (v & 1ul));\n",
+    "    return h + h;\n",
+    "}\n",
+    "static float $Pcvs64f(uint64_t v) {\n",
+    "    uint64_t m = (v >> 63) ? 0ul - v : v;\n",
+    "    float f;\n",
+    "    if (m >> 53) {\n",
+    "        int sh = 0;\n",
+    "        while ((m >> sh) >> 53) sh++;\n",
+    "        m = ((m >> sh) | ((m & ((1ul << sh) - 1)) != 0)) ;\n",
+    "        f = (float)(double)(int64_t)m;\n",
+    "        while (sh--) f = f + f;\n",
+    "    } else {\n",
+    "        f = (float)(double)(int64_t)m;\n",
+    "    }\n",
+    "    return (v >> 63) ? (float)$Pfneg((double)f) : f;\n",
+    "}\n",
+    "static float $Pcvu64f(uint64_t v) {\n",
+    "    float f;\n",
+    "    if (!(v >> 63)) return $Pcvs64f(v);\n",
+    "    f = $Pcvs64f((v >> 1) | (v & 1ul));\n",
+    "    return f + f;\n",
+    "}\n",
+    "static uint32_t $Ptis32(double x) { if (!(x > -2147483649.0 && x < 2147483648.0)) $Ptrap(4); return (uint32_t)(int32_t)x; }\n",
+    "static uint32_t $Ptiu32(double x) { if (!(x > -1.0 && x < 4294967296.0)) $Ptrap(4); return (uint32_t)(int64_t)x; }\n",
+    "static uint64_t $Ptis64(double x) {\n",
+    "    if (!(x >= -9223372036854775808.0 && x < 9223372036854775808.0)) $Ptrap(4);\n",
+    "    return (uint64_t)(int64_t)x;\n",
+    "}\n",
+    "static uint64_t $Ptiu64(double x) { if (!(x > -1.0 && x < 18446744073709551616.0)) $Ptrap(4); return $Pd2u(x); }\n",
+    "static uint32_t $Psis32(double x) {\n",
+    "    if (x != x) return 0;\n",
+    "    if (x <= -2147483648.0) return 0x80000000u;\n",
+    "    if (x >= 2147483647.0) return 0x7fffffffu;\n",
+    "    return (uint32_t)(int32_t)x;\n",
+    "}\n",
+    "static uint32_t $Psiu32(double x) {\n",
+    "    if (x != x || x <= 0.0) return 0;\n",
+    "    if (x >= 4294967295.0) return 0xffffffffu;\n",
+    "    return (uint32_t)(int64_t)x;\n",
+    "}\n",
+    "static uint64_t $Psis64(double x) {\n",
+    "    if (x != x) return 0;\n",
+    "    if (x <= -9223372036854775808.0) return 0x8000000000000000ul;\n",
+    "    if (x >= 9223372036854775808.0) return 0x7ffffffffffffffful;\n",
+    "    return (uint64_t)(int64_t)x;\n",
+    "}\n",
+    "static uint64_t $Psiu64(double x) {\n",
+    "    if (x != x || x <= 0.0) return 0;\n",
+    "    if (x >= 18446744073709551616.0) return 0xfffffffffffffffful;\n",
+    "    return $Pd2u(x);\n",
+    "}\n\n",
+    0};
+
+/* ---- assembly of the output ---- */
+
+static void wx_emit_data(void) {
+    long i, k;
+    for (i = 0; i < wx_ndatas; i++) {
+        if (!wx_datas[i].n) continue;
+        wx_t("static const unsigned char $Pd$1[] = {", wx_n((unsigned long)i), "", "");
+        for (k = 0; k < wx_datas[i].n; k++) {
+            if (k % 24 == 0) wx_s("\n    ");
+            wx_s(wx_n(wx_datas[i].p[k]));
+            wx_s(",");
+        }
+        wx_s("\n};\n");
+    }
+    if (wx_ndatas) wx_s("\n");
+}
+
+static void wx_emit_dispatch(void) {
+    long t, i;
+    int k;
+    char name[160];
+    for (t = 0; t < wx_ntypes; t++) {
+        wx_type_t *ty = &wx_types[t];
+        if (!ty->ci) continue;
+        snprintf(name, sizeof name, "%sci%ld", wx_pfx, t);
+        wx_s("static ");
+        wx_sig(ty, name, 1, 1);
+        wx_s(" {\n    switch (ix) {\n");
+        for (i = 0; i < wx_ntab; i++) {
+            if (wx_tab[i] < 0 || wx_types[wx_funcs[wx_tab[i]].type].canon != t) continue;
+            wx_t("    case $1: ", wx_n((unsigned long)i), "", "");
+            wx_s(ty->nr ? "return " : "");
+            wx_s(wx_fn(wx_tab[i]));
+            wx_s("(");
+            for (k = 0; k < ty->np; k++) {
+                if (k) wx_s(", ");
+                wx_s(wx_lv(k));
+            }
+            wx_s(ty->nr ? ");\n" : "); return;\n");
+        }
+        wx_t("    default: break;\n    }\n    $Ptrap(5);\n", "", "", "");
+        if (ty->nr) wx_s("    return 0;\n");
+        wx_s("}\n\n");
+    }
+}
+
+static void wx_emit_init(void) {
+    long i;
+    wx_t("static void $Pinit(void) {\n    if ($Pready) return;\n    $Pready = 1;\n", "", "", "");
+    if (wx_has_mem) {
+        wx_t("    $Pmsize = $1ul << 16;\n", wx_n(wx_mem_min), "", "");
+        wx_t("    $Pmem = (unsigned char *)calloc($Pmsize ? (size_t)$Pmsize : 1, 1);\n    if (!$Pmem) $Ptrap(6);\n", "", "", "");
+    }
+    for (i = 0; i < wx_nglobs; i++) {
+        unsigned t = wx_globs[i].type;
+        const char *tpl = t == WX_I32   ? "    $Pg$1 = $2u;\n"
+                          : t == WX_I64 ? "    $Pg$1 = $2ul;\n"
+                          : t == WX_F32 ? "    $Pg$1 = $Pf32($2u);\n"
+                                        : "    $Pg$1 = $Pf64($2ul);\n";
+        wx_t(tpl, wx_n((unsigned long)i), wx_n(wx_globs[i].bits), "");
+    }
+    for (i = 0; i < wx_ndatas; i++) {
+        if (!wx_datas[i].n) continue;
+        wx_t("    memcpy($Pmem + $1ul, $Pd$2, $3);\n", wx_n(wx_datas[i].off), wx_n((unsigned long)i), wx_n((unsigned long)wx_datas[i].n));
+    }
+    if (wx_start >= 0) {
+        wx_s("    ");
+        wx_s(wx_fn(wx_start));
+        wx_s("();\n");
+    }
+    wx_s("}\n\n");
+}
+
+static void wx_emit_exports(void) {
+    long i;
+    int k;
+    char name[2 * WX_MAXNAME + 24];
+    if (wx_has_mem) {
+        wx_t("unsigned char *$1_memory(void) {\n    $Pinit();\n    return $Pmem;\n}\n\n", wx_mod, "", "");
+        wx_t("long $1_memory_bytes(void) {\n    $Pinit();\n    return (long)$Pmsize;\n}\n\n", wx_mod, "", "");
+    }
+    for (i = 0; i < wx_nexps; i++) {
+        wx_exp_t *e = &wx_exps[i];
+        snprintf(name, sizeof name, "%s_%s", wx_mod, e->name);
+        if (e->kind == 3) {
+            wx_t("$1 $2(void) {\n    $Pinit();\n", wx_xtype(wx_globs[e->idx].type), name, "");
+            wx_t("    return ($1)$Pg$2;\n}\n\n", wx_xtype(wx_globs[e->idx].type), wx_n((unsigned long)e->idx), "");
+        } else if (e->kind == 0) {
+            wx_type_t *ty = &wx_types[wx_funcs[e->idx].type];
+            wx_s(ty->nr ? wx_xtype(ty->r) : "void");
+            wx_t(" $1(", name, "", "");
+            for (k = 0; k < ty->np; k++) {
+                if (k) wx_s(", ");
+                wx_t("$1 a$2", wx_xtype(ty->p[k]), wx_n((unsigned long)k), "");
+            }
+            if (!ty->np) wx_s("void");
+            wx_t(") {\n    $Pinit();\n    ", "", "", "");
+            if (ty->nr) wx_t("return ($1)", wx_xtype(ty->r), "", "");
+            wx_s(wx_fn(e->idx));
+            wx_s("(");
+            for (k = 0; k < ty->np; k++) {
+                if (k) wx_s(", ");
+                wx_t("($1)a$2", wx_ctype(ty->p[k]), wx_n((unsigned long)k), "");
+            }
+            wx_s(");\n}\n\n");
+        }
+    }
+}
+
+static void wx_emit_head(const wx_opts *o) {
+    long i;
+    const char *u;
+    wx_t("#pragma cx module $1\n", wx_mod, "", "");
+    wx_s("/* Generated from a WebAssembly module by lang.wasm.tocx. Do not edit. */\n");
+    u = o->uses;
+    while (u && *u) {
+        const char *e = u;
+        while (*e && *e != ',') e++;
+        wx_s("#pragma cx use ");
+        wx_put(u, (long)(e - u));
+        wx_s("\n");
+        u = *e ? e + 1 : e;
+    }
+    wx_s("\n");
+    if (!o->uses || !o->uses[0]) {
+        for (i = 0; i < wx_nimp; i++) {
+            wx_sig(&wx_types[wx_funcs[i].type], wx_funcs[i].cname, 0, 0);
+            wx_s(";\n");
+        }
+        if (wx_nimp) wx_s("\n");
+    }
+    wx_t("enum { $PMAXPAGES = $1 };\n", wx_n(wx_mem_max), "", "");
+    for (i = 0; wx_rt[i]; i++) wx_t(wx_rt[i], "", "", "");
+    for (i = 0; i < wx_nglobs; i++) wx_t("static $1 $Pg$2;\n", wx_ctype(wx_globs[i].type), wx_n((unsigned long)i), "");
+    if (wx_nglobs) wx_s("\n");
+}
+
+static void wx_emit_protos(void) {
+    long i;
+    char name[160];
+    for (i = wx_nimp; i < wx_nfuncs; i++) {
+        wx_s("static ");
+        wx_sig(&wx_types[wx_funcs[i].type], wx_fn(i), 0, 0);
+        wx_s(";\n");
+    }
+    for (i = 0; i < wx_ntypes; i++) {
+        if (!wx_types[i].ci) continue;
+        snprintf(name, sizeof name, "%sci%ld", wx_pfx, i);
+        wx_s("static ");
+        wx_sig(&wx_types[i], name, 0, 1);
+        wx_s(";\n");
+    }
+    wx_s("\n");
+}
+
+static void wx_reset(void) {
+    int k;
+    free(wx_types);
+    free(wx_funcs);
+    free(wx_globs);
+    free(wx_exps);
+    free(wx_datas);
+    free(wx_tab);
+    wx_types = 0;
+    wx_funcs = 0;
+    wx_globs = 0;
+    wx_exps = 0;
+    wx_datas = 0;
+    wx_tab = 0;
+    wx_ntypes = wx_nfuncs = wx_nimp = wx_nglobs = wx_nexps = wx_ndatas = wx_ntab = wx_ncode = 0;
+    wx_has_tab = wx_has_mem = 0;
+    wx_mem_min = wx_mem_max = 0;
+    wx_start = -1;
+    wx_bad = wx_oom = 0;
+    wx_msg[0] = 0;
+    wx_curfn = -1;
+    for (k = 0; k < 3; k++) {
+        free(wx_ob[k]);
+        wx_ob[k] = 0;
+        wx_on[k] = wx_ocap[k] = 0;
+    }
+    wx_cur = 0;
+}
+
+static int wx_ident(const char *s) {
+    long i;
+    if (!s || !s[0] || (s[0] >= '0' && s[0] <= '9')) return 0;
+    for (i = 0; s[i]; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return 0;
+        if (i >= 40) return 0;
+    }
+    return 1;
+}
+
+long wx_translate(const unsigned char *in, long n, const wx_opts *o, char **out, long *outlen, char *err, long errcap) {
+    long i, rc = 0;
+    if (err && errcap > 0) err[0] = 0;
+    if (!in || n < 0 || !o || !out || !outlen || !wx_ident(o->module)) {
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "CXL-wasm-args: bad argument or module name");
+        return -EINVAL;
+    }
+    *out = 0;
+    *outlen = 0;
+    wx_reset();
+    snprintf(wx_mod, sizeof wx_mod, "%s", o->module);
+    snprintf(wx_pfx, sizeof wx_pfx, "%s_w_", o->module);
+    wx_depth_limit = o->depth_limit > 0 ? o->depth_limit : WX_DEPTH_DEFAULT;
+
+    wx_sections(in, n);
+    if (!wx_bad && !wx_oom) {
+        wx_end = in + n;
+        wx_cur = 2;
+        for (i = wx_nimp; i < wx_nfuncs && !wx_bad && !wx_oom; i++) wx_function(i);
+        wx_curfn = -1;
+        wx_larr = 0;
+    }
+    if (!wx_bad && !wx_oom) {
+        wx_cur = 0;
+        wx_emit_head(o);
+        wx_emit_protos();
+        wx_emit_data();
+        if (wx_on[2]) wx_put(wx_ob[2], wx_on[2]);
+        wx_emit_dispatch();
+        wx_emit_init();
+        wx_emit_exports();
+    }
+    if (wx_oom) {
+        rc = -ENOMEM;
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "CXL-wasm-nomem: out of memory");
+    } else if (wx_bad) {
+        rc = -EINVAL;
+        if (err && errcap > 0) snprintf(err, (size_t)errcap, "%s", wx_msg);
+    } else {
+        *out = wx_ob[0];
+        *outlen = wx_on[0];
+        wx_ob[0] = 0;
+    }
+    wx_reset();
+    return rc;
+}
