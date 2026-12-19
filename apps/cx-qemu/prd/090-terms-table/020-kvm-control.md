@@ -1,0 +1,1 @@
+| KVM control | keyboard / video / mouse: host-side screen capture and key/pointer injection that computer use drives, with the guest's accessibility tree; works the same over every accelerator and the soft CPU |

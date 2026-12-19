@@ -1,0 +1,1 @@
+| agent stream / CXQS | `cx-qemu mcp --stream`: binary socket protocol pushing changed screen rectangles and taking input, for agents that watch continuously ([COMPUTER-USE.md](COMPUTER-USE.md) section 8) |
