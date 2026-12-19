@@ -59,7 +59,9 @@ PR, so this stays a description of the system as it is, not a history.
   soft-TLB lookups, block chaining, interpreter as fallback per instruction and as oracle; runs on
   x86_64 hosts (SysV and Win64 ABI probed at run time), other hosts interpret ([#73]: Ubuntu kernel
   boot 145 s -> 5.5 s); `vm.a64` arm64 CPU (EL0/EL1, VMSAv8-64) + `vm.gic3` ([#39]);
-  both guests on arm64 Linux and Windows hosts ([#61]). arm64 translator: not started.
+  both guests on arm64 Linux and Windows hosts ([#61]); `vm.a64bt` is the same kind of translator
+  for arm64 guests on x86_64 hosts, one block cache per mode (EL0, EL1 with SP_EL0 or SP_EL1,
+  with and without PAN) ([#94]: Ubuntu arm64 boot 40 s -> 7 s, guest uptime 18.6 s -> 1.7 s).
 
 ### Layer 2: machines and devices
 
@@ -91,7 +93,7 @@ PR, so this stays a description of the system as it is, not a history.
   x86_64 hosts traps syscalls with SUD (190/193 checks); osx/arm64 on arm64 hosts patches
   `svc #0x80` to `brk`; osx/arm64 on x86_64 hosts runs on the `vm.a64` soft CPU in user mode
   (flat guest = host addresses, svc to a VBAR stub, 151/191 checks, the rest mostly timeouts at
-  ~30 MIPS until the a64 block translator lands). Cheaper than plan V5 (tape-based xlate).
+  ~30 MIPS interpreted; the `vm.a64bt` translator ([#94]) can run it, wiring is the cx-darwin lane's). Cheaper than plan V5 (tape-based xlate).
 
 ### Layer 4: agent control (computer use)
 
@@ -153,7 +155,7 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | Rosetta / VZ+Rosetta | Apple's x86_64-to-arm64 translator; inside a macOS guest, or shared into an arm64 Linux guest by VZ (user mode only) |
 | in-guest x64 | x86_64 programs run by the guest OS's own emulation (Windows on arm64, Rosetta in macOS) |
 | soft | pure-cx software CPU (`vm.x86`, `vm.a64`): runs when no accelerator is available |
-| BT / block translator | the soft CPU turns a guest basic block into host machine code once, then reruns it (`vm.x86bt`); a kind of JIT |
+| BT / block translator | the soft CPU turns a guest basic block into host machine code once, then reruns it (`vm.x86bt`, `vm.a64bt`); a kind of JIT |
 | JIT | just-in-time compilation; also GitHub's "JIT runner config", a one-job runner registration token |
 | xlate | plan phase V5: guest user-mode code translated to cx tape |
 | TLB / iTLB | translation lookaside buffer: cache of guest virtual-to-physical page lookups (i = instruction fetch) |
@@ -282,7 +284,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | Feature | Linux x64 | Linux arm64 | Win x64 | Win arm64 | macOS arm64 | macOS x64 |
 |---|---|---|---|---|---|---|
 | Hardware-accelerated boot | ✅ KVM accel ([vm-kvm][vmkvm]) · 🟡 WHP on windows-2022 (backend from [#29], machine rebuilt on the UEFI PC in [#53]; job `whp` in [vm-kvm][vmkvm]) · 🟡 VZ+Rosetta on M4 ([#34]) | ✅ KVM accel nested on M4 ([#26], [#43]; [vm-kvm-arm64][vka] nightly, first green run by dispatch) · 🟡 SMP `--smp 4` brings up 4 CPUs, vCPUs time-sliced on one host thread until cx has threads ([#57]; nested run by dispatch, nightly after merge) · ✅ HVF boots Ubuntu on M4 in 0.12 s ([#24]; [vm-kvm-arm64][vka] M4 job) · 🟡 VZ ([#34]) | 🟡 minimal Windows 11 image boots to the desktop on KVM accel via the cx UEFI PC (OVMF, ACPI, NVMe), guest agent ready on COM2 after 352 s; Linux through the same UEFI PC runs on every PR ([#53]; Windows jobs by dispatch in [vm-kvm][vmkvm]) | ⬜ V4: arm64 UEFI | 🟡 VZ boots macOS 26 headless on the M4 Pro, manual run 2026-12-18 ([#34]) | 🟡 Rosetta installed in the macOS arm64 guest ([#34]); no x86_64 job run yet |
-| Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) · 🟡 block translator `vm.x86bt` on x86-64 hosts: Ubuntu kernel boot 145 s → 5.5 s, 26x ([#73], soft-cpu jobs in [vm-kvm][vmkvm]; arm64 hosts and arm64 guests still interpret) | ✅ vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel: `run --arch arm64 --accel soft` ([vm-kvm][vmkvm], [#39]); unit checks on 5 host types | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
+| Software CPU fallback | ✅ boots Linux on 3 host OSes ([vm-kvm][vmkvm], [#31]) · 🟡 block translator `vm.x86bt` on x86-64 hosts: Ubuntu kernel boot 145 s → 5.5 s, 26x ([#73], soft-cpu jobs in [vm-kvm][vmkvm]; arm64 hosts and arm64 guests still interpret) | ✅ vm.a64 + GICv3 boot Ubuntu arm64 on an x86_64 host, no KVM accel: `run --arch arm64 --accel soft` ([vm-kvm][vmkvm], [#39]); unit checks on 5 host types · 🟡 block translator `vm.a64bt` on x86-64 hosts: Ubuntu arm64 boot 40 s → 7 s ([#94]; other hosts interpret) | ⬜ | ⬜ | ✖ Apple hardware only | ✖ |
 | Cross-target user mode (programs, no VM) | — native | ⬜ xlate (V5) | ⬜ | ⬜ | 🟡 cx-darwin: on Linux arm64 by svc patching (CI leg ubuntu-24.04-arm); on Linux x86_64 on the vm.a64 soft CPU, 151/191 checks ([#64]) | 🟡 cx-darwin: cx-built osx/x86_64 programs on Linux x86_64, 190/193 checks ([#64]) |
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 UEFI PC: PS/2 keyboard + mouse, USB xHCI absolute tablet, `cx-qemu fw --mcp`; Linux-through-OVMF input e2e 18/18 + PS/2-only 17/17 on KVM accel and soft CPU (job kvm-fw-input); Windows 11 image on KVM accel driven end to end 12/12 (agent 307 s, notepad found via UIA, click by USB tablet, typing by PS/2 read back; dispatch job win-input, run 50316118285) ([#58]) | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
 | Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent in the VM: tree, find, invoke, set_value/get_value on TextEdit; Accessibility granted with no owner input; schema check covers qax ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
@@ -409,6 +411,7 @@ each stage.
 | VZ / macOS guests | [#34] | macOS columns, Linux + Rosetta |
 | Software CPUs: x86 decode cache, vm.a64, GICv3, arm64 on any host | [#39] | soft CPU rows |
 | Software CPU block translator (x86-64 guest on x86-64 hosts) | [#73] | soft CPU row, speed |
+| Software CPU block translator (arm64 guest on x86-64 hosts) | [#94] | soft CPU row, speed |
 | Windows images | [#40] (merged); runner variant [#75] | Windows image row; runner row |
 | UEFI PC (OVMF, PCI, ACPI, NVMe, display) | [#53] | Win x64 boot |
 | UEFI PC input + MCP (PS/2, USB xHCI tablet, `fw --mcp/--vnc`) | [#58] | Win x64 KVM control, VNC, computer-use |
@@ -431,6 +434,7 @@ each stage.
 [#57]: https://github.com/partnernetsoftware/cx-pkgs/pull/57
 [#61]: https://github.com/partnernetsoftware/cx-pkgs/pull/61
 [#73]: https://github.com/partnernetsoftware/cx-pkgs/pull/73
+[#94]: https://github.com/partnernetsoftware/cx-pkgs/pull/94
 [#64]: https://github.com/partnernetsoftware/cx-pkgs/pull/64
 [wga]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/win-guest-agent.yml?query=branch%3Amain
 [#15]: https://github.com/partnernetsoftware/cx-pkgs/pull/15
