@@ -16,6 +16,7 @@
 [#73]: https://github.com/partnernetsoftware/cx-pkgs/pull/73
 [#94]: https://github.com/partnernetsoftware/cx-pkgs/pull/94
 [#64]: https://github.com/partnernetsoftware/cx-pkgs/pull/64
+[#90]: https://github.com/partnernetsoftware/cx-pkgs/pull/90
 [wga]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/win-guest-agent.yml?query=branch%3Amain
 [#15]: https://github.com/partnernetsoftware/cx-pkgs/pull/15
 [#17]: https://github.com/partnernetsoftware/cx-pkgs/pull/17
