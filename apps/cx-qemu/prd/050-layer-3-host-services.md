@@ -10,7 +10,7 @@
   plus each device's `pci_dev.snap`), and NVMe disks fork as CoW overlays over the vm.vblk image layer.
 - **Cross-OS user mode** `vm.xnu` / `vm.xnuemu` / `apps/cx-darwin` ([#64]): runs cx-built macOS
   programs on Linux with no VM: Mach-O loader + Darwin syscall/signal translation. osx/x86_64 on
-  x86_64 hosts traps syscalls with SUD (190/193 checks); osx/arm64 on arm64 hosts patches
+  x86_64 hosts traps syscalls with SUD (222/231 checks in CI); osx/arm64 on arm64 hosts patches
   `svc #0x80` to `brk`; osx/arm64 on x86_64 hosts runs on the `vm.a64` soft CPU in user mode
-  (flat guest = host addresses, svc to a VBAR stub, 151/191 checks, the rest mostly timeouts at
-  ~30 MIPS interpreted; the `vm.a64bt` translator ([#94]) can run it, wiring is the cx-darwin lane's). Cheaper than plan V5 (tape-based xlate).
+  (flat guest = host addresses, svc to a VBAR stub, on the `vm.a64bt` block translator ([#94]): 179/184 checks
+  locally and a 30M-iteration loop in 0.5 s instead of 118 s; set `XNU_NOBT=1` for the interpreter). Cheaper than plan V5 (tape-based xlate).

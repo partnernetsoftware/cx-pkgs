@@ -8,7 +8,7 @@
    then UIA computer-use in that VM.
 3. **Windows arm64 (V4) can start before HVF work is free:** develop arm64 UEFI boot on the soft
    arm64 CPU ([#39]) in hosted CI, then move it to HVF on the M4 Pro.
-4. **Cross-target user mode is cheaper than V5.** cx-darwin already runs 98% of osx/x86_64 checks
+4. **Cross-target user mode is cheaper than V5.** cx-darwin already runs 96% of osx/x86_64 checks
    on Linux ([#64]). Extend it to osx/arm64 (Linux arm64 kernel, and vm.a64 user mode on x86_64) before
    the full tape-based xlate; it covers the macOS cells while Mac capacity is 2 VMs.
 5. **Runners next:** Linux arm64 (HVF board from [#24]) and macOS guests ([#34]) are the
