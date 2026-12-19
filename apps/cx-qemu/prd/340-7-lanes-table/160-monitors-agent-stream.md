@@ -1,1 +1,1 @@
-| Monitors (virtio-gpu) + agent stream | [#52] | monitors, agent stream rows |
+| Monitors (virtio-gpu) + agent stream | [#52] (merged) | monitors, agent stream rows |
