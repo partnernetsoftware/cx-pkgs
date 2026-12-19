@@ -111,7 +111,9 @@ PR, so this stays a description of the system as it is, not a history.
   guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#68];
   adoption order in section 6a.
 - `cx-ctr` (`apps/cx-ctr` + `pkgs/ctr`, [#56]): OCI pull, layer store, Linux namespaces and cgroups
-  runtime (container track C0/C1); on macOS and Windows it will run inside a small cx-qemu Linux VM.
+  runtime (container track C0/C1): rootless by default (user namespace), overlay root, pivot_root,
+  cgroup v2 limits. On macOS and Windows hosts the same CLI will drive cx-ctr inside a small cx-qemu
+  Linux guest over the guest-agent channel (C2 design in `apps/cx-ctr/README.md`).
 - `winimg` (`apps/cx-qemu/winimg`, main): offline-built minimal Windows images from evaluation ISOs;
   disks published privately in `cxq-images`.
 - `cx-darwin` (layer 3, [#64]).
@@ -210,6 +212,11 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | AppContainer / job object | Windows process isolation boundary / process group with limits |
 | macOS sandbox profile | Seatbelt rules that confine a macOS process |
 | namespaces / cgroups | Linux process isolation / resource limits (containers) |
+| rootless | container run by an unprivileged user inside its own user namespace (uid 0 inside = the user outside) |
+| overlay root | container root filesystem: read-only image tree (lower) + per-container writable layer (upper) via overlayfs |
+| whiteout | OCI layer entry `.wh.NAME` (delete NAME) or `.wh..wh..opq` (hide the lower directory's contents) |
+| pivot_root | Linux call that makes a directory the new root of a mount namespace (container root switch) |
+| registry v2 | OCI distribution API: token auth, manifests and blobs addressed by sha256 digest |
 | winimg | builder of minimal Windows guest disks |
 | V0-V6, W, X | plan phases (company-dev-hub plan section 6); C0-C4 = container track steps |
 | ✅ 🟡 ⬜ ✖ | done and tested on main / PR or partial / not started / impossible (section 2) |
@@ -292,10 +299,10 @@ kernel (as Docker Desktop and `podman machine` do). Not in the plan's V0-V6 yet.
 
 | Step | Scope | Linux host | macOS host | Windows host |
 |---|---|---|---|---|
-| C0 images | OCI image pull from registries, layer unpack, content store (pure cx: http, tar, gzip, sha256) | ⬜ | ⬜ | ⬜ |
-| C1 runtime | OCI runtime: namespaces, cgroups v2, seccomp, overlay root (runc-class, Linux kernel needed) | ⬜ | — | — |
-| C2 machine | a cx-qemu Linux guest that runs C1 for macOS/Windows hosts; virtio-fs shares, port forward over `vm.unet` | — | ⬜ | ⬜ |
-| C3 CLI | `run/ps/exec/logs/pull/build` compatible enough for existing scripts; rootless by default | ⬜ | ⬜ | ⬜ |
+| C0 images | OCI image pull from registries, layer unpack, content store (pure cx: http, tar, gzip, sha256) | 🟡 [#56]: `cx-ctr pull` (token auth, index, redirects), layers with whiteouts; job `containers` x64 + arm64, live Docker Hub | 🟡 [#56]: builds; pull not yet run on a Mac | 🟡 [#56]: builds; pull not yet run on Windows |
+| C1 runtime | OCI runtime: namespaces, cgroups v2, seccomp, overlay root (runc-class, Linux kernel needed) | 🟡 [#56]: user/mount/pid/uts/ipc/cgroup/net namespaces (rootless default), overlay root, pivot_root, memory/pids/cpu limits; no seccomp/capability drop yet | — | — |
+| C2 machine | a cx-qemu Linux guest that runs C1 for macOS/Windows hosts; virtio-fs shares, port forward over `vm.unet` | — | ⬜ design: `apps/cx-ctr/README.md` | ⬜ design: `apps/cx-ctr/README.md` |
+| C3 CLI | `run/ps/exec/logs/pull/build` compatible enough for existing scripts; rootless by default | 🟡 [#56]: pull/images/rootfs/run/ps/rm; no exec/logs/detach/build/-p/-v | ⬜ | ⬜ |
 | C4 compose + agents | multi-container stacks, and containers as cheap agent sandboxes next to full VMs | ⬜ | ⬜ | ⬜ |
 
 ## 5a. Lightweight sandbox track (after the VMs are stable)
@@ -337,7 +344,9 @@ even lighter needs are met, and let both evolve together, sharing what they have
 5. **Runners next:** Linux arm64 (HVF board from [#24]) and macOS guests ([#34]) are the
    cheapest runner cells to turn green after Linux x64.
 6. **Snapshot beyond KVM accel:** VZ save/restore and soft-CPU snapshot, so forks work on the M4 Pro.
-7. **Containers:** start C0 (OCI pull, pure cx) only after V2 boots, as a small lane.
+7. **Containers:** C0 + C1 core on Linux in [#56] (`apps/cx-ctr`, `pkgs/ctr`). Next: seccomp +
+   capability drop, `exec`/`logs`/detach, `-p` over `vm.unet`, then C2 (cx-ctr inside a cx-qemu
+   Linux guest on macOS/Windows hosts).
 
 ## 6a. CI runner adoption
 
@@ -373,6 +382,7 @@ each stage.
 | UEFI PC (OVMF, PCI, ACPI, NVMe, display) | [#53] | Win x64 boot |
 | UEFI PC input + MCP (PS/2, USB xHCI tablet, `fw --mcp/--vnc`) | [#58] | Win x64 KVM control, VNC, computer-use |
 | One-job runners | [#45] (merged) | runner row |
+| Containers (cx-ctr, pkgs/ctr) | [#56] | container track C0, C1, C3 |
 
 [vmkvm]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/vm-kvm.yml?query=branch%3Amain
 [cxqr]: https://github.com/partnernetsoftware/cx-pkgs/actions/workflows/cxq-runner.yml?query=branch%3Amain

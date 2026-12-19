@@ -1,0 +1,426 @@
+/* apps/cx-ctr/tests/run-ctr-e2e.cx -- end-to-end check of cx-ctr on a Linux host.
+ *
+ *   cx -run apps/cx-ctr/tests/run-ctr-e2e.cx -- CX-CTR PROBE
+ * CX-CTR is a built apps/cx-ctr/cx-ctr.cx, PROBE a static build of tests/ctr-probe.cx for this host.
+ *
+ * Starts a registry on 127.0.0.1 (a forked child serving the distribution API from memory), with
+ * what public registries do: a Bearer token challenge on /v2/ paths, a token endpoint, an image
+ * index (multi-platform) in front of the manifest, and blob downloads that redirect to another
+ * origin which refuses requests that still carry the registry token. The image has two layers
+ * (gzip and plain tar): the probe, /etc/os-release, a file the second layer whites out, a
+ * read-only directory. Then pulls it, pulls it again (nothing fetched), lists it, and runs it:
+ * pid 1, uid 0 (mapped when rootless), hostname, cwd, env, whiteouts, /dev, /proc, exit status,
+ * entrypoint override, writes kept out of the image, --net none, --rm. As root with a cgroup v2
+ * hierarchy that has the controllers: memory.max, pids.max, cpu.max, a fork limit and an OOM kill.
+ * Prints "FAIL ..." lines; exit 0 only when every check passed. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.io
+#pragma cx use sys.time
+#pragma cx use sys.sysinfo
+#pragma cx use mem.heap
+#pragma cx use textx.deflate
+#pragma cx use net.httpd
+#pragma cx use ctr.ctref
+#pragma cx use ctr.ctoci
+#pragma cx use ctr.ctstore
+
+static int e2_fail, e2_total;
+
+static void e2_ck(int cond, const char *what, const char *detail) {
+    e2_total++;
+    if (!cond) {
+        e2_fail++;
+        printf("FAIL %s\n", what);
+        if (detail && detail[0]) printf("---- output ----\n%s\n----------------\n", detail);
+    }
+}
+
+/* ---- fixture image ---- */
+
+static unsigned char e2_tar[4 << 20];
+static long e2_tn;
+
+static void e2_oct(unsigned char *f, int w, long v) {
+    int i;
+    for (i = w - 2; i >= 0; i--) { f[i] = (unsigned char)('0' + (v & 7)); v >>= 3; }
+    f[w - 1] = 0;
+}
+
+static void e2_hdr(const char *name, char type, long mode, long size) {
+    unsigned char *h = e2_tar + e2_tn;
+    long sum = 0;
+    int i;
+    memset(h, 0, 512);
+    snprintf((char *)h, 100, "%s", name);
+    e2_oct(h + 100, 8, mode);
+    e2_oct(h + 108, 8, 0);
+    e2_oct(h + 116, 8, 0);
+    e2_oct(h + 124, 12, size);
+    e2_oct(h + 136, 12, 1700000000);
+    h[156] = (unsigned char)type;
+    memcpy(h + 257, "ustar\0" "00", 8);
+    memset(h + 148, ' ', 8);
+    for (i = 0; i < 512; i++) sum += h[i];
+    e2_oct(h + 148, 7, sum);
+    h[155] = ' ';
+    e2_tn += 512;
+}
+
+static void e2_data(const void *p, long n) {
+    memcpy(e2_tar + e2_tn, p, (size_t)n);
+    memset(e2_tar + e2_tn + n, 0, (size_t)((512 - n % 512) % 512));
+    e2_tn += (n + 511) / 512 * 512;
+}
+
+static void e2_file(const char *name, long mode, const void *p, long n) {
+    e2_hdr(name, '0', mode, n);
+    e2_data(p, n);
+}
+
+static void e2_end(void) {
+    memset(e2_tar + e2_tn, 0, 1024);
+    e2_tn += 1024;
+}
+
+/* Blobs served by the registry, by digest. */
+typedef struct {
+    char digest[CT_REF_DIGEST_CAP];
+    const char *ctype;
+    char *data;
+    long n;
+} e2_blob_t;
+
+static e2_blob_t e2_blobs[8];
+static int e2_nblobs;
+static char e2_index_digest[CT_REF_DIGEST_CAP];
+
+static const char *e2_add(const char *ctype, const void *p, long n) {
+    e2_blob_t *b = &e2_blobs[e2_nblobs++];
+    b->data = (char *)malloc((size_t)n + 1);
+    memcpy(b->data, p, (size_t)n);
+    b->data[n] = 0;
+    b->n = n;
+    b->ctype = ctype;
+    ct_digest_of(p, n, b->digest);
+    return b->digest;
+}
+
+static unsigned char e2_gz[4 << 20];
+
+static int e2_build_image(const char *probe_path) {
+    unsigned char *probe = 0;
+    int64_t pn = 0;
+    char l1[CT_REF_DIGEST_CAP], l2[CT_REF_DIGEST_CAP], d1[CT_REF_DIGEST_CAP], d2[CT_REF_DIGEST_CAP];
+    char cfgd[CT_REF_DIGEST_CAP], mand[CT_REF_DIGEST_CAP];
+    static char json[8192];
+    long gn, l2n;
+    const char *os = "ID=cxfixture\nNAME=\"cx-ctr fixture\"\n";
+    if (sy_read_file(probe_path, &probe, &pn, 64 << 20) != 0) return -1;
+    if (pn > (int64_t)sizeof e2_tar - 65536) return -1;
+
+    e2_tn = 0;
+    e2_hdr("bin/", '5', 0755, 0);
+    e2_file("bin/probe", 0755, probe, (long)pn);
+    e2_hdr("etc/", '5', 0755, 0);
+    e2_file("etc/os-release", 0644, os, (long)strlen(os));
+    e2_file("etc/removed", 0644, "x\n", 2);
+    e2_hdr("ro/", '5', 0555, 0);
+    e2_file("ro/inside", 0444, "r\n", 2);
+    e2_end();
+    mm_free(probe);
+    ct_digest_of(e2_tar, e2_tn, d1);
+    gn = dz_gzip(e2_tar, e2_tn, e2_gz, sizeof e2_gz);
+    if (gn <= 0) return -1;
+    strcpy(l1, e2_add("application/octet-stream", e2_gz, gn));
+
+    e2_tn = 0;
+    e2_file("etc/.wh.removed", 0644, "", 0);
+    e2_hdr("work/", '5', 0755, 0);
+    e2_end();
+    ct_digest_of(e2_tar, e2_tn, d2);
+    l2n = e2_tn;
+    strcpy(l2, e2_add("application/octet-stream", e2_tar, e2_tn));
+
+    snprintf(json, sizeof json,
+             "{\"architecture\":\"%s\",\"os\":\"linux\",\"config\":{\"Env\":[\"PATH=/bin\",\"FIXTURE=1\",\"EXTRA=image\"],"
+             "\"Entrypoint\":[\"/bin/probe\"],\"Cmd\":[\"info\"],\"WorkingDir\":\"/work\"},"
+             "\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"%s\",\"%s\"]}}",
+             ct_oci_arch(), d1, d2);
+    strcpy(cfgd, e2_add("application/vnd.oci.image.config.v1+json", json, (long)strlen(json)));
+    snprintf(json, sizeof json,
+             "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\","
+             "\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"%s\",\"size\":%ld},"
+             "\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"%s\",\"size\":%ld},"
+             "{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar\",\"digest\":\"%s\",\"size\":%ld}]}",
+             cfgd, (long)strlen(e2_blobs[2].data), l1, gn, l2, l2n);
+    strcpy(mand, e2_add("application/vnd.oci.image.manifest.v1+json", json, (long)strlen(json)));
+    snprintf(json, sizeof json,
+             "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":["
+             "{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:%064d\",\"size\":1,"
+             "\"platform\":{\"os\":\"linux\",\"architecture\":\"s390x\"}},"
+             "{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"%s\",\"size\":%ld,"
+             "\"platform\":{\"os\":\"linux\",\"architecture\":\"%s\"}}]}",
+             0, mand, (long)strlen(e2_blobs[3].data), ct_oci_arch());
+    strcpy(e2_index_digest, e2_add("application/vnd.oci.image.index.v1+json", json, (long)strlen(json)));
+    return 0;
+}
+
+/* ---- the registry ---- */
+
+static int e2_port;
+static char e2_challenge[512];
+
+static e2_blob_t *e2_find(const char *digest) {
+    int i;
+    for (i = 0; i < e2_nblobs; i++) if (strcmp(e2_blobs[i].digest, digest) == 0) return &e2_blobs[i];
+    return 0;
+}
+
+static int e2_send(void *res, int status, const char *ctype, const char *body, long n) {
+    hs_res_status(res, status, 0);
+    if (ctype) hs_res_header(res, "Content-Type", ctype);
+    hs_res_send(res, body, n);
+    return HS_HANDLED;
+}
+
+static int e2_unauth(void *res) {
+    hs_res_status(res, 401, 0);
+    hs_res_header(res, "WWW-Authenticate", e2_challenge);
+    hs_res_header(res, "Content-Type", "application/json");
+    hs_res_send(res, "{\"errors\":[{\"code\":\"UNAUTHORIZED\"}]}", 36);
+    return HS_HANDLED;
+}
+
+static int e2_app(void *ud, void *req, void *res) {
+    const char *path = hs_req_path(req);
+    const char *query = hs_req_query(req);
+    char auth[256], loc[512];
+    e2_blob_t *b;
+    (void)ud;
+    if (hs_req_header(req, "Authorization", auth, sizeof auth) < 0) auth[0] = 0;
+    if (strcmp(path, "/token") == 0) {
+        if (!query || !strstr(query, "service=fixture") || !strstr(query, "scope=repository%3Atest%2Fprobe%3Apull"))
+            return e2_send(res, 400, "text/plain", "bad token query", 15);
+        return e2_send(res, 200, "application/json", "{\"token\":\"tok-e2e\",\"expires_in\":300}", 36);
+    }
+    if (strncmp(path, "/cdn/", 5) == 0) {
+        if (auth[0]) return e2_send(res, 400, "text/plain", "token leaked to the cdn", 23);
+        b = e2_find(path + 5);
+        if (!b) return e2_send(res, 404, "text/plain", "no blob", 7);
+        return e2_send(res, 200, b->ctype, b->data, b->n);
+    }
+    if (strncmp(path, "/v2/", 4) != 0) return HS_DEFAULT_404;
+    if (strcmp(auth, "Bearer tok-e2e") != 0) return e2_unauth(res);
+    if (strcmp(path, "/v2/test/probe/manifests/1") == 0) b = e2_find(e2_index_digest);
+    else if (strncmp(path, "/v2/test/probe/manifests/", 25) == 0) b = e2_find(path + 25);
+    else if (strncmp(path, "/v2/test/probe/blobs/", 21) == 0) {
+        if (!e2_find(path + 21)) return e2_send(res, 404, "application/json", "{}", 2);
+        snprintf(loc, sizeof loc, "http://localhost:%d/cdn/%s", e2_port, path + 21);
+        hs_res_status(res, 307, 0);
+        hs_res_header(res, "Location", loc);
+        hs_res_send(res, "", 0);
+        return HS_HANDLED;
+    } else
+        b = 0;
+    if (!b) return e2_send(res, 404, "application/json", "{\"errors\":[{\"code\":\"MANIFEST_UNKNOWN\"}]}", 40);
+    hs_res_status(res, 200, 0);
+    hs_res_header(res, "Content-Type", b->ctype);
+    hs_res_header(res, "Docker-Content-Digest", b->digest);
+    hs_res_send(res, b->data, b->n);
+    return HS_HANDLED;
+}
+
+/* ---- running cx-ctr ---- */
+
+static char e2_out[1 << 16];
+static const char *e2_ctr;
+static char e2_root[1024];
+
+/* Run cx-ctr --root ROOT ARGS...; returns its exit status (128+sig), output in e2_out. */
+static int e2_run(const char *const *args) {
+    char *argv[48];
+    sy_spawn_t sp;
+    sy_exit_t st;
+    int n = 0, i, cut = 0, rc;
+    argv[n++] = (char *)e2_ctr;
+    argv[n++] = "--root";
+    argv[n++] = e2_root;
+    for (i = 0; args[i] && n < 46; i++) argv[n++] = (char *)args[i];
+    argv[n] = 0;
+    sy_spawn_init(&sp);
+    sp.argv = argv;
+    sp.deadline_ms = 90000;
+    sp.flags = SY_SPAWN_NO_PATH | SY_SPAWN_ERR_TO_OUT;
+    e2_out[0] = 0;
+    rc = sy_proc_run_capture(&sp, e2_out, sizeof e2_out, &cut, &st);
+    if (rc != 0) { snprintf(e2_out, sizeof e2_out, "spawn failed: %d", rc); return -1; }
+    if (!st.exited) return 128 + st.sig;
+    return st.code;
+}
+
+static int e2_has(const char *needle) { return strstr(e2_out, needle) != 0; }
+
+static int e2_cg_ready(void) {
+    char buf[512];
+    unsigned char *p = 0;
+    int64_t n = 0;
+    if (sy_euid() != 0) return 0;
+    if (sy_read_file("/sys/fs/cgroup/cgroup.controllers", &p, &n, 4096) != 0) return 0;
+    snprintf(buf, sizeof buf, "%.*s", (int)n, (const char *)p);
+    mm_free(p);
+    return strstr(buf, "memory") && strstr(buf, "pids") && strstr(buf, "cpu");
+}
+
+int main(int argc, char **argv) {
+    char dir[1024], ref[128], probe[1024], rootfs_mark[1200];
+    hs_server *srv = 0;
+    hs_config_t cfg;
+    int pid, rc;
+    int rootless = sy_euid() != 0;
+    if (argc < 3) {
+        printf("usage: run-ctr-e2e.cx -- CX-CTR PROBE\n");
+        return 2;
+    }
+    e2_ctr = argv[1];
+    snprintf(probe, sizeof probe, "%s", argv[2]);
+    if (strcmp(sy_os_name(), "linux") != 0) { printf("FAIL needs Linux\n"); return 1; }
+    if (e2_build_image(probe) != 0) { printf("FAIL cannot build the fixture image from %s\n", probe); return 1; }
+    if (sy_mkdtemp(sy_tmpdir(), "cx-ctr-e2e-", dir, sizeof dir) != 0) { printf("FAIL mkdtemp\n"); return 1; }
+    sy_chmod(dir, 0755);
+    snprintf(e2_root, sizeof e2_root, "%s/store", dir);
+
+    hs_config_init(&cfg);
+    cfg.serve_mode = HS_SERVE_INLINE;
+    if ((rc = hs_listen_cfg(&srv, &cfg)) != 0) { printf("FAIL listen %d\n", rc); return 1; }
+    e2_port = hs_port(srv);
+    snprintf(e2_challenge, sizeof e2_challenge,
+             "Bearer realm=\"http://127.0.0.1:%d/token\",service=\"fixture\",scope=\"repository:test/probe:pull\"", e2_port);
+    pid = sy_fork();
+    if (pid == 0) {
+        for (;;) hs_step(srv, e2_app, 0, 1000);
+    }
+    snprintf(ref, sizeof ref, "127.0.0.1:%d/test/probe:1", e2_port);
+    printf("e2e: %s, registry %s, %s\n", rootless ? "rootless" : "root", ref, e2_cg_ready() ? "cgroup v2 limits" : "no cgroup limits");
+
+    {
+        const char *a[] = {"pull", ref, 0};
+        rc = e2_run(a);
+        e2_ck(rc == 0 && e2_has("2 layers, 2 fetched"), "pull (token, index, redirect to another origin)", e2_out);
+    }
+    {
+        const char *a[] = {"pull", ref, 0};
+        rc = e2_run(a);
+        e2_ck(rc == 0 && e2_has("2 layers, 0 fetched"), "second pull fetches nothing", e2_out);
+    }
+    {
+        const char *a[] = {"images", 0};
+        rc = e2_run(a);
+        e2_ck(rc == 0 && e2_has("test/probe:1"), "images lists the reference", e2_out);
+    }
+    {
+        const char *a[] = {"run", "-q", "--rm", "--hostname", "box1", "-e", "EXTRA=cli", ref, 0};
+        rc = e2_run(a);
+        e2_ck(rc == 0, "run exits 0", e2_out);
+        e2_ck(e2_has("pid=1\n"), "pid 1 in a new pid namespace", e2_out);
+        e2_ck(e2_has("uid=0\n"), "uid 0 in the container", e2_out);
+        e2_ck(e2_has("hostname=box1\n") && e2_has("HOSTNAME=box1\n"), "hostname", e2_out);
+        e2_ck(e2_has("cwd=/work\n"), "image WorkingDir", e2_out);
+        e2_ck(e2_has("FIXTURE=1\n") && e2_has("EXTRA=cli\n") && e2_has("HOME=/root\n"), "environment (image, -e, defaults)", e2_out);
+        e2_ck(e2_has("os=ID=cxfixture;"), "image file content", e2_out);
+        e2_ck(e2_has("whiteout=gone\n"), "whiteout applied", e2_out);
+        e2_ck(e2_has("devnull=char\n") && e2_has("proc1=yes\n") && e2_has("tmp=dir\n"), "/dev, /proc, /tmp", e2_out);
+        e2_ck(e2_has("0::/\n"), "own cgroup namespace", e2_out);
+    }
+    {
+        const char *a[] = {"run", "-q", "--rm", ref, "exit", "7", 0};
+        e2_ck(e2_run(a) == 7, "exit status passes through", e2_out);
+    }
+    {
+        const char *a[] = {"run", "-q", "--rm", "--entrypoint", "/bin/probe", ref, "exit", "5", 0};
+        e2_ck(e2_run(a) == 5, "entrypoint override", e2_out);
+    }
+    {
+        const char *a[] = {"run", "-q", "--name", "keep1", ref, "write", "/etc/written", 0};
+        const char *b[] = {"rootfs", "-q", ref, 0};
+        char mark[1200], upper[1200];
+        sy_stat_t st;
+        rc = e2_run(a);
+        e2_ck(rc == 0 && e2_has("write=0"), "write inside the container", e2_out);
+        snprintf(upper, sizeof upper, "%s/containers/keep1/upper/etc/written", e2_root);
+        e2_ck(sy_stat(upper, &st) == 0, "write landed in the upper layer", 0);
+        rc = e2_run(b);
+        {
+            char *nl = strchr(e2_out, '\n');
+            if (nl) *nl = 0;
+        }
+        snprintf(mark, sizeof mark, "%s/etc/written", e2_out);
+        snprintf(rootfs_mark, sizeof rootfs_mark, "%s", e2_out);
+        e2_ck(rc == 0 && sy_stat(mark, &st) != 0, "image tree unchanged", e2_out);
+    }
+    {
+        const char *a[] = {"ps", 0};
+        const char *b[] = {"rm", "keep1", 0};
+        rc = e2_run(a);
+        e2_ck(rc == 0 && e2_has("keep1"), "ps lists a kept container", e2_out);
+        e2_ck(e2_run(b) == 0, "rm removes it", e2_out);
+        rc = e2_run(a);
+        e2_ck(rc == 0 && !e2_has("keep1"), "ps after rm", e2_out);
+    }
+    {
+        const char *a[] = {"run", "-q", "--rm", "--net", "none", ref, "net", 0};
+        rc = e2_run(a);
+        e2_ck(rc == 0 && e2_has("ifaces=1\n") && e2_has("ifnames=lo,"), "--net none: loopback only", e2_out);
+    }
+    {
+        const char *a[] = {"run", "-q", "--rm", "--name", "gone1", ref, "exit", "0", 0};
+        char cd[1200];
+        sy_stat_t st;
+        rc = e2_run(a);
+        snprintf(cd, sizeof cd, "%s/containers/gone1", e2_root);
+        e2_ck(rc == 0 && sy_stat(cd, &st) != 0, "--rm removes the container directory", e2_out);
+    }
+    {
+        const char *a[] = {"run", "-q", "--rm", "127.0.0.1:1/test/none:1", 0};
+        rc = e2_run(a);
+        e2_ck(rc == 1 && e2_has("cx-ctr:"), "missing image: a clear error", e2_out);
+    }
+    if (e2_cg_ready()) {
+        {
+            const char *a[] = {"run", "--rm", "--memory", "64m", "--pids", "8", "--cpus", "0.5", ref, 0};
+            rc = e2_run(a);
+            e2_ck(rc == 0 && e2_has("memory.max=67108864\n") && e2_has("pids.max=8\n") && e2_has("cpu.max=50000 100000\n"),
+                  "cgroup v2 limits visible in the container", e2_out);
+        }
+        {
+            const char *a[] = {"run", "-q", "--rm", "--pids", "6", ref, "forks", "20", 0};
+            rc = e2_run(a);
+            e2_ck(rc == 0 && e2_has("forks=") && !e2_has("forks=20\n"), "pids.max stops forks", e2_out);
+        }
+        {
+            const char *a[] = {"run", "-q", "--rm", "--memory", "32m", ref, "hog", "256", 0};
+            rc = e2_run(a);
+            e2_ck(rc == 137 && !e2_has("hog=done"), "memory.max: the OOM killer ends the container (137)", e2_out);
+        }
+        {
+            sy_stat_t st;
+            e2_ck(sy_stat("/sys/fs/cgroup/cx-ctr", &st) == 0, "cgroup parent made", 0);
+        }
+    } else {
+        const char *a[] = {"run", "-q", "--rm", "--memory", "64m", ref, 0};
+        rc = e2_run(a);
+        if (rootless) e2_ck(rc == 1 && e2_has("cgroup"), "limits without a writable cgroup: refused, not ignored", e2_out);
+    }
+
+    sy_kill(pid);
+    sy_wait(pid, 0);
+    hs_close(srv, 0);
+    if (e2_fail == 0) ct_remove_tree(dir);
+    else printf("store kept: %s\n", dir);
+    (void)rootfs_mark;
+    printf("%s\tcx-ctr e2e %s (%d checks, %d failed)\n", e2_fail ? "FAIL" : "PASS", rootless ? "rootless" : "root", e2_total,
+           e2_fail);
+    return e2_fail ? 1 : 0;
+}
