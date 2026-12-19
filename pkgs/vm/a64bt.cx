@@ -1,0 +1,1558 @@
+#pragma cx module a64bt
+/* pkgs/vm/a64bt.cx -- block translator for the software arm64 CPU (vm.a64bt): guest basic blocks
+ * become host machine code, the interpreter (vm.a64) stays the fallback and the oracle.
+ * Pure .cx; written from the Arm Architecture Reference Manual and the AMD64 manuals, no QEMU
+ * code (cx-qemu plan 7.5).
+ *
+ *   ab  *a6b_attach(a6_cpu *c)         0 when this host has no translator (use a6_run)
+ *   int  a6b_run(ab *b, long budget)   as a6_run: about BUDGET instructions, returns A6_RUN_*
+ *   void a6b_detach(ab *b)
+ *   int  a6b_note(ab *b, char *out, int cap)   counters, one line
+ *
+ * What is translated: A64 code on x86_64 hosts. The common integer instructions (moves, add/sub,
+ * logic, shifts, bitfields, multiply, conditional select, branches, loads and stores of 1..8
+ * bytes and pairs) are re-encoded as host code; every other instruction runs on the interpreter
+ * one instruction at a time, from inside the block when it cannot change control flow or system
+ * state, else the block ends before it and the dispatcher interprets it.
+ *
+ * How a block works (the same shape as vm.x86bt)
+ * - Guest registers stay in a6_cpu (host rbx); host rbp points at the per-mode context. Each
+ *   instruction loads its operands from the slots, computes in host rax/rcx/rdx/r8..r11 and
+ *   stores the result back, so the interpreter always sees the register file.
+ * - NZCV lives in the host flags between a flag setting instruction and its reader; it is saved
+ *   (SETO/LAHF form in the context) lazily, before anything that would clobber it, before a
+ *   block exit and before each interpreted instruction. Subtraction leaves CF = not C, addition
+ *   and logic leave CF = C; the translator tracks which form the host flags are in.
+ * - A load or store looks the page up in the interpreter's soft TLB inline. A miss, MMIO, a
+ *   page crossing or a fault runs that one instruction on the interpreter from an out-of-line
+ *   stub and comes back, so translated code never raises an exception itself.
+ * - Blocks never cross a guest page. A jump inside the page goes through a chain slot (a data
+ *   word patched to the target block, code is never rewritten); other jumps look the target PC
+ *   up in a per-mode jump cache. Blocks are made per mode (EL0, EL1 with SP_EL0 or SP_EL1,
+ *   with and without PAN) because the TLB context and the SP slot are baked in.
+ * - Pages with blocks are kept out of the write TLB (a6_cpu.bt_page); a write there drops the
+ *   page's blocks. The bytes are compared again after every TLB flush, which catches pages the
+ *   host side rewrote (disk reads into reused pages). */
+#pragma cx use vm.a64
+#pragma cx use sys.mem
+#pragma cx use mem.heap
+
+enum {
+    AB_JC_N = 4096,          /* jump cache entries per mode */
+    AB_NMODE = 5,
+    AB_MAX_INS = 64,         /* guest instructions per block */
+    AB_EMIT_CAP = 32768,     /* host bytes per block */
+    AB_HASH_N = 65536,
+    AB_PHASH_N = 16384,
+    AB_MAX_BLK = 160000,
+    AB_MAX_PAGE = 60000,
+    AB_NSLOT = 262144,
+    AB_SLOT_BYTES = 2097152, /* AB_NSLOT * 8 */
+    AB_REGION = 100663296,   /* 96 MiB: chain slots, then code */
+    AB_ARENA = 12582912,     /* guest byte copies */
+    AB_PROT = 16384          /* protection changes are made in multiples of this */
+};
+
+/* block exit codes (eax at the epilogue) */
+enum { AB_X_NEXT = 0, AB_X_INTERP = 1, AB_X_LOOP = 2 };
+
+/* host registers */
+enum { XH_RAX = 0, XH_RCX = 1, XH_RDX = 2, XH_RBX = 3, XH_RSP = 4, XH_RBP = 5, XH_RSI = 6, XH_RDI = 7,
+       XH_R8 = 8, XH_R9 = 9, XH_R10 = 10, XH_R11 = 11 };
+
+enum { AB_ST_BLOCKS = 0, AB_ST_INTERP = 1, AB_ST_INBLOCK = 2, AB_ST_FLUSH = 3, AB_ST_SMC = 4,
+       AB_ST_STALE = 5, AB_ST_ENTER = 6, AB_ST_JCFLUSH = 7, AB_ST_LINK = 8, AB_ST_GINS = 9,
+       AB_ST_HBYTES = 10, AB_ST_N = 11 };
+
+typedef struct ab_jce {
+    uint64_t pc;
+    unsigned char *code;
+} ab_jce;
+
+/* what translated code reaches through host rbp; one per mode */
+typedef struct ab_ctx {
+    int left;        /* instructions left in this run */
+    int last_slot;   /* the chain slot an unlinked exit came through, or -1 */
+    uint32_t fl;     /* NZCV in the host's raw form: AL = OF, AH = LAHF */
+    int pad;
+    ab_jce jc[AB_JC_N];
+} ab_ctx;
+
+typedef struct ab_blk {
+    const unsigned char *host;  /* host address of the first guest instruction */
+    uint64_t pc;
+    int mode;
+    unsigned char *code;
+    const unsigned char *copy;  /* the guest bytes the block was made from */
+    int glen;
+    int dead;
+    struct ab_blk *hnext, *pnext;
+} ab_blk;
+
+typedef struct ab_page {
+    unsigned char *host;
+    ab_blk *blks;
+    uint64_t checked;   /* tlb_gen + 1 at the last byte comparison */
+    int ninval;         /* blocks dropped for writes in run-count window EPOCH */
+    uint64_t epoch;
+    struct ab_page *next;
+} ab_page;
+
+typedef struct ab_stub {
+    int ins;         /* instruction index */
+    int fix[3];      /* rel32 fields to point at the stub */
+    int nfix;
+    int resume;      /* emit offset of the next instruction */
+} ab_stub;
+
+/* the memory operation being translated (translation is one at a time) */
+static int ab_m_ld, ab_m_sz, ab_m_sgn, ab_m_rt, ab_m_rt2, ab_m_pair, ab_m_rn, ab_m_kind, ab_m_wb, ab_m_rm, ab_m_opt, ab_m_shs;
+static int64_t ab_m_imm;
+/* offsets into a6_cpu */
+static int ab_o_pc, ab_o_nzcv, ab_o_sp, ab_o_tlbr, ab_o_tlbw, ab_o_gen;
+
+typedef struct ab {
+    a6_cpu *c;
+    unsigned char *region;
+    uint64_t *slots;
+    unsigned char *code;
+    long code_n, pos, pos0;
+    unsigned char *a_exit, *a_step;
+    int (*enter)(a6_cpu *c, ab_ctx *x, unsigned char *code);
+    int abi;                 /* 0 System V, 1 Windows x64 */
+    ab_ctx *ctx;             /* [AB_NMODE] */
+    ab_blk *blk;
+    int nblk;
+    ab_blk **hash;
+    ab_page *page;
+    int npage;
+    ab_page **phash;
+    unsigned char *arena;
+    long arena_n;
+    ab_blk **jcb;            /* the blocks of the jump cache entries, [AB_NMODE * AB_JC_N] */
+    ab_blk **slot_tgt;
+    unsigned char **slot_stub;
+    unsigned char **slot_page;
+    int nslot;
+    uint64_t gen;            /* tlb_gen the jump caches belong to */
+    int gen_ok;
+    int max_ins;             /* guest instructions per block (AB_MAX_INS; 1 for lockstep tests) */
+    int smc, shut;
+    uint64_t runs, epoch;    /* a6b_run calls, and their count / 1024 */
+    int pend_slot;           /* the chain slot the last block left through, for linking */
+    uint64_t pend_pc;
+    /* emitter state for the block being made */
+    unsigned char *eb;
+    int en, eovf;
+    uint64_t ebase;          /* address the block will run at */
+    int hf;                  /* host flags: 0 not the guest's, 1 CF = not C, 2 CF = C */
+    int fs;                  /* 1: the context's fl is the guest's NZCV */
+    int mode, tctx, spoff;   /* mode of the block, its TLB context bits, offset of its SP slot */
+    ab_stub stub[AB_MAX_INS];
+    int nstub, cur_stub;
+    uint64_t blk_pc;
+    unsigned char *blk_page;
+    uint32_t insn[AB_MAX_INS];
+    uint64_t st[AB_ST_N];
+    uint64_t opst[2048];     /* interpreted in-block instructions by bits 31..21 */
+} ab;
+
+/* ---- host x86-64 emitter ---- */
+
+static void ae_b(ab *b, int v) {
+    if (b->en < AB_EMIT_CAP) b->eb[b->en++] = (unsigned char)v;
+    else b->eovf = 1;
+}
+
+static void ae_d(ab *b, uint32_t v) {
+    ae_b(b, (int)(v & 0xff));
+    ae_b(b, (int)((v >> 8) & 0xff));
+    ae_b(b, (int)((v >> 16) & 0xff));
+    ae_b(b, (int)(v >> 24));
+}
+
+static void ae_q(ab *b, uint64_t v) {
+    ae_d(b, (uint32_t)v);
+    ae_d(b, (uint32_t)(v >> 32));
+}
+
+static void ae_patch32(ab *b, int at, uint32_t v) {
+    if (at < 0 || at + 4 > AB_EMIT_CAP) return;
+    b->eb[at] = (unsigned char)v;
+    b->eb[at + 1] = (unsigned char)(v >> 8);
+    b->eb[at + 2] = (unsigned char)(v >> 16);
+    b->eb[at + 3] = (unsigned char)(v >> 24);
+}
+
+/* prefixes and opcode: OPC is the opcode byte, | 0x100 for the 0F map; SZ 1 2 4 8 is the operand
+   size (the caller passes the byte form of the opcode for 1) */
+static void ae_head(ab *b, int sz, int opc, int reg, int idx, int base) {
+    int rex = 0x40 | (sz == 8 ? 8 : 0) | ((reg & 8) ? 4 : 0) | ((idx >= 0 && (idx & 8)) ? 2 : 0) |
+              ((base >= 0 && (base & 8)) ? 1 : 0);
+    if (sz == 2) ae_b(b, 0x66);
+    if (rex != 0x40) ae_b(b, rex);
+    if (opc & 0x100) ae_b(b, 0x0f);
+    ae_b(b, opc & 0xff);
+}
+
+/* OPC REG, HOSTREG */
+static void ae_rr(ab *b, int sz, int opc, int reg, int rm) {
+    ae_head(b, sz, opc, reg, -1, rm);
+    ae_b(b, 0xc0 | ((reg & 7) << 3) | (rm & 7));
+}
+
+/* OPC REG, [BASE + IDX * 2^SCALE + DISP]; BASE or IDX may be -1 */
+static void ae_mx(ab *b, int sz, int opc, int reg, int base, int idx, int scale, int64_t disp) {
+    int r3 = (reg & 7) << 3;
+    ae_head(b, sz, opc, reg, idx, base);
+    if (idx < 0 && base >= 0 && (base & 7) != 4) {
+        if (disp == 0 && (base & 7) != 5) {
+            ae_b(b, r3 | (base & 7));
+        } else if (disp >= -128 && disp <= 127) {
+            ae_b(b, 0x40 | r3 | (base & 7));
+            ae_b(b, (int)(disp & 0xff));
+        } else {
+            ae_b(b, 0x80 | r3 | (base & 7));
+            ae_d(b, (uint32_t)disp);
+        }
+        return;
+    }
+    if (base < 0) {
+        ae_b(b, r3 | 4);
+        ae_b(b, (scale << 6) | ((idx < 0 ? 4 : (idx & 7)) << 3) | 5);
+        ae_d(b, (uint32_t)disp);
+        return;
+    }
+    if (disp == 0 && (base & 7) != 5) {
+        ae_b(b, r3 | 4);
+        ae_b(b, (scale << 6) | ((idx < 0 ? 4 : (idx & 7)) << 3) | (base & 7));
+    } else if (disp >= -128 && disp <= 127) {
+        ae_b(b, 0x40 | r3 | 4);
+        ae_b(b, (scale << 6) | ((idx < 0 ? 4 : (idx & 7)) << 3) | (base & 7));
+        ae_b(b, (int)(disp & 0xff));
+    } else {
+        ae_b(b, 0x80 | r3 | 4);
+        ae_b(b, (scale << 6) | ((idx < 0 ? 4 : (idx & 7)) << 3) | (base & 7));
+        ae_d(b, (uint32_t)disp);
+    }
+}
+
+static void ae_m(ab *b, int sz, int opc, int reg, int base, int64_t disp) {
+    ae_mx(b, sz, opc, reg, base, -1, 0, disp);
+}
+
+/* mov REG, [BASE+DISP] and mov [BASE+DISP], REG of SZ bytes */
+static void ae_ld(ab *b, int sz, int reg, int base, int64_t disp) { ae_m(b, sz, sz == 1 ? 0x8a : 0x8b, reg, base, disp); }
+static void ae_st(ab *b, int sz, int reg, int base, int64_t disp) { ae_m(b, sz, sz == 1 ? 0x88 : 0x89, reg, base, disp); }
+
+/* mov REG, V without touching the flags */
+static void ae_movi(ab *b, int reg, uint64_t v) {
+    if (v <= 0xffffffffULL) {
+        if (reg & 8) ae_b(b, 0x41);
+        ae_b(b, 0xb8 | (reg & 7));
+        ae_d(b, (uint32_t)v);
+    } else if ((int64_t)v == (int64_t)(int32_t)(uint32_t)v) {
+        ae_b(b, 0x48 | ((reg & 8) ? 1 : 0));
+        ae_b(b, 0xc7);
+        ae_b(b, 0xc0 | (reg & 7));
+        ae_d(b, (uint32_t)v);
+    } else {
+        ae_b(b, 0x48 | ((reg & 8) ? 1 : 0));
+        ae_b(b, 0xb8 | (reg & 7));
+        ae_q(b, v);
+    }
+}
+
+static uint64_t ae_here(ab *b) { return b->ebase + (uint64_t)b->en; }
+
+static void ae_jmp_abs(ab *b, const unsigned char *to) {
+    ae_b(b, 0xe9);
+    ae_d(b, (uint32_t)((uint64_t)(uintptr_t)to - (ae_here(b) + 4)));
+}
+
+static void ae_call_abs(ab *b, const unsigned char *to) {
+    ae_b(b, 0xe8);
+    ae_d(b, (uint32_t)((uint64_t)(uintptr_t)to - (ae_here(b) + 4)));
+}
+
+/* ---- NZCV in the host's flags ---- */
+
+static uint32_t ab_nz2raw(uint32_t nz) {
+    return 0x200u | ((nz & 0x80000000u) ? 0x8000u : 0u) | ((nz & 0x40000000u) ? 0x4000u : 0u) |
+           ((nz & 0x20000000u) ? 0x100u : 0u) | ((nz & 0x10000000u) ? 1u : 0u);
+}
+
+static uint32_t ab_raw2nz(uint32_t r) {
+    return ((r & 0x8000u) ? 0x80000000u : 0u) | ((r & 0x4000u) ? 0x40000000u : 0u) |
+           ((r & 0x100u) ? 0x20000000u : 0u) | ((r & 1u) ? 0x10000000u : 0u);
+}
+
+/* The guest NZCV into the context's fl (when it is not there yet). Uses rax; the host flags stay,
+   and are in the CF = C form afterwards. */
+static void at_save(ab *b) {
+    if (b->fs) return;
+    if (b->hf == 1) ae_b(b, 0xf5);                      /* cmc */
+    b->hf = 2;
+    ae_b(b, 0x0f); ae_b(b, 0x90); ae_b(b, 0xc0);        /* seto al */
+    ae_b(b, 0x9f);                                      /* lahf */
+    ae_m(b, 2, 0x89, XH_RAX, XH_RBP, 8);                /* mov [rbp+fl], ax */
+    b->fs = 1;
+}
+
+/* the host's flags will be clobbered: keep the guest's in the context */
+static void at_clob(ab *b) {
+    at_save(b);
+    b->hf = 0;
+}
+
+/* the guest NZCV into the host flags (CF = C); uses rax */
+static void at_load(ab *b) {
+    if (b->hf) return;
+    ae_m(b, 4, 0x1b7, XH_RAX, XH_RBP, 8);               /* movzx eax, word [rbp+fl] */
+    ae_b(b, 0x04); ae_b(b, 0x7f);                       /* add al, 0x7f: OF from AL */
+    ae_b(b, 0x9e);                                      /* sahf */
+    b->hf = 2;
+}
+
+/* host flags in the CF = not C form, or in the CF = C form */
+static void at_form(ab *b, int want) {
+    at_load(b);
+    if (b->hf != want) {
+        ae_b(b, 0xf5);                                  /* cmc */
+        b->hf = want;
+    }
+}
+
+/* the x86 condition code (the low nibble of jcc / cmovcc) that tests the guest condition CC (0..13) */
+static int at_cc(ab *b, int cc) {
+    int base;
+    at_load(b);
+    switch (cc >> 1) {
+    case 0: base = 4; break;                            /* EQ: ZF */
+    case 1: base = b->hf == 1 ? 3 : 2; break;           /* CS: C = 1 */
+    case 2: base = 8; break;                            /* MI: SF */
+    case 3: base = 0; break;                            /* VS: OF */
+    case 4: at_form(b, 1); base = 7; break;             /* HI: C = 1 and Z = 0: CF = 0 and ZF = 0 */
+    case 5: base = 13; break;                           /* GE */
+    default: base = 15; break;                          /* GT */
+    }
+    return base ^ (cc & 1);
+}
+
+/* ---- guest registers ---- */
+
+/* offset of guest register R in a6_cpu: 31 is the stack pointer when SP, else XZR (no slot) */
+static int at_xo(ab *b, int r, int sp) { return (r == 31 && sp) ? b->spoff : r * 8; }
+
+/* guest register R into host register H (zero-extended when SF is 0) */
+static void at_ldr(ab *b, int h, int r, int sf, int sp) {
+    if (r == 31 && !sp) {
+        ae_movi(b, h, 0);
+        return;
+    }
+    ae_ld(b, sf ? 8 : 4, h, XH_RBX, at_xo(b, r, sp));
+}
+
+/* host register H into guest register R (the value is already zero-extended for W forms) */
+static void at_str(ab *b, int r, int h, int sp) {
+    if (r == 31 && !sp) return;
+    ae_st(b, 8, h, XH_RBX, at_xo(b, r, sp));
+}
+
+/* shift/rotate group opcodes for the guest shift type 0..3 (LSL LSR ASR ROR) */
+static int at_shext(int t) {
+    if (t == 0) return 4;
+    if (t == 1) return 5;
+    if (t == 2) return 7;
+    return 1;
+}
+
+/* ---- exits ---- */
+
+static int ab_jc_index(uint64_t pc) { return (int)(((pc >> 14) ^ (pc >> 2)) & (AB_JC_N - 1)); }
+
+/* leave the block for guest address T, known now. The guest flags are in the context. */
+static void at_exit_direct(ab *b, uint64_t t) {
+    if (((t ^ b->blk_pc) >> 12) == 0 && b->nslot < AB_NSLOT) {
+        int k = b->nslot++;
+        uint64_t slot = (uint64_t)(uintptr_t)&b->slots[k];
+        ae_b(b, 0xff); ae_b(b, 0x25);               /* jmp [rip+slot] */
+        ae_d(b, (uint32_t)(slot - (ae_here(b) + 4)));
+        b->slot_stub[k] = (unsigned char *)(uintptr_t)ae_here(b);
+        b->slot_tgt[k] = 0;
+        b->slot_page[k] = b->blk_page;
+        b->slots[k] = ae_here(b);
+        ae_movi(b, XH_RAX, t);
+        ae_st(b, 8, XH_RAX, XH_RBX, ab_o_pc);
+        ae_m(b, 4, 0xc7, 0, XH_RBP, 4);             /* mov dword [rbp+last_slot], k */
+        ae_d(b, (uint32_t)k);
+        ae_b(b, 0x31); ae_b(b, 0xc0);               /* xor eax, eax */
+        ae_jmp_abs(b, b->a_exit);
+    } else {
+        int off = 16 + ab_jc_index(t) * 16;
+        ae_movi(b, XH_RAX, t);
+        ae_m(b, 8, 0x3b, XH_RAX, XH_RBP, off);      /* cmp rax, [rbp+jc.pc] */
+        ae_b(b, 0x75); ae_b(b, 6);                  /* jne miss */
+        ae_b(b, 0xff); ae_b(b, 0xa5);               /* jmp [rbp+jc.code] */
+        ae_d(b, (uint32_t)(off + 8));
+        ae_st(b, 8, XH_RAX, XH_RBX, ab_o_pc);
+        ae_b(b, 0x31); ae_b(b, 0xc0);
+        ae_jmp_abs(b, b->a_exit);
+    }
+}
+
+/* leave the block for the guest address in r9 */
+static void at_exit_indirect(ab *b) {
+    int j;
+    ae_rr(b, 8, 0x8b, XH_RCX, XH_R9);               /* mov rcx, r9 */
+    ae_rr(b, 8, 0x8b, XH_RAX, XH_R9);               /* mov rax, r9 */
+    ae_rr(b, 8, 0xc1, 5, XH_RCX); ae_b(b, 2);       /* shr rcx, 2 */
+    ae_rr(b, 8, 0xc1, 5, XH_RAX); ae_b(b, 14);      /* shr rax, 14 */
+    ae_rr(b, 8, 0x33, XH_RCX, XH_RAX);              /* xor rcx, rax */
+    ae_rr(b, 4, 0x81, 4, XH_RCX); ae_d(b, AB_JC_N - 1);   /* and ecx, mask */
+    ae_rr(b, 4, 0xc1, 4, XH_RCX); ae_b(b, 4);       /* shl ecx, 4 */
+    ae_mx(b, 8, 0x3b, XH_R9, XH_RBP, XH_RCX, 0, 16); /* cmp r9, [rbp+rcx+jc] */
+    ae_b(b, 0x75); ae_b(b, 0);
+    j = b->en;
+    ae_mx(b, 4, 0xff, 4, XH_RBP, XH_RCX, 0, 24);    /* jmp [rbp+rcx+jc+8] */
+    if (j <= AB_EMIT_CAP) b->eb[j - 1] = (unsigned char)(b->en - j);
+    ae_st(b, 8, XH_R9, XH_RBX, ab_o_pc);
+    ae_b(b, 0x31); ae_b(b, 0xc0);
+    ae_jmp_abs(b, b->a_exit);
+}
+
+/* leave the block: the dispatcher interprets the instruction at PC */
+static void at_exit_interp(ab *b, uint64_t pc) {
+    ae_movi(b, XH_RAX, pc);
+    ae_st(b, 8, XH_RAX, XH_RBX, ab_o_pc);
+    ae_b(b, 0xb8); ae_d(b, AB_X_INTERP);
+    ae_jmp_abs(b, b->a_exit);
+}
+
+/* run the instruction at PC on the interpreter (ARG: statistics key) */
+static void at_interp_call(ab *b, uint64_t pc, int arg) {
+    ae_movi(b, XH_RAX, pc);
+    ae_b(b, 0xb9);                                  /* mov ecx, arg */
+    ae_d(b, (uint32_t)arg);
+    ae_call_abs(b, b->a_step);
+}
+
+static ab_stub *at_stub(ab *b, int ins) {
+    ab_stub *s;
+    if (b->cur_stub >= 0) return &b->stub[b->cur_stub];
+    b->cur_stub = b->nstub;
+    s = &b->stub[b->nstub++];
+    s->ins = ins;
+    s->nfix = 0;
+    return s;
+}
+
+/* jcc rel32 to the stub of the instruction (CC: x86 condition nibble) */
+static void at_jstub(ab *b, ab_stub *s, int cc) {
+    ae_b(b, 0x0f); ae_b(b, 0x80 | cc);
+    if (s->nfix < 3) s->fix[s->nfix++] = b->en;
+    else b->eovf = 1;
+    ae_d(b, 0);
+}
+
+/* TLB lookup of the N bytes at rdx for a read or write: r8 = host address; a miss leaves for the
+   instruction's stub. rdx is kept; rax, rcx and the flags are not. */
+static void at_tlb(ab *b, int ins, int n, int wr) {
+    ab_stub *s = at_stub(b, ins);
+    int off = wr ? ab_o_tlbw : ab_o_tlbr;
+    ae_rr(b, 8, 0x8b, XH_RAX, XH_RDX);                  /* mov rax, rdx */
+    ae_rr(b, 8, 0xc1, 5, XH_RAX); ae_b(b, 12);          /* shr rax, 12 */
+    ae_rr(b, 4, 0x8b, XH_RCX, XH_RAX);                  /* mov ecx, eax */
+    ae_rr(b, 4, 0x81, 4, XH_RCX); ae_d(b, A6_TLB_N - 1); /* and ecx, 1023 */
+    ae_rr(b, 4, 0xc1, 4, XH_RCX); ae_b(b, 4);           /* shl ecx, 4 */
+    ae_mx(b, 8, 0x8d, XH_RAX, -1, XH_RAX, 3, b->tctx | 1); /* lea rax, [rax*8 + ctx|1] */
+    ae_m(b, 8, 0x0b, XH_RAX, XH_RBX, ab_o_gen);         /* or rax, [rbx+tlb_gen] */
+    ae_mx(b, 8, 0x3b, XH_RAX, XH_RBX, XH_RCX, 0, off);  /* cmp rax, [rbx+rcx+tlb.tag] */
+    at_jstub(b, s, 5);                                  /* jne stub */
+    ae_mx(b, 8, 0x8b, XH_R8, XH_RBX, XH_RCX, 0, off + 8); /* mov r8, [rbx+rcx+tlb.host] */
+    ae_rr(b, 4, 0x8b, XH_RCX, XH_RDX);                  /* mov ecx, edx */
+    ae_rr(b, 4, 0x81, 4, XH_RCX); ae_d(b, 0xfff);       /* and ecx, 0xfff */
+    if (n > 1) {
+        ae_rr(b, 4, 0x81, 7, XH_RCX); ae_d(b, (uint32_t)(4096 - n)); /* cmp ecx, 4096-n */
+        at_jstub(b, s, 7);                              /* ja stub */
+    }
+    ae_mx(b, 8, 0x8d, XH_R8, XH_R8, XH_RCX, 0, 0);      /* lea r8, [r8+rcx] */
+}
+
+/* ---- decode helpers ---- */
+
+static int64_t ab_sext(uint32_t v, int bits) {
+    uint64_t m = 1ULL << (bits - 1);
+    return (int64_t)(((uint64_t)v ^ m) - m);
+}
+
+/* the logical immediate of N:IMMR:IMMS; 0 when the encoding is reserved */
+static int ab_bitmask(int sf, int n, int imms, int immr, uint64_t *out) {
+    int x = (n << 6) | ((~imms) & 63), len = -1, i, esize, levels, s, r, ds;
+    uint64_t w, emask, v;
+    for (i = 6; i >= 0; i--) {
+        if ((x >> i) & 1) {
+            len = i;
+            break;
+        }
+    }
+    if (len < 1) return 0;
+    if (!sf && n) return 0;
+    esize = 1 << len;
+    levels = esize - 1;
+    s = imms & levels;
+    r = immr & levels;
+    if (s == levels) return 0;
+    emask = esize == 64 ? ~0ULL : ((1ULL << esize) - 1);
+    w = (1ULL << (s + 1)) - 1;
+    if (r) w = ((w >> r) | (w << (esize - r))) & emask;
+    ds = sf ? 64 : 32;
+    v = w;
+    for (i = esize; i < ds; i *= 2) v |= v << i;
+    *out = sf ? v : (v & 0xffffffffULL);
+    return 1;
+}
+
+/* 0: an ordinary instruction; 1: a branch the translator makes; 2: the block ends before it and
+   the dispatcher interprets it (system, exceptions, ERET, PAC branches) */
+static int ab_class(uint32_t in) {
+    uint32_t op0 = (in >> 25) & 15u;
+    if ((op0 & 14u) != 10u) return 0;
+    if ((in & 0x7c000000u) == 0x14000000u) return 1;                    /* B, BL */
+    if ((in & 0xff000010u) == 0x54000000u) return 1;                    /* B.cond */
+    if ((in & 0x7e000000u) == 0x34000000u) return 1;                    /* CBZ, CBNZ */
+    if ((in & 0x7e000000u) == 0x36000000u) return 1;                    /* TBZ, TBNZ */
+    if ((in & 0xfffffc1fu) == 0xd61f0000u || (in & 0xfffffc1fu) == 0xd63f0000u ||
+        (in & 0xfffffc1fu) == 0xd65f0000u) return 1;                    /* BR, BLR, RET */
+    if ((in & 0xffc00000u) == 0xd5000000u) {
+        if ((in & 0xfffff01fu) == 0xd503201fu) return in == 0xd503207fu ? 2 : 0;   /* hints, but WFI */
+        if ((in & 0xfffff09fu) == 0xd503309fu) return 0;                /* DSB, DMB, ISB, SB */
+        if ((in & 0xfff00000u) == 0xd5300000u) return 0;                /* MRS */
+        return 2;
+    }
+    return 2;
+}
+
+/* ---- translation templates ---- */
+
+/* add or subtract immediate; 1 when handled */
+static int at_addsub_imm(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), op = (int)((in >> 30) & 1), s = (int)((in >> 29) & 1);
+    int rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4;
+    int64_t imm = (int64_t)((in >> 10) & 0xfff);
+    if ((in >> 23) & 1) return 0;
+    if ((in >> 22) & 1) imm <<= 12;
+    if (!s) {
+        at_ldr(b, XH_RAX, rn, sf, 1);
+        if (imm) ae_m(b, sz, 0x8d, XH_RAX, XH_RAX, op ? -imm : imm);
+        at_str(b, rd, XH_RAX, 1);
+        return 1;
+    }
+    at_ldr(b, XH_RAX, rn, sf, 1);
+    ae_rr(b, sz, 0x81, op ? 5 : 0, XH_RAX);
+    ae_d(b, (uint32_t)imm);
+    at_str(b, rd, XH_RAX, 0);
+    b->hf = op ? 1 : 2;
+    b->fs = 0;
+    return 1;
+}
+
+static int at_logic_imm(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), opc = (int)((in >> 29) & 3), n = (int)((in >> 22) & 1);
+    int immr = (int)((in >> 16) & 63), imms = (int)((in >> 10) & 63);
+    int rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4, idx;
+    uint64_t v;
+    if (!ab_bitmask(sf, n, imms, immr, &v)) return 0;
+    if (opc == 1 && rn == 31) {                         /* MOV Rd, #imm */
+        ae_movi(b, XH_RAX, v);
+        at_str(b, rd, XH_RAX, 1);
+        return 1;
+    }
+    if (opc != 3) at_clob(b);
+    at_ldr(b, XH_RAX, rn, sf, 0);
+    idx = opc == 0 || opc == 3 ? 4 : (opc == 1 ? 1 : 6);
+    if (!sf || (int64_t)v == (int64_t)(int32_t)(uint32_t)v) {
+        ae_rr(b, sz, 0x81, idx, XH_RAX);
+        ae_d(b, (uint32_t)v);
+    } else {
+        ae_movi(b, XH_RCX, v);
+        ae_rr(b, 8, idx * 8 + 3, XH_RAX, XH_RCX);
+    }
+    at_str(b, rd, XH_RAX, opc == 3 ? 0 : 1);
+    if (opc == 3) {
+        b->hf = 2;
+        b->fs = 0;
+    }
+    return 1;
+}
+
+static int at_movewide(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), opc = (int)((in >> 29) & 3), hw = (int)((in >> 21) & 3);
+    uint64_t imm = (uint64_t)((in >> 5) & 0xffff);
+    int rd = (int)(in & 31);
+    uint64_t v;
+    if (opc == 1 || (!sf && hw > 1)) return 0;
+    v = imm << (hw * 16);
+    if (opc == 2) {
+        ae_movi(b, XH_RAX, v);
+        at_str(b, rd, XH_RAX, 0);
+    } else if (opc == 0) {
+        v = ~v;
+        if (!sf) v &= 0xffffffffULL;
+        ae_movi(b, XH_RAX, v);
+        at_str(b, rd, XH_RAX, 0);
+    } else if (rd != 31) {
+        int off = rd * 8 + hw * 2;
+        ae_m(b, 2, 0xc7, 0, XH_RBX, off);               /* mov word [slot+hw*2], imm16 */
+        ae_b(b, (int)(imm & 0xff)); ae_b(b, (int)(imm >> 8));
+        if (!sf) {
+            ae_m(b, 4, 0xc7, 0, XH_RBX, rd * 8 + 4);    /* mov dword [slot+4], 0 */
+            ae_d(b, 0);
+        }
+    }
+    return 1;
+}
+
+static int at_pcrel(ab *b, uint32_t in, uint64_t pc) {
+    int rd = (int)(in & 31);
+    int64_t imm = ab_sext(((in >> 5) & 0x7ffffu) << 2 | ((in >> 29) & 3u), 21);
+    uint64_t v;
+    if ((in >> 31) & 1) v = (pc & ~4095ULL) + (uint64_t)(imm << 12);
+    else v = pc + (uint64_t)imm;
+    ae_movi(b, XH_RAX, v);
+    at_str(b, rd, XH_RAX, 0);
+    return 1;
+}
+
+static int at_bitfield(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), opc = (int)((in >> 29) & 3), n = (int)((in >> 22) & 1);
+    int immr = (int)((in >> 16) & 63), imms = (int)((in >> 10) & 63);
+    int rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4, ds = sf ? 64 : 32, k, s;
+    if (opc == 1 || n != sf || (!sf && (immr > 31 || imms > 31))) return 0;
+    if (immr == 0 && imms == 7) {                       /* UXTB, SXTB */
+        at_ldr(b, XH_RAX, rn, sf, 0);
+        ae_rr(b, opc == 0 ? sz : 4, opc == 0 ? 0x1be : 0x1b6, XH_RAX, XH_RAX);
+        at_str(b, rd, XH_RAX, 0);
+        return 1;
+    }
+    if (immr == 0 && imms == 15) {                      /* UXTH, SXTH */
+        at_ldr(b, XH_RAX, rn, sf, 0);
+        ae_rr(b, opc == 0 ? sz : 4, opc == 0 ? 0x1bf : 0x1b7, XH_RAX, XH_RAX);
+        at_str(b, rd, XH_RAX, 0);
+        return 1;
+    }
+    if (sf && opc == 0 && immr == 0 && imms == 31) {    /* SXTW */
+        at_ldr(b, XH_RAX, rn, 0, 0);
+        ae_rr(b, 8, 0x63, XH_RAX, XH_RAX);
+        at_str(b, rd, XH_RAX, 0);
+        return 1;
+    }
+    at_clob(b);
+    at_ldr(b, XH_RAX, rn, sf, 0);
+    k = ds - 1 - imms;
+    if (imms >= immr) {
+        if (k) { ae_rr(b, sz, 0xc1, 4, XH_RAX); ae_b(b, k); }
+        s = k + immr;
+    } else {
+        ae_rr(b, sz, 0xc1, 4, XH_RAX); ae_b(b, k);
+        s = k - (ds - immr);
+    }
+    if (s) { ae_rr(b, sz, 0xc1, opc == 0 ? 7 : 5, XH_RAX); ae_b(b, s); }
+    at_str(b, rd, XH_RAX, 0);
+    return 1;
+}
+
+static int at_addsub_reg(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), op = (int)((in >> 30) & 1), s = (int)((in >> 29) & 1);
+    int sh = (int)((in >> 22) & 3), rm = (int)((in >> 16) & 31), imm6 = (int)((in >> 10) & 63);
+    int rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4;
+    if (sh == 3 || (!sf && imm6 > 31)) return 0;
+    if (!s) at_clob(b);
+    at_ldr(b, XH_RAX, rn, sf, 0);
+    at_ldr(b, XH_RCX, rm, sf, 0);
+    if (imm6) { ae_rr(b, sz, 0xc1, at_shext(sh), XH_RCX); ae_b(b, imm6); }
+    ae_rr(b, sz, op ? 0x2b : 0x03, XH_RAX, XH_RCX);
+    at_str(b, rd, XH_RAX, 0);
+    if (s) {
+        b->hf = op ? 1 : 2;
+        b->fs = 0;
+    }
+    return 1;
+}
+
+static int at_addsub_ext(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), op = (int)((in >> 30) & 1), s = (int)((in >> 29) & 1);
+    int rm = (int)((in >> 16) & 31), opt = (int)((in >> 13) & 7), imm3 = (int)((in >> 10) & 7);
+    int rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4;
+    if (((in >> 22) & 3) != 0 || imm3 > 4) return 0;
+    if (!s) at_clob(b);
+    at_ldr(b, XH_RAX, rn, sf, 1);
+    at_ldr(b, XH_RCX, rm, sf, 0);
+    if (opt == 0) ae_rr(b, 4, 0x1b6, XH_RCX, XH_RCX);
+    else if (opt == 1) ae_rr(b, 4, 0x1b7, XH_RCX, XH_RCX);
+    else if (opt == 2) { if (sf) ae_rr(b, 4, 0x8b, XH_RCX, XH_RCX); }
+    else if (opt == 4) ae_rr(b, sz, 0x1be, XH_RCX, XH_RCX);
+    else if (opt == 5) ae_rr(b, sz, 0x1bf, XH_RCX, XH_RCX);
+    else if (opt == 6) { if (sf) ae_rr(b, 8, 0x63, XH_RCX, XH_RCX); }
+    if (imm3) { ae_rr(b, sz, 0xc1, 4, XH_RCX); ae_b(b, imm3); }
+    ae_rr(b, sz, op ? 0x2b : 0x03, XH_RAX, XH_RCX);
+    at_str(b, rd, XH_RAX, s ? 0 : 1);
+    if (s) {
+        b->hf = op ? 1 : 2;
+        b->fs = 0;
+    }
+    return 1;
+}
+
+static int at_logic_reg(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), opc = (int)((in >> 29) & 3), sh = (int)((in >> 22) & 3);
+    int nn = (int)((in >> 21) & 1), rm = (int)((in >> 16) & 31), imm6 = (int)((in >> 10) & 63);
+    int rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4;
+    if (!sf && imm6 > 31) return 0;
+    if (opc == 1 && !nn && rn == 31 && !imm6) {         /* MOV Rd, Rm */
+        at_ldr(b, XH_RAX, rm, sf, 0);
+        at_str(b, rd, XH_RAX, 0);
+        return 1;
+    }
+    if (opc != 3) at_clob(b);
+    at_ldr(b, XH_RAX, rn, sf, 0);
+    at_ldr(b, XH_RCX, rm, sf, 0);
+    if (imm6) { ae_rr(b, sz, 0xc1, at_shext(sh), XH_RCX); ae_b(b, imm6); }
+    if (nn) ae_rr(b, sz, 0xf7, 2, XH_RCX);              /* not rcx */
+    ae_rr(b, sz, opc == 1 ? 0x0b : (opc == 2 ? 0x33 : 0x23), XH_RAX, XH_RCX);
+    at_str(b, rd, XH_RAX, 0);
+    if (opc == 3) {
+        b->hf = 2;
+        b->fs = 0;
+    }
+    return 1;
+}
+
+static int at_adc(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), op = (int)((in >> 30) & 1), s = (int)((in >> 29) & 1);
+    int rm = (int)((in >> 16) & 31), rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4;
+    if (!s) at_save(b);
+    at_form(b, op ? 1 : 2);
+    at_ldr(b, XH_RAX, rn, sf, 0);
+    at_ldr(b, XH_RCX, rm, sf, 0);
+    ae_rr(b, sz, op ? 0x1b : 0x13, XH_RAX, XH_RCX);
+    at_str(b, rd, XH_RAX, 0);
+    if (s) {
+        b->hf = op ? 1 : 2;
+        b->fs = 0;
+    } else {
+        b->hf = 0;
+    }
+    return 1;
+}
+
+static int at_csel(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), op = (int)((in >> 30) & 1), o2 = (int)((in >> 10) & 1);
+    int cond = (int)((in >> 12) & 15), rm = (int)((in >> 16) & 31);
+    int rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4, cc;
+    if (cond >= 14) {
+        at_ldr(b, XH_RAX, rn, sf, 0);
+        at_str(b, rd, XH_RAX, 0);
+        return 1;
+    }
+    cc = at_cc(b, cond);
+    at_ldr(b, XH_RAX, rn, sf, 0);
+    at_ldr(b, XH_RCX, rm, sf, 0);
+    if (op) ae_rr(b, sz, 0xf7, 2, XH_RCX);              /* not rcx */
+    if (o2) ae_m(b, sz, 0x8d, XH_RCX, XH_RCX, 1);       /* lea rcx, [rcx+1] */
+    ae_rr(b, sz, 0x140 | (cc ^ 1), XH_RAX, XH_RCX);     /* cmovNcc rax, rcx */
+    at_str(b, rd, XH_RAX, 0);
+    return 1;
+}
+
+static int at_shiftv(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), t = (int)((in >> 10) & 3), rm = (int)((in >> 16) & 31);
+    int rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4;
+    at_clob(b);
+    at_ldr(b, XH_RAX, rn, sf, 0);
+    at_ldr(b, XH_RCX, rm, sf, 0);
+    ae_rr(b, sz, 0xd3, at_shext(t), XH_RAX);
+    at_str(b, rd, XH_RAX, 0);
+    return 1;
+}
+
+static int at_madd(ab *b, uint32_t in) {
+    int sf = (int)(in >> 31), o0 = (int)((in >> 15) & 1), ra = (int)((in >> 10) & 31);
+    int rm = (int)((in >> 16) & 31), rn = (int)((in >> 5) & 31), rd = (int)(in & 31), sz = sf ? 8 : 4;
+    at_clob(b);
+    at_ldr(b, XH_RAX, rn, sf, 0);
+    at_ldr(b, XH_RCX, rm, sf, 0);
+    ae_rr(b, sz, 0x1af, XH_RAX, XH_RCX);                /* imul rax, rcx */
+    if (o0) ae_rr(b, sz, 0xf7, 3, XH_RAX);              /* neg rax */
+    if (ra != 31) {
+        at_ldr(b, XH_RCX, ra, sf, 0);
+        ae_rr(b, sz, 0x03, XH_RAX, XH_RCX);
+    }
+    at_str(b, rd, XH_RAX, 0);
+    return 1;
+}
+
+/* Loads and stores. Decodes into b->m_* and emits; 0 when the instruction is left to the interpreter.
+   KIND 0: base + immediate, 1: base + register, 2: literal (the address is in m_imm). */
+static void at_memop(ab *b, int ins, uint64_t pc) {
+    int sz = ab_m_sz, n = ab_m_pair ? 2 * sz : sz, rn = ab_m_rn;
+    ab_stub *s;
+    at_clob(b);
+    b->cur_stub = -1;
+    /* the address into rdx */
+    if (ab_m_kind == 2) {
+        ae_movi(b, XH_RDX, (uint64_t)ab_m_imm);
+    } else {
+        ae_ld(b, 8, XH_RDX, XH_RBX, at_xo(b, rn, 1));
+        if (ab_m_kind == 0) {
+            if (ab_m_imm && ab_m_wb != 2) ae_m(b, 8, 0x8d, XH_RDX, XH_RDX, ab_m_imm);
+        } else {
+            int opt = ab_m_opt;
+            at_ldr(b, XH_RCX, ab_m_rm, 1, 0);
+            if (opt == 2) ae_rr(b, 4, 0x8b, XH_RCX, XH_RCX);            /* UXTW */
+            else if (opt == 6) ae_rr(b, 8, 0x63, XH_RCX, XH_RCX);       /* SXTW */
+            ae_mx(b, 8, 0x8d, XH_RDX, XH_RDX, XH_RCX, ab_m_shs, 0);
+        }
+    }
+    at_tlb(b, ins, n, !ab_m_ld);
+    s = at_stub(b, ins);
+    if (ab_m_ld) {
+        int k, dst, sgn = ab_m_sgn;
+        for (k = 0; k < (ab_m_pair ? 2 : 1); k++) {
+            dst = k ? XH_RCX : XH_RAX;
+            if (sz == 8) ae_ld(b, 8, dst, XH_R8, k * sz);
+            else if (sz == 4) {
+                if (sgn == 1) ae_m(b, 8, 0x63, dst, XH_R8, k * sz);
+                else ae_ld(b, 4, dst, XH_R8, k * sz);
+            } else if (sz == 2) {
+                if (sgn == 0) ae_m(b, 4, 0x1b7, dst, XH_R8, 0);
+                else ae_m(b, sgn == 1 ? 8 : 4, 0x1bf, dst, XH_R8, 0);
+            } else {
+                if (sgn == 0) ae_m(b, 4, 0x1b6, dst, XH_R8, 0);
+                else ae_m(b, sgn == 1 ? 8 : 4, 0x1be, dst, XH_R8, 0);
+            }
+        }
+        at_str(b, ab_m_rt, XH_RAX, 0);
+        if (ab_m_pair) at_str(b, ab_m_rt2, XH_RCX, 0);
+    } else {
+        at_ldr(b, XH_RAX, ab_m_rt, 1, 0);
+        ae_st(b, sz, XH_RAX, XH_R8, 0);
+        if (ab_m_pair) {
+            at_ldr(b, XH_RCX, ab_m_rt2, 1, 0);
+            ae_st(b, sz, XH_RCX, XH_R8, sz);
+        }
+    }
+    if (ab_m_wb) {
+        if (ab_m_wb == 2 && ab_m_imm) ae_m(b, 8, 0x8d, XH_RDX, XH_RDX, ab_m_imm);
+        ae_st(b, 8, XH_RDX, XH_RBX, at_xo(b, rn, 1));
+    }
+    s->resume = b->en;
+}
+
+/* decode a load/store; 1 when at_memop made it, 2 when it is a prefetch (nothing to do), 0 otherwise */
+static int at_ldst(ab *b, int ins, uint32_t in, uint64_t pc) {
+    int size = (int)(in >> 30), v = (int)((in >> 26) & 1), opc = (int)((in >> 22) & 3);
+    int rn = (int)((in >> 5) & 31), rt = (int)(in & 31);
+    if (v) return 0;
+    ab_m_pair = 0; ab_m_wb = 0; ab_m_sgn = 0; ab_m_rt2 = 0; ab_m_shs = 0; ab_m_opt = 0; ab_m_rm = 0;
+    ab_m_rn = rn; ab_m_rt = rt; ab_m_kind = 0; ab_m_imm = 0;
+    if ((in & 0x3a000000u) == 0x28000000u) {                            /* pair */
+        int idx = (int)((in >> 23) & 3), l = (int)((in >> 22) & 1), rt2 = (int)((in >> 10) & 31);
+        if (size == 3 || (size == 1 && !l)) return 0;
+        ab_m_sz = size == 2 ? 8 : 4;
+        ab_m_sgn = size == 1 ? 1 : 0;
+        ab_m_ld = l;
+        ab_m_pair = 1;
+        ab_m_rt2 = rt2;
+        ab_m_imm = ab_sext((in >> 15) & 0x7fu, 7) * ab_m_sz;
+        ab_m_wb = idx == 1 ? 2 : (idx == 3 ? 1 : 0);
+        if (ab_m_wb && rn != 31 && (rt == rn || rt2 == rn)) return 0;
+        at_memop(b, ins, pc);
+        return 1;
+    }
+    if ((in & 0x3b000000u) == 0x18000000u) {                            /* literal */
+        if (size == 3) return 2;
+        ab_m_ld = 1;
+        ab_m_sz = size == 0 ? 4 : 8;
+        ab_m_sgn = size == 2 ? 1 : 0;
+        if (size == 2) ab_m_sz = 4;
+        ab_m_kind = 2;
+        ab_m_imm = (int64_t)(pc + (uint64_t)(ab_sext((in >> 5) & 0x7ffffu, 19) * 4));
+        at_memop(b, ins, pc);
+        return 1;
+    }
+    if ((in & 0x3b000000u) != 0x39000000u && (in & 0x3b000000u) != 0x38000000u) return 0;
+    ab_m_sz = 1 << size;
+    if (opc == 0) ab_m_ld = 0;
+    else {
+        ab_m_ld = 1;
+        if (opc == 2) {
+            if (size == 3) return 2;                                    /* PRFM */
+            ab_m_sgn = 1;
+        } else if (opc == 3) {
+            if (size >= 2) return 0;
+            ab_m_sgn = 2;
+        } else if (size == 3 && opc != 1) return 0;
+        if (size == 2 && opc == 1) ab_m_sgn = 0;
+    }
+    if ((in & 0x3b000000u) == 0x39000000u) {                            /* unsigned offset */
+        ab_m_imm = (int64_t)(((in >> 10) & 0xfffu) << size);
+        at_memop(b, ins, pc);
+        return 1;
+    }
+    if ((in & 0x00200000u) == 0) {                                      /* unscaled, post, pre */
+        int idx = (int)((in >> 10) & 3);
+        if (idx == 2) return 0;
+        ab_m_imm = ab_sext((in >> 12) & 0x1ffu, 9);
+        ab_m_wb = idx == 1 ? 2 : (idx == 3 ? 1 : 0);
+        if (ab_m_wb && rn != 31 && rt == rn) return 0;
+        at_memop(b, ins, pc);
+        return 1;
+    }
+    if (((in >> 10) & 3) != 2) return 0;                                /* register offset */
+    ab_m_opt = (int)((in >> 13) & 7);
+    if (ab_m_opt != 2 && ab_m_opt != 3 && ab_m_opt != 6 && ab_m_opt != 7) return 0;
+    ab_m_rm = (int)((in >> 16) & 31);
+    ab_m_shs = ((in >> 12) & 1) ? size : 0;
+    ab_m_kind = 1;
+    at_memop(b, ins, pc);
+    return 1;
+}
+
+/* Translate instruction I of the block (at guest address PC). 0: go on; 1: the block ended. */
+static int at_ins(ab *b, int i, uint64_t pc) {
+    uint32_t in = b->insn[i];
+    int k = ab_class(in), done = 0, r;
+    if (k == 2) {
+        at_save(b);
+        at_exit_interp(b, pc);
+        return 1;
+    }
+    if (k == 1) {
+        if ((in & 0x7c000000u) == 0x14000000u) {                        /* B, BL */
+            if (in >> 31) {
+                ae_movi(b, XH_RAX, pc + 4);
+                ae_st(b, 8, XH_RAX, XH_RBX, 30 * 8);
+            }
+            at_save(b);
+            at_exit_direct(b, pc + (uint64_t)(ab_sext(in & 0x3ffffffu, 26) * 4));
+            return 1;
+        }
+        if ((in & 0xff000010u) == 0x54000000u) {                        /* B.cond */
+            int cond = (int)(in & 15), cc, j;
+            uint64_t t = pc + (uint64_t)(ab_sext((in >> 5) & 0x7ffffu, 19) * 4);
+            at_save(b);
+            if (cond >= 14) {
+                at_exit_direct(b, t);
+                return 1;
+            }
+            cc = at_cc(b, cond);
+            ae_b(b, 0x0f); ae_b(b, 0x80 | cc);
+            j = b->en;
+            ae_d(b, 0);
+            at_exit_direct(b, pc + 4);
+            ae_patch32(b, j, (uint32_t)(b->en - (j + 4)));
+            at_exit_direct(b, t);
+            return 1;
+        }
+        if ((in & 0x7e000000u) == 0x34000000u) {                        /* CBZ, CBNZ */
+            int sf = (int)(in >> 31), nz = (int)((in >> 24) & 1), rt = (int)(in & 31), j;
+            uint64_t t = pc + (uint64_t)(ab_sext((in >> 5) & 0x7ffffu, 19) * 4);
+            at_clob(b);
+            if (rt == 31) {
+                if (nz) at_exit_direct(b, pc + 4);
+                else at_exit_direct(b, t);
+                return 1;
+            }
+            ae_m(b, sf ? 8 : 4, 0x83, 7, XH_RBX, rt * 8);               /* cmp [slot], 0 */
+            ae_b(b, 0);
+            ae_b(b, 0x0f); ae_b(b, nz ? 0x85 : 0x84);
+            j = b->en;
+            ae_d(b, 0);
+            at_exit_direct(b, pc + 4);
+            ae_patch32(b, j, (uint32_t)(b->en - (j + 4)));
+            at_exit_direct(b, t);
+            return 1;
+        }
+        if ((in & 0x7e000000u) == 0x36000000u) {                        /* TBZ, TBNZ */
+            int nz = (int)((in >> 24) & 1), rt = (int)(in & 31), bit = (int)(((in >> 31) << 5) | ((in >> 19) & 31)), j;
+            uint64_t t = pc + (uint64_t)(ab_sext((in >> 5) & 0x3fffu, 14) * 4);
+            at_clob(b);
+            if (rt == 31) {
+                if (nz) at_exit_direct(b, pc + 4);
+                else at_exit_direct(b, t);
+                return 1;
+            }
+            ae_m(b, 8, 0x1ba, 4, XH_RBX, rt * 8);                       /* bt [slot], bit */
+            ae_b(b, bit);
+            ae_b(b, 0x0f); ae_b(b, nz ? 0x82 : 0x83);                   /* jc / jnc */
+            j = b->en;
+            ae_d(b, 0);
+            at_exit_direct(b, pc + 4);
+            ae_patch32(b, j, (uint32_t)(b->en - (j + 4)));
+            at_exit_direct(b, t);
+            return 1;
+        }
+        /* BR, BLR, RET */
+        {
+            int rn = (int)((in >> 5) & 31);
+            at_save(b);
+            at_ldr(b, XH_R9, rn, 1, 0);
+            if ((in & 0xfffffc1fu) == 0xd63f0000u) {
+                ae_movi(b, XH_RAX, pc + 4);
+                ae_st(b, 8, XH_RAX, XH_RBX, 30 * 8);
+            }
+            at_exit_indirect(b);
+            return 1;
+        }
+    }
+    /* straight-line */
+    if ((in & 0x1f000000u) == 0x11000000u) done = at_addsub_imm(b, in);
+    else if ((in & 0x1f800000u) == 0x12000000u) done = at_logic_imm(b, in);
+    else if ((in & 0x1f800000u) == 0x12800000u) done = at_movewide(b, in);
+    else if ((in & 0x1f000000u) == 0x10000000u) done = at_pcrel(b, in, pc);
+    else if ((in & 0x1f800000u) == 0x13000000u) done = at_bitfield(b, in);
+    else if ((in & 0x1f200000u) == 0x0b000000u) done = at_addsub_reg(b, in);
+    else if ((in & 0x1f200000u) == 0x0b200000u) done = at_addsub_ext(b, in);
+    else if ((in & 0x1f000000u) == 0x0a000000u) done = at_logic_reg(b, in);
+    else if ((in & 0x1fe0fc00u) == 0x1a000000u) done = at_adc(b, in);
+    else if ((in & 0x1fe00800u) == 0x1a800000u && ((in >> 29) & 1) == 0) done = at_csel(b, in);
+    else if ((in & 0x7fe0f000u) == 0x1ac02000u) done = at_shiftv(b, in);
+    else if ((in & 0x7fe00000u) == 0x1b000000u) done = at_madd(b, in);
+    else if ((in & 0x0a000000u) == 0x08000000u && (in & 0x3f000000u) != 0x08000000u) {
+        r = at_ldst(b, i, in, pc);
+        done = r != 0;
+    } else if (in == 0xd503201fu || (in & 0xfffff01fu) == 0xd503201fu || (in & 0xfffff09fu) == 0xd503309fu) {
+        done = 1;                                                       /* hints and barriers */
+    }
+    if (done) return 0;
+    /* the interpreter runs it from inside the block */
+    at_save(b);
+    at_interp_call(b, pc, (int)(((in >> 21) & 2047u) << 8));
+    b->hf = 0;
+    return 0;
+}
+
+/* ---- pages, blocks, the cache ---- */
+
+static unsigned ab_phash_of(const unsigned char *pg) {
+    uint64_t v = (uint64_t)(uintptr_t)pg >> 12;
+    return (unsigned)((v ^ (v >> 14)) & (AB_PHASH_N - 1));
+}
+
+static unsigned ab_hash_of(const unsigned char *host, uint64_t pc, int mode) {
+    uint64_t v = (uint64_t)(uintptr_t)host * 0x9e3779b97f4a7c15ULL ^ pc ^ ((uint64_t)mode << 56);
+    return (unsigned)((v ^ (v >> 29)) & (AB_HASH_N - 1));
+}
+
+static ab_page *ab_page_find(ab *b, const unsigned char *pg) {
+    ab_page *p = b->phash[ab_phash_of(pg)];
+    while (p && p->host != pg) p = p->next;
+    return p;
+}
+
+static void ab_jc_flush(ab *b) {
+    int m;
+    for (m = 0; m < AB_NMODE; m++) memset(b->ctx[m].jc, 0, sizeof b->ctx[m].jc);
+    b->st[AB_ST_JCFLUSH]++;
+}
+
+/* Drop every block of page P. */
+static void ab_page_kill(ab *b, ab_page *p) {
+    ab_blk *k = p->blks;
+    int i, any = 0;
+    while (k) {
+        ab_blk **pp = &b->hash[ab_hash_of(k->host, k->pc, k->mode)];
+        while (*pp && *pp != k) pp = &(*pp)->hnext;
+        if (*pp) *pp = k->hnext;
+        k->dead = 1;
+        any = 1;
+        k = k->pnext;
+    }
+    p->blks = 0;
+    if (!any) return;
+    for (i = 0; i < b->nslot; i++) {
+        if (b->slot_tgt[i] && b->slot_tgt[i]->dead) {
+            b->slot_tgt[i] = 0;
+            b->slots[i] = (uint64_t)(uintptr_t)b->slot_stub[i];
+        }
+    }
+    ab_jc_flush(b);
+}
+
+/* a6_cpu.bt_page: the interpreter fills a TLB entry for RAM page HOST */
+static int ab_page_hook(void *bt, unsigned char *host, int wr) {
+    ab *b = (ab *)bt;
+    ab_page *p = ab_page_find(b, host);
+    if (!p || !p->blks) return 0;
+    if (!wr) return 1;
+    ab_page_kill(b, p);
+    p->ninval++;
+    b->smc = 1;
+    b->st[AB_ST_SMC]++;
+    return 0;
+}
+
+static void ab_flush(ab *b) {
+    b->pos = b->pos0;
+    b->nblk = 0;
+    b->npage = 0;
+    b->nslot = 0;
+    b->arena_n = 0;
+    b->pend_slot = -1;
+    memset(b->hash, 0, sizeof(ab_blk *) * AB_HASH_N);
+    memset(b->phash, 0, sizeof(ab_page *) * AB_PHASH_N);
+    ab_jc_flush(b);
+    b->st[AB_ST_FLUSH]++;
+}
+
+/* Copy the block from the emit buffer to the code area. 0 or -errno. */
+static int ab_commit(ab *b, unsigned char *dst, int n) {
+    unsigned char *lo = b->code + ((dst - b->code) / AB_PROT) * AB_PROT;
+    long len = ((dst + n - lo) + AB_PROT - 1) / AB_PROT * AB_PROT;
+    int r = sy_protect_rw(lo, len);
+    if (r < 0) return r;
+    memcpy(dst, b->eb, (size_t)n);
+    return sy_protect_rx(lo, len);
+}
+
+/* the mode of the CPU: 0 EL0, 1 + spsel + 2 * pan at EL1 */
+static int ab_mode_of(a6_cpu *c) {
+    if (c->el == 0) return 0;
+    return 1 + (c->spsel ? 1 : 0) + (c->pan ? 2 : 0);
+}
+
+/* Translate the block at PC (guest bytes at HOST, in page P). 0 when it cannot be made. */
+static ab_blk *ab_translate(ab *b, uint64_t pc0, const unsigned char *host, ab_page *p, int mode) {
+    a6_cpu *c = b->c;
+    ab_blk *k;
+    int avail = (4096 - (int)(pc0 & 4095)) / 4, n = 0, i, ended = 0, j;
+    uint64_t pc;
+    while (n < b->max_ins && n < avail) {
+        uint32_t in = *(const uint32_t *)(host + 4 * n);
+        int cl = ab_class(in);
+        b->insn[n++] = in;
+        if (cl) break;
+    }
+    b->mode = mode;
+    b->tctx = mode == 0 ? 2 : (mode >= 3 ? 4 : 0);
+    b->spoff = ab_o_sp + ((mode == 2 || mode == 4) ? 8 : 0);
+    b->en = 0;
+    b->eovf = 0;
+    b->ebase = (uint64_t)(uintptr_t)(b->code + b->pos);
+    b->hf = 0;
+    b->fs = 1;
+    b->nstub = 0;
+    b->blk_pc = pc0;
+    b->blk_page = p->host;
+    /* head: count the block's instructions against the budget */
+    ae_m(b, 4, 0x83, 5, XH_RBP, 0);                 /* sub dword [rbp+left], n */
+    ae_b(b, n);
+    ae_b(b, 0x7d); ae_b(b, 0);                      /* jge over the budget exit */
+    j = b->en;
+    ae_movi(b, XH_RAX, pc0);
+    ae_st(b, 8, XH_RAX, XH_RBX, ab_o_pc);
+    ae_b(b, 0xb8); ae_d(b, AB_X_LOOP);
+    ae_jmp_abs(b, b->a_exit);
+    b->eb[j - 1] = (unsigned char)(b->en - j);
+    pc = pc0;
+    for (i = 0; i < n; i++) {
+        int end;
+        b->cur_stub = -1;
+        end = at_ins(b, i, pc);
+        if (b->cur_stub >= 0) {
+            ab_stub *s = &b->stub[b->cur_stub];
+            s->resume = b->en;
+        }
+        if (end) {
+            ended = 1;
+            break;
+        }
+        pc += 4;
+    }
+    if (!ended) {
+        at_save(b);
+        at_exit_direct(b, pc);
+    }
+    for (i = 0; i < b->nstub; i++) {
+        ab_stub *s = &b->stub[i];
+        int f;
+        for (f = 0; f < s->nfix; f++) ae_patch32(b, s->fix[f], (uint32_t)(b->en - (s->fix[f] + 4)));
+        at_interp_call(b, pc0 + 4 * (uint64_t)s->ins, (int)(((b->insn[s->ins] >> 21) & 2047u) << 8));
+        ae_b(b, 0xe9);
+        ae_d(b, (uint32_t)(s->resume - (b->en + 4)));
+    }
+    if (b->eovf) return 0;
+    k = &b->blk[b->nblk];
+    k->host = host;
+    k->pc = pc0;
+    k->mode = mode;
+    k->code = b->code + b->pos;
+    k->glen = 4 * n;
+    k->dead = 0;
+    k->copy = b->arena + b->arena_n;
+    memcpy(b->arena + b->arena_n, host, (size_t)(4 * n));
+    if (ab_commit(b, k->code, b->en) < 0) return 0;
+    b->arena_n += 4 * n;
+    b->nblk++;
+    b->pos += (b->en + 15) & ~15;
+    if (!p->blks) {
+        /* the page becomes a code page: take it out of the write TLB */
+        for (i = 0; i < A6_TLB_N; i++)
+            if (c->tlb_w[i].host == p->host) c->tlb_w[i].tag = 0;
+    }
+    k->pnext = p->blks;
+    p->blks = k;
+    i = (int)ab_hash_of(host, pc0, mode);
+    k->hnext = b->hash[i];
+    b->hash[i] = k;
+    b->st[AB_ST_BLOCKS]++;
+    b->st[AB_ST_GINS] += (uint64_t)n;
+    b->st[AB_ST_HBYTES] += (uint64_t)b->en;
+    return k;
+}
+
+/* The block for c->pc in MODE, made when needed. 0 with *WHAT 0: interpret one instruction;
+   1: a fetch fault was delivered, look again. */
+static ab_blk *ab_find(ab *b, int mode, int *what) {
+    a6_cpu *c = b->c;
+    unsigned char *base, *pg;
+    const unsigned char *host;
+    ab_page *p;
+    ab_blk *k;
+    int fault = 0;
+    *what = 0;
+    if (b->nblk >= AB_MAX_BLK - 1 || b->npage >= AB_MAX_PAGE - 1 || b->nslot >= AB_NSLOT - 4 * AB_MAX_INS ||
+        b->pos + AB_EMIT_CAP + AB_PROT > b->code_n || b->arena_n + 4 * AB_MAX_INS > AB_ARENA)
+        ab_flush(b);
+    base = a6_bt_code(c, &fault);
+    if (!base) {
+        *what = fault;
+        return 0;
+    }
+    pg = base;
+    host = base + (c->pc & 4095);
+    p = ab_page_find(b, pg);
+    if (!p) {
+        unsigned h = ab_phash_of(pg);
+        p = &b->page[b->npage++];
+        p->host = pg;
+        p->blks = 0;
+        p->checked = ~0ULL;
+        p->ninval = 0;
+        p->epoch = b->epoch;
+        p->next = b->phash[h];
+        b->phash[h] = p;
+    }
+    /* code and often-written data share the page: leave it to the interpreter for a while */
+    if (p->epoch != b->epoch) {
+        p->epoch = b->epoch;
+        p->ninval = 0;
+    }
+    if (p->ninval > 48) return 0;
+    if (p->checked != c->tlb_gen) {
+        for (k = p->blks; k; k = k->pnext) {
+            if (k->glen > 0 && memcmp(k->host, k->copy, (size_t)k->glen) != 0) {
+                ab_page_kill(b, p);
+                b->st[AB_ST_STALE]++;
+                break;
+            }
+        }
+        p->checked = c->tlb_gen;
+    }
+    for (k = b->hash[ab_hash_of(host, c->pc, mode)]; k; k = k->hnext)
+        if (k->host == host && k->pc == c->pc && k->mode == mode) return k;
+    return ab_translate(b, c->pc, host, p, mode);
+}
+
+/* ---- helpers called from translated code ---- */
+
+/* Interpret the instruction at c->pc. 0 to go on in the block, or an exit code. */
+static int ab_h_step(a6_cpu *c, ab_ctx *x, int arg) {
+    ab *b = (ab *)c->bt;
+    uint64_t next = c->pc + 4, gen = c->tlb_gen;
+    int irq = c->irq, fiq = c->fiq;
+    b->st[AB_ST_INBLOCK]++;
+    b->opst[(arg >> 8) & 2047]++;
+    c->nzcv = ab_raw2nz(x->fl);
+    a6_bt_step(c);
+    x->fl = ab_nz2raw(c->nzcv);
+    if (c->pc != next || c->stop || c->halted || c->timer_sync || b->smc || c->tlb_gen != gen || c->irq != irq ||
+        c->fiq != fiq)
+        return AB_X_LOOP;
+    return 0;
+}
+
+/* ---- set-up ---- */
+
+static int ab_host_ok(void) {
+#if defined(__x86_64__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+typedef uint64_t (*ab_probe_fn)(uint64_t a, uint64_t b2, uint64_t c3);
+typedef int (*ab_enter_fn)(a6_cpu *c, ab_ctx *x, unsigned char *code);
+
+/* The fixed code at the start of the code area: ABI probes, entry and exit, the step thunk. */
+static int ab_make_fixed(ab *b) {
+    a6_cpu *c = b->c;
+    unsigned char *enter;
+    int o_probe2, o_enter, o_exit, o_step, j, r;
+    ab_probe_fn p1, p2;
+    b->en = 0;
+    b->eovf = 0;
+    b->ebase = (uint64_t)(uintptr_t)b->code;
+    /* probe 1: mov rax, rdi; ret   probe 2: mov rax, rcx; ret */
+    ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xf8); ae_b(b, 0xc3);
+    o_probe2 = b->en;
+    ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xc8); ae_b(b, 0xc3);
+    r = ab_commit(b, b->code, b->en);
+    if (r < 0) return r;
+    p1 = (ab_probe_fn)(void *)b->code;
+    p2 = (ab_probe_fn)(void *)(b->code + o_probe2);
+    if (p1(0x1234567, 2, 3) == 0x1234567) b->abi = 0;
+    else if (p2(0x1234567, 2, 3) == 0x1234567) b->abi = 1;
+    else return -ENOSYS;
+    b->en = 16;
+    o_enter = b->en;
+    ae_b(b, 0x53); ae_b(b, 0x55);                                   /* push rbx; push rbp */
+    ae_b(b, 0x48); ae_b(b, 0x83); ae_b(b, 0xec); ae_b(b, 0x28);     /* sub rsp, 40 */
+    if (b->abi == 0) {
+        ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xfb);                /* mov rbx, rdi */
+        ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xf5);                /* mov rbp, rsi */
+        ae_b(b, 0xff); ae_b(b, 0xe2);                               /* jmp rdx */
+    } else {
+        ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xcb);                /* mov rbx, rcx */
+        ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xd5);                /* mov rbp, rdx */
+        ae_b(b, 0x41); ae_b(b, 0xff); ae_b(b, 0xe0);                /* jmp r8 */
+    }
+    o_exit = b->en;
+    ae_b(b, 0x48); ae_b(b, 0x83); ae_b(b, 0xc4); ae_b(b, 0x28);     /* add rsp, 40 */
+    ae_b(b, 0x5d); ae_b(b, 0x5b); ae_b(b, 0xc3);                    /* pop rbp; pop rbx; ret */
+    b->a_exit = b->code + o_exit;
+    /* step thunk: rax = pc, ecx = argument */
+    o_step = b->en;
+    ae_st(b, 8, XH_RAX, XH_RBX, ab_o_pc);
+    ae_b(b, 0x48); ae_b(b, 0x83); ae_b(b, 0xec); ae_b(b, 0x38);     /* sub rsp, 56 */
+    ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0x5c); ae_b(b, 0x24); ae_b(b, 0x20); /* mov [rsp+32], rbx */
+    ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0x6c); ae_b(b, 0x24); ae_b(b, 0x28); /* mov [rsp+40], rbp */
+    if (b->abi == 0) {
+        ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xdf);                /* mov rdi, rbx */
+        ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xee);                /* mov rsi, rbp */
+        ae_b(b, 0x89); ae_b(b, 0xca);                               /* mov edx, ecx */
+    } else {
+        ae_b(b, 0x41); ae_b(b, 0x89); ae_b(b, 0xc8);                /* mov r8d, ecx */
+        ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xd9);                /* mov rcx, rbx */
+        ae_b(b, 0x48); ae_b(b, 0x89); ae_b(b, 0xea);                /* mov rdx, rbp */
+    }
+    ae_b(b, 0x48); ae_b(b, 0xb8); ae_q(b, (uint64_t)(uintptr_t)(void *)ab_h_step);
+    ae_b(b, 0xff); ae_b(b, 0xd0);                                   /* call rax */
+    ae_b(b, 0x48); ae_b(b, 0x8b); ae_b(b, 0x5c); ae_b(b, 0x24); ae_b(b, 0x20); /* mov rbx, [rsp+32] */
+    ae_b(b, 0x48); ae_b(b, 0x8b); ae_b(b, 0x6c); ae_b(b, 0x24); ae_b(b, 0x28); /* mov rbp, [rsp+40] */
+    ae_b(b, 0x48); ae_b(b, 0x83); ae_b(b, 0xc4); ae_b(b, 0x38);     /* add rsp, 56 */
+    ae_b(b, 0x85); ae_b(b, 0xc0);                                   /* test eax, eax */
+    ae_b(b, 0x75); ae_b(b, 0x01);                                   /* jnz out */
+    ae_b(b, 0xc3);
+    ae_b(b, 0x48); ae_b(b, 0x83); ae_b(b, 0xc4); ae_b(b, 0x08);     /* out: add rsp, 8 */
+    ae_jmp_abs(b, b->a_exit);
+    /* a first "block" to try the entry path: mov eax, 0x55; jmp exit */
+    j = b->en;
+    ae_b(b, 0xb8); ae_d(b, 0x55);
+    ae_jmp_abs(b, b->a_exit);
+    if (b->eovf) return -ENOSYS;
+    r = ab_commit(b, b->code, b->en);
+    if (r < 0) return r;
+    enter = b->code + o_enter;
+    b->enter = (ab_enter_fn)(void *)enter;
+    b->a_step = b->code + o_step;
+    if (b->enter(c, &b->ctx[0], b->code + j) != 0x55) return -ENOSYS;
+    b->pos0 = (b->en + 63) & ~63;
+    b->pos = b->pos0;
+    return 0;
+}
+
+void a6b_detach(ab *b) {
+    if (!b) return;
+    if (b->c && b->c->bt == b) {
+        b->c->bt = 0;
+        b->c->bt_page = 0;
+    }
+    if (b->region) sy_unmap(b->region, AB_REGION);
+    mm_free(b->ctx);
+    mm_free(b->blk);
+    mm_free(b->hash);
+    mm_free(b->page);
+    mm_free(b->phash);
+    mm_free(b->arena);
+    mm_free(b->jcb);
+    mm_free(b->slot_tgt);
+    mm_free(b->slot_stub);
+    mm_free(b->slot_page);
+    mm_free(b->eb);
+    mm_free(b);
+}
+
+/* Attach a block translator to C. 0 when this host has none or memory is short: use a6_run. */
+ab *a6b_attach(a6_cpu *c) {
+    ab *b;
+    void *reg = 0;
+    if (!c || !ab_host_ok() || sizeof(a6_tlbe) != 16 || sizeof(ab_jce) != 16) return 0;
+    b = (ab *)mm_zalloc((long)sizeof(ab));
+    if (!b) return 0;
+    b->c = c;
+    b->max_ins = AB_MAX_INS;
+    b->ctx = (ab_ctx *)mm_zalloc((long)sizeof(ab_ctx) * AB_NMODE);
+    b->blk = (ab_blk *)mm_zalloc((long)sizeof(ab_blk) * AB_MAX_BLK);
+    b->hash = (ab_blk **)mm_zalloc((long)sizeof(ab_blk *) * AB_HASH_N);
+    b->page = (ab_page *)mm_zalloc((long)sizeof(ab_page) * AB_MAX_PAGE);
+    b->phash = (ab_page **)mm_zalloc((long)sizeof(ab_page *) * AB_PHASH_N);
+    b->arena = (unsigned char *)mm_zalloc(AB_ARENA);
+    b->jcb = (ab_blk **)mm_zalloc((long)sizeof(ab_blk *) * AB_NMODE * AB_JC_N);
+    b->slot_tgt = (ab_blk **)mm_zalloc((long)sizeof(ab_blk *) * AB_NSLOT);
+    b->slot_stub = (unsigned char **)mm_zalloc((long)sizeof(unsigned char *) * AB_NSLOT);
+    b->slot_page = (unsigned char **)mm_zalloc((long)sizeof(unsigned char *) * AB_NSLOT);
+    b->eb = (unsigned char *)mm_zalloc(AB_EMIT_CAP + 64);
+    if (!b->jcb || !b->ctx || !b->blk || !b->hash || !b->page || !b->phash || !b->arena || !b->slot_tgt || !b->slot_stub ||
+        !b->slot_page || !b->eb || sy_map_none(&reg, AB_REGION) != 0 || !reg) {
+        a6b_detach(b);
+        return 0;
+    }
+    b->region = (unsigned char *)reg;
+    b->slots = (uint64_t *)reg;
+    b->code = b->region + AB_SLOT_BYTES;
+    b->code_n = AB_REGION - AB_SLOT_BYTES;
+    ab_o_pc = (int)((unsigned char *)&c->pc - (unsigned char *)c);
+    ab_o_nzcv = (int)((unsigned char *)&c->nzcv - (unsigned char *)c);
+    ab_o_sp = (int)((unsigned char *)&c->sp[0] - (unsigned char *)c);
+    ab_o_tlbr = (int)((unsigned char *)&c->tlb_r[0] - (unsigned char *)c);
+    ab_o_tlbw = (int)((unsigned char *)&c->tlb_w[0] - (unsigned char *)c);
+    ab_o_gen = (int)((unsigned char *)&c->tlb_gen - (unsigned char *)c);
+    if (sy_protect_rw(b->region, AB_SLOT_BYTES) != 0 || ab_make_fixed(b) != 0) {
+        a6b_detach(b);
+        return 0;
+    }
+    c->bt = b;
+    c->bt_page = ab_page_hook;
+    return b;
+}
+
+/* ---- the run loop ---- */
+
+/* Run about BUDGET instructions; the same contract as a6_run. */
+int a6b_run(ab *b, long budget) {
+    a6_cpu *c = b->c;
+    long left = budget;
+    b->shut = 0;
+    b->pend_slot = -1;
+    b->epoch = ++b->runs >> 10;
+    while (left > 0) {
+        ab_ctx *x;
+        ab_jce *e;
+        ab_blk *k;
+        int r, ex, mode, slot, ji;
+        r = a6_bt_event(c);
+        if (r >= 0) return r;
+        mode = ab_mode_of(c);
+        if (!b->gen_ok || b->gen != c->tlb_gen) {
+            ab_jc_flush(b);
+            b->gen = c->tlb_gen;
+            b->gen_ok = 1;
+        }
+        x = &b->ctx[mode];
+        x->last_slot = -1;
+        ji = ab_jc_index(c->pc);
+        e = &x->jc[ji];
+        if (e->pc == c->pc && e->code) {
+            k = b->jcb[mode * AB_JC_N + ji];
+        } else {
+            int what = 0;
+            k = ab_find(b, mode, &what);
+            if (!k) {
+                if (what == 1) continue;
+                goto interp;
+            }
+            e = &x->jc[ji];
+            e->pc = c->pc;
+            e->code = k->code;
+            b->jcb[mode * AB_JC_N + ji] = k;
+        }
+        slot = b->pend_slot;
+        if (slot >= 0 && slot < b->nslot && c->pc == b->pend_pc && !b->slot_tgt[slot] &&
+            b->slot_page[slot] == (unsigned char *)k->host - (k->pc & 4095)) {
+            b->slot_tgt[slot] = k;
+            b->slots[slot] = (uint64_t)(uintptr_t)k->code;
+            b->st[AB_ST_LINK]++;
+        }
+        /* a block runs when the count covers it: the bias lets the first one always run */
+        x->left = (left > 1000000 ? 1000000 : (int)left) + b->max_ins - 1;
+        x->fl = ab_nz2raw(c->nzcv);
+        b->smc = 0;
+        b->pend_slot = -1;
+        ex = b->enter(c, x, k->code);
+        c->nzcv = ab_raw2nz(x->fl);
+        b->pend_slot = x->last_slot;
+        b->pend_pc = c->pc;
+        b->st[AB_ST_ENTER]++;
+        {
+            long used = (left > 1000000 ? 1000000 : left) + b->max_ins - 1 - (long)x->left;
+            if (ex == AB_X_INTERP) used--;          /* the instruction it stopped at is not run yet */
+            else if (used < 1) used = 1;
+            c->icount += used;
+            left -= used;
+        }
+        r = a6_bt_after(c);
+        if (r >= 0) return r;
+        if (ex != AB_X_INTERP || left <= 0) continue;
+    interp:
+        b->st[AB_ST_INTERP]++;
+        a6_bt_step(c);
+        c->icount++;
+        left--;
+        r = a6_bt_after(c);
+        if (r >= 0) return r;
+    }
+    return A6_RUN_BUDGET;
+}
+
+/* Make blocks of at most N guest instructions (tests: 1 gives instruction-exact runs). */
+void a6b_set_max_ins(ab *b, int n) {
+    if (b && n >= 1 && n <= AB_MAX_INS) b->max_ins = n;
+}
+
+/* Counter WHICH (AB_ST_*), 0 when out of range. */
+uint64_t a6b_stat(ab *b, int which) { return b && which >= 0 && which < AB_ST_N ? b->st[which] : 0; }
+
+/* Counters as one line of text into OUT; returns its length. */
+int a6b_note(ab *b, char *out, int cap) {
+    if (!b || !out || cap <= 0) return 0;
+    return snprintf(out, (size_t)cap,
+                    "a6bt: blocks=%llu guest-ins=%llu host-bytes=%llu enters=%llu interp=%llu in-block-interp=%llu "
+                    "links=%llu jc-flush=%llu smc=%llu stale=%llu cache-flush=%llu",
+                    (unsigned long long)b->st[AB_ST_BLOCKS], (unsigned long long)b->st[AB_ST_GINS],
+                    (unsigned long long)b->st[AB_ST_HBYTES], (unsigned long long)b->st[AB_ST_ENTER],
+                    (unsigned long long)b->st[AB_ST_INTERP], (unsigned long long)b->st[AB_ST_INBLOCK],
+                    (unsigned long long)b->st[AB_ST_LINK], (unsigned long long)b->st[AB_ST_JCFLUSH],
+                    (unsigned long long)b->st[AB_ST_SMC], (unsigned long long)b->st[AB_ST_STALE],
+                    (unsigned long long)b->st[AB_ST_FLUSH]);
+}
+
+/* The in-block interpreted instruction classes (bits 31..21, hex) with the highest counts, for picking
+   the next templates; returns the length. */
+int a6b_note_ops(ab *b, char *out, int cap, int top) {
+    int n = 0, t, i;
+    if (!b || !out || cap <= 0) return 0;
+    out[0] = 0;
+    for (t = 0; t < top && n < cap - 24; t++) {
+        int best = -1;
+        for (i = 0; i < 2048; i++)
+            if (b->opst[i] && (best < 0 || b->opst[i] > b->opst[best]))
+                best = i;
+        if (best < 0) break;
+        n += snprintf(out + n, (size_t)(cap - n), "%03x=%llu ", best, (unsigned long long)b->opst[best]);
+        b->opst[best] = 0;
+    }
+    return n;
+}
