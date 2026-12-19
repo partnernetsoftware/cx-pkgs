@@ -5,7 +5,9 @@
   `cx-qemu` runs from its own directory ([#53]): one program with everything is over the arm64
   compiler's limit of 2048 functions.
 - `cxq-runner` (`apps/cxq-runner`, main): a fresh VM per GitHub job, JIT runner config, in-VM fork
-  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#78];
+  guard (`guest/cxrinit.cx`, `cxq-fork-guard.cx`, `cxqpol.cx`); M4 Pro VZ pool mode in [#78]; the
+  macOS runner image runs `guest/cxqjob-mac.cx` (job agent: job disk in, CXQ-RUNNER-* markers out,
+  `cxq.x64=1` = the x64 runner under Rosetta) ([#72]);
   adoption order in section 6a.
 - `cx-ctr` (`apps/cx-ctr` + `pkgs/ctr`, [#56]): OCI pull, layer store, Linux namespaces and cgroups
   runtime (container track C0/C1): rootless by default (user namespace), overlay root, pivot_root,
