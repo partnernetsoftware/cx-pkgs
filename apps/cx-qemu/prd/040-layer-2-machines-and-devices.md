@@ -10,7 +10,8 @@
   (1..8, KVM accel, [#84]): vCPUs take turns on one host thread, one 1 ms tick each; MADT, DSDT and
   fw_cfg carry the count; the soft CPU keeps one vCPU; snapshots refuse more than one. On WHP
   ([#98]) the same flag makes one WHP vCPU per CPU, each with its own user-space local APIC; the
-  APs stay parked until the guest sends INIT and start-up IPIs; vCPUs take turns on one thread.
+  APs stay parked until the guest sends INIT and start-up IPIs; each vCPU runs on its own host thread
+  and the device model runs under one lock (an IPI cancels the target's run).
 - **arm64 virt** `vm.virt` + `vm.fdt` + `vm.pl011` (main): GICv3 layout, PL011 console and agent
   UART, PL031 RTC, PSCI, simple-framebuffer; SMP `--smp N` ([#57]).
 - **arm64 virt, UEFI** `vm.virtfw` + `vm.acpiarm` over `vm.virt` ([#85]; `cx-qemu fw --arch arm64`,

@@ -13,7 +13,8 @@
   and everything else (string port I/O, 16/32-bit code) is finished by one `vm.x86` step on the
   vCPU's registers. A kicker thread cancels the vCPU every millisecond for timers and host I/O.
   With `--smp N` ([#98]) there is one local APIC per vCPU in `vm.pcdev`; I/O APIC entries, MSIs and
-  IPIs go by destination, and INIT / start-up IPIs park and start the APs (`vmp_whp_switch`).
+  IPIs go by destination, and INIT / start-up IPIs park and start the APs (`vmp_whp_switch`); one host
+  thread per vCPU, the device model under one lock, `whp_cancel` of a vCPU that has an interrupt to take.
 - **HVF** `pkgs/vm/hvf.cx` + `virthvf.cx` ([#24]): Hypervisor.framework via `sys.dl` from the dyld
   cache (no linking), in-kernel GICv3 (macOS 15+), needs the `com.apple.security.hypervisor`
   entitlement (ad-hoc sign).
