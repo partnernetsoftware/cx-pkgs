@@ -7,7 +7,7 @@
   MSI-X, display with EDID. Runs on KVM accel, WHP and soft (Linux through OVMF on all three);
   boots the minimal Windows 11 image to the desktop on KVM accel and on WHP ([#84]). On WHP the
   guest is told the APIC timer always runs (CPUID leaf 6), which the Windows HAL needs. `--smp N`
-  (1..8, KVM accel, [#84]): vCPUs take turns on one host thread, one 1 ms tick each; MADT, DSDT and
+  (1..8, KVM accel, [#84]): a host thread per vCPU (a raw `clone` made by a few bytes of machine code; the device model under one lock); MADT, DSDT and
   fw_cfg carry the count; the soft CPU keeps one vCPU; snapshots refuse more than one. On WHP
   ([#98]) the same flag makes one WHP vCPU per CPU, each with its own user-space local APIC; the
   APs stay parked until the guest sends INIT and start-up IPIs; each vCPU runs on its own host thread
