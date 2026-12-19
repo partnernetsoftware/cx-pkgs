@@ -1,0 +1,193 @@
+#pragma cx module vcon
+/* pkgs/vm/vcon.cx -- virtio console with one multiport port: a byte pipe to a guest program
+ * (vm.vcon), over vm.virtio.
+ *
+ * Implements: OASIS VIRTIO 1.2 section 5.3 (Console Device) with VIRTIO_CONSOLE_F_MULTIPORT and
+ * max_nr_ports = 1: receiveq(port0) 0, transmitq(port0) 1, control receiveq 2, control transmitq 3,
+ * and the control messages DEVICE_READY, PORT_ADD, PORT_READY, PORT_OPEN (5.3.6.2). The port is
+ * not announced as a console, so a Linux guest shows it as the character device /dev/vport<N>p0
+ * (no tty layer, no line discipline) and reads and writes whole buffers: the guest agent channel
+ * of cx-qemu, in place of a 16550 that moves 16 bytes per exit. Written from the specification;
+ * no QEMU code (cx-qemu plan 7.5).
+ *
+ * Guest bytes reach k->sink as the guest writes them (inside the queue notification, so a
+ * blocking guest write returns at once). Host bytes wait in a queue and enter the buffers the
+ * guest posted; a Linux guest drops bytes that arrive while no program has the port open, so the
+ * host sends only while k->guest_open is 1.
+ *
+ *   void vcn_init(vcn_dev *k)
+ *   int  vcn_send(vcn_dev *k, const void *p, long n)   queue for the guest; 0, -ENOMEM, -E2BIG, -EINVAL
+ *   long vcn_pending(const vcn_dev *k)                 host bytes the guest has not taken yet
+ */
+#pragma cx use vm.virtio
+#pragma cx use mem.heap
+
+enum {
+    VCN_F_MULTIPORT = 2,
+    VCN_DEVICE_READY = 0,
+    VCN_PORT_ADD = 1,
+    VCN_PORT_READY = 3,
+    VCN_PORT_OPEN = 6,
+    VCN_CTLQ = 8,
+    VCN_OUT_MAX = 64 << 20
+};
+
+typedef struct vcn_dev {
+    vio_dev vio;
+    void (*sink)(void *ud, const unsigned char *p, long n); /* guest -> host bytes */
+    void *sink_ud;
+    unsigned char *out; /* host -> guest bytes not yet in a guest buffer */
+    long out_n, out_at, out_cap;
+    /* saved in snapshots from here */
+    int guest_open;     /* a guest program has the port open */
+    int port_added;     /* the driver was told about port 0 */
+    int ctl_n;          /* control messages waiting for a control receiveq buffer */
+    unsigned char ctl[VCN_CTLQ * 8];
+    long tx_bytes, rx_bytes; /* guest -> host, host -> guest */
+} vcn_dev;
+
+static void vcn_ctl_flush(vcn_dev *k) {
+    vio_chain c;
+    while (k->ctl_n > 0 && k->vio.q[2].ready && vio_pop(&k->vio, 2, &c) > 0) {
+        long w = vio_chain_write(&c, 0, k->ctl, 8);
+        vio_push(&k->vio, 2, &c, (uint32_t)(w > 0 ? w : 0));
+        k->ctl_n--;
+        memmove(k->ctl, k->ctl + 8, (size_t)k->ctl_n * 8);
+    }
+}
+
+static void vcn_ctl(vcn_dev *k, uint32_t id, int event, int value) {
+    unsigned char *m;
+    if (k->ctl_n >= VCN_CTLQ) return;
+    m = k->ctl + k->ctl_n * 8;
+    m[0] = (unsigned char)id;
+    m[1] = (unsigned char)(id >> 8);
+    m[2] = (unsigned char)(id >> 16);
+    m[3] = (unsigned char)(id >> 24);
+    m[4] = (unsigned char)event;
+    m[5] = (unsigned char)(event >> 8);
+    m[6] = (unsigned char)value;
+    m[7] = (unsigned char)(value >> 8);
+    k->ctl_n++;
+    vcn_ctl_flush(k);
+}
+
+/* Move queued host bytes into the buffers the guest posted on the receiveq. */
+static void vcn_out_flush(vcn_dev *k) {
+    vio_chain c;
+    while (k->out_at < k->out_n && k->vio.q[0].ready && vio_pop(&k->vio, 0, &c) > 0) {
+        long left = k->out_n - k->out_at;
+        long w = vio_chain_write(&c, 0, k->out + k->out_at, left < c.wr_len ? left : c.wr_len);
+        if (w < 0) w = 0;
+        vio_push(&k->vio, 0, &c, (uint32_t)w);
+        k->out_at += w;
+        k->rx_bytes += w;
+    }
+    if (k->out_at == k->out_n) k->out_at = k->out_n = 0;
+}
+
+static void vcn_notify(vio_dev *d, int q) {
+    static unsigned char vcn_buf[32768];
+    vcn_dev *k = (vcn_dev *)d->state;
+    vio_chain c;
+    if (q == 0) {
+        vcn_out_flush(k);
+    } else if (q == 1) {
+        while (vio_pop(d, 1, &c) > 0) {
+            long off = 0;
+            while (off < c.rd_len) {
+                long n = vio_chain_read(&c, off, vcn_buf, (long)sizeof vcn_buf);
+                if (n <= 0) break;
+                if (k->sink) k->sink(k->sink_ud, vcn_buf, n);
+                k->tx_bytes += n;
+                off += n;
+            }
+            vio_push(d, 1, &c, 0);
+        }
+    } else if (q == 2) {
+        vcn_ctl_flush(k);
+    } else if (q == 3) {
+        while (vio_pop(d, 3, &c) > 0) {
+            unsigned char m[8];
+            long n = vio_chain_read(&c, 0, m, 8);
+            vio_push(d, 3, &c, 0);
+            if (n == 8) {
+                uint32_t id = (uint32_t)m[0] | ((uint32_t)m[1] << 8) | ((uint32_t)m[2] << 16) | ((uint32_t)m[3] << 24);
+                int event = m[4] | (m[5] << 8), value = m[6] | (m[7] << 8);
+                if (event == VCN_DEVICE_READY && value == 1 && !k->port_added) {
+                    k->port_added = 1;
+                    vcn_ctl(k, 0, VCN_PORT_ADD, 0);
+                } else if (event == VCN_PORT_READY && id == 0 && value == 1) {
+                    vcn_ctl(k, 0, VCN_PORT_OPEN, 1); /* the host end is always connected */
+                } else if (event == VCN_PORT_OPEN && id == 0) {
+                    k->guest_open = value ? 1 : 0;
+                    if (!k->guest_open) k->out_at = k->out_n = 0; /* nobody reads: the guest would drop them */
+                }
+            }
+        }
+    }
+}
+
+static void vcn_reset(vio_dev *d) {
+    vcn_dev *k = (vcn_dev *)d->state;
+    k->guest_open = 0;
+    k->port_added = 0;
+    k->ctl_n = 0;
+    k->out_at = k->out_n = 0;
+}
+
+/* snapshot: the port state and counters; host bytes still queued are not carried over (cx-qemu
+   takes snapshots between agent calls) */
+static long vcn_save(vio_dev *d, unsigned char *dst, long cap) {
+    vcn_dev *k = (vcn_dev *)d->state;
+    long n = (long)((char *)(k + 1) - (char *)&k->guest_open);
+    if (dst && cap >= n) memcpy(dst, &k->guest_open, (size_t)n);
+    return n;
+}
+
+static int vcn_load(vio_dev *d, const unsigned char *p, long n) {
+    vcn_dev *k = (vcn_dev *)d->state;
+    long want = (long)((char *)(k + 1) - (char *)&k->guest_open);
+    if (n != want) return -EBADMSG;
+    memcpy(&k->guest_open, p, (size_t)n);
+    if (k->ctl_n < 0 || k->ctl_n > VCN_CTLQ) return -EBADMSG;
+    k->out_at = k->out_n = 0;
+    return 0;
+}
+
+/* Set up K: one port, not a console. Set k->sink (and k->sink_ud) to receive guest bytes. */
+void vcn_init(vcn_dev *k) {
+    memset(k, 0, sizeof *k);
+    vio_init(&k->vio, 3, 4, VCN_F_MULTIPORT);
+    k->vio.cfg_n = 12;
+    k->vio.cfg[4] = 1; /* max_nr_ports (le32 at 4); cols, rows and emerg_wr stay 0 */
+    k->vio.state = k;
+    k->vio.notify = vcn_notify;
+    k->vio.on_reset = vcn_reset;
+    k->vio.save = vcn_save;
+    k->vio.load = vcn_load;
+}
+
+/* Queue N bytes for the guest; they enter its buffers now and as it posts more.
+   0, -EINVAL, -ENOMEM, or -E2BIG past 64 MiB queued. */
+int vcn_send(vcn_dev *k, const void *p, long n) {
+    long need;
+    if (!k || (!p && n) || n < 0) return -EINVAL;
+    need = k->out_n + n;
+    if (need > VCN_OUT_MAX) return -E2BIG;
+    if (need > k->out_cap) {
+        long cap = k->out_cap ? k->out_cap : 65536;
+        unsigned char *q;
+        while (cap < need) cap *= 2;
+        q = (unsigned char *)realloc(k->out, (size_t)cap);
+        if (!q) return -ENOMEM;
+        k->out = q;
+        k->out_cap = cap;
+    }
+    memcpy(k->out + k->out_n, p, (size_t)n);
+    k->out_n += n;
+    vcn_out_flush(k);
+    return 0;
+}
+
+long vcn_pending(const vcn_dev *k) { return k ? k->out_n - k->out_at : 0; }
