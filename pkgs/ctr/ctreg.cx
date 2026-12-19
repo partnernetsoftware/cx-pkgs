@@ -1,0 +1,502 @@
+#pragma cx module ctreg
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.roots
+#pragma cx use sys.io
+#pragma cx use mem.heap
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use json.json
+#pragma cx use http.httpc
+#pragma cx use http.httperr
+#pragma cx use ctr.ctref
+#pragma cx use ctr.ctoci
+#pragma cx use ctr.ctstore
+/* ctr.ctreg -- pull an image from an OCI distribution (Docker registry v2) registry into a
+ * ct_store_t. Written from the distribution-spec HTTP API description (no third-party code).
+ *
+ *   GET /v2/<repo>/manifests/<tag|digest>   Accept: OCI + Docker index and manifest types
+ *   GET /v2/<repo>/blobs/<digest>           follows 3xx (Authorization dropped on a host change)
+ *   401 + "WWW-Authenticate: Bearer realm=..,service=..,scope=.." -> GET realm?service&scope
+ *       (anonymous, or Basic with CX_CTR_REGISTRY_AUTH="user:secret"), then retry with the token
+ *
+ * Every blob is checked against its digest before it is published in the store (manifests by tag
+ * too: the store keys them by their own sha256, and Docker-Content-Digest must agree when sent).
+ * Layers stream to disk through a temporary file while they are hashed.
+ *
+ *   int ct_pull(st, ref, opts, out, err, errcap)   0, or -1 with a message in ERR
+ */
+
+typedef struct {
+    const char *os;       /* default "linux" */
+    const char *arch;     /* default ct_oci_arch() */
+    const char *variant;  /* optional, e.g. "v8" */
+    const char *ca_file;  /* PEM bundle; default the system bundle (sys.roots) */
+    int verbose;          /* progress lines on stderr */
+} ct_pull_opts_t;
+
+typedef struct {
+    char manifest[CT_REF_DIGEST_CAP];
+    char config[CT_REF_DIGEST_CAP];
+    int layers;
+    int fetched;          /* layers downloaded now (the rest were in the store) */
+    long bytes;           /* bytes downloaded now */
+} ct_pull_out_t;
+
+enum {
+    CTRG_URL_CAP = 4096,
+    CTRG_TOKEN_CAP = 8192,
+    CTRG_SMALL_MAX = 8 * 1024 * 1024,
+    CTRG_MAX_REDIRECTS = 6
+};
+
+typedef struct {
+    const ct_ref_t *ref;
+    const ct_pull_opts_t *o;
+    const char *ca;
+    char token[CTRG_TOKEN_CAP];
+    char auth_hdr[CTRG_TOKEN_CAP + 32];
+} ctrg_ctx;
+
+static void ctrg_err(char *err, long cap, const char *fmt, const char *a, const char *b) {
+    if (!err || cap <= 0) return;
+    snprintf(err, (size_t)cap, fmt, a ? a : "", b ? b : "");
+}
+
+static int ctrg_url(const ctrg_ctx *c, char *out, long cap, const char *kind, const char *target) {
+    int n = snprintf(out, (size_t)cap, "%s://%s/v2/%s/%s/%s", c->ref->plain_http ? "http" : "https",
+                     ct_ref_api_host(c->ref), c->ref->repo, kind, target);
+    return n < 0 || n >= (int)cap ? -1 : 0;
+}
+
+/* "scheme://host[:port]" prefix length of URL, 0 when it has none. */
+static long ctrg_origin_len(const char *url) {
+    const char *p = strstr(url, "://");
+    const char *s;
+    if (!p) return 0;
+    s = strchr(p + 3, '/');
+    return s ? (long)(s - url) : (long)strlen(url);
+}
+
+/* Resolve a Location header against BASE. */
+static int ctrg_resolve(const char *base, const char *loc, char *out, long cap) {
+    static char tmp[CTRG_URL_CAP];
+    int n;
+    if (strstr(loc, "://")) n = snprintf(tmp, sizeof tmp, "%s", loc);
+    else if (loc[0] == '/') n = snprintf(tmp, sizeof tmp, "%.*s%s", (int)ctrg_origin_len(base), base, loc);
+    else return -1;
+    if (n < 0 || n >= (int)sizeof tmp || n >= (int)cap) return -1;
+    memcpy(out, tmp, (size_t)n + 1);
+    return 0;
+}
+
+static int ctrg_same_origin(const char *a, const char *b) {
+    long la = ctrg_origin_len(a), lb = ctrg_origin_len(b);
+    return la == lb && strncmp(a, b, (size_t)la) == 0;
+}
+
+static void ctrg_pct(char *out, long cap, const char *s) {
+    static const char hx[] = "0123456789ABCDEF";
+    long o = 0;
+    for (; *s && o + 4 < cap; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' ||
+            ch == '.' || ch == '_' || ch == '~') {
+            out[o++] = (char)ch;
+        } else {
+            out[o++] = '%';
+            out[o++] = hx[ch >> 4];
+            out[o++] = hx[ch & 15];
+        }
+    }
+    out[o] = 0;
+}
+
+/* Value of PARAM="..." in a WWW-Authenticate challenge. */
+static int ctrg_challenge_param(const char *ch, const char *param, char *out, long cap) {
+    long pl = (long)strlen(param);
+    const char *p = ch;
+    while ((p = strstr(p, param)) != 0) {
+        int boundary = p == ch || p[-1] == ' ' || p[-1] == ',';
+        if (boundary && p[pl] == '=' && p[pl + 1] == '"') {
+            const char *v = p + pl + 2;
+            const char *e = strchr(v, '"');
+            if (!e || e - v >= cap) return -1;
+            memcpy(out, v, (size_t)(e - v));
+            out[e - v] = 0;
+            return 0;
+        }
+        p += pl;
+    }
+    return -1;
+}
+
+static void ctrg_set_req(const ctrg_ctx *c, HcReq *q, const char *url, const char **hdrs, int nh) {
+    memset(q, 0, sizeof *q);
+    q->url = url;
+    q->hdrs = hdrs;
+    q->nhdrs = nh;
+    q->conn_ms = 15000;
+    q->hdr_ms = 60000;
+    q->idle_ms = 120000;
+    q->ca_pem_path = c->ca;
+}
+
+/* Fetch a bearer token for the challenge CH. */
+static int ctrg_token(ctrg_ctx *c, const char *ch, char *err, long errcap) {
+    char realm[1024], service[256], scope[512], es[800], esc[800], url[CTRG_URL_CAP], basic[600], b64[900];
+    const char *hdrs[3];
+    const char *cred = sy_env("CX_CTR_REGISTRY_AUTH");
+    int nh = 0, rc;
+    HcReq q;
+    HcResp r;
+    js_val *root;
+    const char *tok;
+    char herr[256];
+    if (ctrg_challenge_param(ch, "realm", realm, sizeof realm) != 0) {
+        ctrg_err(err, errcap, "registry: unsupported auth challenge: %s%s", ch, 0);
+        return -1;
+    }
+    if (ctrg_challenge_param(ch, "service", service, sizeof service) != 0) service[0] = 0;
+    if (ctrg_challenge_param(ch, "scope", scope, sizeof scope) != 0)
+        snprintf(scope, sizeof scope, "repository:%s:pull", c->ref->repo);
+    ctrg_pct(es, sizeof es, service);
+    ctrg_pct(esc, sizeof esc, scope);
+    if (snprintf(url, sizeof url, "%s%sservice=%s&scope=%s", realm, strchr(realm, '?') ? "&" : "?", es, esc) >=
+        (int)sizeof url)
+        return -1;
+    hdrs[nh++] = "User-Agent: cx-ctr/0.1";
+    if (cred && cred[0]) {
+        if (cs_b64_encode(cred, (long)strlen(cred), b64, sizeof b64) < 0) return -1;
+        snprintf(basic, sizeof basic, "Authorization: Basic %s", b64);
+        hdrs[nh++] = basic;
+    }
+    ctrg_set_req(c, &q, url, hdrs, nh);
+    q.max_body = 1 << 20;
+    if (strncmp(url, "https://", 8) != 0 && !c->ref->plain_http) {
+        ctrg_err(err, errcap, "registry: token realm is not https: %s%s", realm, 0);
+        return -1;
+    }
+    rc = hc_do(&q, &r, herr, sizeof herr);
+    memset(basic, 0, sizeof basic);
+    if (rc != 0) {
+        ctrg_err(err, errcap, "registry: token request failed: %s%s", herr[0] ? herr : hc_strerror(rc), 0);
+        return -1;
+    }
+    if (r.status != 200) {
+        char st[16];
+        snprintf(st, sizeof st, "%d", r.status);
+        hc_resp_free(&r);
+        ctrg_err(err, errcap, "registry: token request answered HTTP %s%s", st, 0);
+        return -1;
+    }
+    root = js_parse(r.body, r.body_len, 0, 0);
+    tok = js_str(js_get(root, "token"));
+    if (!tok || !tok[0]) tok = js_str(js_get(root, "access_token"));
+    if (!tok || (long)strlen(tok) >= (long)sizeof c->token) {
+        js_free(root);
+        hc_resp_free(&r);
+        ctrg_err(err, errcap, "registry: no token in the auth answer%s%s", 0, 0);
+        return -1;
+    }
+    strcpy(c->token, tok);
+    snprintf(c->auth_hdr, sizeof c->auth_hdr, "Authorization: Bearer %s", c->token);
+    js_free(root);
+    hc_resp_free(&r);
+    return 0;
+}
+
+static const char ctrg_accept_manifest[] =
+    "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, "
+    "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+
+/* GET a small document (manifest, config). *BODY is malloc'd; *CTYPE the Content-Type. */
+static int ctrg_get_small(ctrg_ctx *c, const char *url0, const char *accept, char **body, long *blen, char *ctype,
+                          long ctcap, char *dcd, long dcdcap, char *err, long errcap) {
+    char url[CTRG_URL_CAP], loc[CTRG_URL_CAP], ch[2048], herr[256];
+    const char *hdrs[4];
+    int hop, authed = 0, rc;
+    snprintf(url, sizeof url, "%s", url0);
+    for (hop = 0; hop < CTRG_MAX_REDIRECTS + 2; hop++) {
+        HcReq q;
+        HcResp r;
+        int nh = 0;
+        int same = ctrg_same_origin(url, url0);
+        hdrs[nh++] = "User-Agent: cx-ctr/0.1";
+        if (accept) hdrs[nh++] = accept;
+        if (c->token[0] && same) hdrs[nh++] = c->auth_hdr;
+        ctrg_set_req(c, &q, url, hdrs, nh);
+        q.max_body = CTRG_SMALL_MAX;
+        rc = hc_do(&q, &r, herr, sizeof herr);
+        if (rc != 0) {
+            ctrg_err(err, errcap, "GET %s: %s", url, herr[0] ? herr : hc_strerror(rc));
+            return -1;
+        }
+        if (r.status == 401 && !authed && hc_hdr_get(r.raw_hdrs, r.raw_hdrs_len, "WWW-Authenticate", ch, sizeof ch) >= 0 &&
+            strncmp(ch, "Bearer ", 7) == 0) {
+            hc_resp_free(&r);
+            if (ctrg_token(c, ch + 7, err, errcap) != 0) return -1;
+            authed = 1;
+            continue;
+        }
+        if (r.status >= 300 && r.status < 400) {
+            if (hc_hdr_get(r.raw_hdrs, r.raw_hdrs_len, "Location", loc, sizeof loc) < 0 ||
+                ctrg_resolve(url, loc, url, sizeof url) != 0) {
+                hc_resp_free(&r);
+                ctrg_err(err, errcap, "GET %s: redirect without a usable Location%s", url0, 0);
+                return -1;
+            }
+            hc_resp_free(&r);
+            continue;
+        }
+        if (r.status != 200) {
+            char st[16];
+            snprintf(st, sizeof st, "%d", r.status);
+            hc_resp_free(&r);
+            ctrg_err(err, errcap, "GET %s: HTTP %s", url0, st);
+            return -1;
+        }
+        if (ctype) {
+            if (hc_hdr_get(r.raw_hdrs, r.raw_hdrs_len, "Content-Type", ctype, ctcap) < 0) ctype[0] = 0;
+        }
+        if (dcd) {
+            if (hc_hdr_get(r.raw_hdrs, r.raw_hdrs_len, "Docker-Content-Digest", dcd, dcdcap) < 0) dcd[0] = 0;
+        }
+        *body = (char *)malloc((size_t)r.body_len + 1);
+        if (!*body) { hc_resp_free(&r); return -1; }
+        if (r.body_len) memcpy(*body, r.body, (size_t)r.body_len);
+        (*body)[r.body_len] = 0;
+        *blen = r.body_len;
+        hc_resp_free(&r);
+        return 0;
+    }
+    ctrg_err(err, errcap, "GET %s: too many redirects%s", url0, 0);
+    return -1;
+}
+
+/* ---- streamed blob download ---- */
+
+typedef struct {
+    int status;
+    int fd;
+    int werr;
+    long n;
+    cs_sha256_t h;
+    char loc[CTRG_URL_CAP];
+    char chal[2048];
+} ctrg_dl;
+
+static int ctrg_dl_hdr(int status, const char *raw, long rawn, void *ud) {
+    ctrg_dl *d = (ctrg_dl *)ud;
+    d->status = status;
+    if (hc_hdr_get(raw, rawn, "Location", d->loc, sizeof d->loc) < 0) d->loc[0] = 0;
+    if (hc_hdr_get(raw, rawn, "WWW-Authenticate", d->chal, sizeof d->chal) < 0) d->chal[0] = 0;
+    return 0;
+}
+
+static int ctrg_dl_data(const char *p, long n, void *ud) {
+    ctrg_dl *d = (ctrg_dl *)ud;
+    if (d->status != 200) return 0;
+    if (sy_write_all(d->fd, p, n) != 0) { d->werr = 1; return 1; }
+    cs_sha256_update(&d->h, p, n);
+    d->n += n;
+    return 0;
+}
+
+static int ctrg_get_blob(ctrg_ctx *c, const ct_store_t *st, const char *digest, long want_size, long *got,
+                         char *err, long errcap) {
+    char url0[CTRG_URL_CAP], url[CTRG_URL_CAP], dst[CT_PATH_CAP], tmp[CT_PATH_CAP], herr[256];
+    static ctrg_dl d;
+    int hop, authed = 0, rc;
+    if (ctrg_url(c, url0, sizeof url0, "blobs", digest) != 0) return -1;
+    if (ct_store_blob_path(st, digest, dst, sizeof dst) != 0) return -1;
+    if (snprintf(tmp, sizeof tmp, "%s.part", dst) >= (int)sizeof tmp) return -1;
+    snprintf(url, sizeof url, "%s", url0);
+    for (hop = 0; hop < CTRG_MAX_REDIRECTS + 2; hop++) {
+        HcReq q;
+        const char *hdrs[3];
+        int nh = 0;
+        hdrs[nh++] = "User-Agent: cx-ctr/0.1";
+        if (c->token[0] && ctrg_same_origin(url, url0)) hdrs[nh++] = c->auth_hdr;
+        ctrg_set_req(c, &q, url, hdrs, nh);
+        q.max_body = -1;
+        if (strncmp(url, "https://", 8) == 0 && !q.ca_pem_path) q.ca_pem_path = sy_sys_roots_bundle();
+        memset(&d, 0, sizeof d);
+        cs_sha256_init(&d.h);
+        d.fd = sy_open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (d.fd < 0) {
+            ctrg_err(err, errcap, "cannot create %s%s", tmp, 0);
+            return -1;
+        }
+        rc = hc_stream(&q, ctrg_dl_hdr, ctrg_dl_data, &d, herr, sizeof herr);
+        sy_close(d.fd);
+        if (rc != 0) {
+            sy_unlink(tmp);
+            ctrg_err(err, errcap, "GET %s: %s", digest, d.werr ? "write failed" : (herr[0] ? herr : hc_strerror(rc)));
+            return -1;
+        }
+        if (d.status == 401 && !authed && strncmp(d.chal, "Bearer ", 7) == 0) {
+            sy_unlink(tmp);
+            if (ctrg_token(c, d.chal + 7, err, errcap) != 0) return -1;
+            authed = 1;
+            continue;
+        }
+        if (d.status >= 300 && d.status < 400) {
+            sy_unlink(tmp);
+            if (!d.loc[0] || ctrg_resolve(url, d.loc, url, sizeof url) != 0) {
+                ctrg_err(err, errcap, "GET %s: redirect without a usable Location%s", digest, 0);
+                return -1;
+            }
+            continue;
+        }
+        if (d.status != 200) {
+            char s[16];
+            sy_unlink(tmp);
+            snprintf(s, sizeof s, "%d", d.status);
+            ctrg_err(err, errcap, "GET blob %s: HTTP %s", digest, s);
+            return -1;
+        }
+        {
+            unsigned char h[32];
+            char hex[65], have[CT_REF_DIGEST_CAP];
+            cs_sha256_final(&d.h, h);
+            ct_hex32(h, hex);
+            snprintf(have, sizeof have, "sha256:%s", hex);
+            if (strcmp(have, digest) != 0 || (want_size > 0 && d.n != want_size)) {
+                sy_unlink(tmp);
+                ctrg_err(err, errcap, "blob %s: digest or size mismatch (got %s)", digest, have);
+                return -1;
+            }
+        }
+        if (sy_rename(tmp, dst) != 0) {
+            sy_unlink(tmp);
+            ctrg_err(err, errcap, "cannot store blob %s%s", digest, 0);
+            return -1;
+        }
+        *got = d.n;
+        return 0;
+    }
+    ctrg_err(err, errcap, "GET %s: too many redirects%s", digest, 0);
+    return -1;
+}
+
+/* Fetch manifest TARGET; verify against EXPECT when given; store it; *BODY malloc'd. */
+static int ctrg_manifest(ctrg_ctx *c, const ct_store_t *st, const char *target, const char *expect, char **body,
+                         long *blen, char *ctype, long ctcap, char *digest, char *err, long errcap) {
+    char url[CTRG_URL_CAP], dcd[CT_REF_DIGEST_CAP + 8];
+    if (ctrg_url(c, url, sizeof url, "manifests", target) != 0) return -1;
+    if (ctrg_get_small(c, url, ctrg_accept_manifest, body, blen, ctype, ctcap, dcd, sizeof dcd, err, errcap) != 0)
+        return -1;
+    ct_digest_of(*body, *blen, digest);
+    if ((expect && expect[0] && strcmp(expect, digest) != 0) || (dcd[0] && strcmp(dcd, digest) != 0)) {
+        ctrg_err(err, errcap, "manifest %s: digest mismatch (%s)", target, digest);
+        free(*body);
+        *body = 0;
+        return -1;
+    }
+    if (ct_store_put_blob(st, digest, *body, *blen) != 0) {
+        ctrg_err(err, errcap, "cannot store manifest %s%s", digest, 0);
+        free(*body);
+        *body = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static ct_manifest_t ctrg_man;
+static ct_config_t ctrg_cfg;
+
+int ct_pull(const ct_store_t *st, const ct_ref_t *ref, const ct_pull_opts_t *o, ct_pull_out_t *out, char *err,
+            long errcap) {
+    static ctrg_ctx c;
+    char ctype[256], digest[CT_REF_DIGEST_CAP];
+    char *body = 0;
+    long blen = 0;
+    int kind, i;
+    const char *os = o && o->os ? o->os : "linux";
+    const char *arch = o && o->arch ? o->arch : ct_oci_arch();
+    memset(&c, 0, sizeof c);
+    memset(out, 0, sizeof *out);
+    c.ref = ref;
+    c.o = o;
+    c.ca = ref->plain_http ? 0 : (o && o->ca_file ? o->ca_file : sy_sys_roots_bundle());
+    if (!ref->plain_http && !c.ca) {
+        ctrg_err(err, errcap, "no system CA bundle found; pass a PEM bundle%s%s", 0, 0);
+        return -1;
+    }
+    if (ctrg_manifest(&c, st, ct_ref_target(ref), ref->digest, &body, &blen, ctype, sizeof ctype, digest, err,
+                      errcap) != 0)
+        return -1;
+    kind = ct_oci_kind(body, blen, ctype);
+    if (kind == CT_DOC_INDEX) {
+        char pick[CT_REF_DIGEST_CAP];
+        if (ct_oci_pick(body, blen, os, arch, o ? o->variant : 0, pick, err, errcap) != 0) {
+            free(body);
+            return -1;
+        }
+        free(body);
+        body = 0;
+        if (ctrg_manifest(&c, st, pick, pick, &body, &blen, ctype, sizeof ctype, digest, err, errcap) != 0) return -1;
+        kind = ct_oci_kind(body, blen, ctype);
+    }
+    if (kind != CT_DOC_MANIFEST) {
+        free(body);
+        ctrg_err(err, errcap, "%s: not an image manifest (%s)", ref->name, ctype);
+        return -1;
+    }
+    if (ct_oci_manifest(body, blen, &ctrg_man, err, errcap) != 0) {
+        free(body);
+        return -1;
+    }
+    free(body);
+    body = 0;
+    strcpy(out->manifest, digest);
+    strcpy(out->config, ctrg_man.config_digest);
+
+    if (!ct_store_has_blob(st, ctrg_man.config_digest)) {
+        char url[CTRG_URL_CAP];
+        if (ctrg_url(&c, url, sizeof url, "blobs", ctrg_man.config_digest) != 0) return -1;
+        if (ctrg_get_small(&c, url, 0, &body, &blen, 0, 0, 0, 0, err, errcap) != 0) return -1;
+        if (ct_store_put_blob(st, ctrg_man.config_digest, body, blen) != 0) {
+            free(body);
+            ctrg_err(err, errcap, "config %s: digest mismatch%s", ctrg_man.config_digest, 0);
+            return -1;
+        }
+        free(body);
+        body = 0;
+    }
+    if (ct_store_read_blob(st, ctrg_man.config_digest, &body, &blen, CTRG_SMALL_MAX) != 0 ||
+        ct_oci_config(body, blen, &ctrg_cfg, err, errcap) != 0) {
+        free(body);
+        if (err && !err[0]) ctrg_err(err, errcap, "cannot read config%s%s", 0, 0);
+        return -1;
+    }
+    free(body);
+    if (ctrg_cfg.os[0] && strcmp(ctrg_cfg.os, os) != 0) {
+        ctrg_err(err, errcap, "image is for os %s, not %s", ctrg_cfg.os, os);
+        ct_config_free(&ctrg_cfg);
+        return -1;
+    }
+    ct_config_free(&ctrg_cfg);
+
+    out->layers = ctrg_man.nlayers;
+    for (i = 0; i < ctrg_man.nlayers; i++) {
+        const ct_layer_t *l = &ctrg_man.layers[i];
+        long got = 0;
+        if (ct_store_has_blob(st, l->digest)) {
+            if (o && o->verbose) sy_eprintf("cx-ctr: layer %s present\n", l->digest + 7);
+            continue;
+        }
+        if (o && o->verbose) sy_eprintf("cx-ctr: layer %s (%ld bytes)\n", l->digest + 7, l->size);
+        if (ctrg_get_blob(&c, st, l->digest, l->size, &got, err, errcap) != 0) return -1;
+        out->fetched++;
+        out->bytes += got;
+    }
+    if (ct_store_ref_set(st, ref->name, out->manifest, out->config) != 0) {
+        ctrg_err(err, errcap, "cannot record %s%s", ref->name, 0);
+        return -1;
+    }
+    memset(c.token, 0, sizeof c.token);
+    memset(c.auth_hdr, 0, sizeof c.auth_hdr);
+    return 0;
+}
