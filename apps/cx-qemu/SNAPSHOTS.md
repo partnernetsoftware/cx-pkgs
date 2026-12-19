@@ -12,6 +12,11 @@ cx-qemu mcp --restore DIR                    # fork: disk = copy-on-write overla
 cx-qemu mcp --restore DIR --overlay F.ovl    # fork: overlay kept at F.ovl (+ F.ovl.map), reopens later
 cx-qemu mcp --restore DIR --disk F.img       # fork: disk = a private full copy at F.img
 cx-qemu run --restore DIR ...                # the same without MCP
+
+# the UEFI PC (Windows guests): saved when the guest agent says it is ready on COM2
+cx-qemu fw --firmware OVMF.fd --nvme win.img --no-usb ... --com2-expect '{"event":"ready"}' --snapshot DIR
+cx-qemu fw --restore DIR --firmware OVMF.fd                  # fork: NVMe disks = temporary CoW overlays
+cx-qemu fw --restore DIR --firmware OVMF.fd --overlay F      # overlays kept as F-0.ovl, F-1.ovl ...
 ```
 
 The snapshot tool runs only between agent calls (nothing in flight). The parent keeps running
@@ -24,6 +29,7 @@ after a snapshot.
 | `DIR/state` | tagged records `{tag u32, len u32, bytes, pad to 8}` (vm.kvm `vmk_rec_*`) |
 | `DIR/ram` | guest RAM, sparse (all-zero 4 KiB pages are holes) |
 | `DIR/disk.img` | the disk at snapshot time, sparse; never written by forks |
+| `DIR/nvme0.img` ... | `cx-qemu fw`: each NVMe disk at snapshot time, sparse; never written by forks |
 
 Records of the x86_64 PC (vm.pc `vmp_snapshot`):
 
@@ -38,7 +44,10 @@ Records of the x86_64 PC (vm.pc `vmp_snapshot`):
 | `UAR1` `UAR2` `UIRQ` `C2IN` `CMOS` | COM1, COM2 (agent channel) and its unsent input, CMOS/RTC index, PCI address latch |
 | `VIO0`..`VIO7` | virtio-mmio devices (`vio_snap`: transport, queues, device extras such as pending input events) |
 | `FBUF` | framebuffer contents |
-| `APPX` | the app's own set-up (cx-qemu: disk present, read-only) |
+| `APPX` | the app's own set-up (cx-qemu: disk present, read-only; `cx-qemu fw`: memory, screen, NVMe disks) |
+| `PCFW` | UEFI PC platform (vm.pcfw, through the machine's `ext_save`/`ext_load`): RTC registers, periodic-interrupt and PM-timer phase (host times kept relative), ACPI PM block, display mode registers, fw_cfg cursor, firmware image checksum |
+| `PS2K` | the i8042 keyboard controller with its PS/2 keyboard and mouse (vm.i8042 `i8_dev`) |
+| `PCIB` | the PCI bus (vm.pci `pci_bus_snap`): CONFIG_ADDRESS, each function's 256 configuration bytes and its device model's own state (`pci_dev.snap`; NVMe: controller registers, queue pointers, MSI-X table and pending bits). A function with a register model but no `snap` makes the snapshot fail rather than lose state (today the xHCI tablet: snapshot with `--no-usb`) |
 
 The arm64 virt machine (vm.virt `vma_snapshot`, PR #54) uses the same directory layout and
 records `CONF ACCL UAR0 UAR1 RTC1 AGIN VIOn FBUF APPX`; `ACCL` is an opaque blob from the
@@ -53,6 +62,11 @@ the software CPU (`--accel auto` picks it; a mismatch is refused with a message 
 - **RAM:** a restore maps `DIR/ram` `MAP_PRIVATE` (copy-on-write), so N forks share every page
   none of them wrote. KVM accel: mapped over the slot memory. Software CPU: `sy_map_file` where the host
   can map files (Linux, macOS); on Windows hosts the file is read into the fork's own RAM.
+- **NVMe (UEFI PC):** `nv_open_cow` puts the same vm.vblk image layer (`vbk_io`, `vbk_flush`,
+  `vbk_open_cow`) under the NVMe controller, so Windows forks share the snapshot's disk too.
+  A guest reset in a fork restarts the firmware around the fork's own overlays.
+- **Clock (UEFI PC):** the RTC follows host wall time, while the guest kernel's clock goes on from
+  the snapshot moment; guests resync (Windows time service, NTP) after a restore.
 - **Disk:** `vm.vblk vbk_open_cow` opens a fork disk as a copy-on-write overlay over the read-only
   `DIR/disk.img`: reads come from the base until the guest writes a 4 KiB cluster, which is then
   copied up into the overlay (a sparse file the size of the base) and served from it. Which clusters
@@ -69,7 +83,8 @@ the software CPU (`--accel auto` picks it; a mismatch is refused with a message 
 | arm64 virt, KVM accel | ✅ PR #54 | ✅ PR #54 | `vm-kvm-arm64` nested |
 | arm64 virt, software CPU (vm.virtsoft) | ✅ this PR: `vma_accel.save/load` blob = vm.a64 architectural state + vm.gic3 + guest clock | ✅ RAM CoW (Linux hosts; read copy elsewhere), disk CoW overlay | `vm-kvm` soft-cpu-linux run-snapshot-cow arm64 |
 | arm64 virt, HVF (macOS) | planned: `hv_vcpu_get_reg/sys_reg` + `hv_gic_state` (macOS 15) into `ACCL` | same | M4 job |
-| UEFI PC (Windows guests, OVMF, NVMe) | next: PCI config, fw_cfg, ACPI PM, NVMe queues, I/O APIC records | NVMe namespace as CoW overlay | after #53 merges |
+| UEFI PC (Windows guests, OVMF, NVMe), KVM accel | ✅ #86: `PCFW` + `PCIB` records; I/O APIC and PIT in the KVM accel records | ✅ RAM CoW, NVMe disks as CoW overlays (`nv_open_cow` over vm.vblk) | `check-fw` snap, `vm-kvm` kvm-uefi run-fw-snapshot |
+| UEFI PC, software CPU | ✅ #86 (I/O APIC inside `PDCH`); Linux through OVMF: snapshot 275 ms, fork restored in 38 ms, to power-off in 2 s vs 155 s boot | ✅ same | `vm-kvm` kvm-uefi run-fw-snapshot soft |
 | x86_64 PC, WHP (Windows hosts) | planned: `WHvGetVirtualProcessorRegisters` + `WHvGetVirtualProcessorState` (LAPIC, XSAVE) | same | after #29 merges |
 | macOS / Linux guests, VZ (M4) | vm.vz `vz_save` / `vz_restore` (macOS 14+, PR #34) | planned: APFS `clonefile` of disk + state file per fork | see below |
 
