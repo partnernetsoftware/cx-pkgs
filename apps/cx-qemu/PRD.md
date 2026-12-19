@@ -106,7 +106,7 @@ PR, so this stays a description of the system as it is, not a history.
   the framebuffer into generations that every screen reader shares (screenshot mirror,
   `screen_diff`, `wait_for`, recorder: an idle screen costs no pixel read); `cqfpng.cx` is the
   screenshot encoder (the general PNG encoder stalled the vCPU 0.2 s a shot); `vmp_kick` ends the
-  vCPU's turn the moment a request or an agent reply arrives. The Linux guest agent talks over a
+  vCPU's turn the moment a request, a stream client's message or an agent reply arrives. The Linux guest agent talks over a
   virtio console port (`vm.vcon`, `/dev/vport<N>p0`: whole buffers per exit) and falls back to
   COM2. Exact and on by default on KVM
   accel; other accelerators and the soft CPU use the same code with full reads until their
