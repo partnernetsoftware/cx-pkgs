@@ -1,0 +1,572 @@
+#pragma cx module virtfw
+/* pkgs/vm/virtfw.cx -- the firmware-booted arm64 machine (vm.virtfw): what a UEFI firmware and an
+ * ACPI operating system need on top of the arm64 virt machine of vm.virt. Pure .cx.
+ *
+ * vm.virt boots a Linux kernel directly from a device tree. Windows on arm64 (and any OS booted
+ * the standard way) expects firmware: UEFI that starts at the reset address, finds its machine,
+ * loads a boot loader from a disk and hands ACPI tables on. This module adds, through the
+ * ext_mmio / ext_dt / ext_tick hooks of vma_vm:
+ *
+ *   - two 64 MiB NOR flash banks at guest address 0: bank 0 holds the firmware image (EDK2
+ *     ArmVirtQemu: AAVMF_CODE.fd / QEMU_EFI.fd; guest data, never part of cx-qemu: plan decision
+ *     D2) and is mapped as memory, bank 1 at 0x0400_0000 is the UEFI variable store, a device
+ *     that takes the Intel flash command set (read array, read status, word and buffered
+ *     program, block erase, lock) and can be kept in a host file
+ *   - the firmware-configuration device (vm.fwcfg) at 0x0902_0000, memory-mapped: the ACPI
+ *     tables and their loader script (vm.acpiarm), the CPU count, optionally a kernel, initrd and
+ *     command line for the firmware to boot without a disk, and the "etc/ramfb" file
+ *   - a display: the guest firmware's graphics driver writes a framebuffer description (address
+ *     in guest RAM, size, pixel format) into "etc/ramfb"; UEFI GOP and then the OS's basic
+ *     display driver draw there; vfw_fb_rgba reads it
+ *   - a PCI host with a memory-mapped configuration window (ECAM, 16 buses at 0x3f00_0000),
+ *     a 32-bit memory window 0x1000_0000 .. 0x3efe_ffff for BARs, an I/O window at 0x3eff_0000,
+ *     and INTA-D of slot S wired to SPI 4 + (S + pin) mod 4; devices are added by the caller
+ *     (vm.nvme)
+ *   - the device tree nodes for all of it (cfi-flash, qemu,fw-cfg-mmio, pci-host-ecam-generic),
+ *     which is how the firmware finds the machine; the OS gets ACPI.
+ *
+ * The flash command set is the one EDK2's VirtNorFlashDxe drives (BSD-2-Clause-Patent source read
+ * for the register use) as the Intel StrataFlash data sheet defines it; the configuration window
+ * is the PCI Express ECAM layout (PCI Firmware Specification 3.2); "etc/ramfb" is the layout in
+ * EDK2's QemuRamfbDxe. No QEMU code (cx-qemu plan 7.5).
+ *
+ *   int  vfw_create(vfw_fw *fw, vma_vm *m, const unsigned char *rom, long rom_n)
+ *   int  vfw_vars(vfw_fw *fw, const char *path)              keep the variable store in PATH
+ *   int  vfw_add_pci(vfw_fw *fw, pci_dev *d, int slot)       a device at 00:SLOT.0 (slot >= 1)
+ *   void vfw_pci_irq(vfw_fw *fw, pci_dev *d, int level)      drive the device's INTA line
+ *   int  vfw_set_kernel(vfw_fw *fw, kernel, kn, initrd, in, cmdline)   firmware boots this EFI image
+ *   int  vfw_start(vfw_fw *fw)                               publish tables, point the vCPU at the firmware
+ *   int  vfw_fb_info(vfw_fw *fw, uint32_t *w, uint32_t *h)   1 when the guest has set a framebuffer
+ *   int  vfw_fb_rgba(vfw_fw *fw, unsigned char *dst)
+ *   unsigned char *vfw_mem(vfw_fw *fw, uint64_t gpa, uint64_t n)       guest RAM for device models
+ *   void vfw_destroy(vfw_fw *fw)
+ * Then run the machine with vma_run (vm.virt). */
+#pragma cx use vm.virt
+#pragma cx use vm.fdt
+#pragma cx use vm.pci
+#pragma cx use vm.fwcfg
+#pragma cx use vm.acpi
+#pragma cx use vm.acpiarm
+#pragma cx use sys.mem
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use mem.heap
+
+enum { VFW_ROM_SLOT = 1, VFW_VARS_SLOT = 3, VFW_FLASH_BLOCK = 0x40000, VFW_SPI_PCI = 4, VFW_BUS_HI = 15 };
+#define VFW_FLASH_N 0x04000000ULL
+#define VFW_FLASH1 0x04000000ULL
+#define VFW_FWCFG 0x09020000ULL
+#define VFW_PCI_MEM_LO 0x10000000ULL
+#define VFW_PCI_MEM_HI 0x3efeffffULL
+#define VFW_PCI_PIO 0x3eff0000ULL
+#define VFW_ECAM 0x3f000000ULL
+#define VFW_ECAM_N 0x01000000ULL
+
+/* flash bank 1: what a read returns, and what the next write means */
+enum { VFW_FM_ARRAY = 0, VFW_FM_STATUS = 1, VFW_FM_ID = 2 };
+enum { VFW_FP_NONE = 0, VFW_FP_WORD, VFW_FP_COUNT, VFW_FP_DATA, VFW_FP_CONFIRM, VFW_FP_ERASE, VFW_FP_LOCK };
+
+typedef struct vfw_fw {
+    vma_vm *m;
+    unsigned char *rom;        /* bank 0, VFW_FLASH_N bytes, mapped at guest 0 */
+    unsigned char *vars;       /* bank 1 contents */
+    int f_mode, f_pend;
+    int vars_mapped;           /* bank 1 is mapped read-only into the guest (accelerators, array mode) */
+    long f_left;               /* words still expected in a buffered program */
+    int vars_fd;               /* -1: not kept */
+    int vars_whole;            /* the file holds all of the bank */
+    long vars_lo, vars_hi;     /* changed byte range not yet written to the file; lo > hi = none */
+    long vars_writes;
+    fwc_dev cfg;
+    pci_bus bus;
+    pci_dev host;
+    unsigned char irq_lvl[32]; /* INTA level per slot */
+    ac_out acpi;
+    unsigned char ncpu[2];
+    unsigned char ramfb[28];
+    uint64_t fb_addr;
+    uint32_t fb_w, fb_h, fb_stride, fb_fourcc;
+    unsigned char k_kernel_n[4], k_initrd_n[4], k_cmd_n[4], k_setup_n[4];
+    char k_cmd[2048];
+    int started;
+} vfw_fw;
+
+static uint32_t vfw_be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void vfw_le32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+/* guest-physical [GPA, GPA+N) of RAM as a host pointer, or 0 */
+unsigned char *vfw_mem(vfw_fw *fw, uint64_t gpa, uint64_t n) {
+    vma_vm *m = fw->m;
+    if (gpa < VMA_RAM || gpa + n < gpa) return 0;
+    if (gpa - VMA_RAM + n > (uint64_t)m->ram_n) return 0;
+    return m->ram + (gpa - VMA_RAM);
+}
+
+static unsigned char *vfw_cfg_mem(void *ud, uint64_t gpa, uint64_t n) { return vfw_mem((vfw_fw *)ud, gpa, n); }
+
+/* the guest wrote "etc/ramfb": address (8), fourcc, flags, width, height, stride, big-endian */
+static int vfw_cfg_write(void *ud, int key, long off, const unsigned char *p, long n) {
+    vfw_fw *fw = (vfw_fw *)ud;
+    uint64_t addr, bytes;
+    uint32_t w, h, stride;
+    (void)key;
+    if (off != 0 || n != 28) return -EINVAL;
+    memcpy(fw->ramfb, p, 28);
+    addr = ((uint64_t)vfw_be32(p) << 32) | vfw_be32(p + 4);
+    w = vfw_be32(p + 16);
+    h = vfw_be32(p + 20);
+    stride = vfw_be32(p + 24);
+    if (!stride) stride = w * 4;
+    bytes = (uint64_t)stride * h;
+    if (!w || !h || w > 8192 || h > 8192 || stride < w * 4 || !vfw_mem(fw, addr, bytes)) {
+        fw->fb_w = fw->fb_h = 0; /* not a framebuffer we can show */
+        return 0;
+    }
+    fw->fb_addr = addr;
+    fw->fb_fourcc = vfw_be32(p + 8);
+    fw->fb_w = w;
+    fw->fb_h = h;
+    fw->fb_stride = stride;
+    return 0;
+}
+
+/* 1 and the size when the guest has set a framebuffer, else 0. */
+int vfw_fb_info(vfw_fw *fw, uint32_t *w, uint32_t *h) {
+    if (!fw || !fw->fb_w) return 0;
+    if (w) *w = fw->fb_w;
+    if (h) *h = fw->fb_h;
+    return 1;
+}
+
+/* The framebuffer as RGBA8 rows (fb_w * fb_h * 4 bytes). 0 or -ENODEV when there is none. */
+int vfw_fb_rgba(vfw_fw *fw, unsigned char *dst) {
+    const unsigned char *src;
+    uint32_t x, y;
+    if (!fw || !dst) return -EINVAL;
+    if (!fw->fb_w) return -ENODEV;
+    src = vfw_mem(fw, fw->fb_addr, (uint64_t)fw->fb_stride * fw->fb_h);
+    if (!src) return -ENODEV;
+    for (y = 0; y < fw->fb_h; y++) {
+        const unsigned char *s = src + (long)y * fw->fb_stride;
+        unsigned char *d = dst + (long)y * fw->fb_w * 4;
+        for (x = 0; x < fw->fb_w; x++) { /* XRGB8888 little-endian: B G R X */
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+            s += 4;
+            d += 4;
+        }
+    }
+    return 0;
+}
+
+/* ---- flash bank 1: the variable store ---- */
+
+static void vfw_vars_touch(vfw_fw *fw, long lo, long hi) {
+    if (hi > (long)VFW_FLASH_N) hi = (long)VFW_FLASH_N;
+    if (lo < fw->vars_lo) fw->vars_lo = lo;
+    if (hi > fw->vars_hi) fw->vars_hi = hi;
+    fw->vars_writes++;
+}
+
+static void vfw_flash_program(vfw_fw *fw, uint64_t off, const unsigned char *d, int len) {
+    int k;
+    for (k = 0; k < len && off + (uint64_t)k < VFW_FLASH_N; k++) fw->vars[off + k] &= d[k]; /* programming clears bits */
+    vfw_vars_touch(fw, (long)off, (long)off + len);
+}
+
+/* On an accelerator the bank is guest memory (read-only) while it is in array mode with no
+   command under way, and unmapped otherwise, so that status reads reach the model. */
+static void vfw_vars_map(vfw_fw *fw) {
+    vma_accel *ax = fw->m->ax;
+    int want = fw->f_mode == VFW_FM_ARRAY && fw->f_pend == VFW_FP_NONE;
+    if (!ax->rom || want == fw->vars_mapped) return;
+    if (ax->rom(ax->ud, VFW_VARS_SLOT, VFW_FLASH1, fw->vars, VFW_FLASH_N, want) == 0) fw->vars_mapped = want;
+}
+
+static void vfw_flash_cmd(vfw_fw *fw, uint64_t off, unsigned char *d, int len);
+
+static void vfw_flash(vfw_fw *fw, uint64_t off, unsigned char *d, int len, int wr) {
+    int k;
+    if (wr) {
+        vfw_flash_cmd(fw, off, d, len);
+        vfw_vars_map(fw);
+        return;
+    }
+    {
+        if (fw->f_mode == VFW_FM_ARRAY) {
+            for (k = 0; k < len; k++) d[k] = off + (uint64_t)k < VFW_FLASH_N ? fw->vars[off + k] : 0xff;
+        } else if (fw->f_mode == VFW_FM_STATUS) {
+            /* ready, no error; the same in both halves of the 32-bit bank word */
+            for (k = 0; k < len; k++) d[k] = ((off + (uint64_t)k) & 1) ? 0 : 0x80;
+        } else {
+            memset(d, 0, (size_t)len);
+        }
+        return;
+    }
+}
+
+static void vfw_flash_cmd(vfw_fw *fw, uint64_t off, unsigned char *d, int len) {
+    int cmd = d[0];
+    switch (fw->f_pend) {
+    case VFW_FP_WORD:
+        vfw_flash_program(fw, off, d, len);
+        fw->f_pend = VFW_FP_NONE;
+        fw->f_mode = VFW_FM_STATUS;
+        return;
+    case VFW_FP_COUNT:
+        fw->f_left = (long)(d[0] | (len > 1 ? d[1] << 8 : 0)) + 1;
+        fw->f_pend = VFW_FP_DATA;
+        return;
+    case VFW_FP_DATA:
+        vfw_flash_program(fw, off, d, len);
+        if (--fw->f_left <= 0) fw->f_pend = VFW_FP_CONFIRM;
+        return;
+    case VFW_FP_CONFIRM:
+        fw->f_pend = VFW_FP_NONE;
+        fw->f_mode = VFW_FM_STATUS;
+        return;
+    case VFW_FP_ERASE:
+        if (cmd == 0xd0) {
+            uint64_t blk = off & ~(uint64_t)(VFW_FLASH_BLOCK - 1);
+            if (blk < VFW_FLASH_N) {
+                memset(fw->vars + blk, 0xff, VFW_FLASH_BLOCK);
+                vfw_vars_touch(fw, (long)blk, (long)blk + VFW_FLASH_BLOCK);
+            }
+        }
+        fw->f_pend = VFW_FP_NONE;
+        fw->f_mode = VFW_FM_STATUS;
+        return;
+    case VFW_FP_LOCK:
+        fw->f_pend = VFW_FP_NONE;
+        fw->f_mode = VFW_FM_STATUS;
+        return;
+    default: break;
+    }
+    switch (cmd) {
+    case 0xff: fw->f_mode = VFW_FM_ARRAY; break;
+    case 0x70: fw->f_mode = VFW_FM_STATUS; break;
+    case 0x50: break; /* clear status: there are no error bits */
+    case 0x90: case 0x98: fw->f_mode = VFW_FM_ID; break;
+    case 0x40: case 0x10: fw->f_pend = VFW_FP_WORD; fw->f_mode = VFW_FM_STATUS; break;
+    case 0xe8: fw->f_pend = VFW_FP_COUNT; fw->f_mode = VFW_FM_STATUS; break;
+    case 0x20: fw->f_pend = VFW_FP_ERASE; fw->f_mode = VFW_FM_STATUS; break;
+    case 0x60: fw->f_pend = VFW_FP_LOCK; fw->f_mode = VFW_FM_STATUS; break;
+    default: break;
+    }
+}
+
+/* Write the variable store back to its file when it changed. */
+static void vfw_vars_flush(vfw_fw *fw) {
+    long lo = fw->vars_lo, hi = fw->vars_hi;
+    if (lo >= hi || fw->f_pend != VFW_FP_NONE) return;
+    fw->vars_lo = (long)VFW_FLASH_N;
+    fw->vars_hi = 0;
+    if (fw->vars_fd < 0) return;
+    if (!fw->vars_whole) { /* first change: the file gets the whole bank once */
+        lo = 0;
+        hi = (long)VFW_FLASH_N;
+        fw->vars_whole = 1;
+    }
+    if (sy_lseek(fw->vars_fd, lo, SEEK_SET) < 0) return;
+    sy_write_all(fw->vars_fd, fw->vars + lo, hi - lo);
+}
+
+/* Keep the variable store in PATH: its bytes are loaded now (a missing file starts erased; a
+   distribution's AAVMF_VARS.fd copy works as a start) and changes are written back. Before
+   vfw_start. 0 or -errno. */
+int vfw_vars(vfw_fw *fw, const char *path) {
+    long size, got = 0, k;
+    int fd;
+    if (!fw || !path || fw->started || fw->vars_fd >= 0) return -EINVAL;
+    fd = sy_open(path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) return fd;
+    size = sy_lseek(fd, 0, SEEK_END);
+    if (size < 0 || size > (long)VFW_FLASH_N || sy_lseek(fd, 0, SEEK_SET) < 0) {
+        sy_close(fd);
+        return size < 0 ? (int)size : -EFBIG;
+    }
+    while (got < size && (k = sy_read(fd, fw->vars + got, size - got)) > 0) got += k;
+    if (got != size) {
+        sy_close(fd);
+        return -EIO;
+    }
+    fw->vars_fd = fd;
+    fw->vars_whole = size == (long)VFW_FLASH_N;
+    return 0;
+}
+
+/* ---- PCI ---- */
+
+static void vfw_ecam(vfw_fw *fw, uint64_t off, unsigned char *d, int len, int wr) {
+    uint32_t addr = (uint32_t)((off >> 20) << 16) | (uint32_t)(((off >> 12) & 0xff) << 8);
+    int reg = (int)(off & 0xfff), k;
+    uint32_t v = 0;
+    if (len > 4 || reg + len > 256) {
+        /* past the conventional header: no extended capabilities (present functions read 0) */
+        if (!wr) memset(d, pci_cfg_read(&fw->bus, addr, 0, 2) == 0xffff ? 0xff : 0, (size_t)len);
+        return;
+    }
+    if (wr) {
+        for (k = 0; k < len; k++) v |= (uint32_t)d[k] << (8 * k);
+        pci_cfg_write(&fw->bus, addr, reg, len, v);
+    } else {
+        v = pci_cfg_read(&fw->bus, addr, reg, len);
+        for (k = 0; k < len; k++) d[k] = (unsigned char)(v >> (8 * k));
+    }
+}
+
+/* Put D on the bus at 00:SLOT.0 (1 .. 31); its INTA goes to SPI 4 + SLOT mod 4. */
+int vfw_add_pci(vfw_fw *fw, pci_dev *d, int slot) {
+    if (!fw || !d || slot < 1 || slot > 31) return -EINVAL;
+    d->cfg[PCI_INTPIN] = 1;
+    return pci_bus_add(&fw->bus, d, slot, 0);
+}
+
+/* Drive D's INTA line. The four SPIs are shared: a line is high while any device on it asserts. */
+void vfw_pci_irq(vfw_fw *fw, pci_dev *d, int level) {
+    int slot, line, i, any = 0;
+    if (!fw || !d) return;
+    slot = (d->devfn >> 3) & 31;
+    line = slot & 3;
+    fw->irq_lvl[slot] = (unsigned char)(level != 0);
+    for (i = line; i < 32; i += 4) any |= fw->irq_lvl[i];
+    fw->m->ax->spi(fw->m->ax->ud, VFW_SPI_PCI + line, any);
+}
+
+/* ---- machine hooks ---- */
+
+static int vfw_mmio(void *ud, uint64_t a, unsigned char *d, int len, int wr) {
+    vfw_fw *fw = (vfw_fw *)ud;
+    if (a >= VFW_FLASH1 && a < VFW_FLASH1 + VFW_FLASH_N) {
+        vfw_flash(fw, a - VFW_FLASH1, d, len, wr);
+        return 1;
+    }
+    if (a >= VFW_FWCFG && a < VFW_FWCFG + 0x18) {
+        fwc_mmio(&fw->cfg, (uint32_t)(a - VFW_FWCFG), len, wr, d);
+        return 1;
+    }
+    if (a >= VFW_ECAM && a < VFW_ECAM + VFW_ECAM_N) {
+        vfw_ecam(fw, a - VFW_ECAM, d, len, wr);
+        return 1;
+    }
+    if (a >= VFW_PCI_MEM_LO && a <= VFW_PCI_MEM_HI) {
+        if (!pci_mmio(&fw->bus, a, len, wr, d) && !wr) memset(d, 0xff, (size_t)len);
+        return 1;
+    }
+    if (a >= VFW_PCI_PIO && a < VFW_PCI_PIO + 0x10000) {
+        if (!wr) memset(d, 0xff, (size_t)len); /* no device has I/O ports */
+        return 1;
+    }
+    if (a < VFW_FLASH_N) { /* bank 0 is memory; a write to it is dropped */
+        if (!wr) memset(d, 0xff, (size_t)len);
+        return 1;
+    }
+    return 0;
+}
+
+static void vfw_c64(uint32_t *c, uint64_t a, uint64_t n) {
+    c[0] = (uint32_t)(a >> 32);
+    c[1] = (uint32_t)a;
+    c[2] = (uint32_t)(n >> 32);
+    c[3] = (uint32_t)n;
+}
+
+static void vfw_dt(void *ud, vfd_tree *t) {
+    static unsigned char vfw_map[16 * 8 * 4];
+    uint32_t c[24];
+    int dev, pin, k, at = 0;
+    (void)ud;
+
+    vfd_begin(t, "flash@0");
+    vfd_prop_str(t, "compatible", "cfi-flash");
+    vfw_c64(c, 0, VFW_FLASH_N);
+    vfw_c64(c + 4, VFW_FLASH1, VFW_FLASH_N);
+    vfd_prop_cells(t, "reg", c, 8);
+    vfd_prop_u32(t, "bank-width", 4);
+    vfd_end(t);
+
+    vfd_begin(t, "fw-cfg@9020000");
+    vfd_prop_str(t, "compatible", "qemu,fw-cfg-mmio");
+    vfw_c64(c, VFW_FWCFG, 0x18);
+    vfd_prop_cells(t, "reg", c, 4);
+    vfd_prop_empty(t, "dma-coherent");
+    vfd_end(t);
+
+    vfd_begin(t, "pcie@10000000");
+    vfd_prop_str(t, "compatible", "pci-host-ecam-generic");
+    vfd_prop_str(t, "device_type", "pci");
+    vfd_prop_u32(t, "#address-cells", 3);
+    vfd_prop_u32(t, "#size-cells", 2);
+    vfd_prop_u32(t, "#interrupt-cells", 1);
+    vfd_prop_u32(t, "linux,pci-domain", 0);
+    c[0] = 0;
+    c[1] = VFW_BUS_HI;
+    vfd_prop_cells(t, "bus-range", c, 2);
+    vfw_c64(c, VFW_ECAM, VFW_ECAM_N);
+    vfd_prop_cells(t, "reg", c, 4);
+    vfd_prop_empty(t, "dma-coherent");
+    /* ranges: I/O 0 .. 0xffff at VFW_PCI_PIO; 32-bit memory, identity */
+    c[0] = 0x01000000; c[1] = 0; c[2] = 0;
+    c[3] = 0; c[4] = (uint32_t)VFW_PCI_PIO;
+    c[5] = 0; c[6] = 0x10000;
+    c[7] = 0x02000000; c[8] = 0; c[9] = (uint32_t)VFW_PCI_MEM_LO;
+    c[10] = 0; c[11] = (uint32_t)VFW_PCI_MEM_LO;
+    c[12] = 0; c[13] = (uint32_t)(VFW_PCI_MEM_HI - VFW_PCI_MEM_LO + 1);
+    vfd_prop_cells(t, "ranges", c, 14);
+    c[0] = 0x1800; c[1] = 0; c[2] = 0; c[3] = 7;
+    vfd_prop_cells(t, "interrupt-map-mask", c, 4);
+    for (dev = 0; dev < 4; dev++) {
+        for (pin = 0; pin < 4; pin++) {
+            c[0] = (uint32_t)dev << 11;
+            c[1] = 0;
+            c[2] = 0;
+            c[3] = (uint32_t)pin + 1;
+            c[4] = 1; /* the GIC's phandle (vm.virt) */
+            c[5] = 0;
+            c[6] = (uint32_t)(VFW_SPI_PCI + ((dev + pin) & 3));
+            c[7] = 4;
+            for (k = 0; k < 8; k++) vfd_put32(vfw_map + (at++) * 4, c[k]);
+        }
+    }
+    vfd_prop(t, "interrupt-map", vfw_map, 4L * at);
+    vfd_end(t);
+}
+
+static void vfw_tick(void *ud) { vfw_vars_flush((vfw_fw *)ud); }
+
+/* Layer the firmware platform on M (created, nothing booted): ROM is the firmware image (at most
+   64 MiB; copied). 0 or -errno. */
+int vfw_create(vfw_fw *fw, vma_vm *m, const unsigned char *rom, long rom_n) {
+    void *p = 0, *q = 0;
+    int r;
+    if (!fw || !m || !m->ax || !rom || rom_n < 4096 || rom_n > (long)VFW_FLASH_N) return -EINVAL;
+    memset(fw, 0, sizeof *fw);
+    fw->vars_fd = -1;
+    fw->vars_lo = (long)VFW_FLASH_N;
+    fw->m = m;
+    r = sy_map_none(&p, (long)VFW_FLASH_N);
+    if (r == 0) r = sy_protect_rw(p, (long)VFW_FLASH_N);
+    if (r == 0) r = sy_map_none(&q, (long)VFW_FLASH_N);
+    if (r == 0) r = sy_protect_rw(q, (long)VFW_FLASH_N);
+    if (r < 0) {
+        if (p) sy_unmap(p, (long)VFW_FLASH_N);
+        if (q) sy_unmap(q, (long)VFW_FLASH_N);
+        return r;
+    }
+    fw->rom = (unsigned char *)p;
+    fw->vars = (unsigned char *)q;
+    memcpy(fw->rom, rom, (size_t)rom_n);
+    memset(fw->vars, 0xff, (size_t)VFW_FLASH_N);
+    r = m->ax->rom ? m->ax->rom(m->ax->ud, VFW_ROM_SLOT, 0, fw->rom, VFW_FLASH_N, 1)
+                   : m->ax->map(m->ax->ud, VFW_ROM_SLOT, 0, fw->rom, VFW_FLASH_N, 0);
+    if (r < 0) {
+        sy_unmap(fw->rom, (long)VFW_FLASH_N);
+        sy_unmap(fw->vars, (long)VFW_FLASH_N);
+        fw->rom = fw->vars = 0;
+        return r;
+    }
+    fwc_init(&fw->cfg);
+    fw->cfg.ud = fw;
+    fw->cfg.mem = vfw_cfg_mem;
+    fw->cfg.on_write = vfw_cfg_write;
+    pci_bus_init(&fw->bus);
+    pci_dev_init(&fw->host, 0x1234, 0x0008, 0x060000, 0);
+    pci_bus_add(&fw->bus, &fw->host, 0, 0);
+    m->ext_ud = fw;
+    m->ext_mmio = vfw_mmio;
+    m->ext_dt = vfw_dt;
+    m->ext_tick = vfw_tick;
+    vfw_vars_map(fw);
+    return 0;
+}
+
+/* Hand the firmware an EFI image to boot instead of a disk: KERNEL is an arm64 Linux Image with
+   the EFI stub (uncompressed), kept by reference with INITRD until the machine is destroyed. */
+int vfw_set_kernel(vfw_fw *fw, const unsigned char *kernel, long kn, const unsigned char *initrd, long in,
+                   const char *cmdline) {
+    int r;
+    if (!fw || !kernel || kn < 1024 || fw->started) return -EINVAL;
+    if (kernel[0] != 'M' || kernel[1] != 'Z') return -ENOEXEC;
+    snprintf(fw->k_cmd, sizeof fw->k_cmd, "%s", cmdline ? cmdline : "");
+    vfw_le32(fw->k_setup_n, 0);
+    vfw_le32(fw->k_kernel_n, (uint32_t)kn);
+    vfw_le32(fw->k_initrd_n, (uint32_t)(initrd ? in : 0));
+    vfw_le32(fw->k_cmd_n, (uint32_t)strlen(fw->k_cmd) + 1);
+    r = fwc_add_item(&fw->cfg, FWC_SETUP_SIZE, fw->k_setup_n, 4);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_KERNEL_SIZE, fw->k_kernel_n, 4);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_KERNEL_DATA, kernel, kn);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_INITRD_SIZE, fw->k_initrd_n, 4);
+    if (r == 0 && initrd && in > 0) r = fwc_add_item(&fw->cfg, FWC_INITRD_DATA, initrd, in);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_CMDLINE_SIZE, fw->k_cmd_n, 4);
+    if (r == 0) r = fwc_add_item(&fw->cfg, FWC_CMDLINE_DATA, fw->k_cmd, (long)strlen(fw->k_cmd) + 1);
+    return r;
+}
+
+/* Publish the ACPI tables and the display file, put the device tree in RAM and point the vCPU
+   at the firmware. 0 or -errno. */
+int vfw_start(vfw_fw *fw) {
+    aca_cfg c;
+    int r;
+    if (!fw || !fw->m || fw->started) return -EINVAL;
+    memset(&c, 0, sizeof c);
+    c.ncpu = 1;
+    c.gicd = VMA_GICD;
+    c.gicr = VMA_GICR;
+    c.gicr_n = 0x20000;
+    c.uart0 = VMA_UART0;
+    c.uart0_gsi = 32 + VMA_SPI_UART0;
+    c.uart1 = VMA_UART1;
+    c.uart1_gsi = 32 + VMA_SPI_UART1;
+    c.fwcfg = VFW_FWCFG;
+    c.ecam = VFW_ECAM;
+    c.bus_hi = VFW_BUS_HI;
+    c.mem32_lo = (uint32_t)VFW_PCI_MEM_LO;
+    c.mem32_hi = (uint32_t)VFW_PCI_MEM_HI;
+    c.pio = VFW_PCI_PIO;
+    c.pci_gsi = 32 + VFW_SPI_PCI;
+    c.timer_sec = 29;
+    c.timer_phys = 30;
+    c.timer_virt = 27;
+    c.timer_hyp = 26;
+    r = aca_build(&c, &fw->acpi);
+    if (r < 0) return r;
+    fw->ncpu[0] = 1;
+    r = fwc_add_item(&fw->cfg, FWC_NB_CPUS, fw->ncpu, 2);
+    if (r == 0) r = fwc_add_file(&fw->cfg, AC_F_TABLES, fw->acpi.tables, fw->acpi.tables_n);
+    if (r >= 0) r = fwc_add_file(&fw->cfg, AC_F_RSDP, fw->acpi.rsdp, 36);
+    if (r >= 0) r = fwc_add_file(&fw->cfg, AC_F_LOADER, fw->acpi.loader, fw->acpi.loader_n);
+    if (r >= 0) r = fwc_add_file(&fw->cfg, "etc/ramfb", fw->ramfb, 28);
+    if (r < 0) return r;
+    r = vma_boot_fw(fw->m);
+    if (r < 0) return r;
+    fw->started = 1;
+    return 0;
+}
+
+/* Flush the variable store and release the platform (the machine itself: vma_destroy). */
+void vfw_destroy(vfw_fw *fw) {
+    if (!fw) return;
+    fw->f_pend = VFW_FP_NONE;
+    vfw_vars_flush(fw);
+    if (fw->vars_fd >= 0) sy_close(fw->vars_fd);
+    fw->vars_fd = -1;
+    if (fw->m) {
+        fw->m->ext_mmio = 0;
+        fw->m->ext_dt = 0;
+        fw->m->ext_tick = 0;
+    }
+    if (fw->rom) sy_unmap(fw->rom, (long)VFW_FLASH_N);
+    if (fw->vars) sy_unmap(fw->vars, (long)VFW_FLASH_N);
+    fw->rom = fw->vars = 0;
+    ac_free(&fw->acpi);
+}
