@@ -11,6 +11,12 @@
 #define HAVE_STDINT_H 1
 /* macOS: cx serves no <malloc/malloc.h>, so SQLite uses its portable allocator, not the zone one. */
 #define SQLITE_WITHOUT_ZONEMALLOC 1
+/* Windows: Windows Tape has no calendar runtime for localtime until cx v0.5.140 (CXM-tape-no-runtime;
+   cc, company-dev-hub#9 comment 7864063670). Without it SQLite's 'localtime' date modifier is
+   unavailable. expires: cx v0.5.140 -- remove this define in the change that bumps the pin to .140. */
+#ifdef _WIN32
+#define SQLITE_OMIT_LOCALTIME 1
+#endif
 /* macOS: this build uses none of SQLite's Apple paths (the stdio VFS stands in for os_unix, the
    portable allocator for zone malloc), so the amalgamation is read as a plain POSIX unit and
    <TargetConditionals.h> and <sys/sysctl.h> are not needed either. The #undef takes effect from
