@@ -378,5 +378,5 @@ subcommands (other threads; the argv is checked, not the VM).
   or ref is unset (fail closed) and `pull_request*` events stay refused whatever the ref. The
   guest image must carry the new `cxq-fork-guard` (an older guard refuses a policy with these lines).
 - `pf/` holds a draft pf anchor that fences the VZ NAT subnet (GitHub 443 and DNS only; not the
-  host, RFC1918 or the tailnet), a GitHub range refresher, a guest-side canary and the one-time
+  host, RFC1918 or the tailnet), `cxq-runner github-ranges` (writes GitHub's IPv4 ranges for the pf table), a guest-side canary (`pf/cxq-canary.cx`) and the one-time
   root step (`pf/INSTALL.md`). It is not applied yet; the canary decides when it is.
