@@ -106,7 +106,9 @@ PR, so this stays a description of the system as it is, not a history.
   the framebuffer into generations that every screen reader shares (screenshot mirror,
   `screen_diff`, `wait_for`, recorder: an idle screen costs no pixel read); `cqfpng.cx` is the
   screenshot encoder (the general PNG encoder stalled the vCPU 0.2 s a shot); `vmp_kick` ends the
-  vCPU's turn the moment a request or an agent reply arrives. Exact and on by default on KVM
+  vCPU's turn the moment a request or an agent reply arrives. The Linux guest agent talks over a
+  virtio console port (`vm.vcon`, `/dev/vport<N>p0`: whole buffers per exit) and falls back to
+  COM2. Exact and on by default on KVM
   accel; other accelerators and the soft CPU use the same code with full reads until their
   write logs are proven exact. `tests/bench-control.cx` measures every tool from the agent side.
 - **Guest agents** (same JSON-lines protocol): `cxqga` Linux (AT-SPI over `pkgs/dbus`, XTEST
@@ -176,6 +178,7 @@ here is ambiguous, write the qualified form (for example never a bare "KVM").
 | mirror | the server's RGBA copy of the screen, kept current by re-reading only written rows |
 | kick | ending the vCPU's turn early so the host can act (`vmp_kick`; SIGIO + `kvm_run.immediate_exit` on KVM accel) |
 | turn | one stretch of guest execution between two looks at host work (requests, input, waits) |
+| agent port | the virtio console port (`vm.vcon`, multiport, not a console) that carries the guest agent protocol; `/dev/vport<N>p0` in a Linux guest |
 | VMI | virtual machine introspection: reading guest OS structures from guest memory, without an agent |
 
 **Machines, firmware, devices**
@@ -289,7 +292,7 @@ Columns are the **guest** the job or the agent runs in. Which host runs which gu
 | KVM control (keyboard/video/mouse) | ✅ framebuffer, virtio input ([#15], [#19]) | ✅ MCP on arm64, smoke 22/22 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 UEFI PC: PS/2 keyboard + mouse, USB xHCI absolute tablet, `cx-qemu fw --mcp`; Linux-through-OVMF input e2e 18/18 + PS/2-only 17/17 on KVM accel and soft CPU (job kvm-fw-input); Windows 11 image on KVM accel driven end to end 12/12 (agent 307 s, notepad found via UIA, click by USB tablet, typing by PS/2 read back; dispatch job win-input, run 50316118285) ([#58]) | ⬜ | 🟡 VZ screen + keyboard/pointer via Apple VNC, cmd shortcuts ([#34]) | 🟡 same VM as macOS arm64 |
 | Accessibility tree | ✅ AT-SPI ([#15], [#19]) | 🟡 cxqga builds for arm64 ([#43]); a11y untested there | 🟡 UIA agent 24/24 on the hosted runner ([#17], [win-guest-agent][wga]); in a VM only under Hyper-V ([#40]) | 🟡 UIA agent 24/24 on hosted windows-11-arm ([#17]); not in a VM | 🟡 AX agent in the VM: tree, find, invoke, set_value/get_value on TextEdit; Accessibility granted with no owner input; schema check covers qax ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
 | Computer-use v2 (Unicode, clipboard, drag, recording) | ✅ desktop e2e on KVM accel ([#30]; kvm desktop A1 in [vm-kvm][vmkvm]) | 🟡 v1 tools green on arm64; v2 tools not exercised there yet ([#30], [#43]) | 🟡 agent clipboard/Unicode/paste green on main ([win-guest-agent][wga]); MCP tools in a Windows VM on the UEFI PC (`cx-qemu fw --mcp`): status, screenshot, a11y_tree/find, spawn, click, type green on KVM accel (win-input, [#58]); v2 extras not yet run in the VM | 🟡 agent green on main on windows-11-arm ([win-guest-agent][wga]); no VM yet | 🟡 all v2 tools in the VM: Chinese/emoji typing and paste (CGEvent Unicode), clipboard round trip, drag, holds, key_down/up, screen_diff, screen_stable, recording ([#34], manual run 2026-12-18) | 🟡 same VM as macOS arm64 |
-| Control fast path (below the guest OS) | 🟡 F1-F3 on KVM accel: fast screenshot encoder, dirty-page log for screenshot / `screen_diff` / `wait_for`, event-driven turns; mirror check and `bench-control` in the kvm desktop job ([FASTPATH.md](FASTPATH.md)) | ⬜ encoder only (shared code); dirty log and kicks not wired to `vm.virt` | ⬜ | ⬜ | ⬜ | ⬜ |
+| Control fast path (below the guest OS) | 🟡 F1-F3 on KVM accel: fast screenshot encoder, dirty-page log for screenshot / `screen_diff` / `wait_for`, event-driven turns; F4 guest agent over a virtio console port (`vm.vcon`, any accelerator); mirror check and `bench-control` in the kvm desktop job ([FASTPATH.md](FASTPATH.md)) | ⬜ encoder only (shared code); dirty log and kicks not wired to `vm.virt` | ⬜ | ⬜ | ⬜ | ⬜ |
 | Monitors: plug, unplug, resize (virtio-gpu) | 🟡 `--gpu N`, `displays` / `set_display`, e2e on KVM accel ([#52]) | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
 | Low-latency agent stream (CXQS push) | 🟡 `mcp --stream`, frames + input over unix/tcp ([#52]) | ⬜ | ⬜ | ⬜ | ⬜ | ⬜ |
 | VNC / web viewer | ✅ `--vnc` / `--web` ([#18], [#20]) | ✅ `--vnc` / `--web` on arm64, smoke 10/10 nested ([#43], [vm-kvm-arm64][vka]) | 🟡 `cx-qemu fw --vnc` / `--web` ([#58]) | ⬜ | 🟡 Apple VNC + Screen Sharing ([#34]) | 🟡 same VM as macOS arm64 |
