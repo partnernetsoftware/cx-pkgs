@@ -1,0 +1,526 @@
+/* apps/progfuzz/progfuzz.cx -- differential fuzzer for whole programs built by cx.
+ *
+ *   progfuzz gen sql --seed N                         print case N of the SQL generator
+ *   progfuzz run --gen sql --ref EXE --test EXE --dir DIR [--seed S] [--start K] [--cases N]
+ *                [--time-ms T] [--keep N]
+ *   progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
+ *
+ * Why: the unit tests of cx pin single constructs. Real programs (the SQLite amalgamation, the
+ * moltbaby corpus) reach states no single-construct test names: trailing arrays, a 300000-row
+ * insert, a UNION ALL view joined on two terms. progfuzz runs one big program twice on the same
+ * input, REF built by a trusted compiler (gcc or clang, CI only, never shipped) and TEST built
+ * by cx (--via-tape or default), and compares what each prints. Both programs read the case on
+ * stdin and print a deterministic digest (see tests/sqlite-driver.c for the SQLite one).
+ *
+ * A finding is a case where REF exits 0 and TEST ends by a signal (crash), runs out of time
+ * (hang), exits with another status (exit) or prints other output (diff). Cases where REF
+ * itself fails or hangs are skipped (counted as ref-bad): the case, not the compiler, is wrong.
+ * Case K of seed S is always the same text, so `--seed S --start K --cases 1` replays it.
+ * Findings are copied to DIR/findings/<gen>-<case>/ (case.txt, ref.out, test.out, test.err).
+ *
+ * `reduce` is ddmin over the lines of CASE: it keeps removing chunks of lines while the same
+ * kind of finding survives, and writes the smallest case it reached to MIN. The result is a
+ * minimal red test to hand to the compiler owners.
+ *
+ * Prints FINDING lines and
+ *   PROGFUZZ gen=G seed=S start=I cases=N findings=F ref-bad=B
+ * Exit: 0 without findings, 1 with findings, 2 for a usage or setup error. */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use mem.grow
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sig
+
+enum {
+    CPU_SECONDS = 20,
+    VMEM_KB = 4194304,
+    FSIZE_BLOCKS = 65536,
+    LINES_MAX = 4096
+};
+
+static void die(const char *m, const char *a) {
+    sy_eprintf("progfuzz: %s%s%s\n", m, a ? " " : "", a ? a : "");
+    sy_exit(2);
+}
+
+static long zlen(const char *s) { return tx_len(s, 1L << 40); }
+static int eq(const char *a, const char *b) { return tx_eqz(a, b); }
+static void sb_add(mg_buf *b, const void *p, long n) { if (n > 0 && mg_append(b, p, n) != 0) die("out of memory", 0); }
+static void sb_addz(mg_buf *b, const char *s) { sb_add(b, s, zlen(s)); }
+
+static void sb_f(mg_buf *b, const char *fmt, long x) {
+    char t[256];
+    cx_fmt(t, sizeof t, fmt, x);
+    sb_addz(b, t);
+}
+
+static long parse_long(const char *s) {
+    long v = 0;
+    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+    return v;
+}
+
+/* ---------------------------------------------------------------- random */
+
+static unsigned long g_rng;
+
+static unsigned long mix64(unsigned long z) {
+    z += 0x9e3779b97f4a7c15UL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9UL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebUL;
+    return z ^ (z >> 31);
+}
+
+static int rn(int n) {
+    g_rng = mix64(g_rng);
+    return n > 0 ? (int)(g_rng % (unsigned long)n) : 0;
+}
+static int chance(int percent) { return rn(100) < percent; }
+
+/* ---------------------------------------------------------------- SQL generator
+ * Tables t0..t2 (a,b,c) with mixed-type values, 0..3 views over joins (inner, left, cross),
+ * subqueries, GROUP BY, UNION ALL / UNION / EXCEPT / INTERSECT, indexes, and ORDER BY queries.
+ * Every select list is aliased a,b,c so that views and subqueries can be referenced by
+ * column name. All queries order their output, so REF and TEST must agree byte for byte. */
+
+static int g_nviews;
+
+static void sql_val(mg_buf *b) {
+    static const char *const strs[] = {"'x'", "'y'", "'z'", "'xy'", "''"};
+    static const char *const nums[] = {"0.5", "1.5", "2.0", "-1.25"};
+    int k = rn(100);
+    if (k < 15) sb_addz(b, "NULL");
+    else if (k < 60) sb_f(b, "%d", rn(10) - 3);
+    else if (k < 80) sb_addz(b, strs[rn(5)]);
+    else sb_addz(b, nums[rn(4)]);
+}
+
+static void sql_col(mg_buf *b, int nal) {
+    char t[32];
+    cx_fmt(t, sizeof t, "q%d.%c", rn(nal), 'a' + rn(3));
+    sb_addz(b, t);
+}
+
+static void sql_pred(mg_buf *b, int nal, int depth) {
+    static const char *const cmp[] = {"<", ">", "<=", ">=", "<>"};
+    int k;
+    if (depth > 0 && !chance(40)) {
+        sb_addz(b, "(");
+        sql_pred(b, nal, depth - 1);
+        sb_addz(b, chance(34) ? " or " : " and ");
+        sql_pred(b, nal, depth - 1);
+        sb_addz(b, ")");
+        return;
+    }
+    sql_col(b, nal);
+    k = rn(100);
+    if (k < 40) { sb_addz(b, "="); sql_col(b, nal); }
+    else if (k < 60) { sb_addz(b, " "); sb_addz(b, cmp[rn(5)]); sb_addz(b, " "); sql_val(b); }
+    else if (k < 70) sb_addz(b, chance(50) ? " is null" : " is not null");
+    else if (k < 80) { sb_addz(b, " in ("); sql_val(b); sb_addz(b, ","); sql_val(b); sb_addz(b, ")"); }
+    else if (k < 90) { sb_addz(b, " between "); sql_val(b); sb_addz(b, " and "); sql_val(b); }
+    else { sb_addz(b, "="); sql_val(b); }
+}
+
+static void sql_agg(mg_buf *b, int depth);
+
+/* select-core with ON clauses: built source by source so each join knows its own kind. */
+static int sql_core_sources(mg_buf *b, int depth) {
+    static const char *const joins[] = {"join", "left join", "left join", "cross join"};
+    int n = 1 + rn(3), i;
+    sb_addz(b, " from ");
+    for (i = 0; i < n; i++) {
+        int j = i > 0 ? rn(4) : 0;
+        if (i > 0) { sb_addz(b, " "); sb_addz(b, joins[j]); sb_addz(b, " "); }
+        if (g_nviews > 0 && chance(50)) sb_f(b, "v%d", rn(g_nviews));
+        else if (depth < 1 && chance(20)) { sb_addz(b, "("); sql_agg(b, depth + 1); sb_addz(b, ")"); }
+        else sb_f(b, "t%d", rn(3));
+        sb_f(b, " q%d", i);
+        if (i > 0 && j != 3) {
+            int terms = 1 + rn(3), t;
+            sb_addz(b, " on ");
+            for (t = 0; t < terms; t++) {
+                if (t) sb_addz(b, " and ");
+                sql_pred(b, i + 1, 1);
+            }
+        }
+    }
+    if (chance(60)) { sb_addz(b, " where "); sql_pred(b, n, 2); }
+    return n;
+}
+
+static void sql_core(mg_buf *b, int depth) {
+    mg_buf src;
+    int n;
+    mg_init(&src);
+    n = sql_core_sources(&src, depth);
+    sb_addz(b, "select ");
+    sql_col(b, n); sb_addz(b, " as a,");
+    sql_col(b, n); sb_addz(b, " as b,");
+    sql_col(b, n); sb_addz(b, " as c");
+    sb_add(b, src.data, src.len);
+    mg_free(&src);
+}
+
+static void sql_agg(mg_buf *b, int depth) {
+    static const char *const fn[] = {"sum", "max", "min", "total"};
+    if (chance(50)) { sql_core(b, depth); return; }
+    {
+        mg_buf src;
+        int n;
+        mg_init(&src);
+        n = sql_core_sources(&src, depth);
+        sb_addz(b, "select ");
+        sql_col(b, n); sb_addz(b, " as a,");
+        sb_addz(b, fn[rn(4)]); sb_addz(b, "("); sql_col(b, n); sb_addz(b, ") as b,count(*) as c");
+        sb_add(b, src.data, src.len);
+        sb_addz(b, " group by 1");
+        mg_free(&src);
+    }
+}
+
+static void sql_compound(mg_buf *b) {
+    static const char *const ops[] = {"union all", "union", "except", "intersect"};
+    int n = 1 + rn(3), i;
+    const char *op = ops[rn(4)];
+    for (i = 0; i < n; i++) {
+        if (i) { sb_addz(b, " "); sb_addz(b, op); sb_addz(b, " "); }
+        sb_addz(b, "select * from (");
+        sql_agg(b, 0);
+        sb_addz(b, ")");
+    }
+}
+
+static void gen_sql(mg_buf *b) {
+    int t, i, n;
+    g_nviews = 0;
+    for (t = 0; t < 3; t++) {
+        sb_f(b, "create table t%d(a,b,c);\n", t);
+        n = 2 + rn(7);
+        for (i = 0; i < n; i++) {
+            sb_f(b, "insert into t%d values(", t);
+            sql_val(b); sb_addz(b, ","); sql_val(b); sb_addz(b, ","); sql_val(b);
+            sb_addz(b, ");\n");
+        }
+    }
+    n = 1 + rn(3);
+    for (i = 0; i < n; i++) {
+        sb_f(b, "create view v%d as ", i);
+        if (chance(60)) sql_compound(b); else sql_agg(b, 0);
+        sb_addz(b, ";\n");
+        g_nviews++;
+    }
+    if (chance(50)) sb_addz(b, "create index i0 on t0(a);\n");
+    if (chance(30)) sb_addz(b, "create index i1 on t1(a,b);\n");
+    n = 4 + rn(7);
+    for (i = 0; i < n; i++) {
+        if (chance(30)) { sb_addz(b, "select * from ("); sql_core(b, 0); sb_addz(b, ") order by 1,2,3;\n"); }
+        else { sql_core(b, 0); sb_addz(b, " order by 1,2,3;\n"); }
+        if (chance(30)) { sb_addz(b, "select count(*),sum(a),max(b) from ("); sql_compound(b); sb_addz(b, ");\n"); }
+    }
+}
+
+/* ---------------------------------------------------------------- running */
+
+static char g_dir[2048], g_casedir[2300], g_ref[2048], g_test[2048];
+static int g_sigxcpu = -1, g_sigxfsz = -1;
+
+static void path_in(char *out, long cap, const char *dir, const char *name) {
+    cx_fmt(out, cap, "%s/%s", dir, name);
+}
+
+static void signal_numbers(void) {
+    char *argv[4], p[2600];
+    sy_spawn_t o;
+    sy_child_t ch;
+    sy_exit_t st;
+    unsigned char *data;
+    int64_t len;
+    path_in(p, sizeof p, g_dir, "signals.txt");
+    argv[0] = "/bin/sh";
+    argv[1] = "-c";
+    argv[2] = "n=1; while [ $n -lt 65 ]; do echo \"$n $(kill -l $n 2>/dev/null)\"; n=$((n + 1)); done > signals.txt";
+    argv[3] = 0;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.cwd = g_dir;
+    o.flags = SY_SPAWN_NO_PATH;
+    if (sy_proc_spawn(&o, &ch) < 0) die("cannot run /bin/sh", 0);
+    sy_proc_wait(&ch, &st);
+    sy_proc_close(&ch);
+    if (sy_read_file(p, &data, &len, 65536) == 0) {
+        const char *s = (const char *)data;
+        long i = 0, n = (long)len;
+        while (i < n) {
+            long e = i, sp;
+            while (e < n && s[e] != '\n') e++;
+            sp = tx_chr(s + i, e - i, ' ');
+            if (sp > 0) {
+                const char *name = s + i + sp + 1;
+                long nn = e - i - sp - 1;
+                if (nn >= 3 && tx_same(name, 3, "SIG", 3)) { name += 3; nn -= 3; }
+                if (nn == 4 && tx_same(name, 4, "XCPU", 4)) g_sigxcpu = (int)parse_long(s + i);
+                if (nn == 4 && tx_same(name, 4, "XFSZ", 4)) g_sigxfsz = (int)parse_long(s + i);
+            }
+            i = e + 1;
+        }
+        mm_free(data);
+        sy_unlink(p);
+    }
+    if (g_sigxcpu <= 0 || g_sigxfsz <= 0) die("cannot learn signal numbers from the shell", 0);
+    sy_sig_default(g_sigxfsz);
+    sy_sig_default(g_sigxcpu);
+}
+
+enum { RK_OK, RK_EXIT, RK_CRASH, RK_HANG, RK_SETUP };
+
+typedef struct { int kind, code, sig; } run_result;
+
+/* Run EXE on case.txt in the case directory; stdout goes to OUT, stderr to ERR. */
+static run_result run_prog(const char *exe, const char *out, const char *err, long time_ms) {
+    char *argv[12], wrap[512];
+    sy_spawn_t o;
+    sy_child_t ch;
+    sy_exit_t st;
+    run_result r;
+    int n = 0;
+    cx_fmt(wrap, sizeof wrap,
+           "ulimit -t %d && ulimit -v %d && ulimit -f %d || exit 126; "
+           "exec env -i PATH=/nonexistent HOME=\"$PWD\" LC_ALL=C \"$1\" <case.txt >\"$2\" 2>\"$3\"",
+           CPU_SECONDS, VMEM_KB, FSIZE_BLOCKS);
+    argv[n++] = "/bin/sh";
+    argv[n++] = "-c";
+    argv[n++] = wrap;
+    argv[n++] = "progfuzz";
+    argv[n++] = (char *)exe;
+    argv[n++] = (char *)out;
+    argv[n++] = (char *)err;
+    argv[n] = 0;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.cwd = g_casedir;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_NULL;
+    o.out_fd = SY_STDIO_NULL;
+    o.err_fd = SY_STDIO_NULL;
+    o.pgroup = -1;
+    o.deadline_ms = time_ms;
+    r.code = r.sig = 0;
+    if (sy_proc_spawn(&o, &ch) < 0) { r.kind = RK_SETUP; return r; }
+    if (sy_proc_wait(&ch, &st) < 0) { sy_proc_close(&ch); r.kind = RK_SETUP; return r; }
+    sy_proc_close(&ch);
+    r.code = st.exited ? st.code : 0;
+    r.sig = st.exited ? 0 : st.sig;
+    if (st.timed_out || r.sig == g_sigxcpu) r.kind = RK_HANG;
+    else if (r.sig) r.kind = RK_CRASH;
+    else if (r.code == 126 || r.code == 127) r.kind = RK_SETUP;
+    else r.kind = r.code ? RK_EXIT : RK_OK;
+    return r;
+}
+
+static int files_equal(const char *a, const char *b) {
+    unsigned char *x, *y;
+    int64_t xn, yn;
+    int r;
+    char pa[2600], pb[2600];
+    path_in(pa, sizeof pa, g_casedir, a);
+    path_in(pb, sizeof pb, g_casedir, b);
+    if (sy_read_file(pa, &x, &xn, 1 << 28) != 0) return 0;
+    if (sy_read_file(pb, &y, &yn, 1 << 28) != 0) { mm_free(x); return 0; }
+    r = xn == yn && (xn == 0 || tx_same((const char *)x, (long)xn, (const char *)y, (long)yn));
+    mm_free(x);
+    mm_free(y);
+    return r;
+}
+
+static void write_case(const char *data, long n) {
+    char p[2600];
+    path_in(p, sizeof p, g_casedir, "case.txt");
+    if (sy_write_file(p, n ? data : "", n, 0644) != 0) die("cannot write", p);
+}
+
+/* 0 = agree, -1 = REF is bad (case skipped), else a finding kind: 1 crash, 2 hang, 3 exit, 4 diff. */
+static int judge(const char *data, long n, long time_ms, run_result *tr) {
+    run_result rr;
+    write_case(data, n);
+    rr = run_prog(g_ref, "ref.out", "ref.err", time_ms);
+    if (rr.kind == RK_SETUP) die("cannot run the reference", g_ref);
+    if (rr.kind != RK_OK) return -1;
+    *tr = run_prog(g_test, "test.out", "test.err", time_ms);
+    if (tr->kind == RK_SETUP) die("cannot run the test program", g_test);
+    if (tr->kind == RK_CRASH) return 1;
+    if (tr->kind == RK_HANG) return 2;
+    if (tr->kind == RK_EXIT) return 3;
+    return files_equal("ref.out", "test.out") ? 0 : 4;
+}
+
+static const char *kind_name(int k) {
+    return k == 1 ? "crash" : k == 2 ? "hang" : k == 3 ? "exit" : k == 4 ? "diff" : "ok";
+}
+
+static void keep_case(const char *name, const char *data, long n) {
+    static const char *const files[] = {"ref.out", "test.out", "test.err"};
+    char dst[2600], p[2800];
+    int i;
+    cx_fmt(dst, sizeof dst, "%s/findings/%s", g_dir, name);
+    sy_mkdir_all(dst, 0755);
+    path_in(p, sizeof p, dst, "case.txt");
+    sy_write_file(p, n ? data : "", n, 0644);
+    for (i = 0; i < 3; i++) {
+        char src[2600], to[2800];
+        unsigned char *d;
+        int64_t len;
+        path_in(src, sizeof src, g_casedir, files[i]);
+        if (sy_read_file(src, &d, &len, 1 << 26) != 0) continue;
+        path_in(to, sizeof to, dst, files[i]);
+        sy_write_file(to, len ? (const char *)d : "", len, 0644);
+        mm_free(d);
+    }
+}
+
+static void setup_dirs(void) {
+    cx_fmt(g_casedir, sizeof g_casedir, "%s/case", g_dir);
+    if (sy_mkdir_all(g_casedir, 0755) < 0) die("cannot create", g_casedir);
+    signal_numbers();
+}
+
+/* ---------------------------------------------------------------- reduce (ddmin over lines) */
+
+static int g_want;   /* the finding kind the reduction must keep */
+
+static int interesting(char **ls, long *ln, long n, long skip_from, long skip_len, long time_ms) {
+    mg_buf b;
+    long i, kept = 0;
+    run_result tr;
+    int k;
+    mg_init(&b);
+    for (i = 0; i < n; i++) {
+        if (i >= skip_from && i < skip_from + skip_len) continue;
+        sb_add(&b, ls[i], ln[i]);
+        sb_addz(&b, "\n");
+        kept++;
+    }
+    k = kept > 0 ? judge((const char *)b.data, b.len, time_ms, &tr) : -1;
+    mg_free(&b);
+    return k == g_want;
+}
+
+static int do_reduce(const char *in, const char *out, long time_ms) {
+    unsigned char *data;
+    int64_t len;
+    char **ls = (char **)mm_alloc(LINES_MAX * (long)sizeof(char *));
+    long *ln = (long *)mm_alloc(LINES_MAX * (long)sizeof(long));
+    long n = 0, i, chunk;
+    run_result tr;
+    int k;
+    mg_buf b;
+    if (sy_read_file(in, &data, &len, 1 << 26) != 0) die("cannot read", in);
+    for (i = 0; i < len && n < LINES_MAX;) {
+        long e = i;
+        while (e < len && data[e] != '\n') e++;
+        if (e > i) { ls[n] = (char *)data + i; ln[n] = e - i; n++; }
+        i = e + 1;
+    }
+    {
+        mg_buf all;
+        long j;
+        mg_init(&all);
+        for (j = 0; j < n; j++) { sb_add(&all, ls[j], ln[j]); sb_addz(&all, "\n"); }
+        k = judge((const char *)all.data, all.len, time_ms, &tr);
+        mg_free(&all);
+    }
+    if (k <= 0) die("the case is not a finding (REF ok and TEST differs is required)", in);
+    g_want = k;
+    chunk = n / 2;
+    if (chunk < 1) chunk = 1;
+    while (1) {
+        int removed = 0;
+        for (i = 0; i < n;) {
+            long len_c = chunk < n - i ? chunk : n - i;
+            if (n - len_c >= 1 && interesting(ls, ln, n, i, len_c, time_ms)) {
+                long j;
+                for (j = i; j + len_c < n; j++) { ls[j] = ls[j + len_c]; ln[j] = ln[j + len_c]; }
+                n -= len_c;
+                removed = 1;
+            } else i += len_c;
+        }
+        if (chunk == 1 && !removed) break;
+        if (!removed || chunk > 1) chunk = chunk > 1 ? chunk / 2 : 1;
+    }
+    mg_init(&b);
+    for (i = 0; i < n; i++) { sb_add(&b, ls[i], ln[i]); sb_addz(&b, "\n"); }
+    if (sy_write_file(out, b.data, b.len, 0644) != 0) die("cannot write", out);
+    sy_printf("PROGFUZZ-REDUCE kind=%s lines=%ld\n", kind_name(g_want), n);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- main */
+
+int main(int argc, char **argv) {
+    long seed = 1, start = 0, cases = 100, time_ms = 20000, keep = 20, kept = 0, findings = 0, refbad = 0, i;
+    const char *gen = "sql", *mode, *in = 0, *out = 0;
+    int k;
+    if (argc < 2) die("usage: progfuzz gen|run|reduce ...", 0);
+    mode = argv[1];
+    g_dir[0] = g_ref[0] = g_test[0] = 0;
+    for (k = 2; k < argc; k++) {
+        const char *a = argv[k], *v = k + 1 < argc ? argv[k + 1] : 0;
+        if (eq(a, "sql") && eq(mode, "gen")) continue;
+        if (!v) die("missing value for", a);
+        k++;
+        if (eq(a, "--gen")) gen = v;
+        else if (eq(a, "--ref")) cx_fmt(g_ref, sizeof g_ref, "%s", v);
+        else if (eq(a, "--test")) cx_fmt(g_test, sizeof g_test, "%s", v);
+        else if (eq(a, "--dir")) cx_fmt(g_dir, sizeof g_dir, "%s", v);
+        else if (eq(a, "--seed")) seed = parse_long(v);
+        else if (eq(a, "--start")) start = parse_long(v);
+        else if (eq(a, "--cases")) cases = parse_long(v);
+        else if (eq(a, "--time-ms")) time_ms = parse_long(v);
+        else if (eq(a, "--keep")) keep = parse_long(v);
+        else if (eq(a, "--in")) in = v;
+        else if (eq(a, "--out")) out = v;
+        else die("unknown option", a);
+    }
+    if (!eq(gen, "sql")) die("unknown generator", gen);
+    if (eq(mode, "gen")) {
+        mg_buf b;
+        mg_init(&b);
+        g_rng = mix64((unsigned long)seed * 1000003UL + (unsigned long)start);
+        gen_sql(&b);
+        sb_addz(&b, ""); { char *z = (char *)b.data; mg_push(&b, 0); z = (char *)b.data; sy_puts(z); }
+        return 0;
+    }
+    if (!g_ref[0] || !g_test[0] || !g_dir[0]) die("--ref, --test and --dir are required", 0);
+    setup_dirs();
+    if (eq(mode, "reduce")) {
+        if (!in || !out) die("reduce needs --in and --out", 0);
+        return do_reduce(in, out, time_ms);
+    }
+    if (!eq(mode, "run")) die("unknown mode", mode);
+    for (i = start; i < start + cases; i++) {
+        mg_buf b;
+        run_result tr;
+        int j;
+        g_rng = mix64((unsigned long)seed * 1000003UL + (unsigned long)i);
+        mg_init(&b);
+        gen_sql(&b);
+        j = judge((const char *)b.data, b.len, time_ms, &tr);
+        if (j < 0) refbad++;
+        else if (j > 0) {
+            char name[64];
+            findings++;
+            cx_fmt(name, sizeof name, "%s-%ld", gen, i);
+            sy_printf("FINDING case=%ld kind=%s code=%d sig=%d\n", i, kind_name(j), tr.code, tr.sig);
+            if (kept < keep) { keep_case(name, (const char *)b.data, b.len); kept++; }
+        }
+        mg_free(&b);
+    }
+    sy_printf("PROGFUZZ gen=%s seed=%ld start=%ld cases=%ld findings=%ld ref-bad=%ld\n", gen, seed, start, cases,
+              findings, refbad);
+    return findings ? 1 : 0;
+}
