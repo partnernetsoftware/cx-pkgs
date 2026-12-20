@@ -37,10 +37,18 @@ Rules this adds:
 3. A real-program fuzz run (progfuzz against SQLite) is part of the nightly set; a finding
    becomes a red test on the cc mailbox with the reduced case.
 
+## Measured with the C idiom generator (cx 0.5.144)
+
+Tape: 134 of 151 accepted cases crash, all by the bounds check, none once it is off. Default
+backend: 0 wrong values, 3 named refusals of valid C (pointer-to-array cast, `[0]` tail, `(&a[0])[i]`
+as an lvalue). `progfuzz locate` names the layer per case. A nightly job runs this (see
+`apps/progfuzz/README.md`).
+
 ## Open
 
-- Add more program/generator pairs: a second amalgamation, then C generators in the style of
-  Csmith or YARPGen as external oracles in CI.
+- More program/generator pairs: further real C corpora (needs a decision on fetching third-party
+  sources; Lua, cJSON and miniz were not used), then Csmith or YARPGen as external oracles in CI.
+  `tools/gen-cprog.cx` (cx repo) swept 12000 seeds on both backends with no difference.
 - Function-level bisection (compile selected functions with the reference compiler, the rest
   with cx) needs object output from one side; cx refuses `-c`. Until then, localisation is by
   build flags (`--no-bounds-check`, backend, target).

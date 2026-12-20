@@ -10,7 +10,21 @@ progfuzz gen sql --seed N
 progfuzz run --ref EXE --test EXE --dir DIR [--gen sql] [--seed S] [--start K] [--cases N]
              [--time-ms T] [--keep N]
 progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
+progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags "--via-tape"] [--skip-refused] ...
+progfuzz locate --c-ref CC --c-cx CX.COM --dir DIR --in CASE.c [--qemu-a64 PATH]
+progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR [--c-flags F]
 ```
+
+- `--gen cidiom`: the case is a C program (trailing arrays `[1]`, `[0]`, `[]`, nested tails, a 2-D tail,
+  pointer to array, container_of, union and string tails, array parameters; each read and written
+  through several access forms). `--c-ref` and `--c-cx` make progfuzz write wrapper scripts that
+  compile the case with the reference compiler and with cx and run both. `--skip-refused` counts
+  cx's own refusals (exit 90) separately instead of as findings.
+- `locate`: builds one C case with every variant (default, Tape, Tape without the bounds check,
+  and arm64 under qemu-user when `--qemu-a64` is given) and prints which layer the pattern of
+  failures points to. A pointer for the reader, not a proof.
+- `prep-sqlite`: writes the digest driver and builds it with the SQLite amalgamation twice, so no
+  C driver is kept in this repository.
 
 Why it exists: see [docs/DIFF-TESTING.md](../../docs/DIFF-TESTING.md). In short, single-construct
 tests cannot reach states that only a large real program reaches, so the real program
@@ -46,6 +60,23 @@ a segmentation fault that reduced (`progfuzz reduce`) to two statements, a table
 (`T a[1]` over-allocated) in SQLite's b-tree code. With `--no-bounds-check`, 8000 more seeds
 (10000-13999 and 18000-21999) gave no difference. One seed ran 7x slower than the reference
 (7 s against 49 s), which is a speed matter, not a finding.
+
+## C idiom results (cx 0.5.144, lnx/x86_64, seed 1, 300 cases)
+
+- Tape: 134 of the 151 accepted cases crash; every one is the bounds check (`locate` says so; with
+  `--no-bounds-check` all 151 agree with gcc). The smallest: `struct T { int len; char s[1]; } *t =
+  malloc(offsetof(struct T, s) + 41); t->s[40] = 0;`.
+- Default backend: no wrong value; 249 of 300 refused (named): `CXM-ptr-arr-decl` for a cast to a
+  pointer-to-array type (`(long (*)[8])malloc(..)`), `CXM-array-extent` for a zero-length array
+  `[0]`, and a parse stop on a parenthesised address subscript used as an lvalue
+  (`(&a[0])[2] = 7;`). A zero-length array is also refused by Tape with no named reason.
+
+## Nightly
+
+`progfuzz-nightly` in `.github/workflows/ports-native.yml` (schedule and manual only) runs 400
+C-idiom cases per backend and 400 SQLite seeds against gcc on the latest release, reduces and
+locates the first finding, and writes it to the run summary and a 14-day artifact. Findings never
+turn the job red (a red night mails the owner); the reduced case is what goes to the compiler owners.
 
 ## Verification
 
