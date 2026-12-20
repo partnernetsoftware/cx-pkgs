@@ -33,7 +33,6 @@
 |---|---|
 | `process.cx` | 进程捕获（`np_run`/`np_free`，源驱动器用） |
 | `process_group.cx` | Linux 进程组（`setpgid` 等的对接实现） |
-| `process_group_osx.cx` | Darwin 进程组提供者（x86-64 与 arm64 的 syscall 号 82） |
 | `lnx-x86_64.c` | Linux `setpgid` 的 `__syscall6` 提供者；`cx/` 下唯一的分层内 C 文件 |
 
 ## 契约

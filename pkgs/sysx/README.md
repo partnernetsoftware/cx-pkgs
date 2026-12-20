@@ -1,7 +1,7 @@
 # ext/sysx — OS 扩展包(非 core,非 unisacc)
 
 按三层划分,这里放**操作系统能力扩展**:
-net、tty、poll、guard、fd、process、process_group、process_group_osx、reaper、childdepth、trace。
+net、tty、poll、guard、fd、process、process_group、reaper、childdepth、trace。
 
 - **产品与 core 禁止 `use sysx.*`**:这一层是工具/应用可选的库,依赖方向只能是它依赖 core。
 - 模块名保持原样(`#pragma cx module net`),只有包的路径变;调用方写成 `#pragma cx use sysx.net`。
