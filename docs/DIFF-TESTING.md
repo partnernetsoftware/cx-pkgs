@@ -19,6 +19,7 @@ bounds check trapped, through a silent null dereference, on the C89 trailing-arr
 | D3 | No test runs a big real program on generated inputs, so states such as a depth-3 b-tree (about 250000 rows) are never reached by any test. The existing generator `tools/gen-cprog.cx` makes small UB-free programs; it cannot reach library-sized code paths. | the crash needs more than 251000 inserted rows |
 | D4 | Failures name a commit range, not a layer: Tape front end, lowerer, runtime, or check. Here the same binary on arm64 failed at the same row count, and `--no-bounds-check` made both pass, which names the check in one step. | the layer was found by two builds, not by reading code |
 | D5 | Refusals and traps share a bare `CXM-tape-unsupported` or a signal: `strcat` in a program with a static buffer is rejected by the lowerer with no reason. | `char b[10]; strcat(s, b)` under `--via-tape` |
+| D6 | Layout-dependent bugs are rare by size or count, so a fixed test set passes by luck: the 0.5.144 Windows Tape PE emitters laid sections out before the entry jump added one unwind entry, and `.data` moved by 4 KiB for about 1 function count in 341. Only a sweep over many consecutive sizes finds it. | cc #9 7891991773; `progfuzz --gen layout` + `check-layout-sweep.cx` sweep 800 function counts natively |
 
 ## What is built
 

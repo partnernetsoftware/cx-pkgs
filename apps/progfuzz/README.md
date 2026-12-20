@@ -20,6 +20,13 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   through several access forms). `--c-ref` and `--c-cx` make progfuzz write wrapper scripts that
   compile the case with the reference compiler and with cx and run both. `--skip-refused` counts
   cx's own refusals (exit 90) separately instead of as findings.
+- `--gen layout`: self-checking programs with K + 1 functions, initialized data with relocations,
+  read-only and zero data (case K = `--start K`; prints `OK n` or `BAD got want`; no reference
+  compiler). `apps/progfuzz/tests/check-layout-sweep.cx` builds and runs them natively with
+  `--via-tape`: 24 cases on every target in CI, 800 in the nightly (Windows x86_64 and arm64 on
+  native hosts, Linux in `progfuzz-nightly`). This is the class where an image writer lays
+  sections out from a stale size (0.5.144 Windows Tape PE: .data off by 4 KiB for about 1 function
+  count in 341, rare by construction, so only a sweep finds it).
 - `locate`: builds one C case with every variant (default, Tape, Tape without the bounds check,
   and arm64 under qemu-user when `--qemu-a64` is given) and prints which layer the pattern of
   failures points to. A pointer for the reader, not a proof.
