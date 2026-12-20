@@ -1,0 +1,285 @@
+/* apps/cxemu/tests/run-snapshot-fork.cx -- snapshot and fork of a running cxemu guest, on a KVM host.
+ * (A runner, not a check-*: it needs /dev/kvm, a kernel and the agent initramfs, so it runs only in
+ * .github/workflows/vm-kvm.yml, after run-mcp-smoke built out/agent.cpio.)
+ *
+ *   cx run apps/cxemu/tests/run-snapshot-fork.cx -- CX-QEMU KERNEL INITRD WORKDIR
+ *
+ * As an MCP client of three cxemu processes:
+ *   parent  boots with a framebuffer and an 8 MiB disk (WORKDIR/disk.img), writes "before" to
+ *           /tmp/x (guest RAM) and "DISK-BEFORE" at byte 4096 of /dev/vda, takes snapshot
+ *           WORKDIR/snap, then writes "after" to both: the parent keeps running after a snapshot.
+ *   fork A  `mcp --restore WORKDIR/snap --disk WORKDIR/a.img`: no boot, the agent answers at once;
+ *           sees "before" in RAM and on disk, then writes "fork-a" to both.
+ *   fork B  the same from WORKDIR/b.img, started while A runs: still sees "before" after A's
+ *           writes, so forks share nothing they write (RAM is copy-on-write of WORKDIR/snap/ram).
+ * Then on the host: a.img holds FORK-A at 4096, b.img still DISK-BEFORE, the snapshot's own
+ * disk.img DISK-BEFORE. Prints "ok STEP" / "FAIL STEP: why", the snapshot and fork-to-first-answer
+ * times, and SNAPSHOT_FORK pass=N fail=N; exit 0 when green. */
+/* CXQ_GUEST_ARCH=aarch64 in the environment: an arm64 guest (cxemu on an arm64 host, console
+ * ttyAMA0); the snapshot then holds the arm64 machine (vm.virt). */
+#pragma cx use sys.proc
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use json.json
+#pragma cx use mem.heap
+
+static int sf_pass, sf_fail;
+
+typedef struct sf_vm {
+    const char *name;
+    sy_child_t c;
+    char *buf;
+    long n, cap;
+    long next_id;
+} sf_vm;
+
+static int sf_ok(int cond, const char *step, const char *why) {
+    if (cond) {
+        sf_pass++;
+        printf("ok %s\n", step);
+    } else {
+        sf_fail++;
+        printf("FAIL %s: %s\n", step, why ? why : "");
+    }
+    fflush(stdout);
+    return cond;
+}
+
+static int sf_start(sf_vm *v, const char *name, char **av) {
+    sy_spawn_t o;
+    memset(v, 0, sizeof *v);
+    v->name = name;
+    v->cap = 8 << 20;
+    v->buf = (char *)malloc((size_t)v->cap);
+    v->next_id = 1;
+    if (!v->buf) return -ENOMEM;
+    sy_spawn_init(&o);
+    o.argv = av;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_PIPE;
+    o.out_fd = SY_STDIO_PIPE;
+    return sy_proc_spawn(&o, &v->c);
+}
+
+/* Send one JSON-RPC line; returns its id. */
+static long sf_send(sf_vm *v, const char *method, const char *params) {
+    char line[4096];
+    long id = v->next_id++;
+    int k = snprintf(line, sizeof line, "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":\"%s\",\"params\":%s}\n", id, method, params);
+    sy_write_all(v->c.in_fd, line, k);
+    return id;
+}
+
+/* The response with id ID within MS milliseconds, or 0. */
+static js_val *sf_wait(sf_vm *v, long id, long ms) {
+    int64_t end = sy_mono_ns() + (int64_t)ms * 1000000;
+    for (;;) {
+        long j, start = 0;
+        js_val *hit = 0;
+        for (j = 0; j < v->n && !hit; j++) {
+            if (v->buf[j] != '\n') continue;
+            {
+                char err[64];
+                js_val *m = js_parse(v->buf + start, j - start, err, sizeof err);
+                if (m && js_get(m, "id") && (long)js_num(js_get(m, "id")) == id) hit = m;
+                else if (m) js_free(m);
+            }
+            start = j + 1;
+        }
+        if (start > 0) {
+            memmove(v->buf, v->buf + start, (size_t)(v->n - start));
+            v->n -= start;
+        }
+        if (hit) return hit;
+        if (sy_mono_ns() >= end) return 0;
+        if (sy_readable(v->c.out_fd, 100) > 0) {
+            long k;
+            if (v->n >= v->cap) return 0;
+            k = sy_read(v->c.out_fd, v->buf + v->n, v->cap - v->n);
+            if (k <= 0) return 0;
+            v->n += k;
+        }
+    }
+}
+
+/* tools/call NAME with ARGS (JSON object text); the result text into OUT; 1 when not isError. */
+static int sf_tool(sf_vm *v, const char *name, const char *args, long ms, char *out, long cap) {
+    char params[4096];
+    js_val *r, *res;
+    const char *t;
+    int ok;
+    snprintf(params, sizeof params, "{\"name\":\"%s\",\"arguments\":%s}", name, args);
+    r = sf_wait(v, sf_send(v, "tools/call", params), ms);
+    if (!r) {
+        snprintf(out, (size_t)cap, "(%s: no answer in %ld ms)", v->name, ms);
+        return 0;
+    }
+    res = js_get(r, "result");
+    t = js_str(js_get(js_at(js_get(res, "content"), 0), "text"));
+    if (!t) t = js_str(js_path(r, "error.message"));
+    snprintf(out, (size_t)cap, "%s", t ? t : "(no text)");
+    ok = res && !js_bool(js_get(res, "isError"));
+    js_free(r);
+    return ok;
+}
+
+static int sf_init(sf_vm *v) {
+    js_val *r = sf_wait(v, sf_send(v, "initialize",
+                                   "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
+                                   "\"clientInfo\":{\"name\":\"run-snapshot-fork\",\"version\":\"0\"}}"),
+                        15000);
+    int ok = r && js_get(r, "result");
+    if (r) js_free(r);
+    {
+        static const char note[] = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+        sy_write_all(v->c.in_fd, note, (long)sizeof note - 1);
+    }
+    return ok;
+}
+
+/* exec a busybox shell line in the guest; its output (after "exit 0\n") into OUT. */
+static int sf_sh(sf_vm *v, const char *cmd, char *out, long cap) {
+    char args[2048];
+    char t[8192];
+    int ok;
+    snprintf(args, sizeof args, "{\"argv\":[\"/bin/busybox\",\"sh\",\"-c\",\"%s\"],\"timeout_ms\":20000}", cmd);
+    ok = sf_tool(v, "exec", args, 30000, t, sizeof t);
+    if (ok && !strncmp(t, "exit 0\n", 7)) snprintf(out, (size_t)cap, "%s", t + 7);
+    else {
+        snprintf(out, (size_t)cap, "%s", t);
+        ok = 0;
+    }
+    return ok;
+}
+
+static void sf_stop(sf_vm *v) {
+    sy_exit_t st;
+    if (v->c.in_fd >= 0) sy_close(v->c.in_fd);
+    v->c.in_fd = -1;
+    sy_proc_wait(&v->c, &st);
+}
+
+/* The 16 bytes at offset 4096 of image PATH, as text. */
+static void sf_disk_at(const char *path, char *out) {
+    int fd = sy_open(path, O_RDONLY, 0);
+    long k = -1;
+    memset(out, 0, 17);
+    if (fd >= 0 && sy_lseek(fd, 4096, SEEK_SET) == 4096) k = sy_read_full(fd, out, 16);
+    if (fd >= 0) sy_close(fd);
+    if (k < 0) snprintf(out, 17, "(unreadable)");
+    for (k = 0; k < 16; k++)
+        if (out[k] == 0) out[k] = '.';
+}
+
+#define SF_WRITE(s) "printf " s " > /tmp/x; printf %-16s " s " | /bin/busybox dd of=/dev/vda bs=16 seek=256 conv=notrunc,fsync 2>/dev/null"
+#define SF_READ "cat /tmp/x; echo; /bin/busybox dd if=/dev/vda bs=16 skip=256 count=1 2>/dev/null"
+
+int main(int argc, char **argv) {
+    char *av[24];
+    char disk[1024], snap[1024], ia[1024], ib[1024], cmd[512], t[8192], d[17], snapdisk[1100];
+    sf_vm p, a, b;
+    int64_t t0;
+    long snap_ms, fork_ms;
+    int i = 0, fd;
+    const char *ga = getenv("CXQ_GUEST_ARCH");
+    int a64 = ga && !strcmp(ga, "aarch64");
+    if (argc < 5) {
+        printf("usage: run-snapshot-fork CX-QEMU KERNEL INITRD WORKDIR\n");
+        return 2;
+    }
+    sy_mkdir_all(argv[4], 0755);
+    snprintf(disk, sizeof disk, "%s/disk.img", argv[4]);
+    snprintf(snap, sizeof snap, "%s/snap", argv[4]);
+    snprintf(ia, sizeof ia, "%s/a.img", argv[4]);
+    snprintf(ib, sizeof ib, "%s/b.img", argv[4]);
+    snprintf(snapdisk, sizeof snapdisk, "%s/disk.img", snap);
+    fd = sy_open(disk, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || sy_truncate(fd, 8L << 20) < 0) {
+        printf("FAIL disk image %s\n", disk);
+        return 1;
+    }
+    sy_close(fd);
+
+    av[i++] = argv[1];
+    av[i++] = "mcp";
+    av[i++] = "--kernel";
+    av[i++] = argv[2];
+    av[i++] = "--initrd";
+    av[i++] = argv[3];
+    av[i++] = "--mem";
+    av[i++] = "512";
+    av[i++] = "--fb";
+    av[i++] = "640x480";
+    av[i++] = "--disk";
+    av[i++] = disk;
+    av[i++] = "--serial-log";
+    av[i++] = "out/snap-parent-serial.log";
+    av[i++] = "--append";
+    if (a64) av[i++] = "console=tty0 console=ttyAMA0 panic=-1"; else
+    av[i++] = "console=tty0 console=ttyS0 reboot=k panic=-1";
+    av[i] = 0;
+    if (sf_start(&p, "parent", av) < 0) {
+        printf("FAIL spawn parent\n");
+        return 1;
+    }
+    sf_ok(sf_init(&p), "parent initialize", "no answer");
+    sf_ok(sf_tool(&p, "wait_for", "{\"condition\":\"agent\",\"timeout_ms\":60000}", 70000, t, sizeof t), "parent agent", t);
+    sf_ok(sf_sh(&p, SF_WRITE("before") "; " SF_READ, t, sizeof t) && !strcmp(t, "before\nbefore          "), "parent write before", t);
+
+    snprintf(cmd, sizeof cmd, "{\"path\":\"%s\"}", snap);
+    t0 = sy_mono_ns();
+    sf_ok(sf_tool(&p, "snapshot", cmd, 120000, t, sizeof t), "snapshot", t);
+    snap_ms = (long)((sy_mono_ns() - t0) / 1000000);
+    printf("  snapshot took %ld ms\n", snap_ms);
+    sf_ok(sf_sh(&p, SF_WRITE("after") "; " SF_READ, t, sizeof t) && !strcmp(t, "after\nafter           "),
+          "parent runs on after snapshot", t);
+
+    i = 0;
+    av[i++] = argv[1];
+    av[i++] = "mcp";
+    av[i++] = "--restore";
+    av[i++] = snap;
+    av[i++] = "--disk";
+    av[i++] = ia;
+    av[i++] = "--serial-log";
+    av[i++] = "out/snap-a-serial.log";
+    av[i] = 0;
+    t0 = sy_mono_ns();
+    if (sf_start(&a, "fork A", av) < 0) {
+        printf("FAIL spawn fork A\n");
+        return 1;
+    }
+    sf_ok(sf_init(&a), "fork A initialize", "no answer");
+    sf_ok(sf_sh(&a, SF_READ, t, sizeof t) && !strcmp(t, "before\nbefore          "), "fork A sees the snapshot", t);
+    fork_ms = (long)((sy_mono_ns() - t0) / 1000000);
+    printf("  fork A: start to first agent answer %ld ms\n", fork_ms);
+    sf_ok(sf_tool(&a, "status", "{}", 10000, t, sizeof t) && strstr(t, "state=running") && strstr(t, "agent=ready"), "fork A status: running, agent ready", t);
+    sf_ok(sf_tool(&a, "screenshot", "{}", 30000, t, sizeof t), "fork A screenshot", t);
+
+    av[5] = ib;
+    av[7] = "out/snap-b-serial.log";
+    if (sf_start(&b, "fork B", av) < 0) {
+        printf("FAIL spawn fork B\n");
+        return 1;
+    }
+    sf_ok(sf_init(&b), "fork B initialize", "no answer");
+    sf_ok(sf_sh(&a, SF_WRITE("fork-a") "; " SF_READ, t, sizeof t) && !strcmp(t, "fork-a\nfork-a          "), "fork A writes", t);
+    sf_ok(sf_sh(&b, SF_READ, t, sizeof t) && !strcmp(t, "before\nbefore          "), "fork B unaffected by fork A", t);
+    sf_ok(sf_sh(&p, "cat /tmp/x", t, sizeof t) && !strcmp(t, "after"), "parent unaffected by forks", t);
+
+    sf_stop(&a);
+    sf_stop(&b);
+    sf_stop(&p);
+    sf_disk_at(ia, d);
+    sf_ok(!strcmp(d, "fork-a          "), "fork A disk image on host", d);
+    sf_disk_at(ib, d);
+    sf_ok(!strcmp(d, "before          "), "fork B disk image on host", d);
+    sf_disk_at(snapdisk, d);
+    sf_ok(!strcmp(d, "before          "), "snapshot disk image unchanged", d);
+    sf_disk_at(disk, d);
+    sf_ok(!strcmp(d, "after           "), "parent disk image on host", d);
+
+    printf("SNAPSHOT_FORK pass=%d fail=%d snapshot_ms=%ld fork_ms=%ld\n", sf_pass, sf_fail, snap_ms, fork_ms);
+    return sf_fail ? 1 : 0;
+}

@@ -1,0 +1,919 @@
+/* apps/cxemu/guest/cxrinit.cx -- PID 1 of the ephemeral GitHub Actions runner VM (static
+ * lnx/x86_64 or lnx/arm64 build, /init of the initramfs). One VM runs one job, then the VM ends.
+ *
+ * Boot contract (the host side matches it):
+ *   initramfs  /init (this), /lib/cxq-modules/*.ko[.zst|.xz|.gz] (+ optional "order" file, one
+ *              module file name per line), /job/jitconfig (base64 JIT runner config, one line),
+ *              /job/policy (fork-guard allow-list: "repo OWNER/NAME", "event NAME")
+ *   /dev/vda   per-job writable ext4 copy of the Ubuntu 24.04 root (label cxq-root) with the
+ *              actions runner at /opt/actions-runner (user runner, 1001:1001, /home/runner) and
+ *              /usr/local/bin/cxq-fork-guard
+ *   cmdline    cxq.ip=A.B.C.D/N cxq.gw=A.B.C.D cxq.dns=A.B.C.D, or cxq.ip=dhcp (address, mask,
+ *              router and DNS from a DHCP server: Virtualization.framework's NAT; a given cxq.gw or
+ *              cxq.dns overrides the lease's) [cxq.timeout=SECONDS (3600)]
+ *              [cxq.time=UNIX (the host's clock at boot: Virtualization.framework gives Linux no RTC,
+ *              and TLS refuses certificates "not yet valid" on a 1970 clock; set when it is ahead)]
+ *              [cxq.selftest=1] [cxq.rosetta=1] [cxq.halt=poweroff (power off at the end instead of
+ *              restarting: Virtualization.framework restarts a guest that reboots)]
+ *
+ * Steps: mount /proc /sys /dev; load the modules (order file, else alphabetical, failures retried);
+ * wait for /dev/vda; mount it at /newroot with /dev (moved), /proc, /sys, /dev/pts, /dev/shm, /run,
+ * /tmp; with cxq.rosetta=1 (Linux on Virtualization.framework, x86_64 jobs on an arm64 guest)
+ * mount the virtio-fs tag "rosetta" read-only at /newroot/mnt/rosetta and register it with
+ * binfmt_misc for x86_64 ELF (flag F: the interpreter is opened now, so it works in the chroot;
+ * needs virtiofs and binfmt_misc, built in or as modules); copy the job files to /newroot/run/cxq/ (jitconfig 0600 runner, policy 0640 root:runner
+ * so the hook, which runs as runner, can read but not change it); configure lo and the NIC with
+ * ioctls, the default route, /etc/resolv.conf, /etc/hosts and the host name; then fork the job
+ * (chroot /newroot, cwd /opt/actions-runner, uid/gid 1001, own session) and reap every process
+ * until it ends or the timeout passes; then kill everything, sync, unmount and reboot(RESTART)
+ * (the host runs with reboot=k, so the VM exits).
+ *
+ * Console markers (one line each, stdout = the serial console):
+ *   CXQ-RUNNER-CLOCK set=UNIX was=UNIX  (cxq.time ahead of the guest clock)
+ *   CXQ-RUNNER-MODULES loaded=N failed=M [names...]
+ *   CXQ-RUNNER-ROSETTA ok           (cxq.rosetta=1 only)
+ *   CXQ-RUNNER-DHCP ip=A.B.C.D/N gw=A.B.C.D dns=A.B.C.D server=A.B.C.D tries=N   (cxq.ip=dhcp)
+ *   CXQ-RUNNER-NET ip=A.B.C.D/N gw=A.B.C.D dns=A.B.C.D dev=IF host=NAME
+ *   CXQ-RUNNER-START pid=N mode=runner|selftest
+ *   CXQ-RUNNER-EXIT rc=N              (runner mode; rc 128+SIG when killed)
+ *   CXQ-SELFTEST-EXIT rc=N            (selftest mode)
+ *   CXQ-RUNNER-TIMEOUT after=SECONDS  (either mode; no EXIT line follows)
+ *   CXQ-RUNNER-ERROR step=WHAT ...    (setup failed; the VM restarts without starting the job)
+ *   CXQ-RUNNER-HALT                   (last line before reboot(2))
+ * The JIT config is passed to run.sh on its command line and is never printed. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.syscall
+#pragma cx use sys.time
+#pragma cx use cxqpol
+
+#if !defined(__linux__) || !(defined(__x86_64__) || defined(__aarch64__))
+#error "cxrinit is lnx/x86_64 and lnx/arm64 only: it uses their system call numbers and struct layouts"
+#endif
+
+#if defined(__x86_64__)
+enum {
+    CXR_NR_IOCTL = 16, CXR_NR_SOCKET = 41, CXR_NR_KILL = 62, CXR_NR_SETUID = 105, CXR_NR_SETGID = 106,
+    CXR_NR_GETUID = 102, CXR_NR_SETSID = 112, CXR_NR_SETGROUPS = 116, CXR_NR_CHROOT = 161, CXR_NR_SYNC = 162,
+    CXR_NR_MOUNT = 165, CXR_NR_UMOUNT2 = 166, CXR_NR_REBOOT = 169, CXR_NR_SETHOSTNAME = 170,
+    CXR_NR_FINIT_MODULE = 313, CXR_NR_PPOLL = 271, CXR_NR_DUP3 = 292, CXR_NR_BIND = 49, CXR_NR_SENDMSG = 46, CXR_NR_CLOCK_SETTIME = 227
+};
+#else
+/* arm64 uses the generic table (asm-generic/unistd.h) */
+enum {
+    CXR_NR_IOCTL = 29, CXR_NR_SOCKET = 198, CXR_NR_KILL = 129, CXR_NR_SETUID = 146, CXR_NR_SETGID = 144,
+    CXR_NR_GETUID = 174, CXR_NR_SETSID = 157, CXR_NR_SETGROUPS = 159, CXR_NR_CHROOT = 51, CXR_NR_SYNC = 81,
+    CXR_NR_MOUNT = 40, CXR_NR_UMOUNT2 = 39, CXR_NR_REBOOT = 142, CXR_NR_SETHOSTNAME = 161,
+    CXR_NR_FINIT_MODULE = 273, CXR_NR_PPOLL = 73, CXR_NR_DUP3 = 24, CXR_NR_BIND = 200, CXR_NR_SENDMSG = 211, CXR_NR_CLOCK_SETTIME = 112
+};
+#endif
+enum { CXR_MS_RDONLY = 1, CXR_MS_NOSUID = 2, CXR_MS_NODEV = 4, CXR_MS_NOEXEC = 8, CXR_MS_REMOUNT = 32, CXR_MS_NOATIME = 1024, CXR_MS_MOVE = 8192 };
+enum { CXR_SIOCADDRT = 0x890B, CXR_SIOCGIFFLAGS = 0x8913, CXR_SIOCSIFFLAGS = 0x8914, CXR_SIOCSIFADDR = 0x8916, CXR_SIOCSIFNETMASK = 0x891C,
+       CXR_SIOCGIFHWADDR = 0x8927, CXR_SIOCGIFINDEX = 0x8933 };
+enum { CXR_UID = 1001, CXR_GID = 1001, CXR_MODS_MAX = 128, CXR_MOUNTS_MAX = 128, CXR_JIT_MAX = 65536 };
+
+#define CXR_ROOT "/newroot"
+/* namespace tests on a host without KVM build with -D CXR_TEST_CMDLINE (the host's own
+   /proc/cmdline has no cxq.* keys); release builds read /proc/cmdline */
+#ifdef CXR_TEST_CMDLINE
+#define CXR_CMDLINE "/test-cmdline"
+#else
+#define CXR_CMDLINE "/proc/cmdline"
+#endif
+#define CXR_MODDIR "/lib/cxq-modules"
+#define CXR_SELFTEST_CMD                                                                                                   \
+    "id; uname -a; getent hosts github.com; curl -fsS -o /dev/null -w \"%{http_code}\" https://api.github.com/zen; "     \
+    "/opt/actions-runner/bin/Runner.Listener --version; "                                                             \
+    "if [ -x /usr/local/bin/cxq-x64-probe ]; then /usr/local/bin/cxq-x64-probe; fi"
+
+static char cxr_cmdline[4096];
+static char cxr_ifname[16];
+static char cxr_host[32];
+static char cxr_jit[CXR_JIT_MAX + 1];
+
+/* unbuffered line to the console: stdout must not hold data across fork() */
+static void cxr_say(const char *fmt, ...) {
+    char b[1024];
+    va_list ap;
+    int k;
+    va_start(ap, fmt);
+    k = vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (k < 0) return;
+    if (k >= (int)sizeof b) k = (int)sizeof b - 1;
+    sy_write_all(1, b, k);
+}
+
+static long cxr_mount(const char *src, const char *dst, const char *type, long flags, const char *data) {
+    return sy_syscall6(CXR_NR_MOUNT, (long)src, (long)dst, (long)type, flags, (long)data);
+}
+
+/* cxq.halt=poweroff: power off instead of restart (Virtualization.framework restarts a guest that
+   reboots; cxemu's KVM and soft machines end on restart with reboot=k) */
+static int cxr_poweroff;
+
+/* cxq.time=UNIX: set CLOCK_REALTIME when the guest's clock is behind it (no RTC on VZ) */
+static void cxr_clock(void) {
+    char v[32];
+    long t, now[2], ts[2];
+    if (cxqp_cmdline_get(cxr_cmdline, "cxq.time", v, (int)sizeof v) <= 0) return;
+    t = strtol(v, 0, 10);
+    if (t <= 0) return;
+    now[0] = (long)sy_wall_s();
+    if (now[0] >= t) return;
+    ts[0] = t;
+    ts[1] = 0;
+    if (sy_syscall6(CXR_NR_CLOCK_SETTIME, 0 /* CLOCK_REALTIME */, (long)ts, 0, 0, 0) == 0)
+        cxr_say("CXQ-RUNNER-CLOCK set=%ld was=%ld\n", t, now[0]);
+    else cxr_say("cxrinit: clock_settime failed\n");
+}
+
+static void cxr_halt(void) {
+    int i;
+    cxr_say("CXQ-RUNNER-HALT\n");
+    sy_syscall6(CXR_NR_SYNC, 0, 0, 0, 0, 0);
+    sy_syscall6(CXR_NR_REBOOT, 0xfee1deadL, 672274793L,
+                cxr_poweroff ? 0x4321FEDCL /* LINUX_REBOOT_CMD_POWER_OFF */ : 0x01234567L /* LINUX_REBOOT_CMD_RESTART */, 0, 0);
+    for (i = 0;; i++) sy_syscall6(CXR_NR_PPOLL, 0, 0, 0, 0, 0);   /* blocks forever */
+}
+
+/* ---- modules ---- */
+
+static char cxr_mods[CXR_MODS_MAX][128];
+static int cxr_mod_done[CXR_MODS_MAX];
+static int cxr_nmods;
+
+static int cxr_mod_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
+
+static void cxr_mod_add(const char *nm, long n) {
+    int i;
+    while (n > 0 && (nm[n - 1] == ' ' || nm[n - 1] == '\t' || nm[n - 1] == '\r')) n--;
+    while (n > 0 && (*nm == ' ' || *nm == '\t')) nm++, n--;
+    if (n <= 0 || nm[0] == '#' || nm[0] == '.' || n >= 128 || cxr_nmods >= CXR_MODS_MAX) return;
+    for (i = 0; i < n; i++)
+        if (nm[i] == '/') return; /* names only, never a path out of the module directory */
+    for (i = 0; i < cxr_nmods; i++)
+        if ((long)strlen(cxr_mods[i]) == n && !strncmp(cxr_mods[i], nm, (size_t)n)) return;
+    memcpy(cxr_mods[cxr_nmods], nm, (size_t)n);
+    cxr_mods[cxr_nmods][n] = 0;
+    cxr_nmods++;
+}
+
+static long cxr_mod_load(const char *nm) {
+    char path[256];
+    long nl = (long)strlen(nm), r;
+    int fd, comp = (nl > 4 && !strcmp(nm + nl - 4, ".zst")) || (nl > 3 && (!strcmp(nm + nl - 3, ".xz") || !strcmp(nm + nl - 3, ".gz")));
+    snprintf(path, sizeof path, CXR_MODDIR "/%s", nm);
+    fd = sy_open(path, O_RDONLY, 0);
+    if (fd < 0) return fd;
+    r = sy_syscall6(CXR_NR_FINIT_MODULE, fd, (long)"", comp ? 4 /* MODULE_INIT_COMPRESSED_FILE */ : 0, 0, 0);
+    sy_close(fd);
+    return r == -17 /* EEXIST: built in or loaded */ ? 0 : r;
+}
+
+static void cxr_modules(void) {
+    unsigned char *ord = 0;
+    int64_t on = 0;
+    int pass, i, loaded = 0, failed = 0;
+    long last[CXR_MODS_MAX];
+    char bad[512];
+    long bl = 0;
+    if (sy_read_file(CXR_MODDIR "/order", &ord, &on, 65536) == 0 && on > 0) {
+        int64_t s = 0, j;
+        for (j = 0; j <= on; j++) {
+            if (j == on || ord[j] == '\n') {
+                long a = (long)s, n = (long)(j - s);
+                /* "kernel/drivers/block/virtio_blk.ko.zst" -> "virtio_blk.ko.zst" */
+                for (i = 0; i < n; i++)
+                    if (ord[s + i] == '/') a = (long)s + i + 1;
+                cxr_mod_add((const char *)ord + a, (long)s + n - a);
+                s = j + 1;
+            }
+        }
+    }
+    if (cxr_nmods == 0) {
+        void *d = opendir(CXR_MODDIR);
+        struct dirent *de;
+        if (d) {
+            while ((de = readdir(d)) != 0) {
+                const char *nm = de->d_name;
+                long nl = (long)strlen(nm);
+                if (strstr(nm, ".ko") && strcmp(nm, "order") != 0) cxr_mod_add(nm, nl);
+            }
+            closedir(d);
+        }
+        qsort(cxr_mods, (size_t)cxr_nmods, sizeof cxr_mods[0], cxr_mod_cmp);
+    }
+    /* a module whose dependency comes later in the list loads on a later pass */
+    for (pass = 0; pass < 4; pass++) {
+        int left = 0;
+        for (i = 0; i < cxr_nmods; i++) {
+            if (cxr_mod_done[i]) continue;
+            last[i] = cxr_mod_load(cxr_mods[i]);
+            if (last[i] == 0) cxr_mod_done[i] = 1;
+            else left++;
+        }
+        if (left == 0) break;
+    }
+    bad[0] = 0;
+    for (i = 0; i < cxr_nmods; i++) {
+        if (cxr_mod_done[i]) loaded++;
+        else {
+            failed++;
+            if (bl < (long)sizeof bad - 80) bl += snprintf(bad + bl, sizeof bad - (size_t)bl, " %s:%s", cxr_mods[i], strerror((int)-last[i]));
+        }
+    }
+    cxr_say("CXQ-RUNNER-MODULES loaded=%d failed=%d%s\n", loaded, failed, bad);
+}
+
+/* ---- files ---- */
+
+static int cxr_wait_path(const char *p, int ms) {
+    int t;
+    for (t = 0; t <= ms; t += 100) {
+        if (sy_exists(p) == 1) return 1;
+        sy_sleep_ms(100);
+    }
+    return 0;
+}
+
+static int cxr_put(const char *path, const void *buf, long n, int mode, int uid, int gid) {
+    int fd, r;
+    sy_unlink(path); /* a symlink (Ubuntu's resolv.conf) is replaced, not followed */
+    fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC | 0400000 /* O_NOFOLLOW */, mode);
+    if (fd < 0) return fd;
+    r = sy_write_all(fd, buf, n);
+    sy_close(fd);
+    if (r == 0) r = sy_chmod(path, mode);
+    if (r == 0 && (uid >= 0 || gid >= 0)) r = sy_chown(path, uid, gid);
+    return r;
+}
+
+/* the mount points under /newroot from /proc/mounts, deepest (last mounted) first */
+static void cxr_unmount_all(void) {
+    static char pts[CXR_MOUNTS_MAX][256];
+    unsigned char *m = 0;
+    int64_t n = 0, i, s = 0;
+    int k = 0, j;
+    if (sy_read_file("/proc/mounts", &m, &n, 1 << 20) != 0) return;
+    for (i = 0; i <= n; i++) {
+        if (i == n || m[i] == '\n') {
+            /* "SRC MOUNTPOINT TYPE ..." */
+            int64_t a = s, b;
+            while (a < i && m[a] != ' ') a++;
+            a++;
+            b = a;
+            while (b < i && m[b] != ' ') b++;
+            if (b > a && b - a < 256 && b - a >= 8 && !memcmp(m + a, CXR_ROOT, 8) && (b - a == 8 || m[a + 8] == '/') && k < CXR_MOUNTS_MAX) {
+                memcpy(pts[k], m + a, (size_t)(b - a));
+                pts[k][b - a] = 0;
+                k++;
+            }
+            s = i + 1;
+        }
+    }
+    for (j = k - 1; j >= 0; j--) {
+        long r = sy_syscall6(CXR_NR_UMOUNT2, (long)pts[j], 0, 0, 0, 0);
+        if (r < 0 && !strcmp(pts[j], CXR_ROOT)) {
+            r = cxr_mount(0, CXR_ROOT, 0, CXR_MS_REMOUNT | CXR_MS_RDONLY, 0);
+            if (r < 0) cxr_say("cxrinit: %s still busy: %s\n", CXR_ROOT, strerror((int)-r));
+        } else if (r < 0) {
+            sy_syscall6(CXR_NR_UMOUNT2, (long)pts[j], 2 /* MNT_DETACH */, 0, 0, 0);
+        }
+    }
+}
+
+/* ---- network ---- */
+
+static void cxr_sin(unsigned char *p, unsigned ip) {
+    memset(p, 0, 16);
+    p[0] = 2; /* AF_INET, little endian */
+    p[4] = (unsigned char)(ip >> 24);
+    p[5] = (unsigned char)(ip >> 16);
+    p[6] = (unsigned char)(ip >> 8);
+    p[7] = (unsigned char)ip;
+}
+
+static long cxr_ifreq(int fd, const char *ifn, long req, unsigned ip) {
+    unsigned char ifr[40];
+    memset(ifr, 0, sizeof ifr);
+    snprintf((char *)ifr, 16, "%s", ifn);
+    cxr_sin(ifr + 16, ip);
+    return sy_syscall6(CXR_NR_IOCTL, fd, req, (long)ifr, 0, 0);
+}
+
+static long cxr_if_up(int fd, const char *ifn) {
+    unsigned char ifr[40];
+    long r;
+    short fl;
+    memset(ifr, 0, sizeof ifr);
+    snprintf((char *)ifr, 16, "%s", ifn);
+    r = sy_syscall6(CXR_NR_IOCTL, fd, CXR_SIOCGIFFLAGS, (long)ifr, 0, 0);
+    if (r < 0) return r;
+    memcpy(&fl, ifr + 16, 2);
+    fl = (short)(fl | 1 /* IFF_UP */);
+    memcpy(ifr + 16, &fl, 2);
+    return sy_syscall6(CXR_NR_IOCTL, fd, CXR_SIOCSIFFLAGS, (long)ifr, 0, 0);
+}
+
+/* eth0, else the first interface under /sys/class/net that is not lo (waits up to 5 s) */
+static int cxr_find_if(void) {
+    int t;
+    for (t = 0; t < 50; t++) {
+        void *d;
+        struct dirent *de;
+        if (sy_exists("/sys/class/net/eth0") == 1) {
+            snprintf(cxr_ifname, sizeof cxr_ifname, "eth0");
+            return 1;
+        }
+        d = opendir("/sys/class/net");
+        if (d) {
+            char best[16];
+            best[0] = 0;
+            while ((de = readdir(d)) != 0) {
+                const char *nm = de->d_name;
+                if (nm[0] == '.' || !strcmp(nm, "lo") || strlen(nm) >= sizeof best) continue;
+                if (!best[0] || strcmp(nm, best) < 0) snprintf(best, sizeof best, "%s", nm);
+            }
+            closedir(d);
+            if (best[0]) {
+                snprintf(cxr_ifname, sizeof cxr_ifname, "%s", best);
+                return 1;
+            }
+        }
+        sy_sleep_ms(100);
+    }
+    return 0;
+}
+
+static const char *cxr_ip4s(unsigned ip, char *b, int cap) {
+    snprintf(b, (size_t)cap, "%u.%u.%u.%u", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255);
+    return b;
+}
+
+/* ---- DHCP client (cxq.ip=dhcp) ----
+ * RFC 2131 DISCOVER -> OFFER -> REQUEST -> ACK over an AF_PACKET datagram socket (the kernel adds
+ * the Ethernet header; this code writes the IPv4 and UDP headers), so it needs no address on the
+ * interface and no route. The broadcast flag asks the server to answer by broadcast. */
+
+static unsigned char cxr_dpkt[600];
+static unsigned char cxr_drx[1600];
+
+static unsigned cxr_be32(const unsigned char *p) {
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3];
+}
+
+static void cxr_put32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+/* IPv4 + UDP 68 -> 67 around the DHCP message of N bytes at cxr_dpkt + 28; returns the length */
+static int cxr_dhcp_frame(int n) {
+    unsigned char *h = cxr_dpkt;
+    unsigned sum = 0;
+    int i, tot = 28 + n;
+    memset(h, 0, 28);
+    h[0] = 0x45;
+    h[2] = (unsigned char)(tot >> 8);
+    h[3] = (unsigned char)tot;
+    h[8] = 64;
+    h[9] = 17;
+    cxr_put32(h + 16, 0xFFFFFFFFu);
+    for (i = 0; i < 20; i += 2) sum += ((unsigned)h[i] << 8) | h[i + 1];
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    sum = ~sum & 0xFFFF;
+    h[10] = (unsigned char)(sum >> 8);
+    h[11] = (unsigned char)sum;
+    h[20] = 0; h[21] = 68; h[22] = 0; h[23] = 67;
+    h[24] = (unsigned char)((8 + n) >> 8);
+    h[25] = (unsigned char)(8 + n);
+    return tot; /* UDP checksum 0 = none (IPv4) */
+}
+
+/* DISCOVER (type 1) or REQUEST (type 3, with REQ and SRV); returns the frame length */
+static int cxr_dhcp_msg(int type, unsigned xid, const unsigned char mac[6], unsigned req, unsigned srv) {
+    unsigned char *d = cxr_dpkt + 28;
+    int o;
+    memset(d, 0, 300);
+    d[0] = 1; d[1] = 1; d[2] = 6;
+    cxr_put32(d + 4, xid);
+    d[10] = 0x80; /* broadcast */
+    memcpy(d + 28, mac, 6);
+    cxr_put32(d + 236, 0x63825363u);
+    o = 240;
+    d[o++] = 53; d[o++] = 1; d[o++] = (unsigned char)type;
+    d[o++] = 61; d[o++] = 7; d[o++] = 1; memcpy(d + o, mac, 6); o += 6;
+    if (type == 3) {
+        d[o++] = 50; d[o++] = 4; cxr_put32(d + o, req); o += 4;
+        d[o++] = 54; d[o++] = 4; cxr_put32(d + o, srv); o += 4;
+    }
+    d[o++] = 55; d[o++] = 3; d[o++] = 1; d[o++] = 3; d[o++] = 6;
+    d[o++] = 255;
+    if (o < 300) o = 300; /* BOOTP minimum */
+    return cxr_dhcp_frame(o);
+}
+
+/* wait up to MS for a DHCP reply of TYPE (2 OFFER, 5 ACK; 6 NAK ends the wait) matching XID */
+static int cxr_dhcp_wait(int fd, unsigned xid, int type, int ms, unsigned *yi, unsigned *srv, unsigned *mask, unsigned *gw,
+                         unsigned *dns) {
+    long t0 = (long)sy_now_ms();
+    for (;;) {
+        unsigned char pfd[8];
+        long ts[2], r, left = ms - ((long)sy_now_ms() - t0);
+        int ihl, o, n, got = 0;
+        const unsigned char *d;
+        if (left <= 0) return -110; /* ETIMEDOUT */
+        memset(pfd, 0, sizeof pfd);
+        memcpy(pfd, &fd, 4);
+        pfd[4] = 1; /* POLLIN */
+        ts[0] = left / 1000;
+        ts[1] = (left % 1000) * 1000000L;
+        r = sy_syscall6(CXR_NR_PPOLL, (long)pfd, 1, (long)ts, 0, 8);
+        if (r <= 0) continue;
+        n = (int)sy_read(fd, cxr_drx, (int64_t)sizeof cxr_drx);
+        if (n < 28 + 240 || (cxr_drx[0] >> 4) != 4 || cxr_drx[9] != 17) continue;
+        ihl = (cxr_drx[0] & 15) * 4;
+        if (n < ihl + 8 + 240 || cxr_drx[ihl + 2] != 0 || cxr_drx[ihl + 3] != 68) continue;
+        d = cxr_drx + ihl + 8;
+        n -= ihl + 8;
+        if (d[0] != 2 || cxr_be32(d + 4) != xid || cxr_be32(d + 236) != 0x63825363u) continue;
+        *yi = cxr_be32(d + 16);
+        for (o = 240; o < n && d[o] != 255;) {
+            int c = d[o], l;
+            if (c == 0) { o++; continue; }
+            if (o + 1 >= n) break;
+            l = d[o + 1];
+            if (o + 2 + l > n) break;
+            if (c == 53 && l >= 1) got = d[o + 2];
+            else if (c == 54 && l >= 4) *srv = cxr_be32(d + o + 2);
+            else if (c == 1 && l >= 4) *mask = cxr_be32(d + o + 2);
+            else if (c == 3 && l >= 4) *gw = cxr_be32(d + o + 2);
+            else if (c == 6 && l >= 4) *dns = cxr_be32(d + o + 2);
+            o += 2 + l;
+        }
+        if (got == 6 && type == 5) return -71; /* EPROTO: NAK */
+        if (got == type) return 0;
+    }
+}
+
+/* one frame of N bytes from cxr_dpkt to the link address in SLL (sendmsg: the 5-argument system
+   call wrapper has no room for sendto's six) */
+static long cxr_dhcp_send(int fd, const unsigned char *sll, int n) {
+    void *iov[2];
+    unsigned char mh[56]; /* struct msghdr, LP64 */
+    const void *name = sll;
+    long one = 1;
+    iov[0] = cxr_dpkt;
+    iov[1] = (void *)(long)n;
+    memset(mh, 0, sizeof mh);
+    memcpy(mh, &name, 8);
+    mh[8] = 20; /* msg_namelen */
+    {
+        void *ip = iov;
+        memcpy(mh + 16, &ip, 8);
+    }
+    memcpy(mh + 24, &one, 8);
+    return sy_syscall6(CXR_NR_SENDMSG, fd, (long)mh, 0, 0, 0);
+}
+
+/* DHCP on cxr_ifname (already up): fills IP, prefix PF, GW, DNS; 0 or -errno */
+static int cxr_dhcp(int sfd, unsigned *ip, int *pf, unsigned *gw, unsigned *dns) {
+    unsigned char ifr[40], sll[20], mac[6];
+    unsigned xid, yi = 0, srv = 0, mask = 0, g = 0, ns = 0;
+    int fd, ifindex, tries, n;
+    long r;
+    memset(ifr, 0, sizeof ifr);
+    snprintf((char *)ifr, 16, "%s", cxr_ifname);
+    r = sy_syscall6(CXR_NR_IOCTL, sfd, CXR_SIOCGIFHWADDR, (long)ifr, 0, 0);
+    if (r < 0) return (int)r;
+    memcpy(mac, ifr + 18, 6);
+    memset(ifr, 0, sizeof ifr);
+    snprintf((char *)ifr, 16, "%s", cxr_ifname);
+    r = sy_syscall6(CXR_NR_IOCTL, sfd, CXR_SIOCGIFINDEX, (long)ifr, 0, 0);
+    if (r < 0) return (int)r;
+    memcpy(&ifindex, ifr + 16, 4);
+    fd = (int)sy_syscall6(CXR_NR_SOCKET, 17 /* AF_PACKET */, 2 /* SOCK_DGRAM */ | 02000000, 0x0008 /* htons(ETH_P_IP) */, 0, 0);
+    if (fd < 0) return fd;
+    memset(sll, 0, sizeof sll);
+    sll[0] = 17;
+    sll[2] = 0x08; sll[3] = 0x00;
+    memcpy(sll + 4, &ifindex, 4);
+    r = sy_syscall6(CXR_NR_BIND, fd, (long)sll, (long)sizeof sll, 0, 0);
+    if (r < 0) { sy_close(fd); return (int)r; }
+    sll[11] = 6;
+    memset(sll + 12, 0xFF, 6);
+    xid = ((unsigned)mac[2] << 24 | (unsigned)mac[3] << 16 | (unsigned)mac[4] << 8 | mac[5]) ^ (unsigned)sy_now_ms();
+    r = -110;
+    for (tries = 1; tries <= 6; tries++) {
+        int wait = tries < 4 ? 2000 : 4000;
+        n = cxr_dhcp_msg(1, xid, mac, 0, 0);
+        cxr_dhcp_send(fd, sll, n);
+        r = cxr_dhcp_wait(fd, xid, 2, wait, &yi, &srv, &mask, &g, &ns);
+        if (r != 0) continue;
+        n = cxr_dhcp_msg(3, xid, mac, yi, srv);
+        cxr_dhcp_send(fd, sll, n);
+        r = cxr_dhcp_wait(fd, xid, 5, wait, &yi, &srv, &mask, &g, &ns);
+        if (r == 0 && yi) break;
+        xid++;
+    }
+    sy_close(fd);
+    if (r != 0) return (int)r;
+    if (!yi) return -71;
+    *ip = yi;
+    *pf = 0;
+    if (!mask) mask = 0xFFFFFF00u;
+    while (*pf < 32 && (mask & (0x80000000u >> *pf))) (*pf)++;
+    *gw = g;
+    *dns = ns;
+    {
+        char a[20], b[20], c[20], d[20];
+        cxr_say("CXQ-RUNNER-DHCP ip=%s/%d gw=%s dns=%s server=%s tries=%d\n", cxr_ip4s(yi, a, sizeof a), *pf,
+                cxr_ip4s(g, b, sizeof b), cxr_ip4s(ns, c, sizeof c), cxr_ip4s(srv, d, sizeof d), tries);
+    }
+    return 0;
+}
+
+static int cxr_network(void) {
+    char ipv[40], gwv[24], dnsv[24], t1[20], t2[20], buf[512];
+    unsigned ip = 0, gw = 0, dns = 0, mask;
+    int pf = 0, fd, k;
+    long r;
+    unsigned char rt[120];
+    int dhcp = 0;
+    if (cxqp_cmdline_get(cxr_cmdline, "cxq.ip", ipv, (int)sizeof ipv) > 0 && !strcmp(ipv, "dhcp")) {
+        dhcp = 1;
+    } else if (cxqp_cmdline_get(cxr_cmdline, "cxq.ip", ipv, (int)sizeof ipv) <= 0 || cxqp_parse_cidr(ipv, &ip, &pf) != 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=net what=cxq.ip missing or malformed\n");
+        return -1;
+    }
+    gwv[0] = dnsv[0] = 0;
+    if (cxqp_cmdline_get(cxr_cmdline, "cxq.gw", gwv, (int)sizeof gwv) > 0) {
+        if (cxqp_parse_ip4(gwv, &gw) != 0) {
+            cxr_say("CXQ-RUNNER-ERROR step=net what=cxq.gw malformed\n");
+            return -1;
+        }
+    } else if (!dhcp) {
+        cxr_say("CXQ-RUNNER-ERROR step=net what=cxq.gw missing or malformed\n");
+        return -1;
+    }
+    if (cxqp_cmdline_get(cxr_cmdline, "cxq.dns", dnsv, (int)sizeof dnsv) > 0) {
+        if (cxqp_parse_ip4(dnsv, &dns) != 0) {
+            cxr_say("CXQ-RUNNER-ERROR step=net what=cxq.dns malformed\n");
+            return -1;
+        }
+    } else if (!dhcp) {
+        cxr_say("CXQ-RUNNER-ERROR step=net what=cxq.dns missing or malformed\n");
+        return -1;
+    }
+    if (!cxr_find_if()) {
+        cxr_say("CXQ-RUNNER-ERROR step=net what=no network interface under /sys/class/net\n");
+        return -1;
+    }
+    fd = (int)sy_syscall6(CXR_NR_SOCKET, 2 /* AF_INET */, 2 /* SOCK_DGRAM */ | 02000000 /* SOCK_CLOEXEC */, 0, 0, 0);
+    if (fd < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=net what=socket: %s\n", strerror(-fd));
+        return -1;
+    }
+    cxr_ifreq(fd, "lo", CXR_SIOCSIFADDR, 0x7F000001u);
+    cxr_ifreq(fd, "lo", CXR_SIOCSIFNETMASK, 0xFF000000u);
+    r = cxr_if_up(fd, "lo");
+    if (r < 0) cxr_say("cxrinit: lo up: %s\n", strerror((int)-r));
+    if (dhcp) {
+        unsigned lgw = 0, ldns = 0;
+        r = cxr_if_up(fd, cxr_ifname);
+        if (r == 0) r = cxr_dhcp(fd, &ip, &pf, &lgw, &ldns);
+        if (r < 0) {
+            cxr_say("CXQ-RUNNER-ERROR step=net what=dhcp on %s: %s\n", cxr_ifname, strerror((int)-r));
+            sy_close(fd);
+            return -1;
+        }
+        if (!gwv[0]) gw = lgw;
+        if (!dnsv[0]) dns = ldns ? ldns : lgw;
+        if (!gw || !dns) {
+            cxr_say("CXQ-RUNNER-ERROR step=net what=dhcp lease has no router or DNS\n");
+            sy_close(fd);
+            return -1;
+        }
+        cxr_ip4s(gw, gwv, sizeof gwv);
+        cxr_ip4s(dns, dnsv, sizeof dnsv);
+    }
+    mask = pf == 0 ? 0u : 0xFFFFFFFFu << (32 - pf);
+    r = cxr_ifreq(fd, cxr_ifname, CXR_SIOCSIFADDR, ip);
+    if (r == 0) r = cxr_ifreq(fd, cxr_ifname, CXR_SIOCSIFNETMASK, mask);
+    if (r == 0) r = cxr_if_up(fd, cxr_ifname);
+    if (r < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=net what=%s address/up: %s\n", cxr_ifname, strerror((int)-r));
+        sy_close(fd);
+        return -1;
+    }
+    /* struct rtentry (LP64: x86_64 and arm64): rt_dst @8, rt_gateway @24, rt_genmask @40, rt_flags @56, rt_dev @88 */
+    memset(rt, 0, sizeof rt);
+    cxr_sin(rt + 8, 0);
+    cxr_sin(rt + 24, gw);
+    cxr_sin(rt + 40, 0);
+    {
+        unsigned short fl = 1 /* RTF_UP */ | 2 /* RTF_GATEWAY */;
+        char *dev = cxr_ifname;
+        memcpy(rt + 56, &fl, 2);
+        memcpy(rt + 88, &dev, sizeof dev);
+    }
+    r = sy_syscall6(CXR_NR_IOCTL, fd, CXR_SIOCADDRT, (long)rt, 0, 0);
+    sy_close(fd);
+    if (r < 0 && r != -17) {
+        cxr_say("CXQ-RUNNER-ERROR step=net what=default route via %s: %s\n", gwv, strerror((int)-r));
+        return -1;
+    }
+    /* host name cxq-<first 8 hex digits of the boot id> */
+    {
+        unsigned char *bid = 0;
+        int64_t bn = 0;
+        char h[9];
+        int i, j = 0;
+        if (sy_read_file("/proc/sys/kernel/random/boot_id", &bid, &bn, 128) == 0) {
+            for (i = 0; i < (int)bn && j < 8; i++)
+                if ((bid[i] >= '0' && bid[i] <= '9') || (bid[i] >= 'a' && bid[i] <= 'f')) h[j++] = (char)bid[i];
+        }
+        while (j < 8) h[j++] = '0';
+        h[8] = 0;
+        snprintf(cxr_host, sizeof cxr_host, "cxq-%s", h);
+        r = sy_syscall6(CXR_NR_SETHOSTNAME, (long)cxr_host, (long)strlen(cxr_host), 0, 0, 0);
+        if (r < 0) cxr_say("cxrinit: sethostname: %s\n", strerror((int)-r));
+    }
+    k = snprintf(buf, sizeof buf, "nameserver %s\noptions timeout:2 attempts:3\n", cxr_ip4s(dns, t1, sizeof t1));
+    if (cxr_put(CXR_ROOT "/etc/resolv.conf", buf, k, 0644, -1, -1) != 0) cxr_say("cxrinit: cannot write /etc/resolv.conf\n");
+    k = snprintf(buf, sizeof buf, "%s\n", cxr_host);
+    cxr_put(CXR_ROOT "/etc/hostname", buf, k, 0644, -1, -1);
+    k = snprintf(buf, sizeof buf, "127.0.0.1 localhost\n127.0.1.1 %s\n::1 localhost ip6-localhost ip6-loopback\n", cxr_host);
+    cxr_put(CXR_ROOT "/etc/hosts", buf, k, 0644, -1, -1);
+    cxr_say("CXQ-RUNNER-NET ip=%s/%d gw=%s dns=%s dev=%s host=%s\n", cxr_ip4s(ip, t1, sizeof t1), pf, cxr_ip4s(gw, t2, sizeof t2), dnsv,
+            cxr_ifname, cxr_host);
+    return 0;
+}
+
+/* ---- root file system ---- */
+
+static int cxr_mount_root(void) {
+    static const char *const dirs[] = {"/proc", "/sys", "/dev", "/run", "/tmp", 0};
+    long r;
+    int i;
+    if (!cxr_wait_path("/dev/vda", 10000)) {
+        cxr_say("CXQ-RUNNER-ERROR step=disk what=/dev/vda did not appear in 10 s\n");
+        return -1;
+    }
+    sy_mkdir(CXR_ROOT, 0755);
+    r = cxr_mount("/dev/vda", CXR_ROOT, "ext4", CXR_MS_NOATIME, 0);
+    if (r < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=disk what=mount /dev/vda ext4: %s\n", strerror((int)-r));
+        return -1;
+    }
+    for (i = 0; dirs[i]; i++) {
+        char p[64];
+        snprintf(p, sizeof p, CXR_ROOT "%s", dirs[i]);
+        sy_mkdir(p, 0755);
+    }
+    r = cxr_mount("/dev", CXR_ROOT "/dev", 0, CXR_MS_MOVE, 0);
+    if (r < 0) r = cxr_mount("devtmpfs", CXR_ROOT "/dev", "devtmpfs", CXR_MS_NOSUID, "mode=0755");
+    if (r < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=disk what=/dev in the root: %s\n", strerror((int)-r));
+        return -1;
+    }
+    r = cxr_mount("proc", CXR_ROOT "/proc", "proc", CXR_MS_NOSUID | CXR_MS_NODEV | CXR_MS_NOEXEC, 0);
+    if (r == 0) r = cxr_mount("sysfs", CXR_ROOT "/sys", "sysfs", CXR_MS_NOSUID | CXR_MS_NODEV | CXR_MS_NOEXEC, 0);
+    if (r == 0) {
+        sy_mkdir(CXR_ROOT "/dev/pts", 0755);
+        sy_mkdir(CXR_ROOT "/dev/shm", 01777);
+        r = cxr_mount("devpts", CXR_ROOT "/dev/pts", "devpts", CXR_MS_NOSUID | CXR_MS_NOEXEC, "gid=5,mode=620,ptmxmode=666");
+    }
+    if (r == 0) r = cxr_mount("tmpfs", CXR_ROOT "/dev/shm", "tmpfs", CXR_MS_NOSUID | CXR_MS_NODEV, "mode=1777");
+    if (r == 0) r = cxr_mount("tmpfs", CXR_ROOT "/run", "tmpfs", CXR_MS_NOSUID | CXR_MS_NODEV, "mode=0755");
+    if (r == 0) r = cxr_mount("tmpfs", CXR_ROOT "/tmp", "tmpfs", CXR_MS_NOSUID | CXR_MS_NODEV, "mode=1777");
+    if (r < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=disk what=mounts in the root: %s\n", strerror((int)-r));
+        return -1;
+    }
+    sy_mkdir(CXR_ROOT "/run/lock", 01777);
+    sy_chmod(CXR_ROOT "/run/lock", 01777);
+    sy_mkdir(CXR_ROOT "/run/cxq", 0755);
+    sy_chmod(CXR_ROOT "/run/cxq", 0755);
+    /* /dev/ptmx -> pts/ptmx so the devpts instance above serves ptys */
+    sy_unlink(CXR_ROOT "/dev/ptmx");
+    sy_symlink("pts/ptmx", CXR_ROOT "/dev/ptmx");
+    return 0;
+}
+
+/* Rosetta for Linux: the binfmt_misc entry Apple documents for x86_64 ELF executables (magic and
+   mask stay escaped: binfmt_misc decodes the \x sequences itself). */
+static const char cxr_rosetta_reg[] =
+    ":rosetta:M::\\x7fELF\\x02\\x01\\x01\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x02\\x00\\x3e\\x00:"
+    "\\xff\\xff\\xff\\xff\\xff\\xfe\\xfe\\x00\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xff\\xfe\\xff\\xff\\xff:"
+    CXR_ROOT "/mnt/rosetta/rosetta:F"; /* flag F opens the interpreter now, from cxrinit's own root
+                                          (not yet chrooted): the path must name it there */
+
+static int cxr_rosetta(void) {
+    const char *bm = CXR_ROOT "/proc/sys/fs/binfmt_misc";
+    long r;
+    int fd;
+    sy_mkdir(CXR_ROOT "/mnt", 0755);
+    sy_mkdir(CXR_ROOT "/mnt/rosetta", 0755);
+    r = cxr_mount("rosetta", CXR_ROOT "/mnt/rosetta", "virtiofs", CXR_MS_RDONLY | CXR_MS_NODEV | CXR_MS_NOSUID, 0);
+    if (r < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=rosetta what=mount virtiofs tag rosetta: %s\n", strerror((int)-r));
+        return -1;
+    }
+    if (!cxr_wait_path(CXR_ROOT "/proc/sys/fs/binfmt_misc/register", 1)) {
+        r = cxr_mount("binfmt_misc", bm, "binfmt_misc", CXR_MS_NOSUID | CXR_MS_NODEV | CXR_MS_NOEXEC, 0);
+        if (r < 0) {
+            cxr_say("CXQ-RUNNER-ERROR step=rosetta what=mount binfmt_misc: %s\n", strerror((int)-r));
+            return -1;
+        }
+    }
+    fd = sy_open(CXR_ROOT "/proc/sys/fs/binfmt_misc/register", O_WRONLY, 0);
+    r = fd < 0 ? fd : sy_write_all(fd, cxr_rosetta_reg, (long)strlen(cxr_rosetta_reg));
+    if (fd >= 0) sy_close(fd);
+    if (r < 0 && r != -EEXIST) {
+        cxr_say("CXQ-RUNNER-ERROR step=rosetta what=binfmt_misc register: %s\n", strerror((int)-r));
+        return -1;
+    }
+    cxr_say("CXQ-RUNNER-ROSETTA ok\n");
+    return 0;
+}
+
+/* /job/jitconfig and /job/policy into /newroot/run/cxq; the JIT config also stays in cxr_jit */
+static int cxr_job_files(int need_jit) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    int r;
+    r = sy_read_file("/job/jitconfig", &b, &n, CXR_JIT_MAX);
+    if (r == 0) {
+        while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r' || b[n - 1] == ' ' || b[n - 1] == '\t')) n--;
+        memcpy(cxr_jit, b, (size_t)n);
+        cxr_jit[n] = 0;
+        memset(b, 0, (size_t)n);
+        free(b);
+        r = n > 0 && memchr(cxr_jit, '\n', (size_t)n) == 0 ? 0 : -EINVAL;
+        if (r == 0) r = cxr_put(CXR_ROOT "/run/cxq/jitconfig", cxr_jit, (long)n, 0600, CXR_UID, CXR_GID);
+    }
+    if (r != 0 && need_jit) {
+        cxr_say("CXQ-RUNNER-ERROR step=job what=/job/jitconfig: %s\n", r == -EINVAL ? "empty or not one line" : strerror(-r));
+        return -1;
+    }
+    b = 0;
+    n = 0;
+    r = sy_read_file("/job/policy", &b, &n, 65536);
+    if (r == 0) r = cxr_put(CXR_ROOT "/run/cxq/policy", b, (long)n, 0640, 0, CXR_GID);
+    if (r != 0 && need_jit) {
+        cxr_say("CXQ-RUNNER-ERROR step=job what=/job/policy: %s\n", strerror(-r));
+        return -1;
+    }
+    return 0;
+}
+
+/* ---- the job ---- */
+
+/* child: enter the root as runner and exec; never returns */
+static void cxr_child(int selftest) {
+    static char *envp[] = {"HOME=/home/runner",
+                           "USER=runner",
+                           "LOGNAME=runner",
+                           "SHELL=/bin/bash",
+                           "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                           "LANG=C.UTF-8",
+                           "ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/bin/cxq-fork-guard.sh",
+                           0};
+    char *argv[5];
+    unsigned groups[1];
+    long r;
+    int fd;
+    sy_syscall6(CXR_NR_SETSID, 0, 0, 0, 0, 0);
+    r = sy_syscall6(CXR_NR_CHROOT, (long)CXR_ROOT, 0, 0, 0, 0);
+    if (r == 0) r = sy_chdir("/");
+    if (r < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=child what=chroot: %s\n", strerror((int)-r));
+        _exit(126);
+    }
+    fd = sy_open("/dev/null", O_RDONLY, 0);
+    if (fd >= 0 && fd != 0) {
+        if (fd != 0) sy_syscall6(CXR_NR_DUP3, fd, 0, 0, 0, 0);
+        sy_close(fd);
+    }
+    groups[0] = CXR_GID;
+    r = sy_syscall6(CXR_NR_SETGROUPS, 1, (long)groups, 0, 0, 0);
+    if (r == 0) r = sy_syscall6(CXR_NR_SETGID, CXR_GID, 0, 0, 0, 0);
+    if (r == 0) r = sy_syscall6(CXR_NR_SETUID, CXR_UID, 0, 0, 0, 0);
+    if (r == 0 && sy_syscall6(CXR_NR_GETUID, 0, 0, 0, 0, 0) != CXR_UID) r = -EPERM;
+    if (r < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=child what=drop to uid %d: %s\n", CXR_UID, strerror((int)-r));
+        _exit(126);
+    }
+    r = sy_chdir("/opt/actions-runner");
+    if (r < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=child what=chdir /opt/actions-runner: %s\n", strerror((int)-r));
+        _exit(126);
+    }
+    if (selftest) {
+        argv[0] = "/bin/sh";
+        argv[1] = "-c";
+        argv[2] = CXR_SELFTEST_CMD;
+        argv[3] = 0;
+    } else {
+        argv[0] = "/opt/actions-runner/run.sh";
+        argv[1] = "--jitconfig";
+        argv[2] = cxr_jit;
+        argv[3] = 0;
+    }
+    r = sy_execve(argv[0], argv, envp);
+    cxr_say("CXQ-RUNNER-ERROR step=child what=exec %s: %s\n", argv[0], strerror((int)-r));
+    _exit(127);
+}
+
+/* reap until every child is gone or MS passed */
+static void cxr_reap_for(long ms) {
+    int64_t end = sy_mono_ns() + (int64_t)ms * 1000000;
+    for (;;) {
+        int ex = 0, cd = 0, sg = 0, w;
+        while ((w = sy_wait_any(1, &ex, &cd, &sg)) > 0) {
+        }
+        if (w == -ECHILD || sy_mono_ns() >= end) return;
+        sy_sleep_ms(50);
+    }
+}
+
+int main(void) {
+    int selftest = 0, rosetta = 0, pid, rc = -1, timed_out = 0;
+    long tmo;
+    int64_t deadline;
+    char v[16];
+    if (sy_pid() != 1) {
+        sy_eprintf("cxrinit: must run as PID 1 (the /init of the runner VM)\n");
+        return 2;
+    }
+    sy_mkdir("/proc", 0755);
+    sy_mkdir("/sys", 0755);
+    sy_mkdir("/dev", 0755);
+    cxr_mount("proc", "/proc", "proc", 0, 0);
+    cxr_mount("sysfs", "/sys", "sysfs", 0, 0);
+    cxr_mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
+    {
+        unsigned char *cl = 0;
+        int64_t cn = 0;
+        if (sy_read_file(CXR_CMDLINE, &cl, &cn, (int64_t)sizeof cxr_cmdline - 1) == 0 && cn > 0) {
+            memcpy(cxr_cmdline, cl, (size_t)cn);
+            cxr_cmdline[cn] = 0;
+        }
+    }
+    selftest = cxqp_cmdline_get(cxr_cmdline, "cxq.selftest", v, (int)sizeof v) > 0 && strcmp(v, "0") != 0;
+    tmo = cxqp_timeout(cxr_cmdline);
+    cxr_poweroff = cxqp_cmdline_get(cxr_cmdline, "cxq.halt", v, (int)sizeof v) > 0 && !strcmp(v, "poweroff");
+    cxr_clock();
+    cxr_modules();
+    rosetta = cxqp_cmdline_get(cxr_cmdline, "cxq.rosetta", v, (int)sizeof v) > 0 && strcmp(v, "0") != 0;
+    if (cxr_mount_root() != 0 || (rosetta && cxr_rosetta() != 0) || cxr_job_files(!selftest) != 0 ||
+        cxr_network() != 0) {
+        cxr_unmount_all();
+        cxr_halt();
+    }
+    pid = sy_fork();
+    if (pid == 0) cxr_child(selftest);
+    memset(cxr_jit, 0, sizeof cxr_jit); /* the child has its copy */
+    if (pid < 0) {
+        cxr_say("CXQ-RUNNER-ERROR step=fork what=%s\n", strerror(-pid));
+        cxr_unmount_all();
+        cxr_halt();
+    }
+    cxr_say("CXQ-RUNNER-START pid=%d mode=%s timeout=%ld\n", pid, selftest ? "selftest" : "runner", tmo);
+    deadline = sy_mono_ns() + (int64_t)tmo * 1000000000;
+    for (;;) {
+        int ex = 0, cd = 0, sg = 0, w;
+        while ((w = sy_wait_any(1, &ex, &cd, &sg)) > 0) {
+            if (w == pid) rc = ex ? cd : 128 + sg;
+        }
+        if (rc >= 0) break;
+        if (sy_mono_ns() >= deadline) {
+            timed_out = 1;
+            break;
+        }
+        sy_sleep_ms(200);
+    }
+    if (timed_out) {
+        cxr_say("CXQ-RUNNER-TIMEOUT after=%ld\n", tmo);
+        sy_syscall6(CXR_NR_KILL, -pid, 15 /* SIGTERM */, 0, 0, 0);
+        cxr_reap_for(3000);
+        sy_syscall6(CXR_NR_KILL, -pid, 9 /* SIGKILL */, 0, 0, 0);
+    } else {
+        cxr_say(selftest ? "CXQ-SELFTEST-EXIT rc=%d\n" : "CXQ-RUNNER-EXIT rc=%d\n", rc);
+    }
+    /* everything else (kill(-1) from PID 1 spares only PID 1) */
+    sy_syscall6(CXR_NR_KILL, -1, 15, 0, 0, 0);
+    cxr_reap_for(5000);
+    sy_syscall6(CXR_NR_KILL, -1, 9, 0, 0, 0);
+    cxr_reap_for(3000);
+    sy_syscall6(CXR_NR_SYNC, 0, 0, 0, 0, 0);
+    cxr_unmount_all();
+    cxr_halt();
+    return 0;
+}

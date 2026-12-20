@@ -1,0 +1,909 @@
+#pragma cx module qa11y
+/* apps/cxemu/guest/qa11y.cx -- AT-SPI2 accessibility for the cxemu guest agent (Linux).
+ *
+ * Implements: the AT-SPI2 D-Bus interfaces (at-spi2-core xml/*.xml: org.a11y.Bus.GetAddress,
+ * org.a11y.atspi.Accessible GetChildren / GetRoleName / GetState / GetInterfaces /
+ * GetIndexInParent and the Name property, Component.GetExtents / GrabFocus / ScrollTo, Action.GetActions / DoAction, Text.GetText, EditableText.SetTextContents,
+ * Selection.SelectChild) over pkgs/dbus. Coordinates are screen coordinates
+ * (ATSPI_COORD_TYPE_SCREEN), which on an X11 guest are the framebuffer pixels the host's
+ * screenshot shows, so an element's centre is a valid host-side click target.
+ *
+ * The verbs and node shape are shared with the Windows agent (cxqga-win, UI Automation), so one
+ * MCP client works on both guests:
+ *   node = {"id":"e12","parent":"e3","depth":2,"role":"button","name":"Save","value":"...",
+ *           "bounds":[x,y,w,h],"pid":123,"states":[...],"actions":[...],"atspi_role":"push button"}
+ *   roles: lower-case UIA control types (button, edit, window, pane, checkbox, menuitem, ...)
+ *          mapped from AT-SPI roles; the original is in atspi_role.
+ *   states: enabled focusable focused offscreen password checked mixed expanded collapsed
+ *           selected readonly
+ *   actions: invoke focus set_value toggle expand collapse select scroll_into_view
+ *            default_action click double_click right_click
+ * Element ids are stable for the life of the agent (a table of bus name + object path); a stale
+ * id answers "element is gone".
+ *
+ *   int qa_tree(qa_out *o, const char *root, int depth, int max, int all, const char *app)
+ *   int qa_find(qa_out *o, const qa_filter *f, const char *root, int depth, int max, int all)
+ *   int qa_at(qa_out *o, int x, int y)
+ *   int qa_act(qa_out *o, const char *el, const char *action, const char *value)
+ * Each returns 0 with JSON members (no braces) in O, or -errno with a reason in O. qa_act asks the
+ * host to act for pixel actions and typing: members "pointer" (click, double_click, right_click)
+ * with "bounds", or "keys" with the text to type after the element took focus. */
+#pragma cx use dbus.dbus
+#pragma cx use sys.env
+
+enum { QA_MAX_IDS = 20000, QA_ROOT_DEPTH = 64 };
+
+typedef struct qa_out {
+    char *p;
+    long n, cap;
+    int oom;
+} qa_out;
+
+typedef struct qa_ref {
+    char bus[64];
+    char path[160];
+    long parent;
+    int pid;
+} qa_ref;
+
+/* a11y_find filter: ROLE exact (mapped or AT-SPI role), NAME substring (case-insensitive) */
+typedef struct qa_filter {
+    const char *role, *name;
+} qa_filter;
+static dbu_conn qa_bus;
+static int qa_up;
+static qa_ref *qa_ids;
+static long qa_nids;
+
+static void qa_put(qa_out *o, const char *s, long n) {
+    if (o->oom) return;
+    if (o->n + n + 1 > o->cap) {
+        long cap = o->cap ? o->cap : 8192;
+        char *q;
+        while (cap < o->n + n + 1) cap *= 2;
+        q = (char *)realloc(o->p, (size_t)cap);
+        if (!q) {
+            o->oom = 1;
+            return;
+        }
+        o->p = q;
+        o->cap = cap;
+    }
+    memcpy(o->p + o->n, s, (size_t)n);
+    o->n += n;
+    o->p[o->n] = 0;
+}
+
+static void qa_puts(qa_out *o, const char *s) { qa_put(o, s, (long)strlen(s)); }
+
+/* Connect to the accessibility bus (through the session bus's org.a11y.Bus). */
+static int qa_connect(qa_out *o) {
+    dbu_conn s;
+    dbu_msg m;
+    dbu_rd r;
+    char addr[512], fallback[128];
+    const char *sa = sy_env("DBUS_SESSION_BUS_ADDRESS");
+    int rc;
+    if (qa_up) return 0;
+    if (!sa || !strstr(sa, "unix:path=")) {
+        snprintf(fallback, sizeof fallback, "unix:path=/run/user/%d/bus", sy_uid());
+        sa = fallback;
+    }
+    rc = dbu_connect(&s, sa);
+    if (rc < 0) {
+        qa_puts(o, "cannot reach the session bus (is a desktop session running for this user?)");
+        return rc;
+    }
+    rc = dbu_call(&s, &m, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "");
+    if (rc == 0) {
+        dbu_r_init(&m, &r);
+        snprintf(addr, sizeof addr, "%s", dbu_r_str(&r, 0));
+    }
+    dbu_msg_free(&m);
+    dbu_close(&s);
+    if (rc < 0) {
+        qa_puts(o, "org.a11y.Bus.GetAddress failed (at-spi2-core not running?)");
+        return rc;
+    }
+    rc = dbu_connect(&qa_bus, addr);
+    if (rc < 0) {
+        qa_puts(o, "cannot connect to the accessibility bus");
+        return rc;
+    }
+    qa_bus.timeout_ms = 3000;
+    if (!qa_ids) qa_ids = (qa_ref *)calloc(QA_MAX_IDS, sizeof(qa_ref));
+    if (!qa_ids) return -ENOMEM;
+    qa_up = 1;
+    return 0;
+}
+
+
+static void qa_jstr(qa_out *o, const char *s) {
+    char t[8];
+    qa_put(o, "\"", 1);
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            t[0] = '\\';
+            t[1] = (char)c;
+            qa_put(o, t, 2);
+        } else if (c < 32) {
+            snprintf(t, sizeof t, "\\u%04x", c);
+            qa_put(o, t, 6);
+        } else {
+            qa_put(o, (const char *)s, 1);
+        }
+    }
+    qa_put(o, "\"", 1);
+}
+
+/* Id of BUS PATH (1-based), adding it; PARENT (when > 0) and PID are recorded. 0 when full. */
+static long qa_id_of(const char *bus, const char *path, long parent, int pid) {
+    long i;
+    for (i = 0; i < qa_nids; i++) {
+        if (!strcmp(qa_ids[i].path, path) && !strcmp(qa_ids[i].bus, bus)) {
+            if (parent > 0) qa_ids[i].parent = parent;
+            if (pid > 0) qa_ids[i].pid = pid;
+            return i + 1;
+        }
+    }
+    if (qa_nids >= QA_MAX_IDS || strlen(bus) >= 64 || strlen(path) >= 160) return 0;
+    snprintf(qa_ids[qa_nids].bus, 64, "%s", bus);
+    snprintf(qa_ids[qa_nids].path, 160, "%s", path);
+    qa_ids[qa_nids].parent = parent;
+    qa_ids[qa_nids].pid = pid;
+    qa_nids++;
+    return qa_nids;
+}
+
+/* "e12" -> 12; 0 when malformed or unknown */
+static long qa_parse_el(const char *el) {
+    long v = 0;
+    if (!el || el[0] != 'e' || !el[1]) return 0;
+    for (el++; *el; el++) {
+        if (*el < '0' || *el > '9' || v > 100000000) return 0;
+        v = v * 10 + (*el - '0');
+    }
+    return v >= 1 && v <= qa_nids ? v : 0;
+}
+
+typedef struct qa_node {
+    char role[48];
+    char name[200];
+    uint32_t st0, st1;
+    int x, y, w, h;
+    int has_comp, has_action, has_text, has_edit, has_sel;
+    char actions[160];
+} qa_node;
+
+static void qa_get_str(const char *bus, const char *path, const char *iface, const char *member, char *dst, long cap) {
+    dbu_msg m;
+    dbu_rd r;
+    dst[0] = 0;
+    if (dbu_call(&qa_bus, &m, bus, path, iface, member, "") == 0) {
+        dbu_r_init(&m, &r);
+        snprintf(dst, (size_t)cap, "%s", dbu_r_str(&r, 0));
+    }
+    dbu_msg_free(&m);
+}
+
+static int qa_pid_of(const char *bus) {
+    dbu_msg m;
+    dbu_rd r;
+    int pid = 0;
+    if (dbu_call(&qa_bus, &m, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                 "GetConnectionUnixProcessID", "s", bus) == 0) {
+        dbu_r_init(&m, &r);
+        pid = (int)dbu_r_u32(&r);
+    }
+    dbu_msg_free(&m);
+    return pid;
+}
+
+static void qa_info(const char *bus, const char *path, qa_node *n) {
+    dbu_msg m;
+    dbu_rd r;
+    long end;
+    memset(n, 0, sizeof *n);
+    qa_get_str(bus, path, "org.a11y.atspi.Accessible", "GetRoleName", n->role, sizeof n->role);
+    if (dbu_call(&qa_bus, &m, bus, path, "org.freedesktop.DBus.Properties", "Get", "ss", "org.a11y.atspi.Accessible",
+                 "Name") == 0) {
+        dbu_r_init(&m, &r);
+        if (!strcmp(dbu_r_variant(&r), "s")) {
+            long k;
+            snprintf(n->name, sizeof n->name, "%s", dbu_r_str(&r, 0));
+            k = (long)strlen(n->name); /* GTK pads menu item names before the accelerator */
+            while (k > 0 && (n->name[k - 1] == ' ' || n->name[k - 1] == '\t')) n->name[--k] = 0;
+        }
+    }
+    dbu_msg_free(&m);
+    if (dbu_call(&qa_bus, &m, bus, path, "org.a11y.atspi.Accessible", "GetState", "") == 0) {
+        dbu_r_init(&m, &r);
+        dbu_r_array(&r, 'u', &end);
+        if (dbu_r_more(&r, end)) n->st0 = dbu_r_u32(&r);
+        if (dbu_r_more(&r, end)) n->st1 = dbu_r_u32(&r);
+    }
+    dbu_msg_free(&m);
+    if (dbu_call(&qa_bus, &m, bus, path, "org.a11y.atspi.Accessible", "GetInterfaces", "") == 0) {
+        dbu_r_init(&m, &r);
+        dbu_r_array(&r, 's', &end);
+        while (dbu_r_more(&r, end)) {
+            const char *i = dbu_r_str(&r, 0);
+            if (!strcmp(i, "org.a11y.atspi.Component")) n->has_comp = 1;
+            if (!strcmp(i, "org.a11y.atspi.Action")) n->has_action = 1;
+            if (!strcmp(i, "org.a11y.atspi.Text")) n->has_text = 1;
+            if (!strcmp(i, "org.a11y.atspi.EditableText")) n->has_edit = 1;
+            if (!strcmp(i, "org.a11y.atspi.Selection")) n->has_sel = 1;
+        }
+    }
+    dbu_msg_free(&m);
+    if (n->has_comp && dbu_call(&qa_bus, &m, bus, path, "org.a11y.atspi.Component", "GetExtents", "u", 0) == 0) {
+        dbu_r_init(&m, &r);
+        dbu_r_struct(&r);
+        n->x = dbu_r_i32(&r);
+        n->y = dbu_r_i32(&r);
+        n->w = dbu_r_i32(&r);
+        n->h = dbu_r_i32(&r);
+    }
+    dbu_msg_free(&m);
+    if (n->has_action && dbu_call(&qa_bus, &m, bus, path, "org.a11y.atspi.Action", "GetActions", "") == 0) {
+        long at = 0;
+        dbu_r_init(&m, &r);
+        dbu_r_array(&r, '(', &end);
+        while (dbu_r_more(&r, end)) {
+            const char *a;
+            dbu_r_struct(&r);
+            a = dbu_r_str(&r, 0);
+            dbu_r_str(&r, 0);
+            dbu_r_str(&r, 0);
+            if (at + (long)strlen(a) + 2 < (long)sizeof n->actions) at += snprintf(n->actions + at, sizeof n->actions - (size_t)at, "%s%s", at ? "|" : "", a);
+        }
+    }
+    dbu_msg_free(&m);
+}
+
+/* AT-SPI state bits (atspi-constants.h AtspiStateType) */
+enum {
+    QA_CHECKED = 4, QA_COLLAPSED = 5, QA_EDITABLE = 7, QA_ENABLED = 8, QA_EXPANDABLE = 9, QA_EXPANDED = 10,
+    QA_FOCUSABLE = 11, QA_FOCUSED = 12, QA_SELECTABLE = 22, QA_SELECTED = 23, QA_SENSITIVE = 24, QA_SHOWING = 25,
+    QA_INDETERMINATE = 32, QA_CHECKABLE = 41, QA_READ_ONLY = 43, QA_ACTIVE = 1
+};
+
+static int qa_state(const qa_node *n, int bit) {
+    return bit < 32 ? (int)((n->st0 >> bit) & 1) : (int)((n->st1 >> (bit - 32)) & 1);
+}
+
+static int qa_ieq(const char *a, const char *b) {
+    while (*a && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
+static int qa_ci_contains(const char *hay, const char *needle) {
+    long i, j, hn = (long)strlen(hay), nn = (long)strlen(needle);
+    for (i = 0; i + nn <= hn; i++) {
+        for (j = 0; j < nn && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j]); j++) {
+        }
+        if (j == nn) return 1;
+    }
+    return nn == 0;
+}
+
+/* AT-SPI role name -> lower-case UIA control type (the Windows agent's vocabulary) */
+static const char *const qa_roles[][2] = {
+    {"push button", "button"}, {"toggle button", "button"}, {"push button menu", "button"},
+    {"entry", "edit"}, {"password text", "edit"}, {"spin button", "spinner"}, {"text", "edit"},
+    {"label", "text"}, {"static", "text"}, {"caption", "text"}, {"heading", "text"}, {"paragraph", "text"},
+    {"frame", "window"}, {"window", "window"}, {"dialog", "window"}, {"alert", "window"}, {"file chooser", "window"},
+    {"filler", "pane"}, {"panel", "pane"}, {"scroll pane", "pane"}, {"viewport", "pane"}, {"split pane", "pane"},
+    {"layered pane", "pane"}, {"root pane", "pane"}, {"glass pane", "pane"}, {"internal frame", "pane"},
+    {"page tab list", "tab"}, {"page tab", "tabitem"}, {"menu bar", "menubar"}, {"menu", "menu"},
+    {"popup menu", "menu"}, {"menu item", "menuitem"}, {"check menu item", "menuitem"},
+    {"radio menu item", "menuitem"}, {"tearoff menu item", "menuitem"}, {"check box", "checkbox"},
+    {"radio button", "radiobutton"}, {"combo box", "combobox"}, {"list", "list"}, {"list box", "list"},
+    {"list item", "listitem"}, {"table", "table"}, {"tree table", "tree"}, {"tree", "tree"},
+    {"tree item", "treeitem"}, {"table cell", "dataitem"}, {"table row", "dataitem"},
+    {"column header", "headeritem"}, {"row header", "headeritem"}, {"table column header", "headeritem"},
+    {"table row header", "headeritem"}, {"tool bar", "toolbar"}, {"status bar", "statusbar"}, {"image", "image"},
+    {"icon", "image"}, {"link", "hyperlink"}, {"scroll bar", "scrollbar"}, {"slider", "slider"},
+    {"progress bar", "progressbar"}, {"separator", "separator"}, {"document frame", "document"},
+    {"document web", "document"}, {"document text", "document"}, {"tool tip", "tooltip"}, {"section", "group"},
+    {"form", "group"}, {"grouping", "group"}, {"application", "application"}, {0, 0}};
+
+static const char *qa_role_of(const qa_node *n) {
+    int i;
+    if (!strcmp(n->role, "text") && !n->has_edit) return n->has_comp && qa_state(n, 17) ? "document" : "text";
+    for (i = 0; qa_roles[i][0]; i++)
+        if (!strcmp(n->role, qa_roles[i][0])) return qa_roles[i][1];
+    return n->role[0] ? n->role : "unknown";
+}
+
+/* index of the first action whose name is one of NAMES (case-insensitive), or -1 */
+static int qa_action_idx(const qa_node *n, const char *const *names) {
+    const char *p = n->actions;
+    int k = 0, j;
+    while (*p) {
+        char tok[64];
+        long tl = 0;
+        while (p[tl] && p[tl] != '|') tl++;
+        snprintf(tok, sizeof tok, "%.*s", (int)(tl < 63 ? tl : 63), p);
+        for (j = 0; names[j]; j++)
+            if (!qa_ieq(tok, names[j])) return k;
+        k++;
+        p += tl;
+        if (*p == '|') p++;
+    }
+    return -1;
+}
+
+static const char *const qa_invoke_names[] = {"click", "press", "activate", "jump", "open", 0};
+static const char *const qa_toggle_names[] = {"toggle", "click", "press", "activate", 0};
+static const char *const qa_expand_names[] = {"expand or contract", "expand or collapse", "expand", "collapse", "activate", 0};
+
+static void qa_list_add(qa_out *o, int *first, const char *s) {
+    qa_puts(o, *first ? "\"" : ",\"");
+    qa_puts(o, s);
+    qa_puts(o, "\"");
+    *first = 0;
+}
+
+/* One node object for element ID at DEPTH. */
+static void qa_node_json(qa_out *o, long id, int depth, const qa_node *n) {
+    char t[160];
+    int first = 1, k;
+    const char *role = qa_role_of(n);
+    qa_ref *e = &qa_ids[id - 1];
+    k = snprintf(t, sizeof t, "{\"id\":\"e%ld\",", id);
+    qa_put(o, t, k);
+    if (e->parent > 0) k = snprintf(t, sizeof t, "\"parent\":\"e%ld\",", e->parent);
+    else k = snprintf(t, sizeof t, "\"parent\":null,");
+    qa_put(o, t, k);
+    k = snprintf(t, sizeof t, "\"depth\":%d,\"role\":", depth);
+    qa_put(o, t, k);
+    qa_jstr(o, role);
+    qa_puts(o, ",\"name\":");
+    qa_jstr(o, n->name);
+    if (n->has_text && !strcmp(role, "edit") && strcmp(n->role, "password text")) {
+        dbu_msg m;
+        dbu_rd r;
+        if (dbu_call(&qa_bus, &m, e->bus, e->path, "org.a11y.atspi.Text", "GetText", "ii", 0, 400) == 0) {
+            dbu_r_init(&m, &r);
+            qa_puts(o, ",\"value\":");
+            qa_jstr(o, dbu_r_str(&r, 0));
+        }
+        dbu_msg_free(&m);
+    }
+    if (n->has_comp) k = snprintf(t, sizeof t, ",\"bounds\":[%d,%d,%d,%d]", n->x, n->y, n->w, n->h);
+    else k = snprintf(t, sizeof t, ",\"bounds\":null");
+    qa_put(o, t, k);
+    k = snprintf(t, sizeof t, ",\"pid\":%d,\"states\":[", e->pid);
+    qa_put(o, t, k);
+    if (qa_state(n, QA_ENABLED) || qa_state(n, QA_SENSITIVE)) qa_list_add(o, &first, "enabled");
+    if (qa_state(n, QA_FOCUSABLE)) qa_list_add(o, &first, "focusable");
+    if (qa_state(n, QA_FOCUSED)) qa_list_add(o, &first, "focused");
+    if (n->has_comp && !qa_state(n, QA_SHOWING)) qa_list_add(o, &first, "offscreen");
+    if (!strcmp(n->role, "password text")) qa_list_add(o, &first, "password");
+    if (qa_state(n, QA_CHECKED)) qa_list_add(o, &first, "checked");
+    if (qa_state(n, QA_INDETERMINATE)) qa_list_add(o, &first, "mixed");
+    if (qa_state(n, QA_EXPANDED)) qa_list_add(o, &first, "expanded");
+    else if (qa_state(n, QA_COLLAPSED) || qa_state(n, QA_EXPANDABLE)) qa_list_add(o, &first, "collapsed");
+    if (qa_state(n, QA_SELECTED)) qa_list_add(o, &first, "selected");
+    if (qa_state(n, QA_READ_ONLY) || (n->has_text && !n->has_edit && !strcmp(role, "edit"))) qa_list_add(o, &first, "readonly");
+    qa_puts(o, "],\"actions\":[");
+    first = 1;
+    if (qa_action_idx(n, qa_invoke_names) >= 0) qa_list_add(o, &first, "invoke");
+    if (qa_state(n, QA_FOCUSABLE)) qa_list_add(o, &first, "focus");
+    if (n->has_edit) qa_list_add(o, &first, "set_value");
+    if (qa_state(n, QA_CHECKABLE) || !strcmp(n->role, "check box") || !strcmp(n->role, "toggle button") ||
+        !strcmp(n->role, "check menu item"))
+        if (qa_action_idx(n, qa_toggle_names) >= 0) qa_list_add(o, &first, "toggle");
+    if (qa_state(n, QA_EXPANDABLE) && qa_action_idx(n, qa_expand_names) >= 0) {
+        qa_list_add(o, &first, "expand");
+        qa_list_add(o, &first, "collapse");
+    }
+    if (qa_state(n, QA_SELECTABLE)) qa_list_add(o, &first, "select");
+    if (n->has_comp) qa_list_add(o, &first, "scroll_into_view");
+    if (n->actions[0]) qa_list_add(o, &first, "default_action");
+    if (n->has_comp && n->w > 0 && n->h > 0) {
+        qa_list_add(o, &first, "click");
+        qa_list_add(o, &first, "double_click");
+        qa_list_add(o, &first, "right_click");
+    }
+    qa_puts(o, "],\"atspi_role\":");
+    qa_jstr(o, n->role);
+    qa_puts(o, "}");
+}
+
+typedef struct qa_walk {
+    qa_out *o;
+    int max_depth, max_nodes, all, count, seen, cut, find;
+    const qa_filter *f;
+} qa_walk;
+
+static int qa_match(const qa_walk *w, const qa_node *n) {
+    const char *want = w->f ? w->f->role : 0;
+    if (want && want[0] && qa_ieq(qa_role_of(n), want) && qa_ieq(n->role, want)) return 0;
+    if (w->f && w->f->name && w->f->name[0] && !qa_ci_contains(n->name, w->f->name)) return 0;
+    return 1;
+}
+
+static void qa_emit(qa_walk *w, long id, int depth, const qa_node *n) {
+    if (w->count >= w->max_nodes) {
+        w->cut = 1;
+        return;
+    }
+    if (w->count) qa_put(w->o, ",", 1);
+    qa_node_json(w->o, id, depth, n);
+    w->count++;
+}
+
+static void qa_visit(qa_walk *w, const char *bus, const char *path, int depth, long parent, int pid) {
+    qa_node n;
+    dbu_msg m;
+    dbu_rd r;
+    long end, id, i, nk = 0;
+    static char kb[QA_ROOT_DEPTH][256][64];
+    static char kp[QA_ROOT_DEPTH][256][160];
+    if (w->cut || depth >= QA_ROOT_DEPTH) return;
+    qa_info(bus, path, &n);
+    w->seen++;
+    if (!w->all && depth > 0 && n.has_comp && !qa_state(&n, QA_SHOWING)) return;
+    id = qa_id_of(bus, path, parent, pid);
+    if (!id) {
+        w->cut = 1;
+        return;
+    }
+    if (!w->find || qa_match(w, &n)) qa_emit(w, id, depth, &n);
+    if (depth >= w->max_depth) {
+        if (!w->find) return;
+    }
+    if (dbu_call(&qa_bus, &m, bus, path, "org.a11y.atspi.Accessible", "GetChildren", "") != 0) {
+        dbu_msg_free(&m);
+        return;
+    }
+    dbu_r_init(&m, &r);
+    dbu_r_array(&r, '(', &end);
+    while (dbu_r_more(&r, end) && nk < 256) {
+        dbu_r_struct(&r);
+        snprintf(kb[depth][nk], 64, "%s", dbu_r_str(&r, 0));
+        snprintf(kp[depth][nk], 160, "%s", dbu_r_str(&r, 0));
+        nk++;
+    }
+    dbu_msg_free(&m);
+    if (nk >= 256) w->cut = 1;
+    if (depth >= w->max_depth) return; /* find: depth limits the search too */
+    for (i = 0; i < nk && !w->cut; i++) {
+        if (!strcmp(kp[depth][i], "/org/a11y/atspi/null")) continue;
+        qa_visit(w, kb[depth][i], kp[depth][i], depth + 1, id, pid);
+    }
+}
+
+/* The registry's applications into BUS/PATH (at most 64); count, or -errno with a reason. */
+static long qa_apps(qa_out *o, char bus[][64], char path[][160]) {
+    dbu_msg m;
+    dbu_rd r;
+    long end, nk = 0;
+    int rc = dbu_call(&qa_bus, &m, "org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root",
+                      "org.a11y.atspi.Accessible", "GetChildren", "");
+    if (rc < 0) {
+        dbu_msg_free(&m);
+        qa_puts(o, "registry GetChildren failed");
+        return rc;
+    }
+    dbu_r_init(&m, &r);
+    dbu_r_array(&r, '(', &end);
+    while (dbu_r_more(&r, end) && nk < 64) {
+        dbu_r_struct(&r);
+        snprintf(bus[nk], 64, "%s", dbu_r_str(&r, 0));
+        snprintf(path[nk], 160, "%s", dbu_r_str(&r, 0));
+        nk++;
+    }
+    dbu_msg_free(&m);
+    return nk;
+}
+
+/* Id of the focused, showing element under BUS PATH (depth-first), or 0. */
+static long qa_focus_in(const char *bus, const char *path, int depth, long parent, int pid) {
+    qa_node n;
+    dbu_msg m;
+    dbu_rd r;
+    long end, id, i, nk = 0, hit = 0;
+    static char fb[QA_ROOT_DEPTH][256][64];
+    static char fp[QA_ROOT_DEPTH][256][160];
+    if (depth >= QA_ROOT_DEPTH) return 0;
+    qa_info(bus, path, &n);
+    if (depth > 0 && n.has_comp && !qa_state(&n, QA_SHOWING)) return 0;
+    id = qa_id_of(bus, path, parent, pid);
+    if (!id) return 0;
+    if (qa_state(&n, QA_FOCUSED)) return id;
+    if (dbu_call(&qa_bus, &m, bus, path, "org.a11y.atspi.Accessible", "GetChildren", "") != 0) {
+        dbu_msg_free(&m);
+        return 0;
+    }
+    dbu_r_init(&m, &r);
+    dbu_r_array(&r, '(', &end);
+    while (dbu_r_more(&r, end) && nk < 256) {
+        dbu_r_struct(&r);
+        snprintf(fb[depth][nk], 64, "%s", dbu_r_str(&r, 0));
+        snprintf(fp[depth][nk], 160, "%s", dbu_r_str(&r, 0));
+        nk++;
+    }
+    dbu_msg_free(&m);
+    for (i = 0; i < nk && !hit; i++) {
+        if (!strcmp(fp[depth][i], "/org/a11y/atspi/null")) continue;
+        hit = qa_focus_in(fb[depth][i], fp[depth][i], depth + 1, id, pid);
+    }
+    return hit;
+}
+
+/* Walk from ROOT ("desktop", "focus" or "eN") into W. */
+static int qa_walk_root(qa_walk *w, const char *root, const char *app) {
+    static char ab[64][64], ap[64][160];
+    long nk, i;
+    if (root && root[0] == 'e') {
+        long id = qa_parse_el(root);
+        qa_ref *e;
+        if (!id) {
+            qa_puts(w->o, "unknown element id (run a11y_tree or a11y_find first)");
+            return -ENOENT;
+        }
+        e = &qa_ids[id - 1];
+        qa_visit(w, e->bus, e->path, 0, e->parent, e->pid);
+        return 0;
+    }
+    if (root && root[0] && strcmp(root, "desktop") && strcmp(root, "focus")) {
+        qa_puts(w->o, "root must be \"desktop\", \"focus\" or an element id like \"e12\"");
+        return -EINVAL;
+    }
+    nk = qa_apps(w->o, ab, ap);
+    if (nk < 0) return (int)nk;
+    if (root && !strcmp(root, "focus")) {
+        /* the focused element: search every application for the FOCUSED state, then walk from it */
+        for (i = 0; i < nk; i++) {
+            long id = qa_focus_in(ab[i], ap[i], 0, 0, qa_pid_of(ab[i]));
+            if (id > 0) {
+                qa_ref *e = &qa_ids[id - 1];
+                qa_visit(w, e->bus, e->path, 0, e->parent, e->pid);
+                return 0;
+            }
+        }
+        qa_puts(w->o, "no element has the keyboard focus");
+        return -ENOENT;
+    }
+    for (i = 0; i < nk && !w->cut; i++) {
+        int pid = qa_pid_of(ab[i]);
+        if (app && app[0]) {
+            qa_node an;
+            qa_info(ab[i], ap[i], &an);
+            if (!qa_ci_contains(an.name, app)) continue;
+        }
+        qa_visit(w, ab[i], ap[i], 0, 0, pid);
+    }
+    return 0;
+}
+
+static void qa_walk_init(qa_walk *w, qa_out *o, int depth, int max, int all) {
+    memset(w, 0, sizeof *w);
+    w->o = o;
+    w->max_depth = depth > 0 ? depth : 6;
+    w->max_nodes = max > 0 ? max : 1500;
+    w->all = all;
+}
+
+static int qa_walk_out(qa_out *o, qa_out *nodes, qa_walk *w, int rc) {
+    char t[64];
+    int k;
+    if (rc < 0) {
+        o->n = 0;
+        qa_put(o, nodes->p ? nodes->p : "", nodes->n);
+        free(nodes->p);
+        return rc;
+    }
+    qa_puts(o, "\"nodes\":[");
+    qa_put(o, nodes->p ? nodes->p : "", nodes->n);
+    k = snprintf(t, sizeof t, "],\"cut\":%s,\"seen\":%d", w->cut ? "true" : "false", w->seen);
+    qa_put(o, t, k);
+    free(nodes->p);
+    return o->oom || nodes->oom ? -ENOMEM : 0;
+}
+
+/* The accessibility tree from ROOT ("desktop" by default, "focus", or "eN"), DEPTH levels
+   (default 6), at most MAX nodes (default 1500); ALL keeps offscreen elements; APP (optional)
+   keeps only applications whose name contains it. */
+int qa_tree(qa_out *o, const char *root, int depth, int max, int all, const char *app) {
+    qa_walk w;
+    qa_out nodes;
+    int rc = qa_connect(o);
+    if (rc < 0) return rc;
+    memset(&nodes, 0, sizeof nodes);
+    qa_walk_init(&w, &nodes, depth, max, all);
+    rc = qa_walk_root(&w, root, app);
+    return qa_walk_out(o, &nodes, &w, rc);
+}
+
+/* Elements under ROOT matching F (role exact, name substring), searching DEPTH levels (default 40). */
+int qa_find(qa_out *o, const qa_filter *f, const char *root, int depth, int max, int all) {
+    qa_walk w;
+    qa_out nodes;
+    int rc = qa_connect(o);
+    if (rc < 0) return rc;
+    memset(&nodes, 0, sizeof nodes);
+    qa_walk_init(&w, &nodes, depth > 0 ? depth : 40, max, all);
+    w.find = 1;
+    w.f = f;
+    rc = qa_walk_root(&w, root, 0);
+    return qa_walk_out(o, &nodes, &w, rc);
+}
+
+typedef struct qa_hit {
+    int x, y, depth;
+    long id, area;
+} qa_hit;
+
+/* Depth-first hit test under BUS PATH: keep the smallest showing element containing the point
+   (the deeper one on a tie). Popup menus hang off their menu in the tree, outside the window's
+   geometry, so a walk finds them where Component.GetAccessibleAtPoint does not. */
+static void qa_hit_in(qa_hit *h, const char *bus, const char *path, int depth, long parent, int pid) {
+    qa_node n;
+    dbu_msg m;
+    dbu_rd r;
+    long end, id, i, nk = 0;
+    static char hb[QA_ROOT_DEPTH][256][64];
+    static char hp[QA_ROOT_DEPTH][256][160];
+    if (depth >= QA_ROOT_DEPTH) return;
+    qa_info(bus, path, &n);
+    if (depth > 0 && n.has_comp && !qa_state(&n, QA_SHOWING)) return;
+    id = qa_id_of(bus, path, parent, pid);
+    if (!id) return;
+    if (n.has_comp && n.w > 0 && n.h > 0 && h->x >= n.x && h->y >= n.y && h->x < n.x + n.w && h->y < n.y + n.h) {
+        long area = (long)n.w * n.h;
+        if (!h->id || area < h->area || (area == h->area && depth > h->depth)) {
+            h->id = id;
+            h->area = area;
+            h->depth = depth;
+        }
+    }
+    if (dbu_call(&qa_bus, &m, bus, path, "org.a11y.atspi.Accessible", "GetChildren", "") != 0) {
+        dbu_msg_free(&m);
+        return;
+    }
+    dbu_r_init(&m, &r);
+    dbu_r_array(&r, '(', &end);
+    while (dbu_r_more(&r, end) && nk < 256) {
+        dbu_r_struct(&r);
+        snprintf(hb[depth][nk], 64, "%s", dbu_r_str(&r, 0));
+        snprintf(hp[depth][nk], 160, "%s", dbu_r_str(&r, 0));
+        nk++;
+    }
+    dbu_msg_free(&m);
+    for (i = 0; i < nk; i++) {
+        if (!strcmp(hp[depth][i], "/org/a11y/atspi/null")) continue;
+        qa_hit_in(h, hb[depth][i], hp[depth][i], depth + 1, id, pid);
+    }
+}
+
+/* The element at screen point X,Y: the smallest showing element that contains it. */
+int qa_at(qa_out *o, int x, int y) {
+    static char ab[64][64], ap[64][160];
+    long nk, i;
+    int rc = qa_connect(o);
+    qa_hit h;
+    qa_node n;
+    qa_ref *e;
+    if (rc < 0) return rc;
+    nk = qa_apps(o, ab, ap);
+    if (nk < 0) return (int)nk;
+    memset(&h, 0, sizeof h);
+    h.x = x;
+    h.y = y;
+    for (i = 0; i < nk; i++) qa_hit_in(&h, ab[i], ap[i], 0, 0, qa_pid_of(ab[i]));
+    if (!h.id) {
+        qa_puts(o, "no accessible element at that point");
+        return -ENOENT;
+    }
+    e = &qa_ids[h.id - 1];
+    qa_info(e->bus, e->path, &n);
+    qa_puts(o, "\"node\":");
+    qa_node_json(o, h.id, h.depth, &n);
+    return o->oom ? -ENOMEM : 0;
+}
+
+static int qa_do(qa_out *o, qa_ref *e, int idx, const char *done) {
+    dbu_msg m;
+    dbu_rd r;
+    int rc, ok = 0;
+    if (idx < 0) {
+        qa_puts(o, "element has no such action");
+        return -ENOTSUP;
+    }
+    rc = dbu_call(&qa_bus, &m, e->bus, e->path, "org.a11y.atspi.Action", "DoAction", "i", idx);
+    if (rc == 0) {
+        dbu_r_init(&m, &r);
+        ok = (int)dbu_r_u32(&r);
+    }
+    dbu_msg_free(&m);
+    if (rc != 0 || !ok) {
+        qa_puts(o, "the element refused the action");
+        return rc ? rc : -EIO;
+    }
+    qa_puts(o, "\"done\":");
+    qa_jstr(o, done);
+    return 0;
+}
+
+static int qa_simple(qa_out *o, qa_ref *e, const char *iface, const char *member, const char *done, const char *fail) {
+    dbu_msg m;
+    int rc = dbu_call(&qa_bus, &m, e->bus, e->path, iface, member, "");
+    dbu_msg_free(&m);
+    if (rc != 0) {
+        qa_puts(o, fail);
+        return rc;
+    }
+    qa_puts(o, "\"done\":");
+    qa_jstr(o, done);
+    return 0;
+}
+
+/* Act on element EL ("e12"). ACTION: invoke (default), focus, set_value (VALUE), toggle, expand,
+   collapse, select, scroll_into_view, default_action, get_value, an action name the element lists,
+   or one the host carries out: click, double_click, right_click (members "pointer" + "bounds")
+   and type (focus first, then member "keys" with VALUE). Every success also carries "bounds". */
+int qa_act(qa_out *o, const char *el, const char *action, const char *value) {
+    qa_ref *e;
+    qa_node n;
+    dbu_msg m;
+    dbu_rd r;
+    long id;
+    int rc = qa_connect(o);
+    char t[96];
+    if (rc < 0) return rc;
+    id = qa_parse_el(el);
+    if (!id) {
+        qa_puts(o, "unknown element id (run a11y_tree or a11y_find first)");
+        return -ENOENT;
+    }
+    e = &qa_ids[id - 1];
+    qa_info(e->bus, e->path, &n);
+    if (!n.role[0]) {
+        qa_puts(o, "element is gone");
+        return -ENOENT;
+    }
+    if (!action || !action[0]) action = "invoke";
+    if (n.has_comp) snprintf(t, sizeof t, "\"bounds\":[%d,%d,%d,%d],", n.x, n.y, n.w, n.h);
+    else snprintf(t, sizeof t, "\"bounds\":null,");
+    if (!strcmp(action, "click") || !strcmp(action, "double_click") || !strcmp(action, "right_click")) {
+        if (!n.has_comp || n.w <= 0 || n.h <= 0) {
+            qa_puts(o, "element has no screen bounds to click");
+            return -ENOTSUP;
+        }
+        if (!qa_state(&n, QA_SHOWING)) {
+            qa_puts(o, "element is offscreen (scroll_into_view first)");
+            return -ENOTSUP;
+        }
+        qa_puts(o, t);
+        qa_puts(o, "\"pointer\":");
+        qa_jstr(o, action);
+        return 0;
+    }
+    if (!strcmp(action, "type")) {
+        if (!value) {
+            qa_puts(o, "type needs a value");
+            return -EINVAL;
+        }
+        if (n.has_comp && qa_state(&n, QA_FOCUSABLE) && !qa_state(&n, QA_FOCUSED)) {
+            rc = dbu_call(&qa_bus, &m, e->bus, e->path, "org.a11y.atspi.Component", "GrabFocus", "");
+            dbu_msg_free(&m);
+        }
+        qa_puts(o, t);
+        qa_puts(o, "\"keys\":");
+        qa_jstr(o, value);
+        return 0;
+    }
+    qa_puts(o, t);
+    if (!strcmp(action, "focus")) {
+        if (!n.has_comp) {
+            qa_puts(o, "element cannot take focus");
+            return -ENOTSUP;
+        }
+        return qa_simple(o, e, "org.a11y.atspi.Component", "GrabFocus", "focus", "GrabFocus failed");
+    }
+    if (!strcmp(action, "scroll_into_view")) {
+        if (!n.has_comp) {
+            qa_puts(o, "element has no component interface");
+            return -ENOTSUP;
+        }
+        rc = dbu_call(&qa_bus, &m, e->bus, e->path, "org.a11y.atspi.Component", "ScrollTo", "u", 6 /* ANYWHERE */);
+        dbu_msg_free(&m);
+        if (rc != 0) {
+            qa_puts(o, "ScrollTo failed");
+            return rc;
+        }
+        qa_puts(o, "\"done\":\"scroll_into_view\"");
+        return 0;
+    }
+    if (!strcmp(action, "set_value")) {
+        if (!n.has_edit || !value) {
+            qa_puts(o, !value ? "set_value needs a value" : "element text is not editable");
+            return -ENOTSUP;
+        }
+        rc = dbu_call(&qa_bus, &m, e->bus, e->path, "org.a11y.atspi.EditableText", "SetTextContents", "s", value);
+        dbu_msg_free(&m);
+        if (rc != 0) {
+            qa_puts(o, "SetTextContents failed");
+            return rc;
+        }
+        qa_puts(o, "\"done\":\"set_value\"");
+        return 0;
+    }
+    if (!strcmp(action, "get_value")) {
+        if (!n.has_text) {
+            qa_puts(o, "element has no text interface");
+            return -ENOTSUP;
+        }
+        rc = dbu_call(&qa_bus, &m, e->bus, e->path, "org.a11y.atspi.Text", "GetText", "ii", 0, -1);
+        if (rc == 0) {
+            dbu_r_init(&m, &r);
+            qa_puts(o, "\"done\":\"get_value\",\"value\":");
+            qa_jstr(o, dbu_r_str(&r, 0));
+        } else {
+            qa_puts(o, "GetText failed");
+        }
+        dbu_msg_free(&m);
+        return rc;
+    }
+    if (!strcmp(action, "select")) {
+        int idx = -1;
+        qa_ref *p = e->parent > 0 ? &qa_ids[e->parent - 1] : 0;
+        if (!p) {
+            qa_puts(o, "element's parent is unknown (find it through a11y_tree first)");
+            return -ENOENT;
+        }
+        rc = dbu_call(&qa_bus, &m, e->bus, e->path, "org.a11y.atspi.Accessible", "GetIndexInParent", "");
+        if (rc == 0) {
+            dbu_r_init(&m, &r);
+            idx = dbu_r_i32(&r);
+        }
+        dbu_msg_free(&m);
+        if (idx < 0) {
+            qa_puts(o, "GetIndexInParent failed");
+            return -EIO;
+        }
+        rc = dbu_call(&qa_bus, &m, p->bus, p->path, "org.a11y.atspi.Selection", "SelectChild", "i", idx);
+        if (rc == 0) {
+            dbu_r_init(&m, &r);
+            if (!dbu_r_u32(&r)) rc = -EIO;
+        }
+        dbu_msg_free(&m);
+        if (rc != 0) {
+            /* not in a selection container: fall back to the element's own click-like action */
+            o->n = 0;
+            qa_puts(o, t);
+            return qa_do(o, e, qa_action_idx(&n, qa_invoke_names), "select");
+        }
+        qa_puts(o, "\"done\":\"select\"");
+        return 0;
+    }
+    if (!strcmp(action, "invoke")) return qa_do(o, e, qa_action_idx(&n, qa_invoke_names), "invoke");
+    if (!strcmp(action, "toggle")) return qa_do(o, e, qa_action_idx(&n, qa_toggle_names), "toggle");
+    if (!strcmp(action, "default_action")) return qa_do(o, e, n.actions[0] ? 0 : -1, "default_action");
+    if (!strcmp(action, "expand") || !strcmp(action, "collapse")) {
+        int want = !strcmp(action, "expand");
+        if (qa_state(&n, QA_EXPANDED) == want) {
+            qa_puts(o, "\"done\":");
+            qa_jstr(o, want ? "already expanded" : "already collapsed");
+            return 0;
+        }
+        return qa_do(o, e, qa_action_idx(&n, qa_expand_names), action);
+    }
+    {
+        const char *one[2];
+        one[0] = action;
+        one[1] = 0;
+        return qa_do(o, e, qa_action_idx(&n, one), action);
+    }
+}
+
+/* Is the accessibility bus reachable? 0, or -errno with the reason in O. */
+int qa_status(qa_out *o) { return qa_connect(o); }

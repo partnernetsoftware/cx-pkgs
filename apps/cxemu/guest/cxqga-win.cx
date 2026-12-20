@@ -1,0 +1,988 @@
+/* apps/cxemu/guest/cxqga-win.cx -- cxemu guest agent for Windows guests (win/x86_64, win/arm64).
+ *
+ * Same wire protocol as cxqga (the Linux agent): one JSON object per line each way; every request
+ * carries an "id" and gets exactly one reply with that id and "ok" true or false (with "error").
+ * No silent failure, no size cap below 48 MiB.
+ *
+ *   {"id":1,"op":"ping"}                         -> "agent", "pid", "uptime"
+ *   {"id":2,"op":"status"}                       -> "os", "arch", "a11y":"uia", "screen":[w,h], "uia"
+ *                                                   (true, or the reason it is unavailable),
+ *                                                   "session", "input_desktop" ("Default"; "Winlogon"
+ *                                                   on the login/lock screen; null: input goes nowhere)
+ *   {"id":3,"op":"exec","argv":["cmd","/c","ver"],"timeout_ms":30000}
+ *                                                -> "code", "out" (stdout+stderr as text up to the
+ *                                                   first NUL, base64), "cut"
+ *   {"id":4,"op":"spawn","argv":["notepad.exe"]} -> "pid" (detached, no stdio, not waited for)
+ *   {"id":5,"op":"read","path":"C:/x.txt"}       -> "data" (base64)
+ *   {"id":6,"op":"write","path":"C:/x.txt","data":"aGk="}  -> "bytes"
+ *
+ * Accessibility through UI Automation (control view). Elements are "e<N>" ids, stable for the
+ * element's life across calls (keyed by its UIA runtime id); bounds are physical screen pixels,
+ * the same space as a framebuffer screenshot and as the input op:
+ *   {"id":7,"op":"a11y_tree","root":"desktop","depth":6,"max":1500,"all":false}
+ *        root: "desktop" (default), "focus", or an element id; depth from the root (default 6);
+ *        all: include offscreen elements (default false)
+ *        -> "nodes":[{"id","parent","depth","role","name","aid","cls","value","bounds":[x,y,w,h],
+ *                     "pid","states":[...],"actions":[...]}], "cut" (max reached)
+ *   {"id":8,"op":"a11y_find","role":"button","name":"OK","aid":"...","cls":"...", + a11y_tree keys}
+ *        name/aid/cls match case-insensitive substrings; role exact -> "nodes" (matches only;
+ *        "parent" still names the real parent)
+ *   {"id":9,"op":"a11y_at","x":10,"y":20}         -> "node" at that pixel
+ *   {"id":10,"op":"a11y_act","el":"e5","action":"invoke","value":"..."}
+ *        actions: invoke focus set_value toggle expand collapse select scroll_into_view close
+ *        default_action, and by pixels at the element's centre: click double_click right_click;
+ *        type (focus, then type "value" as keys); the reply carries the element's "bounds" after
+ *        the action (as on Linux) unless the element is gone
+ *   {"id":11,"op":"input","kind":"click","x":10,"y":20,"button":"left","count":1}
+ *        kinds: move, click, scroll (dy, dx notches), type (text), key (combo "ctrl+s")
+ *   {"id":12,"op":"clipboard_get"}               -> "text" (UTF-8, "" when the clipboard has no text)
+ *   {"id":13,"op":"clipboard_set","text":"..."}  -> "done"
+ *   {"id":14,"op":"type_text","text":"中文","method":"unicode|paste"}  -> "done": unicode = SendInput
+ *        KEYEVENTF_UNICODE (committed characters, any input method bypassed); paste = clipboard, then ctrl+v
+ *   (the same verbs and replies as the Linux agent)
+ *
+ * Transport: --port COM2 (default; the VM's second serial port, like ttyS1 for cxqga; when there is
+ * no such port, the PL011 UART ACPI\\ARMH0011 _UID 1 of an arm64 VM by its device interface) or --stdio
+ * (tests, or a host-side relay). On start it prints {"event":"ready",...}.
+ *
+ *   cxqga-win [--port COMn | --stdio] */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use json.json
+#pragma cx use crypto.b64
+#pragma cx use win.uia
+#pragma cx use win.input
+#pragma cx use win.clip
+
+#define QW_VERSION "cxqga-win 0.1"
+enum { QW_LINE_MAX = 64 << 20, QW_DATA_MAX = 48 << 20, QW_OUT_MAX = 8 << 20, QW_REG_MAX = 8192, QW_HASH = 16384 };
+
+/* ---- transport ---- */
+static int qw_stdio;
+static int qw_in_fd = 0, qw_out_fd = 1;
+
+#if defined(_WIN32)
+#if defined(__x86_64__)
+#define QW_ABI __attribute__((ms_abi))
+#else
+#define QW_ABI
+#endif
+#define QW_U64 unsigned long long
+#define qw_fn6 QW_U64 (QW_ABI *)(QW_U64, QW_U64, QW_U64, QW_U64, QW_U64, QW_U64)
+#define QW_C6(f, a, b, c, d, e, g) ((qw_fn6)(f))((QW_U64)(a), (QW_U64)(b), (QW_U64)(c), (QW_U64)(d), (QW_U64)(e), (QW_U64)(g))
+typedef QW_U64 (QW_ABI *qw_fn8)(QW_U64, QW_U64, QW_U64, QW_U64, QW_U64, QW_U64, QW_U64, QW_U64);
+static void *qw_com, *qw_f_read, *qw_f_write, *qw_f_tick;
+
+/* COMn opened raw: 115200 8N1 binary, reads return what is there within 200 ms */
+static int qw_com_open(const char *port) {
+    void *k = LoadLibraryA("kernel32.dll"), *f_open, *f_gst, *f_sst, *f_sto;
+    char path[64];
+    unsigned char dcb[28];
+    unsigned to[5];
+    QW_U64 h;
+    if (!k) return -ENOSYS;
+    f_open = GetProcAddress(k, "CreateFileA");
+    f_gst = GetProcAddress(k, "GetCommState");
+    f_sst = GetProcAddress(k, "SetCommState");
+    f_sto = GetProcAddress(k, "SetCommTimeouts");
+    qw_f_read = GetProcAddress(k, "ReadFile");
+    qw_f_write = GetProcAddress(k, "WriteFile");
+    if (!f_open || !f_gst || !f_sst || !f_sto || !qw_f_read || !qw_f_write) return -ENOSYS;
+    snprintf(path, sizeof path, "\\\\.\\%s", port);
+    {
+        qw_fn8 op = (qw_fn8)f_open;
+        h = op((QW_U64)(uintptr_t)path, 0xC0000000u /* GENERIC_READ|WRITE */, 0, 0, 3 /* OPEN_EXISTING */, 0, 0, 0);
+    }
+    if (h == (QW_U64)-1LL || h == 0) {
+        /* No such COM port. Windows on Arm has no 16550 driver: the VM's second UART is a PL011
+           (ACPI\ARMH0011, _UID 1) on the SerCx2 driver, which has no COMn name but publishes the
+           COM port device interface when ACPI gives it a SerCx-FriendlyName. Open it by that path. */
+        static const unsigned char comport_guid[16] = { 0xe0, 0xd1, 0xe0, 0x86, 0x89, 0x80, 0xd0, 0x11,
+                                                        0x9c, 0xe4, 0x08, 0x00, 0x3e, 0x30, 0x1f, 0x73 };
+        static char list[8192];
+        void *cm = LoadLibraryA("cfgmgr32.dll");
+        void *f_list = cm ? GetProcAddress(cm, "CM_Get_Device_Interface_ListA") : 0;
+        const char *e, *pick = 0;
+        h = 0;
+        list[0] = list[1] = 0;
+        if (f_list && QW_C6(f_list, (uintptr_t)comport_guid, 0, (uintptr_t)list, sizeof list, 0, 0) == 0) {
+            for (e = list; *e; e += strlen(e) + 1) {
+                const char *q;
+                for (q = e; *q; q++) {
+                    static const char want[] = "armh0011#1#";
+                    int k = 0;
+                    while (want[k] && (q[k] | 0x20) == want[k]) k++; /* '#' and digits keep their value under |0x20 */
+                    if (!want[k]) pick = e;
+                }
+            }
+        }
+        if (pick) {
+            qw_fn8 op = (qw_fn8)f_open;
+            h = op((QW_U64)(uintptr_t)pick, 0xC0000000u, 0, 0, 3, 0, 0, 0);
+        }
+        if (h == (QW_U64)-1LL || h == 0) return -ENOENT;
+    }
+    memset(dcb, 0, sizeof dcb);
+    dcb[0] = 28;
+    if (QW_C6(f_gst, h, (uintptr_t)dcb, 0, 0, 0, 0)) {
+        unsigned baud = 115200, bits = 1; /* fBinary only: no parity check, no flow control */
+        memcpy(dcb + 4, &baud, 4);
+        memcpy(dcb + 8, &bits, 4);
+        dcb[18] = 8;
+        dcb[19] = 0;
+        dcb[20] = 0;
+        QW_C6(f_sst, h, (uintptr_t)dcb, 0, 0, 0, 0);
+    }
+    to[0] = 0xFFFFFFFFu; /* ReadIntervalTimeout */
+    to[1] = 0xFFFFFFFFu; /* ReadTotalTimeoutMultiplier */
+    to[2] = 200;         /* ReadTotalTimeoutConstant */
+    to[3] = 0;
+    to[4] = 0;
+    QW_C6(f_sto, h, (uintptr_t)to, 0, 0, 0, 0);
+    qw_com = (void *)(uintptr_t)h;
+    return 0;
+}
+
+static long qw_com_read(void *buf, long n) {
+    unsigned got = 0;
+    if (!QW_C6(qw_f_read, (uintptr_t)qw_com, (uintptr_t)buf, (QW_U64)n, (uintptr_t)&got, 0, 0)) return -EIO;
+    return (long)got;
+}
+
+static int qw_com_write(const char *s, long n) {
+    while (n > 0) {
+        unsigned put = 0, chunk = n > (1 << 20) ? (1u << 20) : (unsigned)n;
+        if (!QW_C6(qw_f_write, (uintptr_t)qw_com, (uintptr_t)s, chunk, (uintptr_t)&put, 0, 0) || put == 0) return -EIO;
+        s += put;
+        n -= put;
+    }
+    return 0;
+}
+
+static long qw_uptime_s(void) {
+    if (!qw_f_tick) {
+        void *k = LoadLibraryA("kernel32.dll");
+        if (k) qw_f_tick = GetProcAddress(k, "GetTickCount64");
+    }
+    return qw_f_tick ? (long)(QW_C6(qw_f_tick, 0, 0, 0, 0, 0, 0) / 1000) : 0;
+}
+#else
+static void *qw_com;
+static int qw_com_open(const char *port) {
+    (void)port;
+    return -ENOSYS;
+}
+static long qw_com_read(void *buf, long n) {
+    (void)buf;
+    (void)n;
+    return -ENOSYS;
+}
+static int qw_com_write(const char *s, long n) {
+    (void)s;
+    (void)n;
+    return -ENOSYS;
+}
+static long qw_uptime_s(void) { return 0; }
+#endif
+
+static void qw_send(const char *s, long n) {
+    int r = qw_stdio ? sy_write_all(qw_out_fd, s, n) : qw_com_write(s, n);
+    if (r < 0) sy_eprintf("cxqga-win: write failed\n");
+}
+
+static long qw_recv(char *buf, long n) {
+    if (qw_stdio) return sy_read(qw_in_fd, buf, n);
+    return qw_com_read(buf, n);
+}
+
+/* ---- growable output buffer with JSON helpers ---- */
+typedef struct {
+    char *p;
+    long n, cap;
+    int oom;
+} qw_buf;
+
+static void qw_put(qw_buf *b, const char *s, long n) {
+    if (b->oom) return;
+    if (b->n + n + 1 > b->cap) {
+        long nc = b->cap ? b->cap : 4096;
+        char *q;
+        while (nc < b->n + n + 1) nc *= 2;
+        q = (char *)realloc(b->p, (size_t)nc);
+        if (!q) {
+            b->oom = 1;
+            return;
+        }
+        b->p = q;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->n, s, (size_t)n);
+    b->n += n;
+    b->p[b->n] = 0;
+}
+
+static void qw_puts(qw_buf *b, const char *s) { qw_put(b, s, (long)strlen(s)); }
+
+static void qw_putf(qw_buf *b, const char *fmt, long long v) {
+    char t[64];
+    int k = snprintf(t, sizeof t, fmt, v);
+    qw_put(b, t, k);
+}
+
+/* a JSON string literal of UTF-8 S */
+static void qw_jstr(qw_buf *b, const char *s) {
+    const char *run = s;
+    qw_put(b, "\"", 1);
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\' || c < 0x20) {
+            char e[8];
+            qw_put(b, run, (long)(s - run));
+            if (c == '"') qw_put(b, "\\\"", 2);
+            else if (c == '\\') qw_put(b, "\\\\", 2);
+            else if (c == '\n') qw_put(b, "\\n", 2);
+            else if (c == '\r') qw_put(b, "\\r", 2);
+            else if (c == '\t') qw_put(b, "\\t", 2);
+            else {
+                snprintf(e, sizeof e, "\\u%04x", c);
+                qw_put(b, e, 6);
+            }
+            run = s + 1;
+        }
+    }
+    qw_put(b, run, (long)(s - run));
+    qw_put(b, "\"", 1);
+}
+
+static void qw_reply(qw_buf *b) {
+    if (b->oom) return;
+    qw_put(b, "\n", 1);
+    if (!b->oom) qw_send(b->p, b->n);
+}
+
+static void qw_err(double id, const char *what) {
+    qw_buf b = {0, 0, 0, 0};
+    {
+        char t[64];
+        int k = snprintf(t, sizeof t, "{\"id\":%.0f,\"ok\":false,\"error\":", id);
+        qw_put(&b, t, k);
+    }
+    qw_jstr(&b, what);
+    qw_puts(&b, "}");
+    qw_reply(&b);
+    free(b.p);
+}
+
+static void qw_ok_begin(qw_buf *b, double id) {
+    char t[64];
+    int k = snprintf(t, sizeof t, "{\"id\":%.0f,\"ok\":true", id);
+    b->p = 0;
+    b->n = b->cap = 0;
+    b->oom = 0;
+    qw_put(b, t, k);
+}
+
+static void qw_ok_end(qw_buf *b, double id) {
+    qw_puts(b, "}");
+    if (b->oom) qw_err(id, "reply: out of memory");
+    else qw_reply(b);
+    free(b->p);
+}
+
+/* PREFIX + base64(DATA) + "\"}\n" */
+static int qw_send_b64(const char *prefix, const unsigned char *data, long n) {
+    long cap = 4 * ((n + 2) / 3) + 8, k;
+    char *b = (char *)malloc((size_t)cap);
+    if (!b) return -ENOMEM;
+    k = cs_b64_encode(data, n, b, cap);
+    if (k < 0) {
+        free(b);
+        return (int)k;
+    }
+    qw_send(prefix, (long)strlen(prefix));
+    qw_send(b, k);
+    qw_send("\"}\n", 3);
+    free(b);
+    return 0;
+}
+
+/* ---- ping, status, exec, spawn, read, write ---- */
+static void qw_ping(double id) {
+    qw_buf b;
+    qw_ok_begin(&b, id);
+    qw_puts(&b, ",\"agent\":\"" QW_VERSION "\"");
+    qw_putf(&b, ",\"pid\":%lld", sy_pid());
+    qw_putf(&b, ",\"uptime\":\"%lld\"", qw_uptime_s());
+    qw_ok_end(&b, id);
+}
+
+static void qw_status(double id) {
+    qw_buf b;
+    int w = 0, h = 0, r;
+    char sc[128];
+    qw_ok_begin(&b, id);
+    qw_puts(&b, ",\"agent\":\"" QW_VERSION "\",\"os\":\"windows\",\"a11y\":\"uia\"");
+#if defined(__x86_64__)
+    qw_puts(&b, ",\"arch\":\"x86_64\"");
+#else
+    qw_puts(&b, ",\"arch\":\"arm64\"");
+#endif
+    if (wi_screen(&w, &h) == 0) {
+        qw_putf(&b, ",\"screen\":[%lld", w);
+        qw_putf(&b, ",%lld]", h);
+    }
+    {
+        char dn[64];
+        int sess = -1;
+        r = wi_desktop(dn, sizeof dn, &sess);
+        qw_putf(&b, ",\"session\":%lld,\"input_desktop\":", sess);
+        if (r == 0) qw_jstr(&b, dn);
+        else qw_puts(&b, "null");
+    }
+    r = wu_selfcheck(sc, sizeof sc);
+    if (r == 0) qw_puts(&b, ",\"uia\":true");
+    else {
+        qw_puts(&b, ",\"uia\":");
+        qw_jstr(&b, wu_error());
+    }
+    qw_ok_end(&b, id);
+}
+
+static int qw_argv(double id, js_val *req, char **argv) {
+    js_val *av = js_get(req, "argv");
+    long i, na = js_len(av);
+    if (js_kind(av) != JS_ARR || na < 1 || na > 64) {
+        qw_err(id, "argv must be an array of 1..64 strings");
+        return -1;
+    }
+    for (i = 0; i < na; i++) {
+        argv[i] = (char *)js_str(js_at(av, i));
+        if (!argv[i]) {
+            qw_err(id, "argv must be strings");
+            return -1;
+        }
+    }
+    argv[na] = 0;
+    return 0;
+}
+
+static char qw_out[QW_OUT_MAX + 1]; /* NUL-terminated by run_capture */
+
+/* sy_proc_run_capture: std's Windows spawn has no PIPE stdio, run_capture drains its own pipe */
+static void qw_exec(double id, js_val *req) {
+    char *argv[65];
+    long tmo = (long)js_num(js_get(req, "timeout_ms"));
+    sy_spawn_t o;
+    sy_exit_t st;
+    int cut = 0, r;
+    char pre[160];
+    if (qw_argv(id, req, argv) < 0) return;
+    if (tmo <= 0) tmo = 30000;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_NULL;
+    o.flags = SY_SPAWN_ERR_TO_OUT;
+    o.deadline_ms = tmo;
+    o.pgroup = -1;
+    memset(&st, 0, sizeof st);
+    r = sy_proc_run_capture(&o, qw_out, (int)sizeof qw_out, &cut, &st);
+    if (r < 0) {
+        char m[200];
+        snprintf(m, sizeof m, "exec %.100s: %s", argv[0], strerror(-r));
+        qw_err(id, m);
+        return;
+    }
+    snprintf(pre, sizeof pre, "{\"id\":%.0f,\"ok\":true,\"code\":%d,\"cut\":%d,\"out\":\"", id, sy_exit_code(&st), cut);
+    if (qw_send_b64(pre, (unsigned char *)qw_out, (long)strlen(qw_out)) < 0) qw_err(id, "exec: out of memory");
+}
+
+/* spawn starts a program and lets it run: sy_proc_close never kills (std ruling, #9 7835718754). */
+static void qw_spawn(double id, js_val *req) {
+    char *argv[65];
+    sy_spawn_t o;
+    sy_child_t c;
+    int r;
+    qw_buf b;
+    if (qw_argv(id, req, argv) < 0) return;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = o.out_fd = o.err_fd = SY_STDIO_NULL;
+    r = sy_proc_spawn(&o, &c);
+    if (r < 0) {
+        char m[200];
+        snprintf(m, sizeof m, "spawn %.100s: %s", argv[0], strerror(-r));
+        qw_err(id, m);
+        return;
+    }
+    qw_ok_begin(&b, id);
+    qw_putf(&b, ",\"pid\":%lld", c.pid);
+    sy_proc_close(&c);
+    qw_ok_end(&b, id);
+}
+
+static void qw_read(double id, js_val *req) {
+    const char *path = js_str(js_get(req, "path"));
+    unsigned char *data = 0;
+    int64_t n = 0;
+    int r;
+    char pre[64];
+    if (!path) {
+        qw_err(id, "read: path missing");
+        return;
+    }
+    r = sy_read_file(path, &data, &n, QW_DATA_MAX);
+    if (r < 0) {
+        char m[600];
+        snprintf(m, sizeof m, "read %.500s: %s", path, strerror(-r));
+        qw_err(id, m);
+        return;
+    }
+    snprintf(pre, sizeof pre, "{\"id\":%.0f,\"ok\":true,\"data\":\"", id);
+    if (qw_send_b64(pre, data, (long)n) < 0) qw_err(id, "read: out of memory");
+    free(data);
+}
+
+static void qw_write(double id, js_val *req) {
+    const char *path = js_str(js_get(req, "path"));
+    js_val *dv = js_get(req, "data");
+    const char *d64 = js_str(dv);
+    long dl = js_str_len(dv), n;
+    int mode = js_kind(js_get(req, "mode")) == JS_NUM ? (int)js_num(js_get(req, "mode")) : 0644, r;
+    unsigned char *buf;
+    char m[600];
+    if (!path || !d64) {
+        qw_err(id, "write: path and data (base64) required");
+        return;
+    }
+    buf = (unsigned char *)malloc((size_t)(dl / 4 * 3 + 4));
+    if (!buf) {
+        qw_err(id, "write: out of memory");
+        return;
+    }
+    n = cs_b64_decode(d64, dl, buf, dl / 4 * 3 + 4);
+    if (n < 0) {
+        free(buf);
+        qw_err(id, "write: data is not base64");
+        return;
+    }
+    r = sy_write_atomic(path, buf, n, mode & 07777);
+    free(buf);
+    if (r < 0) {
+        snprintf(m, sizeof m, "write %.500s: %s", path, strerror(-r));
+        qw_err(id, m);
+        return;
+    }
+    snprintf(m, sizeof m, "{\"id\":%.0f,\"ok\":true,\"bytes\":%ld}\n", id, n);
+    qw_send(m, (long)strlen(m));
+}
+
+/* ---- element registry: id N -> element reference, keyed by runtime id ---- */
+static struct {
+    void *el;
+    char rid[128];
+} qw_reg[QW_REG_MAX];
+static int qw_reg_n = 1; /* id 0 unused */
+static int qw_hash[QW_HASH];
+
+static unsigned qw_hstr(const char *s) {
+    unsigned h = 2166136261u;
+    while (*s) h = (h ^ (unsigned char)*s++) * 16777619u;
+    return h;
+}
+
+static void qw_reg_reset(void) {
+    int i;
+    for (i = 1; i < qw_reg_n; i++) wu_release(qw_reg[i].el);
+    qw_reg_n = 1;
+    memset(qw_hash, 0, sizeof qw_hash);
+}
+
+/* the id of EL (takes over the caller's reference, or drops it when already known); 0 if full */
+static int qw_reg_put(void *el, const char *rid) {
+    unsigned h;
+    int n;
+    if (rid[0]) {
+        h = qw_hstr(rid) & (QW_HASH - 1);
+        while (qw_hash[h]) {
+            if (!strcmp(qw_reg[qw_hash[h]].rid, rid)) {
+                wu_release(el);
+                return qw_hash[h];
+            }
+            h = (h + 1) & (QW_HASH - 1);
+        }
+    }
+    if (qw_reg_n >= QW_REG_MAX) {
+        wu_release(el);
+        return 0;
+    }
+    n = qw_reg_n++;
+    qw_reg[n].el = el;
+    snprintf(qw_reg[n].rid, sizeof qw_reg[n].rid, "%s", rid);
+    if (rid[0]) qw_hash[h] = n;
+    return n;
+}
+
+static void *qw_reg_get(const char *id) {
+    int n;
+    if (!id || id[0] != 'e') return 0;
+    n = atoi(id + 1);
+    return n > 0 && n < qw_reg_n ? qw_reg[n].el : 0;
+}
+
+/* ---- a11y ---- */
+static wu_info_t qw_inf;
+
+static void qw_node(qw_buf *b, int nid, int parent, int depth, const wu_info_t *f) {
+    int first = 1;
+    qw_putf(b, "{\"id\":\"e%lld\"", nid);
+    if (parent > 0) qw_putf(b, ",\"parent\":\"e%lld\"", parent);
+    qw_putf(b, ",\"depth\":%lld,\"role\":", depth);
+    qw_jstr(b, wu_role(f->ctype));
+    qw_puts(b, ",\"name\":");
+    qw_jstr(b, f->name);
+    if (f->aid[0]) {
+        qw_puts(b, ",\"aid\":");
+        qw_jstr(b, f->aid);
+    }
+    if (f->cls[0]) {
+        qw_puts(b, ",\"cls\":");
+        qw_jstr(b, f->cls);
+    }
+    if (f->pats & WU_P_VALUE) {
+        qw_puts(b, ",\"value\":");
+        qw_jstr(b, f->value);
+    }
+    qw_putf(b, ",\"bounds\":[%lld", f->x);
+    qw_putf(b, ",%lld", f->y);
+    qw_putf(b, ",%lld", f->w);
+    qw_putf(b, ",%lld]", f->h);
+    qw_putf(b, ",\"pid\":%lld,\"states\":[", f->pid);
+#define QW_ST(cond, s)                    \
+    if (cond) {                           \
+        qw_puts(b, first ? "\"" s "\"" : ",\"" s "\""); \
+        first = 0;                        \
+    }
+    QW_ST(f->enabled, "enabled")
+    QW_ST(f->focusable, "focusable")
+    QW_ST(f->focused, "focused")
+    QW_ST(f->offscreen, "offscreen")
+    QW_ST(f->password, "password")
+    QW_ST(f->toggle == 1, "checked")
+    QW_ST(f->toggle == 2, "mixed")
+    QW_ST(f->expand == 1 || f->expand == 2, "expanded")
+    QW_ST(f->expand == 0, "collapsed")
+    QW_ST(f->selected == 1, "selected")
+    QW_ST(f->readonly == 1, "readonly")
+    qw_puts(b, "],\"actions\":[");
+    first = 1;
+    QW_ST(f->pats & WU_P_INVOKE, "invoke")
+    QW_ST(f->focusable, "focus")
+    QW_ST((f->pats & WU_P_VALUE) && f->readonly != 1, "set_value")
+    QW_ST(f->pats & WU_P_TOGGLE, "toggle")
+    QW_ST(f->pats & WU_P_EXPAND, "expand")
+    QW_ST(f->pats & WU_P_EXPAND, "collapse")
+    QW_ST(f->pats & WU_P_SELECT, "select")
+    QW_ST(f->pats & WU_P_SCROLL, "scroll_into_view")
+    QW_ST(f->pats & WU_P_WINDOW, "close")
+    QW_ST(f->pats & WU_P_LEGACY, "default_action")
+    QW_ST(f->w > 0 && f->h > 0 && !f->offscreen, "click")
+#undef QW_ST
+    qw_puts(b, "]}");
+}
+
+static int qw_ci_has(const char *hay, const char *needle) {
+    long hn = (long)strlen(hay), nn = (long)strlen(needle), i, j;
+    if (nn == 0) return 1;
+    for (i = 0; i + nn <= hn; i++) {
+        for (j = 0; j < nn && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j]); j++) {
+        }
+        if (j == nn) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *role, *name, *aid, *cls;
+    int filter, all, max, depth, count, emitted, cut;
+    qw_buf *b;
+} qw_walk_t;
+
+static int qw_match(qw_walk_t *w, const wu_info_t *f) {
+    if (!w->filter) return 1;
+    if (w->role && strcmp(w->role, wu_role(f->ctype))) return 0;
+    if (w->name && !qw_ci_has(f->name, w->name)) return 0;
+    if (w->aid && !qw_ci_has(f->aid, w->aid)) return 0;
+    if (w->cls && !qw_ci_has(f->cls, w->cls)) return 0;
+    return 1;
+}
+
+/* EL (a reference the walk owns) at DEPTH under PARENT id */
+static void qw_walk(qw_walk_t *w, void *el, int parent, int depth) {
+    int nid;
+    void *c = 0;
+    if (w->count >= w->max) {
+        w->cut = 1;
+        wu_release(el);
+        return;
+    }
+    if (wu_info(el, &qw_inf) < 0) {
+        wu_release(el);
+        return;
+    }
+    if (qw_inf.offscreen && !w->all && depth > 0) {
+        wu_release(el);
+        return;
+    }
+    w->count++;
+    nid = qw_reg_put(el, qw_inf.rid);
+    if (!nid) {
+        w->cut = 1;
+        return;
+    }
+    if (qw_match(w, &qw_inf)) {
+        if (w->emitted++) qw_puts(w->b, ",");
+        qw_node(w->b, nid, parent, depth, &qw_inf);
+    }
+    if (depth >= w->depth) return;
+    el = qw_reg[nid].el;
+    if (wu_child(el, &c) < 0) return;
+    while (c) {
+        void *nx = 0;
+        wu_next(c, &nx);
+        wu_addref(c);
+        qw_walk(w, c, nid, depth + 1); /* the walk takes the extra reference */
+        wu_release(c);
+        c = nx;
+        if (w->cut) {
+            if (c) wu_release(c);
+            break;
+        }
+    }
+}
+
+static int qw_root_of(double id, js_val *req, void **el, int *pid) {
+    const char *root = js_str(js_get(req, "root"));
+    int r;
+    *pid = 0;
+    if (!root || !strcmp(root, "desktop")) r = wu_root(el);
+    else if (!strcmp(root, "focus")) r = wu_focused(el);
+    else {
+        *el = qw_reg_get(root);
+        if (!*el) {
+            qw_err(id, "unknown element id (stale: read the tree again)");
+            return -1;
+        }
+        wu_addref(*el);
+        return 0;
+    }
+    if (r < 0 || !*el) {
+        qw_err(id, r < 0 ? wu_error() : "no such root");
+        return -1;
+    }
+    return 0;
+}
+
+static void qw_tree(double id, js_val *req, int find) {
+    qw_walk_t w;
+    qw_buf b;
+    void *root = 0;
+    int pid;
+    memset(&w, 0, sizeof w);
+    w.depth = js_kind(js_get(req, "depth")) == JS_NUM ? (int)js_num(js_get(req, "depth")) : (find ? 12 : 6);
+    w.max = js_kind(js_get(req, "max")) == JS_NUM ? (int)js_num(js_get(req, "max")) : 1500;
+    if (w.depth < 0) w.depth = 0;
+    if (w.max < 1 || w.max > QW_REG_MAX / 2) w.max = QW_REG_MAX / 2;
+    w.all = js_bool(js_get(req, "all"));
+    if (find) {
+        w.filter = 1;
+        w.role = js_str(js_get(req, "role"));
+        w.name = js_str(js_get(req, "name"));
+        w.aid = js_str(js_get(req, "aid"));
+        w.cls = js_str(js_get(req, "cls"));
+    }
+    if (qw_reg_n + w.max >= QW_REG_MAX) qw_reg_reset();
+    if (qw_root_of(id, req, &root, &pid) < 0) return;
+    qw_ok_begin(&b, id);
+    qw_puts(&b, ",\"nodes\":[");
+    w.b = &b;
+    qw_walk(&w, root, 0, 0);
+    qw_puts(&b, "]");
+    qw_putf(&b, ",\"cut\":%lld", w.cut);
+    qw_putf(&b, ",\"seen\":%lld", w.count);
+    qw_ok_end(&b, id);
+}
+
+static void qw_at(double id, js_val *req) {
+    void *el = 0;
+    int r = wu_from_point((int)js_num(js_get(req, "x")), (int)js_num(js_get(req, "y")), &el), nid;
+    qw_buf b;
+    if (r < 0 || !el) {
+        qw_err(id, r < 0 ? wu_error() : "nothing at that point");
+        return;
+    }
+    if (wu_info(el, &qw_inf) < 0) {
+        wu_release(el);
+        qw_err(id, wu_error());
+        return;
+    }
+    if (qw_reg_n + 1 >= QW_REG_MAX) qw_reg_reset();
+    nid = qw_reg_put(el, qw_inf.rid);
+    qw_ok_begin(&b, id);
+    qw_puts(&b, ",\"node\":");
+    qw_node(&b, nid, 0, 0, &qw_inf);
+    qw_ok_end(&b, id);
+}
+
+static void qw_act(double id, js_val *req) {
+    const char *eid = js_str(js_get(req, "el")), *act = js_str(js_get(req, "action"));
+    const char *val = js_str(js_get(req, "value"));
+    void *el = qw_reg_get(eid);
+    int r;
+    qw_buf b;
+    if (!act) {
+        qw_err(id, "a11y_act: action missing");
+        return;
+    }
+    if (!el) {
+        qw_err(id, "a11y_act: unknown element id (stale: read the tree again)");
+        return;
+    }
+    if (!strcmp(act, "click") || !strcmp(act, "double_click") || !strcmp(act, "right_click")) {
+        if (wu_info(el, &qw_inf) < 0) {
+            qw_err(id, wu_error());
+            return;
+        }
+        if (qw_inf.w <= 0 || qw_inf.h <= 0) {
+            qw_err(id, "a11y_act: element has no on-screen bounds");
+            return;
+        }
+        r = wi_click(qw_inf.x + qw_inf.w / 2, qw_inf.y + qw_inf.h / 2, act[0] == 'r' ? 1 : 0, act[0] == 'd' ? 2 : 1);
+        if (r < 0) {
+            qw_err(id, r == -EPERM ? "a11y_act: input refused (no interactive desktop, or UIPI)" : strerror(-r));
+            return;
+        }
+    } else if (!strcmp(act, "type")) {
+        if (!val) {
+            qw_err(id, "a11y_act type: value missing");
+            return;
+        }
+        r = wu_act(el, "focus", 0);
+        if (r < 0) {
+            qw_err(id, wu_error());
+            return;
+        }
+        r = wi_type(val);
+        if (r < 0) {
+            qw_err(id, r == -EPERM ? "a11y_act: input refused (no interactive desktop, or UIPI)" : strerror(-r));
+            return;
+        }
+    } else {
+        r = wu_act(el, act, val);
+        if (r < 0) {
+            qw_err(id, wu_error()[0] ? wu_error() : strerror(-r));
+            return;
+        }
+    }
+    qw_ok_begin(&b, id);
+    if (strcmp(act, "close") && wu_info(el, &qw_inf) == 0) {
+        qw_putf(&b, ",\"bounds\":[%lld", qw_inf.x);
+        qw_putf(&b, ",%lld", qw_inf.y);
+        qw_putf(&b, ",%lld", qw_inf.w);
+        qw_putf(&b, ",%lld]", qw_inf.h);
+    }
+    qw_ok_end(&b, id);
+}
+
+static void qw_input(double id, js_val *req) {
+    const char *kind = js_str(js_get(req, "kind")), *btn = js_str(js_get(req, "button"));
+    int x = (int)js_num(js_get(req, "x")), y = (int)js_num(js_get(req, "y")), r;
+    qw_buf b;
+    if (!kind) {
+        qw_err(id, "input: kind missing");
+        return;
+    }
+    if (!strcmp(kind, "move")) r = wi_move(x, y);
+    else if (!strcmp(kind, "click")) {
+        int cnt = js_kind(js_get(req, "count")) == JS_NUM ? (int)js_num(js_get(req, "count")) : 1;
+        int bi = !btn || !strcmp(btn, "left") ? 0 : !strcmp(btn, "right") ? 1 : !strcmp(btn, "middle") ? 2 : -1;
+        r = wi_click(x, y, bi, cnt);
+    } else if (!strcmp(kind, "scroll")) r = wi_scroll(x, y, (int)js_num(js_get(req, "dy")), (int)js_num(js_get(req, "dx")));
+    else if (!strcmp(kind, "type")) r = js_str(js_get(req, "text")) ? wi_type(js_str(js_get(req, "text"))) : -EINVAL;
+    else if (!strcmp(kind, "key")) r = wi_key(js_str(js_get(req, "combo")));
+    else {
+        qw_err(id, "input: unknown kind");
+        return;
+    }
+    if (r < 0) {
+        qw_err(id, r == -EPERM ? "input refused (no interactive desktop, or UIPI)" : r == -EINVAL ? "input: bad arguments" : strerror(-r));
+        return;
+    }
+    qw_ok_begin(&b, id);
+    qw_ok_end(&b, id);
+}
+
+/* code points in UTF-8 S (CR LF counted once, as typed) */
+static long qw_cps(const char *s) {
+    long n = 0;
+    for (; *s; s++) {
+        if (((unsigned char)*s & 0xC0) == 0x80) continue;
+        if (*s == '\r' && s[1] == '\n') continue;
+        n++;
+    }
+    return n;
+}
+
+static void qw_clip(double id, const char *op, js_val *req) {
+    js_val *tv = js_get(req, "text");
+    const char *method = js_str(js_get(req, "method"));
+    qw_buf b;
+    char t[96];
+    int r;
+    if (!strcmp(op, "clipboard_get")) {
+        char *txt = 0;
+        long n = 0;
+        r = wc_get_text(&txt, &n);
+        if (r < 0) {
+            qw_err(id, r == -EBUSY ? "clipboard busy (another program holds it open)" : r == -ENOSYS ? "no clipboard (not Windows)" : strerror(-r));
+            return;
+        }
+        qw_ok_begin(&b, id);
+        qw_puts(&b, ",\"text\":");
+        qw_jstr(&b, txt ? txt : "");
+        qw_ok_end(&b, id);
+        free(txt);
+        return;
+    }
+    if (!js_str(tv)) {
+        qw_err(id, "text is required");
+        return;
+    }
+    if (!strcmp(op, "clipboard_set") || (method && !strcmp(method, "paste"))) {
+        r = wc_set_text(js_str(tv), js_str_len(tv));
+        if (r < 0) {
+            qw_err(id, r == -EBUSY ? "clipboard busy (another program holds it open)" : r == -ENOSYS ? "no clipboard (not Windows)" : strerror(-r));
+            return;
+        }
+        if (!strcmp(op, "clipboard_set")) {
+            snprintf(t, sizeof t, "clipboard set (%ld bytes)", js_str_len(tv));
+        } else {
+            r = wi_key("ctrl+v");
+            if (r < 0) {
+                qw_err(id, r == -EPERM ? "input refused (no interactive desktop, or UIPI)" : strerror(-r));
+                return;
+            }
+            snprintf(t, sizeof t, "typed %ld characters (paste)", qw_cps(js_str(tv)));
+        }
+    } else {
+        r = wi_type(js_str(tv));
+        if (r < 0) {
+            qw_err(id, r == -EPERM ? "input refused (no interactive desktop, or UIPI)" : r == -E2BIG ? "text too long (8191 UTF-16 units)" : strerror(-r));
+            return;
+        }
+        snprintf(t, sizeof t, "typed %ld characters (unicode)", qw_cps(js_str(tv)));
+    }
+    qw_ok_begin(&b, id);
+    qw_puts(&b, ",\"done\":");
+    qw_jstr(&b, t);
+    qw_ok_end(&b, id);
+}
+
+static void qw_handle(char *line, long n) {
+    char err[128];
+    js_val *req;
+    const char *op;
+    double id;
+    while (n > 0 && (line[n - 1] == '\r' || line[n - 1] == ' ')) n--;
+    if (n == 0) return;
+    req = js_parse(line, n, err, sizeof err);
+    if (!req || js_kind(req) != JS_OBJ) {
+        qw_err(-1, "bad request: not a JSON object");
+        if (req) js_free(req);
+        return;
+    }
+    id = js_num(js_get(req, "id"));
+    op = js_str(js_get(req, "op"));
+    if (!op) qw_err(id, "op missing");
+    else if (!strcmp(op, "ping")) qw_ping(id);
+    else if (!strcmp(op, "status")) qw_status(id);
+    else if (!strcmp(op, "exec")) qw_exec(id, req);
+    else if (!strcmp(op, "spawn")) qw_spawn(id, req);
+    else if (!strcmp(op, "read")) qw_read(id, req);
+    else if (!strcmp(op, "write")) qw_write(id, req);
+    else if (!strcmp(op, "a11y_tree")) qw_tree(id, req, 0);
+    else if (!strcmp(op, "a11y_find")) qw_tree(id, req, 1);
+    else if (!strcmp(op, "a11y_at")) qw_at(id, req);
+    else if (!strcmp(op, "a11y_act")) qw_act(id, req);
+    else if (!strcmp(op, "input")) qw_input(id, req);
+    else if (!strcmp(op, "clipboard_get") || !strcmp(op, "clipboard_set") || !strcmp(op, "type_text")) qw_clip(id, op, req);
+    else qw_err(id, "unknown op");
+    js_free(req);
+}
+
+int main(int argc, char **argv) {
+    const char *port = "COM2";
+    long cap = 1 << 16, line_n = 0;
+    char *line;
+    int i, r;
+    for (i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--stdio")) qw_stdio = 1;
+        else if (!strcmp(argv[i], "--port") && i + 1 < argc) port = argv[++i];
+        else {
+            sy_eprintf("usage: cxqga-win [--port COMn | --stdio]\n");
+            return 2;
+        }
+    }
+    if (!qw_stdio) {
+        r = qw_com_open(port);
+        if (r < 0) {
+            sy_eprintf("cxqga-win: %s: %s\n", port, strerror(-r));
+            return 2;
+        }
+    }
+    line = (char *)malloc((size_t)cap);
+    if (!line) return 2;
+    wi_init(); /* DPI awareness before any window or UIA call */
+    {
+        char hello[160];
+        int k = snprintf(hello, sizeof hello, "\n{\"event\":\"ready\",\"agent\":\"%s\",\"pid\":%d}\n", QW_VERSION, sy_pid());
+        qw_send(hello, k);
+    }
+    for (;;) {
+        long got, j, start = 0;
+        if (line_n == cap) {
+            char *q;
+            if (cap >= QW_LINE_MAX) {
+                qw_err(-1, "request line over 64 MiB, dropped");
+                line_n = 0;
+                continue;
+            }
+            q = (char *)realloc(line, (size_t)cap * 2);
+            if (!q) return 2;
+            line = q;
+            cap *= 2;
+        }
+        got = qw_recv(line + line_n, cap - line_n);
+        if (got == -EINTR || got == -EAGAIN) continue;
+        if (got == 0 && qw_stdio) break; /* host closed the pipe */
+        if (got <= 0) {
+            if (qw_stdio) break;
+            if (got < 0) sy_sleep_ms(50);
+            continue;
+        }
+        for (j = line_n; j < line_n + got; j++) {
+            if (line[j] == '\n') {
+                if (j > start) qw_handle(line + start, j - start);
+                start = j + 1;
+            }
+        }
+        line_n += got;
+        if (start > 0) {
+            memmove(line, line + start, (size_t)(line_n - start));
+            line_n -= start;
+        }
+    }
+    qw_reg_reset();
+    return 0;
+}

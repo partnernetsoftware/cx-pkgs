@@ -1,0 +1,470 @@
+#pragma cx module cqcu
+/* apps/cxemu/cqcu.cx -- host-side computer-use helpers of cxemu: what the MCP server (cqmcp)
+ * needs beyond "send one event": region and scaled screenshots with the pointer drawn in, frame
+ * differences as rectangles, timed input scripts (drag, holds, chords, pacing), the pointer and
+ * held-key state, and session recording (frames + input log). Pure computation and files: no MCP,
+ * no JSON, so check-cqcu.cx tests every piece without a VM.
+ *
+ * Images are 8-bit RGBA rows (4 * width bytes), as vmp_fb_rgba makes them.
+ *
+ *   int  cqu_crop_scale(src, sw, sh, x, y, w, h, ow, oh, dst)
+ *                       box-filter the region [x,y w x h] of SRC (sw x sh) into DST (ow x oh);
+ *                       0 or -EINVAL (region outside, or a zero/upscaled size)
+ *   void cqu_cursor(img, w, h, cx, cy)       draw the arrow pointer with its hot spot at (cx, cy)
+ *   int  cqu_diff(a, b, w, h, tile, rects, max, &changed_tiles)
+ *                       compare two frames in TILE x TILE cells; changed cells merged into at most
+ *                       MAX rectangles (one bounding box when there would be more); returns the
+ *                       rectangle count
+ *   int  cqu_diff_rows(a, b, w, h, tile, rects, max, &changed_tiles, rows)
+ *                       the same, reading only the tile rows whose byte in ROWS is not 0
+ *   unsigned long cqu_hash(img, w, h, x, y, rw, rh)   FNV-1a of a region (cheap change test)
+ *
+ * Input scripts: every step has a delay after the previous step; cqu_in_tick delivers the due
+ * steps to the virtio keyboard / tablet, so a drag moves in visible steps and a hold lasts.
+ *   int  cqu_in_key(delay_ms, code, down)        evdev key (also mouse buttons BTN_*)
+ *   int  cqu_in_btn(delay_ms, btn, down)
+ *   int  cqu_in_move(delay_ms, x, y)             pointer to pixel (x, y)
+ *   int  cqu_in_wheel(delay_ms, dy, dx)          wheel notches (dy > 0 up, dx > 0 right)
+ *   long cqu_in_tick(kbd, tab, w, h)             deliver due steps; returns steps still queued
+ *   long cqu_in_last(void) / cqu_in_done(void)   sequence of the last queued / delivered step
+ *   int  cqu_in_release_all(delay_ms)            release every held key and button
+ *   void cqu_pointer(&x, &y, &buttons)           where the pointer is (last delivered move)
+ *   int  cqu_held_keys(codes, max)               keys held now (queued state)
+ *   void cqu_pointer_note(x, y)                  a move made outside the script (tool click)
+ *
+ * Recording: a directory with frames (PNG, only when the screen changed, at most FPS a second)
+ * and events.jsonl: {"t":ms,"frame":"frame-000001.png"} and {"t":ms,"input":TOOL,"args":{...}}.
+ *   int  cqu_rec_start(dir, fps, frames)         0 or -errno (dir is created; must be empty-ish)
+ *   void cqu_rec_input(tool, args_json)          log one input tool call
+ *   int  cqu_rec_frame(rgba, w, h)               offer the current screen (rate-limited inside)
+ *   int  cqu_rec_stop(&frames, &inputs, &ms)     close; counts for the reply
+ *   int  cqu_rec_on(void) / cqu_rec_due(void)   recording / a frame offered now could be written
+ */
+#pragma cx use vm.vinput
+#pragma cx use png.png
+#pragma cx use cqfpng
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.heap
+
+enum { CQU_Q = 8192, CQU_KBD = 0, CQU_TAB = 1, CQU_MAXHELD = 16 };
+
+typedef struct cqu_rect {
+    int x, y, w, h;
+} cqu_rect;
+
+/* ---------------------------------------------------------------- images */
+
+int cqu_crop_scale(const unsigned char *src, int sw, int sh, int x, int y, int w, int h, int ow, int oh,
+                   unsigned char *dst) {
+    int ox, oy;
+    if (!src || !dst || w <= 0 || h <= 0 || ow <= 0 || oh <= 0 || ow > w || oh > h) return -EINVAL;
+    if (x < 0 || y < 0 || x + w > sw || y + h > sh) return -EINVAL;
+    for (oy = 0; oy < oh; oy++) {
+        int y0 = y + (int)((long)oy * h / oh), y1 = y + (int)((long)(oy + 1) * h / oh);
+        if (y1 <= y0) y1 = y0 + 1;
+        for (ox = 0; ox < ow; ox++) {
+            int x0 = x + (int)((long)ox * w / ow), x1 = x + (int)((long)(ox + 1) * w / ow), xx, yy, c;
+            long sum0 = 0, sum1 = 0, sum2 = 0, sum3 = 0, n;
+            unsigned char *d = dst + ((long)oy * ow + ox) * 4;
+            if (x1 <= x0) x1 = x0 + 1;
+            n = (long)(x1 - x0) * (y1 - y0);
+            if (n == 1) {
+                memcpy(d, src + ((long)y0 * sw + x0) * 4, 4);
+                continue;
+            }
+            for (yy = y0; yy < y1; yy++) {
+                const unsigned char *s = src + ((long)yy * sw + x0) * 4;
+                for (xx = x0; xx < x1; xx++, s += 4) {
+                    sum0 += s[0];
+                    sum1 += s[1];
+                    sum2 += s[2];
+                    sum3 += s[3];
+                }
+            }
+            c = 0;
+            d[c++] = (unsigned char)((sum0 + n / 2) / n);
+            d[c++] = (unsigned char)((sum1 + n / 2) / n);
+            d[c++] = (unsigned char)((sum2 + n / 2) / n);
+            d[c] = (unsigned char)((sum3 + n / 2) / n);
+        }
+    }
+    return 0;
+}
+
+/* The arrow: 'X' outline (black), '.' fill (white), ' ' transparent; hot spot at the top left. */
+static const char *const cqu_arrow[] = {
+    "X           ", "XX          ", "X.X         ", "X..X        ", "X...X       ", "X....X      ",
+    "X.....X     ", "X......X    ", "X.......X   ", "X........X  ", "X.........X ", "X..........X",
+    "X......XXXXX", "X...X..X    ", "X..XX..X    ", "X.X  X..X   ", "XX   X..X   ", "X     X..X  ",
+    "      X..X  ", "       XX   ", 0};
+
+void cqu_cursor(unsigned char *img, int w, int h, int cx, int cy) {
+    int r, c;
+    if (!img) return;
+    for (r = 0; cqu_arrow[r]; r++) {
+        const char *row = cqu_arrow[r];
+        int yy = cy + r;
+        if (yy < 0 || yy >= h) continue;
+        for (c = 0; row[c]; c++) {
+            int xx = cx + c;
+            unsigned char v;
+            unsigned char *p;
+            if (row[c] == ' ' || xx < 0 || xx >= w) continue;
+            v = row[c] == 'X' ? 0 : 255;
+            p = img + ((long)yy * w + xx) * 4;
+            p[0] = v;
+            p[1] = v;
+            p[2] = v;
+            p[3] = 255;
+        }
+    }
+}
+
+unsigned long cqu_hash(const unsigned char *img, int w, int h, int x, int y, int rw, int rh) {
+    unsigned long hsh = 1469598103934665603UL;
+    int yy;
+    long i;
+    if (!img || x < 0 || y < 0 || rw <= 0 || rh <= 0 || x + rw > w || y + rh > h) return 0;
+    for (yy = y; yy < y + rh; yy++) {
+        const unsigned char *s = img + ((long)yy * w + x) * 4;
+        for (i = 0; i < (long)rw * 4; i++) {
+            hsh ^= s[i];
+            hsh *= 1099511628211UL;
+        }
+    }
+    return hsh;
+}
+
+static int cqu_tile_changed(const unsigned char *a, const unsigned char *b, int w, int h, int tx, int ty, int tile) {
+    int y, x0 = tx * tile, x1 = x0 + tile, y0 = ty * tile, y1 = y0 + tile;
+    if (x1 > w) x1 = w;
+    if (y1 > h) y1 = h;
+    for (y = y0; y < y1; y++) {
+        long off = ((long)y * w + x0) * 4;
+        if (memcmp(a + off, b + off, (size_t)(x1 - x0) * 4)) return 1;
+    }
+    return 0;
+}
+
+/* Changed TILE cells of A vs B merged into rectangles: horizontal runs per tile row, a run joins
+   the rectangle above when it spans the same columns. ROWS (or 0 for all) has one byte per tile
+   row: 0 = the caller knows this row of tiles is equal (nobody wrote it), so it is not read. */
+int cqu_diff_rows(const unsigned char *a, const unsigned char *b, int w, int h, int tile, cqu_rect *rects, int max,
+                  long *changed_tiles, const unsigned char *rows) {
+    int gw, gh, tx, ty, n = 0, over = 0, i;
+    long changed = 0;
+    int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -1, by1 = -1;
+    if (changed_tiles) *changed_tiles = 0;
+    if (!a || !b || w <= 0 || h <= 0 || !rects || max < 1) return -EINVAL;
+    if (tile < 4) tile = 4;
+    gw = (w + tile - 1) / tile;
+    gh = (h + tile - 1) / tile;
+    for (ty = 0; ty < gh; ty++) {
+        tx = 0;
+        if (rows && !rows[ty]) continue;
+        while (tx < gw) {
+            int s, merged = 0;
+            if (!cqu_tile_changed(a, b, w, h, tx, ty, tile)) {
+                tx++;
+                continue;
+            }
+            s = tx;
+            while (tx < gw && cqu_tile_changed(a, b, w, h, tx, ty, tile)) tx++;
+            changed += tx - s;
+            {
+                int rx = s * tile, ry = ty * tile, rw = (tx - s) * tile, rh = tile;
+                if (rx + rw > w) rw = w - rx;
+                if (ry + rh > h) rh = h - ry;
+                if (rx < bx0) bx0 = rx;
+                if (ry < by0) by0 = ry;
+                if (rx + rw > bx1) bx1 = rx + rw;
+                if (ry + rh > by1) by1 = ry + rh;
+                for (i = 0; i < n && !over; i++) {
+                    if (rects[i].x == rx && rects[i].w == rw && rects[i].y + rects[i].h == ry) {
+                        rects[i].h += rh;
+                        merged = 1;
+                        break;
+                    }
+                }
+                if (!merged && !over) {
+                    if (n < max) {
+                        rects[n].x = rx;
+                        rects[n].y = ry;
+                        rects[n].w = rw;
+                        rects[n].h = rh;
+                        n++;
+                    } else {
+                        over = 1;
+                    }
+                }
+            }
+        }
+    }
+    if (changed_tiles) *changed_tiles = changed;
+    if (over) {
+        rects[0].x = bx0;
+        rects[0].y = by0;
+        rects[0].w = bx1 - bx0;
+        rects[0].h = by1 - by0;
+        n = 1;
+    }
+    return n;
+}
+
+int cqu_diff(const unsigned char *a, const unsigned char *b, int w, int h, int tile, cqu_rect *rects, int max,
+             long *changed_tiles) {
+    return cqu_diff_rows(a, b, w, h, tile, rects, max, changed_tiles, 0);
+}
+
+/* ---------------------------------------------------------------- input scripts */
+
+typedef struct cqu_step {
+    int64_t due;       /* mono ns; 0 = after the previous step by DELAY */
+    long delay_ms;
+    int dev;           /* CQU_KBD or CQU_TAB */
+    int kind;          /* 1 key/button, 2 move, 3 wheel */
+    int code, value;
+    long x, y;
+    long seq;
+} cqu_step;
+
+static cqu_step cqu_q[CQU_Q];
+static int cqu_qh, cqu_qn;
+static long cqu_seq, cqu_done_seq;
+static int64_t cqu_last_due;
+static long cqu_px = -1, cqu_py = -1;
+static int cqu_btns;                 /* bit 0 left, 1 right, 2 middle (delivered) */
+static int cqu_held[CQU_MAXHELD];    /* keys held by queued steps */
+static int cqu_nheld;
+
+static void cqu_held_set(int code, int down) {
+    int i;
+    for (i = 0; i < cqu_nheld; i++) {
+        if (cqu_held[i] == code) {
+            if (!down) {
+                cqu_held[i] = cqu_held[--cqu_nheld];
+            }
+            return;
+        }
+    }
+    if (down && cqu_nheld < CQU_MAXHELD) cqu_held[cqu_nheld++] = code;
+}
+
+static int cqu_push(long delay_ms, int dev, int kind, int code, int value, long x, long y) {
+    cqu_step *s;
+    if (cqu_qn >= CQU_Q) return -ENOSPC;
+    if (delay_ms < 0) delay_ms = 0;
+    if (delay_ms > 60000) delay_ms = 60000;
+    s = &cqu_q[(cqu_qh + cqu_qn) % CQU_Q];
+    memset(s, 0, sizeof *s);
+    s->delay_ms = delay_ms;
+    s->dev = dev;
+    s->kind = kind;
+    s->code = code;
+    s->value = value;
+    s->x = x;
+    s->y = y;
+    s->seq = ++cqu_seq;
+    cqu_qn++;
+    if (kind == 1) cqu_held_set(code, value);
+    return 0;
+}
+
+int cqu_in_key(long delay_ms, int code, int down) {
+    if (code <= 0 || code > 0x2ff) return -EINVAL;
+    return cqu_push(delay_ms, code >= 0x100 && code < 0x160 ? CQU_TAB : CQU_KBD, 1, code, down ? 1 : 0, 0, 0);
+}
+
+int cqu_in_btn(long delay_ms, int btn, int down) { return cqu_in_key(delay_ms, btn, down); }
+
+int cqu_in_move(long delay_ms, long x, long y) {
+    if (x < 0 || y < 0) return -EINVAL;
+    return cqu_push(delay_ms, CQU_TAB, 2, 0, 0, x, y);
+}
+
+int cqu_in_wheel(long delay_ms, int dy, int dx) {
+    if (dy == 0 && dx == 0) return -EINVAL;
+    return cqu_push(delay_ms, CQU_TAB, 3, dx, dy, 0, 0);
+}
+
+int cqu_in_release_all(long delay_ms) {
+    int codes[CQU_MAXHELD], n = cqu_nheld, i, r = 0;
+    memcpy(codes, cqu_held, sizeof codes);
+    for (i = n - 1; i >= 0 && r == 0; i--) r = cqu_in_key(i == n - 1 ? delay_ms : 0, codes[i], 0);
+    return r;
+}
+
+int cqu_in_space(void) { return CQU_Q - cqu_qn; }
+long cqu_in_last(void) { return cqu_seq; }
+long cqu_in_done(void) { return cqu_done_seq; }
+
+int cqu_held_keys(int *codes, int max) {
+    int i;
+    for (i = 0; i < cqu_nheld && i < max; i++) codes[i] = cqu_held[i];
+    return i;
+}
+
+void cqu_pointer(long *x, long *y, int *buttons) {
+    if (x) *x = cqu_px;
+    if (y) *y = cqu_py;
+    if (buttons) *buttons = cqu_btns;
+}
+
+void cqu_pointer_note(long x, long y) {
+    cqu_px = x;
+    cqu_py = y;
+}
+
+void cqu_buttons_note(int btn, int down) {
+    int bit = btn == VIN_BTN_LEFT ? 1 : btn == VIN_BTN_RIGHT ? 2 : btn == VIN_BTN_MIDDLE ? 4 : 0;
+    if (down) cqu_btns |= bit;
+    else cqu_btns &= ~bit;
+}
+
+/* Deliver the steps that are due. KBD / TAB may be 0 (that device's steps are dropped, counted as
+   done). W x H is the screen for moves. Returns the steps still queued. */
+long cqu_in_tick(vin_dev *kbd, vin_dev *tab, long w, long h) {
+    int64_t now = sy_mono_ns();
+    while (cqu_qn > 0) {
+        cqu_step *s = &cqu_q[cqu_qh];
+        vin_dev *d = s->dev == CQU_KBD ? kbd : tab;
+        int r = 0;
+        if (s->due == 0) {
+            int64_t base = cqu_last_due > now - 50000000 ? cqu_last_due : now;
+            s->due = base + (int64_t)s->delay_ms * 1000000;
+        }
+        if (s->due > now) break;
+        if (d) {
+            if (d->qn + 4 > VIN_QCAP) break; /* the guest is slow: keep the step for the next turn */
+            if (s->kind == 1) r = vin_key(d, s->code, s->value);
+            else if (s->kind == 2) r = vin_move(d, s->x, s->y, w, h);
+            else if (s->kind == 3) {
+                if (s->value) r = vin_wheel(d, s->value);
+                if (r == 0 && s->code) r = vin_hwheel(d, s->code);
+            }
+            if (r == -ENOSPC) break;
+            if (r == 0 && s->kind == 2) {
+                cqu_px = s->x;
+                cqu_py = s->y;
+            }
+            if (r == 0 && s->kind == 1) cqu_buttons_note(s->code, s->value);
+        }
+        cqu_last_due = s->due;
+        cqu_done_seq = s->seq;
+        cqu_qh = (cqu_qh + 1) % CQU_Q;
+        cqu_qn--;
+    }
+    return cqu_qn;
+}
+
+/* ---------------------------------------------------------------- recording */
+
+static int cqu_rec_fd = -1;
+static char cqu_rec_dir[512];
+static int cqu_rec_fps, cqu_rec_frames_on;
+static long cqu_rec_nframes, cqu_rec_ninputs;
+static int64_t cqu_rec_t0, cqu_rec_last;
+static unsigned long cqu_rec_lasthash;
+
+int cqu_rec_on(void) { return cqu_rec_fd >= 0; }
+
+/* 1 when a frame offered now could be written (recording with frames, 1/fps passed): lets the
+   caller skip copying the screen on most turns. */
+int cqu_rec_due(void) {
+    return cqu_rec_fd >= 0 && cqu_rec_frames_on &&
+           (!cqu_rec_last || sy_mono_ns() - cqu_rec_last >= (int64_t)1000000000 / cqu_rec_fps);
+}
+
+static long cqu_rec_ms(void) { return (long)((sy_mono_ns() - cqu_rec_t0) / 1000000); }
+
+static void cqu_rec_line(const char *s, long n) {
+    if (cqu_rec_fd >= 0) sy_write_all(cqu_rec_fd, s, n);
+}
+
+int cqu_rec_start(const char *dir, int fps, int frames) {
+    char path[600];
+    int fd, k;
+    if (cqu_rec_fd >= 0) return -EBUSY;
+    if (!dir || !dir[0] || strlen(dir) >= sizeof cqu_rec_dir) return -EINVAL;
+    sy_mkdir(dir, 0755);
+    snprintf(path, sizeof path, "%s/events.jsonl", dir);
+    fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return fd;
+    snprintf(cqu_rec_dir, sizeof cqu_rec_dir, "%s", dir);
+    cqu_rec_fd = fd;
+    cqu_rec_fps = fps < 1 ? 1 : fps > 30 ? 30 : fps;
+    cqu_rec_frames_on = frames;
+    cqu_rec_nframes = 0;
+    cqu_rec_ninputs = 0;
+    cqu_rec_t0 = sy_mono_ns();
+    cqu_rec_last = 0;
+    cqu_rec_lasthash = 0;
+    {
+        char t[160];
+        k = snprintf(t, sizeof t, "{\"t\":0,\"start\":\"cxemu recording\",\"fps\":%d,\"frames\":%s}\n", cqu_rec_fps,
+                     frames ? "true" : "false");
+        cqu_rec_line(t, k);
+    }
+    return 0;
+}
+
+void cqu_rec_input(const char *tool, const char *args_json) {
+    char t[160];
+    int k;
+    if (cqu_rec_fd < 0 || !tool) return;
+    k = snprintf(t, sizeof t, "{\"t\":%ld,\"input\":\"%s\",\"args\":", cqu_rec_ms(), tool);
+    cqu_rec_line(t, k);
+    if (args_json && args_json[0]) cqu_rec_line(args_json, (long)strlen(args_json));
+    else cqu_rec_line("{}", 2);
+    cqu_rec_line("}\n", 2);
+    cqu_rec_ninputs++;
+}
+
+/* Offer the current screen: written when it changed and 1/fps has passed since the last frame.
+   1 written, 0 skipped, -errno. */
+int cqu_rec_frame(const unsigned char *rgba, int w, int h) {
+    int64_t now;
+    unsigned long hsh;
+    unsigned char *png = 0;
+    long pn = 0, r;
+    char path[700], t[200];
+    int fd, k;
+    if (cqu_rec_fd < 0 || !cqu_rec_frames_on || !rgba) return 0;
+    now = sy_mono_ns();
+    if (cqu_rec_last && now - cqu_rec_last < (int64_t)1000000000 / cqu_rec_fps) return 0;
+    hsh = cqu_hash(rgba, w, h, 0, 0, w, h);
+    cqu_rec_last = now;
+    if (cqu_rec_nframes && hsh == cqu_rec_lasthash) return 0;
+    r = cqp_png(rgba, w, h, &png, &pn);
+    if (r < 0) r = (int)png_encode_rgba8(rgba, w, h, (long)w * 4, &png, &pn);
+    if (r < 0) return (int)r;
+    cqu_rec_nframes++;
+    snprintf(path, sizeof path, "%s/frame-%06ld.png", cqu_rec_dir, cqu_rec_nframes);
+    fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        sy_write_all(fd, png, pn);
+        sy_close(fd);
+    }
+    mm_free(png);
+    cqu_rec_lasthash = hsh;
+    k = snprintf(t, sizeof t, "{\"t\":%ld,\"frame\":\"frame-%06ld.png\",\"w\":%d,\"h\":%d}\n", cqu_rec_ms(), cqu_rec_nframes, w, h);
+    cqu_rec_line(t, k);
+    return fd >= 0 ? 1 : fd;
+}
+
+int cqu_rec_stop(long *frames, long *inputs, long *ms) {
+    char t[96];
+    int k;
+    if (cqu_rec_fd < 0) return -ENOENT;
+    if (frames) *frames = cqu_rec_nframes;
+    if (inputs) *inputs = cqu_rec_ninputs;
+    if (ms) *ms = cqu_rec_ms();
+    k = snprintf(t, sizeof t, "{\"t\":%ld,\"stop\":true}\n", cqu_rec_ms());
+    cqu_rec_line(t, k);
+    sy_close(cqu_rec_fd);
+    cqu_rec_fd = -1;
+    return 0;
+}
+
+const char *cqu_rec_path(void) { return cqu_rec_dir; }
