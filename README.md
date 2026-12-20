@@ -265,6 +265,14 @@ can confirm that a loop is the script's own (`--diff` records output differences
 See [apps/toolfuzz/README.md](apps/toolfuzz/README.md).
 Verification: `cx apps/toolfuzz/tests/check-toolfuzz.cx --` (offline, fixed seed, about 30 s).
 
+### progfuzz app
+
+`apps/progfuzz` is a differential fuzzer for whole programs built by cx: a reference binary built
+by gcc or clang and the same program built by cx read one generated case (random SQL for the
+SQLite amalgamation) and must print the same digest. `reduce` shrinks a finding to a minimal red
+case. See [apps/progfuzz/README.md](apps/progfuzz/README.md) and [docs/DIFF-TESTING.md](docs/DIFF-TESTING.md).
+Verification: `cx apps/progfuzz/tests/check-progfuzz.cx --` (offline, a few seconds).
+
 ### cxkv app
 
 `apps/cxkv` is the command line of `pkgs/kv`: `cxkv FILE get KEY`, `put KEY [VALUE]` (VALUE
