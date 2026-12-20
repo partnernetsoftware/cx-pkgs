@@ -1,6 +1,6 @@
 /* sqlite-cx.c -- the SQLite amalgamation (sqlite3.c, verbatim upstream, public domain) configured
  * for cx, plus a portable stdio VFS. One translation unit: compile it with the program, e.g.
- *   cx build --via-tape --no-bounds-check app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c -o app
+ *   cx build --via-tape app.cx $CX_PKGS/pkgs/sqlite/amalg/sqlite-cx.c -o app
  * Configuration: no threads, no extension loading, no WAL, no compiler intrinsics, and
  * SQLITE_OS_OTHER=1 so that the VFS below (not the unix/win32 ones) is the default. */
 #define SQLITE_THREADSAFE 0
