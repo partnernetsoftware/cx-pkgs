@@ -365,3 +365,18 @@ image), the real API with a real credential, `FICLONE` on a reflink filesystem (
 fallback is covered), clonefile on a real Mac until the check runs on the macOS CI legs (written
 and run on lnx/x86_64 only), cx-qemu's `--net user`, `--accel`, `--cpus` and the `macos`/`windows`
 subcommands (other threads; the argv is checked, not the VM).
+
+## Lane-only jobs and the network fence (cc's milestone 3, phase 1)
+
+- `--runner-group-id N` (default 1) sets `runner_group_id` of generate-jitconfig; an organisation's
+  lane runners usually live in their own group.
+- `--repo-id N` and `--allow-ref PATTERN` (up to 4, `refs/...`, one trailing `*`) add `repo_id` and
+  `ref` lines to the fork-guard policy the guest hook enforces (`cxq-fork-guard`, rules in
+  `apps/cx-qemu/guest/cxqpol.cx`, `cxqp_decide_ex`): the job's `GITHUB_REPOSITORY_ID` must be one of the
+  ids and `GITHUB_REF` must match one pattern, e.g. `--repo-id 1479043670 --allow-ref 'refs/heads/lane/*'`
+  only takes pushes to `lane/*` of that repository. A policy with these lines refuses a job whose id
+  or ref is unset (fail closed) and `pull_request*` events stay refused whatever the ref. The
+  guest image must carry the new `cxq-fork-guard` (an older guard refuses a policy with these lines).
+- `pf/` holds a draft pf anchor that fences the VZ NAT subnet (GitHub 443 and DNS only; not the
+  host, RFC1918 or the tailnet), `cxq-runner github-ranges` (writes GitHub's IPv4 ranges for the pf table), a guest-side canary (`pf/cxq-canary.cx`) and the one-time
+  root step (`pf/INSTALL.md`). It is not applied yet; the canary decides when it is.
