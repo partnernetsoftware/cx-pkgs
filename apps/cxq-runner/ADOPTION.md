@@ -1,8 +1,8 @@
-# Moving cx and cx-pkgs CI onto cx-qemu runners
+# Moving cx and cx-pkgs CI onto cxemu runners
 
-Goal (owner, 12-18): self-hosted one-job cx-qemu runners carry the CI of cx and cx-pkgs; GitHub's
+Goal (owner, 12-18): self-hosted one-job cxemu runners carry the CI of cx and cx-pkgs; GitHub's
 hosted runners stay as the fallback. This file is the order of the moves, the bar each move must
-clear, and how to go back. Status per cell lives in `apps/cx-qemu/PRD.md`.
+clear, and how to go back. Status per cell lives in `apps/cxemu/PRD.md`.
 
 ## Rules that hold for every stage
 

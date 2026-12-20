@@ -1,0 +1,229 @@
+/* apps/cxemu/tests/run-fw-snapshot.cx -- snapshot and copy-on-write forks of a guest that booted
+ * through UEFI firmware (`cxemu fw`, the platform Windows guests run on), on KVM accel or the
+ * software CPU. (A runner, not a check-*: it needs OVMF, a kernel and the fwinit initramfs, so it
+ * runs only in .github/workflows/vm-kvm.yml.)
+ *
+ *   cx run apps/cxemu/tests/run-fw-snapshot.cx -- CX-QEMU OVMF KERNEL INITRD MODS WORKDIR [ACCEL [MEM [BOOT-SEC]]]
+ *
+ * MODS: the cxqemu.mods= list for guest/fwinit.cx (the NVMe driver modules, may be empty); ACCEL:
+ * auto (default), kvm or soft; MEM in MiB (default 512); BOOT-SEC: how long the parent may take
+ * (default 120; the software CPU needs minutes). Three cxemu runs:
+ *   parent  boots OVMF + the kernel with cxqemu.hold=1 and a tagged 16 MiB NVMe disk; when fwinit
+ *           says CXQFW-READY on COM2 it is saved to WORKDIR/snap (--snapshot) and the run ends.
+ *   fork A  `fw --restore WORKDIR/snap --overlay WORKDIR/a`: the guest goes on from the pause,
+ *           writes NVMe block 3 and reads it back, then powers off through ACPI.
+ *   fork B  `fw --restore WORKDIR/snap` (temporary overlay): the same, on its own disk.
+ * Then on the host: WORKDIR/a-0.ovl holds the fork's block 3 and has its map, the snapshot's
+ * nvme0.img still holds the tagged block 3. Prints "ok STEP" / "FAIL STEP: why", the times, and
+ * SNAPSHOT_FW pass=N fail=N accel=A; exit 0 when green. */
+#pragma cx use sys.proc
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.heap
+
+static int sw_pass, sw_fail;
+static char sw_out[4 << 20];
+
+static int sw_ok(int cond, const char *step, const char *why) {
+    if (cond) {
+        sw_pass++;
+        printf("ok %s\n", step);
+    } else {
+        sw_fail++;
+        printf("FAIL %s: %s\n", step, why ? why : "");
+    }
+    fflush(stdout);
+    return cond;
+}
+
+/* Run AV with output (stdout and stderr) into sw_out; the exit code, or -1. Saves it to LOG. */
+static int sw_run(char **av, const char *log, long *ms) {
+    sy_spawn_t o;
+    sy_exit_t st;
+    int cut = 0, r;
+    int64_t t0 = sy_mono_ns();
+    sy_spawn_init(&o);
+    o.argv = av;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_NULL;
+    memset(&st, 0, sizeof st);
+    r = sy_proc_run_capture(&o, sw_out, (int)sizeof sw_out, &cut, &st);
+    *ms = (long)((sy_mono_ns() - t0) / 1000000);
+    sy_write_file(log, sw_out, (long)strlen(sw_out), 0644);
+    if (r < 0) return -1;
+    return st.exited ? st.code : -1;
+}
+
+/* the last line of sw_out that contains NEEDLE, into OUT */
+static int sw_line(const char *needle, char *out, long cap) {
+    const char *p = sw_out, *hit = 0, *e;
+    while ((p = strstr(p, needle)) != 0) hit = p++;
+    if (!hit) {
+        snprintf(out, (size_t)cap, "(no \"%s\")", needle);
+        return 0;
+    }
+    while (hit > sw_out && hit[-1] != '\n') hit--;
+    e = strchr(hit, '\n');
+    snprintf(out, (size_t)cap, "%.*s", (int)(e ? e - hit : (long)strlen(hit)), hit);
+    return 1;
+}
+
+/* the last N lines of sw_out, for a failure's diagnosis (CI artifacts cannot always be read) */
+static void sw_tail(const char *who, int n) {
+    long len = (long)strlen(sw_out), at = len;
+    int k = 0;
+    while (at > 0 && k <= n) {
+        at--;
+        if (sw_out[at] == '\n') k++;
+    }
+    printf("---- %s: last lines ----\n%s\n---- end %s ----\n", who, sw_out + (at > 0 ? at + 1 : 0), who);
+}
+
+/* the first 8 bytes of block LBA of image PATH, as text */
+static void sw_block(const char *path, long lba, char *out) {
+    int fd = sy_open(path, O_RDONLY, 0);
+    long k = -1;
+    memset(out, 0, 9);
+    if (fd >= 0 && sy_lseek(fd, lba * 512, SEEK_SET) == lba * 512) k = sy_read_full(fd, out, 8);
+    if (fd >= 0) sy_close(fd);
+    if (k < 0) snprintf(out, 9, "(none)");
+    for (k = 0; k < 8; k++)
+        if (out[k] == 0) out[k] = '.';
+}
+
+/* the cxemu fw run of a fork from SNAP: OVL 0 = temporary overlay */
+static int sw_fork(char **base, const char *snap, const char *ovl, const char *tmo, const char *log, long *ms) {
+    char *av[24];
+    int i = 0;
+    av[i++] = base[0];
+    av[i++] = "fw";
+    av[i++] = "--restore";
+    av[i++] = (char *)snap;
+    av[i++] = "--firmware";
+    av[i++] = base[1];
+    av[i++] = "--accel";
+    av[i++] = base[2];
+    av[i++] = "--timeout";
+    av[i++] = (char *)tmo;
+    if (ovl) {
+        av[i++] = "--overlay";
+        av[i++] = (char *)ovl;
+    }
+    av[i] = 0;
+    return sw_run(av, log, ms);
+}
+
+int main(int argc, char **argv) {
+    char *av[32], *base[3];
+    char work[1024], disk[1100], snap[1100], ovl[1100], ovl0[1100], ovlmap[1100], snapdisk[1100], log[1100];
+    char append[2048], tmo[32], ftmo[32], line[512], why[1100], blk[9];
+    const char *accel = argc > 7 ? argv[7] : "auto", *mem = argc > 8 ? argv[8] : "512";
+    long boot_s = argc > 9 ? strtol(argv[9], 0, 10) : 120, boot_ms = 0, a_ms = 0, b_ms = 0;
+    int i = 0, rc;
+    if (argc < 7 || boot_s < 1) {
+        printf("usage: run-fw-snapshot CX-QEMU OVMF KERNEL INITRD MODS WORKDIR [auto|kvm|soft [MEM [BOOT-SEC]]]\n");
+        return 2;
+    }
+    snprintf(work, sizeof work, "%s", argv[6]);
+    sy_mkdir_all(work, 0755);
+    snprintf(disk, sizeof disk, "%s/nvme.img", work);
+    snprintf(snap, sizeof snap, "%s/snap", work);
+    snprintf(ovl, sizeof ovl, "%s/a", work);
+    snprintf(ovl0, sizeof ovl0, "%s/a-0.ovl", work);
+    snprintf(ovlmap, sizeof ovlmap, "%s/a-0.ovl.map", work);
+    snprintf(snapdisk, sizeof snapdisk, "%s/nvme0.img", snap);
+    snprintf(append, sizeof append, "console=ttyS0 panic=-1 cxqemu.hold=1 cxqemu.mods=%s", argv[5]);
+    snprintf(tmo, sizeof tmo, "%ld", boot_s);
+    snprintf(ftmo, sizeof ftmo, "%ld", boot_s / 2 > 60 ? boot_s / 2 : 60);
+    base[0] = argv[1];
+    base[1] = argv[2];
+    base[2] = (char *)accel;
+
+    av[0] = argv[1];
+    av[1] = "fw-disk";
+    av[2] = disk;
+    av[3] = "16";
+    av[4] = 0;
+    snprintf(log, sizeof log, "%s/disk.log", work);
+    if (!sw_ok(sw_run(av, log, &boot_ms) == 0, "tagged disk", disk)) return 1;
+
+    av[i++] = argv[1];
+    av[i++] = "fw";
+    av[i++] = "--accel";
+    av[i++] = (char *)accel;
+    av[i++] = "--firmware";
+    av[i++] = argv[2];
+    av[i++] = "--nvme";
+    av[i++] = disk;
+    av[i++] = "--mem";
+    av[i++] = (char *)mem;
+    av[i++] = "--fb";
+    av[i++] = "1024x768";
+    av[i++] = "--no-usb"; /* the xHCI tablet has no snapshot state yet (vm.xhci) */
+    av[i++] = "--timeout";
+    av[i++] = tmo;
+    av[i++] = "--kernel";
+    av[i++] = argv[3];
+    av[i++] = "--initrd";
+    av[i++] = argv[4];
+    av[i++] = "--append";
+    av[i++] = append;
+    av[i++] = "--com2-expect";
+    av[i++] = "CXQFW-READY";
+    av[i++] = "--snapshot";
+    av[i++] = snap;
+    av[i] = 0;
+    if (argc > 10 && !strcmp(argv[10], "usb")) { /* with the xHCI tablet (vm.xhci saves its state): drop --no-usb */
+        int k, m = 0;
+        for (k = 0; k < i; k++)
+            if (strcmp(av[k], "--no-usb")) av[m++] = av[k];
+        av[m] = 0;
+    }
+    snprintf(log, sizeof log, "%s/parent.log", work);
+    rc = sw_run(av, log, &boot_ms);
+    sw_line("cxemu: snapshot", line, sizeof line);
+    snprintf(why, sizeof why, "rc=%d %s (log %s)", rc, line, log);
+    sw_ok(rc == 0 && strstr(sw_out, "cxemu: snapshot ") != 0, "parent boots and is saved at CXQFW-READY", why);
+    printf("parent: %s\n", line);
+    sw_ok(strstr(sw_out, "CXQFW resumed") == 0, "parent stopped before the resume check", 0);
+    if (sw_fail) {
+        sw_tail("parent", 30);
+        printf("SNAPSHOT_FW pass=%d fail=%d accel=%s\n", sw_pass, sw_fail, accel);
+        return 1;
+    }
+
+    snprintf(log, sizeof log, "%s/fork-a.log", work);
+    rc = sw_fork(base, snap, ovl, ftmo, log, &a_ms);
+    sw_line("cxemu: restored", line, sizeof line);
+    printf("fork A: %s\n", line);
+    sw_line("CXQFW resumed", line, sizeof line);
+    snprintf(why, sizeof why, "rc=%d %s (log %s)", rc, line, log);
+    sw_ok(rc == 0 && strstr(sw_out, "CXQFW resumed nvme=ok irqs=") != 0 && strstr(sw_out, "CXQFW resumed nvme=ok irqs=0") == 0,
+          "fork A goes on: NVMe write, read and interrupts work", why);
+    sw_ok(strstr(sw_out, "\nCXQFW done") != 0 && strstr(sw_out, "guest powered off") != 0, "fork A powers off through ACPI", log);
+    sw_ok(strstr(sw_out, "CXQFW acpi") == 0, "fork A did not boot again", log);
+    if (sw_fail) sw_tail("fork A", 30);
+
+    snprintf(log, sizeof log, "%s/fork-b.log", work);
+    rc = sw_fork(base, snap, 0, ftmo, log, &b_ms);
+    sw_line("cxemu: restored", line, sizeof line);
+    printf("fork B: %s\n", line);
+    sw_line("CXQFW resumed", line, sizeof line);
+    snprintf(why, sizeof why, "rc=%d %s (log %s)", rc, line, log);
+    sw_ok(rc == 0 && strstr(sw_out, "CXQFW resumed nvme=ok") != 0 && strstr(sw_out, "guest powered off") != 0,
+          "fork B (temporary overlay) goes on and powers off", why) ||
+        (sw_tail("fork B", 30), 0);
+
+    sw_block(ovl0, 3, blk);
+    snprintf(why, sizeof why, "a-0.ovl block 3 = %s", blk);
+    sw_ok(!strncmp(blk, "CXQFORK", 7), "fork A's write is in its overlay", why);
+    sw_ok(sy_access(ovlmap, 0) == 0, "fork A's overlay has its map", ovlmap);
+    sw_block(snapdisk, 3, blk);
+    snprintf(why, sizeof why, "snap/nvme0.img block 3 = %s", blk);
+    sw_ok(!strncmp(blk, "CXQBLK", 6), "the snapshot's disk is untouched", why);
+
+    printf("times: parent boot+snapshot %ld ms, fork A %ld ms, fork B %ld ms (whole runs, to power-off)\n", boot_ms, a_ms, b_ms);
+    printf("SNAPSHOT_FW pass=%d fail=%d accel=%s\n", sw_pass, sw_fail, accel);
+    return sw_fail ? 1 : 0;
+}

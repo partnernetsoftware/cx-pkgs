@@ -1,8 +1,8 @@
 # cx-ctr: containers in cx
 
 `cx-ctr` pulls OCI images from registries and runs them as Linux containers. It is the start of
-the cx-qemu container track (C0 images, C1 runtime; see `apps/cx-qemu/PRD.md` section 5): the
-cx-qemu line aims past Docker and Podman as well as VMware and Parallels, and the VM work is
+the cxemu container track (C0 images, C1 runtime; see `apps/cxemu/PRD.md` section 5): the
+cxemu line aims past Docker and Podman as well as VMware and Parallels, and the VM work is
 what will carry these containers to macOS and Windows hosts.
 
 Clean-room: written from the OCI image, distribution and runtime specifications and the Linux
@@ -40,7 +40,7 @@ Store: `--root DIR`, else `$CX_CTR_ROOT`, else `/var/lib/cx-ctr` (root) or
 
 Not yet (next C1/C3 steps): `--user`;
 subordinate uid ranges for rootless (`/etc/subuid`); `-p` port publishing and a bridge/user-mode
-network (cx-qemu's `vm.unet` is the candidate); `-v` bind mounts; `exec`, `logs`, detached runs;
+network (cxemu's `vm.unet` is the candidate); `-v` bind mounts; `exec`, `logs`, detached runs;
 `build`; image push; zstd.
 
 ## Tests
@@ -57,9 +57,9 @@ network (cx-qemu's `vm.unet` is the candidate); `-v` bind mounts; `exec`, `logs`
 ## Containers on macOS and Windows hosts (C2 sketch)
 
 As Docker Desktop and `podman machine` do, containers on hosts without a Linux kernel run in a
-small Linux VM, here a cx-qemu guest, so the whole stack stays cx:
+small Linux VM, here a cxemu guest, so the whole stack stays cx:
 
-1. **Machine image.** A Linux kernel plus an initramfs whose `/init` is a cx program (as cx-qemu's
+1. **Machine image.** A Linux kernel plus an initramfs whose `/init` is a cx program (as cxemu's
    guest `init` and `cxqga` already are), carrying `cx-ctr` for the guest architecture: lnx/arm64
    on Apple silicon, lnx/x86_64 on x64 Windows. The store lives on a virtio-blk disk (a cx-written
    ext2 formatter on first start, so no mkfs from outside).
@@ -69,10 +69,10 @@ small Linux VM, here a cx-qemu guest, so the whole stack stays cx:
    `images` go to the `cx-ctr` inside the guest over the guest-agent channel (COM2/virtio-serial,
    the JSON-lines protocol cxqga speaks), with stdin/stdout/stderr and the exit status streamed
    back; a pty in the guest for `-t`. `cx-ctr machine start|stop|status` manages the VM.
-4. **Fast start.** cx-qemu snapshots restore in about 130 ms (#28); the machine resumes from a
+4. **Fast start.** cxemu snapshots restore in about 130 ms (#28); the machine resumes from a
    snapshot taken after boot, so the first `run` does not wait for a kernel boot.
 5. **Network and files.** The guest reaches registries through `vm.unet` (user-mode NAT), so pulls
    happen in the guest; `-p` maps a host listener to the guest through `vm.unet` port forwarding;
    `-v` needs a virtio-fs device served by host cx code (the larger C2 item).
 6. **amd64 images on Apple silicon.** Rosetta for Linux through Virtualization.framework (#34),
-   later cx's own translation (cx-qemu V5).
+   later cx's own translation (cxemu V5).

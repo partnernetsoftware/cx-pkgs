@@ -16,15 +16,15 @@ owner's account, so a red run on any branch, however temporary, lands in the own
 | `tls-interop.yml` | push to `main` and `lane/**`, manual | TLS against pinned peers |
 | `ports-native.yml`, `px-windows.yml` | nightly; PR and `main` only when `compat.tsv`, `ports/**` or `apps/px/**` change | native port and px checks |
 | `bench-shell.yml` | tags, manual | shell benchmarks |
-| `vm-kvm.yml`, `vm-kvm-arm64.yml`, `win-guest-agent.yml` | only when `pkgs/vm/**`, `apps/cx-qemu/**` (or the guest agent) change; manual | cx-qemu (incubating here; moves to its own repo when it splits) |
+| `vm-kvm.yml`, `vm-kvm-arm64.yml`, `win-guest-agent.yml` | only when `pkgs/vm/**`, `apps/cxemu/**` (or the guest agent) change; manual | cxemu (incubating here; moves to its own repo when it splits) |
 
 ## Rules
 
 1. No new workflow for std or pkgs: add a step or shard to `ci.yml`.
-2. cx-qemu work adds jobs to the existing VM workflows rather than new files, and every
-   cx-qemu workflow has a `paths:` filter on `pkgs/vm/**` / `apps/cx-qemu/**` (plus its own
+2. cxemu work adds jobs to the existing VM workflows rather than new files, and every
+   cxemu workflow has a `paths:` filter on `pkgs/vm/**` / `apps/cxemu/**` (plus its own
    file). Heavy end-to-end jobs (image builds, desktop runs) run on `workflow_dispatch` or a
-   nightly schedule, and on pull requests only when their paths change. When cx-qemu splits
+   nightly schedule, and on pull requests only when their paths change. When cxemu splits
    into its own repository, these workflows go with it.
 3. No push trigger naming a work branch (`claude/project-thread-*` and the like). Push triggers
    are `main` and `lane/**` only; a branch with a pull request gets its runs from the pull
@@ -54,7 +54,7 @@ at a time and rebuilt after each merge. The two generated ones are no longer com
 |---|---|---|
 | `docs/api/**` | `tools/gen-api-docs.cx -- --write` | not committed (`.gitignore`). CI runs `--write` on every change to prove the generator works; openc99 `docs-sync.yml` generates the published copy from cx-pkgs main |
 | `facts/ci-test-ledger.tsv` | `tools/check-ci-ledger.cx -- --write` | not committed. CI writes it for the PR tree and for the base tree, then runs `--base` on the two, so a lost test still fails |
-| `apps/cx-qemu/PRD.md` | `tools/gen-prd.cx -- --write` from `apps/cx-qemu/prd/` (one file per section, one file per matrix cell) | not committed (`.gitignore`). CI runs `--write` on every change, so a malformed fragment fails; edit the fragments, never PRD.md |
+| `apps/cxemu/PRD.md` | `tools/gen-prd.cx -- --write` from `apps/cxemu/prd/` (one file per section, one file per matrix cell) | not committed (`.gitignore`). CI runs `--write` on every change, so a malformed fragment fails; edit the fragments, never PRD.md |
 | `index.tsv` | version, tier, deps, desc by hand; sha256 column by `tools/gen-index.cx -- --write` | still committed (it is the registry). After a rebase conflict take either side, then run `gen-index.cx -- --write`: the sha256 of every row is recomputed from the files, nothing to redo by hand |
 | `facts/test-replacements.tsv`, `facts/apps-case-known-break.tsv`, `facts/ci-ledger-moves.tsv` | by hand, appended | still committed; append-only, re-add your rows last on rebase |
 
@@ -66,7 +66,7 @@ Rules:
 2. A changed or removed CI step or run line is a ledger key change: add a row to
    `facts/ci-ledger-moves.tsv`, then check locally with the base ledger generated from
    `git archive $(git merge-base origin/main HEAD)` (the CI step shows the exact commands).
-3. `apps/cx-qemu/PRD.md` is generated from `apps/cx-qemu/prd/`: each PR edits only the fragment
+3. `apps/cxemu/PRD.md` is generated from `apps/cxemu/prd/`: each PR edits only the fragment
    files of its own sections and matrix cells (`prd/NNN-table/RRR-row/<column>.md`), so two PRs
    conflict only on the very same cell. Preview with `cx tools/gen-prd.cx -- --write`; the layout
    is in the header of `tools/gen-prd.cx`.

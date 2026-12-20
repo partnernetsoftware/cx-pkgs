@@ -1,6 +1,6 @@
 # pkgs/rfb: live screen over RFB (VNC) and the browser
 
-A machine that has pixels (cx-qemu's framebuffer, a test pattern, any cx program) gets a live
+A machine that has pixels (cxemu's framebuffer, a test pattern, any cx program) gets a live
 screen that people and agents can watch and drive: from any VNC viewer on the RFB port, or from a
 browser on the web port (`http://127.0.0.1:PORT/`, the viewer page is built in). Written in cx from
 RFC 6143 (RFB 3.8) and RFC 6455 (WebSocket); no third-party code.
@@ -32,7 +32,7 @@ static void my_pointer(void *ctx, int x, int y, int buttons) {
 
 rfb_ops ops = {ctx, my_frame, my_key, my_pointer, 0};
 rfb_opts o = {0};
-o.port = 5900; o.web_port = 5800; o.name = "cx-qemu";   /* o.password = "..." for VNC auth */
+o.port = 5900; o.web_port = 5800; o.name = "cxemu";   /* o.password = "..." for VNC auth */
 rfb_server *s;
 rfb_open(&s, &o, &ops);
 for (;;) { run_the_machine_a_little(); rfb_step(s, 0); }  /* or rfb_step(s, 10) when idle */
