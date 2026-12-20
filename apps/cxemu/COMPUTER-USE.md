@@ -121,7 +121,8 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
   (the agent then runs xrandr; the screen size changes, so take a new screenshot). Without
   `--gpu` there is one fixed-size display (the linear framebuffer). The VNC / browser viewer still
   shows the linear framebuffer only. Windows guests need a virtio-gpu driver (not yet). `snapshot`
-  refuses a VM started with `--gpu` (the virtio-gpu state is not saved yet).
+  also saves the virtio-gpu (monitors, scanouts, cursor, every resource with its pixels);
+  restore it with the same `--gpu N` and `--fb WxH` (a different device list is refused).
 - The live picture for people is VNC / the browser viewer (`--vnc`, `--web`). Programs that
   want every change as it happens use the agent stream (section 8).
 - Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
