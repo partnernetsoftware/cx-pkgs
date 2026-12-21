@@ -1,0 +1,161 @@
+#pragma cx module qcow2
+/* pkgs/vm/qcow2.cx -- read-only qcow2 (version 2 and 3) image reader (vm.qcow2), pure .cx.
+ *
+ * Implements: the QCOW2 file layout from the format specification: big-endian header, the L1 table,
+ * L2 tables of 8-byte entries, plain allocated clusters, zero clusters, unallocated clusters (read
+ * as zero). Refused with -ENOTSUP: backing files, encryption, compressed clusters, an external
+ * data file, a non-default compression type, and an image marked dirty or corrupt (version 3).
+ * Used to turn a UTM/QEMU disk into a raw image cxemu can boot (cxemu disk-convert).
+ *
+ *   int  qc_open(qc_img *q, const char *path)    0, or -errno / -ENOTSUP / -EINVAL (bad header)
+ *   long qc_size(const qc_img *q)                guest disk size in bytes
+ *   int  qc_read(qc_img *q, long off, void *buf, long n)
+ *       0, or -errno; -EINVAL past the end, -ENOTSUP at a compressed cluster, -EIO on a bad table
+ *   int  qc_allocated(qc_img *q, long off)       1 when the cluster holding OFF has data, 0 when it reads
+ *       as zero without storage (lets a converter keep the output sparse)
+ *   void qc_close(qc_img *q) */
+#pragma cx use sys.fs
+#pragma cx use mem.heap
+
+#pragma cx export qc_open
+#pragma cx export qc_size
+#pragma cx export qc_read
+#pragma cx export qc_allocated
+#pragma cx export qc_close
+
+typedef struct qc_img {
+    int fd;
+    int cbits;                /* log2 of the cluster size */
+    long size;                /* guest bytes */
+    long fsize;               /* file bytes */
+    unsigned l1_size;
+    unsigned char *l1;        /* l1_size big-endian entries */
+    unsigned char *l2;        /* the cached L2 table */
+    long l2_at;               /* host offset of the cached table, -1 none */
+} qc_img;
+
+static unsigned long long qc_be64(const unsigned char *p) {
+    unsigned long long v = 0;
+    int i;
+    for (i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+static unsigned qc_be32(const unsigned char *p) {
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3];
+}
+
+static int qc_pread(qc_img *q, long off, void *buf, long n) {
+    long r = sy_lseek(q->fd, off, 0);
+    if (r < 0) return (int)r;
+    return sy_read_full(q->fd, buf, n);
+}
+
+void qc_close(qc_img *q) {
+    if (q->fd > 0) sy_close(q->fd);
+    if (q->l1) mm_free(q->l1);
+    if (q->l2) mm_free(q->l2);
+    memset(q, 0, sizeof *q);
+    q->fd = -1;
+}
+
+int qc_open(qc_img *q, const char *path) {
+    unsigned char h[112];
+    unsigned long long l1off;
+    unsigned ver, hlen;
+    int rc;
+    memset(q, 0, sizeof *q);
+    q->l2_at = -1;
+    q->fd = sy_open(path, O_RDONLY, 0);
+    if (q->fd < 0) return q->fd;
+    q->fsize = sy_lseek(q->fd, 0, 2);
+    memset(h, 0, sizeof h);
+    rc = q->fsize >= 72 ? qc_pread(q, 0, h, q->fsize < 112 ? q->fsize : 112) : -EINVAL;
+    if (rc < 0) goto fail;
+    rc = -EINVAL;
+    if (memcmp(h, "QFI\xfb", 4)) goto fail;
+    ver = qc_be32(h + 4);
+    if (ver != 2 && ver != 3) goto fail;
+    rc = -ENOTSUP;
+    if (qc_be64(h + 8) || qc_be32(h + 16)) goto fail; /* backing file */
+    if (qc_be32(h + 32)) goto fail;                   /* encryption */
+    if (ver == 3) {
+        hlen = qc_be32(h + 100);
+        if (hlen < 104) { rc = -EINVAL; goto fail; }
+        if (qc_be64(h + 72) & 0x1fULL) goto fail;     /* dirty, corrupt, external data, compression type */
+        if (hlen >= 105 && h[104] != 0) goto fail;
+    }
+    q->cbits = (int)qc_be32(h + 20);
+    rc = -EINVAL;
+    if (q->cbits < 9 || q->cbits > 21) goto fail;
+    q->size = (long)qc_be64(h + 24);
+    q->l1_size = qc_be32(h + 36);
+    l1off = qc_be64(h + 40);
+    if (q->size < 0 || q->l1_size == 0 || q->l1_size > (1u << 22) || (l1off & ((1ULL << q->cbits) - 1))) goto fail;
+    if ((long)l1off + (long)q->l1_size * 8 > q->fsize) goto fail;
+    q->l1 = (unsigned char *)mm_alloc((long)q->l1_size * 8);
+    q->l2 = (unsigned char *)mm_alloc(1L << q->cbits);
+    rc = -ENOMEM;
+    if (!q->l1 || !q->l2) goto fail;
+    rc = qc_pread(q, (long)l1off, q->l1, (long)q->l1_size * 8);
+    if (rc < 0) goto fail;
+    return 0;
+fail:
+    qc_close(q);
+    return rc;
+}
+
+long qc_size(const qc_img *q) { return q->size; }
+
+/* the L2 entry of the cluster holding OFF: 0 and *E set, or -errno */
+static int qc_entry(qc_img *q, long off, unsigned long long *e) {
+    long csz = 1L << q->cbits, per = csz / 8, ci = off >> q->cbits;
+    unsigned long long l1e;
+    long l2off;
+    int rc;
+    if (ci / per >= (long)q->l1_size) return -EIO;
+    l1e = qc_be64(q->l1 + 8 * (ci / per));
+    l2off = (long)(l1e & 0x00fffffffffffe00ULL);
+    if (!l2off) { *e = 0; return 0; }
+    if (l2off + csz > q->fsize || (l2off & (csz - 1))) return -EIO;
+    if (q->l2_at != l2off) {
+        rc = qc_pread(q, l2off, q->l2, csz);
+        if (rc < 0) return rc;
+        q->l2_at = l2off;
+    }
+    *e = qc_be64(q->l2 + 8 * (ci % per));
+    return 0;
+}
+
+int qc_allocated(qc_img *q, long off) {
+    unsigned long long e;
+    if (off < 0 || off >= q->size || qc_entry(q, off, &e) < 0) return 0;
+    if (e & (1ULL << 62)) return 1;
+    return (e & 1) ? 0 : (e & 0x00fffffffffffe00ULL) != 0;
+}
+
+int qc_read(qc_img *q, long off, void *buf, long n) {
+    unsigned char *p = (unsigned char *)buf;
+    long csz = 1L << q->cbits;
+    if (off < 0 || n < 0 || off + n > q->size) return -EINVAL;
+    while (n > 0) {
+        unsigned long long e;
+        long in = off & (csz - 1), k = csz - in, host;
+        int rc;
+        if (k > n) k = n;
+        rc = qc_entry(q, off, &e);
+        if (rc < 0) return rc;
+        if (e & (1ULL << 62)) return -ENOTSUP;
+        host = (long)(e & 0x00fffffffffffe00ULL);
+        if ((e & 1) || !host) memset(p, 0, (size_t)k);
+        else {
+            if (host + csz > q->fsize) return -EIO;
+            rc = qc_pread(q, host + in, p, k);
+            if (rc < 0) return rc;
+        }
+        p += k;
+        off += k;
+        n -= k;
+    }
+    return 0;
+}
