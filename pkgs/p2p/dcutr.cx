@@ -1,0 +1,109 @@
+/* p2p.dcutr -- direct connection upgrade through relay, protocol part (libp2p/specs relay/DCUtR.md, /libp2p/dcutr).
+ * Runs on a RELAYED connection. The peer that received the relayed connection initiates:
+ *   dcutr_initiate(c, &mine, &theirs, &rtt_ms)  sends CONNECT{its observed addrs}, reads CONNECT{peer's addrs}, measures the round trip,
+ *                                               sends SYNC; the caller then waits rtt_ms/2 and dials `theirs` (simultaneous open)
+ *   dcutr_attach(c, &d)  /  dcutr_wait_sync(c, &d, ms)   responder: answers CONNECT with its own addrs, and when SYNC arrives
+ *                                               (d.state == DCUTR_SYNCED) the caller dials d.peer immediately.
+ * Message HolePunch { type=1 (CONNECT=100, SYNC=300), ObsAddrs=2 repeated bytes (binary multiaddr) }.
+ * This module does the signalling and timing only; the dial itself (and the NAT behaviour behind it) is the caller's. */
+#pragma cx module dcutr
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+#pragma cx use p2p.mf
+#pragma cx use p2p.pb
+#pragma cx use p2p.host
+
+enum { DCUTR_CONNECT = 100, DCUTR_SYNC = 300, DCUTR_MAXA = 8, DCUTR_ALEN = 64 };
+enum { DCUTR_IDLE = 0, DCUTR_GOT_CONNECT = 1, DCUTR_SYNCED = 2 };
+
+typedef struct { unsigned char a[DCUTR_MAXA][DCUTR_ALEN]; int len[DCUTR_MAXA]; int n; } dcutr_addrs_t;
+typedef struct { dcutr_addrs_t mine, peer; int state; int sid; } dcutr_t;
+
+int dcutr_add(dcutr_addrs_t *s, const unsigned char *addr, int len) {
+    if (s->n >= DCUTR_MAXA || len <= 0 || len > DCUTR_ALEN) return -ENOSPC;
+    memcpy(s->a[s->n], addr, (size_t)len); s->len[s->n] = len; s->n++;
+    return 0;
+}
+
+long dcutr_enc(int type, const dcutr_addrs_t *s, unsigned char *out, long cap) {
+    long n = pb_put_varint(1, (unsigned long long)type, out, cap);
+    int i;
+    for (i = 0; s && i < s->n; i++) n += pb_put_bytes(2, s->a[i], s->len[i], out + n, cap - n);
+    return n;
+}
+
+static int dcutr_dec(const unsigned char *b, long n, int *type, dcutr_addrs_t *s) {
+    int f, w; unsigned long long v; const unsigned char *q; long len, u;
+    *type = 0; s->n = 0;
+    while ((u = pb_next(b, n, &f, &w, &v, &q, &len)) > 0) {
+        b += u; n -= u;
+        if (f == 1 && w == 0) *type = (int)v;
+        else if (f == 2 && w == 2) dcutr_add(s, q, (int)len);
+    }
+    return u < 0 ? -EBADMSG : 0;
+}
+
+/* responder handler: CONNECT -> reply CONNECT; SYNC -> state = SYNCED */
+int dcutr_serve(lph_conn_t *c, int sid, void *vd) {
+    dcutr_t *d = (dcutr_t *)vd;
+    const unsigned char *p;
+    long n = lph_peek(c, sid, &p), rl;
+    unsigned char buf[700], out[700];
+    int type;
+    dcutr_addrs_t got;
+    if (n <= 0) return 0;
+    { unsigned long long l; int k = mf_uv_get(p, n, &l); if (k < 0 || l > sizeof buf || n < k + (long)l) return 0; }
+    rl = lph_read_msg(c, sid, buf, sizeof buf);
+    if (rl <= 0) return 0;
+    if (dcutr_dec(buf, rl, &type, &got) < 0) { lph_fin(c, sid); return 0; }
+    if (type == DCUTR_CONNECT && d->state == DCUTR_IDLE && got.n > 0) {
+        d->peer = got;
+        long on = dcutr_enc(DCUTR_CONNECT, &d->mine, out, sizeof out);
+        lph_write_msg(c, sid, out, on);
+        d->state = DCUTR_GOT_CONNECT; d->sid = sid;
+        return 1;
+    }
+    if (type == DCUTR_SYNC && d->state == DCUTR_GOT_CONNECT && d->sid == sid) { d->state = DCUTR_SYNCED; lph_fin(c, sid); return 1; }
+    lph_fin(c, sid);
+    return 0;
+}
+
+int dcutr_attach(lph_conn_t *c, dcutr_t *d) {
+    d->state = DCUTR_IDLE; d->sid = -1; d->peer.n = 0;
+    return lph_handle(c, "/libp2p/dcutr", dcutr_serve, d);
+}
+
+/* responder: run the connection until SYNC arrives; 0 when synced, -ETIMEDOUT otherwise */
+int dcutr_wait_sync(lph_conn_t *c, dcutr_t *d, long ms) {
+    long end = sy_now_ms() + ms;
+    while (d->state != DCUTR_SYNCED) {
+        long left = end - sy_now_ms();
+        int rc;
+        if (left <= 0) return -ETIMEDOUT;
+        rc = lph_step(c, left > 100 ? 100 : left);
+        if (rc < 0 && rc != -ETIMEDOUT) return rc;
+    }
+    return 0;
+}
+
+/* initiator: 0 on success with the peer's addrs and the measured round trip in ms (caller waits rtt/2, then dials) */
+int dcutr_initiate(lph_conn_t *c, const dcutr_addrs_t *mine, dcutr_addrs_t *peer, long *rtt_ms) {
+    unsigned char out[700], buf[700];
+    long on, rl, t0, t1;
+    int sid, type;
+    if (!mine || mine->n == 0) return -EINVAL;
+    sid = lph_open(c, "/libp2p/dcutr");
+    if (sid < 0) return sid;
+    on = dcutr_enc(DCUTR_CONNECT, mine, out, sizeof out);
+    t0 = sy_now_ms();
+    if (lph_write_msg(c, sid, out, on) < 0) return -EIO;
+    rl = lph_read_msg(c, sid, buf, sizeof buf);
+    t1 = sy_now_ms();
+    if (rl <= 0) return rl == 0 ? -ECONNRESET : (int)rl;
+    if (dcutr_dec(buf, rl, &type, peer) < 0 || type != DCUTR_CONNECT || peer->n == 0) return -EBADMSG;
+    on = dcutr_enc(DCUTR_SYNC, 0, out, sizeof out);
+    if (lph_write_msg(c, sid, out, on) < 0) return -EIO;
+    lph_fin(c, sid); lph_release(c, sid);
+    *rtt_ms = t1 - t0;
+    return 0;
+}
