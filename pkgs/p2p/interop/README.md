@@ -29,6 +29,8 @@ and answer /ipfs/ping/1.0.0 and /ipfs/id/1.0.0.
 /tmp/p2pping kadserve 4202 7 &   &&   ./refdht client 9 0 /ip4/127.0.0.1/tcp/4202/p2p/<peer id>
 ```
 
+In the second run the go client also calls `d.Provide` for a CID and `d.FindProvidersAsync` against the cx node, which stores and returns the provider record (`PROVIDERS stored=1`).
+
 `refdht` is the same program shape as refnode below, using `dht.New(ctx, h, dht.Mode(dht.ModeServer), dht.DisableAutoRefresh())`,
 `d.Ping` and `d.GetClosestPeers`. Verified 2026-12-21 with go-libp2p v0.55 and go-libp2p-kad-dht v0.43.1 (go only returns peers it can
 reach, so the synthetic table entries of the cx server are filtered and it returns the cx node itself).
