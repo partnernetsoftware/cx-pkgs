@@ -1,0 +1,148 @@
+/* stun.stun -- STUN Binding (RFC 8489) client, server and codec, no third-party code.
+ *
+ * Scope: Binding request/response only (no TURN, no long-term auth): XOR-MAPPED-ADDRESS (IPv4 and IPv6) with MAPPED-ADDRESS
+ * accepted from legacy servers, FINGERPRINT (CRC-32 xor 0x5354554e) written and verified, ERROR-CODE reported.  MESSAGE-INTEGRITY is
+ * skipped on receipt (Binding over UDP for address discovery needs no auth; ICE-style integrity belongs to the ICE layer).
+ *
+ *   stun_build_request(txid, buf, cap)               -> length or -errno
+ *   stun_build_response(txid, peer, buf, cap)        -> length or -errno (server side, mapped address = PEER)
+ *   stun_parse(buf, len, &kind, txid, &mapped)       -> 0 or -errno; kind = STUN_REQUEST / STUN_RESPONSE
+ *   stun_binding(fd, server, &mapped, timeout_ms)    -> 0 or -errno: send request (RTO 250 ms doubling, 5 tries inside the budget), wait for a matching response
+ *   stun_serve_once(fd, wait_ms)                     -> 1 answered, 0 timeout, <0 error: answers one Binding request on a UDP socket
+ * Responses whose transaction id, magic cookie or fingerprint do not match are ignored, never trusted.
+ */
+#pragma cx module stun
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use sys.io
+#pragma cx use sys.net
+#pragma cx use sys.time
+#pragma cx use sys.syscall
+#pragma cx use crypto.crc32
+
+enum {
+    STUN_HDR = 20,
+    STUN_REQUEST = 1, STUN_RESPONSE = 2,
+    STUN_ATTR_MAPPED = 0x0001, STUN_ATTR_XOR_MAPPED = 0x0020, STUN_ATTR_ERROR = 0x0009, STUN_ATTR_FINGERPRINT = 0x8028
+};
+
+static unsigned stun_cookie(void) { return 0x2112A442u; }
+static unsigned stun_be16(const unsigned char *p) { return ((unsigned)p[0] << 8) | p[1]; }
+static unsigned stun_be32(const unsigned char *p) { return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) | ((unsigned)p[2] << 8) | p[3]; }
+static void stun_put16(unsigned char *p, unsigned v) { p[0] = (unsigned char)(v >> 8); p[1] = (unsigned char)v; }
+static void stun_put32(unsigned char *p, unsigned v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+
+static void stun_head(unsigned char *b, unsigned type, const unsigned char txid[12]) {
+    stun_put16(b, type); stun_put16(b + 2, 0); stun_put32(b + 4, stun_cookie()); memcpy(b + 8, txid, 12);
+}
+
+/* append FINGERPRINT: length field counts it, CRC covers everything before it (RFC 8489 14.7) */
+static long stun_finish(unsigned char *b, long n) {
+    unsigned crc;
+    stun_put16(b + 2, (unsigned)(n - STUN_HDR + 8));
+    crc = cs_crc32(b, n) ^ 0x5354554eu;
+    stun_put16(b + n, STUN_ATTR_FINGERPRINT); stun_put16(b + n + 2, 4); stun_put32(b + n + 4, crc);
+    return n + 8;
+}
+
+long stun_build_request(const unsigned char txid[12], unsigned char *buf, long cap) {
+    if (cap < STUN_HDR + 8) return -ERANGE;
+    stun_head(buf, 0x0001, txid);
+    return stun_finish(buf, STUN_HDR);
+}
+
+long stun_build_response(const unsigned char txid[12], const sy_addr_t *peer, unsigned char *buf, long cap) {
+    long n = STUN_HDR; int i, alen;
+    if (!peer || (peer->family != SY_AF_INET4 && peer->family != SY_AF_INET6)) return -EINVAL;
+    alen = peer->family == SY_AF_INET4 ? 4 : 16;
+    if (cap < STUN_HDR + 4 + 4 + alen + 8) return -ERANGE;
+    stun_head(buf, 0x0101, txid);
+    stun_put16(buf + n, STUN_ATTR_XOR_MAPPED); stun_put16(buf + n + 2, (unsigned)(4 + alen));
+    buf[n + 4] = 0; buf[n + 5] = (unsigned char)(peer->family == SY_AF_INET4 ? 1 : 2);
+    stun_put16(buf + n + 6, (unsigned)peer->port ^ (stun_cookie() >> 16));
+    for (i = 0; i < alen; i++) {
+        unsigned char x = i < 4 ? (unsigned char)(stun_cookie() >> (24 - 8 * i)) : txid[i - 4];
+        buf[n + 8 + i] = peer->ip[i] ^ x;
+    }
+    n += 8 + alen;
+    return stun_finish(buf, n);
+}
+
+/* classify and decode one datagram. 0 ok; -EBADMSG not STUN / bad fingerprint; -EPROTO error response */
+int stun_parse(const unsigned char *b, long len, int *kind, unsigned char txid[12], sy_addr_t *mapped) {
+    long pos, end;
+    unsigned type;
+    int have_map = 0, fp_ok = -1;
+    if (len < STUN_HDR || (b[0] & 0xc0) || stun_be32(b + 4) != stun_cookie()) return -EBADMSG;
+    type = stun_be16(b);
+    if (stun_be16(b + 2) + STUN_HDR != (unsigned long)len || (len & 3)) return -EBADMSG;
+    if (type == 0x0001) *kind = STUN_REQUEST; else if (type == 0x0101) *kind = STUN_RESPONSE; else if (type == 0x0111) *kind = -1; else return -EBADMSG;
+    memcpy(txid, b + 8, 12);
+    if (mapped) memset(mapped, 0, sizeof *mapped);
+    for (pos = STUN_HDR, end = len; pos + 4 <= end;) {
+        unsigned at = stun_be16(b + pos), al = stun_be16(b + pos + 2);
+        const unsigned char *v = b + pos + 4;
+        long padded = (al + 3) & ~3L;
+        if (pos + 4 + al > end) return -EBADMSG;
+        if (at == STUN_ATTR_FINGERPRINT && al == 4) {
+            fp_ok = (stun_be32(v) == (cs_crc32(b, pos) ^ 0x5354554eu)) ? 1 : 0;
+        } else if ((at == STUN_ATTR_XOR_MAPPED || at == STUN_ATTR_MAPPED) && al >= 8 && mapped && !have_map) {
+            int fam = v[1], x = at == STUN_ATTR_XOR_MAPPED, i, alen = fam == 1 ? 4 : 16;
+            if ((fam != 1 && fam != 2) || al < (unsigned)(4 + alen)) return -EBADMSG;
+            mapped->family = fam == 1 ? SY_AF_INET4 : SY_AF_INET6;
+            mapped->port = (int)(stun_be16(v + 2) ^ (x ? (stun_cookie() >> 16) : 0));
+            for (i = 0; i < alen; i++) {
+                unsigned char m = !x ? 0 : (i < 4 ? (unsigned char)(stun_cookie() >> (24 - 8 * i)) : txid[i - 4]);
+                mapped->ip[i] = v[4 + i] ^ m;
+            }
+            have_map = 1;
+        } else if (at == STUN_ATTR_ERROR && *kind != STUN_REQUEST) {
+            *kind = -1;
+        }
+        pos += 4 + padded;
+        if (at == STUN_ATTR_FINGERPRINT) break;
+    }
+    if (fp_ok == 0) return -EBADMSG;
+    if (*kind == -1) return -EPROTO;
+    if (*kind == STUN_RESPONSE && mapped && !have_map) return -EBADMSG;
+    return 0;
+}
+
+/* Binding transaction: retransmit at 250 ms doubling; ignore everything that is not our transaction */
+int stun_binding(int fd, const sy_addr_t *server, sy_addr_t *mapped, long timeout_ms) {
+    unsigned char tx[12], req[64], rsp[1500];
+    long n, t0 = sy_now_ms(), rto = 250;
+    int tries = 0;
+    if (sy_random(tx, 12) != 0) return -EIO;
+    n = stun_build_request(tx, req, sizeof req);
+    if (n < 0) return (int)n;
+    while (tries < 5) {
+        long until, got;
+        if (sy_now_ms() - t0 >= timeout_ms) break;
+        if (sy_udp_send_to(fd, req, n, server) < 0) return -EIO;
+        tries++;
+        until = sy_now_ms() + rto; rto *= 2;
+        while (sy_now_ms() < until) {
+            sy_addr_t from; int kind; unsigned char rt[12]; int rc;
+            got = sy_udp_recv_from(fd, rsp, sizeof rsp, &from, until - sy_now_ms());
+            if (got == -ETIMEDOUT) break;
+            if (got < 0) continue;
+            rc = stun_parse(rsp, got, &kind, rt, mapped);
+            if (rc == -EPROTO && memcmp(rt, tx, 12) == 0) return -EPROTO;
+            if (rc == 0 && kind == STUN_RESPONSE && memcmp(rt, tx, 12) == 0) return 0;
+        }
+    }
+    return -ETIMEDOUT;
+}
+
+int stun_serve_once(int fd, long wait_ms) {
+    unsigned char in[1500], out[128], tx[12];
+    sy_addr_t from; long got, n; int kind;
+    got = sy_udp_recv_from(fd, in, sizeof in, &from, wait_ms);
+    if (got == -ETIMEDOUT) return 0;
+    if (got < 0) return (int)got;
+    if (stun_parse(in, got, &kind, tx, 0) != 0 || kind != STUN_REQUEST) return 0;   /* not ours: silent drop */
+    n = stun_build_response(tx, &from, out, sizeof out);
+    if (n < 0) return (int)n;
+    return sy_udp_send_to(fd, out, n, &from) < 0 ? -EIO : 1;
+}
