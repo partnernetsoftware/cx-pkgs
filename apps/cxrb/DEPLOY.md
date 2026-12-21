@@ -24,15 +24,27 @@ On the hub machine (dials out, so no inbound port is needed):
 ```
 px -L 'rtcp://127.0.0.1:8481/127.0.0.1:8480' -F 'socks5+tls://USER:PASS@gateway.example.com:9443?pin=<64-hex leaf sha256>'
 ```
-The tunnel entry must have credentials and TLS: an open BIND port lets anyone take a port on the gateway. Only the plain
-variant was run here: `px -L 'socks5://u:p@127.0.0.1:9100?bind=true'` on the gateway side with `-F 'socks5://u:p@127.0.0.1:9100'`
-on the hub side. The `socks5+tls` entry follows the px README syntax but was not run end to end.
+The tunnel entry must have credentials and TLS: an open BIND port lets anyone take a port on the gateway. Verified end to end
+here with the TLS entry pinned by the leaf certificate's SHA-256: gateway `px -L 'socks5+tls://u:p@:9443?cert=c.pem&key=k.pem&bind=true'`,
+hub side `-F 'socks5+tls://u:p@GATEWAY:9443?sni=NAME&pin=<64-hex sha256 of the leaf DER>'`.
 
-## Certificates
+## Certificates (built-in ACME client)
 
-px reads PEM chains with an unencrypted PKCS#8 or SEC1 key of type **P-256 or Ed25519** (no RSA keys). Any ACME client
-that can issue ECDSA certificates works, for example `certbot --key-type ecdsa`; point `cert`/`key` at the files and restart px
-after renewal. A built-in ACME client (`cxrb acme`) is not written yet.
+`cxrb-acme` (apps/cxrb/acme.cx, pure cx) gets and renews a certificate over ACME (RFC 8555, http-01) and writes what px reads:
+```
+cx apps/cxrb/acme.cx -o cxrb-acme       # or build it like the hub
+cxrb-acme --domain browser.example.com --dir /etc/cxrb/tls --email you@example.com
+# -> /etc/cxrb/tls/fullchain.pem  privkey.pem (P-256, PKCS#8, mode 600)  account.key.pem  issued
+```
+It answers the http-01 challenge itself on port 80 for the few seconds validation takes, so run it on the machine the domain
+points at (the gateway), as root or with `CAP_NET_BIND_SERVICE`, with nothing else on port 80. `--directory URL` picks another CA
+(use Let's Encrypt staging, `https://acme-staging-v02.api.letsencrypt.org/directory`, while trying it out); `--force` orders again;
+without it nothing happens until 60 days after the last issue (`--renew-days`, default 30 days before the 90-day expiry).
+Renewal: run it daily from cron or a systemd timer and restart px afterwards, for example `cxrb-acme ... && systemctl restart px-gateway`.
+
+Tested against a local mock CA (JWS signatures, nonces, the http-01 fetch, the CSR and its signature are all verified there);
+the sandbox this was written in cannot reach a real CA, so the first real run is yours: try staging first.
+px reads PEM chains with an unencrypted PKCS#8 or SEC1 key of type P-256 or Ed25519 (no RSA), which is what `cxrb-acme` writes.
 
 ## Access control
 

@@ -1,0 +1,363 @@
+/* apps/cxrb/tests/check-acme.cx -- cxrb-acme (apps/cxrb/acme.cx) against a local mock ACME CA.
+ *
+ *   cx apps/cxrb/tests/check-acme.cx --
+ *
+ * Linux only (elsewhere "SKIP"). The mock CA lives in this file: it checks every JWS (ES256, nonce, url,
+ * jwk for newAccount and kid afterwards), registers the account, takes an order, offers dns-01 first and
+ * http-01 second, validates http-01 by fetching the token from the client's own responder (in a forked
+ * helper, like a real CA's validator), verifies the CSR (structure, SAN, ES256 signature) and hands back a
+ * placeholder certificate. Checks: the whole flow ends with the files in place, the key is PKCS#8 P-256 mode
+ * 600, a second run does nothing while the certificate is fresh, --force orders again and reuses the account,
+ * https is refused for nothing but https/loopback URLs. Prints "CHECK_CXRB_ACME failed=N". No external network. */
+#pragma cx use testx.check
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.net
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sys.sysinfo
+#pragma cx use sys.sig
+#pragma cx use net.httpd
+#pragma cx use http.httpc
+#pragma cx use json.json
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use crypto.bn
+#pragma cx use crypto.der
+#pragma cx use crypto.p256
+
+static char g_dir[300];          /* mock state directory */
+static int g_port, g_cport;      /* mock CA port, the client's http-01 port */
+static cs_p256_t g_curve;
+
+static void st_path(char *o, long cap, const char *leaf) { snprintf(o, (size_t)cap, "%s/%s", g_dir, leaf); }
+static int st_has(const char *leaf) { char p[400]; st_path(p, sizeof p, leaf); return sy_exists(p) == 1; }
+static void st_put(const char *leaf, const char *v) { char p[400]; st_path(p, sizeof p, leaf); sy_write_file(p, v, (long)strlen(v), 0600); }
+static void st_del(const char *leaf) { char p[400]; st_path(p, sizeof p, leaf); sy_unlink(p); }
+static long st_count(const char *leaf) {
+    char p[400];
+    unsigned char *b = 0;
+    int64_t bn = 0;
+    long n = 0;
+    st_path(p, sizeof p, leaf);
+    if (sy_read_file(p, &b, &bn, 32) == 0 && b) { n = atol((const char *)b); mm_free(b); }
+    return n;
+}
+static void st_bump(const char *leaf) { char v[24]; snprintf(v, sizeof v, "%ld", st_count(leaf) + 1); st_put(leaf, v); }
+
+static long b64u_dec(const char *in, long n, unsigned char *out, long cap) {
+    char tmp[4096];
+    long i, m = 0;
+    if (n < 0 || n > 4000) return -1;
+    for (i = 0; i < n; i++) tmp[m++] = in[i] == '-' ? '+' : in[i] == '_' ? '/' : in[i];
+    while (m % 4) tmp[m++] = '=';
+    return cs_b64_decode(tmp, m, out, cap);
+}
+static long b64u_enc(const void *in, long n, char *out, long cap) {
+    long i, m = 0;
+    int r = cs_b64_encode(in, n, out, cap);
+    if (r < 0) return -1;
+    for (i = 0; i < r && out[i] != '='; i++) out[m++] = out[i] == '+' ? '-' : out[i] == '/' ? '_' : out[i];
+    out[m] = 0;
+    return m;
+}
+
+static int reply(void *res, int status, const char *ctype, const char *body, const char *location) {
+    char nonce[40];
+    snprintf(nonce, sizeof nonce, "n%ld%ld", (long)sy_now_ms(), (long)sy_pid());
+    hs_res_status(res, status, 0);
+    hs_res_header(res, "Content-Type", ctype);
+    hs_res_header(res, "Replay-Nonce", nonce);
+    if (location) hs_res_header(res, "Location", location);
+    hs_res_send(res, body, (long)strlen(body));
+    return HS_HANDLED;
+}
+
+/* ECDSA P-256 over sha256(msg) with the 64-byte r||s signature (JWS form) or a DER signature */
+static int verify_sig(const unsigned char pub65[65], const unsigned char *msg, long mn, const unsigned char *sig, long sn, int der) {
+    unsigned char h[32];
+    cs_p256_pt q;
+    cs_bn e, r, s;
+    cs_sha256(msg, mn, h);
+    if (cs_p256_point_parse(&g_curve, pub65, 65, &q) != 0) return 0;
+    if (der) return cs_p256_verify(&g_curve, &q, h, sig, sn) == 0;
+    if (sn != 64) return 0;
+    if (cs_bn_from_bytes(&e, h, 32) || cs_bn_from_bytes(&r, sig, 32) || cs_bn_from_bytes(&s, sig + 32, 32)) return 0;
+    return cs_p256_verify_digest(&g_curve, &q, &e, &r, &s) == 0;
+}
+
+/* a POST: verifies the JWS, returns the decoded payload in *payload (malloc'd, may be ""), 0 on success */
+static int jws_check(void *req, const char *path, char **payload) {
+    char *body = 0, base[80], want[200];
+    long bl = 0, n;
+    js_val *j = 0, *pj = 0;
+    unsigned char prot[1500], sig[80], pub[65];
+    char *si = 0;
+    int ok = 0;
+    const char *p64, *pl64, *s64;
+    *payload = 0;
+    if (hs_req_body(req, &body, &bl, 100000) < 0 || bl <= 0) return -1;
+    j = js_parse(body, bl, 0, 0);
+    mm_free(body);
+    if (!j) return -1;
+    p64 = js_str(js_get(j, "protected")); pl64 = js_str(js_get(j, "payload")); s64 = js_str(js_get(j, "signature"));
+    if (!p64 || !pl64 || !s64) goto out;
+    n = b64u_dec(p64, (long)strlen(p64), prot, sizeof prot - 1);
+    if (n <= 0) goto out;
+    prot[n] = 0;
+    pj = js_parse((const char *)prot, n, 0, 0);
+    if (!pj) goto out;
+    snprintf(base, sizeof base, "http://127.0.0.1:%d", g_port);
+    snprintf(want, sizeof want, "%s%s", base, path);
+    if (strcmp(js_str(js_get(pj, "alg")) ? js_str(js_get(pj, "alg")) : "", "ES256") != 0) goto out;
+    if (!js_str(js_get(pj, "nonce")) || !js_str(js_get(pj, "nonce"))[0]) goto out;
+    if (!js_str(js_get(pj, "url")) || strcmp(js_str(js_get(pj, "url")), want) != 0) goto out;
+    if (js_get(pj, "jwk")) {
+        unsigned char x[40], y[40];
+        const char *xs = js_str(js_get(js_get(pj, "jwk"), "x")), *ys = js_str(js_get(js_get(pj, "jwk"), "y"));
+        if (!xs || !ys || b64u_dec(xs, (long)strlen(xs), x, sizeof x) != 32 || b64u_dec(ys, (long)strlen(ys), y, sizeof y) != 32) goto out;
+        pub[0] = 4; memcpy(pub + 1, x, 32); memcpy(pub + 33, y, 32);
+        if (strcmp(path, "/new-acct") != 0) goto out;      /* jwk only for newAccount */
+        { char hex[140]; cs_hex_encode(pub, 65, hex, sizeof hex); st_put("acct.pub", hex); }
+    } else {
+        char hex[140];
+        unsigned char *b = 0;
+        int64_t bn = 0;
+        char kid[100];
+        snprintf(kid, sizeof kid, "%s/acct/1", base);
+        if (!js_str(js_get(pj, "kid")) || strcmp(js_str(js_get(pj, "kid")), kid) != 0) goto out;
+        { char p2[400]; st_path(p2, sizeof p2, "acct.pub"); if (sy_read_file(p2, &b, &bn, 200) != 0 || !b) goto out; memcpy(hex, b, 130); hex[130] = 0; mm_free(b); }
+        if (cs_hex_decode(hex, 130, pub, 65) != 65) goto out;
+    }
+    n = b64u_dec(s64, (long)strlen(s64), sig, sizeof sig);
+    si = (char *)malloc(strlen(p64) + strlen(pl64) + 2);
+    if (!si || n != 64) goto out;
+    sprintf(si, "%s.%s", p64, pl64);
+    if (!verify_sig(pub, (const unsigned char *)si, (long)strlen(si), sig, 64, 0)) goto out;
+    {
+        long pn = (long)strlen(pl64);
+        char *dec = (char *)malloc((size_t)pn + 8);
+        long dn = pn ? b64u_dec(pl64, pn, (unsigned char *)dec, pn + 4) : 0;
+        if (!dec || dn < 0) { free(dec); goto out; }
+        dec[dn] = 0;
+        *payload = dec;
+    }
+    ok = 1;
+    st_bump("jws-verified");
+out:
+    free(si);
+    if (pj) js_free(pj);
+    js_free(j);
+    return ok ? 0 : -1;
+}
+
+/* the CSR in the finalize payload: structure, the name in the SAN, a valid ES256 signature by its own key */
+static int csr_check(const char *b64, const char *domain) {
+    unsigned char der[2048], pub[65];
+    long n = b64u_dec(b64, (long)strlen(b64), der, sizeof der), k, infolen;
+    cs_der in, ob, ib, tmp, spki, alg, sigalg;
+    unsigned t;
+    const unsigned char *bits, *start, *sigbits;
+    long bl, sbl;
+    int found = 0;
+    if (n < 100) return 0;
+    in.p = der; in.n = n;
+    if (cs_der_expect(&in, 0x30, &ob)) return 0;
+    start = ob.p;
+    if (cs_der_next(&ob, &t, &ib) || t != 0x30) return 0;
+    infolen = (long)(ob.p - start);
+    if (cs_der_expect(&ob, 0x30, &sigalg)) return 0;
+    if (cs_der_bits(&ob, &sigbits, &sbl)) return 0;
+    /* version, subject, spki */
+    if (cs_der_next(&ib, &t, &tmp) || t != 0x02) return 0;
+    if (cs_der_next(&ib, &t, &tmp) || t != 0x30) return 0;
+    if (cs_der_expect(&ib, 0x30, &spki)) return 0;
+    if (cs_der_expect(&spki, 0x30, &alg)) return 0;
+    if (cs_der_bits(&spki, &bits, &bl) || bl != 65) return 0;
+    memcpy(pub, bits, 65);
+    for (k = 0; k + (long)strlen(domain) <= ib.n; k++) if (memcmp(ib.p + k, domain, strlen(domain)) == 0) found = 1;   /* the attributes carry the SAN */
+    if (!found) return 0;
+    return verify_sig(pub, start, infolen, sigbits, sbl, 1);
+}
+
+static int handler(void *ud, void *req, void *res) {
+    const char *m = hs_req_method(req), *path = hs_req_path(req);
+    char base[80], url[200], b[900], *pl = 0;
+    int post = strcmp(m, "POST") == 0;
+    (void)ud;
+    snprintf(base, sizeof base, "http://127.0.0.1:%d", g_port);
+    if (strcmp(path, "/dir") == 0) {
+        snprintf(b, sizeof b, "{\"newNonce\":\"%s/nonce\",\"newAccount\":\"%s/new-acct\",\"newOrder\":\"%s/new-order\"}", base, base, base);
+        return reply(res, 200, "application/json", b, 0);
+    }
+    if (strcmp(path, "/nonce") == 0) return reply(res, 200, "text/plain", "", 0);
+    if (!post) return reply(res, 404, "text/plain", "no", 0);
+    if (jws_check(req, path, &pl) != 0) return reply(res, 400, "application/problem+json", "{\"type\":\"urn:ietf:params:acme:error:malformed\"}", 0);
+    if (strcmp(path, "/new-acct") == 0) {
+        snprintf(url, sizeof url, "%s/acct/1", base);
+        st_bump("accounts");
+        free(pl);
+        return reply(res, 201, "application/json", "{\"status\":\"valid\"}", url);
+    }
+    if (strcmp(path, "/new-order") == 0) {
+        js_val *j = js_parse(pl, (long)strlen(pl), 0, 0);
+        const char *d = j ? js_str(js_get(js_at(js_get(j, "identifiers"), 0), "value")) : 0;
+        if (!d) { if (j) js_free(j); free(pl); return reply(res, 400, "application/problem+json", "{\"type\":\"malformed\"}", 0); }
+        st_put("domain", d);
+        js_free(j);
+        st_del("valreq"); st_del("validated"); st_del("finalized"); st_del("validating");
+        st_bump("orders");
+        snprintf(url, sizeof url, "%s/order/1", base);
+        snprintf(b, sizeof b, "{\"status\":\"pending\",\"authorizations\":[\"%s/authz/1\"],\"finalize\":\"%s/finalize/1\"}", base, base);
+        free(pl);
+        return reply(res, 201, "application/json", b, url);
+    }
+    if (strcmp(path, "/authz/1") == 0) {
+        snprintf(b, sizeof b, "{\"status\":\"%s\",\"challenges\":[{\"type\":\"dns-01\",\"url\":\"%s/chal/dns\",\"token\":\"dnstoken\"},"
+                 "{\"type\":\"http-01\",\"url\":\"%s/chal/1\",\"token\":\"mock-token-123\"}]}", st_has("validated") ? "valid" : "pending", base, base);
+        free(pl);
+        return reply(res, 200, "application/json", b, 0);
+    }
+    if (strcmp(path, "/chal/1") == 0) {
+        st_put("valreq", "1");
+        free(pl);
+        return reply(res, 200, "application/json", "{\"type\":\"http-01\",\"status\":\"pending\"}", 0);
+    }
+    if (strcmp(path, "/finalize/1") == 0) {
+        js_val *j = js_parse(pl, (long)strlen(pl), 0, 0);
+        const char *csr = j ? js_str(js_get(j, "csr")) : 0;
+        char dom[200] = "";
+        { char p2[400]; unsigned char *d = 0; int64_t dn = 0; st_path(p2, sizeof p2, "domain"); if (sy_read_file(p2, &d, &dn, 190) == 0 && d) { memcpy(dom, d, (size_t)dn); dom[dn] = 0; mm_free(d); } }
+        if (csr && st_has("validated") && csr_check(csr, dom)) { st_put("finalized", "1"); st_put("csr-ok", "1"); js_free(j); free(pl); snprintf(b, sizeof b, "{\"status\":\"valid\"}"); return reply(res, 200, "application/json", b, 0); }
+        if (j) js_free(j);
+        free(pl);
+        return reply(res, 403, "application/problem+json", "{\"type\":\"urn:ietf:params:acme:error:badCSR\"}", 0);
+    }
+    if (strcmp(path, "/order/1") == 0) {
+        snprintf(b, sizeof b, "{\"status\":\"%s\",\"certificate\":\"%s/cert/1\"}", st_has("finalized") ? "valid" : st_has("validated") ? "ready" : "pending", base);
+        free(pl);
+        return reply(res, 200, "application/json", b, 0);
+    }
+    if (strcmp(path, "/cert/1") == 0) {
+        free(pl);
+        return reply(res, 200, "application/pem-certificate-chain", "-----BEGIN CERTIFICATE-----\nTU9DSw==\n-----END CERTIFICATE-----\n", 0);
+    }
+    free(pl);
+    return reply(res, 404, "text/plain", "no", 0);
+}
+
+/* what a CA's validator does: fetch the token from the client's responder, compare with token.thumbprint */
+static void validate_child(void) {
+    char url[200], want[300], thumb[60], jwk[300], hex[140], x[64], y[64], err[120];
+    unsigned char pub[65], th[32];
+    HcReq q;
+    HcResp r;
+    unsigned char *b = 0;
+    int64_t bn = 0;
+    char p2[400];
+    st_path(p2, sizeof p2, "acct.pub");
+    if (sy_read_file(p2, &b, &bn, 200) != 0 || !b) return;
+    memcpy(hex, b, 130); hex[130] = 0; mm_free(b);
+    cs_hex_decode(hex, 130, pub, 65);
+    b64u_enc(pub + 1, 32, x, sizeof x); b64u_enc(pub + 33, 32, y, sizeof y);
+    snprintf(jwk, sizeof jwk, "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"%s\",\"y\":\"%s\"}", x, y);
+    cs_sha256(jwk, (long)strlen(jwk), th);
+    b64u_enc(th, 32, thumb, sizeof thumb);
+    snprintf(want, sizeof want, "mock-token-123.%s", thumb);
+    snprintf(url, sizeof url, "http://127.0.0.1:%d/.well-known/acme-challenge/mock-token-123", g_cport);
+    memset(&q, 0, sizeof q);
+    q.url = url; q.max_body = 4096; q.conn_ms = 5000; q.hdr_ms = 10000; q.idle_ms = 10000;
+    if (hc_do(&q, &r, err, sizeof err) == 0) {
+        if (r.status == 200 && r.body && r.body_len == (long)strlen(want) && memcmp(r.body, want, (size_t)r.body_len) == 0) st_put("validated", "1");
+        hc_resp_free(&r);
+    }
+}
+
+static int run_client(const char *exe, const char *outdir, const char *directory, int *code, int extra_force, int wait_ms, hs_server *srv) {
+    char *argv[24], cp[16];
+    int n = 0, pid;
+    sy_spawn_t so;
+    sy_child_t cc;
+    sy_exit_t st;
+    long end = sy_now_ms() + wait_ms;
+    snprintf(cp, sizeof cp, "%d", g_cport);
+    argv[n++] = (char *)exe; argv[n++] = "--domain"; argv[n++] = "test.example.com"; argv[n++] = "--dir"; argv[n++] = (char *)outdir;
+    argv[n++] = "--directory"; argv[n++] = (char *)directory; argv[n++] = "--http-port"; argv[n++] = cp; argv[n++] = "--bind"; argv[n++] = "127.0.0.1";
+    if (extra_force) argv[n++] = "--force";
+    argv[n] = 0;
+    sy_spawn_init(&so);
+    so.argv = argv; so.in_fd = SY_STDIO_NULL; so.out_fd = SY_STDIO_NULL;
+    if (sy_proc_spawn(&so, &cc) < 0) return 0;
+    while (sy_now_ms() < end) {
+        hs_step(srv, handler, 0, 100);
+        if (st_has("valreq") && !st_has("validating") && !st_has("validated")) {
+            st_put("validating", "1");
+            pid = sy_fork();
+            if (pid == 0) { validate_child(); sy_exit(0); }
+        }
+        if (sy_proc_try_wait(&cc, &st) != 0) { *code = sy_exit_code(&st); return 1; }
+    }
+    sy_killpg(cc.pid, 9);
+    sy_proc_wait(&cc, &st);
+    return 0;
+}
+
+int main(void) {
+    char scratch[300], exe[340], out[340], directory[120], f[400];
+    hs_server *srv = 0;
+    hs_config_t cfg;
+    int code = -1, finished;
+    static unsigned char acct_pem[4096];
+    int64_t acct_len = -1;
+    tk_begin("cxrb.acme.");
+    if (!tx_eqz(sy_os_name(), "linux")) {
+        printf("SKIP\tcxrb.acme (needs Linux)\n");
+        return tk_end("CHECK_CXRB_ACME", 0);
+    }
+    if (!tk_ok(tk_scratch("cxrb-acme", scratch, sizeof scratch) == 0, "scratch")) return tk_end("CHECK_CXRB_ACME", 0) | 1;
+    snprintf(exe, sizeof exe, "%s/acme", scratch);
+    snprintf(out, sizeof out, "%s/out", scratch);
+    snprintf(g_dir, sizeof g_dir, "%s/mock", scratch);
+    sy_mkdir_all(g_dir, 0700);
+    if (!tk_ok(tk_build("apps/cxrb/acme.cx", exe) == 0, "compile")) { sy_eprintf("%s\n", tk_err()); return tk_end("CHECK_CXRB_ACME", 0) | 1; }
+    cs_p256_init(&g_curve);
+    hs_config_init(&cfg);
+    cfg.bind_addr = "127.0.0.1"; cfg.port = 0; cfg.serve_mode = HS_SERVE_FORK; cfg.max_children = 16;
+    if (!tk_ok(hs_listen_cfg(&srv, &cfg) == 0, "mock-listen")) return tk_end("CHECK_CXRB_ACME", 0) | 1;
+    g_port = sy_tcp_port(hs_listen_fd(srv));
+    { int fd = sy_tcp_listen(0, 4); g_cport = sy_tcp_port(fd); sy_close(fd); }
+    snprintf(directory, sizeof directory, "http://127.0.0.1:%d/dir", g_port);
+
+    finished = run_client(exe, out, directory, &code, 0, 60000, srv);
+    tk_ok(finished, "issue-finishes");   /* the mock server reaps children, so the exit code itself is not readable here; the files below prove success */
+    tk_ok(st_count("accounts") == 1 && st_count("orders") == 1, "one-account-one-order");
+    tk_ok(st_count("jws-verified") >= 5, "every-request-signed-and-verified");
+    tk_ok(st_has("validated"), "http-01-validated-through-client-responder");
+    tk_ok(st_has("csr-ok"), "csr-structure-san-signature-ok");
+    snprintf(f, sizeof f, "%s/fullchain.pem", out);
+    { unsigned char *b = 0; int64_t bn = 0; tk_ok(sy_read_file(f, &b, &bn, 4096) == 0 && b && strstr((char *)b, "BEGIN CERTIFICATE"), "fullchain-written"); if (b) mm_free(b); }
+    snprintf(f, sizeof f, "%s/privkey.pem", out);
+    { unsigned char *b = 0; int64_t bn = 0; tk_ok(sy_read_file(f, &b, &bn, 4096) == 0 && b && strstr((char *)b, "BEGIN PRIVATE KEY") && !strstr((char *)b, "RSA"), "privkey-pkcs8"); if (b) mm_free(b); }
+    { sy_stat_t s; tk_ok(sy_stat(f, &s) == 0 && (s.mode & 077) == 0, "privkey-mode-600"); }
+    snprintf(f, sizeof f, "%s/account.key.pem", out);
+    { sy_stat_t s; tk_ok(sy_stat(f, &s) == 0 && (s.mode & 077) == 0, "account-key-mode-600"); }
+    { unsigned char *b3 = 0; int64_t n3 = 0; if (sy_read_file(f, &b3, &n3, 4096) == 0 && b3 && n3 < (int64_t)sizeof acct_pem) { memcpy(acct_pem, b3, (size_t)n3); acct_len = n3; } if (b3) mm_free(b3); }
+
+    finished = run_client(exe, out, directory, &code, 0, 20000, srv);
+    tk_ok(finished && st_count("orders") == 1, "fresh-certificate-does-nothing");
+
+    finished = run_client(exe, out, directory, &code, 1, 60000, srv);
+    tk_ok(finished && st_count("orders") == 2, "force-orders-again");
+    { unsigned char *b2 = 0; int64_t n2 = 0; snprintf(f, sizeof f, "%s/account.key.pem", out); tk_ok(sy_read_file(f, &b2, &n2, 4096) == 0 && b2 && n2 == acct_len && memcmp(b2, acct_pem, (size_t)n2) == 0, "account-key-reused"); if (b2) mm_free(b2); }
+
+    snprintf(f, sizeof f, "%s/out2", scratch);
+    finished = run_client(exe, f, "ftp://example.com/dir", &code, 1, 20000, srv);
+    { char g2[400]; snprintf(g2, sizeof g2, "%s/fullchain.pem", f); tk_ok(finished && sy_exists(g2) != 1, "non-https-directory-refused"); }
+    hs_close(srv, 500);
+    return tk_end("CHECK_CXRB_ACME", 0);
+}
