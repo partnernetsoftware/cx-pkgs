@@ -1,0 +1,278 @@
+/* p2p.relay -- circuit relay v2 (libp2p/specs relay/circuit-v2.md): hop (relay) side, reservation + connect clients, stop handler.
+ *
+ * Relay:   relay_init(&r, ...); relay_add(&r, conn); relay_serve(&r, ms)   -- serves RESERVE / CONNECT on /libp2p/circuit/relay/0.2.0/hop,
+ *          opens /libp2p/circuit/relay/0.2.0/stop to the reserved peer and pipes the two streams, enforcing the advertised limits.
+ * Client:  relay_reserve(c, &rsv)                 -- B asks relay conn `c` to hold a reservation
+ *          relay_connect(c, target_id, &sid)      -- A asks the relay to connect it to peer B; then lph_dial_tunnel(c, sid, seed, ms)
+ *          relay_stop_attach(c, &in)              -- B: answer stop CONNECTs; when in.ready, lph_accept_tunnel(c, in.sid, seed, ms)
+ * Messages (protobuf): HopMessage { type=1 (RESERVE 0, CONNECT 1, STATUS 2), peer=2 { id=1, addrs=2 },
+ *   reservation=3 { expire=1, addrs=2, voucher=3 }, limit=4 { duration=1, data=2 }, status=5 };
+ *   StopMessage { type=1 (CONNECT 0, STATUS 1), peer=2, limit=3, status=4 }. */
+#pragma cx module relay
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+#pragma cx use p2p.mf
+#pragma cx use p2p.pb
+#pragma cx use p2p.peerid
+#pragma cx use p2p.host
+
+enum { RELAY_OK = 100, RELAY_RESERVATION_REFUSED = 200, RELAY_RESOURCE_LIMIT = 201, RELAY_PERMISSION_DENIED = 202,
+       RELAY_CONNECTION_FAILED = 203, RELAY_NO_RESERVATION = 204, RELAY_MALFORMED = 400, RELAY_UNEXPECTED = 401 };
+enum { RELAY_MAXC = 8, RELAY_MAXP = 8 };
+
+typedef struct {
+    lph_conn_t *a, *b; int sa, sb;
+    long ab, ba;                         /* bytes forwarded a->b and b->a */
+    long born;
+} relay_pipe_t;
+
+typedef struct {
+    lph_conn_t *conns[RELAY_MAXC]; int nc;
+    unsigned char rid[RELAY_MAXC][38];  /* peer id of each connection */
+    long rsv_until[RELAY_MAXC];          /* reservation expiry (unix s), 0 = none */
+    relay_pipe_t pipes[RELAY_MAXP];
+    long limit_data;                     /* bytes per direction, 0 = unlimited */
+    long limit_secs;                     /* circuit lifetime, 0 = unlimited */
+    long rsv_secs;                       /* reservation lifetime */
+    unsigned char addr[64]; int addrlen; /* the relay's own address, advertised in reservations (binary multiaddr) */
+} relay_t;
+
+typedef struct { long expire; long limit_data, limit_secs; int status; } relay_rsv_t;
+typedef struct { int ready, sid, status; unsigned char peer[40]; int peerlen; } relay_in_t;
+
+typedef struct { int type, status; const unsigned char *peer; long peerlen; long expire, ldata, ldur; } relay_msg_t;
+
+static int relay_parse(const unsigned char *b, long n, int is_stop, relay_msg_t *m) {
+    int f, w; unsigned long long v; const unsigned char *q; long len, u;
+    memset(m, 0, sizeof *m);
+    m->type = -1;
+    while ((u = pb_next(b, n, &f, &w, &v, &q, &len)) > 0) {
+        b += u; n -= u;
+        if (f == 1 && w == 0) m->type = (int)v;
+        else if (f == 2 && w == 2) {
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) { r += u2; lf -= u2; if (f2 == 1 && w2 == 2) { m->peer = q2; m->peerlen = l2; } }
+        } else if (!is_stop && f == 3 && w == 2) {
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) { r += u2; lf -= u2; if (f2 == 1 && w2 == 0) m->expire = (long)v2; }
+        } else if ((!is_stop && f == 4 && w == 2) || (is_stop && f == 3 && w == 2)) {
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) { r += u2; lf -= u2; if (f2 == 1 && w2 == 0) m->ldur = (long)v2; else if (f2 == 2 && w2 == 0) m->ldata = (long)v2; }
+        } else if (((!is_stop && f == 5) || (is_stop && f == 4)) && w == 0) m->status = (int)v;
+    }
+    return u < 0 ? -EBADMSG : 0;
+}
+
+static long relay_limit_pb(long dur, long data, unsigned char *out, long cap) {
+    long n = 0;
+    if (dur) n += pb_put_varint(1, (unsigned long long)dur, out + n, cap - n);
+    if (data) n += pb_put_varint(2, (unsigned long long)data, out + n, cap - n);
+    return n;
+}
+
+static int relay_send_status(lph_conn_t *c, int sid, int status, int stop) {
+    unsigned char m[16]; long n = pb_put_varint(1, stop ? 1 : 2, m, sizeof m);
+    n += pb_put_varint(stop ? 4 : 5, (unsigned long long)status, m + n, (long)sizeof m - n);
+    return lph_write_msg(c, sid, m, n);
+}
+
+/* ---------- relay side ---------- */
+void relay_init(relay_t *r, long limit_data, long limit_secs, long rsv_secs) {
+    memset(r, 0, sizeof *r);
+    r->limit_data = limit_data; r->limit_secs = limit_secs; r->rsv_secs = rsv_secs > 0 ? rsv_secs : 3600;
+}
+void relay_set_addr(relay_t *r, const unsigned char *a, int n) { if (n > 0 && n <= 64) { memcpy(r->addr, a, (size_t)n); r->addrlen = n; } }
+
+static int relay_hop(lph_conn_t *c, int sid, void *vr) {
+    relay_t *r = (relay_t *)vr;
+    unsigned char buf[600];
+    const unsigned char *p;
+    long n = lph_peek(c, sid, &p), rl;
+    relay_msg_t m;
+    int i, ci = -1;
+    for (i = 0; i < RELAY_MAXP; i++) if (r->pipes[i].a && ((r->pipes[i].a == c && r->pipes[i].sa == sid) || (r->pipes[i].b == c && r->pipes[i].sb == sid))) return 0;
+    if (n <= 0) return 0;
+    { unsigned long long l; int k = mf_uv_get(p, n, &l); if (k < 0) return 0; if (l > sizeof buf) { lph_skip(c, sid, n); relay_send_status(c, sid, RELAY_MALFORMED, 0); lph_fin(c, sid); return 0; } if (n < k + (long)l) return 0; }
+    rl = lph_read_msg(c, sid, buf, sizeof buf);
+    if (rl <= 0) return 0;
+    for (i = 0; i < r->nc; i++) if (r->conns[i] == c) ci = i;
+    if (ci < 0 || relay_parse(buf, rl, 0, &m) < 0) { relay_send_status(c, sid, RELAY_MALFORMED, 0); lph_fin(c, sid); return 1; }
+    if (m.type == 0) {                                            /* RESERVE */
+        unsigned char out[400], rs[200]; long on, rn;
+        long now = sy_wall_s();
+        r->rsv_until[ci] = now + r->rsv_secs;
+        rn = pb_put_varint(1, (unsigned long long)r->rsv_until[ci], rs, sizeof rs);
+        if (r->addrlen) rn += pb_put_bytes(2, r->addr, r->addrlen, rs + rn, (long)sizeof rs - rn);
+        on = pb_put_varint(1, 2, out, sizeof out);
+        on += pb_put_bytes(3, rs, rn, out + on, (long)sizeof out - on);
+        { unsigned char lm[24]; long ln = relay_limit_pb(r->limit_secs, r->limit_data, lm, sizeof lm); if (ln) on += pb_put_bytes(4, lm, ln, out + on, (long)sizeof out - on); }
+        on += pb_put_varint(5, RELAY_OK, out + on, (long)sizeof out - on);
+        lph_write_msg(c, sid, out, on);
+        lph_fin(c, sid);
+        return 1;
+    }
+    if (m.type == 1 && m.peer && m.peerlen == 38) {               /* CONNECT */
+        int bi = -1, ssid, pi = -1, st = RELAY_NO_RESERVATION;
+        long now = sy_wall_s();
+        for (i = 0; i < r->nc; i++) if (memcmp(r->rid[i], m.peer, 38) == 0 && r->rsv_until[i] > now && r->conns[i] != c) bi = i;
+        for (i = 0; i < RELAY_MAXP; i++) if (!r->pipes[i].a) pi = i;
+        if (bi < 0) st = RELAY_NO_RESERVATION;
+        else if (pi < 0) st = RELAY_RESOURCE_LIMIT;
+        else {
+            unsigned char sm[200], lm[24], peer[60], resp[100];
+            long sn, ln, pn;
+            lph_conn_t *b = r->conns[bi];
+            ssid = lph_open(b, "/libp2p/circuit/relay/0.2.0/stop");
+            st = RELAY_CONNECTION_FAILED;
+            if (ssid >= 0) {
+                pn = pb_put_bytes(1, r->rid[ci], 38, peer, sizeof peer);
+                sn = pb_put_varint(1, 0, sm, sizeof sm);
+                sn += pb_put_bytes(2, peer, pn, sm + sn, (long)sizeof sm - sn);
+                ln = relay_limit_pb(r->limit_secs, r->limit_data, lm, sizeof lm);
+                if (ln) sn += pb_put_bytes(3, lm, ln, sm + sn, (long)sizeof sm - sn);
+                if (lph_write_msg(b, ssid, sm, sn) == 0) {
+                    long k = lph_read_msg(b, ssid, resp, sizeof resp);
+                    relay_msg_t rm;
+                    if (k > 0 && relay_parse(resp, k, 1, &rm) == 0 && rm.type == 1 && rm.status == RELAY_OK) {
+                        relay_pipe_t *pp = &r->pipes[pi];
+                        unsigned char out[100]; long on;
+                        pp->a = c; pp->sa = sid; pp->b = b; pp->sb = ssid; pp->ab = pp->ba = 0; pp->born = now;
+                        on = pb_put_varint(1, 2, out, sizeof out);
+                        ln = relay_limit_pb(r->limit_secs, r->limit_data, lm, sizeof lm);
+                        if (ln) on += pb_put_bytes(4, lm, ln, out + on, (long)sizeof out - on);
+                        on += pb_put_varint(5, RELAY_OK, out + on, (long)sizeof out - on);
+                        lph_write_msg(c, sid, out, on);
+                        return 0;
+                    }
+                    if (k > 0 && rm.status) st = rm.status;
+                }
+                lph_fin(b, ssid); lph_release(b, ssid);
+            }
+        }
+        relay_send_status(c, sid, st, 0);
+        lph_fin(c, sid);
+        return 1;
+    }
+    relay_send_status(c, sid, RELAY_UNEXPECTED, 0);
+    lph_fin(c, sid);
+    return 1;
+}
+
+int relay_add(relay_t *r, lph_conn_t *c) {
+    unsigned char pub[32];
+    if (r->nc >= RELAY_MAXC) return -ENOSPC;
+    lph_remote_id(c, pub); pid_id(pub, r->rid[r->nc]);
+    r->conns[r->nc] = c; r->rsv_until[r->nc] = 0; r->nc++;
+    return lph_handle(c, "/libp2p/circuit/relay/0.2.0/hop", relay_hop, r);
+}
+
+static void relay_drop_pipe(relay_pipe_t *p) {
+    lph_fin(p->a, p->sa); lph_fin(p->b, p->sb);
+    lph_release(p->a, p->sa); lph_release(p->b, p->sb);
+    memset(p, 0, sizeof *p);
+}
+
+/* move the bytes one way; 1 when the circuit must end */
+static int relay_move(relay_t *r, lph_conn_t *from, int sf, lph_conn_t *to, int st, long *count) {
+    const unsigned char *q;
+    long n = lph_peek(from, sf, &q);
+    if (n > 0) {
+        if (r->limit_data && *count + n > r->limit_data) n = r->limit_data - *count;
+        if (n > 0) { if (lph_write(to, st, q, n) < 0) return 1; *count += n; lph_skip(from, sf, n); }
+        if (r->limit_data && *count >= r->limit_data) return 1;
+    }
+    return lph_stream_done(from, sf);
+}
+
+/* run the relay for up to ms; returns 0 on idle timeout, a negative errno when every connection is gone */
+int relay_serve(relay_t *r, long ms) {
+    long end = sy_now_ms() + ms;
+    for (;;) {
+        long left = end - sy_now_ms();
+        int i, k;
+        long now;
+        if (left <= 0) return 0;
+        k = lph_wait_any(r->conns, r->nc, left > 50 ? 50 : left);
+        if (k >= 0) {
+            int rc = lph_step(r->conns[k], 20);
+            if (rc < 0 && rc != -ETIMEDOUT) {
+                for (i = 0; i < RELAY_MAXP; i++) if (r->pipes[i].a && (r->pipes[i].a == r->conns[k] || r->pipes[i].b == r->conns[k])) {
+                    lph_conn_t *o = r->pipes[i].a == r->conns[k] ? r->pipes[i].b : r->pipes[i].a;
+                    int so = r->pipes[i].a == r->conns[k] ? r->pipes[i].sb : r->pipes[i].sa;
+                    lph_fin(o, so); lph_release(o, so); memset(&r->pipes[i], 0, sizeof r->pipes[i]);
+                }
+                lph_close(r->conns[k]);
+                for (i = k; i + 1 < r->nc; i++) { r->conns[i] = r->conns[i + 1]; memcpy(r->rid[i], r->rid[i + 1], 38); r->rsv_until[i] = r->rsv_until[i + 1]; }
+                r->nc--;
+                if (r->nc == 0) return rc;
+            }
+        }
+        now = sy_wall_s();
+        for (i = 0; i < RELAY_MAXP; i++) {
+            relay_pipe_t *p = &r->pipes[i];
+            if (!p->a) continue;
+            if (relay_move(r, p->a, p->sa, p->b, p->sb, &p->ab) || relay_move(r, p->b, p->sb, p->a, p->sa, &p->ba)
+                || (r->limit_secs && now - p->born >= r->limit_secs)) relay_drop_pipe(p);
+        }
+    }
+}
+
+/* ---------- client side ---------- */
+int relay_reserve(lph_conn_t *c, relay_rsv_t *out) {
+    unsigned char m[16], buf[600];
+    relay_msg_t rm;
+    long n, rl;
+    int sid = lph_open(c, "/libp2p/circuit/relay/0.2.0/hop");
+    memset(out, 0, sizeof *out);
+    if (sid < 0) return sid;
+    n = pb_put_varint(1, 0, m, sizeof m);
+    if (lph_write_msg(c, sid, m, n) < 0) return -EIO;
+    rl = lph_read_msg(c, sid, buf, sizeof buf);
+    lph_fin(c, sid); lph_release(c, sid);
+    if (rl <= 0) return rl == 0 ? -ECONNRESET : (int)rl;
+    if (relay_parse(buf, rl, 0, &rm) < 0 || rm.type != 2) return -EBADMSG;
+    out->status = rm.status; out->expire = rm.expire; out->limit_data = rm.ldata; out->limit_secs = rm.ldur;
+    return rm.status == RELAY_OK ? 0 : -EACCES;
+}
+
+/* returns the hop stream id on success (the circuit's byte stream), a negative errno otherwise; *status is the relay's status code */
+int relay_connect(lph_conn_t *c, const unsigned char *target_id, int *status) {
+    unsigned char peer[60], m[100], buf[300];
+    relay_msg_t rm;
+    long pn, n, rl;
+    int sid = lph_open(c, "/libp2p/circuit/relay/0.2.0/hop");
+    if (sid < 0) return sid;
+    pn = pb_put_bytes(1, target_id, 38, peer, sizeof peer);
+    n = pb_put_varint(1, 1, m, sizeof m);
+    n += pb_put_bytes(2, peer, pn, m + n, (long)sizeof m - n);
+    if (lph_write_msg(c, sid, m, n) < 0) return -EIO;
+    rl = lph_read_msg(c, sid, buf, sizeof buf);
+    if (rl <= 0) return rl == 0 ? -ECONNRESET : (int)rl;
+    if (relay_parse(buf, rl, 0, &rm) < 0 || rm.type != 2) return -EBADMSG;
+    *status = rm.status;
+    if (rm.status != RELAY_OK) { lph_fin(c, sid); lph_release(c, sid); return -ECONNREFUSED; }
+    return sid;
+}
+
+static int relay_stop(lph_conn_t *c, int sid, void *vin) {
+    relay_in_t *in = (relay_in_t *)vin;
+    unsigned char buf[400];
+    const unsigned char *p;
+    long n = lph_peek(c, sid, &p), rl;
+    relay_msg_t m;
+    if (in->ready && in->sid == sid) return 0;                    /* circuit bytes: owned by the tunnel */
+    if (n <= 0) return 0;
+    { unsigned long long l; int k = mf_uv_get(p, n, &l); if (k < 0) return 0; if (l > sizeof buf) return 0; if (n < k + (long)l) return 0; }
+    rl = lph_read_msg(c, sid, buf, sizeof buf);
+    if (rl <= 0) return 0;
+    if (relay_parse(buf, rl, 1, &m) < 0 || m.type != 0 || !m.peer || m.peerlen != 38) { relay_send_status(c, sid, RELAY_MALFORMED, 1); lph_fin(c, sid); return 0; }
+    memcpy(in->peer, m.peer, 38); in->peerlen = 38;
+    relay_send_status(c, sid, RELAY_OK, 1);
+    in->sid = sid; in->status = RELAY_OK; in->ready = 1;
+    return 0;
+}
+
+int relay_stop_attach(lph_conn_t *c, relay_in_t *in) {
+    memset(in, 0, sizeof *in);
+    return lph_handle(c, "/libp2p/circuit/relay/0.2.0/stop", relay_stop, in);
+}
