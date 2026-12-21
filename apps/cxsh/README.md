@@ -263,12 +263,12 @@ cxsh does not answer "not supported" for Unix features on Windows; it implements
 - Signals: `kill` ends a process with status 128+SIG and the job table reports `Killed (SIGKILL)`; other cxsh processes get catchable signals through a mailbox in the temp directory (`cxsh-sig/`), which runs their traps.
 - `ulimit`: soft and hard limits kept by the shell; `-v` and `-t` are enforced on children through a Job Object.
 - Symbolic links through the native link call.
+- FIFOs: the `mkfifo` builtin makes a marker file, and redirects to it meet on a named pipe (reader listens, writer connects). `[ -p ]` and FIFOs shared with other programs are still open.
 
 Known breaks, each with its plan (std or pkgs, base gaps go to the base team):
 
 | case | plan |
 |---|---|
-| `async-ignores-int-without-jc` | named pipes behind `mkfifo` and FIFO redirects (std `sy_mkfifo`, cxsh redirect open) |
 | `umask-applies` | the mode layer exists (bits in the NTFS stream `cxmode`, set by the `chmod` builtin, honoured by `test -x` and PATH lookup); files created by the shell and the system `ls -l` do not use it yet: needs a creation hook and an `ls` that reads the layer |
 | `test-owner-extension` | map the owner SID to uid/gid for `-O` and `-G` |
 | `tilde-user` | a POSIX user database view (`/etc/passwd`, `~root`) |
