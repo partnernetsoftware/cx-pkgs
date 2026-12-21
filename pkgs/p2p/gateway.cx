@@ -1,0 +1,178 @@
+/* p2p.gateway -- read-only IPFS path gateway handler for pkgs/net/httpd: GET/HEAD /ipfs/<cid>[/path].
+ *
+ *   gw_t g; gw_init(&g, get, gctx);  hs_serve(srv, gw_handler, &g)   (or hs_step in an inline server)
+ * `get` is any ufs_get_fn: a blockstore (bst_get), or a function that falls back to Bitswap for blocks it does not hold.
+ * Files: 200 with Content-Length, ETag (the CID), immutable Cache-Control, a content type from the extension, single-range requests (206).
+ * Directories: index.html when present, else an HTML listing; a directory path without the trailing slash redirects (301).
+ * 400 bad CID, 404 no such name, 502 a block the node cannot get or that fails its hash, 405 other methods, 413 file over the size limit. */
+#pragma cx module gateway
+#pragma cx use mem.bytes
+#pragma cx use net.httpd
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use p2p.mf
+#pragma cx use p2p.unixfs
+
+typedef struct { ufs_get_fn get; void *gctx; unsigned long long max_file; } gw_t;
+
+void gw_init(gw_t *g, ufs_get_fn get, void *gctx) { g->get = get; g->gctx = gctx; g->max_file = 256ull * 1024 * 1024; }
+
+static const char *gw_ctype(const char *name) {
+    static const char *tab[] = { ".html", "text/html; charset=utf-8", ".htm", "text/html; charset=utf-8", ".txt", "text/plain; charset=utf-8", ".css", "text/css",
+        ".js", "text/javascript", ".json", "application/json", ".png", "image/png", ".jpg", "image/jpeg", ".jpeg", "image/jpeg", ".gif", "image/gif",
+        ".svg", "image/svg+xml", ".webp", "image/webp", ".mp4", "video/mp4", ".webm", "video/webm", ".mp3", "audio/mpeg", ".pdf", "application/pdf",
+        ".wasm", "application/wasm", ".md", "text/markdown; charset=utf-8", 0 };
+    long n = (long)strlen(name), i;
+    for (i = 0; tab[i]; i += 2) { long k = (long)strlen(tab[i]); if (n >= k && strcmp(name + n - k, tab[i]) == 0) return tab[i + 1]; }
+    return "application/octet-stream";
+}
+
+static int gw_reply(void *res, int status, const char *ctype, const char *body, long n) {
+    hs_res_status(res, status, 0);
+    if (ctype) hs_res_header(res, "Content-Type", ctype);
+    hs_res_send(res, body, n);
+    return HS_HANDLED;
+}
+static int gw_err(void *res, int status, const char *msg) { return gw_reply(res, status, "text/plain; charset=utf-8", msg, (long)strlen(msg)); }
+
+/* parse a CID text into binary form (v0 or v1); length or negative */
+static int gw_cid_bin(const char *text, unsigned char *out) {
+    int ver; unsigned long long codec; unsigned char mh[40]; long ml;
+    char t[100];
+    long n = (long)strlen(text);
+    if (n == 0 || n > 90) return -EINVAL;
+    memcpy(t, text, (size_t)n); t[n] = 0;
+    ml = mf_cid_parse(t, &ver, &codec, mh, sizeof mh);
+    if (ml != 34) return -EINVAL;
+    if (ver == 0) { memcpy(out, mh, 34); return 34; }
+    if (codec != MF_DAG_PB && codec != MF_RAW) return -EINVAL;
+    out[0] = 1; out[1] = (unsigned char)codec; memcpy(out + 2, mh, 34);
+    return 36;
+}
+
+static void gw_esc(const char *s, char *out, long cap) {
+    long k = 0;
+    for (; *s && k < cap - 8; s++) {
+        if (*s == '<') { memcpy(out + k, "&lt;", 4); k += 4; }
+        else if (*s == '>') { memcpy(out + k, "&gt;", 4); k += 4; }
+        else if (*s == '&') { memcpy(out + k, "&amp;", 5); k += 5; }
+        else if (*s == '"') { memcpy(out + k, "&quot;", 6); k += 6; }
+        else out[k++] = *s;
+    }
+    out[k] = 0;
+}
+
+static int gw_range(const char *h, unsigned long long size, unsigned long long *a, unsigned long long *b) {
+    unsigned long long x = 0, y = 0; int hx = 0, hy = 0;
+    if (strncmp(h, "bytes=", 6) != 0) return 0;
+    h += 6;
+    while (*h >= '0' && *h <= '9') { x = x * 10 + (unsigned long long)(*h - '0'); h++; hx = 1; }
+    if (*h != '-') return 0;
+    h++;
+    while (*h >= '0' && *h <= '9') { y = y * 10 + (unsigned long long)(*h - '0'); h++; hy = 1; }
+    if (*h) return 0;                                         /* multiple ranges are served whole */
+    if (!hx && hy) { if (y == 0) return -1; *a = y > size ? 0 : size - y; *b = size - 1; return 1; }
+    if (!hx) return 0;
+    if (x >= size) return -1;
+    *a = x; *b = hy ? (y >= size ? size - 1 : y) : size - 1;
+    return *a <= *b ? 1 : -1;
+}
+
+int gw_handler(void *ud, void *req, void *res) {
+    gw_t *g = (gw_t *)ud;
+    const char *method = hs_req_method(req), *path = hs_req_path(req);
+    char cidtext[100], sub[2048], rng[128];
+    unsigned char cid[40];
+    int cl, type, rc, trailing, k;
+    unsigned long long size;
+    ufs_node_t node;
+    const char *p;
+    if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) { hs_res_header(res, "Allow", "GET, HEAD"); return gw_err(res, 405, "method not allowed"); }
+    if (strncmp(path, "/ipfs/", 6) != 0) return gw_err(res, 404, "not found: use /ipfs/<cid>[/path]");
+    p = path + 6; k = 0;
+    while (*p && *p != '/' && k < (int)sizeof cidtext - 1) cidtext[k++] = *p++;
+    cidtext[k] = 0;
+    if (*p && *p != '/') return gw_err(res, 400, "bad cid");
+    cl = gw_cid_bin(cidtext, cid);
+    if (cl < 0) return gw_err(res, 400, "bad cid");
+    trailing = path[strlen(path) - 1] == '/';
+    { long sn = (long)strlen(p); if (sn >= (long)sizeof sub) return gw_err(res, 414, "path too long"); memcpy(sub, p, (size_t)sn + 1); }
+    rc = ufs_resolve(cid, cl, sub, g->get, g->gctx, &node);
+    if (rc == -ENOENT || rc == -ENOTDIR) {
+        /* ENOENT is ambiguous: a missing name, or a block we cannot get. Check the root is reachable to tell them apart. */
+        const unsigned char *b; long bn;
+        if (g->get(g->gctx, cid, cl, &b, &bn) != 0) return gw_err(res, 502, "block not available");
+        return gw_err(res, 404, "no such path");
+    }
+    if (rc < 0) return gw_err(res, 502, "bad block");
+    rc = ufs_stat(node.cid, node.cidlen, g->get, g->gctx, &type, &size);
+    if (rc < 0) return gw_err(res, 502, "block not available");
+    if (type == UFS_DIR) {
+        static ufs_dirent_t ents[4001];
+        int n, i;
+        char *html;
+        long hn = 0, cap;
+        if (!trailing) { char loc[2200]; tx_snprintf(loc, sizeof loc, "%s/", path); hs_res_header(res, "Location", loc); return gw_reply(res, 301, "text/plain", "moved", 5); }
+        n = ufs_ls(node.cid, node.cidlen, g->get, g->gctx, ents, 4001);
+        if (n < 0) return gw_err(res, 502, "bad directory");
+        for (i = 0; i < n; i++) if (strcmp(ents[i].name, "index.html") == 0) {          /* serve index.html in place of the listing */
+            char np[2300]; ufs_node_t idx; int st2; unsigned long long sz2; unsigned char *body;
+            memcpy(idx.cid, ents[i].cid, (size_t)ents[i].cidlen); idx.cidlen = ents[i].cidlen;
+            if (ufs_stat(idx.cid, idx.cidlen, g->get, g->gctx, &st2, &sz2) < 0 || st2 != UFS_FILE || sz2 > g->max_file) break;
+            body = (unsigned char *)malloc((size_t)(sz2 ? sz2 : 1));
+            if (!body) return gw_err(res, 500, "out of memory");
+            if (ufs_read_file(idx.cid, idx.cidlen, g->get, g->gctx, body, (long)sz2) != (long)sz2) { free(body); return gw_err(res, 502, "block not available"); }
+            (void)np;
+            hs_res_header(res, "Cache-Control", "public, max-age=29030400, immutable");
+            rc = gw_reply(res, 200, "text/html; charset=utf-8", (const char *)body, (long)sz2);
+            free(body);
+            return rc;
+        }
+        cap = 512 + (long)n * 700;
+        html = (char *)malloc((size_t)cap);
+        if (!html) return gw_err(res, 500, "out of memory");
+        hn = tx_snprintf(html, cap, "<!doctype html><meta charset=utf-8><title>Index of %.200s</title><h1>Index of %.200s</h1><ul>", path, path);
+        for (i = 0; i < n && hn < cap - 800; i++) {
+            char e[600], l[300]; ufs_node_t en; int st3; unsigned long long sz3;
+            gw_esc(ents[i].name, e, sizeof e);
+            memcpy(en.cid, ents[i].cid, (size_t)ents[i].cidlen); en.cidlen = ents[i].cidlen;
+            st3 = UFS_FILE; sz3 = 0; ufs_stat(en.cid, en.cidlen, g->get, g->gctx, &st3, &sz3);
+            (void)l;
+            hn += tx_snprintf(html + hn, cap - hn, "<li><a href=\"%s%s\">%s%s</a>", e, st3 == UFS_DIR ? "/" : "", e, st3 == UFS_DIR ? "/" : "");
+        }
+        hn += tx_snprintf(html + hn, cap - hn, "</ul>");
+        hs_res_header(res, "Cache-Control", "public, max-age=29030400, immutable");
+        rc = gw_reply(res, 200, "text/html; charset=utf-8", html, hn);
+        free(html);
+        return rc;
+    }
+    if (size > g->max_file) return gw_err(res, 413, "file too large for this gateway");
+    {
+        unsigned char *body = (unsigned char *)malloc((size_t)(size ? size : 1));
+        unsigned long long a = 0, b = size ? size - 1 : 0;
+        int partial = 0, rr;
+        char etag[140], cr[80], last[300];
+        const char *name = "";
+        long ln;
+        if (!body) return gw_err(res, 500, "out of memory");
+        if (ufs_read_file(node.cid, node.cidlen, g->get, g->gctx, body, (long)size) != (long)size) { free(body); return gw_err(res, 502, "block not available"); }
+        { const char *q = path + strlen(path); while (q > path && q[-1] != '/') q--; name = q; (void)last; }
+        if (hs_req_header(req, "Range", rng, sizeof rng) > 0) {
+            rr = gw_range(rng, size, &a, &b);
+            if (rr < 0) { free(body); tx_snprintf(cr, sizeof cr, "bytes */%llu", size); hs_res_header(res, "Content-Range", cr); return gw_err(res, 416, "range not satisfiable"); }
+            partial = rr;
+        }
+        { char nt[100]; ufs_cid_text(&node, nt, sizeof nt); tx_snprintf(etag, sizeof etag, "\"%s\"", nt); }
+        hs_res_header(res, "ETag", etag);
+        hs_res_header(res, "Accept-Ranges", "bytes");
+        hs_res_header(res, "Cache-Control", "public, max-age=29030400, immutable");
+        if (partial) {
+            tx_snprintf(cr, sizeof cr, "bytes %llu-%llu/%llu", a, b, size);
+            hs_res_header(res, "Content-Range", cr);
+            ln = (long)(b - a + 1);
+            rc = gw_reply(res, 206, gw_ctype(name), (const char *)body + a, ln);
+        } else rc = gw_reply(res, 200, gw_ctype(name), (const char *)body, (long)size);
+        free(body);
+        return rc;
+    }
+}
