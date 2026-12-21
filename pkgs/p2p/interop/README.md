@@ -9,7 +9,7 @@ go mod init ref && go mod tidy && go build -o refnode .
 cx build pkgs/p2p/interop/p2pping.cx -o /tmp/p2pping
 
 # cx dials go-libp2p
-./refnode server 1 4101 &                                  # prints /ip4/127.0.0.1/tcp/4101 12D3KooWJ1Ts...
+./refnode server 1 /ip4/127.0.0.1/tcp/4101 &                                  # prints /ip4/127.0.0.1/tcp/4101 12D3KooWJ1Ts...
 /tmp/p2pping dial 127.0.0.1 4101 1 12D3KooWJ1TsijH7H5F74hfAD5XishQz3sxrmAtVY37GtNd9CqYf
 
 # go-libp2p dials cx
@@ -19,6 +19,15 @@ cx build pkgs/p2p/interop/p2pping.cx -o /tmp/p2pping
 
 Verified 2026-12-21 (cx 0.5.147, go-libp2p latest): both directions negotiate multistream-select, /noise, /yamux/1.0.0,
 and answer /ipfs/ping/1.0.0 and /ipfs/id/1.0.0.
+
+## WebSocket
+
+```sh
+./refnode server 1 /ip4/127.0.0.1/tcp/4301/ws &     # the server argument is a listen multiaddr (tcp or ws)
+/tmp/p2pping dial-ws 127.0.0.1 4301 1 <peer id>      # cx dials go over WebSocket: identify + 3 pings
+/tmp/p2pping serve-ws 4302 7 40 &
+./refnode client 9 0 /ip4/127.0.0.1/tcp/4302/ws/p2p/<peer id>   # go dials cx over WebSocket: 3 pings + agent
+```
 
 ## Kademlia (go-libp2p-kad-dht)
 
@@ -55,6 +64,7 @@ import (
 	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
 	"github.com/libp2p/go-libp2p/p2p/security/noise"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	"github.com/libp2p/go-libp2p/p2p/transport/websocket"
 	ma "github.com/multiformats/go-multiaddr"
 )
 
@@ -65,12 +75,12 @@ func main() {
 		seed[i] = byte(b + i)
 	}
 	priv, _ := crypto.UnmarshalEd25519PrivateKey(ed25519.NewKeyFromSeed(seed))
-	h, err := libp2p.New(libp2p.Identity(priv), libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/"+os.Args[3]),
+	h, err := libp2p.New(libp2p.Identity(priv), libp2p.ListenAddrStrings(os.Args[3]),
 		libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport),
-		libp2p.Transport(tcp.NewTCPTransport), libp2p.DisableRelay())
+		libp2p.Transport(tcp.NewTCPTransport), libp2p.Transport(websocket.New), libp2p.DisableRelay())
 	if os.Args[1] == "client" {
 		h, err = libp2p.New(libp2p.Identity(priv), libp2p.NoListenAddrs, libp2p.Security(noise.ID, noise.New),
-			libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.Transport(tcp.NewTCPTransport), libp2p.DisableRelay())
+			libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.Transport(tcp.NewTCPTransport), libp2p.Transport(websocket.New), libp2p.DisableRelay())
 	}
 	if err != nil {
 		panic(err)

@@ -22,6 +22,7 @@
 #pragma cx use p2p.pb
 #pragma cx use p2p.peerid
 #pragma cx use p2p.lpnoise
+#pragma cx use net.wsframe
 
 enum { LPH_MAXS = 16, LPH_RXCAP = 262144, LPH_CHUNK = 16384 };
 enum { LPH_DATA = 0, LPH_WUP = 1, LPH_PING = 2, LPH_GOAWAY = 3 };
@@ -40,6 +41,8 @@ typedef int (*lph_fn_t)(lph_conn_t *c, int sid, void *ctx);
 
 struct lph_conn_s {
     int fd, initiator, timeout_ms, closed, goaway;
+    int ws;                                                    /* 0 plain TCP, 1 WebSocket client, 2 WebSocket server */
+    unsigned char wire[70000]; long wiren;                     /* WebSocket bytes from the socket, not yet decoded */
     lpn_t t;
     unsigned char seed[32], pub[32], rid[32];
     unsigned next_id;
@@ -51,18 +54,23 @@ struct lph_conn_s {
 };
 
 /* ---------- raw socket I/O ---------- */
+static int lph_ws_pump(lph_conn_t *c, sy_deadline_t d);
+
 static int lph_fill(lph_conn_t *c, long need, sy_deadline_t d) {
     while (c->rawn < need) {
-        long r = sy_tcp_recv_until(c->fd, c->raw + c->rawn, (long)sizeof c->raw - c->rawn, d);
-        if (r == 0) return -ECONNRESET;
-        if (r < 0) return (int)r;
-        c->rawn += r;
+        if (c->ws) { int rc = lph_ws_pump(c, d); if (rc < 0) return rc; continue; }
+        {
+            long r = sy_tcp_recv_until(c->fd, c->raw + c->rawn, (long)sizeof c->raw - c->rawn, d);
+            if (r == 0) return -ECONNRESET;
+            if (r < 0) return (int)r;
+            c->rawn += r;
+        }
     }
     return 0;
 }
 static void lph_eat(lph_conn_t *c, long n) { c->rawn -= n; if (c->rawn) memmove(c->raw, c->raw + n, (size_t)c->rawn); }
 
-static int lph_send_raw(lph_conn_t *c, const void *p, long n) {
+static int lph_send_sock(lph_conn_t *c, const void *p, long n) {
     sy_deadline_t d = sy_deadline_in(c->timeout_ms);
     const unsigned char *q = (const unsigned char *)p;
     while (n > 0) {
@@ -70,6 +78,101 @@ static int lph_send_raw(lph_conn_t *c, const void *p, long n) {
         if (r <= 0) return r < 0 ? (int)r : -EPIPE;
         q += r; n -= r;
     }
+    return 0;
+}
+
+/* WebSocket: bytes written by the upper layers become binary frames (clients mask, RFC 6455 sec.5.3) */
+static int lph_ws_send(lph_conn_t *c, int op, const unsigned char *p, long n) {
+    static unsigned char f[60000 + 16];
+    unsigned char mask[4] = { 0, 0, 0, 0 };
+    long h;
+    if (n > 60000) return -ERANGE;
+    if (c->ws == 1 && wsf_new_mask(mask) != 0) return -EIO;
+    h = wsf_encode_head(c->ws == 1, mask, op, n, f);
+    if (h < 0) return (int)h;
+    if (n) memcpy(f + h, p, (size_t)n);
+    if (c->ws == 1 && n) wsf_mask(f + h, n, mask, 0);
+    return lph_send_sock(c, f, h + n);
+}
+
+static int lph_send_raw(lph_conn_t *c, const void *p, long n) {
+    const unsigned char *q = (const unsigned char *)p;
+    if (!c->ws) return lph_send_sock(c, p, n);
+    while (n > 0) {
+        long k = n > 60000 ? 60000 : n;
+        int rc = lph_ws_send(c, WSF_OP_BINARY, q, k);
+        if (rc < 0) return rc;
+        q += k; n -= k;
+    }
+    return 0;
+}
+
+/* decode one WebSocket frame from c->wire into c->raw, reading the socket when the frame is incomplete */
+static int lph_ws_pump(lph_conn_t *c, sy_deadline_t d) {
+    wsf_head_t h;
+    int hl = wsf_parse_head(c->wire, c->wiren, c->ws == 1 ? WSF_ROLE_CLIENT : WSF_ROLE_SERVER, &h);
+    if (hl < 0) return -EPROTO;
+    if (hl > 0 && h.plen > 65600) return -EPROTO;
+    if (hl > 0 && c->wiren >= hl + (long)h.plen) {
+        long pl = (long)h.plen, used = hl + pl;
+        unsigned char *pay = c->wire + hl;
+        if (h.masked) wsf_mask(pay, pl, h.mkey, 0);
+        if (h.op == WSF_OP_CLOSE) return -ECONNRESET;
+        if (h.op == WSF_OP_PING) { int rc = lph_ws_send(c, WSF_OP_PONG, pay, pl > 125 ? 125 : pl); if (rc < 0) return rc; }
+        else if (h.op == WSF_OP_BINARY || h.op == WSF_OP_CONT || h.op == WSF_OP_TEXT) {
+            if (c->rawn + pl > (long)sizeof c->raw) return -ENOBUFS;
+            memcpy(c->raw + c->rawn, pay, (size_t)pl); c->rawn += pl;
+        }
+        c->wiren -= used;
+        if (c->wiren) memmove(c->wire, c->wire + used, (size_t)c->wiren);
+        return 0;
+    }
+    {
+        long r = sy_tcp_recv_until(c->fd, c->wire + c->wiren, (long)sizeof c->wire - c->wiren, d);
+        if (r == 0) return -ECONNRESET;
+        if (r < 0) return (int)r;
+        c->wiren += r;
+    }
+    return 0;
+}
+
+/* HTTP upgrade before anything else on a WebSocket connection */
+static int lph_ws_upgrade(lph_conn_t *c, const char *host, int port) {
+    sy_deadline_t d = sy_deadline_in(c->timeout_ms);
+    static char req[1024];
+    char key[32];
+    long hend = 0;
+    int rc;
+    if (c->ws == 1) {
+        long n = wsf_build_upgrade(req, sizeof req, host, port, host, "/", 0, key);
+        if (n < 0) return (int)n;
+        if ((rc = lph_send_sock(c, req, n)) < 0) return rc;
+        for (;;) {
+            long r;
+            int pr = wsf_parse_upgrade_resp(c->wire, c->wiren, key, &hend);
+            if (pr < 0) return -EPROTO;
+            if (pr == 1) break;
+            r = sy_tcp_recv_until(c->fd, c->wire + c->wiren, (long)sizeof c->wire - c->wiren, d);
+            if (r <= 0) return r == 0 ? -ECONNRESET : (int)r;
+            c->wiren += r;
+        }
+    } else {
+        long n;
+        for (;;) {
+            long r;
+            int pr = wsf_parse_upgrade_req(c->wire, c->wiren, 0, key, sizeof key, &hend);
+            if (pr < 0) return -EPROTO;
+            if (pr == 1) break;
+            r = sy_tcp_recv_until(c->fd, c->wire + c->wiren, (long)sizeof c->wire - c->wiren, d);
+            if (r <= 0) return r == 0 ? -ECONNRESET : (int)r;
+            c->wiren += r;
+        }
+        n = wsf_build_upgrade_resp(req, sizeof req, key);
+        if (n < 0) return (int)n;
+        if ((rc = lph_send_sock(c, req, n)) < 0) return rc;
+    }
+    c->wiren -= hend;
+    if (c->wiren) memmove(c->wire, c->wire + hend, (size_t)c->wiren);
     return 0;
 }
 
@@ -376,7 +479,7 @@ out:
 static int lph_last_err;
 int lph_err(void) { return lph_last_err; }
 
-lph_conn_t *lph_dial(const char *ip, int port, const unsigned char seed[32], int timeout_ms) {
+static lph_conn_t *lph_dial_ex(const char *ip, int port, const unsigned char seed[32], int timeout_ms, int ws) {
     sy_addr_t a;
     int fd;
     lph_conn_t *c;
@@ -385,22 +488,33 @@ lph_conn_t *lph_dial(const char *ip, int port, const unsigned char seed[32], int
     if (fd < 0) return 0;
     c = lph_new_conn(fd, 1, seed, timeout_ms);
     if (!c) { sy_close(fd); return 0; }
-    lph_last_err = lph_handshake(c);
+    c->ws = ws ? 1 : 0;
+    lph_last_err = ws ? lph_ws_upgrade(c, ip, port) : 0;
+    if (lph_last_err == 0) lph_last_err = lph_handshake(c);
     if (lph_last_err < 0) { sy_close(fd); free(c); return 0; }
     return c;
 }
 
+/* /ip4/IP/tcp/PORT and /ip4/IP/tcp/PORT/ws */
+lph_conn_t *lph_dial(const char *ip, int port, const unsigned char seed[32], int timeout_ms) { return lph_dial_ex(ip, port, seed, timeout_ms, 0); }
+lph_conn_t *lph_dial_ws(const char *ip, int port, const unsigned char seed[32], int timeout_ms) { return lph_dial_ex(ip, port, seed, timeout_ms, 1); }
+
 int lph_listen(int port) { return sy_tcp_listen(port, 16); }
 
-lph_conn_t *lph_accept(int lfd, const unsigned char seed[32], int timeout_ms) {
+static lph_conn_t *lph_accept_ex(int lfd, const unsigned char seed[32], int timeout_ms, int ws) {
     int fd = sy_tcp_accept(lfd, timeout_ms);
     lph_conn_t *c;
     if (fd < 0) return 0;
     c = lph_new_conn(fd, 0, seed, timeout_ms);
     if (!c) { sy_close(fd); return 0; }
-    if (lph_handshake(c) < 0) { sy_close(fd); free(c); return 0; }
+    c->ws = ws ? 2 : 0;
+    lph_last_err = ws ? lph_ws_upgrade(c, 0, 0) : 0;
+    if (lph_last_err == 0) lph_last_err = lph_handshake(c);
+    if (lph_last_err < 0) { sy_close(fd); free(c); return 0; }
     return c;
 }
+lph_conn_t *lph_accept(int lfd, const unsigned char seed[32], int timeout_ms) { return lph_accept_ex(lfd, seed, timeout_ms, 0); }
+lph_conn_t *lph_accept_ws(int lfd, const unsigned char seed[32], int timeout_ms) { return lph_accept_ex(lfd, seed, timeout_ms, 1); }
 
 int lph_remote_id(const lph_conn_t *c, unsigned char pub[32]) { memcpy(pub, c->rid, 32); return 0; }
 
