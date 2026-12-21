@@ -1,0 +1,234 @@
+/* noise.noise -- Noise_IK_25519_ChaChaPoly_BLAKE2s handshake and transport (Noise Protocol Framework rev. 34), no third-party code.
+ *
+ * IK = the initiator knows the responder's static key in advance (a pinned device key) and sends its own static key encrypted in the
+ * first message; the responder then knows who is calling after message 1.  This is the handshake shape WireGuard and cxlink use.
+ *
+ *   <- s                       (pre-message: responder static, known to the initiator)
+ *   -> e, es, s, ss            message 1 (initiator to responder, may carry a payload)
+ *   <- e, ee, se               message 2 (responder to initiator, may carry a payload)
+ *   then Split: two cipher states, one per direction.
+ *
+ *   nz_init(&h, initiator, s_priv, rs_pub, prologue, plen)    rs_pub: the responder's static public key (initiator), ignored by responder
+ *   nz_set_ephemeral(&h, e_priv)                              fixed ephemeral key, for known-answer tests only (default: sy_random)
+ *   nz_write(&h, payload, n, out, cap) / nz_read(&h, in, len, payload, cap)    handshake messages, in turn; bytes or -errno
+ *   nz_done(&h)                  1 after message 2 has been written (responder) or read (initiator)
+ *   nz_remote_static(&h)         the peer's static public key (responder: valid after reading message 1)
+ *   nz_split(&h, &send, &recv)   after done; the handshake state is wiped
+ *   nz_cs_encrypt / nz_cs_decrypt(cs, ad, adl, in, n, out, cap)   transport; nonce = 4 zero bytes + 64-bit LE counter
+ * Errors: -EBADMSG authentication or key failure (the handshake is then dead), -EPROTO wrong turn, -ERANGE buffer, -EINVAL arguments.
+ */
+#pragma cx module noise
+#pragma cx use mem.bytes
+#pragma cx use sys.syscall
+#pragma cx use crypto.blake2s
+#pragma cx use crypto.x25519
+#pragma cx use crypto.chacha20poly1305
+
+enum { NZ_DH = 32, NZ_TAG = 16, NZ_MAXMSG = 65535 };
+
+typedef struct { unsigned char k[32]; unsigned long long n; int has_k; } nz_cs_t;
+
+typedef struct {
+    int initiator, step, dead, have_e;
+    unsigned char s[32], s_pub[32], e[32], e_pub[32], rs[32], re[32];
+    unsigned char ck[32], h[32];
+    nz_cs_t cs;
+} nz_t;
+
+static void nz_hmac(const unsigned char key[32], const void *d1, long l1, const void *d2, long l2, unsigned char out[32]) {
+    unsigned char buf[96];
+    long n = 0;
+    if (l1 + l2 > (long)sizeof buf) { memset(out, 0, 32); return; }
+    if (l1) memcpy(buf, d1, (size_t)l1);
+    n = l1;
+    if (l2) memcpy(buf + n, d2, (size_t)l2);
+    cs_hmac_blake2s(key, 32, buf, n + l2, out);
+}
+
+/* Noise HKDF with two outputs */
+static void nz_hkdf2(const unsigned char ck[32], const void *ikm, long ilen, unsigned char o1[32], unsigned char o2[32]) {
+    unsigned char tmp[32], one = 1, two = 2;
+    cs_hmac_blake2s(ck, 32, ikm, ilen, tmp);
+    nz_hmac(tmp, &one, 1, 0, 0, o1);
+    nz_hmac(tmp, o1, 32, &two, 1, o2);
+    memset(tmp, 0, 32);
+}
+
+static void nz_nonce(unsigned char nonce[12], unsigned long long n) {
+    int i;
+    memset(nonce, 0, 12);
+    for (i = 0; i < 8; i++) nonce[4 + i] = (unsigned char)(n >> (8 * i));
+}
+
+static void nz_mixhash(nz_t *h, const void *d, long n) {
+    cs_b2s_t s;
+    cs_b2s_init(&s, 32, 0, 0); cs_b2s_update(&s, h->h, 32); cs_b2s_update(&s, d, n); cs_b2s_final(&s, h->h);
+}
+
+static void nz_mixkey(nz_t *h, const unsigned char ikm[32]) {
+    unsigned char o1[32], o2[32];
+    nz_hkdf2(h->ck, ikm, 32, o1, o2);
+    memcpy(h->ck, o1, 32); memcpy(h->cs.k, o2, 32); h->cs.has_k = 1; h->cs.n = 0;
+    memset(o1, 0, 32); memset(o2, 0, 32);
+}
+
+static int nz_dh(const unsigned char priv[32], const unsigned char pub[32], unsigned char out[32]) {
+    unsigned char sc[32];
+    int rc;
+    memcpy(sc, priv, 32); cs_x25519_clamp(sc);
+    rc = cs_x25519(sc, pub, out);
+    memset(sc, 0, 32);
+    return rc == 0 ? 0 : -EBADMSG;
+}
+
+/* EncryptAndHash / DecryptAndHash on the symmetric state */
+static long nz_enc_hash(nz_t *h, const void *pt, long n, unsigned char *out) {
+    unsigned char nonce[12];
+    if (h->cs.has_k) {
+        nz_nonce(nonce, h->cs.n++);
+        if (cs_chacha20poly1305_seal(h->cs.k, nonce, h->h, 32, pt, n, out, out + n) != 0) return -EINVAL;
+        nz_mixhash(h, out, n + NZ_TAG);
+        return n + NZ_TAG;
+    }
+    if (n) memcpy(out, pt, (size_t)n);
+    nz_mixhash(h, out, n);
+    return n;
+}
+static long nz_dec_hash(nz_t *h, const unsigned char *ct, long n, unsigned char *out) {
+    unsigned char nonce[12];
+    if (h->cs.has_k) {
+        if (n < NZ_TAG) return -EBADMSG;
+        nz_nonce(nonce, h->cs.n++);
+        if (cs_chacha20poly1305_open(h->cs.k, nonce, h->h, 32, ct, n - NZ_TAG, out, ct + n - NZ_TAG) != 0) return -EBADMSG;
+        nz_mixhash(h, ct, n);
+        return n - NZ_TAG;
+    }
+    if (n) memcpy(out, ct, (size_t)n);
+    nz_mixhash(h, ct, n);
+    return n;
+}
+
+int nz_init(nz_t *h, int initiator, const unsigned char s_priv[32], const unsigned char rs_pub[32], const void *prologue, long plen) {
+    static const char name[] = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
+    unsigned char sc[32];
+    if (!h || !s_priv || plen < 0 || (plen > 0 && !prologue) || (initiator && !rs_pub)) return -EINVAL;
+    memset(h, 0, sizeof *h);
+    h->initiator = initiator ? 1 : 0;
+    memcpy(h->s, s_priv, 32);
+    memcpy(sc, s_priv, 32); cs_x25519_clamp(sc);
+    if (cs_x25519_base(sc, h->s_pub) != 0) return -EINVAL;
+    memset(sc, 0, 32);
+    cs_blake2s(name, (long)sizeof name - 1, h->h);      /* name is longer than 32 bytes: h = HASH(name) */
+    memcpy(h->ck, h->h, 32);
+    nz_mixhash(h, prologue, plen);
+    if (initiator) { memcpy(h->rs, rs_pub, 32); nz_mixhash(h, h->rs, 32); }   /* pre-message <- s */
+    else nz_mixhash(h, h->s_pub, 32);
+    return 0;
+}
+
+int nz_set_ephemeral(nz_t *h, const unsigned char e_priv[32]) {
+    unsigned char sc[32];
+    if (!h || !e_priv) return -EINVAL;
+    memcpy(h->e, e_priv, 32);
+    memcpy(sc, e_priv, 32); cs_x25519_clamp(sc);
+    if (cs_x25519_base(sc, h->e_pub) != 0) return -EINVAL;
+    memset(sc, 0, 32);
+    h->have_e = 1;
+    return 0;
+}
+
+static int nz_gen_e(nz_t *h) {
+    if (h->have_e) return 0;
+    if (sy_random(h->e, 32) != 0) return -EIO;
+    return nz_set_ephemeral(h, h->e);
+}
+
+int nz_done(const nz_t *h) { return h && !h->dead && h->step == 2; }
+const unsigned char *nz_remote_static(const nz_t *h) { return h ? h->rs : 0; }
+
+long nz_write(nz_t *h, const void *payload, long plen, unsigned char *out, long cap) {
+    unsigned char dh[32];
+    long n = 0, r;
+    if (!h || h->dead || plen < 0 || (plen > 0 && !payload) || !out) return -EINVAL;
+    if (h->initiator ? h->step != 0 : h->step != 1) return -EPROTO;
+    if (cap < 32 + (h->initiator ? 48 : 0) + plen + NZ_TAG) return -ERANGE;
+    if (nz_gen_e(h) != 0) { h->dead = 1; return -EIO; }
+    memcpy(out, h->e_pub, 32); n = 32; nz_mixhash(h, h->e_pub, 32);                  /* e */
+    if (h->initiator) {
+        if (nz_dh(h->e, h->rs, dh)) goto fail; nz_mixkey(h, dh);                       /* es */
+        r = nz_enc_hash(h, h->s_pub, 32, out + n); if (r < 0) goto fail; n += r;      /* s */
+        if (nz_dh(h->s, h->rs, dh)) goto fail; nz_mixkey(h, dh);                       /* ss */
+        h->step = 1;
+    } else {
+        if (nz_dh(h->e, h->re, dh)) goto fail; nz_mixkey(h, dh);                       /* ee */
+        if (nz_dh(h->e, h->rs, dh)) goto fail; nz_mixkey(h, dh);                       /* se: responder side is DH(e, rs) */
+        h->step = 2;
+    }
+    r = nz_enc_hash(h, payload, plen, out + n); if (r < 0) goto fail; n += r;
+    memset(dh, 0, 32);
+    if (!h->initiator) memset(h->e, 0, 32);   /* the initiator needs e again for ee/se when message 2 arrives */
+    return n;
+fail:
+    h->dead = 1; memset(dh, 0, 32);
+    return -EBADMSG;
+}
+
+long nz_read(nz_t *h, const unsigned char *in, long len, unsigned char *payload, long cap) {
+    unsigned char dh[32], rs[32];
+    long pos = 32, r;
+    if (!h || h->dead || !in || len < 32 + NZ_TAG || len > NZ_MAXMSG || (cap > 0 && !payload)) return -EINVAL;
+    if (h->initiator ? h->step != 1 : h->step != 0) return -EPROTO;
+    memcpy(h->re, in, 32); nz_mixhash(h, h->re, 32);                                   /* e */
+    if (!h->initiator) {
+        if (len < 32 + 48 + NZ_TAG) goto fail;
+        if (nz_dh(h->s, h->re, dh)) goto fail; nz_mixkey(h, dh);                       /* es: responder side is DH(s, re) */
+        r = nz_dec_hash(h, in + pos, 48, rs); if (r != 32) goto fail; pos += 48;       /* s */
+        memcpy(h->rs, rs, 32);
+        if (nz_dh(h->s, h->rs, dh)) goto fail; nz_mixkey(h, dh);                       /* ss */
+        h->step = 1;
+    } else {
+        if (nz_dh(h->e, h->re, dh)) goto fail; nz_mixkey(h, dh);                       /* ee */
+        if (nz_dh(h->s, h->re, dh)) goto fail; nz_mixkey(h, dh);                       /* se: initiator side is DH(s, re) */
+        h->step = 2;
+    }
+    if (len - pos - NZ_TAG > cap) { h->dead = 1; return -ERANGE; }
+    r = nz_dec_hash(h, in + pos, len - pos, payload);
+    if (r < 0) goto fail;
+    memset(dh, 0, 32);
+    if (h->initiator) memset(h->e, 0, 32);
+    return r;
+fail:
+    h->dead = 1; memset(dh, 0, 32);
+    return -EBADMSG;
+}
+
+/* Split: initiator sends with the first key, responder with the second */
+int nz_split(nz_t *h, nz_cs_t *send, nz_cs_t *recv) {
+    unsigned char k1[32], k2[32];
+    if (!h || !send || !recv || !nz_done(h)) return -EPROTO;
+    nz_hkdf2(h->ck, 0, 0, k1, k2);
+    memset(send, 0, sizeof *send); memset(recv, 0, sizeof *recv);
+    memcpy(send->k, h->initiator ? k1 : k2, 32); memcpy(recv->k, h->initiator ? k2 : k1, 32);
+    send->has_k = recv->has_k = 1;
+    memset(k1, 0, 32); memset(k2, 0, 32);
+    memset(h->ck, 0, 32); memset(h->s, 0, 32); memset(&h->cs, 0, sizeof h->cs);
+    h->dead = 1;
+    return 0;
+}
+
+long nz_cs_encrypt(nz_cs_t *c, const void *ad, long adl, const void *in, long n, unsigned char *out, long cap) {
+    unsigned char nonce[12];
+    if (!c || !c->has_k || n < 0 || cap < n + NZ_TAG || c->n == ~0ULL) return -EINVAL;
+    nz_nonce(nonce, c->n++);
+    if (cs_chacha20poly1305_seal(c->k, nonce, ad, adl, in, n, out, out + n) != 0) return -EINVAL;
+    return n + NZ_TAG;
+}
+
+long nz_cs_decrypt(nz_cs_t *c, const void *ad, long adl, const unsigned char *in, long n, unsigned char *out, long cap) {
+    unsigned char nonce[12];
+    if (!c || !c->has_k || n < NZ_TAG || cap < n - NZ_TAG || c->n == ~0ULL) return -EINVAL;
+    nz_nonce(nonce, c->n);
+    if (cs_chacha20poly1305_open(c->k, nonce, ad, adl, in, n - NZ_TAG, out, in + n - NZ_TAG) != 0) return -EBADMSG;
+    c->n++;
+    return n - NZ_TAG;
+}
