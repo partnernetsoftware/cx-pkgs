@@ -88,7 +88,7 @@ worker, not in the page. Tab eviction under memory pressure and idle hibernation
 
 ## 4b. Status (12-21)
 
-Done: worker, hub, read-only/take over, phone page (`fixtures/viewer.page.txt` -> `page.cx`), cookie export/import and LRU tab eviction over CDP (`cdp.cx`; Chrome lists tabs most recently used first, checked). Emulated iPhone 13 / Pixel 7: first frame about 200 ms, Chinese text typed through the phone keyboard path reached Chrome. Not done: real devices, cgroup scope, TLS/ACME, reverse tunnel, JPEG, WebRTC.
+Done: worker, hub, read-only/take over, phone page (`fixtures/viewer.page.txt` -> `page.cx`), cookie export/import and LRU tab eviction over CDP (`cdp.cx`; Chrome lists tabs most recently used first, checked). Emulated iPhone 13 / Pixel 7: first frame about 200 ms, Chinese text typed through the phone keyboard path reached Chrome. Also done: remote-to-phone clipboard poll in the worker, per-session cgroup v2 limits (verified here only as written files; the sandbox has cgroup v1, so the kernel enforcement is untested). TLS and the reverse tunnel are px recipes (DEPLOY.md), verified end to end locally. Not done: real devices, built-in ACME, JPEG, WebRTC.
 
 ## 5. Mobile viewer requirements (page)
 

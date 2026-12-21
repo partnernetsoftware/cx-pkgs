@@ -42,7 +42,11 @@ umask 077; curl -H "Authorization: Bearer $T" :8480/api/sessions/ID/cookies > st
 curl -H "Authorization: Bearer $T" -X POST --data-binary @state.json :8480/api/sessions/ID/cookies
 curl -H "Authorization: Bearer $T" -X POST ':8480/api/sessions/ID/trim-tabs?keep=3'            # close least recently used tabs
 ```
+Clipboard: text pasted on the phone goes into Chrome; text copied in Chrome (Latin-1 only, an RFB limit) reaches the phone's Copy button within about a second.
+Limits: `cxrb serve --mem-max-mb 3072 --pids-max 4096` puts every session in its own cgroup v2 group (memory.max, memory.high at 90%, no swap, pids.max) under the hub's group; the unit sets `Delegate=yes`. Without cgroup v2 the sessions run unlimited and the audit log says `cgroup-unavailable`.
 Keep state files out of git. Under memory pressure the idle reaper closes one least-recently-used tab per pass (never the last).
+
+TLS, your own domain and a reverse tunnel (no third-party service): [DEPLOY.md](DEPLOY.md).
 
 ## Checks
 
@@ -51,4 +55,4 @@ view link and relayed viewer, handoff rules, long poll, done, 410, cancel, audit
 
 ## Not yet (see ARCHITECTURE.md section 7-8)
 
-Cgroup limits (today: memory gate plus idle stop), real iOS/Android device screenshots, TLS/ACME in the hub, JPEG tiles, WebRTC, desktop session type.
+Built-in ACME (`cxrb acme`; today bring PEM files), real iOS/Android device screenshots, JPEG tiles, WebRTC, desktop session type.
