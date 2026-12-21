@@ -1,0 +1,143 @@
+/* p2p.unixfs -- UnixFS files as DAG-PB (ipfs/specs unixfs.md, dag-pb) : chunker + balanced DAG builder and reader.
+ *
+ *   ufs_add_file(data, n, chunk, cidver, put, ctx, &root)   split into chunk-size leaves, build the balanced tree (174 links per node),
+ *                                                          call put(ctx, cid, cidlen, block, blocklen) for every block, root = file CID
+ *   ufs_cid_text(&node, out, cap)                           CIDv0 "Qm..." or CIDv1 "bafy..." text
+ *   ufs_read_file(root_cid, cidlen, get, ctx, out, cap)     walk the DAG through get(ctx, cid, cidlen, &block, &len) and return the bytes
+ * Leaves are dag-pb UnixFS File nodes (no raw leaves), the layout go-ipfs uses by default for `ipfs add` with its balanced importer. */
+#pragma cx module unixfs
+#pragma cx use mem.bytes
+#pragma cx use crypto.sha256
+#pragma cx use p2p.mf
+#pragma cx use p2p.pb
+
+enum { UFS_LINKS = 174, UFS_FILE = 2 };
+typedef struct { unsigned char cid[40]; int cidlen; unsigned long long size, tsize; } ufs_node_t;
+typedef int (*ufs_put_fn)(void *ctx, const unsigned char *cid, int cidlen, const unsigned char *blk, long blen);
+typedef int (*ufs_get_fn)(void *ctx, const unsigned char *cid, int cidlen, const unsigned char **blk, long *blen);
+
+static int ufs_mkcid(int ver, const unsigned char *blk, long n, unsigned char *cid) {
+    unsigned char mh[34];
+    mf_mh_sha256(blk, n, mh);
+    if (ver == 0) { memcpy(cid, mh, 34); return 34; }
+    cid[0] = 1; cid[1] = MF_DAG_PB; memcpy(cid + 2, mh, 34);
+    return 36;
+}
+
+/* UnixFS Data message: Type=1, Data=2, filesize=3, blocksizes=4 (repeated, unpacked) */
+static long ufs_data_msg(const unsigned char *data, long dn, unsigned long long filesize, const unsigned long long *bs, int nb, unsigned char *out, long cap) {
+    long n = pb_put_varint(1, UFS_FILE, out, cap);
+    int i;
+    if (data && dn > 0) n += pb_put_bytes(2, data, dn, out + n, cap - n);
+    n += pb_put_varint(3, filesize, out + n, cap - n);
+    for (i = 0; i < nb; i++) n += pb_put_varint(4, bs[i], out + n, cap - n);
+    return n;
+}
+
+int ufs_add_file(const unsigned char *data, long n, long chunk, int cidver, ufs_put_fn put, void *ctx, ufs_node_t *root) {
+    long nleaf = n > 0 ? (n + chunk - 1) / chunk : 1, cnt, i, bcap = chunk + 4096 > 65536 ? chunk + 4096 : 65536;
+    ufs_node_t *lv = (ufs_node_t *)calloc((size_t)nleaf, sizeof *lv);
+    unsigned char *blk = (unsigned char *)malloc((size_t)bcap), *msg = (unsigned char *)malloc((size_t)bcap);
+    int rc = 0;
+    if (!lv || !blk || !msg) { free(lv); free(blk); free(msg); return -ENOMEM; }
+    for (i = 0; i < nleaf && rc == 0; i++) {            /* leaves */
+        long off = i * chunk, len = n - off < chunk ? n - off : chunk;
+        long mn, bn;
+        if (len < 0) len = 0;
+        mn = ufs_data_msg(data + off, len, (unsigned long long)len, 0, 0, msg, bcap);
+        bn = pb_put_bytes(1, msg, mn, blk, bcap);
+        lv[i].cidlen = ufs_mkcid(cidver, blk, bn, lv[i].cid);
+        lv[i].size = (unsigned long long)len; lv[i].tsize = (unsigned long long)bn;
+        rc = put(ctx, lv[i].cid, lv[i].cidlen, blk, bn);
+    }
+    cnt = nleaf;
+    while (rc == 0 && cnt > 1) {                        /* parents, UFS_LINKS children each */
+        long ng = (cnt + UFS_LINKS - 1) / UFS_LINKS, g;
+        for (g = 0; g < ng && rc == 0; g++) {
+            long a = g * UFS_LINKS, b = a + UFS_LINKS < cnt ? a + UFS_LINKS : cnt, k, bn = 0, mn;
+            unsigned long long total = 0, ts = 0, sizes[UFS_LINKS];
+            for (k = a; k < b; k++) {
+                unsigned char link[120];
+                long ln = pb_put_bytes(1, lv[k].cid, lv[k].cidlen, link, sizeof link);
+                ln += pb_put_bytes(2, "", 0, link + ln, (long)sizeof link - ln);
+                ln += pb_put_varint(3, lv[k].tsize, link + ln, (long)sizeof link - ln);
+                bn += pb_put_bytes(2, link, ln, blk + bn, bcap - bn);
+                sizes[k - a] = lv[k].size; total += lv[k].size; ts += lv[k].tsize;
+            }
+            mn = ufs_data_msg(0, 0, total, sizes, (int)(b - a), msg, bcap);
+            bn += pb_put_bytes(1, msg, mn, blk + bn, bcap - bn);
+            lv[g].cidlen = ufs_mkcid(cidver, blk, bn, lv[g].cid);   /* in place: group g only reads children at index >= g*174 >= g */
+            lv[g].size = total; lv[g].tsize = ts + (unsigned long long)bn;
+            rc = put(ctx, lv[g].cid, lv[g].cidlen, blk, bn);
+        }
+        cnt = ng;
+    }
+    if (rc == 0) *root = lv[0];
+    free(lv); free(blk); free(msg);
+    return rc;
+}
+
+long ufs_cid_text(const ufs_node_t *nd, char *out, long cap) {
+    if (nd->cidlen == 34) return mf_cid_v0(nd->cid, out, cap);
+    return mf_cid_v1(MF_DAG_PB, nd->cid + 2, 34, out, cap);
+}
+
+/* decode a dag-pb node: links (cid pointers and lengths) and the UnixFS payload; returns link count or -EBADMSG */
+typedef struct { const unsigned char *cid; long cidlen; unsigned long long tsize; } ufs_link_t;
+static int ufs_decode(const unsigned char *b, long n, ufs_link_t *lk, int maxl, const unsigned char **data, long *dlen, unsigned long long *filesize) {
+    int f, w, nl = 0; unsigned long long v; const unsigned char *q; long len, u;
+    *data = 0; *dlen = 0; *filesize = 0;
+    while ((u = pb_next(b, n, &f, &w, &v, &q, &len)) > 0) {
+        b += u; n -= u;
+        if (f == 2 && w == 2) {
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
+            if (nl >= maxl) return -ERANGE;
+            lk[nl].cid = 0; lk[nl].cidlen = 0; lk[nl].tsize = 0;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 2) { lk[nl].cid = q2; lk[nl].cidlen = l2; }
+                else if (f2 == 3 && w2 == 0) lk[nl].tsize = v2;
+            }
+            if (!lk[nl].cid) return -EBADMSG;
+            nl++;
+        } else if (f == 1 && w == 2) {                   /* UnixFS Data */
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 2 && w2 == 2) { *data = q2; *dlen = l2; }
+                else if (f2 == 3 && w2 == 0) *filesize = v2;
+            }
+        }
+    }
+    return u < 0 ? -EBADMSG : nl;
+}
+
+/* depth-first read of a file DAG into out; returns bytes written or a negative errno. Every block is re-hashed against its CID. */
+static long ufs_walk(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, unsigned char *out, long cap, long off, int depth) {
+    const unsigned char *blk, *data; long bn, dlen, pos = off;
+    ufs_link_t lk[UFS_LINKS + 1];
+    unsigned long long fs;
+    unsigned char chk[40]; int cl;
+    int nl, i;
+    if (depth > 8) return -ELOOP;
+    if (get(ctx, cid, cidlen, &blk, &bn) != 0) return -ENOENT;
+    cl = ufs_mkcid(cidlen == 34 ? 0 : 1, blk, bn, chk);
+    if (cl != cidlen || memcmp(chk, cid, (size_t)cl) != 0) return -EBADMSG;
+    nl = ufs_decode(blk, bn, lk, UFS_LINKS + 1, &data, &dlen, &fs);
+    if (nl < 0) return nl;
+    if (nl == 0) {
+        if (pos + dlen > cap) return -ERANGE;
+        if (dlen) memcpy(out + pos, data, (size_t)dlen);
+        return dlen;
+    }
+    for (i = 0; i < nl; i++) {
+        long k = ufs_walk(lk[i].cid, (int)lk[i].cidlen, get, ctx, out, cap, pos, depth + 1);
+        if (k < 0) return k;
+        pos += k;
+    }
+    return pos - off;
+}
+
+long ufs_read_file(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, unsigned char *out, long cap) {
+    return ufs_walk(cid, cidlen, get, ctx, out, cap, 0, 0);
+}
