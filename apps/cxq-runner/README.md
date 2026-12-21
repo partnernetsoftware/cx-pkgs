@@ -57,8 +57,8 @@ was interrupted (VM killed, job files deleted).
 
 One row per target, tab-separated, 12 columns (the 12th may be left off); `-` means the default;
 `#` lines, blank lines and a header row starting with `target` are skipped. Example for the Mac:
-[`targets.tsv`](targets.tsv) (image paths are examples; the `macos-vz` and `windows` argv templates
-are placeholders, see below).
+[`targets.tsv`](targets.tsv) (image paths are examples; the `macos-vz` argv template is a
+placeholder, see below; the `windows` rows run `cxemu fw`).
 
 | # | Column | Values |
 |---|---|---|
@@ -89,8 +89,9 @@ the kernel command line for Linux, and as `job/cmdline` in the job disk or job d
 others, where the guest agent has to read it.
 
 **For the macOS and Windows threads (requirements, not implemented here):** the `macos-vz` and
-`windows` rows of `targets.tsv` use guessed flags (`cxemu macos run --disk --aux --hw-model
---job-disk --rosetta ...`, `cxemu windows run ... --job-disk`). Replace them when those command
+`macos-vz` rows of `targets.tsv` use guessed flags (`cxemu macos run --disk --aux --hw-model
+--job-disk --rosetta ...`). The `windows` rows are real: `cxemu fw --arch arm64 --firmware ... --nvme DISK --nvme-ro JOBDISK`,
+with the job disk a 16 MiB FAT16 volume labelled CXQJOB (`vm.fatimg`: jitconfig, policy, timeout, net) that `cxq-wrinit` reads. Replace them when those command
 lines are final (the `macos-vz` rows now use the tested `cxemu macos run` line); nothing in cxq-runner depends on the flag names. The `lnx-x64` row runs `cxemu run --accel vz ... --rosetta` (Linux on
 Virtualization.framework, console `hvc0`, uncompressed arm64 `Image`); `cxrinit` (built for
 lnx/arm64) mounts the virtio-fs tag `rosetta` and registers it with binfmt_misc when the command
