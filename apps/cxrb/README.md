@@ -31,12 +31,24 @@ no viewer and no CDP client, and refuses to start one when MemAvailable is under
 Automation: Playwright/Puppeteer `connectOverCDP(session.cdp)`; [examples/handoff-demo.md](examples/handoff-demo.md) (Bun + Playwright) hits a
 login page, asks for a handoff, waits for the person, then scrapes.
 
+Handoff and view links open read-only; the phone page has a **Take over** button (audited) and **Done**. The page
+(source `fixtures/viewer.page.txt`, embedded as generated `page.cx`; `check-page.cx -- --write` regenerates) fits the
+screen, taps/drags/long-presses, pinch zooms, two-finger scrolls, takes phone-keyboard and Chinese IME text, and has
+Paste / Copy tools.
+
+Cookies and memory (admin/operator, audited, never keystrokes):
+```
+umask 077; curl -H "Authorization: Bearer $T" :8480/api/sessions/ID/cookies > state.json     # Playwright storageState (cookies only)
+curl -H "Authorization: Bearer $T" -X POST --data-binary @state.json :8480/api/sessions/ID/cookies
+curl -H "Authorization: Bearer $T" -X POST ':8480/api/sessions/ID/trim-tabs?keep=3'            # close least recently used tabs
+```
+Keep state files out of git. Under memory pressure the idle reaper closes one least-recently-used tab per pass (never the last).
+
 ## Checks
 
 `cx apps/cxrb/tests/check-worker.cx --` (14 cases, real Xvfb) and `check-hub.cx` (40 cases: tokens, roles, sessions,
-view link and relayed viewer, handoff rules, long poll, done, 410, cancel, audit, stop). Linux with Xvfb; SKIP elsewhere.
+view link and relayed viewer, handoff rules, long poll, done, 410, cancel, audit, stop). `check-page.cx` keeps page.cx in sync with its source; `check-cdp.cx` drives a real headless Chrome (cookies round trip, tab eviction order). Linux with Xvfb/Chrome; SKIP elsewhere.
 
 ## Not yet (see ARCHITECTURE.md section 7-8)
 
-Cgroup limits (today: memory gate plus idle stop), cookie export/import, phone-tuned viewer (pinch zoom, IME composition,
-two-way clipboard on iOS/Android), TLS/ACME in the hub, JPEG tiles, WebRTC, desktop session type.
+Cgroup limits (today: memory gate plus idle stop), real iOS/Android device screenshots, TLS/ACME in the hub, JPEG tiles, WebRTC, desktop session type.
