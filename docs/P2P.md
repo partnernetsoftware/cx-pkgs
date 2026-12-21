@@ -16,7 +16,7 @@ depend on them. Interop target: a stock go-libp2p or rust-libp2p node, run in th
 | `lpnoise` | libp2p-noise: Noise_XX_25519_ChaChaPoly_SHA256 with signed static key payload | reuses crypto x25519, chacha20poly1305, sha256 |
 | `yamux` | yamux muxer | streams, windows, ping, go-away |
 | `maddr` | multiaddr text/binary | ip4 ip6 tcp udp dns p2p ws wss quic-v1 |
-| `kad` | kad-dht: routing table, FIND_NODE, PING over /ipfs/kad/1.0.0 | XOR on sha256(peer id), k=20 |
+| `kad` | kad-dht: routing table, FIND_NODE, PING, ADD/GET_PROVIDERS, PUT/GET_VALUE, iterative lookup over /ipfs/kad/1.0.0 | XOR on sha256(peer id), k=20 |
 | `host` | dial/listen over TCP, upgrade (mss -> noise -> mss -> yamux), protocol handlers | /ipfs/ping/1.0.0, /ipfs/id/1.0.0 |
 
 `pkgs/noise` (IK, BLAKE2s) is the WireGuard-style pinned-peer handshake used by cxlink direct links; libp2p needs XX
@@ -25,7 +25,7 @@ with SHA-256, so `lpnoise` is a separate module sharing the same primitives.
 ## Phases
 
 1. P1 (this branch): mf, maddr, pb, peerid, mss, lpnoise, yamux, host over TCP, identify + ping; interop check against go-libp2p.
-2. P2: multiaddr and Kademlia (FIND_NODE, PING) done and interoperating with go-libp2p-kad-dht; still to do: GET/PUT_VALUE and providers, iterative lookup, WebSocket transport (net.ws), identify push, AutoNAT.
+2. P2: multiaddr and Kademlia (FIND_NODE, PING, providers, values, iterative lookup) done and interoperating with go-libp2p-kad-dht; still to do: record validators/signatures, provider expiry, parallel lookups, WebSocket transport (net.ws), identify push, AutoNAT.
 3. P3: circuit relay v2 + DCUtR hole punching (pkgs/stun for address discovery), QUIC transport once cx has a UDP/TLS-QUIC base.
 4. P4: IPFS: CIDs/DAG-PB/UnixFS, block store (pkgs/kv), Bitswap 1.2, simple gateway.
 
