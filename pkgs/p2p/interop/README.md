@@ -1,10 +1,10 @@
 # libp2p interop (reference node: go-libp2p)
 
-`refnode/main.go` is a throwaway reference peer written against the public go-libp2p API (TCP + noise + yamux, ping, identify).
+`refnode/main.go.txt` (rename to main.go to build) is a throwaway reference peer written against the public go-libp2p API (TCP + noise + yamux, ping, identify).
 It is not built or shipped by this registry. Seed byte `B` gives the key `B, B+1, ... B+31`.
 
 ```sh
-mkdir /tmp/ref && cp pkgs/p2p/interop/refnode/main.go /tmp/ref && cd /tmp/ref
+mkdir /tmp/ref && cp pkgs/p2p/interop/refnode/main.go.txt /tmp/ref/main.go && cd /tmp/ref
 go mod init ref && go mod tidy && go build -o refnode .
 cx build pkgs/p2p/interop/p2pping.cx -o /tmp/p2pping
 
