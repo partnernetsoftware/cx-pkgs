@@ -34,6 +34,10 @@ extern int fchmod(int fd, int m);
 extern int fchown(int fd, int u, int g);
 static int cxu_fchmod(int fd, mode_t m) { return fchmod(fd, (int)m); }
 static int cxu_fchown(int fd, uid_t u, gid_t g) { return fchown(fd, (int)u, (int)g); }
+/* without the name os_unix.c would take PRAGMA fullfsync and sync no further than fsync does */
+#ifndef F_FULLFSYNC
+#define F_FULLFSYNC 51
+#endif
 #endif
 static int cxu_gettimeofday(struct timeval *t, void *zone) {
   struct timespec s;
