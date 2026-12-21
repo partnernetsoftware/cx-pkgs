@@ -77,6 +77,15 @@ Timeout or revoke -> `{status:expired}`; link dies on use-and-done, expiry or re
 (CDP stays connected; the lock is advisory but SDK helper `cxrb-wait` blocks on it). The system never
 types credentials and has no code path that sends input on behalf of a handoff.
 
+## 4a. Read-only by default, take over (owner 12-21)
+
+A link opens read-only. The worker runs two rfb servers on the same screen: the main one drops every
+key, pointer and clipboard message; a second one (`--rw-web-port`) takes input. The hub relays a link to the
+second one only after `POST /h/<token>/takeover` (handoff links only; view links get 403), which writes a
+`takeover` audit line (actor = link id, session, reason) and `takeover-open/close` with seconds when the
+connection starts and ends. The page's "Take over" button is only a convenience: the rule is enforced in the
+worker, not in the page. Tab eviction under memory pressure and idle hibernation: section 8, M2.
+
 ## 5. Mobile viewer requirements (page)
 
 Touch -> pointer (tap = click, long-press = right, one-finger drag = move/drag, two-finger drag = scroll,
