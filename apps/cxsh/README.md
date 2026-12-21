@@ -269,7 +269,7 @@ Known breaks, each with its plan (std or pkgs, base gaps go to the base team):
 | case | plan |
 |---|---|
 | `async-ignores-int-without-jc` | named pipes behind `mkfifo` and FIFO redirects (std `sy_mkfifo`, cxsh redirect open) |
-| `test-size-and-x`, `umask-applies`, `path-empty-is-cwd` | a mode layer: permission bits kept in an NTFS alternate data stream, read and written by `chmod`, `umask`, `test -x` |
+| `umask-applies` | the mode layer exists (bits in the NTFS stream `cxmode`, set by the `chmod` builtin, honoured by `test -x` and PATH lookup); files created by the shell and the system `ls -l` do not use it yet: needs a creation hook and an `ls` that reads the layer |
 | `test-owner-extension` | map the owner SID to uid/gid for `-O` and `-G` |
 | `tilde-user` | a POSIX user database view (`/etc/passwd`, `~root`) |
 | `command-pv-default-path` | a virtual `/usr/bin` namespace so `command -p -v sh` prints an absolute path |
