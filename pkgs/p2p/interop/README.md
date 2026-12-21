@@ -29,6 +29,16 @@ and answer /ipfs/ping/1.0.0 and /ipfs/id/1.0.0.
 ./refnode client 9 0 /ip4/127.0.0.1/tcp/4302/ws/p2p/<peer id>   # go dials cx over WebSocket: 3 pings + agent
 ```
 
+## AutoNAT
+
+```sh
+./refnode server 1 /ip4/127.0.0.1/tcp/4401 &    # refnode enables the AutoNAT service
+/tmp/p2pping autonat 127.0.0.1 4401 5           # AUTONAT rc=0 status=101
+```
+
+go-libp2p parses the cx request and answers with a well-formed DIAL_RESPONSE; status 101 (E_DIAL_REFUSED) is its policy for loopback and
+private addresses. The dial-back path itself is covered by `check-autonat` between two cx hosts.
+
 ## Kademlia (go-libp2p-kad-dht)
 
 ```sh
@@ -77,7 +87,7 @@ func main() {
 	priv, _ := crypto.UnmarshalEd25519PrivateKey(ed25519.NewKeyFromSeed(seed))
 	h, err := libp2p.New(libp2p.Identity(priv), libp2p.ListenAddrStrings(os.Args[3]),
 		libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport),
-		libp2p.Transport(tcp.NewTCPTransport), libp2p.Transport(websocket.New), libp2p.DisableRelay())
+		libp2p.Transport(tcp.NewTCPTransport), libp2p.Transport(websocket.New), libp2p.EnableNATService(), libp2p.DisableRelay())
 	if os.Args[1] == "client" {
 		h, err = libp2p.New(libp2p.Identity(priv), libp2p.NoListenAddrs, libp2p.Security(noise.ID, noise.New),
 			libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.Transport(tcp.NewTCPTransport), libp2p.Transport(websocket.New), libp2p.DisableRelay())
