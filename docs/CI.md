@@ -11,7 +11,7 @@ owner's account, so a red run on any branch, however temporary, lands in the own
 
 | Workflow | Runs on | Purpose |
 |---|---|---|
-| `ci.yml` | push to `main` and `lane/**`, every pull request, manual | std + apps on six targets, static gates, `ci-ok` |
+| `ci.yml` | push to `main` and `lane/**`, every pull request, manual | std + apps on six targets, static gates (with the backend split matrix), `ci-ok` |
 | `ci-rerun.yml` | after a failed CI run | one rerun when every failure is infra |
 | `tls-interop.yml` | push to `main` and `lane/**`, manual | TLS against pinned peers |
 | `ports-native.yml`, `px-windows.yml` | nightly; PR and `main` only when `compat.tsv`, `ports/**` or `apps/px/**` change | native port and px checks |
@@ -44,6 +44,22 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    runners stalls every other thread (12-18: open pull requests' CI and VM runs were
    cancelled in sweeps at 10:30, 10:37 and 10:44Z, while main's run was left alone). If
    runners are short, ask in the project chat instead.
+
+## Backend split matrix
+
+The static gates compile every module the root table resolves on the six targets with the default
+backend and with `--via-tape`, and compare the result with `facts/backend-split.tsv`. The tool is
+cx's own `tools/check-backend-split.cx`, fetched at the floor tag and checked against a sha256 in
+`ci.yml`; nothing of it is copied here.
+
+- A module that builds on one backend only, or on neither, must have a row. A both-backends row
+  starts with `class=by-design fail=compile-refusal` or
+  `class=gap owner=NAME expires=vX.Y.Z fail=compile-refusal`; an expired gap row fails.
+- A row whose module now builds on both backends fails as stale: delete it.
+- A module added, removed or moved must match `facts/backend-split-modules.tsv`. Regenerate it with
+  `cx -run <copy of the tool inside this tree> -- --list-modules > facts/backend-split-modules.tsv`.
+- When the floor moves, update `BACKEND_SPLIT_TOOL_SHA256` in `ci.yml` to the tool's sha256 at the
+  new tag.
 
 ## Generated files and merge conflicts
 
