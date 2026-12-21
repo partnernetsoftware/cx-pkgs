@@ -16,6 +16,7 @@
 #pragma cx use sys.fs
 #pragma cx use sys.net
 #pragma cx use sys.time
+#pragma cx use sys.poll
 #pragma cx use sys.syscall
 #pragma cx use crypto.ed25519sign
 #pragma cx use p2p.mf
@@ -41,6 +42,7 @@ typedef int (*lph_fn_t)(lph_conn_t *c, int sid, void *ctx);
 
 struct lph_conn_s {
     int fd, initiator, timeout_ms, closed, goaway;
+    lph_conn_t *outer; unsigned osid;                          /* tunnel: this connection rides on stream osid of `outer` (circuit relay) */
     int ws;                                                    /* 0 plain TCP, 1 WebSocket client, 2 WebSocket server */
     unsigned char wire[70000]; long wiren;                     /* WebSocket bytes from the socket, not yet decoded */
     lpn_t t;
@@ -55,9 +57,11 @@ struct lph_conn_s {
 
 /* ---------- raw socket I/O ---------- */
 static int lph_ws_pump(lph_conn_t *c, sy_deadline_t d);
+static int lph_tunnel_fill(lph_conn_t *c, sy_deadline_t d);
 
 static int lph_fill(lph_conn_t *c, long need, sy_deadline_t d) {
     while (c->rawn < need) {
+        if (c->outer) { int rc = lph_tunnel_fill(c, d); if (rc < 0) return rc; continue; }
         if (c->ws) { int rc = lph_ws_pump(c, d); if (rc < 0) return rc; continue; }
         {
             long r = sy_tcp_recv_until(c->fd, c->raw + c->rawn, (long)sizeof c->raw - c->rawn, d);
@@ -95,8 +99,11 @@ static int lph_ws_send(lph_conn_t *c, int op, const unsigned char *p, long n) {
     return lph_send_sock(c, f, h + n);
 }
 
+int lph_write(lph_conn_t *c, int sid, const void *p, long n);
+
 static int lph_send_raw(lph_conn_t *c, const void *p, long n) {
     const unsigned char *q = (const unsigned char *)p;
+    if (c->outer) return lph_write(c->outer, (int)c->osid, p, n);
     if (!c->ws) return lph_send_sock(c, p, n);
     while (n > 0) {
         long k = n > 60000 ? 60000 : n;
@@ -376,6 +383,24 @@ static int lph_pump(lph_conn_t *c, sy_deadline_t d) {
     return 0;
 }
 
+/* ---------- tunnels: a libp2p connection carried on a stream of another connection (circuit relay) ---------- */
+static int lph_pump(lph_conn_t *c, sy_deadline_t d);
+
+static int lph_tunnel_fill(lph_conn_t *c, sy_deadline_t d) {
+    lph_stream_t *s = lph_find(c->outer, c->osid);
+    long n;
+    if (!s) return -ECONNRESET;
+    if (s->rxn == 0) {
+        if (s->remote_fin || s->reset) return -ECONNRESET;
+        return lph_pump(c->outer, d);
+    }
+    n = s->rxn;
+    if (n > (long)sizeof c->raw - c->rawn) n = (long)sizeof c->raw - c->rawn;
+    memcpy(c->raw + c->rawn, s->rx, (size_t)n); c->rawn += n;
+    lph_consume(s, n); lph_ack_window(c->outer, s, n);
+    return 0;
+}
+
 /* ---------- connection setup ---------- */
 static int lph_expect_line(lph_conn_t *c, int secure, const char *want, sy_deadline_t d) {
     char line[160];
@@ -524,11 +549,13 @@ int lph_expect_peer(const lph_conn_t *c, const char *peer_text) {
     return strcmp(t, peer_text) == 0 ? 0 : -EACCES;
 }
 
+int lph_fin(lph_conn_t *c, int sid);
 void lph_close(lph_conn_t *c) {
     int i;
     if (!c) return;
     for (i = 0; i < LPH_MAXS; i++) if (c->s[i].used) lph_free_stream(&c->s[i]);
-    sy_close(c->fd);
+    if (c->outer) { lph_fin(c->outer, (int)c->osid); }
+    else sy_close(c->fd);
     free(c);
 }
 
@@ -716,4 +743,49 @@ int lph_peer_ip4(const lph_conn_t *c, char *ip, int cap) {
     if ((int)strlen(t) >= cap) return -ERANGE;
     strcpy(ip, t);
     return 0;
+}
+
+/* ---------- tunnels and multi-connection loops (used by p2p.relay) ---------- */
+static lph_conn_t *lph_tunnel_conn(lph_conn_t *outer, int sid, int initiator, const unsigned char seed[32], int timeout_ms) {
+    lph_conn_t *c = (lph_conn_t *)calloc(1, sizeof *c);
+    if (!c) return 0;
+    c->fd = -1; c->initiator = initiator; c->timeout_ms = timeout_ms; c->next_id = initiator ? 1 : 2;
+    c->outer = outer; c->osid = (unsigned)sid;
+    memcpy(c->seed, seed, 32);
+    cs_ed25519_pubkey(seed, c->pub);
+    lph_last_err = lph_handshake(c);
+    if (lph_last_err < 0) { free(c); return 0; }
+    return c;
+}
+
+/* initiator / responder of a libp2p connection carried on stream `sid` of `outer` (the circuit's end-to-end noise + yamux) */
+lph_conn_t *lph_dial_tunnel(lph_conn_t *outer, int sid, const unsigned char seed[32], int timeout_ms) { return lph_tunnel_conn(outer, sid, 1, seed, timeout_ms); }
+lph_conn_t *lph_accept_tunnel(lph_conn_t *outer, int sid, const unsigned char seed[32], int timeout_ms) { return lph_tunnel_conn(outer, sid, 0, seed, timeout_ms); }
+
+int lph_fd(const lph_conn_t *c) { return c->fd; }
+int lph_pending(const lph_conn_t *c) { return c->rawn > 0 || c->ptn > c->ptoff || c->wiren > 0; }
+int lph_goaway(const lph_conn_t *c) { return c->goaway || c->closed; }
+
+/* process at most one frame, waiting up to ms; 0 ok, -ETIMEDOUT nothing arrived, other -errno on a dead connection */
+int lph_step(lph_conn_t *c, long ms) { return lph_pump(c, sy_deadline_in(ms)); }
+
+/* 1 when the stream is gone or the remote half-closed and nothing is left to read */
+int lph_stream_done(lph_conn_t *c, int sid) {
+    lph_stream_t *s = lph_find(c, (unsigned)sid);
+    return !s || s->reset || (s->remote_fin && s->rxn == 0);
+}
+
+/* Wait up to ms until any of the n connections has something to process; returns the index of a ready one, -1 on timeout */
+int lph_wait_any(lph_conn_t **cs, int n, long ms) {
+    sy_pollfd_t pf[16];
+    int i, k = 0, map[16];
+    for (i = 0; i < n && i < 16; i++) {
+        if (lph_pending(cs[i])) return i;
+        if (cs[i]->outer) continue;
+        pf[k].fd = cs[i]->fd; pf[k].events = SY_POLLIN; pf[k].revents = 0; map[k] = i; k++;
+    }
+    if (k == 0) return -1;
+    if (sy_poll(pf, k, ms) <= 0) return -1;
+    for (i = 0; i < k; i++) if (pf[i].revents) return map[i];
+    return -1;
 }

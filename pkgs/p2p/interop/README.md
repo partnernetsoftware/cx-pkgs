@@ -129,3 +129,70 @@ func main() {
 	fmt.Println("AGENT", agent)
 }
 ```
+
+## Circuit relay v2
+`p2pping relayserve PORT SEED [SECS]` is a cx relay, `p2pping relayb IP PORT SEED` reserves on a relay and accepts one circuit,
+`p2pping relaya IP PORT SEED TARGET_PEERID` connects to B through the relay and runs identify + 3 pings end to end.
+
+Both directions were run against go-libp2p v0.55.0 (reference node below, `refrelay relay SEED LISTEN` / `refrelay dial SEED CIRCUITADDR`):
+- go relay service + cx B + cx A: RESERVE returns the go limits (128 KiB, 120 s), circuit connects, pings pass.
+- cx relay + cx B + go client dialing `/ip4/127.0.0.1/tcp/PORT/p2p/RELAYID/p2p-circuit/p2p/BID`: three pings pass.
+
+Reference source (go build, module go-libp2p v0.55.0, Go 1.24):
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	net "github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ma "github.com/multiformats/go-multiaddr"
+)
+
+func key(b int) crypto.PrivKey {
+	seed := make([]byte, 32)
+	for i := range seed { seed[i] = byte(b + i) }
+	k, _ := crypto.UnmarshalEd25519PrivateKey(ed25519.NewKeyFromSeed(seed))
+	return k
+}
+
+func main() {
+	b, _ := strconv.Atoi(os.Args[2])
+	opts := []libp2p.Option{libp2p.Identity(key(b)), libp2p.Security(noise.ID, noise.New),
+		libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.Transport(tcp.NewTCPTransport)}
+	if os.Args[1] == "relay" {
+		h, err := libp2p.New(append(opts, libp2p.ListenAddrStrings(os.Args[3]), libp2p.EnableRelayService(), libp2p.ForceReachabilityPublic())...)
+		if err != nil { panic(err) }
+		for _, a := range h.Addrs() { fmt.Println("ADDR", a, h.ID()) }
+		time.Sleep(90 * time.Second)
+		return
+	}
+	h, err := libp2p.New(append(opts, libp2p.NoListenAddrs, libp2p.EnableRelay())...)
+	if err != nil { panic(err) }
+	addr, _ := ma.NewMultiaddr(os.Args[3])
+	info, _ := peer.AddrInfoFromP2pAddr(addr)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ctx = net.WithAllowLimitedConn(ctx, "ping")
+	if err := h.Connect(ctx, *info); err != nil { fmt.Println("CONNECT FAIL", err); os.Exit(1) }
+	n := 0
+	for r := range ping.Ping(ctx, h, info.ID) {
+		if r.Error != nil { fmt.Println("PING FAIL", r.Error); os.Exit(1) }
+		fmt.Println("PING OK", r.RTT)
+		if n++; n == 3 { break }
+	}
+}
+```
