@@ -28,7 +28,7 @@ API list and link routes: header of [hub.cx](hub.cx). Sessions are `stopped` (pr
 `idle` (nobody connected) or `waiting-human`; the hub stops a session after `--idle-min` minutes (default 30) with
 no viewer and no CDP client, and refuses to start one when MemAvailable is under `--mem-reserve-mb` (default 2048).
 
-Automation: Playwright/Puppeteer `connectOverCDP(session.cdp)`; [examples/handoff-demo.ts](examples/handoff-demo.ts) (Bun) hits a
+Automation: Playwright/Puppeteer `connectOverCDP(session.cdp)`; [examples/handoff-demo.md](examples/handoff-demo.md) (Bun + Playwright) hits a
 login page, asks for a handoff, waits for the person, then scrapes.
 
 ## Checks

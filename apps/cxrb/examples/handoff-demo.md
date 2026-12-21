@@ -1,3 +1,8 @@
+# Example: handoff to a person, then scrape (Bun + Playwright, client side only)
+
+The repository allows only cx sources, so the example is a document. Save the block as `handoff-demo.ts` outside the tree; it was run against the hub end to end (handoff, person logs in through the viewer, task scrapes `members-only data: 42`).
+
+```ts
 // handoff-demo.ts -- an automation task that hands a login to a person, then scrapes.
 //
 //   bun add playwright            (client side only; the hub and the worker are cx)
@@ -64,3 +69,4 @@ console.log("scraped:", await page.locator("#data").innerText());
 await browser.close();
 await api("POST", `/api/sessions/${s.id}/stop`);
 site.stop();
+```
