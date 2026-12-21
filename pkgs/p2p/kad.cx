@@ -1,0 +1,199 @@
+/* p2p.kad -- Kademlia DHT routing and the /ipfs/kad/1.0.0 wire protocol (libp2p/specs kad-dht), FIND_NODE and PING only.
+ * Keys are SHA-256 of the peer ID bytes; distance is XOR; k = 20; one bucket per common-prefix length.
+ *
+ *   kad_init(&k, self_id, idlen)                local table for the node with this peer ID (bytes, e.g. 38 for Ed25519)
+ *   kad_add(&k, id, idlen, addr_bin, alen)      0 added/refreshed, -ENOSPC bucket full (a live entry is never evicted by a newcomer), -EINVAL self
+ *   kad_closest(&k, target_id, tlen, out_idx, max)  indexes into k.e sorted by XOR distance to sha256(target)
+ *   kad_serve(c, sid, &k)                       lph_handle callback: answers FIND_NODE (closest k peers) and PING
+ *   kad_find_node(c, &k, target_id, tlen, ids, max)  one query on an open connection; learned peers are added; returns peers found or -errno
+ * Messages: Message { type=1 (FIND_NODE=4, PING=5), key=2, closerPeers=8 { id=1, addrs=2, connection=3 } }, each prefixed by an unsigned varint. */
+#pragma cx module kad
+#pragma cx use mem.bytes
+#pragma cx use crypto.sha256
+#pragma cx use p2p.mf
+#pragma cx use p2p.pb
+#pragma cx use p2p.host
+
+enum { KAD_K = 20, KAD_MAX = 400, KAD_ID = 48, KAD_ADDR = 64, KAD_FIND_NODE = 4, KAD_PING = 5 };
+
+typedef struct { unsigned char id[KAD_ID], key[32], addr[KAD_ADDR]; int idlen, alen, cpl, used; } kad_entry_t;
+typedef struct { unsigned char self[KAD_ID], skey[32]; int slen; kad_entry_t e[KAD_MAX]; } kad_t;
+
+int kad_init(kad_t *k, const unsigned char *self, int slen) {
+    if (slen <= 0 || slen > KAD_ID) return -EINVAL;
+    memset(k, 0, sizeof *k);
+    memcpy(k->self, self, (size_t)slen); k->slen = slen;
+    return cs_sha256(self, slen, k->skey) == 0 ? 0 : -EINVAL;
+}
+
+static int kad_cpl(const unsigned char a[32], const unsigned char b[32]) {
+    int i, bit;
+    for (i = 0; i < 32; i++) {
+        unsigned char x = a[i] ^ b[i];
+        if (x) { for (bit = 0; bit < 8; bit++) if (x & (0x80 >> bit)) return i * 8 + bit; }
+    }
+    return 256;
+}
+
+static int kad_cmp(const unsigned char t[32], const unsigned char a[32], const unsigned char b[32]) {
+    int i;
+    for (i = 0; i < 32; i++) {
+        unsigned char da = a[i] ^ t[i], db = b[i] ^ t[i];
+        if (da != db) return da < db ? -1 : 1;
+    }
+    return 0;
+}
+
+int kad_add(kad_t *k, const unsigned char *id, int idlen, const unsigned char *addr, int alen) {
+    unsigned char key[32];
+    int i, cpl, inb = 0, free_i = -1;
+    if (idlen <= 0 || idlen > KAD_ID || alen < 0 || alen > KAD_ADDR) return -EINVAL;
+    if (idlen == k->slen && memcmp(id, k->self, (size_t)idlen) == 0) return -EINVAL;
+    cs_sha256(id, idlen, key);
+    cpl = kad_cpl(key, k->skey);
+    for (i = 0; i < KAD_MAX; i++) {
+        if (k->e[i].used) {
+            if (k->e[i].idlen == idlen && memcmp(k->e[i].id, id, (size_t)idlen) == 0) { memcpy(k->e[i].addr, addr, (size_t)alen); k->e[i].alen = alen; return 0; }
+            if (k->e[i].cpl == cpl) inb++;
+        } else if (free_i < 0) free_i = i;
+    }
+    if (inb >= KAD_K || free_i < 0) return -ENOSPC;
+    memset(&k->e[free_i], 0, sizeof k->e[free_i]);
+    memcpy(k->e[free_i].id, id, (size_t)idlen); k->e[free_i].idlen = idlen;
+    memcpy(k->e[free_i].key, key, 32); memcpy(k->e[free_i].addr, addr, (size_t)alen); k->e[free_i].alen = alen;
+    k->e[free_i].cpl = cpl; k->e[free_i].used = 1;
+    return 0;
+}
+
+int kad_count(const kad_t *k) {
+    int i, n = 0;
+    for (i = 0; i < KAD_MAX; i++) if (k->e[i].used) n++;
+    return n;
+}
+
+int kad_closest(const kad_t *k, const unsigned char *target, int tlen, int *out, int max) {
+    unsigned char tk[32];
+    int i, n = 0, j;
+    cs_sha256(target, tlen, tk);
+    for (i = 0; i < KAD_MAX; i++) {
+        if (!k->e[i].used) continue;
+        if (n < max) j = n++;
+        else if (kad_cmp(tk, k->e[i].key, k->e[out[max - 1]].key) < 0) j = max - 1;
+        else continue;
+        out[j] = i;
+        while (j > 0 && kad_cmp(tk, k->e[out[j]].key, k->e[out[j - 1]].key) < 0) { int t = out[j]; out[j] = out[j - 1]; out[j - 1] = t; j--; }
+    }
+    return n;
+}
+
+/* ---- wire ---- */
+static long kad_put_peer(const kad_entry_t *e, unsigned char *out, long cap) {
+    unsigned char p[160];
+    long n = pb_put_bytes(1, e->id, e->idlen, p, sizeof p), r;
+    if (e->alen) { r = pb_put_bytes(2, e->addr, e->alen, p + n, (long)sizeof p - n); if (r < 0) return r; n += r; }
+    r = pb_put_varint(3, 1, p + n, (long)sizeof p - n); if (r < 0) return r; n += r;   /* connected */
+    return pb_put_bytes(8, p, n, out, cap);
+}
+
+static long kad_build_find(const unsigned char *target, int tlen, unsigned char *out, long cap) {
+    long n = pb_put_varint(1, KAD_FIND_NODE, out, cap), r;
+    if (n < 0) return n;
+    r = pb_put_bytes(2, target, tlen, out + n, cap - n);
+    return r < 0 ? r : n + r;
+}
+
+/* parse a response: each closerPeers entry -> k table; ids copied to ids[i*KAD_ID] with lengths in lens[] when given */
+static int kad_parse_peers(kad_t *k, const unsigned char *m, long n, unsigned char *ids, int *lens, int max) {
+    int field, wire, found = 0;
+    unsigned long long v;
+    const unsigned char *p;
+    long len, used;
+    while ((used = pb_next(m, n, &field, &wire, &v, &p, &len)) > 0) {
+        m += used; n -= used;
+        if (field == 8 && wire == 2) {
+            int f2, w2, idl = 0, al = 0;
+            unsigned long long v2;
+            const unsigned char *p2, *pid = 0, *pa = 0;
+            long l2, u2, rest = len;
+            const unsigned char *q = p;
+            while ((u2 = pb_next(q, rest, &f2, &w2, &v2, &p2, &l2)) > 0) {
+                q += u2; rest -= u2;
+                if (f2 == 1 && w2 == 2) { pid = p2; idl = (int)l2; }
+                else if (f2 == 2 && w2 == 2 && !pa) { pa = p2; al = (int)l2; }
+            }
+            if (u2 < 0 || !pid || idl <= 0 || idl > KAD_ID) continue;
+            if (al > KAD_ADDR) al = 0;
+            if (k) kad_add(k, pid, idl, pa ? pa : pid, pa ? al : 0);
+            if (ids && found < max) { memcpy(ids + found * KAD_ID, pid, (size_t)idl); if (lens) lens[found] = idl; }
+            found++;
+        }
+    }
+    return used < 0 ? -EBADMSG : found;
+}
+
+int kad_serve(lph_conn_t *c, int sid, void *ctx) {
+    kad_t *k = (kad_t *)ctx;
+    const unsigned char *p;
+    long n = lph_peek(c, sid, &p), len;
+    unsigned long long l, type = 0, v;
+    unsigned char resp[4096];
+    unsigned char key[KAD_ID];
+    int kl = 0, kk, field, wire;
+    long used, rn;
+    const unsigned char *q, *body;
+    if (n <= 0) return 0;
+    kk = mf_uv_get(p, n, &l);
+    if (kk < 0) return 0;
+    if (l > 65000) { lph_skip(c, sid, n); return 0; }
+    if (n < kk + (long)l) return 0;
+    body = p + kk; rn = (long)l;
+    while ((used = pb_next(body, rn, &field, &wire, &v, &q, &len)) > 0) {
+        body += used; rn -= used;
+        if (field == 1 && wire == 0) type = v;
+        else if (field == 2 && wire == 2 && len <= KAD_ID) { memcpy(key, q, (size_t)len); kl = (int)len; }
+    }
+    if (type == KAD_PING) {
+        long m = pb_put_varint(1, KAD_PING, resp, sizeof resp);
+        lph_write_msg(c, sid, resp, m);
+    } else if (type == KAD_FIND_NODE && kl > 0) {
+        int idx[KAD_K], cnt, i;
+        long m = pb_put_varint(1, KAD_FIND_NODE, resp, sizeof resp), r;
+        cnt = kad_closest(k, key, kl, idx, KAD_K);
+        for (i = 0; i < cnt; i++) {
+            r = kad_put_peer(&k->e[idx[i]], resp + m, (long)sizeof resp - m);
+            if (r < 0) break;
+            m += r;
+        }
+        lph_write_msg(c, sid, resp, m);
+    } else {
+        lph_fin(c, sid);
+    }
+    lph_skip(c, sid, kk + (long)l);
+    return 1;
+}
+
+int kad_find_node(lph_conn_t *c, kad_t *k, const unsigned char *target, int tlen, unsigned char *ids, int *lens, int max) {
+    unsigned char req[120], resp[8192];
+    long n, rl;
+    int sid, rc;
+    sid = lph_open(c, "/ipfs/kad/1.0.0");
+    if (sid < 0) return sid;
+    n = kad_build_find(target, tlen, req, sizeof req);
+    if (n < 0) return (int)n;
+    if ((rc = lph_write_msg(c, sid, req, n)) < 0) return rc;
+    rl = lph_read_msg(c, sid, resp, sizeof resp);
+    lph_fin(c, sid); lph_release(c, sid);
+    if (rl <= 0) return rl == 0 ? -ECONNRESET : (int)rl;
+    return kad_parse_peers(k, resp, rl, ids, lens, max);
+}
+
+int kad_ping(lph_conn_t *c) {
+    unsigned char req[8], resp[64];
+    long n = pb_put_varint(1, KAD_PING, req, sizeof req), rl;
+    int sid = lph_open(c, "/ipfs/kad/1.0.0");
+    if (sid < 0) return sid;
+    lph_write_msg(c, sid, req, n);
+    rl = lph_read_msg(c, sid, resp, sizeof resp);
+    lph_fin(c, sid); lph_release(c, sid);
+    return rl > 0 ? 0 : (rl == 0 ? -ECONNRESET : (int)rl);
+}
