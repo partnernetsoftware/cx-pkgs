@@ -14,10 +14,14 @@ Node built-ins/npm, Python stdlib/PyPI, QuickJS core/modules, Bun built-ins).
 
 All library sources (`std/` and `pkgs/`) live in `cx-pkgs`, never in `cx`. Inside `cx.com`, only
 the compiler runtime and `std/libc/*` (embedded by `cx` `tools/gen-libc-embed.cx` from the
-  Note: on Windows with `TZ` unset, `std/libc/cx_time_fmt.cx` delegates system timezone lookup to `std/libc/cx_time_win.cx` (`UCRT _localtime64`), so epochs before 1970 (`t < 0`) or beyond UCRT's supported range return `NULL` (`localtime`/`localtime_r`/`ctime`) or `-1` (`mktime`), matching native MSVC/UCRT; when `TZ` is explicitly set, the shared calendar algorithm handles negative epochs unchanged.
 `std.lock.tsv`-pinned `cx-pkgs` checkout) are embedded; all other `std/` modules and `pkgs/` are
 compiled from source into programs that `#pragma cx use` them. A module carried alongside `cx.com`
 stays in its own layer and follows that layer's rules.
+
+On Windows with `TZ` unset, `std/libc/cx_time_fmt.cx` delegates system timezone lookup to
+`std/libc/cx_time_win.cx` (via UCRT `_localtime64`). Epochs before 1970 (`t < 0`) or beyond
+UCRT's `_localtime64` range return `NULL` (`localtime`/`localtime_r`/`ctime`) or `-1` (`mktime`).
+When `TZ` is explicitly set, the shared calendar algorithm handles negative epochs unchanged.
 
 What each layer may use (`cx-freeze-spec.md` F3/F4/F5/F6): `std/` may use the whole base surface
 (compiler built-ins, `std/libc`, implicit prelude). `pkgs/`, `ports/` and user code use only libc,
