@@ -25,23 +25,45 @@
 #endif
 
 /* A portable SQLite VFS over C stdio, for SQLITE_OS_OTHER=1 builds.
- * One process owns each database: locks are no-ops, sync is fflush. */
+ * A database file is locked from open to close: one writer, or any number of readers. The lock comes
+ * from the program (sqlite.amalg gives sys.posix's); a program that calls sqlite3_* without setting
+ * one must keep each database to one process. SQLite's own lock calls do nothing, and sync is fflush. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+extern unsigned int GetCurrentProcessId(void); /* kernel32; _getpid is in no DLL that Tape imports from */
+#define sf_pid (int)GetCurrentProcessId
+#else
+extern int getpid(void);
+#define sf_pid getpid
+#endif
+
+/* LOCK opens and locks PATH and returns a handle, SQLITE_BUSY negated when another holder has it, or
+ * another negative value; UNLOCK gives the handle back. */
+static int (*sf_lock_file)(const char *path, int write, int create);
+static void (*sf_unlock_file)(int handle);
+
+void cx_sqlite_set_lock(int (*lock)(const char *, int, int), void (*unlock)(int)) {
+  sf_lock_file = lock;
+  sf_unlock_file = unlock;
+}
 
 typedef struct {
   sqlite3_file base;
   FILE *fp;
   char *path;
   int del_on_close;
+  int locked, lock;
 } StdFile;
 
 static int sf_close(sqlite3_file *f) {
   StdFile *s = (StdFile *)f;
   if (s->fp) fclose(s->fp);
   s->fp = 0;
+  if (s->locked) sf_unlock_file(s->lock); /* after the last write has left stdio */
+  s->locked = 0;
   if (s->del_on_close && s->path) remove(s->path);
   sqlite3_free(s->path);
   s->path = 0;
@@ -122,7 +144,7 @@ static const sqlite3_io_methods sf_methods = {
 
 static int sv_temp_name(char *out, int n) {
   static unsigned counter;
-  return snprintf(out, (size_t)n, "sqlite-tmp-%u-%u", (unsigned)time(0), ++counter) < n;
+  return snprintf(out, (size_t)n, "sqlite-tmp-%d-%u-%u", sf_pid(), (unsigned)time(0), ++counter) < n;
 }
 
 static int sv_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *f, int flags, int *out) {
@@ -138,10 +160,27 @@ static int sv_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *f, int flag
   if (flags & SQLITE_OPEN_DELETEONCLOSE) s->del_on_close = 1;
   s->path = sqlite3_mprintf("%s", name);
   if (!s->path) return SQLITE_NOMEM;
+  if ((flags & SQLITE_OPEN_MAIN_DB) && sf_lock_file) {
+    /* Before fopen: the lock creates a missing file, so "w+b" cannot empty one that another process
+     * has just made. */
+    s->lock = sf_lock_file(name, (flags & SQLITE_OPEN_READWRITE) != 0, (flags & SQLITE_OPEN_CREATE) != 0);
+    if (s->lock < 0) {
+      sqlite3_free(s->path);
+      s->path = 0;
+      return s->lock == -SQLITE_BUSY ? SQLITE_BUSY : SQLITE_CANTOPEN;
+    }
+    s->locked = 1;
+  }
   s->fp = fopen(name, "r+b");
   if (!s->fp && (flags & SQLITE_OPEN_CREATE)) s->fp = fopen(name, "w+b");
   if (!s->fp && (flags & SQLITE_OPEN_READONLY)) s->fp = fopen(name, "rb");
-  if (!s->fp) { sqlite3_free(s->path); s->path = 0; return SQLITE_CANTOPEN; }
+  if (!s->fp) {
+    if (s->locked) sf_unlock_file(s->lock);
+    s->locked = 0;
+    sqlite3_free(s->path);
+    s->path = 0;
+    return SQLITE_CANTOPEN;
+  }
   if (out) *out = flags;
   s->base.pMethods = &sf_methods;
   return SQLITE_OK;

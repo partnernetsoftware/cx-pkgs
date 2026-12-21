@@ -1,5 +1,9 @@
 #pragma cx module amalg
 #pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.winbridge
 /* sqlite.amalg: the sq_* API of sqlite.db over a statically compiled SQLite, no library to install.
    The engine is pkgs/sqlite/amalg/sqlite-cx.c (the upstream amalgamation, verbatim, configured for cx,
    plus a portable stdio VFS); it is C, so the program names it on the command line:
@@ -13,7 +17,11 @@
    failure; sq_errcode(db) is the raw sqlite extended code and sq_errmsg(db) a string borrowed from the
    connection (valid until the next call on it). Text given to sq_bind_text is copied by sqlite
    (SQLITE_TRANSIENT). sq_col_text is borrowed until the next sq_step/sq_reset/sq_finalize.
-   Files are plain stdio files owned by one process: no locking between processes, no WAL. */
+   A connection locks its database file until sq_close: one read-write connection, or any number of
+   read-only ones, over all processes and within one. sq_open does not wait: it returns SQ_E_BUSY, and
+   sq_errmsg(0) is then "database is locked". The lock is flock (LockFileEx on Windows), which the
+   sqlite3 tool and libsqlite3 do not look at: do not let them use a file that a program has open.
+   No WAL. */
 enum {
     SQ_READONLY = 1, SQ_READWRITE = 2, SQ_CREATE = 4,
     SQ_INT = 1, SQ_FLOAT = 2, SQ_TEXT = 3, SQ_BLOB = 4, SQ_NULL = 5,
@@ -22,7 +30,7 @@ enum {
     SQ_E_SQL = -3,        /* SQL text rejected (syntax, unknown table or column) */
     SQ_E_CONSTRAINT = -4, /* UNIQUE / NOT NULL / CHECK / FK violated */
     SQ_E_READONLY = -5,   /* write on a read-only connection */
-    SQ_E_BUSY = -6,       /* locked by another connection */
+    SQ_E_BUSY = -6,       /* sq_open: another connection has the file */
     SQ_E_ARG = -7,        /* bad argument: null handle, bind index out of range, misuse */
     SQ_E_NOMEM = -8,
     SQ_E_OTHER = -9
@@ -53,6 +61,40 @@ static int sq_fail(sq_db *db) {
     return sq_class(db->last);
 }
 
+/* The lock for the engine's file layer, on a descriptor of its own. On Windows a locked range refuses
+   I/O through every other handle, the engine's included, so the lock is one byte far behind any data. */
+static int sq_lock_fd(int fd, int write) {
+#ifdef _WIN32
+    unsigned long long a[10], ov[4], fn = sy_win_sym("LockFileEx"), h = sy_win_fd_handle(fd);
+    int i = 0;
+    if (!fn || !h) return -ENOSYS;
+    while (i < 10) { a[i] = 0; i = i + 1; }
+    ov[0] = 0; ov[1] = 0; ov[3] = 0;
+    ov[2] = 0x4000000000000000ULL; /* Offset, OffsetHigh */
+    a[0] = h; a[1] = write ? 3 : 1; a[3] = 1; a[5] = (unsigned long long)ov; /* fail at once; 2: exclusive */
+    if (sy_win_hostcall(fn, a, 6) & 0xFFFFFFFFULL) return 0;
+    i = 0;
+    while (i < 10) { a[i] = 0; i = i + 1; }
+    return (sy_win_hostcall(sy_win_addr3(), a, 0) & 0xFFFFFFFFULL) == 33 ? -EAGAIN : -EIO; /* ERROR_LOCK_VIOLATION */
+#else
+    return sy_flock(fd, (write ? 2 : 1) | 4);
+#endif
+}
+
+static int sq_lock(const char *path, int write, int create) {
+    int fd = sy_open(path, write ? O_RDWR | (create ? O_CREAT : 0) : O_RDONLY, 0644), rc;
+    if (fd < 0) return -14; /* SQLITE_CANTOPEN */
+    sy_fd_cloexec(fd, 1);   /* a spawned child must not keep the lock (-ENOSYS on Windows) */
+    rc = sq_lock_fd(fd, write);
+    if (rc == 0) return fd;
+    sy_close(fd);
+    return rc == -EWOULDBLOCK || rc == -EAGAIN ? -5 : -14; /* SQLITE_BUSY */
+}
+
+static void sq_unlock(int fd) { sy_close(fd); }
+
+static int sq_open_rc; /* why the last sq_open failed, for sq_errmsg(0) */
+
 const char *sq_libversion(void) {
     extern const char *sqlite3_libversion(void);
     return sqlite3_libversion();
@@ -61,6 +103,7 @@ const char *sq_libversion(void) {
 int sq_open(const char *path, int flags, sq_db **out) {
     extern int sqlite3_open_v2(const char *name, void **db, int flags, const char *vfs);
     extern int sqlite3_close_v2(void *db);
+    extern void cx_sqlite_set_lock(int (*lock)(const char *, int, int), void (*unlock)(int));
     sq_db *db;
     void *h = 0;
     int rc;
@@ -68,11 +111,14 @@ int sq_open(const char *path, int flags, sq_db **out) {
     *out = 0;
     db = (sq_db *)mm_zalloc(sizeof(sq_db));
     if (!db) return SQ_E_NOMEM;
+    cx_sqlite_set_lock(sq_lock, sq_unlock);
     rc = sqlite3_open_v2(path, &h, flags, 0);
+    sq_open_rc = rc;
     if (rc != 0) {
         if (h) sqlite3_close_v2(h);
         mm_free(db);
-        return sq_class(rc) == SQ_E_NOMEM ? SQ_E_NOMEM : SQ_E_OPEN;
+        rc = sq_class(rc);
+        return rc == SQ_E_NOMEM || rc == SQ_E_BUSY ? rc : SQ_E_OPEN;
     }
     db->h = h;
     *out = db;
@@ -90,7 +136,8 @@ int sq_close(sq_db *db) {
 int sq_errcode(sq_db *db) { return db ? db->last : 0; }
 const char *sq_errmsg(sq_db *db) {
     extern const char *sqlite3_errmsg(void *db);
-    if (!db) return "sqlite: no connection";
+    extern const char *sqlite3_errstr(int rc);
+    if (!db) return sq_open_rc ? sqlite3_errstr(sq_open_rc) : "sqlite: no connection";
     return sqlite3_errmsg(db->h);
 }
 
