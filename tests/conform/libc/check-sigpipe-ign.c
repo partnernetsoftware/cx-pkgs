@@ -3,7 +3,8 @@
 #include <unistd.h>
 #include <signal.h>
 
-int main(void) {
+/* SIGPIPE ignored: a buffered stream accepts the byte, and fflush reports EPIPE. */
+static int step(void) {
     int p[2];
     FILE *f;
     signal(13, SIG_IGN);
@@ -14,6 +15,13 @@ int main(void) {
     if (fwrite("x", 1, 1, f) != 1) return 3;
     if (fflush(f) == 0) return 4;
     if (errno != EPIPE) return 5;
-    printf("PASS\tlibc-sigpipe-ign\n");
     return 0;
+}
+
+int main(void) {
+    int bad = step();
+    if (bad) fprintf(stderr, "libc-sigpipe-ign: failed at step %d\n", bad);
+    printf("%s\tlibc-sigpipe-ign.flush-epipe\n", bad ? "FAIL" : "PASS");
+    printf("libc-sigpipe-ign failed=%d\n", bad != 0);
+    return bad != 0;
 }
