@@ -42,17 +42,17 @@ umask 077; curl -H "Authorization: Bearer $T" :8480/api/sessions/ID/cookies > st
 curl -H "Authorization: Bearer $T" -X POST --data-binary @state.json :8480/api/sessions/ID/cookies
 curl -H "Authorization: Bearer $T" -X POST ':8480/api/sessions/ID/trim-tabs?keep=3'            # close least recently used tabs
 ```
-Clipboard: text pasted on the phone goes into Chrome; text copied in Chrome (Latin-1 only, an RFB limit) reaches the phone's Copy button within about a second.
+Clipboard: RFB's own clipboard message is Latin-1, so Chinese and other text use a UTF-8 side channel (`GET|POST /h/TOKEN/clip`, handoff links after Take over only, content never logged). Paste sends the phone's text (long non-Latin text via the clipboard then Ctrl+V); Copy brings Chrome's clipboard back, within about a second.
 Limits: `cxrb serve --mem-max-mb 3072 --pids-max 4096` puts every session in its own cgroup v2 group (memory.max, memory.high at 90%, no swap, pids.max) under the hub's group; the unit sets `Delegate=yes`. Without cgroup v2 the sessions run unlimited and the audit log says `cgroup-unavailable`.
 Keep state files out of git. Under memory pressure the idle reaper closes one least-recently-used tab per pass (never the last).
 
-TLS, your own domain and a reverse tunnel (no third-party service): [DEPLOY.md](DEPLOY.md).
+First time on a real phone: [TRY-ON-PHONE.md](TRY-ON-PHONE.md) (`cxrb demo` prints one test link). TLS, your own domain, a reverse tunnel and the built-in ACME client `cxrb-acme` (no third-party service): [DEPLOY.md](DEPLOY.md).
 
 ## Checks
 
 `cx apps/cxrb/tests/check-worker.cx --` (14 cases, real Xvfb) and `check-hub.cx` (40 cases: tokens, roles, sessions,
-view link and relayed viewer, handoff rules, long poll, done, 410, cancel, audit, stop). `check-page.cx` keeps page.cx in sync with its source; `check-cdp.cx` drives a real headless Chrome (cookies round trip, tab eviction order). Linux with Xvfb/Chrome; SKIP elsewhere.
+view link and relayed viewer, handoff rules, long poll, done, 410, cancel, audit, stop). `check-page.cx` keeps page.cx in sync with its source; `check-acme.cx` runs `cxrb-acme` against a local mock CA; `check-cdp.cx` drives a real headless Chrome (cookies round trip, tab eviction order). Linux with Xvfb/Chrome; SKIP elsewhere.
 
 ## Not yet (see ARCHITECTURE.md section 7-8)
 
-Built-in ACME (`cxrb acme`; today bring PEM files), real iOS/Android device screenshots, JPEG tiles, WebRTC, desktop session type.
+Real iOS/Android device screenshots, JPEG tiles, WebRTC, desktop session type.
