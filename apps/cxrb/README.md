@@ -1,22 +1,42 @@
-# cxrb: own remote browser (work in progress)
+# cxrb: own remote browser (first version)
 
-Design: [ARCHITECTURE.md](ARCHITECTURE.md). Status: M1 part 1, the session worker.
+A real headed Chrome on a virtual display with a persistent profile, driven by a person from any
+browser (phone included) and by automation over CDP, with handoff links, tokens and an audit log. All
+cx code (this repo's `rfb`, `gui.x11`, `net.httpd`, `http.httpc`); the only external programs are Xvfb
+and Google Chrome. Design, security model and gap list: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-`worker.cx` runs one session: Xvfb, a headed Chrome with a persistent profile and DevTools on
-127.0.0.1 only, and `rfb.rfb` serving the screen (RFB + browser viewer page over WebSocket on a
-loopback port). Keys, pointer, Unicode characters and clipboard from the viewer are injected into the
-X display. The worker leads its own process group; `kill -TERM -<pid>` stops Xvfb, Chrome and the worker.
+## Install (Ubuntu 22.04, root, systemd)
 
 ```
+cx apps/cxrb/hub.cx    -o cxrb
 cx apps/cxrb/worker.cx -o cxrb-worker
-./cxrb-worker --display 101 --web-port 5801 --cdp-port 9401 --profile ~/.cxrb/s1/profile \
-              --size 1280x800 --ready /tmp/s1.ready --url about:blank
-# viewer: http://127.0.0.1:5801/   CDP: http://127.0.0.1:9401 (Playwright connectOverCDP)
+sudo ./cxrb install --worker ./cxrb-worker       # user cxrb, /usr/local/bin, /var/lib/cxrb, systemd unit; prints the admin token once
 ```
+Needs `Xvfb` and `google-chrome` (apt `xvfb`, Chrome's own .deb). The hub listens on 127.0.0.1:8480;
+put the company gateway or a reverse tunnel in front for the public address and start the hub with
+`--public-url https://rb.example.com` so handoff links carry it, and `--notify-url URL` (a webhook that
+gets `{"text","reason","url"}`) to push links to people. `cxrb install --dry-run` prints the unit.
 
-Check: `cx apps/cxrb/tests/check-worker.cx --` (Linux with Xvfb; no Chrome needed, uses `--no-browser`).
-Hand-tested here with Google Chrome 158 under Xvfb: viewer page connected, typing through the viewer
-reached a page input, Playwright `connectOverCDP` attached to the same browser.
+## Use
 
-Next (M1 part 2): the hub `cxrb serve` (session table, HTTP API, auth, audit, handoff tokens,
-authenticated relay to each worker, idle reaper, memory gate), systemd install, cookie export.
+```
+cxrb token alice operator                       # more tokens; roles: admin | operator | viewer
+curl -H "Authorization: Bearer $T" -X POST -d '{"name":"shop","url":"https://example.com"}' :8480/api/sessions
+curl -H "Authorization: Bearer $T" -X POST :8480/api/sessions/ID/start       # -> state running, cdp http://127.0.0.1:93xx
+```
+API list and link routes: header of [hub.cx](hub.cx). Sessions are `stopped` (profile on disk only), `running`,
+`idle` (nobody connected) or `waiting-human`; the hub stops a session after `--idle-min` minutes (default 30) with
+no viewer and no CDP client, and refuses to start one when MemAvailable is under `--mem-reserve-mb` (default 2048).
+
+Automation: Playwright/Puppeteer `connectOverCDP(session.cdp)`; [examples/handoff-demo.md](examples/handoff-demo.md) (Bun + Playwright) hits a
+login page, asks for a handoff, waits for the person, then scrapes.
+
+## Checks
+
+`cx apps/cxrb/tests/check-worker.cx --` (14 cases, real Xvfb) and `check-hub.cx` (40 cases: tokens, roles, sessions,
+view link and relayed viewer, handoff rules, long poll, done, 410, cancel, audit, stop). Linux with Xvfb; SKIP elsewhere.
+
+## Not yet (see ARCHITECTURE.md section 7-8)
+
+Cgroup limits (today: memory gate plus idle stop), cookie export/import, phone-tuned viewer (pinch zoom, IME composition,
+two-way clipboard on iOS/Android), TLS/ACME in the hub, JPEG tiles, WebRTC, desktop session type.
