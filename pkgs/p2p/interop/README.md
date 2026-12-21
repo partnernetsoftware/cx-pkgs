@@ -1,10 +1,10 @@
 # libp2p interop (reference node: go-libp2p)
 
-`refnode/main.go.txt` (rename to main.go to build) is a throwaway reference peer written against the public go-libp2p API (TCP + noise + yamux, ping, identify).
+The reference peer below (save as `main.go`) is a throwaway reference peer written against the public go-libp2p API (TCP + noise + yamux, ping, identify).
 It is not built or shipped by this registry. Seed byte `B` gives the key `B, B+1, ... B+31`.
 
 ```sh
-mkdir /tmp/ref && cp pkgs/p2p/interop/refnode/main.go.txt /tmp/ref/main.go && cd /tmp/ref
+mkdir /tmp/ref && cd /tmp/ref      # save the source below as main.go here
 go mod init ref && go mod tidy && go build -o refnode .
 cx build pkgs/p2p/interop/p2pping.cx -o /tmp/p2pping
 
@@ -19,3 +19,78 @@ cx build pkgs/p2p/interop/p2pping.cx -o /tmp/p2pping
 
 Verified 2026-12-21 (cx 0.5.147, go-libp2p latest): both directions negotiate multistream-select, /noise, /yamux/1.0.0,
 and answer /ipfs/ping/1.0.0 and /ipfs/id/1.0.0.
+
+## refnode source
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ma "github.com/multiformats/go-multiaddr"
+)
+
+func main() {
+	seed := make([]byte, 32)
+	b, _ := strconv.Atoi(os.Args[2])
+	for i := range seed {
+		seed[i] = byte(b + i)
+	}
+	priv, _ := crypto.UnmarshalEd25519PrivateKey(ed25519.NewKeyFromSeed(seed))
+	h, err := libp2p.New(libp2p.Identity(priv), libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/"+os.Args[3]),
+		libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport),
+		libp2p.Transport(tcp.NewTCPTransport), libp2p.DisableRelay())
+	if os.Args[1] == "client" {
+		h, err = libp2p.New(libp2p.Identity(priv), libp2p.NoListenAddrs, libp2p.Security(noise.ID, noise.New),
+			libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.Transport(tcp.NewTCPTransport), libp2p.DisableRelay())
+	}
+	if err != nil {
+		panic(err)
+	}
+	if os.Args[1] == "server" {
+		for _, a := range h.Addrs() {
+			fmt.Println("ADDR", a, h.ID())
+		}
+		time.Sleep(60 * time.Second)
+		return
+	}
+	// client: dial os.Args[4] (multiaddr incl /p2p/id), ping 3 times, identify
+	addr, _ := ma.NewMultiaddr(os.Args[4])
+	info, err := peer.AddrInfoFromP2pAddr(addr)
+	if err != nil {
+		panic(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := h.Connect(ctx, *info); err != nil {
+		fmt.Println("CONNECT FAIL", err)
+		os.Exit(1)
+	}
+	n := 0
+	for r := range ping.Ping(ctx, h, info.ID) {
+		if r.Error != nil {
+			fmt.Println("PING FAIL", r.Error)
+			os.Exit(1)
+		}
+		fmt.Println("PING OK", r.RTT)
+		if n++; n == 3 {
+			break
+		}
+	}
+	agent, _ := h.Peerstore().Get(info.ID, "AgentVersion")
+	fmt.Println("AGENT", agent)
+}
+```
