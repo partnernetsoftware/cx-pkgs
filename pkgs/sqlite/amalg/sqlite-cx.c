@@ -33,8 +33,8 @@
 #include <string.h>
 #include <time.h>
 #ifdef _WIN32
-extern int _getpid(void);
-#define sf_pid _getpid
+extern unsigned int GetCurrentProcessId(void); /* kernel32; _getpid is in no DLL that Tape imports from */
+#define sf_pid (int)GetCurrentProcessId
 #else
 extern int getpid(void);
 #define sf_pid getpid
