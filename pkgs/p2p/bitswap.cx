@@ -1,0 +1,245 @@
+/* p2p.bitswap -- Bitswap 1.2.0 (/ipfs/bitswap/1.2.0, ipfs/specs BITSWAP.md): block exchange, both roles on one connection.
+ *
+ *   bs_init(&b, get, gctx)        b serves blocks out of get(gctx, cid, cidlen, &blk, &len) (0 when present) and caches what it fetches
+ *   bs_attach(c, &b)              register the protocol handler on c: answers wants (BLOCK -> payload, HAVE -> presence, DONT_HAVE when asked)
+ *                                 and records blocks / presences that arrive
+ *   bs_fetch(c, &b, cid, cidlen, &blk, &len, ms)   want one block; 0 and the verified block, -ENOENT on DONT_HAVE, -ETIMEDOUT
+ *   bs_get(ctx, cid, cidlen, &blk, &len)           ufs_get_fn adapter (ctx = bs_conn_t) so ufs_read_file can walk a remote DAG
+ *   bs_free(&b)
+ * Messages are varint-length-prefixed protobufs: Message { wantlist=1 { entries=1 { block=1, priority=2, cancel=3, wantType=4, sendDontHave=5 },
+ * full=2 }, blocks=2 (1.0.0, ignored), payload=3 { prefix=1, data=2 }, blockPresences=4 { cid=1, type=2 }, pendingBytes=5 }. Each side sends on a stream it opened itself.
+ * Blocks larger than the yamux window arrive over several frames: the handler reassembles them while consuming, so the window keeps moving.
+ * Every received block is hashed and matched against what was asked for; unsolicited blocks are dropped. */
+#pragma cx module bitswap
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+#pragma cx use crypto.sha256
+#pragma cx use p2p.mf
+#pragma cx use p2p.pb
+#pragma cx use p2p.host
+#pragma cx use p2p.unixfs
+
+enum { BS_MAXMSG = 4 * 1024 * 1024, BS_STREAMS = 4, BS_PENDING = 0, BS_GOT = 1, BS_DONT = 2, BS_HAVE = 3 };
+
+typedef struct { unsigned char cid[40]; int cl; int state; unsigned char *data; long dn; } bs_ent_t;
+typedef struct { int sid; unsigned char *buf; long need, have; unsigned char hdr[10]; int hn; } bs_rx_t;
+typedef struct {
+    ufs_get_fn get; void *gctx;
+    bs_ent_t *ent; int nent, cap;          /* wants in flight and the blocks cached from earlier fetches */
+    bs_rx_t rx[BS_STREAMS];
+    int out;                                /* our outbound stream, -1 until first use */
+    long sent, recv_blocks;
+} bs_t;
+typedef struct { lph_conn_t *c; bs_t *b; long ms; } bs_conn_t;
+
+void bs_init(bs_t *b, ufs_get_fn get, void *gctx) { memset(b, 0, sizeof *b); b->get = get; b->gctx = gctx; b->out = -1; }
+void bs_free(bs_t *b) {
+    int i;
+    for (i = 0; i < b->nent; i++) free(b->ent[i].data);
+    for (i = 0; i < BS_STREAMS; i++) free(b->rx[i].buf);
+    free(b->ent);
+    memset(b, 0, sizeof *b);
+}
+
+static bs_ent_t *bs_find(bs_t *b, const unsigned char *cid, int cl) {
+    int i;
+    for (i = 0; i < b->nent; i++) if (b->ent[i].cl == cl && memcmp(b->ent[i].cid, cid, (size_t)cl) == 0) return &b->ent[i];
+    return 0;
+}
+static bs_ent_t *bs_add(bs_t *b, const unsigned char *cid, int cl) {
+    bs_ent_t *e;
+    if (cl > 40) return 0;
+    if (b->nent == b->cap) {
+        int nc = b->cap ? b->cap * 2 : 16;
+        bs_ent_t *n = (bs_ent_t *)realloc(b->ent, (size_t)nc * sizeof *n);
+        if (!n) return 0;
+        b->ent = n; b->cap = nc;
+    }
+    e = &b->ent[b->nent++];
+    memset(e, 0, sizeof *e); memcpy(e->cid, cid, (size_t)cl); e->cl = cl;
+    return e;
+}
+
+/* write one length-prefixed message of any size */
+static int bs_send(lph_conn_t *c, bs_t *b, const unsigned char *m, long n) {
+    unsigned char h[10]; int k = mf_uv_put((unsigned long long)n, h);
+    if (b->out < 0) { b->out = lph_open(c, "/ipfs/bitswap/1.2.0"); if (b->out < 0) { int e = b->out; b->out = -1; return e; } }
+    if (lph_write(c, b->out, h, k) < 0) return -EIO;
+    if (n > 0 && lph_write(c, b->out, m, n) < 0) return -EIO;
+    b->sent += n;
+    return 0;
+}
+
+static int bs_prefix_of(const unsigned char *cid, int cl, unsigned char *out) {
+    if (cl == 34) { out[0] = 0; out[1] = MF_DAG_PB; out[2] = 0x12; out[3] = 0x20; return 4; }
+    /* v1: version, codec, then the multihash code and length bytes */
+    { int n = 0, k; unsigned long long v;
+      k = mf_uv_get(cid, cl, &v); memcpy(out + n, cid, (size_t)k); n += k;
+      { int k2 = mf_uv_get(cid + k, cl - k, &v); memcpy(out + n, cid + k, (size_t)k2); n += k2; k += k2; }
+      { int k3 = mf_uv_get(cid + k, cl - k, &v); memcpy(out + n, cid + k, (size_t)k3); n += k3; k += k3; }
+      { int k4 = mf_uv_get(cid + k, cl - k, &v); memcpy(out + n, cid + k, (size_t)k4); n += k4; }
+      return n; }
+}
+
+/* process one complete message */
+static void bs_message(lph_conn_t *c, bs_t *b, const unsigned char *m, long mn) {
+    int f, w; unsigned long long v; const unsigned char *q; long len, u;
+    unsigned char *reply = 0; long rn = 0, rcap = 0;
+    const unsigned char *p = m; long left = mn;
+    while ((u = pb_next(p, left, &f, &w, &v, &q, &len)) > 0) {
+        p += u; left -= u;
+        if (f == 1 && w == 2) {                                 /* wantlist */
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 2) {                       /* entry */
+                    int f3, w3; unsigned long long v3; const unsigned char *q3, *s = q2, *cid = 0; long l3, u3, ls = l2, cl = 0;
+                    unsigned long long cancel = 0, wt = 0, sdh = 0;
+                    while ((u3 = pb_next(s, ls, &f3, &w3, &v3, &q3, &l3)) > 0) {
+                        s += u3; ls -= u3;
+                        if (f3 == 1 && w3 == 2) { cid = q3; cl = l3; }
+                        else if (f3 == 3 && w3 == 0) cancel = v3;
+                        else if (f3 == 4 && w3 == 0) wt = v3;
+                        else if (f3 == 5 && w3 == 0) sdh = v3;
+                    }
+                    if (cid && !cancel && cl > 0 && cl <= 40) {
+                        const unsigned char *blk; long bl; unsigned char one[300]; long on = 0;
+                        int have = b->get && b->get(b->gctx, cid, (int)cl, &blk, &bl) == 0;
+                        if (have && wt == 0 && bl <= BS_MAXMSG - 1024) {          /* want-block: payload { prefix, data } */
+                            unsigned char pre[16]; int pn = bs_prefix_of(cid, (int)cl, pre);
+                            long need = pn + bl + 32, k, bm;
+                            unsigned char *np, *tmp = (unsigned char *)malloc((size_t)need);
+                            if (!tmp) continue;
+                            bm = pb_put_bytes(1, pre, pn, tmp, need);
+                            bm += pb_put_bytes(2, blk, bl, tmp + bm, need - bm);
+                            if (rn + bm + 16 > rcap) { rcap = rn + bm + 4096; np = (unsigned char *)realloc(reply, (size_t)rcap); if (!np) { free(tmp); continue; } reply = np; }
+                            k = pb_put_bytes(3, tmp, bm, reply + rn, rcap - rn);
+                            free(tmp);
+                            rn += k;
+                        } else if (have || sdh) {                                   /* presence */
+                            long pn2 = pb_put_bytes(1, cid, cl, one, sizeof one);
+                            if (!have) pn2 += pb_put_varint(2, 1, one + pn2, (long)sizeof one - pn2);
+                            on = pb_put_bytes(4, one, pn2, one + 100, 150);
+                            if (rn + on > rcap) { unsigned char *np; rcap = rn + on + 4096; np = (unsigned char *)realloc(reply, (size_t)rcap); if (!np) continue; reply = np; }
+                            memcpy(reply + rn, one + 100, (size_t)on); rn += on;
+                        }
+                    }
+                }
+            }
+        } else if (f == 3 && w == 2) {                          /* payload block */
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q, *pre = 0, *data = 0; long l2, u2, lf = len, prel = 0, dl = 0;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 2) { pre = q2; prel = l2; } else if (f2 == 2 && w2 == 2) { data = q2; dl = l2; }
+            }
+            if (pre && data) {
+                unsigned long long ver, codec, mht, mhl; int k = 0, k1;
+                unsigned char cid[40]; int cl;
+                if ((k1 = mf_uv_get(pre, prel, &ver)) > 0 && (k = k1, (k1 = mf_uv_get(pre + k, prel - k, &codec)) > 0) && (k += k1, (k1 = mf_uv_get(pre + k, prel - k, &mht)) > 0)
+                    && (k += k1, (k1 = mf_uv_get(pre + k, prel - k, &mhl)) > 0) && mht == MF_SHA2_256 && mhl == 32) {
+                    unsigned char mh[34];
+                    mf_mh_sha256(data, dl, mh);
+                    if (ver == 0) { memcpy(cid, mh, 34); cl = 34; } else { cl = mf_uv_put(ver, cid); cl += mf_uv_put(codec, cid + cl); memcpy(cid + cl, mh, 34); cl += 34; }
+                    { bs_ent_t *e = bs_find(b, cid, cl);
+                      if (e && e->state == BS_PENDING) { e->data = (unsigned char *)malloc((size_t)(dl > 0 ? dl : 1)); if (e->data) { memcpy(e->data, data, (size_t)dl); e->dn = dl; e->state = BS_GOT; b->recv_blocks++; } } }
+                }
+            }
+        } else if (f == 4 && w == 2) {                          /* presence */
+            int f2, w2; unsigned long long v2, type = 0; const unsigned char *q2, *r = q, *cid = 0; long l2, u2, lf = len, cl = 0;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 2) { cid = q2; cl = l2; } else if (f2 == 2 && w2 == 0) type = v2;
+            }
+            if (cid) { bs_ent_t *e = bs_find(b, cid, (int)cl); if (e && e->state == BS_PENDING) e->state = type == 1 ? BS_DONT : BS_HAVE; }
+        }
+    }
+    if (rn > 0) bs_send(c, b, reply, rn);
+    free(reply);
+}
+
+static bs_rx_t *bs_rx_for(bs_t *b, int sid) {
+    int i, fr = -1;
+    for (i = 0; i < BS_STREAMS; i++) { if (b->rx[i].sid == sid && (b->rx[i].need || b->rx[i].hn || b->rx[i].buf)) return &b->rx[i]; if (fr < 0 && !b->rx[i].buf && !b->rx[i].hn) fr = i; }
+    if (fr < 0) return 0;
+    memset(&b->rx[fr], 0, sizeof b->rx[fr]); b->rx[fr].sid = sid;
+    return &b->rx[fr];
+}
+
+/* protocol handler: consume whatever has arrived on this stream, assembling messages incrementally so the flow-control window keeps moving */
+static int bs_handler(lph_conn_t *c, int sid, void *vb) {
+    bs_t *b = (bs_t *)vb;
+    const unsigned char *p;
+    long n = lph_peek(c, sid, &p);
+    bs_rx_t *r;
+    long used = 0;
+    if (n <= 0) return 0;
+    r = bs_rx_for(b, sid);
+    if (!r) { lph_skip(c, sid, n); return 0; }
+    while (used < n) {
+        if (!r->buf) {                                           /* reading the length varint */
+            unsigned long long l;
+            while (used < n && r->hn < 10) {
+                r->hdr[r->hn++] = p[used++];
+                if (!(r->hdr[r->hn - 1] & 0x80)) break;
+            }
+            if (r->hn == 0 || (r->hdr[r->hn - 1] & 0x80)) break;
+            if (mf_uv_get(r->hdr, r->hn, &l) < 0 || l > (unsigned long long)BS_MAXMSG) { lph_skip(c, sid, n); memset(r, 0, sizeof *r); return 0; }
+            r->need = (long)l; r->have = 0; r->hn = 0;
+            if (r->need == 0) { memset(r, 0, sizeof *r); continue; }
+            r->buf = (unsigned char *)malloc((size_t)r->need);
+            if (!r->buf) { lph_skip(c, sid, n); memset(r, 0, sizeof *r); return 0; }
+        } else {
+            long k = r->need - r->have < n - used ? r->need - r->have : n - used;
+            memcpy(r->buf + r->have, p + used, (size_t)k); r->have += k; used += k;
+            if (r->have == r->need) {
+                unsigned char *m = r->buf; long mn = r->need;
+                memset(r, 0, sizeof *r);                          /* free the slot before processing: handling may pump this connection again */
+                lph_skip(c, sid, used); n = lph_peek(c, sid, &p); used = 0;   /* ack what we have taken, then process */
+                bs_message(c, b, m, mn);
+                free(m);
+                n = lph_peek(c, sid, &p);
+                r = bs_rx_for(b, sid);
+                if (!r) return 0;
+                if (n <= 0) return 0;
+            }
+        }
+    }
+    if (used > 0) lph_skip(c, sid, used);
+    return 0;
+}
+
+int bs_attach(lph_conn_t *c, bs_t *b) { return lph_handle(c, "/ipfs/bitswap/1.2.0", bs_handler, b); }
+
+int bs_fetch(lph_conn_t *c, bs_t *b, const unsigned char *cid, int cl, const unsigned char **blk, long *len, long ms) {
+    bs_ent_t *e = bs_find(b, cid, cl);
+    long end = sy_now_ms() + ms;
+    if (e && e->state == BS_GOT) { *blk = e->data; *len = e->dn; return 0; }
+    if (!e) e = bs_add(b, cid, cl);
+    if (!e) return -ENOMEM;
+    if (e->state != BS_PENDING) e->state = BS_PENDING;
+    {   /* Message { wantlist { entries { block, priority=1, wantType=BLOCK, sendDontHave } } } */
+        unsigned char ent[100], wl[120], m[140]; long en, wn, mn;
+        en = pb_put_bytes(1, cid, cl, ent, sizeof ent);
+        en += pb_put_varint(2, 1, ent + en, (long)sizeof ent - en);
+        en += pb_put_varint(5, 1, ent + en, (long)sizeof ent - en);
+        wn = pb_put_bytes(1, ent, en, wl, sizeof wl);
+        mn = pb_put_bytes(1, wl, wn, m, sizeof m);
+        { int rc = bs_send(c, b, m, mn); if (rc < 0) return rc; }
+    }
+    for (;;) {
+        long left;
+        int rc;
+        e = bs_find(b, cid, cl);                                 /* the table may have been reallocated while pumping */
+        if (e->state == BS_GOT) { *blk = e->data; *len = e->dn; return 0; }
+        if (e->state == BS_DONT) return -ENOENT;
+        left = end - sy_now_ms();
+        if (left <= 0) return -ETIMEDOUT;
+        rc = lph_step(c, left > 100 ? 100 : left);
+        if (rc < 0 && rc != -ETIMEDOUT) return rc;
+    }
+}
+
+int bs_get(void *vctx, const unsigned char *cid, int cidlen, const unsigned char **blk, long *len) {
+    bs_conn_t *bc = (bs_conn_t *)vctx;
+    return bs_fetch(bc->c, bc->b, cid, cidlen, blk, len, bc->ms) == 0 ? 0 : -1;
+}

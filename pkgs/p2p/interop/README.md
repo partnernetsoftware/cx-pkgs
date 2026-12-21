@@ -196,3 +196,139 @@ func main() {
 	}
 }
 ```
+
+## Bitswap 1.2.0
+`p2pping bsserve PORT SEED SIZE CHUNK VER` holds the test file (byte i = (i*7+3) % 251) as a UnixFS DAG and serves it; `p2pping bsfetch IP PORT SEED ROOTCID SIZE`
+fetches it by CID over Bitswap, re-hashing every block, and compares. The go side is `bsgo serve|fetch` below (boxo v0.43.0, which needs Go 1.26; run
+`go mod tidy` after `go get github.com/ipfs/boxo`). Run in both directions with 1 000 000 bytes in 262144-byte chunks (CIDv0, 5 blocks, each larger than
+the yamux window) and 700 000 bytes in 100000-byte chunks (CIDv1, 8 blocks): the file arrives intact each way and the root CID equals the one boxo computes.
+
+```go
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/ipfs/boxo/bitswap"
+	bsnet "github.com/ipfs/boxo/bitswap/network/bsnet"
+	"github.com/ipfs/boxo/blockservice"
+	"github.com/ipfs/boxo/blockstore"
+	chunker "github.com/ipfs/boxo/chunker"
+	"github.com/ipfs/boxo/ipld/merkledag"
+	"github.com/ipfs/boxo/ipld/unixfs/importer/balanced"
+	h "github.com/ipfs/boxo/ipld/unixfs/importer/helpers"
+	uio "github.com/ipfs/boxo/ipld/unixfs/io"
+	"github.com/ipfs/go-cid"
+	ds "github.com/ipfs/go-datastore"
+	dssync "github.com/ipfs/go-datastore/sync"
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ma "github.com/multiformats/go-multiaddr"
+	mh "github.com/multiformats/go-multihash"
+)
+
+func key(b int) crypto.PrivKey {
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(b + i)
+	}
+	k, _ := crypto.UnmarshalEd25519PrivateKey(ed25519.NewKeyFromSeed(seed))
+	return k
+}
+
+type nodisc struct{}
+
+func (nodisc) FindProvidersAsync(ctx context.Context, c cid.Cid, n int) <-chan peer.AddrInfo {
+	ch := make(chan peer.AddrInfo)
+	close(ch)
+	return ch
+}
+func (nodisc) Provide(ctx context.Context, c cid.Cid, b bool) error { return nil }
+
+// serve SEED LISTEN SIZE CHUNK VER      : bitswap server holding the test file (byte i = (i*7+3)%251)
+// fetch SEED CXADDR ROOTCID SIZE        : bitswap client, reads the file through merkledag and compares
+func main() {
+	b, _ := strconv.Atoi(os.Args[2])
+	opts := []libp2p.Option{libp2p.Identity(key(b)), libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.Transport(tcp.NewTCPTransport)}
+	ctx := context.Background()
+	bs := blockstore.NewBlockstore(dssync.MutexWrap(ds.NewMapDatastore()))
+	if os.Args[1] == "serve" {
+		h0, err := libp2p.New(append(opts, libp2p.ListenAddrStrings(os.Args[3]))...)
+		if err != nil {
+			panic(err)
+		}
+		size, _ := strconv.Atoi(os.Args[4])
+		cs, _ := strconv.Atoi(os.Args[5])
+		ver, _ := strconv.Atoi(os.Args[6])
+		buf := make([]byte, size)
+		for i := range buf {
+			buf[i] = byte((i*7 + 3) % 251)
+		}
+		dsrv := merkledag.NewDAGService(blockservice.New(bs, nil))
+		prefix := cid.Prefix{Version: uint64(ver), Codec: cid.DagProtobuf, MhType: mh.SHA2_256, MhLength: -1}
+		db := h.DagBuilderParams{Dagserv: dsrv, Maxlinks: h.DefaultLinksPerBlock, CidBuilder: prefix}
+		dbh, _ := db.New(chunker.NewSizeSplitter(bytes.NewReader(buf), int64(cs)))
+		nd, err := balanced.Layout(dbh)
+		if err != nil {
+			panic(err)
+		}
+		bsw := bitswap.New(ctx, bsnet.NewFromIpfsHost(h0), nodisc{}, bs)
+		_ = bsw
+		for _, a := range h0.Addrs() {
+			fmt.Println("ADDR", a, h0.ID())
+		}
+		fmt.Println("ROOT", nd.Cid())
+		time.Sleep(60 * time.Second)
+		return
+	}
+	h0, err := libp2p.New(append(opts, libp2p.NoListenAddrs)...)
+	if err != nil {
+		panic(err)
+	}
+	addr, _ := ma.NewMultiaddr(os.Args[3])
+	info, _ := peer.AddrInfoFromP2pAddr(addr)
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := h0.Connect(cctx, *info); err != nil {
+		fmt.Println("CONNECT FAIL", err)
+		os.Exit(1)
+	}
+	bsw := bitswap.New(ctx, bsnet.NewFromIpfsHost(h0), nodisc{}, bs)
+	dsrv := merkledag.NewDAGService(blockservice.New(bs, bsw))
+	c, _ := cid.Decode(os.Args[4])
+	size, _ := strconv.Atoi(os.Args[5])
+	nd, err := dsrv.Get(cctx, c)
+	if err != nil {
+		fmt.Println("GET FAIL", err)
+		os.Exit(1)
+	}
+	r, err := uio.NewDagReader(cctx, nd, dsrv)
+	if err != nil {
+		fmt.Println("READER FAIL", err)
+		os.Exit(1)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil {
+		fmt.Println("READ FAIL", err)
+		os.Exit(1)
+	}
+	ok := len(got) == size
+	for i := range got {
+		if got[i] != byte((i*7+3)%251) {
+			ok = false
+		}
+	}
+	fmt.Println("FETCHED", len(got), "match", ok)
+}
+```
