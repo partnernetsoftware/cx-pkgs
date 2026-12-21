@@ -20,6 +20,7 @@ depend on them. Interop target: a stock go-libp2p or rust-libp2p node, run in th
 | `relay` | Circuit relay v2: hop service, reserve/connect clients, stop handler; host tunnels carry the end-to-end noise+yamux | relay enforces the advertised data and time limits; peers authenticate each other end to end, the relay only sees ciphertext |
 | `dcutr` | DCUtR signalling: CONNECT/SYNC over a relayed connection, address exchange, rtt hand-off | wire bytes checked against go-libp2p's protobuf; the punching dial and NAT behaviour are the caller's |
 | `unixfs` | UnixFS files as DAG-PB: chunker, balanced DAG builder (174 links), reader that re-hashes every block | file CIDs byte-identical to boxo's for 10 vectors (v0 and v1, one to 400 leaves) |
+| `bitswap` | Bitswap 1.2.0: serve wants (block, have, don't-have), fetch with hash verification, `bs_get` adapter for the DAG reader | interoperates with boxo both ways; unsolicited blocks are dropped, every block is re-hashed |
 | `autonat` | AutoNAT v1: client check and dial-back server | server dials only the request's source IP and authenticated peer id |
 | `host` | dial/listen over TCP and WebSocket (/ws), upgrade (mss -> noise -> mss -> yamux), protocol handlers | /ipfs/ping/1.0.0, /ipfs/id/1.0.0 |
 
@@ -31,7 +32,7 @@ with SHA-256, so `lpnoise` is a separate module sharing the same primitives.
 1. P1 (this branch): mf, maddr, pb, peerid, mss, lpnoise, yamux, host over TCP, identify + ping; interop check against go-libp2p.
 2. P2: multiaddr and Kademlia (FIND_NODE, PING, providers, values, iterative lookup) done and interoperating with go-libp2p-kad-dht; WebSocket transport (/ip4/../tcp/../ws) done and interoperating with go-libp2p; AutoNAT v1 done (wire-checked against go-libp2p's service); still to do: record validators/signatures, provider expiry, parallel lookups, wss (TLS), identify push, AutoNAT v2.
 3. P3: circuit relay v2 done (hop service, reserve, connect, stop; interoperates with go-libp2p both ways); DCUtR signalling done (known-answer wire vectors from go-libp2p; go's responder only registers once it has a public address, so loopback interop is not possible); still to do: the simultaneous-open dial helper (SO_REUSEPORT) and NAT-type probing with pkgs/stun using pkgs/stun for address discovery, QUIC transport once cx has a UDP/TLS-QUIC base.
-4. P4: IPFS: CIDs, DAG-PB and UnixFS files done (match boxo); still to do: directories, raw leaves, block store (pkgs/kv), Bitswap 1.2, simple gateway.
+4. P4: IPFS: CIDs, DAG-PB and UnixFS files done (match boxo); Bitswap 1.2.0 done and interoperating with boxo in both directions; still to do: directories, raw leaves, a persistent block store (pkgs/kv), wantlist cancel/priorities and peer scoring, simple gateway.
 
 Rules: a spec ambiguity is settled by a known-answer vector produced by the reference implementation, checked into the
 check file as hex; every module has a `check-*.cx`, wired in `facts/apps-tests-manifest.tsv` (6 targets).
