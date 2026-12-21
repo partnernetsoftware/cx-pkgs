@@ -32,7 +32,7 @@
 | 文件 | 用途 |
 |---|---|
 | `process.cx` | 进程捕获（`np_run`/`np_free`，源驱动器用） |
-| `process_group.cx` | Linux 进程组（`setpgid` 等的对接实现） |
+| `process_group.cx` | 在 `pkgs/sysx/`：`setpgid` 的 C 库拼写，底下是 `sys.posix` 的 `sy_setpgid`（各目标同一份定义，Windows 返回 ENOSYS） |
 | `lnx-x86_64.c` | Linux `setpgid` 的 `__syscall6` 提供者；`cx/` 下唯一的分层内 C 文件 |
 
 ## 契约
