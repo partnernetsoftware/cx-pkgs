@@ -21,7 +21,8 @@ RFC 8448 section 3 (IETF Trust).
 `pkgs/sqlite/amalg/sqlite3.c` is the SQLite 3.54.1 amalgamation, unmodified. SQLite
 is in the public domain (https://sqlite.org/copyright.html). Its SHA-256 and origin
 are in `pkgs/sqlite/amalg/MANIFEST.tsv`. `pkgs/sqlite/amalg/sqlite-cx.c` (its cx
-configuration and a stdio VFS) is ours.
+configuration), `cx-unix.h` and `windows.h` (what SQLite's own POSIX and Windows file layers
+need from cx) are ours.
 
 ## Libraries loaded at run time
 
