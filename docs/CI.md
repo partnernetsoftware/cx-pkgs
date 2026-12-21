@@ -72,3 +72,12 @@ Rules:
    is in the header of `tools/gen-prd.cx`.
 4. Keep workflow step bodies short: put the logic in a `.cx` tool or script under the app, so two
    PRs to one workflow file touch different files.
+
+## lnx/x86_64 on the cxq KVM host
+
+Repository variable `CX_PKGS_LNX_X64_RUNNER=cxq` (or the `lnx_x64_runner` dispatch input `cxq`) sends the
+`lnx/x86_64` cell of `push` and `workflow_dispatch` runs to `[self-hosted, cxq-runner, cxq-lnx-x64]`:
+one-job JIT runners in fresh KVM VMs on the x86 host (pool `cxq-runner@cx-pkgs`). Pull requests never use
+it (the `runs-on` expression, the in-VM fork guard and the fork-approval setting). Unset or `hosted`
+keeps GitHub's runners; setting the variable back is the way to fall back if the pool is down (no
+automatic fallback: a workflow cannot see the pool's state).
