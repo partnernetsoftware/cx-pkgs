@@ -14,7 +14,7 @@ cx build apps/cxsh/cxsh.cx -o cxsh
 **Systems.** cxsh runs on Linux, macOS and Windows. Windows has no fork: utilities start
 through `sy_proc_spawn` on the shell's descriptors 0-2 with the redirections applied around the
 start (descriptors above 2 are not passed), every subshell re-executes cxsh with a state file
-(see Subshells), and job control is the shell's own job table (no terminal groups: `set -m` is accepted, jobs read the console and do not ignore `SIGINT`; `^Z` stop and `SIGSTOP`/`SIGCONT` need suspend calls from ntdll that the kernel32 bridge does not reach yet, a base request). `CXSH_SUBSHELL=spawn`
+(see Subshells), and job control is the shell's own job table (no terminal groups: `set -m` is accepted, jobs read the console and do not ignore `SIGINT`; `kill -STOP` and `kill -CONT` suspend and resume a process through ntdll; the job table does not yet report a suspended job as Stopped, and `^Z` is not delivered). `CXSH_SUBSHELL=spawn`
 selects the same no-fork path on POSIX, where `check-cxsh-spawn` runs the whole suite on it.
 Job control and the terminal handling are tested on Linux; on
 macOS they use the same std calls (whose terminal and wait behaviour std checks natively), but
