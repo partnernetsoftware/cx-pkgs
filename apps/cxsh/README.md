@@ -254,6 +254,26 @@ by `--help`) turns them on elsewhere so they can be tested on Linux:
   unset). `cmd.exe` parses that line again, so an argument (or the file name) holding
   `" % ^ & | < > ( ) !` or a line break is refused with status 126 and nothing runs.
 
+## Windows POSIX layer
+
+cxsh does not answer "not supported" for Unix features on Windows; it implements them. Done:
+
+- `#!` scripts: cxsh reads the first bytes, runs `sh`/`bash`/`dash` itself, and resolves `env prog` and other interpreters on PATH. A bare name with `#!` is found on PATH.
+- POSIX-style PATH (`:` separated), `/dev/null`, shell-held umask, `pwd` with `/`, `test -r/-w/-x`, `$PPID`.
+- Signals: `kill` ends a process with status 128+SIG and the job table reports `Killed (SIGKILL)`; other cxsh processes get catchable signals through a mailbox in the temp directory (`cxsh-sig/`), which runs their traps.
+- `ulimit`: soft and hard limits kept by the shell; `-v` and `-t` are enforced on children through a Job Object.
+- Symbolic links through the native link call.
+
+Known breaks, each with its plan (std or pkgs, base gaps go to the base team):
+
+| case | plan |
+|---|---|
+| `async-ignores-int-without-jc` | named pipes behind `mkfifo` and FIFO redirects (std `sy_mkfifo`, cxsh redirect open) |
+| `test-size-and-x`, `umask-applies`, `path-empty-is-cwd` | a mode layer: permission bits kept in an NTFS alternate data stream, read and written by `chmod`, `umask`, `test -x` |
+| `test-owner-extension` | map the owner SID to uid/gid for `-O` and `-G` |
+| `tilde-user` | a POSIX user database view (`/etc/passwd`, `~root`) |
+| `command-pv-default-path` | a virtual `/usr/bin` namespace so `command -p -v sh` prints an absolute path |
+
 ## Limits
 
 - Parser nesting: 6000 grammar levels (over 1000 nested compound commands); deeper input is refused
