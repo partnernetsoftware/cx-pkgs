@@ -1,0 +1,259 @@
+#pragma cx module worker
+/* apps/cxrb/worker.cx -- one browser session: Xvfb + headed Chrome + an rfb server on its screen.
+ *
+ *   cxrb-worker --display N --web-port P --cdp-port Q --profile DIR [--size WxH] [--chrome PATH]
+ *               [--xvfb PATH] [--url URL] [--ready FILE] [--view-only] [--rfb-port R] [--no-browser]
+ *
+ * The worker is the leader of its process group: the hub starts it with pgroup -1 and stops the whole
+ * session with SIGTERM to that group (Xvfb, Chrome and the worker go together). The screen is read
+ * with X11 GetImage in strips and served through rfb.rfb on 127.0.0.1:P (RFB over WebSocket + viewer
+ * page); keys and pointer are injected with XTEST. Chrome's DevTools port Q is bound to 127.0.0.1
+ * only. When Chrome or Xvfb exits, the worker ends (exit 3) so the hub sees the session stop.
+ * --ready FILE is written once everything is up: "ready <web-port> <rfb-port> <cdp-port> <display>\n"
+ * (port 0 = any free port; --rfb-port omitted = no plain RFB listener). --no-browser runs the display
+ * and the screen server without Chrome (tests, later desktop sessions). */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.net
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.sig
+#pragma cx use sys.sigwatch
+#pragma cx use sys.time
+#pragma cx use gui.x11
+#pragma cx use rfb.rfb
+
+enum { W_DEF_W = 1280, W_DEF_H = 800, W_STRIP_BYTES = 900000 };
+
+typedef struct {
+    x11_conn *x;
+    unsigned root;
+    int w, h;
+    uint32_t *fb;
+    int buttons;
+    int shift_kc;
+    int fk[8];
+    int nfk;
+    int fk_next;
+} wk_t;
+
+static wk_t W;
+
+static int wk_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
+
+/* ---- rfb ops ---- */
+
+static int wk_frame(void *ctx, rfb_frame *f) {
+    wk_t *w = (wk_t *)ctx;
+    int y = 0, rows = W_STRIP_BYTES / (4 * w->w);
+    if (rows < 1) rows = 1;
+    while (y < w->h) {
+        int n = w->h - y < rows ? w->h - y : rows;
+        int rc = x11_get_image(w->x, w->root, 0, y, w->w, n, w->fb + (long)y * w->w);
+        if (rc < 0) return rc;
+        y += n;
+    }
+    f->px = (const unsigned char *)w->fb;
+    f->w = w->w; f->h = w->h; f->stride = (long)w->w * 4;
+    f->rshift = 16; f->gshift = 8; f->bshift = 0;
+    return 0;
+}
+
+static void wk_press(wk_t *w, int kc, int down) { x11_fake_input(w->x, down ? 2 : 3, kc, 0, 0); }
+
+static void wk_key(void *ctx, unsigned keysym, int down) {
+    wk_t *w = (wk_t *)ctx;
+    int kc = x11_keycode_of(w->x, keysym);
+    int sh = 0;
+    if (!kc) { kc = x11_keycode_shifted(w->x, keysym); sh = kc != 0; }
+    if (!kc && w->nfk > 0 && (keysym >= 0x01000000u || keysym >= 0x100u)) {
+        /* a character the layout lacks (Chinese, emoji): bind a free keycode to its Unicode keysym */
+        unsigned ks = keysym >= 0x01000000u ? keysym : 0x01000000u + keysym;
+        kc = w->fk[w->fk_next++ % w->nfk];
+        if (x11_set_keysym(w->x, kc, ks) == 0) { x11_sync(w->x); sy_sleep_ms(30); }
+        else kc = 0;
+    }
+    if (!kc) return;
+    if (sh && w->shift_kc) { if (down) wk_press(w, w->shift_kc, 1); }
+    wk_press(w, kc, down);
+    if (sh && w->shift_kc) { if (!down) wk_press(w, w->shift_kc, 0); }
+}
+
+static void wk_pointer(void *ctx, int x, int y, int buttons) {
+    wk_t *w = (wk_t *)ctx;
+    int diff = buttons ^ w->buttons, b;
+    x11_fake_input(w->x, 6, 0, x, y);
+    for (b = 0; b < 7; b++) {
+        int bit = 1 << b;
+        if (!(diff & bit)) continue;
+        if (b < 3) x11_fake_input(w->x, (buttons & bit) ? 4 : 5, b + 1, 0, 0);   /* left, middle, right */
+        else if (buttons & bit) {                                                 /* wheel: 4/5 vertical, 6/7 horizontal */
+            x11_fake_input(w->x, 4, b + 1, 0, 0);
+            x11_fake_input(w->x, 5, b + 1, 0, 0);
+        }
+    }
+    w->buttons = buttons;
+    x11_sync(w->x);
+}
+
+static unsigned wk_clip_win;
+
+static void wk_cut(void *ctx, const char *text, long n) {
+    wk_t *w = (wk_t *)ctx;
+    x11_clip_set(w->x, wk_clip_win, X11_SEL_CLIPBOARD, text, n);
+    x11_clip_set(w->x, wk_clip_win, X11_SEL_PRIMARY, text, n);
+    x11_sync(w->x);
+}
+
+/* ---- startup helpers ---- */
+
+static int wk_wait_exists(const char *path, long ms) {
+    long end = sy_now_ms() + ms;
+    while (sy_now_ms() < end) { if (sy_exists(path)) return 1; sy_sleep_ms(50); }
+    return 0;
+}
+
+static int wk_wait_port(int port, long ms) {
+    long end = sy_now_ms() + ms;
+    while (sy_now_ms() < end) {
+        int fd = sy_tcp_connect(port);
+        if (fd >= 0) { sy_close(fd); return 1; }
+        sy_sleep_ms(100);
+    }
+    return 0;
+}
+
+static void wk_usage(void) {
+    sy_eprintf("usage: cxrb-worker --display N --web-port P --cdp-port Q --profile DIR [--size WxH]\n"
+               "       [--chrome PATH] [--xvfb PATH] [--url URL] [--ready FILE] [--view-only]\n");
+}
+
+int main(int argc, char **argv) {
+    int display = -1, web_port = 0, cdp_port = 0, rfbp = -1, no_browser = 0, view_only = 0, i, rc;
+    int sw = W_DEF_W, sh = W_DEF_H;
+    const char *profile = 0, *chrome = "google-chrome", *xvfb = "Xvfb", *url = "about:blank", *ready = 0;
+    char dispname[32], geom[48], sockpath[64], prof_arg[600], cdp_arg[48], size_arg[48], pos_arg[] = "--window-position=0,0";
+    char *xargv[8], *cargv[24];
+    sy_spawn_t so;
+    sy_child_t xc, cc;
+    rfb_server *srv = 0;
+    rfb_opts ro;
+    rfb_ops ops;
+    int nc = 0;
+    int root_user = sy_euid() == 0;
+
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        int has = i + 1 < argc;
+        if (wk_eq(a, "--display") && has) display = atoi(argv[++i]);
+        else if (wk_eq(a, "--web-port") && has) web_port = atoi(argv[++i]);
+        else if (wk_eq(a, "--cdp-port") && has) cdp_port = atoi(argv[++i]);
+        else if (wk_eq(a, "--profile") && has) profile = argv[++i];
+        else if (wk_eq(a, "--chrome") && has) chrome = argv[++i];
+        else if (wk_eq(a, "--xvfb") && has) xvfb = argv[++i];
+        else if (wk_eq(a, "--url") && has) url = argv[++i];
+        else if (wk_eq(a, "--ready") && has) ready = argv[++i];
+        else if (wk_eq(a, "--view-only")) view_only = 1;
+        else if (wk_eq(a, "--no-browser")) no_browser = 1;
+        else if (wk_eq(a, "--rfb-port") && has) rfbp = atoi(argv[++i]);
+        else if (wk_eq(a, "--size") && has) {
+            const char *s = argv[++i];
+            sw = atoi(s);
+            while (*s && *s != 'x') s++;
+            sh = *s ? atoi(s + 1) : 0;
+        } else { wk_usage(); return 2; }
+    }
+    if (display < 1 || (!no_browser && (cdp_port <= 0 || !profile)) || sw < 320 || sh < 200 || sw > 3840 || sh > 2160) { wk_usage(); return 2; }
+
+    sy_sig_watch(15);
+    snprintf(dispname, sizeof dispname, ":%d", display);
+    snprintf(geom, sizeof geom, "%dx%dx24", sw, sh);
+    snprintf(sockpath, sizeof sockpath, "/tmp/.X11-unix/X%d", display);
+    if (profile) sy_mkdir_all(profile, 0700);
+
+    /* Xvfb */
+    sy_spawn_init(&so);
+    xargv[0] = (char *)xvfb; xargv[1] = dispname; xargv[2] = "-screen"; xargv[3] = "0"; xargv[4] = geom;
+    xargv[5] = "-nolisten"; xargv[6] = "tcp"; xargv[7] = 0;
+    so.argv = xargv; so.in_fd = SY_STDIO_NULL; so.out_fd = SY_STDIO_NULL; so.err_fd = SY_STDIO_NULL;
+    rc = sy_proc_spawn(&so, &xc);
+    if (rc < 0) { sy_eprintf("cxrb-worker: cannot start %s: %d\n", xvfb, rc); return 3; }
+    if (!wk_wait_exists(sockpath, 10000)) { sy_eprintf("cxrb-worker: X display %s did not appear\n", dispname); sy_killpg(0, 15); return 3; }
+
+    if (!no_browser) {
+    /* Chrome, headed, on that display; DevTools on loopback only */
+    snprintf(prof_arg, sizeof prof_arg, "--user-data-dir=%s", profile);
+    snprintf(cdp_arg, sizeof cdp_arg, "--remote-debugging-port=%d", cdp_port);
+    snprintf(size_arg, sizeof size_arg, "--window-size=%d,%d", sw, sh);
+    cargv[nc++] = (char *)chrome;
+    cargv[nc++] = prof_arg; cargv[nc++] = cdp_arg;
+    cargv[nc++] = "--remote-debugging-address=127.0.0.1";
+    cargv[nc++] = "--no-first-run"; cargv[nc++] = "--no-default-browser-check";
+    cargv[nc++] = "--disable-dev-shm-usage"; cargv[nc++] = size_arg; cargv[nc++] = pos_arg;
+    if (root_user) cargv[nc++] = "--no-sandbox";   /* Chrome's sandbox cannot run as root */
+    cargv[nc++] = "--test-type";
+    cargv[nc++] = (char *)url;
+    cargv[nc] = 0;
+    {
+        char envd[48];
+        char **env = 0;
+        long ne = 0, k;
+        char **environ = sy_env_vec();
+        snprintf(envd, sizeof envd, "DISPLAY=%s", dispname);
+        while (environ && environ[ne]) ne++;
+        env = (char **)malloc((size_t)(ne + 2) * sizeof(char *));
+        for (k = 0, ne = 0; environ && environ[k]; k++)
+            if (strncmp(environ[k], "DISPLAY=", 8) != 0) env[ne++] = environ[k];
+        env[ne++] = envd; env[ne] = 0;
+        sy_spawn_init(&so);
+        so.argv = cargv; so.env = env; so.in_fd = SY_STDIO_NULL; so.out_fd = SY_STDIO_NULL; so.err_fd = SY_STDIO_NULL;
+        rc = sy_proc_spawn(&so, &cc);
+    }
+    if (rc < 0) { sy_eprintf("cxrb-worker: cannot start %s: %d\n", chrome, rc); sy_killpg(0, 15); return 3; }
+    if (!wk_wait_port(cdp_port, 20000)) { sy_eprintf("cxrb-worker: DevTools port %d did not open\n", cdp_port); sy_killpg(0, 15); return 3; }
+
+    }
+
+    /* screen + input */
+    memset(&W, 0, sizeof W);
+    rc = x11_open(dispname, &W.x);
+    if (rc < 0) { sy_eprintf("cxrb-worker: x11_open %s: %d\n", dispname, rc); sy_killpg(0, 15); return 3; }
+    W.root = x11_root(W.x);
+    x11_screen_info(W.x, &W.w, &W.h, 0, 0);
+    W.fb = (uint32_t *)malloc((size_t)W.w * W.h * 4);
+    W.shift_kc = x11_keycode_of(W.x, 0xffe1);
+    W.nfk = x11_free_keycodes(W.x, W.fk, 8);
+    {
+        long cw = x11_create_window(W.x, 0, 0, 1, 1);
+        wk_clip_win = cw > 0 ? (unsigned)cw : 0;
+    }
+
+    memset(&ro, 0, sizeof ro);
+    ro.bind = "127.0.0.1"; ro.port = rfbp; ro.web_port = web_port; ro.name = "cxrb"; ro.view_only = view_only;
+    ro.min_interval_ms = 30;
+    ops.ctx = &W; ops.frame = wk_frame; ops.key = wk_key; ops.pointer = wk_pointer; ops.cut_text = wk_cut;
+    rc = rfb_open(&srv, &ro, &ops);
+    if (rc < 0) { sy_eprintf("cxrb-worker: rfb_open: %d\n", rc); sy_killpg(0, 15); return 3; }
+    if (ready) {
+        char line[96];
+        int n = snprintf(line, sizeof line, "ready %d %d %d %d\n", rfb_port(srv, 1), rfb_port(srv, 0), cdp_port, display);
+        int fd = sy_open(ready, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) { sy_write_all(fd, line, n); sy_close(fd); }
+    }
+
+    for (;;) {
+        sy_exit_t st;
+        rfb_step(srv, 20);
+        if (sy_sig_taken(15) > 0) break;
+        if (!no_browser && sy_proc_try_wait(&cc, &st) != 0) { sy_eprintf("cxrb-worker: chrome exited\n"); rfb_close(srv); sy_killpg(0, 15); return 3; }
+        if (sy_proc_try_wait(&xc, &st) != 0) { sy_eprintf("cxrb-worker: Xvfb exited\n"); rfb_close(srv); sy_killpg(0, 15); return 3; }
+    }
+    rfb_close(srv);
+    sy_killpg(0, 15);
+    return 0;
+}
