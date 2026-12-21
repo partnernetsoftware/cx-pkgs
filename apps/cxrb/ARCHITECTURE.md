@@ -86,6 +86,10 @@ second one only after `POST /h/<token>/takeover` (handoff links only; view links
 connection starts and ends. The page's "Take over" button is only a convenience: the rule is enforced in the
 worker, not in the page. Tab eviction under memory pressure and idle hibernation: section 8, M2.
 
+## 4b. Status (12-21)
+
+Done: worker, hub, read-only/take over, phone page (`fixtures/viewer.page.txt` -> `page.cx`), cookie export/import and LRU tab eviction over CDP (`cdp.cx`; Chrome lists tabs most recently used first, checked). Emulated iPhone 13 / Pixel 7: first frame about 200 ms, Chinese text typed through the phone keyboard path reached Chrome. Not done: real devices, cgroup scope, TLS/ACME, reverse tunnel, JPEG, WebRTC.
+
 ## 5. Mobile viewer requirements (page)
 
 Touch -> pointer (tap = click, long-press = right, one-finger drag = move/drag, two-finger drag = scroll,
