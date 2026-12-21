@@ -1,0 +1,883 @@
+#pragma cx module hub
+/* apps/cxrb/hub.cx -- cxrb, the remote browser hub.
+ *
+ *   cxrb init [--home DIR]                         create the home directory, print an admin token once
+ *   cxrb token NAME ROLE [--home DIR]              add a token (ROLE: admin | operator | viewer), print it once
+ *   cxrb serve [--home DIR] [--listen HOST:PORT] [--worker PATH] [--chrome PATH] [--xvfb PATH]
+ *              [--public-url URL] [--notify-url URL] [--idle-min N] [--mem-reserve-mb N]
+ *              [--port-file FILE] [--no-browser]
+ *
+ *   cxrb install [--worker PATH] [--listen HOST:PORT] [--dry-run]
+ *              as root on Linux with systemd: user "cxrb", /usr/local/bin/{cxrb,cxrb-worker}, home /var/lib/cxrb,
+ *              unit /etc/systemd/system/cxrb.service (KillMode=process: sessions survive a hub restart),
+ *              admin token printed once, service enabled and started. --dry-run prints the unit only.
+ *
+ * One process accepts HTTP, forks a child per connection (net.httpd); state is in files (store.cx).
+ * API (JSON, "Authorization: Bearer TOKEN"; admin and operator unless noted):
+ *   GET  /healthz                              no auth
+ *   GET  /api/sessions                         list
+ *   POST /api/sessions                         {"name","size":"1280x800","url","idle_min"} -> session
+ *   GET  /api/sessions/ID                      state: stopped | running | idle | waiting-human, ports
+ *   POST /api/sessions/ID/start                start Xvfb + Chrome (503 when memory is short)
+ *   POST /api/sessions/ID/stop                 stop the whole process group, profile stays
+ *   POST /api/sessions/ID/handoff              {"reason","ttl_s":1800} -> {"id","url"} one link for a person
+ *   POST /api/sessions/ID/view-link            {"ttl_s":600} -> {"url"} a viewing link, no callback
+ *   GET  /api/handoffs/HID?wait=SEC            pending | done | expired | cancelled (long poll)
+ *   POST /api/handoffs/HID/cancel
+ *   GET  /api/audit?n=100                      admin
+ * Link side (no bearer; the token in the path is the credential):
+ *   GET  /h/TOKEN/            wrapper page (reason, Done button) around the viewer
+ *   GET  /h/TOKEN/info        {"kind","reason","expires_in"}
+ *   GET  /h/TOKEN/v/ and /v/rfb   the worker's viewer page and its RFB WebSocket (relayed)
+ *   POST /h/TOKEN/done        finish a handoff: the link dies, the waiting task continues
+ * The worker and Chrome's DevTools port listen on 127.0.0.1 only; the hub is the only way in. */
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.sig
+#pragma cx use sys.time
+#pragma cx use sys.sysinfo
+#pragma cx use net.httpd
+#pragma cx use json.json
+#pragma cx use http.httpc
+#pragma cx use crypto.sha256
+#pragma cx use crypto.b64
+#pragma cx use sys.syscall
+#pragma cx use sys.sigwatch
+#pragma cx use store
+
+static char g_worker[400] = "cxrb-worker", g_chrome[200] = "google-chrome", g_xvfb[200] = "Xvfb";
+static char g_public[300], g_notify[400];
+static long g_idle_min = 30, g_reserve_mb = 2048;
+static int g_no_browser;   /* --no-browser: sessions are an X display and the screen server only (tests) */
+static char g_port_file[400];
+
+/* ---------- small helpers ---------- */
+
+static int ishex(const char *s, int n) {
+    int i;
+    if ((int)strlen(s) != n) return 0;
+    for (i = 0; i < n; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return 1;
+}
+
+static int reply(void *res, int status, const char *ctype, const char *body) {
+    hs_res_status(res, status, 0);
+    hs_res_header(res, "Content-Type", ctype);
+    hs_res_header(res, "Cache-Control", "no-store");
+    hs_res_header(res, "X-Content-Type-Options", "nosniff");
+    hs_res_send(res, body, (long)strlen(body));
+    return HS_HANDLED;
+}
+
+static int jerr(void *res, int status, const char *msg) {
+    char b[300], e[200];
+    st_json_esc(e, sizeof e, msg);
+    snprintf(b, sizeof b, "{\"error\":\"%s\"}", e);
+    return reply(res, status, "application/json", b);
+}
+
+static int path_seg(const char *path, int idx, char *out, long cap) {
+    int i = 0;
+    const char *p = path;
+    if (*p == '/') p++;
+    while (*p) {
+        const char *e = strchr(p, '/');
+        long n = e ? e - p : (long)strlen(p);
+        if (i == idx) { if (n >= cap) return 0; memcpy(out, p, (size_t)n); out[n] = 0; return 1; }
+        i++;
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+
+static int query_num(const char *q, const char *key, int def) {
+    char pat[32];
+    const char *p;
+    if (!q) return def;
+    snprintf(pat, sizeof pat, "%s=", key);
+    p = strstr(q, pat);
+    if (!p || (p != q && p[-1] != '&' && p[-1] != '?')) return def;
+    return atoi(p + strlen(pat));
+}
+
+/* ---------- auth ---------- */
+
+/* 1 and ROLE/NAME when the bearer token is known. */
+static int authz(void *req, char *role, long rcap, char *name, long ncap) {
+    char h[200], hex[65], path[480];
+    unsigned char *buf = 0;
+    int64_t n = 0;
+    char *line;
+    int found = 0;
+    if (hs_req_header(req, "Authorization", h, sizeof h) < 0 || strncmp(h, "Bearer ", 7) != 0) return 0;
+    st_hash(h + 7, hex);
+    st_path(path, sizeof path, "auth.tsv");
+    if (sy_read_file(path, &buf, &n, 1 << 20) < 0) return 0;
+    line = (char *)buf;
+    while (line && *line && !found) {
+        char *nl = strchr(line, '\n'), *t1, *t2;
+        if (nl) *nl = 0;
+        t1 = strchr(line, '\t');
+        if (t1) {
+            *t1++ = 0;
+            t2 = strchr(t1, '\t');
+            if (t2) {
+                *t2++ = 0;
+                if (strcmp(t1, hex) == 0) {
+                    snprintf(role, (size_t)rcap, "%s", line);
+                    snprintf(name, (size_t)ncap, "%s", t2);
+                    found = 1;
+                }
+            }
+        }
+        line = nl ? nl + 1 : 0;
+    }
+    mm_free(buf);
+    return found;
+}
+
+/* ---------- sessions ---------- */
+
+static void sess_path(char *out, long cap, const char *id, const char *leaf) {
+    char rel[160];
+    snprintf(rel, sizeof rel, "sessions/%s/%s", id, leaf);
+    st_path(out, cap, rel);
+}
+
+static int sess_load(const char *id, kv_t *kv) {
+    char p[480];
+    if (!ishex(id, 8)) return -EINVAL;
+    sess_path(p, sizeof p, id, "meta");
+    return kv_load(p, kv);
+}
+
+static int sess_save(const char *id, const kv_t *kv) {
+    char p[480];
+    sess_path(p, sizeof p, id, "meta");
+    return kv_save(p, kv);
+}
+
+static int sess_alive(const kv_t *kv) {
+    long pid = kv_num(kv, "pid", 0);
+    return pid > 0 && sy_killpg((int)pid, 0) == 0;
+}
+
+/* Is a handoff of kind handoff pending for this session? Returns its id in HID (17) or 0. */
+static int handoff_load(const char *hid, kv_t *kv) {
+    char rel[64], p[480];
+    if (!ishex(hid, 16)) return -EINVAL;
+    snprintf(rel, sizeof rel, "handoffs/%s", hid);
+    st_path(p, sizeof p, rel);
+    return kv_load(p, kv);
+}
+
+static int handoff_save(const char *hid, const kv_t *kv) {
+    char rel[64], p[480];
+    snprintf(rel, sizeof rel, "handoffs/%s", hid);
+    st_path(p, sizeof p, rel);
+    return kv_save(p, kv);
+}
+
+/* Effective status: pending turns into expired when its time is up. */
+static const char *handoff_status(kv_t *kv) {
+    const char *s = kv_get(kv, "status", "pending");
+    if (strcmp(s, "pending") == 0 && kv_num(kv, "expires", 0) <= sy_wall_s()) return "expired";
+    return s;
+}
+
+static int session_waiting(const char *id, char *hid_out) {
+    char dir[480];
+    sy_dir_t d;
+    int found = 0;
+    st_path(dir, sizeof dir, "handoffs");
+    if (sy_dir_open(&d, dir) < 0) return 0;
+    while (!found && sy_dir_next(&d) > 0) {
+        kv_t kv;
+        if (strlen(d.name) != 16 || handoff_load(d.name, &kv) < 0) continue;
+        if (strcmp(kv_get(&kv, "session", ""), id) == 0 && strcmp(kv_get(&kv, "kind", ""), "handoff") == 0 &&
+            strcmp(handoff_status(&kv), "pending") == 0) {
+            found = 1;
+            if (hid_out) snprintf(hid_out, 17, "%s", d.name);
+        }
+    }
+    sy_dir_close(&d);
+    return found;
+}
+
+static const char *sess_state(const char *id, const kv_t *kv) {
+    if (!sess_alive(kv)) return "stopped";
+    if (session_waiting(id, 0)) return "waiting-human";
+    if (kv_num(kv, "last_active", 0) + 60 < sy_wall_s()) return "idle";
+    return "running";
+}
+
+static void sess_json(char *out, long cap, const char *id, const kv_t *kv) {
+    char name[200], url[400], cdp[64] = "";
+    st_json_esc(name, sizeof name, kv_get(kv, "name", ""));
+    st_json_esc(url, sizeof url, kv_get(kv, "url", ""));
+    if (sess_alive(kv)) snprintf(cdp, sizeof cdp, "http://127.0.0.1:%ld", kv_num(kv, "cdp", 0));
+    snprintf(out, (size_t)cap,
+             "{\"id\":\"%s\",\"name\":\"%s\",\"state\":\"%s\",\"size\":\"%s\",\"url\":\"%s\",\"cdp\":\"%s\","
+             "\"idle_min\":%ld,\"last_active\":%ld}",
+             id, name, sess_state(id, kv), kv_get(kv, "size", "1280x800"), url, cdp,
+             kv_num(kv, "idle_min", g_idle_min), kv_num(kv, "last_active", 0));
+}
+
+static int alloc_lock(void) {
+    char p[480];
+    long end = sy_now_ms() + 5000;
+    st_path(p, sizeof p, "alloc.lock");
+    while (sy_now_ms() < end) {
+        int fd = sy_open(p, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) { sy_close(fd); return 1; }
+        sy_sleep_ms(50);
+    }
+    sy_unlink(p);   /* stale after 5 s: nobody holds it that long */
+    return 0;
+}
+
+static void alloc_unlock(void) {
+    char p[480];
+    st_path(p, sizeof p, "alloc.lock");
+    sy_unlink(p);
+}
+
+static int sess_used(int display, int web, int cdp) {
+    char dir[480], sock[64];
+    sy_dir_t d;
+    int used = 0;
+    snprintf(sock, sizeof sock, "/tmp/.X11-unix/X%d", display);
+    if (sy_exists(sock) == 1) return 1;
+    st_path(dir, sizeof dir, "sessions");
+    if (sy_dir_open(&d, dir) < 0) return 0;
+    while (!used && sy_dir_next(&d) > 0) {
+        kv_t kv;
+        if (sess_load(d.name, &kv) < 0 || !sess_alive(&kv)) continue;
+        if (kv_num(&kv, "display", 0) == display || kv_num(&kv, "web", 0) == web || kv_num(&kv, "cdp", 0) == cdp) used = 1;
+    }
+    sy_dir_close(&d);
+    return used;
+}
+
+static int sess_start(const char *id, kv_t *kv, char *why, long wcap) {
+    int n, display = 0, web = 0, cdp = 0, rc;
+    char ready[480], prof[480], dn[16], wp[16], cp[16], idle[8];
+    char *argv[24];
+    long mem = st_mem_avail_mb();
+    sy_spawn_t so;
+    sy_child_t wc;
+    long end;
+    if (sess_alive(kv)) return 0;
+    if (mem >= 0 && mem < g_reserve_mb) {
+        snprintf(why, (size_t)wcap, "not enough memory: %ld MiB available, reserve %ld MiB", mem, g_reserve_mb);
+        return -ENOMEM;
+    }
+    if (!alloc_lock()) { snprintf(why, (size_t)wcap, "busy"); return -EBUSY; }
+    for (n = 1; n < 100; n++) {
+        if (!sess_used(100 + n, 5800 + n, 9300 + n)) { display = 100 + n; web = 5800 + n; cdp = 9300 + n; break; }
+    }
+    if (!display) { alloc_unlock(); snprintf(why, (size_t)wcap, "no free display"); return -ENOSPC; }
+    sess_path(ready, sizeof ready, id, "ready");
+    sess_path(prof, sizeof prof, id, "profile");
+    sy_unlink(ready);
+    snprintf(dn, sizeof dn, "%d", display); snprintf(wp, sizeof wp, "%d", web); snprintf(cp, sizeof cp, "%d", cdp);
+    snprintf(idle, sizeof idle, "%d", 0);
+    n = 0;
+    argv[n++] = g_worker; argv[n++] = "--display"; argv[n++] = dn; argv[n++] = "--web-port"; argv[n++] = wp;
+    argv[n++] = "--cdp-port"; argv[n++] = cp; argv[n++] = "--profile"; argv[n++] = prof;
+    argv[n++] = "--size"; argv[n++] = (char *)kv_get(kv, "size", "1280x800");
+    argv[n++] = "--chrome"; argv[n++] = g_chrome; argv[n++] = "--xvfb"; argv[n++] = g_xvfb;
+    argv[n++] = "--ready"; argv[n++] = ready;
+    if (g_no_browser) argv[n++] = "--no-browser";
+    if (kv_get(kv, "url", "")[0]) { argv[n++] = "--url"; argv[n++] = (char *)kv_get(kv, "url", ""); }
+    argv[n] = 0;
+    sy_spawn_init(&so);
+    so.argv = argv; so.pgroup = -1;
+    so.in_fd = SY_STDIO_NULL; so.out_fd = SY_STDIO_NULL; so.err_fd = SY_STDIO_NULL;
+    rc = sy_proc_spawn(&so, &wc);
+    if (rc < 0) { alloc_unlock(); snprintf(why, (size_t)wcap, "cannot start worker %s", g_worker); return rc; }
+    kv_setn(kv, "pid", wc.pid); kv_setn(kv, "display", display); kv_setn(kv, "web", web); kv_setn(kv, "cdp", cdp);
+    kv_setn(kv, "last_active", sy_wall_s());
+    sess_save(id, kv);
+    alloc_unlock();
+    end = sy_now_ms() + 40000;
+    while (sy_now_ms() < end) {
+        sy_exit_t st;
+        if (sy_exists(ready) == 1) return 0;
+        if (sy_proc_try_wait(&wc, &st) != 0) break;
+        sy_sleep_ms(100);
+    }
+    sy_killpg(wc.pid, 15);
+    kv_setn(kv, "pid", 0);
+    sess_save(id, kv);
+    snprintf(why, (size_t)wcap, "worker did not become ready");
+    return -ETIMEDOUT;
+}
+
+static void sess_stop(const char *id, kv_t *kv) {
+    long pid = kv_num(kv, "pid", 0);
+    if (pid > 0) {
+        long end;
+        sy_killpg((int)pid, 15);
+        end = sy_now_ms() + 8000;
+        while (sy_now_ms() < end && sy_killpg((int)pid, 0) == 0) sy_sleep_ms(100);
+        if (sy_killpg((int)pid, 0) == 0) sy_killpg((int)pid, 9);
+    }
+    kv_setn(kv, "pid", 0);
+    sess_save(id, kv);
+}
+
+/* ---------- handoffs and links ---------- */
+
+static int link_make(const char *id, const char *kind, const char *reason, long ttl, const char *host, char *hid, char *url, long ucap) {
+    char tok[33], hex[65];
+    kv_t h;
+    if (st_token_new(tok) < 0) return -EIO;
+    st_hash(tok, hex);
+    memcpy(hid, hex, 16); hid[16] = 0;
+    kv_clear(&h);
+    kv_set(&h, "session", id); kv_set(&h, "kind", kind); kv_set(&h, "reason", reason);
+    kv_setn(&h, "created", sy_wall_s()); kv_setn(&h, "expires", sy_wall_s() + ttl); kv_set(&h, "status", "pending");
+    if (handoff_save(hid, &h) < 0) return -EIO;
+    if (g_public[0]) snprintf(url, (size_t)ucap, "%s/h/%s/", g_public, tok);
+    else snprintf(url, (size_t)ucap, "http://%s/h/%s/", host[0] ? host : "127.0.0.1", tok);
+    return 0;
+}
+
+static void notify(const char *reason, const char *url) {
+    char body[900], r[300], u[500], ca[300];
+    HcReq q;
+    HcResp resp;
+    char err[160];
+    const char *hdrs[2];
+    if (!g_notify[0]) return;
+    st_json_esc(r, sizeof r, reason);
+    st_json_esc(u, sizeof u, url);
+    snprintf(body, sizeof body, "{\"text\":\"cxrb handoff: %s\\n%s\",\"reason\":\"%s\",\"url\":\"%s\"}", r, u, r, u);
+    memset(&q, 0, sizeof q); memset(&resp, 0, sizeof resp);
+    hdrs[0] = "Content-Type: application/json"; hdrs[1] = 0;
+    q.method = "POST"; q.url = g_notify; q.hdrs = hdrs; q.body = body; q.body_len = (long)strlen(body);
+    q.conn_ms = 5000; q.hdr_ms = 10000;
+    snprintf(ca, sizeof ca, "%s", sy_env_or("CXRB_CA_BUNDLE", "/etc/ssl/certs/ca-certificates.crt"));
+    q.ca_pem_path = ca;
+    if (hc_do(&q, &resp, err, sizeof err) != 0) st_audit("hub", "-", "notify-failed", err);
+    hc_resp_free(&resp);
+}
+
+/* Validate a link token: loads its handoff into H, returns 0 when usable else an HTTP status. */
+static int link_check(const char *tok, char *hid, kv_t *h, kv_t *sess, char *sid) {
+    char hex[65];
+    const char *s;
+    if (!ishex(tok, 32)) return 404;
+    st_hash(tok, hex);
+    memcpy(hid, hex, 16); hid[16] = 0;
+    if (handoff_load(hid, h) < 0) return 404;
+    s = handoff_status(h);
+    if (strcmp(s, "pending") != 0) return 410;
+    snprintf(sid, 9, "%s", kv_get(h, "session", ""));
+    if (sess_load(sid, sess) < 0 || !sess_alive(sess)) return 409;
+    return 0;
+}
+
+/* ---------- relay to the worker ---------- */
+
+static int write_all_poll(int fd, const char *b, long n) {
+    while (n > 0) {
+        long w = sy_send(fd, b, n);
+        if (w == -EAGAIN || w == -EWOULDBLOCK) {
+            sy_pollfd_t p;
+            p.fd = fd; p.events = SY_POLLOUT; p.revents = 0;
+            sy_poll(&p, 1, 5000);
+            continue;
+        }
+        if (w <= 0) return -EPIPE;
+        b += w; n -= w;
+    }
+    return 0;
+}
+
+static int relay(void *req, int cfd, int port, const char *newpath, const char *hid, const char *actor, const char *sid) {
+    char head[2400], v[300];
+    long n;
+    int wfd, i;
+    long t0 = sy_wall_s(), last_check = sy_now_ms();
+    static const char *fwd[] = {"Host", "Origin", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Sec-WebSocket-Protocol", 0};
+    const char *q = hs_req_query(req);
+    int upgrade;
+    wfd = sy_tcp_connect(port);
+    if (wfd < 0) return 502;
+    n = snprintf(head, sizeof head, "GET %s%s%s HTTP/1.1\r\n", newpath, q && q[0] ? "?" : "", q && q[0] ? q : "");
+    upgrade = hs_req_header(req, "Upgrade", v, sizeof v) >= 0;
+    for (i = 0; fwd[i]; i++)
+        if (hs_req_header(req, fwd[i], v, sizeof v) >= 0 && v[0] && n < (long)sizeof head - 400)
+            n += snprintf(head + n, sizeof head - (size_t)n, "%s: %s\r\n", fwd[i], v);
+    n += snprintf(head + n, sizeof head - (size_t)n, "Connection: %s\r\n\r\n", upgrade ? "Upgrade" : "close");
+    if (write_all_poll(wfd, head, n) < 0) { sy_close(wfd); return 502; }
+    st_audit(actor, sid, "view-open", "");
+    {
+        static char buf[65536];
+        for (;;) {
+            sy_pollfd_t p[2];
+            int r;
+            p[0].fd = cfd; p[0].events = SY_POLLIN; p[0].revents = 0;
+            p[1].fd = wfd; p[1].events = SY_POLLIN; p[1].revents = 0;
+            r = sy_poll(p, 2, 3000);
+            if (r < 0 && r != -EINTR) break;
+            if (r > 0) {
+                long k;
+                if (p[0].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                    k = sy_recv(cfd, buf, sizeof buf);
+                    if (k == -EAGAIN || k == -EWOULDBLOCK) k = -1000;
+                    if (k == 0 || (k < 0 && k != -1000 && k != -EINTR)) break;
+                    if (k > 0 && write_all_poll(wfd, buf, k) < 0) break;
+                }
+                if (p[1].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR)) {
+                    k = sy_recv(wfd, buf, sizeof buf);
+                    if (k == -EAGAIN || k == -EWOULDBLOCK) k = -1000;
+                    if (k == 0 || (k < 0 && k != -1000 && k != -EINTR)) break;
+                    if (k > 0 && write_all_poll(cfd, buf, k) < 0) break;
+                }
+            }
+            if (sy_now_ms() - last_check > 3000) {     /* a finished or expired link cuts the view */
+                kv_t h;
+                last_check = sy_now_ms();
+                if (handoff_load(hid, &h) < 0 || strcmp(handoff_status(&h), "pending") != 0) break;
+            }
+        }
+    }
+    {
+        char d[64];
+        snprintf(d, sizeof d, "seconds=%ld", sy_wall_s() - t0);
+        st_audit(actor, sid, "view-close", d);
+    }
+    sy_close(wfd);
+    return 0;
+}
+
+/* ---------- pages ---------- */
+
+static const char wrap_html[] =
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
+    "<title>cxrb</title><style>"
+    "html,body{margin:0;height:100%;background:#0e0f11;color:#d6d8dc;font:14px system-ui,sans-serif}"
+    "#bar{display:flex;gap:8px;align-items:center;padding:6px 10px;background:#17191c;border-bottom:1px solid #26292e}"
+    "#why{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+    "button{background:#2a6f3b;color:#fff;border:0;border-radius:5px;padding:7px 14px;font:inherit}"
+    "iframe{border:0;width:100%;height:calc(100% - 42px);display:block}"
+    "#end{display:none;padding:30px;text-align:center}"
+    "</style></head><body><div id=\"bar\"><span id=\"why\"></span><button id=\"done\">Done</button></div>"
+    "<iframe id=\"v\" src=\"v/\" allow=\"clipboard-read; clipboard-write\"></iframe>"
+    "<div id=\"end\">Finished. You can close this page.</div>"
+    "<script>"
+    "fetch('info').then(r=>r.json()).then(i=>{document.getElementById('why').textContent=i.reason||'';"
+    "if(i.kind!=='handoff')document.getElementById('done').style.display='none';});"
+    "document.getElementById('done').onclick=function(){fetch('done',{method:'POST'}).then(r=>{"
+    "if(r.ok){document.getElementById('v').style.display='none';document.getElementById('bar').style.display='none';"
+    "document.getElementById('end').style.display='block';}});};"
+    "</script></body></html>";
+
+/* ---------- request handler ---------- */
+
+static int handle(void *ud, void *req, void *res) {
+    const char *method = hs_req_method(req), *path = hs_req_path(req), *query = hs_req_query(req);
+    char s0[64], s1[96], s2[64], s3[64], role[24], who[96], hostv[200];
+    int is_post = strcmp(method, "POST") == 0, is_get = strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0;
+    int has_auth;
+    (void)ud;
+    s0[0] = s1[0] = s2[0] = s3[0] = 0;
+    path_seg(path, 0, s0, sizeof s0); path_seg(path, 1, s1, sizeof s1);
+    path_seg(path, 2, s2, sizeof s2); path_seg(path, 3, s3, sizeof s3);
+    if (hs_req_header(req, "Host", hostv, sizeof hostv) < 0) hostv[0] = 0;
+
+    if (strcmp(path, "/healthz") == 0) return reply(res, 200, "application/json", "{\"ok\":true}");
+
+    /* ---- link side ---- */
+    if (strcmp(s0, "h") == 0) {
+        char hid[17], sid[16];
+        kv_t h, sess;
+        int rc = link_check(s1, hid, &h, &sess, sid);
+        char actor[40];
+        if (rc) return jerr(res, rc, rc == 410 ? "link finished or expired" : rc == 409 ? "session not running" : "unknown link");
+        snprintf(actor, sizeof actor, "link:%s", hid);
+        if (!s2[0] && is_get) {
+            if (strlen(path) < 4 || path[strlen(path) - 1] != '/') {
+                hs_res_status(res, 301, 0);
+                { char loc[300]; snprintf(loc, sizeof loc, "/h/%s/", s1); hs_res_header(res, "Location", loc); }
+                hs_res_send(res, "", 0);
+                return HS_HANDLED;
+            }
+            return reply(res, 200, "text/html; charset=utf-8", wrap_html);
+        }
+        if (strcmp(s2, "info") == 0 && is_get) {
+            char b[500], r[300];
+            st_json_esc(r, sizeof r, kv_get(&h, "reason", ""));
+            snprintf(b, sizeof b, "{\"kind\":\"%s\",\"reason\":\"%s\",\"expires_in\":%ld}", kv_get(&h, "kind", ""), r,
+                     kv_num(&h, "expires", 0) - sy_wall_s());
+            return reply(res, 200, "application/json", b);
+        }
+        if (strcmp(s2, "done") == 0 && is_post) {
+            if (strcmp(kv_get(&h, "kind", ""), "handoff") != 0) return jerr(res, 400, "not a handoff link");
+            kv_set(&h, "status", "done");
+            handoff_save(hid, &h);
+            st_audit(actor, sid, "handoff-done", "");
+            return reply(res, 200, "application/json", "{\"status\":\"done\"}");
+        }
+        if (strcmp(s2, "v") == 0 && is_get) {
+            int fd = ((hs_request *)req)->conn ? ((hs_request *)req)->conn->fd : -1;
+            char np[16];
+            int r;
+            if (s3[0] == 0) snprintf(np, sizeof np, "/");
+            else if (strcmp(s3, "rfb") == 0) snprintf(np, sizeof np, "/rfb");
+            else return jerr(res, 404, "not found");
+            if (!s3[0] && path[strlen(path) - 1] != '/') {
+                char loc[300];
+                hs_res_status(res, 301, 0);
+                snprintf(loc, sizeof loc, "/h/%s/v/", s1);
+                hs_res_header(res, "Location", loc);
+                hs_res_send(res, "", 0);
+                return HS_HANDLED;
+            }
+            kv_setn(&sess, "last_active", sy_wall_s());
+            sess_save(sid, &sess);
+            r = fd >= 0 ? relay(req, fd, (int)kv_num(&sess, "web", 0), np, hid, actor, sid) : 502;
+            if (r) return jerr(res, r, "worker unreachable");
+            return HS_HANDLED;
+        }
+        return jerr(res, 404, "not found");
+    }
+
+    /* ---- API ---- */
+    if (strcmp(s0, "api") != 0) return jerr(res, 404, "not found");
+    has_auth = authz(req, role, sizeof role, who, sizeof who);
+    if (!has_auth) return jerr(res, 401, "bearer token required");
+    if (strcmp(role, "viewer") == 0 && !(is_get && strcmp(s1, "sessions") == 0)) return jerr(res, 403, "viewer role is read only");
+
+    if (strcmp(s1, "audit") == 0 && is_get) {
+        unsigned char *buf = 0;
+        int64_t n = 0;
+        char p[480];
+        long want = query_num(query, "n", 100), lines = 0, i, from;
+        if (strcmp(role, "admin") != 0) return jerr(res, 403, "admin only");
+        st_path(p, sizeof p, "audit.tsv");
+        if (sy_read_file(p, &buf, &n, 1 << 24) < 0) return reply(res, 200, "text/tab-separated-values", "");
+        for (i = 0; i < n; i++) if (buf[i] == '\n') lines++;
+        from = 0;
+        if (lines > want) { long skip = lines - want; for (i = 0; i < n && skip > 0; i++) if (buf[i] == '\n') { skip--; from = i + 1; } }
+        hs_res_status(res, 200, 0);
+        hs_res_header(res, "Content-Type", "text/tab-separated-values");
+        hs_res_send(res, buf + from, (long)(n - from));
+        mm_free(buf);
+        return HS_HANDLED;
+    }
+
+    if (strcmp(s1, "handoffs") == 0 && s2[0]) {
+        kv_t h;
+        const char *st;
+        char b[300];
+        int wait = query_num(query, "wait", 0);
+        long end;
+        if (handoff_load(s2, &h) < 0) return jerr(res, 404, "unknown handoff");
+        if (is_post && strcmp(s3, "cancel") == 0) {
+            if (strcmp(handoff_status(&h), "pending") == 0) { kv_set(&h, "status", "cancelled"); handoff_save(s2, &h); }
+            st_audit(who, kv_get(&h, "session", ""), "handoff-cancel", s2);
+            return reply(res, 200, "application/json", "{\"status\":\"cancelled\"}");
+        }
+        if (!is_get) return jerr(res, 405, "method not allowed");
+        if (wait > 60) wait = 60;
+        end = sy_now_ms() + wait * 1000L;
+        for (;;) {
+            st = handoff_status(&h);
+            if (strcmp(st, "pending") != 0 || sy_now_ms() >= end) break;
+            sy_sleep_ms(500);
+            handoff_load(s2, &h);
+        }
+        snprintf(b, sizeof b, "{\"id\":\"%s\",\"status\":\"%s\"}", s2, st);
+        return reply(res, 200, "application/json", b);
+    }
+
+    if (strcmp(s1, "sessions") != 0) return jerr(res, 404, "not found");
+
+    if (!s2[0]) {
+        if (is_get) {
+            char dir[480];
+            sy_dir_t d;
+            static char out[16384];
+            long o = 0;
+            int first = 1;
+            o += snprintf(out, sizeof out, "{\"sessions\":[");
+            st_path(dir, sizeof dir, "sessions");
+            if (sy_dir_open(&d, dir) >= 0) {
+                while (sy_dir_next(&d) > 0) {
+                    kv_t kv;
+                    char one[900];
+                    if (sess_load(d.name, &kv) < 0 || o + 920 > (long)sizeof out) continue;
+                    sess_json(one, sizeof one, d.name, &kv);
+                    o += snprintf(out + o, sizeof out - (size_t)o, "%s%s", first ? "" : ",", one);
+                    first = 0;
+                }
+                sy_dir_close(&d);
+            }
+            snprintf(out + o, sizeof out - (size_t)o, "]}");
+            return reply(res, 200, "application/json", out);
+        }
+        if (is_post) {
+            char *body = 0, id[9], dir[480], one[900], sz[32];
+            long bl = 0;
+            kv_t kv;
+            js_val *j = 0;
+            unsigned char r[4];
+            if (hs_req_body(req, &body, &bl, 8192) < 0) return jerr(res, 400, "bad body");
+            if (bl > 0) j = js_parse(body, bl, 0, 0);
+            if (body) mm_free(body);
+            kv_clear(&kv);
+            sy_random(r, 4);
+            cs_hex_encode(r, 4, id, 9);
+            kv_set(&kv, "name", j && js_str(js_get(j, "name")) ? js_str(js_get(j, "name")) : id);
+            snprintf(sz, sizeof sz, "%s", j && js_str(js_get(j, "size")) ? js_str(js_get(j, "size")) : "1280x800");
+            if (atoi(sz) < 320 || strchr(sz, 'x') == 0) snprintf(sz, sizeof sz, "1280x800");
+            kv_set(&kv, "size", sz);
+            kv_set(&kv, "url", j && js_str(js_get(j, "url")) ? js_str(js_get(j, "url")) : "about:blank");
+            if (j && js_get(j, "idle_min")) kv_setn(&kv, "idle_min", (long)js_num(js_get(j, "idle_min")));
+            kv_setn(&kv, "created", sy_wall_s()); kv_setn(&kv, "pid", 0);
+            if (j) js_free(j);
+            snprintf(dir, sizeof dir, "%s/sessions/%s", st_home(), id);
+            sy_mkdir_all(dir, 0700);
+            sess_save(id, &kv);
+            st_audit(who, id, "create", kv_get(&kv, "name", ""));
+            sess_json(one, sizeof one, id, &kv);
+            return reply(res, 201, "application/json", one);
+        }
+        return jerr(res, 405, "method not allowed");
+    }
+
+    {
+        kv_t kv;
+        char one[900];
+        if (sess_load(s2, &kv) < 0) return jerr(res, 404, "unknown session");
+        if (!s3[0] && is_get) { sess_json(one, sizeof one, s2, &kv); return reply(res, 200, "application/json", one); }
+        if (strcmp(s3, "start") == 0 && is_post) {
+            char why[200];
+            int rc = sess_start(s2, &kv, why, sizeof why);
+            if (rc < 0) { st_audit(who, s2, "start-failed", why); return jerr(res, rc == -ENOMEM ? 503 : 500, why); }
+            st_audit(who, s2, "start", "");
+            sess_load(s2, &kv);
+            sess_json(one, sizeof one, s2, &kv);
+            return reply(res, 200, "application/json", one);
+        }
+        if (strcmp(s3, "stop") == 0 && is_post) {
+            sess_stop(s2, &kv);
+            st_audit(who, s2, "stop", "");
+            sess_json(one, sizeof one, s2, &kv);
+            return reply(res, 200, "application/json", one);
+        }
+        if ((strcmp(s3, "handoff") == 0 || strcmp(s3, "view-link") == 0) && is_post) {
+            int is_h = strcmp(s3, "handoff") == 0;
+            char *body = 0, hid[17], url[600], b[900], u[700];
+            long bl = 0, ttl = is_h ? 1800 : 600;
+            js_val *j = 0;
+            char reason[240];
+            if (!sess_alive(&kv)) return jerr(res, 409, "session not running");
+            if (hs_req_body(req, &body, &bl, 8192) < 0) return jerr(res, 400, "bad body");
+            if (bl > 0) j = js_parse(body, bl, 0, 0);
+            if (body) mm_free(body);
+            if (j && js_get(j, "ttl_s")) { ttl = (long)js_num(js_get(j, "ttl_s")); if (ttl < 60) ttl = 60; if (ttl > 86400) ttl = 86400; }
+            snprintf(reason, sizeof reason, "%s", j && js_str(js_get(j, "reason")) ? js_str(js_get(j, "reason")) : "");
+            if (j) js_free(j);
+            if (is_h && session_waiting(s2, 0)) return jerr(res, 409, "a handoff is already waiting on this session");
+            if (link_make(s2, is_h ? "handoff" : "view", reason, ttl, hostv, hid, url, sizeof url) < 0) return jerr(res, 500, "cannot create link");
+            st_audit(who, s2, is_h ? "handoff-create" : "view-link", hid);
+            if (is_h) notify(reason, url);
+            st_json_esc(u, sizeof u, url);
+            snprintf(b, sizeof b, "{\"id\":\"%s\",\"url\":\"%s\",\"expires_in\":%ld}", hid, u, ttl);
+            return reply(res, 201, "application/json", b);
+        }
+        return jerr(res, 404, "not found");
+    }
+}
+
+/* ---------- idle reaper ---------- */
+
+static void reap(void) {
+    char dir[480];
+    sy_dir_t d;
+    st_path(dir, sizeof dir, "sessions");
+    if (sy_dir_open(&d, dir) < 0) return;
+    while (sy_dir_next(&d) > 0) {
+        kv_t kv;
+        long idle_min, la;
+        if (sess_load(d.name, &kv) < 0 || !sess_alive(&kv)) continue;
+        la = kv_num(&kv, "last_active", 0);
+        if (st_established((int)kv_num(&kv, "web", 0)) > 0 || st_established((int)kv_num(&kv, "cdp", 0)) > 0 ||
+            session_waiting(d.name, 0)) {
+            kv_setn(&kv, "last_active", sy_wall_s());
+            sess_save(d.name, &kv);
+            continue;
+        }
+        idle_min = kv_num(&kv, "idle_min", g_idle_min);
+        if (idle_min > 0 && sy_wall_s() - la > idle_min * 60) {
+            sess_stop(d.name, &kv);
+            st_audit("hub", d.name, "idle-stop", "");
+        }
+    }
+    sy_dir_close(&d);
+}
+
+/* ---------- main ---------- */
+
+static int eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
+
+static const char unit_fmt[] =
+    "[Unit]\nDescription=cxrb remote browser hub\nAfter=network.target\n\n"
+    "[Service]\nUser=cxrb\nEnvironment=HOME=/var/lib/cxrb\n"
+    "ExecStart=/usr/local/bin/cxrb serve --home /var/lib/cxrb --worker /usr/local/bin/cxrb-worker --listen %s\n"
+    "Restart=always\nRestartSec=3\nKillMode=process\nNoNewPrivileges=true\nProtectSystem=full\nPrivateTmp=false\n\n"
+    "[Install]\nWantedBy=multi-user.target\n";
+
+static int run_cmd(char **argv) {
+    char out[400];
+    int cut = 0, rc = sy_run(argv, out, sizeof out, &cut);
+    if (rc != 0) sy_eprintf("cxrb: %s failed (%d): %s\n", argv[0], rc, out);
+    return rc;
+}
+
+static int do_install(const char *worker, const char *listen, int dry) {
+    char unit[900];
+    snprintf(unit, sizeof unit, unit_fmt, listen);
+    if (dry) { printf("%s", unit); return 0; }
+    if (sy_euid() != 0) { sy_eprintf("cxrb install needs root\n"); return 1; }
+    if (!sy_exists(worker)) { sy_eprintf("cxrb install: worker %s not found (--worker PATH)\n", worker); return 1; }
+    {
+        char *useradd[] = {"useradd", "--system", "--create-home", "--home-dir", "/var/lib/cxrb", "--shell", "/usr/sbin/nologin", "cxrb", 0};
+        char *chown[] = {"chown", "-R", "cxrb:cxrb", "/var/lib/cxrb", 0};
+        char *reload[] = {"systemctl", "daemon-reload", 0};
+        char *enable[] = {"systemctl", "enable", "--now", "cxrb", 0};
+        char *init[] = {"runuser", "-u", "cxrb", "--", "/usr/local/bin/cxrb", "init", "--home", "/var/lib/cxrb", 0};
+        if (sy_copy("/proc/self/exe", "/usr/local/bin/cxrb", 0755) < 0 || sy_copy(worker, "/usr/local/bin/cxrb-worker", 0755) < 0) {
+            sy_eprintf("cxrb install: cannot copy binaries to /usr/local/bin\n");
+            return 1;
+        }
+        if (!sy_exists("/var/lib/cxrb")) run_cmd(useradd);
+        if (sy_write_file("/etc/systemd/system/cxrb.service", unit, (int64_t)strlen(unit), 0644) < 0) { sy_eprintf("cxrb install: cannot write the unit\n"); return 1; }
+        sy_mkdir_all("/var/lib/cxrb", 0700);
+        run_cmd(chown);
+        if (!sy_exists("/var/lib/cxrb/auth.tsv")) {
+            char tokout[200];
+            int cut = 0;
+            if (sy_run(init, tokout, sizeof tokout, &cut) == 0) printf("admin token (shown once): %s", tokout);
+        }
+        if (run_cmd(reload) != 0 || run_cmd(enable) != 0) return 1;
+    }
+    printf("cxrb is running on %s; logs: journalctl -u cxrb\n", listen);
+    return 0;
+}
+
+static int add_token(const char *name, const char *role) {
+    char tok[33], hex[65], p[480], line[300];
+    int fd;
+    if (!eq(role, "admin") && !eq(role, "operator") && !eq(role, "viewer")) { sy_eprintf("cxrb: role must be admin, operator or viewer\n"); return 2; }
+    if (st_token_new(tok) < 0) return 1;
+    st_hash(tok, hex);
+    st_path(p, sizeof p, "auth.tsv");
+    fd = sy_open(p, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    if (fd < 0) { sy_eprintf("cxrb: cannot write %s\n", p); return 1; }
+    sy_write_all(fd, line, snprintf(line, sizeof line, "%s\t%s\t%s\n", role, hex, name));
+    sy_close(fd);
+    printf("%s\n", tok);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *cmd = argc > 1 ? argv[1] : "";
+    char home[400], listen[100] = "127.0.0.1:8480", path[480];
+    int i, first = 2;
+    const char *h = sy_env("CXRB_HOME");
+    const char *name = 0, *role = 0;
+    if (h && h[0]) snprintf(home, sizeof home, "%s", h);
+    else snprintf(home, sizeof home, "%s/.cxrb", sy_env_or("HOME", "/tmp"));
+    if (eq(cmd, "install")) {
+        int dry = 0;
+        char wk[400] = "cxrb-worker";
+        char ls[100] = "127.0.0.1:8480";
+        for (i = 2; i < argc; i++) {
+            if (eq(argv[i], "--dry-run")) dry = 1;
+            else if (eq(argv[i], "--worker") && i + 1 < argc) snprintf(wk, sizeof wk, "%s", argv[++i]);
+            else if (eq(argv[i], "--listen") && i + 1 < argc) snprintf(ls, sizeof ls, "%s", argv[++i]);
+            else { sy_eprintf("cxrb install: unknown argument %s\n", argv[i]); return 2; }
+        }
+        return do_install(wk, ls, dry);
+    }
+    if (eq(cmd, "token")) { if (argc < 4) { sy_eprintf("usage: cxrb token NAME ROLE\n"); return 2; } name = argv[2]; role = argv[3]; first = 4; }
+    for (i = first; i < argc; i++) {
+        const char *a = argv[i];
+        int has = i + 1 < argc;
+        if (eq(a, "--home") && has) snprintf(home, sizeof home, "%s", argv[++i]);
+        else if (eq(a, "--listen") && has) snprintf(listen, sizeof listen, "%s", argv[++i]);
+        else if (eq(a, "--worker") && has) snprintf(g_worker, sizeof g_worker, "%s", argv[++i]);
+        else if (eq(a, "--chrome") && has) snprintf(g_chrome, sizeof g_chrome, "%s", argv[++i]);
+        else if (eq(a, "--xvfb") && has) snprintf(g_xvfb, sizeof g_xvfb, "%s", argv[++i]);
+        else if (eq(a, "--public-url") && has) snprintf(g_public, sizeof g_public, "%s", argv[++i]);
+        else if (eq(a, "--notify-url") && has) snprintf(g_notify, sizeof g_notify, "%s", argv[++i]);
+        else if (eq(a, "--no-browser")) g_no_browser = 1;
+        else if (eq(a, "--port-file") && has) snprintf(g_port_file, sizeof g_port_file, "%s", argv[++i]);
+        else if (eq(a, "--idle-min") && has) g_idle_min = atol(argv[++i]);
+        else if (eq(a, "--mem-reserve-mb") && has) g_reserve_mb = atol(argv[++i]);
+        else { sy_eprintf("cxrb: unknown argument %s\n", a); return 2; }
+    }
+    st_set_home(home);
+    if (eq(cmd, "init")) {
+        char d[480];
+        sy_mkdir_all(home, 0700);
+        snprintf(d, sizeof d, "%s/sessions", home); sy_mkdir_all(d, 0700);
+        snprintf(d, sizeof d, "%s/handoffs", home); sy_mkdir_all(d, 0700);
+        st_path(path, sizeof path, "auth.tsv");
+        if (sy_exists(path) == 1) { sy_eprintf("cxrb: %s exists; add tokens with: cxrb token NAME ROLE\n", path); return 1; }
+        return add_token("admin", "admin");
+    }
+    if (eq(cmd, "token")) return add_token(name, role);
+    if (eq(cmd, "serve")) {
+        hs_server *srv;
+        hs_config_t cfg;
+        char host[64];
+        int port, rc;
+        long next_reap = 0;
+        const char *colon = strrchr(listen, ':');
+        if (!colon) { sy_eprintf("cxrb: --listen needs HOST:PORT\n"); return 2; }
+        snprintf(host, sizeof host, "%.*s", (int)(colon - listen), listen);
+        port = atoi(colon + 1);
+        sy_sig_ignore(13);
+        sy_mkdir_all(home, 0700);
+        hs_config_init(&cfg);
+        cfg.bind_addr = host; cfg.port = port; cfg.serve_mode = HS_SERVE_FORK; cfg.max_children = 64;
+        cfg.idle_timeout_ms = 5000; cfg.keep_alive_max = 1;
+        if (strcmp(host, "127.0.0.1") != 0 && strcmp(host, "localhost") != 0) cfg.allow_non_loopback = 1;
+        rc = hs_listen_cfg(&srv, &cfg);
+        if (rc < 0) { sy_eprintf("cxrb: cannot listen on %s: %d\n", listen, rc); return 1; }
+        if (g_port_file[0]) {
+            char pb[16];
+            sy_write_file(g_port_file, pb, snprintf(pb, sizeof pb, "%d\n", sy_tcp_port(hs_listen_fd(srv))), 0600);
+        }
+        st_audit("hub", "-", "serve", listen);
+        sy_sig_watch(15); sy_sig_watch(2);
+        for (;;) {
+            if (sy_sig_taken(15) > 0 || sy_sig_taken(2) > 0) break;
+            hs_step(srv, handle, 0, 500);
+            if (sy_now_ms() >= next_reap) { reap(); next_reap = sy_now_ms() + 10000; }
+        }
+        hs_close(srv, 1000);
+        return 0;
+    }
+    sy_eprintf("usage: cxrb init | token NAME ROLE | serve [--home DIR] [--listen HOST:PORT] [--worker PATH] [--chrome PATH]\n"
+               "            [--xvfb PATH] [--public-url URL] [--notify-url URL] [--idle-min N] [--mem-reserve-mb N]\n");
+    return 2;
+}
