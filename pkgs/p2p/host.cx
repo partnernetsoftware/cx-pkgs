@@ -1,0 +1,531 @@
+/* p2p.host -- blocking libp2p connection over TCP: multistream-select 1.0 -> /noise -> multistream-select -> /yamux/1.0.0,
+ * with built-in /ipfs/ping/1.0.0 and /ipfs/id/1.0.0 handlers. One thread per connection; every wait has a deadline.
+ *
+ *   lph_dial(ip, port, id_seed, timeout_ms)  -> conn* or NULL        (outbound; verifies nothing about the remote id, see lph_remote_id)
+ *   lph_expect_peer(c, "12D3Koo...")          after dial: -EACCES if the authenticated remote id differs (call before use)
+ *   lph_listen(port) -> fd;  lph_accept(fd, id_seed, timeout_ms)     -> conn* or NULL   (inbound)
+ *   lph_remote_id(c, pub32);  lph_close(c)
+ *   lph_serve(c, ms)               pump frames for up to ms (or until the peer closes); answers ping and identify; 0 ok, 1 closed, <0 error
+ *   lph_ping(c, &rtt_us)           open a stream, negotiate /ipfs/ping/1.0.0, echo 32 random bytes; 0 ok or -errno
+ *   lph_identify(c, agent, acap, protos, pcap)  fetch /ipfs/id/1.0.0 (agentVersion and a comma separated protocol list) 0 or -errno
+ *   lph_open(c, proto) -> stream id (>0) after negotiating `proto`, or -errno;  lph_write / lph_read / lph_fin for application streams.
+ * Frames follow libp2p/specs (noise, yamux, multistream-select, ping, identify); length prefixes are big endian, mss lines unsigned-varint. */
+#pragma cx module host
+#pragma cx use mem.bytes
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.net
+#pragma cx use sys.time
+#pragma cx use sys.syscall
+#pragma cx use crypto.ed25519sign
+#pragma cx use p2p.mf
+#pragma cx use p2p.pb
+#pragma cx use p2p.peerid
+#pragma cx use p2p.lpnoise
+
+enum { LPH_MAXS = 16, LPH_RXCAP = 262144, LPH_CHUNK = 16384 };
+enum { LPH_DATA = 0, LPH_WUP = 1, LPH_PING = 2, LPH_GOAWAY = 3 };
+enum { LPH_SYN = 1, LPH_ACK = 2, LPH_FIN = 4, LPH_RST = 8 };
+
+typedef struct {
+    unsigned id;
+    int used, proto, remote_fin, local_fin, reset;   /* proto: 0 negotiating inbound, 1 ping, 2 identify, 3 unknown, -1 application-owned */
+    unsigned send_win, consumed;
+    unsigned char *rx;
+    long rxn;
+} lph_stream_t;
+
+typedef struct {
+    int fd, initiator, timeout_ms, closed, goaway;
+    lpn_t t;
+    unsigned char seed[32], pub[32], rid[32];
+    unsigned next_id;
+    unsigned char raw[70000]; long rawn;                       /* bytes read from the socket, not yet consumed */
+    unsigned char pt[65536]; long ptn, ptoff;                  /* decrypted bytes not yet consumed */
+    unsigned char wbuf[65600];
+    lph_stream_t s[LPH_MAXS];
+} lph_conn_t;
+
+/* ---------- raw socket I/O ---------- */
+static int lph_fill(lph_conn_t *c, long need, sy_deadline_t d) {
+    while (c->rawn < need) {
+        long r = sy_tcp_recv_until(c->fd, c->raw + c->rawn, (long)sizeof c->raw - c->rawn, d);
+        if (r == 0) return -ECONNRESET;
+        if (r < 0) return (int)r;
+        c->rawn += r;
+    }
+    return 0;
+}
+static void lph_eat(lph_conn_t *c, long n) { c->rawn -= n; if (c->rawn) memmove(c->raw, c->raw + n, (size_t)c->rawn); }
+
+static int lph_send_raw(lph_conn_t *c, const void *p, long n) {
+    sy_deadline_t d = sy_deadline_in(c->timeout_ms);
+    const unsigned char *q = (const unsigned char *)p;
+    while (n > 0) {
+        long r = sy_tcp_send_until(c->fd, q, n, d);
+        if (r <= 0) return r < 0 ? (int)r : -EPIPE;
+        q += r; n -= r;
+    }
+    return 0;
+}
+
+/* one length-prefixed (2 bytes BE) noise frame -> body pointer in c->raw (valid until lph_eat) */
+static long lph_frame(lph_conn_t *c, sy_deadline_t d) {
+    long n;
+    int rc = lph_fill(c, 2, d); if (rc < 0) return rc;
+    n = ((long)c->raw[0] << 8) | c->raw[1];
+    rc = lph_fill(c, 2 + n, d); if (rc < 0) return rc;
+    return n;
+}
+static int lph_send_frame(lph_conn_t *c, const unsigned char *body, long n) {
+    static unsigned char tmp[65540];
+    tmp[0] = (unsigned char)(n >> 8); tmp[1] = (unsigned char)n;
+    memcpy(tmp + 2, body, (size_t)n);
+    return lph_send_raw(c, tmp, n + 2);
+}
+
+/* ---------- multistream-select line codec ---------- */
+static int lph_mss_put(const char *proto, unsigned char *out) {
+    int l = (int)strlen(proto) + 1, k = mf_uv_put((unsigned long long)l, out);
+    memcpy(out + k, proto, (size_t)(l - 1)); out[k + l - 1] = '\n';
+    return k + l;
+}
+/* parse one line from buf: returns consumed or 0 if incomplete, -EBADMSG; line text without '\n' in out */
+static long lph_mss_get(const unsigned char *b, long n, char *out, long cap) {
+    unsigned long long l;
+    int k;
+    if (n <= 0) return 0;
+    k = mf_uv_get(b, n, &l);
+    if (k < 0) return n >= 10 ? -EBADMSG : 0;
+    if (l == 0 || l > 1024 || (long)l >= cap) return -EBADMSG;
+    if (n < k + (long)l) return 0;
+    if (b[k + l - 1] != '\n') return -EBADMSG;
+    memcpy(out, b + k, (size_t)(l - 1)); out[l - 1] = 0;
+    return k + (long)l;
+}
+
+/* ---------- plaintext (post-noise) I/O ---------- */
+static int lph_ptfill(lph_conn_t *c, long need, sy_deadline_t d) {
+    while (c->ptn - c->ptoff < need) {
+        long n = lph_frame(c, d), r;
+        if (n < 0) return (int)n;
+        if (c->ptoff) { memmove(c->pt, c->pt + c->ptoff, (size_t)(c->ptn - c->ptoff)); c->ptn -= c->ptoff; c->ptoff = 0; }
+        r = lpn_open(&c->t, c->raw + 2, n, c->pt + c->ptn, (long)sizeof c->pt - c->ptn);
+        lph_eat(c, 2 + n);
+        if (r < 0) return (int)r;
+        c->ptn += r;
+    }
+    return 0;
+}
+
+static int lph_send_sec(lph_conn_t *c, const unsigned char *p, long n) {
+    long r;
+    if (n > 65519) return -ERANGE;
+    r = lpn_seal(&c->t, p, n, c->wbuf, (long)sizeof c->wbuf);
+    if (r < 0) return (int)r;
+    return lph_send_frame(c, c->wbuf, r);
+}
+
+/* ---------- yamux ---------- */
+static int lph_ymhdr(lph_conn_t *c, int type, int flags, unsigned sid, unsigned len, const unsigned char *payload, long plen) {
+    static unsigned char f[12 + LPH_CHUNK];
+    f[0] = 0; f[1] = (unsigned char)type; f[2] = (unsigned char)(flags >> 8); f[3] = (unsigned char)flags;
+    f[4] = (unsigned char)(sid >> 24); f[5] = (unsigned char)(sid >> 16); f[6] = (unsigned char)(sid >> 8); f[7] = (unsigned char)sid;
+    f[8] = (unsigned char)(len >> 24); f[9] = (unsigned char)(len >> 16); f[10] = (unsigned char)(len >> 8); f[11] = (unsigned char)len;
+    if (plen > LPH_CHUNK) return -ERANGE;
+    if (plen) memcpy(f + 12, payload, (size_t)plen);
+    return lph_send_sec(c, f, 12 + plen);
+}
+
+static lph_stream_t *lph_find(lph_conn_t *c, unsigned id) {
+    int i;
+    for (i = 0; i < LPH_MAXS; i++) if (c->s[i].used && c->s[i].id == id) return &c->s[i];
+    return 0;
+}
+static lph_stream_t *lph_new(lph_conn_t *c, unsigned id, int proto) {
+    int i;
+    for (i = 0; i < LPH_MAXS; i++) if (!c->s[i].used) {
+        lph_stream_t *s = &c->s[i];
+        memset(s, 0, sizeof *s);
+        s->rx = (unsigned char *)malloc(LPH_RXCAP);
+        if (!s->rx) return 0;
+        s->used = 1; s->id = id; s->proto = proto; s->send_win = 262144;
+        return s;
+    }
+    return 0;
+}
+static void lph_free_stream(lph_stream_t *s) { if (s->rx) free(s->rx); memset(s, 0, sizeof *s); }
+
+static void lph_wrote_ident(lph_conn_t *c, lph_stream_t *s);
+
+static int lph_reply(lph_conn_t *c, lph_stream_t *s, const void *p, long n) {
+    const unsigned char *q = (const unsigned char *)p;
+    while (n > 0) {
+        long k = n > LPH_CHUNK ? LPH_CHUNK : n;
+        int rc = lph_ymhdr(c, LPH_DATA, 0, s->id, (unsigned)k, q, k);
+        if (rc < 0) return rc;
+        q += k; n -= k;
+    }
+    return 0;
+}
+
+static void lph_consume(lph_stream_t *s, long n) { s->rxn -= n; if (s->rxn) memmove(s->rx, s->rx + n, (size_t)s->rxn); }
+
+static int lph_ack_window(lph_conn_t *c, lph_stream_t *s, long n) {
+    s->consumed += (unsigned)n;
+    if (s->consumed >= 131072) { unsigned d = s->consumed; s->consumed = 0; return lph_ymhdr(c, LPH_WUP, 0, s->id, d, 0, 0); }
+    return 0;
+}
+
+/* inbound stream protocol handling */
+static int lph_dispatch(lph_conn_t *c, lph_stream_t *s) {
+    char line[160];
+    unsigned char out[200];
+    for (;;) {
+        if (s->proto == 0) {
+            long k = lph_mss_get(s->rx, s->rxn, line, sizeof line);
+            int w;
+            if (k == 0) return 0;
+            if (k < 0) { lph_ymhdr(c, LPH_WUP, LPH_RST, s->id, 0, 0, 0); s->reset = 1; return 0; }
+            lph_consume(s, k); lph_ack_window(c, s, k);
+            if (strcmp(line, "/multistream/1.0.0") == 0) { w = lph_mss_put(line, out); lph_reply(c, s, out, w); }
+            else if (strcmp(line, "/ipfs/ping/1.0.0") == 0) { w = lph_mss_put(line, out); lph_reply(c, s, out, w); s->proto = 1; }
+            else if (strcmp(line, "/ipfs/id/1.0.0") == 0) { w = lph_mss_put(line, out); lph_reply(c, s, out, w); s->proto = 2; lph_wrote_ident(c, s); }
+            else { w = lph_mss_put("na", out); lph_reply(c, s, out, w); }
+        } else if (s->proto == 1) {
+            if (s->rxn < 32) return 0;
+            { unsigned char b[32]; memcpy(b, s->rx, 32); lph_consume(s, 32); lph_ack_window(c, s, 32); lph_reply(c, s, b, 32); }
+        } else { lph_consume(s, s->rxn); return 0; }
+    }
+}
+
+static void lph_wrote_ident(lph_conn_t *c, lph_stream_t *s) {
+    unsigned char pb[400], pk[36], m[420];
+    long n = 0, k;
+    pid_pub_pb(c->pub, pk);
+    n += pb_put_bytes(1, pk, 36, pb + n, sizeof pb - n);
+    n += pb_put_bytes(3, "/ipfs/id/1.0.0", 14, pb + n, sizeof pb - n);
+    n += pb_put_bytes(3, "/ipfs/ping/1.0.0", 16, pb + n, sizeof pb - n);
+    n += pb_put_bytes(5, "ipfs/0.1.0", 10, pb + n, sizeof pb - n);
+    n += pb_put_bytes(6, "cx-p2p/0.1", 10, pb + n, sizeof pb - n);
+    k = mf_uv_put((unsigned long long)n, m);
+    memcpy(m + k, pb, (size_t)n);
+    lph_reply(c, s, m, k + n);
+    lph_ymhdr(c, LPH_DATA, LPH_FIN, s->id, 0, 0, 0);
+    s->local_fin = 1;
+}
+
+/* read and process one yamux frame */
+static int lph_pump(lph_conn_t *c, sy_deadline_t d) {
+    unsigned char h[12];
+    unsigned type, flags, sid, len;
+    lph_stream_t *s;
+    int rc = lph_ptfill(c, 12, d);
+    if (rc < 0) return rc;
+    memcpy(h, c->pt + c->ptoff, 12); c->ptoff += 12;
+    if (h[0] != 0) return -EPROTO;
+    type = h[1]; flags = ((unsigned)h[2] << 8) | h[3];
+    sid = ((unsigned)h[4] << 24) | ((unsigned)h[5] << 16) | ((unsigned)h[6] << 8) | h[7];
+    len = ((unsigned)h[8] << 24) | ((unsigned)h[9] << 16) | ((unsigned)h[10] << 8) | h[11];
+    if (type == LPH_PING) {
+        if (!(flags & LPH_ACK)) lph_ymhdr(c, LPH_PING, LPH_ACK, 0, len, 0, 0);
+        return 0;
+    }
+    if (type == LPH_GOAWAY) { c->goaway = 1; return 0; }
+    s = lph_find(c, sid);
+    if (!s && (flags & LPH_SYN) && sid != 0 && (sid & 1) == (c->initiator ? 0u : 1u)) {
+        s = lph_new(c, sid, 0);
+        if (s) lph_ymhdr(c, LPH_WUP, LPH_ACK, sid, 0, 0, 0);
+    }
+    if (type == LPH_DATA) {
+        if (len) {
+            long got = 0;
+            if (len > 262144) return -EPROTO;
+            rc = lph_ptfill(c, (long)len, d); if (rc < 0) return rc;
+            if (s && s->rxn + (long)len <= LPH_RXCAP) { memcpy(s->rx + s->rxn, c->pt + c->ptoff, len); s->rxn += (long)len; got = 1; }
+            else if (s) { lph_ymhdr(c, LPH_WUP, LPH_RST, sid, 0, 0, 0); s->reset = 1; }
+            (void)got;
+            c->ptoff += len;
+        }
+    } else if (type == LPH_WUP) {
+        if (s) s->send_win += len;
+    }
+    if (s) {
+        if (flags & LPH_FIN) s->remote_fin = 1;
+        if (flags & LPH_RST) s->reset = 1;
+        if (s->proto >= 0 && s->proto != 3) lph_dispatch(c, s);
+        if (s->reset || (s->remote_fin && s->local_fin)) { if (s->proto >= 0) lph_free_stream(s); }
+    }
+    return 0;
+}
+
+/* ---------- connection setup ---------- */
+static int lph_expect_line(lph_conn_t *c, int secure, const char *want, sy_deadline_t d) {
+    char line[160];
+    for (;;) {
+        long k;
+        if (secure) { k = lph_mss_get(c->pt + c->ptoff, c->ptn - c->ptoff, line, sizeof line); }
+        else { k = lph_mss_get(c->raw, c->rawn, line, sizeof line); }
+        if (k < 0) return -EBADMSG;
+        if (k > 0) {
+            if (secure) c->ptoff += k; else lph_eat(c, k);
+            return strcmp(line, want) == 0 ? 0 : -EPROTONOSUPPORT;
+        }
+        { int rc = secure ? lph_ptfill(c, (c->ptn - c->ptoff) + 1, d) : lph_fill(c, c->rawn + 1, d); if (rc < 0) return rc; }
+    }
+}
+
+static lph_conn_t *lph_new_conn(int fd, int initiator, const unsigned char seed[32], int timeout_ms) {
+    lph_conn_t *c = (lph_conn_t *)calloc(1, sizeof *c);
+    if (!c) return 0;
+    c->fd = fd; c->initiator = initiator; c->timeout_ms = timeout_ms; c->next_id = initiator ? 1 : 2;
+    memcpy(c->seed, seed, 32);
+    cs_ed25519_pubkey(seed, c->pub);
+    sy_fd_nonblock(fd, 1);
+    return c;
+}
+
+static int lph_handshake(lph_conn_t *c) {
+    sy_deadline_t d = sy_deadline_in(c->timeout_ms);
+    unsigned char m[600], o[64];
+    lpn_hs_t *h = (lpn_hs_t *)calloc(1, sizeof *h);
+    long n;
+    int rc, w;
+    if (!h) return -ENOMEM;
+    if (c->initiator) {
+        w = lph_mss_put("/multistream/1.0.0", o); w += lph_mss_put("/noise", o + w);
+        if ((rc = lph_send_raw(c, o, w)) < 0) goto out;
+        if ((rc = lph_expect_line(c, 0, "/multistream/1.0.0", d)) < 0) goto out;
+        if ((rc = lph_expect_line(c, 0, "/noise", d)) < 0) goto out;
+        lpn_hs_init(h, 1, c->seed);
+        n = lpn_hs_write(h, m, sizeof m); if (n < 0) { rc = (int)n; goto out; }
+        if ((rc = lph_send_frame(c, m, n)) < 0) goto out;
+        n = lph_frame(c, d); if (n < 0) { rc = (int)n; goto out; }
+        rc = lpn_hs_read(h, c->raw + 2, n); lph_eat(c, 2 + n); if (rc < 0) goto out;
+        n = lpn_hs_write(h, m, sizeof m); if (n < 0) { rc = (int)n; goto out; }
+        if ((rc = lph_send_frame(c, m, n)) < 0) goto out;
+    } else {
+        for (;;) {                                   /* multistream header, then propose until /noise */
+            char line[160];
+            long k;
+            for (;;) {
+                k = lph_mss_get(c->raw, c->rawn, line, sizeof line);
+                if (k != 0) break;
+                if ((rc = lph_fill(c, c->rawn + 1, d)) < 0) goto out;
+            }
+            if (k < 0) { rc = -EBADMSG; goto out; }
+            lph_eat(c, k);
+            if (strcmp(line, "/multistream/1.0.0") == 0 || strcmp(line, "/noise") == 0) {
+                w = lph_mss_put(line, o); if ((rc = lph_send_raw(c, o, w)) < 0) goto out;
+                if (line[1] == 'n') break;
+            } else { w = lph_mss_put("na", o); if ((rc = lph_send_raw(c, o, w)) < 0) goto out; }
+        }
+        lpn_hs_init(h, 0, c->seed);
+        n = lph_frame(c, d); if (n < 0) { rc = (int)n; goto out; }
+        rc = lpn_hs_read(h, c->raw + 2, n); lph_eat(c, 2 + n); if (rc < 0) goto out;
+        n = lpn_hs_write(h, m, sizeof m); if (n < 0) { rc = (int)n; goto out; }
+        if ((rc = lph_send_frame(c, m, n)) < 0) goto out;
+        n = lph_frame(c, d); if (n < 0) { rc = (int)n; goto out; }
+        rc = lpn_hs_read(h, c->raw + 2, n); lph_eat(c, 2 + n); if (rc < 0) goto out;
+    }
+    if ((rc = lpn_hs_remote_id(h, c->rid)) < 0) goto out;
+    if ((rc = lpn_hs_split(h, &c->t)) < 0) goto out;
+    /* muxer negotiation inside the secure channel */
+    if (c->initiator) {
+        w = lph_mss_put("/multistream/1.0.0", m); w += lph_mss_put("/yamux/1.0.0", m + w);
+        if ((rc = lph_send_sec(c, m, w)) < 0) goto out;
+        if ((rc = lph_expect_line(c, 1, "/multistream/1.0.0", d)) < 0) goto out;
+        if ((rc = lph_expect_line(c, 1, "/yamux/1.0.0", d)) < 0) goto out;
+    } else {
+        for (;;) {
+            char line[160];
+            long k;
+            for (;;) {
+                k = lph_mss_get(c->pt + c->ptoff, c->ptn - c->ptoff, line, sizeof line);
+                if (k != 0) break;
+                if ((rc = lph_ptfill(c, (c->ptn - c->ptoff) + 1, d)) < 0) goto out;
+            }
+            if (k < 0) { rc = -EBADMSG; goto out; }
+            c->ptoff += k;
+            if (strcmp(line, "/multistream/1.0.0") == 0 || strcmp(line, "/yamux/1.0.0") == 0) {
+                w = lph_mss_put(line, m); if ((rc = lph_send_sec(c, m, w)) < 0) goto out;
+                if (line[1] == 'y') break;
+            } else { w = lph_mss_put("na", m); if ((rc = lph_send_sec(c, m, w)) < 0) goto out; }
+        }
+    }
+    rc = 0;
+out:
+    memset(h, 0, sizeof *h); free(h);
+    return rc;
+}
+
+static int lph_last_err;
+int lph_err(void) { return lph_last_err; }
+
+lph_conn_t *lph_dial(const char *ip, int port, const unsigned char seed[32], int timeout_ms) {
+    sy_addr_t a;
+    int fd;
+    lph_conn_t *c;
+    if (sy_addr_parse(&a, ip, port) < 0) return 0;
+    fd = sy_tcp_connect_to(&a, timeout_ms);
+    if (fd < 0) return 0;
+    c = lph_new_conn(fd, 1, seed, timeout_ms);
+    if (!c) { sy_close(fd); return 0; }
+    lph_last_err = lph_handshake(c);
+    if (lph_last_err < 0) { sy_close(fd); free(c); return 0; }
+    return c;
+}
+
+int lph_listen(int port) { return sy_tcp_listen(port, 16); }
+
+lph_conn_t *lph_accept(int lfd, const unsigned char seed[32], int timeout_ms) {
+    int fd = sy_tcp_accept(lfd, timeout_ms);
+    lph_conn_t *c;
+    if (fd < 0) return 0;
+    c = lph_new_conn(fd, 0, seed, timeout_ms);
+    if (!c) { sy_close(fd); return 0; }
+    if (lph_handshake(c) < 0) { sy_close(fd); free(c); return 0; }
+    return c;
+}
+
+int lph_remote_id(const lph_conn_t *c, unsigned char pub[32]) { memcpy(pub, c->rid, 32); return 0; }
+
+int lph_expect_peer(const lph_conn_t *c, const char *peer_text) {
+    char t[100];
+    if (pid_text(c->rid, t, sizeof t) < 0) return -EINVAL;
+    return strcmp(t, peer_text) == 0 ? 0 : -EACCES;
+}
+
+void lph_close(lph_conn_t *c) {
+    int i;
+    if (!c) return;
+    for (i = 0; i < LPH_MAXS; i++) if (c->s[i].used) lph_free_stream(&c->s[i]);
+    sy_close(c->fd);
+    free(c);
+}
+
+int lph_serve(lph_conn_t *c, long ms) {
+    sy_deadline_t d = sy_deadline_in(ms);
+    for (;;) {
+        int rc = lph_pump(c, d);
+        if (rc == -ECONNRESET) return 1;
+        if (rc == -ETIMEDOUT) return 0;
+        if (rc < 0) return rc;
+        if (c->goaway) return 1;
+    }
+}
+
+/* ---------- application streams ---------- */
+static int lph_wait_line(lph_conn_t *c, lph_stream_t *s, const char *want, sy_deadline_t d) {
+    char line[160];
+    for (;;) {
+        long k = lph_mss_get(s->rx, s->rxn, line, sizeof line);
+        int rc;
+        if (k < 0) return -EBADMSG;
+        if (k > 0) { lph_consume(s, k); lph_ack_window(c, s, k); return strcmp(line, want) == 0 ? 0 : -EPROTONOSUPPORT; }
+        rc = lph_pump(c, d); if (rc < 0) return rc;
+        if (s->reset) return -ECONNRESET;
+    }
+}
+
+int lph_open(lph_conn_t *c, const char *proto) {
+    sy_deadline_t d = sy_deadline_in(c->timeout_ms);
+    unsigned char m[200];
+    lph_stream_t *s;
+    int w, rc;
+    unsigned id = c->next_id;
+    s = lph_new(c, id, -1);
+    if (!s) return -ENOMEM;
+    c->next_id += 2;
+    if ((rc = lph_ymhdr(c, LPH_WUP, LPH_SYN, id, 0, 0, 0)) < 0) return rc;
+    w = lph_mss_put("/multistream/1.0.0", m); w += lph_mss_put(proto, m + w);
+    if ((rc = lph_reply(c, s, m, w)) < 0) return rc;
+    if ((rc = lph_wait_line(c, s, "/multistream/1.0.0", d)) < 0) return rc;
+    if ((rc = lph_wait_line(c, s, proto, d)) < 0) return rc;
+    return (int)id;
+}
+
+int lph_write(lph_conn_t *c, int sid, const void *p, long n) {
+    lph_stream_t *s = lph_find(c, (unsigned)sid);
+    sy_deadline_t d = sy_deadline_in(c->timeout_ms);
+    const unsigned char *q = (const unsigned char *)p;
+    if (!s) return -EBADF;
+    while (n > 0) {
+        long k = n > LPH_CHUNK ? LPH_CHUNK : n;
+        int rc;
+        while (s->send_win == 0) { rc = lph_pump(c, d); if (rc < 0) return rc; if (s->reset) return -ECONNRESET; }
+        if ((unsigned)k > s->send_win) k = (long)s->send_win;
+        rc = lph_ymhdr(c, LPH_DATA, 0, s->id, (unsigned)k, q, k); if (rc < 0) return rc;
+        s->send_win -= (unsigned)k; q += k; n -= k;
+    }
+    return 0;
+}
+
+/* read up to cap bytes (at least min); returns count, 0 at remote FIN, -errno */
+long lph_read(lph_conn_t *c, int sid, void *buf, long cap, long min) {
+    lph_stream_t *s = lph_find(c, (unsigned)sid);
+    sy_deadline_t d = sy_deadline_in(c->timeout_ms);
+    long n;
+    if (!s) return -EBADF;
+    while (s->rxn < min && !s->remote_fin && !s->reset) { int rc = lph_pump(c, d); if (rc < 0) return rc; }
+    if (s->reset) return -ECONNRESET;
+    n = s->rxn < cap ? s->rxn : cap;
+    memcpy(buf, s->rx, (size_t)n);
+    lph_consume(s, n); lph_ack_window(c, s, n);
+    return n;
+}
+
+int lph_fin(lph_conn_t *c, int sid) {
+    lph_stream_t *s = lph_find(c, (unsigned)sid);
+    if (!s) return -EBADF;
+    s->local_fin = 1;
+    return lph_ymhdr(c, LPH_DATA, LPH_FIN, s->id, 0, 0, 0);
+}
+
+void lph_release(lph_conn_t *c, int sid) { lph_stream_t *s = lph_find(c, (unsigned)sid); if (s) lph_free_stream(s); }
+
+int lph_ping(lph_conn_t *c, long *rtt_us) {
+    unsigned char a[32], b[32];
+    long t0, n;
+    int sid = lph_open(c, "/ipfs/ping/1.0.0"), rc;
+    if (sid < 0) return sid;
+    sy_random(a, 32);
+    t0 = sy_mono_ns();
+    if ((rc = lph_write(c, sid, a, 32)) < 0) return rc;
+    n = lph_read(c, sid, b, 32, 32);
+    if (rtt_us) *rtt_us = (sy_mono_ns() - t0) / 1000;
+    lph_fin(c, sid); lph_release(c, sid);
+    if (n < 0) return (int)n;
+    return (n == 32 && memcmp(a, b, 32) == 0) ? 0 : -EBADMSG;
+}
+
+int lph_identify(lph_conn_t *c, char *agent, int acap, char *protos, int pcap) {
+    static unsigned char buf[8192];
+    int sid = lph_open(c, "/ipfs/id/1.0.0");
+    long n = 0, k;
+    unsigned long long l;
+    int field, wire, kk, po = 0;
+    unsigned long long v;
+    const unsigned char *p, *q;
+    long len, r;
+    if (sid < 0) return sid;
+    for (;;) {                                         /* read until FIN */
+        r = lph_read(c, sid, buf + n, (long)sizeof buf - n, 1);
+        if (r < 0) return (int)r;
+        if (r == 0) break;
+        n += r;
+        { lph_stream_t *s = lph_find(c, (unsigned)sid); if (s && s->remote_fin && s->rxn == 0) break; }
+    }
+    lph_release(c, sid);
+    kk = mf_uv_get(buf, n, &l);
+    if (kk < 0 || (long)l > n - kk) return -EBADMSG;
+    p = buf + kk; n = (long)l;
+    if (agent && acap) agent[0] = 0;
+    if (protos && pcap) protos[0] = 0;
+    while ((k = pb_next(p, n, &field, &wire, &v, &q, &len)) > 0) {
+        if (field == 6 && wire == 2 && agent && len < acap) { memcpy(agent, q, (size_t)len); agent[len] = 0; }
+        if (field == 3 && wire == 2 && protos && po + len + 2 < pcap) { if (po) protos[po++] = ','; memcpy(protos + po, q, (size_t)len); po += (int)len; protos[po] = 0; }
+        p += k; n -= k;
+    }
+    return k < 0 ? -EBADMSG : 0;
+}

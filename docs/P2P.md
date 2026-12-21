@@ -1,0 +1,32 @@
+# libp2p + IPFS stack in cx (design and phases)
+
+Goal: a decentralised networking base written from the public specs only (libp2p/specs, ipfs/specs, multiformats),
+no third-party code. Reusable libraries live in `pkgs/p2p/`; apps (cxlink and others) live outside this repo and
+depend on them. Interop target: a stock go-libp2p or rust-libp2p node, run in the check as the reference peer.
+
+## Module map (pkgs/p2p, prefix `p2p.`)
+
+| Module | Spec | Notes |
+|---|---|---|
+| `mf` | multiformats: unsigned-varint, multibase (base16/32/58btc/64url), multihash (identity, sha2-256), CID v0/v1 | pure codec, no I/O |
+| `maddr` | multiaddr: ip4 ip6 dns tcp udp quic-v1 ws wss p2p | text <-> binary |
+| `pb` | protobuf wire subset (varint, length-delimited) | used by keys, noise payload, identify |
+| `peerid` | peer-ids, keys (Ed25519 first), signed envelopes later | identity multihash for Ed25519 keys |
+| `mss` | multistream-select 1.0 | negotiates over any byte stream |
+| `lpnoise` | libp2p-noise: Noise_XX_25519_ChaChaPoly_SHA256 with signed static key payload | reuses crypto x25519, chacha20poly1305, sha256 |
+| `yamux` | yamux muxer | streams, windows, ping, go-away |
+| `host` | dial/listen over TCP, upgrade (mss -> noise -> mss -> yamux), protocol handlers | /ipfs/ping/1.0.0, /ipfs/id/1.0.0 |
+
+`pkgs/noise` (IK, BLAKE2s) is the WireGuard-style pinned-peer handshake used by cxlink direct links; libp2p needs XX
+with SHA-256, so `lpnoise` is a separate module sharing the same primitives.
+
+## Phases
+
+1. P1 (this branch): mf, maddr, pb, peerid, mss, lpnoise, yamux, host over TCP, identify + ping; interop check against go-libp2p.
+2. P2: WebSocket transport (net.ws), Kademlia DHT (/ipfs/kad/1.0.0), identify push, AutoNAT.
+3. P3: circuit relay v2 + DCUtR hole punching (pkgs/stun for address discovery), QUIC transport once cx has a UDP/TLS-QUIC base.
+4. P4: IPFS: CIDs/DAG-PB/UnixFS, block store (pkgs/kv), Bitswap 1.2, simple gateway.
+
+Rules: a spec ambiguity is settled by a known-answer vector produced by the reference implementation, checked into the
+check file as hex; every module has a `check-*.cx`, wired in `facts/apps-tests-manifest.tsv` (6 targets).
+Gaps in base/ go to cc (company-dev-hub draft PR #9); std/pkgs gaps are fixed here.
