@@ -111,7 +111,7 @@ Esc/Tab/Ctrl keys row. Tested on iOS Safari and Android Chrome (deliverable 4, n
 | G1 | No JPEG encoder (baseline DCT + Huffman); cqfpng and Hextile are heavy for photos/video on slow links | new `pkgs/jpeg` | write baseline encoder, then use it in `cxv1` tiles; v1 ships on Hextile/PNG |
 | G2 | WebRTC (ICE, DTLS-SRTP, SCTP, H.264 encoder) absent; software H.264 for 1080p on 16 threads is large work | phase 3 | WS first; evaluate after `cxv1` measurements; no third-party lib allowed |
 | G3 | `x11_get_image` full-frame only, no DAMAGE/SHM | `gui.x11` | tile hash diff in `rfb` already exists; add `XDAMAGE` + `MIT-SHM` later (SHM needs shmget/shmat in std: base/std request) |
-| G4 | Unicode text input into X (IME): XTEST needs keycodes | `gui.x11` | remap a spare keycode per char (ChangeKeyboardMapping) or set CLIPBOARD + Ctrl+V |
+| G4 | Unicode text input into X (IME) | `gui.x11` | done in M1 worker: free keycode rebound to the Unicode keysym (`x11_set_keysym`), tested (`key-unicode`); paste via CLIPBOARD as fallback in M2 |
 | G5 | ACME TLS cert issuing/renewal | `pkgs/http` | v1: cert files + reload; `cxrb acme` (HTTP-01/TLS-ALPN-01) as a follow-up; reverse tunnel first via existing `px` |
 | G6 | Reverse tunnel hub<->edge | `apps/px` | reuse px client/server (outbound connect, no inbound port) |
 | G7 | cgroup helper is container-specific | `pkgs/ctr/ctrun.cx` | extract `scope_open(memory,cpu)` into `pkgs/sysx` |
