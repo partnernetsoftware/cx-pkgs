@@ -20,6 +20,19 @@ cx build pkgs/p2p/interop/p2pping.cx -o /tmp/p2pping
 Verified 2026-12-21 (cx 0.5.147, go-libp2p latest): both directions negotiate multistream-select, /noise, /yamux/1.0.0,
 and answer /ipfs/ping/1.0.0 and /ipfs/id/1.0.0.
 
+## Kademlia (go-libp2p-kad-dht)
+
+```sh
+# cx dials a go DHT server (5 peers in its table): KAD PING rc=0, FIND_NODE peers=5
+./refdht server 1 4201 &   &&   /tmp/p2pping kaddial 127.0.0.1 4201 3
+# go DHT client (ping + GetClosestPeers) against a cx server
+/tmp/p2pping kadserve 4202 7 &   &&   ./refdht client 9 0 /ip4/127.0.0.1/tcp/4202/p2p/<peer id>
+```
+
+`refdht` is the same program shape as refnode below, using `dht.New(ctx, h, dht.Mode(dht.ModeServer), dht.DisableAutoRefresh())`,
+`d.Ping` and `d.GetClosestPeers`. Verified 2026-12-21 with go-libp2p v0.55 and go-libp2p-kad-dht v0.43.1 (go only returns peers it can
+reach, so the synthetic table entries of the cx server are filtered and it returns the cx node itself).
+
 ## refnode source
 
 ```go
