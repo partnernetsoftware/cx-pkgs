@@ -1,0 +1,129 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sysx.net
+#pragma cx use testx.check
+/* pool-server.cx -- the plain-HTTP server of check-httpc-pool, as a program of its own for targets
+ * that cannot fork (Windows): it listens on a port of its own, prints "P<port>" as its first line,
+ * then logs every accepted connection ("A<n>") and every request ("R<n> METHOD PATH [close]") to
+ * standard output, exactly as the forked server of the check does, and answers by request path. */
+typedef struct { const char *path, *reply; int action; } route_t;
+enum { KEEP, CLOSE_AFTER, DROP_IF_REUSED, PARTIAL, SLOW, CLOSE_LATER };
+
+static const route_t routes[] = {
+    {"/cl", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", KEEP},
+    {"/chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-T: 1\r\n\r\n", KEEP},
+    {"/204", "HTTP/1.1 204 No Content\r\n\r\n", KEEP},
+    {"/304", "HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n", KEEP},
+    {"/head", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", KEEP},
+    {"/close", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", CLOSE_AFTER},
+    {"/close-token", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: x-a, CLOSE\r\n\r\nok", KEEP},
+    {"/h10", "HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok", KEEP},
+    {"/eof", "HTTP/1.1 200 OK\r\n\r\nok", CLOSE_AFTER},
+    {"/extra", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokXX", KEEP},
+    {"/chunk-extra", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nXX", KEEP},
+    {"/ka1", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nKeep-Alive: timeout=1, max=5\r\n\r\nok", KEEP},
+    {"/ka0", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nKeep-Alive: timeout=0\r\n\r\nok", KEEP},
+    {"/slow", "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab", SLOW},
+    {"/drop-once", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", DROP_IF_REUSED},
+    {"/part", "HTTP/1.1 20", PARTIAL},
+    {"/later", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", CLOSE_LATER},
+    {"/big", 0, KEEP},
+    {0, 0, 0}
+};
+
+enum { CONNS = 16, BIG = 100000 };
+typedef struct { int fd, id, served; long close_at; long len; char buf[8192]; } sconn_t;
+
+static int g_listen, g_port;
+static char g_big[BIG + 64];
+
+static void slog(const char *s) { sy_write_all(1, s, (long)strlen(s)); }
+
+static long req_len(const char *b, long n) {
+    char *e, *cl;
+    long hl, body = 0;
+    e = strstr((char *)b, "\r\n\r\n");
+    if (!e) return -1;
+    hl = e - b + 4;
+    cl = strstr((char *)b, "Content-Length: ");
+    if (cl && cl < e) body = atol(cl + 16);
+    return hl + body <= n ? hl + body : -1;
+}
+
+/* One request in C->buf[0..len): log it, answer by route. 0: keep the connection, 1: close it. */
+static int serve_one(sconn_t *c, long len) {
+    char method[16] = {0}, path[128] = {0}, line[256];
+    const route_t *r;
+    char *sp1 = strchr(c->buf, ' '), *sp2 = sp1 ? strchr(sp1 + 1, ' ') : 0;
+    int close_hdr = strstr(c->buf, "\r\nConnection: close\r\n") != 0;
+    if (!sp1 || !sp2 || sp1 - c->buf >= 16 || sp2 - sp1 - 1 >= 128) return 1;
+    memcpy(method, c->buf, (size_t)(sp1 - c->buf));
+    memcpy(path, sp1 + 1, (size_t)(sp2 - sp1 - 1));
+    cx_fmt(line, sizeof line, "R%d %s %s%s\n", c->id, method, path, close_hdr ? " close" : "");
+    slog(line);
+    c->served++;
+    memmove(c->buf, c->buf + len, (size_t)(c->len - len));
+    c->len -= len;
+    for (r = routes; r->path; r++) if (!strcmp(r->path, path)) break;
+    if (!r->path) return 1;
+    if (!strcmp(path, "/big")) { sy_send_all(c->fd, g_big, (long)strlen(g_big)); return 0; }
+    if (r->action == DROP_IF_REUSED && c->served > 1) return 1;
+    sy_send_all(c->fd, r->reply, (long)strlen(r->reply));
+    if (r->action == SLOW) { sy_sleep_ms(400); sy_send_all(c->fd, "cd", 2); }
+    if (r->action == CLOSE_LATER) c->close_at = sy_now_ms() + 80;
+    return r->action == CLOSE_AFTER || r->action == PARTIAL;
+}
+
+static int server_main(void *arg) {
+    sconn_t *cs = (sconn_t *)calloc(CONNS, sizeof(sconn_t));
+    int next = 1, i;
+    long until = sy_now_ms() + 30000;
+    (void)arg;
+    if (!cs) return 1;
+    for (i = 0; i < CONNS; i++) cs[i].fd = -1;
+    while (sy_now_ms() < until) {
+        int fd = sy_tcp_accept(g_listen, 0);
+        if (fd >= 0) {
+            char line[32];
+            for (i = 0; i < CONNS && cs[i].fd >= 0; i++) {}
+            if (i == CONNS) { sy_close(fd); continue; }
+            memset(&cs[i], 0, sizeof cs[i]);
+            cs[i].fd = fd;
+            cs[i].id = next++;
+            cx_fmt(line, sizeof line, "A%d\n", cs[i].id);
+            slog(line);
+        }
+        for (i = 0; i < CONNS; i++) {
+            sconn_t *c = &cs[i];
+            long n, len;
+            if (c->fd < 0) continue;
+            if (c->close_at && sy_now_ms() >= c->close_at) { sy_close(c->fd); c->fd = -1; continue; }
+            if (sy_readable(c->fd, 0) <= 0) continue;
+            n = sy_recv(c->fd, c->buf + c->len, (long)sizeof c->buf - 1 - c->len);
+            if (n <= 0) { sy_close(c->fd); c->fd = -1; continue; }
+            c->len += n;
+            c->buf[c->len] = 0;
+            while (c->fd >= 0 && (len = req_len(c->buf, c->len)) > 0) {
+                if (serve_one(c, len)) { sy_close(c->fd); c->fd = -1; }
+                c->buf[c->len] = 0;
+            }
+        }
+        sy_sleep_ms(1);
+    }
+    return 0;
+}
+
+int main(void) {
+    long i, h;
+    char line[32];
+    cx_fmt(g_big, sizeof g_big, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", BIG);
+    h = (long)strlen(g_big);
+    for (i = h; i < h + BIG; i++) g_big[i] = 'x';
+    g_listen = sy_tcp_listen(0, 16);
+    g_port = g_listen < 0 ? -1 : sy_tcp_port(g_listen);
+    if (g_port <= 0) return 2;
+    cx_fmt(line, sizeof line, "P%d\n", g_port);
+    slog(line);
+    return server_main(0);
+}
