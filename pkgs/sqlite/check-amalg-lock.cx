@@ -1,16 +1,20 @@
 #!/usr/bin/env -S cx -run
+#pragma cx use sys.env
 #pragma cx use sys.fs
 #pragma cx use sys.io
+#pragma cx use sys.posix
 #pragma cx use sys.proc
+#pragma cx use sys.sysinfo
 #pragma cx use sys.time
 #pragma cx use testx.check
-/* check-amalg-lock.cx -- sqlite.amalg with several processes on one database: build
-   fixtures/amalg-lock-app.cx, let four processes create one file and insert 500 rows each at the same
-   time, and require all 2000 rows and a clean integrity check. Then hold the file open in one process
-   and require "database is locked" from a second one, except for two readers; a killed holder
-   leaves no lock. Run from the package root. */
+#pragma cx use text.text
+/* check-amalg-lock.cx -- sqlite.amalg with several connections on one database, in one process, in
+   several, and together with the sqlite3 tool when there is one on PATH: no accepted row is lost, a
+   statement that meets another's lock says so, a blocked COMMIT keeps its transaction, and a killed
+   writer's changes are undone. Run from the package root. The last line has official=yes and its
+   version when the tool took part; CX_SQLITE3_REQUIRED=VERSION fails the check without that version. */
 
-static char exe[600], db[600], held[620], rel[620];
+static char exe[600], db[600], held[620], rel[620], burst[620], asked[620];
 
 static int spawn(sy_child_t *c, const char *mode, const char *id) {
     char *argv[5];
@@ -29,36 +33,220 @@ static int leaves(sy_child_t *c) {
     return rc == 0 && st.exited && st.code == 0;
 }
 
-static const char *run(const char *mode) {
-    char *argv[4];
-    argv[0] = exe; argv[1] = (char *)mode; argv[2] = db; argv[3] = 0;
-    return tk_run(argv, 0, 30000) == 0 ? tk_out() : "run failed";
+static void stop(sy_child_t *c) {
+    sy_exit_t st;
+    sy_proc_kill(c, 9);
+    sy_proc_wait(c, &st);
+    sy_proc_close(c);
 }
 
-/* Start a holder; whether it has the file open. */
-static int hold(sy_child_t *c, const char *mode) {
+/* Run the program in MODE and look for WANT in what it prints. */
+static int says(const char *mode, const char *want) {
+    char *argv[4];
+    argv[0] = exe; argv[1] = (char *)mode; argv[2] = db; argv[3] = 0;
+    return tk_run(argv, 0, 30000) == 0 && tk_has(tk_out(), want);
+}
+
+/* Whether OUT says that an insert was accepted. It has no busy timeout: a lock held by another is got=-6. Its
+   commit may take 200 ms on a slow disk (waited=yes), but not 5 s (waited=long). */
+static int accepted_in(const char *out) {
+    return strcmp(out, "got=0 waited=no not an error\n") == 0 || strcmp(out, "got=0 waited=yes not an error\n") == 0;
+}
+
+static int accepted(void) { return says("insert", "got=0 ") && accepted_in(tk_out()); }
+
+static int accepted_controls(void) {
+    return accepted_in("got=0 waited=no not an error\n") && accepted_in("got=0 waited=yes not an error\n") &&
+           !accepted_in("got=0 waited=long not an error\n") && !accepted_in("got=-6 waited=no database is locked\n");
+}
+
+/* The same for TEXT in the sqlite3 tool; WAIT is its busy timeout as a dot command. */
+static int official_wait(const char *wait, const char *text, const char *want) {
+    char *argv[7];
+    tk_cmd c;
+    argv[0] = "sqlite3"; argv[1] = "-batch"; argv[2] = "-cmd"; argv[3] = (char *)wait; argv[4] = db; argv[5] = (char *)text; argv[6] = 0;
+    tk_cmd_init(&c);
+    c.argv = argv; c.merge = 1; c.deadline_ms = 30000;
+    return tk_exec(&c) >= 0 && tk_has(tk_out(), want);
+}
+
+static int official(const char *text, const char *want) { return official_wait(".timeout 0", text, want); }
+
+/* One session of the sqlite3 tool commits COUNT transactions beside the writers; how many it reports. Each is
+   timed by the tool's own clock, from the commit before it. The lock is not handed out in turn, so one
+   transaction may wait for as long as the writers are busy: 28.1 s on win/x86_64, the slowest of the six
+   targets. The limits are at least twice that for one transaction and twice the slowest session, 29.7 s,
+   for all. That was measured with 500 rows from each writer.
+   The session starts while a writer is known to hold the lock (DB.burst). It first asks for the lock without a
+   timeout, has to be told that the database is locked, and makes DB.asked, which lets that writer go on. */
+/* A time runs from one COMMIT to the next: it holds the work and the output as well as the wait for the lock. */
+#define CLOCK "(strftime('%s', 'now') % 1000000 * 1000 + substr(strftime('%f', 'now'), 4))"   /* ms, fits a 32-bit long */
+
+/* The length of the refusal that OUT starts with, its line end included, or 0. The wording is that of the
+   versions in use; line 3 of the script asks for the lock. */
+static int refusal(const char *out) {
+    static const char *const known[2] = {"Error near line 3: database is locked", "Runtime error near line 3: database is locked (5)"};
+    for (int i = 0; i < 2; i++) {
+        int n = (int)strlen(known[i]);
+        if (strncmp(out, known[i], n)) continue;
+        if (out[n] == '\r') n++;
+        if (out[n] == '\n') return n + 1;
+    }
+    return 0;
+}
+
+/* Whether OUT is the refusal, then the lines tx=0 to tx=COUNT, each once and in order, and nothing else. The
+   tool cannot stop at a later error by itself: with .bail on it stops at once, as it has counted the refusal. */
+static int session_exact(const char *out, int count) {
+    int n = refusal(out);
+    if (!n) return 0;
+    out += n;
+    for (int k = 0; k <= count; k++) {
+        char want[24];
+        n = snprintf(want, sizeof want, "tx=%d ms=", k);
+        if (strncmp(out, want, n) || out[n] < '0' || out[n] > '9') return 0;
+        while (out[n] >= '0' && out[n] <= '9') n++;
+        if (out[n] == '\r') n++;
+        if (out[n] != '\n') return 0;
+        out += n + 1;
+    }
+    return *out == 0;
+}
+
+#define NO "Error near line 3: database is locked\n"
+static int session_exact_controls(void) {
+    static const char *const bad[9] = {
+        "tx=0 ms=1\ntx=1 ms=2\n",                                  /* no refusal */
+        "Error near line 4: database is locked\ntx=0 ms=1\ntx=1 ms=2\n",
+        NO NO "tx=0 ms=1\ntx=1 ms=2\n",                            /* a second one */
+        NO "tx=0 ms=1\nError near line 9: disk I/O error\ntx=1 ms=2\n",
+        NO "tx=0 ms=1\ntx=1 ms=2\nwarning: x\n",
+        NO "tx=0 ms=1\n",                                          /* one missing */
+        NO "tx=0 ms=1\ntx=1 ms=2\ntx=1 ms=3\n",                    /* one twice */
+        NO "tx=1 ms=1\ntx=0 ms=2\n",
+        NO "tx=0 ms=1\ntx=1 ms=2 x\n"};
+    int i;
+    for (i = 0; i < 9; i++) if (session_exact(bad[i], 1)) return 0;
+    return session_exact(NO "tx=0 ms=1\ntx=1 ms=2\n", 1) &&
+           session_exact("Runtime error near line 3: database is locked (5)\r\ntx=0 ms=1\r\ntx=1 ms=2\r\n", 1);
+}
+#undef NO
+
+static int official_session(int count) {
+    static char text[60000], line[1200];
+    char *argv[7], script[620];
+    const char *p;
+    tk_cmd c;
+    int i, n = 0, done = 0, rc, used = 0;
+    long last = 0, now, slowest = 0, began, first = 0;
+    long gap[100];   /* the times in order, for the median */
+    int at = 0, met;
+    n = snprintf(text, sizeof text, ".bail off\n.timeout 0\nBEGIN IMMEDIATE;\n.timeout 57000\n.once '%s'\nSELECT 1;\nSELECT 'tx=0 ms=' || %s;\n", asked, CLOCK);
+    for (i = 1; i <= count && n > 0 && n < (int)sizeof text - 500; i++)
+        n += snprintf(text + n, sizeof text - n, "BEGIN IMMEDIATE;\nCREATE TABLE IF NOT EXISTS t(w INTEGER, i INTEGER);\nINSERT INTO t SELECT 5, count(*) FROM t WHERE w = 5;\nCOMMIT;\nSELECT 'tx=%d ms=' || %s;\n", i, CLOCK);
+    if (i <= count || cx_fmt(script, sizeof script, "%s.sql", db) || sy_write_atomic(script, text, n, 0644) < 0) return 0;
+    argv[0] = "sqlite3"; argv[1] = "-batch"; argv[2] = "-bail"; argv[3] = "-cmd"; argv[4] = ".timeout 57000"; argv[5] = db; argv[6] = 0;
+    tk_cmd_init(&c);
+    c.argv = argv; c.merge = 1; c.stdin_path = script; c.deadline_ms = 60000;
+    began = sy_now_ms();
+    rc = tk_exec(&c);
+    began = sy_now_ms() - began;   /* how long it ran */
+    met = refusal(tk_out()) > 0;
+    tk_ok(met, "official_told_of_the_writer");
+    sy_printf("INFO\tsqlite_amalg_lock.official_told_of_the_writer\t%.*s\n", (int)strcspn(tk_out(), "\r\n"), tk_out());
+    line[0] = 0;
+    for (p = tk_out(); (p = strstr(p, "tx=")); p += 3) {
+        char *end;
+        long k = strtol(p + 3, &end, 10);
+        if (strncmp(end, " ms=", 4)) break;
+        now = strtol(end + 4, 0, 10);
+        if (k == 0) { first = last = now; continue; }
+        if (k != done + 1) break;
+        done = (int)k;
+        if (done <= 100) {
+            for (i = done - 1; i > 0 && gap[i - 1] > now - last; i--) gap[i] = gap[i - 1];
+            gap[i] = now - last;
+        }
+        if (now - last > slowest) { slowest = now - last; at = done; }
+        if (used < (int)sizeof line - 24) used += snprintf(line + used, sizeof line - used, " %ld", now - last);
+        last = now;
+    }
+    sy_printf("INFO\tsqlite_amalg_lock.official_session\trc=%d done=%d slowest_ms=%ld at=%d\n", rc, done, slowest, at);
+    if (done > 0 && done <= 100)
+        sy_printf("INFO\tsqlite_amalg_lock.official_session_spread\tmax_ms=%ld p50_ms=%ld slowest=%d, from COMMIT to COMMIT, not the wait for the lock alone\n", slowest, gap[done / 2], at);
+    sy_printf("INFO\tsqlite_amalg_lock.official_session_ms\t%s\n", line);
+    if (done < count) sy_printf("INFO\tsqlite_amalg_lock.official_session_end\t%.200s\n", strlen(tk_out()) > 200 ? tk_out() + strlen(tk_out()) - 200 : tk_out());
+    if (done > 0 && done < count) sy_printf("INFO\tsqlite_amalg_lock.official_session_unfinished\ttx=%d after at most ms=%ld, not among the times above\n", done + 1, began - (last - first));
+    return rc == 1 && session_exact(tk_out(), count) ? done : 0;   /* 1: the tool counts the refusal it was asked for */
+}
+
+static int is_held(void) {
     int n = 0;
-    sy_unlink(held);
-    sy_unlink(rel);
-    if (spawn(c, mode, 0) != 0) return 0;
     while (sy_exists(held) != 1 && n < 2000) { sy_sleep_ms(5); n = n + 1; }
     return sy_exists(held) == 1;
 }
 
+static void let_go(void) { sy_write_atomic(rel, "1", 1, 0644); }
+
+/* Start a holder; whether it holds. */
+static int hold(sy_child_t *c, const char *mode) {
+    sy_unlink(held);
+    sy_unlink(rel);
+    return spawn(c, mode, 0) == 0 && is_held();
+}
+
+/* Start the sqlite3 tool with a write transaction open; it commits when its input ends. */
+static int official_hold(sy_child_t *c) {
+    char *argv[4], text[900];
+    sy_spawn_t o;
+    int n;
+    sy_unlink(held);
+    if (cx_fmt(text, sizeof text, "BEGIN IMMEDIATE;\nINSERT INTO t VALUES (6, 0);\n.once '%s'\nSELECT 1;\nCOMMIT;\n", held)) return 0;
+    argv[0] = "sqlite3"; argv[1] = "-batch"; argv[2] = db; argv[3] = 0;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_PIPE;
+    if (sy_proc_spawn(&o, c) != 0) return 0;
+    n = (int)strlen(text) - 8;   /* all but COMMIT */
+    return sy_write(c->in_fd, text, n) == n && is_held();
+}
+
+static int official_commit(sy_child_t *c) {
+    int ok = sy_write(c->in_fd, "COMMIT;\n", 8) == 8;
+    sy_close(c->in_fd);
+    c->in_fd = -1;
+    return leaves(c) && ok;
+}
+
+/* A writer is killed with changed pages in the file; the next connection must undo them. */
+static int undone(int by_official) {
+    sy_child_t kid;
+    char journal[620];
+    int ok;
+    if (cx_fmt(journal, sizeof journal, "%s-journal", db)) return 0;
+    ok = hold(&kid, "hold-spill") && sy_exists(journal) == 1 && says("read", "got=-6 waited=no database is locked");
+    stop(&kid);
+    if (!ok || sy_exists(journal) != 1) return 0;
+    if (by_official) return official("SELECT count(*), max(i), max(w) < 100 FROM t; PRAGMA integrity_check;", sy_os_name()[0] == 'w' ? "|149|1" : "|499|1") && tk_has(tk_out(), "ok") && sy_exists(journal) != 1;
+    return says("count", "integrity=ok") && sy_exists(journal) != 1 && says("count", "integrity=ok");
+}
+
 int main(void) {
     static const char *const ids[4] = {"1", "2", "3", "4"};
-    char dir[512], go[620], *argv[9];
-    int i, rc, up, n = 0, all = 1;
-    sy_child_t kid[4];
-    sy_exit_t st;
+    char dir[512], go[620], stop_file[620], want[100], ran[40] = "official=no", *argv[9];
+    const char *need;
+    int i, rc, up, tool, buf, watching, n = 0, all = 1, each = sy_os_name()[0] == 'w' ? 150 : 500, rows = 4 * each;
+    long began = sy_now_ms();
+    sy_child_t kid[5];
     tk_cmd c;
 
     tk_begin("sqlite_amalg_lock.");
     rc = tk_scratch("sq-lock", dir, sizeof dir);
     tk_ok(rc == 0, "scratch");
     if (rc != 0) return tk_end("SQLITE_AMALG_LOCK", "no scratch directory");
-    if (cx_fmt(exe, sizeof exe, "%s/lock-app", dir) || cx_fmt(db, sizeof db, "%s/t.db", dir) || cx_fmt(go, sizeof go, "%s.go", db) ||
-        cx_fmt(held, sizeof held, "%s.held", db) || cx_fmt(rel, sizeof rel, "%s.rel", db)) return tk_end("SQLITE_AMALG_LOCK", "path too long");
+    if (cx_fmt(exe, sizeof exe, "%s/lock-app", dir) || cx_fmt(db, sizeof db, "%s/t.db", dir) || cx_fmt(go, sizeof go, "%s.go", db) || cx_fmt(stop_file, sizeof stop_file, "%s.stop", db) ||
+        cx_fmt(held, sizeof held, "%s.held", db) || cx_fmt(rel, sizeof rel, "%s.rel", db) ||
+        cx_fmt(burst, sizeof burst, "%s.burst", db) || cx_fmt(asked, sizeof asked, "%s.asked", db)) return tk_end("SQLITE_AMALG_LOCK", "path too long");
     tk_cmd_init(&c);
     c.deadline_ms = 85000;
     argv[0] = (char *)tk_driver(); argv[1] = "build"; argv[2] = "--via-tape";
@@ -78,41 +266,130 @@ int main(void) {
         tk_ok(tk_exec(&c) == 0, "codesign");
     }
 
+    argv[0] = "sqlite3"; argv[1] = "-version"; argv[2] = 0;
+    tool = tk_run(argv, 0, 20000) == 0;
+    need = sy_env("CX_SQLITE3_REQUIRED");
+    if (need && need[0]) tk_ok(tool && strncmp(tk_out(), need, strlen(need)) == 0 && tk_out()[strlen(need)] == ' ', "sqlite3_as_required");
+    if (tool) cx_fmt(ran, sizeof ran, "official=yes %.20s", tk_out());
+    for (i = 13; tool && ran[i]; i++) if (ran[i] == ' ' || ran[i] == '\r' || ran[i] == '\n') { ran[i] = 0; break; }
+
+    tk_ok(says("sleeps", "slept=yes"), "busy_handler_sleeps");
+    sy_printf("INFO\tsqlite_amalg_lock.busy_handler_sleeps\tasked:got ms%s\n", tk_out());
+
+    /* four writers, one reader and the tool on one new file */
     while (n < 4) {
         rc = spawn(&kid[n], "write", ids[n]);
         if (rc != 0) { sy_printf("INFO\tsqlite_amalg_lock.spawn\t%d\n", rc); all = 0; break; }
         n = n + 1;
     }
+    watching = spawn(&kid[4], "watch", 0) == 0;
     sy_sleep_ms(200);
     tk_ok(sy_write_atomic(go, "1", 1, 0644) >= 0, "start");
+    for (i = 0; sy_exists(burst) != 1 && i < 4000; i++) sy_sleep_ms(5);
+    tk_ok(sy_exists(burst) == 1, "writer_holds_in_burst");
+    if (!tool) sy_write_atomic(asked, "1", 1, 0644);
+    else {
+        tk_ok(session_exact_controls(), "official_output_controls");
+        rows += official_session(100);
+        tk_ok(rows == 4 * each + 100, "official_writer_accepts_100");
+    }
     for (i = 0; i < n; i++) if (!leaves(&kid[i])) all = 0;
-    tk_ok(all, "four_writers_accept_500_each");
-    tk_ok(tk_has(run("count"), "rows=2000 distinct=2000"), "no_row_lost");
-    tk_ok(tk_has(tk_out(), "integrity=ok"), "integrity");
-    if (!tk_has(tk_out(), "rows=2000 ")) sy_printf("INFO\tsqlite_amalg_lock.count\t%s\n", tk_out());
+    tk_ok(all, each == 500 ? "four_writers_accept_500_each" : "four_writers_accept_150_each");
+    sy_printf("INFO\tsqlite_amalg_lock.writers_done\teach=%d rows=%d elapsed_ms=%ld\n", each, rows, sy_now_ms() - began);
+    sy_write_atomic(stop_file, "1", 1, 0644);
+    tk_ok(watching && leaves(&kid[4]), "reader_sees_no_row_vanish");
+    cx_fmt(want, sizeof want, "rows=%d distinct=%d\nintegrity=ok", rows, rows);
+    tk_ok(says("count", want), "no_row_lost");
+    if (tool) {
+        cx_fmt(want, sizeof want, "%d\nok", rows);
+        tk_ok(official("SELECT count(*) FROM t; PRAGMA integrity_check;", want), "official_reads_the_same");
+    }
 
+    /* a write transaction: readers go on, a second writer is told, at once or after its timeout */
     up = hold(&kid[0], "hold");
     tk_ok(up, "writer_holds");
-    tk_ok(tk_has(run("open"), "rc=-6 database is locked"), "second_writer_refused");
-    tk_ok(tk_has(run("read"), "rc=-6 database is locked"), "reader_refused_while_writing");
-    if (up) { sy_proc_kill(&kid[0], 9); sy_proc_wait(&kid[0], &st); sy_proc_close(&kid[0]); }
-    tk_ok(tk_has(run("open"), "rc=0"), "killed_holder_leaves_no_lock");
+    cx_fmt(want, sizeof want, "got=%d waited=no", rows);
+    tk_ok(says("read", want), "reader_beside_writer");
+    tk_ok(says("insert", "got=-6 waited=no database is locked"), "second_writer_refused_at_once");
+    tk_ok(says("insert-wait", "got=-6 waited=yes database is locked"), "second_writer_refused_after_timeout");
+    if (tool) {
+        tk_ok(official("INSERT INTO t VALUES (5, -1);", "database is locked"), "official_writer_refused");
+        cx_fmt(want, sizeof want, "n=%d", rows);
+        tk_ok(official("SELECT 'n=' || count(*) FROM t;", want), "official_reader_beside_writer");
+    }
+    let_go();
+    tk_ok(up && leaves(&kid[0]), "writer_commits");
+    tk_ok(accepted_controls(), "accepted_insert_controls");
+    tk_ok(accepted(), "free_after_commit");
 
-    /* a commit, and the truncation in VACUUM, must leave the locked file at its path */
+    /* a commit, and the truncation in VACUUM, leave the locks in order */
     up = hold(&kid[0], "hold-commit");
     tk_ok(up, "writer_holds_after_commit");
-    tk_ok(tk_has(run("open"), "rc=-6 database is locked"), "second_writer_refused_after_commit");
-    tk_ok(tk_has(run("read"), "rc=-6 database is locked"), "reader_refused_after_commit");
-    sy_write_atomic(rel, "1", 1, 0644);
+    tk_ok(says("insert", "got=-6 waited=no database is locked"), "second_writer_refused_after_commit");
+    rows = rows + 1;   /* hold; hold-commit deletes the row of insert, and its own is not committed yet */
+    cx_fmt(want, sizeof want, "got=%d waited=no", rows);
+    tk_ok(says("read", want), "reader_sees_the_commits_before");
+    let_go();
     tk_ok(up && leaves(&kid[0]), "committed_writer_leaves");
-    tk_ok(tk_has(run("count"), "rows=2000 distinct=2000") && tk_has(tk_out(), "integrity=ok"), "rows_after_vacuum");
+    rows = rows + 1;
+    cx_fmt(want, sizeof want, "rows=%d distinct=%d\nintegrity=ok", rows, rows);
+    tk_ok(says("count", want), "rows_after_vacuum");
 
+    /* closing another connection of the same process keeps the lock */
+    up = hold(&kid[0], "hold-twin");
+    tk_ok(up, "twin_holds");
+    tk_ok(says("insert", "got=-6 waited=no database is locked"), "locked_after_twin_closed");
+    if (tool) tk_ok(official("INSERT INTO t VALUES (5, -1);", "database is locked"), "official_locked_after_twin_closed");
+    let_go();
+    tk_ok(up && leaves(&kid[0]), "twin_commits");
+
+    /* COMMIT waits for a reader; the transaction stays open */
     up = hold(&kid[0], "hold-read");
     tk_ok(up, "reader_holds");
-    tk_ok(tk_has(run("read"), "rc=0"), "two_readers");
-    tk_ok(tk_has(run("open"), "rc=-6 database is locked"), "writer_refused_while_reading");
-    sy_write_atomic(rel, "1", 1, 0644);
+    tk_ok(says("read", "waited=no not an error"), "two_readers");
+    tk_ok(up && says("commit", "first=-6 database is locked\nsecond=0 again=-3"), "blocked_commit_then_commit");
     tk_ok(up && leaves(&kid[0]), "reader_leaves");
-    tk_ok(tk_has(run("open"), "rc=0"), "free_after_close");
-    return tk_end("SQLITE_AMALG_LOCK", "ok");
+    tk_ok(accepted(), "free_after_reader");
+    up = hold(&kid[0], "hold-read");
+    tk_ok(up && says("rollback", "first=-6 database is locked\nsecond=0 again=-3"), "blocked_commit_then_rollback");
+    let_go();
+    tk_ok(up && leaves(&kid[0]), "second_reader_leaves");
+    tk_ok(says("read", "got="), "count_after_commits");
+    rows = rows + 3;   /* hold-twin, commit, insert */
+    cx_fmt(want, sizeof want, "rows=%d distinct=%d\nintegrity=ok", rows, rows);
+    tk_ok(says("count", want), "each_commit_counts_once");
+
+    if (tool) {
+        up = official_hold(&kid[0]);
+        tk_ok(up, "official_holds");
+        tk_ok(says("insert", "got=-6 waited=no database is locked"), "refused_by_official");
+        cx_fmt(want, sizeof want, "got=%d waited=no", rows);
+        tk_ok(says("read", want), "reader_beside_official");
+        tk_ok(up && official_commit(&kid[0]), "official_commits");
+        rows = rows + 1;
+        cx_fmt(want, sizeof want, "got=%d waited=no", rows);
+        tk_ok(says("read", want), "official_commit_seen");
+    }
+
+    /* a killed writer */
+    tk_ok(undone(0), "killed_writer_undone");
+    cx_fmt(want, sizeof want, "rows=%d ", rows);
+    tk_ok(says("count", want), "rows_after_kill");
+    if (tool) tk_ok(undone(1), "killed_writer_undone_by_official");
+
+    if (tx_eqz(sy_os_name(), "macos")) tk_ok(says("fullsync", "plain=0 full=yes failed=0"), "fullfsync_reaches_the_system");
+    else if (!tx_eqz(sy_os_name(), "windows")) tk_ok(says("fullsync", "plain=0 full=no failed=0"), "fullfsync_is_for_macos");
+
+    /* WAL mode is refused by name */
+    tk_ok(says("wal", "wal=-9 CXM-sqlite-wal-unsupported"), "wal_pragma_refused");
+    tk_ok(tk_has(tk_out(), "after=5 negative=-7"), "connection_goes_on");
+    buf = 0;
+    rc = sy_open(db, O_RDWR, 0);
+    if (rc >= 0) {
+        buf = sy_pwrite(rc, "\2\2", 2, 18) == 2;   /* the file format numbers of WAL mode */
+        sy_close(rc);
+    }
+    tk_ok(buf && says("read", "got=-9") && tk_has(tk_out(), "CXM-sqlite-wal-unsupported"), "wal_file_refused");
+    sy_printf("INFO\tsqlite_amalg_lock.all_ms\t%ld\n", sy_now_ms() - began);
+    return tk_end("SQLITE_AMALG_LOCK", ran);
 }
