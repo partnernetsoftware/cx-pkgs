@@ -78,13 +78,17 @@ unless `--desktop` says otherwise. Two options connect it to the outside:
   code, `i32` value, with the type and code numbers of Linux input events. `EV_ABS` 0 and 1 are
   the pointer, scaled 0..32767 over the desktop; `EV_KEY` 0x110-0x112 the mouse buttons, other
   `EV_KEY` codes keys (`KEY_*`, US layout); `EV_REL` 8 the wheel; `EV_SYN` ends a group. When
-  the writer closes its end there is no more input.
+  the writer closes its end there is no more input. FD may be 0: the program then reads an empty
+  standard input.
 
 One process owns a desktop; a child process gets none of it. Top-level windows have a one-pixel
 frame, a caption with the title and a close box, and can be moved by the caption. Classes of
 the program's own, `BUTTON` (push buttons) and `STATIC` (text) exist; `EDIT`, list boxes and the
-other system classes end the run by name, as do menus, minimising, bitmaps and memory device
-contexts, message range filters and sending a message to a window of another thread.
+other system classes end the run by name, as do menus, minimising, message range filters and
+sending a message to a window of another thread. Memory device contexts hold 32-bit bitmaps
+(`CreateCompatibleBitmap`, `CreateDIBSection` top-down or bottom-up); `BitBlt` copies between
+any two pictures, the screen included, so a program can capture the desktop it runs on. Other
+drawing on a bottom-up bitmap, other bitmap formats and other raster operations end the run by name.
 
 What differs from Windows on purpose or for now:
 
@@ -201,7 +205,7 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
-unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (184 pass, 4 marked).
+unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (185 pass, 3 marked).
 
 A line of the list may carry a mark after a tab:
 
