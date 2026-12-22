@@ -24,6 +24,7 @@ the temporary workaround that lives in the port today.
 | HOST-TOOL-IN-CHECK | checks cannot depend on host tools such as `xz -t` or `zstd`; native runners do not have them | xz removed the host `xz -t` assertion and keeps system interop as local evidence only | tooling |
 | WIN-FIFO | No FIFO on Windows: `sy_mkfifo` is -ENOSYS, so the sha256-manifest "not a regular file: FIFO" case reports UNVERIFIED there | needs a named-pipe backed `sy_mkfifo` (CreateNamedPipeW at a `\\.\pipe\` name plus a directory entry the port's `open` rejects as not regular), or a reparse-point stub; the port itself already refuses non-regular files | std |
 | WIN-SPLIT-WRITES | The Windows process adapter cannot schedule split writes to a child's stdin, so gzip-check's "live short reads" case reports UNVERIFIED | needs `sy_proc_run` to expose a write-then-delay stdin schedule on Windows (a writer thread or overlapped WriteFile with a sleep between chunks); the POSIX adapter does it today | std |
+| WIN-CWD-LONG | `sy_chdir` into a directory whose full path is 260 bytes or longer fails with -ENOENT on Windows (SetCurrentDirectoryW stops at MAX_PATH); every other path call is long-path safe | needs the process long-path opt-in (application manifest longPathAware plus the LongPathsEnabled setting), or std keeping its own logical cwd that syp_map prepends; the second works on any Windows | std |
 
 The inline-assembly gap is the load-bearing one for the owner's "asm
 optimization" direction.  Until cx gains inline asm or the assembler covers
