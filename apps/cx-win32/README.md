@@ -258,6 +258,11 @@ These are the places where a pass here can still fail on Windows, or the reverse
 
 - An image that allows it (`DYNAMICBASE` with relocations) is loaded at a random address in the
   range Windows uses, never at its preferred one; `W32_NOASLR=1` turns that off.
+- An image without relocations must sit at its own address. The runner itself occupies
+  0x400000 to about 0x4600000, so a fixed image there (what tcc links by default, and old 32-bit
+  style link settings) does not load: the run ends with "the image has no relocations and its
+  fixed address is in use here". Linking with another base (`-Wl,-image-base=0x140000000` for
+  tcc) or with relocations avoids it. Windows loads such an image.
 - DLL files load (`LoadLibrary`, or imported by the program or by another DLL): looked up
   beside the program, in the current directory, then on `PATH`; relocated, imports bound, the
   entry point called for process attach and for each thread's start and end. Static thread-local storage works for the program and for DLLs, also
@@ -346,6 +351,10 @@ What was tried, and what each still needs (December 2026):
 | Lua 5.4.6 built with mingw-w64 | scripts, files, `pcall` (through `setjmp` / `longjmp`), `io.popen`, `os.date`, exit status | Ctrl+C in the interactive prompt was not tried |
 | bzip2 1.0.8 built with mingw-w64 | compresses and decompresses files and pipes; the output is read by the host's bzip2 | |
 | sqlite3 3.45.1 shell built with mingw-w64 | creates and queries a database file, from a script on standard input and from the command line | `HeapSize` (only with `SQLITE_WIN32_MALLOC`), the interactive line editor was not tried |
+| xxd (vim 9.1), minigzip (zlib 1.3), lz4 1.9.4, zstd 1.5.5 built with mingw-w64 | dump and reverse, compress and decompress files (zstd also `-19 --long`, `-l`, `-b`), file times carried over; outputs round-trip byte for byte | zstd was built single-threaded |
+| figlet 2.2.5, the cJSON 1.7.17 test program built with mingw-w64 | output identical to a native Linux build of the same source | |
+| nasm 2.16.01 and ndisasm built with mingw-w64 | of the 219 files in its `test` directory as flat binaries, 179 give output identical to a native Linux build and 40 are refused by both | |
+| tcc 0.9.27 built with mingw-w64 | compiles its own runtime library, compiles and links programs, `-run` compiles and runs in memory; programs it links run here | its default image base (see the first known difference above) |
 
 ## The C runtime
 
@@ -354,6 +363,10 @@ functions here, written for this purpose: FILE streams, formatted output, string
 classes, number parsing, maths, time, `qsort` / `bsearch`, `signal`, `system`, `_popen`,
 `_findfirst64`, and the start-up calls of both runtimes. cx's own programs carry their libc and
 use only the descriptor layer underneath.
+
+`_controlfp` and its relatives grant only the state every program starts with (exceptions masked,
+round to nearest); a request for another rounding mode or an unmasked exception ends the run by
+name. `SetPriorityClass` keeps the class for `GetPriorityClass` and changes no scheduling.
 
 - Floating arguments and results pass through the call stubs (xmm0-xmm3 in, xmm0 out).
 - `_setjmp` and `longjmp` are machine code the program calls directly; the buffer has the layout
