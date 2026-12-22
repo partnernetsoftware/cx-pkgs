@@ -412,3 +412,75 @@ func ed25519Key(seed []byte) (crypto.PrivKey, error) {
 	return crypto.UnmarshalEd25519PrivateKey(k)
 }
 ```
+
+## Identify push (2026-12-22)
+
+`check-idpush` covers cx to cx in both directions. Against go-libp2p (v0.55.0): a go node (`idgo`, source below) waits for a peer, then registers a stream handler, which makes go push its new protocol list; cx pushes its own list and a listen address.
+
+```
+./idgo-bin 7 /ip4/127.0.0.1/tcp/4611 4 &               # prints READY <peer id>; after the run prints what its peerstore holds for the cx peer
+p2pping idpush 127.0.0.1 4611 9 6                      # PUSH rc=0, then PUSHED n=1 with go's protocols (/go/extra/1.0.0 ...)
+```
+
+go's peerstore afterwards: protocols include `/cx/extra/1.0.0`, `/ipfs/id/push/1.0.0`, address `/ip4/203.0.113.7/tcp/8080`, agent `cx-p2p/0.1`. go's push also carries a signed peer record (field 8) that cx ignores.
+
+idgo source (main.go, same go.mod as refnode):
+
+```go
+package main
+
+import (
+	"crypto/ed25519"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+)
+
+// idgo SEED LISTEN SECONDS : waits for a peer, adds a stream handler (go pushes its new protocol list), then prints what the peerstore holds for the peer
+func main() {
+	b, _ := strconv.Atoi(os.Args[1])
+	secs, _ := strconv.Atoi(os.Args[3])
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(b + i)
+	}
+	k, _ := crypto.UnmarshalEd25519PrivateKey(ed25519.NewKeyFromSeed(seed))
+	h, err := libp2p.New(libp2p.Identity(k), libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.Transport(tcp.NewTCPTransport), libp2p.ListenAddrStrings(os.Args[2]))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("READY", h.ID())
+	done := make(chan struct{}, 1)
+	h.Network().Notify(&network.NotifyBundle{ConnectedF: func(n network.Network, c network.Conn) {
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}})
+	<-done
+	time.Sleep(1500 * time.Millisecond)
+	h.SetStreamHandler(protocol.ID("/go/extra/1.0.0"), func(s network.Stream) { s.Close() })
+	time.Sleep(time.Duration(secs) * time.Second)
+	for _, p := range h.Network().Peers() {
+		ps, _ := h.Peerstore().GetProtocols(p)
+		var l []string
+		for _, x := range ps {
+			l = append(l, string(x))
+		}
+		fmt.Println("PEER-PROTOCOLS", strings.Join(l, ","))
+		fmt.Println("PEER-ADDRS", h.Peerstore().Addrs(p))
+		av, _ := h.Peerstore().Get(p, "AgentVersion")
+		fmt.Println("PEER-AGENT", av)
+	}
+}
+```

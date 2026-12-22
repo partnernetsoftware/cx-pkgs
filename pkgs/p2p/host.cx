@@ -8,6 +8,7 @@
  *   lph_serve(c, ms)               pump frames for up to ms (or until the peer closes); answers ping and identify; 0 ok, 1 closed, <0 error
  *   lph_ping(c, &rtt_us)           open a stream, negotiate /ipfs/ping/1.0.0, echo 32 random bytes; 0 ok or -errno
  *   lph_identify(c, agent, acap, protos, pcap)  fetch /ipfs/id/1.0.0 (agentVersion and a comma separated protocol list) 0 or -errno
+ *   lph_set_listen(c, ma, n) / lph_identify_push(c) / lph_pushed(c, agent, acap, protos, pcap) / lph_pushed_listen(c, i, out, cap)   identify-push both ways
  *   lph_open(c, proto) -> stream id (>0) after negotiating `proto`, or -errno;  lph_write / lph_read / lph_fin for application streams.
  * Frames follow libp2p/specs (noise, yamux, multistream-select, ping, identify); length prefixes are big endian, mss lines unsigned-varint. */
 #pragma cx module host
@@ -53,6 +54,8 @@ struct lph_conn_s {
     unsigned char wbuf[65600];
     lph_stream_t s[LPH_MAXS];
     int nh; char hname[4][64]; lph_fn_t hfn[4]; void *hctx[4];
+    unsigned char listen[4][48]; int listen_n[4], nlisten;      /* our listen addresses (binary multiaddr), sent in identify and identify-push */
+    char peer_agent[64], peer_protos[1024]; unsigned char peer_listen[4][48]; int peer_listen_n[4], npeer_listen, npush;   /* what the remote last pushed */
 };
 
 /* ---------- raw socket I/O ---------- */
@@ -271,6 +274,7 @@ static lph_stream_t *lph_new(lph_conn_t *c, unsigned id, int proto) {
 static void lph_free_stream(lph_stream_t *s) { if (s->rx) free(s->rx); memset(s, 0, sizeof *s); }
 
 static void lph_wrote_ident(lph_conn_t *c, lph_stream_t *s);
+static void lph_id_store(lph_conn_t *c, const unsigned char *p, long n);
 
 static int lph_reply(lph_conn_t *c, lph_stream_t *s, const void *p, long n) {
     const unsigned char *q = (const unsigned char *)p;
@@ -305,6 +309,7 @@ static int lph_dispatch(lph_conn_t *c, lph_stream_t *s) {
             if (strcmp(line, "/multistream/1.0.0") == 0) { w = lph_mss_put(line, out); lph_reply(c, s, out, w); }
             else if (strcmp(line, "/ipfs/ping/1.0.0") == 0) { w = lph_mss_put(line, out); lph_reply(c, s, out, w); s->proto = 1; }
             else if (strcmp(line, "/ipfs/id/1.0.0") == 0) { w = lph_mss_put(line, out); lph_reply(c, s, out, w); s->proto = 2; lph_wrote_ident(c, s); }
+            else if (strcmp(line, "/ipfs/id/push/1.0.0") == 0) { w = lph_mss_put(line, out); lph_reply(c, s, out, w); s->proto = 4; }
             else {
                 int hi, hit = -1;
                 for (hi = 0; hi < c->nh; hi++) if (strcmp(line, c->hname[hi]) == 0) hit = hi;
@@ -315,6 +320,14 @@ static int lph_dispatch(lph_conn_t *c, lph_stream_t *s) {
             int g = 0;
             while (g < 64 && c->hfn[s->proto - 10](c, (int)s->id, c->hctx[s->proto - 10]) > 0) g++;
             return 0;
+        } else if (s->proto == 4) {                      /* identify push: one length-prefixed Identify message */
+            unsigned long long l; int kk = mf_uv_get(s->rx, s->rxn, &l);
+            if (kk < 0 && s->rxn < 10) return 0;
+            if (kk < 0 || l > 8192) { lph_ymhdr(c, LPH_WUP, LPH_RST, s->id, 0, 0, 0); s->reset = 1; return 0; }
+            if (s->rxn < kk + (long)l) return 0;
+            lph_id_store(c, s->rx + kk, (long)l);
+            lph_consume(s, kk + (long)l); lph_ack_window(c, s, kk + (long)l);
+            s->proto = 3;
         } else if (s->proto == 1) {
             if (s->rxn < 32) return 0;
             { unsigned char b[32]; memcpy(b, s->rx, 32); lph_consume(s, 32); lph_ack_window(c, s, 32); lph_reply(c, s, b, 32); }
@@ -322,28 +335,55 @@ static int lph_dispatch(lph_conn_t *c, lph_stream_t *s) {
     }
 }
 
-static void lph_wrote_ident(lph_conn_t *c, lph_stream_t *s) {
-    unsigned char pb[600], pk[36], m[620];
-    long n = 0, k;
+/* the Identify protobuf: public key, listen addresses, protocols, (observedAddr), versions */
+static long lph_ident_build(lph_conn_t *c, unsigned char *pb, long cap, int with_obs) {
+    unsigned char pk[36];
+    long n = 0;
+    int i;
     pid_pub_pb(c->pub, pk);
-    n += pb_put_bytes(1, pk, 36, pb + n, sizeof pb - n);
-    n += pb_put_bytes(3, "/ipfs/id/1.0.0", 14, pb + n, sizeof pb - n);
-    n += pb_put_bytes(3, "/ipfs/ping/1.0.0", 16, pb + n, sizeof pb - n);
-    { int hi; for (hi = 0; hi < c->nh && n < 300; hi++) n += pb_put_bytes(3, c->hname[hi], (long)strlen(c->hname[hi]), pb + n, sizeof pb - n); }
-    if (!c->outer) {                                    /* observedAddr: the address this peer reaches us from, so it can learn what its NAT made of it */
+    n += pb_put_bytes(1, pk, 36, pb + n, cap - n);
+    for (i = 0; i < c->nlisten; i++) n += pb_put_bytes(2, c->listen[i], c->listen_n[i], pb + n, cap - n);
+    n += pb_put_bytes(3, "/ipfs/id/1.0.0", 14, pb + n, cap - n);
+    n += pb_put_bytes(3, "/ipfs/id/push/1.0.0", 19, pb + n, cap - n);
+    n += pb_put_bytes(3, "/ipfs/ping/1.0.0", 16, pb + n, cap - n);
+    { int hi; for (hi = 0; hi < c->nh && n < cap - 120; hi++) n += pb_put_bytes(3, c->hname[hi], (long)strlen(c->hname[hi]), pb + n, cap - n); }
+    if (with_obs && !c->outer) {                        /* observedAddr: the address this peer reaches us from, so it can learn what its NAT made of it */
         sy_addr_t pa; unsigned char ob[8];
         if (sy_sock_peer(c->fd, &pa) == 0 && pa.family == SY_AF_INET4) {
             ob[0] = 4; memcpy(ob + 1, pa.ip, 4); ob[5] = 6; ob[6] = (unsigned char)(pa.port >> 8); ob[7] = (unsigned char)pa.port;
-            n += pb_put_bytes(4, ob, 8, pb + n, sizeof pb - n);
+            n += pb_put_bytes(4, ob, 8, pb + n, cap - n);
         }
     }
-    n += pb_put_bytes(5, "ipfs/0.1.0", 10, pb + n, sizeof pb - n);
-    n += pb_put_bytes(6, "cx-p2p/0.1", 10, pb + n, sizeof pb - n);
+    n += pb_put_bytes(5, "ipfs/0.1.0", 10, pb + n, cap - n);
+    n += pb_put_bytes(6, "cx-p2p/0.1", 10, pb + n, cap - n);
+    return n;
+}
+
+static void lph_wrote_ident(lph_conn_t *c, lph_stream_t *s) {
+    unsigned char pb[1200], m[1220];
+    long n = lph_ident_build(c, pb, sizeof pb, 1), k;
     k = mf_uv_put((unsigned long long)n, m);
     memcpy(m + k, pb, (size_t)n);
     lph_reply(c, s, m, k + n);
     lph_ymhdr(c, LPH_DATA, LPH_FIN, s->id, 0, 0, 0);
     s->local_fin = 1;
+}
+
+/* a pushed Identify message replaces what we knew of the peer's agent, protocols and listen addresses */
+static void lph_id_store(lph_conn_t *c, const unsigned char *p, long n) {
+    int field, wire, np = 0, po = 0, pc = 0;
+    unsigned long long v; const unsigned char *q; long len, k;
+    while ((k = pb_next(p, n, &field, &wire, &v, &q, &len)) > 0) {
+        if (wire == 2 && field == 6 && len < (long)sizeof c->peer_agent) { memcpy(c->peer_agent, q, (size_t)len); c->peer_agent[len] = 0; }
+        if (wire == 2 && field == 3) {
+            if (!pc) { c->peer_protos[0] = 0; pc = 1; }
+            if (po + len + 2 < (long)sizeof c->peer_protos) { if (po) c->peer_protos[po++] = ','; memcpy(c->peer_protos + po, q, (size_t)len); po += (int)len; c->peer_protos[po] = 0; }
+        }
+        if (wire == 2 && field == 2 && np < 4 && len <= 48) { memcpy(c->peer_listen[np], q, (size_t)len); c->peer_listen_n[np] = (int)len; np++; }
+        p += k; n -= k;
+    }
+    if (np) c->npeer_listen = np;
+    c->npush++;
 }
 
 /* read and process one yamux frame */
@@ -813,6 +853,40 @@ int lph_identify(lph_conn_t *c, char *agent, int acap, char *protos, int pcap) {
 int lph_observed_addr(lph_conn_t *c, unsigned char *out, int cap) {
     int n = 0, rc = lph_identify_ex(c, 0, 0, 0, 0, out, cap, &n);
     return rc < 0 ? rc : n;
+}
+
+/* addresses we announce in identify and identify-push (binary multiaddrs, up to 4 of at most 48 bytes) */
+int lph_set_listen(lph_conn_t *c, const unsigned char *ma, int n) {
+    if (c->nlisten >= 4 || n <= 0 || n > 48) return -ENOSPC;
+    memcpy(c->listen[c->nlisten], ma, (size_t)n); c->listen_n[c->nlisten] = n; c->nlisten++;
+    return 0;
+}
+
+/* /ipfs/id/push/1.0.0: tell the peer our current protocols and listen addresses (call after lph_handle or lph_set_listen changes them) */
+int lph_identify_push(lph_conn_t *c) {
+    unsigned char pb[1200], m[1220];
+    long n = lph_ident_build(c, pb, sizeof pb, 0), k;
+    int sid = lph_open(c, "/ipfs/id/push/1.0.0"), rc;
+    if (sid < 0) return sid;
+    k = mf_uv_put((unsigned long long)n, m);
+    memcpy(m + k, pb, (size_t)n);
+    rc = lph_write(c, sid, m, k + n);
+    if (rc >= 0) rc = lph_fin(c, sid);
+    lph_release(c, sid);
+    return rc < 0 ? rc : 0;
+}
+
+/* what the peer last pushed: the number of pushes received so far; agent and comma separated protocols are copied out (either may be 0) */
+int lph_pushed(lph_conn_t *c, char *agent, int acap, char *protos, int pcap) {
+    if (agent && acap) { size_t k = strlen(c->peer_agent); if (k > (size_t)acap - 1) k = (size_t)acap - 1; memcpy(agent, c->peer_agent, k); agent[k] = 0; }
+    if (protos && pcap) { size_t k = strlen(c->peer_protos); if (k > (size_t)pcap - 1) k = (size_t)pcap - 1; memcpy(protos, c->peer_protos, k); protos[k] = 0; }
+    return c->npush;
+}
+/* the i-th listen address the peer pushed: its length, or 0 */
+int lph_pushed_listen(lph_conn_t *c, int i, unsigned char *out, int cap) {
+    if (i < 0 || i >= c->npeer_listen || c->peer_listen_n[i] > cap) return 0;
+    memcpy(out, c->peer_listen[i], (size_t)c->peer_listen_n[i]);
+    return c->peer_listen_n[i];
 }
 
 /* ---------- application protocol handlers ---------- */
