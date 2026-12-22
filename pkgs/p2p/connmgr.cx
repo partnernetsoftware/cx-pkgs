@@ -1,0 +1,173 @@
+/* p2p.connmgr -- connection manager: limits, idle close and dial back-off for a set of libp2p connections.
+ *   cm_init(cm, max_total, max_per_peer, idle_ms, close_fn)   close_fn(handle) closes one connection (cm_close_lph for lph_conn_t)
+ *   cm_add(cm, peer32, handle, now)    track a connection; makes room first: a peer already at max_per_peer loses its least recently
+ *                                      used connection, a full table loses the least recently used one of an unprotected peer.
+ *                                      Returns 0, or -ENOSPC when every slot belongs to a protected peer.
+ *   cm_touch(cm, handle, now)          the connection carried traffic; cm_remove(cm, handle) forgets it without closing
+ *   cm_sweep(cm, now)                  closes connections idle for idle_ms or more (not protected peers); returns how many
+ *   cm_protect(cm, peer32, on)         a protected peer's connections are never closed by the manager (relays, bootstrap peers)
+ *   cm_find(cm, peer32)                the most recently used connection to that peer, or 0
+ *   cm_dial_failed / cm_dial_ok / cm_dial_wait   exponential back-off per peer: 1 s, 2 s, 4 s ... capped at 5 min, reset by cm_dial_ok;
+ *                                      cm_dial_wait returns the milliseconds still to wait before the next dial, 0 when allowed.
+ * Pure bookkeeping over opaque handles: the caller owns reading and writing, the manager only decides what to close. A handle closed by
+ * the manager is never used again by the manager; the caller must stop using it too (tracked connections should be looked up through
+ * cm_find or kept only until cm_sweep / cm_add may have closed them). */
+#pragma cx module connmgr
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+#pragma cx use p2p.host
+
+enum { CM_MAX = 256, CM_MAXF = 128, CM_MAXP = 32, CM_BACKOFF_BASE_MS = 1000, CM_BACKOFF_MAX_MS = 300000 };
+
+typedef void (*cm_close_fn)(void *handle);
+typedef struct { unsigned char peer[32]; void *h; long added_ms, last_ms; int used; } cm_slot_t;
+typedef struct { unsigned char peer[32]; int fails; long until_ms, last_ms; int used; } cm_fail_t;
+typedef struct {
+    int max_total, max_per_peer;
+    long idle_ms;
+    cm_close_fn close;
+    int nprot;
+    unsigned char prot[CM_MAXP][32];
+    cm_slot_t s[CM_MAX];
+    cm_fail_t f[CM_MAXF];
+} cm_t;
+
+void cm_close_lph(void *h) { lph_close((lph_conn_t *)h); }
+
+void cm_init(cm_t *cm, int max_total, int max_per_peer, long idle_ms, cm_close_fn close) {
+    memset(cm, 0, sizeof *cm);
+    cm->max_total = max_total > 0 && max_total <= CM_MAX ? max_total : CM_MAX;
+    cm->max_per_peer = max_per_peer > 0 ? max_per_peer : 1;
+    cm->idle_ms = idle_ms;
+    cm->close = close;
+}
+
+int cm_protect(cm_t *cm, const unsigned char *peer, int on) {
+    int i;
+    for (i = 0; i < cm->nprot; i++) {
+        if (memcmp(cm->prot[i], peer, 32) == 0) {
+            if (!on) { if (i != cm->nprot - 1) memcpy(cm->prot[i], cm->prot[cm->nprot - 1], 32); cm->nprot--; }
+            return 0;
+        }
+    }
+    if (!on) return 0;
+    if (cm->nprot >= CM_MAXP) return -ENOSPC;
+    memcpy(cm->prot[cm->nprot++], peer, 32);
+    return 0;
+}
+
+static int cm_is_prot(const cm_t *cm, const unsigned char *peer) {
+    int i;
+    for (i = 0; i < cm->nprot; i++) if (memcmp(cm->prot[i], peer, 32) == 0) return 1;
+    return 0;
+}
+
+int cm_count(const cm_t *cm) {
+    int i, n = 0;
+    for (i = 0; i < CM_MAX; i++) if (cm->s[i].used) n++;
+    return n;
+}
+
+int cm_count_peer(const cm_t *cm, const unsigned char *peer) {
+    int i, n = 0;
+    for (i = 0; i < CM_MAX; i++) if (cm->s[i].used && memcmp(cm->s[i].peer, peer, 32) == 0) n++;
+    return n;
+}
+
+static void cm_drop(cm_t *cm, int i) {
+    void *h = cm->s[i].h;
+    cm->s[i].used = 0; cm->s[i].h = 0;
+    if (cm->close && h) cm->close(h);
+}
+
+int cm_add(cm_t *cm, const unsigned char *peer, void *handle, long now) {
+    int i, slot = -1;
+    if (!handle) return -EINVAL;
+    for (i = 0; i < CM_MAX; i++) if (cm->s[i].used && cm->s[i].h == handle) return 0;       /* already tracked */
+    while (cm_count_peer(cm, peer) >= cm->max_per_peer) {                                      /* this peer is at its limit: replace its oldest use */
+        int old = -1;
+        for (i = 0; i < CM_MAX; i++) if (cm->s[i].used && memcmp(cm->s[i].peer, peer, 32) == 0 && (old < 0 || cm->s[i].last_ms < cm->s[old].last_ms)) old = i;
+        if (old < 0) break;
+        cm_drop(cm, old);
+    }
+    while (cm_count(cm) >= cm->max_total) {                                                    /* table full: least recently used of an unprotected peer */
+        int old = -1;
+        for (i = 0; i < CM_MAX; i++) if (cm->s[i].used && !cm_is_prot(cm, cm->s[i].peer) && (old < 0 || cm->s[i].last_ms < cm->s[old].last_ms)) old = i;
+        if (old < 0) return -ENOSPC;
+        cm_drop(cm, old);
+    }
+    for (i = 0; i < CM_MAX; i++) if (!cm->s[i].used) { slot = i; break; }
+    if (slot < 0) return -ENOSPC;
+    memcpy(cm->s[slot].peer, peer, 32);
+    cm->s[slot].h = handle; cm->s[slot].added_ms = now; cm->s[slot].last_ms = now; cm->s[slot].used = 1;
+    return 0;
+}
+
+/* Tracks an lph connection under its authenticated remote id. */
+int cm_add_conn(cm_t *cm, lph_conn_t *c, long now) {
+    unsigned char id[32];
+    if (!c || lph_remote_id(c, id) != 0) return -EINVAL;
+    return cm_add(cm, id, c, now);
+}
+
+void cm_touch(cm_t *cm, void *handle, long now) {
+    int i;
+    for (i = 0; i < CM_MAX; i++) if (cm->s[i].used && cm->s[i].h == handle) { cm->s[i].last_ms = now; return; }
+}
+
+void cm_remove(cm_t *cm, void *handle) {
+    int i;
+    for (i = 0; i < CM_MAX; i++) if (cm->s[i].used && cm->s[i].h == handle) { cm->s[i].used = 0; cm->s[i].h = 0; return; }
+}
+
+void *cm_find(const cm_t *cm, const unsigned char *peer) {
+    int i, best = -1;
+    for (i = 0; i < CM_MAX; i++) if (cm->s[i].used && memcmp(cm->s[i].peer, peer, 32) == 0 && (best < 0 || cm->s[i].last_ms > cm->s[best].last_ms)) best = i;
+    return best < 0 ? 0 : cm->s[best].h;
+}
+
+int cm_sweep(cm_t *cm, long now) {
+    int i, n = 0;
+    if (cm->idle_ms <= 0) return 0;
+    for (i = 0; i < CM_MAX; i++) {
+        if (!cm->s[i].used || cm_is_prot(cm, cm->s[i].peer)) continue;
+        if (now - cm->s[i].last_ms >= cm->idle_ms) { cm_drop(cm, i); n++; }
+    }
+    return n;
+}
+
+/* ---- dial back-off ---- */
+static int cm_fail_slot(cm_t *cm, const unsigned char *peer, int create) {
+    int i, free_i = -1, old = -1;
+    for (i = 0; i < CM_MAXF; i++) {
+        if (cm->f[i].used && memcmp(cm->f[i].peer, peer, 32) == 0) return i;
+        if (!cm->f[i].used) { if (free_i < 0) free_i = i; }
+        else if (old < 0 || cm->f[i].last_ms < cm->f[old].last_ms) old = i;
+    }
+    if (!create) return -1;
+    i = free_i >= 0 ? free_i : old;
+    memset(&cm->f[i], 0, sizeof cm->f[i]);
+    memcpy(cm->f[i].peer, peer, 32); cm->f[i].used = 1;
+    return i;
+}
+
+void cm_dial_failed(cm_t *cm, const unsigned char *peer, long now) {
+    int i = cm_fail_slot(cm, peer, 1);
+    long d = CM_BACKOFF_BASE_MS;
+    int k;
+    cm->f[i].fails++;
+    for (k = 1; k < cm->f[i].fails && d < CM_BACKOFF_MAX_MS; k++) d *= 2;
+    if (d > CM_BACKOFF_MAX_MS) d = CM_BACKOFF_MAX_MS;
+    cm->f[i].until_ms = now + d; cm->f[i].last_ms = now;
+}
+
+void cm_dial_ok(cm_t *cm, const unsigned char *peer) {
+    int i = cm_fail_slot(cm, peer, 0);
+    if (i >= 0) cm->f[i].used = 0;
+}
+
+long cm_dial_wait(cm_t *cm, const unsigned char *peer, long now) {
+    int i = cm_fail_slot(cm, peer, 0);
+    if (i < 0 || cm->f[i].until_ms <= now) return 0;
+    return cm->f[i].until_ms - now;
+}
