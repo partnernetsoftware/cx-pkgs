@@ -65,6 +65,20 @@ such placeholders for `sh`, `cat`, `sleep`, `tar` and the like in `C:\cx\hostbin
 Windows CI runner has the Git for Windows tools. They stand in for those tools; they are not
 Windows programs, and a test of a tool itself must use a real Windows build in `C:\cx\bin`.
 
+## Registry
+
+An environment has a registry: keys and values in one text file inside it,
+`Windows\System32\config\cx-registry.tsv`, read when first needed, read again when another
+process changed it and written back whole after each change, so a program finds on its next run
+what it stored. Without an environment the registry starts empty and ends with the process.
+Only the five root keys exist at first: nothing of a real Windows installation is pretended,
+and a program that needs a key it did not create gets "not found". The usual calls are there
+in both forms (open, create, close, query, set, delete value, delete key and tree, enumerate
+keys and values, key information, `RegGetValue`); names compare without case. Not there, each
+ending the run by name when used: access rights and security on keys, the 32-bit view
+(`KEY_WOW64_32KEY`), expansion of `REG_EXPAND_SZ` in `RegGetValue`, change notices, hive files,
+transactions. Byte-string calls take and give UTF-8.
+
 ## Desktop
 
 A program that opens windows needs nothing extra: the desktop is a picture in memory, 1024x768
