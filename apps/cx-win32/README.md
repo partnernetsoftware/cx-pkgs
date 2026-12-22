@@ -67,6 +67,29 @@ default described above. A library user calls `w3_mount`, `w3_env_mode` and `w3_
 `cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `mklink`, `cd`,
 `ping` as a delay, and starting programs).
 
+`where.exe` and `ping.exe` of `System32` are built in too, as programs a script can start by name
+(files that start with `#!cx-win32 builtin NAME`). `where` looks plain names up in the current
+directory and then `PATH`, with `PATHEXT`. `ping` answers for the environment's own loopback
+(`127.0.0.0/8`, `::1`, `localhost`) once a second, with `-n` and `-w`, and ends with
+`STATUS_CONTROL_C_EXIT` on Ctrl+C; nothing here sends ICMP, so any other target ends the run by name.
+
+`schtasks.exe` and `taskkill.exe` are built in as well. `schtasks` keeps a task as a file under
+`C:\Windows\System32\Tasks` that holds its command line: `/Create /SC ONLOGON /TN name /TR command /F`,
+`/Run`, `/End`, `/Delete /F` and `/Query /TN name`. An environment has no logon, so a task runs when
+`/Run` asks: in its own process group, with no console and its standard handles on the null device;
+`/End` ends that group. Other schedules and switches end the run by name. `taskkill /F` with `/IM name`
+or `/PID n` ends processes that another process of the same environment started; the program given to
+`cx-win32` itself is not in its reach. These four arguments are split as `CommandLineToArgvW` splits them.
+A built-in program can also be the program `cx-win32` is given, by its path in `System32`.
+
+Alternate data streams (`file:name`, `file:name:$DATA`) are kept in the host file's extended
+attribute `user.cx.ads.<name>`: a stream follows its file through a rename, goes with it, is
+dropped when the file is overwritten (`CREATE_ALWAYS`, `TRUNCATE_EXISTING`, `_open` with
+`_O_TRUNC`), and no directory listing shows it. `CreateFile`, `_open`, `DeleteFile`, `_unlink`,
+`GetFileAttributes` and `GetFileAttributesEx` take such names; a stream holds up to 64 KiB and is
+stored when its handle closes or the process ends. A host file system without user extended
+attributes ends the run by name, and so does `_stat64` on a stream. `FindFirstStream` is not here.
+
 A file that starts with `#!cx-win32 host /path/tool` is a placeholder: starting it runs that
 host tool, with Windows absolute paths in its arguments translated. `wincheck --mkroot` puts
 such placeholders for `sh`, `cat`, `sleep`, `tar` and the like in `C:\cx\hostbin`, where a
@@ -368,7 +391,14 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
-unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (185 pass, 3 marked).
+unimplemented calls they hit. With cx 0.5.149 the 203 checks take under a minute and a half, builds
+included (202 pass on a host with an IPv6 loopback; the marked one refuses to run outside a GitHub
+Windows runner). The list is the first run's 188 plus the 15 that the native cell of a later pull request
+(cx-pkgs run 51111400684) still ran, so a pull request's native win/x86_64 cell is left with the marked line.
+
+A line `#host-needs ipv6-loopback<TAB>PATH` goes with the plain line of a check that can only pass on a
+host with an IPv6 loopback. `wincheck` tries to listen on `::1` first; on a host without one, such a
+check's failure is printed as `WIN32_CHECK HOST ...` and not judged.
 
 A line of the list may carry a mark after a tab:
 
