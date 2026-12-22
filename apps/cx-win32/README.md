@@ -227,9 +227,15 @@ What differs from Windows on purpose or for now:
   italic and underline are not made up for a face that lacks them. `GetGlyphOutline` gives
   metrics, a 1-bit bitmap or coverage in 5, 17 or 65 levels with the identity matrix; the
   outline formats end the run by name. `GetFontData` reads a table or the whole file.
-- With no font file, and for a font asked for without a family or a fixed pitch, and in every
-  built-in control, menu and caption, text is drawn in one built-in 5x7 face ("System") at whole
-  multiples; a character outside ASCII is drawn as a box. That face has no outlines, as a
+- Buttons, check boxes, radio buttons, group boxes and static text draw their labels in the font
+  the program gave them with `WM_SETFONT`, or else in a proportional face of the environment
+  ("Segoe UI", "Tahoma", "MS Shell Dlg", "MS Sans Serif", "DejaVu Sans", "Liberation Sans",
+  "Arial", or the first proportional one found) at 12 pixels. An `&` marks the mnemonic letter,
+  which is underlined (`&&` is one `&`; `SS_NOPREFIX` text is drawn as it is). Pressing Alt with
+  that letter in a dialog does nothing yet.
+- With no font file, and for a font asked for without a family or a fixed pitch, and in edit
+  fields, list boxes, combo boxes, menus and captions, text is drawn in one built-in 5x7 face
+  ("System") at whole multiples; a character outside ASCII is drawn as a box. That face has no outlines, as a
   Windows raster font has none. A host directory of fonts can be mounted:
   `--mount 'C:\Windows\Fonts=/usr/share/fonts/truetype/dejavu'`.
 - `StretchDIBits` and `SetDIBitsToDevice` copy 32-bit pixels one to one; stretching, a band of
@@ -238,6 +244,20 @@ What differs from Windows on purpose or for now:
 - `WM_SIZE` and `WM_MOVE` of a top-level window arrive when it is first shown; there are no
   `WM_NCCALCSIZE`, `WM_GETMINMAXINFO`, `WM_WINDOWPOSCHANGED`, `WM_NCHITTEST` or `WM_SETCURSOR`
   messages. The pointer and icons are not drawn (a viewer draws the pointer).
+- `msctls_progress32` (after `InitCommonControls`) is a horizontal bar with a position, a range
+  and a step; the vertical and marquee styles and its other messages end the run by name. No
+  other common control is here.
+- `SendMessage` to a window of another thread waits until that thread next looks for messages
+  (`GetMessage`, `PeekMessage`, or its own wait inside a `SendMessage`), which then calls the
+  window procedure. `SendMessageA` with text for a window of another thread, `SendMessageTimeout`
+  and `SendNotifyMessage` end the run by name.
+- `GetOpenFileName` and `GetSaveFileName` (comdlg32) show a small window with a name field, OK
+  and Cancel: there is no list of folders and files to browse, and the filter list is not shown.
+  Whoever drives the desktop types a path, relative to the current directory or to
+  `lpstrInitialDir`. `OFN_FILEMUSTEXIST` and `OFN_PATHMUSTEXIST` ask again after a message box,
+  `OFN_OVERWRITEPROMPT` asks before an existing file is taken, and a name without an extension
+  gets all of `lpstrDefExt` (a leading dot in it is dropped). A hook, a template or multiple
+  selection, and the colour, font and print dialogs, end the run by name.
 - `MessageBox` with no `--input` writes its caption and text to stderr and ends the run with
   exit 125: nobody could press its button. A message loop that nothing can feed (no input, no
   timer, no second thread) ends the same way instead of waiting for ever.
@@ -377,6 +397,7 @@ What was tried, and what each still needs (December 2026):
 | tcc 0.9.27 built with mingw-w64 | compiles its own runtime library, compiles and links programs, `-run` compiles and runs in memory; programs it links run here | its default image base (see the first known difference above) |
 | PuTTY 0.81 command-line tools built with mingw-w64 (`plink`, `pscp`, `psftp`) against an OpenSSH server on the loopback | `plink` runs commands with their output, standard error and exit code, echoes 3 MB through `cat` unchanged and downloads 20 MB; `pscp` uploads and downloads in both its SCP and SFTP forms and lists directories; `psftp` runs a batch file (`cd`, `ls`, `get`, `put`, `mkdir`, `rename`). Where they could be compared, the results are those of the native Linux build of the same release | serial lines (`SetCommState` and its relatives), GSSAPI (the environment has no security package), Pageant by window message (see `FindWindow` below). `puttygen` is a window program that needs `comdlg32.dll`, which is not here |
 | jq 1.7.1 built with mingw-w64 (no oniguruma) | its own test files give the native Linux build's counts: `jq.test` 472 of 472, `man.test` 222 of 224, `base64.test` 7 of 7, `manonig.test` 1 of 23; `optional.test` 2 of 3, the third uses `%e`, which msvcrt's `strftime` does not have (the test file says so) | the Bessel functions (`_j0`, `_j1`, `_jn`, `_y0`, `_y1`, `_yn`) |
+| PuTTY 0.81 `puttygen.exe` (the graphical key generator) driven through `--desktop` and `--input` | the window and its controls draw; Generate makes a 2048-bit RSA key from pointer movement; Save private key and Save public key write files that the native `puttygen` reads with the same fingerprint; Load reads the key back. Its menus and the other key types were not exercised |
 
 ## The C runtime
 
@@ -420,8 +441,17 @@ name. `SetPriorityClass` keeps the class for `GetPriorityClass` and changes no s
   becomes CR LF, bytes are not converted), which is how jq writes UTF-8 to a pipe or a file;
   this was taken from that program's documented behaviour and has not been compared with a
   Windows machine here. `_O_WTEXT`, `_O_U16TEXT`, and any of the three under the UCRT, end the
-  run by name. Wide-character output functions (`wprintf`, `fputws`), the Bessel functions,
-  `HeapSize` and `__C_specific_handler` are not here and end the run by name.
+  run by name. The Bessel functions, `HeapSize` and `__C_specific_handler` are not here and end
+  the run by name.
+- Wide formatted output (`wprintf`, `fwprintf`, `swprintf`, `_snwprintf`, their `v` forms, and
+  the UCRT's `__stdio_common_vfwprintf` / `__stdio_common_vswprintf`) uses the same engine: in a
+  wide function `%s` and `%c` take wide arguments and `%S` and `%C` bytes; the UCRT does that
+  only when its option bit 4 is passed (the default of its headers) and otherwise reads `%s` as
+  bytes. `msvcrt.dll`'s `swprintf` takes no count. A wide function writes UTF-8 to its stream,
+  where Windows would write the ANSI code page, and `%n` counts bytes. `fputws`, `fputwc`,
+  `putwchar` and `_putws` are here; the wide input functions and the `_s` forms are not.
+- `strftime` checks a field of the date only when a conversion reads it, so a date whose
+  `tm_yday` was left at -1 formats unless `%j`, `%U` or `%W` is asked for.
 
 ## The cx release probe
 
