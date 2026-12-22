@@ -301,7 +301,10 @@ and `--test-fg-size=ROWSxCOLS` sets the size to forward, so that `check-cxsh-pla
   interactive error.
 - History: 32767 entries at most (`HISTSIZE`), 64 KiB per entry (longer commands are stored
   truncated), history files up to 64 MiB (a larger file is not loaded).
-- Not implemented: `times`, `hash`, `LINENO`, vi/emacs editing modes, and detecting signals ignored when the
+- `hash [-r] [utility...]` remembers the path PATH finds for each utility (an assignment to PATH or `hash -r` empties it);
+  `LINENO` is the line of the command being run; `times` reads `/proc/self/stat` on Linux and `GetProcessTimes` on Windows
+  (Windows keeps no total for children, so that line is zero); on macOS it reports an error until std has `sy_proc_times`.
+- Not implemented: vi/emacs editing modes, and detecting signals ignored when the
   shell started.
 
 ## Verification
