@@ -353,3 +353,11 @@ later steps (docs/POSIX-PATH-NAMESPACE.md).
 `passwd` has `root` (home `<SystemDrive>\Users\Administrator`, shown as `/c/Users/Administrator`) and the current
 Windows account (uid and gid 1000 until the owner mapping of step 3), `group` has `root` and `users`, `shells`
 lists `/bin/sh`. So `~root`, `grep root /etc/passwd` and `getent`-style scripts see the same file everywhere.
+
+Step 3 (mode and owner, `pkgs/posixns` + cxsh): a file the shell creates through a redirection gets mode `0666 & ~umask`
+in its `cxmode` stream whenever the umask is not the default `022` (with `022` the synthetic bits already match, so no
+stream is written); `test -w` and `test -x` read it. `test -O` and `test -G` compare the file's owner and group
+security identifiers with those of a file created by the shell's own process (for an administrator Windows gives the
+Administrators group). Mode bits are for compatibility only: they do not stop another account from reading a file
+(the cx cache check keeps using the real Windows ACL). Still open: `ls -l` of a native Windows `ls` shows its own bits,
+not `cxmode` (`umask-applies` stays a known-break until `/usr/bin` provides a mode-aware `ls`, step 4).
