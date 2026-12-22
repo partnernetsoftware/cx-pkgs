@@ -43,6 +43,14 @@ Rules: a spec ambiguity is settled by a known-answer vector produced by the refe
 check file as hex; every module has a `check-*.cx`, wired in `facts/apps-tests-manifest.tsv` (6 targets).
 Gaps in base/ go to cc (company-dev-hub draft PR #9); std/pkgs gaps are fixed here.
 
+## Fuzzing
+
+Two checks feed mutated valid inputs (fixed seed, so a run repeats) to everything that reads bytes from a stranger.
+- `check-fuzz`: in process, about 790k inputs, ~10 s. Multiformats (varint, multihash, base58/32, CID), multiaddr text and binary, protobuf walk, IPNS records, Noise XX handshake messages and transport frames, UnixFS nodes (file, flat directory, HAMT shard) through stat / ls / resolve / read. Checks: returns, guard bytes behind output buffers intact, results inside the input and the caller's capacity, round trips (varint, base58, multiaddr text and binary), altered signed or authenticated messages never accepted. On Linux the input ends at an unmapped page, so a read past its end faults.
+- `check-fuzz-net` (POSIX): a server process with the protocol handlers (Kademlia, Bitswap, AutoNAT v1 and v2, DCUtR, relay hop and stop, identify push) is attacked by raw garbage in place of the opening, by mutated messages for each protocol, and by mutated yamux frames inside a hand-made Noise session. Pass: the server is still running at the end and a fresh client gets a ping reply after every batch.
+
+Found so far: `ma_fmt` printed names holding `/` or NUL that `ma_parse` refuses (fixed, maddr 0.1.1); a connection took only four protocol handlers (now 16, host 0.8.2). Not covered: decoders that need a live counterpart's state (TLS, WebSocket framing), QUIC (absent), and timing attacks.
+
 ## NAT traversal evidence
 
 - Tested: the punch through two Linux conntrack NATs in network namespaces (endpoint-independent mapping: direct path up, echo survives losing the relay; a randomised, symmetric mapping is detected and stays on the relay), and a public-internet run between two hosts that are not behind a NAT (relayed path, then a direct connection from fixed ports).
