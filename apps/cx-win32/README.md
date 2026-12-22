@@ -97,15 +97,41 @@ unless `--desktop` says otherwise. Two options connect it to the outside:
 
 One process owns a desktop; a child process gets none of it. Top-level windows have a one-pixel
 frame, a caption with the title and a close box, and can be moved by the caption. Classes of
-the program's own, `BUTTON` (push buttons), `STATIC` (text) and `EDIT` (one line, a caret, no
-selection) exist; list boxes and the other system classes end the run by name, as do menus, minimising, message range filters and
+the program's own, `BUTTON` (push buttons, check boxes with two or three states, radio buttons
+in `WS_GROUP` groups, group boxes), `STATIC` (text), `EDIT` (one line, a caret, no
+selection) and `LISTBOX` (one column of text, one selection, sorted or not, item data, find and
+select by text, mouse, arrow keys and wheel; no scroll bar is drawn) exist; multiple selection,
+owner drawing and columns end the run by name, as do the other system classes, menus, minimising, message range filters and
 sending a message to a window of another thread. Memory device contexts hold 32-bit bitmaps
 (`CreateCompatibleBitmap`, `CreateDIBSection` top-down or bottom-up); `BitBlt` copies between
 any two pictures, the screen included, so a program can capture the desktop it runs on. Other
 drawing on a bottom-up bitmap, other bitmap formats and other raster operations end the run by name.
 
+A program can drive and inspect the desktop it runs on, the way a test tool does on Windows:
+
+- `SendInput` and `SetCursorPos` feed the same queue as `--input` (mouse moves, absolute or
+  relative, the three buttons, the wheel; keys by virtual key or scan code; characters with
+  `KEYEVENTF_UNICODE`). An extended key given by scan code ends the run by name.
+- UI Automation: `CoCreateInstance(CUIAutomation)` gives an `IUIAutomation` over this process's
+  windows. The root element is the desktop, under it the visible top-level windows front to
+  back, under each its visible child windows in creation order. Elements answer the common
+  properties (control type, name, class, automation id = the control identifier, bounds, focus,
+  process, window handle, runtime id, pattern availability, value); push buttons have the Invoke
+  and LegacyIAccessible patterns, check boxes Toggle, radio buttons SelectionItem, edit fields
+  Value, top-level windows Window (`Close`); a list box
+is one List element without item elements. Elements
+  of a destroyed window answer `UIA_E_ELEMENTNOTAVAILABLE`. The method tables have the size
+  Windows gives them; a method not listed here ends the run by its name, such as
+  `uiautomationcore!IUIAutomationElement::FindAll`. `ole32` has `CoInitialize(Ex)`,
+  `CoUninitialize`, `CoCreateInstance` and the task allocator, `oleaut32` the BSTR, VARIANT and
+  one-dimension SAFEARRAY calls these need.
+
 What differs from Windows on purpose or for now:
 
+- The automation tree has only windows: Windows also shows a title bar element with the system
+  menu and the caption buttons under each top-level window, and gives the control, content and
+  raw views different trees. Conditions, cache requests, `FindAll` and event handlers are not
+  here. Only the program itself can look at its desktop: a second process gets its own.
 - All text is drawn in one built-in 5x7 font at whole multiples (`CreateFont` picks the multiple
   from the height); a character outside ASCII is drawn as a box. Text measures accordingly.
 - An invalid area is always the whole client area, and `WM_PAINT` clips to it.
@@ -189,7 +215,8 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - A pseudo console is a host pty: its output pipe carries the program's bytes after the
   terminal line discipline, not the escape sequences Windows renders them into, and ^Z at the
   start of a line ends the input at once.
-- Registry, COM, GUI (user32/gdi32): not yet; each ends the run by name.
+- COM is in-process only and has one class, `CUIAutomation` (see Desktop); any other class ends
+  the run by name.
 
 ## The cx release probe
 
@@ -219,7 +246,7 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
-unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (185 pass, 3 marked).
+unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (186 pass, 2 marked).
 
 A line of the list may carry a mark after a tab:
 
