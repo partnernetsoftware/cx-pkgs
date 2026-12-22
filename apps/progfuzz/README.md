@@ -11,6 +11,8 @@ progfuzz run --ref EXE --test EXE --dir DIR [--gen sql] [--seed S] [--start K] [
              [--time-ms T] [--keep N]
 progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
 progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags "--via-tape"] [--skip-refused] ...
+progfuzz run --gen intops --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
+progfuzz run --gen structs --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen typedef --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen variadic --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen callconv --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
@@ -41,6 +43,18 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   `--w`, `w -= 1`, `for (; w; w--)`, `do ... while (--w)` and `T k = w--` in counted loops that also
   stop at 64 steps. On v0.5.147 and v0.5.148 the default x86_64 backend loops or miscounts in 147 of
   150 cases; v0.5.149 and `--via-tape` report none.
+- `--gen intops`: integer expressions over operands of all eight standard widths and signedness (usual
+  arithmetic conversions, mixed-width comparisons, shifts, division, casts, `?:`, unary minus and
+  complement), compound assignment on unsigned narrow variables, and bit-fields. Nothing is
+  undefined (arithmetic and division only see values that cannot overflow, left shifts run on an
+  unsigned copy). Clean so far on v0.5.148 and v0.5.149, both backends, lnx/arm64 under qemu-user and
+  win/x86_64 under cx-win32 (about 700 cases).
+- `--gen structs`: by-value structs of up to five members (signed char, short, int, long long, float,
+  double, small arrays, earlier structs nested) built, passed, returned, assigned, copied through
+  arrays, ternaries, pointers and function pointers, folded member by member. On v0.5.148 and v0.5.149
+  the default x86_64 backend reports 2 of 100 cases: two struct-returning calls in one argument list
+  share a temporary (`sw3(mk3(29), mk3(25), 1)` returns the second); `--via-tape` and arm64 are
+  clean.
 - `--gen variadic`: variadic functions with 1-7 variadic arguments (int, long long, unsigned, double,
   string pointers) behind a fixed lead that is a plain int, a `double` or a by-value struct (16 and
   24 bytes). Each is called directly, through a pointer to a variadic function type and through a
