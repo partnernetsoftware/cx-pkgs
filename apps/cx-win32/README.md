@@ -65,6 +65,16 @@ such placeholders for `sh`, `cat`, `sleep`, `tar` and the like in `C:\cx\hostbin
 Windows CI runner has the Git for Windows tools. They stand in for those tools; they are not
 Windows programs, and a test of a tool itself must use a real Windows build in `C:\cx\bin`.
 
+## Strict mode
+
+`--strict` (first option) or `W32_STRICT=1`: every return from a system function fills what the
+Windows x64 calling convention lets the function change with `0x5a` bytes: `rcx`, `rdx`,
+`r8`-`r11`, `xmm0`-`xmm5`, the 32 bytes of home space, and 4 KiB of stack below the caller. The
+program also starts on a junk-filled stack. The functions here otherwise leave most of these as
+they were, so a program that reads a stale value after a call passes here and fails on Windows;
+in strict mode it fails here too. Child processes inherit the mode. Not covered: the upper half
+of `rax` after a 32-bit result, and flags.
+
 ## Known differences from Windows
 
 These are the places where a pass here can still fail on Windows, or the reverse.
