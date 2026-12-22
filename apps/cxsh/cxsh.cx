@@ -31,6 +31,7 @@
 #pragma cx use sys.time
 #pragma cx use sys.sysinfo
 #pragma cx use sys.winbridge
+#pragma cx use sys.poll
 
 enum {
     MAX_DEPTH = 1000,            /* function-call and dot-script depth */
@@ -3922,11 +3923,141 @@ static void exec_external(char **argv) {
 static int kid_start(char **argv, int in, int out, int err);
 static int wait_pid(int pid);
 
+/* ---------------------------------------------------------------- foreground job on a pseudo console (Windows, ^Z)
+ *
+ * A console gives no signal for ^Z and a foreground child shares the console input with the shell. With job
+ * control, on a terminal (or with --test-fg-pty, for tests with a pipe on standard input), the utility runs on its
+ * own pseudo console and the shell moves the bytes: input to the pseudo console, output to standard output. A ^Z
+ * (0x1A) in the input suspends the utility (the kill -STOP path) and turns it into a Stopped job. */
+
+static int g_fgpty_test;   /* --test-fg-pty: use the pump with any standard input */
+
+static int fg_pty_wanted(void) {
+    return g_nofork && g_posixexec && g_jc && (g_fgpty_test || sy_isatty(0));
+}
+
+/* 1 when standard input has bytes (or is at its end), 0 when not, using the kernel32 bridge. */
+static int fg_stdin_ready(unsigned long long *oldmode, int *console) {
+    unsigned long long h = sy_win_fd_handle(0), f_type = sy_win_sym("GetFileType"), f_peek = sy_win_sym("PeekNamedPipe");
+    unsigned long long f_cmode = sy_win_sym("GetConsoleMode"), f_nev = sy_win_sym("GetNumberOfConsoleInputEvents");
+    unsigned int ty;
+    (void)oldmode;
+    if (!h || !f_type) return 1;
+    ty = (unsigned int)(sy_win_call4(f_type, h, 0, 0, 0) & 0xFFFFFFFFULL);
+    if (ty == 2 && f_nev) {   /* a console */
+        unsigned int n = 0, m = 0;
+        if (console) *console = 1;
+        if (f_cmode && !wk_ok(sy_win_call4(f_cmode, h, (unsigned long long)&m, 0, 0))) return 1;
+        sy_win_call4(f_nev, h, (unsigned long long)&n, 0, 0);
+        return n > 0;
+    }
+    if (ty == 3 && f_peek) {   /* a pipe */
+        unsigned long long a[6];
+        unsigned int avail = 0;
+        a[0] = h; a[1] = 0; a[2] = 0; a[3] = 0; a[4] = (unsigned long long)&avail; a[5] = 0;
+        if (!wk_ok(sy_win_hostcall12(f_peek, a, 6))) return 1;   /* the writer closed: read the end of file */
+        return avail > 0;
+    }
+    return 1;   /* a disk file */
+}
+
+static int fg_pty_run(char **argv, int *status) {
+    sy_spawn_t o;
+    sy_child_t c;
+    char **env, nm[32], buf[4096];
+    int master = -1, r, pid, i, k, eof = 0, console = 0, idle;
+    unsigned long long f_gcm = sy_win_sym("GetConsoleMode"), f_scm = sy_win_sym("SetConsoleMode"), h0 = sy_win_fd_handle(0);
+    unsigned int oldmode = 0;
+    int modeset = 0;
+    if (g_nkids == KID_MAX) return -EAGAIN;
+    r = sy_win_pty_open(&master, nm, sizeof nm);
+    if (r < 0) return r;
+    env = env_build();
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.env = env;
+    o.flags = SY_SPAWN_NO_PATH | SY_SPAWN_PTY;
+    o.pty_fd = master;
+    r = sy_proc_spawn(&o, &c);
+    env_free(env);
+    if (r < 0) { sy_close(master); return r; }
+    pid = c.pid;
+    g_kids[g_nkids].pid = pid;
+    g_kids[g_nkids].c = c;
+    g_nkids++;
+    if (h0 && f_gcm && f_scm && wk_ok(sy_win_call4(f_gcm, h0, (unsigned long long)&oldmode, 0, 0))) {
+        sy_win_call4(f_scm, h0, (unsigned long long)(oldmode & ~0x6U), 0, 0);   /* no line input, no echo: keys go through */
+        modeset = 1;
+    }
+    for (idle = 0;; ) {
+        sy_pollfd_t pf;
+        int s = 0, v = 0, got = 0;
+        pf.fd = master; pf.events = SY_POLLIN; pf.revents = 0;
+        if (sy_poll(&pf, 1, 15) > 0 && (pf.revents & SY_POLLIN)) {
+            long n = sy_read(master, buf, sizeof buf);
+            if (n > 0) { put_fd(1, buf, n); got = 1; }
+        }
+        if (!eof && fg_stdin_ready(0, &console)) {
+            long n = sy_read(0, buf, sizeof buf);
+            if (n <= 0) eof = 1;
+            else {
+                for (i = 0; i < n; i++) if (buf[i] == 0x1a) break;
+                if (i < n) {   /* ^Z: what came before goes in, then the utility is suspended */
+                    job_t *j;
+                    if (i > 0) sy_write_all(master, buf, i);
+                    sh_signal(pid, 20);
+                    if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0);
+                    j = job_new(g_jobtext ? g_jobtext : argv[0]);
+                    job_add_pid(j, pid);
+                    j->st[0] = 'z';
+                    j->val[0] = 20;
+                    j->seq = ++g_jobseq;
+                    j->changed = 0;
+                    put_fd(2, "\n", 1);
+                    job_line(j, 0, 2);
+                    g_discard = 1;
+                    *status = 128 + 20;
+                    return 0;
+                }
+                sy_write_all(master, buf, n);
+                got = 1;
+            }
+        }
+        r = pw_wait_job(pid, 1, &s, &v);
+        if (r == pid) {
+            for (k = 0; k < 20; k++) {   /* what the utility wrote last */
+                sy_pollfd_t pg;
+                long n;
+                pg.fd = master; pg.events = SY_POLLIN; pg.revents = 0;
+                if (sy_poll(&pg, 1, 30) <= 0 || !(pg.revents & SY_POLLIN)) break;
+                n = sy_read(master, buf, sizeof buf);
+                if (n <= 0) break;
+                put_fd(1, buf, n);
+            }
+            if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0);
+            sy_close(master);
+            *status = s == 'e' ? v : 128 + v;
+            return 0;
+        }
+        if (r < 0 && r != 0) { if (modeset) sy_win_call4(f_scm, h0, (unsigned long long)oldmode, 0, 0); sy_close(master); *status = 127; return 0; }
+        if (!got) idle++; else idle = 0;
+    }
+}
+
 /* Without fork: start the utility on the shell's descriptors 0-2 and wait; its status. */
 static int run_external(char **argv) {
     char *own[2];
     sv_t a = {0, 0, 0};
     int batch, pid, st = ext_resolve(argv, &a, &batch, own);
+    if (!st && !batch && fg_pty_wanted()) {
+        int fst = 0;
+        if (fg_pty_run(a.v, &fst) == 0) {
+            sv_free(&a, 0);
+            if (own[0]) mm_free(own[0]);
+            if (own[1]) mm_free(own[1]);
+            return fst;
+        }
+    }
     if (!st) {
         pid = kid_start(a.v, 0, 1, 2);
         if (pid == -ENOEXEC && !batch) {
@@ -3987,6 +4118,7 @@ static const char *const g_state_transient[] = {
     "g_killed_pid", "Windows: kills this shell made; per shell",
     "g_killed_sig", "Windows: kills this shell made; per shell",
     "g_nkilled", "Windows: kills this shell made; per shell",
+    "g_fgpty_test", "test-only option of this process",
     "g_shmodes", "job control: terminal modes",
     "g_have_shmodes", "job control: terminal modes",
     "g_defer_child_signals", "set and cleared around one fork",
@@ -7421,6 +7553,7 @@ int main(int argc, char **argv) {
         int on, k;
         if (eq(a, "--test-win-rules")) { g_winrules = 1; continue; }   /* test only, see README */
         if (eq(a, "--test-posix-layer")) { g_winrules = 1; g_posixexec = 1; continue; }   /* test only */
+        if (eq(a, "--test-fg-pty")) { g_fgpty_test = 1; continue; }   /* test only */
         if (eq(a, "--")) { i++; break; }
         if (eq(a, "-") ) { i++; break; }
         if ((a[0] != '-' && a[0] != '+') || !a[1]) break;
