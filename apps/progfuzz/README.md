@@ -12,6 +12,7 @@ progfuzz run --ref EXE --test EXE --dir DIR [--gen sql] [--seed S] [--start K] [
 progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
 progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags "--via-tape"] [--skip-refused] ...
 progfuzz run --gen intops --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
+progfuzz run --gen layout --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen structs --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen typedef --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen variadic --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
@@ -55,6 +56,18 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   the default x86_64 backend reports 2 of 100 cases: two struct-returning calls in one argument list
   share a temporary (`sw3(mk3(29), mk3(25), 1)` returns the second); `--via-tape` and arm64 are
   clean.
+- `--gen layout`: structs and unions of up to five members (scalars, small arrays, bit-fields of
+  five declared types and any width, typedef'd arrays and enums, earlier aggregates nested), printed
+  as `sizeof`, the offset of a member after a `char` and the offset of every non-bit-field member,
+  and passed, returned and copied by value. The reference is the host compiler on Linux (SysV
+  layout), so it is meaningful for lnx targets and for arm64 under qemu-user, not for Windows (the
+  Microsoft layout of bit-fields of different types differs on purpose). Unnamed zero-width
+  bit-fields are left out because the arm64 and x86_64 SysV rules differ. On v0.5.149 the default
+  x86_64 backend reports 12 of 300 cases (the size of a typedef'd enum, the alignment of a member
+  that is an array typedef), v0.5.150 reports none; `--via-tape` and arm64 are clean. The default
+  x86_64 backend refuses an index into a member whose type is an array typedef (`a.m[1]`,
+  `CXM-addr-path deref-nonptr`), so about a third of the cases are skipped there with
+  `--skip-refused`.
 - `--gen variadic`: variadic functions with 1-7 variadic arguments (int, long long, unsigned, double,
   string pointers) behind a fixed lead that is a plain int, a `double` or a by-value struct (16 and
   24 bytes). Each is called directly, through a pointer to a variadic function type and through a
