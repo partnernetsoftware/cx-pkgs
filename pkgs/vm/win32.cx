@@ -47,6 +47,7 @@
 #pragma cx use font.outline
 #pragma cx use font.sfnt
 #pragma cx use font.raster
+#pragma cx use crypto.chacha20poly1305
 
 typedef unsigned long U;
 typedef unsigned short W16;
@@ -649,6 +650,7 @@ static U w3_obj_new(int kind, struct w3_obj **out) {
 /* ---- per-descriptor CRT state ---- */
 #define W3_NFD 4096
 static unsigned char g_fdtext[W3_NFD];      /* 1: text mode (LF <-> CRLF) */
+static int g_crt_old;                       /* the program imports msvcrt.dll: its printf writes three exponent digits and 1.#INF */
 static unsigned char g_fdappend[W3_NFD];
 static unsigned char g_fddel[W3_NFD];       /* delete on close */
 
@@ -712,8 +714,14 @@ static U c__set_fmode(U *a) { if (a[0] != 0x4000 && a[0] != 0x8000) { g_crt_errn
 static U c__setmode(U *a) {
     long fd = (int)a[0];
     if (fd < 0 || fd >= W3_NFD) { g_crt_errno = 9; return (U)-1L; }
+    /* _O_U8TEXT under msvcrt.dll: bytes a program writes with the narrow functions go out as text (LF becomes CR LF),
+       which is how jq's Windows build writes UTF-8 to a pipe or a file. Wide output on such a stream has no function
+       here and ends the run by name; the other Unicode modes, and any of them under the UCRT, end the run here. */
+    static unsigned char u8[W3_NFD];
+    int old = u8[fd] ? 0x40000 : g_fdtext[fd] ? 0x4000 : 0x8000;
+    if (g_crt_old && (a[1] == 0x40000 || a[1] == 0x44000)) { u8[fd] = 1; g_fdtext[fd] = 1; return (U)old; }
     if (a[1] != 0x4000 && a[1] != 0x8000) { if (a[1] & 0x70000) w3_die_arg("_setmode", "mode", a[1]); g_crt_errno = 22; return (U)-1L; }
-    int old = g_fdtext[fd] ? 0x4000 : 0x8000;
+    u8[fd] = 0;
     g_fdtext[fd] = a[1] == 0x4000;
     return (U)old;
 }
@@ -2794,7 +2802,7 @@ static U k_GetProcessId(U *a) {
 /* tid, done and started are the first three ints, written by another thread or the kernel:
    read through w3_thr_v, and futex calls are given their addresses as T and T + 8 */
 static int w3_thr_v(const void *t, int k) { return ((volatile int *)t)[k]; }
-struct w3_thr { int tid, done, started; unsigned code; U start, arg; unsigned char *teb; U stack, stacksz, alt; };
+struct w3_thr { int tid, done, started; unsigned code; U start, arg; unsigned char *teb; U stack, stacksz, alt; int prio; };
 static volatile int g_nthr = 1;
 static unsigned char g_tls_used[64], g_fls_used[32];
 static U g_fls_cb[32];
@@ -3052,6 +3060,8 @@ static int w3_wait_try(U h, int consume) {
     }
     return -1;
 }
+static int g_sel_n;                                                   /* sockets tied to events by WSAEventSelect */
+static void w3_sel_scan(long ns);
 static U w3_wait_many(U n, U *hs, int all, unsigned ms) {
     U end = w3_mono_ns() + (U)ms * 1000000UL, nap = 100000;
     int only_ev = 1;
@@ -3068,19 +3078,21 @@ static U w3_wait_many(U n, U *hs, int all, unsigned ms) {
     for (;;) {
         U ready = 0, first = n;
         if (g_pend_n) w3_pump(0);
+        if (g_sel_n) w3_sel_scan(0);
         for (U i = 0; i < n; i++) if (w3_wait_try(hs[i], 0) == 0) { ready++; if (first == n) first = i; }
         if (all ? ready == n : ready > 0) {
             if (all) { for (U i = 0; i < n; i++) w3_wait_try(hs[i], 1); return 0; }
             w3_wait_try(hs[first], 1);
             return first;
         }
-        if (only_ev && ms == 0xffffffffu && !g_pend_n && !g_mt) w3_die_arg("WaitFor*Object*", "wait for ever on events that no thread can set, handle", hs[0]);
+        if (only_ev && ms == 0xffffffffu && !g_pend_n && !g_sel_n && !g_mt) w3_die_arg("WaitFor*Object*", "wait for ever on events that no thread can set, handle", hs[0]);
         U now = w3_mono_ns();
         if (ms != 0xffffffffu && now >= end) return 0x102;            /* WAIT_TIMEOUT */
         long ts[2];
         U d = ms != 0xffffffffu && end - now < nap ? end - now : nap;
         ts[0] = 0; ts[1] = (long)d;
         if (g_pend_n) w3_pump((long)d);
+        else if (g_sel_n) w3_sel_scan((long)d);
         else XS(LX_nanosleep, ts, 0, 0, 0, 0);
         if (nap < 2000000) nap *= 2;
     }
@@ -3418,10 +3430,40 @@ static U k_CreatePipe(U *a) {
     w3_st64((void *)a[0], w3_fd2h(fds[0])); w3_st64((void *)a[1], w3_fd2h(fds[1]));
     return 1;
 }
+/* The record of the calling thread; the first thread has one of its own that is never freed. */
+static struct w3_thr *w3_thr_cur(void) {
+    static struct w3_thr mainthr;
+    struct w3_thr *t = (struct w3_thr *)w3_ld64(g_teb + W3_T_THR);
+    if (!t) { t = &mainthr; if (!t->tid) { t->tid = (int)w3_ld64(g_teb + 0x48); t->started = 1; } }
+    return t;
+}
+/* A thread's priority is remembered and read back; the host's scheduling is not changed by it. */
+static U k_GetThreadPriority(U *a) {
+    struct w3_thr *t = a[0] == (U)-2L ? w3_thr_cur() : w3_thr_of(a[0]);
+    if (!t) { w3_seterr(6); return 0x7fffffff; }                      /* THREAD_PRIORITY_ERROR_RETURN */
+    return (U)(unsigned)t->prio;
+}
+static U k_SetThreadPriority(U *a) {
+    struct w3_thr *t = a[0] == (U)-2L ? w3_thr_cur() : w3_thr_of(a[0]);
+    int p = (int)a[1];
+    if (!t) { w3_seterr(6); return 0; }
+    if (p != 0 && p != 1 && p != -1 && p != 2 && p != -2 && p != 15 && p != -15) { w3_seterr(87); return 0; }
+    t->prio = p;
+    return 1;
+}
 static U k_DuplicateHandle(U *a) {
     if (a[0] != (U)-1L || a[2] != (U)-1L) w3_die_arg("DuplicateHandle", "another process, handle", a[0]);
     long fd = w3_h2fd(a[1]);
-    if (a[1] == (U)-1L || a[1] == (U)-2L) w3_die_arg("DuplicateHandle", "pseudo handle", a[1]);
+    if (a[1] == (U)-2L) {                                             /* the calling thread: a real handle to it */
+        struct w3_thr *t = w3_thr_cur();
+        struct w3_obj *o = 0;
+        U h = 0;
+        for (int i = 0; i < W3_NOBJ && !h; i++) if (g_obj[i].kind == W3_K_THR && g_obj[i].p == (void *)t) { g_obj[i].refs++; h = W3_OBJ0 + (U)i * 4; }
+        if (!h) { h = w3_obj_new(W3_K_THR, &o); if (!h) return 0; o->p = t; }
+        if (a[3]) w3_st64((void *)a[3], h);
+        return 1;
+    }
+    if (a[1] == (U)-1L) w3_die_arg("DuplicateHandle", "pseudo handle", a[1]);
     if (fd >= 0) {
         long r = XS(LX_fcntl, fd, a[5] ? 0 : 1030, 3, 0, 0);
         if (r < 0) return w3_ok(r);
@@ -4155,6 +4197,136 @@ static U s_WSAStartup(U *a) {
 static U s_WSACleanup(U *a) { (void)a; return 0; }
 static U s_WSAGetLastError(U *a) { (void)a; return w3_geterr(); }
 static U s_WSASetLastError(U *a) { w3_seterr((unsigned)a[0]); return 0; }
+/* ---- WSAEventSelect ----
+ * A socket tied to an event object reports network events by edges, as Windows does: an event kind is recorded
+ * once and recorded again only after the call that re-enables it (recv for FD_READ, a send that would block for
+ * FD_WRITE, accept for FD_ACCEPT); FD_CONNECT and FD_CLOSE come once. The host is asked only for conditions whose
+ * kind is armed, so a wait sleeps in ppoll on exactly the sockets that can still report something. */
+#define W3_NSEL 64
+/* conn: 0 connected (or listening when lis), 1 connect under way, 2 the connect call itself is running, 3 not connected yet */
+struct w3_sel { long fd; U ev; unsigned mask, pend, arm; int conn, lis, used; int err[10]; };
+static struct w3_sel g_sel[W3_NSEL];
+static struct w3_sel *w3_sel_of(long fd) {
+    for (int i = 0; i < W3_NSEL; i++) if (g_sel[i].used && g_sel[i].fd == fd) return &g_sel[i];
+    return 0;
+}
+static void w3_sel_drop(long fd) {
+    struct w3_sel *s = w3_sel_of(fd);
+    if (s) { s->used = 0; g_sel_n--; }
+}
+static void w3_sel_arm(long fd, unsigned bits) {
+    struct w3_sel *s = w3_sel_of(fd);
+    if (s && !(s->arm & 0x100)) s->arm |= bits;                       /* 0x100: the close has been reported, nothing more comes */
+}
+static void w3_sel_note(struct w3_sel *s, unsigned bit, int err) {
+    int i = 0;
+    while (!((bit >> i) & 1)) i++;
+    s->pend |= bit; s->err[i] = err;
+    if (s->pend & s->mask) { struct w3_obj *o = w3_obj(s->ev, W3_K_EVENT); if (o) o->b = 1; }
+}
+static void w3_sel_scan(long ns) {
+    struct w3_pfd pf[W3_NSEL];
+    struct w3_sel *sx[W3_NSEL];
+    int n = 0;
+    long ts[2], r;
+    for (int i = 0; i < W3_NSEL; i++) {
+        struct w3_sel *s = &g_sel[i];
+        int ev = 0;
+        if (!s->used) continue;
+        if (s->conn == 3) {                                           /* an unconnected socket reports nothing, unless it now listens */
+            int acc = 0, an = 4;
+            XS(55, s->fd, 1, 30, &acc, &an);                          /* SO_ACCEPTCONN */
+            if (!acc) continue;
+            s->conn = 0; s->lis = 1;
+        }
+        if (s->conn == 2) continue;
+        if (s->conn) ev = 4;
+        else if (s->lis) { if (s->arm & 8) ev = 1; }
+        else {
+            if (s->arm & 1) ev |= 1 | 0x2000;                         /* POLLIN, POLLRDHUP */
+            if (s->arm & 4) ev |= 2;                                  /* POLLPRI */
+            if (s->arm & 2) ev |= 4;                                  /* POLLOUT */
+        }
+        if (!ev) continue;
+        pf[n].fd = (int)s->fd; pf[n].ev = (short)ev; pf[n].rev = 0; sx[n++] = s;
+    }
+    if (!n) { if (ns > 0) { ts[0] = 0; ts[1] = ns; XSW(LX_nanosleep, ts, 0, 0, 0, 0); } return; }
+    ts[0] = ns / 1000000000L; ts[1] = ns % 1000000000L;
+    if (ns) do r = XSW(LX_ppoll, pf, n, (long)ts, 0, 0); while (r == -4);
+    else r = XS(LX_ppoll, pf, n, (long)ts, 0, 0);
+    if (r <= 0) return;
+    for (int k = 0; k < n; k++) {
+        struct w3_sel *s = sx[k];
+        int rev = pf[k].rev;
+        if (!rev || !s->used || (int)s->fd != pf[k].fd) continue;
+        if (s->conn) {
+            int e = 0, en = 4;
+            XS(55, s->fd, 1, 4, &e, &en);                             /* SO_ERROR */
+            s->conn = 0;
+            w3_sel_note(s, 0x10, e ? (int)w3_e2wsa(-e) : 0);
+            if (e) s->arm = 0x100;
+            continue;
+        }
+        if ((rev & 2) && (s->arm & 4)) { s->arm &= ~4u; w3_sel_note(s, 4, 0); }
+        if (rev & (1 | 8 | 0x10 | 0x2000)) {
+            if (s->lis) { if ((s->arm & 8) && (rev & 1)) { s->arm &= ~8u; w3_sel_note(s, 8, 0); } }
+            else {
+                char c;
+                long m;
+                U mh[7], iov[2];
+                iov[0] = (U)&c; iov[1] = 1;
+                mh[0] = 0; mh[1] = 0; mh[2] = (U)iov; mh[3] = 1; mh[4] = 0; mh[5] = 0; mh[6] = 0;
+                do m = XS(47, s->fd, mh, 0x42, 0, 0); while (m == -4);    /* MSG_PEEK | MSG_DONTWAIT */
+                if (m > 0) { if (s->arm & 1) { s->arm &= ~1u; w3_sel_note(s, 1, 0); } }
+                else if (m == 0 || (m != -11 && m < 0)) { s->arm = 0x100; w3_sel_note(s, 0x20, m < 0 ? (int)w3_e2wsa(m) : 0); }
+            }
+        }
+        if ((rev & 4) && (s->arm & 2)) { s->arm &= ~2u; w3_sel_note(s, 2, 0); }
+    }
+}
+static U s_WSAEventSelect(U *a) {
+    long fd = w3_sock(a[0]);
+    unsigned mask = (unsigned)a[2];
+    if (fd < 0) return (U)-1L;
+    if (mask & ~0x3fu) w3_die_arg("WSAEventSelect", "network events", mask);
+    struct w3_sel *s = w3_sel_of(fd);
+    if (!mask) { w3_sel_drop(fd); return 0; }                         /* the socket stays non-blocking, as on Windows */
+    if (!w3_obj(a[1], W3_K_EVENT)) { w3_seterr(10022); return (U)-1L; }
+    if (!s) {
+        for (int i = 0; i < W3_NSEL && !s; i++) if (!g_sel[i].used) s = &g_sel[i];
+        if (!s) w3_die_arg("WSAEventSelect", "more sockets than slots", W3_NSEL);
+        w3_zero(s, sizeof *s);
+        s->used = 1; s->fd = fd; g_sel_n++;
+    }
+    s->ev = a[1]; s->mask = mask; s->pend = 0; s->arm = 0xf;
+    if (s->conn != 1) {
+        unsigned char h[128];
+        int hn = 128, acc = 0, an = 4;
+        XS(55, fd, 1, 30, &acc, &an);
+        s->lis = acc != 0;
+        s->conn = acc || XS(52, fd, h, &hn, 0, 0) >= 0 ? 0 : 3;       /* getpeername tells a connected socket */
+    }
+    long fl = XS(LX_fcntl, fd, 3, 0, 0, 0);
+    if (fl >= 0) XS(LX_fcntl, fd, 4, fl | 0x800, 0, 0);
+    return 0;
+}
+static U s_WSAEnumNetworkEvents(U *a) {
+    long fd = w3_sock(a[0]);
+    unsigned char *o = (unsigned char *)a[2];
+    if (fd < 0) return (U)-1L;
+    if (!o) return w3_wsa(-14);
+    struct w3_sel *s = w3_sel_of(fd);
+    w3_zero(o, 44);
+    if (a[1]) { struct w3_obj *e = w3_obj(a[1], W3_K_EVENT); if (!e) { w3_seterr(10022); return (U)-1L; } e->b = 0; }
+    if (!s) return 0;
+    w3_sel_scan(0);
+    unsigned got = s->pend & s->mask;
+    w3_st32(o, got);
+    for (int i = 0; i < 10; i++) if ((got >> i) & 1) w3_st32(o + 4 + 4 * i, (unsigned)s->err[i]);
+    s->pend &= ~got;
+    if (a[1]) { struct w3_obj *e = w3_obj(a[1], W3_K_EVENT); if (e) e->b = 0; }
+    return 0;
+}
 static U s_socket(U *a) {
     int af = (int)a[0], type = (int)a[1], one = 1;
     if (af != 2 && af != 23 && af != 1) { w3_seterr(10047); return W3_INVALID; }
@@ -4169,6 +4341,7 @@ static U s_socket(U *a) {
 static U s_closesocket(U *a) {
     long fd = w3_sock(a[0]);
     if (fd < 0) return (U)-1L;
+    w3_sel_drop(fd);
     w3_fd_closed(fd);
     return w3_wsa(XS(LX_close, fd, 0, 0, 0, 0));
 }
@@ -4187,7 +4360,10 @@ static U s_connect(U *a) {
     long n = w3_sa_h((const unsigned char *)a[1], (int)a[2], h);
     if (n < 0) return w3_wsa(n);
     long r;
+    struct w3_sel *se = w3_sel_of(fd);
+    if (se) se->conn = 2;                                             /* other threads leave it alone while the call runs */
     do r = XS(42, fd, h, n, 0, 0); while (r == -4);
+    if (se) se->conn = r == -115 || r == 0 ? 1 : 3;
     return w3_wsa(r);
 }
 static U s_listen(U *a) {
@@ -4204,9 +4380,17 @@ static U s_accept(U *a) {
     if (fd < 0) return W3_INVALID;
     long r;
     do r = XS(288, fd, h, &hn, 0x80000, 0); while (r == -4);          /* accept4, SOCK_CLOEXEC */
+    w3_sel_arm(fd, 8);
     if (r < 0) { w3_seterr(w3_e2wsa(r)); return W3_INVALID; }
     long fl = XS(LX_fcntl, fd, 3, 0, 0, 0);                           /* the new socket keeps the listener's mode */
     if (fl >= 0 && (fl & 0x800)) XS(LX_fcntl, r, 4, XS(LX_fcntl, r, 3, 0, 0, 0) | 0x800, 0, 0);
+    {                                                                 /* and its event and selected network events */
+        struct w3_sel *ls = w3_sel_of(fd), *ns = 0;
+        if (ls && r < W3_NFD) {
+            for (int i = 0; i < W3_NSEL && !ns; i++) if (!g_sel[i].used) ns = &g_sel[i];
+            if (ns) { w3_zero(ns, sizeof *ns); ns->used = 1; ns->fd = r; ns->ev = ls->ev; ns->mask = ls->mask; ns->arm = 0xf; g_sel_n++; }
+        }
+    }
     if (a[1] && a[2]) w3_sa_w(h, hn, (unsigned char *)a[1], (int *)a[2]);
     return w3_fd2h(r);
 }
@@ -4238,6 +4422,7 @@ static U s_sendto(U *a) {
     iov[0] = a[1]; iov[1] = (U)(long)(int)a[2];
     mh[0] = a[4] ? (U)h : 0; mh[1] = (U)n; mh[2] = (U)iov; mh[3] = 1; mh[4] = 0; mh[5] = 0; mh[6] = 0;
     do r = XS(46, fd, mh, fl, 0, 0); while (r == -4);
+    if (r == -11) w3_sel_arm(fd, 2);
     return w3_wsa(r);
 }
 static U s_send(U *a) { U b[6]; b[0] = a[0]; b[1] = a[1]; b[2] = a[2]; b[3] = a[3]; b[4] = 0; b[5] = 0; return s_sendto(b); }
@@ -4251,6 +4436,7 @@ static U s_recvfrom(U *a) {
     iov[0] = a[1]; iov[1] = (U)(long)(int)a[2];
     mh[0] = a[4] ? (U)h : 0; mh[1] = a[4] ? 128 : 0; mh[2] = (U)iov; mh[3] = 1; mh[4] = 0; mh[5] = 0; mh[6] = 0;
     do r = XS(47, fd, mh, fl, 0, 0); while (r == -4);
+    w3_sel_arm(fd, (fl & 1) ? 4 : 1);
     hn = (int)(unsigned)mh[1];
     if (r >= 0 && a[4] && a[5]) w3_sa_w(h, hn, (unsigned char *)a[4], (int *)a[5]);
     return w3_wsa(r);
@@ -4370,6 +4556,16 @@ static U s_ioctlsocket(U *a) {
         w3_st32((void *)a[2], (unsigned)n);
         return 0;
     }
+    if ((unsigned)a[1] == 0x40047307U) {                              /* SIOCATMARK: true when no urgent byte is still ahead */
+        struct w3_pfd pf;
+        long ts[2];
+        int at = 0;
+        pf.fd = (int)fd; pf.ev = 2; pf.rev = 0; ts[0] = 0; ts[1] = 0;
+        if (XS(LX_ppoll, &pf, 1, (long)ts, 0, 0) > 0 && (pf.rev & 2)) { long r = XS(LX_ioctl, fd, 0x8905, &at, 0, 0); if (r < 0) return w3_wsa(r); }
+        else at = 1;
+        w3_st32((void *)a[2], (unsigned)at);
+        return 0;
+    }
     w3_die_arg("ioctlsocket", "command", (unsigned)a[1]);
     return 0;
 }
@@ -4437,14 +4633,16 @@ static U s_freeaddrinfo(U *a) {
     while (p) { unsigned char *nx = (unsigned char *)w3_ld64(p + 40); free(p); p = nx; }
     return 0;
 }
-static unsigned char *w3_ai_new(int fam, int st, int proto, const unsigned char *ip, int port, unsigned scope) {
-    unsigned char *e = (unsigned char *)calloc(1, 48 + 32);
+static unsigned char *w3_ai_new(int fam, int st, int proto, const unsigned char *ip, int port, unsigned scope, const char *canon) {
+    long cn = canon ? w3_len(canon) + 1 : 0;
+    unsigned char *e = (unsigned char *)calloc(1, 48 + 32 + (U)cn);
     if (!e) return 0;
     unsigned char *sa = e + 48;
     w3_st32(e + 4, (unsigned)fam); w3_st32(e + 8, (unsigned)st); w3_st32(e + 12, (unsigned)proto);
     w3_st64(e + 16, fam == 2 ? 16 : 28); w3_st64(e + 32, (U)sa);
     w3_st16(sa, (unsigned)fam); sa[2] = (unsigned char)(port >> 8); sa[3] = (unsigned char)port;
     if (fam == 2) w3_copy(sa + 4, ip, 4); else { w3_copy(sa + 8, ip, 16); w3_st32(sa + 24, scope); }
+    if (canon) { w3_copy(e + 80, canon, cn); w3_st64(e + 24, (U)(e + 80)); }
     return e;
 }
 static U s_getaddrinfo(U *a) {
@@ -4459,7 +4657,7 @@ static U s_getaddrinfo(U *a) {
     if (!node && !serv) return 11001;                                 /* WSAHOST_NOT_FOUND */
     if (fam != 0 && fam != 2 && fam != 23) return 10047;              /* WSAEAFNOSUPPORT */
     if (fl & ~0x0d0fU) w3_die_arg("getaddrinfo", "flags", (unsigned)fl);
-    if (fl & 2) w3_die_arg("getaddrinfo", "flags (AI_CANONNAME)", (unsigned)fl);
+    if ((fl & 2) && (!node || !node[0])) return 10022;                /* AI_CANONNAME needs a node name: WSAEINVAL */
     if (serv && serv[0]) {
         for (const char *p = serv; *p; p++) {
             if (*p < '0' || *p > '9' || port > 65535) return 10109;   /* WSATYPE_NOT_FOUND: service names are not looked up */
@@ -4483,7 +4681,7 @@ static U s_getaddrinfo(U *a) {
     }
     unsigned char *head = 0, *tail = 0;
     for (int i = 0; i < n; i++) {
-        unsigned char *e = w3_ai_new(out[i].family == SY_AF_INET4 ? 2 : 23, st, proto, out[i].ip, out[i].port, out[i].scope);
+        unsigned char *e = w3_ai_new(out[i].family == SY_AF_INET4 ? 2 : 23, st, proto, out[i].ip, out[i].port, out[i].scope, i == 0 && (fl & 2) ? node : 0);   /* the name as asked: aliases are not followed */
         if (!e) { U f = (U)head; s_freeaddrinfo(&f); return 8; }
         if (tail) w3_st64(tail + 40, (U)e); else head = e;
         tail = e;
@@ -11536,7 +11734,14 @@ static U k_AttachConsole(U *a) { (void)a; w3_seterr(5); return 0; }
 static U k_GetConsoleWindow(U *a) { (void)a; return 0; }
 static U k_GetProcessTimes(U *a) {
     long ru[18];
-    if (a[0] != (U)-1) w3_die_arg("GetProcessTimes", "another process, handle", a[0]);
+    if (a[0] != (U)-1) {   /* a child: its CPU time is not kept apart here, so the times read 0 (the handle must be a process) */
+        if (!w3_obj(a[0], W3_K_PROC)) { w3_seterr(6); return 0; }
+        if (a[1]) w3_st64((void *)a[1], g_start_ft);
+        if (a[2]) w3_st64((void *)a[2], 0);
+        if (a[3]) w3_st64((void *)a[3], 0);
+        if (a[4]) w3_st64((void *)a[4], 0);
+        return 1;
+    }
     w3_zero(ru, sizeof ru);
     XS(98, 0, ru, 0, 0, 0);                                           /* getrusage RUSAGE_SELF */
     if (a[1]) w3_st64((void *)a[1], g_start_ft);
@@ -12009,7 +12214,6 @@ static U u_ConsoleControl(U *a) {
 static double w3_dbl(U b) { double d; memcpy(&d, &b, 8); return d; }
 static U w3_bits(double d) { U b; memcpy(&b, &d, 8); return b; }
 #define W3_FA(a, i) w3_dbl(*((a) - 10 + (i)))   /* floating argument I (0..3) of a call */
-static int g_crt_old;                       /* the program imports msvcrt.dll: its printf writes three exponent digits and 1.#INF */
 
 #define W3_NFILE 64
 struct w3_fp { int used, fd, eof, err, unget, rn, rp; U proc; unsigned char rb[4096]; };
@@ -12809,7 +13013,23 @@ static U c_strftime(U *a) {
             case 'Y': n = snprintf(t, sizeof t, "%d", tm[5] + 1900); break;
             case 'Z': case 'z': n = snprintf(t, sizeof t, "Coordinated Universal Time"); break;
             case '%': t[0] = '%'; n = 1; break;
-            default: g_crt_errno = 22; o[0] = 0; return 0;             /* msvcrt knows the C89 set only */
+            default:
+                if (g_crt_old) { g_crt_errno = 22; o[0] = 0; return 0; }   /* msvcrt knows the C89 set only */
+                switch (*f) {                                         /* the UCRT adds the C99 ones */
+                case 'e': n = snprintf(t, sizeof t, "%2d", tm[3]); break;
+                case 'F': n = snprintf(t, sizeof t, "%d-%02d-%02d", tm[5] + 1900, tm[4] + 1, tm[3]); break;
+                case 'T': n = snprintf(t, sizeof t, "%02d:%02d:%02d", tm[2], tm[1], tm[0]); break;
+                case 'R': n = snprintf(t, sizeof t, "%02d:%02d", tm[2], tm[1]); break;
+                case 'D': n = snprintf(t, sizeof t, "%02d/%02d/%02d", tm[4] + 1, tm[3], tm[5] % 100); break;
+                case 'h': w3_copy(t, mn[tm[4]], 3); n = 3; break;
+                case 'C': n = snprintf(t, sizeof t, "%02d", (tm[5] + 1900) / 100); break;
+                case 'n': t[0] = '\n'; n = 1; break;
+                case 't': t[0] = '\t'; n = 1; break;
+                case 'r': n = snprintf(t, sizeof t, "%02d:%02d:%02d %s", tm[2] % 12 ? tm[2] % 12 : 12, tm[1], tm[0], tm[2] < 12 ? "AM" : "PM"); break;
+                case 'u': n = snprintf(t, sizeof t, "%d", tm[6] ? tm[6] : 7); break;
+                case 'G': case 'g': case 'V': w3_die_arg("strftime", "ISO 8601 week conversion", (unsigned char)*f);
+                default: g_crt_errno = 22; o[0] = 0; return 0;
+                }
             }
         }
         if (k + (U)n >= cap) { g_crt_errno = 34; o[0] = 0; return 0; }
@@ -12972,6 +13192,8 @@ static U w3_crt_data(const char *name) {
     if (w3_eq(name, "__argc")) return (U)&g_argc;
     if (w3_eq(name, "__argv")) return (U)&g_argv;
     if (w3_eq(name, "_HUGE")) return (U)&huge;
+    if (w3_eq(name, "__winitenv") || w3_eq(name, "_wenviron")) { if (!g_wenv_w) g_wenv_w = w3_wide_list(g_wenv); return (U)&g_wenv_w; }
+    if (w3_eq(name, "_tzname")) return c___tzname(0);
     if (w3_eq(name, "_iob")) { w3_stream((U)g_iob, "_iob"); return (U)g_iob; }
     return 0;
 }
@@ -13411,7 +13633,472 @@ static U c__findnext64(U *a) {
 static U c__findclose(U *a) { U b[1]; b[0] = a[0]; if (!k_FindClose(b)) { g_crt_errno = 22; return (U)-1L; } return 0; }
 /* ================= stubs and dispatch ================= */
 struct w3_api { const char *name; U (*fn)(U *a); };
+/* ================= calls that network tools built by other compilers need (PuTTY's plink, pscp, psftp) ================= */
+static U k_CreateEventA(U *a) { return k_CreateEventW(a); }           /* a name ends the run in the W form, whatever its width */
+/* The search path for DLLs is the environment's own and system DLLs are built in, so there is nothing to restrict. */
+static U k_SetDefaultDllDirectories(U *a) {
+    if (!a[0] || ((unsigned)a[0] & ~0x1f00u)) { w3_seterr(87); return 0; }
+    return 1;
+}
+static U sh_SHGetFolderPathA(U *a) {
+    W16 w[W3_PATH];
+    U b[5];
+    b[0] = a[0]; b[1] = a[1]; b[2] = a[2]; b[3] = a[3]; b[4] = (U)w;
+    U r = sh_SHGetFolderPathW(b);
+    if (r == 0) w3_w2u(w, -1, (char *)a[4], 260);
+    return r;
+}
+/* The one use of the old crypto provider interface that still matters: random bytes. A provider handle is a
+   small counted token; any other provider type, or a named container, ends the run. */
+#define W3_HPROV 0x7c0001UL
+static U a_CryptAcquireContextA(U *a) {
+    if (a[1]) w3_die_arg("CryptAcquireContext", "key container", a[1]);
+    if ((unsigned)a[3] != 1 && (unsigned)a[3] != 24) w3_die_arg("CryptAcquireContext", "provider type", a[3]);
+    if ((unsigned)a[4] & ~0xf0000040u) w3_die_arg("CryptAcquireContext", "flags", a[4]);
+    *(U *)a[0] = W3_HPROV;
+    return 1;
+}
+static U a_CryptGenRandom(U *a) {
+    U b[2];
+    if (a[0] != W3_HPROV) { w3_seterr(87); return 0; }
+    b[0] = a[2]; b[1] = a[1];
+    return k_RtlGenRandom(b);
+}
+static U a_CryptReleaseContext(U *a) { if (a[0] != W3_HPROV) { w3_seterr(87); return 0; } return 1; }
+static U k_GetThreadTimes(U *a) {
+    long ru[18];
+    if (a[0] != (U)-2 && w3_thr_of(a[0]) != w3_thr_cur()) w3_die_arg("GetThreadTimes", "another thread, handle", a[0]);
+    w3_zero(ru, sizeof ru);
+    XS(98, 1, ru, 0, 0, 0);                                           /* getrusage RUSAGE_THREAD */
+    if (a[1]) w3_st64((void *)a[1], g_start_ft);
+    if (a[2]) w3_st64((void *)a[2], 0);
+    if (a[3]) w3_st64((void *)a[3], (U)ru[2] * 10000000UL + (U)ru[3] * 10);
+    if (a[4]) w3_st64((void *)a[4], (U)ru[0] * 10000000UL + (U)ru[1] * 10);
+    return 1;
+}
+/* Memory figures from the host's sysinfo; the old 32-bit form saturates as Windows does. */
+static void w3_meminfo(U *total, U *avail) {
+    unsigned char si[112];
+    w3_zero(si, sizeof si);
+    XS(99, si, 0, 0, 0, 0);                                           /* sysinfo: totalram 32, freeram 40, bufferram 56, mem_unit 104 */
+    U unit = w3_ld32(si + 104);
+    if (!unit) unit = 1;
+    *total = w3_ld64(si + 32) * unit;
+    *avail = (w3_ld64(si + 40) + w3_ld64(si + 56)) * unit;
+}
+static U k_GlobalMemoryStatus(U *a) {
+    unsigned char *m = (unsigned char *)a[0];
+    U t, f, cap = 0x7fffffffUL;
+    w3_meminfo(&t, &f);
+    w3_st32(m, 56); w3_st32(m + 4, t ? (unsigned)(100 - f * 100 / t) : 0);
+    w3_st64(m + 8, t); w3_st64(m + 16, f); w3_st64(m + 24, t); w3_st64(m + 32, f);
+    w3_st64(m + 40, 0x7ffffffeffffUL); w3_st64(m + 48, 0x7ffffffeffffUL - cap);
+    return 0;
+}
+static U k_GlobalMemoryStatusEx(U *a) {
+    unsigned char *m = (unsigned char *)a[0];
+    U t, f;
+    if (w3_ld32(m) != 64) { w3_seterr(87); return 0; }
+    w3_meminfo(&t, &f);
+    w3_st32(m + 4, t ? (unsigned)(100 - f * 100 / t) : 0);
+    w3_st64(m + 8, t); w3_st64(m + 16, f); w3_st64(m + 24, t); w3_st64(m + 32, f);
+    w3_st64(m + 40, 0x7ffffffeffffUL); w3_st64(m + 48, 0x7ffffffeffffUL - 0x7fffffffUL); w3_st64(m + 56, 0);
+    return 1;
+}
+/* The environment's clock is UTC, so local file time and file time are the same number. */
+static U k_LocalFileTimeToFileTime(U *a) { w3_st64((void *)a[1], w3_ld64((void *)a[0])); return 1; }
+static U k_FileTimeToLocalFileTime(U *a) { w3_st64((void *)a[1], w3_ld64((void *)a[0])); return 1; }
+static U a_AllocateAndInitializeSid(U *a) {
+    const unsigned char *auth = (const unsigned char *)a[0];
+    unsigned n = (unsigned)a[1] & 0xff;
+    if (n < 1 || n > 8) { w3_seterr(1335); return 0; }                /* ERROR_INVALID_SUB_AUTHORITY */
+    unsigned char *s = (unsigned char *)calloc(1, 8 + 4 * n);
+    if (!s) { w3_seterr(8); return 0; }
+    s[0] = 1; s[1] = (unsigned char)n;
+    w3_copy(s + 2, auth, 6);
+    for (unsigned i = 0; i < n; i++) w3_st32(s + 8 + 4 * i, (unsigned)a[2 + i]);
+    *(U *)a[10] = (U)s;
+    return 1;
+}
+static U a_FreeSid(U *a) { free((void *)a[0]); return 0; }
+static U a_CopySid(U *a) {
+    const unsigned char *s = (const unsigned char *)a[2];
+    long n = w3_sid_len(s);
+    if ((long)(unsigned)a[0] < n) { w3_seterr(122); return 0; }
+    w3_copy((void *)a[1], s, n);
+    return 1;
+}
+static U a_SetSecurityDescriptorOwner(U *a) {
+    unsigned char *sd = (unsigned char *)a[0];
+    unsigned ctl = w3_ld16(sd + 2);
+    if (sd[0] != 1 || (ctl & 0x8000)) { w3_seterr(1338); return 0; }
+    w3_st16(sd + 2, (ctl & ~1u) | (a[2] ? 1 : 0));
+    w3_st64(sd + 8, a[1]);
+    return 1;
+}
+static U a_SetSecurityDescriptorGroup(U *a) {
+    unsigned char *sd = (unsigned char *)a[0];
+    unsigned ctl = w3_ld16(sd + 2);
+    if (sd[0] != 1 || (ctl & 0x8000)) { w3_seterr(1338); return 0; }
+    w3_st16(sd + 2, (ctl & ~2u) | (a[2] ? 2 : 0));
+    w3_st64(sd + 16, a[1]);
+    return 1;
+}
+/* The account name is the environment's USERNAME. */
+static U a_GetUserNameA(U *a) {
+    char n[260];
+    U b[3];
+    b[0] = (U)"USERNAME"; b[1] = (U)n; b[2] = sizeof n;
+    U k = k_GetEnvironmentVariableA(b);
+    if (!k || k >= sizeof n) { w3_copy(n, "cx", 3); k = 2; }
+    unsigned cap = w3_ld32((void *)a[1]);
+    w3_st32((void *)a[1], (unsigned)k + 1);
+    if (cap < k + 1) { w3_seterr(122); return 0; }
+    w3_copy((void *)a[0], n, k + 1);
+    return 1;
+}
+static U a_GetUserNameW(U *a) {
+    char n[260];
+    U b[2];
+    unsigned cap = w3_ld32((void *)a[1]), len = sizeof n;
+    b[0] = (U)n; b[1] = (U)&len;
+    if (!a_GetUserNameA(b)) return 0;
+    w3_st32((void *)a[1], len);                                       /* the name is ASCII here: one unit per byte */
+    if (cap < len) { w3_seterr(122); return 0; }
+    W16 *o = (W16 *)a[0];
+    for (unsigned i = 0; i < len; i++) o[i] = (W16)(unsigned char)n[i];
+    return 1;
+}
+/* RegEnumKey is RegEnumKeyEx with a count passed by value and nothing else returned. */
+static U a_RegEnumKeyA(U *a) {
+    unsigned n = (unsigned)a[3];
+    U b[8];
+    b[0] = a[0]; b[1] = a[1]; b[2] = a[2]; b[3] = (U)&n; b[4] = 0; b[5] = 0; b[6] = 0; b[7] = 0;
+    return w3_reg_enumkey(b, 0);
+}
+static U a_RegEnumKeyW(U *a) {
+    unsigned n = (unsigned)a[3];
+    U b[8];
+    b[0] = a[0]; b[1] = a[1]; b[2] = a[2]; b[3] = (U)&n; b[4] = 0; b[5] = 0; b[6] = 0; b[7] = 0;
+    return w3_reg_enumkey(b, 1);
+}
+/* Character classes of the C locale by the _ctype bits: upper 1, lower 2, digit 4, space 8, punct 0x10, control 0x20,
+   blank 0x40, hex 0x80, alpha 0x100. Above ASCII only letters of Latin-1 are classed; the rest ends the run. */
+static unsigned w3_wctype(unsigned c) {
+    unsigned t = 0;
+    if (c >= 0x100) w3_die_arg("iswctype", "character above U+00FF", c);
+    if (c >= 'A' && c <= 'Z') t |= 0x101;
+    if (c >= 'a' && c <= 'z') t |= 0x102;
+    if (c >= '0' && c <= '9') t |= 0x84;
+    if ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) t |= 0x80;
+    if (c == ' ' || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0) t |= 8;
+    if (c == ' ' || c == 9 || c == 0xa0) t |= 0x40;
+    if (c < 0x20 || (c >= 0x7f && c < 0xa0)) t |= 0x20;
+    if ((c > 0x20 && c < 0x7f && !(t & 0x107)) || (c > 0xa0 && c < 0xc0 && c != 0xaa && c != 0xb5 && c != 0xba) || c == 0xd7 || c == 0xf7) t |= 0x10;
+    if (c == 0xaa || c == 0xb5 || c == 0xba || (c >= 0xdf && c <= 0xff && c != 0xf7)) t |= 0x102;
+    if (c >= 0xc0 && c <= 0xde && c != 0xd7) t |= 0x101;
+    return t;
+}
+static U c_iswctype(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & (unsigned)a[1]; }
+static U c_iswspace(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & 8; }
+static U c_iswdigit(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & 4; }
+static U c_iswalpha(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & 0x100; }
+static U c_iswalnum(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & 0x104; }
+static U c_iswupper(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & 1; }
+static U c_iswlower(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & 2; }
+static U c_iswpunct(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & 0x10; }
+static U c_iswxdigit(U *a) { return w3_wctype((unsigned)a[0] & 0xffff) & 0x80; }
+
+/* Addresses as text. IPv6 follows the usual short form: lower-case digits, the longest run of two or more zero
+   groups becomes "::", and an IPv4-mapped address ends in dotted form. */
+static long w3_fmt_u(char *o, unsigned v) {
+    char t[12];
+    long n = 0, k = 0;
+    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (n) o[k++] = t[--n];
+    return k;
+}
+static long w3_fmt_ip4(char *o, const unsigned char *ip) {
+    long k = 0;
+    for (int i = 0; i < 4; i++) { if (i) o[k++] = '.'; k += w3_fmt_u(o + k, ip[i]); }
+    o[k] = 0;
+    return k;
+}
+static long w3_fmt_ip6(char *o, const unsigned char *ip) {
+    unsigned g[8];
+    long k = 0;
+    int best = -1, bl = 0, n = 8, mapped = 1;
+    for (int i = 0; i < 8; i++) g[i] = ((unsigned)ip[2 * i] << 8) | ip[2 * i + 1];
+    for (int i = 0; i < 5; i++) if (g[i]) mapped = 0;
+    if (g[5] != 0xffff) mapped = 0;
+    if (mapped) n = 6;
+    for (int i = 0; i < n;) {
+        int j = i;
+        while (j < n && !g[j]) j++;
+        if (j - i > bl && j - i >= 2) { best = i; bl = j - i; }
+        i = j > i ? j : i + 1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (i == best) { o[k++] = ':'; o[k++] = ':'; i += bl - 1; continue; }
+        if (i && i != best + bl) o[k++] = ':';
+        unsigned v = g[i];
+        int st = 0;
+        for (int s = 12; s >= 0; s -= 4) {
+            unsigned d = (v >> s) & 15;
+            if (d || st || s == 0) { o[k++] = "0123456789abcdef"[d]; st = 1; }
+        }
+    }
+    if (mapped) { if (o[k - 1] != ':') o[k++] = ':'; k += w3_fmt_ip4(o + k, ip + 12); }
+    o[k] = 0;
+    return k;
+}
+static U s_inet_ntoa(U *a) {
+    static char t[16];
+    unsigned char ip[4];
+    w3_st32(ip, (unsigned)a[0]);
+    w3_fmt_ip4(t, ip);
+    return (U)t;
+}
+static U s_inet_ntop(U *a) {
+    char t[64];
+    long n;
+    if ((int)a[0] == 2) n = w3_fmt_ip4(t, (const unsigned char *)a[1]);
+    else if ((int)a[0] == 23) n = w3_fmt_ip6(t, (const unsigned char *)a[1]);
+    else { w3_seterr(10047); return 0; }
+    if (!a[2] || a[3] <= (U)n) { w3_seterr(87); return 0; }           /* ERROR_INVALID_PARAMETER, as Windows reports a short buffer */
+    w3_copy((void *)a[2], t, n + 1);
+    return a[2];
+}
+static U s_WSAAddressToStringA(U *a) {
+    const unsigned char *sa = (const unsigned char *)a[0];
+    char t[96];
+    long k = 0;
+    unsigned fam, port;
+    if (!sa || !a[4] || (unsigned)a[1] < 16) return w3_wsa(-14);
+    if (a[2]) w3_die_arg("WSAAddressToString", "protocol information", a[2]);
+    fam = w3_ld16(sa); port = ((unsigned)sa[2] << 8) | sa[3];
+    if (fam == 2) k = w3_fmt_ip4(t, sa + 4);
+    else if (fam == 23 && (unsigned)a[1] >= 28) {
+        unsigned scope = w3_ld32(sa + 24);
+        if (port) t[k++] = '[';
+        k += w3_fmt_ip6(t + k, sa + 8);
+        if (scope) { t[k++] = '%'; k += w3_fmt_u(t + k, scope); }
+        if (port) t[k++] = ']';
+    } else return w3_wsa(-22);
+    if (port) { t[k++] = ':'; k += w3_fmt_u(t + k, port); }
+    t[k] = 0;
+    unsigned cap = w3_ld32((void *)a[4]);
+    w3_st32((void *)a[4], (unsigned)k + 1);
+    if (!a[3] || cap < (unsigned)k + 1) return w3_wsa(-14);           /* WSAEFAULT with the size needed */
+    w3_copy((void *)a[3], t, k + 1);
+    return 0;
+}
+
+/* The environment has no security packages (no Kerberos, NTLM or Negotiate): asking for credentials says so, and
+   a client goes on to its other ways of signing in. */
+static U sc_AcquireCredentialsHandle(U *a) { if (a[7]) { w3_st64((void *)a[7], 0); w3_st64((void *)(a[7] + 8), 0); } return 0x80090305UL; }   /* SEC_E_SECPKG_NOT_FOUND */
+static U sc_FreeCredentialsHandle(U *a) { (void)a; return 0x80090301UL; }   /* SEC_E_INVALID_HANDLE: none was ever given out */
+/* A machine that belongs to no domain: only the SAM form (MACHINE\user) of the name exists. */
+static U sc_GetUserNameExA(U *a) {
+    char n[600];
+    U b[3];
+    unsigned cap = w3_ld32((void *)a[2]);
+    long k;
+    if ((unsigned)a[0] != 2) { w3_seterr(1332); return 0; }           /* ERROR_NONE_MAPPED */
+    b[0] = (U)"COMPUTERNAME"; b[1] = (U)n; b[2] = 256;
+    k = (long)k_GetEnvironmentVariableA(b);
+    if (k <= 0 || k >= 256) { w3_copy(n, "CX", 3); k = 2; }
+    n[k++] = '\\';
+    b[0] = (U)"USERNAME"; b[1] = (U)(n + k); b[2] = 256;
+    long u = (long)k_GetEnvironmentVariableA(b);
+    if (u <= 0 || u >= 256) { w3_copy(n + k, "cx", 3); u = 2; }
+    k += u;
+    w3_st32((void *)a[2], (unsigned)k + (cap <= (unsigned)k ? 1 : 0));
+    if (cap <= (unsigned)k) { w3_seterr(234); return 0; }             /* ERROR_MORE_DATA */
+    w3_copy((void *)a[1], n, k + 1);
+    return 1;
+}
+/* CryptProtectMemory: the bytes are enciphered in place (ChaCha20) and come back by the same call's twin. A block
+   for this process only uses a key made at first use; the cross-process and same-logon kinds use the environment's
+   session key, 32 random bytes kept in Windows\System32\config\cx-session.key, so every process of one environment
+   gets the same result, as processes of one logon session do on Windows. Without an environment those kinds end the run. */
+static int w3_pm_key(unsigned fl, unsigned char *key) {
+    static unsigned char own[32];
+    static int have;
+    U b[2];
+    if (fl == 0) {
+        if (!have) { b[0] = (U)own; b[1] = 32; if (!k_RtlGenRandom(b)) return 0; have = 1; }
+        w3_copy(key, own, 32);
+        return 1;
+    }
+    char hp[W3_PATH + 64];
+    if (!w3_reg_file(hp)) w3_die_arg("CryptProtectMemory", "a key shared between processes needs an environment (--root), flags", fl);
+    long n = (long)strlen(g_cfg_root);
+    strcpy(hp + n, "/Windows"); XS(LX_mkdirat, -100, hp, 0755, 0, 0);
+    strcpy(hp + n, "/Windows/System32"); XS(LX_mkdirat, -100, hp, 0755, 0, 0);
+    strcpy(hp + n, "/Windows/System32/config"); XS(LX_mkdirat, -100, hp, 0755, 0, 0);
+    strcpy(hp + n, "/Windows/System32/config/cx-session.key");
+    for (int pass = 0; pass < 2; pass++) {
+        long fd = XS(LX_openat, -100, hp, 0x80000, 0, 0);
+        if (fd >= 0) {
+            long r = XS(LX_read, fd, key, 32, 0, 0);
+            XS(LX_close, fd, 0, 0, 0, 0);
+            if (r == 32) return 1;
+            return 0;
+        }
+        b[0] = (U)key; b[1] = 32;
+        if (!k_RtlGenRandom(b)) return 0;
+        fd = XS(LX_openat, -100, hp, 0x800c1, 0600, 0);                   /* O_WRONLY | O_CREAT | O_EXCL: the first process makes it */
+        if (fd >= 0) {
+            long r = XS(LX_write, fd, key, 32, 0, 0);
+            XS(LX_close, fd, 0, 0, 0, 0);
+            return r == 32;
+        }
+    }
+    return 0;
+}
+static U cr_CryptProtectMemory(U *a) {
+    static const unsigned char nonce[12] = { 'c', 'x', '-', 'w', 'i', 'n', '3', '2', 'm', 'e', 'm', 0 };
+    unsigned char key[32];
+    unsigned n = (unsigned)a[1], fl = (unsigned)a[2];
+    if (!a[0] || !n || (n & 15) || fl > 2) { w3_seterr(87); return 0; }
+    if (!w3_pm_key(fl, key)) { w3_seterr(1359); return 0; }           /* ERROR_INTERNAL_ERROR */
+    cs_chacha20_xor(key, nonce, 0, (unsigned char *)a[0], (unsigned char *)a[0], n);
+    w3_zero(key, 32);
+    return 1;
+}
+/* FindWindow sees this process's own top-level windows, front to back; windows of other processes on a shared
+   desktop are not found (a known difference). A class given as an atom ends the run. */
+static U w3_find_window(const char *cls, const W16 *title) {
+    for (int i = g_zn - 1; i >= 0; i--) {
+        struct w3_win *w = &g_win[g_z[i]];
+        const struct w3_cls *c = (const struct w3_cls *)w->cls;
+        if (!w->used || w->parent) continue;
+        if (cls && (!c || !w3_ieq(c->name, cls))) continue;
+        if (title) {
+            const W16 *t = w->text;
+            long n = w3_wlen(title), k = t ? w3_wlen(t) : 0, same = n == k;
+            for (long j = 0; same && j < n; j++) if (t[j] != title[j]) same = 0;
+            if (!same) continue;
+        }
+        return w3_hwnd(w);
+    }
+    return 0;
+}
+static U u_FindWindowA(U *a) {
+    W16 *t = 0;
+    if (a[0] && a[0] < 0x10000) w3_die_arg("FindWindow", "class atom", a[0]);
+    if (a[1]) {
+        long n = w3_len((const char *)a[1]);
+        t = (W16 *)malloc((U)(n + 1) * 2);
+        if (!t) { w3_seterr(8); return 0; }
+        w3_u2w((const char *)a[1], -1, t, n + 1);
+    }
+    U h = w3_find_window((const char *)a[0], t);
+    free(t);
+    if (!h) w3_seterr(0);
+    return h;
+}
+static U u_FindWindowW(U *a) {
+    char *c = 0;
+    if (a[0] && a[0] < 0x10000) w3_die_arg("FindWindow", "class atom", a[0]);
+    if (a[0]) { c = w3_w2u_dup((const W16 *)a[0]); if (!c) { w3_seterr(8); return 0; } }
+    U h = w3_find_window(c, (const W16 *)a[1]);
+    free(c);
+    if (!h) w3_seterr(0);
+    return h;
+}
+/* ---- what jq's mingw build asks of the C runtime and kernel32 ---- */
+static U c___wgetmainargs(U *a) {
+    if (!g_wargv_w) g_wargv_w = w3_wide_list(g_argv);
+    if (!g_wenv_w) g_wenv_w = w3_wide_list(g_wenv);
+    if (a[0]) w3_st32((void *)a[0], (unsigned)g_argc);
+    if (a[1]) w3_st64((void *)a[1], (U)g_wargv_w);
+    if (a[2]) w3_st64((void *)a[2], (U)g_wenv_w);
+    return 0;
+}
+static U c__hypot(U *a) {
+    double x = fabs(W3_FA(a, 0)), y = fabs(W3_FA(a, 1)), t;
+    if (x - x != 0 && x == x) return w3_bits(x);                      /* an infinity wins over a NaN */
+    if (y - y != 0 && y == y) return w3_bits(y);
+    if (x != x || y != y) return w3_bits(x + y);
+    if (x < y) { t = x; x = y; y = t; }
+    if (x == 0) return w3_bits(0.0);
+    t = y / x;                                                        /* scaled: no overflow or underflow on the way */
+    return w3_bits(x * sqrt(1.0 + t * t));
+}
+static U c__nextafter(U *a) {
+    double x = W3_FA(a, 0), y = W3_FA(a, 1);
+    U b = w3_bits(x);
+    if (x != x || y != y) return w3_bits(x + y);
+    if (x == y) return w3_bits(y);
+    if (x == 0) return (y > 0 ? 1UL : 0x8000000000000001UL);          /* the smallest number toward y */
+    if ((x < y) == (x > 0)) b++; else b--;
+    return b;
+}
+/* An unsigned 32-bit or 64-bit number in a radix of 2 to 36, lower-case digits. */
+static U w3_utoa_radix(U v, char *o, unsigned radix) {
+    char t[72];
+    long n = 0, k = 0;
+    if (radix < 2 || radix > 36) { if (o) o[0] = 0; *(int *)c__errno(0) = 22; return (U)o; }
+    do { unsigned d = (unsigned)(v % radix); t[n++] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v /= radix; } while (v);
+    while (n) o[k++] = t[--n];
+    o[k] = 0;
+    return (U)o;
+}
+static U c__ultoa(U *a) { return w3_utoa_radix((unsigned)a[0], (char *)a[1], (unsigned)a[2]); }
+static U c__ui64toa(U *a) { return w3_utoa_radix(a[0], (char *)a[1], (unsigned)a[2]); }
+static U c__wassert(U *a) {
+    char *m = w3_w2u_dup((const W16 *)a[0]), *f = w3_w2u_dup((const W16 *)a[1]);
+    U b[3];
+    b[0] = (U)(m ? m : "?"); b[1] = (U)(f ? f : "?"); b[2] = a[2];
+    return c__assert(b);
+}
+static U k_CreateSemaphoreA(U *a) { return k_CreateSemaphoreW(a); }   /* a name ends the run in the W form, whatever its width */
+/* The environment's clock is UTC with no daylight saving: no bias, no change dates, result TIME_ZONE_ID_UNKNOWN. */
+static U k_GetTimeZoneInformation(U *a) {
+    unsigned char *z = (unsigned char *)a[0];
+    static const char nm[] = "UTC";
+    w3_zero(z, 172);
+    for (int i = 0; i < 3; i++) { w3_st16(z + 4 + 2 * i, (unsigned char)nm[i]); w3_st16(z + 88 + 2 * i, (unsigned char)nm[i]); }
+    return 0;
+}
+/* Relative: neither a leading backslash (which covers \\server\share) nor a drive letter with a colon. */
+static U sw_PathIsRelativeA(U *a) {
+    const char *p = (const char *)a[0];
+    if (!p || !p[0]) return 1;
+    return !(p[0] == '\\' || (p[1] == ':'));
+}
+static U sw_PathIsRelativeW(U *a) {
+    const W16 *p = (const W16 *)a[0];
+    if (!p || !p[0]) return 1;
+    return !(p[0] == '\\' || (p[1] == ':'));
+}
 static const struct w3_api w3_api[] = {
+    {"GetThreadPriority", k_GetThreadPriority}, {"SetThreadPriority", k_SetThreadPriority},
+    {"__wgetmainargs", c___wgetmainargs}, {"_hypot", c__hypot}, {"hypot", c__hypot}, {"_nextafter", c__nextafter}, {"nextafter", c__nextafter},
+    {"_ultoa", c__ultoa}, {"_ui64toa", c__ui64toa}, {"_wassert", c__wassert}, {"_mkgmtime64", c__mktime64}, {"_mkgmtime", c__mktime64},
+    {"CreateSemaphoreA", k_CreateSemaphoreA}, {"GetTimeZoneInformation", k_GetTimeZoneInformation},
+    {"PathIsRelativeA", sw_PathIsRelativeA}, {"PathIsRelativeW", sw_PathIsRelativeW},
+    {"FindWindowA", u_FindWindowA}, {"FindWindowW", u_FindWindowW},
+    {"CryptProtectMemory", cr_CryptProtectMemory}, {"CryptUnprotectMemory", cr_CryptProtectMemory},
+    {"GetUserNameExA", sc_GetUserNameExA},
+    {"FreeCredentialsHandle", sc_FreeCredentialsHandle},
+    {"AcquireCredentialsHandleA", sc_AcquireCredentialsHandle}, {"AcquireCredentialsHandleW", sc_AcquireCredentialsHandle},
+    {"WSAEventSelect", s_WSAEventSelect}, {"WSAEnumNetworkEvents", s_WSAEnumNetworkEvents},
+    {"inet_ntoa", s_inet_ntoa}, {"inet_ntop", s_inet_ntop}, {"WSAAddressToStringA", s_WSAAddressToStringA},
+    {"CreateEventA", k_CreateEventA}, {"SetDefaultDllDirectories", k_SetDefaultDllDirectories},
+    {"SHGetFolderPathA", sh_SHGetFolderPathA}, {"CryptAcquireContextA", a_CryptAcquireContextA},
+    {"CryptGenRandom", a_CryptGenRandom}, {"CryptReleaseContext", a_CryptReleaseContext},
+    {"GetThreadTimes", k_GetThreadTimes}, {"GlobalMemoryStatus", k_GlobalMemoryStatus},
+    {"GlobalMemoryStatusEx", k_GlobalMemoryStatusEx}, {"LocalFileTimeToFileTime", k_LocalFileTimeToFileTime},
+    {"FileTimeToLocalFileTime", k_FileTimeToLocalFileTime}, {"AllocateAndInitializeSid", a_AllocateAndInitializeSid},
+    {"FreeSid", a_FreeSid}, {"CopySid", a_CopySid}, {"SetSecurityDescriptorOwner", a_SetSecurityDescriptorOwner},
+    {"SetSecurityDescriptorGroup", a_SetSecurityDescriptorGroup}, {"GetUserNameA", a_GetUserNameA},
+    {"GetUserNameW", a_GetUserNameW}, {"RegEnumKeyA", a_RegEnumKeyA}, {"RegEnumKeyW", a_RegEnumKeyW},
+    {"iswctype", c_iswctype}, {"iswspace", c_iswspace}, {"iswdigit", c_iswdigit}, {"iswalpha", c_iswalpha},
+    {"iswalnum", c_iswalnum}, {"iswupper", c_iswupper}, {"iswlower", c_iswlower}, {"iswpunct", c_iswpunct},
+    {"iswxdigit", c_iswxdigit},
     {"GetFileSize", k_GetFileSize},
     {"AreFileApisANSI", k_AreFileApisANSI},
     {"SystemTimeToFileTime", k_SystemTimeToFileTime},
@@ -13904,7 +14591,7 @@ static int w3_find(const char *name) {
 }
 /* functions whose result is a floating value: returned as its bits, moved to xmm0 by the stub */
 static const char *const w3_fltret[] = { "acos", "asin", "atan", "atan2", "cos", "sin", "tan", "cosh", "sinh", "tanh", "exp", "log", "log10",
-    "pow", "sqrt", "fmod", "floor", "ceil", "fabs", "ldexp", "frexp", "modf", "strtod", "atof", "_difftime64", "_difftime32", "difftime", 0 };
+    "pow", "sqrt", "fmod", "floor", "ceil", "fabs", "ldexp", "frexp", "modf", "strtod", "atof", "_hypot", "hypot", "_nextafter", "nextafter", "_difftime64", "_difftime32", "difftime", 0 };
 static unsigned char g_fltret[W3_NSTUB];
 static unsigned char *g_xcode;
 #define W3_XCODE 512
