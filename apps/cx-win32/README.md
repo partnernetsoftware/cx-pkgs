@@ -69,6 +69,9 @@ Windows programs, and a test of a tool itself must use a real Windows build in `
 
 These are the places where a pass here can still fail on Windows, or the reverse.
 
+- An image that allows it (`DYNAMICBASE` with relocations) is loaded at a random address in the
+  range Windows uses, never at its preferred one; `W32_NOASLR=1` turns that off. DLLs of the
+  system are not files: `LoadLibrary` of a real DLL file is not implemented.
 - Only x86_64 images; no threads yet (`CreateThread` is unimplemented; SRW locks and critical
   sections are counters; a wait on an event that nothing can set ends the run).
 - No frame-based exception unwinding (`__try`/C++ exceptions); function tables are stored only.
@@ -106,6 +109,20 @@ These are the places where a pass here can still fail on Windows, or the reverse
   terminal line discipline, not the escape sequences Windows renders them into, and ^Z at the
   start of a line ends the input at once.
 - Registry, COM, GUI (user32/gdi32): not yet; each ends the run by name.
+
+## The cx release probe
+
+The cx repository checks a release candidate on a Windows runner with `tools/ci-ape-matrix-win.cx`
+(digest, smoke program, self-host fixed point through tape). Built for win/x86_64, the same
+program runs here against the same `cx.com`:
+
+```
+cp cx.com cx.exe
+cx-win32 --root ENV --mount "C:\w=$PWD" 'C:\w\ci-ape-matrix-win.exe' win/x86_64 windows-x86_64 receipt.tsv
+```
+
+With cx 0.5.148 this passes in about 6 seconds, as do `--win-tape-stdio` and `--win-tape-socket`.
+`--win-tape-win32-args` does not: it builds a DLL with a C compiler for Windows and loads it.
 
 ## Checking against native Windows
 
