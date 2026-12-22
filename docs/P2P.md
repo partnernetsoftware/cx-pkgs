@@ -24,7 +24,7 @@ depend on them. Interop target: a stock go-libp2p or rust-libp2p node, run in th
 | `blockstore` | persistent block store on pkgs/kv: batched puts, ring-buffered gets | callbacks have the ufs/bitswap signatures, so the store plugs into import, serve and fetch |
 | `bitswap` | Bitswap 1.2.0: serve wants (block, have, don't-have), fetch with hash verification, `bs_get` adapter for the DAG reader | interoperates with boxo both ways; unsolicited blocks are dropped, every block is re-hashed |
 | `autonat` | AutoNAT v1: client check and dial-back server | server dials only the request's source IP and authenticated peer id |
-| `host` | dial/listen over TCP and WebSocket (/ws), upgrade (mss -> noise -> mss -> yamux), protocol handlers; `lph_punch` simultaneous-open dial from a fixed local port (std `sy_tcp_connect_from`) | /ipfs/ping/1.0.0, /ipfs/id/1.0.0; punch checked on loopback only, roles fixed by the caller (DCUtR initiator = noise initiator) |
+| `host` | dial/listen over TCP and WebSocket (/ws), upgrade (mss -> noise -> mss -> yamux), protocol handlers; `lph_punch` simultaneous-open dial from a fixed local port (std `sy_tcp_connect_from`), `lph_dial_from` + `lph_observed_addr` (identify observedAddr: the address a peer's NAT mapped for the port you dialled from) | /ipfs/ping/1.0.0, /ipfs/id/1.0.0; punch checked on loopback here and through two Linux conntrack NATs (network namespaces) by moltbaby's p2p-nat test; roles fixed by the caller (DCUtR initiator = noise initiator) |
 
 `pkgs/noise` (IK, BLAKE2s) is the WireGuard-style pinned-peer handshake used by cxlink direct links; libp2p needs XX
 with SHA-256, so `lpnoise` is a separate module sharing the same primitives.
