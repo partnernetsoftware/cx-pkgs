@@ -28,8 +28,8 @@ the cxsh suites have not yet run natively there.
   `fc` and reads each command line itself in raw mode: Left/Right/Home/End, Backspace/Delete, `^A ^E ^B ^F ^K ^U ^W ^L`,
   Up/Down through the history (single-line entries), Tab completion of file names (common prefix, then the list),
   `^C` drops the line, `^D` at an empty line ends the input. It writes only `ESC[nC`, `ESC[nD` and `ESC[K`, so it works
-  on every terminal and on a Windows console in VT mode; wide characters and lines that wrap can leave the cursor a cell
-  off until Enter. `TERM=dumb` and a non-terminal input use the plain read. `set -o vi` is refused. Bytes are
+  on every terminal and on a Windows console in VT mode; the cursor moves and deletes by whole UTF-8 characters and counts
+  two cells for East Asian wide ones (a line that wraps can leave the cursor a cell off until Enter). `TERM=dumb` and a non-terminal input use the plain read. `set -o vi` is refused. Bytes are
   handled in the POSIX locale. `--test-edit` (test only) runs the editor on any standard input.
 - **One command at a time.** Input is parsed one complete command, run, then the next is read,
   so `alias` and `set -n` affect what follows. Standard input is read one byte at a time, so a
