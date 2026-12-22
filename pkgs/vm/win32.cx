@@ -479,6 +479,7 @@ static void w3_sleep_ms(U ms) { long ts[2]; ts[0] = (long)(ms / 1000); ts[1] = (
 #define W3_K_JOB 7
 #define W3_K_TOKEN 8
 #define W3_K_SNAP 9
+#define W3_K_PCON 10
 struct w3_obj { int kind, refs; long a, b, c; void *p; };
 static struct w3_obj g_obj[W3_NOBJ];
 #define W3_INVALID ((U)-1L)
@@ -613,8 +614,232 @@ static long w3_read_fd(long fd, unsigned char *p, long n) {
 }
 static U c__write(U *a) { long r = w3_write_fd((int)a[0], (const unsigned char *)a[1], (long)(unsigned)a[2]); if (r == -32) r = -22; return w3_crt(r); }
 static U c__read(U *a) { long r = w3_read_fd((int)a[0], (unsigned char *)a[1], (long)(unsigned)a[2]); if (r == -32) r = 0; return w3_crt(r); }
+/* ---- overlapped I/O and named pipes ----
+   No second thread runs here, so an operation that cannot finish at once is parked and finished
+   later by w3_pump, which every wait and GetOverlappedResult calls: it polls the parked handles
+   and completes the ones that are ready.
+   A named pipe is a stream socket in the abstract Unix namespace, one name space per environment
+   root. Every instance handle starts as a copy of the listening socket and becomes the accepted
+   connection in ConnectNamedPipe. Byte mode only; the direction of a one-way pipe is not
+   enforced, and a client connects as soon as the pipe exists (no ERROR_PIPE_BUSY). */
+static unsigned char g_fdov[W3_NFD];        /* 1 opened FILE_FLAG_OVERLAPPED, 2 pipe instance with no client yet, 4 an end of a named pipe */
+static unsigned char g_fdnp[W3_NFD];        /* a pipe instance: index into g_np, plus 1 */
+struct w3_np { int refs; long master; char name[108]; };
+#define W3_NNP 32
+static struct w3_np g_np[W3_NNP];
+struct w3_pend { int op; long fd; U ov, buf; unsigned len; };   /* op: 0 free, 1 read, 2 connect */
+#define W3_NPEND 64
+static struct w3_pend g_pend[W3_NPEND];
+static int g_pend_n;
+struct w3_pfd { int fd; short ev, rev; };
+
+static int w3_eqn(const char *a, const char *b, long n) { while (n-- > 0) if (*a++ != *b++) return 0; return 1; }
+static void w3_ov_set(U ov, U status, U n) {
+    if (!ov) return;
+    w3_st64((void *)ov, status); w3_st64((unsigned char *)ov + 8, n);
+    struct w3_obj *e = w3_obj(w3_ld64((unsigned char *)ov + 24), W3_K_EVENT);
+    if (e) e->b = status != 0x103;
+}
+static void w3_ov_done(U ov, U n) { w3_ov_set(ov, 0, n); }
+static void w3_pend_add(int op, long fd, U ov, U buf, unsigned len) {
+    for (int i = 0; i < W3_NPEND; i++)
+        if (!g_pend[i].op) {
+            g_pend[i].op = op; g_pend[i].fd = fd; g_pend[i].ov = ov; g_pend[i].buf = buf; g_pend[i].len = len;
+            g_pend_n++;
+            w3_ov_set(ov, 0x103, 0);                                  /* STATUS_PENDING */
+            return;
+        }
+    w3_die_arg("overlapped I/O", "more than 64 operations pending, handle", w3_fd2h(fd));
+}
+static int w3_pend_cancel(long fd, U ov) {
+    int n = 0;
+    for (int i = 0; i < W3_NPEND; i++)
+        if (g_pend[i].op && g_pend[i].fd == fd && (!ov || g_pend[i].ov == ov)) {
+            w3_ov_set(g_pend[i].ov, 0xC0000120UL, 0);                 /* STATUS_CANCELLED */
+            g_pend[i].op = 0; g_pend_n--; n++;
+        }
+    return n;
+}
+static int w3_readable(long fd) {
+    struct w3_pfd pf;
+    long z[2];
+    pf.fd = (int)fd; pf.ev = 1; pf.rev = 0; z[0] = 0; z[1] = 0;
+    return XS(LX_ppoll, &pf, 1, z, 0, 0) > 0;
+}
+/* the instance FD takes the next client of its pipe */
+static long w3_pipe_accept(long fd) {
+    long c, cx = XS(LX_fcntl, fd, 1, 0, 0, 0);
+    do c = XS(288, fd, 0, 0, 0x80000, 0); while (c == -4);            /* accept4 */
+    if (c < 0) return c;
+    XS(LX_dup3, c, fd, (cx > 0 && (cx & 1)) ? 0x80000 : 0, 0, 0);
+    XS(LX_close, c, 0, 0, 0, 0);
+    g_fdov[fd] &= (unsigned char)~2;
+    return 0;
+}
+/* 1 when the pipe end FD has its client. A client that opened the pipe is connected from then
+   on, whether or not the server calls ConnectNamedPipe, so an instance takes a waiting client
+   at its first use. */
+static int w3_pipe_live(long fd) {
+    if (fd < 0 || fd >= W3_NFD || !(g_fdov[fd] & 2)) return 1;
+    return w3_readable(fd) && w3_pipe_accept(fd) == 0;
+}
+/* Complete the parked operations that are ready, waiting up to NS nanoseconds (for ever when
+   negative) for the first one. Returns how many completed. */
+static int w3_pump(long ns) {
+    struct w3_pfd pf[W3_NPEND];
+    int ix[W3_NPEND], n = 0, done = 0;
+    long ts[2], r;
+    for (int i = 0; i < W3_NPEND; i++)
+        if (g_pend[i].op) { pf[n].fd = (int)g_pend[i].fd; pf[n].ev = 1; pf[n].rev = 0; ix[n++] = i; }
+    if (!n) return 0;
+    ts[0] = ns < 0 ? 0 : ns / 1000000000L; ts[1] = ns < 0 ? 0 : ns % 1000000000L;
+    do r = XS(LX_ppoll, pf, n, ns < 0 ? 0 : (long)ts, 0, 0); while (r == -4);
+    if (r <= 0) return 0;
+    for (int k = 0; k < n; k++) {
+        struct w3_pend *p = &g_pend[ix[k]];
+        if (!pf[k].rev) continue;
+        if (p->op == 2) {
+            long e = w3_pipe_accept(p->fd);
+            w3_ov_set(p->ov, e < 0 ? 0xC0000001UL : 0, 0);
+        } else {
+            long m;
+            do m = XS(LX_read, p->fd, p->buf, p->len, 0, 0); while (m == -4);
+            if (m == -11) continue;
+            if (m == -104) m = 0;
+            if (m < 0) w3_ov_set(p->ov, 0xC0000001UL, 0);
+            else if (m == 0 && p->len) w3_ov_set(p->ov, 0xC000014BUL, 0);   /* STATUS_PIPE_BROKEN */
+            else w3_ov_set(p->ov, 0, (U)m);
+        }
+        p->op = 0; g_pend_n--; done++;
+    }
+    return done;
+}
+
+/* the name after \\.\pipe\ of a pipe path, or 0 */
+static const char *w3_np_name(const char *p) {
+    static const char pre[] = "\\\\.\\pipe\\";
+    int i;
+    if (!p) return 0;
+    for (i = 0; pre[i]; i++) {
+        char c = p[i] == '/' ? '\\' : w3_lc(p[i]);
+        if (c != pre[i]) return 0;
+    }
+    return p[i] ? p + i : 0;
+}
+static U w3_fnv(const char *s, U h) { while (s && *s) { h ^= (unsigned char)w3_lc(*s++); h *= 0x100000001b3UL; } return h; }
+/* sockaddr_un of pipe NAME in the abstract namespace: "cx-win32/ROOTHASH/NAMEHASH"; returns its length */
+static long w3_np_addr(const char *name, unsigned char *sa) {
+    char *o = (char *)sa + 3;
+    const char *root = g_cfg_root ? g_cfg_root : w3_getenv(g_henv, "W32_ROOT");
+    w3_zero(sa, 110);
+    sa[0] = 1;                                                        /* AF_UNIX; sun_path[0] = 0 */
+    w3_copy(o, "cx-win32/", 9); o += 9;
+    o += w3_utoa(o, root ? w3_fnv(root, 0xcbf29ce484222325UL) : 0, 16);
+    *o++ = '/';
+    o += w3_utoa(o, w3_fnv(name, 0xcbf29ce484222325UL), 16);
+    return (long)(o - (char *)sa);
+}
+static void w3_np_release(long fd) {
+    int k = g_fdnp[fd] - 1;
+    g_fdnp[fd] = 0;
+    if (k < 0 || k >= W3_NNP || !g_np[k].refs) return;
+    if (--g_np[k].refs == 0) { XS(LX_close, g_np[k].master, 0, 0, 0, 0); g_np[k].master = -1; }
+}
+static U w3_np_create(const char *name, unsigned open, unsigned mode, int inherit) {
+    unsigned char sa[112];
+    int k = -1, fresh = -1;
+    long n, fd;
+    if (!name || w3_len(name) > 100) { w3_seterr(123); return W3_INVALID; }
+    if (!(open & 3) || (open & ~(3U | 0x40000000 | 0x00080000))) w3_die_arg("CreateNamedPipe", "open mode", open);
+    if (mode & ~8U) w3_die_arg("CreateNamedPipe", "message or no-wait pipe mode", mode);
+    for (int i = 0; i < W3_NNP; i++) {
+        if (g_np[i].refs && w3_ieq(g_np[i].name, name)) k = i;
+        if (!g_np[i].refs && fresh < 0) fresh = i;
+    }
+    if (k >= 0 && (open & 0x00080000)) { w3_seterr(5); return W3_INVALID; }
+    if (k < 0) {
+        long s, e;
+        if (fresh < 0) { w3_seterr(231); return W3_INVALID; }
+        s = XS(41, 1, 1 | 0x80000, 0, 0, 0);
+        if (s < 0) { w3_seterr(w3_e2w(-s)); return W3_INVALID; }
+        n = w3_np_addr(name, sa);
+        e = XS(49, s, sa, n, 0, 0);
+        if (e == 0) e = XS(50, s, 64, 0, 0, 0);
+        if (e < 0) {
+            XS(LX_close, s, 0, 0, 0, 0);
+            if (e != -98 || (open & 0x00080000)) { w3_seterr(e == -98 ? 5 : w3_e2w(-e)); return W3_INVALID; }
+            w3_die_arg("CreateNamedPipe", "another instance of a pipe that a different process created, open mode", open);
+        }
+        e = XS(LX_fcntl, s, 1030, 1000, 0, 0);                        /* F_DUPFD_CLOEXEC: out of the program's way */
+        XS(LX_close, s, 0, 0, 0, 0);
+        if (e < 0) { w3_seterr(4); return W3_INVALID; }
+        k = fresh;
+        g_np[k].master = e; g_np[k].refs = 0;
+        w3_copy(g_np[k].name, name, w3_len(name) + 1);
+    }
+    fd = XS(LX_fcntl, g_np[k].master, inherit ? 0 : 1030, 3, 0, 0);
+    if (fd < 0 || fd >= W3_NFD) {
+        if (fd >= 0) XS(LX_close, fd, 0, 0, 0, 0);
+        if (!g_np[k].refs) { XS(LX_close, g_np[k].master, 0, 0, 0, 0); g_np[k].master = -1; }
+        w3_seterr(4);
+        return W3_INVALID;
+    }
+    g_np[k].refs++;
+    g_fdnp[fd] = (unsigned char)(k + 1);
+    g_fdov[fd] = (unsigned char)(2 | 4 | ((open & 0x40000000) ? 1 : 0));
+    g_fdtext[fd] = 0;
+    w3_seterr(0);
+    return w3_fd2h(fd);
+}
+/* a client end: CreateFile on \\.\pipe\NAME */
+static U w3_np_open(const char *name, unsigned flags, int inherit) {
+    unsigned char sa[112];
+    long n = w3_np_addr(name, sa), e, s = XS(41, 1, 1 | (inherit ? 0 : 0x80000), 0, 0, 0);
+    if (s < 0) { w3_seterr(w3_e2w(-s)); return W3_INVALID; }
+    do e = XS(42, s, sa, n, 0, 0); while (e == -4);
+    if (e < 0 || s >= W3_NFD) {
+        XS(LX_close, s, 0, 0, 0, 0);
+        w3_seterr(e == -111 || e == -2 ? 2 : e == -11 ? 231 : e < 0 ? w3_e2w(-e) : 4);
+        return W3_INVALID;
+    }
+    g_fdov[s] = (unsigned char)(4 | ((flags & 0x40000000) ? 1 : 0));
+    g_fdnp[s] = 0;
+    g_fdtext[s] = 0;
+    return w3_fd2h(s);
+}
+/* 1 when a pipe of that name exists (read from the kernel's socket list: probing with bind or
+   connect would disturb the server) */
+static int w3_np_exists(const char *name) {
+    unsigned char sa[112];
+    char want[120], *buf;
+    long n = w3_np_addr(name, sa), f, got = 0, cap = 1 << 16, r, wl;
+    int hit = 0;
+    want[0] = '@';
+    w3_copy(want + 1, (const char *)sa + 3, n - 3);
+    wl = n - 2;
+    want[wl] = 0;
+    f = XS(LX_openat, -100, "/proc/net/unix", 0x80000, 0, 0);
+    if (f < 0) return 0;
+    buf = (char *)malloc((U)cap + 1);
+    while (buf && (r = XS(LX_read, f, buf + got, cap - got, 0, 0)) > 0) {
+        got += r;
+        if (got == cap) { char *nb = (char *)realloc(buf, (U)cap * 2 + 1); if (!nb) break; buf = nb; cap *= 2; }
+    }
+    XS(LX_close, f, 0, 0, 0, 0);
+    if (buf) {
+        buf[got] = 0;
+        for (long i = 0; i + wl <= got && !hit; i++)
+            if (buf[i] == '@' && w3_eqn(buf + i, want, wl) && (buf[i + wl] == '\n' || buf[i + wl] == 0)) hit = 1;
+        free(buf);
+    }
+    return hit;
+}
+
 static void w3_fd_closed(long fd) {
     if (fd < 0 || fd >= W3_NFD) return;
+    if (g_pend_n) w3_pend_cancel(fd, 0);
+    if (g_fdnp[fd]) w3_np_release(fd);
+    g_fdov[fd] = 0;
     if (g_fddel[fd]) {
         char l[64], t[W3_PATH]; long k;
         w3_copy(l, "/proc/self/fd/", 14); w3_utoa(l + 14, (U)fd, 10);
@@ -1033,12 +1258,20 @@ static U w3_create_file(const char *hp, unsigned access, unsigned disp, unsigned
 static int w3_sa_inherit(U sa) { return sa && w3_ld32((unsigned char *)sa + 16) != 0; }
 static U k_CreateFileA(U *a) {
     char hp[W3_PATH];
+    const char *np = w3_np_name((const char *)a[0]);
+    if (np) return w3_np_open(np, (unsigned)a[5], w3_sa_inherit(a[3]));
     long r = w3_path_h((const char *)a[0], hp);
     if (r < 0) { w3_seterr(r == -2 ? 3 : 123); return W3_INVALID; }
     return w3_create_file(hp, (unsigned)a[1], (unsigned)a[4], (unsigned)a[5], (unsigned)a[5], w3_sa_inherit(a[3]));
 }
 static U k_CreateFileW(U *a) {
     char hp[W3_PATH];
+    const W16 *w = (const W16 *)a[0];
+    if (w && (w[0] == '\\' || w[0] == '/') && (w[1] == '\\' || w[1] == '/') && w[2] == '.' && w3_w2u(w, -1, 0, 0) < W3_PATH - 1) {
+        hp[w3_w2u(w, -1, hp, W3_PATH - 1)] = 0;
+        const char *np = w3_np_name(hp);
+        if (np) return w3_np_open(np, (unsigned)a[5], w3_sa_inherit(a[3]));
+    }
     long r = w3_wpath_h((const W16 *)a[0], hp);
     if (r < 0) { w3_seterr(r == -2 ? 3 : 123); return W3_INVALID; }
     return w3_create_file(hp, (unsigned)a[1], (unsigned)a[4], (unsigned)a[5], (unsigned)a[5], w3_sa_inherit(a[3]));
@@ -1060,12 +1293,16 @@ static U k_GetStdHandle(U *a) {
     w3_seterr(6);
     return W3_INVALID;
 }
-/* pending overlapped results are not modelled: I/O completes before the call returns */
-static void w3_ov_done(U ov, U n) { if (ov) { w3_st64((void *)ov, 0); w3_st64((unsigned char *)ov + 8, n); } }
 static U k_ReadFile(U *a) {
     long fd = w3_h2fd(a[0]);
     if (fd < 0) { w3_seterr(6); return 0; }
     if (a[3]) w3_st32((void *)a[3], 0);
+    if (!w3_pipe_live(fd)) { w3_seterr(536); return 0; }              /* ERROR_PIPE_LISTENING */
+    if (a[4] && fd < W3_NFD && (g_fdov[fd] & 1) && !w3_readable(fd)) {
+        w3_pend_add(1, fd, a[4], a[1], (unsigned)a[2]);
+        w3_seterr(997);                                               /* ERROR_IO_PENDING */
+        return 0;
+    }
     long r;
     if (a[4] && XS(LX_lseek, fd, 0, 1, 0, 0) >= 0) {                  /* OVERLAPPED offset on a seekable file */
         do r = XS(LX_pread, fd, a[1], (unsigned)a[2], (long)w3_ld64((unsigned char *)a[4] + 16), 0); while (r == -4);
@@ -1086,6 +1323,7 @@ static U k_WriteFile(U *a) {
     long fd = w3_h2fd(a[0]);
     if (fd < 0) { w3_seterr(6); return 0; }
     if (a[3]) w3_st32((void *)a[3], 0);
+    if (!w3_pipe_live(fd)) { w3_seterr(536); return 0; }
     long r;
     if (a[4] && XS(LX_lseek, fd, 0, 1, 0, 0) >= 0) {
         U off = w3_ld64((unsigned char *)a[4] + 16);
@@ -1972,7 +2210,7 @@ static U w3_spawn(const char *app, const char *cmd, int inherit, unsigned flags,
     if (!w3_find_exe(prog, hp)) {
         const char *bn = prog;
         for (const char *q = prog; *q; q++) if (w3_sep(*q) || *q == ':') bn = q + 1;
-        if (!w3_ieq(bn, "cmd.exe") && !w3_ieq(bn, "cmd")) { free(buf); free(av); w3_seterr(2); return 0; }
+        if (bn != prog || (!w3_ieq(bn, "cmd.exe") && !w3_ieq(bn, "cmd"))) { free(buf); free(av); w3_seterr(2); return 0; }   /* only the bare name */
         w3_copy(hp, "//builtin/cmd.exe", 18);                        /* W3_BUILTIN_CMD */
         builtin = 1;
     }
@@ -2013,9 +2251,14 @@ static U w3_spawn(const char *app, const char *cmd, int inherit, unsigned flags,
     /* attributes of STARTUPINFOEX */
     struct w3_attr *al = (flags & 0x80000) && si && w3_ld32(si) >= 112 ? (struct w3_attr *)w3_ld64(si + 104) : 0;
     U *hlist = 0, hn = 0;
+    struct w3_obj *pcon = 0;
     for (U i = 0; al && i < al->n; i++) {
         U at = al->ent[3 * i];
         if (at == 0x20002) { hlist = (U *)al->ent[3 * i + 1]; hn = al->ent[3 * i + 2] / 8; }
+        else if (at == 0x20016) {                                     /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */
+            pcon = w3_obj(al->ent[3 * i + 1], W3_K_PCON);
+            if (!pcon) { free(buf); free(av); w3_seterr(6); return 0; }
+        }
         else w3_die_arg("CreateProcess", "process attribute", at);
     }
     /* environment for the child runner */
@@ -2077,6 +2320,20 @@ static U w3_spawn(const char *app, const char *cmd, int inherit, unsigned flags,
             if (in >= 0) in = XS(LX_fcntl, in, 0, 1000, 0, 0);
             if (out >= 0) out = XS(LX_fcntl, out, 0, 1000, 0, 0);
             if (err >= 0) err = XS(LX_fcntl, err, 0, 1000, 0, 0);
+        }
+        if (pcon) {
+            /* a session of its own with the pseudo console's terminal as its controlling terminal */
+            char sp[32];
+            long s;
+            w3_copy(sp, "/dev/pts/", 9); w3_utoa(sp + 9, (U)pcon->c, 10);
+            XS(112, 0, 0, 0, 0, 0);                                   /* setsid */
+            s = XS(LX_openat, -100, sp, 2, 0, 0);
+            if (s < 0) XS(LX_exit_group, 127, 0, 0, 0, 0);
+            s = XS(LX_fcntl, s, 0, 1000, 0, 0);
+            if (in < 0) XS(LX_dup3, s, 0, 0, 0, 0);
+            if (out < 0) XS(LX_dup3, s, 1, 0, 0, 0);
+            if (err < 0) XS(LX_dup3, s, 2, 0, 0, 0);
+            XS(LX_close, s, 0, 0, 0, 0);
         }
         if (!inherit || hlist) {
             XS(436, 3, 999, 4, 0, 0);                                 /* close_range(3, 999, CLOSE_RANGE_CLOEXEC) */
@@ -2175,7 +2432,8 @@ static U k_GetProcessId(U *a) {
     return (U)p->pid;
 }
 
-/* events: no second thread exists yet, so a wait on an unset event cannot be woken */
+/* events: no second thread exists yet, so an unset event is set only by a parked overlapped
+   operation that completes (w3_pump); a wait that nothing can end stops the run */
 static U k_CreateEventW(U *a) {
     struct w3_obj *o;
     U h = w3_obj_new(W3_K_EVENT, &o);
@@ -2212,19 +2470,21 @@ static U w3_wait_many(U n, U *hs, int all, unsigned ms) {
     }
     for (;;) {
         U ready = 0, first = n;
+        if (g_pend_n) w3_pump(0);
         for (U i = 0; i < n; i++) if (w3_wait_try(hs[i], 0) == 0) { ready++; if (first == n) first = i; }
         if (all ? ready == n : ready > 0) {
             if (all) { for (U i = 0; i < n; i++) w3_wait_try(hs[i], 1); return 0; }
             w3_wait_try(hs[first], 1);
             return first;
         }
-        if (only_ev && ms == 0xffffffffu) w3_die_arg("WaitFor*Object*", "wait for ever on events that no thread can set, handle", hs[0]);
+        if (only_ev && ms == 0xffffffffu && !g_pend_n) w3_die_arg("WaitFor*Object*", "wait for ever on events that no thread can set, handle", hs[0]);
         U now = w3_mono_ns();
         if (ms != 0xffffffffu && now >= end) return 0x102;            /* WAIT_TIMEOUT */
         long ts[2];
         U d = ms != 0xffffffffu && end - now < nap ? end - now : nap;
         ts[0] = 0; ts[1] = (long)d;
-        XS(LX_nanosleep, ts, 0, 0, 0, 0);
+        if (g_pend_n) w3_pump((long)d);
+        else XS(LX_nanosleep, ts, 0, 0, 0, 0);
         if (nap < 2000000) nap *= 2;
     }
 }
@@ -2506,6 +2766,7 @@ static U k_PeekNamedPipe(U *a) {
     if (a[1] && a[2]) w3_die_arg("PeekNamedPipe", "peek into a buffer, size", a[2]);
     unsigned char pst[144];
     if (XS(LX_fstat, fd, pst, 0, 0, 0) < 0) { w3_seterr(6); return 0; }
+    if (!w3_pipe_live(fd)) { w3_seterr(230); return 0; }              /* ERROR_BAD_PIPE: no client yet */
     if ((ST_MODE(pst) & 0xf000) != 0x1000 && (ST_MODE(pst) & 0xf000) != 0xc000) { w3_seterr(1); return 0; }   /* not a pipe: ERROR_INVALID_FUNCTION */
     long r = XS(LX_ioctl, fd, 0x541b, &av, 0, 0);                     /* FIONREAD */
     if (r < 0) { w3_seterr(r == -25 ? 1 : w3_e2w(-r)); return 0; }
@@ -2528,13 +2789,30 @@ static int w3_isatty(long fd) { unsigned char t[64]; return fd >= 0 && XS(LX_ioc
 static U k_GetConsoleMode(U *a) {
     long fd = w3_h2fd(a[0]);
     if (!w3_isatty(fd)) { w3_seterr(6); return 0; }
+    if (fd == 0) {
+        unsigned char t[64];
+        if (XS(LX_ioctl, fd, 0x5401, t, 0, 0) == 0) {                 /* line, echo and signal keys are the terminal's state */
+            unsigned lf = w3_ld32(t + 12);
+            g_con_mode_in = (g_con_mode_in & ~7U) | ((lf & 1) ? 1 : 0) | ((lf & 2) ? 2 : 0) | ((lf & 8) ? 4 : 0);
+        }
+    }
     w3_st32((void *)a[1], fd == 0 ? g_con_mode_in : g_con_mode_out);
     return 1;
 }
 static U k_SetConsoleMode(U *a) {
     long fd = w3_h2fd(a[0]);
     if (!w3_isatty(fd)) { w3_seterr(6); return 0; }
-    if (fd == 0) { if (((unsigned)a[1] ^ g_con_mode_in) & 6) w3_die_arg("SetConsoleMode", "line/echo input mode", a[1]); g_con_mode_in = (unsigned)a[1]; }
+    if (fd == 0) {
+        unsigned char t[64];
+        unsigned m = (unsigned)a[1];
+        if (XS(LX_ioctl, fd, 0x5401, t, 0, 0) == 0) {
+            unsigned lf = (w3_ld32(t + 12) & ~(1U | 2U | 8U)) | ((m & 1) ? 1 : 0) | ((m & 2) ? 2 : 0) | ((m & 4) ? 8 : 0);
+            w3_st32(t + 12, lf);
+            if (!(m & 2)) { t[17 + 6] = 1; t[17 + 5] = 0; }           /* a read returns with the first byte */
+            XS(LX_ioctl, fd, 0x5402, t, 0, 0);
+        }
+        g_con_mode_in = m;
+    }
     else g_con_mode_out = (unsigned)a[1];
     return 1;
 }
@@ -3584,13 +3862,36 @@ done:
     free(t);
     return rc;
 }
+static U w3_cmd_line(char *s, U level);
+/* no /c: a prompt, then one command line at a time from the standard input until it ends */
+static U w3_cmd_interactive(void) {
+    static char line[4096];
+    char cwd[W3_PATH];
+    U level = 0;
+    for (;;) {
+        long n = 0, r;
+        char c = 0;
+        if (w3_cwd_w(cwd) >= 0) { w3_puts(1, cwd); w3_puts(1, ">"); }
+        for (;;) {
+            do r = XS(LX_read, 0, &c, 1, 0, 0); while (r == -4);
+            if (r <= 0 || c == '\n') break;
+            if (c != '\r' && n < (long)sizeof line - 1) line[n++] = c;
+        }
+        if (r <= 0 && n == 0) return level;
+        line[n] = 0;
+        while (n && (line[n - 1] == ' ' || line[n - 1] == '\t')) line[--n] = 0;
+        if (n) level = w3_cmd_line(line, level);
+        w3_puts(1, "\r\n");
+    }
+}
 static U w3_cmd(const char *raw) {
     char word[W3_PATH];
     const char *p = w3_cmd_word(raw, word, sizeof word);              /* the program name */
     for (;;) {
         const char *e = w3_cmd_word(p, word, sizeof word);
         if (w3_ieq(word, "/c")) { p = e; break; }
-        if (word[0] != '/') w3_cmd_bad("interactive mode");
+        if (!word[0]) return w3_cmd_interactive();
+        if (word[0] != '/') w3_cmd_bad("argument without /c");
         if (!w3_ieq(word, "/d") && !w3_ieq(word, "/q") && !w3_ieq(word, "/s")) w3_cmd_bad("switch");
         p = e;
     }
@@ -3605,9 +3906,11 @@ static U w3_cmd(const char *raw) {
         for (long i = 0; i < n; i++) if (line[i] == '"') qn++;
         if (n >= 2 && line[0] == '"' && line[n - 1] == '"' && qn == 2) { line[n - 1] = 0; line++; n -= 2; }
     }
-    U level = 0;
+    return w3_cmd_line(line, 0);
+}
+/* the commands of one line, joined by & */
+static U w3_cmd_line(char *s, U level) {
     int q = 0;
-    char *s = line;
     for (long i = 0;; i++) {
         if (s[i] == '"') q = !q;
         if (s[i] == '|' && !q) w3_cmd_bad("pipe");
@@ -3669,6 +3972,180 @@ static U c__cwait(U *a) {
     if (a[0]) w3_st32((void *)a[0], p->code);
     w3_obj_close(w3_obj(a[1], W3_K_PROC));
     return a[1];
+}
+
+/* ================= kernel32: named pipes, overlapped results, pseudo consoles ================= */
+static U k_CreateNamedPipeA(U *a) {
+    const char *n = w3_np_name((const char *)a[0]);
+    if (!n) { w3_seterr(123); return W3_INVALID; }
+    return w3_np_create(n, (unsigned)a[1], (unsigned)a[2], w3_sa_inherit(a[7]));
+}
+static U k_CreateNamedPipeW(U *a) {
+    char *s = w3_w2u_dup((const W16 *)a[0]);
+    const char *n = w3_np_name(s);
+    U h = W3_INVALID;
+    if (!n) w3_seterr(123);
+    else h = w3_np_create(n, (unsigned)a[1], (unsigned)a[2], w3_sa_inherit(a[7]));
+    free(s);
+    return h;
+}
+static U k_ConnectNamedPipe(U *a) {
+    long fd = w3_h2fd(a[0]), e;
+    if (fd < 0 || fd >= W3_NFD || !g_fdnp[fd]) { w3_seterr(6); return 0; }
+    if (!(g_fdov[fd] & 2)) { w3_seterr(535); return 0; }              /* ERROR_PIPE_CONNECTED */
+    if (w3_readable(fd)) {                                            /* a client came before the call */
+        e = w3_pipe_accept(fd);
+        if (e < 0) { w3_seterr(w3_e2w(-e)); return 0; }
+        w3_seterr(535);
+        return 0;
+    }
+    if (a[1] && (g_fdov[fd] & 1)) { w3_pend_add(2, fd, a[1], 0, 0); w3_seterr(997); return 0; }
+    e = w3_pipe_accept(fd);
+    if (e < 0) { w3_seterr(w3_e2w(-e)); return 0; }
+    return 1;
+}
+static U k_DisconnectNamedPipe(U *a) {
+    long fd = w3_h2fd(a[0]), cx;
+    if (fd < 0 || fd >= W3_NFD || !g_fdnp[fd]) { w3_seterr(6); return 0; }
+    if (g_fdov[fd] & 2) { w3_seterr(233); return 0; }                 /* ERROR_PIPE_NOT_CONNECTED */
+    w3_pend_cancel(fd, 0);
+    cx = XS(LX_fcntl, fd, 1, 0, 0, 0);
+    XS(48, fd, 2, 0, 0, 0);                                           /* shutdown: the client reads the end */
+    XS(LX_dup3, g_np[g_fdnp[fd] - 1].master, fd, (cx > 0 && (cx & 1)) ? 0x80000 : 0, 0, 0);
+    g_fdov[fd] |= 2;
+    return 1;
+}
+static U w3_np_wait(const char *n) {
+    if (!n) { w3_seterr(123); return 0; }
+    if (!w3_np_exists(n)) { w3_seterr(2); return 0; }
+    return 1;
+}
+static U k_WaitNamedPipeA(U *a) { return w3_np_wait(w3_np_name((const char *)a[0])); }
+static U k_WaitNamedPipeW(U *a) { char *s = w3_w2u_dup((const W16 *)a[0]); U r = w3_np_wait(w3_np_name(s)); free(s); return r; }
+static U k_SetNamedPipeHandleState(U *a) {
+    long fd = w3_h2fd(a[0]);
+    if (fd < 0) { w3_seterr(6); return 0; }
+    if (a[1] && w3_ld32((unsigned char *)a[1]) != 0) w3_die_arg("SetNamedPipeHandleState", "message or no-wait mode", w3_ld32((unsigned char *)a[1]));
+    return 1;
+}
+static U k_GetOverlappedResult(U *a) {
+    unsigned char *ov = (unsigned char *)a[1];
+    U st;
+    if (!ov) { w3_seterr(87); return 0; }
+    if (g_pend_n) w3_pump(0);
+    while (w3_ld64(ov) == 0x103) {
+        if (!a[3]) { w3_seterr(996); return 0; }                      /* ERROR_IO_INCOMPLETE */
+        if (!g_pend_n) w3_die_arg("GetOverlappedResult", "wait for an operation that is not pending here, handle", a[0]);
+        w3_pump(-1);
+    }
+    st = w3_ld64(ov);
+    if (a[2]) w3_st32((void *)a[2], st ? 0 : (unsigned)w3_ld64(ov + 8));
+    if (!st) return 1;
+    w3_seterr(st == 0xC000014BUL ? 109 : st == 0xC0000120UL ? 995 : st == 0xC0000011UL ? 38 : 31);
+    return 0;
+}
+static U k_CancelIoEx(U *a) {
+    long fd = w3_h2fd(a[0]);
+    if (fd < 0) { w3_seterr(6); return 0; }
+    if (!w3_pend_cancel(fd, a[1])) { w3_seterr(1168); return 0; }     /* ERROR_NOT_FOUND */
+    return 1;
+}
+static U k_CancelIo(U *a) {
+    long fd = w3_h2fd(a[0]);
+    if (fd < 0) { w3_seterr(6); return 0; }
+    w3_pend_cancel(fd, 0);
+    return 1;
+}
+
+/* A pseudo console is a host pty. A helper process copies the input pipe to the pty and the pty
+   to the output pipe until the pseudo console is closed; a program started with the pseudo
+   console attribute gets the pty as its terminal. The bytes on the output pipe are what the
+   program wrote, passed through the terminal line discipline; Windows renders them into its own
+   sequence of terminal escapes. */
+static void w3_pcon_pump(long in, long m, long out) {
+    static unsigned char b[8192];
+    struct w3_pfd pf[2];
+    for (;;) {
+        long r, w, o;
+        pf[0].fd = (int)m; pf[0].ev = 1; pf[0].rev = 0;
+        pf[1].fd = (int)in; pf[1].ev = 1; pf[1].rev = 0;
+        r = XS(LX_ppoll, pf, in < 0 ? 1 : 2, 0, 0, 0);
+        if (r == -4) continue;
+        if (r < 0) return;
+        if (pf[0].rev) {
+            do r = XS(LX_read, m, b, sizeof b, 0, 0); while (r == -4);
+            if (r <= 0) return;
+            for (o = 0; o < r; o += w) { do w = XS(LX_write, out, b + o, r - o, 0, 0); while (w == -4); if (w <= 0) return; }
+        }
+        if (in >= 0 && pf[1].rev) {
+            do r = XS(LX_read, in, b, sizeof b, 0, 0); while (r == -4);
+            if (r <= 0) { in = -1; continue; }
+            for (o = 0; o < r; o += w) { do w = XS(LX_write, m, b + o, r - o, 0, 0); while (w == -4); if (w <= 0) return; }
+        }
+    }
+}
+static void w3_pcon_size(long m, U coord) {
+    unsigned short ws[4];
+    ws[0] = (unsigned short)(coord >> 16); ws[1] = (unsigned short)coord; ws[2] = 0; ws[3] = 0;
+    XS(LX_ioctl, m, 0x5414, ws, 0, 0);                                /* TIOCSWINSZ */
+}
+static U k_CreatePseudoConsole(U *a) {
+    long in = w3_h2fd(a[1]), out = w3_h2fd(a[2]), m, s, pid, hm;
+    unsigned char t[64];
+    char sp[32];
+    int z = 0;
+    unsigned n = 0;
+    struct w3_obj *o;
+    U h;
+    if (in < 0 || out < 0 || !a[4] || !(a[0] & 0xffff) || !((a[0] >> 16) & 0xffff)) return 0x80070057UL;
+    if ((unsigned)a[3]) w3_die_arg("CreatePseudoConsole", "flags", a[3]);
+    m = XS(LX_openat, -100, "/dev/ptmx", 2 | 0x100 | 0x80000, 0, 0);
+    if (m < 0) return 0x80070000UL | (U)w3_e2w(-m);
+    XS(LX_ioctl, m, 0x40045431, &z, 0, 0);                            /* TIOCSPTLCK: unlock */
+    if (XS(LX_ioctl, m, 0x80045430, &n, 0, 0) < 0) { XS(LX_close, m, 0, 0, 0, 0); return 0x80070005UL; }
+    w3_pcon_size(m, a[0]);
+    w3_copy(sp, "/dev/pts/", 9); w3_utoa(sp + 9, n, 10);
+    s = XS(LX_openat, -100, sp, 2 | 0x100 | 0x80000, 0, 0);
+    hm = XS(LX_fcntl, m, 1030, 1000, 0, 0);
+    XS(LX_close, m, 0, 0, 0, 0);
+    h = s < 0 || hm < 0 ? 0 : w3_obj_new(W3_K_PCON, &o);
+    if (!h) { if (s >= 0) XS(LX_close, s, 0, 0, 0, 0); if (hm >= 0) XS(LX_close, hm, 0, 0, 0, 0); return 0x8007000EUL; }
+    if (XS(LX_ioctl, s, 0x5401, t, 0, 0) == 0) {
+        /* what a Windows console does not have: no quit or suspend key, and ^Z is the end of input */
+        t[17 + 1] = 0; t[17 + 10] = 0; t[17 + 4] = 0x1a;
+        XS(LX_ioctl, s, 0x5402, t, 0, 0);
+    }
+    pid = XS(LX_fork, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        long i2 = XS(LX_fcntl, in, 0, 2000, 0, 0), m2 = XS(LX_fcntl, hm, 0, 2000, 0, 0), o2 = XS(LX_fcntl, out, 0, 2000, 0, 0), s2 = XS(LX_fcntl, s, 0, 2000, 0, 0);
+        long top = s2 > o2 ? s2 : o2;
+        XS(157, 1, 15, 0, 0, 0);                                      /* prctl(PR_SET_PDEATHSIG, SIGTERM) */
+        XS(436, 0, 1999, 0, 0, 0);                                    /* close_range: only the four copies stay */
+        if (top > 0) XS(436, top + 1, 0x7fffffff, 0, 0, 0);
+        if (i2 >= 0 && m2 >= 0 && o2 >= 0) w3_pcon_pump(i2, m2, o2);
+        XS(LX_exit_group, 0, 0, 0, 0, 0);
+    }
+    XS(LX_close, s, 0, 0, 0, 0);
+    if (pid < 0) { XS(LX_close, hm, 0, 0, 0, 0); o->kind = 0; return 0x80070000UL | (U)w3_e2w(-pid); }
+    o->a = hm; o->b = pid; o->c = (long)n;
+    w3_st64((void *)a[4], h);
+    return 0;
+}
+static U k_ResizePseudoConsole(U *a) {
+    struct w3_obj *o = w3_obj(a[0], W3_K_PCON);
+    if (!o || !(a[1] & 0xffff) || !((a[1] >> 16) & 0xffff)) return 0x80070057UL;
+    w3_pcon_size(o->a, a[1]);
+    return 0;
+}
+static U k_ClosePseudoConsole(U *a) {
+    struct w3_obj *o = w3_obj(a[0], W3_K_PCON);
+    int st;
+    if (!o) return 0;
+    XS(LX_kill, o->b, 15, 0, 0, 0);
+    while (XS(LX_wait4, o->b, &st, 0, 0, 0) == -4) {}
+    XS(LX_close, o->a, 0, 0, 0, 0);
+    o->kind = 0;
+    return 0;
 }
 
 /* ==== API TABLE ==== */
@@ -3784,6 +4261,11 @@ static const struct w3_api w3_api[] = {
     {"htonl", s_htonl}, {"ntohl", s_htonl}, {"gethostname", s_gethostname},
     {"_wopen", c__wopen}, {"NtSuspendProcess", n_NtSuspendProcess}, {"NtResumeProcess", n_NtResumeProcess},
     {"_spawnv", c__spawnv}, {"_spawnvp", c__spawnvp}, {"_execv", c__execv}, {"_execvp", c__execvp}, {"_cwait", c__cwait},
+    {"CreateNamedPipeA", k_CreateNamedPipeA}, {"CreateNamedPipeW", k_CreateNamedPipeW}, {"ConnectNamedPipe", k_ConnectNamedPipe},
+    {"DisconnectNamedPipe", k_DisconnectNamedPipe}, {"WaitNamedPipeA", k_WaitNamedPipeA}, {"WaitNamedPipeW", k_WaitNamedPipeW},
+    {"SetNamedPipeHandleState", k_SetNamedPipeHandleState}, {"GetOverlappedResult", k_GetOverlappedResult},
+    {"CancelIoEx", k_CancelIoEx}, {"CancelIo", k_CancelIo},
+    {"CreatePseudoConsole", k_CreatePseudoConsole}, {"ResizePseudoConsole", k_ResizePseudoConsole}, {"ClosePseudoConsole", k_ClosePseudoConsole},
     /* ==== END TABLE ==== */
 };
 #define W3_NAPI ((int)(sizeof w3_api / sizeof w3_api[0]))
