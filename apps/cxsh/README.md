@@ -274,6 +274,17 @@ Known breaks, each with its plan (std or pkgs, base gaps go to the base team):
 | `tilde-user` | a POSIX user database view (`/etc/passwd`, `~root`) |
 | `command-pv-default-path` | a virtual `/usr/bin` namespace so `command -p -v sh` prints an absolute path |
 
+### `^Z` on Windows
+
+The console sends no signal for `^Z`, and a foreground child shares the console input with the shell. With
+job control (`set -m`) on a terminal, a foreground utility therefore runs on its own pseudo console and the
+shell moves the bytes: keys to the pseudo console, output to standard output, the console switched to raw
+input meanwhile. A `^Z` (0x1A) in the input suspends the utility (the `kill -STOP` path), turns it into a
+Stopped job, reports it, and gives the prompt back; `fg` and `bg` resume it with `SIGCONT`. Not yet: output
+of a resumed job is not pumped again (`fg` waits for it, `bg` leaves it writing to its pseudo console), and
+the window size is not forwarded. `--test-fg-pty` (test only) uses the pump with any standard input so that
+`check-cxsh-platform` tests it with a pipe.
+
 ## Limits
 
 - Parser nesting: 6000 grammar levels (over 1000 nested compound commands); deeper input is refused
