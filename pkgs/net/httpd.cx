@@ -33,9 +33,16 @@
  *                            and every open connection. Request heads of all connections are
  *                            read without blocking (a slow client does not hold the others), and
  *                            keep-alive connections wait in the loop between requests. The
- *                            handler runs in the calling process; while it runs, body reads and
- *                            response writes block on that one connection under the usual
- *                            body/write timeouts. At most min(max_children, 1023) connections.
+ *                            handler runs in the calling process; while it runs, body reads block
+ *                            on that one connection under the usual body timeout. A reply sent
+ *                            with hs_res_send never blocks the loop: what the socket does not take
+ *                            at once is queued on the connection and written as it becomes
+ *                            writable (a client that stops reading holds up only itself, and is
+ *                            dropped after write_timeout_ms without progress; the queue is the
+ *                            size of the unsent part, so a big reply costs that much memory per
+ *                            slow client). Streaming replies (hs_res_begin and chunks) still
+ *                            write blocking, bounded by the chunk write timeout.
+ *                            At most min(max_children, 1023) connections.
  * The inline loop is deliberately small (hs_iwait is the only readiness call) so it can move onto
  * std/aio (epoll/kqueue/IOCP) later without changing the handler API. */
 
@@ -96,7 +103,9 @@ typedef struct hs_config {
     long idle_timeout_ms;       /* <=0 default 255000 ms: keep-alive idle wait between completed request N and first byte of request N+1 */
     int allow_non_loopback;
     long (*now_ms_fn)(void);
-    int serve_mode;             /* HS_SERVE_AUTO (default), HS_SERVE_FORK or HS_SERVE_INLINE */
+    int serve_mode;             /* HS_SERVE_AUTO (default), HS_SERVE_FORK or HS_SERVE_INLINE. Inline: one thread serves every connection; hs_res_send
+                                   queues what the socket does not take (a client that stops reading holds up only itself) but the handler
+                                   itself blocks the loop while it runs, so keep handlers short; see the header comment */
 } hs_config_t;
 
 typedef struct hs_header {
@@ -504,6 +513,12 @@ int hs_req_expect_continue(const void *req_p) {
 }
 typedef int (*hs_handler)(void *ud, void *req, void *res);
 
+/* Inline mode: the part of a reply the socket did not take yet (hs_res_send appends here instead of blocking). */
+typedef struct hs_outq {
+    mg_buf buf;
+    long off;
+} hs_outq;
+
 /* One connection of the inline loop: its fd, unread bytes, how many requests it served and the
    deadline of what it waits for (header_timeout before the first byte of a request,
    idle_timeout between keep-alive requests). */
@@ -513,6 +528,8 @@ typedef struct hs_iconn {
     int have_first;
     long dl;
     mg_buf rbuf;
+    hs_outq out;                /* unsent part of the last reply */
+    int close_after;            /* close once `out` is empty */
 } hs_iconn;
 
 typedef struct hs_server {
@@ -552,6 +569,7 @@ typedef struct hs_response {
     long write_timeout_ms;
     long chunk_write_timeout_ms;
     long (*now_ms_fn)(void);
+    hs_outq *outq;              /* non-null in inline mode: queue instead of block */
     int nhdrs;
     hs_res_hdr hdrs[64];
 } hs_response;
@@ -657,6 +675,7 @@ static void hs_res_init(hs_response *r, int fd, int keep_alive, int is_head, int
     r->write_timeout_ms = cfg ? cfg->write_timeout_ms : HS_DEFAULT_WRITE_TIMEOUT_MS;
     r->chunk_write_timeout_ms = cfg ? cfg->chunk_write_timeout_ms : HS_DEFAULT_CHUNK_WRITE_TIMEOUT_MS;
     r->now_ms_fn = cfg ? cfg->now_ms_fn : 0;
+    r->outq = 0;
     r->nhdrs = 0;
 }
 
@@ -745,6 +764,26 @@ int hs_res_header(void *res_p, const char *name, const char *value) {
     return 0;
 }
 
+/* Sends N bytes of a reply: blocking up to the write timeout, or, in inline mode, as much as the socket takes now with the rest
+   queued on the connection (and everything queued when earlier bytes of this connection are still waiting). */
+static int hs_out(hs_response *r, const void *p, long n) {
+    hs_outq *q = r->outq;
+    long done = 0;
+    if (!q) return hs_send_timeout(r->fd, p, n, r->write_timeout_ms, r->now_ms_fn);
+    if (n <= 0) return 0;
+    if (q->buf.len - q->off == 0) {
+        while (done < n) {
+            long k = sy_send(r->fd, (const unsigned char *)p + done, n - done);
+            if (k > 0) { done += k; continue; }
+            if (k == -EINTR) continue;
+            if (k == -EAGAIN || k == -EWOULDBLOCK) break;
+            return k == 0 ? -EPIPE : (int)k;
+        }
+    }
+    if (done < n && mg_append(&q->buf, (const unsigned char *)p + done, n - done) != 0) return -ENOMEM;
+    return 0;
+}
+
 int hs_res_send(void *res_p, const void *body, long len) {
     hs_response *r = (hs_response *)res_p;
     mg_buf hbuf;
@@ -788,10 +827,10 @@ int hs_res_send(void *res_p, const void *body, long len) {
         if (mg_append(&hbuf, body, body_len) != 0) { mg_free(&hbuf); return -ENOMEM; }
         body_len = 0;
     }
-    rc = hs_send_timeout(r->fd, hbuf.data, hbuf.len, r->write_timeout_ms, r->now_ms_fn);
+    rc = hs_out(r, hbuf.data, hbuf.len);
     mg_free(&hbuf);
     if (rc == 0 && body_len > 0)
-        rc = hs_send_timeout(r->fd, body, body_len, r->write_timeout_ms, r->now_ms_fn);
+        rc = hs_out(r, body, body_len);
     if (rc < 0) { r->close_after = 1; return rc; }
     r->sent = 1;
     return 0;
@@ -811,7 +850,7 @@ static void hs_send_err_close(int fd, int status, const hs_config_t *cfg) {
    the head stay in RBUF for the body and the next request). 1: the connection stays open for
    another request, 0: close it. Shared by the fork worker and the inline loop. */
 static int hs_dispatch(int fd, mg_buf *rbuf_p, hs_request *req_p, hs_response *res_p, int req_idx, long hend,
-                       const hs_config_t *cfg, hs_handler fn, void *ud) {
+                       const hs_config_t *cfg, hs_handler fn, void *ud, hs_outq *outq) {
     if (hend > 0 && hend <= rbuf_p->len) {
         long rem = rbuf_p->len - hend;
         if (rem > 0) (void)mm_move(rbuf_p->data, rbuf_p->cap, rbuf_p->data + hend, rem);
@@ -837,6 +876,7 @@ static int hs_dispatch(int fd, mg_buf *rbuf_p, hs_request *req_p, hs_response *r
 
         hs_res_free(res_p);
         hs_res_init(res_p, fd, effective_ka, is_head, req_p->version, cfg);
+        res_p->outq = outq;
         hrc = fn(ud, req_p, res_p);
         req_p->conn = 0;
 
@@ -970,7 +1010,7 @@ static int hs_child_entry(void *ud) {
             break;
         }
 
-        if (!hs_dispatch(ctx->client_fd, &rbuf, &req, &res, req_idx, hend, &ctx->cfg, ctx->fn, ctx->ud)) break;
+        if (!hs_dispatch(ctx->client_fd, &rbuf, &req, &res, req_idx, hend, &ctx->cfg, ctx->fn, ctx->ud, 0)) break;
         hs_req_free(&req);
         req_idx++;
     }
@@ -1027,6 +1067,11 @@ static int hs_reap_children(hs_server *srv) {
 
 /* ---- inline serve mode (no fork) ---- */
 
+static int hs_iconn_pending(const hs_iconn *c) {
+    long have = c->out.buf.len, off = c->out.off;
+    return have > off ? 1 : 0;
+}
+
 static void hs_iconn_close(hs_server *srv, int i) {
     hs_iconn *c = &srv->conns[i];
     if (c->fd >= 0) {
@@ -1035,6 +1080,8 @@ static void hs_iconn_close(hs_server *srv, int i) {
     }
     c->fd = -1;
     mg_free(&c->rbuf);
+    mg_free(&c->out.buf);
+    c->out.off = 0;
 }
 
 /* Drops the closed slots (fd < 0) so the open connections are conns[0..nconns). */
@@ -1069,6 +1116,9 @@ static int hs_iconn_add(hs_server *srv, int cfd) {
     c->have_first = 0;
     c->dl = hs_now(&srv->cfg) + srv->cfg.header_timeout_ms;
     mg_init(&c->rbuf);
+    mg_init(&c->out.buf);
+    c->out.off = 0;
+    c->close_after = 0;
     return 1;
 }
 
@@ -1100,9 +1150,16 @@ static int hs_iconn_serve(hs_server *srv, int i, hs_handler fn, void *ud) {
             return -1;
         }
         hs_res_init(&res, c->fd, 0, 0, 11, &srv->cfg);
-        keep = hs_dispatch(c->fd, &c->rbuf, &req, &res, c->req_idx, hend, &srv->cfg, fn, ud);
+        keep = hs_dispatch(c->fd, &c->rbuf, &req, &res, c->req_idx, hend, &srv->cfg, fn, ud, &c->out);
         hs_res_free(&res);
         hs_req_free(&req);
+        if (hs_iconn_pending(c)) {            /* the reply is not fully out: wait for the socket, serve nothing else on it meanwhile */
+            long wt = srv->cfg.write_timeout_ms > 0 ? srv->cfg.write_timeout_ms : HS_DEFAULT_WRITE_TIMEOUT_MS;
+            c->close_after = (!keep || srv->closing) ? 1 : 0;
+            if (keep) c->req_idx++;
+            c->dl = hs_now(&srv->cfg) + wt;
+            return 0;
+        }
         if (!keep || srv->closing) {
             hs_iconn_close(srv, i);
             return -1;
@@ -1117,6 +1174,27 @@ static int hs_iconn_serve(hs_server *srv, int i, hs_handler fn, void *ud) {
         }
     }
     return 0;
+}
+
+/* Writes what the socket takes of the queued reply of connection I. When it is all out: close if the reply asked for it, else go on
+   with the next buffered request. Each byte of progress renews the write deadline (a slow reader is fine, a stopped one is not). */
+static void hs_iconn_drain(hs_server *srv, int i, hs_handler fn, void *ud) {
+    hs_iconn *c = &srv->conns[i];
+    long wt = srv->cfg.write_timeout_ms > 0 ? srv->cfg.write_timeout_ms : HS_DEFAULT_WRITE_TIMEOUT_MS;
+    while (c->out.off < c->out.buf.len) {
+        long k = sy_send(c->fd, c->out.buf.data + c->out.off, c->out.buf.len - c->out.off);
+        if (k > 0) { c->out.off += k; c->dl = hs_now(&srv->cfg) + wt; continue; }
+        if (k == -EINTR) continue;
+        if (k == -EAGAIN || k == -EWOULDBLOCK) return;
+        hs_iconn_close(srv, i);
+        return;
+    }
+    mg_free(&c->out.buf);
+    c->out.off = 0;
+    if (c->close_after) { hs_iconn_close(srv, i); return; }
+    if (c->rbuf.len > 0) { c->have_first = 1; c->dl = hs_now(&srv->cfg) + srv->cfg.header_timeout_ms; }
+    else { c->have_first = 0; c->dl = hs_now(&srv->cfg) + srv->cfg.idle_timeout_ms; }
+    (void)hs_iconn_serve(srv, i, fn, ud);
 }
 
 /* Reads what connection I has without blocking, then serves whole requests. */
@@ -1166,7 +1244,7 @@ static int hs_iwait(hs_server *srv, sy_pollfd_t *pfd, int *npfd, long ms) {
     }
     for (i = 0; i < srv->nconns; i++) {
         pfd[n].fd = srv->conns[i].fd;
-        pfd[n].events = SY_POLLIN | SY_POLLERR | SY_POLLHUP;
+        pfd[n].events = hs_iconn_pending(&srv->conns[i]) ? (SY_POLLOUT | SY_POLLERR | SY_POLLHUP) : (SY_POLLIN | SY_POLLERR | SY_POLLHUP);
         pfd[n].revents = 0;
         n++;
     }
@@ -1203,6 +1281,11 @@ static int hs_step_inline(hs_server *srv, hs_handler fn, void *ud, long timeout_
     /* connections first: pfd[base + i] is conns[i] as hs_iwait saw them */
     for (i = 0; i < npfd - base; i++) {
         if (srv->conns[i].fd < 0 || srv->conns[i].fd != pfd[base + i].fd) continue;
+        if (hs_iconn_pending(&srv->conns[i])) {      /* a reply is still going out: only writability matters */
+            if (pfd[base + i].revents & (SY_POLLERR | SY_POLLHUP | SY_POLLNVAL)) { hs_iconn_close(srv, i); continue; }
+            if (pfd[base + i].revents & SY_POLLOUT) { hs_iconn_drain(srv, i, fn, ud); events++; }
+            continue;
+        }
         if (pfd[base + i].revents & (SY_POLLIN | SY_POLLERR | SY_POLLHUP | SY_POLLNVAL)) {
             if (pfd[base + i].revents & SY_POLLNVAL) { hs_iconn_close(srv, i); continue; }
             hs_iconn_readable(srv, i, fn, ud);
@@ -1213,7 +1296,7 @@ static int hs_step_inline(hs_server *srv, hs_handler fn, void *ud, long timeout_
     for (i = 0; i < srv->nconns; i++) {
         hs_iconn *c = &srv->conns[i];
         if (c->fd < 0 || c->dl > now) continue;
-        if (c->rbuf.len > 0) hs_send_err_close(c->fd, 408, &srv->cfg);
+        if (c->rbuf.len > 0 && !hs_iconn_pending(c)) hs_send_err_close(c->fd, 408, &srv->cfg);
         hs_iconn_close(srv, i);
     }
     hs_iconn_compact(srv);
