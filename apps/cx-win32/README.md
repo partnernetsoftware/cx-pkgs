@@ -126,7 +126,17 @@ unless `--desktop` says otherwise. Two options connect it to the outside:
   the writer closes its end there is no more input. FD may be 0: the program then reads an empty
   standard input.
 
-One process owns a desktop; a child process gets none of it. Top-level windows have a one-pixel
+Several processes can share one desktop file. A child process of a program started with
+`--desktop FILE` is attached to it by itself, and `--desktop-join FILE` attaches a program
+started separately (the file must exist; its size is taken from the header). Each process draws
+its own windows on the one screen and a screen read (`GetDC(0)`, `BitBlt` from the screen) in
+any of them sees all of it, which is what a screen-sharing program and the program it shows
+need. Known differences: windows of different processes do not know each other (no common
+stacking order, `FindWindow` and `EnumWindows` see only the caller's own, a later draw wins
+where two overlap), and input goes only to the process that was given `--input`. Without a
+desktop file every process has a private screen. An empty desktop shows the desktop colour.
+
+Top-level windows have a one-pixel
 frame, a caption with the title and a close box, and can be moved by the caption. The window classes are the
 program's own and these system ones:
 
