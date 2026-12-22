@@ -14,6 +14,7 @@
  *       -w, --workdir DIR   working directory in the container
  *       --entrypoint PROG   replace the image's entrypoint
  *       --net host|none     share the host network (default) or only loopback
+ *       -p, --publish [HP:]CP  forward 127.0.0.1:HP on the host to port CP inside the container (implies --net none; repeatable)
  *       --memory N[k|m|g]   memory.max      --pids N   pids.max      --cpus F   cpu.max
  *       -v, --volume H:C[:ro]  bind-mount the host path H (absolute) at C (repeatable; :ro read-only)
  *       -u, --user UID[:GID]   run as that numeric user (root caller only; GID defaults to UID)
@@ -40,6 +41,9 @@
 #pragma cx use sys.io
 #pragma cx use sys.syscall
 #pragma cx use sys.sysinfo
+#pragma cx use sys.net
+#pragma cx use sys.poll
+#pragma cx use sysx.linuxns
 #pragma cx use ctr.ctref
 #pragma cx use ctr.ctoci
 #pragma cx use ctr.ctstore
@@ -61,7 +65,7 @@ static int cc_usage(void) {
                "       cx-ctr [--root DIR] images | ps | rootfs REF | rm ID... | logs ID | stop ID\n"
                "       cx-ctr [--root DIR] exec [-e K=V]... [-w DIR] [--privileged] ID CMD [ARG...]\n"
                "       cx-ctr [--root DIR] run [--rm] [-d] [--name N] [--hostname H] [-e K=V]... [-w DIR] [--entrypoint P]\n"
-               "              [--net host|none] [--memory N[k|m|g]] [--pids N] [--cpus F] [-v H:C[:ro]]... [-u UID[:GID]] [--privileged] [--no-overlay] REF [CMD [ARG...]]\n");
+               "              [--net host|none] [-p [HP:]CP]... [--memory N[k|m|g]] [--pids N] [--cpus F] [-v H:C[:ro]]... [-u UID[:GID]] [--privileged] [--no-overlay] REF [CMD [ARG...]]\n");
     return 2;
 }
 
@@ -207,6 +211,116 @@ static char *cc_envv[CC_MAX_ENV + 8];
 static char *cc_argvv[CC_MAX_ARGV + 8];
 static char cc_hostenv[96];
 
+/* ---- -p: publish a container port on the host's loopback ----
+   The container has its own network namespace (--net none: only loopback), so nothing outside can
+   reach it. A forwarder process listens on 127.0.0.1:HP; for each connection a worker enters the
+   container's network namespace (through the init process the container's `initpid` file names),
+   connects to 127.0.0.1:CP there and copies bytes both ways. */
+enum { CC_MAX_PUB = 8 };
+static int cc_pub_h[CC_MAX_PUB], cc_pub_c[CC_MAX_PUB], cc_npub;
+
+static long cc_read_initpid(const char *cdir) {
+    char f[CT_PATH_CAP];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    snprintf(f, sizeof f, "%s/initpid", cdir);
+    if (sy_read_file(f, &b, &n, 63) != 0 || n <= 0) return 0;
+    return atol((const char *)b);
+}
+
+/* join the container's user (when it is not ours) and network namespaces; 0 or -errno */
+static int cc_join_net(long initpid) {
+    static const char *const names[] = {"user", "net", 0};
+    int i;
+    for (i = 0; names[i]; i++) {
+        char ns[96], me[96];
+        sy_stat_t a, c;
+        int fd, rc;
+        snprintf(ns, sizeof ns, "/proc/%ld/ns/%s", initpid, names[i]);
+        snprintf(me, sizeof me, "/proc/self/ns/%s", names[i]);
+        if (sy_stat(ns, &a) == 0 && sy_stat(me, &c) == 0 && a.ino == c.ino) continue;
+        fd = sy_open(ns, O_RDONLY, 0);
+        if (fd < 0) return fd;
+        rc = sy_setns(fd, 0);
+        sy_close(fd);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+/* copy bytes between A and B until both directions have ended */
+static void cc_pump(int a, int b) {
+    char buf[16384];
+    int open_a = 1, open_b = 1;
+    while (open_a || open_b) {
+        sy_pollfd_t p[2];
+        int n = 0, ia = -1, ib = -1, r;
+        if (open_a) { p[n].fd = a; p[n].events = SY_POLLIN; ia = n++; }
+        if (open_b) { p[n].fd = b; p[n].events = SY_POLLIN; ib = n++; }
+        r = sy_poll(p, n, -1);
+        if (r < 0) return;
+        if (ia >= 0 && p[ia].revents) {
+            long k = read(a, buf, sizeof buf);
+            if (k <= 0) { open_a = 0; shutdown(b, 1); }
+            else if (sy_write_all(b, buf, k) != 0) return;
+        }
+        if (ib >= 0 && p[ib].revents) {
+            long k = read(b, buf, sizeof buf);
+            if (k <= 0) { open_b = 0; shutdown(a, 1); }
+            else if (sy_write_all(a, buf, k) != 0) return;
+        }
+    }
+}
+
+/* the forwarder: returns only in the process that must go on (never: it exits) */
+static void cc_forwarder(const char *cdir, int *lfd) {
+    int i, st, waited = 0;
+    long initpid = 0;
+    for (;;) {
+        sy_pollfd_t p[CC_MAX_PUB];
+        int r;
+        for (i = 0; i < cc_npub; i++) { p[i].fd = lfd[i]; p[i].events = SY_POLLIN; }
+        r = sy_poll(p, cc_npub, 300);
+        while (waitpid(-1, &st, WNOHANG) > 0) {}
+        if (getppid() == 1) _exit(0);   /* the cx-ctr that started it is gone */
+        if (!initpid && (initpid = cc_read_initpid(cdir)) == 0 && ++waited > 200) _exit(0);   /* never started */
+        if (initpid) {
+            char pp[64];
+            snprintf(pp, sizeof pp, "/proc/%ld", initpid);
+            if (!sy_exists(pp)) _exit(0);
+        }
+        if (r <= 0) continue;
+        for (i = 0; i < cc_npub; i++) {
+            int c, pid;
+            if (!(p[i].revents & SY_POLLIN)) continue;
+            c = sy_tcp_accept(lfd[i], 0);
+            if (c < 0) continue;
+            pid = sy_fork();
+            if (pid == 0) {
+                int up;
+                if (!initpid || cc_join_net(initpid) != 0 || (up = sy_tcp_connect(cc_pub_c[i])) < 0) _exit(1);
+                cc_pump(c, up);
+                _exit(0);
+            }
+            sy_close(c);
+        }
+    }
+}
+
+/* listen on the published host ports and start the forwarder; its pid, or -1 (message printed) */
+static int cc_start_forwarder(const char *cdir) {
+    int lfd[CC_MAX_PUB], i, pid;
+    for (i = 0; i < cc_npub; i++) {
+        lfd[i] = sy_tcp_listen(cc_pub_h[i], 64);
+        if (lfd[i] < 0) { sy_eprintf("cx-ctr: cannot listen on 127.0.0.1:%d (%s)\n", cc_pub_h[i], strerror(-lfd[i])); return -1; }
+    }
+    pid = sy_fork();
+    if (pid < 0) return -1;
+    if (pid == 0) cc_forwarder(cdir, lfd);
+    for (i = 0; i < cc_npub; i++) sy_close(lfd[i]);
+    return pid;
+}
+
 /* Put K=V into the env list, replacing an entry with the same key. */
 static int cc_env_put(int *n, char *kv) {
     const char *eq = strchr(kv, '=');
@@ -234,7 +348,7 @@ static int cc_cmd_run(int argc, char **argv) {
     static char *user_env[CC_MAX_ENV];
     char man[CT_REF_DIGEST_CAP], root[CT_PATH_CAP], cdir[CT_PATH_CAP], id[80];
     const char *name = 0, *hostname = 0, *workdir = 0, *entry = 0, *ref = 0;
-    int nuser_env = 0, rm = 0, detach = 0, i, k, nenv = 0, na = 0, status = 0;
+    int nuser_env = 0, rm = 0, detach = 0, i, k, nenv = 0, na = 0, status = 0, net_host = 0, fwd = -1;
     ct_run_opts_t o;
     const char *vols[CC_MAX_VOL + 1];
     memset(&o, 0, sizeof o);
@@ -269,8 +383,20 @@ static int cc_cmd_run(int argc, char **argv) {
             if (o.nvolumes >= CC_MAX_VOL || !strchr(argv[i + 1], ':')) return cc_usage();
             vols[o.nvolumes++] = argv[i + 1];
         }
-        else if (has && strcmp(a, "--net") == 0) {
-            if (strcmp(argv[i + 1], "host") == 0) o.net = CT_NET_HOST;
+        else if (has && (strcmp(a, "-p") == 0 || strcmp(a, "--publish") == 0)) {
+            char *end = 0, *colon = strchr(argv[i + 1], ':');
+            long hp, cp;
+            if (cc_npub >= CC_MAX_PUB) return cc_usage();
+            hp = strtol(argv[i + 1], &end, 10);
+            if (colon) {
+                if (end != colon || hp < 1 || hp > 65535) return cc_usage();
+                cp = strtol(colon + 1, &end, 10);
+            } else { cp = hp; }
+            if (*end || cp < 1 || cp > 65535 || end == argv[i + 1]) return cc_usage();
+            cc_pub_h[cc_npub] = (int)hp; cc_pub_c[cc_npub] = (int)cp; cc_npub++;
+            o.net = CT_NET_NONE;
+        } else if (has && strcmp(a, "--net") == 0) {
+            if (strcmp(argv[i + 1], "host") == 0) { o.net = CT_NET_HOST; net_host = 1; }
             else if (strcmp(argv[i + 1], "none") == 0) o.net = CT_NET_NONE;
             else return cc_usage();
         } else if (has && strcmp(a, "--memory") == 0) {
@@ -285,6 +411,7 @@ static int cc_cmd_run(int argc, char **argv) {
         else { ref = a; k = 1; }
     }
     if (!ref) return cc_usage();
+    if (cc_npub && net_host) { sy_eprintf("cx-ctr: -p needs the container's own network (--net none), not --net host\n"); return 2; }
     if (name && !cc_valid_name(name)) { sy_eprintf("cx-ctr: bad container name: %s\n", name); return 2; }
     if (cc_resolve(ref, man, 1) != 0) return cc_fail("no image");
     cc_err[0] = 0;
@@ -356,6 +483,10 @@ static int cc_cmd_run(int argc, char **argv) {
         snprintf(path, sizeof path, "%s/pid", cdir);
         sy_write_file(path, num, (long)strlen(num), 0600);
     }
+    if (cc_npub && (fwd = cc_start_forwarder(cdir)) < 0) {
+        if (rm || detach) ct_remove_tree(cdir);
+        return 1;
+    }
     if (ct_run(&o, &status, cc_err, sizeof cc_err) != 0) {
         if (detach) { sy_eprintf("cx-ctr: run failed: %s\n", cc_err); status = 127; }
         else {
@@ -363,6 +494,7 @@ static int cc_cmd_run(int argc, char **argv) {
             return cc_fail("run failed");
         }
     }
+    if (fwd > 0) { sy_signal(fwd, 9); waitpid(fwd, 0, 0); }
     if (detach) {
         char path[CT_PATH_CAP], num[32];
         snprintf(num, sizeof num, "%d\n", status);
