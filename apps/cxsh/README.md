@@ -280,10 +280,12 @@ The console sends no signal for `^Z`, and a foreground child shares the console 
 job control (`set -m`) on a terminal, a foreground utility therefore runs on its own pseudo console and the
 shell moves the bytes: keys to the pseudo console, output to standard output, the console switched to raw
 input meanwhile. A `^Z` (0x1A) in the input suspends the utility (the `kill -STOP` path), turns it into a
-Stopped job, reports it, and gives the prompt back; `fg` and `bg` resume it with `SIGCONT`. Not yet: output
-of a resumed job is not pumped again (`fg` waits for it, `bg` leaves it writing to its pseudo console), and
-the window size is not forwarded. `--test-fg-pty` (test only) uses the pump with any standard input so that
-`check-cxsh-platform` tests it with a pipe.
+Stopped job, reports it, and gives the prompt back; `fg` and `bg` resume it with `SIGCONT`. The job keeps its pseudo console: `fg`
+pumps it again (keys in, output out, `^Z` again suspends it), and a job resumed with `bg` has its output copied
+to standard output whenever the shell next polls its jobs (at each prompt and `jobs`, `wait`, `fg`, `bg`), not while
+the shell is blocked in another foreground command. The size of the console is read on every pump turn and passed
+on with `ResizePseudoConsole` when it changes. `--test-fg-pty` (test only) uses the pump with any standard input
+and `--test-fg-size=ROWSxCOLS` sets the size to forward, so that `check-cxsh-platform` tests it with a pipe.
 
 ## Limits
 
