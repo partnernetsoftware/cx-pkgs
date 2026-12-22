@@ -37,7 +37,7 @@ The yardstick is the list of checks that pass on the native Windows CI job for t
 |---|---|---|
 | 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, unhandled filter), processes, jobs, handles | working |
 | 2 environment | the system DLL functions written in cx (289 so far: kernel32, UCRT, ws2_32, parts of ntdll and advapi32, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
-| 3 desktop | windows, drawing and input: user32 and gdi32 written in cx, drawn into a desktop picture that a viewer or the computer-use tools read, with input from a pipe | first slice working (see Desktop): windows, child windows, message loop, timers, painting with solid pens and brushes, one built-in font, push buttons, text labels, message boxes |
+| 3 desktop | windows, drawing and input: user32 and gdi32 written in cx, drawn into a desktop picture that a viewer or the computer-use tools read, with input from a pipe | first slice working (see Desktop): windows, child windows, message loop, timers, painting with solid pens and brushes, one built-in font, push buttons, text labels, one-line edit fields, message boxes, memory contexts with bitmaps |
 
 ## Environments
 
@@ -83,8 +83,8 @@ unless `--desktop` says otherwise. Two options connect it to the outside:
 
 One process owns a desktop; a child process gets none of it. Top-level windows have a one-pixel
 frame, a caption with the title and a close box, and can be moved by the caption. Classes of
-the program's own, `BUTTON` (push buttons) and `STATIC` (text) exist; `EDIT`, list boxes and the
-other system classes end the run by name, as do menus, minimising, message range filters and
+the program's own, `BUTTON` (push buttons), `STATIC` (text) and `EDIT` (one line, a caret, no
+selection) exist; list boxes and the other system classes end the run by name, as do menus, minimising, message range filters and
 sending a message to a window of another thread. Memory device contexts hold 32-bit bitmaps
 (`CreateCompatibleBitmap`, `CreateDIBSection` top-down or bottom-up); `BitBlt` copies between
 any two pictures, the screen included, so a program can capture the desktop it runs on. Other
