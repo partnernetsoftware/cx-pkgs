@@ -361,3 +361,8 @@ security identifiers with those of a file created by the shell's own process (fo
 Administrators group). Mode bits are for compatibility only: they do not stop another account from reading a file
 (the cx cache check keeps using the real Windows ACL). Still open: `ls -l` of a native Windows `ls` shows its own bits,
 not `cxmode` (`umask-applies` stays a known-break until `/usr/bin` provides a mode-aware `ls`, step 4).
+
+Step 4 (`/usr/bin`, `/bin`): `px_bin_add(name, exe)` mounts both on `<LOCALAPPDATA>\cx\posix\bin` and keeps a copy of the
+executable there as `NAME.exe` (refreshed when its size differs). cxsh provides itself as `sh`, so `command -p -v sh` prints
+`/usr/bin/sh.exe` and `/bin/sh -c ...` runs. The other standard utilities (`ls`, `cat`, ...) are the next entries here; the case
+`command-pv-default-path` is covered by `windows-usr-bin-sh` in `check-cxsh-platform.cx`.
