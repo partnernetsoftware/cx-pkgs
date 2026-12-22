@@ -34,6 +34,9 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    change mails twice. `lane/**` is for probe branches without a pull request.
 5. Every workflow has a `concurrency` group with `cancel-in-progress: true` for branch and
    pull-request runs, so a new push cancels the superseded run (cancelled runs send no mail).
+   `ci.yml` on `main` is the exception: pushes to main share one group without cancelling, so a
+   run that has started finishes and, of the runs waiting behind it, only the newest is kept
+   (the other merges' commits are covered by the newest run, which tests the state they led to).
 6. A test that fails now and then is fixed, or registered for at most 7 days as a `flaky` row
    in `facts/apps-case-known-break.tsv` with its exact fail form and CI run ids. Timing checks
    use deadlines that only a hang can meet, except where the deadline itself is what is
