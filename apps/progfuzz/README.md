@@ -11,6 +11,7 @@ progfuzz run --ref EXE --test EXE --dir DIR [--gen sql] [--seed S] [--start K] [
              [--time-ms T] [--keep N]
 progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
 progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags "--via-tape"] [--skip-refused] ...
+progfuzz run --gen typedef --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen variadic --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen callconv --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz locate --c-ref CC --c-cx CX.COM --dir DIR --in CASE.c [--qemu-a64 PATH]
@@ -35,6 +36,11 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   `--c-flags "-b win/x86_64" --c-run cx-win32` for the Windows calling convention on Linux,
   `--c-flags "-b lnx/arm64" --c-run qemu-aarch64` for arm64. Against v0.5.148 it reports
   wrong values in 99 of 100 cases (default) and 73 (`--via-tape`); v0.5.149 reports none.
+- `--gen typedef`: integer parameters and locals whose type is a typedef (of unsigned long, long long,
+  unsigned, short, unsigned char, size_t, uint64_t, int, or of another typedef) driven through `w--`,
+  `--w`, `w -= 1`, `for (; w; w--)`, `do ... while (--w)` and `T k = w--` in counted loops that also
+  stop at 64 steps. On v0.5.147 and v0.5.148 the default x86_64 backend loops or miscounts in 147 of
+  150 cases; v0.5.149 and `--via-tape` report none.
 - `--gen variadic`: variadic functions with 1-7 variadic arguments (int, long long, unsigned, double,
   string pointers) behind a fixed lead that is a plain int, a `double` or a by-value struct (16 and
   24 bytes). Each is called directly, through a pointer to a variadic function type and through a
