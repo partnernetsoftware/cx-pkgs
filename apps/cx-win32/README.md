@@ -73,6 +73,15 @@ directory and then `PATH`, with `PATHEXT`. `ping` answers for the environment's 
 (`127.0.0.0/8`, `::1`, `localhost`) once a second, with `-n` and `-w`, and ends with
 `STATUS_CONTROL_C_EXIT` on Ctrl+C; nothing here sends ICMP, so any other target ends the run by name.
 
+`schtasks.exe` and `taskkill.exe` are built in as well. `schtasks` keeps a task as a file under
+`C:\Windows\System32\Tasks` that holds its command line: `/Create /SC ONLOGON /TN name /TR command /F`,
+`/Run`, `/End`, `/Delete /F` and `/Query /TN name`. An environment has no logon, so a task runs when
+`/Run` asks: in its own process group, with no console and its standard handles on the null device;
+`/End` ends that group. Other schedules and switches end the run by name. `taskkill /F` with `/IM name`
+or `/PID n` ends processes that another process of the same environment started; the program given to
+`cx-win32` itself is not in its reach. These four arguments are split as `CommandLineToArgvW` splits them.
+A built-in program can also be the program `cx-win32` is given, by its path in `System32`.
+
 Alternate data streams (`file:name`, `file:name:$DATA`) are kept in the host file's extended
 attribute `user.cx.ads.<name>`: a stream follows its file through a rename, goes with it, is
 dropped when the file is overwritten (`CREATE_ALWAYS`, `TRUNCATE_EXISTING`, `_open` with
@@ -383,9 +392,13 @@ named in its first line. `wincheck` builds each one for win/x86_64, runs it in t
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
 unimplemented calls they hit. With cx 0.5.149 the 203 checks take under a minute and a half, builds
-included (199 pass; the 4 marked ones need something of the host: an IPv6 loopback, or a GitHub Windows
-runner). The list is the first run's 188 plus the 15 that the native cell of a later pull request
-(cx-pkgs run 51111400684) still ran, so a pull request's native win/x86_64 cell is left with the marked lines.
+included (202 pass on a host with an IPv6 loopback; the marked one refuses to run outside a GitHub
+Windows runner). The list is the first run's 188 plus the 15 that the native cell of a later pull request
+(cx-pkgs run 51111400684) still ran, so a pull request's native win/x86_64 cell is left with the marked line.
+
+A line `#host-needs ipv6-loopback<TAB>PATH` goes with the plain line of a check that can only pass on a
+host with an IPv6 loopback. `wincheck` tries to listen on `::1` first; on a host without one, such a
+check's failure is printed as `WIN32_CHECK HOST ...` and not judged.
 
 A line of the list may carry a mark after a tab:
 
