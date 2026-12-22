@@ -37,7 +37,7 @@ The yardstick is the list of checks that pass on the native Windows CI job for t
 |---|---|---|
 | 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, unhandled filter), processes, jobs, handles | working |
 | 2 environment | the system DLL functions written in cx (289 so far: kernel32, UCRT, ws2_32, parts of ntdll and advapi32, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
-| 3 desktop | windows, drawing and input rendered to a cxemu framebuffer so the computer-use tools drive it | planned (cxemu PRD section 5b) |
+| 3 desktop | windows, drawing and input: user32 and gdi32 written in cx, drawn into a desktop picture that a viewer or the computer-use tools read, with input from a pipe | first slice working (see Desktop): windows, child windows, message loop, timers, painting with solid pens and brushes, one built-in font, push buttons, text labels, message boxes |
 
 ## Environments
 
@@ -64,6 +64,39 @@ host tool, with Windows absolute paths in its arguments translated. `wincheck --
 such placeholders for `sh`, `cat`, `sleep`, `tar` and the like in `C:\cx\hostbin`, where a
 Windows CI runner has the Git for Windows tools. They stand in for those tools; they are not
 Windows programs, and a test of a tool itself must use a real Windows build in `C:\cx\bin`.
+
+## Desktop
+
+A program that opens windows needs nothing extra: the desktop is a picture in memory, 1024x768
+unless `--desktop` says otherwise. Two options connect it to the outside:
+
+- `--desktop FILE[:WIDTHxHEIGHT]` keeps the picture in FILE, which a viewer maps. Little-endian
+  header of 32 bytes: the 8 bytes `CXW3DSK1`, `u32` width, height, stride in bytes, 4 unused
+  bytes, then a `u64` frame counter that goes up after each new picture is complete; XRGB8888
+  pixels follow. The file stays after the program ends, showing the last picture.
+- `--input FD` reads input from an inherited descriptor: records of 12 bytes, `u32` type, `u32`
+  code, `i32` value, with the type and code numbers of Linux input events. `EV_ABS` 0 and 1 are
+  the pointer, scaled 0..32767 over the desktop; `EV_KEY` 0x110-0x112 the mouse buttons, other
+  `EV_KEY` codes keys (`KEY_*`, US layout); `EV_REL` 8 the wheel; `EV_SYN` ends a group. When
+  the writer closes its end there is no more input.
+
+One process owns a desktop; a child process gets none of it. Top-level windows have a one-pixel
+frame, a caption with the title and a close box, and can be moved by the caption. Classes of
+the program's own, `BUTTON` (push buttons) and `STATIC` (text) exist; `EDIT`, list boxes and the
+other system classes end the run by name, as do menus, minimising, bitmaps and memory device
+contexts, message range filters and sending a message to a window of another thread.
+
+What differs from Windows on purpose or for now:
+
+- All text is drawn in one built-in 5x7 font at whole multiples (`CreateFont` picks the multiple
+  from the height); a character outside ASCII is drawn as a box. Text measures accordingly.
+- An invalid area is always the whole client area, and `WM_PAINT` clips to it.
+- `WM_SIZE` and `WM_MOVE` of a top-level window arrive when it is first shown; there are no
+  `WM_NCCALCSIZE`, `WM_GETMINMAXINFO`, `WM_WINDOWPOSCHANGED`, `WM_NCHITTEST` or `WM_SETCURSOR`
+  messages. The pointer and icons are not drawn (a viewer draws the pointer).
+- `MessageBox` with no `--input` writes its caption and text to stderr and ends the run with
+  exit 125: nobody could press its button. A message loop that nothing can feed (no input, no
+  timer, no second thread) ends the same way instead of waiting for ever.
 
 ## Strict mode
 
