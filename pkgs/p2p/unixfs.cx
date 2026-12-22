@@ -3,7 +3,7 @@
  *   ufs_add_file(data, n, chunk, cidver, put, ctx, &root)   split into chunk-size leaves, build the balanced tree (174 links per node),
  *                                                          call put(ctx, cid, cidlen, block, blocklen) for every block, root = file CID
  *   ufs_add_file_ex(..., raw_leaves, ...)                   the same with raw leaves (CIDv1 only): leaf blocks are the bytes themselves, codec raw
- *   ufs_add_dir(entries, n, cidver, put, ctx, &root)        a flat UnixFS directory (links sorted by name); no HAMT sharding, so keep it under ~4000 entries
+ *   ufs_add_dir(entries, n, cidver, put, ctx, &root)        a UnixFS directory: flat (links sorted by name) up to 256 KiB of links, a HAMT shard tree beyond (ufs_add_dir_ex sets the threshold)
  *   ufs_cid_text(&node, out, cap)                           CIDv0 "Qm..." or CIDv1 "bafy..." text
  *   ufs_read_file(root_cid, cidlen, get, ctx, out, cap)     walk the DAG through get(ctx, cid, cidlen, &block, &len) and return the bytes
  *   ufs_ls(cid, cidlen, get, ctx, out, max)                 entries of a directory: -ENOTDIR for a file
@@ -15,7 +15,7 @@
 #pragma cx use p2p.mf
 #pragma cx use p2p.pb
 
-enum { UFS_LINKS = 174, UFS_DIR = 1, UFS_FILE = 2, UFS_NAMEMAX = 255 };
+enum { UFS_LINKS = 174, UFS_DIR = 1, UFS_FILE = 2, UFS_HAMT = 5, UFS_NAMEMAX = 255, UFS_HAMT_MAXFAN = 1024, UFS_HAMT_DEFAULT = 262144 };
 typedef struct { unsigned char cid[40]; int cidlen; unsigned long long size, tsize; } ufs_node_t;
 typedef int (*ufs_put_fn)(void *ctx, const unsigned char *cid, int cidlen, const unsigned char *blk, long blen);
 typedef int (*ufs_get_fn)(void *ctx, const unsigned char *cid, int cidlen, const unsigned char **blk, long *blen);
@@ -101,9 +101,10 @@ long ufs_cid_text(const ufs_node_t *nd, char *out, long cap) {
 
 /* decode a dag-pb node: links (cid and name pointers, sizes) and the UnixFS payload; returns link count or a negative errno */
 typedef struct { const unsigned char *cid; long cidlen; const char *name; long namelen; unsigned long long tsize; } ufs_link_t;
+static unsigned long long g_ufs_hasht, g_ufs_fanout;        /* HAMT shard parameters of the node decoded last (UnixFS Data fields 5 and 6) */
 static int ufs_decode(const unsigned char *b, long n, ufs_link_t *lk, int maxl, int *type, const unsigned char **data, long *dlen, unsigned long long *filesize) {
     int f, w, nl = 0; unsigned long long v; const unsigned char *q; long len, u;
-    *data = 0; *dlen = 0; *filesize = 0; *type = -1;
+    *data = 0; *dlen = 0; *filesize = 0; *type = -1; g_ufs_hasht = 0; g_ufs_fanout = 0;
     while ((u = pb_next(b, n, &f, &w, &v, &q, &len)) > 0) {
         b += u; n -= u;
         if (f == 2 && w == 2) {
@@ -125,6 +126,8 @@ static int ufs_decode(const unsigned char *b, long n, ufs_link_t *lk, int maxl, 
                 if (f2 == 1 && w2 == 0) *type = (int)v2;
                 else if (f2 == 2 && w2 == 2) { *data = q2; *dlen = l2; }
                 else if (f2 == 3 && w2 == 0) *filesize = v2;
+                else if (f2 == 5 && w2 == 0) g_ufs_hasht = v2;
+                else if (f2 == 6 && w2 == 0) g_ufs_fanout = v2;
             }
         }
     }
@@ -169,7 +172,7 @@ static long ufs_walk(const unsigned char *cid, int cidlen, ufs_get_fn get, void 
     }
     nl = ufs_decode(blk, bn, lk, UFS_LINKS + 1, &type, &data, &dlen, &fs);
     if (nl < 0) return nl;
-    if (type == UFS_DIR) return -EISDIR;
+    if (type == UFS_DIR || type == UFS_HAMT) return -EISDIR;
     if (nl == 0) {
         if (pos + dlen > cap) return -ERANGE;
         if (dlen) memcpy(out + pos, data, (size_t)dlen);
@@ -193,7 +196,7 @@ typedef struct { char name[UFS_NAMEMAX + 1]; unsigned char cid[40]; int cidlen; 
 static int ufs_name_cmp(const void *a, const void *b) { return strcmp(((const ufs_dirent_t *)a)->name, ((const ufs_dirent_t *)b)->name); }
 
 /* flat directory: Data = UnixFS{Type=Directory}, one link per entry sorted by name. entries[i].cid/cidlen/tsize come from ufs_add_file / ufs_add_dir */
-int ufs_add_dir(ufs_dirent_t *e, int n, int cidver, ufs_put_fn put, void *ctx, ufs_node_t *root) {
+static int ufs_add_flat(ufs_dirent_t *e, int n, int cidver, ufs_put_fn put, void *ctx, ufs_node_t *root) {
     long cap = 65536 + (long)n * 360, bn = 0, mn, i;
     unsigned char *blk, msg[16];
     unsigned long long ts = 0;
@@ -219,7 +222,216 @@ int ufs_add_dir(ufs_dirent_t *e, int n, int cidver, ufs_put_fn put, void *ctx, u
     return rc;
 }
 
-/* list a directory; returns the entry count (at most max), -ENOTDIR for a file */
+/* ---------- HAMT sharded directories (ipfs/specs unixfs.md "HAMT"): murmur3-x64-64 of the entry name, log2(fanout) bits per level ---------- */
+static unsigned long long ufs_rotl64(unsigned long long x, int r) { return (x << r) | (x >> (64 - r)); }
+static unsigned long long ufs_fmix64(unsigned long long k) {
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdULL; k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ULL; k ^= k >> 33;
+    return k;
+}
+static unsigned long long ufs_le64(const unsigned char *p) {
+    unsigned long long v = 0; int i;
+    for (i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+/* murmur3 x64 128-bit (seed 0); the HAMT hash is its first 64-bit half, written big-endian (the multihash murmur3-x64-64 digest) */
+static void ufs_hamt_hash(const char *key, long n, unsigned char out[8]) {
+    const unsigned char *d = (const unsigned char *)key;
+    unsigned long long h1 = 0, h2 = 0, k1, k2, c1 = 0x87c37b91114253d5ULL, c2 = 0x4cf5ad432745937fULL;
+    long nb = n / 16, i; int t;
+    for (i = 0; i < nb; i++) {
+        k1 = ufs_le64(d + i * 16); k2 = ufs_le64(d + i * 16 + 8);
+        k1 *= c1; k1 = ufs_rotl64(k1, 31); k1 *= c2; h1 ^= k1;
+        h1 = ufs_rotl64(h1, 27); h1 += h2; h1 = h1 * 5 + 0x52dce729ULL;
+        k2 *= c2; k2 = ufs_rotl64(k2, 33); k2 *= c1; h2 ^= k2;
+        h2 = ufs_rotl64(h2, 31); h2 += h1; h2 = h2 * 5 + 0x38495ab5ULL;
+    }
+    {
+        const unsigned char *tail = d + nb * 16; int rem = (int)(n & 15);
+        k1 = 0; k2 = 0;
+        for (t = rem - 1; t >= 8; t--) k2 ^= (unsigned long long)tail[t] << ((t - 8) * 8);
+        if (rem > 8) { k2 *= c2; k2 = ufs_rotl64(k2, 33); k2 *= c1; h2 ^= k2; }
+        for (t = (rem > 8 ? 7 : rem - 1); t >= 0; t--) k1 ^= (unsigned long long)tail[t] << (t * 8);
+        if (rem > 0) { k1 *= c1; k1 = ufs_rotl64(k1, 31); k1 *= c2; h1 ^= k1; }
+    }
+    h1 ^= (unsigned long long)n; h2 ^= (unsigned long long)n;
+    h1 += h2; h2 += h1;
+    h1 = ufs_fmix64(h1); h2 = ufs_fmix64(h2);
+    h1 += h2;
+    for (i = 0; i < 8; i++) out[i] = (unsigned char)(h1 >> (56 - 8 * i));
+}
+/* the next nbits bits (nbits <= 16) of the hash starting at bit off, most significant first */
+static int ufs_hbits(const unsigned char h[8], int off, int nbits) {
+    int v = 0, i;
+    for (i = 0; i < nbits; i++) { int bit = off + i; v = (v << 1) | ((h[bit >> 3] >> (7 - (bit & 7))) & 1); }
+    return v;
+}
+static int ufs_log2(unsigned long long f) { int b = 0; while ((1ULL << b) < f) b++; return b; }
+/* hex digits in a link name prefix: width of fanout-1 in hex ("FF" for 256) */
+static int ufs_padlen(unsigned long long fanout) { int w = 1; unsigned long long m = fanout - 1; while (m > 15) { m >>= 4; w++; } return w; }
+
+/* shape of a decoded HAMT shard: checks the hash type and fanout, returns the link count or a negative errno */
+static int ufs_shard_ok(int type, const unsigned char *data, long dlen, int nl) {
+    unsigned long long f = g_ufs_fanout;
+    if (type != UFS_HAMT) return -ENOTDIR;
+    if (g_ufs_hasht != 0x22) return -EPROTONOSUPPORT;
+    if (f < 2 || f > UFS_HAMT_MAXFAN || (f & (f - 1))) return -EBADMSG;
+    if (nl > (int)f || dlen > (long)(f / 8 + 1)) return -EBADMSG;
+    (void)data;
+    return 0;
+}
+static int ufs_pop_below(const unsigned char *bf, long dlen, int idx) {   /* set bits with index < idx in the big-endian bitfield */
+    int c = 0, i;
+    for (i = 0; i < idx; i++) { long bi = i >> 3; if (bi < dlen && ((bf[dlen - 1 - bi] >> (i & 7)) & 1)) c++; }
+    return c;
+}
+static int ufs_bit_set(const unsigned char *bf, long dlen, int idx) { long bi = idx >> 3; return bi < dlen && ((bf[dlen - 1 - bi] >> (idx & 7)) & 1); }
+
+static void ufs_fill_ent(ufs_dirent_t *o, const char *name, long nl, const ufs_link_t *l) {
+    long k = nl > UFS_NAMEMAX ? UFS_NAMEMAX : nl;
+    memcpy(o->name, name, (size_t)k); o->name[k] = 0;
+    memcpy(o->cid, l->cid, (size_t)(l->cidlen > 40 ? 40 : l->cidlen)); o->cidlen = (int)l->cidlen; o->tsize = l->tsize;
+}
+
+/* collect the entries of a shard and its sub-shards; returns the number added, a negative errno on failure */
+static int ufs_hamt_walk(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, ufs_dirent_t *out, int max, int depth) {
+    const unsigned char *blk, *data; long bn, dlen;
+    ufs_link_t lk[UFS_HAMT_MAXFAN + 1];
+    unsigned long long fs;
+    int nl, i, type, rc, pad, n = 0;
+    if (depth > 8) return -ELOOP;
+    rc = ufs_fetch(cid, cidlen, get, ctx, &blk, &bn);
+    if (rc < 0) return rc;
+    nl = ufs_decode(blk, bn, lk, UFS_HAMT_MAXFAN + 1, &type, &data, &dlen, &fs);
+    if (nl < 0) return nl;
+    rc = ufs_shard_ok(type, data, dlen, nl);
+    if (rc < 0) return rc;
+    pad = ufs_padlen(g_ufs_fanout);
+    for (i = 0; i < nl && n < max; i++) {
+        if (lk[i].namelen < pad) return -EBADMSG;
+        if (lk[i].namelen == pad) {
+            int k = ufs_hamt_walk(lk[i].cid, (int)lk[i].cidlen, get, ctx, out + n, max - n, depth + 1);
+            if (k < 0) return k;
+            n += k;
+        } else { ufs_fill_ent(&out[n], lk[i].name + pad, lk[i].namelen - pad, &lk[i]); n++; }
+    }
+    return n;
+}
+
+/* find one name in a HAMT: follows the hash bits, so only one block per level is read */
+static int ufs_hamt_find(const unsigned char *cid, int cidlen, const char *name, ufs_get_fn get, void *ctx, ufs_dirent_t *out) {
+    unsigned char h[8], cur[40]; int cl = cidlen, off = 0, rc;
+    long nlen = (long)strlen(name);
+    memcpy(cur, cid, (size_t)cidlen);
+    ufs_hamt_hash(name, nlen, h);
+    for (;;) {
+        const unsigned char *blk, *data; long bn, dlen;
+        ufs_link_t lk[UFS_HAMT_MAXFAN + 1];
+        unsigned long long fs;
+        int nl, type, pad, bits, idx, pos;
+        rc = ufs_fetch(cur, cl, get, ctx, &blk, &bn);
+        if (rc < 0) return rc;
+        nl = ufs_decode(blk, bn, lk, UFS_HAMT_MAXFAN + 1, &type, &data, &dlen, &fs);
+        if (nl < 0) return nl;
+        rc = ufs_shard_ok(type, data, dlen, nl);
+        if (rc < 0) return rc;
+        bits = ufs_log2(g_ufs_fanout); pad = ufs_padlen(g_ufs_fanout);
+        if (off + bits > 64) return -ENOENT;
+        idx = ufs_hbits(h, off, bits); off += bits;
+        if (!ufs_bit_set(data, dlen, idx)) return -ENOENT;
+        pos = ufs_pop_below(data, dlen, idx);
+        if (pos >= nl || lk[pos].namelen < pad) return -EBADMSG;
+        if (lk[pos].namelen == pad) { memcpy(cur, lk[pos].cid, (size_t)(lk[pos].cidlen > 40 ? 40 : lk[pos].cidlen)); cl = (int)lk[pos].cidlen; continue; }
+        if (lk[pos].namelen - pad == nlen && memcmp(lk[pos].name + pad, name, (size_t)nlen) == 0) { ufs_fill_ent(out, lk[pos].name + pad, nlen, &lk[pos]); return 0; }
+        return -ENOENT;
+    }
+}
+
+/* ---- HAMT writer: entries are bucketed by the hash bits level by level; a bucket with one entry links it directly, more become a sub-shard ---- */
+typedef struct { ufs_dirent_t *e; unsigned char *h; int cidver, fan, bits, pad; ufs_put_fn put; void *ctx; } ufs_hw_t;
+
+static int ufs_hw_shard(ufs_hw_t *w, int *ix, int cnt, int level, ufs_node_t *out) {
+    int fan = w->fan, i, j, rc = 0, *tmp, *start, *num;
+    long cap = 65536 + (long)fan * 360, bn = 0, mn, bfl;
+    unsigned char *blk, msg[64], bf[UFS_HAMT_MAXFAN / 8 + 1];
+    unsigned long long ts = 0;
+    int hi = -1;
+    if ((level + 1) * w->bits > 64) return -E2BIG;
+    blk = (unsigned char *)malloc((size_t)cap);
+    tmp = (int *)malloc((size_t)cnt * sizeof(int));
+    start = (int *)calloc((size_t)fan + 1, sizeof(int));
+    num = (int *)calloc((size_t)fan, sizeof(int));
+    if (!blk || !tmp || !start || !num) { free(blk); free(tmp); free(start); free(num); return -ENOMEM; }
+    for (i = 0; i < cnt; i++) num[ufs_hbits((w->h + 8 * ix[i]), level * w->bits, w->bits)]++;
+    for (i = 0; i < fan; i++) start[i + 1] = start[i] + num[i];
+    { int *fill = (int *)calloc((size_t)fan, sizeof(int));
+      if (!fill) { free(blk); free(tmp); free(start); free(num); return -ENOMEM; }
+      for (i = 0; i < cnt; i++) { int b = ufs_hbits((w->h + 8 * ix[i]), level * w->bits, w->bits); tmp[start[b] + fill[b]++] = ix[i]; }
+      free(fill); }
+    memset(bf, 0, sizeof bf);
+    for (i = 0; i < fan && rc == 0; i++) {
+        unsigned char link[560]; char nm[UFS_NAMEMAX + 8]; long ln;
+        const unsigned char *cid; int cl; unsigned long long tsz;
+        ufs_node_t sub;
+        if (num[i] == 0) continue;
+        { static const char hx[] = "0123456789ABCDEF"; int d, v = i; for (d = w->pad - 1; d >= 0; d--) { nm[d] = hx[v & 15]; v >>= 4; } }
+        if (num[i] == 1) {
+            ufs_dirent_t *en = &w->e[tmp[start[i]]];
+            long nl2 = (long)strlen(en->name);
+            memcpy(nm + w->pad, en->name, (size_t)nl2); nm[w->pad + nl2] = 0;
+            cid = en->cid; cl = en->cidlen; tsz = en->tsize;
+        } else {
+            rc = ufs_hw_shard(w, tmp + start[i], num[i], level + 1, &sub);
+            if (rc < 0) break;
+            nm[w->pad] = 0; cid = sub.cid; cl = sub.cidlen; tsz = sub.tsize;
+        }
+        ln = pb_put_bytes(1, cid, cl, link, sizeof link);
+        ln += pb_put_bytes(2, nm, (long)strlen(nm), link + ln, (long)sizeof link - ln);
+        ln += pb_put_varint(3, tsz, link + ln, (long)sizeof link - ln);
+        bn += pb_put_bytes(2, link, ln, blk + bn, cap - bn);
+        ts += tsz;
+        bf[i >> 3] |= (unsigned char)(1 << (i & 7)); hi = i;
+    }
+    if (rc == 0) {
+        unsigned char be[UFS_HAMT_MAXFAN / 8 + 1];                 /* big-endian, leading zero bytes dropped */
+        bfl = hi < 0 ? 0 : (hi >> 3) + 1;
+        for (j = 0; j < bfl; j++) be[bfl - 1 - j] = bf[j];
+        mn = pb_put_varint(1, UFS_HAMT, msg, sizeof msg);
+        if (bfl) mn += pb_put_bytes(2, be, bfl, msg + mn, (long)sizeof msg - mn);
+        mn += pb_put_varint(5, 0x22, msg + mn, (long)sizeof msg - mn);
+        mn += pb_put_varint(6, (unsigned long long)fan, msg + mn, (long)sizeof msg - mn);
+        bn += pb_put_bytes(1, msg, mn, blk + bn, cap - bn);
+        out->cidlen = ufs_mkcid(w->cidver, blk, bn, out->cid);
+        out->size = 0; out->tsize = ts + (unsigned long long)bn;
+        rc = w->put(w->ctx, out->cid, out->cidlen, blk, bn);
+    }
+    free(blk); free(tmp); free(start); free(num);
+    return rc;
+}
+
+/* directory with a size rule: when the links (name + CID bytes) add up to more than hamt_threshold bytes (0 = 256 KiB, boxo's default)
+ * the directory becomes a HAMT shard tree with fanout 256, otherwise a flat node (at most 4000 entries). Entries may come in any order. */
+int ufs_add_dir_ex(ufs_dirent_t *e, int n, int cidver, long hamt_threshold, ufs_put_fn put, void *ctx, ufs_node_t *root) {
+    long est = 0; int i, rc, *ix;
+    ufs_hw_t w;
+    unsigned char *h;
+    if (hamt_threshold <= 0) hamt_threshold = UFS_HAMT_DEFAULT;
+    for (i = 0; i < n; i++) est += (long)strlen(e[i].name) + e[i].cidlen;
+    if (est <= hamt_threshold) return ufs_add_flat(e, n, cidver, put, ctx, root);
+    h = (unsigned char *)malloc((size_t)n * 8);
+    ix = (int *)malloc((size_t)n * sizeof(int));
+    if (!h || !ix) { free(h); free(ix); return -ENOMEM; }
+    for (i = 0; i < n; i++) { ufs_hamt_hash(e[i].name, (long)strlen(e[i].name), h + 8 * i); ix[i] = i; }
+    w.e = e; w.h = h; w.cidver = cidver; w.fan = 256; w.bits = 8; w.pad = 2; w.put = put; w.ctx = ctx;
+    rc = ufs_hw_shard(&w, ix, n, 0, root);
+    free(h); free(ix);
+    return rc;
+}
+
+int ufs_add_dir(ufs_dirent_t *e, int n, int cidver, ufs_put_fn put, void *ctx, ufs_node_t *root) {
+    return ufs_add_dir_ex(e, n, cidver, 0, put, ctx, root);
+}
+
+/* list a directory (flat or HAMT-sharded); returns the entry count (at most max), -ENOTDIR for a file */
 int ufs_ls(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, ufs_dirent_t *out, int max) {
     const unsigned char *blk, *data; long bn, dlen;
     ufs_link_t lk[4001];
@@ -230,32 +442,45 @@ int ufs_ls(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, ufs_
     if (rc < 0) return rc;
     nl = ufs_decode(blk, bn, lk, 4001, &type, &data, &dlen, &fs);
     if (nl < 0) return nl;
+    if (type == UFS_HAMT) return ufs_hamt_walk(cid, cidlen, get, ctx, out, max, 0);
     if (type != UFS_DIR) return -ENOTDIR;
-    for (i = 0; i < nl && i < max; i++) {
-        long k = lk[i].namelen > UFS_NAMEMAX ? UFS_NAMEMAX : lk[i].namelen;
-        memcpy(out[i].name, lk[i].name, (size_t)k); out[i].name[k] = 0;
-        memcpy(out[i].cid, lk[i].cid, (size_t)(lk[i].cidlen > 40 ? 40 : lk[i].cidlen)); out[i].cidlen = (int)lk[i].cidlen; out[i].tsize = lk[i].tsize;
-    }
+    for (i = 0; i < nl && i < max; i++) ufs_fill_ent(&out[i], lk[i].name, lk[i].namelen, &lk[i]);
     return nl < max ? nl : max;
+}
+
+/* one entry of a directory by name: a linear scan of a flat directory, a hash walk of a HAMT */
+static int ufs_dir_find(const unsigned char *cid, int cidlen, const char *name, ufs_get_fn get, void *ctx, ufs_dirent_t *out) {
+    const unsigned char *blk, *data; long bn, dlen, nlen = (long)strlen(name);
+    static ufs_link_t lk[4001];
+    unsigned long long fs;
+    int nl, i, type, rc;
+    if (ufs_is_raw(cid, cidlen)) return -ENOTDIR;
+    rc = ufs_fetch(cid, cidlen, get, ctx, &blk, &bn);
+    if (rc < 0) return rc;
+    nl = ufs_decode(blk, bn, lk, 4001, &type, &data, &dlen, &fs);
+    if (nl < 0) return nl;
+    if (type == UFS_HAMT) return ufs_hamt_find(cid, cidlen, name, get, ctx, out);
+    if (type != UFS_DIR) return -ENOTDIR;
+    for (i = 0; i < nl; i++)
+        if (lk[i].namelen == nlen && memcmp(lk[i].name, name, (size_t)nlen) == 0) { ufs_fill_ent(out, lk[i].name, nlen, &lk[i]); return 0; }
+    return -ENOENT;
 }
 
 /* follow "a/b/c" from a directory CID; an empty path resolves to the root itself */
 int ufs_resolve(const unsigned char *cid, int cidlen, const char *path, ufs_get_fn get, void *ctx, ufs_node_t *out) {
-    static ufs_dirent_t ents[4001];
+    static ufs_dirent_t ent;
     unsigned char cur[40]; int cl = cidlen;
     memcpy(cur, cid, (size_t)cidlen);
     while (*path == '/') path++;
     while (*path) {
-        char part[UFS_NAMEMAX + 1]; int k = 0, n, i, hit = -1;
+        char part[UFS_NAMEMAX + 1]; int k = 0, rc;
         while (*path && *path != '/' && k < UFS_NAMEMAX) part[k++] = *path++;
         part[k] = 0;
         if (*path && *path != '/') return -ENAMETOOLONG;
         while (*path == '/') path++;
-        n = ufs_ls(cur, cl, get, ctx, ents, 4001);
-        if (n < 0) return n;
-        for (i = 0; i < n; i++) if (strcmp(ents[i].name, part) == 0) { hit = i; break; }
-        if (hit < 0) return -ENOENT;
-        memcpy(cur, ents[hit].cid, (size_t)ents[hit].cidlen); cl = ents[hit].cidlen;
+        rc = ufs_dir_find(cur, cl, part, get, ctx, &ent);
+        if (rc < 0) return rc;
+        memcpy(cur, ent.cid, (size_t)ent.cidlen); cl = ent.cidlen;
     }
     memset(out, 0, sizeof *out);
     memcpy(out->cid, cur, (size_t)cl); out->cidlen = cl;
@@ -272,7 +497,7 @@ int ufs_stat(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, in
     if (rc < 0) return rc;
     if (ufs_is_raw(cid, cidlen)) { *type = UFS_FILE; *size = (unsigned long long)bn; return 0; }
     nl = ufs_decode(blk, bn, lk, 4001 < UFS_LINKS + 1 ? 4001 : UFS_LINKS + 1, &t, &data, &dlen, &fs);
-    if (nl == -ERANGE) { *type = UFS_DIR; *size = 0; return 0; }          /* more links than a file node can have: a directory */
+    if (nl == -ERANGE || t == UFS_HAMT) { *type = UFS_DIR; *size = 0; return 0; }          /* more links than a file node can have: a directory */
     if (nl < 0) return nl;
     *type = t == UFS_DIR ? UFS_DIR : UFS_FILE;
     *size = t == UFS_DIR ? 0 : (nl == 0 ? (fs ? fs : (unsigned long long)dlen) : fs);
