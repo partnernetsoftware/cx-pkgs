@@ -354,6 +354,7 @@ What was tried, and what each still needs (December 2026):
 | xxd (vim 9.1), minigzip (zlib 1.3), lz4 1.9.4, zstd 1.5.5 built with mingw-w64 | dump and reverse, compress and decompress files (zstd also `-19 --long`, `-l`, `-b`), file times carried over; outputs round-trip byte for byte | zstd was built single-threaded |
 | figlet 2.2.5, the cJSON 1.7.17 test program built with mingw-w64 | output identical to a native Linux build of the same source | |
 | nasm 2.16.01 and ndisasm built with mingw-w64 | of the 219 files in its `test` directory as flat binaries, 179 give output identical to a native Linux build and 40 are refused by both | |
+| the same programs built against the UCRT (`-lucrt`, as Visual C++ programs import it): lua, bzip2, xxd, lz4, zstd, minigzip, figlet, the cJSON test, tcc | the same results as the msvcrt builds | wide formatted output (`__stdio_common_vfwprintf`), `_crt_at_quick_exit` |
 | tcc 0.9.27 built with mingw-w64 | compiles its own runtime library, compiles and links programs, `-run` compiles and runs in memory; programs it links run here | its default image base (see the first known difference above) |
 
 ## The C runtime
@@ -363,6 +364,13 @@ functions here, written for this purpose: FILE streams, formatted output, string
 classes, number parsing, maths, time, `qsort` / `bsearch`, `signal`, `system`, `_popen`,
 `_findfirst64`, and the start-up calls of both runtimes. cx's own programs carry their libc and
 use only the descriptor layer underneath.
+
+Formatted input (`sscanf`, `fscanf`, `scanf`, their `v` forms, `_snscanf` and the UCRT's
+`__stdio_common_vsscanf` / `vfscanf`) is one engine: integers of every size (`long` is 32 bits),
+floats, `%s`, `%c`, `%[set]`, `%n`, `%p`, widths and `*`. Wide destinations (`%ls`, `%S`) and the
+bounded `_s` forms end the run by name. `mbrtowc`, `mbrlen` and `wcrtomb` convert between UTF-8 and
+single UTF-16 units; a character outside the 16-bit range ends the run by name. `_lock_file` and
+`_unlock_file` do nothing: each stream call is whole by itself here, a group of calls is not.
 
 `_controlfp` and its relatives grant only the state every program starts with (exceptions masked,
 round to nearest); a request for another rounding mode or an unmasked exception ends the run by
