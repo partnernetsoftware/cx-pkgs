@@ -45,7 +45,7 @@ The yardstick is the list of checks that pass on the native Windows CI job for t
 |---|---|---|
 | 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, unhandled filter), processes, jobs, handles | working |
 | 2 environment | the system DLL functions written in cx (289 so far: kernel32, UCRT, ws2_32, parts of ntdll and advapi32, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
-| 3 desktop | windows, drawing and input: user32 and gdi32 written in cx, drawn into a desktop picture that a viewer or the computer-use tools read, with input from a pipe | first slice working (see Desktop): windows, child windows, message loop, timers, painting with solid pens and brushes, one built-in font, push buttons, text labels, one-line edit fields, message boxes, memory contexts with bitmaps |
+| 3 desktop | windows, drawing and input: user32 and gdi32 written in cx, drawn into a desktop picture that a viewer or the computer-use tools read, with input from a pipe | first slice working (see Desktop): windows, child windows, message loop, timers, painting with solid pens and brushes, font files drawn by pkgs/font and one built-in face, the controls and dialogs listed under Desktop, message boxes, memory contexts with bitmaps |
 
 ## Environments
 
@@ -129,7 +129,7 @@ Dialogs come from templates too: `DialogBoxParam`, `CreateDialogParam` and their
 forms read both template layouts, from memory or from the `RT_DIALOG` resources of the
 program or of a loaded DLL file. A modal dialog disables its owner and runs its own message
 loop; `EndDialog` ends it. One dialog unit is 2 pixels each way whatever font the template
-names, because there is one font. A template with a menu, a window class of its own, a child
+names, because controls are drawn in the built-in face. A template with a menu, a window class of its own, a child
 dialog (`DS_CONTROL`), an icon or bitmap control, or creation data ends the run by name.
 
 Resources of the program and of DLL files are read with `FindResource`, `LoadResource`,
@@ -184,8 +184,23 @@ What differs from Windows on purpose or for now:
   here. Only the program itself can look at its desktop: a second process gets its own.
 - `GetKeyState` and the Shift, Ctrl and Caps Lock state behind `WM_CHAR` follow the key messages
   as they are read, as on Windows; `GetAsyncKeyState` follows the input.
-- All text is drawn in one built-in 5x7 font at whole multiples (`CreateFont` picks the multiple
-  from the height); a character outside ASCII is drawn as a box. Text measures accordingly.
+- Fonts are the font files of the environment's `C:\Windows\Fonts` (TrueType and OpenType,
+  collections too), read and drawn by pkgs/font. `CreateFont` takes the face of the family asked
+  for, nearest in weight and with the asked slant; for a family that is not there it takes a
+  fixed-pitch face when one was asked for and there is one, else any face, and `GetTextFace`
+  names what was taken (Windows substitutes too, by a scoring of its own). A negative height is
+  the em height in pixels, a positive one the cell height. Nothing is hinted and advances are
+  the scaled table values, so a width can be a pixel off what Windows gives a hinted face; bold,
+  italic and underline are not made up for a face that lacks them. `GetGlyphOutline` gives
+  metrics, a 1-bit bitmap or coverage in 5, 17 or 65 levels with the identity matrix; the
+  outline formats end the run by name. `GetFontData` reads a table or the whole file.
+- With no font file, and for a font asked for without a family or a fixed pitch, and in every
+  built-in control, menu and caption, text is drawn in one built-in 5x7 face ("System") at whole
+  multiples; a character outside ASCII is drawn as a box. That face has no outlines, as a
+  Windows raster font has none. A host directory of fonts can be mounted:
+  `--mount 'C:\Windows\Fonts=/usr/share/fonts/truetype/dejavu'`.
+- `StretchDIBits` and `SetDIBitsToDevice` copy 32-bit pixels one to one; stretching, a band of
+  scan lines and other depths end the run by name.
 - An invalid area is always the whole client area, and `WM_PAINT` clips to it.
 - `WM_SIZE` and `WM_MOVE` of a top-level window arrive when it is first shown; there are no
   `WM_NCCALCSIZE`, `WM_GETMINMAXINFO`, `WM_WINDOWPOSCHANGED`, `WM_NCHITTEST` or `WM_SETCURSOR`
@@ -269,7 +284,11 @@ These are the places where a pass here can still fail on Windows, or the reverse
   is not enforced, and message mode ends the run.
 - A pseudo console is a host pty: its output pipe carries the program's bytes after the
   terminal line discipline, not the escape sequences Windows renders them into, and ^Z at the
-  start of a line ends the input at once.
+  start of a line ends the input at once. It never asks its terminal for win32-input-mode
+  (`PSEUDOCONSOLE_WIN32_INPUT_MODE` is accepted and the terminal goes on sending ordinary
+  terminal input); `PSEUDOCONSOLE_INHERIT_CURSOR` ends the run by name.
+- There is no console driver: `\Device\ConDrv` cannot be opened, so a program that is its own
+  console host gets an error there.
 - COM is in-process only and has one class, `CUIAutomation` (see Desktop); any other class ends
   the run by name.
 
@@ -279,7 +298,7 @@ What was tried, and what each still needs (December 2026):
 
 | Program | Runs | Still missing |
 |---|---|---|
-| minicon 0.2.26 (Rust, release build) | `--version`, `--help`, `--status`; the window opens with its title and takes the message loop | its text: glyph outlines of a TrueType face (`GetGlyphOutlineW`, `GetFontData`) or DirectWrite; then its console backend |
+| minicon 0.2.26 (Rust, release build) | `--version`, `--help`, `--status`; with `--feature conpty` a working terminal: its window and text are drawn from a font file of the environment (DejaVu Sans Mono in the trial), keys typed through `--input` reach the built-in `cmd` and its output comes back | its default backend, where minicon is its own console host and serves `\Device\ConDrv` requests: the console driver is not here, so the tab shows "cannot start"; the console-agent backend needs `FreeConsole`, `NtWriteFile` and a console screen buffer to read back |
 | cxsh.exe, typed at on a terminal | commands, pipes, background jobs, exit status, `cmd /c` | Ctrl+C on a foreground program: cxsh leaves processed input on while it passes keys through, so the console gives the event to cxsh and the byte never reaches the pseudo console (with that bit cleared in cxsh the program ends, here) |
 | Lua 5.4 built with mingw-w64 | no | the C runtime `msvcrt.dll`: 83 functions (stdio streams, formatted output, character classes, maths, time, `setjmp`) |
 
