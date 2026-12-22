@@ -36,7 +36,7 @@ The yardstick is the list of checks that pass on the native Windows CI job for t
 | Layer | What | State |
 |---|---|---|
 | 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, unhandled filter), processes, jobs, handles | working |
-| 2 environment | the system DLL functions written in cx (277 so far: kernel32, UCRT, ws2_32, a few of ntdll, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
+| 2 environment | the system DLL functions written in cx (289 so far: kernel32, UCRT, ws2_32, parts of ntdll and advapi32, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
 | 3 desktop | windows, drawing and input rendered to a cxemu framebuffer so the computer-use tools drive it | planned (cxemu PRD section 5b) |
 
 ## Environments
@@ -46,9 +46,15 @@ Without `--root`, drive C: is the host's root directory: quick, but the program 
 
 With `--root DIR`, C: is `DIR`, an environment that holds only what a Windows system would:
 `C:\Windows\System32`, `C:\Users\cx` with its temp directory, `C:\cx\bin` for tools. Host
-directories are attached with `--mount 'C:\path=/host/dir'`; `Z:` is the whole host. `PATH`,
-`TEMP`, `USERPROFILE` are the environment's own and host-only variables (`HOME`, `TMPDIR`,
-`SHELL` ...) are not passed in. An environment is a plain directory: copy it to fork it.
+directories are attached with `--mount 'C:\path=/host/dir'`, once per mount (split at the first
+`=/`, so either side may contain `;`); `Z:` is the whole host. `PATH`, `TEMP`, `USERPROFILE` are
+the environment's own and host-only variables (`HOME`, `TMPDIR`, `SHELL` ...) are not passed in.
+An environment is a plain directory: copy it to fork it.
+
+`--env clean` passes no host variable at all: the program starts with the variables every
+Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use it when the
+host's variables must not leak into what runs inside (an agent's sandbox). `--env host` is the
+default described above. A library user calls `w3_mount`, `w3_env_mode` and `w3_env_put`.
 
 `cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `mklink`, `cd`,
 `ping` as a delay, and starting programs).
@@ -69,8 +75,15 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - File names: case is ignored for ASCII letters only. Share modes are not enforced. A file that
   is open can be deleted or renamed.
 - Byte-range locks are advisory (Windows refuses reads and writes of a locked range).
-- Security descriptors passed to create calls are ignored; `CreateSymbolicLink` never needs a
-  privilege. Process tokens are not implemented (`OpenProcessToken` ends the run).
+- Security is the host's, shown in Windows terms. The user's SID is made from the host user id,
+  root's access shows as SYSTEM, and a file's owner and access list are made from its owner,
+  group and mode bits (`GetSecurityInfo`). A descriptor given to `CreateDirectory` becomes mode
+  bits; one that mode bits cannot express (a deny entry, an unknown account) ends the run.
+  Descriptors given to other create calls are ignored. A token answers only its user and
+  elevation; there are no privileges, and `CreateSymbolicLink` never needs one.
+- `NtOpenFile`, `NtCreateFile` and `NtSetInformationFile` (rename, delete) work relative to a
+  directory handle, by name: between the lookup and the open the host path can be swapped, which
+  the handle-relative calls on Windows rule out.
 - A foreign process opened by id reports exit code 0 once it is gone.
 - A junction or symbolic link is a host symbolic link.
 - The exit code seen by a Linux parent is 8 bits; a Windows parent running here gets all 32.
@@ -107,7 +120,7 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
-unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (182 pass, 6 marked).
+unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (183 pass, 5 marked).
 
 A line of the list may carry a mark after a tab:
 

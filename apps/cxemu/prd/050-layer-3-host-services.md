@@ -21,5 +21,5 @@
   convention, and the Windows functions themselves written in cx (files, processes, memory,
   console, mappings, links, locks, winsock, named pipes with overlapped I/O, pseudo consoles). A call that is not implemented ends the run by name
   with status 125. An environment (`--root DIR`) is a directory that is the program's `C:` drive,
-  with host directories mounted into it. 182 of the 188 checks that pass on the native Windows CI
+  with host directories mounted into it. 183 of the 188 checks that pass on the native Windows CI
   job pass here, the whole list in under a minute (`apps/cx-win32/wincheck`). Plan: section 5b.
