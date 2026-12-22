@@ -1,0 +1,167 @@
+#pragma cx module vballoon
+/* pkgs/vm/vballoon.cx -- virtio memory balloon with free page reporting (vm.vballoon), over vm.virtio.
+ *
+ * Implements: OASIS VIRTIO 1.2 section 5.5 (Traditional Memory Balloon Device): inflateq 0 and
+ * deflateq 1 carry arrays of le32 page frame numbers in 4 KiB units, the config space holds
+ * num_pages (the host's target) and actual (what the guest holds); and VIRTIO_BALLOON_F_REPORTING
+ * (feature bit 5, "free page reporting"): reporting_vq is queue 2 when neither the statistics
+ * queue nor free page hinting is offered, and every buffer on it lists guest-physical ranges the
+ * guest has freed and will not read before it writes them again. Written from the specification;
+ * no QEMU code (cxemu plan 7.5).
+ *
+ * The host gives such a range back by discarding its backing pages (Linux madvise MADV_DONTNEED
+ * on the anonymous guest RAM: the next touch reads zeros and faults in a fresh page), so a guest
+ * that frees memory lowers the resident size of the host process. Only whole host pages inside a
+ * range are discarded. Other hosts count the ranges and discard nothing (vbl_discarded stays 0).
+ *
+ *   void vbl_init(vbl_dev *b)
+ *   void vbl_set_target(vbl_dev *b, long mib)   ask the guest to hold this many MiB (inflate), 0 = none
+ *   long vbl_reported(const vbl_dev *b)         bytes the guest reported free
+ *   long vbl_discarded(const vbl_dev *b)        bytes of those the host really gave back
+ *   long vbl_held(const vbl_dev *b)             bytes the guest holds in the balloon (inflated)
+ */
+#pragma cx use vm.virtio
+#pragma cx use sys.syscall
+#pragma cx use sys.sysinfo
+#pragma cx use mem.heap
+
+enum {
+    VBL_F_REPORTING = 5,
+    VBL_MADV_DONTNEED = 4,
+    VBL_NR_X86_64 = 28,
+    VBL_NR_ARM64 = 233
+};
+
+typedef struct vbl_dev {
+    vio_dev vio;
+    /* saved in snapshots from here */
+    long reported, discarded, held; /* bytes */
+    uint32_t target;                /* num_pages (4 KiB units) */
+    uint32_t actual;                /* as the guest last wrote it */
+} vbl_dev;
+
+static long vbl_nr(void) {
+    const char *os = sy_os_name(), *arch = sy_arch_name();
+    if (!os || os[0] != 'l' || os[1] != 'i' || os[2] != 'n') return -1;
+    if (arch && arch[0] == 'x') return VBL_NR_X86_64;
+    if (arch && arch[0] == 'a' && arch[1] == 'r') return VBL_NR_ARM64;
+    return -1;
+}
+
+/* Give back the whole host pages inside [P, P + N); the bytes released. */
+static long vbl_discard(unsigned char *p, long n) {
+    long nr = vbl_nr(), pg = sy_page_size(), lo, hi;
+    if (nr < 0 || pg <= 0 || !p || n <= 0) return 0;
+    lo = ((long)p + pg - 1) / pg * pg;
+    hi = ((long)p + n) / pg * pg;
+    if (hi <= lo) return 0;
+    if (sy_syscall6(nr, lo, hi - lo, VBL_MADV_DONTNEED, 0, 0) != 0) return 0;
+    return hi - lo;
+}
+
+static void vbl_cfg_set(vbl_dev *b) {
+    unsigned char *c = b->vio.cfg;
+    c[0] = (unsigned char)b->target;
+    c[1] = (unsigned char)(b->target >> 8);
+    c[2] = (unsigned char)(b->target >> 16);
+    c[3] = (unsigned char)(b->target >> 24);
+    c[4] = (unsigned char)b->actual;
+    c[5] = (unsigned char)(b->actual >> 8);
+    c[6] = (unsigned char)(b->actual >> 16);
+    c[7] = (unsigned char)(b->actual >> 24);
+}
+
+/* inflate / deflate: the buffer is an array of le32 page frame numbers (4 KiB units) */
+static void vbl_pfns(vbl_dev *b, int q) {
+    vio_dev *d = &b->vio;
+    vio_chain c;
+    while (vio_pop(d, q, &c) > 0) {
+        unsigned char v[4];
+        long off = 0;
+        while (off + 4 <= c.rd_len && vio_chain_read(&c, off, v, 4) == 4) {
+            uint64_t pfn = (uint64_t)v[0] | ((uint64_t)v[1] << 8) | ((uint64_t)v[2] << 16) | ((uint64_t)v[3] << 24);
+            unsigned char *p = d->mem(d->ud, pfn << 12, 4096);
+            if (q == 0) {
+                b->held += 4096;
+                if (p) b->discarded += vbl_discard(p, 4096);
+            } else if (b->held >= 4096) {
+                b->held -= 4096;
+            }
+            off += 4;
+        }
+        vio_push(d, q, &c, 0);
+    }
+}
+
+static void vbl_notify(vio_dev *d, int q) {
+    vbl_dev *b = (vbl_dev *)d->state;
+    vio_chain c;
+    if (q == 0 || q == 1) {
+        vbl_pfns(b, q);
+    } else if (q == 2) {
+        while (vio_pop(d, 2, &c) > 0) {
+            int i;
+            for (i = 0; i < c.n; i++) {
+                b->reported += c.s[i].len;
+                b->discarded += vbl_discard(c.s[i].p, (long)c.s[i].len);
+            }
+            vio_push(d, 2, &c, 0);
+        }
+    }
+}
+
+static void vbl_cfg_write(vio_dev *d, uint32_t off, uint32_t v, int size) {
+    vbl_dev *b = (vbl_dev *)d->state;
+    if (off == 4 && size == 4) {
+        b->actual = v;
+        vbl_cfg_set(b);
+    }
+}
+
+static void vbl_reset(vio_dev *d) {
+    vbl_dev *b = (vbl_dev *)d->state;
+    b->held = 0;
+    b->actual = 0;
+    vbl_cfg_set(b);
+}
+
+static long vbl_save(vio_dev *d, unsigned char *dst, long cap) {
+    vbl_dev *b = (vbl_dev *)d->state;
+    long n = (long)((char *)(b + 1) - (char *)&b->reported);
+    if (dst && cap >= n) memcpy(dst, &b->reported, (size_t)n);
+    return n;
+}
+
+static int vbl_load(vio_dev *d, const unsigned char *p, long n) {
+    vbl_dev *b = (vbl_dev *)d->state;
+    long want = (long)((char *)(b + 1) - (char *)&b->reported);
+    if (n != want) return -EBADMSG;
+    memcpy(&b->reported, p, (size_t)n);
+    vbl_cfg_set(b);
+    return 0;
+}
+
+void vbl_init(vbl_dev *b) {
+    memset(b, 0, sizeof *b);
+    vio_init(&b->vio, 5, 3, 1ULL << VBL_F_REPORTING);
+    b->vio.cfg_n = 16; /* num_pages, actual, free_page_hint_cmd_id, poison_val */
+    b->vio.state = b;
+    b->vio.notify = vbl_notify;
+    b->vio.cfg_write = vbl_cfg_write;
+    b->vio.on_reset = vbl_reset;
+    b->vio.save = vbl_save;
+    b->vio.load = vbl_load;
+    vbl_cfg_set(b);
+}
+
+void vbl_set_target(vbl_dev *b, long mib) {
+    uint32_t pages = mib > 0 ? (uint32_t)(mib << 8) : 0;
+    if (pages == b->target) return;
+    b->target = pages;
+    vbl_cfg_set(b);
+    vio_config_changed(&b->vio);
+}
+
+long vbl_reported(const vbl_dev *b) { return b ? b->reported : 0; }
+long vbl_discarded(const vbl_dev *b) { return b ? b->discarded : 0; }
+long vbl_held(const vbl_dev *b) { return b ? b->held : 0; }
