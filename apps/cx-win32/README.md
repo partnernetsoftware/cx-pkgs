@@ -287,8 +287,18 @@ These are the places where a pass here can still fail on Windows, or the reverse
   start of a line ends the input at once. It never asks its terminal for win32-input-mode
   (`PSEUDOCONSOLE_WIN32_INPUT_MODE` is accepted and the terminal goes on sending ordinary
   terminal input); `PSEUDOCONSOLE_INHERIT_CURSOR` ends the run by name.
-- There is no console driver: `\Device\ConDrv` cannot be opened, so a program that is its own
-  console host gets an error there.
+- The console driver (`\Device\ConDrv`) is a bridge, not a console: a program that is its own
+  console host opens `\Device\ConDrv\Server` and `\Reference`, starts a child with the
+  reference in `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`, and then gets the requests a real client
+  would cause: one connection, the mode and code page calls, a screen buffer size query four
+  times a second (its answer becomes the terminal's size), a raw write for each run of bytes
+  the child prints and one raw read that is always open (its answer is typed into the child's
+  terminal). The child still talks to a host terminal, as under a pseudo console, so the host
+  sees no console API calls other than those, no key records, and one connection for the whole
+  process tree. `ConsoleControl` end task delivers Ctrl+C or Ctrl+Break to a child of the
+  caller; other commands, other names under the server and control codes other than set server
+  information, read request, read input, write output and complete end the run by name.
+- The built-in `cmd` stays at its prompt after Ctrl+C and drops the line being typed.
 - COM is in-process only and has one class, `CUIAutomation` (see Desktop); any other class ends
   the run by name.
 
@@ -298,7 +308,7 @@ What was tried, and what each still needs (December 2026):
 
 | Program | Runs | Still missing |
 |---|---|---|
-| minicon 0.2.26 (Rust, release build) | `--version`, `--help`, `--status`; with `--feature conpty` a working terminal: its window and text are drawn from a font file of the environment (DejaVu Sans Mono in the trial), keys typed through `--input` reach the built-in `cmd` and its output comes back | its default backend, where minicon is its own console host and serves `\Device\ConDrv` requests: the console driver is not here, so the tab shows "cannot start"; the console-agent backend needs `FreeConsole`, `NtWriteFile` and a console screen buffer to read back |
+| minicon 0.2.26 (Rust, release build) | `--version`, `--help`, `--status`; a working terminal with its default backend (its own console host over the console driver) and with `--feature conpty`: its window and text are drawn from a font file of the environment (DejaVu Sans Mono in the trial), keys typed through `--input` reach the built-in `cmd` and its output comes back | the console-agent backend needs `FreeConsole`, `NtWriteFile` and a console screen buffer to read back |
 | cxsh.exe, typed at on a terminal | commands, pipes, background jobs, exit status, `cmd /c` | Ctrl+C on a foreground program: cxsh leaves processed input on while it passes keys through, so the console gives the event to cxsh and the byte never reaches the pseudo console (with that bit cleared in cxsh the program ends, here) |
 | Lua 5.4 built with mingw-w64 | no | the C runtime `msvcrt.dll`: 83 functions (stdio streams, formatted output, character classes, maths, time, `setjmp`) |
 
