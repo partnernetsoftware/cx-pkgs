@@ -37,6 +37,10 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    `ci.yml` on `main` is the exception: pushes to main share one group without cancelling, so a
    run that has started finishes and, of the runs waiting behind it, only the newest is kept
    (the other merges' commits are covered by the newest run, which tests the state they led to).
+   A pull request that changes only documentation (markdown outside tests, fixtures, facts and
+   skills, and `docs/`) runs the static gates and the lnx/x86_64 cell; the other cells are left
+   out of the run (`tools` job, `cells` step), and `ci-ok` still reports. Main and manual runs
+   always run every cell.
 6. A test that fails now and then is fixed, or registered for at most 7 days as a `flaky` row
    in `facts/apps-case-known-break.tsv` with its exact fail form and CI run ids. Timing checks
    use deadlines that only a hang can meet, except where the deadline itself is what is
