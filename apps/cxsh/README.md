@@ -338,3 +338,13 @@ pseudo-terminal and types to it: interactive detection and `-m` by default, `PS1
 returning to the prompt, `^D`, `^Z` with `jobs`/`bg`/`fg` and the terminal's foreground group,
 `kill %1` on a stopped job with `wait %1`, `^C` reaching the job and not the shell, a background
 write stopped by `SIGTTOU` under `stty tostop`, and `-e` ending an interactive shell.
+
+### POSIX path names on Windows (`pkgs/posixns`)
+
+On Windows cxsh installs the posixns mount table on the std path hook: `/tmp` is the temp directory, `/c/x` is
+`C:\x`, `/dev/null` is `NUL`, in every path the shell itself uses (redirections, `cd`, `test`, `source`...). A
+utility started by the shell is a native Windows program and gets Windows paths: an argument that is a mount
+path whose directory exists (`cat /tmp/x`, `ls /c/work`) is passed in its Windows form; `argv[0]`, options,
+anything after `--`, `//host` and `\\?\` forms and names under no mount are passed as written. `CX_POSIXNS=off`
+in the environment of the shell turns the namespace off. `/etc`, `/usr/bin`, mode bits and owners follow in
+later steps (docs/POSIX-PATH-NAMESPACE.md).

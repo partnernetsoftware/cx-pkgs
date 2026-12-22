@@ -19,7 +19,7 @@
 - **Windows user mode** `vm.win32` / `apps/cx-win32` ([#257]): runs Windows x86_64 programs on
   Linux x86_64 with no VM and no boot: PE loader, relocations, import stubs that convert the calling
   convention, and the Windows functions themselves written in cx (files, processes, memory,
-  console, mappings, links, locks, winsock). A call that is not implemented ends the run by name
+  console, mappings, links, locks, winsock, named pipes with overlapped I/O, pseudo consoles). A call that is not implemented ends the run by name
   with status 125. An environment (`--root DIR`) is a directory that is the program's `C:` drive,
-  with host directories mounted into it. 177 of the 188 checks that pass on the native Windows CI
+  with host directories mounted into it. 182 of the 188 checks that pass on the native Windows CI
   job pass here, the whole list in under a minute (`apps/cx-win32/wincheck`). Plan: section 5b.

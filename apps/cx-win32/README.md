@@ -16,7 +16,8 @@ cx-win32 --imports hello.exe                # which imports are answered, which 
 ```
 
 Exit status: the program's (low 8 bits), 2 usage, 125 the program called something that is not
-implemented, 126 the image could not be loaded.
+implemented, 126 the image could not be loaded. A caller that gates on this run treats 125 as
+"needs the native Windows run", never as a pass or as the program's own failure.
 
 ## The rule: never pretend
 
@@ -35,7 +36,7 @@ The yardstick is the list of checks that pass on the native Windows CI job for t
 | Layer | What | State |
 |---|---|---|
 | 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, unhandled filter), processes, jobs, handles | working |
-| 2 environment | the system DLL functions written in cx (264 so far: kernel32, UCRT, ws2_32, a few of ntdll, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
+| 2 environment | the system DLL functions written in cx (277 so far: kernel32, UCRT, ws2_32, a few of ntdll, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
 | 3 desktop | windows, drawing and input rendered to a cxemu framebuffer so the computer-use tools drive it | planned (cxemu PRD section 5b) |
 
 ## Environments
@@ -49,7 +50,7 @@ directories are attached with `--mount 'C:\path=/host/dir'`; `Z:` is the whole h
 `TEMP`, `USERPROFILE` are the environment's own and host-only variables (`HOME`, `TMPDIR`,
 `SHELL` ...) are not passed in. An environment is a plain directory: copy it to fork it.
 
-`cmd.exe` is built in (`/c` with `&`, redirections, `echo`, `exit`, `type`, `mklink`, `cd`,
+`cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `mklink`, `cd`,
 `ping` as a delay, and starting programs).
 
 A file that starts with `#!cx-win32 host /path/tool` is a placeholder: starting it runs that
@@ -74,14 +75,24 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - A junction or symbolic link is a host symbolic link.
 - The exit code seen by a Linux parent is 8 bits; a Windows parent running here gets all 32.
 - Console: no console screen buffer, no Ctrl+C events delivered to handlers; code page 65001.
+  Line input, echo and processed input of `SetConsoleMode` are the host terminal's settings.
 - Sockets: `SO_REUSEADDR` needs the option on both sockets to share a port; a job's process
   memory limit is an address-space limit (stricter than a commit limit).
 - Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
   that keys files by process id can meet a stale one. `wincheck` gives every check its own
   temp directory for this reason.
 - `cmd.exe` is a small subset; pipes, variables and `&&` end the run as unimplemented.
-- Named pipes, overlapped I/O, pseudo consoles, registry, COM, GUI (user32/gdi32): not yet;
-  each ends the run by name.
+- No threads means overlapped I/O is completed inside the waits (`WaitFor*`,
+  `GetOverlappedResult`), not in the background: a program that starts a read and then only
+  spins without waiting never sees it finish. Overlapped I/O works on pipes; on a file it ends
+  the run.
+- Named pipes are byte pipes over host sockets, one name space per environment. A client
+  connects as soon as the pipe exists (never `ERROR_PIPE_BUSY`), the direction of a one-way pipe
+  is not enforced, and message mode ends the run.
+- A pseudo console is a host pty: its output pipe carries the program's bytes after the
+  terminal line discipline, not the escape sequences Windows renders them into, and ^Z at the
+  start of a line ends the input at once.
+- Registry, COM, GUI (user32/gdi32): not yet; each ends the run by name.
 
 ## Checking against native Windows
 
@@ -96,7 +107,7 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
-unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included.
+unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (182 pass, 6 marked).
 
 A line of the list may carry a mark after a tab:
 
