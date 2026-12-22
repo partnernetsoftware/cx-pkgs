@@ -130,7 +130,19 @@ Resources of the program and of DLL files are read with `FindResource`, `LoadRes
 (`CF_UNICODETEXT`, `CF_TEXT`, `CF_OEMTEXT`) for this desktop only, not the host's; any other
 format ends the run by name. `GlobalAlloc` handles are plain addresses.
 
-Alt and a letter underlined in a label does nothing. The other system classes, menus,
+Menus: a window's menu is one row under its caption (never wrapped) and takes that row from the
+client area; popups are windows of the class `#32768` that are never the active window. A menu
+comes from `CreateMenu` and `AppendMenu`, `InsertMenuItem` and the rest of that family, from
+the `RT_MENU` resources (`LoadMenu`, both template layouts) or from the menu a window class
+names. It is used with the mouse, with Alt and an underlined letter, F10, the arrow keys,
+Enter and Esc; `TrackPopupMenu` shows one anywhere. While a menu is open the thread is in
+the menu's own message loop, as on Windows, with `WM_INITMENUPOPUP`, `WM_MENUSELECT`,
+`WM_ENTERMENULOOP` and `WM_EXITMENULOOP` sent and `WM_COMMAND` posted at the end. Keys with
+Alt held arrive as `WM_SYSKEYDOWN` and `WM_SYSCHAR`; Alt+F4 closes. Lines are text: a bitmap,
+an owner-drawn line or a column break ends the run by name. The system menu can be changed
+(`GetSystemMenu`; greying its Close line turns the close box off) but is never shown.
+
+Alt and a letter underlined in a dialog label does nothing. The other system classes,
 minimising, message range filters and sending a message to a window of another thread end
 the run by name. Memory device contexts hold 32-bit bitmaps
 (`CreateCompatibleBitmap`, `CreateDIBSection` top-down or bottom-up); `BitBlt` copies between
