@@ -198,6 +198,8 @@ func main() {
 ```
 
 ## Bitswap 1.2.0
+
+One wantlist for a whole file (`p2pping bsmany IP PORT SEED ROOTCID` against `bsgo serve`): boxo answers all the wants at once, each block on its own stream, so a host must take dozens of concurrent inbound streams (`LPH_MAXS` = 128) and close its side of each one; `check-streams` holds that.
 `p2pping bsserve PORT SEED SIZE CHUNK VER` holds the test file (byte i = (i*7+3) % 251) as a UnixFS DAG and serves it; `p2pping bsfetch IP PORT SEED ROOTCID SIZE`
 fetches it by CID over Bitswap, re-hashing every block, and compares. The go side is `bsgo serve|fetch` below (boxo v0.43.0, which needs Go 1.26; run
 `go mod tidy` after `go get github.com/ipfs/boxo`). Run in both directions with 1 000 000 bytes in 262144-byte chunks (CIDv0, 5 blocks, each larger than

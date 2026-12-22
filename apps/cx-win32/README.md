@@ -67,6 +67,29 @@ default described above. A library user calls `w3_mount`, `w3_env_mode` and `w3_
 `cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `mklink`, `cd`,
 `ping` as a delay, and starting programs).
 
+`where.exe` and `ping.exe` of `System32` are built in too, as programs a script can start by name
+(files that start with `#!cx-win32 builtin NAME`). `where` looks plain names up in the current
+directory and then `PATH`, with `PATHEXT`. `ping` answers for the environment's own loopback
+(`127.0.0.0/8`, `::1`, `localhost`) once a second, with `-n` and `-w`, and ends with
+`STATUS_CONTROL_C_EXIT` on Ctrl+C; nothing here sends ICMP, so any other target ends the run by name.
+
+`schtasks.exe` and `taskkill.exe` are built in as well. `schtasks` keeps a task as a file under
+`C:\Windows\System32\Tasks` that holds its command line: `/Create /SC ONLOGON /TN name /TR command /F`,
+`/Run`, `/End`, `/Delete /F` and `/Query /TN name`. An environment has no logon, so a task runs when
+`/Run` asks: in its own process group, with no console and its standard handles on the null device;
+`/End` ends that group. Other schedules and switches end the run by name. `taskkill /F` with `/IM name`
+or `/PID n` ends processes that another process of the same environment started; the program given to
+`cx-win32` itself is not in its reach. These four arguments are split as `CommandLineToArgvW` splits them.
+A built-in program can also be the program `cx-win32` is given, by its path in `System32`.
+
+Alternate data streams (`file:name`, `file:name:$DATA`) are kept in the host file's extended
+attribute `user.cx.ads.<name>`: a stream follows its file through a rename, goes with it, is
+dropped when the file is overwritten (`CREATE_ALWAYS`, `TRUNCATE_EXISTING`, `_open` with
+`_O_TRUNC`), and no directory listing shows it. `CreateFile`, `_open`, `DeleteFile`, `_unlink`,
+`GetFileAttributes` and `GetFileAttributesEx` take such names; a stream holds up to 64 KiB and is
+stored when its handle closes or the process ends. A host file system without user extended
+attributes ends the run by name, and so does `_stat64` on a stream. `FindFirstStream` is not here.
+
 A file that starts with `#!cx-win32 host /path/tool` is a placeholder: starting it runs that
 host tool, with Windows absolute paths in its arguments translated. `wincheck --mkroot` puts
 such placeholders for `sh`, `cat`, `sleep`, `tar` and the like in `C:\cx\hostbin`, where a
@@ -310,11 +333,35 @@ What was tried, and what each still needs (December 2026):
 |---|---|---|
 | minicon 0.2.26 (Rust, release build) | `--version`, `--help`, `--status`; a working terminal with its default backend (its own console host over the console driver) and with `--feature conpty`: its window and text are drawn from a font file of the environment (DejaVu Sans Mono in the trial), keys typed through `--input` reach the built-in `cmd` and its output comes back | the console-agent backend needs `FreeConsole`, `NtWriteFile` and a console screen buffer to read back |
 | cxsh.exe, typed at on a terminal | commands, pipes, background jobs, exit status, `cmd /c` | Ctrl+C on a foreground program: cxsh leaves processed input on while it passes keys through, so the console gives the event to cxsh and the byte never reaches the pseudo console (with that bit cleared in cxsh the program ends, here) |
-| Lua 5.4 built with mingw-w64 | no | the C runtime `msvcrt.dll`: 83 functions (stdio streams, formatted output, character classes, maths, time, `setjmp`) |
+| Lua 5.4.6 built with mingw-w64 | scripts, files, `pcall` (through `setjmp` / `longjmp`), `io.popen`, `os.date`, exit status | Ctrl+C in the interactive prompt was not tried |
+| bzip2 1.0.8 built with mingw-w64 | compresses and decompresses files and pipes; the output is read by the host's bzip2 | |
+| sqlite3 3.45.1 shell built with mingw-w64 | creates and queries a database file, from a script on standard input and from the command line | `HeapSize` (only with `SQLITE_WIN32_MALLOC`), the interactive line editor was not tried |
 
-The C runtime is the widest gap: every mingw program needs `msvcrt.dll`, every Visual C++
-program built for the shared runtime needs `ucrtbase.dll`, and only what cx's own programs
-call is written so far.
+## The C runtime
+
+`msvcrt.dll` (mingw-w64) and `ucrtbase.dll` / `api-ms-win-crt-*` (Visual C++) are one set of
+functions here, written for this purpose: FILE streams, formatted output, strings and character
+classes, number parsing, maths, time, `qsort` / `bsearch`, `signal`, `system`, `_popen`,
+`_findfirst64`, and the start-up calls of both runtimes. cx's own programs carry their libc and
+use only the descriptor layer underneath.
+
+- Floating arguments and results pass through the call stubs (xmm0-xmm3 in, xmm0 out).
+- `_setjmp` and `longjmp` are machine code the program calls directly; the buffer has the layout
+  of `_JUMP_BUFFER`. `longjmp` does not unwind: the frame argument is stored and not used, so a
+  jump out of a function called back from a function of this file (a `qsort` comparison, a
+  window procedure) leaves that function's state behind.
+- A program that imports `msvcrt.dll` gets its output forms: three exponent digits
+  (`1.5e+010`), `1.#INF`, `1.#QNAN`, `-1.#IND`, pointers as sixteen upper-case digits. Others get
+  the UCRT's (`1.5e+10`, `inf`, `nan`).
+- Known differences: a value that lies exactly between two results is rounded to even, where
+  msvcrt.dll rounds it away from zero (`%.0f` of 2.5 is `2` here, `3` there). Output is never
+  buffered, so a stream written to a pipe or a file appears at once and in the order of the
+  calls, where the C runtime would hold it until the buffer fills or the program ends. Text
+  mode is a property of the descriptor, and the two DLL names share one `_fmode`. One locale,
+  "C"; `setlocale` refuses any other. Local time is UTC and `%Z` is "Coordinated Universal
+  Time". `strftime` knows the C89 conversions. Wide-character output functions (`wprintf`,
+  `fputws`), `scanf` and its family, `HeapSize` and `__C_specific_handler` are not here and end
+  the run by name.
 
 ## The cx release probe
 
@@ -344,7 +391,14 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
-unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (185 pass, 3 marked).
+unimplemented calls they hit. With cx 0.5.149 the 203 checks take under a minute and a half, builds
+included (202 pass on a host with an IPv6 loopback; the marked one refuses to run outside a GitHub
+Windows runner). The list is the first run's 188 plus the 15 that the native cell of a later pull request
+(cx-pkgs run 51111400684) still ran, so a pull request's native win/x86_64 cell is left with the marked line.
+
+A line `#host-needs ipv6-loopback<TAB>PATH` goes with the plain line of a check that can only pass on a
+host with an IPv6 loopback. `wincheck` tries to listen on `::1` first; on a host without one, such a
+check's failure is printed as `WIN32_CHECK HOST ...` and not judged.
 
 A line of the list may carry a mark after a tab:
 
