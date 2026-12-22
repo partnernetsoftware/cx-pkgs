@@ -20,7 +20,8 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   pointer to array, container_of, union and string tails, array parameters; each read and written
   through several access forms). `--c-ref` and `--c-cx` make progfuzz write wrapper scripts that
   compile the case with the reference compiler and with cx and run both. `--skip-refused` counts
-  cx's own refusals (exit 90) separately instead of as findings.
+  cx's own refusals (exit 90) separately instead of as findings; when every case was refused the run
+  prints `PROGFUZZ FAIL` and exits 2, so an empty comparison is never read as clean.
 - `--gen callconv`: the case is a C program whose functions take 1-6 parameters from int, long long,
   unsigned, short, unsigned char, _Bool, float, double and six by-value structs, and return one of
   eight types. Each function is called through a typedef pointer, `(*p)(...)`, a struct member, an
