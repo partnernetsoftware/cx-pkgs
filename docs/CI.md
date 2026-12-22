@@ -41,6 +41,21 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    skills, and `docs/`) runs the static gates and the lnx/x86_64 cell; the other cells are left
    out of the run (`tools` job, `cells` step), and `ci-ok` still reports. Main and manual runs
    always run every cell.
+   The two osx cells of a pull request run only when its change can reach macOS
+   (`tools/check-ci-mac-plan.cx`, rules in `facts/ci-darwin-paths.tsv`): a changed path in the
+   CI workflows, the planner or the floor pin, a path with darwin, osx, macos, apple, xnu or hvf
+   in it, or a diff (12 lines of context) with `__APPLE__`, `darwin`, `osx`, `macOS`, `mach_` or
+   `codesign` in it. Every other change is judged by its own diff, so a module edit does not
+   run macOS because the module has an Apple branch somewhere. Otherwise `ci-ok` prints
+   `LEFT TO MAIN`: the cells did not run and did not pass; the `darwin-fast` job still runs the
+   macOS checks as macOS programs on Linux, and main runs the native cells after the merge. While
+   the newest finished `osx/arm64` cell on main (cancelled, never started and infra failures are
+   not a verdict) is red on a test, a pull request that left macOS to main is red in `ci-ok`
+   until main is fixed or reverted; a pull request whose commit message has the line
+   `CI: native-macos` runs its own macOS cells, which is how the fix or the revert goes through.
+   A red `osx/arm64` cell on main prints the commits since the last green one. Releases and
+   main always run native. If an escape is found (portable code that fails only on macOS), add
+   its path or token to `facts/ci-darwin-paths.tsv` in the fix.
 6. A test that fails now and then is fixed, or registered for at most 7 days as a `flaky` row
    in `facts/apps-case-known-break.tsv` with its exact fail form and CI run ids. Timing checks
    use deadlines that only a hang can meet, except where the deadline itself is what is
