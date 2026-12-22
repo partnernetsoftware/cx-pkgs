@@ -76,6 +76,9 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - Console: no console screen buffer, no Ctrl+C events delivered to handlers; code page 65001.
 - Sockets: `SO_REUSEADDR` needs the option on both sockets to share a port; a job's process
   memory limit is an address-space limit (stricter than a commit limit).
+- Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
+  that keys files by process id can meet a stale one. `wincheck` gives every check its own
+  temp directory for this reason.
 - `cmd.exe` is a small subset; pipes, variables and `&&` end the run as unimplemented.
 - Named pipes, overlapped I/O, pseudo consoles, registry, COM, GUI (user32/gdi32): not yet;
   each ends the run by name.
