@@ -16,6 +16,7 @@ depend on them. Interop target: a stock go-libp2p or rust-libp2p node, run in th
 | `lpnoise` | libp2p-noise: Noise_XX_25519_ChaChaPoly_SHA256 with signed static key payload | reuses crypto x25519, chacha20poly1305, sha256 |
 | `yamux` | yamux muxer | streams, windows, ping, go-away |
 | `maddr` | multiaddr text/binary | ip4 ip6 tcp udp dns p2p ws wss quic-v1 |
+| `ipns` | IPNS records: create, validate (signatureV2 over DAG-CBOR data, expiry, key match) and select (sequence, then validity) | plugs into `kad_t.validate` / `.select` for /ipns/ keys; validated against boxo v0.43 both ways |
 | `kad` | kad-dht: routing table, FIND_NODE, PING, ADD/GET_PROVIDERS, PUT/GET_VALUE, iterative lookup (`kad_lookup`, and `kad_lookup_par` with alpha requests in flight) over /ipfs/kad/1.0.0 | XOR on sha256(peer id), k=20 |
 | `relay` | Circuit relay v2: hop service, reserve/connect clients, stop handler; host tunnels carry the end-to-end noise+yamux | relay enforces the advertised data and time limits; peers authenticate each other end to end, the relay only sees ciphertext |
 | `connmgr` | connection manager: per-peer and total connection limits (least recently used closed first), idle close, protected peers, per-peer dial back-off (1 s doubling to 5 min) | bookkeeping over opaque handles plus an lph helper; real-connection close checked with a forked server |

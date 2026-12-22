@@ -339,6 +339,25 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - The built-in `cmd` stays at its prompt after Ctrl+C and drops the line being typed.
 - COM is in-process only and has one class, `CUIAutomation` (see Desktop); any other class ends
   the run by name.
+- `WSAEventSelect` reports by edges as Windows does (a kind is reported again only after the call
+  that re-enables it), and a wait sleeps on exactly the sockets that can still report. `FD_CLOSE`
+  is reported when the peer has closed and nothing is left to read, not while unread bytes
+  remain. `AI_CANONNAME` returns the name as it was asked for; aliases are not followed.
+  `SIOCATMARK` and `FD_OOB` follow the host's urgent-data state.
+- `CryptProtectMemory` enciphers in place with a stream cipher (ChaCha20) under a key of this
+  process, or, for the cross-process and same-logon kinds, under the environment's session key
+  (`Windows\System32\config\cx-session.key`, made on first use, readable by its owner only).
+  Without an environment those two kinds end the run by name. Equal blocks under one key give
+  equal results, as on Windows; the bytes themselves differ from what Windows would produce.
+- The environment has no security packages: `AcquireCredentialsHandle` answers
+  `SEC_E_SECPKG_NOT_FOUND` for any package, where Windows always has Kerberos, NTLM and
+  Negotiate. `GetUserNameEx` knows only the SAM form (`MACHINE\user`), as on a machine outside a
+  domain.
+- `FindWindow` sees the calling process's own top-level windows only, so a program that looks
+  for another program's window (PuTTY looking for Pageant) is told there is none.
+- `GetThreadPriority` reads back what `SetThreadPriority` stored; the host's scheduling does not
+  change. `GetThreadTimes` answers for the calling thread only; another thread ends the run by
+  name. Memory figures (`GlobalMemoryStatus(Ex)`) are the host's.
 
 ## Programs not built by cx
 
@@ -356,6 +375,8 @@ What was tried, and what each still needs (December 2026):
 | nasm 2.16.01 and ndisasm built with mingw-w64 | of the 219 files in its `test` directory as flat binaries, 179 give output identical to a native Linux build and 40 are refused by both | |
 | the same programs built against the UCRT (`-lucrt`, as Visual C++ programs import it): lua, bzip2, xxd, lz4, zstd, minigzip, figlet, the cJSON test, tcc | the same results as the msvcrt builds | wide formatted output (`__stdio_common_vfwprintf`), `_crt_at_quick_exit` |
 | tcc 0.9.27 built with mingw-w64 | compiles its own runtime library, compiles and links programs, `-run` compiles and runs in memory; programs it links run here | its default image base (see the first known difference above) |
+| PuTTY 0.81 command-line tools built with mingw-w64 (`plink`, `pscp`, `psftp`) against an OpenSSH server on the loopback | `plink` runs commands with their output, standard error and exit code, echoes 3 MB through `cat` unchanged and downloads 20 MB; `pscp` uploads and downloads in both its SCP and SFTP forms and lists directories; `psftp` runs a batch file (`cd`, `ls`, `get`, `put`, `mkdir`, `rename`). Where they could be compared, the results are those of the native Linux build of the same release | serial lines (`SetCommState` and its relatives), GSSAPI (the environment has no security package), Pageant by window message (see `FindWindow` below). `puttygen` is a window program that needs `comdlg32.dll`, which is not here |
+| jq 1.7.1 built with mingw-w64 (no oniguruma) | its own test files give the native Linux build's counts: `jq.test` 472 of 472, `man.test` 222 of 224, `base64.test` 7 of 7, `manonig.test` 1 of 23; `optional.test` 2 of 3, the third uses `%e`, which msvcrt's `strftime` does not have (the test file says so) | the Bessel functions (`_j0`, `_j1`, `_jn`, `_y0`, `_y1`, `_yn`) |
 
 ## The C runtime
 
@@ -390,9 +411,17 @@ name. `SetPriorityClass` keeps the class for `GetPriorityClass` and changes no s
   calls, where the C runtime would hold it until the buffer fills or the program ends. Text
   mode is a property of the descriptor, and the two DLL names share one `_fmode`. One locale,
   "C"; `setlocale` refuses any other. Local time is UTC and `%Z` is "Coordinated Universal
-  Time". `strftime` knows the C89 conversions. Wide-character output functions (`wprintf`,
-  `fputws`), `scanf` and its family, `HeapSize` and `__C_specific_handler` are not here and end
-  the run by name.
+  Time". `strftime` knows the C89 conversions for a program that imports `msvcrt.dll`, as that
+  DLL does, and the C99 ones as well for the UCRT (`%e`, `%F`, `%T`, `%R`, `%D`, `%h`, `%C`,
+  `%r`, `%u`, `%n`, `%t`); the ISO week conversions (`%G`, `%g`, `%V`) end the run by name.
+  Wide character classes (`iswctype` and its relatives) cover U+0000 to U+00FF; a character
+  above that ends the run by name. `_setmode` with `_O_U8TEXT` is accepted for a program that
+  imports `msvcrt.dll` and makes the descriptor a text one for the narrow output functions (LF
+  becomes CR LF, bytes are not converted), which is how jq writes UTF-8 to a pipe or a file;
+  this was taken from that program's documented behaviour and has not been compared with a
+  Windows machine here. `_O_WTEXT`, `_O_U16TEXT`, and any of the three under the UCRT, end the
+  run by name. Wide-character output functions (`wprintf`, `fputws`), the Bessel functions,
+  `HeapSize` and `__C_specific_handler` are not here and end the run by name.
 
 ## The cx release probe
 
