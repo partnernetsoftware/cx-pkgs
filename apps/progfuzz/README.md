@@ -40,8 +40,7 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   unsigned, short, unsigned char, size_t, uint64_t, int, or of another typedef) driven through `w--`,
   `--w`, `w -= 1`, `for (; w; w--)`, `do ... while (--w)` and `T k = w--` in counted loops that also
   stop at 64 steps. On v0.5.147 and v0.5.148 the default x86_64 backend loops or miscounts in 147 of
-  150 cases; v0.5.149 and `--via-tape` report none. The nightly goes red if it finds anything on
-  v0.5.149 or later.
+  150 cases; v0.5.149 and `--via-tape` report none.
 - `--gen variadic`: variadic functions with 1-7 variadic arguments (int, long long, unsigned, double,
   string pointers) behind a fixed lead that is a plain int, a `double` or a by-value struct (16 and
   24 bytes). Each is called directly, through a pointer to a variadic function type and through a
