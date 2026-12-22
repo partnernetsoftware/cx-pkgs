@@ -280,7 +280,7 @@ What was tried, and what each still needs (December 2026):
 | Program | Runs | Still missing |
 |---|---|---|
 | minicon 0.2.26 (Rust, release build) | `--version`, `--help`, `--status`; the window opens with its title and takes the message loop | its text: glyph outlines of a TrueType face (`GetGlyphOutlineW`, `GetFontData`) or DirectWrite; then its console backend |
-| cxsh.exe, typed at on a terminal | commands, pipes, background jobs, exit status, `cmd /c` | Ctrl+C does not end a foreground host tool |
+| cxsh.exe, typed at on a terminal | commands, pipes, background jobs, exit status, `cmd /c` | Ctrl+C on a foreground program: cxsh leaves processed input on while it passes keys through, so the console gives the event to cxsh and the byte never reaches the pseudo console (with that bit cleared in cxsh the program ends, here) |
 | Lua 5.4 built with mingw-w64 | no | the C runtime `msvcrt.dll`: 83 functions (stdio streams, formatted output, character classes, maths, time, `setjmp`) |
 
 The C runtime is the widest gap: every mingw program needs `msvcrt.dll`, every Visual C++
