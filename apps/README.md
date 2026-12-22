@@ -1,0 +1,72 @@
+# apps
+
+Map of the applications in this directory. Each one is written in cx; the folder README (or the
+file named below when there is none) has usage and checks. Reusable libraries live in `pkgs/`,
+not here.
+
+## POSIX command line tools
+
+Written from the text of IEEE Std 1003.1-2024. Each can be installed under the standard name.
+
+| App | What it is |
+| --- | --- |
+| [cxsh](cxsh/README.md) | POSIX shell; runs on Linux, macOS and Windows |
+| [cxbuild](cxbuild/README.md) | `make`, with a GNU make compatibility layer |
+| [cxawk](cxawk/README.md) | `awk` |
+| [cxsed](cxsed/README.md) | `sed` |
+| [cxgrep](cxgrep/README.md) | `grep` |
+| [cxfind](cxfind/README.md) | `find` |
+| [cxsort](cxsort/README.md) | `sort` |
+| [cxdiff](cxdiff/README.md) | `diff` |
+| [cxpax](cxpax/README.md) | `pax`, with a tar front end |
+
+## Network
+
+| App | What it is |
+| --- | --- |
+| [cxserve](cxserve/README.md) | Static-file HTTP/1.1 server with optional TLS 1.3 (Linux x86_64) |
+| [px](px/README.md) | Proxy and port-forwarding tool |
+
+## Data and encryption
+
+| App | What it is |
+| --- | --- |
+| [cxkv](cxkv/README.md) | Command line for the `pkgs/kv` key-value store |
+| [cxvault](cxvault/README.md) | File encryption in the age v1 format |
+
+## Virtual machines and containers
+
+| App | What it is |
+| --- | --- |
+| [cxemu](cxemu/) | Virtual machine monitor: CPU emulation, machines, devices, agent control. Plan and status matrix: `cxemu/prd/` |
+| [cx-ctr](cx-ctr/README.md) | Pulls OCI images and runs them as Linux containers |
+
+## Running other systems' programs on Linux
+
+| App | What it is |
+| --- | --- |
+| [cx-win32](cx-win32/README.md) | Runs Windows x86_64 console programs without a Windows guest |
+| [cx-darwin](cx-darwin/README.md) | Runs programs built for macOS (osx/x86_64, osx/arm64) |
+
+## CI
+
+| App | What it is |
+| --- | --- |
+| [cxq-runner](cxq-runner/README.md) | Host orchestrator for one-job GitHub Actions runners in cxemu VMs |
+| [cxq-check](cxq-check/cxq-check.cx) | Runs a command of your working tree in a Windows guest before pushing (usage in the file header) |
+
+## Testing cx itself
+
+| App | What it is |
+| --- | --- |
+| [progfuzz](progfuzz/README.md) | Differential fuzzer for whole programs against a reference compiler |
+| [toolfuzz](toolfuzz/README.md) | Fuzzer for cxawk, cxsed and cxbuild |
+| [shape-acct](shape-acct/README.md) | Program with the module set of a small bookkeeping web app |
+| [shape-trade](shape-trade/README.md) | Program with the module set of a small market-data client |
+
+## Language tools
+
+| App | What it is |
+| --- | --- |
+| [wasm2cx](wasm2cx/README.md) | Translates a WebAssembly binary into a `.cx` module |
+| [ujs](ujs/README.md) | Standalone research project: a language that compiles to WebAssembly (docs in Chinese) |
