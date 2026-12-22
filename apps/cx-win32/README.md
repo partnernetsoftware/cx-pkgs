@@ -105,7 +105,14 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - A foreign process opened by id reports exit code 0 once it is gone.
 - A junction or symbolic link is a host symbolic link.
 - The exit code seen by a Linux parent is 8 bits; a Windows parent running here gets all 32.
-- Console: no console screen buffer, no Ctrl+C events delivered to handlers; code page 65001.
+- Console: no console screen buffer; code page 65001.
+- Console control events: the host's SIGINT is Ctrl+C, SIGQUIT (Ctrl+\ on a terminal) is Ctrl+Break,
+  SIGTERM and SIGHUP are the close event. Handlers set with `SetConsoleCtrlHandler` run newest first;
+  with none the process ends with 0xC000013A. Windows runs them on a new thread, here they interrupt
+  the program where it is, and while a Windows function is running without waiting they are held until
+  it returns. `GenerateConsoleCtrlEvent` with group 0 reaches the host process group, so every program
+  started from the same shell job, not every program of the console. A process group made with
+  `CREATE_NEW_PROCESS_GROUP` is a host process group and starts with Ctrl+C ignored.
   Line input, echo and processed input of `SetConsoleMode` are the host terminal's settings.
 - Sockets: `SO_REUSEADDR` needs the option on both sockets to share a port; a job's process
   memory limit is an address-space limit (stricter than a commit limit).
