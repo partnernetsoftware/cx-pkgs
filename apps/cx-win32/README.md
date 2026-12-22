@@ -1,0 +1,107 @@
+# cx-win32: Windows programs on Linux without a Windows guest
+
+`cx-win32` loads a Windows x86_64 console program (a PE image) on a Linux x86_64 host and runs
+its code natively. Nothing boots: the program's calls into the system DLLs are answered by the
+`vm.win32` module (`pkgs/vm/win32.cx`), which is written in cx from the public Windows
+documentation. It is the Windows counterpart of `cx-darwin`.
+
+It exists so that a Windows build of a cx program can be checked in seconds on the machine that
+built it, before (not instead of) the run on real Windows.
+
+```
+cx build -b win/x86_64 hello.cx -o hello.exe
+cx-win32 hello.exe a b                      # C: is the host root
+cx-win32 --root ENV --mount 'C:\work=/srv/repo' 'C:\work\hello.exe'
+cx-win32 --imports hello.exe                # which imports are answered, which are not
+```
+
+Exit status: the program's (low 8 bits), 2 usage, 125 the program called something that is not
+implemented, 126 the image could not be loaded.
+
+## The rule: never pretend
+
+A pass here is evidence, not proof. So the layer never answers a call it does not implement:
+
+- an unimplemented function, flag, information class or option ends the run with
+  `cx-win32: unimplemented DLL!Name` (or the argument value) and exit status 125;
+- `W32_UNK=FILE` collects those names, one a line, over a whole test run;
+- `W32_TRACE=1` prints every call with its arguments and result.
+
+The yardstick is the list of checks that pass on the native Windows CI job for the same commit.
+`wincheck` (below) runs exactly those and reports each one that does not pass here.
+
+## Layers
+
+| Layer | What | State |
+|---|---|---|
+| 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, unhandled filter), processes, jobs, handles | working |
+| 2 environment | the system DLL functions written in cx (264 so far: kernel32, UCRT, ws2_32, a few of ntdll, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
+| 3 desktop | windows, drawing and input rendered to a cxemu framebuffer so the computer-use tools drive it | planned (cxemu PRD section 5b) |
+
+## Environments
+
+Without `--root`, drive C: is the host's root directory: quick, but the program sees Linux files
+(`/bin/sh` exists).
+
+With `--root DIR`, C: is `DIR`, an environment that holds only what a Windows system would:
+`C:\Windows\System32`, `C:\Users\cx` with its temp directory, `C:\cx\bin` for tools. Host
+directories are attached with `--mount 'C:\path=/host/dir'`; `Z:` is the whole host. `PATH`,
+`TEMP`, `USERPROFILE` are the environment's own and host-only variables (`HOME`, `TMPDIR`,
+`SHELL` ...) are not passed in. An environment is a plain directory: copy it to fork it.
+
+`cmd.exe` is built in (`/c` with `&`, redirections, `echo`, `exit`, `type`, `mklink`, `cd`,
+`ping` as a delay, and starting programs).
+
+A file that starts with `#!cx-win32 host /path/tool` is a placeholder: starting it runs that
+host tool, with Windows absolute paths in its arguments translated. `wincheck --mkroot` puts
+such placeholders for `sh`, `cat`, `sleep`, `tar` and the like in `C:\cx\hostbin`, where a
+Windows CI runner has the Git for Windows tools. They stand in for those tools; they are not
+Windows programs, and a test of a tool itself must use a real Windows build in `C:\cx\bin`.
+
+## Known differences from Windows
+
+These are the places where a pass here can still fail on Windows, or the reverse.
+
+- Only x86_64 images; no threads yet (`CreateThread` is unimplemented; SRW locks and critical
+  sections are counters; a wait on an event that nothing can set ends the run).
+- No frame-based exception unwinding (`__try`/C++ exceptions); function tables are stored only.
+- File names: case is ignored for ASCII letters only. Share modes are not enforced. A file that
+  is open can be deleted or renamed.
+- Byte-range locks are advisory (Windows refuses reads and writes of a locked range).
+- Security descriptors passed to create calls are ignored; `CreateSymbolicLink` never needs a
+  privilege. Process tokens are not implemented (`OpenProcessToken` ends the run).
+- A foreign process opened by id reports exit code 0 once it is gone.
+- A junction or symbolic link is a host symbolic link.
+- The exit code seen by a Linux parent is 8 bits; a Windows parent running here gets all 32.
+- Console: no console screen buffer, no Ctrl+C events delivered to handlers; code page 65001.
+- Sockets: `SO_REUSEADDR` needs the option on both sockets to share a port; a job's process
+  memory limit is an address-space limit (stricter than a commit limit).
+- `cmd.exe` is a small subset; pipes, variables and `&&` end the run as unimplemented.
+- Named pipes, overlapped I/O, pseudo consoles, registry, COM, GUI (user32/gdi32): not yet;
+  each ends the run by name.
+
+## Checking against native Windows
+
+```
+cx build apps/cx-win32/cx-win32.cx -o cx-win32
+cx build apps/cx-win32/wincheck.cx -o wincheck
+wincheck --mkroot ENV /path/to/cx.com         # environment: C:\cx\bin\cx.exe, host tool placeholders
+CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WORK ./cx-win32
+```
+
+`apps/cx-win32/fixtures/native-pass.txt` lists the checks that pass on the win/x86_64 job of the CI run
+named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
+(the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
+`WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
+unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included.
+
+A line of the list may carry a mark after a tab:
+
+- `known: REASON`: passes on Windows, known not to pass here yet. The run fails when such a
+  check starts to pass, until the mark is removed, so the list cannot go stale.
+- `host: REASON`: the result depends on the Linux host (for example IPv6 loopback). Reported,
+  not judged.
+
+Any other check that does not pass fails the run. `pkgs/vm/check-win32.cx` is the small
+self-test of the layer (fixture built for win/x86_64, both drive layouts, the unimplemented rule).
+Both run in the `win32-user` job of `.github/workflows/vm-kvm.yml`.
