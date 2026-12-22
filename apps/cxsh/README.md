@@ -274,6 +274,16 @@ Known breaks, each with its plan (std or pkgs, base gaps go to the base team):
 | `tilde-user` | a POSIX user database view (`/etc/passwd`, `~root`) |
 | `command-pv-default-path` | a virtual `/usr/bin` namespace so `command -p -v sh` prints an absolute path |
 
+### `^Z` on Windows (plan)
+
+The console sends no signal for `^Z`, and a foreground child shares the console input with the shell, so
+the shell cannot see the key. Plan: in an interactive shell with `set -m`, start a foreground job on its own
+pseudo console (`sy_win_pty_open`, already used by MiniCon) and pump bytes between the real console and the
+pseudo console. The pump sees `0x1A`: it suspends the job (`kill -STOP` path, ntdll), marks it Stopped,
+reports it as on POSIX and gives the prompt back; `fg` and `bg` resume it. The pump and the Stopped report
+are testable with a pseudo console on CI. Work item: cxsh `fg_pump`, after the path namespace ruling (#213)
+because the pump also needs the POSIX device names (`/dev/tty`).
+
 ## Limits
 
 - Parser nesting: 6000 grammar levels (over 1000 nested compound commands); deeper input is refused
