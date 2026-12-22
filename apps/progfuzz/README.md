@@ -11,6 +11,7 @@ progfuzz run --ref EXE --test EXE --dir DIR [--gen sql] [--seed S] [--start K] [
              [--time-ms T] [--keep N]
 progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
 progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags "--via-tape"] [--skip-refused] ...
+progfuzz run --gen variadic --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen callconv --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz locate --c-ref CC --c-cx CX.COM --dir DIR --in CASE.c [--qemu-a64 PATH]
 progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR [--c-flags F]
@@ -34,6 +35,12 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   `--c-flags "-b win/x86_64" --c-run cx-win32` for the Windows calling convention on Linux,
   `--c-flags "-b lnx/arm64" --c-run qemu-aarch64` for arm64. Against v0.5.148 it reports
   wrong values in 99 of 100 cases (default) and 73 (`--via-tape`); v0.5.149 reports none.
+- `--gen variadic`: variadic functions with 1-7 variadic arguments (int, long long, unsigned, double,
+  string pointers) behind a fixed lead that is a plain int, a `double` or a by-value struct (16 and
+  24 bytes). Each is called directly, through a pointer to a variadic function type and through a
+  wrapper that forwards its `va_list` to a helper. On v0.5.148 and v0.5.149 the default x86_64
+  backend reports wrong values when the lead is the 24-byte struct (the second `va_arg` is lost);
+  `--via-tape` and arm64 are clean. The nightly runs it report-only until that is fixed.
 - `locate`: builds one C case with every variant (default, Tape, Tape without the bounds check,
   and arm64 under qemu-user when `--qemu-a64` is given) and prints which layer the pattern of
   failures points to. A pointer for the reader, not a proof.
