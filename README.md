@@ -53,7 +53,7 @@ committed, so pull requests never conflict on it; CI runs the generator on every
 ## Ports (`ports/`) and New Libraries (`pkgs/`)
 
 `ports/` contains `.cx` rewrites of established tools, with documented compatibility
-scope and offline checks. `apps/` is reserved for original applications.
+scope and offline checks. `apps/` is reserved for original applications; see the [apps map](apps/README.md).
 
 | Entry | Description | Verification command (no pipes) |
 |---|---|---|
@@ -250,8 +250,8 @@ written from the standard's text: `cxsh [-efnuvx] [-o option]... [-c string | -s
 with the full grammar, here-documents, every expansion (tilde, parameters, `$( )`, backquotes,
 `$(( ))`, field splitting, pathname expansion), all redirections, the special built-ins and
 `alias cd command echo getopts printf pwd read test type umask unalias wait`. Utilities are
-started with fork and execve, never through another shell. Non-interactive (no job control);
-POSIX systems only. `cxbuild` recipes run under it. See [apps/cxsh/README.md](apps/cxsh/README.md).
+started with fork and execve, never through another shell. Runs on Linux, macOS and Windows (job control is
+the shell's own job table on Windows). `cxbuild` recipes run under it. See [apps/cxsh/README.md](apps/cxsh/README.md).
 Verification: `cx apps/cxsh/tests/check-cxsh.cx --` (offline).
 
 ### toolfuzz app

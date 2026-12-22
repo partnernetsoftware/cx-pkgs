@@ -11,6 +11,7 @@ progfuzz run --ref EXE --test EXE --dir DIR [--gen sql] [--seed S] [--start K] [
              [--time-ms T] [--keep N]
 progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
 progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags "--via-tape"] [--skip-refused] ...
+progfuzz run --gen callconv --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz locate --c-ref CC --c-cx CX.COM --dir DIR --in CASE.c [--qemu-a64 PATH]
 progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR [--c-flags F]
 ```
@@ -20,6 +21,18 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   through several access forms). `--c-ref` and `--c-cx` make progfuzz write wrapper scripts that
   compile the case with the reference compiler and with cx and run both. `--skip-refused` counts
   cx's own refusals (exit 90) separately instead of as findings.
+- `--gen callconv`: the case is a C program whose functions take 1-6 parameters from int, long long,
+  unsigned, short, unsigned char, _Bool, float, double and six by-value structs, and return one of
+  eight types. Each function is called through a typedef pointer, `(*p)(...)`, a struct member, an
+  array of pointers, a global pointer and as a callback parameter, with arguments of other types
+  (so the call converts), and then directly. It also converts float and double to integers in ten
+  places (assignment, initialisers, compound assignment, `?:`, store through a pointer, return,
+  argument) and prints through printf, fprintf(stdout), snprintf+fputs and fprintf to a file the
+  program opened (padded widths, strings, floats). Values are dyadic and in range, so the
+  reference output is the only valid one. `--c-run RUNNER` puts a prefix before each built program:
+  `--c-flags "-b win/x86_64" --c-run cx-win32` for the Windows calling convention on Linux,
+  `--c-flags "-b lnx/arm64" --c-run qemu-aarch64` for arm64. Against v0.5.148 it reports
+  wrong values in 99 of 100 cases (default) and 73 (`--via-tape`); v0.5.149 reports none.
 - `locate`: builds one C case with every variant (default, Tape, Tape without the bounds check,
   and arm64 under qemu-user when `--qemu-a64` is given) and prints which layer the pattern of
   failures points to. A pointer for the reader, not a proof.
