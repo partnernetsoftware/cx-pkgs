@@ -16,4 +16,4 @@
 - `winimg` (`apps/cxemu/winimg`, main): offline-built minimal Windows images from evaluation ISOs;
   disks published privately in `cxq-images`.
 - `cx-darwin` (layer 3, [#64]).
-- `cx-win32` and its list runner `wincheck` (layer 3, [#PRNUM]).
+- `cx-win32` and its list runner `wincheck` (layer 3, [#257]).

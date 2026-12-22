@@ -16,7 +16,7 @@
   `svc #0x80` to `brk`; osx/arm64 on x86_64 hosts runs on the `vm.a64` soft CPU in user mode
   (flat guest = host addresses, svc to a VBAR stub, on the `vm.a64bt` block translator ([#94]): 175/187 checks in CI
   and a 30M-iteration loop in 0.5 s instead of 118 s; set `XNU_NOBT=1` for the interpreter). Cheaper than plan V5 (tape-based xlate).
-- **Windows user mode** `vm.win32` / `apps/cx-win32` ([#PRNUM]): runs Windows x86_64 programs on
+- **Windows user mode** `vm.win32` / `apps/cx-win32` ([#257]): runs Windows x86_64 programs on
   Linux x86_64 with no VM and no boot: PE loader, relocations, import stubs that convert the calling
   convention, and the Windows functions themselves written in cx (files, processes, memory,
   console, mappings, links, locks, winsock). A call that is not implemented ends the run by name

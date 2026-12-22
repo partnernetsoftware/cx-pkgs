@@ -42,5 +42,6 @@
 [#109]: https://github.com/partnernetsoftware/cx-pkgs/pull/109
 [#110]: https://github.com/partnernetsoftware/cx-pkgs/pull/110
 [#85]: https://github.com/partnernetsoftware/cx-pkgs/pull/85
+[#257]: https://github.com/partnernetsoftware/cx-pkgs/pull/257
 
 _Last verified against `main` and the open PRs: 2026-12-18._
