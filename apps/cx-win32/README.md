@@ -104,7 +104,8 @@ program's own and these system ones:
 - `STATIC`: text.
 - `EDIT`: one line or, with `ES_MULTILINE`, several (kept as CR LF, not wrapped); a caret and a
   selection, the line and selection messages, a text limit, password and digits-only fields.
-  There is no clipboard and no undo: those messages end the run by name.
+  `WM_COPY`, `WM_CUT`, `WM_PASTE` and Ctrl+C, X, V, A work on the clipboard. There is no undo: that
+  message ends the run by name.
 - `LISTBOX`: one column of text, one selection, sorted or not, item data, find and select by
   text, mouse, arrow keys and wheel. No scroll bar is drawn. Multiple selection, owner drawing
   and columns end the run by name.
@@ -115,9 +116,23 @@ program's own and these system ones:
 A window that handles dialog keys itself gets them from `IsDialogMessage`: Tab and Shift+Tab
 over the `WS_TABSTOP` controls, Enter to the default button, Esc to the cancel button, arrow
 keys within a group. `EnableWindow` greys a control and keeps the mouse and Tab off it.
-Dialogs from templates (`DialogBox`, `CreateDialog`), accelerator letters, the other system
-classes, menus, minimising, message range filters and
-sending a message to a window of another thread. Memory device contexts hold 32-bit bitmaps
+
+Dialogs come from templates too: `DialogBoxParam`, `CreateDialogParam` and their `Indirect`
+forms read both template layouts, from memory or from the `RT_DIALOG` resources of the
+program or of a loaded DLL file. A modal dialog disables its owner and runs its own message
+loop; `EndDialog` ends it. One dialog unit is 2 pixels each way whatever font the template
+names, because there is one font. A template with a menu, a window class of its own, a child
+dialog (`DS_CONTROL`), an icon or bitmap control, or creation data ends the run by name.
+
+Resources of the program and of DLL files are read with `FindResource`, `LoadResource`,
+`SizeofResource` and `LoadString`. `LoadAccelerators`, `CreateAcceleratorTable` and
+`TranslateAccelerator` turn keys into `WM_COMMAND`. The clipboard holds text
+(`CF_UNICODETEXT`, `CF_TEXT`, `CF_OEMTEXT`) for this desktop only, not the host's; any other
+format ends the run by name. `GlobalAlloc` handles are plain addresses.
+
+Alt and a letter underlined in a label does nothing. The other system classes, menus,
+minimising, message range filters and sending a message to a window of another thread end
+the run by name. Memory device contexts hold 32-bit bitmaps
 (`CreateCompatibleBitmap`, `CreateDIBSection` top-down or bottom-up); `BitBlt` copies between
 any two pictures, the screen included, so a program can capture the desktop it runs on. Other
 drawing on a bottom-up bitmap, other bitmap formats and other raster operations end the run by name.
