@@ -26,7 +26,15 @@ A pass here is evidence, not proof. So the layer never answers a call it does no
 - an unimplemented function, flag, information class or option ends the run with
   `cx-win32: unimplemented DLL!Name` (or the argument value) and exit status 125;
 - `W32_UNK=FILE` collects those names, one a line, over a whole test run;
-- `W32_TRACE=1` prints every call with its arguments and result.
+- `W32_TRACE=1` prints every call with its arguments and result;
+- `W32_SURVEY=1` is for finding out what a new program needs: an unimplemented function is
+  named, fails with error 120 and the run goes on to the next one. The result of such a run
+  means nothing: it ends with status 125 however the program ended, unless it crashes first.
+
+A system DLL is known by name only when at least one of its functions is written here.
+`LoadLibrary` of any other fails with error 126, as on a Windows that lacks it (minicon looks
+for `dwrite.dll` this way and goes on without it); a program that imports one does not start.
+Functions imported by number are bound for `ws2_32` and `oleaut32`, whose numbers are fixed.
 
 The yardstick is the list of checks that pass on the native Windows CI job for the same commit.
 `wincheck` (below) runs exactly those and reports each one that does not pass here.
@@ -204,7 +212,9 @@ These are the places where a pass here can still fail on Windows, or the reverse
   range Windows uses, never at its preferred one; `W32_NOASLR=1` turns that off.
 - DLL files load (`LoadLibrary`, or imported by the program or by another DLL): looked up
   beside the program, in the current directory, then on `PATH`; relocated, imports bound, the
-  entry point called for process attach and for each thread's start and end. Not done: static TLS in a DLL, loading as a data file, delay loading, SxS
+  entry point called for process attach and for each thread's start and end. Static thread-local storage works for the program and for DLLs, also
+  ones loaded while threads run; its callbacks run at load and at each thread's start and end,
+  not as the process ends. Not done: loading as a data file, delay loading, SxS
   manifests, `SetDllDirectory`, and the system directories in the search order. The DLLs of
   the system itself are never files: their functions are the ones written here.
 - Only x86_64 images.
@@ -216,7 +226,8 @@ These are the places where a pass here can still fail on Windows, or the reverse
   fair. With one thread, a wait that nothing can end stops the run with a message instead of
   hanging. Not done: `SuspendThread`, `TerminateThread`, thread priorities, APCs, thread pools,
   fibers (`FlsAlloc` slots exist, their callbacks run at thread end), named mutexes, semaphores
-  and events, static TLS.
+  and events. Waitable timers exist (no completion routine). An alertable wait is a plain wait,
+  since nothing queues an APC.
 - No frame-based exception unwinding (`__try`/C++ exceptions); function tables are stored only.
 - File names: case is ignored for ASCII letters only. Share modes are not enforced. A file that
   is open can be deleted or renamed.
@@ -262,6 +273,20 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - COM is in-process only and has one class, `CUIAutomation` (see Desktop); any other class ends
   the run by name.
 
+## Programs not built by cx
+
+What was tried, and what each still needs (December 2026):
+
+| Program | Runs | Still missing |
+|---|---|---|
+| minicon 0.2.26 (Rust, release build) | `--version`, `--help`, `--status`; the window opens with its title and takes the message loop | its text: glyph outlines of a TrueType face (`GetGlyphOutlineW`, `GetFontData`) or DirectWrite; then its console backend |
+| cxsh.exe, typed at on a terminal | commands, pipes, background jobs, exit status, `cmd /c` | Ctrl+C on a foreground program: cxsh leaves processed input on while it passes keys through, so the console gives the event to cxsh and the byte never reaches the pseudo console (with that bit cleared in cxsh the program ends, here) |
+| Lua 5.4 built with mingw-w64 | no | the C runtime `msvcrt.dll`: 83 functions (stdio streams, formatted output, character classes, maths, time, `setjmp`) |
+
+The C runtime is the widest gap: every mingw program needs `msvcrt.dll`, every Visual C++
+program built for the shared runtime needs `ucrtbase.dll`, and only what cx's own programs
+call is written so far.
+
 ## The cx release probe
 
 The cx repository checks a release candidate on a Windows runner with `tools/ci-ape-matrix-win.cx`
@@ -290,7 +315,7 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
-unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (186 pass, 2 marked).
+unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (185 pass, 3 marked).
 
 A line of the list may carry a mark after a tab:
 
