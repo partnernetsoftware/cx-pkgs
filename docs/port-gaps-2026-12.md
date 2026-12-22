@@ -22,6 +22,8 @@ the temporary workaround that lives in the port today.
 | STACK-GATE-AGGREGATE | `check-port-stack` rejects a single local array over 32768 bytes but not an aggregate frame | the hex-bytes check held 8K+16K+16K+12K locals; its win/arm64 run faulted with -1073741795 until the buffers became static | tooling |
 | HARNESS-STDIN-LARGE | `ph_run` fills the stdin pipe before the child runs, so a fixture larger than the pipe capacity deadlocks | zstd moved its 1.5 MiB stdin cases to file inputs | tooling |
 | HOST-TOOL-IN-CHECK | checks cannot depend on host tools such as `xz -t` or `zstd`; native runners do not have them | xz removed the host `xz -t` assertion and keeps system interop as local evidence only | tooling |
+| WIN-FIFO | No FIFO on Windows: `sy_mkfifo` is -ENOSYS, so the sha256-manifest "not a regular file: FIFO" case reports UNVERIFIED there | needs a named-pipe backed `sy_mkfifo` (CreateNamedPipeW at a `\\.\pipe\` name plus a directory entry the port's `open` rejects as not regular), or a reparse-point stub; the port itself already refuses non-regular files | std |
+| WIN-SPLIT-WRITES | The Windows process adapter cannot schedule split writes to a child's stdin, so gzip-check's "live short reads" case reports UNVERIFIED | needs `sy_proc_run` to expose a write-then-delay stdin schedule on Windows (a writer thread or overlapped WriteFile with a sleep between chunks); the POSIX adapter does it today | std |
 
 The inline-assembly gap is the load-bearing one for the owner's "asm
 optimization" direction.  Until cx gains inline asm or the assembler covers
