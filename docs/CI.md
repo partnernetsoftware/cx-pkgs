@@ -45,7 +45,7 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    (`tools/check-ci-mac-plan.cx`, rules in `facts/ci-darwin-paths.tsv`): a changed path
    `ci.yml`, the planner or the floor pin (other workflows are judged by their own diff: an edit near a
    macos or osx name asks for macOS, any other does not), a path with darwin, osx, macos, apple, xnu or hvf
-   in it, or a diff (12 lines of context) with `__APPLE__`, `darwin`, `osx`, `macOS`, `mach_` or
+   in it, or a diff (12 lines of context; the changed lines only for the test manifests, so an unchanged osx row beside a new row does not count) with `__APPLE__`, `darwin`, `osx`, `macOS`, `mach_` or
    `codesign` in it. Every other change is judged by its own diff, so a module edit does not
    run macOS because the module has an Apple branch somewhere. Otherwise `ci-ok` prints
    `LEFT TO MAIN`: the cells did not run and did not pass; the `darwin-fast` job still runs the
