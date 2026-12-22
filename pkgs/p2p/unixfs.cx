@@ -5,6 +5,8 @@
  *   ufs_add_file_ex(..., raw_leaves, ...)                   the same with raw leaves (CIDv1 only): leaf blocks are the bytes themselves, codec raw
  *   ufs_add_dir(entries, n, cidver, put, ctx, &root)        a UnixFS directory: flat (links sorted by name) up to 256 KiB of links, a HAMT shard tree beyond (ufs_add_dir_ex sets the threshold)
  *   ufs_cid_text(&node, out, cap)                           CIDv0 "Qm..." or CIDv1 "bafy..." text
+ *   ufs_read_range(root_cid, cidlen, get, ctx, offset, len, sink, sctx)   stream bytes [offset, offset+len) of a file to sink(sctx, p, n) one block piece at a time,
+ *                                  fetching only the blocks that overlap (block sizes skip whole subtrees); count emitted or -errno
  *   ufs_read_file(root_cid, cidlen, get, ctx, out, cap)     walk the DAG through get(ctx, cid, cidlen, &block, &len) and return the bytes
  *   ufs_ls(cid, cidlen, get, ctx, out, max)                 entries of a directory: -ENOTDIR for a file
  *   ufs_resolve(cid, cidlen, "a/b/c", get, ctx, &out_node) follow a path through directories; out_node.cid/cidlen is the target
@@ -101,10 +103,11 @@ long ufs_cid_text(const ufs_node_t *nd, char *out, long cap) {
 
 /* decode a dag-pb node: links (cid and name pointers, sizes) and the UnixFS payload; returns link count or a negative errno */
 typedef struct { const unsigned char *cid; long cidlen; const char *name; long namelen; unsigned long long tsize; } ufs_link_t;
-static unsigned long long g_ufs_hasht, g_ufs_fanout;        /* HAMT shard parameters of the node decoded last (UnixFS Data fields 5 and 6) */
+static unsigned long long g_ufs_hasht, g_ufs_fanout;
+static unsigned long long g_ufs_bs[175]; static int g_ufs_nbs;   /* the blocksizes of the node decoded last (UnixFS Data field 4) */        /* HAMT shard parameters of the node decoded last (UnixFS Data fields 5 and 6) */
 static int ufs_decode(const unsigned char *b, long n, ufs_link_t *lk, int maxl, int *type, const unsigned char **data, long *dlen, unsigned long long *filesize) {
     int f, w, nl = 0; unsigned long long v; const unsigned char *q; long len, u;
-    *data = 0; *dlen = 0; *filesize = 0; *type = -1; g_ufs_hasht = 0; g_ufs_fanout = 0;
+    *data = 0; *dlen = 0; *filesize = 0; *type = -1; g_ufs_hasht = 0; g_ufs_fanout = 0; g_ufs_nbs = 0;
     while ((u = pb_next(b, n, &f, &w, &v, &q, &len)) > 0) {
         b += u; n -= u;
         if (f == 2 && w == 2) {
@@ -126,6 +129,7 @@ static int ufs_decode(const unsigned char *b, long n, ufs_link_t *lk, int maxl, 
                 if (f2 == 1 && w2 == 0) *type = (int)v2;
                 else if (f2 == 2 && w2 == 2) { *data = q2; *dlen = l2; }
                 else if (f2 == 3 && w2 == 0) *filesize = v2;
+                else if (f2 == 4 && w2 == 0) { if (g_ufs_nbs < 175) g_ufs_bs[g_ufs_nbs++] = v2; }
                 else if (f2 == 5 && w2 == 0) g_ufs_hasht = v2;
                 else if (f2 == 6 && w2 == 0) g_ufs_fanout = v2;
             }
@@ -188,6 +192,54 @@ static long ufs_walk(const unsigned char *cid, int cidlen, ufs_get_fn get, void 
 
 long ufs_read_file(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, unsigned char *out, long cap) {
     return ufs_walk(cid, cidlen, get, ctx, out, cap, 0, 0);
+}
+
+
+/* ---------- byte ranges, streamed ---------- */
+typedef int (*ufs_sink_fn)(void *sctx, const unsigned char *p, long n);
+
+/* emit the part of [p, p+n), which sits at absolute offset `at` of the file, that lies inside [from, to) */
+static long ufs_emit_win(unsigned long long at, const unsigned char *p, long n, unsigned long long from, unsigned long long to, ufs_sink_fn sink, void *sctx) {
+    unsigned long long s = at > from ? at : from, e = at + (unsigned long long)n < to ? at + (unsigned long long)n : to;
+    int rc;
+    if (e <= s) return 0;
+    rc = sink(sctx, p + (s - at), (long)(e - s));
+    return rc < 0 ? rc : rc != 0 ? -EIO : (long)(e - s);
+}
+
+/* the node whose content starts at absolute offset `start`: emit what lies in [from, to); children are skipped by their blocksizes, so only overlapping blocks are fetched */
+static long ufs_rng(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, unsigned long long start, unsigned long long from, unsigned long long to, ufs_sink_fn sink, void *sctx, int depth) {
+    const unsigned char *blk, *data; long bn, dlen, got = 0;
+    ufs_link_t lk[UFS_LINKS + 1];
+    unsigned long long fs, bs[UFS_LINKS + 1], pos;
+    int nl, i, type, nbs, rc;
+    if (depth > 8) return -ELOOP;
+    rc = ufs_fetch(cid, cidlen, get, ctx, &blk, &bn);
+    if (rc < 0) return rc;
+    if (ufs_is_raw(cid, cidlen)) return ufs_emit_win(start, blk, bn, from, to, sink, sctx);
+    nl = ufs_decode(blk, bn, lk, UFS_LINKS + 1, &type, &data, &dlen, &fs);
+    if (nl < 0) return nl;
+    if (type == UFS_DIR || type == UFS_HAMT) return -EISDIR;
+    if (nl == 0) return ufs_emit_win(start, data, dlen, from, to, sink, sctx);
+    nbs = g_ufs_nbs;
+    if (nbs != nl) return -EBADMSG;                              /* a node with links must say how long each child is */
+    for (i = 0; i < nbs; i++) bs[i] = g_ufs_bs[i];
+    pos = start;
+    if (dlen > 0) { long k = ufs_emit_win(pos, data, dlen, from, to, sink, sctx); if (k < 0) return k; got += k; pos += (unsigned long long)dlen; }
+    for (i = 0; i < nl && pos < to; i++) {
+        if (pos + bs[i] > from) {
+            long k = ufs_rng(lk[i].cid, (int)lk[i].cidlen, get, ctx, pos, from, to, sink, sctx, depth + 1);
+            if (k < 0) return k;
+            got += k;
+        }
+        pos += bs[i];
+    }
+    return got;
+}
+
+long ufs_read_range(const unsigned char *cid, int cidlen, ufs_get_fn get, void *ctx, unsigned long long offset, unsigned long long len, ufs_sink_fn sink, void *sctx) {
+    if (len == 0) return 0;
+    return ufs_rng(cid, cidlen, get, ctx, 0, offset, offset + len, sink, sctx, 0);
 }
 
 /* ---------- directories ---------- */
