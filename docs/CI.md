@@ -53,6 +53,10 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    not a verdict) is red on a test, a pull request that left macOS to main is red in `ci-ok`
    until main is fixed or reverted; a pull request whose commit message has the line
    `CI: native-macos` runs its own macOS cells, which is how the fix or the revert goes through.
+   A plain row that adds a check for osx (apps manifest, status run, no reason) is not a macOS
+   reason by itself: when the cells are left to main, darwin-fast runs the checks the pull request
+   adds as macOS programs, and a check that fails there turns it red until a commit carries the
+   `CI: native-macos` line.
    A red `osx/arm64` cell on main prints the commits since the last green one. Releases and
    main always run native. If an escape is found (portable code that fails only on macOS), add
    its path or token to `facts/ci-darwin-paths.tsv` in the fix.
