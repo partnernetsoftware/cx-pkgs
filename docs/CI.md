@@ -42,8 +42,9 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    out of the run (`tools` job, `cells` step), and `ci-ok` still reports. Main and manual runs
    always run every cell.
    The two osx cells of a pull request run only when its change can reach macOS
-   (`tools/check-ci-mac-plan.cx`, rules in `facts/ci-darwin-paths.tsv`): a changed path in the
-   CI workflows, the planner or the floor pin, a path with darwin, osx, macos, apple, xnu or hvf
+   (`tools/check-ci-mac-plan.cx`, rules in `facts/ci-darwin-paths.tsv`): a changed path
+   `ci.yml`, the planner or the floor pin (other workflows are judged by their own diff: an edit near a
+   macos or osx name asks for macOS, any other does not), a path with darwin, osx, macos, apple, xnu or hvf
    in it, or a diff (12 lines of context) with `__APPLE__`, `darwin`, `osx`, `macOS`, `mach_` or
    `codesign` in it. Every other change is judged by its own diff, so a module edit does not
    run macOS because the module has an Apple branch somewhere. Otherwise `ci-ok` prints
