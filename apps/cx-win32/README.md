@@ -353,6 +353,7 @@ What was tried, and what each still needs (December 2026):
 | sqlite3 3.45.1 shell built with mingw-w64 | creates and queries a database file, from a script on standard input and from the command line | `HeapSize` (only with `SQLITE_WIN32_MALLOC`), the interactive line editor was not tried |
 | xxd (vim 9.1), minigzip (zlib 1.3), lz4 1.9.4, zstd 1.5.5 built with mingw-w64 | dump and reverse, compress and decompress files (zstd also `-19 --long`, `-l`, `-b`), file times carried over; outputs round-trip byte for byte | zstd was built single-threaded |
 | figlet 2.2.5, the cJSON 1.7.17 test program built with mingw-w64 | output identical to a native Linux build of the same source | |
+| nasm 2.16.01 and ndisasm built with mingw-w64 | of the 219 files in its `test` directory as flat binaries, 179 give output identical to a native Linux build and 40 are refused by both | |
 | tcc 0.9.27 built with mingw-w64 | compiles its own runtime library, compiles and links programs, `-run` compiles and runs in memory; programs it links run here | its default image base (see the first known difference above) |
 
 ## The C runtime
