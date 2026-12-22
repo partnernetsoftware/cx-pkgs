@@ -348,3 +348,8 @@ path whose directory exists (`cat /tmp/x`, `ls /c/work`) is passed in its Window
 anything after `--`, `//host` and `\\?\` forms and names under no mount are passed as written. `CX_POSIXNS=off`
 in the environment of the shell turns the namespace off. `/etc`, `/usr/bin`, mode bits and owners follow in
 later steps (docs/POSIX-PATH-NAMESPACE.md).
+
+`/etc` is a generated directory (`<LOCALAPPDATA>\cx\posix\etc`, rewritten only when its content changes):
+`passwd` has `root` (home `<SystemDrive>\Users\Administrator`, shown as `/c/Users/Administrator`) and the current
+Windows account (uid and gid 1000 until the owner mapping of step 3), `group` has `root` and `users`, `shells`
+lists `/bin/sh`. So `~root`, `grep root /etc/passwd` and `getent`-style scripts see the same file everywhere.
