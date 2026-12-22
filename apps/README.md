@@ -70,3 +70,8 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | --- | --- |
 | [wasm2cx](wasm2cx/README.md) | Translates a WebAssembly binary into a `.cx` module |
 | [ujs](ujs/README.md) | Standalone research project: a language that compiles to WebAssembly (docs in Chinese) |
+
+## Moved out of apps/
+
+Apps that leave this directory for their own public repository get a line here with the link.
+None yet; `cxemu` is planned to become its own repository once its release gates hold.
