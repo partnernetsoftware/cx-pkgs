@@ -332,3 +332,83 @@ func main() {
 	fmt.Println("FETCHED", len(got), "match", ok)
 }
 ```
+
+## Simultaneous connect (2026-12-22)
+
+`p2pping punch LPORT RPORT SEEDBYTE [SECONDS]` dials 127.0.0.1:RPORT from LPORT with `lph_punch(..., initiator=2)`, so the two ends settle
+the Noise roles with `/libp2p/simultaneous-connect`. Against go-libp2p v0.55.0 (reference program below, `sc SEED LISTENPORT REMOTEPORT PEERID`):
+
+```
+./p2pping punch 4411 4412 9 25 &          # prints PEER <id>
+./sc 5 4412 4411 <cx peer id>             # go dials with network.WithSimultaneousConnect, retrying every 10 ms
+```
+
+go listens on 4412, so cx's own dial from 4411 reaches go's listener as an ordinary connection: go answers `na` to the simultaneous-connect
+proposal, cx stays the Noise initiator, and three pings succeed ("conn Inbound" on the go side). The nonce-selection branch (`select:N`,
+`initiator`/`responder`) is exercised only between two cx peers (`check-punch`): on loopback a listener always wins the race against a
+crossing SYN, so go's own simultaneous-open dial is not reproduced here.
+
+Reference program (throwaway, written against the public go-libp2p API; `go mod init sc && go mod tidy && go build -o sc .`):
+
+```go
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/ping"
+	ma "github.com/multiformats/go-multiaddr"
+)
+
+// sc SEED LOCALPORT REMOTEPORT REMOTEPEERID: simultaneous-open dial towards 127.0.0.1:REMOTEPORT from the listening port LOCALPORT
+func main() {
+	seed, _ := strconv.Atoi(os.Args[1])
+	b := make([]byte, 32)
+	for i := range b { b[i] = byte(seed + i) }
+	sk, _ := ed25519Key(b)
+	h, err := libp2p.New(libp2p.Identity(sk), libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/"+os.Args[2]), libp2p.DisableRelay())
+	if err != nil { fmt.Println("ERR new", err); os.Exit(1) }
+	fmt.Println("go peer", h.ID())
+	pid, err := peer.Decode(os.Args[4])
+	if err != nil { fmt.Println("ERR peer", err); os.Exit(1) }
+	addr, _ := ma.NewMultiaddr("/ip4/127.0.0.1/tcp/" + os.Args[3])
+	h.Peerstore().AddAddr(pid, addr, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = network.WithSimultaneousConnect(ctx, true, "cx-interop")
+	for n := 0; len(h.Network().ConnsToPeer(pid)) == 0; n++ {
+		if ctx.Err() != nil { fmt.Println("ERR connect timeout after", n); os.Exit(2) }
+		dctx, dc := context.WithTimeout(ctx, 400*time.Millisecond)
+		h.Network().ClosePeer(pid)
+		h.Connect(dctx, peer.AddrInfo{ID: pid, Addrs: []ma.Multiaddr{addr}})
+		dc()
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, c := range h.Network().ConnsToPeer(pid) { fmt.Println("conn", c.Stat().Direction, c.RemoteMultiaddr()) }
+	ps := ping.Ping(ctx, h, pid)
+	for i := 0; i < 3; i++ { r := <-ps; fmt.Println("ping", r.RTT, r.Error) }
+	fmt.Println("SC_GO_OK")
+}
+```
+
+```go
+package main
+
+import (
+	"crypto/ed25519"
+
+	"github.com/libp2p/go-libp2p/core/crypto"
+)
+
+func ed25519Key(seed []byte) (crypto.PrivKey, error) {
+	k := ed25519.NewKeyFromSeed(seed)
+	return crypto.UnmarshalEd25519PrivateKey(k)
+}
+```

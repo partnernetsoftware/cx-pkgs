@@ -41,7 +41,7 @@ typedef struct lph_conn_s lph_conn_t;
 typedef int (*lph_fn_t)(lph_conn_t *c, int sid, void *ctx);
 
 struct lph_conn_s {
-    int fd, initiator, timeout_ms, closed, goaway;
+    int fd, initiator, timeout_ms, closed, goaway, mss_done;
     lph_conn_t *outer; unsigned osid;                          /* tunnel: this connection rides on stream osid of `outer` (circuit relay) */
     int ws;                                                    /* 0 plain TCP, 1 WebSocket client, 2 WebSocket server */
     unsigned char wire[70000]; long wiren;                     /* WebSocket bytes from the socket, not yet decoded */
@@ -434,6 +434,55 @@ static lph_conn_t *lph_new_conn(int fd, int initiator, const unsigned char seed[
     return c;
 }
 
+/* Role negotiation for a connection made by TCP simultaneous open (libp2p/specs connections/simopen.md): both ends think they
+   dialled. Each sends the multistream header and /libp2p/simultaneous-connect; a peer that answers "na" is an ordinary
+   responder and we stay the initiator. Otherwise both send "select:<random 64-bit>", the higher number becomes the noise
+   initiator ("initiator" sent, "responder" received) and equal numbers fail the connection. Returns 1 initiator, 0 responder. */
+static int lph_sc_roles(lph_conn_t *c, sy_deadline_t d) {
+    unsigned char o[160];
+    char line[160], mine[48];
+    unsigned long long a = 0, b = 0;
+    unsigned char rnd[8];
+    int w, rc, i, got_hdr = 0, got_sc = 0, got_sel = 0;
+    sy_random(rnd, 8);
+    for (i = 0; i < 8; i++) a = (a << 8) | rnd[i];
+    snprintf(mine, sizeof mine, "select:%llu", a);
+    w = lph_mss_put("/multistream/1.0.0", o); w += lph_mss_put("/libp2p/simultaneous-connect", o + w);
+    if ((rc = lph_send_raw(c, o, w)) < 0) return rc;
+    while (!got_sel) {
+        long k = lph_mss_get(c->raw, c->rawn, line, sizeof line);
+        if (k < 0) return -EBADMSG;
+        if (k == 0) { if ((rc = lph_fill(c, c->rawn + 1, d)) < 0) return rc; continue; }
+        lph_eat(c, k);
+        if (!got_hdr) { if (strcmp(line, "/multistream/1.0.0") != 0) return -EBADMSG; got_hdr = 1; }
+        else if (!got_sc) {
+            if (strcmp(line, "na") == 0) { c->mss_done = 1; return 1; }         /* ordinary responder: we are the initiator */
+            if (strcmp(line, "/libp2p/simultaneous-connect") != 0) return -EBADMSG;
+            got_sc = 1;
+            w = lph_mss_put(mine, o);
+            if ((rc = lph_send_raw(c, o, w)) < 0) return rc;
+        } else if (strncmp(line, "select:", 7) == 0) {
+            char *e; b = 0;
+            for (e = line + 7; *e >= '0' && *e <= '9'; e++) b = b * 10 + (unsigned long long)(*e - '0');
+            if (e == line + 7 || *e) return -EBADMSG;
+            got_sel = 1;
+        } else return -EBADMSG;
+    }
+    if (a == b) return -EPROTO;
+    w = lph_mss_put(a > b ? "initiator" : "responder", o);
+    if ((rc = lph_send_raw(c, o, w)) < 0) return rc;
+    for (;;) {                                                     /* the other end's verdict must be the opposite one */
+        long k = lph_mss_get(c->raw, c->rawn, line, sizeof line);
+        if (k < 0) return -EBADMSG;
+        if (k == 0) { if ((rc = lph_fill(c, c->rawn + 1, d)) < 0) return rc; continue; }
+        lph_eat(c, k);
+        if (strcmp(line, a > b ? "responder" : "initiator") != 0) return -EBADMSG;
+        break;
+    }
+    c->mss_done = 1;
+    return a > b ? 1 : 0;
+}
+
 static int lph_handshake(lph_conn_t *c) {
     sy_deadline_t d = sy_deadline_in(c->timeout_ms);
     unsigned char m[600], o[64];
@@ -442,9 +491,9 @@ static int lph_handshake(lph_conn_t *c) {
     int rc, w;
     if (!h) return -ENOMEM;
     if (c->initiator) {
-        w = lph_mss_put("/multistream/1.0.0", o); w += lph_mss_put("/noise", o + w);
+        w = c->mss_done ? 0 : lph_mss_put("/multistream/1.0.0", o); w += lph_mss_put("/noise", o + w);
         if ((rc = lph_send_raw(c, o, w)) < 0) goto out;
-        if ((rc = lph_expect_line(c, 0, "/multistream/1.0.0", d)) < 0) goto out;
+        if (!c->mss_done && (rc = lph_expect_line(c, 0, "/multistream/1.0.0", d)) < 0) goto out;
         if ((rc = lph_expect_line(c, 0, "/noise", d)) < 0) goto out;
         lpn_hs_init(h, 1, c->seed);
         n = lpn_hs_write(h, m, sizeof m); if (n < 0) { rc = (int)n; goto out; }
@@ -565,7 +614,8 @@ int lph_listen_shared(const char *ip, int port) {
 /* Simultaneous-open dial for NAT traversal: both peers call this at the agreed moment (DCUtR SYNC), each from its own shared
    listener port towards the other's observed address, retrying until the NAT lets one SYN through. When both SYNs cross, TCP
    makes one connection with both ends "connecting", so the libp2p roles are fixed by the caller: the DCUtR initiator passes
-   initiator=1 (noise initiator, yamux client), the other side 0. */
+   initiator=1 (noise initiator, yamux client), the other side 0. Pass initiator=2 to let the two ends settle the roles themselves
+   with /libp2p/simultaneous-connect (the form go-libp2p uses), for peers that cannot agree on roles beforehand. */
 lph_conn_t *lph_punch(const char *lip, int lport, const char *ip, int port, const unsigned char seed[32], int timeout_ms, int initiator) {
     sy_addr_t local, remote;
     sy_deadline_t end = sy_deadline_in(timeout_ms);
@@ -581,6 +631,11 @@ lph_conn_t *lph_punch(const char *lip, int lport, const char *ip, int port, cons
     }
     c = lph_new_conn(fd, initiator ? 1 : 0, seed, timeout_ms);
     if (!c) { sy_close(fd); return 0; }
+    if (initiator == 2) {
+        int r = lph_sc_roles(c, sy_deadline_in(timeout_ms));
+        if (r < 0) { lph_last_err = r; sy_close(fd); free(c); return 0; }
+        c->initiator = r; c->next_id = r ? 1 : 2;
+    }
     lph_last_err = lph_handshake(c);
     if (lph_last_err < 0) { sy_close(fd); free(c); return 0; }
     return c;
