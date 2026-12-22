@@ -65,6 +65,16 @@ such placeholders for `sh`, `cat`, `sleep`, `tar` and the like in `C:\cx\hostbin
 Windows CI runner has the Git for Windows tools. They stand in for those tools; they are not
 Windows programs, and a test of a tool itself must use a real Windows build in `C:\cx\bin`.
 
+## Strict mode
+
+`--strict` (first option) or `W32_STRICT=1`: every return from a system function fills what the
+Windows x64 calling convention lets the function change with `0x5a` bytes: `rcx`, `rdx`,
+`r8`-`r11`, `xmm0`-`xmm5`, the 32 bytes of home space, and 4 KiB of stack below the caller. The
+program also starts on a junk-filled stack. The functions here otherwise leave most of these as
+they were, so a program that reads a stale value after a call passes here and fails on Windows;
+in strict mode it fails here too. Child processes inherit the mode. Not covered: the upper half
+of `rax` after a 32-bit result, and flags.
+
 ## Known differences from Windows
 
 These are the places where a pass here can still fail on Windows, or the reverse.
@@ -95,7 +105,14 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - A foreign process opened by id reports exit code 0 once it is gone.
 - A junction or symbolic link is a host symbolic link.
 - The exit code seen by a Linux parent is 8 bits; a Windows parent running here gets all 32.
-- Console: no console screen buffer, no Ctrl+C events delivered to handlers; code page 65001.
+- Console: no console screen buffer; code page 65001.
+- Console control events: the host's SIGINT is Ctrl+C, SIGQUIT (Ctrl+\ on a terminal) is Ctrl+Break,
+  SIGTERM and SIGHUP are the close event. Handlers set with `SetConsoleCtrlHandler` run newest first;
+  with none the process ends with 0xC000013A. Windows runs them on a new thread, here they interrupt
+  the program where it is, and while a Windows function is running without waiting they are held until
+  it returns. `GenerateConsoleCtrlEvent` with group 0 reaches the host process group, so every program
+  started from the same shell job, not every program of the console. A process group made with
+  `CREATE_NEW_PROCESS_GROUP` is a host process group and starts with Ctrl+C ignored.
   Line input, echo and processed input of `SetConsoleMode` are the host terminal's settings.
 - Sockets: `SO_REUSEADDR` needs the option on both sockets to share a port; a job's process
   memory limit is an address-space limit (stricter than a commit limit).
@@ -143,7 +160,7 @@ CX_DRIVER=/path/to/cx.com wincheck apps/cx-win32/fixtures/native-pass.txt ENV WO
 named in its first line. `wincheck` builds each one for win/x86_64, runs it in the environment
 (the tree at `C:\w`, four at a time, 60 s each), and prints `CHECK path rc=N` per check, then
 `WIN32_CHECK total=T pass=P known=K`, the log tails of the ones that did not pass and the
-unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (183 pass, 5 marked).
+unimplemented calls they hit. With cx 0.5.147 the 188 checks take under a minute, builds included (184 pass, 4 marked).
 
 A line of the list may carry a mark after a tab:
 
