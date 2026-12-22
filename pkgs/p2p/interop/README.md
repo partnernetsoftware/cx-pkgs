@@ -582,3 +582,11 @@ func main() {
 	fmt.Println("RESULT", res.Addr, res.Idx, res.Reachability, err)
 }
 ```
+
+
+## IPNS records (boxo v0.43)
+
+`p2pping ipnsmake SEEDBYTE SEQ EOL_UNIX` prints the record (hex) for the fixed value /ipfs/bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy; `p2pping ipnscheck SEEDBYTE HEX NOW_UNIX`
+validates one the way a DHT server would. The go side is `ipnsgo make SEEDBYTE SEQ EOL V1COMPAT` / `ipnsgo check SEEDBYTE HEX 0` (seed[i] = SEEDBYTE + i; Ed25519 key, `ipns.NewRecord(sk, path, seq, eol, 5*time.Minute, ipns.WithV1Compatibility(v1))`,
+`ipns.MarshalRecord`, `ipns.UnmarshalRecord` + `ipns.ValidateWithName(rec, ipns.NameFromPeer(pid))`). Results: both boxo record shapes (v2 only and with the legacy v1 fields) validate here,
+a record made here validates in boxo, and a flipped signature byte is refused by both. The two boxo records are the vectors in `check-ipns`.
