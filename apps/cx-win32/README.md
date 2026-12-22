@@ -96,12 +96,27 @@ unless `--desktop` says otherwise. Two options connect it to the outside:
   standard input.
 
 One process owns a desktop; a child process gets none of it. Top-level windows have a one-pixel
-frame, a caption with the title and a close box, and can be moved by the caption. Classes of
-the program's own, `BUTTON` (push buttons, check boxes with two or three states, radio buttons
-in `WS_GROUP` groups, group boxes), `STATIC` (text), `EDIT` (one line, a caret, no
-selection) and `LISTBOX` (one column of text, one selection, sorted or not, item data, find and
-select by text, mouse, arrow keys and wheel; no scroll bar is drawn) exist; multiple selection,
-owner drawing and columns end the run by name, as do the other system classes, menus, minimising, message range filters and
+frame, a caption with the title and a close box, and can be moved by the caption. The window classes are the
+program's own and these system ones:
+
+- `BUTTON`: push buttons, check boxes with two or three states, radio buttons in `WS_GROUP`
+  groups, group boxes.
+- `STATIC`: text.
+- `EDIT`: one line or, with `ES_MULTILINE`, several (kept as CR LF, not wrapped); a caret and a
+  selection, the line and selection messages, a text limit, password and digits-only fields.
+  There is no clipboard and no undo: those messages end the run by name.
+- `LISTBOX`: one column of text, one selection, sorted or not, item data, find and select by
+  text, mouse, arrow keys and wheel. No scroll bar is drawn. Multiple selection, owner drawing
+  and columns end the run by name.
+- `COMBOBOX`: the drop-down list kind (`CBS_DROPDOWNLIST`). Its list is a top-level window of
+  its own shown under the field, never the active window; a press outside closes it. The kinds
+  with an edit field end the run by name.
+
+A window that handles dialog keys itself gets them from `IsDialogMessage`: Tab and Shift+Tab
+over the `WS_TABSTOP` controls, Enter to the default button, Esc to the cancel button, arrow
+keys within a group. `EnableWindow` greys a control and keeps the mouse and Tab off it.
+Dialogs from templates (`DialogBox`, `CreateDialog`), accelerator letters, the other system
+classes, menus, minimising, message range filters and
 sending a message to a window of another thread. Memory device contexts hold 32-bit bitmaps
 (`CreateCompatibleBitmap`, `CreateDIBSection` top-down or bottom-up); `BitBlt` copies between
 any two pictures, the screen included, so a program can capture the desktop it runs on. Other
@@ -118,7 +133,7 @@ A program can drive and inspect the desktop it runs on, the way a test tool does
   properties (control type, name, class, automation id = the control identifier, bounds, focus,
   process, window handle, runtime id, pattern availability, value); push buttons have the Invoke
   and LegacyIAccessible patterns, check boxes Toggle, radio buttons SelectionItem, edit fields
-  Value, top-level windows Window (`Close`); a list box
+  Value, combo boxes ExpandCollapse and a read-only value, top-level windows Window (`Close`); a list box
 is one List element without item elements. Elements
   of a destroyed window answer `UIA_E_ELEMENTNOTAVAILABLE`. The method tables have the size
   Windows gives them; a method not listed here ends the run by its name, such as
@@ -132,6 +147,8 @@ What differs from Windows on purpose or for now:
   menu and the caption buttons under each top-level window, and gives the control, content and
   raw views different trees. Conditions, cache requests, `FindAll` and event handlers are not
   here. Only the program itself can look at its desktop: a second process gets its own.
+- `GetKeyState` and the Shift, Ctrl and Caps Lock state behind `WM_CHAR` follow the key messages
+  as they are read, as on Windows; `GetAsyncKeyState` follows the input.
 - All text is drawn in one built-in 5x7 font at whole multiples (`CreateFont` picks the multiple
   from the height); a character outside ASCII is drawn as a box. Text measures accordingly.
 - An invalid area is always the whole client area, and `WM_PAINT` clips to it.
