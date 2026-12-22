@@ -33,9 +33,14 @@ with SHA-256, so `lpnoise` is a separate module sharing the same primitives.
 
 1. P1 (this branch): mf, maddr, pb, peerid, mss, lpnoise, yamux, host over TCP, identify + ping; interop check against go-libp2p.
 2. P2: multiaddr and Kademlia (FIND_NODE, PING, providers, values, iterative lookup) done and interoperating with go-libp2p-kad-dht; WebSocket transport (/ip4/../tcp/../ws) done and interoperating with go-libp2p; AutoNAT v1 done (wire-checked against go-libp2p's service); still to do: record validators/signatures, provider expiry, parallel lookups, wss (TLS), identify push, AutoNAT v2.
-3. P3: circuit relay v2 done (hop service, reserve, connect, stop; interoperates with go-libp2p both ways); DCUtR signalling done (known-answer wire vectors from go-libp2p; go's responder only registers once it has a public address, so loopback interop is not possible); still to do: the simultaneous-open dial helper (SO_REUSEPORT) and NAT-type probing with pkgs/stun using pkgs/stun for address discovery, QUIC transport once cx has a UDP/TLS-QUIC base.
+3. P3: circuit relay v2 done (hop service, reserve, connect, stop; interoperates with go-libp2p both ways); DCUtR signalling done (known-answer wire vectors from go-libp2p; go's responder only registers once it has a public address, so loopback interop is not possible); simultaneous-open dial helper done (`lph_punch`); still to do: go-compatible role negotiation for a punched connection (`/libp2p/simultaneous-connect`), QUIC transport once cx has a UDP/TLS-QUIC base.
 4. P4: IPFS: CIDs, DAG-PB and UnixFS files done (match boxo); Bitswap 1.2.0 done and interoperating with boxo in both directions; directories, raw leaves and a persistent block store done; simple HTTP gateway done; still to do: HAMT-sharded directories, streaming (not whole-file) gateway reads, subdomain/ipns gateways, wantlist cancel/priorities and peer scoring, simple gateway.
 
 Rules: a spec ambiguity is settled by a known-answer vector produced by the reference implementation, checked into the
 check file as hex; every module has a `check-*.cx`, wired in `facts/apps-tests-manifest.tsv` (6 targets).
 Gaps in base/ go to cc (company-dev-hub draft PR #9); std/pkgs gaps are fixed here.
+
+## NAT traversal evidence
+
+- Tested: the punch through two Linux conntrack NATs in network namespaces (endpoint-independent mapping: direct path up, echo survives losing the relay; a randomised, symmetric mapping is detected and stays on the relay), and a public-internet run between two hosts that are not behind a NAT (relayed path, then a direct connection from fixed ports).
+- Not tested: traversal through a real consumer or carrier NAT, IPv6, and any NAT whose mapping depends on the destination address only. Treat real-NAT traversal as untested until a run from such a network exists.
