@@ -484,3 +484,99 @@ func main() {
 	}
 }
 ```
+
+## AutoNAT v2 (2026-12-22)
+
+`check-autonat2` covers cx to cx. Against go-libp2p v0.55 (`an2go`, source below; go side uses `autonatv2.AllowPrivateAddrs` because everything is loopback), both directions:
+
+```
+# go client asks the cx server to dial go's listen address: RESULT .../tcp/4624 0 Public
+./an2go-bin id 9 x                                      # peer id of the cx server (seed 9)
+p2pping an2serve 4623 9 25 &
+./an2go-bin client 3 /ip4/127.0.0.1/tcp/4624 /ip4/127.0.0.1/tcp/4623/p2p/<id of seed 9>
+# cx client asks the go server: AUTONAT2 rc=0 status=200 idx=0 dial_status=200, and the dial-back listener reports nonce-matched=1
+./an2go-bin server 3 /ip4/127.0.0.1/tcp/4625 15 &
+p2pping an2check 127.0.0.1 4625 5 4626
+```
+
+an2go source (main.go, same go.mod as refnode):
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/muxer/yamux"
+	"github.com/libp2p/go-libp2p/p2p/protocol/autonatv2"
+	"github.com/libp2p/go-libp2p/p2p/security/noise"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+	ma "github.com/multiformats/go-multiaddr"
+)
+
+func newHost(b int, listen string) host.Host {
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(b + i)
+	}
+	k, _ := crypto.UnmarshalEd25519PrivateKey(ed25519.NewKeyFromSeed(seed))
+	opts := []libp2p.Option{libp2p.Identity(k), libp2p.Security(noise.ID, noise.New), libp2p.Muxer(yamux.ID, yamux.DefaultTransport), libp2p.Transport(tcp.NewTCPTransport)}
+	if listen != "" {
+		opts = append(opts, libp2p.ListenAddrStrings(listen))
+	} else {
+		opts = append(opts, libp2p.NoListenAddrs)
+	}
+	h, err := libp2p.New(opts...)
+	if err != nil {
+		panic(err)
+	}
+	return h
+}
+
+// an2go server SEED LISTEN SECONDS          : AutoNAT v2 server (private addresses allowed) that dials back with its own dialer host
+// an2go client SEED LISTEN CXADDR           : AutoNAT v2 client; asks the cx server at CXADDR (multiaddr with /p2p/) to dial its LISTEN address
+func main() {
+	b, _ := strconv.Atoi(os.Args[2])
+	if os.Args[1] == "id" {
+		fmt.Println(newHost(b, "").ID())
+		return
+	}
+	h := newHost(b, os.Args[3])
+	dialer := newHost(b+100, "")
+	an, err := autonatv2.New(dialer, autonatv2.AllowPrivateAddrs)
+	if err != nil {
+		panic(err)
+	}
+	if err := an.Start(h); err != nil {
+		panic(err)
+	}
+	fmt.Println("READY", h.ID(), h.Addrs())
+	if os.Args[1] == "server" {
+		secs, _ := strconv.Atoi(os.Args[4])
+		time.Sleep(time.Duration(secs) * time.Second)
+		return
+	}
+	m, _ := ma.NewMultiaddr(os.Args[4])
+	ai, err := peer.AddrInfoFromP2pAddr(m)
+	if err != nil {
+		panic(err)
+	}
+	if err := h.Connect(context.Background(), *ai); err != nil {
+		panic(err)
+	}
+	time.Sleep(2 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := an.GetReachability(ctx, []autonatv2.Request{{Addr: h.Addrs()[0], SendDialData: true}})
+	fmt.Println("RESULT", res.Addr, res.Idx, res.Reachability, err)
+}
+```
