@@ -83,19 +83,27 @@ These are the places where a pass here can still fail on Windows, or the reverse
   range Windows uses, never at its preferred one; `W32_NOASLR=1` turns that off.
 - DLL files load (`LoadLibrary`, or imported by the program or by another DLL): looked up
   beside the program, in the current directory, then on `PATH`; relocated, imports bound, the
-  entry point called for process attach and detach only (no thread calls: there are no
-  threads). Not done: static TLS in a DLL, loading as a data file, delay loading, SxS
+  entry point called for process attach and for each thread's start and end. Not done: static TLS in a DLL, loading as a data file, delay loading, SxS
   manifests, `SetDllDirectory`, and the system directories in the search order. The DLLs of
   the system itself are never files: their functions are the ones written here.
-- Only x86_64 images; no threads yet (`CreateThread` is unimplemented; SRW locks and critical
-  sections are counters; a wait on an event that nothing can set ends the run).
+- Only x86_64 images.
+- Threads are host threads, each with its own TEB, stack and TLS slots. The functions written
+  here run one at a time (one lock for all of them, given up while a call waits), so two threads
+  never run inside the Windows API at the same moment, and a race between two API calls cannot
+  show here. A wait is a nap-and-look-again loop: a thread wakes up to 2 ms after the thing it
+  waits for, and waking one sleeper of a condition variable wakes all of them. Locks are not
+  fair. With one thread, a wait that nothing can end stops the run with a message instead of
+  hanging. Not done: `SuspendThread`, `TerminateThread`, thread priorities, APCs, thread pools,
+  fibers (`FlsAlloc` slots exist, their callbacks run at thread end), named mutexes, semaphores
+  and events, static TLS.
 - No frame-based exception unwinding (`__try`/C++ exceptions); function tables are stored only.
 - File names: case is ignored for ASCII letters only. Share modes are not enforced. A file that
   is open can be deleted or renamed.
 - Byte-range locks are advisory (Windows refuses reads and writes of a locked range).
 - Security is the host's, shown in Windows terms. The user's SID is made from the host user id,
   root's access shows as SYSTEM, and a file's owner and access list are made from its owner,
-  group and mode bits (`GetSecurityInfo`). A descriptor given to `CreateDirectory` becomes mode
+  group and mode bits (`GetSecurityInfo`, `GetFileSecurity`); the root of drive C: belongs to
+  SYSTEM. A descriptor given to `CreateDirectory` becomes mode
   bits; one that mode bits cannot express (a deny entry, an unknown account) ends the run.
   Descriptors given to other create calls are ignored. A token answers only its user and
   elevation; there are no privileges, and `CreateSymbolicLink` never needs one.
@@ -120,7 +128,7 @@ These are the places where a pass here can still fail on Windows, or the reverse
   that keys files by process id can meet a stale one. `wincheck` gives every check its own
   temp directory for this reason.
 - `cmd.exe` is a small subset; pipes, variables and `&&` end the run as unimplemented.
-- No threads means overlapped I/O is completed inside the waits (`WaitFor*`,
+- Overlapped I/O is completed inside the waits (`WaitFor*`,
   `GetOverlappedResult`), not in the background: a program that starts a read and then only
   spins without waiting never sees it finish. Overlapped I/O works on pipes; on a file it ends
   the run.
