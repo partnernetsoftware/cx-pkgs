@@ -796,6 +796,30 @@ rules merged, and written:
   the one mistake of the part was there (two `none` channels must compare equal, which a
   float `==` does not give).
 
+The twenty-fourth part, lengths and math functions that stay written (`bun/csscalc.cx`,
+1,050 lines, from `src/css/values/calc.rs`, `length.rs` and `percentage.rs`) with the size
+properties (`properties/size.rs`, 160 lines more in `bun/cssrule.cx`), is the first where a
+`calc()` is a tree and not one number. 60,000 random sheets of size declarations (14 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.81 s | 2.70 s | 1.75 s | 0.81 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 3 60000 size > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.5 times optimized C, best of five runs each, Tape 4%
+  ahead: the ratios of parts 22 and 23 once more, so the cost is still the calls (F1) and
+  not the trees.
+- The module and the changes built on both compilers and both backends at the first try,
+  gave Bun's bytes for the first sixteen sheets tried and for 240,000 random ones with no
+  fix, and both builds give the bytes of the gcc build for the 60,000 sheets.
+- No new finding. Upstream's `Calc<V>` is generic over the value it holds (a length, an
+  angle, a time, a number), and one body of Rust serves all; cx has no such thing, so the
+  folded reader of `bun/color.cx` and the tree of `bun/csscalc.cx` are two readers of one
+  grammar, and the second is written for lengths alone. A third value type that needs the
+  tree (a time in `transition`, an angle in `transform`) means a unit field wide enough for
+  all, or a third copy. That is F6 from another side.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
