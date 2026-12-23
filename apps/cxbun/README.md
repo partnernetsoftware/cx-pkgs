@@ -26,6 +26,7 @@ missing something. Those findings are the result of this app and are kept in
 | patch (`bun/patch.cx`) | `src/text_diff/patch.rs`, `Bun.diff.parsePatch` and `Bun.diff.applyPatch` | 187 of 187 cases taken from Bun's tests of `Bun.diff` pass on both backends. 353,000 random patches and sources give the same value or the same error, message included, as Bun 1.5.0. Reads the patches of `diff -u`, git (renames, copies, modes, new and deleted files, binary files), Mercurial and svn, with the text an email or a commit puts around them; applies the hunks of one file where they say or at the nearest place where they fit, with upstream's limit on that search, to sources with LF or CRLF. A text is UTF-16 code units, as a JavaScript string is. |
 | diff (`bun/diff.cx`) | `src/text_diff/tokens.rs`, `lines.rs`, `bit_rows.rs`, `bits.rs` and the searches of `lib.rs`: `Bun.diff.lines`, `words`, `chars`, `hunks` and `createPatch` | 89 of the 96 cases taken from Bun's tests of these functions pass on both backends and none fails; the other 7 ignore the case of letters beyond Latin-1 and are refused as not ported. 120,000 random pairs of texts, from a few tokens to 150,000 lines, give the same changes, hunks and patch as Bun 1.5.0, token for token, and so does every UTF-16 unit as a word and as white space. The result is the one edit script the package `diff` 9 picks among the shortest; lines followed as text, the rows of bits for short and for far-apart sequences, the search by diagonals with its limits on work, `maxEditLength`, `ignoreCase` (Latin-1), `ignoreWhitespace`, `stripTrailingCr`, context and the names and headers of a patch. Texts too long and too far apart for those go to upstream's last resort, the search with bounded work of `lib.rs` on the strips of bits of `bits.rs`: cut at unique tokens, then at the points of furthest progress, until its work is spent; 30 such pairs of 80,000 to 300,000 tokens give Bun's answer byte for byte. Not ported: `Bun.diff.arrays`, lowercasing beyond Latin-1 (such a diff is refused, exit 3), the Latin-1 forms |
 | braces (`bun/braces.cx`) | `src/shell_parser/braces.rs`, `Bun.$.braces` | 34 of 34 cases taken from Bun's tests of `Bun.$.braces` pass on both backends. 520,000 random texts give the same words, the same tokens, the same tree or the same error as Bun 1.5.0. A group needs a comma of its own, a group that is never closed is text, a backslash takes the next character; at most 65,536 words and 256 groups. Not ported: the shell's own lexer and parser (`parse.rs`), which the released Bun does not let a program call |
+| shell (`bun/shell.cx`) | `src/shell_parser/parse.rs`, `json_fmt.rs`: what `` Bun.$`...` `` does with a script before it runs it | 113 of 113 cases taken from Bun's tests of the lexer and the parser pass on both backends: 43 token lists, 18 trees, 40 scripts that are refused with their message and 12 that are taken. The released Bun shows neither tokens nor trees, but it does say whether it takes a script and why not: 170,000 random scripts get the same answer and the same message as from Bun 1.5.0, and `Bun.$.escape` the same text. Words, quotes, variables, globs, `$( )` and backticks, subshells, redirections, pipelines, `&&` and `||`, `if`, `[[ ]]`, references of JavaScript values. Not ported: running anything, which is the interpreter (`src/shell`) |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -59,6 +60,8 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun diff hunks old.txt new.txt --context 1
 ./cxbun diff patch old.txt new.txt --old-name a/file --new-name b/file > change.patch
 ./cxbun braces expand 'src/{a,b{c,d}}.ts'    # src/a.ts, src/bc.ts, src/bd.ts, one a line
+./cxbun shell check 'ls | wc > n && (cd x; make)'   # silent and exit 0 when Bun's shell takes it; else its message, exit 1
+./cxbun shell tree 'echo "$HOME"/*.c'        # the parsed script as one line of JSON; `tokens` for the lexer's view
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -77,7 +80,7 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
-3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion; next: the shell's lexer and parser), `sourcemap`, `md`, `css`: larger parsers with their own test suites.
+3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap`, `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
@@ -173,6 +176,17 @@ out: `expect($.braces(text)).toEqual([...])`, the same through `const result`, a
 texts in a child process (`Buffer.alloc(256 * 3, "{a,")`), so they give no rows; the check
 builds the same texts and holds what Bun answered. The tests that run a shell command are
 not about this part.
+
+The shell extractor reads `lex.test.ts` and `parse.test.ts` of the same directory. It takes
+the calls ``lex`...` `` and ``parse`...` `` with the value they are compared with (written
+after `toEqual(` or kept in `expected`, a JavaScript object that it writes out as JSON with
+the keys in upstream's order and `redirect({...})` spelled out), the tables of scripts with
+the message each must be refused with, and the `TestBuilder.command` chains: one with
+`.error("...")` is a script that is refused, one without is a script that is taken. A
+`${{ raw: "..." }}` is put into the script as text and a `${buffer}` becomes the reference
+of a JavaScript object, as Bun's own template function does. 113 rows at this pin; 4 calls
+are skipped because their script or their value is not written out where the call is, and
+what a command prints when it runs is not about this part.
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -187,7 +201,8 @@ When a ported part has changed upstream:
    `extract-ini-vectors.cx` for ini, `extract-json5-vectors.cx` and `extract-id-tables.cx`
    for JSON5, `extract-toml-vectors.cx` for TOML, `extract-yaml-vectors.cx` for YAML,
    `extract-xml-vectors.cx` for XML, `extract-patch-vectors.cx` for patches and for the
-   diff: it writes both files, `extract-braces-vectors.cx` for braces).
+   diff: it writes both files, `extract-braces-vectors.cx` for braces,
+   `extract-shell-vectors.cx` for the shell's lexer and parser).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -423,6 +438,22 @@ four errors with its numbers. `tests/vectors/braces-compare.txt` keeps 3,000 of 
 `small` kind (the others have answers of megabytes) and the check replays them with
 `cxbun braces lines`; the limits are in the check itself.
 
+The shell's lexer and parser have no door in the released Bun: the functions that give the
+tokens and the tree belong to `bun:internal-for-testing`, which a release does not carry.
+So tokens and trees are checked against upstream's own tests alone (113 cases). What a
+release does show is the verdict: `` Bun.$`${{ raw: script }}` `` lexes and parses when the
+command is made, throws the lexer's or the parser's message if either refuses, and runs
+nothing as long as nobody awaits it. `tools/gen-shell-cases.cx SEED COUNT` writes scripts of
+three kinds: a soup of the shell's special characters; scripts grown from the grammar
+(commands, assignments, quotes, substitutions, pipelines, `if`, `[[ ]]`, subshells,
+redirections) and then sometimes damaged; and scripts made to meet a limit (subshells and
+substitutions 126 to 130 deep, 150 to 200 `if` in one another, chains of thousands of
+`&&`), and texts for `Bun.$.escape`. 170,000 of them got the same verdict, the same
+message and the same escaped text as from Bun 1.5.0, from the first build on.
+`tests/vectors/shell-compare.txt` keeps 3,000 and the check replays them with
+`cxbun shell lines`. A script that both take can still have been read differently, which
+this comparison cannot see; that is what the 61 token lists and trees of the tests are for.
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -470,6 +501,16 @@ Things upstream does that the port keeps, because the aim is the same answers:
   65,535 tokens is refused with upstream's message. Upstream's cost is kept too: the lexer
   reads the rest of the tokens again for every group that is never closed, so 100,000 of
   those take seconds, there (12 s) as here (30 s).
+
+- The shell's lexer and parser are upstream's, which is not a POSIX shell in everything,
+  and the odd corners are kept because programs written for Bun meet them: a word ends at
+  a space and not at a tab; `0<file` is read as input with append; `[[` as the last thing
+  of a script is read as `]]`; a backslash at the very end ends the script; inside
+  backticks a quoted piece joins the word before it; `|&`, `&`, a subshell with a
+  redirection and most operators of `[[ ]]` are refused with upstream's message. One limit
+  differs: upstream stops nesting statements where its stack runs low (between 3,000 and
+  10,000 `if` in one another on Linux), the port at 1,000, with upstream's message.
+  Subshells and substitutions stop at 128 deep in both.
 
 - A diff is upstream's to the token, and where the port cannot give that it gives nothing:
   ignoreCase on a text with a letter beyond Latin-1 ends with exit 3 and a message, and
