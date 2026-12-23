@@ -820,6 +820,33 @@ properties (`properties/size.rs`, 160 lines more in `bun/cssrule.cx`), is the fi
   tree (a time in `transition`, an angle in `transform`) means a unit field wide enough for
   all, or a third copy. That is F6 from another side.
 
+The twenty-fifth part, `@media` rules and their queries (`bun/cssmq.cx`, 900 lines, from
+`src/css/media_query.rs`; 370 lines more in `bun/cssrule.cx` for rules inside rules, from
+`rules/media.rs`, `rules/mod.rs`, `rules/mangle.rs` and the bundler's
+`findDuplicateCSSRules.rs`), is the first where a rule holds rules. 60,000 random sheets
+with `@media` rules (11 MB):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.60 s | 1.51 s | 0.97 s | 0.48 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 3 60000 media > t.txt && time cxbun css lines t.txt > /dev/null
+
+- 1.65 times unoptimized C and 3.4 times optimized C, best of five runs each, Tape 5%
+  ahead: the same ratios as parts 22 to 24.
+- The module built on both compilers and both backends at the first try, and both builds
+  give the bytes of the gcc build for the 60,000 sheets. Of the first 38 sheets tried
+  against Bun, 4 differed: one was upstream behaviour not yet read (the bundler's cut of a
+  repeated rule), three were one mistake of the port in the unwrapping of nested rules.
+  After that 260,000 random sheets gave no difference.
+- No new finding. Two old ones from another side. Upstream derives the equality of two
+  media queries (`#[derive(PartialEq)]` over five nested types); here it is 55 lines
+  written by hand (`cmq_list_eq` and what it calls), and every new value kind has to be
+  remembered there (F6). And a rule that holds rules is, in Rust, a `Vec` inside an enum;
+  here the rule struct carries a pointer and a count, the lists are swapped in and out of
+  the sheet by hand while a nested list is minified, and a copy of a rule is a copy of
+  the whole struct with its query inside, 136 bytes at a time.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
