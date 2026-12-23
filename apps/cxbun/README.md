@@ -24,7 +24,8 @@ missing something. Those findings are the result of this app and are kept in
 | YAML (`bun/yaml.cx`) | `src/parsers/yaml.rs`, the reader behind `Bun.YAML.parse` and `.yaml` files (YAML 1.2), and from `src/runtime/api/YAMLObject.rs` what JavaScript gets | 2,028 of 2,028 cases taken from Bun's YAML tests (all 402 of the YAML Test Suite, the 1,084 rows of the block scalar matrix, and 542 from the hand-written file) pass on both backends. 1.8 million random streams give the same value or the same error message as `Bun.YAML.parse` of Bun 1.5.0. Block and flow sequences and mappings, compact forms, explicit keys, plain, quoted, literal and folded scalars, the core schema's null, bools and numbers, anchors and aliases as shared (and cyclic) values, merge keys, tags, directives, several documents; keys named as JavaScript names them. Nesting stops at 500 nodes inside one another (Bun asks its stack). The token list for editing and `Bun.YAML.stringify` are not ported |
 | XML (`bun/xml.cx`) | `src/parsers/xml.rs`, the reader behind `Bun.XML.parse` and `.xml` files (XML 1.0, Fifth Edition, not validating), with the byte classes of `xml_index.rs` | 2,086 of 2,086 cases taken from Bun's XML tests pass on both backends: 1,936 from the W3C XML Conformance Test Suite as Bun holds it (the documents that must be refused, each with its message, and the ones that must be read, 310 of them down to the canonical form of the result) and 150 from the hand-written file. 750,000 random documents give the same value or the same error message as `Bun.XML.parse` of Bun 1.5.0, as the compact object and as the tree of nodes, from bytes and from a text. The declaration and the encodings it may name (UTF-8, UTF-16 with either byte order, Latin-1), the DOCTYPE with its internal subset, general and parameter entities with the limits on what they may grow to, attribute defaults and normalization, CDATA, comments, processing instructions. Nesting stops at 100,000 elements as upstream's does. Upstream finds where to stop with SIMD; the port scans bytes with the same classes. The forms of the reader for UTF-16 and Latin-1 code units and `Bun.XML.stringify` are not ported |
 | patch (`bun/patch.cx`) | `src/text_diff/patch.rs`, `Bun.diff.parsePatch` and `Bun.diff.applyPatch` | 187 of 187 cases taken from Bun's tests of `Bun.diff` pass on both backends. 353,000 random patches and sources give the same value or the same error, message included, as Bun 1.5.0. Reads the patches of `diff -u`, git (renames, copies, modes, new and deleted files, binary files), Mercurial and svn, with the text an email or a commit puts around them; applies the hunks of one file where they say or at the nearest place where they fit, with upstream's limit on that search, to sources with LF or CRLF. A text is UTF-16 code units, as a JavaScript string is. |
-| diff (`bun/diff.cx`) | `src/text_diff/tokens.rs`, `lines.rs`, `bit_rows.rs` and the parts of `lib.rs` around them: `Bun.diff.lines`, `words`, `chars`, `hunks` and `createPatch` | 89 of the 96 cases taken from Bun's tests of these functions pass on both backends and none fails; the other 7 ignore the case of letters beyond Latin-1 and are refused as not ported. 120,000 random pairs of texts, from a few tokens to 150,000 lines, give the same changes, hunks and patch as Bun 1.5.0, token for token, and so does every UTF-16 unit as a word and as white space. The result is the one edit script the package `diff` 9 picks among the shortest; lines followed as text, the rows of bits for short and for far-apart sequences, the search by diagonals with its limits on work, `maxEditLength`, `ignoreCase` (Latin-1), `ignoreWhitespace`, `stripTrailingCr`, context and the names and headers of a patch. Not ported: `search_bounded` of `lib.rs`, the last resort for long texts that are far apart (such a diff is refused, exit 3, never answered with a longer script), `Bun.diff.arrays`, lowercasing beyond Latin-1, the Latin-1 forms |
+| diff (`bun/diff.cx`) | `src/text_diff/tokens.rs`, `lines.rs`, `bit_rows.rs`, `bits.rs` and the searches of `lib.rs`: `Bun.diff.lines`, `words`, `chars`, `hunks` and `createPatch` | 89 of the 96 cases taken from Bun's tests of these functions pass on both backends and none fails; the other 7 ignore the case of letters beyond Latin-1 and are refused as not ported. 120,000 random pairs of texts, from a few tokens to 150,000 lines, give the same changes, hunks and patch as Bun 1.5.0, token for token, and so does every UTF-16 unit as a word and as white space. The result is the one edit script the package `diff` 9 picks among the shortest; lines followed as text, the rows of bits for short and for far-apart sequences, the search by diagonals with its limits on work, `maxEditLength`, `ignoreCase` (Latin-1), `ignoreWhitespace`, `stripTrailingCr`, context and the names and headers of a patch. Texts too long and too far apart for those go to upstream's last resort, the search with bounded work of `lib.rs` on the strips of bits of `bits.rs`: cut at unique tokens, then at the points of furthest progress, until its work is spent; 30 such pairs of 80,000 to 300,000 tokens give Bun's answer byte for byte. Not ported: `Bun.diff.arrays`, lowercasing beyond Latin-1 (such a diff is refused, exit 3), the Latin-1 forms |
+| braces (`bun/braces.cx`) | `src/shell_parser/braces.rs`, `Bun.$.braces` | 34 of 34 cases taken from Bun's tests of `Bun.$.braces` pass on both backends. 520,000 random texts give the same words, the same tokens, the same tree or the same error as Bun 1.5.0. A group needs a comma of its own, a group that is never closed is text, a backslash takes the next character; at most 65,536 words and 256 groups. Not ported: the shell's own lexer and parser (`parse.rs`), which the released Bun does not let a program call |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -57,6 +58,7 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun diff text old.txt new.txt --words --ignore-case
 ./cxbun diff hunks old.txt new.txt --context 1
 ./cxbun diff patch old.txt new.txt --old-name a/file --new-name b/file > change.patch
+./cxbun braces expand 'src/{a,b{c,d}}.ts'    # src/a.ts, src/bc.ts, src/bd.ts, one a line
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -75,7 +77,7 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
-3. `text_diff` (patches and the search for a diff are done but for its last resort, the search with bounded work), `shell_parser`, `sourcemap`, `md`, `css`: larger parsers with their own test suites.
+3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion; next: the shell's lexer and parser), `sourcemap`, `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
@@ -164,6 +166,13 @@ the same through the file's `short` helper, whose text it checks before it trust
 `toBeUndefined()`, `diff[name](...)` in a table, and `toThrow` with a code and a message).
 96 rows at this pin; the tests of `arrays` and the ones that make their texts in loops give
 none.
+
+The braces extractor reads `brace.test.ts` of `test/js/bun/shell` and takes what is written
+out: `expect($.braces(text)).toEqual([...])`, the same through `const result`, and the rows
+`[text, [...]]` of the tables. 34 rows at this pin. The tests of the limits build their
+texts in a child process (`Buffer.alloc(256 * 3, "{a,")`), so they give no rows; the check
+builds the same texts and holds what Bun answered. The tests that run a shell command are
+not about this part.
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -178,7 +187,7 @@ When a ported part has changed upstream:
    `extract-ini-vectors.cx` for ini, `extract-json5-vectors.cx` and `extract-id-tables.cx`
    for JSON5, `extract-toml-vectors.cx` for TOML, `extract-yaml-vectors.cx` for YAML,
    `extract-xml-vectors.cx` for XML, `extract-patch-vectors.cx` for patches and for the
-   diff: it writes both files).
+   diff: it writes both files, `extract-braces-vectors.cx` for braces).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -385,6 +394,35 @@ trimmed?), 131,070 cases with Bun's answer in each.
 far-apart ones of 600 tokens, each with a `.want.txt` of what Bun made of them; the check
 replays them with `cxbun diff lines`.
 
+Upstream's last resort, the search with bounded work, is reached only by texts that are
+long and far apart at once, and its answers are megabytes. `gen-diff-cases SEED COUNT SIZE
+long` writes such pairs in three shapes: unrelated lines from a small vocabulary; lines
+that both texts have once and in the same order, with stretches of unrelated lines between
+them (the cut at unique tokens, and then more work than the search is given, so that the
+rest is given up as changed); and words with three in ten changed. Thirty of them, from
+80,000 to 300,000 tokens a side, with blocks moved and with one text an eighth of the
+other among them, gave Bun's answer byte for byte, on the default backend, on Tape and
+with the floor compiler; counters in a build made for it showed every path of the search
+taken but two rare ones (a box in which neither end made any progress, and a walk between
+the outermost paths that finds no meeting point). The check makes three pairs of
+80,000 tokens again and compares `cxbun diff digests` of them, a length and a hash for
+each answer, with `tests/vectors/diff-long.want.txt`, which was written after the
+answers themselves had been compared with Bun's; its last line says that all three went
+to the last resort.
+
+Brace expansion has one door with three views, `Bun.$.braces(text)` and the same with
+`{ tokenize: true }` or `{ parse: true }`, which give the lexer's tokens and the parser's
+tree as JSON. `tools/gen-braces-cases.cx SEED COUNT [small]` writes texts of three kinds: a
+soup of braces, commas and backslashes in which most groups are broken; texts grown from
+the grammar, groups in groups with empty variants, and then sometimes damaged by a sign
+more or less; and texts made to meet a limit (2 to the 10 to 17 words, a group of
+thousands of variants, groups 254 to 258 deep, 250 to 260 groups, 20,000 tokens). 520,000
+of them, on the default backend, on Tape and with the floor compiler on both, gave what
+Bun 1.5.0 gave, from the first build on: the words, the tokens, the tree, or one of the
+four errors with its numbers. `tests/vectors/braces-compare.txt` keeps 3,000 of the
+`small` kind (the others have answers of megabytes) and the check replays them with
+`cxbun braces lines`; the limits are in the check itself.
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -424,10 +462,20 @@ Things upstream does that the port keeps, because the aim is the same answers:
   no lines. A patch with LF is applied to a source with CRLF and the other way round, and
   the result keeps the source's line endings.
 
+- Braces are upstream's, which are not bash's in everything: there are no sequences
+  (`{1..3}` is text), `{a}` and `{}` are text, a group left open is text but a closed one
+  inside it still expands, and a text without a group comes back as it was given,
+  backslashes included, while a text with one loses them. A text that would give more
+  than 65,536 words, has more than 256 groups, or (without a group in a group) more than
+  65,535 tokens is refused with upstream's message. Upstream's cost is kept too: the lexer
+  reads the rest of the tokens again for every group that is never closed, so 100,000 of
+  those take seconds, there (12 s) as here (30 s).
+
 - A diff is upstream's to the token, and where the port cannot give that it gives nothing:
-  texts that reach upstream's last-resort search, and ignoreCase on a text with a letter
-  beyond Latin-1, end with exit 3 and a message, and `cxbun diff lines` prints `U` for
-  them. Upstream's quirks are kept: `words` and `chars` take `ignoreWhitespace` and do
+  ignoreCase on a text with a letter beyond Latin-1 ends with exit 3 and a message, and
+  `cxbun diff lines` prints `U` for it. Texts that are long and far apart get upstream's
+  answer too, which is then not the shortest script but the one its bounded search settles
+  on. Upstream's quirks are kept: `words` and `chars` take `ignoreWhitespace` and do
   nothing with it (the command line refuses the option there), and the patch of two equal
   texts is the empty text, without a header.
 

@@ -14,7 +14,7 @@ ratios, not as exact figures.
 | | Finding | Size |
 | --- | --- | --- |
 | F1 | Small `static` helpers are called, never inlined, and a call costs more than under `gcc -O0` | 10.7x `gcc -O2`, 2.6x `gcc -O0` |
-| F2 | A byte scan loop is slow on the default backend; Tape is 1.5 to 2 times faster on the same loop | about 5x `gcc -O2` default, 2.4x to 3.4x Tape |
+| F2 | A byte scan loop is slow on the default backend; Tape is 1.5 to 2 times faster on the same loop. A loop over an array of structs with a counter (sixteenth part) is slow on both | about 5x `gcc -O2` default, 2.4x to 3.4x Tape; structs: 4.3x and 3.6x, and 1.4x and 1.2x `gcc -O0` |
 | F3 | Clearing and copying a 56-byte struct through pointers | 2.2x `gcc -O0` |
 | F4 | No 128-bit integer on either backend | refused |
 | F5 | A test in `tests/` cannot import the module beside the app's `main`; a local `cxroot.tsv` hides std, and the message points the wrong way | layout |
@@ -29,7 +29,7 @@ ratios, not as exact figures.
 | F14 | A module is refused when an exported function has `#ifdef` inside its body ("exports F under #if"), though the function itself is declared unconditionally | refused |
 | F15 | The default backend for x86_64 refuses a variable that is a two-dimensional array of structs, `T rows[4][3];`; arm64, Tape, the same array as a struct member and two-dimensional arrays of numbers compile | refused |
 | F16 | A program cannot ask how much stack is left. A recursive reader has to pick a fixed depth limit; past the stack the default backend dies with a segmentation fault, Tape stops with a message and exit 125, and Tape needs 1.3 to 1.7 times the stack per call | missing |
-| F17 | `strtoull` is not in the libc; `ldexp` is known to Tape and refused by the default backend | missing, backends differ |
+| F17 | `strtoull` is not in the libc; `ldexp` and `sqrtf` are known to Tape and refused by the default backend | missing, backends differ |
 | F18 | Reading a number is slow: `strtod` takes 2.5 microseconds, whatever the text. `%.17g` is 3 times glibc on the default backend and 18 times on Tape. (Printing the shortest form that reads back took 30 to 34 microseconds; `text.num` does it in 0.3 since cx-pkgs PR 432) | 26x glibc reading |
 | F19 | std knows no Unicode property: nothing says whether a code point is a letter, may start an identifier, or is white space | std, missing |
 | F20 | Suspected, by elimination only: on win/arm64 the default backend converts an `unsigned long long` to `double` wrongly. The same source gave Bun's answers on the five other targets and failed there, and passed once the conversion went through two signed halves | wrong value, one target, not confirmed |
@@ -37,6 +37,7 @@ ratios, not as exact figures.
 | F22 | The default backend for x86_64 refuses a struct variable initialised from a member of a member, `T t = p->a.b;`; `T t; t = p->a.b;`, `T t = (*p).a.b;`, arm64 and Tape compile | refused, x86_64 only |
 | F23 | Nothing finds the first byte of a set quickly. `strcspn` in the libc is 40 times glibc and 3 times slower than a table loop written in cx; std has no such routine; a reader's stop finder is a byte loop at the speed of `gcc -O0`, where upstream looks at 64 bytes at a time | 40x glibc; loop 4.7x `gcc -O2` |
 | F24 | `calloc` clears its block far slower than `memset` does: a block from `calloc` costs 6.5 times (Tape 8 times) what `malloc` and `memset` of the same block cost, at every size from 4 KB to 1 MB | 6.5x glibc, 6.5x cx's own `memset` |
+| F25 | `__builtin_add_overflow` is there and right, and slow: a 256-bit addition written with it takes 4 times as long as the same addition with the carries found by comparing, and 6.4 times `gcc -O0` | 4x cx itself, 14x `gcc -O2` |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -419,6 +420,115 @@ the same. What cx showed:
 - Nothing was refused by either backend, on any of the six targets, at the floor compiler
   or the current one.
 
+The fifteenth part is what the fourteenth left out: upstream's last resort, the search with
+bounded work (`search_bounded` of `lib.rs` and all of `bits.rs`, 1,600 lines of Rust, 1,380
+of cx in `bun/diff.cx`). It answers for texts too long for the rows of bits and too far
+apart for the search by diagonals: it solves a box exactly when it can, cuts it at tokens
+that both sides have once when it cannot, then at the points of furthest progress, and
+gives up what is left when its budget of steps is spent. Ten diffs of 100,000 lines
+against 100,000 unrelated ones:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- |
+| 1.62 to 1.66 s | 1.67 to 1.71 s | 1.03 to 1.06 s | 0.38 to 0.40 s | 0.40 s |
+
+    cx build apps/cxbun/bench-diff.cx -o b && time ./b 200000 last     # one such diff, with the texts made first
+
+Here `gcc -O2` on the port and Bun take the same time, so nothing separates the two but
+the compiler: no vector instructions, no 8-bit text, the same loops. That makes this the
+cleanest measure of cx so far: 1.6 times unoptimized C and 4.2 times optimized C. A third
+of the C build's time is one function of twelve lines, the step that adds two rows of 256
+bits (7.6 million calls in the ten diffs), and the rest is short loops over arrays of
+32-bit numbers.
+
+The port gave Bun's answer on its first build, and on every pair tried after it (33 that
+reach this search, 10 to 30 MB of answers a run, compared byte for byte). What cx showed:
+
+- F25, new. Upstream writes the 256-bit addition with `carrying_add` and a 128-bit sum,
+  which Rust turns into four `adc` instructions. cx has neither a 128-bit integer (F4) nor
+  a way to reach the carry flag, except `__builtin_add_overflow`, which is the builtin
+  made for this; it is accepted on both backends, gives the right answer, and is four times
+  slower than two comparisons. The port uses the comparisons.
+- F7 again, avoided: the search counts the bits of a word in every block of every strip.
+  The port has its own count (shifts and one multiplication) because the builtin is a loop.
+- F17 again: `sqrtf` (above). Upstream picks a depth with single-precision arithmetic and a
+  square root, and the port has to get the same number; each step is stored in a `float`
+  before the next, and no answer has differed.
+- A rule of modules, met for the first time: a constant that a type of the module uses
+  (`uint64_t w[BDF_ROW_WORDS]`) must be an enum constant; as a `#define` it is refused
+  ("exported bdf_brow uses macro BDF_WORDS; make it an enum constant"), on both backends,
+  because every type of a module is exported. The message is exact and the fix is one line.
+  The check goes by name over the whole file, though: a macro defined at line 1,792 made
+  it refuse an enum at line 163 that happened to have a constant of the same name ("exported
+  enum uses macro"), which that enum does not. In a file that is not a module cx does what C
+  does with the same text: the enum keeps its value and the `#define` changes what follows.
+- F6 again: upstream passes three closures to one `sweep`; the port passes a kind and a
+  struct with what each closure had captured, and a switch.
+- F5 in a new form: the answers of these cases are megabytes, too long to keep, so the
+  check keeps a length and a hash of each. The hash is twelve lines in `cxbun.cx` because
+  an app's check cannot share code with the app (and so cannot hash for itself what the
+  app printed without a copy).
+- Nothing was refused by either backend, on any of the six targets, at the floor compiler
+  or the current one, once the constants were enums.
+
+The sixteenth part is the brace expansion of Bun's shell, `src/shell_parser/braces.rs`
+(1,100 lines of Rust, 770 of cx in `bun/braces.cx`): a lexer that takes back the groups
+that turn out not to be groups, a count of the answers, and two ways to make them, over
+the tokens and over a tree. It is the first half of `shell_parser`; the shell's own lexer
+and parser are the second, and the released Bun does not let a program call them, so they
+will be checked against upstream's tests alone.
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- | --- |
+| 16 groups side by side, 65,536 words, 20 times | 0.14 s | 0.14 s | 0.14 s | 0.10 s | 0.20 s |
+| 8 groups of two groups, 65,536 words, 20 times | 0.14 s | 0.14 s | 0.13 s | 0.09 s | 0.16 s |
+| 20,000 groups, 10,000 never closed, once | 1.10 s | 1.03 to 1.07 s | 0.75 s | 0.40 to 0.42 s | 0.40 s |
+
+    cx build apps/cxbun/bench-braces.cx -o b && time ./b 20 flat     # or nested, or open
+
+The first two rows are the best cx has looked in this list: level with unoptimized C, 1.4
+times optimized C, and ahead of Bun, whose time includes making 65,536 JavaScript strings
+each round. The work there is 65,536 small blocks that grow once or twice and a copy of a
+few bytes into each, so it is the libc that is measured, and at this size `malloc`,
+`realloc` and `free` hold up (F8 and F12 are about larger blocks and about many more calls).
+
+The third row is F2 in another shape, and the one place where this part is slow. Upstream's
+lexer, when a group is never closed, walks every token after it to turn the commas of its
+level back into text, once for each such group; the port does the same, so the two do the
+same 400 million steps of a loop of eight lines that reads one field of a 24-byte struct
+and keeps a count. Optimized C and Bun take the same time for it, cx 2.7 times that and 1.45
+times unoptimized C. `bench/structscan.cx` is that loop alone (600 million steps):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `T->t[i].tag` read through the struct | 1.71 s | 1.45 s | 1.20 to 1.25 s | 0.40 s |
+| array and length copied into locals first | 1.62 to 1.68 s | 1.34 s | 1.19 s | 0.58 s |
+
+    cx build apps/cxbun/bench/structscan.cx -o structscan && time ./structscan 10000 60000     # a fourth argument: the locals
+
+There is no call in it, no library and no byte load, so nothing of F1, F12 or the byte
+half of F2 is in these numbers: it is what a counter, an index and a compare-and-branch
+cost when each lives in memory. Copying the pointer and the length into locals by hand
+changes nothing under cx, as it changes nothing under `gcc -O0`.
+
+What else cx showed:
+
+- The port gave Bun's answers from its first build, the third part in a row to do so, on
+  520,000 random texts (both backends, the floor compiler and the current one). The code is
+  arrays of small structs, indexes instead of pointers into them, and recursion a few
+  hundred frames deep; none of it met a limit of the compiler on any of the six targets.
+- F6 again, and this time it made the port shorter than the original: upstream needs a
+  `Cell` and lifetimes for a tree whose groups point back at their parents, and two
+  encodings of the text because a Rust iterator over code points cannot share a type with
+  one over bytes. In cx the tree is two arrays with indexes and the text is bytes.
+- F5 again: `tools/extract-braces-vectors.cx` carries the sixth copy of a reader of
+  JavaScript string literals, and `tools/gen-braces-cases.cx` the seventh copy of the same
+  random number generator and text buffer, because tools cannot share a module either.
+- A small one, not sent anywhere: a 16-bit member read into `%u` needs a cast in cx as in
+  C, and cx says nothing when it is left out; the output was right on x86_64 because of
+  how the value happened to be widened. `gcc -Wformat` does not warn here either, since
+  the promotion makes it an `int`, so this is C being C and not a finding.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -459,6 +569,27 @@ static int all_ascii(const char *s, long n) { long i;
 The default backend is slower than unoptimized gcc on the most common loop in any parser. Tape
 is 1.5 to 2 times faster than the default backend on it, so the two backends differ in something basic
 here (the load, the compare or the loop counter), which should make the cause easy to find.
+
+A second loop, from the sixteenth part (`apps/cxbun/bench/structscan.cx`): no bytes and no
+call, one `int` member of a 24-byte struct read in each step, a counter and two branches.
+
+```c
+for (i = start + 1; i < T->n; i = i + 1) {
+    int tag = T->t[i].tag;
+    if (braces > 0) { if (tag == 0) braces = braces + 1; else if (tag == 3) braces = braces - 1; continue; }
+    if (tag == 0) braces = braces + 1; else if (tag == 3 || tag == 1) changed = changed + 1;
+}
+```
+
+600 million steps:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- |
+| 1.71 s | 1.45 s | 1.20 to 1.25 s | 0.40 s |
+
+Here Tape is ahead by a sixth, not by half, and both backends are behind unoptimized gcc: 2.8
+and 2.4 ns a step against 2.0. So the byte load is not all of it; a step that only keeps
+an index, a counter and a flag in memory already costs more than it does under `gcc -O0`.
 
 ## F3. Struct clear and copy
 
@@ -866,6 +997,10 @@ The two backends disagree about what a `.cx` file may call without a declaration
 tried on Tape alone would not build for the default backend. The port multiplies by two in a
 loop instead.
 
+`sqrtf` is the same case (fifteenth part): Tape knows it, the default backend answers
+`CXM-implicit-function-declaration: sqrtf`. `sqrt` is on both, so the port writes
+`(float)sqrt((double)x)`, which gives the same float.
+
 ## F18. Reading and printing a number
 
 ```c
@@ -1106,3 +1241,26 @@ with a table of 256 KB for each small diff (the fourteenth part); every hash tab
 and arena that starts from zeros meets it too. `calloc` belongs to the libc that cx ships
 (base), so it goes to cc: calling `memset` from it would be enough, and for blocks that come
 fresh from the system even that is not needed.
+
+## F25. The add-overflow builtin is slow
+
+```c
+/* apps/cxbun/bench/carry.cx: hit + v over four 64-bit words with a carry in and a carry out, 20 million times */
+s1 = hit[w] + v->w[w]; s2 = s1 + carry; carry = (s1 < hit[w]) | (s2 < s1);                                        /* 0 */
+c1 = __builtin_add_overflow(hit[w], v->w[w], &s1); c2 = __builtin_add_overflow(s1, carry, &sum[w]); carry = c1 | c2;   /* 1 */
+```
+
+| 20 million steps | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| carries by comparing | 0.78 s | 0.80 s | 0.57 s | 0.23 s |
+| `__builtin_add_overflow` | 3.21 s | 3.58 s | 0.50 s | 0.23 s |
+
+    ./carry 20000000 0     # 1 for the builtin
+
+A step is eight additions, so the builtin costs about 20 ns a call where an addition and a
+comparison cost 5 for the pair: it is a routine, not `add` and `setc` (x86_64) or `adds` and
+`cset` (arm64). Like the bit counts of F7 it is a builtin that exists so that a program can
+name one instruction, and a program that uses it for that reason is punished for it. Rows of
+bits (this search), big numbers, checked arithmetic and hashes built on a wide product (F4)
+are where it matters; with the instruction, the comparison form and the builtin form would
+both be what `gcc -O0` makes of them or better.

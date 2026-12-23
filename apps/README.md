@@ -78,7 +78,7 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | --- | --- |
 | [wasm2cx](wasm2cx/README.md) | Translates a WebAssembly binary into a `.cx` module |
 | [ujs](ujs/README.md) | Standalone research project: a language that compiles to WebAssembly (docs in Chinese) |
-| [cxbun](cxbun/README.md) | Parts of Bun rewritten in cx and kept in step with upstream; parts so far: semver, glob matching, glob directory scan, node:path, which, dotenv, JSON, ini, JSON5, TOML, YAML, XML, patches, text diff. What it shows about cx is in `cxbun/FINDINGS.md` |
+| [cxbun](cxbun/README.md) | Parts of Bun rewritten in cx and kept in step with upstream; parts so far: semver, glob matching, glob directory scan, node:path, which, dotenv, JSON, ini, JSON5, TOML, YAML, XML, patches, text diff, shell brace expansion. What it shows about cx is in `cxbun/FINDINGS.md` |
 
 ## Moved out of apps/
 
