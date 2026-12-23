@@ -1,0 +1,2683 @@
+/* cxbun xml (prefix bxm_): Bun's XML reader, the one behind Bun.XML.parse and the import of
+ * an .xml file, rewritten in cx.
+ *
+ * Follows src/parsers/xml.rs of Bun at the commit pinned in apps/cxbun/upstream.tsv, function
+ * by function and under upstream's names, so the two can be read side by side (upstream is
+ * generic over the code unit; this is its byte form):
+ *   - the scanner owns the cursor, the stack of input frames (the text of an entity that is
+ *     included is a frame of its own) and the entity tables; it gives the parser one token at
+ *     a time, either a token of markup (next) or one of element content (next_content);
+ *   - the parser reads the XML declaration, the document type declaration with its internal
+ *     subset (element, attribute list, entity and notation declarations are all checked for
+ *     form; attribute defaults and entities are kept and used) and the element tree;
+ *   - the two sinks build what the caller gets: the compact object (attributes as "@name",
+ *     text as "#text", children that repeat a name gathered into an array), or the node tree
+ *     ({name, attributes, children}, comments and processing instructions kept).
+ * It is a non-validating XML 1.0 reader: every well-formedness rule is an error with
+ * upstream's message, in d->msg (compared with Bun itself); the place is in d->err_pos (not
+ * compared: Bun.XML.parse shows none).
+ *
+ * Different: upstream first makes an index of the places a scan has to stop at (every '<',
+ * '>', '&', carriage return, forbidden control character and U+FFFE/U+FFFF, and inside a tag
+ * the tab, the newline, both quotes and '='), with SIMD where it can (src/parsers/
+ * xml_index.rs), and has shortcuts that read a whole attribute, a whole leaf element or a
+ * whole closing tag from it.  Here the scan looks at each byte with the same byte classes,
+ * and the shortcuts are left out: they read nothing the general path reads differently.
+ *
+ * Not here: the UTF-16 and Latin-1 forms upstream uses for a JavaScript string (BXM_TEXT reads
+ * such a string from its UTF-8 form), and Bun.XML.stringify. */
+#pragma cx module xml
+#pragma cx use mem.map
+
+#define BXM_OK 0
+#define BXM_E_SYNTAX 1
+#define BXM_E_MEMORY 2
+#define BXM_E_DEPTH 3
+
+/* what the bytes are: a file or a Buffer (byte-order marks, UTF-16 and the encoding the XML
+ * declaration names all count), or a text that is already characters (nothing to detect) */
+#define BXM_BYTES 0
+#define BXM_TEXT 1
+
+#define BXM_STRING 0
+#define BXM_OBJECT 1
+#define BXM_ARRAY 2
+
+#define BXM_AMPLIFICATION_THRESHOLD (1024L * 1024)
+#define BXM_MAX_AMPLIFICATION 100L
+#define BXM_MAX_ENTITY_DEPTH 256
+#define BXM_MAX_DEPTH 100000L
+/* groups of a content model inside one another (upstream asks the stack: FINDINGS.md F16) */
+#define BXM_MAX_GROUP_DEPTH 1000
+
+typedef struct { const unsigned char *p; long n; } bxm_s;
+
+typedef struct bxm_node bxm_node;
+typedef struct { bxm_s key; bxm_node *val; } bxm_prop;
+struct bxm_node {
+    int kind;
+    bxm_s s;            /* BXM_STRING */
+    bxm_prop *props;    /* BXM_OBJECT */
+    bxm_node **items;   /* BXM_ARRAY */
+    long count;
+};
+
+typedef struct { char *p; long n; long cap; int oom; } bxm_buf;
+
+typedef struct bxm_chunk bxm_chunk;
+struct bxm_chunk { bxm_chunk *next; long used, cap; };
+
+typedef struct {
+    bxm_chunk *chunks;
+    bxm_node *root;
+    bxm_buf msg;
+    long err_pos;       /* -1: the text was transcoded, so there is no place to name */
+} bxm_doc;
+
+/* byte classes (scripts/build/xmlByteClass.ts) */
+#define BXM_CLASS_ALWAYS 0x07
+#define BXM_CLASS_TAG 0x38
+#define BXM_CLASS_LT 0x40
+#define BXM_CLASS_GT 0x80
+#define BXM_STOP_CONTENT (BXM_CLASS_LT | BXM_CLASS_GT | BXM_CLASS_ALWAYS)
+#define BXM_STOP_ATT_VALUE (BXM_CLASS_LT | BXM_CLASS_GT | BXM_CLASS_ALWAYS | BXM_CLASS_TAG)
+#define BXM_STOP_SKIPPED BXM_CLASS_ALWAYS
+
+/* token kinds */
+#define BXM_K_EOF 0
+#define BXM_K_NAME 1
+#define BXM_K_NMTOKEN 2
+#define BXM_K_HASH 3
+#define BXM_K_PE_REFERENCE 4
+#define BXM_K_PERCENT 5
+#define BXM_K_PERCENT_NAME 6
+#define BXM_K_LITERAL 7
+#define BXM_K_EQ 8
+#define BXM_K_GT 9
+#define BXM_K_SLASH_GT 10
+#define BXM_K_PAREN_OPEN 11
+#define BXM_K_PAREN_CLOSE 12
+#define BXM_K_BAR 13
+#define BXM_K_COMMA 14
+#define BXM_K_QUESTION 15
+#define BXM_K_STAR 16
+#define BXM_K_PLUS 17
+#define BXM_K_BRACKET_OPEN 18
+#define BXM_K_BRACKET_CLOSE 19
+#define BXM_K_DECL 20
+#define BXM_K_XML_DECL 21
+#define BXM_K_COMMENT 22
+#define BXM_K_PI 23
+#define BXM_K_START_TAG 24
+#define BXM_K_END_TAG 25
+#define BXM_K_TEXT 26
+#define BXM_K_UNEXPECTED 27
+
+#define BXM_DECL_DOCTYPE 0
+#define BXM_DECL_ELEMENT 1
+#define BXM_DECL_ATTLIST 2
+#define BXM_DECL_ENTITY 3
+#define BXM_DECL_NOTATION 4
+
+/* how next reads a quoted literal */
+#define BXM_LIT_NONE 0
+#define BXM_LIT_PLAIN 1
+#define BXM_LIT_ATT_VALUE 2
+#define BXM_LIT_ENTITY_VALUE 3
+#define BXM_LIT_SYSTEM 4
+#define BXM_LIT_PUBID 5
+
+#define BXM_ENT_INTERNAL 1
+#define BXM_ENT_EXTERNAL 2
+#define BXM_ENT_UNPARSED 3
+
+#define BXM_INCL_CONTENT 0
+#define BXM_INCL_LITERAL 1
+#define BXM_INCL_DECLARATIONS 2
+
+#define BXM_RES_BYTE 0
+#define BXM_RES_TEXT 1
+#define BXM_RES_UNEXPANDED 2
+
+typedef struct {
+    int kind;
+    bxm_s a;            /* the name or the text */
+    bxm_s b;            /* Pi: the data */
+    int has_entity;     /* Eof: at the end of entity a */
+    int decl;           /* Decl */
+    unsigned long cp;   /* Unexpected */
+    long pos;
+    unsigned long frame;
+    int spaced;
+} bxm_token;
+
+typedef struct { int kind; bxm_s text; } bxm_entity;
+
+typedef struct {
+    const unsigned char *src; long n; long pos;
+    unsigned long id;
+    int is_entity; bxm_s ename; int is_parameter; int inclusion;
+    long report_pos;
+} bxm_frame;
+
+typedef struct { bxm_s name; int cdata; int has_default; bxm_s def; } bxm_attdef;
+typedef struct { bxm_attdef *defs; long n, cap; } bxm_attlist;
+
+/* the frames of the two sinks */
+typedef struct {
+    bxm_s name;
+    long attribute_count, props_mark, text_mark, text_prop, children_mark;
+} bxm_sframe;
+
+typedef struct { bxm_s text; int ws; } bxm_run;
+typedef struct { bxm_s name; unsigned long frame; } bxm_open;
+
+typedef struct {
+    bxm_doc *d;
+    /* scanner: the frame being read, and the ones waiting */
+    const unsigned char *src; long n; long pos;
+    unsigned long frame_id;
+    int is_entity; bxm_s ename; int is_parameter; int inclusion;
+    long frame_report_pos;
+    bxm_frame *suspended; long sus_n, sus_cap;
+    unsigned long next_frame_id;
+    int general, parameter;         /* maps: name to bxm_entity */
+    long expanded_bytes, document_len;
+    int standalone, has_external_subset, saw_pe_reference, saw_unread_pe;
+    int transcoded, saw_utf8_bom, needs_utf16_declaration;
+    long content_start;
+    int encoding;
+    int keep_markup;
+    int indexed;                    /* past the XML declaration: U+FFFE and U+FFFF are looked for */
+    bxm_token tok;
+    bxm_buf scratch, scratch2;
+    /* parser */
+    bxm_open *open; long open_n, open_cap;
+    bxm_s *attr_names; long attr_n, attr_cap;
+    int in_dtd;
+    int attlists; long attlists_n;  /* map: element name to bxm_attlist */
+    long depth;
+    /* sink */
+    int compact;
+    bxm_prop *props; long props_n, props_cap;
+    bxm_node **items; long items_n, items_cap;
+    bxm_sframe *stack; long stack_n, stack_cap;
+    bxm_run *runs; long runs_n, runs_cap;
+    bxm_node *root; bxm_s root_name; int has_root;
+    int err;
+} bxm_parser;
+
+/* ---- memory ---- */
+
+static void *bxm_alloc(bxm_doc *d, long n) {
+    bxm_chunk *c = d->chunks;
+    void *r;
+    n = (n + 15) & ~15L;
+    if (!c || c->cap - c->used < n) {
+        long cap = n > 65536 - 32 ? n : 65536 - 32;
+        c = (bxm_chunk *)malloc((size_t)(cap + (long)sizeof(bxm_chunk) + 16));
+        if (!c) return 0;
+        c->next = d->chunks; c->used = 0; c->cap = cap;
+        d->chunks = c;
+    }
+    r = (char *)c + ((sizeof(bxm_chunk) + 15) & ~15UL) + c->used;
+    c->used = c->used + n;
+    return r;
+}
+
+static void bxm_buf_reserve(bxm_buf *b, long more) {
+    if (b->oom || b->n + more + 1 <= b->cap) return;
+    {
+        long nc = b->cap ? b->cap * 2 : 64;
+        char *np;
+        while (nc < b->n + more + 1) nc = nc * 2;
+        np = (char *)realloc(b->p, (size_t)nc);
+        if (!np) { b->oom = 1; return; }
+        b->p = np; b->cap = nc;
+    }
+}
+
+static void bxm_buf_add(bxm_buf *b, const char *s, long n) {
+    bxm_buf_reserve(b, n);
+    if (b->oom) return;
+    if (n > 0) memcpy(b->p + b->n, s, (size_t)n);
+    b->n = b->n + n;
+    b->p[b->n] = 0;
+}
+
+static void bxm_buf_push(bxm_buf *b, int c) {
+    char ch = (char)c;
+    bxm_buf_add(b, &ch, 1);
+}
+
+static void bxm_buf_str(bxm_buf *b, const char *s) {
+    bxm_buf_add(b, s, (long)strlen(s));
+}
+
+static void bxm_buf_utf8(bxm_buf *b, unsigned long cp) {
+    if (cp < 0x80) bxm_buf_push(b, (int)cp);
+    else if (cp < 0x800) { bxm_buf_push(b, (int)(0xC0 | (cp >> 6))); bxm_buf_push(b, (int)(0x80 | (cp & 0x3F))); }
+    else if (cp < 0x10000) {
+        bxm_buf_push(b, (int)(0xE0 | (cp >> 12))); bxm_buf_push(b, (int)(0x80 | ((cp >> 6) & 0x3F)));
+        bxm_buf_push(b, (int)(0x80 | (cp & 0x3F)));
+    } else {
+        bxm_buf_push(b, (int)(0xF0 | (cp >> 18))); bxm_buf_push(b, (int)(0x80 | ((cp >> 12) & 0x3F)));
+        bxm_buf_push(b, (int)(0x80 | ((cp >> 6) & 0x3F))); bxm_buf_push(b, (int)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static void bxm_buf_hex(bxm_buf *b, unsigned long v, int min_digits) {
+    char tmp[20];
+    int k = 0;
+    while (v > 0 || k < min_digits) {
+        tmp[k] = "0123456789ABCDEF"[v & 15];
+        v = v >> 4;
+        k = k + 1;
+    }
+    while (k > 0) { k = k - 1; bxm_buf_push(b, tmp[k]); }
+}
+
+/* the bytes of a scratch buffer, kept for as long as the document */
+static int bxm_keep(bxm_parser *p, const char *s, long n, bxm_s *out) {
+    unsigned char *r;
+    out->p = (const unsigned char *)""; out->n = 0;
+    if (n <= 0) return 0;
+    r = (unsigned char *)bxm_alloc(p->d, n);
+    if (!r) return BXM_E_MEMORY;
+    memcpy(r, s, (size_t)n);
+    out->p = r; out->n = n;
+    return 0;
+}
+
+static bxm_s bxm_slice(const unsigned char *s, long n) {
+    bxm_s r;
+    r.p = s; r.n = n;
+    return r;
+}
+
+static int bxm_s_eq(bxm_s a, bxm_s b) {
+    if (a.n != b.n) return 0;
+    if (a.n == 0) return 1;
+    return memcmp(a.p, b.p, (size_t)a.n) == 0;
+}
+
+static int bxm_eq_ascii(bxm_s a, const char *lit) {
+    long n = (long)strlen(lit);
+    if (a.n != n) return 0;
+    return n == 0 || memcmp(a.p, lit, (size_t)n) == 0;
+}
+
+static int bxm_lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+static int bxm_eq_ascii_ignore_case(bxm_s a, const char *lit) {
+    long n = (long)strlen(lit);
+    long i;
+    if (a.n != n) return 0;
+    for (i = 0; i < n; i = i + 1) if (bxm_lower(a.p[i]) != bxm_lower((unsigned char)lit[i])) return 0;
+    return 1;
+}
+
+static long bxm_find(const unsigned char *s, long from, long n, const char *lit) {
+    long m = (long)strlen(lit);
+    long i;
+    for (i = from; i + m <= n; i = i + 1) {
+        if (s[i] == (unsigned char)lit[0] && memcmp(s + i, lit, (size_t)m) == 0) return i;
+    }
+    return -1;
+}
+
+/* ---- characters ---- */
+
+static int bxm_is_ws(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+static int bxm_is_alpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+static int bxm_is_digit(int c) { return c >= '0' && c <= '9'; }
+
+static int bxm_is_name_start_ascii(int c) { return bxm_is_alpha(c) || c == '_' || c == ':'; }
+
+static int bxm_is_name_char_ascii(int c) {
+    return bxm_is_name_start_ascii(c) || bxm_is_digit(c) || c == '-' || c == '.';
+}
+
+static int bxm_is_name_start_code_point(unsigned long cp) {
+    return (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0x2FF)
+        || (cp >= 0x370 && cp <= 0x37D) || (cp >= 0x37F && cp <= 0x1FFF) || (cp >= 0x200C && cp <= 0x200D)
+        || (cp >= 0x2070 && cp <= 0x218F) || (cp >= 0x2C00 && cp <= 0x2FEF) || (cp >= 0x3001 && cp <= 0xD7FF)
+        || (cp >= 0xF900 && cp <= 0xFDCF) || (cp >= 0xFDF0 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0xEFFFF);
+}
+
+static int bxm_is_name_code_point(unsigned long cp) {
+    return bxm_is_name_start_code_point(cp) || cp == 0xB7 || (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x203F && cp <= 0x2040);
+}
+
+static int bxm_is_xml_char(unsigned long cp) {
+    return cp == 0x9 || cp == 0xA || cp == 0xD || (cp >= 0x20 && cp <= 0xD7FF) || (cp >= 0xE000 && cp <= 0xFFFD)
+        || (cp >= 0x10000 && cp <= 0x10FFFF);
+}
+
+static int bxm_is_pubid_char(int c) {
+    if (bxm_is_alpha(c) || bxm_is_digit(c)) return 1;
+    switch (c) {
+    case ' ': case '\r': case '\n': case '-': case '\'': case '(': case ')': case '+': case ',': case '.':
+    case '/': case ':': case '=': case '?': case ';': case '!': case '*': case '#': case '@': case '$':
+    case '_': case '%':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int bxm_class(int c) {
+    if (c == '<') return BXM_CLASS_LT;
+    if (c == '>') return BXM_CLASS_GT;
+    if (c == '&' || c == '\r') return BXM_CLASS_ALWAYS;
+    if (c == '\t' || c == '\n' || c == '"' || c == '\'' || c == '=') return BXM_CLASS_TAG;
+    if (c < 0x20) return BXM_CLASS_ALWAYS;
+    return 0;
+}
+
+/* The length of the well-formed UTF-8 sequence at s, or 0; then *bad is how many bytes one
+ * U+FFFD stands for (the longest start of a sequence that could have been well formed). */
+static long bxm_utf8_seq(const unsigned char *s, long n, long *bad) {
+    int c = s[0];
+    int lo = 0x80, hi = 0xBF;
+    long need, k;
+    *bad = 1;
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) need = 1;
+    else if (c >= 0xE0 && c <= 0xEF) { need = 2; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+    else if (c >= 0xF0 && c <= 0xF4) { need = 3; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+    else return 0;
+    for (k = 1; k <= need; k = k + 1) {
+        if (k >= n || s[k] < lo || s[k] > hi) { *bad = k; return 0; }
+        lo = 0x80; hi = 0xBF;
+    }
+    return need + 1;
+}
+
+/* text as a message shows it: what is not UTF-8 becomes U+FFFD */
+static void bxm_show(bxm_buf *b, bxm_s s) {
+    long i = 0;
+    while (i < s.n) {
+        long bad;
+        long len = bxm_utf8_seq(s.p + i, s.n - i, &bad);
+        if (len > 0) { bxm_buf_add(b, (const char *)s.p + i, len); i = i + len; }
+        else { bxm_buf_add(b, "\xEF\xBF\xBD", 3); i = i + bad; }
+    }
+}
+
+/* ---- scanner: error helpers ---- */
+
+static int bxm_in_document(bxm_parser *p) { return !p->is_entity; }
+
+static int bxm_in_entity(bxm_parser *p, int wanted) { return p->is_entity && p->inclusion == wanted; }
+
+static int bxm_fail(bxm_parser *p, long pos) {
+    p->d->err_pos = p->transcoded ? -1 : pos;
+    if (p->d->msg.oom) return BXM_E_MEMORY;
+    return BXM_E_SYNTAX;
+}
+
+static int bxm_err(bxm_parser *p, long pos, const char *msg) {
+    p->d->msg.n = 0;
+    bxm_buf_str(&p->d->msg, msg);
+    return bxm_fail(p, pos);
+}
+
+/* `{before} '{name}'{after}` */
+static int bxm_err_named(bxm_parser *p, long pos, const char *before, bxm_s name, const char *after) {
+    bxm_buf *m = &p->d->msg;
+    m->n = 0;
+    bxm_buf_str(m, before);
+    bxm_buf_str(m, " '");
+    bxm_show(m, name);
+    bxm_buf_str(m, "'");
+    bxm_buf_str(m, after);
+    return bxm_fail(p, pos);
+}
+
+static long bxm_here(bxm_parser *p) { return bxm_in_document(p) ? p->pos : p->frame_report_pos; }
+
+static int bxm_peek_at(bxm_parser *p, long pos) { return pos < p->n ? p->src[pos] : 0; }
+
+static int bxm_peek(bxm_parser *p) { return bxm_peek_at(p, p->pos); }
+
+static int bxm_at_end(bxm_parser *p) { return p->pos >= p->n; }
+
+static int bxm_starts_with(bxm_parser *p, const char *lit) {
+    long m = (long)strlen(lit);
+    if (p->pos > p->n || p->n - p->pos < m) return 0;
+    return memcmp(p->src + p->pos, lit, (size_t)m) == 0;
+}
+
+/* Decodes the sequence at the cursor.  Only the XML declaration is read before the text is
+ * known to be UTF-8; there a malformed sequence is (0, its length), or (its first byte, 1)
+ * when the frame ends inside it. */
+static unsigned long bxm_decode_utf8(bxm_parser *p, long *len_out) {
+    int first = p->src[p->pos];
+    long len = 1;
+    unsigned long cp;
+    const unsigned char *s = p->src + p->pos;
+    if (first >= 0xC0 && first <= 0xDF) len = 2;
+    else if (first >= 0xE0 && first <= 0xEF) len = 3;
+    else if (first >= 0xF0 && first <= 0xF7) len = 4;
+    if (len == 1 || p->pos + len > p->n) { *len_out = 1; return (unsigned long)first; }
+    *len_out = len;
+    if ((s[1] & 0xC0) != 0x80) return 0;
+    if (len == 2) {
+        cp = ((unsigned long)(first & 0x1F) << 6) | (unsigned long)(s[1] & 0x3F);
+        return cp < 0x80 ? 0 : cp;
+    }
+    if ((s[2] & 0xC0) != 0x80) return 0;
+    if (len == 3) {
+        cp = ((unsigned long)(first & 0x0F) << 12) | ((unsigned long)(s[1] & 0x3F) << 6) | (unsigned long)(s[2] & 0x3F);
+        return cp < 0x800 ? 0 : cp;
+    }
+    if ((s[3] & 0xC0) != 0x80) return 0;
+    cp = ((unsigned long)(first & 0x07) << 18) | ((unsigned long)(s[1] & 0x3F) << 12) | ((unsigned long)(s[2] & 0x3F) << 6)
+        | (unsigned long)(s[3] & 0x3F);
+    if (cp < 0x10000 || cp > 0x10FFFF) return 0;
+    return cp;
+}
+
+/* a character as Rust's char sees it: control or not, a character at all or not */
+static int bxm_is_char(unsigned long cp) { return cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF); }
+static int bxm_is_control(unsigned long cp) { return cp < 0x20 || (cp >= 0x7F && cp <= 0x9F); }
+
+/* `{what} {the character at the cursor}`, for "expected X but found" */
+static int bxm_err_here(bxm_parser *p, const char *what) {
+    bxm_buf *m = &p->d->msg;
+    long pos = bxm_here(p);
+    int c;
+    m->n = 0;
+    bxm_buf_str(m, what);
+    if (bxm_at_end(p)) {
+        if (p->is_entity) { bxm_buf_str(m, " the end of entity '"); bxm_show(m, p->ename); bxm_buf_str(m, "'"); }
+        else bxm_buf_str(m, " end of input");
+        return bxm_fail(p, pos);
+    }
+    c = bxm_peek(p);
+    if (c > 0x20 && c < 0x7F) {
+        bxm_buf_str(m, " '"); bxm_buf_push(m, c); bxm_buf_str(m, "'");
+    } else if (c >= 0x80) {
+        long len;
+        unsigned long cp = bxm_decode_utf8(p, &len);
+        if (bxm_is_char(cp) && !bxm_is_control(cp)) {
+            bxm_buf_str(m, " '"); bxm_buf_utf8(m, cp); bxm_buf_str(m, "' (U+"); bxm_buf_hex(m, cp, 4); bxm_buf_str(m, ")");
+        } else {
+            bxm_buf_str(m, " U+"); bxm_buf_hex(m, cp, 4);
+        }
+    } else if (c == ' ') bxm_buf_str(m, " space");
+    else if (c == '\t') bxm_buf_str(m, " tab");
+    else if (c == '\n' || c == '\r') bxm_buf_str(m, " newline");
+    else { bxm_buf_str(m, " control character 0x"); bxm_buf_hex(m, (unsigned long)c, 2); }
+    return bxm_fail(p, pos);
+}
+
+static int bxm_err_invalid_char(bxm_parser *p) { return bxm_err_here(p, "Invalid character in XML:"); }
+
+/* the error for a place the scan stopped at that is not markup: a control character, or the
+ * last byte of U+FFFE / U+FFFF */
+static int bxm_err_at_entry(bxm_parser *p, int c) {
+    if (c >= 0x80) p->pos = p->pos - 2;
+    return bxm_err_invalid_char(p);
+}
+
+/* Validates the non-ASCII sequence at the cursor as a Char and gives its length. */
+static int bxm_check_non_ascii_char(bxm_parser *p, long *len_out) {
+    long len;
+    unsigned long cp = bxm_decode_utf8(p, &len);
+    if (len == 1 || cp == 0) return bxm_err(p, bxm_here(p), "Invalid UTF-8");
+    if (cp == 0xFFFE || cp == 0xFFFF) return bxm_err_invalid_char(p);
+    *len_out = len;
+    return 0;
+}
+
+/* The next place at or after the cursor that the caller has to look at, or the end of the
+ * frame: a byte whose class is in mask, and in the document U+FFFE / U+FFFF (its last byte).
+ * Upstream finds the two from its index, which it builds once the XML declaration is read;
+ * inside the declaration nothing looks for them. */
+static long bxm_next_stop(bxm_parser *p, int mask) {
+    const unsigned char *s = p->src;
+    long q = p->pos;
+    long n = p->n;
+    int doc = !p->is_entity && p->indexed;
+    while (q < n) {
+        int c = s[q];
+        if (c < 0x80) {
+            if (c < 0x40 && (bxm_class(c) & mask) != 0) break;
+        } else if (doc && (c | 1) == 0xBF && q >= 2 && s[q - 1] == 0xBF && s[q - 2] == 0xEF) break;
+        q = q + 1;
+    }
+    return q;
+}
+
+/* ---- scanner: input frames and entities ---- */
+
+static int bxm_push_frame(bxm_parser *p, bxm_s text, int inclusion, bxm_s ename, int is_parameter, long ref_pos) {
+    long i, produced, doc_len;
+    bxm_frame *f;
+    if (p->sus_n >= BXM_MAX_ENTITY_DEPTH) return bxm_err(p, ref_pos, "Entity references are nested too deeply");
+    /* WFC: No Recursion */
+    if (p->is_entity && p->is_parameter == is_parameter && bxm_s_eq(p->ename, ename))
+        return bxm_err_named(p, ref_pos, "Entity", ename, " refers to itself");
+    for (i = 0; i < p->sus_n; i = i + 1) {
+        f = &p->suspended[i];
+        if (f->is_entity && f->is_parameter == is_parameter && bxm_s_eq(f->ename, ename))
+            return bxm_err_named(p, ref_pos, "Entity", ename, " refers to itself");
+    }
+    p->expanded_bytes = p->expanded_bytes + text.n;
+    produced = p->document_len + p->expanded_bytes;
+    doc_len = p->document_len > 1 ? p->document_len : 1;
+    if (produced > BXM_AMPLIFICATION_THRESHOLD && produced > BXM_MAX_AMPLIFICATION * doc_len)
+        return bxm_err(p, ref_pos, "Entity expansion exceeds the amplification limit");
+    if (p->sus_n >= p->sus_cap) {
+        long nc = p->sus_cap ? p->sus_cap * 2 : 8;
+        bxm_frame *nf = (bxm_frame *)realloc(p->suspended, (size_t)(nc * (long)sizeof(bxm_frame)));
+        if (!nf) return BXM_E_MEMORY;
+        p->suspended = nf; p->sus_cap = nc;
+    }
+    f = &p->suspended[p->sus_n];
+    p->sus_n = p->sus_n + 1;
+    f->src = p->src; f->n = p->n; f->pos = p->pos; f->id = p->frame_id;
+    f->is_entity = p->is_entity; f->ename = p->ename; f->is_parameter = p->is_parameter; f->inclusion = p->inclusion;
+    f->report_pos = p->frame_report_pos;
+    if (bxm_in_document(p)) p->frame_report_pos = ref_pos;
+    p->src = text.p; p->n = text.n; p->pos = 0;
+    p->frame_id = p->next_frame_id;
+    p->next_frame_id = p->next_frame_id + 1;
+    p->is_entity = 1; p->ename = ename; p->is_parameter = is_parameter; p->inclusion = inclusion;
+    return 0;
+}
+
+static void bxm_pop_frame(bxm_parser *p) {
+    bxm_frame *f;
+    p->sus_n = p->sus_n - 1;
+    f = &p->suspended[p->sus_n];
+    p->src = f->src; p->n = f->n; p->pos = f->pos; p->frame_id = f->id;
+    p->is_entity = f->is_entity; p->ename = f->ename; p->is_parameter = f->is_parameter; p->inclusion = f->inclusion;
+    p->frame_report_pos = f->report_pos;
+}
+
+static int bxm_predefined_entity(bxm_s name) {
+    if (bxm_eq_ascii(name, "lt")) return '<';
+    if (bxm_eq_ascii(name, "gt")) return '>';
+    if (bxm_eq_ascii(name, "amp")) return '&';
+    if (bxm_eq_ascii(name, "apos")) return '\'';
+    if (bxm_eq_ascii(name, "quot")) return '"';
+    return 0;
+}
+
+static bxm_entity *bxm_entity_get(int map, bxm_s name) {
+    void *v = 0;
+    if (mm_map_get(map, (const char *)name.p, name.n, &v) == 1) return (bxm_entity *)v;
+    return 0;
+}
+
+/* Resolves `&name;` for inclusion in content or an attribute value. */
+static int bxm_resolve_general_entity(bxm_parser *p, bxm_s name, long ref_pos, int in_attribute, int *res, int *byte, bxm_s *text) {
+    int c = bxm_predefined_entity(name);
+    bxm_entity *e;
+    if (c) { *res = BXM_RES_BYTE; *byte = c; return 0; }
+    e = bxm_entity_get(p->general, name);
+    if (e) {
+        if (e->kind == BXM_ENT_INTERNAL) { *res = BXM_RES_TEXT; *text = e->text; return 0; }
+        if (e->kind == BXM_ENT_EXTERNAL) {
+            /* WFC: No External Entity References */
+            if (in_attribute) return bxm_err_named(p, ref_pos, "Attribute values cannot reference external entity", name, "");
+            *res = BXM_RES_UNEXPANDED;
+            return 0;
+        }
+        /* WFC: Parsed Entity */
+        return bxm_err_named(p, ref_pos, "Unparsed entity", name, " cannot be referenced");
+    }
+    /* WFC: Entity Declared */
+    if (p->standalone || !(p->has_external_subset || p->saw_pe_reference))
+        return bxm_err_named(p, ref_pos, "Entity", name, " is not declared");
+    *res = BXM_RES_UNEXPANDED;
+    return 0;
+}
+
+/* `&name;` for a reference that is kept, not expanded */
+static void bxm_push_reference(bxm_buf *b, bxm_s name) {
+    bxm_buf_push(b, '&');
+    bxm_buf_add(b, (const char *)name.p, name.n);
+    bxm_buf_push(b, ';');
+}
+
+/* Includes the parameter entity as declarations, or notes that one that is not read was
+ * referenced. */
+static int bxm_include_parameter_entity(bxm_parser *p, bxm_s name, long ref_pos) {
+    bxm_entity *e;
+    p->saw_pe_reference = 1;
+    e = bxm_entity_get(p->parameter, name);
+    if (e && e->kind == BXM_ENT_INTERNAL) return bxm_push_frame(p, e->text, BXM_INCL_DECLARATIONS, name, 1, ref_pos);
+    if (e) { p->saw_unread_pe = 1; return 0; }
+    if (p->standalone) return bxm_err_named(p, ref_pos, "Parameter entity", name, " is not declared");
+    p->saw_unread_pe = 1;
+    return 0;
+}
+
+/* ---- scanner: document setup ---- */
+
+static int bxm_transcode_utf16(bxm_parser *p, const unsigned char *payload, long len, int big_endian) {
+    bxm_buf out;
+    long i, units;
+    bxm_s kept;
+    int e;
+    if (len & 1) return bxm_err(p, len, "UTF-16 input has an odd number of bytes");
+    memset(&out, 0, sizeof out);
+    units = len / 2;
+    for (i = 0; i < units; i = i + 1) {
+        unsigned long u = big_endian ? ((unsigned long)payload[2 * i] << 8) | payload[2 * i + 1]
+                                     : ((unsigned long)payload[2 * i + 1] << 8) | payload[2 * i];
+        if (u >= 0xD800 && u <= 0xDBFF) {
+            unsigned long v = 0;
+            if (i + 1 < units) {
+                v = big_endian ? ((unsigned long)payload[2 * i + 2] << 8) | payload[2 * i + 3]
+                               : ((unsigned long)payload[2 * i + 3] << 8) | payload[2 * i + 2];
+            }
+            if (v < 0xDC00 || v > 0xDFFF) { free(out.p); return bxm_err(p, i * 2, "Invalid UTF-16"); }
+            bxm_buf_utf8(&out, 0x10000 + ((u - 0xD800) << 10) + (v - 0xDC00));
+            i = i + 1;
+        } else if (u >= 0xDC00 && u <= 0xDFFF) {
+            free(out.p);
+            return bxm_err(p, i * 2, "Invalid UTF-16");
+        } else bxm_buf_utf8(&out, u);
+    }
+    if (out.oom) { free(out.p); return BXM_E_MEMORY; }
+    e = bxm_keep(p, out.p, out.n, &kept);
+    free(out.p);
+    if (e) return e;
+    p->src = kept.p; p->n = kept.n; p->pos = 0;
+    p->transcoded = 1;
+    return 0;
+}
+
+/* Byte-order marks and UTF-16.  Says whether an XML declaration may follow, in which case
+ * checking that the text is UTF-8 has to wait for the encoding it names. */
+static int bxm_init_document(bxm_parser *p, int *deferred) {
+    const unsigned char *b = p->src;
+    long n = p->n;
+    int e = 0;
+    if (n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) { p->pos = 3; p->saw_utf8_bom = 1; }
+    else if (p->encoding == BXM_TEXT) { }
+    else if (n >= 2 && b[0] == 0xFE && b[1] == 0xFF) e = bxm_transcode_utf16(p, b + 2, n - 2, 1);
+    else if (n >= 2 && b[0] == 0xFF && b[1] == 0xFE) e = bxm_transcode_utf16(p, b + 2, n - 2, 0);
+    else if (n >= 2 && b[0] == 0 && b[1] == '<') { e = bxm_transcode_utf16(p, b, n, 1); p->needs_utf16_declaration = 1; }
+    else if (n >= 2 && b[0] == '<' && b[1] == 0) { e = bxm_transcode_utf16(p, b, n, 0); p->needs_utf16_declaration = 1; }
+    if (e) return e;
+    p->content_start = p->pos;
+    *deferred = bxm_starts_with(p, "<?xml") && bxm_is_ws(bxm_peek_at(p, p->pos + 5));
+    return 0;
+}
+
+static int bxm_validate_utf8(bxm_parser *p) {
+    long i = 0;
+    if (p->encoding == BXM_TEXT || p->transcoded) return 0;
+    while (i < p->n) {
+        long bad, len;
+        if (p->src[i] < 0x80) { i = i + 1; continue; }
+        len = bxm_utf8_seq(p->src + i, p->n - i, &bad);
+        if (len == 0) return bxm_err(p, i, "Invalid UTF-8");
+        i = i + len;
+    }
+    return 0;
+}
+
+static int bxm_check_utf16_declaration(bxm_parser *p) {
+    if (p->needs_utf16_declaration)
+        return bxm_err(p, 0, "UTF-16 input must start with a byte-order mark or declare encoding=\"UTF-16\"");
+    return 0;
+}
+
+/* Acts on the encoding the XML declaration names (the cursor is just past the declaration). */
+static int bxm_apply_declared_encoding(bxm_parser *p, bxm_s name, long pos) {
+    if (p->encoding == BXM_TEXT) return 0;
+    if (bxm_eq_ascii_ignore_case(name, "UTF-8") || bxm_eq_ascii_ignore_case(name, "UTF8")
+        || bxm_eq_ascii_ignore_case(name, "US-ASCII") || bxm_eq_ascii_ignore_case(name, "ASCII")) {
+        if (p->transcoded) return bxm_err_named(p, pos, "Document is UTF-16 but declares encoding", name, "");
+        return 0;
+    }
+    if (bxm_eq_ascii_ignore_case(name, "UTF-16") || bxm_eq_ascii_ignore_case(name, "UTF-16LE")
+        || bxm_eq_ascii_ignore_case(name, "UTF-16BE")) {
+        if (!p->transcoded) return bxm_err_named(p, pos, "Document is not UTF-16 but declares encoding", name, "");
+        p->needs_utf16_declaration = 0;
+        return 0;
+    }
+    if (bxm_eq_ascii_ignore_case(name, "ISO-8859-1") || bxm_eq_ascii_ignore_case(name, "ISO_8859-1")
+        || bxm_eq_ascii_ignore_case(name, "LATIN1") || bxm_eq_ascii_ignore_case(name, "L1")
+        || bxm_eq_ascii_ignore_case(name, "CP819")) {
+        long i;
+        int high = 0;
+        if (p->transcoded) return bxm_err_named(p, pos, "Document is UTF-16 but declares encoding", name, "");
+        if (p->saw_utf8_bom) return bxm_err_named(p, pos, "Document has a UTF-8 byte-order mark but declares encoding", name, "");
+        for (i = p->pos; i < p->n; i = i + 1) if (p->src[i] >= 0x80) { high = 1; break; }
+        if (high) {
+            bxm_buf out;
+            bxm_s kept;
+            int e;
+            memset(&out, 0, sizeof out);
+            for (i = p->pos; i < p->n; i = i + 1) bxm_buf_utf8(&out, p->src[i]);
+            if (out.oom) { free(out.p); return BXM_E_MEMORY; }
+            e = bxm_keep(p, out.p, out.n, &kept);
+            free(out.p);
+            if (e) return e;
+            p->src = kept.p; p->n = kept.n; p->pos = 0;
+            p->content_start = -1;
+            p->transcoded = 1;
+        }
+        return 0;
+    }
+    return bxm_err_named(p, pos, "Unsupported encoding", name, " (supported: UTF-8, UTF-16, ISO-8859-1)");
+}
+
+/* ---- scanner: names, references, literals ---- */
+
+static void bxm_scan_name_chars(bxm_parser *p) {
+    for (;;) {
+        int c = bxm_peek(p);
+        if (c < 0x80) {
+            if (!bxm_is_name_char_ascii(c)) return;
+            p->pos = p->pos + 1;
+        } else {
+            long len;
+            unsigned long cp = bxm_decode_utf8(p, &len);
+            if (!bxm_is_name_code_point(cp)) return;
+            p->pos = p->pos + len;
+        }
+    }
+}
+
+static int bxm_at_name_start(bxm_parser *p) {
+    int c = bxm_peek(p);
+    long len;
+    if (c < 0x80) return bxm_is_name_start_ascii(c);
+    return bxm_is_name_start_code_point(bxm_decode_utf8(p, &len));
+}
+
+/* Name at the cursor, where the grammar allows nothing else; what words the error. */
+static int bxm_scan_name(bxm_parser *p, const char *what, bxm_s *out) {
+    long start = p->pos;
+    int c = bxm_peek(p);
+    if (c < 0x80 && bxm_is_name_start_ascii(c)) p->pos = p->pos + 1;
+    else if (c >= 0x80) {
+        long len;
+        unsigned long cp = bxm_decode_utf8(p, &len);
+        if (!bxm_is_name_start_code_point(cp)) return bxm_err_here(p, what);
+        p->pos = p->pos + len;
+    } else return bxm_err_here(p, what);
+    bxm_scan_name_chars(p);
+    *out = bxm_slice(p->src + start, p->pos - start);
+    return 0;
+}
+
+/* A longest run of name characters at the cursor, as a Name or an Nmtoken; 0 when the
+ * character at the cursor starts neither. */
+static int bxm_scan_name_run(bxm_parser *p, bxm_s *out) {
+    long start = p->pos;
+    int c = bxm_peek(p);
+    int is_name;
+    long len = 1;
+    if (c < 0x80) {
+        if (bxm_is_name_start_ascii(c)) is_name = 1;
+        else if (bxm_is_name_char_ascii(c)) is_name = 0;
+        else return 0;
+    } else {
+        unsigned long cp = bxm_decode_utf8(p, &len);
+        if (bxm_is_name_start_code_point(cp)) is_name = 1;
+        else if (bxm_is_name_code_point(cp)) is_name = 0;
+        else return 0;
+    }
+    p->pos = p->pos + len;
+    bxm_scan_name_chars(p);
+    *out = bxm_slice(p->src + start, p->pos - start);
+    return is_name ? BXM_K_NAME : BXM_K_NMTOKEN;
+}
+
+/* `Name ';'` after '&' or '%' */
+static int bxm_scan_reference_name(bxm_parser *p, const char *what, bxm_s *out) {
+    int e = bxm_scan_name(p, what, out);
+    if (e) return e;
+    if (bxm_peek(p) != ';') return bxm_err_here(p, "Expected ';' after the entity name but found");
+    p->pos = p->pos + 1;
+    return 0;
+}
+
+/* The rest of `&#...;` after "&#": the code point, which must be a Char. */
+static int bxm_scan_char_ref(bxm_parser *p, long ref_pos, unsigned long *out) {
+    long text_start = p->pos - 2;
+    int hex = bxm_peek(p) == 'x';
+    unsigned long value = 0;
+    long digits = 0;
+    if (hex) p->pos = p->pos + 1;
+    for (;;) {
+        int c = bxm_peek(p);
+        unsigned long digit;
+        if (c >= '0' && c <= '9') digit = (unsigned long)(c - '0');
+        else if (hex && c >= 'a' && c <= 'f') digit = (unsigned long)(c - 'a' + 10);
+        else if (hex && c >= 'A' && c <= 'F') digit = (unsigned long)(c - 'A' + 10);
+        else break;
+        if (value < 0x1000000UL) value = value * (hex ? 16 : 10) + digit;
+        else value = 0xFFFFFFFFUL;
+        digits = digits + 1;
+        p->pos = p->pos + 1;
+    }
+    if (digits == 0 || bxm_peek(p) != ';')
+        return bxm_err_here(p, "Invalid character reference: expected a number followed by ';' but found");
+    p->pos = p->pos + 1;
+    if (!bxm_is_xml_char(value))
+        return bxm_err_named(p, ref_pos, "Character reference", bxm_slice(p->src + text_start, p->pos - text_start),
+                             " is not a valid XML character");
+    *out = value;
+    return 0;
+}
+
+/* A Plain, System or Pubid literal after the opening quote: no references; the kinds differ
+ * in the characters they admit. */
+static int bxm_scan_simple_literal(bxm_parser *p, int quote, long open, int literal, bxm_s *out) {
+    long start = p->pos;
+    for (;;) {
+        int c = bxm_peek(p);
+        if (bxm_at_end(p)) return bxm_err(p, open, "Unterminated quoted string");
+        if (c == quote) {
+            *out = bxm_slice(p->src + start, p->pos - start);
+            p->pos = p->pos + 1;
+            return 0;
+        }
+        if (literal == BXM_LIT_PUBID && !bxm_is_pubid_char(c)) return bxm_err_here(p, "Invalid character in a public identifier:");
+        if ((c == '<' || c == '>') && literal == BXM_LIT_PLAIN) return bxm_err_here(p, "Invalid character in a quoted string:");
+        if (c >= 0x80) {
+            long len;
+            int e = bxm_check_non_ascii_char(p, &len);
+            if (e) return e;
+            p->pos = p->pos + len;
+        } else if (c < 0x20 && !bxm_is_ws(c)) return bxm_err_invalid_char(p);
+        else p->pos = p->pos + 1;
+    }
+}
+
+/* The value as an attribute of a tokenized type has it: spaces at the ends dropped, runs of
+ * spaces made one. */
+static void bxm_collapse_spaces(bxm_buf *b) {
+    long a = 0, e = b->n, i, w = 0;
+    int previous_space = 0;
+    while (a < e && b->p[a] == ' ') a = a + 1;
+    while (e > a && b->p[e - 1] == ' ') e = e - 1;
+    for (i = a; i < e; i = i + 1) {
+        int space = b->p[i] == ' ';
+        if (!space || !previous_space) { b->p[w] = b->p[i]; w = w + 1; }
+        previous_space = space;
+    }
+    b->n = w;
+}
+
+/* AttValue after the opening quote, normalized: a character reference gives the character,
+ * an entity reference its replacement text (normalized the same way), a white space
+ * character a space; then, for a tokenized type (collapse), the spaces are trimmed. */
+static int bxm_scan_att_value(bxm_parser *p, int quote, int collapse, bxm_s *out) {
+    unsigned long literal_frame = p->frame_id;
+    long open_pos = bxm_here(p);
+    long start = p->pos;
+    int copied = 0;
+    bxm_buf *buf = &p->scratch;
+    buf->n = 0;
+    for (;;) {
+        long stop = bxm_next_stop(p, BXM_STOP_ATT_VALUE);
+        int c;
+        if (stop != p->pos) {
+            if (copied) bxm_buf_add(buf, (const char *)p->src + p->pos, stop - p->pos);
+            p->pos = stop;
+        }
+        c = bxm_peek(p);
+        if (bxm_at_end(p)) {
+            if (p->frame_id != literal_frame) { bxm_pop_frame(p); continue; }
+            return bxm_err(p, open_pos, "Unterminated attribute value");
+        }
+        if (c == quote && p->frame_id == literal_frame) {
+            long end = p->pos;
+            p->pos = p->pos + 1;
+            if (!copied && !collapse) { *out = bxm_slice(p->src + start, end - start); return 0; }
+            if (!copied) bxm_buf_add(buf, (const char *)p->src + start, end - start);
+            if (collapse) bxm_collapse_spaces(buf);
+            if (buf->oom) return BXM_E_MEMORY;
+            return bxm_keep(p, buf->p, buf->n, out);
+        }
+        if (!copied && (c == '&' || c == '\r' || c == '\t' || c == '\n')) {
+            bxm_buf_add(buf, (const char *)p->src + start, p->pos - start);
+            copied = 1;
+        }
+        if (c == '<') return bxm_err(p, bxm_here(p), "'<' is not allowed in attribute values");
+        if (c == '&') {
+            long ref_pos = bxm_here(p);
+            int e;
+            p->pos = p->pos + 1;
+            if (bxm_peek(p) == '#') {
+                unsigned long cp;
+                p->pos = p->pos + 1;
+                e = bxm_scan_char_ref(p, ref_pos, &cp);
+                if (e) return e;
+                bxm_buf_utf8(buf, cp);
+            } else {
+                bxm_s name, text;
+                int res, byte;
+                e = bxm_scan_reference_name(p, "Expected an entity name after '&' but found", &name);
+                if (e) return e;
+                e = bxm_resolve_general_entity(p, name, ref_pos, 1, &res, &byte, &text);
+                if (e) return e;
+                if (res == BXM_RES_BYTE) bxm_buf_push(buf, byte);
+                else if (res == BXM_RES_TEXT) {
+                    e = bxm_push_frame(p, text, BXM_INCL_LITERAL, name, 0, ref_pos);
+                    if (e) return e;
+                } else bxm_push_reference(buf, name);
+            }
+        } else if (c == '\r' && bxm_in_document(p)) {
+            /* a line end in the document (CR or CRLF) is one newline, so one space */
+            bxm_buf_push(buf, ' ');
+            p->pos = p->pos + 1;
+            if (bxm_peek(p) == '\n') p->pos = p->pos + 1;
+        } else if (c == '\t' || c == '\n' || c == '\r') {
+            bxm_buf_push(buf, ' ');
+            p->pos = p->pos + 1;
+        } else if (c < 0x20 || c >= 0x80) return bxm_err_at_entry(p, c);
+        else {
+            /* '>', '=' or the other quote: plain data here */
+            if (copied) bxm_buf_push(buf, c);
+            p->pos = p->pos + 1;
+        }
+    }
+}
+
+/* EntityValue after the opening quote: character references are included; parameter-entity
+ * references are included in literal, which the internal subset proper does not allow;
+ * general entity references are checked for form and kept as written. */
+static int bxm_scan_entity_value(bxm_parser *p, int quote, bxm_s *out) {
+    unsigned long literal_frame = p->frame_id;
+    int in_internal_subset = bxm_in_document(p);
+    long open_pos = bxm_here(p);
+    bxm_buf *buf = &p->scratch;
+    buf->n = 0;
+    for (;;) {
+        int c = bxm_peek(p);
+        int e;
+        if (bxm_at_end(p)) {
+            if (p->frame_id != literal_frame) { bxm_pop_frame(p); continue; }
+            return bxm_err(p, open_pos, "Unterminated entity value");
+        }
+        if (c == quote && p->frame_id == literal_frame) {
+            p->pos = p->pos + 1;
+            if (buf->oom) return BXM_E_MEMORY;
+            return bxm_keep(p, buf->p, buf->n, out);
+        }
+        if (c == '%') {
+            long ref_pos = bxm_here(p);
+            bxm_s name;
+            bxm_entity *ent;
+            p->pos = p->pos + 1;
+            e = bxm_scan_reference_name(p, "Expected a parameter entity name after '%' but found", &name);
+            if (e) return e;
+            if (in_internal_subset)
+                return bxm_err(p, ref_pos, "Parameter entity references are not allowed inside markup declarations in the internal subset");
+            p->saw_pe_reference = 1;
+            ent = bxm_entity_get(p->parameter, name);
+            if (ent && ent->kind == BXM_ENT_INTERNAL) {
+                e = bxm_push_frame(p, ent->text, BXM_INCL_LITERAL, name, 1, ref_pos);
+                if (e) return e;
+            } else if (ent) {
+                return bxm_err_named(p, ref_pos, "External parameter entity", name,
+                                     " cannot be included because external entities are not loaded");
+            } else return bxm_err_named(p, ref_pos, "Parameter entity", name, " is not declared");
+        } else if (c == '&') {
+            long ref_pos = bxm_here(p);
+            p->pos = p->pos + 1;
+            if (bxm_peek(p) == '#') {
+                unsigned long cp;
+                p->pos = p->pos + 1;
+                e = bxm_scan_char_ref(p, ref_pos, &cp);
+                if (e) return e;
+                bxm_buf_utf8(buf, cp);
+            } else {
+                bxm_s name;
+                e = bxm_scan_reference_name(p, "Expected an entity name after '&' but found", &name);
+                if (e) return e;
+                bxm_push_reference(buf, name);
+            }
+        } else if (c == '\r' && bxm_in_document(p)) {
+            bxm_buf_push(buf, '\n');
+            p->pos = p->pos + 1;
+            if (bxm_peek(p) == '\n') p->pos = p->pos + 1;
+        } else if (c < 0x20 && !bxm_is_ws(c)) return bxm_err_invalid_char(p);
+        else {
+            long len = 1;
+            if (c >= 0x80) {
+                e = bxm_check_non_ascii_char(p, &len);
+                if (e) return e;
+            }
+            bxm_buf_add(buf, (const char *)p->src + p->pos, len);
+            p->pos = p->pos + len;
+        }
+    }
+}
+
+/* ---- scanner: comments, processing instructions, CDATA ---- */
+
+/* Moves the cursor to limit over bytes that are dropped, refusing invalid characters. */
+static int bxm_skip_dropped(bxm_parser *p, long limit) {
+    for (;;) {
+        long stop = bxm_next_stop(p, BXM_STOP_SKIPPED);
+        int c;
+        if (stop > limit) stop = limit;
+        p->pos = stop;
+        if (stop >= limit) return 0;
+        c = bxm_peek(p);
+        if ((c < 0x20 && !bxm_is_ws(c)) || c >= 0x80) return bxm_err_at_entry(p, c);
+        p->pos = p->pos + 1;
+    }
+}
+
+/* src[start..end] as data handed on (a kept comment or processing instruction): line ends
+ * normalized if this is the document. */
+static int bxm_kept(bxm_parser *p, long start, long end, bxm_s *out) {
+    long i;
+    bxm_buf *b = &p->scratch2;
+    *out = bxm_slice((const unsigned char *)"", 0);
+    if (!p->keep_markup) return 0;
+    *out = bxm_slice(p->src + start, end - start);
+    if (!bxm_in_document(p)) return 0;
+    for (i = start; i < end; i = i + 1) if (p->src[i] == '\r') break;
+    if (i >= end) return 0;
+    b->n = 0;
+    bxm_buf_add(b, (const char *)p->src + start, i - start);
+    while (i < end) {
+        if (p->src[i] == '\r') {
+            bxm_buf_push(b, '\n');
+            if (i + 1 < end && p->src[i + 1] == '\n') i = i + 1;
+        } else bxm_buf_push(b, p->src[i]);
+        i = i + 1;
+    }
+    if (b->oom) return BXM_E_MEMORY;
+    return bxm_keep(p, b->p, b->n, out);
+}
+
+/* The rest of a comment after "<!--": its text. */
+static int bxm_scan_comment(bxm_parser *p, long start_pos, bxm_s *out) {
+    long body_start = p->pos;
+    long dashes = bxm_find(p->src, p->pos, p->n, "--");
+    int e = bxm_skip_dropped(p, dashes < 0 ? p->n : dashes);
+    if (e) return e;
+    if (dashes < 0) return bxm_err(p, start_pos, "Unterminated comment");
+    if (bxm_peek_at(p, dashes + 2) == '>') {
+        p->pos = dashes + 3;
+        return bxm_kept(p, body_start, dashes, out);
+    }
+    return bxm_err(p, bxm_here(p), "'--' is not allowed inside a comment");
+}
+
+/* The rest of a processing instruction after its target. */
+static int bxm_finish_pi(bxm_parser *p, long start_pos, bxm_s target, bxm_s *data) {
+    long data_start, close;
+    int e;
+    *data = bxm_slice((const unsigned char *)"", 0);
+    if (bxm_eq_ascii_ignore_case(target, "xml"))
+        return bxm_err(p, start_pos, "'<?xml' is reserved for the XML declaration, which is only allowed at the very start of the document");
+    if (bxm_starts_with(p, "?>")) { p->pos = p->pos + 2; return 0; }
+    if (!bxm_is_ws(bxm_peek(p)))
+        return bxm_err_here(p, "Expected whitespace or '?>' after the processing instruction target but found");
+    while (!bxm_at_end(p) && bxm_is_ws(bxm_peek(p))) p->pos = p->pos + 1;
+    data_start = p->pos;
+    close = bxm_find(p->src, p->pos, p->n, "?>");
+    e = bxm_skip_dropped(p, close < 0 ? p->n : close);
+    if (e) return e;
+    if (close < 0) return bxm_err(p, start_pos, "Unterminated processing instruction");
+    p->pos = close + 2;
+    return bxm_kept(p, data_start, close, data);
+}
+
+/* The body of a CDATA section after "<![CDATA[", added to out with line ends normalized;
+ * the cursor ends after "]]>". */
+static int bxm_scan_cdata(bxm_parser *p, long start_pos, bxm_buf *out) {
+    long close = bxm_find(p->src, p->pos, p->n, "]]>");
+    long limit = close < 0 ? p->n : close;
+    for (;;) {
+        long stop = bxm_next_stop(p, BXM_STOP_SKIPPED);
+        int c;
+        if (stop > limit) stop = limit;
+        bxm_buf_add(out, (const char *)p->src + p->pos, stop - p->pos);
+        p->pos = stop;
+        if (stop >= limit) break;
+        c = bxm_peek(p);
+        if (c == '\r' && bxm_in_document(p)) {
+            bxm_buf_push(out, '\n');
+            p->pos = p->pos + 1;
+            if (bxm_peek(p) == '\n') p->pos = p->pos + 1;
+        } else if ((c < 0x20 && !bxm_is_ws(c)) || c >= 0x80) return bxm_err_at_entry(p, c);
+        else { bxm_buf_push(out, c); p->pos = p->pos + 1; }
+    }
+    if (close < 0) return bxm_err(p, start_pos, "Unterminated CDATA section");
+    p->pos = limit + 3;
+    return 0;
+}
+
+/* ---- scanner: tokens of markup ---- */
+
+static void bxm_set_tok(bxm_parser *p, int kind, long pos, int spaced) {
+    p->tok.kind = kind; p->tok.pos = pos; p->tok.frame = p->frame_id; p->tok.spaced = spaced;
+}
+
+/* The next token anywhere outside element content.  White space between tokens is taken
+ * here and told as tok.spaced; a quoted literal is read the way literal says. */
+static int bxm_next(bxm_parser *p, int literal, int collapse) {
+    int spaced = 0;
+    p->tok.has_entity = 0;
+    for (;;) {
+        int c = bxm_peek(p);
+        long pos = bxm_here(p);
+        int e;
+        if (bxm_at_end(p)) {
+            /* parameter-entity text included as declarations just ends, counting as white space */
+            if (bxm_in_entity(p, BXM_INCL_DECLARATIONS)) { bxm_pop_frame(p); spaced = 1; continue; }
+            p->tok.has_entity = p->is_entity;
+            p->tok.a = p->ename;
+            bxm_set_tok(p, BXM_K_EOF, pos, spaced);
+            return 0;
+        }
+        switch (c) {
+        case ' ': case '\t': case '\n': case '\r':
+            p->pos = p->pos + 1;
+            spaced = 1;
+            continue;
+        case '<': {
+            int next = bxm_peek_at(p, p->pos + 1);
+            if (next == '?') {
+                int at_document_start = bxm_in_document(p) && pos == p->content_start;
+                bxm_s target;
+                p->pos = p->pos + 2;
+                e = bxm_scan_name(p, "Expected a processing instruction target after '<?' but found", &target);
+                if (e) return e;
+                if (bxm_eq_ascii(target, "xml") && at_document_start) { bxm_set_tok(p, BXM_K_XML_DECL, pos, spaced); return 0; }
+                bxm_set_tok(p, BXM_K_PI, pos, spaced);
+                e = bxm_finish_pi(p, pos, target, &p->tok.b);
+                if (e) return e;
+                p->tok.a = target;
+                return 0;
+            }
+            if (next == '/') {
+                p->pos = p->pos + 2;
+                bxm_set_tok(p, BXM_K_END_TAG, pos, spaced);
+                return bxm_scan_name(p, "Expected an element name after '</' but found", &p->tok.a);
+            }
+            if (next == '!') {
+                if (bxm_starts_with(p, "<!--")) {
+                    p->pos = p->pos + 4;
+                    bxm_set_tok(p, BXM_K_COMMENT, pos, spaced);
+                    return bxm_scan_comment(p, pos, &p->tok.a);
+                }
+                if (bxm_starts_with(p, "<!DOCTYPE")) { p->pos = p->pos + 9; p->tok.decl = BXM_DECL_DOCTYPE; }
+                else if (bxm_starts_with(p, "<!ELEMENT")) { p->pos = p->pos + 9; p->tok.decl = BXM_DECL_ELEMENT; }
+                else if (bxm_starts_with(p, "<!ATTLIST")) { p->pos = p->pos + 9; p->tok.decl = BXM_DECL_ATTLIST; }
+                else if (bxm_starts_with(p, "<!ENTITY")) { p->pos = p->pos + 8; p->tok.decl = BXM_DECL_ENTITY; }
+                else if (bxm_starts_with(p, "<!NOTATION")) { p->pos = p->pos + 10; p->tok.decl = BXM_DECL_NOTATION; }
+                else if (bxm_starts_with(p, "<![CDATA[")) return bxm_err(p, pos, "CDATA sections are only allowed inside elements");
+                else if (bxm_starts_with(p, "<![")) return bxm_err(p, pos, "Conditional sections are only allowed in the external DTD subset");
+                else return bxm_err(p, pos, "'<!' must begin a comment, '<![CDATA[', or a DOCTYPE, ELEMENT, ATTLIST, ENTITY or NOTATION declaration");
+                bxm_set_tok(p, BXM_K_DECL, pos, spaced);
+                return 0;
+            }
+            p->pos = p->pos + 1;
+            bxm_set_tok(p, BXM_K_START_TAG, pos, spaced);
+            return bxm_scan_name(p, "Expected an element name after '<' but found", &p->tok.a);
+        }
+        case '"': case '\'':
+            p->pos = p->pos + 1;
+            if (literal == BXM_LIT_NONE) { p->tok.cp = (unsigned long)c; bxm_set_tok(p, BXM_K_UNEXPECTED, pos, spaced); return 0; }
+            {
+                unsigned long frame = p->frame_id;
+                if (literal == BXM_LIT_ATT_VALUE) e = bxm_scan_att_value(p, c, collapse, &p->tok.a);
+                else if (literal == BXM_LIT_ENTITY_VALUE) e = bxm_scan_entity_value(p, c, &p->tok.a);
+                else e = bxm_scan_simple_literal(p, c, pos, literal, &p->tok.a);
+                if (e) return e;
+                bxm_set_tok(p, BXM_K_LITERAL, pos, spaced);
+                p->tok.frame = p->frame_id;
+                (void)frame;
+            }
+            return 0;
+        case '=': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_EQ, pos, spaced); return 0;
+        case '>': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_GT, pos, spaced); return 0;
+        case '/':
+            p->pos = p->pos + 1;
+            if (bxm_peek(p) != '>') return bxm_err_here(p, "Expected '>' after '/' but found");
+            p->pos = p->pos + 1;
+            bxm_set_tok(p, BXM_K_SLASH_GT, pos, spaced);
+            return 0;
+        case '(': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_PAREN_OPEN, pos, spaced); return 0;
+        case ')': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_PAREN_CLOSE, pos, spaced); return 0;
+        case '|': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_BAR, pos, spaced); return 0;
+        case ',': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_COMMA, pos, spaced); return 0;
+        case '?': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_QUESTION, pos, spaced); return 0;
+        case '*': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_STAR, pos, spaced); return 0;
+        case '+': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_PLUS, pos, spaced); return 0;
+        case '[': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_BRACKET_OPEN, pos, spaced); return 0;
+        case ']': p->pos = p->pos + 1; bxm_set_tok(p, BXM_K_BRACKET_CLOSE, pos, spaced); return 0;
+        case '#':
+            p->pos = p->pos + 1;
+            bxm_set_tok(p, BXM_K_HASH, pos, spaced);
+            return bxm_scan_name(p, "Expected a keyword after '#' but found", &p->tok.a);
+        case '%': {
+            bxm_s name;
+            p->pos = p->pos + 1;
+            if (!bxm_at_name_start(p)) { bxm_set_tok(p, BXM_K_PERCENT, pos, spaced); return 0; }
+            e = bxm_scan_name(p, "Expected a parameter entity name after '%' but found", &name);
+            if (e) return e;
+            if (bxm_peek(p) != ';') { bxm_set_tok(p, BXM_K_PERCENT_NAME, pos, spaced); p->tok.a = name; return 0; }
+            p->pos = p->pos + 1;
+            if (!bxm_in_entity(p, BXM_INCL_DECLARATIONS)) { bxm_set_tok(p, BXM_K_PE_REFERENCE, pos, spaced); p->tok.a = name; return 0; }
+            /* in replacement text a reference may stand between any two tokens of a
+             * declaration; it is included in place and counts as white space on both sides */
+            e = bxm_include_parameter_entity(p, name, pos);
+            if (e) return e;
+            spaced = 1;
+            continue;
+        }
+        default: {
+            int kind;
+            bxm_s run;
+            long len = 1;
+            long ignored;
+            if (c < 0x20) return bxm_err_invalid_char(p);
+            kind = bxm_scan_name_run(p, &run);
+            if (kind) { bxm_set_tok(p, kind, pos, spaced); p->tok.a = run; return 0; }
+            if (c >= 0x80) {
+                e = bxm_check_non_ascii_char(p, &len);
+                if (e) return e;
+            }
+            p->tok.cp = bxm_decode_utf8(p, &ignored);
+            p->pos = p->pos + len;
+            bxm_set_tok(p, BXM_K_UNEXPECTED, pos, spaced);
+            return 0;
+        }
+        }
+    }
+}
+
+/* Takes `S? '>'` if that is what comes next. */
+static int bxm_take_gt(bxm_parser *p) {
+    long q = p->pos;
+    while (q < p->n && bxm_is_ws(p->src[q])) q = q + 1;
+    if (q < p->n && p->src[q] == '>') { p->pos = q + 1; return 1; }
+    return 0;
+}
+
+/* ---- scanner: tokens of element content ---- */
+
+/* The next token inside an element: one longest run of text (CDATA sections, references and
+ * included entities folded in; comments and processing instructions dropped unless they are
+ * kept), a StartTag or EndTag, or Eof. */
+static int bxm_next_content(bxm_parser *p) {
+    long start = p->pos;
+    long text_pos = bxm_here(p);
+    int copied = 0;
+    bxm_buf *buf = &p->scratch;
+    int e;
+    buf->n = 0;
+    p->tok.has_entity = 0;
+    for (;;) {
+        long stop = bxm_next_stop(p, BXM_STOP_CONTENT);
+        int c, have_text;
+        if (stop != p->pos) {
+            p->pos = stop;
+            if (copied) { bxm_buf_add(buf, (const char *)p->src + start, p->pos - start); start = p->pos; }
+        }
+        c = bxm_peek(p);
+        have_text = copied ? (buf->n > 0 || p->pos > start) : p->pos > start;
+        if (bxm_at_end(p) || c == '<') {
+            int next = bxm_peek_at(p, p->pos + 1);
+            int is_pi = !bxm_at_end(p) && next == '?';
+            int is_comment = !bxm_at_end(p) && next == '!' && bxm_starts_with(p, "<!--");
+            int is_cdata = !bxm_at_end(p) && next == '!' && bxm_starts_with(p, "<![CDATA[");
+            long pos = bxm_here(p);
+            if (bxm_at_end(p) && bxm_in_entity(p, BXM_INCL_CONTENT)) {
+                if (!copied) { bxm_buf_add(buf, (const char *)p->src + start, p->pos - start); copied = 1; }
+                bxm_pop_frame(p);
+                start = p->pos;
+                continue;
+            }
+            if (is_cdata || ((is_pi || is_comment) && !p->keep_markup)) {
+                if (!copied) { bxm_buf_add(buf, (const char *)p->src + start, p->pos - start); copied = 1; }
+                if (is_cdata) {
+                    p->pos = p->pos + 9;
+                    e = bxm_scan_cdata(p, pos, buf);
+                    if (e) return e;
+                } else if (is_pi) {
+                    bxm_s target, data;
+                    p->pos = p->pos + 2;
+                    e = bxm_scan_name(p, "Expected a processing instruction target after '<?' but found", &target);
+                    if (e) return e;
+                    e = bxm_finish_pi(p, pos, target, &data);
+                    if (e) return e;
+                } else {
+                    bxm_s body;
+                    p->pos = p->pos + 4;
+                    e = bxm_scan_comment(p, pos, &body);
+                    if (e) return e;
+                }
+                start = p->pos;
+                continue;
+            }
+            if (have_text) {
+                /* a tag, a kept comment or the end closes the run; it is left for the next call */
+                if (copied) {
+                    bxm_buf_add(buf, (const char *)p->src + start, p->pos - start);
+                    if (buf->oom) return BXM_E_MEMORY;
+                    e = bxm_keep(p, buf->p, buf->n, &p->tok.a);
+                    if (e) return e;
+                } else p->tok.a = bxm_slice(p->src + start, p->pos - start);
+                bxm_set_tok(p, BXM_K_TEXT, text_pos, 0);
+                return 0;
+            }
+            if (bxm_at_end(p)) {
+                p->tok.has_entity = p->is_entity;
+                p->tok.a = p->ename;
+                bxm_set_tok(p, BXM_K_EOF, bxm_here(p), 0);
+                return 0;
+            }
+            if (is_pi) {
+                bxm_s target;
+                unsigned long frame = p->frame_id;
+                p->pos = p->pos + 2;
+                e = bxm_scan_name(p, "Expected a processing instruction target after '<?' but found", &target);
+                if (e) return e;
+                e = bxm_finish_pi(p, pos, target, &p->tok.b);
+                if (e) return e;
+                p->tok.a = target;
+                bxm_set_tok(p, BXM_K_PI, pos, 0);
+                p->tok.frame = frame;
+                return 0;
+            }
+            if (is_comment) {
+                unsigned long frame = p->frame_id;
+                p->pos = p->pos + 4;
+                e = bxm_scan_comment(p, pos, &p->tok.a);
+                if (e) return e;
+                bxm_set_tok(p, BXM_K_COMMENT, pos, 0);
+                p->tok.frame = frame;
+                return 0;
+            }
+            if (next == '!') return bxm_err(p, pos, "Expected a comment or CDATA section after '<!'");
+            if (next == '/') {
+                p->pos = p->pos + 2;
+                bxm_set_tok(p, BXM_K_END_TAG, pos, 0);
+                return bxm_scan_name(p, "Expected an element name after '</' but found", &p->tok.a);
+            }
+            p->pos = p->pos + 1;
+            bxm_set_tok(p, BXM_K_START_TAG, pos, 0);
+            return bxm_scan_name(p, "Expected an element name after '<' but found", &p->tok.a);
+        }
+        if (c == '&') {
+            long ref_pos = bxm_here(p);
+            if (!copied) { bxm_buf_add(buf, (const char *)p->src + start, p->pos - start); copied = 1; }
+            p->pos = p->pos + 1;
+            if (bxm_peek(p) == '#') {
+                unsigned long cp;
+                p->pos = p->pos + 1;
+                e = bxm_scan_char_ref(p, ref_pos, &cp);
+                if (e) return e;
+                bxm_buf_utf8(buf, cp);
+            } else {
+                bxm_s name, text;
+                int res, byte;
+                e = bxm_scan_reference_name(p, "Expected an entity name after '&' but found", &name);
+                if (e) return e;
+                e = bxm_resolve_general_entity(p, name, ref_pos, 0, &res, &byte, &text);
+                if (e) return e;
+                if (res == BXM_RES_BYTE) bxm_buf_push(buf, byte);
+                else if (res == BXM_RES_TEXT) {
+                    e = bxm_push_frame(p, text, BXM_INCL_CONTENT, name, 0, ref_pos);
+                    if (e) return e;
+                } else bxm_push_reference(buf, name);
+            }
+            start = p->pos;
+        } else if (c == '>') {
+            if (p->pos >= 2 && p->src[p->pos - 1] == ']' && p->src[p->pos - 2] == ']')
+                return bxm_err(p, bxm_in_document(p) ? p->pos - 2 : bxm_here(p), "']]>' is only allowed as the end of a CDATA section");
+            if (copied) { bxm_buf_push(buf, c); start = p->pos + 1; }
+            p->pos = p->pos + 1;
+        } else if (c == '\r' && bxm_in_document(p)) {
+            if (!copied) { bxm_buf_add(buf, (const char *)p->src + start, p->pos - start); copied = 1; }
+            bxm_buf_push(buf, '\n');
+            p->pos = p->pos + 1;
+            if (bxm_peek(p) == '\n') p->pos = p->pos + 1;
+            start = p->pos;
+        } else if (c == '\r') {
+            if (copied) { bxm_buf_push(buf, c); start = p->pos + 1; }
+            p->pos = p->pos + 1;
+        } else return bxm_err_at_entry(p, c);
+    }
+}
+
+/* ---- output: what the two sinks share ---- */
+
+static int bxm_push_prop(bxm_parser *p, bxm_s key, bxm_node *val) {
+    if (p->props_n >= p->props_cap) {
+        long nc = p->props_cap ? p->props_cap * 2 : 64;
+        bxm_prop *np = (bxm_prop *)realloc(p->props, (size_t)(nc * (long)sizeof(bxm_prop)));
+        if (!np) return BXM_E_MEMORY;
+        p->props = np; p->props_cap = nc;
+    }
+    p->props[p->props_n].key = key;
+    p->props[p->props_n].val = val;
+    p->props_n = p->props_n + 1;
+    return 0;
+}
+
+static int bxm_push_item(bxm_parser *p, bxm_node *val) {
+    if (p->items_n >= p->items_cap) {
+        long nc = p->items_cap ? p->items_cap * 2 : 64;
+        bxm_node **np = (bxm_node **)realloc(p->items, (size_t)(nc * (long)sizeof(bxm_node *)));
+        if (!np) return BXM_E_MEMORY;
+        p->items = np; p->items_cap = nc;
+    }
+    p->items[p->items_n] = val;
+    p->items_n = p->items_n + 1;
+    return 0;
+}
+
+static bxm_node *bxm_new(bxm_parser *p, int kind) {
+    bxm_node *nd = (bxm_node *)bxm_alloc(p->d, (long)sizeof(bxm_node));
+    if (!nd) return 0;
+    memset(nd, 0, sizeof(bxm_node));
+    nd->kind = kind;
+    return nd;
+}
+
+static bxm_node *bxm_str(bxm_parser *p, bxm_s s) {
+    bxm_node *nd = bxm_new(p, BXM_STRING);
+    if (nd) nd->s = s;
+    return nd;
+}
+
+static bxm_s bxm_lit(const char *s) { return bxm_slice((const unsigned char *)s, (long)strlen(s)); }
+
+/* the properties pushed since mark, as an object */
+static bxm_node *bxm_object_from(bxm_parser *p, long mark) {
+    bxm_node *nd = bxm_new(p, BXM_OBJECT);
+    long n = p->props_n - mark;
+    if (!nd) return 0;
+    if (n > 0) {
+        nd->props = (bxm_prop *)bxm_alloc(p->d, n * (long)sizeof(bxm_prop));
+        if (!nd->props) return 0;
+        memcpy(nd->props, p->props + mark, (size_t)(n * (long)sizeof(bxm_prop)));
+    }
+    nd->count = n;
+    p->props_n = mark;
+    return nd;
+}
+
+static bxm_node *bxm_array_of(bxm_parser *p, bxm_node **items, long n) {
+    bxm_node *nd = bxm_new(p, BXM_ARRAY);
+    if (!nd) return 0;
+    if (n > 0) {
+        nd->items = (bxm_node **)bxm_alloc(p->d, n * (long)sizeof(bxm_node *));
+        if (!nd->items) return 0;
+        memcpy(nd->items, items, (size_t)(n * (long)sizeof(bxm_node *)));
+    }
+    nd->count = n;
+    return nd;
+}
+
+static bxm_sframe *bxm_top(bxm_parser *p) { return &p->stack[p->stack_n - 1]; }
+
+static int bxm_sink_begin_element(bxm_parser *p, bxm_s name) {
+    bxm_sframe *f;
+    if (p->stack_n >= p->stack_cap) {
+        long nc = p->stack_cap ? p->stack_cap * 2 : 64;
+        bxm_sframe *ns = (bxm_sframe *)realloc(p->stack, (size_t)(nc * (long)sizeof(bxm_sframe)));
+        if (!ns) return BXM_E_MEMORY;
+        p->stack = ns; p->stack_cap = nc;
+    }
+    f = &p->stack[p->stack_n];
+    p->stack_n = p->stack_n + 1;
+    f->name = name;
+    f->attribute_count = 0;
+    f->props_mark = p->props_n;
+    f->text_mark = p->runs_n;
+    f->text_prop = -1;
+    f->children_mark = p->items_n;
+    return 0;
+}
+
+static int bxm_sink_attribute(bxm_parser *p, bxm_s name, bxm_s value) {
+    bxm_node *v = bxm_str(p, value);
+    if (!v) return BXM_E_MEMORY;
+    if (p->compact) {
+        unsigned char *joined = (unsigned char *)bxm_alloc(p->d, name.n + 1);
+        if (!joined) return BXM_E_MEMORY;
+        joined[0] = '@';
+        memcpy(joined + 1, name.p, (size_t)name.n);
+        bxm_top(p)->attribute_count = bxm_top(p)->attribute_count + 1;
+        return bxm_push_prop(p, bxm_slice(joined, name.n + 1), v);
+    }
+    return bxm_push_prop(p, name, v);
+}
+
+static int bxm_is_ws_only(bxm_s text) {
+    long i;
+    for (i = 0; i < text.n; i = i + 1) if (!bxm_is_ws(text.p[i])) return 0;
+    return 1;
+}
+
+static int bxm_sink_text(bxm_parser *p, bxm_s text) {
+    int ws_only;
+    bxm_sframe *f;
+    if (!p->compact) {
+        bxm_node *v = bxm_str(p, text);
+        if (!v) return BXM_E_MEMORY;
+        return bxm_push_item(p, v);
+    }
+    ws_only = bxm_is_ws_only(text);
+    if (p->runs_n >= p->runs_cap) {
+        long nc = p->runs_cap ? p->runs_cap * 2 : 64;
+        bxm_run *nr = (bxm_run *)realloc(p->runs, (size_t)(nc * (long)sizeof(bxm_run)));
+        if (!nr) return BXM_E_MEMORY;
+        p->runs = nr; p->runs_cap = nc;
+    }
+    p->runs[p->runs_n].text = text;
+    p->runs[p->runs_n].ws = ws_only;
+    p->runs_n = p->runs_n + 1;
+    f = bxm_top(p);
+    if (!ws_only && f->text_prop < 0) {
+        /* the place of "#text" among the children is where the first text that is not white
+         * space stood; its value comes when the element ends */
+        f->text_prop = p->props_n;
+        return bxm_push_prop(p, bxm_lit("#text"), 0);
+    }
+    return 0;
+}
+
+static int bxm_sink_comment(bxm_parser *p, bxm_s text) {
+    long mark = p->props_n;
+    bxm_node *v, *node;
+    if (p->compact) return 0;
+    v = bxm_str(p, text);
+    if (!v || bxm_push_prop(p, bxm_lit("comment"), v)) return BXM_E_MEMORY;
+    node = bxm_object_from(p, mark);
+    if (!node) return BXM_E_MEMORY;
+    return bxm_push_item(p, node);
+}
+
+static int bxm_sink_pi(bxm_parser *p, bxm_s target, bxm_s data) {
+    long mark = p->props_n;
+    bxm_node *t, *dn, *node;
+    if (p->compact) return 0;
+    t = bxm_str(p, target);
+    dn = bxm_str(p, data);
+    if (!t || !dn || bxm_push_prop(p, bxm_lit("target"), t) || bxm_push_prop(p, bxm_lit("data"), dn)) return BXM_E_MEMORY;
+    node = bxm_object_from(p, mark);
+    if (!node) return BXM_E_MEMORY;
+    return bxm_push_item(p, node);
+}
+
+/* the text runs since mark as one text; in mixed content the runs that are only white
+ * space are left out */
+static int bxm_concat_text(bxm_parser *p, long mark, int skip_ws_only, bxm_s *out) {
+    long i, len = 0, kept = 0, first = -1;
+    unsigned char *r;
+    for (i = mark; i < p->runs_n; i = i + 1) {
+        if (skip_ws_only && p->runs[i].ws) continue;
+        if (first < 0) first = i;
+        kept = kept + 1;
+        len = len + p->runs[i].text.n;
+    }
+    *out = bxm_slice((const unsigned char *)"", 0);
+    if (kept == 0) return 0;
+    if (kept == 1) { *out = p->runs[first].text; return 0; }
+    if (len == 0) return 0;
+    r = (unsigned char *)bxm_alloc(p->d, len);
+    if (!r) return BXM_E_MEMORY;
+    len = 0;
+    for (i = mark; i < p->runs_n; i = i + 1) {
+        if (skip_ws_only && p->runs[i].ws) continue;
+        if (p->runs[i].text.n > 0) memcpy(r + len, p->runs[i].text.p, (size_t)p->runs[i].text.n);
+        len = len + p->runs[i].text.n;
+    }
+    *out = bxm_slice(r, len);
+    return 0;
+}
+
+/* Children that repeat a name become one property, at the place of the first, whose value is
+ * the array of their values. */
+static int bxm_fold_repeats(bxm_parser *p, long mark) {
+    bxm_prop *children = p->props + mark;
+    long n = p->props_n - mark;
+    long *group_of, *first, *count;
+    long groups = 0, i, g;
+    int map = 0, e = 0;
+    bxm_prop *out;
+    bxm_node **gathered;
+    if (n < 2) return 0;
+    group_of = (long *)malloc((size_t)(n * 3 * (long)sizeof(long)));
+    if (!group_of) return BXM_E_MEMORY;
+    first = group_of + n;
+    count = first + n;
+    if (n > 16 && mm_map_new(&map) != 0) { free(group_of); return BXM_E_MEMORY; }
+    for (i = 0; i < n && !e; i = i + 1) {
+        g = -1;
+        if (map) {
+            void *v = 0;
+            if (mm_map_get(map, (const char *)children[i].key.p, children[i].key.n, &v) == 1) g = (long)((char *)v - (char *)0) - 1;
+            else if (mm_map_set(map, (const char *)children[i].key.p, children[i].key.n, (char *)0 + (groups + 1), 0) != 0) e = BXM_E_MEMORY;
+        } else {
+            for (g = 0; g < groups; g = g + 1) if (bxm_s_eq(children[first[g]].key, children[i].key)) break;
+            if (g >= groups) g = -1;
+        }
+        if (g < 0) { g = groups; first[g] = i; count[g] = 0; groups = groups + 1; }
+        count[g] = count[g] + 1;
+        group_of[i] = g;
+    }
+    if (map) mm_map_free(map);
+    if (e || groups == n) { free(group_of); return e; }
+    out = (bxm_prop *)malloc((size_t)(groups * (long)sizeof(bxm_prop)));
+    gathered = (bxm_node **)malloc((size_t)(n * (long)sizeof(bxm_node *)));
+    if (!out || !gathered) { free(out); free(gathered); free(group_of); return BXM_E_MEMORY; }
+    for (g = 0; g < groups && !e; g = g + 1) {
+        out[g] = children[first[g]];
+        if (count[g] > 1) {
+            long k = 0;
+            for (i = first[g]; i < n && k < count[g]; i = i + 1) {
+                if (group_of[i] == g) { gathered[k] = children[i].val; k = k + 1; }
+            }
+            out[g].val = bxm_array_of(p, gathered, k);
+            if (!out[g].val) e = BXM_E_MEMORY;
+        }
+    }
+    if (!e) {
+        memcpy(children, out, (size_t)(groups * (long)sizeof(bxm_prop)));
+        p->props_n = mark + groups;
+    }
+    free(out); free(gathered); free(group_of);
+    return e;
+}
+
+/* an element that has no child elements: its text, or with attributes an object */
+static int bxm_leaf_value(bxm_parser *p, bxm_sframe *f, bxm_s text, bxm_node **out) {
+    if (f->attribute_count == 0) {
+        *out = bxm_str(p, text);
+        return *out ? 0 : BXM_E_MEMORY;
+    }
+    if (text.n > 0) {
+        bxm_node *v = bxm_str(p, text);
+        if (!v || bxm_push_prop(p, bxm_lit("#text"), v)) return BXM_E_MEMORY;
+    }
+    *out = bxm_object_from(p, f->props_mark);
+    return *out ? 0 : BXM_E_MEMORY;
+}
+
+static int bxm_sink_end_element(bxm_parser *p) {
+    bxm_sframe f;
+    bxm_node *value;
+    int e;
+    f = p->stack[p->stack_n - 1];
+    p->stack_n = p->stack_n - 1;
+    if (p->compact) {
+        long children_mark = f.props_mark + f.attribute_count;
+        int has_text = f.text_prop >= 0;
+        int has_elements = p->props_n > children_mark + (has_text ? 1 : 0);
+        bxm_s text;
+        if (!has_elements) {
+            e = bxm_concat_text(p, f.text_mark, 0, &text);
+            if (e) return e;
+            p->props_n = children_mark;
+            e = bxm_leaf_value(p, &f, text, &value);
+            if (e) return e;
+        } else {
+            if (has_text) {
+                e = bxm_concat_text(p, f.text_mark, 1, &text);
+                if (e) return e;
+                p->props[f.text_prop].val = bxm_str(p, text);
+                if (!p->props[f.text_prop].val) return BXM_E_MEMORY;
+            }
+            if (p->props_n > children_mark + 1) {
+                e = bxm_fold_repeats(p, children_mark);
+                if (e) return e;
+            }
+            value = bxm_object_from(p, f.props_mark);
+            if (!value) return BXM_E_MEMORY;
+        }
+        p->runs_n = f.text_mark;
+        if (p->stack_n > 0) return bxm_push_prop(p, f.name, value);
+        p->root = value; p->root_name = f.name; p->has_root = 1;
+        return 0;
+    }
+    {
+        bxm_node *attributes = bxm_object_from(p, f.props_mark);
+        bxm_node *children, *name, *node;
+        long mark;
+        if (!attributes) return BXM_E_MEMORY;
+        children = bxm_array_of(p, p->items + f.children_mark, p->items_n - f.children_mark);
+        if (!children) return BXM_E_MEMORY;
+        p->items_n = f.children_mark;
+        mark = p->props_n;
+        name = bxm_str(p, f.name);
+        if (!name || bxm_push_prop(p, bxm_lit("name"), name) || bxm_push_prop(p, bxm_lit("attributes"), attributes)
+            || bxm_push_prop(p, bxm_lit("children"), children)) return BXM_E_MEMORY;
+        node = bxm_object_from(p, mark);
+        if (!node) return BXM_E_MEMORY;
+        if (p->stack_n > 0) return bxm_push_item(p, node);
+        p->root = node; p->has_root = 1;
+        return 0;
+    }
+}
+
+static int bxm_sink_finish(bxm_parser *p) {
+    long mark;
+    if (!p->compact) { p->d->root = p->root; return 0; }
+    mark = p->props_n;
+    if (bxm_push_prop(p, p->root_name, p->root)) return BXM_E_MEMORY;
+    p->d->root = bxm_object_from(p, mark);
+    return p->d->root ? 0 : BXM_E_MEMORY;
+}
+
+/* ---- parser ---- */
+
+/* a token as a message names it */
+static void bxm_kind_display(bxm_buf *m, bxm_token *t) {
+    const char *prefix = 0, *suffix = "";
+    switch (t->kind) {
+    case BXM_K_EOF:
+        if (t->has_entity) { bxm_buf_str(m, "the end of entity '"); bxm_show(m, t->a); bxm_buf_str(m, "'"); }
+        else bxm_buf_str(m, "end of input");
+        return;
+    case BXM_K_NAME: case BXM_K_NMTOKEN: prefix = ""; break;
+    case BXM_K_HASH: prefix = "#"; break;
+    case BXM_K_PE_REFERENCE: prefix = "%"; suffix = ";"; break;
+    case BXM_K_PERCENT: bxm_buf_str(m, "'%'"); return;
+    case BXM_K_PERCENT_NAME: prefix = "%"; break;
+    case BXM_K_LITERAL: bxm_buf_str(m, "a quoted string"); return;
+    case BXM_K_EQ: bxm_buf_str(m, "'='"); return;
+    case BXM_K_GT: bxm_buf_str(m, "'>'"); return;
+    case BXM_K_SLASH_GT: bxm_buf_str(m, "'/>'"); return;
+    case BXM_K_PAREN_OPEN: bxm_buf_str(m, "'('"); return;
+    case BXM_K_PAREN_CLOSE: bxm_buf_str(m, "')'"); return;
+    case BXM_K_BAR: bxm_buf_str(m, "'|'"); return;
+    case BXM_K_COMMA: bxm_buf_str(m, "','"); return;
+    case BXM_K_QUESTION: bxm_buf_str(m, "'?'"); return;
+    case BXM_K_STAR: bxm_buf_str(m, "'*'"); return;
+    case BXM_K_PLUS: bxm_buf_str(m, "'+'"); return;
+    case BXM_K_BRACKET_OPEN: bxm_buf_str(m, "'['"); return;
+    case BXM_K_BRACKET_CLOSE: bxm_buf_str(m, "']'"); return;
+    case BXM_K_DECL:
+        if (t->decl == BXM_DECL_DOCTYPE) bxm_buf_str(m, "'<!DOCTYPE'");
+        else if (t->decl == BXM_DECL_ELEMENT) bxm_buf_str(m, "'<!ELEMENT'");
+        else if (t->decl == BXM_DECL_ATTLIST) bxm_buf_str(m, "'<!ATTLIST'");
+        else if (t->decl == BXM_DECL_ENTITY) bxm_buf_str(m, "'<!ENTITY'");
+        else bxm_buf_str(m, "'<!NOTATION'");
+        return;
+    case BXM_K_XML_DECL: bxm_buf_str(m, "'<?xml'"); return;
+    case BXM_K_COMMENT: bxm_buf_str(m, "a comment"); return;
+    case BXM_K_PI: bxm_buf_str(m, "a processing instruction"); return;
+    case BXM_K_START_TAG: prefix = "<"; break;
+    case BXM_K_END_TAG: prefix = "</"; break;
+    case BXM_K_TEXT: bxm_buf_str(m, "text"); return;
+    default:
+        if (t->cp > 0x20 && t->cp < 0x7F) { bxm_buf_str(m, "'"); bxm_buf_push(m, (int)t->cp); bxm_buf_str(m, "'"); }
+        else if (bxm_is_char(t->cp) && !bxm_is_control(t->cp)) {
+            bxm_buf_str(m, "'"); bxm_buf_utf8(m, t->cp); bxm_buf_str(m, "' (U+"); bxm_buf_hex(m, t->cp, 4); bxm_buf_str(m, ")");
+        } else { bxm_buf_str(m, "U+"); bxm_buf_hex(m, t->cp, 4); }
+        return;
+    }
+    bxm_buf_str(m, "'");
+    bxm_buf_str(m, prefix);
+    bxm_show(m, t->a);
+    bxm_buf_str(m, suffix);
+    bxm_buf_str(m, "'");
+}
+
+static int bxm_unexpected(bxm_parser *p, const char *expected) {
+    bxm_buf *m = &p->d->msg;
+    if (p->in_dtd && p->tok.kind == BXM_K_PE_REFERENCE)
+        return bxm_err(p, p->tok.pos, "Parameter entity references are not allowed inside markup declarations in the internal subset");
+    if (p->tok.kind == BXM_K_PERCENT_NAME)
+        return bxm_err_named(p, p->tok.pos, "Expected ';' to end the parameter entity reference", p->tok.a, "");
+    m->n = 0;
+    bxm_buf_str(m, "Expected ");
+    bxm_buf_str(m, expected);
+    bxm_buf_str(m, " but found ");
+    bxm_kind_display(m, &p->tok);
+    return bxm_fail(p, p->tok.pos);
+}
+
+static int bxm_require_spaced(bxm_parser *p) {
+    bxm_buf *m = &p->d->msg;
+    if (p->tok.spaced) return 0;
+    m->n = 0;
+    bxm_buf_str(m, "Whitespace is required before ");
+    bxm_kind_display(m, &p->tok);
+    return bxm_fail(p, p->tok.pos);
+}
+
+static int bxm_stack_overflow(bxm_parser *p) {
+    bxm_err(p, p->tok.pos, "Nesting is too deep");
+    return BXM_E_DEPTH;
+}
+
+static int bxm_advance(bxm_parser *p) { return bxm_next(p, BXM_LIT_NONE, 0); }
+
+static int bxm_tok_is(bxm_parser *p, int kind, const char *lit) { return p->tok.kind == kind && bxm_eq_ascii(p->tok.a, lit); }
+
+static int bxm_expect_name(bxm_parser *p, const char *expected, bxm_s *out) {
+    if (p->tok.kind != BXM_K_NAME) return bxm_unexpected(p, expected);
+    *out = p->tok.a;
+    return 0;
+}
+
+static int bxm_expect_gt(bxm_parser *p, const char *expected, unsigned long *frame) {
+    if (p->tok.kind != BXM_K_GT) return bxm_unexpected(p, expected);
+    *frame = p->tok.frame;
+    return 0;
+}
+
+/* `name="value"` of the XML declaration, if name is what comes next */
+static int bxm_parse_pseudo_attribute(bxm_parser *p, const char *name, int *has, bxm_s *value, long *pos) {
+    int e;
+    *has = 0;
+    if (!bxm_tok_is(p, BXM_K_NAME, name)) return 0;
+    e = bxm_require_spaced(p);
+    if (e) return e;
+    *pos = p->tok.pos;
+    e = bxm_advance(p);
+    if (e) return e;
+    if (p->tok.kind != BXM_K_EQ) return bxm_unexpected(p, "'=' after the name in the XML declaration");
+    e = bxm_next(p, BXM_LIT_PLAIN, 0);
+    if (e) return e;
+    if (p->tok.kind != BXM_K_LITERAL) return bxm_unexpected(p, "a quoted value in the XML declaration");
+    *value = p->tok.a;
+    *has = 1;
+    return bxm_advance(p);
+}
+
+static int bxm_parse_xml_decl(bxm_parser *p) {
+    int has, has_encoding, e;
+    bxm_s version, encoding, value;
+    long pos, encoding_pos;
+    long i;
+    e = bxm_advance(p);
+    if (e) return e;
+    e = bxm_parse_pseudo_attribute(p, "version", &has, &version, &pos);
+    if (e) return e;
+    if (!has) {
+        if (bxm_tok_is(p, BXM_K_NAME, "encoding") || bxm_tok_is(p, BXM_K_NAME, "standalone"))
+            return bxm_err(p, p->tok.pos, "The XML declaration must start with version=\"1.0\"");
+        if (p->tok.kind == BXM_K_QUESTION) return bxm_err(p, p->tok.pos, "The XML declaration must specify the version");
+        return bxm_unexpected(p, "version=\"1.0\" in the XML declaration");
+    }
+    has = version.n >= 3 && version.p[0] == '1' && version.p[1] == '.';
+    for (i = 2; has && i < version.n; i = i + 1) if (!bxm_is_digit(version.p[i])) has = 0;
+    if (!has) return bxm_err_named(p, pos, "Unsupported XML version", version, " (this is an XML 1.0 parser)");
+    e = bxm_parse_pseudo_attribute(p, "encoding", &has_encoding, &encoding, &encoding_pos);
+    if (e) return e;
+    if (has_encoding) {
+        int valid = encoding.n > 0 && bxm_is_alpha(encoding.p[0]);
+        for (i = 0; valid && i < encoding.n; i = i + 1) {
+            int c = encoding.p[i];
+            if (!(bxm_is_alpha(c) || bxm_is_digit(c) || c == '.' || c == '_' || c == '-')) valid = 0;
+        }
+        if (!valid) return bxm_err_named(p, encoding_pos, "Invalid encoding name", encoding, " in the XML declaration");
+    }
+    e = bxm_parse_pseudo_attribute(p, "standalone", &has, &value, &pos);
+    if (e) return e;
+    if (has) {
+        if (bxm_eq_ascii(value, "yes")) p->standalone = 1;
+        else if (!bxm_eq_ascii(value, "no"))
+            return bxm_err_named(p, pos, "Invalid value", value, " for standalone in the XML declaration (expected yes or no)");
+    }
+    if (p->tok.kind == BXM_K_QUESTION) {
+        e = bxm_advance(p);
+        if (e) return e;
+        if (p->tok.kind != BXM_K_GT || p->tok.spaced) return bxm_unexpected(p, "'?>' to end the XML declaration");
+    } else if (p->tok.kind == BXM_K_NAME) {
+        if (bxm_eq_ascii(p->tok.a, "version") || bxm_eq_ascii(p->tok.a, "encoding") || bxm_eq_ascii(p->tok.a, "standalone"))
+            return bxm_err_named(p, p->tok.pos, "Misplaced", p->tok.a, " in the XML declaration (the order is version, encoding, standalone)");
+        return bxm_err_named(p, p->tok.pos, "Unexpected", p->tok.a, " in the XML declaration (expected version, encoding or standalone)");
+    } else if (p->tok.kind == BXM_K_EOF) {
+        return bxm_err(p, p->tok.pos, "Unterminated XML declaration: expected '?>'");
+    } else return bxm_unexpected(p, "'?>' to end the XML declaration");
+    if (has_encoding) return bxm_apply_declared_encoding(p, encoding, encoding_pos);
+    return 0;
+}
+
+static int bxm_parse_external_id(bxm_parser *p, int system_required) {
+    int e;
+    if (bxm_tok_is(p, BXM_K_NAME, "SYSTEM")) {
+        e = bxm_next(p, BXM_LIT_SYSTEM, 0);
+        if (e) return e;
+        if (p->tok.kind != BXM_K_LITERAL) return bxm_unexpected(p, "a quoted system identifier after SYSTEM");
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        return bxm_advance(p);
+    }
+    e = bxm_next(p, BXM_LIT_PUBID, 0);
+    if (e) return e;
+    if (p->tok.kind != BXM_K_LITERAL) return bxm_unexpected(p, "a quoted public identifier after PUBLIC");
+    e = bxm_require_spaced(p);
+    if (e) return e;
+    e = bxm_next(p, BXM_LIT_SYSTEM, 0);
+    if (e) return e;
+    if (p->tok.kind == BXM_K_LITERAL) {
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        return bxm_advance(p);
+    }
+    if (!system_required) return 0;
+    return bxm_unexpected(p, "a quoted system identifier after the public identifier");
+}
+
+/* Declarations after a reference to a parameter entity that was not read are not used: they
+ * may depend on it. */
+static int bxm_processing_declarations(bxm_parser *p) { return p->standalone || !p->saw_unread_pe; }
+
+static int bxm_parse_occurrence(bxm_parser *p) {
+    if (p->tok.kind == BXM_K_QUESTION || p->tok.kind == BXM_K_STAR || p->tok.kind == BXM_K_PLUS) {
+        if (!p->tok.spaced) return bxm_advance(p);
+        return bxm_err(p, p->tok.pos, "An occurrence indicator must directly follow the name or ')' it applies to");
+    }
+    return 0;
+}
+
+static int bxm_parse_group(bxm_parser *p);
+
+static int bxm_parse_particle(bxm_parser *p) {
+    int e;
+    if (p->depth >= BXM_MAX_GROUP_DEPTH) return bxm_stack_overflow(p);
+    if (p->tok.kind == BXM_K_NAME) {
+        e = bxm_advance(p);
+        if (e) return e;
+        return bxm_parse_occurrence(p);
+    }
+    if (p->tok.kind == BXM_K_PAREN_OPEN) {
+        e = bxm_advance(p);
+        if (e) return e;
+        p->depth = p->depth + 1;
+        e = bxm_parse_group(p);
+        p->depth = p->depth - 1;
+        return e;
+    }
+    if (bxm_tok_is(p, BXM_K_HASH, "PCDATA"))
+        return bxm_err(p, p->tok.pos, "#PCDATA must come first in a content model, as (#PCDATA|a|b)*");
+    return bxm_unexpected(p, "an element name or '(' in the content model");
+}
+
+static int bxm_parse_group(bxm_parser *p) {
+    int separator = -1;
+    int e = bxm_parse_particle(p);
+    if (e) return e;
+    for (;;) {
+        if (p->tok.kind == BXM_K_PAREN_CLOSE) {
+            e = bxm_advance(p);
+            if (e) return e;
+            return bxm_parse_occurrence(p);
+        }
+        if (p->tok.kind == BXM_K_BAR || p->tok.kind == BXM_K_COMMA) {
+            if (separator < 0) separator = p->tok.kind;
+            if (separator != p->tok.kind) return bxm_err(p, p->tok.pos, "A content model group cannot mix ',' and '|'");
+            e = bxm_advance(p);
+            if (e) return e;
+            e = bxm_parse_particle(p);
+            if (e) return e;
+        } else return bxm_unexpected(p, "')', '|' or ',' in the content model");
+    }
+}
+
+static int bxm_parse_mixed(bxm_parser *p) {
+    long names = 0;
+    int e;
+    for (;;) {
+        e = bxm_advance(p);
+        if (e) return e;
+        if (p->tok.kind == BXM_K_PAREN_CLOSE) break;
+        if (p->tok.kind == BXM_K_BAR) {
+            e = bxm_advance(p);
+            if (e) return e;
+            if (p->tok.kind == BXM_K_NAME) names = names + 1;
+            else if (p->tok.kind == BXM_K_HASH || p->tok.kind == BXM_K_PAREN_OPEN)
+                return bxm_err(p, p->tok.pos, "Only element names may follow #PCDATA in a mixed content model");
+            else return bxm_unexpected(p, "an element name after '|'");
+        } else if (p->tok.kind == BXM_K_COMMA) {
+            return bxm_err(p, p->tok.pos, "A mixed content model is separated by '|', not ','");
+        } else if ((p->tok.kind == BXM_K_QUESTION || p->tok.kind == BXM_K_STAR || p->tok.kind == BXM_K_PLUS) && !p->tok.spaced && names > 0) {
+            return bxm_err(p, p->tok.pos, "Names in a mixed content model cannot have occurrence indicators");
+        } else return bxm_unexpected(p, "'|' or ')' in the mixed content model");
+    }
+    e = bxm_advance(p);
+    if (e) return e;
+    if (p->tok.kind == BXM_K_STAR && !p->tok.spaced) return bxm_advance(p);
+    if ((p->tok.kind == BXM_K_QUESTION || p->tok.kind == BXM_K_PLUS) && !p->tok.spaced)
+        return bxm_err(p, p->tok.pos, "A mixed content model may only be followed by '*'");
+    if (names > 0) return bxm_err(p, p->tok.pos, "A mixed content model with element names must end with ')*'");
+    return 0;
+}
+
+static int bxm_parse_element_decl(bxm_parser *p, unsigned long *frame) {
+    bxm_s name;
+    int e = bxm_advance(p);
+    if (e) return e;
+    e = bxm_expect_name(p, "an element name after '<!ELEMENT'", &name);
+    if (e) return e;
+    e = bxm_require_spaced(p);
+    if (e) return e;
+    e = bxm_advance(p);
+    if (e) return e;
+    if (bxm_tok_is(p, BXM_K_NAME, "EMPTY") || bxm_tok_is(p, BXM_K_NAME, "ANY")) {
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        e = bxm_advance(p);
+        if (e) return e;
+    } else if (p->tok.kind == BXM_K_PAREN_OPEN) {
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        e = bxm_advance(p);
+        if (e) return e;
+        if (bxm_tok_is(p, BXM_K_HASH, "PCDATA")) e = bxm_parse_mixed(p);
+        else e = bxm_parse_group(p);
+        if (e) return e;
+    } else return bxm_unexpected(p, "EMPTY, ANY or '(' in the element declaration");
+    return bxm_expect_gt(p, "'>' to end the element declaration", frame);
+}
+
+static int bxm_parse_enumeration(bxm_parser *p, int names) {
+    int e;
+    for (;;) {
+        e = bxm_advance(p);
+        if (e) return e;
+        if (p->tok.kind == BXM_K_NAME) { }
+        else if (p->tok.kind == BXM_K_NMTOKEN && !names) { }
+        else if (names) return bxm_unexpected(p, "a notation name");
+        else return bxm_unexpected(p, "a name token in the enumeration");
+        e = bxm_advance(p);
+        if (e) return e;
+        if (p->tok.kind == BXM_K_BAR) continue;
+        if (p->tok.kind == BXM_K_PAREN_CLOSE) return 0;
+        return bxm_unexpected(p, "'|' or ')' in the enumeration");
+    }
+}
+
+static bxm_attlist *bxm_attlist_get(bxm_parser *p, bxm_s element) {
+    void *v = 0;
+    if (p->attlists_n == 0) return 0;
+    if (mm_map_get(p->attlists, (const char *)element.p, element.n, &v) == 1) return (bxm_attlist *)v;
+    return 0;
+}
+
+static bxm_attdef *bxm_attdef_get(bxm_attlist *l, bxm_s name) {
+    long i;
+    if (!l) return 0;
+    for (i = 0; i < l->n; i = i + 1) if (bxm_s_eq(l->defs[i].name, name)) return &l->defs[i];
+    return 0;
+}
+
+/* the first declaration of an attribute is the one that counts */
+static int bxm_attlist_declare(bxm_parser *p, bxm_s element, bxm_attdef *def) {
+    bxm_attlist *l = bxm_attlist_get(p, element);
+    if (!l) {
+        l = (bxm_attlist *)bxm_alloc(p->d, (long)sizeof(bxm_attlist));
+        if (!l) return BXM_E_MEMORY;
+        memset(l, 0, sizeof(bxm_attlist));
+        if (mm_map_set(p->attlists, (const char *)element.p, element.n, l, 0) != 0) return BXM_E_MEMORY;
+        p->attlists_n = p->attlists_n + 1;
+    }
+    if (bxm_attdef_get(l, def->name)) return 0;
+    if (l->n >= l->cap) {
+        long nc = l->cap ? l->cap * 2 : 4;
+        bxm_attdef *nd = (bxm_attdef *)bxm_alloc(p->d, nc * (long)sizeof(bxm_attdef));
+        if (!nd) return BXM_E_MEMORY;
+        if (l->n > 0) memcpy(nd, l->defs, (size_t)(l->n * (long)sizeof(bxm_attdef)));
+        l->defs = nd; l->cap = nc;
+    }
+    l->defs[l->n] = *def;
+    l->n = l->n + 1;
+    return 0;
+}
+
+static int bxm_parse_attlist_decl(bxm_parser *p, unsigned long *frame) {
+    bxm_s element;
+    int e = bxm_advance(p);
+    if (e) return e;
+    e = bxm_expect_name(p, "an element name after '<!ATTLIST'", &element);
+    if (e) return e;
+    e = bxm_require_spaced(p);
+    if (e) return e;
+    for (;;) {
+        bxm_attdef def;
+        memset(&def, 0, sizeof def);
+        e = bxm_advance(p);
+        if (e) return e;
+        if (p->tok.kind == BXM_K_GT) { *frame = p->tok.frame; return 0; }
+        if (p->tok.kind != BXM_K_NAME) return bxm_unexpected(p, "an attribute name or '>' in the ATTLIST declaration");
+        def.name = p->tok.a;
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        e = bxm_advance(p);
+        if (e) return e;
+        if (bxm_tok_is(p, BXM_K_NAME, "CDATA")) {
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            def.cdata = 1;
+        } else if (bxm_tok_is(p, BXM_K_NAME, "ID") || bxm_tok_is(p, BXM_K_NAME, "IDREF") || bxm_tok_is(p, BXM_K_NAME, "IDREFS")
+                   || bxm_tok_is(p, BXM_K_NAME, "ENTITY") || bxm_tok_is(p, BXM_K_NAME, "ENTITIES")
+                   || bxm_tok_is(p, BXM_K_NAME, "NMTOKEN") || bxm_tok_is(p, BXM_K_NAME, "NMTOKENS")) {
+            e = bxm_require_spaced(p);
+            if (e) return e;
+        } else if (bxm_tok_is(p, BXM_K_NAME, "NOTATION")) {
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            e = bxm_advance(p);
+            if (e) return e;
+            if (p->tok.kind != BXM_K_PAREN_OPEN) return bxm_unexpected(p, "'(' after NOTATION");
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            e = bxm_parse_enumeration(p, 1);
+            if (e) return e;
+        } else if (p->tok.kind == BXM_K_PAREN_OPEN) {
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            e = bxm_parse_enumeration(p, 0);
+            if (e) return e;
+        } else return bxm_unexpected(p, "an attribute type (CDATA, ID, IDREF, IDREFS, ENTITY, ENTITIES, NMTOKEN, NMTOKENS, NOTATION or an enumeration)");
+        e = bxm_next(p, BXM_LIT_ATT_VALUE, !def.cdata);
+        if (e) return e;
+        if (bxm_tok_is(p, BXM_K_HASH, "REQUIRED") || bxm_tok_is(p, BXM_K_HASH, "IMPLIED")) {
+            e = bxm_require_spaced(p);
+            if (e) return e;
+        } else if (bxm_tok_is(p, BXM_K_HASH, "FIXED")) {
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            e = bxm_next(p, BXM_LIT_ATT_VALUE, !def.cdata);
+            if (e) return e;
+            if (p->tok.kind != BXM_K_LITERAL) return bxm_unexpected(p, "a quoted default value after #FIXED");
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            def.has_default = 1; def.def = p->tok.a;
+        } else if (p->tok.kind == BXM_K_LITERAL) {
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            def.has_default = 1; def.def = p->tok.a;
+        } else return bxm_unexpected(p, "#REQUIRED, #IMPLIED, #FIXED or a quoted default value");
+        if (bxm_processing_declarations(p)) {
+            e = bxm_attlist_declare(p, element, &def);
+            if (e) return e;
+        }
+    }
+}
+
+static int bxm_parse_entity_decl(bxm_parser *p, unsigned long *frame) {
+    int parameter, e, kind;
+    bxm_s name, value;
+    e = bxm_advance(p);
+    if (e) return e;
+    if (p->tok.kind == BXM_K_PERCENT_NAME)
+        return bxm_err(p, p->tok.pos, "Whitespace is required between '%' and the name in a parameter entity declaration");
+    parameter = p->tok.kind == BXM_K_PERCENT;
+    if (parameter) {
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        e = bxm_advance(p);
+        if (e) return e;
+    }
+    e = bxm_expect_name(p, parameter ? "the parameter entity name after '%'" : "an entity name or '%' after '<!ENTITY'", &name);
+    if (e) return e;
+    e = bxm_require_spaced(p);
+    if (e) return e;
+    e = bxm_next(p, BXM_LIT_ENTITY_VALUE, 0);
+    if (e) return e;
+    value = bxm_slice((const unsigned char *)"", 0);
+    if (p->tok.kind == BXM_K_LITERAL) {
+        value = p->tok.a;
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        e = bxm_advance(p);
+        if (e) return e;
+        kind = BXM_ENT_INTERNAL;
+    } else if (bxm_tok_is(p, BXM_K_NAME, "SYSTEM") || bxm_tok_is(p, BXM_K_NAME, "PUBLIC")) {
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        e = bxm_parse_external_id(p, 1);
+        if (e) return e;
+        if (bxm_tok_is(p, BXM_K_NAME, "NDATA")) {
+            bxm_s notation;
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            if (parameter) return bxm_err(p, p->tok.pos, "Parameter entities cannot have NDATA");
+            e = bxm_advance(p);
+            if (e) return e;
+            e = bxm_expect_name(p, "a notation name after NDATA", &notation);
+            if (e) return e;
+            e = bxm_require_spaced(p);
+            if (e) return e;
+            e = bxm_advance(p);
+            if (e) return e;
+            kind = BXM_ENT_UNPARSED;
+        } else kind = BXM_ENT_EXTERNAL;
+    } else return bxm_unexpected(p, "a quoted entity value, SYSTEM or PUBLIC");
+    e = bxm_expect_gt(p, "'>' to end the entity declaration", frame);
+    if (e) return e;
+    if (bxm_processing_declarations(p)) {
+        int table = parameter ? p->parameter : p->general;
+        if (!bxm_entity_get(table, name)) {
+            bxm_entity *ent = (bxm_entity *)bxm_alloc(p->d, (long)sizeof(bxm_entity));
+            if (!ent) return BXM_E_MEMORY;
+            ent->kind = kind; ent->text = value;
+            if (mm_map_set(table, (const char *)name.p, name.n, ent, 0) != 0) return BXM_E_MEMORY;
+        }
+    }
+    return 0;
+}
+
+static int bxm_parse_notation_decl(bxm_parser *p, unsigned long *frame) {
+    bxm_s name;
+    int e = bxm_advance(p);
+    if (e) return e;
+    e = bxm_expect_name(p, "a notation name after '<!NOTATION'", &name);
+    if (e) return e;
+    e = bxm_require_spaced(p);
+    if (e) return e;
+    e = bxm_advance(p);
+    if (e) return e;
+    if (!(bxm_tok_is(p, BXM_K_NAME, "SYSTEM") || bxm_tok_is(p, BXM_K_NAME, "PUBLIC")))
+        return bxm_unexpected(p, "SYSTEM or PUBLIC in the notation declaration");
+    e = bxm_require_spaced(p);
+    if (e) return e;
+    e = bxm_parse_external_id(p, 0);
+    if (e) return e;
+    return bxm_expect_gt(p, "'>' to end the notation declaration", frame);
+}
+
+static int bxm_parse_internal_subset(bxm_parser *p) {
+    for (;;) {
+        long pos;
+        unsigned long frame, end_frame = 0;
+        int e = bxm_advance(p);
+        if (e) return e;
+        pos = p->tok.pos;
+        frame = p->tok.frame;
+        switch (p->tok.kind) {
+        case BXM_K_BRACKET_CLOSE:
+            if (frame == 0) return 0;
+            return bxm_err(p, pos, "']' inside a parameter entity cannot close the internal subset");
+        case BXM_K_COMMENT: case BXM_K_PI:
+            continue;
+        case BXM_K_PE_REFERENCE:
+            e = bxm_include_parameter_entity(p, p->tok.a, pos);
+            if (e) return e;
+            continue;
+        case BXM_K_DECL:
+            if (p->tok.decl == BXM_DECL_ELEMENT) e = bxm_parse_element_decl(p, &end_frame);
+            else if (p->tok.decl == BXM_DECL_ATTLIST) e = bxm_parse_attlist_decl(p, &end_frame);
+            else if (p->tok.decl == BXM_DECL_ENTITY) e = bxm_parse_entity_decl(p, &end_frame);
+            else if (p->tok.decl == BXM_DECL_NOTATION) e = bxm_parse_notation_decl(p, &end_frame);
+            else return bxm_err(p, pos, "'<!DOCTYPE' cannot appear inside the internal subset");
+            if (e) return e;
+            break;
+        case BXM_K_EOF:
+            return bxm_err(p, pos, "Unterminated internal subset: expected ']'");
+        default:
+            return bxm_unexpected(p, "a markup declaration or ']' in the internal subset");
+        }
+        if (end_frame != frame) return bxm_err(p, pos, "A markup declaration must begin and end in the same entity");
+    }
+}
+
+static int bxm_parse_doctype(bxm_parser *p) {
+    bxm_s name;
+    unsigned long frame;
+    int e;
+    p->in_dtd = 1;
+    e = bxm_advance(p);
+    if (e) return e;
+    e = bxm_expect_name(p, "the document type name", &name);
+    if (e) return e;
+    e = bxm_require_spaced(p);
+    if (e) return e;
+    e = bxm_advance(p);
+    if (e) return e;
+    if (bxm_tok_is(p, BXM_K_NAME, "SYSTEM") || bxm_tok_is(p, BXM_K_NAME, "PUBLIC")) {
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        e = bxm_parse_external_id(p, 1);
+        if (e) return e;
+        p->has_external_subset = 1;
+    }
+    if (p->tok.kind == BXM_K_GT) { }
+    else if (p->tok.kind == BXM_K_BRACKET_OPEN) {
+        e = bxm_parse_internal_subset(p);
+        if (e) return e;
+        e = bxm_advance(p);
+        if (e) return e;
+        e = bxm_expect_gt(p, "'>' to close the document type declaration", &frame);
+        if (e) return e;
+    } else return bxm_unexpected(p, "SYSTEM, PUBLIC, '[' or '>' in the document type declaration");
+    p->in_dtd = 0;
+    return 0;
+}
+
+static int bxm_has_attribute(bxm_parser *p, bxm_s name) {
+    long i;
+    for (i = 0; i < p->attr_n; i = i + 1) if (bxm_s_eq(p->attr_names[i], name)) return 1;
+    return 0;
+}
+
+static int bxm_push_attribute(bxm_parser *p, bxm_s name, bxm_s value) {
+    int e = bxm_sink_attribute(p, name, value);
+    if (e) return e;
+    if (p->attr_n >= p->attr_cap) {
+        long nc = p->attr_cap ? p->attr_cap * 2 : 16;
+        bxm_s *na = (bxm_s *)realloc(p->attr_names, (size_t)(nc * (long)sizeof(bxm_s)));
+        if (!na) return BXM_E_MEMORY;
+        p->attr_names = na; p->attr_cap = nc;
+    }
+    p->attr_names[p->attr_n] = name;
+    p->attr_n = p->attr_n + 1;
+    return 0;
+}
+
+/* The attributes of a start tag, then the defaults its ATTLIST declares for the ones that
+ * are not there.  Says whether the tag ended with "/>". */
+static int bxm_parse_attributes(bxm_parser *p, bxm_s element, int *empty) {
+    bxm_attlist *defs = bxm_attlist_get(p, element);
+    long i;
+    int e;
+    p->attr_n = 0;
+    for (;;) {
+        bxm_s name;
+        bxm_attdef *def;
+        long pos;
+        e = bxm_advance(p);
+        if (e) return e;
+        if (p->tok.kind == BXM_K_GT) { *empty = 0; break; }
+        if (p->tok.kind == BXM_K_SLASH_GT) { *empty = 1; break; }
+        if (p->tok.kind != BXM_K_NAME) return bxm_unexpected(p, "an attribute name, '>' or '/>' in the start tag");
+        name = p->tok.a;
+        e = bxm_require_spaced(p);
+        if (e) return e;
+        pos = p->tok.pos;
+        if (bxm_has_attribute(p, name)) return bxm_err_named(p, pos, "Duplicate attribute", name, "");
+        e = bxm_advance(p);
+        if (e) return e;
+        if (p->tok.kind != BXM_K_EQ) return bxm_unexpected(p, "'=' after the attribute name");
+        def = bxm_attdef_get(defs, name);
+        e = bxm_next(p, BXM_LIT_ATT_VALUE, def && !def->cdata);
+        if (e) return e;
+        if (p->tok.kind != BXM_K_LITERAL) return bxm_unexpected(p, "a quoted attribute value");
+        e = bxm_push_attribute(p, name, p->tok.a);
+        if (e) return e;
+    }
+    if (defs) {
+        for (i = 0; i < defs->n; i = i + 1) {
+            if (defs->defs[i].has_default && !bxm_has_attribute(p, defs->defs[i].name)) {
+                e = bxm_push_attribute(p, defs->defs[i].name, defs->defs[i].def);
+                if (e) return e;
+            }
+        }
+    }
+    return 0;
+}
+
+static int bxm_open_element(bxm_parser *p, bxm_s name) {
+    unsigned long frame = p->tok.frame;
+    int empty, e;
+    if (p->open_n >= BXM_MAX_DEPTH) return bxm_stack_overflow(p);
+    e = bxm_sink_begin_element(p, name);
+    if (e) return e;
+    e = bxm_parse_attributes(p, name, &empty);
+    if (e) return e;
+    if (empty) return bxm_sink_end_element(p);
+    if (p->open_n >= p->open_cap) {
+        long nc = p->open_cap ? p->open_cap * 2 : 64;
+        bxm_open *no = (bxm_open *)realloc(p->open, (size_t)(nc * (long)sizeof(bxm_open)));
+        if (!no) return BXM_E_MEMORY;
+        p->open = no; p->open_cap = nc;
+    }
+    p->open[p->open_n].name = name;
+    p->open[p->open_n].frame = frame;
+    p->open_n = p->open_n + 1;
+    return 0;
+}
+
+static int bxm_close_element(bxm_parser *p, bxm_s name, unsigned long frame, bxm_s end_name, long pos, unsigned long end_frame) {
+    int e;
+    if (!bxm_s_eq(end_name, name)) {
+        bxm_buf *m = &p->d->msg;
+        m->n = 0;
+        bxm_buf_str(m, "Expected closing tag </");
+        bxm_show(m, name);
+        bxm_buf_str(m, "> but found </");
+        bxm_show(m, end_name);
+        bxm_buf_str(m, ">");
+        return bxm_fail(p, pos);
+    }
+    if (end_frame != frame) return bxm_err_named(p, pos, "Element", name, " must start and end within the same entity");
+    if (!bxm_take_gt(p)) {
+        unsigned long ignored;
+        e = bxm_advance(p);
+        if (e) return e;
+        e = bxm_expect_gt(p, "'>' to end the closing tag", &ignored);
+        if (e) return e;
+    }
+    e = bxm_sink_end_element(p);
+    if (e) return e;
+    p->open_n = p->open_n - 1;
+    return 0;
+}
+
+static int bxm_parse_tree(bxm_parser *p, bxm_s root) {
+    int e = bxm_open_element(p, root);
+    if (e) return e;
+    while (p->open_n > 0) {
+        bxm_s name;
+        unsigned long frame;
+        name = p->open[p->open_n - 1].name;
+        frame = p->open[p->open_n - 1].frame;
+        e = bxm_next_content(p);
+        if (e) return e;
+        switch (p->tok.kind) {
+        case BXM_K_TEXT: e = bxm_sink_text(p, p->tok.a); break;
+        case BXM_K_START_TAG: e = bxm_open_element(p, p->tok.a); break;
+        case BXM_K_END_TAG: e = bxm_close_element(p, name, frame, p->tok.a, p->tok.pos, p->tok.frame); break;
+        case BXM_K_COMMENT: e = bxm_sink_comment(p, p->tok.a); break;
+        case BXM_K_PI: e = bxm_sink_pi(p, p->tok.a, p->tok.b); break;
+        default: return bxm_err_named(p, p->tok.pos, "Missing closing tag for element", name, "");
+        }
+        if (e) return e;
+    }
+    return 0;
+}
+
+static int bxm_parse_document(bxm_parser *p) {
+    int deferred, has_xml_decl, seen_doctype = 0, e;
+    bxm_s root;
+    e = bxm_init_document(p, &deferred);
+    if (e) return e;
+    if (!deferred) {
+        e = bxm_check_utf16_declaration(p);
+        if (e) return e;
+        e = bxm_validate_utf8(p);
+        if (e) return e;
+        p->indexed = 1;
+    }
+    e = bxm_advance(p);
+    if (e) return e;
+    has_xml_decl = p->tok.kind == BXM_K_XML_DECL;
+    if (has_xml_decl) {
+        e = bxm_parse_xml_decl(p);
+        if (e) return e;
+    }
+    if (deferred) {
+        e = bxm_check_utf16_declaration(p);
+        if (e) return e;
+        e = bxm_validate_utf8(p);
+        if (e) return e;
+        p->indexed = 1;
+    }
+    if (has_xml_decl) {
+        e = bxm_advance(p);
+        if (e) return e;
+    }
+    for (;;) {
+        if (p->tok.kind == BXM_K_COMMENT || p->tok.kind == BXM_K_PI) { }
+        else if (p->tok.kind == BXM_K_DECL && p->tok.decl == BXM_DECL_DOCTYPE) {
+            if (seen_doctype) return bxm_err(p, p->tok.pos, "Only one document type declaration is allowed");
+            seen_doctype = 1;
+            e = bxm_parse_doctype(p);
+            if (e) return e;
+        } else if (p->tok.kind == BXM_K_START_TAG) { root = p->tok.a; break; }
+        else if (p->tok.kind == BXM_K_EOF) return bxm_err(p, p->tok.pos, "XML document must have a root element");
+        else if (p->tok.kind == BXM_K_DECL || p->tok.kind == BXM_K_PE_REFERENCE || p->tok.kind == BXM_K_PERCENT
+                 || p->tok.kind == BXM_K_PERCENT_NAME)
+            return bxm_err(p, p->tok.pos, "Markup declarations and parameter-entity references are only allowed in the document type declaration");
+        else return bxm_unexpected(p, "the root element");
+        e = bxm_advance(p);
+        if (e) return e;
+    }
+    e = bxm_parse_tree(p, root);
+    if (e) return e;
+    for (;;) {
+        e = bxm_advance(p);
+        if (e) return e;
+        if (p->tok.kind == BXM_K_COMMENT || p->tok.kind == BXM_K_PI) continue;
+        if (p->tok.kind == BXM_K_EOF) break;
+        if (p->tok.kind == BXM_K_START_TAG) return bxm_err(p, p->tok.pos, "Only one root element is allowed");
+        {
+            bxm_buf *m = &p->d->msg;
+            m->n = 0;
+            bxm_buf_str(m, "Unexpected ");
+            bxm_kind_display(m, &p->tok);
+            bxm_buf_str(m, " after the root element");
+            return bxm_fail(p, p->tok.pos);
+        }
+    }
+    return bxm_sink_finish(p);
+}
+
+/* ---- the interface ---- */
+
+void bxm_init(bxm_doc *d) {
+    memset(d, 0, sizeof(bxm_doc));
+}
+
+void bxm_free(bxm_doc *d) {
+    bxm_chunk *c = d->chunks;
+    while (c) {
+        bxm_chunk *next = c->next;
+        free(c);
+        c = next;
+    }
+    free(d->msg.p);
+    memset(d, 0, sizeof(bxm_doc));
+}
+
+/* Reads one document.  compact chooses the form of d->root; encoding says what the bytes
+ * are (BXM_BYTES or BXM_TEXT).  The result holds pointers into src where it can, so src has
+ * to stay for as long as d is used.  On an error d->msg has upstream's message. */
+int bxm_parse(bxm_doc *d, const unsigned char *src, long n, int compact, int encoding) {
+    bxm_parser *p = (bxm_parser *)malloc(sizeof(bxm_parser));
+    int e;
+    d->root = 0;
+    d->msg.n = 0;
+    d->err_pos = 0;
+    if (!p) return BXM_E_MEMORY;
+    memset(p, 0, sizeof(bxm_parser));
+    p->d = d;
+    p->src = src; p->n = n;
+    p->next_frame_id = 1;
+    p->document_len = n;
+    p->encoding = encoding;
+    p->compact = compact;
+    p->keep_markup = !compact;
+    if (mm_map_new(&p->general) != 0 || mm_map_new(&p->parameter) != 0 || mm_map_new(&p->attlists) != 0) e = BXM_E_MEMORY;
+    else e = bxm_parse_document(p);
+    if (e == BXM_E_SYNTAX && d->msg.oom) e = BXM_E_MEMORY;
+    if (p->general) mm_map_free(p->general);
+    if (p->parameter) mm_map_free(p->parameter);
+    if (p->attlists) mm_map_free(p->attlists);
+    free(p->suspended); free(p->open); free(p->attr_names);
+    free(p->props); free(p->items); free(p->stack); free(p->runs);
+    free(p->scratch.p); free(p->scratch2.p);
+    free(p);
+    if (e) d->root = 0;
+    return e;
+}
+
+const char *bxm_error_text(const bxm_doc *d) {
+    return d->msg.p && d->msg.n > 0 ? d->msg.p : "";
+}
+
+/* a text as JSON.stringify writes it */
+static void bxm_quote(bxm_buf *out, bxm_s s) {
+    long i, from = 0;
+    bxm_buf_push(out, '"');
+    for (i = 0; i < s.n; i = i + 1) {
+        int c = s.p[i];
+        const char *esc = 0;
+        char u[8];
+        if (c == '"') esc = "\\\"";
+        else if (c == '\\') esc = "\\\\";
+        else if (c == '\b') esc = "\\b";
+        else if (c == '\f') esc = "\\f";
+        else if (c == '\n') esc = "\\n";
+        else if (c == '\r') esc = "\\r";
+        else if (c == '\t') esc = "\\t";
+        else if (c < 0x20) {
+            u[0] = '\\'; u[1] = 'u'; u[2] = '0'; u[3] = '0';
+            u[4] = "0123456789abcdef"[c >> 4]; u[5] = "0123456789abcdef"[c & 15]; u[6] = 0;
+            esc = u;
+        }
+        if (esc) {
+            bxm_buf_add(out, (const char *)s.p + from, i - from);
+            bxm_buf_str(out, esc);
+            from = i + 1;
+        }
+    }
+    bxm_buf_add(out, (const char *)s.p + from, s.n - from);
+    bxm_buf_push(out, '"');
+}
+
+typedef struct { const bxm_node *node; long at; } bxm_walk;
+
+/* Writes the result as JSON.stringify writes the value Bun.XML.parse gives.  It keeps its own
+ * stack: a document may be nested deeper than the stack of the program allows. */
+int bxm_stringify(const bxm_node *root, bxm_buf *out) {
+    bxm_walk *st = 0;
+    long n = 0, cap = 0;
+    const bxm_node *cur = root;
+    for (;;) {
+        if (cur) {
+            if (cur->kind == BXM_STRING) { bxm_quote(out, cur->s); cur = 0; continue; }
+            if (n >= cap) {
+                long nc = cap ? cap * 2 : 64;
+                bxm_walk *ns = (bxm_walk *)realloc(st, (size_t)(nc * (long)sizeof(bxm_walk)));
+                if (!ns) { free(st); return BXM_E_MEMORY; }
+                st = ns; cap = nc;
+            }
+            st[n].node = cur; st[n].at = 0;
+            n = n + 1;
+            bxm_buf_push(out, cur->kind == BXM_OBJECT ? '{' : '[');
+            cur = 0;
+            continue;
+        }
+        if (n == 0) break;
+        {
+            bxm_walk *w = &st[n - 1];
+            if (w->at >= w->node->count) {
+                bxm_buf_push(out, w->node->kind == BXM_OBJECT ? '}' : ']');
+                n = n - 1;
+                continue;
+            }
+            if (w->at > 0) bxm_buf_push(out, ',');
+            if (w->node->kind == BXM_OBJECT) {
+                bxm_quote(out, w->node->props[w->at].key);
+                bxm_buf_push(out, ':');
+                cur = w->node->props[w->at].val;
+            } else cur = w->node->items[w->at];
+            w->at = w->at + 1;
+        }
+    }
+    free(st);
+    return out->oom ? BXM_E_MEMORY : BXM_OK;
+}
