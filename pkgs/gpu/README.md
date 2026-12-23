@@ -16,6 +16,7 @@ linked in: the system library is loaded at run time and the shader is written by
 | `gpu.kern` | describes a kernel as data: up to four typed buffers (u32, i32, f32), eight parameters, arithmetic, comparisons, select, if/else and loops with a fixed upper bound. Every result is defined (wrapping integers, x/0 = 0, shifts masked to 5 bits, saturating float to integer conversion, reads outside a buffer give 0 and writes outside are dropped), and `gk_eval` runs it on the CPU |
 | `gpu.ksl` | writes a `gpu.kern` kernel as Metal Shading Language and as HLSL text with those same results |
 | `gpu.ksv` | writes a `gpu.kern` kernel as a SPIR-V compute module, word by word, for Vulkan |
+| `gpu.gaio` | GPU jobs as operations of a `sys.aio` loop: a job started with `gg_submit` or `gg_kern_submit` is handed to a set, and a callback comes from the loop when the device is done; the loop goes on serving sockets and timers meanwhile |
 
 ```c
 #pragma cx use gpu.spv
@@ -142,8 +143,10 @@ several jobs work on, or large data, allocate it once with `gg_mem_new(&c, eleme
 it through `gg_mem_ptr(&m)` and submit with `gg_kern_submit_mem(&c, &k, &g, mems, &j)`; finish
 with `gg_kern_finish` as before and read the results through `gg_mem_ptr`. On Metal and Vulkan
 the device works on that memory itself (`gg_mem_inplace` is 1) and a job copies nothing. On
-D3D12 the memory is ordinary memory and each job still copies (its writable buffers cannot be
-mapped); on the CPU nothing is copied either way. Leave the memory alone while a job that uses
+D3D12 the same holds on an adapter that shares its memory with the CPU (integrated graphics,
+the WARP software device): the buffer sits on a custom heap the CPU can map. An adapter with
+memory of its own refuses such a heap; there the memory is ordinary memory and each job still
+copies (`gg_mem_inplace` is 0). On the CPU nothing is copied either way. Leave the memory alone while a job that uses
 it runs. check-kern prints both ways side by side: `CHECK_KERN mem n=... copy_ms=... mem_ms=...`.
 
 ### Small jobs
@@ -158,3 +161,39 @@ same computation written in C the point is about 16 thousand elements with copie
 that comparison will matter once kernels can be compiled for the CPU as well.
 `--emit FILE` writes a module for `spirv-val`. To get a device on a Linux machine without a GPU,
 install Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu).
+
+## Jobs in an event loop
+
+`gpu.gaio` puts GPU jobs next to sockets and timers in one `sys.aio` loop, so a program never
+blocks in `gg_wait`:
+
+```c
+#pragma cx use gpu.gpu
+#pragma cx use gpu.gaio
+#pragma cx use sys.aio
+
+static void done(ga_set *s, ga_job *a, int res, void *ctx) {
+    /* res 0: the writable buffers hold the result; -ECANCELED; or the device's error.
+       The job is released already: buffers, kernel and records are yours again. */
+}
+
+ga_open(&set, L, &c, 0);
+gg_kern_submit(&c, &kern, &args, &job);
+ga_start_kern(&set, &a, &job, done, 0);
+sy_aio_run(L);                    /* serves everything else while the device works */
+ga_close(&set);
+```
+
+A cancelled job (`ga_cancel`, or `sy_aio_cancel` on its record) is reported with `-ECANCELED`
+only when the device is done with it: a dispatch cannot be recalled on Vulkan, Metal or
+Direct3D 12, and it writes into the buffers when it ends, so the buffers are not free earlier.
+
+While a set has jobs the loop asks them "done yet?" in every pass and sleeps at most 200
+microseconds at a time (an idle source of `sys.aio`); a set without jobs costs nothing. That is
+the single-thread form. When `sys.aio` can be woken from another thread, a waiting thread
+replaces the polling behind the same calls.
+
+`cx run pkgs/gpu/check-gaio.cx` runs a TCP exchange over loopback, a repeating timer, a formula
+job and eight kernel jobs in one loop, on the device and on a CPU context, and checks the cancel
+rules. Like the other checks it says which backend it ran on; only Metal on an Apple M4 Pro is
+GPU hardware so far.

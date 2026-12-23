@@ -23,6 +23,7 @@ missing something. Those findings are the result of this app and are kept in
 | TOML (`bun/toml.cx`) | `src/parsers/toml.rs`, the reader behind `Bun.TOML.parse`, `.toml` files and `bunfig.toml` (TOML 1.1) | 754 of 754 cases taken from Bun's TOML tests (with the toml-test conformance suite: all 217 valid and 491 invalid documents) pass on both backends. 520,000 random documents give the same value or the same error message as `Bun.TOML.parse` of Bun 1.5.0, dates and times as Temporal prints them. Tables, arrays of tables, dotted keys and inline tables with every rule about defining a thing twice; the four kinds of string; integers in four bases with the limits JavaScript sets; the four kinds of date and time. Nesting stops at 500 levels (Bun asks its stack). The token stream and `Bun.TOML.stringify` are not ported |
 | YAML (`bun/yaml.cx`) | `src/parsers/yaml.rs`, the reader behind `Bun.YAML.parse` and `.yaml` files (YAML 1.2), and from `src/runtime/api/YAMLObject.rs` what JavaScript gets | 2,028 of 2,028 cases taken from Bun's YAML tests (all 402 of the YAML Test Suite, the 1,084 rows of the block scalar matrix, and 542 from the hand-written file) pass on both backends. 1.8 million random streams give the same value or the same error message as `Bun.YAML.parse` of Bun 1.5.0. Block and flow sequences and mappings, compact forms, explicit keys, plain, quoted, literal and folded scalars, the core schema's null, bools and numbers, anchors and aliases as shared (and cyclic) values, merge keys, tags, directives, several documents; keys named as JavaScript names them. Nesting stops at 500 nodes inside one another (Bun asks its stack). The token list for editing and `Bun.YAML.stringify` are not ported |
 | XML (`bun/xml.cx`) | `src/parsers/xml.rs`, the reader behind `Bun.XML.parse` and `.xml` files (XML 1.0, Fifth Edition, not validating), with the byte classes of `xml_index.rs` | 2,086 of 2,086 cases taken from Bun's XML tests pass on both backends: 1,936 from the W3C XML Conformance Test Suite as Bun holds it (the documents that must be refused, each with its message, and the ones that must be read, 310 of them down to the canonical form of the result) and 150 from the hand-written file. 750,000 random documents give the same value or the same error message as `Bun.XML.parse` of Bun 1.5.0, as the compact object and as the tree of nodes, from bytes and from a text. The declaration and the encodings it may name (UTF-8, UTF-16 with either byte order, Latin-1), the DOCTYPE with its internal subset, general and parameter entities with the limits on what they may grow to, attribute defaults and normalization, CDATA, comments, processing instructions. Nesting stops at 100,000 elements as upstream's does. Upstream finds where to stop with SIMD; the port scans bytes with the same classes. The forms of the reader for UTF-16 and Latin-1 code units and `Bun.XML.stringify` are not ported |
+| patch (`bun/patch.cx`) | `src/text_diff/patch.rs`, `Bun.diff.parsePatch` and `Bun.diff.applyPatch` | 187 of 187 cases taken from Bun's tests of `Bun.diff` pass on both backends. 353,000 random patches and sources give the same value or the same error, message included, as Bun 1.5.0. Reads the patches of `diff -u`, git (renames, copies, modes, new and deleted files, binary files), Mercurial and svn, with the text an email or a commit puts around them; applies the hunks of one file where they say or at the nearest place where they fit, with upstream's limit on that search, to sources with LF or CRLF. A text is UTF-16 code units, as a JavaScript string is. The search for a diff (`lines`, `words`, `chars`, `arrays`, `hunks`, `createPatch` of `Bun.diff`) is the next part |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -49,6 +50,8 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun yaml parse config.yaml               # one line, as JavaScript sees it; a shared value is *N the second time
 ./cxbun xml parse feed.xml                   # one line of JSON: attributes as "@name", text beside them as "#text"
 ./cxbun xml parse feed.xml --nodes           # { name, attributes, children }, comments and instructions kept
+./cxbun patch parse change.patch             # one line of JSON: the files, their names and their hunks
+./cxbun patch apply old.txt change.patch     # the patched text; a hunk that does not fit says why
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -67,7 +70,7 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
-3. `text_diff`, `shell_parser`, `sourcemap`, `md`, `css`: larger parsers with their own test suites.
+3. `text_diff` (patches are done, the search for a diff is next), `shell_parser`, `sourcemap`, `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
@@ -139,6 +142,15 @@ with JavaScript). A test marked `todo`, `skip` or `failing` gives no rows, and n
 the stringify tests. `cxbun xml vectors` writes the canonical form itself, as the test
 file's `canonicalize` does: attributes in the order of their code points, comments left
 out, seven characters escaped.
+The patch extractor reads `diff.test.ts` of `test/js/bun/diff`, the tests of
+`Bun.diff.parsePatch` and `Bun.diff.applyPatch` in it. They are tables: rows given one
+after the other to a body of a few lines, and the rows are written with names, templates
+and spreads (`${body}`, `{ ...hunk, oldStart: 5 }`, `replace(2)`). So this extractor
+evaluates: texts, numbers, lists and objects, the names a `const` gave, calls of arrow
+functions that are one expression, and then the `expect` statements of the body, once for
+each row, with `if (typeof expected === "string")` choosing between two of them. 187 rows
+at this pin. The rows it leaves out make their patch with `createPatch`, or a list with
+`Array(2).fill`, and the tests that build their inputs in loops give none.
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -152,7 +164,7 @@ When a ported part has changed upstream:
    `extract-dotenv-vectors.cx` for dotenv, `extract-json-vectors.cx` for JSON,
    `extract-ini-vectors.cx` for ini, `extract-json5-vectors.cx` and `extract-id-tables.cx`
    for JSON5, `extract-toml-vectors.cx` for TOML, `extract-yaml-vectors.cx` for YAML,
-   `extract-xml-vectors.cx` for XML).
+   `extract-xml-vectors.cx` for XML, `extract-patch-vectors.cx` for patches).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -324,6 +336,21 @@ quotes what the document said raw, a line break in an encoding name included.
 `tests/vectors/xml-compare.txt` keeps 3,000 of the documents and `xml-compare.want.txt`
 what Bun made of each; the check replays them with `cxbun xml lines`.
 
+Patches have two doors, `Bun.diff.parsePatch(patch)` and `Bun.diff.applyPatch(source,
+patch)`, and a case line says which: `p PATCH`, or `a SOURCE`, a zero byte and `PATCH`.
+`tools/gen-patch-cases.cx SEED COUNT` writes them: a source from a small pool of lines, so
+that a hunk fits in more than one place; hunks made the way a diff tool makes them, with
+the counts and the `\ No newline at end of file` markers right; headers of every kind
+(git, `Index:`, Mercurial, svn, an email around them, a code fence, a signature); and then
+what goes wrong in use: the source changed after the patch was made, the patch applied
+already, hunks that name another line, CRLF on one side only, ends trimmed, damage. Both
+sides print the result as JSON, or the error's name, code and message. 353,000 cases, on
+the default backend, on Tape and with the floor compiler, and five large ones (sources of
+up to 200,000 lines whose hunks say they are 40,000 lines from where they are, which uses
+up upstream's limit on the search, so that the limit is compared too) found no difference.
+`tests/vectors/patch-compare.txt` keeps 3,000 of the cases and `patch-compare.want.txt`
+what Bun made of each; the check replays them with `cxbun patch lines`.
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -353,6 +380,15 @@ Things upstream does that the port keeps, because the aim is the same answers:
   commas, one that is a mapping is `[object Object]`, and the waiting order of
   `YAMLObject.rs` is kept, so such a key is named with what its object holds by then. The
   properties a merge key brings come in upstream's order, the last of the source first.
+
+- A patch is applied as upstream applies it, which is stricter than the package `diff` it
+  started from: a hunk goes where it says or at the nearest line where all its lines fit,
+  never before the end of the hunk before it; a patch whose changes are in the source
+  already is refused and says so; the last newline is added or removed only at the end of
+  the source. A patch for two files, a binary patch and a text without a hunk are refused
+  before anything is applied; a patch that only renames a file or changes its mode changes
+  no lines. A patch with LF is applied to a source with CRLF and the other way round, and
+  the result keeps the source's line endings.
 
 - The XML reader reads and does not validate, as upstream: a document that breaks its own
   DOCTYPE is read, an external entity is never fetched, and a reference to an entity that
