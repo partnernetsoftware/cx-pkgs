@@ -182,6 +182,9 @@ cxemu-lab --cxemu ./cxemu --restore SNAPSHOT-DIR --app ./myapp ...       # fork 
 - `--host-net` is `--net user,hostloop`: the guest reaches the host's 127.0.0.1 at 10.0.2.2, so a
   test web server or SOCKS5 hop listening on the host loopback works, and the host can stop and
   start it while the guest runs. The guest does not need a GitHub login or the internet.
+  With a user network cxemu adds `cxqga.net=ADDR/PREFIX,GATEWAY,DNS` to the kernel command line and the
+  agent (as init) sets eth0 to 10.0.2.15/24, the default route via 10.0.2.2 and `nameserver 10.0.2.3`
+  in /etc/resolv.conf; the image needs no `ip` tool. The loopback interface is up as well.
 - Snapshots: take one with the `snapshot` tool once the guest is set up (desktop up, runtime
   installed). `--restore DIR` then starts a fork in seconds with a copy-on-write disk, so each
   scenario begins from the same state. Without `--restore` the base disk is copied sparse and never

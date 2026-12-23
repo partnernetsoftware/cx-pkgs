@@ -821,7 +821,7 @@ static unsigned char g_fdnp[W3_NFD];        /* a pipe instance: index into g_np,
 struct w3_np { int refs; long master; char name[108]; };
 #define W3_NNP 32
 static struct w3_np g_np[W3_NNP];
-struct w3_pend { int op; long fd; U ov, buf; unsigned len; };   /* op: 0 free, 1 read, 2 connect, 3 the next request of a console server */
+struct w3_pend { int op; long fd; U ov, buf; unsigned len; U iosb; long sfd; };   /* op: 0 free, 1 read, 2 connect, 3 the next request of a console server, 4 an AFD poll (ov: the caller's context, buf: its AFD_POLL_INFO, len: events, sfd: the socket) */
 static int w3_cd_pollable(long fd);
 static void w3_cd_kick(long fd);
 static void w3_cd_closed(long fd);
@@ -835,15 +835,19 @@ struct w3_pfd { int fd; short ev, rev; };
 /* ---- I/O completion ports ----
  * A port is a queue of packets (bytes, key, OVERLAPPED). A handle opened for overlapped I/O is tied to a port with
  * a key; each overlapped operation on it that completes, at once or later, leaves one packet there. */
-struct w3_iopkt { U key, ov; unsigned n, err; };
+struct w3_iopkt { U key, ov; unsigned n, err, nt, st; U iosb, buf; unsigned ev, hst; };
+/* nt: the packet of an AFD poll. st is its NTSTATUS, and its IO_STATUS_BLOCK (iosb) and AFD_POLL_INFO (buf, with ev and
+   hst) are written when the packet is taken from the port, not before: so Windows was measured to do. */
 struct w3_iocp { struct w3_iopkt q[256]; int h, n; };
 static unsigned short g_fdport[W3_NFD];     /* the port of a handle: object index plus 1 */
+static unsigned char g_fdafd[W3_NFD];       /* 1 a handle on \Device\Afd; 2 with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */
+static int g_fdsoerr[W3_NFD];               /* a socket error an AFD poll took from the host, kept for getsockopt(SO_ERROR) */
 static U g_fdkey[W3_NFD];
 static int w3_iocp_put(struct w3_iocp *c, U key, U ov, unsigned n, unsigned err) {
     struct w3_iopkt *k;
     if (c->n >= 256) return 0;
     k = &c->q[(c->h + c->n++) & 255];
-    k->key = key; k->ov = ov; k->n = n; k->err = err;
+    k->key = key; k->ov = ov; k->n = n; k->err = err; k->nt = 0; k->st = 0; k->iosb = 0; k->buf = 0; k->ev = 0; k->hst = 0;
     return 1;
 }
 /* the overlapped operation OV on FD has ended with STATUS */
@@ -854,6 +858,7 @@ static void w3_iocp_note(long fd, U ov, U status, U n) {
     if (o->kind != W3_K_IOCP || !o->p) { g_fdport[fd] = 0; return; }
     if (!w3_iocp_put((struct w3_iocp *)o->p, g_fdkey[fd], ov, (unsigned)n, status == 0 ? 0 : status == 0xC000014BUL ? 109 : status == 0xC0000120UL ? 995 : status == 0xC0000011UL ? 38 : 31))
         w3_die_arg("I/O completion port", "more than 256 packets waiting, handle", w3_fd2h(fd));
+    else { struct w3_iocp *c = (struct w3_iocp *)o->p; c->q[(c->h + c->n - 1) & 255].st = (unsigned)status; }
 }
 static int w3_eqn(const char *a, const char *b, long n) { while (n-- > 0) if (*a++ != *b++) return 0; return 1; }
 static void w3_ov_set(U ov, U status, U n) {
@@ -873,10 +878,14 @@ static void w3_pend_add(int op, long fd, U ov, U buf, unsigned len) {
         }
     w3_die_arg("overlapped I/O", "more than 64 operations pending, handle", w3_fd2h(fd));
 }
+static void w3_afd_done(struct w3_pend *p, U status, unsigned events, unsigned hst);
+static int w3_is_sock(long fd);
 static int w3_pend_cancel(long fd, U ov) {
     int n = 0;
     for (int i = 0; i < W3_NPEND; i++)
-        if (g_pend[i].op && g_pend[i].fd == fd && (!ov || g_pend[i].ov == ov)) {
+        if (g_pend[i].op == 4) {
+            if (g_pend[i].fd == fd && (!ov || g_pend[i].iosb == ov)) { w3_afd_done(&g_pend[i], 0xC0000120UL, 0, 0); n++; }
+        } else if (g_pend[i].op && g_pend[i].fd == fd && (!ov || g_pend[i].ov == ov)) {
             w3_ov_set(g_pend[i].ov, 0xC0000120UL, 0);                 /* STATUS_CANCELLED */
             w3_iocp_note(fd, g_pend[i].ov, 0xC0000120UL, 0);
             g_pend[i].op = 0; g_pend_n--; n++;
@@ -906,6 +915,119 @@ static int w3_pipe_live(long fd) {
     if (fd < 0 || fd >= W3_NFD || !(g_fdov[fd] & 2)) return 1;
     return w3_readable(fd) && w3_pipe_accept(fd) == 0;
 }
+/* ---- socket readiness through \Device\Afd ----
+ * A readiness loop opens the AFD device, ties that handle to a completion port and sends it one IOCTL_AFD_POLL per
+ * socket: which events it waits for. The request ends when one of them holds, and the port gets a packet whose
+ * pointer is the caller's context. AFD events: RECEIVE 1, RECEIVE_EXPEDITED 2, SEND 4, DISCONNECT 8, ABORT 0x10,
+ * LOCAL_CLOSE 0x20, ACCEPT 0x80, CONNECT_FAIL 0x100. */
+static short w3_afd_hev(unsigned want) {
+    return (short)(((want & 0x81) ? 1 : 0) | ((want & 2) ? 2 : 0) | ((want & 4) ? 4 : 0) | ((want & 8) ? 0x2000 : 0));   /* POLLIN, POLLPRI, POLLOUT, POLLRDHUP */
+}
+/* which of the events WANT hold on socket SFD now; *HST gets the socket's NTSTATUS for a failed connect */
+static unsigned w3_afd_ready(long sfd, unsigned want, unsigned *hst) {
+    struct w3_pfd pf;
+    long z[2];
+    unsigned ev = 0;
+    int lis = 0, n = 4;
+    pf.fd = (int)sfd; pf.ev = w3_afd_hev(want); pf.rev = 0; z[0] = 0; z[1] = 0;
+    *hst = 0;
+    if (XS(LX_ppoll, &pf, 1, z, 0, 0) <= 0) return 0;
+    if (pf.rev & 0x20) return 0;                                      /* POLLNVAL: closed under the request; its close reports it */
+    if (pf.rev & 8) {                                                 /* POLLERR */
+        int e = 0;
+        n = 4;
+        XS(55, sfd, 1, 4, &e, &n);                                    /* SO_ERROR: reading it clears it, so keep it for the program */
+        if (e && sfd < W3_NFD) g_fdsoerr[sfd] = e;
+        if (!e && sfd < W3_NFD) e = g_fdsoerr[sfd];
+        if (want & 0x100) {
+            *hst = e == 111 ? 0xC0000236u : e == 110 ? 0xC00000B5u : e == 101 ? 0xC000023Cu : e == 113 ? 0xC000023Du : e == 104 ? 0xC000020Du : 0xC0000001u;
+            return 0x100;
+        }
+        return want & 0x10;
+    }
+    XS(55, sfd, 1, 30, &lis, &n);                                     /* SO_ACCEPTCONN */
+    if (pf.rev & 1) {
+        if (lis) ev |= 0x80;
+        else {
+            int avail = 0;
+            XS(LX_ioctl, sfd, 0x541B, &avail, 0, 0);                  /* FIONREAD */
+            if (avail > 0) ev |= 1; else ev |= 8;                     /* readable with nothing to read: the peer has finished */
+        }
+    }
+    if (pf.rev & 0x2000) ev |= 8;
+    if (pf.rev & 2) ev |= 2;
+    if (pf.rev & 4) ev |= 4;
+    if (pf.rev & 0x10) ev |= (want & 8) ? 8 : 0x10;                   /* POLLHUP */
+    return ev & want;
+}
+/* what a finished poll leaves in its IO_STATUS_BLOCK and AFD_POLL_INFO: N is 32 with one socket answered, 16 with none
+   (nothing ready in no time, or cancelled, which leaves the info as it was) */
+static void w3_afd_write(U iosb, U buf, unsigned status, unsigned n, unsigned events, unsigned hst) {
+    unsigned char *info = (unsigned char *)buf;
+    if (info && !status) {
+        w3_st32(info + 8, n == 32 ? 1 : 0);
+        if (n == 32) { w3_st32(info + 24, events); w3_st32(info + 28, hst); }
+    }
+    if (iosb) { w3_st64((void *)iosb, status); w3_st64((unsigned char *)iosb + 8, n); }
+}
+/* Request P ends with STATUS. With a port the packet carries the results, which are written when it is taken; with
+   none (or NOW, for a request answered at once on a handle that skips the port then) they are written here. */
+static void w3_afd_done(struct w3_pend *p, U status, unsigned events, unsigned hst) {
+    long fd = p->fd;
+    unsigned n = !status && events ? 32 : 16;
+    int queued = 0;
+    if (fd >= 0 && fd < W3_NFD && g_fdport[fd]) {
+        struct w3_obj *o = &g_obj[g_fdport[fd] - 1];
+        if (o->kind == W3_K_IOCP && o->p) {
+            struct w3_iocp *c = (struct w3_iocp *)o->p;
+            struct w3_iopkt *k;
+            if (!w3_iocp_put(c, g_fdkey[fd], p->ov, n, status == 0xC0000120UL ? 995 : status ? 31 : 0))
+                w3_die_arg("I/O completion port", "more than 256 packets waiting, handle", w3_fd2h(fd));
+            k = &c->q[(c->h + c->n - 1) & 255];
+            k->nt = 1; k->st = (unsigned)status; k->iosb = p->iosb; k->buf = p->buf; k->ev = events; k->hst = hst;
+            queued = 1;
+        }
+    }
+    if (!queued) w3_afd_write(p->iosb, p->buf, (unsigned)status, n, events, hst);
+    p->op = 0; g_pend_n--;
+}
+/* socket SFD is being closed here: the requests that wait on it end with LOCAL_CLOSE */
+static void w3_afd_sock_closed(long sfd) {
+    for (int i = 0; i < W3_NPEND; i++)
+        if (g_pend[i].op == 4 && g_pend[i].sfd == sfd) w3_afd_done(&g_pend[i], 0, 0x20, 0);
+}
+/* NtDeviceIoControlFile(IOCTL_AFD_POLL) on the AFD handle FD; the NTSTATUS */
+static U w3_afd_poll(long fd, U ctx, U iosb, const unsigned char *in, unsigned inlen, unsigned char *out, unsigned outlen) {
+    long sfd;
+    unsigned want, ev, hst = 0;
+    long tmo;
+    struct w3_pend tmp;
+    if (!in || inlen < 32 || !out || outlen < 32) return 0xC000000DUL;
+    if (w3_ld32(in + 8) != 1) w3_die_arg("IOCTL_AFD_POLL", "a request for more than one socket, count", w3_ld32(in + 8));
+    tmo = (long)w3_ld64(in);
+    if (tmo != 0 && tmo != 0x7fffffffffffffffL) w3_die_arg("IOCTL_AFD_POLL", "a timeout other than none or for ever", (U)tmo);
+    sfd = w3_h2fd(w3_ld64(in + 16));
+    want = w3_ld32(in + 24);
+    if (want & ~0x1bfU) w3_die_arg("IOCTL_AFD_POLL", "events", want);
+    if (sfd < 0 || sfd >= W3_NFD || !w3_is_sock(sfd)) return 0xC0000008UL;
+    if (out != in) w3_copy(out, in, 32);
+    ev = w3_afd_ready(sfd, want, &hst);
+    if (ev || tmo == 0) {
+        tmp.op = 4; tmp.fd = (g_fdafd[fd] & 2) ? -1 : fd; tmp.ov = ctx; tmp.buf = (U)out; tmp.len = want; tmp.iosb = iosb; tmp.sfd = sfd;
+        g_pend_n++;                                                   /* w3_afd_done counts it off again */
+        w3_afd_done(&tmp, 0, ev, hst);                               /* nothing ready in no time is a success that names no socket */
+        return 0;
+    }
+    for (int i = 0; i < W3_NPEND; i++)
+        if (!g_pend[i].op) {
+            g_pend[i].op = 4; g_pend[i].fd = fd; g_pend[i].ov = ctx; g_pend[i].buf = (U)out; g_pend[i].len = want; g_pend[i].iosb = iosb; g_pend[i].sfd = sfd;
+            g_pend_n++;
+            if (iosb) { w3_st64((void *)iosb, 0x103); w3_st64((unsigned char *)iosb + 8, 0); }
+            return 0x103;
+        }
+    w3_die_arg("IOCTL_AFD_POLL", "more than 64 operations pending, handle", w3_fd2h(fd));
+    return 0;
+}
 /* Complete the parked operations that are ready, waiting up to NS nanoseconds (for ever when
    negative) for the first one. Returns how many completed. */
 static int w3_pump(long ns) {
@@ -913,7 +1035,8 @@ static int w3_pump(long ns) {
     int ix[W3_NPEND], n = 0, done = 0;
     long ts[2], r;
     for (int i = 0; i < W3_NPEND; i++)
-        if (g_pend[i].op) { pf[n].fd = g_pend[i].op == 3 && !w3_cd_pollable(g_pend[i].fd) ? -1 : (int)g_pend[i].fd; pf[n].ev = 1; pf[n].rev = 0; ix[n++] = i; }
+        if (g_pend[i].op == 4) { pf[n].fd = (int)g_pend[i].sfd; pf[n].ev = w3_afd_hev(g_pend[i].len); pf[n].rev = 0; ix[n++] = i; }
+        else if (g_pend[i].op) { pf[n].fd = g_pend[i].op == 3 && !w3_cd_pollable(g_pend[i].fd) ? -1 : (int)g_pend[i].fd; pf[n].ev = 1; pf[n].rev = 0; ix[n++] = i; }
     if (!n) return 0;
     ts[0] = ns < 0 ? 0 : ns / 1000000000L; ts[1] = ns < 0 ? 0 : ns % 1000000000L;
     if (ns) do r = XSW(LX_ppoll, pf, n, ns < 0 ? 0 : (long)ts, 0, 0); while (r == -4);      /* other threads run while this one waits */
@@ -921,6 +1044,13 @@ static int w3_pump(long ns) {
     if (r <= 0) return 0;
     for (int k = 0; k < n; k++) {
         struct w3_pend *p = &g_pend[ix[k]];
+        if (p->op == 4) {
+            unsigned hst = 0, ev;
+            if (!pf[k].rev || (int)p->sfd != pf[k].fd) continue;
+            ev = w3_afd_ready(p->sfd, p->len, &hst);
+            if (ev) { w3_afd_done(p, 0, ev, hst); done++; }
+            continue;
+        }
         if (!pf[k].rev || !p->op || (int)p->fd != pf[k].fd) continue;       /* gone while the lock was away */
         if (p->op == 3) { w3_cd_kick(p->fd); if (!p->op) done++; continue; }      /* the terminal has bytes for the console host, or has closed */
         if (p->op == 2) {
@@ -1181,7 +1311,7 @@ static void w3_fd_closed(long fd) {
     if (g_fdnp[fd]) w3_np_release(fd);
     w3_cd_closed(fd);
     w3_ads_closed(fd);
-    g_fdov[fd] = 0; g_fdport[fd] = 0;
+    g_fdov[fd] = 0; g_fdport[fd] = 0; g_fdafd[fd] = 0; g_fdsoerr[fd] = 0;
     if (g_fddel[fd]) {
         char l[64], t[W3_PATH]; long k;
         w3_copy(l, "/proc/self/fd/", 14); w3_utoa(l + 14, (U)fd, 10);
@@ -4750,6 +4880,7 @@ static U s_closesocket(U *a) {
     long fd = w3_sock(a[0]);
     if (fd < 0) return (U)-1L;
     w3_sel_drop(fd);
+    if (g_pend_n) w3_afd_sock_closed(fd);
     w3_fd_closed(fd);
     return w3_wsa(XS(LX_close, fd, 0, 0, 0, 0));
 }
@@ -4961,6 +5092,8 @@ static U s_getsockopt(U *a) {
     int iv = 0, n = 4;
     long r = XS(55, fd, hl, hn, &iv, &n);
     if (r < 0) return w3_wsa(r);
+    if (hl == 1 && hn == 4 && !iv && fd < W3_NFD && g_fdsoerr[fd]) iv = g_fdsoerr[fd];   /* the error an AFD poll already took */
+    if (hl == 1 && hn == 4 && fd < W3_NFD) g_fdsoerr[fd] = 0;
     if (hl == 1 && hn == 4 && iv) iv = (int)w3_e2wsa(iv);             /* SO_ERROR holds a Winsock code */
     if (hl == 1 && (hn == 7 || hn == 8)) iv /= 2;                     /* the host reports its doubled bookkeeping size */
     w3_st32(v, (unsigned)iv); *len = 4;
@@ -5001,6 +5134,11 @@ static U s_WSAIoctl(U *a) {
     /* SIO_UDP_CONNRESET off: the host never reports an ICMP port-unreachable on an unconnected UDP
        socket's next receive, which is the behaviour the caller is asking for */
     if ((unsigned)a[1] == 0x9800000cU) { if (a[6]) w3_st32((void *)a[6], 0); return 0; }
+    if ((unsigned)a[1] == 0x48000022U) {                              /* SIO_BASE_HANDLE: a socket here is its own base handle */
+        if (!a[4] || (unsigned)a[5] < 8 || !a[6]) return w3_wsa(-14);
+        w3_st64((void *)a[4], a[0]); w3_st32((void *)a[6], 8);
+        return 0;
+    }
     w3_die_arg("WSAIoctl", "code", (unsigned)a[1]);
     return 0;
 }
@@ -6732,6 +6870,14 @@ static U w3_nt_open(U ph, unsigned access, const unsigned char *oa, U iosb, unsi
             nm[k] = 0;
             if (!root && w3_ieq(nm, "\\Device\\ConDrv\\Server")) { e = w3_cd_server((U *)ph); if (!e && iosb) { w3_st64((void *)iosb, 0); w3_st64((unsigned char *)iosb + 8, 1); } return e; }
             if (!root && w3_ipre(nm, "\\Device\\ConDrv")) w3_die_arg("NtOpenFile", nm, access);
+            if (!root && w3_ipre(nm, "\\Device\\Afd")) {             /* the socket driver: a handle that takes IOCTL_AFD_POLL */
+                long afd = XS(LX_openat, -100, "/dev/null", 0x80000, 0, 0);
+                if (afd < 0 || afd >= W3_NFD) { if (afd >= 0) XS(LX_close, afd, 0, 0, 0, 0); return 0xC000009AUL; }
+                g_fdafd[afd] = 1; g_fdov[afd] |= 1;
+                w3_st64((void *)ph, w3_fd2h(afd));
+                if (iosb) { w3_st64((void *)iosb, 0); w3_st64((unsigned char *)iosb + 8, 0); }
+                return 0;
+            }
             if (cd && w3_ieq(nm, "\\Reference")) { e = w3_cd_reference(cd, (U *)ph); if (!e && iosb) { w3_st64((void *)iosb, 0); w3_st64((unsigned char *)iosb + 8, 1); } return e; }
         }
         if (cd) w3_die_arg("NtOpenFile", "a console server name other than \\Reference, access", access);
@@ -12838,7 +12984,7 @@ static U k_RtlNtStatusToDosError(U *a) {
         {0xc000000du, 87}, {0xc000000fu, 2}, {0xc0000010u, 1}, {0xc0000011u, 38}, {0xc0000017u, 8}, {0xc0000022u, 5}, {0xc0000023u, 122},
         {0xc0000033u, 123}, {0xc0000034u, 2}, {0xc0000035u, 183}, {0xc000003au, 3}, {0xc0000043u, 32}, {0xc0000054u, 33}, {0xc0000056u, 5},
         {0xc000007fu, 112}, {0xc00000bau, 5}, {0xc00000bbu, 50}, {0xc00000b0u, 233}, {0xc00000b1u, 232}, {0xc00000b5u, 121},
-        {0xc0000101u, 145}, {0xc0000103u, 267}, {0xc0000120u, 995}, {0xc000014bu, 109}, {0x80000005u, 234}, {0x80000006u, 18} };
+        {0xc0000101u, 145}, {0xc0000103u, 267}, {0xc0000120u, 995}, {0xc000020du, 64}, {0xc0000225u, 1168}, {0xc0000236u, 1225}, {0xc000023cu, 1231}, {0xc000023du, 1232}, {0x102, 1460}, {0xc000014bu, 109}, {0x80000005u, 234}, {0x80000006u, 18} };
     for (unsigned i = 0; i < sizeof m / sizeof m[0]; i++) if (m[i][0] == (unsigned)a[0]) return m[i][1];
     return 317;                                                       /* ERROR_MR_MID_NOT_FOUND, what Windows answers for a status it has no error for */
 }
@@ -15497,6 +15643,31 @@ static U k_PostQueuedCompletionStatus(U *a) {
     if (!w3_iocp_put((struct w3_iocp *)o->p, a[2], a[3], (unsigned)a[1], 0)) { w3_seterr(1450); return 0; }
     return 1;
 }
+static U n_NtDeviceIoControlFile(U *a) {
+    long fd = w3_h2fd(a[0]);
+    if (fd < 0 || fd >= W3_NFD) return 0xC0000008UL;
+    if (!g_fdafd[fd] || (unsigned)a[5] != 0x00012024U) w3_die_arg("NtDeviceIoControlFile", g_fdafd[fd] ? "code on the AFD device" : "code", (unsigned)a[5]);
+    if (a[1] || a[2]) w3_die_arg("NtDeviceIoControlFile", "an event or an APC routine with IOCTL_AFD_POLL", a[1] ? a[1] : a[2]);
+    return w3_afd_poll(fd, a[3], a[4], (const unsigned char *)a[6], (unsigned)a[7], (unsigned char *)a[8], (unsigned)a[9]);
+}
+/* NtCancelIoFileEx(handle, the request's IO_STATUS_BLOCK or null for all, IO_STATUS_BLOCK of the call) */
+static U n_NtCancelIoFileEx(U *a) {
+    long fd = w3_h2fd(a[0]);
+    int n;
+    if (fd < 0) return 0xC0000008UL;
+    n = w3_pend_cancel(fd, a[1]);
+    if (a[2]) { w3_st64((void *)a[2], n ? 0 : 0xC0000225UL); w3_st64((unsigned char *)a[2] + 8, 0); }
+    return n ? 0 : 0xC0000225UL;                                      /* STATUS_NOT_FOUND */
+}
+static U k_SetFileCompletionNotificationModes(U *a) {
+    long fd = w3_h2fd(a[0]);
+    if (fd < 0 || fd >= W3_NFD) { w3_seterr(6); return 0; }
+    if (!g_fdafd[fd]) w3_die_arg("SetFileCompletionNotificationModes", "a handle that is not on the AFD device, flags", a[1]);
+    if (a[1] & ~3UL) { w3_seterr(87); return 0; }
+    g_fdafd[fd] = (unsigned char)(1 | ((a[1] & 1) ? 2 : 0));           /* FILE_SKIP_SET_EVENT_ON_HANDLE (2) changes nothing here: no request has an event */
+    return 1;
+}
+static unsigned g_gq_nt, g_gq_st;           /* the latest packet taken: whether it carries its own NTSTATUS, and that status */
 static U k_GetQueuedCompletionStatus(U *a) {
     struct w3_obj *o = w3_obj(a[0], W3_K_IOCP);
     unsigned ms = (unsigned)a[4];
@@ -15513,6 +15684,8 @@ static U k_GetQueuedCompletionStatus(U *a) {
             if (a[1]) w3_st32((void *)a[1], k.n);
             if (a[2]) w3_st64((void *)a[2], k.key);
             if (a[3]) w3_st64((void *)a[3], k.ov);
+            g_gq_nt = k.nt; g_gq_st = k.st;
+            if (k.nt) w3_afd_write(k.iosb, k.buf, k.st, k.n, k.ev, k.hst);
             if (k.err) { w3_seterr(k.err); return 0; }
             return 1;
         }
@@ -15532,9 +15705,9 @@ static U k_GetQueuedCompletionStatusEx(U *a) {
     q[0] = a[0]; q[1] = (U)&n; q[2] = (U)&key; q[3] = (U)&ov; q[4] = a[4];
     while (got < max) {
         if (!k_GetQueuedCompletionStatus(q) && !ov) { if (!got) return 0; break; }   /* nothing (more) in the time given */
-        w3_st64(e + 32 * got, key); w3_st64(e + 32 * got + 8, ov); w3_st64(e + 32 * got + 16, ov ? w3_ld64((const void *)ov) : 0); w3_st64(e + 32 * got + 24, n);
+        w3_st64(e + 32 * got, key); w3_st64(e + 32 * got + 8, ov); w3_st64(e + 32 * got + 16, (U)g_gq_st);   /* Internal: the packet's status. The pointer is the caller's own value (a posted packet, a job's process id), never read here */ w3_st64(e + 32 * got + 24, n);
         got++;
-        q[4] = 0; key = 0; ov = 0; n = 0;
+        q[4] = 0; key = 0; ov = 0; n = 0; g_gq_nt = 0;
     }
     w3_st32((void *)a[3], got);
     return 1;
@@ -15695,7 +15868,7 @@ static const struct w3_api w3_api[] = {
     {"PowerUnregisterSuspendResumeNotification", k_PowerUnregisterSuspendResumeNotification},
     {"AppPolicyGetProcessTerminationMethod", k_AppPolicyGetProcessTerminationMethod}, {"AppPolicyGetThreadInitializationType", k_AppPolicyGetThreadInitializationType},
     {"AppPolicyGetShowDeveloperDiagnostic", k_AppPolicyGetShowDeveloperDiagnostic}, {"AppPolicyGetWindowingModel", k_AppPolicyGetWindowingModel},
-    {"CreateIoCompletionPort", k_CreateIoCompletionPort}, {"PostQueuedCompletionStatus", k_PostQueuedCompletionStatus}, {"GetQueuedCompletionStatus", k_GetQueuedCompletionStatus},
+    {"CreateIoCompletionPort", k_CreateIoCompletionPort}, {"SetFileCompletionNotificationModes", k_SetFileCompletionNotificationModes}, {"PostQueuedCompletionStatus", k_PostQueuedCompletionStatus}, {"GetQueuedCompletionStatus", k_GetQueuedCompletionStatus},
     {"InitializeSListHead", k_InitializeSListHead}, {"VerSetConditionMask", k_VerSetConditionMask}, {"VerifyVersionInfoW", k_VerifyVersionInfoW}, {"VerifyVersionInfoA", k_VerifyVersionInfoA},
     {"FindFirstFileExA", k_FindFirstFileExA}, {"GetActiveProcessorCount", k_GetActiveProcessorCount}, {"GetCurrentProcessorNumber", k_GetCurrentProcessorNumber},
     {"GetLargePageMinimum", k_GetLargePageMinimum}, {"GetNumaHighestNodeNumber", k_GetNumaHighestNodeNumber}, {"GetSystemTimes", k_GetSystemTimes}, {"GetDriveTypeW", k_GetDriveTypeW},
@@ -16208,7 +16381,7 @@ static const struct w3_api w3_api[] = {
     {"GetSecurityDescriptorOwner", a_GetSDOwner}, {"GetSecurityDescriptorGroup", a_GetSDGroup}, {"GetAclInformation", a_GetAclInformation}, {"GetAce", a_GetAce},
     {"ConvertStringSecurityDescriptorToSecurityDescriptorW", a_ConvertSDDLW},
     {"ConvertStringSecurityDescriptorToSecurityDescriptorA", a_ConvertSDDLA},
-    {"NtOpenFile", n_NtOpenFile}, {"NtCreateFile", n_NtCreateFile}, {"NtSetInformationFile", n_NtSetInformationFile}, {"NtQueryInformationFile", n_NtQueryInformationFile},
+    {"NtOpenFile", n_NtOpenFile}, {"NtCreateFile", n_NtCreateFile}, {"NtDeviceIoControlFile", n_NtDeviceIoControlFile}, {"NtCancelIoFileEx", n_NtCancelIoFileEx}, {"NtSetInformationFile", n_NtSetInformationFile}, {"NtQueryInformationFile", n_NtQueryInformationFile},
     /* ==== END TABLE ==== */
 };
 #define W3_NAPI ((int)(sizeof w3_api / sizeof w3_api[0]))
