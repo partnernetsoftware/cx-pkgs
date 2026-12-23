@@ -1,0 +1,1205 @@
+/* cxbun globwalk (prefix bgw_): Bun's glob directory walk (Glob.scan), rewritten in cx.
+ *
+ * Follows Bun's src/glob/GlobWalker.rs at the commit pinned in apps/cxbun/upstream.tsv, with
+ * upstream's names and control flow: the pattern is cut into components at its separators, a
+ * work item is a directory (or a link to look through) with the set of components that are
+ * still to be matched there, and one listing of a directory serves every component of its set.
+ *
+ * Where this differs from upstream, the answer stays the same and the way to it does not:
+ *   - upstream keeps directory handles and asks relative to them (openat, fstatat); this walk
+ *     asks by path, through sys.posix sy_dir_open and sys.fs sy_stat / sy_lstat, because that
+ *     is what cx std offers on all six targets.  A tree that is renamed during a walk can
+ *     therefore be seen differently than upstream sees it.
+ *   - upstream's iterator hands out one path at a time; bgw_scan collects them all.
+ *   - the prepared Shape of a component, the NT name filter and the Globstar::StopsAtSymlinks
+ *     mode (used by the bundler, not by Glob.scan) are not here.
+ *   - on Windows the std directory listing does not say whether an entry is a link, so every
+ *     entry that could match is asked about once more (upstream's own path for a listing
+ *     that gives no kinds).
+ *
+ * bgw_scan(pattern, pn, cwd, cn, flags, &result) returns 0, -ENOMEM, or the -errno that ended
+ * the walk, with the path it was about in result.err_path.  CWD is absolute.  The paths come
+ * in the order of the walk, each once; bgw_free releases them.
+ */
+#pragma cx module globwalk
+#pragma cx use glob
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+
+enum { BGW_DOT = 1, BGW_ABSOLUTE = 2, BGW_FOLLOW_SYMLINKS = 4, BGW_ERROR_ON_BROKEN_SYMLINKS = 8, BGW_ONLY_FILES = 16 };
+
+typedef struct {
+    char **paths;
+    long *lens;
+    long n;
+    char *err_path;     /* the path an error is about, or 0 */
+} bgw_result;
+
+enum { BGW_HINT_NONE = 0, BGW_HINT_SINGLE = 1, BGW_HINT_DOUBLE = 2, BGW_HINT_WILDCARD_FILEPATH = 3,
+       BGW_HINT_LITERAL = 4, BGW_HINT_DOT = 5, BGW_HINT_DOT_BACK = 6 };
+enum { BGW_ITEM_DIRECTORY = 0, BGW_ITEM_SYMLINK = 1 };
+enum { BGW_LINK_NONE = 0, BGW_LINK_PENDING = 1, BGW_LINK_TARGET = 2 };
+
+#ifdef _WIN32
+#define BGW_WINDOWS 1
+#define BGW_SEP '\\'
+#define BGW_MAX_PATH_BYTES 98302L
+/* sy_stat gives no device and file number on Windows: a directory is known by its real path */
+#define BGW_IDENTITY_BY_PATH 1
+#else
+#define BGW_WINDOWS 0
+#define BGW_SEP '/'
+#define BGW_IDENTITY_BY_PATH 0
+#ifdef __APPLE__
+#define BGW_MAX_PATH_BYTES 1024L
+#else
+#define BGW_MAX_PATH_BYTES 4096L
+#endif
+#endif
+
+typedef struct {
+    unsigned int start;
+    unsigned int len;
+    unsigned int index;
+    int hint;
+    int trailing_sep;
+} bgw_component;
+
+typedef struct { char *p; long n; long cap; } bgw_buf;
+
+/* FollowedLink: a link to a directory on the way to the work item in hand */
+typedef struct {
+    int kind;
+    char *path;             /* BGW_LINK_PENDING: the path that was opened, not yet asked about;
+                               BGW_LINK_TARGET with BGW_IDENTITY_BY_PATH: the target's real path */
+    unsigned long dev;      /* BGW_LINK_TARGET otherwise */
+    long ino;
+} bgw_link;
+
+typedef struct {
+    char *path;
+    long path_n;
+    unsigned long *active;      /* the set of component indices */
+    int kind;
+    unsigned int entry_start;   /* BGW_ITEM_SYMLINK: where the link's own name starts */
+    int has_fd;                 /* upstream carries the opened directory of a followed link */
+    long followed_links_len;
+    bgw_link followed_link;
+} bgw_item;
+
+typedef struct {
+    char *pattern;
+    long pattern_n;
+    /* upstream: end_byte_of_basename_excluding_special_syntax and
+       basename_excluding_special_syntax_component_idx; shortened, because the default backend
+       for arm64 does not find a struct member whose name has 32 characters or more */
+    unsigned int end_byte_of_basename;
+    long basename_component_idx;
+    bgw_component *comps;
+    long ncomp;
+    long capcomp;
+    long nwords;
+    int dot;
+    int absolute;
+    int follow_symlinks;
+    int error_on_broken_symlinks;
+    int only_files;
+    char *cwd;
+    long cwd_n;
+    char *root;                 /* what upstream holds open as cwd_fd */
+    long root_n;
+    char **matched;
+    long *matched_n;
+    long nmatched;
+    long capmatched;
+    long *slots;                /* index + 1 into matched, 0 = free */
+    long nslots;
+    bgw_item *work;
+    long nwork;
+    long capwork;
+    bgw_link *links;
+    long nlinks;
+    long caplinks;
+    int oom;
+    int err;
+    char *err_path;
+} bgw_walker;
+
+/* ---- bytes ---- */
+
+static int bgw_is_sep(int c) {
+    return c == '/' || (BGW_WINDOWS && c == '\\');
+}
+
+static int bgw_buf_reserve(bgw_buf *b, long n) {
+    if (n + 1 > b->cap) {
+        long ncap = b->cap ? b->cap * 2 : 64;
+        char *np;
+        while (ncap < n + 1) ncap = ncap * 2;
+        np = (char *)malloc((unsigned long)ncap);
+        if (!np) return -1;
+        if (b->n > 0) memcpy(np, b->p, (unsigned long)b->n);
+        if (b->p) free(b->p);
+        b->p = np;
+        b->cap = ncap;
+    }
+    return 0;
+}
+
+static int bgw_buf_add(bgw_buf *b, const char *s, long n) {
+    if (bgw_buf_reserve(b, b->n + n)) return -1;
+    if (n > 0) memcpy(b->p + b->n, s, (unsigned long)n);
+    b->n = b->n + n;
+    b->p[b->n] = 0;
+    return 0;
+}
+
+static int bgw_buf_set(bgw_buf *b, const char *s, long n) {
+    b->n = 0;
+    return bgw_buf_add(b, s, n);
+}
+
+static void bgw_buf_free(bgw_buf *b) {
+    if (b->p) free(b->p);
+    b->p = 0;
+    b->n = 0;
+    b->cap = 0;
+}
+
+static char *bgw_dup(const char *s, long n) {
+    char *p = (char *)malloc((unsigned long)(n + 1));
+    if (!p) return 0;
+    if (n > 0) memcpy(p, s, (unsigned long)n);
+    p[n] = 0;
+    return p;
+}
+
+/* strings::wtf8_byte_sequence_length */
+static unsigned int bgw_wtf8_len(unsigned int b) {
+    if (b < 0x80u) return 1;
+    if ((b & 0xE0u) == 0xC0u) return 2;
+    if ((b & 0xF0u) == 0xE0u) return 3;
+    if ((b & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
+static int bgw_is_absolute(const char *p, long n) {
+    if (n > 0 && bgw_is_sep(p[0])) return 1;
+    if (BGW_WINDOWS && n > 2 && p[1] == ':' && bgw_is_sep(p[2])) return 1;
+    return 0;
+}
+
+/* bun_paths::Path::join, which is Node's path.join: the parts with a separator between them,
+   then `.` dropped, `..` resolved and repeated separators made one.  A trailing separator stays. */
+int bgw_join(const char *a, long an, const char *b, long bn, char **out, long *out_n) {
+    long n = an + bn + 2;
+    char *in = (char *)malloc((unsigned long)(n + 1));
+    char *res = (char *)malloc((unsigned long)(n + 3));
+    long in_n = 0, rn = 0, i, root_n = 0;
+    int is_abs, trailing;
+    if (!in || !res) { if (in) free(in); if (res) free(res); return -1; }
+    if (an > 0) { memcpy(in, a, (unsigned long)an); in_n = an; }
+    if (bn > 0) {
+        if (in_n > 0) { in[in_n] = BGW_SEP; in_n = in_n + 1; }
+        memcpy(in + in_n, b, (unsigned long)bn);
+        in_n = in_n + bn;
+    }
+    i = 0;
+    if (BGW_WINDOWS && in_n > 1 && in[1] == ':') { res[0] = in[0]; res[1] = ':'; rn = 2; i = 2; }
+    is_abs = i < in_n && bgw_is_sep(in[i]);
+    trailing = in_n > i && bgw_is_sep(in[in_n - 1]);
+    if (is_abs) { res[rn] = BGW_SEP; rn = rn + 1; }
+    root_n = rn;
+    while (i < in_n) {
+        long s, len;
+        while (i < in_n && bgw_is_sep(in[i])) i = i + 1;
+        s = i;
+        while (i < in_n && !bgw_is_sep(in[i])) i = i + 1;
+        len = i - s;
+        if (len == 0 || (len == 1 && in[s] == '.')) continue;
+        if (len == 2 && in[s] == '.' && in[s + 1] == '.') {
+            long last = rn;
+            /* the start of the last segment that was written */
+            while (last > root_n && !bgw_is_sep(res[last - 1])) last = last - 1;
+            if (rn > root_n && !(rn - last == 2 && res[last] == '.' && res[last + 1] == '.')) {
+                rn = last;
+                if (rn > root_n) rn = rn - 1;
+                continue;
+            }
+            if (is_abs) continue;
+        }
+        if (rn > root_n) { res[rn] = BGW_SEP; rn = rn + 1; }
+        memcpy(res + rn, in + s, (unsigned long)len);
+        rn = rn + len;
+    }
+    if (rn == 0) { res[0] = '.'; rn = 1; }
+    if (trailing && rn > 0 && !bgw_is_sep(res[rn - 1])) { res[rn] = BGW_SEP; rn = rn + 1; }
+    res[rn] = 0;
+    free(in);
+    *out = res;
+    *out_n = rn;
+    return 0;
+}
+
+/* ---- sets of component indices (upstream: ComponentSet, an AutoBitSet) ---- */
+
+static unsigned long *bgw_make_set(bgw_walker *w) {
+    unsigned long *s = (unsigned long *)malloc((unsigned long)(w->nwords * 8));
+    long i;
+    if (!s) { w->oom = 1; return 0; }
+    for (i = 0; i < w->nwords; i = i + 1) s[i] = 0;
+    return s;
+}
+
+static void bgw_set(unsigned long *s, long idx) {
+    if (s) s[idx >> 6] = s[idx >> 6] | (1UL << (idx & 63));
+}
+
+static int bgw_has(const unsigned long *s, long idx) {
+    return (int)((s[idx >> 6] >> (idx & 63)) & 1UL);
+}
+
+static unsigned long *bgw_single_set(bgw_walker *w, long idx) {
+    unsigned long *s = bgw_make_set(w);
+    bgw_set(s, idx);
+    return s;
+}
+
+static unsigned long *bgw_clone_set(bgw_walker *w, const unsigned long *from) {
+    unsigned long *s = bgw_make_set(w);
+    long i;
+    if (s) for (i = 0; i < w->nwords; i = i + 1) s[i] = from[i];
+    return s;
+}
+
+static long bgw_count(const bgw_walker *w, const unsigned long *s) {
+    long i, n = 0;
+    if (!s) return 0;
+    for (i = 0; i < w->ncomp; i = i + 1) n = n + bgw_has(s, i);
+    return n;
+}
+
+/* The next set index at or after FROM, or -1. */
+static long bgw_next_set(const bgw_walker *w, const unsigned long *s, long from) {
+    long i;
+    if (!s) return -1;
+    for (i = from; i < w->ncomp; i = i + 1) if (bgw_has(s, i)) return i;
+    return -1;
+}
+
+/* ---- errors ---- */
+
+static void bgw_fail(bgw_walker *w, int err, const char *path, long n) {
+    if (w->err) return;
+    w->err = err;
+    w->err_path = bgw_dup(path, n);
+}
+
+/* ---- components ---- */
+
+static const char *bgw_pattern_slice(const bgw_walker *w, const bgw_component *c, long *n) {
+    *n = (long)c->len - (c->trailing_sep ? 1 : 0);
+    return w->pattern + c->start;
+}
+
+static int bgw_starts_with_dot(const char *s, long n) {
+    return n > 0 && s[0] == '.';
+}
+
+static int bgw_check_special_syntax(const char *p, long n) {
+    long i;
+    for (i = 0; i < n; i = i + 1) {
+        char c = p[i];
+        if (c == '*' || c == '[' || c == '{' || c == '?' || c == '!') return 1;
+    }
+    return bgl_has_extglob_prefix(p, n);
+}
+
+/* 1 with *OUT set, or 0 for an empty component */
+static int bgw_make_component(const char *pattern, long pattern_n, unsigned int start_byte, unsigned int end_byte,
+                              bgw_component *out) {
+    bgw_component component;
+    const char *comp_slice;
+    long last_idx;
+    component.start = start_byte;
+    component.len = end_byte - start_byte;
+    component.index = 0;
+    component.hint = BGW_HINT_NONE;
+    component.trailing_sep = 0;
+    if (component.len == 0) return 0;
+    comp_slice = pattern + component.start;
+    if (component.len == 1 && comp_slice[0] == '.') {
+        component.hint = BGW_HINT_DOT;
+    } else if (component.len == 2 && comp_slice[0] == '.' && comp_slice[1] == '.') {
+        component.hint = BGW_HINT_DOT_BACK;
+    } else if (!bgw_check_special_syntax(comp_slice, (long)component.len)) {
+        component.hint = BGW_HINT_LITERAL;
+    } else if (component.len == 1) {
+        if (comp_slice[0] == '*') component.hint = BGW_HINT_SINGLE;
+    } else if (component.len == 2 && comp_slice[0] == '*' && comp_slice[1] == '*') {
+        component.hint = BGW_HINT_DOUBLE;
+    } else if (component.len > 1 && comp_slice[0] == '*' && comp_slice[1] == '.' &&
+               (long)(component.start + 2) < pattern_n) {
+        /* As upstream, the look ahead runs to the end of the pattern, not of the component:
+           it can only refuse the fast path, never allow it wrongly. */
+        long i;
+        int plain = 1;
+        for (i = (long)component.start + 2; i < pattern_n; i = i + 1) {
+            char c = pattern[i];
+            if (c == '[' || c == '{' || c == '?' || c == '*' || c == '(') { plain = 0; break; }
+        }
+        if (plain) component.hint = BGW_HINT_WILDCARD_FILEPATH;
+    }
+    last_idx = (long)(component.start + component.len) - 1;
+    if (last_idx < 0) last_idx = 0;
+    if (pattern[last_idx] == '/') component.trailing_sep = 1;
+    else if (BGW_WINDOWS) component.trailing_sep = pattern[last_idx] == '\\';
+    *out = component;
+    return 1;
+}
+
+static void bgw_push_component(bgw_walker *w, const bgw_component *c) {
+    if (w->ncomp == w->capcomp) {
+        long ncap = w->capcomp ? w->capcomp * 2 : 8;
+        bgw_component *np = (bgw_component *)malloc((unsigned long)(ncap * (long)sizeof(bgw_component)));
+        if (!np) { w->oom = 1; return; }
+        if (w->ncomp > 0) memcpy(np, w->comps, (unsigned long)(w->ncomp * (long)sizeof(bgw_component)));
+        if (w->comps) free(w->comps);
+        w->comps = np;
+        w->capcomp = ncap;
+    }
+    w->comps[w->ncomp] = *c;
+    w->comps[w->ncomp].index = (unsigned int)w->ncomp;
+    w->ncomp = w->ncomp + 1;
+}
+
+static unsigned int bgw_min_u32(unsigned int a, unsigned int b) { return a < b ? a : b; }
+
+static void bgw_build_pattern_components(bgw_walker *w) {
+    const char *pattern = w->pattern;
+    unsigned int pattern_len = (unsigned int)w->pattern_n;
+    unsigned int start_byte = 0;
+    int prev_is_backslash = 0;
+    int saw_special = 0;
+    unsigned int i = 0;
+    unsigned int width = 0;
+    bgw_component component;
+    while (i < pattern_len) {
+        unsigned int c = (unsigned char)pattern[i];
+        width = bgw_wtf8_len(c);
+        if (bgw_is_sep((int)c)) {
+            unsigned int end_byte = i;
+            /* is last char */
+            if (i + width == pattern_len) end_byte = end_byte + width;
+            if (bgw_make_component(pattern, w->pattern_n, start_byte, end_byte, &component)) {
+                saw_special = saw_special || component.hint != BGW_HINT_LITERAL;
+                if (!saw_special) {
+                    w->basename_component_idx = w->ncomp;
+                    w->end_byte_of_basename = bgw_min_u32(i + width, pattern_len);
+                }
+                bgw_push_component(w, &component);
+            }
+            start_byte = i + width;
+        } else if (c == '\\') {
+            if (prev_is_backslash) {
+                prev_is_backslash = 0;
+                i = i + 1;
+                continue;
+            }
+            prev_is_backslash = 1;
+        }
+        i = i + 1;
+    }
+    if (i > 0) i = i - 1;
+    if (bgw_make_component(pattern, w->pattern_n, start_byte, pattern_len, &component)) {
+        saw_special = saw_special || component.hint != BGW_HINT_LITERAL;
+        if (!saw_special) {
+            w->basename_component_idx = w->ncomp;
+            w->end_byte_of_basename = bgw_min_u32(i + width, pattern_len);
+        }
+        bgw_push_component(w, &component);
+    } else if (!saw_special) {
+        w->basename_component_idx = w->ncomp;
+        w->end_byte_of_basename = bgw_min_u32(i + width, pattern_len);
+    }
+}
+
+/* ---- the file system, asked by path ---- */
+
+/* The path that upstream would reach with openat(cwd_fd, PATH). */
+static int bgw_resolve(bgw_walker *w, const char *path, long n, bgw_buf *out) {
+    int r;
+    if (n == 0) r = bgw_buf_set(out, w->root, w->root_n);
+    else if (bgw_is_absolute(path, n)) r = bgw_buf_set(out, path, n);
+    else {
+        r = bgw_buf_set(out, w->root, w->root_n);
+        if (!r && out->n > 0 && !bgw_is_sep(out->p[out->n - 1])) r = bgw_buf_add(out, "/", 1);
+        if (!r) r = bgw_buf_add(out, path, n);
+    }
+    if (r) w->oom = 1;
+    return r;
+}
+
+/* A::open with O_DIRECTORY: 0 or -errno.  The directory is not kept open. */
+static int bgw_probe_dir(const char *full) {
+    sy_dir_t d;
+    int rc = sy_dir_open(&d, full);
+    if (rc < 0) return rc;
+    sy_dir_close(&d);
+    return 0;
+}
+
+/* ---- matched paths ---- */
+
+static unsigned long bgw_hash(const char *s, long n) {
+    unsigned long h = 0xCBF29CE484222325UL;
+    long i;
+    for (i = 0; i < n; i = i + 1) {
+        h = h ^ (unsigned long)(unsigned char)s[i];
+        h = h * 0x100000001B3UL;
+    }
+    return h;
+}
+
+static long bgw_find_slot(const bgw_walker *w, const char *s, long n) {
+    unsigned long at = bgw_hash(s, n) & (unsigned long)(w->nslots - 1);
+    for (;;) {
+        long v = w->slots[at];
+        if (v == 0) return (long)at;
+        if (w->matched_n[v - 1] == n && memcmp(w->matched[v - 1], s, (unsigned long)n) == 0) return (long)at;
+        at = (at + 1) & (unsigned long)(w->nslots - 1);
+    }
+}
+
+/* Takes ownership of S.  1 if it was new, 0 if it was there already (S is freed). */
+static int bgw_insert_matched(bgw_walker *w, char *s, long n) {
+    long at, i;
+    if (!s) { w->oom = 1; return 0; }
+    if ((w->nmatched + 1) * 2 > w->nslots) {
+        long nn = w->nslots ? w->nslots * 2 : 64;
+        long *ns = (long *)malloc((unsigned long)(nn * 8));
+        if (!ns) { w->oom = 1; free(s); return 0; }
+        for (i = 0; i < nn; i = i + 1) ns[i] = 0;
+        if (w->slots) free(w->slots);
+        w->slots = ns;
+        w->nslots = nn;
+        for (i = 0; i < w->nmatched; i = i + 1) {
+            at = bgw_find_slot(w, w->matched[i], w->matched_n[i]);
+            w->slots[at] = i + 1;
+        }
+    }
+    at = bgw_find_slot(w, s, n);
+    if (w->slots[at] != 0) { free(s); return 0; }
+    if (w->nmatched == w->capmatched) {
+        long ncap = w->capmatched ? w->capmatched * 2 : 32;
+        char **np = (char **)malloc((unsigned long)(ncap * 8));
+        long *nl = (long *)malloc((unsigned long)(ncap * 8));
+        if (!np || !nl) { if (np) free(np); if (nl) free(nl); w->oom = 1; free(s); return 0; }
+        for (i = 0; i < w->nmatched; i = i + 1) { np[i] = w->matched[i]; nl[i] = w->matched_n[i]; }
+        if (w->matched) free(w->matched);
+        if (w->matched_n) free(w->matched_n);
+        w->matched = np;
+        w->matched_n = nl;
+        w->capmatched = ncap;
+    }
+    w->matched[w->nmatched] = s;
+    w->matched_n[w->nmatched] = n;
+    w->nmatched = w->nmatched + 1;
+    w->slots[at] = w->nmatched;
+    return 1;
+}
+
+/* GlobWalker::join */
+static char *bgw_walker_join(bgw_walker *w, const char *dir, long dn, const char *name, long nn, long *out_n) {
+    char *out;
+    if (w->absolute) {
+        if (bgw_join(dir, dn, name, nn, &out, out_n)) { w->oom = 1; return 0; }
+        return out;
+    }
+    /* Both stay as the pattern spells them: `name` can be `.`. */
+    out = (char *)malloc((unsigned long)(dn + nn + 2));
+    if (!out) { w->oom = 1; return 0; }
+    if (dn > 0) memcpy(out, dir, (unsigned long)dn);
+    *out_n = dn;
+    if (nn > 0) {
+        if (dn > 0 && !bgw_is_sep(dir[dn - 1])) { out[dn] = BGW_SEP; *out_n = dn + 1; }
+        memcpy(out + *out_n, name, (unsigned long)nn);
+        *out_n = *out_n + nn;
+    }
+    out[*out_n] = 0;
+    return out;
+}
+
+static void bgw_prepare_matched_path(bgw_walker *w, const char *entry_name, long en, const char *dir_name, long dn) {
+    long n = 0;
+    char *p = bgw_walker_join(w, dir_name, dn, entry_name, en, &n);
+    if (p) bgw_insert_matched(w, p, n);
+}
+
+static void bgw_prepare_matched_path_symlink(bgw_walker *w, const char *full, long n) {
+    bgw_insert_matched(w, bgw_dup(full, n), n);
+}
+
+/* ---- matching an entry against the active components ---- */
+
+static int bgw_match_pattern_impl(bgw_walker *w, const bgw_component *c, const char *filepath, long fn) {
+    long sn;
+    const char *slice = bgw_pattern_slice(w, c, &sn);
+    /* A pattern segment that itself starts with a literal `.` opts into matching dotfiles
+       for that segment, regardless of the `dot` flag. */
+    if (!w->dot && bgw_starts_with_dot(filepath, fn) && !bgw_starts_with_dot(slice, sn)) return 0;
+    if (c->hint == BGW_HINT_DOUBLE || c->hint == BGW_HINT_SINGLE) return 1;
+    if (c->hint == BGW_HINT_WILDCARD_FILEPATH) {
+        /* match_wildcard_filepath: path.ends_with(&glob[1..]) */
+        long tail = sn - 1;
+        return fn >= tail && memcmp(filepath + (fn - tail), slice + 1, (unsigned long)tail) == 0;
+    }
+    if (c->hint == BGW_HINT_LITERAL) return fn == sn && memcmp(filepath, slice, (unsigned long)sn) == 0;
+    {
+        int negated = 0;
+        int r = bgl_match(slice, sn, filepath, fn, BGW_WINDOWS ? BGL_WINDOWS : BGL_POSIX, BGL_DOTS_MATCH, &negated);
+        if (r < 0) { w->oom = 1; return 0; }
+        return r;
+    }
+}
+
+static long bgw_collapse_successive_double_wildcards(const bgw_walker *w, long idx) {
+    long component_idx = idx;
+    while (component_idx + 1 < w->ncomp && w->comps[component_idx + 1].hint == BGW_HINT_DOUBLE)
+        component_idx = component_idx + 1;
+    return component_idx;
+}
+
+static long bgw_normalize_idx(const bgw_walker *w, long idx) {
+    if (idx < w->ncomp && w->comps[idx].hint == BGW_HINT_DOUBLE) return bgw_collapse_successive_double_wildcards(w, idx);
+    return idx;
+}
+
+/* The number of components to go on by, or -1 for none.  *ADD says the directory itself matches. */
+static long bgw_match_pattern_dir(bgw_walker *w, const bgw_component *pattern, const bgw_component *next_pattern,
+                                  const char *entry_name, long en, long component_idx, int *add) {
+    int hidden = !w->dot && bgw_starts_with_dot(entry_name, en);
+    if (pattern->hint == BGW_HINT_DOUBLE) {
+        /* Stop the double wildcard if it matches the pattern after it */
+        if (next_pattern && bgw_match_pattern_impl(w, next_pattern, entry_name, en)) {
+            /* But if the next pattern is the last component, it should match and propagate the
+               double wildcard recursion to the directory's children */
+            if (component_idx + 1 == w->ncomp - 1) {
+                *add = 1;
+                if (hidden) return -1;
+                return 0;
+            }
+            return 2;
+        }
+        /* `**` on its own does not match dotfiles without `dot: true`. */
+        if (hidden) return -1;
+        if (!next_pattern) *add = 1;
+        return 0;
+    }
+    if (bgw_match_pattern_impl(w, pattern, entry_name, en)) {
+        if (!next_pattern) { *add = 1; return -1; }
+        return 1;
+    }
+    return -1;
+}
+
+static int bgw_match_pattern_file(bgw_walker *w, const char *entry_name, long en, long component_idx,
+                                  const bgw_component *pattern, const bgw_component *next_pattern) {
+    if (pattern->trailing_sep) return 0;
+    /* a file matches the next pattern if this one is `**` and the next one is the last */
+    if (next_pattern) {
+        return pattern->hint == BGW_HINT_DOUBLE && component_idx + 1 == w->ncomp - 1 &&
+               next_pattern->hint != BGW_HINT_DOUBLE && bgw_match_pattern_impl(w, next_pattern, entry_name, en);
+    }
+    return bgw_match_pattern_impl(w, pattern, entry_name, en);
+}
+
+/* Evaluate a directory entry against all active component indices.  Returns the child's set. */
+static unsigned long *bgw_eval_dir(bgw_walker *w, const unsigned long *active, const char *entry_name, long en,
+                                   int *add_dir) {
+    unsigned long *child = bgw_make_set(w);
+    int hidden = !w->dot && bgw_starts_with_dot(entry_name, en);
+    long idx = bgw_next_set(w, active, 0);
+    *add_dir = 0;
+    while (idx >= 0) {
+        const bgw_component *pattern = &w->comps[idx];
+        const bgw_component *next_pattern = idx + 1 < w->ncomp ? &w->comps[idx + 1] : 0;
+        int add_this = 0;
+        long bump = bgw_match_pattern_dir(w, pattern, next_pattern, entry_name, en, idx, &add_this);
+        if (bump >= 0) {
+            bgw_set(child, bgw_normalize_idx(w, idx + bump));
+            /* At `**`/X boundaries, keep the outer `**` alive unless idx+2 is itself `**`
+               or the entry is hidden (a `**` must not traverse dotdirs). */
+            if (bump == 2 && !hidden && w->comps[idx + 2].hint != BGW_HINT_DOUBLE) bgw_set(child, idx);
+        }
+        if (add_this) *add_dir = 1;
+        idx = bgw_next_set(w, active, idx + 1);
+    }
+    return child;
+}
+
+static int bgw_eval_file(bgw_walker *w, const unsigned long *active, const char *entry_name, long en) {
+    long idx = bgw_next_set(w, active, 0);
+    while (idx >= 0) {
+        const bgw_component *next_pattern = idx + 1 < w->ncomp ? &w->comps[idx + 1] : 0;
+        if (bgw_match_pattern_file(w, entry_name, en, idx, &w->comps[idx], next_pattern)) return 1;
+        idx = bgw_next_set(w, active, idx + 1);
+    }
+    return 0;
+}
+
+static int bgw_eval_impl(bgw_walker *w, const unsigned long *active, const char *entry_name, long en) {
+    long idx = bgw_next_set(w, active, 0);
+    while (idx >= 0) {
+        const bgw_component *comp = &w->comps[idx];
+        if (bgw_match_pattern_impl(w, comp, entry_name, en)) return 1;
+        /* Mirror match_pattern_dir's `**`/X peek. */
+        if (comp->hint == BGW_HINT_DOUBLE && idx + 1 < w->ncomp &&
+            bgw_match_pattern_impl(w, &w->comps[idx + 1], entry_name, en))
+            return 1;
+        idx = bgw_next_set(w, active, idx + 1);
+    }
+    return 0;
+}
+
+/* The literal components of ACTIVE that match ENTRY_NAME: a link that the pattern names is
+   looked through even without follow_symlinks.  0 if there is none. */
+static unsigned long *bgw_eval_literal_subset(bgw_walker *w, const unsigned long *active, const char *entry_name, long en) {
+    unsigned long *subset = bgw_make_set(w);
+    long idx = bgw_next_set(w, active, 0);
+    while (idx >= 0) {
+        const bgw_component *comp = &w->comps[idx];
+        if (comp->hint == BGW_HINT_LITERAL && bgw_match_pattern_impl(w, comp, entry_name, en)) bgw_set(subset, idx);
+        idx = bgw_next_set(w, active, idx + 1);
+    }
+    if (subset && bgw_count(w, subset) == 0) { free(subset); return 0; }
+    return subset;
+}
+
+/* ---- `.` and `..` components ---- */
+
+/* Appends them to DIR_PATH.  The component to go on at, or -1 with the error set. */
+static long bgw_collapse_dots(bgw_walker *w, long idx, bgw_buf *dir_path, int *had_dot_dot) {
+    long component_idx = idx;
+    while (component_idx < w->ncomp) {
+        const char *dots;
+        long dn;
+        int has_sep, start;
+        if (w->comps[component_idx].hint == BGW_HINT_DOT) { dots = "/."; dn = 2; }
+        else if (w->comps[component_idx].hint == BGW_HINT_DOT_BACK) { *had_dot_dot = 1; dots = "/.."; dn = 3; }
+        else break;
+        has_sep = w->absolute && dir_path->n > 0 && bgw_is_sep(dir_path->p[dir_path->n - 1]);
+        start = (dir_path->n == 0 || has_sep) ? 1 : 0;
+        if (bgw_buf_add(dir_path, dots + start, dn - start)) { w->oom = 1; return -1; }
+        component_idx = component_idx + 1;
+    }
+    if (dir_path->n >= BGW_MAX_PATH_BYTES) {
+        bgw_fail(w, -ENAMETOOLONG, dir_path->p, dir_path->n);
+        return -1;
+    }
+    return component_idx;
+}
+
+static long bgw_skip_special_components(bgw_walker *w, long work_item_idx, bgw_buf *dir_path, int *had_dot_dot) {
+    long component_idx = work_item_idx;
+    *had_dot_dot = 0;
+    if (work_item_idx < w->ncomp &&
+        (w->comps[work_item_idx].hint == BGW_HINT_DOT || w->comps[work_item_idx].hint == BGW_HINT_DOT_BACK)) {
+        component_idx = bgw_collapse_dots(w, work_item_idx, dir_path, had_dot_dot);
+        if (component_idx < 0) return -1;
+    }
+    /* Skip to the last `**` if there is a chain of them */
+    if (component_idx < w->ncomp && w->comps[component_idx].hint == BGW_HINT_DOUBLE)
+        component_idx = bgw_collapse_successive_double_wildcards(w, component_idx);
+    return component_idx;
+}
+
+/* ---- work items and followed links ---- */
+
+static void bgw_link_free(bgw_link *l) {
+    if (l->path) free(l->path);
+    l->kind = BGW_LINK_NONE;
+    l->path = 0;
+}
+
+static void bgw_item_free(bgw_item *it) {
+    if (it->path) free(it->path);
+    if (it->active) free(it->active);
+    bgw_link_free(&it->followed_link);
+    it->path = 0;
+    it->active = 0;
+}
+
+/* Takes ownership of PATH, ACTIVE and LINK. */
+static void bgw_push_work_item(bgw_walker *w, char *path, long path_n, unsigned long *active, int kind,
+                               unsigned int entry_start, int has_fd, bgw_link link) {
+    bgw_item *it;
+    if (!path || !active) {
+        w->oom = 1;
+        if (path) free(path);
+        if (active) free(active);
+        bgw_link_free(&link);
+        return;
+    }
+    if (w->nwork == w->capwork) {
+        long ncap = w->capwork ? w->capwork * 2 : 16;
+        bgw_item *np = (bgw_item *)malloc((unsigned long)(ncap * (long)sizeof(bgw_item)));
+        if (!np) { w->oom = 1; free(path); free(active); bgw_link_free(&link); return; }
+        if (w->nwork > 0) memcpy(np, w->work, (unsigned long)(w->nwork * (long)sizeof(bgw_item)));
+        if (w->work) free(w->work);
+        w->work = np;
+        w->capwork = ncap;
+    }
+    it = &w->work[w->nwork];
+    it->path = path;
+    it->path_n = path_n;
+    it->active = active;
+    it->kind = kind;
+    it->entry_start = entry_start;
+    it->has_fd = has_fd;
+    it->followed_links_len = w->nlinks;
+    it->followed_link = link;
+    w->nwork = w->nwork + 1;
+}
+
+static void bgw_push_link(bgw_walker *w, bgw_link link) {
+    if (w->nlinks == w->caplinks) {
+        long ncap = w->caplinks ? w->caplinks * 2 : 8;
+        bgw_link *np = (bgw_link *)malloc((unsigned long)(ncap * (long)sizeof(bgw_link)));
+        if (!np) { w->oom = 1; bgw_link_free(&link); return; }
+        if (w->nlinks > 0) memcpy(np, w->links, (unsigned long)(w->nlinks * (long)sizeof(bgw_link)));
+        if (w->links) free(w->links);
+        w->links = np;
+        w->caplinks = ncap;
+    }
+    w->links[w->nlinks] = link;
+    w->nlinks = w->nlinks + 1;
+}
+
+static void bgw_push_symlink_work_item(bgw_walker *w, const char *dir_path, long dn, const char *entry_name, long en,
+                                       unsigned long *active) {
+    long n = 0;
+    char *joined = bgw_walker_join(w, dir_path, dn, entry_name, en, &n);
+    bgw_link none;
+    none.kind = BGW_LINK_NONE;
+    none.path = 0;
+    none.dev = 0;
+    none.ino = 0;
+    /* the entry's own name is the basename of the joined path */
+    bgw_push_work_item(w, joined, n, active, BGW_ITEM_SYMLINK, (unsigned int)(n - en), 0, none);
+}
+
+/* Which directory FULL is, links followed: upstream's (st_dev, st_ino).  0 with *OUT a
+   BGW_LINK_TARGET, or -1 when it cannot be told. */
+static int bgw_identify(bgw_walker *w, const char *full, bgw_link *out) {
+    out->kind = BGW_LINK_NONE;
+    out->path = 0;
+    out->dev = 0;
+    out->ino = 0;
+    if (BGW_IDENTITY_BY_PATH) {
+        static char real[8192];
+        int n = sy_realpath(full, real, (int)sizeof real);
+        if (n < 0) return -1;
+        out->path = bgw_dup(real, (long)n);
+        if (!out->path) { w->oom = 1; return -1; }
+    } else {
+        sy_stat_t st;
+        if (sy_stat(full, &st) != 0) return -1;
+        out->dev = st.dev;
+        out->ino = st.ino;
+    }
+    out->kind = BGW_LINK_TARGET;
+    return 0;
+}
+
+/* Identify pending ancestors in place, each at most once, so that the chain can be compared. */
+static void bgw_resolve_pending_followed_links(bgw_walker *w) {
+    long i;
+    bgw_buf full;
+    full.p = 0; full.n = 0; full.cap = 0;
+    for (i = 0; i < w->nlinks; i = i + 1) {
+        bgw_link *l = &w->links[i];
+        bgw_link target;
+        if (l->kind != BGW_LINK_PENDING) continue;
+        if (bgw_resolve(w, l->path, (long)strlen(l->path), &full)) break;
+        if (bgw_identify(w, full.p, &target) == 0) {
+            free(l->path);
+            *l = target;
+        }
+    }
+    bgw_buf_free(&full);
+}
+
+static int bgw_is_followed_link_cycle(const bgw_walker *w, const bgw_link *target) {
+    long i;
+    for (i = 0; i < w->nlinks; i = i + 1) {
+        const bgw_link *l = &w->links[i];
+        if (l->kind != BGW_LINK_TARGET) continue;
+        if (BGW_IDENTITY_BY_PATH) { if (strcmp(l->path, target->path) == 0) return 1; }
+        else if (l->dev == target->dev && l->ino == target->ino) return 1;
+    }
+    return 0;
+}
+
+/* ---- the walk ---- */
+
+/* One directory: every entry against the active set.  Upstream: IterState::Directory. */
+static void bgw_run_directory(bgw_walker *w, const char *dirfull, const bgw_buf *dir_path, const unsigned long *active) {
+    sy_dir_t d;
+    bgw_buf full;
+    bgw_link none;
+    int rc = sy_dir_open(&d, dirfull);
+    if (rc < 0) { bgw_fail(w, rc, dir_path->p ? dir_path->p : "", dir_path->n); return; }
+    full.p = 0; full.n = 0; full.cap = 0;
+    none.kind = BGW_LINK_NONE; none.path = 0; none.dev = 0; none.ino = 0;
+    while (!w->oom && !w->err) {
+        const char *entry_name;
+        long en;
+        int kind;
+        rc = sy_dir_next(&d);
+        if (rc < 0) { bgw_fail(w, rc, dir_path->p ? dir_path->p : "", dir_path->n); break; }
+        if (rc == 0) break;
+        entry_name = d.name;
+        en = d.name_n;
+        kind = d.kind;
+        if (BGW_WINDOWS) kind = '?';
+        if (kind == '?') {
+            sy_stat_t st;
+            if (!bgw_eval_impl(w, active, entry_name, en)) continue;
+            if (bgw_buf_set(&full, dirfull, (long)strlen(dirfull)) ||
+                (full.n > 0 && !bgw_is_sep(full.p[full.n - 1]) && bgw_buf_add(&full, "/", 1)) ||
+                bgw_buf_add(&full, entry_name, en)) { w->oom = 1; break; }
+            if (sy_lstat(full.p, &st) != 0) continue;
+            kind = st.kind;
+            if (kind == 'l') {
+                unsigned long *follow_active = w->follow_symlinks ? bgw_clone_set(w, active)
+                                                                  : bgw_eval_literal_subset(w, active, entry_name, en);
+                if (follow_active) {
+                    bgw_push_symlink_work_item(w, dir_path->p, dir_path->n, entry_name, en, follow_active);
+                } else if (!w->only_files) {
+                    if (bgw_eval_file(w, active, entry_name, en))
+                        bgw_prepare_matched_path(w, entry_name, en, dir_path->p, dir_path->n);
+                }
+                continue;
+            }
+            if (kind != 'f' && kind != 'd') continue;
+        }
+        if (kind == 'f') {
+            if (bgw_eval_file(w, active, entry_name, en))
+                bgw_prepare_matched_path(w, entry_name, en, dir_path->p, dir_path->n);
+        } else if (kind == 'd') {
+            int add_dir = 0;
+            unsigned long *child = bgw_eval_dir(w, active, entry_name, en, &add_dir);
+            if (child && bgw_count(w, child) != 0) {
+                long n = 0;
+                char *sub = bgw_walker_join(w, dir_path->p, dir_path->n, entry_name, en, &n);
+                bgw_push_work_item(w, sub, n, child, BGW_ITEM_DIRECTORY, 0, 0, none);
+            } else if (child) {
+                free(child);
+            }
+            if (add_dir && !w->only_files) bgw_prepare_matched_path(w, entry_name, en, dir_path->p, dir_path->n);
+        } else if (kind == 'l') {
+            /* Follow the link when follow_symlinks is on, or when the pattern names this segment. */
+            unsigned long *follow_active = 0;
+            if (w->follow_symlinks) {
+                if (bgw_eval_impl(w, active, entry_name, en)) follow_active = bgw_clone_set(w, active);
+            } else {
+                follow_active = bgw_eval_literal_subset(w, active, entry_name, en);
+            }
+            if (follow_active) {
+                bgw_push_symlink_work_item(w, dir_path->p, dir_path->n, entry_name, en, follow_active);
+                continue;
+            }
+            if (w->only_files) continue;
+            if (bgw_eval_file(w, active, entry_name, en))
+                bgw_prepare_matched_path(w, entry_name, en, dir_path->p, dir_path->n);
+        }
+        /* anything else is a device, a pipe or a socket: never a match */
+    }
+    sy_dir_close(&d);
+    bgw_buf_free(&full);
+}
+
+/* Upstream: transition_to_dir_iter_state.  The item's set is used, not kept. */
+static void bgw_transition_to_dir(bgw_walker *w, const bgw_item *item, int root) {
+    bgw_buf dir_path, dirfull;
+    unsigned long *active = 0;
+    int had_dot_dot = 0;
+    long idx;
+    dir_path.p = 0; dir_path.n = 0; dir_path.cap = 0;
+    dirfull.p = 0; dirfull.n = 0; dirfull.cap = 0;
+    if (bgw_buf_set(&dir_path, "", 0)) { w->oom = 1; return; }
+    if (!root || w->absolute) {
+        if (item->path_n >= BGW_MAX_PATH_BYTES) { bgw_fail(w, -ENAMETOOLONG, item->path, item->path_n); goto done; }
+        if (bgw_buf_set(&dir_path, item->path, item->path_n)) { w->oom = 1; goto done; }
+    }
+    /* A set of one (the first work item) may point to `.`, `..` or a run of `**`. */
+    if (bgw_count(w, item->active) == 1) {
+        long norm = bgw_skip_special_components(w, bgw_next_set(w, item->active, 0), &dir_path, &had_dot_dot);
+        if (norm < 0 || norm >= w->ncomp) goto done;
+        active = bgw_single_set(w, norm);
+    } else {
+        active = bgw_clone_set(w, item->active);
+    }
+    if (!active) goto done;
+    if (item->has_fd) {
+        /* The directory that was opened for a followed link is listed as it is, also when `.`
+           or `..` components were just added to the path: upstream does not open again, so
+           `link/../x` is looked for inside the link's target.  Kept as upstream has it. */
+        if (bgw_resolve(w, item->path, item->path_n, &dirfull)) goto done;
+    } else if (!root || had_dot_dot) {
+        if (bgw_resolve(w, dir_path.p, dir_path.n, &dirfull)) goto done;
+    } else {
+        if (bgw_buf_set(&dirfull, w->root, w->root_n)) { w->oom = 1; goto done; }
+    }
+    /* Literal tail: the only active index is the last component and it is a literal, so one
+       question about that name replaces the listing. */
+    idx = bgw_count(w, active) == 1 ? bgw_next_set(w, active, 0) : -1;
+    if (idx >= 0 && idx == w->ncomp - 1 && w->comps[idx].hint == BGW_HINT_LITERAL) {
+        long sn;
+        const char *slice = bgw_pattern_slice(w, &w->comps[idx], &sn);
+        bgw_buf target;
+        sy_stat_t st;
+        int rc = bgw_probe_dir(dirfull.p);
+        if (rc < 0) { bgw_fail(w, rc, dir_path.p, dir_path.n); goto done; }
+        target.p = 0; target.n = 0; target.cap = 0;
+        if (bgw_buf_set(&target, dirfull.p, dirfull.n) ||
+            (target.n > 0 && !bgw_is_sep(target.p[target.n - 1]) && bgw_buf_add(&target, "/", 1)) ||
+            bgw_buf_add(&target, slice, sn)) { w->oom = 1; bgw_buf_free(&target); goto done; }
+        rc = sy_stat(target.p, &st);
+        bgw_buf_free(&target);
+        if (rc == -ENOENT) goto done;
+        if (rc < 0) {
+            long n = 0;
+            char *p = bgw_walker_join(w, dir_path.p, dir_path.n, slice, sn, &n);
+            if (p) { bgw_fail(w, rc, p, n); free(p); }
+            goto done;
+        }
+        if ((st.kind == 'd' && !w->only_files) || st.kind == 'f' || !w->only_files)
+            bgw_prepare_matched_path(w, slice, sn, dir_path.p, dir_path.n);
+        goto done;
+    }
+    bgw_run_directory(w, dirfull.p, &dir_path, active);
+done:
+    if (active) free(active);
+    bgw_buf_free(&dir_path);
+    bgw_buf_free(&dirfull);
+}
+
+/* Upstream: the WorkItemKind::Symlink arm of Iterator::next. */
+static void bgw_run_symlink(bgw_walker *w, bgw_item *item) {
+    bgw_buf symlink_full_path, full;
+    unsigned long *active = 0;
+    unsigned long *child = 0;
+    const char *entry_name;
+    long en;
+    int rc, add_dir = 0, descend = 0, had_dot_dot = 0;
+    bgw_link followed_link;
+    symlink_full_path.p = 0; symlink_full_path.n = 0; symlink_full_path.cap = 0;
+    full.p = 0; full.n = 0; full.cap = 0;
+    followed_link.kind = BGW_LINK_NONE; followed_link.path = 0; followed_link.dev = 0; followed_link.ino = 0;
+    if (item->path_n >= BGW_MAX_PATH_BYTES) { bgw_fail(w, -ENAMETOOLONG, item->path, item->path_n); return; }
+    if (bgw_buf_set(&symlink_full_path, item->path, item->path_n)) { w->oom = 1; return; }
+    if (bgw_count(w, item->active) == 1) {
+        long norm = bgw_skip_special_components(w, bgw_next_set(w, item->active, 0), &symlink_full_path, &had_dot_dot);
+        if (norm < 0 || norm >= w->ncomp) goto done;
+        active = bgw_single_set(w, norm);
+    } else {
+        active = bgw_clone_set(w, item->active);
+    }
+    if (!active) goto done;
+    entry_name = symlink_full_path.p + item->entry_start;
+    en = symlink_full_path.n - (long)item->entry_start;
+    if (bgw_resolve(w, symlink_full_path.p, symlink_full_path.n, &full)) goto done;
+    rc = bgw_probe_dir(full.p);
+    if (rc < 0) {
+        if (rc != -ENOTDIR) {
+            if (w->error_on_broken_symlinks) { bgw_fail(w, rc, symlink_full_path.p, symlink_full_path.n); goto done; }
+            if (!w->only_files && bgw_eval_file(w, active, entry_name, en))
+                bgw_prepare_matched_path_symlink(w, symlink_full_path.p, symlink_full_path.n);
+            goto done;
+        }
+        /* The link's target is a file. */
+        if (bgw_eval_file(w, active, entry_name, en))
+            bgw_prepare_matched_path_symlink(w, symlink_full_path.p, symlink_full_path.n);
+        goto done;
+    }
+    child = bgw_eval_dir(w, active, entry_name, en, &add_dir);
+    if (child && bgw_count(w, child) != 0) {
+        if (w->nlinks == 0) {
+            /* No followed ancestor, so this cannot be a cycle: the target is asked about only
+               if a link below it needs the comparison. */
+            followed_link.kind = BGW_LINK_PENDING;
+            followed_link.path = bgw_dup(symlink_full_path.p, symlink_full_path.n);
+            if (!followed_link.path) { w->oom = 1; goto done; }
+            descend = 1;
+        } else {
+            bgw_link target;
+            if (bgw_identify(w, full.p, &target) == 0) {
+                bgw_resolve_pending_followed_links(w);
+                if (!bgw_is_followed_link_cycle(w, &target)) {
+                    followed_link = target;
+                    descend = 1;
+                } else {
+                    bgw_link_free(&target);
+                }
+            } else {
+                descend = 1;
+            }
+        }
+    }
+    if (descend) {
+        bgw_push_work_item(w, bgw_dup(item->path, item->path_n), item->path_n, child, BGW_ITEM_DIRECTORY, 0, 1, followed_link);
+        child = 0;
+    }
+    if (add_dir && !w->only_files) bgw_prepare_matched_path_symlink(w, symlink_full_path.p, symlink_full_path.n);
+done:
+    if (active) free(active);
+    if (child) free(child);
+    bgw_buf_free(&symlink_full_path);
+    bgw_buf_free(&full);
+}
+
+/* Upstream: Iterator::init.  Sets the root and runs the first work item. */
+static void bgw_init_walk(bgw_walker *w) {
+    bgw_item root_item;
+    int was_absolute = 0;
+    int rc;
+    root_item.path = 0;
+    root_item.path_n = 0;
+    root_item.active = 0;
+    root_item.kind = BGW_ITEM_DIRECTORY;
+    root_item.entry_start = 0;
+    root_item.has_fd = 0;
+    root_item.followed_links_len = 0;
+    root_item.followed_link.kind = BGW_LINK_NONE;
+    root_item.followed_link.path = 0;
+    if (!bgw_is_absolute(w->pattern, w->pattern_n)) {
+        root_item.path = bgw_dup(w->cwd, w->cwd_n);
+        root_item.path_n = w->cwd_n;
+        root_item.active = bgw_single_set(w, 0);
+    } else {
+        const char *path_without_special_syntax = w->pattern;
+        long pn = (long)w->end_byte_of_basename;
+        long starting_component_idx = w->basename_component_idx;
+        was_absolute = 1;
+        if (pn == 0) {
+            if (!BGW_WINDOWS) { path_without_special_syntax = "/"; pn = 1; }
+            else {
+                /* the root of the cwd: `C:\` */
+                path_without_special_syntax = w->cwd;
+                pn = w->cwd_n > 2 && w->cwd[1] == ':' ? 3 : 1;
+            }
+        } else {
+            /* Skip the components associated with the literal path */
+            starting_component_idx = starting_component_idx + 1;
+            /* A pattern without any special glob syntax: nothing to walk, the entry is there or
+               it is not. */
+            if (starting_component_idx >= w->ncomp) {
+                rc = bgw_probe_dir(path_without_special_syntax);
+                if (rc < 0 && rc != -ENOTDIR) {
+                    if (rc == -ENOENT) return;
+                    bgw_fail(w, rc, path_without_special_syntax, pn);
+                    return;
+                }
+                /* Upstream hands this path out from its iterator without putting it into the
+                   set that Glob.scan reads, so a scan of such a pattern is empty. */
+                return;
+            }
+        }
+        root_item.path = bgw_dup(path_without_special_syntax, pn);
+        root_item.path_n = pn;
+        root_item.active = bgw_single_set(w, starting_component_idx);
+    }
+    if (!root_item.path || !root_item.active) { w->oom = 1; bgw_item_free(&root_item); return; }
+    if (root_item.path_n >= BGW_MAX_PATH_BYTES) {
+        bgw_fail(w, -ENAMETOOLONG, root_item.path, root_item.path_n);
+        bgw_item_free(&root_item);
+        return;
+    }
+    w->root = bgw_dup(root_item.path, root_item.path_n);
+    w->root_n = root_item.path_n;
+    if (!w->root) { w->oom = 1; bgw_item_free(&root_item); return; }
+    rc = bgw_probe_dir(w->root);
+    if (rc < 0) {
+        bgw_fail(w, rc, root_item.path, root_item.path_n);
+        bgw_item_free(&root_item);
+        return;
+    }
+    bgw_transition_to_dir(w, &root_item, was_absolute ? 0 : 1);
+    bgw_item_free(&root_item);
+}
+
+int bgw_scan(const char *pattern, long pn, const char *cwd, long cn, int flags, bgw_result *out) {
+    bgw_walker w;
+    bgw_item item;
+    long i;
+    int rc = 0;
+    memset(&w, 0, sizeof w);
+    out->paths = 0;
+    out->lens = 0;
+    out->n = 0;
+    out->err_path = 0;
+    w.pattern = bgw_dup(pattern, pn);
+    w.pattern_n = pn;
+    w.cwd = bgw_dup(cwd, cn);
+    w.cwd_n = cn;
+    w.dot = (flags & BGW_DOT) != 0;
+    w.absolute = (flags & BGW_ABSOLUTE) != 0;
+    w.follow_symlinks = (flags & BGW_FOLLOW_SYMLINKS) != 0;
+    w.error_on_broken_symlinks = (flags & BGW_ERROR_ON_BROKEN_SYMLINKS) != 0;
+    w.only_files = (flags & BGW_ONLY_FILES) != 0;
+    if (!w.pattern || !w.cwd) w.oom = 1;
+    if (!w.oom) bgw_build_pattern_components(&w);
+    w.nwords = (w.ncomp + 63) / 64;
+    if (w.nwords == 0) w.nwords = 1;
+    if (!w.oom && w.ncomp > 0) {
+        bgw_init_walk(&w);
+        /* Upstream: IterState::GetNext.  The work is a stack, so followed_links_len restores
+           exactly the chain of followed links above the item that is taken. */
+        while (!w.oom && !w.err && w.nwork > 0) {
+            item = w.work[w.nwork - 1];
+            w.nwork = w.nwork - 1;
+            while (w.nlinks > item.followed_links_len) {
+                w.nlinks = w.nlinks - 1;
+                bgw_link_free(&w.links[w.nlinks]);
+            }
+            if (item.followed_link.kind != BGW_LINK_NONE) {
+                bgw_push_link(&w, item.followed_link);
+                item.followed_link.kind = BGW_LINK_NONE;
+                item.followed_link.path = 0;
+            }
+            if (item.kind == BGW_ITEM_DIRECTORY) bgw_transition_to_dir(&w, &item, 0);
+            else bgw_run_symlink(&w, &item);
+            bgw_item_free(&item);
+        }
+    }
+    for (i = 0; i < w.nwork; i = i + 1) bgw_item_free(&w.work[i]);
+    for (i = 0; i < w.nlinks; i = i + 1) bgw_link_free(&w.links[i]);
+    if (w.work) free(w.work);
+    if (w.links) free(w.links);
+    if (w.comps) free(w.comps);
+    if (w.slots) free(w.slots);
+    if (w.pattern) free(w.pattern);
+    if (w.cwd) free(w.cwd);
+    if (w.root) free(w.root);
+    out->paths = w.matched;
+    out->lens = w.matched_n;
+    out->n = w.nmatched;
+    out->err_path = w.err_path;
+    if (w.oom) rc = -ENOMEM;
+    else if (w.err) rc = w.err;
+    return rc;
+}
+
+void bgw_free(bgw_result *r) {
+    long i;
+    for (i = 0; i < r->n; i = i + 1) free(r->paths[i]);
+    if (r->paths) free(r->paths);
+    if (r->lens) free(r->lens);
+    if (r->err_path) free(r->err_path);
+    r->paths = 0;
+    r->lens = 0;
+    r->n = 0;
+    r->err_path = 0;
+}
