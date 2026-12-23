@@ -27,6 +27,7 @@ missing something. Those findings are the result of this app and are kept in
 | diff (`bun/diff.cx`) | `src/text_diff/tokens.rs`, `lines.rs`, `bit_rows.rs`, `bits.rs` and the searches of `lib.rs`: `Bun.diff.lines`, `words`, `chars`, `hunks` and `createPatch` | 89 of the 96 cases taken from Bun's tests of these functions pass on both backends and none fails; the other 7 ignore the case of letters beyond Latin-1 and are refused as not ported. 120,000 random pairs of texts, from a few tokens to 150,000 lines, give the same changes, hunks and patch as Bun 1.5.0, token for token, and so does every UTF-16 unit as a word and as white space. The result is the one edit script the package `diff` 9 picks among the shortest; lines followed as text, the rows of bits for short and for far-apart sequences, the search by diagonals with its limits on work, `maxEditLength`, `ignoreCase` (Latin-1), `ignoreWhitespace`, `stripTrailingCr`, context and the names and headers of a patch. Texts too long and too far apart for those go to upstream's last resort, the search with bounded work of `lib.rs` on the strips of bits of `bits.rs`: cut at unique tokens, then at the points of furthest progress, until its work is spent; 30 such pairs of 80,000 to 300,000 tokens give Bun's answer byte for byte. Not ported: `Bun.diff.arrays`, lowercasing beyond Latin-1 (such a diff is refused, exit 3), the Latin-1 forms |
 | braces (`bun/braces.cx`) | `src/shell_parser/braces.rs`, `Bun.$.braces` | 34 of 34 cases taken from Bun's tests of `Bun.$.braces` pass on both backends. 520,000 random texts give the same words, the same tokens, the same tree or the same error as Bun 1.5.0. A group needs a comma of its own, a group that is never closed is text, a backslash takes the next character; at most 65,536 words and 256 groups. Not ported: the shell's own lexer and parser (`parse.rs`), which the released Bun does not let a program call |
 | shell (`bun/shell.cx`) | `src/shell_parser/parse.rs`, `json_fmt.rs`: what `` Bun.$`...` `` does with a script before it runs it | 113 of 113 cases taken from Bun's tests of the lexer and the parser pass on both backends: 43 token lists, 18 trees, 40 scripts that are refused with their message and 12 that are taken. The released Bun shows neither tokens nor trees, but it does say whether it takes a script and why not: 170,000 random scripts get the same answer and the same message as from Bun 1.5.0, and `Bun.$.escape` the same text. Words, quotes, variables, globs, `$( )` and backticks, subshells, redirections, pipelines, `&&` and `||`, `if`, `[[ ]]`, references of JavaScript values. Not ported: running anything, which is the interpreter (`src/shell`) |
+| sourcemap (`bun/sourcemap.cx`) | `src/sourcemap/Mapping.rs`, the VLQ code of `src/base64/lib.rs`: what `new SourceMap(payload)` of `node:module` does with `mappings`, and `findEntry` | 13 of 13 cases written out in Bun's tests pass on both backends. 120,000 random mappings texts, whole and damaged, give the same rows for the places asked and the same nine errors at the same byte as Bun 1.5.0. Segments of one, four and five numbers, names, rows sorted when a column runs backwards, upstream's lenient reading of a byte that is no digit. Not ported: making a map, Bun's compact internal form, joining the maps of a bundle |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -62,6 +63,8 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun braces expand 'src/{a,b{c,d}}.ts'    # src/a.ts, src/bc.ts, src/bd.ts, one a line
 ./cxbun shell check 'ls | wc > n && (cd x; make)'   # silent and exit 0 when Bun's shell takes it; else its message, exit 1
 ./cxbun shell tree 'echo "$HOME"/*.c'        # the parsed script as one line of JSON; `tokens` for the lexer's view
+./cxbun sourcemap find app.js.map 120 14     # where line 120, column 14 of the generated file came from (both from 0)
+./cxbun sourcemap decode 'AAAA,CAACA;AACDC'  # the rows of a mappings text, one a line
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -80,7 +83,7 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
-3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap`, `md`, `css`: larger parsers with their own test suites.
+3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
@@ -187,6 +190,14 @@ the message each must be refused with, and the `TestBuilder.command` chains: one
 of a JavaScript object, as Bun's own template function does. 113 rows at this pin; 4 calls
 are skipped because their script or their value is not written out where the call is, and
 what a command prints when it runs is not about this part.
+
+The source map extractor reads three files and takes little, because upstream's tests of
+this part mostly build their mappings in loops and compare two runs of Bun with each
+other: the two texts that `src/base64/lib.rs` writes out for a number, the maps of
+`test/js/node/module/sourcemap.test.js` with the place asked and the snapshot of the
+answer, and from `test/js/bun/sourcemap/negative-vlq-mapping.test.ts` the mappings with
+the error each must give and the maps that must or must not be taken. 13 rows at this
+pin; one call is skipped (its answers are compared as a whole object).
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -202,7 +213,8 @@ When a ported part has changed upstream:
    for JSON5, `extract-toml-vectors.cx` for TOML, `extract-yaml-vectors.cx` for YAML,
    `extract-xml-vectors.cx` for XML, `extract-patch-vectors.cx` for patches and for the
    diff: it writes both files, `extract-braces-vectors.cx` for braces,
-   `extract-shell-vectors.cx` for the shell's lexer and parser).
+   `extract-shell-vectors.cx` for the shell's lexer and parser,
+   `extract-sourcemap-vectors.cx` for source maps).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -454,6 +466,21 @@ message and the same escaped text as from Bun 1.5.0, from the first build on.
 `cxbun shell lines`. A script that both take can still have been read differently, which
 this comparison cannot see; that is what the 61 token lists and trees of the tests are for.
 
+Source maps have a door in the released Bun: `new SourceMap(payload)` of `node:module`
+reads `payload.mappings` with the same code Bun uses for its own maps and throws its
+message with the byte where reading stopped, and `findEntry(line, column)` gives the row
+for a place. `tools/gen-sourcemap-cases.cx SEED COUNT` writes mappings of three kinds:
+grown from the format (segments of one, four or five numbers, steps small and large and
+backwards, sources and names in range and sometimes not), those damaged by a byte more,
+less or changed, and a soup of digits, commas, semicolons and other bytes; one in six is
+long, since upstream reads texts of 128 bytes and more with a routine that looks at a
+block at a time. With each text go the places to ask for: where the generator put rows,
+their neighbours, and a few anywhere. 120,000 texts got the same answers as from Bun
+1.5.0, from the first build on: 62% were taken, with 3 million places asked in them, and
+38% were refused with one of the nine errors.
+`tests/vectors/sourcemap-compare.txt` keeps 800 and the check replays them with
+`cxbun sourcemap lines`.
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -511,6 +538,15 @@ Things upstream does that the port keeps, because the aim is the same answers:
   differs: upstream stops nesting statements where its stack runs low (between 3,000 and
   10,000 `if` in one another on Linux), the port at 1,000, with upstream's message.
   Subshells and substitutions stop at 128 deep in both.
+
+- A mappings text is read as upstream reads it, which is more forgiving than the format:
+  a byte that is no base64 digit counts as a digit that says "more follows", so a comma
+  or a semicolon can vanish into the number before it; a number is at most eight bytes;
+  a segment of one number moves the column and gives no row; what follows the fifth
+  number of a segment is read as a new segment. Rows are sorted only if some column step
+  was negative, and rows at the same place keep their order, so the last of them is the
+  one found. A place before the first row of its line has no row, even if the line before
+  has one.
 
 - A diff is upstream's to the token, and where the port cannot give that it gives nothing:
   ignoreCase on a text with a letter beyond Latin-1 ends with exit 3 and a message, and

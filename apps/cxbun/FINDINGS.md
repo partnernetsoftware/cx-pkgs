@@ -578,6 +578,43 @@ What else cx showed:
   (after the patch and the braces extractors), the generator an eighth copy of the random
   number generator.
 
+The eighteenth part is the reading half of source maps: the numbers of a mappings text
+(`src/base64/lib.rs`), the text read into rows, the rows sorted, and the row for a place
+(`src/sourcemap/Mapping.rs`); 300 lines of cx in `bun/sourcemap.cx`. It is what
+`node:module`'s `SourceMap` does in Bun, which made the released Bun a full oracle.
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- | --- |
+| 400,000 segments on 20,000 lines (2.5 MB), read 20 times | 0.98 to 1.15 s | 1.10 to 1.60 s | 0.62 s | 0.30 to 0.40 s | 0.16 s |
+| 500,000 places looked up in them, 20 times | 4.16 s | 3.95 s | 3.31 s | 2.33 s | 2.25 s |
+| 400,000 segments that run backwards, read and sorted 20 times | 2.60 s | 2.07 s | 1.49 s | 0.47 s | 0.58 s |
+
+    cx build apps/cxbun/bench-sourcemap.cx -o b && time ./b 20 parse     # or find, or sort
+
+- Reading: cx is 1.7 times unoptimized C and 3 times optimized C, the usual place for a
+  loop that calls a small function for each number (F1). Bun is twice as fast again as
+  optimized C, and that is not the compiler: upstream reads texts of 128 bytes and more
+  with a kernel that classifies 16 to 64 bytes at a time with vector instructions
+  (`src/jsc/bindings/highway_sourcemap.cpp`, 1,000 lines) and falls back to the loop this
+  port is. cx has no way to write such a kernel: no vector types, no access to the
+  instructions. This is F23's point with a second, larger example, and the first place
+  where a ported part is slower than upstream for a reason no code generator would fix.
+- Looking up: a binary search over 9.6 MB of rows is memory, not code; cx is 1.25 times
+  unoptimized C and everything is within a factor of two.
+- Sorting: a merge of rows of 24 bytes, 5.5 times optimized C on the default backend and
+  4.4 times on Tape. It is copies of a small struct and a comparison through two pointers,
+  the ground of F3 and F1; it was not taken apart further.
+
+What else cx showed:
+
+- The port gave Bun's answers from its first build, the fifth part in a row: 120,000
+  texts (100,000 on the default backend, 60,000 on Tape). Upstream's rules that look like accidents (a number read from at
+  most eight bytes whose eighth digit wraps onto low bits, 32-bit sums that wrap and are
+  then tested for a sign) are a few casts to `unsigned` in cx and came out right at once.
+- Nothing was refused by either backend on any of the six targets.
+- F5 again: the generator has its own copy of the VLQ writer that `bun/sourcemap.cx`
+  exports, because a tool cannot use the app's module.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -1347,6 +1384,14 @@ once. Neither went wrong in a test: a call with ten arguments that are each a re
 struct gets all ten right (each is copied out before the next call), and a struct of 3,000
 bytes comes back whole, so larger ones go another way. No test with threads was made; this
 is a reading of the code that came out, not an observed failure.
+
+cc's answer (company-dev-hub issue 9): the first is a known issue, listed under "Returned
+structures": a call that returns a struct from another thread or from a signal handler can
+overwrite one just returned, and the threads design has to remove it. The second holds from
+v0.5.150 on: nine or more later returns while one is pending gave gcc's results in an
+argument list, a nested call, recursion and through a function pointer; releases before
+v0.5.150 were wrong there. The speed and the Tape refusal went to the compiler team as
+not urgent.
 
 On the other side, `--via-tape` refuses a function that returns a large struct: 1,025 bytes
 are taken, 2,048 are refused with "Tape parser stopped near" at the call. The default

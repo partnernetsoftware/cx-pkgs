@@ -85,6 +85,12 @@ answers of Bun 1.5.0; `diff-long.want.txt` holds lengths and hashes of such answ
 `test/js/bun/shell/parse.test.ts`; `tests/vectors/shell-compare*.txt` holds generated inputs
 and the answers of Bun 1.5.0.
 
+`bun/sourcemap.cx` is derived from `src/sourcemap/Mapping.rs`, `src/sourcemap/error.rs` and
+the `vlq` module of `src/base64/lib.rs`. `tests/vectors/sourcemap.vectors.tsv` is derived from
+`src/base64/lib.rs`, `test/js/node/module/sourcemap.test.js` and
+`test/js/bun/sourcemap/negative-vlq-mapping.test.ts`; `tests/vectors/sourcemap-compare*.txt`
+holds generated inputs and the answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.
