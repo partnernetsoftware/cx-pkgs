@@ -1,0 +1,932 @@
+/* cxbun semver (prefix bsv_): Bun's version and range reader, rewritten in cx.
+ *
+ * Follows Bun's src/semver (Version.rs, SemverRange.rs, SemverQuery.rs) and the two entry points
+ * of src/semver_jsc/SemverObject.rs at the commit pinned in apps/cxbun/upstream.tsv.  The control
+ * flow is kept close to upstream on purpose, so that an upstream change can be carried over by
+ * reading the two side by side.  Bun is MIT licensed (apps/cxbun/NOTICE.md).
+ *
+ * What is here: bsv_order (Bun.semver.order), bsv_satisfies (Bun.semver.satisfies), bsv_coerce
+ * (Version::coerce), bsv_has_skipped (Group::has_skipped).
+ * What is not: range intersection (intersects.rs), the lockfile string layout (inline strings,
+ * hashes), the coloured diff formatter, which_version_is_pinned.
+ *
+ * Differences from upstream that do not change an answer:
+ *   - a tag is a (pointer, length) slice of the input, not an inline-or-offset string with a hash;
+ *     Tag::eql compares the prerelease bytes where upstream compares their 64-bit hashes
+ *   - a range is one growable array of AND terms, each marked when it starts an OR alternative,
+ *     where upstream links two kinds of list nodes
+ *
+ * Ownership: every slice points into the caller's text, which must outlive the value.  A group
+ * owns its array; bsv_group_free releases it.  Numbers are unsigned 64-bit (LP64 on all targets).
+ */
+#pragma cx module semver
+
+enum { BSV_WILD_NONE = 0, BSV_WILD_MAJOR = 1, BSV_WILD_MINOR = 2, BSV_WILD_PATCH = 3 };
+enum { BSV_VALID = 0, BSV_INVALID = 1, BSV_OVERFLOW = 2 };
+enum { BSV_OP_UNSET = 0, BSV_OP_EQL = 1, BSV_OP_LT = 3, BSV_OP_LTE = 4, BSV_OP_GT = 5, BSV_OP_GTE = 6 };
+enum { BSV_TOK_NONE = 0, BSV_TOK_GT = 1, BSV_TOK_GTE = 2, BSV_TOK_LT = 3, BSV_TOK_LTE = 4,
+       BSV_TOK_VERSION = 5, BSV_TOK_TILDA = 6, BSV_TOK_CARET = 7 };
+enum { BSV_FLAG_BUILD = 1, BSV_FLAG_PRE = 2, BSV_FLAG_SKIPPED = 4 };
+enum { BSV_AND = 0, BSV_OR = 1 };
+
+#define BSV_U64_MAX ((unsigned long)0xFFFFFFFFFFFFFFFFUL)
+#define BSV_MAX_SAFE_INTEGER ((unsigned long)9007199254740991UL)
+
+typedef struct { const char *p; long n; } bsv_str;
+typedef struct { bsv_str pre; bsv_str build; } bsv_tag;
+typedef struct { unsigned long major; unsigned long minor; unsigned long patch; bsv_tag tag; } bsv_version;
+typedef struct {
+    int has_major; int has_minor; int has_patch;
+    unsigned long major; unsigned long minor; unsigned long patch;
+    bsv_tag tag;
+} bsv_partial;
+typedef struct { int wildcard; int validity; bsv_partial version; long len; } bsv_parsed;
+typedef struct { int op; bsv_version version; } bsv_comparator;
+typedef struct { bsv_comparator left; bsv_comparator right; int or_start; } bsv_range;
+typedef struct { bsv_range *v; long n; long cap; int flags; int oom; } bsv_group;
+
+static const char bsv_zero_text[2] = "0";
+
+/* ---- characters ---- */
+
+static int bsv_is_digit(int c) { return c >= '0' && c <= '9'; }
+static int bsv_is_alpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+/* strings::WHITESPACE_CHARS */
+static int bsv_is_ws(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C; }
+static int bsv_is_wild(int c) { return c == 'x' || c == 'X' || c == '*'; }
+
+static int bsv_all_ascii(const char *s, long n) {
+    long i;
+    for (i = 0; i < n; i = i + 1) {
+        if (((unsigned char)s[i]) >= 0x80) return 0;
+    }
+    return 1;
+}
+
+static long bsv_leading_ws(const char *s, long n) {
+    long i = 0;
+    while (i < n && bsv_is_ws((unsigned char)s[i])) i = i + 1;
+    return i;
+}
+
+/* Digits only, by the caller.  0 when the value is above u64::MAX. */
+static int bsv_parse_number(const char *s, long n, unsigned long *out) {
+    unsigned long v = 0;
+    long i;
+    for (i = 0; i < n; i = i + 1) {
+        unsigned long d = (unsigned long)(s[i] - '0');
+        if (v > BSV_U64_MAX / 10UL) return 0;
+        v = v * 10UL;
+        if (v > BSV_U64_MAX - d) return 0;
+        v = v + d;
+    }
+    *out = v;
+    return 1;
+}
+
+/* parse_u64 of Version.rs: 0 for empty text, any byte that is not a digit, or overflow. */
+static int bsv_parse_u64(const char *s, long n, unsigned long *out) {
+    long i;
+    if (n <= 0) return 0;
+    for (i = 0; i < n; i = i + 1) {
+        if (!bsv_is_digit((unsigned char)s[i])) return 0;
+    }
+    return bsv_parse_number(s, n, out);
+}
+
+/* strings::order: bytes, then length.  -1, 0 or 1. */
+static int bsv_bytes_order(const char *a, long an, const char *b, long bn) {
+    long i;
+    long m = an < bn ? an : bn;
+    for (i = 0; i < m; i = i + 1) {
+        unsigned char x = (unsigned char)a[i];
+        unsigned char y = (unsigned char)b[i];
+        if (x < y) return -1;
+        if (x > y) return 1;
+    }
+    if (an < bn) return -1;
+    if (an > bn) return 1;
+    return 0;
+}
+
+/* ---- tags ---- */
+
+static void bsv_tag_clear(bsv_tag *t) {
+    t->pre.p = 0; t->pre.n = 0;
+    t->build.p = 0; t->build.n = 0;
+}
+
+/* Tag::ZERO_PRE: "-0", the lowest prerelease. */
+static void bsv_tag_zero_pre(bsv_tag *t) {
+    bsv_tag_clear(t);
+    t->pre.p = bsv_zero_text;
+    t->pre.n = 1;
+}
+
+static int bsv_tag_has_pre(const bsv_tag *t) { return t->pre.n > 0; }
+static int bsv_tag_has_build(const bsv_tag *t) { return t->build.n > 0; }
+
+/* Tag::parse_with_pre_count.  Returns the number of bytes read. */
+static long bsv_tag_parse(const char *in, long n, int initial_pre, bsv_tag *tag) {
+    long build_count = 0;
+    long pre_count = initial_pre;
+    long i;
+    long start = 0;
+    int state = 0; /* 0 none, 1 pre, 2 build */
+
+    bsv_tag_clear(tag);
+    for (i = 0; i < n; i = i + 1) {
+        char c = in[i];
+        if (c == ' ') break;
+        if (c == '+') build_count = build_count + 1;
+        else if (c == '-') pre_count = pre_count + 1;
+    }
+    if (build_count == 0 && pre_count == 0) return 0;
+
+    i = 0;
+    while (i < n) {
+        char c = in[i];
+        if (c == '+') {
+            /* qualifier ::= ( '-' pre )? ( '+' build )? */
+            if (state == 1 || (state == 0 && initial_pre > 0)) {
+                tag->pre.p = in + start; tag->pre.n = i - start;
+            }
+            if (state != 2) { state = 2; start = i + 1; }
+        } else if (c == '-') {
+            /* inside a prerelease or build metadata '-' is an identifier character */
+            if (state == 0) { state = 1; start = i + 1; }
+        } else if (bsv_is_alpha(c) || bsv_is_digit(c) || c == '.') {
+            /* stays in the tag */
+        } else {
+            if (state == 1) { tag->pre.p = in + start; tag->pre.n = i - start; }
+            else if (state == 2) { tag->build.p = in + start; tag->build.n = i - start; }
+            state = 0;
+            break;
+        }
+        i = i + 1;
+    }
+
+    if (state == 0 && initial_pre > 0) { state = 1; start = 0; }
+    if (state == 1) { tag->pre.p = in + start; tag->pre.n = i - start; }
+    else if (state == 2) { tag->build.p = in + start; tag->build.n = i - start; }
+    return i;
+}
+
+/* Tag::order_pre: identifiers split at '.', numbers below text, numbers by value. */
+static int bsv_order_pre(const bsv_tag *l, const bsv_tag *r) {
+    long li = 0;
+    long ri = 0;
+    int ldone = 0;
+    int rdone = 0;
+    for (;;) {
+        long ls; long rs; long ln; long rn;
+        int lnum; int rnum;
+        unsigned long lv = 0;
+        unsigned long rv = 0;
+        int ord;
+        if (ldone && rdone) return 0;
+        if (rdone) return 1;
+        if (ldone) return -1;
+        ls = li;
+        while (li < l->pre.n && l->pre.p[li] != '.') li = li + 1;
+        ln = li - ls;
+        if (li < l->pre.n) li = li + 1; else ldone = 1;
+        rs = ri;
+        while (ri < r->pre.n && r->pre.p[ri] != '.') ri = ri + 1;
+        rn = ri - rs;
+        if (ri < r->pre.n) ri = ri + 1; else rdone = 1;
+
+        lnum = bsv_parse_u64(l->pre.p + ls, ln, &lv);
+        rnum = bsv_parse_u64(r->pre.p + rs, rn, &rv);
+        if (lnum && !rnum) ord = -1;
+        else if (!lnum && rnum) ord = 1;
+        else if (!lnum && !rnum) ord = bsv_bytes_order(l->pre.p + ls, ln, r->pre.p + rs, rn);
+        else ord = lv < rv ? -1 : (lv > rv ? 1 : 0);
+        if (ord != 0) return ord;
+    }
+}
+
+/* Tag::order_without_build */
+static int bsv_tag_order_without_build(const bsv_tag *l, const bsv_tag *r) {
+    if (l->pre.n > 0 && r->pre.n > 0) return bsv_order_pre(l, r);
+    return bsv_bytes_order(l->pre.p, l->pre.n, r->pre.p, r->pre.n);
+}
+
+/* ---- versions ---- */
+
+static void bsv_version_clear(bsv_version *v) {
+    v->major = 0; v->minor = 0; v->patch = 0;
+    bsv_tag_clear(&v->tag);
+}
+
+static int bsv_version_is_zero(const bsv_version *v) {
+    return v->patch == 0 && v->minor == 0 && v->major == 0;
+}
+
+/* Partial::min and Partial::max: a part that was not written is 0 or u64::MAX. */
+static void bsv_partial_fill(const bsv_partial *p, unsigned long missing, bsv_version *out) {
+    out->major = p->has_major ? p->major : missing;
+    out->minor = p->has_minor ? p->minor : missing;
+    out->patch = p->has_patch ? p->patch : missing;
+    out->tag = p->tag;
+}
+
+static int bsv_order_without_tag(const bsv_version *l, const bsv_version *r) {
+    if (l->major < r->major) return -1;
+    if (l->major > r->major) return 1;
+    if (l->minor < r->minor) return -1;
+    if (l->minor > r->minor) return 1;
+    if (l->patch < r->patch) return -1;
+    if (l->patch > r->patch) return 1;
+    if (bsv_tag_has_pre(&l->tag)) {
+        if (!bsv_tag_has_pre(&r->tag)) return -1;
+    } else {
+        if (bsv_tag_has_pre(&r->tag)) return 1;
+    }
+    return 0;
+}
+
+static int bsv_order_without_build(const bsv_version *l, const bsv_version *r) {
+    int ord = bsv_order_without_tag(l, r);
+    if (ord != 0) return ord;
+    return bsv_tag_order_without_build(&l->tag, &r->tag);
+}
+
+/* VersionType::eql.  Upstream compares the hashes of the prerelease texts. */
+static int bsv_version_eql(const bsv_version *l, const bsv_version *r) {
+    return l->major == r->major && l->minor == r->minor && l->patch == r->patch
+        && bsv_bytes_order(l->tag.pre.p, l->tag.pre.n, r->tag.pre.p, r->tag.pre.n) == 0;
+}
+
+/* VersionType::parse */
+void bsv_parse(const char *in, long n, bsv_parsed *r) {
+    long i;
+    long c;
+    long part_start;
+    int part_i = 0;
+
+    r->wildcard = BSV_WILD_NONE;
+    r->validity = BSV_VALID;
+    r->version.has_major = 0; r->version.has_minor = 0; r->version.has_patch = 0;
+    r->version.major = 0; r->version.minor = 0; r->version.patch = 0;
+    bsv_tag_clear(&r->version.tag);
+    r->len = 0;
+
+    if (n <= 0) { r->validity = BSV_INVALID; return; }
+
+    i = n;
+    for (c = 0; c < n; c = c + 1) {
+        int ch = (unsigned char)in[c];
+        if (bsv_is_ws(ch) || ch == 'v' || ch == '=') continue;
+        i = c;
+        break;
+    }
+    if (i == n) {
+        r->validity = BSV_INVALID;
+        r->wildcard = BSV_WILD_MAJOR;
+        r->len = i;
+        return;
+    }
+
+    while (i < n) {
+        int ch = (unsigned char)in[i];
+        if (ch == ' ') break;
+        if (ch == '|' || ch == '^' || ch == '#' || ch == '&' || ch == '%' || ch == '!') {
+            if (i > 0) i = i - 1;
+            break;
+        }
+        if (bsv_is_digit(ch)) {
+            part_start = i;
+            i = i + 1;
+            while (i < n && bsv_is_digit((unsigned char)in[i])) i = i + 1;
+            if (part_i < 3) {
+                unsigned long number = 0;
+                int ok = bsv_parse_number(in + part_start, i - part_start, &number);
+                if (!ok) {
+                    if (r->wildcard == BSV_WILD_NONE) {
+                        r->validity = BSV_OVERFLOW;
+                        break;
+                    }
+                    /* a range ignores a number after a wildcard, so keep reading the token */
+                    r->validity = BSV_INVALID;
+                    number = 0;
+                }
+                if (part_i == 0) { r->version.has_major = ok; r->version.major = number; }
+                else if (part_i == 1) { r->version.has_minor = ok; r->version.minor = number; }
+                else { r->version.has_patch = ok; r->version.patch = number; }
+                part_i = part_i + 1;
+            }
+            /* '.' is expected only while core numbers remain */
+            if (i < n && in[i] == '.' && part_i != 3) i = i + 1;
+            continue;
+        }
+        if (ch == '.') { r->validity = BSV_INVALID; break; }
+        if (ch == '-' || ch == '+') {
+            /* a tag follows a version number; '-' needs two numbers before it, so that "1-2" is
+             * left to the range reader, which reads it as "1 - 2" */
+            int fewest = ch == '+' ? 1 : 2;
+            if (part_i < fewest && r->wildcard == BSV_WILD_NONE) { r->validity = BSV_INVALID; break; }
+            i = i + bsv_tag_parse(in + i, n - i, 0, &r->version.tag);
+            break;
+        }
+        if (bsv_is_wild(ch)) {
+            /* "2x" and "1.2x" are not "2.x" and "1.2.x" */
+            if (i > 0 && bsv_is_digit((unsigned char)in[i - 1])) r->validity = BSV_INVALID;
+            i = i + 1;
+            while (i < n && bsv_is_wild((unsigned char)in[i])) i = i + 1;
+            if (i < n && in[i] == '.') i = i + 1;
+            if (r->wildcard == BSV_WILD_NONE) {
+                if (part_i == 0) { r->wildcard = BSV_WILD_MAJOR; part_i = 1; }
+                else if (part_i == 1) { r->wildcard = BSV_WILD_MINOR; part_i = 2; }
+                else if (part_i == 2) { r->wildcard = BSV_WILD_PATCH; part_i = 3; }
+            }
+            continue;
+        }
+        /* npm packages in the wild have versions like "1.0.0rc.1", with no '-' */
+        if (r->wildcard == BSV_WILD_NONE && part_i >= 2 && bsv_is_alpha(ch)) {
+            i = i + bsv_tag_parse(in + i, n - i, 1, &r->version.tag);
+            break;
+        }
+        r->validity = BSV_INVALID;
+        break;
+    }
+
+    if (r->wildcard == BSV_WILD_NONE) {
+        if (part_i == 0) {
+            /* nothing was read, so a valid major wildcard is always a written x, X or * */
+            if (r->validity != BSV_OVERFLOW) r->validity = BSV_INVALID;
+            r->wildcard = BSV_WILD_MAJOR;
+        } else if (part_i == 1) {
+            r->wildcard = BSV_WILD_MINOR;
+        } else if (part_i == 2) {
+            r->wildcard = BSV_WILD_PATCH;
+        }
+    }
+    r->len = i;
+}
+
+/* VersionType::parse_exact: one complete version between optional whitespace, nothing else. */
+static int bsv_parse_exact(const char *s, long n, bsv_version *out) {
+    bsv_parsed p;
+    long a = 0;
+    long b = n;
+    while (a < b && bsv_is_ws((unsigned char)s[a])) a = a + 1;
+    while (b > a && bsv_is_ws((unsigned char)s[b - 1])) b = b - 1;
+    bsv_parse(s + a, b - a, &p);
+    if (p.validity != BSV_VALID || p.wildcard != BSV_WILD_NONE || p.len != b - a) return 0;
+    bsv_partial_fill(&p.version, 0, out);
+    return 1;
+}
+
+/* ---- comparators and ranges ---- */
+
+static void bsv_cmp_clear(bsv_comparator *c) {
+    c->op = BSV_OP_UNSET;
+    bsv_version_clear(&c->version);
+}
+
+static void bsv_range_clear(bsv_range *r) {
+    bsv_cmp_clear(&r->left);
+    bsv_cmp_clear(&r->right);
+    r->or_start = 0;
+}
+
+/* "<0.0.0-0", which no version satisfies */
+static void bsv_cmp_null_set(bsv_comparator *c) {
+    c->op = BSV_OP_LT;
+    bsv_version_clear(&c->version);
+    bsv_tag_zero_pre(&c->version.tag);
+}
+
+/* "< major+1.0.0-0", or "<= max.max.max" when major+1 does not fit */
+static void bsv_cmp_lt_next_major(bsv_comparator *c, unsigned long major) {
+    bsv_version_clear(&c->version);
+    if (major != BSV_U64_MAX) {
+        c->op = BSV_OP_LT;
+        c->version.major = major + 1UL;
+        bsv_tag_zero_pre(&c->version.tag);
+    } else {
+        c->op = BSV_OP_LTE;
+        c->version.major = BSV_U64_MAX; c->version.minor = BSV_U64_MAX; c->version.patch = BSV_U64_MAX;
+    }
+}
+
+static void bsv_cmp_lt_next_minor(bsv_comparator *c, unsigned long major, unsigned long minor) {
+    bsv_version_clear(&c->version);
+    c->version.major = major;
+    if (minor != BSV_U64_MAX) {
+        c->op = BSV_OP_LT;
+        c->version.minor = minor + 1UL;
+        bsv_tag_zero_pre(&c->version.tag);
+    } else {
+        c->op = BSV_OP_LTE;
+        c->version.minor = BSV_U64_MAX; c->version.patch = BSV_U64_MAX;
+    }
+}
+
+static void bsv_cmp_lt_next_patch(bsv_comparator *c, unsigned long major, unsigned long minor, unsigned long patch) {
+    bsv_version_clear(&c->version);
+    c->version.major = major;
+    c->version.minor = minor;
+    if (patch != BSV_U64_MAX) {
+        c->op = BSV_OP_LT;
+        c->version.patch = patch + 1UL;
+        bsv_tag_zero_pre(&c->version.tag);
+    } else {
+        c->op = BSV_OP_LTE;
+        c->version.patch = BSV_U64_MAX;
+    }
+}
+
+/* node-semver's ">major": ">= major+1.0.0" with the floor tag; nothing when it does not fit */
+static void bsv_cmp_gte_next_major(bsv_comparator *c, unsigned long major, const bsv_tag *tag) {
+    if (major == BSV_U64_MAX) { bsv_cmp_null_set(c); return; }
+    c->op = BSV_OP_GTE;
+    bsv_version_clear(&c->version);
+    c->version.major = major + 1UL;
+    c->version.tag = *tag;
+}
+
+static void bsv_cmp_gte_next_minor(bsv_comparator *c, unsigned long major, unsigned long minor, const bsv_tag *tag) {
+    if (minor == BSV_U64_MAX) { bsv_cmp_gte_next_major(c, major, tag); return; }
+    c->op = BSV_OP_GTE;
+    bsv_version_clear(&c->version);
+    c->version.major = major;
+    c->version.minor = minor + 1UL;
+    c->version.tag = *tag;
+}
+
+/* Comparator::satisfies */
+static int bsv_cmp_satisfies(const bsv_comparator *c, const bsv_version *v) {
+    int ord = bsv_order_without_build(v, &c->version);
+    int op = c->op;
+    if (ord == 0) return op == BSV_OP_LTE || op == BSV_OP_GTE || op == BSV_OP_EQL;
+    if (ord > 0) return op == BSV_OP_GT || op == BSV_OP_GTE;
+    /* node-semver treats ">=0.0.0" as any version, so "0.0.0-a" satisfies it */
+    if (op == BSV_OP_GTE) return bsv_version_is_zero(&c->version) && !bsv_tag_has_pre(&c->version.tag);
+    return op == BSV_OP_LT || op == BSV_OP_LTE;
+}
+
+/* Range::init_wildcard */
+static void bsv_range_wildcard(bsv_range *r, const bsv_version *v, int wildcard, const bsv_tag *floor) {
+    bsv_range_clear(r);
+    if (wildcard == BSV_WILD_NONE) {
+        r->left.op = BSV_OP_EQL;
+        r->left.version = *v;
+    } else if (wildcard == BSV_WILD_MAJOR) {
+        r->left.op = BSV_OP_GTE;
+        r->left.version.tag = *floor;
+    } else if (wildcard == BSV_WILD_MINOR) {
+        bsv_cmp_lt_next_major(&r->left, v->major);
+        r->right.op = BSV_OP_GTE;
+        r->right.version.major = v->major;
+        r->right.version.tag = *floor;
+    } else {
+        bsv_cmp_lt_next_minor(&r->left, v->major, v->minor);
+        r->right.op = BSV_OP_GTE;
+        r->right.version.major = v->major;
+        r->right.version.minor = v->minor;
+        r->right.version.tag = *floor;
+    }
+}
+
+/* Range::satisfies and Range::satisfies_pre (pre_matched is 0 for the first) */
+static int bsv_range_satisfies(const bsv_range *r, const bsv_version *v, int *pre_matched) {
+    int has_right = r->right.op != BSV_OP_UNSET;
+    if (r->left.op == BSV_OP_UNSET) return 1;
+    if (pre_matched) {
+        /* a prerelease must share major.minor.patch with a comparator that names a prerelease */
+        if (bsv_tag_has_pre(&r->left.version.tag) && v->patch == r->left.version.patch
+            && v->minor == r->left.version.minor && v->major == r->left.version.major) *pre_matched = 1;
+        if (has_right && bsv_tag_has_pre(&r->right.version.tag) && v->patch == r->right.version.patch
+            && v->minor == r->right.version.minor && v->major == r->right.version.major) *pre_matched = 1;
+    }
+    if (!bsv_cmp_satisfies(&r->left, v)) return 0;
+    if (has_right && !bsv_cmp_satisfies(&r->right, v)) return 0;
+    return 1;
+}
+
+/* Token::to_range.  floor is the tag of a lower bound that is derived, not written. */
+static void bsv_token_to_range(int tok, int wildcard, const bsv_parsed *parsed, const bsv_tag *floor, bsv_range *out) {
+    const bsv_partial *pv = &parsed->version;
+    /* only read for a major wildcard, which is valid only when x, X or * was written */
+    int written = parsed->validity == BSV_VALID;
+    bsv_version vmin;
+    bsv_tag zero;
+    int op;
+    unsigned long major;
+    unsigned long minor;
+
+    bsv_partial_fill(pv, 0, &vmin);
+    bsv_range_clear(out);
+
+    if (tok == BSV_TOK_CARET) {
+        if (!pv->has_major) {
+            if (written) bsv_range_wildcard(out, &vmin, BSV_WILD_MAJOR, floor);
+            return;
+        }
+        out->left.op = BSV_OP_GTE;
+        out->left.version.major = pv->major;
+        out->left.version.tag = *floor;
+        if (pv->has_minor) {
+            out->left.version.minor = pv->minor;
+            if (pv->has_patch) {
+                out->left.version.patch = pv->patch;
+                out->left.version.tag = pv->tag;
+                if (pv->major == 0) {
+                    if (!bsv_tag_has_pre(&pv->tag)) out->left.version.tag.pre = floor->pre;
+                    if (pv->minor == 0) bsv_cmp_lt_next_patch(&out->right, 0, 0, pv->patch);
+                    else bsv_cmp_lt_next_minor(&out->right, 0, pv->minor);
+                    return;
+                }
+            } else if (pv->major == 0) {
+                bsv_cmp_lt_next_minor(&out->right, 0, pv->minor);
+                return;
+            }
+        }
+        bsv_cmp_lt_next_major(&out->right, pv->major);
+        return;
+    }
+    if (tok == BSV_TOK_TILDA) {
+        if (!pv->has_major) {
+            if (written) bsv_range_wildcard(out, &vmin, BSV_WILD_MAJOR, floor);
+            return;
+        }
+        out->left.op = BSV_OP_GTE;
+        out->left.version.major = pv->major;
+        if (pv->has_minor) {
+            out->left.version.minor = pv->minor;
+            if (pv->has_patch) {
+                out->left.version.patch = pv->patch;
+                out->left.version.tag = pv->tag;
+            }
+            bsv_cmp_lt_next_minor(&out->right, pv->major, pv->minor);
+            return;
+        }
+        bsv_cmp_lt_next_major(&out->right, pv->major);
+        return;
+    }
+    if (tok == BSV_TOK_VERSION) {
+        if (wildcard != BSV_WILD_NONE) { bsv_range_wildcard(out, &vmin, wildcard, floor); return; }
+        out->left.op = BSV_OP_EQL;
+        out->left.version = vmin;
+        return;
+    }
+
+    if (tok == BSV_TOK_GT) op = BSV_OP_GT;
+    else if (tok == BSV_TOK_GTE) op = BSV_OP_GTE;
+    else if (tok == BSV_TOK_LT) op = BSV_OP_LT;
+    else op = BSV_OP_LTE;
+
+    /* node-semver's replaceXRange */
+    major = pv->has_major ? pv->major : 0;
+    minor = pv->has_minor ? pv->minor : 0;
+    if (wildcard == BSV_WILD_NONE) {
+        out->left.op = op;
+        out->left.version = vmin;
+    } else if (wildcard == BSV_WILD_MAJOR && (op == BSV_OP_GT || op == BSV_OP_LT) && written) {
+        bsv_cmp_null_set(&out->left);
+    } else if (wildcard == BSV_WILD_MAJOR) {
+        /* an operator before text that is not a version (">latest") also gets here */
+        bsv_range_wildcard(out, &vmin, BSV_WILD_MAJOR, floor);
+    } else if (op == BSV_OP_GTE || op == BSV_OP_LT) {
+        out->left.op = op;
+        out->left.version.major = major;
+        out->left.version.minor = minor;
+        if (op == BSV_OP_GTE) {
+            out->left.version.tag = *floor;
+        } else {
+            bsv_tag_zero_pre(&zero);
+            out->left.version.tag = zero;
+        }
+    } else if (op == BSV_OP_GT) {
+        if (wildcard == BSV_WILD_MINOR) bsv_cmp_gte_next_major(&out->left, major, floor);
+        else bsv_cmp_gte_next_minor(&out->left, major, minor, floor);
+    } else {
+        if (wildcard == BSV_WILD_MINOR) bsv_cmp_lt_next_major(&out->left, major);
+        else bsv_cmp_lt_next_minor(&out->left, major, minor);
+    }
+}
+
+/* ---- groups ---- */
+
+void bsv_group_free(bsv_group *g) {
+    if (g->v) free(g->v);
+    g->v = 0; g->n = 0; g->cap = 0;
+}
+
+static int bsv_group_push(bsv_group *g, const bsv_range *r, int or_start) {
+    if (g->n == g->cap) {
+        long ncap = g->cap ? g->cap * 2 : 4;
+        bsv_range *nv = (bsv_range *)realloc(g->v, (unsigned long)ncap * sizeof(bsv_range));
+        if (!nv) { g->oom = 1; return 0; }
+        g->v = nv;
+        g->cap = ncap;
+    }
+    g->v[g->n] = *r;
+    g->v[g->n].or_start = or_start;
+    g->n = g->n + 1;
+    return 1;
+}
+
+/* Group::null_set: one comparator that nothing satisfies */
+static void bsv_group_null_set(bsv_group *g) {
+    bsv_range r;
+    bsv_range_clear(&r);
+    bsv_cmp_null_set(&r.left);
+    g->n = 0;
+    g->flags = 0;
+    bsv_group_push(g, &r, 1);
+}
+
+static void bsv_note_tags(bsv_group *g, const bsv_version *v) {
+    if (bsv_tag_has_build(&v->tag)) g->flags = g->flags | BSV_FLAG_BUILD;
+    if (bsv_tag_has_pre(&v->tag)) g->flags = g->flags | BSV_FLAG_PRE;
+}
+
+/* query::parse_with.  The group must be released with bsv_group_free. */
+void bsv_group_parse(const char *in, long n, int include_prerelease, bsv_group *g) {
+    long i = 0;
+    long cur = 0;          /* index of the first term of the alternative being built */
+    int appended = 0;
+    int tok = BSV_TOK_NONE;
+    int connective = BSV_AND;
+    /* only spaces lie between the cursor and the last comparator, and that comparator is valid */
+    int after_comparator = 0;
+    bsv_tag floor;
+    bsv_range range;
+
+    g->v = 0; g->n = 0; g->cap = 0; g->flags = 0; g->oom = 0;
+    bsv_tag_clear(&floor);
+    if (include_prerelease) bsv_tag_zero_pre(&floor);
+    bsv_range_clear(&range);
+    if (!bsv_group_push(g, &range, 1)) return;
+
+    while (i < n) {
+        int skip_round = 0;
+        int no_operator = 0;
+        int ch = (unsigned char)in[i];
+
+        if (ch == '>' || ch == '<') {
+            int or_equal;
+            i = i + 1;
+            /* "< =1" is "<=1" */
+            while (i < n && in[i] == ' ') i = i + 1;
+            or_equal = i < n && in[i] == '=';
+            if (or_equal) i = i + 1;
+            if (ch == '>') tok = or_equal ? BSV_TOK_GTE : BSV_TOK_GT;
+            else tok = or_equal ? BSV_TOK_LTE : BSV_TOK_LT;
+            while (i < n && in[i] == ' ') i = i + 1;
+        } else if (ch == '=' || ch == 'v') {
+            tok = BSV_TOK_VERSION;
+            no_operator = 1;
+            i = i + 1;
+            while (i < n && in[i] == ' ') i = i + 1;
+        } else if (ch == '~') {
+            tok = BSV_TOK_TILDA;
+            i = i + 1;
+            if (i < n && in[i] == '>') i = i + 1;
+            while (i < n && in[i] == ' ') i = i + 1;
+        } else if (ch == '^') {
+            tok = BSV_TOK_CARET;
+            i = i + 1;
+            while (i < n && in[i] == ' ') i = i + 1;
+        } else if (bsv_is_digit(ch) || bsv_is_wild(ch)) {
+            tok = BSV_TOK_VERSION;
+            no_operator = 1;
+        } else if (ch == '|') {
+            i = i + 1;
+            while (i < n && in[i] == '|') i = i + 1;
+            while (i < n && in[i] == ' ') i = i + 1;
+            connective = BSV_OR;
+            tok = BSV_TOK_NONE;
+            skip_round = 1;
+        } else if (ch == '-') {
+            i = i + 1;
+            while (i < n && in[i] == ' ') i = i + 1;
+        } else if (ch == ' ') {
+            i = i + 1;
+            while (i < n && in[i] == ' ') i = i + 1;
+            skip_round = 1;
+        } else {
+            /* the start of a tagged version like "boop" in "1.0.0 || boop": skip it */
+            i = i + 1;
+            tok = BSV_TOK_NONE;
+            after_comparator = 0;
+            while (i < n && in[i] != ' ' && in[i] != '|') i = i + 1;
+            skip_round = 1;
+            g->flags = g->flags | BSV_FLAG_SKIPPED;
+        }
+
+        if (!skip_round) {
+            bsv_parsed first;
+            bsv_version version;
+            long rollback;
+            int hyphenate = 0;
+            int valid;
+
+            bsv_parse(in + i, n - i, &first);
+            /* node-semver rejects the whole range for a number it cannot hold */
+            if (first.validity == BSV_OVERFLOW) { bsv_group_null_set(g); return; }
+            if (first.validity != BSV_VALID) g->flags = g->flags | BSV_FLAG_SKIPPED;
+            bsv_partial_fill(&first.version, 0, &version);
+            bsv_note_tags(g, &version);
+
+            i = i + first.len;
+            rollback = i;
+
+            if (i < n && (in[i] == ' ' || in[i] == '-')) {
+                i = i + bsv_leading_ws(in + i, n - i);
+                if (i < n && in[i] == '-') {
+                    i = i + 1;
+                    i = i + bsv_leading_ws(in + i, n - i);
+                    if (i < n) {
+                        if (in[i] == 'v' || in[i] == '=') i = i + 1;
+                        if (i < n) {
+                            i = i + bsv_leading_ws(in + i, n - i);
+                            if (i < n) {
+                                int h = (unsigned char)in[i];
+                                if (bsv_is_digit(h) || bsv_is_wild(h)) hyphenate = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!hyphenate) i = rollback + 1;
+
+            valid = first.validity == BSV_VALID && !hyphenate;
+            /* malformed text ("=>16.0.0", "1.2.3.4") starts an alternative, so it cannot narrow the range */
+            if (no_operator && !(after_comparator && valid)) connective = BSV_OR;
+
+            if (hyphenate) {
+                bsv_parsed second;
+                bsv_version second_version;
+                bsv_parse(in + i, n - i, &second);
+                if (second.validity == BSV_OVERFLOW) { bsv_group_null_set(g); return; }
+                if (second.validity != BSV_VALID) g->flags = g->flags | BSV_FLAG_SKIPPED;
+                bsv_partial_fill(&second.version, 0, &second_version);
+                bsv_note_tags(g, &second_version);
+                i = i + second.len + 1;
+
+                bsv_range_clear(&range);
+                range.left.op = BSV_OP_GTE;
+                range.left.version = version;
+                if (!bsv_tag_has_pre(&version.tag)) range.left.version.tag.pre = floor.pre;
+                if (second.wildcard == BSV_WILD_MAJOR) {
+                    /* "1.0.0 - x" is ">=1.0.0" */
+                } else if (second.wildcard == BSV_WILD_MINOR) {
+                    bsv_cmp_lt_next_major(&range.right, second_version.major);
+                } else if (second.wildcard == BSV_WILD_PATCH) {
+                    bsv_cmp_lt_next_minor(&range.right, second_version.major, second_version.minor);
+                } else if (bsv_tag_has_pre(&floor) && !bsv_tag_has_pre(&second_version.tag)) {
+                    bsv_cmp_lt_next_patch(&range.right, second_version.major, second_version.minor, second_version.patch);
+                } else {
+                    range.right.op = BSV_OP_LTE;
+                    range.right.version = second_version;
+                }
+            } else if (tok != BSV_TOK_NONE) {
+                bsv_token_to_range(tok, first.wildcard, &first, &floor, &range);
+            } else {
+                /* no comparator is pending for this chunk (a leading "--foo", or a dangling "-"
+                 * after a skipped tag as in "1 || - foo"): skip it and keep a pending "||" */
+                g->flags = g->flags | BSV_FLAG_SKIPPED;
+                continue;
+            }
+
+            if (g->v[cur].left.op == BSV_OP_UNSET && !(connective == BSV_OR && appended)) {
+                g->v[cur] = range;
+                g->v[cur].or_start = 1;
+            } else if (connective == BSV_OR) {
+                if (!bsv_group_push(g, &range, 1)) return;
+                cur = g->n - 1;
+                appended = 1;
+            } else {
+                if (!bsv_group_push(g, &range, 0)) return;
+            }
+
+            connective = BSV_AND;
+            after_comparator = valid && rollback < n && in[rollback] == ' ';
+        }
+    }
+}
+
+/* Group::has_skipped: the reader passed over text that is not a comparator; npm refuses such a range. */
+int bsv_group_has_skipped(const bsv_group *g) { return (g->flags & BSV_FLAG_SKIPPED) != 0; }
+
+/* Group::get_exact_version: the group is one "=version" comparator. */
+static int bsv_group_exact(const bsv_group *g) {
+    return g->n == 1 && g->v[0].left.op == BSV_OP_EQL && g->v[0].right.op == BSV_OP_UNSET;
+}
+
+/* Group::satisfies.  A version with a prerelease must satisfy every comparator of one alternative
+ * and share major.minor.patch with one of its comparators that names a prerelease. */
+int bsv_group_satisfies(const bsv_group *g, const bsv_version *v) {
+    long k = 0;
+    int pre = bsv_tag_has_pre(&v->tag);
+    while (k < g->n) {
+        long e = k + 1;
+        long j;
+        int all = 1;
+        int pre_matched = 0;
+        while (e < g->n && !g->v[e].or_start) e = e + 1;
+        for (j = k; j < e; j = j + 1) {
+            if (!bsv_range_satisfies(&g->v[j], v, pre ? &pre_matched : 0)) { all = 0; break; }
+        }
+        if (all && (!pre || pre_matched)) return 1;
+        k = e;
+    }
+    return 0;
+}
+
+/* ---- entry points ---- */
+
+/* Bun.semver.order.  0 with *out = -1, 0 or 1; -1 when the left text is not a version, -2 when
+ * the right one is not (upstream throws "Invalid SemVer: <text>\n", left first). */
+int bsv_order(const char *l, long ln, const char *r, long rn, int *out) {
+    bsv_parsed lp;
+    bsv_parsed rp;
+    bsv_version lv;
+    bsv_version rv;
+    *out = 0;
+    if (!bsv_all_ascii(l, ln) || !bsv_all_ascii(r, rn)) return 0;
+    bsv_parse(l, ln, &lp);
+    bsv_parse(r, rn, &rp);
+    if (lp.validity != BSV_VALID) return -1;
+    if (rp.validity != BSV_VALID) return -2;
+    bsv_partial_fill(&lp.version, BSV_U64_MAX, &lv);
+    bsv_partial_fill(&rp.version, BSV_U64_MAX, &rv);
+    *out = bsv_order_without_build(&lv, &rv);
+    return 0;
+}
+
+/* Bun.semver.satisfies.  1, 0, or -ENOMEM. */
+int bsv_satisfies(const char *version, long vn, const char *range, long rn) {
+    bsv_version v;
+    bsv_group g;
+    int res;
+    if (!bsv_all_ascii(version, vn) || !bsv_all_ascii(range, rn)) return 0;
+    if (!bsv_parse_exact(version, vn, &v)) return 0;
+    bsv_group_parse(range, rn, 0, &g);
+    if (g.oom) { bsv_group_free(&g); return -ENOMEM; }
+    if (bsv_group_exact(&g)) res = bsv_version_eql(&v, &g.v[0].left.version);
+    else res = bsv_group_satisfies(&g, &v);
+    bsv_group_free(&g);
+    return res;
+}
+
+/* Group::has_skipped of a range text.  1, 0, or -ENOMEM. */
+int bsv_has_skipped(const char *range, long rn) {
+    bsv_group g;
+    int res;
+    bsv_group_parse(range, rn, 0, &g);
+    res = g.oom ? -ENOMEM : bsv_group_has_skipped(&g);
+    bsv_group_free(&g);
+    return res;
+}
+
+static long bsv_count_digits(const char *s, long n) {
+    long i = 0;
+    while (i < n && bsv_is_digit((unsigned char)s[i])) i = i + 1;
+    return i;
+}
+
+/* "(?:\.(\d{1,16}))?" then a byte that is not a digit.  The digit count, or 0. */
+static long bsv_coerce_part(const char *s, long n) {
+    long d;
+    if (n <= 0 || s[0] != '.') return 0;
+    d = bsv_count_digits(s + 1, n - 1);
+    return (d >= 1 && d <= 16) ? d : 0;
+}
+
+static int bsv_coerce_number(const char *s, long n, unsigned long *out) {
+    if (n >= 2 && s[0] == '0') return 0;
+    if (!bsv_parse_u64(s, n, out)) return 0;
+    return *out <= BSV_MAX_SAFE_INTEGER;
+}
+
+/* Version::coerce, node-semver's semver.coerce: the first thing in the text that looks like a
+ * version, up to its third number.  1 with out[0..2], or 0 where node-semver returns null. */
+int bsv_coerce(const char *text, long n, unsigned long *out) {
+    const char *rest = text;
+    long left = n;
+    for (;;) {
+        long start = 0;
+        long md;
+        long nd;
+        long pd = 0;
+        const char *from;
+        while (start < left && !bsv_is_digit((unsigned char)rest[start])) start = start + 1;
+        from = rest + start;
+        left = left - start;
+        md = bsv_count_digits(from, left);
+        if (md == 0) return 0;
+        if (md > 16) { rest = from + md; left = left - md; continue; }
+        nd = bsv_coerce_part(from + md, left - md);
+        if (nd > 0) pd = bsv_coerce_part(from + md + 1 + nd, left - md - 1 - nd);
+        out[0] = 0; out[1] = 0; out[2] = 0;
+        if (!bsv_coerce_number(from, md, &out[0])) return 0;
+        if (nd > 0 && !bsv_coerce_number(from + md + 1, nd, &out[1])) return 0;
+        if (pd > 0 && !bsv_coerce_number(from + md + 1 + nd + 1, pd, &out[2])) return 0;
+        return 1;
+    }
+}

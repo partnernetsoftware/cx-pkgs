@@ -24,6 +24,12 @@ are in `pkgs/sqlite/amalg/MANIFEST.tsv`. `pkgs/sqlite/amalg/sqlite-cx.c` (its cx
 configuration), `cx-unix.h` and `windows.h` (what SQLite's own POSIX and Windows file layers
 need from cx) are ours.
 
+## Bun and node-semver (`apps/cxbun`)
+
+`apps/cxbun` is a rewrite in cx of parts of Bun (MIT), and its test vectors are taken from Bun's
+tests, parts of which come from node-semver (ISC). No upstream source file is included. The
+notices are in `apps/cxbun/NOTICE.md`; the upstream commit and paths are in `apps/cxbun/upstream.tsv`.
+
 ## Libraries loaded at run time
 
 `sqlite.db` (`pkgs/sqlite/db.cx`) calls the host's libsqlite3 at run time. No

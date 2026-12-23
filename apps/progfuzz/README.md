@@ -13,6 +13,8 @@ progfuzz reduce --ref EXE --test EXE --dir DIR --in CASE --out MIN [--time-ms T]
 progfuzz run --gen cidiom --c-ref CC --c-cx CX.COM [--c-flags "--via-tape"] [--skip-refused] ...
 progfuzz run --gen intops --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen layout --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
+progfuzz run --gen ptrinc --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
+progfuzz run --gen fpinc --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen incdec --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen structs --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
 progfuzz run --gen typedef --c-ref CC --c-cx CX.COM [--c-flags F] [--c-run RUNNER] [--skip-refused] ...
@@ -83,6 +85,21 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   `double` conversion of the result, and a constant-bound reverse loop `for (i = 3; --i < 3; )`: 59 of
   200 cases differ on the default x86_64 backend of v0.5.150 (the value of `++n` on a 64-bit unsigned is
   treated as signed), `--via-tape` and lnx/arm64 are clean.
+- `--gen fpinc`: `++` and `--` (prefix and postfix, as a statement and with the value used) on `double`
+  and `float` variables of every storage class: local, parameter, file scope, function `static`, struct
+  member, array element and through a pointer; results are printed as `(long long)(x * 8.0)`. On the
+  default x86_64 backend of v0.5.149 and v0.5.150, 141 of 200 cases differ from gcc, all through
+  function-`static` variables (`static double n; ++n;` moves by the smallest step instead of 1);
+  `--via-tape` and lnx/arm64 are clean.
+- `--gen ptrinc`: reads through a prefix `++` or `--` on a pointer (`*++p`, `*--p`, `*(++p)`, in a
+  condition, a comparison, a `return`, an assignment to a variable of another type, a `while` over a
+  zero-terminated array) with a pointer parameter or a local pointer, over arrays of signed and
+  unsigned char, short, int and long long, float and double. Every case differs from gcc on the
+  default x86_64 backend of v0.5.150 (the read takes eight bytes instead of one element, for example
+  `long long f(int *p) { return (long long)*(++p); }` on `{7, 9, 13, 15}` from index 2 gives a wrong
+  value); `--via-tape` and lnx/arm64 are clean. Also covers stores through `*++p = v` / `*--p = v` after a statement of another
+  type (the whole array is printed afterwards, to see an overwritten neighbour), the value of `p++` (`(p++) == q`, `p - q`) and
+  `p++;` / `++p;` as their own statements (the step of a `float *` parameter).
 - `--gen variadic`: variadic functions with 1-7 variadic arguments (int, long long, unsigned, double,
   string pointers) behind a fixed lead that is a plain int, a `double` or a by-value struct (16 and
   24 bytes). Each is called directly, through a pointer to a variadic function type and through a
