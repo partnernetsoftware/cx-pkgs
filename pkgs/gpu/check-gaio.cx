@@ -1,0 +1,306 @@
+/* Self-test for gpu.gaio: GPU jobs as operations of a sys.aio loop. Run from the repository root:
+ *   cx run pkgs/gpu/check-gaio.cx
+ *
+ * Every part runs twice: on the context gg_open takes with GG_ANY_DEVICE (a GPU, a software
+ * device, or the CPU when the machine has neither) and on a context forced to the CPU.
+ *
+ * 1. args: refusals of the calls.
+ * 2. together: one loop carries a TCP exchange over loopback, a repeating timer, a formula job
+ *    and eight kernel jobs at once; every callback comes exactly once, results equal the CPU
+ *    reference, and sy_aio_run returns when all of it is done.
+ * 3. cancel: ga_cancel and sy_aio_cancel on a running job: one callback with -ECANCELED, made
+ *    only after the set released the job; the set closes afterwards. ga_close answers -EBUSY
+ *    while a job is outstanding.
+ * 4. idle: a set without jobs leaves no idle source behind (a pass of the loop with a timer far
+ *    away sleeps, it does not spin).
+ *
+ * The last line is "CHECK_GAIO pass=N fail=0". */
+#pragma cx use gpu.spv
+#pragma cx use gpu.kern
+#pragma cx use gpu.gpu
+#pragma cx use gpu.gaio
+#pragma cx use sys.aio
+#pragma cx use sys.net
+#pragma cx use sys.io
+#pragma cx use sys.time
+
+static int cq_pass, cq_fail;
+
+static void cq_ok(int cond, const char *what, const char *be) {
+    if (cond) cq_pass = cq_pass + 1;
+    else { cq_fail = cq_fail + 1; printf("CHECK_GAIO FAIL %s backend=%s\n", what, be); }
+}
+
+enum { CQ_N = 4096, CQ_JOBS = 8 };
+
+typedef struct cq_rec {
+    int calls;
+    int res;
+    int running_at_call;            /* gg_job.live when the callback came: must be 0 */
+    gg_job *job;
+} cq_rec;
+
+static void cq_on_job(ga_set *s, ga_job *a, int res, void *ctx) {
+    cq_rec *r = (cq_rec *)ctx;
+    (void)s; (void)a;
+    r->calls = r->calls + 1;
+    r->res = res;
+    r->running_at_call = r->job ? r->job->live : 0;
+}
+
+/* out[i] = in[i] * p0 + i, a small loop on top so that the job is not trivial */
+static int cq_kernel(gk_kern *k) {
+    int A, U, p0, i, v, t, lim;
+    gk_begin(k);
+    A = gk_buffer(k, GK_U32, GK_READ);
+    U = gk_buffer(k, GK_U32, GK_WRITE);
+    p0 = gk_param(k, GK_U32);
+    v = gk_var(k, GK_U32);
+    t = gk_var(k, GK_U32);
+    i = gk_index(k);
+    gk_set(k, v, gk_bin(k, GK_ADD, gk_bin(k, GK_MUL, gk_load(k, A, i), gk_get_param(k, p0)), i));
+    lim = gk_const_u32(k, 5);
+    gk_loop(k, t, lim, 5);
+    gk_set(k, v, gk_bin(k, GK_XOR, gk_bin(k, GK_MUL, gk_get(k, v), gk_const_u32(k, 2654435761U)), gk_get(k, t)));
+    gk_end_block(k);
+    gk_store(k, U, i, gk_get(k, v));
+    return gk_end(k);
+}
+
+/* ---- the TCP side of "together" ---- */
+
+typedef struct cq_net {
+    sy_aio_t *L;
+    sy_aio_op_t acc, con, rd, wr, tick;
+    int lfd, sfd, cfd;
+    char got[16];
+    int nread, wrote, ticks, err;
+} cq_net;
+
+static void cq_on_read(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cq_net *n = (cq_net *)ctx;
+    (void)L; (void)op;
+    if (res < 0) n->err = (int)res; else n->nread = (int)res;
+}
+
+static void cq_on_write(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cq_net *n = (cq_net *)ctx;
+    (void)L; (void)op;
+    if (res < 0) n->err = (int)res; else n->wrote = (int)res;
+}
+
+static void cq_on_accept(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cq_net *n = (cq_net *)ctx;
+    (void)op;
+    if (res < 0) { n->err = (int)res; return; }
+    n->sfd = (int)res;
+    if (sy_aio_read(L, &n->rd, n->sfd, n->got, 5, cq_on_read, n) != 0) n->err = -1;
+}
+
+static void cq_on_connect(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cq_net *n = (cq_net *)ctx;
+    (void)op;
+    if (res < 0) { n->err = (int)res; return; }
+    n->cfd = (int)res;
+    if (sy_aio_write(L, &n->wr, n->cfd, "hello", 5, cq_on_write, n) != 0) n->err = -1;
+}
+
+static void cq_on_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cq_net *n = (cq_net *)ctx;
+    (void)L; (void)op;
+    if (res >= 0) n->ticks = n->ticks + 1;
+}
+
+static unsigned int cq_in[CQ_N];
+static unsigned int cq_out[CQ_JOBS][CQ_N];
+static unsigned int cq_ref[CQ_N];
+static unsigned int cq_fout[CQ_N];
+
+static void cq_args(gk_args *g, unsigned int *out, unsigned int p) {
+    memset(g, 0, sizeof(*g));
+    g->buf[0] = cq_in; g->len[0] = CQ_N;
+    g->buf[1] = out; g->len[1] = CQ_N;
+    g->param[0] = p;
+    g->count = CQ_N;
+}
+
+static void cq_part_args(sy_aio_t *L, gg_ctx *c, const char *be) {
+    static ga_set s;
+    static ga_job a;
+    static gg_job j;
+    static cq_rec r;
+    memset(&j, 0, sizeof(j));
+    cq_ok(ga_open(0, L, c, 0) == -EINVAL && ga_open(&s, 0, c, 0) == -EINVAL && ga_open(&s, L, 0, 0) == -EINVAL, "args.open", be);
+    cq_ok(ga_open(&s, L, c, 0) == 0 && ga_running(&s) == 0 && ga_polls(&s) == 0, "args.open-ok", be);
+    cq_ok(ga_start(&s, &a, &j, 0, cq_on_job, &r) == -EINVAL, "args.start-no-out", be);
+    cq_ok(ga_start(&s, &a, 0, cq_fout, cq_on_job, &r) == -EINVAL, "args.start-no-job", be);
+    cq_ok(ga_start(&s, &a, &j, cq_fout, 0, &r) == -EINVAL, "args.start-no-fn", be);
+    cq_ok(ga_start_kern(&s, &a, &j, cq_on_job, &r) == -EINVAL, "args.kern-not-a-kernel", be);
+    memset(&a, 0, sizeof(a));
+    cq_ok(ga_cancel(&s, &a) == -EINVAL, "args.cancel-foreign", be);
+    cq_ok(sy_aio_pending(L) == 0, "args.nothing-pending", be);
+    cq_ok(ga_close(&s) == 0 && ga_close(&s) == -EINVAL, "args.close", be);
+}
+
+static void cq_part_together(sy_aio_t *L, gg_ctx *c, const char *be) {
+    static ga_set s;
+    static ga_job aj[CQ_JOBS], af;
+    static gg_job gj[CQ_JOBS], gf;
+    static cq_rec rj[CQ_JOBS], rf;
+    static gk_kern k;
+    static gk_args g[CQ_JOBS];
+    static cq_net n;
+    static sp_op prog[8];
+    sy_addr_t la;
+    int np = 0, i, e, port, started = 0, bad = 0, calls_ok = 1, released = 1;
+    unsigned int x;
+
+    for (x = 0; x < CQ_N; x = x + 1) cq_in[x] = x * 2246822519U + 374761393U;
+    cq_ok(cq_kernel(&k) == 0, "together.kernel", be);
+    prog[np].op = SP_X; prog[np].k = 0; np = np + 1;
+    prog[np].op = SP_K; prog[np].k = 3; np = np + 1;
+    prog[np].op = SP_MUL; prog[np].k = 0; np = np + 1;
+    prog[np].op = SP_I; prog[np].k = 0; np = np + 1;
+    prog[np].op = SP_XOR; prog[np].k = 0; np = np + 1;
+
+    memset(&n, 0, sizeof(n));
+    n.L = L; n.sfd = -1; n.cfd = -1;
+    sy_addr_loopback(&la, SY_AF_INET4, 0);
+    n.lfd = sy_tcp_listen_at(&la, 4, 0);
+    port = n.lfd < 0 ? -1 : sy_tcp_port(n.lfd);
+    if (port <= 0) { cq_ok(0, "together.listen", be); return; }
+    sy_addr_loopback(&la, SY_AF_INET4, port);
+
+    cq_ok(ga_open(&s, L, c, 0) == 0, "together.open", be);
+    e = sy_aio_accept(L, &n.acc, n.lfd, 0, cq_on_accept, &n);
+    e |= sy_aio_connect(L, &n.con, &la, cq_on_connect, &n);
+    e |= sy_aio_timer(L, &n.tick, 0, 1, cq_on_tick, &n);
+    cq_ok(e == 0, "together.net-submit", be);
+
+    memset(rj, 0, sizeof(rj));
+    memset(&rf, 0, sizeof(rf));
+    for (i = 0; i < CQ_JOBS; i = i + 1) {
+        cq_args(&g[i], cq_out[i], (unsigned int)(i * 2 + 3));
+        rj[i].job = &gj[i];
+        if (gg_kern_submit(c, &k, &g[i], &gj[i]) != 0) { bad = bad + 1; continue; }
+        if (ga_start_kern(&s, &aj[i], &gj[i], cq_on_job, &rj[i]) != 0) { bad = bad + 1; (void)gg_kern_finish(c, &gj[i]); continue; }
+        started = started + 1;
+    }
+    rf.job = &gf;
+    if (gg_submit(c, prog, np, cq_in, CQ_N, &gf) != 0 || ga_start(&s, &af, &gf, cq_fout, cq_on_job, &rf) != 0) bad = bad + 1;
+    else started = started + 1;
+    cq_ok(bad == 0 && started == CQ_JOBS + 1, "together.start", be);
+    cq_ok(ga_running(&s) == started && sy_aio_pending(L) >= started, "together.pending", be);
+    cq_ok(ga_close(&s) == -EBUSY, "together.close-busy", be);
+    cq_ok(rf.calls == 0 && rj[0].calls == 0, "together.no-callback-before-a-pass", be);
+
+    /* the timer repeats for ever: step until the jobs and the exchange are done (10 s at most) */
+    {
+        int64_t t0 = sy_mono_ns();
+        while ((ga_running(&s) > 0 || n.nread == 0 || n.wrote == 0) && n.err == 0 && sy_mono_ns() - t0 < 10000000000LL) {
+            if (sy_aio_step(L, 50) < 0) break;
+        }
+    }
+    cq_ok(n.err == 0 && n.wrote == 5 && n.nread == 5 && memcmp(n.got, "hello", 5) == 0, "together.tcp", be);
+    cq_ok(n.ticks > 0, "together.timer-ran", be);
+    cq_ok(ga_running(&s) == 0, "together.all-called-back", be);
+    for (i = 0; i < CQ_JOBS; i = i + 1) {
+        gk_args gr;
+        if (rj[i].calls != 1 || rj[i].res != 0) calls_ok = 0;
+        if (rj[i].running_at_call != 0) released = 0;
+        cq_args(&gr, cq_ref, (unsigned int)(i * 2 + 3));
+        memset(cq_ref, 0, sizeof(cq_ref));
+        if (gk_eval(&k, &gr) != 0 || memcmp(cq_ref, cq_out[i], sizeof(cq_ref)) != 0) bad = bad + 1;
+    }
+    cq_ok(calls_ok && rf.calls == 1 && rf.res == 0, "together.one-callback-each", be);
+    cq_ok(released && rf.running_at_call == 0, "together.job-released-before-callback", be);
+    cq_ok(bad == 0, "together.kernel-results", be);
+    bad = 0;
+    for (x = 0; x < CQ_N; x = x + 1) {
+        unsigned int want = 0;
+        if (sp_eval_u32(prog, np, cq_in[x], x, &want) != 0 || want != cq_fout[x]) bad = bad + 1;
+    }
+    cq_ok(bad == 0, "together.formula-result", be);
+
+    (void)sy_aio_cancel(L, &n.tick);
+    if (n.sfd >= 0) sy_aio_close(L, n.sfd);
+    if (n.cfd >= 0) sy_aio_close(L, n.cfd);
+    sy_aio_close(L, n.lfd);
+    cq_ok(sy_aio_run(L) == 0 && sy_aio_pending(L) == 0, "together.loop-drains", be);
+    cq_ok(ga_close(&s) == 0, "together.close", be);
+    printf("CHECK_GAIO together backend=%s jobs=%d ticks=%d\n", be, started, n.ticks);
+}
+
+static void cq_part_cancel(sy_aio_t *L, gg_ctx *c, const char *be) {
+    static ga_set s;
+    static ga_job a[3];
+    static gg_job j[3];
+    static cq_rec r[3];
+    static gk_kern k;
+    static gk_args g[3];
+    int i, e = 0;
+    long polls;
+
+    cq_ok(cq_kernel(&k) == 0 && ga_open(&s, L, c, 0) == 0, "cancel.open", be);
+    memset(r, 0, sizeof(r));
+    for (i = 0; i < 3; i = i + 1) {
+        cq_args(&g[i], cq_out[i], (unsigned int)(i + 11));
+        r[i].job = &j[i];
+        e |= gg_kern_submit(c, &k, &g[i], &j[i]);
+        e |= ga_start_kern(&s, &a[i], &j[i], cq_on_job, &r[i]);
+    }
+    cq_ok(e == 0 && ga_running(&s) == 3, "cancel.start", be);
+    cq_ok(ga_cancel(&s, &a[0]) == 0, "cancel.ga-cancel", be);
+    cq_ok(sy_aio_cancel(L, &a[1].op) == 0, "cancel.loop-cancel", be);
+    cq_ok(r[0].calls == 0 && r[1].calls == 0, "cancel.not-called-inside-cancel", be);
+    cq_ok(ga_close(&s) == -EBUSY, "cancel.close-busy", be);
+    {
+        int64_t t0 = sy_mono_ns();
+        while (ga_running(&s) > 0 && sy_mono_ns() - t0 < 10000000000LL) {
+            if (sy_aio_step(L, 50) < 0) break;
+        }
+    }
+    cq_ok(r[0].calls == 1 && r[0].res == -ECANCELED && r[0].running_at_call == 0, "cancel.ga-cancel-reported-after-release", be);
+    cq_ok(r[1].calls == 1 && r[1].res == -ECANCELED && r[1].running_at_call == 0, "cancel.loop-cancel-reported-after-release", be);
+    cq_ok(r[2].calls == 1 && r[2].res == 0, "cancel.third-job-unaffected", be);
+    cq_ok(ga_cancel(&s, &a[0]) == -ENOENT, "cancel.again-is-late", be);
+    cq_ok(sy_aio_run(L) == 0 && sy_aio_pending(L) == 0, "cancel.loop-drains", be);
+    polls = ga_polls(&s);
+    cq_ok(polls > 0, "cancel.polled", be);
+
+    /* idle: with no job the set has no idle source, so a pass with nothing due sleeps its time */
+    {
+        static sy_aio_op_t far;
+        int64_t t0 = sy_mono_ns(), dt;
+        sy_aio_timer(L, &far, 60000, 0, cq_on_tick, 0);
+        (void)sy_aio_step(L, 30);
+        dt = sy_mono_ns() - t0;
+        cq_ok(ga_polls(&s) == polls, "idle.no-polls-without-jobs", be);
+        cq_ok(dt >= 20000000LL, "idle.pass-sleeps", be);
+        (void)sy_aio_cancel(L, &far);
+        (void)sy_aio_run(L);
+    }
+    cq_ok(ga_close(&s) == 0, "cancel.close", be);
+}
+
+static void cq_run(int flags, const char *label) {
+    static gg_ctx c;
+    sy_aio_t *L = 0;
+    const char *be;
+    if (gg_open(&c, flags) != 0) { cq_ok(0, "open", label); return; }
+    be = gg_backend_name(&c);
+    if (sy_aio_new(&L, SY_AIO_BACKEND_AUTO) != 0) { cq_ok(0, "loop", be); gg_close(&c); return; }
+    printf("CHECK_GAIO context=%s backend=%s software=%d kernels_on_device=%d loop=%d\n", label, be, gg_software(&c), gg_kern_on_device(&c), sy_aio_backend(L));
+    cq_part_args(L, &c, be);
+    cq_part_together(L, &c, be);
+    cq_part_cancel(L, &c, be);
+    cq_ok(sy_aio_free(L) == 0, "loop-free", be);
+    gg_close(&c);
+}
+
+int main(void) {
+    cq_run(GG_ANY_DEVICE, "any");
+    cq_run(GG_FORCE_CPU, "cpu");
+    printf("CHECK_GAIO pass=%d fail=%d\n", cq_pass, cq_fail);
+    return cq_fail ? 1 : 0;
+}
