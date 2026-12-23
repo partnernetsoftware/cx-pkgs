@@ -1,0 +1,295 @@
+#pragma cx module mtl
+#pragma cx use sys.dlcall
+#pragma cx use sys.time
+/* pkgs/gpu/mtl.cx -- GPU compute through Metal, the macOS system interface, pure .cx.
+ *
+ * Metal.framework, Foundation and the Objective-C runtime are loaded at run time through
+ * sys.dlcall; every Metal call is an objc_msgSend with integer and pointer arguments. The shader
+ * is MSL source text (gpu.msl writes it) that Metal compiles itself, so there is no shader
+ * compiler and no SDK involved. On every other system gm_open returns -ENOENT.
+ *
+ * One job = one compute kernel named "main0" over one buffer of unsigned 32-bit elements
+ * (buffer 0) with the element count in buffer 1, run in groups of 64 threads:
+ *   gm_open(&c)                                     load, take the default device, make a queue
+ *   gm_submit(&c, msl, data, nbytes, count, &j)     compile, copy data in, commit, return
+ *   gm_poll(&c, &j)                                 1 finished, 0 running, negative error
+ *   gm_wait(&c, &j, timeout_ns)                     block until finished: 0 or -ETIMEDOUT
+ *   gm_finish(&c, &j, out, nbytes)                  copy the buffer out and free the job
+ *   gm_close(&c)
+ * The shape is the one gpu.vk has: gm_submit returns once the device has the work.
+ *
+ * Results are 0 or -errno: -ENOENT not macOS or a framework is missing, -ENODEV no Metal
+ * device, -EINVAL bad argument or a shader that does not compile (gm_error has Metal's text),
+ * -ENOMEM, -ETIMEDOUT, -EIO a command buffer that ended in error. One context is used from one
+ * thread at a time. */
+
+enum { GM_LOCAL = 64 };
+
+typedef unsigned long long gm_u64;
+
+typedef struct gm_ctx {
+    void *metal, *foundation, *objc, *cg;
+    void *msg;              /* objc_msgSend */
+    void *sel_reg;          /* sel_registerName */
+    void *get_class;        /* objc_getClass */
+    void *pool_push, *pool_pop;
+    void *dev;
+    void *queue;
+    char name[256];
+    char err[512];
+} gm_ctx;
+
+typedef struct gm_job {
+    void *buf, *cb, *pso;
+    void *map;
+    long nbytes;
+    int live;
+} gm_job;
+
+typedef long (*gm_fn8)(gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64);
+typedef long (*gm_fn12)(gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64,
+                        gm_u64, gm_u64);
+
+#define GM_P(x) ((gm_u64)(unsigned long)(x))
+
+static void *gm_dl(const char *path) {
+#if defined(__APPLE__)
+    return sy_dlopen(path, 2);
+#else
+    (void)path;
+    return 0;
+#endif
+}
+
+static long gm_c(void *fn, gm_u64 a0, gm_u64 a1, gm_u64 a2, gm_u64 a3, gm_u64 a4, gm_u64 a5) {
+    gm_fn8 f = (gm_fn8)fn;
+    return f(a0, a1, a2, a3, a4, a5, 0, 0);
+}
+
+/* [obj sel] with up to four more integer or pointer arguments */
+static void *gm_send(gm_ctx *c, void *obj, const char *sel, gm_u64 a2, gm_u64 a3, gm_u64 a4, gm_u64 a5) {
+    void *s;
+    if (!obj) return 0;
+    s = (void *)gm_c(c->sel_reg, GM_P(sel), 0, 0, 0, 0, 0);
+    return (void *)gm_c(c->msg, GM_P(obj), GM_P(s), a2, a3, a4, a5);
+}
+
+static void gm_release(gm_ctx *c, void *obj) {
+    if (obj) gm_send(c, obj, "release", 0, 0, 0, 0);
+}
+
+/* [enc dispatchThreadgroups:(MTLSize){groups,1,1} threadsPerThreadgroup:(MTLSize){GM_LOCAL,1,1}].
+   An MTLSize is three machine words passed by value: arm64 passes the address of a copy,
+   x86_64 copies the words onto the stack after the six register arguments. */
+static void gm_dispatch(gm_ctx *c, void *enc, gm_u64 groups) {
+    void *s = (void *)gm_c(c->sel_reg, GM_P("dispatchThreadgroups:threadsPerThreadgroup:"), 0, 0, 0, 0, 0);
+#if defined(__aarch64__)
+    gm_u64 g[3], t[3];
+    g[0] = groups; g[1] = 1; g[2] = 1;
+    t[0] = GM_LOCAL; t[1] = 1; t[2] = 1;
+    gm_c(c->msg, GM_P(enc), GM_P(s), GM_P(g), GM_P(t), 0, 0);
+#else
+    gm_fn12 f = (gm_fn12)c->msg;
+    f(GM_P(enc), GM_P(s), 0, 0, 0, 0, groups, 1, 1, GM_LOCAL, 1, 1);
+#endif
+}
+
+static void *gm_pool_push(gm_ctx *c) { return (void *)gm_c(c->pool_push, 0, 0, 0, 0, 0, 0); }
+static void gm_pool_pop(gm_ctx *c, void *p) { gm_c(c->pool_pop, GM_P(p), 0, 0, 0, 0, 0); }
+
+/* an NSString the caller releases */
+static void *gm_nsstring(gm_ctx *c, const char *text) {
+    void *cls = (void *)gm_c(c->get_class, GM_P("NSString"), 0, 0, 0, 0, 0);
+    void *s = gm_send(c, cls, "alloc", 0, 0, 0, 0);
+    return gm_send(c, s, "initWithUTF8String:", GM_P(text), 0, 0, 0);
+}
+
+static void gm_copy_text(gm_ctx *c, void *nsstring, char *out, long cap) {
+    const char *u;
+    out[0] = 0;
+    u = (const char *)gm_send(c, nsstring, "UTF8String", 0, 0, 0, 0);
+    if (u) snprintf(out, (size_t)cap, "%s", u);
+}
+
+static void gm_copy_error(gm_ctx *c, void *nserror, const char *fallback) {
+    void *d = gm_send(c, nserror, "localizedDescription", 0, 0, 0, 0);
+    if (d) gm_copy_text(c, d, c->err, (long)sizeof(c->err));
+    else snprintf(c->err, sizeof(c->err), "%s", fallback);
+}
+
+static void gm_unload(gm_ctx *c) {
+    if (c->cg) sy_dlclose(c->cg);
+    if (c->metal) sy_dlclose(c->metal);
+    if (c->foundation) sy_dlclose(c->foundation);
+    if (c->objc) sy_dlclose(c->objc);
+    memset(c, 0, sizeof(*c));
+}
+
+/* the default device, or the first of all devices (a command-line process can get no default) */
+static void *gm_device(gm_ctx *c) {
+    void *create, *copy_all, *dev, *all;
+    create = sy_dlsym(c->metal, "MTLCreateSystemDefaultDevice");
+    dev = create ? (void *)gm_c(create, 0, 0, 0, 0, 0, 0) : 0;
+    if (dev) return dev;
+    copy_all = sy_dlsym(c->metal, "MTLCopyAllDevices");
+    all = copy_all ? (void *)gm_c(copy_all, 0, 0, 0, 0, 0, 0) : 0;
+    if (!all) return 0;
+    if ((long)gm_send(c, all, "count", 0, 0, 0, 0) > 0) {
+        dev = gm_send(c, all, "objectAtIndex:", 0, 0, 0, 0);
+        gm_send(c, dev, "retain", 0, 0, 0, 0);
+    }
+    gm_release(c, all);
+    return dev;
+}
+
+void gm_close(gm_ctx *c) {
+    if (!c) return;
+    if (c->msg) {
+        gm_release(c, c->queue);
+        gm_release(c, c->dev);
+    }
+    gm_unload(c);
+}
+
+int gm_open(gm_ctx *c) {
+    void *pool;
+    if (!c) return -EINVAL;
+    memset(c, 0, sizeof(*c));
+    c->objc = gm_dl("/usr/lib/libobjc.A.dylib");
+    c->foundation = gm_dl("/System/Library/Frameworks/Foundation.framework/Foundation");
+    c->cg = gm_dl("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+    c->metal = gm_dl("/System/Library/Frameworks/Metal.framework/Metal");
+    if (!c->objc || !c->foundation || !c->metal) { gm_unload(c); return -ENOENT; }
+    c->msg = sy_dlsym(c->objc, "objc_msgSend");
+    c->sel_reg = sy_dlsym(c->objc, "sel_registerName");
+    c->get_class = sy_dlsym(c->objc, "objc_getClass");
+    c->pool_push = sy_dlsym(c->objc, "objc_autoreleasePoolPush");
+    c->pool_pop = sy_dlsym(c->objc, "objc_autoreleasePoolPop");
+    if (!c->msg || !c->sel_reg || !c->get_class || !c->pool_push || !c->pool_pop) { gm_unload(c); return -ENOENT; }
+    pool = gm_pool_push(c);
+    c->dev = gm_device(c);
+    if (c->dev) {
+        gm_copy_text(c, gm_send(c, c->dev, "name", 0, 0, 0, 0), c->name, (long)sizeof(c->name));
+        c->queue = gm_send(c, c->dev, "newCommandQueue", 0, 0, 0, 0);
+    }
+    gm_pool_pop(c, pool);
+    if (!c->dev || !c->queue) { gm_close(c); return -ENODEV; }
+    return 0;
+}
+
+const char *gm_name(const gm_ctx *c) { return c ? c->name : ""; }
+const char *gm_error(const gm_ctx *c) { return c ? c->err : ""; }
+
+static void gm_job_free(gm_ctx *c, gm_job *j) {
+    gm_release(c, j->cb);
+    gm_release(c, j->pso);
+    gm_release(c, j->buf);
+    memset(j, 0, sizeof(*j));
+}
+
+/* compile `msl` and make the pipeline for its kernel main0 */
+static int gm_job_pipeline(gm_ctx *c, gm_job *j, const char *msl) {
+    void *src, *lib, *fname, *fn, *err;
+    int rc;
+    rc = 0;
+    err = 0;
+    src = gm_nsstring(c, msl);
+    lib = gm_send(c, c->dev, "newLibraryWithSource:options:error:", GM_P(src), 0, GM_P(&err), 0);
+    gm_release(c, src);
+    if (!lib) { gm_copy_error(c, err, "the shader did not compile"); return -EINVAL; }
+    fname = gm_nsstring(c, "main0");
+    fn = gm_send(c, lib, "newFunctionWithName:", GM_P(fname), 0, 0, 0);
+    gm_release(c, fname);
+    if (!fn) {
+        snprintf(c->err, sizeof(c->err), "the shader has no kernel named main0");
+        rc = -EINVAL;
+    } else {
+        err = 0;
+        j->pso = gm_send(c, c->dev, "newComputePipelineStateWithFunction:error:", GM_P(fn), GM_P(&err), 0, 0);
+        if (!j->pso) { gm_copy_error(c, err, "the pipeline could not be made"); rc = -EINVAL; }
+        gm_release(c, fn);
+    }
+    gm_release(c, lib);
+    return rc;
+}
+
+static int gm_job_commit(gm_ctx *c, gm_job *j, unsigned int count) {
+    void *cb, *enc;
+    cb = gm_send(c, c->queue, "commandBuffer", 0, 0, 0, 0);
+    enc = gm_send(c, cb, "computeCommandEncoder", 0, 0, 0, 0);
+    if (!cb || !enc) return -ENOMEM;
+    gm_send(c, enc, "setComputePipelineState:", GM_P(j->pso), 0, 0, 0);
+    gm_send(c, enc, "setBuffer:offset:atIndex:", GM_P(j->buf), 0, 0, 0);
+    gm_send(c, enc, "setBytes:length:atIndex:", GM_P(&count), 4, 1, 0);
+    gm_dispatch(c, enc, ((gm_u64)count + GM_LOCAL - 1) / GM_LOCAL);
+    gm_send(c, enc, "endEncoding", 0, 0, 0, 0);
+    j->cb = gm_send(c, cb, "retain", 0, 0, 0, 0);
+    gm_send(c, cb, "commit", 0, 0, 0, 0);
+    return 0;
+}
+
+int gm_submit(gm_ctx *c, const char *msl, const void *data, long nbytes, unsigned int count, gm_job *j) {
+    void *pool;
+    int rc;
+    if (!c || !c->dev || !msl || !data || nbytes < 4 || count < 1 || !j) return -EINVAL;
+    if ((long)count > nbytes / 4) return -EINVAL;
+    memset(j, 0, sizeof(*j));
+    c->err[0] = 0;
+    pool = gm_pool_push(c);
+    rc = gm_job_pipeline(c, j, msl);
+    if (!rc) {
+        j->buf = gm_send(c, c->dev, "newBufferWithLength:options:", (gm_u64)nbytes, 0, 0, 0);   /* shared storage */
+        j->map = gm_send(c, j->buf, "contents", 0, 0, 0, 0);
+        if (!j->buf || !j->map) rc = -ENOMEM;
+    }
+    if (!rc) {
+        memcpy(j->map, data, (size_t)nbytes);
+        j->nbytes = nbytes;
+        rc = gm_job_commit(c, j, count);
+    }
+    gm_pool_pop(c, pool);
+    if (rc) { gm_job_free(c, j); return rc; }
+    j->live = 1;
+    return 0;
+}
+
+/* MTLCommandBufferStatus: 4 completed, 5 error, lower values still on their way */
+static int gm_status(gm_ctx *c, gm_job *j) {
+    long s = (long)gm_send(c, j->cb, "status", 0, 0, 0, 0);
+    if (s == 4) return 1;
+    if (s == 5) {
+        gm_copy_error(c, gm_send(c, j->cb, "error", 0, 0, 0, 0), "the command buffer failed");
+        return -EIO;
+    }
+    return 0;
+}
+
+int gm_poll(gm_ctx *c, gm_job *j) {
+    if (!c || !c->dev || !j || !j->live) return -EINVAL;
+    return gm_status(c, j);
+}
+
+int gm_wait(gm_ctx *c, gm_job *j, long timeout_ns) {
+    long long end;
+    int r;
+    if (!c || !c->dev || !j || !j->live || timeout_ns < 0) return -EINVAL;
+    end = (long long)sy_mono_ns() + timeout_ns;
+    for (;;) {
+        r = gm_status(c, j);
+        if (r == 1) return 0;
+        if (r < 0) return r;
+        if ((long long)sy_mono_ns() >= end) return -ETIMEDOUT;
+        sy_sleep_ms(1);
+    }
+}
+
+int gm_finish(gm_ctx *c, gm_job *j, void *out, long nbytes) {
+    int r;
+    if (!c || !c->dev || !j || !j->live || !out || nbytes < 0 || nbytes > j->nbytes) return -EINVAL;
+    gm_send(c, j->cb, "waitUntilCompleted", 0, 0, 0, 0);
+    r = gm_status(c, j);
+    if (r == 1) memcpy(out, j->map, (size_t)nbytes);
+    gm_job_free(c, j);
+    if (r == 1) return 0;
+    return r < 0 ? r : -EIO;
+}
