@@ -140,14 +140,8 @@ the runner must be `online` at GitHub within `--connect-timeout` seconds (defaul
 the guest is stopped, the JIT runner removed and `once` exits 2 with the reason (instead of idling for the job
 timeout). 0 turns a check off; an API answer that is not understood never stops a guest.
 
-Through a host proxy instead: `--guest-proxy http://A.B.C.D:PORT` (the owner's proxies on the M4 listen on 8888 and 8891)
-turns the pinning off for `macos-vz` guests and puts `cxq.proxy=URL` in `job/cmdline`. The guest agent proves
-`curl -x URL https://api.github.com/zen` returns 200 within about a minute (else `CXQ-RUNNER-ERROR step=net what=proxy ...`
-and the guest halts), then starts the runner with `https_proxy`, `http_proxy` and `HTTPS_PROXY` set (the runner and
-git/curl honour them; the proxy resolves the names, so the fake-IP VPN resolver no longer matters). The proxy must
-listen on an address the guest can reach (the NAT host, 192.168.64.1, or all interfaces), and the pf anchor must let
-the guest connect to exactly that address and port: `cxq-runner pf-anchor --guest-proxy URL` prints the anchor with one more
-rule (3b) for it. Without the option nothing changes.
+There is no option that lets a guest open TCP to a host address (`--guest-proxy` and its firewall rule 3b were removed: the
+host's own services would be one connection away). A proxy for the guest goes through virtio-vsock only:
 
 Over virtio-vsock, with no network path and no firewall rule: `--guest-proxy-vsock A.B.C.D:PORT` (for the owner's proxies
 on the M4 that listen on 127.0.0.1 only, e.g. `127.0.0.1:8888`). The guest agent starts a relay (`guest/cxqvrelay.cx`):
@@ -158,15 +152,22 @@ open to that port; a program in the guest connecting to 3128 takes one and the a
 
 The host side is a filter, deny by default, and the guest cannot change it: cxemu reads the first request (at most 8 KiB,
 5 s) and accepts only `CONNECT name:443 HTTP/1.0|1.1` for a name of the allow-list (exact names, or `*.suffix`;
-the runner passes `github.com,*.github.com,*.githubusercontent.com` plus `--guest-proxy-allow NAMES`, e.g. the download
-hosts the workflows use). Everything else gets 403 (400 malformed or too long, 405 for a plain HTTP request; a head that
+the runner passes `github.com,*.github.com,*.githubusercontent.com` and the exact storage accounts of the job log and artifact
+services that 267 finished jobs of our repositories used (`productionresultssa` 0, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 19, 30, 31
+and 32 under `.blob.core.windows.net`, so the accounts are not a run 0..19; GitHub's published list has only the wildcard,
+which is refused, and a pattern would let a job reach an account nobody has registered yet, so every other account stays refused
+and cxemu logs it by name), plus `--guest-proxy-allow NAMES`, e.g. the
+download hosts the workflows use; a wildcard under a shared-hosting name such as `*.blob.core.windows.net`, `*.windows.net` or
+`*.amazonaws.com` is refused, because it would reach anybody's storage). Everything else gets 403 (400 malformed or too long, 405 for a plain HTTP request; a head that
 takes more than 5 s is dropped) and a log line: IP addresses, `localhost`, `.local`, other ports, names off the list. For an
 accepted request cxemu opens one TCP connection to the target and sends a head it wrote itself (`CONNECT name:443` and `Host`),
-so the guest's own headers never reach the proxy, then pipes both ways. `--vsock-proxy` without a safe `--vsock-allow` list
+so the guest's own headers never reach the proxy. It then reads the proxy's answer (at most 2 KiB, 5 s) and only on a 2xx sends
+the answer on to the guest and pipes both ways; for any other answer, or none, the guest gets 502 and both connections are
+closed, so a proxy that refuses but keeps the connection open can not be handed a second, unfiltered request. `--vsock-proxy` without a safe `--vsock-allow` list
 refuses to start. Since the target (the owner's proxy on the M4) can reach the host's own services, this filter is the
 fence. Before the runner starts, the guest proves `curl -x ...` to api.github.com gives 200 and that the proxy refuses
-`127.0.0.1:22`, `192.168.1.1`, `example.com` and a plain HTTP request (`CXQ-RUNNER-NET proxy=ok refusals=ok`), else it halts with
-`CXQ-RUNNER-ERROR step=net what=proxy`. `check-cxq-vrelay.cx` tests the filter (45 cases) and the relay over loopback
+`127.0.0.1:22`, `192.168.1.1`, the NAT gateway, a tailnet address, `example.com`, a storage-account name off the list and a plain HTTP request, and that a second request on a refused tunnel gets no 200 (`CXQ-RUNNER-NET proxy=ok refusals=ok`), else it halts with
+`CXQ-RUNNER-ERROR step=net what=proxy`. `check-cxq-vrelay.cx` tests the filter and the refused-tunnel case (53 cases) and the relay over loopback
 TCP on Unix hosts; the macOS parts (AF_VSOCK in the guest, `vz_vsock` on the host) were proven on the M4.
 
 ## Per-job disks
