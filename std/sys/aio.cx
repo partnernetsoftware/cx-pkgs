@@ -64,6 +64,8 @@
 #pragma cx use sys.sysinfo
 #pragma cx use sys.sig
 #pragma cx use sys.proc
+#pragma cx use sys.winbridge
+#pragma cx use sys.netwin
 #pragma cx import "libSystem" kqueue
 #pragma cx import "libSystem" kevent
 /* L0 sys/aio: the async I/O loop (company-dev-hub docs/products/cx-concurrency-and-async.md,
@@ -95,16 +97,17 @@
      and leaves the descriptor open.
    - A cancelled record may not be submitted again before its last callback has started.
    - What a watch reports: SY_AIO_READ / SY_AIO_WRITE as asked, and SY_AIO_ERR / SY_AIO_HUP
-     may come with either. A READ watch is reported when the peer has closed (with or without
-     HUP; the read then returns 0) on every back end. A WRITE-only watch is not promised a
-     report for a peer that closed: epoll gives HUP, poll and kqueue may not; the write itself
-     then fails with -EPIPE or -ECONNRESET. (This paragraph has no differential test yet.)
+     may come with either. A READ watch is reported with SY_AIO_READ set when the peer has
+     closed (with or without HUP; the read then returns 0) on every back end. A WRITE-only watch on a stream whose peer
+     closed is reported as writable for as long as the system takes data, on every back end
+     (HUP may come with it or not), and the write itself fails with -EPIPE or -ECONNRESET once
+     the system knows better (test: check-aio-net hup_cases).
    - The loop does not change signal dispositions. Writes to sockets never raise SIGPIPE
      (sys.net sends with MSG_NOSIGNAL / SO_NOSIGPIPE); a write to a pipe whose reader is gone
      raises it as any write does, so a program that wants -EPIPE as the callback's result
      ignores SIGPIPE first (sy_sig_ignore).
-   - The reference back end (SY_AIO_BACKEND_POLL, the one Windows has until IOCP) waits for at
-     most 1024 descriptors: the operation that would go over is refused at submit with -ENOSPC
+   - The reference back end (SY_AIO_BACKEND_POLL, what SY_AIO_BACKEND_AUTO still takes on
+     Windows) waits for at most 1024 descriptors: the operation that would go over is refused at submit with -ENOSPC
      and everything already submitted keeps working.
    - Idle sources and signal watches do not keep sy_aio_run alive; everything else does.
    - sy_aio_wake is the one call that may come from a signal handler (and, once threads exist,
@@ -114,8 +117,10 @@
      also when the record was freed or submitted again.
 
    Back ends: epoll (Linux, numbers from facts/sys-syscalls.tsv rows sya_*), kqueue (macOS,
-   libSystem), and a reference back end over sy_poll on every target (SY_AIO_BACKEND_POLL; also
-   what SY_AIO_BACKEND_AUTO picks on Windows until the IOCP back end lands). */
+   libSystem), a completion port (Windows, SY_AIO_BACKEND_IOCP: sockets without the limit of
+   1024, child exit and the wake-up as packets; asked for by name until it has passed on both
+   Windows targets), and a reference back end over sy_poll on every target
+   (SY_AIO_BACKEND_POLL; also what SY_AIO_BACKEND_AUTO picks on Windows for now). */
 
 typedef struct sy_aio sy_aio_t;
 typedef struct { unsigned long long w[32]; } sy_aio_op_t;
@@ -126,7 +131,7 @@ enum {
     SY_AIO_ERR = 8, SY_AIO_HUP = 16,     /* reported only */
     SY_AIO_MULTI = 0x100                 /* sy_aio_watch: stay armed until cancelled */
 };
-enum { SY_AIO_BACKEND_AUTO = 0, SY_AIO_BACKEND_POLL = 1, SY_AIO_BACKEND_EPOLL = 2, SY_AIO_BACKEND_KQUEUE = 3 };
+enum { SY_AIO_BACKEND_AUTO = 0, SY_AIO_BACKEND_POLL = 1, SY_AIO_BACKEND_EPOLL = 2, SY_AIO_BACKEND_KQUEUE = 3, SY_AIO_BACKEND_IOCP = 4 };
 
 enum {
     SYA_READ = 1, SYA_WRITE, SYA_ACCEPT, SYA_CONNECT, SYA_RECVFROM, SYA_SENDTO, SYA_WATCH,
@@ -134,7 +139,8 @@ enum {
 };
 enum { SYA_DONE = 0, SYA_ONFD = 0x5a01, SYA_READY, SYA_INHEAP, SYA_INIDLE, SYA_WAITEXT, SYA_INSIGS, SYA_INKIDS };
 enum { SYA_NSIG = 65 };
-enum { SYA_F_NB = 1, SYA_F_NOTSOCK = 2, SYA_F_ALWAYS = 4, SYA_F_DIRTY = 8, SYA_F_BLOCKING = 16 };
+enum { SYA_F_NB = 1, SYA_F_NOTSOCK = 2, SYA_F_ALWAYS = 4, SYA_F_DIRTY = 8, SYA_F_BLOCKING = 16,
+       SYA_F_SLICED = 32 };   /* completion-port back end: not a socket, asked with sy_poll in slices */
 enum { SYA_NEV = 256, SYA_PASS_MAX = 1024 };
 
 typedef struct sya_op {
@@ -150,7 +156,7 @@ typedef struct sya_op {
     int fd, kind;
     int events, state;   /* events: watch bits; timer: heap slot; ext: token slot */
     int internal, pad;   /* internal: the loop's own wake watch, not counted and not reported */
-    unsigned char win[120];   /* reserved for the IOCP back end: OVERLAPPED (32) + AcceptEx addresses (88) */
+    unsigned char win[120];   /* reserved; the completion-port back end as built asks for readiness and needs none of it */
 } sya_op;
 
 /* compile-time check: the internal record fits the public one on every target */
@@ -158,8 +164,26 @@ typedef char sya_op_fits[sizeof(sya_op) <= sizeof(sy_aio_op_t) ? 1 : -1];
 
 typedef struct { sya_op *op; unsigned int gen; int nextfree; } sya_ext;
 
+/* Completion-port back end: one readiness request to the socket driver. The system writes into
+   iosb and info when the request ends, whenever that is, so the record belongs to the loop
+   from the call until its packet has been taken from the port: nobody frees or reuses it
+   before, whatever happened to the descriptor or the loop meanwhile. A record is one
+   registration: a descriptor that is forgotten and watched again gets a new one, so a late
+   packet can never be taken for the new registration, even when the number is the same. */
+typedef struct sya_req {
+    unsigned char iosb[16];            /* IO_STATUS_BLOCK */
+    unsigned char info[32];            /* AFD_POLL_INFO with one handle */
+    struct sya_req *next, *prev;
+    unsigned long long sock;           /* the socket's base handle; 0: ask for it again */
+    int fd;                            /* -1: the descriptor is gone from the loop, the packet only frees */
+    int flying;                        /* the system holds the request */
+    int cancelled;                     /* a cancel is on its way */
+    int asked;                         /* the SY_AIO_READ and _WRITE bits it asks for */
+} sya_req;
+
 typedef struct { sya_op *head, *tail; } sya_q;
-typedef struct { sya_q ops; int fd, used; int reg, flags; } sya_fd;   /* used: 0 free, 1 live, 2 deleted */
+/* used: 0 free, 1 live, 2 deleted. req: completion-port back end, the socket's request record */
+typedef struct { sya_q ops; int fd, used; int reg, flags; struct sya_req *req; } sya_fd;
 
 struct sy_aio {
     int backend, kfd, stop, pwait2, nalways, in_step;
@@ -176,6 +200,12 @@ struct sy_aio {
     sya_op wakeop;
     sya_fd *fds;          /* open-addressing table keyed by descriptor (Windows socket descriptors are sparse) */
     int fdcap, nused, nlive;
+    unsigned long long port;   /* Windows: the completion port (SY_AIO_BACKEND_IOCP) */
+    unsigned long long afd;    /* the handle to the socket driver that is tied to the port */
+    sya_req *reqs;             /* every request record of the loop */
+    int nflying, nreq;         /* requests the system holds; descriptors that have a record */
+    int afd_proven;            /* a request was taken by the driver once */
+    int afd_knob;              /* CX_AIO_AFD: 1 the driver cannot be opened, 2 the first request fails */
     int resync;            /* the dirty list could not grow: flush looks at the whole table once */
     sy_pollfd_t *pollbuf;  /* the reference back end's list for sy_poll; per loop, so two loops never share it */
     int pollstart;
@@ -324,8 +354,11 @@ static sya_fd *sya_ent(sy_aio_t *L, int fd) {
     return e;
 }
 
+static void sya_iocp_detach(sy_aio_t *L, sya_fd *e);
+
 /* Forget a descriptor that was closed. The dirty list may still name it: the flush looks it up. */
 static void sya_forget(sy_aio_t *L, sya_fd *e) {
+    if (e->req) sya_iocp_detach(L, e);
     if (e->flags & SYA_F_ALWAYS) L->nalways = L->nalways - 1;
     e->reg = 0;
     e->flags = 0;
@@ -446,6 +479,10 @@ static void sya_fd_run(sy_aio_t *L, int fd, int bits) {
             if (!dir) continue;   /* its events are turned off (sy_aio_watch_mod): nothing is reported to it */
             if (!((bits & dir) || all)) continue;
             res = bits & (dir | SY_AIO_ERR | SY_AIO_HUP);
+            /* a hang-up alone is how some systems say "the peer closed" (WSAPoll, a pipe on
+               Linux): a watch that asked for READ always gets the READ bit with it, since a
+               read will not block */
+            if ((res & SY_AIO_HUP) && (dir & SY_AIO_READ)) res |= SY_AIO_READ;
         } else {
             if (!((bits & dir) || all)) continue;
             if (dir == SY_AIO_READ ? rblock : wblock) continue;
@@ -630,11 +667,18 @@ static int sya_kq_wait(sy_aio_t *L, long long us) {
 /* 1 when the reference back end cannot take one more descriptor: sy_poll takes SY_POLL_MAX
    entries in one call, so the operation that would go over is refused at submit (-ENOSPC) and
    the loop keeps running. E is the descriptor's entry; one that has work queued is counted already. */
-static int sya_poll_full(const sy_aio_t *L, const sya_fd *e) {
+static void sya_iocp_classify(sy_aio_t *L, sya_fd *e);
+
+static int sya_poll_full(sy_aio_t *L, sya_fd *e) {
     int i, n = L->wake_r < 0 ? 1 : 0;   /* the same 1023 for the caller where there is no wake channel */
-    if (L->backend != SY_AIO_BACKEND_POLL || e->ops.head || L->nlive + n < SY_POLL_MAX) return 0;
+    if (L->backend == SY_AIO_BACKEND_IOCP) {
+        /* a socket is waited for on the port and is not in the sy_poll list: no limit for it */
+        sya_iocp_classify(L, e);
+        if (e->req) return 0;
+    }
+    if ((L->backend != SY_AIO_BACKEND_POLL && L->backend != SY_AIO_BACKEND_IOCP) || e->ops.head || L->nlive - L->nreq + n < SY_POLL_MAX) return 0;
     for (i = 0; i < L->fdcap; i += 1)
-        if (L->fds[i].used == 1 && L->fds[i].ops.head && !(L->fds[i].flags & SYA_F_ALWAYS)) n += 1;
+        if (L->fds[i].used == 1 && L->fds[i].ops.head && !(L->fds[i].flags & SYA_F_ALWAYS) && !L->fds[i].req) n += 1;
     return n >= SY_POLL_MAX;
 }
 
@@ -656,7 +700,7 @@ static int sya_poll_wait(sy_aio_t *L, long long us) {
         fd = L->pollstart + k;
         if (fd >= L->fdcap) fd -= L->fdcap;
         reg = L->fds[fd].reg;
-        if (L->fds[fd].used != 1 || !reg || (L->fds[fd].flags & SYA_F_ALWAYS)) continue;
+        if (L->fds[fd].used != 1 || !reg || (L->fds[fd].flags & SYA_F_ALWAYS) || L->fds[fd].req) continue;
         if (n == SY_POLL_MAX) break;
         p[n].fd = L->fds[fd].fd;
         p[n].events = (short)reg;
@@ -702,10 +746,32 @@ static int sya_pidfd_os(long pid) {
 }
 
 /* 1 when the back end will report the end of PID by an event, 0 when it has to be asked. */
+/* Windows: have the child's job object post to the port when a process in it ends
+   (JobObjectAssociateCompletionPortInformation). 1 when tied. The packets only say "ask now":
+   a job can be tied before or after its child has ended and the system does not repeat what
+   was posted before, so the caller asks once right after tying and the loop asks again every
+   250 ms, as it does for kqueue. */
+static int sya_iocp_job_os(unsigned long long port, unsigned long long job) {
+#if defined(_WIN32)
+    static unsigned long long fn;
+    unsigned long long v[2];
+    if (!port || !job) return 0;
+    if (!fn) fn = sy_win_sym("SetInformationJobObject");
+    if (!fn) return 0;
+    v[0] = 2ULL;    /* SYA_IOCP_KEY_JOB */
+    v[1] = port;
+    return (unsigned int)sy_win_call4(fn, job, 7ULL, (unsigned long long)(uintptr_t)v, 16ULL) != 0;
+#else
+    (void)port; (void)job;
+    return 0;
+#endif
+}
+
 static int sya_proc_event_os(sy_aio_t *L, long pid) {
 #if defined(__APPLE__)
     if (L->backend == SY_AIO_BACKEND_KQUEUE) return sya_kq_proc(L, pid) == 0;
 #endif
+    if (L->backend == SY_AIO_BACKEND_IOCP) return sya_iocp_job_os(L->port, sy_proc_win_job((int)pid));
     (void)L; (void)pid;
     return 0;
 }
@@ -718,6 +784,375 @@ static int sya_sig_deferred_os(void) {
 #else
     return 0;
 #endif
+}
+
+/* ---- Windows: a completion port ----
+   On the port: the loop's wake-up (sy_aio_wake posts a packet, so a sleeping pass returns at
+   once and no pipe is needed), the sleep itself with the timer deadline as its limit, the end
+   of a child (its job object posts), and the readiness of sockets (below). What is not a
+   socket (a pipe, a file) is not on the port: while one is waited for, the pass asks sy_poll
+   about those and sleeps on the port in slices of SYA_IOCP_SLICE_MS, with the reference back
+   end's limit of 1024 for them. */
+enum { SYA_IOCP_SLICE_MS = 10, SYA_IOCP_KEY_WAKE = 1, SYA_IOCP_KEY_JOB = 2, SYA_IOCP_KEY_AFD = 3 };
+
+typedef struct { unsigned long long key, ov, internal; unsigned int bytes, pad; } sya_iocp_ent;
+
+static unsigned long long sya_iocp_open_os(void) {
+#if defined(_WIN32)
+    unsigned long long fn = sy_win_sym("CreateIoCompletionPort");
+    if (!fn) return 0;
+    return sy_win_call4(fn, ~0ULL, 0ULL, 0ULL, 1ULL);   /* INVALID_HANDLE_VALUE: a new port, one running thread */
+#else
+    return 0;
+#endif
+}
+
+static void sya_iocp_close_os(unsigned long long port) {
+#if defined(_WIN32)
+    unsigned long long fn = sy_win_sym("CloseHandle");
+    if (fn && port) (void)sy_win_call4(fn, port, 0ULL, 0ULL, 0ULL);
+#else
+    (void)port;
+#endif
+}
+
+static void sya_iocp_post_os(unsigned long long port, unsigned long long key) {
+#if defined(_WIN32)
+    static unsigned long long fn;
+    if (!fn) fn = sy_win_sym("PostQueuedCompletionStatus");
+    if (fn && port) (void)sy_win_call4(fn, port, 0ULL, key, 0ULL);
+#else
+    (void)port; (void)key;
+#endif
+}
+
+/* Take up to CAP packets, waiting at most MS (0xFFFFFFFF: without limit). The count, 0 on a
+   timeout, or -errno. */
+static int sya_iocp_take_os(unsigned long long port, sya_iocp_ent *ent, int cap, unsigned int ms) {
+#if defined(_WIN32)
+    static unsigned long long fn, fn_err;
+    unsigned long long a[6];
+    unsigned int got = 0;
+    if (!fn) fn = sy_win_sym("GetQueuedCompletionStatusEx");
+    if (!fn_err) fn_err = sy_win_sym("GetLastError");
+    if (!fn || !fn_err) return -ENOSYS;
+    a[0] = port; a[1] = (unsigned long long)(uintptr_t)ent; a[2] = (unsigned long long)cap;
+    a[3] = (unsigned long long)(uintptr_t)&got; a[4] = ms; a[5] = 0;
+    if (!(unsigned int)sy_win_hostcall(fn, a, 6)) {
+        unsigned int e = (unsigned int)sy_win_call4(fn_err, 0ULL, 0ULL, 0ULL, 0ULL);
+        return e == 258 ? 0 : -EIO;   /* WAIT_TIMEOUT */
+    }
+    return (int)got;
+#else
+    (void)port; (void)ent; (void)cap; (void)ms;
+    return -ENOSYS;
+#endif
+}
+
+/* ---- Windows: sockets on the port ----
+   The loop asks about readiness, as on Unix, and does the I/O itself. Windows has no public
+   call that reports the readiness of many sockets through a completion port, so this uses the
+   one its own select() and WSAPoll() are built on: a poll request to the socket driver (AFD),
+   IOCTL_AFD_POLL through NtDeviceIoControlFile on a handle to \Device\Afd that is tied to the
+   port. The call is NOT documented by Microsoft. It has been stable since Windows NT and the
+   readiness loops in wide use depend on it in the same way: libuv (Node.js), mio (Rust, tokio),
+   wepoll, ZeroMQ and the Go and .NET tool chains that carry them. If it is ever refused, the
+   loop goes to the reference back end and sy_aio_backend says so (sya_iocp_demote): when the
+   driver's handle cannot be opened sy_aio_new answers -ENOSYS for this back end, and when the
+   first request or a socket's base handle is refused later, the running loop changes over.
+
+   One request per socket. A request asks once: when it ends the events are handed out and, if
+   something is still queued on the socket, the next flush asks again, which answers at once
+   while the condition holds, so the meaning is level-triggered as on the other back ends. A
+   change of what is wanted cancels the request and asks anew when the cancelled one has come
+   back; nothing wanted means no request outstanding. */
+enum { SYA_AFD_RECEIVE = 0x01, SYA_AFD_SEND = 0x04, SYA_AFD_DISCONNECT = 0x08, SYA_AFD_ABORT = 0x10,
+       SYA_AFD_LOCAL_CLOSE = 0x20, SYA_AFD_ACCEPT = 0x80, SYA_AFD_CONNECT_FAIL = 0x100 };
+
+static unsigned long long sya_nt_sym_os(const char *name) {
+#if defined(_WIN32)
+    static unsigned long long ntdll, gpa;
+    if (!ntdll) {
+        unsigned long long ll = sy_win_sym("LoadLibraryA");   /* already loaded in every process */
+        if (ll) ntdll = sy_win_call4(ll, (unsigned long long)(uintptr_t)"ntdll.dll", 0ULL, 0ULL, 0ULL);
+    }
+    if (!gpa) gpa = sy_win_sym("GetProcAddress");
+    if (!ntdll || !gpa) return 0;
+    return sy_win_call4(gpa, ntdll, (unsigned long long)(uintptr_t)name, 0ULL, 0ULL);
+#else
+    (void)name;
+    return 0;
+#endif
+}
+
+/* A handle to the socket driver whose requests complete on PORT; 0 when the system refuses. */
+static unsigned long long sya_afd_open_os(unsigned long long port) {
+#if defined(_WIN32)
+    static const unsigned short name[] = { '\\','D','e','v','i','c','e','\\','A','f','d','\\','c','x','a','i','o', 0 };
+    unsigned char us[16], oa[48], iosb[16];
+    unsigned long long a[12], afd = 0, p;
+    unsigned long long fn_create = sya_nt_sym_os("NtCreateFile"), fn_port = sy_win_sym("CreateIoCompletionPort");
+    unsigned long long fn_modes = sy_win_sym("SetFileCompletionNotificationModes");
+    if (!fn_create || !fn_port) return 0;
+    memset(us, 0, sizeof us); memset(oa, 0, sizeof oa); memset(iosb, 0, sizeof iosb); memset(a, 0, sizeof a);
+    us[0] = 34; us[2] = 36;                       /* UNICODE_STRING: 17 characters, 18 with the end */
+    p = (unsigned long long)(uintptr_t)name; memcpy(us + 8, &p, 8);
+    oa[0] = 48;                                   /* OBJECT_ATTRIBUTES: its size, then the name at 16 */
+    p = (unsigned long long)(uintptr_t)us; memcpy(oa + 16, &p, 8);
+    a[0] = (unsigned long long)(uintptr_t)&afd; a[1] = 0x00100000ULL;   /* SYNCHRONIZE */
+    a[2] = (unsigned long long)(uintptr_t)oa; a[3] = (unsigned long long)(uintptr_t)iosb;
+    a[6] = 3ULL; a[7] = 1ULL;                     /* share read and write; FILE_OPEN */
+    if ((unsigned int)sy_win_hostcall12(fn_create, a, 11) != 0 || !afd) return 0;
+    if (!sy_win_call4(fn_port, afd, port, (unsigned long long)SYA_IOCP_KEY_AFD, 0ULL)) { sya_iocp_close_os(afd); return 0; }
+    if (fn_modes) (void)sy_win_call4(fn_modes, afd, 2ULL, 0ULL, 0ULL);   /* FILE_SKIP_SET_EVENT_ON_HANDLE */
+    return afd;
+#else
+    (void)port;
+    return 0;
+#endif
+}
+
+/* Ask the driver about Q's socket and the AFD events EV, without a time limit. The NTSTATUS of
+   the call: 0 or 0x103 (pending) mean a packet for Q will come to the port, anything else that
+   none will. */
+static unsigned int sya_afd_ask_os(unsigned long long afd, sya_req *q, unsigned int ev) {
+#if defined(_WIN32)
+    static unsigned long long fn;
+    unsigned long long a[12];
+    long long forever = 0x7fffffffffffffffLL;
+    if (!fn) fn = sya_nt_sym_os("NtDeviceIoControlFile");
+    if (!fn) return 0xC0000002U;
+    memset(q->iosb, 0, sizeof q->iosb); memset(q->info, 0, sizeof q->info); memset(a, 0, sizeof a);
+    memcpy(q->info, &forever, 8);
+    q->info[8] = 1;                               /* one handle, not exclusive */
+    memcpy(q->info + 16, &q->sock, 8);
+    memcpy(q->info + 24, &ev, 4);
+    a[0] = afd; a[3] = (unsigned long long)(uintptr_t)q;   /* ApcContext: comes back in the packet */
+    a[4] = (unsigned long long)(uintptr_t)q->iosb; a[5] = 0x00012024ULL;   /* IOCTL_AFD_POLL */
+    a[6] = (unsigned long long)(uintptr_t)q->info; a[7] = 32ULL;
+    a[8] = (unsigned long long)(uintptr_t)q->info; a[9] = 32ULL;
+    return (unsigned int)sy_win_hostcall12(fn, a, 10);
+#else
+    (void)afd; (void)q; (void)ev;
+    return 0xC0000002U;
+#endif
+}
+
+/* Cancel Q's request. Whether it was still waiting or had just ended, exactly one packet for
+   Q comes to the port. */
+static void sya_afd_cancel_os(unsigned long long afd, sya_req *q) {
+#if defined(_WIN32)
+    static unsigned long long fn;
+    unsigned char iosb[16];
+    if (!fn) fn = sya_nt_sym_os("NtCancelIoFileEx");
+    if (fn && afd) (void)sy_win_call4(fn, afd, (unsigned long long)(uintptr_t)q->iosb, (unsigned long long)(uintptr_t)iosb, 0ULL);
+#else
+    (void)afd; (void)q;
+#endif
+}
+
+static void sya_req_drop(sy_aio_t *L, sya_req *q) {
+    if (q->prev) q->prev->next = q->next; else L->reqs = q->next;
+    if (q->next) q->next->prev = q->prev;
+    free(q);
+}
+
+/* E leaves the loop or the port: its record is freed now, or by its packet when the system
+   still holds the request. */
+static void sya_iocp_detach(sy_aio_t *L, sya_fd *e) {
+    sya_req *q = e->req;
+    e->req = 0;
+    L->nreq -= 1;
+    q->fd = -1;
+    if (!q->flying) { sya_req_drop(L, q); return; }
+    if (!q->cancelled) { sya_afd_cancel_os(L->afd, q); q->cancelled = 1; }
+}
+
+static void sya_iocp_demote(sy_aio_t *L);
+
+/* Decide once how E is waited for: a socket gets a request record, anything else is asked
+   with sy_poll in slices. */
+static void sya_iocp_classify(sy_aio_t *L, sya_fd *e) {
+    unsigned long long sock = 0;
+    sya_req *q;
+    int rc;
+    if (e->req || (e->flags & SYA_F_SLICED)) return;
+    rc = syn_win_base_handle(e->fd, &sock);
+    if (rc == -ENOTSOCK) { e->flags |= SYA_F_SLICED; return; }
+    if (rc < 0) { sya_iocp_demote(L); return; }
+    q = (sya_req *)calloc(1, sizeof *q);
+    if (!q) return;
+    q->sock = sock;
+    q->fd = e->fd;
+    q->next = L->reqs;
+    if (L->reqs) L->reqs->prev = q;
+    L->reqs = q;
+    e->req = q;
+    L->nreq += 1;
+}
+
+static int sya_iocp_set(sy_aio_t *L, int fd, int want) {
+    sya_fd *e = sya_find(L, fd);
+    sya_req *q;
+    unsigned int ev, st;
+    if (!e) return 0;
+    if (!e->req) {
+        if (!want) return 0;
+        sya_iocp_classify(L, e);
+        if (L->backend != SY_AIO_BACKEND_IOCP || (e->flags & SYA_F_SLICED)) return 0;
+        if (!e->req) return -ENOMEM;
+    }
+    q = e->req;
+    if (q->flying) {
+        /* the cancelled request comes back as a packet; what is wanted then is asked for there */
+        if (q->asked != want && !q->cancelled) { sya_afd_cancel_os(L->afd, q); q->cancelled = 1; }
+        return 0;
+    }
+    if (!want) { q->sock = 0; return 0; }   /* idle: the socket may be closed unseen, so its handle is asked for again */
+    if (!q->sock) {
+        int rc = syn_win_base_handle(fd, &q->sock);
+        if (rc == -ENOTSOCK) {              /* closed meanwhile: sy_poll reports it as it does on the reference back end */
+            sya_iocp_detach(L, e);
+            e->flags |= SYA_F_SLICED;
+            return 0;
+        }
+        if (rc < 0) { q->sock = 0; sya_iocp_demote(L); return 0; }
+    }
+    ev = SYA_AFD_LOCAL_CLOSE | SYA_AFD_ABORT | SYA_AFD_CONNECT_FAIL;
+    if (want & SY_AIO_READ) ev |= SYA_AFD_RECEIVE | SYA_AFD_DISCONNECT | SYA_AFD_ACCEPT;
+    if (want & SY_AIO_WRITE) ev |= SYA_AFD_SEND;
+    st = (L->afd_knob == 2 && !L->afd_proven) ? 0xC0000010U : sya_afd_ask_os(L->afd, q, ev);
+    if (st != 0 && st != 0x103U) {
+        if (!L->afd_proven) { sya_iocp_demote(L); return 0; }   /* the driver never took a request here */
+        return st == 0xC0000008U ? -EBADF : -EIO;
+    }
+    L->afd_proven = 1;
+    q->flying = 1;
+    q->cancelled = 0;
+    q->asked = want;
+    L->nflying += 1;
+    return 0;
+}
+
+/* The packet of Q has been taken from the port, with the request's NTSTATUS. 1 when events
+   were handed out. */
+static int sya_iocp_done(sy_aio_t *L, sya_req *q, unsigned int status) {
+    sya_fd *e;
+    unsigned int n = 0, ev = 0;
+    int bits = 0, fd = q->fd;
+    q->flying = 0;
+    L->nflying -= 1;
+    if (fd < 0) { sya_req_drop(L, q); return 0; }
+    e = sya_find(L, fd);
+    if (!e || e->req != q) { sya_req_drop(L, q); return 0; }
+    e->reg = 0;                                   /* nothing is asked now: the flush asks again when something is wanted */
+    if (q->cancelled || status == 0xC0000120U) {
+        q->cancelled = 0;
+        if (!sya_want(e)) q->sock = 0;
+        (void)sya_mark(L, e);
+        return 0;
+    }
+    if (status == 0) {
+        memcpy(&n, q->info + 8, 4);
+        memcpy(&ev, q->info + 24, 4);
+        if (!n) ev = 0;
+    }
+    if (status != 0 || (ev & SYA_AFD_LOCAL_CLOSE)) {
+        q->sock = 0;
+        bits = SY_POLLNVAL;                       /* closed while it was waited for */
+    } else {
+        if (ev & (SYA_AFD_RECEIVE | SYA_AFD_ACCEPT | SYA_AFD_DISCONNECT)) bits |= SY_AIO_READ;   /* a peer that closed reads as end of data */
+        if (ev & SYA_AFD_SEND) bits |= SY_AIO_WRITE;
+        if (ev & SYA_AFD_ABORT) bits |= SY_AIO_READ | SY_AIO_ERR | SY_AIO_HUP;
+        if (ev & SYA_AFD_CONNECT_FAIL) bits |= SY_AIO_WRITE | SY_AIO_ERR;
+    }
+    if (!bits) { (void)sya_mark(L, e); return 0; }
+    sya_fd_run(L, fd, bits);
+    return 1;
+}
+
+/* Take packets until the system holds no request of the loop any more, for LIMIT_MS at most. */
+static void sya_iocp_reap(sy_aio_t *L, int limit_ms) {
+    sya_iocp_ent ent[64];
+    long long end = sya_now_us() + (long long)limit_ms * 1000;
+    while (L->nflying > 0) {
+        long long left = end - sya_now_us();
+        int i, n;
+        if (left <= 0) break;
+        n = sya_iocp_take_os(L->port, ent, 64, (unsigned int)((left + 999) / 1000));
+        if (n <= 0) break;
+        for (i = 0; i < n; i += 1)
+            if (ent[i].key == SYA_IOCP_KEY_AFD) (void)sya_iocp_done(L, (sya_req *)(uintptr_t)ent[i].ov, (unsigned int)ent[i].internal);
+            else if (ent[i].key == SYA_IOCP_KEY_JOB) L->kids_due = 1;
+    }
+}
+
+/* Give up the port's sockets: every request is cancelled and its packet awaited, so no record
+   is freed while the system can still write to it (one whose packet never came is left
+   allocated for good), then the handles are closed. */
+static void sya_iocp_quit(sy_aio_t *L) {
+    int i;
+    for (i = 0; i < L->fdcap; i += 1) {
+        sya_fd *e = &L->fds[i];
+        if (e->used != 1) continue;
+        if (e->req) sya_iocp_detach(L, e);
+        e->flags &= ~SYA_F_SLICED;
+    }
+    sya_iocp_reap(L, 2000);
+    { sya_req *q = L->reqs; while (q) { sya_req *nx = q->next; if (!q->flying) sya_req_drop(L, q); q = nx; } }
+    L->reqs = 0;
+    L->nflying = 0;
+    if (L->afd) sya_iocp_close_os(L->afd);
+    if (L->port) sya_iocp_close_os(L->port);
+    L->afd = 0;
+    L->port = 0;
+}
+
+/* The socket driver refused: the loop goes on as the reference back end. Children are asked
+   about on the clock again and a wake-up is the flag. */
+static void sya_iocp_demote(sy_aio_t *L) {
+    int i;
+    sya_iocp_quit(L);
+    for (i = 0; i < L->fdcap; i += 1)
+        if (L->fds[i].used == 1 && !(L->fds[i].flags & SYA_F_ALWAYS)) L->fds[i].reg = 0;
+    L->backend = SY_AIO_BACKEND_POLL;
+    L->kids_evented = 0;
+    L->resync = 1;
+    L->waking = 1;    /* the pass under way must not sleep on a list that is not built yet */
+}
+
+static int sya_poll_wait(sy_aio_t *L, long long us);
+
+static int sya_iocp_wait(sy_aio_t *L, long long us) {
+    sya_iocp_ent ent[64];
+    long long end = us < 0 ? -1 : sya_now_us() + us;
+    for (;;) {
+        long long left = end < 0 ? -1 : end - sya_now_us();
+        unsigned int ms;
+        int i, n, nfd = 0, r = 0;
+        if (end >= 0 && left < 0) left = 0;
+        for (i = 0; i < L->fdcap && !nfd; i += 1)
+            if (L->fds[i].used == 1 && L->fds[i].reg && !(L->fds[i].flags & SYA_F_ALWAYS) && !L->fds[i].req) nfd = 1;
+        if (nfd) {
+            r = sya_poll_wait(L, 0);
+            if (r < 0) return r;
+        }
+        if (r > 0 || left == 0) ms = 0;
+        else if (left < 0) ms = nfd ? (unsigned int)SYA_IOCP_SLICE_MS : 0xFFFFFFFFU;
+        else {
+            long long want = (left + 999) / 1000;
+            if (nfd && want > SYA_IOCP_SLICE_MS) want = SYA_IOCP_SLICE_MS;
+            ms = want > 0x7fffffffLL ? 0x7fffffffU : (unsigned int)want;
+        }
+        n = sya_iocp_take_os(L->port, ent, 64, ms);
+        if (n < 0) return n;
+        for (i = 0; i < n; i += 1)
+            if (ent[i].key == SYA_IOCP_KEY_WAKE) (void)__sync_val_compare_and_swap(&L->waking, 1, 0);
+            else if (ent[i].key == SYA_IOCP_KEY_JOB) L->kids_due = 1;   /* a process in a child's job ended, or began */
+            else if (ent[i].key == SYA_IOCP_KEY_AFD) (void)sya_iocp_done(L, (sya_req *)(uintptr_t)ent[i].ov, (unsigned int)ent[i].internal);
+        if (n > 0 || r > 0) return n + r;
+        if (end >= 0 && end - sya_now_us() <= 0) return 0;
+    }
 }
 
 static int sya_be_auto(void) {
@@ -748,6 +1183,7 @@ static int sya_be_set(sy_aio_t *L, int fd, int reg, int want) {
 #if defined(__APPLE__)
     if (L->backend == SY_AIO_BACKEND_KQUEUE) return sya_kq_set(L, fd, reg, want);
 #endif
+    if (L->backend == SY_AIO_BACKEND_IOCP) return sya_iocp_set(L, fd, want);
     (void)L; (void)fd; (void)reg; (void)want;
     return 0;
 }
@@ -759,6 +1195,7 @@ static int sya_be_wait(sy_aio_t *L, long long us) {
 #if defined(__APPLE__)
     if (L->backend == SY_AIO_BACKEND_KQUEUE) return sya_kq_wait(L, us);
 #endif
+    if (L->backend == SY_AIO_BACKEND_IOCP) return sya_iocp_wait(L, us);
     return sya_poll_wait(L, us);
 }
 
@@ -825,10 +1262,17 @@ static volatile int sya_sig_cnt[SYA_NSIG];
 static sy_aio_t *sya_sig_loop[SYA_NSIG];
 
 /* Make a pass that sleeps (or the next one) return. The one call that is safe from a signal
-   handler; from another thread once threads exist. */
+   handler; from another thread once threads exist. Limit: on Windows' reference back end the
+   wake-up is a flag that the next pass reads before it sleeps, so a wake from another thread
+   that comes while a pass already sleeps is not seen until that sleep ends. The
+   completion-port back end has no such limit (the wake-up is a packet). */
 void sy_aio_wake(sy_aio_t *L) {
     static const unsigned long long one = 1;
     if (!L) return;
+    if (L->port) {
+        if (__sync_val_compare_and_swap(&L->waking, 0, 1) == 0) sya_iocp_post_os(L->port, SYA_IOCP_KEY_WAKE);
+        return;
+    }
     if (L->wake_w < 0) { L->waking = 1; return; }                     /* no channel: the flag is the wake */
     if (__sync_val_compare_and_swap(&L->waking, 0, 1) != 0) return;   /* one byte in flight is enough */
     (void)sy_write(L->wake_w, &one, L->wake_r == L->wake_w ? 8 : 1);
@@ -913,7 +1357,9 @@ static void sya_kids_scan(sy_aio_t *L, long long now) {
 
 /* ---- the loop ---- */
 
-/* The back end in use: SY_AIO_BACKEND_POLL, _EPOLL or _KQUEUE; -EINVAL for a null loop. */
+/* The back end in use: SY_AIO_BACKEND_POLL, _EPOLL, _KQUEUE or _IOCP; -EINVAL for a null loop.
+   A loop on the completion port answers _POLL from the moment the system's socket driver
+   refused it and it went on as the reference back end. */
 int sy_aio_backend(const sy_aio_t *L) { return L ? L->backend : -EINVAL; }
 
 /* Make a loop into *OUT. BACKEND: SY_AIO_BACKEND_AUTO takes the system's own (epoll, kqueue),
@@ -926,7 +1372,8 @@ int sy_aio_new(sy_aio_t **out, int backend) {
     if (!out) return -EINVAL;
     *out = 0;
     if (backend == SY_AIO_BACKEND_AUTO) backend = sya_be_auto();
-    if (backend != SY_AIO_BACKEND_POLL && backend != SY_AIO_BACKEND_EPOLL && backend != SY_AIO_BACKEND_KQUEUE)
+    if (backend != SY_AIO_BACKEND_POLL && backend != SY_AIO_BACKEND_EPOLL && backend != SY_AIO_BACKEND_KQUEUE &&
+        backend != SY_AIO_BACKEND_IOCP)
         return -EINVAL;
     L = (sy_aio_t *)calloc(1, sizeof *L);
     if (!L) return -ENOMEM;
@@ -934,6 +1381,18 @@ int sy_aio_new(sy_aio_t **out, int backend) {
     L->kfd = -1;
     L->pwait2 = 1;
     L->extfree = -1;
+    L->wake_r = -1;
+    L->wake_w = -1;
+    if (backend == SY_AIO_BACKEND_IOCP) {
+        const char *knob = getenv("CX_AIO_AFD");   /* the switch for the undocumented call: "off", and "nopoll" for the tests */
+        L->afd_knob = !knob ? 0 : strcmp(knob, "off") == 0 ? 1 : strcmp(knob, "nopoll") == 0 ? 2 : 0;
+        L->port = sya_iocp_open_os();
+        if (!L->port) { free(L); return -ENOSYS; }
+        L->afd = L->afd_knob == 1 ? 0 : sya_afd_open_os(L->port);
+        if (!L->afd) { sya_iocp_close_os(L->port); free(L); return -ENOSYS; }
+        *out = L;   /* the port is its own wake-up: no pipe */
+        return 0;
+    }
     if (backend != SY_AIO_BACKEND_POLL) L->kfd = sya_be_open(backend);
     if (backend != SY_AIO_BACKEND_POLL && L->kfd == -ENOSYS && automatic) {
         /* the system's own back end is not there (a kernel or a user-mode runner without it):
@@ -947,8 +1406,6 @@ int sy_aio_new(sy_aio_t **out, int backend) {
         free(L);
         return rc;
     }
-    L->wake_r = -1;
-    L->wake_w = -1;
     if (!sya_wake_flag_os()) {
         int w[2], rc = sya_wake_open(w);
         sya_fd *e = rc == 0 ? sya_ent(L, w[0]) : 0;
@@ -984,6 +1441,7 @@ int sy_aio_free(sy_aio_t *L) {
     if (L->wake_r >= 0) (void)sy_close(L->wake_r);
     if (L->wake_w >= 0 && L->wake_w != L->wake_r) (void)sy_close(L->wake_w);
     if (L->kfd >= 0) (void)sy_close(L->kfd);
+    if (L->port) sya_iocp_quit(L);
     free(L->fds);
     free(L->pollbuf);
     free(L->dirty);
@@ -1042,7 +1500,7 @@ long sy_aio_step(sy_aio_t *L, long timeout_ms) {
     if (L->wake_r < 0 && L->waking) us = 0;      /* woken, and no channel would end the sleep */
     rc = sya_be_wait(L, us);
     if (rc < 0) return rc;
-    if (L->wake_r < 0) L->waking = 0;
+    if (L->wake_r < 0 && !L->port) L->waking = 0;
     sya_wake_drain(L);
     now = sya_now_us();
     if (L->sigs.head) sya_sig_harvest(L);
@@ -1382,7 +1840,8 @@ int sy_aio_signal(sy_aio_t *L, sy_aio_op_t *op, int sig, sy_aio_fn fn, void *ctx
 /* Wait for the child process PID to end and reap it. RES: its exit status as sy_wait gives it
    (the code, or 128 + the signal that ended it), or -errno (-ECHILD: not a child of this
    process, or reaped elsewhere). A child that has already ended is reported in the next pass.
-   Windows: RES is -ENOSYS until the IOCP back end brings child exit there (job object). */
+   Windows: PID is a child started with sy_proc_spawn; the completion-port back end hears of
+   its end through the child's job object, the reference back end asks every 20 ms. */
 int sy_aio_child(sy_aio_t *L, sy_aio_op_t *op, long pid, sy_aio_fn fn, void *ctx) {
     sya_op *o = sya_init(L, op, SYA_CHILD, -1, fn, ctx);
     long first;
@@ -1418,6 +1877,7 @@ int sy_aio_child(sy_aio_t *L, sy_aio_op_t *op, long pid, sy_aio_fn fn, void *ctx
         o->events = sya_proc_event_os(L, pid);   /* 1: the back end reports its end */
         o->state = SYA_INKIDS;
         sya_push(&L->kids, o);
+        if (o->events) L->kids_due = 1;          /* it may have ended before the back end was told */
         {
             long long due = sya_now_us() + (o->events ? 250000 : 20000);
             if (!L->kids.head->next || due < L->kids_next) L->kids_next = due;
@@ -1496,9 +1956,8 @@ int sy_aio_watch_mod(sy_aio_t *L, sy_aio_op_t *op, int events) {
 /* Take FD out of the loop without closing it: what is pending on it is cancelled (callbacks with
    -ECANCELED), the back end's registration is removed inside this call, while the descriptor is
    still open (a later close alone would not remove a duplicated descriptor from epoll), and the
-   loop forgets what it knows about it. The promise is "the loop has no operation on FD any
-   more", not that another loop can take it over: on the Windows completion back end a handle
-   stays tied to the first loop it was given to. 0, -EINVAL, or -EBUSY when a connect or a
+   loop forgets what it knows about it. The loop has no operation on FD any more, and another
+   loop can take FD over, on every back end. 0, -EINVAL, or -EBUSY when a connect or a
    child-exit watch owns FD. */
 int sy_aio_forget(sy_aio_t *L, int fd) {
     sya_fd *e;
