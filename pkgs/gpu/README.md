@@ -145,5 +145,16 @@ the device works on that memory itself (`gg_mem_inplace` is 1) and a job copies 
 D3D12 the memory is ordinary memory and each job still copies (its writable buffers cannot be
 mapped); on the CPU nothing is copied either way. Leave the memory alone while a job that uses
 it runs. check-kern prints both ways side by side: `CHECK_KERN mem n=... copy_ms=... mem_ms=...`.
+
+### Small jobs
+
+A device costs a fixed amount per job, so small jobs are faster on the CPU. `gg_small(&c, n)`
+keeps kernel jobs of fewer than `n` elements on the CPU (`gk_eval`) even when the context has a
+device; `gg_small(&c, 0)`, the state after `gg_open`, sends everything to the device.
+`GG_SMALL_DEFAULT` is 256: the CPU side is the interpreter `gk_eval`, about a microsecond per
+element for a kernel of forty operations on an Apple M4 Pro, and a device job there costs about
+0.2 ms before the first element, so the device wins from a few hundred elements. Against the
+same computation written in C the point is about 16 thousand elements with copied buffers;
+that comparison will matter once kernels can be compiled for the CPU as well.
 `--emit FILE` writes a module for `spirv-val`. To get a device on a Linux machine without a GPU,
 install Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu).
