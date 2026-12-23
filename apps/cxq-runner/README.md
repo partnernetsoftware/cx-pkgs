@@ -132,8 +132,8 @@ address. Other names that fail or leave the table are left out. The pairs travel
 `job/cmdline`; the macOS guest agent (`cxqjob-mac.cx`) appends them to `/etc/hosts` and proves one TCP connection to
 the first address on port 443 within 30 s (else `CXQ-RUNNER-ERROR step=net what=tcp 443 ...` and the guest halts).
 A name that is not in the list is resolved by the guest through the fence and fails visibly. The addresses are pinned
-for the job (at most the job timeout). `cxq-runner hosts --jitconfig-file F [--github-table T] [--dry-run]` is the
-read-only probe of the same logic (`--check-ip A.B.C.D` tells whether an address is in the table).
+for the job (at most the job timeout). `cxq-runner hosts (--jitconfig-file F | --fixed-only) [--github-table T] [--dry-run]` is the
+read-only probe of the same logic; it prints names and addresses only, never the config (`--fixed-only` needs no config at all: a JIT config holds runner credentials; `--check-ip A.B.C.D` tells whether an address is in the table).
 
 Fail fast: the console must show `CXQ-RUNNER-START` within `--start-timeout` seconds (default 900) and, once it did,
 the runner must be `online` at GitHub within `--connect-timeout` seconds (default 240; polled every 10 s). Otherwise
