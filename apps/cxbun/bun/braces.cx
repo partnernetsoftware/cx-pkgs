@@ -1,0 +1,766 @@
+/* cxbun braces (prefix bbr_): the brace expansion of Bun's shell, rewritten in cx.
+ *
+ * Follows Bun's src/shell_parser/braces.rs at the commit pinned in apps/cxbun/upstream.tsv:
+ * "a{b,c}d" becomes "abd" and "acd".  It is what Bun.$.braces answers, and what the shell
+ * does to a word before it runs a command.
+ *
+ * The rules, which are upstream's and not all of them bash's:
+ *   - a group needs a comma of its own to count: "{a}" and "{}" stay as they are, and so
+ *     does the outer pair of "{a{b,c}d}";
+ *   - a group that is never closed is text, and the commas of its own level with it, but a
+ *     closed group inside it still counts: "{a,{b,c},d" is "{a,b,d" and "{a,c,d";
+ *   - a backslash takes the next character as text and is itself dropped; one at the very end
+ *     is dropped alone;
+ *   - there are no sequences: "{1..3}" is text;
+ *   - a text without any group is answered as it was given, backslashes included
+ *     (bbr_expand_text; the rule is of upstream's JavaScript layer);
+ *   - more than BBR_MAX_EXPANSIONS answers, more than BBR_MAX_GROUPS groups, or (without a
+ *     group inside a group) more than 65,535 tokens are refused.
+ *
+ * Upstream reads the text as code points when it is not all ASCII and writes each one back
+ * as it read it.  The characters that mean something are ASCII, so here the text is read as
+ * bytes, which gives the same bytes for every well-formed text; a text that is not UTF-8
+ * goes through unchanged where upstream would not be given one.
+ *
+ * Upstream has two ways to expand and so has this: over the tokens when no group is inside
+ * another (bbr_flat), and over a tree otherwise (bbr_nested).  The tree's groups point back
+ * to where their parent goes on ("bubble up"), as upstream's do.
+ */
+#pragma cx module braces
+
+enum { BBR_OPEN = 0, BBR_COMMA = 1, BBR_TEXT = 2, BBR_CLOSE = 3, BBR_EOF = 4 };
+
+enum {
+    BBR_OK = 0,
+    BBR_NOMEM = -1,
+    BBR_UNEXPECTED = -2,        /* upstream's UnexpectedToken */
+    BBR_TOO_MANY_BRACES = -3,   /* upstream's TooManyBraces */
+    BBR_TOO_MANY = -4           /* more answers than BBR_MAX_EXPANSIONS */
+};
+
+enum { BBR_MAX_GROUPS = 256, BBR_MAX_EXPANSIONS = 65536, BBR_MAX_FLAT_TOKENS = 65535 };
+
+/* A token.  A text token's bytes are bytes[off .. off+len) of its list.  idx and end of an
+   open token are its variants in the table of bbr_flat, set only while that runs (there are
+   at most BBR_MAX_FLAT_TOKENS then).  24 bytes: the lexer reads over them again and again. */
+typedef struct { long off; long len; int tag; unsigned short idx; unsigned short end; } bbr_token;
+
+typedef struct {
+    bbr_token *t;
+    long n;
+    long cap;
+    char *bytes;
+    long bn;
+    long bcap;
+    int nested;     /* a group inside a group */
+    int oom;
+} bbr_tokens;
+
+/* A text being built. */
+typedef struct { char *p; long n; long cap; } bbr_str;
+
+/* The answers. */
+typedef struct { bbr_str *s; long n; int oom; } bbr_out;
+
+/* The tree: an atom is a text or an expansion (a list of variant groups); a group is a list
+   of atoms.  Lists are chained through next; -1 ends one. */
+typedef struct { int is_expansion; long off; long len; long first; long variants; long next; } bbr_atom;
+typedef struct { long first; long atoms; long next; int has_up; long up_group; long up_at; } bbr_group;
+typedef struct {
+    bbr_atom *a;
+    long an;
+    long acap;
+    bbr_group *g;
+    long gn;
+    long gcap;
+    long root;
+    int oom;
+} bbr_tree;
+
+void bbr_tokens_free(bbr_tokens *T) {
+    free(T->t);
+    free(T->bytes);
+    memset(T, 0, sizeof *T);
+}
+
+void bbr_out_free(bbr_out *o) {
+    long i;
+    for (i = 0; i < o->n; i = i + 1) free(o->s[i].p);
+    free(o->s);
+    memset(o, 0, sizeof *o);
+}
+
+void bbr_tree_free(bbr_tree *tr) {
+    free(tr->a);
+    free(tr->g);
+    memset(tr, 0, sizeof *tr);
+}
+
+/* 0, or -1 when memory ran out */
+int bbr_str_add(bbr_str *s, const char *p, long n) {
+    if (n <= 0) return 0;
+    if (s->n + n > s->cap) {
+        long cap = (s->n + n) * 2 + 16;
+        char *q = (char *)realloc(s->p, (unsigned long)cap);
+        if (!q) return -1;
+        s->p = q;
+        s->cap = cap;
+    }
+    memcpy(s->p + s->n, p, (unsigned long)n);
+    s->n = s->n + n;
+    return 0;
+}
+
+/* ---- the lexer ---- */
+
+static long bbr_bytes_room(bbr_tokens *T, long n) {
+    if (T->bn + n > T->bcap) {
+        long cap = (T->bn + n) * 2 + 64;
+        char *q = (char *)realloc(T->bytes, (unsigned long)cap);
+        if (!q) { T->oom = 1; return -1; }
+        T->bytes = q;
+        T->bcap = cap;
+    }
+    return 0;
+}
+
+static bbr_token *bbr_push(bbr_tokens *T, int tag) {
+    bbr_token *k;
+    if (T->n == T->cap) {
+        long cap = T->cap * 2 + 16;
+        bbr_token *q = (bbr_token *)realloc(T->t, (unsigned long)cap * sizeof(bbr_token));
+        if (!q) { T->oom = 1; return 0; }
+        T->t = q;
+        T->cap = cap;
+    }
+    k = &T->t[T->n];
+    T->n = T->n + 1;
+    k->tag = tag;
+    k->off = 0;
+    k->len = 0;
+    k->idx = 0;
+    k->end = 0;
+    return k;
+}
+
+/* A new text token of the bytes P[0..N). */
+static void bbr_push_text(bbr_tokens *T, const char *p, long n) {
+    bbr_token *k;
+    if (bbr_bytes_room(T, n) != 0) return;
+    k = bbr_push(T, BBR_TEXT);
+    if (!k) return;
+    k->off = T->bn;
+    k->len = n;
+    memcpy(T->bytes + T->bn, p, (unsigned long)n);
+    T->bn = T->bn + n;
+}
+
+/* upstream's append_char: onto the last token when that is a text, else a new text token */
+static void bbr_append(bbr_tokens *T, char c) {
+    bbr_token *k;
+    if (T->n == 0 || T->t[T->n - 1].tag != BBR_TEXT) { bbr_push_text(T, &c, 1); return; }
+    k = &T->t[T->n - 1];
+    if (k->off + k->len != T->bn) {
+        /* another text was made after it: move it to the end, where it can grow */
+        if (bbr_bytes_room(T, k->len + 1) != 0) return;
+        memmove(T->bytes + T->bn, T->bytes + k->off, (unsigned long)k->len);
+        k->off = T->bn;
+        T->bn = T->bn + k->len;
+    }
+    if (bbr_bytes_room(T, 1) != 0) return;
+    T->bytes[T->bn] = c;
+    T->bn = T->bn + 1;
+    k->len = k->len + 1;
+}
+
+/* upstream's replace_token_with_string: an open, comma or close token becomes its character */
+static void bbr_demote(bbr_tokens *T, long i) {
+    bbr_token *k = &T->t[i];
+    char c;
+    if (k->tag == BBR_OPEN) c = '{';
+    else if (k->tag == BBR_COMMA) c = ',';
+    else if (k->tag == BBR_CLOSE) c = '}';
+    else return;
+    if (bbr_bytes_room(T, 1) != 0) return;
+    k->tag = BBR_TEXT;
+    k->off = T->bn;
+    k->len = 1;
+    k->idx = 0;
+    k->end = 0;
+    T->bytes[T->bn] = c;
+    T->bn = T->bn + 1;
+}
+
+/* upstream's rollback_braces: the group opened at token START was never closed */
+static void bbr_rollback(bbr_tokens *T, long start) {
+    long braces = 0;
+    long i;
+    bbr_demote(T, start);
+    for (i = start + 1; i < T->n; i = i + 1) {
+        int tag = T->t[i].tag;
+        if (braces > 0) {
+            if (tag == BBR_OPEN) braces = braces + 1;
+            else if (tag == BBR_CLOSE) braces = braces - 1;
+            continue;
+        }
+        if (tag == BBR_OPEN) braces = braces + 1;
+        else if (tag == BBR_CLOSE || tag == BBR_COMMA) bbr_demote(T, i);
+    }
+}
+
+/* upstream's flatten_tokens: neighbouring texts become one, and nested is found out */
+static void bbr_flatten(bbr_tokens *T) {
+    bbr_tokens F;
+    long depth = 0;
+    long r;
+    memset(&F, 0, sizeof F);
+    for (r = 0; r < T->n && !F.oom; r = r + 1) {
+        bbr_token *k = &T->t[r];
+        if (k->tag == BBR_OPEN) {
+            depth = depth + 1;
+            if (depth > 1) F.nested = 1;
+        } else if (k->tag == BBR_CLOSE) {
+            depth = depth - 1;
+        }
+        if (k->tag == BBR_TEXT) {
+            if (F.n > 0 && F.t[F.n - 1].tag == BBR_TEXT) {
+                /* the last text of F is always at the end of its bytes */
+                if (bbr_bytes_room(&F, k->len) != 0) break;
+                memcpy(F.bytes + F.bn, T->bytes + k->off, (unsigned long)k->len);
+                F.bn = F.bn + k->len;
+                F.t[F.n - 1].len = F.t[F.n - 1].len + k->len;
+            } else {
+                bbr_push_text(&F, T->bytes + k->off, k->len);
+            }
+        } else {
+            bbr_push(&F, k->tag);
+        }
+    }
+    free(T->t);
+    free(T->bytes);
+    *T = F;
+}
+
+/* The tokens of SRC[0..N), ending with BBR_EOF.  BBR_OK or BBR_NOMEM; free with
+   bbr_tokens_free either way. */
+int bbr_tokenize(bbr_tokens *T, const char *src, long n) {
+    typedef struct { long tok; int has_comma; } bbr_open;
+    bbr_open *stack = 0;
+    long sn = 0;
+    long scap = 0;
+    long i = 0;
+    memset(T, 0, sizeof *T);
+    while (i < n && !T->oom) {
+        char c = src[i];
+        int escaped = 0;
+        if (c == '\\') {
+            if (i + 1 >= n) break;      /* a backslash at the very end ends the text */
+            c = src[i + 1];
+            escaped = 1;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+        if (!escaped) {
+            if (c == '{') {
+                if (sn == scap) {
+                    long cap = scap * 2 + 16;
+                    bbr_open *q = (bbr_open *)realloc(stack, (unsigned long)cap * sizeof(bbr_open));
+                    if (!q) { T->oom = 1; break; }
+                    stack = q;
+                    scap = cap;
+                }
+                stack[sn].tok = T->n;
+                stack[sn].has_comma = 0;
+                sn = sn + 1;
+                bbr_push(T, BBR_OPEN);
+                continue;
+            }
+            if (c == '}' && sn > 0) {
+                sn = sn - 1;
+                if (stack[sn].has_comma) {
+                    bbr_push(T, BBR_CLOSE);
+                } else {
+                    /* a group without a comma of its own is not a group */
+                    bbr_demote(T, stack[sn].tok);
+                    bbr_push_text(T, "}", 1);
+                }
+                continue;
+            }
+            if (c == ',' && sn > 0) {
+                stack[sn - 1].has_comma = 1;
+                bbr_push(T, BBR_COMMA);
+                continue;
+            }
+        }
+        bbr_append(T, c);
+    }
+    while (sn > 0 && !T->oom) {
+        sn = sn - 1;
+        bbr_rollback(T, stack[sn].tok);
+    }
+    free(stack);
+    if (!T->oom) bbr_flatten(T);
+    if (!T->oom) bbr_push(T, BBR_EOF);
+    return T->oom ? BBR_NOMEM : BBR_OK;
+}
+
+/* ---- how many answers ---- */
+
+static unsigned long bbr_sat_add(unsigned long a, unsigned long b) {
+    unsigned long s = a + b;
+    return s > 4294967295UL ? 4294967295UL : s;
+}
+
+static unsigned long bbr_sat_mul(unsigned long a, unsigned long b) {
+    /* both are below 2^32, so the product fits 64 bits */
+    unsigned long long p = (unsigned long long)a * (unsigned long long)b;
+    return p > 4294967295ULL ? 4294967295UL : (unsigned long)p;
+}
+
+/* upstream's calculate_expanded_amount: the number of answers, 0 when there is no group,
+   4294967295 when it is that or more; -1 when memory ran out */
+long long bbr_amount(const bbr_tokens *T) {
+    typedef struct { unsigned long product; unsigned long sum; } bbr_level;
+    bbr_level *stack = 0;
+    long sn = 0;
+    long scap = 0;
+    unsigned long count = 0;
+    long i;
+    for (i = 0; i < T->n; i = i + 1) {
+        int tag = T->t[i].tag;
+        if (tag == BBR_OPEN) {
+            if (sn == scap) {
+                long cap = scap * 2 + 16;
+                bbr_level *q = (bbr_level *)realloc(stack, (unsigned long)cap * sizeof(bbr_level));
+                if (!q) { free(stack); return -1; }
+                stack = q;
+                scap = cap;
+            }
+            stack[sn].product = 1;
+            stack[sn].sum = 0;
+            sn = sn + 1;
+        } else if (tag == BBR_COMMA && sn > 0) {
+            stack[sn - 1].sum = bbr_sat_add(stack[sn - 1].sum, stack[sn - 1].product);
+            stack[sn - 1].product = 1;
+        } else if (tag == BBR_CLOSE && sn > 0) {
+            unsigned long total;
+            sn = sn - 1;
+            total = bbr_sat_add(stack[sn].sum, stack[sn].product);
+            if (sn > 0) stack[sn - 1].product = bbr_sat_mul(stack[sn - 1].product, total);
+            else if (count == 0) count = total;
+            else count = bbr_sat_mul(count, total);
+        }
+    }
+    free(stack);
+    return (long long)count;
+}
+
+static int bbr_group_count_ok(const bbr_tokens *T) {
+    long opens = 0;
+    long i;
+    for (i = 0; i < T->n; i = i + 1) if (T->t[i].tag == BBR_OPEN) opens = opens + 1;
+    return opens <= BBR_MAX_GROUPS;
+}
+
+/* ---- the tree ---- */
+
+static long bbr_new_atom(bbr_tree *tr) {
+    bbr_atom *a;
+    if (tr->an == tr->acap) {
+        long cap = tr->acap * 2 + 32;
+        bbr_atom *q = (bbr_atom *)realloc(tr->a, (unsigned long)cap * sizeof(bbr_atom));
+        if (!q) { tr->oom = 1; return -1; }
+        tr->a = q;
+        tr->acap = cap;
+    }
+    a = &tr->a[tr->an];
+    memset(a, 0, sizeof *a);
+    a->first = -1;
+    a->next = -1;
+    tr->an = tr->an + 1;
+    return tr->an - 1;
+}
+
+static long bbr_new_group(bbr_tree *tr) {
+    bbr_group *g;
+    if (tr->gn == tr->gcap) {
+        long cap = tr->gcap * 2 + 32;
+        bbr_group *q = (bbr_group *)realloc(tr->g, (unsigned long)cap * sizeof(bbr_group));
+        if (!q) { tr->oom = 1; return -1; }
+        tr->g = q;
+        tr->gcap = cap;
+    }
+    g = &tr->g[tr->gn];
+    memset(g, 0, sizeof *g);
+    g->first = -1;
+    g->next = -1;
+    g->up_group = -1;
+    g->up_at = -1;
+    tr->gn = tr->gn + 1;
+    return tr->gn - 1;
+}
+
+typedef struct { const bbr_tokens *T; bbr_tree *tr; long cur; int err; } bbr_parser;
+
+static long bbr_parse_atom(bbr_parser *p);
+
+/* Adds atom A to the end of group G, whose last atom is *LAST. */
+static void bbr_group_add(bbr_tree *tr, long g, long *last, long a) {
+    if (*last < 0) tr->g[g].first = a;
+    else tr->a[*last].next = a;
+    *last = a;
+    tr->g[g].atoms = tr->g[g].atoms + 1;
+}
+
+/* upstream's parse_expansion: the open token has been taken; the atom of the expansion, or -1 */
+static long bbr_parse_expansion(bbr_parser *p) {
+    long e = bbr_new_atom(p->tr);
+    long last_variant = -1;
+    if (e < 0) return -1;
+    p->tr->a[e].is_expansion = 1;
+    for (;;) {
+        long g = bbr_new_group(p->tr);
+        long last = -1;
+        int close = 0;
+        if (g < 0) return -1;
+        if (last_variant < 0) p->tr->a[e].first = g;
+        else p->tr->g[last_variant].next = g;
+        last_variant = g;
+        p->tr->a[e].variants = p->tr->a[e].variants + 1;
+        for (;;) {
+            int tag = p->T->t[p->cur].tag;
+            long a;
+            if (tag == BBR_CLOSE) { p->cur = p->cur + 1; close = 1; break; }
+            if (tag == BBR_EOF) { close = 1; break; }
+            if (tag == BBR_COMMA) { p->cur = p->cur + 1; break; }
+            a = bbr_parse_atom(p);
+            if (a < 0) return -1;
+            bbr_group_add(p->tr, g, &last, a);
+        }
+        if (close) break;
+    }
+    return e;
+}
+
+/* upstream's parse_atom, where the token is not the end: the atom, or -1 with p->err or oom */
+static long bbr_parse_atom(bbr_parser *p) {
+    const bbr_token *k = &p->T->t[p->cur];
+    long a;
+    p->cur = p->cur + 1;
+    if (k->tag == BBR_OPEN) return bbr_parse_expansion(p);
+    if (k->tag == BBR_TEXT) {
+        a = bbr_new_atom(p->tr);
+        if (a < 0) return -1;
+        p->tr->a[a].off = k->off;
+        p->tr->a[a].len = k->len;
+        return a;
+    }
+    p->err = BBR_UNEXPECTED;
+    return -1;
+}
+
+/* upstream's Parser::parse: the tree of the tokens.  BBR_OK, BBR_NOMEM, BBR_UNEXPECTED or
+   BBR_TOO_MANY_BRACES; free with bbr_tree_free either way. */
+int bbr_parse(const bbr_tokens *T, bbr_tree *tr) {
+    bbr_parser p;
+    long last = -1;
+    memset(tr, 0, sizeof *tr);
+    tr->root = -1;
+    if (!bbr_group_count_ok(T)) return BBR_TOO_MANY_BRACES;
+    p.T = T;
+    p.tr = tr;
+    p.cur = 0;
+    p.err = 0;
+    tr->root = bbr_new_group(tr);
+    if (tr->root < 0) return BBR_NOMEM;
+    while (T->t[p.cur].tag != BBR_EOF) {
+        long a = bbr_parse_atom(&p);
+        if (a < 0) return tr->oom ? BBR_NOMEM : p.err;
+        bbr_group_add(tr, tr->root, &last, a);
+    }
+    return BBR_OK;
+}
+
+/* ---- expanding ---- */
+
+typedef struct {
+    const bbr_tokens *T;
+    const bbr_tree *tr;
+    bbr_out *out;
+    long counter;       /* the next answer not yet begun */
+    const unsigned *table;      /* pairs: first token and token after the last, per variant */
+} bbr_run;
+
+static void bbr_out_add(bbr_run *x, long key, const char *p, long n) {
+    if (x->out->oom) return;
+    if (bbr_str_add(&x->out->s[key], p, n) != 0) x->out->oom = 1;
+}
+
+/* A new answer that begins with the first LENGTH bytes of answer KEY; its place, or -1. */
+static long bbr_out_fork(bbr_run *x, long key, long length) {
+    long nk = x->counter;
+    if (nk >= x->out->n) { x->out->oom = 1; return -1; }
+    x->counter = nk + 1;
+    bbr_out_add(x, nk, x->out->s[key].p, length);
+    return nk;
+}
+
+/* upstream's expand_nested: group G from its atom AT on (-1: from its end) into answer KEY */
+static void bbr_nested(bbr_run *x, long g, long at, long key) {
+    const bbr_tree *tr = x->tr;
+    long a;
+    for (a = at; a >= 0; a = tr->a[a].next) {
+        const bbr_atom *atom = &tr->a[a];
+        long length;
+        long v;
+        long j = 0;
+        if (!atom->is_expansion) {
+            bbr_out_add(x, key, x->T->bytes + atom->off, atom->len);
+            continue;
+        }
+        length = x->out->s[key].n;
+        for (v = atom->first; v >= 0; v = tr->g[v].next) {
+            long nk = key;
+            tr->g[v].has_up = 1;
+            tr->g[v].up_group = g;
+            tr->g[v].up_at = atom->next;
+            if (j > 0) nk = bbr_out_fork(x, key, length);
+            if (nk < 0 || x->out->oom) return;
+            bbr_nested(x, v, tr->g[v].first, nk);
+            j = j + 1;
+        }
+        return;
+    }
+    /* after this group, its parent goes on */
+    if (tr->g[g].has_up) bbr_nested(x, tr->g[g].up_group, tr->g[g].up_at, key);
+}
+
+/* upstream's expand_flat: tokens START to END into answer KEY; for tokens without a group
+   inside a group */
+static void bbr_flat(bbr_run *x, long key, long start, long end) {
+    const bbr_tokens *T = x->T;
+    long i;
+    if (start >= T->n || end > T->n) return;
+    for (i = start; i < end; i = i + 1) {
+        const bbr_token *k = &T->t[i];
+        if (k->tag == BBR_TEXT) {
+            bbr_out_add(x, key, T->bytes + k->off, k->len);
+        } else if (k->tag == BBR_OPEN) {
+            long skip = (long)x->table[2 * ((long)k->end - 1) + 1];
+            long length = x->out->s[key].n;
+            unsigned v;
+            for (v = k->idx; v < k->end; v = v + 1) {
+                long nk = key;
+                if (v > k->idx) nk = bbr_out_fork(x, key, length);
+                if (nk < 0 || x->out->oom) return;
+                bbr_flat(x, nk, (long)x->table[2 * v], (long)x->table[2 * v + 1]);
+                bbr_flat(x, nk, skip, end);
+            }
+            return;
+        }
+    }
+}
+
+/* upstream's build_expansion_table: the variants of every group, and where each open token
+   finds its own.  The table (free it), or 0 with *RC. */
+static unsigned *bbr_table(bbr_tokens *T, int *rc) {
+    typedef struct { long tok; long prev_end; } bbr_state;
+    bbr_state *stack = 0;
+    unsigned *table = 0;
+    long sn = 0;
+    long tn = 0;
+    long i;
+    *rc = BBR_OK;
+    if (T->n > BBR_MAX_FLAT_TOKENS) { *rc = BBR_UNEXPECTED; return 0; }
+    /* a variant per comma and per close, and no group is inside another */
+    table = (unsigned *)malloc((unsigned long)(T->n + 1) * 2 * sizeof(unsigned));
+    stack = (bbr_state *)malloc((unsigned long)(T->n + 1) * sizeof(bbr_state));
+    if (!table || !stack) { free(table); free(stack); *rc = BBR_NOMEM; return 0; }
+    for (i = 0; i < T->n; i = i + 1) {
+        bbr_token *k = &T->t[i];
+        if (k->tag == BBR_OPEN) {
+            k->idx = (unsigned short)tn;
+            stack[sn].tok = i;
+            stack[sn].prev_end = i;
+            sn = sn + 1;
+        } else if (k->tag == BBR_CLOSE && sn > 0) {
+            sn = sn - 1;
+            table[2 * tn] = (unsigned)(stack[sn].prev_end + 1);
+            table[2 * tn + 1] = (unsigned)i;
+            tn = tn + 1;
+            T->t[stack[sn].tok].end = (unsigned short)tn;
+        } else if (k->tag == BBR_COMMA && sn > 0) {
+            table[2 * tn] = (unsigned)(stack[sn - 1].prev_end + 1);
+            table[2 * tn + 1] = (unsigned)i;
+            tn = tn + 1;
+            stack[sn - 1].prev_end = i;
+        }
+    }
+    free(stack);
+    return table;
+}
+
+/* upstream's expand: the COUNT answers of the tokens, where COUNT is bbr_amount's and at
+   least 1.  BBR_OK, BBR_NOMEM, BBR_UNEXPECTED or BBR_TOO_MANY_BRACES; free OUT with
+   bbr_out_free either way. */
+int bbr_expand(bbr_tokens *T, long count, bbr_out *out) {
+    bbr_run x;
+    bbr_tree tr;
+    unsigned *table;
+    int rc = BBR_OK;
+    memset(out, 0, sizeof *out);
+    if (!bbr_group_count_ok(T)) return BBR_TOO_MANY_BRACES;
+    out->s = (bbr_str *)calloc((unsigned long)count, sizeof(bbr_str));
+    if (!out->s) return BBR_NOMEM;
+    out->n = count;
+    memset(&x, 0, sizeof x);
+    x.T = T;
+    x.out = out;
+    x.counter = 1;
+    if (!T->nested) {
+        table = bbr_table(T, &rc);
+        if (!table) return rc;
+        x.table = table;
+        bbr_flat(&x, 0, 0, T->n);
+        free(table);
+        return out->oom ? BBR_NOMEM : BBR_OK;
+    }
+    rc = bbr_parse(T, &tr);
+    if (rc == BBR_OK) {
+        x.tr = &tr;
+        bbr_nested(&x, tr.root, tr.g[tr.root].first, 0);
+        if (out->oom) rc = BBR_NOMEM;
+    }
+    bbr_tree_free(&tr);
+    return rc;
+}
+
+/* What Bun.$.braces(TEXT) answers: the text itself when it has no group, else its
+   expansions.  BBR_TOO_MANY with *AMOUNT when there would be more than BBR_MAX_EXPANSIONS
+   (*AMOUNT is 4294967295 for that or more); the other results are bbr_expand's.  Free OUT
+   with bbr_out_free either way. */
+int bbr_expand_text(const char *src, long n, bbr_out *out, long long *amount) {
+    bbr_tokens T;
+    long long count;
+    int rc;
+    memset(out, 0, sizeof *out);
+    *amount = 0;
+    rc = bbr_tokenize(&T, src, n);
+    if (rc != BBR_OK) { bbr_tokens_free(&T); return rc; }
+    count = bbr_amount(&T);
+    if (count < 0) { bbr_tokens_free(&T); return BBR_NOMEM; }
+    *amount = count;
+    if (count == 0) {
+        bbr_tokens_free(&T);
+        out->s = (bbr_str *)calloc(1, sizeof(bbr_str));
+        if (!out->s) return BBR_NOMEM;
+        out->n = 1;
+        return bbr_str_add(&out->s[0], src, n) != 0 ? BBR_NOMEM : BBR_OK;
+    }
+    if (count > BBR_MAX_EXPANSIONS) { bbr_tokens_free(&T); return BBR_TOO_MANY; }
+    rc = bbr_expand(&T, (long)count, out);
+    bbr_tokens_free(&T);
+    return rc;
+}
+
+/* Upstream's name of an error of the parser, as its messages spell it. */
+const char *bbr_error_name(int rc) {
+    if (rc == BBR_UNEXPECTED) return "UnexpectedToken";
+    if (rc == BBR_TOO_MANY_BRACES) return "TooManyBraces";
+    if (rc == BBR_NOMEM) return "OutOfMemory";
+    return "";
+}
+
+/* ---- the two views for debugging: Bun.$.braces(TEXT, { tokenize: true }) and { parse: true } ---- */
+
+static int bbr_json_text(bbr_str *o, const char *s, long n) {
+    static const char hex[] = "0123456789abcdef";
+    long i;
+    long run = 0;
+    int bad = bbr_str_add(o, "\"", 1);
+    for (i = 0; i < n; i = i + 1) {
+        unsigned char c = (unsigned char)s[i];
+        char u[8];
+        long un = 2;
+        u[0] = '\\';
+        if (c == '"') u[1] = '"';
+        else if (c == '\\') u[1] = '\\';
+        else if (c == '\b') u[1] = 'b';
+        else if (c == '\f') u[1] = 'f';
+        else if (c == '\n') u[1] = 'n';
+        else if (c == '\r') u[1] = 'r';
+        else if (c == '\t') u[1] = 't';
+        else if (c < 0x20) {
+            u[1] = 'u'; u[2] = '0'; u[3] = '0'; u[4] = hex[c >> 4]; u[5] = hex[c & 15];
+            un = 6;
+        } else continue;
+        bad = bad | bbr_str_add(o, s + run, i - run) | bbr_str_add(o, u, un);
+        run = i + 1;
+    }
+    bad = bad | bbr_str_add(o, s + run, n - run) | bbr_str_add(o, "\"", 1);
+    return bad;
+}
+
+static int bbr_json_lit(bbr_str *o, const char *s) { return bbr_str_add(o, s, (long)strlen(s)); }
+
+/* upstream's tokens_to_json.  0, or -1 when memory ran out. */
+int bbr_tokens_json(const bbr_tokens *T, bbr_str *o) {
+    long i;
+    int bad = bbr_json_lit(o, "[");
+    for (i = 0; i < T->n; i = i + 1) {
+        const bbr_token *k = &T->t[i];
+        char num[64];
+        if (i > 0) bad = bad | bbr_json_lit(o, ",");
+        if (k->tag == BBR_OPEN) {
+            snprintf(num, sizeof num, "{\"open\":{\"idx\":%u,\"end\":%u}}", (unsigned)k->idx, (unsigned)k->end);
+            bad = bad | bbr_json_lit(o, num);
+        } else if (k->tag == BBR_COMMA) bad = bad | bbr_json_lit(o, "\"comma\"");
+        else if (k->tag == BBR_CLOSE) bad = bad | bbr_json_lit(o, "\"close\"");
+        else if (k->tag == BBR_EOF) bad = bad | bbr_json_lit(o, "\"eof\"");
+        else {
+            bad = bad | bbr_json_lit(o, "{\"text\":") | bbr_json_text(o, T->bytes + k->off, k->len) | bbr_json_lit(o, "}");
+        }
+    }
+    return (bad | bbr_json_lit(o, "]")) ? -1 : 0;
+}
+
+static int bbr_group_json(const bbr_tokens *T, const bbr_tree *tr, long g, bbr_str *o);
+
+static int bbr_atom_json(const bbr_tokens *T, const bbr_tree *tr, long a, bbr_str *o) {
+    const bbr_atom *atom = &tr->a[a];
+    int bad;
+    long v;
+    if (!atom->is_expansion) {
+        return bbr_json_lit(o, "{\"text\":") | bbr_json_text(o, T->bytes + atom->off, atom->len) | bbr_json_lit(o, "}");
+    }
+    bad = bbr_json_lit(o, "{\"expansion\":{\"variants\":[");
+    for (v = atom->first; v >= 0; v = tr->g[v].next) {
+        if (v != atom->first) bad = bad | bbr_json_lit(o, ",");
+        bad = bad | bbr_group_json(T, tr, v, o);
+    }
+    return bad | bbr_json_lit(o, "]}}");
+}
+
+static int bbr_group_json(const bbr_tokens *T, const bbr_tree *tr, long g, bbr_str *o) {
+    const bbr_group *grp = &tr->g[g];
+    /* a tree that has not been expanded points nowhere yet, and that is the only tree shown */
+    int bad = bbr_json_lit(o, "{\"bubble_up\":null,\"bubble_up_next\":null,\"atoms\":");
+    long a;
+    if (grp->atoms == 1) {
+        bad = bad | bbr_json_lit(o, "{\"single\":") | bbr_atom_json(T, tr, grp->first, o) | bbr_json_lit(o, "}");
+    } else {
+        bad = bad | bbr_json_lit(o, "{\"many\":[");
+        for (a = grp->first; a >= 0; a = tr->a[a].next) {
+            if (a != grp->first) bad = bad | bbr_json_lit(o, ",");
+            bad = bad | bbr_atom_json(T, tr, a, o);
+        }
+        bad = bad | bbr_json_lit(o, "]}");
+    }
+    return bad | bbr_json_lit(o, "}");
+}
+
+/* upstream's ast_to_json for the tree of bbr_parse.  0, or -1 when memory ran out. */
+int bbr_tree_json(const bbr_tokens *T, const bbr_tree *tr, bbr_str *o) {
+    return bbr_group_json(T, tr, tr->root, o) ? -1 : 0;
+}

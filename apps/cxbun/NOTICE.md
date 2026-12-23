@@ -76,6 +76,10 @@ and the patch format, are those of the package `diff` 9.0.0 named above.
 `tests/vectors/diff-compare*.txt` and `diff-far-compare*.txt` hold generated inputs and the
 answers of Bun 1.5.0; `diff-long.want.txt` holds lengths and hashes of such answers.
 
+`bun/braces.cx` is derived from `src/shell_parser/braces.rs`.
+`tests/vectors/braces.vectors.tsv` is derived from `test/js/bun/shell/brace.test.ts`;
+`tests/vectors/braces-compare*.txt` holds generated inputs and the answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.

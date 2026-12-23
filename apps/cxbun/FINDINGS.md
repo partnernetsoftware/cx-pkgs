@@ -14,7 +14,7 @@ ratios, not as exact figures.
 | | Finding | Size |
 | --- | --- | --- |
 | F1 | Small `static` helpers are called, never inlined, and a call costs more than under `gcc -O0` | 10.7x `gcc -O2`, 2.6x `gcc -O0` |
-| F2 | A byte scan loop is slow on the default backend; Tape is 1.5 to 2 times faster on the same loop | about 5x `gcc -O2` default, 2.4x to 3.4x Tape |
+| F2 | A byte scan loop is slow on the default backend; Tape is 1.5 to 2 times faster on the same loop. A loop over an array of structs with a counter (sixteenth part) is slow on both | about 5x `gcc -O2` default, 2.4x to 3.4x Tape; structs: 4.3x and 3.6x, and 1.4x and 1.2x `gcc -O0` |
 | F3 | Clearing and copying a 56-byte struct through pointers | 2.2x `gcc -O0` |
 | F4 | No 128-bit integer on either backend | refused |
 | F5 | A test in `tests/` cannot import the module beside the app's `main`; a local `cxroot.tsv` hides std, and the message points the wrong way | layout |
@@ -471,6 +471,64 @@ reach this search, 10 to 30 MB of answers a run, compared byte for byte). What c
 - Nothing was refused by either backend, on any of the six targets, at the floor compiler
   or the current one, once the constants were enums.
 
+The sixteenth part is the brace expansion of Bun's shell, `src/shell_parser/braces.rs`
+(1,100 lines of Rust, 770 of cx in `bun/braces.cx`): a lexer that takes back the groups
+that turn out not to be groups, a count of the answers, and two ways to make them, over
+the tokens and over a tree. It is the first half of `shell_parser`; the shell's own lexer
+and parser are the second, and the released Bun does not let a program call them, so they
+will be checked against upstream's tests alone.
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- | --- |
+| 16 groups side by side, 65,536 words, 20 times | 0.14 s | 0.14 s | 0.14 s | 0.10 s | 0.20 s |
+| 8 groups of two groups, 65,536 words, 20 times | 0.14 s | 0.14 s | 0.13 s | 0.09 s | 0.16 s |
+| 20,000 groups, 10,000 never closed, once | 1.10 s | 1.03 to 1.07 s | 0.75 s | 0.40 to 0.42 s | 0.40 s |
+
+    cx build apps/cxbun/bench-braces.cx -o b && time ./b 20 flat     # or nested, or open
+
+The first two rows are the best cx has looked in this list: level with unoptimized C, 1.4
+times optimized C, and ahead of Bun, whose time includes making 65,536 JavaScript strings
+each round. The work there is 65,536 small blocks that grow once or twice and a copy of a
+few bytes into each, so it is the libc that is measured, and at this size `malloc`,
+`realloc` and `free` hold up (F8 and F12 are about larger blocks and about many more calls).
+
+The third row is F2 in another shape, and the one place where this part is slow. Upstream's
+lexer, when a group is never closed, walks every token after it to turn the commas of its
+level back into text, once for each such group; the port does the same, so the two do the
+same 400 million steps of a loop of eight lines that reads one field of a 24-byte struct
+and keeps a count. Optimized C and Bun take the same time for it, cx 2.7 times that and 1.45
+times unoptimized C. `bench/structscan.cx` is that loop alone (600 million steps):
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `T->t[i].tag` read through the struct | 1.71 s | 1.45 s | 1.20 to 1.25 s | 0.40 s |
+| array and length copied into locals first | 1.62 to 1.68 s | 1.34 s | 1.19 s | 0.58 s |
+
+    cx build apps/cxbun/bench/structscan.cx -o structscan && time ./structscan 10000 60000     # a fourth argument: the locals
+
+There is no call in it, no library and no byte load, so nothing of F1, F12 or the byte
+half of F2 is in these numbers: it is what a counter, an index and a compare-and-branch
+cost when each lives in memory. Copying the pointer and the length into locals by hand
+changes nothing under cx, as it changes nothing under `gcc -O0`.
+
+What else cx showed:
+
+- The port gave Bun's answers from its first build, the third part in a row to do so, on
+  520,000 random texts (both backends, the floor compiler and the current one). The code is
+  arrays of small structs, indexes instead of pointers into them, and recursion a few
+  hundred frames deep; none of it met a limit of the compiler on any of the six targets.
+- F6 again, and this time it made the port shorter than the original: upstream needs a
+  `Cell` and lifetimes for a tree whose groups point back at their parents, and two
+  encodings of the text because a Rust iterator over code points cannot share a type with
+  one over bytes. In cx the tree is two arrays with indexes and the text is bytes.
+- F5 again: `tools/extract-braces-vectors.cx` carries the sixth copy of a reader of
+  JavaScript string literals, and `tools/gen-braces-cases.cx` the seventh copy of the same
+  random number generator and text buffer, because tools cannot share a module either.
+- A small one, not sent anywhere: a 16-bit member read into `%u` needs a cast in cx as in
+  C, and cx says nothing when it is left out; the output was right on x86_64 because of
+  how the value happened to be widened. `gcc -Wformat` does not warn here either, since
+  the promotion makes it an `int`, so this is C being C and not a finding.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -511,6 +569,27 @@ static int all_ascii(const char *s, long n) { long i;
 The default backend is slower than unoptimized gcc on the most common loop in any parser. Tape
 is 1.5 to 2 times faster than the default backend on it, so the two backends differ in something basic
 here (the load, the compare or the loop counter), which should make the cause easy to find.
+
+A second loop, from the sixteenth part (`apps/cxbun/bench/structscan.cx`): no bytes and no
+call, one `int` member of a 24-byte struct read in each step, a counter and two branches.
+
+```c
+for (i = start + 1; i < T->n; i = i + 1) {
+    int tag = T->t[i].tag;
+    if (braces > 0) { if (tag == 0) braces = braces + 1; else if (tag == 3) braces = braces - 1; continue; }
+    if (tag == 0) braces = braces + 1; else if (tag == 3 || tag == 1) changed = changed + 1;
+}
+```
+
+600 million steps:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- |
+| 1.71 s | 1.45 s | 1.20 to 1.25 s | 0.40 s |
+
+Here Tape is ahead by a sixth, not by half, and both backends are behind unoptimized gcc: 2.8
+and 2.4 ns a step against 2.0. So the byte load is not all of it; a step that only keeps
+an index, a counter and a flag in memory already costs more than it does under `gcc -O0`.
 
 ## F3. Struct clear and copy
 
