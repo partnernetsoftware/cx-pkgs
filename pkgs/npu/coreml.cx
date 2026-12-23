@@ -1,0 +1,272 @@
+#pragma cx module coreml
+#pragma cx use sys.dlcall
+/* pkgs/npu/coreml.cx -- run a model through Core ML, the macOS model runtime, pure .cx.
+ *
+ * Core ML is the system's way to the Apple Neural Engine (the NPU of Apple silicon): a program
+ * hands it a model file and says which kinds of processor it may use, and Core ML decides where
+ * each layer runs. There is no interface that runs arbitrary code on the Neural Engine, so this
+ * module is a model runner and nothing more.
+ *
+ * CoreML.framework, Foundation and the Objective-C runtime are loaded at run time through
+ * sys.dlcall; every call is an objc_msgSend with integer and pointer arguments. The model
+ * arrives as a `.mlmodel` file (npu.mlw writes one); Core ML compiles it itself, so no converter
+ * and no SDK is involved. On every other system cm_open returns -ENOENT.
+ *
+ *   cm_open(&c)                                  0, -ENOENT (not macOS, or no Core ML)
+ *   cm_devices(&c)                               CM_HAS_* bits: what Core ML says this machine has
+ *   cm_load(&c, &m, "/path/net.mlmodel", units)  compile and load; units is CM_UNITS_*
+ *   cm_predict(&c, &m, "x", in, n_in, "y", out, n_out)
+ *                                                one prediction: float32 array in, floats out
+ *   cm_unload(&c, &m), cm_close(&c)
+ *
+ * `units` is a permission, not an order: with CM_UNITS_CPU_NPU Core ML may still run a small
+ * model, or single layers, on the CPU. cm_devices says whether the machine has a Neural Engine
+ * at all; which processor a given prediction used is not reported by these calls.
+ *
+ * Results are 0 or -errno; the system's own error text is at cm_error. One context serves one
+ * thread. */
+
+typedef unsigned long long cm_u64;
+
+enum { CM_UNITS_CPU = 0, CM_UNITS_CPU_GPU = 1, CM_UNITS_ALL = 2, CM_UNITS_CPU_NPU = 3 };
+enum { CM_HAS_CPU = 1, CM_HAS_GPU = 2, CM_HAS_NPU = 4, CM_HAS_UNKNOWN = 8 };
+
+/* MLMultiArrayDataType */
+enum { CM_T_F16 = 65552, CM_T_F32 = 65568, CM_T_F64 = 65600, CM_T_I32 = 131104 };
+
+typedef struct cm_ctx {
+    void *objc, *foundation, *coreml;
+    void *msg;              /* objc_msgSend */
+    void *sel_reg;          /* sel_registerName */
+    void *get_class;        /* objc_getClass */
+    void *class_name;       /* object_getClassName */
+    void *pool_push, *pool_pop;
+    char err[512];
+} cm_ctx;
+
+typedef struct cm_model {
+    void *model;            /* MLModel, retained */
+    int units;
+} cm_model;
+
+typedef long (*cm_fn8)(cm_u64, cm_u64, cm_u64, cm_u64, cm_u64, cm_u64, cm_u64, cm_u64);
+
+#define CM_P(x) ((cm_u64)(unsigned long)(x))
+
+static void *cm_dl(const char *path) {
+#if defined(__APPLE__)
+    return sy_dlopen(path, 2);
+#else
+    (void)path;
+    return 0;
+#endif
+}
+
+static long cm_c(void *fn, cm_u64 a0, cm_u64 a1, cm_u64 a2, cm_u64 a3, cm_u64 a4, cm_u64 a5) {
+    cm_fn8 f = (cm_fn8)fn;
+    return f(a0, a1, a2, a3, a4, a5, 0, 0);
+}
+
+/* [obj sel] with up to four more integer or pointer arguments */
+static void *cm_send(cm_ctx *c, void *obj, const char *sel, cm_u64 a2, cm_u64 a3, cm_u64 a4, cm_u64 a5) {
+    void *s;
+    if (!obj) return 0;
+    s = (void *)cm_c(c->sel_reg, CM_P(sel), 0, 0, 0, 0, 0);
+    return (void *)cm_c(c->msg, CM_P(obj), CM_P(s), a2, a3, a4, a5);
+}
+
+static void *cm_class(cm_ctx *c, const char *name) { return (void *)cm_c(c->get_class, CM_P(name), 0, 0, 0, 0, 0); }
+static void *cm_pool_push(cm_ctx *c) { return (void *)cm_c(c->pool_push, 0, 0, 0, 0, 0, 0); }
+static void cm_pool_pop(cm_ctx *c, void *p) { cm_c(c->pool_pop, CM_P(p), 0, 0, 0, 0, 0); }
+
+/* an autoreleased NSString */
+static void *cm_nsstring(cm_ctx *c, const char *text) {
+    return cm_send(c, cm_class(c, "NSString"), "stringWithUTF8String:", CM_P(text), 0, 0, 0);
+}
+
+static void cm_copy_error(cm_ctx *c, void *nserror, const char *fallback) {
+    void *d = cm_send(c, nserror, "localizedDescription", 0, 0, 0, 0);
+    const char *u = d ? (const char *)cm_send(c, d, "UTF8String", 0, 0, 0, 0) : 0;
+    snprintf(c->err, sizeof(c->err), "%s", u ? u : fallback);
+}
+
+static void cm_unload_libs(cm_ctx *c) {
+    if (c->coreml) sy_dlclose(c->coreml);
+    if (c->foundation) sy_dlclose(c->foundation);
+    if (c->objc) sy_dlclose(c->objc);
+    memset(c, 0, sizeof(*c));
+}
+
+int cm_open(cm_ctx *c) {
+    if (!c) return -EINVAL;
+    memset(c, 0, sizeof(*c));
+    c->objc = cm_dl("/usr/lib/libobjc.A.dylib");
+    c->foundation = cm_dl("/System/Library/Frameworks/Foundation.framework/Foundation");
+    c->coreml = cm_dl("/System/Library/Frameworks/CoreML.framework/CoreML");
+    if (!c->objc || !c->foundation || !c->coreml) { cm_unload_libs(c); return -ENOENT; }
+    c->msg = sy_dlsym(c->objc, "objc_msgSend");
+    c->sel_reg = sy_dlsym(c->objc, "sel_registerName");
+    c->get_class = sy_dlsym(c->objc, "objc_getClass");
+    c->class_name = sy_dlsym(c->objc, "object_getClassName");
+    c->pool_push = sy_dlsym(c->objc, "objc_autoreleasePoolPush");
+    c->pool_pop = sy_dlsym(c->objc, "objc_autoreleasePoolPop");
+    if (!c->msg || !c->sel_reg || !c->get_class || !c->class_name || !c->pool_push || !c->pool_pop) { cm_unload_libs(c); return -ENOENT; }
+    if (!cm_class(c, "MLModel") || !cm_class(c, "MLMultiArray")) { cm_unload_libs(c); return -ENOENT; }
+    return 0;
+}
+
+void cm_close(cm_ctx *c) {
+    if (c && c->objc) cm_unload_libs(c);
+}
+
+const char *cm_error(const cm_ctx *c) { return c ? c->err : ""; }
+
+/* What Core ML lists as this machine's processors for models (+[MLModel availableComputeDevices],
+   macOS 14 and later): CM_HAS_CPU, CM_HAS_GPU, CM_HAS_NPU. On an older system, where the list
+   does not exist, CM_HAS_UNKNOWN. */
+int cm_devices(cm_ctx *c) {
+    void *pool, *cls, *list, *sel;
+    long n, i;
+    int bits = 0;
+    if (!c || !c->objc) return -EINVAL;
+    pool = cm_pool_push(c);
+    cls = cm_class(c, "MLModel");
+    sel = (void *)cm_c(c->sel_reg, CM_P("availableComputeDevices"), 0, 0, 0, 0, 0);
+    if (!cm_send(c, cls, "respondsToSelector:", CM_P(sel), 0, 0, 0)) {
+        cm_pool_pop(c, pool);
+        return CM_HAS_UNKNOWN;
+    }
+    list = cm_send(c, cls, "availableComputeDevices", 0, 0, 0, 0);
+    n = (long)cm_send(c, list, "count", 0, 0, 0, 0);
+    for (i = 0; i < n; i = i + 1) {
+        void *dev = cm_send(c, list, "objectAtIndex:", (cm_u64)i, 0, 0, 0);
+        const char *name = dev ? (const char *)cm_c(c->class_name, CM_P(dev), 0, 0, 0, 0, 0) : 0;
+        if (!name) continue;
+        if (strstr(name, "NeuralEngine")) bits |= CM_HAS_NPU;
+        else if (strstr(name, "GPU")) bits |= CM_HAS_GPU;
+        else if (strstr(name, "CPU")) bits |= CM_HAS_CPU;
+    }
+    cm_pool_pop(c, pool);
+    return bits;
+}
+
+/* Compile the .mlmodel file at `path` and load it, allowing the processors `units` names. */
+int cm_load(cm_ctx *c, cm_model *m, const char *path, int units) {
+    void *pool, *url, *compiled, *cfg, *model, *err;
+    int r = 0;
+    if (!c || !c->objc || !m || !path || units < CM_UNITS_CPU || units > CM_UNITS_CPU_NPU) return -EINVAL;
+    memset(m, 0, sizeof(*m));
+    c->err[0] = 0;
+    pool = cm_pool_push(c);
+    url = cm_send(c, cm_class(c, "NSURL"), "fileURLWithPath:", CM_P(cm_nsstring(c, path)), 0, 0, 0);
+    err = 0;
+    compiled = cm_send(c, cm_class(c, "MLModel"), "compileModelAtURL:error:", CM_P(url), CM_P(&err), 0, 0);
+    if (!compiled) {
+        cm_copy_error(c, err, "Core ML could not compile the model");
+        r = -EINVAL;
+    } else {
+        cfg = cm_send(c, cm_send(c, cm_class(c, "MLModelConfiguration"), "alloc", 0, 0, 0, 0), "init", 0, 0, 0, 0);
+        cm_send(c, cfg, "setComputeUnits:", (cm_u64)units, 0, 0, 0);
+        err = 0;
+        model = cm_send(c, cm_class(c, "MLModel"), "modelWithContentsOfURL:configuration:error:", CM_P(compiled), CM_P(cfg),
+                        CM_P(&err), 0);
+        if (!model) {
+            cm_copy_error(c, err, "Core ML could not load the model");
+            r = -EIO;
+        } else {
+            m->model = cm_send(c, model, "retain", 0, 0, 0, 0);
+            m->units = units;
+        }
+        cm_send(c, cfg, "release", 0, 0, 0, 0);
+        /* the compiled form is a directory Core ML made in a temporary place: ours to remove */
+        cm_send(c, cm_send(c, cm_class(c, "NSFileManager"), "defaultManager", 0, 0, 0, 0), "removeItemAtURL:error:",
+                CM_P(compiled), 0, 0, 0);
+    }
+    cm_pool_pop(c, pool);
+    return r;
+}
+
+void cm_unload(cm_ctx *c, cm_model *m) {
+    if (!c || !c->objc || !m) return;
+    if (m->model) cm_send(c, m->model, "release", 0, 0, 0, 0);
+    memset(m, 0, sizeof(*m));
+}
+
+/* IEEE 754 half to float, for a result Core ML hands back in 16 bits */
+static float cm_half(unsigned int h) {
+    unsigned int sign = (h >> 15) & 1U, e = (h >> 10) & 31U, f = h & 1023U, bits;
+    float v;
+    if (e == 0) {
+        if (f == 0) bits = sign << 31;
+        else {
+            int sh = 0;
+            while (!(f & 1024U)) { f <<= 1; sh = sh + 1; }
+            bits = (sign << 31) | ((unsigned int)(113 - sh) << 23) | ((f & 1023U) << 13);
+        }
+    } else if (e == 31) bits = (sign << 31) | 0x7f800000U | (f << 13);
+    else bits = (sign << 31) | ((e + 112U) << 23) | (f << 13);
+    memcpy(&v, &bits, 4);
+    return v;
+}
+
+/* One prediction. The model's input `in_name` is a one-dimensional float32 array of n_in
+   values; its output `out_name` is an array of at least n_out values, in whatever number type
+   Core ML returns, converted to float. */
+int cm_predict(cm_ctx *c, cm_model *m, const char *in_name, const float *in, long n_in, const char *out_name,
+               float *out, long n_out) {
+    void *pool, *shape, *arr, *fv, *dict, *prov, *res, *ofv, *oarr, *err, *p;
+    long count, type, i;
+    int r = 0;
+    if (!c || !c->objc || !m || !m->model || !in_name || !in || n_in <= 0 || !out_name || !out || n_out <= 0) return -EINVAL;
+    c->err[0] = 0;
+    pool = cm_pool_push(c);
+    shape = cm_send(c, cm_class(c, "NSArray"), "arrayWithObject:",
+                    CM_P(cm_send(c, cm_class(c, "NSNumber"), "numberWithLongLong:", (cm_u64)n_in, 0, 0, 0)), 0, 0, 0);
+    err = 0;
+    arr = cm_send(c, cm_send(c, cm_class(c, "MLMultiArray"), "alloc", 0, 0, 0, 0), "initWithShape:dataType:error:",
+                  CM_P(shape), (cm_u64)CM_T_F32, CM_P(&err), 0);
+    p = arr ? cm_send(c, arr, "dataPointer", 0, 0, 0, 0) : 0;
+    if (!p) {
+        cm_copy_error(c, err, "Core ML could not make the input array");
+        r = -ENOMEM;
+    } else {
+        memcpy(p, in, (size_t)n_in * 4);
+        fv = cm_send(c, cm_class(c, "MLFeatureValue"), "featureValueWithMultiArray:", CM_P(arr), 0, 0, 0);
+        dict = cm_send(c, cm_class(c, "NSDictionary"), "dictionaryWithObject:forKey:", CM_P(fv), CM_P(cm_nsstring(c, in_name)), 0, 0);
+        err = 0;
+        prov = cm_send(c, cm_send(c, cm_class(c, "MLDictionaryFeatureProvider"), "alloc", 0, 0, 0, 0),
+                       "initWithDictionary:error:", CM_P(dict), CM_P(&err), 0, 0);
+        res = 0;
+        if (prov) {
+            err = 0;
+            res = cm_send(c, m->model, "predictionFromFeatures:error:", CM_P(prov), CM_P(&err), 0, 0);
+        }
+        if (!res) {
+            cm_copy_error(c, err, "Core ML could not run the prediction");
+            r = -EIO;
+        } else {
+            ofv = cm_send(c, res, "featureValueForName:", CM_P(cm_nsstring(c, out_name)), 0, 0, 0);
+            oarr = cm_send(c, ofv, "multiArrayValue", 0, 0, 0, 0);
+            count = (long)cm_send(c, oarr, "count", 0, 0, 0, 0);
+            type = (long)cm_send(c, oarr, "dataType", 0, 0, 0, 0);
+            p = cm_send(c, oarr, "dataPointer", 0, 0, 0, 0);
+            if (!oarr || !p || count < n_out) {
+                snprintf(c->err, sizeof(c->err), "the model has no array output '%s' of %ld values", out_name, n_out);
+                r = -ENOENT;
+            } else if (type == CM_T_F32) {
+                memcpy(out, p, (size_t)n_out * 4);
+            } else if (type == CM_T_F64) {
+                for (i = 0; i < n_out; i = i + 1) { double d; memcpy(&d, (char *)p + i * 8, 8); out[i] = (float)d; }
+            } else if (type == CM_T_F16) {
+                for (i = 0; i < n_out; i = i + 1) { unsigned short h; memcpy(&h, (char *)p + i * 2, 2); out[i] = cm_half(h); }
+            } else {
+                snprintf(c->err, sizeof(c->err), "output '%s' has number type %ld, not a float type", out_name, type);
+                r = -EINVAL;
+            }
+        }
+        if (prov) cm_send(c, prov, "release", 0, 0, 0, 0);
+    }
+    if (arr) cm_send(c, arr, "release", 0, 0, 0, 0);
+    cm_pool_pop(c, pool);
+    return r;
+}
