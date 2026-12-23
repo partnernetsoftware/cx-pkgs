@@ -1,0 +1,1 @@
+| app lab | `cxemu-lab`: boots a clean throwaway guest (or a fork of a snapshot), copies an app in, hands the computer-use MCP to an agent or runs one command, saves the last screen and console, discards the guest |
