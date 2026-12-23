@@ -1124,3 +1124,80 @@ Run it against the cx driver from the go-libp2p-pubsub section above:
 ```
 
 Verified 2026-12-23 (cx 0.5.147, rust-libp2p 0.56, rustc 1.97): in both directions rust printed `GOT ... cx-msg-0..4` (cx signatures, message ids, subscriptions and graft accepted under StrictSign) and cx delivered `rust-msg-0..4`; the mesh held one peer on each side.
+
+## go-libp2p behind a NAT, cx viewer behind another (NAT lab)
+
+moltbaby `products/cxlink/app/tests/p2p-natgo.sh CX GONAT NAT_GO NAT_CX` puts a go-libp2p host (v0.55, relay client with the cx relay as static relay, hole punching on, `ForceReachabilityPrivate`) behind one NAT and `p2plink view --probe` behind another, in Linux network namespaces. The lab uses 12.x and 13.x addresses because go-libp2p drops documentation and private ranges when it picks addresses to punch with. `GONAT` is this program (`go build` in a module that requires go-libp2p v0.55.0; the mapped address is passed in because go's own address observation needs several observers):
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
+	ma "github.com/multiformats/go-multiaddr"
+)
+
+// gonat SEED LISTENPORT RELAY_MULTIADDR [MAPPED_MULTIADDR] SECS
+func main() {
+	seed := make([]byte, 32)
+	n, _ := strconv.Atoi(os.Args[1])
+	for i := range seed {
+		seed[i] = byte(i + n)
+	}
+	k := ed25519.NewKeyFromSeed(seed)
+	priv, _ := crypto.UnmarshalEd25519PrivateKey(k)
+	port := os.Args[2]
+	rma, _ := ma.NewMultiaddr(os.Args[3])
+	ri, err := peer.AddrInfoFromP2pAddr(rma)
+	if err != nil {
+		panic(err)
+	}
+	var mapped ma.Multiaddr
+	secs := 60
+	if len(os.Args) > 5 {
+		mapped, _ = ma.NewMultiaddr(os.Args[4])
+		secs, _ = strconv.Atoi(os.Args[5])
+	} else {
+		secs, _ = strconv.Atoi(os.Args[4])
+	}
+	opts := []libp2p.Option{
+		libp2p.Identity(priv),
+		libp2p.ListenAddrStrings("/ip4/0.0.0.0/tcp/" + port),
+		libp2p.EnableRelay(),
+		libp2p.ForceReachabilityPrivate(),
+		libp2p.EnableAutoRelayWithStaticRelays([]peer.AddrInfo{*ri}),
+		libp2p.EnableHolePunching(),
+	}
+	if mapped != nil {
+		opts = append(opts, libp2p.AddrsFactory(func(as []ma.Multiaddr) []ma.Multiaddr { return append(as, mapped) }))
+	}
+	h, err := libp2p.New(opts...)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("ID", h.ID())
+	h.Network().Notify(&network.NotifyBundle{ConnectedF: func(_ network.Network, c network.Conn) {
+		fmt.Println("CONN", c.RemotePeer(), c.RemoteMultiaddr(), "relayed:", c.Stat().Limited)
+	}})
+	go func() {
+		for {
+			time.Sleep(2 * time.Second)
+			fmt.Println("ADDRS", h.Addrs())
+		}
+	}()
+	_ = context.Background()
+	time.Sleep(time.Duration(secs) * time.Second)
+}
+```
+
+Run as `gonat SEED LISTENPORT /ip4/RELAY/tcp/4001/p2p/RELAYID /ip4/NATIP/tcp/LISTENPORT SECS`. The test pings go over the circuit, and after go's DCUtR (go initiates, cx answers) pings it over the punched connection. The punch uses `/libp2p/simultaneous-connect` to settle the TCP roles (`lph_punch` with `initiator=2`).
