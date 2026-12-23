@@ -140,6 +140,15 @@ the runner must be `online` at GitHub within `--connect-timeout` seconds (defaul
 the guest is stopped, the JIT runner removed and `once` exits 2 with the reason (instead of idling for the job
 timeout). 0 turns a check off; an API answer that is not understood never stops a guest.
 
+Through a host proxy instead: `--guest-proxy http://A.B.C.D:PORT` (the owner's proxies on the M4 listen on 8888 and 8891)
+turns the pinning off for `macos-vz` guests and puts `cxq.proxy=URL` in `job/cmdline`. The guest agent proves
+`curl -x URL https://api.github.com/zen` returns 200 within about a minute (else `CXQ-RUNNER-ERROR step=net what=proxy ...`
+and the guest halts), then starts the runner with `https_proxy`, `http_proxy` and `HTTPS_PROXY` set (the runner and
+git/curl honour them; the proxy resolves the names, so the fake-IP VPN resolver no longer matters). The proxy must
+listen on an address the guest can reach (the NAT host, 192.168.64.1, or all interfaces), and the pf anchor must let
+the guest connect to exactly that address and port: `cxq-runner pf-anchor --guest-proxy URL` prints the anchor with one more
+rule (3b) for it. Without the option nothing changes.
+
 ## Per-job disks
 
 `disk` and `rw-*` images are copied next to the golden image (same filesystem, so a clone works),
