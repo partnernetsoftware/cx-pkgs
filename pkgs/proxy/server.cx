@@ -197,6 +197,8 @@ typedef struct {
     void *srv_owner;            /* back-pointer to px_srv_t for virtual child streams */
     int parent_cid;             /* >= 0 for virtual mux/h2/grpc child stream, -1 otherwise */
     unsigned stream_sid;        /* logical stream ID inside parent carrier */
+    int is_virtual;             /* 1 for a stream of a carrier (stays 1 when the carrier lets go of it) */
+    int cut;                    /* 1 when the client side ended, but inside a message: not a complete upload */
     int is_grpc_stream;         /* 1 for gRPC virtual child stream (5B + protobuf field-1) */
     unsigned char *grpc_rx;     /* inbound gRPC chunk reassembly buffer */
     long grpc_rx_len;
@@ -220,6 +222,7 @@ typedef struct {
     int lim_paused_cli;         /* 1 if cli_fd PX_EV_READ paused by limiter */
     int lim_paused_up;          /* 1 if up_fd PX_EV_READ paused by limiter */
     int cli_eof;
+    int car_peer_gone;          /* carrier: its end of transport was passed on to the streams */
     int up_eof;
     int cli_shut_wr;
     int up_shut_wr;
@@ -603,6 +606,12 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
     } else if (c->cli_stream) {
         px_stream_free(c->cli_stream, 0);
         c->cli_stream = 0;
+    }
+    /* A stream of a carrier that was cut: the carrier's transport ended or failed without
+       END_STREAM / FIN for it, or its end came inside a message (cut).  The upstream must not see
+       a clean end of an upload that is not complete, so its socket is closed with a reset. */
+    if (c->up_fd >= 0 && c->is_virtual && c->state == PX_ST_RELAY && (c->cut || !c->cli_eof) && !c->up_shut_wr && !c->up_eof) {
+        (void)sy_sockopt_set(c->up_fd, SY_SO_LINGER_S, 0);
     }
     if (c->up_fd >= 0) {
         px_ev_del(&s->ev, c->up_fd);
@@ -1187,7 +1196,8 @@ int px_srv_start(px_srv_t *s) {
 
 /* Client bytes still owed to the upstream (VMess: undecoded c2u or decoded PLAIN). */
 static int pxs_c2u_pending(const px_conn_t *c) {
-    return c->c2u.len > 0 || (c->vm && c->vm->plain.len > 0);
+    /* a gRPC child's messages that have arrived and wait for room in c2u are still to be sent */
+    return c->c2u.len > 0 || (c->vm && c->vm->plain.len > 0) || (c->is_grpc_stream && c->grpc_rx_len > 0);
 }
 
 /* Room for one more upstream read: a VMess read must fit as one whole chunk in u2c. */
@@ -1574,7 +1584,11 @@ static int pxs_drain_cli_app(px_conn_t *c) {
         }
         if (c->c2u.len > before_c2u) progress = 1;
     }
-    if (st->peer_eof && !px_stream_has_buffered_rx(st)) c->cli_eof = 1;
+    /* The loop ends with a pass that moved nothing.  With the transport ended and c2u empty, what
+       the stream still holds is then the front part of a record that will never be whole (the
+       transport was cut inside it): the end has come all the same.  Nothing is lost by saying so,
+       a whole record would have been taken in that pass. */
+    if (st->peer_eof && (!px_stream_has_buffered_rx(st) || c->c2u.len == 0)) c->cli_eof = 1;
     return 0;
 }
 
@@ -2365,6 +2379,7 @@ static int pxs_alloc_virtual_child(px_srv_t *s, int carrier_cid, unsigned sid, i
         ch->up_fd = -1;
         ch->srv_owner = s;
         ch->parent_cid = carrier_cid;
+        ch->is_virtual = 1;
         ch->stream_sid = sid;
         ch->is_grpc_stream = is_grpc ? 1 : 0;
         if (is_grpc) {
@@ -2412,6 +2427,52 @@ static void pxs_init_child_handler(px_srv_t *s, int child_cid) {
     } else {
         ch->state = PX_ST_SNIFF;
     }
+}
+
+/* A carrier whose transport has ended: are there still bytes on their way in (not yet split into
+   streams), or streams that have not finished?  Until both are done the carrier stays: the end of
+   the transport ends what the peer sends, not what it was sent.  Closing here at once dropped the
+   tail of an upload whenever the upstream was slower than the carrier (up to one stream buffer
+   and one relay buffer, about 48 KB). */
+static int pxs_carrier_inbound_left(const px_conn_t *c) {
+    if (c->c2u.len > 0) return 1;
+    if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream)) return 1;
+    if (c->srv_mux && c->srv_mux->rx_len > 0) return 1;
+    if (c->srv_h2 && c->srv_h2->rx_len > 0) return 1;
+    return 0;
+}
+
+/* The same question when the pump has just gone through its feed steps without moving a byte:
+   then what is left in the outer stream or in the engine is the front part of a record or frame
+   whose rest will never come (the transport ended inside it), and it does not count.  Only an
+   engine that is paused, because its streams are full, still holds whole frames. */
+static int pxs_carrier_inbound_stuck_is_fragment(const px_conn_t *c) {
+    if (c->c2u.len > 0) return 0;
+    if (c->srv_mux && c->srv_mux->rx_len > 0 && c->srv_mux->rx_paused) return 0;
+    if (c->srv_h2 && c->srv_h2->rx_len > 0 && c->srv_h2->rx_paused) return 0;
+    return 1;
+}
+
+static int pxs_carrier_children(const px_srv_t *s, int cid) {
+    int j, n = 0;
+    for (j = 0; j < PX_SRV_MAX_CONNS; j++) {
+        if (j != cid && s->conns[j].state != PX_ST_FREE && s->conns[j].parent_cid == cid) n++;
+    }
+    return n;
+}
+
+/* 1 when a carrier that has seen the end of its transport has nothing left to do. */
+static int pxs_carrier_finished(const px_srv_t *s, int cid) {
+    const px_conn_t *c = &s->conns[cid];
+    if (!c->cli_eof || c->u2c.len != 0) return 0;
+    if (c->cli_stream && px_stream_wire_tx_len(c->cli_stream) != 0) return 0;
+    if (c->srv_mux && c->srv_mux->tx_len != 0) return 0;
+    if (c->srv_h2 && c->srv_h2->tx_len != 0) return 0;
+    if (c->srv_ssh) return c->srv_ssh->tx_len == 0;      /* SSH: as before, the transport's end ends it */
+    /* before the streams were told (car_peer_gone) bytes may still be on their way in; after
+       that what is left is a fragment */
+    if (!c->car_peer_gone && pxs_carrier_inbound_left(c)) return 0;
+    return pxs_carrier_children(s, cid) == 0;
 }
 
 static void pxs_carrier_pump(px_srv_t *s, int cid) {
@@ -2605,6 +2666,17 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
             }
         }
 
+        /* 2b. The transport has ended and every byte of it is split into streams, or what is left
+               is the front part of a frame or record that the end cut off: a stream that the peer
+               did not end itself was cut, and reads an error after what it has buffered. */
+        if (c->cli_eof && !c->car_peer_gone && (c->srv_mux || c->srv_h2) &&
+            (!pxs_carrier_inbound_left(c) || (!progress && pxs_carrier_inbound_stuck_is_fragment(c)))) {
+            if (c->srv_mux) px_mux_peer_gone(c->srv_mux);
+            if (c->srv_h2) px_h2_peer_gone(c->srv_h2);
+            c->car_peer_gone = 1;
+            progress = 1;
+        }
+
         /* 3. Pump data between carrier streams and their virtual child connections in a drain loop */
         for (j = 0; j < PX_SRV_MAX_CONNS; j++) {
             px_conn_t *ch = &s->conns[j];
@@ -2642,7 +2714,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                                                               ch->c2u.data + ch->c2u.off + ch->c2u.len,
                                                               buf_space(&ch->c2u), &gout, &gcons);
                                 if (gr == 0) break;
-                                if (gr < 0) { pxs_close_conn(s, j); ch = 0; break; }
+                                if (gr < 0) { ch->cut = 1; pxs_close_conn(s, j); ch = 0; break; }
                                 ch->c2u.len += gout;
                                 if (gcons < ch->grpc_rx_len) {
                                     mm_move(ch->grpc_rx, PX_SRV_BUF_CAP, ch->grpc_rx + gcons, ch->grpc_rx_len - gcons);
@@ -2680,6 +2752,35 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                     }
                 }
                 if (!ch) break;
+                /* A gRPC child whose client has ended its stream: the messages that arrived before
+                 * the end and found no room in c2u are still decoded, pass after pass, as c2u
+                 * drains. What is left when no whole message remains was cut inside a message. */
+                if (ch->cli_eof && ch->is_grpc_stream && ch->grpc_rx && ch->grpc_rx_len > 0) {
+                    buf_compact(&ch->c2u);
+                    while (ch->grpc_rx_len > 0 && buf_space(&ch->c2u) > 0) {
+                        long gout = 0, gcons = 0;
+                        int gr = px_grpc_decode_chunk(ch->grpc_rx, ch->grpc_rx_len,
+                                                      ch->c2u.data + ch->c2u.off + ch->c2u.len,
+                                                      buf_space(&ch->c2u), &gout, &gcons);
+                        if (gr == 0) break;
+                        if (gr < 0) { ch->cut = 1; pxs_close_conn(s, j); ch = 0; break; }
+                        ch->c2u.len += gout;
+                        if (gcons < ch->grpc_rx_len) {
+                            mm_move(ch->grpc_rx, PX_SRV_BUF_CAP, ch->grpc_rx + gcons, ch->grpc_rx_len - gcons);
+                        }
+                        ch->grpc_rx_len -= gcons;
+                        ch_prog = 1;
+                        progress = 1;
+                    }
+                    if (!ch) break;
+                    if (ch->grpc_rx_len > 0 && !px_grpc_chunk_whole(ch->grpc_rx, ch->grpc_rx_len)) {
+                        pxs_log_conn(s, LOG_WARN, "grpc_stream_ended_inside_message", j, 0, 0, PX_H2_ERR_PROTO);
+                        ch->cut = 1;
+                        pxs_close_conn(s, j);
+                        ch = 0;
+                        break;
+                    }
+                }
                 /* Advance child handshake or relay */
                 if (ch->state == PX_ST_RELAY) {
                     long b_c2u = ch->c2u.len;
@@ -2710,13 +2811,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
     /* 4. Flush carrier frames, sync read-pause backpressure, and handle carrier EOF */
     pxs_carrier_drain_tx(s, cid);
     if (c->state != PX_ST_FREE) pxs_sync_events(s, cid);
-    if (c->state != PX_ST_FREE && c->cli_eof && c->u2c.len == 0 &&
-        (!c->cli_stream || px_stream_wire_tx_len(c->cli_stream) == 0) &&
-        (!c->srv_mux || c->srv_mux->tx_len == 0) &&
-        (!c->srv_h2 || c->srv_h2->tx_len == 0) &&
-        (!c->srv_ssh || c->srv_ssh->tx_len == 0)) {
-        pxs_close_conn(s, cid);
-    }
+    if (c->state != PX_ST_FREE && pxs_carrier_finished(s, cid)) pxs_close_conn(s, cid);
 }
 
 static void pxs_enter_ssh_carrier(px_srv_t *s, int cid) {
@@ -5276,6 +5371,12 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
             if (c->state == PX_ST_MUX_CARRIER && c->srv_mux) {
                 px_mux_tick(c->srv_mux, now);
                 pxs_carrier_drain_tx(s, i);
+            }
+            /* a carrier past the end of its transport whose last stream closed outside its pump */
+            if ((c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER) && c->cli_eof &&
+                c->car_peer_gone && pxs_carrier_finished(s, i)) {
+                pxs_close_conn(s, i);
+                continue;
             }
             if (c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL &&
                 c->state != PX_ST_S5_BIND_WAIT && c->state != PX_ST_RTCP_BIND_WAIT &&
