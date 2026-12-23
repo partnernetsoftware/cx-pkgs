@@ -13,7 +13,10 @@ missing something. Those findings are the result of this app and are kept in
 | Part | Upstream | State |
 | --- | --- | --- |
 | semver (`bun/semver.cx`) | `src/semver`, `Bun.semver.order` and `Bun.semver.satisfies` | 864 of 864 cases taken from Bun's tests pass on both backends; the 1,601-entry prerelease list sorts into the order of Bun's snapshot. Range intersection is not ported yet |
-| glob (`bun/glob.cx`) | `src/glob/matcher.rs`, `Bun.Glob.match` | 1,492 of 1,492 cases taken from Bun's tests pass on both backends, and 2.5 million random patterns and paths get the same answer as Bun's own matcher. Both of upstream's ways to decide a match are there (the loop and the walk over a node program); its shortcuts (prepared patterns, the step cache) and the directory walker are not ported yet |
+| glob (`bun/glob.cx`) | `src/glob/matcher.rs`, `Bun.Glob.match` | 1,492 of 1,492 cases taken from Bun's tests pass on both backends, and 2.5 million random patterns and paths get the same answer as Bun's own matcher. Both of upstream's ways to decide a match are there (the loop and the walk over a node program); its shortcuts (prepared patterns, the step cache) are not ported yet |
+| glob scan (`bun/globwalk.cx`) | `src/glob/GlobWalker.rs`, `Bun.Glob.scan` | 133 of 133 cases from Bun's scan snapshot pass, and 17,000 random scans of a tree with links, link cycles, hidden and odd names give the same paths and the same errors as Bun 1.5.0 itself, on both backends (one scan of a directory that changed meanwhile aside). Options: `dot`, `absolute`, `followSymlinks`, `onlyFiles`, `throwErrorOnBrokenSymlink`. The files are asked about by path, not through directory handles (FINDINGS.md, F10); the link cases are not confirmed on Windows yet |
+| node:path (`bun/nodepath.cx`) | `src/node_path/lib.rs`, `path.posix` and `path.win32` | 754 of 754 cases taken from Bun's path tests pass, and 220,000 random calls give the same answer as Bun 1.5.0 itself, on both backends. All of `basename`, `dirname`, `extname`, `isAbsolute`, `normalize`, `join`, `resolve`, `relative`, `toNamespacedPath`, `parse` and `format`, with both sets of rules on every system. Upstream works on bytes and on UTF-16 units; the port has the byte half. Not there: `matchesGlob` (it is the glob part), and the per-drive working directories that Windows keeps |
+| which (`bun/which.cx`) | `src/which/lib.rs`, `Bun.which` | Both sets of rules on every system. POSIX rules: 11,000 random lookups in a tree with execute bits, links, directories named like commands and relative `$PATH` entries give the same answer as Bun 1.5.0 itself, on both backends. Windows rules (`.exe`, `.cmd`, `.bat` before `.com`, paths as spelled, the working directory first when starting a program): the tree and the answers of Bun's own Windows test pass, run on every system; they have not run on a Windows machine yet |
 
 ```sh
 cx build apps/cxbun/cxbun.cx -o cxbun
@@ -22,6 +25,13 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun semver coerce 'x 16.3 y'             # 16.3.0
 ./cxbun glob match 'src/**/*.{ts,tsx}' src/a/b.tsx    # true
 ./cxbun glob match '*' .env hide             # false: wildcards do not take dot files
+./cxbun glob scan '**/*.{ts,tsx}' --cwd src  # the matching files under src, sorted, one per line
+./cxbun glob scan 'packages/*' --all --follow    # directories too, and through links
+./cxbun path posix relative /a/b/c /a/d      # ../../d
+./cxbun path win32 join 'C:/a' '../b' 'c.txt'    # C:\b\c.txt
+./cxbun path win32 parse 'C:/d/f.txt'        # root, dir, base, ext and name, one per line
+./cxbun which sh                             # /usr/bin/sh
+./cxbun which tool --rules win32 --path 'C:/tools;C:/bin'    # the Windows rules, on any system
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
 
@@ -37,7 +47,7 @@ modules) is out of reach until an engine exists, and is listed as `out-of-reach`
 The parts that never run JavaScript are in reach, and they are a large share of Bun. The planned
 order goes from small to large, and each step is chosen for what it makes cx do:
 
-1. `glob` (the matcher is done; its directory walker next), then `node_path`, `which`, `dotenv`, `ini`: text and paths, POSIX and Windows rules side by side.
+1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv`, `ini`: text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON, JSON5, TOML, YAML, XML): number reading and printing, Unicode.
 3. `text_diff`, `shell_parser`, `sourcemap`, `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
@@ -62,10 +72,14 @@ cx run apps/cxbun/tools/track.cx report apps/cxbun/upstream.tsv --repo /tmp/bun 
 # CXBUN_TRACK  pin=9749a87...  rows=39  same=5  changed=32  gone=2      (exit 3: something moved)
 ```
 
-`tools/extract-semver-vectors.cx` and `tools/extract-glob-vectors.cx` make the test vectors from
-Bun's own test files, so cxbun is checked against what upstream checks. Only cases written as literals are taken; anything built from
+`tools/extract-semver-vectors.cx`, `tools/extract-glob-vectors.cx`,
+`tools/extract-glob-scan-vectors.cx` and `tools/extract-path-vectors.cx` make the test vectors from
+Bun's own test files, so cxbun is checked against what upstream checks. The scan extractor takes the fixture tree from `util.ts`, the pattern tables from `scan.test.ts` and the answers from the snapshot file, and replays them in the order of the tests; the three tests there that ask fast-glob instead of Bun are left out. Only cases written as literals are taken; anything built from
 variables is counted as skipped (semver: 106 calls and 22 rows at this pin; glob: 114 assertions)
-and never guessed.
+and never guessed. The path extractor reads twelve files of `test/js/node/path`: calls written out
+inside `assert.strictEqual` or `expect(...).toBe`, the tables of rows that the join, resolve,
+relative and parse tests loop over, and the named tables of `parse-format.test.js`; a row with
+`process.cwd()` or any other computed value in it is left out.
 
 When a ported part has changed upstream:
 
@@ -73,7 +87,7 @@ When a ported part has changed upstream:
    The modules keep upstream's control flow and names so the two can be read side by side.
 2. Check out the part's files at the new commit and regenerate the vectors:
    `cx run apps/cxbun/tools/extract-semver-vectors.cx /tmp/bun apps/cxbun/tests/vectors`
-   (`extract-glob-vectors.cx` for glob).
+   (`extract-glob-vectors.cx` and `extract-glob-scan-vectors.cx` for glob, `extract-path-vectors.cx` for node:path).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -104,6 +118,66 @@ throwaway script; a cx one belongs in `tools/`).
 
 Redo the comparison when `matcher.rs` changes upstream, and replace the two files.
 
+The directory walk is compared with Bun itself: the released `bun` binary of the pinned version
+runs `new Bun.Glob(pattern).scanSync(options)` over a tree, `cxbun glob scan` runs over the same
+tree, and the sorted paths (or the fact of an error) are compared case by case. The tree has
+nested directories, hidden names, names with spaces, glob characters and non-ASCII letters, links
+to files and directories (relative, absolute, broken), links that point at an ancestor, and two
+links to one target. The cases are random: half of them patterns put together from names and
+wildcards, half made from a real path of the tree with some of its segments replaced by `*`,
+`**`, classes, braces and groups, so that about half of all scans find something; with random
+working directories, absolute patterns, `.` and `..` segments, and every combination of the
+options. At this pin: 17,000 scans on the default backend, on Tape and with the floor compiler.
+One differed, and only because its pattern walked the system's temporary directory while other
+programs wrote there; the other 16,999 gave the same answer. The `bun` binary is a development aid only, like the Rust build above.
+
+`node:path` is compared with Bun itself too. A script run by the released `bun` binary makes
+random paths out of separators of both kinds, dots, drive letters, UNC prefixes, names with and
+without extensions, spaces and a non-ASCII letter, calls every function of `path.posix` and
+`path.win32` on them, and writes the calls and Bun's answers as a vector file, which
+`cxbun path vectors` replays. `resolve`, `relative` and `toNamespacedPath` read the working
+directory, so the script runs in `/cxbun/cwd`, the directory the vectors assume. At this pin:
+220,000 calls, on the default backend, on Tape and with the floor compiler; none differed.
+
+`which` is compared with Bun itself for the POSIX rules: `Bun.which(bin, { PATH, cwd })` in the
+released binary against `cxbun which BIN --path LIST --cwd DIR --rules posix`, both started in the
+same directory, over a tree with executables, files without the execute bit or with only the
+group's, links to files and directories, a dangling link, directories named like commands, and
+random lists of absolute, relative, empty and missing `$PATH` entries. At this pin: 11,000
+lookups, a fifth of which find something; none differed. Bun on Linux cannot be asked for the
+Windows rules, so those are checked against the expectations written in Bun's Windows test.
+Upstream's tests for this part are imperative (`test/js/bun/util/which.test.ts`), so there is no
+extractor: the cases in `tests/check-cxbun.cx` were carried over by hand.
+
+Two things upstream does that the port keeps, because the aim is the same answers:
+
+- With `followSymlinks`, `link/../*` lists the directory that `link` points to, not its parent:
+  the walk goes on with the handle it opened for the link and does not open `link/..`.
+- A scan with an absolute pattern that has no wildcard at all (`/a/b/file.md`) returns nothing,
+  also when the file is there.
+
+## Open on Windows
+
+The walk builds for Windows and the 133 upstream cases are judged there like everywhere else.
+The ten check cases that need links are printed on Windows and not judged: std's directory
+listing gives no link kind there and `sy_stat` no file identity (FINDINGS.md, F10), the port
+works around both, and that has not been seen on a Windows machine yet. When a run shows them
+passing, the `judged = 0` in `tests/check-cxbun.cx` goes away. Not looked at on Windows at all:
+UNC paths and upstream's kernel name filter.
+
+`which` with the Windows rules is judged on every system, Windows included, but only against a
+plain tree: links, app execution aliases (which upstream takes as existing without following
+them) and a rooted path without a drive (`\tools\x`, which gets the drive of the working
+directory) have not been tried on a Windows machine. On macOS upstream asks the kernel whether a
+file can be executed (it opens it with `O_EXEC`); the port reads the owner's execute bit there
+as on Linux.
+
+`node:path` has no file access and is judged in full on Windows. Two things are particular to
+a Windows system. `path.win32.resolve('C:x')` reads there the working directory that the process
+keeps for drive `C:` (the `=C:` variable); the port uses the process's one working directory.
+And for `path posix` the command line turns the working directory into a POSIX one the way Node
+does (`C:\a\b` becomes `/a/b`); no test here covers that.
+
 ## Adding a part
 
 Put the module in `bun/<part>.cx` with the prefix `b<xx>_`, add its `part` and `file` rows to
@@ -116,4 +190,4 @@ nightly run.
 
 cxbun is MIT OR Apache-2.0 like the rest of this repository. It is derived from Bun (MIT) and its
 vectors from Bun's tests, parts of which come from node-semver (ISC) and from micromatch,
-glob-match and globlin (MIT): see [NOTICE.md](NOTICE.md).
+glob-match, globlin and fast-glob (MIT), and its path part follows Node.js (MIT) through Bun: see [NOTICE.md](NOTICE.md).

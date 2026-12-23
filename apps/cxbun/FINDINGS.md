@@ -21,6 +21,12 @@ ratios, not as exact figures.
 | F6 | No generics, no optional values, no slices: the port carries lengths and flags by hand | language |
 | F7 | `__builtin_popcountl`, `__builtin_clzl` and `__builtin_ctzl` work but are slow loops, not one instruction | 23x, 6.5x and 2.4x `gcc -O0` |
 | F8 | `realloc` that grows a block is slow: 4.5 times slower than `malloc` + `memcpy` + `free` written by hand under cx itself | 13x glibc at 4 KB |
+| F9 | The default backend refuses `T x = a.b[i];` for a struct `T`; Tape compiles it | refused |
+| F10 | std has no directory handles on all six targets: no listing or `stat` relative to an open directory on Windows, no link kind in a Windows listing, no file identity from `sy_stat` there, names above 255 bytes end a listing | std |
+| F11 | The default backend for arm64 does not find a struct member whose name has 32 characters or more; x86_64 and Tape do | refused |
+| F12 | The libc routines for small blocks are slow: `memmove` to an overlapping place, `memcmp`, `strlen`, and to a lesser degree `memcpy`, `malloc` and `free` | 14x, 5x to 10x, 6x to 10x, 3x and 2.5x glibc |
+| F13 | Under `--via-tape`, a call to a function that is `static` in another module is reported as "Tape parser stopped near" some other statement; the default backend names the function and the cause | message |
+| F14 | A module is refused when an exported function has `#ifdef` inside its body ("exports F under #if"), though the function itself is declared unconditionally | refused |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -53,6 +59,51 @@ first run, and the glob port passed all 1,492 upstream cases and agreed with ups
 on 2.5 million random cases on its first run, without one fix to the 1,500 lines. Both on both
 backends, and both build for all six targets. `__builtin_mul_overflow`, 64-bit unsigned arithmetic at
 the limit, structs by value, designated initializers and `qsort` callbacks all behaved.
+
+The third part, the directory walk of `Glob.scan` (1,200 lines: a work stack, bit sets, path
+joins, links and their cycles), is bound by the file system and not by the compiler, and there cx
+keeps up. Over the checkouts of three repositories (26,000 files), one scan as a whole process,
+with start, sort and output, against one warm `scanSync` call inside Bun 1.5.0:
+
+| pattern | paths | cx default | cx `--via-tape` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- |
+| `**/*.cx` | 2,755 | 31 ms | 28 ms | 21 ms |
+| `**/*` | 27,450 | 64 ms | 70 ms | 27 ms |
+| `**/tests/**/*.{cx,tsv}` | 1,019 | 27 ms | 31 ms | 18 ms |
+
+Both make the same system calls for the first pattern (cx 2,919 `openat` and 5,943 `getdents64`,
+Bun 2,942 and 5,886), so what is left is the matching and the path building. Correctness: the
+port agreed with Bun 1.5.0 itself on all 133 upstream cases and on 17,000 random scans of a tree
+with links, cycles, hidden and odd names (but for one scan that left the tree and read a
+directory while it changed). Two things had to be fixed on the way, both found by
+that comparison within minutes and neither a cx problem: the port opened `link/..` afresh where
+upstream goes on with the directory it holds open, and a test harness of mine dropped an empty
+field. F9 and F10 below came out of this part.
+
+The fourth part, `node:path` (900 lines: byte loops over short texts, with small copies around
+them), is the first where cx falls behind unoptimized C by more than the usual factor. 2.4
+million rounds of `normalize`, `join`, `relative`, `parse`, `basename`, `dirname` and `extname`
+on eight paths (16.8 million calls):
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0, the same calls from JavaScript |
+| --- | --- | --- | --- | --- |
+| 7.2 to 7.5 s | 5.5 to 5.7 s | 2.7 to 4.0 s | 1.5 s | 2.5 s |
+
+    cx build apps/cxbun/bench-path.cx -o b && time ./b 300000
+
+Tape is the faster backend here by a quarter. Next to the calls and byte loops of F1 and F2, the
+functions lean on `memmove`, `memcpy`, `memcmp`, `strlen` and `malloc` for blocks of a few dozen
+bytes, and those are where cx's libc is furthest from glibc (F12). How the 7 seconds divide
+between the two was not measured. Correctness again gave no trouble: all 754 cases taken from
+Bun's tests and 220,000 random calls compared with Bun 1.5.0 itself passed on the first run, on
+both backends and with the floor compiler. F12 and F13 came out of this part.
+
+The fifth part, `which` (400 lines: path building and questions to the file system, with the
+POSIX and the Windows rules side by side), is bound by `stat` calls and was not timed. The POSIX
+rules agreed with Bun 1.5.0 itself on 11,000 random lookups on the first run. One thing in the
+tests was not a cx matter but worth knowing: the cloud machine sets
+`NoDefaultCurrentDirectoryInExePath`, the variable that turns the Windows working-directory
+lookup off, so that rule looked broken until the variable was found. F14 came out of this part.
 
 ## F1. Small helpers are not inlined, and calls are expensive
 
@@ -165,6 +216,16 @@ Not defects, but the cost of each port, and worth knowing when choosing what cx 
   `if STRICT` folded away. The port passes `strict` at run time and tests it at each of those places.
 - Growable arrays: seven `SmallVec`s of five element types became one untyped `bgl_vec` with
   `memcpy` in and casts out. Nothing checks that an array is read with the type it was filled with.
+- Traits with associated types: upstream's walker is generic over an `Accessor` (the real file
+  system, or the files packed into a standalone executable) with its own handle and iterator
+  types. The port has the real file system only; the second one would be function pointers and
+  `void *` handles, checked by nobody.
+- Enums that carry data: the iterator's state (`GetNext`, `Directory(dir)`, `Matched(path)`) and
+  `FollowedLink` (`Pending(path)`, `Target(stat)`) became an `int kind` beside fields of which
+  only some are valid, and the owner of each `char *` is a matter of comments.
+- Ownership: every `Box<[u8]>` that upstream moves into a work item is a `malloc` that the port
+  must free on each of a dozen early exits. The port has `goto done` blocks for this; a missed
+  one leaks silently, and nothing in cx (no leak check in `cx run`) would say so.
 - `cx fmt` does not exist, so layout is by hand.
 
 ## F7. Bit-count builtins are loops
@@ -208,3 +269,160 @@ copying the old one into it and freeing it, written out by hand under cx itself,
 more than glibc. So the time is not the copy; something in `realloc` itself gets slow as the
 block grows. Every growable array in every
 port goes through this call. This is in the libc that cx ships (base), so it goes to cc.
+
+## F9. A struct initialised from `a.b[i]`
+
+```c
+typedef struct { char *path; long n; } item_t;
+typedef struct { item_t *work; long nwork; } walker_t;
+int f(walker_t w) {
+    item_t item = w.work[0];      /* refused by the default backend */
+    return (int)item.n;
+}
+```
+
+    cx: x86_64 codegen error near: `item_t item = w.work<<<[0];`
+    cx: CXM-legacy-reject target=lnx/x86_64
+
+`--via-tape` compiles it and the program is right. The default backend, on 0.5.150 and on
+0.5.147, refuses exactly this form: a struct declared with an initialiser that is a member
+followed by a subscript. Each of these is accepted: `item_t item = (w.work)[0];`,
+`= *w.work;`, `= *(w.work + 0);`, `= p[0];`, `= arr[0];`, and the declaration followed by
+`item = w.work[0];`. It is ordinary C99, and popping the last item of a stack held in a struct
+is about the most common place to write it. The message names the place, which made the way
+around a matter of a minute; found in `bun/globwalk.cx`, which now assigns after declaring.
+
+## F10. Directories in std: by path only, and thinner on Windows
+
+Upstream's walk holds a directory open and asks relative to it: `openat`, `fstatat` with and
+without following a link, and a listing of the open handle that gives each entry's kind. That is
+how a walk stays correct while the tree is renamed under it, and how it avoids resolving the
+same long path again for every entry. cx std has pieces of this, but not on all six targets:
+
+- `sys.posix` `sy_openat`, `sy_readlinkat`, `sy_lstatat`, `sy_dir_names` exist for Linux and
+  macOS. On Windows `sy_lstatat` is `-ENOSYS`, and `sy_dir_names` has no system call behind it. There
+  is no `fstatat` that follows a link on any target, and `sy_dir_names` gives names without kinds.
+- `sy_dir_open` / `sy_dir_next` list a directory with kinds on all six targets, by path. That is
+  what the port uses, so every question it asks is a full path again.
+- On Windows `sy_dir_next` reports a link to a directory as `'d'` and a link to a file as `'f'`
+  (the reparse attribute is not looked at). The port asks `sy_lstat` again for every entry that
+  could match there, as upstream does for a file system that gives no kinds.
+- On Windows `sy_stat` returns no device and file number (both 0), so two directories cannot be
+  told apart by it. The port compares `sy_realpath` results on Windows to end a link cycle.
+- `sy_dir_next` keeps a name in 256 bytes. A Windows name can be 255 UTF-16 units, up to 765
+  bytes of UTF-8; such an entry is `-ENAMETOOLONG`, and the walk stops there with that error
+  rather than leave the entry out silently.
+- 32 iterators can be open at once (a fixed table), and the comment above `sy_dir_t` still says
+  that Windows is `-ENOSYS` for these calls, which the code below it no longer is.
+
+None of it stopped the port, and the link cases have not been seen on a Windows machine yet (the
+check prints them there without judging them). This is std, not base: a handle-based iterator with
+kinds (`sy_dir_openat`, `sy_dir_next` on it, `sy_statat`) on six targets, the link kind and a file
+identity on Windows would close it, and cxsh, cxpax and cxdiff walk directories too.
+
+## F11. A member name of 32 characters, arm64 only
+
+```c
+typedef struct { long a; long mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm; } w_t;    /* 32 times m */
+int main(void) { w_t w; w_t *p = &w; p->mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm = 3; return (int)p->mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm - 3; }
+```
+
+    cx build -b lnx/arm64 l32.c
+    cx: CXM-addr-path struct <anonymous> has no member 'mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm'
+
+With 31 characters it builds. With 32 or more the default backend for arm64 (Linux, macOS and
+Windows alike; 0.5.150 and 0.5.147) says the member is not there; at 64 the message changes to a
+plain `arm64 reject`. The default backend for x86_64 builds every length up to 64, and
+`--via-tape` for arm64 builds the two tried (47 and 48). Upstream's `basename_excluding_special_syntax_component_idx` (47 characters) met
+this: the port built and passed everything on x86_64, and would have failed in CI on the three
+arm64 targets; it was seen only because all six targets are built before a push. The two long
+names are shortened in `bun/globwalk.cx`. A port that keeps upstream's names will meet this
+again, and nothing says that the limit exists until the other target is built. F9 and F11 are
+both places where the two backends, or the two targets of one backend, do not accept the same
+language.
+
+## F12. Small blocks in libc
+
+```c
+/* apps/cxbun/bench/smallmem.cx: 40 million calls on blocks of 20 to 51 bytes */
+```
+
+| 40 million of | cx default | cx `--via-tape` | glibc (`gcc -O0 -fno-builtin`) |
+| --- | --- | --- | --- |
+| `memmove`, to a place one byte up that overlaps | 3.76 s | 2.68 s | 0.27 s |
+| `memcpy` | 0.38 s | 0.39 s | 0.13 s |
+| `memcmp`, equal blocks | 1.18 s | 0.60 s | 0.11 s |
+| `strlen`, 16 to 47 bytes | 0.95 s | 1.23 s | 0.16 s |
+| `malloc` + `free`, 40 to 103 bytes | 1.27 s | 1.28 s | 0.50 s |
+
+    ./smallmem 40000000 0     # memmove; 1 memcpy, 2 memcmp, 3 strlen, 4 malloc and free
+
+A `memmove` that has to copy from the top down takes 94 ns for 36 bytes on average, 14 times
+glibc and ten times cx's own `memcpy` of the same block, so that direction is copied a byte at a
+time. `memcmp` and `strlen` are byte loops too by their cost (24 to 30 ns for some 30 bytes).
+Path code does these all day: `normalize` puts a `/` in front of its result with an overlapping
+`memmove`, every command line argument goes through `strlen`, every comparison of two short
+names through `memcmp`. F8 found the same for `realloc`. All of this is the libc that cx ships
+(base), so it goes to cc: word-at-a-time versions of these five would lift every text-handling
+program, not only this one.
+
+## F13. Tape's message for a function that is static in another module
+
+```c
+/* lib/m.cx */
+#pragma cx module m
+typedef struct { const char *p; long n; } sl;
+static sl mk(const char *p, long n) { sl s; s.p = p; s.n = n; return s; }
+long total(sl a) { return a.n + mk("x", 1).n; }
+
+/* main.cx */
+#pragma cx use lib.m
+int main(void) {
+    sl a[2];
+    long i = 0;
+    if (i < 1) a[i] = mk("ab", 2);
+    else { a[i].n = 0; a[i].p = ""; }
+    printf("%ld\n", total(a[0]));
+    return 0;
+}
+```
+
+    cx run main.cx
+    cx: main.cx: CXM-static-cross-unit: unresolved reference to 'mk'; lib/m.cx:3 defines it as static, visible only in that unit. ...
+    cx run --via-tape main.cx
+    cx: Tape parser stopped near  a[i].n = 0; a[i].p = ""; }
+
+The mistake is mine (`mk` should not be `static`), and the default backend says so in one line.
+Tape points at the statement after the call and says nothing of `mk` or of `static`. Met with
+`bnp_make` in the path part: with only the Tape message, the natural reading is that Tape cannot
+compile the `else` block, which is what I first looked for.
+
+## F14. `#ifdef` inside the body of an exported function
+
+```c
+/* lib/h.cx */
+#pragma cx module h
+int host_is_windows(void) {
+#ifdef _WIN32
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+/* main.cx */
+#pragma cx use lib.h
+int main(void) { printf("%d\n", host_is_windows()); return 0; }
+```
+
+    cx run main.cx
+    cx: lib/h.cx:2: module lib.h exports host_is_windows under #if (conditional interface)
+
+Both backends, 0.5.150 and 0.5.147. The rule behind the message is a good one: what a module
+exports must not depend on the target. But here the function is exported on every target with
+one signature, and only its body differs. The same refusal meets an `enum` constant defined
+under `#ifdef` (there the message is right). The way out is a `static` function that holds the
+`#ifdef` and an exported one that calls it, which is what std does (`sy_stat` and
+`sy_stat_os`) and what `bun/which.cx` now does for `bwh_host`; that costs a call (F1) for every
+such function. Met in the fifth part, `which`, the first module here that asks which system it
+runs on. Neither the message nor the agent guide says that the body counts.
