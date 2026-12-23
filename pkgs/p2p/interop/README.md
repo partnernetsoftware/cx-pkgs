@@ -864,3 +864,163 @@ func main() {
 
 Results: `p2p.cbor` writes the same bytes as go-ipld-prime's encoder for the cborref map; `p2p.car` reads go-car's archive with every block verified, and exporting the imported blocks gives
 the same bytes back (header and depth-first order included).
+
+## Gossipsub (go-libp2p-pubsub v0.20)
+
+Two throwaway programs. `gsgo` is a go-libp2p host (TCP + noise + yamux, no relay) running `pubsub.NewGossipSub`, joined to topic `cx-test`; after a peer has subscribed it publishes
+`go-msg-0..4` and prints everything it receives (`GOT <from> <data>`). Build it in a scratch module that requires go-libp2p and `github.com/libp2p/go-libp2p-pubsub`:
+
+```go
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
+)
+
+// usage: gsgo listen SEEDBYTE PORT SECONDS      | go node publishes "go-N" and prints what it receives
+//        gsgo dial   SEEDBYTE ADDR SECONDS      | dials a cx node (full multiaddr with /p2p/ID)
+func main() {
+	mode := os.Args[1]
+	sb, _ := strconv.Atoi(os.Args[2])
+	seed := make([]byte, 32)
+	for i := range seed {
+		seed[i] = byte(sb + i)
+	}
+	k := ed25519.NewKeyFromSeed(seed)
+	priv, _ := crypto.UnmarshalEd25519PrivateKey(k)
+	opts := []libp2p.Option{libp2p.Identity(priv), libp2p.NoTransports, libp2p.Transport(tcpTransport()), libp2p.DisableRelay()}
+	if mode == "listen" {
+		opts = append(opts, libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/"+os.Args[3]))
+	} else {
+		opts = append(opts, libp2p.NoListenAddrs)
+	}
+	h, err := libp2p.New(opts...)
+	if err != nil {
+		panic(err)
+	}
+	ctx := context.Background()
+	ps, err := pubsub.NewGossipSub(ctx, h)
+	if err != nil {
+		panic(err)
+	}
+	topic, _ := ps.Join("cx-test")
+	sub, _ := topic.Subscribe()
+	fmt.Println("ID", h.ID().String())
+	secs, _ := strconv.Atoi(os.Args[4])
+	if mode == "dial" {
+		ma, _ := multiaddr.NewMultiaddr(os.Args[3])
+		ai, _ := peer.AddrInfoFromP2pAddr(ma)
+		if err := h.Connect(ctx, *ai); err != nil {
+			fmt.Println("CONNECT-ERR", err)
+			os.Exit(2)
+		}
+	}
+	go func() {
+		for {
+			m, err := sub.Next(ctx)
+			if err != nil {
+				return
+			}
+			fmt.Printf("GOT %s %s\n", m.ReceivedFrom.String(), string(m.Data))
+		}
+	}()
+	// publish once a peer has subscribed
+	go func() {
+		for i := 0; i < 20; i++ {
+			time.Sleep(500 * time.Millisecond)
+			if len(topic.ListPeers()) > 0 {
+				break
+			}
+		}
+		fmt.Println("PEERS", len(topic.ListPeers()))
+		for i := 0; i < 5; i++ {
+			topic.Publish(ctx, []byte(fmt.Sprintf("go-msg-%d", i)))
+			time.Sleep(300 * time.Millisecond)
+		}
+	}()
+	time.Sleep(time.Duration(secs) * time.Second)
+}
+```
+
+`tcp.go` next to it (the transport option under the version of go-libp2p used here):
+
+```go
+package main
+
+import (
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
+)
+
+func tcpTransport() interface{} { return tcp.NewTCPTransport }
+```
+
+The cx side is a small driver built against `p2p.gsub` (not in the registry):
+
+```cx
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.net
+#pragma cx use sys.time
+#pragma cx use sys.poll
+#pragma cx use mem.bytes
+#pragma cx use crypto.ed25519sign
+#pragma cx use p2p.mf
+#pragma cx use p2p.peerid
+#pragma cx use p2p.host
+#pragma cx use p2p.gsub
+
+static void seedof(unsigned char s[32], int b) { int i; for (i = 0; i < 32; i++) s[i] = (unsigned char)(b + i); }
+
+int main(int argc, char **argv) {
+    unsigned char seed[32], pub[32]; gs_t *g; lph_conn_t *c = 0; long t0; int published = 0, secs, i, got = 0; char idt[100];
+    if (argc < 5) return 9;
+    seedof(seed, atoi(argv[2]));
+    cs_ed25519_pubkey(seed, pub); pid_text(pub, idt, sizeof idt);
+    g = gs_new(seed);
+    secs = atoi(argv[4]);
+    if (strcmp(argv[1], "serve") == 0) {
+        int lfd = lph_listen(atoi(argv[3]));
+        printf("LISTEN %d %s\n", sy_tcp_port(lfd), idt); fflush(stdout);
+        for (i = 0; i < 200 && !c; i++) { sy_pollfd_t pf; pf.fd = lfd; pf.events = SY_POLLIN; pf.revents = 0; if (sy_poll(&pf, 1, 100) > 0) c = lph_accept(lfd, seed, 8000); }
+    } else {
+        c = lph_dial(argv[5], atoi(argv[3]), seed, 8000);
+    }
+    if (!c) { printf("NOCONN\n"); return 2; }
+    { int rc = gs_add_peer(g, c); printf("ADD %d\n", rc); fflush(stdout); if (rc < 0) return 3; }
+    gs_subscribe(g, "cx-test");
+    t0 = sy_now_ms();
+    while (sy_now_ms() - t0 < secs * 1000L) {
+        char tp[64]; unsigned char from[38], d[256]; long dn = 0;
+        gs_poll(g, 100);
+        while (gs_next(g, tp, sizeof tp, from, d, sizeof d, &dn) == 1) { printf("GOT %s %.*s\n", tp, (int)dn, d); got++; }
+        if (!published && gs_topic_peers(g, "cx-test") > 0 && sy_now_ms() - t0 > 2500) {
+            for (i = 0; i < 5; i++) { char m[32]; int n = (int)strlen("cx-msg-0"); memcpy(m, "cx-msg-0", (size_t)n); m[7] = (char)('0' + i); gs_publish(g, "cx-test", (const unsigned char *)m, n); gs_poll(g, 150); }
+            published = 1; printf("PUBLISHED mesh=%d peers=%d\n", gs_mesh_size(g, "cx-test"), gs_topic_peers(g, "cx-test")); fflush(stdout);
+        }
+    }
+    printf("DONE got=%d mesh=%d in=%ld dup=%ld bad=%ld fwd=%ld\n", got, gs_mesh_size(g, "cx-test"), gs_stat(g, 0), gs_stat(g, 1), gs_stat(g, 2), gs_stat(g, 3));
+    return 0;
+}
+```
+
+```
+/tmp/gsgo-bin listen 1 4702 14 &                       # go listens (seed byte 1), runs 14 s
+/tmp/gsrun dial 9 4702 12 127.0.0.1                    # cx dials, subscribes, publishes cx-msg-0..4 after it sees the go peer
+/tmp/gsrun serve 3 4705 14 &                           # the other way: cx listens, prints LISTEN <port> <peer id>
+/tmp/gsgo-bin dial 1 /ip4/127.0.0.1/tcp/4705/p2p/<peer id> 12
+```
+
+Verified 2026-12-23 (cx 0.5.147, go-libp2p 0.55, go-libp2p-pubsub 0.20): in both directions go printed `GOT ... cx-msg-0..4` (every cx message passed go's StrictSign check and id handling) and
+cx delivered `go-msg-0..4` (go's first messages can be missed when go publishes before its outbound stream to the peer is up; that is go's behaviour, not a decoding problem). GRAFT from go is accepted
+and the mesh holds one peer on each side.
