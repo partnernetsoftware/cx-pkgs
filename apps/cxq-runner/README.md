@@ -119,6 +119,56 @@ user, so the agent reads it as root (or the share maps ownership).
   (`--tap-prefix` + slot) when `--tap-prefix` is given, else user on macOS and tap elsewhere.
   `--tap` with `--net user` is refused.
 
+## GitHub names of macOS guests, and guests that never connect
+
+A `macos-vz` guest gets the NAT host as its resolver by DHCP; the pf anchor blocks that (and allows DNS only to a
+public resolver), and the host's default route may be a VPN whose fake-IP resolver answers addresses outside the
+GitHub ranges. So the host resolves the names itself: `cxq-runner once` takes every GitHub host name found in the
+JIT config (the per-repository pipelines host, the broker, the token service) plus a fixed list (github.com,
+api, codeload, objects, raw, results-receiver ...), resolves them with the host's resolver and checks each address
+against `--github-table FILE` (the file `github-ranges` writes; the pf table). A name of the JIT config that does not
+resolve, or resolves outside the table, refuses the lease (exit 2, the JIT runner is removed) and says which name and
+address. Other names that fail or leave the table are left out. The pairs travel as `cxq.hosts=NAME:IP,...` in
+`job/cmdline`; the macOS guest agent (`cxqjob-mac.cx`) appends them to `/etc/hosts` and proves one TCP connection to
+the first address on port 443 within 30 s (else `CXQ-RUNNER-ERROR step=net what=tcp 443 ...` and the guest halts).
+A name that is not in the list is resolved by the guest through the fence and fails visibly. The addresses are pinned
+for the job (at most the job timeout). `cxq-runner hosts (--jitconfig-file F | --fixed-only) [--github-table T] [--dry-run]` is the
+read-only probe of the same logic; it prints names and addresses only, never the config (`--fixed-only` needs no config at all: a JIT config holds runner credentials; `--check-ip A.B.C.D` tells whether an address is in the table).
+
+Fail fast: the console must show `CXQ-RUNNER-START` within `--start-timeout` seconds (default 900) and, once it did,
+the runner must be `online` at GitHub within `--connect-timeout` seconds (default 240; polled every 10 s). Otherwise
+the guest is stopped, the JIT runner removed and `once` exits 2 with the reason (instead of idling for the job
+timeout). 0 turns a check off; an API answer that is not understood never stops a guest.
+
+Through a host proxy instead: `--guest-proxy http://A.B.C.D:PORT` (the owner's proxies on the M4 listen on 8888 and 8891)
+turns the pinning off for `macos-vz` guests and puts `cxq.proxy=URL` in `job/cmdline`. The guest agent proves
+`curl -x URL https://api.github.com/zen` returns 200 within about a minute (else `CXQ-RUNNER-ERROR step=net what=proxy ...`
+and the guest halts), then starts the runner with `https_proxy`, `http_proxy` and `HTTPS_PROXY` set (the runner and
+git/curl honour them; the proxy resolves the names, so the fake-IP VPN resolver no longer matters). The proxy must
+listen on an address the guest can reach (the NAT host, 192.168.64.1, or all interfaces), and the pf anchor must let
+the guest connect to exactly that address and port: `cxq-runner pf-anchor --guest-proxy URL` prints the anchor with one more
+rule (3b) for it. Without the option nothing changes.
+
+Over virtio-vsock, with no network path and no firewall rule: `--guest-proxy-vsock A.B.C.D:PORT` (for the owner's proxies
+on the M4 that listen on 127.0.0.1 only, e.g. `127.0.0.1:8888`). The guest agent starts a relay (`guest/cxqvrelay.cx`):
+it listens on the guest's 127.0.0.1:3128 (`cxq.proxy=http://127.0.0.1:3128` is what the runner and the job's tools
+use) and on a vsock port (`cxq.relay=7710`). Virtualization.framework only lets the host open vsock connections, so
+`cxemu macos run ... --vsock-proxy A.B.C.D:PORT --vsock-allow NAMES [--vsock-proxy-port 7710]` keeps four idle connections
+open to that port; a program in the guest connecting to 3128 takes one and the agent writes `G` on it.
+
+The host side is a filter, deny by default, and the guest cannot change it: cxemu reads the first request (at most 8 KiB,
+5 s) and accepts only `CONNECT name:443 HTTP/1.0|1.1` for a name of the allow-list (exact names, or `*.suffix`;
+the runner passes `github.com,*.github.com,*.githubusercontent.com` plus `--guest-proxy-allow NAMES`, e.g. the download
+hosts the workflows use). Everything else gets 403 (400 malformed or too long, 405 for a plain HTTP request; a head that
+takes more than 5 s is dropped) and a log line: IP addresses, `localhost`, `.local`, other ports, names off the list. For an
+accepted request cxemu opens one TCP connection to the target and sends a head it wrote itself (`CONNECT name:443` and `Host`),
+so the guest's own headers never reach the proxy, then pipes both ways. `--vsock-proxy` without a safe `--vsock-allow` list
+refuses to start. Since the target (the owner's proxy on the M4) can reach the host's own services, this filter is the
+fence. Before the runner starts, the guest proves `curl -x ...` to api.github.com gives 200 and that the proxy refuses
+`127.0.0.1:22`, `192.168.1.1`, `example.com` and a plain HTTP request (`CXQ-RUNNER-NET proxy=ok refusals=ok`), else it halts with
+`CXQ-RUNNER-ERROR step=net what=proxy`. `check-cxq-vrelay.cx` tests the filter (45 cases) and the relay over loopback
+TCP on Unix hosts; the macOS parts (AF_VSOCK in the guest, `vz_vsock` on the host) were proven on the M4.
+
 ## Per-job disks
 
 `disk` and `rw-*` images are copied next to the golden image (same filesystem, so a clone works),
