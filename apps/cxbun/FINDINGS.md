@@ -9,6 +9,13 @@ module text with the `#pragma cx` lines removed and four `#include` lines added)
 or two runs each on a shared machine; where two runs differed both are given. Read them as
 ratios, not as exact figures.
 
+Every example was run again on cx 0.5.152, the newest release, on 2026-12-23. Three entries
+are gone because that release compiles what they showed: F9 (a struct initialised from
+`a.b[i]`), F11 (a member name of 32 characters or more on arm64) and F22 (a struct
+initialised from a member of a member, `T t = p->a.b;`). The other refusals (F4, F13, F14,
+F15, F17, F27) are refused as before, and no timing moved by more than the difference
+between two runs.
+
 ## Summary
 
 | | Finding | Size |
@@ -21,9 +28,7 @@ ratios, not as exact figures.
 | F6 | No generics, no optional values, no slices: the port carries lengths and flags by hand | language |
 | F7 | `__builtin_popcountl`, `__builtin_clzl` and `__builtin_ctzl` work but are slow loops, not one instruction | 23x, 6.5x and 2.4x `gcc -O0` |
 | F8 | `realloc` that grows a block is slow: 4.5 times slower than `malloc` + `memcpy` + `free` written by hand under cx itself | 13x glibc at 4 KB |
-| F9 | The default backend refuses `T x = a.b[i];` for a struct `T`; Tape compiles it | refused |
 | F10 | std has no directory handles on all six targets: no listing or `stat` relative to an open directory on Windows, no link kind in a Windows listing, no file identity from `sy_stat` there, names above 255 bytes end a listing || std, closed |
-| F11 | The default backend for arm64 does not find a struct member whose name has 32 characters or more; x86_64 and Tape do | refused |
 | F12 | The libc routines for small blocks are slow: `memmove` to an overlapping place, `memcmp`, `strlen`, and to a lesser degree `memcpy`, `malloc` and `free` | 14x, 5x to 10x, 6x to 10x, 3x and 2.5x glibc |
 | F13 | Under `--via-tape`, a call to a function that is `static` in another module is reported as "Tape parser stopped near" some other statement; the default backend names the function and the cause | message |
 | F14 | A module is refused when an exported function has `#ifdef` inside its body ("exports F under #if"), though the function itself is declared unconditionally | refused |
@@ -34,11 +39,11 @@ ratios, not as exact figures.
 | F19 | std knows no Unicode property: nothing says whether a code point is a letter, may start an identifier, or is white space | std, missing |
 | F20 | Suspected, by elimination only: on win/arm64 the default backend converts an `unsigned long long` to `double` wrongly. The same source gave Bun's answers on the five other targets and failed there, and passed once the conversion went through two signed halves | wrong value, one target, not confirmed |
 | F21 | `mem.map`, std's map from a text to a pointer, looks at every entry for each lookup and allows 64 maps at a time: putting in 40,000 keys takes 3.6 s. A reader that must find a key in a table of any size writes its own index. **Fixed in std**: `mem.map` has a hash table now, 40,000 keys take 0.014 s, and any number of maps | std, quadratic, closed |
-| F22 | The default backend for x86_64 refuses a struct variable initialised from a member of a member, `T t = p->a.b;`; `T t; t = p->a.b;`, `T t = (*p).a.b;`, arm64 and Tape compile | refused, x86_64 only |
 | F23 | Nothing finds the first byte of a set quickly. `strcspn` in the libc is 40 times glibc and 3 times slower than a table loop written in cx; std has no such routine; a reader's stop finder is a byte loop at the speed of `gcc -O0`, where upstream looks at 64 bytes at a time | 40x glibc; loop 4.7x `gcc -O2` |
 | F24 | `calloc` clears its block far slower than `memset` does: a block from `calloc` costs 6.5 times (Tape 8 times) what `malloc` and `memset` of the same block cost, at every size from 4 KB to 1 MB | 6.5x glibc, 6.5x cx's own `memset` |
 | F25 | `__builtin_add_overflow` is there and right, and slow: a 256-bit addition written with it takes 4 times as long as the same addition with the carries found by comparing, and 6.4 times `gcc -O0` | 4x cx itself, 14x `gcc -O2` |
 | F26 | The default backend returns a struct by value through a shared area with a counter and a string copy: a function that returns twelve bytes costs 3.5 times the same function returning a pointer. Tape is level with `gcc -O0` here, but refuses a returned struct of 2,048 bytes | 5x `gcc -O0`, default backend |
+| F27 | The default backend refuses a struct with more than 64 members, with a message that names neither the struct nor the limit; Tape compiles it | refused |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -90,7 +95,8 @@ with links, cycles, hidden and odd names (but for one scan that left the tree an
 directory while it changed). Two things had to be fixed on the way, both found by
 that comparison within minutes and neither a cx problem: the port opened `link/..` afresh where
 upstream goes on with the directory it holds open, and a test harness of mine dropped an empty
-field. F9 and F10 below came out of this part.
+field. F10 below came out of this part, and a refusal by the default backend that 0.5.152
+has since repaired (a struct initialised from `a.b[i]`).
 
 The fourth part, `node:path` (900 lines: byte loops over short texts, with small copies around
 them), is the first where cx falls behind unoptimized C by more than the usual factor. 2.4
@@ -257,7 +263,8 @@ or message as `Bun.YAML.parse`, on both backends and with the floor compiler, an
 leave out tests marked `todo`). Everything the comparison found was one step later, in how
 JavaScript sees the document, and none of it had to do with cx. What cx showed:
 
-- F22, the one line that did not compile, and only on x86_64.
+- One line that did not compile, and only on x86_64: a struct initialised from a member of
+  a member, `T t = p->a.b;` (repaired in 0.5.152).
 - F21's fix at work: anchors, tag handles, the index of merged keys and the identity of
   shared nodes are all `mem.map` now. It is the first reader in this app with no hash
   table of its own.
@@ -300,8 +307,8 @@ declaration, which is read before the index exists), and all 2,086 cases from Bu
 passed on the first replay. What cx showed:
 
 - F23, the missing stop finder.
-- F22 did not come back only because the port now writes `T t; t = p->a.b;` by habit; the
-  x86_64 default backend still refuses the other spelling.
+- The refusal met in the YAML reader did not come back only because the port now writes
+  `T t; t = p->a.b;` by habit (0.5.152 takes both spellings).
 - F16 from the other side: this reader keeps its own stack of open elements, as upstream
   does, so depth costs memory and not stack, and the limit is upstream's 100,000. It is
   Bun that cannot follow: it gives up near 21,000 elements when it builds the JavaScript
@@ -615,6 +622,51 @@ What else cx showed:
 - F5 again: the generator has its own copy of the VLQ writer that `bun/sourcemap.cx`
   exports, because a tool cannot use the app's module.
 
+The nineteenth part, Markdown to HTML (`bun/md.cx`, 3,900 lines: a line-by-line block
+pass with a stack of containers, then a pass over the text of each block with marks,
+brackets, emphasis and links), is the largest so far and the one with the strictest
+comparison: any bytes are valid input and the answer is a page of HTML that must be the
+same to the byte. A text of 1 MB converted 20 times:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- | --- |
+| like a README: headings, lists, a quote, a code block, a table | 0.88 to 0.91 s | 1.06 to 1.09 s | 0.65 to 0.85 s | 0.25 s | 0.27 s |
+| plain words only | 0.25 to 0.27 s | 0.27 to 0.48 s | 0.17 to 0.20 s | 0.07 s | 0.06 s |
+| reference links, images and nested emphasis | 1.6 to 2.4 s | 1.4 to 1.6 s | 0.86 to 0.99 s | 0.37 to 0.61 s | 0.40 s |
+
+    cx build apps/cxbun/bench-md.cx -o b && time ./b 20 doc     # or prose, or links
+
+- cx is 1.2 to 1.4 times unoptimized C on the README text and 3.6 times optimized C; on
+  links and emphasis it is about 2 times and 4 times. Bun is where `gcc -O2` is: here
+  upstream has no vector kernel and no cache the port lacks, so the last two columns are
+  the same program compiled by two good compilers, and the first column is how far cx is
+  from them on 3,900 lines of ordinary code.
+- The plain text is the scan of F2 and nothing else: one loop that looks each byte up in a
+  table of 256 marks. 20 MB in 0.25 s is 80 MB a second, against 290 MB a second for
+  optimized C.
+- F27 is new: the reader's state had 77 members and the default backend refused the file
+  at line 1 without saying what was wrong with it.
+
+What else cx showed:
+
+- The port gave Bun's bytes from its first build that ran: all 827 examples of upstream's
+  spec files under ten option sets, then 500,000 random texts under random options, with
+  no fix to the 3,900 lines. The only change the comparison asked for was not in the
+  reader: Bun's result is a string of JavaScript, so input that is not UTF-8 comes out
+  with U+FFFD, and the port now does the same (180,000 more texts with such bytes).
+- Nothing else was refused by either backend on any of the six targets, in a file that
+  uses about everything C99 has for this kind of work: 15 struct types, arrays that grow,
+  a hash map from std for link definitions and
+  heading ids, and three generated tables.
+- F6 in practice: upstream's reader leans on Rust slices and the iterators over them; the
+  port carries a base offset beside each view of the text (the label of a link is a view
+  into its paragraph, and the marks found in the paragraph are places in the paragraph),
+  and nothing in cx checks that an index is used with the view it belongs to. The random
+  comparison found no such mistake, but only it could have.
+- upstream's documentation lists four options of `Bun.markdown.html` that do nothing in
+  1.5.0 (`underline`, `latexMath`, `hardSoftBreaks`, `collapseWhitespace`). That is a
+  finding about Bun, not about cx, and is in README.md.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -818,28 +870,6 @@ more than glibc. So the time is not the copy; something in `realloc` itself gets
 block grows. Every growable array in every
 port goes through this call. This is in the libc that cx ships (base), so it goes to cc.
 
-## F9. A struct initialised from `a.b[i]`
-
-```c
-typedef struct { char *path; long n; } item_t;
-typedef struct { item_t *work; long nwork; } walker_t;
-int f(walker_t w) {
-    item_t item = w.work[0];      /* refused by the default backend */
-    return (int)item.n;
-}
-```
-
-    cx: x86_64 codegen error near: `item_t item = w.work<<<[0];`
-    cx: CXM-legacy-reject target=lnx/x86_64
-
-`--via-tape` compiles it and the program is right. The default backend, on 0.5.150 and on
-0.5.147, refuses exactly this form: a struct declared with an initialiser that is a member
-followed by a subscript. Each of these is accepted: `item_t item = (w.work)[0];`,
-`= *w.work;`, `= *(w.work + 0);`, `= p[0];`, `= arr[0];`, and the declaration followed by
-`item = w.work[0];`. It is ordinary C99, and popping the last item of a stack held in a struct
-is about the most common place to write it. The message names the place, which made the way
-around a matter of a minute; found in `bun/globwalk.cx`, which now assigns after declaring.
-
 ## F10. Directories in std: by path only, and thinner on Windows
 
 Upstream's walk holds a directory open and asks relative to it: `openat`, `fstatat` with and
@@ -874,27 +904,6 @@ Windows. The first Windows run of that test also showed what the 256-byte name f
 elsewhere: `sy_remove_all` stopped at an entry with a 765-byte name, which is fixed too. Still
 open from this list: the walk opens each directory by its path, not below its parent's handle;
 `sy_fstat` fails on a Windows directory descriptor; 32 iterators at once.
-
-## F11. A member name of 32 characters, arm64 only
-
-```c
-typedef struct { long a; long mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm; } w_t;    /* 32 times m */
-int main(void) { w_t w; w_t *p = &w; p->mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm = 3; return (int)p->mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm - 3; }
-```
-
-    cx build -b lnx/arm64 l32.c
-    cx: CXM-addr-path struct <anonymous> has no member 'mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm'
-
-With 31 characters it builds. With 32 or more the default backend for arm64 (Linux, macOS and
-Windows alike; 0.5.150 and 0.5.147) says the member is not there; at 64 the message changes to a
-plain `arm64 reject`. The default backend for x86_64 builds every length up to 64, and
-`--via-tape` for arm64 builds the two tried (47 and 48). Upstream's `basename_excluding_special_syntax_component_idx` (47 characters) met
-this: the port built and passed everything on x86_64, and would have failed in CI on the three
-arm64 targets; it was seen only because all six targets are built before a push. The two long
-names are shortened in `bun/globwalk.cx`. A port that keeps upstream's names will meet this
-again, and nothing says that the limit exists until the other target is built. F9 and F11 are
-both places where the two backends, or the two targets of one backend, do not accept the same
-language.
 
 ## F12. Small blocks in libc
 
@@ -1002,7 +1011,7 @@ int main(void) {
     cx run --via-tape a.cx
     7
 
-The default backend for x86_64 (`lnx` and `win`), 0.5.150 and 0.5.147, for a local variable and
+The default backend for x86_64 (`lnx` and `win`), 0.5.152, 0.5.150 and 0.5.147, for a local variable and
 for a `static` one alike. The same file builds with the default backend for arm64 and with Tape
 everywhere. `long rows[4][3]` and `char names[4][16]` compile, and so does the same array as a
 member, `struct { s_t cell[4][3]; }`. The message names the place but not the reason. The way
@@ -1171,6 +1180,13 @@ are not known; a conversion done as if the value were signed would fit. The TOML
 avoids the conversion the same way. The three lines above are with the compiler's
 maintainers to run on that target; this entry goes away or gets its numbers when they have.
 
+Since the nineteenth part the check carries the question itself:
+`tests/fixtures/u64-double.cx` turns thirteen integers around 2^53, 2^63 and 2^64 - 1, read
+from text at run time, into doubles (plain and in the loop of the JSON5 reader), shows the
+bits against what IEEE 754 asks for, and turns four doubles back. `tests/check-cxbun.cx`
+builds it on both backends on every target of CI and prints what it finds, unjudged. On
+Linux x86_64 it is right on both backends, 0.5.150 and 0.5.152.
+
 ## F21. std's map looks at every entry
 
 ```c
@@ -1220,45 +1236,6 @@ program above, after the change:
 `std/mem/tests/check-map.cx` compares it with a scanning twin on 60,000 random steps. The
 four tables written by hand in cxbun stay as they are for now; the next part that needs a
 map takes `mem.map`.
-
-## F22. A struct initialised from a member of a member, x86_64 only
-
-```c
-typedef struct { const char *p; long n; int kind; } tag;
-typedef struct { int kind; tag t; long pos; } token;
-typedef struct { token tok; long depth; } parser;
-static long use(parser *p) {
-    tag t = p->tok.t;
-    return t.n + t.kind;
-}
-int main(void) {
-    parser p;
-    p.tok.t.p = "x"; p.tok.t.n = 40; p.tok.t.kind = 2;
-    printf("%ld\n", use(&p));
-    return 0;
-}
-```
-
-    cx: x86_64 codegen error near: `tag t = p->tok<<<.t;`
-    cx: CXM-legacy-reject target=lnx/x86_64
-
-The default backend refuses it for the three x86_64 targets, on 0.5.147 and 0.5.150. With
-`--via-tape` and for the three arm64 targets it compiles and prints 42. The same happens
-with a struct that is not behind a pointer (`parser c = *p; tag t = c.tok.t;`).
-
-| form | x86_64 default backend |
-| --- | --- |
-| `tag t = p->tok.t;` | refused |
-| `tag t = c.tok.t;` | refused |
-| `tag t = q->t;` (one step) | compiles |
-| `tag t = (*p).tok.t;` | compiles |
-| `tag t = (&p->tok)->t;` | compiles |
-| `tag t; t = p->tok.t;` | compiles |
-
-So it is the initialiser, with two member steps, when the first is written `->` or is on a
-plain variable; F9 was the same statement with an index in the path, and F15 the same
-backend. The YAML reader met it once in 2,800 lines (`byl_tag tag = p->token.tag;`) and
-declares first and assigns after.
 
 ## F23. The first byte of a set
 
@@ -1400,3 +1377,33 @@ backend takes that program and runs it rightly.
 Where it matters: a parser that asks for "the next token" by value, an iterator that
 returns its item, a function that returns a pair. Rust does all three everywhere, so every
 port from Rust is full of them.
+
+## F27. A struct with more than 64 members
+
+```c
+typedef struct {
+    long f1; long f2; /* ... */ long f64; long f65;
+} big;
+int main(void) { big b; memset(&b, 0, sizeof b); b.f65 = 7; printf("%ld\n", b.f65); return 0; }
+```
+
+    cx run a.cx
+    cx:1: CXM-aggregate-layout field-capacity
+    cx: CXM-legacy-reject target=lnx/x86_64
+    cx: lnx/x86_64 logic compiler rejected input
+
+    cx run --via-tape a.cx
+    7
+
+With 64 members it builds; with 65 the default backend refuses it, on 0.5.150 and on
+0.5.152. Tape takes 128 and gives the right size. A member that is itself a struct counts
+as one, so two structs of 60 members inside a third are fine, and that is the way around:
+the Markdown reader's state had 77 members and now keeps the 26 of its text pass in a
+struct of their own.
+
+The limit is the smaller half of this. The message is the larger: `cx:1:` points at the
+first line of the file, where a comment begins, and names neither the struct nor the number
+64. In a file of 3,900 lines that had never been compiled, finding it meant guessing what
+"aggregate layout field capacity" could be about and counting members. A message with the
+struct's name, its line and "more than 64 members" would have made it a minute. It is also
+one more place where the two backends do not accept the same language (as F15 and F17).
