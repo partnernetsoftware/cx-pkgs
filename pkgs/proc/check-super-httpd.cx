@@ -1,0 +1,273 @@
+/* Checks net.httpd running as the workers of proc.super (Unix): the supervisor owns one listener,
+   every worker is this program started again, serving it with hs_listen_on.
+   - start: workers ready, every request answered by some worker
+   - reload under load: a steady stream over the reload, every request answered exactly once,
+     none refused or reset, old and new pids both seen, old pids gone afterwards
+   - kill -9 of a worker: it comes back, later requests all answered
+   - stop under load: every request that was accepted gets its answer, on_done runs
+   Windows starts workers by another route (see the proc README): known break in the manifest. */
+#pragma cx use sys.fs
+#pragma cx use sys.fd
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.net
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.aio
+#pragma cx use sysx.net
+#pragma cx use testx.check
+#pragma cx use ipc.chan
+#pragma cx use proc.super
+#pragma cx use net.httpd
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+/* ================= worker side ================= */
+
+static wrk_t g_w;
+static hs_server *g_srv;
+static sy_aio_op_t g_tick, g_dl;
+static int g_calls, g_draining;
+
+static int app(void *ud, void *req, void *res) {
+    char body[96];
+    (void)ud;
+    g_calls++;
+    (void)tx_snprintf(body, sizeof body, "w %d %s", (int)sy_pid(), hs_req_path(req) + 1);
+    (void)hs_res_header(res, "Content-Type", "text/plain");
+    (void)hs_res_send(res, body, tx_len(body, sizeof body));
+    return HS_HANDLED;
+}
+
+static void w_finish(sy_aio_t *L);
+static void w_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)L; (void)op; (void)ctx;
+    if (res < 0 || !g_srv) return;
+    (void)hs_step(g_srv, app, 0, 0);
+    if (g_draining && hs_open_conns(g_srv) == 0) { sy_aio_cancel(L, &g_dl); w_finish(L); }
+}
+
+static void w_finish(sy_aio_t *L) {
+    sy_aio_cancel(L, &g_tick);
+    if (g_srv) { (void)hs_close(g_srv, 0); g_srv = 0; }
+    sy_aio_stop(L);
+}
+static void w_late(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) { (void)op; (void)res; (void)ctx; w_finish(L); }
+static void w_drain(sy_aio_t *L, void *ctx) {
+    (void)ctx;
+    (void)hs_drain(g_srv);                                   /* no new connections; open ones are answered first */
+    g_draining = 1;
+    sy_aio_timer(L, &g_dl, 2000, 0, w_late, 0);              /* but not for ever */
+}
+
+static int worker_main(void) {
+    sy_aio_t *L;
+    hs_config_t cfg;
+    if (wrk_init(&g_w) < 0 || g_w.nlisten < 1) return 90;
+    if (sy_aio_new(&L, SY_AIO_BACKEND_AUTO) < 0) return 91;
+    hs_config_init(&cfg);
+    cfg.serve_mode = HS_SERVE_INLINE;
+    if (hs_listen_on(&g_srv, &cfg, g_w.listen_fd[0]) < 0) return 92;
+    if (wrk_attach(&g_w, L, w_drain, 0, 0) < 0) return 93;
+    if (sy_aio_timer(L, &g_tick, 1, 2, w_tick, 0) < 0) return 94;
+    (void)wrk_ready(&g_w);
+    sy_aio_run(L);
+    return 0;
+}
+
+/* ================= client side ================= */
+
+enum { NCLI = 256 };
+typedef struct cli {
+    sy_aio_op_t op;
+    int fd, id, used, n;
+    char out[96], in[512];
+} cli_t;
+
+static cli_t g_cli[NCLI];
+static int g_port, g_sent, g_ok, g_bad, g_err, g_inflight, g_next_id;
+static int g_pids[64], g_npids;
+static unsigned char g_got[8192];
+
+static void note_pid(int pid) {
+    int i;
+    for (i = 0; i < g_npids; i++) if (g_pids[i] == pid) return;
+    if (g_npids < 64) g_pids[g_npids++] = pid;
+}
+
+static void cli_finish(sy_aio_t *L, cli_t *c) {
+    int pid = 0, id = 0;
+    const char *p = strstr(c->in, "\r\n\r\nw ");
+    int good = strncmp(c->in, "HTTP/1.1 200", 12) == 0 && p && sscanf(p + 4, "w %d %d", &pid, &id) == 2 && id == c->id;
+    if (c->fd >= 0) sy_aio_close(L, c->fd);
+    c->used = 0;
+    g_inflight--;
+    if (good && id > 0 && id < (int)sizeof g_got) {
+        if (g_got[id]) good = 0;          /* answered twice */
+        g_got[id] = 1;
+        note_pid(pid);
+    }
+    if (good) g_ok++; else g_bad++;
+}
+
+static void cli_read(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    if (res < 0) { g_err++; if (c->fd >= 0) sy_aio_close(L, c->fd); c->used = 0; g_inflight--; return; }
+    if (res > 0) {
+        c->n += (int)res;
+        c->in[c->n] = 0;
+        if (c->n < (int)sizeof c->in - 1) {
+            sy_aio_read(L, op, c->fd, c->in + c->n, (long)sizeof c->in - 1 - c->n, cli_read, c);
+            return;
+        }
+    }
+    cli_finish(L, c);   /* the server closes after its answer (Connection: close) */
+}
+
+static void cli_wrote(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    if (res < 0) { g_err++; sy_aio_close(L, c->fd); c->used = 0; g_inflight--; return; }
+    sy_aio_read(L, op, c->fd, c->in, (long)sizeof c->in - 1, cli_read, c);
+}
+
+static void cli_connected(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    if (res < 0) { g_err++; c->used = 0; g_inflight--; return; }
+    c->fd = (int)res;
+    (void)tx_snprintf(c->out, sizeof c->out, "GET /%d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", c->id);
+    sy_aio_write(L, op, c->fd, c->out, (long)strlen(c->out), cli_wrote, c);
+}
+
+static void cli_start(sy_aio_t *L) {
+    int i;
+    sy_addr_t a;
+    for (i = 0; i < NCLI; i++) if (!g_cli[i].used) break;
+    if (i == NCLI) return;
+    memset(&g_cli[i], 0, sizeof g_cli[i]);
+    g_cli[i].used = 1;
+    g_cli[i].fd = -1;
+    g_cli[i].id = ++g_next_id;
+    g_inflight++;
+    g_sent++;
+    sy_addr_loopback(&a, SY_AF_INET4, g_port);
+    if (sy_aio_connect(L, &g_cli[i].op, &a, cli_connected, &g_cli[i]) < 0) { g_err++; g_cli[i].used = 0; g_inflight--; }
+}
+
+static sy_aio_op_t g_gen;
+static int g_gen_left;
+static void gen_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)op; (void)ctx;
+    if (res < 0) return;
+    if (g_gen_left > 0) { cli_start(L); g_gen_left--; }
+    if (g_gen_left == 0) sy_aio_cancel(L, &g_gen);
+}
+
+/* ================= harness ================= */
+
+static char g_self[1024];
+static char *g_argv[4];
+static int g_done;
+static void done_cb(sup_t *s, void *ctx) { (void)s; (void)ctx; g_done++; }
+static void log_cb(sup_t *s, const char *line, void *ctx) { (void)s; (void)line; (void)ctx; }
+static long now_ms(void) { return (long)(sy_mono_ns() / 1000000); }
+
+static int pump_until(sy_aio_t *L, int (*pred)(void *), void *arg, long ms) {
+    long end = now_ms() + ms;
+    while (now_ms() < end) {
+        if (pred && pred(arg)) return 1;
+        (void)sy_aio_step(L, 5);
+    }
+    return pred ? pred(arg) : 0;
+}
+static int p_ready(void *a) { sup_info_t i; sup_info((sup_t *)a, &i); return i.ready >= i.nworkers && i.starting == 0; }
+static int p_idle(void *a) { (void)a; return g_inflight == 0 && g_gen_left == 0; }
+static int p_done(void *a) { (void)a; return g_done > 0; }
+static int p_stable_gen2(void *a) { sup_info_t i; sup_info((sup_t *)a, &i); return i.gen == 2 && !i.reloading && i.draining == 0 && i.ready == i.nworkers; }
+static int p_restart1(void *a) { sup_info_t i; sup_info((sup_t *)a, &i); return i.restarts >= 1 && i.ready == i.nworkers; }
+static void reset_counts(void) { g_sent = g_ok = g_bad = g_err = 0; g_npids = 0; memset(g_got, 0, sizeof g_got); g_next_id = 0; }
+static void run_load(sy_aio_t *L, int count, int every_ms) {
+    g_gen_left = count;
+    sy_aio_timer(L, &g_gen, 0, every_ms, gen_tick, 0);
+}
+static int pid_alive(int pid) { return sy_signal(pid, 0) == 0; }
+
+int main(int argc, char **argv) {
+    sy_aio_t *L;
+    sup_t *s;
+    sup_cfg_t cfg;
+    int lfd, i, rc;
+
+    if (argc >= 2 && strcmp(argv[1], "worker") == 0) return worker_main();
+    tk_begin("super-httpd.");
+    if (sy_self_path(g_self, (int)sizeof g_self) < 0) { puts("CHECK_SUPER_HTTPD failed=1 self-path"); return 1; }
+    g_argv[0] = g_self; g_argv[1] = "worker"; g_argv[2] = 0;
+    sy_aio_new(&L, SY_AIO_BACKEND_AUTO);
+
+    lfd = sy_tcp_listen(0, 256);
+    tk_ok(lfd >= 0, "listener");
+    g_port = sy_tcp_port(lfd);
+    sup_cfg_init(&cfg);
+    cfg.argv = g_argv;
+    cfg.nworkers = 3;
+    cfg.nlisten = 1;
+    cfg.listen_fd[0] = lfd;
+    cfg.log = log_cb;
+    cfg.on_done = done_cb;
+    cfg.drain_ms = 3000;
+    cfg.ready_ms = 3000;
+    cfg.backoff_min_ms = 50;
+    cfg.backoff_max_ms = 400;
+    cfg.stable_ms = 5000;
+    rc = sup_new(&s, L, &cfg);
+    tk_ok(rc == 0, "sup-new");
+    tk_ok(pump_until(L, p_ready, s, 8000), "three-httpd-workers-ready");
+
+    reset_counts();
+    run_load(L, 150, 4);
+    tk_ok(pump_until(L, p_idle, 0, 10000) && g_ok == 150 && g_bad == 0 && g_err == 0, "plain-load-all-answered");
+
+    {   /* kill -9 */
+        int victim = sup_pid(s, 1);
+        sy_signal(victim, 9);
+        tk_ok(pump_until(L, p_restart1, s, 8000), "killed-worker-restarted");
+        reset_counts();
+        run_load(L, 90, 4);
+        tk_ok(pump_until(L, p_idle, 0, 10000) && g_ok == 90 && g_bad == 0 && g_err == 0, "all-answered-after-kill");
+    }
+
+    {   /* reload under a steady stream */
+        int old_pids[8], nold = 0, seen_old = 0, seen_new = 0, leaked = 0;
+        for (i = 0; i < 3; i++) old_pids[nold++] = sup_pid(s, i);
+        reset_counts();
+        run_load(L, 400, 5);
+        pump_until(L, 0, 0, 300);
+        tk_ok(sup_reload(s) == 0, "reload-started");
+        tk_ok(pump_until(L, p_stable_gen2, s, 12000), "reload-completes");
+        pump_until(L, p_idle, 0, 10000);
+        tk_ok(g_ok == 400 && g_bad == 0 && g_err == 0, "reload-every-request-answered-once");
+        for (i = 0; i < g_npids; i++) {
+            int k, isold = 0;
+            for (k = 0; k < nold; k++) if (g_pids[i] == old_pids[k]) isold = 1;
+            if (isold) seen_old = 1; else seen_new = 1;
+        }
+        tk_ok(seen_old && seen_new, "both-generations-served");
+        pump_until(L, 0, 0, 500);
+        for (i = 0; i < nold; i++) if (pid_alive(old_pids[i])) leaked++;
+        tk_ok(leaked == 0, "old-workers-gone");
+    }
+
+    reset_counts();
+    run_load(L, 150, 4);
+    pump_until(L, 0, 0, 200);
+    sup_stop(s);
+    tk_ok(pump_until(L, p_done, 0, 10000), "stop-calls-on-done");
+    sy_close(lfd);                      /* connections still queued in the kernel are refused now */
+    pump_until(L, p_idle, 0, 5000);
+    tk_ok(g_bad == 0 && g_ok > 0, "stop-answers-accepted-requests");
+    pump_until(L, 0, 0, 100);
+    tk_ok(sup_free(s) == 0, "sup-free");
+    rc = sy_aio_free(L);
+    if (rc) sy_eprintf("  free rc=%d inflight=%d gen_left=%d err=%d bad=%d\n", rc, g_inflight, g_gen_left, g_err, g_bad);
+    tk_ok(rc == 0, "loop-free");
+    return tk_end("CHECK_SUPER_HTTPD", 0);
+}
