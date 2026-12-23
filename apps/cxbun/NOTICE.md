@@ -43,6 +43,14 @@ generated upstream from [toml-test](https://github.com/toml-lang/toml-test) (MIT
 Copyright (c) 2018 TOML authors). `tests/vectors/toml-compare*.txt` holds generated inputs
 and the answers of Bun 1.5.0.
 
+`bun/yaml.cx` is derived from `src/parsers/yaml.rs` and, for the document as JavaScript sees
+it, from `src/runtime/api/YAMLObject.rs`. `tests/vectors/yaml.vectors.tsv` is derived from
+`test/js/bun/yaml/yaml.test.ts`, `yaml-block-scalar-matrix.test.ts` and
+`yaml-test-suite.test.ts`; the last was generated upstream from the
+[YAML Test Suite](https://github.com/yaml/yaml-test-suite) (MIT License, Copyright (c)
+2016-2020 Ingy döt Net). `tests/vectors/yaml-compare*.txt` holds generated inputs and the
+answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.
