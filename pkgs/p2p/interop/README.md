@@ -1024,3 +1024,103 @@ int main(int argc, char **argv) {
 Verified 2026-12-23 (cx 0.5.147, go-libp2p 0.55, go-libp2p-pubsub 0.20): in both directions go printed `GOT ... cx-msg-0..4` (every cx message passed go's StrictSign check and id handling) and
 cx delivered `go-msg-0..4` (go's first messages can be missed when go publishes before its outbound stream to the peer is up; that is go's behaviour, not a decoding problem). GRAFT from go is accepted
 and the mesh holds one peer on each side.
+
+## rust-libp2p gossipsub (v0.56)
+
+The same throwaway-program approach as the rust peer above, with the `gossipsub` feature (StrictSign, strict validation, 1 s heartbeat) and topic `cx-test`. `Cargo.toml`:
+
+```toml
+[package]
+name = "rustgs"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libp2p = { version = "0.56", features = ["tokio", "tcp", "noise", "yamux", "ping", "identify", "gossipsub", "macros", "ed25519"] }
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+```
+
+`src/main.rs` (`rustgs server SEED PORT [SECS]` listens; `rustgs client SEED /ip4/../tcp/../p2p/ID [SECS]` dials; after the peer's subscription arrives it publishes `rust-msg-0..4` and prints `GOT <from> <data>` for what it receives):
+
+```rust
+use futures::StreamExt;
+use libp2p::{gossipsub, identify, identity, noise, ping, swarm::{NetworkBehaviour, SwarmEvent}, tcp, yamux, Multiaddr, SwarmBuilder};
+use std::time::Duration;
+
+#[derive(NetworkBehaviour)]
+struct B { ping: ping::Behaviour, identify: identify::Behaviour, gs: gossipsub::Behaviour }
+
+fn key(seed: u8) -> identity::Keypair {
+    let mut b = [0u8; 32];
+    for i in 0..32 { b[i] = seed.wrapping_add(i as u8); }
+    identity::Keypair::ed25519_from_bytes(b).unwrap()
+}
+
+#[tokio::main]
+async fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let mode = a[1].clone();
+    let seed: u8 = a[2].parse().unwrap();
+    let kp = key(seed);
+    let mut swarm = SwarmBuilder::with_existing_identity(kp.clone())
+        .with_tokio()
+        .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default).unwrap()
+        .with_behaviour(|k| {
+            let cfg = gossipsub::ConfigBuilder::default().heartbeat_interval(Duration::from_secs(1)).validation_mode(gossipsub::ValidationMode::Strict).build().unwrap();
+            let gs = gossipsub::Behaviour::new(gossipsub::MessageAuthenticity::Signed(k.clone()), cfg).unwrap();
+            B { ping: ping::Behaviour::new(ping::Config::new()),
+                identify: identify::Behaviour::new(identify::Config::new("/rustgs/1.0.0".into(), k.public())),
+                gs }
+        }).unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build();
+    let topic = gossipsub::IdentTopic::new("cx-test");
+    swarm.behaviour_mut().gs.subscribe(&topic).unwrap();
+    let me = swarm.local_peer_id().to_string();
+    if mode == "server" {
+        swarm.listen_on(format!("/ip4/127.0.0.1/tcp/{}", a[3]).parse().unwrap()).unwrap();
+        println!("LISTEN {} {}", a[3], me);
+    } else {
+        let addr: Multiaddr = a[3].parse().unwrap();
+        println!("DIAL {} from {}", addr, me);
+        swarm.dial(addr).unwrap();
+    }
+    let deadline = tokio::time::sleep(Duration::from_secs(a.get(4).map(|s| s.parse().unwrap()).unwrap_or(20)));
+    tokio::pin!(deadline);
+    let mut subscribed = false; let mut published = false; let mut got = 0;
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            _ = tick.tick() => {
+                if subscribed && !published {
+                    for i in 0..5 { let r = swarm.behaviour_mut().gs.publish(topic.clone(), format!("rust-msg-{}", i).into_bytes()); println!("PUBLISH {} {:?}", i, r.is_ok()); }
+                    published = true;
+                }
+            }
+            ev = swarm.select_next_some() => match ev {
+                SwarmEvent::Behaviour(BEvent::Gs(gossipsub::Event::Subscribed { peer_id, topic })) => { println!("SUBSCRIBED {} {}", peer_id, topic); subscribed = true; }
+                SwarmEvent::Behaviour(BEvent::Gs(gossipsub::Event::Message { propagation_source, message, .. })) => { got += 1; println!("GOT {} {}", propagation_source, String::from_utf8_lossy(&message.data)); }
+                SwarmEvent::Behaviour(BEvent::Gs(e)) => println!("GS {:?}", e),
+                SwarmEvent::ConnectionEstablished { peer_id, .. } => println!("CONNECTED {}", peer_id),
+                SwarmEvent::OutgoingConnectionError { error, .. } => { println!("DIAL ERROR {:?}", error); }
+                SwarmEvent::IncomingConnectionError { error, .. } => { println!("INCOMING ERROR {:?}", error); }
+                _ => {}
+            }
+        }
+    }
+    println!("RESULT got={} published={}", got, published);
+}
+```
+
+Run it against the cx driver from the go-libp2p-pubsub section above:
+
+```
+./target/release/rustgs server 1 4811 16 &                 # rust listens
+/tmp/gsrun dial 9 4811 12 127.0.0.1                        # cx dials: GOT rust-msg-0..4, rust prints GOT cx-msg-0..4
+/tmp/gsrun serve 3 4812 16 &                               # cx listens, prints LISTEN <port> <peer id>
+./target/release/rustgs client 1 /ip4/127.0.0.1/tcp/4812/p2p/<peer id> 12
+```
+
+Verified 2026-12-23 (cx 0.5.147, rust-libp2p 0.56, rustc 1.97): in both directions rust printed `GOT ... cx-msg-0..4` (cx signatures, message ids, subscriptions and graft accepted under StrictSign) and cx delivered `rust-msg-0..4`; the mesh held one peer on each side.
