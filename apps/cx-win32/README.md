@@ -425,8 +425,18 @@ These are the places where a pass here can still fail on Windows, or the reverse
   for Visual Studio's setup class; any other class it does not have ends the run by name.
 - An I/O completion port gets a packet for each overlapped `ReadFile`, `WriteFile` and
   `ConnectNamedPipe` on a handle tied to it, whether it finished at once or later, and for
-  `PostQueuedCompletionStatus`. Sockets and `SetFileCompletionNotificationModes` are not
-  there; a port holds 256 packets.
+  `PostQueuedCompletionStatus`. Overlapped socket calls (`WSARecv`, `AcceptEx` and the
+  like) are not there; a port holds 256 packets.
+- Socket readiness comes the way readiness loops on Windows get it: `NtCreateFile` on
+  `\Device\Afd\...` gives a handle that can be tied to a port, and
+  `NtDeviceIoControlFile(IOCTL_AFD_POLL)` on it waits for events on one socket (receive,
+  send, disconnect, abort, local close, accept, connect failure). The request ends at once
+  or later, and the port gets a packet whose pointer is the caller's context;
+  `NtCancelIoFileEx` ends a waiting request with `STATUS_CANCELLED`.
+  `SetFileCompletionNotificationModes` works on that handle only, and
+  `WSAIoctl(SIO_BASE_HANDLE)` answers with the socket itself. A request for more than one
+  socket, or with a timeout other than none and for ever, ends the run by name.
+  `pkgs/win/check-afd-poll.cx` prints every answer on real Windows and here.
 - A job object can report to a completion port
   (`SetInformationJobObject(JobObjectAssociateCompletionPortInformation)`): a packet when a
   process joins, one when a member ends, and one when the job runs empty, with the process
