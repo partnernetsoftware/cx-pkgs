@@ -59,6 +59,14 @@ directories are attached with `--mount 'C:\path=/host/dir'`, once per mount (spl
 the environment's own and host-only variables (`HOME`, `TMPDIR`, `SHELL` ...) are not passed in.
 An environment is a plain directory: copy it to fork it.
 
+In an environment the Windows path length limits hold, because the paths a program sees there
+are Windows paths: a path whose full form reaches 260 characters fails unless it is written in
+the `\\?\` form (`ERROR_PATH_NOT_FOUND` for a whole path, `ERROR_FILENAME_EXCED_RANGE` for a
+relative one), `CreateDirectory` stops at 248 and `SetCurrentDirectory` at 259. Lengths are
+counted in UTF-16 units. Without `--root` the paths are host paths under a made-up `C:` and no
+limit is applied. `pkgs/win/check-path-limits.cx` measures the limits and runs on real Windows
+and here.
+
 `--env clean` passes no host variable at all: the program starts with the variables every
 Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use it when the
 host's variables must not leak into what runs inside (an agent's sandbox). `--env host` is the
