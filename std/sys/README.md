@@ -20,7 +20,7 @@
 | `sys.ffi` | `ffi.cx` | 外来调用（sy_ffi_call） |
 | `sys.poll` | `poll.cx` | 轮询（sy_poll） |
 | `sys.aio` | `aio.cx` | 异步 I/O 事件循环（sy_aio_*：epoll / kqueue / sy_poll 参考后端；尚未稳定） |
-| `sys.fdpass` | `fdpass.cx` | 把已打开的描述符交给另一个进程（sy_fd_send / sy_fd_recv：Unix 域套接字上的 SCM_RIGHTS；Windows 暂为 -ENOSYS，套接字路径随多进程底座的 Windows 部分到来；签名在 std 冻结前可能变） |
+| `sys.fdpass` | `fdpass.cx` | 把已打开的描述符交给另一个进程（sy_fd_send / sy_fd_recv：Unix 域套接字上的 SCM_RIGHTS；Windows 上只交接套接字，经 WSADuplicateSocket 的 628 字节信息块走同一条连接，需要对方的进程号；签名在 std 冻结前可能变） |
 | `sys.shm` | `shm.cx` | 进程间共享内存（sy_shm_create/open/anon/size/unlink，配 `sys.mem` 的 sy_map_shared；对象是共享内存目录或临时目录里的文件；无原子操作门前不得无锁使用） |
 | `sys.tty` | `tty.cx` | 终端（sy_tty_raw/sy_tty_size 等） |
 | `sys.fd` | `fd.cx` | 描述符复制（sy_dup/sy_dup2；Windows 上 sy_dup2 为 UCRT _dup2，0-2 同步进程标准句柄） |
