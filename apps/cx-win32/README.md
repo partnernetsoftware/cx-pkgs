@@ -432,8 +432,9 @@ These are the places where a pass here can still fail on Windows, or the reverse
   process joins, one when a member ends, and one when the job runs empty, with the process
   id in the place of the `OVERLAPPED` pointer. Members are the processes this one started
   and assigned; what they start in turn gives no packets of its own and only delays the
-  "empty" packet through its process group. `pkgs/win/check-job-port.cx` prints the packets
-  on real Windows and here.
+  "empty" packet through its process group. A job keeps the first port it was given.
+  `pkgs/win/check-job-port.cx` holds the packets as measured on Windows Server 2025 and on
+  Windows 11 arm64.
 - A heap block knows the size that was asked for (`HeapSize`). `HeapFree`, `HeapReAlloc` and
   `HeapSize` on memory that `HeapAlloc` did not give end the run by name; `HeapValidate`
   answers 1 without looking.
