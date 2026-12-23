@@ -62,7 +62,19 @@ typedef struct gd_job {
     int nbuf;                       /* gd_submit_n: the buffers, in register order */
     void *ngpu[GD_MAX_BUF], *nup[GD_MAX_BUF], *nback[GD_MAX_BUF];
     long nlen[GD_MAX_BUF];
+    int lent;                       /* gd_submit_m: the buffers belong to gd_mem, not to the job */
 } gd_job;
+
+/* Memory the device and the program both read and write in place: a buffer on a custom heap
+   the CPU can map (write-back pages, memory pool L0) that also allows unordered access. Only an
+   adapter whose memory is shared with the CPU accepts that; gd_mem_new fails on any other.
+   `map` is valid until gd_mem_free; the program must leave the memory alone while a job that
+   uses it is running. */
+typedef struct gd_mem {
+    void *res;
+    void *map;
+    long nbytes;
+} gd_mem;
 
 static const unsigned char GD_IID_FACTORY1[16] = { 0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 };   /* 770aae78-f26f-4dba-a829-253c83d1b387 */
 static const unsigned char GD_IID_DEVICE[16] = { 0xf1, 0x19, 0x98, 0x18, 0xb6, 0x1d, 0x57, 0x4b, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 };   /* 189819f1-1db6-4b57-be54-1821339b85f7 */
@@ -293,12 +305,15 @@ static gd_u64 gd_blob_size(void *blob) { return gd_m(blob, GD_BLOB_SIZE, 0, 0, 0
 static long gd_round4(long n) { return n < 4 ? 4 : n; }
 
 /* a buffer of nbytes bytes on the given heap */
-static int gd_buffer(gd_ctx *c, int heap, unsigned int flags, unsigned int state, long nbytes, void **out) {
+static int gd_buffer_on(gd_ctx *c, int heap, unsigned int page, unsigned int pool, unsigned int flags,
+                        unsigned int state, long nbytes, void **out) {
     gd_u64 hp[3];                   /* D3D12_HEAP_PROPERTIES, 20 bytes */
     gd_u64 rd[7];                   /* D3D12_RESOURCE_DESC, 56 bytes */
     memset(hp, 0, sizeof(hp));
     memset(rd, 0, sizeof(rd));
     gd_p32(hp, 0, (unsigned int)heap);
+    gd_p32(hp, 4, page);            /* CPU page property: 0 unknown, 3 write-back */
+    gd_p32(hp, 8, pool);            /* memory pool: 0 unknown, 1 L0 */
     gd_p32(hp, 12, 1);              /* creation node mask */
     gd_p32(hp, 16, 1);              /* visible node mask */
     gd_p32(rd, 0, 1);               /* dimension: buffer */
@@ -312,6 +327,10 @@ static int gd_buffer(gd_ctx *c, int heap, unsigned int flags, unsigned int state
     if (gd_hr(c, gd_m(c->dev, GD_DEV_COMMITTED_RESOURCE, GD_P(hp), 0, GD_P(rd), state, 0,
                       GD_P(GD_IID_RESOURCE), GD_P(out))) != 0 || !*out) return -EIO;
     return 0;
+}
+
+static int gd_buffer(gd_ctx *c, int heap, unsigned int flags, unsigned int state, long nbytes, void **out) {
+    return gd_buffer_on(c, heap, 0, 0, flags, state, nbytes, out);
 }
 
 /* The root signature: parameter 0 is the data as a root unordered-access view (u0), parameter 1
@@ -655,6 +674,83 @@ int gd_finish_n(gd_ctx *c, gd_job *j, void *const *out) {
         memcpy(out[b], map, (size_t)j->nlen[b]);
         range[1] = 0;
         gd_m(j->nback[b], GD_RES_UNMAP, 0, GD_P(range), 0, 0, 0, 0, 0);
+    }
+    gd_job_free(j);
+    return r == 1 ? 0 : (r < 0 ? r : -EIO);
+}
+
+void gd_mem_free(gd_ctx *c, gd_mem *m) {
+    if (!c || !m) return;
+    if (m->res && m->map) gd_m(m->res, GD_RES_UNMAP, 0, 0, 0, 0, 0, 0, 0);
+    gd_release(m->res);
+    memset(m, 0, sizeof(*m));
+}
+
+/* nbytes of zeroed memory shared with the device. 0, -EINVAL, or -EIO when the adapter does not
+   offer such memory (gd_hresult has the code); the caller then uses ordinary memory and
+   gd_submit_n. */
+int gd_mem_new(gd_ctx *c, long nbytes, gd_mem *m) {
+    if (!c || !c->dev || nbytes < 1 || !m) return -EINVAL;
+    memset(m, 0, sizeof(*m));
+    /* heap type 4: custom; flags 4: unordered access allowed */
+    if (gd_buffer_on(c, 4, 3, 1, 4, GD_STATE_UNORDERED, gd_round4((nbytes + 3) & ~3L), &m->res) != 0) return -EIO;
+    if (gd_hr(c, gd_m(m->res, GD_RES_MAP, 0, 0, GD_P(&m->map), 0, 0, 0, 0)) != 0 || !m->map) {
+        m->map = 0;
+        gd_mem_free(c, m);
+        return -EIO;
+    }
+    memset(m->map, 0, (size_t)nbytes);
+    m->nbytes = nbytes;
+    return 0;
+}
+
+/* gd_submit_n over gd_mem: nothing is copied in, and gd_finish_m copies nothing back. */
+int gd_submit_m(gd_ctx *c, const char *hlsl, const gd_mem *const *mem, int nbuf, const unsigned int *block,
+                unsigned int count, gd_job *j) {
+    void *lists[1];
+    int r, b;
+    if (!c || !c->dev || !hlsl || !mem || nbuf < 0 || nbuf > GD_MAX_BUF || !block || count == 0 || !j) return -EINVAL;
+    for (b = 0; b < nbuf; b = b + 1) {
+        if (!mem[b] || !mem[b]->res) return -EINVAL;
+    }
+    memset(j, 0, sizeof(*j));
+    c->err[0] = 0;
+    j->lent = 1;
+    r = gd_job_program_kept(c, j, hlsl, nbuf);
+    if (r == 0) r = gd_hr(c, gd_m(c->dev, GD_DEV_COMMAND_ALLOCATOR, 0, GD_P(GD_IID_ALLOC), GD_P(&j->alloc), 0, 0, 0, 0));
+    if (r == 0 && !j->alloc) r = -EIO;
+    if (r == 0) r = gd_hr(c, gd_m(c->dev, GD_DEV_COMMAND_LIST, 0, 0, GD_P(j->alloc), GD_P(j->pso), GD_P(GD_IID_LIST),
+                                  GD_P(&j->list), 0));
+    if (r == 0 && !j->list) r = -EIO;
+    if (r == 0) r = gd_hr(c, gd_m(c->dev, GD_DEV_FENCE, 0, 0, GD_P(GD_IID_FENCE), GD_P(&j->fence), 0, 0, 0));
+    if (r == 0 && !j->fence) r = -EIO;
+    if (r == 0) {
+        gd_m(j->list, GD_LIST_SET_COMPUTE_ROOT_SIGNATURE, GD_P(j->rootsig), 0, 0, 0, 0, 0, 0);
+        for (b = 0; b < nbuf; b = b + 1) {
+            gd_m(j->list, GD_LIST_SET_COMPUTE_ROOT_UAV, (gd_u64)b, gd_m(mem[b]->res, GD_RES_GPU_ADDRESS, 0, 0, 0, 0, 0, 0, 0), 0, 0, 0, 0, 0);
+        }
+        gd_m(j->list, GD_LIST_SET_COMPUTE_ROOT_CONSTANTS, (gd_u64)nbuf, GD_BLOCK_WORDS, GD_P(block), 0, 0, 0, 0);
+        gd_m(j->list, GD_LIST_DISPATCH, ((gd_u64)count + GD_LOCAL - 1) / GD_LOCAL, 1, 1, 0, 0, 0, 0);
+        r = gd_hr(c, gd_m(j->list, GD_LIST_CLOSE, 0, 0, 0, 0, 0, 0, 0));
+    }
+    if (r == 0) {
+        lists[0] = j->list;
+        gd_m(c->queue, GD_QUEUE_EXECUTE, 1, GD_P(lists), 0, 0, 0, 0, 0);
+        r = gd_hr(c, gd_m(c->queue, GD_QUEUE_SIGNAL, GD_P(j->fence), 1, 0, 0, 0, 0, 0));
+    }
+    if (r != 0) { gd_job_free(j); return r == -EINVAL ? r : -EIO; }
+    j->live = 1;
+    return 0;
+}
+
+/* gd_submit_m's finish: waits and releases the job; the results are in the memory already. */
+int gd_finish_m(gd_ctx *c, gd_job *j) {
+    int r;
+    if (!c || !c->dev || !j || !j->live || !j->lent) return -EINVAL;
+    for (;;) {
+        r = gd_status(j);
+        if (r != 0) break;
+        sy_sleep_ms(1);
     }
     gd_job_free(j);
     return r == 1 ? 0 : (r < 0 ? r : -EIO);
