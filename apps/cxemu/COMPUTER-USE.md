@@ -128,7 +128,7 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
 - Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
 - The arm64 firmware machine (`cxemu fw --arch arm64 --firmware AAVMF_CODE.fd --nvme DISK --mcp
   [--serial-log FILE]`, for Windows 11 arm64 and Linux arm64 on HVF, KVM or the soft CPU) serves
-  the same tools. It has a USB xHCI controller (PCI 00:05.0) with one HID device: an absolute
+  the same tools. It has a USB xHCI controller (the first PCI slot after the disks whose interrupt line no disk uses: 00:03.0 with two disks) with one HID device: an absolute
   pointer (report id 1) and a keyboard (report id 2), driven by the guest's inbox drivers, so
   `click`, `move`, `drag`, `scroll`, `type` and `key` work once the guest has loaded its USB stack;
   `screenshot` shows what the guest drew through UEFI GOP (none before the firmware sets it up);
