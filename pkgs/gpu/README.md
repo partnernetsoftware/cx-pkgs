@@ -76,7 +76,9 @@ gg_kern_finish(&c, &j);
 ```
 
 Kernels go to the device on Metal, Direct3D 12 and Vulkan, and to `gk_eval` when the context
-is the CPU (`gg_kern_on_device` says which). Integer results are the same bit for bit on every backend; float
+is the CPU (`gg_kern_on_device` says which). Each backend keeps the last eight compiled kernels of a
+context, so only the first job of a kernel pays for compiling it (`gg_kern_reused` counts the
+jobs that did not). Integer results are the same bit for bit on every backend; float
 results are computed with the device's own single-precision arithmetic (Metal's fast-math is
 turned off for kernels) and the check allows a relative 1e-5. One difference is allowed and
 counted by the check: a device may treat a float below the smallest normal magnitude as zero
@@ -90,7 +92,7 @@ Results are 0 or `-errno`; `gv_open` returns `-ENOENT` when the machine has no V
 | Target | Interface | State |
 | --- | --- | --- |
 | macOS arm64 | Metal (`gpu.mtl`) | **run on a real GPU**: Apple M4 Pro, in CI (`CHECK_GPU metal name=Apple M4 Pro`) |
-| macOS x86_64 | Metal (`gpu.mtl`) | known break on the 0.5.147 floor (that compiler leaves the stack misaligned for the call into the Objective-C runtime); fixed in cx 0.5.150, not yet run |
+| macOS x86_64 | Metal (`gpu.mtl`) | built and run in CI since the floor moved to cx 0.5.151 (0.5.147 left the stack misaligned for the call into the Objective-C runtime); the checks print which device the hosted Intel Mac offers, and it is not counted as a GPU result here |
 | Windows x86_64, arm64 | Direct3D 12 (`gpu.d3d`) | software adapter only (WARP, on CI runners): proves the path, **not yet run on a GPU** |
 | Windows x86_64, arm64 | Vulkan (`gpu.vk`) | second choice on Windows; run only under Wine on a CPU device, **not yet run on a GPU** |
 | Linux x86_64 | Vulkan (`gpu.vk`) | both backends; Mesa lavapipe only (a CPU Vulkan device), **not yet run on a GPU** |

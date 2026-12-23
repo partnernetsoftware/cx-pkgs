@@ -31,6 +31,10 @@
 #pragma cx export sy_aio_watch
 // api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-net.cx
 #pragma cx export sy_aio_close
+// api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-net.cx
+#pragma cx export sy_aio_forget
+// api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-net.cx
+#pragma cx export sy_aio_watch_mod
 // api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-core.cx
 #pragma cx export sy_aio_timer
 // api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-core.cx
@@ -43,6 +47,12 @@
 #pragma cx export sy_aio_ext_done
 // api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-core.cx
 #pragma cx export sy_aio_cancel
+// api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-proc.cx
+#pragma cx export sy_aio_wake
+// api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-proc.cx
+#pragma cx export sy_aio_signal
+// api: returns-neg-errno	linux,macos,windows	std/sys/tests/check-aio-proc.cx
+#pragma cx export sy_aio_child
 #pragma cx dock
 #pragma cx use sys.sysnums
 #pragma cx use sys.syscall
@@ -52,6 +62,8 @@
 #pragma cx use sys.fs
 #pragma cx use sys.net
 #pragma cx use sys.sysinfo
+#pragma cx use sys.sig
+#pragma cx use sys.proc
 #pragma cx import "libSystem" kqueue
 #pragma cx import "libSystem" kevent
 /* L0 sys/aio: the async I/O loop (company-dev-hub docs/products/cx-concurrency-and-async.md,
@@ -78,8 +90,25 @@
    - Completion calls (read, write, accept, connect, recv_from, send_to) do the I/O themselves
      and switch the descriptor to non-blocking. sy_aio_watch only reports readiness.
    - A descriptor that was given to a loop is closed with sy_aio_close, which cancels what is
-     pending on it and forgets what the loop remembers about it.
-   - Idle sources and nothing else do not keep sy_aio_run alive.
+     pending on it and forgets what the loop remembers about it; a watch on it that was ready
+     but not yet delivered gets -ECANCELED too, never the old event. sy_aio_forget does the same
+     and leaves the descriptor open.
+   - A cancelled record may not be submitted again before its last callback has started.
+   - What a watch reports: SY_AIO_READ / SY_AIO_WRITE as asked, and SY_AIO_ERR / SY_AIO_HUP
+     may come with either. A READ watch is reported when the peer has closed (with or without
+     HUP; the read then returns 0) on every back end. A WRITE-only watch is not promised a
+     report for a peer that closed: epoll gives HUP, poll and kqueue may not; the write itself
+     then fails with -EPIPE or -ECONNRESET. (This paragraph has no differential test yet.)
+   - The loop does not change signal dispositions. Writes to sockets never raise SIGPIPE
+     (sys.net sends with MSG_NOSIGNAL / SO_NOSIGPIPE); a write to a pipe whose reader is gone
+     raises it as any write does, so a program that wants -EPIPE as the callback's result
+     ignores SIGPIPE first (sy_sig_ignore).
+   - The reference back end (SY_AIO_BACKEND_POLL, the one Windows has until IOCP) waits for at
+     most 1024 descriptors: the operation that would go over is refused at submit with -ENOSPC
+     and everything already submitted keeps working.
+   - Idle sources and signal watches do not keep sy_aio_run alive; everything else does.
+   - sy_aio_wake is the one call that may come from a signal handler (and, once threads exist,
+     from another thread): it makes a sleeping pass return.
    - An outside completion is named by a token, not by its record: sy_aio_ext_done with the
      token of an operation that was cancelled or is already finished is recognised and dropped,
      also when the record was freed or submitted again.
@@ -101,9 +130,10 @@ enum { SY_AIO_BACKEND_AUTO = 0, SY_AIO_BACKEND_POLL = 1, SY_AIO_BACKEND_EPOLL = 
 
 enum {
     SYA_READ = 1, SYA_WRITE, SYA_ACCEPT, SYA_CONNECT, SYA_RECVFROM, SYA_SENDTO, SYA_WATCH,
-    SYA_TIMER, SYA_POST, SYA_IDLE, SYA_EXT
+    SYA_TIMER, SYA_POST, SYA_IDLE, SYA_EXT, SYA_SIGNAL, SYA_CHILD
 };
-enum { SYA_DONE = 0, SYA_ONFD = 0x5a01, SYA_READY, SYA_INHEAP, SYA_INIDLE, SYA_WAITEXT };
+enum { SYA_DONE = 0, SYA_ONFD = 0x5a01, SYA_READY, SYA_INHEAP, SYA_INIDLE, SYA_WAITEXT, SYA_INSIGS, SYA_INKIDS };
+enum { SYA_NSIG = 65 };
 enum { SYA_F_NB = 1, SYA_F_NOTSOCK = 2, SYA_F_ALWAYS = 4, SYA_F_DIRTY = 8, SYA_F_BLOCKING = 16 };
 enum { SYA_NEV = 256, SYA_PASS_MAX = 1024 };
 
@@ -119,6 +149,7 @@ typedef struct sya_op {
     long every;          /* timer: period in ms; idle: longest sleep in us; others: repeat flag */
     int fd, kind;
     int events, state;   /* events: watch bits; timer: heap slot; ext: token slot */
+    int internal, pad;   /* internal: the loop's own wake watch, not counted and not reported */
     unsigned char win[120];   /* reserved for the IOCP back end: OVERLAPPED (32) + AcceptEx addresses (88) */
 } sya_op;
 
@@ -135,9 +166,17 @@ struct sy_aio {
     sya_ext *ext;
     int extcap, extfree;   /* extfree: head of the free slot list, -1 when empty */
     long npending, nready;
-    sya_q ready, idle;
+    sya_q ready, idle, sigs, kids;
+    int wake_r, wake_w;     /* eventfd (both the same) or a pipe */
+    volatile int waking;
+    int kids_due, kids_evented;
+    long long kids_next;
+    sya_op wakeop;
     sya_fd *fds;          /* open-addressing table keyed by descriptor (Windows socket descriptors are sparse) */
     int fdcap, nused, nlive;
+    int resync;            /* the dirty list could not grow: flush looks at the whole table once */
+    sy_pollfd_t *pollbuf;  /* the reference back end's list for sy_poll; per loop, so two loops never share it */
+    int pollstart;
     int *dirty;
     int ndirty, dirtycap;
     sya_op **heap;
@@ -297,7 +336,9 @@ static int sya_mark(sy_aio_t *L, sya_fd *e) {
     if (L->ndirty == L->dirtycap) {
         int cap = L->dirtycap ? L->dirtycap * 2 : 64;
         int *d = (int *)realloc(L->dirty, (size_t)cap * sizeof *d);
-        if (!d) return -ENOMEM;
+        /* no room to note the change: the next flush looks at every descriptor instead, so a
+           change is never lost and this call cannot fail */
+        if (!d) { L->resync = 1; return 0; }
         L->dirty = d;
         L->dirtycap = cap;
     }
@@ -309,7 +350,7 @@ static int sya_mark(sy_aio_t *L, sya_fd *e) {
 
 static int sya_dir(const sya_op *op) {
     switch (op->kind) {
-    case SYA_READ: case SYA_ACCEPT: case SYA_RECVFROM: return SY_AIO_READ;
+    case SYA_READ: case SYA_ACCEPT: case SYA_RECVFROM: case SYA_CHILD: return SY_AIO_READ;
     case SYA_WRITE: case SYA_CONNECT: case SYA_SENDTO: return SY_AIO_WRITE;
     }
     return op->events & (SY_AIO_READ | SY_AIO_WRITE);
@@ -365,10 +406,23 @@ static int sya_try(sya_fd *e, sya_op *op, long *res) {
     case SYA_SENDTO:
         r = sy_udp_send_to(op->fd, op->buf, op->len, (const sy_addr_t *)op->addr);
         break;
+    case SYA_CHILD:
+        r = sy_wait((int)op->len, 1);   /* -EAGAIN while it still runs */
+        break;
     }
     if (sya_again(r)) return 0;
     *res = r;
     return 1;
+}
+
+static int sya_be_set(sy_aio_t *L, int fd, int reg, int want);
+
+/* A child's pidfd is done with: out of the kernel's set, closed, forgotten. */
+static void sya_child_fd_end(sy_aio_t *L, sya_fd *e) {
+    int fd = e->fd;
+    if (e->reg) (void)sya_be_set(L, fd, e->reg, 0);
+    sya_forget(L, e);
+    (void)sy_close(fd);
 }
 
 /* The descriptor FD has BITS: run what is queued on it, in order, one direction stops at the
@@ -387,6 +441,7 @@ static void sya_fd_run(sy_aio_t *L, int fd, int bits) {
             if (op->kind == SYA_CONNECT) (void)sy_close(op->fd);
             res = -EBADF;
         } else if (op->kind == SYA_WATCH) {
+            if (!dir) continue;   /* its events are turned off (sy_aio_watch_mod): nothing is reported to it */
             if (!((bits & dir) || all)) continue;
             res = bits & (dir | SY_AIO_ERR | SY_AIO_HUP);
         } else {
@@ -402,6 +457,7 @@ static void sya_fd_run(sy_aio_t *L, int fd, int bits) {
         sya_unlink(&e->ops, op);
         sya_ready(L, op, res);
         if (op->kind == SYA_CONNECT && res < 0) { sya_forget(L, e); return; }   /* its socket is closed */
+        if (op->kind == SYA_CHILD) { sya_child_fd_end(L, e); return; }
     }
     (void)sya_mark(L, e);
 }
@@ -418,6 +474,16 @@ static void sya_fd_run(sy_aio_t *L, int fd, int bits) {
 #define SYA_EV_SIZE 12
 #define SYA_EV_DATA 4
 #endif
+
+/* An eventfd (non-blocking, close-on-exec), or -errno. */
+static int sya_lnx_eventfd(void) {
+    return (int)sy_syscall6(SYA_NUM(sya_eventfd2), 0, 0x80000 | 0x800, 0, 0, 0);   /* EFD_CLOEXEC | EFD_NONBLOCK */
+}
+
+/* A descriptor that becomes readable when PID ends, or -errno (-ENOSYS before Linux 5.3). */
+static int sya_lnx_pidfd(long pid) {
+    return (int)sy_syscall6(SYA_NUM(sya_pidfd_open), pid, 0, 0, 0, 0);
+}
 
 static int sya_ep_open(void) {
     return (int)sy_syscall6(SYA_NUM(sya_epoll_create1), 0x80000 /* EPOLL_CLOEXEC */, 0, 0, 0, 0);
@@ -452,6 +518,7 @@ static int sya_ep_wait(sy_aio_t *L, long long us) {
         ts[0] = us / 1000000;
         ts[1] = (us % 1000000) * 1000;
         n = sy_syscall6(SYA_NUM(sya_epoll_pwait2), L->kfd, (long)L->evbuf, SYA_NEV, (long)ts, 0);
+        if (n == -EPERM) n = -ENOSYS;   /* a seccomp sandbox that does not know the call */
         if (n == -ENOSYS) L->pwait2 = 0;
     }
     if (n == -ENOSYS) {
@@ -523,6 +590,19 @@ static int sya_kq_set(sy_aio_t *L, int fd, int reg, int want) {
     return rc;
 }
 
+/* Ask for one event when PID ends. 0, or -errno (-ESRCH: it is already gone). */
+static int sya_kq_proc(sy_aio_t *L, long pid) {
+    extern int kevent(int kq, const void *changes, int nchanges, void *events, int nevents, const void *timeout);
+    sya_kev ch;
+    memset(&ch, 0, sizeof ch);
+    ch.ident = (unsigned long)pid; ch.filter = -5;   /* EVFILT_PROC */
+    ch.flags = 0x0001 | 0x0010;                      /* EV_ADD | EV_ONESHOT */
+    ch.fflags = 0x80000000U;                         /* NOTE_EXIT */
+    errno = 0;
+    if (kevent(L->kfd, &ch, 1, 0, 0, 0) < 0) return errno ? -errno : -EIO;
+    return 0;
+}
+
 static int sya_kq_wait(sy_aio_t *L, long long us) {
     extern int kevent(int kq, const void *changes, int nchanges, void *events, int nevents, const void *timeout);
     sya_kev *ev = (sya_kev *)L->evbuf;
@@ -533,7 +613,9 @@ static int sya_kq_wait(sy_aio_t *L, long long us) {
     n = kevent(L->kfd, 0, 0, ev, SYA_NEV, us < 0 ? 0 : (const void *)ts);
     if (n < 0) return errno == EINTR ? 0 : errno ? -errno : -EIO;
     for (i = 0; i < n; i += 1) {
-        int bits = ev[i].filter == -1 ? SY_AIO_READ : ev[i].filter == -2 ? SY_AIO_WRITE : 0;
+        int bits;
+        if (ev[i].filter == -5) { L->kids_due = 1; continue; }   /* EVFILT_PROC: a watched child ended */
+        bits = ev[i].filter == -1 ? SY_AIO_READ : ev[i].filter == -2 ? SY_AIO_WRITE : 0;
         if (ev[i].flags & 0x8000) bits |= SY_AIO_HUP;   /* EV_EOF */
         if (ev[i].flags & 0x4000) bits |= SY_AIO_ERR;   /* EV_ERROR */
         sya_fd_run(L, (int)ev[i].ident, bits);
@@ -543,14 +625,37 @@ static int sya_kq_wait(sy_aio_t *L, long long us) {
 #endif
 
 /* The reference back end: every descriptor with something queued goes into one sy_poll. */
+/* 1 when the reference back end cannot take one more descriptor: sy_poll takes SY_POLL_MAX
+   entries in one call, so the operation that would go over is refused at submit (-ENOSPC) and
+   the loop keeps running. E is the descriptor's entry; one that has work queued is counted already. */
+static int sya_poll_full(const sy_aio_t *L, const sya_fd *e) {
+    int i, n = 0;
+    if (L->backend != SY_AIO_BACKEND_POLL || e->ops.head || L->nlive < SY_POLL_MAX) return 0;
+    for (i = 0; i < L->fdcap; i += 1)
+        if (L->fds[i].used == 1 && L->fds[i].ops.head && !(L->fds[i].flags & SYA_F_ALWAYS)) n += 1;
+    return n >= SY_POLL_MAX;
+}
+
 static int sya_poll_wait(sy_aio_t *L, long long us) {
-    static sy_pollfd_t p[SY_POLL_MAX];
-    int n = 0, fd, r, i;
+    sy_pollfd_t *p = L->pollbuf;
+    int n = 0, k, fd, r, i;
     long ms = us < 0 ? -1 : (long)((us + 999) / 1000);
-    for (fd = 0; fd < L->fdcap; fd += 1) {
-        int reg = L->fds[fd].reg;
+    if (!p) {
+        p = (sy_pollfd_t *)malloc((size_t)SY_POLL_MAX * sizeof *p);
+        if (!p) return -ENOMEM;
+        L->pollbuf = p;
+    }
+    /* Submit refuses what would go over SY_POLL_MAX; a repeating watch that is armed again in the
+       same pass can still exceed it for a moment. Then one call takes the first SY_POLL_MAX from
+       a start that moves on, so nobody is left out for good and the loop never stops. */
+    if (L->fdcap > 0) L->pollstart = (L->pollstart + 1) % L->fdcap;
+    for (k = 0; k < L->fdcap; k += 1) {
+        int reg;
+        fd = L->pollstart + k;
+        if (fd >= L->fdcap) fd -= L->fdcap;
+        reg = L->fds[fd].reg;
         if (L->fds[fd].used != 1 || !reg || (L->fds[fd].flags & SYA_F_ALWAYS)) continue;
-        if (n == SY_POLL_MAX) return -E2BIG;
+        if (n == SY_POLL_MAX) break;
         p[n].fd = L->fds[fd].fd;
         p[n].events = (short)reg;
         p[n].revents = 0;
@@ -561,6 +666,43 @@ static int sya_poll_wait(sy_aio_t *L, long long us) {
     for (i = 0; i < n; i += 1)
         if (p[i].revents) sya_fd_run(L, p[i].fd, (int)(unsigned short)p[i].revents);
     return r;
+}
+
+/* The two ends of the wake channel into FDS: one eventfd on Linux, a pipe elsewhere. */
+static int sya_wake_open(int fds[2]) {
+#if defined(__linux__)
+    int fd = sya_lnx_eventfd();
+    if (fd >= 0) { fds[0] = fd; fds[1] = fd; return 0; }
+#endif
+    return sy_pipe(fds);
+}
+
+static int sya_pidfd_os(long pid) {
+#if defined(__linux__)
+    return sya_lnx_pidfd(pid);
+#else
+    (void)pid;
+    return -ENOSYS;
+#endif
+}
+
+/* 1 when the back end will report the end of PID by an event, 0 when it has to be asked. */
+static int sya_proc_event_os(sy_aio_t *L, long pid) {
+#if defined(__APPLE__)
+    if (L->backend == SY_AIO_BACKEND_KQUEUE) return sya_kq_proc(L, pid) == 0;
+#endif
+    (void)L; (void)pid;
+    return 0;
+}
+
+/* Signal handlers on Windows run deferred, from sy_sig_poll on the main thread, and nothing
+   wakes the loop for them: 1 there, so a pass with signal watches sleeps in short slices. */
+static int sya_sig_deferred_os(void) {
+#if defined(_WIN32)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 static int sya_be_auto(void) {
@@ -607,33 +749,42 @@ static int sya_be_wait(sy_aio_t *L, long long us) {
 
 /* Bring the kernel's view of every changed descriptor up to date. Returns 1 when a descriptor
    that is always ready (a regular file under epoll) has work, so the wait must not sleep. */
+/* Bring what the back end waits for on E in line with what is queued on it. */
+static void sya_sync(sy_aio_t *L, sya_fd *e) {
+    int want, rc;
+    e->flags &= ~SYA_F_DIRTY;
+    want = sya_want(e);
+    if (want == e->reg) return;
+    if (e->flags & SYA_F_ALWAYS) { e->reg = want; return; }
+    rc = sya_be_set(L, e->fd, e->reg, want);
+    if (rc == 1) {
+        e->flags |= SYA_F_ALWAYS;
+        L->nalways = L->nalways + 1;
+        e->reg = want;
+    } else if (rc < 0) {
+        /* the descriptor cannot be watched: everything queued on it ends with the error */
+        sya_op *op;
+        while ((op = e->ops.head) != 0) {
+            sya_unlink(&e->ops, op);
+            if (op->kind == SYA_CONNECT) { (void)sy_close(op->fd); sya_ready(L, op, rc); sya_forget(L, e); break; }
+            sya_ready(L, op, rc);
+        }
+        e->reg = 0;
+    } else {
+        e->reg = want;
+    }
+}
+
 static int sya_flush(sy_aio_t *L) {
     int i, busy = 0;
     for (i = 0; i < L->ndirty; i += 1) {
-        int fd = L->dirty[i], want, rc;
-        sya_fd *e = sya_find(L, fd);
-        if (!e) continue;
-        e->flags &= ~SYA_F_DIRTY;
-        want = sya_want(e);
-        if (want == e->reg) continue;
-        if (e->flags & SYA_F_ALWAYS) { e->reg = want; continue; }
-        rc = sya_be_set(L, fd, e->reg, want);
-        if (rc == 1) {
-            e->flags |= SYA_F_ALWAYS;
-            L->nalways = L->nalways + 1;
-            e->reg = want;
-        } else if (rc < 0) {
-            /* the descriptor cannot be watched: everything queued on it ends with the error */
-            sya_op *op;
-            while ((op = e->ops.head) != 0) {
-                sya_unlink(&e->ops, op);
-                if (op->kind == SYA_CONNECT) { (void)sy_close(op->fd); sya_ready(L, op, rc); sya_forget(L, e); break; }
-                sya_ready(L, op, rc);
-            }
-            e->reg = 0;
-        } else {
-            e->reg = want;
-        }
+        sya_fd *e = sya_find(L, L->dirty[i]);
+        if (e) sya_sync(L, e);
+    }
+    if (L->resync) {
+        L->resync = 0;
+        for (i = 0; i < L->fdcap; i += 1)
+            if (L->fds[i].used == 1) sya_sync(L, &L->fds[i]);
     }
     L->ndirty = 0;
     for (i = 0; L->nalways && i < L->fdcap; i += 1) {
@@ -651,6 +802,81 @@ static int sya_flush(sy_aio_t *L) {
         L->ndirty = 0;
     }
     return busy;
+}
+
+/* ---- wake-up, signals, children ---- */
+
+static volatile int sya_sig_cnt[SYA_NSIG];
+static sy_aio_t *sya_sig_loop[SYA_NSIG];
+
+/* Make a pass that sleeps (or the next one) return. The one call that is safe from a signal
+   handler; from another thread once threads exist. */
+void sy_aio_wake(sy_aio_t *L) {
+    static const unsigned long long one = 1;
+    if (!L || L->wake_w < 0) return;
+    if (__sync_val_compare_and_swap(&L->waking, 0, 1) != 0) return;   /* one byte in flight is enough */
+    (void)sy_write(L->wake_w, &one, L->wake_r == L->wake_w ? 8 : 1);
+}
+
+static void sya_wake_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)L; (void)op; (void)res; (void)ctx;   /* sya_wake_drain did the work */
+}
+
+/* Right after the wait and before anything is looked at: empty the channel, then allow the next
+   wake to write. A wake that arrives later (a signal during the callbacks) leaves a byte for the
+   next pass, so it cannot be lost; reading before clearing means the flag is never left set
+   over an empty channel. */
+static void sya_wake_drain(sy_aio_t *L) {
+    unsigned long long v;
+    if (!L->waking || L->wake_r < 0) return;
+    (void)sy_read(L->wake_r, &v, L->wake_r == L->wake_w ? 8 : 1);
+    (void)__sync_val_compare_and_swap(&L->waking, 1, 0);
+}
+
+static void sya_sig_hit(int sig) {
+    sy_aio_t *L;
+    if (sig <= 0 || sig >= SYA_NSIG) return;
+    (void)__sync_fetch_and_add(&sya_sig_cnt[sig], 1);
+    L = sya_sig_loop[sig];
+    if (L) sy_aio_wake(L);
+}
+
+static void sya_sig_release(sya_op *op) {
+    int sig = op->fd;
+    if (sig <= 0 || sig >= SYA_NSIG) return;
+    (void)sy_sig_default(sig);
+    sya_sig_loop[sig] = 0;
+}
+
+/* Signals that arrived become results of their watches. */
+static void sya_sig_harvest(sy_aio_t *L) {
+    sya_op *op, *nx;
+    if (sya_sig_deferred_os()) (void)sy_sig_poll();
+    for (op = L->sigs.head; op; op = nx) {
+        int n = __sync_fetch_and_and(&sya_sig_cnt[op->fd], 0);
+        nx = op->next;
+        if (n <= 0) continue;
+        sya_unlink(&L->sigs, op);
+        sya_ready(L, op, n);
+    }
+}
+
+/* Children that are asked, not reported through a descriptor: look at each when an event said
+   one ended or the interval is over (20 ms when nothing reports them, else 250 ms as a net). */
+static void sya_kids_scan(sy_aio_t *L, long long now) {
+    sya_op *op, *nx;
+    if (!L->kids.head) return;
+    if (!L->kids_due && now < L->kids_next) return;
+    L->kids_due = 0;
+    L->kids_evented = 1;
+    for (op = L->kids.head; op; op = nx) {
+        long r = sy_wait((int)op->len, 1);
+        nx = op->next;
+        if (r == -EAGAIN) { if (!op->events) L->kids_evented = 0; continue; }
+        sya_unlink(&L->kids, op);
+        sya_ready(L, op, r);
+    }
+    L->kids_next = now + (L->kids_evented ? 250000 : 20000);
 }
 
 /* ---- the loop ---- */
@@ -680,6 +906,31 @@ int sy_aio_new(sy_aio_t **out, int backend) {
         free(L);
         return rc;
     }
+    L->wake_r = -1;
+    L->wake_w = -1;
+    {
+        int w[2], rc = sya_wake_open(w);
+        sya_fd *e = rc == 0 ? sya_ent(L, w[0]) : 0;
+        if (!e || sya_mark(L, e) < 0) {
+            if (rc == 0) { (void)sy_close(w[0]); if (w[1] != w[0]) (void)sy_close(w[1]); }
+            if (L->kfd >= 0) (void)sy_close(L->kfd);
+            free(L->fds); free(L->dirty); free(L);
+            return rc < 0 ? rc : -ENOMEM;
+        }
+        (void)sy_fd_nonblock(w[0], 1);
+        if (w[1] != w[0]) (void)sy_fd_nonblock(w[1], 1);
+        L->wake_r = w[0];
+        L->wake_w = w[1];
+        memset(&L->wakeop, 0, sizeof L->wakeop);
+        L->wakeop.kind = SYA_WATCH;
+        L->wakeop.fd = w[0];
+        L->wakeop.fn = sya_wake_cb;
+        L->wakeop.events = SY_AIO_READ;
+        L->wakeop.every = 1;
+        L->wakeop.internal = 1;
+        L->wakeop.state = SYA_ONFD;
+        sya_push(&e->ops, &L->wakeop);
+    }
     *out = L;
     return 0;
 }
@@ -687,9 +938,13 @@ int sy_aio_new(sy_aio_t **out, int backend) {
 /* Free a loop. 0, -EINVAL, or -EBUSY while an operation is pending (idle sources included). */
 int sy_aio_free(sy_aio_t *L) {
     if (!L) return -EINVAL;
-    if (L->in_step || L->npending || L->idle.head || L->ready.head) return -EBUSY;
+    if (L->in_step || L->npending || L->idle.head || L->sigs.head) return -EBUSY;
+    if (L->ready.head && (L->ready.head != (sya_op *)&L->wakeop || L->ready.tail != L->ready.head)) return -EBUSY;
+    if (L->wake_r >= 0) (void)sy_close(L->wake_r);
+    if (L->wake_w >= 0 && L->wake_w != L->wake_r) (void)sy_close(L->wake_w);
     if (L->kfd >= 0) (void)sy_close(L->kfd);
     free(L->fds);
+    free(L->pollbuf);
     free(L->dirty);
     free(L->heap);
     free(L->ext);
@@ -713,7 +968,7 @@ long sy_aio_next_ms(const sy_aio_t *L) {
 void sy_aio_stop(sy_aio_t *L) { if (L) L->stop = 1; }
 
 static int sya_repeats(const sya_op *op) {
-    return op->every != 0 && (op->kind == SYA_WATCH || op->kind == SYA_TIMER || op->kind == SYA_IDLE);
+    return op->every != 0 && (op->kind == SYA_WATCH || op->kind == SYA_TIMER || op->kind == SYA_IDLE || op->kind == SYA_SIGNAL);
 }
 
 /* One pass: wait at most TIMEOUT_MS (negative: until something happens; 0: do not wait), then
@@ -735,10 +990,19 @@ long sy_aio_step(sy_aio_t *L, long timeout_ms) {
     }
     for (op = L->idle.head; op && us != 0; op = op->next)
         if (us < 0 || op->every - 1 < us) us = op->every - 1;
-    if (us < 0 && !L->npending) us = 0;
+    if (us != 0 && L->kids.head) {
+        long long left = L->kids_due ? 0 : L->kids_next - sya_now_us();
+        if (left < 0) left = 0;
+        if (us < 0 || left < us) us = left;
+    }
+    if (us != 0 && L->sigs.head && sya_sig_deferred_os() && (us < 0 || us > 50000)) us = 50000;
+    if (us < 0 && !L->npending && !L->sigs.head) us = 0;
     rc = sya_be_wait(L, us);
     if (rc < 0) return rc;
+    sya_wake_drain(L);
     now = sya_now_us();
+    if (L->sigs.head) sya_sig_harvest(L);
+    sya_kids_scan(L, now);
     while (L->nheap && L->heap[0]->when <= now) {
         op = L->heap[0];
         sya_heap_del(L, op);
@@ -762,6 +1026,18 @@ long sy_aio_step(sy_aio_t *L, long timeout_ms) {
         fn = op->fn;
         ctx = op->ctx;
         res = op->res;
+        if (op->kind == SYA_WATCH && res == 0) {
+            /* sy_aio_watch_mod took away the events this report was for: no callback, the watch
+               waits again for what it asks for now */
+            sya_fd *e = sya_ent(L, op->fd);
+            if (e) {
+                op->state = SYA_ONFD;
+                sya_push(&e->ops, op);
+                (void)sya_mark(L, e);
+                continue;
+            }
+            res = -ENOMEM;
+        }
         if (sya_repeats(op) && res >= 0) {
             if (op->kind == SYA_WATCH) {
                 sya_fd *e = sya_ent(L, op->fd);
@@ -777,17 +1053,29 @@ long sy_aio_step(sy_aio_t *L, long timeout_ms) {
             } else if (op->kind == SYA_IDLE) {
                 op->state = SYA_INIDLE;
                 sya_push(&L->idle, op);
+            } else if (op->kind == SYA_SIGNAL) {
+                op->state = SYA_INSIGS;
+                sya_push(&L->sigs, op);
             } else {
-                op->when = op->when + (long long)op->every * 1000;
-                if (op->when <= now) op->when = now + (long long)op->every * 1000;
-                if (sya_heap_add(L, op) < 0) { op->state = SYA_DONE; L->npending = L->npending - 1; }
+                {
+                    /* a period too long to count in microseconds means "never again" */
+                    long long room = 0x7fffffffffffffffLL - (op->when > now ? op->when : now);
+                    if ((long long)op->every > room / 1000) op->when = 0x7fffffffffffffffLL;
+                    else {
+                        op->when = op->when + (long long)op->every * 1000;
+                        if (op->when <= now) op->when = now + (long long)op->every * 1000;
+                    }
+                }
+                /* cannot be put back: this callback is its last one and says why */
+                if (sya_heap_add(L, op) < 0) { op->state = SYA_DONE; L->npending = L->npending - 1; res = -ENOMEM; }
             }
         } else {
             op->state = SYA_DONE;
-            if (op->kind != SYA_IDLE) L->npending = L->npending - 1;
+            if (op->kind == SYA_SIGNAL) sya_sig_release(op);
+            else if (op->kind != SYA_IDLE && !op->internal) L->npending = L->npending - 1;
         }
         fn(L, (sy_aio_op_t *)op, res, ctx);
-        n += 1;
+        if (!(op == &L->wakeop)) n += 1;
     }
     L->in_step = 0;
     return n;
@@ -826,6 +1114,7 @@ static int sya_submit_fd(sy_aio_t *L, sya_op *op) {
     long res = 0;
     int dir = sya_dir(op), ahead = 0;
     if (!e) return op->fd < 0 ? -EBADF : -ENOMEM;
+    if (sya_poll_full(L, e)) return -ENOSPC;
     if (op->kind != SYA_WATCH) {
         if (!(e->flags & SYA_F_NB)) {
             int rc = sy_fd_nonblock(op->fd, 1);
@@ -890,7 +1179,11 @@ int sy_aio_connect(sy_aio_t *L, sy_aio_op_t *op, const sy_addr_t *to, sy_aio_fn 
         if (!e) { (void)sy_close(fd); return -ENOMEM; }
         e->flags |= SYA_F_NB;
         o->fd = fd;
-        if (inprog) return sya_submit_fd(L, o);
+        if (inprog) {
+            int rc = sya_submit_fd(L, o);
+            if (rc < 0) { sya_forget(L, e); (void)sy_close(fd); o->state = SYA_DONE; }
+            return rc;
+        }
     }
     L->npending = L->npending + 1;
     sya_ready(L, o, fd);
@@ -937,7 +1230,10 @@ int sy_aio_timer(sy_aio_t *L, sy_aio_op_t *op, long after_ms, long every_ms, sy_
     sya_op *o = sya_init(L, op, SYA_TIMER, -1, fn, ctx);
     int rc;
     if (!o || after_ms < 0 || every_ms < 0) return -EINVAL;
-    o->when = sya_now_us() + (long long)after_ms * 1000;
+    o->when = sya_now_us();
+    /* a delay too long to count in microseconds means "never": the far end of the clock */
+    if ((long long)after_ms > (0x7fffffffffffffffLL - o->when) / 1000) o->when = 0x7fffffffffffffffLL;
+    else o->when += (long long)after_ms * 1000;
     o->every = every_ms;
     rc = sya_heap_add(L, o);
     if (rc < 0) { o->state = SYA_DONE; return rc; }
@@ -1016,20 +1312,98 @@ int sy_aio_ext_done(sy_aio_t *L, long long token, long res) {
     return 0;
 }
 
+/* Watch signal SIG: FN is called with RES = the number of arrivals since its last call, until the
+   watch is cancelled (then the signal's default action is back). One watch per signal in the
+   process: -EBUSY for a second one, and the signal must not be handled through sys.sig or
+   sys.sigwatch at the same time. The disposition is a handler, so a child process started
+   meanwhile gets the signal's default action as usual. Does not keep sy_aio_run alive. Windows
+   knows SIGINT and SIGTERM (console control events); others are -ENOSYS there. */
+int sy_aio_signal(sy_aio_t *L, sy_aio_op_t *op, int sig, sy_aio_fn fn, void *ctx) {
+    sya_op *o;
+    int rc;
+    if (sig <= 0 || sig >= SYA_NSIG) return -EINVAL;
+    if (sya_sig_loop[sig]) return -EBUSY;
+    o = sya_init(L, op, SYA_SIGNAL, sig, fn, ctx);
+    if (!o) return -EINVAL;
+    (void)__sync_fetch_and_and(&sya_sig_cnt[sig], 0);
+    sya_sig_loop[sig] = L;
+    rc = sy_sig_handle(sig, sya_sig_hit);
+    if (rc < 0) { sya_sig_loop[sig] = 0; return rc; }
+    o->every = 1;
+    o->state = SYA_INSIGS;
+    sya_push(&L->sigs, o);
+    return 0;
+}
+
+/* Wait for the child process PID to end and reap it. RES: its exit status as sy_wait gives it
+   (the code, or 128 + the signal that ended it), or -errno (-ECHILD: not a child of this
+   process, or reaped elsewhere). A child that has already ended is reported in the next pass.
+   Windows: RES is -ENOSYS until the IOCP back end brings child exit there (job object). */
+int sy_aio_child(sy_aio_t *L, sy_aio_op_t *op, long pid, sy_aio_fn fn, void *ctx) {
+    sya_op *o = sya_init(L, op, SYA_CHILD, -1, fn, ctx);
+    long first;
+    int pfd;
+    if (!o || pid <= 0 || pid > 0x7fffffffL) return -EINVAL;
+    o->len = pid;
+    /* already ended, or not ours to wait for: the answer is known now */
+    first = sy_wait((int)pid, 1);
+    if (first != -EAGAIN) {
+        L->npending = L->npending + 1;
+        sya_ready(L, o, first);
+        return 0;
+    }
+    pfd = sya_pidfd_os(pid);
+    if (pfd >= 0) {
+        sya_fd *e = sya_ent(L, pfd);
+        if (e && sya_poll_full(L, e)) {
+            /* the reference back end has no room for one more descriptor: ask for this child instead */
+            sya_forget(L, e);
+            (void)sy_close(pfd);
+            pfd = -1;
+        } else if (!e || sya_mark(L, e) < 0) {
+            (void)sy_close(pfd);
+            return -ENOMEM;
+        } else {
+            e->flags |= SYA_F_NB;
+            o->fd = pfd;
+            o->state = SYA_ONFD;
+            sya_push(&e->ops, o);
+        }
+    }
+    if (pfd < 0) {
+        o->events = sya_proc_event_os(L, pid);   /* 1: the back end reports its end */
+        o->state = SYA_INKIDS;
+        sya_push(&L->kids, o);
+        {
+            long long due = sya_now_us() + (o->events ? 250000 : 20000);
+            if (!L->kids.head->next || due < L->kids_next) L->kids_next = due;
+        }
+    }
+    L->npending = L->npending + 1;
+    return 0;
+}
+
 /* Cancel a pending operation: its callback comes from the next pass with -ECANCELED, or with
    the real result when it was already finished and only waiting for its callback (a repeating
    operation always ends with -ECANCELED). 0, or -ENOENT when OP is not pending. */
 int sy_aio_cancel(sy_aio_t *L, sy_aio_op_t *op) {
     sya_op *o = (sya_op *)op;
     sya_fd *e;
-    if (!L || !o) return -EINVAL;
+    if (!L || !o || o->internal) return -EINVAL;
     switch (o->state) {
     case SYA_ONFD:
         e = sya_find(L, o->fd);
         if (!e) return -ENOENT;
         sya_unlink(&e->ops, o);
         if (o->kind == SYA_CONNECT) { (void)sy_close(o->fd); sya_forget(L, e); }
+        else if (o->kind == SYA_CHILD) sya_child_fd_end(L, e);
         else (void)sya_mark(L, e);
+        break;
+    case SYA_INSIGS:
+        sya_unlink(&L->sigs, o);
+        break;
+    case SYA_INKIDS:
+        sya_unlink(&L->kids, o);
         break;
     case SYA_INHEAP:
         sya_heap_del(L, o);
@@ -1050,23 +1424,62 @@ int sy_aio_cancel(sy_aio_t *L, sy_aio_op_t *op) {
     return 0;
 }
 
-/* Close FD: what is pending on it is cancelled (callbacks with -ECANCELED), the loop forgets the
-   descriptor, then it is closed. The result of the close, or -EINVAL. */
-int sy_aio_close(sy_aio_t *L, int fd) {
+/* Change the events a pending sy_aio_watch waits for (SY_AIO_READ, SY_AIO_WRITE, or 0 for none
+   for now), without cancelling it: for readiness code that turns write interest on and off.
+   With 0 the back end does not wait on the descriptor at all for this watch, so a peer that
+   closes is not reported and cannot make the loop spin. A report that is ready but not yet
+   delivered is cut down to the new events (no callback when nothing is left). Allowed inside
+   the watch's own callback when it repeats. 0, -EINVAL, or -ENOENT with no other effect when OP
+   is not a pending watch (it has ended, or was cancelled and waits for its last callback). */
+int sy_aio_watch_mod(sy_aio_t *L, sy_aio_op_t *op, int events) {
+    sya_op *o = (sya_op *)op;
+    sya_fd *e;
+    if (!L || !o || o->internal || (events & ~(SY_AIO_READ | SY_AIO_WRITE))) return -EINVAL;
+    if (o->kind != SYA_WATCH || (o->state != SYA_ONFD && o->state != SYA_READY)) return -ENOENT;
+    if (o->state == SYA_READY && o->res < 0) return -ENOENT;
+    if (o->events == events) return 0;
+    o->events = events;
+    if (o->state == SYA_ONFD) {
+        e = sya_find(L, o->fd);
+        if (e) (void)sya_mark(L, e);
+    } else {
+        o->res &= events ? (long)(events | SY_AIO_ERR | SY_AIO_HUP) : 0L;
+        if (!(o->res & (SY_AIO_READ | SY_AIO_WRITE)) && !events) o->res = 0;
+    }
+    return 0;
+}
+
+/* Take FD out of the loop without closing it: what is pending on it is cancelled (callbacks with
+   -ECANCELED), the back end's registration is removed inside this call, while the descriptor is
+   still open (a later close alone would not remove a duplicated descriptor from epoll), and the
+   loop forgets what it knows about it. The promise is "the loop has no operation on FD any
+   more", not that another loop can take it over: on the Windows completion back end a handle
+   stays tied to the first loop it was given to. 0, -EINVAL, or -EBUSY when a connect or a
+   child-exit watch owns FD. */
+int sy_aio_forget(sy_aio_t *L, int fd) {
     sya_fd *e;
     sya_op *o;
-    if (!L || fd < 0) return -EINVAL;
+    if (!L || fd < 0 || fd == L->wake_r || fd == L->wake_w) return -EINVAL;
     e = sya_find(L, fd);
     if (e) {
         while ((o = e->ops.head) != 0) {
             sya_unlink(&e->ops, o);
+            if (o->kind == SYA_CONNECT || o->kind == SYA_CHILD) { (void)sya_mark(L, e); sya_push(&e->ops, o); return -EBUSY; }
             sya_ready(L, o, -ECANCELED);
         }
         if (e->reg && !(e->flags & SYA_F_ALWAYS)) (void)sya_be_set(L, fd, e->reg, 0);
         sya_forget(L, e);
     }
-    /* a repeating watch that is between two callbacks must not be armed again */
+    /* a watch that is ready but not yet delivered must not report the old descriptor's event (the
+       number may belong to a new one by then), and a repeating one must not be armed again */
     for (o = L->ready.head; o; o = o->next)
-        if (o->kind == SYA_WATCH && o->fd == fd && sya_repeats(o) && o->res >= 0) o->res = -ECANCELED;
+        if (o->kind == SYA_WATCH && o->fd == fd && o->res >= 0) o->res = -ECANCELED;
+    return 0;
+}
+
+/* Close FD: sy_aio_forget, then the descriptor is closed. The result of the close, or -EINVAL. */
+int sy_aio_close(sy_aio_t *L, int fd) {
+    int rc = sy_aio_forget(L, fd);
+    if (rc < 0) return rc;
     return sy_close(fd);
 }
