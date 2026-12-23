@@ -31,6 +31,12 @@ tests, parts of which come from node-semver (ISC) and, for glob, from micromatch
 globlin and fast-glob (MIT), as is part of Bun's glob matcher itself, and for node:path from Node.js (MIT), which Bun's path code follows. No upstream source file is included. The
 notices are in `apps/cxbun/NOTICE.md`; the upstream commit and paths are in `apps/cxbun/upstream.tsv`.
 
+One test data file there is not under this repository's licence:
+`apps/cxbun/tests/vectors/md-spec.vectors.tsv` holds the examples of the CommonMark Spec 0.31.2
+(John MacFarlane) and of the GitHub Flavored Markdown Spec 0.29, as Bun's tests carry them, and
+is under CC-BY-SA 4.0 like the two specifications. Bun's Markdown code, which `apps/cxbun/bun/md.cx`
+follows, is a port of MD4C (MIT, Martin Mitáš).
+
 ## Libraries loaded at run time
 
 `sqlite.db` (`pkgs/sqlite/db.cx`) calls the host's libsqlite3 at run time. No

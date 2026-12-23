@@ -38,14 +38,17 @@
 #pragma cx use sys.sysinfo
 #pragma cx use sys.syscall
 #pragma cx use sys.sigwatch
+#pragma cx use sysx.net
 #pragma cx use sys.roots
 #pragma cx use mem.heap
 #pragma cx use text.text
+#pragma cx use text.codec
 #pragma cx use json.json
 #pragma cx use crypto.sha256
 #pragma cx use http.httpc
 #pragma cx use http.httperr
 #pragma cx use vm.cpio
+#pragma cx use cxqguest.cxqvrelay
 #pragma cx use vm.fatimg
 
 enum {
@@ -79,6 +82,12 @@ typedef struct {
     int nlabels;
     const char *kernel, *initrd, *rootfs, *tap, *policy, *facts, *keep_logs, *cxqemu, *dns;
     const char *image_sha, *tap_prefix, *id, *resolv, *health;
+    const char *check_ip;                      /* hosts --check-ip A.B.C.D: say whether the address is inside --github-table */
+    const char *guest_proxy_allow;             /* --guest-proxy-allow NAMES: more names (exact or *.suffix) the vsock proxy lets a guest CONNECT to on 443 */
+    const char *guest_proxy_vsock;             /* --guest-proxy-vsock A.B.C.D:PORT: macOS guests reach that host address only, over virtio-vsock (no firewall rule) */
+    const char *guest_proxy;                   /* --guest-proxy http://A.B.C.D:PORT: macOS guests reach GitHub through this host proxy (no pinned names) */
+    const char *github_table;                  /* --github-table FILE: GitHub ranges (github-ranges output); macOS guest names must resolve into them */
+    long connect_timeout, start_timeout;      /* --connect-timeout SEC (240), --start-timeout SEC (900): 0 = off, -1 = default */
     const char *pf_status;                     /* --pf-status FILE: the root pf job's state line; no lease without a fresh Enabled+rules */
     const char *pause_file, *yield_to;         /* pool: host-first rules */
     const char *targets, *net, *accel, *spt;   /* --targets FILE, --net, --accel, --slots-per-target */
@@ -88,7 +97,7 @@ typedef struct {
     int nallow_ref;
     const char *repo_id;                       /* --repo-id N: GITHUB_REPOSITORY_ID the guest must see */
     long group_id;                             /* --runner-group-id N (default 1) */
-    int slot, slots, jobs, dry_run, no_clone;
+    int slot, slots, jobs, dry_run, no_clone, fixed_only;
     int mem_set, timeout_set, tap_prefix_set;  /* given on the command line (they override profiles) */
     long mem, timeout, cpus, max_mem, mem_overhead, min_free_mb, yield_max;
 } cqr_opts;
@@ -129,8 +138,10 @@ static int cqr_usage(void) {
         "       cxq-runner pf-anchor > cxq-vz.pf\n"
         "       cxq-runner lint-no-artifacts WORKFLOW.yml...\n"
         "       cxq-runner targets --targets FILE\n"
+        "       cxq-runner hosts (--jitconfig-file F | --fixed-only) [--github-table FILE]   (read-only, prints names and addresses only: the GitHub names a macOS guest gets, resolved on the host)\n"
         "       cxq-runner initrd --initrd BASE.cpio --jitconfig-file F --repo R [--policy FILE] --out FILE\n"
-        "options: --ca-file PEM, --jit-response FILE (offline), --runner-response FILE (offline), --name N, --dns IP, --resolv-conf FILE\n");
+        "options: --ca-file PEM, --jit-response FILE (offline), --runner-response FILE (offline), --name N, --dns IP, --resolv-conf FILE,\n"
+        "         --github-table FILE (macOS guests: names must resolve into it), --guest-proxy http://A.B.C.D:PORT (macOS guests reach GitHub through this host proxy instead), --guest-proxy-vsock A.B.C.D:PORT (the same through virtio-vsock, no firewall rule; only CONNECT to GitHub's names, --guest-proxy-allow NAMES adds more), --connect-timeout SEC (240), --start-timeout SEC (900)\n");
     return 2;
 }
 
@@ -793,6 +804,7 @@ typedef struct {
     int qemu_rc;          /* cxemu exit code, 128+sig, or -errno when it could not run */
     int interrupted;
     char error[160];      /* the first CXQ-RUNNER-ERROR line (setup failed in the guest), "" none */
+    int no_connect;       /* the guest was stopped: no START, or the runner never came online at GitHub */
 } cqr_vmres;
 
 static char cqr_line[1024];
@@ -829,6 +841,60 @@ static void cqr_feed(const char *p, long n, long now_ms, cqr_vmres *r) {
     }
 }
 
+
+/* Fail fast: a guest that never reaches GitHub idled for the whole job timeout (two hours). The guest has to print
+   CXQ-RUNNER-START within start_timeout (default 900 s: the Windows cold boot is the slowest), and once it did the
+   runner has to be "online" at GitHub within connect_timeout (default 240 s). An answer of the API that is not
+   understood never stops a guest. Returns the reason, or 0. */
+static long cqr_watch_id;           /* the JIT runner's id; 0 = unknown (offline test modes): no online check */
+static long cqr_watch_next;         /* ms since spawn of the next GET */
+static int cqr_watch_online;
+
+int cqr_online_parse(const char *body, long n) {
+    js_val *root = js_parse(body, n, 0, 0);
+    js_val *b = root ? js_get(root, "status") : 0;
+    const char *t = b ? js_str(b) : 0;
+    int r = !t ? -1 : !strcmp(t, "online") ? 1 : 0;
+    if (root) js_free(root);
+    return r;
+}
+
+static int cqr_runner_online(long id) {
+    char url[512];
+    long rlen = 0;
+    int status = 0;
+    if (cqr_o.runner_response) {
+        rlen = cqr_slurp(cqr_o.runner_response, cqr_resp, sizeof cqr_resp);
+        return rlen < 0 ? -1 : cqr_online_parse(cqr_resp, rlen);
+    }
+    if (cqr_o.jit_response || id <= 0) return -1;
+    if (!cqr_token[0] && cqr_load_token() < 0) return -1;
+    snprintf(url, sizeof url, CQR_API "/repos/%s/actions/runners/%ld", cqr_o.repo, id);
+    if (cqr_api("GET", url, 0, 0, &status, &rlen) < 0 || status != 200) return -1;
+    return cqr_online_parse(cqr_resp, rlen);
+}
+
+/* The decision, apart from the API: START seen at START_MS (or -1), NOW ms since spawn, ONLINE 1/0/-1. */
+const char *cqr_watch_reason(long start_ms, long now, int online, long start_to, long connect_to) {
+    if (start_ms < 0) {
+        if (start_to > 0 && now > start_to * 1000) return "the guest printed no CXQ-RUNNER-START in time (boot or job disk problem)";
+        return 0;
+    }
+    if (online == 1 || online < 0) return 0;
+    if (connect_to > 0 && now - start_ms > connect_to * 1000) return "the runner is not online at GitHub: the guest cannot reach GitHub (DNS or the 443 fence)";
+    return 0;
+}
+
+static const char *cqr_watch(const cqr_vmres *r, long now) {
+    long st = cqr_o.start_timeout < 0 ? 900 : cqr_o.start_timeout, ct = cqr_o.connect_timeout < 0 ? 240 : cqr_o.connect_timeout;
+    if (r->start_ms >= 0 && !cqr_watch_online && cqr_watch_id > 0 && ct > 0 && now >= cqr_watch_next) {
+        cqr_watch_next = now + 10000;
+        if (cqr_runner_online(cqr_watch_id) == 1) cqr_watch_online = 1;
+        else if (cqr_o.runner_response) cqr_watch_online = 0;
+    }
+    return cqr_watch_reason(r->start_ms, now, cqr_watch_online ? 1 : (cqr_watch_id > 0 ? 0 : -1), st, ct);
+}
+
 /* Run ARGV with stdout+stderr streamed into LOG (0600); stop at DEADLINE_MS after spawn. */
 static void cqr_run_vm(char **argv, const char *log, long deadline_ms, cqr_vmres *r) {
     static char buf[65536];
@@ -837,8 +903,10 @@ static void cqr_run_vm(char **argv, const char *log, long deadline_ms, cqr_vmres
     sy_exit_t st;
     long t0 = sy_now_ms();
     int lf, rc, killed = 0, eof = 0;
-    r->start_ms = -1; r->guest_rc = -1; r->guest_timeout = 0; r->qemu_rc = -1; r->interrupted = 0; r->error[0] = 0;
+    r->start_ms = -1; r->guest_rc = -1; r->guest_timeout = 0; r->qemu_rc = -1; r->interrupted = 0; r->error[0] = 0; r->no_connect = 0;
     cqr_linen = 0;
+    cqr_watch_online = 0;
+    cqr_watch_next = 0;
     lf = sy_open_new(log, 0600);
     if (lf < 0) { sy_eprintf("cxq-runner: console log %s: %s\n", log, strerror(-lf)); r->qemu_rc = lf; return; }
     sy_spawn_init(&o);
@@ -867,6 +935,16 @@ static void cqr_run_vm(char **argv, const char *log, long deadline_ms, cqr_vmres
             sy_eprintf("cxq-runner: VM passed the host deadline (%ld s): killing it\n", deadline_ms / 1000);
             sy_proc_kill(&c, 9);
             killed = 2;
+        }
+        if (!killed && !r->no_connect) {
+            const char *why = cqr_watch(r, now);
+            if (why) {
+                sy_eprintf("cxq-runner: stopping the guest: %s\n", why);
+                snprintf(r->error, sizeof r->error, "CXQ-RUNNER-ERROR step=connect what=%s", why);
+                r->no_connect = 1;
+                sy_proc_kill(&c, 15);
+                killed = 1;
+            }
         }
         rd = sy_readable(c.out_fd, 250);
         if (rd == 0) continue;
@@ -1022,6 +1100,14 @@ static long cqr_expand_word(const cqr_prof *p, const cqr_job *j, const char *w, 
     return n;
 }
 
+/* The names a vsock-proxied guest may CONNECT to (port 443): GitHub's own, plus --guest-proxy-allow. 0, or -1 (MSG). */
+static int cqr_vsock_allow(char *out, long cap, char *msg, long mcap) {
+    snprintf(out, (size_t)cap, "github.com,*.github.com,*.githubusercontent.com%s%s", cqr_o.guest_proxy_allow ? "," : "",
+             cqr_o.guest_proxy_allow ? cqr_o.guest_proxy_allow : "");
+    if (!vr_allow_ok(out)) { snprintf(msg, (size_t)mcap, "--guest-proxy-allow: every entry must be name.tld or *.name.tld (letters, digits, '-', '.')"); return -1; }
+    return 0;
+}
+
 /* J->argv from the profile's template (words split at spaces; a placeholder value may hold spaces
    and stays one word), or the built-in linux-direct-boot argv. 0, or -1 (MSG). */
 int cqr_build_argv(const cqr_prof *p, cqr_job *j, char *msg, long mcap) {
@@ -1046,6 +1132,20 @@ int cqr_build_argv(const cqr_prof *p, cqr_job *j, char *msg, long mcap) {
         if (k < 0) return -1;
         j->argv[a++] = j->words + used;
         used += k + 1;
+    }
+    if (cqr_o.guest_proxy_vsock && !strcmp(p->kind, "macos-vz")) { /* the host side of the vsock relay (cxqvrelay.cx) */
+        static const char *const extra[] = {"--vsock-proxy", 0, "--vsock-proxy-port", "7710", "--vsock-allow", 0};
+        static char allow[600];
+        int e;
+        if (cqr_vsock_allow(allow, sizeof allow, msg, mcap) < 0) return -1;
+        for (e = 0; e < 6; e++) {
+            const char *w = e == 1 ? cqr_o.guest_proxy_vsock : e == 5 ? allow : extra[e];
+            long wl = (long)strlen(w);
+            if (a >= CQR_MAXARGV || used + wl + 1 > (long)sizeof j->words) { snprintf(msg, (size_t)mcap, "argv template: too long for the vsock proxy"); return -1; }
+            memcpy(j->words + used, w, (size_t)wl + 1);
+            j->argv[a++] = j->words + used;
+            used += wl + 1;
+        }
     }
     j->argv[a] = 0;
     if (a < 2) { snprintf(msg, (size_t)mcap, "argv template: needs a program and its arguments"); return -1; }
@@ -1476,6 +1576,194 @@ const char *cqr_pf_reason(const char *file, long now_s) {
     return 0;
 }
 
+
+/* ---- GitHub names of a macOS guest, resolved on the host ----
+   The VZ NAT hands the guest the host as resolver, which the pf anchor blocks, and the host's default route may be a
+   VPN whose fake-IP resolver gives names addresses outside the GitHub ranges. So the host (this program, no root)
+   resolves the names the runner needs with ITS resolver, checks every address against the GitHub table the fence
+   uses, and gives the pairs to the guest as cxq.hosts=NAME:IP,... in job/cmdline; the guest agent writes them to
+   /etc/hosts. A name that is not in the list is resolved by the guest through the fenced resolver: it fails (visibly)
+   instead of reaching anything else. Addresses are pinned for the job, which is at most the job timeout long. */
+enum { CQR_HN = 32, CQR_HL = 96 };
+
+static const char *const cqr_fixed_hosts[] = {
+    "github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com",
+    "results-receiver.actions.githubusercontent.com", "broker.actions.githubusercontent.com",
+    0
+};
+
+static int cqr_gh_name(const char *h) {
+    long n = (long)strlen(h);
+    static const char *const suf[] = { "github.com", "githubusercontent.com", 0 };
+    int i;
+    for (i = 0; suf[i]; i++) {
+        long m = (long)strlen(suf[i]);
+        if (n == m && !strcmp(h, suf[i])) return 1;
+        if (n > m && h[n - m - 1] == '.' && !strcmp(h + n - m, suf[i])) return 1;
+    }
+    return 0;
+}
+
+/* Add the host of every "https://HOST" in S (lowercase, GitHub domains only) to NAMES (N entries now). */
+static int cqr_scan_urls(const char *s, long len, char names[][CQR_HL], int n) {
+    long i;
+    for (i = 0; i + 8 < len; i++) {
+        long j, k;
+        char h[CQR_HL];
+        int d, dup = 0;
+        if (memcmp(s + i, "https://", 8)) continue;
+        j = i + 8;
+        k = 0;
+        while (j < len && k < CQR_HL - 1 && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9') || s[j] == '.' || s[j] == '-')) {
+            h[k++] = (char)(s[j] >= 'A' && s[j] <= 'Z' ? s[j] + 32 : s[j]);
+            j++;
+        }
+        h[k] = 0;
+        if (k < 3 || !cqr_gh_name(h)) continue;
+        for (d = 0; d < n; d++) if (!strcmp(names[d], h)) dup = 1;
+        if (!dup && n < CQR_HN) snprintf(names[n++], CQR_HL, "%s", h);
+    }
+    return n;
+}
+
+/* The GitHub host names inside a JIT config (base64 of a JSON object whose values are base64 files with the server
+   URLs): the names of the runner's own services (the pipelines host differs per repository). The count. */
+int cqr_jit_hosts(const char *cfg, long cn, char names[][CQR_HL], int max) {
+    static unsigned char d1[32768], d2[32768];
+    long a, b, i;
+    int n = 0, w;
+    (void)max;
+    a = tx_b64_decode(cfg, cn, d1, sizeof d1);
+    if (a <= 0) return 0;
+    n = cqr_scan_urls((const char *)d1, a, names, n);
+    for (i = 0; i < a; i++) {
+        long j;
+        if (d1[i] != '"') continue;
+        for (j = i + 1; j < a && d1[j] != '"'; j++) {}
+        if (j >= a) break;
+        if (j - i - 1 >= 40 && ((j - i - 1) & 3) == 0) {
+            b = tx_b64_decode((const char *)d1 + i + 1, j - i - 1, d2, sizeof d2);
+            if (b > 0) n = cqr_scan_urls((const char *)d2, b, names, n);
+        }
+        i = j;
+    }
+    w = 0;
+    (void)w;
+    return n;
+}
+
+/* Is IPv4 address IP (host order) inside one of the CIDR lines of TABLE (github-ranges output; v6 and other lines are skipped)? */
+int cqr_table_has(const char *table, long tn, unsigned ip) {
+    long i = 0;
+    while (i < tn) {
+        unsigned a[4] = {0, 0, 0, 0}, bits = 32;
+        int part = 0, seen = 0, slash = 0, bad = 0;
+        long e = i;
+        while (e < tn && table[e] != '\n') e++;
+        for (; i < e; i++) {
+            char c = table[i];
+            if (c >= '0' && c <= '9') {
+                if (slash) bits = (!seen ? 0 : bits) * 10 + (unsigned)(c - '0'), seen = 1;
+                else a[part] = a[part] * 10 + (unsigned)(c - '0');
+                if (!slash && a[part] > 255) bad = 1;
+            } else if (c == '.' && !slash && part < 3) part++;
+            else if (c == '/' && !slash && part == 3) { slash = 1; bits = 0; seen = 0; }
+            else if (c == ' ' || c == '\t' || c == '\r' || c == ',' || c == '"') { if (part == 0 && !slash && a[0] == 0) continue; }
+            else { bad = 1; break; }
+        }
+        i = e + 1;
+        if (bad || part != 3 || bits > 32) continue;
+        {
+            unsigned base = (a[0] << 24) | (a[1] << 16) | (a[2] << 8) | a[3];
+            unsigned mask = bits == 0 ? 0 : 0xFFFFFFFFu << (32 - bits);
+            if ((ip & mask) == (base & mask)) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Resolve NAMES with the host's resolver into OUT as "name:ip,name:ip" (at most 2 addresses a name). MUST names
+   (the runner's own services) have to resolve into TABLE (when given): else -1 and MSG says which. Other names that
+   fail or leave the ranges are left out (the guest then fails to resolve them, visibly). The count of pairs. */
+int cqr_pin_hosts(char names[][CQR_HL], int n, int nmust, const char *table, long tn, char *out, long cap, char *msg, long mcap) {
+    int i, pairs = 0;
+    long used = 0;
+    out[0] = 0;
+    for (i = 0; i < n; i++) {
+        sy_addr_t a[4];
+        int k, c, kept = 0;
+        k = sy_resolve(names[i], 443, SY_AF_INET4, a, 4);
+        if (k < 1) {
+            if (i < nmust) { snprintf(msg, (size_t)mcap, "the host cannot resolve %s", names[i]); return -1; }
+            continue;
+        }
+        for (c = 0; c < k && kept < 2; c++) {
+            unsigned ip = ((unsigned)a[c].ip[0] << 24) | ((unsigned)a[c].ip[1] << 16) | ((unsigned)a[c].ip[2] << 8) | a[c].ip[3];
+            char one[160];
+            long l;
+            if (table && !cqr_table_has(table, tn, ip)) {
+                if (i < nmust) {
+                    snprintf(msg, (size_t)mcap, "%s resolves on the host to %u.%u.%u.%u, outside the GitHub ranges (fake-IP VPN resolver, or github.table is old: run github-ranges)",
+                             names[i], a[c].ip[0], a[c].ip[1], a[c].ip[2], a[c].ip[3]);
+                    return -1;
+                }
+                continue;
+            }
+            l = (long)snprintf(one, sizeof one, "%s%s:%u.%u.%u.%u", used ? "," : "", names[i], a[c].ip[0], a[c].ip[1], a[c].ip[2], a[c].ip[3]);
+            if (used + l + 1 > cap) { snprintf(msg, (size_t)mcap, "too many names for the guest command line"); return -1; }
+            memcpy(out + used, one, (size_t)l + 1);
+            used += l;
+            kept++;
+            pairs++;
+        }
+    }
+    return pairs;
+}
+
+/* The pinned pairs for the guest of this job (macOS only): appended to CMDLINE as cxq.hosts=...; 0 or -1 with MSG. */
+static int cqr_pin_for_job(char *cmdline, long cap, char *msg, long mcap) {
+    if (cqr_o.guest_proxy_vsock) {
+        const char *c = cqr_o.guest_proxy_vsock;
+        long l = (long)strlen(cmdline);
+        int colon = 0;
+        for (; *c; c++) {
+            if (*c == ':') colon++;
+            if (!((*c >= '0' && *c <= '9') || *c == '.' || *c == ':') || colon > 1) { snprintf(msg, (size_t)mcap, "--guest-proxy-vsock must be A.B.C.D:PORT"); return -1; }
+        }
+        if (colon != 1 || l + 64 >= cap) { snprintf(msg, (size_t)mcap, "--guest-proxy-vsock must be A.B.C.D:PORT"); return -1; }
+        snprintf(cmdline + l, (size_t)(cap - l), " cxq.proxy=http://127.0.0.1:3128 cxq.relay=7710");
+        return 0;
+    }
+    if (cqr_o.guest_proxy) {
+        const char *c = cqr_o.guest_proxy;
+        long l = (long)strlen(cmdline);
+        if (strncmp(c, "http://", 7)) { snprintf(msg, (size_t)mcap, "--guest-proxy must be http://A.B.C.D:PORT"); return -1; }
+        for (c += 7; *c; c++)
+            if (!((*c >= '0' && *c <= '9') || *c == '.' || *c == ':')) { snprintf(msg, (size_t)mcap, "--guest-proxy must be http://A.B.C.D:PORT"); return -1; }
+        if (l + 16 + (long)strlen(cqr_o.guest_proxy) >= cap) { snprintf(msg, (size_t)mcap, "the job command line is too long for the proxy"); return -1; }
+        snprintf(cmdline + l, (size_t)(cap - l), " cxq.proxy=%s", cqr_o.guest_proxy);
+        return 0;
+    }
+    static char names[CQR_HN][CQR_HL], pairs[900], tab[262144];
+    int n = cqr_jit_hosts(cqr_cfg, cqr_cfg_n, names, CQR_HN), nmust = n, i, k;
+    long tn = 0, l = (long)strlen(cmdline);
+    if (cqr_o.github_table) {
+        tn = cqr_slurp(cqr_o.github_table, tab, sizeof tab - 1);
+        if (tn <= 0) { snprintf(msg, (size_t)mcap, "--github-table %s is missing or empty", cqr_o.github_table); return -1; }
+    }
+    for (i = 0; cqr_fixed_hosts[i]; i++) {
+        int d, dup = 0;
+        for (d = 0; d < n; d++) if (!strcmp(names[d], cqr_fixed_hosts[i])) dup = 1;
+        if (!dup && n < CQR_HN) snprintf(names[n++], CQR_HL, "%s", cqr_fixed_hosts[i]);
+    }
+    k = cqr_pin_hosts(names, n, nmust, cqr_o.github_table ? tab : 0, tn, pairs, sizeof pairs, msg, mcap);
+    if (k < 0) return -1;
+    if (k == 0) return 0;
+    if (l + 12 + (long)strlen(pairs) >= cap) { snprintf(msg, (size_t)mcap, "the job command line is too long for the host pairs"); return -1; }
+    snprintf(cmdline + l, (size_t)(cap - l), " cxq.hosts=%s", pairs);
+    return k;
+}
+
 static int cqr_once(void) {
     static char msg[320];
     char sha[65] = "";
@@ -1510,6 +1798,19 @@ static int cqr_once(void) {
     rc = cqr_get_jit(cqr_j.name, &id);
     if (rc) { sy_remove_all(cqr_j.dir); cqr_wipe(); return rc; }
     printf("job %s: runner %s id=%ld target=%s slot=%d net=%s\n", cqr_j.name, cqr_o.repo, id, cqr_p.id, cqr_o.slot, cqr_j.net);
+    cqr_watch_id = cqr_o.jit_response && !cqr_o.runner_response ? 0 : id;
+    if (!strcmp(cqr_p.kind, "macos-vz") && (cqr_o.guest_proxy || cqr_o.guest_proxy_vsock || !(cqr_o.jit_file && !cqr_o.github_table))) {
+        char why[400];
+        int k = cqr_pin_for_job(cqr_j.cmdline, sizeof cqr_j.cmdline, why, sizeof why);
+        if (k < 0) {
+            sy_eprintf("cxq-runner once: lease refused: %s\n", why);
+            ret = 2;
+            goto cleanup;
+        }
+        if (cqr_o.guest_proxy_vsock) printf("proxy: the guest reaches GitHub through %s over virtio-vsock\n", cqr_o.guest_proxy_vsock);
+        else if (cqr_o.guest_proxy) printf("proxy: the guest reaches GitHub through %s\n", cqr_o.guest_proxy);
+        else printf("hosts: %d name/address pairs pinned for the guest (host resolver, checked against %s)\n", k, cqr_o.github_table ? cqr_o.github_table : "no table");
+    }
     for (i = 0; i < cqr_p.nimg; i++) {
         if (!cqr_j.clone[i][0]) continue;
         rc = cqr_clone_disk(cqr_p.imgv[i], cqr_j.clone[i], cqr_o.no_clone, &how);
@@ -1539,6 +1840,7 @@ static int cqr_once(void) {
     printf("vm: cxemu rc=%d guest=%s start=%s\n", vr.qemu_rc, grc[0] ? grc : "none",
            vr.start_ms >= 0 ? "seen" : "not-seen");
     if (vr.error[0]) printf("vm: guest reported %s\n", vr.error);
+    if (vr.no_connect) printf("vm: stopped early: the guest did not connect (see above)\n");
     if (vr.start_ms >= 0 && vr.interrupted && id > 0 && !cqr_o.jit_response) {
         /* stopped while the runner listened (or mid-job): an ephemeral runner only deregisters
            itself after a job, so remove it; GitHub refuses (422) a runner that is still busy */
@@ -1563,6 +1865,7 @@ static int cqr_once(void) {
         cqr_facts_append(cqr_o.facts, row);
     }
     if (vr.interrupted) ret = 130;
+    else if (vr.no_connect) ret = 2;
     else if (idle) ret = 0;
     else if (vr.guest_timeout || vr.qemu_rc == 124) ret = 124;
     else if (vr.qemu_rc < 0) ret = 2;
@@ -1589,12 +1892,12 @@ typedef struct {
 static cqr_slotp cqr_sl[CQR_MAXSLOTS];
 static int cqr_nsl;
 static char cqr_tsha[CQR_MAXTGT][65];
-static char cqr_pstore[CQR_MAXSLOTS][6][64];   /* the strings of each slot's child argv */
+static char cqr_pstore[CQR_MAXSLOTS][7][64];   /* the strings of each slot's child argv */
 static char *cqr_pargv[CQR_MAXSLOTS][64];
 static int cqr_tcount[CQR_MAXTGT];
 
 /* The argv of "once" for slot index S (slot number S+1; into ARGV, strings in STORE). */
-static void cqr_child_argv(const char *self, int s, char **argv, char store[6][64]) {
+static void cqr_child_argv(const char *self, int s, char **argv, char store[7][64]) {
     const cqr_slotp *sl = &cqr_sl[s];
     const cqr_prof *p = &cqr_tg[sl->tg];
     int a = 0, i;
@@ -1629,6 +1932,11 @@ static void cqr_child_argv(const char *self, int s, char **argv, char store[6][6
     CQR_ADD("--policy", cqr_o.policy);
     CQR_ADD("--repo-id", cqr_o.repo_id);
     CQR_ADD("--pf-status", cqr_o.pf_status);
+    CQR_ADD("--github-table", cqr_o.github_table);
+    CQR_ADD("--guest-proxy", cqr_o.guest_proxy);
+    CQR_ADD("--guest-proxy-vsock", cqr_o.guest_proxy_vsock);
+    CQR_ADD("--guest-proxy-allow", cqr_o.guest_proxy_allow);
+    if (cqr_o.connect_timeout >= 0) { snprintf(store[6], 64, "%ld", cqr_o.connect_timeout); CQR_ADD("--connect-timeout", store[6]); }
     for (i = 0; i < cqr_o.nallow_ref; i++) CQR_ADD("--allow-ref", cqr_o.allow_ref[i]);
     if (cqr_o.group_id != 1) { snprintf(store[5], 64, "%ld", cqr_o.group_id); CQR_ADD("--runner-group-id", store[5]); }
     CQR_ADD("--facts", cqr_o.facts);
@@ -2113,6 +2421,23 @@ static int cqr_pf_anchor_cmd(void) {
     "pass in quick on $vzif inet proto { udp tcp } from $vznet to $dns port 53 keep state\n"
     "# 3. GitHub over TLS\n"
     "pass in quick on $vzif inet proto tcp from $vznet to <cxq_github> port 443 keep state\n"
+    , stdout);
+    /* with --guest-proxy http://A.B.C.D:PORT: the guest may open TCP to that proxy and nothing else on the host */
+    if (cqr_o.guest_proxy && !strncmp(cqr_o.guest_proxy, "http://", 7)) {
+        char h[64];
+        long port = 0;
+        const char *c = strchr(cqr_o.guest_proxy + 7, ':');
+        long hl = c ? (long)(c - (cqr_o.guest_proxy + 7)) : 0;
+        if (c && hl > 0 && hl < 40) {
+            memcpy(h, cqr_o.guest_proxy + 7, (size_t)hl);
+            h[hl] = 0;
+            port = strtol(c + 1, 0, 10);
+            if (port > 0 && port < 65536 && strspn(h, "0123456789.") == (size_t)hl)
+                printf("# 3b. the host proxy (--guest-proxy): the guest reaches GitHub through it, the names are resolved there\n"
+                       "pass in quick on $vzif inet proto tcp from $vznet to %s port %ld keep state\n", h, port);
+        }
+    }
+    fputs(
     "# 4. everything else from the guest subnet: blocked, and logged for the canary\n"
     "block drop in log quick on $vzif inet from $vznet to <cxq_blocked>\n"
     "block drop in log quick on $vzif inet from $vznet to any\n"
@@ -2192,6 +2517,63 @@ static int cqr_initrd_cmd(void) {
     return 0;
 }
 
+
+/* hosts (--jitconfig-file F | --fixed-only) [--github-table T]: read-only probe of what a macOS guest would get: every GitHub name of the
+   JIT config and the fixed list, resolved by the HOST resolver, each address marked in-table / OUTSIDE (the table is
+   the one the pf fence uses). Exit 1 when a name of the JIT config does not resolve or leaves the ranges. */
+static int cqr_hosts_cmd(void) {
+    static char names[CQR_HN][CQR_HL], tab[262144];
+    long tn = 0, id;
+    int n, nmust, i, bad = 0, outside = 0;
+    /* without a JIT config (it holds runner credentials: nobody should copy one around) only the fixed list is probed */
+    if (!cqr_o.jit_file && !cqr_o.fixed_only) { sy_eprintf("cxq-runner hosts: --jitconfig-file or --fixed-only is required\n"); return 2; }
+    if (cqr_o.jit_file && cqr_get_jit("x", &id) != 0) return 2;
+    if (cqr_o.github_table) {
+        tn = cqr_slurp(cqr_o.github_table, tab, sizeof tab - 1);
+        if (tn <= 0) { sy_eprintf("cxq-runner hosts: --github-table %s is missing or empty\n", cqr_o.github_table); return 2; }
+    }
+    n = cqr_o.jit_file ? cqr_jit_hosts(cqr_cfg, cqr_cfg_n, names, CQR_HN) : 0;
+    nmust = n;
+    for (i = 0; cqr_fixed_hosts[i]; i++) {
+        int d, dup = 0;
+        for (d = 0; d < n; d++) if (!strcmp(names[d], cqr_fixed_hosts[i])) dup = 1;
+        if (!dup && n < CQR_HN) snprintf(names[n++], CQR_HL, "%s", cqr_fixed_hosts[i]);
+    }
+    if (cqr_o.check_ip) {
+        unsigned q[4] = {0, 0, 0, 0}, part = 0, ip;
+        const char *c;
+        for (c = cqr_o.check_ip; *c; c++) {
+            if (*c >= '0' && *c <= '9') q[part] = q[part] * 10 + (unsigned)(*c - '0');
+            else if (*c == '.' && part < 3) part++;
+        }
+        ip = (q[0] << 24) | (q[1] << 16) | (q[2] << 8) | q[3];
+        printf("ip %s %s\n", cqr_o.check_ip, cqr_o.github_table && cqr_table_has(tab, tn, ip) ? "in-table" : "OUTSIDE");
+    }
+    if (cqr_o.dry_run) {
+        for (i = 0; i < n; i++) printf("%s %s\n", i < nmust ? "must" : "list", names[i]);
+        printf("hosts: %d names (%d from the JIT config) (dry run: not resolved)\n", n, nmust);
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        sy_addr_t a[4];
+        int k = sy_resolve(names[i], 443, SY_AF_INET4, a, 4), c, out_here = 0;
+        printf("%s %s:", i < nmust ? "must" : "list", names[i]);
+        if (k < 1) { printf(" does not resolve\n"); if (i < nmust) bad = 1; continue; }
+        for (c = 0; c < k; c++) {
+            unsigned ip = ((unsigned)a[c].ip[0] << 24) | ((unsigned)a[c].ip[1] << 16) | ((unsigned)a[c].ip[2] << 8) | a[c].ip[3];
+            int in = !cqr_o.github_table || cqr_table_has(tab, tn, ip);
+            printf(" %u.%u.%u.%u(%s)", a[c].ip[0], a[c].ip[1], a[c].ip[2], a[c].ip[3], cqr_o.github_table ? (in ? "in-table" : "OUTSIDE") : "no-table");
+            if (!in) out_here = 1;
+            if (!in && i < nmust) bad = 1;
+        }
+        outside += out_here;
+        printf("\n");
+    }
+    printf("hosts: %d names (%d from the JIT config), %d outside the table, %s\n", n, nmust, outside,
+           bad ? "FAIL: a name of the JIT config does not resolve into the table" : outside ? "ok for the JIT config, but fixed names are outside" : "ok");
+    return bad ? 1 : 0;
+}
+
 /* ---- main ---- */
 
 static int cqr_parse(int argc, char **argv) {
@@ -2201,6 +2583,8 @@ static int cqr_parse(int argc, char **argv) {
     cqr_o.mem = 2048;
     cqr_o.timeout = 3600;
     cqr_o.group_id = 1;
+    cqr_o.connect_timeout = -1;
+    cqr_o.start_timeout = -1;
     cqr_o.cxqemu = "cxemu";
     cqr_o.tap_prefix = "cxq";
     cqr_o.resolv = "/run/systemd/resolve/resolv.conf";
@@ -2211,6 +2595,7 @@ static int cqr_parse(int argc, char **argv) {
         const char *a = argv[i], *val = i + 1 < argc ? argv[i + 1] : 0;
         if (!strcmp(a, "--dry-run")) { cqr_o.dry_run = 1; continue; }
         if (!strcmp(a, "--no-clone")) { cqr_o.no_clone = 1; continue; }
+        if (!strcmp(a, "--fixed-only")) { cqr_o.fixed_only = 1; continue; }
         if (!val) { sy_eprintf("cxq-runner: %s needs a value\n", a); return -1; }
         i++;
         if (!strcmp(a, "--repo")) cqr_o.repo = val;
@@ -2231,6 +2616,13 @@ static int cqr_parse(int argc, char **argv) {
             }
             cqr_o.allow_ref[cqr_o.nallow_ref++] = val;
         } else if (!strcmp(a, "--pf-status")) cqr_o.pf_status = val;
+        else if (!strcmp(a, "--github-table")) cqr_o.github_table = val;
+        else if (!strcmp(a, "--guest-proxy")) cqr_o.guest_proxy = val;
+        else if (!strcmp(a, "--guest-proxy-vsock")) cqr_o.guest_proxy_vsock = val;
+        else if (!strcmp(a, "--guest-proxy-allow")) cqr_o.guest_proxy_allow = val;
+        else if (!strcmp(a, "--check-ip")) cqr_o.check_ip = val;
+        else if (!strcmp(a, "--connect-timeout")) { if (cqr_numarg(val, 0, 86400, &v)) goto bad; cqr_o.connect_timeout = v; }
+        else if (!strcmp(a, "--start-timeout")) { if (cqr_numarg(val, 0, 86400, &v)) goto bad; cqr_o.start_timeout = v; }
         else if (!strcmp(a, "--repo-id")) {
             long k = 0;
             while (val[k] >= '0' && val[k] <= '9') k++;
@@ -2299,6 +2691,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(cqr_o.cmd, "targets")) rc = cqr_targets_cmd();
     else if (!strcmp(cqr_o.cmd, "github-ranges")) rc = cqr_ranges_cmd();
     else if (!strcmp(cqr_o.cmd, "pf-anchor")) rc = cqr_pf_anchor_cmd();
+    else if (!strcmp(cqr_o.cmd, "hosts")) rc = cqr_hosts_cmd();
     else rc = cqr_usage();
     cqr_wipe();
     fflush(stdout);

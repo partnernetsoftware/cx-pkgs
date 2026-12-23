@@ -28,6 +28,7 @@ missing something. Those findings are the result of this app and are kept in
 | braces (`bun/braces.cx`) | `src/shell_parser/braces.rs`, `Bun.$.braces` | 34 of 34 cases taken from Bun's tests of `Bun.$.braces` pass on both backends. 520,000 random texts give the same words, the same tokens, the same tree or the same error as Bun 1.5.0. A group needs a comma of its own, a group that is never closed is text, a backslash takes the next character; at most 65,536 words and 256 groups. Not ported: the shell's own lexer and parser (`parse.rs`), which the released Bun does not let a program call |
 | shell (`bun/shell.cx`) | `src/shell_parser/parse.rs`, `json_fmt.rs`: what `` Bun.$`...` `` does with a script before it runs it | 113 of 113 cases taken from Bun's tests of the lexer and the parser pass on both backends: 43 token lists, 18 trees, 40 scripts that are refused with their message and 12 that are taken. The released Bun shows neither tokens nor trees, but it does say whether it takes a script and why not: 170,000 random scripts get the same answer and the same message as from Bun 1.5.0, and `Bun.$.escape` the same text. Words, quotes, variables, globs, `$( )` and backticks, subshells, redirections, pipelines, `&&` and `||`, `if`, `[[ ]]`, references of JavaScript values. Not ported: running anything, which is the interpreter (`src/shell`) |
 | sourcemap (`bun/sourcemap.cx`) | `src/sourcemap/Mapping.rs`, the VLQ code of `src/base64/lib.rs`: what `new SourceMap(payload)` of `node:module` does with `mappings`, and `findEntry` | 13 of 13 cases written out in Bun's tests pass on both backends. 120,000 random mappings texts, whole and damaged, give the same rows for the places asked and the same nine errors at the same byte as Bun 1.5.0. Segments of one, four and five numbers, names, rows sorted when a column runs backwards, upstream's lenient reading of a byte that is no digit. Not ported: making a map, Bun's compact internal form, joining the maps of a bundle |
+| md (`bun/md.cx`, `bun/mdtab.cx`) | `src/md`: what `Bun.markdown.html(text, options)` does | 955 of 955 cases taken from Bun's Markdown tests pass on both backends: all 827 examples of the spec files its `md-spec.test.ts` runs (CommonMark 0.31.2, the GFM extensions, the tests of MD4C), compared as that test compares them, and 128 statements of its other tests. 680,000 random texts under random options, one in twelve of the later ones not UTF-8, give the same HTML as Bun 1.5.0, byte for byte, and so does every spec example under ten option sets. Blocks, lists tight and loose, link definitions, emphasis, links and images, raw HTML, entities, tables, strikethrough, task lists, bare addresses, wiki links, heading ids, the tag filter. Not ported: the `render` and `react` callbacks (they call JavaScript), the ANSI renderer, and what no option of the released Bun reaches (footnotes, math, directives, MDX) |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -65,6 +66,7 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun shell tree 'echo "$HOME"/*.c'        # the parsed script as one line of JSON; `tokens` for the lexer's view
 ./cxbun sourcemap find app.js.map 120 14     # where line 120, column 14 of the generated file came from (both from 0)
 ./cxbun sourcemap decode 'AAAA,CAACA;AACDC'  # the rows of a mappings text, one a line
+./cxbun md html README.md --heading-ids      # the HTML that Bun.markdown.html makes of the file; options as --autolinks, --wiki-links, --tag-filter, --no-tables
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -83,7 +85,7 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
-3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md`, `css`: larger parsers with their own test suites.
+3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md` (done: Markdown to HTML), `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
@@ -198,6 +200,24 @@ other: the two texts that `src/base64/lib.rs` writes out for a number, the maps 
 answer, and from `test/js/bun/sourcemap/negative-vlq-mapping.test.ts` the mappings with
 the error each must give and the maps that must or must not be taken. 13 rows at this
 pin; one call is skipped (its answers are compared as a whole object).
+
+The Markdown extractor has the least to guess of all: upstream's `md-spec.test.ts` reads
+spec files, and the extractor reads the same eight files the same way: every example
+between two fences of 32 backticks, the arrow that stands for a tab, the flag lines behind
+a second "." turned into options as the test turns them. That is 827 rows, compared as the
+test compares them, after its `normalizeHtml` (white space around block tags, the order
+of attributes and the case of tags do not count), which `cxbun md vectors` has in cx. The
+676 examples of `spec.txt` and `spec-gfm.txt` are the examples of the CommonMark and GFM
+specifications, which are under CC-BY-SA 4.0; they go to a file of their own,
+`md-spec.vectors.tsv`, that says so. From `md-heading-ids.test.ts`,
+`md-edge-cases.test.ts` and `gfm-compat.test.ts` it takes the statements that are written
+with literals: `expect(Markdown.html(TEXT, OPTIONS)).toBe(TEXT)`, `.toContain`, `.not.toContain`,
+the `render` and `renderGFM` helpers with `.trim()` or `normalize()`, and names that a
+`const` of the same test gave to a text, to options or to a result. 128 rows at this pin;
+147 statements are skipped (loops, generated texts, the callback and React tests).
+`tools/extract-md-tables.cx /tmp/bun apps/cxbun/bun/mdtab.cx` writes the three tables
+again from upstream's: 351 ranges of Unicode punctuation (`helpers.rs`), 351 case foldings
+(`unicode.rs`) and 2,125 named character references (`entity.rs`).
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -214,7 +234,8 @@ When a ported part has changed upstream:
    `extract-xml-vectors.cx` for XML, `extract-patch-vectors.cx` for patches and for the
    diff: it writes both files, `extract-braces-vectors.cx` for braces,
    `extract-shell-vectors.cx` for the shell's lexer and parser,
-   `extract-sourcemap-vectors.cx` for source maps).
+   `extract-sourcemap-vectors.cx` for source maps, `extract-md-vectors.cx` and
+   `extract-md-tables.cx` for Markdown).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -481,6 +502,21 @@ their neighbours, and a few anywhere. 120,000 texts got the same answers as from
 `tests/vectors/sourcemap-compare.txt` keeps 800 and the check replays them with
 `cxbun sourcemap lines`.
 
+Markdown has the widest door: `Bun.markdown.html(text, options)` gives the HTML for any
+bytes, and never an error. `tools/gen-md-cases.cx SEED COUNT` writes texts of a few
+lines, each line some block marks (headings, quotes, list items, fences, rules, table
+rows, raw HTML, link definitions, indents of spaces and tabs) and then pieces of text:
+the marks of emphasis and strikethrough, backticks, brackets and what makes links of them,
+wiki links, raw HTML and comments, addresses with and without angle brackets, character
+references that exist and that do not, escapes, letters and punctuation outside ASCII, a
+0 byte now and then; one text in eight repeats a piece hundreds of times, and one in
+twelve has bytes that are not UTF-8. Each goes with
+options: the defaults, or each of the fourteen switches on or off. 680,000 of them got
+the same HTML as from Bun 1.5.0, byte for byte (the first 500,000, all UTF-8, from the
+first build on), and so did the 827 spec examples under ten option sets each. `tests/vectors/md-compare.txt` keeps 1,500
+and the check replays them with `cxbun md lines`. Since every byte sequence has an answer
+and the answer is long, this is the strictest comparison of any part so far.
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -488,6 +524,15 @@ variables that are and are not set) say what the port does after a reading of th
 are there so that a change shows.
 
 Things upstream does that the port keeps, because the aim is the same answers:
+
+- `Bun.markdown.html` documents four options that do nothing in Bun 1.5.0: `underline`,
+  `latexMath`, `hardSoftBreaks` and `collapseWhitespace` give the same HTML on or off
+  (upstream's own spec files for three of them are not among those its test runs). The port
+  has no switch for them. An option may be written `tag_filter` as well as `tagFilter`.
+  `headings: { autolink: true }` without `ids` does nothing. A `'` in text is not escaped
+  and a `"` is. A 0 byte becomes U+FFFD, a byte order mark at the start is passed over, and
+  bytes that are not UTF-8 are read as they are and come out as U+FFFD, since the result is
+  a string of JavaScript (in a link destination they are percent-encoded first).
 
 - In an ini file a quoted text is JSON: `n = '1'` is the number 1, `'[1, 2]' = x` has the key
   `1,2`, and `'{"a": 1}' = x` the key `[Object object]`. A section over a key that holds a
