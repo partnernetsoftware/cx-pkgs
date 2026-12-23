@@ -1,0 +1,486 @@
+#pragma cx module ksv
+#pragma cx use gpu.kern
+/* pkgs/gpu/ksv.cx -- SPIR-V for a gpu.kern kernel, written word by word in pure .cx.
+ *
+ * kv_spirv turns a kernel into a SPIR-V 1.0 compute module for Vulkan 1.0 (entry point "main",
+ * GK_LOCAL x 1 x 1 threads to a group). Every rule of gpu.kern is spelled out with instructions
+ * rather than left to the device: division and remainder select around the zero and INT_MIN
+ * cases, float to integer conversion clamps before it converts, NaN is recognised from the
+ * bits, shifts mask their count, a load outside its buffer selects 0 and reads element 0 instead
+ * (so every bound buffer must hold at least one element), and a store is skipped by a branch.
+ *
+ * What the device side must bind:
+ *   set 0, bindings 0..nbuf-1   the kernel's buffers as storage buffers of 32-bit elements
+ *   push constants, 64 bytes    the sixteen-word block of gpu.ksl's ks_block: count, the four
+ *                               lengths in elements, the eight parameter bit patterns
+ *
+ * kv_spirv returns 0 or -errno: -EINVAL for a kernel that is not complete, -ENOSPC when the
+ * module does not fit (KV_MAX_WORDS always fits), -ENOMEM. *nwords is the length in words. */
+
+enum { KV_MAX_WORDS = 131072, KV_MAX_CONST = 2048 };
+
+enum {
+    KV_MAIN = 1, KV_GID, KV_VOID, KV_FN, KV_UINT, KV_INT, KV_FLOAT, KV_BOOL, KV_V3, KV_PIN_V3,
+    KV_PIN_U, KV_RARR_U, KV_RARR_I, KV_RARR_F, KV_S_U, KV_S_I, KV_S_F, KV_PS_U, KV_PS_I, KV_PS_F,
+    KV_PE_U, KV_PE_I, KV_PE_F, KV_ARR16, KV_PC, KV_PPC, KV_PPC_U, KV_PCVAR, KV_PF_U, KV_PF_I,
+    KV_PF_F, KV_GLSL, KV_BUF0, KV_BUF1, KV_BUF2, KV_BUF3, KV_ENTRY, KV_BODY, KV_DONE, KV_FIRST
+};
+
+typedef struct kv_w {
+    unsigned int *w;
+    long n;
+    long cap;
+    int over;
+} kv_w;
+
+typedef struct kv_s {
+    kv_w b;                                 /* the function body after the entry block */
+    unsigned int next;
+    int nc;
+    unsigned char ctype[KV_MAX_CONST];
+    unsigned int cbits[KV_MAX_CONST];
+    unsigned int cid[KV_MAX_CONST];
+    unsigned int val[GK_MAX_INS];           /* SPIR-V id of each value */
+    unsigned int l_var[GK_MAX_INS];         /* per LOOP: counter variable, labels */
+    unsigned int l_head[GK_MAX_INS], l_cont[GK_MAX_INS], l_merge[GK_MAX_INS];
+    unsigned int i_else[GK_MAX_INS], i_merge[GK_MAX_INS];
+    unsigned char has_else[GK_MAX_INS];
+    unsigned int var[GK_MAX_VAR];
+    unsigned int idx, word[13];             /* index, and the loaded block words */
+} kv_s;
+
+static void kv_put(kv_w *s, unsigned int v) {
+    if (s->n >= s->cap) { s->over = 1; return; }
+    s->w[s->n] = v;
+    s->n = s->n + 1;
+}
+
+static void kv_ins(kv_w *s, int opcode, int nargs, const unsigned int *a) {
+    int i;
+    kv_put(s, ((unsigned int)(nargs + 1) << 16) | (unsigned int)opcode);
+    for (i = 0; i < nargs; i = i + 1) kv_put(s, a[i]);
+}
+
+static void kv_i1(kv_w *s, int opcode, unsigned int a0) {
+    unsigned int a[1];
+    a[0] = a0;
+    kv_ins(s, opcode, 1, a);
+}
+
+static void kv_i2(kv_w *s, int opcode, unsigned int a0, unsigned int a1) {
+    unsigned int a[2];
+    a[0] = a0; a[1] = a1;
+    kv_ins(s, opcode, 2, a);
+}
+
+static void kv_i3(kv_w *s, int opcode, unsigned int a0, unsigned int a1, unsigned int a2) {
+    unsigned int a[3];
+    a[0] = a0; a[1] = a1; a[2] = a2;
+    kv_ins(s, opcode, 3, a);
+}
+
+static void kv_i4(kv_w *s, int opcode, unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3) {
+    unsigned int a[4];
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3;
+    kv_ins(s, opcode, 4, a);
+}
+
+static unsigned int kv_new(kv_s *s) {
+    s->next = s->next + 1;
+    return s->next - 1;
+}
+
+static unsigned int kv_ty(int t) {
+    if (t == GK_I32) return KV_INT;
+    if (t == GK_F32) return KV_FLOAT;
+    return KV_UINT;
+}
+
+/* the id of a constant, made on first use */
+static unsigned int kv_k(kv_s *s, int t, unsigned int bits) {
+    int i;
+    for (i = 0; i < s->nc; i = i + 1) {
+        if (s->ctype[i] == t && s->cbits[i] == bits) return s->cid[i];
+    }
+    if (s->nc >= KV_MAX_CONST) { s->b.over = 1; return s->cid[0]; }
+    s->ctype[s->nc] = (unsigned char)t;
+    s->cbits[s->nc] = bits;
+    s->cid[s->nc] = kv_new(s);
+    s->nc = s->nc + 1;
+    return s->cid[s->nc - 1];
+}
+
+static unsigned int kv_ku(kv_s *s, unsigned int v) { return kv_k(s, GK_U32, v); }
+
+/* result = opcode(type, a) / (type, a, b) / (type, a, b, c) */
+static unsigned int kv_r1(kv_s *s, int opcode, unsigned int type, unsigned int a) {
+    unsigned int id = kv_new(s);
+    kv_i3(&s->b, opcode, type, id, a);
+    return id;
+}
+
+static unsigned int kv_r2(kv_s *s, int opcode, unsigned int type, unsigned int a, unsigned int b) {
+    unsigned int id = kv_new(s);
+    kv_i4(&s->b, opcode, type, id, a, b);
+    return id;
+}
+
+static unsigned int kv_sel(kv_s *s, unsigned int type, unsigned int c, unsigned int a, unsigned int b) {
+    unsigned int x[5];
+    x[0] = type; x[1] = kv_new(s); x[2] = c; x[3] = a; x[4] = b;
+    kv_ins(&s->b, 169, 5, x);                /* OpSelect */
+    return x[1];
+}
+
+static unsigned int kv_b2u(kv_s *s, unsigned int b) {
+    return kv_sel(s, KV_UINT, b, kv_ku(s, 1), kv_ku(s, 0));
+}
+
+static unsigned int kv_nz(kv_s *s, unsigned int v) {
+    return kv_r2(s, 171, KV_BOOL, v, kv_ku(s, 0));          /* OpINotEqual */
+}
+
+static unsigned int kv_bits(kv_s *s, int t, unsigned int v) {
+    if (t == GK_U32) return v;
+    return kv_r1(s, 124, KV_UINT, v);                       /* OpBitcast */
+}
+
+static unsigned int kv_nan(kv_s *s, unsigned int f) {
+    unsigned int m = kv_r2(s, 199, KV_UINT, kv_r1(s, 124, KV_UINT, f), kv_ku(s, 0x7fffffffU));
+    return kv_r2(s, 172, KV_BOOL, m, kv_ku(s, 0x7f800000U));    /* OpUGreaterThan */
+}
+
+/* an ordered float comparison that is false when either side is NaN */
+static unsigned int kv_fcmp(kv_s *s, int opcode, unsigned int a, unsigned int b) {
+    unsigned int un = kv_r2(s, 166, KV_BOOL, kv_nan(s, a), kv_nan(s, b));      /* OpLogicalOr */
+    unsigned int ord = kv_r1(s, 168, KV_BOOL, un);                              /* OpLogicalNot */
+    return kv_r2(s, 167, KV_BOOL, ord, kv_r2(s, opcode, KV_BOOL, a, b));        /* OpLogicalAnd */
+}
+
+static unsigned int kv_zero(kv_s *s, int t) { return kv_k(s, t, 0); }
+
+static unsigned int kv_bin(kv_s *s, const gk_kern *k, const gk_ins *x) {
+    int op = x->op, t = k->ins[x->a].type;
+    unsigned int a = s->val[x->a], b = s->val[x->b], ty = kv_ty(t), c, z, bad, q;
+    if (op == GK_ADD) return kv_r2(s, t == GK_F32 ? 129 : 128, ty, a, b);
+    if (op == GK_SUB) return kv_r2(s, t == GK_F32 ? 131 : 130, ty, a, b);
+    if (op == GK_MUL) return kv_r2(s, t == GK_F32 ? 133 : 132, ty, a, b);
+    if (op == GK_DIV || op == GK_REM) {
+        if (t == GK_F32) return kv_r2(s, 136, ty, a, b);                        /* OpFDiv */
+        z = kv_r2(s, 170, KV_BOOL, b, kv_zero(s, t));                           /* OpIEqual */
+        if (t == GK_U32) {
+            q = kv_r2(s, op == GK_DIV ? 134 : 137, ty, a, kv_sel(s, ty, z, kv_k(s, t, 1), b));
+            return kv_sel(s, ty, z, kv_zero(s, t), q);
+        }
+        c = kv_r2(s, 170, KV_BOOL, b, kv_k(s, t, 0xffffffffU));                 /* b == -1 */
+        bad = kv_r2(s, 166, KV_BOOL, z, c);
+        q = kv_r2(s, op == GK_DIV ? 135 : 138, ty, a, kv_sel(s, ty, bad, kv_k(s, t, 1), b));
+        if (op == GK_DIV) q = kv_sel(s, ty, c, kv_r2(s, 130, ty, kv_zero(s, t), a), q);
+        else q = kv_sel(s, ty, c, kv_zero(s, t), q);
+        return kv_sel(s, ty, z, kv_zero(s, t), q);
+    }
+    if (op == GK_AND) return kv_r2(s, 199, ty, a, b);
+    if (op == GK_OR) return kv_r2(s, 197, ty, a, b);
+    if (op == GK_XOR) return kv_r2(s, 198, ty, a, b);
+    if (op == GK_SHL || op == GK_SHR) {
+        c = kv_r2(s, 199, ty, b, kv_k(s, t, 31));
+        if (op == GK_SHL) return kv_r2(s, 196, ty, a, c);
+        return kv_r2(s, t == GK_I32 ? 195 : 194, ty, a, c);
+    }
+    if (op == GK_MIN || op == GK_MAX) {
+        if (t == GK_F32) c = op == GK_MIN ? kv_fcmp(s, 184, a, b) : kv_fcmp(s, 184, b, a);
+        else if (t == GK_I32) c = kv_r2(s, op == GK_MIN ? 177 : 173, KV_BOOL, a, b);
+        else c = kv_r2(s, op == GK_MIN ? 176 : 172, KV_BOOL, a, b);
+        return kv_sel(s, ty, c, a, b);
+    }
+    if (t == GK_F32) {
+        if (op == GK_NE) return kv_b2u(s, kv_r1(s, 168, KV_BOOL, kv_fcmp(s, 180, a, b)));
+        return kv_b2u(s, kv_fcmp(s, op == GK_EQ ? 180 : (op == GK_LT ? 184 : 188), a, b));
+    }
+    if (op == GK_EQ) return kv_b2u(s, kv_r2(s, 170, KV_BOOL, a, b));
+    if (op == GK_NE) return kv_b2u(s, kv_r2(s, 171, KV_BOOL, a, b));
+    if (op == GK_LT) return kv_b2u(s, kv_r2(s, t == GK_I32 ? 177 : 176, KV_BOOL, a, b));
+    return kv_b2u(s, kv_r2(s, t == GK_I32 ? 179 : 178, KV_BOOL, a, b));
+}
+
+static unsigned int kv_un(kv_s *s, const gk_ins *x) {
+    int op = x->op, t = x->type;
+    unsigned int a = s->val[x->a], ty = kv_ty(t), y[5], neg;
+    if (op == GK_NEG) {
+        if (t == GK_F32) return kv_r1(s, 127, ty, a);                           /* OpFNegate */
+        return kv_r2(s, 130, ty, kv_zero(s, t), a);
+    }
+    if (op == GK_NOT) return kv_r1(s, 200, ty, a);                              /* OpNot */
+    if (op == GK_ABS) {
+        if (t == GK_F32) {
+            return kv_r1(s, 124, ty, kv_r2(s, 199, KV_UINT, kv_r1(s, 124, KV_UINT, a), kv_ku(s, 0x7fffffffU)));
+        }
+        neg = kv_r2(s, 130, ty, kv_zero(s, t), a);
+        return kv_sel(s, ty, kv_r2(s, 177, KV_BOOL, a, kv_zero(s, t)), neg, a);
+    }
+    y[0] = ty; y[1] = kv_new(s); y[2] = KV_GLSL; y[3] = op == GK_SQRT ? 31 : 8; y[4] = a;
+    kv_ins(&s->b, 12, 5, y);                                                    /* OpExtInst Sqrt / Floor */
+    return y[1];
+}
+
+static unsigned int kv_cast(kv_s *s, const gk_kern *k, const gk_ins *x) {
+    int to = x->type, from = k->ins[x->a].type;
+    unsigned int a = s->val[x->a], nan, lo, hi, bad, f, r;
+    if (to == from) return a;
+    if (to == GK_F32) return kv_r1(s, from == GK_U32 ? 112 : 111, KV_FLOAT, a);     /* OpConvertUToF / SToF */
+    if (from != GK_F32) return kv_r1(s, 124, kv_ty(to), a);
+    nan = kv_nan(s, a);
+    if (to == GK_U32) {
+        lo = kv_r2(s, 188, KV_BOOL, a, kv_k(s, GK_F32, 0));                     /* a <= 0 */
+        hi = kv_r2(s, 190, KV_BOOL, a, kv_k(s, GK_F32, 0x4f800000U));           /* a >= 2^32 */
+        bad = kv_r2(s, 166, KV_BOOL, nan, kv_r2(s, 166, KV_BOOL, lo, hi));
+        f = kv_sel(s, KV_FLOAT, bad, kv_k(s, GK_F32, 0), a);
+        r = kv_r1(s, 109, KV_UINT, f);                                          /* OpConvertFToU */
+        r = kv_sel(s, KV_UINT, hi, kv_ku(s, 0xffffffffU), r);
+        return kv_sel(s, KV_UINT, nan, kv_ku(s, 0), r);
+    }
+    lo = kv_r2(s, 188, KV_BOOL, a, kv_k(s, GK_F32, 0xcf000000U));               /* a <= -2^31 */
+    hi = kv_r2(s, 190, KV_BOOL, a, kv_k(s, GK_F32, 0x4f000000U));               /* a >= 2^31 */
+    bad = kv_r2(s, 166, KV_BOOL, nan, kv_r2(s, 166, KV_BOOL, lo, hi));
+    f = kv_sel(s, KV_FLOAT, bad, kv_k(s, GK_F32, 0), a);
+    r = kv_r1(s, 110, KV_INT, f);                                               /* OpConvertFToS */
+    r = kv_sel(s, KV_INT, lo, kv_k(s, GK_I32, 0x80000000U), r);
+    r = kv_sel(s, KV_INT, hi, kv_k(s, GK_I32, 0x7fffffffU), r);
+    return kv_sel(s, KV_INT, nan, kv_k(s, GK_I32, 0), r);
+}
+
+/* &buffer b [at] */
+static unsigned int kv_elem(kv_s *s, const gk_kern *k, int b, unsigned int at) {
+    unsigned int y[5];
+    int t = k->buf_type[b];
+    y[0] = t == GK_I32 ? KV_PE_I : (t == GK_F32 ? KV_PE_F : KV_PE_U);
+    y[1] = kv_new(s); y[2] = (unsigned int)(KV_BUF0 + b); y[3] = kv_ku(s, 0); y[4] = at;
+    kv_ins(&s->b, 65, 5, y);                                                    /* OpAccessChain */
+    return y[1];
+}
+
+static void kv_body(kv_s *s, const gk_kern *k) {
+    const gk_ins *x;
+    kv_w *w = &s->b;
+    unsigned int inb, at, v, t_lab, m_lab, n, l, chk, body;
+    int stack[GK_MAX_DEPTH];
+    int pc, op, top, t, d;
+    d = 0;
+    for (pc = 0; pc < k->n; pc = pc + 1) {
+        x = &k->ins[pc];
+        op = x->op;
+        if (op == GK_CONST) s->val[pc] = kv_k(s, x->type, x->k);
+        else if (op == GK_PARAM) s->val[pc] = x->type == GK_U32 ? s->word[5 + x->a] : kv_r1(s, 124, kv_ty(x->type), s->word[5 + x->a]);
+        else if (op == GK_INDEX) s->val[pc] = s->idx;
+        else if (op == GK_COUNT) s->val[pc] = s->word[0];
+        else if (op == GK_LEN) s->val[pc] = s->word[1 + x->a];
+        else if (op == GK_LOAD) {
+            at = s->val[x->b];
+            inb = kv_r2(s, 176, KV_BOOL, at, s->word[1 + x->a]);                /* OpULessThan */
+            v = kv_r1(s, 61, kv_ty(x->type), kv_elem(s, k, x->a, kv_sel(s, KV_UINT, inb, at, kv_ku(s, 0))));
+            s->val[pc] = kv_sel(s, kv_ty(x->type), inb, v, kv_zero(s, x->type));
+        } else if (op == GK_STORE) {
+            at = s->val[x->b];
+            inb = kv_r2(s, 176, KV_BOOL, at, s->word[1 + x->a]);
+            t_lab = kv_new(s); m_lab = kv_new(s);
+            kv_i2(w, 247, m_lab, 0);                                            /* OpSelectionMerge */
+            kv_i3(w, 250, inb, t_lab, m_lab);                                   /* OpBranchConditional */
+            kv_i1(w, 248, t_lab);                                               /* OpLabel */
+            kv_i2(w, 62, kv_elem(s, k, x->a, at), s->val[x->c]);                /* OpStore */
+            kv_i1(w, 249, m_lab);                                               /* OpBranch */
+            kv_i1(w, 248, m_lab);
+        } else if (op == GK_VARGET) s->val[pc] = kv_r1(s, 61, kv_ty(x->type), s->var[x->a]);
+        else if (op == GK_VARSET) kv_i2(w, 62, s->var[x->a], s->val[x->b]);
+        else if (op >= GK_ADD && op <= GK_LE) s->val[pc] = kv_bin(s, k, x);
+        else if (op >= GK_NEG && op <= GK_FLOOR) s->val[pc] = kv_un(s, x);
+        else if (op == GK_CAST) s->val[pc] = kv_cast(s, k, x);
+        else if (op == GK_SELECT) s->val[pc] = kv_sel(s, kv_ty(x->type), kv_nz(s, s->val[x->c]), s->val[x->a], s->val[x->b]);
+        else if (op == GK_IF) {
+            v = kv_nz(s, s->val[x->a]);
+            t_lab = kv_new(s);
+            s->i_else[pc] = kv_new(s);
+            s->i_merge[pc] = kv_new(s);
+            kv_i2(w, 247, s->i_merge[pc], 0);
+            kv_i3(w, 250, v, t_lab, s->has_else[pc] ? s->i_else[pc] : s->i_merge[pc]);
+            kv_i1(w, 248, t_lab);
+            stack[d] = pc; d = d + 1;
+        } else if (op == GK_ELSE) {
+            top = stack[d - 1];
+            kv_i1(w, 249, s->i_merge[top]);
+            kv_i1(w, 248, s->i_else[top]);
+        } else if (op == GK_LOOP) {
+            n = kv_sel(s, KV_UINT, kv_r2(s, 176, KV_BOOL, s->val[x->b], kv_ku(s, x->k)), s->val[x->b], kv_ku(s, x->k));
+            s->l_head[pc] = kv_new(s); s->l_cont[pc] = kv_new(s); s->l_merge[pc] = kv_new(s);
+            chk = kv_new(s); body = kv_new(s);
+            kv_i2(w, 62, s->l_var[pc], kv_ku(s, 0));
+            kv_i1(w, 249, s->l_head[pc]);
+            kv_i1(w, 248, s->l_head[pc]);
+            kv_i3(w, 246, s->l_merge[pc], s->l_cont[pc], 0);                    /* OpLoopMerge */
+            kv_i1(w, 249, chk);
+            kv_i1(w, 248, chk);
+            l = kv_r1(s, 61, KV_UINT, s->l_var[pc]);
+            kv_i3(w, 250, kv_r2(s, 176, KV_BOOL, l, n), body, s->l_merge[pc]);
+            kv_i1(w, 248, body);
+            t = k->var_type[x->a];
+            kv_i2(w, 62, s->var[x->a], t == GK_U32 ? l : kv_r1(s, 124, kv_ty(t), l));
+            stack[d] = pc; d = d + 1;
+        } else if (op == GK_END) {
+            d = d - 1;
+            top = stack[d];
+            if (k->ins[top].op == GK_LOOP) {
+                kv_i1(w, 249, s->l_cont[top]);
+                kv_i1(w, 248, s->l_cont[top]);
+                l = kv_r1(s, 61, KV_UINT, s->l_var[top]);
+                kv_i2(w, 62, s->l_var[top], kv_r2(s, 128, KV_UINT, l, kv_ku(s, 1)));
+                kv_i1(w, 249, s->l_head[top]);
+                kv_i1(w, 248, s->l_merge[top]);
+            } else {
+                kv_i1(w, 249, s->i_merge[top]);
+                kv_i1(w, 248, s->i_merge[top]);
+            }
+        }
+    }
+}
+
+static void kv_buffer_decl(kv_w *o, const gk_kern *k, int b) {
+    int t = k->buf_type[b];
+    unsigned int var = (unsigned int)(KV_BUF0 + b);
+    kv_i3(o, 59, t == GK_I32 ? KV_PS_I : (t == GK_F32 ? KV_PS_F : KV_PS_U), var, 2);     /* OpVariable Uniform */
+}
+
+static int kv_write(kv_s *s, const gk_kern *k, unsigned int *out, long cap, long *nwords) {
+    kv_w o;
+    unsigned int a[8], gp, wp;
+    int i, pc, t;
+    o.w = out; o.n = 0; o.cap = cap; o.over = 0;
+    gp = kv_new(s);
+
+    kv_put(&o, 0x07230203U);
+    kv_put(&o, 0x00010000U);
+    kv_put(&o, 0);
+    kv_put(&o, 0);                           /* id bound, patched below */
+    kv_put(&o, 0);
+    kv_i1(&o, 17, 1);                        /* OpCapability Shader */
+    a[0] = KV_GLSL; a[1] = 0x4c534c47U; a[2] = 0x6474732eU; a[3] = 0x3035342eU; a[4] = 0;
+    kv_ins(&o, 11, 5, a);                    /* OpExtInstImport "GLSL.std.450" */
+    kv_i2(&o, 14, 0, 1);                     /* OpMemoryModel Logical GLSL450 */
+    a[0] = 5; a[1] = KV_MAIN; a[2] = 0x6e69616dU; a[3] = 0; a[4] = KV_GID;
+    kv_ins(&o, 15, 5, a);                    /* OpEntryPoint GLCompute %main "main" %gid */
+    a[0] = KV_MAIN; a[1] = 17; a[2] = GK_LOCAL; a[3] = 1; a[4] = 1;
+    kv_ins(&o, 16, 5, a);                    /* OpExecutionMode LocalSize */
+    kv_i3(&o, 71, KV_GID, 11, 28);           /* BuiltIn GlobalInvocationId */
+    kv_i3(&o, 71, KV_RARR_U, 6, 4);          /* ArrayStride 4 */
+    kv_i3(&o, 71, KV_RARR_I, 6, 4);
+    kv_i3(&o, 71, KV_RARR_F, 6, 4);
+    kv_i3(&o, 71, KV_ARR16, 6, 4);
+    kv_i4(&o, 72, KV_S_U, 0, 35, 0);         /* member 0 Offset 0 */
+    kv_i4(&o, 72, KV_S_I, 0, 35, 0);
+    kv_i4(&o, 72, KV_S_F, 0, 35, 0);
+    kv_i4(&o, 72, KV_PC, 0, 35, 0);
+    kv_i2(&o, 71, KV_S_U, 3);                /* BufferBlock */
+    kv_i2(&o, 71, KV_S_I, 3);
+    kv_i2(&o, 71, KV_S_F, 3);
+    kv_i2(&o, 71, KV_PC, 2);                 /* Block */
+    for (i = 0; i < k->nbuf; i = i + 1) {
+        kv_i3(&o, 71, (unsigned int)(KV_BUF0 + i), 34, 0);                  /* DescriptorSet 0 */
+        kv_i3(&o, 71, (unsigned int)(KV_BUF0 + i), 33, (unsigned int)i);    /* Binding i */
+    }
+    kv_i1(&o, 19, KV_VOID);
+    kv_i2(&o, 33, KV_FN, KV_VOID);
+    kv_i3(&o, 21, KV_UINT, 32, 0);
+    kv_i3(&o, 21, KV_INT, 32, 1);
+    kv_i2(&o, 22, KV_FLOAT, 32);             /* OpTypeFloat */
+    kv_i1(&o, 20, KV_BOOL);
+    for (i = 0; i < s->nc; i = i + 1) kv_i3(&o, 43, kv_ty(s->ctype[i]), s->cid[i], s->cbits[i]);     /* OpConstant */
+    kv_i3(&o, 23, KV_V3, KV_UINT, 3);
+    kv_i3(&o, 32, KV_PIN_V3, 1, KV_V3);
+    kv_i3(&o, 59, KV_PIN_V3, KV_GID, 1);
+    kv_i3(&o, 32, KV_PIN_U, 1, KV_UINT);
+    kv_i2(&o, 29, KV_RARR_U, KV_UINT);
+    kv_i2(&o, 29, KV_RARR_I, KV_INT);
+    kv_i2(&o, 29, KV_RARR_F, KV_FLOAT);
+    kv_i2(&o, 30, KV_S_U, KV_RARR_U);
+    kv_i2(&o, 30, KV_S_I, KV_RARR_I);
+    kv_i2(&o, 30, KV_S_F, KV_RARR_F);
+    kv_i3(&o, 32, KV_PS_U, 2, KV_S_U);
+    kv_i3(&o, 32, KV_PS_I, 2, KV_S_I);
+    kv_i3(&o, 32, KV_PS_F, 2, KV_S_F);
+    kv_i3(&o, 32, KV_PE_U, 2, KV_UINT);
+    kv_i3(&o, 32, KV_PE_I, 2, KV_INT);
+    kv_i3(&o, 32, KV_PE_F, 2, KV_FLOAT);
+    kv_i3(&o, 28, KV_ARR16, KV_UINT, kv_ku(s, 16));      /* OpTypeArray */
+    kv_i2(&o, 30, KV_PC, KV_ARR16);
+    kv_i3(&o, 32, KV_PPC, 9, KV_PC);                     /* PushConstant */
+    kv_i3(&o, 32, KV_PPC_U, 9, KV_UINT);
+    kv_i3(&o, 59, KV_PPC, KV_PCVAR, 9);
+    kv_i3(&o, 32, KV_PF_U, 7, KV_UINT);                  /* Function */
+    kv_i3(&o, 32, KV_PF_I, 7, KV_INT);
+    kv_i3(&o, 32, KV_PF_F, 7, KV_FLOAT);
+    for (i = 0; i < k->nbuf; i = i + 1) kv_buffer_decl(&o, k, i);
+
+    a[0] = KV_VOID; a[1] = KV_MAIN; a[2] = 0; a[3] = KV_FN;
+    kv_ins(&o, 54, 4, a);                    /* OpFunction */
+    kv_i1(&o, 248, KV_ENTRY);
+    for (i = 0; i < k->nvar; i = i + 1) {
+        t = k->var_type[i];
+        kv_i4(&o, 59, t == GK_I32 ? KV_PF_I : (t == GK_F32 ? KV_PF_F : KV_PF_U), s->var[i], 7, kv_zero(s, t));
+    }
+    for (pc = 0; pc < k->n; pc = pc + 1) {
+        if (k->ins[pc].op == GK_LOOP) kv_i4(&o, 59, KV_PF_U, s->l_var[pc], 7, kv_ku(s, 0));
+    }
+    kv_i4(&o, 65, KV_PIN_U, gp, KV_GID, kv_ku(s, 0));
+    kv_i3(&o, 61, KV_UINT, s->idx, gp);
+    for (i = 0; i < 13; i = i + 1) {
+        wp = kv_new(s);
+        a[0] = KV_PPC_U; a[1] = wp; a[2] = KV_PCVAR; a[3] = kv_ku(s, 0); a[4] = kv_ku(s, (unsigned int)i);
+        kv_ins(&o, 65, 5, a);
+        kv_i3(&o, 61, KV_UINT, s->word[i], wp);
+    }
+    wp = kv_new(s);
+    kv_i4(&o, 176, KV_BOOL, wp, s->idx, s->word[0]);
+    kv_i2(&o, 247, KV_DONE, 0);
+    kv_i3(&o, 250, wp, KV_BODY, KV_DONE);
+    kv_i1(&o, 248, KV_BODY);
+    for (i = 0; i < s->b.n; i = i + 1) kv_put(&o, s->b.w[i]);
+    kv_i1(&o, 249, KV_DONE);
+    kv_i1(&o, 248, KV_DONE);
+    kv_ins(&o, 253, 0, a);                   /* OpReturn */
+    kv_ins(&o, 56, 0, a);                    /* OpFunctionEnd */
+    if (o.over || s->b.over) return -ENOSPC;
+    out[3] = s->next;
+    *nwords = o.n;
+    return 0;
+}
+
+int kv_spirv(const gk_kern *k, unsigned int *out, long cap, long *nwords) {
+    kv_s *s;
+    int stack[GK_MAX_DEPTH];
+    int pc, d, i, rc;
+    if (!k || !out || !nwords || cap < 5 || k->err || k->depth != 0 || k->n == 0) return -EINVAL;
+    s = (kv_s *)malloc(sizeof(kv_s));
+    if (!s) return -ENOMEM;
+    memset(s, 0, sizeof(*s));
+    s->b.w = (unsigned int *)malloc((size_t)cap * 4);
+    if (!s->b.w) { free(s); return -ENOMEM; }
+    s->b.cap = cap;
+    s->next = KV_FIRST;
+    for (i = 0; i < k->nvar; i = i + 1) s->var[i] = kv_new(s);
+    d = 0;
+    for (pc = 0; pc < k->n; pc = pc + 1) {
+        int op = k->ins[pc].op;
+        if (op == GK_LOOP) s->l_var[pc] = kv_new(s);
+        if (op == GK_IF || op == GK_LOOP) { stack[d] = pc; d = d + 1; }
+        else if (op == GK_ELSE) s->has_else[stack[d - 1]] = 1;
+        else if (op == GK_END) d = d - 1;
+    }
+    /* ids and constants that the entry block needs, made before the body uses them */
+    s->idx = kv_new(s);
+    for (i = 0; i < 13; i = i + 1) { s->word[i] = kv_new(s); kv_ku(s, (unsigned int)i); }
+    kv_ku(s, 16);
+    for (i = 0; i < k->nvar; i = i + 1) kv_zero(s, k->var_type[i]);
+    kv_body(s, k);
+    rc = kv_write(s, k, out, cap, nwords);
+    free(s->b.w);
+    free(s);
+    return rc;
+}
