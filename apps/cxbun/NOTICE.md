@@ -67,6 +67,15 @@ applied from `src/runtime/api/DiffObject.rs`. Upstream's file is itself a port o
 `tests/vectors/patch.vectors.tsv` is derived from `test/js/bun/diff/diff.test.ts`;
 `tests/vectors/patch-compare*.txt` holds generated inputs and the answers of Bun 1.5.0.
 
+`bun/diff.cx` is derived from `src/text_diff/tokens.rs`, `lines.rs`, `bit_rows.rs` and
+`lib.rs`, with the options and the shape of the results from
+`src/runtime/api/DiffObject.rs`, and the making and printing of a patch from the first part
+of `src/text_diff/patch.rs`. Upstream's search is its own; the result it is written to give,
+and the patch format, are those of the package `diff` 9.0.0 named above.
+`tests/vectors/diff.vectors.tsv` is derived from `test/js/bun/diff/diff.test.ts`;
+`tests/vectors/diff-compare*.txt` and `diff-far-compare*.txt` hold generated inputs and the
+answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.
