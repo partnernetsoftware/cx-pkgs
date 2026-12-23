@@ -80,10 +80,13 @@ goes at once and can be made anew while the old handle lives, as current Windows
 (measured on Windows Server 2025; older systems kept the name until the last handle closed).
 The state is kept as open-file-description locks on the file itself, far past any data, so it
 follows duplicated and inherited handles and ends with the process.
-`pkgs/win/check-share-rules.cx` checks these on real Windows and here. Not done: a running
-program's image file can still be deleted, the target of a replacing rename is not checked, a
-directory with open files in it can be renamed, and opens made through the C runtime (`fopen`,
-`_open`) neither check nor hold sharing marks.
+The image of a running program cannot be deleted (`ERROR_ACCESS_DENIED`) or opened for
+writing; a rename that replaces a file fails with `ERROR_ACCESS_DENIED` when that file is
+open, running or read-only; a directory that holds an open file, at any depth, cannot be
+renamed (the walk gives up past 20000 names). `pkgs/win/check-share-rules.cx` and
+`pkgs/win/check-in-use.cx` check these on real Windows and here. Not done: the image files of
+loaded DLLs are not held, and opens made through the C runtime (`fopen`, `_open`) neither
+check nor hold sharing marks.
 
 `--env clean` passes no host variable at all: the program starts with the variables every
 Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use it when the
