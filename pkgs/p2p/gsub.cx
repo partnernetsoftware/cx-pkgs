@@ -23,6 +23,7 @@
  *
  * Checked: wire format, signatures and message ids against go-libp2p-pubsub v0.20 (check-gsub, interop/README.md). Message id = from || seqno.
  *   gs_score(g, peer), gs_set_scoring(g, on)   the peer score (see below) and a switch for it
+ *   gs_set_topic_params(g, topic, ...), gs_topic_score(g, peer, topic)   per-topic score parameters and one topic's part of a score
  *
  * Peer scoring (a reduced form of the v1.1 score, not per topic): score = w2 * min(first deliveries, 20) - w4 * invalid^2 - w7 * max(0, behaviour - 1)^2
  * with w2 = 1, w4 = 4, w7 = 4. Counters decay x0.9 every second. A first delivery of a message we deliver is +1; a message that cannot be decoded, has a bad
@@ -30,13 +31,15 @@
  * every mesh and not grafted; below -10 (gossip) we send it no IHAVE and ignore its IHAVE/IWANT; below -50 (publish) our own messages are not sent to it;
  * below -80 (graylist) its RPCs are dropped unread. Fanout: for a topic we are not subscribed to and with flooding off, publishing keeps a set of up to D
  * peers per topic for 60 s after the last publish instead of choosing new peers each time.
+ * Per-topic score parameters (gs_set_topic_params; gs_topic_score reads one topic's part): a topic's weight, the weight and cap of first deliveries, the weight of
+ * invalid messages and the decay of both counters can differ per topic. Counters are kept per topic; a message that cannot be decoded names no topic and is counted with the defaults.
  * Peer exchange: a PRUNE we send for an overfull mesh or an unsubscribe carries up to 16 other mesh peers of that topic with score >= 0 (peer ids only, no signed
  * records); a PRUNE from a peer scoring at least gs_set_px_accept (default 0) queues its peers, and gs_px_next hands them to the caller, who finds addresses
  * (kad, disco) and dials. Own id, connected peers and queued duplicates are skipped.
  * A peer whose subscription to a topic we are in arrives is grafted at once (up to D), not at the next heartbeat: go-libp2p-pubsub sends to its mesh only.
  * Broken promises: an IWANT we send after an IHAVE is a promise by that peer; if the message has not arrived (from anyone) 3 s later the peer gets +1 behaviour,
  * once per peer per check.
- * Not done: signed peer records in PX, mesh-delivery penalties, signed peer records, RSA/ECDSA/secp256k1 authors
+ * Not done: mesh-delivery penalties, signed peer records (also in PX), RSA/ECDSA/secp256k1 authors
  * (messages from them are dropped), IDONTWANT sending, per-peer rate limits. */
 #define GS_W_FD 1.0
 #define GS_FD_CAP 20.0
@@ -58,8 +61,9 @@ typedef int (*gs_validate_fn)(const char *topic, const unsigned char *from38, co
 typedef struct { int used; gs_t *g; int idx; lph_conn_t *c; int osid, bad;
                  unsigned char id[38], pub[32];
                  long backoff[GS_MAXTOPICS];
-                 double fd, inv, beh;                                   /* score counters: first deliveries, invalid messages, behaviour penalties */
+                 double fd[GS_MAXTOPICS], inv[GS_MAXTOPICS], inv0, beh;  /* score counters: first deliveries and invalid messages per topic slot, invalid messages of no known topic, behaviour penalties */
                  unsigned char dw[GS_DW][GS_IDMAX]; int dwl[GS_DW], dwn; } gs_peer_t;
+typedef struct { int set; char name[GS_TOPICLEN]; double w, fdw, fdcap, invw, decay; } gs_tp_t;      /* score parameters of one topic */
 typedef struct { int used, subscribed; char name[GS_TOPICLEN]; unsigned mesh, psub, fan; long fan_pub; } gs_topic_t;
 typedef struct { unsigned char id[GS_IDMAX]; int idl, topic; unsigned char *raw; long rawl; long born; } gs_mc_t;
 typedef struct { unsigned char id[GS_IDMAX]; int idl; long exp; } gs_seen_t;
@@ -78,6 +82,7 @@ struct gs_s {
     int d, dlo, dhi, dlazy, flood; long hb_ms;               /* parameters: defaults are the spec's D=6 Dlo=5 Dhi=12 Dlazy=6, flood publishing on, 1 s heartbeat */
     gs_validate_fn validate; void *vctx;
     int scoring; long next_decay;
+    gs_tp_t tp[GS_MAXTOPICS];
     struct { int peer; int idl; long exp; unsigned char id[GS_IDMAX]; } prom[GS_PROM];
     double px_thr; unsigned char px[GS_PXQ][38]; int px_t[GS_PXQ]; int px_head, px_n;
     long n_in, n_dup, n_bad, n_fwd, n_pub, n_gray;
@@ -118,6 +123,7 @@ static int gs_topic_find(gs_t *g, const char *name, int create) {
     if (!create || free_slot < 0) return -1;
     memset(&g->topic[free_slot], 0, sizeof g->topic[free_slot]);
     g->topic[free_slot].used = 1; strcpy(g->topic[free_slot].name, name);
+    { int k; for (k = 0; k < GS_MAXPEERS; k++) { g->peer[k].fd[free_slot] = 0; g->peer[k].inv[free_slot] = 0; } }       /* counters of the slot's earlier topic */
     return free_slot;
 }
 
@@ -127,9 +133,23 @@ static void gs_topic_gc(gs_t *g, int t) {
 
 static int gs_popcount(unsigned m) { int n = 0; while (m) { n += (int)(m & 1); m >>= 1; } return n; }
 
+static const gs_tp_t *gs_tparams(const gs_t *g, int t) {
+    static gs_tp_t dflt = { 0, "", 1.0, GS_W_FD, GS_FD_CAP, GS_W_INV, 0.9 };
+    int i;
+    if (t < 0 || t >= GS_MAXTOPICS || !g->topic[t].used) return &dflt;
+    for (i = 0; i < GS_MAXTOPICS; i++) if (g->tp[i].set && strcmp(g->tp[i].name, g->topic[t].name) == 0) return &g->tp[i];
+    return &dflt;
+}
 static double gs_peer_score(const gs_peer_t *p) {
-    double fd = p->fd > GS_FD_CAP ? GS_FD_CAP : p->fd, b = p->beh > GS_BEH_THR ? p->beh - GS_BEH_THR : 0.0;
-    return GS_W_FD * fd - GS_W_INV * p->inv * p->inv - GS_W_BEH * b * b;
+    const gs_t *g = p->g;
+    double b = p->beh > GS_BEH_THR ? p->beh - GS_BEH_THR : 0.0, sc = 0.0;
+    int t;
+    for (t = 0; t < GS_MAXTOPICS; t++) if (g->topic[t].used) {
+        const gs_tp_t *q = gs_tparams(g, t);
+        double fd = p->fd[t] > q->fdcap ? q->fdcap : p->fd[t];
+        sc += q->w * (q->fdw * fd - q->invw * p->inv[t] * p->inv[t]);
+    }
+    return sc - GS_W_INV * p->inv0 * p->inv0 - GS_W_BEH * b * b;
 }
 static int gs_ok(const gs_t *g, const gs_peer_t *p, double thr) { return !g->scoring || gs_peer_score(p) >= thr; }
 /* the members of `mask` whose score is at least `thr` */
@@ -447,8 +467,14 @@ static void gs_heartbeat(gs_t *g) {
         g->next_decay = now + GS_DECAY_MS;
         for (i = 0; i < GS_MAXPEERS; i++) if (g->peer[i].used) {
             gs_peer_t *q = &g->peer[i];
-            q->fd *= 0.9; q->inv *= 0.9; q->beh *= 0.9;
-            if (q->fd < 0.01) q->fd = 0; if (q->inv < 0.01) q->inv = 0; if (q->beh < 0.01) q->beh = 0;
+            int k;
+            for (k = 0; k < GS_MAXTOPICS; k++) {
+                double dc = gs_tparams(g, k)->decay;
+                q->fd[k] *= dc; q->inv[k] *= dc;
+                if (q->fd[k] < 0.01) q->fd[k] = 0; if (q->inv[k] < 0.01) q->inv[k] = 0;
+            }
+            q->inv0 *= 0.9; q->beh *= 0.9;
+            if (q->inv0 < 0.01) q->inv0 = 0; if (q->beh < 0.01) q->beh = 0;
         }
     }
     for (t = 0; t < GS_MAXTOPICS; t++) {                       /* fanout sets: expire 60 s after the last publish, keep them filled */
@@ -506,7 +532,8 @@ static void gs_on_message(gs_peer_t *p, const unsigned char *raw, long n) {
     unsigned char id[GS_IDMAX];
     int t, i, idl;
     g->n_in++;
-    if (gs_msg_dec(raw, n, &m) < 0 || gs_msg_check(&m) < 0) { g->n_bad++; p->inv += 1.0; return; }
+    if (gs_msg_dec(raw, n, &m) < 0) { g->n_bad++; p->inv0 += 1.0; return; }
+    if (gs_msg_check(&m) < 0) { int tb = gs_topic_find(g, m.topic, 0); g->n_bad++; if (tb >= 0) p->inv[tb] += 1.0; else p->inv0 += 1.0; return; }
     memcpy(id, m.from, 38); memcpy(id + 38, m.seqno, 8); idl = 46;
     gs_prom_clear(g, id, idl);
     if (gs_seen_has(g, id, idl)) { g->n_dup++; return; }
@@ -514,9 +541,9 @@ static void gs_on_message(gs_peer_t *p, const unsigned char *raw, long n) {
     t = gs_topic_find(g, m.topic, 0);
     if (t < 0 || !g->topic[t].subscribed) return;
     if (memcmp(m.from, g->id, 38) == 0) return;
-    if (g->validate && g->validate(m.topic, m.from, m.data ? m.data : (const unsigned char *)"", m.datan, g->vctx) < 0) { g->n_bad++; p->inv += 1.0; return; }
+    if (g->validate && g->validate(m.topic, m.from, m.data ? m.data : (const unsigned char *)"", m.datan, g->vctx) < 0) { g->n_bad++; p->inv[t] += 1.0; return; }
     gs_deliver(g, t, &m);
-    p->fd += 1.0;
+    p->fd[t] += 1.0;
     gs_mc_add(g, id, idl, t, raw, n);
     for (i = 0; i < GS_MAXPEERS; i++) {
         gs_peer_t *q = &g->peer[i]; int skip = 0, k;
@@ -743,6 +770,32 @@ int gs_topic_peers(gs_t *g, const char *topic) { int t = gs_topic_find(g, topic,
 long gs_stat(const gs_t *g, int which) { return which == 0 ? g->n_in : which == 1 ? g->n_dup : which == 2 ? g->n_bad : which == 3 ? g->n_fwd : which == 5 ? g->n_gray : g->n_pub; }
 double gs_score(const gs_t *g, int peer) { return peer < 0 || peer >= GS_MAXPEERS || !g->peer[peer].used ? 0.0 : gs_peer_score(&g->peer[peer]); }
 void gs_set_scoring(gs_t *g, int on) { g->scoring = on != 0; }
+/* Score parameters of one topic: the topic's weight, the weight and cap of first deliveries, the weight of invalid messages (squared) and the decay per
+ * second of both counters (0 < decay <= 1). Defaults: 1, 1, 20, 4, 0.9. 0 or -errno. */
+int gs_set_topic_params(gs_t *g, const char *topic, double weight, double fd_weight, double fd_cap, double inv_weight, double decay) {
+    int i, slot = -1;
+    if (strlen(topic) >= GS_TOPICLEN || fd_cap < 0.0 || !(decay > 0.0 && decay <= 1.0)) return -EINVAL;
+    for (i = 0; i < GS_MAXTOPICS; i++) {
+        if (g->tp[i].set && strcmp(g->tp[i].name, topic) == 0) { slot = i; break; }
+        if (!g->tp[i].set && slot < 0) slot = i;
+    }
+    if (slot < 0) return -ENOSPC;
+    g->tp[slot].set = 1; strcpy(g->tp[slot].name, topic);
+    g->tp[slot].w = weight; g->tp[slot].fdw = fd_weight; g->tp[slot].fdcap = fd_cap; g->tp[slot].invw = inv_weight; g->tp[slot].decay = decay;
+    return 0;
+}
+/* What one topic adds to a peer's score (the part that depends on the topic's parameters); 0 for an unknown peer or topic. */
+double gs_topic_score(const gs_t *g, int peer, const char *topic) {
+    int t, i;
+    const gs_tp_t *q;
+    double fd;
+    if (peer < 0 || peer >= GS_MAXPEERS || !g->peer[peer].used) return 0.0;
+    for (t = -1, i = 0; i < GS_MAXTOPICS; i++) if (g->topic[i].used && strcmp(g->topic[i].name, topic) == 0) { t = i; break; }
+    if (t < 0) return 0.0;
+    q = gs_tparams(g, t);
+    fd = g->peer[peer].fd[t] > q->fdcap ? q->fdcap : g->peer[peer].fd[t];
+    return q->w * (q->fdw * fd - q->invw * g->peer[peer].inv[t] * g->peer[peer].inv[t]);
+}
 void gs_set_px_accept(gs_t *g, double thr) { g->px_thr = thr; }
 /* Hands out one peer id learned by peer exchange (38 bytes) and the topic name it was offered for; 1 if there was one, 0 if the queue is empty. */
 int gs_px_next(gs_t *g, unsigned char id[38], char *topic, int cap) {
