@@ -1,0 +1,912 @@
+/* cxbun ini (prefix bni_): Bun's ini reader, the one that reads .npmrc, rewritten in cx.
+ *
+ * Follows the Parser of Bun's src/ini/lib.rs at the commit pinned in apps/cxbun/upstream.tsv.
+ * Upstream follows npm's `ini` package, oddities included, and so does this:
+ *   - a line is a comment (`;` or `#` first), a section `[a.b]`, or `key = value`; a key alone
+ *     is true, `key =` is the empty string, `key[] = v` pushes onto an array;
+ *   - keys, values and section names are trimmed as String.prototype.trim trims;
+ *   - a text in quotes is read as JSON (after single quotes are taken off), so a value can be a
+ *     number, an array or an object, and a key written as an array or object becomes the text
+ *     JavaScript would make of it; a text that is not JSON stays as it is;
+ *   - without quotes, `;` and `#` start a comment, a backslash keeps the next `;`, `#`, `$` or
+ *     backslash, and a dot splits a section name;
+ *   - `${NAME}` in a value is replaced from the environment when NAME is set, `${NAME?}` also
+ *     when it is not (by nothing);
+ *   - the values true, false and null are those, not strings.
+ * The functions keep upstream's names (prepare_str, parse_env_substitution, expand_env_vars,
+ * str_to_rope, get_or_put_object) so the two can be read side by side.
+ *
+ * Not here: what upstream does with the result of an .npmrc (registries, credentials, the
+ * install options), which starts at normalize_key in the same file.
+ *
+ * The result is a tree of bni_node, owned by the bni_doc.  bni_stringify writes it as JSON the
+ * way JavaScript would list the object upstream hands to its tests.
+ */
+#pragma cx module ini
+#pragma cx use json
+#pragma cx use dotenv
+#pragma cx use text.num
+
+enum { BNI_STRING = 0, BNI_BOOL = 1, BNI_NULL = 2, BNI_NUMBER = 3, BNI_ARRAY = 4, BNI_OBJECT = 5 };
+
+/* upstream's MAX_SECTION_ROPE_SEGMENTS and MAX_ENV_SUBSTITUTION_DEPTH */
+enum { BNI_MAX_SEGMENTS = 512, BNI_MAX_ENV_DEPTH = 32 };
+
+typedef struct bni_node bni_node;
+struct bni_node {
+    int kind;
+    int flag;           /* BNI_BOOL */
+    double num;         /* BNI_NUMBER */
+    char *str;          /* BNI_STRING: len bytes and a 0 byte */
+    long len;
+    bni_node **items;   /* BNI_ARRAY: n items.  BNI_OBJECT: n values, with keys and klens */
+    char **keys;
+    long *klens;
+    long n;
+    long cap;
+};
+
+typedef struct {
+    bni_node *root;
+    bni_node **all;     /* every node, for bni_free */
+    long nall;
+    long capall;
+    int oom;
+} bni_doc;
+
+typedef struct { char *p; long n; long cap; int oom; } bni_buf;
+
+/* The names of a section, one after the other (upstream's Rope). */
+typedef struct { char **part; long *len; long n; long cap; int oom; } bni_rope;
+
+static void bni_buf_reserve(bni_buf *b, long more) {
+    char *q;
+    long cap;
+    if (b->oom || b->n + more + 1 <= b->cap) return;
+    cap = (b->n + more + 1) * 2 + 64;
+    q = (char *)malloc((unsigned long)cap);
+    if (!q) { b->oom = 1; return; }
+    if (b->n > 0) memcpy(q, b->p, (unsigned long)b->n);
+    free(b->p);
+    b->p = q;
+    b->cap = cap;
+}
+
+static void bni_buf_add(bni_buf *b, const char *s, long n) {
+    if (n <= 0) return;
+    bni_buf_reserve(b, n);
+    if (b->oom) return;
+    memcpy(b->p + b->n, s, (unsigned long)n);
+    b->n = b->n + n;
+}
+
+static void bni_buf_push(bni_buf *b, int c) {
+    char ch = (char)c;
+    bni_buf_add(b, &ch, 1);
+}
+
+static void bni_buf_str(bni_buf *b, const char *s) {
+    bni_buf_add(b, s, (long)strlen(s));
+}
+
+/* ---- bytes ---- */
+
+/* The length of the character s starts with when String.prototype.trim strips it, else 0
+   (upstream's js_whitespace_len). */
+static long bni_ws_len(const char *s, long n) {
+    unsigned char a;
+    unsigned char b;
+    unsigned char c;
+    if (n < 1) return 0;
+    a = (unsigned char)s[0];
+    if ((a >= 0x09 && a <= 0x0D) || a == ' ') return 1;
+    if (n < 2) return 0;
+    b = (unsigned char)s[1];
+    if (a == 0xC2 && b == 0xA0) return 2;
+    if (n < 3) return 0;
+    c = (unsigned char)s[2];
+    if (a == 0xE1 && b == 0x9A && c == 0x80) return 3;
+    if (a == 0xE2 && b == 0x80 && ((c >= 0x80 && c <= 0x8A) || c == 0xA8 || c == 0xA9 || c == 0xAF)) return 3;
+    if (a == 0xE2 && b == 0x81 && c == 0x9F) return 3;
+    if (a == 0xE3 && b == 0x80 && c == 0x80) return 3;
+    if (a == 0xEF && b == 0xBB && c == 0xBF) return 3;
+    return 0;
+}
+
+/* trim_js_whitespace_end: the new length. */
+static long bni_trim_end(const char *s, long n) {
+    for (;;) {
+        unsigned char z;
+        if (n == 0) return 0;
+        z = (unsigned char)s[n - 1];
+        if ((z >= 0x09 && z <= 0x0D) || z == ' ') { n = n - 1; continue; }
+        if (z < 0x80) return n;
+        if (n >= 2 && (unsigned char)s[n - 2] == 0xC2 && z == 0xA0) { n = n - 2; continue; }
+        if (n >= 3 && bni_ws_len(s + n - 3, 3) == 3) { n = n - 3; continue; }
+        return n;
+    }
+}
+
+/* trim_js_whitespace: *s and *n are moved to what is left. */
+static void bni_trim(const char **s, long *n) {
+    const char *p = *s;
+    long len = *n;
+    long w = bni_ws_len(p, len);
+    while (w > 0) {
+        p = p + w;
+        len = len - w;
+        w = bni_ws_len(p, len);
+    }
+    *s = p;
+    *n = bni_trim_end(p, len);
+}
+
+static int bni_should_skip_line(const char *line, long n) {
+    bni_trim(&line, &n);
+    return n == 0 || line[0] == ';' || line[0] == '#';
+}
+
+static int bni_is_quoted(const char *v, long n) {
+    if (n == 0) return 0;
+    return (v[0] == '"' && v[n - 1] == '"') || (v[0] == '\'' && v[n - 1] == '\'');
+}
+
+static long bni_index_of(const char *s, long n, int c) {
+    long i;
+    for (i = 0; i < n; i = i + 1) if (s[i] == (char)c) return i;
+    return -1;
+}
+
+/* The first `;` or `#` that no backslash escapes, or -1 (upstream's inline_comment_start). */
+static long bni_inline_comment_start(const char *v, long n) {
+    long i = 0;
+    while (i < n) {
+        char c = v[i];
+        if (c == ';' || c == '#') return i;
+        if (c == '\\') i = i + 2;
+        else i = i + 1;
+    }
+    return -1;
+}
+
+/* upstream's utf8_byte_sequence_length */
+static int bni_seq_len(int c) {
+    if (c < 0x80) return 1;
+    if (c >= 0xC0 && c <= 0xDF) return 2;
+    if (c >= 0xE0 && c <= 0xEF) return 3;
+    if (c >= 0xF0 && c <= 0xF7) return 4;
+    return 0;
+}
+
+/* ---- the tree ---- */
+
+static bni_node *bni_new(bni_doc *d, int kind) {
+    bni_node *nd;
+    if (d->oom) return 0;
+    if (d->nall == d->capall) {
+        long cap = d->capall * 2 + 64;
+        bni_node **q = (bni_node **)malloc((unsigned long)cap * sizeof(bni_node *));
+        if (!q) { d->oom = 1; return 0; }
+        if (d->nall > 0) memcpy(q, d->all, (unsigned long)d->nall * sizeof(bni_node *));
+        free(d->all);
+        d->all = q;
+        d->capall = cap;
+    }
+    nd = (bni_node *)malloc(sizeof(bni_node));
+    if (!nd) { d->oom = 1; return 0; }
+    memset(nd, 0, sizeof(bni_node));
+    nd->kind = kind;
+    d->all[d->nall] = nd;
+    d->nall = d->nall + 1;
+    return nd;
+}
+
+static bni_node *bni_new_string(bni_doc *d, const char *s, long n) {
+    bni_node *nd = bni_new(d, BNI_STRING);
+    if (!nd) return 0;
+    nd->str = (char *)malloc((unsigned long)n + 1);
+    if (!nd->str) { d->oom = 1; return 0; }
+    if (n > 0) memcpy(nd->str, s, (unsigned long)n);
+    nd->str[n] = 0;
+    nd->len = n;
+    return nd;
+}
+
+static bni_node *bni_new_bool(bni_doc *d, int v) {
+    bni_node *nd = bni_new(d, BNI_BOOL);
+    if (nd) nd->flag = v;
+    return nd;
+}
+
+/* Room for one more item (and key, for an object). */
+static int bni_grow(bni_doc *d, bni_node *nd) {
+    long cap;
+    bni_node **items;
+    if (nd->n < nd->cap) return 0;
+    cap = nd->cap * 2 + 8;
+    items = (bni_node **)malloc((unsigned long)cap * sizeof(bni_node *));
+    if (!items) { d->oom = 1; return -1; }
+    if (nd->n > 0) memcpy(items, nd->items, (unsigned long)nd->n * sizeof(bni_node *));
+    free(nd->items);
+    nd->items = items;
+    if (nd->kind == BNI_OBJECT) {
+        char **keys = (char **)malloc((unsigned long)cap * sizeof(char *));
+        long *klens = (long *)malloc((unsigned long)cap * sizeof(long));
+        if (!keys || !klens) { free(keys); free(klens); d->oom = 1; return -1; }
+        if (nd->n > 0) {
+            memcpy(keys, nd->keys, (unsigned long)nd->n * sizeof(char *));
+            memcpy(klens, nd->klens, (unsigned long)nd->n * sizeof(long));
+        }
+        free(nd->keys);
+        free(nd->klens);
+        nd->keys = keys;
+        nd->klens = klens;
+    }
+    nd->cap = cap;
+    return 0;
+}
+
+static void bni_array_push(bni_doc *d, bni_node *arr, bni_node *item) {
+    if (!arr || !item || bni_grow(d, arr) != 0) return;
+    arr->items[arr->n] = item;
+    arr->n = arr->n + 1;
+}
+
+/* A property after the others, whatever keys are there. */
+static void bni_object_append(bni_doc *d, bni_node *obj, const char *key, long klen, bni_node *v) {
+    char *k;
+    if (!obj || !v || bni_grow(d, obj) != 0) return;
+    k = (char *)malloc((unsigned long)klen + 1);
+    if (!k) { d->oom = 1; return; }
+    if (klen > 0) memcpy(k, key, (unsigned long)klen);
+    k[klen] = 0;
+    obj->keys[obj->n] = k;
+    obj->klens[obj->n] = klen;
+    obj->items[obj->n] = v;
+    obj->n = obj->n + 1;
+}
+
+/* The place of the first property named key, or -1 (upstream's as_property). */
+static long bni_object_find(const bni_node *obj, const char *key, long klen) {
+    long i;
+    for (i = 0; i < obj->n; i = i + 1)
+        if (obj->klens[i] == klen && (klen == 0 || memcmp(obj->keys[i], key, (unsigned long)klen) == 0)) return i;
+    return -1;
+}
+
+/* upstream's Object::put */
+static void bni_object_put(bni_doc *d, bni_node *obj, const char *key, long klen, bni_node *v) {
+    long at = bni_object_find(obj, key, klen);
+    if (!v) return;
+    if (at >= 0) obj->items[at] = v;
+    else bni_object_append(d, obj, key, klen, v);
+}
+
+/* A value of the JSON reader as a node of this tree. */
+static bni_node *bni_from_json(bni_doc *d, const bjs_doc *j, const bjs_value *v) {
+    bni_node *nd = 0;
+    long i;
+    if (v->kind == BJS_STRING) return bni_new_string(d, v->str, v->len);
+    if (v->kind == BJS_BOOL) return bni_new_bool(d, v->flag);
+    if (v->kind == BJS_NULL) return bni_new(d, BNI_NULL);
+    if (v->kind == BJS_NUMBER) {
+        nd = bni_new(d, BNI_NUMBER);
+        if (nd) nd->num = v->num;
+        return nd;
+    }
+    if (v->kind == BJS_ARRAY) {
+        nd = bni_new(d, BNI_ARRAY);
+        for (i = 0; nd && i < v->count; i = i + 1) bni_array_push(d, nd, bni_from_json(d, j, &j->items[v->first + i]));
+        return nd;
+    }
+    nd = bni_new(d, BNI_OBJECT);
+    for (i = 0; nd && i < v->count; i = i + 1) {
+        const bjs_prop *p = &j->props[v->first + i];
+        bni_object_append(d, nd, p->key, p->klen, bni_from_json(d, j, &p->v));
+    }
+    return nd;
+}
+
+/* ---- ropes ---- */
+
+static void bni_rope_add(bni_rope *r, const char *s, long n) {
+    char *k;
+    if (r->oom) return;
+    if (r->n == r->cap) {
+        long cap = r->cap * 2 + 8;
+        char **part = (char **)malloc((unsigned long)cap * sizeof(char *));
+        long *len = (long *)malloc((unsigned long)cap * sizeof(long));
+        if (!part || !len) { free(part); free(len); r->oom = 1; return; }
+        if (r->n > 0) {
+            memcpy(part, r->part, (unsigned long)r->n * sizeof(char *));
+            memcpy(len, r->len, (unsigned long)r->n * sizeof(long));
+        }
+        free(r->part);
+        free(r->len);
+        r->part = part;
+        r->len = len;
+        r->cap = cap;
+    }
+    k = (char *)malloc((unsigned long)n + 1);
+    if (!k) { r->oom = 1; return; }
+    if (n > 0) memcpy(k, s, (unsigned long)n);
+    k[n] = 0;
+    r->part[r->n] = k;
+    r->len[r->n] = n;
+    r->n = r->n + 1;
+}
+
+static void bni_rope_free(bni_rope *r) {
+    long i;
+    for (i = 0; i < r->n; i = i + 1) free(r->part[i]);
+    free(r->part);
+    free(r->len);
+    memset(r, 0, sizeof *r);
+}
+
+/* upstream's str_to_rope: the parts between the dots; after BNI_MAX_SEGMENTS parts the rest
+   is one part, and nothing follows a dot that ends the text. */
+static void bni_str_to_rope(bni_rope *r, const char *key, long n) {
+    long dot = bni_index_of(key, n, '.');
+    long segments = 1;
+    if (dot < 0) {
+        bni_rope_add(r, key, n);
+        return;
+    }
+    bni_rope_add(r, key, dot);
+    while (dot + 1 < n) {
+        long next = bni_index_of(key + dot + 1, n - dot - 1, '.');
+        if (next < 0 || segments >= BNI_MAX_SEGMENTS) {
+            bni_rope_add(r, key + dot + 1, n - dot - 1);
+            break;
+        }
+        bni_rope_add(r, key + dot + 1, next);
+        segments = segments + 1;
+        dot = dot + 1 + next;
+    }
+}
+
+/* upstream's get_or_put_object: the object the rope names from part `at` on, made where it is
+   not there yet; 0 when something that is not an object is in the way (upstream's Clobber). */
+static bni_node *bni_get_or_put_object(bni_doc *d, bni_node *obj, const bni_rope *r, long at) {
+    for (;;) {
+        const char *key = r->part[at];
+        long klen = r->len[at];
+        int more = at + 1 < r->n;
+        long i = bni_object_find(obj, key, klen);
+        bni_node *made;
+        if (i >= 0) {
+            bni_node *existing = obj->items[i];
+            if (existing->kind == BNI_ARRAY) {
+                if (!more || existing->n == 0 || existing->items[existing->n - 1]->kind != BNI_OBJECT) return 0;
+                obj = existing->items[existing->n - 1];
+                at = at + 1;
+                continue;
+            }
+            if (existing->kind != BNI_OBJECT) return 0;
+            if (!more) return existing;
+            obj = existing;
+            at = at + 1;
+            continue;
+        }
+        made = bni_new(d, BNI_OBJECT);
+        if (!made) return 0;
+        bni_object_append(d, obj, key, klen, made);
+        if (!more) return made;
+        obj = made;
+        at = at + 1;
+    }
+}
+
+/* ---- the environment ---- */
+
+/* upstream's Loader::get: one leading `$` of the name is passed over, and the empty name is
+   not set. */
+static const char *bni_env_get(const bde_map *env, const char *name, long n, long *vlen) {
+    long at;
+    if (n > 0 && name[0] == '$') {
+        name = name + 1;
+        n = n - 1;
+    }
+    if (n == 0 || !env) return 0;
+    at = bde_find(env, name, n);
+    if (at < 0) return 0;
+    *vlen = env->v[at].vlen;
+    return env->v[at].val;
+}
+
+/* upstream's expand_env_vars, for a text that was in quotes: ${NAME} and ${NAME?} with the
+   braces counted. */
+static void bni_expand_env_vars(const bde_map *env, const char *val, long n, bni_buf *out) {
+    long i = 0;
+    while (i < n) {
+        if (val[i] == '$' && i + 2 < n && val[i + 1] == '{') {
+            long j = i + 2;
+            long depth = 1;
+            while (j < n && depth > 0) {
+                if (val[j] == '{') depth = depth + 1;
+                else if (val[j] == '}') depth = depth - 1;
+                if (depth > 0) j = j + 1;
+            }
+            if (depth == 0) {
+                const char *name = val + i + 2;
+                long nn = j - (i + 2);
+                int optional = nn > 0 && name[nn - 1] == '?';
+                const char *e;
+                long en = 0;
+                if (optional) nn = nn - 1;
+                e = bni_env_get(env, name, nn, &en);
+                if (e) bni_buf_add(out, e, en);
+                else if (!optional) bni_buf_add(out, val + i, j + 1 - i);
+                i = j + 1;
+                continue;
+            }
+        }
+        bni_buf_push(out, val[i]);
+        i = i + 1;
+    }
+}
+
+/* upstream's parse_env_substitution, for a text without quotes: val[i] is a `$`.  The place
+   of the closing brace when a variable was put into unesc, else -1.  An inner `${` wins over
+   the one around it. */
+static long bni_parse_env_substitution(const bde_map *env, const char *val, long n, long start, long i, int depth, bni_buf *unesc) {
+    int esc = 0;
+    long j;
+    int found = 0;
+    const char *name;
+    long nn;
+    int optional;
+    const char *e;
+    long en = 0;
+    if (depth >= BNI_MAX_ENV_DEPTH) return -1;
+    if (!(i + 2 < n && val[i + 1] == '{')) return -1;
+    j = i + 2;
+    while (j < n) {
+        char c = val[j];
+        if (c == '\\') esc = !esc;
+        else if (c == '$') {
+            if (!esc) return bni_parse_env_substitution(env, val, n, start, j, depth + 1, unesc);
+        } else if (c == '{') {
+            if (!esc) return -1;
+        } else if (c == '}') {
+            if (!esc) { found = 1; break; }
+        }
+        j = j + 1;
+    }
+    if (!found) return -1;
+    name = val + i + 2;
+    nn = j - (i + 2);
+    optional = nn > 0 && name[nn - 1] == '?';
+    if (optional) nn = nn - 1;
+    e = bni_env_get(env, name, nn, &en);
+    if (!e && !optional) return -1;
+    if (start != i) bni_buf_add(unesc, val + start, i - start);
+    if (e) bni_buf_add(unesc, e, en);
+    return j;
+}
+
+/* ---- a text as upstream's ToStringFormatter writes it ---- */
+
+/* A number as Rust's Display writes an f64: the shortest digits, never an exponent. */
+static void bni_number_text(double v, bni_buf *out) {
+    char dg[24];
+    int point = 0;
+    int k;
+    int i;
+    if (v != v) { bni_buf_str(out, "NaN"); return; }
+    if (v < 0.0 || (v == 0.0 && 1.0 / v < 0.0)) {
+        bni_buf_push(out, '-');
+        v = -v;
+    }
+    if (v - v != 0.0) { bni_buf_str(out, "inf"); return; }
+    if (v == 0.0) { bni_buf_push(out, '0'); return; }
+    k = tx_dtoa_shortest(v, dg, (int)sizeof dg, &point, TX_TIE_EVEN);
+    if (k <= 0) { bni_buf_push(out, '0'); return; }
+    if (point <= 0) {
+        bni_buf_str(out, "0.");
+        for (i = 0; i < -point; i = i + 1) bni_buf_push(out, '0');
+        bni_buf_add(out, dg, k);
+    } else if (point >= k) {
+        bni_buf_add(out, dg, k);
+        for (i = k; i < point; i = i + 1) bni_buf_push(out, '0');
+    } else {
+        bni_buf_add(out, dg, point);
+        bni_buf_push(out, '.');
+        bni_buf_add(out, dg + point, k - point);
+    }
+}
+
+static void bni_to_string(const bjs_doc *j, const bjs_value *v, bni_buf *out) {
+    long i;
+    if (v->kind == BJS_ARRAY) {
+        for (i = 0; i < v->count; i = i + 1) {
+            bni_to_string(j, &j->items[v->first + i], out);
+            if (i + 1 < v->count) bni_buf_push(out, ',');
+        }
+    } else if (v->kind == BJS_OBJECT) bni_buf_str(out, "[Object object]");
+    else if (v->kind == BJS_BOOL) bni_buf_str(out, v->flag ? "true" : "false");
+    else if (v->kind == BJS_NUMBER) bni_number_text(v->num, out);
+    else if (v->kind == BJS_STRING) bni_buf_add(out, v->str, v->len);
+    else bni_buf_str(out, "null");
+}
+
+/* ---- prepare_str ---- */
+
+enum { BNI_SECTION = 0, BNI_KEY = 1, BNI_VALUE = 2 };
+
+/* What prepare_str made: a value node, the bytes of a key (in text), or the rope of a section. */
+typedef struct { bni_node *value; bni_buf text; bni_rope rope; } bni_prepared;
+
+static void bni_commit_rope_part(bni_buf *unesc, bni_rope *rope) {
+    bni_rope_add(rope, unesc->p ? unesc->p : "", unesc->n);
+    unesc->n = 0;
+}
+
+/* Copies the bytes of the character at val[*i] (c is its first byte, already in hand) and
+   leaves *i on its last byte, as upstream does by the length the first byte announces. */
+static void bni_copy_sequence(bni_buf *unesc, const char *val, long n, long *i, int c) {
+    int w = bni_seq_len(c);
+    if (w <= 1) {
+        bni_buf_push(unesc, c);
+    } else if (n - *i >= w) {
+        bni_buf_add(unesc, val + *i, w);
+        *i = *i + w - 1;
+    } else if (w == 2) {
+        bni_buf_push(unesc, c);
+    } else {
+        bni_buf_add(unesc, val + *i, n - *i);
+        *i = n - 1;
+    }
+}
+
+static void bni_prepare_str(bni_doc *d, const bde_map *env, int usage, const char *val, long n, bni_prepared *out) {
+    bni_trim(&val, &n);
+    if (bni_is_quoted(val, n)) {
+        bjs_doc j;
+        int rc;
+        /* single quotes come off before the text is read as JSON */
+        if (val[0] == '\'') {
+            if (n > 1) { val = val + 1; n = n - 2; }
+            else { val = val + 1; n = 0; }
+        }
+        if (n > 0) {
+            bjs_init(&j);
+            rc = bjs_parse(&j, val, n, BJS_JSON | BJS_CHECK_END);
+            if (rc == BJS_E_MEMORY) d->oom = 1;
+            if (rc != BJS_OK) {
+                bjs_free(&j);
+                /* not JSON: the text itself, with its variables in a value */
+                if (usage == BNI_VALUE) {
+                    bni_buf t;
+                    memset(&t, 0, sizeof t);
+                    bni_expand_env_vars(env, val, n, &t);
+                    if (t.oom) d->oom = 1;
+                    out->value = bni_new_string(d, t.p ? t.p : "", t.n);
+                    free(t.p);
+                    return;
+                }
+            } else {
+                if (j.root.kind == BJS_STRING) {
+                    if (usage == BNI_VALUE) {
+                        bni_buf t;
+                        memset(&t, 0, sizeof t);
+                        bni_expand_env_vars(env, j.root.str, j.root.len, &t);
+                        if (t.oom) d->oom = 1;
+                        out->value = bni_new_string(d, t.p ? t.p : "", t.n);
+                        free(t.p);
+                    } else if (usage == BNI_SECTION) bni_str_to_rope(&out->rope, j.root.str, j.root.len);
+                    else bni_buf_add(&out->text, j.root.str, j.root.len);
+                } else if (usage == BNI_VALUE) {
+                    out->value = bni_from_json(d, &j, &j.root);
+                } else {
+                    /* as JavaScript would name a property with it */
+                    bni_buf t;
+                    memset(&t, 0, sizeof t);
+                    bni_to_string(&j, &j.root, &t);
+                    if (t.oom) d->oom = 1;
+                    if (usage == BNI_SECTION) bni_rope_add(&out->rope, t.p ? t.p : "", t.n);
+                    else bni_buf_add(&out->text, t.p, t.n);
+                    free(t.p);
+                }
+                bjs_free(&j);
+                return;
+            }
+        }
+    } else {
+        /* walk the text to the first comment character that is not escaped */
+        bni_buf unesc;
+        int did_any_escape = 0;
+        int esc = 0;
+        int comment_cut = 0;
+        long rope_parts = 0;
+        long i = 0;
+        memset(&unesc, 0, sizeof unesc);
+        while (i < n) {
+            int c = (unsigned char)val[i];
+            if (esc) {
+                if (c == '\\') bni_buf_push(&unesc, '\\');
+                else if (c == ';' || c == '#' || c == '$') bni_buf_push(&unesc, c);
+                else if (c == '.') {
+                    if (usage == BNI_SECTION) bni_buf_push(&unesc, '.');
+                    else bni_buf_add(&unesc, "\\.", 2);
+                } else {
+                    bni_buf_push(&unesc, '\\');
+                    bni_copy_sequence(&unesc, val, n, &i, c);
+                }
+                esc = 0;
+            } else if (c == '$') {
+                long new_i = -1;
+                if (usage == BNI_VALUE) {
+                    /* the comment is cut before a variable is put in, so that trimming never
+                       touches the variable's own white space */
+                    if (!comment_cut) {
+                        long at;
+                        comment_cut = 1;
+                        at = bni_inline_comment_start(val + i, n - i);
+                        if (at >= 0) n = bni_trim_end(val, i + at);
+                    }
+                    new_i = bni_parse_env_substitution(env, val, n, i, i, 0, &unesc);
+                }
+                if (new_i >= 0) {
+                    did_any_escape = 1;
+                    i = new_i + 1;
+                    continue;
+                }
+                bni_buf_push(&unesc, '$');
+            } else if (c == ';' || c == '#') {
+                /* the rest of the line is a comment */
+                unesc.n = bni_trim_end(unesc.p, unesc.n);
+                did_any_escape = 1;
+                break;
+            } else if (c == '\\') {
+                esc = 1;
+                did_any_escape = 1;
+            } else if (c == '.') {
+                if (usage == BNI_SECTION && rope_parts < BNI_MAX_SEGMENTS) {
+                    bni_commit_rope_part(&unesc, &out->rope);
+                    rope_parts = rope_parts + 1;
+                } else bni_buf_push(&unesc, '.');
+            } else {
+                bni_copy_sequence(&unesc, val, n, &i, c);
+            }
+            i = i + 1;
+        }
+        if (esc) bni_buf_push(&unesc, '\\');
+        if (unesc.oom) d->oom = 1;
+        if (usage == BNI_SECTION) bni_commit_rope_part(&unesc, &out->rope);
+        else if (usage == BNI_VALUE) {
+            if (!did_any_escape) out->value = bni_new_string(d, val, n);
+            else out->value = bni_new_string(d, unesc.p ? unesc.p : "", unesc.n);
+        } else {
+            if (!did_any_escape) bni_buf_add(&out->text, val, n);
+            else bni_buf_add(&out->text, unesc.p, unesc.n);
+        }
+        free(unesc.p);
+        return;
+    }
+    /* a text in quotes that is empty or, for a key or a section, not JSON */
+    if (usage == BNI_VALUE) out->value = bni_new_string(d, val, n);
+    else if (usage == BNI_KEY) bni_buf_add(&out->text, val, n);
+    else bni_str_to_rope(&out->rope, val, n);
+}
+
+/* ---- the document ---- */
+
+void bni_init(bni_doc *d) {
+    memset(d, 0, sizeof *d);
+}
+
+void bni_free(bni_doc *d) {
+    long i;
+    long k;
+    for (i = 0; i < d->nall; i = i + 1) {
+        bni_node *nd = d->all[i];
+        if (nd->kind == BNI_OBJECT) {
+            for (k = 0; k < nd->n; k = k + 1) free(nd->keys[k]);
+            free(nd->keys);
+            free(nd->klens);
+        }
+        free(nd->items);
+        free(nd->str);
+        free(nd);
+    }
+    free(d->all);
+    memset(d, 0, sizeof *d);
+}
+
+/* Reads the n bytes of src into d (after bni_init).  env holds the variables that ${NAME}
+   is replaced from; 0 for none.  0, or -ENOMEM.  There is no other error: every text is an
+   ini file. */
+int bni_parse(bni_doc *d, const char *src, long n, const bde_map *env) {
+    bni_node *root = bni_new(d, BNI_OBJECT);
+    bni_node *head = root;
+    int skip_until_next_section = 0;
+    long pos = 0;
+    int last = 0;
+    if (!root) return -ENOMEM;
+    d->root = root;
+    while (!last && !d->oom) {
+        const char *line = src + pos;
+        long len = 0;
+        long eq;
+        bni_prepared key_p;
+        bni_prepared val_p;
+        const char *key;
+        long klen;
+        int is_array;
+        bni_node *value = 0;
+        long at;
+        while (pos + len < n && src[pos + len] != '\n') len = len + 1;
+        if (pos + len >= n) last = 1;
+        pos = pos + len + 1;
+        if (len > 0 && line[len - 1] == '\r') len = len - 1;
+        if (bni_should_skip_line(line, len)) continue;
+
+        /* [section] */
+        if (line[0] == '[') {
+            long close = bni_index_of(line, len, ']');
+            const char *rest;
+            long rest_n;
+            skip_until_next_section = 0;
+            if (close < 0) continue;
+            rest = line + close + 1;
+            rest_n = len - close - 1;
+            bni_trim(&rest, &rest_n);
+            if (rest_n == 0) {
+                bni_prepared sec;
+                bni_node *obj = 0;
+                memset(&sec, 0, sizeof sec);
+                bni_prepare_str(d, env, BNI_SECTION, line + 1, close - 1, &sec);
+                if (sec.rope.oom) d->oom = 1;
+                if (!d->oom && sec.rope.n > 0) obj = bni_get_or_put_object(d, root, &sec.rope, 0);
+                bni_rope_free(&sec.rope);
+                /* something that is not an object has the name: npm's ini would go on and
+                   set keys on it, which does nothing to a string; upstream passes over the
+                   section */
+                if (obj) head = obj;
+                else skip_until_next_section = 1;
+                continue;
+            }
+            /* text after the bracket: the line is a key */
+        }
+        if (skip_until_next_section) continue;
+
+        eq = bni_index_of(line, len, '=');
+        memset(&key_p, 0, sizeof key_p);
+        memset(&val_p, 0, sizeof val_p);
+        bni_prepare_str(d, env, BNI_KEY, line, eq >= 0 ? eq : len, &key_p);
+        if (key_p.text.oom) d->oom = 1;
+        key = key_p.text.p ? key_p.text.p : "";
+        klen = key_p.text.n;
+        is_array = klen > 2 && key[klen - 2] == '[' && key[klen - 1] == ']';
+        if (is_array) klen = klen - 2;
+        if (klen == 9 && memcmp(key, "__proto__", 9) == 0) {
+            free(key_p.text.p);
+            continue;
+        }
+
+        if (eq >= 0) {
+            if (eq + 1 < len) {
+                bni_prepare_str(d, env, BNI_VALUE, line + eq + 1, len - eq - 1, &val_p);
+                value = val_p.value;
+            } else value = bni_new_string(d, "", 0);
+        } else value = bni_new_bool(d, 1);
+
+        if (value && value->kind == BNI_STRING) {
+            if (value->len == 4 && memcmp(value->str, "true", 4) == 0) value = bni_new_bool(d, 1);
+            else if (value->len == 5 && memcmp(value->str, "false", 5) == 0) value = bni_new_bool(d, 0);
+            else if (value->len == 4 && memcmp(value->str, "null", 4) == 0) value = bni_new(d, BNI_NULL);
+        }
+
+        if (value && !d->oom) {
+            if (is_array) {
+                at = bni_object_find(head, key, klen);
+                if (at >= 0) {
+                    if (head->items[at]->kind != BNI_ARRAY) {
+                        bni_node *arr = bni_new(d, BNI_ARRAY);
+                        bni_array_push(d, arr, head->items[at]);
+                        if (arr) head->items[at] = arr;
+                    }
+                } else bni_object_append(d, head, key, klen, bni_new(d, BNI_ARRAY));
+            }
+            /* an array stays one when a later line forgets the brackets */
+            at = bni_object_find(head, key, klen);
+            if (at >= 0 && head->items[at]->kind == BNI_ARRAY) bni_array_push(d, head->items[at], value);
+            else bni_object_put(d, head, key, klen, value);
+        }
+        free(key_p.text.p);
+    }
+    return d->oom ? -ENOMEM : 0;
+}
+
+/* ---- the tree as JSON ---- */
+
+/* Whether the key is an array index as JavaScript sees one ("0", "42", not "01"), and which. */
+static int bni_key_index(const char *k, long n, unsigned long *out) {
+    unsigned long v = 0;
+    long i;
+    if (n < 1 || n > 10) return 0;
+    if (k[0] == '0' && n > 1) return 0;
+    for (i = 0; i < n; i = i + 1) {
+        if (k[i] < '0' || k[i] > '9') return 0;
+        v = v * 10 + (unsigned long)(k[i] - '0');
+    }
+    if (v >= 4294967295UL) return 0;
+    *out = v;
+    return 1;
+}
+
+/* Writes the node as JSON.stringify would write the JavaScript value: an object lists its
+   index keys first, in number order, and a key that is there twice (only an object that came
+   out of a quoted JSON text can have one) keeps its first place and its last value. */
+void bni_stringify(const bni_node *nd, bni_buf *out) {
+    long i;
+    long k;
+    char num[40];
+    if (nd->kind == BNI_STRING) {
+        bjs_buf b;
+        memset(&b, 0, sizeof b);
+        bjs_stringify_string(&b, nd->str, nd->len);
+        if (b.oom) out->oom = 1;
+        bni_buf_add(out, b.p, b.n);
+        free(b.p);
+    } else if (nd->kind == BNI_BOOL) bni_buf_str(out, nd->flag ? "true" : "false");
+    else if (nd->kind == BNI_NULL) bni_buf_str(out, "null");
+    else if (nd->kind == BNI_NUMBER) bni_buf_add(out, num, bjs_number_text(nd->num, num));
+    else if (nd->kind == BNI_ARRAY) {
+        bni_buf_push(out, '[');
+        for (i = 0; i < nd->n; i = i + 1) {
+            if (i > 0) bni_buf_push(out, ',');
+            bni_stringify(nd->items[i], out);
+        }
+        bni_buf_push(out, ']');
+    } else {
+        long *order = (long *)malloc((unsigned long)(nd->n + 1) * sizeof(long));
+        long *last = (long *)malloc((unsigned long)(nd->n + 1) * sizeof(long));
+        long m = 0;
+        long nindex = 0;
+        if (!order || !last) { free(order); free(last); out->oom = 1; return; }
+        /* the keys that are there first, each with the place of its last value */
+        for (i = 0; i < nd->n; i = i + 1) {
+            long first = bni_object_find(nd, nd->keys[i], nd->klens[i]);
+            if (first == i) {
+                order[m] = i;
+                last[m] = i;
+                m = m + 1;
+            } else {
+                for (k = 0; k < m; k = k + 1) if (order[k] == first) last[k] = i;
+            }
+        }
+        /* index keys to the front, in number order; the others keep their order */
+        for (i = 0; i < m; i = i + 1) {
+            unsigned long vi = 0;
+            if (bni_key_index(nd->keys[order[i]], nd->klens[order[i]], &vi)) {
+                long oi = order[i];
+                long li = last[i];
+                long at = nindex;
+                unsigned long vk = 0;
+                while (at > 0 && bni_key_index(nd->keys[order[at - 1]], nd->klens[order[at - 1]], &vk) && vk > vi) at = at - 1;
+                for (k = i; k > at; k = k - 1) { order[k] = order[k - 1]; last[k] = last[k - 1]; }
+                order[at] = oi;
+                last[at] = li;
+                nindex = nindex + 1;
+            }
+        }
+        bni_buf_push(out, '{');
+        for (i = 0; i < m; i = i + 1) {
+            bjs_buf b;
+            memset(&b, 0, sizeof b);
+            if (i > 0) bni_buf_push(out, ',');
+            bjs_stringify_string(&b, nd->keys[order[i]], nd->klens[order[i]]);
+            if (b.oom) out->oom = 1;
+            bni_buf_add(out, b.p, b.n);
+            free(b.p);
+            bni_buf_push(out, ':');
+            bni_stringify(nd->items[last[i]], out);
+        }
+        bni_buf_push(out, '}');
+        free(order);
+        free(last);
+    }
+}

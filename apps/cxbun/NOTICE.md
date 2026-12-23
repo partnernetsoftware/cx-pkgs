@@ -24,6 +24,16 @@ and `__snapshots__/scan.test.ts.snap`.
 `tests/vectors/dotenv.vectors.tsv` is derived from `test/cli/run/env.test.ts`;
 `tests/vectors/dotenv-compare*.txt` holds generated inputs and the answers of Bun 1.5.0.
 
+`bun/json.cx` is derived from `src/parsers/json.rs`, `json_index.rs` and `json_stage2.rs`.
+`tests/vectors/json.vectors.tsv` is derived from `test/js/bun/jsonc/jsonc.test.ts` and
+`json-test-suite.test.ts`; the latter carries the test_parsing corpus of
+[JSONTestSuite](https://github.com/nst/JSONTestSuite) (MIT License, Copyright (c) 2016 Nicolas
+Seriot). `tests/vectors/json-compare*.txt` holds generated inputs and the answers of Bun 1.5.0.
+
+`bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
+package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
+`foo.ini`.
+
 Bun's `LICENSE.md` says "Bun itself is MIT-licensed." and gives no copyright line; the copyright
 holders are the authors of oven-sh/bun. The MIT terms:
 
