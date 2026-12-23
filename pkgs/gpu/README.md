@@ -162,6 +162,14 @@ that comparison will matter once kernels can be compiled for the CPU as well.
 `--emit FILE` writes a module for `spirv-val`. To get a device on a Linux machine without a GPU,
 install Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu).
 
+## Waiting on Direct3D 12
+
+`gg_wait`, `gg_finish` and `gg_kern_finish` ask the fence again and again for the first two
+milliseconds and then block on the fence's event (`ID3D12Fence::SetEventOnCompletion`), so the
+call returns when the queue reaches the fence. A sleep of one millisecond would return at the
+next tick of the Windows timer instead, 15.6 ms later by default. `gg_event_waits` counts the
+waits that ended this way.
+
 ## Jobs in an event loop
 
 `gpu.gaio` puts GPU jobs next to sockets and timers in one `sys.aio` loop, so a program never
