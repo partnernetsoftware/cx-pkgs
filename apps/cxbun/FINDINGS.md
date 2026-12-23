@@ -28,6 +28,8 @@ ratios, not as exact figures.
 | F13 | Under `--via-tape`, a call to a function that is `static` in another module is reported as "Tape parser stopped near" some other statement; the default backend names the function and the cause | message |
 | F14 | A module is refused when an exported function has `#ifdef` inside its body ("exports F under #if"), though the function itself is declared unconditionally | refused |
 | F15 | The default backend for x86_64 refuses a variable that is a two-dimensional array of structs, `T rows[4][3];`; arm64, Tape, the same array as a struct member and two-dimensional arrays of numbers compile | refused |
+| F16 | A program cannot ask how much stack is left. A recursive reader has to pick a fixed depth limit; past the stack the default backend dies with a segmentation fault, Tape stops with a message and exit 125, and Tape needs 1.3 to 1.7 times the stack per call | missing |
+| F17 | `strtoull` is not in the libc; `ldexp` is known to Tape and refused by the default backend | missing, backends differ |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -124,6 +126,34 @@ variables as Bun 1.5.0 itself on the first run, on both backends, and the port w
 once after it first compiled. The extractor for this part reads a test file that is a program
 (1,500 lines of TypeScript) and is itself 1,300 lines of cx; F15 was met there.
 
+The seventh part is the JSON reader of `src/parsers` (2,300 lines of cx for 2,800 of Rust without its unit tests: an
+index pass over every byte, then a recursive descent over the index that builds a tree; numbers
+in every JavaScript spelling, both quotes, escapes, comments, messages with their places). A
+document of 40,000 records (9.7 MB: short keys, strings with and without escapes, integers,
+fractions, a nested array and object) read 10 times:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- |
+| 4.2 to 4.6 s | 4.3 to 5.3 s | 1.6 to 1.9 s | 0.9 to 1.1 s |
+
+    cx build apps/cxbun/bench-json.cx -o b && time ./b 40000
+
+2.5 times unoptimized C and 4.5 times optimized C, the widest gap to `gcc -O0` since the glob
+matcher, and the reason is the same as there (F1): the port reads the source through a
+one-line bounds-checked helper, 15 million calls for one read of this document, and the other
+functions near the top of the profile are as small. Under gcc the profile says the same thing
+in small: that helper alone is 15% of the time at `-O0`. Nothing here separates the cost of calls
+from that of `realloc` (F8), which grows the index and the tree.
+
+Correctness again gave no trouble, and this is the part where it was most likely to: the
+reader depends on `strtod` and the printer on the shortest round-trip form of a double.
+`strtod` gave the correctly rounded value for 20,000 decimal texts on both backends, and `tx_dtoa_shortest` of `text.num` printed every number as
+JavaScript does. 220,000 random documents gave the same value or the same error message as
+`Bun.JSONC.parse` of Bun 1.5.0, and 7,500 more, read as plain JSON, gave the same warnings and
+errors at the same line and column as `bun build`, on both backends and with the floor
+compiler; the port compiled on the first try and no difference found was the port's. F16 and
+F17 came out of this part.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -214,6 +244,10 @@ a row in the repository's root table (which puts an app's private module into th
 backend matrix) or testing through the built program, which is what cxbun does: the check replays
 the vectors through `cxbun semver vectors`. A parent lookup that continues past a `cxroot.tsv`
 that has no row for the prefix, or a relative form of `use`, would let an app be unit tested.
+
+Met again in the seventh part from the other side: a tool in `apps/cxbun/tools/` cannot use the
+app's module either. `tools/extract-json-vectors.cx` has to print numbers and strings the way
+`bun/json.cx` does and carries its own copy of those two functions.
 
 ## F6. What the language does not have, seen from a Rust original
 
@@ -481,3 +515,75 @@ out is one row of `4 * 3` and the index by hand, which is what
 `tools/extract-dotenv-vectors.cx` does for the rows of a `describe.each` table. Met in the
 sixth part, dotenv. (`s_t (*row)[3]`, a pointer to such a row, is refused too, with a message
 that says so: "CXM-fnptr-decl pointer-to-record-array declarator".)
+
+## F16. No way to ask how much stack is left
+
+```c
+static long down(long n, const char *s) {
+    char pad[64];
+    pad[0] = s[0];
+    if (n == 0) return pad[0];
+    return down(n - 1, s) + 1;
+}
+int main(int argc, char **argv) {
+    long n = argc > 1 ? atol(argv[1]) : 1000;
+    printf("%ld\n", down(n, "x"));
+    return 0;
+}
+```
+
+    cx build a.cx -o a && ./a 100000
+    Segmentation fault                                  (exit 139)
+
+    cx build --via-tape a.cx -o a && ./a 100000
+    cx: stack limit exceeded at a.cx:1                  (exit 125)
+
+With the usual 8 MB stack on Linux x86_64, the deepest call that returns is about 86,900 on the
+default backend (96 bytes a level), 64,800 on Tape (129 bytes) and 74,400 for `gcc -O0`.
+
+Bun's JSON reader is a recursive descent and guards it with a stack check: each value asks
+whether enough stack is left and reports "JSON document is too deeply nested" when it is not, so
+the released binary reads 20,000 nested arrays and refuses 50,000 with an error a program can
+catch. cx gives a program nothing to ask. The port counts levels and stops at a fixed 500
+(`BJS_MAX_DEPTH`), which is a guess that has to hold for the smallest stack on six targets and
+for whatever the caller has already used. With the limit taken out for a test, the same
+document of nested `[` was read to 32,000 levels by the default build and died without a word
+at 34,000; the Tape build read 18,000 and stopped at 20,000 with its message, so in the reader
+Tape spends about 1.7 times the stack per level.
+
+Three things, in the order they would help a port like this one: a call that says how many
+bytes of stack are left (Tape already knows its limit, since it reports crossing it); the same
+clean stop on the default backend instead of a fault; and Tape's larger frames.
+
+## F17. Two library functions a number reader reaches for
+
+```c
+int main(void) {
+    printf("%llu\n", strtoull("18446744073709551615", 0, 10));
+    return 0;
+}
+```
+
+    cx run a.cx
+    cx: CXM-implicit-function-declaration: strtoull
+
+On both backends, 0.5.150. `strtol`, `strtoul`, `strtoll` and `strtod` are there. The port
+reads hexadecimal, octal and binary numbers of any length (`0xffffffffffffffffffff` is a valid
+number to Bun), so it folds the digits into a double by hand and did not need it in the end.
+
+```c
+int main(void) {
+    printf("%g\n", ldexp(1.5, 10));
+    return 0;
+}
+```
+
+    cx run a.cx
+    cx: CXM-implicit-function-declaration: ldexp
+
+    cx run --via-tape a.cx
+    1536
+
+The two backends disagree about what a `.cx` file may call without a declaration. A file
+tried on Tape alone would not build for the default backend. The port multiplies by two in a
+loop instead.
