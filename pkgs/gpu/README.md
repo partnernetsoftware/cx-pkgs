@@ -129,5 +129,10 @@ prints `CHECK_KERN run <label> backend=... on_device=0|1` and how many floats we
 It ends with timings of the float kernel over 1024 to 2097152 elements (`CHECK_KERN time n=...
 device_ms=... again_ms=... c_ms=... eval_ms=...`): the device call from submit to finish, twice,
 against the same computation in C compiled by cx on one thread and against `gk_eval`.
+Before the timings it builds sixteen random integer kernels from fixed seeds (every operator
+with its edge cases, casts, selects, loads and stores inside and outside the buffers, nested
+`if` / `else` and loops) and requires the device result to equal `gk_eval` bit for bit:
+`CHECK_KERN random kernels=16 built=... same=... backend=...`. Random float kernels are not
+compared: without a fixed error bound a difference would say nothing.
 `--emit FILE` writes a module for `spirv-val`. To get a device on a Linux machine without a GPU,
 install Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu).
