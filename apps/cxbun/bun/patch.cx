@@ -1,0 +1,1562 @@
+/* cxbun patch (prefix bpt_): unified diffs as Bun.diff reads and applies them, rewritten in cx.
+ *
+ * Follows src/text_diff/patch.rs of Bun at the commit pinned in apps/cxbun/upstream.tsv
+ * (itself a port of parsePatch and applyPatch of the package `diff` 9.0.0, with what
+ * upstream added), function by function and under upstream's names:
+ *   - parse: the files of a patch, each with its names, headers, what the lines after
+ *     `diff --git` say, and its hunks;
+ *   - apply: the hunks of one file applied to a text, found where they are declared or
+ *     at the nearest line where they fit, with upstream's limit on the search.
+ * A text is what a JavaScript string is: UTF-16 code units (bpt_u).  Upstream has the same
+ * code for Latin-1 strings; this is its UTF-16 form only.
+ *
+ * Not here yet: `hunks` and `createPatch`, which need the line diff (the search of
+ * src/text_diff/lib.rs and tokens.rs). */
+#pragma cx module patch
+
+typedef unsigned short bpt_u;
+
+#define BPT_OK 0
+#define BPT_E_SYNTAX 1         /* SyntaxError: the message is in the result */
+#define BPT_E_MEMORY 2
+#define BPT_E_NOT_APPLIED 3    /* code ERR_PATCH_DOES_NOT_APPLY */
+#define BPT_E_VALUE 4          /* code ERR_INVALID_ARG_VALUE */
+
+/* a run of units inside a text someone else owns */
+typedef struct { const bpt_u *p; long n; } bpt_s;
+/* an owned text: a name, a header, a message */
+typedef struct { bpt_u *p; long n; long cap; int oom; int set; } bpt_name;
+/* a range of the patch text */
+typedef struct { long start; long end; } bpt_range;
+
+/* A start is the first line of the range, from 1. If the range is empty, it is the line after it. */
+typedef struct {
+    long old_start, old_lines, new_start, new_lines;
+    bpt_range *lines; long count; long cap;
+} bpt_hunk;
+
+/* What the lines after `diff --git` say. */
+typedef struct {
+    bpt_name old_mode, new_mode;
+    int is_rename, is_copy, is_create, is_delete, is_binary;
+} bpt_git;
+
+typedef struct {
+    bpt_name index, old_file_name, old_header, new_file_name, new_header;
+    int has_git;
+    bpt_git git;
+    /* The patch was trimmed. Its last lines include a `\r` that has to be appended to it. */
+    int lost_cr;
+    /* A line is its place in the patch. */
+    bpt_hunk *hunks; long count; long cap;
+} bpt_file;
+
+typedef struct {
+    bpt_file *files; long count; long cap;
+    bpt_name msg;      /* the message of a syntax error */
+    bpt_u *text;       /* the patch, with the `\r` a trimmed one lost: the lines of the hunks are places in it */
+    long text_n;
+} bpt_patch;
+
+/* bytes: UTF-8 out */
+typedef struct { char *p; long n; long cap; int oom; } bpt_bytes;
+
+/* ---- memory ---- */
+
+static void bpt_name_push(bpt_name *b, bpt_u u) {
+    if (b->oom) return;
+    if (b->n + 1 > b->cap) {
+        long nc = b->cap ? b->cap * 2 : 32;
+        bpt_u *np = (bpt_u *)realloc(b->p, (unsigned long)nc * sizeof(bpt_u));
+        if (!np) { b->oom = 1; return; }
+        b->p = np;
+        b->cap = nc;
+    }
+    b->p[b->n] = u;
+    b->n = b->n + 1;
+}
+
+static void bpt_name_add(bpt_name *b, const bpt_u *p, long n) {
+    if (b->oom || n <= 0) return;
+    if (b->n + n > b->cap) {
+        long nc = b->cap ? b->cap * 2 : 32;
+        bpt_u *np;
+        while (nc < b->n + n) nc = nc * 2;
+        np = (bpt_u *)realloc(b->p, (unsigned long)nc * sizeof(bpt_u));
+        if (!np) { b->oom = 1; return; }
+        b->p = np;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->n, p, (unsigned long)n * sizeof(bpt_u));
+    b->n = b->n + n;
+}
+
+static void bpt_name_ascii(bpt_name *b, const char *s) {
+    while (*s) { bpt_name_push(b, (bpt_u)(unsigned char)*s); s = s + 1; }
+}
+
+static void bpt_name_number(bpt_name *b, long v) {
+    char t[32];
+    snprintf(t, sizeof t, "%ld", v);
+    bpt_name_ascii(b, t);
+}
+
+static void bpt_name_free(bpt_name *b) { free(b->p); b->p = 0; b->n = 0; b->cap = 0; b->set = 0; }
+
+/* takes what `from` holds */
+static void bpt_name_move(bpt_name *to, bpt_name *from) {
+    int oom = to->oom || from->oom;
+    free(to->p);
+    *to = *from;
+    to->oom = oom;
+    to->set = 1;
+    from->p = 0; from->n = 0; from->cap = 0;
+}
+
+/* ---- characters ---- */
+
+static int bpt_is_js_whitespace(unsigned u) {
+    if (u < 0x80) return u == ' ' || (u >= 9 && u <= 13);
+    return u == 0xA0 || u == 0x1680 || (u >= 0x2000 && u <= 0x200A) || u == 0x2028 || u == 0x2029 || u == 0x202F ||
+           u == 0x205F || u == 0x3000 || u == 0xFEFF;
+}
+
+static int bpt_is_js_line_terminator(unsigned u) { return u == '\n' || u == '\r' || u == 0x2028 || u == 0x2029; }
+
+static int bpt_is_digit(unsigned u) { return u >= '0' && u <= '9'; }
+
+/* is(unit, ascii): the text has a unit there and it is that character */
+static int bpt_first_is(bpt_s t, int c) { return t.n > 0 && t.p[0] == (bpt_u)c; }
+static int bpt_last_is(bpt_s t, int c) { return t.n > 0 && t.p[t.n - 1] == (bpt_u)c; }
+
+static bpt_s bpt_sub(bpt_s t, long from, long to) { bpt_s r; r.p = t.p + from; r.n = to - from; return r; }
+static bpt_s bpt_from(bpt_s t, long from) { return bpt_sub(t, from, t.n); }
+
+static void bpt_widen(bpt_name *out, bpt_s t) { bpt_name_add(out, t.p, t.n); }
+
+/* strip: what follows `prefix`, if the text starts with it (1 and *rest) */
+static int bpt_strip(bpt_s t, const char *prefix, bpt_s *rest) {
+    long n = (long)strlen(prefix);
+    long i;
+    if (t.n < n) return 0;
+    for (i = 0; i < n; i = i + 1) if (t.p[i] != (bpt_u)(unsigned char)prefix[i]) return 0;
+    if (rest) *rest = bpt_from(t, n);
+    return 1;
+}
+
+static bpt_s bpt_trim(bpt_s t) {
+    while (t.n > 0 && bpt_is_js_whitespace(t.p[0])) { t.p = t.p + 1; t.n = t.n - 1; }
+    while (t.n > 0 && bpt_is_js_whitespace(t.p[t.n - 1])) t.n = t.n - 1;
+    return t;
+}
+
+static bpt_s bpt_without_cr(bpt_s line) {
+    if (bpt_last_is(line, '\r')) line.n = line.n - 1;
+    return line;
+}
+
+static int bpt_starts_with_space(bpt_s t) { return t.n > 0 && bpt_is_js_whitespace(t.p[0]); }
+
+/* What follows `marker`, which starts with a space. */
+static int bpt_after_marker(bpt_s line, const char *marker, bpt_s *rest) {
+    bpt_s r;
+    if (!bpt_strip(line, marker, &r) || !bpt_starts_with_space(r)) return 0;
+    if (rest) *rest = r;
+    return 1;
+}
+
+static int bpt_is_file_header(bpt_s line) { return bpt_after_marker(line, "---", 0) || bpt_after_marker(line, "+++", 0); }
+
+static int bpt_is_hunk_header(bpt_s line) {
+    bpt_s rest;
+    return bpt_strip(line, "@@", &rest) && (rest.n == 0 || bpt_starts_with_space(rest));
+}
+
+/* `Index: name`, or Mercurial's `diff -r 9117c6561b0b -r 273ce12ad8f1 name`. */
+static int bpt_index_name(bpt_s line, bpt_s *name) {
+    bpt_s rest, it, after;
+    int found = 0;
+    long k;
+    if (bpt_after_marker(line, "Index:", name)) return 1;
+    if (!bpt_strip(line, "diff", &rest)) return 0;
+    while (bpt_strip(rest, " -r ", &it)) {
+        k = 0;
+        while (k < it.n && it.p[k] < 0x80 && (it.p[k] == '_' || (it.p[k] >= '0' && it.p[k] <= '9') ||
+               (it.p[k] >= 'a' && it.p[k] <= 'z') || (it.p[k] >= 'A' && it.p[k] <= 'Z'))) k = k + 1;
+        after = bpt_from(it, k);
+        if (k == 0 || !bpt_starts_with_space(after)) break;
+        rest = after;
+        *name = after;
+        found = 1;
+    }
+    return found;
+}
+
+static int bpt_is_diff_header(bpt_s line) {
+    bpt_s name;
+    return bpt_strip(line, "diff --git ", 0) || bpt_index_name(line, &name);
+}
+
+static int bpt_is_rule(bpt_s line) {
+    long i;
+    if (line.n < 67) return 0;
+    for (i = 0; i < 67; i = i + 1) if (line.p[i] != '=') return 0;
+    return 1;
+}
+
+/* ---- names in quotes ---- */
+
+static const unsigned char bpt_escapes[9][2] = {
+    { 0x07, 'a' }, { 0x08, 'b' }, { '\t', 't' }, { '\n', 'n' }, { 0x0B, 'v' }, { 0x0C, 'f' }, { '\r', 'r' }, { '"', '"' }, { '\\', '\\' }
+};
+
+/* to_utf16_alloc_for_real: bytes that an octal escape gave, read as UTF-8.  A byte that
+ * starts no character, or a character cut short, is U+FFFD for the longest start it had. */
+static void bpt_utf8_to_units(bpt_name *out, const unsigned char *s, long n) {
+    long i = 0;
+    while (i < n) {
+        unsigned c = s[i];
+        unsigned cp;
+        int need;
+        unsigned lo = 0x80;
+        unsigned hi = 0xBF;
+        int k;
+        if (c < 0x80) { bpt_name_push(out, (bpt_u)c); i = i + 1; continue; }
+        if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1F; }
+        else if (c >= 0xE0 && c <= 0xEF) { need = 2; cp = c & 0x0F; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+        else if (c >= 0xF0 && c <= 0xF4) { need = 3; cp = c & 0x07; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+        else { bpt_name_push(out, 0xFFFD); i = i + 1; continue; }
+        i = i + 1;
+        for (k = 0; k < need; k = k + 1) {
+            if (i >= n || s[i] < lo || s[i] > hi) break;
+            cp = (cp << 6) | (s[i] & 0x3F);
+            i = i + 1;
+            lo = 0x80; hi = 0xBF;
+        }
+        if (k < need) { bpt_name_push(out, 0xFFFD); continue; }
+        if (cp >= 0x10000) {
+            cp = cp - 0x10000;
+            bpt_name_push(out, (bpt_u)(0xD800 + (cp >> 10)));
+            bpt_name_push(out, (bpt_u)(0xDC00 + (cp & 0x3FF)));
+        } else bpt_name_push(out, (bpt_u)cp);
+    }
+}
+
+/* The name that `text` starts with in quotes, and what follows it. */
+static int bpt_unquote(bpt_s text, bpt_name *name, bpt_s *after_name) {
+    bpt_s rest, escape;
+    unsigned char *bytes = 0;
+    long bn = 0;
+    long bcap = 0;
+    int ok = 0;
+    if (!bpt_strip(text, "\"", &rest)) return 0;
+    for (;;) {
+        bpt_u unit;
+        if (bpt_strip(rest, "\\", &escape) && escape.n >= 3 && escape.p[0] >= '0' && escape.p[0] <= '3' &&
+            escape.p[1] >= '0' && escape.p[1] <= '7' && escape.p[2] >= '0' && escape.p[2] <= '7') {
+            if (bn + 1 > bcap) {
+                long nc = bcap ? bcap * 2 : 32;
+                unsigned char *np = (unsigned char *)realloc(bytes, (unsigned long)nc);
+                if (!np) { name->oom = 1; break; }
+                bytes = np; bcap = nc;
+            }
+            bytes[bn] = (unsigned char)((escape.p[0] - '0') * 64 + (escape.p[1] - '0') * 8 + (escape.p[2] - '0'));
+            bn = bn + 1;
+            rest = bpt_from(escape, 3);
+            continue;
+        }
+        if (bn > 0) { bpt_utf8_to_units(name, bytes, bn); bn = 0; }
+        if (rest.n == 0) break;
+        unit = rest.p[0];
+        rest = bpt_from(rest, 1);
+        if (unit == '"') { ok = 1; break; }
+        if (unit == '\\') {
+            int e;
+            if (rest.n == 0) break;
+            for (e = 0; e < 9; e = e + 1) if (rest.p[0] == bpt_escapes[e][1]) break;
+            if (e == 9) break;
+            bpt_name_push(name, bpt_escapes[e][0]);
+            rest = bpt_from(rest, 1);
+        } else bpt_name_push(name, unit);
+    }
+    free(bytes);
+    if (ok && after_name) *after_name = rest;
+    return ok;
+}
+
+static void bpt_unquote_if_quoted(bpt_s text, bpt_name *out) {
+    bpt_name name;
+    memset(&name, 0, sizeof name);
+    if (bpt_unquote(text, &name, 0)) { bpt_name_add(out, name.p, name.n); if (name.oom) out->oom = 1; }
+    else bpt_widen(out, text);
+    free(name.p);
+}
+
+/* `a/old b/new` */
+static int bpt_git_header_names(bpt_s names, bpt_name *old, bpt_name *new_) {
+    long quote = -1;
+    long i;
+    bpt_s rest, nw;
+    for (i = 0; i < names.n; i = i + 1) if (names.p[i] == '"') { quote = i; break; }
+    if (quote == 0) {
+        if (!bpt_unquote(names, old, &rest)) return 0;
+        nw = rest.n >= 1 ? bpt_from(rest, 1) : bpt_sub(rest, 0, 0);
+        if (bpt_first_is(nw, '"')) return bpt_unquote(nw, new_, 0);
+        bpt_widen(new_, nw);
+        return 1;
+    }
+    if (quote > 0) {
+        bpt_widen(old, bpt_sub(names, 0, quote - 1));
+        return bpt_unquote(bpt_from(names, quote), new_, 0);
+    }
+    if (!bpt_strip(names, "a/", 0)) return 0;
+    {
+        /* A name can have ` b/` in it. Unless the names are the same, a later line has them, and if they are, it
+           is the one in the middle that is between them. */
+        long count = 0;
+        long want;
+        long split = -1;
+        for (i = 1; i < names.n; i = i + 1) if (bpt_strip(bpt_from(names, i), " b/", 0)) count = count + 1;
+        want = count / 2;
+        for (i = 1; i < names.n; i = i + 1) {
+            if (bpt_strip(bpt_from(names, i), " b/", 0)) {
+                if (want == 0) { split = i; break; }
+                want = want - 1;
+            }
+        }
+        if (split < 0) return 0;
+        bpt_widen(old, bpt_sub(names, 0, split));
+        bpt_widen(new_, bpt_from(names, split + 1));
+    }
+    return 1;
+}
+
+/* GitHeader::read_line */
+static int bpt_git_name(bpt_s line, const char *prefix, int side, bpt_name *out) {
+    bpt_s rest;
+    long k = 0;
+    bpt_name name;
+    if (!bpt_strip(line, prefix, &rest)) return 0;
+    while (k < rest.n && !bpt_is_js_line_terminator(rest.p[k])) k = k + 1;
+    memset(&name, 0, sizeof name);
+    bpt_name_push(&name, (bpt_u)side);
+    bpt_name_push(&name, '/');
+    bpt_unquote_if_quoted(bpt_sub(rest, 0, k), &name);
+    bpt_name_move(out, &name);
+    return 1;
+}
+
+static int bpt_git_mode(bpt_s line, const char *prefix, bpt_name *out) {
+    bpt_s rest;
+    long k = 0;
+    bpt_name mode;
+    if (!bpt_strip(line, prefix, &rest)) return 0;
+    while (k < rest.n && bpt_is_digit(rest.p[k])) k = k + 1;
+    if (k == 0) return 0;
+    memset(&mode, 0, sizeof mode);
+    bpt_widen(&mode, bpt_sub(rest, 0, k));
+    bpt_name_move(out, &mode);
+    return 1;
+}
+
+static void bpt_git_read_line(bpt_git *g, bpt_s line, bpt_name *old_file_name, bpt_name *new_file_name) {
+    if (bpt_git_name(line, "rename from ", 'a', old_file_name)) g->is_rename = 1;
+    else if (bpt_git_name(line, "rename to ", 'b', new_file_name)) g->is_rename = 1;
+    else if (bpt_git_name(line, "copy from ", 'a', old_file_name)) g->is_copy = 1;
+    else if (bpt_git_name(line, "copy to ", 'b', new_file_name)) g->is_copy = 1;
+    else if (bpt_git_mode(line, "new file mode ", &g->new_mode)) g->is_create = 1;
+    else if (bpt_git_mode(line, "deleted file mode ", &g->old_mode)) g->is_delete = 1;
+    else if (bpt_git_mode(line, "old mode ", &g->old_mode)) { }
+    else if (bpt_git_mode(line, "new mode ", &g->new_mode)) { }
+    else if (bpt_strip(line, "Binary files ", 0) || bpt_strip(line, "GIT binary patch", 0)) g->is_binary = 1;
+}
+
+static int bpt_file_is_empty(const bpt_file *f) { return !f->has_git && !f->index.set && !f->old_file_name.set && f->count == 0; }
+
+/* FilePatch::read_file_header */
+static void bpt_read_file_header(bpt_file *f, bpt_s line) {
+    bpt_s fields = bpt_trim(bpt_from(line, 3));
+    bpt_s name, second;
+    bpt_name nm, header;
+    long t = 0;
+    long t2;
+    memset(&nm, 0, sizeof nm);
+    memset(&header, 0, sizeof header);
+    while (t < fields.n && fields.p[t] != '\t') t = t + 1;
+    name = bpt_sub(fields, 0, t);
+    if (t < fields.n) {
+        t2 = t + 1;
+        while (t2 < fields.n && fields.p[t2] != '\t') t2 = t2 + 1;
+        second = bpt_sub(fields, t + 1, t2);
+    } else second = bpt_sub(fields, 0, 0);
+    bpt_widen(&header, bpt_trim(second));
+    if (bpt_first_is(name, '"')) bpt_unquote_if_quoted(name, &nm);
+    else {
+        bpt_s rest = name;
+        bpt_s after;
+        while (rest.n > 0) {
+            bpt_name_push(&nm, rest.p[0]);
+            if (bpt_strip(rest, "\\\\", &after)) rest = after;
+            else rest = bpt_from(rest, 1);
+        }
+    }
+    if (bpt_first_is(line, '-')) { bpt_name_move(&f->old_file_name, &nm); bpt_name_move(&f->old_header, &header); }
+    else { bpt_name_move(&f->new_file_name, &nm); bpt_name_move(&f->new_header, &header); }
+}
+
+/* `start,lines` or `start`, and what follows it. No string has more lines than i32::MAX. */
+static int bpt_number(bpt_s text, long *value, bpt_s *rest) {
+    long k = 0;
+    long v = 0;
+    while (k < text.n && bpt_is_digit(text.p[k])) {
+        v = v * 10 + (text.p[k] - '0');
+        if (v > 2147483647L) return 0;
+        k = k + 1;
+    }
+    if (k == 0) return 0;
+    *value = v;
+    *rest = bpt_from(text, k);
+    return 1;
+}
+
+static int bpt_hunk_range(bpt_s text, long *start, long *lines, bpt_s *rest) {
+    bpt_s r, r2;
+    if (!bpt_number(text, start, &r)) return 0;
+    if (bpt_strip(r, ",", &r2)) { if (!bpt_number(r2, lines, &r)) return 0; }
+    else *lines = 1;
+    if (*lines == 0) *start = *start + 1;
+    *rest = r;
+    return 1;
+}
+
+static int bpt_hunk_header(bpt_s line, bpt_hunk *h) {
+    bpt_s rest, r;
+    if (!bpt_strip(line, "@@ -", &rest) || !bpt_hunk_range(rest, &h->old_start, &h->old_lines, &r)) return 0;
+    if (!bpt_strip(r, " +", &rest) || !bpt_hunk_range(rest, &h->new_start, &h->new_lines, &r)) return 0;
+    return bpt_strip(r, " @@", 0);
+}
+
+/* ---- parse ---- */
+
+/* `text.split("\n")`, one at a time. */
+typedef struct {
+    bpt_s text;
+    int has_line;          /* 0 after the last */
+    bpt_range line;
+    long number;           /* from 1 */
+    /* The line that starts a hunk or a section or ends a pair, seen from the last `---` or `+++` that looked for it. */
+    long next_number;
+    int next_is_section;
+    bpt_patch *out;
+} bpt_parser;
+
+static bpt_range bpt_line_from(bpt_s text, long start) {
+    bpt_range r;
+    long e = start;
+    while (e < text.n && text.p[e] != '\n') e = e + 1;
+    r.start = start; r.end = e;
+    return r;
+}
+
+/* Without its `\r`, which only the lines of a hunk keep.  An empty text when there is no line. */
+static bpt_s bpt_peek(const bpt_parser *p) {
+    if (!p->has_line) return bpt_sub(p->text, 0, 0);
+    return bpt_without_cr(bpt_sub(p->text, p->line.start, p->line.end));
+}
+
+static void bpt_advance(bpt_parser *p) {
+    if (p->has_line && p->line.end < p->text.n) p->line = bpt_line_from(p->text, p->line.end + 1);
+    else p->has_line = 0;
+    p->number = p->number + 1;
+}
+
+static long bpt_line_start(bpt_s text, long at) {
+    while (at > 0 && text.p[at - 1] != '\n') at = at - 1;
+    return at;
+}
+
+/* The lines before this one, from the nearest: the nth (0 the nearest); 0 when there is none. */
+static int bpt_before(const bpt_parser *p, int nth, bpt_s *line) {
+    long start = p->has_line ? p->line.start : 0;
+    long end;
+    for (;;) {
+        if (start == 0) return 0;
+        end = start - 1;
+        start = bpt_line_start(p->text, end);
+        if (nth == 0) { *line = bpt_without_cr(bpt_sub(p->text, start, end)); return 1; }
+        nth = nth - 1;
+    }
+}
+
+static int bpt_is_after_rule_of_index(const bpt_parser *p) {
+    bpt_s one, two, name;
+    return bpt_before(p, 0, &one) && bpt_is_rule(one) && bpt_before(p, 1, &two) && bpt_index_name(two, &name);
+}
+
+/* After `Index:` or its rule, or between `*** name` and the stars that start a hunk of `diff -c`. */
+static int bpt_is_in_header(const bpt_parser *p, bpt_s next) {
+    bpt_s last, name;
+    if (!bpt_before(p, 0, &last)) last = bpt_sub(p->text, 0, 0);
+    return bpt_index_name(last, &name) || bpt_is_after_rule_of_index(p) ||
+           (bpt_after_marker(last, "***", 0) && bpt_strip(next, "***************", 0));
+}
+
+/* A commit message can have a line like `--- Original Message ---`. It is alone, and a section follows it. */
+static int bpt_is_at_file_header(bpt_parser *p) {
+    bpt_s line, next, last, cur;
+    bpt_parser ahead;
+    if (!p->has_line) return 0;
+    line = bpt_peek(p);
+    if (!bpt_is_file_header(line)) return 0;
+    ahead = *p;
+    bpt_advance(&ahead);
+    next = bpt_peek(&ahead);
+    if (bpt_first_is(line, '-') && (bpt_after_marker(next, "+++", 0) || bpt_is_in_header(p, next))) return 1;
+    if (p->number >= p->next_number) {
+        last = line;
+        while (ahead.has_line) {
+            cur = bpt_peek(&ahead);
+            if (bpt_is_diff_header(cur) || bpt_strip(cur, "@@", 0) || (bpt_after_marker(cur, "+++", 0) && bpt_after_marker(last, "---", 0))) break;
+            last = cur;
+            bpt_advance(&ahead);
+        }
+        p->next_number = ahead.number;
+        p->next_is_section = ahead.has_line && !bpt_strip(bpt_peek(&ahead), "@@", 0);
+    }
+    return !p->next_is_section;
+}
+
+/* At a line that only a hunk has. */
+static int bpt_is_at_stray_line(bpt_parser *p) {
+    bpt_s next = bpt_peek(p);
+    bpt_s rest;
+    if (next.n == 0 || !(next.p[0] == ' ' || next.p[0] == '+' || next.p[0] == '-')) return 0;
+    if (bpt_is_at_file_header(p)) return 0;
+    /* The signature that `git format-patch` ends a message with. */
+    return !(bpt_strip(bpt_trim(next), "--", &rest) && rest.n == 0);
+}
+
+static int bpt_fail(bpt_parser *p) { return p->out->msg.oom ? BPT_E_MEMORY : BPT_E_SYNTAX; }
+
+/* How much of the patch a message repeats. */
+#define BPT_MAX_QUOTED 256
+
+static int bpt_hunk_push(bpt_hunk *h, bpt_range place) {
+    if (h->count + 1 > h->cap) {
+        long nc = h->cap ? h->cap * 2 : 16;
+        bpt_range *np = (bpt_range *)realloc(h->lines, (unsigned long)nc * sizeof(bpt_range));
+        if (!np) return 0;
+        h->lines = np; h->cap = nc;
+    }
+    h->lines[h->count] = place;
+    h->count = h->count + 1;
+    return 1;
+}
+
+/* Operation::of: ' ' keep, '-' remove, '+' add, '\\' no newline, 0 none.
+   Mail clients and editors strip the space of an empty line that is kept. */
+static int bpt_operation(bpt_s line) {
+    unsigned c = line.n > 0 ? line.p[0] : ' ';
+    if (c == ' ' || c == '-' || c == '+' || c == '\\') return (int)c;
+    return 0;
+}
+
+static int bpt_parse_hunk(bpt_parser *p, bpt_s header, bpt_hunk *hunk) {
+    long at = p->number;
+    long added = 0, removed = 0, kept = 0;
+    long end = p->text.n;
+    long missing;
+    bpt_name *m = &p->out->msg;
+    if (!bpt_hunk_header(header, hunk)) {
+        bpt_name_ascii(m, "Hunk at line "); bpt_name_number(m, at);
+        bpt_name_ascii(m, " does not start with \"@@ -start,lines +start,lines @@\"");
+        return bpt_fail(p);
+    }
+    bpt_advance(p);
+    while (p->has_line) {
+        bpt_range place = p->line;
+        bpt_s line = bpt_without_cr(bpt_sub(p->text, place.start, place.end));
+        int is_after_last_newline, op;
+        if (removed >= hunk->old_lines && added >= hunk->new_lines && !bpt_first_is(line, '\\')) break;
+        is_after_last_newline = line.n == 0 && place.end == p->text.n;
+        op = is_after_last_newline ? 0 : bpt_operation(line);
+        if (op == '+') added = added + 1;
+        else if (op == '-') removed = removed + 1;
+        else if (op == ' ') { added = added + 1; removed = removed + 1; kept = kept + 1; }
+        else if (op == 0) {
+            bpt_name_ascii(m, "Hunk at line "); bpt_name_number(m, at); bpt_name_ascii(m, " contained invalid line ");
+            bpt_name_add(m, line.p, line.n < BPT_MAX_QUOTED ? line.n : BPT_MAX_QUOTED);
+            return bpt_fail(p);
+        }
+        if (!bpt_hunk_push(hunk, place)) return BPT_E_MEMORY;
+        bpt_advance(p);
+    }
+
+    /* `trim()` takes the empty lines that the last hunk keeps at its end. */
+    missing = hunk->old_lines - removed;
+    if (!p->has_line && missing >= 1 && missing <= 3 && added + missing == hunk->new_lines &&
+        !bpt_starts_with_space(bpt_from(p->text, end - 1)) && added + removed != 2 * kept) {
+        long ls = bpt_line_start(p->text, end);
+        if (!(ls < end && p->text.p[ls] == '\\')) {
+            bpt_range e;
+            e.start = end; e.end = end;
+            while (missing > 0) { if (!bpt_hunk_push(hunk, e)) return BPT_E_MEMORY; missing = missing - 1; }
+            return BPT_OK;
+        }
+    }
+    if (added != hunk->new_lines) {
+        bpt_name_ascii(m, "Added line count did not match for hunk at line "); bpt_name_number(m, at);
+        return bpt_fail(p);
+    }
+    if (removed != hunk->old_lines) {
+        bpt_name_ascii(m, "Removed line count did not match for hunk at line "); bpt_name_number(m, at);
+        return bpt_fail(p);
+    }
+    if (bpt_is_at_stray_line(p)) {
+        bpt_name_ascii(m, "Hunk at line "); bpt_name_number(m, at);
+        bpt_name_ascii(m, " has more lines than expected (expected "); bpt_name_number(m, hunk->old_lines);
+        bpt_name_ascii(m, " old lines and "); bpt_name_number(m, hunk->new_lines); bpt_name_ascii(m, " new lines)");
+        return bpt_fail(p);
+    }
+    return BPT_OK;
+}
+
+/* See bpt_file.lost_cr. */
+static int bpt_restore_cr(const bpt_parser *p, bpt_s header, bpt_file *f) {
+    long end = p->text.n;
+    bpt_hunk *last;
+    long at = 0;
+    long first_hunk, hi, li;
+    int lost, any_marker = 0, all = 1, any_cr = 0;
+    if (p->has_line || bpt_last_is(p->text, '\r')) return 0;
+    if (f->count == 0) return 0;
+    last = &f->hunks[f->count - 1];
+    while (at < last->count && last->lines[at].end < end) at = at + 1;
+    if (at == last->count) return 0;                       /* nothing was trimmed */
+    for (li = at; li < last->count; li = li + 1) {
+        bpt_range r = last->lines[li];
+        if (r.start < end && p->text.p[r.start] == '\\') any_marker = 1;
+    }
+    lost = bpt_last_is(header, '\r');
+    if (!lost && !any_marker) {
+        /* the whole lines: those of the earlier hunks too if this hunk has none */
+        first_hunk = at == 0 ? 0 : f->count - 1;
+        for (hi = first_hunk; hi < f->count; hi = hi + 1) {
+            bpt_hunk *h = &f->hunks[hi];
+            long cnt = hi == f->count - 1 ? at : h->count;
+            for (li = 0; li < cnt; li = li + 1) {
+                bpt_range r = h->lines[li];
+                int is_marker = r.start < end && p->text.p[r.start] == '\\';
+                int has_cr = r.end > r.start && p->text.p[r.end - 1] == '\r';
+                int next_marked = 0;
+                /* the line after it in the same sequence */
+                if (li + 1 < cnt) { bpt_range q = h->lines[li + 1]; next_marked = q.start < end && p->text.p[q.start] == '\\'; }
+                else {
+                    long hj = hi + 1;
+                    while (hj < f->count && (hj == f->count - 1 ? at : f->hunks[hj].count) == 0) hj = hj + 1;
+                    if (hj < f->count) { bpt_range q = f->hunks[hj].lines[0]; next_marked = q.start < end && p->text.p[q.start] == '\\'; }
+                }
+                if (!(next_marked || is_marker || has_cr)) all = 0;
+                if (has_cr) any_cr = 1;
+            }
+        }
+        lost = all && any_cr;
+    }
+    if (lost) for (li = at; li < last->count; li = li + 1) last->lines[li].end = last->lines[li].end + 1;
+    return lost;
+}
+
+static void bpt_file_free(bpt_file *f) {
+    long i;
+    bpt_name_free(&f->index); bpt_name_free(&f->old_file_name); bpt_name_free(&f->old_header);
+    bpt_name_free(&f->new_file_name); bpt_name_free(&f->new_header);
+    bpt_name_free(&f->git.old_mode); bpt_name_free(&f->git.new_mode);
+    for (i = 0; i < f->count; i = i + 1) free(f->hunks[i].lines);
+    free(f->hunks);
+    f->hunks = 0; f->count = 0; f->cap = 0;
+}
+
+static int bpt_file_oom(const bpt_file *f) {
+    return f->index.oom || f->old_file_name.oom || f->old_header.oom || f->new_file_name.oom || f->new_header.oom ||
+           f->git.old_mode.oom || f->git.new_mode.oom;
+}
+
+static int bpt_parse_file(bpt_parser *p, bpt_file *file) {
+    int has_diff_header = 0;
+    int k, rc;
+    long first_text_at = 0;
+    bpt_s first_text;
+    bpt_s line, names, name;
+    bpt_name *m = &p->out->msg;
+    first_text.p = 0; first_text.n = 0;
+    while (p->has_line) {
+        int is_svn_git;
+        line = bpt_peek(p);
+        if (bpt_is_at_file_header(p) || bpt_is_hunk_header(line)) break;
+        /* `svn diff --git` writes `Index:`, the rule and `diff --git`. */
+        is_svn_git = bpt_strip(line, "diff --git ", 0) && bpt_is_after_rule_of_index(p);
+        if (bpt_is_diff_header(line)) {
+            int had = has_diff_header;
+            has_diff_header = 1;
+            if (had && !is_svn_git) return BPT_OK;
+        }
+        if (file->has_git) bpt_git_read_line(&file->git, line, &file->old_file_name, &file->new_file_name);
+        else if (bpt_strip(line, "diff --git ", &names)) {
+            bpt_name o, n;
+            memset(&o, 0, sizeof o); memset(&n, 0, sizeof n);
+            file->has_git = 1;
+            if (bpt_git_header_names(names, &o, &n)) { bpt_name_move(&file->old_file_name, &o); bpt_name_move(&file->new_file_name, &n); }
+            else {
+                if (o.oom || n.oom) file->index.oom = 1;
+                bpt_name_free(&o); bpt_name_free(&n);
+                bpt_name_free(&file->old_file_name); bpt_name_free(&file->new_file_name);
+            }
+        } else if (bpt_index_name(line, &name)) {
+            bpt_name ix;
+            memset(&ix, 0, sizeof ix);
+            bpt_widen(&ix, bpt_trim(name));
+            bpt_name_move(&file->index, &ix);
+        }
+        bpt_advance(p);
+    }
+
+    for (k = 0; k < 2; k = k + 1) {
+        if (p->has_line && bpt_is_file_header(bpt_peek(p))) {
+            bpt_read_file_header(file, bpt_peek(p));
+            bpt_advance(p);
+        }
+    }
+    if (file->old_file_name.set != file->new_file_name.set) {
+        bpt_name *nm = file->old_file_name.set ? &file->old_file_name : &file->new_file_name;
+        bpt_name_ascii(m, file->old_file_name.set ? "Missing \"+++ ...\" file header for " : "Missing \"--- ...\" file header for ");
+        bpt_name_add(m, nm->p, nm->n < BPT_MAX_QUOTED ? nm->n : BPT_MAX_QUOTED);
+        return bpt_fail(p);
+    }
+    if (bpt_is_at_stray_line(p)) {
+        bpt_name_ascii(m, "Hunk at line "); bpt_name_number(m, p->number);
+        bpt_name_ascii(m, " does not start with \"@@ -start,lines +start,lines @@\"");
+        return bpt_fail(p);
+    }
+
+    while (p->has_line) {
+        line = bpt_peek(p);
+        if (bpt_is_diff_header(line) || bpt_is_at_file_header(p) || bpt_is_rule(line)) break;
+        if (bpt_is_hunk_header(line)) {
+            bpt_s header = bpt_sub(p->text, p->line.start, p->line.end);
+            bpt_hunk *h;
+            if (file->count + 1 > file->cap) {
+                long nc = file->cap ? file->cap * 2 : 4;
+                bpt_hunk *np = (bpt_hunk *)realloc(file->hunks, (unsigned long)nc * sizeof(bpt_hunk));
+                if (!np) return BPT_E_MEMORY;
+                file->hunks = np; file->cap = nc;
+            }
+            h = &file->hunks[file->count];
+            memset(h, 0, sizeof *h);
+            file->count = file->count + 1;
+            rc = bpt_parse_hunk(p, line, h);
+            if (rc != BPT_OK) return rc;
+            file->lost_cr = bpt_restore_cr(p, header, file);
+        } else {
+            if (first_text_at == 0 && bpt_trim(line).n != 0) { first_text_at = p->number; first_text = line; }
+            /* `Only in dir: file` of `diff -r`, `Property changes on:` of `svn diff`, the rest of an email. */
+            bpt_advance(p);
+        }
+    }
+    if (first_text_at != 0 && file->count == 0 && !bpt_strip(first_text, "Property changes on:", 0)) {
+        bpt_name_ascii(m, "Hunk at line "); bpt_name_number(m, first_text_at);
+        bpt_name_ascii(m, " does not start with \"@@ -start,lines +start,lines @@\"");
+        return bpt_fail(p);
+    }
+    return BPT_OK;
+}
+
+void bpt_init(bpt_patch *d) { memset(d, 0, sizeof *d); }
+
+void bpt_free(bpt_patch *d) {
+    long i;
+    for (i = 0; i < d->count; i = i + 1) bpt_file_free(&d->files[i]);
+    free(d->files);
+    free(d->text);
+    bpt_name_free(&d->msg);
+    memset(d, 0, sizeof *d);
+}
+
+/* parse: the files of the patch `text`, of which d keeps a copy.  BPT_OK, BPT_E_SYNTAX with
+ * the message in d->msg, or BPT_E_MEMORY. */
+int bpt_parse(bpt_patch *d, const bpt_u *text, long n) {
+    bpt_parser p;
+    memset(&p, 0, sizeof p);
+    d->text = (bpt_u *)malloc((unsigned long)(n + 2) * sizeof(bpt_u));
+    if (!d->text) return BPT_E_MEMORY;
+    if (n > 0) memcpy(d->text, text, (unsigned long)n * sizeof(bpt_u));
+    d->text_n = n;
+    p.text.p = d->text; p.text.n = n;
+    p.has_line = 1;
+    p.line = bpt_line_from(p.text, 0);
+    p.number = 1;
+    p.out = d;
+    while (p.has_line) {
+        bpt_file file;
+        int rc;
+        memset(&file, 0, sizeof file);
+        rc = bpt_parse_file(&p, &file);
+        if (rc == BPT_OK && bpt_file_oom(&file)) rc = BPT_E_MEMORY;
+        if (rc != BPT_OK || bpt_file_is_empty(&file)) { bpt_file_free(&file); if (rc != BPT_OK) return rc; continue; }
+        if (d->count + 1 > d->cap) {
+            long nc = d->cap ? d->cap * 2 : 4;
+            bpt_file *np = (bpt_file *)realloc(d->files, (unsigned long)nc * sizeof(bpt_file));
+            if (!np) { bpt_file_free(&file); return BPT_E_MEMORY; }
+            d->files = np; d->cap = nc;
+        }
+        d->files[d->count] = file;
+        d->count = d->count + 1;
+    }
+    /* The lines of the hunks are places in the text as it is afterwards. */
+    if (d->count > 0 && d->files[d->count - 1].lost_cr) { d->text[n] = '\r'; d->text_n = n + 1; }
+    return BPT_OK;
+}
+
+/* Whether `text`, which has `file` or none and no hunks, is a patch that changes no lines. */
+int bpt_can_lack_hunks(const bpt_u *text, long n, const bpt_file *file) {
+    bpt_s t;
+    t.p = text; t.n = n;
+    if (!file) return bpt_trim(t).n == 0;
+    return (file->has_git && (file->git.is_rename || file->git.is_copy || file->git.old_mode.set || file->git.new_mode.set)) || file->new_header.set;
+}
+
+/* ---- apply ---- */
+
+/* A hunk to apply: where it says it starts (a line, from 1) and its lines, each with the
+ * character that says what it does. */
+typedef struct { unsigned old_start; const bpt_s *lines; long count; } bpt_to_apply;
+
+typedef struct {
+    int operation;          /* ' ', '-', '+' or '\\' */
+    bpt_s text;
+    int cr;                 /* the `\r` after text */
+    int has_line_ending;    /* neither `\ No newline at end of file` nor the line that says it of */
+} bpt_step;
+
+typedef struct { bpt_step *s; long n; } bpt_steps;
+
+static int bpt_step_has_newline(const bpt_step *st) {
+    long i;
+    for (i = 0; i < st->text.n; i = i + 1) if (st->text.p[i] == '\n') return 1;
+    return 0;
+}
+
+static long bpt_step_len(const bpt_step *st) { return st->text.n + (st->cr ? 1 : 0); }
+
+/* -1, -2 out of memory, or the line that starts with none of the four */
+static long bpt_steps_of(const bpt_s *lines, long count, bpt_steps *out) {
+    long at;
+    out->n = count;
+    out->s = (bpt_step *)malloc((unsigned long)(count + 1) * sizeof(bpt_step));
+    if (!out->s) return -2;
+    for (at = 0; at < count; at = at + 1) {
+        bpt_s line = lines[at];
+        int cr = bpt_last_is(line, '\r');
+        int marker = bpt_first_is(lines[at], '\\');
+        int next_marker = at + 1 < count && bpt_first_is(lines[at + 1], '\\');
+        /* No tool writes `\r` after the marker, so the patch was converted, and this line got one too. */
+        int is_converted = next_marker && bpt_last_is(lines[at + 1], '\r');
+        bpt_step *st = &out->s[at];
+        if (cr) line.n = line.n - 1;
+        st->operation = bpt_operation(line);
+        if (!st->operation) return at;
+        st->text = line.n >= 1 ? bpt_from(line, 1) : bpt_sub(line, 0, 0);
+        st->cr = cr && !is_converted;
+        st->has_line_ending = !marker && !next_marker;
+    }
+    return -1;
+}
+
+/* A patch with only `\n` gets `\r\n` for a source with only `\r\n`, and the other way round. */
+static void bpt_convert_line_endings(bpt_s source, bpt_steps *hunks, long nh) {
+    long term = bpt_line_start(source, source.n);
+    long h, i, start;
+    int all_cr = 1, any_cr = 0;
+    int c1 = 1, c2 = 1, c2any = 0;
+    if (term == 0) return;
+    term = term - 1;                                   /* without the last newline */
+    start = 0;
+    for (;;) {
+        long e = start;
+        while (e < term && source.p[e] != '\n') e = e + 1;
+        if (e > start && source.p[e - 1] == '\r') any_cr = 1; else all_cr = 0;
+        if (e >= term) break;
+        start = e + 1;
+    }
+    for (h = 0; h < nh; h = h + 1) for (i = 0; i < hunks[h].n; i = i + 1) {
+        bpt_step *st = &hunks[h].s[i];
+        if (!(!st->cr || st->operation == '\\')) c1 = 0;
+        if (!(st->cr || !st->has_line_ending)) c2 = 0;
+        /* On a line without a newline it is text. */
+        if (st->cr && (st->has_line_ending || st->operation == '\\')) c2any = 1;
+    }
+    if (c1 && all_cr) {
+        for (h = 0; h < nh; h = h + 1) for (i = 0; i < hunks[h].n; i = i + 1) hunks[h].s[i].cr = hunks[h].s[i].has_line_ending;
+    } else if (c2 && c2any && !any_cr) {
+        for (h = 0; h < nh; h = h + 1) for (i = 0; i < hunks[h].n; i = i + 1) hunks[h].s[i].cr = 0;
+    }
+}
+
+/* Where a line of `source.split("\n")` starts, counting a newline after each line, even the last. */
+typedef struct { long line; long unit; } bpt_place;
+
+/* The next line, if this one has `length` units. */
+static bpt_place bpt_after(bpt_place at, long length) { at.line = at.line + 1; at.unit = at.unit + length + 1; return at; }
+
+/* A last newline makes an empty last line. `end` moves by that line if `last_hunk` adds or removes the newline.
+   False if the source does not end as `last_hunk` says. */
+static int bpt_lacks_newline(const bpt_steps *h, int side) {
+    long i;
+    for (i = 0; i + 1 < h->n; i = i + 1) if (h->s[i].operation == side && h->s[i + 1].operation == '\\') return 1;
+    return 0;
+}
+
+static int bpt_change_last_newline(bpt_place *end, int has_newline, const bpt_steps *last_hunk) {
+    int rm = bpt_lacks_newline(last_hunk, '-');
+    int ad = bpt_lacks_newline(last_hunk, '+');
+    if (!rm && !ad) return 1;
+    if (rm && has_newline) return 0;
+    if (rm && ad) return 1;
+    if (rm) { *end = bpt_after(*end, 0); return 1; }
+    if (has_newline) { end->line = end->line - 1; end->unit = end->unit - 1; return 1; }
+    return 0;
+}
+
+/* As if the end of the source had cut it short. */
+static int bpt_has_only_context_before(const bpt_steps *h) {
+    return h->n > 0 && h->s[0].operation == ' ' && h->s[h->n - 1].operation != ' ';
+}
+
+/* In lines. */
+static long bpt_growth(const bpt_steps *h) {
+    long g = 0;
+    long i;
+    for (i = 0; i < h->n; i = i + 1) { if (h->s[i].operation == '+') g = g + 1; else if (h->s[i].operation == '-') g = g - 1; }
+    return g;
+}
+
+#define BPT_HASH_BASE 0x9E3779B97F4A7C15ULL
+
+/* `hash` of some lines, extended by `line` and `cr`. A last `\r` counts the same in either.
+ * Upstream hashes a line with wyhash; here it is FNV-1a with a last mix.  Only equal hashes
+ * are looked at, and every place found by one is compared in full, so which hash it is
+ * changes nothing unless two different runs of lines share 64 bits. */
+static unsigned long long bpt_roll(unsigned long long hash, bpt_s line, int cr) {
+    bpt_s text = cr ? line : bpt_without_cr(line);
+    int has_cr = cr || text.n < line.n;
+    unsigned long long h = 0xCBF29CE484222325ULL ^ (unsigned long long)has_cr;
+    long i;
+    for (i = 0; i < text.n; i = i + 1) {
+        h = (h ^ (unsigned long long)(text.p[i] & 0xFF)) * 0x100000001B3ULL;
+        h = (h ^ (unsigned long long)(text.p[i] >> 8)) * 0x100000001B3ULL;
+    }
+    h = h ^ (h >> 32);
+    h = h * 0xD6E8FEB86659FD93ULL;
+    h = h ^ (h >> 32);
+    return hash * BPT_HASH_BASE + h;
+}
+
+/* Hunks can be made to each search the whole source, or to have its hash everywhere. */
+#define BPT_WORK (1L << 22)
+#define BPT_WORK_PER_UNIT 16
+
+typedef struct {
+    bpt_s text;
+    long line_count;         /* without the empty one after the last newline */
+    bpt_place end;
+    /* Entry n is for the first n lines.  hashes: trying a place takes one step, however much of
+       the hunk matches there.  lengths: with their newlines. */
+    unsigned long long *hashes;
+    long *lengths;
+    int index_failed;
+    long work;               /* what is left for trying places, in all hunks together */
+} bpt_source;
+
+/* the length of the line that starts at `unit`; past the end of the text lines are empty */
+static long bpt_source_line(const bpt_source *s, long unit) {
+    long e = unit;
+    if (unit >= s->text.n) return 0;
+    while (e < s->text.n && s->text.p[e] != '\n') e = e + 1;
+    return e - unit;
+}
+
+/* Where `line` starts. It is not before `before`. */
+static bpt_place bpt_source_place(const bpt_source *s, long line, bpt_place before) {
+    bpt_place r;
+    long left, unit;
+    r.line = line;
+    if (s->lengths) { r.unit = s->lengths[line]; return r; }
+    left = line - before.line;
+    unit = before.unit;
+    while (left > 0) { unit = unit + bpt_source_line(s, unit) + 1; left = left - 1; }
+    r.unit = unit;
+    return r;
+}
+
+/* Appends the units from `from` to `to`. Past the end of the text they are the newlines that a place counts. */
+static void bpt_source_copy(const bpt_source *s, bpt_name *out, bpt_place from, bpt_place to) {
+    long length = to.unit - from.unit;
+    long have = from.unit < s->text.n ? s->text.n - from.unit : 0;
+    long take = have < length ? have : length;
+    long i;
+    if (take > 0) bpt_name_add(out, s->text.p + from.unit, take);
+    for (i = take > 0 ? take : 0; i < length; i = i + 1) bpt_name_push(out, '\n');
+}
+
+#define BPT_OLD 1      /* what the hunk keeps and removes */
+#define BPT_NEW 2      /* what it keeps and adds */
+
+static int bpt_step_in(const bpt_step *st, int which) {
+    if (which == BPT_OLD) return st->operation == ' ' || st->operation == '-';
+    return st->operation == ' ' || st->operation == '+';
+}
+
+/* The first step (of those `which` names, from index `from`, at most `take` of them) that the lines from `at` on
+   do not have, and where: its index, or -1.  *next is the index after the last step looked at. */
+static long bpt_source_difference(const bpt_source *s, const bpt_steps *steps, int which, long from, long take, bpt_place at,
+                                  bpt_place *where, long *next) {
+    long i;
+    for (i = from; i < steps->n && take > 0; i = i + 1) {
+        const bpt_step *st = &steps->s[i];
+        long u, k;
+        int same = 1;
+        if (!bpt_step_in(st, which)) continue;
+        take = take - 1;
+        u = at.unit;
+        if (u > s->text.n) u = s->text.n;
+        if (s->text.n - u < st->text.n) same = 0;
+        for (k = 0; same && k < st->text.n; k = k + 1) if (s->text.p[u + k] != st->text.p[k]) same = 0;
+        if (same) {
+            u = u + st->text.n;
+            if (st->cr) { if (u < s->text.n && s->text.p[u] == '\r') u = u + 1; else same = 0; }
+        }
+        if (same && (u == s->text.n || s->text.p[u] == '\n')) { at = bpt_after(at, bpt_step_len(st)); continue; }
+        if (where) *where = at;
+        if (next) *next = i + 1;
+        return i;
+    }
+    if (next) *next = i;
+    return -1;
+}
+
+static long bpt_count_in(const bpt_steps *steps, int which) {
+    long c = 0;
+    long i;
+    for (i = 0; i < steps->n; i = i + 1) if (bpt_step_in(&steps->s[i], which)) c = c + 1;
+    return c;
+}
+
+/* `wanted`, if it is a line of the source from `first` on. */
+static int bpt_source_declared(const bpt_source *s, long wanted, bpt_place first, bpt_place *at) {
+    if (wanted < first.line || wanted >= s->line_count) return 0;
+    *at = bpt_source_place(s, wanted, first);
+    return 1;
+}
+
+static int bpt_source_is_applied(const bpt_source *s, const bpt_steps *steps, long wanted, bpt_place first) {
+    long i;
+    int any_add = 0;
+    bpt_place at;
+    for (i = 0; i < steps->n; i = i + 1) if (steps->s[i].operation == '+') any_add = 1;
+    if (!any_add || !bpt_source_declared(s, wanted, first, &at)) return 0;
+    return at.line + bpt_count_in(steps, BPT_NEW) <= s->line_count &&
+           bpt_source_difference(s, steps, BPT_NEW, 0, steps->n, at, 0, 0) < 0;
+}
+
+static long bpt_clamp(long v, long lo, long hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* Rust's {:?} of a text, as far as it can be said without the Unicode tables: the quotes,
+ * the named escapes, \u{..} for the other control characters; half a surrogate pair is
+ * U+FFFD. */
+static void bpt_debug_quote(bpt_name *m, const bpt_u *p, long n) {
+    long i = 0;
+    char t[16];
+    bpt_name_push(m, '"');
+    while (i < n) {
+        unsigned u = p[i];
+        i = i + 1;
+        if (u >= 0xD800 && u <= 0xDBFF && i < n && p[i] >= 0xDC00 && p[i] <= 0xDFFF) {
+            bpt_name_push(m, (bpt_u)u); bpt_name_push(m, p[i]); i = i + 1;
+            continue;
+        }
+        if (u >= 0xD800 && u <= 0xDFFF) u = 0xFFFD;
+        if (u == '"') bpt_name_ascii(m, "\\\"");
+        else if (u == '\\') bpt_name_ascii(m, "\\\\");
+        else if (u == '\n') bpt_name_ascii(m, "\\n");
+        else if (u == '\r') bpt_name_ascii(m, "\\r");
+        else if (u == '\t') bpt_name_ascii(m, "\\t");
+        else if (u == 0) bpt_name_ascii(m, "\\0");
+        else if (u < 0x20 || (u >= 0x7F && u < 0xA0)) { snprintf(t, sizeof t, "\\u{%x}", u); bpt_name_ascii(m, t); }
+        else bpt_name_push(m, (bpt_u)u);
+    }
+    bpt_name_push(m, '"');
+}
+
+/* quote of mismatch: the text from 128 units before the first difference, 256 units at most */
+static void bpt_mismatch_quote(bpt_name *m, bpt_s text, int cr, long same) {
+    bpt_name q;
+    long from = same > BPT_MAX_QUOTED / 2 ? same - BPT_MAX_QUOTED / 2 : 0;
+    long i;
+    memset(&q, 0, sizeof q);
+    for (i = from; i < text.n && q.n < BPT_MAX_QUOTED; i = i + 1) bpt_name_push(&q, text.p[i]);
+    if (cr && q.n < BPT_MAX_QUOTED) bpt_name_push(&q, '\r');
+    bpt_debug_quote(m, q.p, q.n);
+    if (q.oom) m->oom = 1;
+    free(q.p);
+}
+
+/* Why locate found nothing: the reason, appended to the message. */
+static void bpt_source_mismatch(const bpt_source *s, const bpt_steps *steps, long wanted, bpt_place first, bpt_name *m) {
+    long line, left, i, before = -1, nth = 0, di = -1, next = 0, same = 0;
+    bpt_place at, where;
+    int have_found = 0;
+    bpt_s found;
+    const bpt_step *step = 0;
+    long step_line = 0;
+    found.p = 0; found.n = 0;
+    where.line = 0; where.unit = 0;
+    if (bpt_source_is_applied(s, steps, wanted, first)) { bpt_name_ascii(m, "the source already has its changes"); return; }
+    line = bpt_clamp(wanted, first.line, s->line_count);
+    at = bpt_source_place(s, line, first);
+    left = s->line_count - line;
+    for (i = 0; i < steps->n; i = i + 1) {
+        if (!bpt_step_in(&steps->s[i], BPT_OLD)) continue;
+        if (bpt_step_has_newline(&steps->s[i])) { before = nth; di = i; break; }
+        nth = nth + 1;
+    }
+    if (before >= 0) {
+        where = bpt_source_place(s, line + (before < left ? before : left), at);
+        next = di + 1;
+    } else di = bpt_source_difference(s, steps, BPT_OLD, 0, left, at, &where, &next);
+    if (di >= 0) {
+        step = &steps->s[di];
+        step_line = where.line;
+        if (where.line < s->line_count) {
+            have_found = 1;
+            found.p = s->text.p + (where.unit < s->text.n ? where.unit : s->text.n);
+            found.n = bpt_source_line(s, where.unit);
+        }
+    } else {
+        for (i = next; i < steps->n; i = i + 1) if (bpt_step_in(&steps->s[i], BPT_OLD)) { step = &steps->s[i]; break; }
+        if (!step) { bpt_name_ascii(m, "it goes before the end of the previous hunk"); return; }
+        step_line = s->line_count;
+    }
+    while (same < step->text.n && same < found.n && step->text.p[same] == found.p[same]) same = same + 1;
+    bpt_name_ascii(m, "expected ");
+    bpt_mismatch_quote(m, step->text, step->cr, same);
+    bpt_name_ascii(m, " at line ");
+    bpt_name_number(m, step_line + 1);
+    if (have_found) { bpt_name_ascii(m, ", found "); bpt_mismatch_quote(m, found, 0, same); }
+    else bpt_name_ascii(m, ", found the end of the source");
+}
+
+static int bpt_fits(const bpt_source *s, const bpt_steps *steps, bpt_place at) {
+    return bpt_source_difference(s, steps, BPT_OLD, 0, steps->n, at, 0, 0) < 0;
+}
+
+/* It can fit again, next to what it added. Without context, having those lines can be chance. */
+static int bpt_is_applied_from(const bpt_source *s, const bpt_steps *steps, long wanted, bpt_place from) {
+    long i;
+    for (i = 0; i < steps->n; i = i + 1) if (steps->s[i].operation == ' ') return bpt_source_is_applied(s, steps, wanted, from);
+    return 0;
+}
+
+static int bpt_source_index(bpt_source *s) {
+    long count = s->end.line + 1;
+    long i, unit = 0;
+    unsigned long long hash = 0;
+    if (s->hashes) return 1;
+    s->hashes = (unsigned long long *)malloc((unsigned long)count * sizeof(unsigned long long));
+    s->lengths = (long *)malloc((unsigned long)count * sizeof(long));
+    if (!s->hashes || !s->lengths) { free(s->hashes); free(s->lengths); s->hashes = 0; s->lengths = 0; s->index_failed = 1; return 0; }
+    s->hashes[0] = 0;
+    s->lengths[0] = 0;
+    for (i = 1; i < count; i = i + 1) {
+        bpt_s line;
+        line.n = bpt_source_line(s, unit);
+        line.p = s->text.p + (unit < s->text.n ? unit : s->text.n);
+        hash = bpt_roll(hash, line, 0);
+        unit = unit + line.n + 1;
+        s->hashes[i] = hash;
+        s->lengths[i] = unit;
+    }
+    return 1;
+}
+
+/* The place from `first` on, nearest to `wanted`, that has what the hunk keeps and removes. */
+static int bpt_source_locate(bpt_source *s, const bpt_steps *steps, long wanted, bpt_place first, int prefers_end, bpt_place *out) {
+    long old_lines = bpt_count_in(steps, BPT_OLD);
+    long end, min, max, i, units = 0, nearest, distance, far, work;
+    int has_newline, fits_here, last_old_ending = -1;
+    bpt_place at;
+    unsigned long long hash = 0, shift = 1;
+    /* The empty line after the last newline can only be kept. */
+    end = s->line_count;
+    if (steps->n > 0 && (steps->s[steps->n - 1].operation == ' ' || steps->s[steps->n - 1].operation == '\\')) end = s->end.line;
+    min = first.line;
+    if (end < old_lines) return 0;
+    max = end - old_lines;
+    if (old_lines == 0) {
+        long w = bpt_clamp(wanted, 0, max);
+        if (w < min) return 0;
+        *out = bpt_source_place(s, w, first);
+        return 1;
+    }
+    if (min > max) return 0;
+    /* `fits` would match such a line across two lines of the source. */
+    for (i = 0; i < steps->n; i = i + 1) {
+        if (!bpt_step_in(&steps->s[i], BPT_OLD)) continue;
+        if (bpt_step_has_newline(&steps->s[i])) return 0;
+        units = units + bpt_step_len(&steps->s[i]) + 1;
+        last_old_ending = steps->s[i].has_line_ending;
+    }
+    has_newline = bpt_last_is(s->text, '\n');
+    if (prefers_end && s->line_count >= old_lines) {
+        long line = s->line_count - old_lines;
+        long unit = s->text.n + (has_newline ? 0 : 1) - units;
+        if (unit >= 0 && unit >= first.unit && (unit == 0 || (unit - 1 < s->text.n && s->text.p[unit - 1] == '\n')) &&
+            last_old_ending == has_newline) {
+            bpt_place pl;
+            pl.line = line; pl.unit = unit;
+            if (bpt_fits(s, steps, pl)) {
+                long moved = line - wanted;
+                int is_twice = moved > 0 && moved == bpt_growth(steps) && bpt_is_applied_from(s, steps, wanted, first);
+                if (is_twice) return 0;
+                *out = pl;
+                return 1;
+            }
+        }
+    }
+    nearest = bpt_clamp(wanted, min, max);
+    at = bpt_source_place(s, nearest, first);
+    fits_here = bpt_fits(s, steps, at);
+    if ((prefers_end || !fits_here) && bpt_is_applied_from(s, steps, wanted, at)) return 0;
+    if (fits_here) { *out = at; return 1; }
+
+    if (!bpt_source_index(s)) return 0;
+    for (i = 0; i < steps->n; i = i + 1) {
+        if (!bpt_step_in(&steps->s[i], BPT_OLD)) continue;
+        hash = bpt_roll(hash, steps->s[i].text, steps->s[i].cr);
+        shift = shift * BPT_HASH_BASE;
+    }
+    far = max - nearest > nearest - min ? max - nearest : nearest - min;
+    work = s->work;
+    for (distance = 1; distance <= far; distance = distance + 1) {
+        int side;
+        for (side = 0; side < 2; side = side + 1) {
+            long cand = side == 0 ? nearest + distance : nearest - distance;
+            if (side == 0 ? cand > max : cand < min) continue;
+            if (s->hashes[cand + old_lines] - s->hashes[cand] * shift == hash) {
+                bpt_place pl = bpt_source_place(s, cand, first);
+                if (bpt_fits(s, steps, pl)) { s->work = work; *out = pl; return 1; }
+                if (work < units) return 0;
+                work = work - units;
+            }
+            if (work < 1) return 0;
+            work = work - 1;
+        }
+    }
+    return 0;
+}
+
+/* apply: the hunks applied to `source`.  BPT_OK with the text in *out; BPT_E_NOT_APPLIED or
+ * BPT_E_VALUE with the message in *out; BPT_E_MEMORY. */
+int bpt_apply(const bpt_u *source_text, long source_n, const bpt_to_apply *hunks, long nh, bpt_name *out) {
+    bpt_steps *steps;
+    bpt_source src;
+    bpt_s source;
+    bpt_place end, copied;
+    long h, i, line_count = 0, offset = 0;
+    int has_newline, has_marker = 0, is_made_at_end, rc = BPT_OK;
+    const bpt_steps *last_hunk;
+    bpt_steps none;
+    char t[160];
+    source.p = source_text; source.n = source_n;
+    memset(&src, 0, sizeof src);
+    none.s = 0; none.n = 0;
+    steps = (bpt_steps *)calloc((unsigned long)(nh + 1), sizeof(bpt_steps));
+    if (!steps) return BPT_E_MEMORY;
+    for (h = 0; h < nh && rc == BPT_OK; h = h + 1) {
+        long bad = bpt_steps_of(hunks[h].lines, hunks[h].count, &steps[h]);
+        if (bad == -2) rc = BPT_E_MEMORY;
+        else if (bad >= 0) {
+            snprintf(t, sizeof t, "The property 'patch[%ld].lines[%ld]' must start with \" \", \"-\", \"+\" or \"\\\"", h, bad);
+            bpt_name_ascii(out, t);
+            rc = BPT_E_VALUE;
+        }
+    }
+    if (rc != BPT_OK) goto done;
+
+    bpt_convert_line_endings(source, steps, nh);
+    /* Without the empty one after the last newline. */
+    for (i = 0; i < source.n; i = i + 1) if (source.p[i] == '\n') line_count = line_count + 1;
+    if (source.n > 0 && source.p[source.n - 1] != '\n') line_count = line_count + 1;
+    has_newline = source.n == 0 || bpt_last_is(source, '\n');
+    end.line = line_count + (has_newline ? 1 : 0);
+    end.unit = source.n + 1;
+    last_hunk = nh > 0 ? &steps[nh - 1] : &none;
+    for (i = 0; i < last_hunk->n; i = i + 1) if (!last_hunk->s[i].has_line_ending) has_marker = 1;
+    if (has_marker && !bpt_change_last_newline(&end, has_newline, last_hunk)) {
+        snprintf(t, sizeof t, "Hunk %ld does not apply: the source does not end as the hunk says", nh > 0 ? nh : 1L);
+        bpt_name_ascii(out, t);
+        rc = BPT_E_NOT_APPLIED;
+        goto done;
+    }
+    is_made_at_end = has_marker || bpt_has_only_context_before(last_hunk);
+
+    src.text = source;
+    src.line_count = line_count;
+    src.end = end;
+    src.work = BPT_WORK + BPT_WORK_PER_UNIT * source.n;
+    /* Lines that a hunk keeps after its last change are not copied yet: the next hunk can start among them. */
+    copied.line = 0; copied.unit = 0;
+    for (h = 0; h < nh; h = h + 1) {
+        long left = nh - 1 - h;
+        long declared = hunks[h].old_start > 0 ? (long)hunks[h].old_start - 1 : 0;
+        int prefers_end = left == 0 && is_made_at_end;
+        int has_last_line = 0;
+        bpt_place at;
+        if (!bpt_source_locate(&src, &steps[h], declared + offset, copied, prefers_end, &at)) {
+            if (src.index_failed) { rc = BPT_E_MEMORY; goto done; }
+            snprintf(t, sizeof t, "Hunk %ld does not apply: ", h + 1);
+            out->n = 0;
+            bpt_name_ascii(out, t);
+            bpt_source_mismatch(&src, &steps[h], declared + offset, copied, out);
+            rc = BPT_E_NOT_APPLIED;
+            goto done;
+        }
+        offset = at.line - declared;
+        bpt_source_copy(&src, out, copied, at);
+        copied = at;
+        for (i = 0; i < steps[h].n; i = i + 1) {
+            const bpt_step *st = &steps[h].s[i];
+            bpt_place next = bpt_after(at, bpt_step_len(st));
+            if (!st->has_line_ending && (st->operation == '+' || st->operation == '-')) has_last_line = 1;
+            if (st->operation == ' ') at = next;
+            else if (st->operation == '-') { bpt_source_copy(&src, out, copied, at); at = next; copied = next; }
+            else if (st->operation == '+') {
+                bpt_source_copy(&src, out, copied, at);
+                copied = at;
+                bpt_name_add(out, st->text.p, st->text.n);
+                if (st->cr) bpt_name_push(out, '\r');
+                bpt_name_push(out, '\n');
+            }
+        }
+        if (copied.line > line_count || (has_last_line && at.line < line_count)) {
+            snprintf(t, sizeof t, "Hunk %ld does not apply: the source does not end as the hunk says", h + 1);
+            out->n = 0;
+            bpt_name_ascii(out, t);
+            rc = BPT_E_NOT_APPLIED;
+            goto done;
+        }
+    }
+    bpt_source_copy(&src, out, copied, end);
+    if (out->n > 0) out->n = out->n - 1;
+    /* Half of a line ending, unless a line without a newline had it. */
+    if (out->n > 0 && out->p[out->n - 1] == '\r' && !bpt_last_is(source, '\r')) {
+        const bpt_step *last_added = 0;
+        for (h = 0; h < nh; h = h + 1) for (i = 0; i < steps[h].n; i = i + 1) if (steps[h].s[i].operation == '+') last_added = &steps[h].s[i];
+        if (!last_added || last_added->has_line_ending) {
+            snprintf(t, sizeof t, "Hunk %ld does not apply: the source does not end as the hunk says", nh > 0 ? nh : 1L);
+            out->n = 0;
+            bpt_name_ascii(out, t);
+            rc = BPT_E_NOT_APPLIED;
+        }
+    }
+done:
+    for (h = 0; h < nh; h = h + 1) free(steps[h].s);
+    free(steps);
+    free(src.hashes);
+    free(src.lengths);
+    if (out->oom) rc = BPT_E_MEMORY;
+    return rc;
+}
+
+
+/* ---- what JavaScript gives and gets ---- */
+
+/* A text given as UTF-8, as the units of the JavaScript string it is.  The three bytes of
+ * half a surrogate pair are that half; a byte that is no UTF-8 is U+FFFD. */
+void bpt_from_utf8(bpt_name *out, const char *s, long n) {
+    const unsigned char *b = (const unsigned char *)s;
+    long i = 0;
+    while (i < n) {
+        if (b[i] == 0xED && i + 2 < n && b[i + 1] >= 0xA0 && b[i + 1] <= 0xBF && b[i + 2] >= 0x80 && b[i + 2] <= 0xBF) {
+            bpt_name_push(out, (bpt_u)(0xD000 | ((b[i + 1] & 0x3F) << 6) | (b[i + 2] & 0x3F)));
+            i = i + 3;
+        } else {
+            long j = i + 1;
+            if (b[i] >= 0x80) while (j < n && j - i < 4 && (b[j] & 0xC0) == 0x80) j = j + 1;
+            bpt_utf8_to_units(out, b + i, j - i);
+            i = j;
+        }
+    }
+}
+
+static void bpt_bytes_add(bpt_bytes *b, const char *s, long n) {
+    if (b->oom) return;
+    if (b->n + n + 1 > b->cap) {
+        long nc = (b->n + n + 1) * 2 + 64;
+        char *np = (char *)realloc(b->p, (unsigned long)nc);
+        if (!np) { b->oom = 1; return; }
+        b->p = np; b->cap = nc;
+    }
+    if (n > 0) memcpy(b->p + b->n, s, (unsigned long)n);
+    b->n = b->n + n;
+    b->p[b->n] = 0;
+}
+
+static void bpt_bytes_str(bpt_bytes *b, const char *s) { bpt_bytes_add(b, s, (long)strlen(s)); }
+
+static void bpt_bytes_cp(bpt_bytes *b, unsigned cp) {
+    char t[4];
+    if (cp < 0x80) { t[0] = (char)cp; bpt_bytes_add(b, t, 1); }
+    else if (cp < 0x800) { t[0] = (char)(0xC0 | (cp >> 6)); t[1] = (char)(0x80 | (cp & 0x3F)); bpt_bytes_add(b, t, 2); }
+    else if (cp < 0x10000) { t[0] = (char)(0xE0 | (cp >> 12)); t[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); t[2] = (char)(0x80 | (cp & 0x3F)); bpt_bytes_add(b, t, 3); }
+    else { t[0] = (char)(0xF0 | (cp >> 18)); t[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); t[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); t[3] = (char)(0x80 | (cp & 0x3F)); bpt_bytes_add(b, t, 4); }
+}
+
+/* The units as UTF-8; half a surrogate pair as its three bytes. */
+void bpt_to_utf8(bpt_bytes *b, const bpt_u *p, long n) {
+    long i = 0;
+    while (i < n) {
+        unsigned u = p[i];
+        i = i + 1;
+        if (u >= 0xD800 && u <= 0xDBFF && i < n && p[i] >= 0xDC00 && p[i] <= 0xDFFF) { u = 0x10000 + ((u - 0xD800) << 10) + (p[i] - 0xDC00); i = i + 1; }
+        bpt_bytes_cp(b, u);
+    }
+}
+
+/* The units as JSON.stringify writes a string. */
+void bpt_to_json(bpt_bytes *b, const bpt_u *p, long n) {
+    long i = 0;
+    char t[8];
+    bpt_bytes_add(b, "\"", 1);
+    while (i < n) {
+        unsigned u = p[i];
+        i = i + 1;
+        if (u >= 0xD800 && u <= 0xDBFF && i < n && p[i] >= 0xDC00 && p[i] <= 0xDFFF) { bpt_bytes_cp(b, 0x10000 + ((u - 0xD800) << 10) + (p[i] - 0xDC00)); i = i + 1; }
+        else if (u >= 0xD800 && u <= 0xDFFF) { snprintf(t, sizeof t, "\\u%04x", u); bpt_bytes_add(b, t, 6); }
+        else if (u == '"') bpt_bytes_add(b, "\\\"", 2);
+        else if (u == '\\') bpt_bytes_add(b, "\\\\", 2);
+        else if (u == '\n') bpt_bytes_add(b, "\\n", 2);
+        else if (u == '\r') bpt_bytes_add(b, "\\r", 2);
+        else if (u == '\t') bpt_bytes_add(b, "\\t", 2);
+        else if (u == 8) bpt_bytes_add(b, "\\b", 2);
+        else if (u == 12) bpt_bytes_add(b, "\\f", 2);
+        else if (u < 0x20) { snprintf(t, sizeof t, "\\u%04x", u); bpt_bytes_add(b, t, 6); }
+        else bpt_bytes_cp(b, u);
+    }
+    bpt_bytes_add(b, "\"", 1);
+}
+
+static void bpt_json_name(bpt_bytes *b, int *first, const char *key, const bpt_name *name) {
+    if (!name->set) return;
+    bpt_bytes_str(b, *first ? "\"" : ",\"");
+    *first = 0;
+    bpt_bytes_str(b, key);
+    bpt_bytes_str(b, "\":");
+    bpt_to_json(b, name->p, name->n);
+}
+
+static void bpt_json_flag(bpt_bytes *b, int *first, const char *key, int is_set) {
+    if (!is_set) return;
+    bpt_bytes_str(b, *first ? "\"" : ",\"");
+    *first = 0;
+    bpt_bytes_str(b, key);
+    bpt_bytes_str(b, "\":true");
+}
+
+/* What Bun.diff.parsePatch returns, as JSON.stringify writes it. */
+int bpt_stringify(const bpt_patch *d, bpt_bytes *b) {
+    long fi, hi, li;
+    char t[160];
+    bpt_bytes_str(b, "[");
+    for (fi = 0; fi < d->count; fi = fi + 1) {
+        const bpt_file *f = &d->files[fi];
+        int first = 1;
+        bpt_bytes_str(b, fi ? ",{" : "{");
+        bpt_json_name(b, &first, "index", &f->index);
+        bpt_json_name(b, &first, "oldFileName", &f->old_file_name);
+        bpt_json_name(b, &first, "oldHeader", &f->old_header);
+        bpt_json_name(b, &first, "newFileName", &f->new_file_name);
+        bpt_json_name(b, &first, "newHeader", &f->new_header);
+        bpt_json_name(b, &first, "oldMode", &f->git.old_mode);
+        bpt_json_name(b, &first, "newMode", &f->git.new_mode);
+        bpt_json_flag(b, &first, "isGit", f->has_git);
+        bpt_json_flag(b, &first, "isRename", f->git.is_rename);
+        bpt_json_flag(b, &first, "isCopy", f->git.is_copy);
+        bpt_json_flag(b, &first, "isCreate", f->git.is_create);
+        bpt_json_flag(b, &first, "isDelete", f->git.is_delete);
+        bpt_json_flag(b, &first, "isBinary", f->git.is_binary);
+        bpt_bytes_str(b, first ? "\"hunks\":[" : ",\"hunks\":[");
+        for (hi = 0; hi < f->count; hi = hi + 1) {
+            const bpt_hunk *h = &f->hunks[hi];
+            snprintf(t, sizeof t, "%s{\"oldStart\":%ld,\"oldLines\":%ld,\"newStart\":%ld,\"newLines\":%ld,\"lines\":[", hi ? "," : "",
+                     h->old_start, h->old_lines, h->new_start, h->new_lines);
+            bpt_bytes_str(b, t);
+            for (li = 0; li < h->count; li = li + 1) {
+                if (li) bpt_bytes_str(b, ",");
+                bpt_to_json(b, d->text + h->lines[li].start, h->lines[li].end - h->lines[li].start);
+            }
+            bpt_bytes_str(b, "]}");
+        }
+        bpt_bytes_str(b, "]}");
+    }
+    bpt_bytes_str(b, "]");
+    return b->oom ? BPT_E_MEMORY : BPT_OK;
+}
+
+/* Bun.diff.applyPatch(source, patch) with the patch as a text: one file, not binary.
+ * BPT_OK with the patched text in *out, or the error with its message in *out. */
+int bpt_apply_text(const bpt_u *source, long source_n, const bpt_u *patch, long patch_n, bpt_name *out) {
+    bpt_patch d;
+    bpt_to_apply *hunks = 0;
+    bpt_s *lines = 0;
+    const bpt_file *file;
+    long total = 0, hi, li, k = 0, nh;
+    char t[120];
+    int rc;
+    bpt_init(&d);
+    rc = bpt_parse(&d, patch, patch_n);
+    if (rc == BPT_E_SYNTAX) bpt_name_add(out, d.msg.p, d.msg.n);
+    if (rc != BPT_OK) { bpt_free(&d); return rc; }
+    if (d.count > 1) {
+        snprintf(t, sizeof t, "The argument 'patch' must change one file. Received a patch for %ld files", d.count);
+        bpt_name_ascii(out, t);
+        bpt_free(&d);
+        return BPT_E_VALUE;
+    }
+    file = d.count ? &d.files[0] : 0;
+    if (file && file->has_git && file->git.is_binary) {
+        bpt_name_ascii(out, "The argument 'patch' must change a text file. Received a binary patch");
+        bpt_free(&d);
+        return BPT_E_VALUE;
+    }
+    nh = file ? file->count : 0;
+    if (nh == 0 && !bpt_can_lack_hunks(d.text, d.text_n, file)) {
+        bpt_name_ascii(out, "The patch has no line that starts with \"@@ -start,lines +start,lines @@\"");
+        bpt_free(&d);
+        return BPT_E_SYNTAX;
+    }
+    for (hi = 0; hi < nh; hi = hi + 1) total = total + file->hunks[hi].count;
+    hunks = (bpt_to_apply *)malloc((unsigned long)(nh + 1) * sizeof(bpt_to_apply));
+    lines = (bpt_s *)malloc((unsigned long)(total + 1) * sizeof(bpt_s));
+    if (!hunks || !lines) { free(hunks); free(lines); bpt_free(&d); return BPT_E_MEMORY; }
+    for (hi = 0; hi < nh; hi = hi + 1) {
+        const bpt_hunk *h = &file->hunks[hi];
+        hunks[hi].old_start = (unsigned)h->old_start;
+        hunks[hi].lines = lines + k;
+        hunks[hi].count = h->count;
+        for (li = 0; li < h->count; li = li + 1) { lines[k].p = d.text + h->lines[li].start; lines[k].n = h->lines[li].end - h->lines[li].start; k = k + 1; }
+    }
+    rc = bpt_apply(source, source_n, hunks, nh, out);
+    free(hunks);
+    free(lines);
+    bpt_free(&d);
+    return rc;
+}

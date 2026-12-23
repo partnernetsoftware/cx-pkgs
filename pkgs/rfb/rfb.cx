@@ -70,6 +70,11 @@ enum {
     RFB_ENC_RAW = 0, RFB_ENC_COPYRECT = 1, RFB_ENC_RRE = 2, RFB_ENC_HEXTILE = 5, RFB_ENC_TIGHT = 7,
     RFB_ENC_DESKTOPSIZE = -223,
     RFB_ENC_CXLOSSY = 0x43580001,   /* private pseudo-encoding: send every rectangle of 256 pixels or more as JPEG (needs Tight listed) */
+    RFB_ENC_CXPROG = 0x43590000,    /* private pseudo-encoding family, low 16 bits = KB per update: progressive pictures. A large change goes out at once
+                                       as one small, scaled-down JPEG (the JPEG's own size is smaller than the rectangle; the viewer stretches it), then the
+                                       blurred blocks are sent again sharply, nearest to the pointer first, at most that many KB per update, new changes
+                                       always before old blur. Needs Tight listed. */
+    RFB_PROG_BW = 128, RFB_PROG_BH = 64,       /* block that is sharpened at a time */
     RFB_IN_CAP = 1 << 20,           /* one client message (ClientCutText) at most */
     RFB_HTTP_CAP = 8192,
     RFB_SEND_CHUNK = 256 * 1024,
@@ -127,6 +132,9 @@ typedef struct rfb_cl {
     int cw, chh;                               /* size the client knows */
     unsigned char chal[16];
     int lastbtn;
+    long prog;                                 /* progressive: bytes per update, 0 = off */
+    unsigned char *soft; int soft_w, soft_h, nsoft;   /* per sharpening block: 1 = the viewer has only the blurred picture */
+    int mx, my;                                /* last pointer position, -1 = none yet */
 } rfb_cl;
 
 typedef struct rfb_server {
@@ -570,16 +578,26 @@ static int rfb_photo(const rfb_server *s, int x, int y, int w, int h) {
     return 0;
 }
 
-static int rfb_enc_tightjpeg(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
+/* DIV > 1: the JPEG carries the picture averaged down by DIV in both directions (progressive mode only). */
+static int rfb_enc_jpeg_div(rfb_server *s, rfb_cl *c, int x, int y, int w, int h, int div, int quality) {
     unsigned char *buf, *p;
-    long n, cap = jpg_bound(w, h);
+    int jw = (w + div - 1) / div, jh = (h + div - 1) / div;
+    long n, cap = jpg_bound(jw, jh);
     unsigned *px;
-    int yy;
+    int yy, xx, i, j;
     buf = (unsigned char *)mm_alloc(cap);
-    px = (unsigned *)mm_alloc((long)w * h * 4);
+    px = (unsigned *)mm_alloc((long)jw * jh * 4);
     if (!buf || !px) { mm_free(buf); mm_free(px); return 0; }
-    for (yy = 0; yy < h; yy++) memcpy(px + (long)yy * w, s->shadow + (long)(y + yy) * s->w + x, (size_t)w * 4);
-    n = jpg_encode_xrgb(px, w, h, w, c->jq ? c->jq : 80, buf, cap);
+    if (div == 1) for (yy = 0; yy < h; yy++) memcpy(px + (long)yy * w, s->shadow + (long)(y + yy) * s->w + x, (size_t)w * 4);
+    else for (yy = 0; yy < jh; yy++) for (xx = 0; xx < jw; xx++) {
+        unsigned r = 0, g = 0, b = 0, k = 0;
+        for (j = 0; j < div && yy * div + j < h; j++) {
+            const unsigned *q = s->shadow + (long)(y + yy * div + j) * s->w + x + xx * div;
+            for (i = 0; i < div && xx * div + i < w; i++) { unsigned v = q[i]; r += (v >> 16) & 255; g += (v >> 8) & 255; b += v & 255; k++; }
+        }
+        px[(long)yy * jw + xx] = (r / k) << 16 | (g / k) << 8 | (b / k);
+    }
+    n = jpg_encode_xrgb(px, jw, jh, jw, quality, buf, cap);
     mm_free(px);
     if (n <= 0) { mm_free(buf); return 0; }
     rfb_rect_head(c, x, y, w, h, RFB_ENC_TIGHT);
@@ -592,6 +610,10 @@ static int rfb_enc_tightjpeg(rfb_server *s, rfb_cl *c, int x, int y, int w, int 
     memcpy(p, buf, (size_t)n);
     mm_free(buf);
     return 1;
+}
+
+static int rfb_enc_tightjpeg(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
+    return rfb_enc_jpeg_div(s, c, x, y, w, h, 1, c->jq ? c->jq : 80);
 }
 
 static void rfb_enc_rect(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
@@ -655,6 +677,95 @@ static int rfb_collect(const rfb_server *s, unsigned seen, int rx, int ry, int r
     return over ? -1 : n;
 }
 
+/* ---- progressive pictures (RFB_ENC_CXPROG) ---- */
+static long rfb_built(const rfb_cl *c) { return c->web ? c->st_n : c->out_n; }
+static void rfb_cut_back(rfb_cl *c, long n) { if (c->web) c->st_n = n; else c->out_n = n; }
+
+static int rfb_soft_fit(rfb_server *s, rfb_cl *c) {
+    int w = (s->w + RFB_PROG_BW - 1) / RFB_PROG_BW, h = (s->h + RFB_PROG_BH - 1) / RFB_PROG_BH;
+    if (c->soft && c->soft_w == w && c->soft_h == h) return 0;
+    mm_free(c->soft);
+    c->soft = (unsigned char *)mm_zalloc((long)w * h);
+    c->soft_w = w; c->soft_h = h; c->nsoft = 0;
+    return c->soft ? 0 : -ENOMEM;
+}
+static void rfb_soft_mark(rfb_cl *c, int x, int y, int w, int h) {
+    int bx, by;
+    for (by = y / RFB_PROG_BH; by <= (y + h - 1) / RFB_PROG_BH; by++)
+        for (bx = x / RFB_PROG_BW; bx <= (x + w - 1) / RFB_PROG_BW; bx++) {
+            unsigned char *q = &c->soft[by * c->soft_w + bx];
+            if (!*q) { *q = 1; c->nsoft++; }
+        }
+}
+/* the soft block nearest to the pointer (the middle of the screen before the pointer has moved), or -1 */
+static int rfb_soft_next(const rfb_server *s, const rfb_cl *c) {
+    int i, n = c->soft_w * c->soft_h, best = -1, px = c->mx < 0 ? s->w / 2 : c->mx, py = c->mx < 0 ? s->h / 2 : c->my;
+    long bd = 0;
+    for (i = 0; i < n; i++) if (c->soft[i]) {
+        long dx = (i % c->soft_w) * RFB_PROG_BW + RFB_PROG_BW / 2 - px, dy = (i / c->soft_w) * RFB_PROG_BH + RFB_PROG_BH / 2 - py, d = dx * dx + dy * dy;
+        if (best < 0 || d < bd) { best = i; bd = d; }
+    }
+    return best;
+}
+/* one rectangle at full sharpness, as whichever of the plain encoding and JPEG is clearly smaller */
+static void rfb_enc_sharp(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
+    long at = rfb_built(c), plain, jp;
+    if (rfb_photo(s, x, y, w, h)) { s->stat.rects++; if (rfb_enc_tightjpeg(s, c, x, y, w, h)) return; s->stat.rects--; }
+    s->stat.rects++;
+    if (c->enc == RFB_ENC_HEXTILE) rfb_enc_hextile(s, c, x, y, w, h);
+    else if (c->enc == RFB_ENC_RRE) rfb_enc_rre(s, c, x, y, w, h);
+    else rfb_enc_raw(s, c, x, y, w, h);
+    plain = rfb_built(c) - at;
+    if (plain < 2000 || c->state == RFB_ST_DEAD) return;
+    if (!rfb_enc_tightjpeg(s, c, x, y, w, h)) return;
+    jp = rfb_built(c) - at - plain;
+    if (jp * 10 >= plain * 7) { rfb_cut_back(c, at + plain); return; }
+    if (c->state == RFB_ST_DEAD) return;
+    { unsigned char *b = (c->web ? c->st : c->out) + at; memmove(b, b + plain, (size_t)jp); }
+    rfb_cut_back(c, at + jp);
+}
+/* everything in the rectangle now, small: averaged down so that it fits the budget, to be sharpened later */
+static void rfb_enc_soft(rfb_server *s, rfb_cl *c, int x, int y, int w, int h) {
+    long area = (long)w * h, left = c->prog;
+    int div = area / 10 <= left ? 1 : area / 32 <= left ? 2 : area / 100 <= left ? 3 : 4;
+    s->stat.rects++;
+    if (rfb_enc_jpeg_div(s, c, x, y, w, h, div, div == 1 ? 40 : 45)) { rfb_soft_mark(c, x, y, w, h); return; }
+    s->stat.rects--;
+    rfb_enc_rect(s, c, x, y, w, h);
+}
+static int rfb_update_prog(rfb_server *s, rfb_cl *c, int rx, int ry, int rw, int rh) {
+    long base = rfb_built(c), start; int n, i, nr = 0, full = !c->incr || c->seen == 0; rfb_rect bb; unsigned char *hd;
+    if (rfb_soft_fit(s, c) < 0) { c->prog = 0; return -1; }
+    n = full ? 0 : rfb_collect(s, c->seen, rx, ry, rw, rh, &bb);
+    if (!full && n == 0 && c->nsoft == 0) { c->seen = s->serial; return 0; }
+    rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, 0);
+    start = rfb_built(c);
+    if (full) { rfb_enc_soft(s, c, rx, ry, rw, rh); nr = 1; }
+    else if (n != 0) {
+        long area = 0;
+        for (i = 0; i < n; i++) area += (long)rfb_rects[i].w * rfb_rects[i].h;
+        if (n > 0 && n < 2000 && area / 40 <= c->prog)          /* could fit: encode sharply, and take it back if it does not */
+            for (i = 0; i < n && rfb_built(c) - start <= c->prog + c->prog / 2; i++, nr++)
+                rfb_enc_sharp(s, c, rfb_rects[i].x, rfb_rects[i].y, rfb_rects[i].w, rfb_rects[i].h);
+        if (n < 0 || nr < n) { rfb_cut_back(c, start); rfb_enc_soft(s, c, bb.x, bb.y, bb.w, bb.h); nr = 1; }
+    }
+    while (c->nsoft > 0 && !full && c->state != RFB_ST_DEAD && rfb_built(c) - start < c->prog && nr < 60000) {
+        int b = rfb_soft_next(s, c), x, y, w, h;
+        if (b < 0) { c->nsoft = 0; break; }
+        x = (b % c->soft_w) * RFB_PROG_BW; y = (b / c->soft_w) * RFB_PROG_BH;
+        w = s->w - x < RFB_PROG_BW ? s->w - x : RFB_PROG_BW; h = s->h - y < RFB_PROG_BH ? s->h - y : RFB_PROG_BH;
+        rfb_enc_sharp(s, c, x, y, w, h); nr++;
+        c->soft[b] = 0; c->nsoft--;
+    }
+    if (c->state == RFB_ST_DEAD) return 1;
+    hd = (c->web ? c->st : c->out) + base;
+    hd[2] = (unsigned char)(nr >> 8); hd[3] = (unsigned char)nr;
+    rfb_commit(c);
+    c->seen = s->serial; c->want = 0;
+    s->stat.updates++;
+    return 1;
+}
+
 /* Send one update if the client has a request and there is something to send. 1 sent, 0 not. */
 static int rfb_update(rfb_server *s, rfb_cl *c) {
     int n, i, rx = c->rx, ry = c->ry, rw = c->rw, rh = c->rh, resize;
@@ -665,7 +776,8 @@ static int rfb_update(rfb_server *s, rfb_cl *c) {
         rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, 2);
         rfb_rect_head(c, 0, 0, s->w, s->h, RFB_ENC_DESKTOPSIZE);
         c->cw = s->w; c->chh = s->h;
-        rfb_enc_rect(s, c, 0, 0, s->w, s->h);
+        if (c->prog && c->tight && rfb_soft_fit(s, c) == 0) rfb_enc_soft(s, c, 0, 0, s->w, s->h);
+        else rfb_enc_rect(s, c, 0, 0, s->w, s->h);
         rfb_commit(c);
         c->seen = s->serial;
         c->want = 0;
@@ -678,6 +790,7 @@ static int rfb_update(rfb_server *s, rfb_cl *c) {
     if (rx + rw > c->cw) rw = c->cw - rx;
     if (ry + rh > c->chh) rh = c->chh - ry;
     if (rw <= 0 || rh <= 0) { if (!c->incr) { rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, 0); rfb_commit(c); c->want = 0; } return 0; }
+    if (c->prog && c->tight) { n = rfb_update_prog(s, c, rx, ry, rw, rh); if (n >= 0) return n; }
     if (!c->incr) {
         rfb_u8(c, 0); rfb_u8(c, 0); rfb_u16(c, 1);
         rfb_enc_rect(s, c, rx, ry, rw, rh);
@@ -723,7 +836,7 @@ static void rfb_server_init(rfb_server *s, rfb_cl *c) {
     rfb_u32(c, (unsigned)n);
     rfb_put(c, s->name, n);
     rfb_commit(c);
-    c->seen = 0;
+    c->seen = 0; c->mx = c->my = -1;
 }
 
 static void rfb_consume(rfb_cl *c, long n) {
@@ -829,13 +942,14 @@ static int rfb_parse(rfb_server *s, rfb_cl *c) {
             if (n < 4 + 4 * cnt) return 0;
             c->enc = RFB_ENC_RAW;
             c->desk_ok = 0;
-            c->tight = 0; c->jq = 0; c->lossy = 0;
+            c->tight = 0; c->jq = 0; c->lossy = 0; c->prog = 0;
             for (i = 0; i < cnt; i++) {
                 const unsigned char *q = p + 4 + 4 * i;
                 int e = (int)(((unsigned)q[0] << 24) | ((unsigned)q[1] << 16) | ((unsigned)q[2] << 8) | q[3]);
                 if (e == RFB_ENC_DESKTOPSIZE) c->desk_ok = 1;
                 else if (e == RFB_ENC_TIGHT) c->tight = 1;
                 else if (e == RFB_ENC_CXLOSSY) c->lossy = 1;
+                else if ((e & ~0xffff) == RFB_ENC_CXPROG) c->prog = (long)((e & 0xffff) ? (e & 0xffff) : 1) * 1024;
                 else if (e >= -32 && e <= -23) { static const unsigned char jq[10] = { 15, 29, 41, 42, 62, 77, 79, 86, 92, 100 }; c->jq = jq[e + 32]; }
                 else if (c->enc == RFB_ENC_RAW && (e == RFB_ENC_HEXTILE || e == RFB_ENC_RRE)) {
                     /* first supported in the client's order wins; Raw is the floor */
@@ -874,7 +988,7 @@ static int rfb_parse(rfb_server *s, rfb_cl *c) {
             if (s->w > 0 && x >= s->w) x = s->w - 1;
             if (s->h > 0 && y >= s->h) y = s->h - 1;
             if (!s->view_only && s->ops.pointer) s->ops.pointer(s->ops.ctx, x, y, b);
-            s->stat.pointers++;
+            s->stat.pointers++; c->mx = x; c->my = y;
             c->lastbtn = b;
             rfb_consume(c, 6);
             break;
@@ -1058,7 +1172,7 @@ static int rfb_ws_decode(rfb_cl *c) {
 
 static void rfb_drop(rfb_server *s, rfb_cl *c) {
     if (c->fd >= 0) sy_close(c->fd);
-    mm_free(c->in); mm_free(c->raw); mm_free(c->out); mm_free(c->st);
+    mm_free(c->in); mm_free(c->raw); mm_free(c->out); mm_free(c->st); mm_free(c->soft);
     memset(c, 0, sizeof *c);
     c->fd = -1;
     c->state = 0;

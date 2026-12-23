@@ -52,3 +52,12 @@ WebSocket from a page whose Origin differs from its Host.
   bpp (both byte orders), 16 bpp and 8 bpp formats, RGBA and BGRX sources, random changes, resize,
   held requests, input, clipboard, bell, VNC auth (3.3/3.7/3.8), and the HTTP/WebSocket front.
 - `cx pkgs/rfb/check-vncauth.cx --`: DES known answers (NBS tables), round trips, VNC auth vectors.
+
+## Progressive pictures (slow or distant links)
+
+A client that lists the private pseudo-encoding `0x43590000 | KB` (KB = how much one update may carry, 1..4095) gets a
+large change at once as one small JPEG stretched over the whole area, then sharp blocks, those nearest the pointer first,
+within the budget per update. A change that fits the budget is sent sharp straight away. New changes always go before
+sharpening. The viewer page asks for it by default and adapts the budget to the link; `?prog=0` turns it off.
+
+When the connection never came up, the page asks `GET why` next to the page and shows that text, if the server has one.
