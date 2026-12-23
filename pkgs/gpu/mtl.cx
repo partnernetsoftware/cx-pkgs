@@ -55,7 +55,17 @@ typedef struct gm_job {
     int nbuf;                       /* gm_submit_n: the buffers, in binding order */
     void *nb[GM_MAX_BUF], *nmap[GM_MAX_BUF];
     long nlen[GM_MAX_BUF];
+    int lent;                       /* gm_submit_m: the buffers belong to gm_mem, not to the job */
 } gm_job;
+
+/* Memory the device and the program both read and write in place (shared storage). `map` is
+   valid until gm_mem_free; the program must leave the memory alone while a job that uses it
+   is running. */
+typedef struct gm_mem {
+    void *buf;
+    void *map;
+    long nbytes;
+} gm_mem;
 
 typedef long (*gm_fn8)(gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64);
 typedef long (*gm_fn12)(gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64, gm_u64,
@@ -195,7 +205,9 @@ const char *gm_error(const gm_ctx *c) { return c ? c->err : ""; }
 
 static void gm_job_free(gm_ctx *c, gm_job *j) {
     int i;
-    for (i = 0; i < GM_MAX_BUF; i = i + 1) gm_release(c, j->nb[i]);
+    for (i = 0; i < GM_MAX_BUF; i = i + 1) {
+        if (!j->lent) gm_release(c, j->nb[i]);
+    }
     gm_release(c, j->cb);
     gm_release(c, j->pso);
     gm_release(c, j->buf);
@@ -353,6 +365,61 @@ int gm_submit_n(gm_ctx *c, const char *msl, void *const *data, const long *nbyte
     return 0;
 }
 
+/* nbytes of zeroed memory shared with the device. 0 or -errno. */
+int gm_mem_new(gm_ctx *c, long nbytes, gm_mem *m) {
+    void *pool;
+    if (!c || !c->dev || nbytes < 1 || !m) return -EINVAL;
+    memset(m, 0, sizeof(*m));
+    pool = gm_pool_push(c);
+    m->buf = gm_send(c, c->dev, "newBufferWithLength:options:", (gm_u64)nbytes, 0, 0, 0);    /* shared storage */
+    m->map = m->buf ? gm_send(c, m->buf, "contents", 0, 0, 0, 0) : 0;
+    gm_pool_pop(c, pool);
+    if (!m->buf || !m->map) { gm_release(c, m->buf); memset(m, 0, sizeof(*m)); return -ENOMEM; }
+    m->nbytes = nbytes;
+    return 0;
+}
+
+void gm_mem_free(gm_ctx *c, gm_mem *m) {
+    if (!c || !m) return;
+    gm_release(c, m->buf);
+    memset(m, 0, sizeof(*m));
+}
+
+/* gm_submit_n over gm_mem: nothing is copied in, and gm_finish_m copies nothing back. */
+int gm_submit_m(gm_ctx *c, const char *msl, const gm_mem *const *mem, int nbuf, const void *block,
+                long block_bytes, int block_index, unsigned int count, gm_job *j) {
+    void *pool, *cb, *enc;
+    int rc, b;
+    if (!c || !c->dev || !msl || !mem || nbuf < 0 || nbuf > GM_MAX_BUF || !block || block_bytes < 1 ||
+        block_index < nbuf || count < 1 || !j) return -EINVAL;
+    for (b = 0; b < nbuf; b = b + 1) {
+        if (!mem[b] || !mem[b]->buf) return -EINVAL;
+    }
+    memset(j, 0, sizeof(*j));
+    c->err[0] = 0;
+    pool = gm_pool_push(c);
+    rc = gm_job_pipeline_kept(c, j, msl);
+    if (!rc) {
+        j->lent = 1;
+        cb = gm_send(c, c->queue, "commandBuffer", 0, 0, 0, 0);
+        enc = gm_send(c, cb, "computeCommandEncoder", 0, 0, 0, 0);
+        if (!cb || !enc) rc = -ENOMEM;
+        else {
+            gm_send(c, enc, "setComputePipelineState:", GM_P(j->pso), 0, 0, 0);
+            for (b = 0; b < nbuf; b = b + 1) gm_send(c, enc, "setBuffer:offset:atIndex:", GM_P(mem[b]->buf), 0, (gm_u64)b, 0);
+            gm_send(c, enc, "setBytes:length:atIndex:", GM_P(block), (gm_u64)block_bytes, (gm_u64)block_index, 0);
+            gm_dispatch(c, enc, ((gm_u64)count + GM_LOCAL - 1) / GM_LOCAL);
+            gm_send(c, enc, "endEncoding", 0, 0, 0, 0);
+            j->cb = gm_send(c, cb, "retain", 0, 0, 0, 0);
+            gm_send(c, cb, "commit", 0, 0, 0, 0);
+        }
+    }
+    gm_pool_pop(c, pool);
+    if (rc) { gm_job_free(c, j); return rc; }
+    j->live = 1;
+    return 0;
+}
+
 /* MTLCommandBufferStatus: 4 completed, 5 error, lower values still on their way */
 static int gm_status(gm_ctx *c, gm_job *j) {
     long s = (long)gm_send(c, j->cb, "status", 0, 0, 0, 0);
@@ -411,6 +478,17 @@ int gm_finish_n(gm_ctx *c, gm_job *j, void *const *out) {
             if (out[b] && j->nlen[b] > 0) memcpy(out[b], j->nmap[b], (size_t)j->nlen[b]);
         }
     }
+    gm_job_free(c, j);
+    if (r == 1) return 0;
+    return r < 0 ? r : -EIO;
+}
+
+/* gm_submit_m's finish: waits and releases the job; the results are in the memory already. */
+int gm_finish_m(gm_ctx *c, gm_job *j) {
+    int r;
+    if (!c || !c->dev || !j || !j->live || !j->lent) return -EINVAL;
+    gm_send(c, j->cb, "waitUntilCompleted", 0, 0, 0, 0);
+    r = gm_status(c, j);
     gm_job_free(c, j);
     if (r == 1) return 0;
     return r < 0 ? r : -EIO;

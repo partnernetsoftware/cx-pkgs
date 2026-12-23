@@ -91,8 +91,12 @@ is closed, and `_sopen` takes `_SH_DENYRW`, `_SH_DENYWR`, `_SH_DENYRD` or `_SH_D
 as the last name of a path is the null device in any directory; `nul.txt`, `CON`, `COM1`,
 `AUX` and `LPT1.log` inside a directory are ordinary files, as on current Windows.
 `pkgs/win/check-dev-crt.cx` holds both sets of values as measured on Windows Server 2025 and
-on Windows 11 arm64. Not done: the image files of loaded DLLs are not held, and `fopen`'s
-sharing was not measured separately from `_open`'s.
+on Windows 11 arm64. The image file of a loaded module is held like the
+program's own until `FreeLibrary` unloads it: it can be read and renamed, an open for writing
+gives `ERROR_SHARING_VIOLATION` and a delete `ERROR_ACCESS_DENIED`. A program image can be
+loaded as a library; it is mapped and its entry point is not called. `fopen` shares like
+`_open` in every mode (measured: `pkgs/win/check-held-files.cx`). `CopyFile` refuses a
+read-only target and one that is open.
 
 `--env clean` passes no host variable at all: the program starts with the variables every
 Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use it when the
