@@ -110,7 +110,38 @@ typedef struct {
     int peer_eof;
     int close_sent;
     long clock_offset_sec;
+    void *replay;          /* non-NULL while a px_chain_dial_t runs this stream's handshake */
 } px_up_stream_t;
+
+/* A chain dial that never blocks: see px_chain_dial_start. */
+enum {
+    PX_CHAIN_DIAL_RX_CAP = 8192,
+    PX_CHAIN_DIAL_TX_CAP = 4096,
+    PXC_PENDING = -11500   /* inside this file only: the hop has not sent enough yet */
+};
+
+typedef struct px_chain_dial {
+    const px_chain_t *chain;   /* &own, or 0 for a direct dial */
+    px_chain_t own;            /* the dial's copy: the caller's chain may be freed while it waits (a reload) */
+    char host[256];
+    int port;
+    int fd;
+    int gen;               /* counts descriptors: it changes when the next address is tried */
+    int phase;             /* 1 connecting, 2 hop handshakes, 3 last bytes going out, 4 done */
+    int whole;             /* 1: the hop handshakes run in steps too; 0: the dial ends with the connect */
+    int nodelay, keepalive;/* for the descriptor once it is connected */
+    sy_addr_t addrs[8];
+    int naddrs, ai;
+    long timeout_ms, end_ms;
+    long clock_offset_sec;
+    /* everything the hops have sent so far, and how far the current pass has read it */
+    unsigned char rx[PX_CHAIN_DIAL_RX_CAP];
+    long rx_len, rx_pos;
+    /* bytes accepted from the handshake code and not yet written */
+    unsigned char tx[PX_CHAIN_DIAL_TX_CAP];
+    long tx_off, tx_len;
+    long tx_done, tx_pos;  /* bytes accepted in all passes / in the current pass */
+} px_chain_dial_t;
 
 void px_chain_init(px_chain_t *c) {
     if (!c) return;
@@ -996,8 +1027,59 @@ static int pxc_stream_flush_tx_sync(px_up_stream_t *st, long end_ms) {
     return 0;
 }
 
+/* The two calls below serve a handshake that is run again from its start each time the hop has
+ * sent more (px_chain_dial_step). What a pass sends is compared by position with what earlier
+ * passes sent, so every byte goes out once; what it reads comes from the bytes kept so far, and
+ * only as many more are taken from the socket as the handshake asks for, so nothing that follows
+ * the handshake is swallowed. */
+static int pxc_replay_flush(px_chain_dial_t *d) {
+    while (d->tx_len > 0) {
+        long w = sy_send(d->fd, d->tx + d->tx_off, d->tx_len);
+        if (w > 0) { d->tx_off += w; d->tx_len -= w; continue; }
+        if (w == -EAGAIN || w == -EWOULDBLOCK || w == -EINTR) return 0;
+        return w < 0 ? (int)w : -EPIPE;
+    }
+    d->tx_off = 0;
+    return 0;
+}
+
+static int pxc_replay_send(px_chain_dial_t *d, const unsigned char *buf, long n) {
+    long skip = d->tx_done - d->tx_pos;
+    if (skip < 0) skip = 0;
+    if (skip > n) skip = n;
+    d->tx_pos += n;
+    buf += skip;
+    n -= skip;
+    if (n <= 0) return 0;
+    if (d->tx_off > 0) {
+        if (d->tx_len > 0) mm_move(d->tx, PX_CHAIN_DIAL_TX_CAP, d->tx + d->tx_off, d->tx_len);
+        d->tx_off = 0;
+    }
+    if (d->tx_len + n > PX_CHAIN_DIAL_TX_CAP) return -ENOBUFS;
+    mm_copy(d->tx + d->tx_len, PX_CHAIN_DIAL_TX_CAP - d->tx_len, buf, n);
+    d->tx_len += n;
+    d->tx_done += n;
+    return pxc_replay_flush(d);
+}
+
+static int pxc_replay_recv(px_chain_dial_t *d, unsigned char *buf, long n) {
+    while (d->rx_len - d->rx_pos < n) {
+        long need = n - (d->rx_len - d->rx_pos), r;
+        if (d->rx_len + need > PX_CHAIN_DIAL_RX_CAP) return -ENOBUFS;
+        r = sy_recv(d->fd, d->rx + d->rx_len, need);
+        if (r > 0) { d->rx_len += r; continue; }
+        if (r == 0) return -ECONNRESET;
+        if (r == -EAGAIN || r == -EWOULDBLOCK || r == -EINTR) return PXC_PENDING;
+        return (int)r;
+    }
+    mm_copy(buf, n, d->rx + d->rx_pos, n);
+    d->rx_pos += n;
+    return 0;
+}
+
 static int pxc_stream_send_all(px_up_stream_t *st, const unsigned char *buf, long n, long end_ms) {
     long off = 0;
+    if (st->replay) return pxc_replay_send((px_chain_dial_t *)st->replay, buf, n);
     if (st->nlayers == 0) return pxc_fd_send_all(st->fd, buf, n, end_ms);
     while (off < n) {
         long c = px_stream_encode(st, buf + off, n - off);
@@ -1017,6 +1099,7 @@ static int pxc_stream_send_all(px_up_stream_t *st, const unsigned char *buf, lon
 
 static int pxc_stream_recv_exact(px_up_stream_t *st, unsigned char *buf, long n, long end_ms) {
     long got = 0;
+    if (st->replay) return pxc_replay_recv((px_chain_dial_t *)st->replay, buf, n);
     if (st->nlayers == 0) {
         while (got < n) {
             long rem = pxc_rem_ms(end_ms), r;
@@ -1709,7 +1792,7 @@ static int pxc_hop_ssh(px_up_stream_t *st, const px_url_t *hop,
 static int pxc_dial(const px_chain_t *c, const char *dst_host, int dst_port,
                     long timeout_ms, int nodelay, int keepalive,
                     log_logger_t *logger, const px_tls_test_hooks_t *hooks,
-                    long clock_offset_sec, int last_udp,
+                    long clock_offset_sec, int last_udp, int first_fd,
                     int *fd_out, px_up_stream_t **stream_out,
                     char *err_buf, long err_cap) {
     long end_ms;
@@ -1778,8 +1861,10 @@ static int pxc_dial(const px_chain_t *c, const char *dst_host, int dst_port,
             return -ENOMEM;
         }
     } else {
-        fd = px_tcp_dial_nb(c->hops[0].host, c->hops[0].port, pxc_rem_ms(end_ms),
-                            c->hops[0].nodelay, c->hops[0].keepalive);
+        /* FIRST_FD: the first hop is connected already (px_chain_dial_take_stream); ours from here */
+        fd = first_fd >= 0 ? first_fd
+                           : px_tcp_dial_nb(c->hops[0].host, c->hops[0].port, pxc_rem_ms(end_ms),
+                                            c->hops[0].nodelay, c->hops[0].keepalive);
         if (fd < 0) return fd;
         st = px_stream_new(fd);
         if (!st) { sy_close(fd); return -ENOMEM; }
@@ -1863,7 +1948,249 @@ int px_chain_dial_stream_ex(const px_chain_t *c, const char *dst_host, int dst_p
                             int *fd_out, px_up_stream_t **stream_out,
                             char *err_buf, long err_cap) {
     return pxc_dial(c, dst_host, dst_port, timeout_ms, nodelay, keepalive, logger, hooks,
-                    clock_offset_sec, 0, fd_out, stream_out, err_buf, err_cap);
+                    clock_offset_sec, 0, -1, fd_out, stream_out, err_buf, err_cap);
+}
+
+/* ---- A chain dial that never blocks ----
+ *
+ * px_chain_dial_stream_ex connects and runs every hop's handshake before it returns, so a hop that
+ * accepts and then says nothing holds its caller for the whole timeout. A server that has other
+ * connections to serve uses the calls below instead:
+ *
+ *     px_chain_dial_start(chain, host, port, timeout_ms, offset, &d);   // or px_chain_dial_start_direct
+ *     for (;;) {
+ *         rc = px_chain_dial_step(d, now);      // 1 done, 0 not yet, <0 failed
+ *         if (rc) break;
+ *         ... wait until px_chain_dial_fd(d) shows px_chain_dial_events(d), or until
+ *             px_chain_dial_deadline_ms(d); px_chain_dial_gen(d) changes when the descriptor does
+ *     }
+ *     px_chain_dial_take_stream(d, ..., &fd, &st);   // after 1
+ *     px_chain_dial_free(d);
+ *
+ * The TCP connect to the first hop (or, without a chain, to the target) never blocks, for every
+ * chain that px_chain_dial_can_connect accepts: a hop that is down or drops packets costs the
+ * caller nothing.
+ *
+ * The hop handshakes run in steps as well when px_chain_dial_can_wait says so. The connect and the
+ * handshakes then each get TIMEOUT_MS of their own. The handshake code is the same as the blocking
+ * dial's: it is run again from its first byte whenever the hop has sent more, with the earlier
+ * bytes kept, which is right for handshakes whose requests depend only on the configuration and
+ * on the hop's answers. Hops that add a layer or draw random numbers (TLS, WS, mux, HTTP/2, SS,
+ * VMess, SSH ...) are not of that kind: for such a chain px_chain_dial_step is done after the
+ * connect, and px_chain_dial_take_stream runs the handshakes as the blocking dial does, so a hop
+ * that accepts and then stays silent still holds the caller, for TIMEOUT_MS at most.
+ *
+ * A hop given by name is resolved with the blocking system resolver in px_chain_dial_start. */
+
+/* 1 when the handshakes of every hop of C can run in steps. The list is by name: a listener or a
+ * handler that is not named here blocks until someone has checked that its handshake may be run
+ * again and adds it. */
+int px_chain_dial_can_wait(const px_chain_t *c) {
+    int i;
+    if (!c || c->nhops <= 0) return 0;
+    for (i = 0; i < c->nhops; i++) {
+        const px_url_t *hop = &c->hops[i];
+        int listener_ok = 0, handler_ok = 0;
+        switch (hop->listener) {
+        case PX_L_TCP: listener_ok = 1; break;      /* no layer of its own */
+        default: break;
+        }
+        switch (hop->handler) {
+        case PX_H_SOCKS5:
+        case PX_H_SOCKS4:
+        case PX_H_HTTP: handler_ok = 1; break;      /* requests fixed by configuration and answers */
+        default: break;
+        }
+        if (!listener_ok || !handler_ok) return 0;
+    }
+    return 1;
+}
+
+/* 1 when the connect to the first hop of C can be waited for (every chain whose first hop is
+ * reached over TCP; KCP starts on UDP and has no connect). */
+int px_chain_dial_can_connect(const px_chain_t *c) {
+    if (!c || c->nhops <= 0) return 0;
+    return c->hops[0].listener != PX_L_KCP;
+}
+
+static int pxc_dial_connect_next(px_chain_dial_t *d, long now_ms) {
+    int rc = -EHOSTUNREACH;
+    while (d->ai < d->naddrs) {
+        int inprog = 0;
+        int fd = px_tcp_connect_start_nb(&d->addrs[d->ai], &inprog);
+        d->ai += 1;
+        if (fd < 0) { rc = fd; continue; }
+        d->fd = fd;
+        d->gen += 1;
+        d->phase = 1;
+        d->end_ms = now_ms + d->timeout_ms;
+        return 0;
+    }
+    return rc;
+}
+
+int px_chain_dial_start(const px_chain_t *c, const char *dst_host, int dst_port, long timeout_ms,
+                        long clock_offset_sec, px_chain_dial_t **out) {
+    px_chain_dial_t *d;
+    long hl;
+    int rc;
+    if (!out) return -EINVAL;
+    *out = 0;
+    if (!px_chain_dial_can_connect(c)) return -EAFNOSUPPORT;
+    if (!dst_host || !dst_host[0] || dst_port < 1 || dst_port > 65535) return -EINVAL;
+    hl = tx_len(dst_host, 256);
+    if (hl > 255) return -ENAMETOOLONG;
+    d = (px_chain_dial_t *)mm_zalloc((long)sizeof(px_chain_dial_t));
+    if (!d) return -ENOMEM;
+    d->own = *c;
+    d->chain = &d->own;
+    d->whole = px_chain_dial_can_wait(c);
+    d->nodelay = c->hops[0].nodelay;
+    d->keepalive = c->hops[0].keepalive;
+    mm_copy(d->host, (long)sizeof d->host, dst_host, hl);
+    d->host[hl] = 0;
+    d->port = dst_port;
+    d->fd = -1;
+    d->timeout_ms = timeout_ms > 0 ? timeout_ms : 10000;
+    d->clock_offset_sec = clock_offset_sec;
+    if (sy_addr_parse(&d->addrs[0], c->hops[0].host, c->hops[0].port) == 0) {
+        d->naddrs = 1;
+    } else {
+        d->naddrs = sy_resolve(c->hops[0].host, c->hops[0].port, 0, d->addrs, 8);
+        if (d->naddrs <= 0) { rc = d->naddrs < 0 ? d->naddrs : -EHOSTUNREACH; mm_free(d); return rc; }
+    }
+    rc = pxc_dial_connect_next(d, sy_now_ms());
+    if (rc < 0) { mm_free(d); return rc; }
+    *out = d;
+    return 0;
+}
+
+/* The same without a chain: connect to the first of ADDRS[0..N) that answers (N <= 8), each with
+ * TIMEOUT_MS of its own. px_chain_dial_addr tells which one it was. */
+int px_chain_dial_start_direct(const sy_addr_t *addrs, int n, long timeout_ms, int nodelay, int keepalive,
+                               px_chain_dial_t **out) {
+    px_chain_dial_t *d;
+    int i, rc;
+    if (!out) return -EINVAL;
+    *out = 0;
+    if (!addrs || n <= 0 || n > 8) return -EINVAL;
+    d = (px_chain_dial_t *)mm_zalloc((long)sizeof(px_chain_dial_t));
+    if (!d) return -ENOMEM;
+    d->nodelay = nodelay;
+    d->keepalive = keepalive;
+    d->fd = -1;
+    d->timeout_ms = timeout_ms > 0 ? timeout_ms : 10000;
+    for (i = 0; i < n; i++) d->addrs[i] = addrs[i];
+    d->naddrs = n;
+    rc = pxc_dial_connect_next(d, sy_now_ms());
+    if (rc < 0) { mm_free(d); return rc; }
+    *out = d;
+    return 0;
+}
+
+/* The address the descriptor is connecting or connected to. */
+const sy_addr_t *px_chain_dial_addr(const px_chain_dial_t *d) {
+    return (d && d->ai > 0) ? &d->addrs[d->ai - 1] : 0;
+}
+
+int px_chain_dial_fd(const px_chain_dial_t *d) { return d ? d->fd : -1; }
+int px_chain_dial_gen(const px_chain_dial_t *d) { return d ? d->gen : 0; }
+long px_chain_dial_deadline_ms(const px_chain_dial_t *d) { return d ? d->end_ms : 0; }
+
+int px_chain_dial_events(const px_chain_dial_t *d) {
+    if (!d || d->fd < 0) return 0;
+    if (d->phase == 1) return PX_EV_WRITE;
+    return (d->phase == 2 ? PX_EV_READ : 0) | (d->tx_len > 0 ? PX_EV_WRITE : 0);
+}
+
+static int pxc_hop_plain(px_up_stream_t *st, const px_url_t *hop, const char *nhost, int nport, long end_ms) {
+    if (hop->handler == PX_H_SOCKS5) return pxc_hop_socks5(st, hop, nhost, nport, end_ms);
+    if (hop->handler == PX_H_HTTP) return pxc_hop_http(st, hop, nhost, nport, end_ms);
+    if (hop->handler == PX_H_SOCKS4) return pxc_hop_socks4(st, hop, nhost, nport, end_ms);
+    return -EAFNOSUPPORT;
+}
+
+int px_chain_dial_step(px_chain_dial_t *d, long now_ms) {
+    int rc, i;
+    if (!d || d->fd < 0) return -EINVAL;
+    if (d->phase == 4) return 1;
+    if (d->phase == 1) {
+        sy_pollfd_t p;
+        p.fd = d->fd; p.events = SY_POLLOUT; p.revents = 0;
+        if (sy_poll(&p, 1, 0) > 0 && p.revents) rc = px_tcp_connect_check(d->fd);
+        else if (now_ms >= d->end_ms) rc = -ETIMEDOUT;
+        else return 0;
+        if (rc < 0) {
+            /* this address did not answer: the next one, each with the connect time of its own */
+            sy_close(d->fd);
+            d->fd = -1;
+            if (pxc_dial_connect_next(d, now_ms) < 0) return rc;
+            return 0;
+        }
+        if (d->nodelay) sy_sockopt_set(d->fd, SY_SO_NODELAY, 1);
+        if (d->keepalive) sy_sockopt_set(d->fd, SY_SO_KEEPALIVE, 1);
+        if (!d->whole) { d->phase = 4; return 1; }
+        d->phase = 2;
+        d->end_ms = now_ms + d->timeout_ms;
+    }
+    rc = pxc_replay_flush(d);
+    if (rc < 0) return rc;
+    if (d->phase == 2) {
+        px_up_stream_t *st = px_stream_new(d->fd);
+        if (!st) return -ENOMEM;
+        st->replay = d;
+        st->clock_offset_sec = d->clock_offset_sec;
+        d->rx_pos = 0;
+        d->tx_pos = 0;
+        rc = 0;
+        for (i = 0; i < d->chain->nhops && rc == 0; i++) {
+            const char *nhost = (i + 1 < d->chain->nhops) ? d->chain->hops[i + 1].host : d->host;
+            int nport = (i + 1 < d->chain->nhops) ? d->chain->hops[i + 1].port : d->port;
+            rc = pxc_hop_plain(st, &d->chain->hops[i], nhost, nport, d->end_ms);
+        }
+        px_stream_free(st, 0);
+        if (rc == PXC_PENDING) return now_ms >= d->end_ms ? -ETIMEDOUT : 0;
+        if (rc < 0) return rc;
+        d->phase = 3;
+    }
+    if (d->tx_len > 0) return now_ms >= d->end_ms ? -ETIMEDOUT : 0;
+    d->phase = 4;
+    return 1;
+}
+
+/* The connected descriptor, non-blocking, once px_chain_dial_step returned 1; it is the caller's
+ * from then on. Only for a direct dial or a chain that px_chain_dial_can_wait accepts: the hops of
+ * any other chain have not been spoken to yet, see px_chain_dial_take_stream. */
+int px_chain_dial_take_fd(px_chain_dial_t *d) {
+    int fd;
+    if (!d || d->phase != 4) return -EINVAL;
+    if (d->chain && !d->whole) return -EAFNOSUPPORT;
+    fd = d->fd;
+    d->fd = -1;
+    return fd;
+}
+
+/* What the dial has made, once px_chain_dial_step returned 1: the descriptor in *FD_OUT and, for a
+ * chain with layers, its stream in *STREAM_OUT (else 0). For a chain that px_chain_dial_can_wait
+ * does not accept, the hop handshakes run here and block for the dial's timeout at most.
+ * 0, or <0 with everything closed. LOGGER, HOOKS, ERR_BUF as px_chain_dial_stream_ex. */
+int px_chain_dial_take_stream(px_chain_dial_t *d, log_logger_t *logger, const px_tls_test_hooks_t *hooks,
+                              int *fd_out, px_up_stream_t **stream_out, char *err_buf, long err_cap) {
+    int fd;
+    if (!d || d->phase != 4 || !fd_out || !stream_out) return -EINVAL;
+    *fd_out = -1;
+    *stream_out = 0;
+    fd = d->fd;
+    d->fd = -1;
+    if (!d->chain || d->whole) { *fd_out = fd; return 0; }
+    return pxc_dial(d->chain, d->host, d->port, d->timeout_ms, 0, 0, logger, hooks, d->clock_offset_sec,
+                    0, fd, fd_out, stream_out, err_buf, err_cap);
+}
+
+void px_chain_dial_free(px_chain_dial_t *d) {
+    if (!d) return;
+    if (d->fd >= 0) sy_close(d->fd);
+    mm_free(d);
 }
 
 /* Dial chain C whose last hop is trojan or vless with the UDP command toward DST (the first
@@ -1872,7 +2199,7 @@ int px_chain_dial_udp_stream(const px_chain_t *c, const char *dst_host, int dst_
                              long timeout_ms, log_logger_t *logger, const px_tls_test_hooks_t *hooks,
                              long clock_offset_sec, int *fd_out, px_up_stream_t **stream_out) {
     return pxc_dial(c, dst_host, dst_port, timeout_ms, 1, 1, logger, hooks,
-                    clock_offset_sec, 1, fd_out, stream_out, 0, 0);
+                    clock_offset_sec, 1, -1, fd_out, stream_out, 0, 0);
 }
 
 int px_chain_dial_stream(const px_chain_t *c, const char *dst_host, int dst_port,

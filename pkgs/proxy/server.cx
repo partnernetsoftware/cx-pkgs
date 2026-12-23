@@ -65,6 +65,7 @@
 enum {
     PX_SRV_MAX_CONNS = 28,
     PX_SRV_BUF_CAP   = 32768,
+    PXS_WAIT_HDR_ROOM = 2048,   /* see pxs_c2u_space */
     PX_SRV_HDR_CAP   = 16896
 };
 
@@ -110,7 +111,8 @@ enum {
     PX_ST_S5_UDP_CTRL,
     PX_ST_API_HTTP,
     PX_ST_METRICS_HTTP,
-    PX_ST_DRAIN_CLOSE
+    PX_ST_DRAIN_CLOSE,
+    PX_ST_CHAIN_WAIT     /* the upstream chain is being dialed (c->up_dial); see pxs_chain_wait_step */
 };
 
 enum {
@@ -181,6 +183,8 @@ typedef struct {
     int svc_idx;
     int cli_fd;
     int up_fd;
+    px_chain_dial_t *up_dial;   /* non-NULL only in PX_ST_CHAIN_WAIT; it owns up_fd until it is done */
+    int up_dial_direct;         /* that dial goes to the target itself, not through a chain */
     px_tls_srv *tls_srv;        /* non-NULL only while PX_ST_TLS_HS is in progress */
     px_ss_stream_t *ss_hdr_st;  /* non-NULL while PX_ST_SS_HDR is in progress */
     px_up_stream_t *cli_stream; /* NULL for pure-TCP/Unix; non-NULL for WS/TLS/WSS/SS server listener */
@@ -366,6 +370,15 @@ static int buf_append(px_buf_t *b, const void *src, long n) {
     return 0;
 }
 
+/* Room for more client bytes.  While the target is being dialed PXS_WAIT_HDR_ROOM bytes are kept
+ * free: what the connect puts in front of them (a PROXY header, a rewritten request head) must
+ * still fit when it is done. */
+static long pxs_c2u_space(const px_conn_t *c) {
+    long sp = buf_space(&c->c2u);
+    if (c->state == PX_ST_DNS_WAIT || c->state == PX_ST_CHAIN_WAIT) sp -= PXS_WAIT_HDR_ROOM;
+    return sp > 0 ? sp : 0;
+}
+
 static void buf_consume(px_buf_t *b, long n) {
     if (n >= b->len) {
         b->off = 0;
@@ -503,6 +516,12 @@ static void pxs_close_conn(px_srv_t *s, int cid) {
     if (c->state == PX_ST_FREE) return;
     if (c->state == PX_ST_DNS_WAIT) {
         px_dns_mux_cancel_conn(&s->dns_mux, cid);
+    }
+    if (c->up_dial) {
+        if (c->up_fd >= 0) px_ev_del(&s->ev, c->up_fd);
+        px_chain_dial_free(c->up_dial);   /* closes the descriptor it still owns */
+        c->up_dial = 0;
+        c->up_fd = -1;
     }
     if (c->state == PX_ST_RTCP_BIND_WAIT && c->svc_idx >= 0 && c->svc_idx < s->nsvcs) {
         int slot = c->rtcp_slot;
@@ -1235,9 +1254,15 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
         return;
     }
 
-    if (c->state == PX_ST_DNS_WAIT) {
-        /* Monitor client TCP EOF while async DNS query is in flight. */
-        if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, PX_EV_READ);
+    if (c->state == PX_ST_DNS_WAIT || c->state == PX_ST_CHAIN_WAIT) {
+        /* The client is read while there is room for what it sends, and not after its end. */
+        if (c->cli_stream) {
+            if (!c->cli_eof && pxs_c2u_space(c) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0) cev |= PX_EV_READ;
+            if (px_stream_wire_tx_len(c->cli_stream) > 0) cev |= PX_EV_WRITE;
+        } else {
+            if (!c->cli_eof && pxs_c2u_space(c) > 0) cev |= PX_EV_READ;
+        }
+        if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
         return;
     }
 
@@ -1264,11 +1289,11 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
             (c->srv_h2 && c->srv_h2->tx_len > 0) ||
             (c->srv_ssh && c->srv_ssh->tx_len > 0);
         if (c->cli_stream) {
-            if (can_rd && !c->cli_eof && buf_space(&c->c2u) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0)
+            if (can_rd && !c->cli_eof && pxs_c2u_space(c) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0)
                 cev |= PX_EV_READ;
             if (has_tx) cev |= PX_EV_WRITE;
         } else {
-            if (can_rd && !c->cli_eof && buf_space(&c->c2u) > 0) cev |= PX_EV_READ;
+            if (can_rd && !c->cli_eof && pxs_c2u_space(c) > 0) cev |= PX_EV_READ;
             if (has_tx) cev |= PX_EV_WRITE;
         }
         if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
@@ -1278,10 +1303,10 @@ static void pxs_sync_events(px_srv_t *s, int cid) {
     if (c->state != PX_ST_RELAY) {
         /* Handshake states: read client header/frames while buffer has space; write replies when queued. */
         if (c->cli_stream) {
-            if (!c->cli_eof && buf_space(&c->c2u) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0) cev |= PX_EV_READ;
+            if (!c->cli_eof && pxs_c2u_space(c) > 0 && px_stream_wire_rx_space(c->cli_stream) > 0) cev |= PX_EV_READ;
             if (c->u2c.len > 0 || px_stream_wire_tx_len(c->cli_stream) > 0) cev |= PX_EV_WRITE;
         } else {
-            if (!c->cli_eof && buf_space(&c->c2u) > 0) cev |= PX_EV_READ;
+            if (!c->cli_eof && pxs_c2u_space(c) > 0) cev |= PX_EV_READ;
             if (c->u2c.len > 0) cev |= PX_EV_WRITE;
         }
         if (c->cli_fd >= 0) px_ev_mod(&s->ev, c->cli_fd, cev);
@@ -1583,7 +1608,7 @@ static int pxs_drain_cli_app(px_conn_t *c) {
         }
         buf_compact(&c->c2u);
         {
-            long sp = buf_space(&c->c2u);
+            long sp = pxs_c2u_space(c);
             if (sp > 0) {
                 long got = px_stream_take_app(st, c->c2u.data + c->c2u.off + c->c2u.len, sp);
                 if (got > 0) c->c2u.len += got;
@@ -1651,7 +1676,7 @@ static int pxs_pump_cli_to_up(px_conn_t *c) {
         }
         if (after_drain > 0 && c->c2u.len == after_drain) break; /* downstream write hit EAGAIN */
         if (!c->cli_stream || !px_stream_has_buffered_rx(c->cli_stream)) break;
-        if (buf_space(&c->c2u) <= 0) break;
+        if (pxs_c2u_space(c) <= 0) break;
         {
             long probe_before = c->c2u.len;
             if (pxs_drain_cli_app(c) < 0) return -EPROTO;
@@ -1733,12 +1758,81 @@ static void pxs_queue_s4_err(px_srv_t *s, int cid, int rep) {
     pxs_enter_drain_close(s, cid);
 }
 
-static int pxs_connect_upstream_chain(px_srv_t *s, int cid, const px_chain_t *ch, const char *host, int port) {
+/* One step of a chain dial that is under way. 1 = connected through every hop (up_fd is set and
+ * registered, the dial is gone), 0 = not yet (events registered), <0 = failed (the dial and its
+ * descriptor are gone; the caller reports it). */
+static int pxs_chain_dial_advance(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    px_chain_dial_t *d = c->up_dial;
+    int gen = px_chain_dial_gen(d);
+    int rc = px_chain_dial_step(d, sy_now_ms());
+    if (rc == 0 && (c->up_fd < 0 || gen != px_chain_dial_gen(d))) {
+        /* a first or a new descriptor (the next address of the hop) */
+        if (c->up_fd >= 0) px_ev_del(&s->ev, c->up_fd);
+        c->up_fd = px_chain_dial_fd(d);
+        if (px_ev_add(&s->ev, c->up_fd, px_chain_dial_events(d), PX_TAG_CONN_UP, cid) != 0) rc = -ENOSPC;
+    } else if (rc == 0) {
+        px_ev_mod(&s->ev, c->up_fd, px_chain_dial_events(d));
+    }
+    if (rc == 0) return 0;
+    if (rc == 1) {
+        /* connected; a chain with layers runs its hop handshakes now (they block, see chain.cx) */
+        int fd = -1;
+        px_up_stream_t *st = 0;
+        if (c->up_fd >= 0) { px_ev_del(&s->ev, c->up_fd); c->up_fd = -1; }
+        rc = px_chain_dial_take_stream(d, s->logger, s->tls_hooks, &fd, &st, 0, 0);
+        if (rc == 0) {
+            if (px_ev_add(&s->ev, fd, PX_EV_READ, PX_TAG_CONN_UP, cid) != 0) {
+                if (st) px_stream_free(st, 1);
+                else sy_close(fd);
+                rc = -ENOSPC;
+            } else {
+                c->up_fd = fd;
+                c->up_stream = st;
+                rc = 1;
+            }
+        }
+    } else if (c->up_fd >= 0) {
+        px_ev_del(&s->ev, c->up_fd);
+        c->up_fd = -1;
+    }
+    px_chain_dial_free(d);
+    c->up_dial = 0;
+    return rc;
+}
+
+/* Puts a dial that has been started into PX_ST_CHAIN_WAIT, or finishes it at once. 0 = connected,
+ * 1 = waiting, <0 = failed. */
+static int pxs_chain_dial_begin(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    int rc;
+    c->up_fd = -1;
+    rc = pxs_chain_dial_advance(s, cid);
+    if (rc < 0) return rc;
+    if (rc == 1) return 0;
+    c->state = PX_ST_CHAIN_WAIT;
+    pxs_sync_events(s, cid);
+    return 1;
+}
+
+/* Connect to HOST:PORT through chain CH. 0 = connected; 1 = MAY_WAIT was given and the dial goes
+ * on in PX_ST_CHAIN_WAIT, where pxs_chain_wait_step finishes or fails the connection as
+ * pxs_on_dns_done does for a name; <0 = failed. Without MAY_WAIT (the caller tries the next
+ * target itself when this one fails), and for a chain whose first hop has no connect to wait for
+ * (px_chain_dial_can_connect), the chain is dialed here and now, as before. */
+static int pxs_connect_upstream_chain(px_srv_t *s, int cid, const px_chain_t *ch, const char *host, int port,
+                                      int may_wait) {
     px_conn_t *c = &s->conns[cid];
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
     const px_url_t *u = &svc->cfg.listener;
     int fd = -1, rc;
     px_up_stream_t *st = 0;
+    if (may_wait && px_chain_dial_can_connect(ch)) {
+        rc = px_chain_dial_start(ch, host, port, u->timeout_ms, s->clock_offset_sec, &c->up_dial);
+        if (rc < 0) return rc;
+        c->up_dial_direct = 0;
+        return pxs_chain_dial_begin(s, cid);
+    }
     rc = px_chain_dial_stream_ex(ch, host, port, u->timeout_ms, u->nodelay, u->keepalive,
                                  s->logger, s->tls_hooks, s->clock_offset_sec, &fd, &st, 0, 0);
     if (rc < 0) return rc;
@@ -1767,15 +1861,44 @@ static int pxs_connect_upstream_addr(px_srv_t *s, int cid, const sy_addr_t *addr
     return 0;
 }
 
-static void pxs_prepend_c2u(px_conn_t *c, const void *hdr, long hlen) {
-    if (!c || !hdr || hlen <= 0) return;
-    if (hlen + c->c2u.len > PX_SRV_BUF_CAP) return;
+static void pxs_close_conn(px_srv_t *s, int cid);
+static void pxs_pp_no_room(px_srv_t *s, int cid) {
+    pxs_log_conn(s, LOG_WARN, "proxy_header_not_sent", cid, s->conns[cid].dns_host, s->conns[cid].dns_port, -ENOSPC);
+    pxs_close_conn(s, cid);
+}
+
+/* Puts HDR (a PROXY protocol header) in front of what the client has sent so far.  0, or <0 when
+ * it cannot be done; the caller then ends the connection, since a backend that expects the header
+ * must not get the payload without it.  While a target is dialed the client is read only up to
+ * PXS_WAIT_HDR_ROOM below the buffer's size (pxs_c2u_space), so there is room; a buffer filled
+ * before the dial began has its bytes moved out and in again around the header. */
+static int pxs_prepend_c2u(px_conn_t *c, const void *hdr, long hlen) {
+    if (!c || !hdr || hlen <= 0) return 0;
+    if (hlen + c->c2u.len > PX_SRV_BUF_CAP) {
+        /* send the header by itself first: the upstream is new and takes it */
+        px_srv_t *s = (px_srv_t *)c->srv_owner;
+        long keep = c->c2u.len;
+        int rc;
+        if (!s || keep > PX_SRV_BUF_CAP) return -ENOSPC;
+        mm_copy(s->scratch_b, PX_SRV_BUF_CAP, c->c2u.data + c->c2u.off, keep);
+        buf_reset(&c->c2u);
+        mm_copy(c->c2u.data, PX_SRV_BUF_CAP, hdr, hlen);
+        c->c2u.len = hlen;
+        rc = pxs_flush_up_buf(c, &c->c2u);
+        if (rc < 0) return rc;
+        if (c->c2u.len + keep > PX_SRV_BUF_CAP) return -ENOSPC;
+        buf_compact(&c->c2u);
+        mm_copy(c->c2u.data + c->c2u.len, PX_SRV_BUF_CAP - c->c2u.len, s->scratch_b, keep);
+        c->c2u.len += keep;
+        return 0;
+    }
     if (c->c2u.len > 0) {
         mm_move(c->c2u.data + hlen, PX_SRV_BUF_CAP - hlen, c->c2u.data + c->c2u.off, c->c2u.len);
     }
     mm_copy(c->c2u.data, PX_SRV_BUF_CAP, hdr, hlen);
     c->c2u.off = 0;
     c->c2u.len += hlen;
+    return 0;
 }
 
 static void pxs_fail_proto(px_srv_t *s, int cid, int proto, int rc, int is_bypass_block) {
@@ -1831,7 +1954,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         int has_bnd = (sy_sock_local(c->up_fd, &bnd) == 0);
         rn = px_s5_build_reply(rep, (long)sizeof rep, PX_S5_REP_OK, has_bnd ? &bnd : 0);
         if (rn > 0) buf_append(&c->u2c, rep, rn);
-        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        if (pp_len > 0 && pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "socks5_connect_ok", cid, c->dns_host, c->dns_port, 0);
@@ -1844,7 +1967,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         unsigned char rep[8];
         long rn = px_s4_build_reply(rep, (long)sizeof rep, PX_S4_REP_GRANTED, c->dns_s4_ip, c->dns_port);
         if (rn > 0) buf_append(&c->u2c, rep, rn);
-        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        if (pp_len > 0 && pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "socks4_connect_ok", cid, c->dns_host, c->dns_port, 0);
@@ -1858,7 +1981,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         long okn = px_http_build_connect_ok(ok, (long)sizeof ok);
         buf_consume(&c->c2u, c->dns_http_hdr_end);
         if (okn > 0) buf_append(&c->u2c, ok, okn);
-        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        if (pp_len > 0 && pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "http_connect_ok", cid, c->dns_host, c->dns_port, 0);
@@ -1875,11 +1998,17 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         rwn = px_http_rewrite_plain(in, &req, s->scratch_a, PX_SRV_HDR_CAP);
         if (rwn < 0) { pxs_queue_http_err(s, cid, 400, 0); return; }
         body_len = inlen - req.hdr_end;
-        if (pp_len + rwn + body_len > PX_SRV_BUF_CAP) { pxs_queue_http_err(s, cid, 431, 0); return; }
+        if (pp_len + rwn > PX_SRV_BUF_CAP) { pxs_queue_http_err(s, cid, 431, 0); return; }
         if (body_len > 0) mm_copy(s->scratch_b, PX_SRV_BUF_CAP, in + req.hdr_end, body_len);
         buf_reset(&c->c2u);
         if (pp_len > 0) buf_append(&c->c2u, pp_hdr, pp_len);
         buf_append(&c->c2u, s->scratch_a, rwn);
+        if (body_len > PX_SRV_BUF_CAP - c->c2u.len) {
+            /* the rewritten head is longer than the one that came and the buffer was full of body:
+               the head goes out by itself first (the upstream is new and takes it) */
+            if (pxs_flush_stream_tx(c) < 0 || body_len > PX_SRV_BUF_CAP - c->c2u.len) { pxs_queue_http_err(s, cid, 431, 0); return; }
+            buf_compact(&c->c2u);
+        }
         if (body_len > 0) buf_append(&c->c2u, s->scratch_b, body_len);
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
@@ -1896,7 +2025,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
                 pxs_carrier_drain_tx(s, c->parent_cid);
             }
         }
-        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        if (pp_len > 0 && pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "h2_connect_ok", cid, c->dns_host, c->dns_port, 0);
@@ -1905,7 +2034,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         return;
     }
     if (proto == PX_DP_SSH_DIRECT) {
-        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        if (pp_len > 0 && pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "ssh_direct_tcpip_ok", cid, c->dns_host, c->dns_port, 0);
@@ -1914,7 +2043,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         return;
     }
     if (proto == PX_DP_SNI) {
-        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        if (pp_len > 0 && pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "sni_connect_ok", cid, c->dns_host, c->dns_port, 0);
@@ -1935,7 +2064,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         /* VMess c2u holds chunk bytes; the PROXY header joins the decoded side. */
         if (pp_len > 0) {
             if (c->vm) buf_append(&c->vm->plain, pp_hdr, pp_len);
-            else pxs_prepend_c2u(c, pp_hdr, pp_len);
+            else if (pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
         }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
@@ -1951,7 +2080,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
         return;
     }
     if (proto == PX_DP_SS) {
-        if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+        if (pp_len > 0 && pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
         c->state = PX_ST_RELAY;
         c->last_ms = sy_now_ms();
         pxs_log_conn(s, LOG_DEBUG, "ss_connect_ok", cid, c->dns_host, c->dns_port, 0);
@@ -1964,7 +2093,7 @@ static void pxs_finish_connect_ok(px_srv_t *s, int cid, const sy_addr_t *dst_add
     }
     /* PX_DP_TCP_FWD */
     if (c->sel_target_idx >= 0) px_sel_mark_ok(&svc->cfg.selector, c->sel_target_idx);
-    if (pp_len > 0) pxs_prepend_c2u(c, pp_hdr, pp_len);
+    if (pp_len > 0 && pxs_prepend_c2u(c, pp_hdr, pp_len) < 0) { pxs_pp_no_room(s, cid); return; }
     c->state = PX_ST_RELAY;
     c->last_ms = sy_now_ms();
     if (c->c2u.len > 0 && pxs_flush_stream_tx(c) < 0) { pxs_close_conn(s, cid); return; }
@@ -2021,6 +2150,15 @@ static int pxs_check_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int n
     return 0;
 }
 
+/* 1 when a dial for connection CID may go on in PX_ST_CHAIN_WAIT: its failure is then reported
+ * later, by pxs_chain_wait_step. Not for a caller that wants the result now to try its next
+ * target (HANDLE_ERR == 0), unless there is no next target. */
+static int pxs_target_may_wait(px_srv_t *s, int cid, int handle_err) {
+    px_conn_t *c = &s->conns[cid];
+    if (handle_err) return 1;
+    return c->dns_proto == PX_DP_TCP_FWD && s->svcs[c->svc_idx].cfg.listener.ntargets <= 1 && c->ing_rule_idx < 0;
+}
+
 /* Dial an already-resolved IP after the mandatory post-DNS checks (anti-DNS-rebinding).
  * Returns 0 on success (connection moved to PX_ST_RELAY), or <0 on failure (already handled/closed
  * unless handle_err == 0 for multi-target selector retry). */
@@ -2045,6 +2183,14 @@ static int pxs_dial_resolved(px_srv_t *s, int cid, const sy_addr_t *addr, int ha
     return 0;
 }
 
+static int pxs_dial_any(px_srv_t *s, int cid, const sy_addr_t *addrs, int n, int handle_err);
+
+/* One resolved address: waited for when the caller allows it (pxs_dial_any), else as above. */
+static int pxs_dial_one(px_srv_t *s, int cid, const sy_addr_t *addr, int handle_err) {
+    if (pxs_target_may_wait(s, cid, handle_err)) return pxs_dial_any(s, cid, addr, 1, handle_err);
+    return pxs_dial_resolved(s, cid, addr, handle_err);
+}
+
 /* Dial the first of ADDRS[0..N) that connects, in resolver order (dual-stack hosts: macOS returns
  * ::1 before 127.0.0.1 for localhost, so dialing only addrs[0] fails when the peer is IPv4-only).
  * Every address still passes the post-DNS checks. Failure reports the last connect error, or
@@ -2053,6 +2199,33 @@ static int pxs_dial_any(px_srv_t *s, int cid, const sy_addr_t *addrs, int n, int
     px_conn_t *c = &s->conns[cid];
     int i, rc, conn_rc = 0, blocked = 0;
     if (!addrs || n <= 0) return -EHOSTUNREACH;
+    if (pxs_target_may_wait(s, cid, handle_err)) {
+        /* The connect is waited for in PX_ST_CHAIN_WAIT: the addresses that pass the checks are
+           tried in order there, each with the connect time of its own. */
+        sy_addr_t ok[8];
+        int nok = 0;
+        px_svc_rt_t *svc = &s->svcs[c->svc_idx];
+        const px_url_t *u = &svc->cfg.listener;
+        for (i = 0; i < n && nok < 8; i++) {
+            if (pxs_check_resolved(s, cid, &addrs[i], PX_NET_TCP) != 0) blocked = 1;
+            else ok[nok++] = addrs[i];
+        }
+        if (nok == 0) {
+            conn_rc = blocked ? -EACCES : -EHOSTUNREACH;
+            if (handle_err) pxs_fail_proto(s, cid, c->dns_proto, conn_rc, conn_rc == -EACCES);
+            return conn_rc;
+        }
+        rc = px_chain_dial_start_direct(ok, nok, u->timeout_ms, u->nodelay, u->keepalive, &c->up_dial);
+        if (rc == 0) {
+            c->up_dial_direct = 1;
+            rc = pxs_chain_dial_begin(s, cid);
+            if (rc == 1) return 0;          /* waiting: pxs_chain_wait_step goes on from here */
+            if (rc == 0) { pxs_finish_connect_ok(s, cid, 0); return 0; }
+        }
+        pxs_log_conn(s, LOG_WARN, "upstream_dial_failed", cid, c->dns_host, c->dns_port, rc);
+        if (handle_err) pxs_fail_proto(s, cid, c->dns_proto, rc, 0);
+        return rc;
+    }
     for (i = 0; i < n; i++) {
         rc = pxs_dial_resolved(s, cid, &addrs[i], 0);
         if (rc == 0) return 0;
@@ -2127,12 +2300,14 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
             return -EACCES;
         }
         if (act == PX_ROUTE_CHAIN && ci >= 0 && svc->cfg.router_chains) {
-            rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.router_chains[ci], host, port);
+            rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.router_chains[ci], host, port,
+                                            pxs_target_may_wait(s, cid, handle_err));
             if (rc < 0) {
                 pxs_log_conn(s, LOG_WARN, "router_chain_connect_failed", cid, host, port, rc);
                 if (handle_err) pxs_fail_proto(s, cid, proto, rc, 0);
                 return rc;
             }
+            if (rc == 1) return 0;   /* dialing: pxs_chain_wait_step goes on from here */
             pxs_log_conn(s, LOG_DEBUG, "router_chain", cid, host, port, ci);
             pxs_finish_connect_ok(s, cid, 0);
             return 0;
@@ -2157,7 +2332,7 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
                 c->ing_rule_idx = ri;
                 c->ing_node_idx = ni;
                 if (svc->cfg.chain.nhops > 0 && !bypass_direct) {
-                    rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.chain, ihp.host, ihp.port);
+                    rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.chain, ihp.host, ihp.port, 0);
                     if (rc == 0) {
                         px_ingress_mark_ok(svc->cfg.ingress, ri, ni);
                         pxs_finish_connect_ok(s, cid, 0);
@@ -2192,12 +2367,14 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
 
     /* 2. Upstream chain path (when configured and not bypassed to direct) */
     if (svc->cfg.chain.nhops > 0 && !bypass_direct) {
-        int rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.chain, host, port);
+        int rc = pxs_connect_upstream_chain(s, cid, &svc->cfg.chain, host, port,
+                                            pxs_target_may_wait(s, cid, handle_err));
         if (rc < 0) {
             pxs_log_conn(s, LOG_WARN, "chain_connect_failed", cid, host, port, rc);
             if (handle_err) pxs_fail_proto(s, cid, proto, rc, 0);
             return rc;
         }
+        if (rc == 1) return 0;   /* dialing: pxs_chain_wait_step goes on from here */
         pxs_finish_connect_ok(s, cid, 0);
         return 0;
     }
@@ -2206,7 +2383,7 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
     {
         sy_addr_t lit;
         if (sy_addr_parse(&lit, host, port) == 0) {
-            return pxs_dial_resolved(s, cid, &lit, handle_err);
+            return pxs_dial_one(s, cid, &lit, handle_err);
         }
     }
 
@@ -2215,7 +2392,7 @@ static int pxs_begin_target(px_srv_t *s, int cid, int proto, const char *host, i
         sy_addr_t ha;
         if (px_hosts_lookup(svc->cfg.hosts, host, port, &ha, 1) > 0) {
             pxs_log_conn(s, LOG_DEBUG, "hosts_hit", cid, host, port, 0);
-            return pxs_dial_resolved(s, cid, &ha, handle_err);
+            return pxs_dial_one(s, cid, &ha, handle_err);
         }
     }
 
@@ -2287,6 +2464,24 @@ static void pxs_begin_tcp_fwd(px_srv_t *s, int cid) {
     pxs_close_conn(s, cid);
 }
 
+static int pxs_pump_cli_to_up(px_conn_t *c);
+static void pxs_check_relay_done(px_srv_t *s, int cid);
+
+/* A connection that waited for its target and is connected now: what the client sent during the
+ * wait goes out, and a client that ended meanwhile is ended at the upstream too. */
+static void pxs_carrier_pump(px_srv_t *s, int cid);
+static void pxs_after_wait_connect(px_srv_t *s, int cid) {
+    px_conn_t *c = &s->conns[cid];
+    if (c->state != PX_ST_RELAY) return;
+    if (c->parent_cid >= 0) {
+        /* a stream of a carrier: its bytes, and its end, come through the carrier's pump */
+        pxs_carrier_pump(s, c->parent_cid);
+        return;
+    }
+    if (pxs_pump_cli_to_up(c) < 0) { pxs_close_conn(s, cid); return; }
+    pxs_check_relay_done(s, cid);
+}
+
 static void pxs_on_dns_done(px_srv_t *s, int cid, const px_dns_res_t *res) {
     px_conn_t *c;
     if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS || !res) return;
@@ -2294,7 +2489,7 @@ static void pxs_on_dns_done(px_srv_t *s, int cid, const px_dns_res_t *res) {
     if (c->state != PX_ST_DNS_WAIT) return;
 
     if (res->err == 0 && res->naddrs > 0) {
-        pxs_dial_res(s, cid, res->addrs, res->naddrs, c->dns_port, 1);
+        if (pxs_dial_res(s, cid, res->addrs, res->naddrs, c->dns_port, 1) == 0) pxs_after_wait_connect(s, cid);
     } else {
         int rc = res->err < 0 ? res->err : -EHOSTUNREACH;
         if (c->dns_proto == PX_DP_TCP_FWD && c->sel_target_idx >= 0) {
@@ -2303,6 +2498,29 @@ static void pxs_on_dns_done(px_srv_t *s, int cid, const px_dns_res_t *res) {
         pxs_log_conn(s, LOG_WARN, "dns_async_failed", cid, c->dns_host, c->dns_port, rc);
         pxs_fail_proto(s, cid, c->dns_proto, rc, 0);
     }
+}
+
+/* A connection in PX_ST_CHAIN_WAIT: its hop descriptor is ready, or its time is up. Ends as the
+ * blocking dial would have: the connection goes on to relay, or it is failed in its protocol. */
+static void pxs_chain_wait_step(px_srv_t *s, int cid) {
+    px_conn_t *c;
+    int rc;
+    if (!s || cid < 0 || cid >= PX_SRV_MAX_CONNS) return;
+    c = &s->conns[cid];
+    if (c->state != PX_ST_CHAIN_WAIT || !c->up_dial) return;
+    rc = pxs_chain_dial_advance(s, cid);
+    if (rc == 0) return;
+    if (rc == 1) {
+        pxs_finish_connect_ok(s, cid, 0);
+        pxs_after_wait_connect(s, cid);
+        return;
+    }
+    if (c->dns_proto == PX_DP_TCP_FWD && c->sel_target_idx >= 0) {
+        px_sel_mark_fail(&s->svcs[c->svc_idx].cfg.selector, c->sel_target_idx, sy_now_ms());
+    }
+    pxs_log_conn(s, LOG_WARN, c->up_dial_direct ? "upstream_dial_failed" : "chain_connect_failed", cid, c->dns_host,
+                 c->dns_port, rc);
+    pxs_fail_proto(s, cid, c->dns_proto, rc, 0);
 }
 
 static void pxs_step_handshake(px_srv_t *s, int cid);
@@ -2496,7 +2714,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
         int progress = 0;
 
         /* 0. Drain any buffered ciphertext/plaintext from outer TLS/WS cli_stream into c->c2u */
-        if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream) && buf_space(&c->c2u) > 0) {
+        if (c->cli_stream && px_stream_has_buffered_rx(c->cli_stream) && pxs_c2u_space(c) > 0) {
             long before = c->c2u.len;
             if (pxs_drain_cli_app(c) < 0) { pxs_close_conn(s, cid); return; }
             if (px_stream_wire_tx_len(c->cli_stream) > 0 && pxs_flush_cli_tx(c) < 0) {
@@ -2696,7 +2914,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                 if (!ch->cli_eof) {
                     if (c->srv_mux) {
                         buf_compact(&ch->c2u);
-                        long sp = buf_space(&ch->c2u);
+                        long sp = pxs_c2u_space(ch);
                         if (sp > 0) {
                             long r = px_mux_stream_read(c->srv_mux, ch->stream_sid,
                                                         ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
@@ -2715,11 +2933,11 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                                 else if (r != -EAGAIN) { pxs_close_conn(s, j); ch = 0; break; }
                             }
                             buf_compact(&ch->c2u);
-                            while (ch->grpc_rx_len > 0 && buf_space(&ch->c2u) > 0) {
+                            while (ch->grpc_rx_len > 0 && pxs_c2u_space(ch) > 0) {
                                 long gout = 0, gcons = 0;
                                 int gr = px_grpc_decode_chunk(ch->grpc_rx, ch->grpc_rx_len,
                                                               ch->c2u.data + ch->c2u.off + ch->c2u.len,
-                                                              buf_space(&ch->c2u), &gout, &gcons);
+                                                              pxs_c2u_space(ch), &gout, &gcons);
                                 if (gr == 0) break;
                                 if (gr < 0) { ch->cut = 1; pxs_close_conn(s, j); ch = 0; break; }
                                 ch->c2u.len += gout;
@@ -2732,7 +2950,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                             if (!ch) break;
                         } else {
                             buf_compact(&ch->c2u);
-                            long sp = buf_space(&ch->c2u);
+                            long sp = pxs_c2u_space(ch);
                             if (sp > 0) {
                                 long r = px_h2_stream_read(c->srv_h2, ch->stream_sid,
                                                            ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
@@ -2748,7 +2966,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                             if (ch->u2c.len < bu) { ch_prog = 1; progress = 1; }
                         }
                         buf_compact(&ch->c2u);
-                        long sp = buf_space(&ch->c2u);
+                        long sp = pxs_c2u_space(ch);
                         if (sp > 0) {
                             long r = px_ssh_chan_read(c->srv_ssh, ch->stream_sid,
                                                       ch->c2u.data + ch->c2u.off + ch->c2u.len, sp);
@@ -2764,11 +2982,11 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                  * drains. What is left when no whole message remains was cut inside a message. */
                 if (ch->cli_eof && ch->is_grpc_stream && ch->grpc_rx && ch->grpc_rx_len > 0) {
                     buf_compact(&ch->c2u);
-                    while (ch->grpc_rx_len > 0 && buf_space(&ch->c2u) > 0) {
+                    while (ch->grpc_rx_len > 0 && pxs_c2u_space(ch) > 0) {
                         long gout = 0, gcons = 0;
                         int gr = px_grpc_decode_chunk(ch->grpc_rx, ch->grpc_rx_len,
                                                       ch->c2u.data + ch->c2u.off + ch->c2u.len,
-                                                      buf_space(&ch->c2u), &gout, &gcons);
+                                                      pxs_c2u_space(ch), &gout, &gcons);
                         if (gr == 0) break;
                         if (gr < 0) { ch->cut = 1; pxs_close_conn(s, j); ch = 0; break; }
                         ch->c2u.len += gout;
@@ -2800,7 +3018,7 @@ static void pxs_carrier_pump(px_srv_t *s, int cid) {
                     /* Draining u2c can re-open the upstream read gate (a VMess read needs a whole
                      * chunk of room), so the child's upstream interest is recomputed here. */
                     pxs_sync_events(s, j);
-                } else if (ch->state != PX_ST_DNS_WAIT && (ch->c2u.len > 0 || ch->cli_eof)) {
+                } else if (ch->state != PX_ST_DNS_WAIT && ch->state != PX_ST_CHAIN_WAIT && (ch->c2u.len > 0 || ch->cli_eof)) {
                     int prev_st = ch->state;
                     long b_c2u = ch->c2u.len;
                     pxs_step_handshake(s, j);
@@ -3341,6 +3559,7 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
     px_svc_rt_t *svc = &s->svcs[c->svc_idx];
     const px_url_t *u = &svc->cfg.listener;
 
+    if (c->state == PX_ST_CHAIN_WAIT) return;   /* the target is being dialed; client bytes wait */
     if (c->state == PX_ST_UDPS) {
         pxs_udps_pump(s, cid);
         return;
@@ -3376,7 +3595,8 @@ static void pxs_step_handshake(px_srv_t *s, int cid) {
                 c->peer_addr = hdr.src;
             }
             pxs_enter_post_pp(s, cid);
-            if (c->state == PX_ST_FREE || c->state == PX_ST_RELAY || c->state == PX_ST_DNS_WAIT) return;
+            if (c->state == PX_ST_FREE || c->state == PX_ST_RELAY || c->state == PX_ST_DNS_WAIT ||
+                c->state == PX_ST_CHAIN_WAIT) return;
             continue;
         }
 
@@ -4626,17 +4846,6 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
                     return;
                 }
             }
-        } else if (c->state == PX_ST_DNS_WAIT) {
-            /* If client disconnects while async DNS is in flight, cancel query and close. */
-            unsigned char peek[16];
-            long r = sy_recv(c->cli_fd, peek, (long)sizeof peek);
-            if (r == 0 || (r < 0 && r != -EAGAIN && r != -EWOULDBLOCK)) {
-                pxs_close_conn(s, cid);
-                return;
-            }
-            if (r > 0) buf_append(&c->c2u, peek, r);
-            pxs_sync_events(s, cid);
-            return;
         } else if (c->state != PX_ST_DRAIN_CLOSE) {
             px_limiter_t *lim = (c->state == PX_ST_RELAY && c->svc_idx >= 0) ? s->svcs[c->svc_idx].cfg.limiter : 0;
             long now = lim ? sy_now_ms() : 0;
@@ -4676,7 +4885,7 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
                 }
             } else {
                 buf_compact(&c->c2u);
-                long sp = buf_space(&c->c2u);
+                long sp = pxs_c2u_space(c);
                 if (lim && lim_b >= 0 && lim_b < sp) sp = lim_b;
                 if (sp > 0) {
                     long r = sy_recv(c->cli_fd, c->c2u.data + c->c2u.off + c->c2u.len, sp);
@@ -4695,6 +4904,14 @@ static void pxs_on_conn_cli(px_srv_t *s, int cid, int revents) {
             }
             if (c->state == PX_ST_API_HTTP || c->state == PX_ST_METRICS_HTTP) {
                 pxs_step_mgmt(s, cid);
+                return;
+            }
+            if (c->state == PX_ST_DNS_WAIT || c->state == PX_ST_CHAIN_WAIT) {
+                /* The target is being resolved or dialed. What the client sends meanwhile was read
+                   as on any other connection (through its stream layers, as far as c2u has room)
+                   and waits in c2u; its end is noted in cli_eof and acted on once the dial is
+                   over (pxs_after_wait_connect). Only an error ends the wait early. */
+                pxs_sync_events(s, cid);
                 return;
             }
             if (c->state == PX_ST_MUX_CARRIER || c->state == PX_ST_H2_CARRIER || c->state == PX_ST_SSH_CARRIER) {
@@ -4763,6 +4980,10 @@ static void pxs_on_s5_bind(px_srv_t *s, int cid) {
 
 static void pxs_on_conn_up(px_srv_t *s, int cid, int revents) {
     px_conn_t *c = &s->conns[cid];
+    if (c->state == PX_ST_CHAIN_WAIT) {
+        pxs_chain_wait_step(s, cid);
+        return;
+    }
     if (c->state == PX_ST_S5_UDP_CTRL && c->udps) {
         pxs_s5udp_chain_on_up(s, cid, revents);
         return;
@@ -5092,7 +5313,7 @@ static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
                 kc->last_ms = now;
                 for (;;) {
                     buf_compact(&kc->c2u);
-                    long sp = buf_space(&kc->c2u);
+                    long sp = pxs_c2u_space(kc);
                     long kr;
                     if (sp <= 0) break;
                     kr = px_kcp_recv(kc->srv_kcp, kc->c2u.data + kc->c2u.off + kc->c2u.len, sp);
@@ -5102,7 +5323,7 @@ static void pxs_on_udp_listen(px_srv_t *s, int svc_idx) {
                         pxs_carrier_pump(s, cid);
                     } else if (kc->state == PX_ST_RELAY) {
                         if (pxs_pump_cli_to_up(kc) < 0) { pxs_close_conn(s, cid); break; }
-                    } else if (kc->state != PX_ST_DNS_WAIT) {
+                    } else if (kc->state != PX_ST_DNS_WAIT && kc->state != PX_ST_CHAIN_WAIT) {
                         pxs_step_handshake(s, cid);
                     }
                     if (kc->state == PX_ST_FREE) break;
@@ -5388,7 +5609,8 @@ static void pxs_reap_timeouts(px_srv_t *s, long now) {
             if (c->state != PX_ST_RELAY && c->state != PX_ST_S5_UDP_CTRL &&
                 c->state != PX_ST_S5_BIND_WAIT && c->state != PX_ST_RTCP_BIND_WAIT &&
                 c->state != PX_ST_MUX_CARRIER && c->state != PX_ST_H2_CARRIER &&
-                c->state != PX_ST_SSH_CARRIER && c->state != PX_ST_UDPS) {
+                c->state != PX_ST_SSH_CARRIER && c->state != PX_ST_UDPS &&
+                c->state != PX_ST_CHAIN_WAIT /* the dial has its own two time limits */) {
                 if (now >= c->deadline_ms) {
                     if (c->state == PX_ST_TROJAN_HDR || c->state == PX_ST_VLESS_HDR) {
                         pxs_probe_fallback(s, i, "stream_handshake_timeout");
@@ -5482,6 +5704,11 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
         if (c->state != PX_ST_FREE && (c->srv_kcp || (c->up_stream && c->up_stream->is_udp))) {
             if (wait_ms > 10) wait_ms = 10;
         }
+        if (c->state == PX_ST_CHAIN_WAIT && c->up_dial) {
+            long w = px_chain_dial_deadline_ms(c->up_dial) - now;
+            if (w < 0) w = 0;
+            if (w < wait_ms) wait_ms = w;
+        }
         if (c->state == PX_ST_RELAY && (c->lim_paused_cli || c->lim_paused_up)) {
             px_limiter_t *lim = s->svcs[c->svc_idx].cfg.limiter;
             if (lim) {
@@ -5522,13 +5749,18 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
     for (i = 0; i < PX_SRV_MAX_CONNS; i++) {
         px_conn_t *c = &s->conns[i];
         if (c->state == PX_ST_FREE) continue;
+        if (c->state == PX_ST_CHAIN_WAIT) {
+            /* the hop's connect or handshake has had its time */
+            if (c->up_dial && now >= px_chain_dial_deadline_ms(c->up_dial)) pxs_chain_wait_step(s, i);
+            continue;
+        }
         if (c->srv_kcp) {
             px_kcp_update(c->srv_kcp, now);
             if (c->u2c.len > 0) pxs_flush_cli_tx(c);
             pxs_kcp_flush_srv(s, c, now);
             if (c->state != PX_ST_FREE && c->srv_kcp && px_kcp_rx_avail(c->srv_kcp) > 0) {
                 buf_compact(&c->c2u);
-                long sp = buf_space(&c->c2u);
+                long sp = pxs_c2u_space(c);
                 if (sp > 0) {
                     long kr = px_kcp_recv(c->srv_kcp, c->c2u.data + c->c2u.off + c->c2u.len, sp);
                     if (kr > 0) {
@@ -5536,7 +5768,7 @@ int px_srv_step(px_srv_t *s, long timeout_ms) {
                         if (c->state == PX_ST_SSH_CARRIER) pxs_carrier_pump(s, i);
                         else if (c->state == PX_ST_RELAY) {
                             if (pxs_pump_cli_to_up(c) < 0) pxs_close_conn(s, i);
-                        } else if (c->state != PX_ST_DNS_WAIT) pxs_step_handshake(s, i);
+                        } else if (c->state != PX_ST_DNS_WAIT && c->state != PX_ST_CHAIN_WAIT) pxs_step_handshake(s, i);
                     }
                 }
             }
