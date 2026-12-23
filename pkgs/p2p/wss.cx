@@ -1,0 +1,198 @@
+#pragma cx module wss
+#pragma cx use mem.bytes
+#pragma cx use sys.net
+#pragma cx use sys.time
+#pragma cx use proxy.pemkey
+#pragma cx use proxy.tlsclient
+#pragma cx use proxy.tlsserver
+#pragma cx use p2p.host
+/* p2p.wss -- WebSocket over TLS 1.3 for the libp2p host: /ip4/IP/tcp/PORT/tls/ws (libp2p/specs, transports/websockets.md).
+ * The TLS layer sits between the socket and the WebSocket framing of p2p.host; Noise and yamux run unchanged inside.
+ *
+ *   wss_dial(ip, port, sni, pin_hex, id_seed, timeout_ms)  -> conn* or NULL
+ *        TLS 1.3 client. pin_hex = 64 hex chars (SHA-256 of the server's leaf certificate) trusts exactly that certificate;
+ *        0 verifies the chain against the system CA store and `sni` against the certificate names. Fail-closed: there is no
+ *        "skip verification" here. The libp2p identity is still checked by the caller (lph_expect_peer), as for plain TCP.
+ *   wss_accept(listen_fd, cred, id_seed, timeout_ms)       -> conn* or NULL
+ *        TLS 1.3 server with the credential `cred` (proxy.pemkey: P-256 or Ed25519 key and certificate chain).
+ *   Both return the same lph_conn_t as lph_dial/lph_accept; lph_pending sees decrypted bytes still buffered.
+ * Not done: certificate provisioning (AutoTLS), and TLS 1.2 peers (TLS 1.3 only, like proxy.tlsserver). */
+
+enum { WSS_NET = 2 * 16645, WSS_APP = 40000, WSS_PLAIN = 16000, WSS_OUT = 16900, WSS_TX = 24000 };
+
+typedef struct {
+    int fd, eof;
+    px_tls_t t;
+    unsigned char net[WSS_NET]; long netn;
+    unsigned char app[WSS_APP]; long appn, appoff;
+    unsigned char out[WSS_OUT];
+} wss_cli_t;
+
+typedef struct {
+    int fd, eof;
+    px_tls_srv t;
+    unsigned char net[WSS_NET]; long netn;
+    unsigned char app[WSS_APP]; long appn, appoff;
+    unsigned char out[WSS_OUT];
+} wss_srv_t;
+
+static int wss_send_all(int fd, const unsigned char *p, long n, sy_deadline_t d) {
+    while (n > 0) {
+        long r = sy_tcp_send_until(fd, p, n, d);
+        if (r <= 0) return r < 0 ? (int)r : -EPIPE;
+        p += r; n -= r;
+    }
+    return 0;
+}
+
+static long wss_take(unsigned char *app, long *appn, long *appoff, void *p, long cap) {
+    long k = *appn - *appoff;
+    if (k > cap) k = cap;
+    memcpy(p, app + *appoff, (size_t)k);
+    *appoff += k;
+    if (*appoff == *appn) { *appn = 0; *appoff = 0; }
+    return k;
+}
+
+/* ---- client ---- */
+static long wss_cli_send(void *xp, const void *p, long n, sy_deadline_t d) {
+    wss_cli_t *s = (wss_cli_t *)xp;
+    const unsigned char *q = (const unsigned char *)p;
+    long left = n;
+    while (left > 0) {
+        long k = left > WSS_PLAIN ? WSS_PLAIN : left, used = 0, w;
+        w = px_tls_seal_app(&s->t, q, k, s->out, WSS_OUT, &used);
+        if (w <= 0 || used != k) return -EIO;
+        { int rc = wss_send_all(s->fd, s->out, w, d); if (rc < 0) return rc; }
+        q += k; left -= k;
+    }
+    return n;
+}
+
+static long wss_cli_recv(void *xp, void *p, long cap, sy_deadline_t d) {
+    wss_cli_t *s = (wss_cli_t *)xp;
+    for (;;) {
+        if (s->appn > s->appoff) return wss_take(s->app, &s->appn, &s->appoff, p, cap);
+        if (s->eof) return 0;
+        if (s->netn > 0) {
+            long cons = 0, an = 0; int eof = 0;
+            int rc = px_tls_feed_net(&s->t, s->net, s->netn, s->app, WSS_APP, &cons, &an, &eof);
+            if (rc < 0) return -EPROTO;
+            if (cons > 0) { s->netn -= cons; if (s->netn) memmove(s->net, s->net + cons, (size_t)s->netn); }
+            s->appn = an; s->appoff = 0;
+            if (eof) s->eof = 1;
+            if (an > 0 || eof) continue;
+        }
+        {
+            long r = sy_tcp_recv_until(s->fd, s->net + s->netn, WSS_NET - s->netn, d);
+            if (r == 0) return 0;
+            if (r < 0) return r;
+            s->netn += r;
+        }
+    }
+}
+
+static int wss_cli_pend(void *xp) { wss_cli_t *s = (wss_cli_t *)xp; return s->appn > s->appoff || s->netn > 0; }
+static void wss_cli_free(void *xp) { wss_cli_t *s = (wss_cli_t *)xp; if (!s) return; px_tls_wipe(&s->t); memset(s, 0, sizeof *s); free(s); }
+
+typedef struct { const char *sni, *pin; int timeout_ms; } wss_dial_ctx;
+
+static int wss_cli_open(lph_conn_t *c, int initiator, void *ctx) {
+    wss_dial_ctx *dc = (wss_dial_ctx *)ctx;
+    px_tls_opts_t o;
+    wss_cli_t *s;
+    int rc;
+    (void)initiator;
+    s = (wss_cli_t *)calloc(1, sizeof *s);
+    if (!s) return -ENOMEM;
+    px_tls_opts_init(&o);
+    o.host = dc->sni; o.sni = dc->sni; o.pin_hex = dc->pin; o.secure = 1; o.timeout_ms = dc->timeout_ms;
+    s->fd = lph_fd_of(c);
+    rc = px_tls_handshake_fd(&s->t, s->fd, &o);
+    if (rc < 0) { wss_cli_free(s); return rc; }
+    lph_set_xport(c, s, wss_cli_send, wss_cli_recv, wss_cli_pend, wss_cli_free);
+    return 0;
+}
+
+lph_conn_t *wss_dial(const char *ip, int port, const char *sni, const char *pin_hex, const unsigned char seed[32], int timeout_ms) {
+    wss_dial_ctx dc;
+    dc.sni = sni && sni[0] ? sni : ip; dc.pin = pin_hex; dc.timeout_ms = timeout_ms;
+    return lph_dial_x(ip, port, seed, timeout_ms, 1, wss_cli_open, &dc);
+}
+
+/* ---- server ---- */
+static long wss_srv_send(void *xp, const void *p, long n, sy_deadline_t d) {
+    wss_srv_t *s = (wss_srv_t *)xp;
+    const unsigned char *q = (const unsigned char *)p;
+    long left = n;
+    while (left > 0) {
+        long k = left > WSS_PLAIN ? WSS_PLAIN : left, w;
+        w = px_tlss_seal_app(&s->t, q, k, s->out, WSS_OUT);
+        if (w <= 0) return -EIO;
+        { int rc = wss_send_all(s->fd, s->out, w, d); if (rc < 0) return rc; }
+        q += k; left -= k;
+    }
+    return n;
+}
+
+static long wss_srv_recv(void *xp, void *p, long cap, sy_deadline_t d) {
+    wss_srv_t *s = (wss_srv_t *)xp;
+    for (;;) {
+        if (s->appn > s->appoff) return wss_take(s->app, &s->appn, &s->appoff, p, cap);
+        if (s->eof) return 0;
+        if (s->netn > 0) {
+            static unsigned char tx[WSS_TX];
+            long cons = 0, txn = 0, an = 0;
+            int rc = px_tlss_feed_net(&s->t, s->net, s->netn, &cons, tx, WSS_TX, &txn, s->app, WSS_APP, &an);
+            if (rc < 0) return -EPROTO;
+            if (cons > 0) { s->netn -= cons; if (s->netn) memmove(s->net, s->net + cons, (size_t)s->netn); }
+            s->appn = an; s->appoff = 0;
+            if (s->t.peer_eof) s->eof = 1;
+            if (an > 0 || s->eof) continue;
+        }
+        {
+            long r = sy_tcp_recv_until(s->fd, s->net + s->netn, WSS_NET - s->netn, d);
+            if (r == 0) return 0;
+            if (r < 0) return r;
+            s->netn += r;
+        }
+    }
+}
+
+static int wss_srv_pend(void *xp) { wss_srv_t *s = (wss_srv_t *)xp; return s->appn > s->appoff || s->netn > 0; }
+static void wss_srv_free(void *xp) { wss_srv_t *s = (wss_srv_t *)xp; if (!s) return; px_tlss_free(&s->t); memset(s, 0, sizeof *s); free(s); }
+
+typedef struct { const px_tls_cred *cred; int timeout_ms; } wss_acc_ctx;
+
+static int wss_srv_open(lph_conn_t *c, int initiator, void *ctx) {
+    wss_acc_ctx *ac = (wss_acc_ctx *)ctx;
+    sy_deadline_t d = sy_deadline_in(ac->timeout_ms);
+    static unsigned char tx[WSS_TX];
+    wss_srv_t *s;
+    (void)initiator;
+    s = (wss_srv_t *)calloc(1, sizeof *s);
+    if (!s) return -ENOMEM;
+    s->fd = lph_fd_of(c);
+    px_tlss_init(&s->t, ac->cred);
+    while (s->t.state != PX_TLSS_OPEN) {
+        long r, cons = 0, txn = 0, an = 0;
+        int rc;
+        r = sy_tcp_recv_until(s->fd, s->net + s->netn, WSS_NET - s->netn, d);
+        if (r <= 0) { wss_srv_free(s); return r == 0 ? -ECONNRESET : (int)r; }
+        s->netn += r;
+        rc = px_tlss_feed_net(&s->t, s->net, s->netn, &cons, tx, WSS_TX, &txn, s->app + s->appn, WSS_APP - s->appn, &an);
+        if (txn > 0) wss_send_all(s->fd, tx, txn, d);
+        if (rc < 0) { wss_srv_free(s); return -EPROTO; }
+        if (cons > 0) { s->netn -= cons; if (s->netn) memmove(s->net, s->net + cons, (size_t)s->netn); }
+        s->appn += an;
+        if (s->t.state == PX_TLSS_FAILED || s->t.state == PX_TLSS_CLOSED) { wss_srv_free(s); return -EPROTO; }
+    }
+    lph_set_xport(c, s, wss_srv_send, wss_srv_recv, wss_srv_pend, wss_srv_free);
+    return 0;
+}
+
+lph_conn_t *wss_accept(int lfd, const px_tls_cred *cred, const unsigned char seed[32], int timeout_ms) {
+    wss_acc_ctx ac;
+    ac.cred = cred; ac.timeout_ms = timeout_ms;
+    return lph_accept_x(lfd, seed, timeout_ms, 1, wss_srv_open, &ac);
+}
