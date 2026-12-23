@@ -34,6 +34,13 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | [cxkv](cxkv/README.md) | Command line for the `pkgs/kv` key-value store |
 | [cxvault](cxvault/README.md) | File encryption in the age v1 format |
 
+## Developer tools
+
+| App | What it is |
+| --- | --- |
+| [cxdis](cxdis/README.md) | Disassembler for x86_64 and arm64 (ELF, Mach-O, PE, raw) |
+| [cxas](cxas/README.md) | Assembler for x86_64 and arm64: text lines in, listing or raw bytes out |
+
 ## Virtual machines and containers
 
 | App | What it is |
