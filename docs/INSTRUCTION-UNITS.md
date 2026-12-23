@@ -81,8 +81,13 @@ its wrapper tests the feature bits and runs the code, and its `#else` branch is 
    is constant time; `crypto.aes` (table-based) and `crypto.gcm` are not.
 
 `tools/check-instruction-units.cx` holds rules 1 to 3, the listing side of rules 5 to 7 (forbidden
-instructions and registers, branch targets, the one spelling) and the presence of the check. That the
-listing equals the bytes is held by review today and by the cx disassembler once it is in the tree.
+instructions and registers, branch targets, the one spelling) and the presence of the check.
+`tools/check-unit-listings.cx` holds that the listing is the bytes: it decodes every array line with the
+tree's own decoders (`pkgs/asm`) at the line's offset and fails unless the line is exactly one
+instruction (one word on arm64) and the decoded text equals the comment. An encoding the decoder does
+not know fails. So write one instruction to a line, in GNU objdump `-M intel` spelling for x86_64 and
+llvm-objdump spelling for arm64, with branch targets as offsets into the array; `cxdis --raw` prints
+that spelling.
 A unit reaches a program through `#include`, so the build and run caches follow its bytes: changing
 one byte of a unit changes the next `cx run` (checked on both backends).
 `tools/check-purity.cx` allows only these file names; `tools/check-no-include.cx` allows an owner exactly
