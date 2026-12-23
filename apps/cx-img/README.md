@@ -71,6 +71,8 @@ contents and modes, byte-identical rebuilds, and the refusals. CI: step in the `
 `vm-kvm.yml`, which then loads the image into Docker, starts it under the Cloudflare limits, checks
 `/healthz` and that `docker stop` exits 0 (no new workflow file; docs/CI.md rule 2).
 
+Robustness, rollout and warm-pool design for Cloudflare: [DESIGN.md](DESIGN.md).
+
 ## Open until a real deployment (Cloudflare Containers)
 
 What the docs (looked up 2026-12-23) fix: `linux/amd64` only; disk is reset on sleep or restart;
