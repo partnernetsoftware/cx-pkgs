@@ -63,7 +63,9 @@ conversion; it installs itself through the std hook when a program uses it.
    A path that already exists as a Windows path (`C:\x`, `C:/x`, relative) is never rewritten.
 3. **Virtual `/etc`.** `passwd`, `group`, `shells` generated from the Windows account (user name, SID-derived
    uid/gid, home directory); `root` is the local administrator.
-4. **Mode and owner store.** The NTFS stream `cxmode` that the cxsh `chmod` builtin already uses becomes the
+4. **Mode and owner store.** (Done in std for the mode: `sy_chmod`, `sy_fchmod`, `sy_stat`, `sy_lstat`, `sy_fstat` and
+   `sy_access` use the stream; umask at creation and the owner are WIN-MODE-UMASK in docs/port-gaps-2026-12.md. It is
+   bookkeeping, not protection: Windows decides access by its ACLs.) The NTFS stream `cxmode` that the cxsh `chmod` builtin already used becomes the
    package's store: `sy_stat` reports mode bits from the stream (else the synthetic ones), `sy_chmod` writes
    it, file creation applies the process umask to the new file's stream. Owner and group come from the file's
    owner SID through the same account table as `/etc/passwd`. Without streams (FAT, network shares, archives)
