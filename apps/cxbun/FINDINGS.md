@@ -30,6 +30,8 @@ ratios, not as exact figures.
 | F15 | The default backend for x86_64 refuses a variable that is a two-dimensional array of structs, `T rows[4][3];`; arm64, Tape, the same array as a struct member and two-dimensional arrays of numbers compile | refused |
 | F16 | A program cannot ask how much stack is left. A recursive reader has to pick a fixed depth limit; past the stack the default backend dies with a segmentation fault, Tape stops with a message and exit 125, and Tape needs 1.3 to 1.7 times the stack per call | missing |
 | F17 | `strtoull` is not in the libc; `ldexp` is known to Tape and refused by the default backend | missing, backends differ |
+| F18 | Number text is slow in both directions: `strtod` takes 3 to 5 microseconds a number, and `tx_dtoa_shortest` of `text.num`, the shortest form that reads back, 30 to 34 | 35x to 50x glibc reading; printing, 13 times cx's own `%.17g` |
+| F19 | std knows no Unicode property: nothing says whether a code point is a letter, may start an identifier, or is white space | std, missing |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -161,6 +163,34 @@ point at each other (`struct bni_node` with `bni_node **items`), and both backen
 self-referential type, the arrays of pointers and 512 levels of recursion over them without
 comment. What it showed is not in the compiler but in the layout: F5, for the third time.
 
+The ninth part is the JSON5 reader of `src/parsers` (1,000 lines of cx for 1,260 of Rust: a
+scanner that hands out one token at a time and a recursive descent over the tokens that builds
+a tree of nodes, one allocation each; identifiers in every script through two tables of code
+point ranges). A document of 40,000 records (9.5 MB: keys without quotes, both quotes, a
+comment per record, hex and signed numbers, commas after the last item) read 10 times:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- |
+| 5.0 to 6.1 s | 4.9 to 7.2 s | 2.5 to 3.1 s | 2.0 to 2.2 s |
+
+    cx build apps/cxbun/bench-json5.cx -o b && time ./b 40000
+
+About 2 times unoptimized C and 2.5 times optimized C. The two gcc columns are close because
+most of the time under gcc is the allocator, 1.6 million small blocks for one read: the
+reader's own functions are 0.9 s of the 2.8 s at `-O0`. So this part is half an allocator
+benchmark, and cx's allocator holds up (F12 has the figures); the other half is F1 again,
+21 million calls of the scanner and 37 million of a one-line `peek` for ten reads.
+
+Correctness gave no trouble in the reader: it compiled on the first try, and the one
+difference the first 20,000 random documents showed was the port's (which token an error
+is charged to when a token fails half way). After that, 320,000 documents gave the same
+value or message as `Bun.JSON5.parse`, on both backends and with the floor compiler, hex
+numbers of 26 digits rounded to the nearest double included: a `uint64_t` converts to
+`double` correctly on both backends. What the part showed is around the reader. Printing
+a document with fractions took 6 to 7 times as long as reading it, which is F18. The tables it
+needed are F19. And its extractor is the fourth file with a copy of code that a sibling
+already has (F5).
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -259,6 +289,9 @@ eighth part, between two tools: `tools/extract-ini-vectors.cx` reads the same Ja
 literals as the JSON extractor (strings, template texts, object literals) and has its own
 copy of that reader, about 550 lines, because a file in `tools/` can share code with a file
 beside it only as a module, and a module there is found only through the root table.
+The JSON5 extractor of the ninth part is the third copy of that reader, and
+`bun/json5.cx` has a buffer type and a node tree that `bun/ini.cx` also has, because a
+module can share a `static` helper with its sibling only by exporting it to everyone.
 
 ## F6. What the language does not have, seen from a Rust original
 
@@ -598,3 +631,55 @@ int main(void) {
 The two backends disagree about what a `.cx` file may call without a declaration. A file
 tried on Tape alone would not build for the default backend. The port multiplies by two in a
 loop instead.
+
+## F18. Reading and printing a number
+
+```c
+#pragma cx use text.num
+int main(int argc, char **argv) {
+    int mode = argc > 1 ? argv[1][0] : 'r';
+    long i; double sum = 0; char text[64]; char dg[32]; int point = 0; long k = 0;
+    for (i = 0; i < 200000; i = i + 1) {
+        double v = 437.389 + (double)i * 0.000123456789;
+        if (mode == 'r') sum = sum + strtod(i % 2 ? "437.38912345678901" : "0.1", 0);
+        else if (mode == 'w') k = k + tx_dtoa_shortest(v, dg, (int)sizeof dg, &point, TX_TIE_EVEN);
+        else if (mode == 'g') k = k + snprintf(text, sizeof text, "%.17g", v);
+        else k = k + (long)v;
+    }
+    printf("%f %ld\n", sum, k);
+    return 0;
+}
+```
+
+200,000 numbers each, the loop alone taking 0.004 s everywhere:
+
+| | cx default | cx `--via-tape` | `gcc -O0` with glibc |
+| --- | --- | --- | --- |
+| `r`: `strtod` | 0.65 s | 0.93 s | 0.019 s |
+| `g`: `snprintf("%.17g")` | 0.50 s | 1.84 s | 0.10 s |
+| `w`: `tx_dtoa_shortest` | 6.7 s | 6.0 s | (glibc has none) |
+
+`strtod` is 3.2 microseconds a number on the default backend and 4.7 on Tape, 35 and 50
+times glibc, for a short text like `0.1` as much as for a long one. `%.17g` is 5 times glibc
+on the default backend and 18 times on Tape. The shortest round-trip form, which every JSON
+printer needs (it is what JavaScript prints), costs 30 to 34 microseconds: `text.num` does it
+with exact arithmetic on numbers of 36 words, every operation over all 36 whatever the value.
+All three give correct answers (the JSON part checked 20,000 texts and every printed
+number); the cost is the finding. In the port it shows as soon as a document has fractions:
+a 10 MB JSON5 file with three fractions a record is read in 1.0 s, more than half of it in
+`strtod`, and printed in 5.6 to 7.2 s.
+The known fast methods (a table of powers of ten and 128-bit products for reading; Ryu or
+Schubfach for printing) need a 64 by 64 to 128 bit multiply, which is F4.
+
+## F19. No Unicode properties in std
+
+A JSON5 key may be any JavaScript identifier, so the reader has to know for every code point
+whether it may start one and whether it may continue one. std has `text.utf8` for the
+encoding and nothing for what a code point is: no letter or digit test above ASCII, no
+identifier tables, no white space property, no case mapping. The port ships its own:
+`tools/extract-id-tables.cx` reads upstream's two-stage tables out of the Rust source and
+writes `bun/idtab.cx`, 658 and 766 ranges with a binary search (25 KB of source). The
+transpiler, the CSS and Markdown parts and anything that lower-cases text will each need
+more of the same. A `text.unicode` module generated from the Unicode data files, with the
+version it was made from in its name, would be the place; the tables are data, so it can
+grow one property at a time.
