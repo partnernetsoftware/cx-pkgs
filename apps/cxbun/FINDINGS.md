@@ -22,7 +22,7 @@ ratios, not as exact figures.
 | F7 | `__builtin_popcountl`, `__builtin_clzl` and `__builtin_ctzl` work but are slow loops, not one instruction | 23x, 6.5x and 2.4x `gcc -O0` |
 | F8 | `realloc` that grows a block is slow: 4.5 times slower than `malloc` + `memcpy` + `free` written by hand under cx itself | 13x glibc at 4 KB |
 | F9 | The default backend refuses `T x = a.b[i];` for a struct `T`; Tape compiles it | refused |
-| F10 | std has no directory handles on all six targets: no listing or `stat` relative to an open directory on Windows, no link kind in a Windows listing, no file identity from `sy_stat` there, names above 255 bytes end a listing | std |
+| F10 | std has no directory handles on all six targets: no listing or `stat` relative to an open directory on Windows, no link kind in a Windows listing, no file identity from `sy_stat` there, names above 255 bytes end a listing || std, closed |
 | F11 | The default backend for arm64 does not find a struct member whose name has 32 characters or more; x86_64 and Tape do | refused |
 | F12 | The libc routines for small blocks are slow: `memmove` to an overlapping place, `memcmp`, `strlen`, and to a lesser degree `memcpy`, `malloc` and `free` | 14x, 5x to 10x, 6x to 10x, 3x and 2.5x glibc |
 | F13 | Under `--via-tape`, a call to a function that is `static` in another module is reported as "Tape parser stopped near" some other statement; the default backend names the function and the cause | message |
@@ -315,10 +315,17 @@ same long path again for every entry. cx std has pieces of this, but not on all 
 - 32 iterators can be open at once (a fixed table), and the comment above `sy_dir_t` still says
   that Windows is `-ENOSYS` for these calls, which the code below it no longer is.
 
-None of it stopped the port, and the link cases have not been seen on a Windows machine yet (the
-check prints them there without judging them). This is std, not base: a handle-based iterator with
-kinds (`sy_dir_openat`, `sy_dir_next` on it, `sy_statat`) on six targets, the link kind and a file
+None of it stopped the port. This is std, not base: a handle-based iterator with kinds
+(`sy_dir_openat`, `sy_dir_next` on it, `sy_statat`) on six targets, the link kind and a file
 identity on Windows would close it, and cxsh, cxpax and cxdiff walk directories too.
+
+**Closed in std** (cx-pkgs PR 395): `sy_openat_dir`, `sy_statat`, `sy_dir_openat`,
+`sy_dir_next_name` and `sy_dir_fd` are on all six targets, with
+`std/sys/tests/check-dir-handles.cx`. The walk now uses them, and its link cases are judged on
+Windows. The first Windows run of that test also showed what the 256-byte name field cost
+elsewhere: `sy_remove_all` stopped at an entry with a 765-byte name, which is fixed too. Still
+open from this list: the walk opens each directory by its path, not below its parent's handle;
+`sy_fstat` fails on a Windows directory descriptor; 32 iterators at once.
 
 ## F11. A member name of 32 characters, arm64 only
 

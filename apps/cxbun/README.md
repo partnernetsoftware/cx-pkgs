@@ -159,11 +159,12 @@ Two things upstream does that the port keeps, because the aim is the same answer
 ## Open on Windows
 
 The walk builds for Windows and the 133 upstream cases are judged there like everywhere else.
-The ten check cases that need links are printed on Windows and not judged: std's directory
-listing gives no link kind there and `sy_stat` no file identity (FINDINGS.md, F10), the port
-works around both, and that has not been seen on a Windows machine yet. When a run shows them
-passing, the `judged = 0` in `tests/check-cxbun.cx` goes away. Not looked at on Windows at all:
-UNC paths and upstream's kernel name filter.
+The ten check cases that need links are judged on Windows too, wherever real links can be made:
+the walk lists a directory from its handle and takes link kinds and file identity from std's
+directory-handle calls (`sy_dir_openat`, `sy_statat`), which came out of this port (FINDINGS.md,
+F10). A Windows that refuses to make links, and Wine, which only pretends to, still print those
+cases without judging them. Not looked at on Windows at all: UNC paths and upstream's kernel
+name filter.
 
 `which` with the Windows rules is judged on every system, Windows included, but only against a
 plain tree: links, app execution aliases (which upstream takes as existing without following
