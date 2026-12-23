@@ -41,6 +41,15 @@ owner's account, so a red run on any branch, however temporary, lands in the own
    skills, and `docs/`) runs the static gates and the lnx/x86_64 cell; the other cells are left
    out of the run (`tools` job, `cells` step), and `ci-ok` still reports. Main and manual runs
    always run every cell.
+   `vm-kvm.yml` starts with a `plan` job (`tools/check-ci-vm-plan.cx`, rows in `facts/ci-vm-groups.tsv`):
+   a pull request or push runs only the groups (vm, runner, containers, darwin, win32) whose paths
+   changed; markdown and comment-only edits change nothing, and the workflow, the planner, the table,
+   an unknown base or a non-push event run every group. The run's summary prints `LEFT TO MAIN/NIGHT`
+   for the groups left out; main runs the groups its diff reaches and a nightly run (02:41 UTC) runs
+   all of them. The jobs run in three chains (`needs`, `max-parallel: 1` on the matrices), so one run
+   holds at most three hosted places at a time instead of 13 to 26. `ports-native.yml` runs its std
+   shards two at a time, the latest-release shards after the floor shards, and never cancels a started
+   run on main.
    The two osx cells of a pull request run only when its change can reach macOS
    (`tools/check-ci-mac-plan.cx`, rules in `facts/ci-darwin-paths.tsv`): a changed path
    `ci.yml`, the planner or the floor pin (other workflows are judged by their own diff: an edit near a
