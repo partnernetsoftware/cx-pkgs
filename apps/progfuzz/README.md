@@ -78,6 +78,11 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   `--via-tape` are clean. Two shapes found: a file-scope `int` that is first drained by
   `while (g--)` and then set through `setv(&g, 8)` runs the next `while (g--)` 41 times instead of
   8, and an `unsigned` old value from `n--` after the wrap to 4294967295 is read as -1.
+  64-bit `unsigned long long` and `unsigned long` variables are covered too, with values that have the
+  top bit set or sit just below the maximum, prefix and postfix forms, quotient, remainder, shift and
+  `double` conversion of the result, and a constant-bound reverse loop `for (i = 3; --i < 3; )`: 59 of
+  200 cases differ on the default x86_64 backend of v0.5.150 (the value of `++n` on a 64-bit unsigned is
+  treated as signed), `--via-tape` and lnx/arm64 are clean.
 - `--gen variadic`: variadic functions with 1-7 variadic arguments (int, long long, unsigned, double,
   string pointers) behind a fixed lead that is a plain int, a `double` or a by-value struct (16 and
   24 bytes). Each is called directly, through a pointer to a variadic function type and through a
