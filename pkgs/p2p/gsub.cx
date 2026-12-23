@@ -30,7 +30,10 @@
  * every mesh and not grafted; below -10 (gossip) we send it no IHAVE and ignore its IHAVE/IWANT; below -50 (publish) our own messages are not sent to it;
  * below -80 (graylist) its RPCs are dropped unread. Fanout: for a topic we are not subscribed to and with flooding off, publishing keeps a set of up to D
  * peers per topic for 60 s after the last publish instead of choosing new peers each time.
- * Not done: peer exchange (PRUNE peers are parsed and ignored, none sent), broken-IWANT-promise and mesh-delivery penalties, signed peer records, RSA/ECDSA/secp256k1 authors
+ * Peer exchange: a PRUNE we send for an overfull mesh or an unsubscribe carries up to 16 other mesh peers of that topic with score >= 0 (peer ids only, no signed
+ * records); a PRUNE from a peer scoring at least gs_set_px_accept (default 0) queues its peers, and gs_px_next hands them to the caller, who finds addresses
+ * (kad, disco) and dials. Own id, connected peers and queued duplicates are skipped.
+ * Not done: signed peer records in PX, broken-IWANT-promise and mesh-delivery penalties, signed peer records, RSA/ECDSA/secp256k1 authors
  * (messages from them are dropped), IDONTWANT sending, per-peer rate limits. */
 #define GS_W_FD 1.0
 #define GS_FD_CAP 20.0
@@ -44,7 +47,7 @@
 #define GS_FANOUT_MS 60000
 enum { GS_MAXPEERS = 16, GS_MAXTOPICS = 8, GS_TOPICLEN = 64, GS_IDMAX = 64, GS_MCACHE = 192, GS_SEEN = 768, GS_DELIV = 32, GS_MAXRPC = 200000,
        GS_D = 6, GS_DLO = 5, GS_DHI = 12, GS_DLAZY = 6, GS_HIST = 5, GS_GOSSIP = 3, GS_HB_MS = 1000, GS_BACKOFF_MS = 60000, GS_SEEN_MS = 120000,
-       GS_DW = 32, GS_WANT = 128, GS_MAXDATA = 1 << 16 };
+       GS_PXQ = 32, GS_PXMAX = 16, GS_DW = 32, GS_WANT = 128, GS_MAXDATA = 1 << 16 };
 
 typedef struct gs_s gs_t;
 typedef int (*gs_validate_fn)(const char *topic, const unsigned char *from38, const unsigned char *data, long n, void *ctx);
@@ -72,6 +75,7 @@ struct gs_s {
     int d, dlo, dhi, dlazy, flood; long hb_ms;               /* parameters: defaults are the spec's D=6 Dlo=5 Dhi=12 Dlazy=6, flood publishing on, 1 s heartbeat */
     gs_validate_fn validate; void *vctx;
     int scoring; long next_decay;
+    double px_thr; unsigned char px[GS_PXQ][38]; int px_t[GS_PXQ]; int px_head, px_n;
     long n_in, n_dup, n_bad, n_fwd, n_pub, n_gray;
 };
 
@@ -94,7 +98,7 @@ gs_t *gs_new(const unsigned char seed[32]) {
     for (i = 0; i < 8; i++) g->rng = (g->rng << 8) | r[i];
     if (!g->rng) g->rng = 0x9e3779b97f4a7c15ULL;
     g->seqno = (unsigned long long)gs_now() * 1000000ULL + (g->rng & 0xfffff);       /* an increasing start, like other implementations' clock-based counter */
-    g->d = GS_D; g->dlo = GS_DLO; g->dhi = GS_DHI; g->dlazy = GS_DLAZY; g->flood = 1; g->hb_ms = GS_HB_MS; g->scoring = 1;
+    g->d = GS_D; g->dlo = GS_DLO; g->dhi = GS_DHI; g->dlazy = GS_DLAZY; g->flood = 1; g->hb_ms = GS_HB_MS; g->scoring = 1; g->px_thr = 0.0;
     g->next_hb = gs_now() + g->hb_ms; g->next_decay = gs_now() + GS_DECAY_MS;
     return g;
 }
@@ -236,6 +240,18 @@ static void gs_ctl_prune(gs_ctl *c, const char *topic) {
     o.b = c->b + c->n; o.n = 0; o.cap = (long)sizeof c->b - c->n; o.err = 0; gs_bfield(&o, 4, t, w.n);
     if (!w.err && !o.err) c->n += o.n;
 }
+static void gs_ctl_prune_px(gs_ctl *c, const char *topic, const unsigned char *ids, int n) {
+    unsigned char t[GS_PXMAX * 44 + 112]; gs_buf w, o; int i;
+    w.b = t; w.n = 0; w.cap = sizeof t; w.err = 0; gs_bfield(&w, 1, (const unsigned char *)topic, (long)strlen(topic));
+    for (i = 0; i < n; i++) {
+        unsigned char pi[44]; gs_buf q;
+        q.b = pi; q.n = 0; q.cap = sizeof pi; q.err = 0; gs_bfield(&q, 1, ids + i * 38, 38);
+        if (!q.err) gs_bfield(&w, 2, pi, q.n);
+    }
+    gs_bvar(&w, 3, GS_BACKOFF_MS / 1000);
+    o.b = c->b + c->n; o.n = 0; o.cap = (long)sizeof c->b - c->n; o.err = 0; gs_bfield(&o, 4, t, w.n);
+    if (!w.err && !o.err) c->n += o.n;
+}
 static void gs_ctl_ihave(gs_ctl *c, const char *topic, const unsigned char *ids, const int *idl, int n) {
     unsigned char t[1900]; gs_buf w, o; int i;
     w.b = t; w.n = 0; w.cap = sizeof t; w.err = 0; gs_bfield(&w, 1, (const unsigned char *)topic, (long)strlen(topic));
@@ -348,13 +364,19 @@ static void gs_graft_to(gs_t *g, int t, unsigned set) {
         gs_flush_ctl(&g->peer[i], &c);
     }
 }
-static void gs_prune_from(gs_t *g, int t, unsigned set) {
+static void gs_prune_from(gs_t *g, int t, unsigned set, int px) {
     int i;
+    unsigned mesh0 = g->topic[t].mesh;                                 /* PX names the mesh as it was before this round of prunes */
     for (i = 0; i < GS_MAXPEERS; i++) if (set & (1u << i)) {
         gs_ctl c; c.n = 0;
         g->topic[t].mesh &= ~(1u << i);
         g->peer[i].backoff[t] = gs_now() + GS_BACKOFF_MS;
-        gs_ctl_prune(&c, g->topic[t].name);
+        if (px) {
+            unsigned char ids[GS_PXMAX * 38]; int n = 0, j;
+            for (j = 0; j < GS_MAXPEERS && n < GS_PXMAX; j++)
+                if (j != i && (mesh0 & (1u << j)) && !(set & (1u << j)) && gs_peer_score(&g->peer[j]) >= 0.0) { memcpy(ids + n * 38, g->peer[j].id, 38); n++; }
+            gs_ctl_prune_px(&c, g->topic[t].name, ids, n);
+        } else gs_ctl_prune(&c, g->topic[t].name);
         gs_flush_ctl(&g->peer[i], &c);
     }
 }
@@ -382,7 +404,7 @@ int gs_subscribe(gs_t *g, const char *topic) {
 int gs_unsubscribe(gs_t *g, const char *topic) {
     int t = gs_topic_find(g, topic, 0), i;
     if (t < 0 || !g->topic[t].subscribed) return 0;
-    gs_prune_from(g, t, g->topic[t].mesh);
+    gs_prune_from(g, t, g->topic[t].mesh, 1);
     g->topic[t].subscribed = 0;
     for (i = 0; i < GS_MAXPEERS; i++) if (g->peer[i].used) gs_send_sub(&g->peer[i], topic, 0);
     gs_topic_gc(g, t);
@@ -418,10 +440,10 @@ static void gs_heartbeat(gs_t *g) {
         int sz;
         if (!g->topic[t].used || !g->topic[t].subscribed) continue;
         bad = g->topic[t].mesh & ~gs_above(g, g->topic[t].mesh, 0.0);      /* a peer with a negative score leaves the mesh */
-        if (bad) gs_prune_from(g, t, bad);
+        if (bad) gs_prune_from(g, t, bad, 0);
         sz = gs_popcount(g->topic[t].mesh);
         if (sz < g->dlo) gs_graft_to(g, t, gs_pick(g, gs_graftable(g, t), g->d - sz));
-        else if (sz > g->dhi) gs_prune_from(g, t, gs_pick(g, g->topic[t].mesh, sz - g->d));
+        else if (sz > g->dhi) gs_prune_from(g, t, gs_pick(g, g->topic[t].mesh, sz - g->d), 1);
         /* gossip: IHAVE for the ids of the last GS_GOSSIP windows to GS_DLAZY peers outside the mesh */
         {
             unsigned char ids[64][GS_IDMAX]; int idl[64], n = 0;
@@ -521,15 +543,32 @@ static void gs_on_control(gs_peer_t *p, const unsigned char *b, long n) {
                 gs_ctl_prune(&reply, tp);
                 if (t >= 0) p->backoff[t] = gs_now() + GS_BACKOFF_MS;
             } else g->topic[t].mesh |= 1u << p->idx;
-        } else if (f == 4) {                               /* PRUNE{topicID=1, peers=2, backoff=3}: peers are ignored */
-            int f2, w2; unsigned long long v2, bo = GS_BACKOFF_MS / 1000; const unsigned char *q2, *r = q; long l2, u2, lf = len; char tp[GS_TOPICLEN]; int has = 0, t;
+        } else if (f == 4) {                               /* PRUNE{topicID=1, peers=2, backoff=3}: peers are PX candidates */
+            int f2, w2; unsigned long long v2, bo = GS_BACKOFF_MS / 1000; const unsigned char *q2, *r = q; long l2, u2, lf = len; char tp[GS_TOPICLEN]; int has = 0, t, npx = 0;
+            const unsigned char *pxq[GS_PXMAX]; long pxl[GS_PXMAX];
             while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
                 r += u2; lf -= u2;
                 if (f2 == 1 && w2 == 2 && l2 < GS_TOPICLEN) { memcpy(tp, q2, (size_t)l2); tp[l2] = 0; has = 1; }
                 else if (f2 == 3 && w2 == 0) bo = v2;
+                else if (f2 == 2 && w2 == 2 && npx < GS_PXMAX) { pxq[npx] = q2; pxl[npx] = l2; npx++; }
             }
             if (!has) continue;
             t = gs_topic_find(g, tp, 0);
+            if (t >= 0 && g->topic[t].subscribed && npx > 0 && gs_peer_score(p) >= g->px_thr) {
+                int k;
+                for (k = 0; k < npx; k++) {
+                    int f3, w3; unsigned long long v3; const unsigned char *q3, *r3 = pxq[k]; long l3, u3, lf3 = pxl[k];
+                    while ((u3 = pb_next(r3, lf3, &f3, &w3, &v3, &q3, &l3)) > 0) {
+                        r3 += u3; lf3 -= u3;
+                        if (f3 == 1 && w3 == 2 && l3 == 38) {
+                            int j, dup = memcmp(q3, g->id, 38) == 0;
+                            for (j = 0; j < GS_MAXPEERS && !dup; j++) if (g->peer[j].used && memcmp(g->peer[j].id, q3, 38) == 0) dup = 1;
+                            for (j = 0; j < g->px_n && !dup; j++) if (memcmp(g->px[(g->px_head + j) % GS_PXQ], q3, 38) == 0) dup = 1;
+                            if (!dup && g->px_n < GS_PXQ) { int s = (g->px_head + g->px_n) % GS_PXQ; memcpy(g->px[s], q3, 38); g->px_t[s] = t; g->px_n++; }
+                        }
+                    }
+                }
+            }
             if (t >= 0) { g->topic[t].mesh &= ~(1u << p->idx); p->backoff[t] = gs_now() + (long)(bo > 3600 ? 3600 : bo) * 1000; }
         } else if (f == 5) {                               /* IDONTWANT{messageIDs=1} */
             int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
@@ -672,6 +711,16 @@ int gs_topic_peers(gs_t *g, const char *topic) { int t = gs_topic_find(g, topic,
 long gs_stat(const gs_t *g, int which) { return which == 0 ? g->n_in : which == 1 ? g->n_dup : which == 2 ? g->n_bad : which == 3 ? g->n_fwd : which == 5 ? g->n_gray : g->n_pub; }
 double gs_score(const gs_t *g, int peer) { return peer < 0 || peer >= GS_MAXPEERS || !g->peer[peer].used ? 0.0 : gs_peer_score(&g->peer[peer]); }
 void gs_set_scoring(gs_t *g, int on) { g->scoring = on != 0; }
+void gs_set_px_accept(gs_t *g, double thr) { g->px_thr = thr; }
+/* Hands out one peer id learned by peer exchange (38 bytes) and the topic name it was offered for; 1 if there was one, 0 if the queue is empty. */
+int gs_px_next(gs_t *g, unsigned char id[38], char *topic, int cap) {
+    int s;
+    if (g->px_n == 0) return 0;
+    s = g->px_head; memcpy(id, g->px[s], 38);
+    if (topic && cap > 0) { strncpy(topic, g->topic[g->px_t[s]].name, (size_t)cap - 1); topic[cap - 1] = 0; }
+    g->px_head = (g->px_head + 1) % GS_PXQ; g->px_n--;
+    return 1;
+}
 
 int gs_poll(gs_t *g, long ms) {
     sy_deadline_t d = sy_deadline_in(ms);
