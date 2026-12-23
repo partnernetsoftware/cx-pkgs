@@ -425,8 +425,16 @@ These are the places where a pass here can still fail on Windows, or the reverse
   for Visual Studio's setup class; any other class it does not have ends the run by name.
 - An I/O completion port gets a packet for each overlapped `ReadFile`, `WriteFile` and
   `ConnectNamedPipe` on a handle tied to it, whether it finished at once or later, and for
-  `PostQueuedCompletionStatus`. Sockets, `GetQueuedCompletionStatusEx` and
-  `SetFileCompletionNotificationModes` are not there; a port holds 256 packets.
+  `PostQueuedCompletionStatus`. Sockets and `SetFileCompletionNotificationModes` are not
+  there; a port holds 256 packets.
+- A job object can report to a completion port
+  (`SetInformationJobObject(JobObjectAssociateCompletionPortInformation)`): a packet when a
+  process joins, one when a member ends, and one when the job runs empty, with the process
+  id in the place of the `OVERLAPPED` pointer. Members are the processes this one started
+  and assigned; what they start in turn gives no packets of its own and only delays the
+  "empty" packet through its process group. A job keeps the first port it was given.
+  `pkgs/win/check-job-port.cx` holds the packets as measured on Windows Server 2025 and on
+  Windows 11 arm64.
 - A heap block knows the size that was asked for (`HeapSize`). `HeapFree`, `HeapReAlloc` and
   `HeapSize` on memory that `HeapAlloc` did not give end the run by name; `HeapValidate`
   answers 1 without looking.

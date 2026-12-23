@@ -15,6 +15,7 @@ linked in: the system library is loaded at run time and the shader is written by
 | `gpu.gpu` | one set of calls over the three backends: finds a device (Metal, then Direct3D 12, then Vulkan), and runs on the CPU when there is none. Software devices are not taken unless asked for (`GG_ANY_DEVICE`) |
 | `gpu.kern` | describes a kernel as data: up to four typed buffers (u32, i32, f32), eight parameters, arithmetic, comparisons, select, if/else and loops with a fixed upper bound. Every result is defined (wrapping integers, x/0 = 0, shifts masked to 5 bits, saturating float to integer conversion, reads outside a buffer give 0 and writes outside are dropped), and `gk_eval` runs it on the CPU |
 | `gpu.ksl` | writes a `gpu.kern` kernel as Metal Shading Language and as HLSL text with those same results |
+| `gpu.ksv` | writes a `gpu.kern` kernel as a SPIR-V compute module, word by word, for Vulkan |
 
 ```c
 #pragma cx use gpu.spv
@@ -74,9 +75,10 @@ gg_kern_submit(&c, &k, &g, &j);   /* Metal or Direct3D 12 device, otherwise gk_e
 gg_kern_finish(&c, &j);
 ```
 
-Kernels go to the device on Metal and Direct3D 12. A context that landed on Vulkan runs them on
-the CPU for now (`gg_kern_on_device` says which): the SPIR-V writer covers only the one-buffer
-formulas of `gpu.spv` so far. Integer results are the same bit for bit on every backend; float
+Kernels go to the device on Metal, Direct3D 12 and Vulkan, and to `gk_eval` when the context
+is the CPU (`gg_kern_on_device` says which). Each backend keeps the last eight compiled kernels of a
+context, so only the first job of a kernel pays for compiling it (`gg_kern_reused` counts the
+jobs that did not). Integer results are the same bit for bit on every backend; float
 results are computed with the device's own single-precision arithmetic (Metal's fast-math is
 turned off for kernels) and the check allows a relative 1e-5. One difference is allowed and
 counted by the check: a device may treat a float below the smallest normal magnitude as zero
@@ -90,7 +92,7 @@ Results are 0 or `-errno`; `gv_open` returns `-ENOENT` when the machine has no V
 | Target | Interface | State |
 | --- | --- | --- |
 | macOS arm64 | Metal (`gpu.mtl`) | **run on a real GPU**: Apple M4 Pro, in CI (`CHECK_GPU metal name=Apple M4 Pro`) |
-| macOS x86_64 | Metal (`gpu.mtl`) | known break on the 0.5.147 floor (that compiler leaves the stack misaligned for the call into the Objective-C runtime); fixed in cx 0.5.150, not yet run |
+| macOS x86_64 | Metal (`gpu.mtl`) | built and run in CI since the floor moved to cx 0.5.151 (0.5.147 left the stack misaligned for the call into the Objective-C runtime); the checks print which device the hosted Intel Mac offers, and it is not counted as a GPU result here |
 | Windows x86_64, arm64 | Direct3D 12 (`gpu.d3d`) | software adapter only (WARP, on CI runners): proves the path, **not yet run on a GPU** |
 | Windows x86_64, arm64 | Vulkan (`gpu.vk`) | second choice on Windows; run only under Wine on a CPU device, **not yet run on a GPU** |
 | Linux x86_64 | Vulkan (`gpu.vk`) | both backends; Mesa lavapipe only (a CPU Vulkan device), **not yet run on a GPU** |
@@ -124,5 +126,8 @@ cases, floats with NaN and infinities, nested loops with out-of-range stores) co
 same computation written directly in C, the two shader texts, and the same kernels through
 `gg_kern_submit` forced to the CPU, on the default device and with software devices allowed. It
 prints `CHECK_KERN run <label> backend=... on_device=0|1` and how many floats were bit-exact.
+It ends with timings of the float kernel over 1024 to 2097152 elements (`CHECK_KERN time n=...
+device_ms=... again_ms=... c_ms=... eval_ms=...`): the device call from submit to finish, twice,
+against the same computation in C compiled by cx on one thread and against `gk_eval`.
 `--emit FILE` writes a module for `spirv-val`. To get a device on a Linux machine without a GPU,
 install Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu).
