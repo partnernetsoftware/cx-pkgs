@@ -1,0 +1,300 @@
+/* Checks pkgs/ipc/chan.cx: blocking send/recv (kinds, ids, empty body, a frame that arrives in
+   pieces, timeout, EOF, an oversize frame, a body larger than the buffer), and the loop mode on
+   both sys.aio back ends: ordered delivery of 20000 messages, request/reply with matching ids,
+   a call that times out and whose late reply is dropped, calls failing with -ECONNRESET when the
+   peer closes, the high-water mark with a peer that does not read, a protocol error, chan_close
+   from inside a callback. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.net
+#pragma cx use sys.time
+#pragma cx use sys.aio
+#pragma cx use testx.check
+#pragma cx use ipc.chan
+
+static void pump(sy_aio_t *L, int ms) {
+    long end = (long)(sy_mono_ns() / 1000000) + ms;
+    while ((long)(sy_mono_ns() / 1000000) < end) (void)sy_aio_step(L, 5);
+}
+
+/* ---- blocking ---- */
+
+static void check_blocking(void) {
+    chan_t *a, *b;
+    int kind, rc, sv[2];
+    unsigned id;
+    unsigned char buf[64];
+    long n;
+    static unsigned char big[3000];
+
+    rc = chan_pair(&a, &b, 0);
+    tk_ok(rc == 0 && a && b, "pair");
+    rc = chan_send(a, CHAN_REQ, 77, "hello", 5);
+    n = chan_recv(b, &kind, &id, buf, sizeof buf, 1000);
+    tk_ok(rc == 0 && n == 5 && kind == CHAN_REQ && id == 77 && memcmp(buf, "hello", 5) == 0, "send-recv");
+    rc = chan_send(b, CHAN_MSG, 0, 0, 0);
+    n = chan_recv(a, &kind, &id, buf, sizeof buf, 1000);
+    tk_ok(rc == 0 && n == 0 && kind == CHAN_MSG && id == 0, "empty-body");
+    tk_ok(chan_recv(a, &kind, &id, buf, sizeof buf, 30) == -ETIMEDOUT, "timeout");
+    tk_ok(chan_recv(a, &kind, &id, buf, sizeof buf, 0) == -ETIMEDOUT, "poll-no-wait");
+
+    memset(big, 'x', sizeof big);
+    chan_send(a, CHAN_MSG, 5, big, sizeof big);
+    n = chan_recv(b, &kind, &id, buf, sizeof buf, 1000);
+    tk_ok(n == -EMSGSIZE, "body-larger-than-buffer");
+    n = chan_recv(b, &kind, &id, big, sizeof big, 1000);
+    tk_ok(n == 3000 && id == 5, "frame-stays-queued-after-emsgsize");
+    tk_ok(chan_send(a, CHAN_MSG, 1, big, 2 << 20) == -EMSGSIZE, "send-over-max-frame");
+    chan_close(a);
+    n = chan_recv(b, &kind, &id, buf, sizeof buf, 1000);
+    tk_ok(n == -EPIPE, "eof-is-epipe");
+    chan_close(b);
+
+    /* a frame in two pieces over a raw descriptor pair */
+    chan_pair_fds(sv);
+    chan_open(&b, sv[1], 0);
+    {
+        unsigned char f[17] = { 5, 0, 0, 0, 9, 0, 0, 0, CHAN_MSG, 0, 0, 0, 'p', 'i', 'e', 'c', 'e' };
+        sy_send_all(sv[0], f, 7);
+        tk_ok(chan_recv(b, &kind, &id, buf, sizeof buf, 40) == -ETIMEDOUT, "partial-header-times-out");
+        sy_send_all(sv[0], f + 7, 7);
+        tk_ok(chan_recv(b, &kind, &id, buf, sizeof buf, 40) == -ETIMEDOUT, "partial-body-times-out");
+        sy_send_all(sv[0], f + 14, 3);
+        n = chan_recv(b, &kind, &id, buf, sizeof buf, 1000);
+        tk_ok(n == 5 && id == 9 && memcmp(buf, "piece", 5) == 0, "pieces-join");
+    }
+    {   /* a length over max_frame ends the stream */
+        unsigned char f[12] = { 0, 0, 0, 0x7f, 1, 0, 0, 0, 0, 0, 0, 0 };
+        sy_send_all(sv[0], f, 12);
+        tk_ok(chan_recv(b, &kind, &id, buf, sizeof buf, 1000) == -EMSGSIZE, "oversize-length-refused");
+        {   /* the stream is shut down: the other end reads end of stream */
+            char one[1];
+            tk_ok(sy_recv(sv[0], one, 1) == 0, "bad-frame-shuts-the-stream");
+        }
+    }
+    chan_close(b);
+    sy_close(sv[0]);
+}
+
+/* ---- loop mode ---- */
+
+enum { NMSG = 20000 };
+static int g_next, g_order_bad, g_closed, g_close_err;
+static int g_replies, g_reply_err, g_reply_ok;
+static char g_reply_body[64];
+
+static void on_msg_count(chan_t *c, int kind, unsigned id, const void *buf, long n, void *ctx) {
+    (void)c; (void)ctx;
+    if (kind != CHAN_MSG || n != 4 || id != (unsigned)g_next) g_order_bad++;
+    else {
+        unsigned v;
+        memcpy(&v, buf, 4);
+        if (v != (unsigned)g_next * 7u) g_order_bad++;
+    }
+    g_next++;
+}
+
+static void on_close_note(chan_t *c, int err, void *ctx) {
+    (void)c; (void)ctx;
+    g_closed++;
+    g_close_err = err;
+}
+
+static void echo_req(chan_t *c, int kind, unsigned id, const void *buf, long n, void *ctx) {
+    (void)ctx;
+    if (kind == CHAN_REQ) {
+        if (n == 5 && memcmp(buf, "never", 5) == 0) return;   /* no answer */
+        chan_reply(c, id, buf, n);
+    }
+}
+
+static int g_cb_closed;
+static void close_in_cb(chan_t *c, int kind, unsigned id, const void *buf, long n, void *ctx) {
+    (void)kind; (void)id; (void)buf; (void)n; (void)ctx;
+    g_cb_closed++;
+    chan_close(c);
+}
+
+static void got_reply(chan_t *c, int err, const void *buf, long n, void *ctx) {
+    (void)c;
+    g_replies++;
+    g_reply_err = err;
+    if (err == 0 && n < (long)sizeof g_reply_body) { memcpy(g_reply_body, buf, (size_t)n); g_reply_body[n] = 0; g_reply_ok++; }
+    if (ctx) *(int *)ctx += 1;
+}
+
+static void check_loop(int backend, const char *tag) {
+    sy_aio_t *L;
+    chan_t *a, *b;
+    int i, rc, post_full = 0;
+    char name[96];
+    unsigned v;
+    long queued_max = 0;
+
+    snprintf(name, sizeof name, "%s.", tag);
+    rc = sy_aio_new(&L, backend);
+    tk_ok(rc == 0, "loop-new");
+    if (rc < 0) return;
+
+    /* ordered delivery with back-pressure: 20000 four-byte messages, retried on -EAGAIN */
+    chan_pair(&a, &b, 0);
+    chan_set_limits(a, 4096, 0);
+    g_next = 0; g_order_bad = 0; g_closed = 0;
+    chan_attach(L, a, 0, on_close_note, 0);
+    chan_attach(L, b, on_msg_count, on_close_note, 0);
+    for (i = 0; i < NMSG; ) {
+        v = (unsigned)i * 7u;
+        rc = chan_post(a, CHAN_MSG, (unsigned)i, &v, 4);
+        if (rc == 0) { i++; if (chan_queued(a) > queued_max) queued_max = chan_queued(a); continue; }
+        if (rc == -EAGAIN) { post_full++; (void)sy_aio_step(L, 20); continue; }
+        break;
+    }
+    pump(L, 300);
+    snprintf(name, sizeof name, "%s.ordered-%d-delivered", tag, NMSG);
+    tk_ok(i == NMSG && g_next == NMSG && g_order_bad == 0, name);
+    snprintf(name, sizeof name, "%s.queue-stays-under-high-water", tag);
+    tk_ok(post_full > 0 && queued_max <= 4096, name);
+
+    /* frames posted while a write is in flight: the queue grows past its first allocation and the
+       peer reads late, so writes are partial; every body must arrive intact and in order */
+    chan_close(a);
+    chan_close(b);
+    pump(L, 20);
+    chan_pair(&a, &b, 0);
+    chan_set_limits(a, 8 << 20, 0);
+    chan_attach(L, a, 0, 0, 0);
+    {
+        static const long sizes[] = {100, 70000, 3000, 200000, 5, 90000, 0, 4096, 4097, 150000, 1, 8192};
+        static unsigned char body[200000], got[200000];
+        int nf = (int)(sizeof sizes / sizeof sizes[0]), bad = 0, k, kind;
+        unsigned fid;
+        long j, r;
+        for (k = 0; k < nf; k++) {
+            for (j = 0; j < sizes[k]; j++) body[j] = (unsigned char)(k * 31 + j);
+            rc = chan_post(a, CHAN_MSG, (unsigned)k, body, sizes[k]);
+            if (rc != 0) bad++;
+            if (k % 3 == 1) (void)sy_aio_step(L, 0);
+        }
+        snprintf(name, sizeof name, "%s.posts-during-write-queued", tag);
+        tk_ok(bad == 0 && chan_queued(a) > 0, name);
+        for (k = 0; k < nf; k++) {
+            for (;;) {
+                r = chan_recv(b, &kind, &fid, got, sizeof got, 20);
+                if (r != -ETIMEDOUT) break;
+                (void)sy_aio_step(L, 0);
+            }
+            if (r != sizes[k] || fid != (unsigned)k) { bad++; continue; }
+            for (j = 0; j < sizes[k]; j++) if (got[j] != (unsigned char)(k * 31 + j)) { bad++; break; }
+        }
+        snprintf(name, sizeof name, "%s.posts-during-write-intact-in-order", tag);
+        tk_ok(bad == 0, name);
+        pump(L, 20);
+        snprintf(name, sizeof name, "%s.posts-during-write-drained", tag);
+        tk_ok(chan_queued(a) == 0, name);
+    }
+    chan_close(a);
+    chan_close(b);
+    pump(L, 20);
+    chan_pair(&a, &b, 0);
+    chan_set_limits(a, 1000, 0);
+    chan_attach(L, a, 0, 0, 0);
+    {
+        static unsigned char fat[5000];
+        rc = chan_post(a, CHAN_MSG, 1, fat, sizeof fat);
+        snprintf(name, sizeof name, "%s.first-frame-above-high-water-passes", tag);
+        tk_ok(rc == 0, name);
+        snprintf(name, sizeof name, "%s.second-frame-above-high-water-refused", tag);
+        tk_ok(chan_post(a, CHAN_MSG, 2, "x", 1) == -EAGAIN, name);
+    }
+    pump(L, 20);
+
+    /* request / reply, two calls open at once, matched by id */
+    chan_close(a);
+    chan_close(b);
+    pump(L, 50);
+
+    chan_pair(&a, &b, 0);
+    chan_attach(L, a, 0, on_close_note, 0);
+    chan_attach(L, b, echo_req, on_close_note, 0);
+    g_replies = 0; g_reply_ok = 0; g_closed = 0;
+    {
+        int c1 = 0, c2 = 0;
+        rc = chan_call(a, "first", 5, got_reply, &c1, 2000);
+        tk_ok(rc > 0, "call-queued");
+        rc = chan_call(a, "second", 6, got_reply, &c2, 2000);
+        pump(L, 100);
+        snprintf(name, sizeof name, "%s.two-calls-answered", tag);
+        tk_ok(g_replies == 2 && g_reply_ok == 2 && c1 == 1 && c2 == 1, name);
+    }
+
+    /* a call nobody answers times out, the late reply is dropped, the channel still works */
+    g_replies = 0; g_reply_ok = 0; g_reply_err = 0;
+    chan_call(a, "never", 5, got_reply, 0, 80);
+    pump(L, 250);
+    snprintf(name, sizeof name, "%s.call-times-out", tag);
+    tk_ok(g_replies == 1 && g_reply_err == -ETIMEDOUT, name);
+    chan_reply(b, 1, "late", 4);   /* id 1 was the very first call, long finished */
+    chan_reply(b, 3, "late", 4);   /* id 3 is the timed-out call */
+    g_replies = 0;
+    chan_call(a, "again", 5, got_reply, 0, 1000);
+    pump(L, 100);
+    snprintf(name, sizeof name, "%s.channel-works-after-timeout", tag);
+    tk_ok(g_replies == 1 && g_reply_err == 0 && strcmp(g_reply_body, "again") == 0, name);
+
+    /* peer closes with a call open: -ECONNRESET, then one close event with 0 */
+    g_replies = 0; g_reply_err = 0; g_closed = 0;
+    chan_call(a, "never", 5, got_reply, 0, 5000);
+    pump(L, 30);
+    chan_close(b);
+    pump(L, 100);
+    snprintf(name, sizeof name, "%s.peer-close-fails-open-call", tag);
+    tk_ok(g_replies == 1 && g_reply_err == -ECONNRESET, name);
+    snprintf(name, sizeof name, "%s.peer-close-event-once", tag);
+    tk_ok(g_closed == 1 && g_close_err == 0, name);
+    tk_ok(chan_post(a, CHAN_MSG, 0, "x", 1) == -EPIPE, "post-after-end-is-epipe");
+    chan_close(a);
+    pump(L, 50);
+
+    /* a length over max_frame is a protocol error for the receiver */
+    {
+        int sv[2];
+        unsigned char f[12] = { 0, 0, 0, 0x7f, 1, 0, 0, 0, 0, 0, 0, 0 };
+        chan_pair_fds(sv);
+        chan_open(&b, sv[1], 0);
+        g_closed = 0; g_close_err = 0;
+        chan_attach(L, b, 0, on_close_note, 0);
+        sy_send_all(sv[0], f, 12);
+        pump(L, 100);
+        snprintf(name, sizeof name, "%s.oversize-length-ends-channel", tag);
+        tk_ok(g_closed == 1 && g_close_err == -EMSGSIZE, name);
+        { char one[1]; snprintf(name, sizeof name, "%s.bad-frame-shuts-the-stream", tag); tk_ok(sy_recv(sv[0], one, 1) == 0, name); }
+        chan_close(b);
+        pump(L, 30);
+        sy_close(sv[0]);
+    }
+
+    /* chan_close from inside on_msg: two frames queued, the second is never delivered */
+    chan_pair(&a, &b, 0);
+    chan_attach(L, a, 0, 0, 0);
+    chan_attach(L, b, close_in_cb, 0, 0);
+    g_cb_closed = 0;
+    chan_post(a, CHAN_MSG, 0, "x", 1);
+    chan_post(a, CHAN_MSG, 1, "y", 1);
+    pump(L, 50);
+    chan_close(a);
+    pump(L, 50);
+    snprintf(name, sizeof name, "%s.close-inside-callback", tag);
+    tk_ok(g_cb_closed == 1 && sy_aio_pending(L) == 0, name);
+    rc = sy_aio_free(L);
+    snprintf(name, sizeof name, "%s.loop-free", tag);
+    tk_ok(rc == 0, name);
+}
+
+int main(void) {
+    tk_begin("chan.");
+    check_blocking();
+    check_loop(SY_AIO_BACKEND_AUTO, "auto");
+    check_loop(SY_AIO_BACKEND_POLL, "poll");
+    return tk_end("CHECK_CHAN", 0);
+}
