@@ -126,6 +126,17 @@ Shared by `cxqga` and `cxqga-win`: `ping`, `status`, `exec`, `spawn`, `read`, `w
 - The live picture for people is VNC / the browser viewer (`--vnc`, `--web`). Programs that
   want every change as it happens use the agent stream (section 8).
 - Host key presses assume a US layout in the guest; other layouts: use `type` (Unicode).
+- The arm64 firmware machine (`cxemu fw --arch arm64 --firmware AAVMF_CODE.fd --nvme DISK --mcp
+  [--serial-log FILE]`, for Windows 11 arm64 and Linux arm64 on HVF, KVM or the soft CPU) serves
+  the same tools. It has a USB xHCI controller (PCI 00:05.0) with one HID device: an absolute
+  pointer (report id 1) and a keyboard (report id 2), driven by the guest's inbox drivers, so
+  `click`, `move`, `drag`, `scroll`, `type` and `key` work once the guest has loaded its USB stack;
+  `screenshot` shows what the guest drew through UEFI GOP (none before the firmware sets it up);
+  `serial_log` is UART0. Not there yet: `exec`, `spawn`, `read_file`, `write_file` (they need the
+  guest agent on UART1) and `snapshot`. Until then copy files in on a second NVMe disk (a FAT or
+  tar image, `--nvme-ro`) and start programs by typing into the guest. `--no-usb` leaves the
+  controller out. Unverified on Windows arm64 at the time of writing: whether Windows takes the
+  controller on INTx here (the machine has no MSI controller).
 - macOS guests (`cxemu macos mcp`, AX accessibility in `guest/qax.cx`) follow the same schema;
   their MCP server (`cqmac.cx`) has the same v2 tools. Differences: shortcuts use `cmd`
   (`cmd+v`, `cmd+space`); `type` method unicode posts CGEvent Unicode key events from the agent
