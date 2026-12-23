@@ -345,9 +345,9 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - Named events are shared by every process of one environment (`--root`), or of one host user
   without one: the state is a word of a small file mapped by each process
   (`Windows\System32\config\cx-objects` in the environment), and a name lasts as long as some
-  process has a handle to it, as on Windows. Names compare without case and `Local\` is the
-  namespace they are in anyway; a name in `Global\`, one with a backslash in it or one longer
-  than 80 bytes ends the run by name. A handle to a named event is not inherited by a child.
+  process has a handle to it, as on Windows. Names compare with case (measured: the
+  upper-case spelling of a name is not found) and `Local\` is the namespace they are in anyway; a name in
+  `Global\`, one with a backslash in it or one longer than 80 bytes ends the run by name. A handle to a named event is not inherited by a child.
   `RegisterWaitForSingleObject` gives each registered wait a thread of its own, which calls back
   each time the object is signalled (once with `WT_EXECUTEONLYONCE`) until `UnregisterWait`; other
   flags end the run. This is what lets std send a Windows child a SIGTERM it can catch.
