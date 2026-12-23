@@ -43,7 +43,7 @@ The yardstick is the list of checks that pass on the native Windows CI job for t
 
 | Layer | What | State |
 |---|---|---|
-| 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, unhandled filter), processes, jobs, handles | working |
+| 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, the handlers of the frames on the stack, unhandled filter), stack unwinding over the program's unwind tables, processes, jobs, handles | working |
 | 2 environment | the system DLL functions written in cx (289 so far: kernel32, UCRT, ws2_32, parts of ntdll and advapi32, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
 | 3 desktop | windows, drawing and input: user32 and gdi32 written in cx, drawn into a desktop picture that a viewer or the computer-use tools read, with input from a pipe | first slice working (see Desktop): windows, child windows, message loop, timers, painting with solid pens and brushes, font files drawn by pkgs/font and one built-in face, the controls and dialogs listed under Desktop, message boxes, memory contexts with bitmaps |
 
@@ -106,9 +106,11 @@ Only the five root keys exist at first: nothing of a real Windows installation i
 and a program that needs a key it did not create gets "not found". The usual calls are there
 in both forms (open, create, close, query, set, delete value, delete key and tree, enumerate
 keys and values, key information, `RegGetValue`); names compare without case. Not there, each
-ending the run by name when used: access rights and security on keys, the 32-bit view
-(`KEY_WOW64_32KEY`), expansion of `REG_EXPAND_SZ` in `RegGetValue`, change notices, hive files,
-transactions. Byte-string calls take and give UTF-8.
+ending the run by name when used: access rights and security on keys, expansion of `REG_EXPAND_SZ` in `RegGetValue`, change notices, hive files,
+transactions. Byte-string calls take and give UTF-8. The 32-bit view (`KEY_WOW64_32KEY`)
+reads and writes `HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node` in place of
+`HKEY_LOCAL_MACHINE\SOFTWARE`; the keys that Windows shares between the two views are not told
+apart.
 
 ## Desktop
 
@@ -378,6 +380,14 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - `GetThreadPriority` reads back what `SetThreadPriority` stored; the host's scheduling does not
   change. `GetThreadTimes` answers for the calling thread only; another thread ends the run by
   name. Memory figures (`GlobalMemoryStatus(Ex)`) are the host's.
+- `QueueUserWorkItem` runs its function on a new thread at once; there is no pool.
+  `GetQueuedCompletionStatusEx` waits for the first packet and takes what else is queued; its
+  alertable flag is not used. `NtQueryInformationFile` knows the mode, access, alignment,
+  position and standard classes; another class ends the run by name.
+- `SetErrorMode` remembers its value; no dialog is ever shown. Power notifications register and
+  never arrive. `getsockopt(SO_PROTOCOL_INFO)` describes one base provider per socket kind,
+  with handles a program may use as files. `CoCreateInstance` answers "class not registered"
+  for Visual Studio's setup class; any other class it does not have ends the run by name.
 - An I/O completion port gets a packet for each overlapped `ReadFile`, `WriteFile` and
   `ConnectNamedPipe` on a handle tied to it, whether it finished at once or later, and for
   `PostQueuedCompletionStatus`. Sockets, `GetQueuedCompletionStatusEx` and
@@ -403,6 +413,41 @@ These are the places where a pass here can still fail on Windows, or the reverse
   name, `dir` only with `/b`; wildcards in `copy` and `del`, and the full `dir` listing, end the
   run by name. `ver` prints `Microsoft Windows [Version 10.0.19045.0]`.
 
+## Exceptions and unwinding
+
+An exception goes to the vectored handlers, then to the language handler of each frame on the
+stack from the place it was raised outwards, then to the unhandled filter. Frames are found
+and undone with the program's own tables (the exception directory of each image, tables added
+with `RtlAddFunctionTable`), read as the x64 exception-handling documentation describes them:
+unwind codes, a frame register, chained information, an address inside a prologue or an
+epilogue. `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlUnwindEx`,
+`RtlUnwind`, `RtlRestoreContext`, `RaiseException` and `__C_specific_handler` are there, so
+`__try` / `__except` / `__finally` work, and so do the C++ exceptions of programs that carry
+their own runtime: GCC's (mingw-w64, through `RaiseException` and `RtlUnwindEx`) and Visual
+C++'s when linked statically (its catch blocks run from the consolidation callback of the
+context restore). A fault in the program's code (access violation, division by zero, illegal
+instruction, breakpoint) is dispatched the same way, on the faulting thread's own stack.
+
+The stack is treated as Windows has it with the system's frames left out: where a handler
+raises or unwinds in its turn, the walk goes on under the call that ran the handler (a nested
+exception, an unwind that collides with one in progress, a throw from a catch block).
+
+- An exception cannot cross a callback out of a function here (a window procedure, a thread's
+  first function, a `qsort` comparison): the search ends there as unhandled, and an unwind that
+  would have to cross it ends the run by name.
+- A fault inside a function of cx-win32 itself (a bad pointer passed to a system call) goes to
+  the vectored handlers and the unhandled filter only; Windows would show it to the frames of
+  the caller.
+- A stack that runs out is not turned into an exception for the frames.
+- `longjmp` does not unwind (see The C runtime). `RtlInstallFunctionTableCallback` and
+  `RtlAddGrowableFunctionTable` are not there.
+- The context a handler gets for `RaiseException` is the caller's: the registers a function
+  keeps and the stack pointer are exact, the others are zero.
+- `_CxxThrowException` raises the exception, but the handlers of Visual C++'s runtime DLLs
+  (`__CxxFrameHandler3` / `4`) are not written yet: a program that uses `vcruntime140.dll` ends
+  by that name at its first throw.
+- `DebugBreak` raises a breakpoint exception; nothing here is a debugger.
+
 ## Programs not built by cx
 
 What was tried, and what each still needs (December 2026):
@@ -424,6 +469,8 @@ What was tried, and what each still needs (December 2026):
 | PuTTY 0.81 `puttygen.exe` (the graphical key generator) driven through `--desktop` and `--input` | the window and its controls draw; Generate makes a 2048-bit RSA key from pointer movement; Save private key and Save public key write files that the native `puttygen` reads with the same fingerprint; Load reads the key back. Its menus and the other key types were not exercised |
 | ninja 1.11.1 (`ninja.exe` from the PyPI wheel for win_amd64: Visual C++, static C runtime) | builds through its I/O completion port: a project of 30 C files compiled by the Windows `tcc.exe` with `deps = gcc`, 4 jobs; an unchanged tree is "no work to do"; a changed header rebuilds exactly its 10 dependents; `-t clean`, `-t deps`, `-t targets`, `-n`; a failing command gives exit 1 with its output. The job server and the smart terminal status line were not exercised |
 | ruff 0.8.4 (`ruff.exe` from the PyPI wheel for win_amd64: Rust for the MSVC target, 27 MB) | `check --select ALL` over 495 Python files prints 62,332 findings in about 0.5 s; the native Linux ruff of the same version prints the same lines plus two of a rule that looks at the executable bit, which this Windows build does not report. `format --diff` works |
+| C++ and SEH test programs: mingw-w64 g++ (static libstdc++), clang for the MSVC target with `__try` | throw and catch through several frames with destructors, rethrow, a throw inside a catch block, `std::out_of_range` from the library, 20,000 throws in a loop; an uncaught exception ends with libstdc++'s "terminate called" text; `__except` filters with all three answers, `__finally`, `__leave`, an access violation and a division by zero caught where they happen | checked against what the sources say they print, not against a Windows machine |
+| cmake 3.31.2 (`cmake.exe` from the PyPI wheel: Visual C++, static runtime, libuv) | `--version`, `--help`, `-P` scripts (`string(JSON)` with its errors, which are C++ exceptions inside cmake; `math`, `list`, regular expressions, hashes, `file(WRITE/READ/GLOB)`), `-E echo`, `-E md5sum` equal to the host's | `execute_process` does not start a child yet (libuv asks for job object limits that are not there); `-E tar` needs `GetUserDefaultLocaleName` |
 | clang-format 19.1.5 (PyPI wheel: Visual C++ with the runtime DLLs) | does not start: it needs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` (the C++ library and C++ exceptions), which are not written here |
 
 ## The C runtime
