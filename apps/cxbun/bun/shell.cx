@@ -1,0 +1,1950 @@
+/* cxbun shell (prefix bsh_): the lexer and the parser of Bun's shell, rewritten in cx.
+ *
+ * Follows Bun's src/shell_parser/parse.rs and json_fmt.rs at the commit pinned in
+ * apps/cxbun/upstream.tsv.  It is what reads the text of Bun.$`...` before anything runs:
+ * the text becomes tokens (bsh_lex), the tokens a tree of statements, pipelines, commands
+ * and words (bsh_parse).  Nothing here runs a command.
+ *
+ * The language is upstream's, which is close to a POSIX shell's and not one:
+ *   - a word is cut by a space only: a tab or a carriage return is part of it;
+ *   - "0<file" asks for standard input and for appending, since the "<" after a digit is
+ *     read as the second of two;
+ *   - "[[" at the very end of the text is read as "]]";
+ *   - a backslash at the very end ends the text there;
+ *   - a backtick inside a word does not end the word: "a`b`" starts the substitution with
+ *     "a" still open, so that the first word inside it is "ab";
+ *   - "$a\b" is the variable "ab": a backslash does not end a variable's name;
+ *   - "&" alone, "|&", a subshell with a redirection and most of the "[[ ]]" operators are
+ *     refused with a message that says they are not supported yet;
+ *   - subshells and command substitutions nest BSH_MAX_SUBSHELLS deep.
+ * All of them are kept, messages included.
+ *
+ * A value that JavaScript puts into the text arrives as a reference: \x08__bunstr_N\x08 is
+ * the N-th text of `strings` and \x08__bun_N\x08 the N-th object (only their number is
+ * known here).  A referenced text is never looked at for syntax.
+ *
+ * Upstream reads the text as code points when it is not all ASCII.  Every character that
+ * means something is ASCII, so here the text is read as bytes, which gives the same tokens
+ * for every well-formed text.
+ *
+ * Upstream keeps its error messages in the same buffer as the text of the tokens without
+ * moving its text position, so that after a first error the text of later tokens is off.
+ * Nothing reads tokens after an error, and here the messages have a buffer of their own.
+ *
+ * Upstream's parser stops ("Nesting depth exceeded") when its machine stack runs low, at
+ * a depth that is not a rule (between 3,000 and 10,000 nested "if" in the released Bun
+ * 1.5.0 on Linux).  Here the limit is BSH_MAX_NESTING statements inside one another.
+ */
+#pragma cx module shell
+
+/* a token's tag, in upstream's order */
+enum {
+    BSH_PIPE = 0, BSH_DOUBLE_PIPE = 1, BSH_AMPERSAND = 2, BSH_DOUBLE_AMPERSAND = 3,
+    BSH_REDIRECT = 4, BSH_ASTERISK = 5, BSH_DOUBLE_ASTERISK = 6, BSH_SEMICOLON = 7,
+    BSH_NEWLINE = 8, BSH_BRACE_BEGIN = 9, BSH_COMMA = 10, BSH_BRACE_END = 11,
+    BSH_CMD_SUBST_BEGIN = 12, BSH_CMD_SUBST_QUOTED = 13, BSH_CMD_SUBST_END = 14,
+    BSH_OPEN_PAREN = 15, BSH_CLOSE_PAREN = 16, BSH_VAR = 17, BSH_VAR_ARGV = 18,
+    BSH_TEXT = 19, BSH_SINGLE_QUOTED_TEXT = 20, BSH_DOUBLE_QUOTED_TEXT = 21,
+    BSH_JS_OBJ_REF = 22, BSH_DOUBLE_BRACKET_OPEN = 23, BSH_DOUBLE_BRACKET_CLOSE = 24,
+    BSH_DELIMIT = 25, BSH_EOF = 26
+};
+
+/* what a redirection asks for */
+enum { BSH_R_STDIN = 1, BSH_R_STDOUT = 2, BSH_R_STDERR = 4, BSH_R_APPEND = 8, BSH_R_DUPLICATE_OUT = 16 };
+
+enum {
+    BSH_OK = 0,
+    BSH_NOMEM = -1,
+    BSH_SYNTAX = -2,    /* the messages are in the errors buffer, one per line */
+    BSH_DEPTH = -3      /* upstream's SubshellDepthExceeded, which it throws without a message of the lexer */
+};
+
+enum { BSH_MAX_SUBSHELLS = 128, BSH_MAX_NESTING = 1000 };
+
+/* bytes being built */
+typedef struct { char *p; long n; long cap; int oom; } bsh_buf;
+
+/* A token.  For the text tags and BSH_VAR, a and b are where its text is in the pool,
+   [a, b).  For BSH_REDIRECT a is the BSH_R_ flags, for BSH_VAR_ARGV the digit, for
+   BSH_JS_OBJ_REF the number. */
+typedef struct { int tag; unsigned a; unsigned b; } bsh_token;
+
+/* a text that JavaScript put into the script, as UTF-8 */
+typedef struct { const char *p; long n; } bsh_text;
+
+typedef struct {
+    bsh_token *t;
+    long n;
+    long cap;
+    bsh_buf pool;       /* the text of the tokens */
+    bsh_buf errors;     /* the messages, joined by "\n" */
+    long nerrors;
+    unsigned *js;       /* pairs: the parts of the pool that came from a referenced text */
+    long jsn;
+    long jscap;
+    int oom;
+} bsh_lexed;
+
+/* A node of the tree.  Lists are chained through next; -1 ends one and stands for "none". */
+enum {
+    BSH_N_SCRIPT = 0,           /* a: first statement */
+    BSH_N_STMT = 1,             /* a: first expression */
+    BSH_N_ASSIGNS = 2,          /* a: first assignment */
+    BSH_N_BINARY = 3,           /* flag: 0 And, 1 Or; a: left; b: right */
+    BSH_N_PIPELINE = 4,         /* a: first item */
+    BSH_N_CMD = 5,              /* a: first assignment; b: first word; flag: redirection; c: its target */
+    BSH_N_SUBSHELL = 6,         /* a: script; flag: redirection; c: its target */
+    BSH_N_IF = 7,               /* a: condition; b: then; c: first else part; each a BSH_N_LIST */
+    BSH_N_COND = 8,             /* flag: the operator's number; a: first argument */
+    BSH_N_ASSIGN = 9,           /* a, b: the name in the pool; c: the value, a word */
+    BSH_N_WORD = 10,            /* a: its only part */
+    BSH_N_COMPOUND = 11,        /* a: first part; flag: 1 brace hint, 2 glob hint */
+    BSH_N_VAR = 12,             /* a, b: the name in the pool */
+    BSH_N_VAR_ARGV = 13,        /* flag: the digit */
+    BSH_N_TEXT = 14,            /* a, b: in the pool */
+    BSH_N_QUOTED_EMPTY = 15,
+    BSH_N_ASTERISK = 16,
+    BSH_N_DOUBLE_ASTERISK = 17,
+    BSH_N_BRACE_BEGIN = 18,
+    BSH_N_BRACE_END = 19,
+    BSH_N_COMMA = 20,
+    BSH_N_TILDE = 21,
+    BSH_N_CMD_SUBST = 22,       /* a: script; flag: quoted */
+    BSH_N_TO_WORD = 23,         /* a redirection's target: a word (a) */
+    BSH_N_TO_JSBUF = 24,        /* a redirection's target: the object number flag */
+    BSH_N_LIST = 25             /* a: first statement */
+};
+
+typedef struct { int kind; int flag; long a; long b; long c; long next; } bsh_node;
+
+typedef struct {
+    bsh_node *nd;
+    long n;
+    long cap;
+    long root;          /* the script */
+    bsh_buf errors;     /* the messages, joined by "\n" */
+    int oom;
+} bsh_tree;
+
+/* 0, or -1 when memory ran out (and b->oom is set) */
+int bsh_buf_add(bsh_buf *b, const char *p, long n) {
+    if (n <= 0) return 0;
+    if (b->n + n > b->cap) {
+        long cap = (b->n + n) * 2 + 64;
+        char *q = (char *)realloc(b->p, (unsigned long)cap);
+        if (!q) { b->oom = 1; return -1; }
+        b->p = q;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, p, (unsigned long)n);
+    b->n = b->n + n;
+    return 0;
+}
+
+static int bsh_buf_lit(bsh_buf *b, const char *s) { return bsh_buf_add(b, s, (long)strlen(s)); }
+
+void bsh_buf_free(bsh_buf *b) {
+    free(b->p);
+    memset(b, 0, sizeof *b);
+}
+
+void bsh_lexed_free(bsh_lexed *o) {
+    free(o->t);
+    free(o->pool.p);
+    free(o->errors.p);
+    free(o->js);
+    memset(o, 0, sizeof *o);
+}
+
+void bsh_tree_free(bsh_tree *tr) {
+    free(tr->nd);
+    free(tr->errors.p);
+    memset(tr, 0, sizeof *tr);
+}
+
+/* one more message; they are joined by a line break, as upstream's combine_errors does */
+static void bsh_message(bsh_buf *errors, long *count, const char *msg, long n) {
+    if (*count > 0) bsh_buf_add(errors, "\n", 1);
+    bsh_buf_add(errors, msg, n);
+    *count = *count + 1;
+}
+
+/* ---- the lexer ---- */
+
+enum { BSH_Q_NORMAL = 0, BSH_Q_SINGLE = 1, BSH_Q_DOUBLE = 2 };
+enum { BSH_SUB_NONE = 0, BSH_SUB_NORMAL = 1, BSH_SUB_BACKTICK = 2, BSH_SUB_DOLLAR = 3 };
+enum { BSH_ADD_NO = 0, BSH_ADD_AFTER_TEXT = 1, BSH_ADD_AFTER_WORD = 2 };
+
+typedef struct {
+    const unsigned char *src;
+    long n;
+    long i;
+    int quote;
+    int prev_has;
+    int prev_ch;
+    int prev_esc;
+    int cur_has;
+    int cur_ch;
+    int cur_esc;
+    unsigned word_start;
+    unsigned j;             /* the pool's length */
+    bsh_lexed *out;
+    const bsh_text *strings;
+    long nstrings;
+    long nobjs;
+} bsh_lx;
+
+/* upstream's SPECIAL_CHARS: the bytes that end a run of plain text, and that make a text
+   from JavaScript need a reference */
+static int bsh_special(int c) {
+    if (c >= '0' && c <= '9') return 1;
+    switch (c) {
+    case '~': case '[': case ']': case '#': case ';': case '\n': case '\t': case '\r':
+    case '*': case '?': case '{': case ',': case '}': case '`': case '$': case '=':
+    case '(': case ')': case '|': case '>': case '<': case '&': case '\'': case '"':
+    case ' ': case '\\': case 8:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void bsh_lx_error(bsh_lx *L, const char *msg) {
+    bsh_message(&L->out->errors, &L->out->nerrors, msg, (long)strlen(msg));
+}
+
+static void bsh_tok(bsh_lx *L, int tag, unsigned a, unsigned b) {
+    bsh_lexed *o = L->out;
+    if (o->n == o->cap) {
+        long cap = o->cap * 2 + 32;
+        bsh_token *q = (bsh_token *)realloc(o->t, (unsigned long)cap * sizeof(bsh_token));
+        if (!q) { o->oom = 1; return; }
+        o->t = q;
+        o->cap = cap;
+    }
+    o->t[o->n].tag = tag;
+    o->t[o->n].a = a;
+    o->t[o->n].b = b;
+    o->n = o->n + 1;
+}
+
+static int bsh_last_tag(const bsh_lx *L) {
+    if (L->out->n == 0) return -1;
+    return L->out->t[L->out->n - 1].tag;
+}
+
+static void bsh_append(bsh_lx *L, int ch) {
+    char c = (char)ch;
+    bsh_buf_add(&L->out->pool, &c, 1);
+    L->j = L->j + 1;
+}
+
+/* upstream's read_char: the character at the cursor, a backslash taken together with what
+   it escapes.  0 at the end; a backslash that is the last byte is the end too. */
+static int bsh_read(const bsh_lx *L, int *ch, int *esc) {
+    int c;
+    int p;
+    if (L->i >= L->n) return 0;
+    c = L->src[L->i];
+    *esc = 0;
+    *ch = c;
+    if (c != '\\') return 1;
+    if (L->quote == BSH_Q_SINGLE) return 1;
+    if (L->i + 1 >= L->n) return 0;
+    p = L->src[L->i + 1];
+    if (L->quote == BSH_Q_DOUBLE && !(p == '$' || p == '`' || p == '"' || p == '\\' || p == '\n' || p == '#')) return 1;
+    *ch = p;
+    *esc = 1;
+    return 1;
+}
+
+static int bsh_eat(bsh_lx *L, int *ch, int *esc) {
+    if (!bsh_read(L, ch, esc)) return 0;
+    L->prev_has = L->cur_has;
+    L->prev_ch = L->cur_ch;
+    L->prev_esc = L->cur_esc;
+    L->cur_has = 1;
+    L->cur_ch = *ch;
+    L->cur_esc = *esc;
+    L->i = L->i + 1 + *esc;
+    return 1;
+}
+
+static void bsh_skip(bsh_lx *L) {
+    int ch;
+    int esc;
+    bsh_eat(L, &ch, &esc);
+}
+
+/* an empty pair of quotes: the closing one right after the opening one */
+static int bsh_empty_quotes(const bsh_lx *L) {
+    int q;
+    if (L->quote == BSH_Q_DOUBLE) q = '"';
+    else if (L->quote == BSH_Q_SINGLE) q = '\'';
+    else return 0;
+    return L->cur_has && !L->cur_esc && L->cur_ch == q && L->prev_has && !L->prev_esc && L->prev_ch == q;
+}
+
+static void bsh_break_word(bsh_lx *L, int add) {
+    unsigned start = L->word_start;
+    unsigned end = L->j;
+    if (start != end || bsh_empty_quotes(L)) {
+        int tag = BSH_TEXT;
+        if (L->quote == BSH_Q_SINGLE) tag = BSH_SINGLE_QUOTED_TEXT;
+        else if (L->quote == BSH_Q_DOUBLE) tag = BSH_DOUBLE_QUOTED_TEXT;
+        bsh_tok(L, tag, start, end);
+        if (add != BSH_ADD_NO) bsh_tok(L, BSH_DELIMIT, 0, 0);
+    } else if (add == BSH_ADD_AFTER_WORD) {
+        switch (bsh_last_tag(L)) {
+        case BSH_VAR: case BSH_VAR_ARGV: case BSH_TEXT: case BSH_SINGLE_QUOTED_TEXT:
+        case BSH_DOUBLE_QUOTED_TEXT: case BSH_BRACE_BEGIN: case BSH_COMMA: case BSH_BRACE_END:
+        case BSH_CMD_SUBST_END: case BSH_ASTERISK:
+            bsh_tok(L, BSH_DELIMIT, 0, 0);
+            break;
+        default:
+            break;
+        }
+    }
+    L->word_start = L->j;
+}
+
+/* a second ">" after ">" (out) or a "<" (in); note that after a digit the "<" itself is
+   what is looked for, as upstream does */
+static int bsh_redirect_twice(bsh_lx *L, int out) {
+    int ch;
+    int esc;
+    if (!bsh_read(L, &ch, &esc) || esc) return 0;
+    if ((out && ch == '>') || (!out && ch == '<')) {
+        bsh_skip(L);
+        return 1;
+    }
+    return 0;
+}
+
+/* upstream's eat_redirect: "2>", "1>>", "2>&1", "0<" after their digit.  The flags, or -1
+   when it is not a redirection (the caller steps back). */
+static int bsh_digit_redirect(bsh_lx *L, int first) {
+    int flags;
+    int ch;
+    int esc;
+    if (first == '0') flags = BSH_R_STDIN;
+    else if (first == '1') flags = BSH_R_STDOUT;
+    else if (first == '2') flags = BSH_R_STDERR;
+    else return -1;
+    if (!bsh_read(L, &ch, &esc) || esc) return -1;
+    if (ch == '>') {
+        bsh_skip(L);
+        if (bsh_redirect_twice(L, 1)) flags = flags | BSH_R_APPEND;
+        if (bsh_read(L, &ch, &esc) && !esc && ch == '&') {
+            bsh_skip(L);
+            if (bsh_read(L, &ch, &esc)) {
+                if (ch == '1') {
+                    bsh_skip(L);
+                    if ((flags & BSH_R_STDOUT) || !(flags & BSH_R_STDERR)) return -1;
+                    flags = (flags | BSH_R_DUPLICATE_OUT | BSH_R_STDOUT) & ~BSH_R_STDERR;
+                } else if (ch == '2') {
+                    bsh_skip(L);
+                    if ((flags & BSH_R_STDERR) || !(flags & BSH_R_STDOUT)) return -1;
+                    flags = (flags | BSH_R_DUPLICATE_OUT | BSH_R_STDERR) & ~BSH_R_STDOUT;
+                } else return -1;
+            }
+        }
+        return flags;
+    }
+    if (ch == '<') {
+        if (bsh_redirect_twice(L, 0)) flags = flags | BSH_R_APPEND;
+        return flags;
+    }
+    return -1;
+}
+
+static int bsh_name_char(int c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+/* upstream's eat_var: the name after "$", copied to the pool.  *start and the pool's
+   length afterwards are its range, empty when there is no name. */
+static void bsh_var(bsh_lx *L, int sub, unsigned *start) {
+    int ch;
+    int esc;
+    long i = 0;
+    int is_int = 0;
+    *start = L->j;
+    while (bsh_read(L, &ch, &esc)) {
+        if (i == 0) {
+            if (ch == '=') return;
+            if (ch >= '0' && ch <= '9') {
+                is_int = 1;
+                bsh_skip(L);
+                bsh_append(L, ch);
+                i = 1;
+                continue;
+            }
+            if (!bsh_name_char(ch)) return;
+        }
+        i = i + 1;
+        if (is_int) return;
+        if (!esc && ((sub == BSH_SUB_DOLLAR && ch == ')') || (sub == BSH_SUB_BACKTICK && ch == '`') || (sub == BSH_SUB_NORMAL && ch == ')'))) return;
+        if (!bsh_name_char(ch)) return;
+        bsh_skip(L);
+        bsh_append(L, ch);
+    }
+}
+
+static void bsh_comment(bsh_lx *L) {
+    int ch;
+    int esc;
+    while (bsh_eat(L, &ch, &esc)) {
+        if (!esc && ch == '\n') break;
+    }
+}
+
+/* Whether the bytes at the cursor, which is past a \x08, go on as `rest` does and then
+   with more.  rest is the reference's prefix without its \x08. */
+static int bsh_ref_ahead(const bsh_lx *L, const char *rest) {
+    long k = (long)strlen(rest);
+    if (L->n - L->i <= k) return 0;
+    return memcmp(L->src + L->i, rest, (unsigned long)k) == 0;
+}
+
+/* upstream's eat_js_substitution_idx: the number of a reference and its closing \x08.
+   The number, or -1 with a message added (the \x08 is then text). */
+static long bsh_ref_number(bsh_lx *L, const char *rest, const char *name, long limit) {
+    const unsigned char *bytes = L->src + L->i;
+    long len = L->n - L->i;
+    long i = (long)strlen(rest);
+    char digits[32];
+    long nd = 0;
+    char msg[160];
+    unsigned long idx = 0;
+    int overflow = 0;
+    long k;
+    while (i < len && bytes[i] >= '0' && bytes[i] <= '9') {
+        if (nd >= 32) {
+            long m = snprintf(msg, sizeof msg, "Invalid %s (number too high):  ", name);
+            memcpy(msg + m, digits, 32);
+            msg[m + 32] = (char)bytes[i];
+            bsh_message(&L->out->errors, &L->out->nerrors, msg, m + 33);
+            return -1;
+        }
+        digits[nd] = (char)bytes[i];
+        nd = nd + 1;
+        i = i + 1;
+    }
+    if (nd == 0) {
+        snprintf(msg, sizeof msg, "Invalid %s (no idx)", name);
+        bsh_lx_error(L, msg);
+        return -1;
+    }
+    if (i >= len || bytes[i] != 8) {
+        snprintf(msg, sizeof msg, "Invalid %s (unterminated)", name);
+        bsh_lx_error(L, msg);
+        return -1;
+    }
+    i = i + 1;
+    for (k = 0; k < nd; k = k + 1) {
+        unsigned long d = (unsigned long)(digits[k] - '0');
+        if (idx > (0xfffffffffffffffful - d) / 10) overflow = 1;
+        else idx = idx * 10 + d;
+    }
+    if (overflow) {
+        snprintf(msg, sizeof msg, "Invalid %s ref ", name);
+        bsh_lx_error(L, msg);
+        return -1;
+    }
+    if (limit < 0 || idx >= (unsigned long)limit) {
+        snprintf(msg, sizeof msg, "Invalid %s (out of bounds)", name);
+        bsh_lx_error(L, msg);
+        return -1;
+    }
+    L->i = L->i + i;
+    L->prev_has = 1;
+    L->prev_ch = digits[nd - 1];
+    L->prev_esc = 0;
+    L->cur_has = 1;
+    L->cur_ch = 8;
+    L->cur_esc = 0;
+    return (long)idx;
+}
+
+static void bsh_js_range(bsh_lx *L, unsigned start, unsigned end) {
+    bsh_lexed *o = L->out;
+    if (o->jsn + 2 > o->jscap) {
+        long cap = o->jscap * 2 + 16;
+        unsigned *q = (unsigned *)realloc(o->js, (unsigned long)cap * sizeof(unsigned));
+        if (!q) { o->oom = 1; return; }
+        o->js = q;
+        o->jscap = cap;
+    }
+    o->js[o->jsn] = start;
+    o->js[o->jsn + 1] = end;
+    o->jsn = o->jsn + 2;
+}
+
+/* upstream's handle_js_string_ref: the referenced text becomes part of the word, unless
+   it is empty or would be read as a home directory */
+static void bsh_string_ref(bsh_lx *L, const bsh_text *s) {
+    unsigned start = L->j;
+    if (s->n == 0) {
+        bsh_tok(L, BSH_DOUBLE_QUOTED_TEXT, start, start);
+        return;
+    }
+    bsh_buf_add(&L->out->pool, s->p, s->n);
+    L->j = L->j + (unsigned)s->n;
+    bsh_js_range(L, start, L->j);
+    if (L->quote == BSH_Q_NORMAL && s->p[0] == '~') {
+        bsh_tok(L, BSH_DOUBLE_QUOTED_TEXT, start, L->j);
+        L->word_start = L->j;
+    }
+}
+
+static int bsh_tokens(bsh_lx *L, int sub, int depth);
+
+/* upstream's eat_subshell: what is inside "(", "$(" or a backtick is read by a lexer of
+   its own, which here is the same one a level deeper.  0, or BSH_DEPTH. */
+static int bsh_subshell(bsh_lx *L, int kind, int depth) {
+    int quote;
+    int rc;
+    if (depth >= BSH_MAX_SUBSHELLS) {
+        bsh_lx_error(L, "Subshell nesting depth exceeded");
+        return BSH_DEPTH;
+    }
+    if (kind == BSH_SUB_DOLLAR) bsh_skip(L);
+    if (kind == BSH_SUB_NORMAL) bsh_tok(L, BSH_OPEN_PAREN, 0, 0);
+    else {
+        bsh_tok(L, BSH_CMD_SUBST_BEGIN, 0, 0);
+        if (L->quote == BSH_Q_DOUBLE) bsh_tok(L, BSH_CMD_SUBST_QUOTED, 0, 0);
+    }
+    quote = L->quote;
+    L->quote = BSH_Q_NORMAL;
+    rc = bsh_tokens(L, kind, depth + 1);
+    if (rc != 0) return rc;
+    if (L->quote != BSH_Q_NORMAL && L->out->nerrors == 0)
+        bsh_lx_error(L, L->quote == BSH_Q_SINGLE ? "Unclosed single quote" : "Unclosed double quote");
+    L->quote = quote;
+    return 0;
+}
+
+/* One character that is not escaped.  0: it is text; 1: taken; 2: this level ends (*rc
+   is what bsh_tokens returns). */
+static int bsh_one(bsh_lx *L, int ch, int sub, int depth, int *rc) {
+    int p;
+    int pe;
+    int quoted = L->quote != BSH_Q_NORMAL;
+    *rc = 0;
+    switch (ch) {
+    case '[':
+    case ']': {
+        bsh_lx snap;
+        if (quoted) return 0;
+        if (!bsh_read(L, &p, &pe) || pe || p != ch) return 0;
+        snap = *L;
+        bsh_skip(L);
+        if (!bsh_read(L, &p, &pe)) {
+            bsh_break_word(L, BSH_ADD_AFTER_TEXT);
+            bsh_tok(L, BSH_DOUBLE_BRACKET_CLOSE, 0, 0);
+            return 1;
+        }
+        if (!pe && (p == ' ' || p == '\r' || p == '\n' || p == '\t' || (ch == ']' && (p == ';' || p == '&' || p == '|' || p == '>')))) {
+            bsh_break_word(L, BSH_ADD_AFTER_TEXT);
+            bsh_tok(L, ch == '[' ? BSH_DOUBLE_BRACKET_OPEN : BSH_DOUBLE_BRACKET_CLOSE, 0, 0);
+            return 1;
+        }
+        *L = snap;
+        return 0;
+    }
+    case '#':
+        if (quoted) return 0;
+        if (L->prev_has && !(L->prev_ch == '\t' || L->prev_ch == '\r' || L->prev_ch == '\n' || L->prev_ch == ' ')) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_TEXT);
+        bsh_comment(L);
+        return 1;
+    case ';':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_TEXT);
+        bsh_tok(L, BSH_SEMICOLON, 0, 0);
+        return 1;
+    case '\n':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_WORD);
+        bsh_tok(L, BSH_NEWLINE, 0, 0);
+        return 1;
+    case '*':
+        if (quoted) return 0;
+        if (bsh_read(L, &p, &pe) && !pe && p == '*') {
+            bsh_skip(L);
+            bsh_break_word(L, BSH_ADD_NO);
+            bsh_tok(L, BSH_DOUBLE_ASTERISK, 0, 0);
+            return 1;
+        }
+        bsh_break_word(L, BSH_ADD_NO);
+        bsh_tok(L, BSH_ASTERISK, 0, 0);
+        return 1;
+    case '{':
+    case ',':
+    case '}':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_NO);
+        bsh_tok(L, ch == '{' ? BSH_BRACE_BEGIN : (ch == ',' ? BSH_COMMA : BSH_BRACE_END), 0, 0);
+        return 1;
+    case '`':
+        if (L->quote == BSH_Q_SINGLE) return 0;
+        if (sub == BSH_SUB_BACKTICK) {
+            int last;
+            bsh_break_word(L, BSH_ADD_AFTER_WORD);
+            last = bsh_last_tag(L);
+            if (last >= 0 && last != BSH_DELIMIT) bsh_tok(L, BSH_DELIMIT, 0, 0);
+            bsh_tok(L, BSH_CMD_SUBST_END, 0, 0);
+            return 2;
+        }
+        *rc = bsh_subshell(L, BSH_SUB_BACKTICK, depth);
+        return *rc != 0 ? 2 : 1;
+    case '$': {
+        unsigned start;
+        unsigned len;
+        if (L->quote == BSH_Q_SINGLE) return 0;
+        if (bsh_read(L, &p, &pe) && !pe && p == '(') {
+            bsh_break_word(L, BSH_ADD_NO);
+            *rc = bsh_subshell(L, BSH_SUB_DOLLAR, depth);
+            return *rc != 0 ? 2 : 1;
+        }
+        bsh_break_word(L, BSH_ADD_NO);
+        bsh_var(L, sub, &start);
+        len = L->j - start;
+        if (len == 0) {
+            bsh_append(L, '$');
+            bsh_break_word(L, BSH_ADD_NO);
+        } else if (len == 1 && !L->out->pool.oom && L->out->pool.p[start] >= '0' && L->out->pool.p[start] <= '9') {
+            bsh_tok(L, BSH_VAR_ARGV, (unsigned)(L->out->pool.p[start] - '0'), 0);
+        } else {
+            bsh_tok(L, BSH_VAR, start, L->j);
+        }
+        L->word_start = L->j;
+        return 1;
+    }
+    case '(':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_TEXT);
+        *rc = bsh_subshell(L, BSH_SUB_NORMAL, depth);
+        return *rc != 0 ? 2 : 1;
+    case ')':
+        if (quoted) return 0;
+        if (sub != BSH_SUB_DOLLAR && sub != BSH_SUB_NORMAL) {
+            bsh_lx_error(L, "Unexpected ')'");
+            return 1;
+        }
+        bsh_break_word(L, BSH_ADD_AFTER_TEXT);
+        if (sub == BSH_SUB_DOLLAR) {
+            int last = bsh_last_tag(L);
+            if (last >= 0 && last != BSH_DELIMIT && last != BSH_SEMICOLON && last != BSH_EOF && last != BSH_NEWLINE)
+                bsh_tok(L, BSH_DELIMIT, 0, 0);
+            bsh_tok(L, BSH_CMD_SUBST_END, 0, 0);
+        } else {
+            bsh_tok(L, BSH_CLOSE_PAREN, 0, 0);
+        }
+        return 2;
+    case '0': case '1': case '2': case '3': case '4':
+    case '5': case '6': case '7': case '8': case '9': {
+        bsh_lx snap;
+        int flags;
+        if (quoted) return 0;
+        snap = *L;
+        flags = bsh_digit_redirect(L, ch);
+        if (flags >= 0) {
+            bsh_break_word(L, BSH_ADD_AFTER_TEXT);
+            bsh_tok(L, BSH_REDIRECT, (unsigned)flags, 0);
+            return 1;
+        }
+        *L = snap;
+        return 0;
+    }
+    case '|':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_WORD);
+        if (!bsh_read(L, &p, &pe)) {
+            bsh_lx_error(L, "Unexpected EOF");
+            return 2;
+        }
+        if (!pe && p == '&') {
+            bsh_lx_error(L, "Piping stdout and stderr (`|&`) is not supported yet. Please file an issue on GitHub.");
+            return 2;
+        }
+        if (pe || p != '|') bsh_tok(L, BSH_PIPE, 0, 0);
+        else {
+            bsh_skip(L);
+            bsh_tok(L, BSH_DOUBLE_PIPE, 0, 0);
+        }
+        return 1;
+    case '>':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_WORD);
+        bsh_tok(L, BSH_REDIRECT, bsh_redirect_twice(L, 1) ? (unsigned)(BSH_R_STDOUT | BSH_R_APPEND) : (unsigned)BSH_R_STDOUT, 0);
+        return 1;
+    case '<':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_WORD);
+        bsh_tok(L, BSH_REDIRECT, bsh_redirect_twice(L, 0) ? (unsigned)(BSH_R_STDIN | BSH_R_APPEND) : (unsigned)BSH_R_STDIN, 0);
+        return 1;
+    case '&':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_WORD);
+        if (!bsh_read(L, &p, &pe)) {
+            bsh_tok(L, BSH_AMPERSAND, 0, 0);
+            return 1;
+        }
+        if (p == '>' && !pe) {
+            bsh_skip(L);
+            bsh_tok(L, BSH_REDIRECT, (unsigned)(BSH_R_STDOUT | BSH_R_STDERR | (bsh_redirect_twice(L, 1) ? BSH_R_APPEND : 0)), 0);
+        } else if (pe || p != '&') {
+            bsh_tok(L, BSH_AMPERSAND, 0, 0);
+        } else {
+            bsh_skip(L);
+            bsh_tok(L, BSH_DOUBLE_AMPERSAND, 0, 0);
+        }
+        return 1;
+    case '\'':
+        if (L->quote == BSH_Q_DOUBLE) return 0;
+        bsh_break_word(L, BSH_ADD_NO);
+        L->quote = L->quote == BSH_Q_SINGLE ? BSH_Q_NORMAL : BSH_Q_SINGLE;
+        return 1;
+    case '"':
+        if (L->quote == BSH_Q_SINGLE) return 0;
+        bsh_break_word(L, BSH_ADD_NO);
+        L->quote = L->quote == BSH_Q_DOUBLE ? BSH_Q_NORMAL : BSH_Q_DOUBLE;
+        return 1;
+    case ' ':
+        if (quoted) return 0;
+        bsh_break_word(L, BSH_ADD_AFTER_WORD);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* upstream's lex_tokens, for the whole text (sub BSH_SUB_NONE) or for the inside of a
+   subshell.  0, or BSH_DEPTH. */
+static int bsh_tokens(bsh_lx *L, int sub, int depth) {
+    int ch;
+    int esc;
+    int rc;
+    for (;;) {
+        if (L->quote == BSH_Q_NORMAL) {
+            long start = L->i;
+            long i = start;
+            while (i < L->n && !bsh_special(L->src[i])) i = i + 1;
+            if (i > start) {
+                bsh_buf_add(&L->out->pool, (const char *)L->src + start, i - start);
+                L->j = L->j + (unsigned)(i - start);
+                L->i = i;
+                if (i - start >= 2) {
+                    L->prev_has = 1;
+                    L->prev_ch = L->src[i - 2];
+                    L->prev_esc = 0;
+                } else {
+                    L->prev_has = L->cur_has;
+                    L->prev_ch = L->cur_ch;
+                    L->prev_esc = L->cur_esc;
+                }
+                L->cur_has = 1;
+                L->cur_ch = L->src[i - 1];
+                L->cur_esc = 0;
+                continue;
+            }
+        }
+        if (L->out->oom || L->out->pool.oom) return 0;
+        if (!bsh_eat(L, &ch, &esc)) {
+            bsh_break_word(L, BSH_ADD_AFTER_TEXT);
+            break;
+        }
+        if (ch == 8) {
+            if (L->n - L->i >= 10 && memcmp(L->src + L->i, "__bunstr_", 9) == 0) {
+                if (bsh_ref_ahead(L, "__bunstr_")) {
+                    long idx = bsh_ref_number(L, "__bunstr_", "JS string ref", L->nstrings);
+                    if (idx >= 0) {
+                        bsh_break_word(L, BSH_ADD_NO);
+                        bsh_string_ref(L, &L->strings[idx]);
+                        continue;
+                    }
+                }
+            } else if (L->n - L->i >= 7 && memcmp(L->src + L->i, "__bun_", 6) == 0) {
+                if (bsh_ref_ahead(L, "__bun_")) {
+                    long idx = bsh_ref_number(L, "__bun_", "JS object ref", L->nobjs);
+                    if (idx >= 0) {
+                        if (L->quote == BSH_Q_DOUBLE) {
+                            bsh_lx_error(L, "JS object reference not allowed in double quotes");
+                            return 0;
+                        }
+                        bsh_break_word(L, BSH_ADD_NO);
+                        bsh_tok(L, BSH_JS_OBJ_REF, (unsigned)idx, 0);
+                        continue;
+                    }
+                }
+            }
+        } else if (!esc) {
+            int how = bsh_one(L, ch, sub, depth, &rc);
+            if (how == 2) return rc;
+            if (how == 1) continue;
+        } else if (ch == '\n') {
+            if (L->quote != BSH_Q_DOUBLE) bsh_break_word(L, BSH_ADD_AFTER_WORD);
+            continue;
+        }
+        bsh_append(L, ch);
+    }
+    if (sub != BSH_SUB_NONE) {
+        bsh_lx_error(L, sub == BSH_SUB_NORMAL ? "Unclosed subshell" : "Unclosed command substitution");
+        return 0;
+    }
+    bsh_tok(L, BSH_EOF, 0, 0);
+    return 0;
+}
+
+/* The tokens of a script.  strings are the texts that \x08__bunstr_N\x08 refers to and
+   nobjs how many objects \x08__bun_N\x08 may name.  BSH_OK; BSH_SYNTAX with the messages
+   in out->errors; BSH_DEPTH (upstream throws "Failed to parse the shell script:
+   SubshellDepthExceeded"); BSH_NOMEM.  out is zeroed first; free it with bsh_lexed_free. */
+int bsh_lex(bsh_lexed *out, const char *src, long n, const bsh_text *strings, long nstrings, long nobjs) {
+    bsh_lx L;
+    int rc;
+    memset(out, 0, sizeof *out);
+    memset(&L, 0, sizeof L);
+    L.src = (const unsigned char *)src;
+    L.n = n;
+    L.out = out;
+    L.strings = strings;
+    L.nstrings = nstrings;
+    L.nobjs = nobjs;
+    rc = bsh_tokens(&L, BSH_SUB_NONE, 0);
+    if (out->oom || out->pool.oom || out->errors.oom) return BSH_NOMEM;
+    if (rc != 0) return rc;
+    if (L.quote != BSH_Q_NORMAL && out->nerrors == 0)
+        bsh_lx_error(&L, L.quote == BSH_Q_SINGLE ? "Unclosed single quote" : "Unclosed double quote");
+    if (out->errors.oom) return BSH_NOMEM;
+    return out->nerrors > 0 ? BSH_SYNTAX : BSH_OK;
+}
+
+/* ---- the parser ---- */
+
+enum { BSH_IN_NONE = 0, BSH_IN_CMD_SUBST = 1, BSH_IN_SUBSHELL = 2 };
+enum { BSH_KW_IF = 0, BSH_KW_ELSE = 1, BSH_KW_ELIF = 2, BSH_KW_THEN = 3, BSH_KW_FI = 4, BSH_KW_NONE = -1 };
+
+typedef struct {
+    const bsh_lexed *lx;
+    bsh_tree *tr;
+    long cur;
+    int inside;
+    int depth;
+    long nerrors;
+} bsh_ps;
+
+typedef struct { long first; long last; } bsh_list;
+
+/* The operators of "[[ ]]": upstream's SINGLE_ARG_OPS then BINARY_OPS, in its order.  The
+   number of one is its place here; the text is also its name in the JSON. */
+static const char *bsh_cond_name(int op) {
+    static const char *const names[] = {
+        "-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-p", "-r", "-s", "-t", "-u",
+        "-w", "-x", "-G", "-L", "-N", "-O", "-S", "-o", "-v", "-R", "-z", "-n",
+        "-ef", "-nt", "-ot", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-le", "-gt", "-ge"
+    };
+    if (op < 0 || op >= 39) return "";
+    return names[op];
+}
+
+enum { BSH_COND_UNARY = 26, BSH_COND_OPS = 39 };
+
+static int bsh_cond_supported(int op) {
+    const char *s = bsh_cond_name(op);
+    return !strcmp(s, "-f") || !strcmp(s, "-z") || !strcmp(s, "-n") || !strcmp(s, "-d") || !strcmp(s, "-c") || !strcmp(s, "==") || !strcmp(s, "!=");
+}
+
+static void bsh_ps_error(bsh_ps *P, const char *msg, long n) {
+    bsh_message(&P->tr->errors, &P->nerrors, msg, n);
+}
+
+static void bsh_ps_errors(bsh_ps *P, const char *msg) { bsh_ps_error(P, msg, (long)strlen(msg)); }
+
+/* a message that ends with a piece of the script */
+static void bsh_ps_error2(bsh_ps *P, const char *head, const char *tail, long n) {
+    if (P->nerrors > 0) bsh_buf_add(&P->tr->errors, "\n", 1);
+    bsh_buf_lit(&P->tr->errors, head);
+    bsh_buf_add(&P->tr->errors, tail, n);
+    P->nerrors = P->nerrors + 1;
+}
+
+static long bsh_new(bsh_ps *P, int kind) {
+    bsh_tree *tr = P->tr;
+    bsh_node *nd;
+    if (tr->n == tr->cap) {
+        long cap = tr->cap * 2 + 32;
+        bsh_node *q = (bsh_node *)realloc(tr->nd, (unsigned long)cap * sizeof(bsh_node));
+        if (!q) { tr->oom = 1; return -1; }
+        tr->nd = q;
+        tr->cap = cap;
+    }
+    nd = &tr->nd[tr->n];
+    nd->kind = kind;
+    nd->flag = 0;
+    nd->a = -1;
+    nd->b = -1;
+    nd->c = -1;
+    nd->next = -1;
+    tr->n = tr->n + 1;
+    return tr->n - 1;
+}
+
+static void bsh_list_add(bsh_ps *P, bsh_list *l, long node) {
+    if (l->first < 0) l->first = node;
+    else P->tr->nd[l->last].next = node;
+    l->last = node;
+}
+
+static bsh_token bsh_peek_n(const bsh_ps *P, long k) {
+    long at = P->cur + k;
+    if (at >= P->lx->n) at = P->lx->n - 1;
+    return P->lx->t[at];
+}
+
+static int bsh_tag(const bsh_ps *P) { return bsh_peek_n(P, 0).tag; }
+
+static int bsh_closing(const bsh_ps *P) {
+    if (P->inside == BSH_IN_CMD_SUBST) return BSH_CMD_SUBST_END;
+    if (P->inside == BSH_IN_SUBSHELL) return BSH_CLOSE_PAREN;
+    return -1;
+}
+
+static int bsh_at_end(const bsh_ps *P) {
+    int tag = bsh_tag(P);
+    return tag == BSH_EOF || tag == bsh_closing(P);
+}
+
+static void bsh_advance(bsh_ps *P) {
+    if (!bsh_at_end(P)) P->cur = P->cur + 1;
+}
+
+static int bsh_match(bsh_ps *P, int tag) {
+    if (bsh_tag(P) != tag) return 0;
+    bsh_advance(P);
+    return 1;
+}
+
+static int bsh_delimits(const bsh_ps *P, int tag) {
+    return tag == BSH_DELIMIT || tag == BSH_SEMICOLON || tag == BSH_EOF || tag == BSH_NEWLINE || tag == bsh_closing(P);
+}
+
+/* the end of a statement: ";", a line break, the end, or what closes the subshell */
+static int bsh_stmt_end(const bsh_ps *P) {
+    int tag = bsh_tag(P);
+    return tag == BSH_SEMICOLON || tag == BSH_NEWLINE || tag == BSH_EOF || tag == bsh_closing(P);
+}
+
+static int bsh_interpolated(const bsh_ps *P, unsigned pos) {
+    long k;
+    for (k = 0; k < P->lx->jsn; k = k + 2) {
+        if (pos >= P->lx->js[k] && pos < P->lx->js[k + 1]) return 1;
+    }
+    return 0;
+}
+
+static int bsh_keyword_text(const char *s, long n) {
+    if (n == 2 && !memcmp(s, "if", 2)) return BSH_KW_IF;
+    if (n == 4 && !memcmp(s, "else", 4)) return BSH_KW_ELSE;
+    if (n == 4 && !memcmp(s, "elif", 4)) return BSH_KW_ELIF;
+    if (n == 4 && !memcmp(s, "then", 4)) return BSH_KW_THEN;
+    if (n == 2 && !memcmp(s, "fi", 2)) return BSH_KW_FI;
+    return BSH_KW_NONE;
+}
+
+/* the keyword at the cursor: a text of its own, not one that JavaScript put there */
+static int bsh_keyword(const bsh_ps *P) {
+    bsh_token t = bsh_peek_n(P, 0);
+    if (t.tag != BSH_TEXT) return BSH_KW_NONE;
+    if (!bsh_delimits(P, bsh_peek_n(P, 1).tag)) return BSH_KW_NONE;
+    if (bsh_interpolated(P, t.a)) return BSH_KW_NONE;
+    return bsh_keyword_text(P->lx->pool.p + t.a, (long)(t.b - t.a));
+}
+
+/* past a keyword and what delimits it */
+static void bsh_take_keyword(bsh_ps *P) {
+    bsh_advance(P);
+    if (bsh_delimits(P, bsh_tag(P))) bsh_advance(P);
+}
+
+static int bsh_match_keyword(bsh_ps *P, int kw) {
+    if (bsh_keyword(P) != kw) return 0;
+    bsh_take_keyword(P);
+    return 1;
+}
+
+static void bsh_skip_newlines(bsh_ps *P) {
+    while (bsh_match(P, BSH_NEWLINE)) { }
+}
+
+/* upstream's TokenTag names, which some messages show */
+static const char *bsh_tag_name(int tag) {
+    static const char *const names[] = {
+        "Pipe", "DoublePipe", "Ampersand", "DoubleAmpersand", "Redirect", "Asterisk",
+        "DoubleAsterisk", "Semicolon", "Newline", "BraceBegin", "Comma", "BraceEnd",
+        "CmdSubstBegin", "CmdSubstQuoted", "CmdSubstEnd", "OpenParen", "CloseParen", "Var",
+        "VarArgv", "Text", "SingleQuotedText", "DoubleQuotedText", "JSObjRef",
+        "DoubleBracketOpen", "DoubleBracketClose", "Delimit", "Eof"
+    };
+    if (tag < 0 || tag > BSH_EOF) return "";
+    return names[tag];
+}
+
+/* upstream's as_human_readable: a token as a message shows it */
+static void bsh_human(const bsh_ps *P, bsh_token t, const char **s, long *n) {
+    static const char *const fixed[] = {
+        "`|`", "`||`", "`&`", "`&&`", "`>`", "`*`", "`**`", "`;`", "`\\n`", "`{`", "`,`",
+        "`}`", "`$(`", "`\"$(`", "`)`", "`(`", "`)`", "", "", "", "", "",
+        "a JavaScript object", "[[", "]]", "whitespace", "the end of the script"
+    };
+    static const char *const argv[] = { "$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9" };
+    if (t.tag == BSH_VAR || t.tag == BSH_TEXT || t.tag == BSH_SINGLE_QUOTED_TEXT || t.tag == BSH_DOUBLE_QUOTED_TEXT) {
+        *s = P->lx->pool.p + t.a;
+        *n = (long)(t.b - t.a);
+        return;
+    }
+    if (t.tag == BSH_VAR_ARGV) *s = argv[t.a % 10];
+    else *s = fixed[t.tag];
+    *n = (long)strlen(*s);
+}
+
+static void bsh_error_got(bsh_ps *P, const char *head) {
+    const char *s;
+    long n;
+    bsh_human(P, bsh_peek_n(P, 0), &s, &n);
+    bsh_ps_error2(P, head, s, n);
+}
+
+static void bsh_error_got_tag(bsh_ps *P, const char *head) {
+    const char *s = bsh_tag_name(bsh_tag(P));
+    bsh_ps_error2(P, head, s, (long)strlen(s));
+}
+
+static long bsh_script(bsh_ps *P);
+static long bsh_stmt(bsh_ps *P);
+
+/* What is inside "(" or "$(": upstream gives it a parser of its own, which here is the
+   same one with another closing token.  The script, or -1. */
+static long bsh_inner(bsh_ps *P, int kind) {
+    int inside = P->inside;
+    long script;
+    P->inside = kind;
+    script = bsh_script(P);
+    P->inside = inside;
+    if (P->cur < P->lx->n) P->cur = P->cur + 1;
+    return script;
+}
+
+/* upstream's parse_atom: one word, made of the parts that touch.  0 with *out the word,
+   or -1 in *out when there is none here; -1 when it failed. */
+static int bsh_word(bsh_ps *P, long *out) {
+    bsh_list parts;
+    long count = 0;
+    int brace_open = 0;
+    int brace_close = 0;
+    int comma = 0;
+    int glob = 0;
+    long node;
+    parts.first = -1;
+    parts.last = -1;
+    *out = -1;
+    for (;;) {
+        bsh_token t = bsh_peek_n(P, 0);
+        int next_delimits;
+        int kind = -1;
+        int taken = 0;      /* 1: the case did everything; 2: and the word ends here */
+        if (t.tag == BSH_DELIMIT) {
+            bsh_advance(P);
+            break;
+        }
+        if (t.tag == BSH_EOF || t.tag == BSH_SEMICOLON || t.tag == BSH_NEWLINE || t.tag == bsh_closing(P)) break;
+        next_delimits = bsh_delimits(P, bsh_peek_n(P, 1).tag);
+        switch (t.tag) {
+        case BSH_ASTERISK: kind = BSH_N_ASTERISK; glob = 1; break;
+        case BSH_DOUBLE_ASTERISK: kind = BSH_N_DOUBLE_ASTERISK; glob = 1; break;
+        case BSH_BRACE_BEGIN: kind = BSH_N_BRACE_BEGIN; brace_open = 1; break;
+        case BSH_BRACE_END: kind = BSH_N_BRACE_END; brace_close = 1; break;
+        case BSH_COMMA: kind = BSH_N_COMMA; comma = 1; break;
+        case BSH_VAR: kind = BSH_N_VAR; break;
+        case BSH_VAR_ARGV: kind = BSH_N_VAR_ARGV; break;
+        case BSH_CMD_SUBST_BEGIN: {
+            int quoted;
+            long script;
+            bsh_advance(P);
+            quoted = bsh_match(P, BSH_CMD_SUBST_QUOTED);
+            script = bsh_inner(P, BSH_IN_CMD_SUBST);
+            if (script < 0) return -1;
+            node = bsh_new(P, BSH_N_CMD_SUBST);
+            if (node < 0) return -1;
+            P->tr->nd[node].a = script;
+            P->tr->nd[node].flag = quoted;
+            bsh_list_add(P, &parts, node);
+            count = count + 1;
+            taken = 1;
+            if (bsh_delimits(P, bsh_tag(P))) {
+                bsh_match(P, BSH_DELIMIT);
+                taken = 2;
+            }
+            break;
+        }
+        case BSH_SINGLE_QUOTED_TEXT:
+        case BSH_DOUBLE_QUOTED_TEXT:
+        case BSH_TEXT: {
+            unsigned a = t.a;
+            bsh_advance(P);
+            if (t.tag == BSH_TEXT && t.b > a && P->lx->pool.p[a] == '~') {
+                node = bsh_new(P, BSH_N_TILDE);
+                if (node < 0) return -1;
+                bsh_list_add(P, &parts, node);
+                count = count + 1;
+                a = a + 1;
+                if (t.b > a) {
+                    node = bsh_new(P, BSH_N_TEXT);
+                    if (node < 0) return -1;
+                    P->tr->nd[node].a = (long)a;
+                    P->tr->nd[node].b = (long)t.b;
+                    bsh_list_add(P, &parts, node);
+                    count = count + 1;
+                }
+            } else {
+                node = bsh_new(P, t.b == a && t.tag != BSH_TEXT ? BSH_N_QUOTED_EMPTY : BSH_N_TEXT);
+                if (node < 0) return -1;
+                P->tr->nd[node].a = (long)a;
+                P->tr->nd[node].b = (long)t.b;
+                bsh_list_add(P, &parts, node);
+                count = count + 1;
+            }
+            taken = 1;
+            if (next_delimits) {
+                bsh_match(P, BSH_DELIMIT);
+                taken = 2;
+            }
+            break;
+        }
+        case BSH_OPEN_PAREN:
+            bsh_ps_errors(P, "Unexpected token: `(`");
+            return -1;
+        case BSH_CLOSE_PAREN:
+            bsh_ps_errors(P, "Unexpected token: `)`");
+            return -1;
+        default:
+            /* an operator: there is no word here, and what was gathered is dropped */
+            return 0;
+        }
+        if (taken == 2) break;
+        if (taken == 1) continue;
+        bsh_advance(P);
+        node = bsh_new(P, kind);
+        if (node < 0) return -1;
+        if (kind == BSH_N_VAR) {
+            P->tr->nd[node].a = (long)t.a;
+            P->tr->nd[node].b = (long)t.b;
+        } else if (kind == BSH_N_VAR_ARGV) {
+            P->tr->nd[node].flag = (int)t.a;
+        }
+        bsh_list_add(P, &parts, node);
+        count = count + 1;
+        if (next_delimits) {
+            bsh_match(P, BSH_DELIMIT);
+            break;
+        }
+    }
+    if (count == 0) return 0;
+    node = bsh_new(P, count == 1 ? BSH_N_WORD : BSH_N_COMPOUND);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = parts.first;
+    if (count > 1) P->tr->nd[node].flag = ((brace_open && brace_close && comma) ? 1 : 0) | (glob ? 2 : 0);
+    *out = node;
+    return 0;
+}
+
+/* upstream's parse_redirect: 0 with the flags and the target (-1 for none), or -1 */
+static int bsh_redirect(bsh_ps *P, int *flags, long *target) {
+    bsh_token t = bsh_peek_n(P, 0);
+    long word;
+    long node;
+    *flags = 0;
+    *target = -1;
+    if (t.tag != BSH_REDIRECT) return 0;
+    bsh_advance(P);
+    *flags = (int)t.a;
+    if (bsh_tag(P) == BSH_JS_OBJ_REF) {
+        node = bsh_new(P, BSH_N_TO_JSBUF);
+        if (node < 0) return -1;
+        P->tr->nd[node].flag = (int)bsh_peek_n(P, 0).a;
+        bsh_advance(P);
+        *target = node;
+        return 0;
+    }
+    if (bsh_word(P, &word) != 0) return -1;
+    if (word < 0) {
+        if (*flags & BSH_R_DUPLICATE_OUT) return 0;
+        bsh_ps_errors(P, "Redirection with no file");
+        return -1;
+    }
+    node = bsh_new(P, BSH_N_TO_WORD);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = word;
+    *target = node;
+    return 0;
+}
+
+static int bsh_valid_name(const char *s, long n) {
+    long i;
+    if (n == 0) return 0;
+    if (s[0] >= '0' && s[0] <= '9') return 0;
+    for (i = 0; i < n; i = i + 1) {
+        if (!bsh_name_char((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+/* upstream's Atom::merge for an assignment's value: the text before, then the word */
+static long bsh_merge(bsh_ps *P, unsigned a, unsigned b, long word) {
+    bsh_node *w;
+    long text = bsh_new(P, BSH_N_TEXT);
+    long first;
+    int hints;
+    if (text < 0) return -1;
+    w = &P->tr->nd[word];
+    first = w->a;
+    if (w->kind == BSH_N_COMPOUND) hints = w->flag;
+    else {
+        int k = P->tr->nd[first].kind;
+        hints = ((k == BSH_N_BRACE_BEGIN || k == BSH_N_BRACE_END) ? 1 : 0) | ((k == BSH_N_ASTERISK || k == BSH_N_DOUBLE_ASTERISK) ? 2 : 0);
+    }
+    P->tr->nd[text].a = (long)a;
+    P->tr->nd[text].b = (long)b;
+    P->tr->nd[text].next = first;
+    w->kind = BSH_N_COMPOUND;
+    w->a = text;
+    w->flag = hints;
+    return word;
+}
+
+/* upstream's parse_simple_cmd: assignments, then a command with its words and one
+   redirection.  A BSH_N_ASSIGNS or a BSH_N_CMD, or -1. */
+static long bsh_simple(bsh_ps *P) {
+    bsh_list assigns;
+    bsh_list words;
+    long nassigns = 0;
+    long node;
+    long word;
+    int flags;
+    long target;
+    assigns.first = -1;
+    assigns.last = -1;
+    words.first = -1;
+    words.last = -1;
+    while (!bsh_stmt_end(P)) {
+        bsh_token t = bsh_peek_n(P, 0);
+        const char *txt;
+        const char *eq;
+        long len;
+        unsigned at;
+        long value;
+        if (t.tag != BSH_TEXT) break;
+        txt = P->lx->pool.p + t.a;
+        len = (long)(t.b - t.a);
+        eq = (const char *)memchr(txt, '=', (unsigned long)len);
+        if (!eq) break;
+        at = t.a + (unsigned)(eq - txt);
+        if (bsh_interpolated(P, at) || !bsh_valid_name(txt, (long)(eq - txt))) break;
+        bsh_advance(P);
+        if (bsh_delimits(P, bsh_tag(P))) {
+            bsh_advance(P);
+            value = bsh_new(P, BSH_N_WORD);
+            node = bsh_new(P, BSH_N_TEXT);
+            if (value < 0 || node < 0) return -1;
+            P->tr->nd[node].a = (long)at + 1;
+            P->tr->nd[node].b = (long)t.b;
+            P->tr->nd[value].a = node;
+        } else {
+            if (bsh_word(P, &value) != 0) return -1;
+            if (value < 0) {
+                bsh_ps_errors(P, "Expected an atom");
+                return -1;
+            }
+            if (t.b > at + 1) {
+                value = bsh_merge(P, at + 1, t.b, value);
+                if (value < 0) return -1;
+            }
+        }
+        node = bsh_new(P, BSH_N_ASSIGN);
+        if (node < 0) return -1;
+        P->tr->nd[node].a = (long)t.a;
+        P->tr->nd[node].b = (long)at;
+        P->tr->nd[node].c = value;
+        bsh_list_add(P, &assigns, node);
+        nassigns = nassigns + 1;
+    }
+    if (bsh_stmt_end(P)) {
+        if (nassigns == 0) {
+            bsh_ps_errors(P, "expected a command or assignment");
+            return -1;
+        }
+        node = bsh_new(P, BSH_N_ASSIGNS);
+        if (node < 0) return -1;
+        P->tr->nd[node].a = assigns.first;
+        return node;
+    }
+    if (bsh_word(P, &word) != 0) return -1;
+    if (word < 0) {
+        if (nassigns == 0) {
+            bsh_error_got(P, "expected a command or assignment but got: ");
+            return -1;
+        }
+        node = bsh_new(P, BSH_N_ASSIGNS);
+        if (node < 0) return -1;
+        P->tr->nd[node].a = assigns.first;
+        return node;
+    }
+    while (word >= 0) {
+        bsh_list_add(P, &words, word);
+        if (bsh_word(P, &word) != 0) return -1;
+    }
+    if (bsh_redirect(P, &flags, &target) != 0) return -1;
+    node = bsh_new(P, BSH_N_CMD);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = assigns.first;
+    P->tr->nd[node].b = words.first;
+    P->tr->nd[node].flag = flags;
+    P->tr->nd[node].c = target;
+    return node;
+}
+
+static long bsh_subshell_expr(bsh_ps *P) {
+    long script;
+    long node;
+    int flags;
+    long target;
+    bsh_advance(P);
+    script = bsh_inner(P, BSH_IN_SUBSHELL);
+    if (script < 0) return -1;
+    if (bsh_redirect(P, &flags, &target) != 0) return -1;
+    if (flags != 0) {
+        bsh_ps_errors(P, "Subshells with redirections are currently not supported. Please open a GitHub issue.");
+        return -1;
+    }
+    node = bsh_new(P, BSH_N_SUBSHELL);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = script;
+    P->tr->nd[node].flag = flags;
+    P->tr->nd[node].c = target;
+    return node;
+}
+
+static void bsh_error_unsupported(bsh_ps *P, int op) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "Conditional expression operation: %s, is not supported right now. Please open a GitHub issue if you would like it to be supported.", bsh_cond_name(op));
+    bsh_ps_errors(P, msg);
+}
+
+/* upstream's parse_cond_expr: "[[ -f word ]]" or "[[ word == word ]]" */
+static long bsh_cond(bsh_ps *P) {
+    bsh_token t;
+    const char *txt;
+    long len;
+    int op;
+    long arg1;
+    long arg2;
+    long node;
+    bsh_advance(P);
+    t = bsh_peek_n(P, 0);
+    if (t.tag == BSH_TEXT && t.b > t.a && P->lx->pool.p[t.a] == '-') {
+        txt = P->lx->pool.p + t.a;
+        len = (long)(t.b - t.a);
+        for (op = 0; op < BSH_COND_UNARY; op = op + 1) {
+            const char *name = bsh_cond_name(op);
+            if ((long)strlen(name) != len || memcmp(name, txt, (unsigned long)len)) continue;
+            if (!bsh_cond_supported(op)) {
+                bsh_error_unsupported(P, op);
+                return -1;
+            }
+            bsh_advance(P);
+            if (!bsh_match(P, BSH_DELIMIT)) {
+                bsh_ps_errors(P, "Expected a single, simple word");
+                return -1;
+            }
+            if (bsh_word(P, &arg1) != 0) return -1;
+            if (arg1 < 0) {
+                bsh_error_got(P, "Expected a word, but got: ");
+                return -1;
+            }
+            if (!bsh_match(P, BSH_DOUBLE_BRACKET_CLOSE)) {
+                bsh_error_got(P, "Expected \"]]\" but got: ");
+                return -1;
+            }
+            node = bsh_new(P, BSH_N_COND);
+            if (node < 0) return -1;
+            P->tr->nd[node].flag = op;
+            P->tr->nd[node].a = arg1;
+            return node;
+        }
+        bsh_ps_error2(P, "Unknown conditional expression operation: ", txt, len);
+        return -1;
+    }
+    if (bsh_word(P, &arg1) != 0) return -1;
+    if (arg1 < 0) {
+        bsh_error_got(P, "Expected a conditional expression operand, but got: ");
+        return -1;
+    }
+    t = bsh_peek_n(P, 0);
+    if (t.tag != BSH_TEXT) {
+        bsh_error_got(P, "Expected a conditional expression operator, but got: ");
+        return -1;
+    }
+    bsh_advance(P);
+    if (!bsh_match(P, BSH_DELIMIT)) {
+        bsh_ps_errors(P, "Expected a single, simple word");
+        return -1;
+    }
+    txt = P->lx->pool.p + t.a;
+    len = (long)(t.b - t.a);
+    for (op = BSH_COND_UNARY; op < BSH_COND_OPS; op = op + 1) {
+        const char *name = bsh_cond_name(op);
+        if ((long)strlen(name) != len || memcmp(name, txt, (unsigned long)len)) continue;
+        if (!bsh_cond_supported(op)) {
+            bsh_error_unsupported(P, op);
+            return -1;
+        }
+        if (bsh_word(P, &arg2) != 0) return -1;
+        if (arg2 < 0) {
+            bsh_error_got(P, "Expected a word, but got: ");
+            return -1;
+        }
+        if (!bsh_match(P, BSH_DOUBLE_BRACKET_CLOSE)) {
+            bsh_error_got(P, "Expected \"]]\" but got: ");
+            return -1;
+        }
+        node = bsh_new(P, BSH_N_COND);
+        if (node < 0) return -1;
+        P->tr->nd[node].flag = op;
+        P->tr->nd[node].a = arg1;
+        P->tr->nd[arg1].next = arg2;
+        return node;
+    }
+    bsh_ps_error2(P, "Unknown conditional expression operation: ", txt, len);
+    return -1;
+}
+
+/* upstream's parse_if_body: statements up to one of the keywords in `until` (a set of
+   bits, 1 << BSH_KW_x).  A BSH_N_LIST, or -1. */
+static long bsh_if_body(bsh_ps *P, int until) {
+    bsh_list stmts;
+    long node;
+    stmts.first = -1;
+    stmts.last = -1;
+    for (;;) {
+        int kw = bsh_keyword(P);
+        int tag = bsh_tag(P);
+        long stmt;
+        if (kw != BSH_KW_NONE && (until & (1 << kw))) break;
+        if (tag == BSH_EOF || tag == bsh_closing(P)) break;
+        bsh_skip_newlines(P);
+        stmt = bsh_stmt(P);
+        if (stmt < 0) return -1;
+        bsh_list_add(P, &stmts, stmt);
+        bsh_skip_newlines(P);
+    }
+    node = bsh_new(P, BSH_N_LIST);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = stmts.first;
+    return node;
+}
+
+/* upstream's parse_if_clause */
+static long bsh_if(bsh_ps *P) {
+    long cond;
+    long then;
+    long node;
+    bsh_list parts;
+    int kw;
+    parts.first = -1;
+    parts.last = -1;
+    bsh_take_keyword(P);
+    cond = bsh_if_body(P, 1 << BSH_KW_THEN);
+    if (cond < 0) return -1;
+    if (!bsh_match_keyword(P, BSH_KW_THEN)) {
+        bsh_error_got_tag(P, "Expected \"then\" but got: ");
+        return -1;
+    }
+    then = bsh_if_body(P, (1 << BSH_KW_ELSE) | (1 << BSH_KW_ELIF) | (1 << BSH_KW_FI));
+    if (then < 0) return -1;
+    kw = bsh_keyword(P);
+    if (kw == BSH_KW_ELSE) {
+        long part;
+        bsh_take_keyword(P);
+        part = bsh_if_body(P, 1 << BSH_KW_FI);
+        if (part < 0) return -1;
+        if (!bsh_match_keyword(P, BSH_KW_FI)) {
+            bsh_error_got_tag(P, "Expected \"fi\" but got: ");
+            return -1;
+        }
+        bsh_list_add(P, &parts, part);
+    } else if (kw == BSH_KW_ELIF) {
+        for (;;) {
+            long part;
+            bsh_take_keyword(P);
+            part = bsh_if_body(P, 1 << BSH_KW_THEN);
+            if (part < 0) return -1;
+            if (!bsh_match_keyword(P, BSH_KW_THEN)) {
+                bsh_error_got_tag(P, "Expected \"then\" but got: ");
+                return -1;
+            }
+            bsh_list_add(P, &parts, part);
+            part = bsh_if_body(P, (1 << BSH_KW_ELIF) | (1 << BSH_KW_ELSE) | (1 << BSH_KW_FI));
+            if (part < 0) return -1;
+            bsh_list_add(P, &parts, part);
+            kw = bsh_keyword(P);
+            if (kw == BSH_KW_ELIF) continue;
+            if (kw == BSH_KW_ELSE) {
+                bsh_take_keyword(P);
+                part = bsh_if_body(P, 1 << BSH_KW_FI);
+                if (part < 0) return -1;
+                bsh_list_add(P, &parts, part);
+            }
+            break;
+        }
+        if (!bsh_match_keyword(P, BSH_KW_FI)) {
+            bsh_error_got_tag(P, "Expected \"fi\" but got: ");
+            return -1;
+        }
+    } else if (kw == BSH_KW_FI) {
+        bsh_take_keyword(P);
+    } else {
+        bsh_error_got_tag(P, "Expected \"else\", \"elif\", or \"fi\" but got: ");
+        return -1;
+    }
+    node = bsh_new(P, BSH_N_IF);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = cond;
+    P->tr->nd[node].b = then;
+    P->tr->nd[node].c = parts.first;
+    return node;
+}
+
+/* upstream's parse_compound_cmd */
+static long bsh_compound(bsh_ps *P) {
+    if (bsh_tag(P) == BSH_OPEN_PAREN) return bsh_subshell_expr(P);
+    if (bsh_keyword(P) == BSH_KW_IF) return bsh_if(P);
+    if (bsh_tag(P) == BSH_DOUBLE_BRACKET_OPEN) return bsh_cond(P);
+    return bsh_simple(P);
+}
+
+/* upstream's parse_pipeline.  Everything bsh_compound gives can be an item, so upstream's
+   "Expected a command, assignment, or subshell" cannot happen. */
+static long bsh_pipeline(bsh_ps *P) {
+    long expr = bsh_compound(P);
+    bsh_list items;
+    long node;
+    if (expr < 0) return -1;
+    if (bsh_tag(P) != BSH_PIPE) return expr;
+    items.first = -1;
+    items.last = -1;
+    bsh_list_add(P, &items, expr);
+    while (bsh_match(P, BSH_PIPE)) {
+        expr = bsh_compound(P);
+        if (expr < 0) return -1;
+        bsh_list_add(P, &items, expr);
+    }
+    node = bsh_new(P, BSH_N_PIPELINE);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = items.first;
+    return node;
+}
+
+/* upstream's parse_binary: "&&" and "||", of one rank, from the left */
+static long bsh_binary(bsh_ps *P) {
+    long left = bsh_pipeline(P);
+    if (left < 0) return -1;
+    for (;;) {
+        int tag = bsh_tag(P);
+        long right;
+        long node;
+        if (tag != BSH_DOUBLE_AMPERSAND && tag != BSH_DOUBLE_PIPE) return left;
+        bsh_advance(P);
+        right = bsh_pipeline(P);
+        if (right < 0) return -1;
+        node = bsh_new(P, BSH_N_BINARY);
+        if (node < 0) return -1;
+        P->tr->nd[node].flag = tag == BSH_DOUBLE_PIPE;
+        P->tr->nd[node].a = left;
+        P->tr->nd[node].b = right;
+        left = node;
+    }
+}
+
+/* upstream's parse_stmt */
+static long bsh_stmt(bsh_ps *P) {
+    bsh_list exprs;
+    long node;
+    if (P->depth >= BSH_MAX_NESTING) {
+        bsh_ps_errors(P, "Nesting depth exceeded");
+        return -1;
+    }
+    P->depth = P->depth + 1;
+    exprs.first = -1;
+    exprs.last = -1;
+    for (;;) {
+        long expr;
+        if (bsh_stmt_end(P)) {
+            bsh_advance(P);
+            break;
+        }
+        expr = bsh_binary(P);
+        if (expr < 0) return -1;
+        if (bsh_match(P, BSH_AMPERSAND)) {
+            bsh_ps_errors(P, "Background commands \"&\" are not supported yet.");
+            return -1;
+        }
+        bsh_list_add(P, &exprs, expr);
+    }
+    P->depth = P->depth - 1;
+    node = bsh_new(P, BSH_N_STMT);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = exprs.first;
+    return node;
+}
+
+/* upstream's parse_impl */
+static long bsh_script(bsh_ps *P) {
+    bsh_list stmts;
+    long node;
+    stmts.first = -1;
+    stmts.last = -1;
+    if (!(P->lx->n == 0 || (P->lx->n == 1 && P->lx->t[0].tag == BSH_EOF))) {
+        for (;;) {
+            int tag = bsh_tag(P);
+            long stmt;
+            if (tag == BSH_EOF || tag == bsh_closing(P)) break;
+            bsh_skip_newlines(P);
+            stmt = bsh_stmt(P);
+            if (stmt < 0) return -1;
+            bsh_list_add(P, &stmts, stmt);
+            bsh_skip_newlines(P);
+        }
+    }
+    node = bsh_new(P, BSH_N_SCRIPT);
+    if (node < 0) return -1;
+    P->tr->nd[node].a = stmts.first;
+    return node;
+}
+
+/* The tree of a lexed script (bsh_lex answered BSH_OK).  BSH_OK; BSH_SYNTAX with the
+   message in tr->errors; BSH_NOMEM.  tr is zeroed first; free it with bsh_tree_free.  The
+   tree points into lx, which has to live as long. */
+int bsh_parse(const bsh_lexed *lx, bsh_tree *tr) {
+    bsh_ps P;
+    memset(tr, 0, sizeof *tr);
+    memset(&P, 0, sizeof P);
+    P.lx = lx;
+    P.tr = tr;
+    tr->root = bsh_script(&P);
+    if (tr->oom || tr->errors.oom) return BSH_NOMEM;
+    if (tr->root < 0) return BSH_SYNTAX;
+    return BSH_OK;
+}
+
+/* ---- JSON, as upstream's testing API prints tokens and trees ---- */
+
+static int bsh_json_text(bsh_buf *o, const char *s, long n) {
+    static const char hex[] = "0123456789abcdef";
+    long i;
+    long run = 0;
+    bsh_buf_add(o, "\"", 1);
+    for (i = 0; i < n; i = i + 1) {
+        unsigned char c = (unsigned char)s[i];
+        char u[8];
+        long un = 2;
+        u[0] = '\\';
+        if (c == '"') u[1] = '"';
+        else if (c == '\\') u[1] = '\\';
+        else if (c == '\b') u[1] = 'b';
+        else if (c == '\f') u[1] = 'f';
+        else if (c == '\n') u[1] = 'n';
+        else if (c == '\r') u[1] = 'r';
+        else if (c == '\t') u[1] = 't';
+        else if (c < 0x20) {
+            u[1] = 'u'; u[2] = '0'; u[3] = '0'; u[4] = hex[c >> 4]; u[5] = hex[c & 15];
+            un = 6;
+        } else continue;
+        bsh_buf_add(o, s + run, i - run);
+        bsh_buf_add(o, u, un);
+        run = i + 1;
+    }
+    bsh_buf_add(o, s + run, n - run);
+    bsh_buf_add(o, "\"", 1);
+    return o->oom ? -1 : 0;
+}
+
+static void bsh_json_flags(bsh_buf *o, int f) {
+    bsh_buf_lit(o, "{\"stdin\":");
+    bsh_buf_lit(o, (f & BSH_R_STDIN) ? "true" : "false");
+    bsh_buf_lit(o, ",\"stdout\":");
+    bsh_buf_lit(o, (f & BSH_R_STDOUT) ? "true" : "false");
+    bsh_buf_lit(o, ",\"stderr\":");
+    bsh_buf_lit(o, (f & BSH_R_STDERR) ? "true" : "false");
+    bsh_buf_lit(o, ",\"append\":");
+    bsh_buf_lit(o, (f & BSH_R_APPEND) ? "true" : "false");
+    bsh_buf_lit(o, ",\"duplicate_out\":");
+    bsh_buf_lit(o, (f & BSH_R_DUPLICATE_OUT) ? "true" : "false");
+    bsh_buf_lit(o, ",\"__unused\":0}");
+}
+
+static void bsh_json_number(bsh_buf *o, long v) {
+    char num[32];
+    snprintf(num, sizeof num, "%ld", v);
+    bsh_buf_lit(o, num);
+}
+
+/* upstream's shellInternals.lex: [{"Text":"echo"},{"Delimit":{}},...].  0, or -1 when
+   memory ran out. */
+int bsh_tokens_json(const bsh_lexed *lx, bsh_buf *o) {
+    long i;
+    bsh_buf_add(o, "[", 1);
+    for (i = 0; i < lx->n; i = i + 1) {
+        bsh_token t = lx->t[i];
+        if (i > 0) bsh_buf_add(o, ",", 1);
+        bsh_buf_lit(o, "{\"");
+        bsh_buf_lit(o, bsh_tag_name(t.tag));
+        bsh_buf_lit(o, "\":");
+        if (t.tag == BSH_VAR || t.tag == BSH_TEXT || t.tag == BSH_SINGLE_QUOTED_TEXT || t.tag == BSH_DOUBLE_QUOTED_TEXT)
+            bsh_json_text(o, lx->pool.p + t.a, (long)(t.b - t.a));
+        else if (t.tag == BSH_REDIRECT) bsh_json_flags(o, (int)t.a);
+        else if (t.tag == BSH_VAR_ARGV || t.tag == BSH_JS_OBJ_REF) bsh_json_number(o, (long)t.a);
+        else bsh_buf_lit(o, "{}");
+        bsh_buf_add(o, "}", 1);
+    }
+    bsh_buf_add(o, "]", 1);
+    return o->oom ? -1 : 0;
+}
+
+typedef struct { const bsh_lexed *lx; const bsh_tree *tr; bsh_buf *o; } bsh_js;
+
+static void bsh_json_node(const bsh_js *J, long at, int as_item);
+
+static void bsh_json_list(const bsh_js *J, long first, int as_item) {
+    long at;
+    bsh_buf_add(J->o, "[", 1);
+    for (at = first; at >= 0; at = J->tr->nd[at].next) {
+        if (at != first) bsh_buf_add(J->o, ",", 1);
+        bsh_json_node(J, at, as_item);
+    }
+    bsh_buf_add(J->o, "]", 1);
+}
+
+static void bsh_json_target(const bsh_js *J, long at) {
+    if (at < 0) bsh_buf_lit(J->o, "null");
+    else bsh_json_node(J, at, 0);
+}
+
+/* One node.  as_item: it is an item of a pipeline, where a list of assignments is named
+   "assigns" and not "assign". */
+static void bsh_json_node(const bsh_js *J, long at, int as_item) {
+    bsh_buf *o = J->o;
+    const bsh_node *nd = &J->tr->nd[at];
+    const char *pool = J->lx->pool.p;
+    if (o->oom) return;
+    switch (nd->kind) {
+    case BSH_N_SCRIPT:
+        bsh_buf_lit(o, "{\"stmts\":");
+        bsh_json_list(J, nd->a, 0);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_STMT:
+        bsh_buf_lit(o, "{\"exprs\":");
+        bsh_json_list(J, nd->a, 0);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_LIST:
+        bsh_json_list(J, nd->a, 0);
+        break;
+    case BSH_N_ASSIGNS:
+        bsh_buf_lit(o, as_item ? "{\"assigns\":" : "{\"assign\":");
+        bsh_json_list(J, nd->a, 0);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_BINARY: {
+        /* a chain of && and || leans to the left and can be very long: go down it in a
+           loop and close it on the way back, where upstream recurses and gives up */
+        long small[16];
+        long *lv = small;
+        long down = at;
+        long depth = 0;
+        long k;
+        while (J->tr->nd[down].kind == BSH_N_BINARY) {
+            down = J->tr->nd[down].a;
+            depth = depth + 1;
+        }
+        if (depth > 16) {
+            lv = (long *)malloc((unsigned long)depth * sizeof(long));
+            if (!lv) { o->oom = 1; break; }
+        }
+        down = at;
+        for (k = 0; k < depth; k = k + 1) {
+            lv[k] = down;
+            bsh_buf_lit(o, J->tr->nd[down].flag ? "{\"binary\":{\"op\":\"Or\",\"left\":" : "{\"binary\":{\"op\":\"And\",\"left\":");
+            down = J->tr->nd[down].a;
+        }
+        bsh_json_node(J, down, 0);
+        for (k = depth - 1; k >= 0; k = k - 1) {
+            bsh_buf_lit(o, ",\"right\":");
+            bsh_json_node(J, J->tr->nd[lv[k]].b, 0);
+            bsh_buf_lit(o, "}}");
+        }
+        if (lv != small) free(lv);
+        break;
+    }
+    case BSH_N_PIPELINE:
+        bsh_buf_lit(o, "{\"pipeline\":{\"items\":");
+        bsh_json_list(J, nd->a, 1);
+        bsh_buf_lit(o, "}}");
+        break;
+    case BSH_N_CMD:
+        bsh_buf_lit(o, "{\"cmd\":{\"assigns\":");
+        bsh_json_list(J, nd->a, 0);
+        bsh_buf_lit(o, ",\"name_and_args\":");
+        bsh_json_list(J, nd->b, 0);
+        bsh_buf_lit(o, ",\"redirect\":");
+        bsh_json_flags(o, nd->flag);
+        bsh_buf_lit(o, ",\"redirect_file\":");
+        bsh_json_target(J, nd->c);
+        bsh_buf_lit(o, "}}");
+        break;
+    case BSH_N_SUBSHELL:
+        bsh_buf_lit(o, "{\"subshell\":{\"script\":");
+        bsh_json_node(J, nd->a, 0);
+        bsh_buf_lit(o, ",\"redirect\":");
+        bsh_json_target(J, nd->c);
+        bsh_buf_lit(o, ",\"redirect_flags\":");
+        bsh_json_flags(o, nd->flag);
+        bsh_buf_lit(o, "}}");
+        break;
+    case BSH_N_IF:
+        bsh_buf_lit(o, "{\"if\":{\"cond\":");
+        bsh_json_node(J, nd->a, 0);
+        bsh_buf_lit(o, ",\"then\":");
+        bsh_json_node(J, nd->b, 0);
+        bsh_buf_lit(o, ",\"else_parts\":");
+        bsh_json_list(J, nd->c, 0);
+        bsh_buf_lit(o, "}}");
+        break;
+    case BSH_N_COND:
+        bsh_buf_lit(o, "{\"condexpr\":{\"op\":");
+        bsh_json_text(o, bsh_cond_name(nd->flag), (long)strlen(bsh_cond_name(nd->flag)));
+        bsh_buf_lit(o, ",\"args\":");
+        bsh_json_list(J, nd->a, 0);
+        bsh_buf_lit(o, "}}");
+        break;
+    case BSH_N_ASSIGN:
+        bsh_buf_lit(o, "{\"label\":");
+        bsh_json_text(o, pool + nd->a, nd->b - nd->a);
+        bsh_buf_lit(o, ",\"value\":");
+        bsh_json_node(J, nd->c, 0);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_WORD:
+        bsh_buf_lit(o, "{\"simple\":");
+        bsh_json_node(J, nd->a, 0);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_COMPOUND:
+        bsh_buf_lit(o, "{\"compound\":{\"atoms\":");
+        bsh_json_list(J, nd->a, 0);
+        bsh_buf_lit(o, (nd->flag & 1) ? ",\"brace_expansion_hint\":true" : ",\"brace_expansion_hint\":false");
+        bsh_buf_lit(o, (nd->flag & 2) ? ",\"glob_hint\":true}}" : ",\"glob_hint\":false}}");
+        break;
+    case BSH_N_VAR:
+        bsh_buf_lit(o, "{\"Var\":");
+        bsh_json_text(o, pool + nd->a, nd->b - nd->a);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_VAR_ARGV:
+        bsh_buf_lit(o, "{\"VarArgv\":");
+        bsh_json_number(o, (long)nd->flag);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_TEXT:
+        bsh_buf_lit(o, "{\"Text\":");
+        bsh_json_text(o, pool + nd->a, nd->b - nd->a);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_QUOTED_EMPTY: bsh_buf_lit(o, "{\"quoted_empty\":{}}"); break;
+    case BSH_N_ASTERISK: bsh_buf_lit(o, "{\"asterisk\":{}}"); break;
+    case BSH_N_DOUBLE_ASTERISK: bsh_buf_lit(o, "{\"double_asterisk\":{}}"); break;
+    case BSH_N_BRACE_BEGIN: bsh_buf_lit(o, "{\"brace_begin\":{}}"); break;
+    case BSH_N_BRACE_END: bsh_buf_lit(o, "{\"brace_end\":{}}"); break;
+    case BSH_N_COMMA: bsh_buf_lit(o, "{\"comma\":{}}"); break;
+    case BSH_N_TILDE: bsh_buf_lit(o, "{\"tilde\":{}}"); break;
+    case BSH_N_CMD_SUBST:
+        bsh_buf_lit(o, "{\"cmd_subst\":{\"script\":");
+        bsh_json_node(J, nd->a, 0);
+        bsh_buf_lit(o, nd->flag ? ",\"quoted\":true}}" : ",\"quoted\":false}}");
+        break;
+    case BSH_N_TO_WORD:
+        bsh_buf_lit(o, "{\"atom\":");
+        bsh_json_node(J, nd->a, 0);
+        bsh_buf_add(o, "}", 1);
+        break;
+    case BSH_N_TO_JSBUF:
+        bsh_buf_lit(o, "{\"jsbuf\":{\"idx\":");
+        bsh_json_number(o, (long)nd->flag);
+        bsh_buf_lit(o, "}}");
+        break;
+    default:
+        break;
+    }
+}
+
+/* upstream's shellInternals.parse: {"stmts":[{"exprs":[...]}]}.  0, or -1 when memory
+   ran out. */
+int bsh_tree_json(const bsh_lexed *lx, const bsh_tree *tr, bsh_buf *o) {
+    bsh_js J;
+    J.lx = lx;
+    J.tr = tr;
+    J.o = o;
+    if (tr->root < 0) return -1;
+    bsh_json_node(&J, tr->root, 0);
+    return o->oom ? -1 : 0;
+}
+
+/* ---- Bun.$.escape ---- */
+
+/* Whether a text has to be quoted to be one word: it is empty or holds a special byte. */
+int bsh_needs_escape(const char *s, long n) {
+    long i;
+    if (n == 0) return 1;
+    for (i = 0; i < n; i = i + 1) {
+        if (bsh_special((unsigned char)s[i])) return 1;
+    }
+    return 0;
+}
+
+/* Bun.$.escape: the text as one word of the shell.  A text that needs nothing is given
+   back as it is; another goes between double quotes with $ ` " and \ behind a backslash,
+   and a \x08 followed by an empty pair of quotes, so that it cannot begin a reference.
+   0, or -1 when memory ran out. */
+int bsh_escape(const char *s, long n, bsh_buf *o) {
+    long i;
+    long run = 0;
+    if (!bsh_needs_escape(s, n)) return bsh_buf_add(o, s, n);
+    bsh_buf_add(o, "\"", 1);
+    for (i = 0; i < n; i = i + 1) {
+        char c = s[i];
+        if (c == '$' || c == '`' || c == '"' || c == '\\') {
+            bsh_buf_add(o, s + run, i - run);
+            bsh_buf_add(o, "\\", 1);
+            run = i;
+        } else if (c == 8) {
+            bsh_buf_add(o, s + run, i + 1 - run);
+            bsh_buf_add(o, "\"\"", 2);
+            run = i + 1;
+        }
+    }
+    bsh_buf_add(o, s + run, n - run);
+    bsh_buf_add(o, "\"", 1);
+    return o->oom ? -1 : 0;
+}

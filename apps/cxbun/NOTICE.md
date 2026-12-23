@@ -80,6 +80,11 @@ answers of Bun 1.5.0; `diff-long.want.txt` holds lengths and hashes of such answ
 `tests/vectors/braces.vectors.tsv` is derived from `test/js/bun/shell/brace.test.ts`;
 `tests/vectors/braces-compare*.txt` holds generated inputs and the answers of Bun 1.5.0.
 
+`bun/shell.cx` is derived from `src/shell_parser/parse.rs` and `src/shell_parser/json_fmt.rs`.
+`tests/vectors/shell.vectors.tsv` is derived from `test/js/bun/shell/lex.test.ts` and
+`test/js/bun/shell/parse.test.ts`; `tests/vectors/shell-compare*.txt` holds generated inputs
+and the answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.

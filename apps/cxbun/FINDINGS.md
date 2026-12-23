@@ -38,6 +38,7 @@ ratios, not as exact figures.
 | F23 | Nothing finds the first byte of a set quickly. `strcspn` in the libc is 40 times glibc and 3 times slower than a table loop written in cx; std has no such routine; a reader's stop finder is a byte loop at the speed of `gcc -O0`, where upstream looks at 64 bytes at a time | 40x glibc; loop 4.7x `gcc -O2` |
 | F24 | `calloc` clears its block far slower than `memset` does: a block from `calloc` costs 6.5 times (Tape 8 times) what `malloc` and `memset` of the same block cost, at every size from 4 KB to 1 MB | 6.5x glibc, 6.5x cx's own `memset` |
 | F25 | `__builtin_add_overflow` is there and right, and slow: a 256-bit addition written with it takes 4 times as long as the same addition with the carries found by comparing, and 6.4 times `gcc -O0` | 4x cx itself, 14x `gcc -O2` |
+| F26 | The default backend returns a struct by value through a shared area with a counter and a string copy: a function that returns twelve bytes costs 3.5 times the same function returning a pointer. Tape is level with `gcc -O0` here, but refuses a returned struct of 2,048 bytes | 5x `gcc -O0`, default backend |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -528,6 +529,54 @@ What else cx showed:
   C, and cx says nothing when it is left out; the output was right on x86_64 because of
   how the value happened to be widened. `gcc -Wformat` does not warn here either, since
   the promotion makes it an `int`, so this is C being C and not a finding.
+
+The seventeenth part is the lexer and the parser of Bun's shell, `src/shell_parser/parse.rs`
+with `json_fmt.rs` (4,300 lines of Rust, 1,200 of cx in `bun/shell.cx`): bytes to tokens,
+tokens to a tree, both printed as JSON, and `Bun.$.escape`. With it `shell_parser` is done.
+
+| 2,000 lines of script, 100 times | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- | --- |
+| tokens | 0.74 to 0.90 s | 0.50 to 0.65 s | 0.40 s | 0.13 s | |
+| tokens and tree | 1.73 to 2.01 s | 1.57 to 2.19 s | 0.65 to 0.69 s | 0.20 s | 0.38 s |
+| tokens, tree, and the tree printed (2.5 MB) | 2.43 s | 2.18 s | 1.00 s | 0.61 s | |
+
+    cx build apps/cxbun/bench-shell.cx -o b && time ./b 100 lex     # or parse, or json
+
+The lexer is 1.3 to 2 times unoptimized C, as the other readers are. The parser is the
+worst step of any part so far: by itself (second row less the first) it takes about 1.1 s
+where unoptimized C takes 0.27 s and optimized C 0.07 s, so 4 times and 15 times, on both
+backends. It does nothing heavy: it looks at the next token, a few times for each token,
+through helpers of one to three lines, and adds a node of 40 bytes to an array. Three things
+already in this list meet in it, and one new one:
+
+- F26 (new): `bsh_peek_n` returns a token, a struct of twelve bytes, by value. The default
+  backend returns a struct through a shared area with a counter, and that makes this one
+  call 5 times what it costs in unoptimized C. It is the first function in the profile
+  (13% of all instructions).
+- F1: every look at a token is two or three calls deep (`bsh_at_end` calls `bsh_tag` calls
+  `bsh_peek_n`), none of them inlined.
+- F8: the tokens (780 KB) and the nodes (2.8 MB) are arrays that grow by doubling through
+  `realloc`, which is the first function in the profile of the Tape build (14%).
+
+Writing `bsh_tag` without the struct return, as an experiment and not in the port, takes
+the Tape build from 1.57 to 1.19 s. The port keeps upstream's shape.
+
+What else cx showed:
+
+- The port gave Bun's verdict on 170,000 random scripts from its first build, and all of
+  upstream's 113 cases passed once the extractor read them rightly; the fourth part in a
+  row. Upstream's lexer copies itself to look ahead and makes a second lexer for what is
+  inside `$( )`; in cx the first is a struct assignment and the second a recursive call on
+  the same state, and neither needed anything the compiler does not have.
+- Under `--via-tape` a function may not return a struct of 2,048 bytes or more by value
+  ("Tape parser stopped near"); 1,025 bytes work, and the default backend takes any size.
+  Met while testing F26, not in the port. It is noted under F26.
+- F16 again: upstream stops deep nesting by asking how much stack is left. cx cannot ask,
+  so the port counts statements and stops at 1,000, far below what the stack would bear,
+  and that is the one answer that differs from Bun's on purpose.
+- F5 again: the extractor carries a third copy of a small reader of JavaScript values
+  (after the patch and the braces extractors), the generator an eighth copy of the random
+  number generator.
 
 ## F1. Small helpers are not inlined, and calls are expensive
 
@@ -1264,3 +1313,45 @@ name one instruction, and a program that uses it for that reason is punished for
 bits (this search), big numbers, checked arithmetic and hashes built on a wide product (F4)
 are where it matters; with the instruction, the comparison form and the builtin form would
 both be what `gcc -O0` makes of them or better.
+
+## F26. A small struct returned by value
+
+```c
+/* apps/cxbun/bench/structret.cx: 100,000,000 calls */
+typedef struct { int tag; unsigned a; unsigned b; } sr_token;
+static sr_token sr_peek(const sr_state *s, long k) { ...; return s->t[at]; }            /* value */
+static const sr_token *sr_peek_at(const sr_state *s, long k) { ...; return &s->t[at]; }  /* pointer */
+total = total + (unsigned long)sr_peek(&s, 1).tag;
+```
+
+| 100 million calls | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| the struct by value | 2.28 s (1.92 s at 0.5.152) | 0.43 s | 0.43 s | 0.05 s |
+| a pointer to it | 0.66 s | 0.56 s | 0.42 s | 0.04 s |
+
+    cx build apps/cxbun/bench/structret.cx -o b && time ./b value     # or pointer
+
+Tape returns twelve bytes as unoptimized C does. The default backend takes 3.5 times its
+own pointer return and 5 times C. The code it makes for `return s->t[at];` on x86_64 shows
+why: it loads a counter from a fixed address in the data of the program, adds one, masks it
+to 0..7, stores it back, and copies the struct with `rep movsb` into one of eight areas of
+1 KB that follow the counter; the caller then reads the result from there. So a return of
+twelve bytes costs a load and a store of a shared counter and a string copy with its start-up
+cost, where two registers would do.
+
+Two questions follow that are not about speed, both for cc. The counter and the eight areas
+belong to the whole program, not to a thread: two threads that return structs at the same
+time step the same counter without a lock, and could be handed the same area. And eight
+areas are enough only while no more than eight returned structs are waiting to be read at
+once. Neither went wrong in a test: a call with ten arguments that are each a returned
+struct gets all ten right (each is copied out before the next call), and a struct of 3,000
+bytes comes back whole, so larger ones go another way. No test with threads was made; this
+is a reading of the code that came out, not an observed failure.
+
+On the other side, `--via-tape` refuses a function that returns a large struct: 1,025 bytes
+are taken, 2,048 are refused with "Tape parser stopped near" at the call. The default
+backend takes that program and runs it rightly.
+
+Where it matters: a parser that asks for "the next token" by value, an iterator that
+returns its item, a function that returns a pair. Rust does all three everywhere, so every
+port from Rust is full of them.
