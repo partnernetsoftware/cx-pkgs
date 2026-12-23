@@ -47,6 +47,7 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | --- | --- |
 | [cxemu](cxemu/) | Virtual machine monitor: CPU emulation, machines, devices, agent control. Plan and status matrix: `cxemu/prd/` |
 | [cx-ctr](cx-ctr/README.md) | Pulls OCI images and runs them as Linux containers |
+| [cx-img](cx-img/README.md) | Writes a minimal OCI image from a static program (no Docker, no base image) |
 
 ## Running other systems' programs on Linux
 
@@ -77,7 +78,7 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | --- | --- |
 | [wasm2cx](wasm2cx/README.md) | Translates a WebAssembly binary into a `.cx` module |
 | [ujs](ujs/README.md) | Standalone research project: a language that compiles to WebAssembly (docs in Chinese) |
-| [cxbun](cxbun/README.md) | Parts of Bun rewritten in cx and kept in step with upstream; parts so far: semver, glob matching, glob directory scan, node:path, which. What it shows about cx is in `cxbun/FINDINGS.md` |
+| [cxbun](cxbun/README.md) | Parts of Bun rewritten in cx and kept in step with upstream; parts so far: semver, glob matching, glob directory scan, node:path, which, dotenv. What it shows about cx is in `cxbun/FINDINGS.md` |
 
 ## Moved out of apps/
 

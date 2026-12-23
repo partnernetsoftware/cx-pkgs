@@ -17,6 +17,7 @@ missing something. Those findings are the result of this app and are kept in
 | glob scan (`bun/globwalk.cx`) | `src/glob/GlobWalker.rs`, `Bun.Glob.scan` | 133 of 133 cases from Bun's scan snapshot pass, and 17,000 random scans of a tree with links, link cycles, hidden and odd names give the same paths and the same errors as Bun 1.5.0 itself, on both backends (one scan of a directory that changed meanwhile aside). Options: `dot`, `absolute`, `followSymlinks`, `onlyFiles`, `throwErrorOnBrokenSymlink`. The files are asked about by path, not through directory handles (FINDINGS.md, F10); the link cases are not confirmed on Windows yet |
 | node:path (`bun/nodepath.cx`) | `src/node_path/lib.rs`, `path.posix` and `path.win32` | 754 of 754 cases taken from Bun's path tests pass, and 220,000 random calls give the same answer as Bun 1.5.0 itself, on both backends. All of `basename`, `dirname`, `extname`, `isAbsolute`, `normalize`, `join`, `resolve`, `relative`, `toNamespacedPath`, `parse` and `format`, with both sets of rules on every system. Upstream works on bytes and on UTF-16 units; the port has the byte half. Not there: `matchesGlob` (it is the glob part), and the per-drive working directories that Windows keeps |
 | which (`bun/which.cx`) | `src/which/lib.rs`, `Bun.which` | Both sets of rules on every system. POSIX rules: 11,000 random lookups in a tree with execute bits, links, directories named like commands and relative `$PATH` entries give the same answer as Bun 1.5.0 itself, on both backends. Windows rules (`.exe`, `.cmd`, `.bat` before `.com`, paths as spelled, the working directory first when starting a program): the tree and the answers of Bun's own Windows test pass, run on every system; they have not run on a Windows machine yet |
+| dotenv (`bun/dotenv.cx`) | `src/dotenv/env_loader.rs`, the `.env` files and `util.parseEnv` | 75 of 75 cases taken from Bun's env tests pass on both backends (the files a test writes, the variables it starts Bun with, and what its program prints), and 60,000 random env files and 9,300 random directories of env files give the same variables as Bun 1.5.0 itself. The parser, the expansion of `$NAME`, `${NAME}` and `${NAME:-default}`, the default files of the three modes, `--env-file`, and the rule that FOO and foo are one variable on Windows (as an option on every system). Not ported: what Bun then does with the variables (proxy and colour settings), and which file a value came from. |
 
 ```sh
 cx build apps/cxbun/cxbun.cx -o cxbun
@@ -32,6 +33,9 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun path win32 parse 'C:/d/f.txt'        # root, dir, base, ext and name, one per line
 ./cxbun which sh                             # /usr/bin/sh
 ./cxbun which tool --rules win32 --path 'C:/tools;C:/bin'    # the Windows rules, on any system
+./cxbun dotenv load --cwd app                # the variables a Bun process started in app/ would have
+./cxbun dotenv load --clean --set NODE_ENV=production --env-file .env.shared,.env.prod
+./cxbun dotenv parse .env                    # util.parseEnv: KEY="value" lines, nothing expanded
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
 
@@ -79,7 +83,8 @@ variables is counted as skipped (semver: 106 calls and 22 rows at this pin; glob
 and never guessed. The path extractor reads twelve files of `test/js/node/path`: calls written out
 inside `assert.strictEqual` or `expect(...).toBe`, the tables of rows that the join, resolve,
 relative and parse tests loop over, and the named tables of `parse-format.test.js`; a row with
-`process.cwd()` or any other computed value in it is left out.
+`process.cwd()` or any other computed value in it is left out. The dotenv extractor reads
+`test/cli/run/env.test.ts`, whose tests are programs; "Comparing with upstream" says how.
 
 When a ported part has changed upstream:
 
@@ -87,7 +92,8 @@ When a ported part has changed upstream:
    The modules keep upstream's control flow and names so the two can be read side by side.
 2. Check out the part's files at the new commit and regenerate the vectors:
    `cx run apps/cxbun/tools/extract-semver-vectors.cx /tmp/bun apps/cxbun/tests/vectors`
-   (`extract-glob-vectors.cx` and `extract-glob-scan-vectors.cx` for glob, `extract-path-vectors.cx` for node:path).
+   (`extract-glob-vectors.cx` and `extract-glob-scan-vectors.cx` for glob, `extract-path-vectors.cx` for node:path,
+   `extract-dotenv-vectors.cx` for dotenv).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -149,8 +155,38 @@ Windows rules, so those are checked against the expectations written in Bun's Wi
 Upstream's tests for this part are imperative (`test/js/bun/util/which.test.ts`), so there is no
 extractor: the cases in `tests/check-cxbun.cx` were carried over by hand.
 
-Two things upstream does that the port keeps, because the aim is the same answers:
+dotenv is compared with Bun itself in two ways. `util.parseEnv` in the released binary reads
+random env files, and `cxbun dotenv parse` reads the same files: 60,000 of them, built from
+keys of every allowed and some forbidden shapes, `=` and `: ` with white space and line ends
+around them, the three quotes closed and left open, escapes, comments, text after a closing
+quote, carriage returns, a byte order mark, and every form of `$` expansion. For the loading,
+a directory gets a random choice of the eight default files, three more for `--env-file` and
+random texts in all of them; `bun -e` is started there with a random `NODE_ENV` or `BUN_ENV`,
+random variables of its own and random `--env-file` arguments (comma lists, missing files, a
+directory, an absolute path, the empty text), prints its `process.env`, and
+`cxbun dotenv load --clean` with the same variables and arguments must print the same: 9,300
+directories (9,000 of them again on Tape and with the floor compiler). None differed in either, on the default backend, on Tape and with the floor
+compiler. `tests/vectors/dotenv-compare.txt` keeps 3,500 of the files and
+`dotenv-compare.want.txt` what Bun made of each; the check replays them with
+`cxbun dotenv lines`.
 
+Bun's env tests are programs: a test writes files, starts Bun on a small script and compares
+what the script prints. `tools/extract-dotenv-vectors.cx` follows the ones it can read to the
+letter (its header lists the shapes) and leaves the rest out: 75 vectors from 86 tests at this
+pin. A vector keeps the files, the variables, the `--env-file` arguments and, as a template,
+what the test's script prints, so `cxbun dotenv vectors` can make the same files in a scratch
+directory and print the same line.
+
+Things upstream does that the port keeps, because the aim is the same answers:
+
+- In an env file, what follows a closing quote on its line is dropped, `KEY` and its `=` may
+  be on two lines, and so may `=` and a quoted value. `\n` and `\r` are turned into the bytes
+  only inside double quotes, and `\"` there stays two characters.
+- A value is expanded whatever its quotes were, single quotes too. A name that is not set
+  expands to nothing; a name that is set later in the same file expands to that key's text as
+  it was written, not as it ends up.
+- A directory named with `--env-file` is passed over; the released binary prints nothing for
+  it when it runs a script.
 - With `followSymlinks`, `link/../*` lists the directory that `link` points to, not its parent:
   the walk goes on with the handle it opened for the link and does not open `link/..`.
 - A scan with an absolute pattern that has no wildcard at all (`/a/b/file.md`) returns nothing,
