@@ -38,8 +38,10 @@
 #pragma cx use sys.time
 #pragma cx use sys.env
 #pragma cx use sys.posix
+#pragma cx use sysx.net
 #pragma cx use os.objc
 #pragma cx use cxqpol
+#pragma cx use cxqvrelay
 
 enum { CXJ_JIT_MAX = 65536, CXJ_ARCH_MAX = 1 << 20 };
 
@@ -179,6 +181,164 @@ static int cxj_route(char *ip, char *gw, char *dev, int cap) {
     return ip[0] ? 0 : -1;
 }
 
+/* cxq.hosts=NAME:IP,NAME:IP (cxq-runner resolved them on the host: the NAT's resolver is fenced and the host's
+   default route may answer fake addresses): append them to /etc/hosts, then prove one TCP connection to the
+   first address on port 443 within 30 s, so a guest that cannot reach GitHub stops in a minute instead of idling for
+   the job timeout. 0 (also when the key is absent), or -1 after printing CXQ-RUNNER-ERROR. */
+static int cxj_hosts(void) {
+    char v[1024], lines[1600];
+    long n = 0;
+    int pairs = 0, have = 0, i;
+    sy_addr_t first;
+    const char *p;
+    char firstname[128] = "";
+    if (cxqp_cmdline_get(cxj_cmdline, "cxq.hosts", v, (int)sizeof v) <= 0) return 0;
+    n += snprintf(lines + n, sizeof lines - (size_t)n, "\n# cxq: GitHub addresses resolved by the host\n");
+    for (p = v; *p;) {
+        char name[128], ip[32];
+        int k = 0, d = 0, ok = 1;
+        unsigned o[4] = {0, 0, 0, 0}, part = 0;
+        while (*p && *p != ':' && *p != ',' && k < 127) name[k++] = *p++;
+        name[k] = 0;
+        if (*p == ':') p++; else ok = 0;
+        while (*p && *p != ',' && d < 31) ip[d++] = *p++;
+        ip[d] = 0;
+        if (*p == ',') p++;
+        for (i = 0; ok && name[i]; i++)
+            if (!((name[i] >= 'a' && name[i] <= 'z') || (name[i] >= '0' && name[i] <= '9') || name[i] == '.' || name[i] == '-')) ok = 0;
+        for (i = 0; ok && ip[i]; i++) {
+            if (ip[i] >= '0' && ip[i] <= '9') o[part] = o[part] * 10 + (unsigned)(ip[i] - '0');
+            else if (ip[i] == '.' && part < 3) part++;
+            else ok = 0;
+            if (o[part] > 255) ok = 0;
+        }
+        if (!ok || part != 3 || !name[0]) { cxj_err("net", "cxq.hosts", "malformed pair"); return -1; }
+        n += snprintf(lines + n, sizeof lines - (size_t)n, "%s %s\n", ip, name);
+        if (n >= (long)sizeof lines - 200) { cxj_err("net", "cxq.hosts", "too long"); return -1; }
+        if (!have) {
+            memset(&first, 0, sizeof first);
+            first.family = SY_AF_INET4;
+            first.port = 443;
+            for (i = 0; i < 4; i++) first.ip[i] = (unsigned char)o[i];
+            snprintf(firstname, sizeof firstname, "%s", name);
+            have = 1;
+        }
+        pairs++;
+    }
+    {
+        int fd = sy_open("/etc/hosts", O_WRONLY | O_APPEND, 0);
+        if (fd < 0 || sy_write_all(fd, lines, n) < 0) { if (fd >= 0) sy_close(fd); cxj_err("net", "/etc/hosts", "cannot append"); return -1; }
+        sy_close(fd);
+    }
+    if (have) {
+        int ok = 0, t;
+        for (t = 0; t < 3 && !ok; t++) {
+            int fd = sy_tcp_connect_to(&first, 10000);
+            if (fd >= 0) { sy_close(fd); ok = 1; }
+        }
+        if (!ok) {
+            char w[200];
+            snprintf(w, sizeof w, "github-unreachable host=%s addr=%u.%u.%u.%u", firstname, first.ip[0], first.ip[1], first.ip[2], first.ip[3]);
+            cxj_err("net", "tcp 443", w);
+            return -1;
+        }
+    }
+    {
+        char line[128];
+        snprintf(line, sizeof line, "CXQ-RUNNER-NET hosts=%d tcp443=ok\n", pairs);
+        cxj_say(line);
+    }
+    return 0;
+}
+
+/* cxq.proxy=http://A.B.C.D:PORT: the runner and the job's tools reach GitHub through the host's HTTP proxy */
+static char cxj_proxy[96] = "";
+static char cxj_penv[3][160];
+
+/* cxq.proxy=URL (a host proxy; the names are resolved there): the same minute-long proof as cxj_hosts, by CONNECT through
+   the proxy to api.github.com. 0 (also when the key is absent) or -1 after printing CXQ-RUNNER-ERROR. */
+/* cxq.relay=PORT: the host passes TCP connections for this guest to one target on the host over virtio-vsock
+   (see cxqvrelay.cx). A child of this agent listens on vsock PORT (the host's idle connections) and on the
+   guest's 127.0.0.1:3128 (what cxq.proxy names); it lives until the guest halts. 0 (also when absent) or -1. */
+typedef struct cxj_sockaddr_vm {
+    unsigned char len, family;
+    unsigned short reserved1;
+    unsigned port, cid;
+} cxj_sockaddr_vm;
+typedef int (*cxj_fn_socket)(int, int, int);
+typedef int (*cxj_fn_bind)(int, const void *, unsigned);
+typedef int (*cxj_fn_listen)(int, int);
+
+static int cxj_relay_start(void) {
+    char v[16];
+    unsigned port;
+    int vfd, lfd, pid;
+    cxj_fn_socket so = (cxj_fn_socket)oc_sym(0, "socket");
+    cxj_fn_bind bi = (cxj_fn_bind)oc_sym(0, "bind");
+    cxj_fn_listen li = (cxj_fn_listen)oc_sym(0, "listen");
+    cxj_sockaddr_vm a;
+    static vr_guest g;
+    if (cxqp_cmdline_get(cxj_cmdline, "cxq.relay", v, (int)sizeof v) <= 0) return 0;
+    port = (unsigned)atoi(v);
+    if (port < 1024 || port > 65535 || !so || !bi || !li) { cxj_err("net", "cxq.relay", "bad port or no socket functions"); return -1; }
+    vfd = so(40 /* AF_VSOCK */, 1 /* SOCK_STREAM */, 0);
+    memset(&a, 0, sizeof a);
+    a.len = sizeof a;
+    a.family = 40;
+    a.port = port;
+    a.cid = 0xffffffffu; /* VMADDR_CID_ANY */
+    if (vfd < 0 || bi(vfd, &a, sizeof a) != 0 || li(vfd, 8) != 0) { cxj_err("net", "cxq.relay", "cannot listen on vsock"); return -1; }
+    lfd = sy_tcp_listen(3128, 32);
+    if (lfd < 0) { cxj_err("net", "cxq.relay", "cannot listen on 127.0.0.1:3128"); return -1; }
+    pid = sy_fork();
+    if (pid < 0) { cxj_err("net", "cxq.relay", "fork"); return -1; }
+    if (pid == 0) {
+        vr_guest_init(&g, lfd, vfd);
+        for (;;) vr_guest_step(&g, 50);
+    }
+    sy_close(vfd);
+    sy_close(lfd);
+    cxj_say("CXQ-RUNNER-NET relay=started\n");
+    return 0;
+}
+
+static int cxj_proxy_check(void) {
+    char v[96], cmd[300], out[256];
+    int cut = 0, i, t, ok = 0;
+    if (cxqp_cmdline_get(cxj_cmdline, "cxq.proxy", v, (int)sizeof v) <= 0) return 0;
+    if (strncmp(v, "http://", 7)) { cxj_err("net", "cxq.proxy", "not an http:// URL"); return -1; }
+    for (i = 7; v[i]; i++)
+        if (!((v[i] >= '0' && v[i] <= '9') || v[i] == '.' || v[i] == ':')) { cxj_err("net", "cxq.proxy", "malformed"); return -1; }
+    snprintf(cxj_proxy, sizeof cxj_proxy, "%s", v);
+    snprintf(cmd, sizeof cmd, "/usr/bin/curl -fsS -m 10 -x %s -o /dev/null -w %%{http_code} https://api.github.com/zen", cxj_proxy);
+    for (t = 0; t < 3 && !ok; t++) {
+        char *g[] = {"/bin/sh", "-c", cmd, 0};
+        out[0] = 0;
+        if (sy_run(g, out, sizeof out, &cut) == 0 && !strncmp(out, "200", 3)) ok = 1;
+    }
+    if (!ok) { cxj_err("net", "proxy", "github-unreachable through the host proxy"); return -1; }
+    /* the host's filter must refuse what a job has no business reaching: the host's own ssh port, a LAN address, a name off the
+       list, a plain HTTP request. The proxy answers 403 (or 405); anything else, a connection that works, fails the guest. */
+    {
+        static const char *const bad[] = {"https://127.0.0.1:22/", "https://192.168.1.1/", "https://example.com/", "http://api.github.com/", 0};
+        int b;
+        for (b = 0; bad[b]; b++) {
+            char *g[] = {"/bin/sh", "-c", cmd, 0};
+            snprintf(cmd, sizeof cmd, "/usr/bin/curl -sS -m 10 -x %s -o /dev/null -w %%{http_connect}-%%{http_code} %s 2>/dev/null; true", cxj_proxy, bad[b]);
+            out[0] = 0;
+            (void)sy_run(g, out, sizeof out, &cut);
+            if (strncmp(out, "403-", 4) && strncmp(out, "405-", 4) && strncmp(out, "000-405", 7) && strncmp(out, "000-403", 7)) {
+                char w[200];
+                snprintf(w, sizeof w, "fence-open: %s answered %.20s", bad[b], out);
+                cxj_err("net", "proxy", w);
+                return -1;
+            }
+        }
+    }
+    cxj_say("CXQ-RUNNER-NET proxy=ok refusals=ok\n");
+    return 0;
+}
+
 /* ---- the job ---- */
 
 typedef int (*cxj_fn_i)(int);
@@ -207,7 +367,7 @@ static void cxj_child(int selftest, int x64) {
                            "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                            "LANG=en_US.UTF-8",
                            "ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/bin/cxq-fork-guard.sh",
-                           0};
+                           0, 0, 0, 0, 0, 0, 0, 0};
     const char *wd = x64 ? "/opt/actions-runner-x64" : "/opt/actions-runner";
     char *argv[8];
     int n = 0, fd;
@@ -215,6 +375,18 @@ static void cxj_child(int selftest, int x64) {
     cxj_fn_i setuid_ = (cxj_fn_i)oc_sym(0, "setuid"), setgid_ = (cxj_fn_i)oc_sym(0, "setgid");
     cxj_fn_si initgroups_ = (cxj_fn_si)oc_sym(0, "initgroups");
     cxj_fn_ii dup2_ = (cxj_fn_ii)oc_sym(0, "dup2");
+    if (cxj_proxy[0]) {
+        int e = 0;
+        while (envp[e]) e++;
+        snprintf(cxj_penv[0], sizeof cxj_penv[0], "https_proxy=%s", cxj_proxy);
+        snprintf(cxj_penv[1], sizeof cxj_penv[1], "http_proxy=%s", cxj_proxy);
+        snprintf(cxj_penv[2], sizeof cxj_penv[2], "HTTPS_PROXY=%s", cxj_proxy);
+        envp[e++] = cxj_penv[0];
+        envp[e++] = cxj_penv[1];
+        envp[e++] = cxj_penv[2];
+        envp[e++] = (char *)"no_proxy=localhost,127.0.0.1";
+        envp[e++] = (char *)"NO_PROXY=localhost,127.0.0.1";
+    }
     if (setsid_) setsid_();
     fd = sy_open("/dev/null", O_RDONLY, 0);
     if (fd > 0 && dup2_) {
@@ -369,6 +541,10 @@ int main(int argc, char **argv) {
         char line[256];
         snprintf(line, sizeof line, "CXQ-RUNNER-NET ip=%s gw=%s dev=%s\n", ip, gw, ifn);
         cxj_say(line);
+    }
+    if (cxj_hosts() < 0 || cxj_relay_start() < 0 || cxj_proxy_check() < 0) {
+        cxj_halt();
+        return 1;
     }
     pid = sy_fork();
     if (pid == 0) cxj_child(selftest, x64);
