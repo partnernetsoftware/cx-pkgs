@@ -1,0 +1,27 @@
+# pkgs/proc
+
+`proc.psparse` and `proc.sysprofile` read process tables. `proc.super` is the worker supervisor
+of the multi-process base (company-dev-hub PR 9, "Multi-process base: proposed interface").
+
+## proc.super
+
+The supervisor owns the listening sockets and starts N copies of a program with those sockets and
+a control channel (`ipc.chan`) inherited. All workers accept from one queue on every OS, so a
+reload loses no connection: the new set starts and says ready, the old set is told to drain, and
+what waits in the kernel queue is accepted by whoever is accepting.
+
+- crash: restart with back-off (min doubling to max, reset after `stable_ms` alive), one log line
+  per event
+- `sup_reload`: new generation, switch when it is ready, abort (old set stays) when it is not
+  ready within `ready_ms`
+- `sup_stop`: drain, kill after `drain_ms`, then `on_done`
+- worker side: `wrk_init`, `wrk_attach`, `wrk_ready`, `on_drain`
+
+Checks: `check-super.cx` runs real worker processes (the check program started again) under
+client load: kill -9, crash loop, reload under a steady stream with every request answered once,
+aborted reload, stop with a worker that ignores drain.
+
+Windows: no descriptor table to map sockets into, so the route there starts the program again and
+hands the listener and the channel over with `WSADuplicateSocket`; it comes with `sy_fd_send` in std
+(manifest rows are known-break until then). Child exit is polled every 20 ms until `sy_aio_child`
+is on main.

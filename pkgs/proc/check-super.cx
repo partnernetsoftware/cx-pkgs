@@ -1,0 +1,472 @@
+/* Checks pkgs/proc/super.cx on Unix: a supervisor with real worker processes (this program run
+   again), a client load on the same loop.
+   - start: N workers ready, every request answered
+   - kill: SIGKILL of a worker, it comes back (restarts counted), later requests all answered
+   - crash loop: back-off delays grow and stop at the maximum
+   - reload under load: a steady client stream over the reload, every request answered exactly
+     once, none refused or reset, old and new pids both seen, old pids gone afterwards
+   - reload that never gets ready: aborted, old workers keep serving
+   - stop under load: every request that was accepted gets its answer, a worker that ignores
+     drain is killed after drain_ms, on_done runs
+   Windows has its own start route (see README) and runs only the argument checks here. */
+#pragma cx use sys.fs
+#pragma cx use sys.fd
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.net
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.aio
+#pragma cx use testx.check
+#pragma cx use ipc.chan
+#pragma cx use proc.super
+
+/* ================= worker side ================= */
+
+enum { WCONN = 128, WLINE = 64 };
+typedef struct wconn {
+    sy_aio_op_t op, top;
+    int fd, live, tlive, n;
+    char buf[WLINE], out[WLINE + 32];
+} wconn_t;
+
+static wconn_t g_wc[WCONN];
+static sy_aio_op_t g_wacc;
+static int g_wlfd, g_wopen, g_wdraining, g_wacc_live, g_wserve_ms = 30, g_whang;
+static wrk_t g_w;
+static sy_aio_op_t g_wtimer;
+
+static void w_maybe_exit(sy_aio_t *L) {
+    if (g_wdraining && g_wopen == 0 && !g_wacc_live) sy_aio_stop(L);
+}
+
+static void w_done(sy_aio_t *L, wconn_t *c) {
+    sy_aio_close(L, c->fd);
+    c->live = 0;
+    g_wopen--;
+    w_maybe_exit(L);
+}
+
+static void w_wrote(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    wconn_t *c = (wconn_t *)ctx;
+    (void)op; (void)res;
+    w_done(L, c);
+}
+
+static void w_answer(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    wconn_t *c = (wconn_t *)ctx;
+    (void)op; (void)res;
+    c->tlive = 0;
+    snprintf(c->out, sizeof c->out, "pong %d %s", sy_pid(), c->buf + 4);
+    sy_aio_write(L, &c->op, c->fd, c->out, (long)strlen(c->out), w_wrote, c);
+}
+
+static void w_read(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    wconn_t *c = (wconn_t *)ctx;
+    (void)op;
+    if (res <= 0) { w_done(L, c); return; }
+    c->n += (int)res;
+    c->buf[c->n] = 0;
+    if (!strchr(c->buf, '\n')) {
+        if (c->n >= WLINE - 1) { w_done(L, c); return; }
+        sy_aio_read(L, &c->op, c->fd, c->buf + c->n, WLINE - 1 - c->n, w_read, c);
+        return;
+    }
+    c->tlive = 1;
+    sy_aio_timer(L, &c->top, g_wserve_ms, 0, w_answer, c);
+}
+
+static void w_accept(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    int i;
+    (void)ctx;
+    g_wacc_live = 0;
+    if (res >= 0) {
+        for (i = 0; i < WCONN; i++) if (!g_wc[i].live) break;
+        if (i == WCONN) { sy_aio_close(L, (int)res); }
+        else {
+            wconn_t *c = &g_wc[i];
+            memset(c, 0, sizeof *c);
+            c->fd = (int)res;
+            c->live = 1;
+            g_wopen++;
+            sy_aio_read(L, &c->op, c->fd, c->buf, WLINE - 1, w_read, c);
+        }
+    }
+    if (res == -ECANCELED || g_wdraining) { w_maybe_exit(L); return; }
+    if (sy_aio_accept(L, op, g_wlfd, 0, w_accept, 0) == 0) g_wacc_live = 1;
+}
+
+static void w_drain(sy_aio_t *L, void *ctx) {
+    (void)ctx;
+    if (g_whang) return;                 /* "stubborn": ignores the drain request */
+    g_wdraining = 1;
+    if (g_wacc_live) sy_aio_cancel(L, &g_wacc);
+    w_maybe_exit(L);
+}
+
+static void w_crash(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)L; (void)op; (void)res; (void)ctx;
+    exit(3);
+}
+
+static int worker_main(const char *mode) {
+    sy_aio_t *L;
+    int ready = 1;
+    if (wrk_init(&g_w) < 0) return 90;
+    if (sy_aio_new(&L, SY_AIO_BACKEND_AUTO) < 0) return 91;
+    if (wrk_attach(&g_w, L, w_drain, 0, 0) < 0) return 92;
+    if (strcmp(mode, "stubborn") == 0) g_whang = 1;
+    if (strcmp(mode, "gen1ready") == 0 && g_w.gen != 1) ready = 0;
+    if (strcmp(mode, "skipgen2") == 0 && g_w.gen == 2) ready = 0;
+    if (strcmp(mode, "crash") == 0) sy_aio_timer(L, &g_wtimer, 30, 0, w_crash, 0);
+    if (g_w.nlisten > 0 && strcmp(mode, "crash") != 0 && ready) {   /* a worker that is not ready does not accept */
+        g_wlfd = g_w.listen_fd[0];
+        if (sy_aio_accept(L, &g_wacc, g_wlfd, 0, w_accept, 0) == 0) g_wacc_live = 1;
+    }
+    if (ready) wrk_ready(&g_w);
+    sy_aio_run(L);
+    return 0;
+}
+
+/* ================= client side ================= */
+
+enum { NCLI = 256 };
+typedef struct cli {
+    sy_aio_op_t op;
+    int fd, id, used, n;
+    char out[32], in[96];
+} cli_t;
+
+static cli_t g_cli[NCLI];
+static int g_port, g_sent, g_ok, g_bad, g_err, g_inflight, g_next_id;
+static int g_pids[64], g_npids;
+static char g_seen[4096];
+
+static void note_pid(int pid) {
+    int i;
+    for (i = 0; i < g_npids; i++) if (g_pids[i] == pid) return;
+    if (g_npids < 64) g_pids[g_npids++] = pid;
+}
+
+static void cli_end(sy_aio_t *L, cli_t *c, int good) {
+    if (c->fd >= 0) sy_aio_close(L, c->fd);
+    c->used = 0;
+    g_inflight--;
+    if (good) g_ok++; else g_bad++;
+}
+
+static void cli_read(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    int pid, id;
+    if (res < 0) { g_err++; if (c->fd >= 0) sy_aio_close(L, c->fd); c->used = 0; g_inflight--; return; }
+    if (res > 0) {
+        c->n += (int)res;
+        c->in[c->n] = 0;
+        if (c->n < (int)sizeof c->in - 1 && !strchr(c->in, '\n') && strncmp(c->in, "pong ", 5) == 0) {
+            /* the worker closes after its answer; read until the end */
+            sy_aio_read(L, op, c->fd, c->in + c->n, (long)sizeof c->in - 1 - c->n, cli_read, c);
+            return;
+        }
+    }
+    if (sscanf(c->in, "pong %d %d", &pid, &id) == 2 && id == c->id) { note_pid(pid); cli_end(L, c, 1); }
+    else cli_end(L, c, 0);
+}
+
+static void cli_wrote(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    if (res < 0) { g_err++; sy_aio_close(L, c->fd); c->used = 0; g_inflight--; return; }
+    sy_aio_read(L, op, c->fd, c->in, (long)sizeof c->in - 1, cli_read, c);
+}
+
+static void cli_connected(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    cli_t *c = (cli_t *)ctx;
+    if (res < 0) { g_err++; c->used = 0; g_inflight--; return; }
+    c->fd = (int)res;
+    snprintf(c->out, sizeof c->out, "REQ %d\n", c->id);
+    sy_aio_write(L, op, c->fd, c->out, (long)strlen(c->out), cli_wrote, c);
+}
+
+static void cli_start(sy_aio_t *L) {
+    int i;
+    sy_addr_t a;
+    for (i = 0; i < NCLI; i++) if (!g_cli[i].used) break;
+    if (i == NCLI) return;
+    memset(&g_cli[i], 0, sizeof g_cli[i]);
+    g_cli[i].used = 1;
+    g_cli[i].fd = -1;
+    g_cli[i].id = ++g_next_id;
+    g_inflight++;
+    g_sent++;
+    sy_addr_loopback(&a, SY_AF_INET4, g_port);
+    if (sy_aio_connect(L, &g_cli[i].op, &a, cli_connected, &g_cli[i]) < 0) { g_err++; g_cli[i].used = 0; g_inflight--; }
+}
+
+static sy_aio_op_t g_gen;
+static int g_gen_left, g_gen_every;
+static void gen_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)op; (void)ctx;
+    if (res < 0) return;
+    if (g_gen_left > 0) { cli_start(L); g_gen_left--; }
+    if (g_gen_left == 0) sy_aio_cancel(L, &g_gen);
+}
+
+/* ================= harness ================= */
+
+static char g_self[1024];
+static char *g_argv_echo[4], *g_argv_crash[4], *g_argv_stub[4], *g_argv_g1[4], *g_argv_sk[4];
+static char g_logbuf[16384];
+static int g_logn;
+static int g_close_on_start = -1;   /* test hook: close this descriptor once the first worker has started */
+
+static void log_cb(sup_t *s, const char *line, void *ctx) {
+    (void)s; (void)ctx;
+    g_logn += snprintf(g_logbuf + g_logn, sizeof g_logbuf - (size_t)g_logn, "%s\n", line);
+    if (g_close_on_start >= 0 && strstr(line, " started")) { (void)sy_close(g_close_on_start); g_close_on_start = -1; }
+    if (getenv("SUP_VERBOSE")) fprintf(stderr, "sup: %s\n", line);
+}
+
+static int g_done;
+static void done_cb(sup_t *s, void *ctx) { (void)s; (void)ctx; g_done++; }
+
+static long now_ms(void) { return (long)(sy_mono_ns() / 1000000); }
+
+static int pump_until(sy_aio_t *L, int (*pred)(void *), void *arg, long ms) {
+    long end = now_ms() + ms;
+    while (now_ms() < end) {
+        if (pred && pred(arg)) return 1;
+        (void)sy_aio_step(L, 5);
+    }
+    return pred ? pred(arg) : 0;
+}
+
+static int p_ready(void *a) { sup_info_t i; sup_info((sup_t *)a, &i); return i.ready >= i.nworkers && i.starting == 0; }
+static int p_idle(void *a) { (void)a; return g_inflight == 0 && g_gen_left == 0; }
+static int p_done(void *a) { (void)a; return g_done > 0; }
+static int p_stable_gen2(void *a) { sup_info_t i; sup_info((sup_t *)a, &i); return i.gen == 2 && !i.reloading && i.draining == 0 && i.ready == i.nworkers; }
+static int p_stable_gen3(void *a) { sup_info_t i; sup_info((sup_t *)a, &i); return i.gen == 3 && !i.reloading && i.draining == 0 && i.ready == i.nworkers; }
+static int p_restart1(void *a) { sup_info_t i; sup_info((sup_t *)a, &i); return i.restarts >= 1 && i.ready == i.nworkers; }
+
+static void reset_counts(void) { g_sent = g_ok = g_bad = g_err = 0; g_npids = 0; }
+
+static void run_load(sy_aio_t *L, int count, int every_ms) {
+    g_gen_left = count;
+    g_gen_every = every_ms;
+    sy_aio_timer(L, &g_gen, 0, every_ms, gen_tick, 0);
+}
+
+static int pid_alive(int pid) { return sy_signal(pid, 0) == 0; }
+
+static void base_cfg(sup_cfg_t *c, char **argv, int n, int lfd) {
+    sup_cfg_init(c);
+    c->argv = argv;
+    c->nworkers = n;
+    c->nlisten = 1;
+    c->listen_fd[0] = lfd;
+    c->log = log_cb;
+    c->on_done = done_cb;
+    c->drain_ms = 1000;
+    c->ready_ms = 1000;
+    c->backoff_min_ms = 50;
+    c->backoff_max_ms = 400;
+    c->stable_ms = 5000;
+}
+
+static int new_listener(void) {
+    int fd = sy_tcp_listen(0, 256);
+    if (fd >= 0) g_port = sy_tcp_port(fd);
+    return fd;
+}
+
+int main(int argc, char **argv) {
+    sy_aio_t *L;
+    sup_t *s;
+    sup_cfg_t cfg;
+    int lfd, i, rc;
+    long t0;
+    sup_info_t info;
+    char name[96];
+
+    if (argc >= 3 && strcmp(argv[1], "worker") == 0) return worker_main(argv[2]);
+    tk_begin("super.");
+    if (sy_self_path(g_self, (int)sizeof g_self) < 0) { puts("CHECK_SUPER failed=1 self-path"); return 1; }
+    g_argv_echo[0] = g_argv_crash[0] = g_argv_stub[0] = g_argv_g1[0] = g_self;
+    g_argv_echo[1] = g_argv_crash[1] = g_argv_stub[1] = g_argv_g1[1] = "worker";
+    g_argv_sk[0] = g_self; g_argv_sk[1] = "worker"; g_argv_sk[2] = "skipgen2";
+    g_argv_echo[2] = "echo"; g_argv_crash[2] = "crash"; g_argv_stub[2] = "stubborn"; g_argv_g1[2] = "gen1ready";
+    (void)i; (void)t0; (void)name; (void)rc;
+    sy_aio_new(&L, SY_AIO_BACKEND_AUTO);
+
+    /* argument checks */
+    sup_cfg_init(&cfg);
+    tk_ok(sup_new(&s, L, &cfg) == -EINVAL, "no-argv-refused");
+    cfg.argv = g_argv_echo;
+    cfg.nworkers = 0;
+    tk_ok(sup_new(&s, L, &cfg) == -EINVAL, "zero-workers-refused");
+    {   /* a program that does not exist: the start fails, the supervisor ends */
+        static char *bad[2] = { "/nonexistent/cx-super-worker", 0 };
+        sup_cfg_init(&cfg);
+        cfg.argv = bad;
+        cfg.log = log_cb;
+        cfg.on_done = done_cb;
+        g_done = 0;
+        rc = sup_new(&s, L, &cfg);
+        tk_ok(rc < 0, "missing-program-fails");
+        pump_until(L, 0, 0, 50);
+        tk_ok(sup_free(s) == 0, "missing-program-frees");
+    }
+
+    /* ---- start, answer, kill, crash loop, reload, abort, stop ---- */
+    lfd = new_listener();
+    tk_ok(lfd >= 0 && g_port > 0, "listener");
+    base_cfg(&cfg, g_argv_echo, 3, lfd);
+    g_logn = 0; g_done = 0;
+    rc = sup_new(&s, L, &cfg);
+    tk_ok(rc == 0, "sup-new");
+    tk_ok(pump_until(L, p_ready, s, 5000), "three-workers-ready");
+    reset_counts();
+    run_load(L, 120, 5);
+    tk_ok(pump_until(L, p_idle, 0, 8000) && g_ok == 120 && g_bad == 0 && g_err == 0, "plain-load-all-answered");
+    sup_info(s, &info);
+    tk_ok(info.ready == 3 && info.restarts == 0, "no-restart-without-failure");
+
+    /* kill -9 one worker */
+    {
+        int victim = sup_pid(s, 1);
+        tk_ok(victim > 0, "victim-pid");
+        sy_signal(victim, 9);
+        tk_ok(pump_until(L, p_restart1, s, 5000), "killed-worker-restarted");
+        tk_ok(sup_pid(s, 1) > 0 && sup_pid(s, 1) != victim, "new-pid-after-kill");
+        reset_counts();
+        run_load(L, 90, 5);
+        tk_ok(pump_until(L, p_idle, 0, 8000) && g_ok == 90 && g_bad == 0 && g_err == 0, "all-answered-after-kill");
+    }
+
+    /* reload under a steady stream */
+    {
+        int old_pids[8], nold = 0, seen_old = 0, seen_new = 0, leaked = 0;
+        for (i = 0; i < 3; i++) old_pids[nold++] = sup_pid(s, i);
+        reset_counts();
+        run_load(L, 400, 5);
+        pump_until(L, 0, 0, 300);
+        tk_ok(sup_reload(s) == 0, "reload-started");
+        tk_ok(sup_reload(s) == -EBUSY, "second-reload-busy");
+        tk_ok(pump_until(L, p_stable_gen2, s, 8000), "reload-completes");
+        pump_until(L, p_idle, 0, 8000);
+        tk_ok(g_ok == 400 && g_bad == 0 && g_err == 0, "reload-every-request-answered-once");
+        for (i = 0; i < g_npids; i++) {
+            int k, isold = 0;
+            for (k = 0; k < nold; k++) if (g_pids[i] == old_pids[k]) isold = 1;
+            if (isold) seen_old = 1; else seen_new = 1;
+        }
+        tk_ok(seen_old && seen_new, "both-generations-served");
+        pump_until(L, 0, 0, 300);
+        for (i = 0; i < nold; i++) if (pid_alive(old_pids[i])) leaked++;
+        tk_ok(leaked == 0, "old-workers-gone");
+    }
+
+    /* stop under load: the accepted requests are answered */
+    reset_counts();
+    run_load(L, 150, 4);
+    pump_until(L, 0, 0, 200);
+    sup_stop(s);
+    tk_ok(pump_until(L, p_done, 0, 8000), "stop-calls-on-done");
+    pump_until(L, p_idle, 0, 3000);
+    tk_ok(g_bad == 0 && g_ok > 0, "stop-answers-accepted-requests");
+    pump_until(L, 0, 0, 100);
+    tk_ok(sup_free(s) == 0, "sup-free");
+    sy_close(lfd);
+
+    /* crash loop: delays double up to the maximum */
+    lfd = new_listener();
+    base_cfg(&cfg, g_argv_crash, 1, lfd);
+    g_logn = 0; g_done = 0;
+    sup_new(&s, L, &cfg);
+    pump_until(L, 0, 0, 2200);
+    sup_info(s, &info);
+    tk_ok(info.restarts >= 4, "crash-loop-restarts");
+    tk_ok(strstr(g_logbuf, "restart in 50 ms") && strstr(g_logbuf, "restart in 100 ms") &&
+          strstr(g_logbuf, "restart in 200 ms") && strstr(g_logbuf, "restart in 400 ms"), "backoff-doubles");
+    tk_ok(!strstr(g_logbuf, "restart in 800 ms"), "backoff-capped");
+    sup_stop(s);
+    pump_until(L, p_done, 0, 3000);
+    pump_until(L, 0, 0, 100);
+    tk_ok(sup_free(s) == 0, "crash-sup-free");
+    sy_close(lfd);
+
+    /* reload whose new generation never gets ready: aborted, old keeps serving */
+    lfd = new_listener();
+    base_cfg(&cfg, g_argv_g1, 2, lfd);
+    cfg.ready_ms = 400;
+    g_logn = 0; g_done = 0;
+    sup_new(&s, L, &cfg);
+    tk_ok(pump_until(L, p_ready, s, 5000), "gen1-ready");
+    tk_ok(sup_reload(s) == 0, "doomed-reload-started");
+    reset_counts();
+    run_load(L, 40, 10);
+    pump_until(L, p_idle, 0, 5000);
+    tk_ok(pump_until(L, 0, 0, 800) == 0 && strstr(g_logbuf, "reload aborted"), "doomed-reload-aborted");
+    sup_info(s, &info);
+    tk_ok(info.gen == 1 && !info.reloading && info.ready == 2, "old-generation-kept");
+    tk_ok(g_ok == 40 && g_bad == 0 && g_err == 0, "old-generation-served-during-abort");
+    sup_stop(s);
+    pump_until(L, p_done, 0, 3000);
+    pump_until(L, 0, 0, 100);
+    tk_ok(sup_free(s) == 0, "abort-sup-free");
+    sy_close(lfd);
+
+    /* a reload started right after an aborted one: generation numbers never repeat, so the killed
+       workers of the first attempt cannot be taken for the new set, and the new set completes */
+    lfd = new_listener();
+    base_cfg(&cfg, g_argv_sk, 2, lfd);
+    cfg.ready_ms = 300;
+    g_logn = 0; g_done = 0;
+    sup_new(&s, L, &cfg);
+    tk_ok(pump_until(L, p_ready, s, 5000), "skip-gen1-ready");
+    tk_ok(sup_reload(s) == 0, "skip-first-reload-started");
+    tk_ok(pump_until(L, 0, 0, 700) == 0 && strstr(g_logbuf, "reload aborted gen=2") != 0, "skip-first-reload-aborted");
+    tk_ok(sup_reload(s) == 0, "skip-second-reload-started-at-once");
+    tk_ok(pump_until(L, p_stable_gen3, s, 8000), "skip-second-reload-completes");
+    sup_stop(s);
+    pump_until(L, p_done, 0, 3000);
+    pump_until(L, 0, 0, 100);
+    tk_ok(sup_free(s) == 0, "skip-sup-free");
+    sy_close(lfd);
+
+    /* a start that fails half way (the second listener goes away after the first worker started,
+       so the next spawn is refused): the worker that did start is wound down, on_done runs and
+       the supervisor can be freed */
+    lfd = new_listener();
+    base_cfg(&cfg, g_argv_echo, 3, lfd);
+    cfg.nlisten = 2;
+    cfg.listen_fd[1] = sy_dup2(lfd, 200);   /* a high number, so closing it cannot be undone by a new descriptor */
+    g_logn = 0; g_done = 0;
+    g_close_on_start = cfg.listen_fd[1];
+    s = 0;
+    rc = sup_new(&s, L, &cfg);
+    g_close_on_start = -1;
+    tk_ok(rc < 0 && s != 0, "halfway-start-failed");
+    tk_ok(strstr(g_logbuf, "started") != 0 && strstr(g_logbuf, "start failed") != 0, "halfway-one-started-one-failed");
+    tk_ok(pump_until(L, p_done, 0, 5000), "halfway-on-done");
+    pump_until(L, 0, 0, 100);
+    tk_ok(sup_free(s) == 0, "halfway-sup-free");
+    sy_close(lfd);
+
+    /* a worker that ignores drain is killed after drain_ms */
+    lfd = new_listener();
+    base_cfg(&cfg, g_argv_stub, 1, lfd);
+    cfg.drain_ms = 300;
+    g_logn = 0; g_done = 0;
+    sup_new(&s, L, &cfg);
+    tk_ok(pump_until(L, p_ready, s, 5000), "stubborn-ready");
+    t0 = now_ms();
+    sup_stop(s);
+    tk_ok(pump_until(L, p_done, 0, 5000), "stubborn-stopped");
+    tk_ok(now_ms() - t0 >= 250 && strstr(g_logbuf, "kill (drain timeout)") != 0, "stubborn-killed-after-drain-timeout");
+    pump_until(L, 0, 0, 100);
+    tk_ok(sup_free(s) == 0, "stubborn-sup-free");
+    sy_close(lfd);
+
+    rc = sy_aio_free(L);
+    tk_ok(rc == 0, "loop-free");
+    return tk_end("CHECK_SUPER", 0);
+}
