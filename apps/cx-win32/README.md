@@ -84,9 +84,15 @@ The image of a running program cannot be deleted (`ERROR_ACCESS_DENIED`) or open
 writing; a rename that replaces a file fails with `ERROR_ACCESS_DENIED` when that file is
 open, running or read-only; a directory that holds an open file, at any depth, cannot be
 renamed (the walk gives up past 20000 names). `pkgs/win/check-share-rules.cx` and
-`pkgs/win/check-in-use.cx` check these on real Windows and here. Not done: the image files of
-loaded DLLs are not held, and opens made through the C runtime (`fopen`, `_open`) neither
-check nor hold sharing marks.
+`pkgs/win/check-in-use.cx` check these on real Windows and here. Opens made through the C
+runtime follow the same rules: `_open` (and `fopen`, which goes through it) shares reading
+and writing but not deletion, so a file open that way cannot be deleted or renamed until it
+is closed, and `_sopen` takes `_SH_DENYRW`, `_SH_DENYWR`, `_SH_DENYRD` or `_SH_DENYNO`. `NUL`
+as the last name of a path is the null device in any directory; `nul.txt`, `CON`, `COM1`,
+`AUX` and `LPT1.log` inside a directory are ordinary files, as on current Windows.
+`pkgs/win/check-dev-crt.cx` holds both sets of values as measured on Windows Server 2025 and
+on Windows 11 arm64. Not done: the image files of loaded DLLs are not held, and `fopen`'s
+sharing was not measured separately from `_open`'s.
 
 `--env clean` passes no host variable at all: the program starts with the variables every
 Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use it when the
