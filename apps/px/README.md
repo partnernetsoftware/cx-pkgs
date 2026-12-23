@@ -164,6 +164,24 @@ PIN=$(openssl x509 -in /tmp/px-cert.pem -outform DER | sha256sum | awk '{print $
   - `win/x86_64` (P2w): `px.exe` client built with signed `cx v0.5.127`; unit suites, P1/P2a loopback E2E and a Defender scan run natively in the `px Windows` workflow. Server-side features are not supported on Windows yet; see `COMPATIBILITY.md`. `px.exe` is unsigned until the Authenticode step lands.
   - `osx/*` and `lnx/arm64`: untested natively yet; macOS/Windows CA store integration is deferred beyond P2a (use `?ca=` or `?pin=`).
 
+## What can still hold the server
+
+`px` serves all connections of a process from one loop. Connecting to a target or to the first hop of a
+chain, and the whole dial through hops that are plain `socks5://`, `socks4://` or `http://`, is waited for
+without holding anyone else, each step with `timeout_ms` of its own (default 10 s). These steps still run to
+their end before any other connection is served; each is bounded by the `timeout_ms` of the service:
+
+| Step | Longest stall |
+|---|---|
+| Handshake of a hop that adds a layer (TLS, WS, mux, HTTP/2, gRPC, SS, VMess, VLESS, Trojan, SSH), when the hop accepts the connection and then says nothing | `timeout_ms` for the chain |
+| A chain whose first hop is KCP | `timeout_ms` |
+| A forwarder with several targets, or an ingress rule: every target is tried in turn before the next is picked | `timeout_ms` per target that does not answer |
+| The `fallback=` target of a TLS listener, and the local target of a reverse forward (`rtcp`) | `timeout_ms` per dial |
+| A health probe of a forwarder with several targets | 250 ms |
+| The name of a hop, and of a target when the service has no `resolver` | as long as the system resolver takes |
+
+Give a hop that might hang a short `timeout_ms`, and a service that names its targets a `[resolver.*]`.
+
 ## Known issues in earlier versions
 
 - **HTTP/2 header values over 1024 bytes were cut (fixed in `proxy.h2` 0.4.0).** From cx-pkgs

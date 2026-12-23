@@ -1,0 +1,1102 @@
+/* A hop that accepts a connection and then says nothing must cost only its own connection.
+ *
+ * Everything runs in this one process, with no child: two px servers are stepped by hand
+ * (the "front" one, whose services go through hops, and a "hop" one that plays healthy SOCKS5,
+ * SOCKS4 and HTTP hops), next to a listener that is never accepted from (the stalled hop: the
+ * kernel completes the connect, nobody ever answers) and an echo listener.
+ *
+ *   1. the dial itself (px_chain_dial_*): a hop that answers one byte at a time gets every request
+ *      byte exactly once, and bytes the hop sends right behind its last reply are not swallowed;
+ *   2. while several connections wait on the stalled hop, a connection through the same server
+ *      stays fast (it waited for the whole dial timeout before);
+ *   3. the stalled connections fail in their own time, with a SOCKS5 error reply;
+ *   4. SOCKS5, SOCKS4 and HTTP hops, and two hops in a row, still carry data;
+ *   5. a client that goes away during the dial leaves the server working.
+ */
+#pragma cx use testx.check
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sysx.net
+#pragma cx use sys.poll
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sys.sig
+#pragma cx use sys.io
+#pragma cx use log.log
+#pragma cx use proxy.pxurl
+#pragma cx use proxy.evloop
+#pragma cx use proxy.socks5
+#pragma cx use proxy.ws
+#pragma cx use proxy.chain
+#pragma cx use proxy.config
+#pragma cx use proxy.server
+
+enum { NECHO = 16, DIAL_MS = 2000 };
+
+static px_srv_t *g_front, *g_hop, *g_front2;
+static int g_echo_l = -1;
+static int g_echo[NECHO];
+
+static void noop_sink(const char *d, long n, void *ctx) { (void)d; (void)n; (void)ctx; }
+
+/* One turn of everything that is not the test's own client. */
+static void pump(void) {
+    int i;
+    if (g_hop) (void)px_srv_step(g_hop, 0);
+    if (g_front) (void)px_srv_step(g_front, 0);
+    if (g_front2) (void)px_srv_step(g_front2, 0);
+    if (g_echo_l >= 0) {
+        sy_addr_t peer;
+        int c = px_tcp_accept_nb(g_echo_l, &peer);
+        if (c >= 0) {
+            for (i = 0; i < NECHO && g_echo[i] >= 0; i++) { }
+            if (i < NECHO) g_echo[i] = c; else sy_close(c);
+        }
+    }
+    for (i = 0; i < NECHO; i++) {
+        unsigned char b[2048];
+        long r;
+        if (g_echo[i] < 0) continue;
+        r = sy_recv(g_echo[i], b, (long)sizeof b);
+        if (r > 0) (void)sy_tcp_send_until(g_echo[i], b, r, sy_deadline_in(1000));
+        else if (r == 0 || (r != -EAGAIN && r != -EWOULDBLOCK)) { sy_close(g_echo[i]); g_echo[i] = -1; }
+    }
+    sy_sleep_ms(1);
+}
+
+static int c_send(int fd, const void *buf, long n, long ms) {
+    const unsigned char *p = (const unsigned char *)buf;
+    long off = 0, end = sy_now_ms() + ms;
+    while (off < n) {
+        long w = sy_send(fd, p + off, n - off);
+        if (w > 0) { off += w; continue; }
+        if (w != -EAGAIN && w != -EWOULDBLOCK) return -1;
+        if (sy_now_ms() >= end) return -ETIMEDOUT;
+        pump();
+    }
+    return 0;
+}
+
+static int c_recv(int fd, void *buf, long n, long ms) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0, end = sy_now_ms() + ms;
+    while (got < n) {
+        long r = sy_recv(fd, p + got, n - got);
+        if (r > 0) { got += r; continue; }
+        if (r == 0) return -ECONNRESET;
+        if (r != -EAGAIN && r != -EWOULDBLOCK) return (int)r;
+        if (sy_now_ms() >= end) return -ETIMEDOUT;
+        pump();
+    }
+    return 0;
+}
+
+static int c_open(int port) {
+    int fd = px_tcp_dial_nb("127.0.0.1", port, 3000, 1, 0);
+    if (fd >= 0) px_set_nonblock(fd);
+    return fd;
+}
+
+/* SOCKS5 greeting and CONNECT request to 127.0.0.1:TARGET; the reply is not read. */
+static int s5_ask(int proxy_port, int target) {
+    unsigned char g[3], r[2], req[64];
+    long n;
+    int fd = c_open(proxy_port);
+    if (fd < 0) return fd;
+    g[0] = 5; g[1] = 1; g[2] = 0;
+    n = px_s5_build_connect_req(req, (long)sizeof req, "127.0.0.1", target);
+    if (c_send(fd, g, 3, 2000) != 0 || c_recv(fd, r, 2, 2000) != 0 || r[0] != 5 || r[1] != 0 ||
+        n <= 0 || c_send(fd, req, n, 2000) != 0) {
+        sy_close(fd);
+        return -EIO;
+    }
+    return fd;
+}
+
+/* The reply code of a SOCKS5 request made with s5_ask, or <0. */
+static int s5_reply(int fd, long ms) {
+    unsigned char rep[10];
+    int rc = c_recv(fd, rep, 10, ms);
+    if (rc != 0) return rc;
+    return rep[0] == 5 ? rep[1] : -EBADMSG;
+}
+
+/* A whole exchange through PROXY_PORT: connect to the echo listener, send N bytes, read them back.
+ * Returns the milliseconds it took, or <0. */
+static long echo_trip(int proxy_port, int echo_port, long n) {
+    unsigned char *a = (unsigned char *)mm_alloc(n), *b = (unsigned char *)mm_alloc(n);
+    long i, t0 = sy_now_ms(), out = -EIO;
+    int fd;
+    if (!a || !b) { if (a) mm_free(a); if (b) mm_free(b); return -ENOMEM; }
+    for (i = 0; i < n; i++) a[i] = (unsigned char)((i * 31 + 7) & 0xff);
+    fd = s5_ask(proxy_port, echo_port);
+    if (fd >= 0) {
+        if (s5_reply(fd, 3000) == 0) {
+            long off = 0;
+            int ok = 1;
+            /* in pieces, so that neither side's buffer has to hold all of it */
+            while (ok && off < n) {
+                long part = n - off > 1024 ? 1024 : n - off;
+                if (c_send(fd, a + off, part, 3000) != 0 || c_recv(fd, b + off, part, 3000) != 0) ok = 0;
+                off += part;
+            }
+            if (ok && mm_same(a, b, n)) out = sy_now_ms() - t0;
+        }
+        sy_close(fd);
+    }
+    mm_free(a);
+    mm_free(b);
+    return out;
+}
+
+static int listen_any(int *port) {
+    sy_addr_t a, la;
+    int fd;
+    sy_addr_loopback(&a, SY_AF_INET4, 0);
+    fd = sy_tcp_listen_at(&a, 32, SY_LISTEN_REUSEADDR);
+    if (fd < 0) return fd;
+    if (sy_sock_local(fd, &la) != 0) { sy_close(fd); return -EIO; }
+    *port = la.port;
+    return fd;
+}
+
+static px_srv_t *srv_from(const char *toml, long len, px_cfg_t **cfg_out, log_logger_t **lg_out) {
+    px_cfg_t *cfg = (px_cfg_t *)mm_zalloc((long)sizeof(px_cfg_t));
+    log_logger_t *lg = (log_logger_t *)mm_zalloc((long)sizeof(log_logger_t));
+    px_srv_t *srv;
+    if (!cfg || !lg) return 0;
+    px_cfg_init(cfg);
+    if (px_cfg_load_toml(toml, len, cfg) != 0) return 0;
+    log_init_sink(lg, LOG_ERROR, LOG_FMT_TEXT, noop_sink, 0);
+    srv = px_srv_new(cfg, lg);
+    if (!srv || px_srv_start(srv) != 0) return 0;
+    *cfg_out = cfg;
+    *lg_out = lg;
+    return srv;
+}
+
+/* ---- 1. the dial alone, against a hop that this test plays by hand ---- */
+
+static int hop_read(int fd, px_chain_dial_t *d, unsigned char *buf, long n, long *total) {
+    long got = 0, end = sy_now_ms() + 3000;
+    while (got < n) {
+        long r = sy_recv(fd, buf + got, n - got);
+        if (r > 0) { got += r; *total += r; continue; }
+        if (r == 0 || (r != -EAGAIN && r != -EWOULDBLOCK)) return -1;
+        if (sy_now_ms() >= end) return -ETIMEDOUT;
+        if (px_chain_dial_step(d, sy_now_ms()) != 0) return -2;
+        sy_sleep_ms(1);
+    }
+    return 0;
+}
+
+/* The hop's reply, one byte at a time, with two steps of the dial after every byte. */
+static int hop_dribble(int fd, px_chain_dial_t *d, const unsigned char *buf, long n, int last_rc) {
+    long i;
+    int rc = 0;
+    for (i = 0; i < n; i++) {
+        if (sy_tcp_send_until(fd, buf + i, 1, sy_deadline_in(1000)) != 1) return -1;
+        sy_sleep_ms(2);
+        rc = px_chain_dial_step(d, sy_now_ms());
+        if (rc != 0 && i + 1 < n) return -3;
+        if (rc == 0) rc = px_chain_dial_step(d, sy_now_ms());
+        if (rc != 0 && i + 1 < n) return -3;
+    }
+    return rc == last_rc ? 0 : -4;
+}
+
+static void case_dial(void) {
+    px_chain_t ch;
+    px_url_t u;
+    px_chain_dial_t *d = 0;
+    unsigned char want[600], got[600], rep[16], tail[8];
+    char url[96];
+    long nw = 0, total = 0, n, end;
+    int lport = 0, lfd = listen_any(&lport), hfd = -1, fd, rc;
+    sy_addr_t peer;
+
+    px_chain_init(&ch);
+    /* a hop with a layer: its connect is waited for, its handshake is not (it blocks in take_stream,
+       for the dial's timeout at most) */
+    tx_fmt(url, (unsigned long)sizeof url, "socks5+tls://127.0.0.1:%d", lport);
+    tk_ok(lfd >= 0 && px_url_parse(url, 1, &u) == 0 && px_chain_add(&ch, &u) == 0 &&
+          px_chain_dial_can_wait(&ch) == 0 && px_chain_dial_can_connect(&ch) == 1, "dial-tls-hop-connect-can-wait-handshake-cannot");
+    rc = px_chain_dial_start(&ch, "t.example", 80, 300, 0, &d);
+    tk_ok(rc == 0 && d && px_chain_dial_fd(d) >= 0, "dial-tls-hop-start-does-not-block");
+    if (d) {
+        px_up_stream_t *lst = 0;
+        int lfd2 = -1;
+        long t0 = sy_now_ms(), took;
+        end = sy_now_ms() + 2000;
+        rc = 0;
+        while (rc == 0 && sy_now_ms() < end) { rc = px_chain_dial_step(d, sy_now_ms()); if (rc == 0) sy_sleep_ms(1); }
+        tk_ok(rc == 1, "dial-tls-hop-done-after-the-connect");
+        tk_ok(px_chain_dial_take_fd(d) == -EAFNOSUPPORT, "dial-tls-hop-has-no-bare-descriptor");
+        t0 = sy_now_ms();
+        rc = px_chain_dial_take_stream(d, 0, 0, &lfd2, &lst, 0, 0);
+        took = sy_now_ms() - t0;
+        tk_ok(rc < 0 && lfd2 < 0 && lst == 0 && took >= 250 && took < 1500, "dial-tls-hop-silent-handshake-ends-at-the-timeout");
+        px_chain_dial_free(d);
+        d = 0;
+        hfd = px_tcp_accept_nb(lfd, &peer);
+        if (hfd >= 0) sy_close(hfd);
+        hfd = -1;
+    }
+    /* no chain: the first address that answers */
+    {
+        sy_addr_t two[2];
+        int dead_port = 0, dead_l = listen_any(&dead_port), g0, dfd = -1;
+        px_up_stream_t *dst = 0;
+        if (dead_l >= 0) sy_close(dead_l);          /* nobody listens there now */
+        sy_addr_loopback(&two[0], SY_AF_INET4, dead_port);
+        sy_addr_loopback(&two[1], SY_AF_INET4, lport);
+        rc = px_chain_dial_start_direct(two, 2, 1000, 1, 0, &d);
+        tk_ok(rc == 0 && d, "dial-direct-start");
+        g0 = px_chain_dial_gen(d);
+        end = sy_now_ms() + 3000;
+        rc = 0;
+        while (d && rc == 0 && sy_now_ms() < end) { rc = px_chain_dial_step(d, sy_now_ms()); if (rc == 0) sy_sleep_ms(1); }
+        tk_ok(rc == 1 && px_chain_dial_gen(d) != g0 && px_chain_dial_addr(d) && px_chain_dial_addr(d)->port == lport,
+              "dial-direct-second-address-after-the-first-refuses");
+        rc = d ? px_chain_dial_take_stream(d, 0, 0, &dfd, &dst, 0, 0) : -1;
+        hfd = px_tcp_accept_nb(lfd, &peer);
+        for (n = 0; hfd < 0 && n < 200; n++) { sy_sleep_ms(1); hfd = px_tcp_accept_nb(lfd, &peer); }
+        tk_ok(rc == 0 && dfd >= 0 && dst == 0 && hfd >= 0 && sy_send(dfd, "d", 1) == 1 &&
+              sy_tcp_recv_until(hfd, got, 1, sy_deadline_in(1000)) == 1 && got[0] == 'd', "dial-direct-descriptor-works");
+        if (dfd >= 0) sy_close(dfd);
+        if (hfd >= 0) sy_close(hfd);
+        hfd = -1;
+        px_chain_dial_free(d);
+        d = 0;
+    }
+    px_chain_init(&ch);
+    tk_ok(px_chain_dial_can_wait(&ch) == 0, "dial-no-hop-is-not-taken");
+    tx_fmt(url, (unsigned long)sizeof url, "socks5://uu:pp@127.0.0.1:%d", lport);
+    tk_ok(lfd >= 0 && px_url_parse(url, 1, &u) == 0 && px_chain_add(&ch, &u) == 0 &&
+          px_chain_dial_can_wait(&ch) == 1, "dial-socks5-hop-is-taken");
+
+    /* what a hop must receive, each byte once: greeting, user and password, CONNECT */
+    n = px_s5_build_greeting(want, (long)sizeof want, 1);
+    nw = n;
+    n = px_s5_build_auth_req(want + nw, (long)sizeof want - nw, "uu", "pp");
+    nw += n;
+    n = px_s5_build_connect_req(want + nw, (long)sizeof want - nw, "t.example", 4242);
+    nw += n;
+
+    rc = px_chain_dial_start(&ch, "t.example", 4242, 3000, 0, &d);
+    tk_ok(rc == 0 && d && px_chain_dial_fd(d) >= 0, "dial-start");
+    if (rc != 0 || !d) return;
+    end = sy_now_ms() + 3000;
+    while (hfd < 0 && sy_now_ms() < end) {
+        (void)px_chain_dial_step(d, sy_now_ms());
+        hfd = sy_tcp_accept_from(lfd, 20, &peer);
+    }
+    tk_ok(hfd >= 0, "dial-hop-accepted");
+    if (hfd < 0) { px_chain_dial_free(d); return; }
+    px_set_nonblock(hfd);
+
+    n = px_s5_build_greeting(got, (long)sizeof got, 1);
+    tk_ok(hop_read(hfd, d, got, n, &total) == 0, "dial-greeting-arrives");
+    tk_ok(px_chain_dial_step(d, sy_now_ms()) == 0 && (px_chain_dial_events(d) & PX_EV_READ),
+          "dial-waits-for-the-hop-to-read");
+    rep[0] = 5; rep[1] = 2;
+    tk_ok(hop_dribble(hfd, d, rep, 2, 0) == 0, "dial-method-reply-byte-by-byte");
+    n = px_s5_build_auth_req(got + total, (long)sizeof got - total, "uu", "pp");
+    tk_ok(hop_read(hfd, d, got + total, n, &total) == 0, "dial-auth-arrives");
+    rep[0] = 1; rep[1] = 0;
+    tk_ok(hop_dribble(hfd, d, rep, 2, 0) == 0, "dial-auth-reply-byte-by-byte");
+    n = px_s5_build_connect_req(got + total, (long)sizeof got - total, "t.example", 4242);
+    tk_ok(hop_read(hfd, d, got + total, n, &total) == 0, "dial-connect-arrives");
+    /* the last reply and five bytes of the target right behind it, in one write */
+    rep[0] = 5; rep[1] = 0; rep[2] = 0; rep[3] = 1; rep[4] = 127; rep[5] = 0; rep[6] = 0; rep[7] = 1; rep[8] = 0x10; rep[9] = 0x92;
+    mm_copy(rep + 10, 5, "HELLO", 5);
+    tk_ok(hop_dribble(hfd, d, rep, 9, 0) == 0, "dial-reply-all-but-one-byte-is-not-done");
+    tk_ok(sy_tcp_send_until(hfd, rep + 9, 6, sy_deadline_in(1000)) == 6, "dial-hop-sends-last-byte-and-data");
+    rc = 0;
+    end = sy_now_ms() + 2000;
+    while (rc == 0 && sy_now_ms() < end) { rc = px_chain_dial_step(d, sy_now_ms()); if (rc == 0) sy_sleep_ms(1); }
+    tk_ok(rc == 1, "dial-done");
+    tk_ok(total == nw && mm_same(got, want, nw), "dial-every-request-byte-once");
+    {
+        unsigned char extra[8];
+        sy_sleep_ms(20);
+        tk_ok(sy_recv(hfd, extra, (long)sizeof extra) == -EAGAIN, "dial-nothing-sent-twice");
+    }
+    fd = px_chain_dial_take_fd(d);
+    tk_ok(fd >= 0 && px_chain_dial_fd(d) < 0, "dial-take-fd");
+    px_chain_dial_free(d);
+    tk_ok(fd >= 0 && sy_tcp_recv_until(fd, tail, 5, sy_deadline_in(1000)) == 5 && mm_same(tail, "HELLO", 5),
+          "dial-bytes-behind-the-reply-are-kept");
+    tk_ok(fd >= 0 && sy_send(fd, "x", 1) == 1 && sy_tcp_recv_until(hfd, tail, 1, sy_deadline_in(1000)) == 1 &&
+          tail[0] == 'x', "dial-fd-is-the-open-connection");
+    if (fd >= 0) sy_close(fd);
+    sy_close(hfd);
+
+    /* a hop that refuses, and one that never answers: the dial ends in its own time */
+    d = 0;
+    rc = px_chain_dial_start(&ch, "t.example", 4242, 300, 0, &d);
+    hfd = rc == 0 ? sy_tcp_accept_from(lfd, 1000, &peer) : -1;
+    tk_ok(rc == 0 && hfd >= 0, "dial-second-start");
+    if (rc == 0 && hfd >= 0) {
+        long t0 = sy_now_ms(), took;
+        rc = 0;
+        while (rc == 0 && sy_now_ms() - t0 < 3000) { rc = px_chain_dial_step(d, sy_now_ms()); if (rc == 0) sy_sleep_ms(5); }
+        took = sy_now_ms() - t0;
+        tk_ok(rc == -ETIMEDOUT && took >= 250 && took < 1500, "dial-silent-hop-times-out-on-time");
+        tk_ok(px_chain_dial_deadline_ms(d) <= sy_now_ms(), "dial-deadline-told");
+    }
+    if (d) px_chain_dial_free(d);
+    if (hfd >= 0) sy_close(hfd);
+    sy_close(lfd);
+}
+
+/* ---- 2 to 5. two servers ---- */
+
+/* How many descriptors below 512 are open, or -1 where that cannot be asked this way. */
+static int open_fds(void) {
+#if defined(_WIN32)
+    return -1;
+#else
+    int i, n = 0;
+    for (i = 0; i < 512; i++) {
+        sy_pollfd_t p;
+        p.fd = i; p.events = 0; p.revents = 0;
+        (void)sy_poll(&p, 1, 0);
+        if (!(p.revents & SY_POLLNVAL)) n += 1;
+    }
+    return n;
+#endif
+}
+
+/* A port whose connects are not answered: a listener whose queue is full drops what comes next
+ * (Linux). KEEP gets the descriptors to close at the end. 0 when the port now behaves so. */
+static int silent_port(int *port, int *keep, int nkeep) {
+    sy_addr_t a, la;
+    int i, n = 0, fd, inprog = 0, ok = 0;
+    for (i = 0; i < nkeep; i++) keep[i] = -1;
+#if defined(__linux__)
+    sy_addr_loopback(&a, SY_AF_INET4, 0);
+    keep[n] = sy_tcp_listen_at(&a, 1, SY_LISTEN_REUSEADDR);
+    if (keep[n] < 0 || sy_sock_local(keep[n], &la) != 0) return -1;
+    n += 1;
+    *port = la.port;
+    sy_addr_loopback(&a, SY_AF_INET4, la.port);
+    for (i = 0; i < 6 && n < nkeep - 1; i++) {
+        fd = px_tcp_connect_start_nb(&a, &inprog);
+        if (fd >= 0) keep[n++] = fd;
+    }
+    sy_sleep_ms(300);
+    fd = px_tcp_connect_start_nb(&a, &inprog);
+    if (fd >= 0) {
+        sy_pollfd_t p;
+        keep[n++] = fd;
+        p.fd = fd; p.events = SY_POLLOUT; p.revents = 0;
+        if (sy_poll(&p, 1, 300) == 0) ok = 1;
+    }
+#else
+    (void)a; (void)la; (void)n; (void)fd; (void)inprog; (void)port;
+#endif
+    return ok ? 0 : -1;
+}
+
+static void case_servers(void) {
+    char toml[4096];
+    px_cfg_t *hcfg = 0, *fcfg = 0;
+    log_logger_t *hlg = 0, *flg = 0;
+    int stall_port = 0, echo_port = 0, stall_l, i;
+    int hp[3], fp[8];
+    int st[6];
+    int sil[10], sil_port = 1, sil_ok, fds0 = open_fds();
+    long n, ms, t0, took;
+
+    for (i = 0; i < NECHO; i++) g_echo[i] = -1;
+    sil_ok = silent_port(&sil_port, sil, 10) == 0;
+    stall_l = listen_any(&stall_port);          /* never accepted from */
+    g_echo_l = listen_any(&echo_port);
+    tk_ok(stall_l >= 0 && g_echo_l >= 0, "listeners");
+    if (stall_l < 0 || g_echo_l < 0) return;
+    px_set_nonblock(g_echo_l);
+
+    n = tx_fmt(toml, (unsigned long)sizeof toml,
+               "[px]\nmax_conns = 24\nservices = [\"s5\",\"s4\",\"ht\"]\n"
+               "[service.s5]\nurl = \"socks5://127.0.0.1:0\"\n"
+               "[service.s4]\nurl = \"socks4://127.0.0.1:0\"\n"
+               "[service.ht]\nurl = \"http://127.0.0.1:0\"\n");
+    g_hop = srv_from(toml, n, &hcfg, &hlg);
+    tk_ok(g_hop != 0, "hop-server-up");
+    if (!g_hop) return;
+    for (i = 0; i < 3; i++) hp[i] = px_srv_bound_port(g_hop, i);
+
+    n = tx_fmt(toml, (unsigned long)sizeof toml,
+               "[px]\nmax_conns = 24\nservices = [\"stall\",\"direct\",\"v5\",\"v4\",\"vh\",\"two\",\"dslow\",\"tslow\"]\n"
+               "[hop.dead]\naddr = \"socks5://127.0.0.1:%d\"\n"
+               "[hop.ht]\naddr = \"socks5+tls://127.0.0.1:%d\"\n"
+               "[chain.kt]\nhops = [\"ht\"]\n"
+               "[service.dslow]\nurl = \"socks5://127.0.0.1:0\"\ntimeout_ms = %d\n"
+               "[service.tslow]\nurl = \"socks5://127.0.0.1:0\"\ntimeout_ms = %d\nchain = \"kt\"\n"
+               "[hop.h5]\naddr = \"socks5://127.0.0.1:%d\"\n"
+               "[hop.h4]\naddr = \"socks4://127.0.0.1:%d\"\n"
+               "[hop.hh]\naddr = \"http://127.0.0.1:%d\"\n"
+               "[chain.kdead]\nhops = [\"dead\"]\n"
+               "[chain.k5]\nhops = [\"h5\"]\n"
+               "[chain.k4]\nhops = [\"h4\"]\n"
+               "[chain.kh]\nhops = [\"hh\"]\n"
+               "[chain.ktwo]\nhops = [\"h5\",\"hh\"]\n"
+               "[service.stall]\nurl = \"socks5://127.0.0.1:0\"\ntimeout_ms = %d\nchain = \"kdead\"\n"
+               "[service.direct]\nurl = \"socks5://127.0.0.1:0\"\n"
+               "[service.v5]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"k5\"\n"
+               "[service.v4]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"k4\"\n"
+               "[service.vh]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"kh\"\n"
+               "[service.two]\nurl = \"socks5://127.0.0.1:0\"\nchain = \"ktwo\"\n",
+               stall_port, sil_port, (int)DIAL_MS, (int)DIAL_MS, hp[0], hp[1], hp[2], (int)DIAL_MS);
+    g_front = srv_from(toml, n, &fcfg, &flg);
+    tk_ok(g_front != 0, "front-server-up");
+    if (!g_front) return;
+    for (i = 0; i < 8; i++) fp[i] = px_srv_bound_port(g_front, i);
+
+    ms = echo_trip(fp[1], echo_port, 4096);
+    tk_ok(ms >= 0 && ms < 1000, "direct-before-any-stall");
+
+    /* a browser's worth of connections on the stalled hop */
+    t0 = sy_now_ms();
+    for (i = 0; i < 6; i++) st[i] = s5_ask(fp[0], echo_port);
+    tk_ok(st[0] >= 0 && st[1] >= 0 && st[2] >= 0 && st[3] >= 0 && st[4] >= 0 && st[5] >= 0, "six-requests-on-the-stalled-hop");
+    took = sy_now_ms() - t0;
+    tk_ok(took < DIAL_MS / 2, "asking-did-not-wait-for-the-hop");
+
+    ms = echo_trip(fp[1], echo_port, 4096);
+    tk_ok(ms >= 0 && ms < DIAL_MS / 2, "direct-stays-fast-while-six-wait");
+    ms = echo_trip(fp[2], echo_port, 4096);
+    tk_ok(ms >= 0 && ms < DIAL_MS / 2, "socks5-hop-stays-fast-while-six-wait");
+    ms = echo_trip(fp[3], echo_port, 4096);
+    tk_ok(ms >= 0 && ms < DIAL_MS / 2, "socks4-hop-works");
+    ms = echo_trip(fp[4], echo_port, 4096);
+    tk_ok(ms >= 0 && ms < DIAL_MS / 2, "http-hop-works");
+    ms = echo_trip(fp[5], echo_port, 4096);
+    tk_ok(ms >= 0 && ms < DIAL_MS / 2, "two-hops-work");
+    ms = echo_trip(fp[2], echo_port, 40000);
+    tk_ok(ms >= 0, "socks5-hop-carries-40000-bytes");
+
+    /* a client that goes away while its hop is dialed */
+    sy_close(st[5]);
+    st[5] = -1;
+    for (i = 0; i < 50; i++) pump();
+    ms = echo_trip(fp[1], echo_port, 512);
+    tk_ok(ms >= 0 && ms < DIAL_MS / 2, "client-gone-during-dial-leaves-server-working");
+
+    /* the five that stayed: each is told in the hop's own time, and all at about the same time */
+    {
+        int bad = 0, late = 0;
+        long first = 0;
+        for (i = 0; i < 5; i++) {
+            int rep = s5_reply(st[i], DIAL_MS * 3);
+            if (rep <= 0) bad = 1;       /* 0 would be success, <0 no reply at all */
+            if (i == 0) first = sy_now_ms();
+        }
+        took = sy_now_ms() - t0;
+        /* not before the hop's time is up, and the other four within a moment of the first (the
+           exchanges above can take longer than the timeout on a slow machine, so the total says
+           nothing) */
+        if (first - t0 < DIAL_MS - 200 || sy_now_ms() - first > DIAL_MS / 2) late = 1;
+        (void)took;
+        tk_ok(!bad, "stalled-requests-get-a-socks5-error");
+        tk_ok(!late, "stalled-requests-end-after-one-timeout-not-one-each");
+        for (i = 0; i < 5; i++) sy_close(st[i]);
+    }
+    for (i = 0; i < 20; i++) pump();
+    ms = echo_trip(fp[2], echo_port, 4096);
+    tk_ok(ms >= 0 && ms < 1000, "socks5-hop-after-the-stall");
+
+    /* A target, and a first hop with a layer, whose connect gets no answer: nobody else waits. */
+    if (sil_ok) {
+        int sl[3], bad = 0;
+        t0 = sy_now_ms();
+        sl[0] = s5_ask(fp[6], sil_port);
+        sl[1] = s5_ask(fp[6], sil_port);
+        sl[2] = s5_ask(fp[7], echo_port);
+        tk_ok(sl[0] >= 0 && sl[1] >= 0 && sl[2] >= 0, "three-requests-whose-connect-gets-no-answer");
+        ms = echo_trip(fp[1], echo_port, 4096);
+        tk_ok(ms >= 0 && ms < DIAL_MS / 2, "direct-stays-fast-while-a-target-does-not-answer");
+        ms = echo_trip(fp[2], echo_port, 4096);
+        tk_ok(ms >= 0 && ms < DIAL_MS / 2 && sy_now_ms() - t0 < DIAL_MS / 2, "socks5-hop-stays-fast-while-a-layered-hop-does-not-answer");
+        for (i = 0; i < 3; i++) if (s5_reply(sl[i], DIAL_MS * 3) <= 0) bad = 1;
+        took = sy_now_ms() - t0;
+        tk_ok(!bad && took >= DIAL_MS - 200 && took < DIAL_MS * 2, "unanswered-connects-end-after-one-timeout-with-a-socks5-error");
+        for (i = 0; i < 3; i++) if (sl[i] >= 0) sy_close(sl[i]);
+        for (i = 0; i < 20; i++) pump();
+    } else {
+        sy_eprintf("PX_HOPSTALL note: no port here whose connects stay unanswered; three cases not run\n");
+    }
+    for (i = 0; i < 20 && g_front->nconns > 0; i++) pump();
+    if (g_front->nconns != 0) sy_eprintf("PX_HOPSTALL nconns=%d\n", g_front->nconns);
+    tk_ok(g_front->nconns == 0, "no-slot-left-after-the-dials");
+
+    /* The server is freed while dials wait: their descriptors and slots go with it. */
+    {
+        int w[4];
+        for (i = 0; i < 4; i++) w[i] = s5_ask(fp[(sil_ok && i >= 2) ? 6 : 0], (sil_ok && i >= 2) ? sil_port : echo_port);
+        for (i = 0; i < 30; i++) pump();
+        tk_ok(w[0] >= 0 && w[1] >= 0 && w[2] >= 0 && w[3] >= 0 && g_front->nconns == 4, "four-dials-waiting");
+        px_srv_free(g_front);
+        g_front = 0;
+        for (i = 0; i < 4; i++) if (w[i] >= 0) sy_close(w[i]);
+    }
+    px_srv_free(g_hop);
+    g_hop = 0;
+    px_cfg_free(fcfg); mm_free(fcfg); mm_free(flg);
+    px_cfg_free(hcfg); mm_free(hcfg); mm_free(hlg);
+    for (i = 0; i < NECHO; i++) if (g_echo[i] >= 0) sy_close(g_echo[i]);
+    sy_close(g_echo_l);
+    g_echo_l = -1;
+    sy_close(stall_l);
+    for (i = 0; i < 10; i++) if (sil[i] >= 0) sy_close(sil[i]);
+    tk_ok(fds0 < 0 || open_fds() == fds0, "no-descriptor-left-after-the-servers");
+}
+
+/* ---- 3. what the client sends while its target is being dialed ---- */
+
+/* The hop of this case is played by hand: it accepts, and answers the SOCKS5 handshake only when
+ * the test says so. Returns the hop's descriptor, at the first payload byte. */
+static int slow_hop_answer(int lfd) {
+    unsigned char b[300];
+    sy_addr_t peer;
+    int fd = -1, i;
+    for (i = 0; i < 2000 && fd < 0; i++) { fd = px_tcp_accept_nb(lfd, &peer); if (fd < 0) pump(); }
+    if (fd < 0) return -1;
+    px_set_nonblock(fd);
+    if (c_recv(fd, b, 3, 2000) != 0 || b[0] != 5) { sy_close(fd); return -1; }
+    b[0] = 5; b[1] = 0;
+    if (c_send(fd, b, 2, 2000) != 0 || c_recv(fd, b, 4, 2000) != 0) { sy_close(fd); return -1; }
+    if (b[3] == 1) { if (c_recv(fd, b, 6, 2000) != 0) { sy_close(fd); return -1; } }
+    else if (b[3] == 3) { if (c_recv(fd, b, 1, 2000) != 0 || c_recv(fd, b + 1, (long)b[0] + 2, 2000) != 0) { sy_close(fd); return -1; } }
+    else { sy_close(fd); return -1; }
+    for (i = 0; i < 10; i++) b[i] = 0;
+    b[0] = 5; b[3] = 1;
+    if (c_send(fd, b, 10, 2000) != 0) { sy_close(fd); return -1; }
+    return fd;
+}
+
+static void pat_fill(unsigned char *p, long n) {
+    long i;
+    for (i = 0; i < n; i++) p[i] = (unsigned char)((i * 131 + 17) & 0xff);
+}
+
+/* Reads N bytes at the hop and compares them with the pattern; then, with WANT_END, the end. */
+static int hop_got(int hfd, long n, int want_end, const char *tag) {
+    unsigned char *want = (unsigned char *)mm_alloc(n), *got = (unsigned char *)mm_alloc(n + 64);
+    int rc, ok = 0;
+    long extra = 0;
+    if (!want || !got) return 0;
+    pat_fill(want, n);
+    rc = c_recv(hfd, got, n, 4000);
+    if (rc != 0) {
+        sy_eprintf("PX_HOPSTALL %s: the hop did not get %ld bytes (rc=%d)\n", tag, n, rc);
+    } else if (!mm_same(want, got, n)) {
+        long i;
+        for (i = 0; i < n && want[i] == got[i]; i++) { }
+        sy_eprintf("PX_HOPSTALL %s: the hop's bytes differ from byte %ld on\n", tag, i);
+    } else {
+        /* nothing more than was sent, and the end if one was sent */
+        long end = sy_now_ms() + (want_end ? 3000 : 200);
+        int ended = 0;
+        while (sy_now_ms() < end && !ended) {
+            long r = sy_recv(hfd, got, 64);
+            if (r > 0) extra += r;
+            else if (r == 0) ended = 1;
+            else pump();
+        }
+        if (extra) sy_eprintf("PX_HOPSTALL %s: the hop got %ld bytes more than were sent\n", tag, extra);
+        else if (want_end && !ended) sy_eprintf("PX_HOPSTALL %s: the hop did not see the client's end\n", tag);
+        else ok = 1;
+    }
+    mm_free(want);
+    mm_free(got);
+    return ok;
+}
+
+/* A WebSocket client on PORT (a listener with a stream layer): the upgrade by hand, then a stream. */
+static px_up_stream_t *ws_open(int port, int *fd_out) {
+    char req[1024], key[32];
+    unsigned char rx[2048];
+    long n, rlen = 0, hend = 0;
+    px_up_stream_t *st;
+    px_ws_t *ws;
+    int fd = c_open(port);
+    *fd_out = -1;
+    if (fd < 0) return 0;
+    n = px_ws_build_upgrade(req, (long)sizeof req, "127.0.0.1", port, 0, "/ws", 0, key);
+    if (n <= 0 || c_send(fd, req, n, 2000) != 0) { sy_close(fd); return 0; }
+    for (;;) {
+        if (rlen >= (long)sizeof rx || c_recv(fd, rx + rlen, 1, 2000) != 0) { sy_close(fd); return 0; }
+        rlen += 1;
+        if (rlen >= 4 && rx[rlen - 4] == '\r' && rx[rlen - 3] == '\n' && rx[rlen - 2] == '\r' && rx[rlen - 1] == '\n') break;
+    }
+    if (px_ws_parse_upgrade_resp(rx, rlen, key, &hend) != 1) { sy_close(fd); return 0; }
+    st = px_stream_new(fd);
+    ws = (px_ws_t *)mm_zalloc((long)sizeof(px_ws_t));
+    if (!st || !ws) { sy_close(fd); return 0; }
+    px_ws_init(ws);
+    if (px_stream_push_ws(st, ws) != 0) { sy_close(fd); return 0; }
+    *fd_out = fd;
+    return st;
+}
+
+static int ws_send(px_up_stream_t *st, int fd, const unsigned char *p, long n) {
+    long off = 0;
+    while (off < n) {
+        long part = n - off > 2048 ? 2048 : n - off;
+        if (px_stream_encode(st, p + off, part) != part) return -1;
+        if (c_send(fd, st->wire_tx + st->wire_tx_off, st->wire_tx_len, 3000) != 0) return -1;
+        st->wire_tx_off = 0;
+        st->wire_tx_len = 0;
+        off += part;
+    }
+    return 0;
+}
+
+static int ws_recv(px_up_stream_t *st, int fd, unsigned char *out, long n, long ms) {
+    long got = 0, end = sy_now_ms() + ms;
+    while (got < n) {
+        long r;
+        if (px_stream_pump_decode(st) < 0) return -1;
+        r = px_stream_take_app(st, out + got, n - got);
+        if (r > 0) { got += r; continue; }
+        if (st->wire_rx_off > 0) {
+            if (st->wire_rx_len > 0) mm_move(st->wire_rx, PX_STREAM_BUF_CAP, st->wire_rx + st->wire_rx_off, st->wire_rx_len);
+            st->wire_rx_off = 0;
+        }
+        r = sy_recv(fd, st->wire_rx + st->wire_rx_len, PX_STREAM_BUF_CAP - st->wire_rx_len);
+        if (r > 0) { st->wire_rx_len += r; continue; }
+        if (r == 0) return -ECONNRESET;
+        if (sy_now_ms() >= end) return -ETIMEDOUT;
+        pump();
+    }
+    return 0;
+}
+
+static void pump_ms(long ms) {
+    long end = sy_now_ms() + ms;
+    while (sy_now_ms() < end) pump();
+}
+
+static void case_bytes_during_dial(void) {
+    char toml[2048];
+    px_cfg_t *cfg = 0;
+    log_logger_t *lg = 0;
+    int slow_port = 0, slow_l = listen_any(&slow_port), p5, pw, fd, hfd, i;
+    unsigned char *pay = (unsigned char *)mm_alloc(100000);
+    unsigned char g[3], r[16], req[64];
+    long n;
+
+    tk_ok(slow_l >= 0 && pay != 0, "slow-hop-listener");
+    if (slow_l < 0 || !pay) return;
+    px_set_nonblock(slow_l);
+    pat_fill(pay, 100000);
+    n = tx_fmt(toml, (unsigned long)sizeof toml,
+               "[px]\nmax_conns = 16\nservices = [\"p5\",\"pw\"]\n"
+               "[hop.slow]\naddr = \"socks5://127.0.0.1:%d\"\n"
+               "[chain.kslow]\nhops = [\"slow\"]\n"
+               "[service.p5]\nurl = \"socks5://127.0.0.1:0\"\ntimeout_ms = 5000\nchain = \"kslow\"\n"
+               "[service.pw]\nurl = \"socks5+ws://127.0.0.1:0\"\ntimeout_ms = 5000\nchain = \"kslow\"\n",
+               slow_port);
+    g_front2 = srv_from(toml, n, &cfg, &lg);
+    tk_ok(g_front2 != 0, "front-for-slow-hop-up");
+    if (!g_front2) return;
+    p5 = px_srv_bound_port(g_front2, 0);
+    pw = px_srv_bound_port(g_front2, 1);
+
+    /* a. a plain listener, more than c2u holds: nothing is dropped, the rest waits in the socket */
+    fd = s5_ask(p5, 80);
+    tk_ok(fd >= 0 && c_send(fd, pay, 100000, 3000) == 0, "plain-client-sends-100000-bytes-during-the-dial");
+    pump_ms(1000);
+    hfd = slow_hop_answer(slow_l);
+    tk_ok(hfd >= 0 && s5_reply(fd, 3000) == 0, "plain-dial-done-after-the-hop-answers");
+    tk_ok(hfd >= 0 && hop_got(hfd, 100000, 0, "plain, 100000 bytes"), "plain-every-byte-sent-during-the-dial-arrives");
+    if (fd >= 0) sy_close(fd);
+    if (hfd >= 0) sy_close(hfd);
+    for (i = 0; i < 50; i++) pump();
+
+    /* b. the client sends and ends its side during the dial: all of it arrives, then the end */
+    fd = s5_ask(p5, 80);
+    tk_ok(fd >= 0 && c_send(fd, pay, 4096, 3000) == 0 && sy_shutdown(fd, SY_SHUT_WR) == 0, "plain-client-sends-4096-bytes-and-ends-during-the-dial");
+    pump_ms(1000);
+    hfd = slow_hop_answer(slow_l);
+    tk_ok(hfd >= 0 && s5_reply(fd, 3000) == 0, "half-closed-client-still-gets-its-reply");
+    tk_ok(hfd >= 0 && hop_got(hfd, 4096, 1, "plain, 4096 bytes then the end"), "half-close-during-the-dial-delivers-the-bytes-then-the-end");
+    if (fd >= 0) sy_close(fd);
+    if (hfd >= 0) sy_close(hfd);
+    for (i = 0; i < 50; i++) pump();
+
+    /* c. a listener with a stream layer: the hop gets the client's bytes, not the layer's frames */
+    {
+        px_up_stream_t *st = ws_open(pw, &fd);
+        int ok = 0;
+        tk_ok(st != 0, "ws-client-upgraded");
+        if (st) {
+            g[0] = 5; g[1] = 1; g[2] = 0;
+            n = px_s5_build_connect_req(req, (long)sizeof req, "127.0.0.1", 80);
+            ok = ws_send(st, fd, g, 3) == 0 && ws_recv(st, fd, r, 2, 2000) == 0 && r[0] == 5 && r[1] == 0 &&
+                 n > 0 && ws_send(st, fd, req, n) == 0;
+            for (i = 0; i < 30; i++) pump();          /* the request is taken and the dial under way */
+            ok = ok && ws_send(st, fd, pay, 4096) == 0;
+            tk_ok(ok, "ws-client-sends-4096-bytes-during-the-dial");
+            pump_ms(1000);
+            hfd = slow_hop_answer(slow_l);
+            tk_ok(hfd >= 0 && ws_recv(st, fd, r, 10, 3000) == 0 && r[0] == 5 && r[1] == 0, "ws-dial-done-after-the-hop-answers");
+            tk_ok(hfd >= 0 && hop_got(hfd, 4096, 0, "ws, 4096 bytes"), "stream-listener-bytes-during-the-dial-arrive-decoded");
+            if (hfd >= 0) sy_close(hfd);
+            px_stream_free(st, 1);
+        }
+    }
+    for (i = 0; i < 50; i++) pump();
+    tk_ok(g_front2->nconns == 0, "no-slot-left-after-the-slow-hop");
+    px_srv_free(g_front2);
+    g_front2 = 0;
+    px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+    sy_close(slow_l);
+    mm_free(pay);
+}
+
+/* ---- 4. more that waits with a dial: streams of a carrier, headers put in front, a reload ---- */
+
+/* smux by hand, stream 1 (version 2 frames: ver, cmd, length LE, stream id LE). */
+static int smx_frame(int fd, int cmd, const unsigned char *data, long n) {
+    unsigned char f[8 + 512];
+    if (n > 512) return -1;
+    f[0] = 2; f[1] = (unsigned char)cmd; f[2] = (unsigned char)(n & 0xff); f[3] = (unsigned char)(n >> 8);
+    f[4] = 1; f[5] = 0; f[6] = 0; f[7] = 0;
+    if (n > 0) mm_copy(f + 8, 512, data, n);
+    return c_send(fd, f, 8 + n, 3000);
+}
+
+static int smx_send(int fd, const unsigned char *data, long n) {
+    long off = 0;
+    while (off < n) {
+        long part = n - off > 512 ? 512 : n - off;
+        if (smx_frame(fd, 2, data + off, part) != 0) return -1;
+        off += part;
+    }
+    return 0;
+}
+
+/* Reads frames until WANT bytes of PSH payload have come. */
+static int smx_recv(int fd, unsigned char *out, long want) {
+    long got = 0;
+    while (got < want) {
+        unsigned char h[8], pay[2048];
+        long len;
+        if (c_recv(fd, h, 8, 3000) != 0) return -1;
+        len = (long)h[2] | ((long)h[3] << 8);
+        if (h[1] == 3) continue;                                    /* NOP: header only */
+        if (len > (long)sizeof pay || (len > 0 && c_recv(fd, pay, len, 3000) != 0)) return -1;
+        if (h[1] != 2) continue;                                    /* UPD and the rest: not payload */
+        if (got + len > want) return -1;
+        mm_copy(out + got, want - got, pay, len);
+        got += len;
+    }
+    return 0;
+}
+
+/* A SOCKS5 request for 127.0.0.1:80 on stream 1 of a new smux session on PORT; the dial is then
+ * under way and the reply is not read. */
+static int smx_ask(int port) {
+    unsigned char r[4], req[64];
+    long n = px_s5_build_connect_req(req, (long)sizeof req, "127.0.0.1", 80);
+    int fd = c_open(port), i;
+    if (fd < 0) return fd;
+    if (smx_frame(fd, 0, 0, 0) != 0 || smx_send(fd, (const unsigned char *)"\x05\x01\x00", 3) != 0 ||
+        smx_recv(fd, r, 2) != 0 || r[0] != 5 || r[1] != 0 || n <= 0 || smx_send(fd, req, n) != 0) {
+        sy_close(fd);
+        return -EIO;
+    }
+    for (i = 0; i < 30; i++) pump();
+    return fd;
+}
+
+/* What the hop gets before the payload, up to and with END (a line end or the end of a request
+ * head).  Returns its length, or <0. */
+static long hop_head(int hfd, char *out, long cap, const char *end_mark) {
+    long n = 0, el = tx_len(end_mark, 8);
+    while (n + 1 < cap) {
+        if (c_recv(hfd, out + n, 1, 3000) != 0) return -1;
+        n += 1;
+        out[n] = 0;
+        if (n >= el && mm_same(out + n - el, end_mark, el)) return n;
+    }
+    return -2;
+}
+
+static void case_more_waits(void) {
+    char toml[2048], head[1024];
+    px_cfg_t *cfg = 0;
+    log_logger_t *lg = 0;
+    int slow_port = 0, slow_l = listen_any(&slow_port), pm, pf, ph, pq, fd, hfd, i;
+    unsigned char *pay = (unsigned char *)mm_alloc(100000);
+    long n, hn;
+
+    tk_ok(slow_l >= 0 && pay != 0, "slow-hop-listener-2");
+    if (slow_l < 0 || !pay) return;
+    px_set_nonblock(slow_l);
+    pat_fill(pay, 100000);
+    n = tx_fmt(toml, (unsigned long)sizeof toml,
+               "[px]\nmax_conns = 16\nservices = [\"pm\",\"pf\",\"ph\",\"pq\"]\n"
+               "[hop.slow]\naddr = \"socks5://127.0.0.1:%d\"\n"
+               "[chain.kslow]\nhops = [\"slow\"]\n"
+               "[service.pm]\nurl = \"socks5+mtcp://127.0.0.1:0?mux=smux\"\ntimeout_ms = 5000\nchain = \"kslow\"\n"
+               "[service.pf]\nurl = \"tcp://127.0.0.1:0/127.0.0.1:80\"\ntimeout_ms = 5000\nchain = \"kslow\"\nsend_pp = \"v1\"\n"
+               "[service.ph]\nurl = \"http://127.0.0.1:0\"\ntimeout_ms = 5000\nchain = \"kslow\"\n"
+               "[service.pq]\nurl = \"socks5://127.0.0.1:0\"\ntimeout_ms = 5000\nchain = \"kslow\"\nsend_pp = \"v1\"\n",
+               slow_port);
+    g_front2 = srv_from(toml, n, &cfg, &lg);
+    tk_ok(g_front2 != 0, "front-for-more-waits-up");
+    if (!g_front2) return;
+    pm = px_srv_bound_port(g_front2, 0);
+    pf = px_srv_bound_port(g_front2, 1);
+    ph = px_srv_bound_port(g_front2, 2);
+    pq = px_srv_bound_port(g_front2, 3);
+
+    /* a. a stream of a mux carrier: bytes and the end sent during the dial arrive */
+    fd = smx_ask(pm);
+    tk_ok(fd >= 0 && smx_send(fd, pay, 4096) == 0 && smx_frame(fd, 1, 0, 0) == 0, "mux-stream-sends-4096-bytes-and-ends-during-the-dial");
+    pump_ms(1000);
+    hfd = slow_hop_answer(slow_l);
+    tk_ok(hfd >= 0 && hop_got(hfd, 4096, 1, "mux stream, 4096 bytes then the end"), "mux-stream-end-during-the-dial-is-delivered");
+    if (fd >= 0) sy_close(fd);
+    if (hfd >= 0) sy_close(hfd);
+    for (i = 0; i < 50; i++) pump();
+
+    fd = smx_ask(pm);
+    tk_ok(fd >= 0 && smx_send(fd, pay, 60000) == 0, "mux-stream-sends-60000-bytes-during-the-dial");
+    pump_ms(1000);
+    hfd = slow_hop_answer(slow_l);
+    tk_ok(hfd >= 0 && hop_got(hfd, 60000, 0, "mux stream, 60000 bytes"), "mux-stream-every-byte-sent-during-the-dial-arrives");
+    if (fd >= 0) sy_close(fd);
+    if (hfd >= 0) sy_close(hfd);
+    for (i = 0; i < 50; i++) pump();
+
+    /* b. a PROXY header goes in front of whatever the client sent during the dial */
+    fd = c_open(pf);
+    tk_ok(fd >= 0 && c_send(fd, pay, 100000, 3000) == 0, "forward-client-sends-100000-bytes-during-the-dial");
+    pump_ms(1000);
+    hfd = slow_hop_answer(slow_l);
+    hn = hfd >= 0 ? hop_head(hfd, head, (long)sizeof head, "\r\n") : -1;
+    if (hn <= 0 || !mm_same(head, "PROXY TCP4 127.0.0.1 ", 21)) sy_eprintf("PX_HOPSTALL forward: no PROXY header in front (%ld bytes read)\n", hn);
+    tk_ok(hn > 0 && mm_same(head, "PROXY TCP4 127.0.0.1 ", 21), "proxy-header-comes-first-after-a-dial-with-a-full-buffer");
+    tk_ok(hn > 0 && hop_got(hfd, 100000, 0, "forward with PROXY header, 100000 bytes"), "forward-every-byte-after-the-proxy-header");
+    if (fd >= 0) sy_close(fd);
+    if (hfd >= 0) sy_close(hfd);
+    for (i = 0; i < 50; i++) pump();
+
+    /* ... also when the buffer was full before the dial began (request and payload in one piece) */
+    {
+        unsigned char g[3], r[2], *one = (unsigned char *)mm_alloc(40100);
+        long rq = one ? px_s5_build_connect_req(one, 64, "127.0.0.1", 80) : -1;
+        int ok;
+        fd = c_open(pq);
+        g[0] = 5; g[1] = 1; g[2] = 0;
+        ok = fd >= 0 && rq > 0 && c_send(fd, g, 3, 2000) == 0 && c_recv(fd, r, 2, 2000) == 0 && r[1] == 0;
+        if (ok) {
+            mm_copy(one + rq, 40100 - rq, pay, 40000);
+            /* without a pump in between: the server reads the request and a full buffer of payload at once */
+            ok = sy_tcp_send_until(fd, one, rq + 40000, sy_deadline_in(3000)) == rq + 40000;
+        }
+        tk_ok(ok, "socks-client-sends-request-and-40000-bytes-in-one-piece");
+        pump_ms(1000);
+        hfd = slow_hop_answer(slow_l);
+        hn = hfd >= 0 ? hop_head(hfd, head, (long)sizeof head, "\r\n") : -1;
+        if (hn <= 0 || !mm_same(head, "PROXY TCP4 127.0.0.1 ", 21)) sy_eprintf("PX_HOPSTALL socks: no PROXY header in front (%ld bytes read)\n", hn);
+        tk_ok(hn > 0 && mm_same(head, "PROXY TCP4 127.0.0.1 ", 21), "proxy-header-comes-first-when-the-buffer-was-full-before-the-dial");
+        tk_ok(hn > 0 && hop_got(hfd, 40000, 0, "socks with PROXY header, 40000 bytes"), "socks-every-byte-after-the-proxy-header");
+        if (one) mm_free(one);
+        if (fd >= 0) sy_close(fd);
+        if (hfd >= 0) sy_close(hfd);
+        for (i = 0; i < 50; i++) pump();
+    }
+
+    /* c. a plain-proxy request with a body larger than the buffer: forwarded, not refused */
+    {
+        /* (its rewritten head is a few bytes longer than the one that came: no port to drop from the
+           URL, a space put behind each colon, "Connection: close" added) */
+        const char *rq = "POST http://127.0.0.1/x HTTP/1.1\r\nHost:127.0.0.1\r\nContent-Length:60000\r\n\r\n";
+        long rl = tx_len(rq, 256);
+        fd = c_open(ph);
+        tk_ok(fd >= 0 && c_send(fd, rq, rl, 2000) == 0 && c_send(fd, pay, 60000, 3000) == 0, "plain-proxy-post-of-60000-bytes-during-the-dial");
+        pump_ms(1000);
+        hfd = slow_hop_answer(slow_l);
+        hn = hfd >= 0 ? hop_head(hfd, head, (long)sizeof head, "\r\n\r\n") : -1;
+        if (hn <= 0 || !mm_same(head, "POST /x HTTP/1.1\r\n", 18)) sy_eprintf("PX_HOPSTALL plain proxy: the hop got no rewritten request (%ld bytes read)\n", hn);
+        tk_ok(hn > 0 && mm_same(head, "POST /x HTTP/1.1\r\n", 18), "plain-proxy-request-head-arrives-rewritten");
+        tk_ok(hn > 0 && hop_got(hfd, 60000, 0, "plain proxy, 60000-byte body"), "plain-proxy-large-body-arrives-whole");
+        if (fd >= 0) sy_close(fd);
+        if (hfd >= 0) sy_close(hfd);
+        for (i = 0; i < 50; i++) pump();
+    }
+
+    tk_ok(g_front2->nconns == 0, "no-slot-left-after-more-waits");
+    px_srv_free(g_front2);
+    g_front2 = 0;
+    px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+    sy_close(slow_l);
+    mm_free(pay);
+
+    /* d. the chain a dial was started with goes away while it waits (a reload frees it): the dial
+          has its own copy and finishes the hop's handshake as it began */
+    {
+        px_chain_t *hc = (px_chain_t *)mm_zalloc((long)sizeof(px_chain_t));
+        px_chain_dial_t *d = 0;
+        px_url_t u;
+        unsigned char got[32], rep[10];
+        char url[96];
+        long total = 0, k;
+        int lport = 0, lfd = listen_any(&lport), rc, ok = 0;
+        sy_addr_t peer;
+        hfd = -1;
+        px_set_nonblock(lfd);
+        tx_fmt(url, (unsigned long)sizeof url, "socks5://127.0.0.1:%d", lport);
+        if (hc && lfd >= 0) {
+            px_chain_init(hc);
+            if (px_url_parse(url, 1, &u) == 0 && px_chain_add(hc, &u) == 0 &&
+                px_chain_dial_start(hc, "t.example", 80, 3000, 0, &d) == 0 && d) {
+                for (k = 0; k < (long)sizeof(px_chain_t); k++) ((unsigned char *)hc)[k] = 0;   /* gone */
+                for (k = 0; k < 2000 && hfd < 0; k++) {
+                    hfd = px_tcp_accept_nb(lfd, &peer);
+                    if (hfd < 0) { if (px_chain_dial_step(d, sy_now_ms()) != 0) break; sy_sleep_ms(1); }
+                }
+                if (hfd >= 0) {
+                    px_set_nonblock(hfd);
+                    rc = hop_read(hfd, d, got, 3, &total);
+                    if (rc == 0 && got[0] == 5) {
+                        rep[0] = 5; rep[1] = 0;
+                        int r1 = hop_dribble(hfd, d, rep, 2, 0), r2 = r1 == 0 ? hop_read(hfd, d, got, 16, &total) : -9, r3 = -9;
+                        if (r2 == 0 && got[1] == 1 && got[3] == 3 && got[4] == 9 && mm_same(got + 5, "t.example", 9)) {
+                            for (k = 0; k < 10; k++) rep[k] = 0;
+                            rep[0] = 5; rep[3] = 1;
+                            r3 = hop_dribble(hfd, d, rep, 9, 0);
+                            if (r3 == 0 && sy_tcp_send_until(hfd, rep + 9, 1, sy_deadline_in(1000)) == 1) {
+                                long e2 = sy_now_ms() + 2000;
+                                while (r3 == 0 && sy_now_ms() < e2) { r3 = px_chain_dial_step(d, sy_now_ms()); if (r3 == 0) sy_sleep_ms(1); }
+                            }
+                            ok = r3 == 1;
+                        }
+                        if (!ok) sy_eprintf("PX_HOPSTALL chain gone: greeting answer %d, request %d (type %d, length %d), reply %d\n",
+                                            r1, r2, got[3], got[4], r3);
+                    } else {
+                        sy_eprintf("PX_HOPSTALL chain gone: the hop got no greeting (rc=%d)\n", rc);
+                    }
+                }
+            }
+        }
+        tk_ok(ok, "dial-finishes-its-handshake-after-the-chain-is-gone");
+        if (d) px_chain_dial_free(d);
+        if (hfd >= 0) sy_close(hfd);
+        if (lfd >= 0) sy_close(lfd);
+        if (hc) mm_free(hc);
+    }
+}
+
+/* ---- 5. the same while a name is being resolved ---- */
+
+/* Answers every DNS query waiting on UFD: an A query with 127.0.0.1, any other with no records.
+ * Returns the number answered. */
+static int dns_answer(int ufd) {
+    int n = 0;
+    for (;;) {
+        unsigned char q[512], r[540];
+        sy_addr_t from;
+        long ql = px_udp_recv_nb(ufd, q, (long)sizeof q, &from), pos = 12, p;
+        int is_a;
+        if (ql <= 12) break;
+        while (pos < ql && q[pos] != 0) pos += 1 + q[pos];
+        if (pos + 5 > ql) continue;
+        is_a = q[pos + 1] == 0 && q[pos + 2] == 1;
+        p = pos + 5;
+        mm_copy(r, (long)sizeof r, q, p);
+        r[2] = 0x81; r[3] = 0x80;
+        r[6] = 0; r[7] = (unsigned char)(is_a ? 1 : 0);
+        r[8] = 0; r[9] = 0; r[10] = 0; r[11] = 0;
+        if (is_a) {
+            r[p++] = 0xc0; r[p++] = 0x0c; r[p++] = 0; r[p++] = 1; r[p++] = 0; r[p++] = 1;
+            r[p++] = 0; r[p++] = 0; r[p++] = 0; r[p++] = 60; r[p++] = 0; r[p++] = 4;
+            r[p++] = 127; r[p++] = 0; r[p++] = 0; r[p++] = 1;
+        }
+        (void)sy_udp_send_to(ufd, r, p, &from);
+        n += 1;
+    }
+    return n;
+}
+
+static void case_name_wait(void) {
+    char toml[1024], head[256];
+    px_cfg_t *cfg = 0;
+    log_logger_t *lg = 0;
+    sy_addr_t ba, la;
+    unsigned char *pay = (unsigned char *)mm_alloc(100000);
+    unsigned char g[3], r[2], req[64];
+    int bport = 0, bl = listen_any(&bport), ufd, pd, fd, bfd = -1, i, asked = 0, answered = 0;
+    long n, hn = -1, end;
+
+    sy_addr_loopback(&ba, SY_AF_INET4, 0);
+    ufd = sy_udp_bind(&ba);
+    tk_ok(bl >= 0 && ufd >= 0 && pay != 0 && sy_sock_local(ufd, &la) == 0, "name-server-and-backend-listen");
+    if (bl < 0 || ufd < 0 || !pay) return;
+    px_set_nonblock(bl);
+    px_set_nonblock(ufd);
+    pat_fill(pay, 100000);
+    n = tx_fmt(toml, (unsigned long)sizeof toml,
+               "[px]\nmax_conns = 16\nservices = [\"pd\"]\n"
+               "[resolver.r]\nnameservers = [\"127.0.0.1:%d\"]\ntimeout_ms = 4000\n"
+               "[service.pd]\nurl = \"socks5://127.0.0.1:0\"\ntimeout_ms = 5000\nresolver = \"r\"\nsend_pp = \"v1\"\n",
+               la.port);
+    g_front2 = srv_from(toml, n, &cfg, &lg);
+    tk_ok(g_front2 != 0, "front-with-a-resolver-up");
+    if (!g_front2) return;
+    pd = px_srv_bound_port(g_front2, 0);
+
+    /* the client asks for a name and sends 100000 bytes while nobody has answered the query */
+    fd = c_open(pd);
+    g[0] = 5; g[1] = 1; g[2] = 0;
+    n = px_s5_build_connect_req(req, (long)sizeof req, "wait.test", bport);
+    asked = fd >= 0 && n > 0 && c_send(fd, g, 3, 2000) == 0 && c_recv(fd, r, 2, 2000) == 0 && r[1] == 0 &&
+            c_send(fd, req, n, 2000) == 0 && c_send(fd, pay, 100000, 3000) == 0;
+    tk_ok(asked, "client-asks-for-a-name-and-sends-100000-bytes");
+    pump_ms(700);
+    tk_ok(g_front2->nconns == 1 && px_tcp_accept_nb(bl, &la) < 0, "the-connection-waits-for-the-name");
+    end = sy_now_ms() + 3000;
+    while (bfd < 0 && sy_now_ms() < end) {
+        answered += dns_answer(ufd);
+        pump();
+        bfd = px_tcp_accept_nb(bl, &la);
+    }
+    tk_ok(answered > 0 && bfd >= 0, "name-answered-and-the-backend-connected");
+    if (bfd >= 0) {
+        px_set_nonblock(bfd);
+        hn = hop_head(bfd, head, (long)sizeof head, "\r\n");
+    }
+    if (hn <= 0 || !mm_same(head, "PROXY TCP4 127.0.0.1 ", 21)) sy_eprintf("PX_HOPSTALL name wait: no PROXY header in front (%ld bytes read)\n", hn);
+    tk_ok(hn > 0 && mm_same(head, "PROXY TCP4 127.0.0.1 ", 21), "proxy-header-comes-first-after-a-name-wait");
+    tk_ok(hn > 0 && s5_reply(fd, 3000) == 0, "client-gets-its-reply-after-the-name-wait");
+    tk_ok(hn > 0 && hop_got(bfd, 100000, 0, "name wait, 100000 bytes"), "every-byte-sent-during-the-name-wait-arrives");
+    if (fd >= 0) sy_close(fd);
+    if (bfd >= 0) sy_close(bfd);
+    for (i = 0; i < 50; i++) pump();
+    tk_ok(g_front2->nconns == 0, "no-slot-left-after-the-name-wait");
+    px_srv_free(g_front2);
+    g_front2 = 0;
+    px_cfg_free(cfg); mm_free(cfg); mm_free(lg);
+    sy_close(bl);
+    sy_close(ufd);
+    mm_free(pay);
+}
+
+int main(void) {
+    tk_begin("px-hopstall.");
+    sy_sig_ignore(SIGPIPE);
+    case_dial();
+    case_servers();
+    case_bytes_during_dial();
+    case_more_waits();
+    case_name_wait();
+    return tk_end("PX_HOPSTALL", 0);
+}
