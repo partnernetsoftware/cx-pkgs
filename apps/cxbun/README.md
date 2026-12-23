@@ -18,6 +18,8 @@ missing something. Those findings are the result of this app and are kept in
 | node:path (`bun/nodepath.cx`) | `src/node_path/lib.rs`, `path.posix` and `path.win32` | 754 of 754 cases taken from Bun's path tests pass, and 220,000 random calls give the same answer as Bun 1.5.0 itself, on both backends. All of `basename`, `dirname`, `extname`, `isAbsolute`, `normalize`, `join`, `resolve`, `relative`, `toNamespacedPath`, `parse` and `format`, with both sets of rules on every system. Upstream works on bytes and on UTF-16 units; the port has the byte half. Not there: `matchesGlob` (it is the glob part), and the per-drive working directories that Windows keeps |
 | which (`bun/which.cx`) | `src/which/lib.rs`, `Bun.which` | Both sets of rules on every system. POSIX rules: 11,000 random lookups in a tree with execute bits, links, directories named like commands and relative `$PATH` entries give the same answer as Bun 1.5.0 itself, on both backends. Windows rules (`.exe`, `.cmd`, `.bat` before `.com`, paths as spelled, the working directory first when starting a program): the tree and the answers of Bun's own Windows test pass, run on every system; they have not run on a Windows machine yet |
 | dotenv (`bun/dotenv.cx`) | `src/dotenv/env_loader.rs`, the `.env` files and `util.parseEnv` | 75 of 75 cases taken from Bun's env tests pass on both backends (the files a test writes, the variables it starts Bun with, and what its program prints), and 60,000 random env files and 9,300 random directories of env files give the same variables as Bun 1.5.0 itself. The parser, the expansion of `$NAME`, `${NAME}` and `${NAME:-default}`, the default files of the three modes, `--env-file`, and the rule that FOO and foo are one variable on Windows (as an option on every system). Not ported: what Bun then does with the variables (proxy and colour settings), and which file a value came from. |
+| JSON (`bun/json.cx`) | `src/parsers/json.rs`, `json_index.rs`, `json_stage2.rs`: the reader behind `Bun.JSONC.parse`, `.json` files, `package.json`, `tsconfig.json` and quoted values in `.npmrc` | 330 of 330 cases taken from Bun's JSONC tests (with the JSONTestSuite corpus) pass on both backends. 220,000 random documents give the same value or the same error message as `Bun.JSONC.parse` of Bun 1.5.0, and 7,500 more, read as plain JSON, the same warnings and errors at the same line and column as `bun build`. Both of upstream's passes are there, every JavaScript spelling it accepts, and the options for comments, trailing commas and duplicate-key warnings. Nesting stops at 500 levels where upstream asks the stack (FINDINGS.md, F16). Not ported: JSON5, TOML, YAML, XML, the indentation guess and the value-location helpers |
+| ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
 cx build apps/cxbun/cxbun.cx -o cxbun
@@ -36,6 +38,9 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun dotenv load --cwd app                # the variables a Bun process started in app/ would have
 ./cxbun dotenv load --clean --set NODE_ENV=production --env-file .env.shared,.env.prod
 ./cxbun dotenv parse .env                    # util.parseEnv: KEY="value" lines, nothing expanded
+./cxbun json parse tsconfig.json             # one line of JSON; comments and trailing commas are read
+./cxbun json parse package.json --strict     # plain JSON; an error says its line:column
+./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
 
@@ -51,8 +56,8 @@ modules) is out of reach until an engine exists, and is listed as `out-of-reach`
 The parts that never run JavaScript are in reach, and they are a large share of Bun. The planned
 order goes from small to large, and each step is chosen for what it makes cx do:
 
-1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv`, `ini`: text and paths, POSIX and Windows rules side by side.
-2. `parsers` (JSON, JSON5, TOML, YAML, XML): number reading and printing, Unicode.
+1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
+2. `parsers` (JSON is done, since `ini` reads quoted values with it; then JSON5, TOML, YAML, XML): number reading and printing, Unicode.
 3. `text_diff`, `shell_parser`, `sourcemap`, `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
@@ -85,6 +90,13 @@ inside `assert.strictEqual` or `expect(...).toBe`, the tables of rows that the j
 relative and parse tests loop over, and the named tables of `parse-format.test.js`; a row with
 `process.cwd()` or any other computed value in it is left out. The dotenv extractor reads
 `test/cli/run/env.test.ts`, whose tests are programs; "Comparing with upstream" says how.
+The JSON extractor reads the three tables of the JSONTestSuite corpus in
+`test/js/bun/jsonc/json-test-suite.test.ts` (must parse, must throw, parses to this value) and
+the assertions of `jsonc.test.ts` that are written out; two corpus rows whose text is computed
+are left out. The ini extractor reads `test/js/bun/ini/ini.test.ts` and `foo.ini`: the
+`expect(parse(...)).toEqual(...)` assertions, the two `test.each` tables and the 35 `envVarTest`
+calls with their variables; one test whose text is computed and nine that build broken UTF-8
+from bytes are left out.
 
 When a ported part has changed upstream:
 
@@ -93,7 +105,8 @@ When a ported part has changed upstream:
 2. Check out the part's files at the new commit and regenerate the vectors:
    `cx run apps/cxbun/tools/extract-semver-vectors.cx /tmp/bun apps/cxbun/tests/vectors`
    (`extract-glob-vectors.cx` and `extract-glob-scan-vectors.cx` for glob, `extract-path-vectors.cx` for node:path,
-   `extract-dotenv-vectors.cx` for dotenv).
+   `extract-dotenv-vectors.cx` for dotenv, `extract-json-vectors.cx` for JSON,
+   `extract-ini-vectors.cx` for ini).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -177,7 +190,40 @@ pin. A vector keeps the files, the variables, the `--env-file` arguments and, as
 what the test's script prints, so `cxbun dotenv vectors` can make the same files in a scratch
 directory and print the same line.
 
+The JSON reader is compared with Bun itself through the two doors that reach it in the
+released binary. `Bun.JSONC.parse` gives the value or the message of the first error, and
+`bun build ./t.json` prints every warning and error of a plain JSON file with its line and
+column. (`JSON.parse` and `require("x.json")` are JavaScriptCore's reader, not this one.)
+`tools/gen-json-cases.cx SEED COUNT` writes the documents: values grown from a grammar that
+knows every form upstream accepts (hexadecimal, octal and binary numbers, `_` separators,
+`.5`, `-` apart from its digits, both quotes, every escape, lone surrogates, escaped
+`\u0074rue`, comments, exotic white space, duplicate and numeric keys), four in ten then
+damaged by cutting, doubling or swapping bytes. At this pin: 220,000 documents through the
+first door and 7,500 through the second, on the default backend, on Tape and with the floor
+compiler; none differed. One difference is known and kept: upstream indexes a document in
+windows of 8 KB as it goes, so with no end check it can return a value and never see a stray
+`/` far behind it, where the port, which indexes the whole text first, reports it (50 of 576
+large documents; `Bun.JSONC.parse` only). `tests/vectors/json-compare.txt` keeps
+2,900 of the documents and `json-compare.want.txt` what Bun made of each; the check replays
+them with `cxbun json lines`.
+
+The ini reader cannot be compared with Bun itself: its tests reach it through
+`bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
+expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
+variables that are and are not set) say what the port does after a reading of the source, and
+are there so that a change shows.
+
 Things upstream does that the port keeps, because the aim is the same answers:
+
+- In an ini file a quoted text is JSON: `n = '1'` is the number 1, `'[1, 2]' = x` has the key
+  `1,2`, and `'{"a": 1}' = x` the key `[Object object]`. A section over a key that holds a
+  string is passed over with all its lines. `${NAME}` stays as written when NAME is not set,
+  and an inner `${` wins over the one around it.
+
+- The JSON reader takes JavaScript's spellings whatever the options: `0x10`, `017` (octal),
+  `089` (decimal), `1_000`, `.5`, `5.`, single quotes, `\x41`, a key that repeats (the last
+  one wins, with a warning if asked). `Bun.JSONC.parse("")` throws; an empty `.json` file is an
+  empty object. A printed object lists its index keys first, in number order, as JavaScript does.
 
 - In an env file, what follows a closing quote on its line is dropped, `KEY` and its `=` may
   be on two lines, and so may `=` and a quoted value. `\n` and `\r` are turned into the bytes
