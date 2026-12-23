@@ -1,0 +1,610 @@
+/* proc.super -- a worker supervisor: start N copies of a program, restart one that dies (with
+ * back-off), replace the whole set without dropping a connection, stop cleanly.
+ *
+ * The supervisor owns the listening sockets. Workers get them as inherited descriptors, so every
+ * worker accepts from one queue on every OS and a replaced set loses nothing: connections wait in
+ * the kernel while the old workers stop accepting and the new ones start. Each worker also gets a
+ * control channel (ipc.chan) for ready / drain / messages. Everything runs on one sys.aio loop.
+ *
+ * Supervisor side (call sy_aio_run(L) yourself):
+ *   sup_cfg_init(&cfg)                       defaults: 1 worker, back-off 100 ms .. 30 s, a worker
+ *                                            counts as stable after 10 s, drain 10 s, ready 10 s
+ *   sup_new(&s, L, &cfg)                     start the first generation (workers begin as STARTING)
+ *   sup_reload(s)                            start a new generation; when all of it said ready the old
+ *                                            one is told to drain and killed after cfg.drain_ms; if
+ *                                            the new one is not ready within cfg.ready_ms it is killed
+ *                                            and the old one keeps serving (-EBUSY while one is running)
+ *   sup_stop(s)                              drain every worker, kill after cfg.drain_ms, then on_done
+ *   sup_send(s, slot, buf, n) / sup_broadcast(s, buf, n)   user messages to workers
+ *   sup_info(s, &info)                       counts and totals, for tests and status pages
+ *   sup_free(s)                              after on_done (-EBUSY while workers or timers are live)
+ *   SIGTERM/SIGINT stop and SIGHUP reload when cfg.signals is set (Unix; polled every 20 ms).
+ * Each event is one log line (cfg.log, default stderr): start, ready, exit with code/signal,
+ * restart with its delay, reload begin/done/abort, drain, kill, stop.
+ *
+ * Worker side (in the program the supervisor starts):
+ *   wrk_init(&w)                             -ENOENT when not started by a supervisor; else fills slot,
+ *                                            gen, the inherited listening descriptors, the channel
+ *   wrk_attach(&w, L, on_drain, on_msg, ctx) attach the control channel to the worker's own loop
+ *   wrk_ready(&w)                            tell the supervisor this worker accepts now
+ *   wrk_send(&w, buf, n)                     a user message to the supervisor
+ *   on_drain(L, ctx) runs once, on the supervisor's drain message or when the supervisor is gone:
+ *                                            stop accepting, finish what is open, exit.
+ *
+ * Start-up contract (environment of a worker): CX_WORKER=<slot>, CX_WORKER_GEN=<n>,
+ * CX_WORKER_LISTEN=<count>; the control channel is descriptor 3, listeners are 4, 5, ...
+ * Windows starts workers the same way (the program is run again, sy_spawn) but cannot map sockets
+ * into a child's descriptor table; its route is separate (see the package README).
+ */
+#pragma cx module super
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.sigwatch
+#pragma cx use sys.time
+#pragma cx use sys.aio
+#pragma cx use ipc.chan
+
+enum { SUP_MAX_LISTEN = 8, SUP_MAX_WORKERS = 64, SUP_REC = 128, SUP_TICK_MS = 20 };
+enum { SUPW_FREE = 0, SUPW_START, SUPW_READY, SUPW_DRAIN, SUPW_BACKOFF };
+enum { SUP_OP_READY = 'R', SUP_OP_DRAIN = 'D', SUP_OP_USER = 'U' };
+
+typedef struct sup sup_t;
+typedef void (*sup_log_fn)(sup_t *s, const char *line, void *ctx);
+typedef void (*sup_msg_fn)(sup_t *s, int slot, int gen, const void *buf, long n, void *ctx);
+typedef void (*sup_done_fn)(sup_t *s, void *ctx);
+
+typedef struct {
+    char **argv;                       /* program and arguments of a worker, NULL-terminated */
+    int nworkers;                      /* per generation, 1..SUP_MAX_WORKERS */
+    int nlisten;                       /* listening descriptors handed to every worker */
+    int listen_fd[SUP_MAX_LISTEN];
+    long backoff_min_ms, backoff_max_ms, stable_ms, drain_ms, ready_ms;
+    int signals;                       /* 1: SIGTERM/SIGINT stop, SIGHUP reloads */
+    sup_log_fn log;
+    sup_msg_fn on_msg;
+    sup_done_fn on_done;
+    void *ctx;
+} sup_cfg_t;
+
+typedef struct {
+    int gen, nworkers, starting, ready, draining, backoff;
+    long restarts, exits;
+    int reloading, stopping, done;
+} sup_info_t;
+
+typedef struct sup_w {
+    sup_t *s;
+    int state, slot, gen, pid, fails, tlive, wasstop;
+    long long started_ms;
+    chan_t *chan;
+    sy_aio_op_t top;
+} sup_w;
+
+struct sup {
+    sy_aio_t *L;
+    sup_cfg_t cfg;
+    int gen, gen_new, gen_next, reloading, stopping, done, tick_live, rtimer_live, nops;
+    long restarts, exits;
+    sy_aio_op_t tick, rtimer;
+    sup_w w[SUP_REC];
+};
+
+int sup_stop(sup_t *s);
+int sup_reload(sup_t *s);
+
+void sup_cfg_init(sup_cfg_t *c) {
+    if (!c) return;
+    memset(c, 0, sizeof *c);
+    c->nworkers = 1;
+    c->backoff_min_ms = 100;
+    c->backoff_max_ms = 30000;
+    c->stable_ms = 10000;
+    c->drain_ms = 10000;
+    c->ready_ms = 10000;
+}
+
+static long long sup_now(void) { return sy_mono_ns() / 1000000; }
+
+static void sup_log(sup_t *s, const char *fmt, ...) {
+    char line[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (s->cfg.log) s->cfg.log(s, line, s->cfg.ctx);
+    else fprintf(stderr, "sup: %s\n", line);
+}
+
+/* ---- worker records ---- */
+
+static sup_w *sup_alloc(sup_t *s) {
+    int i;
+    for (i = 0; i < SUP_REC; i++) {
+        sup_w *w = &s->w[i];
+        if (w->state == SUPW_FREE && !w->tlive && !w->chan) return w;
+    }
+    return 0;
+}
+
+static void sup_timer_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx);
+static void sup_chan_msg(chan_t *c, int kind, unsigned id, const void *buf, long n, void *ctx);
+static void sup_chan_close(chan_t *c, int err, void *ctx);
+
+static void sup_arm(sup_w *w, long ms) {
+    if (w->tlive) return;
+    if (sy_aio_timer(w->s->L, &w->top, ms, 0, sup_timer_cb, w) == 0) { w->tlive = 1; w->s->nops++; }
+}
+
+static void sup_disarm(sup_w *w) {
+    if (w->tlive) (void)sy_aio_cancel(w->s->L, &w->top);
+}
+
+/* a child that never became a worker: kill it and collect it, so no zombie is left */
+static void sup_kill_reap(int pid) {
+    int ex = 0, code = 0, sig = 0;
+    (void)sy_signal(pid, 9);
+    (void)sy_wait_status(pid, 0, &ex, &code, &sig);
+}
+
+static int sup_spawn(sup_w *w) {
+    sup_t *s = w->s;
+    chan_t *mine;
+    int sv[2], rc, i, ne = 0, nenv;
+    char **base = sy_env_vec(), **env;
+    char e_slot[40], e_gen[40], e_n[40];
+    sy_fdmap_t map[SUP_MAX_LISTEN + 1];
+    sy_spawn_t o;
+    sy_child_t ch;
+    rc = chan_pair_fds(sv);
+    if (rc < 0) return rc;
+    for (nenv = 0; base && base[nenv]; nenv++) {}
+    env = (char **)malloc(sizeof(char *) * (size_t)(nenv + 4));
+    if (!env) { (void)sy_close(sv[0]); (void)sy_close(sv[1]); return -ENOMEM; }
+    for (i = 0; i < nenv; i++)
+        if (strncmp(base[i], "CX_WORKER", 9) != 0) env[ne++] = base[i];
+    snprintf(e_slot, sizeof e_slot, "CX_WORKER=%d", w->slot);
+    snprintf(e_gen, sizeof e_gen, "CX_WORKER_GEN=%d", w->gen);
+    snprintf(e_n, sizeof e_n, "CX_WORKER_LISTEN=%d", s->cfg.nlisten);
+    env[ne++] = e_slot;
+    env[ne++] = e_gen;
+    env[ne++] = e_n;
+    env[ne] = 0;
+    map[0].child_fd = 3;
+    map[0].parent_fd = sv[1];
+    for (i = 0; i < s->cfg.nlisten; i++) { map[1 + i].child_fd = 4 + i; map[1 + i].parent_fd = s->cfg.listen_fd[i]; }
+    sy_spawn_init(&o);
+    o.argv = s->cfg.argv;
+    o.env = env;
+    o.fdmap = map;
+    o.nfdmap = 1 + s->cfg.nlisten;
+    rc = sy_proc_spawn(&o, &ch);
+    free(env);
+    (void)sy_close(sv[1]);
+    if (rc < 0) { (void)sy_close(sv[0]); return rc; }
+    rc = chan_open(&mine, sv[0], 1 << 20);
+    if (rc < 0) { (void)sy_close(sv[0]); sup_kill_reap(ch.pid); return rc; }
+    rc = chan_attach(s->L, mine, sup_chan_msg, sup_chan_close, w);
+    if (rc < 0) { (void)chan_close(mine); sup_kill_reap(ch.pid); return rc; }
+    w->chan = mine;
+    w->pid = ch.pid;
+    w->state = SUPW_START;
+    w->started_ms = sup_now();
+    return 0;
+}
+
+static int sup_start_worker(sup_t *s, int slot, int gen) {
+    sup_w *w = sup_alloc(s);
+    int rc;
+    if (!w) return -EAGAIN;
+    memset(w, 0, sizeof *w);
+    w->s = s;
+    w->slot = slot;
+    w->gen = gen;
+    rc = sup_spawn(w);
+    if (rc < 0) { w->state = SUPW_FREE; sup_log(s, "slot=%d gen=%d start failed: %d", slot, gen, rc); return rc; }
+    sup_log(s, "slot=%d gen=%d pid=%d started", slot, gen, w->pid);
+    return 0;
+}
+
+/* ---- events ---- */
+
+static void sup_check_done(sup_t *s) {
+    int i;
+    if (!s->stopping || s->done) return;
+    for (i = 0; i < SUP_REC; i++) if (s->w[i].state != SUPW_FREE) return;
+    s->done = 1;
+    if (s->tick_live) (void)sy_aio_cancel(s->L, &s->tick);
+    if (s->rtimer_live) (void)sy_aio_cancel(s->L, &s->rtimer);
+    sup_log(s, "stopped");
+    if (s->cfg.on_done) s->cfg.on_done(s, s->cfg.ctx);
+}
+
+static void sup_drain_one(sup_w *w) {
+    unsigned char op = SUP_OP_DRAIN;
+    sup_t *s = w->s;
+    if (w->state != SUPW_START && w->state != SUPW_READY) return;
+    w->state = SUPW_DRAIN;
+    if (w->chan) (void)chan_post(w->chan, CHAN_MSG, 0, &op, 1);
+    sup_disarm(w);
+    sup_arm(w, s->cfg.drain_ms);
+    sup_log(s, "slot=%d gen=%d pid=%d drain", w->slot, w->gen, w->pid);
+}
+
+static void sup_reload_ok(sup_t *s) {
+    int i;
+    s->reloading = 0;
+    if (s->rtimer_live) (void)sy_aio_cancel(s->L, &s->rtimer);
+    s->gen = s->gen_new;
+    for (i = 0; i < SUP_REC; i++) {
+        sup_w *w = &s->w[i];
+        if (w->state == SUPW_FREE || w->gen == s->gen) continue;
+        if (w->state == SUPW_BACKOFF) { sup_disarm(w); w->state = SUPW_FREE; continue; }
+        sup_drain_one(w);
+    }
+    sup_log(s, "reload done gen=%d", s->gen);
+}
+
+static void sup_check_reload(sup_t *s) {
+    int i;
+    if (!s->reloading) return;
+    for (i = 0; i < SUP_REC; i++) {
+        sup_w *w = &s->w[i];
+        if (w->state != SUPW_FREE && w->gen == s->gen_new && w->state != SUPW_READY) return;
+    }
+    sup_reload_ok(s);
+}
+
+static void sup_chan_msg(chan_t *c, int kind, unsigned id, const void *buf, long n, void *ctx) {
+    sup_w *w = (sup_w *)ctx;
+    const unsigned char *b = (const unsigned char *)buf;
+    (void)c; (void)kind; (void)id;
+    if (n < 1) return;
+    if (b[0] == SUP_OP_READY && w->state == SUPW_START) {
+        w->state = SUPW_READY;
+        sup_log(w->s, "slot=%d gen=%d pid=%d ready", w->slot, w->gen, w->pid);
+        sup_check_reload(w->s);
+    } else if (b[0] == SUP_OP_USER && w->s->cfg.on_msg) {
+        w->s->cfg.on_msg(w->s, w->slot, w->gen, b + 1, n - 1, w->s->cfg.ctx);
+    }
+}
+
+static void sup_chan_close(chan_t *c, int err, void *ctx) {
+    sup_w *w = (sup_w *)ctx;
+    (void)err;
+    if (w->chan == c) { w->chan = 0; (void)chan_close(c); }
+}
+
+static void sup_on_exit(sup_w *w, int code, int sig) {
+    sup_t *s = w->s;
+    long long lived = sup_now() - w->started_ms;
+    int was = w->state;
+    s->exits++;
+    if (w->chan) { (void)chan_close(w->chan); w->chan = 0; }
+    sup_log(s, "slot=%d gen=%d pid=%d exited code=%d sig=%d", w->slot, w->gen, w->pid, code, sig);
+    w->pid = 0;
+    sup_disarm(w);
+    if (was == SUPW_DRAIN || s->stopping || (s->reloading ? w->gen != s->gen_new && w->gen != s->gen : w->gen != s->gen)) {
+        w->state = SUPW_FREE;
+        sup_check_reload(s);   /* the exit may be the last thing a reload was waiting for */
+        sup_check_done(s);
+        return;
+    }
+    if (lived >= s->cfg.stable_ms) w->fails = 0; else w->fails++;
+    {
+        long d = s->cfg.backoff_min_ms;
+        int k;
+        for (k = 1; k < w->fails && d < s->cfg.backoff_max_ms; k++) d *= 2;
+        if (d > s->cfg.backoff_max_ms) d = s->cfg.backoff_max_ms;
+        w->state = SUPW_BACKOFF;
+        sup_arm(w, d);
+        sup_log(s, "slot=%d gen=%d restart in %ld ms", w->slot, w->gen, d);
+    }
+}
+
+static void sup_timer_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    sup_w *w = (sup_w *)ctx;
+    sup_t *s = w->s;
+    (void)L; (void)op;
+    w->tlive = 0;
+    s->nops--;
+    if (res < 0) { if (w->state == SUPW_FREE) memset(&w->top, 0, sizeof w->top); return; }
+    if (w->state == SUPW_BACKOFF) {
+        int fails = w->fails;
+        long long st;
+        w->state = SUPW_FREE;
+        if (s->stopping) { sup_check_done(s); return; }
+        if (sup_spawn(w) < 0) {
+            sup_log(s, "slot=%d gen=%d restart failed", w->slot, w->gen);
+            w->fails = fails + 1;
+            w->state = SUPW_BACKOFF;
+            sup_arm(w, s->cfg.backoff_max_ms);
+            return;
+        }
+        st = w->started_ms;
+        (void)st;
+        w->fails = fails;
+        s->restarts++;
+        sup_log(s, "slot=%d gen=%d pid=%d restarted", w->slot, w->gen, w->pid);
+    } else if (w->state == SUPW_DRAIN && w->pid > 0) {
+        sup_log(s, "slot=%d gen=%d pid=%d kill (drain timeout)", w->slot, w->gen, w->pid);
+        (void)sy_signal(w->pid, 9);   /* SIGKILL */
+    }
+}
+
+static void sup_abort_reload(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    sup_t *s = (sup_t *)ctx;
+    int i;
+    (void)L; (void)op;
+    s->rtimer_live = 0;
+    s->nops--;
+    if (res < 0 || !s->reloading) return;
+    s->reloading = 0;
+    sup_log(s, "reload aborted gen=%d (not ready in %ld ms)", s->gen_new, s->cfg.ready_ms);
+    for (i = 0; i < SUP_REC; i++) {
+        sup_w *w = &s->w[i];
+        if (w->state == SUPW_FREE || w->gen != s->gen_new) continue;
+        if (w->state == SUPW_BACKOFF) { sup_disarm(w); w->state = SUPW_FREE; continue; }
+        w->state = SUPW_DRAIN;
+        if (w->pid > 0) (void)sy_signal(w->pid, 9);
+    }
+}
+
+static void sup_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    sup_t *s = (sup_t *)ctx;
+    int i;
+    (void)L; (void)op;
+    if (res < 0) { s->tick_live = 0; s->nops--; return; }
+    for (i = 0; i < SUP_REC; i++) {
+        sup_w *w = &s->w[i];
+        int ex = 0, code = 0, sig = 0, r;
+        if (w->pid <= 0) continue;
+        r = sy_wait_status(w->pid, 1, &ex, &code, &sig);
+        if (r > 0) sup_on_exit(w, ex ? code : 128 + sig, sig);
+        else if (r == -ECHILD) sup_on_exit(w, 255, 0); /* reaped by someone else: the worker is gone */
+    }
+    if (s->cfg.signals && !s->stopping) {
+        if (sy_sig_taken(15) > 0 || sy_sig_taken(2) > 0) { sup_log(s, "signal: stop"); sup_stop(s); }
+        else if (sy_sig_taken(1) > 0) { sup_log(s, "signal: reload"); (void)sup_reload(s); }
+    }
+}
+
+/* ---- public ---- */
+
+int sup_new(sup_t **out, sy_aio_t *L, const sup_cfg_t *cfg) {
+    sup_t *s;
+    int i, rc;
+    if (!out) return -EINVAL;
+    *out = 0;
+    if (!L || !cfg || !cfg->argv || !cfg->argv[0] || cfg->nworkers < 1 || cfg->nworkers > SUP_MAX_WORKERS ||
+        cfg->nlisten < 0 || cfg->nlisten > SUP_MAX_LISTEN || cfg->backoff_min_ms < 1 ||
+        cfg->backoff_max_ms < cfg->backoff_min_ms)
+        return -EINVAL;
+    s = (sup_t *)calloc(1, sizeof *s);
+    if (!s) return -ENOMEM;
+    s->L = L;
+    s->cfg = *cfg;
+    s->gen = 1;
+    s->gen_next = 1;
+    if (cfg->signals) {
+        (void)sy_sig_watch(15);
+        (void)sy_sig_watch(2);
+        (void)sy_sig_watch(1);
+    }
+    /* the tick comes first: it is what collects workers, so a start that fails half way can still be wound down */
+    rc = sy_aio_timer(L, &s->tick, SUP_TICK_MS, SUP_TICK_MS, sup_tick, s);
+    if (rc < 0) { free(s); return rc; }
+    s->tick_live = 1;
+    s->nops++;
+    *out = s;
+    for (i = 0; i < cfg->nworkers; i++) {
+        rc = sup_start_worker(s, i, 1);
+        if (rc < 0) { (void)sup_stop(s); return rc; }   /* on_done runs once the started workers are gone */
+    }
+    return 0;
+}
+
+int sup_reload(sup_t *s) {
+    int i, started = 0;
+    if (!s) return -EINVAL;
+    if (s->stopping) return -EBADF;
+    if (s->reloading || s->rtimer_live) return -EBUSY;   /* rtimer_live: the last reload's timer is still being cancelled */
+    s->gen_new = ++s->gen_next;   /* never repeats, so workers of an aborted reload cannot be mistaken for the new set */
+    s->reloading = 1;
+    sup_log(s, "reload begin gen=%d", s->gen_new);
+    for (i = 0; i < s->cfg.nworkers; i++)
+        if (sup_start_worker(s, i, s->gen_new) == 0) started++;
+    if (started < s->cfg.nworkers) {
+        /* fewer than asked: the new set cannot serve, keep the old */
+        for (i = 0; i < SUP_REC; i++) {
+            sup_w *w = &s->w[i];
+            if (w->state != SUPW_FREE && w->gen == s->gen_new) { w->state = SUPW_DRAIN; if (w->pid > 0) (void)sy_signal(w->pid, 9); }
+        }
+        s->reloading = 0;
+        sup_log(s, "reload aborted gen=%d (start failed)", s->gen_new);
+        return -EAGAIN;
+    }
+    i = sy_aio_timer(s->L, &s->rtimer, s->cfg.ready_ms, 0, sup_abort_reload, s);
+    if (i < 0) {   /* no time limit possible: do not start a reload that could hang */
+        int k;
+        for (k = 0; k < SUP_REC; k++) {
+            sup_w *w = &s->w[k];
+            if (w->state != SUPW_FREE && w->gen == s->gen_new) { w->state = SUPW_DRAIN; if (w->pid > 0) (void)sy_signal(w->pid, 9); }
+        }
+        s->reloading = 0;
+        sup_log(s, "reload aborted gen=%d (timer failed: %d)", s->gen_new, i);
+        return i;
+    }
+    s->rtimer_live = 1;
+    s->nops++;
+    return 0;
+}
+
+int sup_stop(sup_t *s) {
+    int i;
+    if (!s) return -EINVAL;
+    if (s->stopping && s->done) return 0;
+    if (!s->stopping) sup_log(s, "stop");
+    s->stopping = 1;
+    s->reloading = 0;
+    if (s->rtimer_live) (void)sy_aio_cancel(s->L, &s->rtimer);
+    for (i = 0; i < SUP_REC; i++) {
+        sup_w *w = &s->w[i];
+        if (w->state == SUPW_BACKOFF) { sup_disarm(w); w->state = SUPW_FREE; }
+        else if (w->state == SUPW_START || w->state == SUPW_READY) sup_drain_one(w);
+    }
+    sup_check_done(s);
+    return 0;
+}
+
+int sup_send(sup_t *s, int slot, const void *buf, long n) {
+    int i, sent = 0, rc = -ENOENT;
+    unsigned char *m;
+    if (!s || n < 0 || (n > 0 && !buf)) return -EINVAL;
+    m = (unsigned char *)malloc((size_t)n + 1);
+    if (!m) return -ENOMEM;
+    m[0] = SUP_OP_USER;
+    if (n > 0) memcpy(m + 1, buf, (size_t)n);
+    for (i = 0; i < SUP_REC; i++) {
+        sup_w *w = &s->w[i];
+        if (w->slot != slot || w->gen != s->gen || !w->chan) continue;
+        if (w->state != SUPW_START && w->state != SUPW_READY) continue;
+        rc = chan_post(w->chan, CHAN_MSG, 0, m, n + 1);
+        if (rc == 0) sent++;
+        break;
+    }
+    free(m);
+    return sent ? 0 : rc;
+}
+
+int sup_broadcast(sup_t *s, const void *buf, long n) {
+    int i, sent = 0;
+    if (!s) return -EINVAL;
+    for (i = 0; i < s->cfg.nworkers; i++) if (sup_send(s, i, buf, n) == 0) sent++;
+    return sent;
+}
+
+int sup_info(const sup_t *s, sup_info_t *out) {
+    int i;
+    if (!s || !out) return -EINVAL;
+    memset(out, 0, sizeof *out);
+    out->gen = s->gen;
+    out->nworkers = s->cfg.nworkers;
+    out->restarts = s->restarts;
+    out->exits = s->exits;
+    out->reloading = s->reloading;
+    out->stopping = s->stopping;
+    out->done = s->done;
+    for (i = 0; i < SUP_REC; i++) {
+        const sup_w *w = &s->w[i];
+        if (w->state == SUPW_START) out->starting++;
+        else if (w->state == SUPW_READY) out->ready++;
+        else if (w->state == SUPW_DRAIN) out->draining++;
+        else if (w->state == SUPW_BACKOFF) out->backoff++;
+    }
+    return 0;
+}
+
+/* pid of the live worker in SLOT of the current generation, 0 when none */
+int sup_pid(const sup_t *s, int slot) {
+    int i;
+    if (!s) return -EINVAL;
+    for (i = 0; i < SUP_REC; i++)
+        if (s->w[i].pid > 0 && s->w[i].slot == slot && s->w[i].gen == s->gen && s->w[i].state != SUPW_DRAIN) return s->w[i].pid;
+    return 0;
+}
+
+int sup_free(sup_t *s) {
+    int i;
+    if (!s) return -EINVAL;
+    for (i = 0; i < SUP_REC; i++) if (s->w[i].state != SUPW_FREE || s->w[i].tlive || s->w[i].chan) return -EBUSY;
+    if (s->nops > 0 || s->tick_live || s->rtimer_live) return -EBUSY;
+    free(s);
+    return 0;
+}
+
+/* ---- worker side ---- */
+
+typedef void (*wrk_drain_fn)(sy_aio_t *L, void *ctx);
+typedef void (*wrk_msg_fn)(const void *buf, long n, void *ctx);
+
+typedef struct {
+    int slot, gen, nlisten, drained;
+    int listen_fd[SUP_MAX_LISTEN];
+    chan_t *chan;
+    sy_aio_t *L;
+    wrk_drain_fn on_drain;
+    wrk_msg_fn on_msg;
+    void *ctx;
+} wrk_t;
+
+int wrk_init(wrk_t *w) {
+    const char *e;
+    int i;
+    if (!w) return -EINVAL;
+    memset(w, 0, sizeof *w);
+    e = sy_env("CX_WORKER");
+    if (!e || !*e) return -ENOENT;
+    w->slot = atoi(e);
+    e = sy_env("CX_WORKER_GEN");
+    w->gen = e ? atoi(e) : 0;
+    e = sy_env("CX_WORKER_LISTEN");
+    w->nlisten = e ? atoi(e) : 0;
+    if (w->nlisten < 0 || w->nlisten > SUP_MAX_LISTEN) return -EINVAL;
+    for (i = 0; i < w->nlisten; i++) w->listen_fd[i] = 4 + i;
+    return 0;
+}
+
+static void wrk_drain_now(wrk_t *w) {
+    if (w->drained) return;
+    w->drained = 1;
+    if (w->on_drain) w->on_drain(w->L, w->ctx);
+}
+
+static void wrk_chan_msg(chan_t *c, int kind, unsigned id, const void *buf, long n, void *ctx) {
+    wrk_t *w = (wrk_t *)ctx;
+    const unsigned char *b = (const unsigned char *)buf;
+    (void)c; (void)kind; (void)id;
+    if (n < 1) return;
+    if (b[0] == SUP_OP_DRAIN) wrk_drain_now(w);
+    else if (b[0] == SUP_OP_USER && w->on_msg) w->on_msg(b + 1, n - 1, w->ctx);
+}
+
+static void wrk_chan_close(chan_t *c, int err, void *ctx) {
+    (void)c; (void)err;
+    wrk_drain_now((wrk_t *)ctx);   /* the supervisor is gone: nobody will tell us, so stop */
+}
+
+int wrk_attach(wrk_t *w, sy_aio_t *L, wrk_drain_fn on_drain, wrk_msg_fn on_msg, void *ctx) {
+    int rc;
+    if (!w || !L) return -EINVAL;
+    rc = chan_open(&w->chan, 3, 1 << 20);
+    if (rc < 0) return rc;
+    w->L = L;
+    w->on_drain = on_drain;
+    w->on_msg = on_msg;
+    w->ctx = ctx;
+    rc = chan_attach(L, w->chan, wrk_chan_msg, wrk_chan_close, w);
+    if (rc < 0) { (void)chan_close(w->chan); w->chan = 0; }
+    return rc;
+}
+
+int wrk_ready(wrk_t *w) {
+    unsigned char op = SUP_OP_READY;
+    if (!w || !w->chan) return -EINVAL;
+    return chan_post(w->chan, CHAN_MSG, 0, &op, 1);
+}
+
+int wrk_send(wrk_t *w, const void *buf, long n) {
+    unsigned char *m;
+    int rc;
+    if (!w || !w->chan || n < 0 || (n > 0 && !buf)) return -EINVAL;
+    m = (unsigned char *)malloc((size_t)n + 1);
+    if (!m) return -ENOMEM;
+    m[0] = SUP_OP_USER;
+    if (n > 0) memcpy(m + 1, buf, (size_t)n);
+    rc = chan_post(w->chan, CHAN_MSG, 0, m, n + 1);
+    free(m);
+    return rc;
+}
