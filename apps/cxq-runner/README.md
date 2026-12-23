@@ -149,6 +149,17 @@ listen on an address the guest can reach (the NAT host, 192.168.64.1, or all int
 the guest connect to exactly that address and port: `cxq-runner pf-anchor --guest-proxy URL` prints the anchor with one more
 rule (3b) for it. Without the option nothing changes.
 
+Over virtio-vsock, with no network path and no firewall rule: `--guest-proxy-vsock A.B.C.D:PORT` (for the owner's proxies
+on the M4 that listen on 127.0.0.1 only, e.g. `127.0.0.1:8888`). The guest agent starts a relay (`guest/cxqvrelay.cx`):
+it listens on the guest's 127.0.0.1:3128 (`cxq.proxy=http://127.0.0.1:3128` is what the runner and the job's tools
+use) and on a vsock port (`cxq.relay=7710`). Virtualization.framework only lets the host open vsock connections, so
+`cxemu macos run ... --vsock-proxy A.B.C.D:PORT [--vsock-proxy-port 7710]` keeps four idle connections open to that port;
+a program in the guest connecting to 3128 takes one, the agent writes `G` on it, and cxemu opens one TCP connection to
+the given address and pipes both ways, then dials a replacement. The guest reaches that one host address and nothing
+else; nothing listens on the host's network. The guest agent runs the same curl proof as for `--guest-proxy` before the
+runner starts. `check-cxq-vrelay.cx` tests the relay core over loopback TCP on Unix hosts; the macOS parts (AF_VSOCK
+listen in the guest, `vz_vsock` on the host) are proven by the first canary job.
+
 ## Per-job disks
 
 `disk` and `rw-*` images are copied next to the golden image (same filesystem, so a clone works),
