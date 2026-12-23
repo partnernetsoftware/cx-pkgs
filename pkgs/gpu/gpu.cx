@@ -5,6 +5,8 @@
 #pragma cx use gpu.mtl
 #pragma cx use gpu.hlsl
 #pragma cx use gpu.d3d
+#pragma cx use gpu.kern
+#pragma cx use gpu.ksl
 /* pkgs/gpu/gpu.cx -- one set of calls over the three GPU backends, with the CPU as the fallback.
  *
  * gg_open looks for a device in a fixed order: Metal (macOS), Direct3D 12 (Windows), Vulkan
@@ -28,7 +30,14 @@
  *   gg_finish(&c, &j, out)                      wait, copy `count` elements out, release the job
  *   gg_close(&c)
  *
- * The formula is the postfix program of gpu.spv (sp_op). Results are 0 or -errno; the device's
+ * Kernels (gpu.kern: several typed buffers, parameters, branches and loops) go through
+ *   gg_kern_submit(&c, &kern, &args, &j)        start the kernel over args.count indexes
+ *   gg_kern_finish(&c, &j)                      wait; the writable buffers of args hold the result
+ * with gg_poll and gg_wait in between. The kernel and its arguments must stay valid until the
+ * job is finished. Metal and Direct3D 12 run kernels on the device; a Vulkan context runs them
+ * on the CPU for now (no SPIR-V writer for kernels yet): gg_kern_on_device says which.
+ *
+ * The formula of gg_submit is the postfix program of gpu.spv (sp_op). Results are 0 or -errno; the device's
  * own error text, if any, is at gg_error. One context serves one thread. */
 
 enum { GG_CPU = 0, GG_VULKAN = 1, GG_METAL = 2, GG_D3D12 = 3 };
@@ -51,6 +60,9 @@ typedef struct gg_job {
     gm_job mtl;
     gd_job d3d;
     unsigned int *cpu;              /* GG_CPU: the finished result */
+    const gk_kern *kern;            /* a kernel job */
+    gk_args *args;
+    int kern_dev;                   /* the kernel job is on the device */
 } gg_job;
 
 static void gg_seterr(gg_ctx *c, const char *t) {
@@ -204,6 +216,7 @@ int gg_submit(gg_ctx *c, const sp_op *ops, int n, const unsigned int *data, unsi
 
 int gg_poll(gg_ctx *c, gg_job *j) {
     if (!c || !c->open || !j || !j->live) return -EINVAL;
+    if (j->kern && !j->kern_dev) return 1;
     if (c->backend == GG_VULKAN) return gv_poll(&c->vk, &j->vk);
     if (c->backend == GG_METAL) return gm_poll(&c->mtl, &j->mtl);
     if (c->backend == GG_D3D12) return gd_poll(&c->d3d, &j->d3d);
@@ -212,6 +225,7 @@ int gg_poll(gg_ctx *c, gg_job *j) {
 
 int gg_wait(gg_ctx *c, gg_job *j, long timeout_ns) {
     if (!c || !c->open || !j || !j->live || timeout_ns < 0) return -EINVAL;
+    if (j->kern && !j->kern_dev) return 0;
     if (c->backend == GG_VULKAN) return gv_wait(&c->vk, &j->vk, timeout_ns);
     if (c->backend == GG_METAL) return gm_wait(&c->mtl, &j->mtl, timeout_ns);
     if (c->backend == GG_D3D12) return gd_wait(&c->d3d, &j->d3d, timeout_ns);
@@ -221,7 +235,7 @@ int gg_wait(gg_ctx *c, gg_job *j, long timeout_ns) {
 int gg_finish(gg_ctx *c, gg_job *j, unsigned int *out) {
     long nbytes;
     int r;
-    if (!c || !c->open || !j || !j->live || !out) return -EINVAL;
+    if (!c || !c->open || !j || !j->live || !out || j->kern) return -EINVAL;
     nbytes = (long)j->count * 4;
     if (c->backend == GG_VULKAN) r = gv_finish(&c->vk, &j->vk, out, nbytes);
     else if (c->backend == GG_METAL) r = gm_finish(&c->mtl, &j->mtl, out, nbytes);
@@ -230,6 +244,78 @@ int gg_finish(gg_ctx *c, gg_job *j, unsigned int *out) {
         memcpy(out, j->cpu, (size_t)nbytes);
         free(j->cpu);
         r = 0;
+    }
+    memset(j, 0, sizeof(*j));
+    return r;
+}
+
+/* ---- kernels ---- */
+
+/* 1 when this context runs kernels on its device, 0 when on the CPU */
+int gg_kern_on_device(const gg_ctx *c) {
+    if (!c || !c->open) return -EINVAL;
+    return c->backend == GG_METAL || c->backend == GG_D3D12;
+}
+
+static int gg_kern_dev(gg_ctx *c, gg_job *j, const gk_kern *k, gk_args *g) {
+    unsigned int block[KS_BLOCK_WORDS];
+    long nbytes[GK_MAX_BUF];
+    char *t;
+    long len;
+    int r, b;
+    t = (char *)malloc(65536);
+    if (!t) return -ENOMEM;
+    for (b = 0; b < GK_MAX_BUF; b = b + 1) nbytes[b] = b < k->nbuf ? (long)g->len[b] * 4 : 0;
+    ks_block(g, block);
+    len = 0;
+    if (c->backend == GG_METAL) {
+        r = ks_msl(k, t, 65536, &len);
+        if (r == 0) {
+            r = gm_submit_n(&c->mtl, t, g->buf, nbytes, k->nbuf, block, (long)sizeof(block), GK_MAX_BUF, g->count, &j->mtl);
+            if (r != 0) gg_seterr(c, gm_error(&c->mtl));
+        }
+    } else {
+        r = ks_hlsl(k, t, 65536, &len);
+        if (r == 0) {
+            r = gd_submit_n(&c->d3d, t, g->buf, nbytes, k->nbuf, block, g->count, &j->d3d);
+            if (r != 0) gg_seterr(c, gd_error(&c->d3d));
+        }
+    }
+    free(t);
+    return r;
+}
+
+int gg_kern_submit(gg_ctx *c, const gk_kern *k, gk_args *g, gg_job *j) {
+    int r, b;
+    if (!c || !c->open || !k || !g || !j || k->err || k->depth != 0 || k->n == 0 || g->count == 0) return -EINVAL;
+    for (b = 0; b < k->nbuf; b = b + 1) {
+        if ((!g->buf[b] && g->len[b] != 0) || g->len[b] > 0x10000000U) return -EINVAL;
+    }
+    memset(j, 0, sizeof(*j));
+    c->err[0] = 0;
+    j->kern = k;
+    j->args = g;
+    if (gg_kern_on_device(c) == 1) {
+        r = gg_kern_dev(c, j, k, g);
+        if (r != 0) { memset(j, 0, sizeof(*j)); return r; }
+        j->kern_dev = 1;
+    }
+    j->live = 1;
+    return 0;
+}
+
+int gg_kern_finish(gg_ctx *c, gg_job *j) {
+    void *out[GK_MAX_BUF];
+    int r, b;
+    if (!c || !c->open || !j || !j->live || !j->kern) return -EINVAL;
+    if (!j->kern_dev) {
+        r = gk_eval(j->kern, j->args);
+    } else {
+        for (b = 0; b < GK_MAX_BUF; b = b + 1) {
+            out[b] = (b < j->kern->nbuf && (j->kern->buf_access[b] & GK_WRITE)) ? j->args->buf[b] : 0;
+        }
+        if (c->backend == GG_METAL) r = gm_finish_n(&c->mtl, &j->mtl, out);
+        else r = gd_finish_n(&c->d3d, &j->d3d, out);
     }
     memset(j, 0, sizeof(*j));
     return r;
