@@ -43,7 +43,7 @@ The yardstick is the list of checks that pass on the native Windows CI job for t
 
 | Layer | What | State |
 |---|---|---|
-| 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, unhandled filter), processes, jobs, handles | working |
+| 1 loader and kernel services | PE32+ mapping, relocations, imports, TEB/PEB, the Windows x64 calling convention, faults as Windows exceptions (vectored handlers, the handlers of the frames on the stack, unhandled filter), stack unwinding over the program's unwind tables, processes, jobs, handles | working |
 | 2 environment | the system DLL functions written in cx (289 so far: kernel32, UCRT, ws2_32, parts of ntdll and advapi32, random numbers); drive C: as an environment directory with mounts; case-insensitive names; built-in `cmd.exe`; placeholders for host tools | working for the console programs cx builds; grows by the unimplemented list |
 | 3 desktop | windows, drawing and input: user32 and gdi32 written in cx, drawn into a desktop picture that a viewer or the computer-use tools read, with input from a pipe | first slice working (see Desktop): windows, child windows, message loop, timers, painting with solid pens and brushes, font files drawn by pkgs/font and one built-in face, the controls and dialogs listed under Desktop, message boxes, memory contexts with bitmaps |
 
@@ -64,7 +64,7 @@ Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use
 host's variables must not leak into what runs inside (an agent's sandbox). `--env host` is the
 default described above. A library user calls `w3_mount`, `w3_env_mode` and `w3_env_put`.
 
-`cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `mklink`, `cd`,
+`cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `copy`, `del`, `mkdir`, `dir /b`, `ver`, `mklink`, `cd`,
 `ping` as a delay, and starting programs).
 
 `where.exe` and `ping.exe` of `System32` are built in too, as programs a script can start by name
@@ -106,9 +106,11 @@ Only the five root keys exist at first: nothing of a real Windows installation i
 and a program that needs a key it did not create gets "not found". The usual calls are there
 in both forms (open, create, close, query, set, delete value, delete key and tree, enumerate
 keys and values, key information, `RegGetValue`); names compare without case. Not there, each
-ending the run by name when used: access rights and security on keys, the 32-bit view
-(`KEY_WOW64_32KEY`), expansion of `REG_EXPAND_SZ` in `RegGetValue`, change notices, hive files,
-transactions. Byte-string calls take and give UTF-8.
+ending the run by name when used: access rights and security on keys, expansion of `REG_EXPAND_SZ` in `RegGetValue`, change notices, hive files,
+transactions. Byte-string calls take and give UTF-8. The 32-bit view (`KEY_WOW64_32KEY`)
+reads and writes `HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node` in place of
+`HKEY_LOCAL_MACHINE\SOFTWARE`; the keys that Windows shares between the two views are not told
+apart.
 
 ## Desktop
 
@@ -227,9 +229,15 @@ What differs from Windows on purpose or for now:
   italic and underline are not made up for a face that lacks them. `GetGlyphOutline` gives
   metrics, a 1-bit bitmap or coverage in 5, 17 or 65 levels with the identity matrix; the
   outline formats end the run by name. `GetFontData` reads a table or the whole file.
-- With no font file, and for a font asked for without a family or a fixed pitch, and in every
-  built-in control, menu and caption, text is drawn in one built-in 5x7 face ("System") at whole
-  multiples; a character outside ASCII is drawn as a box. That face has no outlines, as a
+- Buttons, check boxes, radio buttons, group boxes and static text draw their labels in the font
+  the program gave them with `WM_SETFONT`, or else in a proportional face of the environment
+  ("Segoe UI", "Tahoma", "MS Shell Dlg", "MS Sans Serif", "DejaVu Sans", "Liberation Sans",
+  "Arial", or the first proportional one found) at 12 pixels. An `&` marks the mnemonic letter,
+  which is underlined (`&&` is one `&`; `SS_NOPREFIX` text is drawn as it is). Pressing Alt with
+  that letter in a dialog does nothing yet.
+- With no font file, and for a font asked for without a family or a fixed pitch, and in edit
+  fields, list boxes, combo boxes, menus and captions, text is drawn in one built-in 5x7 face
+  ("System") at whole multiples; a character outside ASCII is drawn as a box. That face has no outlines, as a
   Windows raster font has none. A host directory of fonts can be mounted:
   `--mount 'C:\Windows\Fonts=/usr/share/fonts/truetype/dejavu'`.
 - `StretchDIBits` and `SetDIBitsToDevice` copy 32-bit pixels one to one; stretching, a band of
@@ -238,6 +246,20 @@ What differs from Windows on purpose or for now:
 - `WM_SIZE` and `WM_MOVE` of a top-level window arrive when it is first shown; there are no
   `WM_NCCALCSIZE`, `WM_GETMINMAXINFO`, `WM_WINDOWPOSCHANGED`, `WM_NCHITTEST` or `WM_SETCURSOR`
   messages. The pointer and icons are not drawn (a viewer draws the pointer).
+- `msctls_progress32` (after `InitCommonControls`) is a horizontal bar with a position, a range
+  and a step; the vertical and marquee styles and its other messages end the run by name. No
+  other common control is here.
+- `SendMessage` to a window of another thread waits until that thread next looks for messages
+  (`GetMessage`, `PeekMessage`, or its own wait inside a `SendMessage`), which then calls the
+  window procedure. `SendMessageA` with text for a window of another thread, `SendMessageTimeout`
+  and `SendNotifyMessage` end the run by name.
+- `GetOpenFileName` and `GetSaveFileName` (comdlg32) show a small window with a name field, OK
+  and Cancel: there is no list of folders and files to browse, and the filter list is not shown.
+  Whoever drives the desktop types a path, relative to the current directory or to
+  `lpstrInitialDir`. `OFN_FILEMUSTEXIST` and `OFN_PATHMUSTEXIST` ask again after a message box,
+  `OFN_OVERWRITEPROMPT` asks before an existing file is taken, and a name without an extension
+  gets all of `lpstrDefExt` (a leading dot in it is dropped). A hook, a template or multiple
+  selection, and the colour, font and print dialogs, end the run by name.
 - `MessageBox` with no `--input` writes its caption and text to stderr and ends the run with
   exit 125: nobody could press its button. A message loop that nothing can feed (no input, no
   timer, no second thread) ends the same way instead of waiting for ever.
@@ -358,6 +380,73 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - `GetThreadPriority` reads back what `SetThreadPriority` stored; the host's scheduling does not
   change. `GetThreadTimes` answers for the calling thread only; another thread ends the run by
   name. Memory figures (`GlobalMemoryStatus(Ex)`) are the host's.
+- `QueueUserWorkItem` runs its function on a new thread at once; there is no pool.
+  `GetQueuedCompletionStatusEx` waits for the first packet and takes what else is queued; its
+  alertable flag is not used. `NtQueryInformationFile` knows the mode, access, alignment,
+  position and standard classes; another class ends the run by name.
+- `SetErrorMode` remembers its value; no dialog is ever shown. Power notifications register and
+  never arrive. `getsockopt(SO_PROTOCOL_INFO)` describes one base provider per socket kind,
+  with handles a program may use as files. `CoCreateInstance` answers "class not registered"
+  for Visual Studio's setup class; any other class it does not have ends the run by name.
+- An I/O completion port gets a packet for each overlapped `ReadFile`, `WriteFile` and
+  `ConnectNamedPipe` on a handle tied to it, whether it finished at once or later, and for
+  `PostQueuedCompletionStatus`. Sockets, `GetQueuedCompletionStatusEx` and
+  `SetFileCompletionNotificationModes` are not there; a port holds 256 packets.
+- A heap block knows the size that was asked for (`HeapSize`). `HeapFree`, `HeapReAlloc` and
+  `HeapSize` on memory that `HeapAlloc` did not give end the run by name; `HeapValidate`
+  answers 1 without looking.
+- `VerifyVersionInfo` compares with Windows 10 22H2 (10.0.19045), no service pack, a
+  workstation; a suite mask ends the run by name. `GetProcAddress` answers NULL for
+  `FlsGetValue2`, which came with Windows 11 24H2.
+- `CompareStringW` and `CompareStringEx` compare without case first and, when only case differs
+  and case counts, put the lower-case letter first, as the word sort does for plain letters.
+  Accents, punctuation weights and the rules of a language are not there; other flags end the
+  run by name. One locale exists: English (United States).
+- `SetStdHandle` changes what `GetStdHandle` gives in this process; a child started without
+  `STARTF_USESTDHANDLES` still gets the handles this process started with.
+- `GetFileInformationByHandleEx` with `FileNameInfo` gives a file's path without its drive and a
+  pipe's name; for a terminal or a socket it fails with error 87, which has not been compared
+  with a Windows machine.
+- The PEB's process parameters hold the standard handles, the image path and the command line;
+  their other fields are zero. `GetSystemTimes` gives the host's processor times.
+- The built-in `cmd`: `copy` takes one file to a name or into a directory, `del` one file per
+  name, `dir` only with `/b`; wildcards in `copy` and `del`, and the full `dir` listing, end the
+  run by name. `ver` prints `Microsoft Windows [Version 10.0.19045.0]`.
+
+## Exceptions and unwinding
+
+An exception goes to the vectored handlers, then to the language handler of each frame on the
+stack from the place it was raised outwards, then to the unhandled filter. Frames are found
+and undone with the program's own tables (the exception directory of each image, tables added
+with `RtlAddFunctionTable`), read as the x64 exception-handling documentation describes them:
+unwind codes, a frame register, chained information, an address inside a prologue or an
+epilogue. `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlUnwindEx`,
+`RtlUnwind`, `RtlRestoreContext`, `RaiseException` and `__C_specific_handler` are there, so
+`__try` / `__except` / `__finally` work, and so do the C++ exceptions of programs that carry
+their own runtime: GCC's (mingw-w64, through `RaiseException` and `RtlUnwindEx`) and Visual
+C++'s when linked statically (its catch blocks run from the consolidation callback of the
+context restore). A fault in the program's code (access violation, division by zero, illegal
+instruction, breakpoint) is dispatched the same way, on the faulting thread's own stack.
+
+The stack is treated as Windows has it with the system's frames left out: where a handler
+raises or unwinds in its turn, the walk goes on under the call that ran the handler (a nested
+exception, an unwind that collides with one in progress, a throw from a catch block).
+
+- An exception cannot cross a callback out of a function here (a window procedure, a thread's
+  first function, a `qsort` comparison): the search ends there as unhandled, and an unwind that
+  would have to cross it ends the run by name.
+- A fault inside a function of cx-win32 itself (a bad pointer passed to a system call) goes to
+  the vectored handlers and the unhandled filter only; Windows would show it to the frames of
+  the caller.
+- A stack that runs out is not turned into an exception for the frames.
+- `longjmp` does not unwind (see The C runtime). `RtlInstallFunctionTableCallback` and
+  `RtlAddGrowableFunctionTable` are not there.
+- The context a handler gets for `RaiseException` is the caller's: the registers a function
+  keeps and the stack pointer are exact, the others are zero.
+- `_CxxThrowException` raises the exception, but the handlers of Visual C++'s runtime DLLs
+  (`__CxxFrameHandler3` / `4`) are not written yet: a program that uses `vcruntime140.dll` ends
+  by that name at its first throw.
+- `DebugBreak` raises a breakpoint exception; nothing here is a debugger.
 
 ## Programs not built by cx
 
@@ -377,6 +466,12 @@ What was tried, and what each still needs (December 2026):
 | tcc 0.9.27 built with mingw-w64 | compiles its own runtime library, compiles and links programs, `-run` compiles and runs in memory; programs it links run here | its default image base (see the first known difference above) |
 | PuTTY 0.81 command-line tools built with mingw-w64 (`plink`, `pscp`, `psftp`) against an OpenSSH server on the loopback | `plink` runs commands with their output, standard error and exit code, echoes 3 MB through `cat` unchanged and downloads 20 MB; `pscp` uploads and downloads in both its SCP and SFTP forms and lists directories; `psftp` runs a batch file (`cd`, `ls`, `get`, `put`, `mkdir`, `rename`). Where they could be compared, the results are those of the native Linux build of the same release | serial lines (`SetCommState` and its relatives), GSSAPI (the environment has no security package), Pageant by window message (see `FindWindow` below). `puttygen` is a window program that needs `comdlg32.dll`, which is not here |
 | jq 1.7.1 built with mingw-w64 (no oniguruma) | its own test files give the native Linux build's counts: `jq.test` 472 of 472, `man.test` 222 of 224, `base64.test` 7 of 7, `manonig.test` 1 of 23; `optional.test` 2 of 3, the third uses `%e`, which msvcrt's `strftime` does not have (the test file says so) | the Bessel functions (`_j0`, `_j1`, `_jn`, `_y0`, `_y1`, `_yn`) |
+| PuTTY 0.81 `puttygen.exe` (the graphical key generator) driven through `--desktop` and `--input` | the window and its controls draw; Generate makes a 2048-bit RSA key from pointer movement; Save private key and Save public key write files that the native `puttygen` reads with the same fingerprint; Load reads the key back. Its menus and the other key types were not exercised |
+| ninja 1.11.1 (`ninja.exe` from the PyPI wheel for win_amd64: Visual C++, static C runtime) | builds through its I/O completion port: a project of 30 C files compiled by the Windows `tcc.exe` with `deps = gcc`, 4 jobs; an unchanged tree is "no work to do"; a changed header rebuilds exactly its 10 dependents; `-t clean`, `-t deps`, `-t targets`, `-n`; a failing command gives exit 1 with its output. The job server and the smart terminal status line were not exercised |
+| ruff 0.8.4 (`ruff.exe` from the PyPI wheel for win_amd64: Rust for the MSVC target, 27 MB) | `check --select ALL` over 495 Python files prints 62,332 findings in about 0.5 s; the native Linux ruff of the same version prints the same lines plus two of a rule that looks at the executable bit, which this Windows build does not report. `format --diff` works |
+| C++ and SEH test programs: mingw-w64 g++ (static libstdc++), clang for the MSVC target with `__try` | throw and catch through several frames with destructors, rethrow, a throw inside a catch block, `std::out_of_range` from the library, 20,000 throws in a loop; an uncaught exception ends with libstdc++'s "terminate called" text; `__except` filters with all three answers, `__finally`, `__leave`, an access violation and a division by zero caught where they happen | checked against what the sources say they print, not against a Windows machine |
+| cmake 3.31.2 (`cmake.exe` from the PyPI wheel: Visual C++, static runtime, libuv) | `--version`, `--help`, `-P` scripts (`string(JSON)` with its errors, which are C++ exceptions inside cmake; `math`, `list`, regular expressions, hashes, `file(WRITE/READ/GLOB)`), `-E echo`, `-E md5sum` equal to the host's | `execute_process` does not start a child yet (libuv asks for job object limits that are not there); `-E tar` needs `GetUserDefaultLocaleName` |
+| clang-format 19.1.5 (PyPI wheel: Visual C++ with the runtime DLLs) | does not start: it needs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` (the C++ library and C++ exceptions), which are not written here |
 
 ## The C runtime
 
@@ -420,8 +515,17 @@ name. `SetPriorityClass` keeps the class for `GetPriorityClass` and changes no s
   becomes CR LF, bytes are not converted), which is how jq writes UTF-8 to a pipe or a file;
   this was taken from that program's documented behaviour and has not been compared with a
   Windows machine here. `_O_WTEXT`, `_O_U16TEXT`, and any of the three under the UCRT, end the
-  run by name. Wide-character output functions (`wprintf`, `fputws`), the Bessel functions,
-  `HeapSize` and `__C_specific_handler` are not here and end the run by name.
+  run by name. The Bessel functions, `HeapSize` and `__C_specific_handler` are not here and end
+  the run by name.
+- Wide formatted output (`wprintf`, `fwprintf`, `swprintf`, `_snwprintf`, their `v` forms, and
+  the UCRT's `__stdio_common_vfwprintf` / `__stdio_common_vswprintf`) uses the same engine: in a
+  wide function `%s` and `%c` take wide arguments and `%S` and `%C` bytes; the UCRT does that
+  only when its option bit 4 is passed (the default of its headers) and otherwise reads `%s` as
+  bytes. `msvcrt.dll`'s `swprintf` takes no count. A wide function writes UTF-8 to its stream,
+  where Windows would write the ANSI code page, and `%n` counts bytes. `fputws`, `fputwc`,
+  `putwchar` and `_putws` are here; the wide input functions and the `_s` forms are not.
+- `strftime` checks a field of the date only when a conversion reads it, so a date whose
+  `tm_yday` was left at -1 formats unless `%j`, `%U` or `%W` is asked for.
 
 ## The cx release probe
 
