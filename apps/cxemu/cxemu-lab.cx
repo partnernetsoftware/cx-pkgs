@@ -1,0 +1,542 @@
+/* apps/cxemu/cxemu-lab.cx -- the app lab: run an app in a clean cxemu guest, driven like a person.
+ *
+ *   cxemu-lab --cxemu CXEMU --kernel BZIMAGE --disk BASE.img [--app SRC[:DEST]]... [--run CMD]
+ *             [--out DIR] [--keep] [--mem MIB] [--fb WxH] [--no-desktop] [--append ARGS]
+ *             [--wait-ms N] [--net SPEC | --host-net]
+ *   cxemu-lab --cxemu CXEMU --restore SNAPSHOT-DIR [same --app/--run/--out/--net options]
+ *
+ * --host-net is --net user,hostloop: the guest reaches the host's 127.0.0.1 at 10.0.2.2, so a test
+ * web server or a SOCKS5 hop that listens on the host's loopback is reachable from the guest and
+ * can be stopped and started from the host while the guest runs. --restore starts a fork of a
+ * snapshot (the MCP `snapshot` tool writes one): same memory and screen, a copy-on-write disk
+ * thrown away at the end, so every scenario starts from the same clean state in seconds.
+ *
+ * What it does, in order:
+ *   1. a throwaway copy of BASE.img (sparse; BASE.img is never written),
+ *   2. boots it with `CXEMU mcp` and waits for the guest agent,
+ *   3. copies every --app SRC into the guest (default DEST /opt/app/<basename>, mode 0755),
+ *   4. with --run CMD: runs `sh -c CMD` in the guest, prints its output, and ends,
+ *      otherwise: hands the MCP session to the caller (this program's standard input and
+ *      output are the computer-use MCP of the guest: screenshot, click, type, a11y_*, exec ...
+ *      see apps/cxemu/COMPUTER-USE.md) until standard input closes,
+ *   5. saves OUT/final.png (the last screen) and OUT/serial.log, and deletes the throwaway disk
+ *      (--keep leaves it, its path is printed).
+ *
+ * The guest is the desktop profile by default (Xorg + AT-SPI + the agent, 1024x768, 2 GiB, the
+ * image that vm-kvm.yml builds for "kvm desktop A1"); --no-desktop starts a console-only guest.
+ * The lab prints `lab: ...` lines on standard error, never on standard output (which is the MCP
+ * stream in the interactive mode). Exit 0 when setup succeeded and --run's command exited 0 (else its exit status).
+ */
+#pragma cx use sys.proc
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.sysinfo
+#pragma cx use sys.time
+#pragma cx use json.json
+#pragma cx use crypto.b64
+
+static sy_child_t lb_c;
+static char *lb_buf; /* heap: a 32 MiB static array is over the bss limit of some targets */
+#define LB_BUFCAP (32 << 20)
+static long lb_n;
+static long lb_next = 1000000;
+
+#define LB_CHUNK (384 * 1024)
+#define LB_MAXAPP 16
+
+static void lb_log(const char *fmt, const char *a, const char *b) {
+    fprintf(stderr, "lab: ");
+    fprintf(stderr, fmt, a ? a : "", b ? b : "");
+    fprintf(stderr, "\n");
+}
+
+static void lb_send(const char *s) {
+    sy_write_all(lb_c.in_fd, s, (long)strlen(s));
+    sy_write_all(lb_c.in_fd, "\n", 1);
+}
+
+/* the reply with this id, or 0 after MS; other lines are dropped (setup phase only) */
+static js_val *lb_wait(long id, long ms) {
+    int64_t end = sy_mono_ns() + (int64_t)ms * 1000000;
+    for (;;) {
+        long j, start = 0;
+        js_val *hit = 0;
+        for (j = 0; j < lb_n; j++) {
+            if (lb_buf[j] != '\n') continue;
+            if (!hit) {
+                char err[64];
+                js_val *v = js_parse(lb_buf + start, j - start, err, sizeof err);
+                if (v && js_get(v, "id") && (long)js_num(js_get(v, "id")) == id) hit = v;
+                else if (v) js_free(v);
+            }
+            start = j + 1;
+            if (hit) break;
+        }
+        if (start > 0) {
+            memmove(lb_buf, lb_buf + start, (size_t)(lb_n - start));
+            lb_n -= start;
+        }
+        if (hit) return hit;
+        if (sy_mono_ns() >= end) return 0;
+        if (sy_readable(lb_c.out_fd, 100) > 0) {
+            long k;
+            if (lb_n >= LB_BUFCAP) return 0;
+            k = sy_read(lb_c.out_fd, lb_buf + lb_n, LB_BUFCAP - lb_n);
+            if (k <= 0) return 0;
+            lb_n += k;
+        }
+    }
+}
+
+/* tools/call NAME ARGS; the reply (caller frees), its first text in *TEXT (malloc'd or 0), isError in *ERR */
+static js_val *lb_call(const char *name, const char *args, long ms, char **text, int *err) {
+    long n = (long)strlen(args) + (long)strlen(name) + 160, id = ++lb_next;
+    char *req = (char *)malloc((size_t)n);
+    js_val *v, *r;
+    const char *t;
+    *text = 0;
+    *err = 1;
+    if (!req) return 0;
+    snprintf(req, (size_t)n, "{\"jsonrpc\":\"2.0\",\"id\":%ld,\"method\":\"tools/call\",\"params\":{\"name\":\"%s\",\"arguments\":%s}}", id, name, args);
+    lb_send(req);
+    free(req);
+    v = lb_wait(id, ms);
+    if (!v) return 0;
+    r = js_get(v, "result");
+    *err = js_bool(js_get(r, "isError"));
+    t = js_str(js_get(js_at(js_get(r, "content"), 0), "text"));
+    if (t) *text = strdup(t);
+    return v;
+}
+
+/* a JSON string literal of S into OUT (cap bytes); the length, or -1 */
+static long lb_jstr(const char *s, char *out, long cap) {
+    long o = 0;
+    if (o + 1 >= cap) return -1;
+    out[o++] = '"';
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (o + 8 >= cap) return -1;
+        if (c == '"' || c == '\\') {
+            out[o++] = '\\';
+            out[o++] = (char)c;
+        } else if (c < 0x20) {
+            o += snprintf(out + o, (size_t)(cap - o), "\\u%04x", c);
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    out[o++] = '"';
+    out[o] = 0;
+    return o;
+}
+
+static unsigned char *lb_slurp(const char *path, long *n) {
+    sy_stat_t st;
+    unsigned char *b;
+    long got = 0;
+    int fd;
+    if (sy_stat(path, &st) < 0 || st.size < 0) return 0;
+    fd = sy_open(path, O_RDONLY, 0);
+    if (fd < 0) return 0;
+    b = (unsigned char *)malloc((size_t)st.size + 1);
+    if (!b) {
+        sy_close(fd);
+        return 0;
+    }
+    while (got < st.size) {
+        long k = sy_read(fd, b + got, st.size - got);
+        if (k <= 0) break;
+        got += k;
+    }
+    sy_close(fd);
+    if (got != st.size) {
+        free(b);
+        return 0;
+    }
+    *n = got;
+    return b;
+}
+
+static const char *lb_base(const char *p) {
+    const char *s = strrchr(p, '/');
+    const char *w = strrchr(p, '\\');
+    if (w && (!s || w > s)) s = w;
+    return s ? s + 1 : p;
+}
+
+/* write BYTES to the guest file DEST (mode 0755 for apps) in parts that the agent channel carries */
+static int lb_put(const unsigned char *b, long n, const char *dest, long mode) {
+    char jd[1200], part[1300];
+    long off = 0, np = 0;
+    char *args, *enc;
+    long cap = LB_CHUNK / 3 * 4 + 2200;
+    int ok = 1;
+    if (lb_jstr(dest, jd, sizeof jd) < 0) return 0;
+    args = (char *)malloc((size_t)cap);
+    enc = (char *)malloc((size_t)(LB_CHUNK / 3 * 4 + 8));
+    if (!args || !enc) {
+        free(args);
+        free(enc);
+        return 0;
+    }
+    if (n <= LB_CHUNK) {
+        char *t;
+        int err;
+        js_val *v;
+        long k = cs_b64_encode(b, n, enc, LB_CHUNK / 3 * 4 + 8);
+        if (k < 0) ok = 0;
+        else {
+            snprintf(args, (size_t)cap, "{\"path\":%s,\"base64\":\"%s\",\"mode\":%ld}", jd, enc, mode);
+            v = lb_call("write_file", args, 60000, &t, &err);
+            ok = v && !err;
+            if (!ok) lb_log("write_file %s failed: %s", dest, t ? t : "no answer");
+            if (v) js_free(v);
+            free(t);
+        }
+    } else {
+        /* big file: parts DEST.partN, then one cat */
+        char cmd[2600], jc[2900];
+        char *t;
+        int err;
+        js_val *v;
+        while (ok && off < n) {
+            long m = n - off < LB_CHUNK ? n - off : LB_CHUNK;
+            long k = cs_b64_encode(b + off, m, enc, LB_CHUNK / 3 * 4 + 8);
+            char pp[1300];
+            if (k < 0) {
+                ok = 0;
+                break;
+            }
+            snprintf(part, sizeof part, "%s.part%ld", dest, np);
+            if (lb_jstr(part, pp, sizeof pp) < 0) {
+                ok = 0;
+                break;
+            }
+            snprintf(args, (size_t)cap, "{\"path\":%s,\"base64\":\"%s\",\"mode\":420}", pp, enc);
+            v = lb_call("write_file", args, 60000, &t, &err);
+            ok = v && !err;
+            if (!ok) lb_log("write_file %s failed: %s", part, t ? t : "no answer");
+            if (v) js_free(v);
+            free(t);
+            off += m;
+            np++;
+        }
+        if (ok) {
+            snprintf(cmd, sizeof cmd, "i=0; : > '%s'; while [ -f '%s.part'$i ]; do cat '%s.part'$i >> '%s'; rm -f '%s.part'$i; i=$((i+1)); done; chmod %lo '%s'",
+                     dest, dest, dest, dest, dest, mode, dest);
+            lb_jstr(cmd, jc, sizeof jc);
+            snprintf(args, (size_t)cap, "{\"argv\":[\"/bin/sh\",\"-c\",%s]}", jc);
+            v = lb_call("exec", args, 60000, &t, &err);
+            ok = v && !err;
+            if (!ok) lb_log("joining %s failed: %s", dest, t ? t : "no answer");
+            if (v) js_free(v);
+            free(t);
+        }
+    }
+    free(args);
+    free(enc);
+    return ok;
+}
+
+static int lb_save(const char *path, const unsigned char *b, long n) {
+    int fd = sy_open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    sy_write_all(fd, b, n);
+    sy_close(fd);
+    return 1;
+}
+
+#define LB_BLK 65536
+
+/* copy SRC to DST skipping all-zero 64 KiB blocks (they stay holes; Windows has no file extend
+   call here, so there the zero blocks are written); 0, or -1 */
+static int lb_sparse_copy(const char *src, const char *dst) {
+    static unsigned char blk[LB_BLK];
+    int in = sy_open(src, O_RDONLY, 0), out;
+    long total = 0;
+    int holes = strcmp(sy_os_name(), "windows") != 0;
+    if (in < 0) return -1;
+    out = sy_open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out < 0) {
+        sy_close(in);
+        return -1;
+    }
+    for (;;) {
+        long k = 0, j, zero = 1;
+        while (k < LB_BLK) {
+            long r = sy_read(in, blk + k, LB_BLK - k);
+            if (r < 0) goto bad;
+            if (r == 0) break;
+            k += r;
+        }
+        if (k == 0) break;
+        for (j = 0; j < k; j++)
+            if (blk[j]) {
+                zero = 0;
+                break;
+            }
+        if (zero && holes) {
+            if (sy_lseek(out, k, 1) < 0) goto bad;
+        } else if (sy_write_all(out, blk, k) < 0) {
+            goto bad;
+        }
+        total += k;
+        if (k < LB_BLK) break;
+    }
+    if (holes && sy_truncate(out, total) < 0) goto bad;
+    sy_close(in);
+    sy_close(out);
+    return 0;
+bad:
+    sy_close(in);
+    sy_close(out);
+    return -1;
+}
+
+static void lb_final_screen(const char *outdir) {
+    char *t = 0;
+    int err;
+    js_val *v = lb_call("screenshot", "{}", 30000, &t, &err);
+    if (v) {
+        js_val *img = js_at(js_path(v, "result.content"), 0);
+        const char *d = js_str(js_get(img, "data"));
+        long dl = d ? (long)strlen(d) : 0;
+        unsigned char *png = dl ? (unsigned char *)malloc((size_t)(dl / 4 * 3 + 4)) : 0;
+        long k = png ? cs_b64_decode(d, dl, png, dl / 4 * 3 + 4) : -1;
+        if (k > 8) {
+            char p[1200];
+            snprintf(p, sizeof p, "%s/final.png", outdir);
+            if (lb_save(p, png, k)) lb_log("saved %s", p, 0);
+        }
+        free(png);
+        js_free(v);
+    }
+    free(t);
+}
+
+int main(int argc, char **argv) {
+    const char *cxemu = 0, *kernel = 0, *disk = 0, *outdir = "lab-out", *run = 0, *mem = "2048", *fb = "1024x768";
+    const char *appsrc[LB_MAXAPP], *appdst[LB_MAXAPP];
+    const char *append = 0, *net = 0, *restore = 0;
+    long waitms = 240000;
+    int napp = 0, desktop = 1, keep = 0, i, rc = 1, bootok = 0;
+    char copy[1100], serial[1200], dstbuf[LB_MAXAPP][600], defappend[400];
+    char *av[32], *t = 0;
+    int err, ac = 0;
+    js_val *v;
+    sy_spawn_t o;
+    lb_buf = (char *)malloc(LB_BUFCAP);
+    if (!lb_buf) return 1;
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        int more = i + 1 < argc;
+        if (!strcmp(a, "--cxemu") && more) cxemu = argv[++i];
+        else if (!strcmp(a, "--kernel") && more) kernel = argv[++i];
+        else if (!strcmp(a, "--disk") && more) disk = argv[++i];
+        else if (!strcmp(a, "--out") && more) outdir = argv[++i];
+        else if (!strcmp(a, "--run") && more) run = argv[++i];
+        else if (!strcmp(a, "--mem") && more) mem = argv[++i];
+        else if (!strcmp(a, "--fb") && more) fb = argv[++i];
+        else if (!strcmp(a, "--append") && more) append = argv[++i];
+        else if (!strcmp(a, "--wait-ms") && more) waitms = atol(argv[++i]);
+        else if (!strcmp(a, "--net") && more) net = argv[++i];
+        else if (!strcmp(a, "--restore") && more) restore = argv[++i];
+        else if (!strcmp(a, "--host-net")) net = "user,hostloop";
+        else if (!strcmp(a, "--no-desktop")) desktop = 0;
+        else if (!strcmp(a, "--keep")) keep = 1;
+        else if (!strcmp(a, "--app") && more && napp < LB_MAXAPP) {
+            char *s = argv[++i], *c = strchr(s, ':');
+            /* SRC[:DEST]; a Windows drive letter (C:\...) is not a separator */
+            if (c && (c == s + 1) && (c[1] == '\\' || c[1] == '/')) c = strchr(c + 1, ':');
+            if (c) {
+                *c = 0;
+                snprintf(dstbuf[napp], sizeof dstbuf[napp], "%s", c + 1);
+            } else {
+                snprintf(dstbuf[napp], sizeof dstbuf[napp], "/opt/app/%s", lb_base(s));
+            }
+            appsrc[napp] = s;
+            appdst[napp] = dstbuf[napp];
+            napp++;
+        } else {
+            fprintf(stderr, "usage: cxemu-lab --cxemu CXEMU --kernel BZIMAGE --disk BASE.img [--app SRC[:DEST]]... [--run CMD] [--out DIR] [--keep] [--mem MIB] [--fb WxH] [--no-desktop] [--append ARGS] [--wait-ms N] [--net SPEC | --host-net]\n       cxemu-lab --cxemu CXEMU --restore SNAPSHOT-DIR [--app ...] [--run CMD] [--out DIR] [--net SPEC | --host-net]\n");
+            return 2;
+        }
+    }
+    if (!cxemu || (!restore && (!kernel || !disk))) {
+        fprintf(stderr, "cxemu-lab: --cxemu and either --restore DIR or --kernel and --disk are required\n");
+        return 2;
+    }
+    sy_mkdir_all(outdir, 0755);
+    snprintf(copy, sizeof copy, "%s/cxemu-lab-%d.img", sy_tmpdir(), sy_pid());
+    snprintf(serial, sizeof serial, "%s/serial.log", outdir);
+    /* 1. throwaway disk: a sparse copy, so a 3 GiB image costs only its used blocks */
+    if (restore) {
+        /* a fork of a snapshot: copy-on-write over its disk, nothing copied up front */
+    } else if (lb_sparse_copy(disk, copy) < 0) {
+        lb_log("cannot copy the base disk %s", disk, 0);
+        sy_unlink(copy);
+        return 1;
+    }
+    snprintf(defappend, sizeof defappend, "console=ttyS0 root=/dev/vda rw rootfstype=ext4 init=/usr/local/bin/cxqga%s reboot=k panic=-1", desktop ? " cxqga.desktop=1" : "");
+    av[ac++] = (char *)cxemu;
+    av[ac++] = "mcp";
+    if (restore) {
+        av[ac++] = "--restore";
+        av[ac++] = (char *)restore;
+        av[ac++] = "--overlay";
+        av[ac++] = copy;
+    } else {
+        av[ac++] = "--kernel";
+        av[ac++] = (char *)kernel;
+        av[ac++] = "--disk";
+        av[ac++] = copy;
+        av[ac++] = "--mem";
+        av[ac++] = (char *)mem;
+        if (desktop) {
+            av[ac++] = "--fb";
+            av[ac++] = (char *)fb;
+        }
+        if (net) {
+            av[ac++] = "--net";
+            av[ac++] = (char *)net;
+        }
+    }
+    av[ac++] = "--serial-log";
+    av[ac++] = serial;
+    if (!restore) {
+        av[ac++] = "--append";
+        av[ac++] = (char *)(append ? append : defappend);
+    }
+    av[ac] = 0;
+    sy_spawn_init(&o);
+    o.argv = av;
+    o.flags = SY_SPAWN_NO_PATH;
+    o.in_fd = SY_STDIO_PIPE;
+    o.out_fd = SY_STDIO_PIPE;
+    if (sy_proc_spawn(&o, &lb_c) < 0) {
+        lb_log("cannot start %s", cxemu, 0);
+        sy_unlink(copy);
+        return 1;
+    }
+    lb_send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cxemu-lab\",\"version\":\"1\"}}}");
+    v = lb_wait(1, 30000);
+    if (!v) {
+        lb_log("the guest did not answer initialize", 0, 0);
+        goto done;
+    }
+    js_free(v);
+    lb_send("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    {
+        char args[96];
+        snprintf(args, sizeof args, "{\"condition\":\"agent\",\"timeout_ms\":%ld}", waitms);
+        v = lb_call("wait_for", args, waitms + 10000, &t, &err);
+        if (!v || err) {
+            lb_log("the guest agent did not come up: %s", t ? t : "no answer", 0);
+            goto done;
+        }
+        js_free(v);
+        free(t);
+        t = 0;
+    }
+    bootok = 1;
+    lb_log("guest up", 0, 0);
+    for (i = 0; i < napp; i++) {
+        long n = 0;
+        unsigned char *b = lb_slurp(appsrc[i], &n);
+        char jd[700], args[1000];
+        if (!b) {
+            lb_log("cannot read %s", appsrc[i], 0);
+            bootok = 0;
+            goto done;
+        }
+        {
+            /* the destination directory */
+            char dir[600], *sl;
+            snprintf(dir, sizeof dir, "%s", appdst[i]);
+            sl = strrchr(dir, '/');
+            if (sl && sl != dir) {
+                char jc[700];
+                *sl = 0;
+                lb_jstr(dir, jd, sizeof jd);
+                snprintf(args, sizeof args, "{\"argv\":[\"/bin/mkdir\",\"-p\",%s]}", jd);
+                lb_jstr(dir, jc, sizeof jc);
+                v = lb_call("exec", args, 30000, &t, &err);
+                if (v) js_free(v);
+                free(t);
+                t = 0;
+            }
+        }
+        if (!lb_put(b, n, appdst[i], 0755)) {
+            free(b);
+            bootok = 0;
+            goto done;
+        }
+        free(b);
+        lb_log("copied %s -> %s", appsrc[i], appdst[i]);
+    }
+    if (run) {
+        char jc[4200], args[4400];
+        lb_jstr(run, jc, sizeof jc);
+        snprintf(args, sizeof args, "{\"argv\":[\"/bin/sh\",\"-c\",%s],\"timeout_ms\":%ld}", jc, 600000L);
+        v = lb_call("exec", args, 620000, &t, &err);
+        if (!v) {
+            lb_log("--run: no answer", 0, 0);
+            bootok = 0;
+        } else {
+            /* the agent answers "exit N\n<output>"; N is this program's status (isError only for agent errors) */
+            const char *body = t ? t : "";
+            rc = err ? 1 : 0;
+            if (!strncmp(body, "exit ", 5)) {
+                rc = atoi(body + 5);
+                body = strchr(body, '\n');
+                body = body ? body + 1 : "";
+            }
+            printf("%s", body);
+            if (body[0] && body[strlen(body) - 1] != '\n') printf("\n");
+            js_free(v);
+        }
+        free(t);
+        t = 0;
+    } else {
+        /* hand the MCP session over: raw bytes both ways until our standard input closes */
+        char buf[65536];
+        int in_open = 1;
+        lb_log("ready: standard input/output are the guest's computer-use MCP", 0, 0);
+        fflush(stdout);
+        /* what the child said while we were setting up and nobody asked for */
+        while (in_open) {
+            long k;
+            if (sy_readable(lb_c.out_fd, 20) > 0) {
+                k = sy_read(lb_c.out_fd, buf, sizeof buf);
+                if (k <= 0) break;
+                sy_write_all(1, buf, k);
+            }
+            if (sy_readable(0, 20) > 0) {
+                k = sy_read(0, buf, sizeof buf);
+                if (k <= 0) in_open = 0;
+                else sy_write_all(lb_c.in_fd, buf, k);
+            }
+        }
+        rc = 0;
+    }
+done:
+    if (bootok) lb_final_screen(outdir);
+    sy_close(lb_c.in_fd);
+    lb_c.in_fd = -1;
+    {
+        sy_exit_t st;
+        sy_proc_wait(&lb_c, &st);
+        sy_proc_close(&lb_c);
+    }
+    if (keep) lb_log("kept the guest disk %s", copy, 0);
+    else {
+        char mapf[1200];
+        sy_unlink(copy);
+        snprintf(mapf, sizeof mapf, "%s.map", copy);
+        sy_unlink(mapf);
+    }
+    if (!bootok) rc = 1;
+    return rc;
+}
