@@ -37,13 +37,14 @@ between two runs.
 | F17 | `strtoull` is not in the libc; `ldexp` and `sqrtf` are known to Tape and refused by the default backend | missing, backends differ |
 | F18 | Reading a number is slow: `strtod` takes 2.5 microseconds, whatever the text. `%.17g` is 3 times glibc on the default backend and 18 times on Tape. (Printing the shortest form that reads back took 30 to 34 microseconds; `text.num` does it in 0.3 since cx-pkgs PR 432) | 26x glibc reading |
 | F19 | std knows no Unicode property: nothing says whether a code point is a letter, may start an identifier, or is white space | std, missing |
-| F20 | Suspected, by elimination only: on win/arm64 the default backend converts an `unsigned long long` to `double` wrongly. The same source gave Bun's answers on the five other targets and failed there, and passed once the conversion went through two signed halves | wrong value, one target, not confirmed |
+| F20 | On win/arm64 the default backend converts an `unsigned long long` of 2^63 or more to `double` wrongly: the low bits are dropped before rounding, so `0x8000000000000401` becomes 2^63 and not the next double above it. Seen on a real machine in CI; Tape and the five other targets are right | wrong value, one target, one backend |
 | F21 | `mem.map`, std's map from a text to a pointer, looks at every entry for each lookup and allows 64 maps at a time: putting in 40,000 keys takes 3.6 s. A reader that must find a key in a table of any size writes its own index. **Fixed in std**: `mem.map` has a hash table now, 40,000 keys take 0.014 s, and any number of maps | std, quadratic, closed |
 | F23 | Nothing finds the first byte of a set quickly. `strcspn` in the libc is 40 times glibc and 3 times slower than a table loop written in cx; std has no such routine; a reader's stop finder is a byte loop at the speed of `gcc -O0`, where upstream looks at 64 bytes at a time | 40x glibc; loop 4.7x `gcc -O2` |
 | F24 | `calloc` clears its block far slower than `memset` does: a block from `calloc` costs 6.5 times (Tape 8 times) what `malloc` and `memset` of the same block cost, at every size from 4 KB to 1 MB | 6.5x glibc, 6.5x cx's own `memset` |
 | F25 | `__builtin_add_overflow` is there and right, and slow: a 256-bit addition written with it takes 4 times as long as the same addition with the carries found by comparing, and 6.4 times `gcc -O0` | 4x cx itself, 14x `gcc -O2` |
 | F26 | The default backend returns a struct by value through a shared area with a counter and a string copy: a function that returns twelve bytes costs 3.5 times the same function returning a pointer. Tape is level with `gcc -O0` here, but refuses a returned struct of 2,048 bytes | 5x `gcc -O0`, default backend |
 | F27 | The default backend refuses a struct with more than 64 members, with a message that names neither the struct nor the limit; Tape compiles it | refused |
+| F28 | The math library is thin and the two backends do not agree. The default backend has no `cbrt`, `atan2`, `fmod`, `hypot` and no function of `float` at all; Tape has those four and `sqrtf`, no other `float` function. Where both have a function their answers differ in the last place (`cos`, `tan`, `asin`, `pow`). std has no shortest printing of a `float` | missing, backends differ, value differs by backend |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -667,6 +668,53 @@ What else cx showed:
   1.5.0 (`underline`, `latexMath`, `hardSoftBreaks`, `collapseWhitespace`). That is a
   finding about Bun, not about cx, and is in README.md.
 
+The twentieth part, CSS colours (`bun/color.cx`, 3,600 lines: what `Bun.color` does with
+a text or a number), is the first with floating point at its centre: fourteen colour
+spaces, matrices, powers and cube roots, angles, a search for the nearest colour a screen
+can show, and floats printed with the fewest digits. 300,000 colours each:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
+| --- | --- | --- | --- | --- | --- |
+| `#rrggbb` to `css`: reading and printing, no float work | 0.35 s | 0.20 s | 0.12 s | 0.11 s | 0.11 s |
+| `oklch()` and `lab()` to `hsl` | 15.5 s | 15.4 s | 9.3 s | 2.5 s | 0.46 s |
+| `color-mix()` of two names in oklch to `css` | 17.4 s | 17.2 s | 8.3 s | 2.2 s | 0.44 s |
+
+    cx build apps/cxbun/bench-color.cx -o b && time ./b 300000 convert     # or hex, or mix
+
+- The last two rows are not the same program in every column: Bun calls the C library's
+  float functions, and the port carries its own (F28), built for the same bits everywhere
+  and not for speed: a power is a logarithm and an exponential in double, each a series.
+  Optimized C runs that code 5 times slower than Bun runs its own, and that factor is the
+  port's choice, not cx. What is cx is the step from there: 1.7 to 2.1 times unoptimized
+  C and 6 to 8 times optimized C, on code that is almost only double arithmetic in small
+  functions (F1 again; in a profile of the C build a quarter of the time is one function of
+  17 lines, the exponential).
+- On the first row, which is the tokenizer and the printing of six hex digits, the default
+  backend is 1.75 times Tape and 3 times C.
+- F28 is new: no cube root, no arc tangent of two arguments and no float functions on the
+  default backend, and two backends that give different last digits for `cos` and `pow`.
+
+What else cx showed:
+
+- The float code is right. A gcc build of the same source and cx builds of 0.5.150 and
+  0.5.152 on both backends give the same bytes for all 820,000 colours: every float
+  operation, every conversion between float, double and integer, every comparison with a
+  NaN in it came out as IEEE 754 and C99 say, in 3,600 lines that had never run on cx.
+- The port's logic is the same as upstream's to the last case that could be tried: with
+  the C library's four float functions put in for its own (a development build only), it
+  gives Bun's bytes for all 820,000 random colours (806,473 answers; the others need
+  `calc()`, which is the next part). With its own, 806,080 are the same bytes, 377 differ
+  in the last digits of a printed float, which is the C library's rounding and not Bun's
+  code (F28), and 16 by more: a hue near 0 that magnifies such a digit, an 8-bit channel
+  one step off, and five that land on the other side of a test in the search for a colour
+  the screen can show.
+- A random generator written in cx gave different cases under cx and under gcc at first:
+  `snprintf(b, n, "%ld.%ld", rnd(), rnd())` draws its two numbers in an order C leaves
+  open, and cx works out arguments left to right where gcc on x86_64 goes right to left.
+  Not a fault of either; the generator now draws one number a statement.
+- Nothing was refused by either backend on any of the six targets.
+- F5 again: the tables extractor and the generator each carry a few lines the module has.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -1150,42 +1198,47 @@ more of the same. A `text.unicode` module generated from the Unicode data files,
 version it was made from in its name, would be the place; the tables are data, so it can
 grow one property at a time.
 
-## F20. An unsigned 64-bit integer to double, win/arm64 only (suspected)
+## F20. An unsigned 64-bit integer to double, win/arm64 only
 
 ```c
-int main(void) {
-    unsigned long long a = 0xFFFFFFFFFFFFF800ULL, b = 0x8000000000000401ULL, c = 0x20000000000001ULL;
-    printf("%.17g %.17g %.17g\n", (double)a, (double)b, (double)c);
+int main(int argc, char **argv) {
+    unsigned long long b = strtoull(argc > 1 ? argv[1] : "8000000000000401", 0, 16);
+    double d = (double)b;
+    unsigned long long bits;
+    memcpy(&bits, &d, 8);
+    printf("%016llX\n", bits);
     return 0;
 }
 ```
 
-This prints `1.844674407370955e+19 9.2233720368547779e+18 9007199254740992` wherever it
-could be run here. It is not known what a native win/arm64 build prints: that target runs
-only in CI, and this is written down from one CI result, by elimination.
+IEEE 754 asks for `43E0000000000001`: the integer lies just above the middle between two
+doubles and rounds up. A cx build for win/arm64 with the default backend, run on a real
+machine of that kind in CI, prints `43E0000000000000`, which is 2^63: the bits below the
+top 53 are gone before the rounding, as if the value were halved, converted as a signed
+integer and doubled without keeping the bit that was shifted out. `--via-tape` on the same
+machine is right, and so are both backends on the five other targets. Integers below 2^63
+are right everywhere.
 
-The JSON5 reader turned the first 64 bits of a hex number into a double with
-`v = (double)leading;`, `leading` an `unsigned long long` that often has its top bit set.
-The stored comparison with Bun (3,191 documents) passed on five targets and failed on
-win/arm64 alone, default backend, with the compiler of the floor version. Nothing else was
-changed but that line, to
+It was first met by elimination. The JSON5 reader turned the first 64 bits of a hex number
+into a double with `v = (double)leading;`, `leading` an `unsigned long long` that often has
+its top bit set. The stored comparison with Bun (3,191 documents) passed on five targets
+and failed on win/arm64 alone. Nothing else was changed but that line, to
 
 ```c
 v = (double)(long)(leading >> 32) * 4294967296.0 + (double)(long)(leading & 0xFFFFFFFFULL);
 ```
 
-and the same job passed. The log of the failing run did not show which values differed (the
-check prints the first differing line since), so the size and the direction of the error
-are not known; a conversion done as if the value were signed would fit. The TOML reader
-avoids the conversion the same way. The three lines above are with the compiler's
-maintainers to run on that target; this entry goes away or gets its numbers when they have.
+and the same job passed. The TOML reader avoids the conversion the same way.
 
 Since the nineteenth part the check carries the question itself:
 `tests/fixtures/u64-double.cx` turns thirteen integers around 2^53, 2^63 and 2^64 - 1, read
 from text at run time, into doubles (plain and in the loop of the JSON5 reader), shows the
 bits against what IEEE 754 asks for, and turns four doubles back. `tests/check-cxbun.cx`
-builds it on both backends on every target of CI and prints what it finds, unjudged. On
-Linux x86_64 it is right on both backends, 0.5.150 and 0.5.152.
+builds it on both backends on every target of CI and prints what it finds, unjudged, since
+a judged case would keep that one job red until a release fixes it. Its line on win/arm64,
+default backend: `to-double 8000000000000401 43E0000000000000 WRONG, want 43E0000000000001`.
+The case is with the compiler's maintainers; when a release has the fix the probe becomes
+a judged case and this entry goes.
 
 ## F21. std's map looks at every entry
 
@@ -1407,3 +1460,54 @@ first line of the file, where a comment begins, and names neither the struct nor
 "aggregate layout field capacity" could be about and counting members. A message with the
 struct's name, its line and "more than 64 members" would have made it a minute. It is also
 one more place where the two backends do not accept the same language (as F15 and F17).
+
+## F28. A thin math library, and two backends that round differently
+
+```c
+int main(int argc, char **argv) {
+    double x = argc > 5 ? 0.0 : 0.7;
+    printf("%.17g\n", cos(x));        /* then tan, asin, pow(x, 2.5), cbrt, atan2, fmod, hypot, sinf ... */
+    return 0;
+}
+```
+
+One function at a time, cx 0.5.152, Linux x86_64 (glibc 2.39 beside them):
+
+| | cx default | cx `--via-tape` | glibc |
+| --- | --- | --- | --- |
+| `cbrt`, `atan2`, `fmod`, `hypot` | refused: `CXM-implicit-function-declaration` | there | there |
+| `sqrtf` | refused | there | there |
+| `powf`, `cbrtf`, `sinf`, `cosf`, `atan2f`, `roundf`, `floorf`, `fmodf` | refused | refused | there |
+| `cos(0.7)` | 0.7648421872844885 | 0.76484218728448838 | 0.7648421872844885 |
+| `tan(0.7)` | 0.8422883804630793 | 0.84228838046307941 | 0.84228838046307941 |
+| `asin(0.7)` | 0.77539749661075297 | 0.77539749661075308 | 0.77539749661075297 |
+| `pow(0.7, 2.5)` | 0.40996341300169697 | 0.40996341300169692 | 0.40996341300169697 |
+| `exp(0.7)`, `log(0.7)` | same as glibc | same as glibc | |
+
+Three things in one table. A colour conversion needs a cube root and an angle from two
+coordinates, and the default backend has neither (F17 was the first sign of this: `ldexp`
+and `sqrtf`). No function takes a `float`, which is what a port of Rust code with `f32`
+asks for on every line: `(float)cos((double)x)` is not `cosf(x)` in the last bit often
+enough to matter (1 in 80 for the C library compared here), so the cast is no way around
+when bytes must match. And where both backends have a function, the same source prints
+different digits depending on the backend it was built with: each is within one unit in
+the last place, neither is always the nearest double, and they miss in different places.
+
+The colour part could not live with the third. Its check compares printed floats with
+Bun's, and a result that moves with the backend, and perhaps with the target, cannot be
+stored in a file. `bun/color.cx` therefore has its own logarithm, exponential, power, cube
+root, sine, cosine and arc tangent, written with `+ - * /` and `sqrt` only, computed in
+double and rounded once to float: about 300 lines, the same bits on both backends and both
+compiler versions for 820,000 colours, and slow (the table in the part's section above). A
+math library in base or std that is the same code on both backends, correctly rounded at
+least for `float`, would remove those 300 lines and the next port's too; printing a
+`float` with the fewest digits that read back (`tx_dtoa_shortest` does it for `double`
+only) would remove 250 more.
+
+What it showed about upstream belongs here as well, since it decides what "the same as
+Bun" can mean: Bun takes `powf`, `sinf`, `cosf` and `atan2f` from the C library of the
+machine it runs on (its Linux binary imports them from glibc) and brings its own cube
+root. So `Bun.color("oklch(0.5 0.2 30)", "hsl")` may end in different digits on another
+system, and Bun's own test says so beside one case: "It goes through cbrt, so the last f32
+digit varies by platform; compare numerically." The port's answers do not depend on the
+machine.
