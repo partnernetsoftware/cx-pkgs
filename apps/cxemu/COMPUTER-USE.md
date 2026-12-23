@@ -159,3 +159,37 @@ Every message, both ways: `u32 LEN` (little-endian), then `u8 TYPE` and LEN-1 pa
 Unknown types are ignored, so later versions can add messages. The reference client is
 `apps/cxemu/check-cqstream.cx`; the KVM run in `tests/run-desktop-gpu.cx` prints the measured
 input-to-frame and PING latencies.
+
+## 8. The app lab: test your app in a clean guest
+
+`cxemu-lab` (apps/cxemu/cxemu-lab.cx) is how an app's own thread or agent tries the app the way a
+person would, in a guest that starts clean every time and is thrown away afterwards.
+
+```
+cx build apps/cxemu/cxemu-lab.cx -o cxemu-lab
+cxemu-lab --cxemu ./cxemu --kernel vmlinuz --disk rootfs.img \
+          --app ./myapp:/opt/app/myapp --host-net --out lab-out          # interactive
+cxemu-lab ... --run '/opt/app/myapp --selftest'                          # one command
+cxemu-lab --cxemu ./cxemu --restore SNAPSHOT-DIR --app ./myapp ...       # fork of a snapshot
+```
+
+- Interactive (no `--run`): standard input and output are the guest's MCP server (the tools of
+  section 2). Start it as an MCP stdio server of the agent; close standard input to end the session.
+  `lab: ...` progress lines go to standard error only.
+- `--app SRC[:DEST]` copies a host file into the guest (mode 0755, default `/opt/app/<name>`);
+  files above 384 KiB are sent in parts and joined. Use `exec` to unpack a release package there.
+  Read results with `read_file`, terminal output with `exec` / `serial_log`.
+- `--host-net` is `--net user,hostloop`: the guest reaches the host's 127.0.0.1 at 10.0.2.2, so a
+  test web server or SOCKS5 hop listening on the host loopback works, and the host can stop and
+  start it while the guest runs. The guest does not need a GitHub login or the internet.
+- Snapshots: take one with the `snapshot` tool once the guest is set up (desktop up, runtime
+  installed). `--restore DIR` then starts a fork in seconds with a copy-on-write disk, so each
+  scenario begins from the same state. Without `--restore` the base disk is copied sparse and never
+  written.
+- At the end `OUT/final.png` (the last screen) and `OUT/serial.log` are saved and the throwaway
+  disk is deleted (`--keep` leaves it).
+- Guests: Linux x86_64 desktop works today (Xorg, AT-SPI, mousepad as the reference app); build the
+  image with `cx run apps/cxemu/lab/mk-desktop-image.cx -- OUTDIR [EXTRA-DEB,...]` (add `libwebkit2gtk-4.1-0`
+  for WebKitGTK apps). Windows x64 guests boot (`cxemu fw`) but are driven through `cxq-check`, not
+  the lab, yet; macOS guests on the M4 are not part of the lab.
+
