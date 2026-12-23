@@ -29,6 +29,7 @@ missing something. Those findings are the result of this app and are kept in
 | shell (`bun/shell.cx`) | `src/shell_parser/parse.rs`, `json_fmt.rs`: what `` Bun.$`...` `` does with a script before it runs it | 113 of 113 cases taken from Bun's tests of the lexer and the parser pass on both backends: 43 token lists, 18 trees, 40 scripts that are refused with their message and 12 that are taken. The released Bun shows neither tokens nor trees, but it does say whether it takes a script and why not: 170,000 random scripts get the same answer and the same message as from Bun 1.5.0, and `Bun.$.escape` the same text. Words, quotes, variables, globs, `$( )` and backticks, subshells, redirections, pipelines, `&&` and `||`, `if`, `[[ ]]`, references of JavaScript values. Not ported: running anything, which is the interpreter (`src/shell`) |
 | sourcemap (`bun/sourcemap.cx`) | `src/sourcemap/Mapping.rs`, the VLQ code of `src/base64/lib.rs`: what `new SourceMap(payload)` of `node:module` does with `mappings`, and `findEntry` | 13 of 13 cases written out in Bun's tests pass on both backends. 120,000 random mappings texts, whole and damaged, give the same rows for the places asked and the same nine errors at the same byte as Bun 1.5.0. Segments of one, four and five numbers, names, rows sorted when a column runs backwards, upstream's lenient reading of a byte that is no digit. Not ported: making a map, Bun's compact internal form, joining the maps of a bundle |
 | md (`bun/md.cx`, `bun/mdtab.cx`) | `src/md`: what `Bun.markdown.html(text, options)` does | 955 of 955 cases taken from Bun's Markdown tests pass on both backends: all 827 examples of the spec files its `md-spec.test.ts` runs (CommonMark 0.31.2, the GFM extensions, the tests of MD4C), compared as that test compares them, and 128 statements of its other tests. 680,000 random texts under random options, one in twelve of the later ones not UTF-8, give the same HTML as Bun 1.5.0, byte for byte, and so does every spec example under ten option sets. Blocks, lists tight and loose, link definitions, emphasis, links and images, raw HTML, entities, tables, strikethrough, task lists, bare addresses, wiki links, heading ids, the tag filter. Not ported: the `render` and `react` callbacks (they call JavaScript), the ANSI renderer, and what no option of the released Bun reaches (footnotes, math, directives, MDX) |
+| color (`bun/color.cx`, `bun/colortab.cx`) | `src/css_jsc/color_js.rs` with `src/css/values/color.rs` and the tokenizer of `src/css/css_parser.rs`: what `Bun.color(input, format)` does | All 593 cases taken from Bun's colour tests and their snapshot file pass on both backends, the five with `calc()` since part 21 (`src/css/values/calc.rs`: `calc()` and twenty more math functions wherever a colour takes a number, a percentage or an angle; of 240,000 random colours with such functions, 148 need a sum of lengths in unlike units inside `atan2()`, which is not ported, 239,795 are the same bytes as from Bun, 56 differ in the last digits of a float and 1 by more). Of 820,000 random colours of part 20, 806,473 have an answer without `calc()`: 99.95% of those are the same bytes as from Bun 1.5.0, 377 differ in the last digits of a printed float and 16 by more, all for one reason: Bun takes `powf`, `sinf`, `cosf` and `atan2f` from the machine's C library, whose results are not always the nearest float, and the port has its own, which give the same bits on every system (with the C library's put in, a development build gives Bun's bytes for all of them). Names, hex forms, `rgb()`, `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` with nine spaces, `none`, relative colours (`from`), `color-mix()` with the four hue methods, `light-dark()`, system colours, a number as 0xRRGGBB; out as `css`, `hex`, `HEX`, `number`, `rgb`, `rgba`, `hsl`, `lab`, three ANSI forms, objects and arrays. Not ported: `calc()` and the other math functions (the next part), the `ansi` format that asks the terminal, and the rest of `src/css`, the parser and printer for style sheets |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -67,6 +68,8 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun sourcemap find app.js.map 120 14     # where line 120, column 14 of the generated file came from (both from 0)
 ./cxbun sourcemap decode 'AAAA,CAACA;AACDC'  # the rows of a mappings text, one a line
 ./cxbun md html README.md --heading-ids      # the HTML that Bun.markdown.html makes of the file; options as --autolinks, --wiki-links, --tag-filter, --no-tables
+./cxbun color to hsl 'oklch(0.7 0.15 150)'    # what Bun.color makes of a colour; formats as css, hex, number, rgb, lab, '{rgba}', ansi-256
+./cxbun color number css 16711680            # a number as 0xRRGGBB (alpha above, when the number is larger)
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -85,7 +88,7 @@ order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
 2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML, YAML and XML are done too): number reading and printing, Unicode.
-3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md` (done: Markdown to HTML), `css`: larger parsers with their own test suites.
+3. `text_diff` (done: patches and the search for a diff), `shell_parser` (done: brace expansion, the shell's lexer and parser), `sourcemap` (done: reading the mappings and finding a place; next: making a map), `md` (done: Markdown to HTML), `css` (done: colours, `Bun.color`, with `calc()` and the math functions; next: the tokenizer and printer as a whole, selectors, rules): larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
    very large functions and deep recursion, which is where the per-function limits on arm64 will show.
@@ -218,6 +221,19 @@ the `render` and `renderGFM` helpers with `.trim()` or `normalize()`, and names 
 `tools/extract-md-tables.cx /tmp/bun apps/cxbun/bun/mdtab.cx` writes the three tables
 again from upstream's: 351 ranges of Unicode punctuation (`helpers.rs`), 351 case foldings
 (`unicode.rs`) and 2,125 named character references (`entity.rs`).
+The colour extractor reads `test/js/bun/css/color.test.ts` and its snapshot file. From
+the test it takes `expect(color(INPUT, FORMAT)).toBe(...)`, `.toEqual(...)`,
+`.toStrictEqual(...)` and `.toBeNull()` with literal arguments, the same inside
+`test.each` and `describe.each` over a table written in place or named by a `const`, and
+two calls compared with each other (a row `same`); from the snapshots the entries whose
+input is a text or a number. 593 rows at this pin: 217 with an answer, 122 nulls, 14
+pairs, 240 snapshots. Inputs that are objects or arrays are left out (the command line has
+no door for them), and so is the `ansi` format, whose answer depends on the terminal.
+`tools/extract-color-tables.cx /tmp/bun apps/cxbun/bun/colortab.cx` writes the tables
+again from upstream's: 148 colour names and 42 system colours (`css_parser.rs`,
+`color.rs`), the 31 names shorter than their hex form, the 156 routes between colour
+spaces that upstream declares with `convert_via!` (`color_generated.rs`), and the table of
+16 terminal colours (`color_js.rs`).
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -235,7 +251,8 @@ When a ported part has changed upstream:
    diff: it writes both files, `extract-braces-vectors.cx` for braces,
    `extract-shell-vectors.cx` for the shell's lexer and parser,
    `extract-sourcemap-vectors.cx` for source maps, `extract-md-vectors.cx` and
-   `extract-md-tables.cx` for Markdown).
+   `extract-md-tables.cx` for Markdown, `extract-color-vectors.cx` and
+   `extract-color-tables.cx` for colours).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -517,6 +534,47 @@ first build on), and so did the 827 spec examples under ten option sets each. `t
 and the check replays them with `cxbun md lines`. Since every byte sequence has an answer
 and the answer is long, this is the strictest comparison of any part so far.
 
+Colours are the first part where "the same as Bun" needs a second look.
+`Bun.color(input, format)` answers for any text or number, with null for what is not a
+colour. `tools/gen-color-cases.cx SEED COUNT` grows colours from the grammar: names, hex
+forms of every length, each colour function in its old and new spelling with numbers,
+percentages, angles in four units and `none`, `color()` in every space, relative colours
+and `color-mix()` nested up to three deep, comments and white space between tokens,
+upper case; one case in five is then damaged (a byte dropped, doubled or replaced), one
+in a hundred has a `calc()`, one in twenty-five is a number. Each goes with one of the
+formats. Of 820,000 such cases, 13,527 need `calc()` and are left for the next part; of
+the other 806,473 the port gives Bun's bytes for 806,080. The 393 that differ are all
+floats: 377 in the last digits of a printed number, as `hsl(84.0531, ...)` for
+`hsl(84.053116, ...)`, and 16 by more where such a digit is magnified (a hue near 0, a
+channel that rounds to the next of 256 steps, a test in the search for a colour inside
+the screen's range). The cause is known exactly: Bun calls `powf`, `sinf`, `cosf` and
+`atan2f` of the machine's C library, which are within one unit in the last place but not
+always the nearest float, and the port has its own, correctly rounded and the same on
+every system. A development build with the C library's four functions in their place
+gives Bun's bytes for all 806,473. So the 393 are differences between Bun on this
+machine and Bun on another, and upstream's own test says the same beside one of its
+cases. `tests/vectors/color-compare.txt` keeps 3,000 cases with Bun's answers, and the
+check replays them with `cxbun color lines` and counts: the same bytes (2,953), numbers
+that agree to 2 parts in 100,000 (2), anything else (0, and the check fails on one), and
+`calc()` (45 when the file was made; none since part 21).
+
+`calc()` came a part later. `tools/gen-color-cases.cx SEED COUNT calc` puts a math
+function into half of the channels: sums and products with and without the white space a
+sum needs, parentheses, nested `calc()`, `min` `max` `clamp`, `round` with its four
+strategies, `rem` `mod` `abs` `sign` `hypot`, the trigonometric functions on numbers and
+angles in four units, `atan2` on pairs of numbers, lengths, percentages and times, `pow`
+`log` `sqrt` `exp`, the constants `pi` `e` `infinity` `-infinity` `NaN`, the channel names
+of a relative colour, and now and then a value of the wrong type, a missing parenthesis or
+a division by zero. Of 240,000 such cases the port gives Bun's bytes for 239,795; 56
+differ in the last digits of a float and one by more (a terminal colour one step off), for
+the reason above; 148 are answered "not ported": a sum of lengths in unlike units inside
+`atan2()`, for which upstream keeps a symbolic sum (Bun's answer was null for every one of
+the 148). The random cases found one thing no reading had: upstream remembers a block that
+failed and ran to the end of the text, and fails every later try inside it at once, so
+`rgb(1 2 calc(2 * 3` is a colour and `rgb(1 2 calc(2 * 28%` is not, the second being read
+twice (as a number, then as a percentage). `tests/vectors/calc-compare.txt` keeps 3,000
+of these cases with Bun's answers (2,996 the same bytes, 1 near, 3 not ported).
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -672,3 +730,6 @@ nightly run.
 cxbun is MIT OR Apache-2.0 like the rest of this repository. It is derived from Bun (MIT) and its
 vectors from Bun's tests, parts of which come from node-semver (ISC) and from micromatch,
 glob-match, globlin and fast-glob (MIT), and its path part follows Node.js (MIT) through Bun: see [NOTICE.md](NOTICE.md).
+Two files are under another licence: `bun/color.cx` and `bun/colortab.cx` follow Bun's CSS code, a port of
+Lightning CSS, and are under the Mozilla Public License 2.0 as that is; one test file, `tests/vectors/md-spec.vectors.tsv`,
+is under CC-BY-SA 4.0 (both in NOTICE.md).

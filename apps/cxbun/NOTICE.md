@@ -107,6 +107,24 @@ that one file, unlike the rest of this directory; each example is one row there,
 and its HTML unchanged but for the escapes of a vector field. `tests/vectors/md-compare*.txt`
 holds generated inputs and the answers of Bun 1.5.0.
 
+`bun/color.cx` is derived from `src/css_jsc/color_js.rs`, `src/css/values/color.rs`,
+`color_generated.rs`, `calc.rs`, `angle.rs`, `percentage.rs`, `number.rs`, and the units of
+`length.rs` and `time.rs`, and from the tokenizer,
+the parser and the number printing of `src/css/css_parser.rs`; `bun/colortab.cx` is generated
+from the tables of those files. Upstream's `src/css` is, in the words of Bun's documentation,
+"a direct port of LightningCSS": [Lightning CSS](https://github.com/parcel-bundler/lightningcss)
+by Devon Govett and the Parcel contributors, whose tokenizer follows
+[rust-cssparser](https://github.com/servo/rust-cssparser) of the Servo project. Both are
+licensed under the [Mozilla Public License 2.0](https://mozilla.org/MPL/2.0/), which stays
+with a file through its translations. `bun/color.cx` and `bun/colortab.cx` are therefore kept
+under the MPL 2.0, and say so at their top, unlike the rest of this directory; the licence
+asks nothing of the files beside them or of a program built with them, beyond these two files
+staying available in source under it. The float functions and the float printing in
+`bun/color.cx` are written here from the mathematics and are taken from no C library.
+`tests/vectors/color.vectors.tsv` is derived from `test/js/bun/css/color.test.ts` and
+`__snapshots__/color.test.ts.snap`, which are Bun's own; `tests/vectors/color-compare*.txt`
+and `calc-compare*.txt` hold generated inputs and the answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.
