@@ -309,6 +309,52 @@ passed on the first replay. What cx showed:
 - F5 again: `tools/extract-xml-vectors.cx` is the sixth copy of the reader of JavaScript
   literals.
 
+The thirteenth part is the patch half of `src/text_diff`: `Bun.diff.parsePatch` and
+`Bun.diff.applyPatch` (1,560 lines of cx for the 1,200 lines of `patch.rs` that read and
+apply a patch and the rules of the JavaScript layer for what may be applied; the half that
+makes a diff is the next part). A source of 200,000 lines (4.7 MB) and a patch of 2,000
+hunks, parsed and applied 10 times as the hunks say and 10 times with every hunk 1,000
+lines from where it says, so that its place has to be found through the index of line
+hashes:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0, the 20 calls alone |
+| --- | --- | --- | --- | --- |
+| 1.26 to 1.29 s | 1.10 to 1.14 s | 0.79 to 0.90 s | 0.24 to 0.27 s | 0.12 s |
+
+    cx build apps/cxbun/bench-patch.cx -o b && time ./b 200000
+
+Writing the source and the patch is 0.05 to 0.10 s of each figure. 1.5 times unoptimized C
+and 5 times optimized C on the default backend, 1.3 and 4.4 on Tape, which is 12% faster
+here as it was for XML, and for the same reason: what is left in the profile of the C
+build is loops over the text, 38% in the one that looks for line ends to see which line
+endings the source has, 19% in the hash of each line. A JavaScript string is 16-bit units,
+so these loops are over `unsigned short`, where even C has nothing to call: `memchr` is
+for bytes and `wmemchr` for 32 bits. Upstream goes over the same text in its 8-bit form
+when the string has one, and with vector instructions. F23 asks for the first byte of a
+set; the same routine for 16-bit units is what this part and the diff search after it
+would use.
+
+The port was right from its first build: 353,000 random cases and the five that use up
+the limit on the search gave Bun's answer, message for message, and all 187 cases from
+Bun's tests passed on the first replay. What cx showed:
+
+- F1, measured by accident. The first build copied the unchanged stretches of the source
+  to the result one unit at a time through a ten-line `push`: 99 million calls, 0.40 s of
+  1.66 s under cx, 0.24 s under `gcc -O0` and 0.09 s under `gcc -O2`. One `memcpy` in its
+  place took a quarter off the whole run. The original writes `extend_from_slice` and
+  never sees the difference.
+- F4 by way of a hash. Upstream hashes each line with wyhash, which is built on the
+  128-bit product of two 64-bit numbers. Only equal hashes are ever looked at, and every
+  place they point to is compared in full, so the port uses another hash (FNV-1a with a
+  last mix) and gives the same answers; a port that had to give the same hash values could
+  not have been written this way.
+- F5 again, and further: the tests are tables whose rows are written with templates,
+  spreads and small functions, so `tools/extract-patch-vectors.cx` is no longer a reader
+  of literals but a small evaluator of JavaScript values (1,400 lines), the seventh program
+  in `tools/` that begins with the same 300 lines.
+- Nothing was refused by either backend, on any of the six targets, at the floor compiler
+  or the current one.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -413,7 +459,9 @@ module can share a `static` helper with its sibling only by exporting it to ever
 The tenth part repeats both: `tools/extract-toml-vectors.cx` is the fourth copy of the
 literal reader, `bun/toml.cx` the third module with that buffer and tree. The eleventh
 adds the fifth copy of the reader (`tools/extract-yaml-vectors.cx`) and the fourth buffer,
-the twelfth the sixth copy (`tools/extract-xml-vectors.cx`) and the fifth buffer.
+the twelfth the sixth copy (`tools/extract-xml-vectors.cx`) and the fifth buffer. The
+thirteenth has the seventh copy (`tools/extract-patch-vectors.cx`), grown into an evaluator, and
+a sixth buffer, this one of 16-bit units.
 
 ## F6. What the language does not have, seen from a Rust original
 

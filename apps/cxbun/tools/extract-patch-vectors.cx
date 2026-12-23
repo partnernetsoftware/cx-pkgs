@@ -1,0 +1,1408 @@
+/* Makes cxbun's patch test vectors from Bun's own tests of Bun.diff, so that an upstream
+ * change to a test shows up as a vector change.
+ *
+ *   cx run apps/cxbun/tools/extract-patch-vectors.cx BUN_CHECKOUT OUT_DIR
+ *
+ * Reads test/js/bun/diff/diff.test.ts of BUN_CHECKOUT (a checkout of oven-sh/bun at the
+ * commit to follow) and writes OUT_DIR/patch.vectors.tsv, four kinds of rows (`cxbun patch
+ * vectors` replays them):
+ *   parses   TEXT  VALUE                         ORIGIN  parsePatch(TEXT) is VALUE
+ *   rejects  TEXT  MESSAGE                       ORIGIN  parsePatch(TEXT) throws a SyntaxError
+ *                                                        with that message
+ *   applies  FORM  SOURCE  PATCH  RESULT         ORIGIN  applyPatch(SOURCE, PATCH) is RESULT
+ *   fails    FORM  SOURCE  PATCH  CODE  MESSAGE  ORIGIN  it throws; CODE is SyntaxError,
+ *                                                        ERR_PATCH_DOES_NOT_APPLY or
+ *                                                        ERR_INVALID_ARG_VALUE, and MESSAGE,
+ *                                                        when not empty, the whole message
+ * VALUE is what JSON.stringify makes of the result, so with the keys in the order parsePatch
+ * gives them.  FORM is t when PATCH is the text of a patch and h when it is a list of hunks:
+ * then PATCH holds the hunks with the byte 1e between them, and a hunk is its oldStart
+ * followed by its lines, each after the byte 1f.
+ *
+ * The test file is a program, and this reads only what it can follow to the letter; anything
+ * else gives no row, never a guessed one:
+ *   - values: "..." '...' `...` with ${}, numbers with + - * **, true, false, undefined,
+ *     [...] and {...} with spreads and short properties, new SyntaxError(TEXT),
+ *     expect.objectContaining(VALUE), Buffer.alloc(SIZE, TEXT), Buffer.byteLength(TEXT), and
+ *     on a text .trim() .trimEnd() .toString() .repeat(N) .replaceAll(TEXT, TEXT), on a list
+ *     of texts .join(TEXT);
+ *   - names that `const NAME = VALUE;` gave, and calls of the names that
+ *     `const NAME = (PARAMETERS) => VALUE;` gave.  A name declared in any other way stands
+ *     for nothing;
+ *   - describe(NAME, () => { ... }), test(NAME, () => { ... }) and
+ *     test.each(TABLE)(NAME, (PARAMETERS) => { ... }), whose body is read once for every row
+ *     of TABLE that can be followed;
+ *   - in a test: expect(diff.parsePatch(TEXT)).toStrictEqual(VALUE) and .toEqual(VALUE),
+ *     expect(() => diff.parsePatch(TEXT)).toThrow(new SyntaxError(MESSAGE)),
+ *     expect(diff.applyPatch(SOURCE, PATCH)).toBe(RESULT),
+ *     expect(() => diff.applyPatch(SOURCE, PATCH)).toThrow(WHAT) with WHAT a SyntaxError or
+ *     expect.objectContaining({ code, message }), and `if (typeof NAME === "string") A; else
+ *     B;` and `if (NAME === undefined) A; else B;` around two of those.  Any other statement
+ *     that is not a `const` ends the reading of that test.
+ * A describe or test that is each, todo, skip, failing or async gives no rows.  A text with
+ * half a surrogate pair gives no row.  Fields are escaped as \\ \t \n \r \xhh.  ORIGIN is
+ * the test file and the line of the row of the table, or of the expect.
+ * Prints "CXBUN_EXTRACT_PATCH total=N parses=N rejects=N applies=N fails=N".  Exit: 0
+ * written, 1 fewer than XP_AT_LEAST vectors, 2 usage or file error.
+ */
+#pragma cx use sys.fs
+#pragma cx use mem.heap
+
+enum { XP_FILE_MAX = 4 * 1024 * 1024, XP_OUT_MAX = 4 * 1024 * 1024, XP_PATH = 4096, XP_NAME = 64,
+       XP_BINDS = 1024, XP_TEXT_MAX = 1024 * 1024, XP_PARAMS = 8, XP_DEPTH = 16, XP_AT_LEAST = 150 };
+
+enum { XP_UNKNOWN = 0, XP_STR = 1, XP_NUM = 2, XP_ARR = 3, XP_OBJ = 4, XP_UNDEF = 5, XP_BOOL = 6,
+       XP_FN = 7, XP_MATCH = 8, XP_ERR = 9 };
+
+/* A value.  XP_STR and XP_ERR: the text s of n bytes.  XP_NUM and XP_BOOL: num.  XP_ARR,
+   XP_OBJ: count items, with keys for an object.  XP_MATCH: items[0] is what must be
+   contained.  XP_FN: the parameters start at n in the source (bare: one name without
+   brackets), the body at body, and scope names were known where it was declared.  at is
+   where an item of a list was written. */
+typedef struct xp_val {
+    int kind;
+    char *s;
+    long n;
+    double num;
+    struct xp_val **items;
+    char **keys;
+    long count;
+    long cap;
+    long body;
+    long scope;
+    int bare;
+    long at;
+} xp_val;
+
+typedef struct { char name[XP_NAME]; xp_val *v; } xp_bind;
+typedef struct { char *p; long n; long cap; } xp_buf;
+
+static const char *xp_src;
+static long xp_len;
+
+static char xp_out[XP_OUT_MAX];
+static long xp_outn;
+static int xp_overflow;
+
+static xp_bind xp_binds[XP_BINDS];
+static long xp_nbinds;
+static long xp_hide_from;          /* names from here ... */
+static long xp_hide_to;            /* ... up to here are out of sight: a function body is read */
+static int xp_lossy;               /* a text held half a surrogate pair, which UTF-8 cannot carry */
+static int xp_depth;
+static long xp_row_at;             /* where the row of the table being read was written, or 0 */
+static long xp_counts[4];
+
+static xp_val *xp_expr(long *at);
+
+static void xp_die(void) { fprintf(stderr, "extract-patch-vectors: out of memory\n"); exit(2); }
+
+static void xp_put(const char *s, long n) {
+    if (xp_outn + n > XP_OUT_MAX) { xp_overflow = 1; return; }
+    memcpy(xp_out + xp_outn, s, (unsigned long)n);
+    xp_outn = xp_outn + n;
+}
+
+static void xp_puts(const char *s) { xp_put(s, (long)strlen(s)); }
+
+/* Whether the n bytes of s are UTF-8. */
+static int xp_is_utf8(const unsigned char *s, long n) {
+    long i = 0;
+    long more;
+    while (i < n) {
+        int c = s[i];
+        if (c < 0x80) more = 0;
+        else if (c >= 0xC2 && c <= 0xDF) more = 1;
+        else if (c >= 0xE0 && c <= 0xEF) more = 2;
+        else if (c >= 0xF0 && c <= 0xF4) more = 3;
+        else return 0;
+        if (i + more >= n && more > 0) return 0;
+        if (more >= 1 && (s[i + 1] & 0xC0) != 0x80) return 0;
+        if (more >= 2 && (s[i + 2] & 0xC0) != 0x80) return 0;
+        if (more == 3 && (s[i + 3] & 0xC0) != 0x80) return 0;
+        if ((c == 0xE0 && s[i + 1] < 0xA0) || (c == 0xED && s[i + 1] > 0x9F) || (c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] > 0x8F)) return 0;
+        i = i + more + 1;
+    }
+    return 1;
+}
+
+static void xp_put_escaped(const char *s, long n) {
+    long i;
+    char u[8];
+    for (i = 0; i < n; i = i + 1) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\\') xp_puts("\\\\");
+        else if (c == '\t') xp_puts("\\t");
+        else if (c == '\n') xp_puts("\\n");
+        else if (c == '\r') xp_puts("\\r");
+        else if (c < 0x20 || c == 0x7f) { snprintf(u, sizeof u, "\\x%02x", (int)c); xp_puts(u); }
+        else xp_put(s + i, 1);
+    }
+}
+
+static void xp_add(xp_buf *b, const char *s, long n) {
+    char *q;
+    long cap;
+    if (n <= 0) return;
+    if (b->n + n + 1 > b->cap) {
+        cap = (b->n + n + 1) * 2 + 64;
+        q = (char *)malloc((unsigned long)cap);
+        if (!q) xp_die();
+        if (b->n > 0) memcpy(q, b->p, (unsigned long)b->n);
+        free(b->p);
+        b->p = q;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, s, (unsigned long)n);
+    b->n = b->n + n;
+}
+
+static void xp_adds(xp_buf *b, const char *s) { xp_add(b, s, (long)strlen(s)); }
+
+/* The text as JSON.stringify writes it. */
+static void xp_json_string(xp_buf *out, const char *s, long n) {
+    long i;
+    char u[8];
+    xp_add(out, "\"", 1);
+    for (i = 0; i < n; i = i + 1) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"') xp_adds(out, "\\\"");
+        else if (c == '\\') xp_adds(out, "\\\\");
+        else if (c == '\b') xp_adds(out, "\\b");
+        else if (c == '\f') xp_adds(out, "\\f");
+        else if (c == '\n') xp_adds(out, "\\n");
+        else if (c == '\r') xp_adds(out, "\\r");
+        else if (c == '\t') xp_adds(out, "\\t");
+        else if (c < 0x20) { snprintf(u, sizeof u, "\\u%04x", (int)c); xp_adds(out, u); }
+        else xp_add(out, s + i, 1);
+    }
+    xp_add(out, "\"", 1);
+}
+
+static void xp_add_utf8(xp_buf *b, unsigned long cp) {
+    char u[4];
+    if (cp >= 0xD800 && cp <= 0xDFFF) { cp = 0xFFFD; xp_lossy = 1; }
+    if (cp < 0x80) { u[0] = (char)cp; xp_add(b, u, 1); }
+    else if (cp < 0x800) { u[0] = (char)(0xC0 | (cp >> 6)); u[1] = (char)(0x80 | (cp & 0x3F)); xp_add(b, u, 2); }
+    else if (cp < 0x10000) { u[0] = (char)(0xE0 | (cp >> 12)); u[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); u[2] = (char)(0x80 | (cp & 0x3F)); xp_add(b, u, 3); }
+    else { u[0] = (char)(0xF0 | (cp >> 18)); u[1] = (char)(0x80 | ((cp >> 12) & 0x3F)); u[2] = (char)(0x80 | ((cp >> 6) & 0x3F)); u[3] = (char)(0x80 | (cp & 0x3F)); xp_add(b, u, 4); }
+}
+
+static int xp_ident_char(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+static int xp_hex(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Past white space and comments. */
+static long xp_ws(long i) {
+    for (;;) {
+        while (i < xp_len && (xp_src[i] == ' ' || xp_src[i] == '\t' || xp_src[i] == '\n' || xp_src[i] == '\r')) i = i + 1;
+        if (i + 1 < xp_len && xp_src[i] == '/' && xp_src[i + 1] == '/') {
+            while (i < xp_len && xp_src[i] != '\n') i = i + 1;
+        } else if (i + 1 < xp_len && xp_src[i] == '/' && xp_src[i + 1] == '*') {
+            i = i + 2;
+            while (i + 1 < xp_len && !(xp_src[i] == '*' && xp_src[i + 1] == '/')) i = i + 1;
+            i = i + 2;
+        } else {
+            return i;
+        }
+    }
+}
+
+/* Whether the text at i is w; with word, w must end there as a word. */
+static int xp_at(long i, const char *w, int word) {
+    long n = (long)strlen(w);
+    if (i < 0 || i + n > xp_len || memcmp(xp_src + i, w, (unsigned long)n) != 0) return 0;
+    if (word && i + n < xp_len && xp_ident_char((int)(unsigned char)xp_src[i + n])) return 0;
+    return 1;
+}
+
+static long xp_line(long pos) {
+    long line = 1;
+    long i;
+    for (i = 0; i < pos && i < xp_len; i = i + 1) if (xp_src[i] == '\n') line = line + 1;
+    return line;
+}
+
+static long xp_skip_brackets(long i);
+
+/* Past the string that starts at i, whatever is in it; -1 when it does not end. */
+static long xp_skip_string(long i) {
+    char q = xp_src[i];
+    i = i + 1;
+    while (i < xp_len && xp_src[i] != q) {
+        if (xp_src[i] == '\\') { i = i + 2; continue; }
+        if (q == '`' && xp_src[i] == '$' && i + 1 < xp_len && xp_src[i + 1] == '{') {
+            i = xp_skip_brackets(i + 1);
+            if (i < 0) return -1;
+            continue;
+        }
+        i = i + 1;
+    }
+    return i < xp_len ? i + 1 : -1;
+}
+
+/* Past the bracket that opens at i and its partner; -1 when there is none. */
+static long xp_skip_brackets(long i) {
+    long depth = 0;
+    while (i >= 0 && i < xp_len) {
+        char c = xp_src[i];
+        if (c == '"' || c == '\'' || c == '`') {
+            i = xp_skip_string(i);
+            continue;
+        }
+        if (c == '/' && i + 1 < xp_len && (xp_src[i + 1] == '/' || xp_src[i + 1] == '*')) {
+            i = xp_ws(i);
+            continue;
+        }
+        if (c == '(' || c == '[' || c == '{') depth = depth + 1;
+        if (c == ')' || c == ']' || c == '}') {
+            depth = depth - 1;
+            if (depth <= 0) return i + 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/* The end of the item of a list or an object that starts at i: at its , or closing bracket.
+   -1 when there is none. */
+static long xp_skip_item(long i) {
+    while (i >= 0 && i < xp_len) {
+        char c = xp_src[i];
+        if (c == ',' || c == ']' || c == '}' || c == ')') return i;
+        if (c == '"' || c == '\'' || c == '`') { i = xp_skip_string(i); continue; }
+        if (c == '/' && i + 1 < xp_len && (xp_src[i + 1] == '/' || xp_src[i + 1] == '*')) { i = xp_ws(i); continue; }
+        if (c == '(' || c == '[' || c == '{') { i = xp_skip_brackets(i); continue; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+static xp_val *xp_new(int kind) {
+    xp_val *v = (xp_val *)malloc(sizeof(xp_val));
+    if (!v) xp_die();
+    memset(v, 0, sizeof *v);
+    v->kind = kind;
+    return v;
+}
+
+static xp_val *xp_text(const char *s, long n) {
+    xp_val *v = xp_new(XP_STR);
+    v->s = (char *)malloc((unsigned long)n + 1);
+    if (!v->s) xp_die();
+    if (n > 0) memcpy(v->s, s, (unsigned long)n);
+    v->s[n] = 0;
+    v->n = n;
+    return v;
+}
+
+static xp_val *xp_number(double d) {
+    xp_val *v = xp_new(XP_NUM);
+    v->num = d;
+    return v;
+}
+
+/* Puts item at the end of the list or object v; in an object a key that is there keeps its
+   place and gets the item. */
+static void xp_push(xp_val *v, const char *key, xp_val *item) {
+    long k;
+    long cap;
+    xp_val **ni;
+    char **nk;
+    if (key) {
+        for (k = 0; k < v->count; k = k + 1) {
+            if (strcmp(v->keys[k], key) == 0) { v->items[k] = item; return; }
+        }
+    }
+    if (v->count + 1 > v->cap) {
+        cap = v->cap * 2 + 8;
+        ni = (xp_val **)malloc((unsigned long)cap * sizeof(xp_val *));
+        nk = (char **)malloc((unsigned long)cap * sizeof(char *));
+        if (!ni || !nk) xp_die();
+        for (k = 0; k < v->count; k = k + 1) { ni[k] = v->items[k]; nk[k] = v->keys[k]; }
+        free(v->items);
+        free(v->keys);
+        v->items = ni;
+        v->keys = nk;
+        v->cap = cap;
+    }
+    v->items[v->count] = item;
+    v->keys[v->count] = 0;
+    if (key) {
+        v->keys[v->count] = (char *)malloc(strlen(key) + 1);
+        if (!v->keys[v->count]) xp_die();
+        strcpy(v->keys[v->count], key);
+    }
+    v->count = v->count + 1;
+}
+
+static xp_val *xp_get(const xp_val *v, const char *key) {
+    long k;
+    for (k = 0; k < v->count; k = k + 1) if (strcmp(v->keys[k], key) == 0) return v->items[k];
+    return 0;
+}
+
+static int xp_whole(double d) { return d >= 0 && d <= 9007199254740992.0 && (double)(unsigned long)d == d; }
+
+/* A string literal at *at, with what its ${} stand for, added to out. */
+static int xp_string(long *at, xp_buf *out) {
+    long i = *at;
+    char q;
+    int c;
+    int k;
+    int h;
+    unsigned long cp;
+    unsigned long lo;
+    xp_val *v;
+    char num[32];
+    if (i >= xp_len) return 0;
+    q = xp_src[i];
+    if (q != '"' && q != '\'' && q != '`') return 0;
+    i = i + 1;
+    while (i < xp_len && xp_src[i] != q) {
+        c = (int)(unsigned char)xp_src[i];
+        if (q == '`' && c == '$' && i + 1 < xp_len && xp_src[i + 1] == '{') {
+            i = i + 2;
+            v = xp_expr(&i);
+            i = xp_ws(i);
+            if (!v || i >= xp_len || xp_src[i] != '}') return 0;
+            i = i + 1;
+            if (v->kind == XP_STR) xp_add(out, v->s, v->n);
+            else if (v->kind == XP_NUM && xp_whole(v->num)) { snprintf(num, sizeof num, "%lu", (unsigned long)v->num); xp_adds(out, num); }
+            else return 0;
+            continue;
+        }
+        if (q != '`' && c == '\n') return 0;
+        if (c != '\\') {
+            xp_add(out, xp_src + i, 1);
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        if (i >= xp_len) return 0;
+        c = (int)(unsigned char)xp_src[i];
+        i = i + 1;
+        if (c == 'n') xp_add(out, "\n", 1);
+        else if (c == 't') xp_add(out, "\t", 1);
+        else if (c == 'r') xp_add(out, "\r", 1);
+        else if (c == 'b') xp_add(out, "\b", 1);
+        else if (c == 'f') xp_add(out, "\f", 1);
+        else if (c == 'v') xp_add(out, "\v", 1);
+        else if (c == '0' && !(i < xp_len && xp_src[i] >= '0' && xp_src[i] <= '9')) return 0;
+        else if (c == '\n') { }
+        else if (c == 'x') {
+            if (i + 1 >= xp_len || xp_hex(xp_src[i]) < 0 || xp_hex(xp_src[i + 1]) < 0) return 0;
+            xp_add_utf8(out, (unsigned long)(xp_hex(xp_src[i]) * 16 + xp_hex(xp_src[i + 1])));
+            i = i + 2;
+        } else if (c == 'u') {
+            cp = 0;
+            if (i < xp_len && xp_src[i] == '{') {
+                i = i + 1;
+                while (i < xp_len && xp_src[i] != '}') {
+                    h = xp_hex(xp_src[i]);
+                    if (h < 0) return 0;
+                    cp = cp * 16 + (unsigned long)h;
+                    i = i + 1;
+                }
+                i = i + 1;
+            } else {
+                for (k = 0; k < 4; k = k + 1) {
+                    if (i >= xp_len) return 0;
+                    h = xp_hex(xp_src[i]);
+                    if (h < 0) return 0;
+                    cp = cp * 16 + (unsigned long)h;
+                    i = i + 1;
+                }
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 5 < xp_len && xp_src[i] == '\\' && xp_src[i + 1] == 'u') {
+                    lo = 0;
+                    for (k = 0; k < 4; k = k + 1) {
+                        h = xp_hex(xp_src[i + 2 + k]);
+                        if (h < 0) { lo = 0; break; }
+                        lo = lo * 16 + (unsigned long)h;
+                    }
+                    if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        i = i + 6;
+                    }
+                }
+            }
+            if (cp == 0) return 0;
+            xp_add_utf8(out, cp);
+        } else if (c >= '1' && c <= '9') {
+            return 0;
+        } else {
+            xp_add(out, xp_src + i - 1, 1);
+        }
+    }
+    if (i >= xp_len) return 0;
+    *at = i + 1;
+    return 1;
+}
+
+/* The value a name stands for here, or 0. */
+static xp_val *xp_lookup(const char *name) {
+    long i = xp_nbinds;
+    while (i > 0) {
+        i = i - 1;
+        if (i >= xp_hide_from && i < xp_hide_to) continue;
+        if (strcmp(xp_binds[i].name, name) == 0) return xp_binds[i].v;
+    }
+    return 0;
+}
+
+static void xp_bind_set(const char *name, xp_val *v) {
+    if (xp_nbinds >= XP_BINDS) { fprintf(stderr, "extract-patch-vectors: too many names\n"); exit(2); }
+    snprintf(xp_binds[xp_nbinds].name, XP_NAME, "%s", name);
+    xp_binds[xp_nbinds].v = v;
+    xp_nbinds = xp_nbinds + 1;
+}
+
+static long xp_ident(long i, char *out) {
+    long n = 0;
+    while (i < xp_len && xp_ident_char((int)(unsigned char)xp_src[i])) {
+        if (n + 1 >= XP_NAME) return -1;
+        out[n] = xp_src[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    out[n] = 0;
+    if (n > 0 && out[0] >= '0' && out[0] <= '9') return -1;
+    return n > 0 ? i : -1;
+}
+
+/* The names of the parameters written at i, (A, B: type) or A alone when bare, into names
+   (XP_PARAMS of XP_NAME bytes).  How many, with *end past them; -1 when they are anything
+   else. */
+static long xp_params(long i, int bare, char *names, long *end) {
+    long count = 0;
+    long j;
+    if (bare) {
+        j = xp_ident(i, names);
+        if (j < 0) return -1;
+        *end = j;
+        return 1;
+    }
+    if (i >= xp_len || xp_src[i] != '(') return -1;
+    i = xp_ws(i + 1);
+    while (i < xp_len && xp_src[i] != ')') {
+        if (count >= XP_PARAMS) return -1;
+        j = xp_ident(i, names + count * XP_NAME);
+        if (j < 0) return -1;
+        count = count + 1;
+        i = xp_ws(j);
+        if (i < xp_len && xp_src[i] == ':') {
+            i = xp_skip_item(i + 1);
+            if (i < 0) return -1;
+        }
+        if (i < xp_len && xp_src[i] == ',') i = xp_ws(i + 1);
+        else if (!(i < xp_len && xp_src[i] == ')')) return -1;
+    }
+    if (i >= xp_len) return -1;
+    *end = i + 1;
+    return count;
+}
+
+/* The arguments of a call, after its ( at *at: up to max values, a , before the ) allowed.
+   How many, or -1. */
+static long xp_args(long *at, xp_val **args, long max) {
+    long i = xp_ws(*at);
+    long count = 0;
+    while (i < xp_len && xp_src[i] != ')') {
+        if (count >= max) return -1;
+        args[count] = xp_expr(&i);
+        if (!args[count]) return -1;
+        count = count + 1;
+        i = xp_ws(i);
+        if (i < xp_len && xp_src[i] == ',') i = xp_ws(i + 1);
+        else if (!(i < xp_len && xp_src[i] == ')')) return -1;
+    }
+    if (i >= xp_len) return -1;
+    *at = i + 1;
+    return count;
+}
+
+static xp_val *xp_call(xp_val *fn, xp_val **args, long nargs) {
+    char names[XP_PARAMS * XP_NAME];
+    long end = 0;
+    long count = xp_params(fn->n, fn->bare, names, &end);
+    long saved = xp_nbinds;
+    long from = xp_hide_from;
+    long to = xp_hide_to;
+    long k;
+    long j;
+    xp_val *v;
+    if (count < 0 || nargs > count || xp_depth >= XP_DEPTH) return 0;
+    for (k = 0; k < count; k = k + 1) xp_bind_set(names + k * XP_NAME, k < nargs ? args[k] : xp_new(XP_UNDEF));
+    if (from < to && from < fn->scope) xp_hide_from = from;
+    else xp_hide_from = fn->scope;
+    xp_hide_to = saved;
+    xp_depth = xp_depth + 1;
+    j = fn->body;
+    v = xp_expr(&j);
+    j = xp_ws(j);
+    if (j >= xp_len || xp_src[j] != ';') v = 0;
+    xp_depth = xp_depth - 1;
+    xp_hide_from = from;
+    xp_hide_to = to;
+    xp_nbinds = saved;
+    return v;
+}
+
+static xp_val *xp_list(long *at) {
+    long i = *at + 1;
+    long start;
+    long j;
+    long k;
+    xp_val *v = xp_new(XP_ARR);
+    xp_val *item;
+    for (;;) {
+        i = xp_ws(i);
+        if (i >= xp_len) return 0;
+        if (xp_src[i] == ']') { i = i + 1; break; }
+        if (xp_at(i, "...", 0)) {
+            i = i + 3;
+            item = xp_expr(&i);
+            if (!item || item->kind != XP_ARR) return 0;
+            for (k = 0; k < item->count; k = k + 1) xp_push(v, 0, item->items[k]);
+        } else {
+            start = i;
+            item = xp_expr(&i);
+            j = item ? xp_ws(i) : -1;
+            if (!item || j >= xp_len || (xp_src[j] != ',' && xp_src[j] != ']')) {
+                i = xp_skip_item(start);
+                if (i < 0) return 0;
+                item = xp_new(XP_UNKNOWN);
+            }
+            /* a named value keeps the place it was first written at */
+            if (item->at == 0) item->at = start;
+            xp_push(v, 0, item);
+        }
+        i = xp_ws(i);
+        if (i < xp_len && xp_src[i] == ',') i = i + 1;
+        else if (!(i < xp_len && xp_src[i] == ']')) return 0;
+    }
+    *at = i;
+    return v;
+}
+
+static xp_val *xp_object(long *at) {
+    long i = *at + 1;
+    long start;
+    long j;
+    long k;
+    char key[XP_NAME];
+    xp_buf t;
+    xp_val *v = xp_new(XP_OBJ);
+    xp_val *item;
+    for (;;) {
+        i = xp_ws(i);
+        if (i >= xp_len) return 0;
+        if (xp_src[i] == '}') { i = i + 1; break; }
+        if (xp_at(i, "...", 0)) {
+            i = i + 3;
+            item = xp_expr(&i);
+            if (!item || item->kind != XP_OBJ) return 0;
+            for (k = 0; k < item->count; k = k + 1) xp_push(v, item->keys[k], item->items[k]);
+        } else {
+            if (xp_src[i] == '"' || xp_src[i] == '\'') {
+                memset(&t, 0, sizeof t);
+                if (!xp_string(&i, &t) || t.n == 0 || t.n >= XP_NAME || (long)strlen(t.p ? t.p : "") != t.n) { free(t.p); return 0; }
+                memcpy(key, t.p, (unsigned long)t.n);
+                key[t.n] = 0;
+                free(t.p);
+            } else {
+                i = xp_ident(i, key);
+                if (i < 0) return 0;
+            }
+            i = xp_ws(i);
+            if (i < xp_len && xp_src[i] == ':') {
+                i = xp_ws(i + 1);
+                start = i;
+                item = xp_expr(&i);
+                j = item ? xp_ws(i) : -1;
+                if (!item || j >= xp_len || (xp_src[j] != ',' && xp_src[j] != '}')) {
+                    i = xp_skip_item(start);
+                    if (i < 0) return 0;
+                    item = xp_new(XP_UNKNOWN);
+                }
+            } else {
+                item = xp_lookup(key);
+                if (!item) item = xp_new(XP_UNKNOWN);
+            }
+            xp_push(v, key, item);
+        }
+        i = xp_ws(i);
+        if (i < xp_len && xp_src[i] == ',') i = i + 1;
+        else if (!(i < xp_len && xp_src[i] == '}')) return 0;
+    }
+    *at = i;
+    return v;
+}
+
+static xp_val *xp_primary(long *at) {
+    long i = xp_ws(*at);
+    long j;
+    long k;
+    long size;
+    long count;
+    char name[XP_NAME];
+    xp_buf t;
+    xp_val *v = 0;
+    xp_val *args[XP_PARAMS];
+    double d;
+    double scale;
+    int c;
+    if (i >= xp_len) return 0;
+    c = (int)(unsigned char)xp_src[i];
+    if (c == '"' || c == '\'' || c == '`') {
+        memset(&t, 0, sizeof t);
+        xp_lossy = 0;
+        if (!xp_string(&i, &t) || xp_lossy) { free(t.p); xp_lossy = 0; return 0; }
+        v = xp_text(t.p ? t.p : "", t.n);
+        free(t.p);
+    } else if (c >= '0' && c <= '9') {
+        d = 0;
+        while (i < xp_len && ((xp_src[i] >= '0' && xp_src[i] <= '9') || xp_src[i] == '_')) {
+            if (xp_src[i] != '_') d = d * 10 + (xp_src[i] - '0');
+            i = i + 1;
+        }
+        if (i < xp_len && xp_src[i] == '.' && i + 1 < xp_len && xp_src[i + 1] >= '0' && xp_src[i + 1] <= '9') {
+            i = i + 1;
+            scale = 0.1;
+            while (i < xp_len && xp_src[i] >= '0' && xp_src[i] <= '9') {
+                d = d + scale * (xp_src[i] - '0');
+                scale = scale / 10;
+                i = i + 1;
+            }
+        }
+        if (i < xp_len && xp_ident_char((int)(unsigned char)xp_src[i])) return 0;
+        v = xp_number(d);
+    } else if (c == '-' && i + 1 < xp_len && xp_src[i + 1] >= '0' && xp_src[i + 1] <= '9') {
+        i = i + 1;
+        v = xp_primary(&i);
+        if (!v || v->kind != XP_NUM) return 0;
+        v = xp_number(-v->num);
+    } else if (c == '[') {
+        v = xp_list(&i);
+    } else if (c == '{') {
+        v = xp_object(&i);
+    } else if (c == '(') {
+        i = i + 1;
+        v = xp_expr(&i);
+        i = xp_ws(i);
+        if (!v || i >= xp_len || xp_src[i] != ')') return 0;
+        i = i + 1;
+    } else if (xp_at(i, "new SyntaxError(", 0)) {
+        i = i + 16;
+        if (xp_args(&i, args, 1) != 1 || args[0]->kind != XP_STR) return 0;
+        v = xp_text(args[0]->s, args[0]->n);
+        v->kind = XP_ERR;
+    } else if (xp_at(i, "expect.objectContaining(", 0)) {
+        i = i + 24;
+        if (xp_args(&i, args, 1) != 1 || args[0]->kind != XP_OBJ) return 0;
+        v = xp_new(XP_MATCH);
+        xp_push(v, 0, args[0]);
+    } else if (xp_at(i, "Buffer.alloc(", 0)) {
+        i = i + 13;
+        if (xp_args(&i, args, 2) != 2 || args[0]->kind != XP_NUM || args[1]->kind != XP_STR) return 0;
+        if (!xp_whole(args[0]->num) || args[0]->num > XP_TEXT_MAX || args[1]->n == 0) return 0;
+        size = (long)args[0]->num;
+        memset(&t, 0, sizeof t);
+        for (k = 0; k < size; k = k + 1) xp_add(&t, args[1]->s + k % args[1]->n, 1);
+        if (!xp_is_utf8((const unsigned char *)(t.p ? t.p : ""), t.n)) { free(t.p); return 0; }
+        v = xp_text(t.p ? t.p : "", t.n);
+        free(t.p);
+    } else if (xp_at(i, "Buffer.byteLength(", 0)) {
+        i = i + 18;
+        if (xp_args(&i, args, 1) != 1 || args[0]->kind != XP_STR) return 0;
+        v = xp_number((double)args[0]->n);
+    } else {
+        j = xp_ident(i, name);
+        if (j < 0) return 0;
+        i = j;
+        if (strcmp(name, "true") == 0 || strcmp(name, "false") == 0) {
+            v = xp_new(XP_BOOL);
+            v->num = name[0] == 't' ? 1 : 0;
+        } else if (strcmp(name, "undefined") == 0) {
+            v = xp_new(XP_UNDEF);
+        } else if (i < xp_len && xp_src[i] == '(') {
+            v = xp_lookup(name);
+            if (!v || v->kind != XP_FN) return 0;
+            i = i + 1;
+            count = xp_args(&i, args, XP_PARAMS);
+            if (count < 0) return 0;
+            v = xp_call(v, args, count);
+        } else {
+            v = xp_lookup(name);
+            if (v && v->kind == XP_FN) return 0;
+        }
+    }
+    if (!v) return 0;
+    *at = i;
+    return v;
+}
+
+static int xp_space(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
+
+static xp_val *xp_postfix(long *at) {
+    long i = *at;
+    long j;
+    long k;
+    long from;
+    long to;
+    xp_val *v = xp_primary(&i);
+    xp_val *args[2];
+    xp_buf t;
+    while (v) {
+        j = xp_ws(i);
+        if (j >= xp_len || xp_src[j] != '.' || xp_at(j, "...", 0)) break;
+        memset(&t, 0, sizeof t);
+        if (xp_at(j, ".trimEnd()", 0) || xp_at(j, ".trim()", 0)) {
+            if (v->kind != XP_STR) return 0;
+            from = 0;
+            to = v->n;
+            while (to > 0 && xp_space((int)(unsigned char)v->s[to - 1])) to = to - 1;
+            if (xp_src[j + 5] == '(') {
+                while (from < to && xp_space((int)(unsigned char)v->s[from])) from = from + 1;
+                if (from < to && (unsigned char)v->s[from] >= 0x80) return 0;
+            }
+            /* a white space character outside ASCII is not followed */
+            if (to > from && (unsigned char)v->s[to - 1] >= 0x80) return 0;
+            v = xp_text(v->s + from, to - from);
+            i = j + (xp_src[j + 5] == '(' ? 7 : 10);
+        } else if (xp_at(j, ".toString()", 0)) {
+            if (v->kind != XP_STR) return 0;
+            i = j + 11;
+        } else if (xp_at(j, ".join(", 0)) {
+            i = j + 6;
+            if (v->kind != XP_ARR || xp_args(&i, args, 1) != 1 || args[0]->kind != XP_STR) return 0;
+            for (k = 0; k < v->count; k = k + 1) {
+                if (v->items[k]->kind != XP_STR) { free(t.p); return 0; }
+                if (k > 0) xp_add(&t, args[0]->s, args[0]->n);
+                xp_add(&t, v->items[k]->s, v->items[k]->n);
+            }
+            v = xp_text(t.p ? t.p : "", t.n);
+            free(t.p);
+        } else if (xp_at(j, ".repeat(", 0)) {
+            i = j + 8;
+            if (v->kind != XP_STR || xp_args(&i, args, 1) != 1 || args[0]->kind != XP_NUM || !xp_whole(args[0]->num)) return 0;
+            if (args[0]->num * (double)v->n > XP_TEXT_MAX) return 0;
+            for (k = 0; k < (long)args[0]->num; k = k + 1) xp_add(&t, v->s, v->n);
+            v = xp_text(t.p ? t.p : "", t.n);
+            free(t.p);
+        } else if (xp_at(j, ".replaceAll(", 0)) {
+            i = j + 12;
+            if (v->kind != XP_STR || xp_args(&i, args, 2) != 2 || args[0]->kind != XP_STR || args[1]->kind != XP_STR || args[0]->n == 0) return 0;
+            k = 0;
+            while (k < v->n) {
+                if (k + args[0]->n <= v->n && memcmp(v->s + k, args[0]->s, (unsigned long)args[0]->n) == 0) {
+                    xp_add(&t, args[1]->s, args[1]->n);
+                    k = k + args[0]->n;
+                } else {
+                    xp_add(&t, v->s + k, 1);
+                    k = k + 1;
+                }
+            }
+            v = xp_text(t.p ? t.p : "", t.n);
+            free(t.p);
+        } else {
+            return 0;
+        }
+    }
+    if (!v) return 0;
+    *at = i;
+    return v;
+}
+
+static xp_val *xp_power(long *at) {
+    long i = *at;
+    long j;
+    long k;
+    double d = 1;
+    xp_val *v = xp_postfix(&i);
+    xp_val *r;
+    if (!v) return 0;
+    j = xp_ws(i);
+    if (xp_at(j, "**", 0)) {
+        j = j + 2;
+        r = xp_power(&j);
+        if (!r || v->kind != XP_NUM || r->kind != XP_NUM || !xp_whole(r->num) || r->num > 1023) return 0;
+        for (k = 0; k < (long)r->num; k = k + 1) d = d * v->num;
+        v = xp_number(d);
+        i = j;
+    }
+    *at = i;
+    return v;
+}
+
+static xp_val *xp_product(long *at) {
+    long i = *at;
+    long j;
+    xp_val *v = xp_power(&i);
+    xp_val *r;
+    while (v) {
+        j = xp_ws(i);
+        if (j >= xp_len || xp_src[j] != '*' || xp_at(j, "*=", 0)) break;
+        j = j + 1;
+        r = xp_power(&j);
+        if (!r || v->kind != XP_NUM || r->kind != XP_NUM) return 0;
+        v = xp_number(v->num * r->num);
+        i = j;
+    }
+    if (!v) return 0;
+    *at = i;
+    return v;
+}
+
+/* A value written at *at, or 0 when it is not one that can be followed; *at is moved past it
+   only then. */
+static xp_val *xp_expr(long *at) {
+    long i = *at;
+    long j;
+    int op;
+    char num[32];
+    xp_buf t;
+    xp_val *v = xp_product(&i);
+    xp_val *r;
+    while (v) {
+        j = xp_ws(i);
+        if (j >= xp_len || (xp_src[j] != '+' && xp_src[j] != '-')) break;
+        if (xp_at(j, "+=", 0) || xp_at(j, "-=", 0) || xp_at(j, "++", 0) || xp_at(j, "--", 0)) break;
+        op = xp_src[j];
+        j = j + 1;
+        r = xp_product(&j);
+        if (!r) return 0;
+        if (v->kind == XP_NUM && r->kind == XP_NUM) {
+            v = xp_number(op == '+' ? v->num + r->num : v->num - r->num);
+        } else if (op == '+' && (v->kind == XP_STR || r->kind == XP_STR)) {
+            memset(&t, 0, sizeof t);
+            if (v->kind == XP_STR) xp_add(&t, v->s, v->n);
+            else if (v->kind == XP_NUM && xp_whole(v->num)) { snprintf(num, sizeof num, "%lu", (unsigned long)v->num); xp_adds(&t, num); }
+            else { free(t.p); return 0; }
+            if (r->kind == XP_STR) xp_add(&t, r->s, r->n);
+            else if (r->kind == XP_NUM && xp_whole(r->num)) { snprintf(num, sizeof num, "%lu", (unsigned long)r->num); xp_adds(&t, num); }
+            else { free(t.p); return 0; }
+            v = xp_text(t.p ? t.p : "", t.n);
+            free(t.p);
+        } else {
+            return 0;
+        }
+        i = j;
+    }
+    if (!v) return 0;
+    *at = i;
+    return v;
+}
+
+/* ---- rows ---- */
+
+static const char *const xp_file_keys[] = { "index", "oldFileName", "oldHeader", "newFileName", "newHeader", "oldMode", "newMode",
+    "isGit", "isRename", "isCopy", "isCreate", "isDelete", "isBinary", "hunks", 0 };
+static const char *const xp_hunk_keys[] = { "oldStart", "oldLines", "newStart", "newLines", "lines", 0 };
+
+static int xp_known_keys(const xp_val *v, const char *const *keys) {
+    long k;
+    long j;
+    for (k = 0; k < v->count; k = k + 1) {
+        for (j = 0; keys[j]; j = j + 1) if (strcmp(keys[j], v->keys[k]) == 0) break;
+        if (!keys[j]) return 0;
+    }
+    return 1;
+}
+
+/* What JSON.stringify makes of the result of parsePatch that v states. */
+static int xp_files_json(const xp_val *v, xp_buf *out) {
+    long f;
+    long h;
+    long k;
+    long j;
+    long l;
+    int first;
+    int hfirst;
+    char num[32];
+    const xp_val *file;
+    const xp_val *hunk;
+    const xp_val *item;
+    const xp_val *x;
+    if (v->kind != XP_ARR) return 0;
+    xp_adds(out, "[");
+    for (f = 0; f < v->count; f = f + 1) {
+        file = v->items[f];
+        if (file->kind != XP_OBJ || !xp_known_keys(file, xp_file_keys)) return 0;
+        if (f > 0) xp_adds(out, ",");
+        xp_adds(out, "{");
+        first = 1;
+        for (k = 0; xp_file_keys[k]; k = k + 1) {
+            item = xp_get(file, xp_file_keys[k]);
+            if (!item) continue;
+            if (!first) xp_adds(out, ",");
+            first = 0;
+            xp_json_string(out, xp_file_keys[k], (long)strlen(xp_file_keys[k]));
+            xp_adds(out, ":");
+            if (strcmp(xp_file_keys[k], "hunks") != 0) {
+                if (xp_file_keys[k][0] == 'i' && xp_file_keys[k][1] == 's') {
+                    if (item->kind != XP_BOOL) return 0;
+                    xp_adds(out, item->num != 0 ? "true" : "false");
+                } else {
+                    if (item->kind != XP_STR) return 0;
+                    xp_json_string(out, item->s, item->n);
+                }
+                continue;
+            }
+            if (item->kind != XP_ARR) return 0;
+            xp_adds(out, "[");
+            for (h = 0; h < item->count; h = h + 1) {
+                hunk = item->items[h];
+                if (hunk->kind != XP_OBJ || !xp_known_keys(hunk, xp_hunk_keys)) return 0;
+                if (h > 0) xp_adds(out, ",");
+                xp_adds(out, "{");
+                hfirst = 1;
+                for (j = 0; xp_hunk_keys[j]; j = j + 1) {
+                    x = xp_get(hunk, xp_hunk_keys[j]);
+                    if (!x) continue;
+                    if (!hfirst) xp_adds(out, ",");
+                    hfirst = 0;
+                    xp_json_string(out, xp_hunk_keys[j], (long)strlen(xp_hunk_keys[j]));
+                    xp_adds(out, ":");
+                    if (j < 4) {
+                        if (x->kind != XP_NUM || !xp_whole(x->num)) return 0;
+                        snprintf(num, sizeof num, "%lu", (unsigned long)x->num);
+                        xp_adds(out, num);
+                    } else {
+                        if (x->kind != XP_ARR) return 0;
+                        xp_adds(out, "[");
+                        for (l = 0; l < x->count; l = l + 1) {
+                            if (x->items[l]->kind != XP_STR) return 0;
+                            if (l > 0) xp_adds(out, ",");
+                            xp_json_string(out, x->items[l]->s, x->items[l]->n);
+                        }
+                        xp_adds(out, "]");
+                    }
+                }
+                xp_adds(out, "}");
+            }
+            xp_adds(out, "]");
+        }
+        xp_adds(out, "}");
+    }
+    xp_adds(out, "]");
+    return 1;
+}
+
+/* The list of hunks v as the PATCH field of form h. */
+static int xp_hunks_field(const xp_val *v, xp_buf *out) {
+    long h;
+    long l;
+    long k;
+    char num[32];
+    const xp_val *hunk;
+    const xp_val *start;
+    const xp_val *lines;
+    if (v->kind != XP_ARR) return 0;
+    for (h = 0; h < v->count; h = h + 1) {
+        hunk = v->items[h];
+        if (hunk->kind != XP_OBJ || hunk->count != 2) return 0;
+        start = xp_get(hunk, "oldStart");
+        lines = xp_get(hunk, "lines");
+        if (!start || !lines || start->kind != XP_NUM || lines->kind != XP_ARR) return 0;
+        if (!xp_whole(start->num) || start->num > 4294967295.0) return 0;
+        if (h > 0) xp_add(out, "\x1e", 1);
+        snprintf(num, sizeof num, "%lu", (unsigned long)start->num);
+        xp_adds(out, num);
+        for (l = 0; l < lines->count; l = l + 1) {
+            if (lines->items[l]->kind != XP_STR) return 0;
+            for (k = 0; k < lines->items[l]->n; k = k + 1) {
+                if (lines->items[l]->s[k] == 0x1e || lines->items[l]->s[k] == 0x1f) return 0;
+            }
+            xp_add(out, "\x1f", 1);
+            xp_add(out, lines->items[l]->s, lines->items[l]->n);
+        }
+    }
+    return 1;
+}
+
+static void xp_field(const char *s, long n) {
+    xp_puts("\t");
+    xp_put_escaped(s, n);
+}
+
+static void xp_origin(long pos) {
+    char o[64];
+    snprintf(o, sizeof o, "\tdiff.test.ts:%ld\n", xp_line(xp_row_at > 0 ? xp_row_at : pos));
+    xp_puts(o);
+}
+
+/* The expect statement at i, when it is one of those that give a row. */
+static void xp_expect(long i) {
+    long pos = i;
+    long j = xp_ws(i + 7);
+    int thrower = 0;
+    int which;
+    int how = 0;
+    xp_val *a1;
+    xp_val *a2 = 0;
+    xp_val *m;
+    xp_val *code;
+    xp_val *message;
+    xp_val *args[2];
+    xp_buf t;
+    xp_buf p;
+    memset(&t, 0, sizeof t);
+    memset(&p, 0, sizeof p);
+    if (xp_at(j, "() =>", 0)) { thrower = 1; j = xp_ws(j + 5); }
+    if (xp_at(j, "diff.parsePatch(", 0)) { which = 'p'; j = j + 16; }
+    else if (xp_at(j, "diff.applyPatch(", 0)) { which = 'a'; j = j + 16; }
+    else return;
+    if (xp_args(&j, args, which == 'p' ? 1 : 2) != (which == 'p' ? 1 : 2)) return;
+    a1 = args[0];
+    if (which == 'a') a2 = args[1];
+    j = xp_ws(j);
+    if (j >= xp_len || xp_src[j] != ')') return;
+    j = j + 1;
+    if (thrower && xp_at(j, ".toThrow(", 0)) { how = 't'; j = j + 9; }
+    else if (!thrower && which == 'p' && xp_at(j, ".toStrictEqual(", 0)) { how = 'e'; j = j + 15; }
+    else if (!thrower && which == 'p' && xp_at(j, ".toEqual(", 0)) { how = 'e'; j = j + 9; }
+    else if (!thrower && which == 'a' && xp_at(j, ".toBe(", 0)) { how = 'b'; j = j + 6; }
+    else return;
+    if (xp_args(&j, args, 1) != 1) return;
+    m = args[0];
+    j = xp_ws(j);
+    if (j >= xp_len || xp_src[j] != ';') return;
+    if (a1->kind != XP_STR) return;
+    if (which == 'p' && how == 'e') {
+        if (!xp_files_json(m, &t)) { free(t.p); return; }
+        xp_puts("parses");
+        xp_field(a1->s, a1->n);
+        xp_field(t.p, t.n);
+        xp_origin(pos);
+        xp_counts[0] = xp_counts[0] + 1;
+        free(t.p);
+        return;
+    }
+    if (which == 'p') {
+        if (m->kind != XP_ERR) return;
+        xp_puts("rejects");
+        xp_field(a1->s, a1->n);
+        xp_field(m->s, m->n);
+        xp_origin(pos);
+        xp_counts[1] = xp_counts[1] + 1;
+        return;
+    }
+    if (a2->kind == XP_STR) xp_add(&p, a2->s, a2->n);
+    else if (!xp_hunks_field(a2, &p)) { free(p.p); return; }
+    if (how == 'b') {
+        if (m->kind != XP_STR) { free(p.p); return; }
+        xp_puts("applies");
+        xp_puts(a2->kind == XP_STR ? "\tt" : "\th");
+        xp_field(a1->s, a1->n);
+        xp_field(p.p ? p.p : "", p.n);
+        xp_field(m->s, m->n);
+        xp_origin(pos);
+        xp_counts[2] = xp_counts[2] + 1;
+        free(p.p);
+        return;
+    }
+    if (m->kind == XP_ERR) {
+        xp_adds(&t, "SyntaxError");
+        message = m;
+    } else if (m->kind == XP_MATCH) {
+        static const char *const keys[] = { "code", "message", 0 };
+        if (!xp_known_keys(m->items[0], keys)) { free(p.p); return; }
+        code = xp_get(m->items[0], "code");
+        message = xp_get(m->items[0], "message");
+        if (!code || code->kind != XP_STR || (message && message->kind != XP_STR)) { free(p.p); return; }
+        if (strcmp(code->s, "ERR_PATCH_DOES_NOT_APPLY") != 0 && strcmp(code->s, "ERR_INVALID_ARG_VALUE") != 0) { free(p.p); return; }
+        xp_adds(&t, code->s);
+    } else {
+        free(p.p);
+        return;
+    }
+    xp_puts("fails");
+    xp_puts(a2->kind == XP_STR ? "\tt" : "\th");
+    xp_field(a1->s, a1->n);
+    xp_field(p.p ? p.p : "", p.n);
+    xp_field(t.p, t.n);
+    xp_field(message ? message->s : "", message ? message->n : 0);
+    xp_origin(pos);
+    xp_counts[3] = xp_counts[3] + 1;
+    free(p.p);
+    free(t.p);
+}
+
+/* ---- statements ---- */
+
+static int xp_control(long i) {
+    return xp_at(i, "if", 1) || xp_at(i, "for", 1) || xp_at(i, "while", 1) || xp_at(i, "function", 1) || xp_at(i, "try", 1) || xp_at(i, "switch", 1) || xp_at(i, "do", 1);
+}
+
+/* Past the statement that starts at i (not beyond end). */
+static long xp_stmt_end(long i, long end) {
+    long j;
+    if (xp_control(i)) {
+        for (;;) {
+            while (i < end && xp_ident_char((int)(unsigned char)xp_src[i])) i = i + 1;
+            i = xp_ws(i);
+            /* function NAME */
+            while (i < end && xp_ident_char((int)(unsigned char)xp_src[i])) i = i + 1;
+            i = xp_ws(i);
+            if (i < end && xp_src[i] == '(') {
+                i = xp_skip_brackets(i);
+                if (i < 0) return end;
+                i = xp_ws(i);
+            }
+            /* a result type */
+            if (i < end && xp_src[i] == ':') { while (i < end && xp_src[i] != '{' && xp_src[i] != ';') i = i + 1; }
+            if (i < end && xp_src[i] == '{') {
+                i = xp_skip_brackets(i);
+                if (i < 0) return end;
+                j = xp_ws(i);
+                if (xp_at(j, "else", 1) || xp_at(j, "catch", 1) || xp_at(j, "finally", 1)) { i = j; continue; }
+                return i;
+            }
+            break;
+        }
+    }
+    while (i >= 0 && i < end) {
+        char c = xp_src[i];
+        if (c == ';') return i + 1;
+        if (c == '"' || c == '\'' || c == '`') { i = xp_skip_string(i); continue; }
+        if (c == '/' && i + 1 < xp_len && (xp_src[i + 1] == '/' || xp_src[i + 1] == '*')) { i = xp_ws(i); continue; }
+        if (c == '(' || c == '[' || c == '{') { i = xp_skip_brackets(i); continue; }
+        i = i + 1;
+    }
+    return end;
+}
+
+/* `const` (or let, var) at i: the names it declares.  Only `const NAME = VALUE;` and
+   `const NAME = (PARAMETERS) => VALUE;` give NAME something to stand for. */
+static void xp_declare(long i, int is_const) {
+    long j = xp_ws(i + (is_const ? 5 : 3));
+    long k;
+    long m;
+    long close;
+    char name[XP_NAME];
+    char names[XP_PARAMS * XP_NAME];
+    xp_val *v = 0;
+    if (j < xp_len && (xp_src[j] == '[' || xp_src[j] == '{')) {
+        close = xp_skip_brackets(j);
+        if (close < 0) return;
+        for (k = j; k < close; k = k + 1) {
+            if (xp_ident_char((int)(unsigned char)xp_src[k]) && !xp_ident_char((int)(unsigned char)xp_src[k - 1])) {
+                if (xp_ident(k, name) > 0) xp_bind_set(name, 0);
+            }
+        }
+        return;
+    }
+    j = xp_ident(j, name);
+    if (j < 0) return;
+    k = xp_ws(j);
+    if (k < xp_len && xp_src[k] == ':') {
+        /* a type: up to the = that is not a part of => or == */
+        while (k < xp_len && xp_src[k] != ';' && !(xp_src[k] == '=' && xp_src[k + 1] != '>' && xp_src[k + 1] != '=')) k = k + 1;
+    }
+    if (!is_const || k >= xp_len || xp_src[k] != '=') { xp_bind_set(name, 0); return; }
+    k = xp_ws(k + 1);
+    m = -1;
+    if (xp_src[k] == '(') {
+        if (xp_params(k, 0, names, &m) < 0) m = -1;
+    } else if (xp_ident(k, names) > 0) {
+        m = xp_ident(k, names);
+    }
+    if (m > 0) {
+        m = xp_ws(m);
+        /* a result type is not read */
+        if (xp_at(m, "=>", 0)) {
+            m = xp_ws(m + 2);
+            if (m < xp_len && xp_src[m] != '{') {
+                v = xp_new(XP_FN);
+                v->n = k;
+                v->bare = xp_src[k] != '(';
+                v->body = m;
+                v->scope = xp_nbinds;
+            }
+            xp_bind_set(name, v);
+            return;
+        }
+    }
+    v = xp_expr(&k);
+    k = xp_ws(k);
+    if (v && (k >= xp_len || xp_src[k] != ';')) v = 0;
+    xp_bind_set(name, v);
+}
+
+/* `NAME, () => {` or `NAME, (PARAMETERS) => {` after the ( of describe, test or the second
+   bracket of test.each, at i: where the body opens, or -1.  With names, the parameters are
+   read into it and counted in *count (bare: one name without brackets). */
+static long xp_body(long i, char *names, long *count) {
+    long j = xp_ws(i);
+    long end = 0;
+    long n;
+    if (j >= xp_len || (xp_src[j] != '"' && xp_src[j] != '\'' && xp_src[j] != '`')) return -1;
+    j = xp_skip_string(j);
+    if (j < 0) return -1;
+    j = xp_ws(j);
+    if (j >= xp_len || xp_src[j] != ',') return -1;
+    j = xp_ws(j + 1);
+    n = xp_params(j, xp_src[j] != '(', names, &end);
+    if (n < 0) return -1;
+    if (count) *count = n;
+    else if (n != 0) return -1;
+    j = xp_ws(end);
+    if (!xp_at(j, "=>", 0)) return -1;
+    j = xp_ws(j + 2);
+    if (j >= xp_len || xp_src[j] != '{') return -1;
+    return j;
+}
+
+/* The statements from i up to end: of the file or a describe, or (in_test) of a test. */
+static void xp_block(long i, long end, int in_test) {
+    long saved;
+    long open;
+    long close;
+    long j;
+    long k;
+    long a;
+    long b;
+    long count;
+    long r;
+    int cond;
+    char name[XP_NAME];
+    char names[XP_PARAMS * XP_NAME];
+    xp_val *v;
+    xp_val *row;
+    for (;;) {
+        i = xp_ws(i);
+        if (i >= end) return;
+        if (xp_at(i, "const", 1) || xp_at(i, "let", 1) || xp_at(i, "var", 1)) {
+            xp_declare(i, xp_at(i, "const", 1));
+            i = xp_stmt_end(i, end);
+            continue;
+        }
+        if (in_test) {
+            if (xp_at(i, "expect(", 0)) {
+                xp_expect(i);
+                i = xp_stmt_end(i, end);
+                continue;
+            }
+            if (!xp_at(i, "if", 1)) return;
+            j = xp_ws(i + 2);
+            if (j >= end || xp_src[j] != '(') return;
+            j = xp_ws(j + 1);
+            cond = -1;
+            if (xp_at(j, "typeof", 1)) {
+                j = xp_ws(j + 6);
+                j = xp_ident(j, name);
+                if (j < 0) return;
+                j = xp_ws(j);
+                if (!xp_at(j, "=== \"string\"", 0)) return;
+                j = xp_ws(j + 12);
+                v = xp_lookup(name);
+                if (!v || v->kind == XP_UNKNOWN) return;
+                cond = v->kind == XP_STR;
+            } else {
+                j = xp_ident(j, name);
+                if (j < 0) return;
+                j = xp_ws(j);
+                if (!xp_at(j, "=== undefined", 1)) return;
+                j = xp_ws(j + 13);
+                v = xp_lookup(name);
+                if (!v || v->kind == XP_UNKNOWN) return;
+                cond = v->kind == XP_UNDEF;
+            }
+            if (j >= end || xp_src[j] != ')') return;
+            a = xp_ws(j + 1);
+            if (!xp_at(a, "expect(", 0)) return;
+            j = xp_stmt_end(a, end);
+            b = -1;
+            k = xp_ws(j);
+            if (xp_at(k, "else", 1)) {
+                b = xp_ws(k + 4);
+                if (!xp_at(b, "expect(", 0)) return;
+                j = xp_stmt_end(b, end);
+            }
+            if (cond) xp_expect(a);
+            else if (b >= 0) xp_expect(b);
+            i = j;
+            continue;
+        }
+        if (xp_at(i, "describe(", 0) || xp_at(i, "test(", 0) || xp_at(i, "it(", 0)) {
+            j = i;
+            while (xp_src[j] != '(') j = j + 1;
+            open = xp_body(j + 1, names, 0);
+            close = open < 0 ? -1 : xp_skip_brackets(open);
+            if (close > 0 && close <= end) {
+                saved = xp_nbinds;
+                xp_block(open + 1, close - 1, xp_src[i] != 'd');
+                xp_nbinds = saved;
+            }
+            i = xp_stmt_end(i, end);
+            continue;
+        }
+        if (xp_at(i, "test.each(", 0)) {
+            j = i + 10;
+            v = xp_expr(&j);
+            k = v ? xp_ws(j) : -1;
+            if (v && v->kind == XP_ARR && k < end && xp_src[k] == ')') {
+                k = xp_ws(k + 1);
+                count = 0;
+                open = (k < end && xp_src[k] == '(') ? xp_body(k + 1, names, &count) : -1;
+                close = open < 0 ? -1 : xp_skip_brackets(open);
+                for (r = 0; close > 0 && close <= end && r < v->count; r = r + 1) {
+                    row = v->items[r];
+                    if (row->kind == XP_UNKNOWN) continue;
+                    saved = xp_nbinds;
+                    for (k = 0; k < count; k = k + 1) {
+                        if (row->kind == XP_ARR) xp_bind_set(names + k * XP_NAME, k < row->count ? row->items[k] : xp_new(XP_UNDEF));
+                        else xp_bind_set(names + k * XP_NAME, k == 0 ? row : xp_new(XP_UNDEF));
+                    }
+                    xp_row_at = row->at;
+                    xp_block(open + 1, close - 1, 1);
+                    xp_row_at = 0;
+                    xp_nbinds = saved;
+                }
+            }
+            i = xp_stmt_end(i, end);
+            continue;
+        }
+        if (xp_at(i, "function", 1)) {
+            j = xp_ws(i + 8);
+            if (xp_ident(j, name) > 0) xp_bind_set(name, 0);
+        }
+        i = xp_stmt_end(i, end);
+    }
+}
+
+int main(int argc, char **argv) {
+    char path[XP_PATH];
+    unsigned char *buf = 0;
+    int64_t n = 0;
+    int rc;
+    long total;
+    if (argc != 3) {
+        fprintf(stderr, "usage: extract-patch-vectors BUN_CHECKOUT OUT_DIR\n");
+        return 2;
+    }
+    snprintf(path, sizeof path, "%s/test/js/bun/diff/diff.test.ts", argv[1]);
+    rc = sy_read_file(path, &buf, &n, XP_FILE_MAX);
+    if (rc < 0) { fprintf(stderr, "extract-patch-vectors: cannot read %s (%d)\n", path, rc); return 2; }
+    xp_src = (const char *)buf;
+    xp_len = (long)n;
+    xp_puts("# Vectors of Bun.diff's parsePatch and applyPatch, made by tools/extract-patch-vectors.cx from\n");
+    xp_puts("# test/js/bun/diff/diff.test.ts of oven-sh/bun.  Do not edit: run the tool again.\n");
+    xp_block(0, xp_len, 0);
+    mm_free(buf);
+    if (xp_overflow) { fprintf(stderr, "extract-patch-vectors: too many vectors\n"); return 2; }
+    snprintf(path, sizeof path, "%s/patch.vectors.tsv", argv[2]);
+    rc = sy_write_file(path, xp_out, xp_outn, 0644);
+    if (rc < 0) { fprintf(stderr, "extract-patch-vectors: cannot write %s (%d)\n", path, rc); return 2; }
+    total = xp_counts[0] + xp_counts[1] + xp_counts[2] + xp_counts[3];
+    printf("CXBUN_EXTRACT_PATCH total=%ld parses=%ld rejects=%ld applies=%ld fails=%ld\n", total, xp_counts[0], xp_counts[1], xp_counts[2], xp_counts[3]);
+    return total >= XP_AT_LEAST ? 0 : 1;
+}
