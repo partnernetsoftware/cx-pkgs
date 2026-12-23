@@ -61,8 +61,8 @@ An environment is a plain directory: copy it to fork it.
 
 In an environment the Windows path length limits hold, because the paths a program sees there
 are Windows paths: a path whose full form reaches 260 characters fails unless it is written in
-the `\\?\` form (`ERROR_PATH_NOT_FOUND` for a whole path, `ERROR_FILENAME_EXCED_RANGE` for a
-relative one), `CreateDirectory` stops at 248 and `SetCurrentDirectory` at 259. Lengths are
+the `\\?\` form (`ERROR_PATH_NOT_FOUND`), `CreateDirectory` stops at 248 and `SetCurrentDirectory` at 259
+(both `ERROR_FILENAME_EXCED_RANGE`); the values are those of a native run. Lengths are
 counted in UTF-16 units. Without `--root` the paths are host paths under a made-up `C:` and no
 limit is applied. `pkgs/win/check-path-limits.cx` measures the limits and runs on real Windows
 and here.
