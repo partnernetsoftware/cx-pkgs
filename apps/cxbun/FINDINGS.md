@@ -33,7 +33,7 @@ ratios, not as exact figures.
 | F18 | Reading a number is slow: `strtod` takes 2.5 microseconds, whatever the text. `%.17g` is 3 times glibc on the default backend and 18 times on Tape. (Printing the shortest form that reads back took 30 to 34 microseconds; `text.num` does it in 0.3 since cx-pkgs PR 432) | 26x glibc reading |
 | F19 | std knows no Unicode property: nothing says whether a code point is a letter, may start an identifier, or is white space | std, missing |
 | F20 | Suspected, by elimination only: on win/arm64 the default backend converts an `unsigned long long` to `double` wrongly. The same source gave Bun's answers on the five other targets and failed there, and passed once the conversion went through two signed halves | wrong value, one target, not confirmed |
-| F21 | `mem.map`, std's map from a text to a pointer, looks at every entry for each lookup and allows 64 maps at a time: putting in 40,000 keys takes 3.6 s. A reader that must find a key in a table of any size writes its own index | std, quadratic |
+| F21 | `mem.map`, std's map from a text to a pointer, looks at every entry for each lookup and allows 64 maps at a time: putting in 40,000 keys takes 3.6 s. A reader that must find a key in a table of any size writes its own index. **Fixed in std**: `mem.map` has a hash table now, 40,000 keys take 0.014 s, and any number of maps | std, quadratic, closed |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -786,3 +786,15 @@ printer's key order.
 
 A map in std that grows a real table (same interface: the handle could stay, the limit of
 64 and the scan could not) would have served all four.
+
+**Closed.** `std/mem/map.cx` now keeps a hash table over its entries (open addressing, at
+most half full) behind the same seven functions, and hands out any number of handles. The
+program above, after the change:
+
+| keys | 40,000 | 400,000 | 1,600,000 |
+| --- | --- | --- | --- |
+| cx default | 0.014 s | 0.15 s | 0.75 s |
+
+`std/mem/tests/check-map.cx` compares it with a scanning twin on 60,000 random steps. The
+four tables written by hand in cxbun stay as they are for now; the next part that needs a
+map takes `mem.map`.
