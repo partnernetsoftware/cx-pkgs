@@ -436,7 +436,13 @@ These are the places where a pass here can still fail on Windows, or the reverse
   `SetFileCompletionNotificationModes` works on that handle only, and
   `WSAIoctl(SIO_BASE_HANDLE)` answers with the socket itself. A request for more than one
   socket, or with a timeout other than none and for ever, ends the run by name.
-  `pkgs/win/check-afd-poll.cx` prints every answer on real Windows and here.
+  As measured on Windows, a request answered at once still gives its packet, and its
+  `IO_STATUS_BLOCK` and output are written when that packet is taken, unless the handle
+  skips the port on success; nothing ready with timeout 0 is a success that names no
+  socket. `pkgs/win/check-afd-poll.cx` holds every answer as measured on Windows Server 2025
+  and on Windows 11 arm64.
+- `GetQueuedCompletionStatusEx` reports each packet's status in the entry's `Internal`
+  field and never reads through the entry's pointer, which is the caller's own value.
 - A job object can report to a completion port
   (`SetInformationJobObject(JobObjectAssociateCompletionPortInformation)`): a packet when a
   process joins, one when a member ends, and one when the job runs empty, with the process
