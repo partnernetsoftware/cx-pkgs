@@ -127,9 +127,17 @@ for the style sheet parts to share, and `bun/cssel.cx` is derived from `src/css/
 nth and identifier code of `src/css/css_parser.rs`; the selector code of Lightning CSS in turn
 follows the `selectors` crate of the Servo project, also under the MPL 2.0. Both files are
 kept under the MPL 2.0 like the two above and say so at their top.
+`bun/csstl.cx` is derived from `src/css/properties/custom.rs` (`TokenList`, `Variable`,
+`EnvironmentVariable`, `UnresolvedColor`) and the token writers of `src/css/css_parser.rs`,
+`bun/cssrule.cx` from `src/css/declaration.rs`, `src/css/properties/prefix_handler.rs`, the
+rule minifier of `src/css/rules/mod.rs`, `rules/style.rs` and the rule body parser of
+`src/css/css_parser.rs`, and `bun/cssprop.cx` is generated from
+`src/css/properties/property_table.rs`. All three follow Lightning CSS through Bun, are kept
+under the MPL 2.0 and say so at their top.
 `tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
 the MPL 2.0 notice itself (its tests are those of Lightning CSS); the vector file is under
-the MPL 2.0 as well and says so in its first lines. `tests/vectors/css-compare*.txt` hold
+the MPL 2.0 as well and says so in its first lines. `tests/vectors/css-compare*.txt` and
+`css-sheet-compare*.txt` hold
 generated inputs and the answers of Bun 1.5.0.
 `tests/vectors/color.vectors.tsv` is derived from `test/js/bun/css/color.test.ts` and
 `__snapshots__/color.test.ts.snap`, which are Bun's own; `tests/vectors/color-compare*.txt`

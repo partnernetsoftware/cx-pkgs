@@ -773,6 +773,29 @@ now use. 120,000 random style rules (12 MB), each read and written:
   in C that is one struct with every field any variant needs and a kind to say which are
   meant.
 
+The twenty-third part, style rules with values kept as tokens (`bun/csstl.cx`, 1,100 lines,
+`bun/cssrule.cx`, 820 lines, and the generated `bun/cssprop.cx`, from
+`src/css/properties/custom.rs`, `declaration.rs` and `rules/mod.rs`), makes the CSS part
+five modules that use one another. 80,000 random style sheets (14 MB), each read, its
+rules merged, and written:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 2.25 s | 2.16 s | 1.38 s | 0.65 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 4 40000 sheet > t.txt && cat t.txt t.txt > t2.txt && time cxbun css lines t2.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.4 times optimized C, best of five runs each, Tape 4%
+  ahead of the default backend: the ratios of part 22, on code that allocates far more
+  (every token of every value is a node in an arena).
+- 2,200 new lines in three modules built on both compilers and both backends at the first
+  try, and both builds give the bytes of the gcc build for the 80,000 sheets.
+- No new finding. F6 is felt once more: a token of a value is a variant (a colour, a
+  length with its unit, a `var()` with a fallback list, a raw text), and upstream compares
+  two declarations with a derived `eql`; here each comparison is written out by hand, and
+  the one mistake of the part was there (two `none` channels must compare equal, which a
+  float `==` does not give).
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
