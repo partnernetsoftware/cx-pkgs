@@ -1,0 +1,375 @@
+#pragma cx module car
+#pragma cx use mem.bytes
+#pragma cx use crypto.sha256
+#pragma cx use p2p.mf
+#pragma cx use p2p.pb
+#pragma cx use p2p.cbor
+/* p2p.car -- CAR v1 (Content Addressable aRchive, ipld/specs transport/car/carv1): a header and a stream of blocks.
+ *   archive = varint(len(header)) header { section }     header  = dag-cbor {"roots": [CID ...], "version": 1}
+ *   section = varint(len(cid) + len(data)) cid data
+ *
+ *   Reading
+ *     car_open(&r, rd, ctx, verify)   read and check the header: roots, version 1 and nothing else in it; rd(ctx, buf, n) reads up to n bytes, 0 at the end
+ *     car_mem_read / car_mem_t        a source over a memory buffer
+ *     car_next(&r, &cid, &cl, &data, &dl)   next block: 1, 0 at a clean end, or -EBADMSG (cut or malformed), -ENOTSUP (verify on and an unknown hash),
+ *                                     -EIO (data does not match its CID). cid and data are valid until the next call.
+ *                                     verify=1 checks sha2-256 and identity CIDs against the data; other hashes are refused (-ENOTSUP) unless verify=0.
+ *     car_import(&r, put, ctx)        put(ctx, cid, cl, data, dl) every remaining block; the count or -errno
+ *   Writing
+ *     car_w_init(&w, wr, ctx); car_w_header(&w, roots, rootlens, n)  (at least one root); car_w_block(&w, cid, cl, data, dl)
+ *     car_buf_t / car_buf_write       a sink into a memory buffer
+ *     car_export(&w, root, rl, get, ctx, verify)   after the header, write the blocks of the DAG under `root`, each once, depth first in link order, as go-car does:
+ *                                     dag-pb, dag-cbor and raw blocks are followed (links read from the block); another codec is -ENOTSUP;
+ *                                     blocks whose CID is an identity hash are not stored (their data is the digest) but are still followed.
+ *                                     verify=1 re-hashes every block against its CID (-EIO when it differs). -ENOENT when get has no block.
+ * Limits: a header up to 1 MiB with up to 64 roots, CIDs up to 128 bytes, one section up to 8 MiB. Spec only: nothing here is taken from go-car. */
+enum { CAR_MAXCID = 128, CAR_MAXROOTS = 64, CAR_MAXHDR = 1 << 20, CAR_MAXSEC = 8 << 20, CAR_MAXDEPTH = 512 };
+
+typedef long (*car_read_fn)(void *ctx, void *buf, long n);
+typedef int (*car_write_fn)(void *ctx, const void *p, long n);
+typedef int (*car_put_fn)(void *ctx, const unsigned char *cid, int cl, const unsigned char *blk, long bl);
+typedef int (*car_get_fn)(void *ctx, const unsigned char *cid, int cl, const unsigned char **blk, long *bl);
+
+typedef struct {
+    car_read_fn rd; void *rctx;
+    int nroots, verify;
+    unsigned char roots[CAR_MAXROOTS][CAR_MAXCID]; int rootlen[CAR_MAXROOTS];
+    unsigned char *sec; long seccap;
+    long nblocks;
+} car_r;
+
+typedef struct { const unsigned char *b; long n, off; } car_mem_t;
+long car_mem_read(void *ctx, void *buf, long n) {
+    car_mem_t *m = (car_mem_t *)ctx;
+    long k = m->n - m->off;
+    if (k > n) k = n;
+    if (k > 0) { memcpy(buf, m->b + m->off, (size_t)k); m->off += k; }
+    return k < 0 ? 0 : k;
+}
+
+/* exactly n bytes: 1; clean end before the first byte: 0; cut short: -EBADMSG */
+static int car_rd_all(car_r *r, void *buf, long n) {
+    unsigned char *p = (unsigned char *)buf;
+    long got = 0;
+    while (got < n) {
+        long k = r->rd(r->rctx, p + got, n - got);
+        if (k < 0) return (int)k;
+        if (k == 0) return got == 0 ? 0 : -EBADMSG;
+        got += k;
+    }
+    return 1;
+}
+
+/* unsigned varint from the stream: 1, 0 at a clean end, -EBADMSG */
+static int car_rd_uv(car_r *r, unsigned long long *v) {
+    unsigned long long x = 0;
+    int i;
+    for (i = 0; i < 9; i++) {
+        unsigned char b;
+        int rc = car_rd_all(r, &b, 1);
+        if (rc == 0) return i == 0 ? 0 : -EBADMSG;
+        if (rc < 0) return rc;
+        x |= (unsigned long long)(b & 0x7f) << (7 * i);
+        if (!(b & 0x80)) { if (i > 0 && b == 0) return -EBADMSG; *v = x; return 1; }
+    }
+    return -EBADMSG;
+}
+
+static int car_grow(car_r *r, long need) {
+    if (need > r->seccap) {
+        unsigned char *q = (unsigned char *)realloc(r->sec, (size_t)need);
+        if (!q) return -ENOMEM;
+        r->sec = q; r->seccap = need;
+    }
+    return 0;
+}
+
+void car_close(car_r *r) { free(r->sec); r->sec = 0; r->seccap = 0; }
+
+int car_open(car_r *r, car_read_fn rd, void *ctx, int verify) {
+    unsigned long long hl, ver;
+    const unsigned char *p, *roots;
+    long rl, used, n;
+    cbor_item_t it;
+    int rc;
+    unsigned long long i;
+    memset(r, 0, sizeof *r);
+    r->rd = rd; r->rctx = ctx; r->verify = verify;
+    rc = car_rd_uv(r, &hl);
+    if (rc <= 0) return rc == 0 ? -EBADMSG : rc;
+    if (hl == 0 || hl > CAR_MAXHDR) return -EBADMSG;
+    rc = car_grow(r, (long)hl); if (rc < 0) return rc;
+    rc = car_rd_all(r, r->sec, (long)hl);
+    if (rc <= 0) { car_close(r); return rc == 0 ? -EBADMSG : rc; }
+    n = (long)hl;
+    /* exactly the two keys of the spec, strictly valid dag-cbor */
+    if (cbor_walk(r->sec, n, 0, 0) != 0) { car_close(r); return -EBADMSG; }
+    used = cbor_item(r->sec, n, &it);
+    if (used < 0 || it.type != CBOR_MAP || it.u != 2) { car_close(r); return -EBADMSG; }
+    if (cbor_map_get(r->sec, n, "version", &p, &rl) != 0 || cbor_item(p, rl, &it) < 0 || it.type != CBOR_UINT || it.u != 1) { car_close(r); return -EBADMSG; }
+    ver = it.u; (void)ver;
+    if (cbor_map_get(r->sec, n, "roots", &roots, &rl) != 0) { car_close(r); return -EBADMSG; }
+    used = cbor_item(roots, rl, &it);
+    if (used < 0 || it.type != CBOR_ARRAY || it.u > CAR_MAXROOTS) { car_close(r); return -EBADMSG; }
+    r->nroots = (int)it.u;
+    for (i = 0; i < it.u; i++) {
+        cbor_item_t l;
+        long k = cbor_item(roots + used, rl - used, &l);
+        if (k < 0 || l.type != CBOR_LINK || l.n > CAR_MAXCID) { car_close(r); return -EBADMSG; }
+        memcpy(r->roots[i], l.p, (size_t)l.n); r->rootlen[i] = (int)l.n;
+        used += k;
+    }
+    return 0;
+}
+
+int car_root(const car_r *r, int i, const unsigned char **cid, int *cl) {
+    if (i < 0 || i >= r->nroots) return -ENOENT;
+    *cid = r->roots[i]; *cl = r->rootlen[i];
+    return 0;
+}
+
+/* multihash inside a binary CID: its code, and where the digest is */
+static int car_mh(const unsigned char *cid, long cl, unsigned long long *code, const unsigned char **dig, long *dl) {
+    unsigned long long v, c, dlen;
+    long o = 0;
+    int k;
+    if (cl == 34 && cid[0] == MF_SHA2_256 && cid[1] == 32) { *code = MF_SHA2_256; *dig = cid + 2; *dl = 32; return 0; }
+    k = mf_uv_get(cid, cl, &v); if (k < 0) return -EBADMSG;
+    o = k;
+    k = mf_uv_get(cid + o, cl - o, &c); if (k < 0) return -EBADMSG;
+    o += k;
+    if (mf_mh_parse(cid + o, cl - o, code, &dlen, dig) < 0) return -EBADMSG;
+    *dl = (long)dlen;
+    return 0;
+}
+
+/* does the data match the CID? 0, -EIO, or -ENOTSUP for a hash we cannot compute */
+static int car_check(const unsigned char *cid, long cl, const unsigned char *data, long dl) {
+    unsigned long long code; const unsigned char *dig; long dgl;
+    if (car_mh(cid, cl, &code, &dig, &dgl) < 0) return -EBADMSG;
+    if (code == MF_IDENTITY) return (dgl == dl && (dl == 0 || memcmp(dig, data, (size_t)dl) == 0)) ? 0 : -EIO;
+    if (code == MF_SHA2_256 && dgl == 32) {
+        unsigned char h[32];
+        cs_sha256(data, dl, h);
+        return memcmp(h, dig, 32) == 0 ? 0 : -EIO;
+    }
+    return -ENOTSUP;
+}
+
+int car_next(car_r *r, const unsigned char **cid, int *cl, const unsigned char **data, long *dl) {
+    unsigned long long sl;
+    long c;
+    int rc;
+    rc = car_rd_uv(r, &sl);
+    if (rc <= 0) return rc;
+    if (sl == 0 || sl > CAR_MAXSEC) return -EBADMSG;
+    rc = car_grow(r, (long)sl); if (rc < 0) return rc;
+    rc = car_rd_all(r, r->sec, (long)sl);
+    if (rc <= 0) return rc == 0 ? -EBADMSG : rc;
+    c = mf_cid_bin_len(r->sec, (long)sl);
+    if (c < 0 || c > CAR_MAXCID) return -EBADMSG;
+    if (r->verify) { rc = car_check(r->sec, c, r->sec + c, (long)sl - c); if (rc < 0) return rc; }
+    *cid = r->sec; *cl = (int)c; *data = r->sec + c; *dl = (long)sl - c;
+    r->nblocks++;
+    return 1;
+}
+
+int car_import(car_r *r, car_put_fn put, void *ctx) {
+    const unsigned char *cid, *data; int cl, rc; long dl, n = 0;
+    while ((rc = car_next(r, &cid, &cl, &data, &dl)) == 1) {
+        int pr = put(ctx, cid, cl, data, dl);
+        if (pr < 0) return pr;
+        n++;
+    }
+    return rc < 0 ? rc : (int)n;
+}
+
+/* ---------- writer ---------- */
+typedef struct { car_write_fn wr; void *wctx; long written; int err; } car_w;
+typedef struct { unsigned char *b; long cap, n; } car_buf_t;
+
+int car_buf_write(void *ctx, const void *p, long n) {
+    car_buf_t *b = (car_buf_t *)ctx;
+    if (n < 0 || b->n + n > b->cap) return -ERANGE;
+    memcpy(b->b + b->n, p, (size_t)n); b->n += n;
+    return 0;
+}
+
+void car_w_init(car_w *w, car_write_fn wr, void *ctx) { w->wr = wr; w->wctx = ctx; w->written = 0; w->err = 0; }
+
+static void car_wput(car_w *w, const void *p, long n) {
+    int rc;
+    if (w->err || n == 0) return;
+    rc = w->wr(w->wctx, p, n);
+    if (rc < 0) w->err = rc; else w->written += n;
+}
+
+int car_w_header(car_w *w, const unsigned char *const *roots, const int *rootlen, int n) {
+    unsigned char lenb[10];
+    unsigned char *hb;
+    long cap = 64 + (long)n * (CAR_MAXCID + 8);
+    cbor_w c;
+    int i, k;
+    if (n < 1 || n > CAR_MAXROOTS) return -EINVAL;
+    hb = (unsigned char *)malloc((size_t)cap);
+    if (!hb) return -ENOMEM;
+    cbor_w_init(&c, hb, cap);
+    cbor_put_map(&c, 2);
+    cbor_put_text(&c, "roots");
+    cbor_put_array(&c, n);
+    for (i = 0; i < n; i++) cbor_put_link(&c, roots[i], rootlen[i]);
+    cbor_put_text(&c, "version");
+    cbor_put_uint(&c, 1);
+    if (c.err) { free(hb); return c.err; }
+    k = mf_uv_put((unsigned long long)c.n, lenb);
+    car_wput(w, lenb, k);
+    car_wput(w, hb, c.n);
+    free(hb);
+    return w->err;
+}
+
+int car_w_block(car_w *w, const unsigned char *cid, int cl, const unsigned char *data, long dl) {
+    unsigned char lenb[10];
+    int k;
+    if (mf_cid_bin_len(cid, cl) != cl || cl > CAR_MAXCID || dl < 0 || dl + cl > CAR_MAXSEC) return -EINVAL;
+    k = mf_uv_put((unsigned long long)(cl + dl), lenb);
+    car_wput(w, lenb, k); car_wput(w, cid, cl); car_wput(w, data, dl);
+    return w->err;
+}
+
+/* ---------- export of a DAG ---------- */
+typedef struct { unsigned char *pool; long pn, pcap; long *tab; long tcap, cnt; } car_seen;
+
+static unsigned long car_hash(const unsigned char *p, int n) {
+    unsigned long h = 1469598103UL;
+    int i;
+    for (i = 0; i < n; i++) { h ^= p[i]; h *= 16777619UL; }
+    return h;
+}
+
+static int car_seen_find(const car_seen *s, const unsigned char *cid, int cl, unsigned long h) {
+    long i = (long)(h % (unsigned long)s->tcap);
+    while (s->tab[i]) {
+        const unsigned char *e = s->pool + s->tab[i] - 1;
+        if (e[0] == cl && memcmp(e + 1, cid, (size_t)cl) == 0) return 1;
+        i = (i + 1) % s->tcap;
+    }
+    return 0;
+}
+
+static int car_seen_add(car_seen *s, const unsigned char *cid, int cl) {
+    unsigned long h = car_hash(cid, cl);
+    long i;
+    if (s->tcap == 0 || (s->cnt + 1) * 2 > s->tcap) {
+        long nt = s->tcap ? s->tcap * 2 : 1024, j;
+        long *t = (long *)calloc((size_t)nt, sizeof(long));
+        if (!t) return -ENOMEM;
+        for (j = 0; j < s->tcap; j++) if (s->tab[j]) {
+            const unsigned char *e = s->pool + s->tab[j] - 1;
+            long k = (long)(car_hash(e + 1, e[0]) % (unsigned long)nt);
+            while (t[k]) k = (k + 1) % nt;
+            t[k] = s->tab[j];
+        }
+        free(s->tab); s->tab = t; s->tcap = nt;
+    }
+    if (car_seen_find(s, cid, cl, h)) return 0;
+    if (s->pn + cl + 1 > s->pcap) {
+        long nc = s->pcap ? s->pcap * 2 : 65536;
+        unsigned char *q = (unsigned char *)realloc(s->pool, (size_t)nc);
+        if (!q) return -ENOMEM;
+        s->pool = q; s->pcap = nc;
+    }
+    s->pool[s->pn] = (unsigned char)cl; memcpy(s->pool + s->pn + 1, cid, (size_t)cl);
+    i = (long)(h % (unsigned long)s->tcap);
+    while (s->tab[i]) i = (i + 1) % s->tcap;
+    s->tab[i] = s->pn + 1;
+    s->pn += cl + 1; s->cnt++;
+    return 1;
+}
+
+typedef struct { unsigned char *v; long n, cap; int err; } car_vec;   /* links as [len][cid] */
+static void car_vec_add(car_vec *v, const unsigned char *cid, long cl) {
+    if (v->err) return;
+    if (cl > CAR_MAXCID) { v->err = -EBADMSG; return; }
+    if (v->n + cl + 1 > v->cap) {
+        long nc = v->cap ? v->cap * 2 : 1024;
+        unsigned char *q = (unsigned char *)realloc(v->v, (size_t)nc);
+        if (!q) { v->err = -ENOMEM; return; }
+        v->v = q; v->cap = nc;
+    }
+    v->v[v->n] = (unsigned char)cl; memcpy(v->v + v->n + 1, cid, (size_t)cl); v->n += cl + 1;
+}
+static int car_vec_link(const unsigned char *cid, long cl, void *ctx) { car_vec_add((car_vec *)ctx, cid, cl); return ((car_vec *)ctx)->err; }
+
+/* the codec of a binary CID */
+static unsigned long long car_codec(const unsigned char *cid, long cl) {
+    unsigned long long v, c;
+    int k;
+    if (cl == 34) return MF_DAG_PB;
+    k = mf_uv_get(cid, cl, &v); if (k < 0) return 0xffffffffULL;
+    if (mf_uv_get(cid + k, cl - k, &c) < 0) return 0xffffffffULL;
+    return c;
+}
+
+static int car_block_links(unsigned long long codec, const unsigned char *b, long bn, car_vec *out) {
+    if (codec == MF_RAW) return 0;
+    if (codec == MF_DAG_CBOR) return cbor_walk(b, bn, car_vec_link, out) < 0 ? (out->err ? out->err : -EBADMSG) : 0;
+    if (codec == MF_DAG_PB) {
+        int f, w; unsigned long long v; const unsigned char *q; long len, u;
+        while ((u = pb_next(b, bn, &f, &w, &v, &q, &len)) > 0) {
+            b += u; bn -= u;
+            if (f == 2 && w == 2) {
+                int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len; int got = 0;
+                while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                    r += u2; lf -= u2;
+                    if (f2 == 1 && w2 == 2) { if (mf_cid_bin_len(q2, l2) != l2) return -EBADMSG; car_vec_add(out, q2, l2); got = 1; }
+                }
+                if (u2 < 0 || !got) return -EBADMSG;
+            }
+        }
+        return u < 0 ? -EBADMSG : out->err;
+    }
+    return -ENOTSUP;
+}
+
+typedef struct { car_w *w; car_get_fn get; void *gctx; int verify; car_seen seen; } car_x;
+
+static int car_dfs(car_x *x, const unsigned char *cid, int cl, int depth) {
+    const unsigned char *blk; long bn; int rc;
+    unsigned long long code, codec; const unsigned char *dig; long dgl;
+    car_vec lk;
+    long o;
+    if (depth > CAR_MAXDEPTH) return -ELOOP;
+    if (mf_cid_bin_len(cid, cl) != cl) return -EBADMSG;
+    rc = car_seen_add(&x->seen, cid, cl);
+    if (rc <= 0) return rc;
+    if (car_mh(cid, cl, &code, &dig, &dgl) < 0) return -EBADMSG;
+    codec = car_codec(cid, cl);
+    if (code == MF_IDENTITY) { blk = dig; bn = dgl; }
+    else {
+        if (x->get(x->gctx, cid, cl, &blk, &bn) != 0) return -ENOENT;
+        if (x->verify) { rc = car_check(cid, cl, blk, bn); if (rc < 0) return rc; }
+        rc = car_w_block(x->w, cid, cl, blk, bn);
+        if (rc < 0) return rc;
+    }
+    memset(&lk, 0, sizeof lk);
+    rc = car_block_links(codec, blk, bn, &lk);          /* the block may be gone after the next get: links are copied out first */
+    if (rc < 0) { free(lk.v); return rc; }
+    for (o = 0; o < lk.n; o += lk.v[o] + 1) {
+        rc = car_dfs(x, lk.v + o + 1, lk.v[o], depth + 1);
+        if (rc < 0) break;
+    }
+    free(lk.v);
+    return rc < 0 ? rc : 0;
+}
+
+/* writes the blocks only: the caller writes the header first (car_w_header with the same root) */
+int car_export(car_w *w, const unsigned char *root, int rl, car_get_fn get, void *gctx, int verify) {
+    car_x x;
+    int rc;
+    memset(&x, 0, sizeof x);
+    x.w = w; x.get = get; x.gctx = gctx; x.verify = verify;
+    rc = car_dfs(&x, root, rl, 0);
+    free(x.seen.pool); free(x.seen.tab);
+    return rc;
+}
