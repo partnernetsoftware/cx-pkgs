@@ -13,6 +13,8 @@ linked in: the system library is loaded at run time and the shader is written by
 | `gpu.hlsl` | writes the same formula as HLSL source text |
 | `gpu.d3d` | Windows: loads Direct3D 12 and the system's shader compiler, picks an adapter (hardware first, the software adapter WARP otherwise), and runs the shader with the same calls (`gd_*`) |
 | `gpu.gpu` | one set of calls over the three backends: finds a device (Metal, then Direct3D 12, then Vulkan), and runs on the CPU when there is none. Software devices are not taken unless asked for (`GG_ANY_DEVICE`) |
+| `gpu.kern` | describes a kernel as data: up to four typed buffers (u32, i32, f32), eight parameters, arithmetic, comparisons, select, if/else and loops with a fixed upper bound. Every result is defined (wrapping integers, x/0 = 0, shifts masked to 5 bits, saturating float to integer conversion, reads outside a buffer give 0 and writes outside are dropped), and `gk_eval` runs it on the CPU |
+| `gpu.ksl` | writes a `gpu.kern` kernel as Metal Shading Language and as HLSL text with those same results |
 
 ```c
 #pragma cx use gpu.spv
@@ -47,6 +49,36 @@ gg_finish(&c, &j, data);
 printf("%s on %s\n", gg_backend_name(&c), gg_name(&c));   /* "metal on Apple M4 Pro", "cpu on cpu" */
 gg_close(&c);
 ```
+
+A kernel with several buffers, built once and run wherever `gg_open` landed:
+
+```c
+#pragma cx use gpu.kern
+#pragma cx use gpu.gpu
+
+static gk_kern k;
+gk_args g;
+int A, B, i;
+gk_begin(&k);
+A = gk_buffer(&k, GK_F32, GK_READ);
+B = gk_buffer(&k, GK_F32, GK_WRITE);
+i = gk_index(&k);
+gk_store(&k, B, i, gk_un(&k, GK_SQRT, gk_load(&k, A, i)));   /* b[i] = sqrt(a[i]) */
+gk_end(&k);                                                   /* 0, or the first error */
+
+memset(&g, 0, sizeof(g));
+g.buf[0] = a; g.len[0] = n;
+g.buf[1] = b; g.len[1] = n;
+g.count = n;
+gg_kern_submit(&c, &k, &g, &j);   /* Metal or Direct3D 12 device, otherwise gk_eval on the CPU */
+gg_kern_finish(&c, &j);
+```
+
+Kernels go to the device on Metal and Direct3D 12. A context that landed on Vulkan runs them on
+the CPU for now (`gg_kern_on_device` says which): the SPIR-V writer covers only the one-buffer
+formulas of `gpu.spv` so far. Integer results are the same bit for bit on every backend; float
+results are computed with the device's own single-precision arithmetic (Metal's fast-math is
+turned off for kernels) and the check allows a relative 1e-5.
 
 Results are 0 or `-errno`; `gv_open` returns `-ENOENT` when the machine has no Vulkan library and
 `-ENODEV` when it has no usable device, so a caller can fall back to `sp_eval_u32` on the CPU.
@@ -85,5 +117,10 @@ ran on a device. Part 5 (the HLSL writer) runs everywhere; part 6 repeats part 4
 Direct3D 12 and prints `CHECK_GPU d3d12 name=... software=0|1`, or `CHECK_GPU SKIP d3d12`.
 Part 7 runs the common calls three times (forced to the CPU, the default search, software
 devices allowed) and prints `CHECK_GPU front <label> backend=... software=... name=...`.
+`cx run pkgs/gpu/check-kern.cx` covers kernels: builder refusals, three kernels (integer edge
+cases, floats with NaN and infinities, nested loops with out-of-range stores) compared with the
+same computation written directly in C, the two shader texts, and the same kernels through
+`gg_kern_submit` forced to the CPU, on the default device and with software devices allowed. It
+prints `CHECK_KERN run <label> backend=... on_device=0|1` and how many floats were bit-exact.
 `--emit FILE` writes a module for `spirv-val`. To get a device on a Linux machine without a GPU,
 install Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu).

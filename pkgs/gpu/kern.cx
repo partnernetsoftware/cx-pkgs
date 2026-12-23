@@ -1,0 +1,517 @@
+#pragma cx module kern
+/* pkgs/gpu/kern.cx -- a kernel description for data-parallel computation, and its CPU evaluator.
+ *
+ * A kernel is one function run once for every index i in [0, count). It reads and writes up to
+ * GK_MAX_BUF buffers of 32-bit elements (unsigned, signed or float), takes up to GK_MAX_PARAM
+ * scalar parameters, and is built from typed values, mutable variables, `if` / `else` and
+ * bounded loops. The description is data: gk_eval runs it on the CPU and is the reference; the
+ * shader writers (gpu.ksl for Metal and Direct3D, SPIR-V to follow) turn the same description
+ * into a GPU program, and every device result is checked against gk_eval.
+ *
+ * Meaning is fixed here so that every target agrees, bit for bit on integers:
+ *   - integer arithmetic wraps; shifts use the low five bits of the count; signed >> keeps the sign
+ *   - x / 0 and x % 0 are 0; the signed INT_MIN / -1 is INT_MIN and INT_MIN % -1 is 0
+ *   - comparisons give an unsigned 0 or 1; `if`, `select` and loops test "not zero"
+ *   - float to integer conversion saturates and maps NaN to 0
+ *   - a load outside its buffer gives 0, a store outside its buffer does nothing
+ *   - a loop runs min(limit, cap) times, cap being a constant of the kernel (at most GK_MAX_ITER)
+ * Float results are IEEE single precision operation by operation on the CPU; a device may differ
+ * in the last bits (fused multiply-add, sqrt), so float comparisons need a tolerance.
+ *
+ * Building: gk_begin, then gk_buffer / gk_param declarations, then instructions. A function that
+ * makes a value returns its id (>= 0); every builder call returns a negative errno once the
+ * kernel is in error, and gk_end reports the first error, so calls need not be checked one by
+ * one. Values may only be used where they are still in scope (the block that made them, or an
+ * enclosing one); variables are the way to carry a value out of a block or around a loop. */
+
+enum { GK_U32 = 1, GK_I32 = 2, GK_F32 = 3 };
+enum { GK_MAX_BUF = 4, GK_MAX_PARAM = 8, GK_MAX_INS = 1024, GK_MAX_VAR = 32, GK_MAX_DEPTH = 8,
+       GK_MAX_ITER = 65536, GK_LOCAL = 64 };
+enum { GK_READ = 1, GK_WRITE = 2 };
+
+enum {
+    GK_CONST = 1, GK_PARAM, GK_INDEX, GK_COUNT, GK_LEN, GK_LOAD, GK_STORE, GK_VARGET, GK_VARSET,
+    GK_ADD, GK_SUB, GK_MUL, GK_DIV, GK_REM, GK_AND, GK_OR, GK_XOR, GK_SHL, GK_SHR,
+    GK_MIN, GK_MAX,
+    GK_EQ, GK_NE, GK_LT, GK_LE,
+    GK_NEG, GK_NOT, GK_ABS, GK_SQRT, GK_FLOOR,
+    GK_CAST, GK_SELECT,
+    GK_IF, GK_ELSE, GK_LOOP, GK_END
+};
+
+typedef struct gk_ins {
+    unsigned char op;
+    unsigned char type;             /* type of the value made; 0 for statements */
+    unsigned short a, b, c;         /* operand value ids, or buffer / parameter / variable numbers */
+    unsigned int k;                 /* constant bits, loop cap, or the matching instruction */
+} gk_ins;
+
+typedef struct gk_kern {
+    int nbuf, nparam, nvar, n;
+    int err;
+    int depth;
+    int open[GK_MAX_DEPTH];         /* the IF / ELSE / LOOP instruction of each open block */
+    unsigned char buf_type[GK_MAX_BUF], buf_access[GK_MAX_BUF];
+    unsigned char param_type[GK_MAX_PARAM];
+    unsigned char var_type[GK_MAX_VAR];
+    unsigned short scope_end[GK_MAX_INS];   /* a value is usable while the instruction number is below this */
+    gk_ins ins[GK_MAX_INS];
+} gk_kern;
+
+/* what gk_eval and the devices run a kernel over */
+typedef struct gk_args {
+    void *buf[GK_MAX_BUF];
+    unsigned int len[GK_MAX_BUF];   /* elements */
+    unsigned int param[GK_MAX_PARAM];       /* bits of each parameter */
+    unsigned int count;
+} gk_args;
+
+static int gk_type_ok(int t) { return t == GK_U32 || t == GK_I32 || t == GK_F32; }
+
+static int gk_fail(gk_kern *k, int e) {
+    if (k && k->err == 0) k->err = e;
+    return e;
+}
+
+void gk_begin(gk_kern *k) {
+    if (!k) return;
+    memset(k, 0, sizeof(*k));
+}
+
+int gk_buffer(gk_kern *k, int type, int access) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (k->n != 0 || !gk_type_ok(type) || access < 1 || access > 3) return gk_fail(k, -EINVAL);
+    if (k->nbuf >= GK_MAX_BUF) return gk_fail(k, -ENOSPC);
+    k->buf_type[k->nbuf] = (unsigned char)type;
+    k->buf_access[k->nbuf] = (unsigned char)access;
+    k->nbuf = k->nbuf + 1;
+    return k->nbuf - 1;
+}
+
+int gk_param(gk_kern *k, int type) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (k->n != 0 || !gk_type_ok(type)) return gk_fail(k, -EINVAL);
+    if (k->nparam >= GK_MAX_PARAM) return gk_fail(k, -ENOSPC);
+    k->param_type[k->nparam] = (unsigned char)type;
+    k->nparam = k->nparam + 1;
+    return k->nparam - 1;
+}
+
+int gk_var(gk_kern *k, int type) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (!gk_type_ok(type)) return gk_fail(k, -EINVAL);
+    if (k->nvar >= GK_MAX_VAR) return gk_fail(k, -ENOSPC);
+    k->var_type[k->nvar] = (unsigned char)type;
+    k->nvar = k->nvar + 1;
+    return k->nvar - 1;
+}
+
+/* the type of value v when it is usable at the next instruction, else 0 */
+static int gk_vt(const gk_kern *k, int v) {
+    if (v < 0 || v >= k->n || k->ins[v].type == 0) return 0;
+    if (k->scope_end[v] != 0) return 0;
+    return k->ins[v].type;
+}
+
+static int gk_emit(gk_kern *k, int op, int type, int a, int b, int c, unsigned int kk) {
+    gk_ins *x;
+    if (k->n >= GK_MAX_INS) return gk_fail(k, -ENOSPC);
+    x = &k->ins[k->n];
+    x->op = (unsigned char)op;
+    x->type = (unsigned char)type;
+    x->a = (unsigned short)a; x->b = (unsigned short)b; x->c = (unsigned short)c;
+    x->k = kk;
+    k->scope_end[k->n] = 0;
+    k->n = k->n + 1;
+    return k->n - 1;
+}
+
+int gk_const_u32(gk_kern *k, unsigned int v) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    return gk_emit(k, GK_CONST, GK_U32, 0, 0, 0, v);
+}
+
+int gk_const_i32(gk_kern *k, int v) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    return gk_emit(k, GK_CONST, GK_I32, 0, 0, 0, (unsigned int)v);
+}
+
+int gk_const_f32(gk_kern *k, float v) {
+    unsigned int bits;
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    memcpy(&bits, &v, 4);
+    return gk_emit(k, GK_CONST, GK_F32, 0, 0, 0, bits);
+}
+
+int gk_get_param(gk_kern *k, int p) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (p < 0 || p >= k->nparam) return gk_fail(k, -EINVAL);
+    return gk_emit(k, GK_PARAM, k->param_type[p], p, 0, 0, 0);
+}
+
+/* the element index this run of the kernel is for, and the count it was started with */
+int gk_index(gk_kern *k) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    return gk_emit(k, GK_INDEX, GK_U32, 0, 0, 0, 0);
+}
+
+int gk_count(gk_kern *k) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    return gk_emit(k, GK_COUNT, GK_U32, 0, 0, 0, 0);
+}
+
+/* the number of elements of buffer b */
+int gk_len(gk_kern *k, int b) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (b < 0 || b >= k->nbuf) return gk_fail(k, -EINVAL);
+    return gk_emit(k, GK_LEN, GK_U32, b, 0, 0, 0);
+}
+
+int gk_load(gk_kern *k, int b, int at) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (b < 0 || b >= k->nbuf || !(k->buf_access[b] & GK_READ) || gk_vt(k, at) != GK_U32) return gk_fail(k, -EINVAL);
+    return gk_emit(k, GK_LOAD, k->buf_type[b], b, at, 0, 0);
+}
+
+int gk_store(gk_kern *k, int b, int at, int v) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (b < 0 || b >= k->nbuf || !(k->buf_access[b] & GK_WRITE) || gk_vt(k, at) != GK_U32 ||
+        gk_vt(k, v) != k->buf_type[b]) return gk_fail(k, -EINVAL);
+    gk_emit(k, GK_STORE, 0, b, at, v, 0);
+    return k->err;
+}
+
+int gk_get(gk_kern *k, int var) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (var < 0 || var >= k->nvar) return gk_fail(k, -EINVAL);
+    return gk_emit(k, GK_VARGET, k->var_type[var], var, 0, 0, 0);
+}
+
+int gk_set(gk_kern *k, int var, int v) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (var < 0 || var >= k->nvar || gk_vt(k, v) != k->var_type[var]) return gk_fail(k, -EINVAL);
+    gk_emit(k, GK_VARSET, 0, var, v, 0, 0);
+    return k->err;
+}
+
+/* a op b. Both operands have the same type. Bit operations and % are for integers; comparisons
+   give an unsigned 0 or 1. */
+int gk_bin(gk_kern *k, int op, int a, int b) {
+    int t, rt;
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    t = gk_vt(k, a);
+    if (t == 0 || gk_vt(k, b) != t || op < GK_ADD || op > GK_LE) return gk_fail(k, -EINVAL);
+    if (t == GK_F32 && (op == GK_REM || (op >= GK_AND && op <= GK_SHR))) return gk_fail(k, -EINVAL);
+    rt = (op >= GK_EQ) ? GK_U32 : t;
+    return gk_emit(k, op, rt, a, b, 0, 0);
+}
+
+/* GK_NEG (signed, float), GK_NOT (integers, all bits), GK_ABS (signed, float), GK_SQRT and
+   GK_FLOOR (float) */
+int gk_un(gk_kern *k, int op, int a) {
+    int t, ok;
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    t = gk_vt(k, a);
+    ok = 0;
+    if (op == GK_NEG || op == GK_ABS) ok = (t == GK_I32 || t == GK_F32);
+    else if (op == GK_NOT) ok = (t == GK_U32 || t == GK_I32);
+    else if (op == GK_SQRT || op == GK_FLOOR) ok = (t == GK_F32);
+    if (!ok) return gk_fail(k, -EINVAL);
+    return gk_emit(k, op, t, a, 0, 0, 0);
+}
+
+/* value conversion (not a reinterpretation of the bits) */
+int gk_cast(gk_kern *k, int type, int a) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (!gk_type_ok(type) || gk_vt(k, a) == 0) return gk_fail(k, -EINVAL);
+    return gk_emit(k, GK_CAST, type, a, 0, 0, 0);
+}
+
+/* c != 0 ? a : b */
+int gk_select(gk_kern *k, int c, int a, int b) {
+    int t;
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    t = gk_vt(k, a);
+    if (gk_vt(k, c) != GK_U32 || t == 0 || gk_vt(k, b) != t) return gk_fail(k, -EINVAL);
+    return gk_emit(k, GK_SELECT, t, a, b, c, 0);
+}
+
+static int gk_open_block(gk_kern *k, int at) {
+    if (k->depth >= GK_MAX_DEPTH) return gk_fail(k, -ENOSPC);
+    k->open[k->depth] = at;
+    k->depth = k->depth + 1;
+    return 0;
+}
+
+/* values made since instruction `from` go out of scope */
+static void gk_close_scope(gk_kern *k, int from) {
+    int i;
+    for (i = from; i < k->n; i = i + 1) {
+        if (k->scope_end[i] == 0) k->scope_end[i] = (unsigned short)k->n;
+    }
+}
+
+int gk_if(gk_kern *k, int c) {
+    int at;
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (gk_vt(k, c) != GK_U32) return gk_fail(k, -EINVAL);
+    at = gk_emit(k, GK_IF, 0, c, 0, 0, 0);
+    if (at < 0) return at;
+    return gk_open_block(k, at);
+}
+
+int gk_else(gk_kern *k) {
+    int top, at;
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (k->depth < 1 || k->ins[k->open[k->depth - 1]].op != GK_IF) return gk_fail(k, -EINVAL);
+    top = k->open[k->depth - 1];
+    gk_close_scope(k, top + 1);
+    at = gk_emit(k, GK_ELSE, 0, 0, 0, 0, 0);
+    if (at < 0) return at;
+    k->ins[top].k = (unsigned int)at;       /* IF jumps here when false */
+    k->open[k->depth - 1] = at;
+    return 0;
+}
+
+/* Runs the block min(limit, cap) times; variable `var` (unsigned) is set to 0, 1, 2, ... at the
+   start of each pass. The limit is read once, before the first pass. */
+int gk_loop(gk_kern *k, int var, int limit, unsigned int cap) {
+    int at;
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (var < 0 || var >= k->nvar || k->var_type[var] != GK_U32 || gk_vt(k, limit) != GK_U32 ||
+        cap < 1 || cap > GK_MAX_ITER) return gk_fail(k, -EINVAL);
+    at = gk_emit(k, GK_LOOP, 0, var, limit, 0, cap);
+    if (at < 0) return at;
+    return gk_open_block(k, at);
+}
+
+int gk_end_block(gk_kern *k) {
+    int top, at;
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (k->depth < 1) return gk_fail(k, -EINVAL);
+    top = k->open[k->depth - 1];
+    gk_close_scope(k, top + 1);
+    at = gk_emit(k, GK_END, 0, 0, 0, 0, (unsigned int)top);
+    if (at < 0) return at;
+    if (k->ins[top].op == GK_LOOP) k->ins[top].c = (unsigned short)at;      /* LOOP exits past here */
+    else k->ins[top].k = (unsigned int)at;                                  /* IF or ELSE skips to here */
+    k->depth = k->depth - 1;
+    return 0;
+}
+
+/* 0 when the kernel is complete and well formed, else the first error */
+int gk_end(gk_kern *k) {
+    if (!k) return -EINVAL;
+    if (k->err) return k->err;
+    if (k->depth != 0 || k->n == 0) return gk_fail(k, -EINVAL);
+    return 0;
+}
+
+/* ---- the CPU reference ---- */
+
+static unsigned int gk_f2u(float f) {
+    if (f != f) return 0;
+    if (f <= 0.0f) return 0;
+    if (f >= 4294967296.0f) return 0xffffffffU;
+    return (unsigned int)f;
+}
+
+static int gk_f2i(float f) {
+    if (f != f) return 0;
+    if (f <= -2147483648.0f) return (int)0x80000000U;
+    if (f >= 2147483648.0f) return 0x7fffffff;
+    return (int)f;
+}
+
+static float gk_fl(unsigned int bits) { float f; memcpy(&f, &bits, 4); return f; }
+static unsigned int gk_bits(float f) { unsigned int b; memcpy(&b, &f, 4); return b; }
+
+static float gk_floorf(float f) {
+    float t;
+    if (f != f || f >= 8388608.0f || f <= -8388608.0f) return f;
+    t = (float)(int)f;
+    if (t > f) t = t - 1.0f;
+    return t;
+}
+
+static float gk_sqrtf(float f) {
+    return (float)sqrt((double)f);
+}
+
+static unsigned int gk_bin_u(int op, unsigned int a, unsigned int b) {
+    if (op == GK_ADD) return a + b;
+    if (op == GK_SUB) return a - b;
+    if (op == GK_MUL) return a * b;
+    if (op == GK_DIV) return b == 0 ? 0 : a / b;
+    if (op == GK_REM) return b == 0 ? 0 : a % b;
+    if (op == GK_AND) return a & b;
+    if (op == GK_OR) return a | b;
+    if (op == GK_XOR) return a ^ b;
+    if (op == GK_SHL) return a << (b & 31U);
+    if (op == GK_SHR) return a >> (b & 31U);
+    if (op == GK_MIN) return a < b ? a : b;
+    if (op == GK_MAX) return a > b ? a : b;
+    if (op == GK_EQ) return a == b;
+    if (op == GK_NE) return a != b;
+    if (op == GK_LT) return a < b;
+    return a <= b;
+}
+
+static unsigned int gk_bin_i(int op, unsigned int ua, unsigned int ub) {
+    int a = (int)ua, b = (int)ub;
+    if (op == GK_DIV) {
+        if (b == 0) return 0;
+        if (b == -1) return 0U - ua;
+        return (unsigned int)(a / b);
+    }
+    if (op == GK_REM) {
+        if (b == 0 || b == -1) return 0;
+        return (unsigned int)(a % b);
+    }
+    if (op == GK_SHR) {
+        unsigned int s = ub & 31U;
+        unsigned int r = ua >> s;
+        if (a < 0 && s != 0) r = r | (0xffffffffU << (32U - s));
+        return r;
+    }
+    if (op == GK_MIN) return a < b ? ua : ub;
+    if (op == GK_MAX) return a > b ? ua : ub;
+    if (op == GK_LT) return a < b;
+    if (op == GK_LE) return a <= b;
+    return gk_bin_u(op, ua, ub);    /* the rest is the same on the bits */
+}
+
+static unsigned int gk_bin_f(int op, unsigned int ua, unsigned int ub) {
+    float a = gk_fl(ua), b = gk_fl(ub);
+    if (op == GK_ADD) return gk_bits(a + b);
+    if (op == GK_SUB) return gk_bits(a - b);
+    if (op == GK_MUL) return gk_bits(a * b);
+    if (op == GK_DIV) return gk_bits(a / b);
+    if (op == GK_MIN) return gk_bits(a < b ? a : b);
+    if (op == GK_MAX) return gk_bits(a > b ? a : b);
+    if (op == GK_EQ) return a == b;
+    if (op == GK_NE) return a != b;
+    if (op == GK_LT) return a < b;
+    return a <= b;
+}
+
+static unsigned int gk_cast_bits(int to, int from, unsigned int v) {
+    if (to == from) return v;
+    if (to == GK_F32) return from == GK_U32 ? gk_bits((float)v) : gk_bits((float)(int)v);
+    if (from == GK_F32) return to == GK_U32 ? gk_f2u(gk_fl(v)) : (unsigned int)gk_f2i(gk_fl(v));
+    return v;                       /* between the integer types the bits stay */
+}
+
+/* one index */
+static void gk_eval_one(const gk_kern *k, const gk_args *g, unsigned int index, unsigned int *val,
+                        unsigned int *var, unsigned int *iter, unsigned int *cnt) {
+    const gk_ins *x;
+    unsigned int a, at;
+    int pc, op, t;
+    memset(var, 0, sizeof(unsigned int) * GK_MAX_VAR);
+    pc = 0;
+    while (pc < k->n) {
+        x = &k->ins[pc];
+        op = x->op;
+        if (op == GK_CONST) val[pc] = x->k;
+        else if (op == GK_PARAM) val[pc] = g->param[x->a];
+        else if (op == GK_INDEX) val[pc] = index;
+        else if (op == GK_COUNT) val[pc] = g->count;
+        else if (op == GK_LEN) val[pc] = g->len[x->a];
+        else if (op == GK_LOAD) {
+            at = val[x->b];
+            val[pc] = at < g->len[x->a] ? ((const unsigned int *)g->buf[x->a])[at] : 0;
+        } else if (op == GK_STORE) {
+            at = val[x->b];
+            if (at < g->len[x->a]) ((unsigned int *)g->buf[x->a])[at] = val[x->c];
+        } else if (op == GK_VARGET) val[pc] = var[x->a];
+        else if (op == GK_VARSET) var[x->a] = val[x->b];
+        else if (op >= GK_ADD && op <= GK_LE) {
+            t = k->ins[x->a].type;
+            if (t == GK_U32) val[pc] = gk_bin_u(op, val[x->a], val[x->b]);
+            else if (t == GK_I32) val[pc] = gk_bin_i(op, val[x->a], val[x->b]);
+            else val[pc] = gk_bin_f(op, val[x->a], val[x->b]);
+        } else if (op == GK_NEG) {
+            a = val[x->a];
+            val[pc] = x->type == GK_F32 ? gk_bits(-gk_fl(a)) : 0U - a;
+        } else if (op == GK_NOT) val[pc] = ~val[x->a];
+        else if (op == GK_ABS) {
+            a = val[x->a];
+            if (x->type == GK_F32) val[pc] = a & 0x7fffffffU;
+            else val[pc] = ((int)a < 0) ? 0U - a : a;
+        } else if (op == GK_SQRT) val[pc] = gk_bits(gk_sqrtf(gk_fl(val[x->a])));
+        else if (op == GK_FLOOR) val[pc] = gk_bits(gk_floorf(gk_fl(val[x->a])));
+        else if (op == GK_CAST) val[pc] = gk_cast_bits(x->type, k->ins[x->a].type, val[x->a]);
+        else if (op == GK_SELECT) val[pc] = val[x->c] != 0 ? val[x->a] : val[x->b];
+        else if (op == GK_IF) {
+            if (val[x->a] == 0) { pc = (int)x->k; }     /* to the ELSE or the END; both fall through */
+        } else if (op == GK_ELSE) {
+            pc = (int)x->k;                              /* the true arm is done: to the END */
+        } else if (op == GK_LOOP) {
+            a = val[x->b];
+            if (a > x->k) a = x->k;
+            iter[pc] = a;
+            cnt[pc] = 0;
+            var[x->a] = 0;
+            if (a == 0) pc = (int)x->c;
+        } else if (op == GK_END) {
+            const gk_ins *h = &k->ins[x->k];
+            if (h->op == GK_LOOP) {
+                cnt[x->k] = cnt[x->k] + 1;
+                if (cnt[x->k] < iter[x->k]) {
+                    var[h->a] = cnt[x->k];
+                    pc = (int)x->k;
+                }
+            }
+        }
+        pc = pc + 1;
+    }
+}
+
+static int gk_args_ok(const gk_kern *k, const gk_args *g) {
+    int b;
+    if (!k || !g || k->err || k->depth != 0 || k->n == 0) return 0;
+    for (b = 0; b < k->nbuf; b = b + 1) {
+        if (!g->buf[b] && g->len[b] != 0) return 0;
+    }
+    return 1;
+}
+
+/* Runs the kernel for every index below g->count, in order. 0 or -errno. A loop keeps its own
+   count: its variable is set at the start of every pass, so assigning to it inside the body
+   changes what the rest of that pass reads and nothing else. */
+int gk_eval(const gk_kern *k, const gk_args *g) {
+    unsigned int *val, *iter, *cnt;
+    unsigned int var[GK_MAX_VAR];
+    unsigned int i;
+    if (!gk_args_ok(k, g)) return -EINVAL;
+    val = (unsigned int *)malloc(sizeof(unsigned int) * 3 * (size_t)k->n);
+    if (!val) return -ENOMEM;
+    iter = val + k->n;
+    cnt = iter + k->n;
+    for (i = 0; i < g->count; i = i + 1) gk_eval_one(k, g, i, val, var, iter, cnt);
+    free(val);
+    return 0;
+}
