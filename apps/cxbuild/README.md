@@ -150,7 +150,7 @@ exits 2.
   intermediate files made by chained pattern rules.
 - `$(realpath)` is std `sy_realpath` (cx 0.5.128 or later: earlier x86_64 code generators
   returned the input unchanged).
-- Windows is refused (POSIX make needs a POSIX shell).
+- Windows: recipes run with cxsh (cxsh.exe, cxsh.com or cxsh next to cxbuild, else cxsh on PATH); SHELL = /bin/sh means that shell.
 - Caps: include nesting 64, macro expansion depth 1000, prerequisite chain depth 5000,
   `!=` output 1 MiB, makefile size 64 MiB, 256 parallel jobs; going over them is an error.
   The expansion depth counts nested function calls and references too (`$(strip $(strip
