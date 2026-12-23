@@ -20,6 +20,10 @@ directory from `src/runtime/api/glob.rs` in `cxbun.cx`.
 `tests/vectors/glob-scan.vectors.tsv` is derived from `test/js/bun/glob/scan.test.ts`, `util.ts`
 and `__snapshots__/scan.test.ts.snap`.
 
+`bun/dotenv.cx` is derived from `src/dotenv/env_loader.rs`.
+`tests/vectors/dotenv.vectors.tsv` is derived from `test/cli/run/env.test.ts`;
+`tests/vectors/dotenv-compare*.txt` holds generated inputs and the answers of Bun 1.5.0.
+
 Bun's `LICENSE.md` says "Bun itself is MIT-licensed." and gives no copyright line; the copyright
 holders are the authors of oven-sh/bun. The MIT terms:
 

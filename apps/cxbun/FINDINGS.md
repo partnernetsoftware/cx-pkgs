@@ -27,6 +27,7 @@ ratios, not as exact figures.
 | F12 | The libc routines for small blocks are slow: `memmove` to an overlapping place, `memcmp`, `strlen`, and to a lesser degree `memcpy`, `malloc` and `free` | 14x, 5x to 10x, 6x to 10x, 3x and 2.5x glibc |
 | F13 | Under `--via-tape`, a call to a function that is `static` in another module is reported as "Tape parser stopped near" some other statement; the default backend names the function and the cause | message |
 | F14 | A module is refused when an exported function has `#ifdef` inside its body ("exports F under #if"), though the function itself is declared unconditionally | refused |
+| F15 | The default backend for x86_64 refuses a variable that is a two-dimensional array of structs, `T rows[4][3];`; arm64, Tape, the same array as a struct member and two-dimensional arrays of numbers compile | refused |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -104,6 +105,24 @@ rules agreed with Bun 1.5.0 itself on 11,000 random lookups on the first run. On
 tests was not a cx matter but worth knowing: the cloud machine sets
 `NoDefaultCurrentDirectoryInExePath`, the variable that turns the Windows working-directory
 lookup off, so that rule looked broken until the variable was found. F14 came out of this part.
+
+The sixth part, dotenv (700 lines: one pass over the bytes of a file, a hash map that keeps the
+order of its keys, and a small recursive expansion), allocates two blocks for every variable.
+An env file of 50,000 lines (1.8 MB; plain, quoted and expanded values in equal shares), parsed
+and expanded 20 times:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- |
+| 0.67 s | 0.68 s | 0.53 s | 0.27 s |
+
+    cx build apps/cxbun/bench-dotenv.cx -o b && time ./b 50000
+
+1.3 times unoptimized C and 2.5 times optimized C: the closest cx has come in these parts, on
+code that is mostly one long loop with few calls in it, which fits F1. Correctness gave no
+trouble: 60,000 random env files and 9,300 random directories of env files gave the same
+variables as Bun 1.5.0 itself on the first run, on both backends, and the port was not changed
+once after it first compiled. The extractor for this part reads a test file that is a program
+(1,500 lines of TypeScript) and is itself 1,300 lines of cx; F15 was met there.
 
 ## F1. Small helpers are not inlined, and calls are expensive
 
@@ -433,3 +452,32 @@ under `#ifdef` (there the message is right). The way out is a `static` function 
 `sy_stat_os`) and what `bun/which.cx` now does for `bwh_host`; that costs a call (F1) for every
 such function. Met in the fifth part, `which`, the first module here that asks which system it
 runs on. Neither the message nor the agent guide says that the body counts.
+
+## F15. A two-dimensional array of structs, x86_64 only
+
+```c
+typedef struct { char *p; long n; } s_t;
+int main(void) {
+    s_t rows[4][3];
+    rows[1][2].n = 7;
+    printf("%ld\n", rows[1][2].n);
+    return 0;
+}
+```
+
+    cx run a.cx
+    cx: x86_64 codegen error near: `int main(void) {|    s_t rows[4]<<<[3];|    rows[1][2].n = 7;| ...
+    cx: CXM-legacy-reject target=lnx/x86_64
+    cx: lnx/x86_64 logic compiler rejected input
+
+    cx run --via-tape a.cx
+    7
+
+The default backend for x86_64 (`lnx` and `win`), 0.5.150 and 0.5.147, for a local variable and
+for a `static` one alike. The same file builds with the default backend for arm64 and with Tape
+everywhere. `long rows[4][3]` and `char names[4][16]` compile, and so does the same array as a
+member, `struct { s_t cell[4][3]; }`. The message names the place but not the reason. The way
+out is one row of `4 * 3` and the index by hand, which is what
+`tools/extract-dotenv-vectors.cx` does for the rows of a `describe.each` table. Met in the
+sixth part, dotenv. (`s_t (*row)[3]`, a pointer to such a row, is refused too, with a message
+that says so: "CXM-fnptr-decl pointer-to-record-array declarator".)

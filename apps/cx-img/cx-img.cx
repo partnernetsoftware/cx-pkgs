@@ -1,0 +1,352 @@
+/* cx-img: a linux container image from a static program, written by cx alone (no Docker).
+ *
+ *   cx-img build --out IMG.tar --entrypoint /app [options] [--file SRC:DEST[:MODE]]...
+ *
+ *   --file SRC:DEST[:MODE]   add a file (MODE octal, default 0644; the first --file whose DEST equals
+ *                            --entrypoint gets 0755). Parent directories are added as needed.
+ *   --entrypoint PATH        path inside the image of the program to run (required, must be a --file)
+ *   --arg ARG                an argument after the entrypoint (repeatable)
+ *   --env K=V                environment variable (repeatable)
+ *   --expose PORT            EXPOSE metadata (repeatable)
+ *   --workdir DIR            working directory (default /)
+ *   --user UID[:GID]         numeric user (default root; Cloudflare and others run what the image says)
+ *   --tmp                    add an empty /tmp (mode 1777); scratch images have none
+ *   --ca-bundle FILE         add FILE as /etc/ssl/certs/ca-certificates.crt (for programs that call out over TLS)
+ *   --arch amd64|arm64       platform of the image (default amd64); the entrypoint's ELF header must agree
+ *   --tag NAME[:TAG]         name the image carries (default cx-img/app:latest)
+ *   --no-gzip                store the layer as plain tar (default gzip)
+ *   --out FILE               output archive
+ *
+ * The archive is both an OCI image layout (oci-layout, index.json, blobs/sha256/...) and a docker-archive
+ * (manifest.json at the top), so `docker load -i`, `podman load -i` and `skopeo copy oci-archive:` read it.
+ * One layer, no base image: the image holds only the files named. Output is byte-for-byte repeatable
+ * (all times are 0, fixed order), so the image digest is a function of the inputs.
+ * A static ELF entrypoint is checked: machine matches --arch and there is no PT_INTERP (a dynamic program
+ * would need a loader the image does not carry). Clean-room: written from the OCI image-spec. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use archive.tar
+#pragma cx use crypto.sha256
+#pragma cx use textx.deflate
+
+enum { CI_MAXF = 64, CI_MAXA = 32, CI_MAXPATH = 200, CI_FILE_MAX = 512 * 1024 * 1024 };
+
+typedef struct {
+    char dest[CI_MAXPATH];
+    long mode;
+    unsigned char *data;
+    long len;
+} ci_file_t;
+
+static ci_file_t ci_files[CI_MAXF + 2];
+static int ci_nfiles;
+static const char *ci_args[CI_MAXA], *ci_envs[CI_MAXA], *ci_ports[CI_MAXA];
+static int ci_nargs, ci_nenvs, ci_nports;
+
+static int ci_die(const char *msg, const char *detail) {
+    sy_eprintf("cx-img: %s%s%s\n", msg, detail ? ": " : "", detail ? detail : "");
+    return 2;
+}
+
+/* A string that may sit inside a JSON string without escaping. */
+static int ci_plain(const char *s) {
+    for (; *s; s++)
+        if (*s == '"' || *s == '\\' || (unsigned char)*s < 0x20) return 0;
+    return 1;
+}
+
+static void ci_hex(const unsigned char *p, long n, char *hex65) { (void)cs_sha256_hex(p, n, hex65); }
+
+typedef struct {
+    char hex[65];
+    unsigned char *data;
+    long len;
+} ci_blob_t;
+
+static int ci_blob(ci_blob_t *b, unsigned char *data, long len) {
+    b->data = data;
+    b->len = len;
+    ci_hex(data, len, b->hex);
+    return 0;
+}
+
+static int ci_has_dir(char (*dirs)[CI_MAXPATH], int nd, const char *d) {
+    int i;
+    for (i = 0; i < nd; i++)
+        if (tx_eqz(dirs[i], d)) return 1;
+    return 0;
+}
+
+static int ci_add_file(const char *src, const char *dest, long mode) {
+    ci_file_t *f;
+    int64_t n = 0;
+    int rc;
+    if (ci_nfiles >= CI_MAXF) return ci_die("too many files", 0);
+    if (dest[0] != '/' || tx_len(dest, CI_MAXPATH) >= CI_MAXPATH - 1 || !tar_path_safe(dest + 1))
+        return ci_die("bad destination path", dest);
+    f = &ci_files[ci_nfiles];
+    rc = sy_read_file(src, &f->data, &n, CI_FILE_MAX);
+    if (rc < 0) return ci_die("cannot read", src);
+    f->len = (long)n;
+    f->mode = mode;
+    tx_snprintf(f->dest, sizeof f->dest, "%s", dest);
+    ci_nfiles++;
+    return 0;
+}
+
+static int ci_elf_check(const ci_file_t *f, const char *arch) {
+    const unsigned char *p = f->data;
+    long phoff, i, phnum, phentsize, machine;
+    if (f->len < 64 || p[0] != 0x7f || p[1] != 'E' || p[2] != 'L' || p[3] != 'F') return ci_die("entrypoint is not an ELF program", f->dest);
+    if (p[4] != 2 || p[5] != 1) return ci_die("entrypoint is not a 64-bit little-endian ELF", f->dest);
+    machine = p[18] | (p[19] << 8);
+    if (tx_eqz(arch, "amd64") && machine != 62) return ci_die("entrypoint is not x86_64 (image arch amd64)", f->dest);
+    if (tx_eqz(arch, "arm64") && machine != 183) return ci_die("entrypoint is not aarch64 (image arch arm64)", f->dest);
+    phoff = 0;
+    for (i = 7; i >= 0; i--) phoff = (phoff << 8) | p[32 + i];
+    phentsize = p[54] | (p[55] << 8);
+    phnum = p[56] | (p[57] << 8);
+    if (phoff <= 0 || phentsize < 56 || phoff + phnum * phentsize > f->len) return ci_die("bad ELF program headers", f->dest);
+    for (i = 0; i < phnum; i++) {
+        const unsigned char *h = p + phoff + i * phentsize;
+        long type = h[0] | (h[1] << 8) | (h[2] << 16) | ((long)h[3] << 24);
+        if (type == 3) return ci_die("entrypoint is dynamically linked (PT_INTERP); the image has no loader", f->dest);
+    }
+    return 0;
+}
+
+/* Build the layer tar (uncompressed) into a new buffer. */
+static int ci_layer_tar(int want_tmp, unsigned char **out, long *outlen) {
+    static char dirs[CI_MAXF * 8][CI_MAXPATH];
+    int nd = 0, i, rc;
+    long cap = 4096;
+    struct tar_writer w;
+    unsigned char *buf;
+    for (i = 0; i < ci_nfiles; i++) cap += 1024 + ((ci_files[i].len + 511) / 512) * 512;
+    cap += 1024L * (CI_MAXF * 2);
+    buf = (unsigned char *)mm_alloc(cap);
+    if (!buf) return ci_die("out of memory", 0);
+    tar_writer_init(&w, buf, cap);
+    if (want_tmp) {
+        rc = tar_writer_add_dir(&w, "tmp/", 01777, 0);
+        if (rc != TAR_OK) return ci_die("tar: tmp", 0);
+        tx_snprintf(dirs[nd++], CI_MAXPATH, "tmp");
+    }
+    for (i = 0; i < ci_nfiles; i++) {
+        char path[CI_MAXPATH], d[CI_MAXPATH];
+        const char *s = ci_files[i].dest + 1;
+        long k;
+        for (k = 0; s[k]; k++) {
+            if (s[k] == '/') {
+                tx_snprintf(d, sizeof d, "%.*s", (int)k, s);
+                if (!ci_has_dir(dirs, nd, d) && nd < CI_MAXF * 8) {
+                    tx_snprintf(path, sizeof path, "%s/", d);
+                    rc = tar_writer_add_dir(&w, path, 0755, 0);
+                    if (rc != TAR_OK) return ci_die("tar: dir", path);
+                    tx_snprintf(dirs[nd++], CI_MAXPATH, "%s", d);
+                }
+            }
+        }
+        rc = tar_writer_add_file(&w, s, ci_files[i].data, ci_files[i].len, ci_files[i].mode, 0);
+        if (rc != TAR_OK) return ci_die("tar: file", s);
+    }
+    if (tar_writer_finish(&w) != TAR_OK) return ci_die("tar: finish", 0);
+    *out = buf;
+    *outlen = tar_writer_size(&w);
+    return 0;
+}
+
+/* The reference part of NAME[:TAG] for the OCI ref.name annotation (the spec wants the tag, not the name). */
+static const char *ci_tag_ref(const char *tag) {
+    const char *c = 0, *p;
+    for (p = tag; *p; p++) {
+        if (*p == '/') c = 0;
+        if (*p == ':') c = p;
+    }
+    return c ? c + 1 : "latest";
+}
+
+/* NAME as container engines store it: a name without a registry host gets docker.io/ (and library/ for
+ * a single component), so `docker load` and `podman load` find it by the short name. */
+static void ci_qualify(const char *tag, char *out, long cap) {
+    const char *slash = 0, *p;
+    int host = 0;
+    for (p = tag; *p; p++) if (*p == '/') { slash = p; break; }
+    if (slash) {
+        long k;
+        for (k = 0; tag + k < slash; k++)
+            if (tag[k] == '.' || tag[k] == ':') host = 1;
+        if (tx_prefixz(tag, "localhost/", 10)) host = 1;
+    }
+    if (host) tx_snprintf(out, cap, "%s", tag);
+    else if (slash) tx_snprintf(out, cap, "docker.io/%s", tag);
+    else tx_snprintf(out, cap, "docker.io/library/%s", tag);
+}
+
+static long ci_put(char *buf, long cap, long pos, const char *fmt, const char *a, const char *b, long n) {
+    long k = tx_snprintf(buf + pos, cap - pos, fmt, a, b, n);
+    return k < 0 || k >= cap - pos ? -1 : pos + k;
+}
+
+int main(int argc, char **argv) {
+    const char *out = 0, *entry = 0, *workdir = "/", *user = 0, *ca = 0, *tag = "cx-img/app:latest", *arch = "amd64";
+    int i, gz = 1, want_tmp = 0, rc;
+    unsigned char *tarbuf = 0, *layerbuf;
+    long tarlen = 0, laylen;
+    ci_blob_t lay, cfg, man;
+    char qual[256], diff_hex[65], jb[8192], mb[2048], ib[2048], mf[2048], pb[64];
+    long pos;
+    const char *sub = argc > 1 ? argv[1] : "";
+    if (!tx_eqz(sub, "build")) {
+        sy_eprintf("usage: cx-img build --out IMG.tar --entrypoint /app [--file SRC:DEST[:MODE]]... "
+                   "[--arg A] [--env K=V] [--expose P] [--workdir D] [--user U] [--tmp] [--ca-bundle F] "
+                   "[--arch amd64|arm64] [--tag N] [--no-gzip]\n");
+        return 2;
+    }
+    for (i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        const char *v = i + 1 < argc ? argv[i + 1] : 0;
+        if (tx_eqz(a, "--tmp")) { want_tmp = 1; continue; }
+        if (tx_eqz(a, "--no-gzip")) { gz = 0; continue; }
+        if (!v) return ci_die("missing value for", a);
+        i++;
+        if (!ci_plain(v)) return ci_die("quote, backslash or control character in value of", a);
+        if (tx_eqz(a, "--out")) out = v;
+        else if (tx_eqz(a, "--entrypoint")) entry = v;
+        else if (tx_eqz(a, "--workdir")) workdir = v;
+        else if (tx_eqz(a, "--user")) user = v;
+        else if (tx_eqz(a, "--tag")) tag = v;
+        else if (tx_eqz(a, "--arch")) arch = v;
+        else if (tx_eqz(a, "--ca-bundle")) ca = v;
+        else if (tx_eqz(a, "--arg")) { if (ci_nargs >= CI_MAXA) return ci_die("too many --arg", 0); ci_args[ci_nargs++] = v; }
+        else if (tx_eqz(a, "--env")) { if (ci_nenvs >= CI_MAXA) return ci_die("too many --env", 0); ci_envs[ci_nenvs++] = v; }
+        else if (tx_eqz(a, "--expose")) { if (ci_nports >= CI_MAXA) return ci_die("too many --expose", 0); ci_ports[ci_nports++] = v; }
+        else if (tx_eqz(a, "--file")) {
+            char src[CI_MAXPATH], dest[CI_MAXPATH];
+            const char *c1 = v, *c2;
+            long mode = 0644;
+            long sl;
+            while (*c1 && *c1 != ':') c1++;
+            if (!*c1) return ci_die("--file wants SRC:DEST[:MODE]", v);
+            sl = c1 - v;
+            if (sl >= CI_MAXPATH) return ci_die("path too long", v);
+            tx_snprintf(src, sizeof src, "%.*s", (int)sl, v);
+            c2 = c1 + 1;
+            while (*c2 && *c2 != ':') c2++;
+            tx_snprintf(dest, sizeof dest, "%.*s", (int)(c2 - c1 - 1), c1 + 1);
+            if (*c2) {
+                const char *m = c2 + 1;
+                mode = 0;
+                if (!*m) return ci_die("empty MODE", v);
+                for (; *m; m++) {
+                    if (*m < '0' || *m > '7') return ci_die("MODE must be octal", v);
+                    mode = mode * 8 + (*m - '0');
+                }
+            }
+            if (entry && tx_eqz(dest, entry) && !*c2) mode = 0755;
+            rc = ci_add_file(src, dest, mode);
+            if (rc) return rc;
+        } else return ci_die("unknown option", a);
+    }
+    if (!out || !entry) return ci_die("--out and --entrypoint are required", 0);
+    if (!tx_eqz(arch, "amd64") && !tx_eqz(arch, "arm64")) return ci_die("--arch must be amd64 or arm64", arch);
+    if (ca) {
+        rc = ci_add_file(ca, "/etc/ssl/certs/ca-certificates.crt", 0644);
+        if (rc) return rc;
+    }
+    {
+        int found = 0;
+        for (i = 0; i < ci_nfiles; i++) {
+            if (tx_eqz(ci_files[i].dest, entry)) {
+                found = 1;
+                if (ci_files[i].mode == 0644) ci_files[i].mode = 0755;
+                rc = ci_elf_check(&ci_files[i], arch);
+                if (rc) return rc;
+            }
+        }
+        if (!found) return ci_die("--entrypoint is not among the --file destinations", entry);
+    }
+    /* Layer. */
+    rc = ci_layer_tar(want_tmp, &tarbuf, &tarlen);
+    if (rc) return rc;
+    ci_hex(tarbuf, tarlen, diff_hex);
+    if (gz) {
+        long bound = dz_gzip_bound(tarlen);
+        layerbuf = (unsigned char *)mm_alloc(bound);
+        if (!layerbuf) return ci_die("out of memory", 0);
+        laylen = dz_gzip(tarbuf, tarlen, layerbuf, bound);
+        if (laylen < 0) return ci_die("gzip failed", 0);
+    } else {
+        layerbuf = tarbuf;
+        laylen = tarlen;
+    }
+    ci_blob(&lay, layerbuf, laylen);
+    /* Config. */
+    pos = 0;
+    pos = ci_put(jb, sizeof jb, pos, "{\"architecture\":\"%s\",\"os\":\"linux\",\"config\":{", arch, 0, 0);
+    if (user) pos = ci_put(jb, sizeof jb, pos, "\"User\":\"%s\",", user, 0, 0);
+    pos = ci_put(jb, sizeof jb, pos, "\"WorkingDir\":\"%s\",\"StopSignal\":\"SIGTERM\",\"Entrypoint\":[\"%s\"", workdir, entry, 0);
+    for (i = 0; i < ci_nargs && pos >= 0; i++) pos = ci_put(jb, sizeof jb, pos, ",\"%s\"", ci_args[i], 0, 0);
+    pos = ci_put(jb, sizeof jb, pos, "],\"Env\":[", 0, 0, 0);
+    for (i = 0; i < ci_nenvs && pos >= 0; i++) pos = ci_put(jb, sizeof jb, pos, i ? ",\"%s\"" : "\"%s\"", ci_envs[i], 0, 0);
+    pos = ci_put(jb, sizeof jb, pos, "]", 0, 0, 0);
+    if (ci_nports && pos >= 0) {
+        pos = ci_put(jb, sizeof jb, pos, ",\"ExposedPorts\":{", 0, 0, 0);
+        for (i = 0; i < ci_nports && pos >= 0; i++) pos = ci_put(jb, sizeof jb, pos, i ? ",\"%s/tcp\":{}" : "\"%s/tcp\":{}", ci_ports[i], 0, 0);
+        pos = ci_put(jb, sizeof jb, pos, "}", 0, 0, 0);
+    }
+    pos = ci_put(jb, sizeof jb, pos, "},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:%s\"]},"
+                 "\"history\":[{\"created_by\":\"cx-img build\"}]}", diff_hex, 0, 0);
+    if (pos < 0) return ci_die("config too large", 0);
+    ci_blob(&cfg, (unsigned char *)jb, pos);
+    /* Manifest. */
+    (void)pb;
+    tx_snprintf(mb, sizeof mb,
+        "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\","
+        "\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"digest\":\"sha256:%s\",\"size\":%ld},"
+        "\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar%s\",\"digest\":\"sha256:%s\",\"size\":%ld}]}",
+        cfg.hex, cfg.len, gz ? "+gzip" : "", lay.hex, lay.len);
+    ci_blob(&man, (unsigned char *)mb, tx_len(mb, sizeof mb));
+    ci_qualify(tag, qual, sizeof qual);
+    tx_snprintf(ib, sizeof ib,
+        "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":["
+        "{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"digest\":\"sha256:%s\",\"size\":%ld,"
+        "\"platform\":{\"architecture\":\"%s\",\"os\":\"linux\"},"
+        "\"annotations\":{\"io.containerd.image.name\":\"%s\",\"org.opencontainers.image.ref.name\":\"%s\"}}]}",
+        man.hex, man.len, arch, qual, ci_tag_ref(tag));
+    tx_snprintf(mf, sizeof mf, "[{\"Config\":\"blobs/sha256/%s\",\"RepoTags\":[\"%s\"],\"Layers\":[\"blobs/sha256/%s\"]}]",
+        cfg.hex, qual, lay.hex);
+    /* Archive. */
+    {
+        long cap = laylen + cfg.len + man.len + 16384;
+        unsigned char *ab = (unsigned char *)mm_alloc(cap);
+        struct tar_writer w;
+        char np[128];
+        int fd;
+        if (!ab) return ci_die("out of memory", 0);
+        tar_writer_init(&w, ab, cap);
+        (void)tar_writer_add_file(&w, "oci-layout", "{\"imageLayoutVersion\":\"1.0.0\"}", 30, 0644, 0);
+        (void)tar_writer_add_file(&w, "index.json", ib, tx_len(ib, sizeof ib), 0644, 0);
+        (void)tar_writer_add_file(&w, "manifest.json", mf, tx_len(mf, sizeof mf), 0644, 0);
+        (void)tar_writer_add_dir(&w, "blobs/", 0755, 0);
+        (void)tar_writer_add_dir(&w, "blobs/sha256/", 0755, 0);
+        tx_snprintf(np, sizeof np, "blobs/sha256/%s", cfg.hex);
+        (void)tar_writer_add_file(&w, np, cfg.data, cfg.len, 0644, 0);
+        tx_snprintf(np, sizeof np, "blobs/sha256/%s", man.hex);
+        (void)tar_writer_add_file(&w, np, man.data, man.len, 0644, 0);
+        tx_snprintf(np, sizeof np, "blobs/sha256/%s", lay.hex);
+        rc = tar_writer_add_file(&w, np, lay.data, lay.len, 0644, 0);
+        if (rc != TAR_OK || tar_writer_finish(&w) != TAR_OK) return ci_die("archive too large", 0);
+        fd = sy_open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return ci_die("cannot create", out);
+        if (sy_write_all(fd, ab, tar_writer_size(&w)) != 0) return ci_die("write failed", out);
+        sy_close(fd);
+        printf("image sha256:%s\n", man.hex);
+        printf("layer %ld bytes (%s), tar %ld bytes, archive %ld bytes\n", lay.len, gz ? "gzip" : "tar", tarlen, tar_writer_size(&w));
+    }
+    return 0;
+}
