@@ -72,7 +72,7 @@
 | **UXE** | Host + `{app}` · Pages 步进 **`sim.wasm`** · 共享 `engine.js` | Three 移植 · 合包 · ship 必经 `engine.wasm`（P0 已弃） |
 | **构造** | `construct/` gold → 权重；全表 `ujs2wasm`；`web-build` → path-A | 应用运行时依赖 · 把 Python CLI 当最终产品 |
 
-**路径 A**（共享 VM · 方法/演示）：`web-build` → `ujs_full.wasm`（曾用名 **`engine.wasm`**；**非** P0 ship 必经；内核仍 C+zig）。  
+**路径 A**（共享 VM · 方法/演示）：`web-build` → `ujs_full.wasm`（曾用名 **`engine.wasm`**；**非** P0 ship 必经；内核为 C，预构建）。  
 **路径 B**（直出 · 出货步进）：`compile.mjs` → **`compiler_core.wasm`** → `sim.wasm`（已交付；玩法核）。  
 开发可先 B 写 `.ujs`，再把 UXE `{app}` 接到 B（§目标）。
 
@@ -470,8 +470,8 @@ P1 构造迁 unisacc          可选
 
 | 件 | 路径 | 说明 |
 |---|---|---|
-| `compiler.wasm` | `ujs/core/compiler.wasm` | C 子集编译器（`native/compiler_min.c`）→ zig 一次性构建 |
-| 重建 | `./ujs/scripts/build-compiler-wasm.sh` | 需 zig；**不是**运行时依赖 |
+| `compiler.wasm` | `ujs/core/compiler.wasm` | C 子集编译器（`native/compiler_min.c`）→ 预构建产物（zig 重建已移除） |
+| 重建 | `./ujs/scripts/build-compiler-wasm.sh` | 脚本已移除 zig 重建；**不是**运行时依赖 |
 | 宿主 | `ujs/compile.mjs` | 有 artifact → wasm（`UJS_REQUIRE_COMPILER_WASM=1` 禁止回落 Python） |
 | ship | `build-{asteroid,drone}-pages.mjs` | `compile.mjs` → `sim.wasm`+meta；**无 python3 emit** |
 | 门禁 | `./tests/ujs2wasm_compiler.sh` | PATH 无 python3 · fold · setidx_globals · sim · **ship builders 无 emit_wasm** |
@@ -481,7 +481,7 @@ P1 构造迁 unisacc          可选
 **仍非 M2 范围（可后移）**
 
 - 未烘焙 gold/catalog；无通用长 str / fn
-- `web-build` / `ujs_full.wasm` 仍一次 Python+zig（引擎 Host，非玩法核 emit）
+- `web-build` / `ujs_full.wasm` 仍一次 Python（引擎 Host，非玩法核 emit）
 - 吐出模块与完整 `emit_wasm` 未字节同构
 
 Python 直出管线（对照 / 全量仍用）：
