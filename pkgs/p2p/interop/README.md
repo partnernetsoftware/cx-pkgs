@@ -691,3 +691,176 @@ cargo build --release          # about 1 minute
 ```
 
 Verified 2026-12-23 (cx 0.5.147, rust-libp2p 0.56, rustc 1.97): both directions negotiate multistream-select, /noise and /yamux/1.0.0; cx reads rust's identify (agent, four protocols) and rust reads cx's; /ipfs/ping/1.0.0 answers both ways (3 pings); rust's `get_closest_peers` over /ipfs/kad/1.0.0 gets cx's answer. Not run against rust-libp2p: relay, DCUtR, AutoNAT, Bitswap (rust has no Bitswap in the main crates).
+
+## DAG-CBOR and CAR (go-ipld-prime v0.24, go-car v2)
+
+Two throwaway Go programs produced the reference bytes in `check-cbor` and `check-car` (they are not part of the registry; the purity gate keeps .go files out). Both only use the public APIs of
+go-ipld-prime and go-car v2 (`go get github.com/ipld/go-car/v2` in a scratch module next to the boxo one).
+
+`cborref` encodes a map of every kind of value with go-ipld-prime's dag-cbor encoder and prints the bytes, plus which of 13 crafted inputs go's default decoder accepts (it is lenient: it takes
+float32, undefined, unsorted maps, bad UTF-8 and foreign tags, which the dag-cbor spec forbids and `p2p.cbor` refuses):
+
+```go
+package main
+
+import (
+	"bytes"
+	"fmt"
+
+	"github.com/ipfs/go-cid"
+	"github.com/ipld/go-ipld-prime"
+	"github.com/ipld/go-ipld-prime/codec/dagcbor"
+	"github.com/ipld/go-ipld-prime/datamodel"
+	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
+	"github.com/ipld/go-ipld-prime/node/basicnode"
+	"github.com/multiformats/go-multihash"
+)
+
+func main() {
+	mh, _ := multihash.Sum([]byte("hello"), multihash.SHA2_256, -1)
+	c := cid.NewCidV1(cid.Raw, mh)
+	c0 := cid.NewCidV0(mh)
+	nb := basicnode.Prototype.Any.NewBuilder()
+	ma, _ := nb.BeginMap(7)
+	add := func(k string, f func(datamodel.NodeAssembler)) {
+		va, _ := ma.AssembleEntry(k)
+		f(va)
+	}
+	add("zeta", func(a datamodel.NodeAssembler) { a.AssignInt(-1000) })
+	add("a", func(a datamodel.NodeAssembler) { a.AssignInt(18446744073709) })
+	add("link", func(a datamodel.NodeAssembler) { a.AssignLink(cidlink.Link{Cid: c}) })
+	add("link0", func(a datamodel.NodeAssembler) { a.AssignLink(cidlink.Link{Cid: c0}) })
+	add("list", func(a datamodel.NodeAssembler) {
+		la, _ := a.BeginList(5)
+		la.AssembleValue().AssignBool(true)
+		la.AssembleValue().AssignNull()
+		la.AssembleValue().AssignFloat(1.5)
+		la.AssembleValue().AssignBytes([]byte{1, 2, 3})
+		la.AssembleValue().AssignString("héllo")
+		la.Finish()
+	})
+	add("bb", func(a datamodel.NodeAssembler) { a.AssignInt(24) })
+	add("longer-key", func(a datamodel.NodeAssembler) { a.AssignInt(65536) })
+	ma.Finish()
+	n := nb.Build()
+	var buf bytes.Buffer
+	if err := dagcbor.Encode(n, &buf); err != nil {
+		panic(err)
+	}
+	fmt.Printf("ENC %x\n", buf.Bytes())
+	fmt.Printf("CID1 %x\nCID0 %x\n", c.Bytes(), c0.Bytes())
+	// strictness: does go accept these?
+	cases := map[string]string{
+		"nonminimal-int":   "1800",
+		"nonminimal-int2":  "190001",
+		"indefinite-array": "9fff",
+		"unsorted-map":     "a2616201616101",
+		"dup-key":          "a2616101616102",
+		"int-key":          "a10101",
+		"float32":          "fa3fc00000",
+		"nan":              "fb7ff8000000000000",
+		"undefined":        "f7",
+		"tag-1":            "c101",
+		"bad-utf8":         "62c328",
+		"ok-map":           "a2616101616202",
+		"float64-1.5":      "fb3ff8000000000000",
+	}
+	for name, h := range cases {
+		var b []byte
+		fmt.Sscanf(h, "%x", &b)
+		nb := basicnode.Prototype.Any.NewBuilder()
+		err := dagcbor.Decode(nb, bytes.NewReader(b))
+		fmt.Printf("CASE %s %v\n", name, err == nil)
+	}
+	_ = ipld.Link(nil)
+}
+```
+
+`carref` builds a small DAG in an in-memory link system (raw blocks, a dag-pb node, a CIDv0 dag-pb node, a dag-cbor root linking them with shared blocks) and writes it with
+`car.TraverseV1(ctx, &ls, root, selectorparse.CommonSelector_ExploreAllRecursively, w)`; its output is `REF_CAR` in `check-car`:
+
+```go
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+
+	"github.com/ipfs/go-cid"
+	"github.com/ipld/go-car/v2"
+	"github.com/ipld/go-codec-dagpb"
+	"github.com/ipld/go-ipld-prime"
+	_ "github.com/ipld/go-ipld-prime/codec/dagcbor"
+	_ "github.com/ipld/go-ipld-prime/codec/raw"
+	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
+	"github.com/ipld/go-ipld-prime/node/basicnode"
+	"github.com/ipld/go-ipld-prime/fluent/qp"
+	"github.com/ipld/go-ipld-prime/storage/memstore"
+	selectorparse "github.com/ipld/go-ipld-prime/traversal/selector/parse"
+)
+
+func main() {
+	ls := cidlink.DefaultLinkSystem()
+	store := &memstore.Store{}
+	ls.SetReadStorage(store)
+	ls.SetWriteStorage(store)
+	lpRaw := cidlink.LinkPrototype{Prefix: cid.Prefix{Version: 1, Codec: 0x55, MhType: 0x12, MhLength: 32}}
+	lpPB := cidlink.LinkPrototype{Prefix: cid.Prefix{Version: 1, Codec: 0x70, MhType: 0x12, MhLength: 32}}
+	lpCBOR := cidlink.LinkPrototype{Prefix: cid.Prefix{Version: 1, Codec: 0x71, MhType: 0x12, MhLength: 32}}
+	lpPB0 := cidlink.LinkPrototype{Prefix: cid.Prefix{Version: 0, Codec: 0x70, MhType: 0x12, MhLength: 32}}
+	ctx := context.Background()
+	must := func(l ipld.Link, err error) ipld.Link {
+		if err != nil {
+			panic(err)
+		}
+		return l
+	}
+	r1 := must(ls.Store(ipld.LinkContext{}, lpRaw, basicnode.NewBytes([]byte("alpha"))))
+	r2 := must(ls.Store(ipld.LinkContext{}, lpRaw, basicnode.NewBytes([]byte("beta beta"))))
+	mkpb := func(links ...ipld.Link) ipld.Node {
+		n, err := qp.BuildMap(dagpb.Type.PBNode, 2, func(ma ipld.MapAssembler) {
+			qp.MapEntry(ma, "Links", qp.List(int64(len(links)), func(la ipld.ListAssembler) {
+				for i, l := range links {
+					i, l := i, l
+					qp.ListEntry(la, qp.Map(3, func(ma ipld.MapAssembler) {
+						qp.MapEntry(ma, "Hash", qp.Link(l))
+						qp.MapEntry(ma, "Name", qp.String(fmt.Sprintf("f%d", i)))
+						qp.MapEntry(ma, "Tsize", qp.Int(int64(10+i)))
+					}))
+				}
+			}))
+			qp.MapEntry(ma, "Data", qp.Bytes([]byte{8, 1}))
+		})
+		if err != nil {
+			panic(err)
+		}
+		return n
+	}
+	p1 := must(ls.Store(ipld.LinkContext{}, lpPB, mkpb(r1, r2)))
+	p0 := must(ls.Store(ipld.LinkContext{}, lpPB0, mkpb(r2)))
+	cb, err := qp.BuildMap(basicnode.Prototype.Any, 4, func(ma ipld.MapAssembler) {
+		qp.MapEntry(ma, "a", qp.Link(p1))
+		qp.MapEntry(ma, "b", qp.Link(r1))
+		qp.MapEntry(ma, "n", qp.Int(1))
+		qp.MapEntry(ma, "z", qp.List(3, func(la ipld.ListAssembler) {
+			qp.ListEntry(la, qp.Link(r1))
+			qp.ListEntry(la, qp.Link(p0))
+			qp.ListEntry(la, qp.Link(r2))
+		}))
+	})
+	if err != nil {
+		panic(err)
+	}
+	root := must(ls.Store(ipld.LinkContext{}, lpCBOR, cb))
+	var buf bytes.Buffer
+	if _, err := car.TraverseV1(ctx, &ls, root.(cidlink.Link).Cid, selectorparse.CommonSelector_ExploreAllRecursively, &buf); err != nil {
+		panic(err)
+	}
+	fmt.Printf("CAR %x\n", buf.Bytes())
+	fmt.Printf("ROOT %x\nR1 %x\nR2 %x\nP1 %x\nP0 %x\n", root.(cidlink.Link).Cid.Bytes(), r1.(cidlink.Link).Cid.Bytes(), r2.(cidlink.Link).Cid.Bytes(), p1.(cidlink.Link).Cid.Bytes(), p0.(cidlink.Link).Cid.Bytes())
+}
+```
+
+Results: `p2p.cbor` writes the same bytes as go-ipld-prime's encoder for the cborref map; `p2p.car` reads go-car's archive with every block verified, and exporting the imported blocks gives
+the same bytes back (header and depth-first order included).
