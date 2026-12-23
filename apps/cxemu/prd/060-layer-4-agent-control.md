@@ -21,3 +21,10 @@
 - **MCP**: `cqmcp.cx` (x86 and arm64 machines, main; the UEFI PC through `cxemu fw --mcp`, with
   guest resets restarting the machine inside one session, [#58]) and `cqmac.cx` (VZ, main) expose the same tool
   names; contract in [COMPUTER-USE.md](COMPUTER-USE.md) (computer-use v2).
+- **App lab** (`cxemu-lab.cx`, check `tests/check-cxemu-lab.cx`; [COMPUTER-USE.md](COMPUTER-USE.md) section 8):
+  how an app thread tests its own app in a clean guest. It wraps `cxemu mcp` with a sparse
+  throwaway copy of a base disk (or a copy-on-write fork of a snapshot with `--restore`), copies
+  the app in, then either runs one command (`--run`) or hands the MCP session over, and keeps the
+  last screen and the console. `--host-net` lets the guest reach the host's loopback servers
+  (a test web server, a SOCKS5 hop) at 10.0.2.2. First guest: the Linux desktop image
+  (`lab/mk-desktop-image.sh`, the same recipe as the CI desktop job).
