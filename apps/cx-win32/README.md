@@ -72,6 +72,19 @@ refused (`ERROR_INVALID_NAME`; a search pattern may hold them), dots and blanks 
 the last name are dropped unless the path is in the `\\?\` form, and letter case does not tell
 names apart. `pkgs/win/check-name-rules.cx` checks these on real Windows and here.
 
+Sharing modes hold with or without an environment. Every open of a file is checked against the
+opens that exist, in this process or any other run: the access it asks for against what they
+share, and what it shares against the access they have (`ERROR_SHARING_VIOLATION`). A file
+that is open cannot be deleted or renamed unless every open shares deletion; then the delete
+succeeds, the name stays and cannot be opened (`ERROR_ACCESS_DENIED`) and the file goes when
+its last handle closes. The state is kept as open-file-description locks on the file itself,
+far past any data, so it follows duplicated and inherited handles and ends with the process;
+a pending deletion is the extended attribute `user.cx.delpend`. `pkgs/win/check-share-rules.cx`
+checks these on real Windows and here. Not done: a running program's image file can still be
+deleted, the target of a replacing rename is not checked, a directory with open files in it can
+be renamed, opens made through the C runtime (`fopen`, `_open`) neither check nor hold sharing
+marks, and a handle open only for attributes does not keep a pending deletion waiting.
+
 `--env clean` passes no host variable at all: the program starts with the variables every
 Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use it when the
 host's variables must not leak into what runs inside (an agent's sandbox). `--env host` is the
