@@ -286,8 +286,44 @@ What differs from Windows on purpose or for now:
   `WM_NCCALCSIZE`, `WM_GETMINMAXINFO`, `WM_WINDOWPOSCHANGED`, `WM_NCHITTEST` or `WM_SETCURSOR`
   messages. The pointer and icons are not drawn (a viewer draws the pointer).
 - `msctls_progress32` (after `InitCommonControls`) is a horizontal bar with a position, a range
-  and a step; the vertical and marquee styles and its other messages end the run by name. No
-  other common control is here.
+  and a step; the vertical and marquee styles and its other messages end the run by name.
+- The other common controls that are here are the ones a file manager is made of, written from
+  their documentation: `ToolbarWindow32` (buttons with pictures from an image list or from the
+  program's bitmap, texts, separators, drop-down buttons; a click sends the button's command),
+  `msctls_statusbar32` (parts, texts, the simple mode; it lies along the bottom of its parent),
+  `ReBarWindow32` (bands one under another, each as wide as the bar; no gripper, no dragging),
+  `SysListView32` in details view only (columns with a header row, a small image list, texts
+  kept or asked of the parent with `LVN_GETDISPINFO`, selection by pointer and keys, sorting
+  through the program's compare function; no horizontal scrolling, no editing of labels, the
+  header's buttons do not resize columns) and `ComboBoxEx32` (an edit field or a fixed field
+  over a drop-down list; the list shows the texts, not the pictures). Image lists
+  (`ImageList_Create`, `Add`, `AddMasked`, `Draw` ...) hold 32-bit pictures; `LoadBitmap` reads
+  an uncompressed bitmap resource of 1, 4, 8, 24 or 32 bits. A message of these controls that
+  is not written ends the run with the control's class and the message number; the tree view,
+  the tab control, the header as a control of its own, tooltips and `PropertySheet` are not
+  written. `pkgs/win/check-common-controls.cx` asks a toolbar, a status bar and a list view the
+  same questions on Windows and here.
+- Icons are not drawn: `LoadIcon` gives one handle for all of them, a static control with
+  `SS_ICON` stays empty, and where Windows shows a file's own icon (`SHGetFileInfo` with the
+  system image list) there are three pictures of ours: a page, a folder and a drive. The
+  standard toolbar pictures of comctl32 (`HINST_COMMCTRL`) are plain marks of ours too.
+- A combo box is the drop-down list kind or the drop-down kind with an edit field; the kind
+  whose list is always open and owner drawing end the run by name. A popup menu breaks into
+  columns at `MF_MENUBREAK` and `MF_MENUBARBREAK`. A second press within 500 ms on the same
+  spot is a double click (`WM_LBUTTONDBLCLK`) for a class with `CS_DBLCLKS` and for the common
+  controls.
+- `SHBrowseForFolder` shows the same kind of small window as the file name dialogs: a field
+  for the folder's path, OK and Cancel, no tree to browse; the path must name a folder that
+  exists. Its callback gets `BFFM_INITIALIZED` and may send `BFFM_SETSELECTION` and
+  `BFFM_ENABLEOK`; `BFFM_SELCHANGED` is never sent. The item list it returns is one of ours,
+  which `SHGetPathFromIDList` reads. `SHGetSpecialFolderLocation` fails: there is no shell
+  namespace (no Desktop, Documents or Network folders).
+- There is one monitor, the desktop, whose work area is all of it. There is no taskbar: the
+  `TaskbarList` object can be created, and the progress a program puts on its taskbar button
+  (`SetProgressValue`, `SetProgressState`) is dropped; its other methods end the run by name.
+- `FindFirstChangeNotification` watches one directory through inotify; watching a whole tree
+  ends the run by name. `CopyFileEx` calls the progress routine twice (the stream begins; all
+  of it is done, the file being one chunk) and gives it no file handles.
 - `SendMessage` to a window of another thread waits until that thread next looks for messages
   (`GetMessage`, `PeekMessage`, or its own wait inside a `SendMessage`), which then calls the
   window procedure. `SendMessageA` with text for a window of another thread, `SendMessageTimeout`
@@ -576,6 +612,7 @@ What was tried, and what each still needs (December 2026):
 | 7-Zip 21.07 console program (`7za.exe` from the npm package `7zip-bin`: Visual C++ against `msvcrt.dll`) | `i`, `a` to 7z, zip, gzip and tar (also encrypted with hidden names, and with 4 threads), `l`, `t`, `x` with the files coming back byte for byte, `h`, `rn`, `d`, `u`, `b` with 1 and 2 threads; a missing archive, a wrong password and a file that is no archive end with its exit code 2. Of its 139 imports 34 were missing; 4 still are and none was called | `SetFileSecurityW`, `OpenFileMappingW`, `GetLogicalDriveStringsW`, `__dllonexit`; large pages were not tried |
 | shfmt 3.15.0 (`shfmt.exe` from its release page: Go) | `--version`, formatting a file and standard input, `-d`, `-l`, `-w` over 200 files, the message for a syntax error; 40 runs in a row gave the same output. Of its 47 imports 9 were missing: the Go runtime reads the clock from the shared data page at `0x7ffe0000`, stops its own threads to switch goroutines and waits through wait completion packets | `RaiseFailFastException` (not called) |
 | ShellCheck 0.12.0 (`shellcheck.exe` from its release page: Haskell, GHC with the UCRT) | `--version`, the default, `gcc`, `json` and `diff` output formats, a script on standard input, exit code 2 for a missing file; 30 runs in a row gave the same output. Of its 369 imports 103 were missing; 80 still are and none was called | the 80 uncalled imports (dbghelp, console input records, directory change notices among them) |
+| 7-Zip 24.09 File Manager (`7zFM.exe` from the 7-Zip installer `7z2409-x64.exe`, unpacked by `7za.exe` under cx-win32: Visual C++ against `msvcrt.dll`), driven through `--desktop` and `--input` | the window with its menu bar, toolbar, path box, file list and status bar; a double click opens Computer, the drive and folders, with sizes and times in the columns; the File, View, Tools and Help menus open; a path typed in the path box and Enter goes there; F7 opens Create Folder, and the typed name becomes a directory that the list then shows; Help > About; F5 opens Copy, its `...` button opens the folder dialog, and OK copies the file. All of that without `W32_SURVEY`. Of its 291 imports 61 were missing at first and 25 are now, none of them called on these paths | Tools > Options (`PropertySheetW`), dragging files (`DoDragDrop`), opening a file with its program (`ShellExecuteExW`), deleting to the recycle bin (`SHFileOperationW`), the tree and icon views of the list, icons |
 | clang-format 19.1.5 (PyPI wheel: Visual C++ with the runtime DLLs) | does not start: it needs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` (the C++ library and C++ exceptions), which are not written here |
 
 ## The C runtime
