@@ -590,3 +590,104 @@ func main() {
 validates one the way a DHT server would. The go side is `ipnsgo make SEEDBYTE SEQ EOL V1COMPAT` / `ipnsgo check SEEDBYTE HEX 0` (seed[i] = SEEDBYTE + i; Ed25519 key, `ipns.NewRecord(sk, path, seq, eol, 5*time.Minute, ipns.WithV1Compatibility(v1))`,
 `ipns.MarshalRecord`, `ipns.UnmarshalRecord` + `ipns.ValidateWithName(rec, ipns.NameFromPeer(pid))`). Results: both boxo record shapes (v2 only and with the legacy v1 fields) validate here,
 a record made here validates in boxo, and a flipped signature byte is refused by both. The two boxo records are the vectors in `check-ipns`.
+
+## rust-libp2p (v0.56)
+
+A second implementation to check against. The reference peer is a throwaway program written against the public rust-libp2p API (TCP + noise + yamux, ping, identify, Kademlia in server mode); it is not built or shipped by this registry. `Cargo.toml`:
+
+```toml
+[package]
+name = "rustref"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libp2p = { version = "0.56", features = ["tokio", "tcp", "noise", "yamux", "ping", "identify", "kad", "macros", "ed25519"] }
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+```
+
+`src/main.rs` (`rustref server SEED PORT [SECS]` listens; `rustref client SEED /ip4/../tcp/../p2p/ID [SECS]` dials, waits for 3 pings, identify and a `get_closest_peers` query; seed byte `B` gives the key `B, B+1, ... B+31`):
+
+```rust
+use futures::StreamExt;
+use libp2p::{identify, identity, kad, noise, ping, swarm::{NetworkBehaviour, SwarmEvent}, tcp, yamux, Multiaddr, SwarmBuilder};
+use std::time::Duration;
+
+#[derive(NetworkBehaviour)]
+struct B { ping: ping::Behaviour, identify: identify::Behaviour, kad: kad::Behaviour<kad::store::MemoryStore> }
+
+fn key(seed: u8) -> identity::Keypair {
+    let mut b = [0u8; 32];
+    for i in 0..32 { b[i] = seed.wrapping_add(i as u8); }
+    identity::Keypair::ed25519_from_bytes(b).unwrap()
+}
+
+#[tokio::main]
+async fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let mode = a[1].clone();
+    let seed: u8 = a[2].parse().unwrap();
+    let kp = key(seed);
+    let mut swarm = SwarmBuilder::with_existing_identity(kp.clone())
+        .with_tokio()
+        .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default).unwrap()
+        .with_behaviour(|k| {
+            let id = k.public().to_peer_id();
+            let mut kc = kad::Config::new(kad::PROTOCOL_NAME);
+            kc.set_query_timeout(Duration::from_secs(10));
+            let mut kd = kad::Behaviour::with_config(id, kad::store::MemoryStore::new(id), kc);
+            kd.set_mode(Some(kad::Mode::Server));
+            B { ping: ping::Behaviour::new(ping::Config::new().with_interval(Duration::from_millis(300))),
+                identify: identify::Behaviour::new(identify::Config::new("/rustref/1.0.0".into(), k.public()).with_agent_version("rustref/0.1".into())),
+                kad: kd }
+        }).unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build();
+    let me = swarm.local_peer_id().to_string();
+    let mut pings = 0; let mut ids = 0; let mut kad_ok = false;
+    if mode == "server" {
+        swarm.listen_on(format!("/ip4/127.0.0.1/tcp/{}", a[3]).parse().unwrap()).unwrap();
+        println!("LISTEN {} {}", a[3], me);
+    } else {
+        let addr: Multiaddr = a[3].parse().unwrap();
+        println!("DIAL {} from {}", addr, me);
+        swarm.dial(addr).unwrap();
+    }
+    let deadline = tokio::time::sleep(Duration::from_secs(a.get(4).map(|s| s.parse().unwrap()).unwrap_or(20)));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => break,
+            ev = swarm.select_next_some() => match ev {
+                SwarmEvent::Behaviour(BEvent::Ping(e)) => { if e.result.is_ok() { pings += 1; println!("PING ok {} from {}", pings, e.peer); } else { println!("PING err {:?}", e.result); } }
+                SwarmEvent::Behaviour(BEvent::Identify(identify::Event::Received { info, peer_id, .. })) => {
+                    ids += 1; println!("IDENTIFY {} agent={} protos={} listen={:?}", peer_id, info.agent_version, info.protocols.len(), info.listen_addrs);
+                    if mode == "client" { for p in &info.protocols { println!("  proto {}", p); } swarm.behaviour_mut().kad.add_address(&peer_id, a[3].parse().unwrap()); let t = identity::PeerId::random(); swarm.behaviour_mut().kad.get_closest_peers(t); }
+                }
+                SwarmEvent::Behaviour(BEvent::Kad(kad::Event::OutboundQueryProgressed { result: kad::QueryResult::GetClosestPeers(r), .. })) => { println!("KAD get_closest_peers {:?}", r.as_ref().map(|o| o.peers.len())); kad_ok = r.is_ok(); }
+                SwarmEvent::ConnectionEstablished { peer_id, .. } => println!("CONNECTED {}", peer_id),
+                SwarmEvent::OutgoingConnectionError { error, .. } => { println!("DIAL ERROR {:?}", error); }
+                SwarmEvent::IncomingConnectionError { error, .. } => { println!("INCOMING ERROR {:?}", error); }
+                SwarmEvent::NewListenAddr { address, .. } => println!("LISTENING {}", address),
+                SwarmEvent::ConnectionClosed { cause, .. } => println!("CLOSED {:?}", cause),
+                _ => {}
+            }
+        }
+        if mode == "client" && pings >= 3 && ids >= 1 && kad_ok { break; }
+    }
+    println!("RESULT pings={} identify={} kad={}", pings, ids, kad_ok);
+}
+```
+
+```sh
+cargo build --release          # about 1 minute
+# cx dials rust-libp2p (seed 9 for cx: the same seed on both sides is refused as a self-connection)
+./target/release/rustref server 1 4602 25 &                       # prints LISTEN 4602 12D3KooWJ1Ts...
+/tmp/p2pping dial 127.0.0.1 4602 9 12D3KooWJ1TsijH7H5F74hfAD5XishQz3sxrmAtVY37GtNd9CqYf
+# rust-libp2p dials cx: identify, 3 pings, Kademlia get_closest_peers
+/tmp/p2pping kadserve 4603 7 &                                    # prints LISTEN 4603 <peer id>
+./target/release/rustref client 9 /ip4/127.0.0.1/tcp/4603/p2p/<peer id> 15    # RESULT pings=3 identify=1 kad=true
+```
+
+Verified 2026-12-23 (cx 0.5.147, rust-libp2p 0.56, rustc 1.97): both directions negotiate multistream-select, /noise and /yamux/1.0.0; cx reads rust's identify (agent, four protocols) and rust reads cx's; /ipfs/ping/1.0.0 answers both ways (3 pings); rust's `get_closest_peers` over /ipfs/kad/1.0.0 gets cx's answer. Not run against rust-libp2p: relay, DCUtR, AutoNAT, Bitswap (rust has no Bitswap in the main crates).
