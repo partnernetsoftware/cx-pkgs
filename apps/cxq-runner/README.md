@@ -119,6 +119,36 @@ user, so the agent reads it as root (or the share maps ownership).
   (`--tap-prefix` + slot) when `--tap-prefix` is given, else user on macOS and tap elsewhere.
   `--tap` with `--net user` is refused.
 
+## GitHub names of macOS guests, and guests that never connect
+
+A `macos-vz` guest gets the NAT host as its resolver by DHCP; the pf anchor blocks that (and allows DNS only to a
+public resolver), and the host's default route may be a VPN whose fake-IP resolver answers addresses outside the
+GitHub ranges. So the host resolves the names itself: `cxq-runner once` takes every GitHub host name found in the
+JIT config (the per-repository pipelines host, the broker, the token service) plus a fixed list (github.com,
+api, codeload, objects, raw, results-receiver ...), resolves them with the host's resolver and checks each address
+against `--github-table FILE` (the file `github-ranges` writes; the pf table). A name of the JIT config that does not
+resolve, or resolves outside the table, refuses the lease (exit 2, the JIT runner is removed) and says which name and
+address. Other names that fail or leave the table are left out. The pairs travel as `cxq.hosts=NAME:IP,...` in
+`job/cmdline`; the macOS guest agent (`cxqjob-mac.cx`) appends them to `/etc/hosts` and proves one TCP connection to
+the first address on port 443 within 30 s (else `CXQ-RUNNER-ERROR step=net what=tcp 443 ...` and the guest halts).
+A name that is not in the list is resolved by the guest through the fence and fails visibly. The addresses are pinned
+for the job (at most the job timeout). `cxq-runner hosts (--jitconfig-file F | --fixed-only) [--github-table T] [--dry-run]` is the
+read-only probe of the same logic; it prints names and addresses only, never the config (`--fixed-only` needs no config at all: a JIT config holds runner credentials; `--check-ip A.B.C.D` tells whether an address is in the table).
+
+Fail fast: the console must show `CXQ-RUNNER-START` within `--start-timeout` seconds (default 900) and, once it did,
+the runner must be `online` at GitHub within `--connect-timeout` seconds (default 240; polled every 10 s). Otherwise
+the guest is stopped, the JIT runner removed and `once` exits 2 with the reason (instead of idling for the job
+timeout). 0 turns a check off; an API answer that is not understood never stops a guest.
+
+Through a host proxy instead: `--guest-proxy http://A.B.C.D:PORT` (the owner's proxies on the M4 listen on 8888 and 8891)
+turns the pinning off for `macos-vz` guests and puts `cxq.proxy=URL` in `job/cmdline`. The guest agent proves
+`curl -x URL https://api.github.com/zen` returns 200 within about a minute (else `CXQ-RUNNER-ERROR step=net what=proxy ...`
+and the guest halts), then starts the runner with `https_proxy`, `http_proxy` and `HTTPS_PROXY` set (the runner and
+git/curl honour them; the proxy resolves the names, so the fake-IP VPN resolver no longer matters). The proxy must
+listen on an address the guest can reach (the NAT host, 192.168.64.1, or all interfaces), and the pf anchor must let
+the guest connect to exactly that address and port: `cxq-runner pf-anchor --guest-proxy URL` prints the anchor with one more
+rule (3b) for it. Without the option nothing changes.
+
 ## Per-job disks
 
 `disk` and `rw-*` images are copied next to the golden image (same filesystem, so a clone works),
