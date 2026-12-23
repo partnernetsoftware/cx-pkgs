@@ -91,6 +91,22 @@ the `vlq` module of `src/base64/lib.rs`. `tests/vectors/sourcemap.vectors.tsv` i
 `test/js/bun/sourcemap/negative-vlq-mapping.test.ts`; `tests/vectors/sourcemap-compare*.txt`
 holds generated inputs and the answers of Bun 1.5.0.
 
+`bun/md.cx` is derived from `src/md`, and `bun/mdtab.cx` is generated from the tables of
+`src/md/helpers.rs`, `unicode.rs` and `entity.rs`. Upstream's `src/md` is itself a port of
+[MD4C](https://github.com/mity/md4c) (MIT License, Copyright (c) 2016-2026 Martin Mitáš).
+`tests/vectors/md.vectors.tsv` is derived from `test/js/bun/md`: from `md-heading-ids.test.ts`,
+`md-edge-cases.test.ts` and `gfm-compat.test.ts`, and from the spec files `spec-tables.txt`,
+`spec-strikethrough.txt`, `spec-tasklists.txt`, `spec-permissive-autolinks.txt`,
+`coverage.txt` and `regressions.txt`, which are the tests of MD4C.
+`tests/vectors/md-spec.vectors.tsv` is derived from `spec.txt` and `spec-gfm.txt` of the same
+directory: the examples of the [CommonMark Spec](https://spec.commonmark.org/0.31.2/)
+0.31.2 by John MacFarlane and of the
+[GitHub Flavored Markdown Spec](https://github.github.com/gfm/) 0.29. Both specifications are
+licensed under [CC-BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), and so is
+that one file, unlike the rest of this directory; each example is one row there, its Markdown
+and its HTML unchanged but for the escapes of a vector field. `tests/vectors/md-compare*.txt`
+holds generated inputs and the answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.
