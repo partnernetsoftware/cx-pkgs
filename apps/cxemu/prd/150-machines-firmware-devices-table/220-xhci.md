@@ -1,1 +1,1 @@
-| xHCI | USB 3 host controller; we attach a USB tablet (absolute pointer) to it |
+| xHCI | USB 3 host controller; we attach a USB tablet and keyboard (absolute pointer, HID) on port 1 and, with `--net user`, a USB network adapter (CDC NCM, high speed) on port 2 behind `vm.unet`; Windows 11 (UsbNcm) and Linux (cdc_ncm) drive both without an added driver |
