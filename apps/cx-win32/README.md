@@ -64,7 +64,7 @@ Windows process has and the environment's own, plus each `--set NAME=VALUE`. Use
 host's variables must not leak into what runs inside (an agent's sandbox). `--env host` is the
 default described above. A library user calls `w3_mount`, `w3_env_mode` and `w3_env_put`.
 
-`cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `mklink`, `cd`,
+`cmd.exe` is built in (`/c`, or a prompt reading lines from the standard input, with `&`, redirections, `echo`, `exit`, `type`, `copy`, `del`, `mkdir`, `dir /b`, `ver`, `mklink`, `cd`,
 `ping` as a delay, and starting programs).
 
 `where.exe` and `ping.exe` of `System32` are built in too, as programs a script can start by name
@@ -378,6 +378,30 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - `GetThreadPriority` reads back what `SetThreadPriority` stored; the host's scheduling does not
   change. `GetThreadTimes` answers for the calling thread only; another thread ends the run by
   name. Memory figures (`GlobalMemoryStatus(Ex)`) are the host's.
+- An I/O completion port gets a packet for each overlapped `ReadFile`, `WriteFile` and
+  `ConnectNamedPipe` on a handle tied to it, whether it finished at once or later, and for
+  `PostQueuedCompletionStatus`. Sockets, `GetQueuedCompletionStatusEx` and
+  `SetFileCompletionNotificationModes` are not there; a port holds 256 packets.
+- A heap block knows the size that was asked for (`HeapSize`). `HeapFree`, `HeapReAlloc` and
+  `HeapSize` on memory that `HeapAlloc` did not give end the run by name; `HeapValidate`
+  answers 1 without looking.
+- `VerifyVersionInfo` compares with Windows 10 22H2 (10.0.19045), no service pack, a
+  workstation; a suite mask ends the run by name. `GetProcAddress` answers NULL for
+  `FlsGetValue2`, which came with Windows 11 24H2.
+- `CompareStringW` and `CompareStringEx` compare without case first and, when only case differs
+  and case counts, put the lower-case letter first, as the word sort does for plain letters.
+  Accents, punctuation weights and the rules of a language are not there; other flags end the
+  run by name. One locale exists: English (United States).
+- `SetStdHandle` changes what `GetStdHandle` gives in this process; a child started without
+  `STARTF_USESTDHANDLES` still gets the handles this process started with.
+- `GetFileInformationByHandleEx` with `FileNameInfo` gives a file's path without its drive and a
+  pipe's name; for a terminal or a socket it fails with error 87, which has not been compared
+  with a Windows machine.
+- The PEB's process parameters hold the standard handles, the image path and the command line;
+  their other fields are zero. `GetSystemTimes` gives the host's processor times.
+- The built-in `cmd`: `copy` takes one file to a name or into a directory, `del` one file per
+  name, `dir` only with `/b`; wildcards in `copy` and `del`, and the full `dir` listing, end the
+  run by name. `ver` prints `Microsoft Windows [Version 10.0.19045.0]`.
 
 ## Programs not built by cx
 
@@ -398,6 +422,9 @@ What was tried, and what each still needs (December 2026):
 | PuTTY 0.81 command-line tools built with mingw-w64 (`plink`, `pscp`, `psftp`) against an OpenSSH server on the loopback | `plink` runs commands with their output, standard error and exit code, echoes 3 MB through `cat` unchanged and downloads 20 MB; `pscp` uploads and downloads in both its SCP and SFTP forms and lists directories; `psftp` runs a batch file (`cd`, `ls`, `get`, `put`, `mkdir`, `rename`). Where they could be compared, the results are those of the native Linux build of the same release | serial lines (`SetCommState` and its relatives), GSSAPI (the environment has no security package), Pageant by window message (see `FindWindow` below). `puttygen` is a window program that needs `comdlg32.dll`, which is not here |
 | jq 1.7.1 built with mingw-w64 (no oniguruma) | its own test files give the native Linux build's counts: `jq.test` 472 of 472, `man.test` 222 of 224, `base64.test` 7 of 7, `manonig.test` 1 of 23; `optional.test` 2 of 3, the third uses `%e`, which msvcrt's `strftime` does not have (the test file says so) | the Bessel functions (`_j0`, `_j1`, `_jn`, `_y0`, `_y1`, `_yn`) |
 | PuTTY 0.81 `puttygen.exe` (the graphical key generator) driven through `--desktop` and `--input` | the window and its controls draw; Generate makes a 2048-bit RSA key from pointer movement; Save private key and Save public key write files that the native `puttygen` reads with the same fingerprint; Load reads the key back. Its menus and the other key types were not exercised |
+| ninja 1.11.1 (`ninja.exe` from the PyPI wheel for win_amd64: Visual C++, static C runtime) | builds through its I/O completion port: a project of 30 C files compiled by the Windows `tcc.exe` with `deps = gcc`, 4 jobs; an unchanged tree is "no work to do"; a changed header rebuilds exactly its 10 dependents; `-t clean`, `-t deps`, `-t targets`, `-n`; a failing command gives exit 1 with its output. The job server and the smart terminal status line were not exercised |
+| ruff 0.8.4 (`ruff.exe` from the PyPI wheel for win_amd64: Rust for the MSVC target, 27 MB) | `check --select ALL` over 495 Python files prints 62,332 findings in about 0.5 s; the native Linux ruff of the same version prints the same lines plus two of a rule that looks at the executable bit, which this Windows build does not report. `format --diff` works |
+| clang-format 19.1.5 (PyPI wheel: Visual C++ with the runtime DLLs) | does not start: it needs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` (the C++ library and C++ exceptions), which are not written here |
 
 ## The C runtime
 
