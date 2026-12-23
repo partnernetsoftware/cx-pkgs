@@ -373,7 +373,12 @@ These are the places where a pass here can still fail on Windows, or the reverse
 - Process ids are the host's: Linux reuses them much sooner than Windows does, so a program
   that keys files by process id can meet a stale one. `wincheck` gives every check its own
   temp directory for this reason.
-- `cmd.exe` is a small subset; pipes, variables and `&&` end the run as unimplemented.
+- `cmd.exe` is a small subset; pipes and `&&` end the run as unimplemented. `%NAME%` is
+  replaced before a line is split, as cmd.exe does on a command line: inside quotes too, with
+  `%errorlevel%` the level the line started with and `%cd%` the current directory; a name
+  that is not set, a single `%` and `%%` stay (measured: `pkgs/win/check-cmd-vars.cx`).
+  `%random%`, `%date%`, `%time%` and substitutions such as `%NAME:~0,3%` end the run by
+  name. There are no batch files, so no `%1` and no delayed `!NAME!`.
 - Overlapped I/O is completed inside the waits (`WaitFor*`,
   `GetOverlappedResult`), not in the background: a program that starts a read and then only
   spins without waiting never sees it finish. Overlapped I/O works on pipes; on a file it ends
