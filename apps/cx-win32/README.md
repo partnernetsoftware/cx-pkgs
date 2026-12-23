@@ -440,6 +440,9 @@ These are the places where a pass here can still fail on Windows, or the reverse
   `SetFileCompletionNotificationModes` works on that handle only, and
   `WSAIoctl(SIO_BASE_HANDLE)` answers with the socket itself. A request for more than one
   socket, or with a timeout other than none and for ever, ends the run by name.
+  Up to 4096 requests can wait at once and a port holds up to 8192 packets. The runner
+  raises its own limit on open descriptors to the 4096 its handle table holds where the
+  host's hard limit allows, since Windows has no such small limit.
   As measured on Windows, a request answered at once still gives its packet, and its
   `IO_STATUS_BLOCK` and output are written when that packet is taken, unless the handle
   skips the port on success; nothing ready with timeout 0 is a success that names no
