@@ -153,8 +153,9 @@ open to that port; a program in the guest connecting to 3128 takes one and the a
 The host side is a filter, deny by default, and the guest cannot change it: cxemu reads the first request (at most 8 KiB,
 5 s) and accepts only `CONNECT name:443 HTTP/1.0|1.1` for a name of the allow-list (exact names, or `*.suffix`;
 the runner passes `github.com,*.github.com,*.githubusercontent.com` and the exact storage accounts of the job log and artifact
-services that finished job logs of our repositories showed (`productionresultssa0`, `5`, `8`, `14` and `19` under
-`.blob.core.windows.net`; GitHub's published list has only the wildcard, which is refused, so every other account stays refused
+services that 267 finished jobs of our repositories used (`productionresultssa` 0, 3, 4, 5, 6, 8, 10, 11, 12, 13, 14, 15, 19, 30, 31
+and 32 under `.blob.core.windows.net`, so the accounts are not a run 0..19; GitHub's published list has only the wildcard,
+which is refused, and a pattern would let a job reach an account nobody has registered yet, so every other account stays refused
 and cxemu logs it by name), plus `--guest-proxy-allow NAMES`, e.g. the
 download hosts the workflows use; a wildcard under a shared-hosting name such as `*.blob.core.windows.net`, `*.windows.net` or
 `*.amazonaws.com` is refused, because it would reach anybody's storage). Everything else gets 403 (400 malformed or too long, 405 for a plain HTTP request; a head that
