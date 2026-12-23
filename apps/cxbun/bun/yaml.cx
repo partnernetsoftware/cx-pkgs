@@ -1,0 +1,3146 @@
+/* cxbun yaml (prefix byl_): Bun's YAML reader, the one behind Bun.YAML.parse and the import of
+ * a .yaml file, rewritten in cx.
+ *
+ * Follows src/parsers/yaml.rs of Bun at the commit pinned in apps/cxbun/upstream.tsv, function
+ * by function and under upstream's names, so the two can be read side by side (upstream is
+ * generic over the encoding of the text; this is its UTF-8 form, which works on bytes):
+ *   - the tokenizer (scan) reads one token at the place the parser stands, told by the parser
+ *     what the place allows; the scalar scanners (plain over several lines, both quoted
+ *     kinds, literal and folded with their indentation and chomping indicators) are part of
+ *     it, and a plain scalar is resolved to null, a bool or a number while it is scanned
+ *     (ScalarResolverCtx: the YAML 1.2 core schema with upstream's additions);
+ *   - the parser (parse_stream, parse_document, parse_node and the block and flow forms of
+ *     sequences and mappings) builds the nodes and keeps the anchors, the tags, the merge key
+ *     `<<`, and the three limits upstream has: the depth, the size aliases may expand to, and
+ *     the number of properties merges may copy.
+ * A node an alias names is the same node, not a copy.  With d->cyclic set, as Bun.YAML.parse
+ * has it, an alias may name a collection it is inside of.
+ *
+ * An error has upstream's message, in d->msg (compared with Bun itself), and upstream's place,
+ * in d->err_pos (not compared: Bun.YAML.parse shows none).
+ *
+ * byl_stringify writes a document as JavaScript gets it, which is not in yaml.rs but in
+ * src/runtime/api/YAMLObject.rs (the last section of this file says what that changes: keys
+ * become texts, with all that follows).
+ *
+ * Different: upstream asks the stack whether it may go deeper, and a cx program has no way
+ * to ask (FINDINGS.md F16), so nesting stops when BYL_MAX_DEPTH nodes are being read inside
+ * one another, with BYL_E_DEPTH.  A level of a block mapping counts as two.
+ *
+ * Not here: the token list for a caller that edits documents (parse_as_written), the UTF-16
+ * and Latin-1 forms, and Bun.YAML.stringify.
+ */
+#pragma cx module yaml
+#pragma cx use mem.map
+#pragma cx use json
+
+/* ---- values ---- */
+
+#define BYL_OK 0
+#define BYL_E_SYNTAX 1
+#define BYL_E_MEMORY 2
+#define BYL_E_DEPTH 3
+
+#define BYL_NULL 0
+#define BYL_BOOL 1
+#define BYL_NUMBER 2
+#define BYL_STRING 3
+#define BYL_ARRAY 4
+#define BYL_OBJECT 5
+
+/* the levels of nodes inside nodes a document may have; upstream asks the stack (finding F16) */
+#define BYL_MAX_DEPTH 500
+#define BYL_MAX_ALIAS_EXPANSION (16L * 1024 * 1024)
+#define BYL_MAX_MERGED_PROPERTIES (1024L * 1024)
+
+typedef struct byl_node byl_node;
+struct byl_node {
+    int kind;
+    int flag;          /* BYL_BOOL: the value; collections: 1 while a walk is inside the node */
+    long loc;
+    double num;
+    char *str;         /* BYL_STRING: LEN bytes and a 0 byte, owned by the document */
+    long len;
+    byl_node **items;  /* BYL_ARRAY: the items; BYL_OBJECT: the values */
+    byl_node **keys;   /* BYL_OBJECT: the keys, any kind of node */
+    long n;
+};
+
+typedef struct { char *p; long n; long cap; int oom; } byl_buf;
+
+typedef struct byl_chunk byl_chunk;
+struct byl_chunk { byl_chunk *next; long used, cap; };
+
+typedef struct {
+    byl_node *root;    /* one document: its node; none: null; several: an array of them */
+    int err;           /* BYL_OK or BYL_E_* */
+    int kind;          /* BYL_PE_* of the first error */
+    long err_pos;
+    const char *msg;
+    byl_chunk *chunks;
+    int cyclic;        /* set before byl_parse: 1 lets an alias name a collection it is inside of */
+} byl_doc;
+
+/* ---- upstream's ParseError ---- */
+
+#define BYL_PE_OUT_OF_MEMORY 1
+#define BYL_PE_UNEXPECTED_TOKEN 2
+#define BYL_PE_UNEXPECTED_EOF 3
+#define BYL_PE_INVALID_DIRECTIVE 4
+#define BYL_PE_UNEXPECTED_CHARACTER 5
+#define BYL_PE_TAB_INDENTATION 6
+#define BYL_PE_UNRESOLVED_TAG_HANDLE 7
+#define BYL_PE_UNRESOLVED_ALIAS 8
+#define BYL_PE_MULTILINE_IMPLICIT_KEY 9
+#define BYL_PE_MULTIPLE_ANCHORS 10
+#define BYL_PE_MULTIPLE_TAGS 11
+#define BYL_PE_UNEXPECTED_DOCUMENT_START 12
+#define BYL_PE_UNEXPECTED_DOCUMENT_END 13
+#define BYL_PE_MULTIPLE_YAML_DIRECTIVES 14
+#define BYL_PE_STACK_OVERFLOW 15
+#define BYL_PE_EXCESSIVE_ALIASING 16
+#define BYL_PE_CYCLIC_ALIAS 17
+#define BYL_PE_CYCLIC_MERGE 18
+
+/* ---- the parser's small types ---- */
+
+#define BYL_BLOCK_OUT 0
+#define BYL_BLOCK_IN 1
+#define BYL_FLOW_IN 2
+#define BYL_FLOW_KEY 3
+
+#define BYL_CHOMP_STRIP 0
+#define BYL_CHOMP_CLIP 1
+#define BYL_CHOMP_KEEP 2
+
+#define BYL_TAG_NONE 0
+#define BYL_TAG_NON_SPECIFIC 1
+#define BYL_TAG_BOOL 2
+#define BYL_TAG_INT 3
+#define BYL_TAG_FLOAT 4
+#define BYL_TAG_NULL 5
+#define BYL_TAG_STR 6
+#define BYL_TAG_VERBATIM 7
+#define BYL_TAG_UNKNOWN 8
+
+typedef struct { int kind; long off, end; } byl_tag;
+
+#define BYL_T_EOF 0
+#define BYL_T_SEQUENCE_ENTRY 1
+#define BYL_T_MAPPING_KEY 2
+#define BYL_T_MAPPING_VALUE 3
+#define BYL_T_COLLECT_ENTRY 4
+#define BYL_T_SEQUENCE_START 5
+#define BYL_T_SEQUENCE_END 6
+#define BYL_T_MAPPING_START 7
+#define BYL_T_MAPPING_END 8
+#define BYL_T_ANCHOR 9
+#define BYL_T_ALIAS 10
+#define BYL_T_TAG 11
+#define BYL_T_DIRECTIVE 12
+#define BYL_T_RESERVED 13
+#define BYL_T_DOCUMENT_START 14
+#define BYL_T_DOCUMENT_END 15
+#define BYL_T_SCALAR 16
+
+#define BYL_STYLE_PLAIN 0
+#define BYL_STYLE_BLOCK 1
+#define BYL_STYLE_QUOTED 2
+
+typedef struct {
+    int kind;          /* BYL_T_* */
+    long start, indent, line;
+    long off, end;     /* BYL_T_ANCHOR, BYL_T_ALIAS: the name */
+    byl_tag tag;       /* BYL_T_TAG */
+    int skind;         /* BYL_T_SCALAR: BYL_NULL, BYL_BOOL, BYL_NUMBER or BYL_STRING */
+    int sbool;
+    double snum;
+    char *sstr;        /* document memory */
+    long slen;
+    int style;         /* BYL_STYLE_* */
+    int multiline;     /* BYL_STYLE_PLAIN */
+} byl_token;
+
+/* a tag token kept for later: the tag and where it stood */
+typedef struct { int has; byl_tag tag; long start, indent, line; } byl_tagtok;
+
+/* upstream's PendingAnchor: a scanned `&name` not yet bound to its node */
+typedef struct { int has; long off, end; long start, line; long stack_left, outer_least; } byl_pend;
+
+typedef struct { long off, end; byl_node *node; } byl_open;
+
+typedef struct { byl_node *node; long stack; } byl_anchored;
+
+/* upstream's Whitespace: white space of a plain scalar, kept back until text follows */
+typedef struct { int is_new; long pos; unsigned char unit; } byl_ws;
+
+typedef struct { int has_api; long api; byl_tag tag; int first_scan; int outside_context; } byl_scanopt;
+
+typedef struct {
+    int has_cmi; long cmi;         /* current_mapping_indent */
+    int explicit_mapping_key;
+    int flow_pair_allowed;
+    byl_tagtok scanned_tag;
+    byl_pend scanned_anchor;
+} byl_nodeopt;
+
+typedef struct { byl_pend anchor; byl_tagtok tag; byl_pend mapping_anchor; byl_tagtok mapping_tag; } byl_nprops;
+
+/* upstream's MappingProps: the entries of a mapping while it is read */
+typedef struct { byl_node **keys; byl_node **vals; long n, cap; int map; long indexed; } byl_props;
+
+typedef struct { byl_node **items; long n, cap; } byl_list;
+
+#define BYL_KIND_SEQ_ENTRY 0
+#define BYL_KIND_MAP_EXPLICIT_KEY 1
+#define BYL_KIND_MAP_VALUE 2
+
+typedef struct {
+    byl_doc *d;
+    const unsigned char *in;
+    long n;
+    long pos, line_start_pos, line_indent;
+    int tab_after_indent;
+    long line;
+    byl_token token;
+    int context;
+    int has_block_indent; long block_indent;
+    int has_doc_start_line; long doc_start_line;
+    int anchors;                   /* mem.map: name to byl_anchored */
+    byl_open *open; long open_n, open_cap;
+    int has_cyclic_alias;
+    int tag_handles;               /* mem.map used as a set */
+    byl_ws *ws; long ws_n, ws_cap;
+    long depth;                    /* parse_node calls that are running */
+    long least_stack_left;
+    long merge_props_budget, alias_expansion_budget;
+    int *maps; long maps_n, maps_cap;   /* merge indexes that are open, for the error path */
+} byl_parser;
+
+/* ---- memory ---- */
+
+static void *byl_alloc(byl_doc *d, long n) {
+    byl_chunk *c = d->chunks;
+    void *r;
+    n = (n + 15) & ~15L;
+    if (!c || c->cap - c->used < n) {
+        long cap = n > 65536 - 32 ? n : 65536 - 32;
+        c = (byl_chunk *)malloc((size_t)(cap + (long)sizeof(byl_chunk) + 16));
+        if (!c) return 0;
+        c->next = d->chunks; c->used = 0; c->cap = cap;
+        d->chunks = c;
+    }
+    r = (char *)c + ((sizeof(byl_chunk) + 15) & ~15UL) + c->used;
+    c->used = c->used + n;
+    return r;
+}
+
+static byl_node *byl_new(byl_parser *p, int kind, long loc) {
+    byl_node *nd = (byl_node *)byl_alloc(p->d, sizeof(byl_node));
+    if (!nd) return 0;
+    memset(nd, 0, sizeof(byl_node));
+    nd->kind = kind; nd->loc = loc;
+    return nd;
+}
+
+static char *byl_copy(byl_parser *p, const unsigned char *s, long n) {
+    char *r = (char *)byl_alloc(p->d, n + 1);
+    if (!r) return 0;
+    if (n > 0) memcpy(r, s, (size_t)n);
+    r[n] = 0;
+    return r;
+}
+
+static int byl_list_push(byl_parser *p, byl_list *l, byl_node *item) {
+    if (l->n >= l->cap) {
+        long nc = l->cap ? l->cap * 2 : 4;
+        byl_node **ni = (byl_node **)byl_alloc(p->d, nc * (long)sizeof(byl_node *));
+        if (!ni) return BYL_PE_OUT_OF_MEMORY;
+        if (l->n > 0) memcpy(ni, l->items, (size_t)(l->n * (long)sizeof(byl_node *)));
+        l->items = ni; l->cap = nc;
+    }
+    l->items[l->n] = item;
+    l->n = l->n + 1;
+    return 0;
+}
+
+static void byl_buf_reserve(byl_buf *b, long more) {
+    if (b->oom || b->n + more + 1 <= b->cap) return;
+    {
+        long nc = b->cap ? b->cap * 2 : 64;
+        char *np;
+        while (nc < b->n + more + 1) nc = nc * 2;
+        np = (char *)realloc(b->p, (size_t)nc);
+        if (!np) { b->oom = 1; return; }
+        b->p = np; b->cap = nc;
+    }
+}
+
+static void byl_buf_add(byl_buf *b, const char *s, long n) {
+    byl_buf_reserve(b, n);
+    if (b->oom) return;
+    if (n > 0) memcpy(b->p + b->n, s, (size_t)n);
+    b->n = b->n + n;
+    b->p[b->n] = 0;
+}
+
+static void byl_buf_push(byl_buf *b, int c) {
+    char ch = (char)c;
+    byl_buf_add(b, &ch, 1);
+}
+
+static void byl_buf_str(byl_buf *b, const char *s) {
+    byl_buf_add(b, s, (long)strlen(s));
+}
+
+/* ---- chars ---- */
+
+static int byl_is_ns_dec_digit(int c) { return c >= 0x30 && c <= 0x39; }
+
+static int byl_is_ns_hex_digit(int c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static int byl_is_ns_word_char(int c) {
+    return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x2D;
+}
+
+static int byl_is_ns_char(int c) {
+    if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D) return 0;
+    if (c >= 0x21 && c <= 0x7E) return 1;
+    if (c >= 0x80 && c <= 0xFF) return 1;
+    return 0;
+}
+
+/* the length of the tag character at S (N bytes left), 0 if there is none */
+static int byl_ns_tag_char_len(const unsigned char *s, long n) {
+    int c0;
+    if (n < 1) return 0;
+    c0 = s[0];
+    switch (c0) {
+    case 0x23: case 0x3B: case 0x2F: case 0x3F: case 0x3A: case 0x40: case 0x26: case 0x3D: case 0x2B: case 0x24:
+    case 0x5F: case 0x2E: case 0x7E: case 0x2A: case 0x27: case 0x28: case 0x29:
+        return 1;
+    case 0x21: case 0x2C: case 0x5B: case 0x5D: case 0x7B: case 0x7D:
+        return 0;
+    }
+    if (c0 == 0x25 && n >= 3 && byl_is_ns_hex_digit(s[1]) && byl_is_ns_hex_digit(s[2])) return 3;
+    return byl_is_ns_word_char(c0) ? 1 : 0;
+}
+
+static int byl_is_b_char(int c) { return c == 0x0A || c == 0x0D; }
+
+static int byl_is_s_white(int c) { return c == 0x20 || c == 0x09; }
+
+static int byl_is_c_flow_indicator(int c) {
+    return c == 0x2C || c == 0x5B || c == 0x5D || c == 0x7B || c == 0x7D;
+}
+
+static int byl_ns_uri_char(const unsigned char *s, long n) {
+    int c0;
+    if (n < 1) return 0;
+    c0 = s[0];
+    switch (c0) {
+    case 0x23: case 0x3B: case 0x2F: case 0x3F: case 0x3A: case 0x40: case 0x26: case 0x3D: case 0x2B: case 0x24:
+    case 0x2C: case 0x5F: case 0x2E: case 0x21: case 0x7E: case 0x2A: case 0x27: case 0x28: case 0x29: case 0x5B:
+    case 0x5D:
+        return 1;
+    }
+    if (c0 == 0x25 && n >= 3 && byl_is_ns_hex_digit(s[1]) && byl_is_ns_hex_digit(s[2])) return 1;
+    return byl_is_ns_word_char(c0);
+}
+
+static int byl_is_ns_anchor_char(int c) { return byl_is_ns_char(c) && !byl_is_c_flow_indicator(c); }
+
+/* ---- the parser: position ---- */
+
+static int byl_peek(const byl_parser *p, long n) {
+    long pos = p->pos + n;
+    return pos < p->n ? p->in[pos] : 0;
+}
+
+static int byl_next(const byl_parser *p) {
+    return p->pos < p->n ? p->in[p->pos] : 0;
+}
+
+static void byl_inc(byl_parser *p, long n) {
+    p->pos = p->pos + n;
+    if (p->pos > p->n) p->pos = p->n;
+}
+
+static void byl_newline(byl_parser *p) {
+    p->line_indent = 0;
+    p->tab_after_indent = 0;
+    p->line_start_pos = p->pos + 1;
+    p->line = p->line + 1;
+}
+
+static int byl_remain_starts_with(const byl_parser *p, const char *w) {
+    long n = (long)strlen(w);
+    return p->n - p->pos >= n && memcmp(p->in + p->pos, w, (size_t)n) == 0;
+}
+
+static byl_scanopt byl_scan_default(void) {
+    byl_scanopt o;
+    memset(&o, 0, sizeof o);
+    return o;
+}
+
+static byl_scanopt byl_scan_tagged(byl_tag tag) {
+    byl_scanopt o = byl_scan_default();
+    o.tag = tag;
+    return o;
+}
+
+static byl_scanopt byl_scan_parent(long indent) {
+    byl_scanopt o = byl_scan_default();
+    o.has_api = 1; o.api = indent;
+    return o;
+}
+
+static byl_nodeopt byl_node_default(void) {
+    byl_nodeopt o;
+    memset(&o, 0, sizeof o);
+    return o;
+}
+
+static int byl_scan(byl_parser *p, byl_scanopt opts);
+static int byl_parse_node(byl_parser *p, byl_nodeopt opts, byl_node **out);
+static int byl_parse_block_indented(byl_parser *p, long n, long indicator_line, long indicator_start, int kind, int kind_fpa,
+                                    byl_node **out);
+static int byl_parse_block_mapping_entries(byl_parser *p, byl_node *first_key, long mapping_indent, long mapping_line,
+                                           int flow_pair_allowed, byl_props *props);
+
+/* ---- small skips (upstream's helpers at the end of the file) ---- */
+
+static int byl_is_eof(const byl_parser *p) { return p->pos >= p->n; }
+
+static int byl_is_char(const byl_parser *p, int ch) { return p->pos < p->n && p->in[p->pos] == ch; }
+
+static int byl_at_s_white(const byl_parser *p, long n) {
+    long pos = p->pos + n;
+    return pos < p->n && byl_is_s_white(p->in[pos]);
+}
+
+static int byl_at_b_char(const byl_parser *p) { return p->pos < p->n && byl_is_b_char(p->in[p->pos]); }
+
+static int byl_at_ns_char(const byl_parser *p) { return p->pos < p->n && byl_is_ns_char(p->in[p->pos]); }
+
+static void byl_skip_s_white(byl_parser *p) {
+    while (byl_at_s_white(p, 0)) byl_inc(p, 1);
+}
+
+/* ---- scalars to nodes ---- */
+
+static byl_node *byl_resolve_null(byl_parser *p, byl_tag tag, long loc) {
+    byl_node *nd;
+    if (tag.kind == BYL_TAG_NON_SPECIFIC || tag.kind == BYL_TAG_STR) {
+        nd = byl_new(p, BYL_STRING, loc);
+        if (nd) { nd->str = byl_copy(p, 0, 0); if (!nd->str) return 0; }
+        return nd;
+    }
+    return byl_new(p, BYL_NULL, loc);
+}
+
+static byl_node *byl_scalar_node(byl_parser *p, const byl_token *t, long pos) {
+    byl_node *nd = byl_new(p, t->skind, pos);
+    if (!nd) return 0;
+    if (t->skind == BYL_BOOL) nd->flag = t->sbool;
+    else if (t->skind == BYL_NUMBER) nd->num = t->snum;
+    else if (t->skind == BYL_STRING) { nd->str = t->sstr; nd->len = t->slen; }
+    return nd;
+}
+
+/* ---- MappingProps ---- */
+
+static void byl_props_init(byl_props *pr) {
+    memset(pr, 0, sizeof *pr);
+}
+
+static int byl_props_append(byl_parser *p, byl_props *pr, byl_node *key, byl_node *value) {
+    if (pr->n >= pr->cap) {
+        long nc = pr->cap ? pr->cap * 2 : 4;
+        byl_node **nk = (byl_node **)byl_alloc(p->d, nc * (long)sizeof(byl_node *));
+        byl_node **nv = (byl_node **)byl_alloc(p->d, nc * (long)sizeof(byl_node *));
+        if (!nk || !nv) return BYL_PE_OUT_OF_MEMORY;
+        if (pr->n > 0) {
+            memcpy(nk, pr->keys, (size_t)(pr->n * (long)sizeof(byl_node *)));
+            memcpy(nv, pr->vals, (size_t)(pr->n * (long)sizeof(byl_node *)));
+        }
+        pr->keys = nk; pr->vals = nv; pr->cap = nc;
+    }
+    pr->keys[pr->n] = key; pr->vals[pr->n] = value;
+    pr->n = pr->n + 1;
+    return 0;
+}
+
+/* The text two keys share exactly when upstream's yaml_merge_key_expr_eql holds for them: the kind
+   and the value, for a collection the node itself.  0: the key equals no key (a number that is
+   not a number). */
+static int byl_merge_key_text(const byl_node *key, byl_buf *b) {
+    b->n = 0;
+    byl_buf_push(b, '0' + key->kind);
+    if (key->kind == BYL_BOOL) byl_buf_push(b, key->flag ? 1 : 0);
+    else if (key->kind == BYL_NUMBER) {
+        double v = key->num == 0.0 ? 0.0 : key->num;
+        if (v != v) return 0;
+        byl_buf_add(b, (const char *)&v, (long)sizeof v);
+    } else if (key->kind == BYL_STRING) byl_buf_add(b, key->str, key->len);
+    else if (key->kind == BYL_ARRAY || key->kind == BYL_OBJECT) byl_buf_add(b, (const char *)&key, (long)sizeof key);
+    return 1;
+}
+
+static void byl_map_forget(byl_parser *p, int m) {
+    long i;
+    for (i = p->maps_n - 1; i >= 0; i = i - 1) {
+        if (p->maps[i] == m) {
+            p->maps[i] = p->maps[p->maps_n - 1];
+            p->maps_n = p->maps_n - 1;
+            break;
+        }
+    }
+    mm_map_free(m);
+}
+
+static int byl_map_open(byl_parser *p, int *m) {
+    if (p->maps_n >= p->maps_cap) {
+        long nc = p->maps_cap ? p->maps_cap * 2 : 8;
+        int *nm = (int *)realloc(p->maps, (size_t)(nc * (long)sizeof(int)));
+        if (!nm) return BYL_PE_OUT_OF_MEMORY;
+        p->maps = nm; p->maps_cap = nc;
+    }
+    if (mm_map_new(m) != 0) return BYL_PE_OUT_OF_MEMORY;
+    p->maps[p->maps_n] = *m;
+    p->maps_n = p->maps_n + 1;
+    return 0;
+}
+
+/* upstream's MappingProps::merge: the entries of a `<<` value go in, last first, unless the key is there */
+static int byl_props_merge(byl_parser *p, byl_props *pr, byl_node **mkeys, byl_node **mvals, long mn) {
+    byl_buf kb;
+    long i;
+    int e = 0;
+    static char byl_present[1];
+    memset(&kb, 0, sizeof kb);
+    if (pr->map == 0) {
+        e = byl_map_open(p, &pr->map);
+        if (e) return e;
+    }
+    while (pr->indexed < pr->n) {
+        if (byl_merge_key_text(pr->keys[pr->indexed], &kb)) {
+            if (kb.oom || mm_map_set(pr->map, kb.p, kb.n, byl_present, 0) != 0) { e = BYL_PE_OUT_OF_MEMORY; break; }
+        }
+        pr->indexed = pr->indexed + 1;
+    }
+    for (i = mn - 1; i >= 0 && !e; i = i - 1) {
+        int keyed = byl_merge_key_text(mkeys[i], &kb);
+        void *v = 0;
+        if (kb.oom) { e = BYL_PE_OUT_OF_MEMORY; break; }
+        if (keyed && mm_map_get(pr->map, kb.p, kb.n, &v) == 1) continue;
+        if (p->merge_props_budget == 0) { e = BYL_PE_OUT_OF_MEMORY; break; }
+        p->merge_props_budget = p->merge_props_budget - 1;
+        e = byl_props_append(p, pr, mkeys[i], mvals[i]);
+        if (e) break;
+        if (keyed && mm_map_set(pr->map, kb.p, kb.n, byl_present, 0) != 0) { e = BYL_PE_OUT_OF_MEMORY; break; }
+        pr->indexed = pr->n;
+    }
+    free(kb.p);
+    return e;
+}
+
+static void byl_props_move(byl_parser *p, byl_props *pr, byl_node *obj) {
+    if (pr->map != 0) { byl_map_forget(p, pr->map); pr->map = 0; }
+    obj->keys = pr->keys; obj->items = pr->vals; obj->n = pr->n;
+}
+
+/* ---- anchors ---- */
+
+static int byl_is_collection(const byl_node *nd) { return nd->kind == BYL_ARRAY || nd->kind == BYL_OBJECT; }
+
+static int byl_is_open_collection(const byl_parser *p, const byl_node *nd) {
+    long i;
+    if (!byl_is_collection(nd)) return 0;
+    for (i = 0; i < p->open_n; i = i + 1) if (p->open[i].node == nd) return 1;
+    return 0;
+}
+
+static int byl_reject_open_merge_source(byl_parser *p, const byl_node *nd) {
+    if (!p->has_cyclic_alias || !byl_is_open_collection(p, nd)) return 0;
+    if (nd->loc >= 0) p->token.start = nd->loc;
+    return BYL_PE_CYCLIC_MERGE;
+}
+
+/* upstream's append_entry: `key: value` goes into the mapping; a `<<` key merges its value in */
+static int byl_append_entry(byl_parser *p, byl_props *pr, byl_node *key, byl_node *value) {
+    int e;
+    long i;
+    if (key->kind == BYL_STRING && key->len == 2 && key->str[0] == '<' && key->str[1] == '<') {
+        e = byl_reject_open_merge_source(p, value);
+        if (e) return e;
+        if (value->kind == BYL_OBJECT) return byl_props_merge(p, pr, value->keys, value->items, value->n);
+        if (value->kind == BYL_ARRAY) {
+            for (i = 0; i < value->n; i = i + 1) {
+                byl_node *item = value->items[i];
+                if (item->kind == BYL_OBJECT) {
+                    e = byl_reject_open_merge_source(p, item);
+                    if (e) return e;
+                    e = byl_props_merge(p, pr, item->keys, item->items, item->n);
+                    if (e) return e;
+                }
+            }
+            return 0;
+        }
+    }
+    return byl_props_append(p, pr, key, value);
+}
+
+static long byl_stack_remaining(const byl_parser *p) { return BYL_MAX_DEPTH - p->depth; }
+
+static byl_pend byl_pending_anchor(byl_parser *p, long off, long end, long stack_left) {
+    byl_pend a;
+    a.has = 1; a.off = off; a.end = end;
+    a.start = p->token.start; a.line = p->token.line;
+    a.stack_left = stack_left;
+    a.outer_least = p->least_stack_left;
+    p->least_stack_left = stack_left;
+    return a;
+}
+
+static long byl_close_anchor(byl_parser *p, const byl_pend *a) {
+    long stack = a->stack_left > p->least_stack_left ? a->stack_left - p->least_stack_left : 0;
+    if (a->outer_least < p->least_stack_left) p->least_stack_left = a->outer_least;
+    return stack;
+}
+
+static void byl_drop_anchors(byl_parser *p, byl_nprops *np) {
+    if (np->anchor.has) { byl_close_anchor(p, &np->anchor); np->anchor.has = 0; }
+    if (np->mapping_anchor.has) { byl_close_anchor(p, &np->mapping_anchor); np->mapping_anchor.has = 0; }
+}
+
+static int byl_bind_anchor(byl_parser *p, byl_pend *a, byl_node *nd) {
+    byl_anchored *rec = (byl_anchored *)byl_alloc(p->d, sizeof(byl_anchored));
+    if (!rec) return BYL_PE_OUT_OF_MEMORY;
+    rec->node = nd;
+    rec->stack = byl_close_anchor(p, a);
+    a->has = 0;
+    if (mm_map_set(p->anchors, (const char *)p->in + a->off, a->end - a->off, rec, 0) != 0) return BYL_PE_OUT_OF_MEMORY;
+    return 0;
+}
+
+/* upstream's parse_collection, in two halves around the reading of the entries: the node exists,
+   empty, while its entries are read, and an anchored one can be found by an alias inside it */
+static int byl_collection_begin(byl_parser *p, const byl_pend *anchor, int kind, long loc, byl_node **node) {
+    *node = byl_new(p, kind, loc);
+    if (!*node) return BYL_PE_OUT_OF_MEMORY;
+    if (!anchor->has) return 0;
+    if (p->open_n >= p->open_cap) {
+        long nc = p->open_cap ? p->open_cap * 2 : 8;
+        byl_open *no = (byl_open *)realloc(p->open, (size_t)(nc * (long)sizeof(byl_open)));
+        if (!no) return BYL_PE_OUT_OF_MEMORY;
+        p->open = no; p->open_cap = nc;
+    }
+    p->open[p->open_n].off = anchor->off; p->open[p->open_n].end = anchor->end; p->open[p->open_n].node = *node;
+    p->open_n = p->open_n + 1;
+    return 0;
+}
+
+static int byl_collection_end(byl_parser *p, byl_pend *anchor, byl_node *node, int e) {
+    if (!anchor->has) return e;
+    p->open_n = p->open_n - 1;
+    if (e) return e;
+    return byl_bind_anchor(p, anchor, node);
+}
+
+static int byl_resolve_alias(byl_parser *p, long off, long end, byl_node **node, long *stack) {
+    void *v = 0;
+    long i;
+    if (mm_map_get(p->anchors, (const char *)p->in + off, end - off, &v) == 1) {
+        *node = ((byl_anchored *)v)->node;
+        *stack = ((byl_anchored *)v)->stack;
+        return 0;
+    }
+    for (i = p->open_n - 1; i >= 0; i = i - 1) {
+        if (p->open[i].end - p->open[i].off == end - off &&
+            memcmp(p->in + p->open[i].off, p->in + off, (size_t)(end - off)) == 0) {
+            if (!p->d->cyclic) return BYL_PE_CYCLIC_ALIAS;
+            p->has_cyclic_alias = 1;
+            *node = p->open[i].node;
+            *stack = 0;
+            return 0;
+        }
+    }
+    return BYL_PE_UNRESOLVED_ALIAS;
+}
+
+static int byl_charge_alias_node(byl_parser *p) {
+    if (p->alias_expansion_budget == 0) return BYL_PE_EXCESSIVE_ALIASING;
+    p->alias_expansion_budget = p->alias_expansion_budget - 1;
+    return 0;
+}
+
+/* Upstream's charge_alias_expansion: every node that can be reached from ROOT is charged, once for
+   each way to it; an edge back to a collection the walk is inside of counts once. */
+static int byl_charge_alias_expansion(byl_parser *p, byl_node *root) {
+    byl_node **stack = 0;
+    long n = 0, cap = 0, i;
+    int e = 0;
+    if (!byl_is_collection(root)) return byl_charge_alias_node(p);
+    /* an entry with the lowest bit of the pointer set is the way out of that node */
+    stack = (byl_node **)malloc(64 * sizeof(byl_node *));
+    if (!stack) return BYL_PE_OUT_OF_MEMORY;
+    cap = 64;
+    stack[n] = root; n = n + 1;
+    while (n > 0 && !e) {
+        byl_node *nd = stack[n - 1];
+        long need;
+        n = n - 1;
+        if ((unsigned long)nd & 1UL) {
+            ((byl_node *)((unsigned long)nd & ~1UL))->flag = 0;
+            continue;
+        }
+        e = byl_charge_alias_node(p);
+        if (e) break;
+        if (!byl_is_collection(nd)) continue;
+        need = n + 1 + (nd->kind == BYL_OBJECT ? nd->n * 2 : nd->n);
+        if (need > cap) {
+            long nc = cap;
+            byl_node **ns;
+            while (nc < need) nc = nc * 2;
+            ns = (byl_node **)realloc(stack, (size_t)(nc * (long)sizeof(byl_node *)));
+            if (!ns) { e = BYL_PE_OUT_OF_MEMORY; break; }
+            stack = ns; cap = nc;
+        }
+        if (p->has_cyclic_alias) {
+            if (nd->flag) continue;
+            nd->flag = 1;
+            stack[n] = (byl_node *)((unsigned long)nd | 1UL); n = n + 1;
+        }
+        if (nd->kind == BYL_ARRAY) {
+            for (i = 0; i < nd->n; i = i + 1) { stack[n] = nd->items[i]; n = n + 1; }
+        } else {
+            for (i = 0; i < nd->n; i = i + 1) {
+                stack[n] = nd->keys[i]; n = n + 1;
+                stack[n] = nd->items[i]; n = n + 1;
+            }
+        }
+    }
+    /* an error leaves marks behind: take them off */
+    while (n > 0) {
+        byl_node *nd = stack[n - 1];
+        n = n - 1;
+        if ((unsigned long)nd & 1UL) ((byl_node *)((unsigned long)nd & ~1UL))->flag = 0;
+    }
+    free(stack);
+    return e;
+}
+
+/* ---- NodeProperties ---- */
+
+static int byl_set_anchor(byl_nprops *np, byl_pend a) {
+    if (np->anchor.has) {
+        if (np->anchor.line == a.line || np->mapping_anchor.has) return BYL_PE_MULTIPLE_ANCHORS;
+        np->mapping_anchor = np->anchor;
+    }
+    np->anchor = a;
+    return 0;
+}
+
+static byl_pend byl_no_anchor(void) {
+    byl_pend a;
+    memset(&a, 0, sizeof a);
+    return a;
+}
+
+static byl_pend byl_take_anchor(byl_pend *a) {
+    byl_pend r = *a;
+    a->has = 0;
+    return r;
+}
+
+static byl_pend byl_take_flow_node_anchor(byl_nprops *np, long line) {
+    if (np->anchor.has && np->anchor.line == line) return byl_take_anchor(&np->anchor);
+    return byl_no_anchor();
+}
+
+static int byl_take_implicit_key_anchors(byl_nprops *np, long key_line, byl_pend *key_anchor, byl_pend *mapping_anchor) {
+    *key_anchor = byl_no_anchor();
+    *mapping_anchor = byl_no_anchor();
+    if (np->mapping_anchor.has) {
+        *mapping_anchor = byl_take_anchor(&np->mapping_anchor);
+        *key_anchor = byl_take_anchor(&np->anchor);
+        if (key_anchor->has && key_anchor->line != key_line) return BYL_PE_MULTIPLE_ANCHORS;
+        return 0;
+    }
+    if (np->anchor.has) {
+        if (np->anchor.line == key_line) *key_anchor = byl_take_anchor(&np->anchor);
+        else *mapping_anchor = byl_take_anchor(&np->anchor);
+    }
+    return 0;
+}
+
+static int byl_take_block_mapping_anchor(byl_nprops *np, long key_line, byl_pend *mapping_anchor) {
+    byl_pend key_anchor;
+    return byl_take_implicit_key_anchors(np, key_line, &key_anchor, mapping_anchor);
+}
+
+static int byl_set_tag(byl_nprops *np, byl_tagtok t) {
+    if (np->tag.has) {
+        if (np->tag.line == t.line) return BYL_PE_MULTIPLE_TAGS;
+        np->mapping_tag = np->tag;
+    }
+    np->tag = t;
+    return 0;
+}
+
+static byl_tag byl_no_tag(void) {
+    byl_tag t;
+    t.kind = BYL_TAG_NONE; t.off = 0; t.end = 0;
+    return t;
+}
+
+static byl_tag byl_props_tag(const byl_nprops *np) {
+    return np->tag.has ? np->tag.tag : byl_no_tag();
+}
+
+static byl_tagtok byl_token_tag(const byl_parser *p) {
+    byl_tagtok t;
+    t.has = 1; t.tag = p->token.tag; t.start = p->token.start; t.indent = p->token.indent; t.line = p->token.line;
+    return t;
+}
+
+static byl_tag byl_tagtok_tag(const byl_tagtok *t) {
+    return t->has ? t->tag : byl_no_tag();
+}
+
+/* upstream's props_to_e_node: the empty node of a position that has properties and nothing else */
+static int byl_props_to_e_node(byl_parser *p, const byl_tagtok *tag, byl_pend *anchor, long loc, byl_node **out) {
+    *out = byl_resolve_null(p, byl_tagtok_tag(tag), loc);
+    if (!*out) return BYL_PE_OUT_OF_MEMORY;
+    if (anchor->has) return byl_bind_anchor(p, anchor, *out);
+    return 0;
+}
+
+static int byl_null_at(byl_parser *p, long loc, byl_node **out) {
+    *out = byl_new(p, BYL_NULL, loc);
+    return *out ? 0 : BYL_PE_OUT_OF_MEMORY;
+}
+
+static int byl_ends_flow_entry(int kind) {
+    return kind == BYL_T_MAPPING_VALUE || kind == BYL_T_COLLECT_ENTRY || kind == BYL_T_MAPPING_END || kind == BYL_T_SEQUENCE_END;
+}
+
+/* ---- flow collections ---- */
+
+static int byl_parse_flow_explicit_key(byl_parser *p, byl_node **out) {
+    long start = p->token.start;
+    byl_tagtok scanned_tag;
+    byl_pend scanned_anchor = byl_no_anchor();
+    byl_nodeopt opts;
+    int e, saved;
+    memset(&scanned_tag, 0, sizeof scanned_tag);
+    e = byl_scan(p, byl_scan_default());
+    if (e) return e;
+    if (byl_ends_flow_entry(p->token.kind)) return byl_null_at(p, start, out);
+    if (p->token.kind == BYL_T_MAPPING_KEY) return BYL_PE_UNEXPECTED_TOKEN;
+    for (;;) {
+        if (p->token.kind == BYL_T_ANCHOR && !scanned_anchor.has)
+            scanned_anchor = byl_pending_anchor(p, p->token.off, p->token.end, byl_stack_remaining(p));
+        else if (p->token.kind == BYL_T_TAG && !scanned_tag.has) scanned_tag = byl_token_tag(p);
+        else break;
+        e = byl_scan(p, byl_scan_tagged(byl_tagtok_tag(&scanned_tag)));
+        if (e) return e;
+        if (byl_ends_flow_entry(p->token.kind)) return byl_props_to_e_node(p, &scanned_tag, &scanned_anchor, start, out);
+    }
+    opts = byl_node_default();
+    opts.explicit_mapping_key = 1;
+    opts.scanned_tag = scanned_tag;
+    opts.scanned_anchor = scanned_anchor;
+    saved = p->context;
+    p->context = BYL_FLOW_KEY;
+    e = byl_parse_node(p, opts, out);
+    p->context = saved;
+    return e;
+}
+
+static int byl_parse_flow_sequence_entries(byl_parser *p, byl_list *seq) {
+    int saved = p->context, e;
+    p->context = BYL_FLOW_IN;
+    e = byl_scan(p, byl_scan_default());
+    while (!e && p->token.kind != BYL_T_SEQUENCE_END) {
+        byl_node *item = 0;
+        if (p->token.kind == BYL_T_MAPPING_KEY) {
+            long pair_start = p->token.start;
+            byl_node *key = 0, *value = 0;
+            byl_props props;
+            e = byl_parse_flow_explicit_key(p, &key);
+            if (e) break;
+            if (p->token.kind == BYL_T_MAPPING_VALUE) {
+                e = byl_scan(p, byl_scan_default());
+                if (e) break;
+                if (p->token.kind == BYL_T_COLLECT_ENTRY || p->token.kind == BYL_T_SEQUENCE_END)
+                    e = byl_null_at(p, p->token.start, &value);
+                else {
+                    byl_nodeopt o = byl_node_default();
+                    o.has_cmi = 1; o.cmi = p->token.indent;
+                    e = byl_parse_node(p, o, &value);
+                }
+            } else e = byl_null_at(p, p->token.start, &value);
+            if (e) break;
+            byl_props_init(&props);
+            e = byl_append_entry(p, &props, key, value);
+            item = e ? 0 : byl_new(p, BYL_OBJECT, pair_start);
+            if (!e && !item) e = BYL_PE_OUT_OF_MEMORY;
+            if (item) byl_props_move(p, &props, item);
+            if (e) break;
+        } else {
+            byl_nodeopt o = byl_node_default();
+            o.flow_pair_allowed = 1;
+            e = byl_parse_node(p, o, &item);
+            if (e) break;
+        }
+        e = byl_list_push(p, seq, item);
+        if (e) break;
+        if (p->token.kind == BYL_T_SEQUENCE_END) break;
+        if (p->token.kind != BYL_T_COLLECT_ENTRY) { e = BYL_PE_UNEXPECTED_TOKEN; break; }
+        e = byl_scan(p, byl_scan_default());
+    }
+    p->context = saved;
+    if (e) return e;
+    return byl_scan(p, byl_scan_default());
+}
+
+static int byl_parse_flow_sequence(byl_parser *p, byl_pend anchor, byl_node **out) {
+    byl_list seq;
+    int e;
+    memset(&seq, 0, sizeof seq);
+    e = byl_collection_begin(p, &anchor, BYL_ARRAY, p->token.start, out);
+    if (e) return e;
+    e = byl_parse_flow_sequence_entries(p, &seq);
+    if (!e) { (*out)->items = seq.items; (*out)->n = seq.n; }
+    return byl_collection_end(p, &anchor, *out, e);
+}
+
+static int byl_parse_flow_mapping_entries(byl_parser *p, byl_props *props) {
+    int saved = p->context, e;
+    p->context = BYL_FLOW_IN;
+    e = byl_scan(p, byl_scan_default());
+    while (!e && p->token.kind != BYL_T_MAPPING_END) {
+        byl_node *key = 0, *value = 0;
+        if (p->token.kind == BYL_T_MAPPING_KEY) e = byl_parse_flow_explicit_key(p, &key);
+        else if (p->token.kind == BYL_T_MAPPING_VALUE) e = byl_null_at(p, p->token.start, &key);
+        else {
+            p->context = BYL_FLOW_KEY;
+            e = byl_parse_node(p, byl_node_default(), &key);
+            p->context = BYL_FLOW_IN;
+        }
+        if (e) break;
+        if (p->token.kind == BYL_T_COLLECT_ENTRY) {
+            e = byl_null_at(p, p->token.start, &value);
+            if (!e) e = byl_props_append(p, props, key, value);
+            if (!e) e = byl_scan(p, byl_scan_default());
+            continue;
+        }
+        if (p->token.kind == BYL_T_MAPPING_END) {
+            e = byl_null_at(p, p->token.start, &value);
+            if (!e) e = byl_props_append(p, props, key, value);
+            continue;
+        }
+        if (p->token.kind != BYL_T_MAPPING_VALUE) { e = BYL_PE_UNEXPECTED_TOKEN; break; }
+        e = byl_scan(p, byl_scan_default());
+        if (e) break;
+        if (p->token.kind == BYL_T_MAPPING_END || p->token.kind == BYL_T_COLLECT_ENTRY) {
+            e = byl_null_at(p, p->token.start, &value);
+            if (!e) e = byl_props_append(p, props, key, value);
+        } else {
+            byl_nodeopt o = byl_node_default();
+            o.has_cmi = 1; o.cmi = p->token.indent;
+            e = byl_parse_node(p, o, &value);
+            if (!e) e = byl_append_entry(p, props, key, value);
+        }
+        if (e) break;
+        if (p->token.kind == BYL_T_COLLECT_ENTRY) e = byl_scan(p, byl_scan_default());
+        else if (p->token.kind != BYL_T_MAPPING_END) e = BYL_PE_UNEXPECTED_TOKEN;
+    }
+    p->context = saved;
+    if (e) return e;
+    return byl_scan(p, byl_scan_default());
+}
+
+static int byl_parse_flow_mapping(byl_parser *p, byl_pend anchor, byl_node **out) {
+    byl_props props;
+    int e;
+    byl_props_init(&props);
+    e = byl_collection_begin(p, &anchor, BYL_OBJECT, p->token.start, out);
+    if (e) return e;
+    e = byl_parse_flow_mapping_entries(p, &props);
+    if (!e) byl_props_move(p, &props, *out);
+    return byl_collection_end(p, &anchor, *out, e);
+}
+
+/* ---- block collections ---- */
+
+static int byl_parse_block_sequence_entries(byl_parser *p, byl_list *seq) {
+    long sequence_indent = p->token.indent, prev_line = 0;
+    int saved_has = p->has_block_indent, e = 0;
+    long saved_indent = p->block_indent;
+    if (p->has_doc_start_line && p->token.line == p->doc_start_line) return BYL_PE_UNEXPECTED_TOKEN;
+    p->has_block_indent = 1; p->block_indent = sequence_indent;
+    while (p->token.kind == BYL_T_SEQUENCE_ENTRY && p->token.indent == sequence_indent) {
+        long entry_line = p->token.line, entry_start = p->token.start;
+        byl_node *item = 0;
+        if (p->tab_after_indent) { e = BYL_PE_TAB_INDENTATION; break; }
+        if (seq->n > 0 && prev_line == entry_line) break;
+        prev_line = entry_line;
+        e = byl_scan(p, byl_scan_parent(sequence_indent + 1));
+        if (e) break;
+        e = byl_parse_block_indented(p, sequence_indent, entry_line, entry_start + 2, BYL_KIND_SEQ_ENTRY, 0, &item);
+        if (e) break;
+        e = byl_list_push(p, seq, item);
+        if (e) break;
+    }
+    p->has_block_indent = saved_has; p->block_indent = saved_indent;
+    return e;
+}
+
+static int byl_parse_block_sequence(byl_parser *p, byl_pend anchor, byl_node **out) {
+    byl_list seq;
+    int e;
+    memset(&seq, 0, sizeof seq);
+    e = byl_collection_begin(p, &anchor, BYL_ARRAY, p->token.start, out);
+    if (e) return e;
+    e = byl_parse_block_sequence_entries(p, &seq);
+    if (!e) { (*out)->items = seq.items; (*out)->n = seq.n; }
+    return byl_collection_end(p, &anchor, *out, e);
+}
+
+static int byl_parse_block_explicit_key(byl_parser *p, long mapping_start, long mapping_indent, long mapping_line,
+                                        byl_node **out) {
+    int saved_has = p->has_block_indent, e;
+    long saved_indent = p->block_indent;
+    p->has_block_indent = 1; p->block_indent = mapping_indent;
+    e = byl_scan(p, byl_scan_parent(mapping_indent + 1));
+    if (!e) e = byl_parse_block_indented(p, mapping_indent, mapping_line, mapping_start, BYL_KIND_MAP_EXPLICIT_KEY, 0, out);
+    p->has_block_indent = saved_has; p->block_indent = saved_indent;
+    return e;
+}
+
+static int byl_parse_block_mapping(byl_parser *p, byl_pend anchor, byl_node *first_key, long mapping_start,
+                                   long mapping_indent, long mapping_line, int flow_pair_allowed, byl_node **out) {
+    byl_props props;
+    int e;
+    byl_props_init(&props);
+    e = byl_collection_begin(p, &anchor, BYL_OBJECT, mapping_start, out);
+    if (e) return e;
+    e = byl_parse_block_mapping_entries(p, first_key, mapping_indent, mapping_line, flow_pair_allowed, &props);
+    if (!e) byl_props_move(p, &props, *out);
+    return byl_collection_end(p, &anchor, *out, e);
+}
+
+static int byl_in_flow(const byl_parser *p) { return p->context == BYL_FLOW_IN || p->context == BYL_FLOW_KEY; }
+
+static int byl_ends_document(int kind) {
+    return kind == BYL_T_EOF || kind == BYL_T_DOCUMENT_START || kind == BYL_T_DOCUMENT_END;
+}
+
+/* the body of byl_parse_block_mapping_entries; the caller restores block_indent and context */
+static int byl_block_mapping_body(byl_parser *p, byl_node *first_key, long mapping_indent, long mapping_line,
+                                  int flow_pair_allowed, byl_props *props) {
+    long first_entry_end_line = mapping_line, previous_line;
+    int e;
+    if (p->has_doc_start_line && mapping_line == p->doc_start_line) return BYL_PE_UNEXPECTED_TOKEN;
+    if (!byl_in_flow(p)) { p->has_block_indent = 1; p->block_indent = mapping_indent; }
+    {
+        long mapping_value_start = p->token.start, mapping_value_line = p->token.line;
+        byl_node *value = 0;
+        if (p->token.kind == BYL_T_MAPPING_KEY) {
+            if (p->token.line == mapping_line) return BYL_PE_UNEXPECTED_TOKEN;
+            e = byl_null_at(p, mapping_value_start, &value);
+            if (e) return e;
+        } else if (p->token.kind == BYL_T_MAPPING_VALUE) {
+            int done = 0;
+            first_entry_end_line = mapping_value_line;
+            if (mapping_value_line != mapping_line && !byl_in_flow(p) &&
+                (p->token.indent != mapping_indent || p->tab_after_indent)) {
+                if (p->token.indent < mapping_indent) {
+                    e = byl_null_at(p, mapping_value_start, &value);
+                    if (e) return e;
+                    done = 1;
+                } else return p->tab_after_indent ? BYL_PE_TAB_INDENTATION : BYL_PE_UNEXPECTED_TOKEN;
+            }
+            if (!done) {
+                e = byl_scan(p, mapping_value_line != mapping_line ? byl_scan_parent(mapping_indent + 1) : byl_scan_default());
+                if (e) return e;
+                e = byl_parse_block_indented(p, mapping_indent, mapping_value_line, mapping_value_start, BYL_KIND_MAP_VALUE,
+                                             flow_pair_allowed, &value);
+                if (e) return e;
+            }
+        } else {
+            e = byl_null_at(p, mapping_value_start, &value);
+            if (e) return e;
+        }
+        e = byl_append_entry(p, props, first_key, value);
+        if (e) return e;
+    }
+    if (p->context == BYL_FLOW_IN) return 0;
+    p->context = BYL_BLOCK_IN;
+    previous_line = first_entry_end_line;
+    while (!byl_ends_document(p->token.kind) && p->token.indent == mapping_indent && p->token.line != previous_line) {
+        long key_line, mapping_value_line, mapping_value_start;
+        int explicit_key;
+        byl_node *key = 0, *value = 0;
+        byl_nodeopt o;
+        if (p->tab_after_indent) return BYL_PE_TAB_INDENTATION;
+        key_line = p->token.line;
+        previous_line = key_line;
+        explicit_key = p->token.kind == BYL_T_MAPPING_KEY;
+        o = byl_node_default();
+        o.has_cmi = 1; o.cmi = mapping_indent;
+        e = byl_parse_node(p, o, &key);
+        if (e) return e;
+        if (p->token.kind == BYL_T_EOF) {
+            if (!explicit_key) return BYL_PE_UNEXPECTED_TOKEN;
+            e = byl_null_at(p, p->pos, &value);
+            if (!e) e = byl_props_append(p, props, key, value);
+            if (e) return e;
+            continue;
+        } else if (p->token.kind == BYL_T_MAPPING_VALUE && explicit_key) {
+            if (p->token.indent != mapping_indent || p->tab_after_indent) {
+                if (p->token.indent < mapping_indent) {
+                    e = byl_null_at(p, p->pos, &value);
+                    if (!e) e = byl_props_append(p, props, key, value);
+                    if (e) return e;
+                    continue;
+                }
+                return p->tab_after_indent ? BYL_PE_TAB_INDENTATION : BYL_PE_UNEXPECTED_TOKEN;
+            }
+        } else if (p->token.kind == BYL_T_MAPPING_VALUE) {
+            if (key_line != p->token.line) return BYL_PE_MULTILINE_IMPLICIT_KEY;
+        } else if (p->token.kind != BYL_T_MAPPING_KEY) {
+            if (!explicit_key) return BYL_PE_UNEXPECTED_TOKEN;
+            e = byl_null_at(p, p->pos, &value);
+            if (!e) e = byl_props_append(p, props, key, value);
+            if (e) return e;
+            continue;
+        }
+        mapping_value_line = p->token.line;
+        mapping_value_start = p->token.start;
+        if (p->token.kind == BYL_T_MAPPING_VALUE) previous_line = mapping_value_line;
+        if (p->token.kind == BYL_T_MAPPING_KEY) {
+            if (p->token.line == key_line) return BYL_PE_UNEXPECTED_TOKEN;
+            e = byl_null_at(p, mapping_value_start, &value);
+            if (e) return e;
+        } else {
+            e = byl_scan(p, mapping_value_line != key_line ? byl_scan_parent(mapping_indent + 1) : byl_scan_default());
+            if (e) return e;
+            e = byl_parse_block_indented(p, mapping_indent, mapping_value_line, mapping_value_start, BYL_KIND_MAP_VALUE, 0,
+                                         &value);
+            if (e) return e;
+        }
+        e = byl_append_entry(p, props, key, value);
+        if (e) return e;
+    }
+    return 0;
+}
+
+static int byl_parse_block_mapping_entries(byl_parser *p, byl_node *first_key, long mapping_indent, long mapping_line,
+                                           int flow_pair_allowed, byl_props *props) {
+    int saved_has = p->has_block_indent, saved_context = p->context, e;
+    long saved_indent = p->block_indent;
+    e = byl_block_mapping_body(p, first_key, mapping_indent, mapping_line, flow_pair_allowed, props);
+    p->has_block_indent = saved_has; p->block_indent = saved_indent; p->context = saved_context;
+    return e;
+}
+
+/* Upstream's parse_block_indented: what follows `- `, `? ` or `: `.  KIND_FPA is the flow-pair gate
+   of BYL_KIND_MAP_VALUE. */
+static int byl_parse_block_indented(byl_parser *p, long n, long indicator_line, long indicator_start, int kind, int kind_fpa,
+                                    byl_node **out) {
+    byl_tagtok value_tag;
+    byl_pend value_anchor = byl_no_anchor();
+    int in_flow = byl_in_flow(p), e;
+    memset(&value_tag, 0, sizeof value_tag);
+    for (;;) {
+        if (!in_flow && p->token.line != indicator_line) {
+            int belongs_to_parent;
+            if (p->token.kind == BYL_T_SEQUENCE_ENTRY && kind != BYL_KIND_SEQ_ENTRY) belongs_to_parent = p->token.indent < n;
+            else belongs_to_parent = p->token.indent <= n;
+            if (belongs_to_parent) {
+                if (value_tag.has && p->token.kind == BYL_T_SCALAR && p->token.style == BYL_STYLE_PLAIN && !p->token.multiline) {
+                    p->pos = p->token.start;
+                    p->line = p->token.line;
+                    p->line_indent = p->token.indent;
+                    e = byl_scan(p, byl_scan_default());
+                    if (e) return e;
+                }
+                return byl_props_to_e_node(p, &value_tag, &value_anchor, indicator_start, out);
+            }
+        }
+        if (p->token.kind == BYL_T_ANCHOR && !value_anchor.has)
+            value_anchor = byl_pending_anchor(p, p->token.off, p->token.end, byl_stack_remaining(p));
+        else if (p->token.kind == BYL_T_TAG && !value_tag.has) value_tag = byl_token_tag(p);
+        else if ((p->token.kind == BYL_T_SEQUENCE_ENTRY || p->token.kind == BYL_T_MAPPING_KEY) &&
+                 p->token.line == indicator_line && (p->token.indent <= n || p->tab_after_indent))
+            return p->tab_after_indent ? BYL_PE_TAB_INDENTATION : BYL_PE_UNEXPECTED_TOKEN;
+        else if ((p->token.kind == BYL_T_COLLECT_ENTRY || p->token.kind == BYL_T_SEQUENCE_END) &&
+                 kind == BYL_KIND_MAP_VALUE && kind_fpa && byl_in_flow(p))
+            return byl_props_to_e_node(p, &value_tag, &value_anchor, indicator_start, out);
+        else {
+            byl_nodeopt o = byl_node_default();
+            o.has_cmi = 1; o.cmi = n;
+            o.explicit_mapping_key = kind == BYL_KIND_MAP_EXPLICIT_KEY;
+            o.scanned_tag = value_tag;
+            o.scanned_anchor = value_anchor;
+            return byl_parse_node(p, o, out);
+        }
+        e = byl_scan(p, byl_scan_tagged(byl_tagtok_tag(&value_tag)));
+        if (e) return e;
+    }
+}
+
+/* ---- nodes ---- */
+
+/* What a flow collection, an alias or a scalar that a `:` follows is: 0 the node itself (go on to
+   the end of parse_node), 1 the node itself, returned at once (the anchors of the lines before
+   are dropped), 2 the first key of a block mapping, or an error (negative: -BYL_PE_*).
+   FLOW_KEY_RETURNS: what the FlowKey context does (1 for an alias, 0 for the others). */
+static int byl_key_or_node(byl_parser *p, const byl_nodeopt *opts, long indent, long line, int tab_after_indent,
+                           int flow_key_returns) {
+    if (p->token.indent < indent || (opts->explicit_mapping_key && line != p->token.line && p->token.indent <= indent)) return 0;
+    if (p->context == BYL_FLOW_KEY) return flow_key_returns;
+    if (tab_after_indent && (p->context == BYL_BLOCK_OUT || p->context == BYL_BLOCK_IN)) return -BYL_PE_TAB_INDENTATION;
+    if (opts->has_cmi && opts->cmi == indent) return flow_key_returns;
+    if (line != p->token.line && !opts->explicit_mapping_key) return -BYL_PE_MULTILINE_IMPLICIT_KEY;
+    if (p->context == BYL_FLOW_IN && !opts->flow_pair_allowed) return flow_key_returns;
+    return 2;
+}
+
+static int byl_parse_node_body(byl_parser *p, byl_nodeopt opts, long stack_left, byl_node **out) {
+    byl_nprops np;
+    byl_node *node = 0;
+    int e;
+    memset(&np, 0, sizeof np);
+    if (opts.scanned_tag.has) { e = byl_set_tag(&np, opts.scanned_tag); if (e) return e; }
+    if (opts.scanned_anchor.has) { e = byl_set_anchor(&np, opts.scanned_anchor); if (e) return e; }
+    for (;;) {
+        int kind = p->token.kind;
+        if (byl_ends_document(kind)) {
+            e = byl_null_at(p, p->token.start, &node);
+            if (e) return e;
+            break;
+        }
+        if (kind == BYL_T_ANCHOR) {
+            e = byl_set_anchor(&np, byl_pending_anchor(p, p->token.off, p->token.end, stack_left));
+            if (e) return e;
+            e = byl_scan(p, byl_scan_tagged(byl_props_tag(&np)));
+            if (e) return e;
+            continue;
+        }
+        if (kind == BYL_T_TAG) {
+            byl_tag tag;
+            tag = p->token.tag;
+            e = byl_set_tag(&np, byl_token_tag(p));
+            if (e) return e;
+            e = byl_scan(p, byl_scan_tagged(tag));
+            if (e) return e;
+            continue;
+        }
+        if (kind == BYL_T_ALIAS) {
+            long alias_start = p->token.start, alias_indent = p->token.indent, alias_line = p->token.line, stack = 0;
+            int alias_tab = p->tab_after_indent, what;
+            byl_node *copy = 0;
+            if (np.anchor.has && np.anchor.line == alias_line) return BYL_PE_UNEXPECTED_TOKEN;
+            if (np.tag.has && np.tag.line == alias_line) return BYL_PE_UNEXPECTED_TOKEN;
+            e = byl_resolve_alias(p, p->token.off, p->token.end, &copy, &stack);
+            if (e) return e;
+            if (stack_left - stack <= 0) return BYL_PE_STACK_OVERFLOW;
+            if (stack_left - stack < p->least_stack_left) p->least_stack_left = stack_left - stack;
+            e = byl_charge_alias_expansion(p, copy);
+            if (e) return e;
+            e = byl_scan(p, byl_scan_default());
+            if (e) return e;
+            if (p->token.kind == BYL_T_MAPPING_VALUE) {
+                what = byl_key_or_node(p, &opts, alias_indent, alias_line, alias_tab, 1);
+                if (what < 0) return -what;
+                if (what == 1) { byl_drop_anchors(p, &np); *out = copy; return 0; }
+                if (what == 2) {
+                    byl_pend ma;
+                    e = byl_take_block_mapping_anchor(&np, alias_line, &ma);
+                    if (e) return e;
+                    return byl_parse_block_mapping(p, ma, copy, alias_start, alias_indent, alias_line, opts.flow_pair_allowed, out);
+                }
+            }
+            node = copy;
+            break;
+        }
+        if (kind == BYL_T_SEQUENCE_START || kind == BYL_T_MAPPING_START) {
+            long c_start = p->token.start, c_indent = p->token.indent, c_line = p->token.line;
+            int c_tab = p->tab_after_indent, saved = p->context, what;
+            byl_node *coll = 0;
+            if (opts.flow_pair_allowed && p->context == BYL_FLOW_IN) p->context = BYL_FLOW_KEY;
+            if (kind == BYL_T_SEQUENCE_START) e = byl_parse_flow_sequence(p, byl_take_flow_node_anchor(&np, c_line), &coll);
+            else e = byl_parse_flow_mapping(p, byl_take_flow_node_anchor(&np, c_line), &coll);
+            p->context = saved;
+            if (e) return e;
+            if (p->token.kind == BYL_T_MAPPING_VALUE) {
+                what = byl_key_or_node(p, &opts, c_indent, c_line, c_tab, 0);
+                if (what < 0) return -what;
+                if (what == 2) {
+                    byl_pend ma;
+                    byl_node *map = 0;
+                    e = byl_take_block_mapping_anchor(&np, c_line, &ma);
+                    if (e) return e;
+                    e = byl_parse_block_mapping(p, ma, coll, c_start, c_indent, c_line, opts.flow_pair_allowed, &map);
+                    if (e) return e;
+                    /* upstream returns the mapping at once after a sequence and goes on to the end
+                       after a mapping; the end does nothing more for it but the checks below */
+                    if (kind == BYL_T_SEQUENCE_START) { *out = map; return 0; }
+                    node = map;
+                    break;
+                }
+            }
+            node = coll;
+            break;
+        }
+        if (kind == BYL_T_COLLECT_ENTRY || kind == BYL_T_SEQUENCE_END || kind == BYL_T_MAPPING_END) {
+            if (!(np.anchor.has || np.tag.has)) return BYL_PE_UNEXPECTED_TOKEN;
+            e = byl_null_at(p, p->pos, &node);
+            if (e) return e;
+            break;
+        }
+        if (kind == BYL_T_SEQUENCE_ENTRY) {
+            if (np.anchor.has && np.anchor.line == p->token.line) return BYL_PE_UNEXPECTED_TOKEN;
+            if (np.tag.has && np.tag.line == p->token.line) return BYL_PE_UNEXPECTED_TOKEN;
+            e = byl_parse_block_sequence(p, byl_take_anchor(&np.anchor), &node);
+            if (e) return e;
+            break;
+        }
+        if (kind == BYL_T_MAPPING_KEY) {
+            long mapping_start, mapping_indent, mapping_line;
+            byl_pend anchor;
+            byl_props props;
+            byl_node *key = 0;
+            if (byl_in_flow(p)) return BYL_PE_UNEXPECTED_TOKEN;
+            if (p->tab_after_indent) return BYL_PE_TAB_INDENTATION;
+            mapping_start = p->token.start; mapping_indent = p->token.indent; mapping_line = p->token.line;
+            if (opts.has_cmi && opts.cmi == mapping_indent)
+                return byl_parse_block_explicit_key(p, mapping_start, mapping_indent, mapping_line, out);
+            anchor = byl_take_anchor(&np.anchor);
+            byl_props_init(&props);
+            e = byl_collection_begin(p, &anchor, BYL_OBJECT, mapping_start, &node);
+            if (e) return e;
+            e = byl_parse_block_explicit_key(p, mapping_start, mapping_indent, mapping_line, &key);
+            if (!e) e = byl_parse_block_mapping_entries(p, key, mapping_indent, mapping_line, opts.flow_pair_allowed, &props);
+            if (!e) byl_props_move(p, &props, node);
+            e = byl_collection_end(p, &anchor, node, e);
+            if (e) return e;
+            break;
+        }
+        if (kind == BYL_T_MAPPING_VALUE) {
+            long colon_line;
+            byl_tag key_tag = byl_no_tag();
+            byl_node *first_key = 0;
+            byl_pend ka, ma;
+            if (p->context == BYL_FLOW_KEY) { e = byl_null_at(p, p->token.start, &node); if (e) return e; break; }
+            if (p->tab_after_indent && p->context != BYL_FLOW_IN) return BYL_PE_TAB_INDENTATION;
+            if (opts.has_cmi && opts.cmi == p->token.indent) { e = byl_null_at(p, p->token.start, &node); if (e) return e; break; }
+            colon_line = p->token.line;
+            if (np.tag.has && np.tag.line == colon_line) { key_tag = np.tag.tag; np.tag.has = 0; }
+            first_key = byl_resolve_null(p, key_tag, p->token.start);
+            if (!first_key) return BYL_PE_OUT_OF_MEMORY;
+            e = byl_take_implicit_key_anchors(&np, colon_line, &ka, &ma);
+            if (e) return e;
+            if (ka.has) { e = byl_bind_anchor(p, &ka, first_key); if (e) return e; }
+            e = byl_parse_block_mapping(p, ma, first_key, p->token.start, p->token.indent, colon_line, opts.flow_pair_allowed,
+                                        &node);
+            if (e) return e;
+            break;
+        }
+        if (kind == BYL_T_SCALAR) {
+            byl_token scalar = p->token;
+            long scalar_start = scalar.start, scalar_indent = scalar.indent, scalar_line = scalar.line;
+            int scalar_tab = p->tab_after_indent, saved = p->context, what;
+            byl_scanopt so = byl_scan_tagged(byl_props_tag(&np));
+            so.outside_context = 1;
+            if (scalar.style == BYL_STYLE_QUOTED && opts.flow_pair_allowed && p->context == BYL_FLOW_IN) p->context = BYL_FLOW_KEY;
+            e = byl_scan(p, so);
+            p->context = saved;
+            if (e) return e;
+            node = byl_scalar_node(p, &scalar, scalar_start);
+            if (!node) return BYL_PE_OUT_OF_MEMORY;
+            if (p->token.kind == BYL_T_MAPPING_VALUE) {
+                /* upstream tests the indent of the enclosing mapping before the FlowKey context
+                   here, and both give the scalar itself, so the order cannot be seen */
+                what = byl_key_or_node(p, &opts, scalar_indent, scalar_line, scalar_tab, 0);
+                if (what < 0) return -what;
+                if (what == 2) {
+                    byl_pend ka, ma;
+                    e = byl_take_implicit_key_anchors(&np, scalar_line, &ka, &ma);
+                    if (e) return e;
+                    if (ka.has) { e = byl_bind_anchor(p, &ka, node); if (e) return e; }
+                    return byl_parse_block_mapping(p, ma, node, scalar_start, scalar_indent, scalar_line, opts.flow_pair_allowed,
+                                                   out);
+                }
+            }
+            break;
+        }
+        return BYL_PE_UNEXPECTED_TOKEN;   /* a directive or a reserved indicator */
+    }
+    if (np.mapping_anchor.has) {
+        p->token.start = np.mapping_anchor.start;
+        return BYL_PE_MULTIPLE_ANCHORS;
+    }
+    if (np.mapping_tag.has) {
+        p->token.start = np.mapping_tag.start;
+        return BYL_PE_MULTIPLE_TAGS;
+    }
+    if (node->kind == BYL_NULL) {
+        node = byl_resolve_null(p, byl_props_tag(&np), node->loc);
+        if (!node) return BYL_PE_OUT_OF_MEMORY;
+    }
+    if (np.anchor.has) { e = byl_bind_anchor(p, &np.anchor, node); if (e) return e; }
+    *out = node;
+    return 0;
+}
+
+static int byl_parse_node(byl_parser *p, byl_nodeopt opts, byl_node **out) {
+    long stack_left = byl_stack_remaining(p);
+    int e;
+    if (stack_left <= 0) return BYL_PE_STACK_OVERFLOW;
+    if (stack_left < p->least_stack_left) p->least_stack_left = stack_left;
+    p->depth = p->depth + 1;
+    e = byl_parse_node_body(p, opts, stack_left, out);
+    p->depth = p->depth - 1;
+    return e;
+}
+/* ---- plain scalars: upstream's StringBuilder and ScalarResolverCtx ---- */
+
+/* The text of a scalar while it is scanned.  Upstream keeps a range of the source until a byte
+   that is not in the source must go in; here the text is always built, which gives the same
+   bytes.  White space waits in WS and goes in only when text follows it. */
+typedef struct {
+    byl_buf str, ws;
+    int resolved;
+    int has_scalar; int skind; int sbool; double snum;
+    byl_tag tag;
+    long resolved_scalar_len;
+    long start, line, line_indent;
+    int multiline;
+} byl_rctx;
+
+static void byl_sb_drain(byl_rctx *c) {
+    if (c->ws.n > 0) { byl_buf_add(&c->str, c->ws.p, c->ws.n); c->ws.n = 0; }
+}
+
+static void byl_sb_append(byl_rctx *c, int unit) {
+    byl_sb_drain(c);
+    byl_buf_push(&c->str, unit);
+}
+
+static void byl_ctx_check_append(byl_rctx *c, const byl_parser *p) {
+    if (c->str.n == 0) { c->line_indent = p->line_indent; c->line = p->line; }
+    else if (c->line != p->line) c->multiline = 1;
+}
+
+static void byl_ctx_append_source(byl_rctx *c, const byl_parser *p, int unit) {
+    byl_ctx_check_append(c, p);
+    byl_sb_append(c, unit);
+}
+
+static void byl_ctx_append_unknown_source_slice(byl_rctx *c, const byl_parser *p, long off, long end) {
+    long pos;
+    for (pos = off; pos < end; pos = pos + 1) {
+        int unit = p->in[pos];
+        if (unit == 0x20 || unit == 0x09 || unit == 0x0D || unit == 0x0A) byl_buf_push(&c->ws, unit);
+        else { byl_ctx_check_append(c, p); byl_sb_append(c, unit); }
+    }
+}
+
+/* upstream's ScalarResolverCtx::resolve: TEXT, which stands in the source, is a null, a boolean or
+   a number, if the tag allows that and nothing else is added to the scalar */
+static void byl_ctx_resolve(byl_rctx *c, int skind, int sbool, double snum, const char *text) {
+    int takes = 0;
+    byl_sb_drain(c);
+    byl_buf_str(&c->str, text);
+    c->resolved = 1;
+    if (c->tag.kind == BYL_TAG_NONE) takes = 1;
+    else if (c->tag.kind == BYL_TAG_BOOL) takes = skind == BYL_BOOL;
+    else if (c->tag.kind == BYL_TAG_INT || c->tag.kind == BYL_TAG_FLOAT) takes = skind == BYL_NUMBER;
+    else if (c->tag.kind == BYL_TAG_NULL) takes = skind == BYL_NULL;
+    if (takes) {
+        c->resolved_scalar_len = c->str.n;
+        c->has_scalar = 1; c->skind = skind; c->sbool = sbool; c->snum = snum;
+    }
+}
+
+#define BYL_FIRST_POSITIVE 0
+#define BYL_FIRST_NEGATIVE 1
+#define BYL_FIRST_DOT 2
+#define BYL_FIRST_OTHER 3
+
+static int byl_is_core_schema_number(const unsigned char *s, long len, int first_char) {
+    long i = 0;
+    int saw_leading_dot = first_char == BYL_FIRST_DOT;
+    if (!saw_leading_dot && i < len && s[i] == 0x2E) { i = i + 1; saw_leading_dot = 1; }
+    if (saw_leading_dot) {
+        if (i >= len || !byl_is_ns_dec_digit(s[i])) return 0;
+        while (i < len && byl_is_ns_dec_digit(s[i])) i = i + 1;
+    } else {
+        if (i >= len || !byl_is_ns_dec_digit(s[i])) return 0;
+        while (i < len && byl_is_ns_dec_digit(s[i])) i = i + 1;
+        if (i < len && s[i] == 0x2E) {
+            i = i + 1;
+            while (i < len && byl_is_ns_dec_digit(s[i])) i = i + 1;
+        }
+    }
+    if (i < len && (s[i] == 0x65 || s[i] == 0x45)) {
+        i = i + 1;
+        if (i < len && (s[i] == 0x2B || s[i] == 0x2D)) i = i + 1;
+        if (i >= len || !byl_is_ns_dec_digit(s[i])) return 0;
+        while (i < len && byl_is_ns_dec_digit(s[i])) i = i + 1;
+    }
+    return i == len;
+}
+
+/* upstream's parse_unsigned with radix 0 into 64 bits: `0x`, `0o`, `0b` or decimal; 0 on failure */
+static int byl_parse_unsigned_radix0(const unsigned char *s, long len, double *out) {
+    unsigned long long acc = 0, radix = 10;
+    long i = 0;
+    if (len >= 2 && s[0] == '0') {
+        if (s[1] == 'x' || s[1] == 'X') { radix = 16; i = 2; }
+        else if (s[1] == 'o' || s[1] == 'O') { radix = 8; i = 2; }
+        else if (s[1] == 'b' || s[1] == 'B') { radix = 2; i = 2; }
+    }
+    if (i >= len || s[i] == '_' || s[len - 1] == '_') return 0;
+    for (; i < len; i = i + 1) {
+        unsigned long long d;
+        int ch = s[i];
+        if (ch == '_') continue;
+        if (ch >= '0' && ch <= '9') d = (unsigned long long)(ch - '0');
+        else if (ch >= 'a' && ch <= 'z') d = (unsigned long long)(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'Z') d = (unsigned long long)(ch - 'A' + 10);
+        else return 0;
+        if (d >= radix) return 0;
+        if (acc > (0xFFFFFFFFFFFFFFFFULL - d) / radix) return 0;
+        acc = acc * radix + d;
+    }
+    /* in two halves: a 64-bit unsigned to double in one step is suspected on win/arm64 (F20) */
+    *out = (double)(long)(acc >> 32) * 4294967296.0 + (double)(long)(acc & 0xFFFFFFFFULL);
+    return 1;
+}
+
+static double byl_inf(void) {
+    double big = 1e300;
+    return big * big;
+}
+
+/* `.inf`, `.Inf`, `.INF` after the dot, with the parser at the `i`; 1 if the whole call is done */
+static void byl_ctx_try_inf(byl_rctx *c, byl_parser *p, double value) {
+    int ch = byl_next(p);
+    byl_inc(p, 1);
+    if (byl_remain_starts_with(p, "nf")) {
+        byl_ctx_resolve(c, BYL_NUMBER, 0, value, ch == 0x69 ? "inf" : "Inf");
+        byl_inc(p, 2);
+        return;
+    }
+    if (ch == 0x49 && byl_remain_starts_with(p, "NF")) {
+        byl_ctx_resolve(c, BYL_NUMBER, 0, value, "INF");
+        byl_inc(p, 2);
+        return;
+    }
+    byl_ctx_append_source(c, p, ch);
+}
+
+static void byl_ctx_try_resolve_number(byl_rctx *c, byl_parser *p, int first_char) {
+    long start, end;
+    int decimal, x = 0, o = 0, e = 0, minus = 0, hex = 0, first = 1, valid, ch;
+    double value = 0;
+    if (first_char == BYL_FIRST_DOT) {
+        ch = byl_next(p);
+        if (ch == 0x6E || ch == 0x4E) {
+            double inf = byl_inf();
+            double nan = inf - inf;
+            byl_inc(p, 1);
+            if (ch == 0x6E && byl_remain_starts_with(p, "an")) { byl_ctx_resolve(c, BYL_NUMBER, 0, nan, "nan"); byl_inc(p, 2); return; }
+            if (ch == 0x4E && byl_remain_starts_with(p, "aN")) { byl_ctx_resolve(c, BYL_NUMBER, 0, nan, "NaN"); byl_inc(p, 2); return; }
+            if (ch == 0x4E && byl_remain_starts_with(p, "AN")) { byl_ctx_resolve(c, BYL_NUMBER, 0, nan, "NAN"); byl_inc(p, 2); return; }
+            byl_ctx_append_source(c, p, ch);
+            return;
+        }
+        if (ch == 0x69 || ch == 0x49) { byl_ctx_try_inf(c, p, byl_inf()); return; }
+    } else if (first_char == BYL_FIRST_NEGATIVE || first_char == BYL_FIRST_POSITIVE) {
+        if (byl_next(p) == 0x2E && (byl_peek(p, 1) == 0x69 || byl_peek(p, 1) == 0x49)) {
+            byl_ctx_append_source(c, p, '.');
+            byl_inc(p, 1);
+            byl_ctx_try_inf(c, p, first_char == BYL_FIRST_NEGATIVE ? -byl_inf() : byl_inf());
+            return;
+        }
+    }
+    start = p->pos;
+    decimal = byl_next(p) == 0x2E;
+    if (!(first_char == BYL_FIRST_NEGATIVE || first_char == BYL_FIRST_POSITIVE) || decimal) byl_inc(p, 1);
+    for (;;) {
+        ch = byl_next(p);
+        if (ch == 0x20 || ch == 0x09 || ch == 0 || ch == 0x0A || ch == 0x0D || ch == 0x3A) {
+            valid = !(first && (first_char == BYL_FIRST_POSITIVE || first_char == BYL_FIRST_NEGATIVE));
+            break;
+        }
+        if (ch == 0x2C || ch == 0x5D || ch == 0x7D) { valid = byl_in_flow(p); break; }
+        if (ch == 0x30) {
+            int was_first = first;
+            first = 0;
+            byl_inc(p, 1);
+            if (was_first && (byl_next(p) == 0x62 || byl_next(p) == 0x42)) { valid = 0; break; }
+            continue;
+        }
+        if (ch >= 0x31 && ch <= 0x39) { first = 0; byl_inc(p, 1); continue; }
+        if (ch == 0x65 || ch == 0x45) {
+            first = 0;
+            if (e) hex = 1;
+            e = 1;
+            byl_inc(p, 1);
+            continue;
+        }
+        if ((ch >= 0x61 && ch <= 0x64) || ch == 0x66 || (ch >= 0x41 && ch <= 0x44) || ch == 0x46) {
+            hex = 1;
+            if (first && (ch == 0x62 || ch == 0x42)) { valid = 0; break; }
+            first = 0;
+            byl_inc(p, 1);
+            continue;
+        }
+        if (ch == 0x78) { first = 0; if (x) { valid = 0; break; } x = 1; byl_inc(p, 1); continue; }
+        if (ch == 0x6F) { first = 0; if (o) { valid = 0; break; } o = 1; byl_inc(p, 1); continue; }
+        if (ch == 0x2E) { first = 0; if (decimal) { valid = 0; break; } decimal = 1; byl_inc(p, 1); continue; }
+        if (ch == 0x2B) { first = 0; if (x) { valid = 0; break; } byl_inc(p, 1); continue; }
+        if (ch == 0x2D) { first = 0; if (minus) { valid = 0; break; } minus = 1; byl_inc(p, 1); continue; }
+        valid = 0;
+        break;
+    }
+    end = p->pos;
+    byl_ctx_append_unknown_source_slice(c, p, start, end);
+    if (!valid) return;
+    if (x || o || hex) {
+        if (!byl_parse_unsigned_radix0(p->in + start, end - start, &value)) return;
+    } else {
+        char tmp[64], *big = 0, *text = tmp;
+        long len = end - start;
+        if (!byl_is_core_schema_number(p->in + start, len, first_char)) return;
+        if (len >= (long)sizeof tmp) {
+            big = (char *)malloc((size_t)(len + 1));
+            if (!big) return;
+            text = big;
+        }
+        memcpy(text, p->in + start, (size_t)len);
+        text[len] = 0;
+        value = strtod(text, 0);
+        free(big);
+    }
+    c->resolved = 1;
+    if (c->tag.kind == BYL_TAG_NONE || c->tag.kind == BYL_TAG_FLOAT || c->tag.kind == BYL_TAG_INT) {
+        c->resolved_scalar_len = c->str.n;
+        c->has_scalar = 1; c->skind = BYL_NUMBER; c->sbool = 0;
+        c->snum = first_char == BYL_FIRST_NEGATIVE ? -value : value;
+    }
+}
+
+static void byl_token_at(byl_parser *p, int kind, long start) {
+    memset(&p->token, 0, sizeof p->token);
+    p->token.kind = kind;
+    p->token.start = start;
+    p->token.indent = p->line_indent;
+    p->token.line = p->line;
+}
+
+/* makes the token a string scalar of the bytes in B (which is freed) */
+static int byl_token_string(byl_parser *p, byl_buf *b, long start, long indent, long line, int style, int multiline) {
+    char *s;
+    if (b->oom) { free(b->p); return BYL_PE_OUT_OF_MEMORY; }
+    s = byl_copy(p, (const unsigned char *)b->p, b->n);
+    if (!s) { free(b->p); return BYL_PE_OUT_OF_MEMORY; }
+    memset(&p->token, 0, sizeof p->token);
+    p->token.kind = BYL_T_SCALAR;
+    p->token.start = start; p->token.indent = indent; p->token.line = line;
+    p->token.skind = BYL_STRING; p->token.sstr = s; p->token.slen = b->n;
+    p->token.style = style; p->token.multiline = multiline;
+    free(b->p);
+    b->p = 0; b->n = 0; b->cap = 0;
+    return 0;
+}
+
+static int byl_ctx_done(byl_rctx *c, byl_parser *p) {
+    int e;
+    free(c->ws.p);
+    if (c->str.oom || c->ws.oom) { free(c->str.p); return BYL_PE_OUT_OF_MEMORY; }
+    if (c->has_scalar && c->str.n == c->resolved_scalar_len) {
+        free(c->str.p);
+        memset(&p->token, 0, sizeof p->token);
+        p->token.kind = BYL_T_SCALAR;
+        p->token.start = c->start; p->token.indent = c->line_indent; p->token.line = c->line;
+        p->token.skind = c->skind; p->token.sbool = c->sbool; p->token.snum = c->snum;
+        p->token.style = BYL_STYLE_PLAIN; p->token.multiline = c->multiline;
+        return 0;
+    }
+    e = byl_token_string(p, &c->str, c->start, c->line_indent, c->line, BYL_STYLE_PLAIN, c->multiline);
+    return e;
+}
+
+static int byl_ctx_fail(byl_rctx *c, int e) {
+    free(c->ws.p);
+    free(c->str.p);
+    return e;
+}
+
+static int byl_is_at_line_start(const byl_parser *p) { return p->pos == p->line_start_pos; }
+
+static int byl_is_s_white_or_b_char_or_eof_at(const byl_parser *p, long n) {
+    long pos = p->pos + n;
+    int ch;
+    if (pos >= p->n) return 1;
+    ch = p->in[pos];
+    return ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D;
+}
+
+/* `---` or `...` at the start of a line, and white space, a line end or the end after it */
+static int byl_at_document_marker(const byl_parser *p, const char *marker) {
+    return byl_is_at_line_start(p) && p->line_indent == 0 && byl_remain_starts_with(p, marker) &&
+           byl_is_s_white_or_b_char_or_eof_at(p, 3);
+}
+
+/* upstream's skip_scalar_text: on to the first 0 byte, line end or special byte, less the white space before it */
+static void byl_skip_scalar_text(byl_parser *p, int flow) {
+    long i, len = 0;
+    for (i = p->pos; i < p->n; i = i + 1) {
+        int ch = p->in[i];
+        if (ch == 0 || ch == 0x0A || ch == 0x0D) break;
+        if (ch == 0x20 || ch == 0x09) continue;
+        if (ch == 0x3A || ch == 0x23) break;
+        if (flow && (ch == 0x2C || ch == 0x5B || ch == 0x5D || ch == 0x7B || ch == 0x7D)) break;
+        len = i + 1 - p->pos;
+    }
+    byl_inc(p, len);
+}
+
+/* upstream's fold_lines: over line ends and the white space at the start of lines; the line ends counted */
+static long byl_fold_lines(byl_parser *p) {
+    long total = 0;
+    for (;;) {
+        int ch = byl_next(p);
+        if (ch == 0x0D) {
+            if (byl_peek(p, 1) == 0x0A) byl_inc(p, 1);
+            ch = 0x0A;
+        }
+        if (ch == 0x0A) {
+            total = total + 1;
+            byl_newline(p);
+            byl_inc(p, 1);
+        } else if (ch == 0x20) {
+            long indent = 1;
+            byl_inc(p, 1);
+            while (byl_next(p) == 0x20) { byl_inc(p, 1); indent = indent + 1; }
+            p->line_indent = indent;
+            if (byl_next(p) == 0x09) p->tab_after_indent = 1;
+            byl_skip_s_white(p);
+        } else if (ch == 0x09) {
+            p->tab_after_indent = 1;
+            byl_inc(p, 1);
+            byl_skip_s_white(p);
+        } else return total;
+    }
+}
+
+/* a word that is a null or a boolean, with the parser at its first letter C; 1 if it was one */
+static int byl_ctx_word(byl_rctx *c, byl_parser *p, const char *rest, const char *whole, int skind, int sbool) {
+    if (!byl_remain_starts_with(p, rest)) return 0;
+    byl_ctx_resolve(c, skind, sbool, 0, whole);
+    byl_inc(p, (long)strlen(rest));
+    return 1;
+}
+
+static int byl_scan_plain_scalar(byl_parser *p, byl_scanopt opts) {
+    byl_rctx c;
+    memset(&c, 0, sizeof c);
+    c.tag = opts.tag;
+    c.start = p->pos; c.line = p->line; c.line_indent = p->line_indent;
+    for (;;) {
+        int ch = byl_next(p);
+        if (c.str.oom || c.ws.oom) return byl_ctx_fail(&c, BYL_PE_OUT_OF_MEMORY);
+        if (ch == 0) {
+            if (!byl_is_eof(p)) return byl_ctx_fail(&c, BYL_PE_UNEXPECTED_CHARACTER);
+            return byl_ctx_done(&c, p);
+        }
+        if (ch == 0x2D) {
+            if (byl_at_document_marker(p, "---")) return byl_ctx_done(&c, p);
+            {
+                int is_first = !c.resolved && c.str.n == 0;
+                byl_ctx_append_source(&c, p, '-');
+                byl_inc(p, 1);
+                if (is_first) byl_ctx_try_resolve_number(&c, p, BYL_FIRST_NEGATIVE);
+            }
+            continue;
+        }
+        if (ch == 0x2E) {
+            if (byl_at_document_marker(p, "...")) return byl_ctx_done(&c, p);
+            if (!c.resolved && c.str.n == 0) {
+                int nx = byl_peek(p, 1);
+                if (nx == 0x6E || nx == 0x4E || nx == 0x69 || nx == 0x49) {
+                    byl_ctx_append_source(&c, p, '.');
+                    byl_inc(p, 1);
+                    byl_ctx_try_resolve_number(&c, p, BYL_FIRST_DOT);
+                } else byl_ctx_try_resolve_number(&c, p, BYL_FIRST_OTHER);
+                continue;
+            }
+            byl_ctx_append_source(&c, p, '.');
+            byl_inc(p, 1);
+            continue;
+        }
+        if (ch == 0x3A) {
+            if (byl_is_s_white_or_b_char_or_eof_at(p, 1)) return byl_ctx_done(&c, p);
+            if (byl_in_flow(p) && byl_is_c_flow_indicator(byl_peek(p, 1))) return byl_ctx_done(&c, p);
+            byl_ctx_append_source(&c, p, ':');
+            byl_inc(p, 1);
+            continue;
+        }
+        if (ch == 0x23) {
+            if (byl_is_at_line_start(p)) return byl_ctx_done(&c, p);
+            {
+                int before = p->in[p->pos - 1];
+                if (before == 0x20 || before == 0x09 || before == 0x0D || before == 0x0A) return byl_ctx_done(&c, p);
+            }
+            byl_ctx_append_source(&c, p, '#');
+            byl_inc(p, 1);
+            continue;
+        }
+        if (byl_is_c_flow_indicator(ch)) {
+            if (byl_in_flow(p)) return byl_ctx_done(&c, p);
+            byl_ctx_append_source(&c, p, ch);
+            byl_inc(p, 1);
+            continue;
+        }
+        if (ch == 0x20 || ch == 0x09) {
+            byl_buf_push(&c.ws, ch);
+            byl_inc(p, 1);
+            continue;
+        }
+        if (ch == 0x0D || ch == 0x0A) {
+            long lines, i;
+            if (ch == 0x0D && byl_peek(p, 1) == 0x0A) byl_inc(p, 1);
+            byl_newline(p);
+            byl_inc(p, 1);
+            lines = byl_fold_lines(p);
+            if (p->has_block_indent && p->line_indent <= p->block_indent) return byl_ctx_done(&c, p);
+            c.ws.n = 0;
+            if (lines == 0 && !byl_is_eof(p)) byl_buf_push(&c.ws, ' ');
+            for (i = 0; i < lines; i = i + 1) byl_buf_push(&c.ws, '\n');
+            continue;
+        }
+        if (c.resolved || c.str.n != 0) {
+            long off;
+            byl_inc(p, 1);
+            byl_ctx_append_source(&c, p, ch);
+            off = p->pos;
+            byl_skip_scalar_text(p, byl_in_flow(p));
+            byl_buf_add(&c.str, (const char *)p->in + off, p->pos - off);
+            continue;
+        }
+        /* the first byte of the scalar */
+        if (ch == 0x6E) {
+            byl_inc(p, 1);
+            if (!byl_ctx_word(&c, p, "ull", "null", BYL_NULL, 0)) byl_ctx_append_source(&c, p, ch);
+        } else if (ch == 0x4E) {
+            byl_inc(p, 1);
+            if (!byl_ctx_word(&c, p, "ull", "Null", BYL_NULL, 0) && !byl_ctx_word(&c, p, "ULL", "NULL", BYL_NULL, 0))
+                byl_ctx_append_source(&c, p, ch);
+        } else if (ch == 0x7E) {
+            byl_inc(p, 1);
+            byl_ctx_resolve(&c, BYL_NULL, 0, 0, "~");
+        } else if (ch == 0x74) {
+            byl_inc(p, 1);
+            if (!byl_ctx_word(&c, p, "rue", "true", BYL_BOOL, 1)) byl_ctx_append_source(&c, p, ch);
+        } else if (ch == 0x54) {
+            byl_inc(p, 1);
+            if (!byl_ctx_word(&c, p, "rue", "True", BYL_BOOL, 1) && !byl_ctx_word(&c, p, "RUE", "TRUE", BYL_BOOL, 1))
+                byl_ctx_append_source(&c, p, ch);
+        } else if (ch == 0x66) {
+            byl_inc(p, 1);
+            if (!byl_ctx_word(&c, p, "alse", "false", BYL_BOOL, 0)) byl_ctx_append_source(&c, p, ch);
+        } else if (ch == 0x46) {
+            byl_inc(p, 1);
+            if (!byl_ctx_word(&c, p, "alse", "False", BYL_BOOL, 0) && !byl_ctx_word(&c, p, "ALSE", "FALSE", BYL_BOOL, 0))
+                byl_ctx_append_source(&c, p, ch);
+        } else if (ch == 0x2B) {
+            byl_ctx_append_source(&c, p, '+');
+            byl_inc(p, 1);
+            byl_ctx_try_resolve_number(&c, p, BYL_FIRST_POSITIVE);
+        } else if (ch >= 0x30 && ch <= 0x39) {
+            byl_ctx_try_resolve_number(&c, p, BYL_FIRST_OTHER);
+        } else {
+            byl_inc(p, 1);
+            byl_ctx_append_source(&c, p, ch);
+        }
+    }
+}
+/* ---- block scalars ---- */
+
+/* upstream's scan_block_header: the indentation digit, the chomping sign, a comment, the line end */
+static int byl_scan_block_header(byl_parser *p, int *indent_indicator, int *chomp) {
+    int has_indent = 0, has_chomp = 0;
+    *indent_indicator = 0;
+    *chomp = BYL_CHOMP_CLIP;
+    for (;;) {
+        int ch = byl_next(p);
+        if (ch == 0) return byl_is_eof(p) ? 0 : BYL_PE_UNEXPECTED_CHARACTER;
+        if (ch >= 0x31 && ch <= 0x39) {
+            if (has_indent) return BYL_PE_UNEXPECTED_CHARACTER;
+            has_indent = 1; *indent_indicator = ch - 0x30;
+            byl_inc(p, 1);
+        } else if (ch == 0x2D || ch == 0x2B) {
+            if (has_chomp) return BYL_PE_UNEXPECTED_CHARACTER;
+            has_chomp = 1; *chomp = ch == 0x2D ? BYL_CHOMP_STRIP : BYL_CHOMP_KEEP;
+            byl_inc(p, 1);
+        } else if (ch == 0x20 || ch == 0x09) {
+            byl_inc(p, 1);
+            byl_skip_s_white(p);
+            if (byl_next(p) == 0x23) {
+                byl_inc(p, 1);
+                while (!byl_is_eof(p) && !byl_at_b_char(p)) {
+                    if (byl_next(p) == 0) return BYL_PE_UNEXPECTED_CHARACTER;
+                    byl_inc(p, 1);
+                }
+            }
+        } else if (ch == 0x0D || ch == 0x0A) {
+            if (ch == 0x0D && byl_peek(p, 1) == 0x0A) byl_inc(p, 1);
+            byl_newline(p);
+            byl_inc(p, 1);
+            if (byl_next(p) == 0x09) return BYL_PE_TAB_INDENTATION;
+            return 0;
+        } else return BYL_PE_UNEXPECTED_CHARACTER;
+    }
+}
+
+typedef struct {
+    int chomp;
+    long leading_newlines;
+    byl_buf text;
+    long start, content_indent, max_leading_indent, line;
+    int folded, explicit_indent, prev_more_indented, cur_more_indented;
+} byl_lctx;
+
+static int byl_lit_done(byl_lctx *c, byl_parser *p) {
+    long i;
+    if (c->text.n > 0 && c->leading_newlines == 0) c->leading_newlines = 1;
+    if (c->chomp == BYL_CHOMP_KEEP) {
+        for (i = 0; i < c->leading_newlines; i = i + 1) byl_buf_push(&c->text, '\n');
+    } else if (c->chomp == BYL_CHOMP_CLIP) {
+        if (c->text.n > 0) byl_buf_push(&c->text, '\n');
+    }
+    return byl_token_string(p, &c->text, c->start, c->content_indent, c->line, BYL_STYLE_BLOCK, 0);
+}
+
+static int byl_lit_append(byl_lctx *c, int unit) {
+    long i;
+    if (c->text.n == 0) {
+        if (!c->explicit_indent && c->content_indent < c->max_leading_indent) return BYL_PE_UNEXPECTED_CHARACTER;
+        for (i = 0; i < c->leading_newlines; i = i + 1) byl_buf_push(&c->text, '\n');
+        byl_buf_push(&c->text, unit);
+        c->leading_newlines = 0;
+        c->prev_more_indented = c->cur_more_indented;
+        return 0;
+    }
+    if (c->leading_newlines == 0) { byl_buf_push(&c->text, unit); return 0; }
+    if (c->folded && !c->prev_more_indented && !c->cur_more_indented) {
+        if (c->leading_newlines == 1) byl_buf_push(&c->text, ' ');
+        else for (i = 0; i < c->leading_newlines - 1; i = i + 1) byl_buf_push(&c->text, '\n');
+    } else {
+        for (i = 0; i < c->leading_newlines; i = i + 1) byl_buf_push(&c->text, '\n');
+    }
+    byl_buf_push(&c->text, unit);
+    c->leading_newlines = 0;
+    c->prev_more_indented = c->cur_more_indented;
+    return 0;
+}
+
+static int byl_lit_fail(byl_lctx *c, int e) {
+    free(c->text.p);
+    return e;
+}
+
+/* upstream's scan_auto_indented_literal_scalar: the body of a `|` or `>` scalar */
+static int byl_scan_block_body(byl_parser *p, int indent_indicator, int chomp, int folded, long start, long line) {
+    byl_lctx c;
+    int has_explicit = indent_indicator != 0, consumed_indent_this_line = 0, first, ch, e;
+    long explicit_indent = 0, content_indent, min_indent;
+    memset(&c, 0, sizeof c);
+    if (has_explicit) explicit_indent = (p->has_block_indent ? p->block_indent : 0) + indent_indicator;
+    c.chomp = chomp; c.folded = folded; c.start = start; c.line = line;
+    c.content_indent = has_explicit ? explicit_indent : 0;
+    c.explicit_indent = has_explicit;
+    /* the indentation of the content and its first byte */
+    for (;;) {
+        ch = byl_next(p);
+        if (ch == 0) {
+            if (!byl_is_eof(p)) return byl_lit_fail(&c, BYL_PE_UNEXPECTED_CHARACTER);
+            if (consumed_indent_this_line) c.leading_newlines = c.leading_newlines + 1;
+            if (!has_explicit) c.content_indent = p->line_indent;
+            return byl_lit_done(&c, p);
+        }
+        if (ch == 0x0D || ch == 0x0A) {
+            if (ch == 0x0D && byl_peek(p, 1) == 0x0A) byl_inc(p, 1);
+            byl_newline(p);
+            byl_inc(p, 1);
+            if (byl_next(p) == 0x09) return byl_lit_fail(&c, BYL_PE_TAB_INDENTATION);
+            c.leading_newlines = c.leading_newlines + 1;
+            consumed_indent_this_line = 0;
+            continue;
+        }
+        if (ch == 0x20) {
+            long indent = 1;
+            byl_inc(p, 1);
+            if (has_explicit) {
+                while (indent < explicit_indent && byl_next(p) == 0x20) { indent = indent + 1; byl_inc(p, 1); }
+                p->line_indent = indent;
+                if (indent >= explicit_indent) consumed_indent_this_line = 1;
+                ch = byl_next(p);
+                if (ch == 0 || ch == 0x0A || ch == 0x0D) continue;
+                content_indent = explicit_indent; first = ch;
+                break;
+            }
+            consumed_indent_this_line = 1;
+            while (byl_next(p) == 0x20) { indent = indent + 1; byl_inc(p, 1); }
+            if (c.max_leading_indent < indent) c.max_leading_indent = indent;
+            p->line_indent = indent;
+            continue;
+        }
+        content_indent = has_explicit ? explicit_indent : p->line_indent;
+        first = ch;
+        break;
+    }
+    c.content_indent = content_indent;
+    c.cur_more_indented = first == 0x20 || first == 0x09;
+    if (first == 0x09) p->tab_after_indent = 1;
+    min_indent = content_indent;
+    if (p->has_block_indent && p->block_indent + 1 > min_indent) min_indent = p->block_indent + 1;
+    /* the body */
+    ch = first;
+    for (;;) {
+        if (c.text.oom) return byl_lit_fail(&c, BYL_PE_OUT_OF_MEMORY);
+        if (ch == 0) {
+            if (!byl_is_eof(p)) return byl_lit_fail(&c, BYL_PE_UNEXPECTED_CHARACTER);
+            return byl_lit_done(&c, p);
+        }
+        if (ch == 0x0D || ch == 0x0A) {
+            if (ch == 0x0D && byl_peek(p, 1) == 0x0A) byl_inc(p, 1);
+            c.leading_newlines = c.leading_newlines + 1;
+            byl_newline(p);
+            byl_inc(p, 1);
+            for (;;) {
+                int nc = byl_next(p);
+                if (nc == 0x0D || nc == 0x0A) {
+                    if (nc == 0x0D && byl_peek(p, 1) == 0x0A) byl_inc(p, 1);
+                    c.leading_newlines = c.leading_newlines + 1;
+                    byl_newline(p);
+                    byl_inc(p, 1);
+                    if (byl_next(p) == 0x09) return byl_lit_fail(&c, BYL_PE_TAB_INDENTATION);
+                    continue;
+                }
+                if (nc == 0x20) {
+                    long indent = 0;
+                    while (indent < c.content_indent && byl_next(p) == 0x20) { indent = indent + 1; byl_inc(p, 1); }
+                    p->line_indent = indent;
+                    nc = byl_next(p);
+                    c.cur_more_indented = nc == 0x20 || nc == 0x09;
+                } else c.cur_more_indented = nc == 0x09;
+                if (nc == 0x09) p->tab_after_indent = 1;
+                ch = nc;
+                break;
+            }
+            continue;
+        }
+        if (ch == 0x2D && byl_at_document_marker(p, "---")) return byl_lit_done(&c, p);
+        if (ch == 0x2E && byl_at_document_marker(p, "...")) return byl_lit_done(&c, p);
+        if (p->line_indent < min_indent) return byl_lit_done(&c, p);
+        e = byl_lit_append(&c, ch);
+        if (e) return byl_lit_fail(&c, e);
+        byl_inc(p, 1);
+        if (ch != 0x2D && ch != 0x2E) {
+            long len = 0;
+            while (p->pos + len < p->n) {
+                int u = p->in[p->pos + len];
+                if (u == 0 || u == 0x0A || u == 0x0D) break;
+                len = len + 1;
+            }
+            byl_buf_add(&c.text, (const char *)p->in + p->pos, len);
+            byl_inc(p, len);
+        }
+        ch = byl_next(p);
+    }
+}
+
+static int byl_scan_block_scalar(byl_parser *p, int folded) {
+    long start = p->pos, line = p->line;
+    int indent_indicator = 0, chomp = 0, e;
+    e = byl_scan_block_header(p, &indent_indicator, &chomp);
+    if (e) return e;
+    return byl_scan_block_body(p, indent_indicator, chomp, folded, start, line);
+}
+/* ---- quoted scalars ---- */
+
+/* skip_scalar_text for a quoted scalar: Q1 and Q2 are the special bytes */
+static void byl_skip_quoted_text(byl_parser *p, int q1, int q2) {
+    long i, len = 0;
+    for (i = p->pos; i < p->n; i = i + 1) {
+        int ch = p->in[i];
+        if (ch == 0 || ch == 0x0A || ch == 0x0D) break;
+        if (ch == 0x20 || ch == 0x09) continue;
+        if (ch == q1 || ch == q2) break;
+        len = i + 1 - p->pos;
+    }
+    byl_inc(p, len);
+}
+
+static int byl_is_s_white_or_b_char_at(const byl_parser *p, long n) {
+    long pos = p->pos + n;
+    int ch;
+    if (pos >= p->n) return 0;
+    ch = p->in[pos];
+    return ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D;
+}
+
+static int byl_read_hex_digits(byl_parser *p, int count, unsigned long *out) {
+    unsigned long value = 0;
+    int i;
+    for (i = 0; i < count; i = i + 1) {
+        int digit;
+        byl_inc(p, 1);
+        digit = byl_next(p);
+        if (digit >= '0' && digit <= '9') value = value * 16 + (unsigned long)(digit - '0');
+        else if (digit >= 'a' && digit <= 'f') value = value * 16 + (unsigned long)(digit - 'a' + 10);
+        else if (digit >= 'A' && digit <= 'F') value = value * 16 + (unsigned long)(digit - 'A' + 10);
+        else return BYL_PE_UNEXPECTED_CHARACTER;
+    }
+    *out = value;
+    return 0;
+}
+
+static void byl_buf_utf8(byl_buf *b, unsigned long cp) {
+    if (cp < 0x80) byl_buf_push(b, (int)cp);
+    else if (cp < 0x800) { byl_buf_push(b, (int)(0xC0 | (cp >> 6))); byl_buf_push(b, (int)(0x80 | (cp & 0x3F))); }
+    else if (cp < 0x10000) {
+        byl_buf_push(b, (int)(0xE0 | (cp >> 12))); byl_buf_push(b, (int)(0x80 | ((cp >> 6) & 0x3F)));
+        byl_buf_push(b, (int)(0x80 | (cp & 0x3F)));
+    } else {
+        byl_buf_push(b, (int)(0xF0 | (cp >> 18))); byl_buf_push(b, (int)(0x80 | ((cp >> 12) & 0x3F)));
+        byl_buf_push(b, (int)(0x80 | ((cp >> 6) & 0x3F))); byl_buf_push(b, (int)(0x80 | (cp & 0x3F)));
+    }
+}
+
+/* upstream's decode_hex_code_point: `\xHH`, `\uHHHH` (a pair of them for the code points past U+FFFF), `\UHHHHHHHH` */
+static int byl_decode_hex_code_point(byl_parser *p, int count, byl_buf *text) {
+    unsigned long cp = 0, low = 0;
+    int e = byl_read_hex_digits(p, count, &cp);
+    if (e) return e;
+    if (cp > 0x10FFFF) return BYL_PE_UNEXPECTED_CHARACTER;
+    if (cp >= 0xD800 && cp <= 0xDFFF) {
+        if (count != 4 || cp > 0xDBFF || byl_peek(p, 1) != 0x5C || byl_peek(p, 2) != 0x75) return BYL_PE_UNEXPECTED_CHARACTER;
+        byl_inc(p, 2);
+        e = byl_read_hex_digits(p, 4, &low);
+        if (e) return e;
+        if (low < 0xDC00 || low > 0xDFFF) return BYL_PE_UNEXPECTED_CHARACTER;
+        cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+    }
+    byl_buf_utf8(text, cp);
+    return 0;
+}
+
+/* a line end inside a quoted scalar, and what is common to both quotes before and after it */
+static int byl_quoted_line_end(byl_parser *p, byl_buf *text, int escaped) {
+    long lines, i;
+    byl_newline(p);
+    byl_inc(p, 1);
+    lines = byl_fold_lines(p);
+    if (escaped) {
+        if (p->has_block_indent && p->line_indent <= p->block_indent) return BYL_PE_UNEXPECTED_CHARACTER;
+        for (i = 0; i < lines; i = i + 1) byl_buf_push(text, '\n');
+        byl_skip_s_white(p);
+        return 0;
+    }
+    if (lines == 0) byl_buf_push(text, ' ');
+    else for (i = 0; i < lines; i = i + 1) byl_buf_push(text, '\n');
+    if (p->has_block_indent && p->line_indent <= p->block_indent) return BYL_PE_UNEXPECTED_CHARACTER;
+    return 0;
+}
+
+/* upstream's scan_single_quoted_scalar (QUOTE 0x27) and scan_double_quoted_scalar (QUOTE 0x22); the
+   parser stands after the opening quote */
+static int byl_scan_quoted_scalar(byl_parser *p, int quote) {
+    long start = p->pos, scalar_line = p->line, scalar_indent = p->line_indent;
+    byl_buf text;
+    int e = 0;
+    memset(&text, 0, sizeof text);
+    for (;;) {
+        int ch = byl_next(p);
+        if (text.oom) { e = BYL_PE_OUT_OF_MEMORY; break; }
+        if (ch == 0) { e = BYL_PE_UNEXPECTED_CHARACTER; break; }
+        if (ch == 0x2E || ch == 0x2D) {
+            if (byl_is_at_line_start(p) && byl_remain_starts_with(p, ch == 0x2E ? "..." : "---") &&
+                byl_is_s_white_or_b_char_at(p, 3)) {
+                e = ch == 0x2E ? BYL_PE_UNEXPECTED_DOCUMENT_END : BYL_PE_UNEXPECTED_DOCUMENT_START;
+                break;
+            }
+            byl_buf_push(&text, ch);
+            byl_inc(p, 1);
+        } else if (ch == 0x0D || ch == 0x0A) {
+            e = byl_quoted_line_end(p, &text, 0);
+            if (e) break;
+        } else if (ch == 0x20 || ch == 0x09) {
+            long off = p->pos;
+            byl_inc(p, 1);
+            byl_skip_s_white(p);
+            if (!byl_at_b_char(p)) byl_buf_add(&text, (const char *)p->in + off, p->pos - off);
+        } else if (ch == quote) {
+            byl_inc(p, 1);
+            if (quote == 0x27 && byl_next(p) == 0x27) {
+                byl_buf_push(&text, 0x27);
+                byl_inc(p, 1);
+                continue;
+            }
+            return byl_token_string(p, &text, start, scalar_indent, scalar_line, BYL_STYLE_QUOTED, 0);
+        } else if (ch == 0x5C && quote == 0x22) {
+            int esc;
+            byl_inc(p, 1);
+            esc = byl_next(p);
+            if (esc == 0x0D || esc == 0x0A) {
+                e = byl_quoted_line_end(p, &text, 1);
+                if (e) break;
+                continue;
+            }
+            switch (esc) {
+            case 0x20: byl_buf_push(&text, ' '); break;
+            case 0x09: byl_buf_push(&text, '\t'); break;
+            case 0x30: byl_buf_push(&text, 0); break;
+            case 0x61: byl_buf_push(&text, 0x07); break;
+            case 0x62: byl_buf_push(&text, 0x08); break;
+            case 0x74: byl_buf_push(&text, '\t'); break;
+            case 0x6E: byl_buf_push(&text, '\n'); break;
+            case 0x76: byl_buf_push(&text, 0x0B); break;
+            case 0x66: byl_buf_push(&text, 0x0C); break;
+            case 0x72: byl_buf_push(&text, 0x0D); break;
+            case 0x65: byl_buf_push(&text, 0x1B); break;
+            case 0x22: byl_buf_push(&text, '"'); break;
+            case 0x2F: byl_buf_push(&text, '/'); break;
+            case 0x5C: byl_buf_push(&text, '\\'); break;
+            case 0x4E: byl_buf_add(&text, "\xC2\x85", 2); break;
+            case 0x5F: byl_buf_add(&text, "\xC2\xA0", 2); break;
+            case 0x4C: byl_buf_add(&text, "\xE2\x80\xA8", 3); break;
+            case 0x50: byl_buf_add(&text, "\xE2\x80\xA9", 3); break;
+            case 0x78: e = byl_decode_hex_code_point(p, 2, &text); break;
+            case 0x75: e = byl_decode_hex_code_point(p, 4, &text); break;
+            case 0x55: e = byl_decode_hex_code_point(p, 8, &text); break;
+            default: e = BYL_PE_UNEXPECTED_CHARACTER; break;
+            }
+            if (e) break;
+            byl_inc(p, 1);
+        } else {
+            long off;
+            byl_buf_push(&text, ch);
+            byl_inc(p, 1);
+            off = p->pos;
+            if (quote == 0x27) byl_skip_quoted_text(p, 0x27, 0x27);
+            else byl_skip_quoted_text(p, 0x22, 0x5C);
+            if (p->pos != off) byl_buf_add(&text, (const char *)p->in + off, p->pos - off);
+        }
+    }
+    free(text.p);
+    return e;
+}
+/* ---- tags, directives ---- */
+
+static int byl_try_skip_char(byl_parser *p, int ch) {
+    if (!byl_is_char(p, ch)) return BYL_PE_UNEXPECTED_CHARACTER;
+    byl_inc(p, 1);
+    return 0;
+}
+
+static int byl_try_skip_s_white(byl_parser *p) {
+    if (!byl_at_s_white(p, 0)) return BYL_PE_UNEXPECTED_CHARACTER;
+    byl_skip_s_white(p);
+    return 0;
+}
+
+static int byl_try_skip_ns_dec_digits(byl_parser *p) {
+    if (!(p->pos < p->n && byl_is_ns_dec_digit(p->in[p->pos]))) return BYL_PE_UNEXPECTED_CHARACTER;
+    while (p->pos < p->n && byl_is_ns_dec_digit(p->in[p->pos])) byl_inc(p, 1);
+    return 0;
+}
+
+static int byl_try_skip_ns_word_chars(byl_parser *p) {
+    if (!(p->pos < p->n && byl_is_ns_word_char(p->in[p->pos]))) return BYL_PE_UNEXPECTED_CHARACTER;
+    while (p->pos < p->n && byl_is_ns_word_char(p->in[p->pos])) byl_inc(p, 1);
+    return 0;
+}
+
+static void byl_skip_ns_chars(byl_parser *p) {
+    while (byl_at_ns_char(p)) byl_inc(p, 1);
+}
+
+static int byl_tag_char_here(const byl_parser *p) {
+    return byl_ns_tag_char_len(p->in + p->pos, p->n - p->pos);
+}
+
+static void byl_skip_ns_tag_chars(byl_parser *p) {
+    int len;
+    while ((len = byl_tag_char_here(p)) != 0) byl_inc(p, len);
+}
+
+static int byl_try_skip_ns_tag_chars(byl_parser *p) {
+    int len = byl_tag_char_here(p);
+    if (len == 0) return BYL_PE_UNEXPECTED_CHARACTER;
+    byl_inc(p, len);
+    byl_skip_ns_tag_chars(p);
+    return 0;
+}
+
+static void byl_skip_ns_uri_chars(byl_parser *p) {
+    while (byl_ns_uri_char(p->in + p->pos, p->n - p->pos)) byl_inc(p, 1);
+}
+
+static int byl_try_skip_ns_anchor_chars(byl_parser *p) {
+    if (!(p->pos < p->n && byl_is_ns_anchor_char(p->in[p->pos]))) return BYL_PE_UNEXPECTED_CHARACTER;
+    byl_inc(p, 1);
+    while (p->pos < p->n && byl_is_ns_anchor_char(p->in[p->pos])) byl_inc(p, 1);
+    return 0;
+}
+
+/* a comment to the end of its line, with the parser at the `#` */
+static int byl_skip_comment(byl_parser *p) {
+    byl_inc(p, 1);
+    while (!byl_is_eof(p) && !byl_at_b_char(p)) {
+        if (byl_next(p) == 0) return BYL_PE_UNEXPECTED_CHARACTER;
+        byl_inc(p, 1);
+    }
+    return 0;
+}
+
+static int byl_try_skip_to_new_line(byl_parser *p) {
+    int whitespace = 0, e;
+    if (byl_at_s_white(p, 0)) { whitespace = 1; byl_skip_s_white(p); }
+    if (byl_is_char(p, '#')) {
+        if (!whitespace) return BYL_PE_UNEXPECTED_CHARACTER;
+        e = byl_skip_comment(p);
+        if (e) return e;
+    }
+    if (p->pos < p->n && !byl_is_char(p, '\n') && !byl_is_char(p, '\r')) return BYL_PE_UNEXPECTED_CHARACTER;
+    return 0;
+}
+
+static int byl_parse_directive_tag_prefix(byl_parser *p) {
+    int len;
+    if (byl_is_char(p, '!')) { byl_inc(p, 1); byl_skip_ns_uri_chars(p); return 0; }
+    len = byl_tag_char_here(p);
+    if (len != 0) { byl_inc(p, len); byl_skip_ns_uri_chars(p); return 0; }
+    return BYL_PE_INVALID_DIRECTIVE;
+}
+
+/* upstream's parse_directive; *YAML is set for a `%YAML` directive */
+static int byl_parse_directive(byl_parser *p, int *yaml) {
+    int e;
+    static char byl_handle[1];
+    *yaml = 0;
+    if (p->token.indent != 0) return BYL_PE_INVALID_DIRECTIVE;
+    if (byl_remain_starts_with(p, "YAML") && byl_at_s_white(p, 4)) {
+        byl_inc(p, 4);
+        e = byl_try_skip_s_white(p);
+        if (!e) e = byl_try_skip_ns_dec_digits(p);
+        if (!e) e = byl_try_skip_char(p, '.');
+        if (!e) e = byl_try_skip_ns_dec_digits(p);
+        if (!e) e = byl_try_skip_to_new_line(p);
+        *yaml = 1;
+        return e;
+    }
+    if (byl_remain_starts_with(p, "TAG") && byl_at_s_white(p, 3)) {
+        long off;
+        byl_inc(p, 3);
+        e = byl_try_skip_s_white(p);
+        if (!e) e = byl_try_skip_char(p, '!');
+        if (e) return e;
+        if (byl_at_s_white(p, 0)) {
+            byl_skip_s_white(p);
+            e = byl_parse_directive_tag_prefix(p);
+            if (!e) e = byl_try_skip_to_new_line(p);
+            return e;
+        }
+        if (byl_is_char(p, '!')) {
+            byl_inc(p, 1);
+            e = byl_try_skip_s_white(p);
+            if (!e) e = byl_parse_directive_tag_prefix(p);
+            if (!e) e = byl_try_skip_to_new_line(p);
+            return e;
+        }
+        off = p->pos;
+        e = byl_try_skip_ns_word_chars(p);
+        if (e) return e;
+        {
+            long end = p->pos;
+            e = byl_try_skip_char(p, '!');
+            if (!e) e = byl_try_skip_s_white(p);
+            if (e) return e;
+            if (mm_map_set(p->tag_handles, (const char *)p->in + off, end - off, byl_handle, 0) != 0) return BYL_PE_OUT_OF_MEMORY;
+        }
+        e = byl_parse_directive_tag_prefix(p);
+        if (!e) e = byl_try_skip_to_new_line(p);
+        return e;
+    }
+    if (!byl_at_ns_char(p)) return BYL_PE_UNEXPECTED_CHARACTER;
+    byl_skip_ns_chars(p);
+    byl_skip_s_white(p);
+    while (byl_at_ns_char(p)) { byl_skip_ns_chars(p); byl_skip_s_white(p); }
+    return byl_try_skip_to_new_line(p);
+}
+
+static int byl_range_is(const byl_parser *p, long off, long end, const char *lit) {
+    long n = (long)strlen(lit);
+    return end - off == n && memcmp(p->in + off, lit, (size_t)n) == 0;
+}
+
+static byl_tag byl_shorthand_to_tag(const byl_parser *p, long off, long end) {
+    byl_tag t;
+    t.off = off; t.end = end;
+    if (byl_range_is(p, off, end, "bool")) t.kind = BYL_TAG_BOOL;
+    else if (byl_range_is(p, off, end, "int")) t.kind = BYL_TAG_INT;
+    else if (byl_range_is(p, off, end, "float")) t.kind = BYL_TAG_FLOAT;
+    else if (byl_range_is(p, off, end, "null")) t.kind = BYL_TAG_NULL;
+    else if (byl_range_is(p, off, end, "str")) t.kind = BYL_TAG_STR;
+    else t.kind = BYL_TAG_UNKNOWN;
+    return t;
+}
+
+static void byl_token_tag_at(byl_parser *p, long start, byl_tag tag) {
+    byl_token_at(p, BYL_T_TAG, start);
+    p->token.tag = tag;
+}
+
+/* upstream's scan_tag_property, with the parser at the `!` */
+static int byl_scan_tag_property(byl_parser *p) {
+    long start = p->pos, off;
+    byl_tag tag = byl_no_tag();
+    int ch, e, len;
+    byl_inc(p, 1);
+    ch = byl_next(p);
+    if (ch == 0 || ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D) {
+        tag.kind = BYL_TAG_NON_SPECIFIC;
+        byl_token_tag_at(p, start, tag);
+        return 0;
+    }
+    if (ch == 0x3C) {
+        byl_inc(p, 1);
+        if (byl_next(p) == 0x21) {
+            byl_inc(p, 1);
+            off = p->pos;
+            byl_skip_ns_uri_chars(p);
+        } else if ((len = byl_tag_char_here(p)) != 0) {
+            off = p->pos;
+            byl_inc(p, len);
+            byl_skip_ns_uri_chars(p);
+        } else return BYL_PE_UNEXPECTED_CHARACTER;
+        tag.kind = BYL_TAG_VERBATIM; tag.off = off; tag.end = p->pos;
+        e = byl_try_skip_char(p, '>');
+        if (e) return e;
+        byl_token_tag_at(p, start, tag);
+        return 0;
+    }
+    if (ch == 0x21) {
+        byl_inc(p, 1);
+        off = p->pos;
+        e = byl_try_skip_ns_tag_chars(p);
+        if (e) return e;
+        ch = byl_next(p);
+        if (ch == 0 || ch == 0x20 || ch == 0x09 || ch == 0x0D || ch == 0x0A) {
+        } else if (byl_is_c_flow_indicator(ch)) {
+            if (!byl_in_flow(p)) return BYL_PE_UNEXPECTED_CHARACTER;
+        } else return BYL_PE_UNEXPECTED_CHARACTER;
+        byl_token_tag_at(p, start, byl_shorthand_to_tag(p, off, p->pos));
+        return 0;
+    }
+    off = p->pos;
+    e = byl_try_skip_ns_word_chars(p);
+    if (e) return e;
+    if (byl_next(p) == 0x21) {
+        void *v = 0;
+        long hend = p->pos;
+        byl_inc(p, 1);
+        if (mm_map_get(p->tag_handles, (const char *)p->in + off, hend - off, &v) != 1) {
+            p->pos = off;
+            return BYL_PE_UNRESOLVED_TAG_HANDLE;
+        }
+        off = p->pos;
+        e = byl_try_skip_ns_tag_chars(p);
+        if (e) return e;
+        tag.kind = BYL_TAG_UNKNOWN; tag.off = off; tag.end = p->pos;
+        byl_token_tag_at(p, start, tag);
+        return 0;
+    }
+    byl_skip_ns_tag_chars(p);
+    byl_token_tag_at(p, start, byl_shorthand_to_tag(p, off, p->pos));
+    return 0;
+}
+
+/* ---- the tokenizer ---- */
+
+static int byl_is_end_or_white(int ch) {
+    return ch == 0 || ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D;
+}
+
+/* upstream's scan: the next token goes into p->token */
+static int byl_scan(byl_parser *p, byl_scanopt opts) {
+    int count_indentation = opts.first_scan || opts.has_api;
+    int in_indent_position = count_indentation;
+    int has_api = opts.has_api, e;
+    long api = opts.api, previous_token_line = p->token.line;
+    if (in_indent_position) p->tab_after_indent = 0;
+    for (;;) {
+        int ch = byl_next(p), nx;
+        long start = p->pos;
+        if (ch == 0) {
+            if (!byl_is_eof(p)) return BYL_PE_UNEXPECTED_CHARACTER;
+            byl_token_at(p, BYL_T_EOF, start);
+            break;
+        }
+        if (ch == 0x2D) {
+            if (byl_at_document_marker(p, "---")) {
+                byl_inc(p, 3);
+                byl_token_at(p, BYL_T_DOCUMENT_START, start);
+                break;
+            }
+            nx = byl_peek(p, 1);
+            if (byl_is_end_or_white(nx)) {
+                byl_inc(p, 1);
+                if (byl_in_flow(p)) { p->token.start = start; return BYL_PE_UNEXPECTED_TOKEN; }
+                byl_token_at(p, BYL_T_SEQUENCE_ENTRY, start);
+                break;
+            }
+            if (byl_is_c_flow_indicator(nx) && byl_in_flow(p)) {
+                byl_inc(p, 1);
+                byl_token_at(p, BYL_T_SEQUENCE_ENTRY, start);
+                return BYL_PE_UNEXPECTED_TOKEN;
+            }
+            e = byl_scan_plain_scalar(p, opts);
+            if (e) return e;
+            break;
+        }
+        if (ch == 0x2E) {
+            if (byl_at_document_marker(p, "...")) {
+                byl_inc(p, 3);
+                byl_token_at(p, BYL_T_DOCUMENT_END, start);
+                break;
+            }
+            e = byl_scan_plain_scalar(p, opts);
+            if (e) return e;
+            break;
+        }
+        if (ch == 0x3F || ch == 0x3A) {
+            int kind = ch == 0x3F ? BYL_T_MAPPING_KEY : BYL_T_MAPPING_VALUE;
+            nx = byl_peek(p, 1);
+            if (byl_is_end_or_white(nx) || (byl_is_c_flow_indicator(nx) && byl_in_flow(p)) ||
+                (ch == 0x3A && !byl_is_c_flow_indicator(nx) && p->context == BYL_FLOW_KEY)) {
+                byl_inc(p, 1);
+                byl_token_at(p, kind, start);
+                break;
+            }
+            e = byl_scan_plain_scalar(p, opts);
+            if (e) return e;
+            break;
+        }
+        if (ch == 0x2C) {
+            if (byl_in_flow(p)) {
+                byl_inc(p, 1);
+                byl_token_at(p, BYL_T_COLLECT_ENTRY, start);
+                break;
+            }
+            e = byl_scan_plain_scalar(p, opts);
+            if (e) return e;
+            break;
+        }
+        if (ch == 0x5B || ch == 0x5D || ch == 0x7B || ch == 0x7D) {
+            byl_inc(p, 1);
+            byl_token_at(p, ch == 0x5B ? BYL_T_SEQUENCE_START : ch == 0x5D ? BYL_T_SEQUENCE_END :
+                            ch == 0x7B ? BYL_T_MAPPING_START : BYL_T_MAPPING_END, start);
+            break;
+        }
+        if (ch == 0x23) {
+            if (!byl_is_at_line_start(p)) {
+                int before = p->in[start - 1];
+                if (!(before == 0x20 || before == 0x09 || before == 0x0A || before == 0x0D)) return BYL_PE_UNEXPECTED_CHARACTER;
+            }
+            e = byl_skip_comment(p);
+            if (e) return e;
+            continue;
+        }
+        if (ch == 0x26 || ch == 0x2A) {
+            long off, end, indent, line;
+            byl_inc(p, 1);
+            off = p->pos;
+            e = byl_try_skip_ns_anchor_chars(p);
+            if (e) return e;
+            end = p->pos; indent = p->line_indent; line = p->line;
+            nx = byl_next(p);
+            if (!(byl_is_end_or_white(nx) || (byl_is_c_flow_indicator(nx) && byl_in_flow(p)))) return BYL_PE_UNEXPECTED_CHARACTER;
+            byl_token_at(p, ch == 0x26 ? BYL_T_ANCHOR : BYL_T_ALIAS, start);
+            p->token.indent = indent; p->token.line = line;
+            p->token.off = off; p->token.end = end;
+            break;
+        }
+        if (ch == 0x21) {
+            e = byl_scan_tag_property(p);
+            if (e) return e;
+            break;
+        }
+        if (ch == 0x7C || ch == 0x3E) {
+            long indicator_indent = p->line_indent;
+            if (byl_in_flow(p)) { p->token.start = start; return BYL_PE_UNEXPECTED_TOKEN; }
+            byl_inc(p, 1);
+            e = byl_scan_block_scalar(p, ch == 0x3E);
+            if (e) return e;
+            p->token.indent = indicator_indent;
+            break;
+        }
+        if (ch == 0x27 || ch == 0x22) {
+            byl_inc(p, 1);
+            e = byl_scan_quoted_scalar(p, ch);
+            if (e) return e;
+            break;
+        }
+        if (ch == 0x25) {
+            byl_inc(p, 1);
+            byl_token_at(p, BYL_T_DIRECTIVE, start);
+            break;
+        }
+        if (ch == 0x40 || ch == 0x60) {
+            byl_inc(p, 1);
+            byl_token_at(p, BYL_T_RESERVED, start);
+            return BYL_PE_UNEXPECTED_TOKEN;
+        }
+        if (ch == 0x0D || ch == 0x0A) {
+            if (ch == 0x0D && byl_peek(p, 1) == 0x0A) byl_inc(p, 1);
+            count_indentation = 1;
+            in_indent_position = 1;
+            has_api = 0;
+            byl_newline(p);
+            byl_inc(p, 1);
+            continue;
+        }
+        if (ch == 0x20) {
+            long total = 1;
+            byl_inc(p, 1);
+            while (byl_next(p) == 0x20) { byl_inc(p, 1); total = total + 1; }
+            if (count_indentation) p->line_indent = total + (has_api ? api : 0);
+            count_indentation = 0;
+            continue;
+        }
+        if (ch == 0x09) {
+            if (count_indentation && !has_api && p->context == BYL_BLOCK_IN) return BYL_PE_TAB_INDENTATION;
+            if (in_indent_position) { p->tab_after_indent = 1; has_api = 0; }
+            count_indentation = 0;
+            byl_inc(p, 1);
+            continue;
+        }
+        e = byl_scan_plain_scalar(p, opts);
+        if (e) return e;
+        break;
+    }
+    if (byl_in_flow(p) && p->has_block_indent && !opts.outside_context && p->token.line != previous_token_line &&
+        p->token.indent <= p->block_indent && p->token.kind != BYL_T_SEQUENCE_END && p->token.kind != BYL_T_MAPPING_END)
+        return BYL_PE_UNEXPECTED_TOKEN;
+    return 0;
+}
+
+/* ---- documents ---- */
+
+static int byl_parse_document(byl_parser *p, byl_node **root) {
+    int has_directives = 0, has_yaml_directive = 0, e, yaml;
+    mm_map_free(p->anchors); p->anchors = 0;
+    mm_map_free(p->tag_handles); p->tag_handles = 0;
+    if (mm_map_new(&p->anchors) != 0) return BYL_PE_OUT_OF_MEMORY;
+    if (mm_map_new(&p->tag_handles) != 0) return BYL_PE_OUT_OF_MEMORY;
+    p->has_cyclic_alias = 0;
+    while (p->token.kind == BYL_T_DIRECTIVE) {
+        e = byl_parse_directive(p, &yaml);
+        if (e) return e;
+        if (yaml) {
+            if (has_yaml_directive) return BYL_PE_MULTIPLE_YAML_DIRECTIVES;
+            has_yaml_directive = 1;
+        }
+        has_directives = 1;
+        e = byl_scan(p, byl_scan_default());
+        if (e) return e;
+    }
+    p->has_doc_start_line = 0;
+    if (p->token.kind == BYL_T_DOCUMENT_START) {
+        p->has_doc_start_line = 1; p->doc_start_line = p->token.line;
+        e = byl_scan(p, byl_scan_default());
+        if (e) return e;
+    } else if (has_directives) return BYL_PE_UNEXPECTED_TOKEN;
+    e = byl_parse_node(p, byl_node_default(), root);
+    if (e) return e;
+    if (p->token.kind == BYL_T_EOF || p->token.kind == BYL_T_DOCUMENT_START) return 0;
+    if (p->token.kind == BYL_T_DOCUMENT_END) {
+        long document_end_line = p->token.line;
+        e = byl_scan(p, byl_scan_default());
+        if (e) return e;
+        while (p->token.kind == BYL_T_DOCUMENT_END) {
+            document_end_line = p->token.line;
+            e = byl_scan(p, byl_scan_default());
+            if (e) return e;
+        }
+        if (p->token.line == document_end_line && p->token.kind != BYL_T_EOF) return BYL_PE_UNEXPECTED_TOKEN;
+        return 0;
+    }
+    return BYL_PE_UNEXPECTED_TOKEN;
+}
+
+static const char *byl_message(int kind) {
+    switch (kind) {
+    case BYL_PE_UNEXPECTED_EOF: return "Unexpected EOF";
+    case BYL_PE_UNEXPECTED_TOKEN: return "Unexpected token";
+    case BYL_PE_UNEXPECTED_CHARACTER: return "Unexpected character";
+    case BYL_PE_TAB_INDENTATION: return "Tab characters cannot be used as indentation";
+    case BYL_PE_INVALID_DIRECTIVE: return "Invalid directive";
+    case BYL_PE_UNRESOLVED_TAG_HANDLE: return "Unresolved tag handle";
+    case BYL_PE_UNRESOLVED_ALIAS: return "Unresolved alias";
+    case BYL_PE_MULTILINE_IMPLICIT_KEY: return "Multiline implicit key";
+    case BYL_PE_MULTIPLE_ANCHORS: return "Multiple anchors";
+    case BYL_PE_MULTIPLE_TAGS: return "Multiple tags";
+    case BYL_PE_UNEXPECTED_DOCUMENT_START: return "Unexpected document start";
+    case BYL_PE_UNEXPECTED_DOCUMENT_END: return "Unexpected document end";
+    case BYL_PE_MULTIPLE_YAML_DIRECTIVES: return "Multiple YAML directives";
+    case BYL_PE_EXCESSIVE_ALIASING: return "Excessive aliasing";
+    case BYL_PE_CYCLIC_ALIAS: return "Cyclic aliases are only supported by Bun.YAML.parse";
+    case BYL_PE_CYCLIC_MERGE: return "Merge key cannot reference an enclosing node";
+    case BYL_PE_OUT_OF_MEMORY: return "out of memory";
+    case BYL_PE_STACK_OVERFLOW: return "stack overflow";
+    }
+    return "syntax error";
+}
+
+/* ---- the interface ---- */
+
+void byl_init(byl_doc *d) {
+    memset(d, 0, sizeof *d);
+}
+
+void byl_free(byl_doc *d) {
+    byl_chunk *c = d->chunks;
+    int cyclic = d->cyclic;
+    while (c) { byl_chunk *nx = c->next; free(c); c = nx; }
+    memset(d, 0, sizeof *d);
+    d->cyclic = cyclic;
+}
+
+/* Reads the YAML stream SRC (N bytes).  BYL_OK: d->root is the document, null for none, an array of
+   them for several.  Else d->err is BYL_E_SYNTAX (d->kind, d->msg, d->err_pos), BYL_E_MEMORY or
+   BYL_E_DEPTH.  The nodes live until byl_free; nodes that an alias names are shared, and with
+   d->cyclic set a collection can contain itself. */
+int byl_parse(byl_doc *d, const char *src, long n) {
+    byl_parser p;
+    byl_list docs;
+    byl_scanopt first;
+    int e, started = 0;
+    long i;
+    {
+        int cyclic = d->cyclic;
+        byl_free(d);
+        d->cyclic = cyclic;
+    }
+    memset(&p, 0, sizeof p);
+    memset(&docs, 0, sizeof docs);
+    p.d = d;
+    p.in = (const unsigned char *)src; p.n = n;
+    if (n >= 3 && p.in[0] == 0xEF && p.in[1] == 0xBB && p.in[2] == 0xBF) p.pos = 3;
+    p.line_start_pos = p.pos;
+    p.line = 1;
+    p.token.line = 1;
+    p.context = BYL_BLOCK_OUT;
+    p.least_stack_left = BYL_MAX_DEPTH + 1;
+    p.merge_props_budget = BYL_MAX_MERGED_PROPERTIES;
+    p.alias_expansion_budget = BYL_MAX_ALIAS_EXPANSION;
+    first = byl_scan_default();
+    first.first_scan = 1;
+    e = byl_scan(&p, first);
+    while (!e && (!started || p.token.kind != BYL_T_EOF)) {
+        byl_node *root = 0;
+        started = 1;
+        e = byl_parse_document(&p, &root);
+        if (!e) e = byl_list_push(&p, &docs, root);
+    }
+    if (!e) {
+        if (docs.n == 0) { if (byl_null_at(&p, 0, &d->root)) e = BYL_PE_OUT_OF_MEMORY; }
+        else if (docs.n == 1) d->root = docs.items[0];
+        else {
+            d->root = byl_new(&p, BYL_ARRAY, 0);
+            if (!d->root) e = BYL_PE_OUT_OF_MEMORY;
+            else { d->root->items = docs.items; d->root->n = docs.n; }
+        }
+    }
+    if (e) {
+        long pos = p.token.start;
+        if (e == BYL_PE_UNEXPECTED_CHARACTER) {
+            pos = p.pos;
+            if (p.pos >= p.n) e = BYL_PE_UNEXPECTED_EOF;
+        } else if (e == BYL_PE_UNRESOLVED_TAG_HANDLE || e == BYL_PE_UNEXPECTED_DOCUMENT_START || e == BYL_PE_UNEXPECTED_DOCUMENT_END)
+            pos = p.pos;
+        d->root = 0;
+        d->kind = e;
+        d->err_pos = pos;
+        d->msg = byl_message(e);
+        d->err = e == BYL_PE_OUT_OF_MEMORY ? BYL_E_MEMORY : e == BYL_PE_STACK_OVERFLOW ? BYL_E_DEPTH : BYL_E_SYNTAX;
+    }
+    for (i = 0; i < p.maps_n; i = i + 1) mm_map_free(p.maps[i]);
+    free(p.maps);
+    free(p.open);
+    free(p.ws);
+    if (p.anchors) mm_map_free(p.anchors);
+    if (p.tag_handles) mm_map_free(p.tag_handles);
+    return d->err;
+}
+
+const char *byl_error_text(const byl_doc *d) {
+    return d->msg ? d->msg : "";
+}
+
+/* ---- a document as JavaScript sees it ---- */
+
+/* What Bun.YAML.parse makes of the tree (src/runtime/api/YAMLObject.rs, parse and
+   ParserCtx::to_js).  Every sequence and mapping becomes one array or object however many
+   aliases name it.  A mapping becomes an object, so its keys become texts (ToString), a key
+   that comes again replaces the value of the first, and the keys that are array indexes come
+   first, in number order.  A key that is a sequence or a mapping, and every key after it in
+   its mapping, waits until all the arrays and objects are made, and then the waiting ones are
+   defined in the order they were met: the text of such a key is what its array or object
+   holds by then.  An object that holds a property "toString" has no text: that is the error
+   BYL_E_KEY, upstream a TypeError "No default value". */
+#define BYL_E_KEY 4
+#define BYL_JS_MAX_DEPTH 1000
+
+typedef struct { long first; long last; long count; } byl_jsobj;
+typedef struct { long ko; long kn; byl_node *val; long next; } byl_jsprop;
+typedef struct { long obj; byl_node *key; byl_node *val; } byl_jspend;
+
+typedef struct {
+    int seen;            /* node -> 1 (array) or its number in OBJS + 2 */
+    int index;           /* number of the object and key text -> number in PROPS + 1 */
+    int ids;             /* node -> the number it was written under */
+    byl_jsobj *objs; long nobjs; long capobjs;
+    byl_jsprop *props; long nprops; long capprops;
+    byl_jspend *pend; long npend; long cappend;
+    byl_buf keys;        /* the key texts */
+    byl_buf tmp;
+    byl_buf mk;
+    long next_id;
+    int err;
+    int expand;
+    byl_buf *out;
+} byl_js;
+
+static int byl_js_room(byl_js *js, void **p, long *cap, long n, long size) {
+    void *q;
+    long c;
+    if (n < *cap) return 1;
+    c = *cap * 2 + 16;
+    q = malloc((size_t)(c * size));
+    if (!q) { js->err = BYL_E_MEMORY; return 0; }
+    if (*cap > 0) memcpy(q, *p, (size_t)(*cap * size));
+    free(*p);
+    *p = q;
+    *cap = c;
+    return 1;
+}
+
+static void byl_js_number(double v, byl_buf *out, int as_key) {
+    char num[40];
+    if (v != v) byl_buf_str(out, "NaN");
+    else if (v > 1.7976931348623157e308) byl_buf_str(out, "Infinity");
+    else if (v < -1.7976931348623157e308) byl_buf_str(out, "-Infinity");
+    else if (v == 0 && 1.0 / v < 0) byl_buf_str(out, as_key ? "0" : "-0");
+    else byl_buf_add(out, num, bjs_number_text(v, num));
+}
+
+/* The text as the JavaScript string it becomes, in UTF-8.  Bytes that are not UTF-8 become
+   U+FFFD the way the WHATWG decoder has it: one for the longest start of a character that
+   could still have been one, where the JSON reader's texts have one a byte.  As there, the
+   three bytes of a surrogate stay and are that surrogate, and two that make a pair become
+   the character. */
+static void byl_js_string(const char *s, long n, byl_buf *out) {
+    long i = 0;
+    long k;
+    long need;
+    int c;
+    int lo;
+    int hi;
+    while (i < n && !out->oom) {
+        c = (int)(unsigned char)s[i];
+        if (c < 0x80) { byl_buf_push(out, c); i = i + 1; continue; }
+        if (c == 0xED && i + 2 < n && (int)(unsigned char)s[i + 1] >= 0xA0 && (int)(unsigned char)s[i + 1] <= 0xBF
+            && (int)(unsigned char)s[i + 2] >= 0x80 && (int)(unsigned char)s[i + 2] <= 0xBF) {
+            long hs = 0xD000 + (((long)(unsigned char)s[i + 1] & 0x3F) << 6) + ((long)(unsigned char)s[i + 2] & 0x3F);
+            if (hs < 0xDC00 && i + 5 < n && (int)(unsigned char)s[i + 3] == 0xED && (int)(unsigned char)s[i + 4] >= 0xB0 && (int)(unsigned char)s[i + 4] <= 0xBF
+                && (int)(unsigned char)s[i + 5] >= 0x80 && (int)(unsigned char)s[i + 5] <= 0xBF) {
+                long ls = 0xD000 + (((long)(unsigned char)s[i + 4] & 0x3F) << 6) + ((long)(unsigned char)s[i + 5] & 0x3F);
+                byl_buf_utf8(out, (unsigned long)(0x10000 + ((hs - 0xD800) << 10) + (ls - 0xDC00)));
+                i = i + 6;
+            } else {
+                byl_buf_add(out, s + i, 3);
+                i = i + 3;
+            }
+            continue;
+        }
+        lo = 0x80; hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) need = 1;
+        else if (c >= 0xE0 && c <= 0xEF) { need = 2; if (c == 0xE0) lo = 0xA0; if (c == 0xED) hi = 0x9F; }
+        else if (c >= 0xF0 && c <= 0xF4) { need = 3; if (c == 0xF0) lo = 0x90; if (c == 0xF4) hi = 0x8F; }
+        else need = 0;
+        k = 1;
+        while (need > 0 && k <= need && i + k < n && (int)(unsigned char)s[i + k] >= lo && (int)(unsigned char)s[i + k] <= hi) {
+            k = k + 1;
+            lo = 0x80; hi = 0xBF;
+        }
+        if (need > 0 && k == need + 1) byl_buf_add(out, s + i, k);
+        else byl_buf_add(out, "\xef\xbf\xbd", 3);
+        i = i + k;
+    }
+}
+
+/* A JavaScript string, as byl_js_string left it, the way JSON.stringify writes it. */
+static void byl_js_quote(const char *s, long n, byl_buf *out) {
+    long i = 0;
+    int c;
+    char u[8];
+    byl_buf_push(out, '"');
+    while (i < n && !out->oom) {
+        c = (int)(unsigned char)s[i];
+        if (c == '"') byl_buf_str(out, "\\\"");
+        else if (c == '\\') byl_buf_str(out, "\\\\");
+        else if (c == '\b') byl_buf_str(out, "\\b");
+        else if (c == '\f') byl_buf_str(out, "\\f");
+        else if (c == '\n') byl_buf_str(out, "\\n");
+        else if (c == '\r') byl_buf_str(out, "\\r");
+        else if (c == '\t') byl_buf_str(out, "\\t");
+        else if (c < 0x20) byl_buf_add(out, u, snprintf(u, sizeof u, "\\u%04x", c));
+        else if (c == 0xED && i + 2 < n && (int)(unsigned char)s[i + 1] >= 0xA0) {
+            byl_buf_add(out, u, snprintf(u, sizeof u, "\\u%04lx", 0xD000 + (((long)(unsigned char)s[i + 1] & 0x3F) << 6) + ((long)(unsigned char)s[i + 2] & 0x3F)));
+            i = i + 2;
+        } else byl_buf_push(out, c);
+        i = i + 1;
+    }
+    byl_buf_push(out, '"');
+}
+
+static long byl_js_object_of(byl_js *js, byl_node *nd) {
+    void *v = 0;
+    if (mm_map_get(js->seen, (const char *)&nd, (long)sizeof nd, &v) != 1) return -1;
+    return (long)((char *)v - (char *)0) - 2;
+}
+
+static long byl_js_find(byl_js *js, long obj, const char *k, long kn) {
+    void *v = 0;
+    js->mk.n = 0;
+    byl_buf_add(&js->mk, (const char *)&obj, (long)sizeof obj);
+    byl_buf_add(&js->mk, k, kn);
+    if (js->mk.oom) { js->err = BYL_E_MEMORY; return -1; }
+    if (mm_map_get(js->index, js->mk.p, js->mk.n, &v) != 1) return -1;
+    return (long)((char *)v - (char *)0) - 1;
+}
+
+/* ToString of a key, added to OUT; an array is joined with commas, and one that is being
+   joined already gives nothing */
+static void byl_js_key_text(byl_js *js, byl_node *key, byl_buf *out, int in_array, long depth) {
+    long i;
+    if (js->err) return;
+    if (key->kind == BYL_NULL) { if (!in_array) byl_buf_str(out, "null"); }
+    else if (key->kind == BYL_BOOL) byl_buf_str(out, key->flag ? "true" : "false");
+    else if (key->kind == BYL_NUMBER) byl_js_number(key->num, out, 1);
+    else if (key->kind == BYL_STRING) byl_js_string(key->str, key->len, out);
+    else if (key->kind == BYL_OBJECT) {
+        if (byl_js_find(js, byl_js_object_of(js, key), "toString", 8) >= 0) { js->err = BYL_E_KEY; return; }
+        byl_buf_str(out, "[object Object]");
+    } else {
+        if (key->flag) return;
+        if (depth > BYL_JS_MAX_DEPTH) { js->err = BYL_E_DEPTH; return; }
+        key->flag = 1;
+        for (i = 0; i < key->n && !out->oom && !js->err; i = i + 1) {
+            if (i > 0) byl_buf_push(out, ',');
+            byl_js_key_text(js, key->items[i], out, 1, depth + 1);
+        }
+        key->flag = 0;
+    }
+    if (out->oom) js->err = BYL_E_MEMORY;
+}
+
+/* defines the property KEY of object OBJ, the text of KEY being in js->tmp */
+static void byl_js_put(byl_js *js, long obj, byl_node *val) {
+    long at = byl_js_find(js, obj, js->tmp.p ? js->tmp.p : "", js->tmp.n);
+    byl_jsprop *pr;
+    if (js->err) return;
+    if (at >= 0) { js->props[at].val = val; return; }
+    if (!byl_js_room(js, (void **)&js->props, &js->capprops, js->nprops, (long)sizeof(byl_jsprop))) return;
+    at = js->nprops;
+    js->nprops = at + 1;
+    pr = &js->props[at];
+    pr->ko = js->keys.n; pr->kn = js->tmp.n; pr->val = val; pr->next = -1;
+    byl_buf_add(&js->keys, js->tmp.p ? js->tmp.p : "", js->tmp.n);
+    if (js->keys.oom || mm_map_set(js->index, js->mk.p, js->mk.n, (char *)0 + (at + 1), 0) != 0) { js->err = BYL_E_MEMORY; return; }
+    if (js->objs[obj].last < 0) js->objs[obj].first = at;
+    else js->props[js->objs[obj].last].next = at;
+    js->objs[obj].last = at;
+    js->objs[obj].count = js->objs[obj].count + 1;
+}
+
+/* makes the arrays and objects under ND; the properties that wait go to js->pend */
+static void byl_js_make(byl_js *js, byl_node *nd, long depth) {
+    void *v = 0;
+    long i;
+    long obj;
+    int waiting = 0;
+    if (js->err || (nd->kind != BYL_ARRAY && nd->kind != BYL_OBJECT)) return;
+    if (depth > BYL_JS_MAX_DEPTH) { js->err = BYL_E_DEPTH; return; }
+    if (mm_map_get(js->seen, (const char *)&nd, (long)sizeof nd, &v) == 1) return;
+    if (nd->kind == BYL_ARRAY) {
+        if (mm_map_set(js->seen, (const char *)&nd, (long)sizeof nd, (char *)0 + 1, 0) != 0) { js->err = BYL_E_MEMORY; return; }
+        for (i = 0; i < nd->n && !js->err; i = i + 1) byl_js_make(js, nd->items[i], depth + 1);
+        return;
+    }
+    if (!byl_js_room(js, (void **)&js->objs, &js->capobjs, js->nobjs, (long)sizeof(byl_jsobj))) return;
+    obj = js->nobjs;
+    js->nobjs = obj + 1;
+    js->objs[obj].first = -1; js->objs[obj].last = -1; js->objs[obj].count = 0;
+    if (mm_map_set(js->seen, (const char *)&nd, (long)sizeof nd, (char *)0 + (obj + 2), 0) != 0) { js->err = BYL_E_MEMORY; return; }
+    for (i = 0; i < nd->n; i = i + 1) {
+        byl_js_make(js, nd->keys[i], depth + 1);
+        byl_js_make(js, nd->items[i], depth + 1);
+        if (js->err) return;
+        if (nd->keys[i]->kind == BYL_ARRAY || nd->keys[i]->kind == BYL_OBJECT) waiting = 1;
+        if (waiting) {
+            if (!byl_js_room(js, (void **)&js->pend, &js->cappend, js->npend, (long)sizeof(byl_jspend))) return;
+            js->pend[js->npend].obj = obj; js->pend[js->npend].key = nd->keys[i]; js->pend[js->npend].val = nd->items[i];
+            js->npend = js->npend + 1;
+            continue;
+        }
+        js->tmp.n = 0;
+        byl_js_key_text(js, nd->keys[i], &js->tmp, 0, 0);
+        byl_js_put(js, obj, nd->items[i]);
+    }
+}
+
+static int byl_js_key_index(const char *k, long n, unsigned long *out) {
+    unsigned long v = 0;
+    long i;
+    if (n < 1 || n > 10) return 0;
+    if (k[0] == '0' && n > 1) return 0;
+    for (i = 0; i < n; i = i + 1) {
+        if (k[i] < '0' || k[i] > '9') return 0;
+        v = v * 10 + (unsigned long)(k[i] - '0');
+    }
+    if (v >= 4294967295UL) return 0;
+    *out = v;
+    return 1;
+}
+
+static void byl_js_write(byl_js *js, byl_node *nd, long depth) {
+    byl_buf *out = js->out;
+    void *v = 0;
+    char num[32];
+    long i;
+    long k;
+    long obj;
+    long count;
+    long nindex = 0;
+    long total;
+    long *order;
+    unsigned long *value;
+    unsigned long iv;
+    if (out->oom) js->err = BYL_E_MEMORY;
+    if (js->err) return;
+    if (nd->kind == BYL_NULL) { byl_buf_str(out, "null"); return; }
+    if (nd->kind == BYL_BOOL) { byl_buf_str(out, nd->flag ? "true" : "false"); return; }
+    if (nd->kind == BYL_NUMBER) { byl_js_number(nd->num, out, 0); return; }
+    if (nd->kind == BYL_STRING) {
+        js->tmp.n = 0;
+        byl_js_string(nd->str, nd->len, &js->tmp);
+        if (js->tmp.oom) { js->err = BYL_E_MEMORY; return; }
+        byl_js_quote(js->tmp.p ? js->tmp.p : "", js->tmp.n, out);
+        return;
+    }
+    if (mm_map_get(js->ids, (const char *)&nd, (long)sizeof nd, &v) == 1) {
+        byl_buf_add(out, num, snprintf(num, sizeof num, js->expand ? "\"\\u0001*%ld\"" : "*%ld", (long)((char *)v - (char *)0)));
+        return;
+    }
+    if (depth > BYL_JS_MAX_DEPTH) { js->err = BYL_E_DEPTH; return; }
+    js->next_id = js->next_id + 1;
+    if (mm_map_set(js->ids, (const char *)&nd, (long)sizeof nd, (char *)0 + js->next_id, 0) != 0) { js->err = BYL_E_MEMORY; return; }
+    if (nd->kind == BYL_ARRAY) {
+        byl_buf_push(out, '[');
+        for (i = 0; i < nd->n && !js->err; i = i + 1) {
+            if (i > 0) byl_buf_push(out, ',');
+            byl_js_write(js, nd->items[i], depth + 1);
+        }
+        byl_buf_push(out, ']');
+        if (js->expand) mm_map_del(js->ids, (const char *)&nd, (long)sizeof nd, 0);
+        return;
+    }
+    obj = byl_js_object_of(js, nd);
+    count = js->objs[obj].count;
+    order = (long *)malloc((size_t)((count + 1) * (long)sizeof(long)));
+    value = (unsigned long *)malloc((size_t)((count + 1) * (long)sizeof(unsigned long)));
+    if (!order || !value) { free(order); free(value); js->err = BYL_E_MEMORY; return; }
+    /* the keys that are array indexes first, by their number */
+    for (i = js->objs[obj].first; i >= 0; i = js->props[i].next) {
+        if (byl_js_key_index(js->keys.p + js->props[i].ko, js->props[i].kn, &iv)) {
+            k = nindex;
+            while (k > 0 && value[k - 1] > iv) { value[k] = value[k - 1]; order[k] = order[k - 1]; k = k - 1; }
+            value[k] = iv; order[k] = i;
+            nindex = nindex + 1;
+        }
+    }
+    total = nindex;
+    for (i = js->objs[obj].first; i >= 0; i = js->props[i].next) {
+        if (!byl_js_key_index(js->keys.p + js->props[i].ko, js->props[i].kn, &iv)) { order[total] = i; total = total + 1; }
+    }
+    free(value);
+    byl_buf_push(out, '{');
+    for (i = 0; i < total && !js->err; i = i + 1) {
+        if (i > 0) byl_buf_push(out, ',');
+        byl_js_quote(js->keys.p + js->props[order[i]].ko, js->props[order[i]].kn, out);
+        byl_buf_push(out, ':');
+        byl_js_write(js, js->props[order[i]].val, depth + 1);
+    }
+    byl_buf_push(out, '}');
+    free(order);
+    if (js->expand) mm_map_del(js->ids, (const char *)&nd, (long)sizeof nd, 0);
+}
+
+/* Writes the document on one line, as JavaScript sees it: scalars as JSON.stringify writes
+   them, with NaN, Infinity, -Infinity and -0 as those words; arrays and objects in JSON's
+   form; an array or object that was written before, which an alias makes possible, as `*N`,
+   N counting the arrays and objects from 1 in the order they are written.  With EXPAND such
+   a one is written out again each time, and what is left is one that holds itself: where
+   it comes again inside itself it is written as a string, the character U+0001 and `*N`, so
+   that the line is JSON5 all the same.  Returns
+   BYL_OK, BYL_E_KEY, BYL_E_MEMORY, or BYL_E_DEPTH for arrays and objects more than
+   BYL_JS_MAX_DEPTH inside one another, which aliases can make of a document the reader took. */
+int byl_stringify(const byl_node *root, byl_buf *out, int expand) {
+    byl_js js;
+    long i;
+    memset(&js, 0, sizeof js);
+    js.out = out;
+    js.expand = expand;
+    if (mm_map_new(&js.seen) != 0) return BYL_E_MEMORY;
+    if (mm_map_new(&js.index) != 0) { mm_map_free(js.seen); return BYL_E_MEMORY; }
+    if (mm_map_new(&js.ids) != 0) { mm_map_free(js.seen); mm_map_free(js.index); return BYL_E_MEMORY; }
+    byl_js_make(&js, (byl_node *)root, 0);
+    for (i = 0; i < js.npend && !js.err; i = i + 1) {
+        js.tmp.n = 0;
+        byl_js_key_text(&js, js.pend[i].key, &js.tmp, 0, 0);
+        byl_js_put(&js, js.pend[i].obj, js.pend[i].val);
+    }
+    if (!js.err) byl_js_write(&js, (byl_node *)root, 0);
+    if (!js.err && out->oom) js.err = BYL_E_MEMORY;
+    mm_map_free(js.seen); mm_map_free(js.index); mm_map_free(js.ids);
+    free(js.objs); free(js.props); free(js.pend); free(js.keys.p); free(js.tmp.p); free(js.mk.p);
+    return js.err;
+}

@@ -21,6 +21,7 @@ missing something. Those findings are the result of this app and are kept in
 | JSON (`bun/json.cx`) | `src/parsers/json.rs`, `json_index.rs`, `json_stage2.rs`: the reader behind `Bun.JSONC.parse`, `.json` files, `package.json`, `tsconfig.json` and quoted values in `.npmrc` | 330 of 330 cases taken from Bun's JSONC tests (with the JSONTestSuite corpus) pass on both backends. 220,000 random documents give the same value or the same error message as `Bun.JSONC.parse` of Bun 1.5.0, and 7,500 more, read as plain JSON, the same warnings and errors at the same line and column as `bun build`. Both of upstream's passes are there, every JavaScript spelling it accepts, and the options for comments, trailing commas and duplicate-key warnings. Nesting stops at 500 levels where upstream asks the stack (FINDINGS.md, F16). Not ported: TOML, YAML, XML, the indentation guess and the value-location helpers |
 | JSON5 (`bun/json5.cx`, `bun/idtab.cx`) | `src/parsers/json5.rs`, the reader behind `Bun.JSON5.parse` and `.json5` files, with the identifier tables of `src/bun_core/string/identifier.rs` | 446 of 446 cases taken from Bun's JSON5 tests (with the json5-tests suite) pass on both backends. 320,000 random documents give the same value or the same error message as `Bun.JSON5.parse` of Bun 1.5.0, and every code point from U+0080 up is accepted or refused as the first and as a later character of a key exactly as Bun does. Keys without quotes in any script and with `\uXXXX` escapes, both quotes, line continuations, lone halves of surrogate pairs, signs, hex of any length, `Infinity`, `NaN`, the Unicode white space. Nesting stops at 500 levels where upstream asks the stack (FINDINGS.md, F16). Not ported: the token stream for editing a document, and `Bun.JSON5.stringify` |
 | TOML (`bun/toml.cx`) | `src/parsers/toml.rs`, the reader behind `Bun.TOML.parse`, `.toml` files and `bunfig.toml` (TOML 1.1) | 754 of 754 cases taken from Bun's TOML tests (with the toml-test conformance suite: all 217 valid and 491 invalid documents) pass on both backends. 520,000 random documents give the same value or the same error message as `Bun.TOML.parse` of Bun 1.5.0, dates and times as Temporal prints them. Tables, arrays of tables, dotted keys and inline tables with every rule about defining a thing twice; the four kinds of string; integers in four bases with the limits JavaScript sets; the four kinds of date and time. Nesting stops at 500 levels (Bun asks its stack). The token stream and `Bun.TOML.stringify` are not ported |
+| YAML (`bun/yaml.cx`) | `src/parsers/yaml.rs`, the reader behind `Bun.YAML.parse` and `.yaml` files (YAML 1.2), and from `src/runtime/api/YAMLObject.rs` what JavaScript gets | 2,028 of 2,028 cases taken from Bun's YAML tests (all 402 of the YAML Test Suite, the 1,084 rows of the block scalar matrix, and 542 from the hand-written file) pass on both backends. 1.8 million random streams give the same value or the same error message as `Bun.YAML.parse` of Bun 1.5.0. Block and flow sequences and mappings, compact forms, explicit keys, plain, quoted, literal and folded scalars, the core schema's null, bools and numbers, anchors and aliases as shared (and cyclic) values, merge keys, tags, directives, several documents; keys named as JavaScript names them. Nesting stops at 500 nodes inside one another (Bun asks its stack). The token list for editing and `Bun.YAML.stringify` are not ported |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -44,6 +45,7 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun json parse package.json --strict     # plain JSON; an error says its line:column
 ./cxbun json5 parse config.json5             # one line; NaN, Infinity and -0 stay those words
 ./cxbun toml parse bunfig.toml               # one line; a date is Instant(1979-05-27T07:32:00Z)
+./cxbun yaml parse config.yaml               # one line, as JavaScript sees it; a shared value is *N the second time
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -61,7 +63,7 @@ The parts that never run JavaScript are in reach, and they are a large share of 
 order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
-2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5 and TOML; then YAML, XML): number reading and printing, Unicode.
+2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5, TOML and YAML; then XML): number reading and printing, Unicode.
 3. `text_diff`, `shell_parser`, `sourcemap`, `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
@@ -113,6 +115,15 @@ written out (`expect(TOML.parse(...)).toEqual(...)`, `syntaxError(...).message`,
 a result); 754 rows at this pin, all 708 cases of the suite among them. A name declared with
 `let` is never followed, since the text behind it can change. The stringify tests and the
 ones that look at Temporal objects by their methods are left out.
+The YAML extractor reads `yaml-test-suite.test.ts`, `yaml-block-scalar-matrix.test.ts` and
+`yaml.test.ts` of `test/js/bun/yaml`: the suite's `input` and `expected` pairs and its
+`expect(() => { return YAML.parse(input); }).toThrow()` cases, the matrix's
+`test.each([[id, text, value], ...])` tables whose callback is the one comparison, and from
+the hand-written file the assertions that are written out, a `toThrow("text")` with the
+text the message must hold; 2,028 rows at this pin, all 402 cases of the suite among them.
+A test marked `todo`, `skip` or `failing` gives no rows: what it says is not so yet. The
+stringify tests, and the ones that look at a result with JavaScript (`toBe` of two aliases),
+are left out.
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -125,7 +136,7 @@ When a ported part has changed upstream:
    (`extract-glob-vectors.cx` and `extract-glob-scan-vectors.cx` for glob, `extract-path-vectors.cx` for node:path,
    `extract-dotenv-vectors.cx` for dotenv, `extract-json-vectors.cx` for JSON,
    `extract-ini-vectors.cx` for ini, `extract-json5-vectors.cx` and `extract-id-tables.cx`
-   for JSON5, `extract-toml-vectors.cx` for TOML).
+   for JSON5, `extract-toml-vectors.cx` for TOML, `extract-yaml-vectors.cx` for YAML).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -259,6 +270,26 @@ Tables of up to 1,000 keys and nesting of 500 levels were compared separately.
 `tests/vectors/toml-compare.txt` keeps 3,000 of the documents and `toml-compare.want.txt`
 what Bun made of each; the check replays them with `cxbun toml lines`.
 
+The YAML reader's door is `Bun.YAML.parse`, which takes bytes too.
+`tools/gen-yaml-cases.cx SEED COUNT` writes the streams: block and flow collections inside
+one another with compact forms and explicit keys, scalars from pools in which a plain one is
+a number, a bool or null half the time (and just not one the other half), quoted scalars
+with every escape, literal and folded scalars with every indicator, anchors, aliases, merge
+keys, tags, directives and document markers. Two streams in three keep to what is likely
+to be taken, the third is wild (indentation off by one, aliases without anchors, tabs, what
+the reader refuses), and some are then damaged, in the middle of a character too. About
+half the streams are valid. What comes back is JavaScript values, and a YAML document
+says more than JSON can: the same array in two places, an object inside itself, NaN. So
+both sides print a value on one line as `byl_stringify` does, an array or object that was
+printed before as `*N`. Comparing that way found nothing in the reader and three rules of
+the step after it, which `YAMLObject.rs` and JavaScriptCore own: bytes that are not UTF-8
+become U+FFFD one for each longest possible start of a character (the JSON reader's texts
+get one for each byte), the three bytes of a surrogate are that surrogate, and a key that is
+a mapping with a property `toString` makes the call throw "No default value". At this
+pin: 1.8 million streams, on the default backend, on Tape and with the floor compiler.
+`tests/vectors/yaml-compare.txt` keeps 3,000 of the streams and `yaml-compare.want.txt`
+what Bun made of each; the check replays them with `cxbun yaml lines`.
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -278,6 +309,16 @@ Things upstream does that the port keeps, because the aim is the same answers:
   before a 0 byte that ends the text is an "Unterminated escape sequence", and the block
   numbers that decide whether a dotted key may extend a table are counted as upstream
   counts them.
+
+- The YAML reader takes what upstream takes, which is more than the specification in
+  places and is written down in upstream's tests as `todo`: control characters in a plain
+  scalar, a tag with no space before its node, `!!int 1.5` as 1.5. `1_000` is a string and
+  `0o17` is 15; `yes` and `on` are strings. Keys become property names: `1.0`, `1` and
+  `0x1` are the same key, the last one's value stays at the first one's place, and keys
+  that are array indexes come first. A key that is a sequence is its items joined with
+  commas, one that is a mapping is `[object Object]`, and the waiting order of
+  `YAMLObject.rs` is kept, so such a key is named with what its object holds by then. The
+  properties a merge key brings come in upstream's order, the last of the source first.
 
 - The JSON5 reader makes keys of the words `true`, `false` and `null` (and of `NaN` and
   `Infinity`), refuses a number as a key, reads `-NaN` as NaN, and takes a byte that is not

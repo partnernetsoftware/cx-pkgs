@@ -34,6 +34,7 @@ ratios, not as exact figures.
 | F19 | std knows no Unicode property: nothing says whether a code point is a letter, may start an identifier, or is white space | std, missing |
 | F20 | Suspected, by elimination only: on win/arm64 the default backend converts an `unsigned long long` to `double` wrongly. The same source gave Bun's answers on the five other targets and failed there, and passed once the conversion went through two signed halves | wrong value, one target, not confirmed |
 | F21 | `mem.map`, std's map from a text to a pointer, looks at every entry for each lookup and allows 64 maps at a time: putting in 40,000 keys takes 3.6 s. A reader that must find a key in a table of any size writes its own index. **Fixed in std**: `mem.map` has a hash table now, 40,000 keys take 0.014 s, and any number of maps | std, quadratic, closed |
+| F22 | The default backend for x86_64 refuses a struct variable initialised from a member of a member, `T t = p->a.b;`; `T t; t = p->a.b;`, `T t = (*p).a.b;`, arm64 and Tape compile | refused, x86_64 only |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -222,6 +223,47 @@ size is read in linear time, std's map cannot do that job, and the port has its 
 the fourth hash table written by hand in this app. And F5 once more: the fourth copy of the
 reader of JavaScript literals, the third of the buffer type.
 
+The eleventh part is the YAML reader of `src/parsers` (3,100 lines of cx for 6,200 of
+Rust: a tokenizer that is told by the parser what may stand where it is, scalar scanners
+that fold lines and resolve numbers as they go, a parser for the block and flow forms with
+anchors, aliases, merge keys and tags) and, from `YAMLObject.rs`, the document as
+JavaScript gets it. A stream of 40,000 records the shape of a lock file (15 MB: a sequence
+of mappings, plain and quoted strings, numbers in three forms, a literal scalar, a flow
+sequence, a flow mapping with an anchor and its alias, a nested mapping, a comment) read
+10 times:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0, `Bun.YAML.parse`, objects included |
+| --- | --- | --- | --- | --- |
+| 12.3 to 12.5 s | 12.6 to 12.7 s | 5.1 to 5.2 s | 2.6 s | 3.3 s |
+
+    cx build apps/cxbun/bench-yaml.cx -o b && time ./b 40000
+
+2.4 times unoptimized C and 4.7 times optimized C: with the glob matcher the widest gap to
+`gcc -O0` of all parts, and the opposite of the TOML part before it. The allocator is not
+in the way this time, since the nodes come from blocks of 64 KB. What is left is the
+reader's own shape, which is upstream's: one call of a one-line function for nearly every
+byte (`next` 73 million times and `inc` 55 million for 75 MB), 27 million appends of a few
+bytes to a buffer, and a profile with no function above 9%. That is F1 with nothing else
+in front of it: under `gcc -O2` those helpers are gone, under `gcc -O0` each is a cheap
+call, under cx each is a call that costs twice that.
+
+The reader was right from its first build. 1.8 million random streams gave the same value
+or message as `Bun.YAML.parse`, on both backends and with the floor compiler, and all
+2,028 cases from Bun's tests passed on the first replay (after the extractor learned to
+leave out tests marked `todo`). Everything the comparison found was one step later, in how
+JavaScript sees the document, and none of it had to do with cx. What cx showed:
+
+- F22, the one line that did not compile, and only on x86_64.
+- F21's fix at work: anchors, tag handles, the index of merged keys and the identity of
+  shared nodes are all `mem.map` now. It is the first reader in this app with no hash
+  table of its own.
+- F16 again, sharper than before: upstream records with every anchor how deep its node
+  is, so that an alias cannot smuggle in depth, and then asks the stack. The port can only
+  count, and 500 nodes inside one another is far less than Bun takes (a block mapping 250
+  levels deep is refused here and read there).
+- F5 again: `tools/extract-yaml-vectors.cx` is the fifth copy of the reader of JavaScript
+  literals.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -324,7 +366,8 @@ The JSON5 extractor of the ninth part is the third copy of that reader, and
 `bun/json5.cx` has a buffer type and a node tree that `bun/ini.cx` also has, because a
 module can share a `static` helper with its sibling only by exporting it to everyone.
 The tenth part repeats both: `tools/extract-toml-vectors.cx` is the fourth copy of the
-literal reader, `bun/toml.cx` the third module with that buffer and tree.
+literal reader, `bun/toml.cx` the third module with that buffer and tree. The eleventh
+adds the fifth copy of the reader (`tools/extract-yaml-vectors.cx`) and the fourth buffer.
 
 ## F6. What the language does not have, seen from a Rust original
 
@@ -798,3 +841,42 @@ program above, after the change:
 `std/mem/tests/check-map.cx` compares it with a scanning twin on 60,000 random steps. The
 four tables written by hand in cxbun stay as they are for now; the next part that needs a
 map takes `mem.map`.
+
+## F22. A struct initialised from a member of a member, x86_64 only
+
+```c
+typedef struct { const char *p; long n; int kind; } tag;
+typedef struct { int kind; tag t; long pos; } token;
+typedef struct { token tok; long depth; } parser;
+static long use(parser *p) {
+    tag t = p->tok.t;
+    return t.n + t.kind;
+}
+int main(void) {
+    parser p;
+    p.tok.t.p = "x"; p.tok.t.n = 40; p.tok.t.kind = 2;
+    printf("%ld\n", use(&p));
+    return 0;
+}
+```
+
+    cx: x86_64 codegen error near: `tag t = p->tok<<<.t;`
+    cx: CXM-legacy-reject target=lnx/x86_64
+
+The default backend refuses it for the three x86_64 targets, on 0.5.147 and 0.5.150. With
+`--via-tape` and for the three arm64 targets it compiles and prints 42. The same happens
+with a struct that is not behind a pointer (`parser c = *p; tag t = c.tok.t;`).
+
+| form | x86_64 default backend |
+| --- | --- |
+| `tag t = p->tok.t;` | refused |
+| `tag t = c.tok.t;` | refused |
+| `tag t = q->t;` (one step) | compiles |
+| `tag t = (*p).tok.t;` | compiles |
+| `tag t = (&p->tok)->t;` | compiles |
+| `tag t; t = p->tok.t;` | compiles |
+
+So it is the initialiser, with two member steps, when the first is written `->` or is on a
+plain variable; F9 was the same statement with an index in the path, and F15 the same
+backend. The YAML reader met it once in 2,800 lines (`byl_tag tag = p->token.tag;`) and
+declares first and assigns after.
