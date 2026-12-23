@@ -1,0 +1,2200 @@
+/* cxbun glob (prefix bgl_): Bun's glob matcher, rewritten in cx.
+ *
+ * Follows Bun's src/glob/matcher.rs at the commit pinned in apps/cxbun/upstream.tsv.  That file
+ * is derived from works under the MIT License (Jon Schlinkert, Devon Govett, Stephen Gregoratto);
+ * the notices are in apps/cxbun/NOTICE.md.
+ *
+ * Upstream decides a match in two ways and keeps them in step:
+ *   - "the loop" (run): one pass with one `*` and one `**` to go back to.  It decides every
+ *     pattern without groups, and gives up at a group ({a,b}, @(a|b), ?( *( +( !( ).
+ *   - "a walk" (Program, Walk): the pattern as a set of nodes, walked over the path from its end
+ *     to its start.  It decides patterns with groups, nested to any depth, in
+ *     O(pattern * path) time without recursion.
+ * Both are here, with upstream's control flow and names, so that an upstream change can be
+ * carried over by reading the two side by side.
+ *
+ * What is not here are upstream's shortcuts, which change the time and not the answer: the
+ * prepared Shape with its use counter, the step Cache, match_literal / match_after_globstar /
+ * match_last_star / match_choices / match_escapes, take_plain_choice, match_written_out,
+ * skip_ahead, Segment, the one-word take_simple_steps, and may_pass_first_group.  Where the loop
+ * would have asked one of them it goes on by itself or hands over to a walk.  The answers are
+ * compared with upstream's own matcher (README.md, "Comparing with upstream").
+ *
+ * bgl_match(glob, gn, path, pn, style, dots, &negated) returns 1 or 0, or -ENOMEM.  Leading `!`s
+ * are applied to the answer; *negated says whether their number was odd.  Lengths are below 2^31.
+ * A pattern is read again on every call; nothing is kept between calls.
+ */
+#pragma cx module glob
+
+enum { BGL_POSIX = 0, BGL_WINDOWS = 1 };
+/* Dots: how wildcards treat segments that start with `.` */
+enum { BGL_DOTS_MATCH = 0, BGL_DOTS_SKIP_TRAVERSAL = 1, BGL_DOTS_HIDE = 2 };
+
+#define BGL_U32_MAX 0xFFFFFFFFu
+#define BGL_IS_LAST 0x80000000u
+#define BGL_IS_SEQUENCE 0xFFFFFFFEu
+#define BGL_I64_MIN ((long)0x8000000000000000UL)
+
+enum { BGL_SEEN_ONLY_REGULAR = 0, BGL_SEEN_ODD = 1, BGL_SEEN_CHOICE = 2, BGL_SEEN_NO_PLAIN_CHOICE = 3 };
+enum { BGL_OUT_NO = 0, BGL_OUT_YES = 1, BGL_OUT_GROUP = 2, BGL_OUT_ODD = 3, BGL_OUT_UNCLOSED = 4 };
+enum { BGL_CHOICE_NO = 0, BGL_CHOICE_ONE_LENGTH = 1, BGL_CHOICE_REST_OF_SEGMENT = 2, BGL_CHOICE_REST_OF_PATH = 3 };
+enum { BGL_PLAIN_TEXT = 0, BGL_REGULAR = 1, BGL_FIXED = 2, BGL_IRREGULAR = 3 };
+enum { BGL_PAREN = 0, BGL_BRACE = 1 };
+enum { BGL_TRIED_NONE = 0, BGL_TRIED_IS_GROUP = 1, BGL_TRIED_FAILED = 2, BGL_TRIED_TOOK = 3 };
+
+typedef struct { unsigned int glob_index; unsigned int path_index; } bgl_wildcard;
+
+/* AsciiClass: one bit for each ASCII character that the class matches (upstream: a u128) */
+typedef struct { unsigned long lo; unsigned long hi; int negated; unsigned int end; } bgl_ascii_class;
+
+/* Kept: what the loop keeps about the class that it has looked at last */
+typedef struct {
+    unsigned int class_seen_at;
+    unsigned int class_index;
+    bgl_ascii_class cls;
+    int is_regular_class;
+} bgl_kept;
+
+typedef struct {
+    unsigned int path_index;
+    unsigned int glob_index;
+    bgl_wildcard wildcard;
+    bgl_wildcard globstar;
+    int seen;
+    unsigned int no_class_from;
+    unsigned int not_group_at;
+    int outcome;
+} bgl_state;
+
+typedef struct {
+    const unsigned char *glob; unsigned int gn;
+    const unsigned char *path; unsigned int pn;
+    int style;
+    int dots;
+} bgl_text;
+
+typedef struct {
+    unsigned int start;
+    unsigned int end;      /* index of the `,`, `|`, `}` or `)` after it */
+    unsigned int next;     /* next alternative of the group; out of range for the last one */
+    unsigned int close;    /* on a group's first alternative: its `}` or `)`; 0 = unclosed, so literal */
+    int choice;            /* on a group's first alternative */
+} bgl_alternative;
+
+typedef struct {
+    int kind;
+    int is_plain;
+    int has_one_length;
+    unsigned int first;
+    unsigned int last;
+    unsigned int first_len;
+    unsigned int last_start;
+    int starts_segment;
+} bgl_open;
+
+typedef struct {
+    bgl_alternative *alt; long n; long cap;
+    int regularity;
+    int has_group;
+    int has_choice;
+    int is_one_segment;
+    int wildcards;
+    unsigned int top;
+    unsigned int front_end;
+    unsigned int first_group;
+    int is_read;
+    int oom;
+} bgl_parsed;
+
+typedef struct {
+    long from; long to; long step;
+    int letters;
+    unsigned long width;
+    unsigned int longest;
+} bgl_sequence;
+
+typedef struct {
+    unsigned long bytes;
+    unsigned long escapes;
+    unsigned long separators;
+    unsigned long digits;
+    unsigned long anys;
+    unsigned long classes;
+    unsigned long loops;
+    unsigned long skips;
+    unsigned long trailing_skips;
+    unsigned long not_at_end;
+    unsigned long wildcards;
+    unsigned long unsettled;
+    unsigned long nots;
+    unsigned long sequences;
+    unsigned long repeats;
+    unsigned long listed;
+    unsigned int nots_before;
+    unsigned int sequences_before;
+    unsigned int repeats_before;
+    unsigned int listed_before;
+} bgl_masks;
+
+typedef struct { unsigned int word; unsigned long mask; } bgl_nodes;
+
+/* a growable array of fixed-size items; a failed growth sets *oom and drops the item */
+typedef struct { void *p; long n; long cap; long size; } bgl_vec;
+
+typedef struct {
+    bgl_vec masks;      /* bgl_masks */
+    bgl_vec implied;    /* unsigned long, one per node */
+    bgl_vec lists;      /* unsigned int */
+    bgl_vec far;        /* bgl_nodes */
+    bgl_vec repeats;    /* unsigned int */
+    bgl_vec ends;       /* bgl_nodes */
+    bgl_vec sequences;  /* bgl_sequence */
+    unsigned int start;
+    int oom;
+} bgl_program;
+
+typedef struct {
+    int kind;
+    int starts_segment;
+    int has_empty_alternative;
+    unsigned int node;
+    unsigned int any;
+    unsigned int repeat;
+    bgl_nodes ends;
+    unsigned int earlier_ends;
+    unsigned int alternative;
+    unsigned int close;
+    unsigned int outside;
+} bgl_unfinished;
+
+typedef struct {
+    bgl_program *program;
+    bgl_masks masks;
+    unsigned long word;
+    bgl_nodes next_implies;
+    unsigned long listed;
+} bgl_reader;
+
+typedef struct { unsigned int at; unsigned int node; } bgl_waiting;
+
+/* On: what a program is matched on */
+typedef struct {
+    bgl_program *program;
+    bgl_masks *masks; long words;
+    unsigned long *implied;
+    const unsigned char *pattern; unsigned int pattern_len;
+    const unsigned char *path; unsigned int pn;
+    unsigned long first;
+    int style;
+    int dots;
+} bgl_on;
+
+/* ---- tables ---- */
+
+static unsigned char bgl_is_plain[256];   /* bytes that are always literal in a pattern */
+static unsigned char bgl_is_text[256];    /* ... and never end anything */
+static int bgl_tables_ready;
+
+static void bgl_tables(void) {
+    int b;
+    const char *others = "*?[{\\/!+@";
+    const char *more = "(),|}";
+    if (bgl_tables_ready) return;
+    for (b = 0; b < 256; b = b + 1) bgl_is_plain[b] = (unsigned char)(b < 128);
+    for (b = 0; others[b]; b = b + 1) bgl_is_plain[(unsigned char)others[b]] = 0;
+    for (b = 0; b < 256; b = b + 1) bgl_is_text[b] = bgl_is_plain[b];
+    for (b = 0; more[b]; b = b + 1) bgl_is_text[(unsigned char)more[b]] = 0;
+    bgl_tables_ready = 1;
+}
+
+static int bgl_sep(unsigned int c, int style) {
+    return c == '/' || (style == BGL_WINDOWS && c == '\\');
+}
+
+static void bgl_vec_init(bgl_vec *v, long size) { v->p = 0; v->n = 0; v->cap = 0; v->size = size; }
+static void bgl_vec_free(bgl_vec *v) { if (v->p) free(v->p); v->p = 0; v->n = 0; v->cap = 0; }
+
+static void *bgl_vec_push(bgl_vec *v, const void *item, int *oom) {
+    char *slot;
+    if (v->n == v->cap) {
+        long ncap = v->cap ? v->cap * 2 : 8;
+        void *np = realloc(v->p, (unsigned long)(ncap * v->size));
+        if (!np) { *oom = 1; return 0; }
+        v->p = np;
+        v->cap = ncap;
+    }
+    slot = (char *)v->p + v->n * v->size;
+    memcpy(slot, item, (unsigned long)v->size);
+    v->n = v->n + 1;
+    return slot;
+}
+
+/* ---- characters ---- */
+
+/* strings::wtf8_byte_sequence_length: the length that a first byte announces, 1 if it announces none */
+static unsigned int bgl_wtf8_len(unsigned int b) {
+    if (b < 0x80) return 1;
+    if (b >= 0xC0 && b <= 0xDF) return 2;
+    if (b >= 0xE0 && b <= 0xEF) return 3;
+    if (b >= 0xF0 && b <= 0xF7) return 4;
+    return 1;
+}
+
+static int bgl_cont(unsigned int b) { return b >= 0x80 && b <= 0xBF; }
+
+/* decode_rune_at: the code point at bytes[idx] and its length; ill-formed input is U+FFFD per
+ * maximal subpart (strings::utf8_codepoint_with_fffd) */
+static unsigned int bgl_decode(const unsigned char *bytes, unsigned int n, unsigned int idx, unsigned int *len) {
+    unsigned int s[4];
+    unsigned int k;
+    unsigned int lead = bytes[idx];
+    if (lead < 0x80) { *len = 1; return lead; }
+    for (k = 0; k < 4; k = k + 1) s[k] = idx + k < n ? bytes[idx + k] : 0;
+    if (lead >= 194 && lead <= 223) {
+        if (!bgl_cont(s[1])) { *len = 1; return 0xFFFD; }
+        *len = 2;
+        return (s[0] << 6) + s[1] - 0x3080u;
+    }
+    if (lead >= 224 && lead <= 239) {
+        if (lead == 0xE0) { if (s[1] < 0xA0 || s[1] > 0xBF) { *len = 1; return 0xFFFD; } }
+        else if (lead == 0xED) { if (s[1] < 0x80 || s[1] > 0x9F) { *len = 1; return 0xFFFD; } }
+        else if (!bgl_cont(s[1])) { *len = 1; return 0xFFFD; }
+        if (!bgl_cont(s[2])) { *len = 2; return 0xFFFD; }
+        *len = 3;
+        return (s[0] << 12) + (s[1] << 6) + s[2] - 0xE2080u;
+    }
+    if (lead >= 240 && lead <= 244) {
+        if (lead == 0xF0) { if (s[1] < 0x90 || s[1] > 0xBF) { *len = 1; return 0xFFFD; } }
+        else if (lead == 0xF4) { if (s[1] < 0x80 || s[1] > 0x8F) { *len = 1; return 0xFFFD; } }
+        else if (!bgl_cont(s[1])) { *len = 1; return 0xFFFD; }
+        if (!bgl_cont(s[2])) { *len = 2; return 0xFFFD; }
+        if (!bgl_cont(s[3])) { *len = 3; return 0xFFFD; }
+        *len = 4;
+        return (s[0] << 18) + (s[1] << 12) + (s[2] << 6) + s[3] - 0x03C82080u;
+    }
+    *len = 1;
+    return 0xFFFD;
+}
+
+static unsigned int bgl_rune_len(const unsigned char *bytes, unsigned int n, unsigned int idx) {
+    unsigned int len;
+    if (bytes[idx] < 0x80) return 1;
+    bgl_decode(bytes, n, idx, &len);
+    return len;
+}
+
+static unsigned int bgl_escaped(unsigned int c) {
+    if (c == 'b') return 0x08;
+    if (c == 'n') return '\n';
+    if (c == 'r') return '\r';
+    if (c == 't') return '\t';
+    return c;
+}
+
+/* unescape: a trailing `\` is literal */
+static unsigned int bgl_unescape(unsigned int c, const unsigned char *glob, unsigned int gn, unsigned int *glob_index) {
+    if (c == '\\' && *glob_index + 1 < gn) {
+        *glob_index = *glob_index + 1;
+        return bgl_escaped(glob[*glob_index]);
+    }
+    return c;
+}
+
+/* get_unicode: unescapes and decodes the character at *glob_index.  *c holds glob[*glob_index]
+ * and *clen is 1 on entry.  Returns 0 for a `\` at the end of the pattern. */
+static int bgl_get_unicode(unsigned int *c, unsigned int *clen, const unsigned char *glob, unsigned int gn,
+                           unsigned int *glob_index) {
+    if (*c < 0x80 && *c != '\\') return 1;
+    if (*c == '\\') {
+        unsigned int e;
+        *glob_index = *glob_index + 1;
+        if (*glob_index >= gn) return 0;
+        e = glob[*glob_index];
+        if (e == 'a' || e == 'b' || e == 'n' || e == 'r' || e == 't') *c = bgl_escaped(e);
+        else *c = bgl_decode(glob, gn, *glob_index, clen);
+        return 1;
+    }
+    *c = bgl_decode(glob, gn, *glob_index, clen);
+    return 1;
+}
+
+static void bgl_skip_globstars(const unsigned char *glob, unsigned int gn, unsigned int *glob_index) {
+    unsigned int i = *glob_index + 2;
+    while (i + 4 <= gn && memcmp(glob + i, "/**/", 4) == 0) i = i + 3;
+    if (i + 3 == gn && memcmp(glob + i, "/**", 3) == 0) i = i + 3;
+    *glob_index = i - 2;
+}
+
+/* negations: the leading `!`s that negate the result.  The `!` of `!(a)` starts a group. */
+static unsigned int bgl_negations(const unsigned char *glob, unsigned int gn) {
+    unsigned int bangs = 0;
+    while (bangs < gn && glob[bangs] == '!') bangs = bangs + 1;
+    if (bangs > 0 && bangs < gn && glob[bangs] == '(') bangs = bangs - 1;
+    return bangs;
+}
+
+/* ---- classes ---- */
+
+/* match_class: `c` against the class that starts at `open`.  1 or 0, with the index after the
+ * `]` in *end; -1 if the class is not closed. */
+static int bgl_match_class(const unsigned char *glob, unsigned int gn, unsigned int open, unsigned int c,
+                           unsigned int *end) {
+    unsigned int glob_index = open + 1;
+    int negated = 0;
+    int first = 1;
+    int is_match = 0;
+    if (glob_index < gn && (glob[glob_index] == '^' || glob[glob_index] == '!')) {
+        negated = 1;
+        glob_index = glob_index + 1;
+    }
+    while (glob_index < gn && (first || glob[glob_index] != ']')) {
+        unsigned int low = glob[glob_index];
+        unsigned int low_len = 1;
+        unsigned int high;
+        if (!bgl_get_unicode(&low, &low_len, glob, gn, &glob_index)) return -1;
+        glob_index = glob_index + low_len;
+        if (glob_index + 1 < gn && glob[glob_index] == '-' && glob[glob_index + 1] != ']') {
+            unsigned int high_len = 1;
+            glob_index = glob_index + 1;
+            high = glob[glob_index];
+            if (!bgl_get_unicode(&high, &high_len, glob, gn, &glob_index)) return -1;
+            glob_index = glob_index + high_len;
+        } else high = low;
+        if (low <= c && c <= high) is_match = 1;
+        first = 0;
+    }
+    if (glob_index >= gn) return -1;
+    *end = glob_index + 1;
+    return is_match != negated;
+}
+
+/* class_has: 1, 0, or -1 if the class is not closed */
+static int bgl_class_has(const unsigned char *glob, unsigned int gn, unsigned int open, unsigned int c) {
+    unsigned int end;
+    return bgl_match_class(glob, gn, open, c, &end);
+}
+
+/* the index after the class character at `at`, or -1 */
+static long bgl_class_character(const unsigned char *glob, unsigned int gn, long at) {
+    if (at < (long)gn && glob[at] == '\\') at = at + 1;
+    if (at >= (long)gn) return -1;
+    return at + (long)bgl_rune_len(glob, gn, (unsigned int)at);
+}
+
+/* class_end: the index after the `]` of the class that starts at `open`, or -1 */
+static long bgl_class_end(const unsigned char *glob, unsigned int gn, unsigned int open) {
+    long at = (long)open + 1;
+    int is_first = 1;
+    if (at < (long)gn && (glob[at] == '^' || glob[at] == '!')) at = at + 1;
+    for (;;) {
+        if (!is_first) {
+            if (at >= (long)gn) return -1;
+            if (glob[at] == ']') break;
+        }
+        if (at >= (long)gn) return -1;
+        at = bgl_class_character(glob, gn, at);
+        if (at < 0) return -1;
+        if (at < (long)gn && glob[at] == '-' && at + 1 < (long)gn && glob[at + 1] != ']') {
+            at = bgl_class_character(glob, gn, at + 1);
+            if (at < 0) return -1;
+        }
+        is_first = 0;
+    }
+    return at + 1;
+}
+
+/* class_shape: the index after the `]`, and whether the class can match `/` or `\`; -1 if unclosed */
+static long bgl_class_shape(const unsigned char *glob, unsigned int gn, unsigned int open, int *may_be_separator) {
+    unsigned int at = open + 1;
+    long end;
+    *may_be_separator = 0;
+    while (at < gn) {
+        unsigned int ch = glob[at];
+        if (ch == '^' || ch == '!' || ch == '\\' || ch == '-' || ch == '/' || ch >= 0x80) break;
+        if (ch == ']' && at > open + 1) return (long)at + 1;
+        at = at + 1;
+    }
+    end = bgl_class_end(glob, gn, open);
+    if (end < 0) return -1;
+    *may_be_separator = bgl_class_has(glob, gn, open, '/') == 1 || bgl_class_has(glob, gn, open, '\\') == 1;
+    return end;
+}
+
+/* ascii_class::<true>: match_class for an ASCII character and a class that has neither escapes
+ * nor characters that are not ASCII.  1 or 0, with the index of the `]` and whether a regular
+ * pattern may have the class; -1 for any other class. */
+static int bgl_ascii_class_has(const unsigned char *glob, unsigned int gn, unsigned int open, unsigned int c,
+                               unsigned int *close, int *is_regular_out) {
+    unsigned int at = open + 1;
+    int negated = at < gn && (glob[at] == '^' || glob[at] == '!');
+    unsigned int first;
+    int has = 0;
+    int is_regular;
+    if (negated) at = at + 1;
+    first = at;
+    is_regular = !negated && !(at < gn && glob[at] == '(');
+    for (;;) {
+        unsigned int low;
+        if (at >= gn) return -1;
+        low = glob[at];
+        if (low == ']' && at > first) {
+            *close = at;
+            *is_regular_out = is_regular;
+            return has != negated;
+        }
+        if (low == '\\' || low >= 128) return -1;
+        if (at + 1 < gn && glob[at + 1] == '-' && at + 2 < gn && glob[at + 2] != ']') {
+            unsigned int high = glob[at + 2];
+            if (high == '\\' || high >= 128) return -1;
+            if (low <= c && c <= high) has = 1;
+            if ((low <= '/' && '/' <= high) || (low <= '\\' && '\\' <= high)) is_regular = 0;
+            at = at + 3;
+        } else {
+            if (low == c) has = 1;
+            if (low == '/') is_regular = 0;
+            at = at + 1;
+        }
+    }
+}
+
+static void bgl_ascii_set(bgl_ascii_class *k, unsigned int b) {
+    if (b < 64) k->lo = k->lo | (1UL << b);
+    else k->hi = k->hi | (1UL << (b - 64));
+}
+
+/* AsciiClass::read: 0 for any other class and for one that is not closed */
+static int bgl_ascii_class_read(const unsigned char *glob, unsigned int gn, unsigned int open, bgl_ascii_class *out) {
+    unsigned int at = open + 1;
+    int negated = at < gn && (glob[at] == '^' || glob[at] == '!');
+    unsigned int first;
+    bgl_ascii_class k;
+    k.lo = 0; k.hi = 0; k.negated = negated; k.end = 0;
+    if (negated) at = at + 1;
+    first = at;
+    for (;;) {
+        unsigned int low;
+        if (at >= gn) return 0;
+        low = glob[at];
+        if (low == ']' && at > first) break;
+        if (low == '\\' || low >= 128) return 0;
+        if (at + 1 < gn && glob[at + 1] == '-' && at + 2 < gn && glob[at + 2] != ']') {
+            unsigned int high = glob[at + 2];
+            unsigned int b;
+            if (high == '\\' || high >= 128) return 0;
+            for (b = low; b <= high; b = b + 1) bgl_ascii_set(&k, b);
+            at = at + 3;
+        } else {
+            bgl_ascii_set(&k, low);
+            at = at + 1;
+        }
+    }
+    if (negated) { k.lo = ~k.lo; k.hi = ~k.hi; }
+    k.end = at + 1;
+    *out = k;
+    return 1;
+}
+
+static int bgl_ascii_class_get(const bgl_ascii_class *k, unsigned int c) {
+    if (c >= 128) return k->negated;
+    if (c < 64) return (int)((k->lo >> c) & 1UL);
+    return (int)((k->hi >> (c - 64)) & 1UL);
+}
+
+/* AsciiClass::is_regular */
+static int bgl_ascii_class_is_regular(const bgl_ascii_class *k, const unsigned char *glob, unsigned int open) {
+    return ((k->lo >> '/') & 1UL) == 0 && ((k->hi >> ('\\' - 64)) & 1UL) == 0 && glob[open + 1] != '(';
+}
+
+/* Kept::class_at: the class at `open` if it is an AsciiClass, else 0 */
+static bgl_ascii_class *bgl_kept_class_at(bgl_kept *kept, const unsigned char *glob, unsigned int gn, unsigned int open) {
+    if (kept->class_index != open) {
+        bgl_ascii_class k;
+        if (!bgl_ascii_class_read(glob, gn, open, &k)) return 0;
+        kept->cls = k;
+        kept->is_regular_class = bgl_ascii_class_is_regular(&k, glob, open);
+        kept->class_index = open;
+    }
+    return &kept->cls;
+}
+
+/* ---- dot segments ---- */
+
+/* is_closed_segment_at: no wildcard may match at `index`: inside or right after a `.` or `..`
+ * segment and, with BGL_DOTS_HIDE, at the start of a segment that starts with `.` */
+static int bgl_is_closed_segment_at(const unsigned char *path, unsigned int pn, unsigned int index, int dots, int style) {
+    unsigned int before = 0;
+    unsigned int start;
+    unsigned int ndots = 0;
+    if (dots == BGL_DOTS_HIDE && index < pn && path[index] == '.' && (index == 0 || bgl_sep(path[index - 1], style)))
+        return 1;
+    while (before < 2 && before < index && path[index - 1 - before] == '.') before = before + 1;
+    start = index - before;
+    while (ndots < 3 && start + ndots < pn && path[start + ndots] == '.') ndots = ndots + 1;
+    return (start == 0 || bgl_sep(path[start - 1], style)) && (ndots == 1 || ndots == 2) &&
+           (start + ndots >= pn || bgl_sep(path[start + ndots], style));
+}
+
+static int bgl_has_closed_segment_on(const unsigned char *path, unsigned int pn, int dots, int style) {
+    unsigned int i;
+    for (i = 0; i < pn; i = i + 1) {
+        if (path[i] == '.' && bgl_is_closed_segment_at(path, pn, i, dots, style)) return 1;
+    }
+    return 0;
+}
+
+/* ---- sequences: the inside of {1..3}, {01..10}, {9..1..2}, {a..e} ---- */
+
+/* Rust's i64 parse: an optional sign and one or more digits, no overflow */
+static int bgl_parse_i64(const unsigned char *s, long n, long *out) {
+    long i = 0;
+    int neg = 0;
+    long v = 0;
+    if (n > 0 && (s[0] == '-' || s[0] == '+')) { neg = s[0] == '-'; i = 1; }
+    if (i >= n) return 0;
+    for (; i < n; i = i + 1) {
+        long d;
+        if (s[i] < '0' || s[i] > '9') return 0;
+        d = (long)(s[i] - '0');
+        /* collected as a negative number, which has the wider range */
+        if (v < (BGL_I64_MIN + d) / 10) return 0;
+        if (v * 10 < BGL_I64_MIN + d) return 0;
+        v = v * 10 - d;
+    }
+    if (!neg) {
+        if (v == BGL_I64_MIN) return 0;
+        v = -v;
+    }
+    *out = v;
+    return 1;
+}
+
+static int bgl_seq_number(const unsigned char *s, long n, long *out) {
+    long i = (n > 0 && s[0] == '-') ? 1 : 0;
+    long k;
+    if (i >= n) return 0;
+    for (k = i; k < n; k = k + 1) if (s[k] < '0' || s[k] > '9') return 0;
+    return bgl_parse_i64(s, n, out);
+}
+
+static int bgl_seq_is_padded(const unsigned char *s, long n) {
+    long i = (n > 0 && s[0] == '-') ? 1 : 0;
+    return i + 1 < n && s[i] == '0' && s[i + 1] >= '0' && s[i + 1] <= '9';
+}
+
+static int bgl_is_alpha(unsigned int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+
+/* Sequence::read */
+static int bgl_seq_read(const unsigned char *w, long n, bgl_sequence *out) {
+    long part[4];
+    long plen[4];
+    long parts = 0;
+    long from = 0;
+    long i = 0;
+    long step = 1;
+    bgl_sequence s;
+    /* strings::split(written, "..") */
+    while (i + 2 <= n) {
+        if (w[i] == '.' && w[i + 1] == '.') {
+            if (parts >= 3) return 0;
+            part[parts] = from; plen[parts] = i - from; parts = parts + 1;
+            i = i + 2;
+            from = i;
+        } else i = i + 1;
+    }
+    if (parts >= 3) return 0;
+    part[parts] = from; plen[parts] = n - from; parts = parts + 1;
+    if (parts < 2) return 0;
+    if (parts == 3) {
+        if (!bgl_seq_number(w + part[2], plen[2], &step)) return 0;
+        if (step == BGL_I64_MIN) return 0;
+        if (step < 0) step = -step;
+        if (step < 1) step = 1;
+    }
+    s.step = step;
+    if (plen[0] == 1 && plen[1] == 1 && bgl_is_alpha(w[part[0]]) && bgl_is_alpha(w[part[1]])) {
+        s.from = (long)w[part[0]];
+        s.to = (long)w[part[1]];
+        s.letters = 1;
+        s.width = 0;
+        s.longest = 1;
+        *out = s;
+        return 1;
+    }
+    if (!bgl_seq_number(w + part[0], plen[0], &s.from)) return 0;
+    if (!bgl_seq_number(w + part[1], plen[1], &s.to)) return 0;
+    s.letters = 0;
+    s.longest = (unsigned int)(plen[0] > plen[1] ? plen[0] : plen[1]);
+    s.width = (bgl_seq_is_padded(w + part[0], plen[0]) || bgl_seq_is_padded(w + part[1], plen[1])) ? s.longest : 0;
+    *out = s;
+    return 1;
+}
+
+static int bgl_seq_has_value(const bgl_sequence *s, long value) {
+    long lo = s->from < s->to ? s->from : s->to;
+    long hi = s->from < s->to ? s->to : s->from;
+    unsigned long diff;
+    if (value < lo || value > hi) return 0;
+    /* upstream: the absolute difference as a 128-bit number.  It fits 64 unsigned bits. */
+    if (value >= s->from) diff = (unsigned long)value - (unsigned long)s->from;
+    else diff = (unsigned long)s->from - (unsigned long)value;
+    return diff % (unsigned long)s->step == 0;
+}
+
+/* bash expands the `\` in a range like {A..z} to nothing */
+static int bgl_seq_has_nothing(const bgl_sequence *s) { return s->letters && bgl_seq_has_value(s, (long)'\\'); }
+
+/* Sequence::has: `text` is spelled exactly like one of the sequence's values */
+static int bgl_seq_has(const bgl_sequence *s, const unsigned char *text, long n) {
+    const unsigned char *digits = text;
+    long dn = n;
+    long zeros = 0;
+    long value;
+    if (s->letters) return text[0] != '\\' && bgl_seq_has_value(s, (long)text[0]);
+    if (dn > 0 && digits[0] == '-') { digits = digits + 1; dn = dn - 1; }
+    if (dn == 0 || (digits[0] == '0' && dn > 1 && (unsigned long)n != s->width)) return 0;
+    while (zeros < dn && digits[zeros] == '0') zeros = zeros + 1;
+    if (zeros > dn - 1) zeros = dn - 1;
+    if (!bgl_parse_i64(text, n, &value)) return 0;
+    if (!bgl_seq_has_value(s, value)) return 0;
+    if (value == 0 && dn < n) return 0;
+    if (zeros == 0) return (unsigned long)n >= s->width;
+    return (unsigned long)n == s->width;
+}
+
+/* ---- Parsed: the groups of a pattern ---- */
+
+static void bgl_parsed_init(bgl_parsed *p) {
+    p->alt = 0; p->n = 0; p->cap = 0;
+    p->regularity = BGL_IRREGULAR;
+    p->has_group = 0; p->has_choice = 0; p->is_one_segment = 0; p->wildcards = 0;
+    p->top = 0; p->front_end = 0; p->first_group = BGL_U32_MAX;
+    p->is_read = 0; p->oom = 0;
+}
+
+static void bgl_parsed_free(bgl_parsed *p) { if (p->alt) free(p->alt); p->alt = 0; p->n = 0; p->cap = 0; }
+
+static int bgl_parsed_is_regular(const bgl_parsed *p) {
+    return p->regularity == BGL_PLAIN_TEXT || p->regularity == BGL_REGULAR;
+}
+
+static void bgl_parsed_push(bgl_parsed *p, unsigned int start) {
+    bgl_alternative a;
+    if (p->n == p->cap) {
+        long ncap = p->cap ? p->cap * 2 : 8;
+        bgl_alternative *np = (bgl_alternative *)realloc(p->alt, (unsigned long)ncap * sizeof(bgl_alternative));
+        if (!np) { p->oom = 1; return; }
+        p->alt = np;
+        p->cap = ncap;
+    }
+    a.start = start; a.end = 0; a.next = BGL_U32_MAX; a.close = 0; a.choice = BGL_CHOICE_NO;
+    p->alt[p->n] = a;
+    p->n = p->n + 1;
+}
+
+static int bgl_group_kind(unsigned int ch) { return (ch == '{' || ch == ',' || ch == '}') ? BGL_BRACE : BGL_PAREN; }
+
+/* Alternative::is_optional: on a group's first alternative, whether the group is a ?(a) */
+static int bgl_is_optional(const bgl_alternative *a, const unsigned char *glob) {
+    return glob[a->start - 1] == '(' && glob[a->start - 2] == '?';
+}
+
+/* At the start of the pattern, after a `/`, or at the start of an alternative of a group that
+ * starts a segment. */
+static int bgl_read_starts_segment(const unsigned char *glob, unsigned int at, unsigned int top, unsigned int escaped,
+                                   unsigned int depth, const bgl_open *group) {
+    return at <= top || (glob[at - 1] == '/' && escaped != at - 1) ||
+           (depth > 0 && group->starts_segment && group->last_start == at);
+}
+
+/* Parsed::read: finds all groups in one pass over the pattern */
+static void bgl_parsed_read(bgl_parsed *self, const unsigned char *glob, unsigned int gn) {
+    bgl_open group;
+    bgl_vec outer;
+    unsigned int depth = 0;
+    unsigned int top = bgl_negations(glob, gn);
+    int is_regular = 1;
+    int has_group = 0;
+    int has_choice = 0;
+    unsigned int wildcards = 0;
+    unsigned int count[2];
+    unsigned int no_class_from = BGL_U32_MAX;
+    unsigned int escaped = BGL_U32_MAX;
+    unsigned int i = top;
+    unsigned int front_end;
+    unsigned int k;
+    int is_plain_text;
+    int has_star = 0;
+    int has_separator_class = 0;
+    int is_one_segment = 1;
+    long g;
+
+    self->is_read = 1;
+    bgl_vec_init(&outer, (long)sizeof(bgl_open));
+    group.kind = BGL_PAREN; group.is_plain = 0; group.has_one_length = 0; group.first = 0; group.last = 0;
+    group.first_len = 0; group.last_start = 0; group.starts_segment = 0;
+    count[0] = 0; count[1] = 0;
+
+    while (i < gn && (bgl_is_plain[glob[i]] || glob[i] == '/')) i = i + 1;
+    front_end = i;
+    is_plain_text = i == gn;
+    for (k = top; k < i; k = k + 1) if (glob[k] == '/') is_one_segment = 0;
+
+    while (i < gn && !self->oom) {
+        unsigned int ch = glob[i];
+        if (bgl_is_text[ch]) { i = i + 1; continue; }
+        group.is_plain = group.is_plain && bgl_is_plain[ch];
+        if (ch == '*' || ch == '?' || ch == '[') wildcards = wildcards + 1;
+        if (ch == '*') has_star = 1;
+        if (ch == '/') {
+            is_one_segment = 0;
+        } else if (ch == '?' || ch == '!' || ch == '+' || ch == '@') {
+        } else if (ch == ',' || ch == '|') {
+            if (depth > 0 && group.kind == bgl_group_kind(ch)) {
+                unsigned int next = (unsigned int)self->n;
+                unsigned int len = i - group.last_start;
+                self->alt[group.last].end = i;
+                self->alt[group.last].next = next;
+                if (group.first == group.last) group.first_len = len;
+                else group.has_one_length = group.has_one_length && len == group.first_len;
+                group.last = next;
+                group.last_start = i + 1;
+                bgl_parsed_push(self, i + 1);
+            }
+        } else if ((ch == '{' || ch == '(') &&
+                   (ch == '{' || (i > 0 && escaped != i - 1 &&
+                                  (glob[i - 1] == '?' || glob[i - 1] == '*' || glob[i - 1] == '+' ||
+                                   glob[i - 1] == '@' || glob[i - 1] == '!')))) {
+            unsigned int at = ch == '(' ? i - 1 : i;
+            bgl_open inner;
+            if (glob[at] == '!') is_one_segment = 0;
+            inner.kind = bgl_group_kind(ch);
+            inner.is_plain = ch == '{' || glob[i - 1] == '@' || glob[i - 1] == '?';
+            inner.has_one_length = 1;
+            inner.first = (unsigned int)self->n;
+            inner.last = (unsigned int)self->n;
+            inner.first_len = 0;
+            inner.last_start = i + 1;
+            inner.starts_segment = bgl_read_starts_segment(glob, at, top, escaped, depth, &group);
+            if (depth > 0) bgl_vec_push(&outer, &group, &self->oom);
+            group = inner;
+            depth = depth + 1;
+            count[group.kind] = count[group.kind] + 1;
+            bgl_parsed_push(self, i + 1);
+        } else if ((ch == '}' || ch == ')') && count[bgl_group_kind(ch)] > 0) {
+            bgl_alternative *it;
+            int is_innermost;
+            int is_optional;
+            bgl_sequence seq;
+            /* Groups of the other kind that are still open inside it stay unclosed. */
+            while (group.kind != bgl_group_kind(ch)) {
+                count[group.kind] = count[group.kind] - 1;
+                is_regular = 0;
+                depth = depth - 1;
+                if (outer.n > 0) { outer.n = outer.n - 1; group = ((bgl_open *)outer.p)[outer.n]; }
+            }
+            count[group.kind] = count[group.kind] - 1;
+            depth = depth - 1;
+            self->alt[group.last].end = i;
+            is_innermost = (long)group.first + 1 == self->n;
+            it = &self->alt[group.first];
+            it->close = i;
+            is_optional = bgl_is_optional(it, glob);
+            if (group.is_plain && (group.first != group.last || is_optional)) {
+                if (depth > 0) it->choice = BGL_CHOICE_NO;
+                else if (i + 1 >= gn) it->choice = BGL_CHOICE_REST_OF_PATH;
+                else if (glob[i + 1] == '/') it->choice = BGL_CHOICE_REST_OF_SEGMENT;
+                else if (!is_optional && group.has_one_length && group.first_len > 0 &&
+                         group.first_len == i - group.last_start) it->choice = BGL_CHOICE_ONE_LENGTH;
+                else it->choice = BGL_CHOICE_NO;
+            }
+            if (it->choice == BGL_CHOICE_NO) has_group = 1; else has_choice = 1;
+            /* A group inside it rules out a sequence. */
+            if (group.kind == BGL_BRACE && is_innermost && bgl_seq_read(glob + it->start, (long)(i - it->start), &seq))
+                it->next = BGL_IS_SEQUENCE;
+            if (outer.n > 0) {
+                outer.n = outer.n - 1;
+                group = ((bgl_open *)outer.p)[outer.n];
+                group.is_plain = 0;
+            }
+        } else if (ch == '*' && i + 1 < gn && glob[i + 1] == '*') {
+            /* Only a `**` that is a whole segment of the pattern. */
+            is_regular = is_regular && (i + 2 >= gn || glob[i + 2] == '/') &&
+                         bgl_read_starts_segment(glob, i, top, escaped, depth, &group);
+            is_one_segment = 0;
+            i = i + 1;
+        } else if (ch == '\\') {
+            i = i + 1;
+            escaped = i;
+            /* On Windows an escaped `\` matches a separator.  At the end it escapes nothing. */
+            is_regular = is_regular && i < gn && glob[i] != '\\';
+            if (i < gn && glob[i] == '/') is_one_segment = 0;
+            if (i < gn) i = i + bgl_wtf8_len(glob[i]) - 1;
+        } else if (ch >= 0x80) {
+            i = i + bgl_wtf8_len(ch) - 1;
+        } else if (ch == '[' && i < no_class_from) {
+            int may_be_separator = 0;
+            long end = bgl_class_shape(glob, gn, i, &may_be_separator);
+            if (end >= 0) {
+                if (glob[i + 1] == '(') is_regular = 0;
+                if (may_be_separator) has_separator_class = 1;
+                i = (unsigned int)end - 1;
+            } else {
+                no_class_from = i;
+                is_regular = 0;
+            }
+        }
+        i = i + 1;
+    }
+
+    if (is_plain_text) self->regularity = BGL_PLAIN_TEXT;
+    else if (!is_regular || depth > 0) self->regularity = BGL_IRREGULAR;
+    else if (!has_separator_class) self->regularity = BGL_REGULAR;
+    else if (!has_star && self->n == 0) self->regularity = BGL_FIXED;
+    else self->regularity = BGL_IRREGULAR;
+    self->has_group = has_group || (has_choice && !bgl_parsed_is_regular(self));
+    self->is_one_segment = is_one_segment;
+    self->has_choice = has_choice;
+    self->wildcards = wildcards < 2 ? (int)wildcards : 2;
+
+    g = 0;
+    while (g < self->n && self->alt[g].close > 0 &&
+           self->alt[g].start - (glob[self->alt[g].start - 1] == '{' ? 1u : 2u) == front_end) {
+        const bgl_alternative *it = &self->alt[g];
+        if (it->choice == BGL_CHOICE_NO || !bgl_parsed_is_regular(self)) {
+            self->first_group = (unsigned int)g;
+            break;
+        }
+        front_end = it->close + 1;
+        while (front_end < gn && (bgl_is_plain[glob[front_end]] || glob[front_end] == '/')) front_end = front_end + 1;
+        while (g < self->n && self->alt[g].start < front_end) g = g + 1;
+    }
+    self->front_end = front_end;
+    self->top = top;
+    bgl_vec_free(&outer);
+}
+
+/* Parsed::group_at: the index of the group whose first alternative starts at `start`, or -1 */
+static long bgl_group_at(const bgl_parsed *self, unsigned int start) {
+    long lo = 0;
+    long hi = self->n;
+    while (lo < hi) {
+        long mid = lo + (hi - lo) / 2;
+        if (self->alt[mid].start == start) return self->alt[mid].close > 0 ? mid : -1;
+        if (self->alt[mid].start < start) lo = mid + 1;
+        else hi = mid;
+    }
+    return -1;
+}
+
+/* take_choice: matches the Choice whose first alternative is number `first`.  1 with the pattern
+ * index and the path index after it, else 0. */
+static int bgl_take_choice(const bgl_parsed *self, long first, const bgl_text *t, unsigned int path_index,
+                           unsigned int *glob_out, unsigned int *path_out) {
+    const bgl_alternative *group = &self->alt[first];
+    const unsigned char *rest = t->path + path_index;
+    unsigned int rest_len = t->pn - path_index;
+    unsigned int taken;
+    unsigned long next = (unsigned long)first;
+    if (group->choice == BGL_CHOICE_REST_OF_SEGMENT) {
+        taken = 0;
+        while (taken < rest_len && !bgl_sep(rest[taken], t->style)) taken = taken + 1;
+    } else if (group->choice == BGL_CHOICE_REST_OF_PATH) {
+        taken = rest_len;
+    } else {
+        taken = group->end - group->start;
+        if (taken > rest_len) return 0;
+    }
+    while (next < (unsigned long)self->n) {
+        const bgl_alternative *it = &self->alt[next];
+        if (it->end - it->start == taken && memcmp(rest, t->glob + it->start, taken) == 0) {
+            *glob_out = group->close + 1;
+            *path_out = path_index + taken;
+            return 1;
+        }
+        next = it->next;
+    }
+    if (taken == 0 && bgl_is_optional(group, t->glob)) {
+        *glob_out = group->close + 1;
+        *path_out = path_index;
+        return 1;
+    }
+    return 0;
+}
+
+/* Parsed::take_front: the index of the path after what the front of the pattern takes, or -1 */
+static long bgl_take_front(const bgl_parsed *self, const bgl_text *t, unsigned int glob_start) {
+    unsigned int i = glob_start;
+    unsigned int path_index = 0;
+    while (i < self->front_end) {
+        unsigned int wanted = t->glob[i];
+        unsigned int found;
+        if (!bgl_is_plain[wanted] && wanted != '/') {
+            unsigned int start = i + (wanted == '{' ? 1u : 2u);
+            long first = bgl_group_at(self, start);
+            if (first < 0) return -1;
+            if (!bgl_take_choice(self, first, t, path_index, &i, &path_index)) return -1;
+            continue;
+        }
+        if (path_index >= t->pn) return -1;
+        found = t->path[path_index];
+        if (wanted != found && !(wanted == '/' && bgl_sep(found, t->style))) return -1;
+        i = i + 1;
+        path_index = path_index + 1;
+    }
+    return (long)path_index;
+}
+
+/* Alternative::may_start_at and may_go_on_at */
+static int bgl_alt_may_start(const bgl_alternative *a, const bgl_text *t, unsigned int path_index) {
+    unsigned int first = t->glob[a->start];
+    const unsigned char *text = t->glob + a->start;
+    unsigned int n = a->end - a->start;
+    unsigned int literal = 0;
+    if (a->start != a->end) {
+        if (path_index < t->pn) {
+            if (bgl_is_plain[first]) { if (t->path[path_index] != first) return 0; }
+            else if (first == '[') {
+                unsigned int len;
+                unsigned int c = bgl_decode(t->path, t->pn, path_index, &len);
+                if (bgl_class_has(t->glob, t->gn, a->start, c) == 0) return 0;
+            }
+        } else if (bgl_is_plain[first]) return 0;
+    }
+    while (literal < n && bgl_is_plain[text[literal]]) literal = literal + 1;
+    return t->pn - path_index >= literal && memcmp(t->path + path_index, text, literal) == 0;
+}
+
+/* Parsed::may_start_at: 0 if the next bytes of the path rule out every alternative of the group
+ * whose first alternative is number `first`, and the group has to take one */
+static int bgl_may_start_at(const bgl_parsed *self, unsigned long first, const bgl_text *t, unsigned int path_index) {
+    const bgl_alternative *it;
+    unsigned long next = first;
+    if (first >= (unsigned long)self->n) return 1;
+    it = &self->alt[first];
+    if (it->next == BGL_IS_SEQUENCE ||
+        (t->glob[it->start - 1] == '(' && t->glob[it->start - 2] != '@' && t->glob[it->start - 2] != '+'))
+        return 1;
+    while (next < (unsigned long)self->n) {
+        it = &self->alt[next];
+        if (bgl_alt_may_start(it, t, path_index)) return 1;
+        next = it->next;
+    }
+    return 0;
+}
+
+/* ---- Program: a pattern, prepared for a walk ----
+ *
+ * There is a node for each byte of the pattern from `start` on, then one for the end of the
+ * pattern, then one for each !(a) group ("one of its alternatives matches").  What a node does is
+ * in the masks, 64 nodes to a word.  See upstream's `Program` for the reasoning. */
+
+static void bgl_program_init(bgl_program *p) {
+    bgl_vec_init(&p->masks, (long)sizeof(bgl_masks));
+    bgl_vec_init(&p->implied, (long)sizeof(unsigned long));
+    bgl_vec_init(&p->lists, (long)sizeof(unsigned int));
+    bgl_vec_init(&p->far, (long)sizeof(bgl_nodes));
+    bgl_vec_init(&p->repeats, (long)sizeof(unsigned int));
+    bgl_vec_init(&p->ends, (long)sizeof(bgl_nodes));
+    bgl_vec_init(&p->sequences, (long)sizeof(bgl_sequence));
+    p->start = 0;
+    p->oom = 0;
+}
+
+static void bgl_program_free(bgl_program *p) {
+    bgl_vec_free(&p->masks); bgl_vec_free(&p->implied); bgl_vec_free(&p->lists); bgl_vec_free(&p->far);
+    bgl_vec_free(&p->repeats); bgl_vec_free(&p->ends); bgl_vec_free(&p->sequences);
+}
+
+static void bgl_implied_extend(bgl_program *p) {
+    unsigned long zero = 0;
+    int k;
+    for (k = 0; k < 64; k = k + 1) bgl_vec_push(&p->implied, &zero, &p->oom);
+}
+
+/* Reader::store: stores what has been read, and goes on to the 64 nodes number `word` */
+static void bgl_reader_store(bgl_reader *r, unsigned long word, int is_last) {
+    while (r->word < word) {
+        bgl_masks it = r->masks;
+        bgl_masks stored = it;
+        bgl_masks fresh;
+        stored.bytes = ~it.bytes;
+        bgl_vec_push(&r->program->masks, &stored, &r->program->oom);
+        if (is_last && r->word + 1 == word) return;
+        bgl_implied_extend(r->program);
+        memset(&fresh, 0, sizeof fresh);
+        fresh.nots_before = it.nots_before + (unsigned int)__builtin_popcountl(it.nots);
+        fresh.sequences_before = it.sequences_before + (unsigned int)__builtin_popcountl(it.sequences);
+        fresh.repeats_before = it.repeats_before + (unsigned int)__builtin_popcountl(it.repeats);
+        fresh.listed_before = it.listed_before + (unsigned int)__builtin_popcountl(it.listed);
+        r->masks = fresh;
+        r->word = r->word + 1;
+    }
+}
+
+/* Reader::list: some of what follows from the node of `bit` is not among the same 64 nodes */
+static void bgl_reader_list(bgl_reader *r, unsigned long bit) {
+    bgl_nodes last;
+    unsigned int listed = (unsigned int)r->listed;
+    r->masks.listed = r->masks.listed | bit;
+    last.word = r->next_implies.word | BGL_IS_LAST;
+    last.mask = r->next_implies.mask;
+    bgl_vec_push(&r->program->far, &last, &r->program->oom);
+    bgl_vec_push(&r->program->lists, &listed, &r->program->oom);
+    r->listed = (unsigned long)r->program->far.n;
+}
+
+/* Reader::at: the bit of `node` in the masks being read.  Every imply since the last call was
+ * about it.  Nodes come in ascending order. */
+static unsigned long bgl_reader_at(bgl_reader *r, unsigned long node) {
+    unsigned long bit;
+    if (node / 64 != r->word) bgl_reader_store(r, node / 64, 0);
+    bit = 1UL << (node % 64);
+    if (r->next_implies.mask != 0) {
+        r->masks.unsettled = r->masks.unsettled | bit;
+        if ((unsigned long)r->next_implies.word == r->word && r->listed == (unsigned long)r->program->far.n) {
+            if ((long)node < r->program->implied.n) ((unsigned long *)r->program->implied.p)[node] = r->next_implies.mask;
+        } else bgl_reader_list(r, bit);
+        r->next_implies.mask = 0;
+    }
+    return bit;
+}
+
+static unsigned long bgl_reader_not_byte_at(bgl_reader *r, unsigned long node) {
+    unsigned long bit = bgl_reader_at(r, node);
+    r->masks.bytes = r->masks.bytes | bit;
+    return bit;
+}
+
+/* Reader::imply: `nodes` match wherever the next node that `at` is asked for does */
+static void bgl_reader_imply(bgl_reader *r, bgl_nodes nodes) {
+    if (r->next_implies.mask == 0) r->next_implies = nodes;
+    else if (r->next_implies.word == nodes.word) r->next_implies.mask = r->next_implies.mask | nodes.mask;
+    else bgl_vec_push(&r->program->far, &nodes, &r->program->oom);
+}
+
+static void bgl_reader_imply_node(bgl_reader *r, unsigned int node) {
+    bgl_nodes nodes;
+    nodes.word = node / 64;
+    nodes.mask = 1UL << (node % 64);
+    bgl_reader_imply(r, nodes);
+}
+
+static void bgl_reader_leave_out_many(bgl_reader *r, unsigned long from, unsigned long to) {
+    while (from < to) {
+        unsigned long end = (from / 64 + 1) * 64;
+        bgl_reader_store(r, from / 64, 0);
+        if (to < end) end = to;
+        r->masks.bytes = r->masks.bytes | ((~0UL >> (64 - (end - from))) << (from % 64));
+        from = end;
+    }
+}
+
+/* Reader::leave_out: the nodes in from..to take nothing */
+static void bgl_reader_leave_out(bgl_reader *r, unsigned long from, unsigned long to) {
+    if (to - from == 1 && from / 64 == r->word) r->masks.bytes = r->masks.bytes | (1UL << (from % 64));
+    else bgl_reader_leave_out_many(r, from, to);
+}
+
+/* Reader::sequence: reads a sequence like {1..3}.  `bit` is for its `{`, and `after` is the node
+ * after its `}`. */
+static void bgl_reader_sequence(bgl_reader *r, unsigned long bit, const unsigned char *written, unsigned long wn,
+                                unsigned long after) {
+    unsigned long first = after - wn - 2;
+    unsigned long digits;
+    unsigned long digit;
+    bgl_sequence seq;
+    r->masks.bytes = r->masks.bytes | bit;
+    if (!bgl_seq_read(written, (long)wn, &seq)) { bgl_reader_leave_out_many(r, first, after); return; }
+    r->masks.sequences = r->masks.sequences | bit;
+    r->masks.unsettled = r->masks.unsettled | bit;
+    /* Its digits are the last nodes, so that the last digit goes on after the sequence. */
+    digits = after - (unsigned long)seq.longest;
+    bgl_vec_push(&r->program->sequences, &seq, &r->program->oom);
+    bgl_reader_leave_out_many(r, first + 1, digits);
+    for (digit = digits; digit < after; digit = digit + 1) {
+        unsigned long b;
+        bgl_reader_imply_node(r, (unsigned int)first);
+        b = bgl_reader_at(r, digit);
+        r->masks.bytes = r->masks.bytes | b;
+        r->masks.digits = r->masks.digits | b;
+    }
+    bgl_reader_imply_node(r, (unsigned int)first);
+}
+
+/* which masks a node gets besides "not a byte" */
+enum {
+    BGL_M_REPEATS = 1, BGL_M_LOOPS = 2, BGL_M_WILDCARDS = 4, BGL_M_SKIPS = 8, BGL_M_TRAILING_SKIPS = 16,
+    BGL_M_NOT_AT_END = 32, BGL_M_ANYS = 64, BGL_M_CLASSES = 128, BGL_M_SEPARATORS = 256, BGL_M_ESCAPES = 512
+};
+
+/* upstream's node! macro: says what the node for index `at` of the pattern is, other than a byte */
+static unsigned int bgl_node(bgl_reader *r, unsigned long at, unsigned long start, int which) {
+    unsigned long node = at - start;
+    unsigned long bit = bgl_reader_not_byte_at(r, node);
+    if (which & BGL_M_REPEATS) r->masks.repeats = r->masks.repeats | bit;
+    if (which & BGL_M_LOOPS) r->masks.loops = r->masks.loops | bit;
+    if (which & BGL_M_WILDCARDS) r->masks.wildcards = r->masks.wildcards | bit;
+    if (which & BGL_M_SKIPS) r->masks.skips = r->masks.skips | bit;
+    if (which & BGL_M_TRAILING_SKIPS) r->masks.trailing_skips = r->masks.trailing_skips | bit;
+    if (which & BGL_M_NOT_AT_END) r->masks.not_at_end = r->masks.not_at_end | bit;
+    if (which & BGL_M_ANYS) r->masks.anys = r->masks.anys | bit;
+    if (which & BGL_M_CLASSES) r->masks.classes = r->masks.classes | bit;
+    if (which & BGL_M_SEPARATORS) r->masks.separators = r->masks.separators | bit;
+    if (which & BGL_M_ESCAPES) r->masks.escapes = r->masks.escapes | bit;
+    return (unsigned int)node;
+}
+
+/* The start of an alternative only counts if the group itself starts a segment. */
+static int bgl_starts_segment_at(const unsigned char *glob, unsigned long index, unsigned long part_start,
+                                 const bgl_vec *open) {
+    if (open->n > 0 && index == part_start) return ((bgl_unfinished *)open->p)[open->n - 1].starts_segment;
+    return index <= part_start || glob[index - 1] == '/';
+}
+
+/* Program::read: fills a new program */
+static void bgl_program_read(bgl_program *self, const unsigned char *glob, unsigned int gn_, const bgl_parsed *parsed,
+                             unsigned long start) {
+    const bgl_alternative *alternatives = parsed->alt;
+    unsigned long nalt = (unsigned long)parsed->n;
+    unsigned long gn = gn_;
+    unsigned long part_start;
+    unsigned long i = start;
+    bgl_reader to;
+    bgl_vec open;
+    bgl_vec earlier_ends;
+    bgl_vec waiting;
+    unsigned long alternative_end = ~0UL;
+    unsigned long no_class_from = ~0UL;
+    unsigned long next_group = 0;
+    unsigned int next_extra = (unsigned int)(gn - start + 1);
+    unsigned long end;
+    unsigned long nodes;
+
+    if (start >= 1 && (glob[start - 1] == '}' || glob[start - 1] == ')') && bgl_parsed_is_regular(parsed))
+        part_start = start - 1;
+    else part_start = bgl_negations(glob, gn_);
+    self->start = (unsigned int)start;
+    bgl_implied_extend(self);
+    to.program = self;
+    memset(&to.masks, 0, sizeof to.masks);
+    to.word = 0;
+    to.next_implies.word = 0; to.next_implies.mask = 0;
+    to.listed = 0;
+    bgl_vec_init(&open, (long)sizeof(bgl_unfinished));
+    bgl_vec_init(&earlier_ends, (long)sizeof(bgl_nodes));
+    bgl_vec_init(&waiting, (long)sizeof(bgl_waiting));
+
+    while (!self->oom) {
+        unsigned int ch;
+        int has_next;
+        unsigned int next;
+        if (i == alternative_end && open.n > 0) {
+            bgl_unfinished *group = &((bgl_unfinished *)open.p)[open.n - 1];
+            bgl_alternative it = alternatives[group->alternative];
+            /* One empty alternative is enough. */
+            int is_empty = it.start == it.end;
+            int had_empty = 0;
+            long e;
+            if (is_empty) { had_empty = group->has_empty_alternative; group->has_empty_alternative = 1; }
+            if (is_empty && had_empty) {
+                bgl_reader_leave_out(&to, i - start, i - start + 1);
+            } else {
+                unsigned int at_end = bgl_node(&to, i, start, 0);
+                if (group->ends.word != at_end / 64) {
+                    if (group->ends.mask != 0) bgl_vec_push(&earlier_ends, &group->ends, &self->oom);
+                    group->ends.word = at_end / 64;
+                    group->ends.mask = 0;
+                }
+                group->ends.mask = group->ends.mask | (1UL << (at_end % 64));
+            }
+            if (i != (unsigned long)group->close) {
+                bgl_reader_imply_node(&to, group->any);
+                group->alternative = it.next;
+                alternative_end = alternatives[it.next].end;
+                i = i + 1;
+                part_start = i;
+                continue;
+            }
+            if (group->kind == '*' || group->kind == '+') {
+                bgl_nodes last;
+                unsigned int at_ends = (unsigned int)self->ends.n;
+                if ((long)group->repeat < self->repeats.n) ((unsigned int *)self->repeats.p)[group->repeat] = at_ends;
+                for (e = (long)group->earlier_ends; e < earlier_ends.n; e = e + 1)
+                    bgl_vec_push(&self->ends, &((bgl_nodes *)earlier_ends.p)[e], &self->oom);
+                last.word = group->ends.word | BGL_IS_LAST;
+                last.mask = group->ends.mask;
+                bgl_vec_push(&self->ends, &last, &self->oom);
+            }
+            bgl_reader_imply(&to, group->ends);
+            for (e = (long)group->earlier_ends; e < earlier_ends.n; e = e + 1)
+                bgl_reader_imply(&to, ((bgl_nodes *)earlier_ends.p)[e]);
+            earlier_ends.n = (long)group->earlier_ends;
+            if (group->kind == '?' || group->kind == '*') bgl_reader_imply_node(&to, group->node);
+            else if (group->kind == '!') bgl_reader_imply_node(&to, group->node + 1);
+            open.n = open.n - 1;
+            if (open.n > 0) alternative_end = alternatives[((bgl_unfinished *)open.p)[open.n - 1].alternative].end;
+            else alternative_end = ~0UL;
+            part_start = i;
+            i = i + 1;
+            continue;
+        }
+        if (i >= gn) break;
+        ch = glob[i];
+        if (bgl_is_plain[ch]) {
+            unsigned long stop = alternative_end < gn ? alternative_end : gn;
+            bgl_reader_at(&to, i - start);
+            i = i + 1;
+            while (i < stop && bgl_is_plain[glob[i]]) i = i + 1;
+            continue;
+        }
+        has_next = i + 1 < gn;
+        next = has_next ? glob[i + 1] : 0;
+        if (ch == '{' || (has_next && next == '(' && (ch == '*' || ch == '?' || ch == '+' || ch == '@' || ch == '!'))) {
+            unsigned long first = i + (ch == '{' ? 1 : 2);
+            while (next_group < nalt && (unsigned long)alternatives[next_group].start < first) next_group = next_group + 1;
+            if (next_group < nalt && (unsigned long)alternatives[next_group].start == first &&
+                alternatives[next_group].close > 0) {
+                bgl_alternative it = alternatives[next_group];
+                int starts_segment;
+                unsigned int node;
+                unsigned int any;
+                bgl_unfinished un;
+                if (it.next == BGL_IS_SEQUENCE) {
+                    unsigned long bit = bgl_reader_at(&to, i - start);
+                    part_start = it.close;
+                    i = part_start + 1;
+                    bgl_reader_sequence(&to, bit, glob + first, part_start - first, i - start);
+                    continue;
+                }
+                starts_segment = bgl_starts_segment_at(glob, i, part_start, &open);
+                node = bgl_node(&to, i, start, 0);
+                any = node;
+                if (ch == '{') {
+                } else if (ch == '*') {
+                    bgl_reader_imply_node(&to, node);
+                    any = bgl_node(&to, i + 1, start, BGL_M_REPEATS);
+                } else if (ch == '!') {
+                    unsigned long bit = 1UL << (node % 64);
+                    to.masks.unsettled = to.masks.unsettled | bit;
+                    to.masks.nots = to.masks.nots | bit;
+                    to.masks.wildcards = to.masks.wildcards | bit;
+                    bgl_reader_imply_node(&to, node);
+                    bgl_node(&to, i + 1, start, BGL_M_LOOPS);
+                    any = next_extra;
+                    next_extra = next_extra + 1;
+                } else {
+                    if (ch == '+') to.masks.repeats = to.masks.repeats | (1UL << (node % 64));
+                    bgl_reader_leave_out(&to, i + 1 - start, i + 2 - start);
+                }
+                if (ch == '*' || ch == '+') {
+                    unsigned int zero = 0;
+                    bgl_vec_push(&self->repeats, &zero, &self->oom);
+                }
+                bgl_reader_imply_node(&to, any);
+                un.kind = (int)ch;
+                un.starts_segment = starts_segment;
+                un.has_empty_alternative = 0;
+                un.node = node;
+                un.any = any;
+                un.repeat = (unsigned int)self->repeats.n - 1u;
+                un.ends.word = 0; un.ends.mask = 0;
+                un.earlier_ends = (unsigned int)earlier_ends.n;
+                un.alternative = (unsigned int)next_group;
+                un.close = it.close;
+                if (open.n > 0 && alternative_end == (unsigned long)it.close + 1)
+                    un.outside = ((bgl_unfinished *)open.p)[open.n - 1].outside;
+                else un.outside = it.close + 1;
+                bgl_vec_push(&open, &un, &self->oom);
+                alternative_end = it.end;
+                i = first;
+                part_start = first;
+                continue;
+            }
+        }
+        if (ch == '*' && has_next && next == '*' && !(i + 2 < gn && glob[i + 2] == '(')) {
+            /* `**(a)` is `*` followed by `*(a)`. */
+            unsigned int at32 = (unsigned int)i;
+            unsigned long at;
+            unsigned long after;
+            int starts_segment;
+            unsigned long outside;
+            int is_last;
+            bgl_skip_globstars(glob, gn_, &at32);
+            at = at32;
+            after = at + 2;
+            starts_segment = open.n > 0 && bgl_starts_segment_at(glob, at, part_start, &open);
+            if (open.n > 0 && alternative_end == after) outside = ((bgl_unfinished *)open.p)[open.n - 1].outside;
+            else outside = after;
+            /* `**` + `/**` is the last `**`. */
+            if (at > i) {
+                unsigned int first = bgl_node(&to, i, start, 0);
+                bgl_reader_leave_out(&to, i + 1 - start, at - start);
+                bgl_reader_imply_node(&to, first);
+            }
+            i = after;
+            /* `{**,a}/b`: the `/` that makes this a globstar comes after the group. */
+            if (starts_segment && outside > after && outside < gn && glob[outside] == '/') {
+                bgl_waiting w;
+                unsigned int node = bgl_node(&to, at, start, 0);
+                w.at = (unsigned int)outside; w.node = node;
+                bgl_vec_push(&waiting, &w, &self->oom);
+                bgl_reader_imply_node(&to, node);
+                bgl_node(&to, at + 1, start, BGL_M_SKIPS | BGL_M_WILDCARDS);
+                continue;
+            }
+            /* `{a,b/**}`: the pattern ends right after the group. */
+            is_last = after == gn || (starts_segment && outside == gn);
+            if (((after >= part_start ? after - part_start : 0) < 3 || glob[after - 3] == '/') &&
+                (is_last || glob[after] == '/')) {
+                unsigned int node;
+                if (!is_last && gn - after == 2 && glob[after] == '/' && glob[after + 1] == '*')
+                    node = bgl_node(&to, at, start, BGL_M_NOT_AT_END);
+                else node = bgl_node(&to, at, start, 0);
+                bgl_reader_imply_node(&to, node);
+                if (is_last) {
+                    bgl_node(&to, at + 1, start, BGL_M_SKIPS | BGL_M_WILDCARDS | BGL_M_TRAILING_SKIPS);
+                } else {
+                    i = i + 1;
+                    bgl_node(&to, at + 1, start, BGL_M_SKIPS | BGL_M_WILDCARDS);
+                    bgl_node(&to, at + 2, start, 0);
+                }
+                bgl_reader_imply_node(&to, node);
+            } else {
+                unsigned int node = bgl_node(&to, at, start, BGL_M_LOOPS | BGL_M_WILDCARDS);
+                bgl_reader_leave_out(&to, at + 1 - start, at + 2 - start);
+                bgl_reader_imply_node(&to, node);
+            }
+        } else if (ch == '*') {
+            unsigned int node = bgl_node(&to, i, start, BGL_M_LOOPS | BGL_M_WILDCARDS);
+            bgl_reader_imply_node(&to, node);
+            i = i + 1;
+        } else if (ch == '?') {
+            /* The rules for dot segments overlook `?(` and `[(`. */
+            if (has_next && next == '(') bgl_node(&to, i, start, BGL_M_ANYS);
+            else bgl_node(&to, i, start, BGL_M_ANYS | BGL_M_WILDCARDS);
+            i = i + 1;
+        } else {
+            int may = 0;
+            long class_end = -1;
+            if (ch == '[' && i < no_class_from) class_end = bgl_class_shape(glob, gn_, (unsigned int)i, &may);
+            if (class_end >= 0) {
+                if (has_next && next == '(') bgl_node(&to, i, start, BGL_M_CLASSES);
+                else bgl_node(&to, i, start, BGL_M_CLASSES | BGL_M_WILDCARDS);
+                /* The node after it matches wherever the node after the class does. */
+                bgl_reader_leave_out(&to, i + 1 - start, (unsigned long)class_end - start);
+                bgl_reader_imply_node(&to, (unsigned int)(i + 1 - start));
+                i = (unsigned long)class_end;
+            } else if (ch == '/') {
+                bgl_node(&to, i, start, BGL_M_SEPARATORS);
+                while (waiting.n > 0 && (unsigned long)((bgl_waiting *)waiting.p)[waiting.n - 1].at == i) {
+                    bgl_reader_imply_node(&to, ((bgl_waiting *)waiting.p)[waiting.n - 1].node);
+                    waiting.n = waiting.n - 1;
+                }
+                i = i + 1;
+            } else if (ch == '\\' && i + 1 < gn) {
+                unsigned long len = bgl_wtf8_len(glob[i + 1]);
+                if (i + 1 + len > gn) {
+                    bgl_reader_at(&to, i - start);
+                    bgl_reader_leave_out(&to, i - start, gn - start);
+                } else {
+                    if (glob[i + 1] == '/') bgl_node(&to, i, start, BGL_M_SEPARATORS);
+                    else bgl_node(&to, i, start, BGL_M_ESCAPES);
+                    /* The node after it matches wherever the node after the escaped byte does. */
+                    bgl_reader_leave_out(&to, i + 1 - start, i + 2 - start);
+                    bgl_reader_imply_node(&to, (unsigned int)(i + 1 - start));
+                    if (len > 1) bgl_reader_at(&to, i + 2 - start);
+                }
+                i = i + 1 + len;
+            } else {
+                unsigned long stop;
+                if (ch == '[' && i < no_class_from) no_class_from = i;
+                /* The matcher compares as many bytes as the first one announces, whatever they are. */
+                bgl_reader_at(&to, i - start);
+                stop = i + bgl_wtf8_len(ch);
+                if (stop > gn) bgl_reader_leave_out(&to, i - start, gn - start);
+                i = stop;
+            }
+        }
+    }
+    end = gn - start;
+    bgl_reader_at(&to, end);
+    nodes = next_extra;
+    bgl_reader_leave_out_many(&to, end, (nodes + 63) / 64 * 64);
+    bgl_reader_store(&to, (nodes + 63) / 64, 1);
+    bgl_vec_free(&open);
+    bgl_vec_free(&earlier_ends);
+    bgl_vec_free(&waiting);
+}
+
+/* ---- Walk: over the path, from its end to its start ---- */
+
+/* On::takes: `node`, an escape, a class or a digit, takes `byte` or `character` */
+static int bgl_on_takes(const bgl_on *on, unsigned long node, unsigned int byte, unsigned int character) {
+    unsigned int p = on->pattern[node];
+    if (p == '\\') {
+        unsigned int at = (unsigned int)node;
+        return bgl_unescape('\\', on->pattern, on->pattern_len, &at) == byte;
+    }
+    if (p == '[') return bgl_class_has(on->pattern, on->pattern_len, (unsigned int)node, character) == 1;
+    /* Only to rule out most bytes.  bgl_seq_has decides. */
+    return (byte >= '0' && byte <= '9') || byte == '-' || (byte >= 'A' && byte <= 'z');
+}
+
+static int bgl_set_has(const unsigned long *set, unsigned long node) {
+    return (set[node / 64] & (1UL << (node % 64))) != 0;
+}
+
+/* On::has_sequence: decides the sequence number `number` at `node`, which a later node has put
+ * into `set` */
+static int bgl_on_has_sequence(const bgl_on *on, unsigned long index, const unsigned long *set, unsigned long node,
+                               unsigned int number) {
+    const bgl_sequence *seq = &((bgl_sequence *)on->program->sequences.p)[number];
+    unsigned long close = node;
+    unsigned long k;
+    const unsigned char *rest = on->path + index;
+    unsigned long rest_len = (unsigned long)on->pn - index;
+    unsigned long most;
+    unsigned long len;
+    for (k = node; k < on->pattern_len; k = k + 1) if (on->pattern[k] == '}') { close = k; break; }
+    if (bgl_seq_has_nothing(seq) && bgl_set_has(set, close + 1)) return 1;
+    most = rest_len < (unsigned long)seq->longest ? rest_len : (unsigned long)seq->longest;
+    for (len = 1; len <= most; len = len + 1) {
+        if (bgl_set_has(set, close + 1 - len) && bgl_seq_has(seq, rest, (long)len)) return 1;
+    }
+    return 0;
+}
+
+/* On::add: adds the nodes of the list that `list` starts with to `set`, except those that the
+ * place rules out */
+static void bgl_on_add(const bgl_on *on, const bgl_nodes *list, int is_closed, int is_at_end, unsigned long *set) {
+    for (;;) {
+        unsigned long word = list->word & ~BGL_IS_LAST;
+        const bgl_masks *masks = &on->masks[word];
+        unsigned long mask = list->mask;
+        if (is_closed) mask = mask & ~masks->wildcards;
+        if (is_at_end) mask = mask & ~masks->not_at_end;
+        set[word] = set[word] | mask;
+        if (list->word & BGL_IS_LAST) break;
+        list = list + 1;
+    }
+}
+
+/* Walk::take_byte: turns `set`, which is for the index after an ASCII `byte`, into the nodes that
+ * take the byte */
+static void bgl_take_byte(const bgl_on *on, unsigned int byte, int is_closed, unsigned long *set) {
+    int is_separator = bgl_sep(byte, on->style);
+    unsigned long below = 0;
+    long word;
+    for (word = 0; word < on->words; word = word + 1) {
+        const bgl_masks *masks = &on->masks[word];
+        unsigned long after = set[word];
+        unsigned long before = (after >> 1) | (word + 1 < on->words ? set[word + 1] << 63 : 0UL);
+        unsigned long found;
+        unsigned long todo;
+        /* In a long pattern, few nodes are at work at a time. */
+        if ((before | after | below) == 0) continue;
+        if (is_separator) found = (before & masks->separators) | (((after << 1) | below) & masks->skips);
+        else found = (before & masks->anys) | (after & (masks->skips | masks->loops));
+        below = after >> 63;
+        todo = before & masks->bytes;
+        while (todo != 0) {
+            unsigned long node = (unsigned long)__builtin_ctzl(todo);
+            if (on->pattern[(unsigned long)word * 64 + node] == byte) found = found | (1UL << node);
+            todo = todo & (todo - 1);
+        }
+        todo = before & (masks->escapes | masks->digits | masks->classes);
+        while (todo != 0) {
+            unsigned long node = (unsigned long)__builtin_ctzl(todo);
+            if (bgl_on_takes(on, (unsigned long)word * 64 + node, byte, byte)) found = found | (1UL << node);
+            todo = todo & (todo - 1);
+        }
+        if (is_closed) found = found & ~masks->wildcards;
+        set[word] = found;
+    }
+}
+
+static unsigned long bgl_before(const unsigned long *set, long word, long words) {
+    return (set[word] >> 1) | (word + 1 < words ? set[word + 1] << 63 : 0UL);
+}
+
+/* Walk::take_character: makes `now` the nodes that take the byte at `index`, which is not ASCII,
+ * or the character there.  `after_byte` is the set for index + 1, `after_character` the set for
+ * the index after the character. */
+static void bgl_take_character(const bgl_on *on, unsigned long index, int is_closed, unsigned long *now,
+                               const unsigned long *after_byte, const unsigned long *after_character,
+                               unsigned int character) {
+    unsigned int byte = on->path[index];
+    long word;
+    for (word = 0; word < on->words; word = word + 1) {
+        const bgl_masks *masks = &on->masks[word];
+        unsigned long found = (bgl_before(after_character, word, on->words) & masks->anys) |
+                              (after_byte[word] & masks->skips) | (after_character[word] & masks->loops);
+        unsigned long others = (bgl_before(after_byte, word, on->words) & (masks->bytes | masks->escapes)) |
+                               (bgl_before(after_character, word, on->words) & masks->classes);
+        while (others != 0) {
+            unsigned long node = (unsigned long)__builtin_ctzl(others);
+            int takes;
+            if (masks->bytes & (1UL << node)) takes = on->pattern[(unsigned long)word * 64 + node] == byte;
+            else takes = bgl_on_takes(on, (unsigned long)word * 64 + node, byte, character);
+            if (takes) found = found | (1UL << node);
+            others = others & (others - 1);
+        }
+        if (is_closed) found = found & ~masks->wildcards;
+        now[word] = found;
+    }
+}
+
+/* Walk::settle: adds to `set` the nodes that match at `index` because another node of `set` does */
+static void bgl_settle(const bgl_on *on, unsigned long index, int is_closed, unsigned long *set) {
+    int is_at_end = index == (unsigned long)on->pn;
+    long word;
+    for (word = on->words - 1; word >= 0; word = word - 1) {
+        const bgl_masks *masks = &on->masks[word];
+        unsigned long allowed = ~0UL;
+        unsigned long now;
+        unsigned long todo;
+        if (set[word] == 0) continue;
+        if (is_closed) allowed = ~masks->wildcards;
+        if (is_at_end) allowed = allowed & ~masks->not_at_end;
+        now = set[word];
+        todo = now & masks->unsettled;
+        while (todo != 0) {
+            unsigned long at = 63UL - (unsigned long)__builtin_clzl(todo);
+            unsigned long bit = 1UL << at;
+            unsigned long implied;
+            todo = todo ^ bit;
+            if ((masks->nots | masks->sequences | masks->listed) & bit) {
+                set[word] = now;
+                if (masks->nots & bit) {
+                    unsigned long any = (unsigned long)on->pattern_len + 1 + (unsigned long)masks->nots_before +
+                                        (unsigned long)__builtin_popcountl(masks->nots & (bit - 1));
+                    if (bgl_set_has(set, any)) { now = now ^ bit; continue; }
+                } else if (masks->sequences & bit) {
+                    unsigned int number = masks->sequences_before +
+                                          (unsigned int)__builtin_popcountl(masks->sequences & (bit - 1));
+                    if (!bgl_on_has_sequence(on, index, set, (unsigned long)word * 64 + at, number)) {
+                        now = now ^ bit;
+                        continue;
+                    }
+                }
+                if (masks->listed & bit) {
+                    unsigned long list = (unsigned long)masks->listed_before +
+                                         (unsigned long)__builtin_popcountl(masks->listed & (bit - 1));
+                    unsigned int from = ((unsigned int *)on->program->lists.p)[list];
+                    bgl_on_add(on, (bgl_nodes *)on->program->far.p + from, is_closed, is_at_end, set);
+                    now = set[word];
+                    todo = todo | (now & masks->unsettled & (bit - 1));
+                }
+            }
+            implied = on->implied[(unsigned long)word * 64 + at] & allowed;
+            now = now | implied;
+            todo = todo | (implied & masks->unsettled);
+        }
+        set[word] = now;
+    }
+}
+
+/* Walk::settle_idle: settles the idle set, and adds what follows from it to the set for `index` */
+static void bgl_settle_idle(const bgl_on *on, unsigned long index, int is_closed, unsigned long *idle, unsigned long *set) {
+    long word;
+    memcpy(idle, set, (unsigned long)on->words * sizeof(unsigned long));
+    bgl_settle(on, index, is_closed, idle);
+    for (word = 0; word < on->words; word = word + 1) {
+        const bgl_masks *masks = &on->masks[word];
+        unsigned long repeated = idle[word] & masks->repeats;
+        while (repeated != 0) {
+            unsigned long bit = repeated & (~repeated + 1);
+            unsigned int number = masks->repeats_before + (unsigned int)__builtin_popcountl(masks->repeats & (bit - 1));
+            unsigned int from = ((unsigned int *)on->program->repeats.p)[number];
+            repeated = repeated ^ bit;
+            bgl_on_add(on, (bgl_nodes *)on->program->ends.p + from, 0, 0, set);
+        }
+    }
+}
+
+/* Walk::go without a cache: 1, 0, or -ENOMEM */
+static int bgl_walk(const bgl_on *on) {
+    unsigned long stack_words[6 * 4];
+    unsigned long *all = stack_words;
+    unsigned long *sets[5];
+    unsigned long *idle;
+    unsigned long words = (unsigned long)on->words;
+    unsigned long index = (unsigned long)on->pn + 1;
+    int has_repeats = on->program->repeats.n > 0;
+    int answer;
+    int k;
+    if (words > 4) {
+        all = (unsigned long *)malloc(6 * words * sizeof(unsigned long));
+        if (!all) return -ENOMEM;
+    }
+    memset(all, 0, 6 * words * sizeof(unsigned long));
+    for (k = 0; k < 5; k = k + 1) sets[k] = all + (unsigned long)k * words;
+    idle = all + 5 * words;
+    answer = -1;
+    while (index > on->first) {
+        int is_closed;
+        int has_byte;
+        unsigned int byte = 0;
+        int nsets;
+        int any = 0;
+        unsigned long w;
+        index = index - 1;
+        is_closed = on->dots != BGL_DOTS_MATCH &&
+                    bgl_is_closed_segment_at(on->path, on->pn, (unsigned int)index, on->dots, on->style);
+        has_byte = index < (unsigned long)on->pn;
+        if (has_byte) byte = on->path[index];
+        if (has_byte && byte < 128) {
+            bgl_take_byte(on, byte, is_closed, sets[0]);
+        } else if (has_byte) {
+            unsigned long *last = sets[4];
+            unsigned int len;
+            unsigned int character = bgl_decode(on->path, on->pn, (unsigned int)index, &len);
+            sets[4] = sets[3]; sets[3] = sets[2]; sets[2] = sets[1]; sets[1] = sets[0]; sets[0] = last;
+            bgl_take_character(on, index, is_closed, sets[0], sets[1], sets[len], character);
+        } else {
+            unsigned long end = on->pattern_len;
+            sets[0][end / 64] = sets[0][end / 64] | (1UL << (end % 64));
+        }
+        if (has_repeats) bgl_settle_idle(on, index, is_closed, idle, sets[0]);
+        bgl_settle(on, index, is_closed, sets[0]);
+        if (!has_byte) {
+            unsigned long carry = 0;
+            for (w = 0; w < words; w = w + 1) {
+                unsigned long globstars = (sets[0][w] << 1) | carry;
+                carry = sets[0][w] >> 63;
+                sets[0][w] = sets[0][w] | (globstars & on->masks[w].trailing_skips);
+            }
+        }
+        /* No character goes on over a byte that starts one.  Inside one, a character that starts
+         * further ahead may still go on with an earlier set. */
+        nsets = (has_byte && byte >= 0x80 && byte <= 0xBF) ? 4 : 1;
+        for (k = 0; k < nsets && !any; k = k + 1) {
+            for (w = 0; w < words; w = w + 1) if (sets[k][w] != 0) { any = 1; break; }
+        }
+        if (!any) { answer = 0; break; }
+    }
+    if (answer < 0) answer = (sets[0][0] & 1UL) != 0;
+    if (all != stack_words) free(all);
+    return answer;
+}
+
+/* match_groups: matches with a walk instead of the loop.  1, 0 or -ENOMEM. */
+static int bgl_match_groups(const bgl_text *t, unsigned int glob_start, const bgl_parsed *parsed) {
+    long after_front = bgl_take_front(parsed, t, glob_start);
+    bgl_program program;
+    bgl_on on;
+    int answer;
+    if (after_front < 0) return 0;
+    if (parsed->first_group != BGL_U32_MAX && !bgl_may_start_at(parsed, parsed->first_group, t, (unsigned int)after_front))
+        return 0;
+    bgl_program_init(&program);
+    bgl_program_read(&program, t->glob, t->gn, parsed, parsed->front_end);
+    if (program.oom) { bgl_program_free(&program); return -ENOMEM; }
+    on.program = &program;
+    on.masks = (bgl_masks *)program.masks.p;
+    on.words = program.masks.n;
+    on.implied = (unsigned long *)program.implied.p;
+    on.pattern = t->glob + program.start;
+    on.pattern_len = t->gn - program.start;
+    on.path = t->path;
+    on.pn = t->pn;
+    on.first = (unsigned long)after_front;
+    on.style = t->style;
+    on.dots = (t->dots != BGL_DOTS_MATCH && bgl_has_closed_segment_on(t->path, t->pn, t->dots, t->style))
+                  ? t->dots : BGL_DOTS_MATCH;
+    answer = bgl_walk(&on);
+    bgl_program_free(&program);
+    return answer;
+}
+
+/* ---- the loop ---- */
+
+static void bgl_state_at(bgl_state *s, unsigned int glob_index, unsigned int path_index, int seen) {
+    s->path_index = path_index;
+    s->glob_index = glob_index;
+    s->wildcard.glob_index = 0; s->wildcard.path_index = 0;
+    s->globstar.glob_index = 0; s->globstar.path_index = 0;
+    s->seen = seen;
+    s->no_class_from = BGL_U32_MAX;
+    s->not_group_at = BGL_U32_MAX;
+    s->outcome = BGL_OUT_NO;
+}
+
+/* State::goes_back: back to the last `*` or `**`.  0 if there is none that can take more. */
+static int bgl_goes_back(bgl_state *s, unsigned int pn) {
+    int can = s->wildcard.path_index > 0 && s->wildcard.path_index <= pn;
+    if (can) {
+        s->path_index = s->wildcard.path_index;
+        s->glob_index = s->wildcard.glob_index;
+    }
+    return can;
+}
+
+static void bgl_skip_to_separator(bgl_state *s, const unsigned char *path, unsigned int pn, int is_end_invalid, int style) {
+    unsigned int path_index;
+    if (s->path_index == pn) {
+        s->wildcard.path_index = s->wildcard.path_index + 1;
+        s->globstar = s->wildcard;
+        return;
+    }
+    path_index = s->path_index;
+    while (path_index < pn && !bgl_sep(path[path_index], style)) path_index = path_index + 1;
+    if (is_end_invalid || path_index != pn) path_index = path_index + 1;
+    s->wildcard.path_index = path_index;
+    s->globstar = s->wildcard;
+}
+
+/* last_segments: after the last `**` + `/` of a pattern, `tail` is what is left of the pattern
+ * and `rest` what is left of the path.  If `tail` matches as many segments as it has itself:
+ * 2 with where in `rest` it has to start, or 1 if `rest` has fewer segments.  0 if it cannot tell. */
+static int bgl_last_segments(const unsigned char *tail, unsigned int tn, const unsigned char *rest, unsigned int rn,
+                             int style, unsigned int *start) {
+    unsigned int slashes = 0;
+    unsigned int braces = 0;
+    unsigned int parentheses = 0;
+    unsigned int at = 0;
+    unsigned int index;
+    /* `**` + `/*` has a rule of its own. */
+    if (tn == 1 && tail[0] == '*') return 0;
+    while (at < tn) {
+        unsigned int ch = tail[at];
+        at = at + 1;
+        if (bgl_is_text[ch]) continue;
+        if (ch == '/') {
+            if (braces + parentheses > 0) return 0;
+            slashes = slashes + 1;
+        } else if (ch == '{') braces = braces + 1;
+        else if (ch == '(') parentheses = parentheses + 1;
+        else if (ch == '}') { if (braces > 0) braces = braces - 1; }
+        else if (ch == ')') { if (parentheses > 0) parentheses = parentheses - 1; }
+        else if (ch == '*' && at < tn && tail[at] == '*') return 0;
+        else if (ch == '[') {
+            bgl_ascii_class k;
+            if (!bgl_ascii_class_read(tail, tn, at - 1, &k)) return 0;
+            if (!bgl_ascii_class_is_regular(&k, tail, at - 1)) return 0;
+            at = k.end;
+        } else if (ch == '\\') {
+            if (at >= tn) return 0;
+            if (tail[at] == '/' || tail[at] == '\\' || tail[at] >= 0x80) return 0;
+            at = at + 1;
+        } else if (ch >= 0x80) return 0;
+    }
+    index = rn;
+    while (index > 0) {
+        index = index - 1;
+        if (bgl_sep(rest[index], style)) {
+            if (slashes == 0) { *start = index + 1; return 2; }
+            slashes = slashes - 1;
+        }
+    }
+    if (slashes == 0) { *start = 0; return 2; }
+    return 1;
+}
+
+/* run: the loop for patterns without groups.  It keeps one `*` and one `**` to go back to.
+ * `glob_start` is the index where the pattern starts.  `strict` applies the rules for dot
+ * segments.  Stops at a group with BGL_OUT_GROUP. */
+static int bgl_run(const bgl_text *t, unsigned int glob_start, bgl_state *state, int strict) {
+    const unsigned char *glob = t->glob;
+    const unsigned char *path = t->path;
+    unsigned int gn = t->gn;
+    unsigned int pn = t->pn;
+    int style = t->style;
+    int dots = t->dots;
+    unsigned int no_class_from = state->no_class_from;
+    unsigned int not_group_at = state->not_group_at;
+    bgl_kept kept;
+    kept.class_seen_at = BGL_U32_MAX;
+    kept.class_index = BGL_U32_MAX;
+    kept.cls.lo = 0; kept.cls.hi = 0; kept.cls.negated = 0; kept.cls.end = 0;
+    kept.is_regular_class = 0;
+
+    while (state->glob_index < gn || state->path_index < pn) {
+        if (state->glob_index < gn) {
+            unsigned int ch = glob[state->glob_index];
+            int has_next = state->glob_index + 1 < gn;
+            unsigned int next = has_next ? glob[state->glob_index + 1] : 0;
+            if (bgl_is_plain[ch]) {
+                /* All the literal bytes that follow, in a loop of their own. */
+                unsigned int index = state->glob_index;
+                unsigned int path_index = state->path_index;
+                int differs = 0;
+                while (index < gn && bgl_is_plain[glob[index]]) {
+                    if (path_index >= pn || path[path_index] != glob[index]) { differs = 1; break; }
+                    index = index + 1;
+                    path_index = path_index + 1;
+                }
+                if (differs) goto fallthrough;
+                state->glob_index = index;
+                state->path_index = path_index;
+                continue;
+            }
+            /* A `*` before a literal goes to the next place in this segment where that occurs. */
+            if (!strict && ch == '*' && has_next && bgl_is_text[next]) {
+                unsigned int index = state->path_index;
+                while (index < pn && path[index] != next && !bgl_sep(path[index], style)) index = index + 1;
+                if (index >= pn) return BGL_OUT_NO;
+                if (path[index] == next) {
+                    state->wildcard.glob_index = state->glob_index;
+                    state->wildcard.path_index = index + 1;
+                    state->glob_index = state->glob_index + 2;
+                    state->path_index = index + 1;
+                    continue;
+                }
+                state->wildcard = state->globstar;
+                goto fallthrough;
+            }
+            /* A `*` before a `/` or at the end of the pattern takes the rest of the segment. */
+            if (!strict && ch == '*' && (!has_next || next == '/')) {
+                unsigned int index = state->path_index;
+                int is_last = state->glob_index + 1 == gn;
+                while (index < pn && !bgl_sep(path[index], style)) index = index + 1;
+                if (index == pn) return is_last ? BGL_OUT_YES : BGL_OUT_NO;
+                state->wildcard = state->globstar;
+                if (is_last) goto fallthrough;
+                state->glob_index = state->glob_index + 2;
+                state->path_index = index + 1;
+                continue;
+            }
+            /* Back at a `**` + `/`: on to the next segment, or to the next one that starts with
+             * the literal after it. */
+            if (!strict && ch == '*' && state->globstar.glob_index == state->glob_index &&
+                state->globstar.path_index == state->path_index && state->path_index > 0 && state->path_index < pn &&
+                state->glob_index + 3 < gn) {
+                unsigned int wanted = glob[state->glob_index + 3];
+                int is_literal = bgl_is_plain[wanted] || wanted >= 128;
+                unsigned int start = state->path_index;
+                unsigned int after;
+                for (;;) {
+                    unsigned int end = start;
+                    while (end < pn && !bgl_sep(path[end], style)) end = end + 1;
+                    if (!is_literal || end >= pn || path[start] == wanted) { after = end + 1; break; }
+                    start = end + 1;
+                }
+                state->glob_index = state->glob_index + 3;
+                state->path_index = start;
+                state->globstar.path_index = after;
+                state->wildcard = state->globstar;
+                continue;
+            }
+            /* `**` can still match nothing, so it is handled below. */
+            if (strict && (ch == '*' || ch == '?' || ch == '[') &&
+                bgl_is_closed_segment_at(path, pn, state->path_index, dots, style) &&
+                !(ch == '*' && has_next && next == '*') && !(has_next && next == '(')) {
+                goto fallthrough;
+            }
+            if ((ch == '*' || ch == '?' || ch == '+' || ch == '@' || ch == '!' || ch == '{') &&
+                (ch == '{' || (has_next && next == '(')) && state->glob_index != not_group_at) {
+                if (state->seen == BGL_SEEN_NO_PLAIN_CHOICE) state->seen = BGL_SEEN_ONLY_REGULAR;
+                return BGL_OUT_GROUP;
+            }
+            if (ch == '*') {
+                /* `**(a)` is `*` followed by `*(a)`. */
+                int is_globstar = has_next && next == '*' && !(state->glob_index + 2 < gn && glob[state->glob_index + 2] == '(');
+                /* It is a whole segment of the pattern. */
+                int is_whole = 0;
+                int is_closed;
+                bgl_wildcard before;
+                int in_globstar = 0;
+                if (is_globstar) {
+                    unsigned int at = state->glob_index;
+                    is_whole = (at <= glob_start || glob[at - 1] == '/') && (at + 2 >= gn || glob[at + 2] == '/');
+                    if (!is_whole) {
+                        if (state->seen == BGL_SEEN_CHOICE) return BGL_OUT_ODD;
+                        state->seen = BGL_SEEN_ODD;
+                    }
+                    /* After this it is the last `**` of a run of them, a whole segment as well. */
+                    if (at + 3 < gn && glob[at + 3] == '*') bgl_skip_globstars(glob, gn, &state->glob_index);
+                    /* When the loop gets here for the first time. */
+                    if (!strict && is_whole && state->seen != BGL_SEEN_ODD &&
+                        (state->globstar.path_index == 0 || state->globstar.glob_index != state->glob_index) &&
+                        !(gn >= 2 && glob[gn - 1] == '*' && glob[gn - 2] == '*') && state->glob_index + 3 <= gn) {
+                        unsigned int start = 0;
+                        int r = bgl_last_segments(glob + state->glob_index + 3, gn - state->glob_index - 3,
+                                                  path + state->path_index, pn - state->path_index, style, &start);
+                        if (r == 1) return BGL_OUT_NO;
+                        if (r == 2) {
+                            state->glob_index = state->glob_index + 3;
+                            state->path_index = state->path_index + start;
+                            state->wildcard.glob_index = 0; state->wildcard.path_index = 0;
+                            state->globstar = state->wildcard;
+                            continue;
+                        }
+                    }
+                }
+                is_closed = strict && bgl_is_closed_segment_at(path, pn, state->path_index, dots, style);
+                before = state->wildcard;
+
+                /* Skip ahead to the next place in this segment where the literal after the `*`
+                 * occurs.  A `**` that is not a whole segment is like a `*`. */
+                if ((!is_globstar || !is_whole) && state->glob_index + 1 + (is_globstar ? 1u : 0u) < gn &&
+                    bgl_is_plain[glob[state->glob_index + 1 + (is_globstar ? 1u : 0u)]]) {
+                    unsigned int wanted = glob[state->glob_index + 1 + (is_globstar ? 1u : 0u)];
+                    while (state->path_index < pn && path[state->path_index] != wanted &&
+                           !bgl_sep(path[state->path_index], style)) state->path_index = state->path_index + 1;
+                } else if (!is_globstar && (state->glob_index + 1 >= gn ||
+                                            (glob[state->glob_index + 1] == '/' && dots == BGL_DOTS_MATCH))) {
+                    /* A `*` at the end of the pattern or before a `/` takes the rest of the segment. */
+                    while (state->path_index < pn && !bgl_sep(path[state->path_index], style))
+                        state->path_index = state->path_index + 1;
+                }
+                /* upstream's skip_ahead would go further here; the loop gets there by itself */
+
+                state->wildcard.glob_index = state->glob_index;
+                state->wildcard.path_index = state->path_index +
+                    (state->path_index < pn ? bgl_rune_len(path, pn, state->path_index) : 1u);
+
+                if (is_globstar) {
+                    int is_end_invalid;
+                    state->glob_index = state->glob_index + 2;
+                    is_end_invalid = state->glob_index < gn;
+                    /* upstream: "FIXME: explain this bug fix" */
+                    if (is_end_invalid && state->path_index == pn && gn - state->glob_index == 2 &&
+                        bgl_sep(glob[state->glob_index], style) && glob[state->glob_index + 1] == '*') continue;
+                    if (is_whole ||
+                        ((state->glob_index < glob_start + 3 || glob[state->glob_index - 3] == '/') &&
+                         (!is_end_invalid || glob[state->glob_index] == '/'))) {
+                        if (is_end_invalid) state->glob_index = state->glob_index + 1;
+                        /* A trailing `**` matches the rest of the path. */
+                        if (!strict && !is_end_invalid) return BGL_OUT_YES;
+                        bgl_skip_to_separator(state, path, pn, is_end_invalid, style);
+                        in_globstar = 1;
+                        /* Skip segments that do not start with the literal after it. */
+                        if (!strict && state->glob_index < gn &&
+                            (bgl_is_plain[glob[state->glob_index]] || glob[state->glob_index] >= 128)) {
+                            unsigned int wanted = glob[state->glob_index];
+                            while (state->path_index < pn && path[state->path_index] != wanted &&
+                                   state->wildcard.path_index <= pn) {
+                                state->path_index = state->wildcard.path_index;
+                                state->wildcard.path_index = state->wildcard.path_index + 1;
+                                bgl_skip_to_separator(state, path, pn, is_end_invalid, style);
+                            }
+                        }
+                        if (is_closed) {
+                            state->wildcard.path_index = 0;
+                            state->globstar = state->wildcard;
+                        }
+                    }
+                } else state->glob_index = state->glob_index + 1;
+
+                if (is_closed && !in_globstar) {
+                    state->wildcard = before;
+                    goto fallthrough;
+                }
+                if (!in_globstar && state->path_index < pn && bgl_sep(path[state->path_index], style))
+                    state->wildcard = state->globstar;
+                continue;
+            }
+            if (ch == '?') {
+                if (state->path_index < pn) {
+                    if (!bgl_sep(path[state->path_index], style)) {
+                        state->glob_index = state->glob_index + 1;
+                        state->path_index = state->path_index + bgl_rune_len(path, pn, state->path_index);
+                        continue;
+                    }
+                    goto fallthrough;
+                }
+                goto fallthrough;
+            }
+            if (ch == '[' && state->glob_index < no_class_from) {
+                if (state->path_index < pn) {
+                    unsigned int len;
+                    unsigned int c = bgl_decode(path, pn, state->path_index, &len);
+                    int has = -1;
+                    unsigned int end = 0;
+                    int is_regular = 0;
+                    unsigned int close = 0;
+                    int first_time = -1;
+                    /* The first time, it is not worth it to keep anything. */
+                    if (kept.class_seen_at != state->glob_index && c < 128)
+                        first_time = bgl_ascii_class_has(glob, gn, state->glob_index, c, &close, &is_regular);
+                    if (first_time >= 0) {
+                        kept.class_seen_at = state->glob_index;
+                        has = first_time;
+                        end = close + 1;
+                    } else {
+                        bgl_ascii_class *cls = bgl_kept_class_at(&kept, glob, gn, state->glob_index);
+                        if (cls) { has = bgl_ascii_class_get(cls, c); end = cls->end; }
+                        else has = bgl_match_class(glob, gn, state->glob_index, c, &end);
+                        is_regular = kept.class_index == state->glob_index && kept.is_regular_class;
+                    }
+                    if (has < 0) {
+                        /* An unclosed `[` is literal. */
+                        if (state->seen == BGL_SEEN_CHOICE) return BGL_OUT_ODD;
+                        state->seen = BGL_SEEN_ODD;
+                        return BGL_OUT_UNCLOSED;
+                    }
+                    if (!is_regular) {
+                        if (state->seen == BGL_SEEN_CHOICE) return BGL_OUT_ODD;
+                        state->seen = BGL_SEEN_ODD;
+                    }
+                    if (!has) goto fallthrough;
+                    state->glob_index = end;
+                    state->path_index = state->path_index + len;
+                    continue;
+                }
+                if (state->seen == BGL_SEEN_CHOICE) return BGL_OUT_ODD;
+                state->seen = BGL_SEEN_ODD;
+                goto fallthrough;
+            }
+            if (state->path_index < pn) {
+                unsigned int cc;
+                unsigned int cc_len;
+                int is_match;
+                if (ch == '\\' && (!has_next || next == '\\')) {
+                    if (state->seen == BGL_SEEN_CHOICE) return BGL_OUT_ODD;
+                    state->seen = BGL_SEEN_ODD;
+                }
+                cc = bgl_unescape(ch, glob, gn, &state->glob_index);
+                cc_len = bgl_wtf8_len(cc);
+                if (cc == '/') is_match = bgl_sep(path[state->path_index], style);
+                else if (cc_len > 1)
+                    is_match = state->path_index + cc_len <= pn && state->glob_index + cc_len <= gn &&
+                               memcmp(path + state->path_index, glob + state->glob_index, cc_len) == 0;
+                else is_match = path[state->path_index] == cc;
+                if (is_match) {
+                    state->glob_index = state->glob_index + cc_len;
+                    state->path_index = state->path_index + cc_len;
+                    if (cc == '/') state->wildcard = state->globstar;
+                    continue;
+                }
+            }
+        }
+    fallthrough:
+        if (bgl_goes_back(state, pn)) continue;
+        return BGL_OUT_NO;
+    }
+    return BGL_OUT_YES;
+}
+
+/* try_group: looks at the group that starts at `index`, where the loop has stopped */
+static int bgl_try_group(const bgl_text *t, unsigned int index, unsigned int path_index, int is_strict, int seen,
+                         bgl_parsed *parsed, unsigned int *glob_out, unsigned int *path_out) {
+    unsigned int start = index + (t->glob[index] == '{' ? 1u : 2u);
+    long first;
+    if (!parsed->is_read) bgl_parsed_read(parsed, t->glob, t->gn);
+    if (parsed->oom) return BGL_TRIED_FAILED;
+    if (seen == BGL_SEEN_CHOICE && !bgl_parsed_is_regular(parsed)) return BGL_TRIED_IS_GROUP;
+    first = bgl_group_at(parsed, start);
+    if (first < 0) return BGL_TRIED_NONE;
+    if (is_strict || parsed->has_group)
+        return bgl_may_start_at(parsed, (unsigned long)first, t, path_index) ? BGL_TRIED_IS_GROUP : BGL_TRIED_FAILED;
+    return bgl_take_choice(parsed, first, t, path_index, glob_out, path_out) ? BGL_TRIED_TOOK : BGL_TRIED_FAILED;
+}
+
+/* match_slowly: goes on where the loop has stopped.  1, 0 or -ENOMEM. */
+static int bgl_match_slowly(const bgl_text *t, unsigned int glob_start, bgl_state state) {
+    bgl_parsed parsed;
+    int is_strict = 0;
+    int answer = -1;
+    bgl_parsed_init(&parsed);
+    while (answer < 0) {
+        int goes_on = 1;
+        if (state.outcome == BGL_OUT_NO) { answer = 0; break; }
+        if (state.outcome == BGL_OUT_YES) {
+            /* The loop ignores the rules for dot segments.  Rerun with them only if the path has
+             * such a segment. */
+            if (is_strict || t->dots == BGL_DOTS_MATCH || !bgl_has_closed_segment_on(t->path, t->pn, t->dots, t->style)) {
+                answer = 1;
+                break;
+            }
+            is_strict = 1;
+            bgl_state_at(&state, glob_start, 0, state.seen);
+        } else if (state.outcome == BGL_OUT_ODD) {
+            if (!parsed.is_read) bgl_parsed_read(&parsed, t->glob, t->gn);
+            if (parsed.oom) { answer = -ENOMEM; break; }
+            if (!bgl_parsed_is_regular(&parsed)) break;
+            state.seen = BGL_SEEN_ODD;
+        } else if (state.outcome == BGL_OUT_UNCLOSED) {
+            state.no_class_from = state.glob_index;
+        } else {
+            unsigned int glob_index = 0;
+            unsigned int path_index = 0;
+            int tried = bgl_try_group(t, state.glob_index, state.path_index, is_strict, state.seen, &parsed,
+                                      &glob_index, &path_index);
+            if (parsed.oom) { answer = -ENOMEM; break; }
+            /* Once the pattern has been read, the loop takes nothing for a Choice by itself. */
+            if (parsed.is_read) state.seen = BGL_SEEN_ODD;
+            if (tried == BGL_TRIED_NONE) state.not_group_at = state.glob_index;
+            else if (tried == BGL_TRIED_IS_GROUP) break;
+            else if (tried == BGL_TRIED_FAILED) goes_on = bgl_goes_back(&state, t->pn);
+            else { state.glob_index = glob_index; state.path_index = path_index; }
+        }
+        if (!goes_on) { answer = 0; break; }
+        state.outcome = bgl_run(t, glob_start, &state, is_strict);
+    }
+    if (answer < 0) answer = bgl_match_groups(t, glob_start, &parsed);
+    bgl_parsed_free(&parsed);
+    return answer;
+}
+
+/* ---- entry ---- */
+
+/* Does `path` match `glob`?  1 or 0, with leading `!`s applied; -ENOMEM.  `style` BGL_WINDOWS
+ * also takes `\` in the path for a separator.  *negated (may be 0) is 1 if the pattern was
+ * negated an odd number of times. */
+int bgl_match(const char *glob, long gn, const char *path, long pn, int style, int dots, int *negated) {
+    bgl_text t;
+    bgl_state state;
+    unsigned int glob_start;
+    int is_negated;
+    int outcome;
+    int matched;
+    bgl_tables();
+    if (negated) *negated = 0;
+    if (gn < 0 || pn < 0 || gn >= 0x7FFFFFFFL || pn >= 0x7FFFFFFFL) return 0;
+    if (gn == 0) return pn == 0;
+    t.glob = (const unsigned char *)glob; t.gn = (unsigned int)gn;
+    t.path = (const unsigned char *)path; t.pn = (unsigned int)pn;
+    t.style = style;
+    t.dots = dots;
+    /* Most paths that a pattern is asked about differ from it in the first byte. */
+    if (bgl_is_plain[t.glob[0]] && (pn == 0 || t.path[0] != t.glob[0])) return 0;
+    glob_start = bgl_negations(t.glob, t.gn);
+    is_negated = glob_start % 2 == 1;
+    if (negated) *negated = is_negated;
+    bgl_state_at(&state, glob_start, 0, BGL_SEEN_ONLY_REGULAR);
+    outcome = bgl_run(&t, glob_start, &state, 0);
+    if (outcome == BGL_OUT_NO) matched = 0;
+    else if (outcome == BGL_OUT_YES && dots == BGL_DOTS_MATCH) matched = 1;
+    else {
+        state.outcome = outcome;
+        matched = bgl_match_slowly(&t, glob_start, state);
+        if (matched < 0) return matched;
+    }
+    return matched != is_negated;
+}
+
+/* lib.rs has_extglob_prefix: `text` has an unescaped `@(`, `+(` or `!(` */
+int bgl_has_extglob_prefix(const char *text, long n) {
+    long i;
+    for (i = 1; i < n; i = i + 1) {
+        if (text[i] == '(' && (text[i - 1] == '@' || text[i - 1] == '+' || text[i - 1] == '!')) {
+            long backslashes = 0;
+            long k = i - 2;
+            while (k >= 0 && text[k] == '\\') { backslashes = backslashes + 1; k = k - 1; }
+            if (backslashes % 2 == 0) return 1;
+        }
+    }
+    return 0;
+}
+
+/* lib.rs detect_glob_syntax: the text contains glob syntax that is not escaped */
+int bgl_detect_glob_syntax(const char *text, long n) {
+    const char *special = "*{[?";
+    int s;
+    if (n > 0 && text[0] == '!') return 1;
+    if (bgl_has_extglob_prefix(text, n)) return 1;
+    for (s = 0; s < 4; s = s + 1) {
+        long i;
+        for (i = 0; i < n; i = i + 1) {
+            if (text[i] == special[s]) {
+                long k = i;
+                int escaped = 0;
+                while (k > 0 && text[k - 1] == '\\') { escaped = !escaped; k = k - 1; }
+                if (!escaped) return 1;
+            }
+        }
+    }
+    return 0;
+}

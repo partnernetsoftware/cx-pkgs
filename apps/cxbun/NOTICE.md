@@ -8,8 +8,12 @@ and `tests/vectors/` holds test inputs and expected results taken from upstream'
 
 `bun/semver.cx` is derived from `src/semver` and `src/semver_jsc/SemverObject.rs` of
 [oven-sh/bun](https://github.com/oven-sh/bun) at the commit pinned in `upstream.tsv`.
-`tests/vectors/` is derived from `test/cli/install/semver.test.ts`, `semver-fixture.js` and
+`tests/vectors/semver*` is derived from `test/cli/install/semver.test.ts`, `semver-fixture.js` and
 `__snapshots__/semver.test.ts.snap`, and from the unit tables in `src/semver`.
+
+`bun/glob.cx` is derived from `src/glob/matcher.rs` and `src/glob/lib.rs`.
+`tests/vectors/glob.vectors.tsv` is derived from `test/js/bun/glob/match.test.ts`;
+`tests/vectors/glob-compare*.txt` holds generated inputs and the answers of upstream's matcher.
 
 Bun's `LICENSE.md` says "Bun itself is MIT-licensed." and gives no copyright line; the copyright
 holders are the authors of oven-sh/bun. The MIT terms:
@@ -33,6 +37,23 @@ holders are the authors of oven-sh/bun. The MIT terms:
     SOFTWARE.
 
 JavaScriptCore and the other libraries Bun links are not used here.
+
+## glob-match, micromatch and others (glob)
+
+Bun's `src/glob/matcher.rs` says that portions of it are derived from works under the MIT License,
+and carries these copyright lines:
+
+    Copyright (c) 2023 Devon Govett
+    Copyright (c) 2023 Stephen Gregoratto
+    Copyright (c) 2024 shulaoda
+
+Bun's `test/js/bun/glob/match.test.ts` says the same of itself, with these copyright lines:
+
+    Copyright (c) 2014-present, Jon Schlinkert
+    Copyright (c) 2023 Devon Govett
+    Copyright (c) 2023 Stephen Gregoratto
+
+Both give the MIT terms printed above under "Bun".
 
 ## node-semver
 
