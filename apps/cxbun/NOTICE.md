@@ -15,6 +15,11 @@ and `tests/vectors/` holds test inputs and expected results taken from upstream'
 `tests/vectors/glob.vectors.tsv` is derived from `test/js/bun/glob/match.test.ts`;
 `tests/vectors/glob-compare*.txt` holds generated inputs and the answers of upstream's matcher.
 
+`bun/globwalk.cx` is derived from `src/glob/GlobWalker.rs`, with the handling of the working
+directory from `src/runtime/api/glob.rs` in `cxbun.cx`.
+`tests/vectors/glob-scan.vectors.tsv` is derived from `test/js/bun/glob/scan.test.ts`, `util.ts`
+and `__snapshots__/scan.test.ts.snap`.
+
 Bun's `LICENSE.md` says "Bun itself is MIT-licensed." and gives no copyright line; the copyright
 holders are the authors of oven-sh/bun. The MIT terms:
 
@@ -54,6 +59,14 @@ Bun's `test/js/bun/glob/match.test.ts` says the same of itself, with these copyr
     Copyright (c) 2023 Stephen Gregoratto
 
 Both give the MIT terms printed above under "Bun".
+
+## fast-glob (glob scan)
+
+Bun's `test/js/bun/glob/scan.test.ts` says that portions of it are derived from works under the
+MIT License (the end-to-end cases of [mrmlnc/fast-glob](https://github.com/mrmlnc/fast-glob), whose
+answers are in the snapshot file), with this copyright line and the MIT terms printed above:
+
+    Copyright (c) Denis Malinochkin
 
 ## node-semver
 
