@@ -432,3 +432,5 @@ subcommands (other threads; the argv is checked, not the VM).
 - `pf/` holds a draft pf anchor that fences the VZ NAT subnet (GitHub 443 and DNS only; not the
   host, RFC1918 or the tailnet), `cxq-runner github-ranges` (writes GitHub's IPv4 ranges for the pf table), a guest-side canary (`pf/cxq-canary.cx`) and the one-time
   root step (`pf/INSTALL.md`). It is not applied yet; the canary decides when it is.
+
+The host relay's tunnels are gated: after the upstream proxy's 2xx the guest may send exactly one complete TLS ClientHello and nothing more until the far side's first bytes start a TLS record. A proxy that answers 200 without dialing and then reads requests again therefore never sees a second CONNECT from the guest, whether it arrives as plain bytes or hidden in a ClientHello; the tunnel is closed and logged. Residual: one blind ClientHello-sized write can reach such a proxy.
