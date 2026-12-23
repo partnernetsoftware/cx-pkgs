@@ -80,3 +80,17 @@ rules above) and `pkgs/http/check-https-tls12.cx` (live, against the in-tree 1.2
   the scalar is public. The new secp256r1 key exchange reuses it, so the ephemeral scalar leaks
   through timing in a shared-host threat model. A constant-time ladder (or an X25519-only policy
   with P-256 accepted only as a fallback) is the follow-up. X25519 remains the constant-time path.
+
+## CPU instructions and timing
+
+`sha256`, `aes`, `gcm` and `crc32` use CPU instructions where the running CPU has them (x86_64 today:
+SHA, AES and carry-less multiply), through the instruction units described in
+`docs/INSTRUCTION-UNITS.md`. The portable code stays the definition and runs everywhere else.
+
+- `cs_aes_hw()` and `cs_gcm_hw()` return 1 when the instructions carry the work. Those paths take the
+  same time for every key and message.
+- The portable AES is table-based and the portable GHASH branches on data: neither is constant time.
+  Code that handles long-lived keys on machines it does not control should check the indicator.
+- `CX_CPU_FEAT=0` in the environment switches every instruction path off for a whole program (a
+  hexadecimal mask of `cpu.feat` bits keeps only the bits named). `pkgs/crypto/check-hw-env.cx` runs
+  with and without it and compares the outputs byte for byte.
