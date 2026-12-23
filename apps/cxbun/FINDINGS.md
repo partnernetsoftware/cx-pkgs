@@ -30,8 +30,10 @@ ratios, not as exact figures.
 | F15 | The default backend for x86_64 refuses a variable that is a two-dimensional array of structs, `T rows[4][3];`; arm64, Tape, the same array as a struct member and two-dimensional arrays of numbers compile | refused |
 | F16 | A program cannot ask how much stack is left. A recursive reader has to pick a fixed depth limit; past the stack the default backend dies with a segmentation fault, Tape stops with a message and exit 125, and Tape needs 1.3 to 1.7 times the stack per call | missing |
 | F17 | `strtoull` is not in the libc; `ldexp` is known to Tape and refused by the default backend | missing, backends differ |
-| F18 | Number text is slow in both directions: `strtod` takes 3 to 5 microseconds a number, and `tx_dtoa_shortest` of `text.num`, the shortest form that reads back, 30 to 34 | 35x to 50x glibc reading; printing, 13 times cx's own `%.17g` |
+| F18 | Reading a number is slow: `strtod` takes 2.5 microseconds, whatever the text. `%.17g` is 3 times glibc on the default backend and 18 times on Tape. (Printing the shortest form that reads back took 30 to 34 microseconds; `text.num` does it in 0.3 since cx-pkgs PR 432) | 26x glibc reading |
 | F19 | std knows no Unicode property: nothing says whether a code point is a letter, may start an identifier, or is white space | std, missing |
+| F20 | Suspected, by elimination only: on win/arm64 the default backend converts an `unsigned long long` to `double` wrongly. The same source gave Bun's answers on the five other targets and failed there, and passed once the conversion went through two signed halves | wrong value, one target, not confirmed |
+| F21 | `mem.map`, std's map from a text to a pointer, looks at every entry for each lookup and allows 64 maps at a time: putting in 40,000 keys takes 3.6 s. A reader that must find a key in a table of any size writes its own index | std, quadratic |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -191,6 +193,35 @@ a document with fractions took 6 to 7 times as long as reading it, which is F18.
 needed are F19. And its extractor is the fourth file with a copy of code that a sibling
 already has (F5).
 
+The tenth part is the TOML reader of `src/parsers` (1,660 lines of cx for 2,150 of Rust: a
+scanner with one function for each place a token can stand in, since `3.14` is a number
+after `=` and two keys before it, and a parser that builds tables and keeps TOML's rules on
+what may be defined twice). A document of 40,000 records the shape of a lock file (14.4 MB:
+an array of tables, strings in three of the four spellings, hex, a float, a date, an array,
+an inline table with a dotted key, a sub-table, a comment) read 10 times:
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- |
+| 7.2 to 7.3 s | 7.4 to 8.3 s | 5.5 to 5.7 s | 3.5 to 3.7 s |
+
+    cx build apps/cxbun/bench-toml.cx -o b && time ./b 40000
+
+1.3 times unoptimized C and 2 times optimized C, the closest of all parts, and for the
+reason the JSON5 part gave: the port allocates one block for every key, string and node
+(about 2.5 million for one read), so more than half of the time under `gcc -O0` is the
+allocator too, and what is left is F1 (243 million calls of a one-line `peek` in ten reads).
+
+This is the first part where nothing had to be fixed after the first build. The first
+20,000 random documents gave the same value or the same message as `Bun.TOML.parse`, and so
+did the next 500,000, on both backends and with the floor compiler: 64-bit unsigned
+arithmetic with its overflow checks, the integer limits at 2^53 and 2^63, floats, 500
+levels of nesting, tables of a thousand keys. What cx itself showed here is small: the
+integer to `double` step is written through a signed value because of F20. What std
+showed is F21: upstream keeps a hash map beside every large table so that a table of any
+size is read in linear time, std's map cannot do that job, and the port has its own index,
+the fourth hash table written by hand in this app. And F5 once more: the fourth copy of the
+reader of JavaScript literals, the third of the buffer type.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -292,6 +323,8 @@ beside it only as a module, and a module there is found only through the root ta
 The JSON5 extractor of the ninth part is the third copy of that reader, and
 `bun/json5.cx` has a buffer type and a node tree that `bun/ini.cx` also has, because a
 module can share a `static` helper with its sibling only by exporting it to everyone.
+The tenth part repeats both: `tools/extract-toml-vectors.cx` is the fourth copy of the
+literal reader, `bun/toml.cx` the third module with that buffer and tree.
 
 ## F6. What the language does not have, seen from a Rust original
 
@@ -655,21 +688,23 @@ int main(int argc, char **argv) {
 
 | | cx default | cx `--via-tape` | `gcc -O0` with glibc |
 | --- | --- | --- | --- |
-| `r`: `strtod` | 0.65 s | 0.93 s | 0.019 s |
-| `g`: `snprintf("%.17g")` | 0.50 s | 1.84 s | 0.10 s |
-| `w`: `tx_dtoa_shortest` | 6.7 s | 6.0 s | (glibc has none) |
+| `r`: `strtod` | 0.51 s | 0.50 s | 0.019 s |
+| `g`: `snprintf("%.17g")` | 0.32 s | 1.79 s | 0.10 s |
+| `w`: `tx_dtoa_shortest` | 0.067 s | 0.059 s | (glibc has none) |
 
-`strtod` is 3.2 microseconds a number on the default backend and 4.7 on Tape, 35 and 50
-times glibc, for a short text like `0.1` as much as for a long one. `%.17g` is 5 times glibc
-on the default backend and 18 times on Tape. The shortest round-trip form, which every JSON
-printer needs (it is what JavaScript prints), costs 30 to 34 microseconds: `text.num` does it
-with exact arithmetic on numbers of 36 words, every operation over all 36 whatever the value.
-All three give correct answers (the JSON part checked 20,000 texts and every printed
-number); the cost is the finding. In the port it shows as soon as a document has fractions:
-a 10 MB JSON5 file with three fractions a record is read in 1.0 s, more than half of it in
-`strtod`, and printed in 5.6 to 7.2 s.
-The known fast methods (a table of powers of ten and 128-bit products for reading; Ryu or
-Schubfach for printing) need a 64 by 64 to 128 bit multiply, which is F4.
+`strtod` is 2.5 microseconds a number, 26 times glibc, for a short text like `0.1` as much
+as for a long one. `%.17g` is 3 times glibc on the default backend and 18 times on Tape.
+Both give correct answers (the JSON part checked 20,000 texts and every printed number);
+the cost is the finding. In the port it shows as soon as a document has fractions: a 10 MB
+JSON5 file with three fractions a record is read in 1.0 s, more than half of it in `strtod`.
+The known fast method for reading (a table of powers of ten and 128-bit products) needs a
+64 by 64 to 128 bit multiply, which is F4.
+
+The third row was the worst when this was found: `tx_dtoa_shortest`, the shortest form that
+reads back, which every JSON printer needs because it is what JavaScript prints, took 6.7 s
+for the 200,000 (30 to 34 microseconds each, exact arithmetic on numbers of 36 words). It is
+Schubfach since cx-pkgs PR 432, with the same interface and the same digits, and printing a
+document is no longer slower than reading it.
 
 ## F19. No Unicode properties in std
 
@@ -683,3 +718,71 @@ transpiler, the CSS and Markdown parts and anything that lower-cases text will e
 more of the same. A `text.unicode` module generated from the Unicode data files, with the
 version it was made from in its name, would be the place; the tables are data, so it can
 grow one property at a time.
+
+## F20. An unsigned 64-bit integer to double, win/arm64 only (suspected)
+
+```c
+int main(void) {
+    unsigned long long a = 0xFFFFFFFFFFFFF800ULL, b = 0x8000000000000401ULL, c = 0x20000000000001ULL;
+    printf("%.17g %.17g %.17g\n", (double)a, (double)b, (double)c);
+    return 0;
+}
+```
+
+This prints `1.844674407370955e+19 9.2233720368547779e+18 9007199254740992` wherever it
+could be run here. It is not known what a native win/arm64 build prints: that target runs
+only in CI, and this is written down from one CI result, by elimination.
+
+The JSON5 reader turned the first 64 bits of a hex number into a double with
+`v = (double)leading;`, `leading` an `unsigned long long` that often has its top bit set.
+The stored comparison with Bun (3,191 documents) passed on five targets and failed on
+win/arm64 alone, default backend, with the compiler of the floor version. Nothing else was
+changed but that line, to
+
+```c
+v = (double)(long)(leading >> 32) * 4294967296.0 + (double)(long)(leading & 0xFFFFFFFFULL);
+```
+
+and the same job passed. The log of the failing run did not show which values differed (the
+check prints the first differing line since), so the size and the direction of the error
+are not known; a conversion done as if the value were signed would fit. The TOML reader
+avoids the conversion the same way. The three lines above are with the compiler's
+maintainers to run on that target; this entry goes away or gets its numbers when they have.
+
+## F21. std's map looks at every entry
+
+```c
+#pragma cx use mem.map
+int main(int argc, char **argv) {
+    long n = argc > 1 ? atol(argv[1]) : 20000; long i; int m = 0; char k[32]; void *v = 0; long found = 0;
+    if (mm_map_new(&m) != 0) return 2;
+    for (i = 0; i < n; i = i + 1) {
+        long kn = snprintf(k, sizeof k, "key_%ld", i);
+        if (mm_map_get(m, k, kn, &v) == 1) found = found + 1;
+        if (mm_map_set(m, k, kn, (void *)k, 0) != 0) return 3;
+    }
+    printf("%ld %ld\n", (long)mm_map_len(m), found);
+    return 0;
+}
+```
+
+| keys | 10,000 | 20,000 | 40,000 |
+| --- | --- | --- | --- |
+| cx default | 0.28 s | 0.91 s | 3.6 s |
+
+Four times the time for twice the keys. `mem.map` says so itself ("lookup is a
+hash-filtered linear scan"): it keeps the hash of each key and compares it with every entry
+in turn. It also hands out at most 64 maps at a time, as handles.
+
+Upstream's TOML reader needs exactly this tool. A key may be defined once, so every key of
+every table is looked up before it is put in; upstream scans a table while it has up to 64
+keys and keeps a `HashMap` beside it from then on, so that a table of any size is read in
+linear time (and a document may have any number of such tables). With `mem.map` a table of
+400,000 keys would take minutes; with the index `bun/toml.cx` wrote for itself (open
+addressing over the positions of the keys, 40 lines) the file is read in 0.6 s, and Bun
+needs 0.37 s for it, start included. It is the fourth hash table written by hand in cxbun,
+after the dotenv map, the set of directories the glob walk has been in, and the JSON5
+printer's key order.
+
+A map in std that grows a real table (same interface: the handle could stay, the limit of
+64 and the scan could not) would have served all four.

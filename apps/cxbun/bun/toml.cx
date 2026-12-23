@@ -1,0 +1,1665 @@
+/* cxbun toml (prefix bto_): Bun's TOML reader, the one behind Bun.TOML.parse, the import of a
+ * .toml file and bunfig.toml, rewritten in cx.
+ *
+ * Follows src/parsers/toml.rs of Bun at the commit pinned in apps/cxbun/upstream.tsv, function
+ * by function and under upstream's names, so the two can be read side by side.  Upstream has
+ * two halves and so has this file:
+ *   - the scanner owns the place in the text.  TOML reads differently by position (`3.14` is
+ *     a number where a value stands and two key segments where a key stands), so there is one
+ *     scan function per position (scan_line_start, scan_key_segment, scan_keyval_sep,
+ *     scan_header_sep, scan_inline_key, scan_value_required, scan_array_item, scan_list_sep,
+ *     scan_line_end), and each skips exactly the white space, comments and line ends that its
+ *     position allows;
+ *   - the parser never looks at the text.  It builds the tables and keeps TOML's rules about
+ *     what may be defined twice (parse_root, parse_table_header, navigate_header,
+ *     parse_keyval, assign_path, parse_value, parse_array, parse_inline_table, insert_key,
+ *     find_key).  Every table and array remembers how it came to be (bto_node.mkind) and in
+ *     which block of the document (bto_node.block); upstream keeps the same two facts in a
+ *     map beside the tree.
+ * The version is TOML 1.1: \e and \xHH in strings, line ends and a last comma inside an
+ * inline table, seconds that may be left out.
+ *
+ * An error has upstream's message, in d->msg (compared with Bun itself), and upstream's place,
+ * in d->err_pos (not compared: Bun.TOML.parse shows none).
+ *
+ * Values as upstream maps them for JavaScript: an integer must fit 64 bits and then be within
+ * +/-(2^53 - 1), or it is an error; a float is a double (inf and nan included); a date or time
+ * keeps its text (seconds cut to 9 decimals) and one of four kinds.  What JavaScript then
+ * makes of that text is not in toml.rs: Bun hands it to Temporal.  bto_temporal_text gives
+ * the text Temporal prints for it, which is how dates are compared with Bun.
+ *
+ * Different: upstream asks the stack whether it may go deeper, and a cx program has no way
+ * to ask (FINDINGS.md F16), so nesting stops at BTO_MAX_DEPTH with BTO_E_DEPTH.
+ *
+ * Not here: the token stream (upstream's Tokenizer, which serves a caller that edits
+ * documents), the option to hide key names in messages, and Bun.TOML.stringify.
+ */
+#pragma cx module toml
+#pragma cx use json
+
+enum { BTO_STRING = 0, BTO_BOOL = 1, BTO_NUMBER = 2, BTO_DATETIME = 3, BTO_ARRAY = 4, BTO_TABLE = 5 };
+
+/* The four kinds of date and time, in bto_node.flag of a BTO_DATETIME. */
+enum { BTO_OFFSET_DATE_TIME = 1, BTO_LOCAL_DATE_TIME = 2, BTO_LOCAL_DATE = 3, BTO_LOCAL_TIME = 4 };
+
+/* What bto_parse returns.  The message of BTO_E_SYNTAX is in d->msg. */
+enum { BTO_OK = 0, BTO_E_SYNTAX = 1, BTO_E_MEMORY = 2, BTO_E_DEPTH = 3 };
+
+/* How a table or an array came to be (upstream's Kind). */
+enum {
+    BTO_K_HEADER = 0,           /* [a] */
+    BTO_K_HEADER_IMPLICIT = 1,  /* the a of [a.b], not yet written itself */
+    BTO_K_DOTTED = 2,           /* the a of a.b = 1 */
+    BTO_K_ARRAY_ELEM = 3,       /* one [[a]] */
+    BTO_K_INLINE = 4,           /* { .. }, closed */
+    BTO_K_AOT_ARRAY = 5,        /* the array that [[a]] adds to */
+    BTO_K_STATIC_ARRAY = 6      /* [ .. ] */
+};
+
+enum { BTO_MAX_DEPTH = 500, BTO_MAX_SCANNED_KEYS = 64 };
+
+typedef struct bto_node bto_node;
+struct bto_node {
+    int kind;
+    int flag;           /* BTO_BOOL: the value.  BTO_DATETIME: which of the four kinds */
+    int mkind;          /* BTO_TABLE, BTO_ARRAY: BTO_K_* */
+    unsigned long block;
+    long loc;           /* where the value starts in the text */
+    double num;         /* BTO_NUMBER */
+    char *str;          /* BTO_STRING, BTO_DATETIME: len bytes and a 0 byte */
+    long len;
+    bto_node **items;   /* BTO_ARRAY: n items.  BTO_TABLE: n values, with keys and klens */
+    char **keys;
+    long *klens;
+    long n;
+    long cap;
+    long *slot;         /* BTO_TABLE with more than BTO_MAX_SCANNED_KEYS keys: where each is */
+    long nslot;
+};
+
+typedef struct { char *p; long n; long cap; int oom; } bto_buf;
+
+typedef struct {
+    bto_node *root;
+    int err;            /* what bto_parse returned */
+    long err_pos;       /* and where in the text upstream reports it */
+    bto_buf msg;        /* upstream's message for BTO_E_SYNTAX */
+    bto_node **all;     /* every node, for bto_free */
+    long nall;
+    long capall;
+    int oom;
+} bto_doc;
+
+typedef struct { char *text; long len; long pos; } bto_seg;
+
+enum { BTO_V_STRING = 0, BTO_V_NUMBER, BTO_V_DATETIME, BTO_V_BOOLEAN, BTO_V_ARRAY_OPEN, BTO_V_INLINE_OPEN };
+
+typedef struct {
+    long pos;
+    int kind;           /* BTO_V_* */
+    char *text;         /* string, date: len bytes, owned by whoever takes the token */
+    long len;
+    double num;
+    int flag;           /* boolean: the value.  date: the kind */
+} bto_vtok;
+
+typedef struct {
+    const unsigned char *src;
+    long n;
+    long pos;
+    bto_doc *d;
+    unsigned long block;
+    int depth;
+    bto_seg *segs;      /* the key paths being read, innermost last */
+    long nseg;
+    long capseg;
+} bto_parser;
+
+/* ---- text being built ---- */
+
+static void bto_buf_reserve(bto_buf *b, long more) {
+    char *q;
+    long cap;
+    if (b->oom || b->n + more + 1 <= b->cap) return;
+    cap = (b->n + more + 1) * 2 + 64;
+    q = (char *)malloc((unsigned long)cap);
+    if (!q) { b->oom = 1; return; }
+    if (b->n > 0) memcpy(q, b->p, (unsigned long)b->n);
+    free(b->p);
+    b->p = q;
+    b->cap = cap;
+}
+
+static void bto_buf_add(bto_buf *b, const char *s, long n) {
+    if (n <= 0) return;
+    bto_buf_reserve(b, n);
+    if (b->oom) return;
+    memcpy(b->p + b->n, s, (unsigned long)n);
+    b->n = b->n + n;
+}
+
+static void bto_buf_push(bto_buf *b, int c) {
+    char ch = (char)c;
+    bto_buf_add(b, &ch, 1);
+}
+
+static void bto_buf_str(bto_buf *b, const char *s) {
+    bto_buf_add(b, s, (long)strlen(s));
+}
+
+/* The text of b as len bytes and a 0 byte, owned by the caller; b is empty afterwards. */
+static char *bto_buf_take(bto_buf *b, long *len) {
+    char *s;
+    bto_buf_reserve(b, 1);
+    if (b->oom) { free(b->p); b->p = 0; b->n = 0; b->cap = 0; return 0; }
+    b->p[b->n] = 0;
+    s = b->p;
+    *len = b->n;
+    b->p = 0;
+    b->n = 0;
+    b->cap = 0;
+    return s;
+}
+
+/* ---- the tree ---- */
+
+static bto_node *bto_new(bto_doc *d, int kind, long loc) {
+    bto_node *nd;
+    if (d->oom) return 0;
+    if (d->nall == d->capall) {
+        long cap = d->capall * 2 + 64;
+        bto_node **q = (bto_node **)malloc((unsigned long)cap * sizeof(bto_node *));
+        if (!q) { d->oom = 1; return 0; }
+        if (d->nall > 0) memcpy(q, d->all, (unsigned long)d->nall * sizeof(bto_node *));
+        free(d->all);
+        d->all = q;
+        d->capall = cap;
+    }
+    nd = (bto_node *)malloc(sizeof(bto_node));
+    if (!nd) { d->oom = 1; return 0; }
+    memset(nd, 0, sizeof(bto_node));
+    nd->kind = kind;
+    nd->loc = loc;
+    d->all[d->nall] = nd;
+    d->nall = d->nall + 1;
+    return nd;
+}
+
+/* Room for one more item (and key, for a table). */
+static int bto_grow(bto_doc *d, bto_node *nd) {
+    long cap;
+    bto_node **items;
+    if (nd->n < nd->cap) return 0;
+    cap = nd->cap * 2 + 8;
+    items = (bto_node **)malloc((unsigned long)cap * sizeof(bto_node *));
+    if (!items) { d->oom = 1; return -1; }
+    if (nd->n > 0) memcpy(items, nd->items, (unsigned long)nd->n * sizeof(bto_node *));
+    free(nd->items);
+    nd->items = items;
+    if (nd->kind == BTO_TABLE) {
+        char **keys = (char **)malloc((unsigned long)cap * sizeof(char *));
+        long *klens = (long *)malloc((unsigned long)cap * sizeof(long));
+        if (!keys || !klens) { free(keys); free(klens); d->oom = 1; return -1; }
+        if (nd->n > 0) {
+            memcpy(keys, nd->keys, (unsigned long)nd->n * sizeof(char *));
+            memcpy(klens, nd->klens, (unsigned long)nd->n * sizeof(long));
+        }
+        free(nd->keys);
+        free(nd->klens);
+        nd->keys = keys;
+        nd->klens = klens;
+    }
+    nd->cap = cap;
+    return 0;
+}
+
+static unsigned long bto_hash(const char *s, long n) {
+    unsigned long h = 2166136261UL;
+    long i;
+    for (i = 0; i < n; i = i + 1) h = ((h ^ (unsigned char)s[i]) * 16777619UL) & 0xFFFFFFFFUL;
+    return h;
+}
+
+static void bto_slot_put(bto_node *t, long item) {
+    long at = (long)(bto_hash(t->keys[item], t->klens[item]) & (unsigned long)(t->nslot - 1));
+    while (t->slot[at] >= 0) at = (at + 1) & (t->nslot - 1);
+    t->slot[at] = item;
+}
+
+/* upstream's index_key: a table past BTO_MAX_SCANNED_KEYS keys is looked up through an index
+   instead of key by key, so a table of any size is read in time that grows with its size. */
+static int bto_index_key(bto_doc *d, bto_node *t) {
+    long i;
+    if (t->slot && t->n * 2 <= t->nslot) {
+        bto_slot_put(t, t->n - 1);
+        return 0;
+    }
+    free(t->slot);
+    t->nslot = 256;
+    while (t->nslot < t->n * 4) t->nslot = t->nslot * 2;
+    t->slot = (long *)malloc((unsigned long)t->nslot * sizeof(long));
+    if (!t->slot) { t->nslot = 0; d->oom = 1; return -1; }
+    for (i = 0; i < t->nslot; i = i + 1) t->slot[i] = -1;
+    for (i = 0; i < t->n; i = i + 1) bto_slot_put(t, i);
+    return 0;
+}
+
+/* upstream's find_key: where the key is in the table, or -1. */
+static long bto_find_key(const bto_node *t, const char *key, long klen) {
+    long i;
+    if (t->n <= BTO_MAX_SCANNED_KEYS || !t->slot) {
+        for (i = 0; i < t->n; i = i + 1)
+            if (t->klens[i] == klen && (klen == 0 || memcmp(t->keys[i], key, (unsigned long)klen) == 0)) return i;
+        return -1;
+    }
+    i = (long)(bto_hash(key, klen) & (unsigned long)(t->nslot - 1));
+    while (t->slot[i] >= 0) {
+        long at = t->slot[i];
+        if (t->klens[at] == klen && (klen == 0 || memcmp(t->keys[at], key, (unsigned long)klen) == 0)) return at;
+        i = (i + 1) & (t->nslot - 1);
+    }
+    return -1;
+}
+
+/* ---- errors ---- */
+
+static void bto_err_start(bto_parser *p, long pos) {
+    p->d->msg.n = 0;
+    p->d->err_pos = pos;
+}
+
+static int bto_err(bto_parser *p, long pos, const char *msg) {
+    bto_err_start(p, pos);
+    bto_buf_str(&p->d->msg, msg);
+    return BTO_E_SYNTAX;
+}
+
+/* `{before} '{key}'{after}` */
+static int bto_err_keyed(bto_parser *p, long pos, const char *before, const char *key, long klen, const char *after) {
+    bto_err_start(p, pos);
+    bto_buf_str(&p->d->msg, before);
+    bto_buf_str(&p->d->msg, " '");
+    bto_buf_add(&p->d->msg, key, klen);
+    bto_buf_push(&p->d->msg, '\'');
+    bto_buf_str(&p->d->msg, after);
+    return BTO_E_SYNTAX;
+}
+
+/* `{what}` and the byte at pos: in quotes if it can be seen, as (0xHH) if not, or the end of
+   the file. */
+static int bto_err_char(bto_parser *p, long pos, const char *what) {
+    char t[16];
+    bto_err_start(p, pos);
+    bto_buf_str(&p->d->msg, what);
+    if (pos >= p->n) bto_buf_str(&p->d->msg, " end of file");
+    else {
+        int c = p->src[pos];
+        if (c > 0x20 && c < 0x7F) snprintf(t, sizeof t, " '%c'", c);
+        else snprintf(t, sizeof t, " (0x%02X)", c);
+        bto_buf_str(&p->d->msg, t);
+    }
+    return BTO_E_SYNTAX;
+}
+
+static const char *bto_bare_cr = "Bare carriage return is not allowed; use \\r\\n or \\n";
+static const char *bto_underscore_in_number = "Underscores in numbers must be surrounded by digits";
+
+/* ---- the scanner: the place in the text ---- */
+
+static int bto_peek_at(const bto_parser *p, long pos) {
+    return pos >= 0 && pos < p->n ? p->src[pos] : 0;
+}
+
+static int bto_peek(const bto_parser *p) {
+    return p->pos < p->n ? p->src[p->pos] : 0;
+}
+
+static int bto_at_eof(const bto_parser *p) {
+    return p->pos >= p->n;
+}
+
+static int bto_is_digit(int c) { return c >= '0' && c <= '9'; }
+
+static int bto_is_alpha(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+
+static int bto_is_bare_key_char(int c) {
+    return bto_is_digit(c) || bto_is_alpha(c) || c == '-' || c == '_';
+}
+
+static int bto_starts_with(const bto_parser *p, long pos, const char *w) {
+    long m = (long)strlen(w);
+    return pos + m <= p->n && memcmp(p->src + pos, w, (unsigned long)m) == 0;
+}
+
+/* A bare word where a value stands is nearly always a string without its quotes: the message
+   names the fix. */
+static int bto_err_unquoted_string(bto_parser *p, long pos) {
+    long end = pos;
+    while (end < p->n && bto_is_bare_key_char(bto_peek_at(p, end)) && end - pos < 64) end = end + 1;
+    if (end == pos) return bto_err(p, pos, "Strings must be quoted");
+    bto_err_start(p, pos);
+    bto_buf_str(&p->d->msg, "Strings must be quoted: \"");
+    bto_buf_add(&p->d->msg, (const char *)p->src + pos, end - pos);
+    bto_buf_push(&p->d->msg, '"');
+    return BTO_E_SYNTAX;
+}
+
+/* Spaces and tabs (`ws` in the grammar). */
+static void bto_skip_ws(bto_parser *p) {
+    while (bto_peek(p) == ' ' || bto_peek(p) == '\t') p->pos = p->pos + 1;
+}
+
+/* A line end, LF or CRLF.  A CR alone is an error. */
+static int bto_expect_newline(bto_parser *p) {
+    int c = bto_peek(p);
+    if (c == '\n') { p->pos = p->pos + 1; return 0; }
+    if (c == '\r') {
+        if (bto_peek_at(p, p->pos + 1) == '\n') { p->pos = p->pos + 2; return 0; }
+        return bto_err(p, p->pos, bto_bare_cr);
+    }
+    return bto_err_char(p, p->pos, "Expected a newline but found");
+}
+
+/* A `# comment` up to, not with, the line end.  It may not hold control characters. */
+static int bto_skip_comment(bto_parser *p) {
+    p->pos = p->pos + 1;
+    for (;;) {
+        int c = bto_peek(p);
+        if (c == 0 && bto_at_eof(p)) return 0;
+        if (c == '\n') return 0;
+        if (c == '\r') {
+            if (bto_peek_at(p, p->pos + 1) == '\n') return 0;
+            return bto_err(p, p->pos, bto_bare_cr);
+        }
+        if (c == '\t') p->pos = p->pos + 1;
+        else if (c < 0x20 || c == 0x7F) return bto_err_char(p, p->pos, "Control character is not allowed in a comment:");
+        else p->pos = p->pos + 1;
+    }
+}
+
+/* White space, comments and line ends (`ws-comment-newline`). */
+static int bto_skip_ws_comment_newline(bto_parser *p) {
+    int rc;
+    for (;;) {
+        int c = bto_peek(p);
+        if (c == ' ' || c == '\t') p->pos = p->pos + 1;
+        else if (c == '\n' || c == '\r') { rc = bto_expect_newline(p); if (rc) return rc; }
+        else if (c == '#') { rc = bto_skip_comment(p); if (rc) return rc; }
+        else return 0;
+    }
+}
+
+/* Where the text stops being valid UTF-8, or -1 if it is valid all through (upstream asks
+   simdutf): no byte sequence longer than needed, no surrogate, nothing past U+10FFFF. */
+static long bto_utf8_error(const unsigned char *s, long n) {
+    long i = 0;
+    while (i < n) {
+        int c = s[i];
+        if (c < 0x80) i = i + 1;
+        else if (c >= 0xC2 && c <= 0xDF) {
+            if (i + 1 >= n || (s[i + 1] & 0xC0) != 0x80) return i;
+            i = i + 2;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            if (i + 2 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return i;
+            if (c == 0xE0 && s[i + 1] < 0xA0) return i;
+            if (c == 0xED && s[i + 1] > 0x9F) return i;
+            i = i + 3;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            if (i + 3 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80) return i;
+            if (c == 0xF0 && s[i + 1] < 0x90) return i;
+            if (c == 0xF4 && s[i + 1] > 0x8F) return i;
+            i = i + 4;
+        } else return i;
+    }
+    return -1;
+}
+
+/* The whole document must be UTF-8; a byte order mark at its start is skipped. */
+static int bto_init_document(bto_parser *p) {
+    long bad = bto_utf8_error(p->src, p->n);
+    if (bad >= 0) return bto_err(p, bad, "Invalid UTF-8 byte sequence");
+    if (bto_starts_with(p, 0, "\xEF\xBB\xBF")) p->pos = 3;
+    return 0;
+}
+
+/* ---- the scanner: strings ---- */
+
+/* How many of the quote stand here in a row; more than five end no string. */
+static int bto_quote_run(bto_parser *p, int quote, long *run) {
+    long r = 0;
+    while (bto_peek_at(p, p->pos + r) == quote) r = r + 1;
+    if (r > 5) return bto_err(p, p->pos, "Too many quotes at the end of a multi-line string");
+    *run = r;
+    return 0;
+}
+
+static int bto_hex_digit(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int bto_read_hex_codepoint(bto_parser *p, const char *what, int digits, long escape_pos, unsigned long *out) {
+    unsigned long value = 0;
+    int i;
+    char t[96];
+    for (i = 0; i < digits; i = i + 1) {
+        int d = bto_hex_digit(bto_peek(p));
+        if (d < 0) {
+            snprintf(t, sizeof t, "A %s must be followed by exactly %d hex digits", what, digits);
+            return bto_err(p, escape_pos, t);
+        }
+        value = value * 16 + (unsigned long)d;
+        p->pos = p->pos + 1;
+    }
+    *out = value;
+    return 0;
+}
+
+static int bto_append_scalar(bto_parser *p, bto_buf *buf, unsigned long cp, long escape_pos) {
+    if (cp > 0x10FFFFUL || (cp >= 0xD800UL && cp <= 0xDFFFUL))
+        return bto_err(p, escape_pos, "Escaped code point must be a Unicode scalar value");
+    if (cp < 0x80UL) bto_buf_push(buf, (int)cp);
+    else if (cp < 0x800UL) {
+        bto_buf_push(buf, (int)(0xC0 | (cp >> 6)));
+        bto_buf_push(buf, (int)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000UL) {
+        bto_buf_push(buf, (int)(0xE0 | (cp >> 12)));
+        bto_buf_push(buf, (int)(0x80 | ((cp >> 6) & 0x3F)));
+        bto_buf_push(buf, (int)(0x80 | (cp & 0x3F)));
+    } else {
+        bto_buf_push(buf, (int)(0xF0 | (cp >> 18)));
+        bto_buf_push(buf, (int)(0x80 | ((cp >> 12) & 0x3F)));
+        bto_buf_push(buf, (int)(0x80 | ((cp >> 6) & 0x3F)));
+        bto_buf_push(buf, (int)(0x80 | (cp & 0x3F)));
+    }
+    return 0;
+}
+
+/* One escape of a basic string, the backslash at p->pos. */
+static int bto_scan_escape(bto_parser *p, bto_buf *buf) {
+    long escape_pos = p->pos;
+    unsigned long cp = 0;
+    int rc;
+    int c;
+    p->pos = p->pos + 1;
+    c = bto_peek(p);
+    p->pos = p->pos + 1;
+    if (c == 'b') bto_buf_push(buf, 0x08);
+    else if (c == 't') bto_buf_push(buf, '\t');
+    else if (c == 'n') bto_buf_push(buf, '\n');
+    else if (c == 'f') bto_buf_push(buf, 0x0C);
+    else if (c == 'r') bto_buf_push(buf, '\r');
+    else if (c == '"') bto_buf_push(buf, '"');
+    else if (c == '\\') bto_buf_push(buf, '\\');
+    else if (c == 'e') bto_buf_push(buf, 0x1B);
+    else if (c == 'x' || c == 'u' || c == 'U') {
+        if (c == 'x') rc = bto_read_hex_codepoint(p, "hex escape", 2, escape_pos, &cp);
+        else rc = bto_read_hex_codepoint(p, "Unicode escape", c == 'u' ? 4 : 8, escape_pos, &cp);
+        if (rc) return rc;
+        return bto_append_scalar(p, buf, cp, escape_pos);
+    } else if (c == 0 && bto_at_eof(p)) return bto_err(p, escape_pos, "Unterminated escape sequence");
+    else {
+        p->pos = p->pos - 1;
+        return bto_err_char(p, p->pos, "Invalid escape sequence:");
+    }
+    return 0;
+}
+
+/* A string in double quotes (basic, with escapes) or in single quotes (literal, without), on
+   one line or, between three quotes, on several.  p->pos is at the first quote.  The text is
+   the caller's to free. */
+static int bto_scan_string(bto_parser *p, int quote, int multiline, char **text, long *len) {
+    long open_pos = p->pos;
+    bto_buf buf;
+    long run = 0;
+    long i;
+    int rc = 0;
+    int basic = quote == '"';
+    memset(&buf, 0, sizeof buf);
+    p->pos = p->pos + (multiline ? 3 : 1);
+    if (multiline) {
+        /* a line end right after the opening quotes is not part of the string */
+        if (bto_peek(p) == '\n') p->pos = p->pos + 1;
+        else if (bto_peek(p) == '\r' && bto_peek_at(p, p->pos + 1) == '\n') p->pos = p->pos + 2;
+    }
+    for (;;) {
+        int c;
+        if (bto_at_eof(p)) { rc = bto_err(p, open_pos, "Unterminated string"); break; }
+        c = bto_peek(p);
+        if (c == quote) {
+            if (!multiline) { p->pos = p->pos + 1; break; }
+            rc = bto_quote_run(p, quote, &run);
+            if (rc) break;
+            if (run >= 3) {
+                /* three close it; one or two before them belong to the text */
+                for (i = 0; i < run - 3; i = i + 1) bto_buf_push(&buf, quote);
+                p->pos = p->pos + run;
+                break;
+            }
+            for (i = 0; i < run; i = i + 1) bto_buf_push(&buf, quote);
+            p->pos = p->pos + run;
+        } else if (c == '\\' && basic) {
+            if (multiline) {
+                /* a backslash at the end of a line takes the line end and all white space
+                   after it away */
+                long k = p->pos + 1;
+                while (bto_peek_at(p, k) == ' ' || bto_peek_at(p, k) == '\t') k = k + 1;
+                if (bto_peek_at(p, k) == '\n' || (bto_peek_at(p, k) == '\r' && bto_peek_at(p, k + 1) == '\n')) {
+                    p->pos = k;
+                    for (;;) {
+                        int w = bto_peek(p);
+                        if (w == ' ' || w == '\t' || w == '\n') p->pos = p->pos + 1;
+                        else if (w == '\r' && bto_peek_at(p, p->pos + 1) == '\n') p->pos = p->pos + 2;
+                        else break;
+                    }
+                    continue;
+                }
+            }
+            rc = bto_scan_escape(p, &buf);
+            if (rc) break;
+        } else if (c == '\n' || c == '\r') {
+            if (c == '\r' && bto_peek_at(p, p->pos + 1) != '\n') { rc = bto_err(p, p->pos, bto_bare_cr); break; }
+            if (!multiline) {
+                rc = bto_err(p, open_pos, basic ? "Unterminated string; newlines must be escaped in basic strings"
+                                                : "Unterminated string; literal strings cannot contain newlines");
+                break;
+            }
+            bto_buf_push(&buf, '\n');
+            p->pos = p->pos + (c == '\r' ? 2 : 1);
+        } else if (c == '\t') {
+            bto_buf_push(&buf, '\t');
+            p->pos = p->pos + 1;
+        } else if (c < 0x20 || c == 0x7F) {
+            rc = bto_err_char(p, p->pos, basic ? "Control character must be escaped in a string:"
+                                               : "Control character is not allowed in a literal string:");
+            break;
+        } else {
+            bto_buf_push(&buf, c);
+            p->pos = p->pos + 1;
+        }
+    }
+    if (rc) { free(buf.p); return rc; }
+    *text = bto_buf_take(&buf, len);
+    if (!*text) { p->d->oom = 1; return BTO_E_MEMORY; }
+    return 0;
+}
+
+/* ---- the scanner: one function per position ---- */
+
+/* One key segment: bare, in double quotes or in single quotes. */
+static int bto_scan_key_segment(bto_parser *p, bto_seg *seg) {
+    long pos = p->pos;
+    int c = bto_peek(p);
+    int rc;
+    seg->pos = pos;
+    seg->text = 0;
+    seg->len = 0;
+    if (c == '"' || c == '\'') return bto_scan_string(p, c, 0, &seg->text, &seg->len);
+    if (bto_is_bare_key_char(c)) {
+        bto_buf b;
+        memset(&b, 0, sizeof b);
+        while (bto_is_bare_key_char(bto_peek(p))) p->pos = p->pos + 1;
+        bto_buf_add(&b, (const char *)p->src + pos, p->pos - pos);
+        seg->text = bto_buf_take(&b, &seg->len);
+        if (!seg->text) { p->d->oom = 1; return BTO_E_MEMORY; }
+        return 0;
+    }
+    rc = bto_err_char(p, pos, "Expected a key but found");
+    return rc;
+}
+
+static int bto_scan_key_after_sep(bto_parser *p, bto_seg *seg) {
+    bto_skip_ws(p);
+    return bto_scan_key_segment(p, seg);
+}
+
+enum { BTO_LINE_EOF = 0, BTO_LINE_TABLE = 1, BTO_LINE_ARRAY_OF_TABLES = 2, BTO_LINE_KEY = 3 };
+
+/* What may begin a line of the document: nothing more, a table header or a key. */
+static int bto_scan_line_start(bto_parser *p, int *what, long *pos, bto_seg *seg) {
+    int rc = bto_skip_ws_comment_newline(p);
+    if (rc) return rc;
+    if (bto_at_eof(p)) { *what = BTO_LINE_EOF; return 0; }
+    if (bto_peek(p) == '[') {
+        *pos = p->pos;
+        p->pos = p->pos + 1;
+        *what = BTO_LINE_TABLE;
+        /* the second bracket of [[ stands right beside the first */
+        if (bto_peek(p) == '[') { p->pos = p->pos + 1; *what = BTO_LINE_ARRAY_OF_TABLES; }
+        return 0;
+    }
+    *what = BTO_LINE_KEY;
+    return bto_scan_key_segment(p, seg);
+}
+
+/* After a key segment of a key/value pair: 1 for a dot, 0 for the equals sign. */
+static int bto_scan_keyval_sep(bto_parser *p, int *dot) {
+    int c;
+    bto_skip_ws(p);
+    c = bto_peek(p);
+    if (c == '.') { p->pos = p->pos + 1; *dot = 1; return 0; }
+    if (c == '=') { p->pos = p->pos + 1; *dot = 0; return 0; }
+    return bto_err_char(p, p->pos, "Expected '=' after a key but found");
+}
+
+/* After a key segment of a header: 1 for a dot, 0 for the closing bracket or brackets. */
+static int bto_scan_header_sep(bto_parser *p, int array_of_tables, int *dot) {
+    int c;
+    bto_skip_ws(p);
+    c = bto_peek(p);
+    if (c == '.') { p->pos = p->pos + 1; *dot = 1; return 0; }
+    if (c == ']') {
+        p->pos = p->pos + 1;
+        if (array_of_tables) {
+            if (bto_peek(p) != ']') return bto_err_char(p, p->pos, "Expected ']]' to close an array-of-tables header but found");
+            p->pos = p->pos + 1;
+        }
+        *dot = 0;
+        return 0;
+    }
+    if (array_of_tables) return bto_err_char(p, p->pos, "Expected ']]' to close an array-of-tables header but found");
+    return bto_err_char(p, p->pos, "Expected ']' to close a table header but found");
+}
+
+enum { BTO_ITEM_VALUE = 0, BTO_ITEM_CLOSE = 1, BTO_ITEM_EOF = 2 };
+
+/* Where a key of an inline table may stand: a key, the closing brace or the end. */
+static int bto_scan_inline_key(bto_parser *p, int *what, long *pos, bto_seg *seg) {
+    int rc = bto_skip_ws_comment_newline(p);
+    if (rc) return rc;
+    if (bto_peek(p) == '}') { p->pos = p->pos + 1; *what = BTO_ITEM_CLOSE; return 0; }
+    if (bto_at_eof(p)) { *what = BTO_ITEM_EOF; *pos = p->pos; return 0; }
+    *what = BTO_ITEM_VALUE;
+    return bto_scan_key_segment(p, seg);
+}
+
+/* After an item of an array or inline table: 1 for a comma, 0 for the closing byte. */
+static int bto_scan_list_sep(bto_parser *p, int close, const char *what, int *comma) {
+    int c;
+    int rc = bto_skip_ws_comment_newline(p);
+    if (rc) return rc;
+    c = bto_peek(p);
+    if (c == ',') { p->pos = p->pos + 1; *comma = 1; return 0; }
+    if (c == close && !bto_at_eof(p)) { p->pos = p->pos + 1; *comma = 0; return 0; }
+    return bto_err_char(p, p->pos, what);
+}
+
+/* The rest of a line after a header or a pair: white space, a comment, the line end. */
+static int bto_scan_line_end(bto_parser *p, const char *after) {
+    int rc;
+    int c;
+    bto_skip_ws(p);
+    if (bto_peek(p) == '#') { rc = bto_skip_comment(p); if (rc) return rc; }
+    if (bto_at_eof(p)) return 0;
+    c = bto_peek(p);
+    if (c == '\n' || c == '\r') return bto_expect_newline(p);
+    bto_err_start(p, p->pos);
+    bto_buf_str(&p->d->msg, "Expected a newline or end of file after ");
+    bto_buf_str(&p->d->msg, after);
+    return BTO_E_SYNTAX;
+}
+
+/* ---- the scanner: values ---- */
+
+static int bto_expect_value_terminator(bto_parser *p) {
+    int c = bto_peek(p);
+    if (c == 0 && bto_at_eof(p)) return 0;
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' || c == ']' || c == '}' || c == '#') return 0;
+    return bto_err_char(p, p->pos, "Unexpected character after a value:");
+}
+
+static int bto_expect_keyword(bto_parser *p, const char *word) {
+    long pos = p->pos;
+    long m = (long)strlen(word);
+    if (bto_starts_with(p, pos, word) && !bto_is_bare_key_char(bto_peek_at(p, pos + m))) {
+        p->pos = pos + m;
+        return 0;
+    }
+    return bto_err_unquoted_string(p, pos);
+}
+
+static long bto_digit_run_len(const bto_parser *p, long start) {
+    long i = start;
+    while (bto_is_digit(bto_peek_at(p, i))) i = i + 1;
+    return i - start;
+}
+
+static int bto_read_digits(bto_parser *p, int count, const char *what, long *out) {
+    long value = 0;
+    int i;
+    for (i = 0; i < count; i = i + 1) {
+        int c = bto_peek(p);
+        if (!bto_is_digit(c)) return bto_err(p, p->pos, what);
+        value = value * 10 + (c - '0');
+        p->pos = p->pos + 1;
+    }
+    *out = value;
+    return 0;
+}
+
+/* HH:MM, with :SS and a fraction of the seconds if they are there. */
+static int bto_scan_time_digits(bto_parser *p) {
+    long start = p->pos;
+    long hour = 0;
+    long minute = 0;
+    long second = 0;
+    long sec_pos;
+    int rc = bto_read_digits(p, 2, "Invalid time: expected 2-digit hours", &hour);
+    if (rc) return rc;
+    if (bto_peek(p) != ':') return bto_err(p, p->pos, "Invalid time: expected ':' after hours");
+    p->pos = p->pos + 1;
+    rc = bto_read_digits(p, 2, "Invalid time: expected 2-digit minutes", &minute);
+    if (rc) return rc;
+    if (hour > 23) return bto_err(p, start, "Invalid time: hours must be between 00 and 23");
+    if (minute > 59) return bto_err(p, start, "Invalid time: minutes must be between 00 and 59");
+    if (bto_peek(p) == ':') {
+        p->pos = p->pos + 1;
+        sec_pos = p->pos;
+        rc = bto_read_digits(p, 2, "Invalid time: expected 2-digit seconds", &second);
+        if (rc) return rc;
+        if (second > 60) return bto_err(p, sec_pos, "Invalid time: seconds must be between 00 and 60");
+        if (bto_peek(p) == '.') {
+            p->pos = p->pos + 1;
+            if (!bto_is_digit(bto_peek(p)))
+                return bto_err(p, p->pos, "Invalid time: expected at least one digit of fractional seconds");
+            while (bto_is_digit(bto_peek(p))) p->pos = p->pos + 1;
+        }
+    }
+    return 0;
+}
+
+static int bto_is_leap(long year) {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+static long bto_days_in_month(long year, long month) {
+    if (month == 4 || month == 6 || month == 9 || month == 11) return 30;
+    if (month == 2) return bto_is_leap(year) ? 29 : 28;
+    return 31;
+}
+
+/* A date, with a time and an offset if they follow.  *kind is which of the four it is. */
+static int bto_scan_datetime_from_date(bto_parser *p, int *kind) {
+    long start = p->pos;
+    long year = 0;
+    long month = 0;
+    long day = 0;
+    long hour = 0;
+    long minute = 0;
+    long day_pos;
+    int has_time = 0;
+    int c;
+    int rc = bto_read_digits(p, 4, "Invalid date: expected a 4-digit year", &year);
+    if (rc) return rc;
+    if (bto_peek(p) != '-') return bto_err(p, p->pos, "Invalid date: expected '-' after the year");
+    p->pos = p->pos + 1;
+    rc = bto_read_digits(p, 2, "Invalid date: expected a 2-digit month", &month);
+    if (rc) return rc;
+    if (bto_peek(p) != '-') return bto_err(p, p->pos, "Invalid date: expected '-' after the month");
+    p->pos = p->pos + 1;
+    day_pos = p->pos;
+    rc = bto_read_digits(p, 2, "Invalid date: expected a 2-digit day", &day);
+    if (rc) return rc;
+    if (month < 1 || month > 12) return bto_err(p, start, "Invalid date: month must be between 01 and 12");
+    if (day < 1 || day > bto_days_in_month(year, month)) return bto_err(p, day_pos, "Invalid date: day is out of range for the month");
+
+    c = bto_peek(p);
+    if (c == 'T' || c == 't') { p->pos = p->pos + 1; has_time = 1; }
+    else if (c == ' ' && bto_is_digit(bto_peek_at(p, p->pos + 1)) && bto_is_digit(bto_peek_at(p, p->pos + 2))
+             && bto_peek_at(p, p->pos + 3) == ':') {
+        /* a space may stand for the T, if a time follows it */
+        p->pos = p->pos + 1;
+        has_time = 1;
+    }
+    if (!has_time) { *kind = BTO_LOCAL_DATE; return 0; }
+
+    rc = bto_scan_time_digits(p);
+    if (rc) return rc;
+    c = bto_peek(p);
+    if (c == 'Z' || c == 'z') { p->pos = p->pos + 1; *kind = BTO_OFFSET_DATE_TIME; return 0; }
+    if (c == '+' || c == '-') {
+        p->pos = p->pos + 1;
+        rc = bto_read_digits(p, 2, "Invalid date-time offset: expected 2-digit hours", &hour);
+        if (rc) return rc;
+        if (bto_peek(p) != ':') return bto_err(p, p->pos, "Invalid date-time offset: expected ':' between hours and minutes");
+        p->pos = p->pos + 1;
+        rc = bto_read_digits(p, 2, "Invalid date-time offset: expected 2-digit minutes", &minute);
+        if (rc) return rc;
+        if (hour > 23) return bto_err(p, start, "Invalid date-time offset: hours must be between 00 and 23");
+        if (minute > 59) return bto_err(p, start, "Invalid date-time offset: minutes must be between 00 and 59");
+        *kind = BTO_OFFSET_DATE_TIME;
+        return 0;
+    }
+    *kind = BTO_LOCAL_DATE_TIME;
+    return 0;
+}
+
+/* The underscore at p->pos must have a digit on each side. */
+static int bto_check_underscore(bto_parser *p, int radix) {
+    int a = bto_hex_digit(bto_peek_at(p, p->pos - 1));
+    int b = bto_hex_digit(bto_peek_at(p, p->pos + 1));
+    if (a < 0 || a >= radix || b < 0 || b >= radix) return bto_err(p, p->pos, bto_underscore_in_number);
+    p->pos = p->pos + 1;
+    return 0;
+}
+
+static int bto_scan_decimal_digits(bto_parser *p) {
+    int rc;
+    for (;;) {
+        int c = bto_peek(p);
+        if (bto_is_digit(c)) p->pos = p->pos + 1;
+        else if (c == '_') { rc = bto_check_underscore(p, 10); if (rc) return rc; }
+        else return 0;
+    }
+}
+
+static const char *bto_not_lossless =
+    "Integer cannot be losslessly represented as a JavaScript number; it must be within +/-(2^53 - 1)";
+
+/* 0x, 0o or 0b and digits. */
+static int bto_scan_radix_integer(bto_parser *p, double *out) {
+    long start = p->pos;
+    int radix_char = bto_peek_at(p, p->pos + 1);
+    int radix = radix_char == 'x' ? 16 : (radix_char == 'o' ? 8 : 2);
+    unsigned long value = 0;
+    unsigned long limit = 0xFFFFFFFFFFFFFFFFUL;
+    int overflow = 0;
+    int d;
+    int rc;
+    p->pos = p->pos + 2;
+    d = bto_hex_digit(bto_peek(p));
+    if (d < 0 || d >= radix) return bto_err(p, p->pos, "Expected at least one digit after the radix prefix");
+    for (;;) {
+        int c = bto_peek(p);
+        d = bto_hex_digit(c);
+        if (d >= 0 && d < radix) {
+            if (overflow || value > (limit - (unsigned long)d) / (unsigned long)radix) { overflow = 1; value = 0; }
+            else value = value * (unsigned long)radix + (unsigned long)d;
+            p->pos = p->pos + 1;
+        } else if (c == '_') { rc = bto_check_underscore(p, radix); if (rc) return rc; }
+        else if (bto_is_digit(c) || bto_is_alpha(c)) return bto_err_char(p, p->pos, "Invalid digit in number:");
+        else break;
+    }
+    rc = bto_expect_value_terminator(p);
+    if (rc) return rc;
+    if (overflow || value > 0x7FFFFFFFFFFFFFFFUL) return bto_err(p, start, "Integer is outside the 64-bit signed range");
+    if (value > 9007199254740991UL) return bto_err(p, start, bto_not_lossless);
+    *out = (double)(long)value;
+    return 0;
+}
+
+/* A number: an integer, a float, inf or nan, with or without a sign. */
+static int bto_scan_number(bto_parser *p, double *out) {
+    long start = p->pos;
+    long int_start;
+    unsigned long magnitude = 0;
+    unsigned long limit = 0xFFFFFFFFFFFFFFFFUL;
+    int int_overflow = 0;
+    long digits = 0;
+    int negative = 0;
+    int is_float = 0;
+    int rc;
+    int c = bto_peek(p);
+    if (c == '-') { p->pos = p->pos + 1; negative = 1; }
+    else if (c == '+') p->pos = p->pos + 1;
+
+    if (bto_starts_with(p, p->pos, "inf") && !bto_is_bare_key_char(bto_peek_at(p, p->pos + 3))) {
+        p->pos = p->pos + 3;
+        rc = bto_expect_value_terminator(p);
+        if (rc) return rc;
+        *out = negative ? -1.0 / 0.0 : 1.0 / 0.0;
+        return 0;
+    }
+    if (bto_starts_with(p, p->pos, "nan") && !bto_is_bare_key_char(bto_peek_at(p, p->pos + 3))) {
+        p->pos = p->pos + 3;
+        rc = bto_expect_value_terminator(p);
+        if (rc) return rc;
+        *out = 0.0 / 0.0;
+        return 0;
+    }
+
+    c = bto_peek_at(p, p->pos + 1);
+    if (bto_peek(p) == '0' && (c == 'x' || c == 'o' || c == 'b')) {
+        if (negative || p->src[start] == '+')
+            return bto_err(p, start, "A sign is not allowed on hexadecimal, octal, or binary integers");
+        return bto_scan_radix_integer(p, out);
+    }
+
+    if (!bto_is_digit(bto_peek(p))) {
+        if (start == p->pos && bto_is_alpha(bto_peek(p))) return bto_err_unquoted_string(p, start);
+        return bto_err_char(p, p->pos, "Expected a number but found");
+    }
+
+    int_start = p->pos;
+    for (;;) {
+        c = bto_peek(p);
+        if (bto_is_digit(c)) {
+            unsigned long dv = (unsigned long)(c - '0');
+            digits = digits + 1;
+            if (int_overflow || magnitude > (limit - dv) / 10UL) { int_overflow = 1; magnitude = 0; }
+            else magnitude = magnitude * 10UL + dv;
+            p->pos = p->pos + 1;
+        } else if (c == '_') { rc = bto_check_underscore(p, 10); if (rc) return rc; }
+        else break;
+    }
+    if (digits > 1 && p->src[int_start] == '0') return bto_err(p, int_start, "Leading zeros are not allowed in numbers");
+
+    if (bto_peek(p) == '.') {
+        is_float = 1;
+        p->pos = p->pos + 1;
+        if (!bto_is_digit(bto_peek(p))) return bto_err(p, p->pos, "A decimal point must be followed by at least one digit");
+        rc = bto_scan_decimal_digits(p);
+        if (rc) return rc;
+    }
+    if (bto_peek(p) == 'e' || bto_peek(p) == 'E') {
+        is_float = 1;
+        p->pos = p->pos + 1;
+        if (bto_peek(p) == '+' || bto_peek(p) == '-') p->pos = p->pos + 1;
+        if (!bto_is_digit(bto_peek(p))) return bto_err(p, p->pos, "An exponent must contain at least one digit");
+        rc = bto_scan_decimal_digits(p);
+        if (rc) return rc;
+    }
+
+    rc = bto_expect_value_terminator(p);
+    if (rc) return rc;
+
+    if (is_float) {
+        /* the text without its underscores, read as a double */
+        long len = p->pos - start;
+        char small[64];
+        char *clean = len < (long)sizeof small ? small : (char *)malloc((unsigned long)len + 1);
+        long i;
+        long m = 0;
+        if (!clean) { p->d->oom = 1; return BTO_E_MEMORY; }
+        for (i = start; i < p->pos; i = i + 1)
+            if (p->src[i] != '_') { clean[m] = (char)p->src[i]; m = m + 1; }
+        clean[m] = 0;
+        *out = strtod(clean, 0);
+        if (clean != small) free(clean);
+        return 0;
+    }
+
+    if (int_overflow || magnitude > (negative ? 0x8000000000000000UL : 0x7FFFFFFFFFFFFFFFUL))
+        return bto_err(p, start, "Integer is outside the 64-bit signed range");
+    if (magnitude > 9007199254740991UL) return bto_err(p, start, bto_not_lossless);
+    *out = negative ? (double)(-(long)magnitude) : (double)(long)magnitude;
+    return 0;
+}
+
+/* The text of a date or time with the seconds cut, not rounded, to 9 decimals: TOML says to
+   cut, and Temporal takes no more than 9. */
+static char *bto_truncate_fractional_seconds(const unsigned char *text, long len, long *out_len) {
+    bto_buf b;
+    long dot = 0;
+    long frac_end;
+    memset(&b, 0, sizeof b);
+    while (dot < len && text[dot] != '.') dot = dot + 1;
+    if (dot < len) {
+        frac_end = dot + 1;
+        while (frac_end < len && bto_is_digit(text[frac_end])) frac_end = frac_end + 1;
+        if (frac_end - (dot + 1) > 9) {
+            bto_buf_add(&b, (const char *)text, dot + 1 + 9);
+            bto_buf_add(&b, (const char *)text + frac_end, len - frac_end);
+            return bto_buf_take(&b, out_len);
+        }
+    }
+    bto_buf_add(&b, (const char *)text, len);
+    return bto_buf_take(&b, out_len);
+}
+
+/* A value that starts with a digit, a sign, i or n: a date, a time or a number.  Four digits
+   and a dash begin a date, two digits and a colon a time. */
+static int bto_scan_number_or_datetime(bto_parser *p, bto_vtok *t) {
+    int rc;
+    if (bto_is_digit(bto_peek(p))) {
+        long start = p->pos;
+        long d1 = bto_digit_run_len(p, p->pos);
+        int kind = 0;
+        if (d1 == 4 && bto_peek_at(p, p->pos + 4) == '-') rc = bto_scan_datetime_from_date(p, &kind);
+        else if (d1 == 2 && bto_peek_at(p, p->pos + 2) == ':') { rc = bto_scan_time_digits(p); kind = BTO_LOCAL_TIME; }
+        else rc = -1;
+        if (rc >= 0) {
+            if (rc) return rc;
+            rc = bto_expect_value_terminator(p);
+            if (rc) return rc;
+            t->kind = BTO_V_DATETIME;
+            t->flag = kind;
+            t->text = bto_truncate_fractional_seconds(p->src + start, p->pos - start, &t->len);
+            if (!t->text) { p->d->oom = 1; return BTO_E_MEMORY; }
+            return 0;
+        }
+    }
+    t->kind = BTO_V_NUMBER;
+    return bto_scan_number(p, &t->num);
+}
+
+/* What stands where a value is expected. */
+static int bto_scan_value_token(bto_parser *p, bto_vtok *t) {
+    long pos = p->pos;
+    int c = bto_peek(p);
+    int rc;
+    memset(t, 0, sizeof *t);
+    t->pos = pos;
+    if (c == '"' || c == '\'') {
+        t->kind = BTO_V_STRING;
+        return bto_scan_string(p, c, bto_starts_with(p, pos, c == '"' ? "\"\"\"" : "'''"), &t->text, &t->len);
+    }
+    if (c == 't' || c == 'f') {
+        rc = bto_expect_keyword(p, c == 't' ? "true" : "false");
+        t->kind = BTO_V_BOOLEAN;
+        t->flag = c == 't';
+        return rc;
+    }
+    if (c == '[') { p->pos = p->pos + 1; t->kind = BTO_V_ARRAY_OPEN; return 0; }
+    if (c == '{') { p->pos = p->pos + 1; t->kind = BTO_V_INLINE_OPEN; return 0; }
+    if (c == 'i' || c == 'n' || c == '+' || c == '-' || bto_is_digit(c)) return bto_scan_number_or_datetime(p, t);
+    if (bto_is_alpha(c)) return bto_err_unquoted_string(p, pos);
+    return bto_err_char(p, pos, "Expected a value but found");
+}
+
+/* The value of a pair: it must be on the line of its equals sign. */
+static int bto_scan_value_required(bto_parser *p, bto_vtok *t) {
+    int c;
+    bto_skip_ws(p);
+    c = bto_peek(p);
+    if (c == '\n' || c == '\r') return bto_err(p, p->pos, "Missing value after '='; values must be on the same line");
+    if (c == 0 && bto_at_eof(p)) return bto_err(p, p->pos, "Missing value after '='");
+    return bto_scan_value_token(p, t);
+}
+
+/* Where an item of an array may stand: a value, the closing bracket or the end. */
+static int bto_scan_array_item(bto_parser *p, int *what, long *pos, bto_vtok *t) {
+    int rc = bto_skip_ws_comment_newline(p);
+    if (rc) return rc;
+    if (bto_peek(p) == ']') { p->pos = p->pos + 1; *what = BTO_ITEM_CLOSE; return 0; }
+    if (bto_at_eof(p)) { *what = BTO_ITEM_EOF; *pos = p->pos; return 0; }
+    *what = BTO_ITEM_VALUE;
+    return bto_scan_value_token(p, t);
+}
+
+/* ---- the parser: it sees tokens only ---- */
+
+static bto_node *bto_new_table(bto_parser *p, long pos, int mkind) {
+    bto_node *t = bto_new(p->d, BTO_TABLE, pos);
+    if (t) { t->mkind = mkind; t->block = p->block; }
+    return t;
+}
+
+static bto_node *bto_new_array(bto_parser *p, long pos, int mkind) {
+    bto_node *a = bto_new(p->d, BTO_ARRAY, pos);
+    if (a) { a->mkind = mkind; a->block = p->block; }
+    return a;
+}
+
+static int bto_push_item(bto_parser *p, bto_node *a, bto_node *value) {
+    if (bto_grow(p->d, a)) return BTO_E_MEMORY;
+    a->items[a->n] = value;
+    a->n = a->n + 1;
+    return 0;
+}
+
+static int bto_append_aot_elem(bto_parser *p, bto_node *array, long pos, bto_node **out) {
+    bto_node *elem = bto_new_table(p, pos, BTO_K_ARRAY_ELEM);
+    if (!elem) return BTO_E_MEMORY;
+    *out = elem;
+    return bto_push_item(p, array, elem);
+}
+
+static int bto_insert_key(bto_parser *p, bto_node *obj, const bto_seg *seg, bto_node *value) {
+    char *key;
+    if (bto_find_key(obj, seg->text, seg->len) >= 0)
+        return bto_err_keyed(p, seg->pos, "Cannot redefine key", seg->text, seg->len, "");
+    if (bto_grow(p->d, obj)) return BTO_E_MEMORY;
+    key = (char *)malloc((unsigned long)seg->len + 1);
+    if (!key) { p->d->oom = 1; return BTO_E_MEMORY; }
+    if (seg->len > 0) memcpy(key, seg->text, (unsigned long)seg->len);
+    key[seg->len] = 0;
+    obj->keys[obj->n] = key;
+    obj->klens[obj->n] = seg->len;
+    obj->items[obj->n] = value;
+    obj->n = obj->n + 1;
+    if (obj->n > BTO_MAX_SCANNED_KEYS && bto_index_key(p->d, obj)) return BTO_E_MEMORY;
+    return 0;
+}
+
+/* One more segment on the stack of key paths; the stack owns its text. */
+static int bto_push_seg(bto_parser *p, const bto_seg *seg) {
+    if (p->nseg == p->capseg) {
+        long cap = p->capseg * 2 + 16;
+        bto_seg *q = (bto_seg *)malloc((unsigned long)cap * sizeof(bto_seg));
+        if (!q) { free(seg->text); p->d->oom = 1; return BTO_E_MEMORY; }
+        if (p->nseg > 0) memcpy(q, p->segs, (unsigned long)p->nseg * sizeof(bto_seg));
+        free(p->segs);
+        p->segs = q;
+        p->capseg = cap;
+    }
+    p->segs[p->nseg] = *seg;
+    p->nseg = p->nseg + 1;
+    return 0;
+}
+
+static void bto_pop_segs(bto_parser *p, long base) {
+    while (p->nseg > base) {
+        p->nseg = p->nseg - 1;
+        free(p->segs[p->nseg].text);
+    }
+}
+
+/* Walks the path of a header from the root, making the tables that are not there yet, and
+   gives the table the lines after the header go into.  This is where TOML's rules on
+   defining a table twice are. */
+static int bto_navigate_header(bto_parser *p, bto_node *root, long base, long count, int array_of_tables, long header_pos,
+                               bto_node **out) {
+    bto_node *cur = root;
+    long i;
+    int rc;
+    for (i = 0; i < count; i = i + 1) {
+        bto_seg seg = p->segs[base + i];
+        int last = i + 1 == count;
+        long at = bto_find_key(cur, seg.text, seg.len);
+        if (at < 0) {
+            if (last && array_of_tables) {
+                bto_node *array = bto_new_array(p, seg.pos, BTO_K_AOT_ARRAY);
+                bto_node *elem = 0;
+                if (!array) return BTO_E_MEMORY;
+                rc = bto_append_aot_elem(p, array, seg.pos, &elem);
+                if (rc) return rc;
+                rc = bto_insert_key(p, cur, &seg, array);
+                if (rc) return rc;
+                cur = elem;
+            } else {
+                bto_node *t = bto_new_table(p, seg.pos, last ? BTO_K_HEADER : BTO_K_HEADER_IMPLICIT);
+                if (!t) return BTO_E_MEMORY;
+                rc = bto_insert_key(p, cur, &seg, t);
+                if (rc) return rc;
+                cur = t;
+            }
+        } else {
+            bto_node *found = cur->items[at];
+            if (found->kind == BTO_TABLE) {
+                if (last) {
+                    if (array_of_tables)
+                        return bto_err_keyed(p, header_pos, "Cannot redefine table", seg.text, seg.len, " as an array of tables");
+                    if (found->mkind == BTO_K_HEADER_IMPLICIT) {
+                        /* [a.b] came first and [a] only now: allowed once */
+                        found->mkind = BTO_K_HEADER;
+                        found->block = p->block;
+                        cur = found;
+                    } else if (found->mkind == BTO_K_INLINE)
+                        return bto_err_keyed(p, header_pos, "Cannot redefine inline table", seg.text, seg.len, "");
+                    else return bto_err_keyed(p, header_pos, "Cannot redefine table", seg.text, seg.len, "");
+                } else {
+                    if (found->mkind == BTO_K_INLINE)
+                        return bto_err_keyed(p, header_pos, "Cannot extend inline table", seg.text, seg.len, "");
+                    cur = found;
+                }
+            } else if (found->kind == BTO_ARRAY) {
+                if (found->mkind != BTO_K_AOT_ARRAY)
+                    return bto_err_keyed(p, header_pos, "Cannot extend array", seg.text, seg.len, "");
+                if (last) {
+                    if (!array_of_tables)
+                        return bto_err_keyed(p, header_pos, "Cannot redefine array of tables", seg.text, seg.len, " as a table");
+                    rc = bto_append_aot_elem(p, found, seg.pos, &cur);
+                    if (rc) return rc;
+                } else cur = found->items[found->n - 1];    /* the newest [[..]] */
+            } else {
+                return bto_err_keyed(p, header_pos, "Cannot redefine key", seg.text, seg.len,
+                                     last && array_of_tables ? " as an array of tables" : " as a table");
+            }
+        }
+    }
+    *out = cur;
+    return 0;
+}
+
+/* [a.b] or [[a.b]], the opening bracket or brackets read already. */
+static int bto_parse_table_header(bto_parser *p, bto_node *root, int array_of_tables, long header_pos, bto_node **out) {
+    long base = p->nseg;
+    bto_seg seg;
+    int dot = 1;
+    int rc = 0;
+    while (dot) {
+        rc = bto_scan_key_after_sep(p, &seg);
+        if (rc == 0) rc = bto_push_seg(p, &seg);
+        if (rc == 0) rc = bto_scan_header_sep(p, array_of_tables, &dot);
+        if (rc) break;
+    }
+    if (rc == 0) {
+        p->block = p->block + 1;
+        rc = bto_navigate_header(p, root, base, p->nseg - base, array_of_tables, header_pos, out);
+    }
+    bto_pop_segs(p, base);
+    return rc;
+}
+
+/* Puts the value at the dotted path below the table.  A table on the way may be gone into
+   only if a dotted key of this same block made it. */
+static int bto_assign_path(bto_parser *p, bto_node *table, long base, long count, bto_node *value) {
+    bto_node *cur = table;
+    long i;
+    int rc;
+    for (i = 0; i + 1 < count; i = i + 1) {
+        bto_seg seg = p->segs[base + i];
+        long at = bto_find_key(cur, seg.text, seg.len);
+        if (at < 0) {
+            bto_node *t = bto_new_table(p, seg.pos, BTO_K_DOTTED);
+            if (!t) return BTO_E_MEMORY;
+            rc = bto_insert_key(p, cur, &seg, t);
+            if (rc) return rc;
+            cur = t;
+        } else {
+            bto_node *found = cur->items[at];
+            if (found->kind != BTO_TABLE) return bto_err_keyed(p, seg.pos, "Cannot redefine key", seg.text, seg.len, "");
+            if (!(found->mkind == BTO_K_DOTTED && found->block == p->block))
+                return bto_err_keyed(p, seg.pos, "Cannot extend table", seg.text, seg.len, " with a dotted key");
+            cur = found;
+        }
+    }
+    return bto_insert_key(p, cur, &p->segs[base + count - 1], value);
+}
+
+static int bto_parse_value(bto_parser *p, bto_vtok *t, bto_node **out);
+
+/* a.b = value, its first key segment read already (and owned by this call). */
+static int bto_parse_keyval(bto_parser *p, bto_node *table, const bto_seg *first) {
+    long base = p->nseg;
+    bto_seg seg;
+    bto_vtok tok;
+    bto_node *value = 0;
+    int dot = 0;
+    int rc = bto_push_seg(p, first);
+    while (rc == 0) {
+        rc = bto_scan_keyval_sep(p, &dot);
+        if (rc || !dot) break;
+        rc = bto_scan_key_after_sep(p, &seg);
+        if (rc == 0) rc = bto_push_seg(p, &seg);
+    }
+    if (rc == 0) rc = bto_scan_value_required(p, &tok);
+    if (rc == 0) rc = bto_parse_value(p, &tok, &value);
+    if (rc == 0) rc = bto_assign_path(p, table, base, p->nseg - base, value);
+    bto_pop_segs(p, base);
+    return rc;
+}
+
+static int bto_parse_array(bto_parser *p, long pos, bto_node **out) {
+    bto_node *array = bto_new_array(p, pos, BTO_K_STATIC_ARRAY);
+    bto_vtok tok;
+    bto_node *value;
+    int what = 0;
+    int comma = 0;
+    long at = 0;
+    int rc;
+    if (!array) return BTO_E_MEMORY;
+    *out = array;
+    for (;;) {
+        rc = bto_scan_array_item(p, &what, &at, &tok);
+        if (rc) return rc;
+        if (what == BTO_ITEM_CLOSE) return 0;
+        if (what == BTO_ITEM_EOF) return bto_err(p, at, "Unterminated array; expected ']'");
+        value = 0;
+        rc = bto_parse_value(p, &tok, &value);
+        if (rc == 0) rc = bto_push_item(p, array, value);
+        if (rc == 0) rc = bto_scan_list_sep(p, ']', "Expected ',' or ']' in an array but found", &comma);
+        if (rc) return rc;
+        if (!comma) return 0;
+    }
+}
+
+/* { a = 1, b.c = 2 }.  While it is open it is a block of its own, so its dotted keys may
+   build on one another; once closed nothing may be added to it. */
+static int bto_parse_inline_table(bto_parser *p, long pos, bto_node **out) {
+    unsigned long outer_block = p->block;
+    bto_node *table;
+    bto_seg first;
+    int what = 0;
+    int comma = 0;
+    long at = 0;
+    int rc;
+    p->block = p->block + 1;
+    table = bto_new_table(p, pos, BTO_K_DOTTED);
+    if (!table) return BTO_E_MEMORY;
+    *out = table;
+    for (;;) {
+        rc = bto_scan_inline_key(p, &what, &at, &first);
+        if (rc) return rc;
+        if (what == BTO_ITEM_CLOSE) break;
+        if (what == BTO_ITEM_EOF) return bto_err(p, at, "Unterminated inline table; expected '}'");
+        rc = bto_parse_keyval(p, table, &first);
+        if (rc == 0) rc = bto_scan_list_sep(p, '}', "Expected ',' or '}' in an inline table but found", &comma);
+        if (rc) return rc;
+        if (!comma) break;
+    }
+    table->mkind = BTO_K_INLINE;
+    table->block = p->block;
+    p->block = outer_block;
+    return 0;
+}
+
+/* The value a token begins: the token itself, or the array or inline table it opens. */
+static int bto_parse_value(bto_parser *p, bto_vtok *t, bto_node **out) {
+    bto_node *nd;
+    int rc;
+    if (t->kind == BTO_V_ARRAY_OPEN || t->kind == BTO_V_INLINE_OPEN) {
+        if (p->depth >= BTO_MAX_DEPTH) return BTO_E_DEPTH;
+        p->depth = p->depth + 1;
+        rc = t->kind == BTO_V_ARRAY_OPEN ? bto_parse_array(p, t->pos, out) : bto_parse_inline_table(p, t->pos, out);
+        p->depth = p->depth - 1;
+        return rc;
+    }
+    nd = bto_new(p->d, t->kind == BTO_V_STRING ? BTO_STRING : (t->kind == BTO_V_NUMBER ? BTO_NUMBER
+                         : (t->kind == BTO_V_BOOLEAN ? BTO_BOOL : BTO_DATETIME)), t->pos);
+    if (!nd) { free(t->text); return BTO_E_MEMORY; }
+    nd->str = t->text;
+    nd->len = t->len;
+    nd->num = t->num;
+    nd->flag = t->flag;
+    *out = nd;
+    return 0;
+}
+
+static int bto_parse_root(bto_parser *p, bto_node **out) {
+    bto_node *root;
+    bto_node *current;
+    bto_seg first;
+    int what = 0;
+    long pos = 0;
+    int rc = bto_init_document(p);
+    if (rc) return rc;
+    root = bto_new(p->d, BTO_TABLE, p->pos);
+    if (!root) return BTO_E_MEMORY;
+    root->mkind = BTO_K_HEADER;
+    *out = root;
+    current = root;
+    for (;;) {
+        rc = bto_scan_line_start(p, &what, &pos, &first);
+        if (rc) return rc;
+        if (what == BTO_LINE_EOF) return 0;
+        if (what == BTO_LINE_KEY) {
+            rc = bto_parse_keyval(p, current, &first);
+            if (rc == 0) rc = bto_scan_line_end(p, "a key/value pair");
+        } else {
+            rc = bto_parse_table_header(p, root, what == BTO_LINE_ARRAY_OF_TABLES, pos, &current);
+            if (rc == 0) rc = bto_scan_line_end(p, "a table header");
+        }
+        if (rc) return rc;
+    }
+}
+
+/* ---- the interface ---- */
+
+void bto_init(bto_doc *d) {
+    memset(d, 0, sizeof *d);
+}
+
+void bto_free(bto_doc *d) {
+    long i;
+    long k;
+    for (i = 0; i < d->nall; i = i + 1) {
+        bto_node *nd = d->all[i];
+        if (nd->kind == BTO_TABLE) {
+            for (k = 0; k < nd->n; k = k + 1) free(nd->keys[k]);
+            free(nd->keys);
+            free(nd->klens);
+            free(nd->slot);
+        }
+        free(nd->items);
+        free(nd->str);
+        free(nd);
+    }
+    free(d->all);
+    free(d->msg.p);
+    memset(d, 0, sizeof *d);
+}
+
+/* Reads the n bytes of src into d (after bto_init).  BTO_OK and d->root, a table, or the
+   error, which is also in d->err, with its place in d->err_pos and, for BTO_E_SYNTAX, its
+   message in d->msg. */
+int bto_parse(bto_doc *d, const char *src, long n) {
+    bto_parser p;
+    bto_node *root = 0;
+    int rc;
+    memset(&p, 0, sizeof p);
+    p.src = (const unsigned char *)src;
+    p.n = n;
+    p.d = d;
+    rc = bto_parse_root(&p, &root);
+    bto_pop_segs(&p, 0);
+    free(p.segs);
+    if (d->oom || d->msg.oom) rc = BTO_E_MEMORY;
+    d->err = rc;
+    d->root = rc == 0 ? root : 0;
+    return rc;
+}
+
+/* The message of what bto_parse returned.  Bun.TOML.parse throws a SyntaxError
+   "TOML Parse error: " and this for BTO_E_SYNTAX. */
+const char *bto_error_text(bto_doc *d) {
+    if (d->err == BTO_E_SYNTAX) {
+        bto_buf_reserve(&d->msg, 1);
+        if (d->msg.oom) return "Out of memory";
+        d->msg.p[d->msg.n] = 0;
+        return d->msg.p;
+    }
+    if (d->err == BTO_E_DEPTH) return "Maximum call stack size exceeded.";
+    if (d->err == BTO_E_MEMORY) return "Out of memory";
+    return "";
+}
+
+/* The value of the key in the table, or 0. */
+const bto_node *bto_get(const bto_node *table, const char *key, long klen) {
+    long at;
+    if (!table || table->kind != BTO_TABLE) return 0;
+    at = bto_find_key(table, key, klen);
+    return at < 0 ? 0 : table->items[at];
+}
+
+/* ---- dates and times as JavaScript gets them ---- */
+
+/* The Temporal class Bun makes of a date of this kind. */
+const char *bto_temporal_class(int kind) {
+    if (kind == BTO_OFFSET_DATE_TIME) return "Instant";
+    if (kind == BTO_LOCAL_DATE_TIME) return "PlainDateTime";
+    if (kind == BTO_LOCAL_DATE) return "PlainDate";
+    return "PlainTime";
+}
+
+static long bto_two(const char *s) {
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+/* Days from 1970-01-01 to the date, and back. */
+static long bto_days_from_civil(long y, long m, long d) {
+    long era;
+    long yoe;
+    long doy;
+    long doe;
+    y = y - (m <= 2 ? 1 : 0);
+    era = (y >= 0 ? y : y - 399) / 400;
+    yoe = y - era * 400;
+    doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static void bto_civil_from_days(long z, long *y, long *m, long *d) {
+    long era;
+    long doe;
+    long yoe;
+    long doy;
+    long mp;
+    z = z + 719468;
+    era = (z >= 0 ? z : z - 146096) / 146097;
+    doe = z - era * 146097;
+    yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    mp = (5 * doy + 2) / 153;
+    *d = doy - (153 * mp + 2) / 5 + 1;
+    *m = mp < 10 ? mp + 3 : mp - 9;
+    *y = yoe + era * 400 + (*m <= 2 ? 1 : 0);
+}
+
+/* What the toString of the Temporal object prints for a date or time whose text is the len
+   bytes of text (as bto_parse keeps it) and whose kind is kind: an Instant in UTC, seconds
+   always there, their fraction without the zeros at its end, second 60 as 59.  This is not
+   in upstream's toml.rs: it is what JavaScriptCore's Temporal does with the text Bun hands
+   it, written here so that dates can be compared with Bun. */
+void bto_temporal_text(int kind, const char *text, long len, bto_buf *out) {
+    long year = 0;
+    long month = 0;
+    long day = 0;
+    long hour = 0;
+    long minute = 0;
+    long second = 0;
+    long offset = 0;
+    long i = 0;
+    long k;
+    long nfrac = 0;
+    char frac[10];
+    char t[64];
+    if (kind != BTO_LOCAL_TIME) {
+        year = bto_two(text) * 100 + bto_two(text + 2);
+        month = bto_two(text + 5);
+        day = bto_two(text + 8);
+        i = 11;
+    }
+    if (kind != BTO_LOCAL_DATE) {
+        hour = bto_two(text + i);
+        minute = bto_two(text + i + 3);
+        i = i + 5;
+        if (i < len && text[i] == ':') {
+            second = bto_two(text + i + 1);
+            i = i + 3;
+            if (i < len && text[i] == '.') {
+                i = i + 1;
+                while (i < len && text[i] >= '0' && text[i] <= '9') {
+                    if (nfrac < 9) { frac[nfrac] = text[i]; nfrac = nfrac + 1; }
+                    i = i + 1;
+                }
+            }
+        }
+        if (second > 59) second = 59;
+        while (nfrac > 0 && frac[nfrac - 1] == '0') nfrac = nfrac - 1;
+    }
+    if (kind == BTO_OFFSET_DATE_TIME) {
+        long days;
+        long secs;
+        if (i < len && (text[i] == '+' || text[i] == '-')) {
+            offset = bto_two(text + i + 1) * 3600 + bto_two(text + i + 4) * 60;
+            if (text[i] == '-') offset = -offset;
+        }
+        secs = bto_days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset;
+        days = (secs >= 0 ? secs : secs - 86399) / 86400;
+        secs = secs - days * 86400;
+        bto_civil_from_days(days, &year, &month, &day);
+        hour = secs / 3600;
+        minute = secs / 60 % 60;
+        second = secs % 60;
+    }
+    if (kind != BTO_LOCAL_TIME) {
+        if (year < 0) snprintf(t, sizeof t, "-%06ld-%02ld-%02ld", -year, month, day);
+        else if (year > 9999) snprintf(t, sizeof t, "+%06ld-%02ld-%02ld", year, month, day);
+        else snprintf(t, sizeof t, "%04ld-%02ld-%02ld", year, month, day);
+        bto_buf_str(out, t);
+    }
+    if (kind == BTO_LOCAL_DATE) return;
+    snprintf(t, sizeof t, "%s%02ld:%02ld:%02ld", kind == BTO_LOCAL_TIME ? "" : "T", hour, minute, second);
+    bto_buf_str(out, t);
+    if (nfrac > 0) {
+        bto_buf_push(out, '.');
+        for (k = 0; k < nfrac; k = k + 1) bto_buf_push(out, frac[k]);
+    }
+    if (kind == BTO_OFFSET_DATE_TIME) bto_buf_push(out, 'Z');
+}
+
+/* ---- writing a value out ---- */
+
+/* Whether the key is an array index as JavaScript objects see it: "0" to "4294967294". */
+static int bto_key_index(const char *k, long n, unsigned long *out) {
+    unsigned long v = 0;
+    long i;
+    if (n < 1 || n > 10) return 0;
+    if (k[0] == '0' && n > 1) return 0;
+    for (i = 0; i < n; i = i + 1) {
+        if (k[i] < '0' || k[i] > '9') return 0;
+        v = v * 10 + (unsigned long)(k[i] - '0');
+    }
+    if (v >= 4294967295UL) return 0;
+    *out = v;
+    return 1;
+}
+
+static void bto_stringify_text(const char *s, long n, bto_buf *out) {
+    bjs_buf b;
+    memset(&b, 0, sizeof b);
+    bjs_stringify_string(&b, s, n);
+    if (b.oom) out->oom = 1;
+    bto_buf_add(out, b.p, b.n);
+    free(b.p);
+}
+
+/* Writes the value on one line as JSON.stringify would write what Bun.TOML.parse returns,
+   except that NaN, Infinity, -Infinity and -0 are written as those words and a date or time
+   as the name of its Temporal class and, in round brackets, what its toString prints.  A
+   table lists its keys as a JavaScript object does: the ones that are array indexes first, in
+   number order, then the others as they came. */
+void bto_stringify(const bto_node *nd, bto_buf *out) {
+    long i;
+    long k;
+    char num[40];
+    if (nd->kind == BTO_STRING) bto_stringify_text(nd->str, nd->len, out);
+    else if (nd->kind == BTO_BOOL) bto_buf_str(out, nd->flag ? "true" : "false");
+    else if (nd->kind == BTO_DATETIME) {
+        bto_buf_str(out, bto_temporal_class(nd->flag));
+        bto_buf_push(out, '(');
+        bto_temporal_text(nd->flag, nd->str, nd->len, out);
+        bto_buf_push(out, ')');
+    } else if (nd->kind == BTO_NUMBER) {
+        double v = nd->num;
+        if (v != v) bto_buf_str(out, "NaN");
+        else if (v > 1.7976931348623157e308) bto_buf_str(out, "Infinity");
+        else if (v < -1.7976931348623157e308) bto_buf_str(out, "-Infinity");
+        else if (v == 0 && 1.0 / v < 0) bto_buf_str(out, "-0");
+        else bto_buf_add(out, num, bjs_number_text(v, num));
+    } else if (nd->kind == BTO_ARRAY) {
+        bto_buf_push(out, '[');
+        for (i = 0; i < nd->n; i = i + 1) {
+            if (i > 0) bto_buf_push(out, ',');
+            bto_stringify(nd->items[i], out);
+        }
+        bto_buf_push(out, ']');
+    } else {
+        long *order = (long *)malloc((unsigned long)(nd->n + 1) * sizeof(long));
+        unsigned long *value = (unsigned long *)malloc((unsigned long)(nd->n + 1) * sizeof(unsigned long));
+        long nindex = 0;
+        long m = 0;
+        if (!order || !value) { free(order); free(value); out->oom = 1; return; }
+        /* the index keys, sorted, then the rest */
+        for (i = 0; i < nd->n; i = i + 1) {
+            unsigned long v = 0;
+            if (bto_key_index(nd->keys[i], nd->klens[i], &v)) {
+                k = nindex;
+                while (k > 0 && value[k - 1] > v) { value[k] = value[k - 1]; order[k] = order[k - 1]; k = k - 1; }
+                value[k] = v;
+                order[k] = i;
+                nindex = nindex + 1;
+            }
+        }
+        m = nindex;
+        for (i = 0; i < nd->n; i = i + 1) {
+            unsigned long v = 0;
+            if (!bto_key_index(nd->keys[i], nd->klens[i], &v)) { order[m] = i; m = m + 1; }
+        }
+        bto_buf_push(out, '{');
+        for (i = 0; i < m; i = i + 1) {
+            if (i > 0) bto_buf_push(out, ',');
+            bto_stringify_text(nd->keys[order[i]], nd->klens[order[i]], out);
+            bto_buf_push(out, ':');
+            bto_stringify(nd->items[order[i]], out);
+        }
+        bto_buf_push(out, '}');
+        free(order);
+        free(value);
+    }
+}
