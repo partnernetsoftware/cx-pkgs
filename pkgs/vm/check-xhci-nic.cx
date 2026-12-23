@@ -1,0 +1,573 @@
+/* Self-test for the USB network adapter of vm.xhci (CDC NCM on root port 2; xh_nic_attach), without /dev/kvm or a guest.
+ * From the repository root:
+ *   cx run pkgs/vm/check-xhci-nic.cx     prints FAIL lines and a CHECK_XHCI_NIC summary, exit 0 when green
+ * A host driver written here (as in check-xhci.cx) enumerates port 2: port reset, Enable Slot, Address Device,
+ * descriptors (device, configuration with the CDC and NCM functional descriptors, MAC string, device qualifier),
+ * SET_CONFIGURATION, GET_NTB_PARAMETERS, the NTB requests, SET_INTERFACE alt 1 with the two notifications on the
+ * interrupt endpoint, Configure Endpoint for the interrupt IN and the two bulk endpoints, an NTB out (one datagram,
+ * two datagrams in two NDPs, a datagram in a two-TRB TD) delivered to the TX callback, and frames from the RX callback
+ * arriving as NTBs on bulk IN (also a frame whose NTB is a multiple of 512 bytes, which gets one pad byte). */
+#pragma cx use vm.pci
+#pragma cx use vm.xhci
+
+static int cx_pass, cx_fail;
+
+static void cx_ok(int cond, const char *what) {
+    if (cond) {
+        cx_pass++;
+    } else {
+        cx_fail++;
+        printf("FAIL %s\n", what);
+    }
+}
+
+enum { CX_GM = 256 * 1024 };
+static unsigned char cx_gm[CX_GM];
+
+static unsigned char *cx_mem(void *ud, uint64_t gpa, uint64_t n) {
+    (void)ud;
+    if (gpa >= CX_GM || n > CX_GM - gpa) return 0;
+    return cx_gm + gpa;
+}
+
+static uint32_t cx_r16(const unsigned char *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8); }
+static uint32_t cx_r32(const unsigned char *p) { return cx_r16(p) | (cx_r16(p + 2) << 16); }
+static uint64_t cx_r64(const unsigned char *p) { return (uint64_t)cx_r32(p) | ((uint64_t)cx_r32(p + 4) << 32); }
+
+static void cx_w32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void cx_w64(unsigned char *p, uint64_t v) {
+    cx_w32(p, (uint32_t)v);
+    cx_w32(p + 4, (uint32_t)(v >> 32));
+}
+
+/* guest memory layout */
+enum {
+    CX_BAR = 0x40000000, CX_DCBAA = 0x1000, CX_CMD = 0x2000, CX_ERST = 0x3000, CX_EV0 = 0x4000,
+    CX_EV1 = 0x5000, CX_OUT = 0x6000, CX_IN = 0x7000, CX_EP0 = 0x8000, CX_EP1 = 0x9000, CX_BUF = 0xa000,
+    CX_RBUF = 0xb000, CX_BW = 0xc000, CX_OUT2 = 0xd000, CX_EPO = 0xe000, CX_EPI = 0xf000, CX_NB = 0x12000, CX_OB = 0x14000, CX_IB = 0x18000,
+    CX_NCMD = 16, CX_NEV = 16, CX_NEP0 = 32, CX_NEP1 = 8
+};
+
+static xh_dev cx_x;
+static pci_bus cx_bus;
+static int cx_intx, cx_intx_n, cx_msi_n;
+static uint64_t cx_msi_addr;
+static uint32_t cx_msi_data;
+static int64_t cx_clock;
+
+static void cx_intx_cb(void *ud, int level) {
+    (void)ud;
+    cx_intx = level;
+    cx_intx_n++;
+}
+
+static void cx_msi_cb(void *ud, uint64_t addr, uint32_t data) {
+    (void)ud;
+    cx_msi_addr = addr;
+    cx_msi_data = data;
+    cx_msi_n++;
+}
+
+static int64_t cx_now(void *ud) {
+    (void)ud;
+    return cx_clock;
+}
+
+static uint64_t cx_rd(uint64_t off, int len) {
+    unsigned char d[8];
+    memset(d, 0, 8);
+    pci_mmio(&cx_bus, CX_BAR + off, len, 0, d);
+    return cx_r64(d);
+}
+
+static void cx_wr(uint64_t off, int len, uint64_t v) {
+    unsigned char d[8];
+    cx_w64(d, v);
+    pci_mmio(&cx_bus, CX_BAR + off, len, 1, d);
+}
+
+static uint32_t cx_cfg_rd(int off, int len) {
+    unsigned char d[4];
+    cx_w32(d, 0x80000000u | (5u << 11) | ((uint32_t)off & 0xfc));
+    pci_pio(&cx_bus, 0xcf8, 1, d, 4);
+    memset(d, 0, 4);
+    pci_pio(&cx_bus, 0xcfc + (off & 3), 0, d, len);
+    return cx_r32(d);
+}
+
+static void cx_cfg_wr(int off, int len, uint32_t v) {
+    unsigned char d[4];
+    cx_w32(d, 0x80000000u | (5u << 11) | ((uint32_t)off & 0xfc));
+    pci_pio(&cx_bus, 0xcf8, 1, d, 4);
+    cx_w32(d, v);
+    pci_pio(&cx_bus, 0xcfc + (off & 3), 1, d, len);
+}
+
+/* register offsets */
+enum {
+    CX_USBCMD = 0x40, CX_USBSTS = 0x44, CX_CRCR = 0x58, CX_DCBAAP = 0x70, CX_CONFIG = 0x78,
+    CX_PORTSC = 0x440, CX_MFINDEX = 0x1000, CX_IMAN = 0x1020, CX_IMOD = 0x1024, CX_ERSTSZ = 0x1028,
+    CX_ERSTBA = 0x1030, CX_ERDP = 0x1038, CX_DB = 0x2000
+};
+
+static uint32_t cx_portsc(int port) { return (uint32_t)cx_rd(CX_PORTSC + 16 * (uint64_t)(port - 1), 4); }
+static void cx_portsc_wr(int port, uint32_t v) { cx_wr(CX_PORTSC + 16 * (uint64_t)(port - 1), 4, v); }
+
+/* ---- rings, as a driver keeps them ---- */
+
+typedef struct cx_ring {
+    uint64_t base;
+    int n, idx, pcs;
+} cx_ring;
+
+static cx_ring cx_cmdr, cx_ep0r, cx_ep1r, cx_outr, cx_inr;
+static int cx_ev_seg, cx_ev_idx, cx_ev_ccs, cx_ev_wraps;
+
+static void cx_ring_init(cx_ring *r, uint64_t base, int n) {
+    r->base = base;
+    r->n = n;
+    r->idx = 0;
+    r->pcs = 1;
+    memset(cx_gm + base, 0, (size_t)n * 16);
+    /* the last TRB links back to the start and toggles the cycle */
+    cx_w64(cx_gm + base + (uint64_t)(n - 1) * 16, base);
+    cx_w32(cx_gm + base + (uint64_t)(n - 1) * 16 + 12, (6u << 10) | 2u);
+}
+
+/* write one TRB (D3 without cycle) at the enqueue pointer; its address */
+static uint64_t cx_push(cx_ring *r, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+    uint64_t a = r->base + (uint64_t)r->idx * 16;
+    unsigned char *p = cx_gm + a;
+    cx_w32(p, d0);
+    cx_w32(p + 4, d1);
+    cx_w32(p + 8, d2);
+    cx_w32(p + 12, (d3 & ~1u) | (uint32_t)r->pcs);
+    if (++r->idx == r->n - 1) {
+        unsigned char *l = cx_gm + r->base + (uint64_t)(r->n - 1) * 16;
+        cx_w32(l + 12, (cx_r32(l + 12) & ~1u) | (uint32_t)r->pcs);
+        r->pcs ^= 1;
+        r->idx = 0;
+    }
+    return a;
+}
+
+/* take the next event; 1 with it in E, 0 when the ring has none. Writes ERDP (clearing EHB). */
+static int cx_ev(uint32_t *e) {
+    uint64_t a = (cx_ev_seg ? CX_EV1 : CX_EV0) + (uint64_t)cx_ev_idx * 16;
+    unsigned char *p = cx_gm + a;
+    if ((int)(cx_r32(p + 12) & 1) != cx_ev_ccs) return 0;
+    e[0] = cx_r32(p);
+    e[1] = cx_r32(p + 4);
+    e[2] = cx_r32(p + 8);
+    e[3] = cx_r32(p + 12);
+    if (++cx_ev_idx == CX_NEV) {
+        cx_ev_idx = 0;
+        if (++cx_ev_seg == 2) {
+            cx_ev_seg = 0;
+            cx_ev_ccs ^= 1;
+            cx_ev_wraps++;
+        }
+    }
+    cx_wr(CX_ERDP, 8, ((cx_ev_seg ? CX_EV1 : CX_EV0) + (uint64_t)cx_ev_idx * 16) | (uint64_t)cx_ev_seg | 8);
+    return 1;
+}
+
+static int cx_ev_type(const uint32_t *e) { return (int)((e[3] >> 10) & 63); }
+static int cx_ev_cc(const uint32_t *e) { return (int)(e[2] >> 24); }
+static uint64_t cx_ev_ptr(const uint32_t *e) { return ((uint64_t)e[1] << 32) | e[0]; }
+
+static uint32_t cx_last[4];
+static int cx_cmd_slot;
+
+/* run one command; its completion code (-1 no event, -2 wrong event) */
+static int cx_cmd(uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3) {
+    uint64_t a = cx_push(&cx_cmdr, d0, d1, d2, d3);
+    uint32_t e[4];
+    cx_wr(CX_DB, 4, 0);
+    while (cx_ev(e)) {
+        memcpy(cx_last, e, sizeof e);
+        if (cx_ev_type(e) == 33) {
+            if (cx_ev_ptr(e) != a) return -2;
+            cx_cmd_slot = (int)(e[3] >> 24);
+            return cx_ev_cc(e);
+        }
+    }
+    return -1;
+}
+
+/* ---- control transfers on slot SID's default endpoint ---- */
+
+static int cx_got, cx_nev;
+
+/* returns the completion code of the last transfer event; cx_got = bytes received */
+static int cx_ctl(int sid, int rt, int req, int val, int idx, int len) {
+    uint32_t e[4];
+    int cc = -1, in = (rt & 0x80) != 0;
+    cx_push(&cx_ep0r, (uint32_t)rt | ((uint32_t)req << 8) | ((uint32_t)val << 16), (uint32_t)idx | ((uint32_t)len << 16), 8,
+            (2u << 10) | 0x40u | ((len ? (in ? 3u : 2u) : 0u) << 16));
+    if (len) cx_push(&cx_ep0r, CX_BUF, 0, (uint32_t)len, (3u << 10) | 4u | ((uint32_t)in << 16));
+    cx_push(&cx_ep0r, 0, 0, 0, (4u << 10) | 0x20u | ((len && in) ? 0u : 1u << 16));
+    cx_got = len;
+    cx_nev = 0;
+    cx_wr(CX_DB + 4 * (uint64_t)sid, 4, 1);
+    while (cx_ev(e)) {
+        memcpy(cx_last, e, sizeof e);
+        if (cx_ev_type(e) != 32 || (int)(e[3] >> 24) != sid || ((e[3] >> 16) & 31) != 1) continue;
+        cx_nev++;
+        cc = cx_ev_cc(e);
+        if (cc == 13) cx_got = len - (int)(e[2] & 0xffffff);
+    }
+    return cc;
+}
+
+/* ---- contexts ---- */
+
+static unsigned char *cx_in_ctx(void) { return cx_gm + CX_IN; }
+
+static void cx_in_reset(uint32_t drop, uint32_t add) {
+    memset(cx_gm + CX_IN, 0, 33 * 32);
+    cx_w32(cx_gm + CX_IN, drop);
+    cx_w32(cx_gm + CX_IN + 4, add);
+}
+
+/* slot context and EP0 context for the tablet port */
+static void cx_in_addr(int port, int mps) {
+    unsigned char *s = cx_in_ctx() + 32, *e = cx_in_ctx() + 64;
+    cx_in_reset(0, 3);
+    cx_w32(s, (1u << 27) | (1u << 20));          /* 1 context entry, full speed */
+    cx_w32(s + 4, (uint32_t)port << 16);
+    cx_w32(e + 4, (3u << 1) | (4u << 3) | ((uint32_t)mps << 16)); /* CErr 3, control */
+    cx_w64(e + 8, CX_EP0 | 1);
+    cx_w32(e + 16, 8);
+}
+
+static uint32_t cx_out32(uint64_t ctx, int dci, int dw) { return cx_r32(cx_gm + ctx + (uint64_t)dci * 32 + (uint64_t)dw * 4); }
+
+static int cx_ep_state(int dci) { return (int)(cx_out32(CX_OUT, dci, 0) & 7); }
+
+
+static void cx_xh_poll(void) { xh_poll(&cx_x); }
+
+static void cx_pci_ok(void) {
+    cx_cfg_wr(0x10, 4, CX_BAR);
+    cx_cfg_wr(0x14, 4, 0);
+    cx_cfg_wr(PCI_COMMAND, 2, 6);
+    cx_ok(cx_cfg_rd(8, 4) >> 8 == 0x0c0330, "pci class xHCI");
+}
+
+/* ---- the adapter's host side ---- */
+
+static unsigned char cx_tx[4][1600];
+static int cx_txlen[4], cx_txn;
+static unsigned char cx_rxf[1600];
+static int cx_rxlen;
+static const unsigned char cx_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x57};
+
+static long cx_nic_tx(void *ud, const void *b, long n) {
+    (void)ud;
+    if (cx_txn < 4 && n <= 1600) {
+        memcpy(cx_tx[cx_txn], b, (size_t)n);
+        cx_txlen[cx_txn] = (int)n;
+    }
+    cx_txn++;
+    return 0;
+}
+
+static long cx_nic_rx(void *ud, void *b, long cap) {
+    long n = cx_rxlen;
+    (void)ud;
+    if (!n || n > cap) return 0;
+    memcpy(b, cx_rxf, (size_t)n);
+    cx_rxlen = 0;
+    return n;
+}
+
+/* ---- transfers on the interrupt and bulk endpoints of slot 1 ---- */
+
+static uint32_t cx_xev[16][4];
+static int cx_nx;
+
+static void cx_collect(void) {
+    uint32_t e[4];
+    cx_nx = 0;
+    while (cx_ev(e))
+        if (cx_ev_type(e) == 32 && cx_nx < 16) memcpy(cx_xev[cx_nx++], e, sizeof e);
+}
+
+/* the first collected transfer event of DCI: its index, -1 */
+static int cx_xfind(int dci) {
+    int i;
+    for (i = 0; i < cx_nx; i++)
+        if ((int)((cx_xev[i][3] >> 16) & 31) == dci) return i;
+    return -1;
+}
+
+static void cx_ntb_out(unsigned char *p, const int *idx, const int *len, int n, int seq) {
+    /* NTH16 + one NDP16 (n datagrams); the datagrams are placed by the caller at idx[] */
+    int total = 12 + 8 + 4 * (n + 1), i, end = 0;
+    memset(p, 0, (size_t)total);
+    p[0] = 'N'; p[1] = 'C'; p[2] = 'M'; p[3] = 'H';
+    p[4] = 12; p[6] = (unsigned char)seq; p[10] = 12;
+    p[12] = 'N'; p[13] = 'C'; p[14] = 'M'; p[15] = '0';
+    p[16] = (unsigned char)(8 + 4 * (n + 1));
+    for (i = 0; i < n; i++) {
+        p[20 + 4 * i] = (unsigned char)idx[i];
+        p[21 + 4 * i] = (unsigned char)(idx[i] >> 8);
+        p[22 + 4 * i] = (unsigned char)len[i];
+        p[23 + 4 * i] = (unsigned char)(len[i] >> 8);
+        if (idx[i] + len[i] > end) end = idx[i] + len[i];
+    }
+    p[8] = (unsigned char)end;
+    p[9] = (unsigned char)(end >> 8);
+}
+
+static void cx_nic_start(void) {
+    uint32_t sc, e[4];
+    cx_wr(CX_DCBAAP, 8, 0x12340000ULL);
+    cx_wr(CX_USBCMD, 4, 2);
+    sc = cx_portsc(2);
+    cx_ok((sc & 0x203) == 0x201 && (sc & 0x20000) && ((sc >> 10) & 15) == 3 && !(sc & 0x10),
+          "port 2: the adapter is attached, not enabled, high speed, connect change (also after HCRST)");
+    cx_ok((cx_portsc(3) & 0x20203) == 0x200, "port 3 stays empty");
+    memset(cx_gm, 0, CX_GM);
+    cx_wr(CX_CONFIG, 4, 8);
+    cx_wr(CX_DCBAAP, 8, CX_DCBAA);
+    cx_ring_init(&cx_cmdr, CX_CMD, CX_NCMD);
+    cx_wr(CX_CRCR, 8, CX_CMD | 1);
+    cx_w64(cx_gm + CX_ERST, CX_EV0);
+    cx_w32(cx_gm + CX_ERST + 8, CX_NEV);
+    cx_w64(cx_gm + CX_ERST + 16, CX_EV1);
+    cx_w32(cx_gm + CX_ERST + 24, CX_NEV);
+    cx_ev_seg = cx_ev_idx = 0;
+    cx_ev_ccs = 1;
+    cx_wr(CX_ERSTSZ, 4, 2);
+    cx_wr(CX_ERDP, 8, CX_EV0);
+    cx_wr(CX_ERSTBA, 8, CX_ERST);
+    cx_wr(CX_IMAN, 4, 2);
+    cx_clock = 1000000000;
+    cx_wr(CX_USBCMD, 4, 5);
+    cx_ok(cx_ev(e) && cx_ev_type(e) == 34, "port status change event for the connection");
+    while (cx_ev(e)) {
+    }
+    cx_wr(CX_USBSTS, 4, 0x18);
+    cx_portsc_wr(2, (cx_portsc(2) & 0x0e00c3e0u) | 0x20000u);
+    cx_portsc_wr(2, (cx_portsc(2) & 0x0e00c3e0u) | 0x10u);
+    sc = cx_portsc(2);
+    cx_ok((sc & 3) == 3 && (sc & 0x200000) && ((sc >> 5) & 15) == 0 && ((sc >> 10) & 15) == 3, "port reset: enabled, U0, high speed");
+    while (cx_ev(e)) {
+    }
+}
+
+static void cx_nic_enumerate(void) {
+    int cc;
+    unsigned char *b = cx_gm + CX_BUF;
+    cx_ok(cx_cmd(0, 0, 0, 9u << 10) == 1 && cx_cmd_slot == 1, "Enable Slot");
+    cx_w64(cx_gm + CX_DCBAA + 8, CX_OUT);
+    cx_ring_init(&cx_ep0r, CX_EP0, CX_NEP0);
+    cx_in_addr(2, 64);
+    cx_w32(cx_in_ctx() + 32, (1u << 27) | (3u << 20));
+    cx_ok(cx_cmd(CX_IN, 0, 0, (11u << 10) | (1u << 24)) == 1, "Address Device on port 2");
+    cx_ok((cx_out32(CX_OUT, 0, 3) >> 27) == 2, "slot Addressed");
+    cx_ok(cx_cmd(0, 0, 0, 9u << 10) == 1 && cx_cmd_slot == 2 &&
+              (cx_w64(cx_gm + CX_DCBAA + 16, CX_OUT2), cx_in_addr(3, 64), cx_cmd(CX_IN, 0, 0, (11u << 10) | (2u << 24)) != 1),
+          "Address Device on the empty port 3 fails");
+    cc = cx_ctl(1, 0x80, 6, 0x0100, 0, 18);
+    cx_ok(cc == 1 && cx_got == 18 && b[4] == 2 && cx_r16(b + 2) == 0x0200 && cx_r16(b + 8) == 0x1234 && cx_r16(b + 10) == 0x5855 && b[17] == 1,
+          "device descriptor: usb 2.0, class 2 (CDC), ids, one configuration");
+    cc = cx_ctl(1, 0x80, 6, 0x0200, 0, 9);
+    cx_ok(cc == 1 && cx_r16(b + 2) == 86 && b[4] == 2 && b[5] == 1, "configuration descriptor head: 86 bytes, 2 interfaces");
+    memset(b, 0, 256);
+    cc = cx_ctl(1, 0x80, 6, 0x0200, 0, 255);
+    cx_ok(cc == 1 && cx_got == 86, "whole configuration descriptor");
+    cx_ok(b[9 + 5] == 2 && b[9 + 6] == 0x0d && b[9 + 7] == 0 && b[18 + 1] == 0x24 && b[18 + 2] == 0 && b[23 + 2] == 6 &&
+              b[28 + 2] == 0x0f && b[28 + 3] == 4 && cx_r16(b + 28 + 8) == 1514 && b[41 + 2] == 0x1a && b[41 + 3] == 0 && b[41 + 4] == 1,
+          "interface 0: CDC NCM, header, union, ethernet (MAC string 4, 1514), NCM 1.00");
+    cx_ok(b[47 + 2] == 0x81 && b[47 + 3] == 3 && b[54 + 2] == 1 && b[54 + 3] == 0 && b[54 + 4] == 0 && b[63 + 2] == 1 && b[63 + 3] == 1 &&
+              b[63 + 4] == 2 && b[63 + 5] == 0x0a && b[63 + 7] == 1 && b[72 + 2] == 0x82 && b[72 + 3] == 2 && cx_r16(b + 72 + 4) == 512 &&
+              b[79 + 2] == 0x02 && b[79 + 3] == 2,
+          "notification endpoint, data interface alt 0 (none) and alt 1 (NTB: bulk IN 0x82, bulk OUT 0x02, 512 bytes)");
+    cc = cx_ctl(1, 0x80, 6, 0x0600, 0, 10);
+    cx_ok(cc == 1 && cx_got == 10 && b[1] == 6, "device qualifier answered");
+    cx_ok(cx_ctl(1, 0x80, 6, 0x0300, 0, 255) == 1 && cx_r16(b + 2) == 0x0409, "string 0");
+    cc = cx_ctl(1, 0x80, 6, 0x0304, 0x0409, 255);
+    cx_ok(cc == 1 && cx_got == 26 && b[0] == 26 && b[2] == '5' && b[4] == '2' && b[6] == '5' && b[8] == '4' && b[10] == '0' && b[12] == '0' &&
+              b[14] == '1' && b[16] == '2' && b[18] == '3' && b[20] == '4' && b[22] == '5' && b[24] == '7',
+          "string 4 is the MAC: 525400123457");
+    cx_ok(cx_ctl(1, 0x80, 6, 0x0302, 0x0409, 255) == 1 && b[0] == 2 + 2 * 17 && b[2] == 'c', "string 2: product");
+    cx_ok(cx_ctl(1, 0x80, 6, 0x0305, 0x0409, 255) == 6, "string 5: STALL");
+    cx_cmd(0, 0, 0, (14u << 10) | (1u << 16) | (1u << 24));
+    cx_cmd((uint32_t)(CX_EP0 + (uint64_t)cx_ep0r.idx * 16) | (uint32_t)cx_ep0r.pcs, 0, 0, (16u << 10) | (1u << 16) | (1u << 24));
+}
+
+static void cx_nic_class(void) {
+    unsigned char *b = cx_gm + CX_BUF;
+    int cc;
+    cx_ok(cx_ctl(1, 0x00, 9, 1, 0, 0) == 1 && cx_x.n_config == 1, "SET_CONFIGURATION 1");
+    cc = cx_ctl(1, 0xa1, 0x80, 0, 0, 28);
+    cx_ok(cc == 1 && cx_got == 28 && cx_r16(b) == 28 && cx_r16(b + 2) == 1 && cx_r32(b + 4) == 4096 && cx_r16(b + 8) == 4 &&
+              cx_r16(b + 10) == 0 && cx_r16(b + 12) == 4 && cx_r32(b + 16) == 16384 && cx_r16(b + 20) == 4 && cx_r16(b + 24) == 4 && cx_r16(b + 26) == 0,
+          "GET_NTB_PARAMETERS: 16-bit NTBs, in 4096, out 16384, divisor 4, alignment 4, no datagram limit");
+    cx_ok(cx_ctl(1, 0xa1, 0x85, 0, 0, 4) == 1 && cx_r32(b) == 4096, "GET_NTB_INPUT_SIZE");
+    cx_ok(cx_ctl(1, 0x21, 0x86, 0, 0, 4) == 1, "SET_NTB_INPUT_SIZE (data stage accepted)");
+    cx_ok(cx_ctl(1, 0xa1, 0x83, 0, 0, 2) == 1 && cx_r16(b) == 0 && cx_ctl(1, 0x21, 0x84, 0, 0, 0) == 1, "NTB format 16-bit");
+    cx_ok(cx_ctl(1, 0x21, 0x84, 1, 0, 0) == 6, "NTB format 32-bit: STALL");
+    cx_cmd(0, 0, 0, (14u << 10) | (1u << 16) | (1u << 24));
+    cx_cmd((uint32_t)(CX_EP0 + (uint64_t)cx_ep0r.idx * 16) | (uint32_t)cx_ep0r.pcs, 0, 0, (16u << 10) | (1u << 16) | (1u << 24));
+    cx_ok(cx_ctl(1, 0x21, 0x43, 0x1f, 0, 0) == 1, "SET_ETHERNET_PACKET_FILTER");
+    cx_ok(cx_ctl(1, 0x21, 0x99, 0, 0, 0) == 6, "unknown class request: STALL");
+    cx_cmd(0, 0, 0, (14u << 10) | (1u << 16) | (1u << 24));
+    cx_cmd((uint32_t)(CX_EP0 + (uint64_t)cx_ep0r.idx * 16) | (uint32_t)cx_ep0r.pcs, 0, 0, (16u << 10) | (1u << 16) | (1u << 24));
+    /* the endpoints are configured while alt 0 is selected (no traffic yet): interrupt IN (DCI 3), bulk OUT (4), bulk IN (5) */
+    cx_ring_init(&cx_ep1r, CX_EP1, CX_NEP1);
+    cx_ring_init(&cx_outr, CX_EPO, 16);
+    cx_ring_init(&cx_inr, CX_EPI, 16);
+    cx_in_reset(0, 1u | (1u << 3) | (1u << 4) | (1u << 5));
+    cx_w32(cx_in_ctx() + 32, (5u << 27) | (3u << 20));
+    cx_w32(cx_in_ctx() + 32 + 4, 2u << 16);
+    {
+        unsigned char *ep = cx_in_ctx() + 32 * 4;
+        cx_w32(ep, 8u << 16);
+        cx_w32(ep + 4, (3u << 1) | (7u << 3) | (16u << 16));
+        cx_w64(ep + 8, CX_EP1 | 1);
+        cx_w32(ep + 16, 16 | (16u << 16));
+        ep = cx_in_ctx() + 32 * 5;
+        cx_w32(ep + 4, (3u << 1) | (2u << 3) | (512u << 16));   /* bulk OUT */
+        cx_w64(ep + 8, CX_EPO | 1);
+        cx_w32(ep + 16, 1024);
+        ep = cx_in_ctx() + 32 * 6;
+        cx_w32(ep + 4, (3u << 1) | (6u << 3) | (512u << 16));   /* bulk IN */
+        cx_w64(ep + 8, CX_EPI | 1);
+        cx_w32(ep + 16, 1024);
+    }
+    cx_ok(cx_cmd(CX_IN, 0, 0, (12u << 10) | (1u << 24)) == 1, "Configure Endpoint: interrupt IN, bulk OUT, bulk IN");
+    cx_ok(cx_ep_state(3) == 1 && cx_ep_state(4) == 1 && cx_ep_state(5) == 1 && (cx_out32(CX_OUT, 0, 3) >> 27) == 3, "the three endpoints run");
+    cx_ok(cx_ctl(1, 0x81, 0x0a, 0, 1, 1) == 1 && cx_gm[CX_BUF] == 0, "GET_INTERFACE: alt 0");
+}
+
+static void cx_nic_data(void) {
+    unsigned char *nb = cx_gm + CX_NB, *ob = cx_gm + CX_OB, *ib = cx_gm + CX_IB;
+    int i, k, k5, idx[3], len[3], cc;
+    uint64_t a;
+    /* a frame waiting while alt 0 is selected is not delivered */
+    cx_rxlen = 60;
+    memset(cx_rxf, 0xaa, 60);
+    cx_push(&cx_inr, CX_IB, 0, 2048, (1u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 5);
+    cx_xh_poll();
+    cx_collect();
+    cx_ok(cx_xfind(5) < 0, "no bulk IN data before the data interface is switched on");
+    /* the notifications: queue two interrupt TRBs, then switch alt 1 on */
+    cx_push(&cx_ep1r, CX_NB, 0, 16, (1u << 10) | 0x20u);
+    cx_push(&cx_ep1r, CX_NB + 64, 0, 16, (1u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 3);
+    cx_collect();
+    cx_ok(cx_nx == 0, "no notification while alt 0 is selected");
+    cx_ok(cx_ctl(1, 0x01, 0x0b, 1, 1, 0) == 1 && cx_ctl(1, 0x81, 0x0a, 0, 1, 1) == 1 && cx_gm[CX_BUF] == 1, "SET_INTERFACE 1 alt 1, GET_INTERFACE");
+    cx_xh_poll();
+    cx_collect();
+    k5 = cx_xfind(5);
+    k = cx_xfind(3);
+    cx_ok(k >= 0 && cx_xev[k][2] >> 24 == 13 && (cx_xev[k][2] & 0xffffff) == 8, "notification 1: short packet, 8 bytes");
+    cx_ok(nb[0] == 0xa1 && nb[1] == 0x00 && nb[2] == 1 && nb[3] == 0 && nb[6] == 0 && nb[7] == 0, "NETWORK_CONNECTION: connected");
+    cx_ok(cx_xev[k][2] >> 24 == 13 && cx_nx >= 2, "two events on the interrupt endpoint");
+    nb = cx_gm + CX_NB + 64;
+    cx_ok(nb[0] == 0xa1 && nb[1] == 0x2a && nb[6] == 8 && cx_r32(nb + 8) == 1000000000u && cx_r32(nb + 12) == 1000000000u,
+          "CONNECTION_SPEED_CHANGE: 1 Gbit/s both ways");
+    /* the frame that waited is delivered by the same poll (the bulk IN TRB was queued before) */
+    k = k5;
+    cx_ok(k >= 0 && cx_ev_cc(cx_xev[k]) == 13, "bulk IN: the waiting frame arrives as a short transfer");
+    if (k >= 0) {
+        int total = 2048 - (int)(cx_xev[k][2] & 0xffffff);
+        cx_ok(total == 28 + 60 && ib[0] == 'N' && ib[1] == 'C' && ib[2] == 'M' && ib[3] == 'H' && cx_r16(ib + 4) == 12 && cx_r16(ib + 8) == total &&
+                  cx_r16(ib + 10) == 12 && ib[12] == 'N' && ib[15] == '0' && cx_r16(ib + 16) == 16 && cx_r16(ib + 20) == 28 && cx_r16(ib + 22) == 60 &&
+                  cx_r16(ib + 24) == 0 && cx_r16(ib + 26) == 0 && ib[28] == 0xaa && ib[87] == 0xaa,
+              "NTH16 + NDP16 + one datagram of 60 bytes at offset 28");
+    }
+    /* a second and third frame: sequence numbers count up; a 484-byte frame makes a 512-byte NTB and gets a pad byte */
+    cx_rxlen = 484;
+    memset(cx_rxf, 0x55, 484);
+    memset(ib, 0, 600);
+    cx_push(&cx_inr, CX_IB, 0, 2048, (1u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 5);
+    cx_xh_poll();
+    cx_collect();
+    k = cx_xfind(5);
+    cx_ok(k >= 0 && 2048 - (int)(cx_xev[k][2] & 0xffffff) == 513 && cx_r16(ib + 8) == 513 && cx_r16(ib + 6) == 1 && cx_r16(ib + 22) == 484 &&
+              ib[512] == 0,
+          "an NTB of exactly 512 bytes is sent with one pad byte (no zero-length packet needed), sequence 1");
+    /* a full-size frame (1514) */
+    cx_rxlen = 1514;
+    for (i = 0; i < 1514; i++) cx_rxf[i] = (unsigned char)i;
+    cx_push(&cx_inr, CX_IB, 0, 4096, (1u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 5);
+    cx_xh_poll();
+    cx_collect();
+    k = cx_xfind(5);
+    cx_ok(k >= 0 && cx_r16(ib + 22) == 1514 && ib[28 + 1513] == (unsigned char)1513 && 4096 - (int)(cx_xev[k][2] & 0xffffff) == 28 + 1514,
+          "a full-size 1514-byte frame fits one NTB");
+    /* bulk OUT: one datagram */
+    for (i = 0; i < 100; i++) ob[28 + i] = (unsigned char)(0x30 + i);
+    idx[0] = 28; len[0] = 100;
+    cx_ntb_out(ob, idx, len, 1, 0);
+    cx_txn = 0;
+    a = cx_push(&cx_outr, CX_OB, 0, 128, (1u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 4);
+    cx_collect();
+    k = cx_xfind(4);
+    cx_ok(k >= 0 && cx_ev_cc(cx_xev[k]) == 1 && cx_ev_ptr(cx_xev[k]) == a, "bulk OUT: transfer event, success");
+    cx_ok(cx_txn == 1 && cx_txlen[0] == 100 && cx_tx[0][0] == 0x30 && cx_tx[0][99] == 0x30 + 99, "the datagram reached the TX callback");
+    /* two datagrams, the second not at the end of the first */
+    for (i = 0; i < 80; i++) ob[32 + i] = (unsigned char)(0x80 + i);
+    for (i = 0; i < 64; i++) ob[112 + i] = (unsigned char)(0xc0 + i);
+    idx[0] = 32; len[0] = 80; idx[1] = 112; len[1] = 64;
+    cx_ntb_out(ob, idx, len, 2, 1);
+    cx_txn = 0;
+    cx_push(&cx_outr, CX_OB, 0, 176, (1u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 4);
+    cx_collect();
+    cx_ok(cx_txn == 2 && cx_txlen[0] == 80 && cx_tx[0][0] == 0x80 && cx_txlen[1] == 64 && cx_tx[1][0] == 0xc0 && cx_tx[1][63] == 0xc0 + 63,
+          "an NTB with two datagrams delivers both, in order");
+    /* a TD of two TRBs (chain) carrying one NTB */
+    for (i = 0; i < 70; i++) ob[28 + i] = (unsigned char)(0x10 + i);
+    idx[0] = 28; len[0] = 70;
+    cx_ntb_out(ob, idx, len, 1, 2);
+    cx_txn = 0;
+    cx_push(&cx_outr, CX_OB, 0, 50, (1u << 10) | 0x10u);
+    cx_push(&cx_outr, CX_OB + 50, 0, 48, (1u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 4);
+    cx_collect();
+    cx_ok(cx_txn == 1 && cx_txlen[0] == 70 && cx_tx[0][0] == 0x10 && cx_tx[0][69] == 0x10 + 69, "a two-TRB TD is one NTB");
+    /* a damaged NTB (wrong signature) delivers nothing */
+    ob[0] = 'X';
+    cx_txn = 0;
+    cx_push(&cx_outr, CX_OB, 0, 98, (1u << 10) | 0x20u);
+    cx_wr(CX_DB + 4, 4, 4);
+    cx_collect();
+    cx_ok(cx_txn == 0 && cx_xfind(4) >= 0, "an NTB with a wrong signature is dropped, the transfer still completes");
+    cc = cx_ctl(1, 0x00, 9, 0, 0, 0);
+    cx_ok(cc == 1 && cx_x.n_config == 0 && cx_x.n_alt == 0, "SET_CONFIGURATION 0 turns the link off");
+}
+
+int main(void) {
+    xh_init(&cx_x);
+    cx_x.mem = cx_mem;
+    cx_x.intx = cx_intx_cb;
+    cx_x.msi = cx_msi_cb;
+    cx_x.now_ns = cx_now;
+    xh_nic_attach(&cx_x, cx_mac, cx_nic_rx, cx_nic_tx, 0);
+    pci_bus_init(&cx_bus);
+    pci_bus_add(&cx_bus, &cx_x.pci, 5, 0);
+    cx_pci_ok();
+    cx_nic_start();
+    cx_nic_enumerate();
+    cx_nic_class();
+    cx_nic_data();
+    printf("CHECK_XHCI_NIC pass=%d fail=%d\n", cx_pass, cx_fail);
+    return cx_fail ? 1 : 0;
+}

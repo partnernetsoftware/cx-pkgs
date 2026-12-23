@@ -40,6 +40,11 @@
  *        with x->kbd_on = 1 (set after xh_power_on) the one HID device also carries a keyboard: the pointer
  *        becomes report id 1, the keyboard report id 2 (modifiers, six keys); EV_KEY Linux codes in, same return as above
  *   void xh_poll(xh_dev *x)                 complete waiting interrupt transfers (once per slice)
+ *   void xh_nic_attach(xh_dev *x, mac, rx, tx, ud)   a USB network adapter on root port 2 (CDC NCM, high speed):
+ *        Windows (UsbNcm, Windows 11) and Linux (cdc_ncm) drive it without an added driver. One Ethernet frame per
+ *        NTB each way (16-bit NTBs). RX(ud, buf, cap) gives the next frame for the guest (0 none), TX(ud, buf, n)
+ *        takes one from the guest; both are the vm.unet / vm.vnet backend callbacks. Call xh_poll on the machine's
+ *        tick: frames are moved there.
  *   int  xh_input_ready(xh_dev *x)          1 when the guest reads reports now: the tablet is configured and its
  *        interrupt endpoint has a transfer queued (a report sent earlier is dropped or waits, not read)
  * Snapshots: x->pci.snap / unsnap (set by xh_power_on) save and restore the controller registers,
@@ -50,7 +55,7 @@
 #pragma cx use sys.time
 
 enum {
-    XH_BAR_SIZE = 0x4000, XH_NSLOTS = 8, XH_NPORTS = 8, XH_NPORTS2 = 4, XH_TABLET_PORT = 1,
+    XH_BAR_SIZE = 0x4000, XH_NSLOTS = 8, XH_NPORTS = 8, XH_NPORTS2 = 4, XH_TABLET_PORT = 1, XH_NIC_PORT = 2,
     XH_OP = 0x40, XH_PORTS = 0x440, XH_XECP = 0x500, XH_RT = 0x1000, XH_DB = 0x2000,
     XH_MSIX = 0x3000, XH_PBA = 0x3800, XH_ERST_MAX = 4, XH_RQ = 16, XH_RE = 16, XH_RLEN = 7, XH_CBUF = 256, XH_PRIME = 10
 };
@@ -159,13 +164,31 @@ typedef struct xh_dev {
     int rq_head, rq_n;
     unsigned char msix[16];
     int msix_pending, intx_level;
+    /* the USB network adapter (CDC NCM) on root port 2, when nic_on */
+    int nic[8];         /* xh_nic_*: see the n_ names below */
     long events, commands, reports, stalls, dropped;
     void *ud;
     unsigned char *(*mem)(void *ud, uint64_t gpa, uint64_t n);
     void (*intx)(void *ud, int level);
     void (*msi)(void *ud, uint64_t addr, uint32_t data);
     int64_t (*now_ns)(void *ud);
+    /* the adapter's host side (xh_nic_attach): frames out of / into the guest */
+    void *nic_ud;
+    long (*nic_rx)(void *ud, void *buf, long cap);
+    long (*nic_tx)(void *ud, const void *buf, long n);
+    unsigned char nic_mac[6];
+    unsigned char nic_buf[2048 + 16 + 16400]; /* n_in, n_nbuf, n_out */
 } xh_dev;
+#define nic_on nic[0]
+#define n_config nic[1]
+#define n_alt nic[2]
+#define n_note nic[3]
+#define n_inlen nic[4]
+#define n_outlen nic[5]
+#define n_seq nic[6]
+#define N_IN(x) ((x)->nic_buf)
+#define N_NBUF(x) ((x)->nic_buf + 2048)
+#define N_OUT(x) ((x)->nic_buf + 2064)
 
 static uint32_t xh_r32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -359,6 +382,10 @@ static void xh_port_changed(xh_dev *x, int i, uint32_t old) {
     xh_event(x, (uint32_t)(i + 1) << 24, 0, (uint32_t)XH_CC_SUCCESS << 24, (uint32_t)XH_EV_PORT << 10, 0);
 }
 
+static void xh_nic_reset(xh_dev *x) {
+    x->n_config = x->n_alt = x->n_note = x->n_inlen = x->n_outlen = 0;
+}
+
 static void xh_dev_reset(xh_dev *x) {
     x->d_config = 0;
     x->d_addr = 0;
@@ -388,6 +415,12 @@ static void xh_ports_reset(xh_dev *x) {
             p->pend = 1;
             x->usbsts |= XH_STS_PCD;
         }
+        if (i + 1 == XH_NIC_PORT && x->nic_on) {
+            /* the adapter: attached, not enabled, high speed */
+            p->sc = XH_PS_PP | XH_PS_CCS | XH_PS_CSC | (7u << 5) | (3u << 10);
+            p->pend = 1;
+            x->usbsts |= XH_STS_PCD;
+        }
     }
 }
 
@@ -414,6 +447,7 @@ static void xh_portsc_write(xh_dev *x, int i, uint32_t v) {
         /* the reset completes at once: enabled, U0, Port Reset Change */
         sc = (sc & ~(XH_PS_PR | XH_PS_PLS)) | XH_PS_PED | XH_PS_PRC;
         if (i + 1 == XH_TABLET_PORT) xh_dev_reset(x);
+        if (i + 1 == XH_NIC_PORT) xh_nic_reset(x);
     }
     p->sc = sc;
     xh_port_changed(x, i, old);
@@ -422,6 +456,14 @@ static void xh_portsc_write(xh_dev *x, int i, uint32_t v) {
 /* 1 when the tablet answers on the bus: attached, enabled and not suspended */
 static int xh_tablet_up(const xh_dev *x) {
     uint32_t sc = x->port[XH_TABLET_PORT - 1].sc;
+    return (sc & XH_PS_CCS) && (sc & XH_PS_PED) && ((sc >> 5) & 15) == 0;
+}
+
+/* 1 when the device on root port P answers on the bus: attached, enabled and not suspended */
+static int xh_port_up(const xh_dev *x, int p) {
+    uint32_t sc;
+    if (p != XH_TABLET_PORT && !(p == XH_NIC_PORT && x->nic_on)) return 0;
+    sc = x->port[p - 1].sc;
     return (sc & XH_PS_CCS) && (sc & XH_PS_PED) && ((sc >> 5) & 15) == 0;
 }
 
@@ -588,6 +630,147 @@ static void xh_report_now(const xh_dev *x, unsigned char *r) {
     r[6] = 0;
 }
 
+/* ---- the USB network adapter: CDC NCM (USB CDC NCM 1.0) on root port 2 ---- */
+
+enum { XH_NIC_VID = 0x1234, XH_NIC_PID = 0x5855, XH_NTB_IN = 4096, XH_NTB_OUT = 16384 };
+
+static const unsigned char xh_nddesc[18] = {
+    18, 1, 0x00, 0x02,      /* device, USB 2.0 */
+    2, 0, 0, 64,            /* CDC; EP0 64 bytes */
+    XH_NIC_VID & 0xff, XH_NIC_VID >> 8, XH_NIC_PID & 0xff, XH_NIC_PID >> 8,
+    0x00, 0x01, 1, 2, 3, 1
+};
+
+static const unsigned char xh_ncfg[86] = {
+    9, 2, 86, 0, 2, 1, 0, 0x80, 50,                          /* configuration 1, two interfaces */
+    9, 4, 0, 0, 1, 2, 0x0d, 0, 0,                            /* interface 0: CDC, NCM, one endpoint */
+    5, 0x24, 0, 0x10, 0x01,                                  /* header, CDC 1.10 */
+    5, 0x24, 6, 0, 1,                                        /* union: control 0, data 1 */
+    13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,      /* ethernet: MAC string 4, 1514 bytes */
+    6, 0x24, 0x1a, 0x00, 0x01, 0,                            /* NCM 1.00, no capabilities */
+    7, 5, 0x81, 3, 16, 0, 8,                                 /* endpoint 1 IN, interrupt: notifications */
+    9, 4, 1, 0, 0, 0x0a, 0, 1, 0,                            /* interface 1 alt 0: no endpoints */
+    9, 4, 1, 1, 2, 0x0a, 0, 1, 0,                            /* interface 1 alt 1: NTB data */
+    7, 5, 0x82, 2, 0x00, 0x02, 0,                            /* bulk IN 512 */
+    7, 5, 0x02, 2, 0x00, 0x02, 0                             /* bulk OUT 512 */
+};
+
+static const unsigned char xh_nparm[28] = {
+    28, 0, 1, 0,                    /* length, 16-bit NTBs only */
+    0x00, 0x10, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0,     /* in: 4096, divisor 4, remainder 0, alignment 4, reserved */
+    0x00, 0x40, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0      /* out: 16384, divisor 4, remainder 0, alignment 4, 0 = no datagram limit */
+};
+
+static const char *const xh_nstrings[3] = {"cxemu", "cxemu USB network", "CXQ-NET-0001"};
+
+static void xh_nic_request(xh_dev *x, xh_slot *s, uint32_t lo, uint32_t hi) {
+    int rt = (int)(lo & 0xff), rq = (int)((lo >> 8) & 0xff), val = (int)(lo >> 16), idx = (int)(hi & 0xffff);
+    int wlen = (int)(hi >> 16), n = 0, i;
+    unsigned char *b = s->c_buf;
+    switch ((rt << 8) | rq) {
+    case 0x8006: { /* GET_DESCRIPTOR */
+        int type = val >> 8, di = val & 0xff;
+        if (type == 1) {
+            memcpy(b, xh_nddesc, 18);
+            n = 18;
+        } else if (type == 2 && di == 0) {
+            memcpy(b, xh_ncfg, sizeof xh_ncfg);
+            n = (int)sizeof xh_ncfg;
+        } else if (type == 6) { /* device qualifier */
+            static const unsigned char q[10] = {10, 6, 0, 2, 2, 0, 0, 64, 1, 0};
+            memcpy(b, q, 10);
+            n = 10;
+        } else if (type == 3 && di == 0) {
+            b[0] = 4; b[1] = 3; b[2] = 0x09; b[3] = 0x04;
+            n = 4;
+        } else if (type == 3 && di >= 1 && di <= 4) {
+            char mac[13];
+            const char *str = di == 4 ? mac : xh_nstrings[di - 1];
+            int l;
+            for (i = 0; i < 6; i++) {
+                mac[2 * i] = "0123456789ABCDEF"[x->nic_mac[i] >> 4];
+                mac[2 * i + 1] = "0123456789ABCDEF"[x->nic_mac[i] & 15];
+            }
+            mac[12] = 0;
+            l = (int)strlen(str);
+            b[0] = (unsigned char)(2 + 2 * l);
+            b[1] = 3;
+            for (i = 0; i < l; i++) {
+                b[2 + 2 * i] = (unsigned char)str[i];
+                b[3 + 2 * i] = 0;
+            }
+            n = 2 + 2 * l;
+        } else {
+            s->c_stall = 1;
+        }
+        break;
+    }
+    case 0x8000: /* GET_STATUS */
+    case 0x8100:
+        b[0] = b[1] = 0;
+        n = 2;
+        break;
+    case 0x8200:
+        if (idx != 0 && idx != 0x80 && idx != 0x81 && idx != 0x82 && idx != 0x02) { s->c_stall = 1; break; }
+        b[0] = b[1] = 0;
+        n = 2;
+        break;
+    case 0x0001: case 0x0003: case 0x0005:
+        break;
+    case 0x0201: case 0x0203: /* halt on the endpoints: never set */
+        if (val != 0 || (idx != 0 && idx != 0x81 && idx != 0x82 && idx != 0x02)) s->c_stall = 1;
+        break;
+    case 0x8008:
+        b[0] = (unsigned char)x->n_config;
+        n = 1;
+        break;
+    case 0x0009:
+        if (val > 1) { s->c_stall = 1; break; }
+        x->n_config = val;
+        x->n_alt = 0;
+        x->n_note = 0;
+        x->n_inlen = x->n_outlen = 0;
+        break;
+    case 0x810a:
+        if (idx > 1) { s->c_stall = 1; break; }
+        b[0] = (unsigned char)(idx == 1 ? x->n_alt : 0);
+        n = 1;
+        break;
+    case 0x010b: /* SET_INTERFACE: alt 1 of the data interface turns the link on */
+        if (idx == 1 && val <= 1 && x->n_config) {
+            x->n_alt = val;
+            x->n_inlen = x->n_outlen = 0;
+            x->n_note = val ? 3 : 0; /* NetworkConnection, then ConnectionSpeedChange */
+        } else if (!(idx == 0 && val == 0)) {
+            s->c_stall = 1;
+        }
+        break;
+    case 0xa180: /* GET_NTB_PARAMETERS */
+        memcpy(b, xh_nparm, 28);
+        n = 28;
+        break;
+    case 0xa185: /* GET_NTB_INPUT_SIZE */
+        b[0] = (unsigned char)(XH_NTB_IN & 0xff); b[1] = (unsigned char)(XH_NTB_IN >> 8); b[2] = b[3] = 0;
+        n = 4;
+        break;
+    case 0xa183: /* GET_NTB_FORMAT: 16-bit */
+        b[0] = b[1] = 0;
+        n = 2;
+        break;
+    case 0x2186: /* SET_NTB_INPUT_SIZE: every NTB sent holds one datagram, under 2 KiB */
+    case 0x2143: /* SET_ETHERNET_PACKET_FILTER: everything is delivered */
+        break;
+    case 0x2184: /* SET_NTB_FORMAT */
+        if (val != 0) s->c_stall = 1;
+        break;
+    default:
+        s->c_stall = 1;
+        break;
+    }
+    if (s->c_stall) n = 0;
+    s->c_len = n < wlen ? n : wlen;
+}
+
 /* Answer the setup packet (LO, HI) on slot S: data in c_buf/c_len or c_stall. */
 static void xh_request(xh_dev *x, xh_slot *s, uint32_t lo, uint32_t hi) {
     int rt = (int)(lo & 0xff), rq = (int)((lo >> 8) & 0xff), val = (int)(lo >> 16), idx = (int)(hi & 0xffff);
@@ -596,6 +779,10 @@ static void xh_request(xh_dev *x, xh_slot *s, uint32_t lo, uint32_t hi) {
     s->c_in = (rt & 0x80) != 0;
     s->c_stall = 0;
     s->c_len = s->c_pos = 0;
+    if (s->port == XH_NIC_PORT) {
+        xh_nic_request(x, s, lo, hi);
+        return;
+    }
     if (!s->c_in && wlen) { /* no request of this device takes OUT data */
         s->c_stall = 1;
         return;
@@ -765,6 +952,10 @@ static int xh_xfer_trb(xh_dev *x, int sid, int dci, xh_ep *e, uint64_t a, const 
     return XH_GO;
 }
 
+static void xh_nic_poll(xh_dev *x);
+static void xh_ep_run(xh_dev *x, int sid, int dci);
+static int xh_nic_trb(xh_dev *x, int sid, int dci, xh_ep *e, uint64_t a, const uint32_t *t);
+
 static int xh_evdata_trb(xh_dev *x, int sid, int dci, xh_ep *e, const uint32_t *t) {
     if (t[3] & 0x20)
         xh_tev(x, sid, dci, ((uint64_t)t[1] << 32) | t[0], e->skip ? XH_CC_SHORT : XH_CC_SUCCESS, e->edtla, 1,
@@ -776,7 +967,7 @@ static int xh_evdata_trb(xh_dev *x, int sid, int dci, xh_ep *e, const uint32_t *
 
 static int xh_ctl_trb(xh_dev *x, int sid, xh_slot *s, xh_ep *e, uint64_t a, const uint32_t *t) {
     int type = (int)((t[3] >> 10) & 63), ioc = (t[3] & 0x20) != 0, bei = (t[3] & 0x200) != 0;
-    if (!xh_tablet_up(x) || s->port != XH_TABLET_PORT) {
+    if (!xh_port_up(x, s->port)) {
         xh_tev(x, sid, 1, a, XH_CC_TRANSACTION, t[2] & 0x1ffff, 0, 0);
         xh_ep_halt(x, s, 1);
         return XH_HALT;
@@ -878,6 +1069,151 @@ static int xh_int_trb(xh_dev *x, int sid, int dci, xh_ep *e, uint64_t a, const u
     }
 }
 
+/* the guest's NTB (n_out, n_outlen bytes): each datagram of its 16-bit NDPs to the host side */
+static void xh_nic_ntb(xh_dev *x) {
+    const unsigned char *b = N_OUT(x);
+    int n = x->n_outlen, ndp, guard, k, end;
+    if (n < 12 || xh_r32(b) != 0x484d434eu || b[4] != 12 || b[5] != 0) return;
+    ndp = b[10] | (b[11] << 8);
+    for (guard = 0; guard < 8 && ndp >= 12 && ndp + 16 <= n; guard++) {
+        int next;
+        if (xh_r32(b + ndp) != 0x304d434eu) return;
+        end = ndp + (b[ndp + 4] | (b[ndp + 5] << 8));
+        next = b[ndp + 6] | (b[ndp + 7] << 8);
+        for (k = ndp + 8; k + 4 <= end && k + 4 <= n; k += 4) {
+            int di = b[k] | (b[k + 1] << 8), dl = b[k + 2] | (b[k + 3] << 8);
+            if (!di || !dl) break;
+            if (di + dl <= n && dl >= 14 && dl <= 1600 && x->nic_tx) {
+                (void)x->nic_tx(x->nic_ud, b + di, dl);
+                x->reports++;
+            }
+        }
+        if (!next) break;
+        ndp = next;
+    }
+}
+
+/* the next frame for the guest, wrapped in an NTB (header, one NDP, the datagram), into n_in */
+static void xh_nic_pump(xh_dev *x) {
+    unsigned char *b = N_IN(x);
+    long r;
+    int total;
+    if (x->n_inlen || !x->nic_rx || !x->n_alt) return;
+    r = x->nic_rx(x->nic_ud, b + 28, 1536);
+    if (r < 14 || r > 1536) return;
+    total = 28 + (int)r;
+    if (total % 512 == 0) { /* no zero-length packet: one pad byte inside the block */
+        b[total] = 0;
+        total++;
+    }
+    memset(b, 0, 28);
+    b[0] = 0x4e; b[1] = 0x43; b[2] = 0x4d; b[3] = 0x48;    /* NCMH */
+    b[4] = 12;
+    b[6] = (unsigned char)x->n_seq; b[7] = (unsigned char)(x->n_seq >> 8);
+    x->n_seq++;
+    b[8] = (unsigned char)total; b[9] = (unsigned char)(total >> 8);
+    b[10] = 12;
+    b[12] = 0x4e; b[13] = 0x43; b[14] = 0x4d; b[15] = 0x30; /* NCM0 */
+    b[16] = 16;
+    b[20] = 28;
+    b[22] = (unsigned char)r; b[23] = (unsigned char)(r >> 8);
+    x->n_inlen = total;
+}
+
+static int xh_nic_trb(xh_dev *x, int sid, int dci, xh_ep *e, uint64_t a, const uint32_t *t) {
+    int type = (int)((t[3] >> 10) & 63), r;
+    uint32_t len = t[2] & 0x1ffff;
+    int ioc = (t[3] & 0x20) != 0, ch = (t[3] & 0x10) != 0, bei = (t[3] & 0x200) != 0;
+    if (dci < 3 || dci > 5) {
+        xh_tev(x, sid, dci, a, XH_CC_TRANSACTION, len, 0, 0);
+        xh_ep_halt(x, &x->slot[sid], dci);
+        return XH_HALT;
+    }
+    if (type == XH_TRB_EVDATA) return xh_evdata_trb(x, sid, dci, e, t);
+    if (type == XH_TRB_NOOP) {
+        if (ioc) xh_tev(x, sid, dci, a, XH_CC_SUCCESS, 0, 0, bei);
+        return XH_GO;
+    }
+    if (type != XH_TRB_NORMAL) {
+        xh_tev(x, sid, dci, a, XH_CC_TRB, 0, 0, 0);
+        return XH_GO;
+    }
+    if (!xh_port_up(x, XH_NIC_PORT) || !x->n_config) return XH_WAIT;
+    if (dci == 4) { /* bulk OUT: the TD's TRBs add up to one NTB */
+        if (!e->in_td) x->n_outlen = 0;
+        e->in_td = 1;
+        if (!x->n_alt) return XH_WAIT;
+        if (len && (x->n_outlen + (int)len > XH_NTB_OUT + 16 ||
+                    xh_dma(x, ((uint64_t)t[1] << 32) | t[0], N_OUT(x) + x->n_outlen, (long)len, 0) < 0)) {
+            xh_tev(x, sid, dci, a, XH_CC_DATA_BUFFER, len, 0, 0);
+            xh_ep_halt(x, &x->slot[sid], dci);
+            return XH_HALT;
+        }
+        x->n_outlen += (int)len;
+        if (ioc) xh_tev(x, sid, dci, a, XH_CC_SUCCESS, 0, 0, bei);
+        if (!ch) {
+            xh_nic_ntb(x);
+            x->n_outlen = 0;
+            xh_td_reset(e);
+        }
+        return XH_GO;
+    }
+    if (!e->in_td) {
+        unsigned char *nb = N_NBUF(x);
+        if (dci == 3) { /* notifications: NetworkConnection (connected), ConnectionSpeedChange (1 Gbit/s) */
+            if (!x->n_note || !x->n_alt) return XH_WAIT;
+            memset(nb, 0, 16);
+            nb[0] = 0xa1;
+            if (x->n_note & 1) {
+                nb[2] = 1;
+                x->n_note &= ~1;
+                e->dlen = 8;
+            } else {
+                nb[1] = 0x2a;
+                nb[6] = 8;
+                nb[8] = nb[12] = 0x00; nb[9] = nb[13] = 0xca; nb[10] = nb[14] = 0x9a; nb[11] = nb[15] = 0x3b;
+                x->n_note &= ~2;
+                e->dlen = 16;
+            }
+        } else {
+            xh_nic_pump(x);
+            if (!x->n_inlen) return XH_WAIT;
+            e->dlen = x->n_inlen;
+        }
+        e->dpos = 0;
+    }
+    r = xh_xfer_trb(x, sid, dci, e, a, t, 1, dci == 3 ? N_NBUF(x) : N_IN(x), &e->dpos, e->dlen);
+    if (dci == 5 && !e->in_td) x->n_inlen = 0;
+    return r;
+}
+
+/* once per host slice (and on the machine's tick): move frames, complete waiting transfers */
+static void xh_nic_poll(xh_dev *x) {
+    int i;
+    if (!xh_port_up(x, XH_NIC_PORT) || !x->n_config) return;
+    xh_nic_pump(x);
+    for (i = 1; i <= XH_NSLOTS; i++) {
+        xh_slot *s = &x->slot[i];
+        if (!s->enabled || s->port != XH_NIC_PORT) continue;
+        if (s->ep[3].state == XH_EP_RUNNING && x->n_note) xh_ep_run(x, i, 3);
+        if (s->ep[5].state == XH_EP_RUNNING) xh_ep_run(x, i, 5);
+    }
+}
+
+/* Attach the adapter to root port 2 (after xh_power_on, before the guest runs): RX is polled for
+   frames for the guest (0 none), TX takes one frame from the guest; UD goes to both. */
+void xh_nic_attach(xh_dev *x, const unsigned char mac[6], long (*rx)(void *ud, void *buf, long cap),
+                   long (*tx)(void *ud, const void *buf, long n), void *ud) {
+    memcpy(x->nic_mac, mac, 6);
+    x->nic_rx = rx;
+    x->nic_tx = tx;
+    x->nic_ud = ud;
+    x->nic_on = 1;
+    xh_nic_reset(x);
+    xh_ports_reset(x);
+    xh_irq_update(x);
+}
+
 /* Follow Link TRBs from the dequeue pointer; 1 with the TRB in T when the controller owns it. */
 static int xh_ep_peek(xh_dev *x, xh_ep *e, uint32_t *t) {
     int guard;
@@ -902,6 +1238,7 @@ static void xh_ep_run(xh_dev *x, int sid, int dci) {
     while (xh_running(x) && e->state == XH_EP_RUNNING && guard++ < 4096) {
         if (!xh_ep_peek(x, e, t)) break;
         if (dci == 1) r = xh_ctl_trb(x, sid, s, e, e->deq, t);
+        else if (s->port == XH_NIC_PORT) r = xh_nic_trb(x, sid, dci, e, e->deq, t);
         else r = xh_int_trb(x, sid, dci, e, e->deq, t);
         if (r != XH_GO) break;
         e->deq += 16;
@@ -927,7 +1264,7 @@ static int xh_cmd_address(xh_dev *x, xh_slot *s, int sid, const uint32_t *t) {
     if (s->state != XH_SLOT_ENABLED && !(s->state == XH_SLOT_DEFAULT && !bsr)) return XH_CC_CONTEXT_STATE;
     port = (int)((xh_r32(in + 32 + 4) >> 16) & 0xff);
     if (port < 1 || port > XH_NPORTS) return XH_CC_TRANSACTION;
-    if (!bsr && (port != XH_TABLET_PORT || !xh_tablet_up(x) || (xh_r32(in + 32) & 0xfffff))) return XH_CC_TRANSACTION;
+    if (!bsr && (!xh_port_up(x, port) || (xh_r32(in + 32) & 0xfffff))) return XH_CC_TRANSACTION;
     dc = xh_gp(x, x->dcbaap + (uint64_t)sid * 8, 8);
     if (!dc) return XH_CC_PARAMETER;
     s->ctx = xh_r64(dc) & ~63ULL;
@@ -1169,6 +1506,7 @@ static void xh_hc_reset(xh_dev *x) {
     x->mf_t0 = 0;
     memset(x->slot, 0, sizeof x->slot);
     xh_dev_reset(x);
+    xh_nic_reset(x);
     xh_ports_reset(x);
     xh_irq_update(x);
 }
@@ -1625,6 +1963,7 @@ int xh_input_ready(xh_dev *x) {
 /* Complete waiting interrupt-IN transfers with queued reports (call once per host slice). */
 void xh_poll(xh_dev *x) {
     int i;
+    if (x && x->nic_on && xh_running(x)) xh_nic_poll(x);
     if (!x || !xh_running(x) || !x->rq_n) return;
     for (i = 1; i <= XH_NSLOTS && x->rq_n; i++) {
         xh_slot *s = &x->slot[i];
