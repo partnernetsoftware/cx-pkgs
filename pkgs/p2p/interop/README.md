@@ -944,6 +944,7 @@ func main() {
 			}
 		}
 		fmt.Println("PEERS", len(topic.ListPeers()))
+		time.Sleep(2 * time.Second) // go drops messages published right after it first sees the peer's subscription (see below); let its peer setup and the mesh settle
 		for i := 0; i < 5; i++ {
 			topic.Publish(ctx, []byte(fmt.Sprintf("go-msg-%d", i)))
 			time.Sleep(300 * time.Millisecond)
@@ -1022,7 +1023,7 @@ int main(int argc, char **argv) {
 ```
 
 Verified 2026-12-23 (cx 0.5.147, go-libp2p 0.55, go-libp2p-pubsub 0.20): in both directions go printed `GOT ... cx-msg-0..4` (every cx message passed go's StrictSign check and id handling) and
-cx delivered `go-msg-0..4` (go's first messages can be missed when go publishes before its outbound stream to the peer is up; that is go's behaviour, not a decoding problem). GRAFT from go is accepted
+cx delivered `go-msg-0..4` in 8 of 8 parallel runs with the 2 s wait in the go program (and 5 of 5 each way when go dials a listening cx). Without the wait, go's first one or two messages are lost in most runs when cx is the dialer: the first message RPC reaches the cx socket a full second after go's hello and only the later three arrive, so go never sent them (cx announces its subscription at once, before go has finished registering the peer; with cx holding its subscription back until go's hello is in, 6 of 6 runs delivered all five with no wait). go to go with the same driver delivered 5 of 5 in 16 of 16 runs, so this is go's start-up race with an eager peer, not message handling on our side. GRAFT from go is accepted
 and the mesh holds one peer on each side.
 
 ## rust-libp2p gossipsub (v0.56)
