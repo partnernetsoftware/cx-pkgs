@@ -10,7 +10,8 @@
   `cxq.x64=1` = the x64 runner under Rosetta) ([#72]); a macOS guest behind the pf fence reaches GitHub
   through pinned host-resolved names (`cxq.hosts`) or one host address over virtio-vsock
   (`guest/cxqvrelay.cx`: the host keeps idle vsock connections to the agent's relay port, the guest's
-  127.0.0.1:3128 is the other end);
+  127.0.0.1:3128 is the other end; the host side only passes `CONNECT name:443` for an allow-list of names and writes the
+  request it forwards itself);
   adoption order in section 6a.
 - `cx-ctr` (`apps/cx-ctr` + `pkgs/ctr`, [#56]): OCI pull, layer store, Linux namespaces and cgroups
   runtime (container track C0/C1): rootless by default (user namespace), overlay root, pivot_root,
