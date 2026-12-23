@@ -26,6 +26,7 @@ ratios, not as exact figures.
 | F11 | The default backend for arm64 does not find a struct member whose name has 32 characters or more; x86_64 and Tape do | refused |
 | F12 | The libc routines for small blocks are slow: `memmove` to an overlapping place, `memcmp`, `strlen`, and to a lesser degree `memcpy`, `malloc` and `free` | 14x, 5x to 10x, 6x to 10x, 3x and 2.5x glibc |
 | F13 | Under `--via-tape`, a call to a function that is `static` in another module is reported as "Tape parser stopped near" some other statement; the default backend names the function and the cause | message |
+| F14 | A module is refused when an exported function has `#ifdef` inside its body ("exports F under #if"), though the function itself is declared unconditionally | refused |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -96,6 +97,13 @@ bytes, and those are where cx's libc is furthest from glibc (F12). How the 7 sec
 between the two was not measured. Correctness again gave no trouble: all 754 cases taken from
 Bun's tests and 220,000 random calls compared with Bun 1.5.0 itself passed on the first run, on
 both backends and with the floor compiler. F12 and F13 came out of this part.
+
+The fifth part, `which` (400 lines: path building and questions to the file system, with the
+POSIX and the Windows rules side by side), is bound by `stat` calls and was not timed. The POSIX
+rules agreed with Bun 1.5.0 itself on 11,000 random lookups on the first run. One thing in the
+tests was not a cx matter but worth knowing: the cloud machine sets
+`NoDefaultCurrentDirectoryInExePath`, the variable that turns the Windows working-directory
+lookup off, so that rule looked broken until the variable was found. F14 came out of this part.
 
 ## F1. Small helpers are not inlined, and calls are expensive
 
@@ -388,3 +396,33 @@ The mistake is mine (`mk` should not be `static`), and the default backend says 
 Tape points at the statement after the call and says nothing of `mk` or of `static`. Met with
 `bnp_make` in the path part: with only the Tape message, the natural reading is that Tape cannot
 compile the `else` block, which is what I first looked for.
+
+## F14. `#ifdef` inside the body of an exported function
+
+```c
+/* lib/h.cx */
+#pragma cx module h
+int host_is_windows(void) {
+#ifdef _WIN32
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+/* main.cx */
+#pragma cx use lib.h
+int main(void) { printf("%d\n", host_is_windows()); return 0; }
+```
+
+    cx run main.cx
+    cx: lib/h.cx:2: module lib.h exports host_is_windows under #if (conditional interface)
+
+Both backends, 0.5.150 and 0.5.147. The rule behind the message is a good one: what a module
+exports must not depend on the target. But here the function is exported on every target with
+one signature, and only its body differs. The same refusal meets an `enum` constant defined
+under `#ifdef` (there the message is right). The way out is a `static` function that holds the
+`#ifdef` and an exported one that calls it, which is what std does (`sy_stat` and
+`sy_stat_os`) and what `bun/which.cx` now does for `bwh_host`; that costs a call (F1) for every
+such function. Met in the fifth part, `which`, the first module here that asks which system it
+runs on. Neither the message nor the agent guide says that the body counts.
