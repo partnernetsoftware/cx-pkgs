@@ -30,6 +30,10 @@ and `__snapshots__/scan.test.ts.snap`.
 [JSONTestSuite](https://github.com/nst/JSONTestSuite) (MIT License, Copyright (c) 2016 Nicolas
 Seriot). `tests/vectors/json-compare*.txt` holds generated inputs and the answers of Bun 1.5.0.
 
+`bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
+package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
+`foo.ini`.
+
 Bun's `LICENSE.md` says "Bun itself is MIT-licensed." and gives no copyright line; the copyright
 holders are the authors of oven-sh/bun. The MIT terms:
 

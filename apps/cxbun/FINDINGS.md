@@ -154,6 +154,13 @@ errors at the same line and column as `bun build`, on both backends and with the
 compiler; the port compiled on the first try and no difference found was the port's. F16 and
 F17 came out of this part.
 
+The eighth part, ini (900 lines: the reader of `.npmrc`, on top of the JSON reader and the
+dotenv map), was not timed: it is line splitting around two parts that were. All 58 cases of
+Bun's ini tests passed on the first build. It is the first part with a tree of nodes that
+point at each other (`struct bni_node` with `bni_node **items`), and both backends took the
+self-referential type, the arrays of pointers and 512 levels of recursion over them without
+comment. What it showed is not in the compiler but in the layout: F5, for the third time.
+
 ## F1. Small helpers are not inlined, and calls are expensive
 
 Bun's Rust leans on one-line helpers (`is_ascii_digit`, `has_pre`, `is_empty`) that its compiler
@@ -247,7 +254,11 @@ that has no row for the prefix, or a relative form of `use`, would let an app be
 
 Met again in the seventh part from the other side: a tool in `apps/cxbun/tools/` cannot use the
 app's module either. `tools/extract-json-vectors.cx` has to print numbers and strings the way
-`bun/json.cx` does and carries its own copy of those two functions.
+`bun/json.cx` does and carries its own copy of those two functions. And a third time in the
+eighth part, between two tools: `tools/extract-ini-vectors.cx` reads the same JavaScript
+literals as the JSON extractor (strings, template texts, object literals) and has its own
+copy of that reader, about 550 lines, because a file in `tools/` can share code with a file
+beside it only as a module, and a module there is found only through the root table.
 
 ## F6. What the language does not have, seen from a Rust original
 
