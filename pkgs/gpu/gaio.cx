@@ -1,0 +1,213 @@
+#pragma cx module gaio
+#pragma cx export ga_open
+#pragma cx export ga_close
+#pragma cx export ga_start
+#pragma cx export ga_start_kern
+#pragma cx export ga_cancel
+#pragma cx export ga_running
+#pragma cx export ga_polls
+#pragma cx use gpu.gpu
+#pragma cx use sys.aio
+/* pkgs/gpu/gaio.cx -- GPU jobs of gpu.gpu as operations of a sys.aio loop.
+ *
+ * A job is submitted with gg_submit / gg_kern_submit / gg_kern_submit_mem as before and then
+ * handed to a set, which belongs to one loop and one gpu context:
+ *
+ *   ga_open(&s, L, &c, poll_us)            0; poll_us <= 0 takes GA_POLL_US
+ *   ga_start(&s, &a, &job, out, fn, ctx)   a formula job (gg_submit); `out` gets the result
+ *   ga_start_kern(&s, &a, &job, fn, ctx)   a kernel job; the writable buffers get the result
+ *   ga_cancel(&s, &a)                      the result is not wanted any more
+ *   ga_running(&s)                         jobs started and not yet called back
+ *   ga_close(&s)                           0, or -EBUSY while anything is outstanding
+ *
+ * fn(&s, &a, res, ctx) is called from a pass of the loop, exactly once for a started job:
+ * res 0 when the job is finished and its result is where it belongs, a negative errno when the
+ * device failed, -ECANCELED when the job was cancelled. In every case the set has already
+ * released the job by then (gg_finish / gg_kern_finish were called): the gg_job, the ga_job,
+ * the kernel, its arguments and the buffers are the caller's again from that call on, and not
+ * before. A pending job keeps sy_aio_run alive, as any pending operation does.
+ *
+ * Cancelling: a dispatch that a device has taken cannot be recalled, on any of the three
+ * interfaces, and it writes into the caller's buffers when it ends. So a cancelled job is still
+ * waited for (by the loop, not by blocking): its callback comes with -ECANCELED once the device
+ * is done with it, and the buffers may or may not hold the result. sy_aio_cancel on the job's
+ * operation record does the same as ga_cancel.
+ *
+ * How the loop learns that a job is finished: while a set has jobs it keeps one idle source
+ * (sy_aio_idle) that asks each job "done yet?" in every pass, and a pass then sleeps no longer
+ * than poll_us microseconds. That is what a loop of one thread can do; once the loop can be
+ * woken from another thread (sy_aio_wake) a waiting thread takes this place and the idle source
+ * goes away, with no change to these calls. Without jobs the set costs the loop nothing.
+ *
+ * A job that needs no device (a CPU context, a kernel below gg_small) is finished in the pass
+ * after it was started; its callback comes one pass later, like every outside completion.
+ *
+ * One set serves one loop and one context, on the loop's thread. */
+
+enum { GA_POLL_US = 200 };
+
+typedef struct ga_set ga_set;
+typedef struct ga_job ga_job;
+typedef void (*ga_fn)(ga_set *s, ga_job *a, int res, void *ctx);
+
+struct ga_job {
+    sy_aio_op_t op;                 /* first: the record sy_aio_cancel may be given */
+    ga_job *next;
+    ga_set *set;
+    gg_job *job;
+    unsigned int *out;              /* formula job: where the result goes */
+    ga_fn fn;
+    void *ctx;
+    long long token;
+    int state;                      /* GA_J_* */
+    int cancelled;
+};
+
+struct ga_set {
+    sy_aio_t *L;
+    gg_ctx *c;
+    sy_aio_op_t idle;
+    int idle_state;                 /* 0 off, 1 armed, 2 cancelled and not yet reported */
+    ga_job *head;
+    int outstanding;                /* started, callback not yet made */
+    long poll_us;
+    long polls;
+    int open;
+};
+
+enum { GA_J_FREE = 0, GA_J_RUNNING = 1, GA_J_ORPHAN = 2, GA_J_REPORTED = 3 };
+
+static void ga_on_idle(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx);
+
+static int ga_arm(ga_set *s) {
+    int r;
+    if (s->idle_state != 0) return 0;       /* armed, or will be armed again when the cancel is reported */
+    r = sy_aio_idle(s->L, &s->idle, s->poll_us, ga_on_idle, s);
+    if (r == 0) s->idle_state = 1;
+    return r;
+}
+
+/* the callback of the outside operation */
+static void ga_on_done(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    ga_job *a = (ga_job *)ctx;
+    ga_set *s = a->set;
+    (void)L; (void)op;
+    if (a->state == GA_J_RUNNING) {
+        /* sy_aio_cancel on the record while the device still has the job: the idle source
+           reports it when the device is done */
+        a->state = GA_J_ORPHAN;
+        a->cancelled = 1;
+        return;
+    }
+    a->state = GA_J_FREE;
+    s->outstanding = s->outstanding - 1;
+    a->fn(s, a, (int)res, a->ctx);
+}
+
+static void ga_on_idle(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    ga_set *s = (ga_set *)ctx;
+    ga_job *a, *prev, *nx;
+    (void)op;
+    if (res < 0) {
+        s->idle_state = 0;
+        if (s->head) (void)ga_arm(s);
+        return;
+    }
+    if (s->idle_state != 1) return;
+    s->polls = s->polls + 1;
+    prev = 0;
+    for (a = s->head; a; a = nx) {
+        int p, r;
+        nx = a->next;
+        p = gg_poll(s->c, a->job);
+        if (p == 0) { prev = a; continue; }
+        if (prev) prev->next = nx; else s->head = nx;
+        a->next = 0;
+        /* finished or failed: release the job either way, so that nothing of it stays on the device */
+        if (a->out) r = gg_finish(s->c, a->job, a->out);
+        else r = gg_kern_finish(s->c, a->job);
+        if (p < 0 && r == 0) r = p;
+        if (a->cancelled) r = -ECANCELED;
+        if (a->state == GA_J_ORPHAN) {
+            a->state = GA_J_FREE;
+            s->outstanding = s->outstanding - 1;
+            a->fn(s, a, r, a->ctx);
+        } else {
+            a->state = GA_J_REPORTED;
+            if (sy_aio_ext_done(L, a->token, (long)r) != 0) {
+                /* cannot happen for a job this set still listed; do not lose the callback */
+                a->state = GA_J_FREE;
+                s->outstanding = s->outstanding - 1;
+                a->fn(s, a, r, a->ctx);
+            }
+        }
+    }
+    if (!s->head && s->idle_state == 1) {
+        if (sy_aio_cancel(L, &s->idle) == 0) s->idle_state = 2;
+    }
+}
+
+int ga_open(ga_set *s, sy_aio_t *L, gg_ctx *c, long poll_us) {
+    if (!s || !L || !c) return -EINVAL;
+    memset(s, 0, sizeof(*s));
+    s->L = L;
+    s->c = c;
+    s->poll_us = poll_us > 0 ? poll_us : GA_POLL_US;
+    s->open = 1;
+    return 0;
+}
+
+int ga_close(ga_set *s) {
+    if (!s || !s->open) return -EINVAL;
+    if (s->outstanding != 0 || s->idle_state != 0) return -EBUSY;
+    memset(s, 0, sizeof(*s));
+    return 0;
+}
+
+static int ga_begin(ga_set *s, ga_job *a, gg_job *job, unsigned int *out, ga_fn fn, void *ctx) {
+    long long tok;
+    int r;
+    if (!s || !s->open || !a || !job || !fn) return -EINVAL;
+    memset(a, 0, sizeof(*a));
+    r = ga_arm(s);
+    if (r != 0) return r;
+    tok = sy_aio_ext_begin(s->L, &a->op, ga_on_done, a);
+    if (tok <= 0) {
+        /* no operation, no callback: the caller still owns the job */
+        if (!s->head && s->idle_state == 1 && sy_aio_cancel(s->L, &s->idle) == 0) s->idle_state = 2;
+        return tok < 0 ? (int)tok : -EINVAL;
+    }
+    a->set = s;
+    a->job = job;
+    a->out = out;
+    a->fn = fn;
+    a->ctx = ctx;
+    a->token = tok;
+    a->state = GA_J_RUNNING;
+    a->next = s->head;
+    s->head = a;
+    s->outstanding = s->outstanding + 1;
+    return 0;
+}
+
+int ga_start(ga_set *s, ga_job *a, gg_job *job, unsigned int *out, ga_fn fn, void *ctx) {
+    if (!out || !job || job->kern) return -EINVAL;
+    return ga_begin(s, a, job, out, fn, ctx);
+}
+
+int ga_start_kern(ga_set *s, ga_job *a, gg_job *job, ga_fn fn, void *ctx) {
+    if (!job || !job->kern) return -EINVAL;
+    return ga_begin(s, a, job, 0, fn, ctx);
+}
+
+int ga_cancel(ga_set *s, ga_job *a) {
+    if (!s || !s->open || !a || a->set != s) return -EINVAL;
+    if (a->state != GA_J_RUNNING && a->state != GA_J_ORPHAN) return -ENOENT;
+    a->cancelled = 1;
+    return 0;
+}
+
+int ga_running(const ga_set *s) { return (s && s->open) ? s->outstanding : -EINVAL; }
+
+/* how many times the idle source asked the jobs: what the loop paid for waiting */
+long ga_polls(const ga_set *s) { return (s && s->open) ? s->polls : -EINVAL; }
