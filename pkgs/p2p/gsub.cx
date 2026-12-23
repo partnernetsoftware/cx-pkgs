@@ -1,0 +1,641 @@
+#pragma cx module gsub
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+#pragma cx use sys.syscall
+#pragma cx use crypto.ed25519sign
+#pragma cx use p2p.mf
+#pragma cx use p2p.pb
+#pragma cx use p2p.peerid
+#pragma cx use p2p.host
+/* p2p.gsub -- gossipsub v1.1 pub/sub (libp2p/specs pubsub/gossipsub and pubsub/README, rpc.proto), over p2p.host connections.
+ * Protocol ids /meshsub/1.2.0, /meshsub/1.1.0, /meshsub/1.0.0 (the wire is the same; 1.2 adds IDONTWANT, which is honoured when received).
+ *
+ *   gs_new(seed32)                         a router with the identity `seed32` (Ed25519; messages are signed with it: StrictSign)
+ *   gs_add_peer(g, conn)                   take over a connection (a dialled or accepted lph_conn_t): registers the handlers, opens our outbound stream,
+ *                                          announces our subscriptions. -EEXIST for a peer we already have, -ENOSPC when full (16 peers)
+ *   gs_subscribe(g, topic) / gs_unsubscribe(g, topic)      join or leave a topic: announce, graft up to D mesh peers / prune the mesh
+ *   gs_publish(g, topic, data, n)          sign and send to every peer subscribed to the topic (flood publishing, the v1.1 default); 0 or -errno.
+ *                                          Our own messages are not delivered back to us.
+ *   gs_poll(g, ms)                         run the network for up to `ms` and the 1 s heartbeat (mesh upkeep, gossip, cache expiry); returns peers left
+ *   gs_next(g, topic, cap, from38, data, dcap, &dlen)   next received message for a subscribed topic: 1, or 0 when none; from38 = the author's peer id bytes
+ *   gs_set_validator(g, fn, ctx)           fn(topic, from38, data, n, ctx) < 0 refuses a message: it is neither delivered nor forwarded
+ *   gs_peers(g), gs_mesh_size(g, topic), gs_topic_peers(g, topic), gs_stats
+ *
+ * Checked: wire format, signatures and message ids against go-libp2p-pubsub v0.20 (check-gsub, interop/README.md). Message id = from || seqno.
+ * Not done: peer scoring and its thresholds (so no defence against peers that misbehave beyond dropping invalid messages), peer exchange
+ * (PRUNE peers are parsed and ignored, none sent), fanout (we flood-publish instead), signed peer records, RSA/ECDSA/secp256k1 authors
+ * (messages from them are dropped), IDONTWANT sending, per-peer rate limits. */
+enum { GS_MAXPEERS = 16, GS_MAXTOPICS = 8, GS_TOPICLEN = 64, GS_IDMAX = 64, GS_MCACHE = 192, GS_SEEN = 768, GS_DELIV = 32, GS_MAXRPC = 200000,
+       GS_D = 6, GS_DLO = 5, GS_DHI = 12, GS_DLAZY = 6, GS_HIST = 5, GS_GOSSIP = 3, GS_HB_MS = 1000, GS_BACKOFF_MS = 60000, GS_SEEN_MS = 120000,
+       GS_DW = 32, GS_WANT = 128, GS_MAXDATA = 1 << 16 };
+
+typedef struct gs_s gs_t;
+typedef int (*gs_validate_fn)(const char *topic, const unsigned char *from38, const unsigned char *data, long n, void *ctx);
+
+typedef struct { int used; gs_t *g; int idx; lph_conn_t *c; int osid, bad;
+                 unsigned char id[38], pub[32];
+                 long backoff[GS_MAXTOPICS];
+                 unsigned char dw[GS_DW][GS_IDMAX]; int dwl[GS_DW], dwn; } gs_peer_t;
+typedef struct { int used, subscribed; char name[GS_TOPICLEN]; unsigned mesh, psub; } gs_topic_t;
+typedef struct { unsigned char id[GS_IDMAX]; int idl, topic; unsigned char *raw; long rawl; long born; } gs_mc_t;
+typedef struct { unsigned char id[GS_IDMAX]; int idl; long exp; } gs_seen_t;
+typedef struct { int topic; unsigned char from[38]; unsigned char *data; long n; } gs_dv_t;
+
+struct gs_s {
+    unsigned char seed[32], pub[32], id[38];
+    gs_peer_t peer[GS_MAXPEERS];
+    gs_topic_t topic[GS_MAXTOPICS];
+    gs_mc_t mc[GS_MCACHE];
+    gs_seen_t seen[GS_SEEN]; int seen_pos;
+    gs_seen_t want[GS_WANT]; int want_pos;
+    gs_dv_t dv[GS_DELIV]; int dv_head, dv_n;
+    unsigned long long seqno, rng;
+    long hb, next_hb;
+    int d, dlo, dhi, dlazy, flood; long hb_ms;               /* parameters: defaults are the spec's D=6 Dlo=5 Dhi=12 Dlazy=6, flood publishing on, 1 s heartbeat */
+    gs_validate_fn validate; void *vctx;
+    long n_in, n_dup, n_bad, n_fwd, n_pub;
+};
+
+static long gs_now(void) { return sy_now_ms(); }
+
+static unsigned long long gs_rand(gs_t *g) {
+    g->rng ^= g->rng << 13; g->rng ^= g->rng >> 7; g->rng ^= g->rng << 17;
+    return g->rng;
+}
+
+gs_t *gs_new(const unsigned char seed[32]) {
+    gs_t *g = (gs_t *)calloc(1, sizeof *g);
+    unsigned char r[8];
+    int i;
+    if (!g) return 0;
+    memcpy(g->seed, seed, 32);
+    cs_ed25519_pubkey(seed, g->pub);
+    pid_id(g->pub, g->id);
+    sy_random(r, 8);
+    for (i = 0; i < 8; i++) g->rng = (g->rng << 8) | r[i];
+    if (!g->rng) g->rng = 0x9e3779b97f4a7c15ULL;
+    g->seqno = (unsigned long long)gs_now() * 1000000ULL + (g->rng & 0xfffff);       /* an increasing start, like other implementations' clock-based counter */
+    g->d = GS_D; g->dlo = GS_DLO; g->dhi = GS_DHI; g->dlazy = GS_DLAZY; g->flood = 1; g->hb_ms = GS_HB_MS;
+    g->next_hb = gs_now() + g->hb_ms;
+    return g;
+}
+
+/* ---------- topic and peer tables ---------- */
+static int gs_topic_find(gs_t *g, const char *name, int create) {
+    int i, free_slot = -1;
+    if (strlen(name) >= GS_TOPICLEN) return -1;
+    for (i = 0; i < GS_MAXTOPICS; i++) {
+        if (g->topic[i].used && strcmp(g->topic[i].name, name) == 0) return i;
+        if (!g->topic[i].used && free_slot < 0) free_slot = i;
+    }
+    if (!create || free_slot < 0) return -1;
+    memset(&g->topic[free_slot], 0, sizeof g->topic[free_slot]);
+    g->topic[free_slot].used = 1; strcpy(g->topic[free_slot].name, name);
+    return free_slot;
+}
+
+static void gs_topic_gc(gs_t *g, int t) {
+    if (g->topic[t].used && !g->topic[t].subscribed && g->topic[t].psub == 0) g->topic[t].used = 0;
+}
+
+static int gs_popcount(unsigned m) { int n = 0; while (m) { n += (int)(m & 1); m >>= 1; } return n; }
+
+/* up to k random members of mask */
+static unsigned gs_pick(gs_t *g, unsigned mask, int k) {
+    int idx[GS_MAXPEERS], n = 0, i;
+    unsigned out = 0;
+    for (i = 0; i < GS_MAXPEERS; i++) if (mask & (1u << i)) idx[n++] = i;
+    for (i = n - 1; i > 0; i--) { int j = (int)(gs_rand(g) % (unsigned long long)(i + 1)); int t = idx[i]; idx[i] = idx[j]; idx[j] = t; }
+    for (i = 0; i < n && i < k; i++) out |= 1u << idx[i];
+    return out;
+}
+
+/* ---------- wire: RPC messages ---------- */
+typedef struct { unsigned char *b; long n, cap; int err; } gs_buf;
+static void gs_bput(gs_buf *w, const unsigned char *p, long n) {
+    if (w->err) return;
+    if (w->n + n > w->cap) { w->err = -ERANGE; return; }
+    memcpy(w->b + w->n, p, (size_t)n); w->n += n;
+}
+static void gs_bfield(gs_buf *w, int field, const unsigned char *p, long n) {
+    unsigned char h[16]; int k;
+    k = mf_uv_put((unsigned long long)((field << 3) | 2), h); k += mf_uv_put((unsigned long long)n, h + k);
+    gs_bput(w, h, k); gs_bput(w, p, n);
+}
+static void gs_bvar(gs_buf *w, int field, unsigned long long v) {
+    unsigned char h[24]; int k = mf_uv_put((unsigned long long)(field << 3), h); k += mf_uv_put(v, h + k);
+    gs_bput(w, h, k);
+}
+
+/* Message{from=1 data=2 seqno=3 topic=4 signature=5 key=6}; with sig == 0 the unsigned form that is signed */
+static long gs_msg_enc(const unsigned char *from, const unsigned char *data, long dn, const unsigned char *seq, const char *topic, const unsigned char *sig, unsigned char *out, long cap) {
+    gs_buf w; w.b = out; w.n = 0; w.cap = cap; w.err = 0;
+    gs_bfield(&w, 1, from, 38); gs_bfield(&w, 2, data, dn); gs_bfield(&w, 3, seq, 8); gs_bfield(&w, 4, (const unsigned char *)topic, (long)strlen(topic));
+    if (sig) gs_bfield(&w, 5, sig, 64);
+    return w.err ? w.err : w.n;
+}
+
+static const char GS_SIGPFX[] = "libp2p-pubsub:";
+
+typedef struct { const unsigned char *from, *data, *seqno, *sig, *key; long fromn, datan, seqn, sign, keyn; char topic[GS_TOPICLEN]; int has_topic; } gs_msg_t;
+
+static int gs_msg_dec(const unsigned char *b, long n, gs_msg_t *m) {
+    int f, w; unsigned long long v; const unsigned char *q; long len, u;
+    memset(m, 0, sizeof *m);
+    while ((u = pb_next(b, n, &f, &w, &v, &q, &len)) > 0) {
+        b += u; n -= u;
+        if (w != 2) continue;
+        if (f == 1) { m->from = q; m->fromn = len; }
+        else if (f == 2) { m->data = q; m->datan = len; }
+        else if (f == 3) { m->seqno = q; m->seqn = len; }
+        else if (f == 4) { if (len >= GS_TOPICLEN) return -EBADMSG; memcpy(m->topic, q, (size_t)len); m->topic[len] = 0; m->has_topic = 1; }
+        else if (f == 5) { m->sig = q; m->sign = len; }
+        else if (f == 6) { m->key = q; m->keyn = len; }
+    }
+    return u < 0 ? -EBADMSG : 0;
+}
+
+/* StrictSign: from, seqno and signature present; from carries an Ed25519 key (identity multihash of the protobuf key); signature over
+   "libp2p-pubsub:" + the message without signature and key. 0 or -EBADMSG */
+static int gs_msg_check(const gs_msg_t *m) {
+    static unsigned char tmp[GS_MAXDATA + 512];
+    unsigned char pub[32];
+    long pl, n;
+    if (!m->from || m->fromn != 38 || m->from[0] != 0x00 || m->from[1] != 36 || !m->seqno || m->seqn != 8 || !m->sig || m->sign != 64 || !m->has_topic) return -EBADMSG;
+    if (m->datan > GS_MAXDATA) return -EBADMSG;
+    if (pid_from_pb(m->from + 2, 36, pub) != 0) return -EBADMSG;
+    pl = (long)strlen(GS_SIGPFX);
+    memcpy(tmp, GS_SIGPFX, (size_t)pl);
+    n = gs_msg_enc(m->from, m->data ? m->data : (const unsigned char *)"", m->datan, m->seqno, m->topic, 0, tmp + pl, (long)sizeof tmp - pl);
+    if (n < 0) return -EBADMSG;
+    return cs_ed25519_verify(pub, tmp, pl + n, m->sig) == 0 ? 0 : -EBADMSG;
+}
+
+/* ---------- sending ---------- */
+static int gs_send(gs_peer_t *p, const unsigned char *rpc, long n) {
+    unsigned char h[10]; int k, rc;
+    if (!p->used || p->osid <= 0 || p->bad) return -ENOTCONN;
+    k = mf_uv_put((unsigned long long)n, h);
+    rc = lph_write(p->c, p->osid, h, k);
+    if (rc == 0) rc = lph_write(p->c, p->osid, rpc, n);
+    if (rc < 0) p->bad = 1;
+    return rc;
+}
+
+static void gs_send_sub(gs_peer_t *p, const char *topic, int sub) {
+    unsigned char so[96], rpc[128]; gs_buf a, r;
+    a.b = so; a.n = 0; a.cap = sizeof so; a.err = 0;
+    gs_bvar(&a, 1, sub ? 1 : 0); gs_bfield(&a, 2, (const unsigned char *)topic, (long)strlen(topic));
+    r.b = rpc; r.n = 0; r.cap = sizeof rpc; r.err = 0;
+    gs_bfield(&r, 1, so, a.n);
+    if (!a.err && !r.err) gs_send(p, rpc, r.n);
+}
+
+typedef struct { unsigned char b[2048]; long n; } gs_ctl;   /* ControlMessage bytes being built for one peer */
+
+static void gs_ctl_graft(gs_ctl *c, const char *topic) {
+    unsigned char t[96]; gs_buf w, o;
+    w.b = t; w.n = 0; w.cap = sizeof t; w.err = 0; gs_bfield(&w, 1, (const unsigned char *)topic, (long)strlen(topic));
+    o.b = c->b + c->n; o.n = 0; o.cap = (long)sizeof c->b - c->n; o.err = 0; gs_bfield(&o, 3, t, w.n);
+    if (!w.err && !o.err) c->n += o.n;
+}
+static void gs_ctl_prune(gs_ctl *c, const char *topic) {
+    unsigned char t[112]; gs_buf w, o;
+    w.b = t; w.n = 0; w.cap = sizeof t; w.err = 0; gs_bfield(&w, 1, (const unsigned char *)topic, (long)strlen(topic)); gs_bvar(&w, 3, GS_BACKOFF_MS / 1000);
+    o.b = c->b + c->n; o.n = 0; o.cap = (long)sizeof c->b - c->n; o.err = 0; gs_bfield(&o, 4, t, w.n);
+    if (!w.err && !o.err) c->n += o.n;
+}
+static void gs_ctl_ihave(gs_ctl *c, const char *topic, const unsigned char *ids, const int *idl, int n) {
+    unsigned char t[1900]; gs_buf w, o; int i;
+    w.b = t; w.n = 0; w.cap = sizeof t; w.err = 0; gs_bfield(&w, 1, (const unsigned char *)topic, (long)strlen(topic));
+    for (i = 0; i < n; i++) gs_bfield(&w, 2, ids + i * GS_IDMAX, idl[i]);
+    o.b = c->b + c->n; o.n = 0; o.cap = (long)sizeof c->b - c->n; o.err = 0; gs_bfield(&o, 1, t, w.n);
+    if (!w.err && !o.err) c->n += o.n;
+}
+static void gs_flush_ctl(gs_peer_t *p, gs_ctl *c) {
+    unsigned char *rpc;
+    gs_buf r;
+    if (c->n == 0) return;
+    rpc = (unsigned char *)malloc((size_t)c->n + 16);
+    if (!rpc) return;
+    r.b = rpc; r.n = 0; r.cap = c->n + 16; r.err = 0;
+    gs_bfield(&r, 3, c->b, c->n);
+    if (!r.err) gs_send(p, rpc, r.n);
+    free(rpc);
+    c->n = 0;
+}
+
+static void gs_send_msg(gs_peer_t *p, const unsigned char *raw, long n) {
+    unsigned char *rpc = (unsigned char *)malloc((size_t)n + 16);
+    gs_buf r;
+    if (!rpc) return;
+    r.b = rpc; r.n = 0; r.cap = n + 16; r.err = 0;
+    gs_bfield(&r, 2, raw, n);
+    if (!r.err) gs_send(p, rpc, r.n);
+    free(rpc);
+}
+
+/* ---------- caches ---------- */
+static int gs_seen_has(gs_t *g, const unsigned char *id, int idl) {
+    int i; long now = gs_now();
+    for (i = 0; i < GS_SEEN; i++) if (g->seen[i].idl == idl && g->seen[i].exp > now && memcmp(g->seen[i].id, id, (size_t)idl) == 0) return 1;
+    return 0;
+}
+static void gs_seen_add(gs_t *g, const unsigned char *id, int idl) {
+    gs_seen_t *s = &g->seen[g->seen_pos]; g->seen_pos = (g->seen_pos + 1) % GS_SEEN;
+    memcpy(s->id, id, (size_t)idl); s->idl = idl; s->exp = gs_now() + GS_SEEN_MS;
+}
+static int gs_want_has(gs_t *g, const unsigned char *id, int idl) {
+    int i; long now = gs_now();
+    for (i = 0; i < GS_WANT; i++) if (g->want[i].idl == idl && g->want[i].exp > now && memcmp(g->want[i].id, id, (size_t)idl) == 0) return 1;
+    return 0;
+}
+static void gs_want_add(gs_t *g, const unsigned char *id, int idl) {
+    gs_seen_t *s = &g->want[g->want_pos]; g->want_pos = (g->want_pos + 1) % GS_WANT;
+    memcpy(s->id, id, (size_t)idl); s->idl = idl; s->exp = gs_now() + GS_HB_MS * 3;
+}
+static gs_mc_t *gs_mc_find(gs_t *g, const unsigned char *id, int idl) {
+    int i;
+    for (i = 0; i < GS_MCACHE; i++) if (g->mc[i].raw && g->mc[i].idl == idl && memcmp(g->mc[i].id, id, (size_t)idl) == 0) return &g->mc[i];
+    return 0;
+}
+static void gs_mc_add(gs_t *g, const unsigned char *id, int idl, int topic, const unsigned char *raw, long n) {
+    int i, slot = -1; long oldest = 0x7fffffff;
+    for (i = 0; i < GS_MCACHE; i++) {
+        if (!g->mc[i].raw) { slot = i; break; }
+        if (g->mc[i].born < oldest) { oldest = g->mc[i].born; slot = i; }
+    }
+    if (slot < 0) return;
+    free(g->mc[slot].raw);
+    g->mc[slot].raw = (unsigned char *)malloc((size_t)n);
+    if (!g->mc[slot].raw) return;
+    memcpy(g->mc[slot].raw, raw, (size_t)n);
+    memcpy(g->mc[slot].id, id, (size_t)idl); g->mc[slot].idl = idl; g->mc[slot].topic = topic; g->mc[slot].rawl = n; g->mc[slot].born = g->hb;
+}
+
+/* ---------- peers ---------- */
+static void gs_drop(gs_t *g, int i) {
+    gs_peer_t *p = &g->peer[i];
+    int t;
+    if (!p->used) return;
+    for (t = 0; t < GS_MAXTOPICS; t++) { g->topic[t].mesh &= ~(1u << i); g->topic[t].psub &= ~(1u << i); gs_topic_gc(g, t); }
+    if (p->c) lph_close(p->c);
+    memset(p, 0, sizeof *p);
+}
+
+static int gs_on_stream(lph_conn_t *c, int sid, void *ctx);
+
+int gs_add_peer(gs_t *g, lph_conn_t *c) {
+    unsigned char pub[32], id[38];
+    int i, slot = -1, sid, t;
+    static const char *protos[3] = { "/meshsub/1.2.0", "/meshsub/1.1.0", "/meshsub/1.0.0" };
+    lph_remote_id(c, pub); pid_id(pub, id);
+    for (i = 0; i < GS_MAXPEERS; i++) {
+        if (g->peer[i].used && memcmp(g->peer[i].id, id, 38) == 0) return -EEXIST;
+        if (!g->peer[i].used && slot < 0) slot = i;
+    }
+    if (slot < 0) return -ENOSPC;
+    memset(&g->peer[slot], 0, sizeof g->peer[slot]);
+    g->peer[slot].used = 1; g->peer[slot].g = g; g->peer[slot].idx = slot; g->peer[slot].c = c;
+    memcpy(g->peer[slot].id, id, 38); memcpy(g->peer[slot].pub, pub, 32);
+    for (i = 0; i < 3; i++) lph_handle(c, protos[i], gs_on_stream, &g->peer[slot]);
+    sid = -1;
+    for (i = 0; i < 3 && sid <= 0; i++) sid = lph_open(c, protos[i]);
+    if (sid <= 0) { g->peer[slot].c = 0; memset(&g->peer[slot], 0, sizeof g->peer[slot]); return -ENOTSUP; }
+    g->peer[slot].osid = sid;
+    for (t = 0; t < GS_MAXTOPICS; t++) if (g->topic[t].used && g->topic[t].subscribed) gs_send_sub(&g->peer[slot], g->topic[t].name, 1);
+    return slot;
+}
+
+/* ---------- mesh upkeep ---------- */
+static void gs_graft_to(gs_t *g, int t, unsigned set) {
+    int i;
+    for (i = 0; i < GS_MAXPEERS; i++) if (set & (1u << i)) {
+        gs_ctl c; c.n = 0;
+        g->topic[t].mesh |= 1u << i;
+        gs_ctl_graft(&c, g->topic[t].name);
+        gs_flush_ctl(&g->peer[i], &c);
+    }
+}
+static void gs_prune_from(gs_t *g, int t, unsigned set) {
+    int i;
+    for (i = 0; i < GS_MAXPEERS; i++) if (set & (1u << i)) {
+        gs_ctl c; c.n = 0;
+        g->topic[t].mesh &= ~(1u << i);
+        g->peer[i].backoff[t] = gs_now() + GS_BACKOFF_MS;
+        gs_ctl_prune(&c, g->topic[t].name);
+        gs_flush_ctl(&g->peer[i], &c);
+    }
+}
+
+static unsigned gs_graftable(gs_t *g, int t) {
+    unsigned m = 0; int i; long now = gs_now();
+    for (i = 0; i < GS_MAXPEERS; i++) {
+        if (!(g->topic[t].psub & (1u << i)) || (g->topic[t].mesh & (1u << i)) || !g->peer[i].used || g->peer[i].bad) continue;
+        if (g->peer[i].backoff[t] > now) continue;
+        m |= 1u << i;
+    }
+    return m;
+}
+
+int gs_subscribe(gs_t *g, const char *topic) {
+    int t = gs_topic_find(g, topic, 1), i;
+    if (t < 0) return -ENOSPC;
+    if (g->topic[t].subscribed) return 0;
+    g->topic[t].subscribed = 1;
+    for (i = 0; i < GS_MAXPEERS; i++) if (g->peer[i].used) gs_send_sub(&g->peer[i], topic, 1);
+    gs_graft_to(g, t, gs_pick(g, gs_graftable(g, t), g->d));
+    return 0;
+}
+
+int gs_unsubscribe(gs_t *g, const char *topic) {
+    int t = gs_topic_find(g, topic, 0), i;
+    if (t < 0 || !g->topic[t].subscribed) return 0;
+    gs_prune_from(g, t, g->topic[t].mesh);
+    g->topic[t].subscribed = 0;
+    for (i = 0; i < GS_MAXPEERS; i++) if (g->peer[i].used) gs_send_sub(&g->peer[i], topic, 0);
+    gs_topic_gc(g, t);
+    return 0;
+}
+
+static void gs_heartbeat(gs_t *g) {
+    int t, i, j;
+    long now = gs_now();
+    g->hb++;
+    for (i = 0; i < GS_MAXPEERS; i++) if (g->peer[i].used && g->peer[i].bad) gs_drop(g, i);
+    for (t = 0; t < GS_MAXTOPICS; t++) {
+        unsigned m;
+        int sz;
+        if (!g->topic[t].used || !g->topic[t].subscribed) continue;
+        sz = gs_popcount(g->topic[t].mesh);
+        if (sz < g->dlo) gs_graft_to(g, t, gs_pick(g, gs_graftable(g, t), g->d - sz));
+        else if (sz > g->dhi) gs_prune_from(g, t, gs_pick(g, g->topic[t].mesh, sz - g->d));
+        /* gossip: IHAVE for the ids of the last GS_GOSSIP windows to GS_DLAZY peers outside the mesh */
+        {
+            unsigned char ids[64][GS_IDMAX]; int idl[64], n = 0;
+            for (j = 0; j < GS_MCACHE && n < 28; j++)
+                if (g->mc[j].raw && g->mc[j].topic == t && g->hb - g->mc[j].born < GS_GOSSIP) { memcpy(ids[n], g->mc[j].id, (size_t)g->mc[j].idl); idl[n] = g->mc[j].idl; n++; }
+            if (n > 0) {
+                m = gs_pick(g, g->topic[t].psub & ~g->topic[t].mesh, g->dlazy);
+                for (i = 0; i < GS_MAXPEERS; i++) if (m & (1u << i)) { gs_ctl c; c.n = 0; gs_ctl_ihave(&c, g->topic[t].name, &ids[0][0], idl, n); gs_flush_ctl(&g->peer[i], &c); }
+            }
+        }
+    }
+    for (j = 0; j < GS_MCACHE; j++) if (g->mc[j].raw && g->hb - g->mc[j].born >= GS_HIST) { free(g->mc[j].raw); g->mc[j].raw = 0; }
+    (void)now;
+}
+
+/* ---------- receiving ---------- */
+static void gs_deliver(gs_t *g, int t, const gs_msg_t *m) {
+    gs_dv_t *d;
+    int slot;
+    if (g->dv_n >= GS_DELIV) { free(g->dv[g->dv_head].data); g->dv_head = (g->dv_head + 1) % GS_DELIV; g->dv_n--; }
+    slot = (g->dv_head + g->dv_n) % GS_DELIV;
+    d = &g->dv[slot];
+    d->data = (unsigned char *)malloc((size_t)(m->datan + 1));
+    if (!d->data) return;
+    if (m->datan) memcpy(d->data, m->data, (size_t)m->datan);
+    d->n = m->datan; d->topic = t; memcpy(d->from, m->from, 38);
+    g->dv_n++;
+}
+
+static void gs_on_message(gs_peer_t *p, const unsigned char *raw, long n) {
+    gs_t *g = p->g;
+    gs_msg_t m;
+    unsigned char id[GS_IDMAX];
+    int t, i, idl;
+    g->n_in++;
+    if (gs_msg_dec(raw, n, &m) < 0 || gs_msg_check(&m) < 0) { g->n_bad++; return; }
+    memcpy(id, m.from, 38); memcpy(id + 38, m.seqno, 8); idl = 46;
+    if (gs_seen_has(g, id, idl)) { g->n_dup++; return; }
+    gs_seen_add(g, id, idl);
+    t = gs_topic_find(g, m.topic, 0);
+    if (t < 0 || !g->topic[t].subscribed) return;
+    if (memcmp(m.from, g->id, 38) == 0) return;
+    if (g->validate && g->validate(m.topic, m.from, m.data ? m.data : (const unsigned char *)"", m.datan, g->vctx) < 0) { g->n_bad++; return; }
+    gs_deliver(g, t, &m);
+    gs_mc_add(g, id, idl, t, raw, n);
+    for (i = 0; i < GS_MAXPEERS; i++) {
+        gs_peer_t *q = &g->peer[i]; int skip = 0, k;
+        if (!(g->topic[t].mesh & (1u << i)) || !q->used || q->bad || i == p->idx || memcmp(q->id, m.from, 38) == 0) continue;
+        for (k = 0; k < q->dwn && k < GS_DW; k++) if (q->dwl[k] == idl && memcmp(q->dw[k], id, (size_t)idl) == 0) { skip = 1; break; }
+        if (skip) continue;
+        gs_send_msg(q, raw, n); g->n_fwd++;
+    }
+}
+
+static void gs_on_control(gs_peer_t *p, const unsigned char *b, long n) {
+    gs_t *g = p->g;
+    int f, w; unsigned long long v; const unsigned char *q; long len, u;
+    gs_ctl reply; reply.n = 0;
+    unsigned char want[8][GS_IDMAX]; int wantl[8], nwant = 0;
+    while ((u = pb_next(b, n, &f, &w, &v, &q, &len)) > 0) {
+        b += u; n -= u;
+        if (w != 2) continue;
+        if (f == 1) {                                      /* IHAVE{topicID=1, messageIDs=2} */
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len; char tp[GS_TOPICLEN]; int has = 0, t = -1;
+            const unsigned char *idp[32]; long idn[32]; int ni = 0, k;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 2 && l2 < GS_TOPICLEN) { memcpy(tp, q2, (size_t)l2); tp[l2] = 0; has = 1; }
+                else if (f2 == 2 && w2 == 2 && ni < 32) { idp[ni] = q2; idn[ni] = l2; ni++; }
+            }
+            if (has) t = gs_topic_find(g, tp, 0);
+            if (t < 0 || !g->topic[t].subscribed) continue;
+            for (k = 0; k < ni && nwant < 8; k++) {
+                if (idn[k] <= 0 || idn[k] > GS_IDMAX || gs_seen_has(g, idp[k], (int)idn[k]) || gs_want_has(g, idp[k], (int)idn[k])) continue;
+                memcpy(want[nwant], idp[k], (size_t)idn[k]); wantl[nwant] = (int)idn[k]; nwant++;
+                gs_want_add(g, idp[k], (int)idn[k]);
+            }
+        } else if (f == 2) {                               /* IWANT{messageIDs=1} */
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len; int cnt = 0;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 2 && l2 > 0 && l2 <= GS_IDMAX && cnt < 64) {
+                    gs_mc_t *e = gs_mc_find(g, q2, (int)l2);
+                    cnt++;
+                    if (e) gs_send_msg(p, e->raw, e->rawl);
+                }
+            }
+        } else if (f == 3) {                               /* GRAFT{topicID=1} */
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len; char tp[GS_TOPICLEN]; int has = 0, t;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) { r += u2; lf -= u2; if (f2 == 1 && w2 == 2 && l2 < GS_TOPICLEN) { memcpy(tp, q2, (size_t)l2); tp[l2] = 0; has = 1; } }
+            if (!has) continue;
+            t = gs_topic_find(g, tp, 0);
+            if (t < 0 || !g->topic[t].subscribed || p->backoff[t] > gs_now() || gs_popcount(g->topic[t].mesh) >= g->dhi) {
+                gs_ctl_prune(&reply, tp);
+                if (t >= 0) p->backoff[t] = gs_now() + GS_BACKOFF_MS;
+            } else g->topic[t].mesh |= 1u << p->idx;
+        } else if (f == 4) {                               /* PRUNE{topicID=1, peers=2, backoff=3}: peers are ignored */
+            int f2, w2; unsigned long long v2, bo = GS_BACKOFF_MS / 1000; const unsigned char *q2, *r = q; long l2, u2, lf = len; char tp[GS_TOPICLEN]; int has = 0, t;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 2 && l2 < GS_TOPICLEN) { memcpy(tp, q2, (size_t)l2); tp[l2] = 0; has = 1; }
+                else if (f2 == 3 && w2 == 0) bo = v2;
+            }
+            if (!has) continue;
+            t = gs_topic_find(g, tp, 0);
+            if (t >= 0) { g->topic[t].mesh &= ~(1u << p->idx); p->backoff[t] = gs_now() + (long)(bo > 3600 ? 3600 : bo) * 1000; }
+        } else if (f == 5) {                               /* IDONTWANT{messageIDs=1} */
+            int f2, w2; unsigned long long v2; const unsigned char *q2, *r = q; long l2, u2, lf = len;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 2 && l2 > 0 && l2 <= GS_IDMAX) { int s = p->dwn % GS_DW; memcpy(p->dw[s], q2, (size_t)l2); p->dwl[s] = (int)l2; p->dwn++; }
+            }
+        }
+    }
+    if (nwant > 0) {                                       /* one IWANT for everything new */
+        unsigned char t[1200]; gs_buf a, o; int i;
+        a.b = t; a.n = 0; a.cap = sizeof t; a.err = 0;
+        for (i = 0; i < nwant; i++) gs_bfield(&a, 1, want[i], wantl[i]);
+        o.b = reply.b + reply.n; o.n = 0; o.cap = (long)sizeof reply.b - reply.n; o.err = 0; gs_bfield(&o, 2, t, a.n);
+        if (!a.err && !o.err) reply.n += o.n;
+    }
+    gs_flush_ctl(p, &reply);
+}
+
+/* RPC{subscriptions=1, publish=2, control=3} */
+static void gs_on_rpc(gs_peer_t *p, const unsigned char *b, long n) {
+    gs_t *g = p->g;
+    int f, w; unsigned long long v; const unsigned char *q; long len, u;
+    while ((u = pb_next(b, n, &f, &w, &v, &q, &len)) > 0) {
+        b += u; n -= u;
+        if (w != 2) continue;
+        if (f == 1) {                                      /* SubOpts{subscribe=1, topicid=2} */
+            int f2, w2; unsigned long long v2, sub = 0; const unsigned char *q2, *r = q; long l2, u2, lf = len; char tp[GS_TOPICLEN]; int has = 0, t;
+            while ((u2 = pb_next(r, lf, &f2, &w2, &v2, &q2, &l2)) > 0) {
+                r += u2; lf -= u2;
+                if (f2 == 1 && w2 == 0) sub = v2;
+                else if (f2 == 2 && w2 == 2 && l2 < GS_TOPICLEN) { memcpy(tp, q2, (size_t)l2); tp[l2] = 0; has = 1; }
+            }
+            if (!has) continue;
+            t = gs_topic_find(g, tp, sub ? 1 : 0);
+            if (t < 0) continue;
+            if (sub) {
+                g->topic[t].psub |= 1u << p->idx;
+            } else {
+                g->topic[t].psub &= ~(1u << p->idx); g->topic[t].mesh &= ~(1u << p->idx); gs_topic_gc(g, t);
+            }
+        } else if (f == 2) gs_on_message(p, q, len);
+        else if (f == 3) gs_on_control(p, q, len);
+    }
+}
+
+static int gs_on_stream(lph_conn_t *c, int sid, void *ctx) {
+    gs_peer_t *p = (gs_peer_t *)ctx;
+    const unsigned char *b; long n = lph_peek(c, sid, &b);
+    unsigned long long len; int k;
+    if (n <= 0) return 0;
+    k = mf_uv_get(b, n, &len);
+    if (k < 0) { if (n >= 10) { p->bad = 1; lph_skip(c, sid, n); } return 0; }
+    if (len > GS_MAXRPC) { p->bad = 1; lph_skip(c, sid, n); return 0; }
+    if (n - k < (long)len) return 0;
+    gs_on_rpc(p, b + k, (long)len);
+    lph_skip(c, sid, k + (long)len);
+    return 1;
+}
+
+/* ---------- application interface ---------- */
+/* a signed Message for `topic`, as sent on the wire; id46 receives its message id (from || seqno). Length or -errno */
+long gs_sign_message(gs_t *g, const char *topic, const unsigned char *data, long n, unsigned char *out, long cap, unsigned char id46[46]) {
+    static unsigned char tmp[GS_MAXDATA + 512];                 /* single-threaded */
+    unsigned char seq[8], sig[64];
+    long pl, tn;
+    int i;
+    if (n < 0 || n > GS_MAXDATA) return -EMSGSIZE;
+    g->seqno++;
+    for (i = 0; i < 8; i++) seq[i] = (unsigned char)(g->seqno >> (8 * (7 - i)));
+    pl = (long)strlen(GS_SIGPFX);
+    memcpy(tmp, GS_SIGPFX, (size_t)pl);
+    tn = gs_msg_enc(g->id, data, n, seq, topic, 0, tmp + pl, (long)sizeof tmp - pl);
+    if (tn < 0) return tn;
+    cs_ed25519_sign(g->seed, tmp, pl + tn, sig);
+    memcpy(id46, g->id, 38); memcpy(id46 + 38, seq, 8);
+    return gs_msg_enc(g->id, data, n, seq, topic, sig, out, cap);
+}
+
+/* StrictSign check of one wire Message: 0, or -EBADMSG (missing field, foreign key type, bad signature) */
+int gs_verify_message(const unsigned char *raw, long n) {
+    gs_msg_t m;
+    if (gs_msg_dec(raw, n, &m) < 0) return -EBADMSG;
+    return gs_msg_check(&m);
+}
+
+int gs_publish(gs_t *g, const char *topic, const unsigned char *data, long n) {
+    static unsigned char raw[GS_MAXDATA + 512];
+    unsigned char id[46];
+    long rl; int i, t, sent = 0;
+    rl = gs_sign_message(g, topic, data, n, raw, (long)sizeof raw, id);
+    if (rl < 0) return (int)rl;
+    gs_seen_add(g, id, 46);
+    t = gs_topic_find(g, topic, 0);
+    if (t < 0) return 0;
+    gs_mc_add(g, id, 46, t, raw, rl);
+    {
+        unsigned to = g->topic[t].psub;
+        if (!g->flood) to = g->topic[t].subscribed ? g->topic[t].mesh : gs_pick(g, to, g->d);
+        for (i = 0; i < GS_MAXPEERS; i++) if ((to & (1u << i)) && g->peer[i].used && !g->peer[i].bad) { gs_send_msg(&g->peer[i], raw, rl); sent++; }
+    }
+    g->n_pub++;
+    return 0;
+}
+
+int gs_next(gs_t *g, char *topic, int tcap, unsigned char from38[38], unsigned char *data, long dcap, long *dlen) {
+    gs_dv_t *d;
+    if (g->dv_n == 0) return 0;
+    d = &g->dv[g->dv_head];
+    if (d->n > dcap) return -ERANGE;
+    if (topic) { strncpy(topic, g->topic[d->topic].name, (size_t)tcap - 1); topic[tcap - 1] = 0; }
+    if (from38) memcpy(from38, d->from, 38);
+    if (d->n) memcpy(data, d->data, (size_t)d->n);
+    *dlen = d->n;
+    free(d->data); d->data = 0;
+    g->dv_head = (g->dv_head + 1) % GS_DELIV; g->dv_n--;
+    return 1;
+}
+
+/* d, dlo, dhi, dlazy: mesh degree and its bounds, gossip fan-out; flood: publish to every subscriber (1) or to the mesh only (0); hb_ms: heartbeat period */
+void gs_set_params(gs_t *g, int d, int dlo, int dhi, int dlazy, int flood, long hb_ms) {
+    g->d = d; g->dlo = dlo; g->dhi = dhi; g->dlazy = dlazy; g->flood = flood; g->hb_ms = hb_ms > 0 ? hb_ms : GS_HB_MS; g->next_hb = gs_now() + g->hb_ms;
+}
+
+void gs_set_validator(gs_t *g, gs_validate_fn fn, void *ctx) { g->validate = fn; g->vctx = ctx; }
+
+int gs_peers(const gs_t *g) { int i, n = 0; for (i = 0; i < GS_MAXPEERS; i++) if (g->peer[i].used) n++; return n; }
+int gs_mesh_size(gs_t *g, const char *topic) { int t = gs_topic_find(g, topic, 0); return t < 0 ? 0 : gs_popcount(g->topic[t].mesh); }
+int gs_topic_peers(gs_t *g, const char *topic) { int t = gs_topic_find(g, topic, 0); return t < 0 ? 0 : gs_popcount(g->topic[t].psub); }
+long gs_stat(const gs_t *g, int which) { return which == 0 ? g->n_in : which == 1 ? g->n_dup : which == 2 ? g->n_bad : which == 3 ? g->n_fwd : g->n_pub; }
+
+int gs_poll(gs_t *g, long ms) {
+    sy_deadline_t d = sy_deadline_in(ms);
+    for (;;) {
+        lph_conn_t *cs[GS_MAXPEERS]; int map[GS_MAXPEERS], n = 0, i, k;
+        long left, until;
+        for (i = 0; i < GS_MAXPEERS; i++) if (g->peer[i].used && !g->peer[i].bad) { cs[n] = g->peer[i].c; map[n] = i; n++; }
+        until = g->next_hb - gs_now();
+        if (until < 0) until = 0;
+        left = sy_deadline_left(&d);
+        if (left < 0) left = 0;
+        k = left < until ? (int)left : (int)until;
+        if (n > 0) {
+            int w = lph_wait_any(cs, n, k);
+            if (w >= 0) {
+                int rc = lph_serve(cs[w], 5);
+                if (rc != 0) g->peer[map[w]].bad = 1;
+            }
+        } else if (k > 0) sy_sleep_ms(k);
+        if (gs_now() >= g->next_hb) { gs_heartbeat(g); g->next_hb = gs_now() + g->hb_ms; }
+        if (sy_deadline_left(&d) <= 0) break;
+    }
+    { int i2; for (i2 = 0; i2 < GS_MAXPEERS; i2++) if (g->peer[i2].used && g->peer[i2].bad) gs_drop(g, i2); }
+    return gs_peers(g);
+}
+
+void gs_free(gs_t *g) {
+    int i;
+    if (!g) return;
+    for (i = 0; i < GS_MAXPEERS; i++) gs_drop(g, i);
+    for (i = 0; i < GS_MCACHE; i++) free(g->mc[i].raw);
+    for (i = 0; i < GS_DELIV; i++) free(g->dv[i].data);
+    free(g);
+}
