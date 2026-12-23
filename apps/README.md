@@ -34,6 +34,13 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | [cxkv](cxkv/README.md) | Command line for the `pkgs/kv` key-value store |
 | [cxvault](cxvault/README.md) | File encryption in the age v1 format |
 
+## Developer tools
+
+| App | What it is |
+| --- | --- |
+| [cxdis](cxdis/README.md) | Disassembler for x86_64 and arm64 (ELF, Mach-O, PE, raw) |
+| [cxas](cxas/README.md) | Assembler for x86_64 and arm64: text lines in, listing or raw bytes out |
+
 ## Virtual machines and containers
 
 | App | What it is |
@@ -70,7 +77,7 @@ Written from the text of IEEE Std 1003.1-2024. Each can be installed under the s
 | --- | --- |
 | [wasm2cx](wasm2cx/README.md) | Translates a WebAssembly binary into a `.cx` module |
 | [ujs](ujs/README.md) | Standalone research project: a language that compiles to WebAssembly (docs in Chinese) |
-| [cxbun](cxbun/README.md) | Parts of Bun rewritten in cx and kept in step with upstream; first part: semver. What it shows about cx is in `cxbun/FINDINGS.md` |
+| [cxbun](cxbun/README.md) | Parts of Bun rewritten in cx and kept in step with upstream; parts so far: semver, glob matching, glob directory scan, node:path, which. What it shows about cx is in `cxbun/FINDINGS.md` |
 
 ## Moved out of apps/
 
