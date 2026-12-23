@@ -19,6 +19,8 @@ ratios, not as exact figures.
 | F4 | No 128-bit integer on either backend | refused |
 | F5 | A test in `tests/` cannot import the module beside the app's `main`; a local `cxroot.tsv` hides std, and the message points the wrong way | layout |
 | F6 | No generics, no optional values, no slices: the port carries lengths and flags by hand | language |
+| F7 | `__builtin_popcountl`, `__builtin_clzl` and `__builtin_ctzl` work but are slow loops, not one instruction | 23x, 6.5x and 2.4x `gcc -O0` |
+| F8 | `realloc` that grows a block is slow: 4.5 times slower than `malloc` + `memcpy` + `free` written by hand under cx itself | 13x glibc at 4 KB |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -28,8 +30,28 @@ optimization at all. The allocator is not the cause: 6.4 million `realloc`/`free
 
     cx build apps/cxbun/bench-semver.cx -o b && time ./b 100000
 
-Correctness gave no trouble: the port passed all 864 upstream cases on its first run, on both
-backends, and builds for all six targets. `__builtin_mul_overflow`, 64-bit unsigned arithmetic at
+The second part, glob matching (1,500 lines of bit sets, small growable arrays and a long loop
+with many branches), gives the same picture from another side. 800,000 matches, half decided by
+the loop alone and half by a walk over a node program:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun's own matcher (Rust, release) |
+| --- | --- | --- | --- | --- | --- |
+| all | 4.27 s | 4.50 s | 1.62 s | 1.00 s | 0.43 s; 0.09 s with a prepared pattern |
+| loop only | 0.47 s | 0.45 s | 0.19 s | 0.10 s | 0.06 s |
+| walk only | 3.71 s | 3.95 s | 1.36 s | 0.90 s | 0.37 s |
+
+    cx build apps/cxbun/bench-glob.cx -o b && time ./b 100000 [loop|walk]
+
+cx is 2.6 times slower than unoptimized C on this part and 4.3 times slower than optimized C.
+The last column is not a compiler comparison: upstream has shortcuts and a cache that the port
+does not have yet, which is the 2.3x between it and the port under `gcc -O2`. The walk is where
+F7 and F8 below were found: it counts bits for every node it settles, and builds its program in
+arrays that grow.
+
+Correctness gave no trouble in either part: the semver port passed all 864 upstream cases on its
+first run, and the glob port passed all 1,492 upstream cases and agreed with upstream's matcher
+on 2.5 million random cases on its first run, without one fix to the 1,500 lines. Both on both
+backends, and both build for all six targets. `__builtin_mul_overflow`, 64-bit unsigned arithmetic at
 the limit, structs by value, designated initializers and `qsort` callbacks all behaved.
 
 ## F1. Small helpers are not inlined, and calls are expensive
@@ -97,7 +119,9 @@ int main(void) { unsigned __int128 x = 1; x <<= 100; printf("%d\n", (int)(x >> 9
     cx: Tape parser stopped near x = 1; ...            (with --via-tape)
 
 Upstream reads every unsigned number into a `u128` and narrows it afterwards. The port checks for
-overflow by hand before each multiply and add. It matters more in the parts to come: wyhash and
+overflow by hand before each multiply and add. The glob matcher keeps the members of an ASCII
+character class in one `u128` and tests `/` and `\` with one mask; the port has two 64-bit
+halves and a branch on which half. It matters more in the parts to come: wyhash and
 the 64x64 to 128 multiply in the hash maps, and the float printer of the JSON and TOML readers.
 
 ## F5. An app's own module cannot be imported from its tests directory
@@ -133,4 +157,54 @@ Not defects, but the cost of each port, and worth knowing when choosing what cx 
 - Slices: every `&[u8]` became a pointer and a length passed separately, with the lengths
   subtracted by hand at each call (`bsv_tag_parse(in + i, n - i, ...)`). cx checks array bounds,
   but nothing checks these: a wrong length here reads past the text silently.
+- Compile-time tables: upstream fills `IS_PLAIN: [bool; 256]` in a `const` block. C99 has no
+  such thing, so the port fills the table on the first call and tests a flag on every call
+  (and the table is not `const`, so two threads could fill it at once: harmless here, since they
+  write the same bytes, but it is the kind of thing a reader has to stop and check).
+- Const generics: upstream's loop is `run::<const STRICT: bool>`, compiled twice, once with every
+  `if STRICT` folded away. The port passes `strict` at run time and tests it at each of those places.
+- Growable arrays: seven `SmallVec`s of five element types became one untyped `bgl_vec` with
+  `memcpy` in and casts out. Nothing checks that an array is read with the type it was filled with.
 - `cx fmt` does not exist, so layout is by hand.
+
+## F7. Bit-count builtins are loops
+
+```c
+/* apps/cxbun/bench/bits.cx: 100 million rounds */
+s = s + (unsigned long)__builtin_popcountl(x) + (unsigned long)__builtin_ctzl(x | 1UL) + (unsigned long)__builtin_clzl(x | 1UL);
+```
+
+| | cx default | cx `--via-tape` | `gcc -O0` |
+| --- | --- | --- | --- |
+| all three | 7.25 s | 7.32 s | 0.28 s |
+| `__builtin_popcountl` alone | 5.02 s | | 0.22 s |
+| `__builtin_clzl` alone | 1.74 s | | 0.27 s |
+| `__builtin_ctzl` alone | 0.63 s | | 0.26 s |
+
+All three are accepted on both backends, also by 0.5.147, and give right answers. But a popcount
+costs about 50 ns, which is a loop over the bits; `gcc -O0` without any `-m` flag calls a table
+routine for popcount and uses `bsf`/`bsr` for the other two. Every bit-set algorithm pays this:
+the glob walk, and later the hash maps (group probing), the UTF-8 fast paths and the bundler's
+bit sets. x86_64 has `popcnt`/`tzcnt`/`lzcnt` (and `bsf`/`bsr` everywhere), arm64 has `clz`,
+`rbit` and `cnt`; where the instruction may be missing, the table method is still 20 times faster
+than what is there now.
+
+## F8. Growing a block with realloc
+
+```c
+/* apps/cxbun/bench/grow.cx: malloc(64), then double up to TOP items of 8 bytes, 5 million times */
+```
+
+| TOP (final size) | cx `realloc` | cx `malloc` + `memcpy` + `free` | cx `malloc` + `free`, no copy | glibc `realloc` |
+| --- | --- | --- | --- | --- |
+| 64 (512 bytes) | 0.98 s | 0.48 s | 0.40 s | 0.26 s |
+| 512 (4 KB) | 5.67 s | 1.25 s | 0.80 s | 0.43 s |
+
+    ./grow 5000000 512 0     # realloc;  ... 512 2 does the same by hand
+
+`malloc`, `free` and `memcpy` are fine (1.5 to 2 times glibc; a 2 KB `memcpy` takes 28 ns).
+`realloc` is not: growing to 4 KB in six steps costs 4.5 times more than allocating a new block,
+copying the old one into it and freeing it, written out by hand under cx itself, and 13 times
+more than glibc. So the time is not the copy; something in `realloc` itself gets slow as the
+block grows. Every growable array in every
+port goes through this call. This is in the libc that cx ships (base), so it goes to cc.
