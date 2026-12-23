@@ -78,7 +78,9 @@ Kernels go to the device on Metal and Direct3D 12. A context that landed on Vulk
 the CPU for now (`gg_kern_on_device` says which): the SPIR-V writer covers only the one-buffer
 formulas of `gpu.spv` so far. Integer results are the same bit for bit on every backend; float
 results are computed with the device's own single-precision arithmetic (Metal's fast-math is
-turned off for kernels) and the check allows a relative 1e-5.
+turned off for kernels) and the check allows a relative 1e-5. One difference is allowed and
+counted by the check: a device may treat a float below the smallest normal magnitude as zero
+(Direct3D requires it), where the CPU keeps it.
 
 Results are 0 or `-errno`; `gv_open` returns `-ENOENT` when the machine has no Vulkan library and
 `-ENODEV` when it has no usable device, so a caller can fall back to `sp_eval_u32` on the CPU.
