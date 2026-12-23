@@ -12,6 +12,7 @@ linked in: the system library is loaded at run time and the shader is written by
 | `gpu.mtl` | macOS: loads Metal and the Objective-C runtime, lets Metal compile the text, and runs the kernel with the same submit, poll or wait, finish calls (`gm_*`) |
 | `gpu.hlsl` | writes the same formula as HLSL source text |
 | `gpu.d3d` | Windows: loads Direct3D 12 and the system's shader compiler, picks an adapter (hardware first, the software adapter WARP otherwise), and runs the shader with the same calls (`gd_*`) |
+| `gpu.gpu` | one set of calls over the three backends: finds a device (Metal, then Direct3D 12, then Vulkan), and runs on the CPU when there is none. Software devices are not taken unless asked for (`GG_ANY_DEVICE`) |
 
 ```c
 #pragma cx use gpu.spv
@@ -30,6 +31,21 @@ if (gv_open(&c) == 0) {
     gv_finish(&c, &j, data, nbytes);
     gv_close(&c);
 }
+```
+
+The same through the common calls, which choose the backend and fall back to the CPU:
+
+```c
+#pragma cx use gpu.spv
+#pragma cx use gpu.gpu
+
+gg_ctx c;
+gg_job j;
+gg_open(&c, 0);                   /* never fails for lack of a device */
+gg_submit(&c, p, 3, data, n, &j);
+gg_finish(&c, &j, data);
+printf("%s on %s\n", gg_backend_name(&c), gg_name(&c));   /* "metal on Apple M4 Pro", "cpu on cpu" */
+gg_close(&c);
 ```
 
 Results are 0 or `-errno`; `gv_open` returns `-ENOENT` when the machine has no Vulkan library and
@@ -67,5 +83,7 @@ repeats part 2 on the Metal device and checks that a shader that does not compil
 Metal's message, or prints `CHECK_GPU SKIP metal`. `--need-device` fails unless part 2, 4 or 6
 ran on a device. Part 5 (the HLSL writer) runs everywhere; part 6 repeats part 4 through
 Direct3D 12 and prints `CHECK_GPU d3d12 name=... software=0|1`, or `CHECK_GPU SKIP d3d12`.
+Part 7 runs the common calls three times (forced to the CPU, the default search, software
+devices allowed) and prints `CHECK_GPU front <label> backend=... software=... name=...`.
 `--emit FILE` writes a module for `spirv-val`. To get a device on a Linux machine without a GPU,
 install Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu).
