@@ -20,6 +20,7 @@ missing something. Those findings are the result of this app and are kept in
 | dotenv (`bun/dotenv.cx`) | `src/dotenv/env_loader.rs`, the `.env` files and `util.parseEnv` | 75 of 75 cases taken from Bun's env tests pass on both backends (the files a test writes, the variables it starts Bun with, and what its program prints), and 60,000 random env files and 9,300 random directories of env files give the same variables as Bun 1.5.0 itself. The parser, the expansion of `$NAME`, `${NAME}` and `${NAME:-default}`, the default files of the three modes, `--env-file`, and the rule that FOO and foo are one variable on Windows (as an option on every system). Not ported: what Bun then does with the variables (proxy and colour settings), and which file a value came from. |
 | JSON (`bun/json.cx`) | `src/parsers/json.rs`, `json_index.rs`, `json_stage2.rs`: the reader behind `Bun.JSONC.parse`, `.json` files, `package.json`, `tsconfig.json` and quoted values in `.npmrc` | 330 of 330 cases taken from Bun's JSONC tests (with the JSONTestSuite corpus) pass on both backends. 220,000 random documents give the same value or the same error message as `Bun.JSONC.parse` of Bun 1.5.0, and 7,500 more, read as plain JSON, the same warnings and errors at the same line and column as `bun build`. Both of upstream's passes are there, every JavaScript spelling it accepts, and the options for comments, trailing commas and duplicate-key warnings. Nesting stops at 500 levels where upstream asks the stack (FINDINGS.md, F16). Not ported: TOML, YAML, XML, the indentation guess and the value-location helpers |
 | JSON5 (`bun/json5.cx`, `bun/idtab.cx`) | `src/parsers/json5.rs`, the reader behind `Bun.JSON5.parse` and `.json5` files, with the identifier tables of `src/bun_core/string/identifier.rs` | 446 of 446 cases taken from Bun's JSON5 tests (with the json5-tests suite) pass on both backends. 320,000 random documents give the same value or the same error message as `Bun.JSON5.parse` of Bun 1.5.0, and every code point from U+0080 up is accepted or refused as the first and as a later character of a key exactly as Bun does. Keys without quotes in any script and with `\uXXXX` escapes, both quotes, line continuations, lone halves of surrogate pairs, signs, hex of any length, `Infinity`, `NaN`, the Unicode white space. Nesting stops at 500 levels where upstream asks the stack (FINDINGS.md, F16). Not ported: the token stream for editing a document, and `Bun.JSON5.stringify` |
+| TOML (`bun/toml.cx`) | `src/parsers/toml.rs`, the reader behind `Bun.TOML.parse`, `.toml` files and `bunfig.toml` (TOML 1.1) | 754 of 754 cases taken from Bun's TOML tests (with the toml-test conformance suite: all 217 valid and 491 invalid documents) pass on both backends. 520,000 random documents give the same value or the same error message as `Bun.TOML.parse` of Bun 1.5.0, dates and times as Temporal prints them. Tables, arrays of tables, dotted keys and inline tables with every rule about defining a thing twice; the four kinds of string; integers in four bases with the limits JavaScript sets; the four kinds of date and time. Nesting stops at 500 levels (Bun asks its stack). The token stream and `Bun.TOML.stringify` are not ported |
 | ini (`bun/ini.cx`) | the `Parser` of `src/ini/lib.rs`, which reads `.npmrc` | 58 of 58 cases taken from Bun's ini tests pass on both backends, each with the variables its test sets. Sections with dotted names, `key[]` arrays, quoted texts read with the JSON reader, comments, escapes, and `${NAME}` / `${NAME?}` from the dotenv map. The released Bun has no door to this parser, so there is no comparison on random input for this part: beyond Bun's own cases the check has only cases written from reading the source. Not ported: what an `.npmrc` means once read (registries, credentials, install options) |
 
 ```sh
@@ -42,6 +43,7 @@ cx build apps/cxbun/cxbun.cx -o cxbun
 ./cxbun json parse tsconfig.json             # one line of JSON; comments and trailing commas are read
 ./cxbun json parse package.json --strict     # plain JSON; an error says its line:column
 ./cxbun json5 parse config.json5             # one line; NaN, Infinity and -0 stay those words
+./cxbun toml parse bunfig.toml               # one line; a date is Instant(1979-05-27T07:32:00Z)
 ./cxbun ini parse .npmrc                     # one line of JSON; ${NAME} is replaced from the environment
 cx run apps/cxbun/tests/check-cxbun.cx       # from the repository root: CHECK_CXBUN failed=0
 ```
@@ -59,7 +61,7 @@ The parts that never run JavaScript are in reach, and they are a large share of 
 order goes from small to large, and each step is chosen for what it makes cx do:
 
 1. `glob` (the matcher and the directory walk are done), `node_path` and `which` (done), then `dotenv` and `ini` (done): text and paths, POSIX and Windows rules side by side.
-2. `parsers` (JSON is done, since `ini` reads quoted values with it, and JSON5; then TOML, YAML, XML): number reading and printing, Unicode.
+2. `parsers` (JSON is done, since `ini` reads quoted values with it, JSON5 and TOML; then YAML, XML): number reading and printing, Unicode.
 3. `text_diff`, `shell_parser`, `sourcemap`, `md`, `css`: larger parsers with their own test suites.
 4. `archive` (zip, tar) on top of the compression packages already in `pkgs/`.
 5. `transpiler` (TypeScript and JSX to JavaScript): the largest part that needs no engine; arenas,
@@ -103,6 +105,14 @@ from bytes are left out. The JSON5 extractor reads `json5-test-suite.test.ts` an
 and a value written out, the `const parsed = JSON5.parse(input)` form with its expectation,
 and `expect(() => JSON5.parse(...)).toThrow(...)` with its message; 446 rows from the 491 lines that call it
 at this pin. Texts built with `${}` or a helper, and the stringify tests, are left out.
+The TOML extractor reads `toml-test-suite.test.ts` and `toml.test.ts` of `test/js/bun/toml`:
+the suite's `input` and `expected` pairs (a date there is `dt("kind", "text")`), its
+`try { TOML.parse(input) }` blocks with the message each expects, the nine documents given
+as base64 because they are not UTF-8, and from the hand-written file the assertions that are
+written out (`expect(TOML.parse(...)).toEqual(...)`, `syntaxError(...).message`, one key of
+a result); 754 rows at this pin, all 708 cases of the suite among them. A name declared with
+`let` is never followed, since the text behind it can change. The stringify tests and the
+ones that look at Temporal objects by their methods are left out.
 `tools/extract-id-tables.cx /tmp/bun apps/cxbun/bun/idtab.cx` writes the identifier tables
 again from upstream's (658 ranges that may start an identifier, 766 that may continue one).
 
@@ -115,7 +125,7 @@ When a ported part has changed upstream:
    (`extract-glob-vectors.cx` and `extract-glob-scan-vectors.cx` for glob, `extract-path-vectors.cx` for node:path,
    `extract-dotenv-vectors.cx` for dotenv, `extract-json-vectors.cx` for JSON,
    `extract-ini-vectors.cx` for ini, `extract-json5-vectors.cx` and `extract-id-tables.cx`
-   for JSON5).
+   for JSON5, `extract-toml-vectors.cx` for TOML).
    A marker that no longer finds its table is an error: upstream restructured the test, and the
    marker list in the tool needs a look.
 3. `cx run apps/cxbun/tests/check-cxbun.cx` on both backends. A vector that fails is either a change
@@ -231,6 +241,24 @@ same 136,915 and 140,043 are accepted as by Bun. `tests/vectors/json5-compare.tx
 3,191 of the documents and `json5-compare.want.txt` what Bun made of each; the check replays
 them with `cxbun json5 lines`.
 
+The TOML reader's door is `Bun.TOML.parse`, which takes bytes, so the documents need not
+be UTF-8. `tools/gen-toml-cases.cx SEED COUNT` writes them: a few lines each of pairs,
+table headers and array-of-tables headers over keys from a small pool (so that the rules
+about defining a thing twice are met all the time), the four kinds of string with their
+escapes, quote runs and line-ending backslashes, numbers in and just outside every limit,
+dates and times in and just outside the calendar, arrays and inline tables four deep,
+comments; two in ten then damaged, in the middle of a character too. About half the
+documents are valid. A date or time comes back from Bun as a Temporal object, which
+`toml.rs` does not make: it hands JavaScriptCore the text and a kind. So the values are
+compared as text in which a date is the name of its class and what its `toString` prints
+(`Instant(1979-05-27T15:32:00Z)`), and `bto_temporal_text` in the port says what Temporal
+does with the text: an offset is taken to UTC, second 60 becomes 59, seconds are always
+printed and a fraction loses the zeros at its end. At this pin: 520,000 documents, on the
+default backend, on Tape and with the floor compiler; none differed, from the first run on.
+Tables of up to 1,000 keys and nesting of 500 levels were compared separately.
+`tests/vectors/toml-compare.txt` keeps 3,000 of the documents and `toml-compare.want.txt`
+what Bun made of each; the check replays them with `cxbun toml lines`.
+
 The ini reader cannot be compared with Bun itself: its tests reach it through
 `bun:internal-for-testing`, which a released binary does not have. Its 58 vectors are Bun's own
 expectations; the other ini cases in the check (broken UTF-8, a section name of 520 parts,
@@ -243,6 +271,13 @@ Things upstream does that the port keeps, because the aim is the same answers:
   `1,2`, and `'{"a": 1}' = x` the key `[Object object]`. A section over a key that holds a
   string is passed over with all its lines. `${NAME}` stays as written when NAME is not set,
   and an inner `${` wins over the one around it.
+
+- The TOML reader gives upstream's messages to the letter, with the byte it met in quotes
+  or as `(0xHH)`. An integer past 2^53 - 1 is an error and not a rounded number, a bare
+  word where a value stands is answered with `Strings must be quoted: "word"`, a backslash
+  before a 0 byte that ends the text is an "Unterminated escape sequence", and the block
+  numbers that decide whether a dotted key may extend a table are counted as upstream
+  counts them.
 
 - The JSON5 reader makes keys of the words `true`, `false` and `null` (and of `NaN` and
   `Infinity`), refuses a number as a key, reads `-NaN` as NaN, and takes a byte that is not
