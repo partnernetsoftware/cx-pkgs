@@ -18,7 +18,10 @@
  *   sup_send(s, slot, buf, n) / sup_broadcast(s, buf, n)   user messages to workers
  *   sup_info(s, &info)                       counts and totals, for tests and status pages
  *   sup_free(s)                              after on_done (-EBUSY while workers or timers are live)
- *   SIGTERM/SIGINT stop and SIGHUP reload when cfg.signals is set (Unix; polled every 20 ms).
+ *   SIGTERM/SIGINT stop and SIGHUP reload when cfg.signals is set (Unix; sy_aio_signal).
+ * A worker's exit is heard through sy_aio_child, so an idle supervisor wakes for nothing. Where the loop
+ * cannot do that (an error from sy_aio_child or sy_aio_signal) the worker or signal is polled every
+ * 20 ms instead; sup_info_t.polling says whether that is in use.
  * Each event is one log line (cfg.log, default stderr): start, ready, exit with code/signal,
  * restart with its delay, reload begin/done/abort, drain, kill, stop.
  *
@@ -72,6 +75,7 @@ typedef struct {
     int gen, nworkers, starting, ready, draining, backoff;
     long restarts, exits;
     int reloading, stopping, done;
+    int polling;                       /* 1: some worker or signal is polled every 20 ms (the loop could not watch it) */
 } sup_info_t;
 
 typedef struct sup_w {
@@ -79,15 +83,17 @@ typedef struct sup_w {
     int state, slot, gen, pid, fails, tlive, wasstop;
     long long started_ms;
     chan_t *chan;
-    sy_aio_op_t top;
+    sy_aio_op_t top, cop;
+    int clive;                         /* cop: a sy_aio_child watch is pending */
 } sup_w;
 
 struct sup {
     sy_aio_t *L;
     sup_cfg_t cfg;
-    int gen, gen_new, gen_next, reloading, stopping, done, tick_live, rtimer_live, nops;
+    int gen, gen_new, gen_next, reloading, stopping, closing, done, tick_live, rtimer_live, nops;
     long restarts, exits;
-    sy_aio_op_t tick, rtimer;
+    sy_aio_op_t tick, rtimer, sigop[3];
+    int sig_live[3], sig_poll;         /* HUP, TERM, INT; sig_poll: the signals are polled by the tick */
     sup_w w[SUP_REC];
 };
 
@@ -123,12 +129,14 @@ static sup_w *sup_alloc(sup_t *s) {
     int i;
     for (i = 0; i < SUP_REC; i++) {
         sup_w *w = &s->w[i];
-        if (w->state == SUPW_FREE && !w->tlive && !w->chan) return w;
+        if (w->state == SUPW_FREE && !w->tlive && !w->chan && !w->clive) return w;
     }
     return 0;
 }
 
 static void sup_timer_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx);
+static void sup_child_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx);
+static void sup_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx);
 static void sup_chan_msg(chan_t *c, int kind, unsigned id, const void *buf, long n, void *ctx);
 static void sup_chan_close(chan_t *c, int err, void *ctx);
 
@@ -146,6 +154,12 @@ static void sup_kill_reap(int pid) {
     int ex = 0, code = 0, sig = 0;
     (void)sy_signal(pid, 9);
     (void)sy_wait_status(pid, 0, &ex, &code, &sig);
+}
+
+/* the 20 ms poll is only for what the loop cannot watch itself */
+static void sup_need_tick(sup_t *s) {
+    if (s->tick_live || s->done || s->closing) return;
+    if (sy_aio_timer(s->L, &s->tick, SUP_TICK_MS, SUP_TICK_MS, sup_tick, s) == 0) { s->tick_live = 1; s->nops++; }
 }
 
 static int sup_spawn(sup_w *w) {
@@ -191,6 +205,8 @@ static int sup_spawn(sup_w *w) {
     w->pid = ch.pid;
     w->state = SUPW_START;
     w->started_ms = sup_now();
+    if (!sy_env("CX_SUP_NOCHILD") && sy_aio_child(s->L, &w->cop, w->pid, sup_child_cb, w) == 0) { w->clive = 1; s->nops++; }   /* the variable: a test knob that makes the loop's child watch unavailable */
+    else sup_need_tick(s);                 /* this loop cannot watch a child: poll it */
     return 0;
 }
 
@@ -214,9 +230,16 @@ static void sup_check_done(sup_t *s) {
     int i;
     if (!s->stopping || s->done) return;
     for (i = 0; i < SUP_REC; i++) if (s->w[i].state != SUPW_FREE) return;
+    if (!s->closing) {
+        s->closing = 1;
+        if (s->tick_live) (void)sy_aio_cancel(s->L, &s->tick);
+        if (s->rtimer_live) (void)sy_aio_cancel(s->L, &s->rtimer);
+        for (i = 0; i < 3; i++) if (s->sig_live[i]) (void)sy_aio_cancel(s->L, &s->sigop[i]);
+    }
+    /* on_done only when the signal watches are really released: a supervisor made inside on_done must be
+       able to take them, and a release that came after it would put the signals back to their default */
+    for (i = 0; i < 3; i++) if (s->sig_live[i]) return;   /* sup_sig_cb calls us again when the cancel is delivered */
     s->done = 1;
-    if (s->tick_live) (void)sy_aio_cancel(s->L, &s->tick);
-    if (s->rtimer_live) (void)sy_aio_cancel(s->L, &s->rtimer);
     sup_log(s, "stopped");
     if (s->cfg.on_done) s->cfg.on_done(s, s->cfg.ctx);
 }
@@ -351,23 +374,56 @@ static void sup_abort_reload(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) 
     }
 }
 
+static void sup_child_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    sup_w *w = (sup_w *)ctx;
+    sup_t *s = w->s;
+    (void)L; (void)op;
+    w->clive = 0;
+    s->nops--;
+    if (res == -ECANCELED || w->pid <= 0) { sup_check_done(s); return; }
+    /* res is the status as sy_wait gives it: the exit code, or 128 + the signal; -ECHILD: someone else reaped it */
+    if (res < 0) sup_on_exit(w, 255, 0);
+    else sup_on_exit(w, (int)res, (res > 128 && res <= 128 + 64) ? (int)res - 128 : 0);
+}
+
+static void sup_sig_cb(sup_t *s, int idx, long res) {
+    if (res < 0) { s->sig_live[idx] = 0; s->nops--; sup_check_done(s); return; }
+    if (s->stopping) return;
+    if (idx == 0) { sup_log(s, "signal: reload"); (void)sup_reload(s); }
+    else { sup_log(s, "signal: stop"); (void)sup_stop(s); }
+}
+static void sup_sig_hup(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) { (void)L; (void)op; sup_sig_cb((sup_t *)ctx, 0, res); }
+static void sup_sig_term(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) { (void)L; (void)op; sup_sig_cb((sup_t *)ctx, 1, res); }
+static void sup_sig_int(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) { (void)L; (void)op; sup_sig_cb((sup_t *)ctx, 2, res); }
+
 static void sup_tick(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
     sup_t *s = (sup_t *)ctx;
-    int i;
+    int i, need = s->sig_poll;
     (void)L; (void)op;
-    if (res < 0) { s->tick_live = 0; s->nops--; return; }
+    if (res < 0) {   /* cancelled (by us, when nothing needed polling, or by the end): poll again if something does now */
+        s->tick_live = 0; s->nops--;
+        if (!s->closing && !s->done) {
+            int k, again = s->sig_poll && !s->stopping;
+            for (k = 0; k < SUP_REC; k++) if (s->w[k].pid > 0 && !s->w[k].clive) again = 1;
+            if (again) sup_need_tick(s);
+        }
+        sup_check_done(s);
+        return;
+    }
     for (i = 0; i < SUP_REC; i++) {
         sup_w *w = &s->w[i];
         int ex = 0, code = 0, sig = 0, r;
-        if (w->pid <= 0) continue;
+        if (w->pid <= 0 || w->clive) continue;
+        need = 1;
         r = sy_wait_status(w->pid, 1, &ex, &code, &sig);
         if (r > 0) sup_on_exit(w, ex ? code : 128 + sig, sig);
         else if (r == -ECHILD) sup_on_exit(w, 255, 0); /* reaped by someone else: the worker is gone */
     }
-    if (s->cfg.signals && !s->stopping) {
+    if (s->sig_poll && !s->stopping) {
         if (sy_sig_taken(15) > 0 || sy_sig_taken(2) > 0) { sup_log(s, "signal: stop"); sup_stop(s); }
         else if (sy_sig_taken(1) > 0) { sup_log(s, "signal: reload"); (void)sup_reload(s); }
     }
+    if (!need) (void)sy_aio_cancel(s->L, &s->tick);   /* nothing left that needs polling */
 }
 
 /* ---- public ---- */
@@ -388,15 +444,15 @@ int sup_new(sup_t **out, sy_aio_t *L, const sup_cfg_t *cfg) {
     s->gen = 1;
     s->gen_next = 1;
     if (cfg->signals) {
-        (void)sy_sig_watch(15);
-        (void)sy_sig_watch(2);
-        (void)sy_sig_watch(1);
+        static const int num[3] = { 1, 15, 2 };
+        sy_aio_fn fn[3];
+        fn[0] = sup_sig_hup; fn[1] = sup_sig_term; fn[2] = sup_sig_int;
+        for (i = 0; i < 3; i++) {
+            if (sy_aio_signal(L, &s->sigop[i], num[i], fn[i], s) == 0) { s->sig_live[i] = 1; s->nops++; }
+            else { (void)sy_sig_watch(num[i]); s->sig_poll = 1; }   /* not watchable by the loop: poll it */
+        }
+        if (s->sig_poll) sup_need_tick(s);
     }
-    /* the tick comes first: it is what collects workers, so a start that fails half way can still be wound down */
-    rc = sy_aio_timer(L, &s->tick, SUP_TICK_MS, SUP_TICK_MS, sup_tick, s);
-    if (rc < 0) { free(s); return rc; }
-    s->tick_live = 1;
-    s->nops++;
     *out = s;
     for (i = 0; i < cfg->nworkers; i++) {
         rc = sup_start_worker(s, i, 1);
@@ -496,6 +552,7 @@ int sup_info(const sup_t *s, sup_info_t *out) {
     out->reloading = s->reloading;
     out->stopping = s->stopping;
     out->done = s->done;
+    out->polling = s->tick_live;
     for (i = 0; i < SUP_REC; i++) {
         const sup_w *w = &s->w[i];
         if (w->state == SUPW_START) out->starting++;
@@ -518,7 +575,7 @@ int sup_pid(const sup_t *s, int slot) {
 int sup_free(sup_t *s) {
     int i;
     if (!s) return -EINVAL;
-    for (i = 0; i < SUP_REC; i++) if (s->w[i].state != SUPW_FREE || s->w[i].tlive || s->w[i].chan) return -EBUSY;
+    for (i = 0; i < SUP_REC; i++) if (s->w[i].state != SUPW_FREE || s->w[i].tlive || s->w[i].chan || s->w[i].clive) return -EBUSY;
     if (s->nops > 0 || s->tick_live || s->rtimer_live) return -EBUSY;
     free(s);
     return 0;
