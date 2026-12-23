@@ -838,7 +838,9 @@ with `@media` rules (11 MB):
   give the bytes of the gcc build for the 60,000 sheets. Of the first 38 sheets tried
   against Bun, 4 differed: one was upstream behaviour not yet read (the bundler's cut of a
   repeated rule), three were one mistake of the port in the unwrapping of nested rules.
-  After that 260,000 random sheets gave no difference.
+  After that 260,000 random sheets gave no difference. One more mistake was found by hand
+  afterwards, where the generator had not looked: a comment before a condition kept as
+  written was kept with it.
 - No new finding. Two old ones from another side. Upstream derives the equality of two
   media queries (`#[derive(PartialEq)]` over five nested types); here it is 55 lines
   written by hand (`cmq_list_eq` and what it calls), and every new value kind has to be
