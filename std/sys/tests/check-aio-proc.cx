@@ -1,0 +1,290 @@
+#pragma cx use sys.aio
+#pragma cx use sys.proc
+#pragma cx use sys.sig
+#pragma cx use sys.sysinfo
+#pragma cx use sys.time
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.syscall
+
+/* sys.aio wake-up, signal watches and child exit, on the system's own back end and on the
+ * reference back end over sy_poll; both must leave the same trace.
+ * Cases: wake (a sleeping pass returns), signal-count (two arrivals before the pass are one
+ * callback with 2), signal-in-sleep (a signal wakes a pass that sleeps without limit),
+ * signal-busy (a second watch of the same signal is -EBUSY), signal-cancel (last callback
+ * -ECANCELED, then the signal can be watched again), child-exit-code, child-already-gone,
+ * child-not-ours, child-gets-signal (a child started while its signal is watched is ended by
+ * that signal: the watch is a handler, which exec resets), child-cancel.
+ * Windows: the wake case, and a child watch that reports -ENOSYS (sy_wait, sy_spawn and sy_raise
+ * are -ENOSYS there today); child exit on Windows comes with the IOCP back end (job object), and
+ * the expected trace below then becomes the Unix one.
+ */
+
+static char g_tr[2048];
+static int g_n, g_fails, g_usr1;
+
+static void tr(const char *tag, long v) {
+    if (v == -ECANCELED) v = -125;
+    else if (v == -ECHILD) v = -10;
+    else if (v == -EBUSY) v = -16;
+    else if (v == -ENOSYS) v = -38;
+    g_n += snprintf(g_tr + g_n, sizeof g_tr - (size_t)g_n, "%s=%ld;", tag, v);
+}
+
+static void fail(const char *what, int be) {
+    fprintf(stderr, "CHECK_AIO_PROC FAIL %s backend=%d\n", what, be);
+    g_fails += 1;
+}
+
+static void on_tr(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)L; (void)op;
+    tr((const char *)ctx, res);
+}
+
+static void on_wake_post(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)op; (void)res; (void)ctx;
+    sy_aio_wake(L);
+    sy_aio_wake(L);
+}
+
+static void on_sig_once(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    tr((const char *)ctx, res);
+    if (res >= 0) (void)sy_aio_cancel(L, op);
+}
+
+static void on_raise(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)L; (void)op; (void)res; (void)ctx;
+    (void)sy_raise(g_usr1);
+}
+
+typedef struct { int pid, sig; } kill_t;
+
+static void on_kill(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    kill_t *k = (kill_t *)ctx;
+    (void)L; (void)op; (void)res;
+    (void)sy_signal(k->pid, k->sig);
+}
+
+static void unix_cases(sy_aio_t *L, int be) {
+    sy_aio_op_t a, b, c;
+    char *exit7[] = { "sh", "-c", "exit 7", 0 };
+    char *sleeper[] = { "sleep", "30", 0 };
+    kill_t k;
+    long t0;
+    int pid, term = sy_sig_number("SIGTERM");
+    g_usr1 = sy_sig_number("SIGUSR1");
+    if (g_usr1 <= 0 || term <= 0) { fail("signums", be); return; }
+
+    /* signal-count */
+    if (sy_aio_signal(L, &a, g_usr1, on_sig_once, "usr1") != 0) { fail("signal-watch", be); return; }
+    tr("busy", sy_aio_signal(L, &b, g_usr1, on_tr, "x"));
+    (void)sy_raise(g_usr1);
+    (void)sy_raise(g_usr1);
+    tr("pass", sy_aio_step(L, 1000));
+    tr("pass", sy_aio_step(L, 0));          /* the last callback of the cancelled watch */
+    tr("pending", sy_aio_pending(L));
+
+    /* signal-in-sleep: a timer raises the signal 20 ms into a pass that sleeps without limit;
+       the far timer only keeps the pass from having nothing to wait for */
+    if (sy_aio_signal(L, &a, g_usr1, on_sig_once, "usr1b") != 0) { fail("signal-rewatch", be); return; }
+    sy_aio_timer(L, &b, 20, 0, on_raise, 0);
+    sy_aio_timer(L, &c, 60000, 0, on_tr, "far");
+    t0 = sy_now_ms();
+    (void)sy_aio_step(L, -1);               /* the 20 ms timer */
+    (void)sy_aio_step(L, -1);               /* woken by the signal, not by the far timer */
+    if (sy_now_ms() - t0 > 30000) fail("signal-in-sleep", be);
+    (void)sy_aio_step(L, 0);
+    tr("cancel", sy_aio_cancel(L, &c));
+    if (sy_aio_run(L) != 0) fail("signal-drain", be);
+
+    /* child-exit-code */
+    pid = sy_spawn(exit7);
+    if (pid <= 0) { fail("spawn", be); return; }
+    tr("child-submit", sy_aio_child(L, &a, pid, on_tr, "child"));
+    if (sy_aio_run(L) != 0) fail("child-run", be);
+
+    /* child-already-gone: it has ended before it is watched */
+    pid = sy_spawn(exit7);
+    if (pid <= 0) { fail("spawn2", be); return; }
+    sy_sleep_ms(300);
+    sy_aio_child(L, &a, pid, on_tr, "gone");
+    if (sy_aio_run(L) != 0) fail("gone-run", be);
+
+    /* child-gets-signal: SIGTERM is watched here while the child starts; the child still dies
+       of it (128 + 15), and the parent's watch saw nothing */
+    if (sy_aio_signal(L, &b, term, on_tr, "term") != 0) { fail("term-watch", be); return; }
+    pid = sy_spawn(sleeper);
+    if (pid <= 0) { fail("spawn3", be); return; }
+    k.pid = pid; k.sig = term;
+    sy_aio_child(L, &a, pid, on_tr, "killed");
+    sy_aio_timer(L, &c, 100, 0, on_kill, &k);
+    t0 = sy_now_ms();
+    if (sy_aio_run(L) != 0 || sy_now_ms() - t0 > 20000) fail("child-gets-signal", be);
+    tr("cancel", sy_aio_cancel(L, &b));
+    tr("pass", sy_aio_step(L, 0));
+
+    /* child-cancel: the watch is cancelled, the child is then ended and reaped by hand */
+    pid = sy_spawn(sleeper);
+    if (pid <= 0) { fail("spawn4", be); return; }
+    sy_aio_child(L, &a, pid, on_tr, "cc");
+    tr("pass", sy_aio_step(L, 0));
+    tr("cancel", sy_aio_cancel(L, &a));
+    if (sy_aio_run(L) != 0) fail("child-cancel", be);
+    tr("reaped", sy_kill(pid) >= 0);
+}
+
+static void run_backend(int be) {
+    sy_aio_t *L = 0;
+    sy_aio_op_t a;
+    long t0, r;
+    g_n = 0;
+    g_tr[0] = 0;
+    if (sy_aio_new(&L, be) != 0) { fail("new", be); return; }
+
+    /* wake: asked for twice from a callback; the next pass, which would sleep 20 s, returns */
+    sy_aio_post(L, &a, on_wake_post, 0);
+    tr("pass", sy_aio_step(L, 0));
+    t0 = sy_now_ms();
+    r = sy_aio_step(L, 20000);
+    if (r != 0 || sy_now_ms() - t0 > 10000) fail("wake", be);
+    /* and it was used up: the pass after it sleeps its limit again */
+    t0 = sy_now_ms();
+    r = sy_aio_step(L, 30);
+    if (r != 0 || sy_now_ms() - t0 < 20) fail("wake-used-up", be);
+
+    /* child-not-ours */
+    tr("submit", sy_aio_child(L, &a, 1, on_tr, "init"));
+    if (sy_aio_run(L) != 0) fail("not-ours-run", be);
+
+    if (strcmp(sy_os_name(), "windows") != 0) unix_cases(L, be);
+    if (sy_aio_free(L) != 0) fail("free", be);
+}
+
+/* signal-during-callbacks: a signal that arrives while the callbacks of a pass run (here: raised
+   by the pipe watch's callback, after the pass already looked at signals) must wake the next
+   pass. The loop used to empty its wake-up channel during the callbacks and swallowed it: the
+   next pass slept its whole limit. */
+static int g_lw_sig, g_lw_calls;
+
+static void on_lw_sig(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)L; (void)op; (void)ctx;
+    if (res > 0) g_lw_calls += (int)res;
+}
+
+static void on_lw_pipe(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)L; (void)op; (void)res; (void)ctx;
+    (void)sy_raise(g_lw_sig);
+}
+
+static void lost_wake_case(int be) {
+    sy_aio_t *L = 0;
+    sy_aio_op_t w, sg;
+    int p[2];
+    long t0, dt;
+    if (strcmp(sy_os_name(), "windows") == 0) return;   /* signal handlers run deferred there */
+    g_lw_sig = sy_sig_number("SIGUSR2");
+    g_lw_calls = 0;
+    if (g_lw_sig <= 0 || sy_aio_new(&L, be) != 0 || sy_pipe(p) != 0) { fail("lw-setup", be); return; }
+    if (sy_aio_signal(L, &sg, g_lw_sig, on_lw_sig, 0) != 0) { fail("lw-signal", be); return; }
+    sy_aio_watch(L, &w, p[0], SY_AIO_READ, on_lw_pipe, 0);
+    (void)sy_aio_step(L, 0);             /* both are known to the back end before either is ready, */
+    (void)sy_write(p[1], "x", 1);        /* so the pipe is reported ahead of the wake-up channel */
+    (void)sy_raise(g_lw_sig);
+    (void)sy_aio_step(L, 1000);          /* signal callback (1) and pipe callback, which raises again */
+    t0 = sy_now_ms();
+    (void)sy_aio_step(L, 1500);          /* must return for the second arrival, not after 1500 ms */
+    dt = sy_now_ms() - t0;
+    if (dt > 700 || g_lw_calls != 2) {
+        fprintf(stderr, "CHECK_AIO_PROC FAIL signal-during-callbacks backend=%d waited=%ld ms calls=%d\n", be, dt, g_lw_calls);
+        g_fails += 1;
+    }
+    (void)sy_aio_cancel(L, &sg);
+    (void)sy_aio_step(L, 0);
+    sy_aio_close(L, p[0]);
+    sy_close(p[1]);
+    (void)sy_aio_step(L, 0);
+    if (sy_aio_free(L) != 0) fail("lw-free", be);
+}
+
+/* timer-in-sandbox (Linux): a seccomp filter that does not know epoll_pwait2 answers -EPERM, not
+   -ENOSYS; the loop then has to fall back to epoll_pwait, or no timer ever fires. Runs in a
+   child, because a filter cannot be taken off again. 0 passed, 1 failed, 2 the filter cannot be
+   installed here (some containers), which is not a failure of the loop. */
+#if defined(__linux__)
+#if defined(__aarch64__)
+enum { SB_PRCTL = 167 };
+#else
+enum { SB_PRCTL = 157 };
+#endif
+static void sb_fired(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    (void)L; (void)op;
+    if (res == 0) *(int *)ctx += 1;
+}
+
+static int sandbox_child(void) {
+    /* BPF: load the call number; 441 (epoll_pwait2) -> ERRNO(EPERM); everything else allowed */
+    static unsigned short code[4] = { 0x20, 0x15, 0x06, 0x06 };
+    static unsigned char jt[4] = { 0, 0, 0, 0 }, jf[4] = { 0, 1, 0, 0 };
+    static unsigned int k[4] = { 0, 441, 0x00050001, 0x7fff0000 };
+    struct { unsigned short code; unsigned char jt, jf; unsigned int k; } f[4];
+    struct { unsigned short len; void *filter; } prog;
+    sy_aio_t *L = 0;
+    sy_aio_op_t t;
+    int i, fired = 0;
+    for (i = 0; i < 4; i += 1) { f[i].code = code[i]; f[i].jt = jt[i]; f[i].jf = jf[i]; f[i].k = k[i]; }
+    prog.len = 4;
+    prog.filter = f;
+    if (sy_syscall6(SB_PRCTL, 38, 1, 0, 0, 0) < 0) return 2;             /* PR_SET_NO_NEW_PRIVS */
+    if (sy_syscall6(SB_PRCTL, 22, 2, (long)&prog, 0, 0) < 0) return 2;   /* PR_SET_SECCOMP, SECCOMP_MODE_FILTER */
+    if (sy_syscall6(441, -1, 0, 0, 0, 0) != -EPERM) return 2;            /* the filter is not in force */
+    if (sy_aio_new(&L, SY_AIO_BACKEND_AUTO) != 0) return 1;
+    if (sy_aio_timer(L, &t, 3, 0, sb_fired, &fired) != 0) return 1;
+    if (sy_aio_run(L) != 0 || fired != 1) return 1;
+    if (sy_aio_timer(L, &t, 2, 0, sb_fired, &fired) != 0) return 1;
+    if (sy_aio_run(L) != 0 || fired != 2) return 1;
+    return sy_aio_free(L) == 0 ? 0 : 1;
+}
+
+static int sandbox_case(void) {
+    int pid = sy_fork(), exited = 0, code = -1, sig = 0;
+    if (pid < 0) return 2;
+    if (pid == 0) sy_exit(sandbox_child());
+    if (sy_wait_status(pid, 0, &exited, &code, &sig) != pid) return 1;
+    return exited ? code : 1;
+}
+#else
+static int sandbox_case(void) { return 2; }
+#endif
+
+int main(void) {
+    static char first[2048];
+    const char *want_unix =
+        "pass=1;submit=0;init=-10;busy=-16;usr1=2;pass=1;usr1=-125;pass=1;pending=0;"
+        "usr1b=1;usr1b=-125;cancel=0;far=-125;child-submit=0;child=7;gone=7;killed=143;cancel=0;term=-125;pass=1;"
+        "pass=0;cancel=0;cc=-125;reaped=1;";
+    /* Windows: sy_wait on a pid is -ENOSYS today, and the watch reports exactly that; this line
+       changes to the Unix one when child exit lands there with the IOCP back end */
+    const char *want_win = "pass=1;submit=0;init=-38;";
+    const char *want = strcmp(sy_os_name(), "windows") != 0 ? want_unix : want_win;
+    run_backend(SY_AIO_BACKEND_AUTO);
+    snprintf(first, sizeof first, "%s", g_tr);
+    run_backend(SY_AIO_BACKEND_POLL);
+    if (strcmp(first, g_tr) != 0) {
+        fprintf(stderr, "CHECK_AIO_PROC FAIL differential\n own:  %s\n poll: %s\n", first, g_tr);
+        g_fails += 1;
+    }
+    if (strcmp(first, want) != 0) {
+        fprintf(stderr, "CHECK_AIO_PROC FAIL trace\n got:  %s\n want: %s\n", first, want);
+        g_fails += 1;
+    }
+    {
+        int sb = sandbox_case();
+        if (sb == 1) { fprintf(stderr, "CHECK_AIO_PROC FAIL timer-in-sandbox\n"); g_fails += 1; }
+        printf("CHECK_AIO_PROC timer-in-sandbox=%s\n", sb == 0 ? "pass" : sb == 2 ? "not-run" : "FAIL");
+    }
+    lost_wake_case(SY_AIO_BACKEND_AUTO);
+    lost_wake_case(SY_AIO_BACKEND_POLL);
+    if (g_fails) return 1;
+    puts("CHECK_AIO_PROC PASS");
+    return 0;
+}
