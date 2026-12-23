@@ -64,7 +64,22 @@ typedef struct gg_job {
     const gk_kern *kern;            /* a kernel job */
     gk_args *args;
     int kern_dev;                   /* the kernel job is on the device */
+    int kern_mem;                   /* ... over gg_mem the device uses in place: nothing to copy back */
 } gg_job;
+
+/* Memory for kernel buffers that lives across jobs: `len` 32-bit elements, zeroed. On Metal and
+   Vulkan the device reads and writes it in place, so a job copies nothing in or out; on D3D12
+   it is ordinary memory and each job copies as gg_kern_submit does; on the CPU it is ordinary
+   memory and nothing is copied either. The program must leave it alone while a job that uses
+   it is running. */
+typedef struct gg_mem {
+    int live;
+    int inplace;                    /* 1: the device works on ptr itself */
+    unsigned int len;
+    void *ptr;
+    gm_mem mtl;
+    gv_mem vk;
+} gg_mem;
 
 static void gg_seterr(gg_ctx *c, const char *t) {
     snprintf(c->err, sizeof(c->err), "%s", t ? t : "");
@@ -121,6 +136,13 @@ void gg_close(gg_ctx *c) {
 int gg_backend(const gg_ctx *c) { return (c && c->open) ? c->backend : -EINVAL; }
 int gg_software(const gg_ctx *c) { return (c && c->open) ? c->software : -EINVAL; }
 const char *gg_error(const gg_ctx *c) { return c ? c->err : ""; }
+
+/* the code of the last device call that failed, where the system gives one (D3D12: the HRESULT;
+   after a device removal, the reason for it); else 0 */
+unsigned int gg_code(const gg_ctx *c) {
+    if (!c || !c->open || c->backend != GG_D3D12) return 0;
+    return gd_reason(&c->d3d);
+}
 
 const char *gg_backend_name(const gg_ctx *c) {
     if (!c || !c->open) return "closed";
@@ -338,12 +360,117 @@ int gg_kern_submit(gg_ctx *c, const gk_kern *k, gk_args *g, gg_job *j) {
     return 0;
 }
 
+int gg_mem_new(gg_ctx *c, unsigned int len, gg_mem *m) {
+    int r;
+    if (!c || !c->open || !m || len < 1 || len > 0x10000000U) return -EINVAL;
+    memset(m, 0, sizeof(*m));
+    if (c->backend == GG_METAL) {
+        r = gm_mem_new(&c->mtl, (long)len * 4, &m->mtl);
+        if (r != 0) return r;
+        m->ptr = m->mtl.map;
+        m->inplace = 1;
+    } else if (c->backend == GG_VULKAN) {
+        r = gv_mem_new(&c->vk, (long)len * 4, &m->vk);
+        if (r != 0) return r;
+        m->ptr = m->vk.map;
+        m->inplace = 1;
+    } else {
+        m->ptr = calloc((size_t)len, 4);
+        if (!m->ptr) return -ENOMEM;
+    }
+    m->len = len;
+    m->live = 1;
+    return 0;
+}
+
+void gg_mem_free(gg_ctx *c, gg_mem *m) {
+    if (!c || !m || !m->live) return;
+    if (m->mtl.buf) gm_mem_free(&c->mtl, &m->mtl);
+    else if (m->vk.buf) gv_mem_free(&c->vk, &m->vk);
+    else free(m->ptr);
+    memset(m, 0, sizeof(*m));
+}
+
+/* where the elements are; null for memory that is not live */
+void *gg_mem_ptr(const gg_mem *m) { return m && m->live ? m->ptr : 0; }
+
+/* 1 when the device works on the memory itself, 0 when jobs copy (D3D12) or run on the CPU */
+int gg_mem_inplace(const gg_mem *m) { return m && m->live ? m->inplace : 0; }
+
+static int gg_kern_dev_mem(gg_ctx *c, gg_job *j, const gk_kern *k, gk_args *g, gg_mem *const *mem) {
+    unsigned int block[KS_BLOCK_WORDS];
+    const gm_mem *mm[GK_MAX_BUF];
+    const gv_mem *vm[GK_MAX_BUF];
+    unsigned int *spv;
+    char *t;
+    long n;
+    int r, b;
+    ks_block(g, block);
+    for (b = 0; b < GK_MAX_BUF; b = b + 1) {
+        mm[b] = b < k->nbuf ? &mem[b]->mtl : 0;
+        vm[b] = b < k->nbuf ? &mem[b]->vk : 0;
+    }
+    n = 0;
+    if (c->backend == GG_VULKAN) {
+        spv = (unsigned int *)malloc((size_t)KV_MAX_WORDS * 4);
+        if (!spv) return -ENOMEM;
+        r = kv_spirv(k, spv, KV_MAX_WORDS, &n);
+        if (r == 0) {
+            r = gv_submit_m(&c->vk, spv, n, vm, k->nbuf, block, (long)sizeof(block),
+                            (g->count + GK_LOCAL - 1) / GK_LOCAL, &j->vk);
+            if (r != 0) gg_seterr(c, "Vulkan refused the kernel");
+        }
+        free(spv);
+        return r;
+    }
+    t = (char *)malloc(65536);
+    if (!t) return -ENOMEM;
+    r = ks_msl(k, t, 65536, &n);
+    if (r == 0) {
+        r = gm_submit_m(&c->mtl, t, mm, k->nbuf, block, (long)sizeof(block), GK_MAX_BUF, g->count, &j->mtl);
+        if (r != 0) gg_seterr(c, gm_error(&c->mtl));
+    }
+    free(t);
+    return r;
+}
+
+/* gg_kern_submit with the kernel's buffers given as gg_mem of this context, one per buffer in
+   order. g supplies count and the parameters; its buf and len are filled in from the memory.
+   Finish with gg_kern_finish. The results are then in the memory: read them through
+   gg_mem_ptr. A kernel with no buffer goes through gg_kern_submit. */
+int gg_kern_submit_mem(gg_ctx *c, const gk_kern *k, gk_args *g, gg_mem *const *mem, gg_job *j) {
+    int r, b, inplace;
+    if (!c || !c->open || !k || !g || !mem || !j || k->err || k->depth != 0 || k->n == 0 || k->nbuf < 1 ||
+        g->count == 0) return -EINVAL;
+    inplace = 1;
+    for (b = 0; b < k->nbuf; b = b + 1) {
+        if (!mem[b] || !mem[b]->live) return -EINVAL;
+        if (!mem[b]->inplace) inplace = 0;
+        g->buf[b] = mem[b]->ptr;
+        g->len[b] = mem[b]->len;
+    }
+    if (!inplace || gg_kern_on_device(c) != 1) return gg_kern_submit(c, k, g, j);
+    memset(j, 0, sizeof(*j));
+    c->err[0] = 0;
+    j->kern = k;
+    j->args = g;
+    r = gg_kern_dev_mem(c, j, k, g, mem);
+    if (r != 0) { memset(j, 0, sizeof(*j)); return r; }
+    j->kern_dev = 1;
+    j->kern_mem = 1;
+    j->live = 1;
+    return 0;
+}
+
 int gg_kern_finish(gg_ctx *c, gg_job *j) {
     void *out[GK_MAX_BUF];
     int r, b;
     if (!c || !c->open || !j || !j->live || !j->kern) return -EINVAL;
     if (!j->kern_dev) {
         r = gk_eval(j->kern, j->args);
+    } else if (j->kern_mem) {
+        if (c->backend == GG_VULKAN) r = gv_finish_m(&c->vk, &j->vk);
+        else r = gm_finish_m(&c->mtl, &j->mtl);
     } else {
         for (b = 0; b < GK_MAX_BUF; b = b + 1) {
             out[b] = (b < j->kern->nbuf && (j->kern->buf_access[b] & GK_WRITE)) ? j->args->buf[b] : 0;

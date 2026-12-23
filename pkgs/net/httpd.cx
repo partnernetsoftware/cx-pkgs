@@ -10,6 +10,7 @@
 #pragma cx use textx.chunked
 #pragma cx use sysx.net
 #pragma cx use sys.poll
+#pragma cx use sys.aio
 #pragma cx use sys.fs
 #pragma cx use sys.fd
 #pragma cx use sys.io
@@ -43,8 +44,9 @@
  *                            slow client). Streaming replies (hs_res_begin and chunks) still
  *                            write blocking, bounded by the chunk write timeout.
  *                            At most min(max_children, 1023) connections.
- * The inline loop is deliberately small (hs_iwait is the only readiness call) so it can move onto
- * std/aio (epoll/kqueue/IOCP) later without changing the handler API. */
+ * The inline loop waits on std's event loop, sys.aio (epoll on Linux, kqueue on macOS): hs_iwait
+ * is its only readiness call and keeps one repeating watch per connection, so a step costs the
+ * connections that are ready, not all that are open. The handler API does not know the loop. */
 
 enum {
     HS_OK = 0,
@@ -519,11 +521,21 @@ typedef struct hs_outq {
     long off;
 } hs_outq;
 
+/* The loop's watch on one descriptor. It has its own allocation because the loop keeps a pointer
+   to OP until the watch's last callback, while connections move when the list is compacted. */
+typedef struct hs_iwatch {
+    sy_aio_op_t op;
+    int ev;                     /* events the watch waits for now */
+    int rev;                    /* events reported since the last hs_iwait */
+    int live;                   /* 1 in use; 2 in use, the watch ended; 0 dropped, freed by the last callback */
+} hs_iwatch;
+
 /* One connection of the inline loop: its fd, unread bytes, how many requests it served and the
    deadline of what it waits for (header_timeout before the first byte of a request,
    idle_timeout between keep-alive requests). */
 typedef struct hs_iconn {
     int fd;
+    hs_iwatch *w;               /* null until hs_iwait first waits for this connection */
     int req_idx;
     int have_first;
     long dl;
@@ -546,6 +558,9 @@ typedef struct hs_server {
     int nconns;
     int conn_cap;
     hs_iconn *conns;
+    sy_aio_t *loop;             /* inline mode: made by the first hs_iwait */
+    hs_iwatch *lw;              /* the watch on the listen fd */
+    int lw_fd;
 } hs_server;
 
 typedef struct hs_res_hdr {
@@ -1072,8 +1087,58 @@ static int hs_iconn_pending(const hs_iconn *c) {
     return have > off ? 1 : 0;
 }
 
+static void hs_iw_ready(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    hs_iwatch *w = (hs_iwatch *)ctx;
+    (void)L; (void)op;
+    if (res < 0) {              /* the last callback */
+        if (!w->live) { mm_free(w); return; }
+        w->live = 2;
+        w->rev |= SY_POLLNVAL;
+        return;
+    }
+    w->rev |= (int)res;
+}
+
+/* Stop watching FD (before it is closed). The watch's last callback frees W. */
+static void hs_iw_drop(hs_server *srv, hs_iwatch *w, int fd) {
+    if (!w) return;
+    if (w->live == 2) { mm_free(w); return; }
+    w->live = 0;
+    (void)sy_aio_forget(srv->loop, fd);
+}
+
+/* Watch FD for EV (SY_POLLIN or SY_POLLOUT), or change what *WP waits for. 0 or a negative errno. */
+static int hs_iw_want(hs_server *srv, hs_iwatch **wp, int fd, int ev) {
+    hs_iwatch *w = *wp;
+    int rc;
+    if (w) {
+        if (w->live == 2 || w->ev == ev) return 0;
+        rc = sy_aio_watch_mod(srv->loop, &w->op, ev);
+        if (rc == 0) w->ev = ev;   /* after a failure the next call asks again */
+        return rc;
+    }
+    w = (hs_iwatch *)mm_zalloc((long)sizeof(hs_iwatch));
+    if (!w) return -ENOMEM;
+    w->ev = ev;
+    w->live = 1;
+    rc = sy_aio_watch(srv->loop, &w->op, fd, ev | SY_AIO_MULTI, hs_iw_ready, w);
+    if (rc < 0) { mm_free(w); return rc; }
+    *wp = w;
+    return 0;
+}
+
+/* Release the loop: every watch is dropped first and their last callbacks run here. */
+static void hs_iloop_free(hs_server *srv) {
+    int guard = 0;
+    if (!srv->loop) return;
+    if (srv->lw) { hs_iw_drop(srv, srv->lw, srv->lw_fd); srv->lw = 0; }
+    while (sy_aio_free(srv->loop) == -EBUSY && guard++ < 64) (void)sy_aio_step(srv->loop, 0);
+    srv->loop = 0;
+}
+
 static void hs_iconn_close(hs_server *srv, int i) {
     hs_iconn *c = &srv->conns[i];
+    if (c->w) { hs_iw_drop(srv, c->w, c->fd); c->w = 0; }
     if (c->fd >= 0) {
         (void)sy_shutdown(c->fd, SY_SHUT_WR);
         (void)sy_close(c->fd);
@@ -1112,6 +1177,7 @@ static int hs_iconn_add(hs_server *srv, int cfd) {
     (void)sy_fd_nonblock(cfd, 1);
     c = &srv->conns[srv->nconns++];
     c->fd = cfd;
+    c->w = 0;
     c->req_idx = 0;
     c->have_first = 0;
     c->dl = hs_now(&srv->cfg) + srv->cfg.header_timeout_ms;
@@ -1233,19 +1299,39 @@ static void hs_iconn_readable(hs_server *srv, int i, hs_handler fn, void *ud) {
 }
 
 /* The one readiness wait of the inline loop: the listen fd (unless closing) and every open
-   connection, for at most MS. Fills PFD and returns sy_poll's answer. */
+   connection, for at most MS, on the server's sys.aio loop. Fills PFD with what each one was
+   waited for and what was reported, and returns how many have something reported. */
 static int hs_iwait(hs_server *srv, sy_pollfd_t *pfd, int *npfd, long ms) {
-    int n = 0, i;
-    if (srv->listen_fd >= 0 && !srv->closing) {
+    int n = 0, i, hits = 0, rc;
+    long r;
+    int want_listen = (srv->listen_fd >= 0 && !srv->closing) ? 1 : 0;
+    if (!srv->loop) {
+        rc = sy_aio_new(&srv->loop, SY_AIO_BACKEND_AUTO);
+        if (rc < 0) { *npfd = 0; return rc; }
+    }
+    if (srv->lw && (!want_listen || srv->lw_fd != srv->listen_fd)) {
+        hs_iw_drop(srv, srv->lw, srv->lw_fd);
+        srv->lw = 0;
+    }
+    if (want_listen) {
+        rc = hs_iw_want(srv, &srv->lw, srv->listen_fd, SY_POLLIN);
+        if (rc < 0) { *npfd = 0; return rc; }
+        srv->lw_fd = srv->listen_fd;
+        srv->lw->rev = 0;
         pfd[n].fd = srv->listen_fd;
         pfd[n].events = SY_POLLIN;
         pfd[n].revents = 0;
         n++;
     }
     for (i = 0; i < srv->nconns; i++) {
-        pfd[n].fd = srv->conns[i].fd;
-        pfd[n].events = hs_iconn_pending(&srv->conns[i]) ? (SY_POLLOUT | SY_POLLERR | SY_POLLHUP) : (SY_POLLIN | SY_POLLERR | SY_POLLHUP);
-        pfd[n].revents = 0;
+        hs_iconn *c = &srv->conns[i];
+        int ev = hs_iconn_pending(c) ? SY_POLLOUT : SY_POLLIN;
+        pfd[n].fd = c->fd;
+        pfd[n].events = (short)(ev | SY_POLLERR | SY_POLLHUP);
+        /* a connection the loop cannot watch is reported as invalid, and the caller closes it */
+        pfd[n].revents = hs_iw_want(srv, &c->w, c->fd, ev) < 0 ? SY_POLLNVAL : 0;
+        if (c->w) c->w->rev = c->w->live == 2 ? SY_POLLNVAL : 0;
+        if (pfd[n].revents) ms = 0;
         n++;
     }
     *npfd = n;
@@ -1253,7 +1339,20 @@ static int hs_iwait(hs_server *srv, sy_pollfd_t *pfd, int *npfd, long ms) {
         if (ms > 0) (void)sy_sleep_ms(ms);
         return 0;
     }
-    return sy_poll(pfd, n, ms);
+    r = sy_aio_step(srv->loop, ms);
+    if (r < 0) return (int)r;
+    n = 0;
+    if (want_listen) {
+        pfd[0].revents = (short)(srv->lw->rev & (SY_POLLIN | SY_POLLERR | SY_POLLHUP | SY_POLLNVAL));
+        if (pfd[0].revents) hits++;
+        n = 1;
+    }
+    for (i = 0; i < srv->nconns; i++) {
+        hs_iwatch *w = srv->conns[i].w;
+        if (w) pfd[n + i].revents |= (short)(w->rev & (pfd[n + i].events | SY_POLLNVAL));
+        if (pfd[n + i].revents) hits++;
+    }
+    return hits;
 }
 
 static int hs_step_inline(hs_server *srv, hs_handler fn, void *ud, long timeout_ms) {
@@ -1570,11 +1669,13 @@ int hs_serve(hs_server *srv, hs_handler fn, void *ud) {
 int hs_close(hs_server *srv, int drain_ms) {
     if (!srv) return -EINVAL;
     srv->closing = 1;
+    if (srv->lw) { hs_iw_drop(srv, srv->lw, srv->lw_fd); srv->lw = 0; }
     if (srv->listen_fd >= 0) {
         (void)sy_close(srv->listen_fd);
         srv->listen_fd = -1;
     }
     hs_signal_and_drain(srv, drain_ms);
+    hs_iloop_free(srv);
     if (srv->child_pids) {
         mm_free(srv->child_pids);
         srv->child_pids = 0;

@@ -129,5 +129,21 @@ prints `CHECK_KERN run <label> backend=... on_device=0|1` and how many floats we
 It ends with timings of the float kernel over 1024 to 2097152 elements (`CHECK_KERN time n=...
 device_ms=... again_ms=... c_ms=... eval_ms=...`): the device call from submit to finish, twice,
 against the same computation in C compiled by cx on one thread and against `gk_eval`.
+Before the timings it builds sixteen random integer kernels from fixed seeds (every operator
+with its edge cases, casts, selects, loads and stores inside and outside the buffers, nested
+`if` / `else` and loops) and requires the device result to equal `gk_eval` bit for bit:
+`CHECK_KERN random kernels=16 built=... same=... backend=...`. Random float kernels are not
+compared: without a fixed error bound a difference would say nothing.
+
+### Memory that stays on the device
+
+`gg_kern_submit` copies every buffer to the device and the written ones back. For data that
+several jobs work on, or large data, allocate it once with `gg_mem_new(&c, elements, &m)`, fill
+it through `gg_mem_ptr(&m)` and submit with `gg_kern_submit_mem(&c, &k, &g, mems, &j)`; finish
+with `gg_kern_finish` as before and read the results through `gg_mem_ptr`. On Metal and Vulkan
+the device works on that memory itself (`gg_mem_inplace` is 1) and a job copies nothing. On
+D3D12 the memory is ordinary memory and each job still copies (its writable buffers cannot be
+mapped); on the CPU nothing is copied either way. Leave the memory alone while a job that uses
+it runs. check-kern prints both ways side by side: `CHECK_KERN mem n=... copy_ms=... mem_ms=...`.
 `--emit FILE` writes a module for `spirv-val`. To get a device on a Linux machine without a GPU,
 install Mesa's lavapipe (`mesa-vulkan-drivers` on Debian and Ubuntu).

@@ -169,6 +169,8 @@ struct sy_aio {
     sya_q ready, idle, sigs, kids;
     int wake_r, wake_w;     /* eventfd (both the same) or a pipe */
     volatile int waking;
+    int wake_read;          /* this pass has read the channel */
+    int wake_seen;          /* the channel was reported readable: look at it in the next pass */
     int kids_due, kids_evented;
     long long kids_next;
     sya_op wakeop;
@@ -629,8 +631,8 @@ static int sya_kq_wait(sy_aio_t *L, long long us) {
    entries in one call, so the operation that would go over is refused at submit (-ENOSPC) and
    the loop keeps running. E is the descriptor's entry; one that has work queued is counted already. */
 static int sya_poll_full(const sy_aio_t *L, const sya_fd *e) {
-    int i, n = 0;
-    if (L->backend != SY_AIO_BACKEND_POLL || e->ops.head || L->nlive < SY_POLL_MAX) return 0;
+    int i, n = L->wake_r < 0 ? 1 : 0;   /* the same 1023 for the caller where there is no wake channel */
+    if (L->backend != SY_AIO_BACKEND_POLL || e->ops.head || L->nlive + n < SY_POLL_MAX) return 0;
     for (i = 0; i < L->fdcap; i += 1)
         if (L->fds[i].used == 1 && L->fds[i].ops.head && !(L->fds[i].flags & SYA_F_ALWAYS)) n += 1;
     return n >= SY_POLL_MAX;
@@ -666,6 +668,19 @@ static int sya_poll_wait(sy_aio_t *L, long long us) {
     for (i = 0; i < n; i += 1)
         if (p[i].revents) sya_fd_run(L, p[i].fd, (int)(unsigned short)p[i].revents);
     return r;
+}
+
+/* Windows has no wake channel on the reference back end: 1 there. A pipe in the poll set would
+   make every wait a loop that looks at the pipe each millisecond (sy_poll cannot sleep on pipes
+   and sockets together), and nothing there needs one: signal handlers run deferred on the
+   loop's own thread, and a wake from another thread comes with the completion-port back end.
+   sy_aio_wake then only sets the flag, which the next pass reads before it would sleep. */
+static int sya_wake_flag_os(void) {
+#if defined(_WIN32)
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 /* The two ends of the wake channel into FDS: one eventfd on Linux, a pipe elsewhere. */
@@ -813,13 +828,20 @@ static sy_aio_t *sya_sig_loop[SYA_NSIG];
    handler; from another thread once threads exist. */
 void sy_aio_wake(sy_aio_t *L) {
     static const unsigned long long one = 1;
-    if (!L || L->wake_w < 0) return;
+    if (!L) return;
+    if (L->wake_w < 0) { L->waking = 1; return; }                     /* no channel: the flag is the wake */
     if (__sync_val_compare_and_swap(&L->waking, 0, 1) != 0) return;   /* one byte in flight is enough */
     (void)sy_write(L->wake_w, &one, L->wake_r == L->wake_w ? 8 : 1);
 }
 
 static void sya_wake_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
-    (void)L; (void)op; (void)res; (void)ctx;   /* sya_wake_drain did the work */
+    (void)op; (void)res; (void)ctx;
+    /* The channel was reported readable. Normally sya_wake_drain has emptied it already; when a
+       wake from another thread set the flag, had the flag cleared by a drain that found the
+       channel still empty, and only then wrote its byte, this is the only sign that a byte is
+       there: without it the loop would spin on a readable channel nobody reads. When this pass
+       has read the channel already, the report is about the byte that is gone. */
+    if (!L->wake_read) L->wake_seen = 1;
 }
 
 /* Right after the wait and before anything is looked at: empty the channel, then allow the next
@@ -828,7 +850,17 @@ static void sya_wake_cb(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
    over an empty channel. */
 static void sya_wake_drain(sy_aio_t *L) {
     unsigned long long v;
-    if (!L->waking || L->wake_r < 0) return;
+    if ((!L->waking && !L->wake_seen) || L->wake_r < 0) return;
+    if (!L->waking) {
+        /* Only the report says there is a byte, and the report can be old: ask first, because
+           the channel may be a pipe that cannot be made non-blocking (Windows). */
+        sy_pollfd_t q;
+        q.fd = L->wake_r; q.events = SY_POLLIN; q.revents = 0;
+        L->wake_seen = 0;
+        if (sy_poll(&q, 1, 0) <= 0 || !(q.revents & SY_POLLIN)) return;
+    }
+    L->wake_seen = 0;
+    L->wake_read = 1;
     (void)sy_read(L->wake_r, &v, L->wake_r == L->wake_w ? 8 : 1);
     (void)__sync_val_compare_and_swap(&L->waking, 1, 0);
 }
@@ -885,10 +917,12 @@ static void sya_kids_scan(sy_aio_t *L, long long now) {
 int sy_aio_backend(const sy_aio_t *L) { return L ? L->backend : -EINVAL; }
 
 /* Make a loop into *OUT. BACKEND: SY_AIO_BACKEND_AUTO takes the system's own (epoll, kqueue),
-   SY_AIO_BACKEND_POLL the reference back end. 0, or -errno (-EINVAL, -ENOMEM, -ENOSYS for a back
+   or the reference back end where the system refuses its own with -ENOSYS (sy_aio_backend
+   tells which); SY_AIO_BACKEND_POLL the reference back end. 0, or -errno (-EINVAL, -ENOMEM, -ENOSYS for a back
    end this target does not have). */
 int sy_aio_new(sy_aio_t **out, int backend) {
     sy_aio_t *L;
+    int automatic = backend == SY_AIO_BACKEND_AUTO;
     if (!out) return -EINVAL;
     *out = 0;
     if (backend == SY_AIO_BACKEND_AUTO) backend = sya_be_auto();
@@ -901,6 +935,13 @@ int sy_aio_new(sy_aio_t **out, int backend) {
     L->pwait2 = 1;
     L->extfree = -1;
     if (backend != SY_AIO_BACKEND_POLL) L->kfd = sya_be_open(backend);
+    if (backend != SY_AIO_BACKEND_POLL && L->kfd == -ENOSYS && automatic) {
+        /* the system's own back end is not there (a kernel or a user-mode runner without it):
+           AUTO takes the reference back end, and sy_aio_backend says so */
+        backend = SY_AIO_BACKEND_POLL;
+        L->backend = backend;
+        L->kfd = -1;
+    }
     if (backend != SY_AIO_BACKEND_POLL && L->kfd < 0) {
         int rc = L->kfd;
         free(L);
@@ -908,7 +949,7 @@ int sy_aio_new(sy_aio_t **out, int backend) {
     }
     L->wake_r = -1;
     L->wake_w = -1;
-    {
+    if (!sya_wake_flag_os()) {
         int w[2], rc = sya_wake_open(w);
         sya_fd *e = rc == 0 ? sya_ent(L, w[0]) : 0;
         if (!e || sya_mark(L, e) < 0) {
@@ -997,8 +1038,11 @@ long sy_aio_step(sy_aio_t *L, long timeout_ms) {
     }
     if (us != 0 && L->sigs.head && sya_sig_deferred_os() && (us < 0 || us > 50000)) us = 50000;
     if (us < 0 && !L->npending && !L->sigs.head) us = 0;
+    L->wake_read = 0;
+    if (L->wake_r < 0 && L->waking) us = 0;      /* woken, and no channel would end the sleep */
     rc = sya_be_wait(L, us);
     if (rc < 0) return rc;
+    if (L->wake_r < 0) L->waking = 0;
     sya_wake_drain(L);
     now = sya_now_us();
     if (L->sigs.head) sya_sig_harvest(L);

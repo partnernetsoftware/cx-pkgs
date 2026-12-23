@@ -1,23 +1,32 @@
-/* proxy.evloop -- portable readiness event loop and non-blocking socket helpers.
+/* proxy.evloop -- readiness event loop and non-blocking socket helpers for px.
  *
- * Built strictly on L0 sysx.net (std/sys/net.cx), sys.poll, sys.io, and sys.time
- * with zero #include and zero platform #if.
+ * Since 0.4.0 this is a thin layer over std's one event loop, sys.aio: every registered
+ * descriptor is a repeating sy_aio_watch, and px_ev_wait is one sy_aio_step whose callbacks
+ * fill the caller's ready list. The px_ev_* names and their poll-like, level-triggered
+ * behaviour are unchanged, so px and its tests do not change; the back end is epoll on Linux and
+ * kqueue on macOS, and the old limit of 64 descriptors (one sy_poll call) is gone.
  *
- * Current L0 note:
- *   - std/sys/poll.cx caps SY_POLL_MAX at 64 (L0-Gap-1 tracks raising >= 1024 + Win WSAPoll).
- *   - px_tcp_connect_start_nb() starts a connect with sy_tcp_connect_start() and the reactor
- *     waits for it; px_tcp_dial_nb() uses sy_tcp_connect_until() and returns an owned
- *     non-blocking connected fd, so handshakes and relay I/O stay non-blocking in the reactor.
+ * Rules kept from the poll version:
+ *   - px_ev_add on a descriptor that is already registered replaces its events, tag and aux;
+ *   - a descriptor is taken out with px_ev_del before it is closed (the loop then forgets it);
+ *   - a ready descriptor is reported again by the next px_ev_wait until the caller has read or
+ *     written what made it ready.
+ * New: px_ev_free releases the loop of a px_ev_t that is no longer used.
+ *
+ * px_tcp_connect_start_nb() starts a connect with sy_tcp_connect_start() and the reactor waits
+ * for it; px_tcp_dial_nb() uses sy_tcp_connect_until() and returns an owned non-blocking
+ * connected fd, so handshakes and relay I/O stay non-blocking in the reactor.
  */
 #pragma cx module evloop
 #pragma cx use sysx.net
+#pragma cx use sys.aio
 #pragma cx use sys.poll
 #pragma cx use sys.io
 #pragma cx use sys.time
 #pragma cx use sys.fs
 
 enum {
-    PX_EV_MAX   = 64, /* Matches SY_POLL_MAX in std/sys/poll.cx. */
+    PX_EV_MAX   = 1024, /* The most ready entries one px_ev_wait reports, and the count px's servers plan with. */
     PX_EV_READ  = SY_POLLIN,
     PX_EV_WRITE = SY_POLLOUT,
     PX_EV_ERR   = SY_POLLERR,
@@ -32,24 +41,32 @@ typedef struct {
     int aux;
 } px_ev_ready_t;
 
-typedef struct {
-    sy_pollfd_t pfds[PX_EV_MAX];
-    int tags[PX_EV_MAX];
-    int auxs[PX_EV_MAX];
-    int count;
+/* One registered descriptor. The record lives in its own allocation because the loop keeps a
+   pointer to OP until the watch's last callback. */
+typedef struct px_ev_slot {
+    sy_aio_op_t op;
+    struct px_ev_s *ev;
+    int fd, events, tag, aux;
+    int live;   /* 1 registered; 0 deleted, freed by the watch's last callback */
+    int nval;   /* its PX_EV_NVAL found the ready list full: owed to the next px_ev_wait */
+} px_ev_slot;
+
+typedef struct px_ev_s {
+    sy_aio_t *L;
+    px_ev_slot **slots;   /* the registered ones, in no order */
+    int count, cap;
+    px_ev_ready_t *out;   /* the ready list of the px_ev_wait that is running */
+    int out_cap, out_n;
+    int magic;
+    int nval_owed;        /* slots whose PX_EV_NVAL is still to be reported */
 } px_ev_t;
 
+enum { PXEV_MAGIC = 0x70786576 };
+
 void px_ev_init(px_ev_t *ev) {
-    int i;
     if (!ev) return;
-    ev->count = 0;
-    for (i = 0; i < PX_EV_MAX; i++) {
-        ev->pfds[i].fd = -1;
-        ev->pfds[i].events = 0;
-        ev->pfds[i].revents = 0;
-        ev->tags[i] = 0;
-        ev->auxs[i] = 0;
-    }
+    memset(ev, 0, sizeof *ev);
+    ev->magic = PXEV_MAGIC;
 }
 
 int px_ev_count(const px_ev_t *ev) {
@@ -60,76 +77,153 @@ static int pxev_find(const px_ev_t *ev, int fd) {
     int i;
     if (!ev || fd < 0) return -1;
     for (i = 0; i < ev->count; i++) {
-        if (ev->pfds[i].fd == fd) return i;
+        if (ev->slots[i]->fd == fd) return i;
     }
     return -1;
 }
 
-int px_ev_add(px_ev_t *ev, int fd, int events, int tag, int aux) {
-    int idx;
-    if (!ev || fd < 0) return -EINVAL;
-    idx = pxev_find(ev, fd);
-    if (idx >= 0) {
-        ev->pfds[idx].events = (short)events;
-        ev->tags[idx] = tag;
-        ev->auxs[idx] = aux;
-        return 0;
+static void pxev_on_ready(sy_aio_t *L, sy_aio_op_t *op, long res, void *ctx) {
+    px_ev_slot *sl = (px_ev_slot *)ctx;
+    px_ev_t *ev = sl->ev;
+    (void)L; (void)op;
+    if (res < 0) {
+        /* the last callback: the watch was cancelled by px_ev_del / px_ev_free, or ended with an
+           error; a slot that is still registered reports the error as PX_EV_NVAL once */
+        if (!sl->live) { free(sl); return; }
+        sl->live = 2;   /* registered, but no watch behind it */
+        if (ev->out && ev->out_n < ev->out_cap) {
+            ev->out[ev->out_n].fd = sl->fd;
+            ev->out[ev->out_n].revents = PX_EV_NVAL;
+            ev->out[ev->out_n].tag = sl->tag;
+            ev->out[ev->out_n].aux = sl->aux;
+            ev->out_n++;
+        } else {
+            sl->nval = 1;   /* said once, and this is the only time the loop says it */
+            ev->nval_owed++;
+        }
+        return;
     }
-    if (ev->count >= PX_EV_MAX) return -ENOSPC;
-    idx = ev->count++;
-    ev->pfds[idx].fd = fd;
-    ev->pfds[idx].events = (short)events;
-    ev->pfds[idx].revents = 0;
-    ev->tags[idx] = tag;
-    ev->auxs[idx] = aux;
+    /* a report for events that were turned off after the loop saw them is dropped, as poll would */
+    res &= sl->events | PX_EV_ERR | PX_EV_HUP | PX_EV_NVAL;
+    if (!res || !sl->live || !ev->out || ev->out_n >= ev->out_cap) return;
+    ev->out[ev->out_n].fd = sl->fd;
+    ev->out[ev->out_n].revents = (int)res;
+    ev->out[ev->out_n].tag = sl->tag;
+    ev->out[ev->out_n].aux = sl->aux;
+    ev->out_n++;
+}
+
+static void pxev_drop(px_ev_t *ev, int idx) {
+    px_ev_slot *sl = ev->slots[idx];
+    ev->slots[idx] = ev->slots[ev->count - 1];
+    ev->count--;
+    if (sl->live == 2) {                       /* no watch behind it: nothing will call back */
+        if (sl->nval) ev->nval_owed--;
+        free(sl);
+        return;
+    }
+    sl->live = 0;
+    /* the loop forgets the descriptor (the caller closes it next); the watch's last callback
+       frees the slot */
+    (void)sy_aio_forget(ev->L, sl->fd);
+}
+
+int px_ev_add(px_ev_t *ev, int fd, int events, int tag, int aux) {
+    px_ev_slot *sl;
+    int idx, rc;
+    if (!ev || fd < 0 || ev->magic != PXEV_MAGIC) return -EINVAL;
+    /* a descriptor that is registered again may be a new socket with a reused number: start over */
+    idx = pxev_find(ev, fd);
+    if (idx >= 0) pxev_drop(ev, idx);
+    if (!ev->L) {
+        rc = sy_aio_new(&ev->L, SY_AIO_BACKEND_AUTO);
+        if (rc < 0) return rc;
+    }
+    if (ev->count == ev->cap) {
+        int cap = ev->cap ? ev->cap * 2 : 64;
+        px_ev_slot **t = (px_ev_slot **)realloc(ev->slots, (size_t)cap * sizeof *t);
+        if (!t) return -ENOMEM;
+        ev->slots = t;
+        ev->cap = cap;
+    }
+    sl = (px_ev_slot *)calloc(1, sizeof *sl);
+    if (!sl) return -ENOMEM;
+    sl->ev = ev;
+    sl->fd = fd;
+    sl->events = events & (PX_EV_READ | PX_EV_WRITE);
+    sl->tag = tag;
+    sl->aux = aux;
+    sl->live = 1;
+    /* a watch needs at least one event to be submitted; "no events for now" is set right after */
+    rc = sy_aio_watch(ev->L, &sl->op, fd, (sl->events ? sl->events : SY_AIO_READ) | SY_AIO_MULTI, pxev_on_ready, sl);
+    if (rc == 0 && !sl->events) rc = sy_aio_watch_mod(ev->L, &sl->op, 0);
+    if (rc < 0) { free(sl); return rc; }
+    ev->slots[ev->count++] = sl;
     return 0;
 }
 
 int px_ev_mod(px_ev_t *ev, int fd, int events) {
     int idx = pxev_find(ev, fd);
+    px_ev_slot *sl;
     if (idx < 0) return -ENOENT;
-    ev->pfds[idx].events = (short)events;
-    return 0;
+    sl = ev->slots[idx];
+    events &= PX_EV_READ | PX_EV_WRITE;
+    if (sl->events == events) return 0;
+    sl->events = events;
+    if (sl->live == 2) return 0;
+    return sy_aio_watch_mod(ev->L, &sl->op, events);
 }
 
 int px_ev_del(px_ev_t *ev, int fd) {
     int idx = pxev_find(ev, fd);
-    int last;
     if (idx < 0) return -ENOENT;
-    last = ev->count - 1;
-    if (idx != last) {
-        ev->pfds[idx] = ev->pfds[last];
-        ev->tags[idx] = ev->tags[last];
-        ev->auxs[idx] = ev->auxs[last];
-    }
-    ev->pfds[last].fd = -1;
-    ev->pfds[last].events = 0;
-    ev->pfds[last].revents = 0;
-    ev->tags[last] = 0;
-    ev->auxs[last] = 0;
-    ev->count = last;
+    pxev_drop(ev, idx);
     return 0;
 }
 
 int px_ev_wait(px_ev_t *ev, long timeout_ms, px_ev_ready_t *out, int cap) {
-    int r, i, nready = 0;
+    long r;
     if (!ev || !out || cap <= 0) return -EINVAL;
-    if (ev->count == 0) {
+    if (!ev->L) {
         if (timeout_ms > 0) sy_sleep_ms(timeout_ms);
         return 0;
     }
-    r = sy_poll(ev->pfds, ev->count, timeout_ms);
-    if (r <= 0) return r;
-    for (i = 0; i < ev->count && nready < cap; i++) {
-        if (ev->pfds[i].revents != 0) {
-            out[nready].fd = ev->pfds[i].fd;
-            out[nready].revents = (int)(unsigned short)ev->pfds[i].revents;
-            out[nready].tag = ev->tags[i];
-            out[nready].aux = ev->auxs[i];
-            nready++;
+    ev->out = out;
+    ev->out_cap = cap;
+    ev->out_n = 0;
+    if (ev->nval_owed > 0) {
+        int i;
+        for (i = 0; i < ev->count && ev->out_n < cap; i++) {
+            px_ev_slot *sl = ev->slots[i];
+            if (!sl->nval) continue;
+            sl->nval = 0;
+            ev->nval_owed--;
+            out[ev->out_n].fd = sl->fd;
+            out[ev->out_n].revents = PX_EV_NVAL;
+            out[ev->out_n].tag = sl->tag;
+            out[ev->out_n].aux = sl->aux;
+            ev->out_n++;
         }
+        timeout_ms = 0;   /* there is something to hand back already */
     }
-    return nready;
+    r = sy_aio_step(ev->L, timeout_ms);
+    ev->out = 0;
+    if (r < 0) return (int)r;
+    return ev->out_n;
+}
+
+/* Release the loop behind EV: every registration is dropped (the descriptors stay open and are
+   the caller's). EV can be used again after px_ev_init. */
+void px_ev_free(px_ev_t *ev) {
+    int guard = 0;
+    if (!ev || ev->magic != PXEV_MAGIC) return;
+    while (ev->count > 0) pxev_drop(ev, ev->count - 1);
+    if (ev->L) {
+        /* the last callbacks of the dropped watches free their slots */
+        while (sy_aio_free(ev->L) == -EBUSY && guard++ < 64) (void)sy_aio_step(ev->L, 0);
+    }
+    free(ev->slots);
+    memset(ev, 0, sizeof *ev);
 }
 
 int px_set_nonblock(int fd) {

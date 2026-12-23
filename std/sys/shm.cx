@@ -1,0 +1,174 @@
+#pragma cx module shm
+// api: returns-neg-errno	all	std/sys/tests/check-shm.cx
+#pragma cx export sy_shm_create
+// api: returns-neg-errno	all	std/sys/tests/check-shm.cx
+#pragma cx export sy_shm_open
+// api: returns-neg-errno	all	std/sys/tests/check-shm.cx
+#pragma cx export sy_shm_anon
+// api: returns-neg-errno	all	std/sys/tests/check-shm.cx
+#pragma cx export sy_shm_size
+// api: returns-neg-errno	all	std/sys/tests/check-shm.cx
+#pragma cx export sy_shm_unlink
+#pragma cx dock
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.mem
+#pragma cx use sys.time
+/* L0 sys/shm: shared memory between processes, as a descriptor you map with sy_map_shared.
+
+   Not stable: the signatures may still change until the std freeze (cc, company-dev-hub PR 9).
+   No lock-free use before the atomics of the thread work (v0.5.155): guard shared data with
+   sy_flock on the descriptor, or keep to messages (ipc.chan).
+
+   A shared-memory object is a file with a fixed name in the system's shared-memory directory
+   (Linux: /dev/shm, when it exists), else in the temporary directory; the file name is
+   "cxshm-" and NAME. NAME is 1..48 characters of [A-Za-z0-9._-], not starting with a dot: the
+   same short rule on every target (macOS's shm_open limit is 31 characters, so a name that is
+   valid here never trips it if a later version uses shm_open). The descriptors are close-on-exec
+   and the files mode 0600, never followed through a symlink.
+
+   sy_shm_create(name, size, &fd)   a new object of SIZE bytes (1 .. 2^40), zero filled; -EEXIST if
+                                    NAME exists. SIZE 0 or negative or over the limit: -EINVAL.
+   sy_shm_open(name, &fd)           an existing object; -ENOENT if there is none
+   sy_shm_anon(size, &fd)           an object without a name: gone when the last descriptor is
+                                    closed. -ENOSYS on Windows (a file cannot be removed while open;
+                                    dated known break)
+   sy_shm_size(fd, &size)           the object's size (what sy_shm_open's caller maps)
+   sy_shm_unlink(name)              remove the name; mappings and descriptors already made stay valid.
+                                    Windows cannot remove an open file: -EBUSY or -EACCES while any
+                                    process still has the object open (no direct equivalent of
+                                    shm_unlink; the file is removed by the last closer's unlink)
+   Map with sy_map_shared(fd, size, &p), drop with sy_unmap(p, size). */
+
+static int syshm_name_ok(const char *name) {
+    long i;
+    if (!name || !name[0] || name[0] == '.') return 0;
+    for (i = 0; name[i]; i++) {
+        char c = name[i];
+        if (i >= 48) return 0;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return 0;
+    }
+    return 1;
+}
+
+static int syshm_path(const char *name, char *out, int cap) {
+    const char *dir = sy_tmpdir();
+#if defined(__linux__)
+    if (sy_exists("/dev/shm") > 0) dir = "/dev/shm";
+#endif
+    if (!dir || !dir[0]) return -ENOENT;
+    return snprintf(out, (size_t)cap, "%s/cxshm-%s", dir, name) < cap ? 0 : -ENAMETOOLONG;
+}
+
+static int syshm_create_flags(void) {
+#if defined(_WIN32)
+    return O_RDWR | O_CREAT | O_EXCL;
+#else
+    return O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW;
+#endif
+}
+
+static int syshm_open_flags(void) {
+#if defined(_WIN32)
+    return O_RDWR;
+#else
+    return O_RDWR | O_CLOEXEC | O_NOFOLLOW;
+#endif
+}
+
+/* grow a new empty file to SIZE bytes: ftruncate, or where that is not there one byte written at the end */
+static int syshm_extend(int fd, long size) {
+    int rc = sy_truncate(fd, size);
+    if (rc == -ENOSYS) {
+        long r = sy_lseek(fd, size - 1, 0);
+        if (r < 0) return (int)r;
+        rc = sy_write_all(fd, "", 1);
+    }
+    return rc;
+}
+
+static int syshm_make(const char *path, long size, int *fd) {
+    int f, rc;
+    f = sy_open(path, syshm_create_flags(), 0600);
+    if (f < 0) return f;
+    rc = syshm_extend(f, size);
+    if (rc < 0) { (void)sy_close(f); (void)sy_unlink(path); return rc; }
+    *fd = f;
+    return 0;
+}
+
+int sy_shm_create(const char *name, long size, int *fd) {
+    char path[4200];
+    int rc;
+    if (!fd) return -EINVAL;
+    *fd = -1;
+    if (!syshm_name_ok(name) || size <= 0 || size > (1L << 40)) return -EINVAL;
+    rc = syshm_path(name, path, (int)sizeof path);
+    if (rc < 0) return rc;
+    return syshm_make(path, size, fd);
+}
+
+int sy_shm_open(const char *name, int *fd) {
+    char path[4200];
+    int rc, f;
+    if (!fd) return -EINVAL;
+    *fd = -1;
+    if (!syshm_name_ok(name)) return -EINVAL;
+    rc = syshm_path(name, path, (int)sizeof path);
+    if (rc < 0) return rc;
+    f = sy_open(path, syshm_open_flags(), 0);
+    if (f < 0) return f;
+    *fd = f;
+    return 0;
+}
+
+static int syshm_anon_os(long size, int *fd) {
+#if defined(_WIN32)
+    (void)size; (void)fd;
+    return -ENOSYS;
+#else
+    static int seq;
+    char name[96], path[4200];
+    int rc, tries;
+    for (tries = 0; tries < 16; tries++) {
+        snprintf(name, sizeof name, "anon-%d-%d-%ld", sy_pid(), ++seq, (long)(sy_mono_ns() & 0xffffff));
+        rc = syshm_path(name, path, (int)sizeof path);
+        if (rc < 0) return rc;
+        rc = syshm_make(path, size, fd);
+        if (rc == -EEXIST) continue;
+        if (rc == 0) {   /* the object lives as long as a descriptor does */
+            int ur = sy_unlink(path);
+            if (ur < 0) { (void)sy_close(*fd); *fd = -1; return ur; }   /* a named file would stay behind */
+        }
+        return rc;
+    }
+    return -EEXIST;
+#endif
+}
+
+int sy_shm_anon(long size, int *fd) {
+    if (!fd) return -EINVAL;
+    *fd = -1;
+    if (size <= 0 || size > (1L << 40)) return -EINVAL;
+    return syshm_anon_os(size, fd);
+}
+
+int sy_shm_size(int fd, long *size) {
+    sy_stat_t st;
+    int rc;
+    if (!size || fd < 0) return -EINVAL;
+    rc = sy_fstat(fd, &st);
+    if (rc < 0) return rc;
+    *size = st.size;
+    return 0;
+}
+
+int sy_shm_unlink(const char *name) {
+    char path[4200];
+    int rc;
+    if (!syshm_name_ok(name)) return -EINVAL;
+    rc = syshm_path(name, path, (int)sizeof path);
+    if (rc < 0) return rc;
+    return sy_unlink(path);
+}
