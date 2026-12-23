@@ -19,7 +19,11 @@ what waits in the kernel queue is accepted by whoever is accepting.
 
 Checks: `check-super.cx` runs real worker processes (the check program started again) under
 client load: kill -9, crash loop, reload under a steady stream with every request answered once,
-aborted reload, stop with a worker that ignores drain.
+aborted reload, stop with a worker that ignores drain. `check-super-httpd.cx` does the same with
+net.httpd as the worker: each worker serves the supervisor's listener with `hs_listen_on`, steps the
+server from a timer on its control loop, and on drain calls `hs_drain` (no new connections, the open
+ones are answered and closed) and exits when `hs_open_conns` is 0. Do not call `hs_close` as the
+drain: it closes the connections it has accepted, and a reload then loses requests.
 
 Windows: no descriptor table to map sockets into, so the route there starts the program again and
 hands the listener and the channel over with `WSADuplicateSocket`; it comes with `sy_fd_send` in std
