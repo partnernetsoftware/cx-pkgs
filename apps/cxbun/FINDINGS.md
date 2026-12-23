@@ -24,6 +24,8 @@ ratios, not as exact figures.
 | F9 | The default backend refuses `T x = a.b[i];` for a struct `T`; Tape compiles it | refused |
 | F10 | std has no directory handles on all six targets: no listing or `stat` relative to an open directory on Windows, no link kind in a Windows listing, no file identity from `sy_stat` there, names above 255 bytes end a listing | std |
 | F11 | The default backend for arm64 does not find a struct member whose name has 32 characters or more; x86_64 and Tape do | refused |
+| F12 | The libc routines for small blocks are slow: `memmove` to an overlapping place, `memcmp`, `strlen`, and to a lesser degree `memcpy`, `malloc` and `free` | 14x, 5x to 10x, 6x to 10x, 3x and 2.5x glibc |
+| F13 | Under `--via-tape`, a call to a function that is `static` in another module is reported as "Tape parser stopped near" some other statement; the default backend names the function and the cause | message |
 
 Together, on the whole part: 6.4 million `satisfies` calls take 8.4 to 9.1 s on the default
 backend and 9.3 to 9.5 s on Tape, against 1.34 s for `gcc -O2` and 4.55 s for `gcc -O0`. cx is
@@ -76,6 +78,24 @@ directory while it changed). Two things had to be fixed on the way, both found b
 that comparison within minutes and neither a cx problem: the port opened `link/..` afresh where
 upstream goes on with the directory it holds open, and a test harness of mine dropped an empty
 field. F9 and F10 below came out of this part.
+
+The fourth part, `node:path` (900 lines: byte loops over short texts, with small copies around
+them), is the first where cx falls behind unoptimized C by more than the usual factor. 2.4
+million rounds of `normalize`, `join`, `relative`, `parse`, `basename`, `dirname` and `extname`
+on eight paths (16.8 million calls):
+
+| cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0, the same calls from JavaScript |
+| --- | --- | --- | --- | --- |
+| 7.2 to 7.5 s | 5.5 to 5.7 s | 2.7 to 4.0 s | 1.5 s | 2.5 s |
+
+    cx build apps/cxbun/bench-path.cx -o b && time ./b 300000
+
+Tape is the faster backend here by a quarter. Next to the calls and byte loops of F1 and F2, the
+functions lean on `memmove`, `memcpy`, `memcmp`, `strlen` and `malloc` for blocks of a few dozen
+bytes, and those are where cx's libc is furthest from glibc (F12). How the 7 seconds divide
+between the two was not measured. Correctness again gave no trouble: all 754 cases taken from
+Bun's tests and 220,000 random calls compared with Bun 1.5.0 itself passed on the first run, on
+both backends and with the floor compiler. F12 and F13 came out of this part.
 
 ## F1. Small helpers are not inlined, and calls are expensive
 
@@ -312,3 +332,59 @@ names are shortened in `bun/globwalk.cx`. A port that keeps upstream's names wil
 again, and nothing says that the limit exists until the other target is built. F9 and F11 are
 both places where the two backends, or the two targets of one backend, do not accept the same
 language.
+
+## F12. Small blocks in libc
+
+```c
+/* apps/cxbun/bench/smallmem.cx: 40 million calls on blocks of 20 to 51 bytes */
+```
+
+| 40 million of | cx default | cx `--via-tape` | glibc (`gcc -O0 -fno-builtin`) |
+| --- | --- | --- | --- |
+| `memmove`, to a place one byte up that overlaps | 3.76 s | 2.68 s | 0.27 s |
+| `memcpy` | 0.38 s | 0.39 s | 0.13 s |
+| `memcmp`, equal blocks | 1.18 s | 0.60 s | 0.11 s |
+| `strlen`, 16 to 47 bytes | 0.95 s | 1.23 s | 0.16 s |
+| `malloc` + `free`, 40 to 103 bytes | 1.27 s | 1.28 s | 0.50 s |
+
+    ./smallmem 40000000 0     # memmove; 1 memcpy, 2 memcmp, 3 strlen, 4 malloc and free
+
+A `memmove` that has to copy from the top down takes 94 ns for 36 bytes on average, 14 times
+glibc and ten times cx's own `memcpy` of the same block, so that direction is copied a byte at a
+time. `memcmp` and `strlen` are byte loops too by their cost (24 to 30 ns for some 30 bytes).
+Path code does these all day: `normalize` puts a `/` in front of its result with an overlapping
+`memmove`, every command line argument goes through `strlen`, every comparison of two short
+names through `memcmp`. F8 found the same for `realloc`. All of this is the libc that cx ships
+(base), so it goes to cc: word-at-a-time versions of these five would lift every text-handling
+program, not only this one.
+
+## F13. Tape's message for a function that is static in another module
+
+```c
+/* lib/m.cx */
+#pragma cx module m
+typedef struct { const char *p; long n; } sl;
+static sl mk(const char *p, long n) { sl s; s.p = p; s.n = n; return s; }
+long total(sl a) { return a.n + mk("x", 1).n; }
+
+/* main.cx */
+#pragma cx use lib.m
+int main(void) {
+    sl a[2];
+    long i = 0;
+    if (i < 1) a[i] = mk("ab", 2);
+    else { a[i].n = 0; a[i].p = ""; }
+    printf("%ld\n", total(a[0]));
+    return 0;
+}
+```
+
+    cx run main.cx
+    cx: main.cx: CXM-static-cross-unit: unresolved reference to 'mk'; lib/m.cx:3 defines it as static, visible only in that unit. ...
+    cx run --via-tape main.cx
+    cx: Tape parser stopped near  a[i].n = 0; a[i].p = ""; }
+
+The mistake is mine (`mk` should not be `static`), and the default backend says so in one line.
+Tape points at the statement after the call and says nothing of `mk` or of `static`. Met with
+`bnp_make` in the path part: with only the Tape message, the natural reading is that Tape cannot
+compile the `else` block, which is what I first looked for.

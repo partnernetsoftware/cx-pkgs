@@ -68,6 +68,15 @@ answers are in the snapshot file), with this copyright line and the MIT terms pr
 
     Copyright (c) Denis Malinochkin
 
+## Node.js (node:path)
+
+Bun's `src/node_path/lib.rs` says of each function that it is based on the function of the same
+name in `lib/path.js` of Node.js v21.6.1, and its tests in `test/js/node/path` follow Node's
+path tests. `bun/nodepath.cx` follows Bun's file, and so Node's. Node's `lib/path.js` carries
+this copyright line, with the MIT terms printed above under "Bun":
+
+    Copyright Joyent, Inc. and other Node contributors.
+
 ## node-semver
 
 Bun's `semver.test.ts` includes cases from the test fixtures of

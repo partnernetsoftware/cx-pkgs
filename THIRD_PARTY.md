@@ -28,7 +28,7 @@ need from cx) are ours.
 
 `apps/cxbun` is a rewrite in cx of parts of Bun (MIT), and its test vectors are taken from Bun's
 tests, parts of which come from node-semver (ISC) and, for glob, from micromatch, glob-match,
-globlin and fast-glob (MIT), as is part of Bun's glob matcher itself. No upstream source file is included. The
+globlin and fast-glob (MIT), as is part of Bun's glob matcher itself, and for node:path from Node.js (MIT), which Bun's path code follows. No upstream source file is included. The
 notices are in `apps/cxbun/NOTICE.md`; the upstream commit and paths are in `apps/cxbun/upstream.tsv`.
 
 ## Libraries loaded at run time
