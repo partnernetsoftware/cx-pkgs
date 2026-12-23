@@ -319,6 +319,11 @@ These are the places where a pass here can still fail on Windows, or the reverse
 
 - An image that allows it (`DYNAMICBASE` with relocations) is loaded at a random address in the
   range Windows uses, never at its preferred one; `W32_NOASLR=1` turns that off.
+- The shared data page at `0x7ffe0000` is there for programs that read the clock from it (the
+  Go runtime does): the interrupt time, the system time, the tick count, the version numbers,
+  the system root and the processor feature bytes. It is filled when it is read: each read
+  costs a fault and one single-stepped instruction, so a loop that polls it is slow, and the
+  other fields read as zero.
 - An image without relocations must sit at its own address. The runner itself occupies
   0x400000 to about 0x4600000, so a fixed image there (what tcc links by default, and old 32-bit
   style link settings) does not load: the run ends with "the image has no relocations and its
@@ -338,7 +343,15 @@ These are the places where a pass here can still fail on Windows, or the reverse
   show here. A wait is a nap-and-look-again loop: a thread wakes up to 2 ms after the thing it
   waits for, and waking one sleeper of a condition variable wakes all of them. Locks are not
   fair. With one thread, a wait that nothing can end stops the run with a message instead of
-  hanging. Not done: `SuspendThread`, `TerminateThread`, thread priorities, APCs, thread pools
+  hanging. `SuspendThread` stops another thread at its next instruction in program code, or
+  when it comes back from the call it is in (a thread inside a call is taken as stopped at once,
+  with the context of its caller); `GetThreadContext` and `SetThreadContext` read and change a
+  thread that is stopped that way, and only such a thread. Timer queues
+  (`CreateTimerQueueTimer`) run each timer on a thread of its own. Wait completion packets
+  (`NtCreateWaitCompletionPacket`, `NtAssociateWaitCompletionPacket`,
+  `NtCancelWaitCompletionPacket`) are looked at when a thread asks the completion port for a
+  packet. Affinity masks are kept and given back but not passed to the host.
+  Not done: `TerminateThread`, thread priorities, APCs, thread pools
   (but see registered waits below), fibers (`FlsAlloc` slots exist, their callbacks run at thread
   end), named mutexes and semaphores. Waitable timers exist (no completion routine). An alertable
   wait is a plain wait, since nothing queues an APC.
@@ -524,9 +537,17 @@ exception, an unwind that collides with one in progress, a throw from a catch bl
   `RtlAddGrowableFunctionTable` are not there.
 - The context a handler gets for `RaiseException` is the caller's: the registers a function
   keeps and the stack pointer are exact, the others are zero.
-- `_CxxThrowException` raises the exception, but the handlers of Visual C++'s runtime DLLs
-  (`__CxxFrameHandler3` / `4`) are not written yet: a program that uses `vcruntime140.dll` ends
-  by that name at its first throw.
+- `__CxxFrameHandler` / `__CxxFrameHandler3`, the frame handler of Visual C++'s runtime DLLs
+  (`msvcrt.dll`, `vcruntime140.dll`), is written from the published layout of the compiler's
+  tables: catch by type, by base class, by pointer, by reference and `catch (...)`, destructors
+  of the frames passed, rethrow, a throw from a catch block, nested try blocks, a catch block
+  that throws past itself, the exception object destroyed when its last catch block is left.
+  `check-win32` runs a small program built by clang for the MSVC target through all of these.
+  Not written: `__CxxFrameHandler4` (the compressed tables of `vcruntime140_1.dll`),
+  exception specifications, `std::exception_ptr`, catching a structured exception in
+  `catch (...)`, and the C++ library `msvcp140.dll` itself. A bare `throw;` with nothing being
+  handled, and an exception that leaves a destructor during unwinding, end the run with a
+  message, as `terminate()` does.
 - `DebugBreak` raises a breakpoint exception; nothing here is a debugger.
 
 ## Programs not built by cx
@@ -552,6 +573,9 @@ What was tried, and what each still needs (December 2026):
 | ruff 0.8.4 (`ruff.exe` from the PyPI wheel for win_amd64: Rust for the MSVC target, 27 MB) | `check --select ALL` over 495 Python files prints 62,332 findings in about 0.5 s; the native Linux ruff of the same version prints the same lines plus two of a rule that looks at the executable bit, which this Windows build does not report. `format --diff` works |
 | C++ and SEH test programs: mingw-w64 g++ (static libstdc++), clang for the MSVC target with `__try` | throw and catch through several frames with destructors, rethrow, a throw inside a catch block, `std::out_of_range` from the library, 20,000 throws in a loop; an uncaught exception ends with libstdc++'s "terminate called" text; `__except` filters with all three answers, `__finally`, `__leave`, an access violation and a division by zero caught where they happen | checked against what the sources say they print, not against a Windows machine |
 | cmake 3.31.2 (`cmake.exe` from the PyPI wheel: Visual C++, static runtime, libuv) | `--version`, `--help`, `-P` scripts (`string(JSON)` with its errors, which are C++ exceptions inside cmake; `math`, `list`, regular expressions, hashes, `file(WRITE/READ/GLOB)`), `-E echo`, `-E md5sum` equal to the host's | `execute_process` does not start a child yet (libuv asks for job object limits that are not there); `-E tar` needs `GetUserDefaultLocaleName` |
+| 7-Zip 21.07 console program (`7za.exe` from the npm package `7zip-bin`: Visual C++ against `msvcrt.dll`) | `i`, `a` to 7z, zip, gzip and tar (also encrypted with hidden names, and with 4 threads), `l`, `t`, `x` with the files coming back byte for byte, `h`, `rn`, `d`, `u`, `b` with 1 and 2 threads; a missing archive, a wrong password and a file that is no archive end with its exit code 2. Of its 139 imports 34 were missing; 4 still are and none was called | `SetFileSecurityW`, `OpenFileMappingW`, `GetLogicalDriveStringsW`, `__dllonexit`; large pages were not tried |
+| shfmt 3.15.0 (`shfmt.exe` from its release page: Go) | `--version`, formatting a file and standard input, `-d`, `-l`, `-w` over 200 files, the message for a syntax error; 40 runs in a row gave the same output. Of its 47 imports 9 were missing: the Go runtime reads the clock from the shared data page at `0x7ffe0000`, stops its own threads to switch goroutines and waits through wait completion packets | `RaiseFailFastException` (not called) |
+| ShellCheck 0.12.0 (`shellcheck.exe` from its release page: Haskell, GHC with the UCRT) | `--version`, the default, `gcc`, `json` and `diff` output formats, a script on standard input, exit code 2 for a missing file; 30 runs in a row gave the same output. Of its 369 imports 103 were missing; 80 still are and none was called | the 80 uncalled imports (dbghelp, console input records, directory change notices among them) |
 | clang-format 19.1.5 (PyPI wheel: Visual C++ with the runtime DLLs) | does not start: it needs `msvcp140.dll`, `vcruntime140.dll` and `vcruntime140_1.dll` (the C++ library and C++ exceptions), which are not written here |
 
 ## The C runtime
