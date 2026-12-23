@@ -97,7 +97,9 @@ progfuzz prep-sqlite --src pkgs/sqlite/amalg --c-ref CC --c-cx CX.COM --dir DIR 
   unsigned char, short, int and long long, float and double. Every case differs from gcc on the
   default x86_64 backend of v0.5.150 (the read takes eight bytes instead of one element, for example
   `long long f(int *p) { return (long long)*(++p); }` on `{7, 9, 13, 15}` from index 2 gives a wrong
-  value); `--via-tape` and lnx/arm64 are clean.
+  value); `--via-tape` and lnx/arm64 are clean. Also covers stores through `*++p = v` / `*--p = v` after a statement of another
+  type (the whole array is printed afterwards, to see an overwritten neighbour), the value of `p++` (`(p++) == q`, `p - q`) and
+  `p++;` / `++p;` as their own statements (the step of a `float *` parameter).
 - `--gen variadic`: variadic functions with 1-7 variadic arguments (int, long long, unsigned, double,
   string pointers) behind a fixed lead that is a plain int, a `double` or a by-value struct (16 and
   24 bytes). Each is called directly, through a pointer to a variadic function type and through a
