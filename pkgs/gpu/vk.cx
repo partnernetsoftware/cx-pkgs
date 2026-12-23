@@ -1,0 +1,517 @@
+#pragma cx module vk
+#pragma cx use sys.dlcall
+#pragma cx use sys.ffi
+#pragma cx use sys.winbridge
+/* pkgs/gpu/vk.cx -- GPU compute through the system's Vulkan library, pure .cx.
+ *
+ * The library (libvulkan.so.1 on Linux, vulkan-1.dll on Windows, both installed with the GPU
+ * driver or the distribution) is loaded at run time through sys.dlcall / sys.ffi; nothing is
+ * linked in and no header is used. Every Vulkan structure this file needs is declared below with
+ * the layout the Vulkan 1.0 specification gives on 64-bit targets. macOS has no system Vulkan
+ * (its interface is Metal): gv_open tries libvulkan.1.dylib, which exists only when the user
+ * installed a Vulkan layer, and returns -ENOENT otherwise.
+ *
+ * One job = one compute shader (SPIR-V words, entry point "main") over one storage buffer at
+ * set 0 binding 0:
+ *   gv_open(&c)                                           load, pick a device, make a queue
+ *   gv_submit(&c, spv, nwords, data, nbytes, groups, &j)  copy data in, queue the work, return
+ *   gv_poll(&c, &j)                                       1 finished, 0 running, negative error
+ *   gv_wait(&c, &j, timeout_ns)                           block until finished: 0 or -ETIMEDOUT
+ *   gv_finish(&c, &j, out, nbytes)                        copy the buffer out and free the job
+ *   gv_close(&c)
+ * gv_submit returns as soon as the device has the work, so several jobs can be in flight;
+ * gv_poll is the readiness question an event loop asks. gv_finish waits first if the job is
+ * still running.
+ *
+ * Device choice: discrete GPU, then integrated, then virtual, then other, then a CPU
+ * implementation (Mesa lavapipe). gv_kind reports which one was taken, gv_name its name.
+ *
+ * Results are 0 or -errno: -ENOENT no Vulkan library, -ENODEV no usable device, -EINVAL bad
+ * argument, -ENOMEM, -ETIMEDOUT, -EIO for any other Vulkan failure (gv_vkerr returns its
+ * VkResult). One context is used from one thread at a time. */
+
+enum {
+    GV_KIND_OTHER = 0, GV_KIND_INTEGRATED = 1, GV_KIND_DISCRETE = 2, GV_KIND_VIRTUAL = 3, GV_KIND_CPU = 4
+};
+
+enum {
+    GV_CreateInstance, GV_DestroyInstance, GV_EnumeratePhysicalDevices, GV_GetPhysicalDeviceProperties,
+    GV_GetPhysicalDeviceQueueFamilyProperties, GV_GetPhysicalDeviceMemoryProperties, GV_CreateDevice,
+    GV_DestroyDevice, GV_GetDeviceQueue, GV_CreateCommandPool, GV_DestroyCommandPool, GV_CreateBuffer,
+    GV_DestroyBuffer, GV_GetBufferMemoryRequirements, GV_AllocateMemory, GV_FreeMemory,
+    GV_BindBufferMemory, GV_MapMemory, GV_CreateShaderModule, GV_DestroyShaderModule,
+    GV_CreateDescriptorSetLayout, GV_DestroyDescriptorSetLayout, GV_CreatePipelineLayout,
+    GV_DestroyPipelineLayout, GV_CreateComputePipelines, GV_DestroyPipeline, GV_CreateDescriptorPool,
+    GV_DestroyDescriptorPool, GV_AllocateDescriptorSets, GV_UpdateDescriptorSets,
+    GV_AllocateCommandBuffers, GV_FreeCommandBuffers, GV_BeginCommandBuffer, GV_CmdBindPipeline,
+    GV_CmdBindDescriptorSets, GV_CmdDispatch, GV_EndCommandBuffer, GV_CreateFence, GV_DestroyFence,
+    GV_QueueSubmit, GV_WaitForFences, GV_GetFenceStatus, GV_DeviceWaitIdle,
+    GV_NFN
+};
+
+typedef unsigned long long gv_u64;
+
+typedef struct gv_ctx {
+    void *lib;
+    void *fn[GV_NFN];
+    void *inst;
+    void *phys;
+    void *dev;
+    void *queue;
+    gv_u64 pool;
+    unsigned int family;
+    unsigned int memtypes;      /* bit i set: memory type i is host visible and coherent */
+    int kind;
+    int vkerr;
+    unsigned int api;
+    char name[256];
+} gv_ctx;
+
+typedef struct gv_job {
+    gv_u64 buf, mem, shader, dsl, pl, pipe, dpool, fence;
+    void *cmd;
+    void *map;
+    long nbytes;
+    int live;
+} gv_job;
+
+/* same order as the GV_ enum */
+static const char *gv_names[GV_NFN] = {
+    "vkCreateInstance", "vkDestroyInstance", "vkEnumeratePhysicalDevices", "vkGetPhysicalDeviceProperties",
+    "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceMemoryProperties", "vkCreateDevice",
+    "vkDestroyDevice", "vkGetDeviceQueue", "vkCreateCommandPool", "vkDestroyCommandPool", "vkCreateBuffer",
+    "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkAllocateMemory", "vkFreeMemory",
+    "vkBindBufferMemory", "vkMapMemory", "vkCreateShaderModule", "vkDestroyShaderModule",
+    "vkCreateDescriptorSetLayout", "vkDestroyDescriptorSetLayout", "vkCreatePipelineLayout",
+    "vkDestroyPipelineLayout", "vkCreateComputePipelines", "vkDestroyPipeline", "vkCreateDescriptorPool",
+    "vkDestroyDescriptorPool", "vkAllocateDescriptorSets", "vkUpdateDescriptorSets",
+    "vkAllocateCommandBuffers", "vkFreeCommandBuffers", "vkBeginCommandBuffer", "vkCmdBindPipeline",
+    "vkCmdBindDescriptorSets", "vkCmdDispatch", "vkEndCommandBuffer", "vkCreateFence", "vkDestroyFence",
+    "vkQueueSubmit", "vkWaitForFences", "vkGetFenceStatus", "vkDeviceWaitIdle"
+};
+
+/* Vulkan 1.0 structures (64-bit layout). Handles that are not dispatchable are 64-bit integers. */
+typedef struct gv_app_info {
+    unsigned int sType; const void *pNext; const char *app; unsigned int app_ver;
+    const char *engine; unsigned int engine_ver; unsigned int api;
+} gv_app_info;
+typedef struct gv_inst_info {
+    unsigned int sType; const void *pNext; unsigned int flags; const gv_app_info *app;
+    unsigned int nlayers; const char **layers; unsigned int next_count; const char **exts;
+} gv_inst_info;
+typedef struct gv_qfam {
+    unsigned int flags; unsigned int count; unsigned int ts_bits; unsigned int gran[3];
+} gv_qfam;
+typedef struct gv_memtype { unsigned int flags; unsigned int heap; } gv_memtype;
+typedef struct gv_memheap { gv_u64 size; unsigned int flags; } gv_memheap;
+typedef struct gv_memprops {
+    unsigned int ntypes; gv_memtype types[32]; unsigned int nheaps; gv_memheap heaps[16];
+} gv_memprops;
+typedef struct gv_queue_info {
+    unsigned int sType; const void *pNext; unsigned int flags; unsigned int family;
+    unsigned int count; const float *prio;
+} gv_queue_info;
+typedef struct gv_dev_info {
+    unsigned int sType; const void *pNext; unsigned int flags; unsigned int nqueues;
+    const gv_queue_info *queues; unsigned int nlayers; const char **layers;
+    unsigned int next_count; const char **exts; const void *features;
+} gv_dev_info;
+typedef struct gv_pool_info {
+    unsigned int sType; const void *pNext; unsigned int flags; unsigned int family;
+} gv_pool_info;
+typedef struct gv_buf_info {
+    unsigned int sType; const void *pNext; unsigned int flags; gv_u64 size; unsigned int usage;
+    unsigned int sharing; unsigned int nidx; const unsigned int *idx;
+} gv_buf_info;
+typedef struct gv_memreq { gv_u64 size; gv_u64 align; unsigned int type_bits; } gv_memreq;
+typedef struct gv_alloc_info {
+    unsigned int sType; const void *pNext; gv_u64 size; unsigned int type;
+} gv_alloc_info;
+typedef struct gv_shader_info {
+    unsigned int sType; const void *pNext; unsigned int flags; unsigned long nbytes;
+    const unsigned int *code;
+} gv_shader_info;
+typedef struct gv_dsl_binding {
+    unsigned int binding; unsigned int type; unsigned int count; unsigned int stages;
+    const void *samplers;
+} gv_dsl_binding;
+typedef struct gv_dsl_info {
+    unsigned int sType; const void *pNext; unsigned int flags; unsigned int n;
+    const gv_dsl_binding *bindings;
+} gv_dsl_info;
+typedef struct gv_pl_info {
+    unsigned int sType; const void *pNext; unsigned int flags; unsigned int nsets;
+    const gv_u64 *sets; unsigned int npush; const void *push;
+} gv_pl_info;
+typedef struct gv_stage_info {
+    unsigned int sType; const void *pNext; unsigned int flags; unsigned int stage; gv_u64 module;
+    const char *name; const void *spec;
+} gv_stage_info;
+typedef struct gv_pipe_info {
+    unsigned int sType; const void *pNext; unsigned int flags; gv_stage_info stage; gv_u64 layout;
+    gv_u64 base; int base_index;
+} gv_pipe_info;
+typedef struct gv_dpool_size { unsigned int type; unsigned int count; } gv_dpool_size;
+typedef struct gv_dpool_info {
+    unsigned int sType; const void *pNext; unsigned int flags; unsigned int max_sets;
+    unsigned int n; const gv_dpool_size *sizes;
+} gv_dpool_info;
+typedef struct gv_dset_info {
+    unsigned int sType; const void *pNext; gv_u64 pool; unsigned int n; const gv_u64 *layouts;
+} gv_dset_info;
+typedef struct gv_dbuf_info { gv_u64 buf; gv_u64 off; gv_u64 range; } gv_dbuf_info;
+typedef struct gv_write {
+    unsigned int sType; const void *pNext; gv_u64 set; unsigned int binding; unsigned int elem;
+    unsigned int count; unsigned int type; const void *image; const gv_dbuf_info *buf;
+    const void *view;
+} gv_write;
+typedef struct gv_cmd_info {
+    unsigned int sType; const void *pNext; gv_u64 pool; unsigned int level; unsigned int count;
+} gv_cmd_info;
+typedef struct gv_begin_info {
+    unsigned int sType; const void *pNext; unsigned int flags; const void *inherit;
+} gv_begin_info;
+typedef struct gv_fence_info { unsigned int sType; const void *pNext; unsigned int flags; } gv_fence_info;
+typedef struct gv_submit_info {
+    unsigned int sType; const void *pNext; unsigned int nwait; const gv_u64 *wait;
+    const unsigned int *wait_stages; unsigned int ncmd; void **cmds; unsigned int nsig;
+    const gv_u64 *sig;
+} gv_submit_info;
+
+typedef long (*gv_fn8)(gv_u64, gv_u64, gv_u64, gv_u64, gv_u64, gv_u64, gv_u64, gv_u64);
+
+static void *gv_lib_open(void) {
+#if defined(_WIN32)
+    return sy_ffi_dlopen("vulkan-1.dll", 0);
+#elif defined(__APPLE__)
+    return sy_dlopen("libvulkan.1.dylib", 2);
+#else
+    return sy_dlopen("libvulkan.so.1", 2);
+#endif
+}
+
+static void *gv_lib_sym(void *lib, const char *name) {
+#if defined(_WIN32)
+    return sy_ffi_dlsym(lib, name);
+#else
+    return sy_dlsym(lib, name);
+#endif
+}
+
+static void gv_lib_close(void *lib) {
+#if defined(_WIN32)
+    sy_ffi_dlclose(lib);
+#else
+    sy_dlclose(lib);
+#endif
+}
+
+/* Every Vulkan call this file makes takes at most eight integer or pointer arguments, so one
+   shape covers them all: unused trailing arguments are ignored by the callee. Windows goes
+   through the host-ABI bridge. */
+static long gv_call(void *fn, int n, gv_u64 a0, gv_u64 a1, gv_u64 a2, gv_u64 a3, gv_u64 a4,
+                    gv_u64 a5, gv_u64 a6, gv_u64 a7) {
+#if defined(_WIN32)
+    gv_u64 a[12];
+    a[0] = a0; a[1] = a1; a[2] = a2; a[3] = a3; a[4] = a4; a[5] = a5; a[6] = a6; a[7] = a7;
+    a[8] = 0; a[9] = 0; a[10] = 0; a[11] = 0;
+    return (long)sy_win_hostcall12((gv_u64)fn, a, n);
+#else
+    (void)n;
+    gv_fn8 f = (gv_fn8)fn;
+    return f(a0, a1, a2, a3, a4, a5, a6, a7);
+#endif
+}
+
+#define GV_P(x) ((gv_u64)(unsigned long)(x))
+
+/* a call that returns VkResult: 0, or the mapped error with the code kept in c->vkerr */
+static int gv_res(gv_ctx *c, long r) {
+    int v = (int)r;
+    if (v == 0) return 0;
+    c->vkerr = v;
+    if (v == -1 || v == -2) return -ENOMEM;
+    return -EIO;
+}
+
+static int gv_rank(unsigned int type) {
+    if (type == GV_KIND_DISCRETE) return 5;
+    if (type == GV_KIND_INTEGRATED) return 4;
+    if (type == GV_KIND_VIRTUAL) return 3;
+    if (type == GV_KIND_OTHER) return 2;
+    return 1;
+}
+
+/* the first queue family of `phys` that does compute, or -1 */
+static int gv_compute_family(gv_ctx *c, void *phys) {
+    gv_qfam fam[16];
+    unsigned int n, i;
+    n = 16;
+    memset(fam, 0, sizeof(fam));
+    gv_call(c->fn[GV_GetPhysicalDeviceQueueFamilyProperties], 3, GV_P(phys), GV_P(&n), GV_P(fam), 0, 0, 0, 0, 0);
+    for (i = 0; i < n && i < 16; i = i + 1) {
+        if ((fam[i].flags & 2U) && fam[i].count > 0) return (int)i;
+    }
+    return -1;
+}
+
+static int gv_pick(gv_ctx *c) {
+    void *devs[16];
+    unsigned char props[1024];
+    unsigned int n, i, type;
+    int best, fam, rc;
+    n = 16;
+    memset(devs, 0, sizeof(devs));
+    rc = (int)gv_call(c->fn[GV_EnumeratePhysicalDevices], 3, GV_P(c->inst), GV_P(&n), GV_P(devs), 0, 0, 0, 0, 0);
+    if (rc != 0 && rc != 5) return gv_res(c, rc);      /* 5 = VK_INCOMPLETE: more than 16, fine */
+    best = 0;
+    for (i = 0; i < n && i < 16; i = i + 1) {
+        fam = gv_compute_family(c, devs[i]);
+        if (fam < 0) continue;
+        memset(props, 0, sizeof(props));
+        gv_call(c->fn[GV_GetPhysicalDeviceProperties], 2, GV_P(devs[i]), GV_P(props), 0, 0, 0, 0, 0, 0);
+        memcpy(&type, props + 16, 4);
+        if (gv_rank(type) > best) {
+            best = gv_rank(type);
+            c->phys = devs[i];
+            c->family = (unsigned int)fam;
+            c->kind = (int)type;
+            memcpy(&c->api, props, 4);
+            memcpy(c->name, props + 20, 255);
+            c->name[255] = 0;
+        }
+    }
+    if (!best) return -ENODEV;
+    return 0;
+}
+
+static int gv_make_device(gv_ctx *c) {
+    gv_memprops mp;
+    gv_queue_info qi;
+    gv_dev_info di;
+    gv_pool_info pi;
+    float prio;
+    unsigned int i;
+    int rc;
+    memset(&mp, 0, sizeof(mp));
+    gv_call(c->fn[GV_GetPhysicalDeviceMemoryProperties], 2, GV_P(c->phys), GV_P(&mp), 0, 0, 0, 0, 0, 0);
+    c->memtypes = 0;
+    for (i = 0; i < mp.ntypes && i < 32; i = i + 1) {
+        if ((mp.types[i].flags & 6U) == 6U) c->memtypes = c->memtypes | (1U << i);
+    }
+    if (!c->memtypes) return -ENODEV;
+    prio = 1.0f;
+    memset(&qi, 0, sizeof(qi));
+    qi.sType = 2; qi.family = c->family; qi.count = 1; qi.prio = &prio;
+    memset(&di, 0, sizeof(di));
+    di.sType = 3; di.nqueues = 1; di.queues = &qi;
+    rc = gv_res(c, gv_call(c->fn[GV_CreateDevice], 4, GV_P(c->phys), GV_P(&di), 0, GV_P(&c->dev), 0, 0, 0, 0));
+    if (rc) return rc;
+    gv_call(c->fn[GV_GetDeviceQueue], 4, GV_P(c->dev), c->family, 0, GV_P(&c->queue), 0, 0, 0, 0);
+    memset(&pi, 0, sizeof(pi));
+    pi.sType = 39; pi.family = c->family;
+    return gv_res(c, gv_call(c->fn[GV_CreateCommandPool], 4, GV_P(c->dev), GV_P(&pi), 0, GV_P(&c->pool), 0, 0, 0, 0));
+}
+
+void gv_close(gv_ctx *c) {
+    if (!c) return;
+    if (c->dev) {
+        gv_call(c->fn[GV_DeviceWaitIdle], 1, GV_P(c->dev), 0, 0, 0, 0, 0, 0, 0);
+        if (c->pool) gv_call(c->fn[GV_DestroyCommandPool], 3, GV_P(c->dev), c->pool, 0, 0, 0, 0, 0, 0);
+        gv_call(c->fn[GV_DestroyDevice], 2, GV_P(c->dev), 0, 0, 0, 0, 0, 0, 0);
+    }
+    if (c->inst) gv_call(c->fn[GV_DestroyInstance], 2, GV_P(c->inst), 0, 0, 0, 0, 0, 0, 0);
+    if (c->lib) gv_lib_close(c->lib);
+    memset(c, 0, sizeof(*c));
+}
+
+int gv_open(gv_ctx *c) {
+    gv_app_info ai;
+    gv_inst_info ii;
+    int i, rc;
+    if (!c) return -EINVAL;
+    memset(c, 0, sizeof(*c));
+    c->lib = gv_lib_open();
+    if (!c->lib) return -ENOENT;
+    for (i = 0; i < GV_NFN; i = i + 1) {
+        c->fn[i] = gv_lib_sym(c->lib, gv_names[i]);
+        if (!c->fn[i]) { gv_lib_close(c->lib); memset(c, 0, sizeof(*c)); return -ENOENT; }
+    }
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = 0; ai.app = "cx"; ai.engine = "cx gpu.vk"; ai.api = 1U << 22;      /* Vulkan 1.0 */
+    memset(&ii, 0, sizeof(ii));
+    ii.sType = 1; ii.app = &ai;
+    rc = gv_res(c, gv_call(c->fn[GV_CreateInstance], 3, GV_P(&ii), 0, GV_P(&c->inst), 0, 0, 0, 0, 0));
+    if (rc) { i = c->vkerr; gv_lib_close(c->lib); memset(c, 0, sizeof(*c)); c->vkerr = i; return rc == -ENOMEM ? rc : -ENODEV; }
+    rc = gv_pick(c);
+    if (!rc) rc = gv_make_device(c);
+    if (rc) { i = c->vkerr; gv_close(c); c->vkerr = i; return rc; }
+    return 0;
+}
+
+const char *gv_name(const gv_ctx *c) { return c ? c->name : ""; }
+int gv_kind(const gv_ctx *c) { return c ? c->kind : -EINVAL; }
+int gv_vkerr(const gv_ctx *c) { return c ? c->vkerr : 0; }
+
+static void gv_job_free(gv_ctx *c, gv_job *j) {
+    gv_u64 d = GV_P(c->dev);
+    if (j->cmd) gv_call(c->fn[GV_FreeCommandBuffers], 4, d, c->pool, 1, GV_P(&j->cmd), 0, 0, 0, 0);
+    if (j->fence) gv_call(c->fn[GV_DestroyFence], 3, d, j->fence, 0, 0, 0, 0, 0, 0);
+    if (j->dpool) gv_call(c->fn[GV_DestroyDescriptorPool], 3, d, j->dpool, 0, 0, 0, 0, 0, 0);
+    if (j->pipe) gv_call(c->fn[GV_DestroyPipeline], 3, d, j->pipe, 0, 0, 0, 0, 0, 0);
+    if (j->pl) gv_call(c->fn[GV_DestroyPipelineLayout], 3, d, j->pl, 0, 0, 0, 0, 0, 0);
+    if (j->dsl) gv_call(c->fn[GV_DestroyDescriptorSetLayout], 3, d, j->dsl, 0, 0, 0, 0, 0, 0);
+    if (j->shader) gv_call(c->fn[GV_DestroyShaderModule], 3, d, j->shader, 0, 0, 0, 0, 0, 0);
+    if (j->buf) gv_call(c->fn[GV_DestroyBuffer], 3, d, j->buf, 0, 0, 0, 0, 0, 0);
+    if (j->mem) gv_call(c->fn[GV_FreeMemory], 3, d, j->mem, 0, 0, 0, 0, 0, 0);    /* also unmaps */
+    memset(j, 0, sizeof(*j));
+}
+
+/* buffer + host-visible memory holding a copy of data */
+static int gv_job_buffer(gv_ctx *c, gv_job *j, const void *data, long nbytes) {
+    gv_buf_info bi;
+    gv_memreq mr;
+    gv_alloc_info ai;
+    gv_u64 d = GV_P(c->dev);
+    unsigned int ok, i;
+    int rc;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = 12; bi.size = (gv_u64)nbytes; bi.usage = 0x20;      /* storage buffer */
+    rc = gv_res(c, gv_call(c->fn[GV_CreateBuffer], 4, d, GV_P(&bi), 0, GV_P(&j->buf), 0, 0, 0, 0));
+    if (rc) return rc;
+    memset(&mr, 0, sizeof(mr));
+    gv_call(c->fn[GV_GetBufferMemoryRequirements], 3, d, j->buf, GV_P(&mr), 0, 0, 0, 0, 0);
+    ok = mr.type_bits & c->memtypes;
+    if (!ok) return -ENODEV;
+    i = 0;
+    while (!(ok & (1U << i))) i = i + 1;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = 5; ai.size = mr.size; ai.type = i;
+    rc = gv_res(c, gv_call(c->fn[GV_AllocateMemory], 4, d, GV_P(&ai), 0, GV_P(&j->mem), 0, 0, 0, 0));
+    if (rc) return rc;
+    rc = gv_res(c, gv_call(c->fn[GV_BindBufferMemory], 4, d, j->buf, j->mem, 0, 0, 0, 0, 0));
+    if (rc) return rc;
+    rc = gv_res(c, gv_call(c->fn[GV_MapMemory], 6, d, j->mem, 0, ~(gv_u64)0, 0, GV_P(&j->map), 0, 0));
+    if (rc) return rc;
+    memcpy(j->map, data, (size_t)nbytes);
+    j->nbytes = nbytes;
+    return 0;
+}
+
+static int gv_job_pipeline(gv_ctx *c, gv_job *j, const unsigned int *spv, long nwords, gv_u64 *set) {
+    gv_shader_info si;
+    gv_dsl_binding b;
+    gv_dsl_info li;
+    gv_pl_info pi;
+    gv_pipe_info ci;
+    gv_dpool_size ps;
+    gv_dpool_info di;
+    gv_dset_info ai;
+    gv_dbuf_info bi;
+    gv_write w;
+    gv_u64 d = GV_P(c->dev);
+    int rc;
+    memset(&si, 0, sizeof(si));
+    si.sType = 16; si.nbytes = (unsigned long)nwords * 4UL; si.code = spv;
+    rc = gv_res(c, gv_call(c->fn[GV_CreateShaderModule], 4, d, GV_P(&si), 0, GV_P(&j->shader), 0, 0, 0, 0));
+    if (rc) return rc;
+    memset(&b, 0, sizeof(b));
+    b.binding = 0; b.type = 7; b.count = 1; b.stages = 0x20;      /* storage buffer, compute stage */
+    memset(&li, 0, sizeof(li));
+    li.sType = 32; li.n = 1; li.bindings = &b;
+    rc = gv_res(c, gv_call(c->fn[GV_CreateDescriptorSetLayout], 4, d, GV_P(&li), 0, GV_P(&j->dsl), 0, 0, 0, 0));
+    if (rc) return rc;
+    memset(&pi, 0, sizeof(pi));
+    pi.sType = 30; pi.nsets = 1; pi.sets = &j->dsl;
+    rc = gv_res(c, gv_call(c->fn[GV_CreatePipelineLayout], 4, d, GV_P(&pi), 0, GV_P(&j->pl), 0, 0, 0, 0));
+    if (rc) return rc;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = 29; ci.stage.sType = 18; ci.stage.stage = 0x20; ci.stage.module = j->shader;
+    ci.stage.name = "main"; ci.layout = j->pl; ci.base_index = -1;
+    rc = gv_res(c, gv_call(c->fn[GV_CreateComputePipelines], 6, d, 0, 1, GV_P(&ci), 0, GV_P(&j->pipe), 0, 0));
+    if (rc) return rc;
+    ps.type = 7; ps.count = 1;
+    memset(&di, 0, sizeof(di));
+    di.sType = 33; di.max_sets = 1; di.n = 1; di.sizes = &ps;
+    rc = gv_res(c, gv_call(c->fn[GV_CreateDescriptorPool], 4, d, GV_P(&di), 0, GV_P(&j->dpool), 0, 0, 0, 0));
+    if (rc) return rc;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = 34; ai.pool = j->dpool; ai.n = 1; ai.layouts = &j->dsl;
+    rc = gv_res(c, gv_call(c->fn[GV_AllocateDescriptorSets], 3, d, GV_P(&ai), GV_P(set), 0, 0, 0, 0, 0));
+    if (rc) return rc;
+    bi.buf = j->buf; bi.off = 0; bi.range = ~(gv_u64)0;
+    memset(&w, 0, sizeof(w));
+    w.sType = 35; w.set = *set; w.binding = 0; w.count = 1; w.type = 7; w.buf = &bi;
+    gv_call(c->fn[GV_UpdateDescriptorSets], 5, d, 1, GV_P(&w), 0, 0, 0, 0, 0);
+    return 0;
+}
+
+static int gv_job_queue(gv_ctx *c, gv_job *j, gv_u64 set, unsigned int groups) {
+    gv_cmd_info ai;
+    gv_begin_info bi;
+    gv_fence_info fi;
+    gv_submit_info si;
+    gv_u64 d = GV_P(c->dev);
+    int rc;
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = 40; ai.pool = c->pool; ai.level = 0; ai.count = 1;
+    rc = gv_res(c, gv_call(c->fn[GV_AllocateCommandBuffers], 3, d, GV_P(&ai), GV_P(&j->cmd), 0, 0, 0, 0, 0));
+    if (rc) return rc;
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = 42; bi.flags = 1;      /* one-time submit */
+    rc = gv_res(c, gv_call(c->fn[GV_BeginCommandBuffer], 2, GV_P(j->cmd), GV_P(&bi), 0, 0, 0, 0, 0, 0));
+    if (rc) return rc;
+    gv_call(c->fn[GV_CmdBindPipeline], 3, GV_P(j->cmd), 1, j->pipe, 0, 0, 0, 0, 0);
+    gv_call(c->fn[GV_CmdBindDescriptorSets], 8, GV_P(j->cmd), 1, j->pl, 0, 1, GV_P(&set), 0, 0);
+    gv_call(c->fn[GV_CmdDispatch], 4, GV_P(j->cmd), groups, 1, 1, 0, 0, 0, 0);
+    rc = gv_res(c, gv_call(c->fn[GV_EndCommandBuffer], 1, GV_P(j->cmd), 0, 0, 0, 0, 0, 0, 0));
+    if (rc) return rc;
+    memset(&fi, 0, sizeof(fi));
+    fi.sType = 8;
+    rc = gv_res(c, gv_call(c->fn[GV_CreateFence], 4, d, GV_P(&fi), 0, GV_P(&j->fence), 0, 0, 0, 0));
+    if (rc) return rc;
+    memset(&si, 0, sizeof(si));
+    si.sType = 4; si.ncmd = 1; si.cmds = &j->cmd;
+    return gv_res(c, gv_call(c->fn[GV_QueueSubmit], 4, GV_P(c->queue), 1, GV_P(&si), j->fence, 0, 0, 0, 0));
+}
+
+int gv_submit(gv_ctx *c, const unsigned int *spv, long nwords, const void *data, long nbytes,
+              unsigned int groups, gv_job *j) {
+    gv_u64 set;
+    int rc;
+    if (!c || !c->dev || !spv || nwords < 5 || !data || nbytes < 1 || groups < 1 || !j) return -EINVAL;
+    memset(j, 0, sizeof(*j));
+    set = 0;
+    rc = gv_job_buffer(c, j, data, nbytes);
+    if (!rc) rc = gv_job_pipeline(c, j, spv, nwords, &set);
+    if (!rc) rc = gv_job_queue(c, j, set, groups);
+    if (rc) { gv_job_free(c, j); return rc; }
+    j->live = 1;
+    return 0;
+}
+
+int gv_poll(gv_ctx *c, gv_job *j) {
+    int r;
+    if (!c || !c->dev || !j || !j->live) return -EINVAL;
+    r = (int)gv_call(c->fn[GV_GetFenceStatus], 2, GV_P(c->dev), j->fence, 0, 0, 0, 0, 0, 0);
+    if (r == 0) return 1;
+    if (r == 1) return 0;      /* VK_NOT_READY */
+    return gv_res(c, r);
+}
+
+int gv_wait(gv_ctx *c, gv_job *j, long timeout_ns) {
+    int r;
+    if (!c || !c->dev || !j || !j->live || timeout_ns < 0) return -EINVAL;
+    r = (int)gv_call(c->fn[GV_WaitForFences], 5, GV_P(c->dev), 1, GV_P(&j->fence), 1, (gv_u64)timeout_ns, 0, 0, 0);
+    if (r == 2) return -ETIMEDOUT;      /* VK_TIMEOUT */
+    return gv_res(c, r);
+}
+
+int gv_finish(gv_ctx *c, gv_job *j, void *out, long nbytes) {
+    int r;
+    if (!c || !c->dev || !j || !j->live || !out || nbytes < 0 || nbytes > j->nbytes) return -EINVAL;
+    r = (int)gv_call(c->fn[GV_WaitForFences], 5, GV_P(c->dev), 1, GV_P(&j->fence), 1, ~(gv_u64)0, 0, 0, 0);
+    if (r == 0) memcpy(out, j->map, (size_t)nbytes);
+    gv_job_free(c, j);
+    return gv_res(c, r);
+}
