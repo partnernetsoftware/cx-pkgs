@@ -338,10 +338,19 @@ These are the places where a pass here can still fail on Windows, or the reverse
   show here. A wait is a nap-and-look-again loop: a thread wakes up to 2 ms after the thing it
   waits for, and waking one sleeper of a condition variable wakes all of them. Locks are not
   fair. With one thread, a wait that nothing can end stops the run with a message instead of
-  hanging. Not done: `SuspendThread`, `TerminateThread`, thread priorities, APCs, thread pools,
-  fibers (`FlsAlloc` slots exist, their callbacks run at thread end), named mutexes, semaphores
-  and events. Waitable timers exist (no completion routine). An alertable wait is a plain wait,
-  since nothing queues an APC.
+  hanging. Not done: `SuspendThread`, `TerminateThread`, thread priorities, APCs, thread pools
+  (but see registered waits below), fibers (`FlsAlloc` slots exist, their callbacks run at thread
+  end), named mutexes and semaphores. Waitable timers exist (no completion routine). An alertable
+  wait is a plain wait, since nothing queues an APC.
+- Named events are shared by every process of one environment (`--root`), or of one host user
+  without one: the state is a word of a small file mapped by each process
+  (`Windows\System32\config\cx-objects` in the environment), and a name lasts as long as some
+  process has a handle to it, as on Windows. Names compare without case and `Local\` is the
+  namespace they are in anyway; a name in `Global\`, one with a backslash in it or one longer
+  than 80 bytes ends the run by name. A handle to a named event is not inherited by a child.
+  `RegisterWaitForSingleObject` gives each registered wait a thread of its own, which calls back
+  each time the object is signalled (once with `WT_EXECUTEONLYONCE`) until `UnregisterWait`; other
+  flags end the run. This is what lets std send a Windows child a SIGTERM it can catch.
 - No frame-based exception unwinding (`__try`/C++ exceptions); function tables are stored only.
 - File names: case is ignored for ASCII letters only. Share modes are not enforced. A file that
   is open can be deleted or renamed.

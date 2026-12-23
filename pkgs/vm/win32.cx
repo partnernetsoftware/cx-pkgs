@@ -652,6 +652,7 @@ static void w3_sleep_ms(U ms) { long ts[2]; ts[0] = (long)(ms / 1000); ts[1] = (
 #define W3_K_THR 11                         /* a thread made by CreateThread */
 #define W3_K_SEM 12
 #define W3_K_IOCP 14                        /* an I/O completion port: p = struct w3_iocp */
+#define W3_K_RWAIT 15                       /* a registered wait (RegisterWaitForSingleObject): p = struct w3_rw */
 #define W3_K_WTIMER 13                      /* waitable timer: a due time (monotonic ns, 0 unset), b period ns, c manual reset */
 struct w3_obj { int kind, refs; long a, b, c; void *p; };
 static struct w3_obj g_obj[W3_NOBJ];
@@ -669,6 +670,9 @@ static struct w3_obj *w3_obj(U h, int kind) {
     if (i >= W3_NOBJ || !g_obj[i].kind || (kind && g_obj[i].kind != kind)) return 0;
     return &g_obj[i];
 }
+/* an event's state: its own, or for a named event the word every process shares (see "named events") */
+static int w3_ev_get(struct w3_obj *o) { return o->p ? *(volatile int *)o->p : (int)o->b; }
+static void w3_ev_put(struct w3_obj *o, int v) { if (o->p) *(volatile int *)o->p = v; else o->b = v; }
 static U w3_obj_new(int kind, struct w3_obj **out) {
     for (int i = 0; i < W3_NOBJ; i++)
         if (!g_obj[i].kind) {
@@ -866,7 +870,7 @@ static void w3_ov_set(U ov, U status, U n) {
     if (!ov) return;
     w3_st64((void *)ov, status); w3_st64((unsigned char *)ov + 8, n);
     struct w3_obj *e = w3_obj(w3_ld64((unsigned char *)ov + 24), W3_K_EVENT);
-    if (e) e->b = status != 0x103;
+    if (e) w3_ev_put(e, status != 0x103);
 }
 static void w3_ov_done(U ov, U n) { w3_ov_set(ov, 0, n); }
 static void w3_pend_add(int op, long fd, U ov, U buf, unsigned len) {
@@ -2841,8 +2845,10 @@ static U k_FreeEnvironmentStringsW(U *a) { free((void *)a[0]); return 1; }
 /* ================= kernel32: processes ================= */
 struct w3_proc { long pid; int done, terminated, refs, pgrp, foreign; unsigned code, termcode; long exitfd, resumefd; };
 static long g_exitfd = -1;                  /* where this process reports its full 32-bit exit code */
+static void w3_event_exit(void);
 static void w3_exit_full(U code) {
     w3_ads_flush_all();
+    w3_event_exit();
     if (g_survey == 2) code = 125;
     if (g_exitfd >= 0) { unsigned char b[4]; w3_st32(b, (unsigned)code); XS(LX_write, g_exitfd, b, 4, 0, 0); }
     XS(LX_exit_group, (long)(code & 0xff), 0, 0, 0, 0);
@@ -3277,7 +3283,7 @@ static U k_GetProcessId(U *a) {
 /* tid, done and started are the first three ints, written by another thread or the kernel:
    read through w3_thr_v, and futex calls are given their addresses as T and T + 8 */
 static int w3_thr_v(const void *t, int k) { return ((volatile int *)t)[k]; }
-struct w3_thr { int tid, done, started; unsigned code; U start, arg; unsigned char *teb; U stack, stacksz, alt; int prio; };
+struct w3_thr { int tid, done, started; unsigned code; U start, arg; unsigned char *teb; U stack, stacksz, alt; int prio; void *rw; };
 static volatile int g_nthr = 1;
 static unsigned char g_tls_used[64], g_fls_used[32];
 static U g_fls_cb[32];
@@ -3356,6 +3362,7 @@ static void w3_thr_exit(U code) {
     if (w3_big_mine()) { g_lk_depth = 1; w3_big_unlock(); }
     sy_syscall6(60, 0, 0, 0, 0, 0);                                   /* exit: this thread only */
 }
+static U w3_rw_run(void *rw);
 void w3_thr_main(struct w3_thr *t) {
     U ss[3];
     sy_syscall6(LX_arch_prctl, 0x1001, (long)t->teb, 0, 0, 0);        /* ARCH_SET_GS: from here on g_teb is ours */
@@ -3365,6 +3372,10 @@ void w3_thr_main(struct w3_thr *t) {
     while (!w3_thr_v(t, 2)) sy_syscall6(202, (long)((char *)t + 8), 0, 0, 0, 0);        /* made suspended: futex wait for ResumeThread */
     w3_dll_thread(2);                                                 /* DLL_THREAD_ATTACH */
     w3_tls_call(0, 2);
+    w3_big_lock();                                                    /* the maker sets rw while it holds the lock */
+    void *rw = t->rw;
+    w3_big_unlock();
+    if (rw) w3_thr_exit(w3_rw_run(rw));
     w3_thr_exit(w3_ms(t->start, t->arg, 0, 0, 0));
 }
 static U w3_thr_new(U stacksz, U start, U arg, unsigned flags, unsigned *tidp) {
@@ -3501,38 +3512,276 @@ static U k_ReleaseSemaphore(U *a) {
 
 /* events: with one thread an unset event is set only by a parked overlapped operation that
    completes (w3_pump), and a wait that nothing can end stops the run */
-static U k_CreateEventW(U *a) {
+/* ---- named events ----
+ * A named event is shared by every process that runs in the same environment (--root), or, with no
+ * environment, by the runs of one host user: its state is the first word of a small file, mapped shared, in a
+ * directory of its own (Windows\System32\config\cx-objects under the environment). Each handle keeps a shared
+ * lock on its own open of that file, so the name lasts exactly as long as some process has a handle: a file
+ * nobody locks is a name that is gone. Names compare without case and "Local\" is the namespace they are in
+ * anyway. Waiters look at the word between naps, as they do for every other object here. */
+/* the host file of the object NAME; 0 when the directory cannot be made */
+static int w3_named_path(const char *call, const char *name, char *hp) {
+    static const char hex[] = "0123456789abcdef";
+    long n = 0, k;
+    if (w3_ipre(name, "Local\\")) name += 6;
+    else if (w3_ipre(name, "Global\\")) w3_die_arg(call, "a name in the Global\\ namespace, length", (U)w3_len(name));
+    if (g_cfg_root) {
+        n = w3_len(g_cfg_root);
+        if (n > W3_PATH - 80) return 0;
+        w3_copy(hp, g_cfg_root, n);
+        w3_copy(hp + n, "/Windows", 9); XS(LX_mkdirat, -100, hp, 0755, 0, 0);
+        w3_copy(hp + n, "/Windows/System32", 18); XS(LX_mkdirat, -100, hp, 0755, 0, 0);
+        w3_copy(hp + n, "/Windows/System32/config", 25); XS(LX_mkdirat, -100, hp, 0755, 0, 0);
+        w3_copy(hp + n, "/Windows/System32/config/cx-objects", 36); n += 35;
+    } else {
+        w3_copy(hp, "/tmp/cx-win32-objects-", 22);
+        n = 22 + w3_utoa(hp + 22, (U)XS(102, 0, 0, 0, 0, 0), 10);       /* getuid */
+    }
+    XS(LX_mkdirat, -100, hp, 0700, 0, 0);
+    hp[n++] = '/'; hp[n++] = 'e'; hp[n++] = 'v'; hp[n++] = '-';
+    for (k = 0; name[k]; k++) {
+        unsigned char c = (unsigned char)name[k];
+        if (c >= 'A' && c <= 'Z') c |= 32;
+        if (c == '\\') w3_die_arg(call, "a backslash inside an object name, at", (U)k);
+        if (k >= 80) w3_die_arg(call, "an object name longer than 80 bytes, length", (U)w3_len(name));
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') hp[n++] = (char)c;
+        else { hp[n++] = '%'; hp[n++] = hex[c >> 4]; hp[n++] = hex[c & 15]; }
+    }
+    hp[n] = 0;
+    return 1;
+}
+/* A process that is killed cannot take its names away: whoever makes a new name looks through one buffer's worth
+   of the directory HP is in and removes the files nobody holds a lock on. */
+static void w3_named_sweep(const char *hp) {
+    char dir[W3_PATH + 160], *slash = 0;
+    unsigned char ents[4096];
+    long n = w3_len(hp), d, got, at = 0;
+    w3_copy(dir, hp, n + 1);
+    for (long i = 0; i < n; i++) if (dir[i] == '/') slash = dir + i;
+    if (!slash) return;
+    *slash = 0;
+    d = XS(LX_openat, -100, dir, 0x80000 | 0x10000, 0, 0);            /* O_DIRECTORY */
+    if (d < 0) return;
+    got = XS(LX_getdents64, d, ents, sizeof ents, 0, 0);
+    while (at + 19 < got) {
+        unsigned char *e = ents + at;
+        const char *nm = (const char *)e + 19;
+        if (nm[0] == 'e' && nm[1] == 'v' && nm[2] == '-') {
+            long f = XS(LX_openat, d, nm, 0x80000 | 2, 0, 0);
+            if (f >= 0) {
+                if (XS(LX_flock, f, 2 | 4, 0, 0, 0) == 0) XS(LX_unlinkat, d, nm, 0, 0, 0);
+                XS(LX_close, f, 0, 0, 0, 0);
+            }
+        }
+        at += *(unsigned short *)(void *)(e + 16);
+    }
+    XS(LX_close, d, 0, 0, 0, 0);
+}
+/* The event NAME: made (CREATE) or found. Its handle, with *EXISTED telling whether the name was there already;
+   0 with the error set when it is not there and was not to be made. */
+static U w3_event_named(const char *call, const char *name, int create, int manual, int initial, int *existed) {
+    char hp[W3_PATH + 160];
     struct w3_obj *o;
-    U h = w3_obj_new(W3_K_EVENT, &o);
+    long fd, m;
+    int fresh;
+    *existed = 0;
+    if (!name[0]) { w3_seterr(123); return 0; }
+    if (!w3_named_path(call, name, hp)) { w3_seterr(3); return 0; }
+    if (create) w3_named_sweep(hp);
+    for (int pass = 0;; pass++) {
+        fd = XS(LX_openat, -100, hp, 0x80000 | 2 | (create ? 0x40 : 0), 0600, 0);
+        if (fd < 0) { w3_seterr(create ? w3_e2w(-fd) : 2); return 0; }
+        { long hi = XS(72, fd, 1030, 3000, 0, 0); if (hi >= 0) { XS(LX_close, fd, 0, 0, 0, 0); fd = hi; } }   /* F_DUPFD_CLOEXEC, out of the way of handles */
+        fresh = XS(LX_flock, fd, 2 | 4, 0, 0, 0) == 0;                /* LOCK_EX | LOCK_NB: nobody has a handle */
+        if (!fresh) {
+            /* someone has a handle; if that one is just closing its last (it holds the whole lock for a moment, or the
+               file has lost its name already), look again */
+            unsigned char st[144];
+            long ts[2];
+            if (XS(LX_flock, fd, 1 | 4, 0, 0, 0) == 0 && XS(LX_fstat, fd, st, 0, 0, 0) == 0 && *(unsigned *)(void *)(st + 16) != 0) break;
+            XS(LX_close, fd, 0, 0, 0, 0);
+            if (pass >= 50) { w3_seterr(5); return 0; }
+            ts[0] = 0; ts[1] = 1000000;
+            XS(LX_nanosleep, ts, 0, 0, 0, 0);
+            continue;
+        }
+        if (!create) {                                                /* a name whose last handle is closed */
+            XS(LX_unlinkat, -100, hp, 0, 0, 0);
+            XS(LX_close, fd, 0, 0, 0, 0);
+            w3_seterr(2);
+            return 0;
+        }
+        {
+            unsigned char st[144];
+            int w[2];
+            /* ours alone, unless another maker took the same path away in between */
+            if (XS(LX_fstat, fd, st, 0, 0, 0) < 0 || *(unsigned *)(void *)(st + 16) == 0) { XS(LX_close, fd, 0, 0, 0, 0); if (pass < 8) continue; w3_seterr(5); return 0; }
+            w[0] = initial; w[1] = manual;
+            XS(LX_ftruncate, fd, 0, 0, 0, 0);
+            XS(LX_pwrite, fd, w, 8, 0, 0);
+            XS(LX_flock, fd, 1 | 4, 0, 0, 0);                         /* down to a shared lock: others may open it now */
+        }
+        break;
+    }
+    m = w3_mmap(0, 4096, 3, 1, fd);                                   /* MAP_SHARED */
+    U h = m < 0 ? 0 : w3_obj_new(W3_K_EVENT, &o);
+    if (!h) {
+        if (m >= 0) XS(LX_munmap, m, 4096, 0, 0, 0);
+        XS(LX_close, fd, 0, 0, 0, 0);
+        w3_seterr(8);
+        return 0;
+    }
+    o->p = (void *)m; o->c = fd + 1;
+    o->b = (long)strdup(hp);                                          /* to take the name away with the last handle */
+    o->a = ((volatile int *)m)[1] != 0;
+    *existed = !fresh;
+    return h;
+}
+/* the last handle of this process to a named event is closed */
+static void w3_event_close(struct w3_obj *o) {
+    if (!o->p) return;
+    XS(LX_munmap, (long)o->p, 4096, 0, 0, 0);
+    if (o->b && XS(LX_flock, o->c - 1, 2 | 4, 0, 0, 0) == 0) XS(LX_unlinkat, -100, (const char *)o->b, 0, 0, 0);   /* nobody else has one */
+    XS(LX_close, o->c - 1, 0, 0, 0, 0);
+    free((void *)o->b);
+    o->p = 0; o->b = 0;
+}
+/* a process that ends closes its handles: the names nobody else holds go with it */
+static void w3_event_exit(void) {
+    for (int i = 0; i < W3_NOBJ; i++)
+        if (g_obj[i].kind == W3_K_EVENT && g_obj[i].p && g_obj[i].b && XS(LX_flock, g_obj[i].c - 1, 2 | 4, 0, 0, 0) == 0)
+            XS(LX_unlinkat, -100, (const char *)g_obj[i].b, 0, 0, 0);
+}
+static U w3_event_make(const char *call, const char *name, int manual, int initial) {
+    struct w3_obj *o;
+    int existed = 0;
+    U h;
+    if (name) {
+        h = w3_event_named(call, name, 1, manual, initial, &existed);
+        if (h) w3_seterr(existed ? 183 : 0);                          /* ERROR_ALREADY_EXISTS: the handle is to the old one */
+        return h;
+    }
+    h = w3_obj_new(W3_K_EVENT, &o);
     if (!h) return 0;
-    o->a = a[1] != 0;                                                 /* manual reset */
-    o->b = a[2] != 0;                                                 /* signalled */
-    /* A name is accepted and ignored: this emulator has one process space per run, so no other
-       process can open the event by name (OpenEventA below says "not found"). */
+    o->a = manual;
+    o->b = initial;
     w3_seterr(0);
     return h;
 }
-/* A named event cannot be opened from another emulated process: ERROR_FILE_NOT_FOUND, which makes
-   std fall back to TerminateProcess for a SIGTERM. */
-static U k_OpenEventA(U *a) { (void)a; w3_seterr(2); return 0; }
-/* The thread-pool wait std uses to run a SIGTERM handler: registered, never fired here. */
+static const char *w3_objname_w(const char *call, U w, char *buf, long cap) {
+    if (!w) return 0;
+    if (w3_w2u((const W16 *)w, -1, buf, cap) > cap) w3_die_arg(call, "an object name longer than 80 bytes, length", (U)w3_wlen((const W16 *)w));
+    return buf;
+}
+static U k_CreateEventW(U *a) { char nb[400]; return w3_event_make("CreateEventW", w3_objname_w("CreateEventW", a[3], nb, sizeof nb), a[1] != 0, a[2] != 0); }
+static U k_OpenEventW(U *a) {
+    char nb[400];
+    int existed;
+    if (!a[2]) { w3_seterr(87); return 0; }
+    return w3_event_named("OpenEventW", w3_objname_w("OpenEventW", a[2], nb, sizeof nb), 0, 0, 0, &existed);
+}
+static U k_OpenEventA(U *a) {
+    int existed;
+    if (!a[2]) { w3_seterr(87); return 0; }
+    return w3_event_named("OpenEventA", (const char *)a[2], 0, 0, 0, &existed);
+}
+/* ---- registered waits ----
+ * RegisterWaitForSingleObject: Windows waits on a thread of its pool and calls back there. Here each registered
+ * wait has a thread of its own, which waits in short turns so that UnregisterWait is noticed, and calls
+ * CALLBACK(context, timed out) with no lock held, again and again unless it was asked for once only. */
+struct w3_rw { U h, cb, ctx; unsigned ms; int once; volatile int stop; int done, gone; };
+static int w3_wait_try(U h, int consume);
+static U w3_wait_many(U n, U *hs, int all, unsigned ms);
+static U w3_rw_run(void *rw) {
+    struct w3_rw *w = (struct w3_rw *)rw;
+    for (;;) {
+        int fired = -1, stop;
+        w3_big_lock();
+        U end = w->ms == 0xffffffffu ? 0 : w3_mono_ns() + (U)w->ms * 1000000UL;
+        while (!w->stop) {
+            U h = w->h, r;
+            unsigned turn = 50;
+            if (end) {
+                U now = w3_mono_ns();
+                if (now >= end) { fired = 1; break; }
+                if ((end - now) / 1000000UL < turn) turn = (unsigned)((end - now) / 1000000UL) + 1;
+            }
+            if (!w3_obj(h, 0)) { w->stop = 1; break; }                /* the object's handle was closed under the wait */
+            r = w3_wait_many(1, &h, 0, turn);
+            if (r == 0) { fired = 0; break; }
+            if (r != 0x102) { w->stop = 1; break; }
+        }
+        stop = w->stop;
+        w3_big_unlock();
+        if (stop) break;
+        w3_ms(w->cb, w->ctx, (U)fired, 0, 0);
+        if (w->once) break;
+    }
+    w3_big_lock();
+    w->done = 1;
+    if (w->gone) free(w);
+    w3_big_unlock();
+    return 0;
+}
 static U k_RegisterWaitForSingleObject(U *a) {
     struct w3_obj *o;
-    U h = w3_obj_new(W3_K_EVENT, &o);
-    if (!h) return 0;
-    if (a[0]) *(U *)a[0] = h;
+    struct w3_rw *w;
+    U h, th, c[1];
+    if ((unsigned)a[5] & ~8u) w3_die_arg("RegisterWaitForSingleObject", "flags", a[5]);
+    if (!a[0] || !a[2]) { w3_seterr(87); return 0; }
+    if (!w3_obj(a[1], 0) || w3_wait_try(a[1], 0) < 0) { w3_seterr(6); return 0; }
+    w = (struct w3_rw *)calloc(1, sizeof *w);
+    h = w ? w3_obj_new(W3_K_RWAIT, &o) : 0;
+    if (!h) { free(w); w3_seterr(8); return 0; }
+    w->h = a[1]; w->cb = a[2]; w->ctx = a[3]; w->ms = (unsigned)a[4]; w->once = ((unsigned)a[5] & 8) != 0;
+    o->p = w;
+    th = w3_thr_new(0, a[2], a[3], 0, 0);
+    if (!th) { o->kind = 0; free(w); return 0; }
+    ((struct w3_thr *)w3_obj(th, W3_K_THR)->p)->rw = w;               /* the thread reads it once it has the lock we hold */
+    c[0] = th; k_CloseHandle(c);
+    *(U *)a[0] = h;
     w3_seterr(0);
     return 1;
 }
-static U k_SetEvent(U *a) { struct w3_obj *o = w3_obj(a[0], W3_K_EVENT); if (!o) { w3_seterr(6); return 0; } o->b = 1; return 1; }
-static U k_ResetEvent(U *a) { struct w3_obj *o = w3_obj(a[0], W3_K_EVENT); if (!o) { w3_seterr(6); return 0; } o->b = 0; return 1; }
+/* the wait is taken off: its thread ends at its next turn, or after the callback it is in */
+static void w3_rw_drop(struct w3_rw *w) {
+    w->stop = 1;
+    if (w->done) free(w); else w->gone = 1;
+}
+static U w3_unregister(const char *call, U h, U done_ev) {
+    struct w3_obj *o = w3_obj(h, W3_K_RWAIT);
+    struct w3_rw *w;
+    if (!o) { w3_seterr(6); return 0; }
+    if (done_ev && done_ev != W3_INVALID) w3_die_arg(call, "completion event", done_ev);
+    w = (struct w3_rw *)o->p;
+    w->stop = 1;
+    if (done_ev == W3_INVALID) {                                      /* wait until no callback of it runs any more */
+        long ts[2];
+        while (!w->done) { ts[0] = 0; ts[1] = 1000000; XS(LX_nanosleep, ts, 0, 0, 0, 0); }
+    }
+    w3_rw_drop(w);
+    o->kind = 0;
+    return 1;
+}
+static U k_UnregisterWait(U *a) { return w3_unregister("UnregisterWait", a[0], 0); }
+static U k_UnregisterWaitEx(U *a) { return w3_unregister("UnregisterWaitEx", a[0], a[1]); }
+static U k_SetEvent(U *a) { struct w3_obj *o = w3_obj(a[0], W3_K_EVENT); if (!o) { w3_seterr(6); return 0; } w3_ev_put(o, 1); return 1; }
+static U k_ResetEvent(U *a) { struct w3_obj *o = w3_obj(a[0], W3_K_EVENT); if (!o) { w3_seterr(6); return 0; } w3_ev_put(o, 0); return 1; }
 
 /* 0 signalled, 1 not yet, -1 not waitable */
 static int w3_wait_try(U h, int consume) {
     struct w3_obj *o = w3_obj(h, 0);
     if (!o) return -1;
     if (o->kind == W3_K_PROC || o->kind == W3_K_THREAD) return w3_proc_wait((struct w3_proc *)o->p, 0) ? 0 : 1;
-    if (o->kind == W3_K_EVENT) { if (!o->b) return 1; if (consume && !o->a) o->b = 0; return 0; }
+    if (o->kind == W3_K_EVENT) {
+        if (!w3_ev_get(o)) return 1;
+        if (consume && !o->a) {                                       /* auto-reset: one waiter takes it, in whichever process */
+            if (o->p) { if (!__sync_bool_compare_and_swap((volatile int *)o->p, 1, 0)) return 1; }
+            else o->b = 0;
+        }
+        return 0;
+    }
+    if (o->kind == W3_K_RWAIT) return -1;
     if (o->kind == W3_K_THR) return w3_thr_v(o->p, 1) ? 0 : 1;
     if (o->kind == W3_K_MUTEX) {
         long me = (long)w3_tid();
@@ -3557,7 +3806,7 @@ static U w3_wait_many(U n, U *hs, int all, unsigned ms) {
     for (U i = 0; i < n; i++) {
         struct w3_obj *o = w3_obj(hs[i], 0);
         if (!o || w3_wait_try(hs[i], 0) < 0) { if (w3_h2fd(hs[i]) >= 0 || o) w3_die_arg("WaitFor*Object*", "handle kind, handle", hs[i]); w3_seterr(6); return 0xffffffffUL; }
-        if (o->kind != W3_K_EVENT) only_ev = 0;
+        if (o->kind != W3_K_EVENT || o->p) only_ev = 0;               /* a named event can be set by another process */
     }
     if (n == 1 && ms == 0xffffffffu) {
         struct w3_proc *p = w3_proc_of(hs[0]);
@@ -3570,8 +3819,7 @@ static U w3_wait_many(U n, U *hs, int all, unsigned ms) {
         for (U i = 0; i < n; i++) if (w3_wait_try(hs[i], 0) == 0) { ready++; if (first == n) first = i; }
         if (all ? ready == n : ready > 0) {
             if (all) { for (U i = 0; i < n; i++) w3_wait_try(hs[i], 1); return 0; }
-            w3_wait_try(hs[first], 1);
-            return first;
+            if (w3_wait_try(hs[first], 1) == 0) return first;         /* else another process took it first: wait on */
         }
         if (only_ev && ms == 0xffffffffu && !g_pend_n && !g_sel_n && !g_mt) w3_die_arg("WaitFor*Object*", "wait for ever on events that no thread can set, handle", hs[0]);
         U now = w3_mono_ns();
@@ -4296,6 +4544,8 @@ static void w3_obj_close(struct w3_obj *o) {
         }
     }
     if (o->kind == W3_K_THR && o->p) w3_thr_close((struct w3_thr *)o->p);
+    if (o->kind == W3_K_EVENT) w3_event_close(o);
+    if (o->kind == W3_K_RWAIT && o->p) w3_rw_drop((struct w3_rw *)o->p);
     if (o->kind == W3_K_SNAP || o->kind == W3_K_IOCP) free(o->p);
     if (o->kind == W3_K_MAP) XS(LX_close, o->a, 0, 0, 0, 0);
     if (o->kind == W3_K_JOB && o->p) {
@@ -4797,7 +5047,7 @@ static void w3_sel_note(struct w3_sel *s, unsigned bit, int err) {
     int i = 0;
     while (!((bit >> i) & 1)) i++;
     s->pend |= bit; s->err[i] = err;
-    if (s->pend & s->mask) { struct w3_obj *o = w3_obj(s->ev, W3_K_EVENT); if (o) o->b = 1; }
+    if (s->pend & s->mask) { struct w3_obj *o = w3_obj(s->ev, W3_K_EVENT); if (o) w3_ev_put(o, 1); }
 }
 static void w3_sel_scan(long ns) {
     struct w3_pfd pf[W3_NSEL];
@@ -4892,14 +5142,14 @@ static U s_WSAEnumNetworkEvents(U *a) {
     if (!o) return w3_wsa(-14);
     struct w3_sel *s = w3_sel_of(fd);
     w3_zero(o, 44);
-    if (a[1]) { struct w3_obj *e = w3_obj(a[1], W3_K_EVENT); if (!e) { w3_seterr(10022); return (U)-1L; } e->b = 0; }
+    if (a[1]) { struct w3_obj *e = w3_obj(a[1], W3_K_EVENT); if (!e) { w3_seterr(10022); return (U)-1L; } w3_ev_put(e, 0); }
     if (!s) return 0;
     w3_sel_scan(0);
     unsigned got = s->pend & s->mask;
     w3_st32(o, got);
     for (int i = 0; i < 10; i++) if ((got >> i) & 1) w3_st32(o + 4 + 4 * i, (unsigned)s->err[i]);
     s->pend &= ~got;
-    if (a[1]) { struct w3_obj *e = w3_obj(a[1], W3_K_EVENT); if (e) e->b = 0; }
+    if (a[1]) { struct w3_obj *e = w3_obj(a[1], W3_K_EVENT); if (e) w3_ev_put(e, 0); }
     return 0;
 }
 static U s_socket(U *a) {
@@ -14981,7 +15231,7 @@ static U c__findclose(U *a) { U b[1]; b[0] = a[0]; if (!k_FindClose(b)) { g_crt_
 /* ================= stubs and dispatch ================= */
 struct w3_api { const char *name; U (*fn)(U *a); };
 /* ================= calls that network tools built by other compilers need (PuTTY's plink, pscp, psftp) ================= */
-static U k_CreateEventA(U *a) { return k_CreateEventW(a); }           /* a name ends the run in the W form, whatever its width */
+static U k_CreateEventA(U *a) { return w3_event_make("CreateEventA", (const char *)a[3], a[1] != 0, a[2] != 0); }
 /* The search path for DLLs is the environment's own and system DLLs are built in, so there is nothing to restrict. */
 static U k_SetDefaultDllDirectories(U *a) {
     if (!a[0] || ((unsigned)a[0] & ~0x1f00u)) { w3_seterr(87); return 0; }
@@ -16349,7 +16599,7 @@ static const struct w3_api w3_api[] = {
     {"ExitProcess", k_ExitProcess}, {"abort", c_abort},
     {"CreateProcessA", k_CreateProcessA}, {"CreateProcessW", k_CreateProcessW}, {"ResumeThread", k_ResumeThread},
     {"GetExitCodeProcess", k_GetExitCodeProcess}, {"TerminateProcess", k_TerminateProcess}, {"GetProcessId", k_GetProcessId},
-    {"CreateEventW", k_CreateEventW}, {"OpenEventA", k_OpenEventA}, {"RegisterWaitForSingleObject", k_RegisterWaitForSingleObject}, {"SetEvent", k_SetEvent}, {"ResetEvent", k_ResetEvent},
+    {"CreateEventW", k_CreateEventW}, {"OpenEventA", k_OpenEventA}, {"OpenEventW", k_OpenEventW}, {"UnregisterWait", k_UnregisterWait}, {"UnregisterWaitEx", k_UnregisterWaitEx}, {"RegisterWaitForSingleObject", k_RegisterWaitForSingleObject}, {"SetEvent", k_SetEvent}, {"ResetEvent", k_ResetEvent},
     {"WaitForSingleObject", k_WaitForSingleObject}, {"WaitForMultipleObjects", k_WaitForMultipleObjects},
     {"CreateJobObjectW", k_CreateJobObjectW}, {"AssignProcessToJobObject", k_AssignProcessToJobObject},
     {"TerminateJobObject", k_TerminateJobObject}, {"SetInformationJobObject", k_SetInformationJobObject},
