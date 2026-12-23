@@ -366,7 +366,8 @@ These are the places where a pass here can still fail on Windows, or the reverse
   directory handle, by name: between the lookup and the open the host path can be swapped, which
   the handle-relative calls on Windows rule out.
 - A foreign process opened by id reports exit code 0 once it is gone.
-- A junction or symbolic link is a host symbolic link.
+- A junction or symbolic link is a host symbolic link. An absolute target is stored as the host
+  path of the same place and read back (`FSCTL_GET_REPARSE_POINT`) as its Windows path.
 - The exit code seen by a Linux parent is 8 bits; a Windows parent running here gets all 32.
 - Console: no console screen buffer; code page 65001.
 - Console control events: the host's SIGINT is Ctrl+C, SIGQUIT (Ctrl+\ on a terminal) is Ctrl+Break,

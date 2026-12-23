@@ -27,5 +27,8 @@ drain: it closes the connections it has accepted, and a reload then loses reques
 
 Windows: no descriptor table to map sockets into, so the route there starts the program again and
 hands the listener and the channel over with `WSADuplicateSocket`; it comes with `sy_fd_send` in std
-(manifest rows are known-break until then). Child exit is polled every 20 ms until `sy_aio_child`
-is on main.
+(manifest rows are known-break until then). 
+
+Child exit and the signals of `cfg.signals` are heard through `sy_aio_child` and `sy_aio_signal`: an idle
+supervisor wakes for nothing (`sup_info_t.polling` is 0). Only a worker or signal the loop cannot watch
+is polled every 20 ms (`polling` is 1).
