@@ -27,4 +27,4 @@
   the app in, then either runs one command (`--run`) or hands the MCP session over, and keeps the
   last screen and the console. `--host-net` lets the guest reach the host's loopback servers
   (a test web server, a SOCKS5 hop) at 10.0.2.2. First guest: the Linux desktop image
-  (`lab/mk-desktop-image.sh`, the same recipe as the CI desktop job).
+  (`lab/mk-desktop-image.cx`, the same recipe as the CI desktop job).

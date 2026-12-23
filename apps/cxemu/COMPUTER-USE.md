@@ -189,7 +189,7 @@ cxemu-lab --cxemu ./cxemu --restore SNAPSHOT-DIR --app ./myapp ...       # fork 
 - At the end `OUT/final.png` (the last screen) and `OUT/serial.log` are saved and the throwaway
   disk is deleted (`--keep` leaves it).
 - Guests: Linux x86_64 desktop works today (Xorg, AT-SPI, mousepad as the reference app); build the
-  image with `apps/cxemu/lab/mk-desktop-image.sh OUTDIR [EXTRA-DEB,...]` (add `libwebkit2gtk-4.1-0`
+  image with `cx run apps/cxemu/lab/mk-desktop-image.cx -- OUTDIR [EXTRA-DEB,...]` (add `libwebkit2gtk-4.1-0`
   for WebKitGTK apps). Windows x64 guests boot (`cxemu fw`) but are driven through `cxq-check`, not
   the lab, yet; macOS guests on the M4 are not part of the lab.
 
