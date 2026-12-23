@@ -93,3 +93,48 @@ when the process exits 0 versus crashes; and what a rollout does to the pool's i
 2. Pool DO with warm floor and health, a load test, a forced rollout.
 3. Move a real stateless cx service; acctbook only after its data path is decided (`ACCTBOOK.md`).
 Each step needs the owner's go before anything is created or paid for.
+
+## 8. First real app: cxmail (agent mail MCP) with a Durable Object store
+
+Agreed shape (2026-12-23; the cxmail thread owns the service, the store and the Worker code, this note owns the image):
+
+```
+agent (MCP over HTTPS) -> Worker -> CxmailContainer DO -> container: cxmail serve (HTTP, stateless)
+                                                              | plain HTTP to http://store.cxmail
+                                                              v   (outbound intercept, no internet)
+                                       StoreEntrypoint (WorkerEntrypoint) -> Store DO (SQLite: ctx.storage.sql)
+```
+
+- **Container to Durable Object.** Cloudflare's documented route: the container DO registers
+  `ctx.container.interceptOutboundHttp("store.cxmail", ctx.exports.StoreEntrypoint)` and starts with
+  `enableInternet: false`; a plain `http://store.cxmail/...` call from the container then runs the handler
+  "on the same machine, with all Workers bindings" (so the Store DO). Only HTTP/HTTPS can be intercepted, DNS
+  resolves only intercepted names. No TLS, no CA bundle and no credentials in the image; the container never sees a
+  secret, and the handler can check the caller. cx's `net.httpc` over plain HTTP is enough.
+- **Store seam in cxmail.** cxmail calls SQLite through a handful of functions (`sq_open`, `sq_prepare`, `sq_bind_*`,
+  `sq_step`, `sq_col_text`, `sq_finalize`, `sq_last_rowid`). The container variant replaces them by one HTTP call per
+  statement or per batch: `POST http://store.cxmail/sql` with `{sql, params}` list, answered with rows, executed by the
+  DO inside `transactionSync`. Transactions are a batch in one request (the DO is single-threaded, so no lock waits).
+  Tokens stay hashed in the store; the host-only `agent-add` moves to a Worker admin route behind Cloudflare Access.
+  That change is in cxmail (`--store http://store.cxmail` next to `--db FILE`), not in this recipe; SQLite stays linked
+  for the local mode and tests.
+- **Image recipe** (built and run here with the 12-23 cxmail source, cx 0.5.151, `--via-tape`):
+
+```sh
+cx build --via-tape -b lnx/x86_64 app/cxmail.cx cx-pkgs/pkgs/sqlite/amalg/sqlite-cx.c -o cxmail
+cx-img build --out cxmail.tar --tag cxmail:<ver> --arch amd64 --entrypoint /cxmail --file cxmail:/cxmail \
+    --tmp --user 65534:65534 --expose 8765 --arg serve --arg --bind --arg 0.0.0.0 --arg --allow-nonloopback \
+    --arg --port --arg 8765 --arg --store --arg http://store.cxmail     # (--store once the seam exists)
+```
+
+  Result: static ELF 3.56 MB, layer 904 kB gzip; under Docker (read-only root, `/tmp` tmpfs, non-root, all capabilities
+  dropped, 256 MiB, 1/16 vCPU) it listens, answers 401 without a token, uses 1.1 MiB, and `docker stop` exits 0 in 0.3 s.
+  `serve` needs `--bind 0.0.0.0` as well as `--allow-nonloopback` (the default bind is loopback).
+- **Base image.** None: the image is `FROM scratch` in effect. Cloudflare's docs do not say whether a scratch image is
+  accepted (they list no base-image requirement); a Dockerfile `FROM scratch` and `COPY` of the same ELF is the fallback
+  if it is refused, and a Docker-built image pushes with `wrangler containers push`. For the default scheduling policy a
+  prebuilt image may be referenced from Docker Hub, ECR or GAR; the `durable_object` policy needs the image pushed to
+  `registry.cloudflare.com` first and referenced by digest. Only a first push settles it.
+- **One small sleeping instance**: instance type `lite`, inactivity timeout of minutes, `max_instances` 1; first request
+  wakes it (the DO waits for readiness; cxmail has no `/healthz` yet: add one that answers 200 without a token, or
+  poll `/poll` and accept 401 as "up").
