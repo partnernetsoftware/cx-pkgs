@@ -37,6 +37,12 @@ generated upstream from [json5-tests](https://github.com/json5/json5-tests) (MIT
 Copyright (c) 2012-2016 Aseem Kishore, and others). `tests/vectors/json5-compare*.txt` holds
 generated inputs and the answers of Bun 1.5.0.
 
+`bun/toml.cx` is derived from `src/parsers/toml.rs`. `tests/vectors/toml.vectors.tsv` is
+derived from `test/js/bun/toml/toml.test.ts` and `toml-test-suite.test.ts`; the latter was
+generated upstream from [toml-test](https://github.com/toml-lang/toml-test) (MIT License,
+Copyright (c) 2018 TOML authors). `tests/vectors/toml-compare*.txt` holds generated inputs
+and the answers of Bun 1.5.0.
+
 `bun/ini.cx` is derived from `src/ini/lib.rs`, which reproduces the behaviour of npm's `ini`
 package. `tests/vectors/ini.vectors.tsv` is derived from `test/js/bun/ini/ini.test.ts` and
 `foo.ini`.
