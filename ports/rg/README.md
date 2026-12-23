@@ -23,4 +23,4 @@ cx ports/rg/rg.cx -- [-F] [-n] [-i] [-l] [-c] [-g GLOB] [--hidden] [--no-ignore|
 
 ## Speed
 
-Lines are not visited one by one when the pattern has a literal that every match contains (`-F`, or the literal `pkgs/regex` finds in the pattern): `scan.bytes` looks for the literal in the whole file and only the lines that hold it are matched. A pattern without such a literal (`[0-9]{5}x`) still runs the regex on every line.
+Lines are not visited one by one when the pattern has a literal that every match contains (`-F`, or the literal `pkgs/regex` finds in the pattern): `scan.bytes` looks for the literal in the whole file and only the lines that hold it are matched. A pattern without such a literal, or with one shorter than three bytes (`[0-9]{5}x`), is searched with the lazy DFA of `pkgs/regex` in one pass over the file; lines that end in CR, and everything after the DFA runs out of states, are matched line by line.
