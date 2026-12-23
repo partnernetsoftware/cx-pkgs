@@ -608,6 +608,29 @@ name. `SetPriorityClass` keeps the class for `GetPriorityClass` and changes no s
 - `strftime` checks a field of the date only when a conversion reads it, so a date whose
   `tm_yday` was left at -1 formats unless `%j`, `%U` or `%W` is asked for.
 
+## A product's own test scripts with its Windows build
+
+Most of our products' test scripts take the path of cx.com, build the product with it and drive the result. Give
+such a script a stand-in for cx.com that builds for Windows and leaves a launcher under the name the script asked
+for, and the script tests the Windows build unchanged:
+
+```
+#!/bin/sh
+# wcx SRC.cx -o OUT: OUT.exe is the win/x86_64 program, OUT runs it under cx-win32
+src=; out=
+while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2;; *.cx) src=$1; shift;; *) shift;; esac; done
+sh cx.com build -b win/x86_64 "$src" -o "$out.exe" || exit 1
+printf '#!/bin/sh\nexec cx-win32 "%s.exe" "$@"\n' "$out" > "$out"; chmod +x "$out"
+```
+
+Measured this way on 2026-12-23 (cx 0.5.152, the products' main branches), every program the script starts being the
+Windows build: cxlink's `e2e`, `direct`, `bench`, `p2p`, `share-connect` and `wsfront` scripts and its `servetest.py`
+and `smoke.py` pass, and `robust.py` passes 33 of its 34 cases (the one left is the second relay on a busy port, see
+`pkgs/win/check-listen-reuse.cx`); cxsb's `check`, `e2e` and `stalltest.py` pass; no call was missing. The host's
+variables reach the program (`HOME` before `USERPROFILE` in our products), so a script that gives each process its
+own home works as on Linux. What this does not cover is whatever needs the real system: a real screen to capture and
+real programs to type into, the logon task and service as Windows installs them, the firewall's prompt, WebView2.
+
 ## The cx release probe
 
 The cx repository checks a release candidate on a Windows runner with `tools/ci-ape-matrix-win.cx`
