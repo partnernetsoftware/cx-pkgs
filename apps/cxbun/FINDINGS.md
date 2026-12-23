@@ -723,18 +723,19 @@ in half of their channels:
 
 | | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` | Bun 1.5.0 |
 | --- | --- | --- | --- | --- | --- |
-| `cxbun color lines` on the file | 1.61 s | 2.17 s | 0.76 s | 0.34 s | 0.56 s |
+| `cxbun color lines` on the file | 1.55 s | 1.42 s | 0.76 s | 0.34 s | 0.56 s |
 
     cx build apps/cxbun/tools/gen-color-cases.cx -o g && ./g 1 120000 calc > k.txt && time cxbun color lines k.txt > /dev/null
 
-- 2.1 times unoptimized C and 4.7 times optimized C on the default backend. Bun's column
+- 2.0 times unoptimized C and 4.6 times optimized C on the default backend. Bun's column
   has its start-up and a JavaScript loop in it.
 - F29 is new, and was found by asking why: on the default backend a `float` costs four
   times a `double`.
-- Tape is a third slower than the default backend on this file, the other way round from
-  F29 and from part 20's first row. That is not explained: the three small programs tried
-  (a struct of 16 bytes passed and returned by value, `float` steps with and without a
-  call) are all faster on Tape.
+- Tape is 8% faster than the default backend on this file, as F29 and part 20's first row
+  lead one to expect. (This table first said 2.17 s for Tape, "a third slower, not
+  explained". That number was one run taken while another job was running. Measured again
+  as the best of five, with both compilers: 1.55 to 1.59 s on the default backend, 1.42 s
+  on Tape. There was nothing to explain.)
 - Built on both compilers and both backends at the first try, and all four builds give the
   bytes of the gcc build for 240,000 cases: `float` arithmetic, `float` to and from
   integer, NaN and the two infinities through every comparison, as C99 says.
@@ -745,6 +746,32 @@ in half of their channels:
   ran to the end of the text is remembered, and every later try inside it fails at once.
   It decides between a colour and null for an unclosed `calc()`. Part 20 had not needed
   it: its 820,000 cases agreed without.
+
+The twenty-second part, the selectors of a style rule (`bun/cssel.cx`, 1,750 lines, from
+`src/css/selectors`), is the first that shares code with another part: the tokenizer of
+part 20 moved out of `bun/color.cx` into a module of its own, `bun/csstok.cx`, which both
+now use. 120,000 random style rules (12 MB), each read and written:
+
+| | cx default | cx `--via-tape` | `gcc -O0` | `gcc -O2` |
+| --- | --- | --- | --- | --- |
+| `cxbun css lines` on the file | 1.03 s | 1.01 s | 0.65 s | 0.32 s |
+
+    cx build apps/cxbun/tools/gen-css-cases.cx -o g && ./g 4 40000 > c.txt && cat c.txt c.txt c.txt > c3.txt && time cxbun css lines c3.txt > /dev/null
+
+- 1.6 times unoptimized C and 3.2 times optimized C, the two backends alike. There is no
+  column for Bun: its door to this code is `bun build`, a file and a bundler run for each
+  rule.
+- Splitting a module in two cost nothing that can be measured. The types and the `enum`
+  constants of `csstok` are seen in `color` and `cssel` through `use`, on both backends,
+  and 280,000 colours come out the same bytes before and after. The colour part runs 0 to
+  3% slower with the tokenizer now called across a module boundary; they were not inlined
+  before either (F1), so there was little to lose.
+- Built on both compilers and both backends at the first try, and all four builds give the
+  bytes of the gcc build for 120,000 rules.
+- No new finding. What the port wanted and cx does not have is F6 again: a selector is a
+  list of variants with different payloads (a name, two numbers, a list of selectors), and
+  in C that is one struct with every field any variant needs and a kind to say which are
+  meant.
 
 ## F1. Small helpers are not inlined, and calls are expensive
 

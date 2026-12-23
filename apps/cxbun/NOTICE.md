@@ -121,6 +121,16 @@ under the MPL 2.0, and say so at their top, unlike the rest of this directory; t
 asks nothing of the files beside them or of a program built with them, beyond these two files
 staying available in source under it. The float functions and the float printing in
 `bun/color.cx` are written here from the mathematics and are taken from no C library.
+`bun/csstok.cx` is the tokenizer and the block reader that were in `bun/color.cx`, moved out
+for the style sheet parts to share, and `bun/cssel.cx` is derived from `src/css/selectors`
+(`parser.rs`, `selector.rs`, `builder.rs`), `src/css/rules/style.rs` and `mangle.rs`, and the
+nth and identifier code of `src/css/css_parser.rs`; the selector code of Lightning CSS in turn
+follows the `selectors` crate of the Servo project, also under the MPL 2.0. Both files are
+kept under the MPL 2.0 like the two above and say so at their top.
+`tests/vectors/css.vectors.tsv` is derived from `test/js/bun/css/css.test.ts`, which carries
+the MPL 2.0 notice itself (its tests are those of Lightning CSS); the vector file is under
+the MPL 2.0 as well and says so in its first lines. `tests/vectors/css-compare*.txt` hold
+generated inputs and the answers of Bun 1.5.0.
 `tests/vectors/color.vectors.tsv` is derived from `test/js/bun/css/color.test.ts` and
 `__snapshots__/color.test.ts.snap`, which are Bun's own; `tests/vectors/color-compare*.txt`
 and `calc-compare*.txt` hold generated inputs and the answers of Bun 1.5.0.
